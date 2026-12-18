@@ -142,10 +142,15 @@ export default defineConfig(({ command }) => {
 
   const config: UserConfig = {
     main: {
-      define: productionDefine,
+      define: {
+        ...productionDefine,
+        __CLOUDFLARE_SETUP_CLIENT_ID__: JSON.stringify(process.env.PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID?.trim() ?? ""),
+      },
       build: {
         externalizeDeps: {
           exclude: [
+            "@jitl/quickjs-singlefile-mjs-release-sync",
+            "quickjs-emscripten-core",
             "@pwragent/shared",
             "@pwragent/federation",
             "@pwragent/owner-core",
@@ -175,6 +180,9 @@ export default defineConfig(({ command }) => {
             index: resolve(desktopRoot, "src/main/index.ts"),
             "chromium-trace-worker": resolve(desktopRoot, "src/main/diagnostics/chromium-trace-worker.ts"),
             "chromium-trace-utility": resolve(desktopRoot, "src/main/shell/diagnostics/chromium-trace-utility.ts"),
+            "script-executor": resolve(desktopRoot, "src/main/scripts/script-executor.ts"),
+            "file-outline-worker": resolve(desktopRoot, "src/main/file-outline/file-outline-worker.ts"),
+            "automation-savings-worker": resolve(desktopRoot, "src/main/storage/automation-savings-worker.ts"),
             "storage-maintenance-worker": resolve(desktopRoot, "src/main/state/storage-maintenance-worker.ts"),
             "claude-session-reader-worker": resolve(desktopRoot, "src/main/claude/claude-session-reader-worker.ts"),
             "mcp-connection-bridge": resolve(

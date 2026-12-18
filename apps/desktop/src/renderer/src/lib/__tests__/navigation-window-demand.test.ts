@@ -5,7 +5,15 @@ import type {
   NavigationIdentity,
   NavigationQueryPage,
 } from "@pwragent/shared/contracts/navigation";
-import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, projectDisclosedNavigationParents, visibleDisclosedNavigationParents } from "../navigation-window-demand";
+import {
+  addVisibleMountedOwnerDemand,
+  buildNavigationWindowDemand,
+  DIRECTORY_FILTER_INDEX_RESOURCE_ID,
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  PINNED_GROUP_RESOURCE_ID,
+  projectDisclosedNavigationParents,
+  visibleDisclosedNavigationParents,
+} from "../navigation-window-demand";
 import { navigationIdentityKey } from "../navigation-query-state";
 import type { NavigationPresentedThread } from "../navigation-loaded-rows";
 
@@ -90,8 +98,9 @@ it("routes disclosed children to their explicit owners", () => {
   const local = { backend: "codex" as const, threadId: "same-id" };
   const demand = buildNavigationWindowDemand({ ...base, browseMode: "drafts", disclosedParents: [remote], draftRefs: [remote, local] });
   expect([...demand.values()].find((value) => value.query.kind === "children")).toMatchObject({ federationTarget: { scope: "remote", instanceId: "peer" } });
+  expect(demand.get('children:["peer","codex","same-id"]')?.query).toEqual({ kind: "children", parent: remote });
   expect(demand.get('children:["peer","codex","same-id"]:viewer')).toMatchObject({
-    inventory: "viewer", query: { kind: "children", parent: remote }, pageSize: 10,
+    inventory: "viewer", query: { kind: "children", parent: remote, settled: "exclude" }, pageSize: 10,
   });
   expect(demand.get('children:["peer","codex","same-id"]:viewer')?.federationTarget).toBeUndefined();
   const remoteWindow = buildNavigationWindowDemand({ ...base, target: { scope: "remote", instanceId: "peer" }, disclosedParents: [remote] });
@@ -138,7 +147,7 @@ it("reads every instance's drafts in one viewer request that main resolves per o
   const drafts = [...demand].filter(([id]) => id.startsWith("drafts:"));
   // A peer's own request failed while it was offline; a viewer read never awaits one.
   expect(drafts).toEqual([["drafts:0", expect.objectContaining({ inventory: "viewer",
-    query: { kind: "exact", identities: [remote, local, other], includeAncestry: true, resolveFromOwners: true } })]]);
+    query: { kind: "exact", identities: [remote, local, other], includeAncestry: true, settled: "exclude", resolveFromOwners: true } })]]);
   expect(drafts[0]![1].federationTarget).toBeUndefined();
 
   const many = Array.from({ length: 150 }, (_, index) => ({ backend: "codex" as const, threadId: `t${index}`,
@@ -257,4 +266,78 @@ it("asks the owner for a narrowed Attention queue, and only on Attention", () =>
   // A stale scope from Attention must never narrow another lens.
   expect(lens({ browseMode: "recents", pinnedThreadsOnTop: false, attentionScope: "review" }))
     .toEqual({ kind: "lens", lens: "recents" });
+});
+
+it("narrows Attention, Updated and Created by emoji, and never Directories", () => {
+  const demand = (params: Partial<Parameters<typeof buildNavigationWindowDemand>[0]>) =>
+    buildNavigationWindowDemand({ ...base, ...params });
+  const reactionFilter = { include: ["🔥", "👀"], exclude: [] };
+  const reactions = { include: ["👀", "🔥"] };
+  expect(demand({ browseMode: "attention", attentionScope: "review", reactionFilter }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "attention", attention: "review", reactions });
+  // An empty selection is no filter, and shares the unfiltered query.
+  expect(demand({ browseMode: "attention", reactionFilter: { include: [] } }).get("lens")?.query)
+    .toEqual({ kind: "lens", lens: "attention" });
+  // Updated and Created send it on both the Pinned group and the list, and
+  // on the list alone with pins off.
+  for (const lens of ["inbox", "recents"] as const) {
+    const split = demand({ browseMode: lens, reactionFilter });
+    expect(split.get(PINNED_GROUP_RESOURCE_ID)?.query).toEqual({ kind: "lens", lens, roots: "pinned", reactions });
+    expect(split.get("lens")?.query).toEqual({ kind: "lens", lens, roots: "unpinned", reactions });
+    expect(demand({ browseMode: lens, reactionFilter, pinnedThreadsOnTop: false }).get("lens")?.query)
+      .toEqual({ kind: "lens", lens, reactions });
+  }
+  // Drafts reads exact rows and filters them itself; Directories has no
+  // filter. Neither query carries one.
+  for (const browseMode of ["drafts", "directories"] as const) {
+    for (const [id, request] of demand({ browseMode, reactionFilter, draftRefs: [{ backend: "codex", threadId: "t" }] })) {
+      expect(JSON.stringify(request.query), `${browseMode} ${id}`).not.toContain("reactions");
+    }
+  }
+});
+
+it("reads draft rows on every lens, as the list on Drafts and for the Drafts card elsewhere", () => {
+  const draftRefs = [{ backend: "codex" as const, threadId: "drafted" }];
+  const demand = (browseMode: Parameters<typeof buildNavigationWindowDemand>[0]["browseMode"]) =>
+    buildNavigationWindowDemand({ ...base, browseMode, draftRefs });
+  const draftIds = (map: Map<string, unknown>) => [...map.keys()]
+    .filter((id) => id.startsWith("drafts:") || id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX));
+  expect(draftIds(demand("drafts"))).toEqual(["drafts:0"]);
+  for (const browseMode of ["attention", "inbox", "recents", "directories"] as const) {
+    const map = demand(browseMode);
+    expect(draftIds(map), browseMode).toEqual([`${DRAFT_REACTIONS_RESOURCE_PREFIX}0`]);
+    // The same read as the Drafts lens's, so the rows mean the same thing.
+    expect(map.get(`${DRAFT_REACTIONS_RESOURCE_PREFIX}0`)?.query).toEqual(demand("drafts").get("drafts:0")?.query);
+  }
+  // No drafts, no read.
+  expect(draftIds(buildNavigationWindowDemand({ ...base, browseMode: "inbox" }))).toEqual([]);
+});
+
+it("filters Directories on the owner: the index, then each matching project's flat pages", () => {
+  const threadFilter = { state: "held" as const };
+  // The shared index never narrows: every lens's counts and the app's
+  // project list read it. The filter reads its own index beside it. Before
+  // that lands, folds stand and an explicitly opened project reads filtered pages.
+  const cold = buildNavigationWindowDemand({ ...base, directoryFilter: threadFilter, expandedByKey: { "directory:7": true },
+    disclosedParents: [{ backend: "codex", threadId: "parent" }], disclosedParentDirectoryKeys: new Map([["codex:parent", "directory:7"]]) });
+  expect(cold.get("directory-index")?.query).toEqual({ kind: "directory-index" });
+  expect(cold.get(DIRECTORY_FILTER_INDEX_RESOURCE_ID)?.query).toEqual({ kind: "directory-index", threadFilter });
+  expect([...cold.keys()]).toEqual(["directory-index", DIRECTORY_FILTER_INDEX_RESOURCE_ID,
+    "directory-pins:directory:7", "directory:directory:7"]);
+  // Once the owner names the matching projects, every one opens regardless
+  // of its fold, including one past the shared index's first page, and none
+  // pages Settled, Snoozed or a tray.
+  const filterDirectories = [...directories.slice(0, 3), { ...directories[0]!, key: "directory:offpage" }]
+    .map((directory, index) => ({ ...directory, threadFilterMatchCount: index === 1 ? 0 : 2,
+      settledRootCount: 4, snoozedRootCount: 1 }));
+  const demand = buildNavigationWindowDemand({ ...base, filterDirectories, directoryFilter: threadFilter,
+    expandedByKey: { "directory:2": false } });
+  expect([...demand.keys()]).toEqual(["directory-index", DIRECTORY_FILTER_INDEX_RESOURCE_ID,
+    "directory-pins:directory:0", "directory:directory:0", "directory-pins:directory:2", "directory:directory:2",
+    "directory-pins:directory:offpage", "directory:directory:offpage"]);
+  expect(demand.get("directory-pins:directory:2")?.query).toEqual({ kind: "directory", directoryKey: "directory:2", roots: "pinned", threadFilter });
+  expect(demand.get("directory:directory:0")?.query).toEqual({ kind: "directory", directoryKey: "directory:0", roots: "unpinned", threadFilter });
+  // Another lens ignores a stale Directories filter.
+  expect(buildNavigationWindowDemand({ ...base, browseMode: "inbox", directoryFilter: threadFilter }).get("directory-index")?.query)
+    .toEqual({ kind: "directory-index" });
 });

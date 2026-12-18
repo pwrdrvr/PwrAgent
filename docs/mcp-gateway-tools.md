@@ -5,10 +5,12 @@ catalog. Both definitions stay registered while the external catalog changes.
 The existing PwrAgent tool search can reveal these deferred definitions in
 Codex. ACP receives them through the existing PwrAgent MCP server.
 
-Antigravity receives a small native PwrAgent catalog. Large catalogs can
-cause Antigravity to omit tools from the model even after a successful
-`tools/list`. Core operations such as `handoff_task` are directly callable.
-For the rest, PwrAgent's `tool_search` returns exact schemas and
+Antigravity, Gemini CLI and Kimi Code receive a small HTTP catalog. Gemini
+and Kimi include every listed schema in model requests. Large catalogs can
+cause Antigravity to omit tools even after a successful `tools/list`.
+The gateway keeps memory, turn source, Token Miser and connection tools
+directly visible when enabled. For other actions such as `handoff_task`,
+PwrAgent's `tool_search` returns exact schemas and
 `call_pwragent_tool` invokes the selected operation under its existing
 permissions. Antigravity can re-list after `notifications/tools/list_changed`
 while its current turn still rejects the newly listed tool as unknown.
@@ -16,7 +18,10 @@ The fixed invocation tool lets the agent use the search result in that turn.
 Antigravity discovers and invokes tools from thread-selected
 connections through `search_mcp_tools` and `call_mcp_tool`, which read the
 current selection on every call. PwrAgent uses this route at session creation
-and reload when both tools are available. Sessions without gateway access,
+and reload when both tools are available, including through the authenticated
+stdio bridge on runtimes without HTTP MCP support. The stdio registration adds
+the two gateway tools and the managed context reader to its existing
+`agent_memory` and `list_reviews` catalog. Sessions without gateway access,
 including those on contained members, keep their selected native connections.
 The MCP Access panel reports when a session uses tool search and when the
 gateway has connected to each selected server. When an oversized-schema
@@ -83,7 +88,7 @@ Selection, actor permissions, connection authorization and schema validation
 still apply to every call. No permission is cached for the generic wrapper.
 
 Default and Auto access follow the connection's tool-approval policy. The
-built-in Sandboxer and [Boat](boat-remote-compute.md) default to allowing
+built-in [Boat](boat-remote-compute.md) connection defaults to allowing
 tools: enabling and selecting remote compute authorizes sandbox commands, file
 writes and lifecycle operations.
 Other connections default to the server's annotation-based policy, which runs
@@ -310,7 +315,7 @@ with no backend, answers an empty list. A Job Monitor's delegated scope gets
 its own thread's directories. Headless automation runs are answered like any
 other thread, because roots need no person.
 
-Remote URL, PwrSnap, PwrGit and Sandboxer connections never declare roots.
+Remote URL, PwrSnap, PwrGit and Boat connections never declare roots.
 A `file://` path means nothing to them, and it would expose the operator's
 home directory, user name and repository names.
 
@@ -476,12 +481,14 @@ that are still opening. Cancellation cannot undo an already completed external
 effect; the gateway never automatically retries side effects.
 
 Ordinary search results are capped at 24,000 bytes and always contain whole
-schemas. Antigravity's explicit single-tool lookup can use up to 64,000 bytes.
-An oversized definition on another backend requires native invocation.
-`call_mcp_tool` accepts up to 64,000 serialized bytes on Antigravity and
-16,000 bytes on other backends, including the invocation identity. Both
-Antigravity access modes use the same limits and follow their existing consent
-policy. Size rejection happens before dispatch, and any error after dispatch
+schemas. Antigravity, Gemini CLI and Kimi Code can request up to 64,000 bytes
+with an explicit single-tool lookup. `call_mcp_tool` accepts up to 64,000
+serialized bytes on those routes and 16,000 bytes on other backends, including
+the invocation identity. Both Antigravity access modes use the same limits and
+follow their existing consent policy. Tools beyond these limits require a
+native MCP attachment. Gemini and Kimi use the gateway for selected managed
+connections, so oversized calls on those sessions are currently unavailable.
+Size rejection happens before dispatch, and any error after dispatch
 returns through the original call without replay. Catalog reads allow at
 most 20 pages, 2,000 tools and 2 MB per connection. Search scans at most 64
 selected connections, four at a time, with an 8 MB combined catalog budget.
@@ -494,9 +501,11 @@ Antigravity keeps managed connections behind PwrAgent's bounded MCP catalog.
 `search_mcp_tools` returns a connection's `contextDiscovery` route when the
 server advertises resources, prompts or the skills extension. Search by the
 connection's name or ID to find servers that publish context without tools.
-Use `call_pwragent_tool` with `toolName: "read_mcp_context"` and
+Call `read_mcp_context` directly on managed stdio and on Gemini and Kimi
+HTTP connections. On Antigravity HTTP, use `call_pwragent_tool` with
+`toolName: "read_mcp_context"` and
 `arguments: { connectionId, method, params }`. The deferred definition is
-available through `tool_search`. It adds no native MCP function.
+available through `tool_search` on HTTP.
 Search admits exact tool schemas before adding context routes. A failed tool
 listing reports its error and can still return negotiated context methods.
 

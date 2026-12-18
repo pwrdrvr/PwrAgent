@@ -1,3 +1,4 @@
+import { threadTurnError } from "@pwragent/shared/turn-error";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   type AppServerThreadEntry,
@@ -25,6 +26,7 @@ import {
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type ThreadSearchFilters, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
+import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
 import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-thread-agent-tools";
 import {
   dedupeLinkedDirectoriesByNormalizedIdentity,
@@ -128,6 +130,13 @@ export function toThreadReadEntrySummary(
       };
     }
     case "activity": {
+      const activityTurn = entry.turn?.error ? {
+        ...entry.turn,
+        error: threadTurnError(entry.turn.id, {
+          ...entry.turn.error,
+          message: typeof entry.turn.error.message === "string" ? entry.turn.error.message.slice(0, maxCharsPerEntry) : "",
+        }, entry.turn.error.occurredAt),
+      } : entry.turn;
       const summary = truncateThreadInspectionTextWithFlag(
         entry.summary,
         maxCharsPerEntry,
@@ -182,7 +191,7 @@ export function toThreadReadEntrySummary(
         summary: summary.value,
         ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
         ...(entry.status ? { status: entry.status } : {}),
-        ...(entry.turn ? { turn: entry.turn } : {}),
+        ...(entry.turn ? { turn: activityTurn } : {}),
         details,
         ...(summary.truncated || entry.details.length > details.length
           ? { truncated: true }
@@ -240,6 +249,31 @@ export function toThreadReadEntrySummary(
         ...(review.truncated || displayText?.truncated
           ? { truncated: true }
           : {}),
+      };
+    }
+    case "reasoning": {
+      let truncated = false;
+      const summary = entry.summary.map((part) => {
+        const result = truncateThreadInspectionTextWithFlag(part, maxCharsPerEntry);
+        if (result.truncated) truncated = true;
+        return result.value;
+      });
+      const content = entry.content.map((part) => {
+        const result = truncateThreadInspectionTextWithFlag(part, maxCharsPerEntry);
+        if (result.truncated) truncated = true;
+        return result.value;
+      });
+      return {
+        type: "reasoning",
+        id: entry.id,
+        ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+        ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
+        ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+        ...(entry.status ? { status: entry.status } : {}),
+        summary,
+        content,
+        ...(entry.turn ? { turn: entry.turn } : {}),
+        ...(truncated ? { truncated: true } : {}),
       };
     }
   }
@@ -383,6 +417,7 @@ export function toThreadInspectionSummary(
     ...(messagingBindings?.length ? { messagingBindings } : {}),
     linkedDirectories,
     linkedRepositories: summarizeLinkedRepositories(linkedDirectories),
+    ...(overlay?.reactions?.length ? { reactions: [...overlay.reactions] } : {}),
     ...(overlay?.prs?.length ? { pullRequests: overlay.prs } : {}),
   };
 }
@@ -394,6 +429,7 @@ export function toThreadInspectionSummaryFromNavigation(
     ...toThreadInspectionSummary(thread, undefined, thread.messagingBindings),
     agent: thread.agent,
     handoffOrigin: thread.handoffOrigin,
+    ...(thread.reactions?.length ? { reactions: [...thread.reactions] } : {}),
     ...(thread.prs?.length ? { pullRequests: thread.prs } : {}),
   };
 }
@@ -429,6 +465,7 @@ export function toThreadInspectionSummaryFromSearchResult(
     model: result.model,
     linkedDirectories,
     linkedRepositories: summarizeLinkedRepositories(linkedDirectories),
+    ...(overlay?.reactions?.length ? { reactions: [...overlay.reactions] } : {}),
     ...(overlay?.prs?.length ? { pullRequests: overlay.prs } : {}),
     ...(messagingBindings?.length ? { messagingBindings } : {}),
     score: result.score,
@@ -672,6 +709,9 @@ export function toThreadInspectionSearchSummary(
             worktreePaths: repo.worktreePaths.slice(0, 8),
           })),
         }
+      : {}),
+    ...(thread.reactions?.length
+      ? { reactions: thread.reactions.slice(0, MAX_THREAD_REACTIONS) }
       : {}),
     ...(thread.pullRequests?.length
       ? {

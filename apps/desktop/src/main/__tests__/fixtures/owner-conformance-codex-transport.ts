@@ -174,12 +174,16 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
     } else if (request.method === "thread/turns/list") {
       const thread = threads.get(String(params.threadId));
       const turns = [...(thread?.turns ?? [])];
-      result = { data: params.sortDirection === "desc" ? turns.reverse() : turns, nextCursor: null };
+      if (params.sortDirection === "desc") turns.reverse();
+      result = { data: turns.map(turn => ({ ...turn, itemsView: "full" })), nextCursor: null };
     } else if (request.method === "thread/list") {
       result = { data: [...threads.values()].filter(thread => Boolean(thread.archived) === (params.archived === true)).map(wire), nextCursor: null, backwardsCursor: null };
     } else if (request.method === "thread/archive" || request.method === "thread/unarchive") {
       const thread = threads.get(String(params.threadId));
-      if (thread) thread.archived = request.method === "thread/archive";
+      if (thread) {
+        thread.archived = request.method === "thread/archive";
+        followUp = { method: thread.archived ? "thread/archived" : "thread/unarchived", params: { threadId: thread.id } };
+      }
     } else if (request.method === "thread/name/set") {
       const thread = threads.get(String(params.threadId));
       if (thread) {
@@ -222,7 +226,7 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         followUp = { method: "turn/started", params: { threadId: thread.id, turn } };
         this.schedule(() => this.handler(JSON.stringify({ jsonrpc: "2.0", id: requestId, method: "item/commandExecution/requestApproval",
           params: { threadId: thread.id, turnId, itemId: `command-${turnId}`, command: "touch ../outside-workspace", cwd: thread.cwd } })), 10);
-      } else if (thread && prompt === "slow") {
+      } else if (thread && (prompt === "slow" || prompt === "pwf3-stream-hold")) {
         // Match the Outpost fixture's held turn, released by turn/interrupt.
         const turn: FixtureTurn = { id: turnId, status: "inProgress", items: [], error: null };
         this.activeTurns.set(thread.id, turn);
@@ -239,18 +243,31 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         });
         thread.turns.push(turn);
         followUp = { method: "turn/started", params: { threadId: thread.id, turn } };
+        if (prompt === "pwf3-stream-hold") {
+          const item = { type: "agentMessage", id: `message-${turnId}`, text: "" };
+          this.schedule(() => {
+            this.notify("item/started", { threadId: thread.id, turnId, item });
+            this.notify("item/agentMessage/delta", { threadId: thread.id, turnId, itemId: item.id, delta: "Fixture streaming delta" });
+          }, 25);
+        }
       } else if (thread) {
-        this.schedule(() => {
+        const complete = () => {
           // The same turn the Outpost fixture records: one agent message.
           const turn = { id: turnId, status: prompt === "fail" ? "failed" : "completed", items: [{ type: "agentMessage", text: "Fixture result" }], error: prompt === "fail" ? { message: "Fixture failure" } : null };
           const current = OwnerConformanceCodexTransport.threads.get(thread.id)!;
           current.turns.push(turn);
           // Codex reports seconds. A real turn outlasts one, so its end always
-          // moves the thread's activity forward; this one takes 100 ms.
+          // moves the thread's activity forward.
           current.updatedAt = Math.max(Math.floor(Date.now() / 1000), current.updatedAt + 1);
           if (recordsFile) writeFileSync(recordsFile, JSON.stringify(Object.fromEntries(OwnerConformanceCodexTransport.threads)));
           this.notify("turn/completed", { threadId: thread.id, turn });
-        }, 100);
+        };
+        const completionPort = /^hold-completion (\d+)$/.exec(prompt)?.[1];
+        if (completionPort) {
+          void holdOwnerFixtureBoundary(completionPort, this.gates).then(released => { if (released) complete(); });
+        } else {
+          this.schedule(complete, 100);
+        }
       }
     } else if (request.method === "turn/steer" || request.method === "turn/interrupt") {
       if (request.method === "turn/steer" && OwnerConformanceCodexTransport.refusedSteers > 0) {

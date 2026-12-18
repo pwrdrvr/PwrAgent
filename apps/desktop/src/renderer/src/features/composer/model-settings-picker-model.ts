@@ -7,6 +7,13 @@ import { CODEX_SPEED_LABELS, type CodexSpeed } from "@pwragent/shared/codex-spee
  */
 export const MODEL_DEFAULT_EFFORT = "default";
 
+export const FAST_MODE_OFF = {
+  options: ["standard"] as CodexSpeed[],
+  value: "standard" as const,
+  lockedReason: "Fast mode is off in Settings → Models.",
+  onChange: () => undefined,
+};
+
 // Fast keeps the old Fast toggle's tooltip copy. Ultrafast claims only what
 // the catalog proves: the model advertises it, and nothing is priced yet.
 export const CODEX_SPEED_DESCRIPTIONS: Record<CodexSpeed, string> = {
@@ -15,6 +22,20 @@ export const CODEX_SPEED_DESCRIPTIONS: Record<CodexSpeed, string> = {
   ultrafast: "The fastest tier this model offers",
 };
 
+/**
+ * A catalog's `persistent` entry (Codex's Astra lists it) is a way of
+ * working, not a level: the model keeps working toward the goal in the same
+ * turn. The picker offers it as its own control, never as a bar stop.
+ */
+export const PERSISTENT_EFFORT = "persistent";
+
+/** Shown with the Persistent control. It promises no duration or price. */
+export const PERSISTENT_EFFORT_DESCRIPTION =
+  "Works toward your goal in this same turn, possibly for hours, and may use substantially more tokens. It can finish early.";
+
+/** Added when the catalog lists no fixed level and no default to switch to. */
+export const PERSISTENT_ONLY_EFFORT_NOTE = "It is the only effort this model offers.";
+
 /** The effort levels providers name, least to most. */
 const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -22,17 +43,44 @@ const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max
  * Split a catalog's effort list into the bar's stops and its default entry.
  * The bar always rises left to right, so known levels are put in that order:
  * Grok lists its levels most-first. A list with a level this table does not
- * know keeps the catalog's order, which is the only order it has.
+ * know keeps the catalog's order, which is the only order it has. A
+ * `persistent` entry goes last, where `effortBar` takes it off the bar.
  */
 export function splitEffortChoices(efforts: readonly string[]): {
   stops: string[];
   hasModelDefault: boolean;
 } {
   const listed = efforts.filter((effort) => effort !== MODEL_DEFAULT_EFFORT);
-  const stops = listed.every((effort) => EFFORT_LEVELS.includes(effort))
-    ? [...listed].sort((left, right) => EFFORT_LEVELS.indexOf(left) - EFFORT_LEVELS.indexOf(right))
-    : listed;
-  return { stops, hasModelDefault: listed.length !== efforts.length };
+  const levels = listed.filter((effort) => effort !== PERSISTENT_EFFORT);
+  const ordered = levels.every((effort) => EFFORT_LEVELS.includes(effort))
+    ? [...levels].sort((left, right) => EFFORT_LEVELS.indexOf(left) - EFFORT_LEVELS.indexOf(right))
+    : levels;
+  return {
+    stops: levels.length === listed.length ? ordered : [...ordered, PERSISTENT_EFFORT],
+    hasModelDefault: listed.length !== efforts.length,
+  };
+}
+
+/** The levels an effort bar draws, and whether the model offers Persistent. */
+export function effortBar(stops: readonly string[]): { levels: string[]; persistent: boolean } {
+  const levels = stops.filter((stop) => stop !== PERSISTENT_EFFORT);
+  return { levels, persistent: levels.length !== stops.length };
+}
+
+/**
+ * The fixed effort that turning Persistent off returns to: the last level
+ * chosen in this picker, else the model's default, else Medium, else the
+ * middle level. Undefined when the catalog lists nothing else.
+ */
+export function effortAfterPersistent(
+  levels: readonly string[],
+  lastLevel: string | undefined,
+  defaultValue: string | undefined,
+): string | undefined {
+  if (lastLevel !== undefined && levels.includes(lastLevel)) return lastLevel;
+  if (defaultValue !== undefined) return defaultValue;
+  if (levels.includes("medium")) return "medium";
+  return levels[Math.floor((levels.length - 1) / 2)];
 }
 
 /**
@@ -74,6 +122,31 @@ export function effortStopForKey(key: string, index: number, count: number): num
     default:
       return undefined;
   }
+}
+
+/**
+ * `effortStopForKey` on a bar whose disabled stops are drawn but never
+ * chosen. A key that lands on a disabled stop carries on past it the way the
+ * key moves (Home forward from the first stop, End back from the last). When
+ * nothing usable lies that way, it settles on the farthest usable stop
+ * between the current one and where the key landed, else does nothing.
+ */
+export function steppedStopForKey(
+  key: string,
+  index: number,
+  enabled: readonly boolean[],
+): number | undefined {
+  const count = enabled.length;
+  const target = effortStopForKey(key, index, count);
+  if (target === undefined || enabled[target]) return target;
+  const step = key === "Home" ? 1 : key === "End" ? -1 : target >= index ? 1 : -1;
+  for (let stop = target + step; stop >= 0 && stop < count; stop += step) {
+    if (enabled[stop]) return stop;
+  }
+  for (let stop = target - step; stop !== index && stop >= 0 && stop < count; stop -= step) {
+    if (enabled[stop]) return stop;
+  }
+  return undefined;
 }
 
 /**

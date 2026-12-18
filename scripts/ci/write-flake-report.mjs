@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { aggregateSlices, createSlice, parseNotRun } from "./flake-report.mjs";
 
@@ -9,6 +10,11 @@ const write = (file, value) => {
 };
 
 if (process.argv[2] === "slice") {
+  console.log("Runner", JSON.stringify({
+    model: os.cpus()[0]?.model ?? "unknown",
+    workers: os.availableParallelism(),
+    platform: process.platform,
+  }));
   const directory = ".local/ci/retry";
   const kind = process.env.FLAKE_KIND;
   const first = read(path.join(directory, `${kind}-first.json`));

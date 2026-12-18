@@ -45,14 +45,20 @@ export function resolveComposerAutocompleteProjection(params: {
   reviewConfigActive: boolean;
   skillListboxId: string;
   skillTrigger: TriggerRange | undefined;
+  /** Rows on the `/` picker's open tab. */
   slashCount: number;
+  /**
+   * Rows on every tab. The picker stays open while any tab has one, so an
+   * empty tab the operator moved to still shows its empty state.
+   */
+  slashAvailableCount?: number;
   slashListboxId: string;
   slashTrigger: TriggerRange | undefined;
 }): ComposerAutocompleteProjection {
   const availableAutocompleteKind: ComposerAutocompleteKind | undefined =
     params.skillTrigger && (params.matchingSkillCount > 0 || params.hasEnsureSkillsLoaded)
       ? "skills"
-      : params.slashTrigger && params.slashCount > 0
+      : params.slashTrigger && (params.slashAvailableCount ?? params.slashCount) > 0
         ? "slash"
         : params.directoryRefTrigger && params.directoryRefCount > 0
           ? "directories"

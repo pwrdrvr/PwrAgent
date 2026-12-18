@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "./desktop-api";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "./useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  readBackendSummariesRefreshDetail,
+} from "./useBackendSummaries";
 
 const EMPTY_CATALOGS: ReadonlyMap<string, readonly BackendSummary[]> = new Map();
 
@@ -50,8 +53,12 @@ export function useSidebarOwnerBackends(
       }));
     };
     const refreshAll = (): void => { for (const owner of owners) void refresh(owner); };
+    const onRefreshEvent = (event: Event): void => {
+      if (readBackendSummariesRefreshDetail(event)?.scope === "active") return;
+      refreshAll();
+    };
     refreshAll();
-    window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, refreshAll);
+    window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshEvent);
     const unsubscribeFocus = api.onWindowFocus?.(refreshAll);
     const unsubscribeEvents = api.onAgentEvent?.((event) => {
       const target = event.federationTarget;
@@ -64,7 +71,7 @@ export function useSidebarOwnerBackends(
     });
     return () => {
       cancelled = true;
-      window.removeEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, refreshAll);
+      window.removeEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshEvent);
       unsubscribeFocus?.();
       unsubscribeEvents?.();
     };

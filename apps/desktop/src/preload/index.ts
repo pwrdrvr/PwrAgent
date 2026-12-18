@@ -4,6 +4,26 @@ import {
   type OperatorAlertHistory,
   type ToastHistoryObservation,
 } from "../shared/operator-alert-history";
+import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
+  SetThreadSettledRequest,
+  SetThreadSettledResponse,
+  SettleDirectoryUnpinnedRequest,
+  SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import type {
   ResourceCheckoutActionRequest, ResourceCheckoutActionResult, ResourceCheckoutsSnapshot, ResourceCheckoutsChangedEvent, ResourceCheckoutsWindowFocus, ResourceThreadRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
@@ -29,6 +49,11 @@ import type {
   ResearchWorkRequest,
   ResearchItemContext,
   ResearchSearchPage,
+  ResearchDecisionsRequest,
+  ResearchDecisionsSnapshot,
+  ResearchDecisionBatchRequest,
+  ResearchDecisionBatchActionRequest,
+  ResearchDecisionOpenResultsRequest,
 } from "@pwragent/shared/research";
 import type {
   DecisionsProfileDeleteRequest,
@@ -44,7 +69,7 @@ import type {
   DecisionsRailSnapshot,
   DecisionsRailThreadRequest,
 } from "@pwragent/shared/decisions-rail";
-import type { DecisionModelListing, DecisionProviderId } from "@pwragent/shared/decision-models";
+import type { DecisionModelListing, DecisionProviderId, DecisionProvidersReadiness } from "@pwragent/shared/decision-models";
 import type {
   ResearchHarnessCheck,
   ResearchHarnessReconcileRequest,
@@ -59,12 +84,30 @@ import type { DesktopTelegramPairingGrants, DesktopWorktreeFolderCheck } from "@
 import type { SaveTelegramConnectionRequest, TelegramConnectionStatus } from "@pwragent/shared/contracts/settings";
 import { RESEARCH_PROFILE_RUNS_CHANNEL, RESEARCH_OPEN_WINDOW_CHANNEL, RESEARCH_WINDOW_SELECT_EVENT_CHANNEL } from "../shared/ipc";
 import { RESEARCH_HARNESS_STATUS_CHANNEL, RESEARCH_HARNESS_START_CHANNEL, RESEARCH_HARNESS_CHECK_CHANNEL, RESEARCH_HARNESS_RECONCILE_CHANNEL, RESEARCH_HARNESS_REVEAL_CONFIG_CHANNEL, RESEARCH_HARNESS_SETTINGS_CHECK_CHANNEL, RESEARCH_HARNESS_PICK_BRIDGE_CHANNEL, RESEARCH_MATHOS_TEAMS_CHANNEL, RESEARCH_MATHOS_SWARMS_CHANNEL } from "../shared/ipc";
-import { RESEARCH_SNAPSHOT_CHANNEL, RESEARCH_UPDATE_CHANNEL, RESEARCH_CHANGED_EVENT_CHANNEL, RESEARCH_OPEN_EVIDENCE_CHANNEL, RESEARCH_PREPARE_CHANNEL, RESEARCH_SEARCH_CHANNEL, RESEARCH_ITEM_CHANNEL, RESEARCH_WORK_CHANNEL, RESEARCH_WITHDRAW_CHANNEL, RESEARCH_EVENTS_CHANNEL, RESEARCH_CHANGES_CHANNEL } from "../shared/ipc";
+import {
+  RESEARCH_SNAPSHOT_CHANNEL,
+  RESEARCH_UPDATE_CHANNEL,
+  RESEARCH_CHANGED_EVENT_CHANNEL,
+  RESEARCH_OPEN_EVIDENCE_CHANNEL,
+  RESEARCH_PREPARE_CHANNEL,
+  RESEARCH_SEARCH_CHANNEL,
+  RESEARCH_ITEM_CHANNEL,
+  RESEARCH_WORK_CHANNEL,
+  RESEARCH_WITHDRAW_CHANNEL,
+  RESEARCH_EVENTS_CHANNEL,
+  RESEARCH_CHANGES_CHANNEL,
+  RESEARCH_DECISIONS_STATUS_CHANNEL,
+  RESEARCH_DECISIONS_CHANNEL,
+  RESEARCH_DECISION_BATCH_CHANNEL,
+  RESEARCH_DECISION_BATCH_ACTION_CHANNEL,
+  RESEARCH_DECISION_OPEN_RESULTS_CHANNEL,
+} from "../shared/ipc";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
-import { FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import { FEDERATION_REMOTE_PROJECT_CHANNEL, FEDERATION_SERVICES_CHANNEL } from "../shared/ipc";
+import type { InvokeRemoteProject } from "@pwragent/shared/contracts/remote-projects";
 import {
   DICTATION_AUDIO_CHANNEL, DICTATION_CANCEL_CHANNEL, DICTATION_EVENT_CHANNEL,
-  DICTATION_FINISH_CHANNEL, DICTATION_START_CHANNEL,
+  DICTATION_FINISH_CHANNEL, DICTATION_INSTALL_APPLE_ASSETS_CHANNEL, DICTATION_START_CHANNEL,
   type DictationApi, type DictationEvent,
 } from "../shared/audio-transcription";
 import {
@@ -85,25 +128,92 @@ import type {
 import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
+  AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+  AGENT_LIST_CODEX_HOOKS_CHANNEL,
+  AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+  AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
 } from "../shared/ipc";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../shared/plan-workspace-save";
+import { PROJECT_FORGE_LINKS_READ_CHANNEL } from "../shared/ipc";
+import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
+import {
+  THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
+  THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
+  THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL,
+  THREAD_GIT_SWITCH_BRANCH_CHANNEL,
+} from "../shared/ipc";
 import type {
   ReadWorktreeReflinkCapabilitiesRequest,
   ReadWorktreeReflinkCapabilitiesResponse,
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL, NATIVE_VOICE_STOP_CHANNEL,
   NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
   type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceText, type NativeVoiceEvent,
-  type OpenVoiceManagerResponse,
+  type NativeVoiceResponse,
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
-import { USAGE_ACTIVITY_READ_CHANNEL } from "../shared/ipc";
+import {
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
+  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
+  FACTORY_READY_PR_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
+  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
+  WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, AUTOMATION_SAVINGS_CHANNEL, FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
+} from "../shared/ipc";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectReadRequest,
+  FactoryRemotePrSearchRequest,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -118,6 +228,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -166,12 +278,25 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
+  SAVED_PROMPTS_DELETE_CHANNEL,
+  FACTORY_ROUTING_CHANNEL,
+  FACTORY_PROMPT_CHANNEL,
+  SAVED_PROMPTS_LIST_CHANNEL,
+  SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
+import type {
+  SavedPrompt,
+  SavedPromptDeleteRequest,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
 import type {
   KeybindingWriteRequest,
   KeybindingsSnapshot,
 } from "../shared/keybindings";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
+import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
 import type {
   MarkNavigationDirectorySeenRequest,
   MarkNavigationDirectorySeenResponse,
@@ -180,8 +305,18 @@ import type {
   RemoveNavigationDirectoryRequest,
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../shared/ipc";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectPreflightResponse,
+  MoveProjectRequest,
+  MoveProjectResponse,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL,
+} from "../shared/ipc";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   DEFAULT_NAVIGATION_BROWSE_MODE,
@@ -191,18 +326,16 @@ import {
   DESKTOP_UI_LAYOUT_DEFAULTS,
   DESKTOP_DARK_THEME_DEFAULT,
   DESKTOP_LIGHT_THEME_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
   isDesktopAppearanceDensity,
   isDesktopDarkTheme,
   isDesktopLightTheme,
   isDesktopTextSize,
+  normalizeDesktopAppearanceFonts,
 } from "@pwragent/shared/contracts/settings";
 import { normalizeNavigationResumeState } from "@pwragent/shared/navigation-resume-state";
-import {
-  createEventSubscriptionMultiplexer,
-} from "./event-subscription-multiplexer";
 import type {
-  AgentEvent,
   ApplyThreadModelMigrationRequest,
   ApplyThreadModelMigrationResponse,
   ReadQueuedTurnRequest,
@@ -215,15 +348,16 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CancelThreadExecutionModeQueueRequest,
   CancelThreadExecutionModeQueueResponse,
-  ConfigureGrokWorkflowBudgetRequest,
-  ConfigureGrokWorkflowBudgetResponse,
   EnsureDirectoryLaunchpadRequest,
   EnsureDirectoryLaunchpadResponse,
   ForkThreadRequest,
   ForkThreadResponse,
   InterruptTurnRequest,
+  StopThreadRequest,
   InterruptTurnResponse,
   DismissFailedSubAgentsRequest,
   DismissFailedSubAgentsResponse,
@@ -231,6 +365,9 @@ import type {
   StopSubAgentResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -249,6 +386,7 @@ import type {
   RewindThreadResponse,
   UndoThreadRewindRequest,
   UndoThreadRewindResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   LatestCodexConfigWarningResponse,
@@ -287,6 +425,13 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
+  RenderTranscriptPdfCoverRequest,
+  RenderTranscriptPdfCoverResponse,
+  OpenTranscriptPdfRequest,
+  OpenTranscriptPdfResponse,
+  ReadTranscriptPdfRequest,
+  ReadTranscriptPdfResponse,
   ListModelSettingsRecentsRequest,
   ListModelSettingsRecentsResponse,
   ListRecentFileReferencesRequest,
@@ -315,7 +460,12 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
-  SubmitServerRequestRequest,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
+  ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -328,6 +478,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -335,6 +489,12 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -351,7 +511,6 @@ import type {
   SetMcpConnectionSelectForNewThreadsRequest,
   SetMcpConnectionProjectToolApprovalRequest,
   SetMcpConnectionToolApprovalRequest,
-  SetSandboxerCleanupOnPrCloseRequest,
   BoatLinkTarget,
   BoatSignInMethod,
   ChangeThreadBoatSandboxRequest,
@@ -364,15 +523,12 @@ import type {
   SetLinearPasteImagesRequest,
   FetchLinearPastedImagesRequest,
   FetchLinearPastedImagesResponse,
-  SetSandboxerTransportRequest,
   ReadThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsResponse,
   ConnectPwrGitResponse,
   ConnectPwrSnapResponse,
   OpenPwrGitResponse,
-  OpenSandboxerLinkResponse,
-  SandboxerLinkTarget,
   OpenPwrSnapResponse,
   PwrGitConnectionStatus,
   PwrSnapConnectionStatus,
@@ -450,6 +606,7 @@ import type {
 } from "@pwragent/shared/github-mcp";
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -481,6 +638,7 @@ import type {
   DesktopSettingsWriteResponse,
   OpenDesktopApplicationRequest,
   OpenDesktopApplicationResponse,
+  PeerApplicationWorkspaceRequest,
   ReadDesktopApplicationsRequest,
   ReadDesktopApplicationsResponse,
   OpenMarkdownFileViewerRequest,
@@ -488,6 +646,8 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
+  SavedMarkdownCopy,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -510,6 +670,14 @@ import type {
   ReadDesktopFullAccessPolicyResponse,
   ReadDesktopMessagingSettingsResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -529,6 +697,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -606,14 +776,6 @@ import type {
   SetThreadJobMonitorCreationRequest,
   SetThreadJobMonitorCreationResponse,
   SetThreadAgentResponse,
-  NavigationQueryPage,
-  NavigationQueryRequest,
-  NavigationQueueProjection,
-  NavigationQueueProjectionRequest,
-  NavigationLaunchpadConfigRequest,
-  NavigationLaunchpadConfigResponse,
-  NavigationSelectedDetailRequest,
-  NavigationSelectedDetailResponse,
   GetNavigationSnapshotRequest,
   GetNavigationSnapshotTransportRequest,
   NavigationBrowseMode,
@@ -760,6 +922,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -769,8 +933,27 @@ import type {
   SaveComposerDraftResponse,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   GenerateFederationInviteRequest,
   GenerateFederationInviteResponse,
   ImportFederationInviteRequest,
@@ -781,6 +964,13 @@ import type {
   ReadFederationActivityResponse,
   ReadFederationHealthRequest,
   ReadFederationHealthResponse,
+  ReadOutpostHostPolicyRequest,
+  ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -809,6 +999,10 @@ import type {
   HandoffInstanceThreadResult,
   CancelThreadHandoffRequest,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -843,6 +1037,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { WindowControlAction, WindowOpenMainViewRequest } from "../shared/ipc";
+import type { SubmitServerRequestDispatchRequest } from "../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
@@ -856,8 +1051,8 @@ import type {
   ImageUploadNormalizationLogRequest,
 } from "../shared/image-normalization";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
-import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
+import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
   PwrSuiteAppId,
   PwrSuiteInstallerActionResult,
@@ -902,9 +1097,12 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   SCHEDULED_ACTIONS_CANCEL_CHANNEL,
+  AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL,
+  AGENT_NOTIFICATIONS_MANAGE_CHANNEL,
   SCHEDULED_ACTIONS_CREATE_CHANNEL,
   SCHEDULED_ACTIONS_LIST_CHANNEL,
   SCHEDULED_ACTIONS_SEND_NOW_CHANNEL,
@@ -919,6 +1117,7 @@ import {
   THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL,
   THREAD_TODOS_LIST_PROJECTS_CHANNEL,
   THREAD_TODOS_RESOLVE_CHANNEL,
+  THREAD_TODOS_RESOLVE_BATCH_CHANNEL,
   THREAD_TODOS_RUN_ACTION_CHANNEL,
   THREAD_PULL_REQUEST_MERGE_CHANNEL,
   THREAD_PULL_REQUEST_READ_MERGE_CHANNEL,
@@ -941,20 +1140,24 @@ import {
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
   AGENT_APPLY_THREAD_MODEL_MIGRATION_CHANNEL,
   AGENT_EVENT_CHANNEL,
+  AGENT_PLAN_STREAM_CHANNEL,
   AGENT_FORK_THREAD_CHANNEL,
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
-  AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
+  AGENT_READ_MCP_APP_CHANNEL,
+  AGENT_CALL_MCP_APP_TOOL_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
+  AGENT_STOP_THREAD_CHANNEL,
   AGENT_DISMISS_FAILED_SUB_AGENTS_CHANNEL,
   AGENT_STOP_SUB_AGENT_CHANNEL,
   AGENT_MATERIALIZE_DIRECTORY_LAUNCHPAD_CHANNEL,
@@ -964,8 +1167,10 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
+  AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
   AGENT_CLAUDE_GATEWAY_CHANNEL,
   AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL,
   AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL,
@@ -992,6 +1197,8 @@ import {
   AGENT_UPDATE_THREAD_EXPECTED_BRANCH_CHANNEL,
   ACP_AGENTS_LIST_CHANNEL,
   ANTIGRAVITY_SETUP_CHANNEL,
+  GROK_SETUP_CHANNEL,
+  OPENCODE_SETUP_CHANNEL,
   ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
   PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
   PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL,
@@ -1025,9 +1232,12 @@ import {
   APP_METADATA_READ_CHANNEL,
   APP_THIRD_PARTY_NOTICES_WINDOW_OPEN_CHANNEL,
   APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL,
+  APP_UPDATE_CANCEL_INSTALL_CHANNEL,
   APP_UPDATE_CHECK_CHANNEL,
   APP_UPDATE_CHECK_RESULT_EVENT_CHANNEL,
   APP_UPDATE_INSTALL_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL,
+  APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL,
   APP_UPDATE_NOTICE_AGENTS_CHANNEL,
   APP_UPDATE_NOTICE_AGENT_SET_CHANNEL,
   APP_UPDATE_RELEASES_READ_CHANNEL,
@@ -1067,9 +1277,11 @@ import {
   THREAD_MAINTENANCE_SCAN_PROGRESS_EVENT_CHANNEL,
   WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
-  MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+  CODEX_USER_UPDATE_EVENT_CHANNEL,
+  CODEX_USER_UPDATE_READ_CHANNEL,
+  CODEX_USER_UPDATE_START_CHANNEL,
   APP_SERVER_LIST_THREADS_CHANNEL,
   THREAD_SEARCH_CHANNEL,
   THREAD_SEARCH_PROGRESS_CHANNEL,
@@ -1090,9 +1302,13 @@ import {
   APP_SERVER_INSPECT_TOKEN_MISER_OUTPUT_CHANNEL,
   APP_SERVER_ANALYZE_THREAD_TOOL_HISTORY_CHANNEL,
   APP_SERVER_GET_THREAD_FILE_DIFF_CHANNEL,
+  APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_REVEAL_CHANNEL,
+  MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
   MARKDOWN_FILE_VIEWER_OPEN_CHANNEL,
@@ -1131,6 +1347,11 @@ import {
   FEDERATION_ACTIVITY_TOPMOST_CHANNEL,
   FEDERATION_GET_HEALTH_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
+  FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL,
+  FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
+  FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
+  FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
@@ -1145,6 +1366,13 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
+  FEDERATION_EVACUATION_CANCEL_CHANNEL,
+  FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL,
+  FEDERATION_EVACUATION_SNAPSHOT_CHANNEL,
+  FEDERATION_EVACUATION_START_CHANNEL,
+  FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  WINDOW_OPEN_EVACUATION_CHANNEL,
   FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL,
   FEDERATION_SET_CELESTIAL_ICON_CHANNEL,
   FEDERATION_SET_SHORT_NAME_CHANNEL,
@@ -1163,12 +1391,25 @@ import {
   STAR_MAP_SET_CARD_POSITION_CHANNEL,
   STAR_MAP_WRITE_WORKSPACE_CHANNEL,
   FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
+  FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
   FEDERATION_TAILSCALE_STATUS_CHANNEL,
+  FEDERATION_PAIRING_START_CHANNEL,
+  FEDERATION_PAIRING_UPDATE_CHANNEL,
+  FEDERATION_PAIRING_CANCEL_CHANNEL,
+  FEDERATION_PAIRING_READ_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
+  FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL,
+  FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
+  FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
   COMPOSER_DRAFT_LIST_LATEST_CHANNEL,
+  COMPOSER_DRAFT_LIST_SENT_CHANNEL,
   COMPOSER_DRAFT_RECORD_HISTORY_CHANNEL,
   COMPOSER_DRAFT_SAVE_CHANNEL,
   NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL,
@@ -1194,7 +1435,6 @@ import {
   MCP_CONNECTION_PWRGIT_CONNECT_CHANNEL,
   MCP_CONNECTION_PWRGIT_OPEN_CHANNEL,
   MCP_CONNECTION_PWRGIT_DOWNLOAD_CHANNEL,
-  MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL,
   MCP_CONNECTION_BOAT_CONNECT_CHANNEL,
   MCP_CONNECTION_BOAT_OPEN_CHANNEL,
   MCP_CONNECTION_BOAT_SIGN_IN_CANCEL_CHANNEL,
@@ -1205,6 +1445,7 @@ import {
   MCP_CONNECTION_SET_BOAT_CLEANUP_ON_PR_CLOSE_CHANNEL,
   MCP_CONNECTION_SET_BOAT_SANDBOX_POLICY_CHANNEL,
   MCP_CONNECTION_AUTHORIZE_CHANNEL,
+  MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
   MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL,
   MCP_CONNECTION_CREATE_CHANNEL,
   MCP_CONNECTION_DISCONNECT_CHANNEL,
@@ -1215,10 +1456,8 @@ import {
   MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL,
   MCP_CONNECTION_SET_TOOL_APPROVAL_CHANNEL,
   MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL,
-  MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL,
   MCP_CONNECTION_SET_LINEAR_PASTE_IMAGES_CHANNEL,
   MCP_CONNECTION_FETCH_LINEAR_PASTED_IMAGES_CHANNEL,
-  MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL,
   MCP_CONNECTION_LIST_TOOLS_CHANNEL,
   MCP_CONNECTION_READ_IPC_BEARER_TOKEN_STATE_CHANNEL,
   MCP_CONNECTION_SET_THREAD_CHANNEL,
@@ -1226,9 +1465,13 @@ import {
   MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL,
   MCP_CONNECTION_UPDATE_CHANNEL,
   MCP_CONNECTION_PROBE_CHANNEL,
+  MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
+  MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL,
   MESSAGING_APPROVE_PAIRING_CHANNEL,
   MESSAGING_CLEAR_DEFAULT_AGENT_CHANNEL,
   MESSAGING_GENERATE_PAIRING_TOKEN_CHANNEL,
@@ -1274,6 +1517,10 @@ import {
   NAVIGATION_PICK_REFERENCE_FROM_DISK_CHANNEL,
   NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL,
   NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
+  NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL,
+  NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
+  NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL,
+  NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL,
   NAVIGATION_RECORD_MODEL_SETTINGS_RECENT_CHANNEL,
   NAVIGATION_RECORD_RECENT_FILE_REFERENCES_CHANNEL,
   NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
@@ -1282,6 +1529,8 @@ import {
   NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL,
   TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL,
   TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL,
+  TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL,
+  TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL,
   NAVIGATION_REFRESH_DIRECTORY_GIT_STATUSES_CHANNEL,
   NAVIGATION_RESOLVE_EDIT_COMMIT_STATES_CHANNEL,
   NAVIGATION_LIST_WORKTREE_OTHER_CHANGES_CHANNEL,
@@ -1315,6 +1564,11 @@ import {
   NAVIGATION_SET_THREAD_MONITOR_JOB_SUGGESTIONS_CHANNEL,
   NAVIGATION_SET_THREAD_JOB_MONITOR_CREATION_CHANNEL,
   NAVIGATION_SET_THREAD_PIN_CHANNEL,
+  NAVIGATION_SET_THREAD_SETTLED_CHANNEL,
+  NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL,
+  WINDOW_UNDO_THREAD_ACTION_CHANNEL,
+  NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL,
+  NAVIGATION_SET_THREAD_SNOOZE_CHANNEL,
   NAVIGATION_SET_THREAD_REACTION_CHANNEL,
   NAVIGATION_SET_THREAD_LOCK_CHANNEL,
   NAVIGATION_SET_THREAD_CHECKOUT_HIBERNATION_CHANNEL,
@@ -1328,8 +1582,8 @@ import {
   NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL,
   NAVIGATION_SET_ELIGIBLE_THREADS_PR_AUTO_DISPATCH_CHANNEL,
   NAVIGATION_RESET_DIRECTORY_LAUNCHPAD_CHANNEL,
-  OWNER_REQUEST_CHANNEL,
   NAVIGATION_QUERY_RELEASE_CHANNEL,
+  NAVIGATION_PROJECT_PROOF_CHANNEL,
   NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL,
   NAVIGATION_REMOVE_DIRECTORY_CHANNEL,
   NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL,
@@ -1345,6 +1599,7 @@ import {
   APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
   QUIT_BLOCKERS_READ_CHANNEL,
   QUIT_BLOCKER_REVEAL_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_DELETE_CHANNEL,
   PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL,
   PROFILES_LIST_CHANNEL,
@@ -1360,6 +1615,12 @@ import {
   LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -1381,6 +1642,7 @@ import {
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
@@ -1392,10 +1654,12 @@ import {
   SETTINGS_REPLACE_SECRET_CHANNEL,
   SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL,
   SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+  SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
   SETTINGS_TEST_CREDENTIALS_CHANNEL,
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
   SETTINGS_WRITE_CONFIG_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCES_CHANNEL,
   THREAD_MIGRATION_LIST_SOURCE_THREADS_CHANNEL,
   THREAD_MIGRATION_RETRY_CHANNEL,
@@ -1428,6 +1692,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -1522,13 +1787,20 @@ recordStartupProfileRendererEvent("preload-start", {
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 
-const subscribeToAgentEvent = createEventSubscriptionMultiplexer<AgentEvent>(
+const subscribeToAgentEvent = subscribeToDecodedAgentEvents(
   (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, payload: AgentEvent) =>
-      callback(payload);
+    const generation = crypto.randomUUID();
+    const listener = (_event: Electron.IpcRendererEvent, frame: PlanStreamFrame, sourceGeneration?: string) => {
+      if (sourceGeneration !== undefined && sourceGeneration !== generation) return;
+      callback(frame);
+    };
     ipcRenderer.on(AGENT_EVENT_CHANNEL, listener);
+    void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, true)
+      .catch((error) => recordPreloadLog("warn", "Could not enable compact plan delivery", String(error)));
     return () => {
       ipcRenderer.off(AGENT_EVENT_CHANNEL, listener);
+      void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, false)
+        .catch((error) => recordPreloadLog("warn", "Could not close compact plan delivery", String(error)));
     };
   },
 );
@@ -1544,6 +1816,7 @@ const desktopApi = Object.freeze({
     audio: (id, pcm) => ipcRenderer.invoke(DICTATION_AUDIO_CHANNEL, id, pcm),
     finish: (id) => ipcRenderer.invoke(DICTATION_FINISH_CHANNEL, id),
     cancel: (id) => ipcRenderer.invoke(DICTATION_CANCEL_CHANNEL, id),
+    installAppleAssets: () => ipcRenderer.invoke(DICTATION_INSTALL_APPLE_ASSETS_CHANNEL),
     onEvent: (callback) => {
       const listener = (_event: Electron.IpcRendererEvent, value: DictationEvent) => callback(value);
       ipcRenderer.on(DICTATION_EVENT_CHANNEL, listener);
@@ -1554,6 +1827,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke("thread:dependencies", request),
   manageThreadPrWatches: async (request: import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesRequest): Promise<import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesResponse> =>
     await ipcRenderer.invoke("thread:prWatches", request),
+  listPullRequestArtifacts: async (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsRequest,
+  ): Promise<import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsResponse> =>
+    await ipcRenderer.invoke("pwragent:pull-request-artifacts:list", request),
+  publishPullRequestReviewArtifact: async (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactRequest,
+  ): Promise<import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactResponse> =>
+    await ipcRenderer.invoke("pwragent:pull-request-artifacts:publish-review", request),
   manageThreadPendingWakes: async (request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest): Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse> =>
     await ipcRenderer.invoke("thread:pendingWakes", request),
   nativeVoiceCapability: () => ipcRenderer.invoke(NATIVE_VOICE_CAPABILITY_CHANNEL),
@@ -1564,7 +1845,7 @@ const desktopApi = Object.freeze({
   analyzeNativeVoiceCamera: (request: VoiceCameraFrame) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_FRAME_CHANNEL, request),
   checkNativeVoiceCameraRepeat: (request: VoiceCameraRepeatCheck) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_REPEAT_CHANNEL, request),
   sendNativeVoiceText: (request: NativeVoiceText) => ipcRenderer.invoke(NATIVE_VOICE_TEXT_CHANNEL, request),
-  openVoiceManager: (): Promise<OpenVoiceManagerResponse> => ipcRenderer.invoke(NATIVE_VOICE_OPEN_MANAGER_CHANNEL),
+  respondToNativeVoice: (request: NativeVoiceResponse): Promise<void> => ipcRenderer.invoke(NATIVE_VOICE_RESPOND_CHANNEL, request),
   publishOperatorFocus: (focus: OperatorFocusSnapshot): Promise<void> => ipcRenderer.invoke(OPERATOR_FOCUS_PUBLISH_CHANNEL, focus),
   onNativeVoiceEvent: (callback: (event: NativeVoiceEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, notification: NativeVoiceEvent) => callback(notification);
@@ -1607,6 +1888,10 @@ const desktopApi = Object.freeze({
     request: AuthorizeMcpConnectionRequest,
   ): Promise<AuthorizeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_AUTHORIZE_CHANNEL, request),
+  submitMcpAuthorizationCallback: async (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ): Promise<SubmitMcpAuthorizationCallbackResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL, request),
   cancelMcpConnectionAuthorization: async (
     request: CancelMcpConnectionAuthorizationRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -1627,6 +1912,10 @@ const desktopApi = Object.freeze({
     request: ProbeMcpConnectionRequest,
   ): Promise<ProbeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_PROBE_CHANNEL, request),
+  resolveMcpConnectionIcons: async (
+    request: ResolveMcpConnectionIconsRequest = {},
+  ): Promise<ResolveMcpConnectionIconsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL, request),
   testMcpStdioConnection: async (
     request: TestMcpStdioConnectionRequest,
   ): Promise<TestMcpStdioConnectionResponse> =>
@@ -1639,6 +1928,18 @@ const desktopApi = Object.freeze({
     request: TestGithubMcpConnectionRequest,
   ): Promise<TestGithubMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_GITHUB_TEST_CHANNEL, request),
+  scanAgentMcpConfigs: async (
+    request: ScanAgentMcpConfigsRequest = {},
+  ): Promise<ScanAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL, request),
+  copyAgentMcpConfig: async (
+    request: CopyAgentMcpConfigRequest,
+  ): Promise<CopyAgentMcpConfigResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL, request),
+  copyAgentMcpConfigs: async (
+    request: CopyAgentMcpConfigsRequest,
+  ): Promise<CopyAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL, request),
   setMcpConnectionEnabled: async (
     request: SetMcpConnectionEnabledRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -1658,15 +1959,6 @@ const desktopApi = Object.freeze({
     request: SetMcpConnectionProjectToolApprovalRequest,
   ): Promise<MutateMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL, request),
-  setSandboxerTransport: async (request: SetSandboxerTransportRequest): Promise<MutateMcpConnectionResponse> =>
-    await ipcRenderer.invoke(MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL, request),
-  setSandboxerCleanupOnPrClose: async (
-    request: SetSandboxerCleanupOnPrCloseRequest,
-  ): Promise<MutateMcpConnectionResponse> =>
-    await ipcRenderer.invoke(
-      MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL,
-      request,
-    ),
   connectBoat: async (request: ConnectBoatRequest): Promise<MutateMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_BOAT_CONNECT_CHANNEL, request),
   startBoatSignIn: async (method: BoatSignInMethod): Promise<MutateMcpConnectionResponse> =>
@@ -1737,10 +2029,6 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(MCP_CONNECTION_PWRGIT_OPEN_CHANNEL),
   openPwrGitDownload: async (): Promise<OpenPwrGitResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_PWRGIT_DOWNLOAD_CHANNEL),
-  openSandboxerLink: async (
-    target: SandboxerLinkTarget,
-  ): Promise<OpenSandboxerLinkResponse> =>
-    await ipcRenderer.invoke(MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL, { target }),
   readPwrSuiteInstaller: async (
     app: PwrSuiteAppId,
   ): Promise<PwrSuiteInstallerState> =>
@@ -1872,6 +2160,22 @@ const desktopApi = Object.freeze({
   },
   installAppUpdate: async (): Promise<AppUpdateInstallResult> =>
     await ipcRenderer.invoke(APP_UPDATE_INSTALL_CHANNEL),
+  cancelAppUpdateInstall: async (): Promise<boolean> =>
+    await ipcRenderer.invoke(APP_UPDATE_CANCEL_INSTALL_CHANNEL),
+  readAppUpdateInstallProgress: async (): Promise<AppUpdateInstallProgress | null> =>
+    await ipcRenderer.invoke(APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL),
+  onAppUpdateInstallProgress: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppUpdateInstallProgress | null,
+    ) => callback(payload);
+    ipcRenderer.on(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL, listener);
+    };
+  },
   listAutomations: async (
     request?: ListAutomationsRequest,
   ): Promise<ListAutomationsResponse> =>
@@ -1980,6 +2284,10 @@ const desktopApi = Object.freeze({
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ): Promise<GraduateDesktopBootstrapConfigToProfileResponse> =>
     await ipcRenderer.invoke(PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL, request),
+  activateGraduatedBootstrapProfile: async (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ): Promise<ActivateGraduatedBootstrapProfileResponse> =>
+    await ipcRenderer.invoke(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL, request),
   writeSecretsToProfile: async (
     request: WriteDesktopSecretsToProfileRequest,
   ): Promise<WriteDesktopSecretsToProfileResponse> =>
@@ -2022,6 +2330,22 @@ const desktopApi = Object.freeze({
     request?: ReadFederationHealthRequest,
   ): Promise<ReadFederationHealthResponse> =>
     await ipcRenderer.invoke(FEDERATION_GET_HEALTH_CHANNEL, request),
+  readOutpostHostPolicy: async (request: ReadOutpostHostPolicyRequest): Promise<ReadOutpostHostPolicyResponse> =>
+    await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
+  readOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL),
+  reconcileOutpostModelProxies: async (options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL, options),
+  setOutpostModelProxyPlaceholder: async (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ): Promise<SetOutpostModelProxyPlaceholderResponse> =>
+    await ipcRenderer.invoke(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL, request),
+  triggerOutpostUpdate: async (
+    request: TriggerOutpostUpdateRequest,
+  ): Promise<TriggerOutpostUpdateResponse> =>
+    await ipcRenderer.invoke(FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL, request),
+  remoteProject: ((instanceId, request) =>
+    ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (
     request?: ReadFederationInstanceLoadRequest,
   ): Promise<ReadFederationInstanceLoadResponse> =>
@@ -2052,6 +2376,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL, request),
   retryThreadHandoffNow: async (request: RetryThreadHandoffNowRequest): Promise<void> =>
     await ipcRenderer.invoke(FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL, request),
+  stopThreadHandoffWait: async (request: StopThreadHandoffWaitRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL, request),
   onThreadHandoffProgress: (
     callback: (progress: ThreadHandoffProgress) => void,
   ): (() => void) => {
@@ -2062,6 +2388,42 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
     return () => {
       ipcRenderer.off(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
+    };
+  },
+  startThreadEvacuation: async (
+    request: StartThreadEvacuationRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_START_CHANNEL, request),
+  cancelThreadEvacuation: async (request: ThreadEvacuationIdRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_CANCEL_CHANNEL, request),
+  retryFailedThreadEvacuation: async (
+    request: ThreadEvacuationIdRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL, request),
+  readThreadEvacuation: async (): Promise<ThreadEvacuationSnapshot | null> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_SNAPSHOT_CHANNEL),
+  onThreadEvacuationUpdated: (
+    callback: (snapshot: ThreadEvacuationSnapshot) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: ThreadEvacuationSnapshot,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    };
+  },
+  onOpenEvacuation: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { quitWhenDone?: boolean; targetInstanceId?: string },
+    ) => callback(payload ?? {});
+    ipcRenderer.on(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
     };
   },
   pushComposerFile: async (
@@ -2104,6 +2466,77 @@ const desktopApi = Object.freeze({
     request: ConfigureFederationTailscaleRequest,
   ): Promise<ConfigureFederationTailscaleResponse> =>
     await ipcRenderer.invoke(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL, request),
+  openFederationTailscaleLink: async (
+    request: OpenFederationTailscaleLinkRequest,
+  ): Promise<OpenFederationTailscaleLinkResponse> =>
+    await ipcRenderer.invoke(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL, request),
+  startFederationPairing: async (
+    request?: StartFederationPairingRequest,
+  ): Promise<StartFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_START_CHANNEL, request),
+  updateFederationPairing: async (
+    request: UpdateFederationPairingRequest,
+  ): Promise<UpdateFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_UPDATE_CHANNEL, request),
+  cancelFederationPairing: async (
+    request?: CancelFederationPairingRequest,
+  ): Promise<CancelFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CANCEL_CHANNEL, request),
+  readFederationPairing: async (
+    request?: ReadFederationPairingRequest,
+  ): Promise<ReadFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_READ_CHANNEL, request),
+  listFederationPairCandidates: async (
+    request?: ListFederationPairCandidatesRequest,
+  ): Promise<ListFederationPairCandidatesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL, request),
+  claimFederationPairing: async (
+    request: ClaimFederationPairingRequest,
+  ): Promise<ClaimFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CLAIM_CHANNEL, request),
+  checkFederationRoutes: async (
+    request?: CheckFederationRoutesRequest,
+  ): Promise<CheckFederationRoutesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_CHECK_ROUTES_CHANNEL, request),
+  onFederationPairingEvent: (
+    callback: (event: FederationPairingEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    };
+  },
+  onFederationPairClaimProgress: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairClaimProgressEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    };
+  },
+  consumeFederationPairingDeepLink: async (): Promise<{
+    payload: FederationPairingDeepLinkPayload | null;
+  }> => await ipcRenderer.invoke(FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL),
+  onFederationPairingDeepLink: (
+    callback: (payload: FederationPairingDeepLinkPayload) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingDeepLinkPayload,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
+    };
+  },
   setCelestialIcon: async (
     request: SetCelestialIconRequest,
   ): Promise<SetCelestialIconResponse> =>
@@ -2272,6 +2705,16 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(RESEARCH_UPDATE_CHANNEL, request),
   openResearchEvidence: async (request: ResearchEvidenceRequest): Promise<OpenPathResponse> =>
     await ipcRenderer.invoke(RESEARCH_OPEN_EVIDENCE_CHANNEL, request),
+  readResearchDecisionsStatus: async (): Promise<DecisionProvidersReadiness> =>
+    await ipcRenderer.invoke(RESEARCH_DECISIONS_STATUS_CHANNEL),
+  readResearchDecisions: async (request: ResearchDecisionsRequest): Promise<ResearchDecisionsSnapshot> =>
+    await ipcRenderer.invoke(RESEARCH_DECISIONS_CHANNEL, request),
+  readResearchDecisionBatch: async (request: ResearchDecisionBatchRequest): Promise<DecisionsRailBatchPage> =>
+    await ipcRenderer.invoke(RESEARCH_DECISION_BATCH_CHANNEL, request),
+  actOnResearchDecisionBatch: async (request: ResearchDecisionBatchActionRequest): Promise<DecisionsRailBatchActionResult> =>
+    await ipcRenderer.invoke(RESEARCH_DECISION_BATCH_ACTION_CHANNEL, request),
+  openResearchDecisionResults: async (request: ResearchDecisionOpenResultsRequest): Promise<DecisionsRailOpenResultsResult> =>
+    await ipcRenderer.invoke(RESEARCH_DECISION_OPEN_RESULTS_CHANNEL, request),
   onResearchChanged: (callback: (change: ResearchChange) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, change: ResearchChange) => callback(change);
     ipcRenderer.on(RESEARCH_CHANGED_EVENT_CHANNEL, listener);
@@ -2314,11 +2757,11 @@ const desktopApi = Object.freeze({
   listBackends: async (
     request?: ListBackendsRequest
   ): Promise<ListBackendsResponse> =>
-    await invokeWithStartupProfileTiming(
+    unwrapNavigationRead<ListBackendsResponse>(await invokeWithStartupProfileTiming(
       "listBackends",
       BACKEND_LIST_CHANNEL,
       request,
-    ),
+    )),
   listAcpAgents: async (
     request?: ListAcpAgentSettingsRequest,
   ): Promise<ListAcpAgentSettingsResponse> =>
@@ -2326,6 +2769,12 @@ const desktopApi = Object.freeze({
   antigravitySetup: (request: import("../shared/antigravity-setup").AntigravitySetupRequest):
     Promise<import("../shared/antigravity-setup").AntigravitySetupResult> =>
     ipcRenderer.invoke(ANTIGRAVITY_SETUP_CHANNEL, request),
+  grokSetup: (request: import("../shared/grok-setup").GrokSetupRequest):
+    Promise<import("../shared/grok-setup").GrokSetupResult> =>
+    ipcRenderer.invoke(GROK_SETUP_CHANNEL, request),
+  opencodeSetup: (request: import("../shared/opencode-setup").OpenCodeSetupRequest):
+    Promise<import("../shared/opencode-setup").OpenCodeSetupResult> =>
+    ipcRenderer.invoke(OPENCODE_SETUP_CHANNEL, request),
   startProviderCatalogRefresh: async (): Promise<ProviderCatalogRefreshState> =>
     await ipcRenderer.invoke(PROVIDER_CATALOG_REFRESH_START_CHANNEL),
   cancelProviderCatalogRefresh: async (
@@ -2355,6 +2804,12 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(TOKEN_MISER_READ_USAGE_CHANNEL),
   discoverGithubEnterpriseAccounts: async (): Promise<GithubEnterpriseDiscovery> =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
+  discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
+    await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
+  managedEmbeddings: async (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ): Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null> =>
+    await ipcRenderer.invoke(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, action),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>
@@ -2372,6 +2827,24 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  factoryPrompt: async (
+    request: import("@pwragent/shared/prompt-template").PromptCommand,
+  ): Promise<import("@pwragent/shared/prompt-template").PromptCommandResult> =>
+    await ipcRenderer.invoke(FACTORY_PROMPT_CHANNEL, request),
+  factoryRouting: async (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
+    await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
+  listSavedPrompts: async (
+    request: SavedPromptsListRequest,
+  ): Promise<SavedPromptsListResult> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_LIST_CHANNEL, request),
+  saveSavedPrompt: async (
+    request: SavedPromptSaveRequest,
+  ): Promise<SavedPrompt> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_SAVE_CHANNEL, request),
+  deleteSavedPrompt: async (request: SavedPromptDeleteRequest): Promise<void> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_DELETE_CHANNEL, request),
   onKeybindingsChanged: (
     callback: (snapshot: KeybindingsSnapshot) => void,
   ): (() => void) => {
@@ -2406,6 +2879,30 @@ const desktopApi = Object.freeze({
     request: ClearDesktopSettingsSecretRequest,
   ): Promise<DesktopSettingsSecretWriteResponse> =>
     await ipcRenderer.invoke(SETTINGS_CLEAR_SECRET_CHANNEL, request),
+  createApiKey: async (
+    request: CreateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_CREATE_CHANNEL, request),
+  updateApiKey: async (
+    request: UpdateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_UPDATE_CHANNEL, request),
+  rotateApiKey: async (
+    request: RotateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_ROTATE_CHANNEL, request),
+  deleteApiKey: async (
+    request: DeleteApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_DELETE_CHANNEL, request),
+  promoteLegacyApiKey: async (
+    request: PromoteLegacyApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL, request),
+  testApiKey: async (
+    request: TestApiKeyRequest,
+  ): Promise<TestApiKeyResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_TEST_CHANNEL, request),
   readManagedCodexTrackTags: async (): Promise<ManagedCodexTrackLookup | undefined> =>
     await ipcRenderer.invoke(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL),
   refreshCodexDiscovery: async (
@@ -2433,6 +2930,13 @@ const desktopApi = Object.freeze({
   ): Promise<StartDesktopCodexAuthProfileLoginResponse> =>
     await ipcRenderer.invoke(
       SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+      request,
+    ),
+  cancelCodexAuthProfileLogin: async (
+    request: { profile: string },
+  ): Promise<{ profile: string; cancelled: boolean }> =>
+    await ipcRenderer.invoke(
+      SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
       request,
     ),
   checkCodexAuthProfileStatus: async (
@@ -2524,6 +3028,8 @@ const desktopApi = Object.freeze({
     request: OpenDesktopApplicationRequest,
   ): Promise<OpenDesktopApplicationResponse> =>
     await ipcRenderer.invoke(APPLICATION_OPEN_CHANNEL, request),
+  applicationWorkspaceExists: async (request: PeerApplicationWorkspaceRequest): Promise<boolean> =>
+    await ipcRenderer.invoke(APPLICATION_WORKSPACE_EXISTS_CHANNEL, request),
   readApplications: async (
     request: ReadDesktopApplicationsRequest,
   ): Promise<ReadDesktopApplicationsResponse> =>
@@ -2540,10 +3046,18 @@ const desktopApi = Object.freeze({
     request: ResolveTranscriptFilesRequest,
   ): Promise<ResolveTranscriptFilesResponse> =>
     await ipcRenderer.invoke(TRANSCRIPT_FILES_RESOLVE_CHANNEL, request),
+  revealSavedMarkdownCopy: async (id: string): Promise<boolean> =>
+    await ipcRenderer.invoke(MARKDOWN_COPY_REVEAL_CHANNEL, id),
+  saveMarkdownCopy: async (request: SaveMarkdownCopyRequest): Promise<SavedMarkdownCopy | false> =>
+    await ipcRenderer.invoke(MARKDOWN_COPY_SAVE_CHANNEL, request),
   readMarkdownFile: async (
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
     await ipcRenderer.invoke(MARKDOWN_FILE_READ_CHANNEL, request),
+  savePlanToWorkspace: async (
+    request: SavePlanToWorkspaceRequest,
+  ): Promise<SavePlanToWorkspaceResponse> =>
+    await ipcRenderer.invoke(PLAN_SAVE_TO_WORKSPACE_CHANNEL, request),
   readHtmlPreviewAssets: async (
     request: ReadHtmlPreviewAssetsRequest,
   ): Promise<ReadHtmlPreviewAssetsResponse> =>
@@ -2762,8 +3276,104 @@ const desktopApi = Object.freeze({
       APP_SERVER_READ_THREAD_CHANNEL,
       request,
     ),
+  workflow: async (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => await ipcRenderer.invoke(WORKFLOW_CHANNEL, request),
+  dreaming: async (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    await ipcRenderer.invoke(DREAMING_CHANNEL, request),
+  readDreamingSchedule: async () => await ipcRenderer.invoke(DREAMING_SCHEDULE_CHANNEL),
+  readAutomationSavings: async (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
+    await ipcRenderer.invoke(AUTOMATION_SAVINGS_CHANNEL, request),
   readUsageActivity: async (request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>
     await ipcRenderer.invoke(USAGE_ACTIVITY_READ_CHANNEL, request),
+  factoryLanding: async (request: unknown): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
+  factoryAdmission: async (request: unknown): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
+  factoryAutopilot: async <C extends FactoryAutopilotCommand>(request: C): Promise<FactoryAutopilotCommandResult<C>> =>
+    await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
+  factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
+    await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
+  readFactoryLinearScopeOptions: async (teamKey?: string): Promise<FactoryLinearScopeOptions> =>
+    await ipcRenderer.invoke(FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, teamKey),
+  readFactoryAtlassianScopeOptions: async (site?: string): Promise<FactoryAtlassianScopeOptions> =>
+    await ipcRenderer.invoke(FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL, site),
+  mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
+  listFactoryQueueSnoozes: (): Promise<FactoryQueueSnoozeRecord[]> => ipcRenderer.invoke(FACTORY_LIST_SNOOZES_CHANNEL),
+  snoozeFactoryPullRequest: (request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord> => ipcRenderer.invoke(FACTORY_SNOOZE_PR_CHANNEL, request),
+  unsnoozeFactoryPullRequest: (request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }> => ipcRenderer.invoke(FACTORY_UNSNOOZE_PR_CHANNEL, request),
+  markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
+  readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
+  searchFactoryRemotePullRequests: (request: FactoryRemotePrSearchRequest): Promise<FactoryRemotePrSearchResult> => ipcRenderer.invoke(FACTORY_REMOTE_PR_SEARCH_CHANNEL, request),
+  readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
+    await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
+  readFactoryLocalItems: (request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> =>
+    ipcRenderer.invoke(FACTORY_READ_LOCAL_ITEMS_CHANNEL, request),
+  advanceFactoryLocalStep: (request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> =>
+    ipcRenderer.invoke(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, request),
+  openFactoryLocalPullRequest: (request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload> =>
+    ipcRenderer.invoke(FACTORY_OPEN_LOCAL_PR_CHANNEL, request),
+  controlFactoryThreadContinuation: (
+    request: FactoryControlThreadContinuationRequest,
+  ): Promise<FactoryControlThreadContinuationResult> =>
+    ipcRenderer.invoke(FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, request),
+  listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
+    ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
+  readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
+    ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
+  saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>
+    ipcRenderer.invoke(FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, library),
+  readFactoryFederationPolicies: (
+    request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesResponse> =>
+    ipcRenderer.invoke(FACTORY_READ_FEDERATION_POLICIES_CHANNEL, request),
+  setFactoryPeerAutopilotMode: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetPeerAutopilotModeRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactorySetPeerAutopilotModeResponse> =>
+    ipcRenderer.invoke(FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, request),
+  setFactoryRefineryHost: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
+  ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
+    ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
+  openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
+  openFactorySettings: (
+    request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
+  ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_SETTINGS_CHANNEL, request),
+  readFactorySettingsReturn: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_READ_SETTINGS_RETURN_CHANNEL),
+  completeFactorySettingsReturn: (returnToFactory: boolean): Promise<void> =>
+    ipcRenderer.invoke(FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, returnToFactory),
+  takeFactorySettingsRestore: (): Promise<
+    import("@pwragent/shared/factory-settings-return").FactoryReturnState | null
+  > => ipcRenderer.invoke(FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL),
+  onFactorySettingsRestoreReady: (callback: () => void): (() => void) => {
+    const listener = (): void => {
+      callback();
+    };
+    ipcRenderer.on(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FACTORY_SETTINGS_RESTORE_READY_CHANNEL, listener);
+    };
+  },
+  listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
+  openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
+  onFactoryUiCommand: (
+    callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand,
+    ): void => {
+      callback(command);
+    };
+    ipcRenderer.on(FACTORY_UI_COMMAND_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FACTORY_UI_COMMAND_CHANNEL, listener);
+    };
+  },
+  reportFactoryUiCommandResult: async (
+    result: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommandResult,
+  ): Promise<void> =>
+    await ipcRenderer.invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, result),
   readThreadFamilyPricing: async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> =>
     await ipcRenderer.invoke(THREAD_FAMILY_PRICING_READ_CHANNEL, request),
   analyzeUsageActivity: async (request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> =>
@@ -2888,6 +3498,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, confirmedObjective, action: "clear" }),
   cancelThreadGoalActivation: async (threadId: string) =>
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, action: "cancel" }),
+  readMcpApp: async (request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> =>
+    await ipcRenderer.invoke(AGENT_READ_MCP_APP_CHANNEL, request),
+  callMcpAppTool: async (request: CallMcpAppToolRequest): Promise<unknown> =>
+    await ipcRenderer.invoke(AGENT_CALL_MCP_APP_TOOL_CHANNEL, request),
   listThreadMcpServers: async (
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> =>
@@ -2904,6 +3518,8 @@ const desktopApi = Object.freeze({
     request: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> =>
     await ipcRenderer.invoke(CODEX_MCP_SERVERS_RELOAD_CHANNEL, request),
+  signInThreadMcpServer: async (request: SignInThreadMcpServerRequest): Promise<void> =>
+    await ipcRenderer.invoke(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, request),
   startCodexMcpServerLogin: async (
     request: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> =>
@@ -2932,6 +3548,10 @@ const desktopApi = Object.freeze({
     request: ReleaseQueuedTurnRequest,
   ): Promise<ReleaseQueuedTurnResponse> =>
     await ipcRenderer.invoke(AGENT_RELEASE_QUEUED_TURN_CHANNEL, request),
+  controlThreadTurnRecovery: async (
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse> =>
+    await ipcRenderer.invoke(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL, request),
   moveQueuedTurn: async (
     request: MoveQueuedTurnRequest,
   ): Promise<MoveQueuedTurnResponse> =>
@@ -2958,6 +3578,10 @@ const desktopApi = Object.freeze({
     request: ResolveThreadTodoRequest,
   ): Promise<ThreadTodoMutationResponse> =>
     await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_CHANNEL, request),
+  resolveThreadTodosBatch: async (
+    request: ResolveThreadTodoBatchRequest,
+  ): Promise<ResolveThreadTodoBatchResponse> =>
+    await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_BATCH_CHANNEL, request),
   runThreadTodoAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> =>
@@ -3074,6 +3698,19 @@ const desktopApi = Object.freeze({
     request: ScheduledThreadActionIdRequest,
   ): Promise<ScheduledThreadActionMutationResponse> =>
     await ipcRenderer.invoke(SCHEDULED_ACTIONS_SEND_NOW_CHANNEL, request),
+  manageAgentNotifications: async (
+    request: import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsRequest,
+  ): Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsResponse> =>
+    await ipcRenderer.invoke(AGENT_NOTIFICATIONS_MANAGE_CHANNEL, request),
+  onAgentNotificationsChanged: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on(AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL, listener);
+    };
+  },
+  stopThread: async (request: StopThreadRequest): Promise<void> =>
+    await ipcRenderer.invoke(AGENT_STOP_THREAD_CHANNEL, request),
   interruptTurn: async (
     request: InterruptTurnRequest
   ): Promise<InterruptTurnResponse> =>
@@ -3102,20 +3739,16 @@ const desktopApi = Object.freeze({
     request: UndoThreadRewindRequest,
   ): Promise<UndoThreadRewindResponse> =>
     await ipcRenderer.invoke(AGENT_UNDO_THREAD_REWIND_CHANNEL, request),
+  isClaudeResumeSessionMissing: async (request: { threadId: string }): Promise<boolean> =>
+    await ipcRenderer.invoke(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL, request),
   continueClaudeThreadInNewSession: async (
     request: { threadId: string },
   ): Promise<{ threadId: string }> =>
     await ipcRenderer.invoke(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL, request),
   signInClaude: async (): Promise<void> => await ipcRenderer.invoke(AGENT_SIGN_IN_CLAUDE_CHANNEL),
+  cancelClaudeSignIn: async (): Promise<void> => await ipcRenderer.invoke(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL),
   claudeGateway: async (request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> =>
     await ipcRenderer.invoke(AGENT_CLAUDE_GATEWAY_CHANNEL, request),
-  configureGrokWorkflowBudget: async (
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ): Promise<ConfigureGrokWorkflowBudgetResponse> =>
-    await ipcRenderer.invoke(
-      AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
-      request,
-    ),
   setThreadExecutionMode: async (
     request: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> =>
@@ -3207,6 +3840,23 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL, request),
   terminateBackgroundTerminal: async (request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> =>
     await ipcRenderer.invoke(AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL, request),
+  approveGuardianDeniedAction: async (
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> =>
+    await ipcRenderer.invoke(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL, request),
+  readCodexTokenMiserHookConsent: async (
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL, options),
+  decideCodexTokenMiserHookConsent: async (
+    id: string,
+    decision: "approve" | "continue",
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL, id, decision),
+  listCodexHooks: async (
+    request?: ListCodexHooksRequest,
+  ): Promise<ListCodexHooksResponse> =>
+    await ipcRenderer.invoke(AGENT_LIST_CODEX_HOOKS_CHANNEL, request),
   stopCodexEnvironmentAction: async (
     request: StopCodexEnvironmentActionRequest,
   ): Promise<StopCodexEnvironmentActionResponse> =>
@@ -3236,7 +3886,7 @@ const desktopApi = Object.freeze({
   ): Promise<SaveCodexEnvironmentDocumentResponse> =>
     await ipcRenderer.invoke(CODEX_ENVIRONMENT_EDITOR_SAVE_CHANNEL, request),
   submitServerRequest: async (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ): Promise<SubmitServerRequestResponse> =>
     await ipcRenderer.invoke(AGENT_SUBMIT_SERVER_REQUEST_CHANNEL, request),
   trustCodexProject: async (
@@ -3253,13 +3903,13 @@ const desktopApi = Object.freeze({
       NAVIGATION_SNAPSHOT_CHANNEL,
       request,
     ),
-  getNavigationQueryPage: async (
-    request: NavigationQueryRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueryPage> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueryPage", params: request }, consumerId)),
+  readCollection,
+  describePwf3Thread,
+  ...desktopNavigationReads(),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
+  getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>
+    await ipcRenderer.invoke(NAVIGATION_PROJECT_PROOF_CHANNEL, view, token),
   releaseNavigationAttentionView: async (request: NavigationAttentionViewReleaseRequest): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL, request),
   markNavigationDirectorySeen: async (request: MarkNavigationDirectorySeenRequest): Promise<MarkNavigationDirectorySeenResponse> =>
@@ -3268,21 +3918,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(NAVIGATION_REMOVE_DIRECTORY_CHANNEL, request),
   setProjectCheckoutGroup: async (request: SetProjectCheckoutGroupRequest): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL, request),
-  getNavigationLaunchpadConfig: async (
-    request: NavigationLaunchpadConfigRequest,
-    consumerId?: string,
-  ): Promise<NavigationLaunchpadConfigResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationLaunchpadConfig", params: request }, consumerId)),
-  getNavigationSelectedDetail: async (
-    request: NavigationSelectedDetailRequest,
-    consumerId?: string,
-  ): Promise<NavigationSelectedDetailResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationSelectedDetail", params: request }, consumerId)),
-  getNavigationQueueProjection: async (
-    request: NavigationQueueProjectionRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueueProjection> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueueProjection", params: request }, consumerId)),
+  preflightMoveProject: async (request: MoveProjectPreflightRequest): Promise<MoveProjectPreflightResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, request),
+  moveProject: async (request: MoveProjectRequest): Promise<MoveProjectResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_MOVE_PROJECT_CHANNEL, request),
   getNavigationSnapshotTransport: async (
     request: GetNavigationSnapshotTransportRequest,
   ): Promise<NavigationSnapshotTransportResponse> =>
@@ -3358,6 +3997,20 @@ const desktopApi = Object.freeze({
     request: SetThreadPinRequest,
   ): Promise<SetThreadPinResponse> =>
     await ipcRenderer.invoke(NAVIGATION_SET_THREAD_PIN_CHANNEL, request),
+  undoThreadPlacement: async (request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL, request),
+  setThreadSettled: async (
+    request: SetThreadSettledRequest,
+  ): Promise<SetThreadSettledResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_SET_THREAD_SETTLED_CHANNEL, request),
+  settleDirectoryUnpinned: async (
+    request: SettleDirectoryUnpinnedRequest,
+  ): Promise<SettleDirectoryUnpinnedResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL, request),
+  setThreadSnooze: async (
+    request: SetThreadSnoozeRequest,
+  ): Promise<SetThreadSnoozeResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_SET_THREAD_SNOOZE_CHANNEL, request),
   accessAgentMemory: async (request: AgentMemoryRequest): Promise<AgentMemoryResult> =>
     await ipcRenderer.invoke(AGENT_MEMORY_CHANNEL, request),
   setThreadAgent: async (
@@ -3512,6 +4165,20 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL, listener);
     return () => ipcRenderer.off(TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL, listener);
   },
+  setTranscriptForgeReferences: async (
+    request: SetTranscriptForgeReferencesRequest,
+  ): Promise<TranscriptForgeReferenceStatuses> =>
+    await ipcRenderer.invoke(TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL, request),
+  onTranscriptForgeReferenceStatuses: (
+    callback: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      statuses: TranscriptForgeReferenceStatuses,
+    ) => callback(statuses);
+    ipcRenderer.on(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
+    return () => ipcRenderer.off(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
+  },
   probePullRequestPollingAfterReconnect: async (): Promise<void> =>
     await ipcRenderer.invoke(
       NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL,
@@ -3583,6 +4250,26 @@ const desktopApi = Object.freeze({
     request: RunWorktreeReflinkRequest,
   ): Promise<RunWorktreeReflinkResponse> =>
     await ipcRenderer.invoke(WORKTREE_REFLINK_RUN_CHANNEL, request),
+  readProjectForgeLinks: async (
+    request: ReadProjectForgeLinksRequest,
+  ): Promise<ReadProjectForgeLinksResponse> =>
+    await ipcRenderer.invoke(PROJECT_FORGE_LINKS_READ_CHANNEL, request),
+  switchThreadBranch: async (
+    request: SwitchThreadBranchRequest,
+  ): Promise<SwitchThreadBranchResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_SWITCH_BRANCH_CHANNEL, request),
+  readThreadCommitPushPlan: async (
+    request: ReadThreadCommitPushPlanRequest,
+  ): Promise<ReadThreadCommitPushPlanResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL, request),
+  draftThreadCommitMessage: async (
+    request: DraftThreadCommitMessageRequest,
+  ): Promise<DraftThreadCommitMessageResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL, request),
+  commitAndPushThread: async (
+    request: CommitAndPushThreadRequest,
+  ): Promise<CommitAndPushThreadResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_COMMIT_AND_PUSH_CHANNEL, request),
   getGhStatus: async (request?: GetGhStatusRequest): Promise<GhStatus> =>
     await invokeWithStartupProfileTiming(
       "getGhStatus",
@@ -3632,6 +4319,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL, request),
   listComposerDraftLatest: async (request?: ListComposerDraftLatestRequest): Promise<ListComposerDraftLatestResponse> =>
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_LATEST_CHANNEL, request),
+  listSentComposerDrafts: async (request?: ListSentComposerDraftsRequest): Promise<ListSentComposerDraftsResponse> =>
+    await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_SENT_CHANNEL, request),
   pickDirectoryFromDisk: async (): Promise<PickDirectoryFromDiskResponse> =>
     await ipcRenderer.invoke(NAVIGATION_PICK_DIRECTORY_FROM_DISK_CHANNEL),
   pickFileFromDisk: async (): Promise<PickFileFromDiskResponse> =>
@@ -3652,6 +4341,23 @@ const desktopApi = Object.freeze({
       NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
       request,
     ),
+  readTranscriptAudio: async (request: ReadTranscriptAudioRequest): Promise<string> =>
+    await ipcRenderer.invoke(NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, request),
+  renderTranscriptPdfCover: async (
+    request: RenderTranscriptPdfCoverRequest,
+  ): Promise<RenderTranscriptPdfCoverResponse> =>
+    await ipcRenderer.invoke(
+      NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
+      request,
+    ),
+  openTranscriptPdf: async (
+    request: OpenTranscriptPdfRequest,
+  ): Promise<OpenTranscriptPdfResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL, request),
+  readTranscriptPdf: async (
+    request: ReadTranscriptPdfRequest,
+  ): Promise<ReadTranscriptPdfResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL, request),
   listRecentFileReferences: async (
     request: ListRecentFileReferencesRequest = {},
   ): Promise<ListRecentFileReferencesResponse> =>
@@ -3808,6 +4514,11 @@ const desktopApi = Object.freeze({
       ipcRenderer.off(WINDOW_OPEN_SETTINGS_CHANNEL, listener);
     };
   },
+  onUndoThreadActionRequested: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener);
+    return () => { ipcRenderer.off(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener); };
+  },
   onOpenMainViewRequested: (
     callback: (view: WindowOpenMainViewRequest) => void,
   ): (() => void) => {
@@ -3872,6 +4583,7 @@ const desktopApi = Object.freeze({
   getWindowPointerSnapshot: async (): Promise<WindowPointerSnapshot> =>
     await ipcRenderer.invoke(WINDOW_POINTER_SNAPSHOT_CHANNEL),
   onAgentEvent: subscribeToAgentEvent,
+  onAgentEventFrame: subscribeToAgentEventFrames(subscribeToAgentEvent),
   onPrAutoDispatchBudgetChanged: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
   ): (() => void) => {
@@ -3965,18 +4677,6 @@ const desktopApi = Object.freeze({
       ipcRenderer.off(GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL, listener);
     };
   },
-  onManagedGrokSignatureRejected: (
-    callback: (event: ManagedGrokSignatureRejectedEvent) => void,
-  ): (() => void) => {
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      payload: ManagedGrokSignatureRejectedEvent,
-    ) => callback(payload);
-    ipcRenderer.on(MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL, listener);
-    return () => {
-      ipcRenderer.off(MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL, listener);
-    };
-  },
   onManagedRuntimeProgress: (
     callback: (event: ManagedRuntimeProgress) => void,
   ): (() => void) => {
@@ -3991,6 +4691,22 @@ const desktopApi = Object.freeze({
   },
   readManagedRuntimeProgress: async (): Promise<ManagedRuntimeProgress[]> =>
     await ipcRenderer.invoke(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL),
+  readCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_READ_CHANNEL),
+  startCodexUserUpdate: async (offerId?: string): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL, offerId),
+  onCodexUserUpdate: (
+    callback: (state: CodexUserUpdateState) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: CodexUserUpdateState,
+    ) => callback(payload);
+    ipcRenderer.on(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    };
+  },
   onGithubPrAuthenticationFailure: (
     callback: (event: GithubPrAuthenticationFailureEvent) => void,
   ): (() => void) => {
@@ -4010,6 +4726,7 @@ const desktopApi = Object.freeze({
       sidebarTextSize: DesktopTextSize;
       transcriptTextSize: DesktopTextSize;
       calmMotion: boolean;
+      fonts: DesktopAppearanceFonts;
     }) => void,
   ): (() => void) => {
     const listener = (
@@ -4022,8 +4739,14 @@ const desktopApi = Object.freeze({
         sidebarTextSize: DesktopTextSize;
         transcriptTextSize: DesktopTextSize;
         calmMotion: boolean;
+        fonts?: unknown;
       },
-    ) => callback(payload);
+    ) => callback({
+      ...payload,
+      // The family reaches a CSS custom property, so it passes the shared
+      // gate here too, not only where main read it.
+      fonts: normalizeDesktopAppearanceFonts(payload.fonts),
+    });
     ipcRenderer.on(APPEARANCE_CHANGED_EVENT_CHANNEL, listener);
     return () => {
       ipcRenderer.off(APPEARANCE_CHANGED_EVENT_CHANNEL, listener);
@@ -4222,6 +4945,10 @@ const desktopApi = Object.freeze({
     ipcRenderer.send(APP_MENU_POPUP_CHANNEL, request);
   },
   platform: process.platform,
+  systemVersion:
+    typeof process.getSystemVersion === "function"
+      ? process.getSystemVersion()
+      : undefined,
   versions: {
     chrome: process.versions.chrome,
     electron: process.versions.electron,
@@ -4245,6 +4972,7 @@ function readBootstrapAppearance(): {
   sidebarTextSize: DesktopTextSize;
   transcriptTextSize: DesktopTextSize;
   calmMotion: boolean;
+  fonts: DesktopAppearanceFonts;
 } {
   for (const arg of process.argv) {
     if (!arg.startsWith(APPEARANCE_ARG_PREFIX)) continue;
@@ -4291,6 +5019,9 @@ function readBootstrapAppearance(): {
         sidebarTextSize,
         transcriptTextSize,
         calmMotion,
+        // The inline script quotes each family straight into CSS; the
+        // shared gate is what makes that safe.
+        fonts: normalizeDesktopAppearanceFonts(raw?.fonts),
       };
     } catch {
       break;
@@ -4304,6 +5035,7 @@ function readBootstrapAppearance(): {
     sidebarTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
     transcriptTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
     calmMotion: false,
+    fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
   };
 }
 const bootstrapAppearance = readBootstrapAppearance();

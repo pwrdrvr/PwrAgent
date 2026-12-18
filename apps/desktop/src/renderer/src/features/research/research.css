@@ -8,14 +8,16 @@
 .research-notice { color: var(--text-secondary); font-size: 11px; line-height: 1.55; padding: 6px 8px; border-left: 2px solid var(--accent-border); background: var(--bg-panel-hover); border-radius: 4px; }
 .research-error { color: var(--danger-text); font-size: 12px; line-height: 1.5; }
 .research-objective { color: var(--text-primary); font-size: 13px; font-weight: 600; line-height: 1.4; }
-.research-group { margin: 4px 0 0; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; }
+.research-group { margin: 4px 0 0; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: var(--font-weight-medium); letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* Buttons and links */
-.research-button { border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 9px; background: var(--bg-panel-elevated); color: var(--text-primary); font: inherit; font-size: 11px; cursor: pointer; }
-.research-button:hover:not(:disabled) { background: var(--bg-panel-hover); }
+/* The neutral tone is under `:where` so a modifier always outranks it, including the shared
+   `.button--danger` in app.css, whose load order against this file is not fixed. */
+.research-button { border-width: 1px; border-style: solid; border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11px; cursor: pointer; }
+:where(.research-button) { border-color: var(--border-strong); background: var(--bg-panel-elevated); color: var(--text-primary); }
+:where(.research-button):hover:not(:disabled) { background: var(--bg-panel-hover); }
 .research-button--primary { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-bright); }
 .research-button--ghost { border-color: transparent; background: transparent; color: var(--text-secondary); }
-.research-button--danger { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger-text); }
 .research-panel button:disabled { opacity: 0.5; cursor: default; }
 .research-panel button:focus-visible, .research-panel input:focus-visible, .research-panel textarea:focus-visible, .research-panel .select-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .research-link, .research-evidence { border: 0; padding: 0; background: transparent; color: var(--accent); font: inherit; font-size: 11px; line-height: 1.5; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
@@ -52,17 +54,17 @@
 .research-stats > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .research-stats dt { order: 2; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; }
 .research-stats dd { order: 1; display: flex; flex-direction: column; gap: 3px; color: var(--text-primary); font-size: 13px; font-weight: 600; }
-.research-stats dd .research-muted { font-weight: 400; }
+.research-stats dd .research-muted { font-weight: var(--font-weight-regular); }
 .research-meter { display: flex; gap: 3px; margin-top: 2px; }
 .research-meter i { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); }
 .research-meter i.is-on { background: var(--accent); }
 .research-bounds { gap: 10px; padding: 10px; border: 1px solid var(--accent-border); border-radius: 6px; background: var(--bg-panel); }
-.research-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--bg-panel); }
+.research-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-panel); }
 .research-confirm p { color: var(--text-primary); font-size: 12px; line-height: 1.5; }
 
 /* Tabs */
-.research-tabs { display: flex; gap: 2px; padding: 2px; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 6px; }
-.research-tabs [role="tab"] { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; border: 0; padding: 6px 2px; border-radius: 4px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.research-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 6px; }
+.research-tabs [role="tab"] { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; border: 0; padding: 6px 5px; border-radius: 4px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 11px; white-space: nowrap; cursor: pointer; }
 .research-tabs [role="tab"][aria-selected="true"] { background: var(--bg-row-active); color: var(--accent); }
 .research-tab-count { min-width: 14px; padding: 0 4px; border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-bright); font-family: var(--font-mono); font-size: 9.5px; line-height: 13px; text-align: center; }
 .research-tabpanel { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -156,7 +158,7 @@ button.research-activity__text:hover { color: var(--accent); }
 /* Harness: discovery snapshot */
 .research-discovery { display: flex; flex-direction: column; gap: 10px; }
 .research-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-.research-table th { padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 500; text-align: left; }
+.research-table th { padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: var(--font-weight-medium); text-align: left; }
 .research-table td { padding: 6px; border-bottom: 1px solid var(--border-subtle); color: var(--text-primary); vertical-align: top; }
 .research-table .is-number { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-align: right; }
 .research-table tr.is-selected td { background: var(--bg-row-active); }
@@ -219,3 +221,12 @@ button.research-activity__text:hover { color: var(--accent); }
   .research-window__main .research-discovery__split { grid-template-columns: minmax(0, 1fr); }
 }
 .research-bar--wide { width: 100%; margin-top: 2px; }
+
+/* Decisions integration */
+.research-decisions { display: flex; flex-direction: column; gap: 12px; }
+.research-decisions > section { display: flex; flex-direction: column; gap: 6px; }
+.research-decisions-readiness { display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-panel); }
+.research-decisions-readiness__top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.research-card__decisions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border-subtle); }
+.research-decisions__batch-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; color: var(--text-primary); }
+.research-decisions__citations { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }

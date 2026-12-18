@@ -100,11 +100,13 @@ describe("Claude history image persistence", () => {
       backend: "claude", threadId: id, fetchedAt: 0,
       replay: { entries: [tool], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
     }, { resolveRoot: () => path.join(f.images, id) });
-    const cachedImage = entryImages(response.replay.entries)[0]!;
+    // A read adds the cached file's size; history stores the image without it.
+    const { width, height, ...cachedImage } = entryImages(response.replay.entries)[0]!;
+    expect({ width, height }).toEqual({ width: 1, height: 1 });
     const oldTime = new Date("2020-01-01T00:00:00Z");
     await utimes(imagePath(cachedImage), oldTime, oldTime);
     await f.store.append(id, [tool]);
-    expect(entryImages(await f.store.entries(id))[0]).toEqual(cachedImage);
+    expect(entryImages(await f.store.entries(id))[0]).toStrictEqual(cachedImage);
     expect((await stat(imagePath(cachedImage))).mtimeMs).toBe(oldTime.getTime());
     expect((await readFile(f.history, "utf8")).startsWith(legacy)).toBe(true);
     // Old and new revisions still participate in append-only rewind/undo.

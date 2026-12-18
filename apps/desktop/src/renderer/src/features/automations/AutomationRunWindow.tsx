@@ -10,6 +10,7 @@ import {
   formatRunStatus,
 } from "./automation-format";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 type AutomationRunTarget = {
   automationId: string;
@@ -79,7 +80,7 @@ export function AutomationRunWindow() {
 
   return (
     <div className="automation-run-window">
-      <section aria-label="Automation run" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           {/* No aria-label: the Messaging Activity, License, and Changelog
@@ -96,6 +97,7 @@ export function AutomationRunWindow() {
             </span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="automation-run-window__content">
@@ -157,7 +159,7 @@ export function AutomationRunWindow() {
             </div>
           )}
         </main>
-      </section>
+      </div>
     </div>
   );
 }

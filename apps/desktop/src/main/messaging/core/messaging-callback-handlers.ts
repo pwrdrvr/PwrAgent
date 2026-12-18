@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { permissionForActionId } from "@pwragent/shared/contracts/rbac";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingCallbackHandleRecord, MessagingBrowseSessionRecord, MessagingDefaultAgentAssignmentRecord, MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingInboundTextEvent, MessagingManagedConversationActionResult, MessagingPendingIntentRecord, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { defaultAgentBackendSupport } from "./messaging-default-agent.js";
 import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.js";
@@ -278,6 +279,12 @@ export class MessagingCallbackHandlers {
       return;
     }
 
+    const rawActionId = event.actionId ?? event.interaction.id;
+    if (rawActionId.startsWith("todo:")) {
+      await this.context.host().handleTodoCallback(event, rawActionId);
+      return;
+    }
+
     const queuedTurnAction = readQueuedTurnAction(event);
     if (queuedTurnAction) {
       await this.handleQueuedTurnCallback(event, queuedTurnAction);
@@ -376,23 +383,51 @@ export class MessagingCallbackHandlers {
         ) {
           return;
         }
-        if (await this.retireApprovalCallbackIfBackendIdle(pendingIntent, event)) {
+        const approvalBinding = pendingIntent.bindingId
+          ? await this.context.store.getBinding(pendingIntent.bindingId)
+          : undefined;
+        if (
+          approvalBinding
+          && federationTargetForBinding(approvalBinding)
+          && !(await this.context.host().requireRemoteScopeForBinding(
+            event,
+            approvalBinding,
+            "approval:respond:remote-instance",
+          ))
+        ) {
+          return;
+        }
+        if (
+          !pendingIntent.intent.guardianOverride
+          && (await this.retireApprovalCallbackIfBackendIdle(pendingIntent, event))
+        ) {
           return;
         }
         const decision = await this.context.host().submitApprovalAction(
           pendingIntent.intent,
           action.id,
         );
+        const responseLabel = pendingIntent.intent.guardianOverride
+          ? decision === "accept"
+            ? "Approved for retry"
+            : "Dismissed"
+          : approvalResponseLabel(decision);
         await this.context.host().retireApprovalIntent(
           pendingIntent,
           event,
-          approvalResponseLabel(decision),
+          responseLabel,
         );
         await this.context.store.deletePendingIntent(pendingIntent.id);
         await this.context.host().resumeBindingForPendingIntent(
           pendingIntent,
           "pending_request.submitted",
         );
+        return;
+      }
+      if (action && pendingIntent.intent.kind === "questionnaire" && pendingIntent.intent.planReview) {
+        // A plan decision is a reply to the thread; the card checks that
+        // permission itself, as a typed reply would need it.
+        await this.context.host().handlePlanReviewAction(pendingIntent, event, action);
         return;
       }
       if (action && pendingIntent.intent.kind === "questionnaire") {
@@ -527,9 +562,27 @@ export class MessagingCallbackHandlers {
       !clicked
       || (newest && isSameMessagingSurface(clicked, newest.surface))
       // Only a questionnaire button can belong to an older async card.
-      || !(actionId.startsWith("questionnaire:") || actionId.startsWith("async-question:"))
+      || !(actionId.startsWith("questionnaire:") || actionId.startsWith("async-question:")
+        || actionId.startsWith("plan-review:"))
     ) {
       return newest;
+    }
+    if (actionId.startsWith("plan-review:")) {
+      // A plan card stays open beside later cards; the clicked one answers.
+      const candidates = await this.context.store.findActivePendingIntentsForChannel({
+        actorId: event.actor.platformUserId,
+        channel: event.channel,
+        now: this.context.now(),
+      });
+      const clickedCard = candidates.find((candidate) =>
+        candidate.intent.kind === "questionnaire"
+        && candidate.intent.planReview
+        && isSameMessagingSurface(clicked, candidate.surface)
+      );
+      if (clickedCard) return clickedCard;
+      // Only a card whose surface was never recorded can be the clicked one;
+      // an old card's button must never answer a newer plan.
+      return newest && !newest.surface ? newest : undefined;
     }
     const binding = await this.context.store.findActiveBindingForChannel(event.channel);
     if (!binding) {
@@ -1081,7 +1134,7 @@ export class MessagingCallbackHandlers {
         backend,
       );
       const models = backend.launchpadOptions?.models ?? [];
-      const model = models.find((option) => option.id === options.model);
+      const model = findModelOption(models, options.model);
       const speedPatch = codexSpeedSettings(nextCodexSpeed(
         codexSpeedOptions(model, backend.codexFastAllowed !== false, backend.launchpadOptions?.supportsFastMode),
         options,
@@ -1237,7 +1290,7 @@ export class MessagingCallbackHandlers {
       const backend = nextSession.backend ?? navigation.launchpadDefaults.backend;
       const summary = await this.context.host().getBackendSummary(backend);
       const models = summary?.launchpadOptions?.models ?? [];
-      const modelOption = models.find((candidate) => candidate.id === model);
+      const modelOption = findOfferedModelOption(models, model);
       if (summary && !modelOption) {
         await this.context.host().deliverInvalidBrowseSelection(event);
         return;
@@ -1703,6 +1756,10 @@ export class MessagingCallbackHandlers {
       await this.context.host().renderBindingStatus(binding, event);
       return;
     }
+    if (actionId === "status:todos") {
+      await this.context.host().presentTodos(event);
+      return;
+    }
     if (actionId === "status:skills") {
       await this.context.host().presentSkillsBrowser(binding, event);
       return;
@@ -1776,6 +1833,24 @@ export class MessagingCallbackHandlers {
     }
     if (actionId === "handoff:confirm" || actionId === "handoff:confirm-unlock") {
       await this.context.host().executeHandoff(binding, event);
+      return;
+    }
+    if (actionId === "status:model:recovery-set") {
+      await this.context.host().applyUnavailableModelSelection(binding, event);
+      return;
+    }
+    if (actionId === "status:model:recovery-cancel") {
+      await this.context.host().cancelUnavailableModelRecovery(binding, event);
+      return;
+    }
+    if (actionId === "status:model:recovery" || actionId.startsWith("status:model:recovery:")) {
+      const unavailableModel =
+        readStringValue(event.value, "unavailableModel")
+        ?? binding.preferences?.model
+        ?? "the selected model";
+      await this.context.host().presentUnavailableModelPicker(binding, event, unavailableModel, {
+        targetSurface: event.sourceSurface,
+      });
       return;
     }
     if (actionId === "status:model" || actionId.startsWith("status:model:")) {

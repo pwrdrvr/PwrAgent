@@ -1,5 +1,6 @@
 import type { FederationRemoteTarget } from "./contracts/federation";
 import type { ResearchThreadRequest } from "./research";
+import { isValidApiKeyId } from "./api-keys";
 
 export const RESEARCH_HARNESS_VERSION = 1;
 export const RESEARCH_HARNESS_REVISION = "687f2a20dc6ff552d3c881e10910b46c13e84e2a";
@@ -137,6 +138,8 @@ export type ResearchHarnessConfig = {
   endpoint?: string;
   model?: string;
   apiKeyEnv?: string;
+  /** Optional named API key id from `[[api_keys.keys]]`. */
+  apiKeyId?: string;
 };
 
 /**
@@ -146,7 +149,7 @@ export type ResearchHarnessConfig = {
  */
 export type ResearchHarnessSource = "mathos" | "bridge";
 /** `[research.mathos]`: the team whose VM PwrAgent reads, and the platform's origin. The key is a secret, never here. */
-export type ResearchMathosConfig = { team?: string; origin?: string };
+export type ResearchMathosConfig = { team?: string; origin?: string; apiKeyId?: string };
 export type MathosTeam = { id: string; name: string };
 export type MathosTeamsResult = { ok: true; teams: MathosTeam[] } | { ok: false; error: string };
 /** A session's running or latest swarm on the team's VM, as its read-only status reports it. */
@@ -226,7 +229,8 @@ export function normalizeResearchHarnessConfig(input: {
   endpoint?: string;
   model?: string;
   apiKeyEnv?: string;
-}): { ok: true; value: ResearchHarnessConfig } | { ok: false; field: "command" | "args" | "endpoint" | "model" | "apiKeyEnv"; error: string } {
+  apiKeyId?: string;
+}): { ok: true; value: ResearchHarnessConfig } | { ok: false; field: "command" | "args" | "endpoint" | "model" | "apiKeyEnv" | "apiKeyId"; error: string } {
   const command = input.command.trim();
   if (!command) return { ok: false, field: "command", error: "Choose the bridge program." };
   if (!isAbsoluteExecutablePath(command)) return { ok: false, field: "command", error: "Use the program’s full path." };
@@ -267,6 +271,11 @@ export function normalizeResearchHarnessConfig(input: {
   if (apiKeyEnv) {
     if (!ENV_NAME.test(apiKeyEnv)) return { ok: false, field: "apiKeyEnv", error: "Use a variable name: letters, digits and underscores." };
     value.apiKeyEnv = apiKeyEnv;
+  }
+  const apiKeyId = input.apiKeyId?.trim();
+  if (apiKeyId) {
+    if (!isValidApiKeyId(apiKeyId)) return { ok: false, field: "apiKeyId", error: "Choose a valid API key." };
+    value.apiKeyId = apiKeyId;
   }
   return { ok: true, value };
 }

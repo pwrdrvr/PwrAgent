@@ -11,6 +11,7 @@ This notice covers npm production dependencies for @pwragent/desktop and the wor
 Electron includes Chromium and Node.js runtime components. PwrAgent includes Electron's MIT runtime license here; Chromium's generated credits are maintained upstream by Chromium/Electron and are intentionally not appended to this text notice because Electron's generated LICENSES.chromium.html is about 18 MB for the pinned runtime.
 For Chromium runtime credits, see https://source.chromium.org/chromium and Electron's packaged LICENSES.chromium.html in the corresponding Electron release.
 The renderer build emits Geist Sans and Geist Mono webfont assets from @fontsource/geist-sans and @fontsource/geist-mono. Those packages are listed below under OFL-1.1, and their SIL Open Font License text is included in the License Texts section.
+The renderer build also emits the unmodified Symbols Nerd Font Mono asset from Nerd Fonts v3.5.1 (loaded lazily when an integrated terminal opens). Its MIT license and upstream icon-set attributions are included in the Bundled terminal symbol font section below.
 Codex App Server Rust dependency disclosures are maintained by the Codex distribution; PwrAgent invokes a local Codex App Server and does not vendor those Rust crates into this npm notice.
 
 Bundled Git runtime (approved separate-executable license exception)
@@ -958,6 +959,76 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+Bundled terminal symbol font
+----------------------------
+
+Symbols Nerd Font Mono (MIT AND Apache-2.0 subset of Nerd Fonts v3.5.1)
+Source: https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1
+Bundled at apps/desktop/src/renderer/src/assets/fonts/SymbolsNerdFontMono-Regular.ttf
+and loaded lazily on demand for the integrated terminal symbol fallback stack.
+
+Modification notice (2026-11-30, PwrDrvr LLC):
+Derived from upstream `SymbolsNerdFontMono-Regular.ttf` (NerdFontsSymbolsOnly v3.5.1)
+by subsetting with HarfBuzz `hb-subset` to retain only icon sets under PwrAgent's
+allowlisted MIT and Apache-2.0 licenses. The following non-MIT / non-Apache-2.0
+upstream icon sets were removed from the bundled font file:
+- Codicons (CC BY 4.0)
+- Font Awesome (CC BY 4.0)
+- Font Logos (Unlicense / unlicensed)
+- Pomicons (OFL-1.1 RFN)
+- Weather Icons (OFL-1.1)
+
+Retained icon sets (8,235 glyphs, all MIT or Apache-2.0):
+- Nerd Fonts patching & Symbols Nerd Font Mono packaging (https://github.com/ryanoasis/nerd-fonts, v3.5.1): MIT — Copyright (c) 2014 Ryan L McIntyre
+- Devicons (https://github.com/devicons/devicon, 2.17.0): MIT — Copyright (c) 2015 Konpa
+- extraglyphs (https://github.com/source-foundry/Hack): MIT — Copyright (c) 2018 Source Foundry Authors
+- Font Awesome Extension (https://github.com/AndreLZGava/font-awesome-extension, 0.0.3): MIT — Copyright (c) 2014 AndreLZGava
+- MaterialDesign (https://github.com/Templarian/MaterialDesign-Font, Oct 6, 2022): Apache-2.0 — Copyright (c) Pictogrammers / Austin Andrews (Templarian)
+- Octicons (https://github.com/primer/octicons, 18.3.0): MIT — Copyright (c) GitHub, Inc.
+- Powerline Extra Symbols (https://github.com/ryanoasis/powerline-extra-symbols, 1.200): MIT — Copyright (c) Ryan L McIntyre
+- Powerline Symbols (https://github.com/powerline/powerline, 1.000): MIT — Copyright (c) Kim Silkebaekken
+- Power Symbols IEC (https://github.com/jloughry/Unicode, Feb 2015): MIT — Copyright (c) Joe Loughry
+- Seti-UI and Nerd Fonts original/custom symbols (https://github.com/jesseweed/seti-ui, 0.8.1): MIT — Copyright (c) Jesse Weed
+
+---
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Apache License, Version 2.0 (covering retained MaterialDesign glyphs)
+http://www.apache.org/licenses/LICENSE-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
 Dependency Summary
 ------------------
 
@@ -981,7 +1052,7 @@ Apache-2.0
 - @discordjs/rest@2.6.3 | https://github.com/discordjs/discord.js
 - @discordjs/util@1.2.0 | https://github.com/discordjs/discord.js
 - @discordjs/ws@1.2.3 | https://github.com/discordjs/discord.js
-- @line/bot-sdk@11.4.0 | https://github.com/line/line-bot-sdk-nodejs
+- @line/bot-sdk@11.5.0 | https://github.com/line/line-bot-sdk-nodejs
 - @sigstore/bundle@5.0.0 | https://github.com/sigstore/sigstore-js
 - @sigstore/core@4.0.1 | https://github.com/sigstore/sigstore-js
 - @sigstore/protobuf-specs@0.5.1 | https://github.com/sigstore/protobuf-specs
@@ -999,28 +1070,27 @@ Apache-2.0
 - long@5.3.2 | https://github.com/dcodeIO/long.js
 - pdfjs-dist@6.5.438 | https://github.com/mozilla/pdf.js
 - reflect-metadata@0.2.2 | https://github.com/rbuckton/reflect-metadata
-- remend@1.3.1 | https://github.com/vercel/streamdown
+- remend@1.5.1 | https://github.com/vercel/streamdown
 - sigstore@5.0.0 | https://github.com/sigstore/sigstore-js
 - text-decoder@1.2.7 | https://github.com/holepunchto/text-decoder
 - typescript@6.0.3 | https://github.com/microsoft/TypeScript
 
 BlueOak-1.0.0
 ~~~~~~~~~~~~~
-- @isaacs/nonrecursive-glob-match@1.0.1 | https://www.npmjs.com/package/@isaacs%2Fnonrecursive-glob-match
-- chownr@3.0.0 | https://github.com/isaacs/chownr
-- glob@14.0.2 | https://github.com/isaacs/node-glob
+- @isaacs/nonrecursive-glob-match@1.1.0 | https://www.npmjs.com/package/@isaacs%2Fnonrecursive-glob-match
+- glob@14.0.6 | https://github.com/isaacs/node-glob
 - lru-cache@11.5.3 | https://github.com/isaacs/node-lru-cache
-- minimatch@11.0.1 | https://github.com/isaacs/minimatch
+- minimatch@11.0.10 | https://github.com/isaacs/minimatch
 - minipass@7.1.3 | https://github.com/isaacs/minipass
 - minipass-flush@1.0.7 | https://github.com/isaacs/minipass-flush
 - path-scurry@3.0.0 | https://github.com/isaacs/path-scurry
 - sax@1.6.1 | https://github.com/isaacs/sax-js
-- tar@7.5.22 | https://github.com/isaacs/node-tar
-- yallist@5.0.0 | https://github.com/isaacs/yallist
+- tar@8.0.4 | https://github.com/isaacs/node-tar
 
 BSD-2-Clause
 ~~~~~~~~~~~~
 - entities@6.0.1 | https://github.com/fb55/entities
+- entities@9.0.0 | https://github.com/fb55/entities
 - http-cache-semantics@4.2.0 | https://github.com/kornelski/http-cache-semantics
 - json-schema-typed@8.0.2 | https://github.com/RemyRylan/json-schema-typed
 - webidl-conversions@3.0.1 | jsdom/webidl-conversions
@@ -1049,7 +1119,6 @@ BSD-3-Clause
 
 ISC
 ~~~
-- @isaacs/fs-minipass@4.0.1 | https://github.com/npm/fs-minipass
 - @npmcli/agent@5.0.2 | https://github.com/npm/agent
 - @npmcli/fs@6.0.0 | https://github.com/npm/fs
 - @npmcli/redact@5.0.0 | https://github.com/npm/redact
@@ -1101,6 +1170,7 @@ ISC
 - once@1.4.0 | https://github.com/isaacs/once
 - pixelmatch@8.0.0 | https://github.com/mapbox/pixelmatch
 - proc-log@7.0.0 | https://github.com/npm/proc-log
+- qrcode.react@4.2.0 | https://github.com/zpao/qrcode.react
 - semver@7.7.4 | https://github.com/npm/node-semver
 - semver@7.8.5 | https://github.com/npm/node-semver
 - setprototypeof@1.2.0 | https://github.com/wesleytodd/setprototypeof
@@ -1115,11 +1185,11 @@ ISC
 
 MIT
 ~~~
-- @ai-markdown/engine@3.5.1 | https://github.com/ai-markdown/ai-markdown
+- @ai-markdown/engine@3.8.1 | https://github.com/ai-markdown/ai-markdown
 - @ai-markdown/hast-util-from-parse5@8.0.5 | ai-markdown/hast-util-from-parse5
 - @ai-markdown/hast-util-raw@9.1.3 | ai-markdown/hast-util-raw
 - @ai-markdown/rehype-raw@7.0.3 | ai-markdown/rehype-raw
-- @ai-markdown/remark-mark-highlight@1.0.4 | https://github.com/ai-markdown/ai-markdown
+- @ai-markdown/remark-mark-highlight@1.0.6 | https://github.com/ai-markdown/ai-markdown
 - @antfu/install-pkg@2.0.1 | https://github.com/antfu-collective/install-pkg
 - @anthropic-ai/sdk@0.133.0 | github:anthropics/anthropic-sdk-typescript
 - @babel/runtime@7.29.7 | https://github.com/babel/babel
@@ -1128,29 +1198,37 @@ MIT
 - @floating-ui/dom@1.8.0 | https://github.com/floating-ui/floating-ui
 - @floating-ui/utils@0.2.12 | https://github.com/floating-ui/floating-ui
 - @gar/promise-retry@1.0.3 | https://github.com/wraithgar/node-promise-retry
-- @grammyjs/types@5.0.0 | https://github.com/grammyjs/types
+- @grammyjs/types@5.2.0 | https://github.com/grammyjs/types
 - @hono/node-server@2.1.7 | https://github.com/honojs/node-server
 - @iconify/types@2.0.0 | https://github.com/iconify/iconify
 - @iconify/utils@3.1.7 | https://github.com/iconify/iconify
-- @larksuiteoapi/node-sdk@1.76.0 | https://github.com/larksuite/node-sdk
+- @jitl/quickjs-ffi-types@0.32.0 | https://github.com/justjake/quickjs-emscripten
+- @jitl/quickjs-singlefile-mjs-release-sync@0.32.0 | https://github.com/justjake/quickjs-emscripten
+- @larksuiteoapi/node-sdk@1.77.0 | https://github.com/larksuite/node-sdk
+- @lezer/common@1.5.7 | https://code.haverbeke.berlin/lezer/common
+- @lezer/go@1.0.2 | https://code.haverbeke.berlin/lezer/go
+- @lezer/highlight@1.2.5 | https://code.haverbeke.berlin/lezer/highlight
+- @lezer/lr@1.4.13 | https://code.haverbeke.berlin/lezer/lr
+- @lezer/python@1.1.21 | https://code.haverbeke.berlin/lezer/python
+- @lezer/rust@1.0.3 | https://code.haverbeke.berlin/lezer/rust
 - @mattermost/client@11.9.0 | https://github.com/mattermost/mattermost
 - @mattermost/types@11.9.0 | https://github.com/mattermost/mattermost
 - @mermaid-js/parser@1.2.1 | https://github.com/mermaid-js/mermaid
 - @modelcontextprotocol/sdk@1.32.2 | https://github.com/modelcontextprotocol/typescript-sdk
-- @napi-rs/canvas@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-android-arm64@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-darwin-arm64@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-darwin-x64@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm-gnueabihf@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm64-gnu@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-arm64-musl@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-riscv64-gnu@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-x64-gnu@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-linux-x64-musl@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-win32-arm64-msvc@1.1.1 | https://github.com/Brooooooklyn/canvas
-- @napi-rs/canvas-win32-x64-msvc@1.1.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-android-arm64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-darwin-arm64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-darwin-x64@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm-gnueabihf@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-arm64-musl@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-riscv64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-x64-gnu@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-linux-x64-musl@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-win32-arm64-msvc@1.2.1 | https://github.com/Brooooooklyn/canvas
+- @napi-rs/canvas-win32-x64-msvc@1.2.1 | https://github.com/Brooooooklyn/canvas
 - @octokit/endpoint@11.0.5 | github:octokit/endpoint.js
-- @octokit/graphql@9.0.5 | github:octokit/graphql.js
+- @octokit/graphql@9.0.6 | github:octokit/graphql.js
 - @octokit/openapi-types@29.0.1 | https://github.com/octokit/openapi-types.ts
 - @octokit/request@10.0.16 | github:octokit/request.js
 - @octokit/request-error@7.1.2 | github:octokit/request-error.js
@@ -1174,48 +1252,54 @@ MIT
 - @pwrdrvr/agent-core@0.2.0 | https://github.com/pwrdrvr/agent-kit
 - @pwrdrvr/agent-transport@0.1.9 | https://github.com/pwrdrvr/agent-kit
 - @pwrdrvr/codex-app-server-protocol@0.144.0 | https://github.com/pwrdrvr/codex-app-server-protocol
-- @pwrdrvr/codex-app-server-protocol@0.164.0 | https://github.com/pwrdrvr/codex-app-server-protocol
+- @pwrdrvr/codex-app-server-protocol@0.174.0 | https://github.com/pwrdrvr/codex-app-server-protocol
 - @pwrdrvr/codex-discovery@0.4.0 | https://github.com/pwrdrvr/agent-kit
 - @sapphire/async-queue@1.5.5 | https://github.com/sapphiredev/utilities
 - @sapphire/shapeshift@4.0.0 | https://github.com/sapphiredev/shapeshift
 - @sapphire/snowflake@3.5.5 | https://github.com/sapphiredev/utilities
+- @shikijs/core@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/engine-javascript@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/langs@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/primitive@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/types@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/vscode-textmate@10.1.0 | https://github.com/shikijs/vscode-textmate
 - @shutterstock/p-map-iterable@1.2.0 | https://github.com/shutterstock/p-map-iterable
 - @sindresorhus/is@4.6.0 | sindresorhus/is
 - @slack/logger@5.0.0 | https://github.com/slackapi/node-slack-sdk
 - @slack/socket-mode@3.2.0 | https://github.com/slackapi/node-slack-sdk
-- @slack/types@3.3.0 | https://github.com/slackapi/node-slack-sdk
-- @slack/web-api@8.4.0 | https://github.com/slackapi/node-slack-sdk
+- @slack/types@3.3.1 | https://github.com/slackapi/node-slack-sdk
+- @slack/web-api@8.7.0 | https://github.com/slackapi/node-slack-sdk
 - @stablelib/base64@1.0.1 | https://github.com/StableLib/stablelib
-- @tiptap/core@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-blockquote@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-bold@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-bubble-menu@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-bullet-list@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-code@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-code-block@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-document@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-dropcursor@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-floating-menu@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-gapcursor@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-hard-break@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-heading@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-horizontal-rule@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-italic@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-link@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-list@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-list-item@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-list-keymap@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-mention@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-ordered-list@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-paragraph@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-strike@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-text@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extension-underline@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/extensions@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/pm@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/react@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/starter-kit@3.34.0 | https://github.com/ueberdosis/tiptap
-- @tiptap/suggestion@3.34.0 | https://github.com/ueberdosis/tiptap
+- @tiptap/core@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-blockquote@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-bold@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-bubble-menu@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-bullet-list@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-code@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-code-block@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-document@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-dropcursor@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-floating-menu@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-gapcursor@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-hard-break@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-heading@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-horizontal-rule@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-italic@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-link@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-list@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-list-item@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-list-keymap@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-mention@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-ordered-list@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-paragraph@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-strike@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-text@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extension-underline@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/extensions@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/pm@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/react@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/starter-kit@3.35.2 | https://github.com/ueberdosis/tiptap
+- @tiptap/suggestion@3.35.2 | https://github.com/ueberdosis/tiptap
 - @tufjs/canonical-json@2.0.0 | https://github.com/theupdateframework/tuf-js
 - @tufjs/models@5.0.0 | https://github.com/theupdateframework/tuf-js
 - @types/d3@7.4.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -1258,8 +1342,8 @@ MIT
 - @types/mdast@4.0.4 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/ms@2.1.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/nlcst@2.0.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/node@24.19.2 | https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react@19.3.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/node@24.19.4 | https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react@19.3.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/react-dom@19.3.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/retry@0.12.0 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/retry@0.12.5 | https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -1270,12 +1354,17 @@ MIT
 - @types/ws@8.18.2 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @upsetjs/venn.js@2.0.0 | https://github.com/upsetjs/venn.js
 - @vladfrangu/async_event_emitter@2.4.7 | https://github.com/vladfrangu/async_event_emitter
-- @xterm/addon-fit@0.12.0-beta.333 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
+- @xterm/addon-fit@0.12.0-beta.336 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
+- @xterm/addon-search@0.17.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-search
 - @xterm/addon-serialize@0.15.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
+- @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
+- @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
+- @xterm/addon-webgl@0.20.0-beta.330 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-webgl
 - @xterm/headless@6.1.0-beta.335 | https://github.com/xtermjs/xterm.js
-- @xterm/xterm@6.1.0-beta.337 | https://github.com/xtermjs/xterm.js
+- @xterm/xterm@6.1.0-beta.340 | https://github.com/xtermjs/xterm.js
 - abort-controller@3.0.0 | https://github.com/mysticatea/abort-controller
 - accepts@2.0.0 | jshttp/accepts
+- acorn@8.19.0 | https://github.com/acornjs/acorn
 - agent-base@6.0.2 | https://github.com/TooTallNate/node-agent-base
 - agent-base@9.0.0 | https://github.com/TooTallNate/proxy-agents
 - aggregate-error@3.1.0 | sindresorhus/aggregate-error
@@ -1303,6 +1392,7 @@ MIT
 - combined-stream@1.0.8 | https://github.com/felixge/node-combined-stream
 - comma-separated-tokens@2.0.3 | wooorm/comma-separated-tokens
 - commander@15.0.0 | https://github.com/tj/commander.js
+- commander@15.1.0 | https://github.com/tj/commander.js
 - commander@7.2.0 | https://github.com/tj/commander.js
 - commander@8.3.0 | https://github.com/tj/commander.js
 - content-disposition@1.1.0 | jshttp/content-disposition
@@ -1314,7 +1404,7 @@ MIT
 - cors@2.8.6 | expressjs/cors
 - cose-base@1.0.3 | https://github.com/iVis-at-Bilkent/cose-base
 - cose-base@2.2.0 | https://github.com/iVis-at-Bilkent/cose-base
-- cross-spawn@7.0.6 | https://github.com/moxystudio/node-cross-spawn
+- cross-spawn@7.1.2 | https://github.com/moxystudio/node-cross-spawn
 - csstype@3.2.3 | https://github.com/frenic/csstype
 - cytoscape@3.34.3 | https://github.com/cytoscape/cytoscape.js
 - cytoscape-cose-bilkent@4.1.0 | https://github.com/cytoscape/cytoscape.js-cose-bilkent
@@ -1331,7 +1421,7 @@ MIT
 - dugite@3.3.3 | https://github.com/desktop/dugite
 - dunder-proto@1.0.1 | https://github.com/es-shims/dunder-proto
 - ee-first@1.1.1 | jonathanong/ee-first
-- electron@44.11.3 | https://github.com/electron/electron
+- electron@44.12.2 | https://github.com/electron/electron
 - electron-log@5.4.4 | megahertz/electron-log
 - electron-updater@6.8.11 | https://github.com/electron-userland/electron-builder
 - emojilib@2.4.0 | https://github.com/muan/emojilib
@@ -1360,7 +1450,7 @@ MIT
 - fast-equals@5.4.2 | https://github.com/planttheidea/fast-equals
 - fast-fifo@1.3.2 | https://github.com/mafintosh/fast-fifo
 - fastdom@1.0.12 | https://github.com/wilsonpage/fastdom
-- fflate@0.8.3 | https://github.com/101arrowz/fflate
+- fflate@0.8.4 | https://github.com/101arrowz/fflate
 - finalhandler@2.1.1 | pillarjs/finalhandler
 - follow-redirects@1.16.2 | https://github.com/follow-redirects/follow-redirects
 - form-data@4.0.6 | https://github.com/form-data/form-data
@@ -1372,7 +1462,7 @@ MIT
 - get-intrinsic@1.3.0 | https://github.com/ljharb/get-intrinsic
 - get-proto@1.0.1 | https://github.com/ljharb/get-proto
 - gopd@1.2.0 | https://github.com/ljharb/gopd
-- grammy@1.46.0 | https://github.com/grammyjs/grammY
+- grammy@1.48.0 | https://github.com/grammyjs/grammY
 - hachure-fill@0.5.2 | https://github.com/pshihn/hachure-fill
 - has-flag@4.0.0 | sindresorhus/has-flag
 - has-symbols@1.1.0 | https://github.com/inspect-js/has-symbols
@@ -1390,8 +1480,9 @@ MIT
 - hast-util-minify-whitespace@1.0.1 | https://github.com/rehypejs/rehype-minify/tree/main/packages/hast-util-minify-whitespace
 - hast-util-parse-selector@4.0.0 | syntax-tree/hast-util-parse-selector
 - hast-util-phrasing@3.0.1 | syntax-tree/hast-util-phrasing
+- hast-util-raw@9.2.1 | syntax-tree/hast-util-raw
 - hast-util-sanitize@5.0.2 | syntax-tree/hast-util-sanitize
-- hast-util-to-html@9.0.5 | syntax-tree/hast-util-to-html
+- hast-util-to-html@9.0.7 | syntax-tree/hast-util-to-html
 - hast-util-to-jsx-runtime@2.3.7 | syntax-tree/hast-util-to-jsx-runtime
 - hast-util-to-mdast@10.1.2 | syntax-tree/hast-util-to-mdast
 - hast-util-to-parse5@8.0.1 | syntax-tree/hast-util-to-parse5
@@ -1423,6 +1514,7 @@ MIT
 - json-schema-to-ts@3.1.1 | https://github.com/ThomasAribart/json-schema-to-ts
 - json-schema-traverse@1.0.0 | https://github.com/epoberezkin/json-schema-traverse
 - json-with-bigint@3.5.12 | https://github.com/Ivan-Korolenko/json-with-bigint
+- jsonc-parser@3.3.1 | https://github.com/microsoft/node-jsonc-parser
 - jsonfile@6.2.1 | https://github.com/jprichardson/node-jsonfile
 - katex@0.18.2 | https://github.com/KaTeX/KaTeX
 - katex@0.19.1 | https://github.com/KaTeX/KaTeX
@@ -1443,7 +1535,7 @@ MIT
 - magic-bytes.js@1.13.0 | https://github.com/LarsKoelpin/magic-bytes
 - markdown-table@3.0.4 | wooorm/markdown-table
 - marked@16.4.2 | https://github.com/markedjs/marked
-- marked@18.2.0 | https://github.com/markedjs/marked
+- marked@18.4.1 | https://github.com/markedjs/marked
 - math-intrinsics@1.1.0 | https://github.com/es-shims/math-intrinsics
 - mdast-squeeze-paragraphs@6.0.0 | syntax-tree/mdast-squeeze-paragraphs
 - mdast-util-definition-list@2.0.1 | https://github.com/wataru-chocola/mdast-util-definition-list
@@ -1463,8 +1555,10 @@ MIT
 - mdast-util-newline-to-break@2.0.0 | syntax-tree/mdast-util-newline-to-break
 - mdast-util-phrasing@4.1.0 | syntax-tree/mdast-util-phrasing
 - mdast-util-to-hast@13.2.1 | syntax-tree/mdast-util-to-hast
+- mdast-util-to-hast@13.2.2 | syntax-tree/mdast-util-to-hast
 - mdast-util-to-markdown@2.1.2 | syntax-tree/mdast-util-to-markdown
 - mdast-util-to-markdown@2.2.3 | syntax-tree/mdast-util-to-markdown
+- mdast-util-to-markdown@2.2.6 | syntax-tree/mdast-util-to-markdown
 - mdast-util-to-markdown-cjk-friendly@1.0.2 | https://github.com/tats-u/markdown-cjk-friendly
 - mdast-util-to-markdown-cjk-friendly-gfm-strikethrough@1.0.2 | https://github.com/tats-u/markdown-cjk-friendly
 - mdast-util-to-string@4.0.0 | syntax-tree/mdast-util-to-string
@@ -1519,10 +1613,12 @@ MIT
 - node-addon-api@8.9.2 | https://github.com/nodejs/node-addon-api
 - node-emoji@2.2.0 | https://github.com/omnidan/node-emoji
 - node-fetch@2.7.0 | https://github.com/bitinn/node-fetch
-- node-pty@1.2.0-beta.15 | https://github.com/microsoft/node-pty
+- node-pty@1.2.0-beta.19 | https://github.com/microsoft/node-pty
 - object-assign@4.1.1 | sindresorhus/object-assign
 - object-inspect@1.13.4 | https://github.com/inspect-js/object-inspect
 - on-finished@2.4.1 | jshttp/on-finished
+- oniguruma-parser@0.12.2 | https://github.com/slevithan/oniguruma-parser
+- oniguruma-to-es@4.3.6 | https://github.com/slevithan/oniguruma-to-es
 - orderedmap@2.1.1 | https://github.com/marijnh/orderedmap
 - p-finally@1.0.0 | sindresorhus/p-finally
 - p-map@7.0.6 | sindresorhus/p-map
@@ -1534,6 +1630,7 @@ MIT
 - parse-entities@4.0.2 | wooorm/parse-entities
 - parse-latin@7.0.0 | wooorm/parse-latin
 - parse5@7.3.0 | https://github.com/inikulin/parse5
+- parse5@8.1.1 | https://github.com/inikulin/parse5
 - parseurl@1.3.3 | pillarjs/parseurl
 - path-data-parser@0.1.0 | https://github.com/pshihn/path-data-parser
 - path-key@3.1.1 | sindresorhus/path-key
@@ -1549,14 +1646,13 @@ MIT
 - prosemirror-commands@1.7.2 | https://code.haverbeke.berlin/prosemirror/prosemirror-commands
 - prosemirror-dropcursor@1.8.4 | https://code.haverbeke.berlin/prosemirror/prosemirror-dropcursor
 - prosemirror-gapcursor@1.4.1 | https://github.com/prosemirror/prosemirror-gapcursor
-- prosemirror-history@1.5.1 | https://code.haverbeke.berlin/prosemirror/prosemirror-history
+- prosemirror-history@1.5.3 | https://code.haverbeke.berlin/prosemirror/prosemirror-history
 - prosemirror-inputrules@1.5.1 | https://github.com/prosemirror/prosemirror-inputrules
 - prosemirror-keymap@1.2.3 | https://github.com/prosemirror/prosemirror-keymap
 - prosemirror-model@1.25.9 | https://code.haverbeke.berlin/prosemirror/prosemirror-model
 - prosemirror-schema-list@1.5.1 | https://github.com/prosemirror/prosemirror-schema-list
 - prosemirror-state@1.4.4 | https://github.com/prosemirror/prosemirror-state
 - prosemirror-tables@1.8.5 | https://github.com/ProseMirror/prosemirror-tables
-- prosemirror-transform@1.12.1 | https://code.haverbeke.berlin/prosemirror/prosemirror-transform
 - prosemirror-transform@1.12.2 | https://code.haverbeke.berlin/prosemirror/prosemirror-transform
 - prosemirror-view@1.42.3 | https://code.haverbeke.berlin/prosemirror/prosemirror-view
 - proxy-addr@2.0.8 | jshttp/proxy-addr
@@ -1564,13 +1660,18 @@ MIT
 - proxy-from-env@2.1.0 | https://github.com/Rob--W/proxy-from-env
 - pvtsutils@1.3.6 | https://github.com/PeculiarVentures/pvtsutils
 - pvutils@1.2.0 | https://github.com/PeculiarVentures/pvutils
+- quickjs-emscripten-core@0.32.0 | https://github.com/justjake/quickjs-emscripten
 - range-parser@1.3.0 | jshttp/range-parser
 - raw-body@3.0.2 | stream-utils/raw-body
 - react@19.3.1 | https://github.com/react/react
 - react-dom@19.3.1 | https://github.com/react/react
 - react-markdown@10.1.0 | remarkjs/react-markdown
+- regex@6.1.0 | https://github.com/slevithan/regex
+- regex-recursion@6.0.2 | https://github.com/slevithan/regex-recursion
+- regex-utilities@2.3.0 | https://github.com/slevithan/regex-utilities
 - rehype-katex@7.0.1 | https://github.com/remarkjs/remark-math/tree/main/packages/rehype-katex
 - rehype-minify-whitespace@6.0.2 | https://github.com/rehypejs/rehype-minify/tree/main/packages/rehype-minify-whitespace
+- rehype-raw@7.0.0 | rehypejs/rehype-raw
 - rehype-sanitize@6.0.0 | rehypejs/rehype-sanitize
 - rehype-unwrap-images@1.0.0 | rehypejs/rehype-unwrap-images
 - remark-breaks@4.0.0 | remarkjs/remark-breaks
@@ -1583,7 +1684,6 @@ MIT
 - remark-pangu@2.2.0 | https://github.com/VincentBel/remark-pangu
 - remark-parse@11.0.0 | https://github.com/remarkjs/remark/tree/main/packages/remark-parse
 - remark-rehype@11.1.2 | remarkjs/remark-rehype
-- remark-smartypants@3.0.3 | https://github.com/silvenon/remark-smartypants
 - remark-squeeze-paragraphs@6.0.0 | remarkjs/remark-squeeze-paragraphs
 - remark-stringify@11.0.0 | https://github.com/remarkjs/remark/tree/main/packages/remark-stringify
 - require-from-string@2.0.2 | floatdrop/require-from-string
@@ -1635,7 +1735,7 @@ MIT
 - tuf-js@6.0.0 | https://github.com/theupdateframework/tuf-js
 - type-is@2.1.0 | jshttp/type-is
 - undici@6.29.1 | https://github.com/nodejs/undici
-- undici@8.12.4 | https://github.com/nodejs/undici
+- undici@8.14.1 | https://github.com/nodejs/undici
 - undici-types@7.24.6 | https://github.com/nodejs/undici
 - unicode-emoji-json@0.9.0 | https://github.com/muan/unicode-emoji-json
 - unicode-emoji-modifier-base@1.0.0 | https://github.com/mathiasbynens/unicode-emoji-modifier-base
@@ -1666,14 +1766,14 @@ MIT
 - w3c-keyname@2.2.8 | https://github.com/marijnh/w3c-keyname
 - web-namespaces@2.0.1 | wooorm/web-namespaces
 - whatwg-url@5.0.0 | jsdom/whatwg-url
-- ws@8.22.1 | https://github.com/websockets/ws
+- ws@8.23.0 | https://github.com/websockets/ws
 - zod@4.6.7 | https://github.com/colinhacks/zod
 - zwitch@2.0.4 | wooorm/zwitch
 
 OFL-1.1
 ~~~~~~~
-- @fontsource/geist-mono@5.3.0 | https://github.com/fontsource/font-files
-- @fontsource/geist-sans@5.3.0 | https://github.com/fontsource/font-files
+- @fontsource/geist-mono@5.3.1 | https://github.com/fontsource/font-files
+- @fontsource/geist-sans@5.3.1 | https://github.com/fontsource/font-files
 
 Python-2.0
 ~~~~~~~~~~
@@ -1681,15 +1781,15 @@ Python-2.0
 
 SEE LICENSE IN README.md
 ~~~~~~~~~~~~~~~~~~~~~~~~
-- @anthropic-ai/claude-agent-sdk@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.330 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.337 | https://github.com/anthropics/claude-agent-sdk-typescript
 
 Unlicense
 ~~~~~~~~~
@@ -1898,13 +1998,13 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-@ai-markdown/engine@3.5.1 (MIT)
+@ai-markdown/engine@3.8.1 (MIT)
 -------------------------------
 
 Applies to:
-- @ai-markdown/engine@3.5.1 (MIT)
+- @ai-markdown/engine@3.8.1 (MIT)
 
-Representative file: @ai-markdown/engine@3.5.1/LICENSE
+Representative file: @ai-markdown/engine@3.8.1/LICENSE
 
 MIT License
 
@@ -1937,8 +2037,9 @@ Applies to:
 - @ai-markdown/rehype-raw@7.0.3 (MIT)
 - decode-named-character-reference@1.3.0 (MIT)
 - hast-util-from-parse5@8.0.3 (MIT)
+- hast-util-raw@9.2.1 (MIT)
 - hast-util-sanitize@5.0.2 (MIT)
-- hast-util-to-html@9.0.5 (MIT)
+- hast-util-to-html@9.0.7 (MIT)
 - hast-util-to-jsx-runtime@2.3.7 (MIT)
 - hast-util-to-parse5@8.0.1 (MIT)
 - hastscript@9.0.1 (MIT)
@@ -1948,8 +2049,10 @@ Applies to:
 - mdast-util-gfm@3.1.0 (MIT)
 - mdast-util-gfm-footnote@2.1.0 (MIT)
 - mdast-util-gfm-strikethrough@2.0.1 (MIT)
+- mdast-util-to-hast@13.2.2 (MIT)
 - mdast-util-to-markdown@2.1.2 (MIT)
 - mdast-util-to-markdown@2.2.3 (MIT)
+- mdast-util-to-markdown@2.2.6 (MIT)
 - micromark@4.0.2 (MIT)
 - micromark-core-commonmark@2.0.3 (MIT)
 - micromark-extension-gfm-table@2.1.1 (MIT)
@@ -2005,13 +2108,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-@ai-markdown/remark-mark-highlight@1.0.4 (MIT)
+@ai-markdown/remark-mark-highlight@1.0.6 (MIT)
 ----------------------------------------------
 
 Applies to:
-- @ai-markdown/remark-mark-highlight@1.0.4 (MIT)
+- @ai-markdown/remark-mark-highlight@1.0.6 (MIT)
 
-Representative file: @ai-markdown/remark-mark-highlight@1.0.4/LICENSE
+Representative file: @ai-markdown/remark-mark-highlight@1.0.6/LICENSE
 
 MIT License
 
@@ -2076,21 +2179,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@anthropic-ai/claude-agent-sdk@0.3.330 (SEE LICENSE IN README.md)
+@anthropic-ai/claude-agent-sdk@0.3.337 (SEE LICENSE IN README.md)
 -----------------------------------------------------------------
 
 Applies to:
-- @anthropic-ai/claude-agent-sdk@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.330 (SEE LICENSE IN README.md)
-- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.330 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-darwin-x64@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-arm64@0.3.337 (SEE LICENSE IN README.md)
+- @anthropic-ai/claude-agent-sdk-win32-x64@0.3.337 (SEE LICENSE IN README.md)
 
-Representative file: @anthropic-ai/claude-agent-sdk@0.3.330/LICENSE.md
+Representative file: @anthropic-ai/claude-agent-sdk@0.3.337/LICENSE.md
 
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
@@ -3624,13 +3727,13 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-@fontsource/geist-mono@5.3.0 (OFL-1.1)
+@fontsource/geist-mono@5.3.1 (OFL-1.1)
 --------------------------------------
 
 Applies to:
-- @fontsource/geist-mono@5.3.0 (OFL-1.1)
+- @fontsource/geist-mono@5.3.1 (OFL-1.1)
 
-Representative file: @fontsource/geist-mono@5.3.0/LICENSE
+Representative file: @fontsource/geist-mono@5.3.1/LICENSE
 
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git) GeistMono-Italic[wght].ttf: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
 
@@ -3726,13 +3829,13 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
-@fontsource/geist-sans@5.3.0 (OFL-1.1)
+@fontsource/geist-sans@5.3.1 (OFL-1.1)
 --------------------------------------
 
 Applies to:
-- @fontsource/geist-sans@5.3.0 (OFL-1.1)
+- @fontsource/geist-sans@5.3.1 (OFL-1.1)
 
-Representative file: @fontsource/geist-sans@5.3.0/LICENSE
+Representative file: @fontsource/geist-sans@5.3.1/LICENSE
 
 Geist Sans and Geist Mono Font
 (C) 2023 Vercel, made in collaboration with basement.studio
@@ -3856,14 +3959,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-@grammyjs/types@5.0.0 (MIT)
+@grammyjs/types@5.2.0 (MIT)
 ---------------------------
 
 Applies to:
-- @grammyjs/types@5.0.0 (MIT)
-- grammy@1.46.0 (MIT)
+- @grammyjs/types@5.2.0 (MIT)
+- grammy@1.48.0 (MIT)
 
-Representative file: @grammyjs/types@5.0.0/LICENSE
+Representative file: @grammyjs/types@5.2.0/LICENSE
 
 MIT License
 
@@ -3977,53 +4080,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@isaacs/fs-minipass@4.0.1 (ISC)
--------------------------------
-
-Applies to:
-- @isaacs/fs-minipass@4.0.1 (ISC)
-- fs-minipass@3.0.3 (ISC)
-- isexe@2.0.0 (ISC)
-- minipass-pipeline@1.2.4 (ISC)
-- minipass-sized@2.0.0 (ISC)
-- once@1.4.0 (ISC)
-- semver@7.7.4 (ISC)
-- semver@7.8.5 (ISC)
-- which@2.0.2 (ISC)
-- wrappy@1.0.2 (ISC)
-- yallist@4.0.0 (ISC)
-
-Representative file: @isaacs/fs-minipass@4.0.1/LICENSE
-
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-@isaacs/nonrecursive-glob-match@1.0.1 (BlueOak-1.0.0)
+@isaacs/nonrecursive-glob-match@1.1.0 (BlueOak-1.0.0)
 -----------------------------------------------------
 
 Applies to:
-- @isaacs/nonrecursive-glob-match@1.0.1 (BlueOak-1.0.0)
+- @isaacs/nonrecursive-glob-match@1.1.0 (BlueOak-1.0.0)
 - lru-cache@11.5.3 (BlueOak-1.0.0)
 - minipass@7.1.3 (BlueOak-1.0.0)
 - minipass-flush@1.0.7 (BlueOak-1.0.0)
 - path-scurry@3.0.0 (BlueOak-1.0.0)
 - sax@1.6.1 (BlueOak-1.0.0)
-- tar@7.5.22 (BlueOak-1.0.0)
+- tar@8.0.4 (BlueOak-1.0.0)
 
-Representative file: @isaacs/nonrecursive-glob-match@1.0.1/LICENSE.md
+Representative file: @isaacs/nonrecursive-glob-match@1.1.0/LICENSE.md
 
 # Blue Oak Model License
 
@@ -4081,13 +4150,100 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
-@larksuiteoapi/node-sdk@1.76.0 (MIT)
+@jitl/quickjs-ffi-types@0.32.0 (MIT)
 ------------------------------------
 
 Applies to:
-- @larksuiteoapi/node-sdk@1.76.0 (MIT)
+- @jitl/quickjs-ffi-types@0.32.0 (MIT)
+- quickjs-emscripten-core@0.32.0 (MIT)
 
-Representative file: @larksuiteoapi/node-sdk@1.76.0/LICENSE
+Representative file: @jitl/quickjs-ffi-types@0.32.0/LICENSE
+
+The MIT License
+
+quickjs-emscripten copyright (c) 2019-2024 Jake Teton-Landis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@jitl/quickjs-singlefile-mjs-release-sync@0.32.0 (MIT)
+------------------------------------------------------
+
+Applies to:
+- @jitl/quickjs-singlefile-mjs-release-sync@0.32.0 (MIT)
+
+Representative file: @jitl/quickjs-singlefile-mjs-release-sync@0.32.0/LICENSE
+
+quickjs-emscripten:
+The MIT License
+
+quickjs-emscripten copyright (c) 2019-2024 Jake Teton-Landis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+quickjs:
+QuickJS Javascript Engine
+
+Copyright (c) 2017-2021 Fabrice Bellard
+Copyright (c) 2017-2021 Charlie Gordon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+@larksuiteoapi/node-sdk@1.77.0 (MIT)
+------------------------------------
+
+Applies to:
+- @larksuiteoapi/node-sdk@1.77.0 (MIT)
+
+Representative file: @larksuiteoapi/node-sdk@1.77.0/LICENSE
 
 MIT License
 
@@ -4099,13 +4255,77 @@ The above copyright notice and this permission notice, shall be included in all 
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-@line/bot-sdk@11.4.0 (Apache-2.0)
+@lezer/common@1.5.7 (MIT)
+-------------------------
+
+Applies to:
+- @lezer/common@1.5.7 (MIT)
+- @lezer/highlight@1.2.5 (MIT)
+- @lezer/lr@1.4.13 (MIT)
+- @lezer/rust@1.0.3 (MIT)
+
+Representative file: @lezer/common@1.5.7/LICENSE
+
+MIT License
+
+Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+@lezer/go@1.0.2 (MIT)
+---------------------
+
+Applies to:
+- @lezer/go@1.0.2 (MIT)
+- @lezer/python@1.1.21 (MIT)
+
+Representative file: @lezer/go@1.0.2/LICENSE
+
+MIT License
+
+Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+@line/bot-sdk@11.5.0 (Apache-2.0)
 ---------------------------------
 
 Applies to:
-- @line/bot-sdk@11.4.0 (Apache-2.0)
+- @line/bot-sdk@11.5.0 (Apache-2.0)
 
-Representative file: @line/bot-sdk@11.4.0/LICENSE
+Representative file: @line/bot-sdk@11.5.0/LICENSE
 
 Apache License
                            Version 2.0, January 2004
@@ -4433,24 +4653,24 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@napi-rs/canvas@1.1.1 (MIT)
+@napi-rs/canvas@1.2.1 (MIT)
 ---------------------------
 
 Applies to:
-- @napi-rs/canvas@1.1.1 (MIT)
-- @napi-rs/canvas-android-arm64@1.1.1 (MIT)
-- @napi-rs/canvas-darwin-arm64@1.1.1 (MIT)
-- @napi-rs/canvas-darwin-x64@1.1.1 (MIT)
-- @napi-rs/canvas-linux-arm-gnueabihf@1.1.1 (MIT)
-- @napi-rs/canvas-linux-arm64-gnu@1.1.1 (MIT)
-- @napi-rs/canvas-linux-arm64-musl@1.1.1 (MIT)
-- @napi-rs/canvas-linux-riscv64-gnu@1.1.1 (MIT)
-- @napi-rs/canvas-linux-x64-gnu@1.1.1 (MIT)
-- @napi-rs/canvas-linux-x64-musl@1.1.1 (MIT)
-- @napi-rs/canvas-win32-arm64-msvc@1.1.1 (MIT)
-- @napi-rs/canvas-win32-x64-msvc@1.1.1 (MIT)
+- @napi-rs/canvas@1.2.1 (MIT)
+- @napi-rs/canvas-android-arm64@1.2.1 (MIT)
+- @napi-rs/canvas-darwin-arm64@1.2.1 (MIT)
+- @napi-rs/canvas-darwin-x64@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm-gnueabihf@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-arm64-musl@1.2.1 (MIT)
+- @napi-rs/canvas-linux-riscv64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-x64-gnu@1.2.1 (MIT)
+- @napi-rs/canvas-linux-x64-musl@1.2.1 (MIT)
+- @napi-rs/canvas-win32-arm64-msvc@1.2.1 (MIT)
+- @napi-rs/canvas-win32-x64-msvc@1.2.1 (MIT)
 
-Representative file: @napi-rs/canvas@1.1.1/LICENSE
+Representative file: @napi-rs/canvas@1.2.1/LICENSE
 
 MIT License
 
@@ -4583,7 +4803,7 @@ SOFTWARE.
 
 Applies to:
 - @octokit/endpoint@11.0.5 (MIT)
-- @octokit/graphql@9.0.5 (MIT)
+- @octokit/graphql@9.0.6 (MIT)
 - @octokit/request@10.0.16 (MIT)
 
 Representative file: @octokit/endpoint@11.0.5/LICENSE
@@ -4883,7 +5103,7 @@ Applies to:
 - @pwrdrvr/agent-core@0.2.0 (MIT)
 - @pwrdrvr/agent-transport@0.1.9 (MIT)
 - @pwrdrvr/codex-app-server-protocol@0.144.0 (MIT)
-- @pwrdrvr/codex-app-server-protocol@0.164.0 (MIT)
+- @pwrdrvr/codex-app-server-protocol@0.174.0 (MIT)
 - @pwrdrvr/codex-discovery@0.4.0 (MIT)
 
 Representative file: @pwrdrvr/agent-acp@0.17.3/LICENSE
@@ -4975,6 +5195,71 @@ HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
 WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
+
+@shikijs/core@4.6.1 (MIT)
+-------------------------
+
+Applies to:
+- @shikijs/core@4.6.1 (MIT)
+- @shikijs/engine-javascript@4.6.1 (MIT)
+- @shikijs/langs@4.6.1 (MIT)
+- @shikijs/primitive@4.6.1 (MIT)
+- @shikijs/types@4.6.1 (MIT)
+
+Representative file: @shikijs/core@4.6.1/LICENSE
+
+MIT License
+
+Copyright (c) 2021 Pine Wu
+Copyright (c) 2023 Anthony Fu <https://github.com/antfu>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@shikijs/vscode-textmate@10.1.0 (MIT)
+-------------------------------------
+
+Applies to:
+- @shikijs/vscode-textmate@10.1.0 (MIT)
+
+Representative file: @shikijs/vscode-textmate@10.1.0/LICENSE.md
+
+The MIT License (MIT)
+
+Copyright (c) Microsoft Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 @shutterstock/p-map-iterable@1.2.0 (MIT)
 ----------------------------------------
@@ -5261,8 +5546,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 Applies to:
 - @slack/logger@5.0.0 (MIT)
 - @slack/socket-mode@3.2.0 (MIT)
-- @slack/types@3.3.0 (MIT)
-- @slack/web-api@8.4.0 (MIT)
+- @slack/types@3.3.1 (MIT)
+- @slack/web-api@8.7.0 (MIT)
 
 Representative file: @slack/logger@5.0.0/LICENSE
 
@@ -5319,42 +5604,42 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@tiptap/core@3.34.0 (MIT)
+@tiptap/core@3.35.2 (MIT)
 -------------------------
 
 Applies to:
-- @tiptap/core@3.34.0 (MIT)
-- @tiptap/extension-blockquote@3.34.0 (MIT)
-- @tiptap/extension-bold@3.34.0 (MIT)
-- @tiptap/extension-bubble-menu@3.34.0 (MIT)
-- @tiptap/extension-bullet-list@3.34.0 (MIT)
-- @tiptap/extension-code@3.34.0 (MIT)
-- @tiptap/extension-code-block@3.34.0 (MIT)
-- @tiptap/extension-document@3.34.0 (MIT)
-- @tiptap/extension-dropcursor@3.34.0 (MIT)
-- @tiptap/extension-floating-menu@3.34.0 (MIT)
-- @tiptap/extension-gapcursor@3.34.0 (MIT)
-- @tiptap/extension-hard-break@3.34.0 (MIT)
-- @tiptap/extension-heading@3.34.0 (MIT)
-- @tiptap/extension-horizontal-rule@3.34.0 (MIT)
-- @tiptap/extension-italic@3.34.0 (MIT)
-- @tiptap/extension-link@3.34.0 (MIT)
-- @tiptap/extension-list@3.34.0 (MIT)
-- @tiptap/extension-list-item@3.34.0 (MIT)
-- @tiptap/extension-list-keymap@3.34.0 (MIT)
-- @tiptap/extension-mention@3.34.0 (MIT)
-- @tiptap/extension-ordered-list@3.34.0 (MIT)
-- @tiptap/extension-paragraph@3.34.0 (MIT)
-- @tiptap/extension-strike@3.34.0 (MIT)
-- @tiptap/extension-text@3.34.0 (MIT)
-- @tiptap/extension-underline@3.34.0 (MIT)
-- @tiptap/extensions@3.34.0 (MIT)
-- @tiptap/pm@3.34.0 (MIT)
-- @tiptap/react@3.34.0 (MIT)
-- @tiptap/starter-kit@3.34.0 (MIT)
-- @tiptap/suggestion@3.34.0 (MIT)
+- @tiptap/core@3.35.2 (MIT)
+- @tiptap/extension-blockquote@3.35.2 (MIT)
+- @tiptap/extension-bold@3.35.2 (MIT)
+- @tiptap/extension-bubble-menu@3.35.2 (MIT)
+- @tiptap/extension-bullet-list@3.35.2 (MIT)
+- @tiptap/extension-code@3.35.2 (MIT)
+- @tiptap/extension-code-block@3.35.2 (MIT)
+- @tiptap/extension-document@3.35.2 (MIT)
+- @tiptap/extension-dropcursor@3.35.2 (MIT)
+- @tiptap/extension-floating-menu@3.35.2 (MIT)
+- @tiptap/extension-gapcursor@3.35.2 (MIT)
+- @tiptap/extension-hard-break@3.35.2 (MIT)
+- @tiptap/extension-heading@3.35.2 (MIT)
+- @tiptap/extension-horizontal-rule@3.35.2 (MIT)
+- @tiptap/extension-italic@3.35.2 (MIT)
+- @tiptap/extension-link@3.35.2 (MIT)
+- @tiptap/extension-list@3.35.2 (MIT)
+- @tiptap/extension-list-item@3.35.2 (MIT)
+- @tiptap/extension-list-keymap@3.35.2 (MIT)
+- @tiptap/extension-mention@3.35.2 (MIT)
+- @tiptap/extension-ordered-list@3.35.2 (MIT)
+- @tiptap/extension-paragraph@3.35.2 (MIT)
+- @tiptap/extension-strike@3.35.2 (MIT)
+- @tiptap/extension-text@3.35.2 (MIT)
+- @tiptap/extension-underline@3.35.2 (MIT)
+- @tiptap/extensions@3.35.2 (MIT)
+- @tiptap/pm@3.35.2 (MIT)
+- @tiptap/react@3.35.2 (MIT)
+- @tiptap/starter-kit@3.35.2 (MIT)
+- @tiptap/suggestion@3.35.2 (MIT)
 
-Representative file: @tiptap/core@3.34.0/LICENSE.md
+Representative file: @tiptap/core@3.35.2/LICENSE.md
 
 MIT License
 
@@ -5454,8 +5739,8 @@ Applies to:
 - @types/mdast@4.0.4 (MIT)
 - @types/ms@2.1.0 (MIT)
 - @types/nlcst@2.0.3 (MIT)
-- @types/node@24.19.2 (MIT)
-- @types/react@19.3.0 (MIT)
+- @types/node@24.19.4 (MIT)
+- @types/react@19.3.3 (MIT)
 - @types/react-dom@19.3.0 (MIT)
 - @types/retry@0.12.5 (MIT)
 - @types/trusted-types@2.0.7 (MIT)
@@ -5607,15 +5892,45 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-@xterm/addon-fit@0.12.0-beta.333 (MIT)
+@xterm/addon-fit@0.12.0-beta.336 (MIT)
 --------------------------------------
 
 Applies to:
-- @xterm/addon-fit@0.12.0-beta.333 (MIT)
+- @xterm/addon-fit@0.12.0-beta.336 (MIT)
+- @xterm/addon-unicode11@0.10.0-beta.334 (MIT)
 
-Representative file: @xterm/addon-fit@0.12.0-beta.333/LICENSE
+Representative file: @xterm/addon-fit@0.12.0-beta.336/LICENSE
 
 Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+@xterm/addon-search@0.17.0-beta.334 (MIT)
+-----------------------------------------
+
+Applies to:
+- @xterm/addon-search@0.17.0-beta.334 (MIT)
+- @xterm/addon-web-links@0.13.0-beta.331 (MIT)
+
+Representative file: @xterm/addon-search@0.17.0-beta.334/LICENSE
+
+Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -5667,6 +5982,34 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+@xterm/addon-webgl@0.20.0-beta.330 (MIT)
+----------------------------------------
+
+Applies to:
+- @xterm/addon-webgl@0.20.0-beta.330 (MIT)
+
+Representative file: @xterm/addon-webgl@0.20.0-beta.330/LICENSE
+
+Copyright (c) 2018, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
 @xterm/headless@6.1.0-beta.335 (MIT)
 ------------------------------------
 
@@ -5699,13 +6042,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@xterm/xterm@6.1.0-beta.337 (MIT)
+@xterm/xterm@6.1.0-beta.340 (MIT)
 ---------------------------------
 
 Applies to:
-- @xterm/xterm@6.1.0-beta.337 (MIT)
+- @xterm/xterm@6.1.0-beta.340 (MIT)
 
-Representative file: @xterm/xterm@6.1.0-beta.337/LICENSE
+Representative file: @xterm/xterm@6.1.0-beta.340/LICENSE
 
 Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
@@ -5792,6 +6135,36 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+acorn@8.19.0 (MIT)
+------------------
+
+Applies to:
+- acorn@8.19.0 (MIT)
+
+Representative file: acorn@8.19.0/LICENSE
+
+MIT License
+
+Copyright (C) 2012-2022 by various contributors (see AUTHORS)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 agent-base@6.0.2 (MIT)
 ----------------------
@@ -6651,80 +7024,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-chownr@3.0.0 (BlueOak-1.0.0)
-----------------------------
-
-Applies to:
-- chownr@3.0.0 (BlueOak-1.0.0)
-- glob@14.0.2 (BlueOak-1.0.0)
-- yallist@5.0.0 (BlueOak-1.0.0)
-
-Representative file: chownr@3.0.0/LICENSE.md
-
-All packages under `src/` are licensed according to the terms in
-their respective `LICENSE` or `LICENSE.md` files.
-
-The remainder of this project is licensed under the Blue Oak
-Model License, as follows:
-
------
-
-# Blue Oak Model License
-
-Version 1.0.0
-
-## Purpose
-
-This license gives everyone as much permission to work with
-this software as possible, while protecting contributors
-from liability.
-
-## Acceptance
-
-In order to receive this license, you must agree to its
-rules.  The rules of this license are both obligations
-under that agreement and conditions to your license.
-You must not do anything with this software that triggers
-a rule that you cannot or will not follow.
-
-## Copyright
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe that contributor's
-copyright in it.
-
-## Notices
-
-You must ensure that everyone who gets a copy of
-any part of this software from you, with or without
-changes, also gets the text of this license or a link to
-<https://blueoakcouncil.org/license/1.0.0>.
-
-## Excuse
-
-If anyone notifies you in writing that you have not
-complied with [Notices](#notices), you can keep your
-license by taking all practical steps to comply within 30
-days after the notice.  If you do not do so, your license
-ends immediately.
-
-## Patent
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe any patent claims
-they can license or become able to license.
-
-## Reliability
-
-No contributor can revoke this license.
-
-## No Liability
-
-***As far as the law allows, this software comes as is,
-without any warranty or condition, and no contributor
-will be liable to anyone for any damages related to this
-software or this license, under any kind of legal claim.***
-
 combined-stream@1.0.8 (MIT)
 ---------------------------
 
@@ -6772,6 +7071,7 @@ Applies to:
 - is-decimal@2.0.1 (MIT)
 - is-hexadecimal@2.0.1 (MIT)
 - mdast-util-to-hast@13.2.1 (MIT)
+- rehype-raw@7.0.0 (MIT)
 - rehype-sanitize@6.0.0 (MIT)
 - space-separated-tokens@2.0.2 (MIT)
 - unist-util-remove-position@5.0.0 (MIT)
@@ -6812,6 +7112,7 @@ commander@15.0.0 (MIT)
 
 Applies to:
 - commander@15.0.0 (MIT)
+- commander@15.1.0 (MIT)
 - commander@7.2.0 (MIT)
 - commander@8.3.0 (MIT)
 
@@ -7032,14 +7333,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-cross-spawn@7.0.6 (MIT)
+cross-spawn@7.1.2 (MIT)
 -----------------------
 
 Applies to:
-- cross-spawn@7.0.6 (MIT)
+- cross-spawn@7.1.2 (MIT)
 - proper-lockfile@4.1.2 (MIT)
 
-Representative file: cross-spawn@7.0.6/LICENSE
+Representative file: cross-spawn@7.1.2/LICENSE
 
 The MIT License (MIT)
 
@@ -7981,13 +8282,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-electron@44.11.3 (MIT)
+electron@44.12.2 (MIT)
 ----------------------
 
 Applies to:
-- electron@44.11.3 (MIT)
+- electron@44.12.2 (MIT)
 
-Representative file: electron@44.11.3/LICENSE
+Representative file: electron@44.12.2/LICENSE
 
 Copyright (c) Electron contributors
 Copyright (c) 2013-2020 GitHub Inc.
@@ -8166,6 +8467,7 @@ entities@6.0.1 (BSD-2-Clause)
 
 Applies to:
 - entities@6.0.1 (BSD-2-Clause)
+- entities@9.0.0 (BSD-2-Clause)
 
 Representative file: entities@6.0.1/LICENSE
 
@@ -8765,13 +9067,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-fflate@0.8.3 (MIT)
+fflate@0.8.4 (MIT)
 ------------------
 
 Applies to:
-- fflate@0.8.3 (MIT)
+- fflate@0.8.4 (MIT)
 
-Representative file: fflate@0.8.3/LICENSE
+Representative file: fflate@0.8.4/LICENSE
 
 MIT License
 
@@ -8937,6 +9239,39 @@ WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEM
 OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
  ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+fs-minipass@3.0.3 (ISC)
+-----------------------
+
+Applies to:
+- fs-minipass@3.0.3 (ISC)
+- isexe@2.0.0 (ISC)
+- minipass-pipeline@1.2.4 (ISC)
+- minipass-sized@2.0.0 (ISC)
+- once@1.4.0 (ISC)
+- semver@7.7.4 (ISC)
+- semver@7.8.5 (ISC)
+- which@2.0.2 (ISC)
+- wrappy@1.0.2 (ISC)
+- yallist@4.0.0 (ISC)
+
+Representative file: fs-minipass@3.0.3/LICENSE
+
+The ISC License
+
+Copyright (c) Isaac Z. Schlueter and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
 function-bind@1.1.2 (MIT)
 -------------------------
 
@@ -9024,6 +9359,78 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+glob@14.0.6 (BlueOak-1.0.0)
+---------------------------
+
+Applies to:
+- glob@14.0.6 (BlueOak-1.0.0)
+
+Representative file: glob@14.0.6/LICENSE.md
+
+All packages under `src/` are licensed according to the terms in
+their respective `LICENSE` or `LICENSE.md` files.
+
+The remainder of this project is licensed under the Blue Oak
+Model License, as follows:
+
+-----
+
+# Blue Oak Model License
+
+Version 1.0.0
+
+## Purpose
+
+This license gives everyone as much permission to work with
+this software as possible, while protecting contributors
+from liability.
+
+## Acceptance
+
+In order to receive this license, you must agree to its
+rules.  The rules of this license are both obligations
+under that agreement and conditions to your license.
+You must not do anything with this software that triggers
+a rule that you cannot or will not follow.
+
+## Copyright
+
+Each contributor licenses you to do everything with this
+software that would otherwise infringe that contributor's
+copyright in it.
+
+## Notices
+
+You must ensure that everyone who gets a copy of
+any part of this software from you, with or without
+changes, also gets the text of this license or a link to
+<https://blueoakcouncil.org/license/1.0.0>.
+
+## Excuse
+
+If anyone notifies you in writing that you have not
+complied with [Notices](#notices), you can keep your
+license by taking all practical steps to comply within 30
+days after the notice.  If you do not do so, your license
+ends immediately.
+
+## Patent
+
+Each contributor licenses you to do everything with this
+software that would otherwise infringe any patent claims
+they can license or become able to license.
+
+## Reliability
+
+No contributor can revoke this license.
+
+## No Liability
+
+***As far as the law allows, this software comes as is,
+without any warranty or condition, and no contributor
+will be liable to anyone for any damages related to this
+software or this license, under any kind of legal claim.***
 
 gopd@1.2.0 (MIT)
 ----------------
@@ -9939,6 +10346,36 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+jsonc-parser@3.3.1 (MIT)
+------------------------
+
+Applies to:
+- jsonc-parser@3.3.1 (MIT)
+
+Representative file: jsonc-parser@3.3.1/LICENSE.md
+
+The MIT License (MIT)
+
+Copyright (c) Microsoft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 jsonfile@6.2.1 (MIT)
 --------------------
 
@@ -10412,7 +10849,7 @@ marked@16.4.2 (MIT)
 
 Applies to:
 - marked@16.4.2 (MIT)
-- marked@18.2.0 (MIT)
+- marked@18.4.1 (MIT)
 
 Representative file: marked@16.4.2/LICENSE.md
 
@@ -10883,13 +11320,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-minimatch@11.0.1 (BlueOak-1.0.0)
---------------------------------
+minimatch@11.0.10 (BlueOak-1.0.0)
+---------------------------------
 
 Applies to:
-- minimatch@11.0.1 (BlueOak-1.0.0)
+- minimatch@11.0.10 (BlueOak-1.0.0)
 
-Representative file: minimatch@11.0.1/LICENSE.md
+Representative file: minimatch@11.0.10/LICENSE.md
 
 # Blue Oak Model License
 
@@ -11211,13 +11648,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-node-pty@1.2.0-beta.15 (MIT)
+node-pty@1.2.0-beta.19 (MIT)
 ----------------------------
 
 Applies to:
-- node-pty@1.2.0-beta.15 (MIT)
+- node-pty@1.2.0-beta.19 (MIT)
 
-Representative file: node-pty@1.2.0-beta.15/LICENSE
+Representative file: node-pty@1.2.0-beta.19/LICENSE
 
 Copyright (c) 2012-2015, Christopher Jeffrey (https://github.com/chjj/)
 
@@ -11382,6 +11819,66 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+oniguruma-parser@0.12.2 (MIT)
+-----------------------------
+
+Applies to:
+- oniguruma-parser@0.12.2 (MIT)
+
+Representative file: oniguruma-parser@0.12.2/LICENSE
+
+MIT License
+
+Copyright (c) 2025-2026 Steven Levithan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+oniguruma-to-es@4.3.6 (MIT)
+---------------------------
+
+Applies to:
+- oniguruma-to-es@4.3.6 (MIT)
+
+Representative file: oniguruma-to-es@4.3.6/LICENSE
+
+MIT License
+
+Copyright (c) 2024-2026 Steven Levithan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 orderedmap@2.1.1 (MIT)
 ----------------------
 
@@ -11507,6 +12004,7 @@ parse5@7.3.0 (MIT)
 
 Applies to:
 - parse5@7.3.0 (MIT)
+- parse5@8.1.1 (MIT)
 
 Representative file: parse5@7.3.0/LICENSE
 
@@ -12011,13 +12509,12 @@ Applies to:
 - prosemirror-commands@1.7.2 (MIT)
 - prosemirror-dropcursor@1.8.4 (MIT)
 - prosemirror-gapcursor@1.4.1 (MIT)
-- prosemirror-history@1.5.1 (MIT)
+- prosemirror-history@1.5.3 (MIT)
 - prosemirror-inputrules@1.5.1 (MIT)
 - prosemirror-keymap@1.2.3 (MIT)
 - prosemirror-model@1.25.9 (MIT)
 - prosemirror-schema-list@1.5.1 (MIT)
 - prosemirror-state@1.4.4 (MIT)
-- prosemirror-transform@1.12.1 (MIT)
 - prosemirror-transform@1.12.2 (MIT)
 - prosemirror-view@1.42.3 (MIT)
 
@@ -12210,6 +12707,33 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+qrcode.react@4.2.0 (ISC)
+------------------------
+
+Applies to:
+- qrcode.react@4.2.0 (ISC)
+
+Representative file: qrcode.react@4.2.0/LICENSE
+
+ISC License
+
+Copyright (c) 2015, Paul O’Shannessy
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+This product bundles QR Code Generator, which is available under a
+"MIT" license. For details, see src/third-party/qrcodegen.
 
 qs@6.16.1 (BSD-3-Clause)
 ------------------------
@@ -12440,6 +12964,67 @@ If the Work includes a "NOTICE" text file as part of its distribution, then any 
 
 END OF TERMS AND CONDITIONS
 
+regex@6.1.0 (MIT)
+-----------------
+
+Applies to:
+- regex@6.1.0 (MIT)
+- regex-recursion@6.0.2 (MIT)
+
+Representative file: regex@6.1.0/LICENSE
+
+MIT License
+
+Copyright (c) 2025 Steven Levithan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+regex-utilities@2.3.0 (MIT)
+---------------------------
+
+Applies to:
+- regex-utilities@2.3.0 (MIT)
+
+Representative file: regex-utilities@2.3.0/LICENSE
+
+MIT License
+
+Copyright (c) 2024 Steven Levithan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 rehype-katex@7.0.1 (MIT)
 ------------------------
 
@@ -12593,31 +13178,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-remark-smartypants@3.0.3 (MIT)
-------------------------------
-
-Applies to:
-- remark-smartypants@3.0.3 (MIT)
-
-Representative file: remark-smartypants@3.0.3/license
-
-MIT License
-
-Copyright (c) Matija Marohnić <matija.marohnic@gmail.com> (silvenon.com)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-remend@1.3.1 (Apache-2.0)
+remend@1.5.1 (Apache-2.0)
 -------------------------
 
 Applies to:
-- remend@1.3.1 (Apache-2.0)
+- remend@1.5.1 (Apache-2.0)
 
-Representative file: remend@1.3.1/LICENSE
+Representative file: remend@1.5.1/LICENSE
 
 Copyright 2023 Vercel, Inc.
 
@@ -13551,7 +14118,7 @@ undici@6.29.1 (MIT)
 
 Applies to:
 - undici@6.29.1 (MIT)
-- undici@8.12.4 (MIT)
+- undici@8.14.1 (MIT)
 - undici-types@7.24.6 (MIT)
 
 Representative file: undici@6.29.1/LICENSE
@@ -13845,13 +14412,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-ws@8.22.1 (MIT)
+ws@8.23.0 (MIT)
 ---------------
 
 Applies to:
-- ws@8.22.1 (MIT)
+- ws@8.23.0 (MIT)
 
-Representative file: ws@8.22.1/LICENSE
+Representative file: ws@8.23.0/LICENSE
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 Copyright (c) 2013 Arnout Kazemier and contributors

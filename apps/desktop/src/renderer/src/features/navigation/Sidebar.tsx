@@ -1,3 +1,5 @@
+import { SidebarModelCatalog } from "../DaybreakIndicator";
+import type { ThreadPlacementActionOptions, ThreadPlacementUndoEntry, ThreadPlacementUndoKind } from "../../lib/useThreadActionUndo";
 import {
   getSubthreadProjectIdentity,
   getThreadNamedBranch,
@@ -6,12 +8,24 @@ import {
   type SubthreadWorktreeBase,
   type ThreadWorktreeAvailability,
 } from "../../lib/subthread-launchpads";
-import { readNavigationPresentationOrder } from "./navigation-presentation-order";
+import { readNavigationPresentationOrder, type NavigationPresentationOrder } from "./navigation-presentation-order";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { stackMembershipForPr } from "../stacks/stack-pr-data";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
 import { isNavigationPeerUnavailable, navigationThreadSelectionKey } from "../../lib/navigation-query-state";
-import { PINNED_GROUP_RESOURCE_ID, lensHasPinnedGroup } from "../../lib/navigation-window-demand";
+import {
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  PINNED_GROUP_RESOURCE_ID,
+  lensFiltersByReaction,
+  lensHasPinnedGroup,
+  type ReactionFilterLens,
+} from "../../lib/navigation-window-demand";
+import {
+  countNavigationReactionFacets,
+  isNavigationReactionFilterActive,
+  passesNavigationReactionFilter,
+} from "@pwragent/shared/navigation-reaction-filter";
+import { EmojiFilterActiveStrip } from "./EmojiFilterChips";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useThreadPullRequestAttachments } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -22,6 +36,30 @@ import {
   ProjectHeaderCardHost,
   type ProjectHeaderCardHandle,
 } from "./ProjectHeaderCard";
+import {
+  SidebarThreadCardHost,
+  useSidebarThreadCardTriggers,
+  type SidebarThreadCardActions,
+  type SidebarThreadCardHandle,
+  type SidebarThreadCardOptions,
+} from "./SidebarThreadCard";
+import { defaultOpenPullRequest } from "./ThreadRow";
+import { getDesktopApi } from "../../lib/desktop-api";
+import { formatBackendLabel } from "../../lib/backend-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import { resolvePreferredEditor } from "../../lib/preferred-application";
+import type { IntegratedTerminalPaneRemote } from "../../lib/useIntegratedTerminals";
+import { threadTerminalRequest } from "../../lib/thread-terminal-request";
+import {
+  threadCardOpenTargets,
+  type ThreadCardOpenTarget,
+} from "./thread-card-open-targets";
+import { ThreadOpenInMenuItems } from "./ThreadOpenInMenuItems";
+import {
+  threadInfoRowFacts,
+  type ThreadInfoContext,
+} from "../thread-detail/thread-info";
+import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
 import { useMousePress } from "../../lib/useMousePress";
 import { LENS_KEYBINDING_ACTIONS } from "./useLensHotkeys";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
@@ -31,8 +69,10 @@ import type {
   SubthreadLaunchpadDraft,
 } from "../../lib/useThreadNavigation";
 import type { PendingSidebarRow } from "./StartingThreadRow";
+import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
+import { createPortal } from "react-dom";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
   ComponentType,
   KeyboardEvent as ReactKeyboardEvent,
@@ -52,11 +92,15 @@ import type {
 import type {
   MessagingThreadBindingSummary,
   NavigationAttentionScope,
+  NavigationCounts,
+  NavigationDirectoryRow,
+  NavigationReactionFacet,
+  NavigationReactionFilter,
   NavigationRelativePinMove,
+  NavigationThreadFilter,
   NavigationThreadSummary,
   NavigationRelativeChildMove,
   PrSummary,
-  ThreadPullRequestMergeTarget,
 } from "@pwragent/shared/contracts/navigation";
 import type {
   ProjectForgeAutomation,
@@ -80,6 +124,8 @@ import {
 } from "@pwragent/shared/thread-pins";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { isSubthreadLaunchpadKey, navigationThreadInAttentionScope } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import { useDirectoryThreadFilter } from "./useDirectoryThreadFilter";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import {
   isFederationViewerWindow,
@@ -88,7 +134,10 @@ import {
   resolveThreadOwnerFederationTarget,
 } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { announceDirectoriesMarkedRead, announceExplicitMarkRead } from "../../lib/explicit-mark-read-signal";
+import { openEvacuation } from "../federation/evacuation-ui-store";
 import { countArchiveGroup } from "./archive-group-counts";
+import { ordinaryChildCountOf } from "./subthread-trays";
 import type { RuntimeIdentity } from "../../../../shared/runtime-identity";
 import { copyText } from "../../lib/copy-text";
 import {
@@ -110,6 +159,10 @@ import {
 } from "../chrome/federation-thread-targets";
 import { FederationTargetMenuSection } from "../chrome/FederationTargetMenuSection";
 import {
+  placeAnchoredMenu,
+  type AnchoredMenuRequest,
+} from "../chrome/anchored-menu-placement";
+import {
   SubthreadMachineCascade,
   type SubthreadMachineChoice,
 } from "./SubthreadMachineCascade";
@@ -122,13 +175,14 @@ import {
   type FederationProjectDirectory,
 } from "../chrome/useFederationProjectStates";
 import { AutomationsButton } from "../chrome/AutomationsButton";
-import { NewThreadButton } from "../chrome/NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "../chrome/NewThreadButton";
 import { SidebarShowMore } from "./SidebarShowMore";
-import type {
-  ArchivedThreadRef,
-  ArchiveThreadOptions,
-  BrowseMode,
-  ThreadWorkspaceMode,
+import {
+  runSequentialArchiveBatch,
+  type ArchivedThreadRef,
+  type ArchiveThreadOptions,
+  type BrowseMode,
+  type ThreadWorkspaceMode,
 } from "../../lib/useThreadNavigation";
 import {
   formatRuntimeGitRef,
@@ -152,12 +206,10 @@ import {
 import { resolvePullRequestMergeOffer } from "@pwragent/shared/pull-request-merge-offer";
 import { projectMergesPullRequest } from "@pwragent/shared/project-forge-automation";
 import { MergePullRequestDialog } from "../pr-status/MergePullRequestDialog";
-import {
-  threadPullRequestMergeTarget,
-  usePullRequestMergeService,
-} from "../pr-status/pull-request-merge-context";
+import { type PullRequestMergeSubject, usePullRequestMergeService, useThreadPullRequestMerge } from "../pr-status/pull-request-merge-context";
 import { PullRequestWatchMenuItems } from "../pr-watches/PullRequestWatchMenuItems";
 import { SidebarSearchPopup } from "./SidebarSearchPopup";
+import type { JumpPaletteSettingsSource } from "./useJumpPaletteSettings";
 import {
   formatRateLimitLine,
   selectVisibleRateLimits,
@@ -165,6 +217,7 @@ import {
 import {
   buildLaunchpadSelectionKey,
   DirectoriesList,
+  hasPendingLaunchpadState,
   isPinnableDirectoryKind,
   type ProjectRevealRequest,
 } from "./DirectoriesList";
@@ -172,6 +225,27 @@ import { applyDirectoryDrop, type DirectoryDrop } from "./directory-pin-drop";
 import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
+import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledMenu";
+import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
+import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
+import { buildThreadCardSettleAction } from "./thread-card-settle";
+import { bulkSettleTargets } from "./bulk-settle";
+import {
+  threadArchiveRefusalText,
+  threadSettleOffered,
+  threadSettleRefusal,
+  threadSettleRefusalText,
+  type SetThreadSettledResponse,
+  type ThreadSettleRefusal,
+  type SettleDirectoryUnpinnedCandidate,
+  type SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import {
+  isThreadSnoozed,
+  isThreadWoken,
+  threadSnoozeOffered,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import { ResumeForgeAutomationDialog } from "../forge-automation/ResumeForgeAutomationDialog";
 import { usePublishForgeAutomationOpener } from "../forge-automation/thread-hands-off";
 import {
@@ -194,15 +268,23 @@ import {
   type RenamingThreadRow,
 } from "./thread-action-hotkeys";
 import { RecentsList } from "./RecentsList";
-import { createHoverStableSidebarHydrator } from "./hover-stable-sidebar-snapshot";
 import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
+import { useRevealPendingCreations } from "./useRevealPendingCreations";
+import { ListLeavingContext } from "./list-leaving-context";
+import {
+  useSidebarLeavingState,
+  useSidebarSnapshot,
+  useSidebarListChoreography,
+} from "./useSidebarListChoreography";
 import {
   formatReviewThreadCount,
   getThreadRowStatus,
+  isAgentCommandRunning,
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
-import { type BridgedHoverCard, sidebarPrCardBridge } from "../../lib/hover-card-bridge";
+import { isSettledThread } from "./paged-directory-presentation";
+import { completedStartInAttention } from "./pending-thread-starts";
 import {
   ATTENTION_SCOPE_LABELS,
   AttentionIndicator,
@@ -210,14 +292,16 @@ import {
   AttentionTurnReadouts,
   attentionScopeIndicator,
   describeAttentionCounts,
-  useAttentionHoverCard,
+  useAttentionCardElement,
 } from "./AttentionSignals";
+import { LensCardBody, type LensCardReactions, useLensTabCard, useStableReactionFacets } from "./LensCard";
 
-type ThreadContextMenuPosition = {
-  x: number;
-  y: number;
-  anchorTop?: number;
+type ThreadCardOpenIn = {
+  targets: readonly ThreadCardOpenTarget[];
+  run: (target: ThreadCardOpenTarget) => void;
 };
+
+type ThreadContextMenuPosition = AnchoredMenuRequest;
 
 /**
  * A callback forwarded to a thread row, with a permanently stable identity.
@@ -231,6 +315,92 @@ type ThreadContextMenuPosition = {
  * decide whether to render the affordance at all, and a wrapper whose backing
  * prop has gone away must no-op rather than call `undefined`.
  */
+/**
+ * A stacked Archive menu item. A busy thread holds it back, as Settle is held
+ * back, and its reason takes the place of the detail line. An item shown only
+ * to explain a refusal needs no detail or action.
+ */
+function ArchiveMenuItem(props: {
+  label: string;
+  ariaLabel: string;
+  detail?: string;
+  refusal: ThreadSettleRefusal | undefined;
+  onArchive?: () => void;
+}) {
+  const detail = props.refusal ? threadArchiveRefusalText(props.refusal) : props.detail ?? "";
+  return (
+    <button
+      aria-disabled={props.refusal ? "true" : undefined}
+      aria-label={`${props.ariaLabel}. ${detail}`}
+      className="thread-context-menu__button--stacked"
+      role="menuitem"
+      type="button"
+      onClick={(event) => {
+        if (props.refusal) {
+          event.preventDefault();
+          return;
+        }
+        props.onArchive?.();
+      }}
+    >
+      <span>{props.label}</span>
+      <span className="thread-context-menu__item-detail">{detail}</span>
+    </button>
+  );
+}
+
+/**
+ * Why Archive is held back from a thread, as Settle is held back from busy
+ * work. Archiving the thread alone leaves its sub-threads running; the group
+ * archive takes them too, so it also waits for its loaded sub-threads.
+ */
+function archiveRefusals(
+  thread: NavigationThreadSummary,
+  hasChildThreads: boolean,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): { thread: ThreadSettleRefusal | undefined; group: ThreadSettleRefusal | undefined } {
+  return {
+    thread: threadSettleRefusal(thread),
+    group: hasChildThreads ? threadSettleRefusal(thread, loadedDescendants(thread, threadsByKey)) : undefined,
+  };
+}
+
+/** Why Settle or Archive is held back from a thread, read from its live row. */
+function liveSettleRefusal(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): ThreadSettleRefusal | undefined {
+  return threadSettleRefusal(threadsByKey.get(threadSummaryIdentityKey(thread)) ?? thread);
+}
+
+/** The loaded threads in a row's tray, at any depth, within the 32-level group budget. */
+function loadedDescendants(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): NavigationThreadSummary[] {
+  const children = new Map<string, NavigationThreadSummary[]>();
+  for (const [key, candidate] of threadsByKey) {
+    const parentKey = candidate.parentThreadId ? resolveThreadParentKey(candidate, threadsByKey) : undefined;
+    if (!parentKey || parentKey === key) continue;
+    const siblings = children.get(parentKey) ?? [];
+    siblings.push(candidate);
+    children.set(parentKey, siblings);
+  }
+  const result: NavigationThreadSummary[] = [];
+  const seen = new Set([threadSummaryIdentityKey(thread)]);
+  let level = [...seen];
+  for (let depth = 0; depth < 32 && level.length; depth += 1) {
+    level = level.flatMap((key) => (children.get(key) ?? []).filter((child) => {
+      const childKey = threadSummaryIdentityKey(child);
+      if (seen.has(childKey)) return false;
+      seen.add(childKey);
+      result.push(child);
+      return true;
+    }).map(threadSummaryIdentityKey));
+  }
+  return result;
+}
+
 function useStableRowCallback<Args extends unknown[], Result>(
   operation: ((...args: Args) => Result) | undefined,
 ): ((...args: Args) => Result) | undefined {
@@ -278,14 +448,22 @@ function useRevealListChange<Args extends unknown[], Result>(
 
 import type { NavigationDirectoryDisclosure } from "../../lib/useNavigationDirectoryDisclosure";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { sidebarPrepareMenuSection, SidebarPreparationDialog, type PreparationItem } from "../factory/SidebarPreparationDialog";
+import { FactorySidebarButton } from "../factory/FactorySidebarButton";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 import { ProjectCheckoutsDialog } from "./ProjectCheckoutsDialog";
+import type { MoveProjectTarget } from "./MoveProjectDialog";
 import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
 import { readThreadDependencyIndicator, useThreadDependencyIndicatorsContext } from "../thread-dependencies/useThreadDependencyIndicators";
 
 type SidebarProps = {
   /** Director voice's mic, rendered first in the masthead; it subscribes to voice itself. */
   mastheadVoiceControl?: ReactNode;
+  /** The agent notices bell; it renders nothing while there is none. */
+  mastheadNotificationsControl?: ReactNode;
+  /** A small status at the rail's foot, such as a Codex update; renders nothing while idle. */
+  footerStatus?: ReactNode;
+  onOpenFactory?: () => Promise<void>;
   directoryDisclosure?: NavigationDirectoryDisclosure;
   /** True while a full-window layer (Settings, Automations) covers it. */
   inert?: boolean;
@@ -335,6 +513,7 @@ type SidebarProps = {
   runtimeIdentity?: RuntimeIdentity;
   activeProfile?: string;
   onRefreshRateLimits?: () => void;
+  onRequestAntigravityQuota?: () => void;
   automationsActive?: boolean;
   automationsSchedulingStatus?: AutomationSchedulingStatus;
   profiles?: DesktopPwrAgentProfileSummary[];
@@ -343,6 +522,8 @@ type SidebarProps = {
   approvalRequestThreadKeys?: Record<string, boolean>;
   /** Thread keys with a live integrated terminal in the main process. */
   terminalThreadKeys?: Record<string, boolean>;
+  /** Shows a thread's integrated terminal panel, starting one if none is open. */
+  onOpenThreadTerminal?: (threadKey: string, cwd?: string, remote?: IntegratedTerminalPaneRemote) => void;
   inputRequestThreadKeys?: Record<string, boolean>;
   /**
    * Identity key → pending outbound-message state, for the
@@ -409,6 +590,21 @@ type SidebarProps = {
    * rows. Absent, the card stays a plain readout.
    */
   onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
+  /** The shown lens's emoji selection, from its card's chips. */
+  reactionFilter?: NavigationReactionFilter;
+  /**
+   * Opens `lens` narrowed by `filter`, from a chip on that lens's card or the
+   * line over its list. Absent, no lens card offers emoji chips.
+   */
+  onReactionFilterChange?: (lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined) => void;
+  /** The Directories lens's thread filter, from its card. */
+  directoryFilter?: NavigationThreadFilter;
+  /**
+   * Opens Directories filtered by state and emoji, from its card's rows and
+   * chips or the line over its list. Absent, the Directories card stays a
+   * description.
+   */
+  onDirectoryFilterChange?: (filter: NavigationThreadFilter | undefined) => void;
   onCreateThread: () => Promise<void>;
   onCreateThreadWithoutDirectory?: () => Promise<void>;
   /**
@@ -437,8 +633,17 @@ type SidebarProps = {
   /** Whether a peer has a directory row's project, for its machine menu. */
   checkFederationTargetProject?: CheckFederationTargetProject;
   newThreadFederationTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
   /** This machine's federation label, for the sub-thread machine list. */
   localMachineLabel?: string;
+  /** This machine's editors and terminals, for a local thread's card. */
+  localApplications?: DesktopApplicationsSnapshot;
+  /**
+   * The open thread's context reading, for its card. A getter, so a reading
+   * that changes every turn does not re-render the sidebar.
+   */
+  contextWindows?: SidebarThreadCardOptions["contextWindows"];
+  readOpenThreadContext?: () => (ThreadInfoContext & { threadKey: string }) | undefined;
   /** `process.platform`, for "Show in Finder" and "This Mac". */
   platform?: string;
   /** Shows a folder in the OS file manager. Absent where it cannot. */
@@ -468,9 +673,12 @@ type SidebarProps = {
     mode: ThreadWorkspaceMode,
   ) => Promise<void>;
   onOpenAutomations?: () => void;
+  onOpenWorkflows?: (project?: string) => void;
   onOpenThreadSearch?: () => void;
   /** ⌘K's "search all": run this query in the search screen. */
   onSearchAllThreads?: (query: string) => void;
+  /** ⌘K's Settings results: what they search and what choosing one opens. */
+  jumpPaletteSettings?: JumpPaletteSettingsSource;
   /** Quick-jump popup (⌘F while the sidebar is focused), owned by App. */
   threadJumpOpen?: boolean;
   onThreadJumpOpenChange?: (open: boolean) => void;
@@ -491,14 +699,6 @@ type SidebarProps = {
   ) => Promise<void>;
   onOpenSettings?: () => void;
   onOpenProfile?: (profile: string) => Promise<void>;
-  /** Opens the Usage Activity window: account limits and spend across instances. */
-  onOpenUsageActivity?: () => void;
-  /**
-   * Opens the Resources screen. Present only while this build serves
-   * resource checkouts, so the menu never offers a screen with nothing
-   * behind it.
-   */
-  onOpenResources?: () => void;
   /**
    * `focusComposer` is set only for a plain click from a real mouse or
    * trackpad. A keyboard or assistive-technology activation leaves focus on
@@ -508,10 +708,12 @@ type SidebarProps = {
     thread: NavigationThreadSummary,
     options?: { focusComposer?: boolean; focusOrigin?: HTMLElement },
   ) => void;
+  onRequestComposerFocus?: (origin: HTMLElement) => void;
   onMarkThreadsSeen?: (threads: NavigationThreadSummary[]) => Promise<void>;
   onMarkDirectoriesSeen?: (directoryKeys: string[]) => Promise<void>;
   onArchiveDirectories?: (directoryKeys: string[]) => Promise<void>;
   onMarkThreadUnread?: (thread: NavigationThreadSummary) => Promise<void>;
+  onStopThread?: (thread: NavigationThreadSummary) => Promise<void>;
   onArchiveThread?: (
     thread: NavigationThreadSummary,
     options?: ArchiveThreadOptions,
@@ -587,11 +789,50 @@ type SidebarProps = {
   ) => Promise<void>;
   onSetProjectCheckoutGroup?: (request: SetProjectCheckoutGroupRequest) => Promise<void>;
   onPickProjectCheckout?: () => Promise<string | undefined>;
+  /**
+   * Opens Move or Relink Project for a local project. `returnFocus` is where
+   * focus goes when the dialog closes: the menu's or card's trigger.
+   */
+  onMoveProject?: (directory: MoveProjectTarget, returnFocus?: HTMLElement | null) => void;
   onReorderDirectoryPins?: (directoryKeys: string[], move?: NavigationRelativePinMove) => Promise<void>;
   onSetDirectoryThreadsCollapsed?: (
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  onSetDirectorySettledCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  onSetDirectorySnoozedCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  /** Settle or Unsettle a thread on its owner. Without it no row offers Settle. */
+  onSetThreadSettled?: (
+    thread: NavigationThreadSummary,
+    settled: boolean,
+    options?: ThreadPlacementActionOptions,
+  ) => Promise<SetThreadSettledResponse | undefined>;
+  /** Snooze or unsnooze a thread on its owner. Without it no row offers Snooze. */
+  onSetThreadSnooze?: (
+    thread: NavigationThreadSummary,
+    snoozedUntil: number | null,
+    options?: ThreadPlacementActionOptions,
+  ) => Promise<SetThreadSnoozeResponse | undefined>;
+  onThreadPlacementUndo?: (kind: ThreadPlacementUndoKind, entries: ThreadPlacementUndoEntry[]) => void;
+  /** Single renderer snooze wake clock timestamp. */
+  snoozeClockNow?: number;
+  /** Settle Unpinned… on a project's owner: candidates, then the confirmed list. */
+  onSettleDirectoryUnpinned?: (
+    directory: Pick<NavigationDirectorySummary, "key" | "label">,
+    threads?: SettleDirectoryUnpinnedCandidate[],
+  ) => Promise<SettleDirectoryUnpinnedResponse>;
+  /**
+   * In a peer's window, whether that peer advertises `thread_settle_snooze`
+   * and lets this machine change its sidebar. Ignored in this instance's own
+   * windows, where each peer row carries its owner's capabilities.
+   */
+  federationOwnerSettle?: boolean;
   /**
    * Per-project Forge Automation, saved on the instance that owns the
    * project. Without it the project menu offers neither Pause Forge
@@ -643,6 +884,8 @@ type SidebarProps = {
    */
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  /** Reads a row's transcript ahead of the click (hover rest or pointerdown). */
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   onDetachPullRequest?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
@@ -671,6 +914,21 @@ type SidebarProps = {
 // One empty list, so a render with nothing starting hands the lists the same
 // array and their effects keyed on it stay put.
 const NO_STARTING_THREADS: PendingLaunchpadCreation[] = [];
+
+/** The list's reads still in flight: stale pages and pages whose rows have not landed. */
+function outstandingListReads(
+  resources: Iterable<[string, { id: string; state: { stale?: boolean; error?: unknown } }]> | undefined,
+  pagesAwaitingRows: readonly string[] | undefined,
+): string[] {
+  const reads: string[] = [];
+  for (const [, resource] of resources ?? []) {
+    // The Drafts card's off-lens counts are no part of the list.
+    if (resource.state.stale && !resource.state.error && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) {
+      reads.push(resource.id);
+    }
+  }
+  return pagesAwaitingRows ? [...reads, ...pagesAwaitingRows] : reads;
+}
 /**
  * Stands for this machine among the peers the sub-thread worktree list asks,
  * when the parent runs elsewhere. `isFederationInstanceId` admits no colon.
@@ -718,15 +976,13 @@ const browseModeIcons = {
 } satisfies Record<Exclude<BrowseMode, "attention">, ComponentType<IconProps>>;
 
 // Nothing on the tab spells out what the lens shows now that the labels are
-// gone, so the viewport tooltip carries both the name and the explanation.
-// Attention is absent for the same reason it is absent from `browseModeIcons`:
-// it reports state rather than just naming a lens, so it hovers a structured
-// card (`AttentionLensTab`) instead of a line of text.
-const browseModeTooltips = {
-  drafts: "Drafts — threads with a reply you started and never sent",
-  inbox: "Updated — all threads, most recently updated first",
-  recents: "Created — all threads, newest created first",
-  directories: "Directories — threads grouped by linked Git directory",
+// gone, so its lens card carries the name (the eyebrow) and this line under
+// it. Attention's caption lives with its counts in `AttentionLensTab`.
+const browseModeCaptions = {
+  drafts: "Threads with a reply you started and never sent",
+  inbox: "All threads, most recently updated first",
+  recents: "All threads, newest created first",
+  directories: "Threads grouped by linked Git directory",
 } satisfies Record<Exclude<BrowseMode, "attention">, string>;
 
 /**
@@ -749,7 +1005,7 @@ function federationProjectDirectory(
 ): FederationProjectDirectory {
   return {
     kind: directory.kind,
-    label: directory.label,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
     ...(directory.path !== undefined ? { path: directory.path } : {}),
     ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
     ...(directory.repositoryKey !== undefined
@@ -775,6 +1031,14 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
   "active-local": "Nothing in progress here.",
   "active-remote": "Nothing in progress elsewhere.",
   review: "Nothing to review.",
+  approval: "No approvals needed.",
+  input: "No input needed.",
+  question: "No open questions.",
+  failed: "No failed turns.",
+  held: "No held messages.",
+  delivery: "No deliveries to review.",
+  blocked: "Nothing waiting on you.",
+  waiting: "Nothing waiting to continue.",
 };
 
 /**
@@ -785,6 +1049,29 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
  */
 function lensShowsPinOrder(mode: BrowseMode, pinnedThreadsOnTop: boolean): boolean {
   return mode === "directories" || lensHasPinnedGroup(mode, pinnedThreadsOnTop);
+}
+
+/**
+ * Whether a thread can go to another machine from here: one this window owns,
+ * on any backend. A peer's row belongs to its owner, a native sub-agent to
+ * its parent, and a thread that already moved points at its continuation.
+ */
+function canSendThreadToMachine(thread: NavigationThreadSummary): boolean {
+  return !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt && !thread.lock?.continuation;
+}
+
+/**
+ * One thread opens Send to Another Machine; a selection opens Move Work to
+ * Another Machine with exactly those threads. False when any cannot go.
+ */
+function sendThreadsToMachine(
+  threads: readonly NavigationThreadSummary[],
+  onSend: ((thread: NavigationThreadSummary) => void) | undefined,
+): boolean {
+  if (!onSend || !threads.length || !threads.every(canSendThreadToMachine)) return false;
+  if (threads.length === 1) onSend(threads[0]!);
+  else openEvacuation({ threadKeys: threads.map(threadSummaryIdentityKey) });
+  return true;
 }
 
 function formatThreadCount(count: number): string {
@@ -816,12 +1103,11 @@ export function Sidebar(props: SidebarProps) {
     onCreateSubthread: useStableRowCallback(props.onCreateSubthread),
     onForkThread: useStableRowCallback(props.onForkThread),
     onOpenAutomations: useStableRowCallback(props.onOpenAutomations),
+    onOpenWorkflows: useStableRowCallback(props.onOpenWorkflows),
     onOpenThreadSearch: useStableRowCallback(props.onOpenThreadSearch),
     onSearchAllThreads: useStableRowCallback(props.onSearchAllThreads),
     onOpenLaunchpad: useEventCallback(props.onOpenLaunchpad),
     onOpenSettings: useStableRowCallback(props.onOpenSettings),
-    onOpenUsageActivity: useStableRowCallback(props.onOpenUsageActivity),
-    onOpenResources: useStableRowCallback(props.onOpenResources),
     onSelectThread: useEventCallback(props.onSelectThread),
     onThreadJumpOpenChange: useStableRowCallback(props.onThreadJumpOpenChange),
     onJumpToProject: useStableRowCallback(props.onJumpToProject),
@@ -836,610 +1122,12 @@ export function Sidebar(props: SidebarProps) {
 
 const EMPTY_DIRECTORY_KEYS: readonly string[] = [];
 
-const MemoSidebarContent = memo(SidebarContent);
-
-function SidebarContent(props: SidebarProps) {
-  useNativeDragInteractionGuard();
-  const pinnedThreadsOnTop = props.pinnedThreadsOnTop ?? true;
-  const pinnedGroupShown = lensHasPinnedGroup(props.browseMode, pinnedThreadsOnTop);
-  // Under the Pinned group the list is headed by its own tab's name and icon,
-  // so the header reads as the lens the operator picked.
-  const ListSectionIcon = pinnedGroupShown && props.browseMode !== "attention"
-    ? browseModeIcons[props.browseMode] : undefined;
-  const listSection = useMemo(
-    () =>
-      ListSectionIcon
-        ? { title: browseModeLabels[props.browseMode], icon: <ListSectionIcon size={12} /> }
-        : undefined,
-    [ListSectionIcon, props.browseMode],
-  );
-  const federationLabel = readRendererFederationLabel();
-  const federationTarget = readRendererFederationTarget();
-  const copyableThreadUrl = (thread: NavigationThreadSummary): string => buildThreadUrl({
-    backend: thread.source,
-    threadId: thread.id,
-    instanceId: resolveThreadOwnerFederationTarget(thread, federationTarget?.instanceId)?.instanceId,
-  });
-  const openThreadMaintenance = useContext(ThreadMaintenanceLauncherContext);
-  const dependencyIndicators = useThreadDependencyIndicatorsContext();
-  const contextMenuRef = useRef<HTMLDivElement>(null);
-  // What had focus when the thread context menu opened: the row's ⋮ button,
-  // or wherever focus was for a right-click. Escape, Tab and a finished
-  // action return focus here, and so does a dialog opened from the menu,
-  // since the menu item that opened it is gone.
-  const contextMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const directoryContextMenuRef = useRef<HTMLDivElement>(null);
-  const directoryContextMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const directoryTargetMenuRef = useRef<HTMLDivElement>(null);
-  const directoryTargetMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const subthreadDraftMenuRef = useRef<HTMLDivElement>(null);
-  const subthreadDraftMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const profileMenuRef = useRef<HTMLDivElement>(null);
-  const profileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const federationThreadTargets = props.newThreadFederationTargets ?? [];
-  // The machines the "New chat on" menu and sub-thread flyout list:
-  // connected ones only. `federationThreadTargets` still names a parent's
-  // machine when it is offline.
-  const listedFederationThreadTargets = useMemo(
-    () => listedFederationPeerTargets(props.newThreadFederationTargets ?? []),
-    [props.newThreadFederationTargets],
-  );
-  const keybindings = useKeybindings();
-  // A menu row's chord, drawn the way the native menu draws its own.
-  const menuShortcut = (actionId: KeybindingActionId) => {
-    const label = chordLabelFor(keybindings, actionId);
-    return label === undefined ? null : (
-      <span className="thread-context-menu__shortcut" aria-hidden="true">
-        {label}
-      </span>
-    );
-  };
-  const sidebarRef = useRef<HTMLElement>(null);
-  const handledRevealRequestRef = useRef(0);
-  const selectedItemKey = props.selectedItemKey;
-  const selectionAnchorKeyRef = useRef<string | undefined>(
-    selectedItemKey,
-  );
-  const selectionAnchorDirectoryKeyRef = useRef<string | undefined>(undefined);
-  const directorySelectionAnchorKeyRef = useRef<string | undefined>(undefined);
-  const previousSelectedItemKeyRef = useRef<string | undefined>(
-    selectedItemKey,
-  );
-  const [projectReveal, setProjectReveal] = useState<ProjectRevealRequest>();
-  const [directoryRevealRequest, setDirectoryRevealRequest] = useState(0);
-  const [threadBatch, setThreadBatch] = useState<{ itemKey?: string; keys: ReadonlySet<string> }>();
-  const batchThreadKeys = threadBatch && threadBatch.itemKey === selectedItemKey ? threadBatch.keys : undefined;
-  const defaultThreadActionKeys = useMemo(
-    () => new Set(selectedItemKey ? [selectedItemKey] : []),
-    [selectedItemKey],
-  );
-  const threadActionKeys = batchThreadKeys ?? defaultThreadActionKeys;
-  const [selectedDirectoryKeys, setSelectedDirectoryKeys] = useState<Set<string>>(
-    () => new Set<string>(),
-  );
-  const [contextMenu, setContextMenu] = useState<
-    | {
-        requestedPosition: ThreadContextMenuPosition;
-        position?: { x: number; y: number };
-        pullRequest?: PrSummary;
-        thread: NavigationThreadSummary;
-        threads: NavigationThreadSummary[];
-      }
-    | undefined
-  >();
-  /**
-   * Directory context menu — parallel to `contextMenu` (the thread
-   * context menu) but carries directory-specific actions such as
-   * marking contained threads read and pinning. Kept as its own state
-   * instead of polymorphizing the thread menu because the thread menu has many
-   * thread-shaped actions (Rename / Archive / Copy / Unbind) that
-   * don't make sense on directories. Plan 2026-05-09-002 Unit M.
-   */
-  const [directoryContextMenu, setDirectoryContextMenu] = useState<
-    | {
-        requestedPosition: ThreadContextMenuPosition;
-        position?: { x: number; y: number };
-        directory: NavigationDirectorySummary;
-        directories: NavigationDirectorySummary[];
-      }
-    | undefined
-  >();
-  const [projectCheckoutsDirectory, setProjectCheckoutsDirectory] = useState<NavigationDirectorySummary>();
-  /** The project whose Forge Automation dialog is open. */
-  const [forgeAutomationDialog, setForgeAutomationDialog] = useState<
-    { directory: NavigationDirectorySummary; returnFocus?: RefObject<HTMLElement | null> } | undefined
-  >();
-  /** Projects whose menu pause toggle is still saving or reading held wake-ups. */
-  const forgePauseInFlightRef = useRef(new Set<string>());
-  /** The project the directory menu is open on, read after an await. */
-  const directoryMenuKeyRef = useRef<string | undefined>(undefined);
-  directoryMenuKeyRef.current = directoryContextMenu?.directory.key;
-  /**
-   * Resuming a project that holds wake-ups: what to save once the operator
-   * has gone through them.
-   */
-  const [resumeForgeDialog, setResumeForgeDialog] = useState<
-    | {
-        directory: NavigationDirectorySummary;
-        automation: ProjectForgeAutomation;
-        wakeups: ProjectHeldWakeup[];
-      }
-    | undefined
-  >();
-  /**
-   * A sub-thread draft row's menu. Its own state, like the directory menu:
-   * a draft has no thread id, so none of the thread menu's actions apply.
-   */
-  const [subthreadDraftMenu, setSubthreadDraftMenu] = useState<
-    | {
-        requestedPosition: ThreadContextMenuPosition;
-        position?: { x: number; y: number };
-        draft: SubthreadLaunchpadDraft;
-      }
-    | undefined
-  >();
-  /**
-   * "New chat on <machine>" for one directory row's launchpad button. Hoisted
-   * here rather than owned by the row for the same reason the two context
-   * menus are: the row lives inside the scrolling thread list, and a popover
-   * anchored inside it gets clipped by that scroll container.
-   */
-  const [directoryTargetMenu, setDirectoryTargetMenu] = useState<
-    | {
-        requestedPosition: ThreadContextMenuPosition;
-        position?: { x: number; y: number };
-        directoryKey: string;
-        directoryLabel: string;
-        directory: FederationProjectDirectory;
-      }
-    | undefined
-  >();
-  const directoryTargetProjectStates = useFederationProjectStates({
-    check: props.checkFederationTargetProject,
-    directory: directoryTargetMenu?.directory,
-    open: Boolean(directoryTargetMenu),
-    targets: listedFederationThreadTargets,
-  });
-  const [pendingDetachPullRequest, setPendingDetachPullRequest] = useState<
-    | {
-        thread: NavigationThreadSummary;
-        prs: readonly PrSummary[];
-      }
-    | undefined
-  >();
-  const pullRequestMerge = usePullRequestMergeService();
-  const [mergingPullRequest, setMergingPullRequest] = useState<
-    { thread: ThreadPullRequestMergeTarget; pr: PrSummary; stack?: CompactStackMembership } | undefined
-  >();
-  const [renamingRow, setRenamingRow] = useState<RenamingThreadRow>();
-  // Another lens unmounts the field without a commit; forget the edit, or it
-  // would reopen and take focus when the operator comes back to this lens.
-  useEffect(() => {
-    setRenamingRow(undefined);
-  }, [props.browseMode]);
-  const [lockDialog, setLockDialog] = useState<{
-    thread: NavigationThreadSummary;
-    mode: "lock" | "edit";
-  }>();
-  const onArchiveThread = props.onArchiveThread ?? (async () => undefined);
-  const onRenameThread = props.onRenameThread ?? (async () => undefined);
-  const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-  const profileMenuVisible =
-    profileMenuOpen
-    && !federationLabel
-    && Boolean(props.activeProfile)
-    && Boolean(props.profiles?.length);
-  const runtimeGitRefLabel = props.runtimeIdentity
-    ? formatRuntimeGitRef(props.runtimeIdentity)
-    : undefined;
-  const runtimeGitRefValue = props.runtimeIdentity
-    ? runtimeGitRefCopyValue(props.runtimeIdentity)
-    : undefined;
-  const currentActiveProfile = props.activeProfile
-    ? props.profiles?.find((profile) => profile.active)
-      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
-    : undefined;
-  const [startupActiveProfile, setStartupActiveProfile] =
-    useState<DesktopPwrAgentProfileSummary>();
-  useEffect(() => {
-    if (!startupActiveProfile && currentActiveProfile) {
-      setStartupActiveProfile(currentActiveProfile);
-    }
-  }, [currentActiveProfile, startupActiveProfile]);
-  const activeProfile = startupActiveProfile ?? currentActiveProfile;
-  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
-  const profileLabel = props.activeProfile
-    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
-    : undefined;
-  const profileTooltip = props.activeProfile
-    ? formatProfileIdentityTooltip({
-      activeProfile: props.activeProfile,
-      codexBackend,
-      profile: activeProfile,
-    })
-    : undefined;
-  const attentionScope = props.browseMode === "attention" ? props.attentionScope : undefined;
-  const lensResources = [...props.pagedNavigation?.resources.values() ?? []]
-    .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
-      : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
-  // The Pinned group pages on its own and renders its own continuation.
-  const listResources = lensResources.filter((resource) => resource.id !== PINNED_GROUP_RESOURCE_ID);
-  const listResourceIdsKey = listResources.map((resource) => resource.id).join("\0");
-  const listResourceIds = useMemo(
-    () => (listResourceIdsKey ? listResourceIdsKey.split("\0") : []),
-    [listResourceIdsKey],
-  );
-  const directoryIndexResource = props.pagedNavigation?.resources.get("directory-index");
-  const rowsByKey = useMemo(() => new Map(props.threads.map((thread) => [threadSummaryIdentityKey(thread), thread])), [props.threads]);
-  // Reuse the previous page-derived presentation snapshot when a navigation
-  // update only flips resource loading/stale flags without changing any page.
-  const resourcePagesRef = useRef<{
-    pagesById: Map<string, unknown>;
-    browseMode: SidebarProps["browseMode"];
-    pinnedGroupShown: boolean;
-    rowsByKey: Map<string, NavigationThreadSummary>;
-    attentionScope: SidebarProps["attentionScope"];
-    result: {
-      visibleKeys: string[];
-      order: ReturnType<typeof readNavigationPresentationOrder>;
-    };
-  } | undefined>(undefined);
-  const sidebarPageState = useMemo(() => {
-    const resources = props.pagedNavigation?.resources;
-    const prev = resourcePagesRef.current;
-    let pagesSame = Boolean(
-      prev
-      && prev.browseMode === props.browseMode
-      && prev.pinnedGroupShown === pinnedGroupShown
-      && prev.rowsByKey === rowsByKey
-      && prev.attentionScope === attentionScope
-      && prev.pagesById.size === (resources?.size ?? 0),
-    );
-    if (pagesSame && prev && resources) {
-      for (const [id, resource] of resources) {
-        if (!prev.pagesById.has(id) || prev.pagesById.get(id) !== resource.state.page) {
-          pagesSame = false;
-          break;
-        }
-      }
-    }
-    if (pagesSame && prev) {
-      return prev.result;
-    }
-    const pagesById = new Map<string, unknown>();
-    if (resources) {
-      for (const [id, resource] of resources) {
-        pagesById.set(id, resource.state.page);
-      }
-    }
-    const scopedResources = [...resources?.values() ?? []]
-      .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
-        : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
-    const keys = new Set(scopedResources.flatMap((resource) => resource.state.page?.entries ?? [])
-      .map((entry) => navigationThreadSelectionKey(entry.row.ref)));
-    // An owner that predates the scope answers with the whole queue. Its
-    // page goes through the owner's own predicate here, so a narrowed lens
-    // never lists what its strip says it hides; a page that honoured the
-    // scope passes through unchanged.
-    const inScope = (key: string) => {
-      const row = rowsByKey.get(key);
-      return Boolean(row) && (!attentionScope || navigationThreadInAttentionScope(row!, attentionScope));
-    };
-    const result = {
-      visibleKeys: [...keys].filter(inScope),
-      order: readNavigationPresentationOrder(resources ?? new Map()),
-    };
-    resourcePagesRef.current = {
-      pagesById,
-      browseMode: props.browseMode,
-      pinnedGroupShown,
-      rowsByKey,
-      attentionScope,
-      result,
-    };
-    return result;
-  }, [props.pagedNavigation?.resources, props.browseMode, pinnedGroupShown, rowsByKey, attentionScope]);
-  const sidebarSnapshot = useMemo(
-    () => ({
-      directories: props.directories,
-      threads: props.threads,
-      visibleKeys: sidebarPageState.visibleKeys,
-      order: sidebarPageState.order,
-    }),
-    [props.directories, props.threads, sidebarPageState],
-  );
-  // One hydrator per Sidebar instance: it holds the previous hydrated result
-  // so a render that changes nothing hands the rows back their existing
-  // object identities, which is what lets the memoized rows bail out while
-  // the pointer rests on one.
-  //
-  // Built lazily. `useRef(createHoverStableSidebarHydrator())` would keep the
-  // first hydrator but still evaluate the factory on every render and discard
-  // the result, which is the per-render allocation this whole seam exists to
-  // remove.
-  const hydratorRef = useRef<ReturnType<typeof createHoverStableSidebarHydrator>>(undefined);
-  hydratorRef.current ??= createHoverStableSidebarHydrator();
-  const hydrateHoverStable = hydratorRef.current;
-  const hoverStableSnapshot = useHoverStableSnapshot({
-    hydrateFrozenValue: (frozen, latest) =>
-      hydrateHoverStable(frozen, latest, {
-        // A pin moves a row in Directories and, with a Pinned group, in
-        // Updated and Created (into or out of the group), so none of them
-        // may take a new rank under the pointer.
-        refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
-        removeMissingThreads: props.browseMode === "attention",
-      }),
-    // A narrowed Attention is its own list: rows frozen under the pointer
-    // must not carry over from the whole queue, or the reverse.
-    scope: attentionScope ? `attention:${attentionScope}` : props.browseMode,
-    // A pin or reorder settles with its pages invalidated; their re-read,
-    // not the command's reply, carries the new order. A failed read stays
-    // stale, so it counts as landed: waiting on it would leave the list
-    // following background updates under the pointer until it leaves.
-    // A read has landed only once the rows carry it. Freezing in the render
-    // where its page arrives would hold the rows from before that page.
-    outstandingReads: [
-      ...[...props.pagedNavigation?.resources.values() ?? []]
-        .filter((resource) => resource.state.stale && !resource.state.error)
-        .map((resource) => resource.id),
-      ...props.pagesAwaitingRows ?? [],
-    ],
-    value: sidebarSnapshot,
-  });
-  const creationRevision = JSON.stringify([...props.pendingLaunchpadCreations ?? [], ...props.pendingThreadStartRows ?? []]
-    .map((creation) => [creation.operationId, creation.threadKey]));
-  const revealedCreationRevisionRef = useRef(creationRevision);
-  const revealCreation = hoverStableSnapshot.reveal;
-  useLayoutEffect(() => {
-    if (revealedCreationRevisionRef.current === creationRevision) return;
-    revealedCreationRevisionRef.current = creationRevision;
-    // Submitting from the composer bypasses the sidebar's command wrappers.
-    // Reveal each creation/handoff before paint, then let the existing read
-    // fence freeze its landed position. Background arrivals still append.
-    revealCreation(() => undefined);
-  }, [creationRevision, revealCreation]);
-  const renderedDirectories = hoverStableSnapshot.value.directories;
-  const presentedThreads = hoverStableSnapshot.value.threads;
-  const presentedByKey = useMemo(
-    () => new Map(presentedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread])),
-    [presentedThreads],
-  );
-  const renderedThreads = useMemo(
-    () =>
-      props.browseMode === "directories"
-        ? presentedThreads
-        : hoverStableSnapshot.value.visibleKeys
-          .map((key) => presentedByKey.get(key))
-          .filter((thread): thread is NavigationThreadSummary => Boolean(thread)),
-    [props.browseMode, presentedThreads, hoverStableSnapshot.value.visibleKeys, presentedByKey],
-  );
-  // A starting thread renders where its thread will land, and a sub-thread
-  // being written renders in the same slot. Drafts holds only threads with
-  // unsent replies, which a new thread never is, so neither lands there.
-  // Drafts splice in last, so a draft leads its parent's tray, above any
-  // sibling still starting: the slot the next child takes.
-  const startingThreads = useMemo((): PendingSidebarRow[] => {
-    if (props.browseMode === "drafts") return NO_STARTING_THREADS;
-    const launchpads = props.pendingLaunchpadCreations ?? NO_STARTING_THREADS;
-    const creations = props.pendingThreadStartRows?.length
-      ? [...launchpads, ...props.pendingThreadStartRows]
-      : launchpads;
-    return props.subthreadLaunchpadDrafts?.length
-      ? [...creations, ...props.subthreadLaunchpadDrafts]
-      : creations;
-  }, [props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts]);
-  const onCreateThreadWithoutDirectory = props.onCreateThreadWithoutDirectory;
-  const onAddProjectDirectory = props.onAddProjectDirectory;
-  // The list's own way to begin. Not while it loads, and not without a
-  // provider: the setup notice owns a provider-less window, and a Start Chat
-  // that cannot start would compete with it.
-  const canStartFromList = !props.loading
-    && props.backends.some((backend) => backend.available)
-    && Boolean(onCreateThreadWithoutDirectory || onAddProjectDirectory);
-  const lensEmptyMessage = useMemo(
-    () => (
-      <p className="sidebar-empty">
-        {props.browseMode === "attention"
-          ? attentionScope ? attentionScopeEmptyMessages[attentionScope] : "Nothing running, nothing to review."
-          : props.browseMode === "drafts"
-            // "replies", not "drafts": launchpad (new-thread) composer
-            // text is equally unsent but belongs to a directory rather
-            // than a thread, so this lens cannot show it and must not
-            // claim there is nothing to find.
-            ? props.unassignedThreadDraftCount
-              ? "Older drafts are available. Use Recover Draft in a composer to choose one."
-              : "No unsent replies."
-            : "No threads yet."}
-      </p>
-    ),
-    [props.browseMode, attentionScope, props.unassignedThreadDraftCount],
-  );
-  // Handed to whichever list renders, which places it after its last row,
-  // inside the scrolling lane; an empty lens shows it under its empty line.
-  const handleStartChat = useEventCallback(() => {
-    void onCreateThreadWithoutDirectory?.();
-  });
-  const handleAddProjectFolder = useEventCallback(() => {
-    void onAddProjectDirectory?.();
-  });
-  const hasStartChat = Boolean(onCreateThreadWithoutDirectory);
-  const hasAddProjectFolder = Boolean(onAddProjectDirectory);
-  const startActions = useMemo(
-    () =>
-      canStartFromList ? (
-        <SidebarStartActions
-          lead={Boolean(props.threadLensesEmpty)}
-          creatingThread={Boolean(props.creatingThread)}
-          addingProjectDirectory={Boolean(props.addingProjectDirectory)}
-          onStartChat={hasStartChat ? handleStartChat : undefined}
-          onAddProjectFolder={hasAddProjectFolder ? handleAddProjectFolder : undefined}
-        />
-      ) : null,
-    [
-      canStartFromList,
-      props.threadLensesEmpty,
-      props.creatingThread,
-      props.addingProjectDirectory,
-      hasStartChat,
-      handleStartChat,
-      hasAddProjectFolder,
-      handleAddProjectFolder,
-    ],
-  );
-  const pagedNavigationRef = useRef(props.pagedNavigation);
-  pagedNavigationRef.current = props.pagedNavigation;
-  const handleLoadMoreDirectories = useEventCallback(() => {
-    void pagedNavigationRef.current?.loadMore("directory-index");
-  });
-  const directoryIndexHasNextCursor = Boolean(directoryIndexResource?.state.page?.nextCursor);
-  const directoryIndexLoading = Boolean(directoryIndexResource?.loading);
-  const listPagerKey = listResources
-    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error))
-    .map((resource) =>
-      resource.state.rebaselineRequired
-        ? `${resource.id}\u0000reload`
-        : resource.state.page?.nextCursor
-          ? `${resource.id}\u0000more\u0000${resource.loading ? 1 : 0}`
-          : "",
-    )
-    .filter(Boolean)
-    .join("\u0001");
-  // The lens's own continuation, handed to the list beside `startActions` so
-  // it sits right under the last row, inside the scrolling lane. It used to
-  // render after the list as a sibling in the scroll region. The lane is
-  // `flex: 1`, so that put it at the rail's bottom edge, below the start
-  // actions' hairline, which already reads as the end of the list. A short
-  // list left hundreds of pixels of empty rail between the last row and the
-  // control, and a long one parked it under the scroller like a status line.
-  const lensPager = useMemo(() => {
-    if (props.browseMode === "directories") {
-      // `loadMore` has no reentrancy guard of its own — it awaits any
-      // pending read and then unconditionally starts another — so the
-      // in-flight guard is the only thing standing between a double
-      // click and two page advances. This was the one load-more control
-      // without it.
-      return directoryIndexHasNextCursor ? (
-        <SidebarShowMore
-          busy={directoryIndexLoading}
-          label="Load more directories"
-          onClick={handleLoadMoreDirectories}
-        />
-      ) : null;
-    }
-    if (!listPagerKey) return null;
-    return listPagerKey.split("\u0001").map((entry) => {
-      const [id, kind, busy] = entry.split("\u0000");
-      return kind === "reload" ? (
-        <SidebarShowMore
-          key={id}
-          kind="reload"
-          label="Reload this lens"
-          onClick={() => void pagedNavigationRef.current?.restart(id!)}
-        />
-      ) : (
-        <SidebarShowMore
-          key={id}
-          busy={busy === "1"}
-          label="Load more threads"
-          onClick={() => void pagedNavigationRef.current?.loadMore(id!)}
-        />
-      );
-    });
-  }, [
-    props.browseMode,
-    directoryIndexHasNextCursor,
-    directoryIndexLoading,
-    handleLoadMoreDirectories,
-    listPagerKey,
-  ]);
-  const directoriesFooter = useMemo(
-    () => (
-      <>
-        {lensPager}
-        {startActions}
-      </>
-    ),
-    [lensPager, startActions],
-  );
-  const handleProjectRevealComplete = useCallback(() => {
-    setProjectReveal(undefined);
-  }, []);
-  // Shown in place of the list, which then takes no footer.
-  const listStatus = props.loading ? (
-    <p className="sidebar-empty">Loading threads…</p>
-  ) : props.providerRefresh?.state === "checking"
-    && renderedThreads.length === 0 ? (
-    <p className="sidebar-empty">Checking providers…</p>
-  ) : props.error && !props.loaded ? (
-    <p className="sidebar-error">{props.error}</p>
-  ) : null;
-  // The lens region. It only clips; the lane inside it scrolls.
-  const scrollRegionRef = useRef<HTMLDivElement>(null);
-  // The project index: every project in the order Directories draws them,
-  // pinned first. It stays in every lens, so the list keeps one width when
-  // the lens changes; only Directories is in project order to follow.
-  const scrollRegionId = useId();
-  const projectIndexEnabled = Boolean(
-    props.onProjectIndexHiddenChange && props.onProjectIndexWidthChange,
-  );
-  const selectedThreadDirectoryKeys = props.selectedThreadDirectoryKeys;
-  const indexSelectedItemKey = props.selectedItemKey;
-  const projectIndexEntries = useMemo((): ProjectIndexEntry[] => {
-    if (!projectIndexEnabled) return [];
-    const projects = renderedDirectories.filter(
-      (directory) => !isSubthreadLaunchpadKey(directory.key),
-    );
-    const pinned = projects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
-    const unpinned = projects.filter((directory) => !isPinnedDirectory(directory));
-    const federationViewer = isFederationViewerWindow();
-    return [...pinned, ...unpinned].map((directory) => ({
-      key: directory.key,
-      label: directory.label,
-      containsSelection:
-        indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
-        || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
-      ...projectTurnMarks(directory.counts, federationViewer),
-      review: (directory.counts?.review ?? 0) > 0,
-      ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
-      ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
-      ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
-    }));
-  }, [indexSelectedItemKey, projectIndexEnabled, renderedDirectories, selectedThreadDirectoryKeys]);
-  // One project needs no map.
-  const projectIndexShown = projectIndexEnabled
-    && !props.projectIndexHidden
-    && projectIndexEntries.length >= 2;
-  const onProjectIndexWidthChange = props.onProjectIndexWidthChange;
-  // Asked when the toggle's tooltip opens. The narrow-sidebar case is the
-  // container query's call (app.css, `sidebar-lanes`), so it is read off the
-  // column's computed display rather than re-derived from a width in JS.
-  const threadBrowserRef = useRef<HTMLElement | null>(null);
-  const projectIndexEntryCount = projectIndexEntries.length;
-  const projectIndexUnavailableReason = useCallback((): string | undefined => {
-    if (projectIndexEntryCount < 2) return "Shown with two or more projects";
-    const pane = threadBrowserRef.current?.querySelector(".project-index-pane");
-    if (pane && getComputedStyle(pane).display === "none") {
-      return "Widen the sidebar to show it";
-    }
-    return undefined;
-  }, [projectIndexEntryCount]);
-  const onBrowseModeChange = props.onBrowseModeChange;
-  // An index click moves the list; it does not change the selection. From a
-  // flat lens it opens Directories at that project, as ⌘K does without
-  // opening the project's launchpad.
-  const releaseHoverStableForJump = hoverStableSnapshot.release;
-  const jumpToProject = useCallback((key: string) => {
-    releaseHoverStableForJump();
-    if (props.browseMode !== "directories") onBrowseModeChange("directories");
-    setProjectReveal({ key, jump: true });
-  }, [onBrowseModeChange, props.browseMode, releaseHoverStableForJump]);
-  /**
-   * Hover stability protects a target from background list churn. A command
-   * the operator chose must instead reveal its resulting snapshot immediately.
-   */
-  const releaseHoverStableSnapshot = hoverStableSnapshot.release;
-  const revealHoverStableSnapshot = hoverStableSnapshot.reveal;
+function useSidebarRowHandlers(
+  props: SidebarProps,
+  revealHoverStableSnapshot: <Revealed>(operation: () => Revealed) => Revealed,
+  pinnedThreadsOnTop: boolean,
+  pinnedGroupShown: boolean,
+) {
   const releasedOpenLaunchpad = useRevealListChange(
     revealHoverStableSnapshot,
     props.onOpenLaunchpad,
@@ -1459,6 +1147,14 @@ function SidebarContent(props: SidebarProps) {
   const releasedSetDirectoryThreadsCollapsed = useRevealListChange(
     revealHoverStableSnapshot,
     props.onSetDirectoryThreadsCollapsed,
+  );
+  const releasedSetDirectorySettledCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySettledCollapsed,
+  );
+  const releasedSetDirectorySnoozedCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySnoozedCollapsed,
   );
   const releasedSetSubthreadsCollapsed = useRevealListChange(
     revealHoverStableSnapshot,
@@ -1522,6 +1218,9 @@ function SidebarContent(props: SidebarProps) {
   const forwardedPrefetchGitWorkingState = useStableRowCallback(
     props.onPrefetchGitWorkingState,
   );
+  const forwardedPrefetchTranscript = useStableRowCallback(
+    props.onPrefetchTranscript,
+  );
   const forwardedRevealSelectedThreadComplete = useStableRowCallback(
     props.onRevealSelectedThreadComplete,
   );
@@ -1541,18 +1240,871 @@ function SidebarContent(props: SidebarProps) {
     reorderThreadPins: releasedReorderThreadPins,
     setDirectoryPin: releasedSetDirectoryPin,
     setDirectoryThreadsCollapsed: releasedSetDirectoryThreadsCollapsed,
+    setDirectorySettledCollapsed: releasedSetDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed: releasedSetDirectorySnoozedCollapsed,
     setSubthreadsCollapsed: releasedSetSubthreadsCollapsed,
     setThreadPin,
     nestThread,
     updateSubthreadOrder: releasedUpdateSubthreadOrder,
   };
+  return {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  };
+}
+
+const MemoSidebarContent = memo(SidebarContent);
+
+/**
+ * Where the machine menu hangs from a project index name's machine button:
+ * from the pair's "+", so it reads as the pair's menu, opening rightward
+ * over the list.
+ */
+function projectIndexMenuPosition(anchor: HTMLElement): ThreadContextMenuPosition {
+  const rect = anchor.getBoundingClientRect();
+  const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
+  return {
+    x: plus.left,
+    y: rect.bottom + 4,
+    anchorTop: rect.top,
+    anchorLeft: plus.left,
+    anchorRight: rect.right,
+  };
+}
+
+/**
+ * The project index's actions, which are its project header's: the hover
+ * card, the "+" and the machine chevron. The machine menu is shared, so this
+ * also says which opener shows it as open, the index's chevron or the
+ * header's.
+ */
+function useProjectIndexActions(
+  directories: readonly NavigationDirectorySummary[],
+  projectCardRef: RefObject<ProjectHeaderCardHandle | null>,
+  startHere: (directory: NavigationDirectorySummary) => void,
+  openMachineMenu: (
+    directory: NavigationDirectorySummary,
+    position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
+  ) => void,
+  hasPeers: boolean,
+  openMenu: { directoryKey: string; fromIndex?: boolean } | undefined,
+) {
+  const directoryFor = useEventCallback((key: string) =>
+    directories.find((directory) => directory.key === key));
+  const projectCard = useMemo(() => ({
+    enter: (key: string, target: HTMLElement): boolean => {
+      const card = projectCardRef.current;
+      const directory = directoryFor(key);
+      if (!card || !directory || !card.applies(directory)) return false;
+      card.enter(target, directory);
+      return true;
+    },
+    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
+    hide: (): void => projectCardRef.current?.hide(),
+  }), [directoryFor, projectCardRef]);
+  const onNewThread = useEventCallback((key: string): void => {
+    const directory = directoryFor(key);
+    if (directory) startHere(directory);
+  });
+  const onOpenMachineMenu = useEventCallback((key: string, anchor: HTMLElement): void => {
+    const directory = directoryFor(key);
+    if (directory) openMachineMenu(directory, projectIndexMenuPosition(anchor), true);
+  });
+  const fromIndex = openMenu?.fromIndex === true;
+  return {
+    projectCard,
+    onNewThread,
+    onOpenMachineMenu: hasPeers ? onOpenMachineMenu : undefined,
+    machineMenuKey: fromIndex ? openMenu?.directoryKey : undefined,
+    headerMenuKey: fromIndex ? undefined : openMenu?.directoryKey,
+  };
+}
+
+function SidebarContent(props: SidebarProps) {
+  useNativeDragInteractionGuard();
+  const pinnedThreadsOnTop = props.pinnedThreadsOnTop ?? true;
+  const pinnedGroupShown = lensHasPinnedGroup(props.browseMode, pinnedThreadsOnTop);
+  // Under the Pinned group the list is headed by its own tab's name and icon,
+  // so the header reads as the lens the operator picked.
+  const ListSectionIcon = pinnedGroupShown && props.browseMode !== "attention"
+    ? browseModeIcons[props.browseMode] : undefined;
+  const listSection = useMemo(
+    () =>
+      ListSectionIcon
+        ? { title: browseModeLabels[props.browseMode], icon: <ListSectionIcon size={12} /> }
+        : undefined,
+    [ListSectionIcon, props.browseMode],
+  );
+  const federationLabel = readRendererFederationLabel();
+  const federationTarget = readRendererFederationTarget();
+  const copyableThreadUrl = (thread: NavigationThreadSummary): string => buildThreadUrl({
+    backend: thread.source,
+    threadId: thread.id,
+    instanceId: resolveThreadOwnerFederationTarget(thread, federationTarget?.instanceId)?.instanceId,
+  });
+  const openThreadMaintenance = useContext(ThreadMaintenanceLauncherContext);
+  const openArchiveSettled = useContext(ArchiveSettledLauncherContext);
+  const dependencyIndicators = useThreadDependencyIndicatorsContext();
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  // What had focus when the thread context menu opened: the row's ⋮ button,
+  // or wherever focus was for a right-click. Escape, Tab and a finished
+  // action return focus here, and so does a dialog opened from the menu,
+  // since the menu item that opened it is gone.
+  const contextMenuOpenerRef = useRef<HTMLElement | null>(null);
+  const directoryContextMenuRef = useRef<HTMLDivElement>(null);
+  const directoryContextMenuOpenerRef = useRef<HTMLElement | null>(null);
+  const directoryTargetMenuRef = useRef<HTMLDivElement>(null);
+  const directoryTargetMenuOpenerRef = useRef<HTMLElement | null>(null);
+  const subthreadDraftMenuRef = useRef<HTMLDivElement>(null);
+  const subthreadDraftMenuOpenerRef = useRef<HTMLElement | null>(null);
+  const federationThreadTargets = props.newThreadFederationTargets ?? [];
+  // The machines the "New chat on" menu and sub-thread flyout list:
+  // connected ones only. `federationThreadTargets` still names a parent's
+  // machine when it is offline.
+  const listedFederationThreadTargets = useMemo(
+    () => listedFederationPeerTargets(props.newThreadFederationTargets ?? []),
+    [props.newThreadFederationTargets],
+  );
+  const keybindings = useKeybindings();
+  // A menu row's chord, drawn the way the native menu draws its own.
+  const menuShortcut = (actionId: KeybindingActionId) => {
+    const label = chordLabelFor(keybindings, actionId);
+    return label === undefined ? null : (
+      <span className="thread-context-menu__shortcut" aria-hidden="true">
+        {label}
+      </span>
+    );
+  };
+  const sidebarRef = useRef<HTMLElement>(null);
+  const handledRevealRequestRef = useRef(0);
+  const selectedItemKey = props.selectedItemKey;
+  const selectionAnchorKeyRef = useRef<string | undefined>(
+    selectedItemKey,
+  );
+  const selectionAnchorDirectoryKeyRef = useRef<string | undefined>(undefined);
+  const directorySelectionAnchorKeyRef = useRef<string | undefined>(undefined);
+  const previousSelectedItemKeyRef = useRef<string | undefined>(
+    selectedItemKey,
+  );
+  const [projectReveal, setProjectReveal] = useState<ProjectRevealRequest>();
+  const [directoryRevealRequest, setDirectoryRevealRequest] = useState(0);
+  const [threadBatch, setThreadBatch] = useState<{ itemKey?: string; keys: ReadonlySet<string> }>();
+  const batchThreadKeys = threadBatch && threadBatch.itemKey === selectedItemKey ? threadBatch.keys : undefined;
+  const defaultThreadActionKeys = useMemo(
+    () => new Set(selectedItemKey ? [selectedItemKey] : []),
+    [selectedItemKey],
+  );
+  const threadActionKeys = batchThreadKeys ?? defaultThreadActionKeys;
+  const [selectedDirectoryKeys, setSelectedDirectoryKeys] = useState<Set<string>>(
+    () => new Set<string>(),
+  );
+  const [contextMenu, setContextMenu] = useState<
+    | {
+        requestedPosition: ThreadContextMenuPosition;
+        position?: { x: number; y: number };
+        pullRequest?: PrSummary;
+        thread: NavigationThreadSummary;
+        threads: NavigationThreadSummary[];
+        /** The thread card's open icons past its row, from the card's ⋯. */
+        openIn?: ThreadCardOpenIn;
+      }
+    | undefined
+  >();
+  /**
+   * Directory context menu — parallel to `contextMenu` (the thread
+   * context menu) but carries directory-specific actions such as
+   * marking contained threads read and pinning. Kept as its own state
+   * instead of polymorphizing the thread menu because the thread menu has many
+   * thread-shaped actions (Rename / Archive / Copy / Unbind) that
+   * don't make sense on directories. Plan 2026-05-09-002 Unit M.
+   */
+  const [directoryContextMenu, setDirectoryContextMenu] = useState<
+    | {
+        requestedPosition: ThreadContextMenuPosition;
+        position?: { x: number; y: number };
+        directory: NavigationDirectorySummary;
+        directories: NavigationDirectorySummary[];
+      }
+    | undefined
+  >();
+  const [projectCheckoutsDirectory, setProjectCheckoutsDirectory] = useState<NavigationDirectorySummary>();
+  /** The project whose Settle Unpinned… confirmation is open. */
+  const [settleUnpinnedDirectory, setSettleUnpinnedDirectory] = useState<Pick<NavigationDirectorySummary, "key" | "label">>();
+  const archiveSettled = useSidebarArchiveSettled(() => {
+    setContextMenu(undefined);
+    setDirectoryContextMenu(undefined);
+    setDirectoryTargetMenu(undefined);
+    setSubthreadDraftMenu(undefined);
+  }, openArchiveSettled);
+  /** The thread(s) whose custom Snooze time dialog is open. */
+  const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
+  /** The project whose Forge Automation dialog is open. */
+  const [forgeAutomationDialog, setForgeAutomationDialog] = useState<
+    { directory: NavigationDirectorySummary; returnFocus?: RefObject<HTMLElement | null> } | undefined
+  >();
+  /** Projects whose menu pause toggle is still saving or reading held wake-ups. */
+  const forgePauseInFlightRef = useRef(new Set<string>());
+  /** The project the directory menu is open on, read after an await. */
+  const directoryMenuKeyRef = useRef<string | undefined>(undefined);
+  directoryMenuKeyRef.current = directoryContextMenu?.directory.key;
+  /**
+   * Resuming a project that holds wake-ups: what to save once the operator
+   * has gone through them.
+   */
+  const [resumeForgeDialog, setResumeForgeDialog] = useState<
+    | {
+        directory: NavigationDirectorySummary;
+        automation: ProjectForgeAutomation;
+        wakeups: ProjectHeldWakeup[];
+      }
+    | undefined
+  >();
+  /**
+   * A sub-thread draft row's menu. Its own state, like the directory menu:
+   * a draft has no thread id, so none of the thread menu's actions apply.
+   */
+  const [subthreadDraftMenu, setSubthreadDraftMenu] = useState<
+    | {
+        requestedPosition: ThreadContextMenuPosition;
+        position?: { x: number; y: number };
+        draft: SubthreadLaunchpadDraft;
+      }
+    | undefined
+  >();
+  /**
+   * "New chat on <machine>" for one directory row's launchpad button. Hoisted
+   * here rather than owned by the row for the same reason the two context
+   * menus are: the row lives inside the scrolling thread list, and a popover
+   * anchored inside it gets clipped by that scroll container.
+   */
+  const [directoryTargetMenu, setDirectoryTargetMenu] = useState<
+    | {
+        requestedPosition: ThreadContextMenuPosition;
+        position?: { x: number; y: number };
+        directoryKey: string;
+        directoryLabel: string;
+        directory: FederationProjectDirectory;
+        /**
+         * Opened from the project index. Its chevron sits at the sidebar's
+         * left, so the card hangs from the "+"'s left edge and opens over
+         * the list; and only the index's chevron shows it as open.
+         */
+        fromIndex?: boolean;
+      }
+    | undefined
+  >();
+  const directoryTargetProjectStates = useFederationProjectStates({
+    check: props.checkFederationTargetProject,
+    directory: directoryTargetMenu?.directory,
+    open: Boolean(directoryTargetMenu),
+    targets: listedFederationThreadTargets,
+  });
+  const [pendingDetachPullRequest, setPendingDetachPullRequest] = useState<
+    | {
+        thread: NavigationThreadSummary;
+        prs: readonly PrSummary[];
+      }
+    | undefined
+  >();
+  const pullRequestMerge = usePullRequestMergeService();
+  const [mergingPullRequest, setMergingPullRequest] = useState<
+    (PullRequestMergeSubject & { pr: PrSummary; stack?: CompactStackMembership }) | undefined
+  >();
+  const [renamingRow, setRenamingRow] = useState<RenamingThreadRow>();
+  // Another lens unmounts the field without a commit; forget the edit, or it
+  // would reopen and take focus when the operator comes back to this lens.
+  useEffect(() => {
+    setRenamingRow(undefined);
+  }, [props.browseMode]);
+  const [prepareItems, setPrepareItems] = useState<PreparationItem[]>();
+  const submitPreparation = getDesktopApi()?.submitThreadReply;
+  const [lockDialog, setLockDialog] = useState<{
+    thread: NavigationThreadSummary;
+    mode: "lock" | "edit";
+  }>();
+  const onArchiveThread = props.onArchiveThread ?? (async () => undefined);
+  const onRenameThread = props.onRenameThread ?? (async () => undefined);
+  const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
+  const {
+    setProfileMenuOpen,
+    closeProfileMenu,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  } = useSidebarProfileIdentity(props, federationLabel);
+  const attentionScope = props.browseMode === "attention" ? props.attentionScope : undefined;
+  // The shown lens, when its card has emoji chips; the selection, when one is active.
+  const reactionLens = lensFiltersByReaction(props.browseMode) ? props.browseMode : undefined;
+  const reactionFilter = reactionLens && isNavigationReactionFilterActive(props.reactionFilter)
+    ? props.reactionFilter : undefined;
+  const lensResources = [...props.pagedNavigation?.resources.values() ?? []]
+    .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
+      : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
+  // The Pinned group pages on its own and renders its own continuation.
+  const listResources = lensResources.filter((resource) => resource.id !== PINNED_GROUP_RESOURCE_ID);
+  const listResourceIdsKey = listResources.map((resource) => resource.id).join("\0");
+  const listResourceIds = useMemo(
+    () => (listResourceIdsKey ? listResourceIdsKey.split("\0") : []),
+    [listResourceIdsKey],
+  );
+  const directoryIndexResource = props.pagedNavigation?.resources.get("directory-index");
+  const rowsByKey = useMemo(() => new Map(props.threads.map((thread) => [threadSummaryIdentityKey(thread), thread])), [props.threads]);
+  // Reuse the previous page-derived presentation snapshot when a navigation
+  // update only flips resource loading/stale flags without changing any page.
+  const resourcePagesRef = useRef<{
+    pagesById: Map<string, unknown>;
+    browseMode: SidebarProps["browseMode"];
+    pinnedGroupShown: boolean;
+    rowsByKey: Map<string, NavigationThreadSummary>;
+    attentionScope: SidebarProps["attentionScope"];
+    reactionFilter: SidebarProps["reactionFilter"];
+    snoozeClockNow: SidebarProps["snoozeClockNow"];
+    approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
+    inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
+    draftThreadKeys: SidebarProps["draftThreadKeys"];
+    result: {
+      visibleKeys: string[];
+      order: ReturnType<typeof readNavigationPresentationOrder>;
+      attentionReactionFacets: readonly NavigationReactionFacet[];
+      lensReactionFacets: readonly NavigationReactionFacet[];
+    };
+  } | undefined>(undefined);
+  const sidebarPageState = useMemo(() => {
+    const resources = props.pagedNavigation?.resources;
+    const prev = resourcePagesRef.current;
+    let pagesSame = Boolean(
+      prev
+      && prev.browseMode === props.browseMode
+      && prev.pinnedGroupShown === pinnedGroupShown
+      && prev.rowsByKey === rowsByKey
+      && prev.attentionScope === attentionScope
+      && prev.reactionFilter === reactionFilter
+      && prev.snoozeClockNow === props.snoozeClockNow
+      && prev.approvalRequestThreadKeys === props.approvalRequestThreadKeys
+      && prev.inputRequestThreadKeys === props.inputRequestThreadKeys
+      && prev.draftThreadKeys === props.draftThreadKeys
+      && prev.pagesById.size === (resources?.size ?? 0),
+    );
+    if (pagesSame && prev && resources) {
+      for (const [id, resource] of resources) {
+        if (!prev.pagesById.has(id) || prev.pagesById.get(id) !== resource.state.page) {
+          pagesSame = false;
+          break;
+        }
+      }
+    }
+    if (pagesSame && prev) {
+      return prev.result;
+    }
+    const pagesById = new Map<string, unknown>();
+    if (resources) {
+      for (const [id, resource] of resources) {
+        pagesById.set(id, resource.state.page);
+      }
+    }
+    const scopedResources = [...resources?.values() ?? []]
+      .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
+        : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
+    const keys = new Set<string>();
+    const entryNeedsInputByKey = new Map<string, boolean>();
+    const entryHasOpenQuestionByKey = new Map<string, boolean>();
+    // A row lists at most a bounded number of reactions. Only the owner saw
+    // the rest, so its answer stands for a row whose list was cut short.
+    const truncatedReactionKeys = new Set<string>();
+    for (const resource of scopedResources) {
+      for (const entry of resource.state.page?.entries ?? []) {
+        const key = navigationThreadSelectionKey(entry.row.ref);
+        keys.add(key);
+        if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
+        if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+        // Drafts reads exact rows, which no owner filtered by emoji.
+        if (entry.row.reactionsTruncated === true && props.browseMode !== "drafts") truncatedReactionKeys.add(key);
+      }
+    }
+    // An owner that predates the scope answers with the whole queue. Its
+    // page goes through the owner's own predicate here, so a narrowed lens
+    // never lists what its strip says it hides; a page that honoured the
+    // scope passes through unchanged.
+    const inScope = (key: string) => {
+      const row = rowsByKey.get(key);
+      if (!row || isSettledThread(row)) return false;
+      if (!attentionScope) return true;
+      // Approval and structured-input scopes are only offered when the owner
+      // itself counted them, so its page already filtered them.
+      if (attentionScope === "approval" || attentionScope === "input") return true;
+      const needsInput = entryNeedsInputByKey.get(key) === true
+        || props.approvalRequestThreadKeys?.[key] === true
+        || props.inputRequestThreadKeys?.[key] === true;
+      const hasOpenQuestion = entryHasOpenQuestionByKey.get(key) === true || row.hasOpenQuestion === true;
+      return navigationThreadInAttentionScope(row, attentionScope, {
+        ...(props.snoozeClockNow !== undefined ? { now: props.snoozeClockNow } : {}),
+        needsInput,
+        hasOpenQuestion,
+      });
+    };
+    const scopedKeys = [...keys].filter(inScope);
+    // The card's counts cover all of Attention, off-page rows included, from
+    // the index page every lens reads. An owner that predates them sends
+    // none; on Attention itself, count what is loaded instead.
+    const indexPage = resources?.get("directory-index")?.state.page;
+    const ownerFacets = indexPage?.attentionReactionFacets;
+    const ownerLensFacets = indexPage?.lensReactionFacets;
+    // An owner that predates the emoji filter answers with the whole lens.
+    // Drafts' rows are exact reads, which the viewer filters itself; a row
+    // there that is only a draft's ancestor, drawn for context, carries no
+    // draft and so never matches: a kept draft is drawn as its own row.
+    const visibleKeys = reactionFilter
+      ? scopedKeys.filter((key) => (props.browseMode !== "drafts" || props.draftThreadKeys?.[key] === true)
+        && (truncatedReactionKeys.has(key)
+          || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
+      : scopedKeys;
+    const order = readNavigationPresentationOrder(resources ?? new Map());
+    const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
+    const result = {
+      visibleKeys,
+      order: kept ? promoteChildrenOfFilteredParents(order, new Set(scopedKeys.filter((key) => !kept.has(key))),
+        scopedResources.map((resource) => resource.id)) : order,
+      attentionReactionFacets: ownerFacets ?? (props.browseMode === "attention"
+        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
+      // Updated and Created list the same threads. An owner that predates
+      // their counts sends none; on either lens, count what is loaded.
+      lensReactionFacets: ownerLensFacets ?? (props.browseMode === "inbox" || props.browseMode === "recents"
+        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
+    };
+    resourcePagesRef.current = {
+      pagesById,
+      browseMode: props.browseMode,
+      pinnedGroupShown,
+      rowsByKey,
+      attentionScope,
+      reactionFilter,
+      snoozeClockNow: props.snoozeClockNow,
+      approvalRequestThreadKeys: props.approvalRequestThreadKeys,
+      inputRequestThreadKeys: props.inputRequestThreadKeys,
+      draftThreadKeys: props.draftThreadKeys,
+      result,
+    };
+    return result;
+  }, [
+    props.pagedNavigation?.resources,
+    props.browseMode,
+    pinnedGroupShown,
+    rowsByKey,
+    attentionScope,
+    reactionFilter,
+    props.snoozeClockNow,
+    props.approvalRequestThreadKeys,
+    props.inputRequestThreadKeys,
+    props.draftThreadKeys,
+  ]);
+  // The Drafts card's emoji: a viewer's drafts are its own, so it counts
+  // them, from the draft rows it reads on the Drafts lens and off it alike.
+  // Only the drafts themselves count, not an ancestor drawn for context.
+  const draftReactionFacets = useMemo(() => {
+    const reactionLists: (readonly string[] | undefined)[] = [];
+    const seen = new Set<string>();
+    for (const [id, resource] of props.pagedNavigation?.resources ?? []) {
+      if (!id.startsWith("drafts:") && !id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
+      for (const entry of resource.state.page?.entries ?? []) {
+        const key = navigationThreadSelectionKey(entry.row.ref);
+        if (seen.has(key) || props.draftThreadKeys?.[key] !== true) continue;
+        seen.add(key);
+        const row = rowsByKey.get(key);
+        if (row && !isSettledThread(row)) reactionLists.push(row.reactions);
+      }
+    }
+    return countNavigationReactionFacets(reactionLists);
+  }, [props.pagedNavigation?.resources, props.draftThreadKeys, rowsByKey]);
+  const directoryFilterView = useDirectoryThreadFilter({
+    active: props.browseMode === "directories" && Boolean(props.onDirectoryFilterChange),
+    filter: props.directoryFilter,
+    resources: props.pagedNavigation?.resources,
+    directories: props.directories,
+    fromRow: directoryRowAsSummary,
+    now: props.snoozeClockNow,
+    approvalRequestThreadKeys: props.approvalRequestThreadKeys,
+    inputRequestThreadKeys: props.inputRequestThreadKeys,
+  });
+  const directoryFilter = directoryFilterView.filter;
+  const sidebarDirectories = directoryFilterView.directories;
+  // The Directories filter's members are structure too: a row that stops
+  // matching is held (and marked) with the rest of the list.
+  const directoryFilterMatcher = directoryFilterView.matcher;
+  const sidebarSnapshot = useSidebarSnapshot({
+    directories: sidebarDirectories,
+    threads: props.threads,
+    pageState: sidebarPageState,
+    matcher: directoryFilterMatcher,
+  });
+  const { choreography, hydrateFrozenValue, leavingReasonsRef } = useSidebarListChoreography({
+    directoriesLens: props.browseMode === "directories",
+    selectedItemKey: props.selectedItemKey,
+    rowsByKey,
+    // A pin moves a row in Directories and, with a Pinned group, in Updated
+    // and Created (into or out of the group), so none of them may take a new
+    // rank under the pointer.
+    refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
+    // Read at call time: both mount below.
+    scrollRegion: () => scrollRegionRef.current,
+    sidebar: () => sidebarRef.current,
+  });
+  const hoverStableSnapshot = useHoverStableSnapshot({
+    hydrateFrozenValue,
+    choreography,
+    scope: hoverStableScope(props.browseMode, attentionScope, reactionFilter, directoryFilter),
+    // A pin or reorder settles with its pages invalidated; their re-read,
+    // not the command's reply, carries the new order. A failed read stays
+    // stale, so it counts as landed: waiting on it would leave the list
+    // following background updates under the pointer until it leaves.
+    // A read has landed only once the rows carry it. Freezing in the render
+    // where its page arrives would hold the rows from before that page.
+    outstandingReads: outstandingListReads(props.pagedNavigation?.resources, props.pagesAwaitingRows),
+    value: sidebarSnapshot,
+  });
+  useRevealPendingCreations(props.pendingLaunchpadCreations, props.pendingThreadStartRows, hoverStableSnapshot.reveal);
+  // Held filter membership: a row that stopped matching stays until it departs.
+  const heldDirectoryFilter = hoverStableSnapshot.value.filter;
+  const { leavingStore, heldMatcher: heldDirectoryThreadFilter } = useSidebarLeavingState({
+    leavingKeys: hoverStableSnapshot.leavingKeys,
+    latestThreads: props.threads,
+    matcher: directoryFilterMatcher,
+    heldFilter: heldDirectoryFilter,
+    leavingReasonsRef,
+  });
+  const renderedDirectories = hoverStableSnapshot.value.directories;
+  const presentedThreads = hoverStableSnapshot.value.threads;
+  const presentedByKey = useMemo(
+    () => new Map(presentedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread])),
+    [presentedThreads],
+  );
+  const renderedThreads = useMemo(
+    () =>
+      props.browseMode === "directories"
+        ? presentedThreads
+        : hoverStableSnapshot.value.visibleKeys
+          .map((key) => presentedByKey.get(key))
+          .filter((thread): thread is NavigationThreadSummary => Boolean(thread)),
+    [props.browseMode, presentedThreads, hoverStableSnapshot.value.visibleKeys, presentedByKey],
+  );
+  // A starting thread renders where its thread will land, and a sub-thread
+  // being written renders in the same slot. Drafts holds only threads with
+  // unsent replies, which a new thread never is, so neither lands there.
+  // Drafts splice in last, so a draft leads its parent's tray, above any
+  // sibling still starting: the slot the next child takes.
+  const startingThreads = useMemo((): PendingSidebarRow[] => {
+    if (props.browseMode === "drafts") return NO_STARTING_THREADS;
+    const launchpads = props.pendingLaunchpadCreations ?? NO_STARTING_THREADS;
+    let creations = props.pendingThreadStartRows?.length
+      ? [...launchpads, ...props.pendingThreadStartRows]
+      : launchpads;
+    if (props.browseMode === "attention" && creations.length) {
+      const eligible = creations.filter((creation) => {
+        const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
+        // A missing collection row can also mean the owner has yet to publish
+        // it. Only known thread state establishes that the start left Attention.
+        return !thread || (!isSettledThread(thread) && completedStartInAttention(thread, attentionScope));
+      });
+      if (eligible.length !== creations.length) creations = eligible;
+    }
+    // A start this window did not submit (an agent's, an automation's) keeps
+    // the emoji filter, so once its row is known and the filter excludes it,
+    // it is hidden like any other excluded thread rather than left starting.
+    if (reactionFilter && creations.length) {
+      const eligible = creations.filter((creation) => {
+        const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
+        return !thread || passesNavigationReactionFilter(thread.reactions, reactionFilter);
+      });
+      if (eligible.length !== creations.length) creations = eligible;
+    }
+    return props.subthreadLaunchpadDrafts?.length
+      ? [...creations, ...props.subthreadLaunchpadDrafts]
+      : creations;
+  }, [attentionScope, props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts, reactionFilter, rowsByKey]);
+  const onCreateThreadWithoutDirectory = props.onCreateThreadWithoutDirectory;
+  const onAddProjectDirectory = props.onAddProjectDirectory;
+  // The list's own way to begin. Not while it loads, and not without a
+  // provider: the setup notice owns a provider-less window, and a Start Chat
+  // that cannot start would compete with it.
+  const canStartFromList = !props.loading
+    && props.backends.some((backend) => backend.available)
+    && Boolean(onCreateThreadWithoutDirectory || onAddProjectDirectory);
+  const draftCount = Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length;
+  const onReactionFilterChange = props.onReactionFilterChange;
+  const reactionFacetsByLens = useMemo((): Record<ReactionFilterLens, readonly NavigationReactionFacet[]> => ({
+    attention: sidebarPageState.attentionReactionFacets,
+    drafts: draftReactionFacets,
+    inbox: sidebarPageState.lensReactionFacets,
+    recents: sidebarPageState.lensReactionFacets,
+  }), [draftReactionFacets, sidebarPageState]);
+  const lensEmptyMessage = useMemo(
+    () => reactionFilter && onReactionFilterChange && reactionLens ? (
+      <p className="sidebar-empty">
+        No threads here match these emoji.{" "}
+        <button
+          type="button"
+          className="sidebar-empty__action"
+          onClick={() => onReactionFilterChange(reactionLens, undefined)}
+        >
+          Clear
+        </button>
+      </p>
+    ) : (
+      <p className="sidebar-empty">
+        {props.browseMode === "attention"
+          ? attentionScope ? attentionScopeEmptyMessages[attentionScope] : "Nothing running, nothing to review."
+          : props.browseMode === "drafts"
+            // "replies", not "drafts": launchpad (new-thread) composer
+            // text is equally unsent but belongs to a directory rather
+            // than a thread, so this lens cannot show it and must not
+            // claim there is nothing to find.
+            ? props.unassignedThreadDraftCount
+              ? "Older drafts are available. Use Recover Draft in a composer to choose one."
+              : draftCount ? "No draft threads are visible here. Open a thread under Settled in its project to resume its draft." : "No unsent replies."
+            : "No threads yet."}
+      </p>
+    ),
+    [props.browseMode, attentionScope, props.unassignedThreadDraftCount, draftCount, reactionFilter, reactionLens, onReactionFilterChange],
+  );
+  // Handed to whichever list renders, which places it after its last row,
+  // inside the scrolling lane; an empty lens shows it under its empty line.
+  const handleStartChat = useEventCallback(() => {
+    void onCreateThreadWithoutDirectory?.();
+  });
+  const handleAddProjectFolder = useEventCallback(() => {
+    void onAddProjectDirectory?.();
+  });
+  const hasStartChat = Boolean(onCreateThreadWithoutDirectory);
+  const hasAddProjectFolder = Boolean(onAddProjectDirectory);
+  const startActions = useMemo(
+    () =>
+      canStartFromList ? (
+        <SidebarStartActions
+          lead={Boolean(props.threadLensesEmpty)}
+          creatingThread={Boolean(props.creatingThread)}
+          addingProjectDirectory={Boolean(props.addingProjectDirectory)}
+          onStartChat={hasStartChat ? handleStartChat : undefined}
+          onAddProjectFolder={hasAddProjectFolder ? handleAddProjectFolder : undefined}
+        />
+      ) : null,
+    [
+      canStartFromList,
+      props.threadLensesEmpty,
+      props.creatingThread,
+      props.addingProjectDirectory,
+      hasStartChat,
+      handleStartChat,
+      hasAddProjectFolder,
+      handleAddProjectFolder,
+    ],
+  );
+  const revealHoverStableForNavigation = hoverStableSnapshot.reveal;
+  const revealedPagedNavigation = useMemo(() => {
+    const paged = props.pagedNavigation;
+    if (!paged) return undefined;
+    return {
+      ...paged,
+      loadMore: (id: string) => revealHoverStableForNavigation(() => paged.loadMore(id)),
+      restart: (id: string) => revealHoverStableForNavigation(() => paged.restart(id)),
+    };
+  }, [props.pagedNavigation, revealHoverStableForNavigation]);
+  const pagedNavigationRef = useRef(revealedPagedNavigation);
+  pagedNavigationRef.current = revealedPagedNavigation;
+  const handleLoadMoreDirectories = useEventCallback(() => {
+    void pagedNavigationRef.current?.loadMore("directory-index");
+  });
+  const directoryIndexHasNextCursor = Boolean(directoryIndexResource?.state.page?.nextCursor);
+  const directoryIndexLoadingMore = Boolean(directoryIndexResource?.loadingMore);
+  const listPagerKey = listResources
+    .filter((resource) => !isNavigationPeerUnavailable(resource.state.error, resource.state.errorCode))
+    .flatMap((resource) => {
+      if (resource.state.rebaselineRequired) return [`${resource.id}\u0000reload\u00000`];
+      const entries: string[] = [];
+      if ((resource.state.page?.rangeStart ?? 0) > 0) {
+        entries.push(`${resource.id}\u0000start\u0000${resource.loadingMore ? 1 : 0}`);
+      }
+      if (resource.state.page?.nextCursor) {
+        entries.push(`${resource.id}\u0000more\u0000${resource.loadingMore ? 1 : 0}`);
+      }
+      return entries;
+    })
+    .join("\u0001");
+  // The lens's own continuation, handed to the list beside `startActions` so
+  // it sits right under the last row, inside the scrolling lane. It used to
+  // render after the list as a sibling in the scroll region. The lane is
+  // `flex: 1`, so that put it at the rail's bottom edge, below the start
+  // actions' hairline, which already reads as the end of the list. A short
+  // list left hundreds of pixels of empty rail between the last row and the
+  // control, and a long one parked it under the scroller like a status line.
+  const lensPager = useMemo(() => {
+    if (props.browseMode === "directories") {
+      return directoryIndexHasNextCursor ? (
+        <SidebarShowMore
+          busy={directoryIndexLoadingMore}
+          label="Load more directories"
+          onClick={handleLoadMoreDirectories}
+        />
+      ) : null;
+    }
+    if (!listPagerKey) return null;
+    return listPagerKey.split("\u0001").map((entry) => {
+      const [id, kind, busy] = entry.split("\u0000");
+      return kind === "reload" ? (
+        <SidebarShowMore
+          key={`${id}:reload`}
+          kind="reload"
+          label="Reload this lens"
+          onClick={() => void pagedNavigationRef.current?.restart(id!)}
+        />
+      ) : kind === "start" ? (
+        <SidebarShowMore
+          key={`${id}:start`}
+          kind="reload"
+          busy={busy === "1"}
+          label="Show threads from beginning"
+          onClick={() => void pagedNavigationRef.current?.restart(id!)}
+        />
+      ) : (
+        <SidebarShowMore
+          key={`${id}:more`}
+          busy={busy === "1"}
+          label="Load more threads"
+          onClick={() => void pagedNavigationRef.current?.loadMore(id!)}
+        />
+      );
+    });
+  }, [
+    props.browseMode,
+    directoryIndexHasNextCursor,
+    directoryIndexLoadingMore,
+    handleLoadMoreDirectories,
+    listPagerKey,
+  ]);
+  const directoriesFooter = useMemo(
+    () => (
+      <>
+        {lensPager}
+        {startActions}
+      </>
+    ),
+    [lensPager, startActions],
+  );
+  const handleProjectRevealComplete = useCallback(() => {
+    setProjectReveal(undefined);
+  }, []);
+  // Page reads complete independently. Keep the rows we can already show
+  // while a directory or the other half of a split lens reloads.
+  const hasListRows = startingThreads.length > 0 || renderedThreads.length > 0;
+  const listStatus = hasListRows ? null : props.loading ? (
+    <p className="sidebar-empty">Loading threads…</p>
+  ) : props.providerRefresh?.state === "checking" ? (
+    <p className="sidebar-empty">Checking providers…</p>
+  ) : props.error && !props.loaded ? (
+    <p className="sidebar-error">{props.error}</p>
+  ) : null;
+  // The lens region. It only clips; the lane inside it scrolls.
+  const scrollRegionRef = useRef<HTMLDivElement>(null);
+  // The project index: every project in the order Directories draws them,
+  // pinned first. It stays in every lens, so the list keeps one width when
+  // the lens changes; only Directories is in project order to follow.
+  const scrollRegionId = useId();
+  const projectIndexEnabled = Boolean(
+    props.onProjectIndexHiddenChange && props.onProjectIndexWidthChange,
+  );
+  const selectedThreadDirectoryKeys = props.selectedThreadDirectoryKeys;
+  const indexSelectedItemKey = props.selectedItemKey;
+  const projectIndexEntries = useMemo((): ProjectIndexEntry[] => {
+    if (!projectIndexEnabled) return [];
+    const projects = renderedDirectories.filter(
+      (directory) => !isSubthreadLaunchpadKey(directory.key),
+    );
+    const pinned = projects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
+    const unpinned = projects.filter((directory) => !isPinnedDirectory(directory));
+    const federationViewer = isFederationViewerWindow();
+    return [...pinned, ...unpinned].map((directory) => ({
+      key: directory.key,
+      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+      containsSelection:
+        indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
+        || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
+      ...projectTurnMarks(directory.counts, federationViewer),
+      review: (directory.counts?.review ?? 0) > 0,
+      ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
+      ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
+      ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
+      // The header's "+": a project set up only on a peer starts its
+      // thread there, through the machine menu.
+      ...(directory.localAvailability === "unconfigured"
+        ? { launch: "remote" as const }
+        : {
+            launch: "local" as const,
+            ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
+          }),
+    }));
+  }, [indexSelectedItemKey, projectIndexEnabled, renderedDirectories, selectedThreadDirectoryKeys]);
+  // One project needs no map.
+  const projectIndexShown = projectIndexEnabled
+    && !props.projectIndexHidden
+    && projectIndexEntries.length >= 2;
+  const onProjectIndexWidthChange = props.onProjectIndexWidthChange;
+  // Asked when the toggle's tooltip opens. The narrow-sidebar case is the
+  // container query's call (app.css, `sidebar-lanes`), so it is read off the
+  // column's computed display rather than re-derived from a width in JS.
+  const threadBrowserRef = useRef<HTMLElement | null>(null);
+  const projectIndexEntryCount = projectIndexEntries.length;
+  const projectIndexUnavailableReason = useCallback((): string | undefined => {
+    if (projectIndexEntryCount < 2) return "Shown with two or more projects";
+    const pane = threadBrowserRef.current?.querySelector(".project-index-pane");
+    if (pane && getComputedStyle(pane).display === "none") {
+      return "Widen the sidebar to show it";
+    }
+    return undefined;
+  }, [projectIndexEntryCount]);
+  const onBrowseModeChange = props.onBrowseModeChange;
+  // An index click moves the list; it does not change the selection. From a
+  // flat lens it opens Directories at that project, as ⌘K does without
+  // opening the project's launchpad.
+  const releaseHoverStableForJump = hoverStableSnapshot.release;
+  const jumpToProject = useCallback((key: string) => {
+    releaseHoverStableForJump();
+    if (props.browseMode !== "directories") onBrowseModeChange("directories");
+    setProjectReveal({ key, jump: true });
+  }, [onBrowseModeChange, props.browseMode, releaseHoverStableForJump]);
+  /**
+   * Hover stability protects a target from background list churn. A command
+   * the operator chose must instead reveal its resulting snapshot immediately.
+   */
+  const releaseHoverStableSnapshot = hoverStableSnapshot.release;
+  const revealHoverStableSnapshot = hoverStableSnapshot.reveal;
+  const {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  } = useSidebarRowHandlers(
+    props,
+    revealHoverStableSnapshot,
+    pinnedThreadsOnTop,
+    pinnedGroupShown,
+  );
   // Counts cover the owner's full population, independently of the visible lens range.
   const ownerCountPage = props.pagedNavigation?.resources.get("directory-index")?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
   // known counts while checking would make accepted running turns look idle.
   const ownerCounts = ownerCountPage?.counts;
-  const activeRemote = federationTarget ? 0 : ownerCounts?.activeRemote ?? 0;
-  const attentionCounts = { activeLocal: (ownerCounts?.active ?? 0) - activeRemote, activeRemote, review: ownerCounts?.review ?? 0 };
+  const attentionCounts = readAttentionCounts(ownerCounts, Boolean(federationTarget));
   const remoteSignalVisible = useLingeringRemoteActiveSignal(
     attentionCounts.activeRemote,
   );
@@ -1589,9 +2141,10 @@ function SidebarContent(props: SidebarProps) {
     jumpSelectionRef.current = selectedItemKey;
     if (jumpedThreadKey && selectedItemKey !== jumpedThreadKey) setJumpedThread(undefined);
   }, [jumpedThreadKey, selectedItemKey]);
-  const visitingThread = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
+  const visitingCandidate = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
     ? navigationThreadByKey.get(jumpedThreadKey) ?? jumpedThread
     : undefined;
+  const visitingThread = visitingCandidate && !isSettledThread(visitingCandidate) ? visitingCandidate : undefined;
 
   // The open thread, for the dock that stands in for its row once the row
   // has scrolled out of the list or has no place in it. The row's project
@@ -1907,12 +2460,15 @@ function SidebarContent(props: SidebarProps) {
     return () => window.clearTimeout(timeoutId);
   }, [copiedRuntimeValue]);
 
-  const threadBackends = (thread: NavigationThreadSummary): readonly BackendSummary[] => {
+  const threadBackends = useCallback((thread: NavigationThreadSummary): readonly BackendSummary[] => {
     const target = thread.federation?.ref.target;
     return target?.scope === "remote" && target.instanceId !== federationTarget?.instanceId
       ? props.remoteBackends?.get(target.instanceId) ?? []
       : props.backends;
-  };
+  }, [props.backends, props.remoteBackends, federationTarget?.instanceId]);
+  const sidebarModels = useCallback((thread: NavigationThreadSummary) =>
+    threadBackends(thread).find((backend) => backend.kind === "codex" && backend.available)?.launchpadOptions?.models,
+  [threadBackends]);
 
   const canRenameThread = (thread: NavigationThreadSummary): boolean =>
     threadBackends(thread).some(
@@ -2009,21 +2565,6 @@ function SidebarContent(props: SidebarProps) {
     };
   }, [directoryTargetMenu]);
 
-  useEffect(() => {
-    if (!profileMenuOpen) {
-      return;
-    }
-
-    const closeMenu = (): void => setProfileMenuOpen(false);
-
-    window.addEventListener("click", closeMenu);
-    window.addEventListener("contextmenu", closeMenu, true);
-    return () => {
-      window.removeEventListener("click", closeMenu);
-      window.removeEventListener("contextmenu", closeMenu, true);
-    };
-  }, [profileMenuOpen]);
-
   // The three floating menus measure themselves at `visibility: hidden` and
   // then place themselves, so each opens for the keyboard only once it has a
   // position. Chromium will not focus an element that is still hidden.
@@ -2052,12 +2593,6 @@ function SidebarContent(props: SidebarProps) {
     menuRef: directoryTargetMenuRef,
     triggerRef: directoryTargetMenuOpenerRef,
     onClose: () => setDirectoryTargetMenu(undefined),
-  });
-  useMenuNavigation({
-    open: profileMenuVisible,
-    menuRef: profileMenuRef,
-    triggerRef: profileMenuTriggerRef,
-    onClose: () => setProfileMenuOpen(false),
   });
 
   useLayoutEffect(() => {
@@ -2130,12 +2665,16 @@ function SidebarContent(props: SidebarProps) {
     // `requestedPosition.x` is the chevron's right edge. Right-align the card
     // to it now that the card has been measured — the directory row sits at
     // the sidebar's right edge, so a left-aligned card would hang over the
-    // thread pane instead of reading as this row's menu.
+    // thread pane instead of reading as this row's menu. The project index
+    // sits at the left edge instead and asks for the "+"'s left edge, so its
+    // card opens rightward over the list.
     const menuRect = menu.getBoundingClientRect();
     const nextPosition = placeThreadContextMenu(
       {
         ...directoryTargetMenu.requestedPosition,
-        x: directoryTargetMenu.requestedPosition.x - menuRect.width,
+        x: directoryTargetMenu.fromIndex
+          ? directoryTargetMenu.requestedPosition.x
+          : directoryTargetMenu.requestedPosition.x - menuRect.width,
       },
       menuRect,
     );
@@ -2205,7 +2744,8 @@ function SidebarContent(props: SidebarProps) {
 
   const openThreadContextMenu = useEventCallback((
     thread: NavigationThreadSummary,
-    position: ThreadContextMenuPosition
+    position: ThreadContextMenuPosition,
+    openIn?: ThreadCardOpenIn,
   ): void => {
     rememberMenuOpener(contextMenuOpenerRef, contextMenuRef);
     // Symmetric with `openDirectoryContextMenu`'s
@@ -2222,6 +2762,7 @@ function SidebarContent(props: SidebarProps) {
       requestedPosition: position,
       thread,
       threads: resolveContextMenuThreads(thread),
+      ...(openIn ? { openIn } : {}),
     });
   });
 
@@ -2269,7 +2810,7 @@ function SidebarContent(props: SidebarProps) {
   const archiveThreads = async (
     threads: NavigationThreadSummary[],
     options?: ArchiveThreadOptions,
-  ): Promise<void> => {
+  ): Promise<number> => {
     const openKey = props.selectedItemKey;
     const archivingKeys = new Set(threads.map(threadSummaryIdentityKey));
     if (options?.includeSubthreads) {
@@ -2297,17 +2838,32 @@ function SidebarContent(props: SidebarProps) {
         );
     const archiveOptions: ArchiveThreadOptions | undefined =
       nextSelectionKey === undefined ? options : { ...options, nextSelectionKey };
-    const archived = props.onArchiveThreads
-      ? await props.onArchiveThreads(threads, archiveOptions)
-      : (await Promise.all(threads.map((thread) =>
-          archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread))))
-        .flatMap((result) => result ?? []);
+    let archivedCount = 0;
+    let archived: ArchivedThreadRef[];
+    if (props.onArchiveThreads) {
+      archived = await props.onArchiveThreads(threads, archiveOptions);
+      archivedCount = archived.length;
+    } else if (options?.sequential) {
+      const batch = await runSequentialArchiveBatch(
+        threads,
+        archiveOptions?.prerequisiteKeysByThreadKey,
+        (thread) => (archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)),
+      );
+      archived = batch.archived;
+      archivedCount = batch.archivedCount;
+    } else {
+      const results = await Promise.all(threads.map((thread) =>
+        archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)));
+      archived = results.flatMap((result) => result ?? []);
+      archivedCount = results.reduce((sum, result) => sum + (result ? result.length : 1), 0);
+    }
     if (archived.length > 0) {
       props.onThreadsArchived?.(archived, {
         title: threads.length === 1 ? threads[0]!.title : undefined,
         reopenKey,
       });
     }
+    return archivedCount;
   };
 
   const archiveFromContextMenu = (
@@ -2380,6 +2936,9 @@ function SidebarContent(props: SidebarProps) {
 
   const markReadFromContextMenu = (threads: NavigationThreadSummary[]): void => {
     setContextMenu(undefined);
+    // Unlike a reply's read, Mark Read also takes down the open transcript's
+    // "New" line (`useUnreadVisitWatermark`).
+    announceExplicitMarkRead(threads.map(threadSummaryIdentityKey));
     void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.(threads));
   };
 
@@ -2489,10 +3048,24 @@ function SidebarContent(props: SidebarProps) {
     setSubthreadDraftMenu({ requestedPosition: position, draft });
   });
 
+  // A trigger's second click closes the menu it opened. The trigger stops
+  // the click, so the window listener that closes the menu never sees it.
+  // The card's Other machines… always opens (`reopen`).
   const openDirectoryTargetMenu = useEventCallback((
     directory: NavigationDirectorySummary,
     position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
+    reopen?: boolean,
   ): void => {
+    const open = directoryTargetMenu;
+    if (
+      !reopen
+      && open?.directoryKey === directory.key
+      && Boolean(open.fromIndex) === Boolean(fromIndex)
+    ) {
+      setDirectoryTargetMenu(undefined);
+      return;
+    }
     rememberMenuOpener(directoryTargetMenuOpenerRef, directoryTargetMenuRef);
     setContextMenu(undefined);
     setDirectoryContextMenu(undefined);
@@ -2500,8 +3073,9 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryTargetMenu({
       requestedPosition: position,
       directoryKey: directory.key,
-      directoryLabel: directory.label,
+      directoryLabel: formatDirectoryDisplayLabel(directory) ?? directory.label,
       directory: federationProjectDirectory(directory),
+      ...(fromIndex ? { fromIndex: true } : {}),
     });
   });
 
@@ -2510,13 +3084,38 @@ function SidebarContent(props: SidebarProps) {
   const openProjectCardOtherMachines = useEventCallback((
     directory: NavigationDirectorySummary,
     anchor: HTMLElement,
+    trigger?: HTMLElement,
   ): void => {
-    const rect = anchor.getBoundingClientRect();
+    // A card opened from a project index name hangs the menu from that
+    // name's machine button, as the name's own chevron does.
+    const indexMachines = trigger?.closest(".project-index")
+      ? trigger.closest("li")?.querySelector<HTMLElement>(
+        ":scope > .project-index__launch > [aria-haspopup='menu']",
+      )
+      : undefined;
+    if (indexMachines) {
+      openDirectoryTargetMenu(directory, projectIndexMenuPosition(indexMachines), true, true);
+      return;
+    }
+    // The card closes as the menu opens, so the menu hangs from the header's
+    // own machine button, which shows it as open. A header scrolled out of
+    // the lane is still laid out, so it counts only inside the scroll
+    // region; otherwise the card's button, read before the card goes.
+    const header = [...sidebarRef.current?.querySelectorAll<HTMLElement>("section.directory-row") ?? []]
+      .find((section) => section.dataset.directoryKey === directory.key);
+    const machines = header?.querySelector<HTMLElement>(".directory-row__launchpad-cluster [aria-haspopup='menu']");
+    const region = scrollRegionRef.current?.getBoundingClientRect();
+    const machinesRect = machines?.getClientRects().length ? machines.getBoundingClientRect() : undefined;
+    const rect = machinesRect && (!region || (machinesRect.top >= region.top && machinesRect.bottom <= region.bottom))
+      ? machinesRect
+      : anchor.getBoundingClientRect();
     openDirectoryTargetMenu(directory, {
       x: rect.right,
       y: rect.bottom + 4,
       anchorTop: rect.top,
-    });
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+    }, false, true);
   });
   const startProjectCardThreadOnPeer = useEventCallback((
     instanceId: string,
@@ -2548,6 +3147,7 @@ function SidebarContent(props: SidebarProps) {
       : undefined,
     revealLabel: canRevealPath ? revealInFileManagerLabel(props.platform) : undefined,
     onReveal: canRevealPath ? revealProjectPath : undefined,
+    onMoveProject: federationViewer ? undefined : props.onMoveProject,
     onStartLocal: startProjectCardThreadHere,
     peers: listedFederationThreadTargets,
     onStartOnPeer: canStartOnPeer ? startProjectCardThreadOnPeer : undefined,
@@ -2562,6 +3162,7 @@ function SidebarContent(props: SidebarProps) {
     listedFederationThreadTargets,
     openProjectCardOtherMachines,
     props.localMachineLabel,
+    props.onMoveProject,
     props.platform,
     revealProjectPath,
     startProjectCardThreadHere,
@@ -2574,19 +3175,66 @@ function SidebarContent(props: SidebarProps) {
     () => ({ ...projectCard, threads: renderedThreads }),
     [projectCard, renderedThreads],
   );
-  const directoryForProjectCard = useEventCallback((key: string) =>
-    renderedDirectories.find((directory) => directory.key === key));
-  const projectIndexCard = useMemo(() => ({
-    enter: (key: string, target: HTMLElement): boolean => {
-      const card = projectCardRef.current;
-      const directory = directoryForProjectCard(key);
-      if (!card || !directory || !card.applies(directory)) return false;
-      card.enter(target, directory);
-      return true;
-    },
-    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
-    hide: (): void => projectCardRef.current?.hide(),
-  }), [directoryForProjectCard]);
+  const indexLaunch = useProjectIndexActions(
+    renderedDirectories,
+    projectCardRef,
+    startProjectCardThreadHere,
+    openDirectoryTargetMenu,
+    listedFederationThreadTargets.length > 0,
+    directoryTargetMenu,
+  );
+
+  // One card for every thread row, opened by delegation from the sidebar
+  // root. Its actions are the row's context-menu handlers, bound per thread.
+  const threadCardRef = useRef<SidebarThreadCardHandle | null>(null);
+  useSidebarThreadCardTriggers(sidebarRef, threadCardRef);
+  const readThreadForCard = useEventCallback((key: string) =>
+    presentedByKey.get(key) ?? navigationThreadByKey.get(key));
+  const threadCardRowFacts = useEventCallback((thread: NavigationThreadSummary) => {
+    const target = thread.federation?.ref.target;
+    const peerLabel = target?.scope === "remote"
+      ? thread.federation?.instanceLabel ?? target.instanceId
+      : federationTarget ? federationLabel ?? "another machine" : undefined;
+    const openContext = thread.contextWindow ? undefined : props.readOpenThreadContext?.();
+    const threadKey = threadSummaryIdentityKey(thread);
+    const context = thread.contextWindow
+      ?? (openContext?.threadKey === threadKey ? openContext : undefined);
+    return threadInfoRowFacts(thread, {
+      backendLabel: formatBackendLabel(thread.source, [...threadBackends(thread)]),
+      machine: peerLabel
+        ? { label: peerLabel, local: false }
+        : { label: props.localMachineLabel ?? thisMachineLabel(props.platform), local: true },
+      context,
+      // What the row's Queued / Held, Draft and `>_` marks say.
+      queue: props.queuedMessageThreadKeys?.[threadKey],
+      draft: props.draftThreadKeys?.[threadKey] === true,
+      commandRunning: isAgentCommandRunning(
+        thread,
+        threadKey,
+        getThreadRowStatus(thread, props.thinkingThreadKeys),
+        props.agentCommandThreadKeys,
+      ),
+    });
+  });
+  const threadCardActions = useEventCallback((
+    thread: NavigationThreadSummary,
+    row: HTMLElement,
+  ): SidebarThreadCardActions => threadCardActionsFor(thread, row));
+  const threadCardOptions = useMemo((): SidebarThreadCardOptions => ({
+    contextWindows: props.contextWindows,
+    snoozeClockNow: props.snoozeClockNow,
+    readThread: readThreadForCard,
+    rowFacts: threadCardRowFacts,
+    actionsFor: threadCardActions,
+    // Refresh the open card when the row, its owner backend, snooze clock,
+    // row marks (queued, draft, command), or handlers change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [
+    presentedByKey, props.contextWindows, props.snoozeClockNow, props.backends, props.remoteBackends,
+    props.queuedMessageThreadKeys, props.draftThreadKeys, props.thinkingThreadKeys, props.agentCommandThreadKeys,
+    props.onStopThread, props.onSetThreadSettled, props.onSetThreadSnooze, props.federationOwnerSettle,
+    readThreadForCard, threadCardActions, threadCardRowFacts,
+  ]);
 
   const togglePinDirectoryFromContextMenu = (
     directory: NavigationDirectorySummary,
@@ -2672,6 +3320,9 @@ function SidebarContent(props: SidebarProps) {
     if (props.onMarkDirectoriesSeen) {
       const keys = directoryContextMenu.directories.map((directory) => directory.key);
       setDirectoryContextMenu(undefined);
+      // Takes down the "New" line of an open thread in these projects, as a
+      // thread's Mark Read does (`useUnreadVisitWatermark`).
+      announceDirectoriesMarkedRead(keys);
       void revealHoverStableSnapshot(() => props.onMarkDirectoriesSeen!(keys));
       return;
     }
@@ -2883,21 +3534,59 @@ function SidebarContent(props: SidebarProps) {
 
   // Per-thread versions of the context menu's gates, for the keyboard
   // shortcuts, which act without a menu open.
+  const peerGrantsCapability = (
+    thread: NavigationThreadSummary,
+    capability: "environment_actions" | "launchpad_metadata" | "thread_navigation" | "turn_control",
+  ): boolean => thread.federation?.peerStatus === "connected"
+    && thread.federation.capabilities?.includes(capability) === true;
   const threadCanRouteRemoteCapability = (
     thread: NavigationThreadSummary,
-    capability: "thread_navigation" | "turn_control",
+    capability: Parameters<typeof peerGrantsCapability>[1],
   ): boolean =>
     !(thread.federation && !federationTarget)
-    || Boolean(
-      thread.federation.peerStatus === "connected"
-      && thread.federation.capabilities?.includes(capability),
-    );
+    || peerGrantsCapability(thread, capability);
+  const stopActionFor = (thread: NavigationThreadSummary): (() => Promise<void>) | undefined => {
+    const { onStopThread } = props;
+    // A background task can outlive the parent turn.
+    if (!onStopThread || thread.threadStatus !== "active") return undefined;
+    if ((thread.federation || federationTarget) && !peerGrantsCapability(thread, "turn_control")) return undefined;
+    const backend = threadBackends(thread).find((candidate) => candidate.kind === thread.source);
+    return backend?.available && backend.capabilities.interruptTurn ? () => onStopThread(thread) : undefined;
+  };
   const threadCanRename = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onRenameThread)
     && threadSupportsRename(thread, threadBackends(thread), Boolean(federationTarget));
+  const snoozeClockNow = props.snoozeClockNow;
   const threadCanMarkRead = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onMarkThreadsSeen)
-    && thread.inbox.inInbox
+    && (thread.inbox.inInbox || isThreadWoken(thread, snoozeClockNow ?? Date.now()))
+    && threadCanRouteRemoteCapability(thread, "thread_navigation");
+  // Settle and Snooze are the owner's. A peer that predates them gets neither
+  // item on its threads, here or in its own window.
+  const threadCanSettle = (thread: NavigationThreadSummary): boolean =>
+    Boolean(props.onSetThreadSettled)
+    && threadSettleOffered(thread, federationTarget ? props.federationOwnerSettle === true : undefined);
+  const setThreadSettled = (thread: NavigationThreadSummary, settled: boolean): void => {
+    setContextMenu(undefined);
+    void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, settled));
+  };
+  const threadHasWorkspace = (thread: NavigationThreadSummary): boolean => {
+    const directory = getThreadPrimaryDirectory(thread);
+    return directory?.kind === "worktree" || (directory?.kind === "local" && Boolean(directory.path));
+  };
+  const threadCanCreateSubthread = (thread: NavigationThreadSummary): boolean =>
+    Boolean(props.onCreateSubthread)
+    && threadHasWorkspace(thread)
+    && threadCanRouteRemoteCapability(thread, "launchpad_metadata")
+    && threadCanRouteRemoteCapability(thread, "environment_actions");
+  const threadCanFork = (thread: NavigationThreadSummary): boolean =>
+    Boolean(props.onForkThread)
+    && thread.source === "codex"
+    && threadHasWorkspace(thread)
+    && threadCanRouteRemoteCapability(thread, "turn_control")
+    && canForkThread(thread);
+  const threadCanUnlink = (thread: NavigationThreadSummary): boolean =>
+    Boolean(thread.parentThreadId && (props.onUnlinkThreads || props.onSetThreadParent))
     && threadCanRouteRemoteCapability(thread, "thread_navigation");
 
   /**
@@ -2967,11 +3656,17 @@ function SidebarContent(props: SidebarProps) {
         if (handled) startRename(thread, origin);
         break;
       case "threads.archive": {
-        const archivable = threads.filter((candidate) =>
-          canArchiveThread(candidate)
-          && threadCanRouteRemoteCapability(candidate, "turn_control"));
-        handled = archivable.length > 0;
+        const routable = threads.filter((candidate) =>
+          canArchiveThread(candidate) && threadCanRouteRemoteCapability(candidate, "turn_control"));
+        // A busy thread stays, as the menu's Archive refuses it. When every
+        // one is busy, the archive's refusal says why.
+        const archivable = routable.filter((candidate) => threadSettleRefusal(candidate) === undefined);
+        handled = routable.length > 0;
         if (!handled) break;
+        if (!archivable.length) {
+          void archiveThreads(routable);
+          break;
+        }
         if (targets?.source === "rows") {
           // Focus moves to the row that takes this one's place, so a run of
           // archives needs no mouse.
@@ -3018,7 +3713,10 @@ function SidebarContent(props: SidebarProps) {
       case "threads.toggle_unread":
         if (single && thread.inbox.inInbox) {
           handled = threadCanMarkRead(thread);
-          if (handled) void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.([thread]));
+          if (handled) {
+            announceExplicitMarkRead([threadSummaryIdentityKey(thread)]);
+            void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.([thread]));
+          }
         } else if (single) {
           handled = Boolean(props.onMarkThreadUnread)
             && thread.updatedAt !== undefined
@@ -3041,6 +3739,39 @@ function SidebarContent(props: SidebarProps) {
         break;
       case "threads.copy_link":
         void copyText(uniqueContextMenuValues(threads.map(copyableThreadUrl)).join("\n"));
+        break;
+      case "threads.send_to_machine":
+        handled = sendThreadsToMachine(threads, props.onSendThreadToMachine);
+        break;
+      case "threads.settle":
+        handled = single
+          && threadCanSettle(thread)
+          && (thread.settledAt === undefined || Boolean(thread.pinnedRank))
+          && threadSettleRefusal(thread, loadedDescendants(thread, navigationThreadByKey)) === undefined;
+        if (handled) setThreadSettled(thread, true);
+        break;
+      case "threads.subthread_same_worktree":
+      case "threads.subthread_new_worktree":
+      case "threads.fork_same_worktree":
+      case "threads.fork_new_worktree": {
+        const fork = action === "threads.fork_same_worktree" || action === "threads.fork_new_worktree";
+        const create = fork ? forkThreadFromContextMenu : createSubthreadFromContextMenu;
+        handled = single && (fork ? threadCanFork(thread) : threadCanCreateSubthread(thread));
+        if (!handled) break;
+        if (action === "threads.fork_new_worktree" || action === "threads.subthread_new_worktree") {
+          const check = props.readThreadWorktreeAvailability;
+          handled = Boolean(check);
+          void check?.(thread).then(({ available }) => {
+            if (available) create(thread, "new-worktree");
+          }, () => {});
+        } else {
+          create(thread, getThreadPrimaryDirectory(thread)?.kind === "worktree" ? "same-worktree" : "local");
+        }
+        break;
+      }
+      case "threads.unlink_from_parent":
+        handled = single && threadCanUnlink(thread);
+        if (handled) unlinkSubthreadFromContextMenu(thread);
         break;
     }
     if (handled) event.preventDefault();
@@ -3128,16 +3859,14 @@ function SidebarContent(props: SidebarProps) {
       !contextMenuIsBulk &&
       threadCanMarkRead(contextMenu.thread),
   );
-  // A transfer needs an idle Codex thread this window owns: a peer's row
-  // belongs to its owner, and a native sub-agent belongs to its parent.
+  // A transfer needs a thread this window owns, on any backend: a peer's row
+  // belongs to its owner, and a native sub-agent belongs to its parent. A
+  // thread that already moved points at its continuation instead.
   const contextMenuCanSendToMachine = Boolean(
     contextMenu &&
       !contextMenuIsBulk &&
       props.onSendThreadToMachine &&
-      contextMenu.thread.source === "codex" &&
-      !contextMenu.thread.federation &&
-      !contextMenu.thread.codexNativeSubAgent &&
-      !contextMenu.thread.archivedAt,
+      canSendThreadToMachine(contextMenu.thread),
   );
   const contextMenuCanContinueAfter = Boolean(
     contextMenu &&
@@ -3147,18 +3876,18 @@ function SidebarContent(props: SidebarProps) {
   const contextMenuDependencyCount = contextMenu && contextMenuCanContinueAfter
     ? readThreadDependencyIndicator(dependencyIndicators, contextMenu.thread)?.count ?? 0
     : 0;
-  // A collapsed parent's sub-threads are not loaded; its row still reports
-  // how many it has, so the menu offers the same two archives either way.
-  // Count from the current row: the menu's copy is frozen at open.
-  const contextMenuArchiveThread = contextMenu && !contextMenuIsBulk
+  // The menu holds the row from when it opened. Stop and Archive need its current state.
+  const contextMenuSingleThread = contextMenu && !contextMenuIsBulk
     ? navigationThreadByKey.get(threadSummaryIdentityKey(contextMenu.thread))
       ?? contextMenu.thread
     : undefined;
+  const contextMenuStop = contextMenuSingleThread && stopActionFor(contextMenuSingleThread);
+  // A collapsed parent's row still reports the count of unloaded sub-threads.
   const contextMenuArchiveGroup = useMemo(
-    () => contextMenuArchiveThread
-      ? countArchiveGroup(contextMenuArchiveThread, navigationThreads, navigationThreadByKey)
+    () => contextMenuSingleThread
+      ? countArchiveGroup(contextMenuSingleThread, navigationThreads, navigationThreadByKey)
       : undefined,
-    [contextMenuArchiveThread, navigationThreadByKey, navigationThreads],
+    [contextMenuSingleThread, navigationThreadByKey, navigationThreads],
   );
   const contextMenuChildThreadCount = contextMenuArchiveGroup?.childCount ?? 0;
   const contextMenuHasChildThreads = contextMenuChildThreadCount > 0;
@@ -3183,7 +3912,6 @@ function SidebarContent(props: SidebarProps) {
     : undefined;
   const contextMenuWorktreeCopyPath =
     contextMenuWorktreePath?.worktreePath ?? contextMenuWorktreePath?.path;
-  const contextMenuHasLocalWorkspace = Boolean(contextMenuLocalPath);
   const contextMenuHasWorktreeWorkspace = Boolean(contextMenuWorktreePath);
   // A local directory is not necessarily a Git checkout. Never borrow a
   // local directory's Git status for a thread owned by another instance.
@@ -3208,6 +3936,9 @@ function SidebarContent(props: SidebarProps) {
   // checks toggle with the menu still open, so pin state reads the live row.
   const contextMenuPinThread = contextMenu
     ? navigationThreadByKey.get(contextMenuThreadKey!) ?? contextMenu.thread
+    : undefined;
+  const contextMenuArchiveRefusals = contextMenuCanArchive
+    ? archiveRefusals(contextMenuPinThread!, contextMenuHasChildThreads, navigationThreadByKey)
     : undefined;
   // Return on a checkable item closes the menu instead of toggling it again.
   const closeContextMenuOnEnter = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
@@ -3246,23 +3977,25 @@ function SidebarContent(props: SidebarProps) {
       cancelled = true;
     };
   }, [contextMenuThread, contextMenuThreadKey, readThreadWorktreeAvailability]);
-  const checkingWorktreeAvailability = Boolean(readThreadWorktreeAvailability
-    && worktreeAvailability?.key !== contextMenuThreadKey);
-  const canCreateContextMenuWorktree = readThreadWorktreeAvailability
-    ? worktreeAvailability?.key === contextMenuThreadKey && worktreeAvailability?.available === true
-    : contextMenuCanCreateWorktree;
-  const contextMenuHasWorkspace =
-    contextMenuHasLocalWorkspace || contextMenuHasWorktreeWorkspace;
+  const {
+    checking: checkingWorktreeAvailability,
+    canCreateWorktree: canCreateContextMenuWorktree,
+  } = resolveContextMenuWorktreeState({
+    hasAsyncCheck: Boolean(readThreadWorktreeAvailability),
+    contextMenuThreadKey,
+    resolvedAvailability: worktreeAvailability,
+    localCanCreateWorktree: contextMenuCanCreateWorktree,
+  });
   const contextMenuBranchName = contextMenu?.thread.gitBranch;
   const contextMenuPullRequest = contextMenu?.pullRequest;
   // A project that never merges this PR's base offers no merge here.
-  const contextMenuMergeTarget = contextMenuPullRequest && pullRequestMerge
+  const contextMenuMerge = useThreadPullRequestMerge(contextMenuPullRequest && pullRequestMerge
     && projectMergesPullRequest(
       findThreadProjectDirectory(contextMenu.thread, props.directories)?.forgeAutomation,
       contextMenuPullRequest.baseRefName,
     )
-    ? threadPullRequestMergeTarget(contextMenu.thread)
-    : undefined;
+    ? contextMenu.thread
+    : undefined);
   // Opened from the row, not a chip: one item detaches the thread's PRs.
   // Minimal's single chip draws no ✕, so this is its visible way.
   const contextMenuPrThread = contextMenu && !contextMenuIsBulk && !contextMenuPullRequest
@@ -3290,12 +4023,7 @@ function SidebarContent(props: SidebarProps) {
   // re-parents the new thread to the group root (one level deep, inserted below
   // the source), so there is no orphaned-grandchild risk to gate against.
   const contextMenuCanCreateSubthread = Boolean(
-    contextMenu &&
-      !contextMenuIsBulk &&
-      contextMenuHasWorkspace &&
-      contextMenuCanRouteRemoteCapability("launchpad_metadata") &&
-      contextMenuCanRouteRemoteCapability("environment_actions") &&
-      props.onCreateSubthread,
+    contextMenu && !contextMenuIsBulk && threadCanCreateSubthread(contextMenu.thread),
   );
   // The parent's machine leads, so the first row of the cascade is the one
   // the plain row click would have used.
@@ -3388,6 +4116,7 @@ function SidebarContent(props: SidebarProps) {
     directory: subthreadProject,
     open:
       subthreadWorktreeFlyout
+      && !checkingWorktreeAvailability
       && subthreadFlyoutShownKey !== undefined
       && subthreadFlyoutShownKey === contextMenuThreadKey,
     targets: contextMenuParentInstanceId
@@ -3451,9 +4180,11 @@ function SidebarContent(props: SidebarProps) {
                 // passed this menu's capability gate, so it can host the child.
                 availability: contextMenuParentMachine?.availability ?? "available",
                 parent: true,
-                ...(subthreadWorktreeFlyout && contextMenuParentBranch
-                  ? { baseBranch: contextMenuParentBranch }
-                  : {}),
+                ...(subthreadWorktreeFlyout && checkingWorktreeAvailability
+                  ? { blocked: FEDERATION_PROJECT_STATE_LABEL.checking, pending: true }
+                  : subthreadWorktreeFlyout && contextMenuParentBranch
+                    ? { baseBranch: contextMenuParentBranch }
+                    : {}),
               }]
             : []),
           {
@@ -3462,9 +4193,11 @@ function SidebarContent(props: SidebarProps) {
             parent: !contextMenuParentInstanceId,
             ...(contextMenuParentInstanceId
               ? subthreadWorktreeChoice(SUBTHREAD_THIS_MACHINE, localMachineLabel)
-              : subthreadWorktreeFlyout && contextMenuParentBranch
-                ? { baseBranch: contextMenuParentBranch }
-                : {}),
+              : subthreadWorktreeFlyout && checkingWorktreeAvailability
+                ? { blocked: FEDERATION_PROJECT_STATE_LABEL.checking, pending: true }
+                : subthreadWorktreeFlyout && contextMenuParentBranch
+                  ? { baseBranch: contextMenuParentBranch }
+                  : {}),
           },
           // Connected machines in the order every machine picker uses, so
           // a row sits where it does in "New chat on".
@@ -3480,18 +4213,10 @@ function SidebarContent(props: SidebarProps) {
         ]
       : undefined;
   const contextMenuCanFork = Boolean(
-    contextMenu &&
-      !contextMenuIsBulk &&
-      contextMenu.thread.source === "codex" &&
-      contextMenuHasWorkspace &&
-      contextMenuCanRouteRemoteCapability("turn_control") &&
-      canForkThread(contextMenu.thread) &&
-      props.onForkThread,
+    contextMenu && !contextMenuIsBulk && threadCanFork(contextMenu.thread),
   );
   const contextMenuCanUnlinkSubthread = Boolean(
-    contextMenuIsSubthread
-    && contextMenuCanRouteRemoteCapability("thread_navigation")
-    && (props.onUnlinkThreads || props.onSetThreadParent),
+    contextMenu && !contextMenuIsBulk && threadCanUnlink(contextMenu.thread),
   );
   // Remote rows CAN pin here: the rank is viewer-owned (stored on the
   // remote_thread_pins row), so the owner's list never learns about it.
@@ -3557,6 +4282,7 @@ function SidebarContent(props: SidebarProps) {
       && lensShowsPinOrder(browseMode, pinnedThreadsOnTop)
       && props.onReorderThreadPins,
   );
+  // Settle sits right below the pin items. A settled row offers Unsettle in
   const contextMenuHasCreationActions =
     contextMenuCanCreateSubthread || contextMenuCanFork;
   const contextMenuHasManagementActions =
@@ -3565,15 +4291,10 @@ function SidebarContent(props: SidebarProps) {
     contextMenuCanRename ||
     contextMenuCanLock ||
     contextMenuCanContinueAfter ||
+    Boolean(contextMenuStop) ||
     contextMenuCanMarkRead ||
     contextMenuCanMarkUnread ||
-    contextMenuCanSendToMachine ||
-    contextMenuCanArchive;
-  const contextMenuHasTopActions =
-    contextMenuHasCheckSection ||
-    contextMenuHasCreationActions ||
-    contextMenuHasManagementActions ||
-    contextMenuCanRemoveRemotePin;
+    contextMenuCanSendToMachine;
   const contextMenuHasBindings = Boolean(
     !contextMenuIsBulk &&
       contextMenu &&
@@ -3596,18 +4317,48 @@ function SidebarContent(props: SidebarProps) {
   const bulkUnlinkableThreads = contextMenuThreads.filter(
     (thread) => Boolean(thread.parentThreadId),
   );
+  // Busy state reads the live rows: the selection is a snapshot from when the
+  // menu opened, and a thread can start a turn with the menu still open.
   const bulkArchivableThreads = contextMenuThreads.filter((thread) =>
-    canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control"));
+    canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
+    && liveSettleRefusal(thread, navigationThreadByKey) === undefined);
+  // A selection settles as the single menu does, tray by tray. Memoize so
+  // unrelated Sidebar renders while the menu is open do not re-index all threads.
+  const bulkSettle = useMemo(
+    () =>
+      contextMenuIsBulk && props.onSetThreadSettled
+        ? bulkSettleTargets(
+            contextMenuThreads,
+            navigationThreadByKey,
+            (thread) =>
+              threadSettleOffered(
+                thread,
+                federationTarget ? props.federationOwnerSettle === true : undefined,
+              ),
+          )
+        : undefined,
+    [
+      contextMenuIsBulk,
+      contextMenuThreads,
+      federationTarget,
+      navigationThreadByKey,
+      props.federationOwnerSettle,
+      props.onSetThreadSettled,
+    ],
+  );
   const bulkMarkReadableThreads = contextMenuThreads.filter(threadCanMarkRead);
   const bulkCanMarkRead = bulkMarkReadableThreads.length > 0;
   const bulkHasPinActions =
     bulkCanPin &&
     (bulkPinnedThreads.length > 0 || bulkUnpinnedThreads.length > 0);
+  // Every selected thread must be one Send to Another Machine offers alone.
+  const bulkCanSendToMachine = contextMenuIsBulk && Boolean(props.onSendThreadToMachine)
+    && contextMenuThreads.every(canSendThreadToMachine);
   const bulkHasManagementActions = Boolean(
     (bulkUnlinkableThreads.length > 0
       && (props.onUnlinkThreads || props.onSetThreadParent)) ||
-      bulkArchivableThreads.length > 0 ||
-      bulkCanMarkRead,
+      bulkCanMarkRead ||
+      bulkCanSendToMachine,
   );
   const bulkThreadLinks = uniqueContextMenuValues(
     contextMenuThreads.map(copyableThreadUrl),
@@ -3635,6 +4386,15 @@ function SidebarContent(props: SidebarProps) {
   const directoryMenuIsPlaceholder =
     directoryContextMenu?.directory.localAvailability === "unconfigured";
   const directoryMenuCanMarkRead = Boolean(props.onMarkDirectoriesSeen && !directoryMenuIsPlaceholder);
+  // The project's owner settles its own idle Unpinned roots. A peer window
+  // offers it only when that peer advertises Settle.
+  const directoryMenuCanSettleUnpinned = Boolean(
+    props.onSettleDirectoryUnpinned
+      && !directoryContextMenuIsBulk
+      && !directoryMenuIsPlaceholder
+      && (directoryContextMenu?.directory.kind === "directory" || directoryContextMenu?.directory.kind === "workspace")
+      && (!federationTarget || props.federationOwnerSettle === true),
+  );
   // Thread maintenance runs on this machine only; a placeholder or a peer
   // window has no provider, so the item hides itself there.
   const directoryMenuCleanUpPath = !directoryContextMenuIsBulk && !directoryMenuIsPlaceholder
@@ -3686,7 +4446,6 @@ function SidebarContent(props: SidebarProps) {
       || directoryContextMenu?.directory.kind === "workspace")
     ? directoryContextMenu.directory.path
     : undefined;
-  const directoryMenuHasPathSection = directoryMenuPath !== undefined;
   const directoryMenuForgeRepository =
     !directoryContextMenuIsBulk && !directoryMenuIsPlaceholder && props.onOpenForgePermissions
       ? directoryContextMenu?.directory.repositoryKey
@@ -3712,14 +4471,212 @@ function SidebarContent(props: SidebarProps) {
   const directoryMenuHasForgeSection =
     directoryMenuCanForgeAutomation || directoryMenuForgeRepository !== undefined;
 
+  /**
+   * The thread card's open icons and its "Open in…" overflow, each opening
+   * `folder`, the thread's primary one. Apps and the file manager are this
+   * machine's, so only a local thread with a folder gets them; the
+   * integrated terminal runs wherever the thread does.
+   */
+  function threadCardOpen(
+    thread: NavigationThreadSummary,
+    folder: { label: string; path: string } | undefined,
+  ): { row: ThreadCardOpenTarget[]; more: ThreadCardOpenTarget[]; run: (target: ThreadCardOpenTarget) => void } | undefined {
+    const local = !thread.federation && !federationTarget;
+    const applications = props.localApplications;
+    const openApplication = getDesktopApi()?.openApplication;
+    const localFolder = local && !thread.workspaceMissing ? folder : undefined;
+    const terminal = props.onOpenThreadTerminal && !federationViewer ? threadTerminalRequest(thread) : undefined;
+    const openable = (candidate: { canOpenWorkspace: boolean }) => candidate.canOpenWorkspace;
+    const withApps = localFolder && applications && openApplication ? applications : undefined;
+    const targets = threadCardOpenTargets({
+      editors: withApps?.editors.filter(openable) ?? [],
+      ...(withApps ? { preferredEditorId: resolvePreferredEditor(withApps)?.id } : {}),
+      terminals: withApps?.terminals.filter(openable) ?? [],
+      ...(withApps ? { preferredTerminalId: withApps.preferredTerminalId.value } : {}),
+      integratedTerminal: terminal !== undefined,
+      ...(localFolder && canRevealPath ? { fileManagerLabel: revealInFileManagerLabel(props.platform) } : {}),
+    });
+    if (!targets.row.length) return undefined;
+    const run = (target: ThreadCardOpenTarget): void => {
+      if (target.kind === "integrated-terminal") {
+        if (!terminal) return;
+        // The panel belongs to the thread view, so the thread opens first,
+        // as a plain row click opens it: a single selection, anchored here.
+        selectionAnchorKeyRef.current = threadSummaryIdentityKey(thread);
+        selectionAnchorDirectoryKeyRef.current = undefined;
+        setThreadBatch(undefined);
+        props.onSelectThread(thread);
+        props.onOpenThreadTerminal?.(terminal.threadKey, terminal.cwd, terminal.remote);
+        return;
+      }
+      if (!localFolder) return;
+      if (target.kind === "file-manager") {
+        props.onRevealPath?.(localFolder.path, localFolder.label);
+        return;
+      }
+      void openApplication?.({
+        applicationId: target.application.id,
+        kind: target.application.kind,
+        targetPath: localFolder.path,
+      }).catch((error: unknown) => {
+        console.warn("[sidebar] Could not open the thread's folder", error);
+      });
+    };
+    return { ...targets, run };
+  }
+
+  /**
+   * The thread card's actions: the context menu's handlers and gates for one
+   * thread, plus the composer's open-in-app request for the owning machine.
+   */
+  function threadCardActionsFor(
+    thread: NavigationThreadSummary,
+    row: HTMLElement,
+  ): SidebarThreadCardActions {
+    const live = navigationThreadByKey.get(threadSummaryIdentityKey(thread)) ?? thread;
+    const peer = thread.federation;
+    const peerTarget = peer?.ref.target.scope === "remote"
+      && !thread.checkoutHibernated
+      && peer.peerStatus === "connected"
+      && peer.capabilities?.includes("remote_window")
+      ? peer.ref.target
+      : undefined;
+    const openApplication = getDesktopApi()?.openApplication;
+    const branch = getThreadNamedBranch(thread);
+    const facts = threadCardRowFacts(thread);
+    const prUrl = facts.pr?.pr.url;
+    const folder = facts.folders[0];
+    const open = threadCardOpen(thread, folder);
+    // The card's ⋯ holds both archives for a thread with sub-threads. Its
+    // row's own count answers here, on every hover and update; the loaded
+    // rows, which can run ahead of that count, are walked only on a click.
+    const hasChildThreads = ordinaryChildCountOf(live) > 0;
+    const openMenu = (): void => {
+      // The card closes as its menu opens, so the menu hangs from the row's
+      // own ⋮, which shows while its menu is open, not from where the card
+      // was. A row without one anchors it to the row itself.
+      const rect = (row.querySelector<HTMLElement>(".thread-row__overflow-button") ?? row).getBoundingClientRect();
+      openThreadContextMenu(
+        thread,
+        {
+          x: rect.left,
+          y: rect.bottom + 4,
+          anchorTop: rect.top,
+          anchorLeft: rect.left,
+          anchorRight: rect.right,
+        },
+        open?.more.length ? { targets: open.more, run: open.run } : undefined,
+      );
+      // The card closes with the menu open; focus goes back to the row.
+      contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
+    };
+    const settle = buildThreadCardSettleAction(
+      live,
+      props.snoozeClockNow ?? Date.now(),
+      {
+        windowOwnerTakesSettle: federationTarget ? props.federationOwnerSettle === true : undefined,
+        canSettle: Boolean(props.onSetThreadSettled),
+        canSnooze: Boolean(props.onSetThreadSnooze),
+        descendants: loadedDescendants(live, navigationThreadByKey),
+      },
+      {
+        onSetSettled: (target, settled) => {
+          void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(target, settled));
+        },
+        onSetSnooze: (target, until) => {
+          void revealHoverStableSnapshot(() => props.onSetThreadSnooze?.(target, until));
+        },
+        onOpenCustomSnooze: (target) => {
+          contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
+          setSnoozeCustomTargets([target]);
+        },
+      },
+    );
+    return {
+      ...(peerTarget && openApplication && folder && !thread.workspaceMissing ? {
+        peerTerminal: {
+          instanceId: peerTarget.instanceId,
+          label: `Open terminal on ${facts.machine.label}`,
+          run: (applicationId: string) => {
+            void openApplication({ applicationId, federationTarget: peerTarget, kind: "terminal", targetPath: folder.path })
+              .catch((error: unknown) => {
+                console.warn("[sidebar] Could not open the thread's folder", error);
+              });
+          },
+        },
+      } : {}),
+      ...(open?.row.length ? { open: { targets: open.row, run: open.run } } : {}),
+      ...(branch ? { copyBranch: () => copyFromContextMenu(branch) } : {}),
+      ...(folder ? { copyFolder: () => copyFromContextMenu(folder.path) } : {}),
+      ...(prUrl
+        ? {
+            showPullRequest: () => {
+              // The row's own chip shows the PR's card, and its rollup the
+              // card of several; a density that hides them opens the lead PR.
+              const shown = (element: HTMLElement) => element.getClientRects().length > 0;
+              if (facts.pr?.more) {
+                const rollup = [...row.querySelectorAll<HTMLElement>("[data-pr-rollup]")].find(shown);
+                if (rollup) rollup.click();
+                else defaultOpenPullRequest(prUrl);
+                return;
+              }
+              const chip = [...row.querySelectorAll<HTMLElement>("[data-pr-chip]")]
+                .find((element) => element.dataset.prUrl === prUrl && shown(element));
+              if (chip) chip.focus();
+              else defaultOpenPullRequest(prUrl);
+            },
+          }
+        : {}),
+      ...(!thread.parentThreadId && props.onSetThreadPin
+        ? { pin: { pinned: Boolean(live.pinnedRank), toggle: () => togglePinFromContextMenu(live) } }
+        : {}),
+      stop: stopActionFor(thread),
+      ...(threadCanMarkRead(thread) ? { markRead: () => markReadFromContextMenu([thread]) } : {}),
+      ...(!hasChildThreads && canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
+        && threadSettleRefusal(live) === undefined
+        ? {
+            archive: () => {
+              // A sub-thread loaded before its parent's count caught up:
+              // the menu offers the two archives instead.
+              if (countArchiveGroup(live, navigationThreads, navigationThreadByKey).childCount > 0) openMenu();
+              else archiveFromContextMenu(thread);
+            },
+          }
+        : {}),
+      ...(settle ? { settle } : {}),
+      openMenu,
+    };
+  }
+
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderSidebarLayout() {
     return (
+      <SidebarModelCatalog.Provider value={sidebarModels}>
+      <ListLeavingContext.Provider value={leavingStore}>
       <aside
         ref={sidebarRef}
         className="sidebar"
         aria-label="Threads"
         inert={props.inert ? true : undefined}
+        onKeyDown={(event) => {
+          const origin = event.target;
+          if (event.key !== "Escape" || event.repeat || event.defaultPrevented || event.nativeEvent.isComposing
+            || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            || props.inert || !props.onRequestComposerFocus
+            || !(origin instanceof HTMLButtonElement) || origin !== document.activeElement
+            || !origin.matches(".thread-row__open[aria-current='true']")
+            || !event.currentTarget.contains(origin)) return;
+          // Dismissal handlers on document and window run after React's
+          // handler. Check the native event after it finishes bubbling.
+          const keyboardEvent = event.nativeEvent;
+          window.setTimeout(() => {
+            if (!keyboardEvent.defaultPrevented && sidebarRef.current?.contains(origin)
+              && document.activeElement === origin && origin.getAttribute("aria-current") === "true"
+              && !origin.closest("[inert]")) {
+              props.onRequestComposerFocus?.(origin);
+            }
+          }, 0);
+        }}
       >
         {/* Mounted here because this is where the thread set and the jump
             handlers already live, but it PORTALS onto document.body — the
@@ -3747,6 +4704,7 @@ function SidebarContent(props: SidebarProps) {
               props.onJumpToRemoteThread?.(thread);
             } : undefined}
             onSearchAllThreads={props.onSearchAllThreads}
+            settings={props.jumpPaletteSettings}
             onClose={() => props.onThreadJumpOpenChange?.(false)}
           />
         ) : null}
@@ -3773,6 +4731,7 @@ function SidebarContent(props: SidebarProps) {
             >
               <SearchIcon size={16} aria-hidden />
             </MastheadActionButton>
+            {federationLabel ? null : props.mastheadNotificationsControl}
             {/* Automations and Settings are LOCAL surfaces. In a remote
                 federation window, showing them would open this machine's
                 screens inside a window branded as another instance — hide
@@ -3810,6 +4769,7 @@ function SidebarContent(props: SidebarProps) {
               onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
               onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
               remoteTargets={props.newThreadFederationTargets}
+              remoteProjectActions={props.remoteProjectActions}
             />
           </div>
         </header>
@@ -3851,113 +4811,26 @@ function SidebarContent(props: SidebarProps) {
           </div>
         ) : null}
 
-        {!federationLabel && props.activeProfile ? (
-          <div className="runtime-identity" aria-label="PwrAgent profile">
-            <ProfileIdentityButton
-              buttonRef={profileMenuTriggerRef}
-              hasMenu={Boolean(props.profiles?.length)}
-              label={profileLabel ?? `profile:${props.activeProfile}`}
-              menuOpen={profileMenuVisible}
-              tooltipText={profileTooltip}
-              onRefresh={props.onRefreshRateLimits}
-              onToggle={(event) => {
-                // Stopped, so the other menus' outside-click listeners never
-                // see this click. Close them here instead.
-                event.stopPropagation();
-                setContextMenu(undefined);
-                setDirectoryContextMenu(undefined);
-                setDirectoryTargetMenu(undefined);
-                setProfileMenuOpen((open) => !open);
-              }}
-            />
-            {profileMenuVisible && props.profiles ? (
-              <div
-                ref={profileMenuRef}
-                className="sidebar__menu sidebar__menu--profile"
-                role="menu"
-                // Every profile can be disabled at once: the only one is the
-                // current one, or this window cannot open another. Focus then
-                // lands on the menu, where Escape and Tab still work.
-                tabIndex={-1}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {/*
-                  The operator's Settings → Profiles order, minus the profiles
-                  switched out of the Profiles menu. The current profile stays,
-                  because this row is also where it says it is current.
-                */}
-                {props.profiles
-                  .filter((profile) => profile.showInMenu || profile.active)
-                  .map((profile) => (
-                    <button
-                      key={profile.name}
-                      className="sidebar__menu-item"
-                      disabled={profile.active || !props.onOpenProfile}
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        void props.onOpenProfile?.(profile.name);
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">
-                        {profile.displayName || profile.name}
-                      </span>
-                      <span className="sidebar__menu-item-detail">
-                        {profile.active
-                          ? profile.default
-                            ? "Current profile - startup default"
-                            : "Current profile"
-                          : profile.default
-                            ? "Startup default - open in new app instance"
-                            : "Open in new app instance"}
-                      </span>
-                    </button>
-                  ))}
-                {props.onOpenUsageActivity ? (
-                  <>
-                    <div className="thread-context-menu__separator" role="separator" />
-                    <button
-                      className="sidebar__menu-item"
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        props.onOpenUsageActivity?.();
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">Usage Activity</span>
-                      <span className="sidebar__menu-item-detail">
-                        Account limits and spend across instances
-                      </span>
-                    </button>
-                  </>
-                ) : null}
-                {props.onOpenResources ? (
-                  <>
-                    {props.onOpenUsageActivity ? null : (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    )}
-                    <button
-                      className="sidebar__menu-item"
-                      data-testid="profile-menu-resources"
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        props.onOpenResources?.();
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">Resources</span>
-                      <span className="sidebar__menu-item-detail">
-                        Open the checkout and queue window
-                      </span>
-                    </button>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
+        {!federationLabel && (props.activeProfile || props.onOpenFactory) ? (
+          <SidebarProfileIdentityStrip
+            activeProfile={props.activeProfile}
+            profiles={props.profiles}
+            profileLabel={profileLabel}
+            profileTooltip={profileTooltip}
+            profileMenuVisible={profileMenuVisible}
+            onOpenFactory={props.onOpenFactory}
+            onRefreshRateLimits={props.onRefreshRateLimits}
+            onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+            onOpenProfile={props.onOpenProfile}
+            onToggleMenu={(event) => {
+              event.stopPropagation();
+              setContextMenu(undefined);
+              setDirectoryContextMenu(undefined);
+              setDirectoryTargetMenu(undefined);
+              setProfileMenuOpen((open) => !open);
+            }}
+            onCloseMenu={closeProfileMenu}
+          />
         ) : null}
 
         {/* The masthead error slot is gone. It rendered five unrelated
@@ -3988,10 +4861,31 @@ function SidebarContent(props: SidebarProps) {
                       remoteSignalVisible ? attentionCounts.activeRemote : undefined
                     }
                     reviewThreadCount={attentionCounts.review}
+                    approvalThreadCount={attentionCounts.approval}
+                    inputThreadCount={attentionCounts.input}
+                    questionThreadCount={attentionCounts.question}
+                    failedThreadCount={attentionCounts.failed}
+                    operatorWaitCounts={attentionCounts}
                     disabled={props.threadLensesEmpty}
                     onSelect={() => props.onBrowseModeChange(mode)}
                     scope={attentionScope}
                     onSelectScope={props.onAttentionScopeChange}
+                    reactionFacets={sidebarPageState.attentionReactionFacets}
+                    reactionFilter={props.browseMode === mode ? reactionFilter : undefined}
+                    onReactionFilterChange={onReactionFilterChange
+                      ? (filter) => onReactionFilterChange(mode, filter) : undefined}
+                  />
+                ) : mode === "directories" ? (
+                  <DirectoriesLensTab
+                    key={mode}
+                    active={props.browseMode === mode}
+                    counts={ownerCounts?.threadStates ?? (ownerCounts ? {} : undefined)}
+                    onSelect={() => props.onBrowseModeChange(mode)}
+                    filter={directoryFilter}
+                    onFilterChange={props.onDirectoryFilterChange}
+                    // Updated and Created count every thread outside Settled,
+                    // which is Directories' population too.
+                    reactionFacets={sidebarPageState.lensReactionFacets}
                   />
                 ) : (
                   <LensTab
@@ -4002,15 +4896,20 @@ function SidebarContent(props: SidebarProps) {
                     // the rows can't disagree. Only Drafts counts: Updated and
                     // Created hold every thread, and Directories is a different
                     // unit — numbers there would say nothing you'd act on.
-                    count={mode === "drafts" ? Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length : undefined}
+                    count={mode === "drafts" ? draftCount : undefined}
                     countLabel={
                       mode === "drafts"
-                        ? formatDraftThreadCount(Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length)
+                        ? formatDraftThreadCount(draftCount)
                         : undefined
                     }
-                    tooltipText={browseModeTooltips[mode]}
-                    disabled={props.threadLensesEmpty && mode !== "directories"}
+                    caption={browseModeCaptions[mode]}
+                    disabled={props.threadLensesEmpty}
                     onSelect={() => props.onBrowseModeChange(mode)}
+                    reactions={onReactionFilterChange && lensFiltersByReaction(mode) ? {
+                      facets: reactionFacetsByLens[mode],
+                      filter: props.browseMode === mode ? reactionFilter : undefined,
+                      onChange: (filter) => onReactionFilterChange(mode, filter),
+                    } : undefined}
                   />
                 ),
               )}
@@ -4046,7 +4945,10 @@ function SidebarContent(props: SidebarProps) {
               onOpenContextMenu={openProjectIndexContextMenu}
               onDropProject={projectIndexReorders ? dropProjectFromIndex : undefined}
               onMoveProject={projectIndexReorders ? moveProjectFromIndex : undefined}
-              projectCard={projectIndexCard}
+              projectCard={indexLaunch.projectCard}
+              onNewThread={indexLaunch.onNewThread}
+              onOpenMachineMenu={indexLaunch.onOpenMachineMenu}
+              machineMenuKey={indexLaunch.machineMenuKey}
             />
           ) : null}
           <div
@@ -4054,6 +4956,8 @@ function SidebarContent(props: SidebarProps) {
             id={scrollRegionId}
             className="sidebar__scroll-region"
             onClickCapture={hoverStableSnapshot.onClickCapture}
+            onFocusCapture={hoverStableSnapshot.onFocusCapture}
+            onBlurCapture={hoverStableSnapshot.onBlurCapture}
             onPointerCancel={hoverStableSnapshot.onPointerCancel}
             onPointerLeave={hoverStableSnapshot.onPointerLeave}
             onPointerOut={hoverStableSnapshot.onPointerOut}
@@ -4066,6 +4970,22 @@ function SidebarContent(props: SidebarProps) {
                 onShowAll={() => props.onAttentionScopeChange?.(undefined)}
               />
             ) : null}
+            {reactionFilter && onReactionFilterChange && reactionLens ? (
+              <EmojiFilterActiveStrip
+                facets={reactionFacetsByLens[reactionLens]}
+                filter={reactionFilter}
+                onChange={(filter) => onReactionFilterChange(reactionLens, filter)}
+              />
+            ) : null}
+            {directoryFilter && props.onDirectoryFilterChange ? (
+              <DirectoryFilterStrip
+                filter={directoryFilter}
+                matches={directoryFilterView.matches}
+                stateCounts={ownerCounts?.threadStates}
+                facets={sidebarPageState.lensReactionFacets}
+                onChange={props.onDirectoryFilterChange}
+              />
+            ) : null}
             {props.browseMode === "drafts" && renderedThreads.length > 0 && Boolean(props.unassignedThreadDraftCount) ? (
               <p className="sidebar-empty">Older drafts are also available. Use Recover Draft in a composer to choose one.</p>
             ) : null}
@@ -4074,16 +4994,21 @@ function SidebarContent(props: SidebarProps) {
                 {listStatus}
                 {lensPager}
               </>
+            ) : directoryFilter && directoryFilterView.matches?.keys.size === 0
+              && !heldDirectoryFilter?.membership.size ? (
+              <DirectoryFilterEmpty filter={directoryFilter} onChange={props.onDirectoryFilterChange} />
             ) : props.browseMode === "directories" ? (
               <DirectoriesList
-                startingThreads={startingThreads}
+                threadFilter={heldDirectoryThreadFilter}
+                // A start the filter would hide waits until it is cleared.
+                startingThreads={directoryFilter ? NO_STARTING_THREADS : startingThreads}
                 onSelectStartingThread={props.onSelectPendingLaunchpad}
                 emptyLabel={props.threadLensesEmpty ? "No threads yet." : undefined}
                 footer={directoriesFooter}
                 onOpenSubthreadDraftContextMenu={openSubthreadDraftMenu}
                 projectReveal={projectReveal}
                 onProjectRevealComplete={handleProjectRevealComplete}
-                pagedNavigation={props.pagedNavigation}
+                pagedNavigation={revealedPagedNavigation}
                 presentationOrder={hoverStableSnapshot.value.order}
                 selectedThreadDirectoryKeys={props.selectedThreadDirectoryKeys}
                 directoryDisclosure={props.directoryDisclosure}
@@ -4112,19 +5037,18 @@ function SidebarContent(props: SidebarProps) {
                     ? openDirectoryTargetMenu
                     : undefined
                 }
-                openFederationTargetMenuDirectoryKey={
-                  directoryTargetMenu?.directoryKey
-                }
+                openFederationTargetMenuDirectoryKey={indexLaunch.headerMenuKey}
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
                 onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                onPrefetchTranscript={forwardedPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   forwardedRevealSelectedThreadComplete
                 }
                 onDetachPullRequests={detachPullRequests}
-                onReorderThreadPins={
-                  hoverReleasedListHandlers.reorderThreadPins
-                }
+                // Pins reorder against the whole project, which a filter hides.
+                onReorderThreadPins={directoryFilter ? undefined
+                  : hoverReleasedListHandlers.reorderThreadPins}
                 onUpdateSubthreadOrder={
                   hoverReleasedListHandlers.updateSubthreadOrder
                 }
@@ -4139,6 +5063,23 @@ function SidebarContent(props: SidebarProps) {
                 onSetDirectoryThreadsCollapsed={
                   hoverReleasedListHandlers.setDirectoryThreadsCollapsed
                 }
+                onSetDirectorySettledCollapsed={
+                  hoverReleasedListHandlers.setDirectorySettledCollapsed
+                }
+                onOpenArchiveSettledMenu={
+                  // The app's Archive Settled session runs the choice; a host
+                  // without one offers no menu.
+                  openArchiveSettled
+                  && (props.onArchiveThreads || props.onArchiveThread)
+                  && (!federationTarget || props.federationOwnerSettle === true)
+                    ? archiveSettled.openMenu
+                    : undefined
+                }
+                openArchiveSettledMenuDirectoryKey={archiveSettled.menu?.directory.key}
+                onSetDirectorySnoozedCollapsed={
+                  hoverReleasedListHandlers.setDirectorySnoozedCollapsed
+                }
+                snoozeClockNow={snoozeClockNow}
                 onOpenDirectoryContextMenu={
                   props.onSetDirectoryPin || props.onMarkDirectoriesSeen || props.onMarkThreadsSeen || props.onArchiveDirectories
                     ? openDirectoryContextMenu
@@ -4175,7 +5116,7 @@ function SidebarContent(props: SidebarProps) {
                   startingThreads={startingThreads}
                   onSelectStartingThread={props.onSelectPendingLaunchpad}
                   onOpenSubthreadDraftContextMenu={openSubthreadDraftMenu}
-                  pagedNavigation={props.pagedNavigation}
+                  pagedNavigation={revealedPagedNavigation}
                   resourceIds={listResourceIds}
                   presentationOrder={hoverStableSnapshot.value.order}
                   loadedThreads={presentedThreads}
@@ -4185,6 +5126,7 @@ function SidebarContent(props: SidebarProps) {
                   queuedMessageThreadKeys={props.queuedMessageThreadKeys}
                   draftThreadKeys={props.draftThreadKeys}
                   composerSourceThreadKey={props.composerSourceThreadKey}
+                  snoozeClockNow={snoozeClockNow}
                   actionsMenuThreadKey={actionsMenuThreadKey}
                   renamingRow={renamingRow}
                   onRequestRenameThread={requestRenameFromRow}
@@ -4199,6 +5141,7 @@ function SidebarContent(props: SidebarProps) {
                   onOpenPullRequestContextMenu={openPullRequestContextMenu}
                   onPrefetchPullRequests={forwardedPrefetchPullRequests}
                   onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                  onPrefetchTranscript={forwardedPrefetchTranscript}
                   onRevealSelectedThreadComplete={
                     forwardedRevealSelectedThreadComplete
                   }
@@ -4232,8 +5175,85 @@ function SidebarContent(props: SidebarProps) {
             )}
           </div>
         </section>
+        {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
+          // Always compute menu presets against live wall-clock time when the
+          // menu renders rather than `snoozeClockNow`, which only ticks on
+          // snooze wake transitions.
+          const menuSnoozeNow = Date.now();
+          const contextMenuThreadSettled = Boolean(
+            contextMenuPinThread && contextMenuPinThread.settledAt !== undefined && !contextMenuPinThread.pinnedRank,
+          );
+          const contextMenuCanSettle = Boolean(
+            contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread),
+          );
+          const contextMenuSettleRefusal = contextMenuCanSettle && !contextMenuThreadSettled
+            ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
+            : undefined;
+          const threadCanSnooze = (thread: NavigationThreadSummary): boolean =>
+            Boolean(props.onSetThreadSnooze)
+            && threadSnoozeOffered(thread, federationTarget ? props.federationOwnerSettle === true : undefined);
+          const contextMenuCanSnooze = Boolean(
+            contextMenuPinThread && !contextMenuIsBulk && threadCanSnooze(contextMenuPinThread),
+          );
+          const snoozeThreads = (threads: NavigationThreadSummary[], until: number | null): void => {
+            setContextMenu(undefined);
+            let sent = 0;
+            const undo: ThreadPlacementUndoEntry[] = [];
+            void revealHoverStableSnapshot(async () => {
+              for (const thread of threads) {
+                const keepError = sent++ > 0;
+                await props.onSetThreadSnooze?.(thread, until,
+                  props.onThreadPlacementUndo ? { keepError, undo } : keepError ? { keepError } : undefined);
+              }
+              props.onThreadPlacementUndo?.(until === null ? "wake" : "snooze", undo);
+            });
+          };
+          const openCustomSnoozeDialog = (threads: NavigationThreadSummary[]): void => {
+            setContextMenu(undefined);
+            setSnoozeCustomTargets(threads);
+          };
+          const bulkSnoozableThreads = contextMenuIsBulk
+            ? contextMenuThreads.filter(threadCanSnooze)
+            : [];
+          const bulkSnoozedThreads = bulkSnoozableThreads.filter((thread) =>
+            isThreadSnoozed(thread, menuSnoozeNow),
+          );
+          const contextMenuThreadIsSnoozed = Boolean(
+            contextMenuPinThread && isThreadSnoozed(contextMenuPinThread, menuSnoozeNow),
+          );
+          const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
+            setContextMenu(undefined);
+            // Only the first request clears the last settle notice, so an
+            // earlier thread's refusal stays shown while the rest settle.
+            let sent = 0;
+            const undo: ThreadPlacementUndoEntry[] = [];
+            const settleOne = async (thread: NavigationThreadSummary): Promise<void> => {
+              const keepError = sent++ > 0;
+              const response = await props.onSetThreadSettled?.(thread, settled,
+                props.onThreadPlacementUndo ? { keepError, undo } : keepError ? { keepError } : undefined);
+              // Refused, the tray stays out, so the selected threads it held
+              // back settle on their own.
+              if (settled && (!response || response.refusal)) {
+                for (const held of bulkSettle?.held.get(threadSummaryIdentityKey(thread)) ?? []) await settleOne(held);
+              }
+            };
+            void revealHoverStableSnapshot(async () => {
+              for (const thread of threads) await settleOne(thread);
+              props.onThreadPlacementUndo?.(settled ? "settle" : "unsettle", undo);
+            });
+          };
+          const prepareAction = contextMenu && !federationTarget && submitPreparation
+            ? sidebarPrepareMenuSection(
+              contextMenuIsBulk ? contextMenuThreads : [contextMenu.thread],
+              contextMenu.pullRequest?.url,
+              (items) => {
+                setContextMenu(undefined);
+                setPrepareItems(items);
+              },
+            )
+            : null;
           return (
             contextMenu ? (
               <div
@@ -4255,10 +5275,10 @@ function SidebarContent(props: SidebarProps) {
                 onClick={(event) => event.stopPropagation()}
               >
                 {contextMenuIsBulk ? (
-                  <>
-                    {bulkRemovableRemotePins.length > 0 ? (
-                      <>
-                        <div className="thread-context-menu__section">
+                  joinMenuSections([
+                    prepareAction,
+                    bulkRemovableRemotePins.length > 0 ? (
+                        <div key="remote-pins" className="thread-context-menu__section">
                           <button
                             aria-label={`Remove ${formatThreadCount(bulkRemovableRemotePins.length)} from My List. Threads on their owning instances are untouched.`}
                             className="thread-context-menu__button--stacked"
@@ -4272,11 +5292,9 @@ function SidebarContent(props: SidebarProps) {
                             </span>
                           </button>
                         </div>
-                        <div className="thread-context-menu__separator" role="separator" />
-                      </>
-                    ) : null}
-                    {bulkHasPinActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    bulkHasPinActions ? (
+                      <div key="pin" className="thread-context-menu__section">
                         {bulkPinnedThreads.length > 0 ? (
                           <button
                             role="menuitem"
@@ -4296,12 +5314,96 @@ function SidebarContent(props: SidebarProps) {
                           </button>
                         ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions && bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {bulkHasManagementActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    // Snooze, Settle, Unsettle and Archive put threads away,
+                    // as in the single thread's menu.
+                    bulkSnoozableThreads.length > 0 || bulkSettle?.settle.length || bulkSettle?.unsettle.length
+                      || bulkSettle?.working || bulkArchivableThreads.length > 0 ? (
+                      <div key="put-away" className="thread-context-menu__section">
+                        {bulkSnoozedThreads.length > 0 ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => snoozeThreads(bulkSnoozedThreads, null)}
+                          >
+                            Unsnooze {formatThreadCount(bulkSnoozedThreads.length)}
+                          </button>
+                        ) : null}
+                        {bulkSnoozableThreads.length > 0 ? (
+                          <SnoozeMenuCascade
+                            label={`Snooze ${formatThreadCount(bulkSnoozableThreads.length)}`}
+                            now={menuSnoozeNow}
+                            onSelectPreset={(until) => snoozeThreads(bulkSnoozableThreads, until)}
+                            onSelectCustom={() => openCustomSnoozeDialog(bulkSnoozableThreads)}
+                          />
+                        ) : null}
+                        {bulkSettle?.settle.length ? (
+                          <button
+                            aria-label={bulkSettle.working
+                              ? `Settle ${formatThreadCount(bulkSettle.settleCount)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
+                              : undefined}
+                            className={bulkSettle.working ? "thread-context-menu__button--stacked" : undefined}
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.settle, true)}
+                          >
+                            <span>Settle {formatThreadCount(bulkSettle.settleCount)}</span>
+                            {bulkSettle.working ? (
+                              <span className="thread-context-menu__item-detail">
+                                Skips {formatThreadCount(bulkSettle.working).toLowerCase()} working
+                              </span>
+                            ) : null}
+                          </button>
+                        ) : bulkSettle?.working ? (
+                          <button
+                            aria-disabled="true"
+                            className="thread-context-menu__button--stacked"
+                            role="menuitem"
+                            type="button"
+                            onClick={(event) => event.preventDefault()}
+                          >
+                            <span>Settle</span>
+                            <span className="thread-context-menu__item-detail">
+                              {formatThreadCount(bulkSettle.working)} working; settle them once idle
+                            </span>
+                          </button>
+                        ) : null}
+                        {bulkSettle?.unsettle.length ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.unsettle, false)}
+                          >
+                            Unsettle {formatThreadCount(bulkSettle.unsettleCount)}
+                          </button>
+                        ) : null}
+                        {bulkArchivableThreads.length > 0 ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() =>
+                              archiveThreadsFromContextMenu(bulkArchivableThreads)
+                            }
+                          >
+                            Archive {formatThreadCount(bulkArchivableThreads.length)}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null,
+                    bulkHasManagementActions ? (
+                      <div key="manage" className="thread-context-menu__section">
+                        {bulkCanSendToMachine ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => {
+                              setContextMenu(undefined);
+                              sendThreadsToMachine(contextMenuThreads, props.onSendThreadToMachine);
+                            }}
+                          >
+                            Send {formatThreadCount(contextMenuThreads.length)} to Another Machine…
+                          </button>
+                        ) : null}
                         {bulkCanMarkRead ? (
                           <button
                             role="menuitem"
@@ -4324,23 +5426,9 @@ function SidebarContent(props: SidebarProps) {
                             Parent
                           </button>
                         ) : null}
-                        {bulkArchivableThreads.length > 0 ? (
-                          <button
-                            role="menuitem"
-                            type="button"
-                            onClick={() =>
-                              archiveThreadsFromContextMenu(bulkArchivableThreads)
-                            }
-                          >
-                            Archive {formatThreadCount(bulkArchivableThreads.length)}
-                          </button>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions || bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    <div className="thread-context-menu__section">
+                    ) : null,
+                    <div key="copy" className="thread-context-menu__section">
                       <button
                         role="menuitem"
                         type="button"
@@ -4373,12 +5461,21 @@ function SidebarContent(props: SidebarProps) {
                           Copy Branch Names
                         </button>
                       ) : null}
-                    </div>
-                  </>
+                    </div>,
+                  ])
                 ) : (
-                  <>
-                    {contextMenuCanRemoveRemotePin ? (
-                      <div className="thread-context-menu__section">
+                  joinMenuSections([
+                    prepareAction,
+                    contextMenu.openIn?.targets.length ? (
+                      <ThreadOpenInMenuItems
+                        key="open-in"
+                        targets={contextMenu.openIn.targets}
+                        run={contextMenu.openIn.run}
+                        onDone={() => setContextMenu(undefined)}
+                      />
+                    ) : null,
+                    contextMenuCanRemoveRemotePin ? (
+                      <div key="remote-pin" className="thread-context-menu__section">
                         <button
                           aria-label="Remove from My List. The thread on the owning instance is untouched."
                           className="thread-context-menu__button--stacked"
@@ -4396,12 +5493,9 @@ function SidebarContent(props: SidebarProps) {
                           </span>
                         </button>
                       </div>
-                    ) : null}
-                    {contextMenuCanRemoveRemotePin && contextMenuHasCheckSection ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasCheckSection ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasCheckSection ? (
+                      <div key="checks" className="thread-context-menu__section">
                         {contextMenuHasPinAction ? (
                         <button
                           role="menuitemcheckbox"
@@ -4449,26 +5543,117 @@ function SidebarContent(props: SidebarProps) {
                           </button>
                         ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuHasCheckSection &&
-                    (contextMenuHasCreationActions || contextMenuHasManagementActions) ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasCreationActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    // Snooze, Settle and Archive put a thread away, so they
+                    // share a section: Snooze, Settle, Archive.
+                    contextMenuCanSnooze || contextMenuCanSettle || contextMenuCanArchive ? (
+                      <div key="put-away" className="thread-context-menu__section">
+                        {contextMenuCanSnooze && contextMenuThreadIsSnoozed ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => snoozeThreads([contextMenuPinThread!], null)}
+                          >
+                            Unsnooze
+                          </button>
+                        ) : null}
+                        {contextMenuCanSnooze ? (
+                          <SnoozeMenuCascade
+                            label="Snooze"
+                            now={menuSnoozeNow}
+                            onSelectPreset={(until) => snoozeThreads([contextMenuPinThread!], until)}
+                            onSelectCustom={() => openCustomSnoozeDialog([contextMenuPinThread!])}
+                          />
+                        ) : null}
+                        {!contextMenuCanSettle ? null : contextMenuSettleRefusal ? (
+                            <button
+                              aria-disabled="true"
+                              className="thread-context-menu__button--stacked"
+                              role="menuitem"
+                              type="button"
+                              onClick={(event) => event.preventDefault()}
+                            >
+                              <span>Settle</span>
+                              <span className="thread-context-menu__item-detail">
+                                {threadSettleRefusalText(contextMenuSettleRefusal)}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              role="menuitem"
+                              type="button"
+                              aria-keyshortcuts={contextMenuThreadSettled
+                                ? undefined
+                                : ariaKeyShortcutsFor(keybindings, "threads.settle")}
+                              onClick={() => setThreadSettled(contextMenuPinThread!, !contextMenuThreadSettled)}
+                            >
+                              <span>{contextMenuThreadSettled ? "Unsettle" : "Settle"}</span>
+                              {contextMenuThreadSettled ? null : menuShortcut("threads.settle")}
+                            </button>
+                          )}
+                        {contextMenuCanArchive && contextMenuHasChildThreads ? (
+                          <>
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread Only"
+                              detail={contextMenuUngroupLabel}
+                              label="Archive Thread Only"
+                              refusal={contextMenuArchiveRefusals?.thread}
+                              onArchive={() =>
+                                archiveFromContextMenu(contextMenu.thread, {
+                                  includeSubthreads: false,
+                                })
+                              }
+                            />
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread and Sub-Threads"
+                              detail={contextMenuArchiveGroupLabel}
+                              label="Archive Thread + Sub-Threads"
+                              refusal={contextMenuArchiveRefusals?.group}
+                              onArchive={() =>
+                                archiveFromContextMenu(contextMenu.thread, {
+                                  includeSubthreads: true,
+                                })
+                              }
+                            />
+                          </>
+                        ) : contextMenuArchiveRefusals?.thread ? (
+                          <ArchiveMenuItem
+                            ariaLabel="Archive Thread"
+                            label="Archive Thread"
+                            refusal={contextMenuArchiveRefusals.thread}
+                          />
+                        ) : contextMenuCanArchive ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.archive")}
+                            onClick={() => archiveFromContextMenu(contextMenu.thread)}
+                          >
+                            <span>Archive Thread</span>
+                            {menuShortcut("threads.archive")}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null,
+                    contextMenuHasCreationActions ? (
+                      <div key="create" className="thread-context-menu__section">
                         {contextMenuCanCreateSubthread ? (
                           <>
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.subthread_same_worktree")}
                               onClick={() => createSubthreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Sub-thread in Same Worktree"
-                                : "Sub-thread in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Sub-thread in Same Worktree"
+                                  : "Sub-thread in This Directory"}
+                              </span>
+                              {menuShortcut("threads.subthread_same_worktree")}
                             </button>
                             {subthreadMachines ? (
                               <SubthreadMachineCascade
@@ -4501,14 +5686,22 @@ function SidebarContent(props: SidebarProps) {
                                 role="menuitem"
                                 type="button"
                                 disabled={checkingWorktreeAvailability}
+                                aria-keyshortcuts={canCreateContextMenuWorktree
+                                  ? ariaKeyShortcutsFor(keybindings, "threads.subthread_new_worktree")
+                                  : undefined}
                                 onClick={() => createSubthreadFromContextMenu(
                                   contextMenu.thread,
                                   canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                                 )}
                               >
+                                <span>
+                                  {canCreateContextMenuWorktree
+                                    ? "Sub-thread in New Worktree"
+                                    : "Sub-thread in New Workspace"}
+                                </span>
                                 {canCreateContextMenuWorktree
-                                  ? "Sub-thread in New Worktree"
-                                  : "Sub-thread in New Workspace"}
+                                  ? menuShortcut("threads.subthread_new_worktree")
+                                  : null}
                               </button>
                             )}
                           </>
@@ -4518,46 +5711,55 @@ function SidebarContent(props: SidebarProps) {
                             <button
                               role="menuitem"
                               type="button"
+                              aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.fork_same_worktree")}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 contextMenuHasWorktreeWorkspace ? "same-worktree" : "local",
                               )}
                             >
-                              {contextMenuHasWorktreeWorkspace
-                                ? "Fork into Same Worktree"
-                                : "Fork in This Directory"}
+                              <span>
+                                {contextMenuHasWorktreeWorkspace
+                                  ? "Fork into Same Worktree"
+                                  : "Fork in This Directory"}
+                              </span>
+                              {menuShortcut("threads.fork_same_worktree")}
                             </button>
                             <button
                               role="menuitem"
                               type="button"
                               disabled={checkingWorktreeAvailability}
+                              aria-keyshortcuts={canCreateContextMenuWorktree
+                                ? ariaKeyShortcutsFor(keybindings, "threads.fork_new_worktree")
+                                : undefined}
                               onClick={() => forkThreadFromContextMenu(
                                 contextMenu.thread,
                                 canCreateContextMenuWorktree ? "new-worktree" : "new-workspace",
                               )}
                             >
-                              {canCreateContextMenuWorktree
-                                ? "Fork into New Worktree"
-                                : "Fork in New Workspace"}
+                              <span>
+                                {canCreateContextMenuWorktree
+                                  ? "Fork into New Worktree"
+                                  : "Fork in New Workspace"}
+                              </span>
+                              {canCreateContextMenuWorktree ? menuShortcut("threads.fork_new_worktree") : null}
                             </button>
                           </>
                         ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuHasCreationActions && contextMenuHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasManagementActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasManagementActions ? (
+                      <div key="manage" className="thread-context-menu__section">
                         {contextMenuCanUnlinkSubthread ? (
                           <button
                             role="menuitem"
                             type="button"
+                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.unlink_from_parent")}
                             onClick={() =>
                               unlinkSubthreadFromContextMenu(contextMenu.thread)
                             }
                           >
-                            Unlink from Parent
+                            <span>Unlink from Parent</span>
+                            {menuShortcut("threads.unlink_from_parent")}
                           </button>
                         ) : null}
                         {contextMenuShowMoveItems ? (
@@ -4656,6 +5858,18 @@ function SidebarContent(props: SidebarProps) {
                             ) : null}
                           </button>
                         ) : null}
+                        {contextMenuStop ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => {
+                              setContextMenu(undefined);
+                              void contextMenuStop();
+                            }}
+                          >
+                            Stop
+                          </button>
+                        ) : null}
                         {contextMenuCanMarkUnread ? (
                           <button
                             role="menuitem"
@@ -4695,59 +5909,10 @@ function SidebarContent(props: SidebarProps) {
                             Send to Another Machine…
                           </button>
                         ) : null}
-                        {contextMenuCanArchive && contextMenuHasChildThreads ? (
-                          <>
-                            <button
-                              aria-label={`Archive Thread Only. ${contextMenuUngroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
-                                archiveFromContextMenu(contextMenu.thread, {
-                                  includeSubthreads: false,
-                                })
-                              }
-                            >
-                              <span>Archive Thread Only</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuUngroupLabel}
-                              </span>
-                            </button>
-                            <button
-                              aria-label={`Archive Thread and Sub-Threads. ${contextMenuArchiveGroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
-                                archiveFromContextMenu(contextMenu.thread, {
-                                  includeSubthreads: true,
-                                })
-                              }
-                            >
-                              <span>Archive Thread + Sub-Threads</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuArchiveGroupLabel}
-                              </span>
-                            </button>
-                          </>
-                        ) : contextMenuCanArchive ? (
-                          <button
-                            role="menuitem"
-                            type="button"
-                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.archive")}
-                            onClick={() => archiveFromContextMenu(contextMenu.thread)}
-                          >
-                            <span>Archive Thread</span>
-                            {menuShortcut("threads.archive")}
-                          </button>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuHasTopActions && contextMenuHasBindings ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasBindings ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasBindings ? (
+                      <div key="bindings" className="thread-context-menu__section">
                         {(contextMenu.thread.messagingBindings ?? []).map((binding) => {
                           const action = `Unbind from ${formatPlatformLabel(binding.platform)}`;
                           const name = binding.conversationTitle
@@ -4781,11 +5946,8 @@ function SidebarContent(props: SidebarProps) {
                           );
                         })}
                       </div>
-                    ) : null}
-                    {contextMenuHasTopActions || contextMenuHasBindings ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    <div className="thread-context-menu__section">
+                    ) : null,
+                    <div key="copy" className="thread-context-menu__section">
                       {contextMenuPullRequest ? (
                         <>
                           <button
@@ -4802,7 +5964,7 @@ function SidebarContent(props: SidebarProps) {
                           />
                           {/* The PR card's merge, for the keyboard. A
                               thread another PwrAgent owns merges there. */}
-                          {pullRequestMerge && contextMenuMergeTarget
+                          {contextMenuMerge
                             && resolvePullRequestMergeOffer({ pr: contextMenuPullRequest }).kind !== "none" ? (
                             <button
                               role="menuitem"
@@ -4810,7 +5972,10 @@ function SidebarContent(props: SidebarProps) {
                               onClick={() => {
                                 const stack = stackMembershipForPr(contextMenu.thread, contextMenuPullRequest);
                                 setMergingPullRequest({
-                                  thread: contextMenuMergeTarget, pr: contextMenuPullRequest, ...(stack ? { stack } : {}),
+                                  thread: contextMenuMerge.thread,
+                                  threadLink: contextMenuMerge.threadLink,
+                                  pr: contextMenuPullRequest,
+                                  ...(stack ? { stack } : {}),
                                 });
                                 setContextMenu(undefined);
                               }}
@@ -4911,19 +6076,22 @@ function SidebarContent(props: SidebarProps) {
                           Copy Diagnostics Info
                         </button>
                       ) : null}
-                    </div>
-                  </>
+                    </div>,
+                  ])
                 )}
               </div>
             ) : null
           );
         })()}
 
+        {prepareItems && submitPreparation ? (
+          <SidebarPreparationDialog items={prepareItems} submit={submitPreparation}
+            returnFocus={contextMenuOpenerRef} onClose={() => setPrepareItems(undefined)} />
+        ) : null}
+
         {mergingPullRequest && pullRequestMerge ? (
           <MergePullRequestDialog
-            pr={mergingPullRequest.pr}
-            thread={mergingPullRequest.thread}
-            {...(mergingPullRequest.stack ? { stack: mergingPullRequest.stack } : {})}
+            {...mergingPullRequest}
             service={pullRequestMerge}
             returnFocus={contextMenuOpenerRef}
             onClose={() => setMergingPullRequest(undefined)}
@@ -4946,6 +6114,10 @@ function SidebarContent(props: SidebarProps) {
         <ProjectHeaderCardHost
           ref={projectCardRef}
           options={projectCardOptions}
+        />
+        <SidebarThreadCardHost
+          ref={threadCardRef}
+          options={threadCardOptions}
         />
 
         {directoryTargetMenu && listedFederationThreadTargets.length > 0 ? (
@@ -5054,22 +6226,34 @@ function SidebarContent(props: SidebarProps) {
             }}
             onClick={(event) => event.stopPropagation()}
           >
-            {directoryMenuCanMarkRead ? (
-              <div className="thread-context-menu__section">
-                <button
-                  role="menuitem"
-                  type="button"
-                  onClick={markSelectedDirectoryThreadsRead}
-                >
-                  Mark Read
-                </button>
+            {joinMenuSections([
+            directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned ? (
+              <div key="read-settle" className="thread-context-menu__section">
+                {directoryMenuCanMarkRead ? (
+                  <button
+                    role="menuitem"
+                    type="button"
+                    onClick={markSelectedDirectoryThreadsRead}
+                  >
+                    Mark Read
+                  </button>
+                ) : null}
+                {directoryMenuCanSettleUnpinned ? (
+                  <button
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      setDirectoryContextMenu(undefined);
+                      setSettleUnpinnedDirectory(directoryContextMenu.directory);
+                    }}
+                  >
+                    Settle Unpinned…
+                  </button>
+                ) : null}
               </div>
-            ) : null}
-            {directoryMenuCanMarkRead && directoryMenuHasPinActions ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuHasPinActions ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuHasPinActions ? (
+              <div key="pin" className="thread-context-menu__section">
                 {directoryMenuCanPin ? (
                   <button
                     role="menuitem"
@@ -5118,20 +6302,20 @@ function SidebarContent(props: SidebarProps) {
                   </>
                 ) : null}
               </div>
-            ) : null}
-            {directoryMenuHasPathSection
-              && (directoryMenuCanMarkRead || directoryMenuHasPinActions) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuPath !== undefined ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuPath !== undefined ? (
+              <div key="path" className="thread-context-menu__section">
                 {canRevealPath ? (
                   <button
                     role="menuitem"
                     type="button"
                     onClick={() => {
                       setDirectoryContextMenu(undefined);
-                      revealProjectPath(directoryMenuPath, directoryContextMenu.directory.label);
+                      revealProjectPath(
+                        directoryMenuPath,
+                        formatDirectoryDisplayLabel(directoryContextMenu.directory)
+                          ?? directoryContextMenu.directory.label,
+                      );
                     }}
                   >
                     {revealInFileManagerLabel(props.platform)}
@@ -5154,14 +6338,26 @@ function SidebarContent(props: SidebarProps) {
                       setDirectoryContextMenu(undefined);
                     }}>Project Checkouts…</button>
                   ) : null}
+                {props.onMoveProject && !federationViewer && !directoryContextMenuIsBulk
+                  && directoryContextMenu.directory.kind === "directory"
+                  && directoryContextMenu.directory.localAvailability !== "unconfigured" ? (
+                    <button role="menuitem" type="button" onClick={() => {
+                      const directory = directoryContextMenu.directory;
+                      setDirectoryContextMenu(undefined);
+                      props.onMoveProject?.(
+                        { ...directory, path: directoryMenuPath },
+                        directoryContextMenuOpenerRef.current,
+                      );
+                    }}>
+                      {directoryContextMenu.directory.gitStatus?.directoryMissing
+                        ? "Locate Project…"
+                        : "Move Project…"}
+                    </button>
+                  ) : null}
               </div>
-            ) : null}
-            {directoryMenuHasForgeSection
-              && (directoryMenuCanMarkRead || directoryMenuHasPinActions || directoryMenuHasPathSection) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuHasForgeSection ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuHasForgeSection ? (
+              <div key="forge" className="thread-context-menu__section">
                 {directoryMenuCanForgeAutomation ? (
                   <>
                     <button
@@ -5198,13 +6394,9 @@ function SidebarContent(props: SidebarProps) {
                   </button>
                 ) : null}
               </div>
-            ) : null}
-            {(directoryMenuHasForgeSection || directoryMenuHasPathSection)
-              && (directoryMenuCanArchive || directoryMenuCanCleanUp) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuCanCleanUp || directoryMenuCanArchive ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuCanCleanUp || directoryMenuCanArchive ? (
+              <div key="archive" className="thread-context-menu__section">
                 {directoryMenuCanCleanUp ? (
                   <button
                     role="menuitem"
@@ -5238,13 +6430,9 @@ function SidebarContent(props: SidebarProps) {
                   </button>
                 ) : null}
               </div>
-            ) : null}
-            {directoryMenuCanRemove
-              && (directoryMenuCanMarkRead || directoryMenuHasPinActions) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuCanRemove ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuCanRemove ? (
+              <div key="remove" className="thread-context-menu__section">
                 <button
                   role="menuitem"
                   type="button"
@@ -5255,7 +6443,8 @@ function SidebarContent(props: SidebarProps) {
                   Remove Directory
                 </button>
               </div>
-            ) : null}
+            ) : null,
+            ])}
           </div>
         ) : null}
 
@@ -5292,6 +6481,26 @@ function SidebarContent(props: SidebarProps) {
           />
         ) : null}
 
+        {settleUnpinnedDirectory && props.onSettleDirectoryUnpinned ? (
+          <SettleUnpinnedDialog
+            directory={settleUnpinnedDirectory}
+            settle={props.onSettleDirectoryUnpinned}
+            returnFocus={directoryContextMenuOpenerRef}
+            onClose={() => setSettleUnpinnedDirectory(undefined)}
+          />
+        ) : null}
+
+        <SidebarArchiveSettledOverlays controller={archiveSettled} />
+
+        <SidebarSnoozeCustomDialog
+          targets={snoozeCustomTargets}
+          returnFocus={contextMenuOpenerRef}
+          onSetThreadSnooze={props.onSetThreadSnooze}
+          onThreadPlacementUndo={props.onThreadPlacementUndo}
+          revealChange={revealHoverStableSnapshot}
+          onClose={() => setSnoozeCustomTargets(undefined)}
+        />
+
         {forgeAutomationDialog ? (() => {
           const directory = props.directories.find((candidate) =>
             candidate.key === forgeAutomationDialog.directory.key) ?? forgeAutomationDialog.directory;
@@ -5303,9 +6512,13 @@ function SidebarContent(props: SidebarProps) {
                 : undefined}
               repositorySuggestions={projectRemoteRepositories(directory)}
               projectDetail={directory.repositoryKey ?? directory.path}
-              projectLabel={directory.label}
+              projectLabel={formatDirectoryDisplayLabel(directory) ?? directory.label}
               returnFocus={forgeAutomationDialog.returnFocus ?? directoryContextMenuOpenerRef}
               onCancel={() => setForgeAutomationDialog(undefined)}
+              onOpenWorkflows={props.onOpenWorkflows && directory.path && !directory.localAvailability ? () => {
+                setForgeAutomationDialog(undefined);
+                props.onOpenWorkflows?.(directory.path);
+              } : undefined}
               onSubmit={async (automation) => {
                 if (directory.forgeAutomation?.paused && !automation.paused) {
                   // Saved, or handed to the Resume dialog: either way this one closes.
@@ -5321,7 +6534,10 @@ function SidebarContent(props: SidebarProps) {
 
         {resumeForgeDialog ? (
           <ResumeForgeAutomationDialog
-            projectLabel={resumeForgeDialog.directory.label}
+            projectLabel={
+              formatDirectoryDisplayLabel(resumeForgeDialog.directory)
+                ?? resumeForgeDialog.directory.label
+            }
             returnFocus={directoryContextMenuOpenerRef}
             wakeups={resumeForgeDialog.wakeups}
             onCancel={() => setResumeForgeDialog(undefined)}
@@ -5343,6 +6559,8 @@ function SidebarContent(props: SidebarProps) {
         ) : null}
 
       </aside>
+      </ListLeavingContext.Provider>
+      </SidebarModelCatalog.Provider>
     );
   }
 
@@ -5401,32 +6619,24 @@ function formatPlatformLabel(platform: string): string {
   return platform.charAt(0).toUpperCase() + platform.slice(1);
 }
 
+/** A menu's present sections, with one separator between each pair. */
+function joinMenuSections(sections: readonly ReactNode[]): ReactNode[] {
+  return sections.filter(Boolean).flatMap((section, index) => index === 0 ? [section] : [
+    <div key={`separator-${index}`} className="thread-context-menu__separator" role="separator" />,
+    section,
+  ]);
+}
+
 function placeThreadContextMenu(
   requestedPosition: ThreadContextMenuPosition,
   menuRect: DOMRect
 ): { x: number; y: number } {
-  const viewportMargin = 8;
-  const triggerGap = 4;
-  const menuWidth = menuRect.width || 168;
-  const menuHeight = menuRect.height;
-  const maxX = window.innerWidth - menuWidth - viewportMargin;
-  const maxY = window.innerHeight - menuHeight - viewportMargin;
-
-  const belowTop = requestedPosition.y;
-  const wouldOverflowBottom =
-    menuHeight > 0 && belowTop + menuHeight + viewportMargin > window.innerHeight;
-  const flippedTop =
-    requestedPosition.anchorTop !== undefined
-      ? requestedPosition.anchorTop - menuHeight - triggerGap
-      : requestedPosition.y - menuHeight - triggerGap;
-
-  return {
-    x: Math.max(viewportMargin, Math.min(requestedPosition.x, maxX)),
-    y: Math.max(
-      viewportMargin,
-      Math.min(wouldOverflowBottom ? flippedTop : belowTop, maxY)
-    ),
-  };
+  return placeAnchoredMenu(
+    requestedPosition,
+    menuRect,
+    { width: window.innerWidth, height: window.innerHeight },
+    168,
+  );
 }
 
 function ProfileIdentityButton(props: {
@@ -5435,6 +6645,7 @@ function ProfileIdentityButton(props: {
   label: string;
   menuOpen: boolean;
   onRefresh?: () => void;
+  onRequestAntigravityQuota?: () => void;
   tooltipText?: string;
   onToggle: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }) {
@@ -5466,7 +6677,10 @@ function ProfileIdentityButton(props: {
           props.onToggle(event);
         }}
         onFocus={(event) => showTooltip(event.currentTarget)}
-        onMouseEnter={(event) => showTooltip(event.currentTarget)}
+        onMouseEnter={(event) => {
+          props.onRequestAntigravityQuota?.();
+          showTooltip(event.currentTarget);
+        }}
         onMouseLeave={tooltip.hide}
       >
         <span className="runtime-identity__text">{props.label}</span>
@@ -5513,10 +6727,91 @@ function useLingeringRemoteActiveSignal(count: number): boolean {
   return count > 0 || lingering;
 }
 
+const NO_REACTION_FACETS: readonly NavigationReactionFacet[] = [];
+
+/**
+ * An older owner files a sub-thread under its parent even when the viewer's
+ * emoji filter then drops that parent, and a child filed under a parent that
+ * is not drawn never renders. Draw it as its own row instead, as a current
+ * owner places it. Only rows this window's own filter removed count: a parent
+ * that is simply on a later page keeps its children.
+ */
+function promoteChildrenOfFilteredParents(
+  order: NavigationPresentationOrder,
+  removed: ReadonlySet<string>,
+  resourceIds: readonly string[],
+): NavigationPresentationOrder {
+  if (!removed.size) return order;
+  const result = new Map(order);
+  for (const id of resourceIds) {
+    const entries = order.get(id);
+    if (!entries?.some((entry) => entry.placement.kind === "child"
+      && removed.has(navigationThreadSelectionKey(entry.placement.parent)))) continue;
+    result.set(id, entries.map((entry) => entry.placement.kind === "child"
+      && removed.has(navigationThreadSelectionKey(entry.placement.parent))
+      ? { ...entry, placement: { kind: "root" } } : entry));
+  }
+  return result;
+}
+
+/** A filter-index row the window's list does not hold yet, as the list draws it. */
+function directoryRowAsSummary(row: NavigationDirectoryRow): NavigationDirectorySummary {
+  return row;
+}
+
+/**
+ * The Attention tab's and card's numbers, from the owner's counts. A remote
+ * window's turns are all on its one owner, so none count as elsewhere.
+ */
+function readAttentionCounts(ownerCounts: NavigationCounts | undefined, remoteWindow: boolean) {
+  const activeRemote = remoteWindow ? 0 : ownerCounts?.activeRemote ?? 0;
+  return {
+    activeLocal: (ownerCounts?.active ?? 0) - activeRemote,
+    activeRemote,
+    review: ownerCounts?.review ?? 0,
+    approval: ownerCounts?.approval ?? 0,
+    input: ownerCounts?.input ?? 0,
+    question: ownerCounts?.question ?? 0,
+    failed: ownerCounts?.failed ?? 0,
+    held: ownerCounts?.held ?? 0,
+    delivery: ownerCounts?.delivery ?? 0,
+    blocked: ownerCounts?.blocked ?? 0,
+    waiting: ownerCounts?.waiting ?? 0,
+  };
+}
+
+/**
+ * The hover-stable snapshot's scope. A narrowed Attention is its own list:
+ * rows frozen under the pointer must not carry over from the whole queue, or
+ * the reverse. So is an emoji-filtered lens, and a filtered Directories.
+ */
+function hoverStableScope(
+  browseMode: BrowseMode,
+  attentionScope: NavigationAttentionScope | undefined,
+  reactionFilter: NavigationReactionFilter | undefined,
+  directoryFilter: NavigationThreadFilter | undefined,
+): string {
+  return `${attentionScope ? `attention:${attentionScope}` : browseMode}${
+    reactionFilter ? `\0${JSON.stringify(reactionFilter)}` : ""}${
+    directoryFilter ? `\0${JSON.stringify(directoryFilter)}` : ""}`;
+}
+
 /** The card's number for `scope`: what the narrowed list holds. */
 function attentionScopeCount(
   scope: NavigationAttentionScope,
-  counts: { activeLocal: number; activeRemote: number; review: number },
+  counts: {
+    activeLocal: number;
+    activeRemote: number;
+    review: number;
+    approval: number;
+    input: number;
+    question: number;
+    failed: number;
+    held: number;
+    delivery: number;
+    blocked: number;
+    waiting: number;
+  },
 ): number {
   switch (scope) {
     case "active":
@@ -5527,6 +6822,22 @@ function attentionScopeCount(
       return counts.activeRemote;
     case "review":
       return counts.review;
+    case "approval":
+      return counts.approval;
+    case "input":
+      return counts.input;
+    case "question":
+      return counts.question;
+    case "failed":
+      return counts.failed;
+    case "held":
+      return counts.held;
+    case "delivery":
+      return counts.delivery;
+    case "blocked":
+      return counts.blocked;
+    case "waiting":
+      return counts.waiting;
   }
 }
 
@@ -5589,6 +6900,12 @@ function AttentionLensTab(props: {
    */
   remoteActiveThreadCount?: number;
   reviewThreadCount: number;
+  approvalThreadCount?: number;
+  inputThreadCount?: number;
+  questionThreadCount?: number;
+  failedThreadCount?: number;
+  /** Held, Delivery to review, Waiting on you and Waiting, by the same names as the owner's counts. */
+  operatorWaitCounts?: { held?: number; delivery?: number; blocked?: number; waiting?: number };
   /** No threads exist, so the lens would be empty. See `LensTab`'s `disabled`. */
   disabled?: boolean;
   onSelect: () => void;
@@ -5600,6 +6917,12 @@ function AttentionLensTab(props: {
    * from the tab to a row.
    */
   onSelectScope?: (scope: NavigationAttentionScope | undefined) => void;
+  /** The emoji Attention's members carry, for the card's chips. */
+  reactionFacets?: readonly NavigationReactionFacet[];
+  /** The emoji selection, while Attention is the active lens. */
+  reactionFilter?: NavigationReactionFilter;
+  /** Narrows Attention by emoji from the card. Absent, the card has no chips. */
+  onReactionFilterChange?: (filter: NavigationReactionFilter | undefined) => void;
 }) {
   const keybindings = useKeybindings();
   const shortcut = chordLabelFor(keybindings, LENS_KEYBINDING_ACTIONS.attention);
@@ -5607,12 +6930,19 @@ function AttentionLensTab(props: {
     activeLocal: props.activeThreadCount,
     activeRemote: props.remoteActiveThreadCount,
     review: props.reviewThreadCount,
+    approval: props.approvalThreadCount,
+    input: props.inputThreadCount,
+    question: props.questionThreadCount,
+    failed: props.failedThreadCount,
+    held: props.operatorWaitCounts?.held,
+    delivery: props.operatorWaitCounts?.delivery,
+    blocked: props.operatorWaitCounts?.blocked,
+    waiting: props.operatorWaitCounts?.waiting,
   };
   const pickable = Boolean(props.onSelectScope) && !props.disabled;
   const onSelectScope = props.onSelectScope;
-  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const hideRef = useRef<() => void>(() => undefined);
-  const { card, tooltip } = useAttentionHoverCard({
+  const card = useAttentionCardElement({
     ...counts,
     title: browseModeLabels.attention,
     caption: "Threads in progress or waiting to be reviewed",
@@ -5626,33 +6956,23 @@ function AttentionLensTab(props: {
         onSelectScope?.(scope);
       },
     } : undefined,
-    interactive: pickable ? {
-      onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
-      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
-      // The card opens over the project index and thread rows, which are
-      // card triggers on the same bridge: crossing one on the way down
-      // would close this card at once.
-      bridge: true,
+    // The card stays open through chip clicks: a selection is often several
+    // clicks (two includes, or include then exclude), and each one is pushed
+    // into the open card through its memo.
+    reactions: pickable && props.onReactionFilterChange ? {
+      facets: props.reactionFacets ?? NO_REACTION_FACETS,
+      filter: props.active ? props.reactionFilter : undefined,
+      onChange: props.onReactionFilterChange,
     } : undefined,
   });
+  const { tooltip, handlers } = useLensTabCard(card);
   hideRef.current = tooltip.hide;
-  bridgeCardRef.current.hide = tooltip.hide;
-  const tooltipVisible = tooltip.visible;
-  useEffect(() => {
-    if (!pickable) return;
-    const bridged = bridgeCardRef.current;
-    if (tooltipVisible) sidebarPrCardBridge.shown(bridged);
-    else sidebarPrCardBridge.hidden(bridged);
-  }, [pickable, tooltipVisible]);
-  useEffect(() => {
-    const bridged = bridgeCardRef.current;
-    return () => sidebarPrCardBridge.hidden(bridged);
-  }, []);
   const scope = props.active ? props.scope : undefined;
   const accessibleName = `${browseModeLabels.attention}, ${describeAttentionCounts(
     counts,
     formatReviewThreadCount,
-  )}${scope ? `, showing ${ATTENTION_SCOPE_LABELS[scope].toLowerCase()} only` : ""}`;
+  )}${scope ? `, showing ${ATTENTION_SCOPE_LABELS[scope].toLowerCase()} only` : ""}${
+    props.active && props.reactionFilter ? ", filtered by emoji" : ""}`;
 
   return (
     <>
@@ -5671,25 +6991,11 @@ function AttentionLensTab(props: {
         }`}
         data-attention-scope={scope}
         type="button"
-        onBlur={tooltip.hide}
+        {...handlers}
         onClick={() => {
           if (props.disabled) return;
           tooltip.hide();
           props.onSelect();
-        }}
-        onFocus={(event) => tooltip.show(event.currentTarget, card)}
-        onMouseEnter={(event) => {
-          if (pickable) sidebarPrCardBridge.enterTrigger(bridgeCardRef.current);
-          tooltip.show(event.currentTarget, card);
-        }}
-        onMouseLeave={() => {
-          // The card opens right under the tab, so the pointer can always
-          // reach it across the bridge without crossing another row.
-          if (pickable && tooltip.visible) {
-            sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
-            return;
-          }
-          tooltip.hide();
         }}
       >
         <span
@@ -5711,6 +7017,172 @@ function AttentionLensTab(props: {
   );
 }
 
+/** "Held", "To review": the strip's and the tab's name for a filter's state. */
+function directoryFilterStateLabel(state: NavigationAttentionScope): string {
+  return ATTENTION_SCOPE_LABELS[state];
+}
+
+/**
+ * The line over a filtered Directories list: the state it shows, how many
+ * threads in how many projects, the emoji selection, and Show All. Like the
+ * Attention scope strip it exists only while a filter does, and it is the
+ * keyboard's way back, since the card's controls stay out of the Tab order.
+ */
+function DirectoryFilterStrip(props: {
+  filter: NavigationThreadFilter;
+  /** The owner's matching projects and match total, once its filtered index lands. */
+  matches?: { keys: ReadonlySet<string>; total: number };
+  /** The card's per-state counts, the strip's number until the matches land. */
+  stateCounts?: Partial<Record<NavigationAttentionScope, number>>;
+  facets: readonly NavigationReactionFacet[];
+  onChange: (filter: NavigationThreadFilter | undefined) => void;
+}) {
+  const { filter, onChange } = props;
+  const count = props.matches?.total ?? (filter.state ? props.stateCounts?.[filter.state] : undefined);
+  const projectCount = props.matches?.keys.size;
+  const projects = projectCount === undefined ? undefined
+    : `${projectCount} project${projectCount === 1 ? "" : "s"}`;
+  return (
+    <>
+      {filter.state ? (
+        <div className="attention-scope" data-directory-filter-state={filter.state}>
+          <AttentionIndicator kind={attentionScopeIndicator(filter.state)} count={count ?? 0} />
+          <span className="attention-scope__label">
+            {directoryFilterStateLabel(filter.state)}{projects ? ` · ${projects}` : ""}
+          </span>
+          {count !== undefined ? <span className="attention-scope__count">{count}</span> : null}
+          <button type="button" className="attention-scope__show-all" onClick={() => onChange(undefined)}>
+            Show All
+          </button>
+        </div>
+      ) : null}
+      {filter.reactions ? (
+        <EmojiFilterActiveStrip
+          facets={props.facets}
+          filter={filter.reactions}
+          onChange={(reactions) => onChange(normalizeNavigationThreadFilter({ ...filter, reactions }))}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** No project has a match: what the filter shows, and the way back. */
+function DirectoryFilterEmpty(props: {
+  filter: NavigationThreadFilter;
+  onChange?: (filter: NavigationThreadFilter | undefined) => void;
+}) {
+  return (
+    <p className="sidebar-empty">
+      {props.filter.state
+        ? `No ${directoryFilterStateLabel(props.filter.state).toLowerCase()} threads in any project.`
+        : "No threads in any project match these emoji."}{" "}
+      <button type="button" className="sidebar-empty__action" onClick={() => props.onChange?.(undefined)}>
+        Show All
+      </button>
+    </p>
+  );
+}
+
+/**
+ * The Directories tab. Its card is the Attention card's layout over every
+ * thread outside Settled: each state row filters the projects to their
+ * threads of that kind, and the emoji chips narrow them further, while the
+ * list keeps its projects. A filtered tab wears a dot and says so in its name.
+ */
+function DirectoriesLensTab(props: {
+  active: boolean;
+  /** Per-state counts over every thread outside Settled (`threadStates`). */
+  counts?: Partial<Record<NavigationAttentionScope, number>>;
+  onSelect: () => void;
+  /** The filter, while Directories is the active lens. */
+  filter?: NavigationThreadFilter;
+  /** Absent, the card stays a description. */
+  onFilterChange?: (filter: NavigationThreadFilter | undefined) => void;
+  /** The emoji every thread outside Settled carries. */
+  reactionFacets: readonly NavigationReactionFacet[];
+}) {
+  const keybindings = useKeybindings();
+  const actionId = LENS_KEYBINDING_ACTIONS.directories;
+  const Icon = browseModeIcons.directories;
+  const title = browseModeLabels.directories;
+  const filter = props.active ? props.filter : undefined;
+  // Two picks can land before the next render (the footer clears emoji, then
+  // state), so each change builds on the last one sent, not the last render.
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const onFilterChangeRef = useRef(props.onFilterChange);
+  onFilterChangeRef.current = props.onFilterChange;
+  const apply = (next: NavigationThreadFilter | undefined) => {
+    const normalized = normalizeNavigationThreadFilter(next);
+    filterRef.current = normalized;
+    onFilterChangeRef.current?.(normalized);
+  };
+  const hideRef = useRef<() => void>(() => undefined);
+  const counts = props.counts;
+  const pickable = Boolean(props.onFilterChange);
+  const card = useAttentionCardElement({
+    activeLocal: counts?.active ?? 0,
+    review: counts?.review ?? 0,
+    approval: counts?.approval,
+    input: counts?.input,
+    question: counts?.question,
+    failed: counts?.failed,
+    held: counts?.held,
+    delivery: counts?.delivery,
+    blocked: counts?.blocked,
+    waiting: counts?.waiting,
+    unknownLocal: pickable && !counts,
+    unknownReview: pickable && !counts,
+    title,
+    caption: browseModeCaptions.directories,
+    reviewLabel: ATTENTION_SCOPE_LABELS.review,
+    footer: withChordHint(pickable ? `Show All ${title}` : `Show ${title}`, chordLabelFor(keybindings, actionId)),
+    scopes: pickable ? {
+      selected: filter?.state,
+      onSelect: (state) => {
+        hideRef.current();
+        apply(state === undefined ? undefined : { ...filterRef.current, state });
+      },
+    } : undefined,
+    reactions: pickable ? {
+      facets: props.reactionFacets,
+      filter: filter?.reactions,
+      onChange: (reactions) => apply({ ...filterRef.current, reactions }),
+    } : undefined,
+  });
+  const { tooltip, handlers } = useLensTabCard(card);
+  hideRef.current = tooltip.hide;
+  const label = [
+    title,
+    filter?.state ? `showing ${directoryFilterStateLabel(filter.state).toLowerCase()} only` : undefined,
+    filter?.reactions ? "filtered by emoji" : undefined,
+  ].filter(Boolean).join(", ");
+  return (
+    <>
+      <button
+        role="tab"
+        aria-label={label}
+        aria-describedby={tooltip.visible ? tooltip.tooltipId : undefined}
+        aria-selected={props.active}
+        aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, actionId)}
+        className={`lens-switch__button${props.active ? " is-active" : ""}`}
+        data-directory-filter={filter ? "true" : undefined}
+        type="button"
+        {...handlers}
+        onClick={() => {
+          tooltip.hide();
+          props.onSelect();
+        }}
+      >
+        <Icon size={16} />
+        {filter ? <span aria-hidden="true" className="lens-switch__filter-dot" /> : null}
+      </button>
+      {tooltip.tooltipNode}
+    </>
+  );
+}
+
 /**
  * An icon lens tab, optionally carrying a count.
  *
@@ -5719,39 +7191,97 @@ function AttentionLensTab(props: {
  * answer it exists to give and has to stay legible. These lenses just hold a
  * list: an empty one has nothing to say, and a lens row of zeros is noise you
  * learn to stop reading. Absence is the signal — no number means none.
+ *
+ * Hovering or focusing it opens its lens card under the switch, as the
+ * Attention tab does: the lens's name, what it lists, Drafts' count, the
+ * emoji its threads carry (Drafts, Updated and Created), and a closing line
+ * that opens the lens.
  */
 function LensTab(props: {
-  mode: Exclude<BrowseMode, "attention">;
+  mode: Exclude<BrowseMode, "attention" | "directories">;
   active: boolean;
   /** Undefined on lenses that don't count (Updated/Created are "everything"). */
   count?: number;
   /**
    * The count spelled out ("2 threads with unsent drafts"), for the accessible
-   * name and the tooltip. Given even when `count` is 0 — the badge vanishing
-   * is only readable if you can see the row, so the zero still gets announced.
+   * name. Given even when `count` is 0 — the badge vanishing is only readable
+   * if you can see the row, so the zero still gets announced.
    */
   countLabel?: string;
-  tooltipText: string;
+  /** The card's line under the lens name: what the lens lists. */
+  caption: string;
   /**
    * No threads exist, so the lens would be empty. `aria-disabled` rather than
    * `disabled`: a disabled button takes no focus, so a keyboard user could
-   * never reach the tooltip that says why the tab is off.
+   * never reach the card that says why the tab is off.
    */
   disabled?: boolean;
   onSelect: () => void;
+  /**
+   * The emoji the lens's threads carry, for the card's chips. A chip opens
+   * the lens with the selection; `filter` is the selection while this is the
+   * active lens. Absent, the card has no Emoji section.
+   */
+  reactions?: LensCardReactions;
 }) {
   const keybindings = useKeybindings();
   const actionId = LENS_KEYBINDING_ACTIONS[props.mode];
-  const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const Icon = browseModeIcons[props.mode];
-  const label = props.countLabel
-    ? `${browseModeLabels[props.mode]}, ${props.countLabel}`
-    : browseModeLabels[props.mode];
-  const tooltipText = [
-    withChordHint(props.tooltipText, chordLabelFor(keybindings, actionId)),
+  // Named as the Attention tab names its own: the active lens says it is
+  // filtered, since the selection sits in the line over the list, not here.
+  const label = [
+    browseModeLabels[props.mode],
     props.countLabel,
-    props.disabled ? NO_THREADS_TOOLTIP_LINE : undefined,
-  ].filter(Boolean).join("\n");
+    props.active && isNavigationReactionFilterActive(props.reactions?.filter) ? "filtered by emoji" : undefined,
+  ].filter(Boolean).join(", ");
+  const title = browseModeLabels[props.mode];
+  const footer = props.disabled
+    ? NO_THREADS_TOOLTIP_LINE
+    : withChordHint(`Show ${title}`, chordLabelFor(keybindings, actionId));
+  const { caption, disabled, mode } = props;
+  const count = props.count ?? 0;
+  // Held by ref so the tab's per-render callbacks do not rebuild the card
+  // (and push it into an open portal) on every render.
+  const onSelectRef = useRef(props.onSelect);
+  onSelectRef.current = props.onSelect;
+  const onReactionChangeRef = useRef(props.reactions?.onChange);
+  onReactionChangeRef.current = props.reactions?.onChange;
+  const hideRef = useRef<() => void>(() => undefined);
+  const reactionFacets = useStableReactionFacets(props.reactions?.facets);
+  const reactionFilter = props.reactions?.filter;
+  const hasReactions = props.reactions !== undefined && !disabled;
+  const card = useMemo(() => (
+    <LensCardBody
+      title={title}
+      caption={caption}
+      footer={footer}
+      onFooter={disabled ? undefined : () => {
+        hideRef.current();
+        onSelectRef.current();
+      }}
+      // The card stays open through chip clicks, as Attention's does: a
+      // selection is often several clicks.
+      reactions={hasReactions ? {
+        facets: reactionFacets ?? NO_REACTION_FACETS,
+        filter: reactionFilter,
+        onChange: (filter) => onReactionChangeRef.current?.(filter),
+      } : undefined}
+    >
+      {mode === "drafts" ? (
+        <div className="attention-card__section">
+          <div className="attention-card__row" data-zero={count === 0 ? "true" : undefined}>
+            <span className="lens-card__row-icon" aria-hidden="true"><DraftIcon size={14} /></span>
+            <span className="attention-card__row-text">
+              <span className="attention-card__row-label">Threads with unsent drafts</span>
+            </span>
+            <span className="attention-card__row-value">{count}</span>
+          </div>
+        </div>
+      ) : null}
+    </LensCardBody>
+  ), [caption, count, disabled, footer, hasReactions, mode, reactionFacets, reactionFilter, title]);
+  const { tooltip, handlers } = useLensTabCard(card);
+  hideRef.current = tooltip.hide;
 
   return (
     <>
@@ -5764,20 +7294,20 @@ function LensTab(props: {
         // The tab renders an icon and no visible text, so aria-label is the
         // whole accessible name.
         aria-label={label}
+        // The card's description and closing line exist nowhere else. Gated
+        // on `visible`: naming an absent element is a dangling reference.
+        aria-describedby={tooltip.visible ? tooltip.tooltipId : undefined}
         aria-selected={props.active}
         aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, actionId)}
         aria-disabled={props.disabled || undefined}
         className={`lens-switch__button${props.active ? " is-active" : ""}`}
         type="button"
-        onBlur={tooltip.hide}
+        {...handlers}
         onClick={() => {
           if (props.disabled) return;
           tooltip.hide();
           props.onSelect();
         }}
-        onFocus={(event) => tooltip.show(event.currentTarget, tooltipText)}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, tooltipText)}
-        onMouseLeave={tooltip.hide}
       >
         <Icon size={16} />
         {props.count !== undefined && props.count > 0 ? (
@@ -5886,4 +7416,202 @@ function projectRemoteRepositories(
     }
   }
   return [...repositories.values()].slice(0, 6);
+}
+
+function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string) {
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const closeProfileMenu = useCallback(() => setProfileMenuOpen(false), []);
+  const profileMenuVisible =
+    profileMenuOpen
+    && !federationLabel
+    && Boolean(props.activeProfile)
+    && Boolean(props.profiles?.length);
+  const runtimeGitRefLabel = props.runtimeIdentity
+    ? formatRuntimeGitRef(props.runtimeIdentity)
+    : undefined;
+  const runtimeGitRefValue = props.runtimeIdentity
+    ? runtimeGitRefCopyValue(props.runtimeIdentity)
+    : undefined;
+  const currentActiveProfile = props.activeProfile
+    ? props.profiles?.find((profile) => profile.active)
+      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
+    : undefined;
+  const [startupActiveProfile, setStartupActiveProfile] =
+    useState<DesktopPwrAgentProfileSummary>();
+  useEffect(() => {
+    if (!startupActiveProfile && currentActiveProfile) {
+      setStartupActiveProfile(currentActiveProfile);
+    }
+  }, [currentActiveProfile, startupActiveProfile]);
+  const activeProfile = startupActiveProfile ?? currentActiveProfile;
+  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
+  const profileLabel = props.activeProfile
+    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
+    : undefined;
+  const profileTooltip = props.activeProfile
+    ? formatProfileIdentityTooltip({
+      activeProfile: props.activeProfile,
+      codexBackend,
+      profile: activeProfile,
+    })
+    : undefined;
+  return {
+    setProfileMenuOpen,
+    closeProfileMenu,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  };
+}
+
+function SidebarProfileIdentityStrip(props: {
+  activeProfile?: string;
+  profiles?: SidebarProps["profiles"];
+  profileLabel?: string;
+  profileTooltip?: string;
+  profileMenuVisible: boolean;
+  onOpenFactory?: () => Promise<void>;
+  onRefreshRateLimits?: SidebarProps["onRefreshRateLimits"];
+  onRequestAntigravityQuota?: SidebarProps["onRequestAntigravityQuota"];
+  onOpenProfile?: SidebarProps["onOpenProfile"];
+  onToggleMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onCloseMenu: () => void;
+}) {
+  const { profileMenuVisible, profiles, onCloseMenu } = props;
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number }>();
+
+  useEffect(() => {
+    if (!profileMenuVisible) {
+      return;
+    }
+    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+        return;
+      }
+      onCloseMenu();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
+    window.addEventListener("click", onCloseMenu);
+    window.addEventListener("contextmenu", onCloseMenu, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
+      window.removeEventListener("click", onCloseMenu);
+      window.removeEventListener("contextmenu", onCloseMenu, true);
+    };
+  }, [profileMenuVisible, onCloseMenu]);
+
+  useMenuNavigation({
+    open: profileMenuVisible && menuPosition !== undefined,
+    menuRef,
+    triggerRef,
+    onClose: onCloseMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!profileMenuVisible) {
+      setMenuPosition((current) => (current === undefined ? current : undefined));
+      return;
+    }
+    const place = (): void => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const placed = placeAnchoredMenu(
+        {
+          x: triggerRect.left,
+          y: triggerRect.bottom + 8,
+          anchorTop: triggerRect.top,
+          anchorLeft: triggerRect.left,
+          anchorRight: triggerRect.right,
+        },
+        { width: menu.offsetWidth, height: menu.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        208,
+      );
+      setMenuPosition((current) =>
+        current && current.x === placed.x && current.y === placed.y ? current : placed,
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [profileMenuVisible, profiles]);
+
+  return (
+    <div className="runtime-identity" aria-label="PwrAgent profile">
+      {props.activeProfile ? (
+        <ProfileIdentityButton
+          buttonRef={triggerRef}
+          hasMenu={Boolean(profiles?.length)}
+          label={props.profileLabel ?? `profile:${props.activeProfile}`}
+          menuOpen={profileMenuVisible}
+          tooltipText={props.profileTooltip}
+          onRefresh={props.onRefreshRateLimits}
+          onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+          onToggle={props.onToggleMenu}
+        />
+      ) : null}
+      {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
+      {profileMenuVisible && profiles ? createPortal(
+        <div
+          ref={menuRef}
+          className="sidebar__menu sidebar__menu--profile"
+          role="menu"
+          // Every profile can be disabled at once: the only one is the
+          // current one, or this window cannot open another. Focus then
+          // lands on the menu, where Escape and Tab still work.
+          tabIndex={-1}
+          style={menuPosition
+            ? { left: menuPosition.x, top: menuPosition.y }
+            : { left: 0, top: 0, visibility: "hidden" }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {/*
+            The operator's Settings → Profiles order, minus the profiles
+            switched out of the Profiles menu. The current profile stays,
+            because this row is also where it says it is current.
+          */}
+          {profiles
+            .filter((profile) => profile.showInMenu || profile.active)
+            .map((profile) => (
+              <button
+                key={profile.name}
+                className="sidebar__menu-item"
+                disabled={profile.active || !props.onOpenProfile}
+                role="menuitem"
+                type="button"
+                onClick={() => {
+                  props.onCloseMenu();
+                  void props.onOpenProfile?.(profile.name);
+                }}
+              >
+                <span className="sidebar__menu-item-title">
+                  {profile.displayName || profile.name}
+                </span>
+                <span className="sidebar__menu-item-detail">
+                  {profile.active
+                    ? profile.default
+                      ? "Current profile - startup default"
+                      : "Current profile"
+                    : profile.default
+                      ? "Startup default - open in new app instance"
+                      : "Open in new app instance"}
+                </span>
+              </button>
+            ))}
+        </div>,
+        document.body,
+      ) : null}
+    </div>
+  );
 }

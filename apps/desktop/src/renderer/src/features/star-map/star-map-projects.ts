@@ -108,12 +108,12 @@ export function threadProjectLabel(thread: NavigationThreadSummary): string {
   const primary = thread.linkedDirectories[0];
   if (!primary) return NO_PROJECT_LABEL;
   const descriptor = classifyDirectory(primary);
-  // A label the classifier computed itself ("Workspaces", "Codex Chats",
+  // A label the classifier computed itself ("Scratch", "Codex Chats",
   // a worktree collapsed onto its repo) is canonical — keep it. When it
   // just echoed the directory's own label, prefer the repo folder name:
   // worktree labels are generated per-workspace, and a cloud named
   // "2026-07-31-b3ba9c" is the spreadsheet this lens is escaping.
-  if (descriptor.label !== primary.label) return descriptor.label;
+  if (descriptor.kind === "workspace" || descriptor.label !== primary.label) return descriptor.label;
   const path = descriptor.path ?? primary.path;
   const segments = path.split(/[\\/]/).filter(Boolean);
   return segments[segments.length - 1] ?? descriptor.label;

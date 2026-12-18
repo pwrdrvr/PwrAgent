@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import { app } from "electron";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerNotification,
@@ -12,6 +14,10 @@ import type {
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireSnapshot,
+} from "@pwragent/shared/boundary-tripwire";
 import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { ReplayClient } from "./replay-client";
@@ -150,7 +156,7 @@ type ReplayRuntimeClient = {
   startThread(params: {
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -192,6 +198,7 @@ declare global {
     listings: ReturnType<typeof listingDiagnostics.snapshot>;
     git: ReturnType<typeof gitSubprocessDiagnostics.snapshot>;
   }) | undefined;
+  var __PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__: (() => BoundaryTripwireSnapshot) | undefined;
 }
 
 export function createReplayClientsFromEnv():
@@ -201,28 +208,34 @@ export function createReplayClientsFromEnv():
     }
   | undefined {
   const fixturePath = process.env[REPLAY_FIXTURE_PATH_ENV]?.trim();
-  if (!fixturePath) {
-    return undefined;
-  }
-
-  const fixture = loadReplayFixture(fixturePath);
-  const clients = createReplayClients(fixture);
-
-  // The isolated fixture owns listing history even when CPU profiling is off.
-  if (process.env.PWRAGENT_E2E === "1" && app?.isPackaged === false) {
+  // The activation benchmark uses a live provider with the same content-free
+  // diagnostics as a replay. Both are read only through Electron's test driver.
+  const recordTimings = process.env.PWRAGENT_E2E_MAIN_PROCESS_TIMING === "1"
+    || (fixturePath && process.env.PWRAGENT_E2E === "1");
+  if (recordTimings && app?.isPackaged === false) {
     listingDiagnostics.setEnabled(true, "replay");
     globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__ = () => ({
       listings: listingDiagnostics.snapshot(),
       git: gitSubprocessDiagnostics.snapshot(),
     });
   }
+  if (process.env.PWRAGENT_E2E === "1" && app?.isPackaged === false) {
+    globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__ = () => mainBoundaryTripwire.snapshot();
+  }
+  if (!fixturePath) return undefined;
+
+  const fixture = loadReplayFixture(fixturePath);
+  const clients = createReplayClients(fixture);
 
   // Note: the driver API still accepts `executionMode` on every method
   // for E2E backward-compat with existing replay specs. After the
   // single-instance collapse the param is ignored — there is only one
   // codex replay client serving both modes.
+  // Playwright can enter the driver through the Node inspector during a
+  // synchronous SQLite callback. Dispatch mutations on a fresh event-loop task.
   globalThis.__PWRAGENT_REPLAY_DRIVER__ = {
     advance: async (params) => {
+      await setImmediate();
       const client = getReplayClient(clients, {
         backend: params?.backend,
       });

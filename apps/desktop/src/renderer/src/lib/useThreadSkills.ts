@@ -24,6 +24,7 @@ type SkillState = {
   error?: string;
   loadedAt?: number;
   loading: boolean;
+  pendingSkillsOnly?: boolean;
   response?: AppServerListSkillsResponse;
 };
 
@@ -73,6 +74,7 @@ export function useThreadSkills(params: {
   thread?: NavigationThreadSummary;
   now?: () => number;
 }): {
+  clearError: () => void;
   ensureLoaded: (options?: EnsureSkillsOptions) => Promise<void>;
   error?: string;
   loading: boolean;
@@ -121,7 +123,7 @@ export function useThreadSkills(params: {
         cwds,
         federationTarget: launchpad.federationTarget,
         key: `launchpad:${launchpad.backend}:${targetKey}${launchpad.directoryKey}`
-          + (launchpad.backend === "acp:antigravity" ? `:${JSON.stringify(cwds)}` : ""),
+          + (launchpad.backend === "acp:antigravity" || launchpad.backend === "acp:grok" ? `:${JSON.stringify(cwds)}` : ""),
         threadId: undefined,
       };
     }
@@ -154,8 +156,22 @@ export function useThreadSkills(params: {
     [],
   );
 
+  // Only the selected thread observes catalog updates. Drop the Grok snapshot
+  // on departure, including drafts revisited after a thread grants folder trust.
+  const autoLoadedKeysRef = useRef<Set<string>>(new Set());
+  const grokThreadKey = skillTarget?.backend === "acp:grok" ? skillTarget.key : undefined;
+  useEffect(() => () => {
+    if (!grokThreadKey || !stateByThreadKeyRef.current[grokThreadKey]) return;
+    autoLoadedKeysRef.current.delete(grokThreadKey);
+    requestVersionsRef.current[grokThreadKey] = (requestVersionsRef.current[grokThreadKey] ?? 0) + 1;
+    commitState((current) => {
+      const { [grokThreadKey]: _previousVisit, ...retained } = current;
+      return retained;
+    });
+  }, [commitState, grokThreadKey]);
+
   const loadTarget = useCallback(
-    async (options: { force?: boolean; replacePending?: boolean; commandsOnly?: boolean } = {}): Promise<void> => {
+    async (options: { force?: boolean; replacePending?: boolean; commandsOnly?: boolean; includeCommands?: boolean } = {}): Promise<void> => {
       if (!skillTarget) {
         return;
       }
@@ -176,9 +192,11 @@ export function useThreadSkills(params: {
       const currentState = stateByThreadKeyRef.current[key];
       // An empty slash response can be a timed-out or cooling-down owner
       // probe. Reopening the picker should ask again after the owner recovers.
-      const hasCachedResult = currentState?.response && (!options.commandsOnly
+      const needsCommands = options.commandsOnly || (skillTarget.backend === "acp:grok" && options.includeCommands);
+      const hasCachedResult = currentState?.response && (!needsCommands
         || currentState.response.data.some(({ commands }) => commands?.length));
-      if ((currentState?.loading && !options.replacePending) || (!options.force && hasCachedResult)) {
+      const upgradeLookup = needsCommands && currentState?.pendingSkillsOnly;
+      if ((currentState?.loading && !options.replacePending && !upgradeLookup) || (!options.force && hasCachedResult)) {
         return;
       }
 
@@ -186,6 +204,7 @@ export function useThreadSkills(params: {
         (requestVersionsRef.current[key] ?? 0) + 1;
       requestVersionsRef.current[key] = requestVersion;
       const cwds = skillTarget.cwds;
+      const skillsOnly = skillTarget.backend === "acp:grok" && !skillTarget.threadId && !options.includeCommands;
 
       commitState((current) => ({
         ...current,
@@ -193,12 +212,17 @@ export function useThreadSkills(params: {
           ...(currentState ?? createEmptySkillState()),
           error: undefined,
           loading: true,
+          pendingSkillsOnly: skillsOnly,
         },
       }));
 
       try {
         const response = await desktopApi.listSkills({
           backend: skillTarget.backend,
+          ...(skillTarget.backend === "acp:grok" && options.force ? { refresh: true } : {}),
+          // A draft's slash-command fallback may start a provider session to
+          // discover commands. The dollar picker only needs the list extension.
+          ...(skillsOnly ? { catalog: "skills" } : {}),
           ...(skillTarget.backend === "acp:antigravity"
             ? { catalog: options.commandsOnly ? "commands" : "skills" }
             : {}),
@@ -217,7 +241,7 @@ export function useThreadSkills(params: {
         commitState((current) => ({
           ...current,
           [key]: {
-            error: undefined,
+            error: skillTarget.backend === "acp:grok" ? response.data.find((entry) => entry.errors?.length)?.errors?.[0] : undefined,
             loadedAt: now(),
             loading: false,
             response,
@@ -260,6 +284,12 @@ export function useThreadSkills(params: {
         if (!currentState?.loading && !currentState?.response) {
           return;
         }
+        if (backend === "acp:grok" && typeof event.notification.params.threadId === "string") {
+          if (!thread || !agentEventMatchesThread(event, thread, event.notification.params.threadId)) return;
+          commitState((current) => ({ ...current, [key]: createEmptySkillState() }));
+          void loadTarget({ replacePending: true });
+          return;
+        }
         const staleKeyPrefixes = [`${backend}:`, `launchpad:${backend}:`];
         const retainedEntries: Array<[string, SkillState]> = [];
 
@@ -293,6 +323,17 @@ export function useThreadSkills(params: {
       const { cwd, commands: incoming } = event.notification.params;
       const commands = Array.isArray(incoming) ? incoming : [];
       const commandKey = backend === "acp:antigravity" ? `${key}:commands` : key;
+      // Claude lists its skills beside its commands. Before anything is
+      // loaded, a commands-only entry would pass for the whole list and keep
+      // the picker from asking; the next load reads the catalog this update
+      // came from. Leaving the version alone keeps a load in flight.
+      const advertisedSkills = backend === "acp:grok" && Array.isArray(event.notification.params.skills)
+        ? event.notification.params.skills as AppServerSkillSummary[]
+        : undefined;
+      if ((backend === "claude" || (backend === "acp:grok" && !advertisedSkills))
+        && !stateByThreadKeyRef.current[commandKey]?.response) {
+        return;
+      }
       requestVersionsRef.current[commandKey] =
         (requestVersionsRef.current[commandKey] ?? 0) + 1;
       commitState((current) => ({
@@ -307,7 +348,9 @@ export function useThreadSkills(params: {
               {
                 ...(typeof cwd === "string" ? { cwd } : {}),
                 commands,
-                skills: [],
+                // Grok replaces both catalogs together. A commands-only
+                // notification (e.g. Claude) preserves the known skills.
+                skills: advertisedSkills ?? current[commandKey]?.response?.data.flatMap((entry) => entry.skills) ?? [],
               },
             ],
           },
@@ -325,7 +368,7 @@ export function useThreadSkills(params: {
     const stale = (skillTarget?.backend === "codex" || separateCommands)
       && (age === undefined || age >= SKILL_CATALOG_FRESH_MS || age < 0);
     await Promise.all([
-      loadTarget({ force: options?.force || stale }),
+      loadTarget({ force: options?.force || stale, includeCommands: options?.includeCommands }),
       separateCommands && options?.includeCommands
         ? loadTarget({ force: options.force, commandsOnly: true })
         : undefined,
@@ -362,7 +405,6 @@ export function useThreadSkills(params: {
   // identity changes with the thread summary, which is replaced on every
   // streamed item. Without this ref a thread whose first `listSkills` failed
   // would re-request on every delta of the turn.
-  const autoLoadedKeysRef = useRef<Set<string>>(new Set());
   const needsRemoteProfiles = skillTarget?.federationTarget?.scope === "remote"
     && skillTarget.backend === "codex" && (!thread || Boolean(thread.codexSkillProfile));
   const remoteLaunchpadKey = !thread && needsRemoteProfiles ? skillTarget?.key : undefined;
@@ -443,7 +485,21 @@ export function useThreadSkills(params: {
     );
   }, [antigravityCatalog, originDirectories, skillTarget?.backend, commandState?.response?.data]);
 
+  const clearError = useCallback((): void => {
+    if (!skillTarget) return;
+    const key = skillTarget.key;
+    commitState((current) => {
+      const existing = current[key];
+      if (!existing?.error) return current;
+      return {
+        ...current,
+        [key]: { ...existing, error: undefined },
+      };
+    });
+  }, [commitState, skillTarget]);
+
   return {
+    clearError,
     ensureLoaded,
     error: state?.error,
     loading: state?.loading ?? false,

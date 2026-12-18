@@ -6,6 +6,7 @@ import {
   normalizeFederationShortName,
 } from "@pwragent/shared/contracts/federation-short-names";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 
 /**
  * A machine's federation short name: what the Star Map, the Federation
@@ -21,8 +22,10 @@ export function FederationShortNameField(props: {
   shortLabel?: string;
   source?: "auto" | "override";
   desktopApi?: Pick<DesktopApi, "setFederationShortName">;
+  /** A rename or reset is about to be sent. */
+  onStart?: () => void;
   onChanged: () => void;
-  onError: (message: string) => void;
+  onError: (cause: unknown) => void;
 }) {
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -41,18 +44,30 @@ export function FederationShortNameField(props: {
   const apply = (shortLabel: string | null) => {
     if (!setter) return;
     setSaving(true);
+    props.onStart?.();
     setter({ instanceId: props.instanceId, shortLabel })
       .then(() => {
         setDraft(undefined);
         props.onChanged();
       })
-      .catch((err: unknown) => props.onError(err instanceof Error ? err.message : String(err)))
+      .catch((err: unknown) => props.onError(err))
       .finally(() => setSaving(false));
   };
 
+  // Escape abandons the edit. A layer, so the Settings sheet behind does not
+  // also close; while the save is in flight the key is claimed and ignored.
+  const fieldRef = useRef<HTMLSpanElement>(null);
+  useDismissableLayer({
+    open: draft !== undefined,
+    surfaceRef: fieldRef,
+    onDismiss: () => {
+      if (!saving) setDraft(undefined);
+    },
+  });
+
   if (draft !== undefined) {
     return (
-      <span className="federation-short-name">
+      <span ref={fieldRef} className="federation-short-name">
         <input
           className="settings-input federation-short-name__input"
           aria-label={`Short name for ${props.label}`}
@@ -67,11 +82,6 @@ export function FederationShortNameField(props: {
             if (event.key === "Enter" && normalized) {
               event.preventDefault();
               apply(normalized);
-            } else if (event.key === "Escape" && !saving) {
-              // Claimed, so the Settings layer behind does not close too.
-              event.preventDefault();
-              event.stopPropagation();
-              setDraft(undefined);
             }
           }}
         />

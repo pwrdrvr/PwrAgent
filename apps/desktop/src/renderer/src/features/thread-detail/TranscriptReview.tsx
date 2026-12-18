@@ -9,26 +9,39 @@ import type {
   DesktopApplicationsSnapshot,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
-import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
-import { useCallback, useMemo, type MouseEvent } from "react";
+import { fileUrlForPath, formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
+import { reviewContextPullRequests } from "@pwragent/shared/contracts/thread-reviews";
+import {
+  DEFAULT_REVIEW_ARTIFACT_NAME,
+  githubPullRequestArtifactsUrl,
+  isValidArtifactCommitOid,
+  sanitizePullRequestArtifactUrl,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { ArtifactPageIcon, CheckIcon, PopoutIcon } from "../../icons";
+import { readRendererFederationTarget } from "../../lib/federation-window";
+import { openExternalUrl } from "../../lib/open-external-url";
 import { normalizeReviewDisplayText } from "../../../../shared/review-command";
 import {
   pullRequestReviewPromptUrl,
   reviewFindingPullRequests,
 } from "../../../../shared/pull-request-review";
 import {
+  INVALID_REVIEW_JSON_MESSAGE,
   isReviewResultEntry,
   parsePlainReview,
+  readReviewContent,
   reviewEntryFailure,
-  reviewEntryFindings,
   reviewFindingTag,
 } from "../../../../shared/review-output";
+import { useTranscriptRunReviewAgain } from "./TranscriptReviewActionContext";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { isPendingEntryId } from "../../lib/pending-entry-id";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
+import { matchReviewFindingItems } from "./review-finding-items";
 import { ReviewProvenance } from "./ReviewProvenance";
 import {
   formatFindingProvenance,
@@ -38,6 +51,7 @@ import {
 } from "./review-clipboard";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { TranscriptTime } from "./TranscriptTime";
 import {
   ReviewFindingActions,
   ReviewFindingResolution,
@@ -57,6 +71,7 @@ type TranscriptReviewProps = {
     | "copyText"
     | "openApplication"
     | "openMarkdownFileViewer"
+    | "publishPullRequestReviewArtifact"
     | "readMarkdownFile"
   >;
   entry: AppServerThreadReviewEntry;
@@ -210,7 +225,27 @@ function ReviewVerdictBadge(props: {
 }
 
 export function TranscriptReview(props: TranscriptReviewProps) {
-  const failure = reviewEntryFailure(props.entry);
+  const { review, reviewer, output: suppliedOutput, couldNotRun } = props.entry;
+  const lifecycleFailure = reviewEntryFailure(props.entry);
+  const resultEntry = isReviewResultEntry(props.entry) || couldNotRun !== undefined;
+  const runReviewAgain = useTranscriptRunReviewAgain();
+  const content = useMemo(
+    () => {
+      if (lifecycleFailure) return undefined;
+      // The reviewer reported why it could not review. There is no verdict
+      // to read, and its prose is the reason, not findings.
+      if (couldNotRun) {
+        return { explanation: couldNotRun.explanation, findings: [], output: undefined, invalid: false, partialTitle: undefined };
+      }
+      if (resultEntry || suppliedOutput) return readReviewContent({ review, reviewer, output: suppliedOutput });
+      // Historical display-text entries may carry plain review comments. The
+      // same field also labels starts whose instructions can include example JSON.
+      return { ...parsePlainReview(review), output: undefined, invalid: false, partialTitle: undefined };
+    },
+    [couldNotRun, resultEntry, lifecycleFailure, review, reviewer, suppliedOutput],
+  );
+  const invalid = content?.invalid;
+  const failure = lifecycleFailure ?? (invalid ? "failed" : undefined);
   // Pending text's links are relative to its author. Review operations
   // belong to the parent thread's owner.
   const linkSource = props.threadLinkSource;
@@ -223,8 +258,9 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         ...(reviewTarget?.scope === "remote" ? { federationTarget: reviewTarget } : {}),
       }
     : undefined;
-  const trackable = !failure && !isPendingEntryId(props.entry.id) && isReviewResultEntry(props.entry);
+  const trackable = !failure && (!content?.partialTitle || content.findings.length > 0) && !isPendingEntryId(props.entry.id) && resultEntry;
   const tracking = useTrackedReview(trackable ? reviewThread : undefined, { sourceKey: props.entry.id });
+  const trackedReview = tracking.review;
   // A review still running: the owner says whether it will auto-fix.
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
   const autoFix = useReviewAutoFix(runningTurnId ? reviewThread : undefined);
@@ -262,42 +298,37 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     },
     [editorApplication, props.desktopApi]
   );
-  const output = failure ? undefined : props.entry.output;
-  const plainReview = useMemo(
-    () => (output ? undefined : parsePlainReview(props.entry.review)),
-    [output, props.entry.review],
-  );
-  // One array feeds the rows and both copy buttons, so the tag is dropped once
-  // for all three. Review tracking records the same list, in the same order.
-  const findings = useMemo(
-    () => failure ? [] : reviewEntryFindings({
-      output,
-      review: props.entry.review,
-      reviewer: props.entry.reviewer,
-    }),
-    [failure, output, props.entry.review, props.entry.reviewer],
+  const output = content?.output;
+  const findings = useMemo(() => content?.findings ?? [], [content]);
+  const trackedItems = tracking.review?.items;
+  const findingItems = useMemo(
+    () => trackedItems ? matchReviewFindingItems(findings, trackedItems) : [],
+    [findings, trackedItems],
   );
   const findingCount = output?.findings.length;
   const displayText = props.entry.displayText;
   const summary = failure
     ? failure === "stopped" ? "Review stopped" : failure === "failed" ? "Review failed" : "Review did not complete"
-    : (displayText && pullRequestReviewPromptUrl(displayText)
+    : couldNotRun ? "Review could not run"
+    : content?.partialTitle ?? (displayText && pullRequestReviewPromptUrl(displayText)
       ? normalizeReviewDisplayText(displayText)
       : displayText) ??
     (findingCount === undefined
       ? "Code review"
       : `${findingCount} review ${findingCount === 1 ? "finding" : "findings"}`);
   const body = failure
-    ? "Run the review again and let it finish to get a result."
+    ? invalid ? INVALID_REVIEW_JSON_MESSAGE
+      : "Run the review again and let it finish to get a result."
+    // The status row below shows the reason while the tracked review is open.
+    : couldNotRun ? (tracking.review?.couldNotRun && tracking.review.status === "open" ? "" : couldNotRun.explanation)
     : output?.overall_explanation ??
     (shouldHideReviewBody(summary, props.entry.review)
       ? ""
-      : plainReview?.explanation ?? props.entry.review);
+      : content?.explanation ?? props.entry.review);
   const verdict = formatVerdict(
     output?.overall_correctness,
     output?.overall_confidence_score,
   );
-  const reviewer = props.entry.reviewer;
   const context = props.entry.context;
   const createdAt = props.entry.createdAt;
   const clipboardModel = useMemo<ReviewClipboardModel>(
@@ -334,6 +365,75 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       ]),
     );
   }, [clipboardModel, findings]);
+  const publishableGithubPr = useMemo(() => {
+    if (
+      failure
+      || couldNotRun
+      || !resultEntry
+      || isPendingEntryId(props.entry.id)
+      || reviewTarget?.scope === "remote"
+      || Boolean(readRendererFederationTarget())
+      || !props.desktopApi?.publishPullRequestReviewArtifact
+    ) {
+      return undefined;
+    }
+    const reviewedPrs = reviewContextPullRequests(context);
+    if (reviewedPrs.length !== 1) return undefined;
+    const candidate = reviewedPrs[0]!;
+    const artifactsTabUrl = githubPullRequestArtifactsUrl(candidate);
+    return artifactsTabUrl ? { pr: candidate, artifactsTabUrl } : undefined;
+  }, [context, couldNotRun, failure, props.desktopApi?.publishPullRequestReviewArtifact, props.entry.id, resultEntry, reviewTarget?.scope]);
+  const [publishState, setPublishState] = useState<
+    | { status: "idle" }
+    | { status: "publishing" }
+    | { status: "published"; created: boolean; url: string }
+    | { status: "error"; message: string }
+  >({ status: "idle" });
+  const publishSeqRef = useRef(0);
+  useEffect(() => {
+    publishSeqRef.current += 1;
+    setPublishState({ status: "idle" });
+  }, [props.entry.id, publishableGithubPr?.artifactsTabUrl]);
+  const handlePublishReviewArtifact = useCallback(async () => {
+    if (!publishableGithubPr || !props.desktopApi?.publishPullRequestReviewArtifact) return;
+    const seq = ++publishSeqRef.current;
+    setPublishState({ status: "publishing" });
+    const rawHeadCommit = context?.pullRequestSnapshot?.headCommit ?? context?.headCommit;
+    const commitOid = rawHeadCommit && isValidArtifactCommitOid(rawHeadCommit) && rawHeadCommit !== ""
+      ? rawHeadCommit
+      : undefined;
+    try {
+      const response = await props.desktopApi.publishPullRequestReviewArtifact({
+        pr: {
+          provider: publishableGithubPr.pr.provider,
+          org: publishableGithubPr.pr.org,
+          repo: publishableGithubPr.pr.repo,
+          number: publishableGithubPr.pr.number,
+          url: publishableGithubPr.pr.url,
+        },
+        artifactName: DEFAULT_REVIEW_ARTIFACT_NAME,
+        markdownBody: reviewClipboardText,
+        ...(commitOid ? { commitOid } : {}),
+      });
+      if (seq !== publishSeqRef.current) return;
+      if (response.ok) {
+        const safeUrl = sanitizePullRequestArtifactUrl(
+          response.artifact.url,
+          publishableGithubPr.pr,
+          response.artifact.number,
+        ) ?? publishableGithubPr.artifactsTabUrl;
+        setPublishState({ status: "published", created: response.created, url: safeUrl });
+      } else {
+        setPublishState({ status: "error", message: response.message });
+      }
+    } catch (error) {
+      if (seq !== publishSeqRef.current) return;
+      setPublishState({
+        status: "error",
+        message: error instanceof Error ? error.message : "Could not publish review artifact.",
+      });
+    }
+  }, [context?.headCommit, context?.pullRequestSnapshot?.headCommit, props.desktopApi, publishableGithubPr, reviewClipboardText]);
 
   return (
     <aside className="transcript-review" role="group" aria-label="Code review">
@@ -349,6 +449,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               applications={props.applications}
               className="transcript-review__body"
               desktopApi={props.desktopApi}
+              directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
               text={body}
               threadLinkSource={props.threadLinkSource}
@@ -357,14 +458,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         </div>
         <div className="transcript-review__header-actions">
           {props.entry.createdAt ? (
-            <time className="transcript-message__time">
-              {new Intl.DateTimeFormat(undefined, {
-                month: "short",
-                day: "numeric",
-                hour: "numeric",
-                minute: "2-digit",
-              }).format(props.entry.createdAt)}
-            </time>
+            <TranscriptTime className="transcript-message__time" timestamp={props.entry.createdAt} />
           ) : null}
           <TranscriptCopyButton
             className="transcript-copy-button--review"
@@ -409,8 +503,68 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         </div>
       ) : null}
 
-      {trackable && tracking.review ? (
-        <ReviewStatusRow review={tracking.review} busy={tracking.busy} update={tracking.update} />
+      {publishableGithubPr ? (
+        <div className="transcript-review__artifact-publish">
+          <div className="transcript-review__artifact-row">
+            {publishState.status === "published" ? (
+              <>
+                <span className="transcript-review__artifact-status" role="status">
+                  <CheckIcon aria-hidden="true" size={12} />
+                  <span>
+                    {publishState.created
+                      ? `Published to #${publishableGithubPr.pr.number} Artifacts`
+                      : `Updated #${publishableGithubPr.pr.number} Artifacts`}
+                  </span>
+                </span>
+                <div className="transcript-review__artifact-actions">
+                  <button
+                    type="button"
+                    className="transcript-review__artifact-button"
+                    onClick={() => openExternalUrl(publishState.url)}
+                  >
+                    <span>Open artifact</span>
+                    <PopoutIcon aria-hidden="true" size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
+                    onClick={() => void handlePublishReviewArtifact()}
+                  >
+                    Republish
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="transcript-review__artifact-button"
+                disabled={publishState.status === "publishing"}
+                onClick={() => void handlePublishReviewArtifact()}
+              >
+                <ArtifactPageIcon aria-hidden="true" size={12} />
+                <span>
+                  {publishState.status === "publishing"
+                    ? `Publishing to #${publishableGithubPr.pr.number} Artifacts…`
+                    : `Publish to #${publishableGithubPr.pr.number} Artifacts`}
+                </span>
+              </button>
+            )}
+          </div>
+          {publishState.status === "error" ? (
+            <p className="transcript-review__artifact-error" role="alert">
+              {publishState.message}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {trackable && trackedReview ? (
+        <ReviewStatusRow
+          review={trackedReview}
+          busy={tracking.busy}
+          update={tracking.update}
+          {...(runReviewAgain ? { onRunAgain: () => runReviewAgain(trackedReview) } : {})}
+        />
       ) : null}
       {armed ? (
         <ReviewAutoFixArmedRow
@@ -426,10 +580,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       {findings.length > 0 ? (
         <ol className="transcript-review__findings">
           {findings.map((finding, index) => {
-            // Tracked findings are recorded from this same list, in order.
-            // Only their state is read from the record; what a finding says
-            // is always rendered from the transcript entry.
-            const item = tracking.review?.items[index];
+            const item = findingItems[index];
             const range = finding.code_location.line_range;
             const absoluteFilePath = normalizePath(finding.code_location.absolute_file_path);
             const displayPath = formatPath(absoluteFilePath, props.directoryPaths);
@@ -466,6 +617,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   applications={props.applications}
                   className="transcript-review__finding-body"
                   desktopApi={props.desktopApi}
+                  directoryPaths={props.directoryPaths}
                   fileViewerContext={props.fileViewerContext}
                   text={finding.body}
                   threadLinkSource={props.threadLinkSource}
@@ -474,7 +626,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   <div className="transcript-review__location">
                     <a
                       className="transcript-review__location-path"
-                      href={fileHref(absoluteFilePath, range.start)}
+                      href={`${fileUrlForPath(absoluteFilePath)}:${range.start}`}
                       onClick={(event) => {
                         openLocalFile(event, absoluteFilePath, range.start);
                       }}
@@ -526,12 +678,4 @@ export function TranscriptReview(props: TranscriptReviewProps) {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-function fileHref(path: string, line: number): string {
-  const encodedPath = path
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `file://${encodedPath}:${line}`;
 }

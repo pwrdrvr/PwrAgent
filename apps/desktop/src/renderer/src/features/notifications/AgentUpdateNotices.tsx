@@ -6,6 +6,7 @@ import { GrokCliUpdateNotice } from "./GrokCliUpdateNotice";
 export type AgentUpdateNoticeHandlers = {
   desktopApi?: DesktopApi;
   onGrokNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
+  onOpenGrokSettings: () => void;
   onAntigravityNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
   onOpenAntigravitySettings: () => void;
 };
@@ -19,6 +20,7 @@ export function AgentUpdateNotices(props: { handlers: AgentUpdateNoticeHandlers 
       <GrokCliUpdateNotice
         desktopApi={desktopApi}
         onNoticeChanged={handlers.onGrokNoticeChanged}
+        onOpenSettings={handlers.onOpenGrokSettings}
       />
       <AntigravityUpdateNotice
         desktopApi={desktopApi}

@@ -67,7 +67,7 @@ export function ArchivedThreadCard(props: ArchivedThreadCardProps) {
     <section
       aria-busy={running}
       aria-labelledby={headingId}
-      className={`missing-worktree-card missing-worktree-card--archived${running ? " missing-worktree-card--busy" : ""}`}
+      className={`missing-worktree-card${running ? " missing-worktree-card--busy" : ""}`}
     >
       <h2 id={headingId} className="missing-worktree-card__heading">
         <ArchiveIcon size={15} aria-hidden="true" />

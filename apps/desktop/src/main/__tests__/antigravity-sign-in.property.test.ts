@@ -1,3 +1,4 @@
+import { getOwnerHostServices } from "../owner-host";
 import { spawn as spawnProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -152,6 +153,9 @@ describe("Antigravity personal sign-in", () => {
   });
 
   it("opens a session from a fresh process using the selected CLI's sign-in", async () => {
+    const version = "93.7.1+signin";
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+    using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(version);
     // A fixture-only sign-in marker gates session/new in a second Node process.
     // The fixture never writes the supplied code to disk or emits it as output.
     const fixtureSource = String.raw`
@@ -170,7 +174,9 @@ describe("Antigravity personal sign-in", () => {
         lines.on('line', (line) => {
           const { id, method, params } = JSON.parse(line);
           let response;
-          if (method === 'initialize' && params.protocolVersion === 1) {
+          if (method === 'initialize' && params.protocolVersion === 1
+            && params.clientInfo?.name === 'pwragent' && params.clientInfo.title === 'PwrAgent'
+            && params.clientInfo.version === ${JSON.stringify(version)}) {
             initialized = true;
             response = { result: { protocolVersion: 1 } };
           } else if (method === 'session/new' && initialized && fs.realpathSync(params.cwd) === fs.realpathSync(process.cwd())
@@ -246,6 +252,56 @@ describe("Antigravity personal sign-in", () => {
     } finally {
       await attempt.cancel();
     }
+  });
+
+  // Antigravity asks for a plan only after it has the Google account, so a
+  // plan refusal on the verifying session proves sign-in. It must reach the
+  // operator as the plan to choose, not as a failed sign-in.
+  it("reports a plan refusal or the reported plan instead of failing a finished sign-in", async () => {
+    const outcomes = fc.constantFrom(
+      {
+        response: { error: { code: -32000, message: "billing plan selection is required; run 'agy login' or launch interactively to select a plan" } },
+        plan: { state: "selection-required" },
+      },
+      {
+        response: { error: { code: -32603, message: "Personal plans are not allowed for this Google Account. Contact your administrator or choose another plan." } },
+        plan: { state: "personal-not-allowed" },
+      },
+      {
+        response: { error: { code: -32000, message: 'GCP project "my-gcp-project" is not permitted by administrator policy (required: "acme-gemini-enterprise")' } },
+        plan: { state: "project-not-permitted", requiredProject: "acme-gemini-enterprise" },
+      },
+      {
+        response: { result: { sessionId: "fixture-session", _meta: { antigravity: { tier: { name: "Gemini Enterprise Standard", id: "ge-standard", upgradeUri: "" } } } } },
+        plan: { state: "active", name: "Gemini Enterprise Standard", id: "ge-standard" },
+      },
+      {
+        response: { result: { sessionId: "fixture-session" } },
+        plan: { state: "unreported" },
+      },
+    );
+    await fc.assert(fc.asyncProperty(outcomes, async (outcome) => {
+      const { login, started, spawn, signIn } = fixture();
+      const probe = new FixtureChild();
+      probe.stdin.on("data", (chunk) => {
+        const { id, method } = JSON.parse(String(chunk));
+        const response = method === "initialize" ? { result: { protocolVersion: 1 } } : outcome.response;
+        probe.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...response })}\n`);
+      });
+      const attempt = signIn.start(SELECTED);
+      try {
+        await started;
+        spawn.mockImplementation(() => probe);
+        login.stdout.write(`${AUTH_URL}\n`);
+        await attempt.ready;
+        attempt.submitCode(FIXTURE_CODE);
+        login.close(0);
+        await expect(attempt.completed).resolves.toBeTypeOf("string");
+        expect(attempt.plan()).toEqual({ ...outcome.plan, checkedAt: expect.any(Number) });
+      } finally {
+        await attempt.cancel();
+      }
+    }), { numRuns: 5 });
   });
 
   it("passes only the exact Google OAuth destination through the opener regardless of chunking", async () => {
@@ -491,6 +547,43 @@ describe("Antigravity personal sign-in", () => {
       await expect(attempt.completed).rejects.toThrow(/^Antigravity could not finish Google sign-in\.$/u);
       expect(echo.openExternal.mock.calls).toEqual([[AUTH_URL]]);
       expect(echo.spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await attempt.cancel();
+    }
+  });
+
+  it("invokes onSignInCompleted as soon as Google OAuth login exits 0 even if the follow-up ACP session probe fails", async () => {
+    const login = new FixtureChild();
+    const probe = new FixtureChild();
+    const started = Promise.withResolvers<void>();
+    const onSignInCompleted = vi.fn(async () => undefined);
+    let call = 0;
+    const signIn = new AntigravitySignIn({
+      openExternal: vi.fn(async () => undefined),
+      onSignInCompleted,
+      spawn: (_command, args) => {
+        call += 1;
+        if (call === 1) {
+          started.resolve();
+          return login;
+        }
+        expect(args).toEqual(["acp", "--log-file", expect.any(String)]);
+        queueMicrotask(() => probe.close(1));
+        return probe;
+      },
+    });
+
+    const attempt = signIn.start(SELECTED);
+    try {
+      await started.promise;
+      login.stdout.write(`${AUTH_URL}\n`);
+      await attempt.ready;
+      attempt.submitCode(FIXTURE_CODE);
+      login.close(0);
+      await expect(attempt.completed).rejects.toThrow(
+        /^Antigravity could not verify sign-in by opening an ACP session\.$/u,
+      );
+      expect(onSignInCompleted).toHaveBeenCalledExactlyOnceWith(SELECTED.command);
     } finally {
       await attempt.cancel();
     }

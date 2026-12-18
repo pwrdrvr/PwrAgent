@@ -203,5 +203,5 @@ function normalizeSourceThread(params: {
 function sourceThreadKey(
   ref: Pick<FederatedSourceThreadRef, "backend" | "instanceId" | "threadId">,
 ): string {
-  return `${ref.instanceId}:${ref.backend}:${ref.threadId}`;
+  return JSON.stringify([ref.instanceId, ref.backend, ref.threadId]);
 }

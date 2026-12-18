@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, within } from "@testing-library/react";
 import fc from "fast-check";
 import { expect } from "vitest";
 import { buildModelMenu, modelMenuOtherLabel } from "@pwragent/shared/model-menu";
@@ -117,7 +117,7 @@ export const codexCatalogWithChoiceArbitrary = codexCatalogArbitrary.chain((mode
 const labelOf = (model: BackendModelOption) => model.label ?? model.id;
 
 /**
- * What a model chip (`ModelDropdown`) must list for a catalog, by the shared
+ * What a model list must list for a catalog, by the shared
  * rule: `rows` is every option in the open list, in order, with the Other
  * entry where it belongs; `other` is the Other submenu.
  */
@@ -164,23 +164,6 @@ export function readModelDropdown(list: HTMLElement): {
       rows: composerDropdownOptionLabels(group),
     })),
   };
-}
-
-/**
- * Check an open model chip against `expectedModelDropdown`, opening its Other
- * submenu when the rule puts anything there.
- */
-export function expectModelDropdownToList(
-  list: HTMLElement,
-  ariaLabel: string,
-  expected: ReturnType<typeof expectedModelDropdown>,
-  otherLabel = "Other",
-): void {
-  expect(readModelDropdown(list)).toEqual({ rows: expected.rows, groups: expected.groups });
-  if (expected.other.length === 0) return;
-  fireEvent.click(within(list).getByRole("option", { name: otherLabel }));
-  const other = screen.getByRole("listbox", { name: `${ariaLabel}: ${otherLabel}` });
-  expect(composerDropdownOptionLabels(other)).toEqual(expected.other);
 }
 
 /**

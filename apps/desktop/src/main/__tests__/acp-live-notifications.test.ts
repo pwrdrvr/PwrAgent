@@ -1,15 +1,37 @@
 import { describe, expect, it } from "vitest";
+import { buildLiveToolDetails } from "../../renderer/src/features/thread-detail/live-transcript-activity";
 import {
   acpContextWindowFill,
   acpContextWindowNotification,
   AcpLiveToolUpdateResolver,
+  acpLiveUpdateNotifications,
   AcpModelRetryTracker,
   acpToolUpdateNotifications,
   acpTurnCompletedUsageNotification,
   readAcpContextTokens,
 } from "../acp/acp-live-notifications";
+import { AcpSessionReplayNormalizer, acpSessionReplayNormalizerOptions } from "../acp/acp-session-normalizer";
 
 describe("acpToolUpdateNotifications", () => {
+  it("marks Grok's exit_plan_mode call as proposing a plan, and no other call", () => {
+    const item = (update: Record<string, unknown>) => (acpToolUpdateNotifications({
+      threadId: "session-1",
+      turnId: "turn-1",
+      update,
+    })[0]?.params as { item?: Record<string, unknown> } | undefined)?.item;
+
+    // Grok 1.0.92 capture shape: the plan file edit, then the exit call.
+    expect(item({
+      sessionUpdate: "tool_call", toolCallId: "call-2", title: "exit_plan_mode", rawInput: {},
+      _meta: { "x.ai/tool": { name: "exit_plan_mode", kind: "exit_plan" } },
+    })?.proposesPlan).toBe(true);
+    expect(item({
+      sessionUpdate: "tool_call", toolCallId: "call-1", status: "completed",
+      rawInput: { variant: "SearchReplace", file_path: "/home/operator/.grok/sessions/%2Fwork/01a27f20/plan.md", old_string: "", new_string: "# Plan" },
+      _meta: { "x.ai/tool": { name: "search_replace" } },
+    })).not.toHaveProperty("proposesPlan");
+  });
+
   it("exposes the invoked Grok MCP tool and arguments rather than its UseTool wrapper", () => {
     const notifications = acpToolUpdateNotifications({
       threadId: "session-1",
@@ -1097,5 +1119,356 @@ describe("AcpModelRetryTracker", () => {
     observe(tracker, retry(1));
     tracker.clearTurn({ backendId: "acp:grok", threadId: "session-1", turnId: "turn-1" });
     expect(observe(tracker, { sessionUpdate: "tool_call", toolCallId: "t-1" })).toBeUndefined();
+  });
+});
+
+describe("acpLiveUpdateNotifications", () => {
+  it("translates ACP notice updates into warning notifications with activity-only for info", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "info",
+          title: "Indexing workspace",
+          description: "Scanning 12 files",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "warning",
+        params: {
+          threadId: "session-1",
+          message: "Indexing workspace: Scanning 12 files",
+          presentation: "activity-only",
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Rate limit approaching",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "warning",
+        params: {
+          threadId: "session-1",
+          message: "Rate limit approaching",
+        },
+      },
+    ]);
+  });
+
+  it("translates ACP compaction_update lifecycle into contextCompaction items and thread/compacted", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-1",
+          status: "in_progress",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-1",
+            type: "contextCompaction",
+            status: "in_progress",
+            title: "Compacting context",
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-1",
+          status: "completed",
+          summary: [{ type: "text", text: "Summarized prior turns" }],
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-1",
+            type: "contextCompaction",
+            status: "completed",
+            title: "Compacted context",
+            summary: "Summarized prior turns",
+          },
+        },
+      },
+      {
+        method: "thread/compacted",
+        params: {
+          threadId: "session-1",
+          itemId: "acp-compaction:session-1:cmp-1",
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-2",
+          status: "failed",
+          error: "context too short",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-2",
+            type: "contextCompaction",
+            status: "failed",
+            title: "Context compaction failed",
+            error: "context too short",
+          },
+        },
+      },
+    ]);
+  });
+
+  it("translates ACP plan_update items, markdown, and file variants into turn/plan/updated", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-1",
+            type: "items",
+            entries: [
+              { content: "Inspect tests", status: "completed" },
+              { content: "Wire adapter", status: "in_progress" },
+              { content: "Verify lint", status: "queued" },
+            ],
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        method: "turn/plan/updated",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          plan: {
+            steps: [
+              { step: "Inspect tests", status: "completed" },
+              { step: "Wire adapter", status: "in_progress" },
+              { step: "Verify lint", status: "pending" },
+            ],
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-2",
+            type: "markdown",
+            content: "1. Build\n2. Ship",
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        method: "turn/plan/updated",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          plan: {
+            explanation: "1. Build\n2. Ship",
+            steps: [],
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-3",
+            type: "file",
+            uri: "file:///repo/PLAN.md",
+          },
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("translates ACP terminal_update start and sparse completion using resolver metadata", () => {
+    const resolver = new AcpLiveToolUpdateResolver();
+    const startUpdate = resolver.resolveTerminalUpdate({
+      backendId: "acp:kimi",
+      threadId: "session-1",
+      turnId: "turn-1",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "term-1",
+        command: "pnpm test",
+        cwd: "/repo",
+      },
+    });
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: startUpdate,
+      }),
+    ).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-terminal:session-1:term-1",
+            type: "commandExecution",
+            toolName: "terminal",
+            status: "in_progress",
+            command: "pnpm test",
+            commandSource: "shell",
+            cwd: "/repo",
+          },
+        },
+      },
+    ]);
+
+    const doneUpdate = resolver.resolveTerminalUpdate({
+      backendId: "acp:kimi",
+      threadId: "session-1",
+      turnId: "turn-1",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "term-1",
+        output: { data: Buffer.from("all green\n", "utf8").toString("base64") },
+        exitStatus: { exitCode: 0 },
+      },
+    });
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: doneUpdate,
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-terminal:session-1:term-1",
+            type: "commandExecution",
+            toolName: "terminal",
+            status: "completed",
+            command: "pnpm test",
+            commandSource: "shell",
+            cwd: "/repo",
+            data: { output: "all green\n" },
+            exitCode: 0,
+          },
+        },
+      },
+    ]);
+  });
+
+  it("projects Antigravity terminal updates under the same live and replay detail ID", () => {
+    const threadId = "session-1";
+    const terminalId = "term-1";
+    const activityId = `acp-terminal:${threadId}:${terminalId}`;
+    const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity"));
+    const start = { sessionUpdate: "terminal_update", terminalId, command: "pnpm test", cwd: "/repo" };
+    const complete = {
+      ...start,
+      output: { data: Buffer.from("all green", "utf8").toString("base64") },
+      exitStatus: { exitCode: 0 },
+    };
+
+    for (const [index, update] of [start, complete].entries()) {
+      normalizer.apply({ sessionId: threadId, update, receivedAt: index + 1 });
+      const [replay] = normalizer.replay().entries;
+      const [live] = acpLiveUpdateNotifications({ threadId, turnId: "turn-1", update });
+      if (replay?.type !== "activity" || (live?.method !== "item/started" && live?.method !== "item/completed")) {
+        throw new Error("Expected both ACP terminal projections");
+      }
+      const projected = buildLiveToolDetails(live.params.item as Record<string, unknown>, undefined, live.method);
+      expect(replay.id).toBe(activityId);
+      expect(projected.map((detail) => detail.id)).toEqual([activityId]);
+      expect(replay.details.map(({ id, status, command }) => ({ id, status, command })))
+        .toEqual(projected.map(({ id, status, command }) => ({ id, status, command })));
+    }
+  });
+
+  it("propagates usage_update.cost through readAcpContextTokens and acpContextWindowNotification", () => {
+    const reported = readAcpContextTokens({
+      sessionUpdate: "usage_update",
+      used: 40_000,
+      size: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+    expect(reported).toEqual({
+      usedTokens: 40_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+    const fill = acpContextWindowFill(reported?.usedTokens, reported?.modelContextWindow);
+    expect(fill).toEqual({ usedTokens: 40_000, modelContextWindow: 200_000 });
+    expect(
+      acpContextWindowNotification({
+        threadId: "session-1",
+        turnId: "turn-1",
+        fill: fill!,
+        cost: reported?.cost,
+      }),
+    ).toEqual({
+      method: "thread/contextWindow/updated",
+      params: {
+        threadId: "session-1",
+        turnId: "turn-1",
+        usedTokens: 40_000,
+        modelContextWindow: 200_000,
+        cost: { amount: 0.045, currency: "USD" },
+      },
+    });
   });
 });

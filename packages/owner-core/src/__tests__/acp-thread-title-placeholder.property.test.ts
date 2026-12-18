@@ -23,6 +23,9 @@ const acpBackend = fc.constantFrom<AcpBackendId>(
   "acp:claude",
 );
 
+const backendNamesThread = (backend: AcpBackendId): boolean =>
+  backend === "acp:claude" || backend === "acp:antigravity";
+
 const promptArb = fc.constantFrom(
   "Fix the flaky authentication retry loop when tokens expire in production",
   "Please investigate why the sidebar flickers after switching workspaces",
@@ -188,6 +191,7 @@ it("maintains ACP prompt-placeholder and naming invariants across 100 interleave
 
         let titleWhenHelperStarted: string | undefined;
         let sourceWhenHelperStarted: AppServerThreadTitleSource | undefined;
+        let helperCalls = 0;
         let helperStarted!: () => void;
         const helperStartedPromise = new Promise<void>((resolve) => { helperStarted = resolve; });
         let releaseHelper!: () => void;
@@ -202,6 +206,7 @@ it("maintains ACP prompt-placeholder and naming invariants across 100 interleave
             sourceWhenHelperStarted = current.titleSource;
           },
           generateTitle: async () => {
+            helperCalls++;
             helperStarted();
             await releaseHelperPromise;
             if (outcome === "throw") throw new Error("helper crashed");
@@ -227,7 +232,7 @@ it("maintains ACP prompt-placeholder and naming invariants across 100 interleave
         lifecycle.schedule({ ...identity, input: [{ type: "text", text: prompt }] });
 
         const helperShouldRun =
-          backend !== "acp:claude"
+          !backendNamesThread(backend)
           && providerEvent?.timing !== "before-start"
           && operatorEvent?.timing !== "before-start";
 
@@ -261,6 +266,7 @@ it("maintains ACP prompt-placeholder and naming invariants across 100 interleave
           releaseHelper();
         }
         await lifecycle.whenSettled();
+        expect(helperCalls).toBe(helperShouldRun ? 1 : 0);
 
         // Post-helper concurrent events.
         if (providerEvent?.timing === "after-helper") {
@@ -283,18 +289,18 @@ it("maintains ACP prompt-placeholder and naming invariants across 100 interleave
           expect(finalSummary.titleSource).toBe("explicit");
         } else if (providerEvent && (
           providerEvent.timing !== "after-helper"
-          || backend === "acp:claude"
+          || backendNamesThread(backend)
           || outcome !== "generated"
         )) {
           // A provider durable title replaces a placeholder before or during
           // the helper, or after a failed/skipped helper.
           expect(finalSummary.title).toBe(providerEvent.title);
           expect(finalSummary.titleSource).toBe("derived");
-        } else if (backend !== "acp:claude" && outcome === "generated") {
+        } else if (!backendNamesThread(backend) && outcome === "generated") {
           expect(finalSummary.title).toBe("Concise Generated Title");
           expect(finalSummary.titleSource).toBe("derived");
         } else {
-          // Helper failed/threw/invalid/unavailable or acp:claude without
+          // Helper failed/threw/invalid/unavailable or native naming without
           // provider update: prompt placeholder stays intact.
           expect(finalSummary.title).toBe(expectedPlaceholder);
           expect(finalSummary.titleSource).toBe("derived");
@@ -441,7 +447,7 @@ it("preserves title monotonicity and provenance under arbitrary async scheduling
         } else {
           expect(finalSummary.titleSource).toBe("derived");
           const allowedTitles = new Set<string>([expectedPlaceholder]);
-          if (backend !== "acp:claude" && outcome === "generated") {
+          if (!backendNamesThread(backend) && outcome === "generated") {
             allowedTitles.add("Helper Concise Title");
           }
           expect(allowedTitles.has(finalSummary.title)).toBe(true);

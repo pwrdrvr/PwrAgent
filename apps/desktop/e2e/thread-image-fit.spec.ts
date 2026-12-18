@@ -57,6 +57,70 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
     ? [{ type: "image", url: imageUrl, alt: "Offscreen scroll probe" }]
     : [];
 
+  const bottomImages = [
+    {
+      type: "image",
+      url: smallImageUrl,
+      alt: "Small intrinsic screenshot",
+    },
+    {
+      type: "image",
+      url: tinyImageUrl,
+      alt: "Tiny intrinsic screenshot",
+    },
+  ];
+  const trailingMessage = scrollProbe
+    ? [
+        {
+          type: "message",
+          id: "message-image-fit-3",
+          role: "user",
+          text: "Small pasted image should not be enlarged.",
+          parts: [
+            {
+              type: "text",
+              text: "Small pasted image should not be enlarged.",
+            },
+            ...bottomImages,
+          ],
+        },
+      ]
+    : [];
+  const trailingMessages = scrollProbe
+    ? [
+        {
+          id: "message-image-fit-3",
+          role: "user",
+          text: "Small pasted image should not be enlarged.",
+          parts: [
+            {
+              type: "text",
+              text: "Small pasted image should not be enlarged.",
+            },
+            ...bottomImages,
+          ],
+        },
+      ]
+    : [];
+  // User media groups lift above their own text bubble, so the scroll-probe
+  // fixture places the bottom images in a trailing turn below the 60-paragraph
+  // spacer while keeping "Offscreen scroll probe" above it.
+  const secondMessageParts = scrollProbe
+    ? [
+        ...offscreenImage,
+        {
+          type: "text",
+          text: secondMessageText,
+        },
+      ]
+    : [
+        {
+          type: "text",
+          text: secondMessageText,
+        },
+        ...bottomImages,
+      ];
+
   await mkdir(rootDir, { recursive: true });
   await writeFile(
     fixturePath,
@@ -127,24 +191,9 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
                   id: "message-image-fit-2",
                   role: "user",
                   text: secondMessageText,
-                  parts: [
-                    ...offscreenImage,
-                    {
-                      type: "text",
-                      text: secondMessageText,
-                    },
-                    {
-                      type: "image",
-                      url: smallImageUrl,
-                      alt: "Small intrinsic screenshot",
-                    },
-                    {
-                      type: "image",
-                      url: tinyImageUrl,
-                      alt: "Tiny intrinsic screenshot",
-                    },
-                  ],
+                  parts: secondMessageParts,
                 },
+                ...trailingMessage,
               ],
               messages: [
                 {
@@ -167,24 +216,9 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
                   id: "message-image-fit-2",
                   role: "user",
                   text: secondMessageText,
-                  parts: [
-                    ...offscreenImage,
-                    {
-                      type: "text",
-                      text: secondMessageText,
-                    },
-                    {
-                      type: "image",
-                      url: smallImageUrl,
-                      alt: "Small intrinsic screenshot",
-                    },
-                    {
-                      type: "image",
-                      url: tinyImageUrl,
-                      alt: "Tiny intrinsic screenshot",
-                    },
-                  ],
+                  parts: secondMessageParts,
                 },
+                ...trailingMessages,
               ],
               lastUserMessage: "Add this: when renaming a thread, the popup should have the text selected by default with focus in the text entry.",
               pagination: {
@@ -274,11 +308,12 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalWidth).toBe(848);
       expect(metrics.naturalHeight).toBe(372);
       expect(Math.abs(renderedRatio - naturalRatio)).toBeLessThan(0.05);
-      expect(metrics.renderedWidth).toBeLessThanOrEqual(metrics.buttonWidth);
-      expect(metrics.renderedHeight).toBeLessThanOrEqual(metrics.buttonHeight);
+      // The frame hugs the picture: no letterbox bars around it.
+      expect(Math.abs(metrics.renderedWidth - metrics.buttonWidth)).toBeLessThan(1);
+      expect(Math.abs(metrics.renderedHeight - metrics.buttonHeight)).toBeLessThan(1);
     });
 
-    await test.step("keep the small image at intrinsic size", async () => {
+    await test.step("keep the small image at intrinsic size inside its square 2-col tile", async () => {
       const image = app.window.getByAltText("Small intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -287,11 +322,14 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(40);
       expect(metrics.renderedWidth).toBeCloseTo(80, 0);
       expect(metrics.renderedHeight).toBeCloseTo(40, 0);
-      expect(metrics.buttonWidth).toBeLessThanOrEqual(100);
-      expect(metrics.buttonHeight).toBeLessThanOrEqual(60);
+      // A 2-col tile is a 180px square, scaled down with the whole gallery
+      // when the transcript column is narrower (as with the right rail open).
+      expect(metrics.buttonWidth).toBeLessThanOrEqual(180.5);
+      expect(metrics.buttonWidth).toBeGreaterThan(120);
+      expect(Math.abs(metrics.buttonHeight - metrics.buttonWidth)).toBeLessThan(1);
     });
 
-    await test.step("keep the tiny image intrinsic with an accessible hit target", async () => {
+    await test.step("keep the tiny image intrinsic inside its square 2-col tile", async () => {
       const image = app.window.getByAltText("Tiny intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -300,8 +338,11 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(8);
       expect(metrics.renderedWidth).toBeCloseTo(12, 0);
       expect(metrics.renderedHeight).toBeCloseTo(8, 0);
-      expect(metrics.buttonWidth).toBeGreaterThanOrEqual(44);
-      expect(metrics.buttonHeight).toBeGreaterThanOrEqual(44);
+      // A 2-col tile is a 180px square, scaled down with the whole gallery
+      // when the transcript column is narrower (as with the right rail open).
+      expect(metrics.buttonWidth).toBeLessThanOrEqual(180.5);
+      expect(metrics.buttonWidth).toBeGreaterThan(120);
+      expect(Math.abs(metrics.buttonHeight - metrics.buttonWidth)).toBeLessThan(1);
     });
   } finally {
     await app.close();

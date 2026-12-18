@@ -148,6 +148,38 @@ describe("ACP file read and listing normalization", () => {
     });
   });
 
+  it("marks ACP read_file calls with captured output as tool calls rather than shell commands", () => {
+    const target = "/Users/dev/.pwragent/worktrees/ab12/PwrAgnt/packages/shared/package.json";
+    const frames = [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-read-output",
+        name: "read_file",
+        kind: "read",
+        status: "in_progress",
+        title: `File ${target.slice(1)}`,
+        locations: [{ path: target }],
+        rawInput: { Path: target },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-read-output",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: '{\n  "name": "@pwragent/shared"\n}' } }],
+      },
+    ];
+    const [activity] = activities(replay("acp:antigravity", frames));
+
+    expect(activity?.details[0]?.kind).toBe("read");
+    expect(activity?.details[0]?.path).toBe(target);
+    expect(activity?.details[0]?.command).toMatchObject({
+      source: "tool",
+      rawCommand: "read_file",
+      displayCommand: target,
+      output: '{\n  "name": "@pwragent/shared"\n}',
+    });
+  });
+
   it("includes StartLine and EndLine ranges on Antigravity read_file rows", () => {
     const target = "/Users/dev/.pwragent/worktrees/ab12/PwrAgnt/apps/desktop/src/main/app-server/managed-review-service.ts";
     const [ranged] = activities(

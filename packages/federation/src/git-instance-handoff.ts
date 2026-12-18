@@ -5,6 +5,7 @@ import path from "node:path";
 import type { ThreadHandoffGitReference } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
+import { createGitBundleHandoff } from "./git-bundle-handoff";
 import { validateGitHandoffReference } from "./thread-handoff-package";
 
 // Git LFS resolves a relative core.hooksPath, including an empty one, against
@@ -14,7 +15,7 @@ import { validateGitHandoffReference } from "./thread-handoff-package";
 // on Windows git-lfs treats "/dev/null" as relative to the worktree.
 const DISABLE_HOOKS = ["-c", `core.hooksPath=${os.devNull}`];
 
-export type HandoffGitRunner = (cwd: string, args: string[], options?: { maxBuffer?: number }) => Promise<{ stdout: string; stderr: string }>;
+export type HandoffGitRunner = (cwd: string, args: string[], options?: { maxBuffer?: number; env?: NodeJS.ProcessEnv }) => Promise<{ stdout: string; stderr: string }>;
 
 export function createGitHandoffService(runGitCommand: HandoffGitRunner) {
   function git(cwd: string, args: string[]) {
@@ -227,5 +228,8 @@ export function createGitHandoffService(runGitCommand: HandoffGitRunner) {
     }
   }
 
-  return { handoffRepositoryIdentity, exportGitHandoff, assertGitHandoffUnchanged, prepareGitHandoff, importGitHandoff };
+  return {
+    handoffRepositoryIdentity, exportGitHandoff, assertGitHandoffUnchanged, prepareGitHandoff, importGitHandoff,
+    ...createGitBundleHandoff(runGitCommand, handoffRepositoryIdentity),
+  };
 }

@@ -15,7 +15,7 @@ export class FederationPeerUnavailableError extends Error {
 
   constructor(
     readonly instanceId: FederationInstanceId,
-    message = `Federation peer ${instanceId} is not connected.`,
+    message = "Federation peer is not connected.",
   ) {
     super(message);
     this.name = "FederationPeerUnavailableError";

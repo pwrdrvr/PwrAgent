@@ -1,3 +1,5 @@
+import type { WebContents } from "electron";
+import { EventEmitter } from "node:events";
 import { NATIVE_VOICE_CAMERA_CHANNEL, NATIVE_VOICE_CAMERA_FRAME_CHANNEL, NATIVE_VOICE_CAMERA_CUE_CHANNEL, NATIVE_VOICE_CAMERA_REPEAT_CHANNEL } from "../../shared/native-voice-camera";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { VoiceCameraConversationLine, VoiceCameraObservation, VoiceCameraRepeatVerdict } from "../../shared/native-voice-camera";
@@ -6,7 +8,7 @@ import { SystemOneRejected } from "../decision/system-one";
 import {
   type NativeVoiceStart,
   NATIVE_VOICE_CAPABILITY_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL,
   NATIVE_VOICE_START_CHANNEL,
   NATIVE_VOICE_STOP_CHANNEL,
   OPERATOR_FOCUS_PUBLISH_CHANNEL,
@@ -21,8 +23,8 @@ const mocks = vi.hoisted(() => ({
   decisionSettings: { model: "local" } as DesktopDecisionModelSettings,
   decisionApiKey: vi.fn(async (): Promise<string | undefined> => undefined),
   disconnects: new Set<() => void>(),
-  mainWindowIds: new Set<number>(), text: vi.fn(async () => {}),
-  openManager: vi.fn(async () => ({ status: "ready", threadId: "sample-voice-manager", created: false })),
+  mainWindowIds: new Set<number>(), factoryWindowIds: new Set<number>(), text: vi.fn(async () => {}),
+  respond: vi.fn(),
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ info: mocks.info, warn: mocks.warn }) }));
 vi.mock("../native-voice/clef-camera", () => ({ classifyVoiceCamera: mocks.classify, clefRequestsInFlight: mocks.inFlight, judgeVoiceCameraRepeat: mocks.judge }));
@@ -35,25 +37,31 @@ vi.mock("../settings/desktop-settings-singleton", () => ({
 vi.mock("electron", () => ({
   ipcMain: { handle: (name: string, handler: (...args: unknown[]) => Promise<void>) => { mocks.handlers.set(name, handler); } },
 }));
-vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({
-    nativeVoiceCapability: async () => ({ available: true }),
-    acquireNativeVoiceBackend: async () => ({
-      start: mocks.start, stop: mocks.stop, release: mocks.release,
-      text: mocks.text, onEvent: () => () => {},
-      onDisconnect: (listener: () => void) => { mocks.disconnects.add(listener); return () => { mocks.disconnects.delete(listener); }; },
+vi.mock("../app-server/backend-registry", () => {
+  const backend = {
+    start: mocks.start, stop: mocks.stop, release: mocks.release,
+    text: mocks.text, onEvent: () => () => {},
+    onDisconnect: (listener: () => void) => { mocks.disconnects.add(listener); return () => { mocks.disconnects.delete(listener); }; },
+  };
+  return {
+    getDesktopBackendRegistry: () => ({
+      nativeVoiceCapability: async () => ({ available: true }),
+      acquireNativeVoiceBackend: async () => backend,
+      acquireDirectorVoiceBackend: async () => ({
+        ...backend, threadId: "sample-private-worker", retire: async () => {},
+        abandonRequests: () => {}, respond: mocks.respond,
+      }),
     }),
-  }),
-}));
-vi.mock("../native-voice/voice-manager-thread", () => ({
-  isVoiceManagerThread: (threadId: string) => threadId === "sample-voice-manager",
-  openVoiceManagerThread: mocks.openManager,
-}));
+  };
+});
 vi.mock("../shell/window-channels", () => ({
   isLocalMainWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.mainWindowIds.has(contents.id)),
+  isFactoryWindowWebContents: (contents?: { id: number }) => Boolean(contents && mocks.factoryWindowIds.has(contents.id)),
 }));
 import { nativeVoiceMediaRules, registerNativeVoiceIpcHandlers } from "../shell/ipc/native-voice";
-import { readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { readOperatorFocus, recordOperatorWindowFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { buildPwrAgentStarMapToolDefinitions } from "../agent-tools/pwragent-star-map-agent-tools";
+import { createStarMapAgentToolsHandler } from "../star-map/star-map-agent-tools-service";
 type MediaRuleArgs = Parameters<typeof nativeVoiceMediaRules.check>;
 // The session handlers live in permission-policy.ts and call these rules for
 // "media" from the app's main frame; drive the rules in the handlers' shape.
@@ -398,31 +406,91 @@ describe("native voice IPC permission boundary", () => {
     await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 78 } }, { threadId: "fixture", sessionId: "valid-session", sdp: "bad" })).rejects.toThrow("Invalid WebRTC");
   });
 
-  it("gives the director prompt only to the Voice manager thread", async () => {
-    const offer = { sessionId: "director-session", sdp: "v=0\r\nfixture", mode: "director" };
-    await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 79 } }, { ...offer, threadId: "sample-coding-thread" }))
-      .rejects.toThrow("Voice manager thread");
-    await expect(mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!({ sender: { id: 79 } }, { ...offer, threadId: "sample-voice-manager", mode: "conductor" }))
-      .rejects.toThrow("Invalid voice mode");
-    expect(mocks.start).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "sample-coding-thread" }));
+  it("admits Director only in local windows and refuses a caller-supplied thread", async () => {
+    const local = { id: 79, on: vi.fn(), once: vi.fn(), isDestroyed: () => false, send: vi.fn() };
+    mocks.mainWindowIds.add(local.id);
+    const offer = { sessionId: "director-session", sdp: "v=0\r\nfixture", mode: "director" as const };
+    const start = mocks.handlers.get(NATIVE_VOICE_START_CHANNEL)!;
+    const respond = mocks.handlers.get(NATIVE_VOICE_RESPOND_CHANNEL)!;
+    const response = { sessionId: offer.sessionId, requestId: "approval", response: { decision: "accept" } };
+    const viewer = { id: 80 };
+    await expect(start({ sender: viewer }, offer)).rejects.toThrow("local main or Factory window");
+    await expect(start({ sender: local }, { ...offer, threadId: "sample-voice-manager" }))
+      .rejects.toThrow("creates its own worker");
+    await startVoiceSession(local, offer);
+    expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ threadId: "sample-private-worker" }));
+    expect(() => respond({ sender: viewer }, response)).toThrow("belongs to this window");
+    expect(() => respond({ sender: local }, { ...response, sessionId: "old-session" })).toThrow("belongs to this window");
+    await respond({ sender: local }, response);
+    expect(mocks.respond).toHaveBeenCalledExactlyOnceWith(response);
   });
 
-  it("opens the manager and accepts focus only from a local main window", async () => {
+  it("reports idle Factory focus as current until the selection changes or the window closes", async () => {
+    resetOperatorFocusRegistry();
+    onTestFinished(resetOperatorFocusRegistry);
+    const main = Object.assign(new EventEmitter(), { id: 95, isDestroyed: () => false });
+    const factory = { id: 96, once: vi.fn(), isDestroyed: vi.fn(() => false) };
+    mocks.mainWindowIds.add(main.id);
+    mocks.factoryWindowIds.add(factory.id);
+    onTestFinished(() => {
+      mocks.mainWindowIds.delete(main.id);
+      mocks.factoryWindowIds.delete(factory.id);
+    });
+    const publish = mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!;
+    const tool = buildPwrAgentStarMapToolDefinitions(createStarMapAgentToolsHandler({ readFocus: readOperatorFocus }))
+      .find((definition) => definition.name === "read_operator_focus")!;
+    const read = () => tool.dispatch({}, { backend: "codex", threadId: "sample-voice-manager", transport: "mcp" });
+    const unavailable = { ok: false, code: "focus_not_published" };
+    await expect(read()).resolves.toMatchObject(unavailable);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const mainFocus = { view: "thread", lens: "inbox" };
+    recordOperatorWindowFocus(main as unknown as WebContents, "main");
+    await publish({ sender: main }, mainFocus);
+    const queue = { mode: "queue", repository: "pwrdrvr/PwrAgent", queuePrNumbers: [4255, 4371] };
+    const selected = { view: "factory", factory: { ...queue, focusedPr: { number: 4371, title: "Relay Codex agent tools" } } };
+    recordOperatorWindowFocus(factory as unknown as WebContents, "factory");
+    await publish({ sender: factory }, selected);
+    vi.setSystemTime(568_206);
+    await expect(read()).resolves.toMatchObject({
+      ok: true, data: { selectionStatus: "current", msSinceLastPublish: 558_206, ageMs: 558_206, focus: selected },
+    });
+
+    const changed = { view: "factory", factory: { ...queue, focusedPr: { number: 4255 } } };
+    await publish({ sender: factory }, changed);
+    await expect(read()).resolves.toMatchObject({
+      ok: true, data: { selectionStatus: "current", msSinceLastPublish: 0, focus: changed },
+    });
+    const cleared = { view: "factory", factory: queue };
+    await publish({ sender: factory }, cleared);
+    const result = await read();
+    expect(result.ok && result.data).toEqual({
+      selectionStatus: "current", msSinceLastPublish: 0, ageMs: 0, focus: cleared,
+    });
+    factory.isDestroyed.mockReturnValue(true);
+    await expect(read()).resolves.toMatchObject({ ok: true, data: { selectionStatus: "current", focus: mainFocus } });
+    // Electron removes the final window's publication when its WebContents emits destroyed.
+    main.emit("destroyed");
+    await expect(read()).resolves.toMatchObject(unavailable);
+  });
+
+  it("accepts operator focus only from the corresponding local window", async () => {
     const window = { id: 90, isDestroyed: () => false, once: vi.fn() };
     const viewer = { id: 91, isDestroyed: () => false, once: vi.fn() };
+    const factoryWindow = { id: 92, isDestroyed: () => false, once: vi.fn(), on: vi.fn(), send: vi.fn() };
     mocks.mainWindowIds.clear();
     mocks.mainWindowIds.add(window.id);
+    mocks.factoryWindowIds.clear();
+    mocks.factoryWindowIds.add(factoryWindow.id);
     resetOperatorFocusRegistry();
-    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: viewer })).toMatchObject({ status: "failed" });
-    expect(mocks.openManager).not.toHaveBeenCalled();
-    expect(await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: window })).toMatchObject({ status: "ready" });
-
     const focus = { view: "thread", thread: { backend: "codex", threadId: "sample-thread", title: "Sample thread" } };
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, focus);
     expect(readOperatorFocus()).toBeUndefined();
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, { ...focus, view: "screen-share" });
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, { ...focus, thread: { ...focus.thread, backend: "unknown" } });
     expect(readOperatorFocus()).toBeUndefined();
+    recordOperatorWindowFocus(window as unknown as WebContents, "main");
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: window }, focus);
     expect(readOperatorFocus()?.focus).toEqual(focus);
 
@@ -440,5 +508,19 @@ describe("native voice IPC permission boundary", () => {
       ...focus, note: "sample unchecked text", thread: { ...focus.thread, prompt: "sample draft" },
     });
     expect(readOperatorFocus()?.focus).toEqual(focus);
+
+    // Local Factory windows are also allowed to publish Factory focus snapshots.
+    const factoryFocus = { view: "factory", factory: { projectKey: "dir:/aster", repository: "northwind-labs/Aster", mode: "board" } };
+    await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: viewer }, factoryFocus);
+    expect(readOperatorFocus()?.focus).toEqual(focus);
+    recordOperatorWindowFocus(factoryWindow as unknown as WebContents, "factory");
+    await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: factoryWindow }, factoryFocus);
+    expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
+
+    // Invoking Director Voice from Factory promotes Factory focus over a previously focused main window.
+    recordOperatorWindowFocus(window as unknown as WebContents, "main");
+    expect(readOperatorFocus()?.focus).toEqual(focus);
+    await startVoiceSession(factoryWindow, { mode: "director", sessionId: "factory-focus", sdp: "v=0" });
+    expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
   });
 });

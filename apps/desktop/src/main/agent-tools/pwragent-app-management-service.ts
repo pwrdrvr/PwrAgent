@@ -186,8 +186,11 @@ export function createPwrAgentAppManagementHandler(
                     authorizeAgent,
                     beforeQuit: () => {
                       const authorized = beforeQuit?.() ?? true;
-                      if (authorized) current.status = "preparing";
-                      return authorized;
+                      const markPreparing = (ok: boolean): boolean => {
+                        if (ok) current.status = "preparing";
+                        return ok;
+                      };
+                      return typeof authorized === "boolean" ? markPreparing(authorized) : authorized.then(markPreparing);
                     },
                     quietRestart: true, source: "update-install",
                   }),
@@ -297,6 +300,7 @@ export function toCodexAppServerStatus(
             ? { childProcessCount: process.childProcessCount }
             : {}),
           ...(process.openFdCount !== undefined ? { openFdCount: process.openFdCount } : {}),
+          ...(process.ownRssBytes !== undefined ? { ownRssBytes: process.ownRssBytes } : {}),
         }
       : {}),
     recycle: {
@@ -305,6 +309,8 @@ export function toCodexAppServerStatus(
       maxUptimeHours: settings.maxUptimeMs / 3_600_000,
       maxChildProcesses: settings.maxChildProcesses,
       maxOpenFds: settings.maxOpenFds,
+      maxOwnRssMb: Math.round(settings.maxOwnRssBytes / (1024 * 1024)),
+      turnSilentTimeoutSeconds: Math.round(settings.turnSilentWatchdogMs / 1_000),
       recycleCount: recycle.recycleCount,
       ...(last
         ? {
@@ -317,6 +323,7 @@ export function toCodexAppServerStatus(
                 ? { childProcessCount: last.childProcessCount }
                 : {}),
               ...(last.openFdCount !== undefined ? { openFdCount: last.openFdCount } : {}),
+              ...(last.ownRssBytes !== undefined ? { ownRssBytes: last.ownRssBytes } : {}),
               ...(last.orphansReaped !== undefined ? { orphansReaped: last.orphansReaped } : {}),
             },
           }

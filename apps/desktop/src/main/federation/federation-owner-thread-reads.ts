@@ -1,11 +1,11 @@
 import type {
   AppServerBackendKind,
-  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerThreadMessage,
   AppServerThreadReplay,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { toThreadReadEvaluation } from "../app-server/thread-usage-math";
 import { getMainLogger } from "../log";
 import { findAssistantMessageForText } from "../messaging/find-assistant-reply-message";
 import { materializeTranscriptImageUrlsForRenderer } from "../transcript-images";
@@ -13,13 +13,63 @@ import type {
   FederationReadTurnAssistantReplyRequest,
   FederationReadTurnAssistantReplyResponse,
 } from "./federation-backend-bridge";
+import {
+  pickRegistryReadThreadRequest,
+  type FederationThreadReadData,
+  type FederationThreadReadRequest,
+} from "./federation-thread-read";
 
 const log = getMainLogger("pwragent:federation-owner-thread-reads");
+
+export type TurnAssistantReplyMessageFieldPolicy = "include" | "omit";
+
+/**
+ * Exhaustive wire projection policy for `backend.readTurnAssistantReply`.
+ * Adding a new field to `AppServerThreadMessage` fails typecheck until its
+ * disposition for federated turn-reply messaging lookups is declared here.
+ */
+export const TURN_ASSISTANT_REPLY_MESSAGE_POLICY = {
+  id: "include",
+  role: "include",
+  text: "include",
+  parts: "include",
+  delivery: "omit",
+  questions: "omit",
+  origin: "omit",
+  createdAt: "omit",
+  memoryCitation: "omit",
+  startedAtMs: "omit",
+  completedAtMs: "omit",
+} as const satisfies Record<
+  keyof AppServerThreadMessage,
+  TurnAssistantReplyMessageFieldPolicy
+>;
+
+const TURN_ASSISTANT_REPLY_INCLUDED_KEYS = (
+  Object.keys(TURN_ASSISTANT_REPLY_MESSAGE_POLICY) as Array<keyof AppServerThreadMessage>
+).filter((key) => TURN_ASSISTANT_REPLY_MESSAGE_POLICY[key] === "include");
+
+/** Projects a transcript message to the fields returned by `backend.readTurnAssistantReply`. */
+export function pickTurnAssistantReplyMessage(
+  found: AppServerThreadMessage,
+): AppServerThreadMessage {
+  const projected: Record<string, unknown> = {};
+  for (const key of TURN_ASSISTANT_REPLY_INCLUDED_KEYS) {
+    const value = found[key];
+    if (value !== undefined) {
+      projected[key] = value;
+    }
+  }
+  return projected as AppServerThreadMessage;
+}
 
 /** The registry reads an owner answers a peer's transcript requests with. */
 export type FederationOwnerThreadReadRegistry = Pick<
   DesktopBackendRegistry,
-  "getThreadTranscriptImageRoots" | "readThread" | "readThreadTurnReplay"
+  | "getThreadTranscriptImageRoots"
+  | "getThreadTranscriptRelativeLinkBase"
+  | "readThread"
+  | "readThreadTurnReplay"
 >;
 
 /**
@@ -38,37 +88,33 @@ export async function materializeTranscriptImagesForPeer(
       backend: thread.backend,
       threadId: thread.threadId,
     }),
+    resolveRelativeImageLinkBase: () => registry.getThreadTranscriptRelativeLinkBase({
+      backend: thread.backend,
+      threadId: thread.threadId,
+    }),
   });
 }
 
 /** A peer's `backend.readThread`, answered from this owner's registry. */
 export async function readThreadForPeer(
   registry: FederationOwnerThreadReadRegistry,
-  request: AppServerReadThreadRequest,
-): Promise<AppServerReadThreadResponse> {
+  request: FederationThreadReadRequest,
+): Promise<FederationThreadReadData> {
   const backend = request.backend ?? "codex";
+  const includeAccounting = request.includeEvaluation === true ? true : request.includeAccounting;
   const response = await registry.readThread({
+    ...pickRegistryReadThreadRequest(request),
     backend,
-    display: request.display,
-    ...(request.countsAsActivity !== undefined ? { countsAsActivity: request.countsAsActivity } : {}),
-    threadId: request.threadId,
-    ...(request.includeTurns !== undefined
-      ? { includeTurns: request.includeTurns }
-      : {}),
-    ...(request.includeAllToolInvocations !== undefined
-      ? { includeAllToolInvocations: request.includeAllToolInvocations }
-      : {}),
-    before: request.before,
-    limit: request.limit,
-    ...(request.viewOnly !== undefined
-      ? { viewOnly: request.viewOnly }
-      : {}),
+    ...(includeAccounting !== undefined ? { includeAccounting } : {}),
   });
-  return await materializeTranscriptImagesForPeer(
+  const read = await materializeTranscriptImagesForPeer(
     registry,
     { backend, threadId: request.threadId },
     response,
   );
+  if (request.includeEvaluation !== true) return read;
+  const { pricing: _pricing, toolAccounting: _toolAccounting, ...transcript } = read;
+  return { ...transcript, evaluation: toThreadReadEvaluation(read) };
 }
 
 /**
@@ -117,12 +163,7 @@ export async function readTurnAssistantReplyForPeer(
   if (!found) {
     return { message: null };
   }
-  const message: AppServerThreadMessage = {
-    id: found.id,
-    role: found.role,
-    text: found.text,
-    ...(found.parts ? { parts: found.parts } : {}),
-  };
+  const message = pickTurnAssistantReplyMessage(found);
   const materialized = await materializeTranscriptImagesForPeer(
     registry,
     { backend: request.backend, threadId: request.threadId },

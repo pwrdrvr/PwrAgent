@@ -1,5 +1,6 @@
 import type {
   AppServerReadThreadResponse,
+  AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -12,8 +13,10 @@ import {
   combineTranscriptResponse,
   createTranscriptHistoryIndex,
   createTranscriptReviewPresentation,
+  isTranscriptAppend,
   prependTranscriptHistoryPage,
   segmentedTranscriptDisplay,
+  reviseArchivedOutputFiles,
   type LoadedTranscriptHistory,
   type TranscriptHistoryPage,
 } from "../segmented-transcript";
@@ -69,6 +72,108 @@ function historyPages(
 }
 
 describe("segmented transcript history", () => {
+  it("certifies a promoted tail but reconciles middle revisions, visibility changes and prepends", () => {
+    const index = createTranscriptHistoryIndex();
+    const retain = (history: LoadedTranscriptHistory | undefined, entries: AppServerThreadEntry[]) =>
+      appendTranscriptHistoryPage({ history, index, page: response(entries), tailEntries: [] });
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(id => message(id));
+    let history = retain(undefined, [a!, b!]);
+    const before = combineTranscriptEntries(history, index, [c!]);
+    history = retain(history, [c!]);
+    const promoted = combineTranscriptEntries(history, index, [d!]);
+    expect(isTranscriptAppend(before, promoted)).toBe(true);
+    const revised = message("b", "corrected");
+    history = retain(history, [revised, d!]);
+    const after = combineTranscriptEntries(history, index, [e!]);
+    expect(isTranscriptAppend(promoted, after)).toBe(false);
+    expect([...promoted]).toEqual([a, b, c, d]);
+    expect([...after]).toEqual([a, revised, c, d, e]);
+    const overlay = combineTranscriptEntries(history, index, [message("b", "live"), e!, message("f")]);
+    expect(isTranscriptAppend(after, overlay)).toBe(false);
+    const hidden = combineTranscriptEntries(history, index, [e!, message("f"), message("g")], {
+      excludedHistoryEntryIds: new Set(["b"]), historyEntryOverrides: new Map(),
+    });
+    expect(isTranscriptAppend(after, hidden)).toBe(false);
+    const older = prependTranscriptHistoryPage({ history, index, page: response([message("older")]), tailEntries: [] });
+    expect(isTranscriptAppend(after, combineTranscriptEntries(older, index, [e!]))).toBe(false);
+  });
+
+  it("checks every promoted warm row when several owner pages arrive between renders", () => {
+    const index = createTranscriptHistoryIndex();
+    let history: LoadedTranscriptHistory | undefined;
+    const page = (...entries: AppServerThreadEntry[]) => {
+      history = appendTranscriptHistoryPage({ history, index, page: response(entries), tailEntries: [] });
+    };
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(id => message(id));
+    page(a!);
+    const before = combineTranscriptEntries(history, index, [b!, c!, d!]);
+    const stale = combineTranscriptEntries(history, index, [b!, message("c", "stale"), d!]);
+    page(b!);
+    page();
+    page(c!);
+    const after = combineTranscriptEntries(history, index, [d!, e!]);
+    expect(isTranscriptAppend(before, after)).toBe(true);
+    expect(isTranscriptAppend(stale, after)).toBe(false);
+  });
+
+  it("keeps rewind prompts and pending-turn lookups scoped to their captured pages", () => {
+    const prompt = (id: string): AppServerThreadMessageEntry => ({
+      ...message(id), role: "user", turn: { id: "turn" },
+    });
+    const index = createTranscriptHistoryIndex();
+    let history = appendTranscriptHistoryPage({ history: undefined, index, page: response([prompt("first")]), tailEntries: [] });
+    const view = segmentedTranscriptDisplay(combineTranscriptEntries(history, index, []))!;
+    history = appendTranscriptHistoryPage({ history, index, page: response([prompt("newer")]), tailEntries: [] });
+    prependTranscriptHistoryPage({ history, index, page: response([prompt("older")]), tailEntries: [] });
+    expect({
+      turn: [...view.entriesForTurn("turn")].map(entry => entry.id),
+      first: ["older", "first", "newer"].map(id => view.isFirstPrompt(id, true)),
+    }).toEqual({ turn: ["first"], first: [false, true, false] });
+  });
+
+  it("keeps captured page reads equal to the flat replay across later owner updates", () => {
+    fc.assert(fc.property(fc.array(fc.record({
+      direction: fc.constantFrom("prepend", "append", "revise", "empty"),
+      turn: fc.integer({ min: 0, max: 2 }),
+      user: fc.boolean(),
+    }), { minLength: 3, maxLength: 18, size: "max" }), steps => {
+      const index = createTranscriptHistoryIndex();
+      let history: LoadedTranscriptHistory | undefined;
+      let flat: AppServerThreadEntry[] = [];
+      const snapshots = [];
+      for (const [i, step] of steps.entries()) {
+        const previous = flat.find(entry => entry.turn?.id === String(step.turn));
+        const revise = step.direction === "revise" && previous;
+        const entry: AppServerThreadMessageEntry = {
+          ...message(revise ? previous.id : String(i), `snapshot ${i}`),
+          turn: { id: String(step.turn) }, role: step.user ? "user" : "assistant",
+        };
+        // Keep the role of a revised message. Captured page indexes describe
+        // replayed prompts, while later text revisions belong to the next view.
+        if (revise && previous.type === "message") entry.role = previous.role;
+        const page = response(step.direction === "empty" ? [] : [entry]);
+        const prepend = step.direction === "prepend";
+        history = (prepend ? prependTranscriptHistoryPage : appendTranscriptHistoryPage)({ history, index, page, tailEntries: [] });
+        if (revise) flat = flat.map(old => old.id === entry.id ? entry : old);
+        else if (step.direction !== "empty") flat = prepend ? [entry, ...flat] : [...flat, entry];
+        const entries = combineTranscriptEntries(history, index, []);
+        if (flat.length) snapshots.push({ entries, flat });
+      }
+      for (const { entries, flat } of snapshots) {
+        const display = segmentedTranscriptDisplay(entries)!;
+        expect([...entries]).toEqual(flat);
+        const rewindable = collectRewindableMessageIds(flat, "codex");
+        for (const entry of flat) {
+          expect(display.isFirstPrompt(entry.id, false)).toBe(rewindable.has(entry.id));
+        }
+        for (const turn of ["0", "1", "2"]) {
+          const actual = [...display.entriesForTurn(turn)].map(entry => entry.id).sort();
+          expect(actual).toEqual(flat.filter(entry => entry.turn?.id === turn).map(entry => entry.id).sort());
+        }
+      }
+    }), { numRuns: 5 });
+  });
+
   it("finds the latest visible prompt and the first prompt per turn across page boundaries", () => {
     fc.assert(fc.property(
       fc.array(fc.oneof(fc.nat(7), fc.constant(undefined)), { minLength: 2, maxLength: 28 }),
@@ -91,6 +196,33 @@ describe("segmented transcript history", () => {
           .toBe(entries.findLast((row) => reference.has(row.id)));
       },
     ));
+  });
+
+  it.each([false, true])("keeps a paged receipt in its original slot when the live update arrived first is %s", (liveFirst) => {
+    const id = "correspondence:receipt";
+    const receipt: AppServerThreadMessageEntry = {
+      ...message(id, "Queued"), createdAt: 100,
+      origin: { kind: "pwragent", systemReason: "thread-correspondence", correspondenceRevision: 2 },
+      parts: [{ type: "text", text: "Queued" }, { type: "file", name: "fixture.txt" }],
+    };
+    const live: AppServerThreadMessageEntry = {
+      ...message(id, "Started"), createdAt: 200,
+      origin: { ...receipt.origin!, correspondenceRevision: 3 },
+    };
+    const index = createTranscriptHistoryIndex();
+    const page = response([message("first"), receipt]);
+    page.replay.messages = [message("first"), receipt];
+    const history = prependTranscriptHistoryPage({
+      history: undefined, index, page, tailEntries: liveFirst ? [message("later"), live] : [message("later")],
+    });
+    const entries = combineTranscriptEntries(history, index, [message("later"), live]);
+    const messages = combineTranscriptMessages(history, index, [message("later"), live]);
+    expect(entries.map((entry) => entry.id)).toEqual(["first", id, "later"]);
+    expect(messages.map((entry) => entry.id)).toEqual(["first", id, "later"]);
+    for (const row of [entries[1], messages[1]]) {
+      expect(row).toMatchObject({ text: "Started", createdAt: 100,
+        parts: [{ type: "text", text: "Started" }, { type: "file", name: "fixture.txt" }] });
+    }
   });
 
   it("preserves retained slots and earlier views through successive warm revisions", () => {
@@ -600,4 +732,55 @@ describe("segmented transcript history", () => {
       "p-1",
     ]);
   });
+});
+
+it("routes repeated file deliveries without reading unrelated archived calls again", () => {
+  let reads = 0;
+  const size = 64;
+  const deliveries = 8;
+  const entries: AppServerThreadEntry[] = Array.from({ length: size }, (_, i) => ({
+    type: "activity", id: `row-${i}`, turn: { id: "old" }, summary: "Call",
+    details: [{ get id() { if (i < size - 1) reads++; return `detail-${i}`; }, kind: "command", label: "Call", status: "completed" }],
+  }));
+  const index = createTranscriptHistoryIndex();
+  let history = prependTranscriptHistoryPage({ history: undefined, index, tailEntries: [], page: response(entries) });
+  const detail = { id: `detail-${size - 1}`, kind: "command" as const, label: "Call", status: "completed" as const,
+    outputFiles: [{ kind: "resource" as const, server: "reports", name: "Report", uri: "reports:1" }] };
+  history = reviseArchivedOutputFiles(history, index, "old", detail)!;
+  // A repeated result can supply its lifecycle after the file is already visible.
+  const timed = { ...detail, startedAtMs: 100, completedAtMs: 130 };
+  history = reviseArchivedOutputFiles(history, index, "old", timed)!;
+  expect(combineTranscriptEntries(history, index, []).at(-1)).toMatchObject({
+    startedAtMs: 100, completedAtMs: 130, details: [timed],
+  });
+  reads = 0;
+  for (let i = 0; i < deliveries; i++) {
+    expect(reviseArchivedOutputFiles(history, index, "old", detail)).toBe(history);
+  }
+  expect(reads).toBe(0);
+  expect(combineTranscriptEntries(history, index, []).at(-1)).toMatchObject({ details: [detail] });
+});
+
+it("resolves archived file completions after the owner regroups calls and an older page arrives", () => {
+  const group = (id: string, ...callIds: string[]): AppServerThreadActivityEntry => ({
+    id, type: "activity", turn: { id: "turn" }, summary: "Reports", status: "in_progress",
+    details: callIds.map((id) => ({ id, kind: "command", label: id, status: "in_progress" })),
+  });
+  const index = createTranscriptHistoryIndex();
+  let history = prependTranscriptHistoryPage({ index, history: undefined, tailEntries: [], page: response([group("row", "a", "b")]) });
+  const finish = (id: string) => reviseArchivedOutputFiles(history, index, "turn", {
+    id, kind: "command", label: id, status: "completed", outputFiles: [{ kind: "resource", server: "reports", name: id, uri: `reports:${id}` }],
+  });
+  history = finish("a")!;
+  const first = combineTranscriptEntries(history, index, []);
+  history = appendTranscriptHistoryPage({ index, history, tailEntries: [], page: response([group("row", "b", "c")]) });
+  expect(finish("a")).toBeUndefined();
+  history = finish("c")!;
+  history = prependTranscriptHistoryPage({ index, history, tailEntries: [], page: response([group("prior", "d")]) });
+  history = finish("d")!;
+  expect([...combineTranscriptEntries(history, index, [])]).toMatchObject([
+    { id: "prior", details: [{ id: "d", outputFiles: [{ name: "d" }] }] },
+    { id: "row", status: "in_progress", details: [{ id: "b", status: "in_progress" }, { id: "c", outputFiles: [{ name: "c" }] }] },
+  ]);
+  expect([...first]).toMatchObject([{ id: "row", details: [{ id: "a", outputFiles: [{ name: "a" }] }, { id: "b", status: "in_progress" }] }]);
 });

@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { HookEvent, HookInput, Options, Query, SDKMessage, SDKUserMessage, SessionMessage, query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -14,11 +16,18 @@ import {
   CLAUDE_SESSION_STILL_PRESENT_MESSAGE, ClaudeBackend, ClaudeTurnActiveError,
   type ClaudeBackendOptions,
 } from "../claude/claude-backend";
+import type { WebContents } from "electron";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { FederationAccountingStream } from "../federation/federation-event-stream";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlanStream } from "../shell/renderer-agent-event-delivery";
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
+import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
-  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
+  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+  CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "../claude/claude-permissions";
 import { createClaudeElicitationHandler } from "../claude/claude-elicitation";
@@ -27,6 +36,7 @@ import { FORGE_PR_WRITE_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { buildLiveToolDetails, getNotificationItem } from "../../renderer/src/features/thread-detail/live-transcript-activity";
 import { completedThreadReview, reportedThreadReviewOutcomes } from "../thread-reviews/thread-review-events";
 import { reviewEntryFailure } from "../../shared/review-output";
+import { readThreadCompactionBoundary } from "../app-server/thread-usage-math";
 
 const roots: string[] = [];
 const backends: ClaudeBackend[] = [];
@@ -168,6 +178,287 @@ async function fixture(messages?: (options: Options, prompt: AsyncIterable<SDKUs
 }
 
 describe("Claude SDK backend", () => {
+  describe("shipped SDK event sequences", () => {
+    const previous = "00000000-0000-4000-8000-000000000001";
+    const conversation = "00000000-0000-4000-8000-000000000002";
+    const confirmed = "00000000-0000-4000-8000-000000000003";
+    const success = { type: "result", subtype: "success", is_error: false, result: "Ready" } as SDKMessage;
+
+    // Bundled 0.3.331 /clear capture: reset.session_id, new_conversation_id
+    // and the following init.session_id were three different UUIDs.
+    it.each([false, true])("resumes safely after reset with later init = %s", async (laterInit) => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "before-reset",
+          content: [{ type: "text", text: "Earlier answer" }] } } as SDKMessage;
+        yield { type: "conversation_reset", uuid: conversation, new_conversation_id: conversation, session_id: previous };
+        if (laterInit) yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/clear" }] });
+      await f.waitForTurn();
+      const entries = await f.store.entries(threadId);
+      expect(entries).toContainEqual(expect.objectContaining({ text: "Earlier answer" }));
+      expect.soft(entries).toContainEqual(expect.objectContaining({ type: "activity", summary: expect.stringMatching(/reset|clear/i) }));
+      expect.soft((await f.store.read(threadId)).sdkSessionId).toBe(laterInit ? confirmed : undefined);
+      // A cold reader still finds the sub-agent under the discarded session.
+      const reopened = f.openBackend({ ...f.backendOptions, getSubagentMessages: async (id) =>
+        id === previous ? [{ type: "assistant", uuid: "child", session_id: id, parent_tool_use_id: "call",
+          parent_agent_id: null, message: { role: "assistant", content: [{ type: "text", text: "Earlier report" }] } }] : [],
+      });
+      expect((await reopened.readSubAgentTranscript(threadId, "agent")).lastAssistantMessage).toBe("Earlier report");
+      await reopened.startTurn({ threadId, input: [{ type: "text", text: "Next" }] });
+      await f.waitForTurn();
+      expect(f.queries[1].resume).toBe(laterInit ? confirmed : undefined);
+      if (!laterInit) {
+        expect(f.queries[1].sessionId).toBeTruthy();
+        expect([threadId, previous, conversation]).not.toContain(f.queries[1].sessionId);
+      }
+    });
+
+    it.each([false, true])("reports transcript loss at EOF when saving the warning fails = %s", async (rejectNotice) => {
+      // Exercise the shipped SDK's stdin/stdout handling. Only the CLI process
+      // is simulated: it flushes the warning once the SDK closes its input.
+      const sdk = await import("@anthropic-ai/claude-agent-sdk");
+      const f = await fixture();
+      if (rejectNotice) {
+        const append = f.store.append.bind(f.store);
+        vi.spyOn(f.store, "append").mockImplementation(async (id, entries, end) => {
+          if (entries.some((row) => row.id === `notice:${conversation}`)) throw new Error("EDQUOT");
+          await append(id, entries, end);
+        });
+      }
+      const backend = f.openBackend({ ...f.backendOptions, query: ({ prompt, options }) => sdk.query({
+        prompt, options: { ...options, spawnClaudeCodeProcess: () => {
+          const child = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null as number | null,
+            killed: false, kill: () => true,
+          });
+          const send = (message: object) => child.stdout.write(JSON.stringify({
+            uuid: conversation, session_id: confirmed, ...message,
+          }) + "\n");
+          createInterface({ input: child.stdin }).on("line", (line: string) => {
+            const message = JSON.parse(line) as { type: string; request_id?: string };
+            if (message.type === "control_request") send({ type: "control_response", response: {
+              subtype: "success", request_id: message.request_id, response: { mcp_servers_applied: true },
+            } });
+            if (message.type === "user") send(success);
+          });
+          child.stdin.once("end", () => {
+            send({ type: "system", subtype: "session_writes_lost",
+              lost: ["transcript", "global_config"], error_code: "EDQUOT", transcript_session_ids: [previous] });
+            child.stdout.end();
+            child.exitCode = 0;
+            child.emit("exit", 0, null);
+          });
+          return child;
+        } },
+      }) });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const warnings = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      for (const detail of ["EDQUOT", "transcript", "config", previous]) expect(warnings).toContain(detail);
+      expect(f.events.filter((e) => e.notification.method.startsWith("turn/") && e.notification.method !== "turn/started")
+        .map((e) => e.notification.method)).toEqual(["turn/completed"]);
+    });
+
+    it("explains compaction and plugin load failures while the turn continues", async () => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous, uuid: previous, plugin_errors: [
+          { plugin: "inline[0]", type: "path-not-found", message: "Path not found: missing-plugin" },
+        ] } as unknown as SDKMessage;
+        yield { type: "system", subtype: "status", status: null, compact_result: "failed",
+          compact_error: "Too little context to compact", uuid: confirmed, session_id: previous };
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/compact" }] });
+      await f.waitForTurn();
+      const explanations = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      expect.soft(explanations).toContain("inline[0]");
+      expect.soft(explanations).toContain("missing-plugin");
+      expect(explanations).toContain("Too little context to compact");
+      expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
+    });
+
+    it.each([false, true])("settles each task row from its own run when A's first notification is delayed = %s", async (delayed) => {
+      const f = await fixture(async function* () {
+        for (const run of ["A", "B"]) {
+          const start = { type: "system", subtype: "task_started", task_id: "same", run_id: run,
+            tool_use_id: `call-${run}`, description: run, is_backgrounded: true } as SDKMessage;
+          if (delayed && run === "A") yield start;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: run, content: [
+            { type: "tool_use", id: `call-${run}`, name: "Bash", input: { command: "sleep 1" } },
+          ] } } as SDKMessage;
+          if (!delayed || run !== "A") yield start;
+          yield { type: "user", message: { content: [
+            { type: "tool_result", tool_use_id: `call-${run}`, content: "Running" },
+          ] }, tool_use_result: { backgroundTaskId: "same" } } as SDKMessage;
+          if (run === "A" && delayed) {
+            // The old row also has to survive its desktop turn.
+            yield success;
+            yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+            continue;
+          }
+          if (run === "B") {
+            for (const tool_use_id of [undefined, "call-B"]) {
+              yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id,
+                run_id: "A", status: "failed", summary: "Mismatched receipt" } as SDKMessage;
+            }
+            yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id: "call-A",
+              run_id: "A", status: "completed", summary: "finished A" } as SDKMessage;
+          }
+          yield { type: "system", subtype: "task_notification", task_id: "same", run_id: run,
+            status: "completed", summary: `finished ${run}` } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run twice" }] });
+      await f.waitForTurn();
+      if (delayed) await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      for (const run of ["A", "B"]) {
+        const row = entries.find((entry) => entry.id === `call-${run}`);
+        expect(row).toMatchObject({ status: "completed" });
+        expect(JSON.stringify(row)).toContain(`finished ${run}`);
+      }
+    });
+
+    it.each(["completed", "failed", "stopped"] as const)("keeps the %s task outcome when its launch receipt arrives late", async (status) => {
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" } },
+        ] } } as SDKMessage;
+        yield { type: "system", subtype: "task_started", task_id: "task", tool_use_id: "call",
+          description: "command", is_backgrounded: true } as SDKMessage;
+        yield { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "call",
+          status, summary: "Terminal report" } as SDKMessage;
+        yield { type: "user", message: { content: [
+          { type: "tool_result", tool_use_id: "call", content: "Background launch" },
+        ] }, ...(status === "stopped" ? {} : { tool_use_result: { backgroundTaskId: "task" } }) } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const row = (await f.store.entries(threadId)).find((entry) => entry.id === "call");
+      expect(row).toMatchObject({ status: status === "stopped" ? "cancelled" : status });
+      expect(JSON.stringify(row)).toContain("Terminal report");
+      expect(f.events.filter(({ notification }) => notification.method === "item/completed"
+        && getNotificationItem(notification.params)?.id === "call")).toHaveLength(1);
+    });
+
+    it("publishes task progress without walking settled session history", async () => {
+      let visits = 0;
+      const history = 16;
+      const burst = 8;
+      const f = await fixture(async function* () {
+        for (let i = 0; i <= history; i++) {
+          yield { type: "system", subtype: "task_started", task_id: String(i), description: "Agent",
+            task_type: "local_agent", is_backgrounded: false } as SDKMessage;
+          if (i < history) yield { type: "system", subtype: "task_notification", task_id: String(i),
+            status: "completed", summary: "Done" } as SDKMessage;
+        }
+        // Count work inside the real publisher, after warming both the task
+        // history and its saved cards. Only one agent's activity changes.
+        const sessions = (f.backend as unknown as { sessions: Map<string, { tasks: { tasks: Map<string, unknown> } }> }).sessions;
+        const tracker = [...sessions.values()][0].tasks;
+        const tasks = tracker.tasks;
+        const values = tasks.values.bind(tasks);
+        tasks.values = function* (): MapIterator<unknown> {
+          for (const task of values()) {
+            visits += 1;
+            yield task;
+          }
+        };
+        for (let n = 0; n < burst; n++) {
+          yield { type: "system", subtype: "task_progress", task_id: String(history),
+            description: `Reading file ${n}`, usage: { tool_uses: n, total_tokens: 1, duration_ms: 1 } } as SDKMessage;
+        }
+        tasks.values = values;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run agents" }] });
+      await f.waitForTurn();
+      expect(f.events.filter(({ notification }) => notification.method === "thread/subAgentActivity/updated")).toHaveLength(burst + 1);
+      expect(visits).toBe(0);
+    });
+
+    it("marks an unfinished detached call failed when its process exits", async () => {
+      const exit = Promise.withResolvers<void>();
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "unfinished", name: "WebFetch", input: { url: "https://example.org" } },
+        ] } } as SDKMessage;
+        yield { type: "user", tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "unfinished", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        await exit.promise;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Fetch" }] });
+      try {
+        await f.waitForTurn();
+        expect.soft(() => f.backend.assertWorkspaceMovable(threadId)).toThrow("background tasks");
+        expect((await f.backend.previewRewind(threadId, { messageId: `user:${turnId}`, turnId })).unavailableReason)
+          .toContain("background tasks");
+      } finally {
+        exit.resolve();
+      }
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      expect(entries.find((row) => row.id === "unfinished")).toMatchObject({
+        status: "failed", details: [{ status: "failed" }], turn: { id: turnId, status: "completed" },
+      });
+      expect(f.events).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "item/completed", params: expect.objectContaining({ turnId, item: expect.objectContaining({ id: "unfinished", status: "failed" }) }),
+      }) }));
+    });
+
+    it.each(["WebFetch", "WebSearch"])("keeps detached %s on its original turn until the actual result", async (name) => {
+      const f = await fixture(async function* (options) {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "web", name, input: name === "WebFetch" ? { url: "https://example.org" } : { query: "example" } },
+        ] } } as SDKMessage;
+        yield { type: "user", parent_tool_use_id: null, tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "web", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        if (name === "WebSearch") {
+          const notification = (output: string) => [
+            "<task-notification>", "<tool-use-id>web</tool-use-id>", "<task-type>tool_call</task-type>",
+            "<status>completed</status>", "<summary>Search returned</summary>", "<result>", output, "</result>", "</task-notification>",
+          ].join("\n");
+          await runPromptSubmit(options, { source: "sdk", prompt: notification("User-quoted notification") });
+          await runPromptSubmit(options, { source: "system", prompt: notification("Actual search result") });
+        } else {
+          yield { type: "user", parent_tool_use_id: null, message: { content: [
+            { type: "tool_result", tool_use_id: "web", content: "Actual search result" },
+          ] } } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Look up example" }] });
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const methods = f.events.map((e) => e.notification.method);
+      const completions = f.events.filter((e) => e.notification.method === "item/completed"
+        && (e.notification.params.item as { id: string }).id === "web");
+      expect(completions).toHaveLength(1);
+      expect(f.events.indexOf(completions[0])).toBeGreaterThan(methods.indexOf("turn/completed"));
+      expect(completions[0].notification.params).toMatchObject({ turnId, item: { status: "completed" } });
+      const entry = (await f.store.entries(threadId)).find((row) => row.id === "web");
+      expect(entry).toMatchObject({ turn: { id: turnId }, status: "completed" });
+      expect(JSON.stringify(entry)).toContain("Actual search result");
+    });
+  });
+
   it("checks profile owner admission before starting a Claude session query", async () => {
     const f = await fixture();
     const backend = f.openBackend({ ...f.backendOptions, assertOwnerAdmission: () => { throw new Error("fixture profile owner"); } });
@@ -185,6 +476,28 @@ describe("Claude SDK backend", () => {
     await f.backend.close();
   });
 
+  it("loads PwrAgent's skills plugin only for a turn that carries it", async () => {
+    const f = await fixture();
+    const withSkills = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId: withSkills.threadId, input: [{ type: "text", text: "Hi" }], skillPlugin: "/fixture/pwragent/skills" });
+    await f.waitForTurn();
+    const without = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId: without.threadId, input: [{ type: "text", text: "Hi" }] });
+    await f.waitForTurn();
+    expect(f.queries[f.queries.length - 2].plugins).toEqual([{ type: "local", path: "/fixture/pwragent/skills" }]);
+    expect(f.queries[f.queries.length - 1].plugins).toBeUndefined();
+  });
+
+  // The registry tells the agent the skills are loaded only when this returns a folder.
+  it("prepares the skills plugin, or returns nothing when it cannot be written", async () => {
+    const f = await fixture();
+    const resolveSkillPlugin = vi.fn(async () => "/fixture/pwragent/skills");
+    await expect(f.openBackend({ ...f.backendOptions, resolveSkillPlugin }).prepareSkillPlugin()).resolves.toBe("/fixture/pwragent/skills");
+    await expect(f.openBackend({ ...f.backendOptions, resolveSkillPlugin: async () => { throw new Error("read-only root"); } }).prepareSkillPlugin())
+      .resolves.toBeUndefined();
+    await expect(f.backend.prepareSkillPlugin()).resolves.toBeUndefined();
+  });
+
   it("lets PwrAgent's gateway and forge policy ask for their own calls when PwrAgent's server is attached", async () => {
     const f = await fixture();
     const pwragent = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
@@ -194,7 +507,12 @@ describe("Claude SDK backend", () => {
     const without = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
     await f.backend.startTurn({ threadId: without.threadId, input: [{ type: "text", text: "Hi" }], mcpServers: { crm: pwragent } });
     await f.waitForTurn();
-    expect(f.queries[0].allowedTools).toEqual([CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]);
+    expect(f.queries[0].allowedTools).toEqual([
+      CLAUDE_MCP_GATEWAY_TOOL,
+      ...CLAUDE_FORGE_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+    ]);
     expect(CLAUDE_MCP_GATEWAY_TOOL).toBe("mcp__pwragent__call_mcp_tool");
     expect(f.queries[1]).not.toHaveProperty("allowedTools");
     await f.backend.close();
@@ -229,7 +547,12 @@ describe("Claude SDK backend", () => {
         expect(controls.setMcpServers).toHaveBeenCalledWith({ pwragent });
       } else {
         expect(f.run).toHaveBeenCalledTimes(2);
-        expect(f.queries[1].allowedTools).toEqual([CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]);
+        expect(f.queries[1].allowedTools).toEqual([
+          CLAUDE_MCP_GATEWAY_TOOL,
+          ...CLAUDE_FORGE_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+        ]);
       }
       await f.backend.close();
     }
@@ -1049,6 +1372,78 @@ describe("Claude SDK backend", () => {
     await expect(f.backend.steerTurn({ threadId, expectedTurnId: started.turnId, input: [] })).rejects.toThrow("no active turn");
   });
 
+  it.each(["boundary", "failed", "success"] as const)("guards Claude SDK compaction until %s", async (end) => {
+    const active = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    const f = await fixture(async function* (): AsyncGenerator<SDKMessage> {
+      yield { type: "system", subtype: "status", status: "compacting" } as SDKMessage;
+      yield { type: "system", subtype: "status", status: null, permissionMode: "default" } as SDKMessage;
+      active.resolve();
+      await resume.promise;
+      const identity = { uuid: "00000000-0000-4000-8000-000000000002", session_id: "fixture" } as const;
+      yield end === "boundary"
+        ? { ...identity, type: "system", subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 180_000 } }
+        : { ...identity, type: "system", subtype: "status", status: null, compact_result: end };
+      // A duplicate end signal must not wake the queue twice.
+      yield { type: "system", subtype: "status", status: null, compact_result: "success" } as SDKMessage;
+      released.resolve();
+      await done.promise;
+      yield { type: "result", subtype: "success", is_error: false } as unknown as SDKMessage;
+    });
+    const onCompactionReleased = vi.fn();
+    const backend = f.openBackend({ ...f.backendOptions, onCompactionReleased });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const started = await backend.startTurn({ threadId, input: [{ type: "text", text: "Work" }] });
+    try {
+      await active.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(backend.steerTurn({
+        threadId, expectedTurnId: started.turnId, input: [{ type: "text", text: "Wait" }], rejectIfCompacting: true,
+      })).rejects.toThrow("is compacting");
+      resume.resolve();
+      await released.promise;
+      expect(backend.isSessionCompacting(threadId)).toBe(false);
+      expect(onCompactionReleased).toHaveBeenCalledExactlyOnceWith(threadId);
+    } finally {
+      resume.resolve();
+      done.resolve();
+      await f.waitForTurn();
+    }
+  });
+
+  it("tracks active /compact turns in isSessionCompacting until the turn completes", async () => {
+    const compactDone = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      await compactDone.promise;
+      yield { type: "result", subtype: "success", is_error: false } as unknown as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    expect(f.backend.isSessionCompacting(threadId)).toBe(false);
+
+    const started = await f.backend.startTurn({
+      threadId,
+      input: [{ type: "text", text: "/compact keep release checklist" }],
+    });
+    try {
+      expect(f.backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(f.backend.steerTurn({
+        threadId,
+        expectedTurnId: started.turnId,
+        input: [{ type: "text", text: "Follow up while compacting" }],
+        rejectIfCompacting: true,
+      })).rejects.toThrow(
+        "The Claude turn is compacting and cannot accept steering",
+      );
+    } finally {
+      compactDone.resolve();
+    }
+    await f.waitForTurn();
+    expect(f.backend.isSessionCompacting(threadId)).toBe(false);
+  });
+
   it("interrupts with priority now and keeps the turn open past the cut response", async () => {
     // Shapes measured from CLI 0.3.301: the cut response ends in a success
     // result with terminal_reason "aborted_streaming" that does not
@@ -1156,6 +1551,8 @@ describe("Claude SDK backend", () => {
     const windows = f.events.flatMap((event) => event.notification.method === "thread/contextWindow/updated"
       ? [event.notification.params.usedTokens] : []);
     expect(windows).toEqual([500, 900]);
+    expect((await f.backend.listThreads()).find((row) => row.id === threadId)?.contextWindow)
+      .toEqual({ totalTokens: windows.at(-1), modelContextWindow: 200_000 });
   });
 
   it.each([true, false])("handles a legacy resumed session with baseline probe available=%s", async (available) => {
@@ -1482,6 +1879,82 @@ describe("Claude SDK backend", () => {
     expect(JSON.parse(await readFile(settingsFile, "utf8"))).toMatchObject({ forceLoginMethod: "gateway" });
   });
 
+  it("reads the gateway's model catalog as soon as a gateway sign-in finishes", async () => {
+    const f = await fixture();
+    const settingsFile = path.join(f.root, "claude-settings.json");
+    const children: Array<{ stdout: PassThrough }> = [];
+    const spawnGatewaySignIn = (() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        exitCode: null, signalCode: null, kill: () => true,
+      });
+      children.push(child);
+      return child;
+    }) as never;
+    const accountModels = [{ id: "opus", label: "Opus" }];
+    const gatewayModels = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { id: "claude-opus-4-7", label: "Opus 4.7", other: true }];
+    const discoverModels = vi.fn().mockResolvedValueOnce(accountModels).mockResolvedValue(gatewayModels);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, spawnGatewaySignIn, claudeSettingsPath: () => settingsFile, openExternal: async () => {},
+    });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in", authMethod: "claude-account",
+    } as never);
+    await backend.discover();
+    expect(backend.summary().launchpadOptions?.models).toEqual(accountModels);
+
+    const started = await backend.claudeGateway({ action: "start", url: "https://gateway.example.com" });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in",
+      authMethod: "gateway", gatewayUrl: "https://gateway.example.com",
+    } as never);
+    children.at(-1)!.stdout.write(`${JSON.stringify({ version: 1, state: "done" })}\n`);
+    await vi.waitFor(async () => expect((await backend.claudeGateway({ action: "wait", id: started.progress!.id, after: 0 })).progress?.step)
+      .toEqual({ state: "done" }));
+    // No turn and no manual refresh: the picker holds the gateway's models.
+    await vi.waitFor(() => expect(backend.summary().launchpadOptions?.models).toEqual(gatewayModels));
+    expect(discoverModels).toHaveBeenLastCalledWith(expect.objectContaining({
+      context: { authMethod: "gateway", gatewayUrl: "https://gateway.example.com" },
+      env: expect.objectContaining({ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" }),
+    }));
+  });
+
+  it("discovers with 1M enabled, re-projects default context window without re-probing, and switches live sessions between 200k and 1M", async () => {
+    const f = await fixture();
+    let contextWindow: "1m" | "standard" | undefined;
+    const discoverModels = vi.fn(async ({ onRawCatalog, defaultContextWindow }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => {
+      onRawCatalog?.([{ value: "claude-opus-5-5", displayName: "Opus 5.5", description: "Opus 5.5" }]);
+      return [
+        { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000, current: defaultContextWindow === "standard" },
+        { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, current: defaultContextWindow !== "standard" },
+      ];
+    });
+    const backend = f.openBackend({ ...f.backendOptions, discoverModels, readContextWindow: () => contextWindow });
+    await backend.discover();
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(discoverModels.mock.calls.at(-1)![0].defaultContextWindow).toBe("1m");
+    expect(backend.summary().launchpadOptions?.models?.filter((m) => m.current).map((m) => m.id)).toEqual(["claude-opus-5-5[1m]"]);
+    contextWindow = "standard";
+    await backend.contextWindowChanged();
+    // Changing Default context window updates the default marker locally with 0 extra probes.
+    expect(discoverModels).toHaveBeenCalledTimes(1);
+    expect(backend.summary().launchpadOptions?.models?.filter((m) => m.current).map((m) => m.id)).toEqual(["claude-opus-5-5[200k]"]);
+
+    // Standard model runs with CLAUDE_CODE_DISABLE_1M_CONTEXT=1; switching to
+    // the 1M variant relaunches without it and sends the native wire ID.
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default", model: "claude-opus-5-5" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }], model: "claude-opus-5-5[200k]" });
+    await f.waitForTurn();
+    expect(f.backendOptions.query.mock.calls[0][0].options?.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(f.backendOptions.query.mock.calls[0][0].options?.model).toBe("claude-opus-5-5");
+
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Expand" }], model: "claude-opus-5-5[1m]" });
+    await f.waitForTurn();
+    expect(f.backendOptions.query).toHaveBeenCalledTimes(2);
+    expect(f.backendOptions.query.mock.calls[1][0].options?.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(f.backendOptions.query.mock.calls[1][0].options?.model).toBe("claude-opus-5-5");
+  });
+
   it("clears remembered limits when Claude is signed out", async () => {
     const f = await fixture();
     await f.store.saveRateLimits([{ name: "Weekly limit", limitId: "seven_day", usedPercent: 40 }]);
@@ -1713,11 +2186,18 @@ describe("Claude SDK backend", () => {
     const backend = f.openBackend({ ...f.backendOptions, discoverModels });
     await backend.startThread({ cwd: f.root, executionMode: "default" });
     expect(discoverModels).not.toHaveBeenCalled();
+    f.events.length = 0;
     await backend.discover();
-    expect(discoverModels).toHaveBeenCalledWith({ executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal), env: {
-      PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0",
-    } });
+    expect(discoverModels).toHaveBeenCalledWith({
+      executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal),
+      defaultContextWindow: "1m", onRawCatalog: expect.any(Function),
+      env: {
+        PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+        CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+        CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
+      },
+      context: { authMethod: "unknown" },
+    });
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
     expect(f.events).toEqual([{ backend: "claude", notification: {
       method: "backend/providerStatus/updated", params: { backend: "claude" },
@@ -1725,6 +2205,74 @@ describe("Claude SDK backend", () => {
     discoverModels.mockRejectedValueOnce(new Error("Discovery failed"));
     await expect(backend.discover()).rejects.toThrow("Discovery failed");
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
+  });
+
+  it("sends the selected gateway ID and reuses its verified catalog across turns", async () => {
+    const f = await fixture();
+    const id = "claude-opus-5-5";
+    const discoverModels = vi.fn().mockResolvedValue([{ id, label: "Opus 5.5" }]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    await backend.discover();
+    const selected = backend.summary().launchpadOptions!.models![0].id;
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, model: selected, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+      expect(f.queries.at(-1)?.model).toBe(id);
+      expect(discoverModels).toHaveBeenCalledTimes(1);
+      await backend.discover();
+      expect(discoverModels).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(["succeeded", "failed", "failed during a turn"])("applies the current default window and retries gateway discovery after a refresh %s", async (outcome) => {
+    const f = await fixture();
+    let window: "1m" | "standard" = "1m";
+    const discoverModels = vi.fn(async ({ defaultContextWindow }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", current: defaultContextWindow === "standard" },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", current: defaultContextWindow !== "standard" },
+    ]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, readContextWindow: () => window,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    const currentIds = () => backend.summary().launchpadOptions?.models?.filter((m) => m.current).map(({ id }) => id);
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = async () => {
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+    };
+    if (outcome === "succeeded") {
+      await backend.discover();
+      expect(currentIds()).toEqual(["claude-opus-5-5[1m]"]);
+      window = "standard";
+      await backend.contextWindowChanged();
+      expect(currentIds()).toEqual(["claude-opus-5-5[200k]"]);
+      await turn();
+      // Verified gateway catalog is reused without extra discovery probes.
+      expect(discoverModels).toHaveBeenCalledTimes(1);
+      return;
+    }
+    const refresh = Promise.withResolvers<never>();
+    discoverModels.mockImplementationOnce(() => refresh.promise);
+    window = "standard";
+    const failed = expect(backend.discover()).rejects.toThrow("gateway offline");
+    try {
+      if (outcome === "failed during a turn") await turn();
+    } finally {
+      // Let the backend drain even if the overlapping turn fails.
+      refresh.reject(new Error("gateway offline"));
+      await failed;
+    }
+    await turn();
+    await vi.waitFor(() => expect(currentIds()).toEqual(["claude-opus-5-5[200k]"]));
+    expect(discoverModels).toHaveBeenCalledTimes(2);
   });
 
   it.each(["installation", "models"])("drains pending %s discovery before close", async (phase) => {
@@ -1756,8 +2304,16 @@ describe("Claude SDK backend", () => {
       release.resolve();
       await Promise.all([discovery, close]);
     }
-    if (phase === "installation") expect(models).not.toHaveBeenCalled();
-    expect(f.events).toEqual([]);
+    if (phase === "installation") {
+      expect(models).not.toHaveBeenCalled();
+      expect(f.events).toEqual([]);
+    } else {
+      // Installation readiness was already published. Closing during the model
+      // probe must not publish its late catalog.
+      expect(f.events).toEqual([{ backend: "claude", notification: {
+        method: "backend/providerStatus/updated", params: { backend: "claude" },
+      } }]);
+    }
   });
 
   it("does not start discovery after a pending environment read resumes during close", async () => {
@@ -1995,7 +2551,7 @@ describe("Claude SDK backend", () => {
       { type: "text", text: "Read these" },
       { type: "image", url: expect.stringMatching(/^pwragent-image:/), alt: "local.png" },
       { type: "image", url: expect.stringMatching(/^pwragent-image:/), alt: "inline.png" },
-      { type: "file", name: "Report.txt", mimeType: "text/plain", sizeBytes: 12 },
+      { type: "file", name: "Report.txt", mimeType: "text/plain", sizeBytes: 12, path: path.join(f.root, "report.txt") },
     ];
     expect(replay.messages[0]).toMatchObject({ text: "Read these", parts });
     expect(replay.entries[0]).toMatchObject({ text: "Read these", parts });
@@ -2018,7 +2574,9 @@ describe("Claude SDK backend", () => {
       settingSources: ["user", "project", "local"],
       permissionMode: "default",
       includePartialMessages: true,
+      extraArgs: { "thinking-display": "summarized" },
     });
+    expect(f.queries[0]).not.toHaveProperty("thinking");
     const {
       PWRAGENT_BACKEND: queryBackend,
       PWRAGENT_THREAD_ID: queryThreadId,
@@ -2046,6 +2604,22 @@ describe("Claude SDK backend", () => {
     expect(f.queries[1].resume).toBe("5a85c1ad-85c1-4930-ae19-50f721ad13dd");
     expect(f.queries[1]).not.toHaveProperty("sessionId");
     expect(f.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks for thinking summaries only from a CLI that accepts the flag", async () => {
+    // An older CLI rejects `--thinking-display` as an unknown option, which
+    // would fail every turn.
+    const f = await fixture();
+    for (const version of ["2.1.320", undefined]) {
+      const backend = f.openBackend({
+        ...f.backendOptions,
+        inspectInstallation: async () => ({ executable: "/fixture/claude", version, authStatus: "signed-in" as const }),
+      });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+      expect(f.queries.at(-1)).not.toHaveProperty("extraArgs");
+    }
   });
 
   it("does not start a query when no usable binary exists or the selected CLI is logged out", async () => {
@@ -2155,6 +2729,40 @@ describe("Claude SDK backend", () => {
     expect(backend.summary().claude?.authStatus).toBe("signed-in");
   });
 
+  it("cancels an in-flight Claude sign-in without breaking a later sign-in attempt", async () => {
+    const started = Promise.withResolvers<void>();
+    const signInWithClaudeCode = vi.fn()
+      .mockImplementationOnce(async (_executable: string, _env: NodeJS.ProcessEnv, signal: AbortSignal) => {
+        started.resolve();
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const error = new Error("Claude Code sign-in was cancelled.");
+            error.name = "AbortError";
+            reject(error);
+          }, { once: true });
+        });
+      })
+      .mockResolvedValueOnce(undefined);
+    const f = await fixture(async function* () {
+      yield { type: "result", subtype: "success", is_error: true, result: EXPIRED_LOGIN } as SDKMessage;
+    });
+    const backend = f.openBackend({ ...f.backendOptions, signInWithClaudeCode });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hello" }] });
+    await f.waitForTurn();
+    expect(backend.summary().claude?.authStatus).toBe("session-expired");
+
+    const login = backend.signIn();
+    await started.promise;
+    backend.cancelSignIn();
+    await expect(login).rejects.toMatchObject({ name: "AbortError" });
+    expect(backend.summary().claude?.authStatus).toBe("session-expired");
+
+    await expect(backend.signIn()).resolves.toBeUndefined();
+    expect(backend.summary().claude?.authStatus).toBe("signed-in");
+    expect(signInWithClaudeCode).toHaveBeenCalledTimes(2);
+  });
+
   it("clears a rejected login once a retry receives a model response after terminal sign-in", async () => {
     let call = 0;
     const f = await fixture(async function* () {
@@ -2207,6 +2815,71 @@ describe("Claude SDK backend", () => {
       return { type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0,
         errors: [`No conversation found with session ID: ${sessionId}`] } as unknown as SDKMessage;
     }
+
+    it("resolves relative Claude session directories from the launch cwd for selection and recovery", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const relative = "project-account";
+      const absolute = path.resolve(session.cwd, relative);
+      vi.stubEnv("CLAUDE_CONFIG_DIR", relative);
+      f.backendOptions.resolveEnv = async () => ({ CLAUDE_CONFIG_DIR: relative });
+      const openSessionReader = vi.fn((env: NodeJS.ProcessEnv) => ({
+        getSessionMessages: vi.fn(), getSubagentMessages: vi.fn(), close: vi.fn(),
+        getSessionInfo: vi.fn().mockResolvedValue(env.CLAUDE_CONFIG_DIR === absolute ? { sessionId: SDK_SESSION } : undefined),
+      }));
+      Object.assign(f.backendOptions, { openSessionReader });
+      const missing = await f.backend.isResumeSessionMissing(threadId);
+      await expect(f.backend.continueInNewSession(threadId)).rejects.toThrow(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
+      expect(missing).toBe(false);
+      expect(openSessionReader.mock.calls.map(([env]) => env.CLAUDE_CONFIG_DIR)).toEqual([absolute, absolute]);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+    });
+
+    it("checks the actual resume target before composing without launching or changing the thread", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      const read = f.backendOptions.getSessionInfo;
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read).not.toHaveBeenCalled();
+      session.forkFromSdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect(read).toHaveBeenCalledWith(SDK_SESSION);
+      delete session.forkFromSdkSessionId;
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      read.mockRejectedValueOnce(new Error("unreadable")).mockResolvedValueOnce({ sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
+      expect(f.run).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {
+      const id = matches ? SDK_SESSION : "00000000-0000-4000-8000-000000000001";
+      const failure = `Claude Code returned an error result: No conversation found with session ID: ${id}`;
+      const f = await fixture(undefined, { initializationResult: vi.fn().mockRejectedValue(new Error(failure)) });
+      const onOwnSessionGone = vi.fn();
+      const backend = f.openBackend({ ...f.backendOptions, onOwnSessionGone });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      const message = matches ? CLAUDE_SESSION_GONE_MESSAGE : failure;
+      await expect(backend.startTurn({
+        threadId, input: [{ type: "text", text: "Hello again" }],
+        mcpServers: { pwragent: { type: "http", url: "http://127.0.0.1:9/mcp" } },
+      })).rejects.toThrow(message);
+      expect(f.events.at(-1)?.notification).toMatchObject({
+        method: "turn/failed", params: { turn: { error: { message, ...(matches ? { recovery: "claudeSessionGone" } : {}) } } },
+      });
+      expect(onOwnSessionGone.mock.calls).toEqual(matches ? [[{ threadId, sdkSessionId: SDK_SESSION, source: "resume" }]] : []);
+    });
 
     it("says Claude no longer has the conversation, on every send, and keeps the thread's own copy", async () => {
       const f = await fixture(async function* (options, prompt) {
@@ -2639,6 +3312,63 @@ describe("Claude SDK backend", () => {
     expect((await f.store.read(threadId)).thread.archivedAt).toEqual(expect.any(Number));
     expect(f.events.filter((event) => event.notification.method === "thread/sessionWakes/updated").at(-1)?.notification.params)
       .toEqual({ threadId, wakes: [] });
+  });
+
+  it("skips a stale expectedSdkSessionId archive without closing an idle live session or rejecting a running live session", async () => {
+    const fired = Promise.withResolvers<void>();
+    const running = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const idle = Promise.withResolvers<void>();
+    const currentSessionId = "5a85c1ad-85c1-4930-ae19-50f721ad13dd";
+    const staleSessionId = "11111111-2222-4333-8444-555555555555";
+    const f = await fixture(async function* (options, prompt) {
+      yield { type: "system", subtype: "init", session_id: currentSessionId } as SDKMessage;
+      await runHooks(options, "PostToolUse", {
+        tool_name: "CronCreate", tool_use_id: "tool-cron", tool_input: { cron: "*/5 * * * *", prompt: "Check CI" },
+        tool_response: { id: "e5f6a7b8", humanSchedule: "Every 5 minutes", recurring: true, nextFireAt: 4_000_000_000_000 },
+      });
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "scheduled", content: [{ type: "text", text: "I'll check CI every five minutes." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "scheduled" } as SDKMessage;
+      await fired.promise;
+      yield { type: "system", subtype: "session_state_changed", state: "running" } as SDKMessage;
+      running.resolve();
+      await finished.promise;
+      yield { type: "system", subtype: "session_state_changed", state: "idle" } as SDKMessage;
+      idle.resolve();
+      for await (const _message of prompt) { /* drain */ }
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check CI every five minutes" }] });
+    await f.waitForTurn();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+
+    // While the replacement live session is idle with pending wakes, a stale
+    // orphan archive returns false without closing the session or dropping wakes.
+    await expect(
+      f.backend.setArchived(threadId, true, { expectedSdkSessionId: staleSessionId }),
+    ).resolves.toBe(false);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+    expect(f.backend.listSessionWakes(threadId)).toHaveLength(1);
+    expect((await f.store.read(threadId)).thread.archivedAt).toBeUndefined();
+
+    // While the replacement live session is running, a stale orphan archive
+    // also returns false rather than throwing a busy error.
+    fired.resolve();
+    await running.promise;
+    await expect(
+      f.backend.setArchived(threadId, true, { expectedSdkSessionId: staleSessionId }),
+    ).resolves.toBe(false);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+
+    finished.resolve();
+    await idle.promise;
+    await f.backend.setArchived(threadId, true, { expectedSdkSessionId: currentSessionId });
+    expect(f.close).toHaveBeenCalled();
+    expect((await f.store.read(threadId)).thread.archivedAt).toEqual(expect.any(Number));
   });
 
   it("ends the turn at its result while a background command keeps the session open, then carries Claude's follow-up", async () => {
@@ -3255,6 +3985,106 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "stages a host-managed CLAUDE_ENV_FILE for hydrated turns and cleans it up when the session closes",
+    async () => {
+      let observedEnvFilePath: string | undefined;
+      let observedEnvFileContents: string | undefined;
+      const f = await fixture(async function* (options) {
+        observedEnvFilePath = options.env?.CLAUDE_ENV_FILE;
+        if (observedEnvFilePath) {
+          observedEnvFileContents = await readFile(observedEnvFilePath, "utf8");
+        }
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: { PATH: "/fixture/node/bin:/usr/bin", NVM_DIR: "/fixture/nvm" },
+      });
+      await f.waitForTurn();
+      expect(observedEnvFilePath).toBeTruthy();
+      expect(observedEnvFileContents).toContain("unfunction");
+      expect(observedEnvFileContents).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFileContents).toContain("export NVM_DIR='/fixture/nvm'");
+
+      await f.backend.close();
+      await expect(readFile(observedEnvFilePath!, "utf8")).rejects.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "filters blocked keys from both Claude SDK env and CLAUDE_ENV_FILE, and omits CLAUDE_ENV_FILE when only blocked keys exist",
+    async () => {
+      const observedEnvs: Array<Record<string, string | undefined>> = [];
+      const observedEnvFiles: Array<string | undefined> = [];
+      const f = await fixture(async function* (options) {
+        observedEnvs.push({ ...options.env });
+        observedEnvFiles.push(
+          options.env?.CLAUDE_ENV_FILE
+            ? await readFile(options.env.CLAUDE_ENV_FILE, "utf8")
+            : undefined,
+        );
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const first = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: first.threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: {
+          PATH: "/fixture/node/bin:/usr/bin",
+          NVM_DIR: "/fixture/nvm",
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          npm_lifecycle_event: "dev",
+          DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+          ANTHROPIC_API_KEY: "api-secret",
+          ANTHROPIC_AUTH_TOKEN: "auth-secret",
+          ELECTRON_RENDERER_URL: "http://localhost:5175",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[0]?.PATH).toBe("/fixture/node/bin:/usr/bin");
+      expect(observedEnvs[0]?.NVM_DIR).toBe("/fixture/nvm");
+      expect(observedEnvFiles[0]).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFiles[0]).toContain("export NVM_DIR='/fixture/nvm'");
+      for (const blocked of [
+        "NODE_ENV",
+        "NODE_OPTIONS",
+        "npm_lifecycle_event",
+        "DYLD_INSERT_LIBRARIES",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ELECTRON_RENDERER_URL",
+      ]) {
+        expect(observedEnvs[0]?.[blocked]).toBeUndefined();
+        expect(observedEnvFiles[0]).not.toContain(`export ${blocked}=`);
+      }
+
+      const second = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: second.threadId,
+        input: [{ type: "text", text: "Blocked only" }],
+        shellEnvironment: {
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[1]?.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(observedEnvFiles[1]).toBeUndefined();
+      expect(observedEnvs[1]?.NODE_OPTIONS).toBeUndefined();
+    },
+  );
+
   it("runs a Plan turn in Claude's plan mode and shows its proposal as a plan card", async () => {
     const f = await fixture(async function* (options) {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -3354,7 +4184,14 @@ describe("Claude SDK backend", () => {
       name: "tool rules",
       base: { mcpServers: {} },
       change: () => ({ mcpServers: { pwragent } }),
-      applied: () => ({ allowedTools: [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS] }),
+      applied: () => ({
+        allowedTools: [
+          CLAUDE_MCP_GATEWAY_TOOL,
+          ...CLAUDE_FORGE_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+        ],
+      }),
     }];
 
     it.each(settings)("defers $name and keeps the process for the wake, then relaunches with it", async (setting) => {
@@ -3762,7 +4599,8 @@ describe("Claude SDK backend", () => {
       yield { type: "assistant", parent_tool_use_id: "tool-agent", message: {
         id: "sub", content: [{ type: "text", text: "Reading the SDK." }],
       } } as SDKMessage;
-      yield { type: "system", subtype: "task_progress", task_id: "agent-1", tool_use_id: "tool-agent", description: "Audit the SDK",
+      // A progress frame's description is what the worker is doing now.
+      yield { type: "system", subtype: "task_progress", task_id: "agent-1", tool_use_id: "tool-agent", description: "Searching for query(",
         usage: { total_tokens: 10, tool_uses: 3, duration_ms: 5 }, last_tool_name: "Grep" } as SDKMessage;
       await agentDone.promise;
       yield { type: "system", subtype: "task_notification", task_id: "agent-1", tool_use_id: "tool-agent",
@@ -3789,6 +4627,14 @@ describe("Claude SDK backend", () => {
     }]));
     expect(f.backend.backgroundTaskThreadIds()).toEqual([threadId]);
     expect(f.backend.activeTaskCount(threadId)).toBe(1);
+    // That line is published live and never recorded: the card keeps its task.
+    const activityEvents = () => f.events
+      .filter((event) => event.notification.method === "thread/subAgentActivity/updated")
+      .map((event) => event.notification.params as { threadId: string; activities: unknown[] });
+    await vi.waitFor(() => expect(activityEvents().at(-1)).toEqual({
+      threadId, activities: [{ monitorId: "claude-native:agent-1", activity: "Searching for query(" }],
+    }));
+    expect(f.subAgentRecords.flatMap((record) => record.subAgents)).toHaveLength(1);
     expect(f.subAgentRecords.every((record) => record.threadId === threadId)).toBe(true);
     expect(f.events.filter((event) => event.notification.method === "thread/backgroundTasks/updated")
       .flatMap((event) => (event.notification.params as { tasks: unknown[] }).tasks)).toEqual([]);
@@ -3798,12 +4644,75 @@ describe("Claude SDK backend", () => {
     expect(f.subAgentRecords.flatMap((record) => record.subAgents).at(-1)).toMatchObject({
       monitorId: "claude-native:agent-1", status: "cancelled", lastMessage: "Stopped",
     });
+    // An ended sub-agent is doing nothing now.
+    expect(activityEvents().at(-1)).toEqual({ threadId, activities: [], cleared: ["claude-native:agent-1"] });
     expect(f.backend.backgroundTaskThreadIds()).toEqual([]);
     expect(f.backend.listWaitingTasks(threadId)).toEqual([]);
     expect(f.events.filter((event) => event.notification.method === "turn/completed")).toHaveLength(1);
     expect(f.events.find((event) => event.notification.method === "item/completed"
       && (event.notification.params.item as { id?: string }).id === "tool-agent")?.notification.params)
       .toMatchObject({ turnId: started.turnId, item: { status: "cancelled" } });
+  });
+
+  it("sends only the line of the sub-agent that moved on, however many run", async () => {
+    const agentsDone = Promise.withResolvers<void>();
+    const progress = (taskId: string, description: string) => ({ type: "system", subtype: "task_progress", task_id: taskId,
+      tool_use_id: `tool-${taskId}`, description, usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 }, last_tool_name: "Bash" }) as SDKMessage;
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13de" } as SDKMessage;
+      for (const taskId of ["agent-1", "agent-2", "agent-3"]) {
+        yield { type: "system", subtype: "task_started", task_id: taskId, tool_use_id: `tool-${taskId}`, description: `Audit ${taskId}`,
+          task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true } as SDKMessage;
+        yield progress(taskId, `Reading ${taskId}.ts`);
+      }
+      yield progress("agent-2", "Running ls src");
+      yield { type: "result", subtype: "success", is_error: false, result: "waiting" } as SDKMessage;
+      await agentsDone.promise;
+    });
+    onTestFinished(() => agentsDone.resolve());
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Audit" }] });
+    await f.waitForTurn();
+    const activityEvents = () => f.events
+      .filter((event) => event.notification.method === "thread/subAgentActivity/updated")
+      .map((event) => event.notification.params);
+    // One event per line change, each naming that one line.
+    await vi.waitFor(() => expect(activityEvents()).toEqual([
+      { threadId, activities: [{ monitorId: "claude-native:agent-1", activity: "Reading agent-1.ts" }] },
+      { threadId, activities: [{ monitorId: "claude-native:agent-2", activity: "Reading agent-2.ts" }] },
+      { threadId, activities: [{ monitorId: "claude-native:agent-3", activity: "Reading agent-3.ts" }] },
+      { threadId, activities: [{ monitorId: "claude-native:agent-2", activity: "Running ls src" }] },
+    ]));
+    agentsDone.resolve();
+    await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+    expect(activityEvents().at(-1)).toEqual({ threadId, activities: [],
+      cleared: ["claude-native:agent-1", "claude-native:agent-2", "claude-native:agent-3"] });
+  });
+
+  it("keeps a sub-agent's card and task rows when its activity line cannot be published", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13df" } as SDKMessage;
+      yield { type: "system", subtype: "task_started", task_id: "agent-1", tool_use_id: "tool-agent-1", description: "Audit agent-1",
+        task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true } as SDKMessage;
+      yield { type: "system", subtype: "task_progress", task_id: "agent-1", tool_use_id: "tool-agent-1", description: "Reading a.ts",
+        usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 }, last_tool_name: "Read" } as SDKMessage;
+      yield { type: "system", subtype: "task_notification", task_id: "agent-1", tool_use_id: "tool-agent-1",
+        status: "completed", output_file: "", summary: "Audit done" } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "done" } as SDKMessage;
+    });
+    // The line is live only; losing it must not cost what is recorded or listed.
+    const backend = f.openBackend({ ...f.backendOptions, emit: async (event) => {
+      if (event.notification.method === "thread/subAgentActivity/updated") throw new Error("renderer gone");
+      await f.backendOptions.emit(event);
+    } });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Audit" }] });
+    await vi.waitFor(() => expect(backend.liveSessionThreadIds()).toEqual([]));
+    expect(f.subAgentRecords.flatMap((record) => record.subAgents).at(-1)).toMatchObject({
+      monitorId: "claude-native:agent-1", status: "success",
+    });
+    expect(f.events.filter((event) => event.notification.method === "turn/completed")
+      .map((event) => (event.notification.params as { turn?: { status?: string } }).turn?.status)).toEqual(["completed"]);
   });
 
   it("retries a sub-agent card whose write failed", async () => {
@@ -3837,6 +4746,22 @@ describe("Claude SDK backend", () => {
     await vi.waitFor(() => expect(backend.liveSessionThreadIds()).toEqual([]));
     // The running card failed once, was written on the next event, then ended.
     expect(saved).toEqual(["running", "success"]);
+  });
+
+  it("preserves a sub-agent's settled card when its process closes after a live-set removal", async () => {
+    const f = await fixture(async function* () {
+      const snapshot = { type: "system", subtype: "background_tasks_changed", session_id: "session" } as const;
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000001", tasks: [
+        { task_id: "agent", description: "Check", task_type: "local_agent" },
+      ] };
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000002", tasks: [] };
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    await f.waitForTurn();
+    expect(f.subAgentRecords.flatMap(({ subAgents }) => subAgents.map((card) => card.status)))
+      .toEqual(["running", "success"]);
   });
 
   it("ends a running sub-agent's card when Claude's process ends without settling it", async () => {
@@ -3898,6 +4823,27 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it("drains the pending read when the task follow-up grace expires", async () => {
+    const closed = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "task_started", task_id: "one", description: "Run", is_backgrounded: true } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Started" } as SDKMessage;
+      yield { type: "system", subtype: "task_notification", task_id: "one", status: "completed", summary: "Done" } as SDKMessage;
+      await input.next(); // CLI waits for stdin EOF while PwrAgent awaits its next output.
+      yield { type: "system", subtype: "session_writes_lost", uuid: "00000000-0000-4000-8000-000000000001",
+        session_id: "one", error_code: "ENOSPC", lost: ["transcript"], transcript_session_ids: ["one"] };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 1 });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }], onSessionClosed: closed.resolve });
+    await closed.promise;
+    expect(f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []))
+      .toContainEqual(expect.stringContaining("ENOSPC"));
+    expect(f.events.filter(({ notification }) => notification.method === "turn/completed")).toHaveLength(1);
+  });
+
   it("closes the session when Claude runs no follow-up for a settled task", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -3908,7 +4854,7 @@ describe("Claude SDK backend", () => {
       // The CLI stays connected; nothing else arrives.
       await new Promise<void>(() => {});
     });
-    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50 });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50, exitNoticeDrainMs: 10 });
     const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
     const started = Date.now();
     await backend.startTurn({ threadId, input: [{ type: "text", text: "Sleep" }] });
@@ -3959,7 +4905,12 @@ describe("Claude permission bridge", () => {
   it("pre-allows only the gateway's invocation tool and the forge tools, and only on PwrAgent's own server", () => {
     const server = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
     const allowed = claudeAllowedTools({ pwragent: server, crm: server });
-    expect(allowed).toEqual(["mcp__pwragent__call_mcp_tool", ...CLAUDE_FORGE_TOOLS]);
+    expect(allowed).toEqual([
+      "mcp__pwragent__call_mcp_tool",
+      ...CLAUDE_FORGE_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+    ]);
     expect(allowed).toEqual(expect.arrayContaining([
       "mcp__pwragent__get_forge_status",
       "mcp__pwragent__get_pull_request",
@@ -4195,12 +5146,14 @@ describe("Claude permission bridge", () => {
     });
     await expect(handler("AskUserQuestion", { questions: [{
       question: "Colors?", header: "Colors", multiSelect: true,
-      options: [{ label: "Blue", description: "" }, { label: "Green", description: "" }],
+      options: [{ label: "Blue", description: "", preview: "x".repeat(5000) }, { label: "Green", description: "" }],
     }] }, { signal: new AbortController().signal, toolUseID: "question", requestId: "sdk-request" }))
       .resolves.toMatchObject({ behavior: "allow", updatedInput: { answers: { "Colors?": "Blue, Green" } } });
     expect(request.mock.lastCall![0]).toMatchObject({
       method: "item/tool/requestUserInput",
-      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true }] },
+      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true, options: [
+        { label: "Blue", preview: "x".repeat(4095) + "…" }, { label: "Green" },
+      ] }] },
     });
   });
 });
@@ -4385,13 +5338,13 @@ describe("Claude transcript fidelity", () => {
   });
 
   it("names an MCP call's tool and keeps its arguments and result inside the row", async () => {
-    const sandboxer = "mcp__pwragent_builtin_sandboxer_e96ab96f1443b1279de4ece773af16df__stop_sandbox";
+    const boat = "mcp__pwragent_builtin_boat_e96ab96f1443b1279de4ece773af16df__stop_sandbox";
     const f = await fixture(async function* () {
       yield init;
       yield call("search-1", "ToolSearch", { query: "select:stop_sandbox" });
       yield { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "search-1",
-        content: [{ type: "tool_reference", tool_name: sandboxer }] }] } } as SDKMessage;
-      yield call("stop-1", sandboxer, { sandboxId: "sb_fixture" });
+        content: [{ type: "tool_reference", tool_name: boat }] }] } } as SDKMessage;
+      yield call("stop-1", boat, { sandboxId: "sb_fixture" });
       yield answer("stop-1", "{\"status\":\"archiving\"}");
       yield result;
     });
@@ -4405,20 +5358,20 @@ describe("Claude transcript fidelity", () => {
     expect(group.details).toEqual([
       expect.objectContaining({
         id: "search-1", kind: "command", label: "ToolSearch", status: "completed",
-        command: expect.objectContaining({ rawCommand: "ToolSearch", source: "tool", output: "sandboxer/stop_sandbox" }),
+        command: expect.objectContaining({ rawCommand: "ToolSearch", source: "tool", output: "boat/stop_sandbox" }),
       }),
       expect.objectContaining({
-        id: "stop-1", kind: "command", label: "Used MCP sandboxer/stop_sandbox", status: "completed",
+        id: "stop-1", kind: "command", label: "Used MCP boat/stop_sandbox", status: "completed",
         command: {
-          displayCommand: "sandboxer/stop_sandbox\n{\n  \"sandboxId\": \"sb_fixture\"\n}",
-          rawCommand: "sandboxer/stop_sandbox", source: "tool", output: "{\"status\":\"archiving\"}",
+          displayCommand: "boat/stop_sandbox\n{\n  \"sandboxId\": \"sb_fixture\"\n}",
+          rawCommand: "boat/stop_sandbox", source: "tool", output: "{\"status\":\"archiving\"}",
         },
       }),
     ]);
     const completed = f.events.find((event) => event.notification.method === "item/completed"
       && getNotificationItem(event.notification.params)?.id === "stop-1");
     expect(buildLiveToolDetails(getNotificationItem(completed!.notification.params)!)).toEqual([expect.objectContaining({
-      command: expect.objectContaining({ rawCommand: "sandboxer/stop_sandbox", output: "{\"status\":\"archiving\"}" }),
+      command: expect.objectContaining({ rawCommand: "boat/stop_sandbox", output: "{\"status\":\"archiving\"}" }),
     })]);
   });
 
@@ -4510,6 +5463,173 @@ describe("Claude transcript fidelity", () => {
     ].join("\n"));
   });
 
+  it("publishes the CLI's successful task results in order, live and on replay", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield call("create", "TaskCreate", { subject: "Proposed name" });
+      yield answer("create", "Acknowledged", { task: { id: "7", subject: "Saved name" } });
+      yield call("failed", "TaskUpdate", { taskId: "7", status: "completed" });
+      yield answer("failed", "Task not found", { success: false, taskId: "7", updatedFields: [] });
+      yield call("update", "TaskUpdate", { taskId: "other", status: "completed" });
+      yield answer("update", "Acknowledged", {
+        success: true, taskId: "7", updatedFields: ["status"], statusChange: { from: "pending", to: "in_progress" },
+      });
+      yield call("missing", "TaskList", {});
+      yield answer("missing", "#9 [completed] Never parse display text");
+      yield call("wrong-shape", "TaskList", {});
+      yield answer("wrong-shape", "Listed", { tasks: [{ id: "3", subject: "Invalid", status: "failed" }] });
+      yield call("rejected", "TaskList", {});
+      yield { type: "user", parent_tool_use_id: null, tool_use_result: { tasks: [] },
+        message: { content: [{ type: "tool_result", tool_use_id: "rejected", is_error: true, content: "Rejected" }] } } as SDKMessage;
+      yield call("list", "TaskList", {});
+      yield answer("list", "Listed", { tasks: [{ id: "3", subject: "Actual list", status: "completed", blockedBy: [] }] });
+      yield call("delete", "TaskUpdate", {});
+      yield answer("delete", "Updated", {
+        success: true, taskId: "3", updatedFields: ["deleted"], statusChange: { from: "completed", to: "deleted" },
+      });
+      yield call("new", "TaskCreate", {});
+      yield answer("new", "Created", { task: { id: "9", subject: "Temporary" } });
+      yield call("clear", "TaskList", {});
+      yield answer("clear", "No tasks", { tasks: [] });
+      yield call("confirm", "TaskList", {});
+      yield answer("confirm", "Still empty", { tasks: [] });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const plans = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? [notification.params.plan] : []);
+    expect(plans).toEqual([
+      { steps: [{ step: "Saved name", status: "pending" }] },
+      { steps: [{ step: "Saved name", status: "in_progress" }] },
+      { steps: [{ step: "Actual list", status: "completed" }] },
+      { steps: [] },
+      { steps: [{ step: "Temporary", status: "pending" }] },
+      { steps: [] },
+    ]);
+    expect((await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "plan"))
+      .toMatchObject([{ steps: [] }]);
+  });
+
+  it("bounds cumulative checklist bytes through replay, Federation, IPC and the context bridge", async () => {
+    const count = 40;
+    const stringify = JSON.stringify;
+    let serializedSteps = 0;
+    const serialization = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+      if (value?.type === "plan" && Array.isArray(value.steps)) serializedSteps += value.steps.length;
+      return stringify(value, ...args);
+    });
+    onTestFinished(() => serialization.mockRestore());
+    const f = await fixture(async function* () {
+      yield init;
+      for (let i = 0; i < count; i++) {
+        yield call(`call-${i}`, "TaskCreate", {});
+        yield answer(`call-${i}`, "Created", { task: { id: String(i), subject: `Task ${i}` } });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const lines = (await readFile(path.join(f.root, `${threadId}.jsonl`), "utf8")).trimEnd().split("\n");
+    const bytes = lines.filter((line) => JSON.parse(line).id === `plan:${turnId}`)
+      .reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    expect(bytes).toBeLessThan(300 * count);
+    expect(serializedSteps).toBeLessThanOrEqual(count);
+    const steps = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? (notification.params.plan as { steps: object[] }).steps : []);
+    expect(new Set(steps).size).toBe(count);
+    const sender = new FederationAccountingStream();
+    const receiver = new FederationAccountingStream();
+    let wireBytes = 0;
+    let ipcBytes = 0;
+    let bridgeBytes = 0;
+    let sequence = 0;
+    let deliver!: (frame: PlanStreamFrame) => void;
+    const preload = subscribeToDecodedAgentEvents((listener) => {
+      deliver = listener;
+      return () => undefined;
+    });
+    const frames = subscribeToAgentEventFrames(preload);
+    const renderer = subscribeToDecodedAgentEvents((listener) => frames((frame) => {
+      const serialized = JSON.stringify(frame);
+      bridgeBytes += Buffer.byteLength(serialized);
+      listener(JSON.parse(serialized));
+    }));
+    let rendered: AgentEvent | undefined;
+    const unsubscribe = renderer((event) => { rendered = event; });
+    const contents = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      send: (_channel: string, frame: PlanStreamFrame, generation: string) => {
+        expect(generation).toBe("document");
+        ipcBytes += Buffer.byteLength(JSON.stringify([frame, generation]));
+        deliver(structuredClone(frame));
+      },
+    }) as unknown as WebContents;
+    startRendererPlanStream(contents, "document");
+    onTestFinished(() => { unsubscribe(); forgetRendererAgentEvents(contents); });
+    for (const event of f.events.filter(({ notification }) => notification.method === "turn/plan/updated")) {
+      const wire = JSON.stringify(sender.encode(event, { epoch: "tasks", sequence: ++sequence }, true));
+      wireBytes += Buffer.byteLength(wire);
+      const remote = receiver.decode(JSON.parse(wire));
+      expect(remote).toEqual(event);
+      deliverRendererAgentEvent(contents, remote!, true);
+      expect(rendered).toEqual(event);
+    }
+    expect(sequence).toBe(count);
+    expect(wireBytes).toBeLessThan(500 * count);
+    expect(ipcBytes).toBeLessThan(500 * count);
+    expect(bridgeBytes).toBeLessThan(500 * count);
+    const cold = new ClaudeSessionStore(f.root);
+    expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
+      .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));
+  });
+
+  it("resumes checklist IDs from saved history when the next CLI only acknowledges a status", async () => {
+    const f = await fixture(async function* (options) {
+      yield init;
+      if (!options.resume) {
+        yield call("first", "TaskCreate", {});
+        yield answer("first", "Created", { task: { id: "1", subject: "Cross-turn sample" } });
+      } else {
+        yield call("later", "TaskUpdate", {});
+        yield answer("later", "Updated", {
+          success: true, taskId: "1", updatedFields: ["status"], statusChange: { from: "pending", to: "completed" },
+        });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Track tasks" }];
+    await f.backend.startTurn({ threadId, input });
+    await f.waitForTurn();
+    await f.backend.close();
+    const reopened = f.openBackend({ ...f.backendOptions, store: new ClaudeSessionStore(f.root) });
+    await reopened.startTurn({ threadId, input });
+    await f.waitForTurn();
+    const plans = (await reopened.readThread(threadId)).entries.filter((entry) => entry.type === "plan");
+    expect(plans.map(({ steps }) => steps)).toEqual([
+      [{ step: "Cross-turn sample", status: "pending" }],
+      [{ step: "Cross-turn sample", status: "completed" }],
+    ]);
+  });
+
+  it("forwards a CLI URL completion with its server-scoped identity", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield { type: "system", subtype: "elicitation_complete", mcp_server_name: "deploy",
+        elicitation_id: "same-id", session_id: init.session_id, uuid: "90f40395-fd0a-4acb-9204-8006b15b73ae" } as SDKMessage;
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Finish sign-in" }] });
+    await f.waitForTurn();
+    expect(f.events.map(({ notification }) => notification)).toContainEqual({
+      method: "mcpServer/elicitation/complete", params: { threadId, serverName: "deploy", elicitationId: "same-id" },
+    });
+  });
+
   it("keeps an emptied TodoWrite list as a tool row rather than an empty plan", async () => {
     const f = await fixture(async function* () {
       yield init;
@@ -4578,6 +5698,80 @@ describe("Claude transcript fidelity", () => {
     expect(group.details.find((detail) => detail.id === "fetch-1")).toMatchObject({ url: "https://example.com/docs", status: "completed" });
   });
 
+  it("keeps returned files with their producing call through task settlement and replay", async () => {
+    const link = { uri: "reports://files/result", name: "report.csv" };
+    const f = await fixture(async function* () {
+      yield init;
+      const foreground = { ...call("first", "mcp__alpha__reports__report", {}),
+        tool_use_meta: [{ id: "first", tool_name: "report", server_display_name: "Reports" }],
+      };
+      yield foreground;
+      yield call("second", "mcp__beta__report", {});
+      yield answer("second", "Waiting", { backgroundTaskId: "job" });
+      yield answer("first", "Foreground output", { resourceLinks: [link, {}, link] });
+      const notification = { type: "system", subtype: "task_notification", task_id: "job",
+        status: "completed", tool_use_id: "second", summary: "Background output", output_file: "/tmp/log",
+        resource_links: [link, link] } as SDKMessage;
+      yield notification;
+      yield notification;
+      yield call("ordinary", "Read", { file_path: "/tmp/notes" });
+      yield answer("ordinary", "Notes", { resourceLinks: [link], method: "project_write", present_to_user: true });
+      yield call("routine", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("routine", "Saved", { method: "project_write", path: "notes.md", doc_uuid: "notes" });
+      yield call("presented", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("presented", "Saved", { method: "project_write", present_to_user: true, path: "deliverable.md", doc_uuid: "doc" });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Generate reports" }] });
+    await f.waitForTurn();
+    const details = (await f.backend.readThread(threadId)).entries.flatMap((entry) => entry.type === "activity" ? entry.details : []);
+    expect(details.find((detail) => detail.id === "first")).toMatchObject({
+      command: { output: "Foreground output" }, outputFiles: [{ kind: "resource", server: "alpha__reports", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "second")).toMatchObject({
+      command: { output: "Waiting\n\nBackground output" }, outputFiles: [{ kind: "resource", server: "beta", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "ordinary")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "routine")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "presented")).toMatchObject({
+      outputFiles: [{ kind: "projectDocument", documentId: "doc", name: "deliverable.md" }],
+    });
+  });
+
+  it("routes late MCP files to the saved turn when another turn is running", async () => {
+    const notification = { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "old-call",
+      status: "completed", summary: "Files ready", output_file: "", resource_links: [{ name: "Summary", uri: "reports:1" }],
+    } as SDKMessage;
+    let firstPrompt = true;
+    const f = await fixture(async function* (_options, prompt) {
+      yield init;
+      for await (const message of prompt) {
+        if (firstPrompt) {
+          firstPrompt = false;
+          yield call("old-call", "mcp__reports__generate", {});
+          yield answer("old-call", "Accepted");
+        } else {
+          yield call("new-call", "mcp__other__generate", {});
+          yield answer("new-call", "Done");
+          yield notification;
+          yield notification;
+        }
+        yield { ...result, user_message_uuids: [message.uuid] } as SDKMessage;
+      }
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const first = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "first" }] });
+    await f.waitForTurn();
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "second" }] });
+    await f.waitForTurn();
+    const row = (await f.backend.readThread(threadId)).entries.find((entry) => entry.id === "old-call");
+    expect(row).toMatchObject({ turn: { id: first.turnId }, details: [{
+      command: { output: "Accepted\n\nFiles ready" },
+      outputFiles: [{ kind: "resource", server: "reports", name: "Summary", uri: "reports:1" }],
+    }] });
+  });
+
   it("links a published artifact instead of showing the result's instructions", async () => {
     const page = "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt";
     const f = await fixture(async function* () {
@@ -4609,11 +5803,30 @@ describe("Claude transcript fidelity", () => {
     const [group] = (await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "activity");
     if (group?.type !== "activity") throw new Error("Expected the tools' row");
     expect(group.details.find((detail) => detail.id === "publish-1")).toEqual({
-      id: "publish-1", kind: "write", label: "Published Settings screen", url: page, status: "completed",
+      id: "publish-1",
+      kind: "write",
+      label: "Published Settings screen",
+      url: page,
+      artifact: {
+        id: "630f38d3-9e88-4301-bf28-0d6e5f81bd5b",
+        url: page,
+        title: "Settings screen",
+        change: "created",
+      },
+      status: "completed",
     });
     expect(group.details.some((detail) => detail.id === "publish-1:output")).toBe(false);
     expect(group.details.filter((detail) => detail.id.startsWith("create-1"))).toEqual([{
-      id: "create-1", kind: "write", label: "Published Canvas", url: page, status: "completed",
+      id: "create-1",
+      kind: "write",
+      label: "Published Canvas",
+      url: page,
+      artifact: {
+        url: page,
+        title: "Canvas",
+        change: "created",
+      },
+      status: "completed",
     }]);
     expect(group.details.find((detail) => detail.id === "read-1")).toMatchObject({ label: "Read Settings screen", url: page });
     // A read's raw HTML is for the model; a listing is for the operator.
@@ -4674,8 +5887,11 @@ describe("Claude transcript fidelity", () => {
       expect(f.events.find((event) => event.notification.method === "warning")?.notification).toMatchObject({
         params: { message: text, presentation: "activity-only" },
       });
-      expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001"))
-        .toMatchObject({ summary: text, status: "completed" });
+      const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001");
+      expect(stored).toMatchObject({ summary: text, status: "completed" });
+      // The live transcript shows the stored row itself, not a second form of it.
+      expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+        .toMatchObject({ entry: stored });
       expect(f.events.some((event) => event.notification.method === "turn/completed")).toBe(false);
     } finally {
       resume.resolve();
@@ -4797,8 +6013,10 @@ describe("Claude transcript fidelity", () => {
       params: { message: expect.stringContaining("Waiting for Claude to continue"), presentation: "activity-only" },
     });
     expect(f.events.filter((event) => event.notification.method === "warning")).toHaveLength(1);
-    expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited"))
-      .toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited");
+    expect(stored).toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+      .toMatchObject({ entry: stored });
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
@@ -4820,7 +6038,16 @@ describe("Claude transcript fidelity", () => {
     await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Work" }] });
     await f.waitForTurn();
     expect(f.events.find((event) => event.notification.method === "thread/compacted")?.notification.params)
-      .toEqual({ threadId, itemId: "boundary-1" });
+      .toEqual({ threadId, itemId: "notice:boundary-1" });
+    // The usage ledger keeps one marker per item id; two ids for one boundary
+    // would record two compactions.
+    expect(new Set(f.events.flatMap((event) => readThreadCompactionBoundary(event)?.itemId ?? [])))
+      .toEqual(new Set(["notice:boundary-1"]));
+    // The live row carries the stored row's id, so a later read replaces it in place.
+    expect(f.events.find((event) => event.notification.method === "item/completed"
+      && (event.notification.params as { item: { type: string } }).item.type === "contextCompaction")
+      ?.notification.params)
+      .toMatchObject({ threadId, item: { id: "notice:boundary-1", text: "180,000 → 12,000 tokens, automatically" } });
     const warnings = f.events.filter((event) => event.notification.method === "warning").map((event) => event.notification.params);
     expect(warnings).toEqual([
       { threadId, message: "Claude is compacting the conversation.", presentation: "activity-only" },
@@ -4830,7 +6057,10 @@ describe("Claude transcript fidelity", () => {
     expect(activities.map((entry) => entry.type === "activity" ? entry.summary : "")).toEqual([
       "Read a.ts", "Compacted context", "Read b.ts",
     ]);
-    expect(activities[1]).toMatchObject({ details: [{ label: "180,000 → 12,000 tokens, automatically" }] });
+    expect(activities[1]).toMatchObject({
+      id: "notice:boundary-1",
+      details: [{ id: "notice:boundary-1:detail", kind: "read", label: "180,000 → 12,000 tokens, automatically" }],
+    });
   });
 });
 
@@ -4908,6 +6138,141 @@ describe("Claude thread rewind", () => {
     await f.waitForTurn();
     expect(f.queries.at(-1)).toMatchObject({ resume: SDK_SESSION, resumeSessionAt: "assistant-1" });
     expect((await f.store.read(threadId)).resumeSessionAt).toBeUndefined();
+  });
+
+  it("forks from an earlier reply: keeps that turn, resumes Claude after it, and leaves the source alone", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt", "Third prompt"]);
+
+    const { threadId } = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[0],
+    });
+
+    expect((await f.backend.readThread(threadId)).entries.map((entry) => entry.id))
+      .toEqual([`user:${turnIds[0]}`, "answer-1"]);
+    const stored = await f.store.read(threadId);
+    expect(stored).toMatchObject({ forkFromSdkSessionId: SDK_SESSION, resumeSessionAt: "assistant-1" });
+    expect((await f.backend.readThread(sourceId)).entries).toHaveLength(6);
+
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Another way" }] });
+    await f.waitForTurn();
+    expect(f.queries.at(-1)).toMatchObject({ resume: SDK_SESSION, resumeSessionAt: "assistant-1", forkSession: true });
+  });
+
+  it("forks before a turn, and forks the whole thread from its last turn", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt"]);
+
+    const before = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", beforeTurnId: turnIds[1],
+    });
+    expect((await f.store.read(before.threadId)).resumeSessionAt).toBe("assistant-1");
+
+    const whole = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[1],
+    });
+    expect((await f.backend.readThread(whole.threadId)).entries).toHaveLength(4);
+    expect((await f.store.read(whole.threadId)).resumeSessionAt).toBeUndefined();
+
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", beforeTurnId: turnIds[0],
+    })).rejects.toThrow("Nothing comes before this turn");
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: "turn-missing",
+    })).rejects.toThrow("does not have the turn");
+  });
+
+  /**
+   * Fork from here, chained: a fork of a fork that has sent nothing yet still
+   * continues the source's Claude session, at the point its own cut left. The
+   * promise: every fork keeps exactly the turns up to the one it ends at, and
+   * its first turn resumes Claude right after that turn's reply.
+   */
+  type ForkStep = { from: number; kind: "last" | "before"; turn: number };
+  type ForkScenario = { turns: number; forks: ForkStep[]; sendIn: number };
+
+  async function replayForkChain(scenario: ForkScenario) {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(
+      f, Array.from({ length: scenario.turns }, (_, index) => `Prompt ${index + 1}`),
+    );
+    const turnEntries = (kept: number) => turnIds.slice(0, kept).flatMap((turnId, index) => [`user:${turnId}`, `answer-${index + 1}`]);
+    // Each thread that has sent nothing, with how many of the source's turns it keeps.
+    const threads = [{ id: sourceId, kept: scenario.turns }];
+    const forks: Array<{ id: string; kept: number }> = [];
+    for (const [step, fork] of scenario.forks.entries()) {
+      const from = threads[fork.from % threads.length]!;
+      const index = fork.turn % from.kept;
+      const kept = fork.kind === "last" ? index + 1 : index;
+      const request = {
+        sourceThreadId: from.id, cwd: f.root, executionMode: "default" as const,
+        ...(fork.kind === "last" ? { lastTurnId: turnIds[index] } : { beforeTurnId: turnIds[index] }),
+      };
+      if (kept === 0) {
+        await expect(f.backend.forkThread(request), `step ${step}`).rejects.toThrow("Nothing comes before this turn");
+        continue;
+      }
+      const { threadId } = await f.backend.forkThread(request);
+      const stored = await f.store.read(threadId);
+      expect({
+        step,
+        entries: (await f.backend.readThread(threadId)).entries.map((entry) => entry.id),
+        forkFrom: stored.forkFromSdkSessionId,
+        resumeAt: stored.resumeSessionAt,
+      }).toEqual({
+        step,
+        entries: turnEntries(kept),
+        forkFrom: SDK_SESSION,
+        resumeAt: kept === scenario.turns ? undefined : `assistant-${kept}`,
+      });
+      threads.push({ id: threadId, kept });
+      forks.push({ id: threadId, kept });
+    }
+    // The fork's first turn continues Claude's conversation where it was cut.
+    const sent = forks[scenario.sendIn % Math.max(forks.length, 1)];
+    if (!sent) return;
+    await f.backend.startTurn({ threadId: sent.id, input: [{ type: "text", text: "Another way" }] });
+    await f.waitForTurn();
+    const resumed = f.queries.at(-1)!;
+    expect({ resume: resumed.resume, resumeSessionAt: resumed.resumeSessionAt, forkSession: resumed.forkSession }).toEqual({
+      resume: SDK_SESSION,
+      resumeSessionAt: sent.kept === scenario.turns ? undefined : `assistant-${sent.kept}`,
+      forkSession: true,
+    });
+  }
+
+  it("keeps a fork of an unsent fork at its own cut", async () => {
+    // Fork through turn 2 of 3, then fork that fork before its turn 2.
+    await replayForkChain({ turns: 3, forks: [{ from: 0, kind: "last", turn: 1 }, { from: 1, kind: "before", turn: 1 }], sendIn: 1 });
+  });
+
+  it("forks chains of unsent forks at the turn each one names", async () => {
+    const scenario: fc.Arbitrary<ForkScenario> = fc.record({
+      turns: fc.integer({ min: 1, max: 4 }),
+      forks: fc.array(
+        fc.record({ from: fc.nat(), kind: fc.constantFrom("last" as const, "before" as const), turn: fc.nat() }),
+        { minLength: 1, maxLength: 4 },
+      ),
+      sendIn: fc.nat(),
+    });
+    await fc.assert(fc.asyncProperty(scenario, replayForkChain), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+
+  it("refuses a fork from a reply whose next prompt Claude's conversation no longer has", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: vi.fn(async () => []), getSessionInfo: vi.fn(async () => ({})) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt"]);
+
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[0],
+    })).rejects.toThrow("cannot fork from here");
   });
 
   it("keeps the last observed context across a rewind and an unavailable probe after resuming", async () => {
@@ -5529,5 +6894,446 @@ describe("Claude history turn ends", () => {
     for (const entry of forked) expect(entry.turn).toMatchObject({ id: turnId, status: "completed" });
     // The fork's copy is self-contained: each entry carries the stamp.
     expect((await historyLines(f.root, threadId)).every((line) => line.type !== "pwragent_turn_end")).toBe(true);
+  });
+
+  it("prioritizes explicit API authMethod over stale planLimits and rejects expired/unauthenticated sessions in promptCacheTier", async () => {
+    const f = await fixture();
+    const internals = f.backend as unknown as {
+      installation: { authStatus: string; authMethod?: string };
+      authObservation: { expired: boolean };
+      planLimits: { snapshot: (provider: string) => { plan?: string } | undefined };
+    };
+    const snapshotSpy = vi.spyOn(internals.planLimits, "snapshot");
+
+    // Explicit API/gateway/external authMethod must return "api" even when stale planLimits exist.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.authObservation.expired = false;
+    for (const authMethod of ["api-key", "gateway", "external"] as const) {
+      internals.installation = { authStatus: "signed-in", authMethod };
+      expect(f.backend.promptCacheTier()).toBe("api");
+    }
+
+    // Explicit claude-account returns "subscription".
+    snapshotSpy.mockReturnValue(undefined);
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    // Sign-in-required or expired session must return undefined even with planLimits/authMethod present.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.installation = { authStatus: "sign-in-required", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    internals.authObservation.expired = true;
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    // Absent authMethod falls back to planLimits only while signed in and not expired.
+    internals.authObservation.expired = false;
+    internals.installation = { authStatus: "signed-in" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    snapshotSpy.mockReturnValue(undefined);
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+  });
+
+  it("streams and replays Claude thinking and redacted_thinking blocks without duplicating persisted rows", async () => {
+    const midTurnGate = Promise.withResolvers<void>();
+    const thinkingStarted = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_reason_1" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Step 1: " },
+      } } as SDKMessage;
+      thinkingStarted.resolve();
+      await midTurnGate.promise;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "check files." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "opaque-sig" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 0,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "thinking", thinking: "Step 1: check files.", signature: "opaque-sig" }],
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "EoMBCkYsecret==" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 1,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "redacted_thinking", data: "EoMBCkYsecret==" }],
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 2, content_block: { type: "text", text: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Final answer." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 2,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "text", text: "Final answer." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Final answer." } as SDKMessage;
+    });
+    releaseBeforeBackendClose.push(() => midTurnGate.resolve());
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Think first" }] });
+
+    await thinkingStarted.promise;
+    const midTurnReplay = await f.backend.readThread(threadId);
+    expect(midTurnReplay.entries.find((entry) => entry.type === "reasoning")).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:0",
+      status: "in_progress",
+      summary: [],
+      content: ["Step 1: "],
+      turn: { id: turnId, status: "in_progress" },
+    });
+
+    midTurnGate.resolve();
+    await f.waitForTurn();
+
+    const reasoningEvents = f.events
+      .map((event) => event.notification)
+      .filter((notification) =>
+        notification.method === "item/reasoning/textDelta"
+        || ((notification.method === "item/started" || notification.method === "item/completed")
+          && (notification.params.item as { type?: unknown } | undefined)?.type === "reasoning"),
+      );
+    expect(reasoningEvents).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId,
+          turnId,
+          item: { id: "reasoning:msg_reason_1:0", type: "reasoning", summary: [], content: [] },
+        },
+      },
+      {
+        method: "item/reasoning/textDelta",
+        params: { threadId, turnId, itemId: "reasoning:msg_reason_1:0", contentIndex: 0, delta: "Step 1: " },
+      },
+      {
+        method: "item/reasoning/textDelta",
+        params: { threadId, turnId, itemId: "reasoning:msg_reason_1:0", contentIndex: 0, delta: "check files." },
+      },
+      expect.objectContaining({
+        method: "item/completed",
+        params: expect.objectContaining({
+          threadId,
+          turnId,
+          item: expect.objectContaining({
+            id: "reasoning:msg_reason_1:0",
+            type: "reasoning",
+            summary: [],
+            content: ["Step 1: check files."],
+          }),
+        }),
+      }),
+      {
+        method: "item/started",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: "reasoning:msg_reason_1:1",
+            type: "reasoning",
+            summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+            content: [],
+          },
+        },
+      },
+      expect.objectContaining({
+        method: "item/completed",
+        params: expect.objectContaining({
+          threadId,
+          turnId,
+          item: expect.objectContaining({
+            id: "reasoning:msg_reason_1:1",
+            type: "reasoning",
+            summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+            content: [],
+          }),
+        }),
+      }),
+    ]);
+
+    const replay = await f.backend.readThread(threadId);
+    expect(replay.entries.map((entry) => [entry.type, entry.id])).toEqual([
+      ["message", `user:${turnId}`],
+      ["reasoning", "reasoning:msg_reason_1:0"],
+      ["reasoning", "reasoning:msg_reason_1:1"],
+      ["message", "msg_reason_1"],
+    ]);
+    expect(replay.entries[1]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:0",
+      status: "completed",
+      summary: [],
+      content: ["Step 1: check files."],
+      turn: { id: turnId, status: "completed" },
+    });
+    expect(replay.entries[2]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:1",
+      status: "completed",
+      summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+      content: [],
+      turn: { id: turnId, status: "completed" },
+    });
+    expect(JSON.stringify(f.events)).not.toContain("EoMBCkYsecret==");
+    expect(JSON.stringify(replay)).not.toContain("EoMBCkYsecret==");
+
+    // Assistant confirmation after content_block_stop must not write duplicate history lines.
+    const lines = await historyLines(f.root, threadId);
+    expect(lines.filter((line) => line.type === "reasoning").map((line) => line.id)).toEqual([
+      "reasoning:msg_reason_1:0",
+      "reasoning:msg_reason_1:1",
+    ]);
+  });
+
+  it("settles active streaming thinking on turn cancellation and drops empty thinking blocks", async () => {
+    const started = Promise.withResolvers<void>();
+    const f = await fixture(async function* (options) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_cancel" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Partial reasoning" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      started.resolve();
+      await new Promise<void>((resolve) => {
+        options.abortController?.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Cancel me" }] });
+    const { turnId } = turn;
+    await started.promise;
+    await f.backend.interruptTurn(turn);
+    await f.waitForTurn();
+
+    const replay = await f.backend.readThread(threadId);
+    const reasonings = replay.entries.filter((entry) => entry.type === "reasoning");
+    expect(reasonings).toHaveLength(1);
+    expect(reasonings[0]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_cancel:0",
+      status: "completed",
+      summary: [],
+      content: ["Partial reasoning"],
+      turn: { id: turnId, status: "cancelled" },
+    });
+
+    const completedIndices = f.events
+      .map((event, index) => ({ method: event.notification.method, item: (event.notification.params as { item?: { type?: string; id?: string } }).item, index }))
+      .filter((entry) => entry.method === "item/completed" && entry.item?.type === "reasoning");
+    const cancelIndex = f.events.findIndex((event) => event.notification.method === "turn/cancelled");
+    expect(completedIndices.map((entry) => entry.item?.id)).toEqual([
+      "reasoning:msg_cancel:0",
+      "reasoning:msg_cancel:1",
+    ]);
+    expect(completedIndices.every((entry) => entry.index < cancelIndex)).toBe(true);
+  });
+
+  it("does not count a lone thinking block as an answered response when result text is empty", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_only_thinking", content: [{ type: "thinking", thinking: "Thinking without replying.", signature: "sig" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "" } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Answer me" }] });
+    await f.waitForTurn();
+
+    expect(f.events.at(-1)?.notification).toMatchObject({
+      method: "turn/failed",
+      params: {
+        turn: { error: { message: "Claude completed without a response or any tool activity. Try sending the message again." } },
+      },
+    });
+    const replay = await f.backend.readThread(threadId);
+    expect(replay.entries.filter((entry) => entry.type === "reasoning")).toEqual([
+      expect.objectContaining({
+        id: "reasoning:msg_only_thinking:0",
+        status: "completed",
+        content: ["Thinking without replying."],
+      }),
+    ]);
+  });
+
+  it("preserves live/replay order when streamed text precedes or follows truncated thinking blocks", async () => {
+    // Shrunk MBT counterexamples #2, #3, and #4:
+    // - msg_0: text_delta precedes a thinking block completed before combined assistant frame
+    // - msg_1: truncated thinking precedes streamed text_delta, settled when msg_2 starts
+    // - msg_2: truncated text_delta followed by empty thinking and final assistant text
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      // msg_0: streamed text before thinking (combined assistant frame arrives after both)
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_0" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Preface." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "Mid-message thought." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 1 } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_0",
+        content: [
+          { type: "text", text: "Preface." },
+          { type: "thinking", thinking: "Mid-message thought.", signature: "sig" },
+        ],
+      } } as SDKMessage;
+
+      // msg_1: truncated thinking followed by streamed text, no stops or assistant frame
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_1" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Truncated thought." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Truncated text." } } } as SDKMessage;
+
+      // msg_2: empty thinking followed by final assistant message
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_2" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_final", content: [{ type: "text", text: "Done." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Order test" }] });
+    await f.waitForTurn();
+
+    const expectedOrder = [
+      ["message", `user:${turnId}`],
+      ["message", "msg_0"],
+      ["reasoning", "reasoning:msg_0:0"],
+      ["reasoning", "reasoning:msg_1:0"],
+      ["message", "msg_1"],
+      ["message", "msg_final"],
+    ];
+    const warmReplay = await f.backend.readThread(threadId);
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    expect(warmReplay.entries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+  });
+
+  it("keeps active non-empty thinking ahead of a mid-thinking steerTurn in live, warm, and cold replay while leaving empty thinking unpersisted", async () => {
+    const thinkingActive = Promise.withResolvers<void>();
+    const afterSteer = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_steer" },
+      } } as SDKMessage;
+      // Block 0: non-empty thinking streaming when the steer arrives.
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Pre-steer thought. " },
+      } } as SDKMessage;
+      // Block 1: empty omitted thinking active at the same time must NOT be flushed to disk.
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      thinkingActive.resolve();
+      await afterSteer.promise;
+      const steered = await input.next();
+      const steerUuid = !steered.done ? steered.value.uuid : undefined;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Finished." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 0,
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 1,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_steer",
+        content: [
+          { type: "thinking", thinking: "Pre-steer thought. Finished.", signature: "sig" },
+          { type: "thinking", thinking: "", signature: "sig2" },
+          { type: "text", text: "Handled steer." },
+        ],
+      } } as SDKMessage;
+      yield {
+        type: "result", subtype: "success", is_error: false, result: "Handled steer.",
+        ...(steerUuid ? { user_message_uuids: [steerUuid] } : {}),
+      } as SDKMessage;
+    });
+    releaseBeforeBackendClose.push(() => afterSteer.resolve());
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Start work" }] });
+    await thinkingActive.promise;
+
+    await f.backend.steerTurn({
+      threadId,
+      expectedTurnId: turn.turnId,
+      input: [{ type: "text", text: "Pivot now" }],
+    });
+    const midTurn = await f.backend.readThread(threadId);
+    const steerEntry = midTurn.entries.find(
+      (entry) => entry.type === "message" && entry.role === "user" && entry.text === "Pivot now",
+    );
+    expect(steerEntry).toBeDefined();
+    // Even mid-turn, the pre-steer reasoning stays ahead of the steer user message.
+    expect(midTurn.entries.map((entry) => entry.id)).toEqual([
+      `user:${turn.turnId}`,
+      "reasoning:msg_steer:0",
+      steerEntry!.id,
+      "reasoning:msg_steer:1",
+    ]);
+
+    afterSteer.resolve();
+    await f.waitForTurn();
+
+    const expectedOrder = [
+      ["message", `user:${turn.turnId}`],
+      ["reasoning", "reasoning:msg_steer:0"],
+      ["message", steerEntry!.id],
+      ["message", "msg_steer"],
+    ];
+    const warmReplay = await f.backend.readThread(threadId);
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    expect(warmReplay.entries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries[1]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_steer:0",
+      status: "completed",
+      content: ["Pre-steer thought. Finished."],
+      turn: { id: turn.turnId, status: "completed" },
+    });
   });
 });

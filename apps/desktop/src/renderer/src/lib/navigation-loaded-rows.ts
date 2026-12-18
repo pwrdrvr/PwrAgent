@@ -13,12 +13,22 @@ import { threadSummaryIdentityKey } from "./federated-thread-events";
 /** Owner descriptors plus independently loaded configuration or a viewer-local launchpad. */
 export type NavigationDirectoryView = Pick<NavigationDirectoryRow,
   "key" | "kind" | "label" | "path" | "repositoryKey" | "repositoryKeys" | "localAvailability" | "pinnedRank"
-  | "directoryThreadsCollapsed" | "forgeAutomation" | "peerProject" | "checkoutPaths"
+  | "directoryThreadsCollapsed" | "settledCollapsed" | "snoozedCollapsed" | "forgeAutomation" | "peerProject" | "checkoutPaths" | "ownerMembershipRevision"
 > & {
   counts?: NavigationCounts;
   pinnedRootCount?: number;
   unpinnedRootCount?: number;
   unpinnedThreadCount?: number;
+  settledRootCount?: number;
+  settledThreadCount?: number;
+  settledUnpinnedRootCount?: number;
+  settledUnpinnedThreadCount?: number;
+  snoozedRootCount?: number;
+  snoozedThreadCount?: number;
+  snoozedPinnedRootCount?: number;
+  snoozedUnpinnedRootCount?: number;
+  snoozedUnpinnedThreadCount?: number;
+  nextSnoozeWakeAt?: number;
   latestUpdatedAt?: number;
   launchpadPresent?: boolean;
   launchpadBackend?: NavigationDirectoryRow["launchpadBackend"];
@@ -28,7 +38,7 @@ export type NavigationDirectoryView = Pick<NavigationDirectoryRow,
 
 export type NavigationPresentedThread = NavigationThreadSummary & Partial<Pick<NavigationRow,
   "ref" | "rowRevision" | "ordinaryChildCount" | "viewerChildCount" | "nativeSubAgentGroupPresent" | "nativeSubAgentCount"
-  | "prsTruncated" | "prCount"
+  | "prsTruncated" | "prCount" | "linkedDirectoriesTruncated"
 >> & {
   ownerOrdinaryChildCount?: number;
   /** Last accepted owner order; null withdraws it, undefined has not observed it. Never membership. */

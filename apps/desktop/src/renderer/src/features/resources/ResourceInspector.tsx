@@ -71,13 +71,16 @@ export function ResourceInspector(props: {
   onIntent: (intent: ResourceInspectorIntent) => void;
   onOpenThread: (thread: ResourceThreadRef) => void;
   /** The snapshot viewer's instance: its own threads are local links. */
+  missingResourceId?: string;
   localInstanceId?: string;
 }): ReactElement {
   const item = props.item;
   if (!item) {
     return (
       <aside aria-label="Resource detail" className="resources-inspector resources-inspector--empty">
-        <p>Select a resource to see its holder, queue and instructions.</p>
+        <p>{props.missingResourceId
+          ? <>This window’s resource list does not include <code>{props.missingResourceId}</code>.</>
+          : "Select a resource to see its holder, queue and instructions."}</p>
       </aside>
     );
   }
@@ -155,7 +158,7 @@ export function ResourceInspector(props: {
         />
 
         {usage ? (
-          <Section title="Last 30 minutes" aside={`peak ${usage.peakHeld} held · ${usage.peakWaiting} waiting`}>
+          <Section title="Last 30 minutes" aside={`peak ${usage.peakHeld} held · ${usage.peakWaiting} waiting${usage.peakBusy === undefined ? "" : ` · ${usage.peakBusy} busy`}`}>
             <ResourceUsageChart chart={usage} unitLabel={unitLabel} />
           </Section>
         ) : null}
@@ -185,7 +188,7 @@ export function ResourceInspector(props: {
             <p className="resources-note">
               {`The first request needs ${firstRequest} ${unitLabel}s. ${free} free now. `}
               {queueOrder === "backfill"
-                ? "Shorter requests that fit without delaying #1 can backfill."
+                ? "Requests that fit can backfill if they delay #1 by no more than its remaining wait, never past the time #1 has waited as long as its own hold."
                 : "Later requests wait behind it."}
             </p>
           ) : null}
@@ -443,7 +446,7 @@ function StateCallout(props: {
 /** How the resource starts queued requests, in the operator's words. */
 export function queueOrderLabel(order: ResourceQueueOrder): string {
   return order === "backfill"
-    ? "Backfill: a later request that fits starts early if it can't delay the first"
+    ? "Backfill: a later request that fits starts early if it delays the first by no more than its remaining wait, never past the time the first has waited as long as its own hold"
     : "First in, first out: only the first request can start";
 }
 

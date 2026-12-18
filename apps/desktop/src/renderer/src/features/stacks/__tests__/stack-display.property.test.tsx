@@ -1,14 +1,20 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { compactStackMembership, type StackLayer, type StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { ThreadRow } from "../../navigation/ThreadRow";
 import { PrChip } from "../../pr-status/PrChip";
 import { PrRollupChip } from "../../pr-status/PrRollupChip";
 import { PullRequestsPanel } from "../../thread-detail/context-panels/PullRequestsPanel";
+import type { PrChipWatch } from "../../pr-watches/useThreadPrWatchIndicators";
+import { stackHoldForPr } from "../stack-pr-data";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const amberStates = [
   { layer: { health: "parent_merged" }, text: "parent merged · needs sync" },
@@ -77,7 +83,8 @@ it("draws the stack top first and keeps actionable status in the metadata on all
         const meta = [...list.querySelectorAll(".stack-display__status, .pr-rollup-popover__status")];
         expect(meta).toHaveLength(height);
         for (const line of meta) expect(line.textContent?.trim()).not.toMatch(/^·/);
-        const prefix = surface === rollup ? `${height}/${height}` : `#${top.number}`;
+        // The popovers' rows wear the PR's chip, so their position leads.
+        const prefix = surface === rail ? `#${top.number}` : `${height}/${height}`;
         expect(meta[0]!.textContent).toBe(`${prefix}${draft ? " · draft" : ""} · ${warning.text}`);
         expect(meta[0]!.querySelector(".stack-display__warning")?.textContent).toBe(warning.text);
         expect(meta[1]!.textContent).toContain(warning.layer.health === "parent_merged"
@@ -89,6 +96,88 @@ it("draws the stack top first and keeps actionable status in the metadata on all
       view.unmount();
     }
   }), { numRuns: 25 });
+});
+
+function checkMergedLayerDisplay(health: "needs_push" | "needs_restack" | "held", legacy: boolean) {
+  const height = 2;
+  const { prs, thread } = fixture(height, false, amberStates[1]);
+  const bottom = prs[0]!;
+  const stack = thread.stacks![0]!.stack;
+  stack.layers[0]!.health = health;
+  const projected = {
+    ...thread,
+    stackMemberships: [compactStackMembership(stack, 1)!, ...thread.stackMemberships!.slice(1)],
+  };
+  const merged: PrSummary = legacy
+    ? { ...bottom, lifecycleState: undefined, state: "merged" }
+    : { ...bottom, lifecycleState: "merged", mergedAt: Date.now() };
+  const open = vi.fn();
+  const surfaces = (snapshot: NavigationThreadSummary) => (
+    <>
+      <PrChip stackThread={snapshot} pr={snapshot.prs![0]!} onOpen={open} showRepoPrefix={false} showStackTag />
+      <PrRollupChip stackThread={snapshot} prs={snapshot.prs!} onOpen={open}
+        threadTitle={thread.title} repoPrefixedUrls="" />
+      <PullRequestsPanel thread={snapshot} />
+    </>
+  );
+  const view = render(surfaces(projected));
+  try {
+    const tag = screen.getByRole("button", { name: `Stack position 1 of ${height} for #10` });
+    if (health !== "held") expect(tag.getAttribute("data-warning")).toBe("true");
+    // The registry can publish the merge while both stack projections still
+    // carry branch health from when the PR was open. The stack popover and
+    // the PR list are both pinned sidebar cards, and pinning one closes the
+    // other, so each is opened on the open PR and read after the merge.
+    const publishMerge = (): void => view.rerender(surfaces({ ...projected, prs: [merged, ...prs.slice(1)] }));
+    const read = (surface: Element) => {
+      const lower = surface.querySelector('[data-position="1"]')!;
+      return {
+        status: lower.querySelector(".stack-display__status, .pr-rollup-popover__status")?.textContent,
+        stale: lower.hasAttribute("data-stale"),
+        upperWarning: surface.querySelector(`[data-position="${height}"] .stack-display__warning`)?.textContent,
+      };
+    };
+    fireEvent.click(tag);
+    publishMerge();
+    const fromPopover = read(screen.getByRole("dialog", { name: "Stack for #10" }));
+    const fromRail = read(view.container.querySelector(".stack-rail-card")!);
+    view.rerender(surfaces(projected));
+    fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
+    expect(screen.queryByRole("dialog", { name: "Stack for #10" })).toBeNull();
+    publishMerge();
+    const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
+    const fromRollup = read(rollup);
+    const reads = [fromPopover, fromRollup, fromRail];
+    const mergedLabel = legacy ? "merged" : "merged just now";
+    const operation = health === "held" ? " · stack operation in progress" : "";
+    expect({
+      tagWarning: tag.getAttribute("data-warning"),
+      lowerStatuses: reads.map(({ status }) => status),
+      lowerStale: reads.map(({ stale }) => stale),
+      lowerAccessibleName: within(rollup).getByRole("button", { name: /^Open example\/ledger#10,/ }).getAttribute("aria-label"),
+      upperWarnings: reads.map(({ upperWarning }) => upperWarning),
+    }).toEqual({
+      tagWarning: operation ? "true" : null,
+      lowerStatuses: [`1/${height} · ${mergedLabel}${operation}`, `1/${height} · ${mergedLabel}${operation}`, `#10 · ${mergedLabel}${operation}`],
+      lowerStale: [false, false, false],
+      lowerAccessibleName: `Open example/ledger#10, Ledger change 1 (merged${operation}) in browser`,
+      upperWarnings: ["needs push", "needs push", "needs push"],
+    });
+  } finally {
+    view.unmount();
+  }
+}
+
+it("shows the bottom PR as merged when the stack still says it needs push", () => {
+  checkMergedLayerDisplay("needs_push", false);
+});
+
+it("clears a merged PR's restack warning and dashed spine for older PR summaries", () => {
+  checkMergedLayerDisplay("needs_restack", true);
+});
+
+it("shows an active stack operation alongside a merged PR's status", () => {
+  checkMergedLayerDisplay("held", false);
 });
 
 it("puts stack positions only inside their PR chips, including duplicate memberships", () => {
@@ -159,4 +248,163 @@ it("draws the bottom PR's base as the trunk for older compact rows", () => {
   fireEvent.click(screen.getByRole("button", { name: /^2 pull requests/ }));
   const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
   expect(rollup.querySelector(".stack-display__trunk")?.textContent).toBe("main");
+});
+
+// A thread row re-asks for its own card when the pointer moves from a chip
+// onto the rest of the row, so every part of a stacked pill (number, stack
+// tag, ✕) and the PR rollup must count as one chip that opens its own card.
+it("marks every part of a stacked PR pill and the rollup as a chip with its own card", () => {
+  const { prs, thread } = fixture(3, false);
+  const view = render(
+    <>
+      <PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} onDetach={vi.fn()}
+        showRepoPrefix={false} showStackTag />
+      <PrRollupChip stackThread={thread} prs={prs} onOpen={vi.fn()} threadTitle={thread.title}
+        repoPrefixedUrls="" onDetachAll={vi.fn()} />
+    </>,
+  );
+  const pill = view.container.querySelector(".pr-chip--stacked")!;
+  const parts = [
+    pill.querySelector("[data-pr-chip]"),
+    pill.querySelector(".pr-chip__stack"),
+    pill.querySelector(".pr-chip__detach"),
+    view.container.querySelector("[data-pr-rollup]"),
+  ];
+  for (const part of parts) {
+    expect(part).not.toBeNull();
+    expect(part!.closest("[data-hover-card-trigger]")).not.toBeNull();
+  }
+});
+
+/** Each layer row's chip, and the card resting on the row shows. */
+function readLayerChipsAndCards(surface: HTMLElement) {
+  return [...surface.querySelectorAll<HTMLElement>(".stack-display__list > [data-position]")].map((row) => {
+    fireEvent.mouseEnter(row);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    const card = screen.queryByRole("tooltip");
+    return {
+      position: row.getAttribute("data-position"),
+      chip: row.querySelector(".pr-chip")?.textContent,
+      // The chip's state classes, less the class naming the surface it is on.
+      state: [...row.querySelector(".pr-chip")?.classList ?? []]
+        .filter((name) => name !== "stack-display__chip" && name !== "pr-rollup-popover__chip").sort().join(" "),
+      draft: Boolean(row.querySelector(".pr-chip__draft-bar")),
+      eye: Boolean(row.querySelector(".pr-chip__watch")),
+      card: card?.textContent?.match(/example\/ledger#\d+/)?.[0],
+      described: Boolean(card) && row.querySelector("button")?.getAttribute("aria-describedby") === card!.id,
+    };
+  });
+}
+
+// The stack popover and the `+N PRs` list both show a stack's PRs. Each
+// layer with a PR wears that PR's chip, in the same state, and resting on it
+// shows the PR's card, whichever of the two the operator opened. A layer
+// held by a lower one wears no state of its own in either.
+it("gives every stack layer the same PR chip and card in the stack popover as in the PR list", () => {
+  const ciWatch: PrChipWatch = { ci: { createdAt: 1, notifyOn: ["success", "failure"] } };
+  fc.assert(fc.property(fc.integer({ min: 2, max: 6 }), fc.boolean(), fc.boolean(), fc.boolean(), (height, draft, held, watched) => {
+    const { prs, thread } = fixture(height, false, held ? amberStates[2] : undefined, draft);
+    const top = prs.at(-1)!;
+    const expected = prs.toReversed().map((pr, index) => ({
+      position: String(pr.number - 9),
+      chip: `#${pr.number}`,
+      draft: draft && index === 0 && !held,
+      eye: watched && index === 0 && !held,
+      card: `example/ledger#${pr.number}`,
+      described: true,
+    }));
+    vi.useFakeTimers();
+    const stackView = render(<PrChip stackThread={thread} pr={top} onOpen={vi.fn()}
+      showRepoPrefix={false} showStackTag {...(watched ? { watch: ciWatch } : {})} />);
+    let stackRows: ReturnType<typeof readLayerChipsAndCards>;
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+      stackRows = readLayerChipsAndCards(screen.getByRole("dialog", { name: /^Stack for/ }));
+      expect(stackRows).toMatchObject(expected);
+    } finally {
+      stackView.unmount();
+    }
+    const heldPrUrls = prs.filter((pr) => stackHoldForPr(thread, pr)).map((pr) => pr.url).join("\n") || undefined;
+    const listView = render(<PrRollupChip stackThread={thread} prs={prs} onOpen={vi.fn()}
+      threadTitle={thread.title} repoPrefixedUrls="" heldPrUrls={heldPrUrls}
+      prWatches={watched ? { watches: [], byPrKey: new Map([[buildPullRequestStatusKey(top), ciWatch]]) } : undefined} />);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
+      expect(readLayerChipsAndCards(screen.getByRole("group", { name: /^Pull requests for/ }))).toEqual(stackRows);
+    } finally {
+      listView.unmount();
+      vi.useRealTimers();
+    }
+  }), { numRuns: 5 });
+});
+
+it("keeps the stack popover open for a press in a layer's card", () => {
+  const { prs, thread } = fixture(3, false);
+  vi.useFakeTimers();
+  render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+  const popover = screen.getByRole("dialog", { name: /^Stack for/ });
+  fireEvent.mouseEnter(popover.querySelector('[data-position="2"]')!);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const card = screen.getByRole("tooltip");
+  fireEvent.pointerDown(card);
+  fireEvent.mouseDown(card);
+  expect(screen.getByRole("dialog", { name: /^Stack for/ })).toBe(popover);
+  expect(screen.getByRole("tooltip")).toBe(card);
+
+  // A press elsewhere closes both.
+  fireEvent.pointerDown(document.body);
+  fireEvent.mouseDown(document.body);
+  expect(screen.queryByRole("dialog", { name: /^Stack for/ })).toBeNull();
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
+it("shows the focused layer's card when the keyboard opens the stack, not a click", () => {
+  const { prs, thread } = fixture(3, false);
+  vi.useFakeTimers();
+  render(<PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  const tag = screen.getByRole("button", { name: /^Stack position/ });
+
+  fireEvent.click(tag);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const top = screen.getByRole("dialog", { name: /^Stack for/ }).querySelector<HTMLElement>(".stack-display__open")!;
+  expect(document.activeElement).toBe(top);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.keyDown(top, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: /^Stack for/ })).toBeNull();
+
+  fireEvent.keyDown(tag, { key: "Enter" });
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#12");
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+  expect(screen.getByRole("tooltip").textContent).toContain("example/ledger#11");
+});
+
+// A layer this thread does not hold still has its place in the stack shown.
+it("gives a layer the thread does not hold its stack position on its card", () => {
+  const { prs, thread } = fixture(3, false);
+  const top = prs.at(-1)!;
+  vi.useFakeTimers();
+  render(<PrChip stackThread={{ ...thread, prs: [top], stackMemberships: thread.stackMemberships!.slice(-1) }}
+    pr={top} onOpen={vi.fn()} showRepoPrefix={false} showStackTag />);
+  fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+  fireEvent.mouseEnter(screen.getByRole("dialog", { name: /^Stack for/ }).querySelector('[data-position="1"]')!);
+  act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+  const card = screen.getByRole("tooltip");
+  expect(card.textContent).toContain("example/ledger#10");
+  expect(card.textContent).toMatch(/Position\s*1 of 3/);
+});
+
+// Draft is the PR's state, not the stack's: the bar sits in the PR's lead so
+// it centers under the dot and number, not across the stack tag's divider.
+it("draws a stacked draft PR's bar under the PR, not across the stack tag", () => {
+  const { prs, thread } = fixture(3, false, undefined, true);
+  const view = render(
+    <PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} onDetach={vi.fn()}
+      showRepoPrefix={false} showStackTag />,
+  );
+  const pill = view.container.querySelector(".pr-chip--stacked")!;
+  const bars = pill.querySelectorAll(".pr-chip__draft-bar");
+  expect(bars).toHaveLength(1);
+  expect(bars[0]!.parentElement).toBe(pill.querySelector(".pr-chip__trigger > .pr-chip__lead"));
 });

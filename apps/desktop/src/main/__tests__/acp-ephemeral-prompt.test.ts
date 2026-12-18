@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { getOwnerHostServices } from "../owner-host";
+import { describe, expect, it, vi } from "vitest";
 import type { AcpJsonRpcTransport } from "../acp/acp-client";
 import {
   AcpEphemeralPromptError,
   runAcpEphemeralPrompt,
-  type AcpEphemeralPromptRequest,
 } from "../acp/acp-ephemeral-prompt";
 
 type Handler = (params: Record<string, unknown>, agent: ScriptedAgent) => unknown;
@@ -39,6 +39,10 @@ class ScriptedAgent implements AcpJsonRpcTransport {
   onRequest(listener: (method: string, params: Record<string, unknown>) => unknown): () => void {
     this.requestHandler = listener;
     return () => { this.requestHandler = undefined; };
+  }
+
+  usage(update: Record<string, unknown>): void {
+    for (const listener of this.listeners) listener("session/update", { sessionId: "grok-session", update });
   }
 
   say(text: string): void {
@@ -91,7 +95,8 @@ const DEFAULT_HANDLERS: Record<string, Handler> = {
   },
 };
 
-const request: AcpEphemeralPromptRequest = {
+const request: Parameters<typeof runAcpEphemeralPrompt>[1] = {
+  backend: "acp:grok",
   cwd: "/profile/state/acp-helper-workspace",
   prompt: "Analyze.",
   sessionMeta: { agentProfile: { tools: ["read_file"], disallowedTools: ["read_file"] } },
@@ -103,6 +108,18 @@ const request: AcpEphemeralPromptRequest = {
 };
 
 describe("ACP ephemeral prompt", () => {
+  it("reports the owner version for an ephemeral session", async () => {
+    const version = "93.7.1-beta.4+ephemeral";
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+    using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(version);
+    const agent = new ScriptedAgent();
+    await runAcpEphemeralPrompt(agent, request);
+    expect(agent.calls[0]).toMatchObject({
+      method: "initialize",
+      params: { protocolVersion: 1, clientInfo: { name: "pwragent", title: "PwrAgent", version } },
+    });
+  });
+
   it("selects the model and effort, answers, and closes and deletes the session", async () => {
     const agent = new ScriptedAgent();
 
@@ -128,6 +145,21 @@ describe("ACP ephemeral prompt", () => {
     expect(agent.calls.slice(5).map((call) => call.params)).toEqual([{ sessionId: "grok-session" }, { sessionId: "grok-session" }]);
   });
 
+  it("uses the final turn usage once after a model-call usage event", async () => {
+    const agent = new ScriptedAgent({ "session/prompt": (_params, session) => {
+      session.usage({ sessionUpdate: "response_completed", usage: { input_tokens: 3, output_tokens: 1 } });
+      session.usage({ sessionUpdate: "turn_completed", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+      return { stopReason: "end_turn" };
+    } });
+    expect(await runAcpEphemeralPrompt(agent, request)).toMatchObject({ tokenUsage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+  });
+
+  it("never sends a prompt when its dispatch permission has been withdrawn during setup", async () => {
+    const agent = new ScriptedAgent();
+    await expect(runAcpEphemeralPrompt(agent, { ...request, allowPrompt: () => false })).rejects.toThrow();
+    expect(agent.methods()).not.toContain("session/prompt");
+  });
+
   it("refuses every permission and client request the agent makes", async () => {
     const answers: unknown[] = [];
     const agent = new ScriptedAgent({
@@ -150,6 +182,21 @@ describe("ACP ephemeral prompt", () => {
       { refused: "fs/read_text_file is not available to this session" },
     ]);
     expect(result).toMatchObject({ text: '{"analysis":"Answered without tools."}', refusedRequests: 2 });
+  });
+
+  it("cancels only the isolated helper when the capture ends and discards the session", async () => {
+    const started = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const agent = new ScriptedAgent({ "session/prompt": () => {
+      started.resolve();
+      return new Promise(() => undefined);
+    } });
+    const run = runAcpEphemeralPrompt(agent, { ...request, signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ failure: "stopped" });
+    expect(agent.notified).toEqual([{ method: "session/cancel", params: { sessionId: "grok-session" } }]);
+    expect(agent.methods().slice(-2)).toEqual(["session/close", "_x.ai/session/delete"]);
   });
 
   it("cancels a turn that outlives the budget, and still discards the session", async () => {

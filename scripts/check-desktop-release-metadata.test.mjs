@@ -103,11 +103,15 @@ describe.each([
   });
 });
 
-test.each(
-  ["sign", "linux-package", "windows-prepare"].flatMap((job) =>
-    ["lint", "test"].map((dependency) => ({ job, dependency })),
+test.each([
+  ...["sign", "windows-sign", "publish-release-assets"].flatMap((job) =>
+    ["outpost-validate", "lint", "test", "unit-replay"].map((dependency) => ({ job, dependency })),
   ),
-)("rejects $job bypassing the $dependency release gate", ({ job, dependency }) => {
+  ...["sign", "windows-sign"].map((job) => ({ job, dependency: "prepare" })),
+  { job: "windows-sign", dependency: "windows-prepare" },
+  ...["linux-package", "assemble-macos", "windows-sign"].map((dependency) => ({ job: "publish-release-assets", dependency })),
+  { job: "outpost-validate", dependency: "release-preflight" },
+])("rejects $job bypassing the $dependency release gate", ({ job, dependency }) => {
   const root = fixture();
   const path = ".github/workflows/release.yml";
   const workflow = readFileSync(join(root, path), "utf8");
@@ -118,6 +122,52 @@ test.each(
   const result = check(root);
   expect(result.status).toBe(1);
   expect(result.stderr).toContain(`${job} must depend on ${dependency}`);
+});
+
+test.each(["linux-package", "windows-prepare"].flatMap((job) => [
+  { job, change: "      - release-preflight" },
+  { job, change: "      - outpost-validate\n      - lint" },
+]))("rejects $job with unsigned work gated by $change", ({ job, change }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  const workflow = readFileSync(join(root, path), "utf8");
+  const jobBody = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [A-Za-z0-9_-]+:\n/)[0];
+  const gate = "      - outpost-validate";
+  expect(jobBody).toContain(gate);
+  replace(root, path, jobBody, jobBody.replace(gate, change));
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must depend only on outpost-validate`);
+});
+
+test.each([
+  { job: "linux-package", separator: "      # Keep these checks together.\n" },
+  { job: "windows-prepare", separator: "\n" },
+])("rejects an extra $job dependency after a YAML comment or blank line", ({ job, separator }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  const workflow = readFileSync(join(root, path), "utf8");
+  const jobBody = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [A-Za-z0-9_-]+:\n/)[0];
+  const gate = "      - outpost-validate\n";
+  replace(root, path, jobBody, jobBody.replace(gate, `${gate}${separator}      - lint\n`));
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must depend only on outpost-validate`);
+});
+
+test.each([
+  ...["linux-package", "windows-prepare", "sign", "windows-sign", "publish-release-assets"]
+    .map((job) => ({ job, setting: "if: always()" })),
+  { job: "test", setting: "continue-on-error: true" },
+  { job: "windows-sign", setting: '"if": always()' },
+  { job: "test", setting: "'continue-on-error': true" },
+])("rejects $job with $setting bypassing release failures", ({ job, setting }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  replace(root, path, `\n  ${job}:\n`, `\n  ${job}:\n    ${setting}\n`);
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must use the default job success condition and failure handling`);
 });
 
 test.each([
@@ -185,14 +235,34 @@ test("rejects a release test matrix that omits half the suite", () => {
 });
 
 test.each([
-  ["unit_macos_lanes || '[1, 2, 3, 4]'", "unit_macos_lanes || '[1, 2]'"],
-  ["pnpm test --shard=${{ matrix.lane }}/4", "pnpm test --shard=${{ matrix.lane }}/2"],
+  ["release.yml", "test", 4, 40],
+  ["ci.yml", "test-macos", 6, 60],
+])("rejects an incorrect shard divisor in %s", (file, job, lanes, wrongLanes) => {
+  const root = fixture();
+  const shard = "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/";
+  replace(root, `.github/workflows/${file}`, `${shard}${lanes} `, `${shard}${wrongLanes} `);
+  const result = check(root);
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stderr).toContain(`${file} ${job} Test (unit) must contain`);
+});
+
+test.each([
+  ["unit_macos_lanes || '[1, 2, 3, 4, 5, 6]'", "unit_macos_lanes || '[1, 2, 3, 4]'"],
+  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/6", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4"],
 ])("rejects a truncated full macOS CI fallback at %s", (before, after) => {
   const root = fixture();
   replace(root, ".github/workflows/ci.yml", before, after);
   const result = check(root);
   expect(result.status, result.stderr).toBe(1);
   expect(result.stderr).toContain("ci.yml test-macos");
+});
+
+test("rejects a release test step that falls back to unbalanced shards", () => {
+  const root = fixture();
+  replace(root, ".github/workflows/release.yml", "--config vitest.macos-ci.mts", "--config vitest.workspace.mts");
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("release.yml test Test (unit) must contain");
 });
 
 // A valid actool setting on another step cannot satisfy either unit step.
@@ -289,4 +359,13 @@ test("still rejects a signing archive that loses the reusable Linux helper", () 
   const result = check(root);
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("release.mjs imports ./linux-release-artifacts.mjs, but signing input omits");
+});
+
+test("rejects short retention on the signed inputs needed to retry macOS assembly", () => {
+  const root = fixture();
+  replace(root, ".github/workflows/release.yml", "          retention-days: 90\n\n  assemble-macos:",
+    "          retention-days: 7\n\n  assemble-macos:");
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Upload signed macOS target must contain "retention-days: 90"');
 });

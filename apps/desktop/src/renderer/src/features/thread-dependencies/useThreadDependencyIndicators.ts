@@ -7,6 +7,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   threadDependencyConditionPhrase,
   threadDependencyDeliveryTarget,
+  threadDependencyOperatorHeldIndexes,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ownMergeBuildWaits } from "../pr-watches/merge-build-watches";
@@ -31,6 +32,12 @@ export type ThreadDependencyIndicator = {
   alert: boolean;
   /** Bounded preview; Continue After contains the full registrations. */
   tooltip: string;
+  /**
+   * The thread card's row: what it waits on first (the earliest
+   * registration's first prerequisite, "After"), and how many prerequisites
+   * more across every registration. A delivery to review says so instead.
+   */
+  card: { after: boolean; lead: string; more: number };
   /** A waiting registration holds this thread's merges. */
   mergeHeld: boolean;
   /**
@@ -176,6 +183,8 @@ export function summarizeThreadDependencies(
     items.sort((left, right) => left.createdAt - right.createdAt);
     const reviewCount = items.filter(needsDeliveryReview).length;
     const alert = reviewCount > 0;
+    // A prerequisite held on the operator: the row says so before anything that only informs.
+    const blocked = items.some((item) => threadDependencyOperatorHeldIndexes(item).length > 0);
     const mergeHeld = items.some(holdsMerge);
     const mergeBuildWaits = ownMergeBuildWaits(items, { backend: items[0]!.backend, threadId: items[0]!.threadId });
     indicators.set(key, {
@@ -185,8 +194,11 @@ export function summarizeThreadDependencies(
       ...(mergeBuildWaits.length
         ? { mergeBuildWaits, mergeBuildSignature: signMergeBuildWaits(mergeBuildWaits) }
         : {}),
-      label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}` : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
+      label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}`
+        : blocked ? "Waiting on you"
+        : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
       tooltip: describeRegistrations(items, reviewCount),
+      card: describeCardLead(items, reviewCount),
     });
   }
   return indicators;
@@ -207,7 +219,28 @@ function sameIndicators(
 function sameIndicator(left: ThreadDependencyIndicator, right: ThreadDependencyIndicator): boolean {
   return left.count === right.count && left.alert === right.alert && left.mergeHeld === right.mergeHeld
     && left.label === right.label && left.tooltip === right.tooltip
+    && left.card.after === right.card.after && left.card.lead === right.card.lead
+    && left.card.more === right.card.more
     && left.mergeBuildSignature === right.mergeBuildSignature;
+}
+
+function describeCardLead(
+  items: readonly ThreadDependency[],
+  reviewCount: number,
+): ThreadDependencyIndicator["card"] {
+  if (reviewCount) {
+    return {
+      after: false,
+      lead: reviewCount === 1 ? "Delivery needs review" : `${reviewCount} deliveries need review`,
+      more: 0,
+    };
+  }
+  // The chip's label already counts several registrations ("2 waiting").
+  const first = items.find((item) => item.conditions.length > 0)?.conditions[0];
+  const total = items.reduce((sum, item) => sum + item.conditions.length, 0);
+  return first
+    ? { after: true, lead: conditionName(first), more: total - 1 }
+    : { after: false, lead: "Waiting", more: 0 };
 }
 
 /** What a merge build row shows: which watch, what wakes it, and its latest check. */

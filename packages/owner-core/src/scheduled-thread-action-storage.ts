@@ -1,12 +1,14 @@
 import { isThreadLockRefusal } from "@pwragent/shared/thread-lock";
 import type {
   AgentFollowUpProtection,
+  AgentNotificationLimits,
   ListScheduledThreadActionsRequest,
   ListScheduledThreadActionsResponse,
   ScheduledThreadAction,
   ScheduledThreadActionHoldCause,
   ScheduledThreadActionKind,
   ScheduledThreadActionOrigin,
+  ScheduledThreadNotificationPayload,
   ScheduledThreadReviewPayload,
   ScheduledThreadTurnPayload,
 } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -44,7 +46,21 @@ export type CreateScheduledThreadActionRecord = {
   manualReleaseRequired?: boolean;
   turn?: ScheduledThreadTurnPayload;
   review?: ScheduledThreadReviewPayload;
+  notification?: ScheduledThreadNotificationPayload;
   now: number;
+};
+
+/** Which operator bound refused an agent's notice. */
+export type AgentNotificationRefusal = "scheduled_limit" | "thread_limit" | "profile_limit";
+
+/** What the notice bounds count for one thread at one time. */
+export type AgentNotificationUsage = {
+  /** Notices agents on this thread created in the rolling window. */
+  threadInWindow: number;
+  /** Notices agents on every thread created in the rolling window. */
+  profileInWindow: number;
+  /** This thread's notices that have not been delivered or ended. */
+  scheduledOnThread: number;
 };
 
 export type UpdateScheduledThreadActionRecord = {
@@ -73,6 +89,12 @@ export type ScheduledThreadActionHold = {
   errorMessage?: string;
 };
 
+/** Action cancelled atomically when its thread archives, with its prior state. */
+export type CancelledArchivedThreadAction = {
+  action: ScheduledThreadAction;
+  previousStatus: "scheduled" | "held" | "queued";
+};
+
 /** Scheduled-action persistence without host database or payload-file handles. */
 export interface ScheduledThreadActionStorage {
   create(input: CreateScheduledThreadActionRecord): ScheduledThreadAction;
@@ -86,6 +108,24 @@ export interface ScheduledThreadActionStorage {
     maxActive: number,
   ): { action: ScheduledThreadAction } | { refused: "active_limit"; active: number };
   countActiveAgentFollowUps(thread: { backend: string; threadId: string }): number;
+  /**
+   * Stores an agent's notice unless an operator bound refuses it; a zero
+   * bound is off. The counts and the insert are one transaction.
+   */
+  createAgentNotification(
+    input: CreateScheduledThreadActionRecord,
+    limits: AgentNotificationLimits,
+  ): { action: ScheduledThreadAction } | { refused: AgentNotificationRefusal; count: number };
+  agentNotificationUsage(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): AgentNotificationUsage;
+  /** Waiting notices and those delivered since `deliveredSince`, newest first. */
+  listAgentNotifications(request: {
+    deliveredSince: number;
+    limit: number;
+    thread?: { backend: string; threadId: string };
+  }): ScheduledThreadAction[];
   agentFollowUpProtection(
     thread: { backend: string; threadId: string },
     now: number,
@@ -99,6 +139,16 @@ export interface ScheduledThreadActionStorage {
   list(request?: ListScheduledThreadActionsRequest): ScheduledThreadAction[];
   ownsPendingWake(thread: { backend: string; threadId: string }, id: string): boolean;
   listPendingWakes(thread: { backend: string; threadId: string; endedLimit: number }): PendingWakeScheduledActions;
+  /**
+   * Cancels all unstarted turn/review actions (`scheduled`, `held`, `queued`)
+   * for an archived thread in a single SQLite transaction, without truncating
+   * at a UI display cap. Excludes operator `notification` rows and performs
+   * zero writes when no matching rows exist.
+   */
+  cancelAllForArchivedThread?(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): CancelledArchivedThreadAction[];
   listProjectionPage(request: ListScheduledThreadActionsRequest): ListScheduledThreadActionsResponse;
   observeExternalProjectionChange(): boolean;
   nextScheduledAt(): number | undefined;
@@ -106,6 +156,11 @@ export interface ScheduledThreadActionStorage {
     id: string,
     patch: UpdateScheduledThreadActionRecord,
   ): ScheduledThreadAction | undefined;
+  /**
+   * Retroactively marks an unstarted turn action (`scheduled`, `dispatching`,
+   * `queued`, or `held`) as `reviewFix: true` on disk.
+   */
+  markTurnReviewFix(id: string, now: number): ScheduledThreadAction | undefined;
   cancel(id: string, now: number): ScheduledThreadAction | undefined;
   dismissFailed(id: string, now: number): ScheduledThreadAction | undefined;
   claim(id: string, params: ScheduledThreadActionClaim): ScheduledThreadAction | undefined;

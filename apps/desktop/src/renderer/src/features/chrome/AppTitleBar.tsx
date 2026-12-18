@@ -9,7 +9,7 @@ import type { FederationThreadTarget } from "./federation-thread-targets";
 import { MessagingStatusBar } from "../messaging-status/MessagingStatusBar";
 import { AppMenuBar } from "./AppMenuBar";
 import { AutomationsButton } from "./AutomationsButton";
-import { NewThreadButton } from "./NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "./NewThreadButton";
 import { PanelToggleButtons } from "./PanelToggleButtons";
 import { WindowControls } from "./WindowControls";
 import { FederationStatusControl } from "../federation-activity/FederationStatusControl";
@@ -58,12 +58,15 @@ export function AppTitleBar(props: {
   actions?: {
     /** Director voice's mic, first in the actions. It subscribes to voice itself. */
     voiceControl?: ReactNode;
+    /** The agent notices bell; it renders nothing while there is none. */
+    notificationsControl?: ReactNode;
     addingProjectDirectory?: boolean;
     automationsActive: boolean;
     automationsSchedulingStatus?: AutomationSchedulingStatus;
     threadSearchActive?: boolean;
     newThreadDirectoryLabel?: string;
     newThreadFederationTargets?: readonly FederationThreadTarget[];
+    remoteProjectActions?: RemoteProjectMenuActions;
     settingsActive: boolean;
     creatingThread: boolean;
     onAddProjectDirectory?: () => void | Promise<void>;
@@ -113,6 +116,7 @@ export function AppTitleBar(props: {
                 <SearchIcon size={16} strokeWidth={1.5} aria-hidden="true" />
               </button>
             ) : null}
+            {isFederationWindow ? null : actions.notificationsControl}
             {isFederationWindow ? null : (
             <AutomationsButton
               active={actions.automationsActive}
@@ -144,6 +148,7 @@ export function AppTitleBar(props: {
                 actions.onCreateThreadOnFederationTarget
               }
               remoteTargets={actions.newThreadFederationTargets}
+              remoteProjectActions={actions.remoteProjectActions}
             />
           </div>
         ) : null}

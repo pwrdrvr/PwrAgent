@@ -33,6 +33,11 @@ export const MESSAGING_COMMAND_CATALOG = [
     helpAction: true,
   },
   {
+    verb: "todos",
+    description: "show open to-do cards for the bound thread",
+    helpAction: false,
+  },
+  {
     verb: "continue",
     description: "continue a Claude thread after its session was deleted",
     helpAction: false,
@@ -56,6 +61,11 @@ export const MESSAGING_COMMAND_CATALOG = [
     verb: "scheduled",
     description: "list or manage scheduled messages",
     helpAction: true,
+  },
+  {
+    verb: "p",
+    description: "send a saved prompt: /p <name> [more text]; /p alone lists them",
+    helpAction: false,
   },
   {
     verb: "help",

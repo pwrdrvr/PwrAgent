@@ -1,8 +1,14 @@
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, default: { ...actual, spawn: vi.fn() } };
+});
 
 type UpdateEventHandler = (info?: {
   version?: string;
@@ -49,14 +55,23 @@ class RpmUpdaterMock {}
 class PacmanUpdaterMock {}
 class AppImageUpdaterMock {}
 
-let installErrorListener: ((error: Error) => void) | undefined;
 const appQuitMock = vi.fn();
 const appRelaunchMock = vi.fn();
-const authorizeInstallMock = vi.fn<(...args: unknown[]) => boolean>(() => true);
+type PackageInstallResult = { ok: true } | { ok: false; message: string };
+const authorizeInstallMock = vi.fn<(...args: unknown[]) => Promise<PackageInstallResult>>(async () => ({ ok: true }));
+type LockWaitOptions = { signal: AbortSignal; onWaiting: (holder: { pid?: number; name?: string }) => void };
+const waitForPackageLocksMock = vi.fn<(options: LockWaitOptions) => Promise<"released" | "canceled">>(async () => "released");
+const packageInstalledMock = vi.fn<(updater: unknown) => boolean>(() => false);
 
 vi.mock("../shell/linux-package-updater", () => ({
   createLinuxPackageUpdater: (updater: unknown) => updater,
-  authorizeLinuxPackageUpdate: (...args: unknown[]) => authorizeInstallMock(...args),
+  installLinuxPackageUpdate: (...args: unknown[]) => authorizeInstallMock(...args),
+  isLinuxPackageUpdateInstalled: (updater: unknown) => packageInstalledMock(updater),
+}));
+
+vi.mock("../shell/linux-package-locks", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/linux-package-locks")>(),
+  waitForPackageLocksReleased: (options: LockWaitOptions) => waitForPackageLocksMock(options),
 }));
 
 const autoUpdaterMock = {
@@ -71,8 +86,8 @@ const autoUpdaterMock = {
     updateEventHandlers.set(event, handler);
   }),
   quitAndInstall: vi.fn(),
-  once: vi.fn((_event: string, listener: (error: Error) => void) => { installErrorListener = listener; }),
-  removeListener: vi.fn(() => { installErrorListener = undefined; }),
+  once: vi.fn(),
+  removeListener: vi.fn(),
   setFeedURL: setFeedURLMock,
 };
 
@@ -242,6 +257,13 @@ function broadcastStatuses(): Array<{ status: string; percent?: number }> {
     .map(([, payload]) => payload as { status: string; percent?: number });
 }
 
+/** Every `app:update-install-progress-event` payload broadcast so far. */
+function installProgressEvents(): unknown[] {
+  return windowSendMock.mock.calls
+    .filter(([channel]) => channel === "app:update-install-progress-event")
+    .map(([, payload]) => payload);
+}
+
 /** Every `app:update-check-result-event` payload broadcast so far. */
 function broadcastCheckResults(): Array<{ status: string }> {
   return windowSendMock.mock.calls
@@ -303,11 +325,14 @@ describe("auto updater", () => {
     autoUpdaterMock.logger = undefined;
     autoUpdaterMock.on.mockClear();
     autoUpdaterMock.quitAndInstall.mockReset();
-    installErrorListener = undefined;
     appQuitMock.mockReset();
     appRelaunchMock.mockReset();
     authorizeInstallMock.mockReset();
-    authorizeInstallMock.mockReturnValue(true);
+    authorizeInstallMock.mockResolvedValue({ ok: true });
+    waitForPackageLocksMock.mockReset();
+    waitForPackageLocksMock.mockResolvedValue("released");
+    packageInstalledMock.mockReset();
+    packageInstalledMock.mockReturnValue(false);
     markUpdateInstallInProgressMock.mockReset();
     markUpdateInstallUpdaterQuitReadyMock.mockReset();
     prepareForUpdateInstallMock.mockReset();
@@ -1522,7 +1547,12 @@ describe("auto updater", () => {
         { name: `PwrAgent-1.0.1-linux-${artifactArch}.${format}`, state: "uploaded" },
       ];
       mockGitHubReleases([githubRelease("v1.0.1", { assets })]);
-      return { assets, restore: () => Object.defineProperty(process, "arch", { configurable: true, value: originalArch }) };
+      const successor = Object.assign(new childProcess.ChildProcess(), { pid: 1001, unref: vi.fn() });
+      const spawn = vi.mocked(childProcess.spawn).mockReturnValue(successor);
+      return { assets, spawn, restore: () => {
+        spawn.mockReset();
+        Object.defineProperty(process, "arch", { configurable: true, value: originalArch });
+      } };
     }
 
     it.each(["deb", "rpm", "pacman"] as const)("checks and downloads %s updates on startup and hourly", async (format) => {
@@ -1620,12 +1650,13 @@ describe("auto updater", () => {
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
-        authorizeInstallMock.mockImplementationOnce(() => {
-          installErrorListener?.(new Error("Not authorized"));
-          return false;
-        });
+        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "The authorization dialog was dismissed." });
         const result = await updater.installDownloadedAppUpdate();
-        expect(result).toMatchObject({ status: "error", manualUpdate: { command: expect.stringContaining("sudo apt install") } });
+        expect(result).toMatchObject({
+          status: "error",
+          message: "Could not install v1.0.0-beta.8. The authorization dialog was dismissed.",
+          manualUpdate: { command: expect.stringContaining("sudo apt install") },
+        });
         expect(prepareForUpdateInstallMock).not.toHaveBeenCalled();
         expect(markUpdateInstallInProgressMock).not.toHaveBeenCalled();
         expect(appQuitMock).not.toHaveBeenCalled();
@@ -1642,10 +1673,10 @@ describe("auto updater", () => {
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
-        authorizeInstallMock.mockReturnValueOnce(false);
+        authorizeInstallMock.mockResolvedValueOnce({ ok: false, message: "Authorization failed." });
         let deferredQuit: (() => void) | undefined;
-        const requestQuit = vi.fn(async (performQuit: () => void, beforeQuit?: () => boolean) => {
-          if (beforeQuit && !beforeQuit()) return false;
+        const requestQuit = vi.fn(async (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => {
+          if (beforeQuit && !await beforeQuit()) return false;
           deferredQuit = performQuit;
           return true;
         });
@@ -1662,21 +1693,31 @@ describe("auto updater", () => {
       }
     });
 
-    it("authorizes an accepted Linux install before preparation, then quits", async () => {
+    it("authorizes before preparation and restarts through the original Linux launcher", async () => {
       const fixture = useLinuxPackage("deb");
+      const originalProcess = process;
+      // A portable launcher's symlink can be repointed after the process starts.
+      const launcher = "/home/agent/.local/bin/pwragent";
+      vi.stubGlobal("process", Object.create(process, { argv0: { value: launcher } }));
       try {
         const updater = await importAutoUpdater();
         updater.initAutoUpdater();
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
         expect(await updater.installDownloadedAppUpdate()).toEqual({ status: "restarting" });
-        expect(authorizeInstallMock).toHaveBeenCalledWith(autoUpdaterMock, false);
+        expect(authorizeInstallMock).toHaveBeenCalledWith(autoUpdaterMock, expect.objectContaining({ downgrade: false }));
         expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
         await vi.waitFor(() => expect(appQuitMock).toHaveBeenCalledOnce());
         expect(prepareForUpdateInstallMock).toHaveBeenCalledOnce();
-        expect(appRelaunchMock).toHaveBeenCalledOnce();
+        // Electron's Linux relaunch helper sets NoNewPrivs. A directly
+        // spawned successor must instead wait for the old process to exit.
+        expect(appRelaunchMock).not.toHaveBeenCalled();
+        expect(fixture.spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
+          ["-c", expect.stringContaining('exec "$@"'), "pwragent-relaunch", launcher, ...process.argv.slice(1)],
+          { detached: true, stdio: ["pipe", "ignore", "ignore"] });
         expect(authorizeInstallMock.mock.invocationCallOrder[0]).toBeLessThan(prepareForUpdateInstallMock.mock.invocationCallOrder[0]);
       } finally {
+        vi.stubGlobal("process", originalProcess);
         fixture.restore();
       }
     });
@@ -1689,13 +1730,121 @@ describe("auto updater", () => {
         await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
         updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
         expect(await updater.installDownloadedAppUpdate({ requestQuit: async (performQuit, beforeQuit) => {
-          expect(beforeQuit?.()).toBe(true);
-          expect(beforeQuit?.()).toBe(true);
+          expect(await beforeQuit?.()).toBe(true);
+          expect(await beforeQuit?.()).toBe(true);
           performQuit();
           return true;
         } })).toEqual({ status: "restarting" });
         expect(authorizeInstallMock).toHaveBeenCalledOnce();
         await vi.waitFor(() => expect(appQuitMock).toHaveBeenCalledOnce());
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("waits for the dpkg lock before asking for authorization and says who holds it", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        let release!: () => void;
+        waitForPackageLocksMock.mockImplementationOnce(async ({ onWaiting }) => {
+          onWaiting({ pid: 1243062, name: "unattended-upgr" });
+          await new Promise<void>((resolve) => { release = resolve; });
+          return "released";
+        });
+        const installing = updater.installDownloadedAppUpdate();
+        await vi.waitFor(() => expect(installProgressEvents()).toContainEqual({
+          version: "1.0.0-beta.8",
+          phase: "waiting-for-package-manager",
+          lockHolder: "Ubuntu's automatic updates (unattended-upgrades, process 1243062)",
+          cancelable: true,
+        }));
+        expect(authorizeInstallMock).not.toHaveBeenCalled();
+        release();
+        expect(await installing).toEqual({ status: "restarting" });
+        expect(authorizeInstallMock).toHaveBeenCalledOnce();
+        expect(installProgressEvents().at(-1)).toBeNull();
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("clears install progress when the restart is refused after the package installed", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        authorizeInstallMock.mockImplementationOnce(async (_updater, options) => {
+          (options as { onPhase: (phase: { phase: "installing" }) => void }).onPhase({ phase: "installing" });
+          return { ok: true };
+        });
+        const result = await updater.installDownloadedAppUpdate({
+          requestQuit: async (_performQuit, beforeQuit) => {
+            expect(await beforeQuit?.()).toBe(true);
+            return false;
+          },
+        });
+        // Keeping the app open is not a failure: the package is on disk and
+        // the next restart applies it.
+        expect(result).toEqual({
+          status: "error",
+          message: "v1.0.0-beta.8 is installed. Restart PwrAgent to finish updating.",
+          canceled: true,
+          installed: true,
+        });
+        expect(installProgressEvents()).toEqual([
+          { version: "1.0.0-beta.8", phase: "installing", cancelable: false },
+          null,
+        ]);
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("restarts an installed package without waiting for the dpkg lock again", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        // The earlier restart installed the package and was then refused.
+        // Ubuntu's automatic updates holding the lock again must not hold up
+        // a restart that needs neither the lock nor a password.
+        packageInstalledMock.mockReturnValueOnce(true);
+        waitForPackageLocksMock.mockImplementationOnce(async () => await new Promise(() => undefined));
+        expect(await updater.installDownloadedAppUpdate()).toEqual({ status: "restarting" });
+        expect(waitForPackageLocksMock).not.toHaveBeenCalled();
+      } finally {
+        fixture.restore();
+      }
+    });
+
+    it("cancels the dpkg lock wait without asking for authorization", async () => {
+      const fixture = useLinuxPackage("deb");
+      try {
+        const updater = await importAutoUpdater();
+        updater.registerAppUpdateIpcHandlers();
+        updater.initAutoUpdater();
+        await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalledOnce());
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.0.0-beta.8" });
+        waitForPackageLocksMock.mockImplementationOnce(async ({ signal, onWaiting }) => {
+          onWaiting({ pid: 7, name: "apt-get" });
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          return "canceled";
+        });
+        const installing = updater.installDownloadedAppUpdate();
+        await vi.waitFor(() => expect(installProgressEvents()).toHaveLength(1));
+        await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(true);
+        expect(await installing).toEqual({ status: "error", message: "Update installation canceled.", canceled: true });
+        expect(authorizeInstallMock).not.toHaveBeenCalled();
+        expect(appQuitMock).not.toHaveBeenCalled();
+        await expect(ipcHandlers.get("app:cancel-update-install")?.({})).resolves.toBe(false);
       } finally {
         fixture.restore();
       }
@@ -1972,6 +2121,34 @@ describe("auto updater", () => {
     expect(markUpdateInstallInProgressMock).not.toHaveBeenCalled();
   });
 
+  it("rebinds the updates config-store subscription on bootstrap graduation", async () => {
+    const updater = await importAutoUpdater();
+    const unsubscribeBootstrap = vi.fn();
+    const unsubscribeGraduated = vi.fn();
+    let graduatedListener: (() => void) | undefined;
+    subscribeConfigStoreMock
+      .mockImplementationOnce(() => unsubscribeBootstrap)
+      .mockImplementationOnce((_keys, listener) => {
+        graduatedListener = listener;
+        return unsubscribeGraduated;
+      });
+
+    updater.initAutoUpdater();
+    expect(subscribeConfigStoreMock).toHaveBeenCalledTimes(1);
+    expect(unsubscribeBootstrap).not.toHaveBeenCalled();
+
+    updater.rebindAutoUpdaterConfigStoreSubscription();
+    expect(unsubscribeBootstrap).toHaveBeenCalledTimes(1);
+    expect(subscribeConfigStoreMock).toHaveBeenCalledTimes(2);
+    expect(graduatedListener).toBeTypeOf("function");
+
+    checkForUpdatesMock.mockClear();
+    resolveUpdateChannelMock.mockReturnValue("prerelease");
+    expect(checkForUpdatesMock).not.toHaveBeenCalled();
+    graduatedListener?.();
+    await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalled());
+  });
+
   it("serves renderer release reads from the main-process cache", async () => {
     const updater = await importAutoUpdater();
 
@@ -2196,6 +2373,211 @@ describe("auto updater", () => {
       message: "Update restart cancelled.",
     });
     expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  describe("federation viewer window isolation", () => {
+    it("never pushes local app-update events to federation viewer windows across arbitrary window layouts", async () => {
+      const { BrowserWindow } = await import("electron");
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+
+      updater.initAutoUpdater();
+      await updater.checkForAppUpdatesNow("startup");
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.record({
+              federation: fc.boolean(),
+              destroyed: fc.boolean(),
+            }),
+            { minLength: 1, maxLength: 8 },
+          ),
+          async (specs) => {
+            const unregisters: Array<() => void> = [];
+            const mockedWindows = specs.map((spec, index) => {
+              const id = 500 + index;
+              const send = vi.fn();
+              if (spec.federation) {
+                unregisters.push(
+                  registerFederationWindowWebContents(id, {
+                    scope: "remote",
+                    instanceId: `pwr_peer_${index}`,
+                  }),
+                );
+              }
+              return {
+                spec,
+                send,
+                window: {
+                  isDestroyed: () => spec.destroyed,
+                  webContents: { id, send },
+                },
+              };
+            });
+
+            vi.mocked(BrowserWindow.getAllWindows).mockReturnValue(
+              mockedWindows.map((entry) => entry.window) as unknown as ReturnType<
+                typeof BrowserWindow.getAllWindows
+              >,
+            );
+
+            try {
+              updateEventHandlers.get("download-progress")?.({
+                version: "1.6.3",
+                percent: 42,
+                transferred: 420,
+                total: 1000,
+              });
+              await updater.checkForAppUpdatesNow("menu");
+
+              for (const entry of mockedWindows) {
+                const channels = entry.send.mock.calls.map(([channel]) => channel);
+                if (entry.spec.federation || entry.spec.destroyed) {
+                  expect(channels).toEqual([]);
+                } else {
+                  expect(channels).toContain("app:update-status-event");
+                  expect(channels).toContain("app:update-check-result-event");
+                }
+              }
+            } finally {
+              for (const unregister of unregisters) unregister();
+            }
+          },
+        ),
+        { numRuns: 25 },
+      );
+    });
+
+    it("hides local update status and refuses update IPC actions from a federation viewer window", async () => {
+      const { BrowserWindow } = await import("electron");
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+      const requestQuit = vi.fn(async () => true);
+
+      const localSend = vi.fn();
+      const remoteSend = vi.fn();
+      const localSender = { id: 701, send: localSend };
+      const remoteSender = { id: 702, send: remoteSend };
+      const unregisterRemote = registerFederationWindowWebContents(remoteSender.id, {
+        scope: "remote",
+        instanceId: "pwr_m2_max",
+      });
+
+      vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([
+        { isDestroyed: () => false, webContents: localSender },
+        { isDestroyed: () => false, webContents: remoteSender },
+      ] as unknown as ReturnType<typeof BrowserWindow.getAllWindows>);
+
+      try {
+        updater.registerAppUpdateIpcHandlers({ requestQuit });
+
+        const readStatus = ipcHandlers.get("app:read-update-status");
+        const readReleases = ipcHandlers.get("app:read-update-releases");
+        const installUpdate = ipcHandlers.get("app:install-update");
+        const checkUpdates = ipcHandlers.get("app:check-for-updates");
+
+        // Exercise `app:read-update-releases` on a cold cache (before
+        // `initAutoUpdater()` starts its startup check) so the remote guard
+        // is falsified against GitHub release reads.
+        mockGitHubReleases([githubRelease("v1.0.0-beta.8")]);
+        fetchMock.mockClear();
+        checkForUpdatesMock.mockClear();
+        const unavailableRelease = {
+          unavailableReason: "A remote window cannot read update releases for this instance.",
+        };
+        await expect(readReleases?.({ sender: remoteSender })).resolves.toEqual(
+          expect.objectContaining({
+            stable: { latest: unavailableRelease, prerelease: unavailableRelease },
+            beta: { latest: unavailableRelease, prerelease: unavailableRelease },
+          }),
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(checkForUpdatesMock).not.toHaveBeenCalled();
+
+        await expect(readReleases?.({ sender: localSender })).resolves.toEqual(
+          expect.objectContaining({
+            stable: expect.objectContaining({
+              latest: expect.objectContaining({ version: "v1.0.0-beta.8" }),
+            }),
+          }),
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        updater.initAutoUpdater();
+        await updater.checkForAppUpdatesNow("startup");
+        updateEventHandlers.get("update-downloaded")?.({ version: "1.6.3" });
+
+        expect(localSend).toHaveBeenCalledWith(
+          "app:update-status-event",
+          expect.objectContaining({ status: "downloaded", version: "1.6.3" }),
+        );
+        expect(remoteSend).not.toHaveBeenCalled();
+
+        await expect(readStatus?.({ sender: remoteSender })).resolves.toEqual({
+          status: "idle",
+        });
+        await expect(readStatus?.({ sender: localSender })).resolves.toEqual(
+          expect.objectContaining({ status: "downloaded", version: "1.6.3" }),
+        );
+
+        checkForUpdatesMock.mockClear();
+        await expect(checkUpdates?.({ sender: remoteSender })).resolves.toEqual(
+          expect.objectContaining({ status: "skipped" }),
+        );
+        expect(checkForUpdatesMock).not.toHaveBeenCalled();
+
+        await expect(installUpdate?.({ sender: remoteSender })).resolves.toEqual({
+          status: "error",
+          message: "A remote window cannot update this instance.",
+        });
+        expect(requestQuit).not.toHaveBeenCalled();
+        expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
+      } finally {
+        unregisterRemote();
+      }
+    });
+
+    it("refuses to cancel an active local download from a federation viewer window while allowing a local window to cancel it", async () => {
+      const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+      const updater = await importAutoUpdater();
+      const download = createDeferred<string[]>();
+      const cancel = vi.fn(() => {
+        download.reject(new Error("cancelled"));
+      });
+      checkForUpdatesMock.mockResolvedValue({
+        cancellationToken: { cancel },
+        downloadPromise: download.promise,
+        isUpdateAvailable: true,
+        updateInfo: { version: "1.0.0-beta.8" },
+      });
+
+      const localSender = { id: 711 };
+      const remoteSender = { id: 712 };
+      const unregisterRemote = registerFederationWindowWebContents(remoteSender.id, {
+        scope: "remote",
+        instanceId: "pwr_m2_max",
+      });
+
+      try {
+        updater.initAutoUpdater();
+        updater.registerAppUpdateIpcHandlers();
+        await updater.checkForAppUpdatesNow("menu");
+
+        const cancelDownload = ipcHandlers.get("app:cancel-update-download");
+        await expect(cancelDownload?.({ sender: remoteSender })).resolves.toEqual({
+          canceled: false,
+        });
+        expect(cancel).not.toHaveBeenCalled();
+
+        await expect(cancelDownload?.({ sender: localSender })).resolves.toEqual({
+          canceled: true,
+        });
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        unregisterRemote();
+      }
+    });
   });
 });
 

@@ -160,6 +160,16 @@ describe("thread replay pagination cursor id space", () => {
 describe("thread replay federation byte budget", () => {
   const measureJsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
+  it.each(["claude", "acp:antigravity"] as const)("uses only provider-owned failure cursors for %s", (backend) => {
+    const failure = { ...usageEntry("failure"), id: "turn-failed:failure", summary: "Turn failed" };
+    const replay = buildReplay([legacyEntry("old", "user", "q".repeat(4096)), failure, legacyEntry("next", "user", "ok")]);
+    const trimmed = fitNormalizedReplayWithinByteBudget({
+      backend, cursorIdSpace: "entry-id", replay, maxBytes: 1000, measureJsonBytes,
+    });
+    expect(trimmed.entries[0]?.id).toBe(failure.id);
+    expect(trimmed.pagination.previousCursor).toBe(backend === "claude" ? "next" : failure.id);
+  });
+
   it("mints a provider cursor when the trim leaves an overlay row leading", () => {
     const replay = buildReplay([
       { ...turnEntry("turn-1", "user", "Question one"), text: "q".repeat(1024) },

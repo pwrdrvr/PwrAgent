@@ -1,8 +1,9 @@
+import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
-import type { ThreadWorktreeRegistration } from "@pwragent/shared/contracts/navigation";
+import type { CodexEnvironmentOption, ThreadWorktreeRegistration } from "@pwragent/shared/contracts/navigation";
 import { sweepThreadArchiveRetention, archivedThreadFamily, archiveRetentionFamilyEligible } from "./thread-archive-retention";
 import { runGitCommand } from "./git-executable";
 import { removeManagedWorktree } from "./managed-worktree";
@@ -12,7 +13,7 @@ import { resolveOwnedMaintenanceCheckouts } from "./thread-owned-checkouts";
 import { mapMaintenanceAudit } from "./maintenance-audit-pool";
 import type { FleetChange } from "./archive-cleanup-fleet-index";
 import { ArchiveCleanupInventory, type ArchiveCleanupInventoryHost } from "./archive-cleanup-inventory";
-import type { HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
+import { HandoffSourceKeptError, type HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
 import { ArchiveRemovalNeedsFreshInventoryError, ArchiveWorkspaceAdmission, ArchiveWorkspaceOwnership, type ArchiveWorkspaceMutation, type ArchiveWorkspaceObservation } from "./archive-cleanup-workspace-scope";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -22,7 +23,7 @@ import {
 } from "@pwragent/shared/thread-archive-policy";
 import type { CodexBackgroundTerminal } from "@pwragent/shared/contracts/background-terminals";
 import { ArchiveCleanupReadPool } from "./archive-cleanup-read-pool";
-import { ArchiveCleanupQueue, ArchiveCleanupCancelledError, ARCHIVE_CLEANUP_SLICE_SIZE, ARCHIVE_CLEANUP_QUEUE_LIMIT, type ArchiveCleanupContext } from "./archive-cleanup-queue";
+import { ArchiveCleanupQueue, ArchiveCleanupCancelledError, ARCHIVE_CLEANUP_SLICE_SIZE, type ArchiveCleanupContext } from "./archive-cleanup-queue";
 import type { ArchiveCleanupCheckpointStorage, ArchiveCleanupIntent } from "../storage/desktop-runtime-storage";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { randomUUID } from "node:crypto";
@@ -57,6 +58,7 @@ import {
   type RestoreThreadRequest,
   type RestoreThreadResponse,
   type RestoreThreadWorktreeResult,
+  type ThreadBusyRefusal,
   type ThreadHibernatedWorkspace,
   type WorktreeRecoveryFailureReason,
   type WorktreeSnapshotSummary,
@@ -77,6 +79,7 @@ import {
   parseThreadIdentityKey,
   isAcpBackendId,
 } from "@pwragent/shared/contracts/navigation";
+import { resolveProjectPathRedirect } from "@pwragent/shared/directory-navigation";
 import { type ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import {
   type ThreadMaintenanceRunStage,
@@ -87,7 +90,7 @@ import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   ThreadInfoStore,
 } from "./thread-info-store";
-import { MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
+import { isFactoryWorktreeSnapshot, MissingArchiveGitEntryError, MissingArchiveRepositoryError, MissingArchiveWorktreeError, SnapshotLimitExceededError, SnapshotTreeMismatchError, WorktreeArchiveService } from "./worktree-archive-service";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { WorktreeLockedError } from "./worktree-volume-lock";
 import { isInManagedWorktreeRoot } from "./managed-worktree-ownership";
@@ -188,6 +191,7 @@ export interface ThreadArchiveCoordinatorDependencies {
   readonly managedMaintenanceRoots: () => Promise<string[]>;
   readonly readThreadArchivePolicy: () => DesktopThreadArchivePolicy;
   readonly readCheckoutHibernationPolicy: () => DesktopCheckoutHibernationPolicy;
+  readonly disableAutomaticCheckoutHibernation?: boolean;
   readonly archiveCleanupCheckpointStore?: ArchiveCleanupCheckpointStorage;
   readonly worktreeContainerService: WorktreeContainerService;
 }
@@ -202,8 +206,8 @@ export type ThreadArchiveCoordinatorHandlers = Pick<RegistryHandlers, "messaging
  * reservations and pending started threads stay registry-owned.
  */
 export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
-  "getCachedThreadSummary" | "getClient" | "publishLocalEvent" | "threadHasActiveTurn"
-  | "resolveThreadEnvironmentCwd" | "withCodexThreadClient" | "withGoalHibernation"
+  "getCachedThreadSummary" | "getClient" | "publishLocalEvent" | "readProjectPathRedirects"
+  | "threadHasActiveTurn" | "resolveThreadEnvironmentCwd" | "withCodexThreadClient" | "withGoalHibernation"
 >, ArchiveCleanupInventoryHost {
   deleteOwnedThreadAssets(owner: ThreadAssetOwner): Promise<void>;
   readonly codexBackgroundTerminals: ReadonlyMap<string, CodexBackgroundTerminal[]>;
@@ -228,6 +232,7 @@ export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
     owner?: { backend: AppServerBackendKind; threadId: string };
     /** Run setup in a workspace that is not a new worktree. */
     forceSetup?: boolean;
+    restoredEnvironment?: CodexEnvironmentOption;
     onSetupProgress?: (
       event: Omit<CodexEnvironmentSetupProgressEvent, "directoryKey">,
     ) => void;
@@ -242,7 +247,37 @@ export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): boolean;
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined;
+}
 
+/**
+ * An operator's, Agent's or peer's archive found the thread working or with
+ * a queued send at its mutation, so nothing changed.
+ */
+export class ThreadArchiveRefusedError extends Error {
+  constructor(readonly refusal: ThreadBusyRefusal) {
+    super(`Thread archive refused: ${refusal}`);
+    this.name = "ThreadArchiveRefusedError";
+  }
+}
+
+/** `refuseBusy`: an operator, Agent or peer asked; internal archives never set it. */
+type CoordinatorArchiveRequest = ArchiveThreadRequest & {
+  preserveWorktrees?: boolean;
+  refuseBusy?: true;
+  /** When set for Claude, archives only if the thread still references this exact SDK session. */
+  expectedClaudeSdkSessionId?: string;
+};
+
+/**
+ * Thrown when an automatic orphan-Claude archive loses a race to recovery,
+ * session reset, or an earlier archive before setting `archivedAt`.
+ */
+export class ClaudeOrphanArchiveStaleError extends Error {
+  constructor(readonly threadId: string) {
+    super(`Claude thread ${threadId} no longer references the deleted session.`);
+    this.name = "ClaudeOrphanArchiveStaleError";
+  }
 }
 
 /**
@@ -270,6 +305,7 @@ export class ThreadArchiveCoordinator {
     this.managedMaintenanceRoots = dependencies.managedMaintenanceRoots;
     this.readThreadArchivePolicy = dependencies.readThreadArchivePolicy;
     this.readCheckoutHibernationPolicy = dependencies.readCheckoutHibernationPolicy;
+    this.disableAutomaticCheckoutHibernation = dependencies.disableAutomaticCheckoutHibernation;
     this.archiveCleanupCheckpointStore = dependencies.archiveCleanupCheckpointStore;
     this.worktreeContainerService = dependencies.worktreeContainerService;
     this.messagingArchiveCleaner = handlers.messagingArchiveCleaner;
@@ -298,6 +334,14 @@ export class ThreadArchiveCoordinator {
   /** The registry's thread-list read compares this before and after listing. */
   archiveCleanupReadGeneration(backend: AppServerBackendKind): number {
     return this.archiveCleanupReads.generation(backend);
+  }
+
+  get supersededCodexArchiveMembershipRead(): Promise<unknown> | undefined {
+    return this.archiveCleanupReads.supersededRead("codex");
+  }
+
+  invalidateNonCodexArchiveCleanupReads(): void {
+    this.archiveCleanupReads.invalidateExcept("codex");
   }
 
   /** A turn start refuses a thread whose workspace an archive owns. */
@@ -353,7 +397,12 @@ export class ThreadArchiveCoordinator {
   private readonly observedActiveThreadWorkspaces = new Map<string, {
     projectKey: string;
     linkedWorktrees: Set<string>;
+    enriched: boolean;
   }>();
+
+  /** Thread-info observation sequence at which an identity was archived or deleted.
+   * Active listings reserved before this sequence are stale for that identity. */
+  private readonly archivedObservationSequences = new Map<string, number>();
 
   private readonly archiveWorktreeRemovalAdmissions = new Set<ArchiveWorktreeRemovalAdmission>();
 
@@ -372,19 +421,23 @@ export class ThreadArchiveCoordinator {
   private readonly archiveCleanupQueue = new ArchiveCleanupQueue<ArchiveThreadResponse>(undefined, () => {
     this.drainArchiveCleanupOverflow();
     this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents());
-    // A drained queue ends its batch; the next batch reads the fleet afresh.
-    if (!this.archiveCleanupQueue.pendingKeys().length && !this.archiveCleanupOverflow.size) this.cleanupInventory.clearBatch();
+    this.finishArchiveCleanupBatchIfIdle();
   }, () => {
     if (this.context.lifecycle.closed) return;
     // The physical queue also paces audits, hourly repair and recovery. Only
     // newly requested archives belong in the archive action progress notice.
     const progress = this.archiveCleanupQueue.progress(true);
-    const overflow = [...this.archiveCleanupOverflow.values()].filter((job) => !job.resuming).length;
+    const overflow = this.archiveCleanupForegroundOverflowCount;
     const params = {
       batchId: `${this.host().runtimeInstanceId}:${progress.batch}`,
       active: progress.active.flatMap(({ key, worktreePath }) => {
         const identity = parseThreadIdentityKey(key);
-        return identity ? [{ backend: identity.backend, threadId: identity.threadId, ...(worktreePath ? { worktreePath } : {}) }] : [];
+        if (!identity) return [];
+        // Archived threads can be absent from every viewer's loaded rows; the
+        // owner's cache still names them for the progress notice.
+        const threadTitle = this.host().getCachedThreadSummary(identity)?.title.trim();
+        return [{ backend: identity.backend, threadId: identity.threadId,
+          ...(worktreePath ? { worktreePath } : {}), ...(threadTitle ? { threadTitle } : {}) }];
       }),
       queued: progress.queued + overflow,
       completed: progress.completed,
@@ -409,10 +462,14 @@ export class ThreadArchiveCoordinator {
     resolve: (response: ArchiveThreadResponse) => void; reject: (error: unknown) => void;
     promise: Promise<ArchiveThreadResponse>;
   }>();
+  private archiveCleanupForegroundOverflowCount = 0;
 
   private readonly archiveRepairOwners = new Map<string, string>();
 
   private readonly archiveCleanupCheckpointStore?: ArchiveCleanupCheckpointStorage;
+
+  /** Claimed intents whose deferred references are still being restored. */
+  private readonly archiveCleanupRecoveryClaims = new Map<string, ArchiveCleanupIntent>();
 
   private readonly archiveWorktreeReferences = new ArchiveWorktreeReferences();
 
@@ -449,9 +506,10 @@ export class ThreadArchiveCoordinator {
   /** Counts cleanup intents queued, so a boundary persists new queued work. */
   private archiveCleanupIntentAdditions = 0;
 
+  private readonly archiveRestoreAdmissions = new PerKeyAsyncLock();
   private readonly threadArchiveOperations = new Map<string, Promise<ArchiveThreadResponse>>();
 
-  private readonly archiveCleanupCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
+  private readonly archiveRequestCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
 
   private readonly cancelledArchiveCleanupKeys = new Set<string>();
 
@@ -476,12 +534,14 @@ export class ThreadArchiveCoordinator {
   private readonly readThreadArchivePolicy: () => DesktopThreadArchivePolicy;
 
   private readonly readCheckoutHibernationPolicy: () => DesktopCheckoutHibernationPolicy;
+  private readonly disableAutomaticCheckoutHibernation?: boolean;
 
   private readonly managedMaintenanceRoots: () => Promise<string[]>;
 
   /** Single-flight restores of hibernated checkouts. Concurrent sends share
    * one, and the turn queue treats the thread as busy until it settles. */
   private readonly checkoutRestores = new Map<string, Promise<void>>();
+  private readonly checkoutRecoveryLocks = new PerKeyAsyncLock();
 
   /** The last failed restore per thread. Memory only: a failed restore writes
    * nothing, and the next attempt or a relaunch tries again. */
@@ -873,12 +933,16 @@ export class ThreadArchiveCoordinator {
       cleanupRetention: async (onFailure) => await this.sweepArchivedThreadRetention(onFailure),
       listCandidates: async (signal) => await this.listAutoArchiveCandidates(undefined, signal),
       hibernation: {
+        disableAutomatic: this.disableAutomaticCheckoutHibernation,
         getPolicy: () => this.readCheckoutHibernationPolicy(),
         keepReason: (candidate, candidates, policy, now, owners) =>
           this.checkoutHibernationKeepReason(candidate, candidates, policy, now, owners),
-        inspectWorkspace: async (worktreePath, policy, signal) => (await inspectHibernationWorkspace(worktreePath, {
-          signal, limitBytes: policy.maxSnapshotMb * 1024 * 1024, removeRebuildableOutput: policy.removeRebuildableOutput,
-        })).keep,
+        inspectWorkspace: async (worktreePath, policy, signal) => {
+          if (await this.isFactoryPoolPath(worktreePath)) return "Factory worktree pool checkout";
+          return (await inspectHibernationWorkspace(worktreePath, {
+            signal, limitBytes: policy.maxSnapshotMb * 1024 * 1024, removeRebuildableOutput: policy.removeRebuildableOutput,
+          })).keep;
+        },
         hibernate: async (candidate, policy) => await this.hibernateIdleCheckout(candidate, policy),
       },
       onError: (error, threadId) => backendRegistryLog.warn("hourly thread sweep failed", {
@@ -997,7 +1061,11 @@ export class ThreadArchiveCoordinator {
       if (isAcpBackendId(root.source)) {
         const backend = root.source;
         await run(async (threadId) => {
-          this.context.providers.acp.deleteStoredSession(backend, threadId);
+          if (typeof this.context.providers.acp.deleteSession === "function") {
+            await this.context.providers.acp.deleteSession(backend, threadId);
+          } else {
+            this.context.providers.acp.deleteStoredSession(backend, threadId);
+          }
           await this.context.emit({ backend, notification: { method: "thread/deleted", params: { threadId } } });
         });
       } else if (root.source === "claude") {
@@ -1132,6 +1200,7 @@ export class ThreadArchiveCoordinator {
   ): Promise<boolean | string> {
     const target = hibernationTarget(candidate);
     if ("keep" in target) return target.keep;
+    if (await this.isFactoryPoolPath(target.worktreePath)) return "Factory worktree pool checkout";
     const { source: backend, id: threadId } = candidate.thread;
     const key = buildThreadIdentityKey(backend, threadId);
     if (this.automaticArchiveReservations.has(key)) return false;
@@ -1154,9 +1223,13 @@ export class ThreadArchiveCoordinator {
             worktreePath: target.worktreePath,
             repositoryPath: target.repositoryPath,
             capSnapshotBytes: policy.maxSnapshotMb * 1024 * 1024,
+            deferIgnoredDependencies: Boolean(options.context),
             onStage: options.onStage,
             beforeRemove: async () => {
               options.onStage?.("checking");
+              if (await this.isFactoryPoolPath(target.worktreePath)) {
+                throw new CheckoutHibernationKeptError("Factory worktree pool checkout");
+              }
               // Checks 1 to 5 again, against fresh thread state.
               const current = await this.refreshAutoArchiveCandidate(candidate, { deferOwnership: true });
               const inventory = options.context ? await options.context.withInventory!(async () =>
@@ -1427,6 +1500,11 @@ export class ThreadArchiveCoordinator {
     await this.restoreHibernatedCheckout(identity);
   }
 
+  /** Hold turn admission while another thread is putting the same checkout back. */
+  withCheckoutRecovery<T>(worktreePath: string, work: () => Promise<T>): Promise<T> {
+    return this.checkoutRecoveryLocks.run(path.resolve(worktreePath), work);
+  }
+
   private restoreHibernatedCheckout(identity: { backend: AppServerBackendKind; threadId: string }, snapshotId?: string): Promise<void> {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     const existing = this.checkoutRestores.get(key);
@@ -1452,7 +1530,6 @@ export class ThreadArchiveCoordinator {
   /** At most two commits: the snapshot record, and the environment runtime
    * when setup ran. A refusal writes nothing. */
   private async restoreHibernatedCheckoutNow(identity: { backend: AppServerBackendKind; threadId: string }, snapshotId?: string): Promise<void> {
-    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     const overlay = await this.context.stores.threads.getThreadOverlayState(identity);
     const snapshot = snapshotId === undefined
       ? await this.activeHibernatedSnapshot(identity, overlay)
@@ -1462,9 +1539,28 @@ export class ThreadArchiveCoordinator {
     if (snapshotId !== undefined && setupRuntime && (await this.activeHibernatedSnapshot(identity, overlay))?.id !== snapshotId) {
       setupRuntime = undefined;
     }
+    await this.withCheckoutRecovery(snapshot.worktreePath,
+      () => this.restoreHibernatedSnapshot(identity, snapshot, setupRuntime, snapshotId === undefined));
+  }
+
+  private async restoreHibernatedSnapshot(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    snapshot: WorktreeSnapshotSummary,
+    setupRuntime: CodexThreadEnvironmentRuntime | undefined,
+    restoringCurrentCheckout: boolean,
+  ): Promise<void> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    const effectiveRepositoryPath = resolveProjectPathRedirect(
+      snapshot.repositoryPath,
+      this.host().readProjectPathRedirects?.(),
+    );
+    const effectiveSnapshot: WorktreeSnapshotSummary =
+      effectiveRepositoryPath !== snapshot.repositoryPath
+        ? { ...snapshot, repositoryPath: effectiveRepositoryPath }
+        : snapshot;
     const progress: ThreadHibernatedWorkspace = {
       ...describeHibernatedThreadWorkspace({ linkedDirectories: [{ id: "restore", kind: "worktree", label: "",
-        path: snapshot.repositoryPath, worktreePath: snapshot.worktreePath }], worktreeSnapshots: [snapshot],
+        path: effectiveRepositoryPath, worktreePath: effectiveSnapshot.worktreePath }], worktreeSnapshots: [effectiveSnapshot],
         codexEnvironmentRuntime: setupRuntime })!,
       restoring: true,
       restorePhase: "checkout",
@@ -1484,39 +1580,45 @@ export class ThreadArchiveCoordinator {
       } });
       throw new Error(message);
     };
-    const recreate = async (detachedAt?: string) => await this.withArchiveWorkspaceWrite([snapshot.worktreePath], async () =>
+    const recreate = async (detachedAt?: string, fallbackMissingSources = false) => await this.withArchiveWorkspaceWrite([effectiveSnapshot.worktreePath], async () =>
       await this.host().worktreeRecoveryService.recreate({
         ...identity,
-        repositoryPath: snapshot.repositoryPath,
-        worktreePath: snapshot.worktreePath,
-        checkpoint: { snapshotRef: snapshot.snapshotRef, snapshotCommit: snapshot.snapshotCommit, sourceHead: snapshot.sourceHead },
+        repositoryPath: effectiveRepositoryPath,
+        worktreePath: effectiveSnapshot.worktreePath,
+        checkpoint: { snapshotRef: effectiveSnapshot.snapshotRef, snapshotCommit: effectiveSnapshot.snapshotCommit, sourceHead: effectiveSnapshot.sourceHead },
+        ...(fallbackMissingSources ? { fallbackMissingSources: true } : {}),
         ...(detachedAt
           ? { detached: true, startPoint: detachedAt }
-          : { branch: snapshot.sourceBranch, detached: !snapshot.sourceBranch, expectedHead: snapshot.sourceHead }),
+          : { branch: effectiveSnapshot.sourceBranch, detached: !effectiveSnapshot.sourceBranch, expectedHead: effectiveSnapshot.sourceHead }),
       }));
     let result = await recreate();
+    const missingSources = identity.backend === "codex" && restoringCurrentCheckout && result.status === "failed"
+      && (result.reason === "checkpoint-missing" || result.reason === "branch-missing" && !snapshot.sourceHead);
+    if (missingSources) result = await recreate(undefined, true);
     // Recovery leaves no checkout behind when the branch is checked out
     // elsewhere, moved, or gone. Retry at the saved HEAD, detached.
     const conflict = result.status === "failed" ? DETACHED_RESTORE_REASONS[result.reason] : undefined;
     let detachedFrom: WorktreeSnapshotSummary["detachedFrom"];
     if (result.status === "failed" && conflict && snapshot.sourceBranch && snapshot.sourceHead) {
-      detachedFrom = { branch: snapshot.sourceBranch, head: snapshot.sourceHead, reason: conflict,
-        ...(result.branchCheckedOutAt ? { checkedOutAt: result.branchCheckedOutAt } : {}) };
-      result = await recreate(snapshot.sourceHead);
+      if (!missingSources) {
+        detachedFrom = { branch: snapshot.sourceBranch, head: snapshot.sourceHead, reason: conflict,
+          ...(result.branchCheckedOutAt ? { checkedOutAt: result.branchCheckedOutAt } : {}) };
+      }
+      result = await recreate(snapshot.sourceHead, missingSources);
     }
     if (result.status === "failed") return await fail(result.message);
     if (result.checkpoint && !result.checkpoint.restored) {
       // The checkout came back without its changes. Remove it again so the
       // snapshot stays the only copy and the next attempt starts clean.
       await removeManagedWorktree({
-        worktreePath: snapshot.worktreePath,
+        worktreePath: effectiveSnapshot.worktreePath,
         force: true,
-        git: async (args) => (await runGitCommand(snapshot.repositoryPath, args)).stdout,
+        git: async (args) => (await runGitCommand(effectiveRepositoryPath, args)).stdout,
       }).catch(() => {});
       return await fail("The saved changes did not apply to the restored checkout. They are kept in its snapshot.");
     }
     const restoredAt = Date.now();
-    await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot: { ...snapshot, state: "restored", restoredAt, detachedFrom } });
+    await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot: { ...effectiveSnapshot, state: "restored", restoredAt, detachedFrom } });
     this.checkoutRestoreFailures.delete(key);
     this.undeliveredCheckoutRestoreFailures.delete(key);
     backendRegistryLog.info("hibernated checkout restored", { ...identity, worktreePath: snapshot.worktreePath,
@@ -1535,6 +1637,11 @@ export class ThreadArchiveCoordinator {
       method: "navigation/threadDirectories/updated",
       params: { reason: "selected-thread", threadIds: [identity.threadId] },
     } });
+    if (missingSources && result.warnings.length) {
+      await this.context.emit({ backend: identity.backend, notification: {
+        method: "warning", params: { threadId: identity.threadId, message: result.warnings.join(" ") },
+      } }).catch(() => {});
+    }
   }
 
   /** A restored checkout has no rebuildable output, so a project
@@ -1547,13 +1654,29 @@ export class ThreadArchiveCoordinator {
     onSetupStart?: () => Promise<void>,
   ): Promise<void> {
     if (!sourceRuntime?.environmentId || sourceRuntime.executionTarget !== "local") return;
-    const environment = (await listCodexEnvironmentOptions(cwd).catch(() => []))
-      .find((candidate) => candidate.id === sourceRuntime.environmentId);
-    if (!environment?.setupScript) return;
-    await onSetupStart?.();
     let runtime: CodexThreadEnvironmentRuntime | undefined;
     try {
-      runtime = await this.host().buildForkedCodexEnvironmentRuntime({ cwd, forceSetup: true, owner: identity, sourceRuntime, workMode: "worktree" });
+      const options = await listCodexEnvironmentOptions(cwd).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new CodexEnvironmentStartupError(message, "setup", {
+          ...sourceRuntime,
+          cwd,
+          setupStatus: "failed",
+          setupOutput: message,
+          setupFinishedAt: Date.now(),
+          setupStartedAt: undefined,
+          setupExitCode: undefined,
+          setupDurationMs: undefined,
+          setupFailureAcknowledgedAt: undefined,
+          shellEnvironment: undefined,
+        });
+      });
+      const environment = options.find((candidate) => candidate.id === sourceRuntime.environmentId);
+      if (!environment?.setupScript) return;
+      await onSetupStart?.();
+      runtime = await this.host().buildForkedCodexEnvironmentRuntime({
+        cwd, restoredEnvironment: environment, owner: identity, sourceRuntime, workMode: "worktree",
+      });
     } catch (error) {
       if (!(error instanceof CodexEnvironmentStartupError)) throw error;
       runtime = error.runtime;
@@ -1591,6 +1714,12 @@ export class ThreadArchiveCoordinator {
       activePrWatches: watches,
       mergeHeld: this.readMergeHeldThreadKeys().has(buildThreadIdentityKey(backend, threadId)),
     };
+    if (options.deferOwnership && !refreshed.managedWorktreePath && candidate.managedWorktreePath) {
+      const worktreePath = primaryThreadWorktree(resolved)?.worktreePath;
+      if (worktreePath && path.resolve(worktreePath) === path.resolve(candidate.managedWorktreePath)) {
+        refreshed.managedWorktreePath = candidate.managedWorktreePath;
+      }
+    }
     if (!options.deferOwnership && !refreshed.managedWorktreePath && primaryThreadWorktree(resolved)?.worktreeOwnership === "external") {
       const all = await this.readAutoArchiveCandidates();
       refreshed.managedWorktreePath = await this.managedMaintenanceCheckout(resolved, this.maintenanceOwnershipInventory(all, refreshed));
@@ -1662,7 +1791,24 @@ export class ThreadArchiveCoordinator {
   }
 
   async archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
+  ): Promise<ArchiveThreadResponse> {
+    const key = buildThreadIdentityKey(request.backend ?? "codex", request.threadId);
+    const { result } = await this.archiveRestoreAdmissions.run(key, async () => {
+      let accepted!: () => void;
+      const admission = new Promise<void>((resolve) => { accepted = resolve; });
+      const result = this.archiveThreadWithAdmission(request, accepted);
+      await Promise.race([admission, result]);
+      // Release the archive admission after the owner records the mutation.
+      // The result may still be waiting on cancellable workspace cleanup.
+      return { result };
+    });
+    return await result;
+  }
+
+  private async archiveThreadWithAdmission(
+    request: CoordinatorArchiveRequest,
+    accepted: () => void,
   ): Promise<ArchiveThreadResponse> {
     const requestedAt = Date.now();
     const logFields = { backend: request.backend ?? "codex", threadId: request.threadId, runtimeInstanceId: this.host().runtimeInstanceId, requestedAt };
@@ -1675,14 +1821,21 @@ export class ThreadArchiveCoordinator {
       await this.cancelAndWaitArchiveCleanups(key);
       await previous?.catch(() => {});
     }
-    const queued = this.archiveCleanupCompletions.get(key);
+    const queued = this.archiveRequestCompletions.get(key);
     if (queued && request.backgroundCleanup) {
+      accepted();
       return { backend: request.backend ?? "codex", threadId: request.threadId, archivedAt: queued.archivedAt, cleanup: [], cleanupPending: true };
     }
     const pending = this.threadArchiveOperations.get(key) ?? queued?.promise;
-    if (pending) return await pending;
+    if (pending) {
+      accepted();
+      return await pending;
+    }
     const operation = this.withThreadLifecycleMutation(request, async (finishMutation) =>
-      await this.archiveThreadWithoutLifecycleLock(request, undefined, finishMutation),
+      await this.archiveThreadWithoutLifecycleLock(request, undefined, (archived) => {
+        finishMutation(archived);
+        if (archived) accepted();
+      }),
       true,
     );
     this.threadArchiveOperations.set(key, operation);
@@ -1692,6 +1845,14 @@ export class ThreadArchiveCoordinator {
       return result;
     }
     catch (error) {
+      if (error instanceof ThreadArchiveRefusedError) {
+        backendRegistryLog.info("thread archive refused", { ...logFields, refusal: error.refusal });
+        throw error;
+      }
+      if (error instanceof ClaudeOrphanArchiveStaleError) {
+        backendRegistryLog.info("orphan Claude auto-archive skipped because session changed", logFields);
+        throw error;
+      }
       backendRegistryLog.warn("thread archive failed", { ...logFields, durationMs: Date.now() - requestedAt, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
@@ -1699,7 +1860,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async archiveThreadWithoutLifecycleLock(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
     beforeMutation?: () => Promise<() => void>,
     finishMutation?: (archived?: true) => void,
   ): Promise<ArchiveThreadResponse> {
@@ -1714,10 +1875,23 @@ export class ThreadArchiveCoordinator {
         throw new Error("Thread grouping changed before archive. Refresh the group and try again.");
       }
     }
+    // Checked again at the mutation: a turn or send admitted since the
+    // caller's check holds the archive back too.
+    const refusal = request.refuseBusy ? this.host().threadArchiveBusy({ backend, threadId: request.threadId }) : undefined;
+    if (refusal) throw new ThreadArchiveRefusedError(refusal);
     if (backend === "claude") {
       const admit = await beforeMutation?.();
       admit?.();
-      await this.context.providers.claude.setArchived(request.threadId, true);
+      const archived = await this.context.providers.claude.setArchived(
+        request.threadId,
+        true,
+        request.expectedClaudeSdkSessionId !== undefined
+          ? { expectedSdkSessionId: request.expectedClaudeSdkSessionId }
+          : undefined,
+      );
+      if (!archived) {
+        throw new ClaudeOrphanArchiveStaleError(request.threadId);
+      }
       const archivedAt = Date.now();
       backendRegistryLog.info("thread archive mutation completed", {
         backend, threadId: request.threadId, runtimeInstanceId: this.host().runtimeInstanceId, archivedAt,
@@ -1738,7 +1912,7 @@ export class ThreadArchiveCoordinator {
         preserveWorktrees: request.preserveWorktrees, messagingCleanup });
       finishMutation?.(true);
       return await this.observeArchiveCleanupCompletion(completion, {
-        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, trackArchiveRequest: true,
       });
     }
     if (isAcpBackendId(backend)) {
@@ -1805,17 +1979,21 @@ export class ThreadArchiveCoordinator {
     finishMutation?.(codexRolloutMissing ? undefined : true);
     await this.observeReleasedArchiveReference(backend, result.threadId, true);
     return await this.observeArchiveCleanupCompletion(completion, {
-      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, mustComplete: codexRolloutMissing,
+      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+      mustComplete: codexRolloutMissing, trackArchiveRequest: true,
     });
   }
 
   getArchiveCleanupCountForQuit(): number {
-    return new Set([...this.pendingArchiveCleanupIntents.keys(), ...this.archiveCleanupQueue.pendingKeys(), ...this.archiveCleanupOverflow.keys()]).size;
+    return new Set([...this.archiveCleanupRecoveryClaims.keys(), ...this.pendingArchiveCleanupIntents.keys(),
+      ...this.archiveCleanupQueue.pendingKeys(), ...this.archiveCleanupOverflow.keys()]).size;
   }
 
   checkpointArchiveCleanupsForQuit(): void {
     const intents = new Map(this.archiveCleanupRetryIntents);
     for (const intent of this.archiveWorktreeReferences.intents()) intents.set(buildThreadIdentityKey(intent.backend, intent.threadId), intent);
+    // A quit during reference restoration must persist the whole claim.
+    for (const [key, intent] of this.archiveCleanupRecoveryClaims) intents.set(key, intent);
     for (const [key, intent] of this.pendingArchiveCleanupIntents) {
       const deferred = intents.get(key)?.deferredWorktrees;
       intents.set(key, intent.deferredWorktrees && deferred ? { ...intent, deferredWorktrees: deferred } : intent);
@@ -1844,7 +2022,9 @@ export class ThreadArchiveCoordinator {
   }
 
   private cancelArchiveCleanups(key: string): void {
-    const scheduled = this.pendingArchiveCleanupIntents.get(key) ?? this.archiveCleanupRetryIntents.get(key);
+    const scheduled = this.pendingArchiveCleanupIntents.get(key) ?? this.archiveCleanupRetryIntents.get(key)
+      ?? this.archiveCleanupRecoveryClaims.get(key);
+    this.archiveCleanupRecoveryClaims.delete(key);
     this.archiveCleanupRetryIntents.delete(key);
     this.archiveWorktreeReferences.forgetOwner(key, scheduled?.deferredWorktrees);
     this.cancelArchiveCleanupOverflow(key);
@@ -1854,6 +2034,12 @@ export class ThreadArchiveCoordinator {
   }
 
   private async cancelAndWaitArchiveCleanups(key: string): Promise<void> {
+    const claim = this.archiveCleanupRecoveryClaims.get(key);
+    if (claim) {
+      this.archiveCleanupRecoveryClaims.delete(key);
+      this.archiveWorktreeReferences.forgetOwner(key, claim.deferredWorktrees);
+      if (claim.deferredWorktrees?.length) this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents());
+    }
     this.cancelArchiveCleanupOverflow(key);
     await Promise.all([key, ...[...this.archiveRepairOwners].filter(([, owner]) => owner === key).map(([job]) => job)]
       .map(async (job) => { await this.archiveCleanupQueue.cancelAndWait(job); }));
@@ -1864,6 +2050,7 @@ export class ThreadArchiveCoordinator {
     for (const [key, waiting] of this.archiveCleanupOverflow) {
       if (this.context.lifecycle.closed || this.archiveCleanupQueue.availableSlots <= 0) return;
       this.archiveCleanupOverflow.delete(key);
+      if (!waiting.resuming) this.archiveCleanupForegroundOverflowCount -= 1;
       this.enqueueArchiveCleanup(waiting.intent, waiting.resuming).then(waiting.resolve, waiting.reject);
     }
   }
@@ -1872,6 +2059,7 @@ export class ThreadArchiveCoordinator {
     const waiting = this.archiveCleanupOverflow.get(key);
     if (!waiting) return;
     this.archiveCleanupOverflow.delete(key);
+    if (!waiting.resuming) this.archiveCleanupForegroundOverflowCount -= 1;
     waiting.reject(new ArchiveCleanupCancelledError());
   }
 
@@ -1894,6 +2082,7 @@ export class ThreadArchiveCoordinator {
       const promise = new Promise<ArchiveThreadResponse>((accept, fail) => { resolve = accept; reject = fail; });
       this.pendingArchiveCleanupIntents.set(key, intent);
       this.archiveCleanupOverflow.set(key, { intent, resuming, resolve, reject, promise });
+      if (!resuming) this.archiveCleanupForegroundOverflowCount += 1;
       backendRegistryLog.info("archive cleanup waiting for queue capacity", {
         backend: intent.backend, threadId: intent.threadId, runtimeInstanceId: this.host().runtimeInstanceId, waiting: this.archiveCleanupOverflow.size,
       });
@@ -1909,6 +2098,7 @@ export class ThreadArchiveCoordinator {
     // Released and recovered intents are already durable; a fresh archive is not.
     if (!resuming && this.pendingArchiveCleanupIntents.get(key) !== intent) this.archiveCleanupIntentAdditions += 1;
     this.pendingArchiveCleanupIntents.set(key, intent);
+    if (resuming) this.archiveWorktreeReferences.scheduled(intent);
     let startedAt: number | undefined;
     let metadataUnavailable = false;
     const completion = this.archiveCleanupQueue.enqueue(key, async (context) => {
@@ -1961,39 +2151,73 @@ export class ThreadArchiveCoordinator {
   }
 
   async resumeArchiveCleanupsAtStartup(): Promise<void> {
-    if (this.context.lifecycle.closed || this.archiveCleanupResumeStarted || !this.archiveCleanupCheckpointStore) return;
+    if (this.context.lifecycle.closed || this.archiveCleanupResumeStarted) return;
+    if (!this.archiveCleanupCheckpointStore) {
+      this.purgeArchiveDependencyTrash();
+      return;
+    }
     this.archiveCleanupResumeStarted = true;
     const recovered = this.archiveCleanupCheckpointStore.recover(this.host().runtimeInstanceId, this.host().resolveLiveProfileRuntimeInstanceIdsFn);
-    const candidates = [...new Map(recovered.map((intent) => [buildThreadIdentityKey(intent.backend, intent.threadId), intent])).values()]
-      .filter((intent) => !this.pendingArchiveCleanupIntents.has(buildThreadIdentityKey(intent.backend, intent.threadId)));
-    for (const intent of candidates) for (const worktree of intent.deferredWorktrees ?? []) await this.archiveWorktreeReferences.retain(intent, worktree);
-    const remaining = [...candidates.filter((intent) => !intent.deferredWorktrees), ...this.archiveWorktreeReferences.recoveryIntents()];
-    for (const intent of remaining) this.pendingArchiveCleanupIntents.set(buildThreadIdentityKey(intent.backend, intent.threadId), intent);
-    while (remaining.length > 0 && !this.context.lifecycle.closed) {
-      const keys = this.archiveCleanupQueue.pendingKeys();
-      const room = ARCHIVE_CLEANUP_QUEUE_LIMIT - keys.length;
-      if (room <= 0) {
-        await Promise.race(keys.map((key) => this.archiveCleanupQueue.pending(key)!.catch(() => {})));
-        continue;
-      }
-      await Promise.allSettled(remaining.splice(0, room).map((intent) => {
-        this.archiveWorktreeReferences.scheduled(intent);
-        const completion = this.enqueueArchiveCleanup(intent, true);
-        return this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
-      }));
-      // Background acknowledgements do not drain the bounded queue. Wait for
-      // admitted jobs before taking another chunk of the durable backlog.
-      await Promise.allSettled(this.archiveCleanupQueue.pendingKeys().map((key) => this.archiveCleanupQueue.pending(key)!));
+    const claims = this.archiveCleanupRecoveryClaims;
+    for (const intent of recovered) {
+      const key = buildThreadIdentityKey(intent.backend, intent.threadId);
+      if (!this.pendingArchiveCleanupIntents.has(key)) claims.set(key, intent);
     }
-    // Recovery claims every saved intent before dispatch. Retire completed
-    // claims once the batch drains, even when none retained a reference row;
-    // otherwise a crash before clean quit replays those terminal outcomes.
-    if (!this.context.lifecycle.closed) this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
+    for (const [key, intent] of claims) {
+      const isCurrent = () => !this.context.lifecycle.closed && claims.has(key);
+      for (const worktree of intent.deferredWorktrees ?? []) {
+        if (!isCurrent()) break;
+        await this.archiveWorktreeReferences.retain(intent, worktree, isCurrent);
+      }
+      if (this.context.lifecycle.closed) return;
+    }
+    if (this.context.lifecycle.closed) return;
+    const remaining = [...[...claims.values()].filter((intent) => !intent.deferredWorktrees), ...this.archiveWorktreeReferences.recoveryIntents()];
+    claims.clear();
+    await this.withArchiveCleanupBatch(async () => {
+      const completions: Promise<ArchiveThreadResponse>[] = [];
+      for (const intent of remaining) {
+        const key = buildThreadIdentityKey(intent.backend, intent.threadId);
+        if (this.pendingArchiveCleanupIntents.has(key)) continue;
+        // The existing overflow keeps waiting intents checkpointable and
+        // admits each as a physical slot frees up.
+        const completion = this.enqueueArchiveCleanup(intent, true);
+        completions.push(completion);
+        void this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
+      }
+      await Promise.allSettled(completions);
+      // Retire completed claims even when none retained a reference row.
+      if (!this.context.lifecycle.closed) this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
+    });
+  }
+
+  async withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
+    const release = this.archiveCleanupQueue.retainBatch();
+    try { return await work(); }
+    finally {
+      release();
+      this.finishArchiveCleanupBatchIfIdle();
+    }
+  }
+
+  private finishArchiveCleanupBatchIfIdle(): void {
+    if (!this.isArchiveCleanupIdle()) return;
+    this.cleanupInventory.clearBatch();
+    if (!this.context.lifecycle.closed) this.purgeArchiveDependencyTrash();
+  }
+
+  private isArchiveCleanupIdle(): boolean {
+    return this.archiveCleanupQueue.isIdle && !this.archiveCleanupOverflow.size;
+  }
+
+  private purgeArchiveDependencyTrash(): void {
+    void this.host().worktreeArchiveService.dependencyTrash?.purgeWhenIdle(() =>
+      !this.context.lifecycle.closed && this.isArchiveCleanupIdle());
   }
 
   private async observeArchiveCleanupCompletion(completion: Promise<ArchiveThreadResponse>, params: {
     backend: AppServerBackendKind; threadId: string; archivedAt: number; backgroundCleanup?: boolean; mustComplete?: boolean;
-    reporting?: "background";
+    reporting?: "background"; trackArchiveRequest?: boolean;
   }): Promise<ArchiveThreadResponse> {
     const { backend, threadId, archivedAt } = params;
     // Register the result/error observer before returning a background ack.
@@ -2007,11 +2231,13 @@ export class ThreadArchiveCoordinator {
       }
       throw error;
     });
-    const key = buildThreadIdentityKey(backend, threadId);
-    this.archiveCleanupCompletions.set(key, { promise: observed, archivedAt });
-    void observed.then(() => {}, () => {}).finally(() => {
-      if (this.archiveCleanupCompletions.get(key)?.promise === observed) this.archiveCleanupCompletions.delete(key);
-    });
+    if (params.trackArchiveRequest) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      this.archiveRequestCompletions.set(key, { promise: observed, archivedAt });
+      void observed.then(() => {}, () => {}).finally(() => {
+        if (this.archiveRequestCompletions.get(key)?.promise === observed) this.archiveRequestCompletions.delete(key);
+      });
+    }
     if (!params.backgroundCleanup) return await observed;
     void observed.then(async (response) => {
       if (this.context.lifecycle.closed) return;
@@ -2153,7 +2379,8 @@ export class ThreadArchiveCoordinator {
             backend, activeThreads: cleanupMetadata.activeThreads, archivedThreads: cleanupMetadata.archivedThreads,
             thread: cleanupMetadata.thread, context, codexRolloutMissing, worktreeEvidence: cleanupMetadata.worktreeEvidence,
             deferredWorktrees: params.deferredWorktrees, workspaceRevision: cleanupMetadata.workspaceRevision,
-            ownershipPaths: cleanupMetadata.ownershipPaths,
+            ownershipPaths: cleanupMetadata.ownershipPaths, overlaysByThreadKey: cleanupMetadata.overlaysByThreadKey,
+            worktreeOverlayFor: cleanupMetadata.worktreeOverlayFor,
           })
         : this.buildArchiveCleanupMetadataSkippedResult({ backend, threadId: result.threadId, error: cleanupMetadataError }));
       if (codexRolloutMissing) {
@@ -2277,10 +2504,24 @@ export class ThreadArchiveCoordinator {
     }
   }
 
-  async restoreThread(
-    request: RestoreThreadRequest,
-  ): Promise<RestoreThreadResponse> {
-    return await this.withThreadLifecycleMutation(request, async () => await this.restoreThreadWithoutLifecycleLock(request));
+  async restoreThread(request: RestoreThreadRequest): Promise<RestoreThreadResponse> {
+    const backend = request.backend ?? "codex";
+    const key = buildThreadIdentityKey(backend, request.threadId);
+    return await this.archiveRestoreAdmissions.run(key, async () => {
+      // A stale Undo has no lifecycle side effects. Archive admission stays
+      // fenced from this read through the restore, including cleanup cancellation.
+      const expected = request.expectedArchivedAt;
+      if (expected !== undefined) {
+        const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId: request.threadId });
+        const archivedAt = overlay?.archiveTombstonedAt ?? overlay?.archiveRetentionStartedAt;
+        if ((archivedAt ?? -Infinity) > expected
+          || (overlay?.archiveRestoredAt ?? -Infinity) > expected
+          || (archivedAt === undefined && overlay?.archiveRestoredAt === expected)) {
+          throw new Error(ARCHIVE_UNDO_SUPERSEDED_MESSAGE);
+        }
+      }
+      return await this.withThreadLifecycleMutation(request, async () => await this.restoreThreadWithoutLifecycleLock(request));
+    });
   }
 
   private async restoreThreadWithoutLifecycleLock(request: RestoreThreadRequest): Promise<RestoreThreadResponse> {
@@ -2288,6 +2529,7 @@ export class ThreadArchiveCoordinator {
     if (backend === "claude") {
       const archivedThread = (await this.context.providers.claude.listThreads({ archived: true })).find((thread) => thread.id === request.threadId);
       if (!archivedThread) throw new Error("Archived Claude thread metadata was not found.");
+      await this.assertCheckoutOutsideFactoryPool(archiveWorkspacePaths(archivedThread));
       const worktrees = await this.restoreThreadWorktrees({ backend, threadId: request.threadId, thread: archivedThread });
       const failures = worktrees.filter((worktree) => worktree.error
         || (!worktree.restored && worktree.skippedReason !== "Worktree path already exists."));
@@ -2313,6 +2555,18 @@ export class ThreadArchiveCoordinator {
       backend,
       threadId: request.threadId,
     });
+    const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId: request.threadId });
+    await this.assertCheckoutOutsideFactoryPool([
+      ...(archivedThread ? archiveWorkspacePaths(archivedThread) : []),
+      ...overlay?.worktreeSnapshots?.map((snapshot) => snapshot.worktreePath) ?? [],
+    ]);
+    const factoryWorktrees = overlay?.worktreeSnapshots?.some(isFactoryWorktreeSnapshot)
+      ? await this.restoreThreadWorktrees({ backend, threadId: request.threadId, thread: archivedThread, factoryOnly: true })
+      : [];
+    const failedFactoryCheckout = factoryWorktrees.find((result) => !result.restored && result.skippedReason !== "Worktree path already exists.");
+    if (failedFactoryCheckout) {
+      throw new Error(failedFactoryCheckout.error ?? failedFactoryCheckout.skippedReason ?? "The Factory checkout could not be restored.");
+    }
     const result = await this.withArchiveWorkspaceWrite(archivedThread ? archiveWorkspacePaths(archivedThread) : [], async () =>
       await this.host().withCodexThreadClient(request.threadId, async (client) => await this.restoreWithClient(client, request.threadId)),
     );
@@ -2333,11 +2587,12 @@ export class ThreadArchiveCoordinator {
     });
     this.archiveWorktreeReferences.forgetOwner(buildThreadIdentityKey(backend, result.threadId));
     this.tryCheckpointArchiveCleanupsForQuit("reference-change");
-    const worktrees = await this.restoreThreadWorktrees({
+    const worktrees = [...factoryWorktrees, ...await this.restoreThreadWorktrees({
       backend,
       threadId: result.threadId,
       thread: archivedThread,
-    });
+      factoryOnly: false,
+    })];
 
     return {
       backend,
@@ -2364,6 +2619,21 @@ export class ThreadArchiveCoordinator {
     session = this.context.providers.acp.getSession(params.backend, params.threadId);
     if (!session) throw new Error(`ACP thread not found: ${params.threadId}`);
     const archivedAt = Date.now();
+    if (params.backend === "acp:antigravity") {
+      const saved = await this.context.providers.acp.saveAntigravityArchiveReplay(session, archivedAt);
+      const latest = this.context.providers.acp.getSession(params.backend, params.threadId);
+      try {
+        assertAdmission?.();
+        if (!latest || (saved && (latest.status !== session.status || latest.updatedAt !== session.updatedAt
+          || latest.agentSessionId !== session.agentSessionId || latest.archivedAt !== session.archivedAt))) {
+          throw new Error("The Antigravity thread changed while preparing its archive. Retry archiving the thread.");
+        }
+      } catch (error) {
+        if (saved) await this.context.providers.acp.discardAntigravityArchiveReplay(session, archivedAt);
+        throw error;
+      }
+      session = latest;
+    }
     this.context.providers.acp.upsertSession({
       ...session,
       archivedAt,
@@ -2397,7 +2667,7 @@ export class ThreadArchiveCoordinator {
     const completion = this.enqueueArchiveCleanup({ backend: params.backend, threadId: params.threadId, archivedAt, codexRolloutMissing: false,
       preserveWorktrees: params.preserveWorktrees, messagingCleanup: {} });
     finishMutation?.(true);
-    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt });
+    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt, trackArchiveRequest: true });
   }
 
   private async restoreAcpThread(params: {
@@ -2409,6 +2679,7 @@ export class ThreadArchiveCoordinator {
       throw new Error(`Archived ACP thread not found: ${params.threadId}`);
     }
     const thread = this.context.providers.acp.sessionToThreadSummary(session);
+    await this.assertCheckoutOutsideFactoryPool(archiveWorkspacePaths(thread));
     return await this.withArchiveWorkspaceWrite(archiveWorkspacePaths(thread), async () => {
       const worktrees = await this.restoreThreadWorktrees({ ...params, thread });
       const failures = worktrees.filter((worktree) => worktree.error
@@ -2419,7 +2690,8 @@ export class ThreadArchiveCoordinator {
       // Keep the archive marker until both checkout validation and protocol load
       // succeed, and preserve runtime metadata reported during that load.
       const overlay = await this.context.stores.threads.getThreadOverlayState(params);
-      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")) {
+      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")
+        || (params.backend === "acp:antigravity" && await this.context.providers.acp.hasAntigravityArchiveReplay(session))) {
         try { await this.context.providers.acp.restoreWorktreeSession(params.backend, params.threadId); }
         catch (error) { throw new Error(`ACP session restoration failed; the thread remains archived: ${error instanceof Error ? error.message : String(error)}`); }
       }
@@ -2430,6 +2702,9 @@ export class ThreadArchiveCoordinator {
         ...restoredSession,
         updatedAt: Math.max(restoredSession.updatedAt, restoredAt),
       });
+      if (params.backend === "acp:antigravity") {
+        await this.context.providers.acp.discardAntigravityArchiveReplay(session, session.archivedAt!);
+      }
       await this.context.stores.archive.setThreadArchiveTombstone({ ...params, restoredAt });
       this.host().invalidateThreadListCache(params.backend, true, params.threadId);
       this.clearArchivedMessagingCleanupCache({
@@ -2458,11 +2733,13 @@ export class ThreadArchiveCoordinator {
   async archiveWorktree(
     request: ArchiveWorktreeRequest,
   ): Promise<ArchiveWorktreeResponse> {
+    await this.assertCheckoutOutsideFactoryPool([request.worktreePath]);
     const snapshot = await this.host().worktreeArchiveService.archive({
       backend: request.backend,
       threadId: request.threadId,
       worktreePath: request.worktreePath,
       repositoryPath: request.repositoryPath,
+      ...(await this.hasFactorySnapshotAtPath(request, request.worktreePath) ? { factorySnapshot: true } : {}),
     });
     await this.context.stores.archive.upsertWorktreeSnapshot({
       backend: request.backend,
@@ -2478,11 +2755,128 @@ export class ThreadArchiveCoordinator {
     };
   }
 
+  setFactoryPoolPathLookup(lookup: (worktreePath: string) => boolean | Promise<boolean>): void {
+    this.isFactoryPoolPath = lookup;
+  }
+
+  private isFactoryPoolPath: (worktreePath: string) => boolean | Promise<boolean> = () => false;
+
+  private async assertCheckoutOutsideFactoryPool(paths: readonly string[]): Promise<void> {
+    if ((await Promise.all(paths.map(this.isFactoryPoolPath))).some(Boolean)) {
+      throw new Error("This checkout belongs to the Factory worktree pool. Purge the checkout from Factory before restoring this thread.");
+    }
+  }
+
+  async recycleFactoryCheckout(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    worktreePath: string,
+    recycle: (assertExclusive: () => void, verifySnapshot: () => Promise<void>) => Promise<void>,
+    snapshotFailed: (error: unknown) => void,
+    ownerMissing: boolean,
+    leasedAt?: number,
+  ): Promise<void> {
+    let inventory: Pick<ArchiveCleanupMetadata, "archivedThreads" | "ownershipPaths" | "worktreeOverlayFor" | "overlaysByThreadKey"> | undefined;
+    await this.withHandoffWorktreeAccess(identity, worktreePath, "", async (access) => {
+      if (!access.assertExclusive) throw new Error(access.keepReason ?? "Could not verify Factory checkout ownership.");
+      const assertExclusive = access.assertExclusive;
+      if (isAcpBackendId(identity.backend)) {
+        await this.context.providers.acp.prepareWorktreeArchive(identity.backend, identity.threadId);
+      }
+      const assertReleased = () => {
+        assertExclusive();
+        if (this.host().threadArchiveBusy(identity) || hasWorktreeTerminalsOpenIn(worktreePath)) {
+          throw new Error("The Factory checkout is still in use.");
+        }
+        if (isAcpBackendId(identity.backend)) {
+          this.context.providers.acp.assertWorktreeArchiveReleased(identity.backend, identity.threadId);
+        }
+      };
+      assertReleased();
+      const overlay = await this.context.stores.threads.getThreadOverlayState(identity);
+      if (!ownerMissing && overlay?.archiveRetentionStartedAt === undefined && overlay?.archiveTombstonedAt === undefined) {
+        throw new Error("The Factory thread is not archived.");
+      }
+      const archive = this.host().worktreeArchiveService;
+      let snapshot = overlay?.worktreeSnapshots?.find((saved) => saved.worktreePath === worktreePath
+        && isFactoryWorktreeSnapshot(saved));
+      try {
+        if (!snapshot) {
+          snapshot = await archive.archive({
+            ...identity, worktreePath, retainFactoryCheckout: true, beforeRemove: async () => assertReleased,
+          });
+          await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot });
+        }
+        if (inventory && leasedAt !== undefined) {
+          const { archivedThreads, ownershipPaths, worktreeOverlayFor, overlaysByThreadKey } = inventory;
+          const readOverlay = worktreeOverlayFor ?? ((key: string) => overlaysByThreadKey?.get(key));
+          const siblings = await this.archivedWorktreeSiblings({
+            archivedThreadId: identity.threadId, backend: identity.backend, archivedThreads, ownershipPaths, worktreePath,
+          });
+          for (const thread of siblings) {
+            const key = buildThreadIdentityKey(thread.source, thread.id);
+            const overlay = readOverlay(key);
+            if (overlay?.archiveRetentionStartedAt === undefined || overlay.archiveRetentionStartedAt < leasedAt) continue;
+            const sibling = { backend: thread.source, threadId: thread.id };
+            if (await this.hasFactorySnapshotAtPath(sibling, worktreePath, readOverlay)) continue;
+            assertReleased();
+            const saved = await archive.pinFactorySnapshotForThread(snapshot, sibling);
+            await this.context.stores.archive.upsertWorktreeSnapshot({ ...sibling, snapshot: saved });
+          }
+        }
+      } catch (error) {
+        snapshotFailed(error);
+        return;
+      }
+      assertReleased();
+      const saved = snapshot;
+      await recycle(assertReleased, async () => { await archive.verifyFactorySnapshot(saved); });
+    }, (verified) => { inventory = verified; });
+  }
+
+  async prepareUnownedFactoryCheckout(
+    worktreePath: string, prepare: (assertExclusive: () => void) => Promise<void>,
+  ): Promise<void> {
+    // No thread is exempt from the ownership check while the slot is parked.
+    await this.withHandoffWorktreeAccess({ backend: "codex", threadId: "" }, worktreePath, "", async (access) => {
+      if (!access.assertExclusive) throw new Error(access.keepReason ?? "Could not verify Factory checkout ownership.");
+      const assertExclusive = access.assertExclusive;
+      const assertReleased = () => {
+        assertExclusive();
+        if (hasWorktreeTerminalsOpenIn(worktreePath)) throw new Error("A terminal still uses this Factory checkout.");
+      };
+      assertReleased();
+      await prepare(assertReleased);
+    });
+  }
+
+  async discardUnownedFactoryCheckout(
+    worktreePath: string, assertAuthority: () => void, verifyCheckout: () => Promise<unknown>,
+  ): Promise<void> {
+    // The empty identity exempts no owner from the current workspace inventory.
+    await this.withHandoffWorktreeAccess({ backend: "codex", threadId: "" }, worktreePath, "", async (access) => {
+      if (!access.beforeRemove) throw new Error(access.keepReason ?? "Could not verify Factory checkout ownership.");
+      await verifyCheckout();
+      await this.host().worktreeArchiveService.archiveUnreferenced({
+        worktreePath,
+        beforeRemove: async () => {
+          await verifyCheckout();
+          const assertExclusive = await access.beforeRemove!();
+          return () => {
+            assertAuthority();
+            assertExclusive();
+            if (hasWorktreeTerminalsOpenIn(worktreePath)) throw new Error("A terminal still uses this Factory checkout.");
+          };
+        },
+      });
+    });
+  }
+
   async withHandoffWorktreeAccess<T>(
     identity: { backend: AppServerBackendKind; threadId: string },
     worktreePath: string,
     workspaceWriteKey: string,
     handoff: (access: HandoffSourceWorktreeAccess) => Promise<T>,
+    onOwnershipVerified?: (inventory: Pick<ArchiveCleanupMetadata, "archivedThreads" | "ownershipPaths" | "worktreeOverlayFor" | "overlaysByThreadKey">) => void,
   ): Promise<T> {
     const scope = new ArchiveWorkspaceAdmission(buildThreadIdentityKey(identity.backend, identity.threadId), worktreePath);
     const admission = { ...identity, worktreePath, scope };
@@ -2502,12 +2896,13 @@ export class ThreadArchiveCoordinator {
         : await this.cleanupInventory.findThreadForArchiveCleanup(discovery);
       const { users, external } = await this.readCanonicalArchiveOwnership(inventory, worktreePath);
       if (users.some((thread) => thread.id !== identity.threadId || thread.source !== identity.backend)) {
-        throw new Error("The worktree is still used by another active thread.");
+        throw new HandoffSourceKeptError("shared", "The worktree is still used by another active thread.");
       }
-      if (external) throw new Error("The worktree is externally managed.");
+      if (external) throw new HandoffSourceKeptError("external", "The worktree is externally managed.");
       await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
       assertExclusive();
       scope.reserve(this.archiveWorkspaceMutations());
+      onOwnershipVerified?.(inventory);
     };
     try {
       try {
@@ -2515,7 +2910,10 @@ export class ThreadArchiveCoordinator {
       } catch (error) {
         if (this.context.lifecycle.closed) throw error;
         this.archiveWorktreeRemovalAdmissions.delete(admission);
-        return await handoff({ keepReason: error instanceof Error ? error.message : String(error) });
+        return await handoff({
+          keepReason: error instanceof Error ? error.message : String(error),
+          keepKind: error instanceof HandoffSourceKeptError ? error.kind : "unverified",
+        });
       }
       return await handoff({
         assertExclusive,
@@ -2532,6 +2930,7 @@ export class ThreadArchiveCoordinator {
   async restoreWorktree(
     request: RestoreWorktreeRequest,
   ): Promise<RestoreWorktreeResponse> {
+    await this.assertCheckoutOutsideFactoryPool([request.worktreePath]);
     const overlay = await this.context.stores.threads.getThreadOverlayState({
       backend: request.backend,
       threadId: request.threadId,
@@ -2638,7 +3037,11 @@ export class ThreadArchiveCoordinator {
     }
     this.activeObservationsByBackend.set(params.backend, active);
     if (addedActiveThread || missingThreadIds.size > 0) {
-      this.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      this.archiveCleanupReads.invalidate(params.backend);
+      if (params.backend === "codex") {
+        this.context.providers.codex.invalidateThreadListings?.(undefined,
+          params.completeInventory && missingThreadIds.size === 0 ? { activeThreadIds: active.keys() } : "all");
+      }
     }
     if (!params.completeInventory) return;
     const store = this.resolveMessagingArchiveCleanupStore();
@@ -2763,11 +3166,122 @@ export class ThreadArchiveCoordinator {
     return buildThreadIdentityKey(params.backend, params.threadId);
   }
 
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.cleanupMessagingForSettledThreads([params], params.federationTarget);
+  }
+
+  /**
+   * Batch messaging cleanup for one or many settled threads. Uses batch store
+   * and runtime entry points when available so `Settle Unpinned…` scans active
+   * bindings, pending intents, and offline Telegram stores once instead of once
+   * per settled thread.
+   */
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    if (threads.length === 0) return { pendingIntentCount: 0, revokedCount: 0 };
+    if (threads.length === 1 && !federationTarget) {
+      return await this.runMessagingCleanupForArchivedThread({
+        ...threads[0]!,
+        origin: "thread-settle",
+      });
+    }
+    try {
+      const store = this.resolveMessagingArchiveCleanupStore();
+      let pendingIntentCount = 0;
+      if (store && !federationTarget) {
+        if (typeof store.deletePendingIntentsForThreads === "function") {
+          pendingIntentCount = (await store.deletePendingIntentsForThreads(threads)).length;
+        } else {
+          for (const thread of threads) {
+            pendingIntentCount += (await store.deletePendingIntentsForThread(thread)).length;
+          }
+        }
+      }
+      if (this.messagingArchiveCleaner) {
+        const revokeResult = typeof this.messagingArchiveCleaner.requestBindingRevokeAllForThreads === "function"
+          ? await this.messagingArchiveCleaner.requestBindingRevokeAllForThreads({
+              threads,
+              origin: "thread-settle",
+              federationTarget,
+            })
+          : await (async () => {
+              let revokedCount = 0;
+              let notifiedCount = 0;
+              for (const thread of threads) {
+                const res = await this.messagingArchiveCleaner!.requestBindingRevokeAllForThread({
+                  backend: thread.backend,
+                  threadId: thread.threadId,
+                  origin: "thread-settle",
+                  federationTarget,
+                });
+                revokedCount += res.revokedCount;
+                notifiedCount += res.notifiedCount;
+              }
+              return { revokedCount, notifiedCount };
+            })();
+        if (revokeResult.revokedCount > 0 || pendingIntentCount > 0) {
+          backendRegistryLog.info("settled thread messaging cleanup completed", {
+            count: threads.length,
+            notifiedCount: revokeResult.notifiedCount,
+            origin: "thread-settle",
+            pendingIntentCount,
+            revokedCount: revokeResult.revokedCount,
+          });
+        }
+        return {
+          notifiedCount: revokeResult.notifiedCount,
+          pendingIntentCount,
+          revokedCount: revokeResult.revokedCount,
+        };
+      }
+      if (!store) return { pendingIntentCount: 0, revokedCount: 0 };
+      const targetKeys = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+      const matchedBindings = typeof store.findActiveBindings === "function"
+        ? (await store.findActiveBindings()).filter((binding) => {
+            const targetMatches = federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote";
+            return targetMatches && targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId));
+          })
+        : (await Promise.all(threads.map((thread) => store.findActiveBindingsForThread(thread)))).flat().filter((binding) =>
+            federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote");
+      for (const binding of matchedBindings) {
+        await store.revokeBinding({ bindingId: binding.id });
+        await this.recordMessagingBindingUnbound({
+          backend: binding.backend,
+          binding,
+          threadId: binding.threadId,
+        });
+      }
+      return { pendingIntentCount, revokedCount: matchedBindings.length };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      backendRegistryLog.warn("settled thread messaging cleanup failed", {
+        count: threads.length,
+        error: message,
+        origin: "thread-settle",
+      });
+      return { error: message, pendingIntentCount: 0, revokedCount: 0 };
+    }
+  }
+
   private async runMessagingCleanupForArchivedThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "state-refresh" | "thread-archive";
+    origin: "state-refresh" | "thread-archive" | "thread-settle";
   }): Promise<MessagingArchiveCleanupResult> {
+    const revokeOrigin = params.origin === "thread-settle" ? "thread-settle" : "thread-archive";
+    const logPrefix = params.origin === "thread-settle" ? "settled" : "archived";
     try {
       const store = this.resolveMessagingArchiveCleanupStore();
       const pendingIntentIds = store
@@ -2782,11 +3296,11 @@ export class ThreadArchiveCoordinator {
           await this.messagingArchiveCleaner.requestBindingRevokeAllForThread({
             backend: params.backend,
             threadId: params.threadId,
-            origin: "thread-archive",
+            origin: revokeOrigin,
           });
 
         if (revokeResult.revokedCount > 0 || pendingIntentIds.length > 0) {
-          backendRegistryLog.info("archived thread messaging cleanup completed", {
+          backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
             backend: params.backend,
             notifiedCount: revokeResult.notifiedCount,
             origin: params.origin,
@@ -2807,10 +3321,10 @@ export class ThreadArchiveCoordinator {
         return { pendingIntentCount: 0, revokedCount: 0 };
       }
 
-      const bindings = await store.findActiveBindingsForThread({
+      const bindings = (await store.findActiveBindingsForThread({
         backend: params.backend,
         threadId: params.threadId,
-      });
+      })).filter((binding) => binding.federatedThread?.target.scope !== "remote");
 
       for (const binding of bindings) {
         await store.revokeBinding({ bindingId: binding.id });
@@ -2822,7 +3336,7 @@ export class ThreadArchiveCoordinator {
       }
 
       if (bindings.length > 0 || pendingIntentIds.length > 0) {
-        backendRegistryLog.info("archived thread messaging cleanup completed", {
+        backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
           backend: params.backend,
           origin: params.origin,
           pendingIntentCount: pendingIntentIds.length,
@@ -2837,7 +3351,7 @@ export class ThreadArchiveCoordinator {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      backendRegistryLog.warn("archived thread messaging cleanup failed", {
+      backendRegistryLog.warn(`${logPrefix} thread messaging cleanup failed`, {
         backend: params.backend,
         error: message,
         origin: params.origin,
@@ -3111,8 +3625,8 @@ export class ThreadArchiveCoordinator {
     return this.readThreadArchivePolicy();
   }
 
-  refreshArchiveCandidate(candidate: ThreadArchiveCandidate): Promise<ThreadArchiveCandidate> {
-    return this.refreshAutoArchiveCandidate(candidate);
+  refreshArchiveCandidate(candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }): Promise<ThreadArchiveCandidate> {
+    return this.refreshAutoArchiveCandidate(candidate, options);
   }
 
   isArchiveCandidateBusy(candidate: ThreadArchiveCandidate): boolean {
@@ -3211,23 +3725,46 @@ export class ThreadArchiveCoordinator {
             error: error instanceof Error ? error.message : String(error) });
         }
       };
+      const identityOnlyRead = Boolean(options.dryRun || options.select);
       inventory = await this.cleanupInventory.readPacedArchiveCleanupInventory({
         backend: "codex", threadId: "", context,
-        ...(options.dryRun ? { identityOnly: true } : {}),
+        ...(identityOnlyRead ? { identityOnly: true } : {}),
         onDiscoveryProgress: options.onDiscoveryProgress,
       });
-      if (options.dryRun) {
+      const selectedCanonical = options.select && !options.select.emptyFolders
+        ? new Set(await Promise.all([...options.select.worktreePaths].map(async (value) =>
+          await canonical(value).catch(() => normalizeWorktreePathForComparison(value)))))
+        : undefined;
+      const matchesSelectedCanonical = async (value: string | undefined): Promise<boolean> => {
+        if (!selectedCanonical || !value) return !selectedCanonical;
+        const resolved = await canonical(value).catch(() => normalizeWorktreePathForComparison(value));
+        if (selectedCanonical.has(resolved)) return true;
+        for (const target of selectedCanonical) {
+          if (resolved.startsWith(`${target}${path.sep}`) || target.startsWith(`${resolved}${path.sep}`)) return true;
+        }
+        return false;
+      };
+      if (identityOnlyRead) {
         // Identity pages are read at the provider's maximum page size with
         // no per-row Git subprocess. Resolve cwd metadata once per checkout
         // in bounded slices instead of serially enriching thousands of rows.
+        // When removing a reviewed subset (without empty-folder pruning), only
+        // rows near the selected paths need preliminary Git metadata here;
+        // every removal still takes fresh fleet admission before Git dispatch.
         const observations = new Map<string, Promise<LinkedDirectorySummary | undefined>>();
         let found = 0;
         for (const rows of [inventory.activeThreads, inventory.archivedThreads]) {
           for (let offset = 0; offset < rows.length; offset += ARCHIVE_CLEANUP_SLICE_SIZE) {
             await checkpoint();
             options.onDiscoveryProgress?.({ detail: "Resolving checkout ownership from Git metadata", found });
-            const resolved = await Promise.all(rows.slice(offset, offset + ARCHIVE_CLEANUP_SLICE_SIZE).map(async (thread) =>
-              await this.maintenanceThreadWorkspace(thread, inventory.overlaysByThreadKey?.get(buildThreadIdentityKey(thread.source, thread.id)), observations)));
+            const resolved = await Promise.all(rows.slice(offset, offset + ARCHIVE_CLEANUP_SLICE_SIZE).map(async (thread) => {
+              const overlay = inventory.overlaysByThreadKey?.get(buildThreadIdentityKey(thread.source, thread.id));
+              if (selectedCanonical) {
+                const cwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? []);
+                if (!await matchesSelectedCanonical(cwd)) return thread;
+              }
+              return await this.maintenanceThreadWorkspace(thread, overlay, observations);
+            }));
             rows.splice(offset, resolved.length, ...resolved);
             found += resolved.length;
           }
@@ -3256,7 +3793,9 @@ export class ThreadArchiveCoordinator {
         }
       }
       report.discoveredWorktrees = ownersByPath.size;
-      const owners = [...ownersByPath];
+      const owners = selectedCanonical
+        ? [...ownersByPath].filter(([canonicalKey]) => selectedCanonical.has(canonicalKey))
+        : [...ownersByPath];
       const summary = report;
       const containerInspections = new Map<string, Promise<WorktreeContainerCleanup | undefined>>();
       let activeChecks = 0, checked = 0, foundCandidates = 0;
@@ -3376,121 +3915,86 @@ export class ThreadArchiveCoordinator {
     const total = report.candidates.length + report.emptyContainerCandidates.length;
     options.onProgress?.(0, total, report);
     let completed = 0;
-    await runMaintenanceItems(report.candidates, async (candidate) => {
-      assertCurrent();
-      if (options.stopped?.()) {
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Stopped before removing" });
-        options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: "Stopped before removing" });
-        options.onProgress?.(++completed, total, report);
-        return;
-      }
-      const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
-      const expectedOwner = options.select?.expectedOwners?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-      const candidateOwners = ownerKeysByPath.get(canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath)) ?? "");
-      if (expectedOwner !== undefined && !candidateOwners?.has(expectedOwner)) {
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
-          worktreeState: "present", skippedReason: ARCHIVED_OWNER_CHANGED_REASON });
-        options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: ARCHIVED_OWNER_CHANGED_REASON });
-        options.onProgress?.(++completed, total, report);
-        return;
-      }
-      options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "waiting" });
-      const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
-        options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "checking" });
-        // This complete inventory is preliminary only. archiveThreadWorktrees
-        // still performs a fresh authoritative ownership scan before removal.
-        const candidateKey = canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath))!;
-        const owner = ownersByPath.get(candidateKey)!.thread;
-        const thread = { ...owner, linkedDirectories: owner.linkedDirectories.filter((directory) => {
-          const worktreePath = linkedDirectoryWorktreePath(directory);
-          return worktreePath !== undefined && canonicalKeys.get(normalizeWorktreePathForComparison(worktreePath)) === candidateKey;
-        }) };
-        if (thread.linkedDirectories.length === 0) throw new Error("Archived thread no longer owns the repair candidate; the worktree was kept.");
-        // The operator reviewed this checkout's size. The approval is passed
-        // with this one removal, never stored on the thread: another checkout
-        // of the same thread may be removed concurrently.
-        const snapshotLimit = options.select?.snapshotLimits?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-        const approvedLockReason = options.select?.lockApprovals?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-        return {
-          backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
-          cleanup: await this.archiveThreadWorktrees({
-            ...inventory, backend: candidate.backend, thread, context,
-            ...(snapshotLimit !== undefined ? { snapshotLimitBytes: snapshotLimit } : {}),
-            ...(approvedLockReason !== undefined ? { approvedLockReason } : {}),
-            onStage: (stage) => options.onItem?.({ path: candidate.worktreePath, status: "running", stage }),
-          }),
-        };
-      });
-      try {
-        const result = await this.observeArchiveCleanupCompletion(completion, {
-          backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
-        });
-        report.cleanup.push(...result.cleanup);
-        for (const item of result.cleanup) {
-          if (!item.worktreePath) continue;
-          options.onItem?.({ path: item.worktreePath, status: item.removedWorktree ? "done" : item.error ? "failed" : "kept",
-            reason: item.error ? "Removal failed" : item.skippedReason, detail: item.error,
-            ...(item.kept ? { lockReason: item.kept.lockReason } : {}) });
+    await this.withArchiveCleanupBatch(async () => {
+      await runMaintenanceItems(report.candidates, async (candidate) => {
+        assertCurrent();
+        if (options.stopped?.()) {
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Stopped before removing" });
+          options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: "Stopped before removing" });
+          options.onProgress?.(++completed, total, report);
+          return;
         }
-      } catch (error) {
-        assertCurrent();
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
-          error: error instanceof Error ? error.message : String(error) });
-        options.onItem?.({ path: candidate.worktreePath, status: "failed", reason: "Removal failed", detail: error instanceof Error ? error.message : String(error) });
-      }
-      options.onProgress?.(++completed, total, report);
-    });
-    for (const candidate of report.emptyContainerCandidates) {
-      assertCurrent();
-      if (options.stopped?.()) break;
-      const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
-      const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
-        const containerPath = await this.worktreeContainerService.containerPath(candidate.worktreePath);
-        if (!containerPath) throw new Error("Selected worktree root is unavailable; the container was kept.");
-        context.setWorktreePath?.(candidate.worktreePath);
-        const prune = async () => {
-          const admission = { ...candidate, containerPath };
-          const scope = new ArchiveWorkspaceAdmission(key, containerPath);
-          const scopedAdmission = { ...admission, scope };
-          this.archiveWorktreeRemovalAdmissions.add(scopedAdmission);
-          this.archiveWorkspaceOwnership.beginAdmission(scope);
-          try {
-            const current = await this.cleanupInventory.findThreadForArchiveCleanup({ ...candidate, context, ownershipScope: containerPath, removalAdmission: scope });
-            await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
-            scope.reserve(this.archiveWorkspaceMutations());
-            const ownedPaths = [current.thread.projectKey, ...current.thread.linkedDirectories.map(linkedDirectoryWorktreePath)];
-            const canonical = canonicalWorktreePaths();
-            const candidateKey = await canonical(candidate.worktreePath);
-            const ownedKeys = await Promise.all(ownedPaths.filter((value): value is string => Boolean(value)).map(canonical));
-            if (!ownedKeys.includes(candidateKey)) {
-              throw new Error("Archived thread no longer owns the container; it was kept.");
-            }
-            if (this.isWorktreeContainerProtected(containerPath, current)) {
-              report.containerCleanup.push({ ...candidate, containerPath, removed: false, skippedReason: "Container has an active or external owner." });
-            } else {
-              const result = await this.worktreeContainerService.prune(candidate.worktreePath, () => {
-                context.assertCurrent();
-                scope.assertCurrent(this.archiveWorkspaceMutations());
-              }, candidate.containerIdentity);
-              if (result) report.containerCleanup.push(result);
-            }
-            return { backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(), cleanup: [] };
-          } finally {
-            this.archiveWorktreeRemovalAdmissions.delete(scopedAdmission);
+        const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
+        const expectedOwner = options.select?.expectedOwners?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+        const candidateOwners = ownerKeysByPath.get(canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath)) ?? "");
+        if (expectedOwner !== undefined && !candidateOwners?.has(expectedOwner)) {
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
+            worktreeState: "present", skippedReason: ARCHIVED_OWNER_CHANGED_REASON });
+          options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: ARCHIVED_OWNER_CHANGED_REASON });
+          options.onProgress?.(++completed, total, report);
+          return;
+        }
+        options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "waiting" });
+        const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
+          options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "checking" });
+          // This complete inventory is preliminary only. archiveThreadWorktrees
+          // still performs a fresh authoritative ownership scan before removal.
+          const candidateKey = canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath))!;
+          const owner = ownersByPath.get(candidateKey)!.thread;
+          const thread = { ...owner, linkedDirectories: owner.linkedDirectories.filter((directory) => {
+            const worktreePath = linkedDirectoryWorktreePath(directory);
+            return worktreePath !== undefined && canonicalKeys.get(normalizeWorktreePathForComparison(worktreePath)) === candidateKey;
+          }) };
+          if (thread.linkedDirectories.length === 0) throw new Error("Archived thread no longer owns the repair candidate; the worktree was kept.");
+          // The operator reviewed this checkout's size. The approval is passed
+          // with this one removal, never stored on the thread: another checkout
+          // of the same thread may be removed concurrently.
+          const snapshotLimit = options.select?.snapshotLimits?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+          const approvedLockReason = options.select?.lockApprovals?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+          return {
+            backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
+            cleanup: await this.archiveThreadWorktrees({
+              ...inventory, backend: candidate.backend, thread, context,
+              ...(snapshotLimit !== undefined ? { snapshotLimitBytes: snapshotLimit } : {}),
+              ...(approvedLockReason !== undefined ? { approvedLockReason } : {}),
+              onStage: (stage) => options.onItem?.({ path: candidate.worktreePath, status: "running", stage }),
+            }),
+          };
+        });
+        try {
+          const result = await this.observeArchiveCleanupCompletion(completion, {
+            backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
+          });
+          report.cleanup.push(...result.cleanup);
+          for (const item of result.cleanup) {
+            if (!item.worktreePath) continue;
+            options.onItem?.({ path: item.worktreePath, status: item.removedWorktree ? "done" : item.error ? "failed" : "kept",
+              reason: item.error ? "Removal failed" : item.skippedReason, detail: item.error,
+              ...(item.kept ? { lockReason: item.kept.lockReason } : {}) });
           }
-        };
-        return context.withWorktree ? await context.withWorktree(containerPath, prune) : await prune();
+        } catch (error) {
+          assertCurrent();
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
+            error: error instanceof Error ? error.message : String(error) });
+          options.onItem?.({ path: candidate.worktreePath, status: "failed", reason: "Removal failed", detail: error instanceof Error ? error.message : String(error) });
+        }
+        options.onProgress?.(++completed, total, report);
       });
-      try {
-        await this.observeArchiveCleanupCompletion(completion, { ...candidate, archivedAt: Date.now() });
-      } catch (error) {
+      for (const candidate of report.emptyContainerCandidates) {
         assertCurrent();
-        report.containerCleanup.push({ worktreePath: candidate.worktreePath,
-          containerPath: path.dirname(candidate.worktreePath), removed: false,
-          error: error instanceof Error ? error.message : String(error) });
+        if (options.stopped?.()) break;
+        const completion = this.enqueueArchiveContainerRepair(candidate, report);
+        try {
+          await this.observeArchiveCleanupCompletion(completion, { ...candidate, archivedAt: Date.now() });
+        } catch (error) {
+          assertCurrent();
+          report.containerCleanup.push({ worktreePath: candidate.worktreePath,
+            containerPath: path.dirname(candidate.worktreePath), removed: false,
+            error: error instanceof Error ? error.message : String(error) });
+        }
+        options.onProgress?.(++completed, total, report);
       }
-      options.onProgress?.(++completed, total, report);
-    }
+    });
     assertCurrent();
     backendRegistryLog.info("archived worktree repair completed", {
       candidates: report.candidates.length, removed: report.cleanup.filter((item) => item.removedWorktree).length,
@@ -3499,6 +4003,52 @@ export class ThreadArchiveCoordinator {
     });
     this.tryCheckpointArchiveCleanupsForQuit("reference-change");
     return report;
+  }
+
+  private enqueueArchiveContainerRepair(
+    candidate: ArchivedWorktreeRepairReport["emptyContainerCandidates"][number],
+    report: ArchivedWorktreeRepairReport,
+  ): Promise<ArchiveThreadResponse> {
+    const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
+    return this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
+      const containerPath = await this.worktreeContainerService.containerPath(candidate.worktreePath);
+      if (!containerPath) throw new Error("Selected worktree root is unavailable; the container was kept.");
+      context.setWorktreePath?.(candidate.worktreePath);
+      const prune = async () => {
+        const admission = { ...candidate, containerPath };
+        const scope = new ArchiveWorkspaceAdmission(key, containerPath);
+        const scopedAdmission = { ...admission, scope };
+        this.archiveWorktreeRemovalAdmissions.add(scopedAdmission);
+        this.archiveWorkspaceOwnership.beginAdmission(scope);
+        try {
+          const current = await this.cleanupInventory.findThreadForArchiveCleanup({
+            ...candidate, context, ownershipScope: containerPath, removalAdmission: scope, verifyArchivedTarget: true,
+          });
+          await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
+          scope.reserve(this.archiveWorkspaceMutations());
+          const ownedPaths = [current.thread.projectKey, ...current.thread.linkedDirectories.map(linkedDirectoryWorktreePath)];
+          const canonical = canonicalWorktreePaths();
+          const candidateKey = await canonical(candidate.worktreePath);
+          const ownedKeys = await Promise.all(ownedPaths.filter((value): value is string => Boolean(value)).map(canonical));
+          if (!ownedKeys.includes(candidateKey)) {
+            throw new Error("Archived thread no longer owns the container; it was kept.");
+          }
+          if (this.isWorktreeContainerProtected(containerPath, current)) {
+            report.containerCleanup.push({ ...candidate, containerPath, removed: false, skippedReason: "Container has an active or external owner." });
+          } else {
+            const result = await this.worktreeContainerService.prune(candidate.worktreePath, () => {
+              context.assertCurrent();
+              scope.assertCurrent(this.archiveWorkspaceMutations());
+            }, candidate.containerIdentity);
+            if (result) report.containerCleanup.push(result);
+          }
+          return { backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(), cleanup: [] };
+        } finally {
+          this.archiveWorktreeRemovalAdmissions.delete(scopedAdmission);
+        }
+      };
+      return context.withWorktree ? await context.withWorktree(containerPath, prune) : await prune();
+    });
   }
 
   private isWorktreeContainerProtected(containerPath: string, inventory: Pick<ArchiveCleanupMetadata, "activeThreads" | "worktreeEvidence">): boolean {
@@ -3566,6 +4116,8 @@ export class ThreadArchiveCoordinator {
     deferredWorktrees?: ArchiveCleanupIntent["deferredWorktrees"];
     workspaceRevision?: number;
     ownershipPaths?: ArchiveCleanupMetadata["ownershipPaths"];
+    overlaysByThreadKey?: ArchiveCleanupMetadata["overlaysByThreadKey"];
+    worktreeOverlayFor?: ArchiveCleanupMetadata["worktreeOverlayFor"];
     /** A reviewed approval for exactly this call's checkouts. */
     snapshotLimitBytes?: number;
     /** The operator's approval to unlock someone else's lock on exactly this
@@ -3624,14 +4176,21 @@ export class ThreadArchiveCoordinator {
       return [];
     }
 
+    const { overlaysByThreadKey } = params;
+    const worktreeOverlayFor = params.worktreeOverlayFor
+      ?? (overlaysByThreadKey ? (key: string) => overlaysByThreadKey.get(key) : undefined);
     const cleanupCandidate = async (candidate: WorktreeArchiveCandidate): Promise<ArchiveThreadCleanupResult> => {
+      if (await this.isFactoryPoolPath(candidate.worktreePath)) {
+        return { worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
+          skippedReason: "Factory worktree pool checkout." };
+      }
       let removedSnapshot: WorktreeSnapshotSummary | undefined;
       let removalAdmission: ArchiveWorktreeRemovalAdmission | undefined;
       const prior = params.deferredWorktrees?.find((row) => row.worktreePath === candidate.worktreePath)?.snapshot;
       if (prior && !(await pathExists(candidate.worktreePath))) {
         await this.retainSharedWorktreeSnapshotForArchivedThreads({ archivedThreadId: params.thread.id,
           archivedThreads: params.archivedThreads, ownershipPaths: params.ownershipPaths, backend: params.backend, snapshot: prior,
-          worktreePath: candidate.worktreePath, context: params.context });
+          worktreePath: candidate.worktreePath, context: params.context, worktreeOverlayFor });
         await this.archiveWorktreeReferences.fulfilled(candidate.worktreePath);
         return { worktreePath: candidate.worktreePath, removedWorktree: true, deletedBranch: false };
       }
@@ -3762,6 +4321,9 @@ export class ThreadArchiveCoordinator {
             scope.reserve(this.archiveWorkspaceMutations());
             return check;
         };
+        const factorySnapshot = await this.hasFactorySnapshotAtPath({
+          backend: params.backend, threadId: params.thread.id,
+        }, candidate.worktreePath, worktreeOverlayFor);
         const usesRemovalAdmission = Boolean(params.context && this.context.providers.codex.listArchiveCleanupThreadsPage);
         let expectedCheckout: CheckoutIdentity | undefined;
         let snapshot: WorktreeSnapshotSummary;
@@ -3782,6 +4344,7 @@ export class ThreadArchiveCoordinator {
               threadId: params.thread.id,
               worktreePath: candidate.worktreePath,
               repositoryPath: candidate.repositoryPath,
+              ...(factorySnapshot ? { factorySnapshot: true } : {}),
               onStage: usesRemovalAdmission ? (stage) => {
                 if (stage === "removing") removalStarted = true;
                 params.onStage?.(stage);
@@ -3789,7 +4352,10 @@ export class ThreadArchiveCoordinator {
               maxSnapshotBytes: params.snapshotLimitBytes ?? this.reviewedSnapshotLimitFor(params.backend, params.thread.id),
               ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
               beforeRemove: usesRemovalAdmission ? () => admitRemoval(admission) : undefined,
-              ...(usesRemovalAdmission ? { onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; } } : {}),
+              ...(usesRemovalAdmission ? {
+                deferIgnoredDependencies: true,
+                onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; },
+              } : {}),
               ...(expectedCheckout ? { expectedCheckout } : {}),
             });
             break;
@@ -3818,11 +4384,14 @@ export class ThreadArchiveCoordinator {
           threadId: params.thread.id,
           snapshot,
         });
+        const removalOverlays = removalMetadata?.overlaysByThreadKey;
         await this.retainSharedWorktreeSnapshotForArchivedThreads({
           archivedThreadId: params.thread.id,
           archivedThreads: removalMetadata?.archivedThreads ?? params.archivedThreads,
           ownershipPaths: removalMetadata ? removalMetadata.ownershipPaths : params.ownershipPaths,
           siblings: removalSiblings,
+          worktreeOverlayFor: removalMetadata?.worktreeOverlayFor
+            ?? (removalOverlays ? (key) => removalOverlays.get(key) : worktreeOverlayFor),
           backend: params.backend,
           snapshot,
           worktreePath: candidate.worktreePath,
@@ -4078,7 +4647,6 @@ export class ThreadArchiveCoordinator {
       if (this.archiveCleanupQueue.availableSlots === 0) break;
       const key = buildThreadIdentityKey(intent.backend, intent.threadId);
       if (this.archiveCleanupQueue.pending(key) || this.archiveCleanupOverflow.has(key)) continue;
-      this.archiveWorktreeReferences.scheduled(intent);
       const completion = this.enqueueArchiveCleanup(intent, true);
       void this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
     }
@@ -4223,33 +4791,41 @@ export class ThreadArchiveCoordinator {
     return siblingThreads;
   }
 
+  private async hasFactorySnapshotAtPath(
+    identity: { backend: AppServerBackendKind; threadId: string }, worktreePath: string,
+    worktreeOverlayFor?: ArchiveCleanupMetadata["worktreeOverlayFor"],
+  ): Promise<boolean> {
+    const overlay = worktreeOverlayFor
+      ? worktreeOverlayFor(buildThreadIdentityKey(identity.backend, identity.threadId))
+      : await this.context.stores.threads.getThreadOverlayState(identity);
+    const snapshots = overlay?.worktreeSnapshots?.filter(isFactoryWorktreeSnapshot) ?? [];
+    if (!snapshots.length) return false;
+    const canonical = canonicalWorktreePaths();
+    const checkout = await canonical(worktreePath);
+    return (await Promise.all(snapshots.map(async (snapshot) => await canonical(snapshot.worktreePath) === checkout))).some(Boolean);
+  }
+
   private async retainSharedWorktreeSnapshotForArchivedThreads(params: {
     archivedThreadId: string;
     archivedThreads: AppServerThreadSummary[];
     ownershipPaths?: ArchiveCleanupMetadata["ownershipPaths"];
     /** Resolved while the checkout still existed. */
     siblings?: AppServerThreadSummary[];
+    worktreeOverlayFor?: ArchiveCleanupMetadata["worktreeOverlayFor"];
     backend: AppServerBackendKind;
     snapshot: WorktreeSnapshotSummary;
     worktreePath: string;
     context?: ArchiveCleanupContext;
   }): Promise<void> {
+    if (isFactoryWorktreeSnapshot(params.snapshot)) return;
     const siblingThreads = params.siblings ?? await this.archivedWorktreeSiblings(params);
-
-    if (siblingThreads.length === 0) {
-      return;
-    }
-
     for (const thread of siblingThreads) {
       await params.context?.settleCheckpoint();
+      const identity = { backend: thread.source, threadId: thread.id };
+      if (await this.hasFactorySnapshotAtPath(identity, params.worktreePath, params.worktreeOverlayFor)) continue;
       await this.context.stores.archive.upsertWorktreeSnapshot({
-          backend: thread.source,
-          threadId: thread.id,
-          snapshot: {
-            ...params.snapshot,
-            backend: thread.source,
-            threadId: thread.id,
-          },
+        ...identity,
+        snapshot: { ...params.snapshot, ...identity },
       });
     }
   }
@@ -4300,6 +4876,7 @@ export class ThreadArchiveCoordinator {
     backend: AppServerBackendKind;
     threadId: string;
     thread?: AppServerThreadSummary;
+    factoryOnly?: boolean;
   }): Promise<RestoreThreadWorktreeResult[]> {
     const overlay = await this.context.stores.threads.getThreadOverlayState({
       backend: params.backend,
@@ -4312,10 +4889,17 @@ export class ThreadArchiveCoordinator {
     });
 
     return await Promise.all(
-      candidates.map(
+      candidates.filter((candidate) => params.factoryOnly === undefined
+        || params.factoryOnly === Boolean(candidate.snapshot && isFactoryWorktreeSnapshot(candidate.snapshot))).map(
         async (candidate): Promise<RestoreThreadWorktreeResult> => {
           try {
+            await this.assertCheckoutOutsideFactoryPool([candidate.worktreePath]);
             if (await pathExists(candidate.worktreePath)) {
+              if (candidate.snapshot && isFactoryWorktreeSnapshot(candidate.snapshot)
+                && (candidate.snapshot.state !== "restored"
+                  || !await this.host().worktreeArchiveService.isRestoredCheckout(candidate.snapshot))) {
+                throw new Error("A different checkout occupies the archived Factory worktree path.");
+              }
               // A hibernated checkout is the archived case without a thread
               // archive: another thread may have restored the same path.
               if (candidate.snapshot?.state === "archived" || candidate.snapshot?.state === "hibernated") {
@@ -4354,8 +4938,13 @@ export class ThreadArchiveCoordinator {
             if (isAcpBackendId(params.backend) && !candidate.snapshot) {
               throw new Error("No recovery snapshot is available for the missing ACP checkout.");
             }
-            const repositoryPath = candidate.repositoryPath;
-            const snapshot = candidate.snapshot;
+            const redirects = this.host().readProjectPathRedirects?.();
+            const repositoryPath = resolveProjectPathRedirect(candidate.repositoryPath, redirects);
+            const snapshot = candidate.snapshot
+              ? (resolveProjectPathRedirect(candidate.snapshot.repositoryPath, redirects) !== candidate.snapshot.repositoryPath
+                  ? { ...candidate.snapshot, repositoryPath }
+                  : candidate.snapshot)
+              : undefined;
             const restoredSnapshot = snapshot
               ? await this.withArchiveWorkspaceWrite([candidate.worktreePath], async () => await this.host().worktreeArchiveService.restore({
                   backend: params.backend,
@@ -4365,7 +4954,7 @@ export class ThreadArchiveCoordinator {
                   snapshotRef: snapshot.snapshotRef,
                   snapshotCommit: snapshot.snapshotCommit,
                   snapshot,
-                  allowDetachedFallback: params.backend !== "claude" && !isAcpBackendId(params.backend),
+                  allowDetachedFallback: params.backend !== "claude" && !isAcpBackendId(params.backend) && !isFactoryWorktreeSnapshot(snapshot),
                   // Every checkout goes back on its own branch with its saved
                   // edits as working-tree changes. A branch now checked out
                   // elsewhere, moved or deleted gets the saved HEAD detached.
@@ -4523,39 +5112,102 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupQueue.whenCheckpointPending();
   }
 
-  observeActiveThreadWorkspace(thread: AppServerThreadSummary, enriched: boolean): void {
+  isActiveObservationStale(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    observationSequence: number | undefined,
+  ): boolean {
+    if (observationSequence === undefined) return false;
+    const archivedSequence = this.archivedObservationSequences.get(
+      buildThreadIdentityKey(identity.backend, identity.threadId),
+    );
+    return archivedSequence !== undefined && observationSequence < archivedSequence;
+  }
+
+  observeActiveThreadWorkspace(
+    thread: AppServerThreadSummary,
+    enriched: boolean,
+    observationSequence?: number,
+  ): void {
+    if (this.isActiveObservationStale({ backend: thread.source, threadId: thread.id }, observationSequence)) {
+      return;
+    }
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const previous = this.observedActiveThreadWorkspaces.get(key);
     const projectKey = thread.projectKey ? normalizeWorktreePathForComparison(thread.projectKey) : "";
-    // Unenriched rows can omit linked directories. Keep the last observed
-    // ownership evidence in that case so display refreshes do not look like
-    // workspace changes. An enriched row or explicit directories replaces it.
-    const linkedWorktrees = !enriched && thread.linkedDirectories.length === 0
-      ? previous?.linkedWorktrees ?? new Set<string>()
-      : new Set(thread.linkedDirectories.flatMap((directory) => {
-        const worktreePath = linkedDirectoryWorktreePath(directory);
-        return worktreePath === undefined ? [] : [JSON.stringify([
-          normalizeWorktreePathForComparison(worktreePath),
-          directory.worktreeOwnership === "external",
-        ])];
-      }));
+    const observedWorktrees = new Set(thread.linkedDirectories.flatMap((directory) => {
+      const worktreePath = linkedDirectoryWorktreePath(directory);
+      return worktreePath === undefined ? [] : [JSON.stringify([
+        normalizeWorktreePathForComparison(worktreePath),
+        directory.worktreeOwnership === "external",
+      ])];
+    }));
+    // Unenriched rows can omit worktree classification (for example a synthetic
+    // local entry from buildProjectKeyLinkedDirectories). Keep the last
+    // observed worktrees when projectKey did not change so display refreshes do
+    // not look like workspace changes.
+    const linkedWorktrees = !enriched && observedWorktrees.size === 0 && previous?.projectKey === projectKey
+      ? previous.linkedWorktrees
+      : observedWorktrees;
+    const exactFleetPaths: string[] = [];
+    const enclosingWorktreePaths: string[] = [];
+    if (thread.projectKey) exactFleetPaths.push(thread.projectKey);
+    for (const directory of thread.linkedDirectories) {
+      const directoryPath = linkedDirectoryWorktreePath(directory) ?? directory.path;
+      if (!directoryPath) continue;
+      const normalizedDirectory = normalizeWorktreePathForComparison(directoryPath);
+      const prefix = normalizedDirectory.endsWith(path.sep) ? normalizedDirectory : `${normalizedDirectory}${path.sep}`;
+      if (projectKey && projectKey.startsWith(prefix)) {
+        enclosingWorktreePaths.push(directoryPath);
+      } else {
+        exactFleetPaths.push(directoryPath);
+      }
+    }
+    const externalFleetPaths = thread.linkedDirectories
+      .filter((directory) => directory.worktreeOwnership === "external")
+      .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+      .filter((value): value is string => Boolean(value));
     // A navigation observation can reveal an owner missing from the final
-    // inventory even when it matches an older row. Record its canonical scope;
-    // unrelated observations must not invalidate another checkout's removal.
-    this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread), true);
-    if (
-      !previous
-      || previous.projectKey !== projectKey
-      || previous.linkedWorktrees.size !== linkedWorktrees.size
-      || [...linkedWorktrees].some((worktree) => !previous.linkedWorktrees.has(worktree))
-    ) {
+    // inventory even when it matches an older row. Record its canonical scope
+    // for active admissions and dirty the fleet index only when this row
+    // reveals ownership evidence the index does not already hold.
+    this.notifyArchiveAdmissions(key, archiveWorkspacePaths(thread), true, false);
+    this.cleanupInventory.noteObservedActiveThread(
+      { backend: thread.source, threadId: thread.id },
+      exactFleetPaths,
+      externalFleetPaths,
+      enclosingWorktreePaths,
+    );
+    const workspaceChanged = Boolean(
+      previous
+      && (
+        previous.projectKey !== projectKey
+        || previous.linkedWorktrees.size !== linkedWorktrees.size
+        || [...linkedWorktrees].some((worktree) => !previous.linkedWorktrees.has(worktree))
+      ),
+    );
+    const initialEnrichment = Boolean(
+      previous
+      && !previous.enriched
+      && enriched
+      && previous.projectKey === projectKey
+      && [...previous.linkedWorktrees].every((worktree) => linkedWorktrees.has(worktree)),
+    );
+    if (!previous || workspaceChanged) {
       // A refresh can be the first evidence of another client's workspace
       // mutation, even when the active thread IDs are unchanged. Invalidate
       // pending removal admission synchronously before publishing that row.
       this.archiveWorkspaceRevision += 1;
-      this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread));
+      if (workspaceChanged && !initialEnrichment) {
+        this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread));
+      } else {
+        this.notifyArchiveAdmissions(key, archiveWorkspacePaths(thread), false, false);
+      }
     }
-    this.observedActiveThreadWorkspaces.set(key, { projectKey, linkedWorktrees });
+    this.observedActiveThreadWorkspaces.set(key, {
+      projectKey,
+      linkedWorktrees,
+      enriched: enriched || Boolean(previous?.enriched && previous.projectKey === projectKey),
+    });
   }
 
   private archiveWorkspaceMutationsFor(scope: ArchiveWorkspaceAdmission, mutations = this.archiveWorkspaceMutations()): ArchiveWorkspaceMutation[] {
@@ -4569,10 +5221,7 @@ export class ThreadArchiveCoordinator {
     );
   }
 
-  recordArchiveWorkspaceChange(key?: string, paths: readonly string[] = [], observation = false, archiving = false): void {
-    const identity = key ? parseThreadIdentityKey(key) : undefined;
-    this.cleanupInventory.noteArchiveFleetChange(identity ? { backend: identity.backend, threadId: identity.threadId } : undefined, "provider",
-      "workspace change without an identity");
+  private notifyArchiveAdmissions(key: string | undefined, paths: readonly string[], observation: boolean, archiving: boolean): void {
     for (const scope of new Set([...this.archiveWorktreeRemovalAdmissions].map((admission) => admission.scope))) {
       if (observation && key === scope.ownerKey) continue;
       if (key) this.cleanupInventory.observeArchiveFleetIdentity(scope, key);
@@ -4580,6 +5229,13 @@ export class ThreadArchiveCoordinator {
       if (observation && key) scope.observeThread(key, observedPaths);
       scope.changed(key, observedPaths, archiving);
     }
+  }
+
+  recordArchiveWorkspaceChange(key?: string, paths: readonly string[] = [], observation = false, archiving = false): void {
+    const identity = key ? parseThreadIdentityKey(key) : undefined;
+    this.cleanupInventory.noteArchiveFleetChange(identity ? { backend: identity.backend, threadId: identity.threadId } : undefined, "provider",
+      "workspace change without an identity");
+    this.notifyArchiveAdmissions(key, paths, observation, archiving);
   }
 
   /** Every directory writer enters here before its first asynchronous read.
@@ -4650,9 +5306,13 @@ export class ThreadArchiveCoordinator {
       const session = this.context.providers.acp.getSession(backend, threadId);
       if (session) thread = this.context.providers.acp.sessionToThreadSummary(session);
     } else if (backend === "claude") {
-      for (const archived of [false, true]) {
-        thread = (await this.context.providers.claude.listThreads({ archived })).find((row) => row.id === threadId);
-        if (thread) break;
+      if (this.context.providers.claude.readThreadSummary) {
+        thread = await this.context.providers.claude.readThreadSummary(threadId);
+      } else {
+        for (const archived of [false, true]) {
+          thread = (await this.context.providers.claude.listThreads({ archived })).find((row) => row.id === threadId);
+          if (thread) break;
+        }
       }
     }
     return thread ? archiveWorkspacePaths(thread) : [];
@@ -4689,6 +5349,13 @@ export class ThreadArchiveCoordinator {
       .map(async (scope) => { await scope.prepare(this.archiveWorkspaceMutationsFor(scope, mutations)); }));
   }
 
+  /** Publishing the active rows fences cleanup evidence and active provider reads.
+   * Archive mutations already fence the archived walk at their own boundary. */
+  fenceStartupInventoryPublication(): void {
+    this.archiveCleanupReads.invalidate();
+    this.context.providers.codex.invalidateThreadListings?.(undefined, "active");
+  }
+
   invalidateArchiveCleanupReads(
     backend?: AppServerBackendKind,
     notification?: AppServerNotification,
@@ -4702,8 +5369,22 @@ export class ThreadArchiveCoordinator {
     // Membership-only refreshes without an identity (navigation observing its
     // own archive) change no checkout user; their added identities are marked
     // through recordArchiveWorkspaceChange.
-    if (backend && threadId) this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
-    else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
+    if (backend && threadId) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      // Only a fresh archive/delete/active mutation updates the staleness fence
+      // and fleet index membership. An acknowledged duplicate `thread/archived`
+      // notification arrives with `workspaceChanged = false` after the local
+      // archive already recorded both, and must not advance the fence past
+      // post-archive listings or overwrite a subsequent restore back to archived.
+      if (workspaceChanged) {
+        if (change === "archived" || change === "deleted") {
+          this.archivedObservationSequences.set(key, this.host().threadInfoStore.reserveObservationSequence());
+        } else if (change === "active") {
+          this.archivedObservationSequences.delete(key);
+        }
+        this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
+      }
+    } else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
     if (workspaceChanged) {
       this.archiveWorkspaceRevision += 1;
       this.recordArchiveWorkspaceChange(backend && threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, false, change === "archived");
@@ -4784,6 +5465,6 @@ export class ThreadArchiveCoordinator {
 
   private isAcknowledgedArchiveCleanupNotification(backend: AppServerBackendKind, notification: AppServerNotification): boolean {
     return notification.method === "thread/archived"
-      && this.archiveCleanupCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
+      && this.archiveRequestCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
   }
 }

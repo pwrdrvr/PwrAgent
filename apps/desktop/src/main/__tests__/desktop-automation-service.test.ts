@@ -1575,6 +1575,25 @@ describe("DesktopAutomationService", () => {
     });
   });
 
+  it("cannot rearm workflow schedules after shutdown has started", () => {
+    const service = new DesktopAutomationService({ registry, store });
+    const next = vi.fn(() => undefined);
+    const schedules = { next, evaluate: async () => {} };
+    try {
+      service.start();
+      service.setWorkflowSchedules(schedules);
+      expect(next).toHaveBeenCalled();
+      expect(service.workflowEventsEnabled()).toBe(true);
+      service.prepareForShutdown();
+      expect(service.workflowEventsEnabled()).toBe(false);
+      next.mockClear();
+      service.setWorkflowSchedules(schedules);
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("keeps automation state inspectable but blocks runs when automations are disabled", async () => {
     const service = new DesktopAutomationService({
       registry,
@@ -1585,6 +1604,7 @@ describe("DesktopAutomationService", () => {
       store,
     });
     service.start();
+    expect(service.workflowEventsEnabled()).toBe(false);
 
     expect(registry.onEvent).not.toHaveBeenCalled();
 

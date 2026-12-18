@@ -106,12 +106,44 @@ it("returns complete exact retry names within the ordinary response budget", asy
   }
 });
 
+it("does not rescan candidate tools for each matching context server", async () => {
+  const connectionIds = Array.from({ length: 16 }, (_, index) => `context-fixture-${String(index).padStart(2, "0")}`);
+  const hidden = connectionIds.at(-1);
+  const { entry } = fixture("Fixture lookup.");
+  const service = new McpGatewayToolService({
+    selectedConnections: async () => connectionIds,
+    contextAllowed: () => true,
+    toolAllowed: (tool) => tool.connectionId !== hidden,
+    connections: { requestGatewayToolOperation: async ({ connectionId }) => ({
+      tools: Array.from({ length: 8 }, (_, index) => ({ ...entry, connectionId, toolName: `tool_${index}` })),
+      serverName: "Orchard",
+      contextMethods: ["resources/read"],
+    }) },
+    approve: async () => false,
+  });
+
+  // Count only predicates over the actual fixture tool candidates, excluding server and result lookups.
+  const some = Array.prototype.some;
+  let visits = 0;
+  const probe = vi.spyOn(Array.prototype, "some").mockImplementation(function (this: unknown[], predicate, thisArg) {
+    const first = this[0] as Partial<McpGatewayTool> | undefined;
+    if (!first?.definition || !first.connectionId?.startsWith("context-fixture-")) return some.call(this, predicate, thisArg);
+    return some.call(this, (tool, index, list) => {
+      visits++;
+      return predicate.call(thisArg, tool, index, list);
+    });
+  });
+  const result = await service.search({ query: "Orchard", limit: 1 }, antigravity).finally(() => probe.mockRestore());
+  expect(result.servers?.map((server) => server.connectionId)).toEqual(connectionIds.slice(0, -1));
+  expect(visits).toBeLessThanOrEqual(connectionIds.length);
+});
+
 it("keeps the ordinary limits for other backends", async () => {
   const { service, entry, approve, invoke } = fixture("文".repeat(9_000));
   const claude: AgentToolCallContext = { ...antigravity, backend: "claude" };
   const lookup = { query: entry.toolName, connectionId: entry.connectionId };
   expect((await service.search(lookup, claude)).tools).toEqual([]);
-  await expect(service.search({ ...lookup, includeLargeSchema: true }, claude)).rejects.toThrow("requires Antigravity");
+  await expect(service.search({ ...lookup, includeLargeSchema: true }, claude)).rejects.toThrow("requires an ACP managed MCP gateway");
   await expect(service.call({
     connectionId: entry.connectionId, toolName: entry.toolName, schemaRevision: entry.schemaRevision,
     arguments: { content: "x".repeat(20_000) },

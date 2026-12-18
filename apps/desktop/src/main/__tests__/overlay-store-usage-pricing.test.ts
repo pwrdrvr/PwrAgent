@@ -7,6 +7,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import { mergeThreadPricingLines, toThreadReadEvaluation } from "../app-server/thread-usage-math";
 import { ThreadSearchStore } from "../storage/thread-search-store";
 import { AutomationStore } from "../storage/automation-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -2884,5 +2885,360 @@ describe("SqliteOverlayStore thread pricing summaries", () => {
       provider: "google",
       totalCostMicros: 60_349,
     });
+  });
+
+  it("marks Antigravity thread totals as omitting unmeasured native sub-agents across all read paths without extra writes", async () => {
+    const at = Date.UTC(2026, 10, 29);
+    await store.upsertThreadUsageLine({
+      line: buildUsageLine({
+        backend: "acp:antigravity",
+        createdAt: at,
+        model: "gemini-4-neon",
+        provider: "google",
+        threadId: "ag-thread",
+        totalCostMicros: 1_367_000,
+        usageLineId: "ag-turn-1",
+      }),
+    });
+
+    // Warm caches before any sub-agent exists.
+    const beforePricing = await store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-thread" });
+    expect(beforePricing.summaries[0]?.omittedSubAgentCount).toBeUndefined();
+    const beforePage = await store.readThreadPricingPage({
+      backend: "acp:antigravity",
+      threadId: "ag-thread",
+      offset: 0,
+      limit: 20,
+    });
+    expect(beforePage?.summary?.omittedSubAgentCount).toBeUndefined();
+
+    // Record two Antigravity native sub-agents and one Token Miser helper card.
+    await store.upsertThreadSubAgents({
+      backend: "acp:antigravity",
+      threadId: "ag-thread",
+      subAgents: [
+        { monitorId: "acp-native:sub-1", backend: "acp:antigravity", task: "Research 1", status: "success", createdAt: at, updatedAt: at + 10 },
+        { monitorId: "acp-native:sub-2", backend: "acp:antigravity", task: "Research 2", status: "success", createdAt: at + 1, updatedAt: at + 20 },
+        { monitorId: "system:token-miser:gate-1", backend: "codex", task: "Gate", status: "success", createdAt: at + 2, updatedAt: at + 30 },
+      ],
+    });
+
+    // Same-connection readThreadPricing must not return stale cached summaries, and writes zero commits.
+    const readWithWrites = await measureSqliteWrites(() =>
+      store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-thread" }),
+    );
+    expect(readWithWrites.writes.commits).toBe(0);
+    expect(readWithWrites.result.summaries[0]?.omittedSubAgentCount).toBe(2);
+
+    // readThreadPricingPage reflects the count and bumps its revision.
+    const afterPage = await store.readThreadPricingPage({
+      backend: "acp:antigravity",
+      threadId: "ag-thread",
+      offset: 0,
+      limit: 20,
+    });
+    expect(afterPage?.summary?.omittedSubAgentCount).toBe(2);
+    expect(afterPage?.revision).not.toBe(beforePage?.revision);
+
+    // Merged live overlay preserves omittedSubAgentCount.
+    const liveLine = buildUsageLine({
+      backend: "acp:antigravity",
+      createdAt: at + 50,
+      model: "gpt-6-luna",
+      provider: "openai",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "system:token-miser:gate-1",
+      threadId: "ag-thread",
+      totalCostMicros: 5_000,
+      usageLineId: "live-gate-1",
+    });
+    const watchedLines = Object.assign(new Map([[liveLine.usageLineId, liveLine]]), {
+      watchChanges: () => () => {},
+    });
+    const mergedPage = await store.readThreadPricingPage({
+      backend: "acp:antigravity",
+      threadId: "ag-thread",
+      offset: 0,
+      limit: 20,
+      overlay: {
+        lines: watchedLines,
+        decorationKey: "live",
+        isLocal: () => false,
+        decorate: (line) => line,
+      },
+    });
+    expect(mergedPage?.summary?.omittedSubAgentCount).toBe(2);
+
+    // readThreadPricingSummaries (family pricing) and evaluation.pricing both expose it.
+    const familySummaries = await store.readThreadPricingSummaries([
+      { backend: "acp:antigravity", threadId: "ag-thread" },
+    ]);
+    expect(familySummaries[0]?.omittedSubAgentCount).toBe(2);
+    const mergedLedger = mergeThreadPricingLines(readWithWrites.result, [liveLine]);
+    expect(mergedLedger.summaries.every((s) => s.omittedSubAgentCount === 2)).toBe(true);
+    const evaluation = toThreadReadEvaluation({
+      backend: "acp:antigravity",
+      fetchedAt: at + 100,
+      pricing: mergedLedger,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      threadId: "ag-thread",
+    });
+    expect(evaluation.pricing?.omittedSubAgentCount).toBe(2);
+    expect(evaluation.pricing?.summaries[0]?.omittedSubAgentCount).toBe(2);
+
+    // If a usage line IS recorded for one sub-agent, only the remaining unmeasured worker counts.
+    await store.upsertThreadUsageLine({
+      line: buildUsageLine({
+        backend: "acp:antigravity",
+        createdAt: at + 60,
+        model: "gemini-4-hydrogen-tiered-high",
+        provider: "google",
+        scope: "monitor",
+        source: "monitor",
+        sourceItemId: "acp-native:sub-1",
+        threadId: "ag-thread",
+        totalCostMicros: 186_000,
+        usageLineId: "ag-sub-1-usage",
+      }),
+    });
+    const partiallyCovered = await store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-thread" });
+    expect(partiallyCovered.summaries[0]?.omittedSubAgentCount).toBe(1);
+
+    // Non-Antigravity backends with acp-native cards are untouched.
+    await store.upsertThreadUsageLine({
+      line: buildUsageLine({
+        backend: "acp:grok",
+        createdAt: at,
+        model: "grok-4.7",
+        provider: "xai",
+        threadId: "grok-thread",
+        totalCostMicros: 50_000,
+        usageLineId: "grok-turn-1",
+      }),
+    });
+    await store.upsertThreadSubAgents({
+      backend: "acp:grok",
+      threadId: "grok-thread",
+      subAgents: [
+        { monitorId: "acp-native:grok-sub-1", backend: "acp:grok", task: "Grok worker", status: "success", createdAt: at, updatedAt: at + 10 },
+      ],
+    });
+    const grokPricing = await store.readThreadPricing({ backend: "acp:grok", threadId: "grok-thread" });
+    expect(grokPricing.summaries[0]?.omittedSubAgentCount).toBeUndefined();
+  });
+
+  it("preserves omittedSubAgentCount before any parent usage summary commits, including live Token Miser merges and family reads", async () => {
+    const at = Date.UTC(2026, 10, 29);
+    await store.upsertThreadSubAgents({
+      backend: "acp:antigravity",
+      threadId: "ag-first-turn",
+      subAgents: [
+        { monitorId: "acp-native:early-1", backend: "acp:antigravity", task: "Early worker 1", status: "running", createdAt: at, updatedAt: at + 10 },
+        { monitorId: "acp-native:early-2", backend: "acp:antigravity", task: "Early worker 2", status: "running", createdAt: at + 1, updatedAt: at + 11 },
+      ],
+    });
+
+    // Family pricing sees a zero-cost USD summary carrying omittedSubAgentCount.
+    const familySummaries = await store.readThreadPricingSummaries([
+      { backend: "acp:antigravity", threadId: "ag-first-turn" },
+    ]);
+    expect(familySummaries).toHaveLength(1);
+    expect(familySummaries[0]).toMatchObject({
+      backend: "acp:antigravity",
+      currency: "USD",
+      omittedSubAgentCount: 2,
+      threadId: "ag-first-turn",
+      totalCostMicros: 0,
+      usageLineCount: 0,
+    });
+    const family = summarizeThreadFamilyPricing({
+      root: { backend: "acp:antigravity", threadId: "ag-first-turn" },
+      members: [{ backend: "acp:antigravity", threadId: "ag-first-turn", title: "First turn", threadStatus: "active" }],
+      summaries: familySummaries,
+      readAt: at + 20,
+    });
+    expect(family.members[0]?.omittedSubAgentCount).toBe(2);
+
+    // Ledger read carries omittedSubAgentCount even when summaries are empty,
+    // so live Token Miser merges and evaluation.pricing preserve it.
+    const emptyPricing = await store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-first-turn" });
+    expect(emptyPricing.summaries).toEqual([]);
+    expect(emptyPricing.omittedSubAgentCount).toBe(2);
+
+    const evalBeforeGate = toThreadReadEvaluation({
+      backend: "acp:antigravity",
+      fetchedAt: at + 25,
+      pricing: emptyPricing,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      threadId: "ag-first-turn",
+    });
+    expect(evalBeforeGate.pricing?.omittedSubAgentCount).toBe(2);
+
+    const liveGate = buildUsageLine({
+      backend: "acp:antigravity",
+      createdAt: at + 30,
+      model: "gpt-6-luna",
+      provider: "openai",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "system:token-miser:gate-early",
+      threadId: "ag-first-turn",
+      totalCostMicros: 4_000,
+      usageLineId: "live-gate-early",
+    });
+    const mergedWithGate = mergeThreadPricingLines(emptyPricing, [liveGate]);
+    expect(mergedWithGate.summaries).toHaveLength(1);
+    expect(mergedWithGate.summaries[0]?.omittedSubAgentCount).toBe(2);
+
+    // MBT counterexample: readThreadPricingPage surfaces omittedSubAgentCount even before any parent usage line exists.
+    const emptyPage = await store.readThreadPricingPage({
+      backend: "acp:antigravity",
+      threadId: "ag-first-turn",
+      offset: 0,
+      limit: 20,
+    });
+    expect(emptyPage?.summary).toBeUndefined();
+    expect(emptyPage?.omittedSubAgentCount).toBe(2);
+  });
+
+  it("reconciles live overlay coverage for Antigravity native sub-agents across mergeThreadPricingLines and readThreadPricingPage", async () => {
+    const at = Date.UTC(2026, 10, 29);
+    await store.upsertThreadSubAgents({
+      backend: "acp:antigravity",
+      threadId: "ag-live-cover",
+      subAgents: [
+        { monitorId: "acp-native:sub-1", backend: "acp:antigravity", task: "Worker 1", status: "running", createdAt: at, updatedAt: at + 10 },
+      ],
+    });
+    const stored = await store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-live-cover" });
+    expect(stored.omittedSubAgentCount).toBe(1);
+
+    // MBT counterexample (13 runs): live overlay monitor line covering acp-native:sub-1 clears omittedSubAgentCount.
+    const liveCoverLine = buildUsageLine({
+      backend: "acp:antigravity",
+      createdAt: at + 20,
+      model: "gemini-3.5-flash-lite",
+      provider: "google",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "acp-native:sub-1",
+      status: "finalized",
+      threadId: "ag-live-cover",
+      totalCostMicros: 12_000,
+      usageLineId: "live-sub-1",
+    });
+    const merged = mergeThreadPricingLines(stored, [liveCoverLine]);
+    expect(merged.omittedSubAgentCount).toBeUndefined();
+    expect(merged.summaries[0]?.omittedSubAgentCount).toBeUndefined();
+
+    const liveLines = Object.assign(new Map([[liveCoverLine.usageLineId, liveCoverLine]]), {
+      watchChanges: () => () => {},
+    });
+    const pageWithLive = await store.readThreadPricingPage({
+      backend: "acp:antigravity",
+      threadId: "ag-live-cover",
+      offset: 0,
+      limit: 20,
+      overlay: {
+        lines: liveLines,
+        decorationKey: "",
+        decorate: (line) => line,
+        isLocal: () => false,
+      },
+    });
+    expect(pageWithLive?.omittedSubAgentCount).toBeUndefined();
+    expect(pageWithLive?.summary?.omittedSubAgentCount).toBeUndefined();
+  });
+
+  it("caches omitted Antigravity sub-agent counts on warm ledger/page reads and invalidates on local and external writes", async () => {
+    const dbPath = useFileStateDb();
+    const at = Date.UTC(2026, 10, 29);
+    const threadId = "ag-cache-scale";
+    await store.upsertThreadUsageLine({
+      line: buildUsageLine({
+        backend: "acp:antigravity",
+        createdAt: at,
+        model: "gemini-4-neon",
+        provider: "google",
+        threadId,
+        totalCostMicros: 500_000,
+        usageLineId: "ag-parent-1",
+      }),
+    });
+    await store.upsertThreadSubAgents({
+      backend: "acp:antigravity",
+      threadId,
+      subAgents: Array.from({ length: 12 }, (_, idx) => ({
+        monitorId: `acp-native:worker-${idx}`,
+        backend: "acp:antigravity" as const,
+        task: `Worker ${idx}`,
+        status: "success" as const,
+        createdAt: at + idx,
+        updatedAt: at + idx + 1,
+      })),
+    });
+
+    // Prime both threadPricingCache and openPricingPages.
+    expect((await store.readThreadPricing({ backend: "acp:antigravity", threadId })).omittedSubAgentCount).toBe(12);
+    expect((await store.readThreadPricingPage({ backend: "acp:antigravity", threadId, offset: 0, limit: 20 }))?.omittedSubAgentCount).toBe(12);
+
+    // Deterministic scaling assertion: warm reads execute 0 correlated omitted-sub-agent queries.
+    let omittedQueries = 0;
+    const origPrepare = stateDb.raw.prepare.bind(stateDb.raw);
+    (stateDb.raw as unknown as { prepare: typeof origPrepare }).prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      const isOmittedQuery = sql.includes("acp-native:");
+      const origGet = stmt.get.bind(stmt);
+      stmt.get = ((...args: unknown[]) => {
+        if (isOmittedQuery) omittedQueries += 1;
+        return origGet(...args);
+      }) as typeof stmt.get;
+      return stmt;
+    }) as typeof origPrepare;
+
+    for (let i = 0; i < 10; i++) {
+      expect((await store.readThreadPricing({ backend: "acp:antigravity", threadId })).omittedSubAgentCount).toBe(12);
+      expect((await store.readThreadPricingPage({ backend: "acp:antigravity", threadId, offset: 0, limit: 20 }))?.omittedSubAgentCount).toBe(12);
+    }
+    expect(omittedQueries).toBe(0);
+
+    // Same-connection sub-agent write invalidates both caches immediately.
+    await store.upsertThreadSubAgent({
+      backend: "acp:antigravity",
+      threadId,
+      subAgent: {
+        monitorId: "acp-native:worker-local",
+        backend: "acp:antigravity",
+        task: "Local worker",
+        status: "running",
+        createdAt: at + 100,
+        updatedAt: at + 101,
+      },
+    });
+    expect((await store.readThreadPricing({ backend: "acp:antigravity", threadId })).omittedSubAgentCount).toBe(13);
+    expect((await store.readThreadPricingPage({ backend: "acp:antigravity", threadId, offset: 0, limit: 20 }))?.omittedSubAgentCount).toBe(13);
+
+    // External-connection sub-agent write invalidates both caches via data_version.
+    const externalDb = StateDb.open(dbPath);
+    try {
+      const externalStore = new SqliteOverlayStore(externalDb);
+      await externalStore.upsertThreadSubAgent({
+        backend: "acp:antigravity",
+        threadId,
+        subAgent: {
+          monitorId: "acp-native:worker-external",
+          backend: "acp:antigravity",
+          task: "External worker",
+          status: "running",
+          createdAt: at + 200,
+          updatedAt: at + 201,
+        },
+      });
+    } finally {
+      externalDb.close();
+    }
+    expect((await store.readThreadPricing({ backend: "acp:antigravity", threadId })).omittedSubAgentCount).toBe(14);
+    expect((await store.readThreadPricingPage({ backend: "acp:antigravity", threadId, offset: 0, limit: 20 }))?.omittedSubAgentCount).toBe(14);
   });
 });

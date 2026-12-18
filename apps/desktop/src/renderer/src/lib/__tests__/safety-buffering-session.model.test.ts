@@ -10,6 +10,7 @@ import {
 type Event =
   | { method: "turn/safetyBuffering/updated"; params: { turnId: string; model: string; buffering: boolean; fasterModel?: string } }
   | { method: "item/agentMessage/delta"; params: { turnId?: string; delta: string } }
+  | { method: "item/completed"; params: { turnId: string; item: { type: string; text: string } } }
   | { method: "turn/completed" | "turn/failed" | "turn/cancelled"; params: { turnId?: string } }
   | { method: "turn/started"; params: { turnId: string } }
   | { method: "item/started" | "turn/modelRerouted" | "turn/verificationRequested"; params: { turnId: string } };
@@ -30,6 +31,10 @@ const eventArb: fc.Arbitrary<Event> = fc.oneof(
     params: fc.record({ turnId: fc.option(turnId, { nil: undefined }), delta: fc.constantFrom("", "Hi") }),
   }),
   fc.record({
+    method: fc.constant("item/completed" as const),
+    params: fc.record({ turnId, item: fc.record({ type: fc.constantFrom("agentMessage", "commandExecution"), text: fc.constantFrom("", "Blue paper") }) }),
+  }),
+  fc.record({
     method: fc.constantFrom("turn/completed" as const, "turn/failed" as const, "turn/cancelled" as const),
     params: fc.record({ turnId: fc.option(turnId, { nil: undefined }) }),
   }),
@@ -47,7 +52,8 @@ const eventArb: fc.Arbitrary<Event> = fc.oneof(
 /**
  * Oracle, read backwards from the end: the last hold that started is still in
  * effect unless a later event for its turn ended it — the provider releasing
- * it, model text streaming, the turn ending, or another turn starting.
+ * it, model text streaming or being released at completion, the turn ending,
+ * or another turn starting.
  */
 function heldAfter(events: readonly Event[]): SafetyBufferingState | undefined {
   const start = events.findLastIndex((event) =>
@@ -62,6 +68,8 @@ function heldAfter(events: readonly Event[]): SafetyBufferingState | undefined {
         return event.params.turnId === held && !event.params.buffering;
       case "item/agentMessage/delta":
         return forHeldTurn && event.params.delta !== "";
+      case "item/completed":
+        return forHeldTurn && event.params.item.type === "agentMessage" && event.params.item.text !== "";
       case "turn/completed":
       case "turn/failed":
       case "turn/cancelled":
@@ -119,4 +127,12 @@ it("ends a hold when another turn starts that names itself only in turn.id", () 
     method: "turn/started",
     params: { threadId: "thread-1", turn: { id: "turn-a" } },
   })).toBe(held);
+});
+
+it("clears a safety hold on completed commentary before later tool work", () => {
+  const held = { safetyBuffering: { model: "model", turnId: "turn-a" } };
+  const next = transitionSafetyBuffering(held, { method: "item/completed", params: {
+    turnId: "turn-a", item: { type: "agentMessage", phase: "commentary", text: "Blue paper" },
+  } });
+  expect(next.safetyBuffering).toBeUndefined();
 });

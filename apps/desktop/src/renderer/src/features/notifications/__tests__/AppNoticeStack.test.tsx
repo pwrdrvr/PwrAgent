@@ -1,14 +1,18 @@
 import "@testing-library/jest-dom/vitest";
-import { useState } from "react";
+import { useReducer, useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppNoticeStack } from "../AppNoticeStack";
 import type { AppNoticeToastNotice } from "../AppNoticeToast";
 import { buildHotCpuCaptureNotice, buildHotCpuPostCapNotice } from "../hot-cpu-profile-notice";
 import { buildSpendAlertNotice } from "../spend-alert-notice";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../app-notice-state";
 
-afterEach(cleanup);
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe("AppNoticeStack", () => {
   it("records queued cards separately from the displayed and dismissed ones", () => {
@@ -30,6 +34,79 @@ describe("AppNoticeStack", () => {
     ]);
     expect(dismiss).toHaveBeenCalledWith(warning.id);
     expect(JSON.stringify(recordToastHistory.mock.calls)).not.toContain("Fixture error");
+  });
+
+  it.each(["before saving", "while saving"])("isolates a same-slot warning replacement %s", async (timing) => {
+    vi.useFakeTimers();
+    const save = Promise.withResolvers<boolean>();
+    const onSuppress = vi.fn((_id: string) => save.promise);
+    const warning = (message: string) => ({
+      type: "codex-stream-event" as const,
+      threadLabel: "Warning fixture thread",
+      notification: { method: "warning", params: { threadId: "thread-1", turnId: "turn-1", message } },
+    });
+    function Stack() {
+      const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+      return <>
+        <button onClick={() => dispatch(warning("Original warning"))}>Original</button>
+        <button onClick={() => dispatch(warning("Replacement warning"))}>Replacement</button>
+        <AppNoticeStack
+          durableNotices={state.durable}
+          onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
+          transientNotices={state.transient.map((notice) => ({
+            notice,
+            onDismiss: () => dispatch({ type: "dismiss-notice", notice }),
+          }))}
+          onSuppressCodexWarning={onSuppress}
+        />
+      </>;
+    }
+    render(<Stack />);
+    fireEvent.click(screen.getByRole("button", { name: "Original" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
+    const warningId = screen.getByRole("status").getAttribute("data-notice-id");
+    const saving = timing === "while saving";
+    act(() => vi.advanceTimersByTime(saving ? 9_000 : 8_000));
+    fireEvent.click(screen.getByRole("button", { name: "Replacement" }));
+    await act(async () => save.resolve(true));
+
+    expect(screen.getByRole("status")).toHaveAttribute("data-notice-id", warningId);
+    expect(screen.getByText("Replacement warning")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Don't show again" })).not.toBeChecked();
+    act(() => vi.advanceTimersByTime(8_999));
+    expect(screen.getByText("Replacement warning")).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.queryByText("Replacement warning")).not.toBeInTheDocument();
+    expect(onSuppress.mock.calls).toEqual(saving ? [[JSON.stringify(["Original warning", "", "", "", ""])]] : []);
+  });
+
+  it("starts both suppression writes when checked warnings expire together", async () => {
+    vi.useFakeTimers();
+    const firstSave = Promise.withResolvers<boolean>();
+    const secondSave = Promise.withResolvers<boolean>();
+    const onSuppress = vi.fn((id: string) => id === "first" ? firstSave.promise : secondSave.promise);
+    const dismissFirst = vi.fn();
+    const dismissSecond = vi.fn();
+    render(<AppNoticeStack
+      durableNotices={[]}
+      onDismissDurable={vi.fn()}
+      transientNotices={[
+        { notice: { id: "first", title: "Codex warning", message: "First", warningSuppressionId: "first" }, onDismiss: dismissFirst },
+        { notice: { id: "second", title: "Codex warning", message: "Second", warningSuppressionId: "second" }, onDismiss: dismissSecond },
+      ]}
+      onSuppressCodexWarning={onSuppress}
+    />);
+    for (const checkbox of screen.getAllByRole("checkbox", { name: "Don't show again" })) fireEvent.click(checkbox);
+    act(() => vi.advanceTimersByTime(9_000));
+    expect(onSuppress.mock.calls).toEqual([["first"], ["second"]]);
+    expect(dismissFirst).not.toHaveBeenCalled();
+    expect(dismissSecond).not.toHaveBeenCalled();
+
+    await act(async () => secondSave.resolve(true));
+    expect(dismissFirst).not.toHaveBeenCalled();
+    expect(dismissSecond).toHaveBeenCalledOnce();
+    await act(async () => firstSave.resolve(true));
+    expect(dismissFirst).toHaveBeenCalledOnce();
   });
 
   it("keeps a focused Rearm button on its original process until focus leaves the notice", () => {
@@ -77,7 +154,7 @@ describe("AppNoticeStack", () => {
     expect(screen.getByText(capture.title)).toBeInTheDocument();
 
     rerender(<AppNoticeStack durableNotices={[capture, postCap]} onDismissDurable={onDismissDurable} />);
-    expect(screen.getByText("Main process high CPU detected after capture limit")).toBeInTheDocument();
+    expect(screen.getByText("Main CPU high after capture limit")).toBeInTheDocument();
     expect(screen.getByText("Detected")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Previous notice" }));
@@ -167,6 +244,37 @@ describe("AppNoticeStack", () => {
       .toBeDisabled();
     expect(screen.getByRole("button", { name: "Next notice" }))
       .toBeDisabled();
+  });
+
+  it("continues at the active position when a custom dismissal follows a background removal", () => {
+    const earlier = { id: "earlier", title: "Earlier notice", message: "One" };
+    const next = { id: "next", title: "Next notice", message: "Three" };
+    const last = { id: "last", title: "Last notice", message: "Four" };
+    const onDismissDurable = vi.fn();
+    function Harness({ showEarlier }: { showEarlier: boolean }) {
+      const [showCapture, setShowCapture] = useState(true);
+      const capture = {
+        id: "capture",
+        title: "CPU profile captured",
+        message: "Two",
+        autoDismiss: false,
+        revealOnArrival: true,
+        onDismiss: () => setShowCapture(false),
+      };
+      return <AppNoticeStack
+        durableNotices={[...(showEarlier ? [earlier] : []), ...(showCapture ? [capture] : []), next, last]}
+        onDismissDurable={onDismissDurable}
+      />;
+    }
+    const { rerender } = render(<Harness showEarlier />);
+    expect(screen.getByText("2 of 4")).toBeInTheDocument();
+    rerender(<Harness showEarlier={false} />);
+    expect(screen.getByText("CPU profile captured")).toBeInTheDocument();
+    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+    expect(screen.getByText("Next notice")).toBeInTheDocument();
+    expect(onDismissDurable).not.toHaveBeenCalled();
   });
 
   it("dismisses every notice in the active notice group", async () => {

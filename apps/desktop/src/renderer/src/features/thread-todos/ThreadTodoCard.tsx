@@ -40,7 +40,6 @@ import {
   mergeQueueNoun,
 } from "@pwragent/shared/pr-merge-queue";
 import {
-  THREAD_TODO_MERGE_METHODS,
   resolveThreadTodoMergeMethod,
   THREAD_TODO_MERGE_METHOD_LABELS,
   resolveThreadTodoModelSettings,
@@ -107,6 +106,7 @@ import {
   threadTodosMarkdown,
 } from "./thread-todo-copy";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import { reviewCouldNotRunReasonLabel } from "@pwragent/shared/review-output";
 
 const KIND_ICONS: Record<ThreadTodoKind, ComponentType<IconProps> | undefined> = {
   reminder: undefined,
@@ -128,7 +128,7 @@ export type ThreadTodoCardHandlers = {
    * Opens the composer's `/review` flow; the card resolves once it starts,
    * with `options` as the card's open-steps answer.
    */
-  onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+  onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
   /** Which card's review the composer is setting up, and how to show it. */
   reviewSetup?: ThreadTodoReviewSetup;
   onResolve: (
@@ -159,11 +159,16 @@ export type ThreadTodoCardHandlers = {
 
 /**
  * The to-do card whose Start review opened the composer's review panel.
- * That card waits on the panel, with Show, rather than offering Start review
- * a second time; Cancel in the panel clears `todoId`.
+ * That card waits on the panel rather than opening it a second time; Cancel
+ * in the panel clears `todoId`. Where its Start review was, the card offers
+ * the panel's Start review (`start`) while that button is enabled and on
+ * screen, so a second click in the same spot starts the review as set up,
+ * and Show otherwise.
  */
 export type ThreadTodoReviewSetup = {
   todoId?: string;
+  /** Runs the panel's Start review; its label is the panel's. */
+  start?: { label: string; run: () => void };
   onShow: (todo: ThreadTodo) => void;
   /**
    * Cards whose review waits in a thread's queue. Each says its review is
@@ -212,6 +217,8 @@ type OpenStepsConfirmation = {
   /** The confirming button: what goes ahead. */
   label: string;
   startNewThread?: boolean;
+  /** Handler that must stay present for this confirmation to remain valid. */
+  requiresHandler?: "do_here" | "start_review";
   proceed: () => void;
 };
 
@@ -361,6 +368,26 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
 
   const renderAction = () => {
     if (!review || review.status !== "open") return null;
+    // A review that never ran has nothing to mark handled: run it again, or
+    // dismiss it from the header. The new review replaces this card.
+    if (review.couldNotRun) {
+      if (!props.onStartReview) return null;
+      const pullRequest = review.context?.pullRequest?.url;
+      return (
+        <button
+          type="button"
+          className="button button--primary thread-todo-card__button"
+          disabled={busy || working}
+          onClick={() => props.onStartReview?.({
+            ...todo,
+            action: { type: "start_review", ...(pullRequest ? { pullRequest } : {}) },
+          })}
+        >
+          <ReviewIcon size={12} />
+          Run again
+        </button>
+      );
+    }
     if (openItems.length === 0) {
       return (
         <button
@@ -450,7 +477,11 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
             openCount={review.status === "open" ? openItems.length : 0}
           />
         ) : null}
-        {review && items.length === 0 ? (
+        {review?.couldNotRun ? (
+          <p className="review-todo__summary" data-status="could-not-run">
+            <span className="review-todo__count">{reviewCouldNotRunReasonLabel(review.couldNotRun.reason)}</span>
+          </p>
+        ) : review && items.length === 0 ? (
           <p className="review-todo__summary">
             <span className="review-todo__count">No findings to settle</span>
           </p>
@@ -730,10 +761,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     ownerSelection: selection,
     pickOwnerModel: pickModel,
   });
-  // The destination offers neither the card's access nor a fallback: the
-  // card says so beside its Access menu, and starts once one is chosen.
-  const accessBlocksStart = startsThread
-    && (target.access?.resolved.status === "refused" || target.access?.pending === true);
+  // The destination offers neither the card's access nor a fallback, or the
+  // chosen machine cannot start this card (missing project or no provider):
+  // hold Start until the operator fixes it or picks another machine.
+  const dispatchBlocksStart = startsThread && (
+    target.startBlockedReason !== undefined
+    || target.access?.resolved.status === "refused"
+    || target.access?.pending === true
+  );
   const [confirmingMerge, setConfirmingMerge] = useState<MergeConfirmation>();
   const [confirmingApproval, setConfirmingApproval] = useState<ThreadTodoCiApproval>();
   const canApprove = (approval: ThreadTodoCiApproval): boolean =>
@@ -780,26 +815,42 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     ? mergePullRequest.mergeQueue
     : undefined;
   const mergeHeld = blockingMergeHolds.length > 0;
+  const mergeConfirmationUnavailable = mergeHeld || mergePullRequest?.viewerCanMerge === false;
+  useEffect(() => {
+    if (mergeConfirmationUnavailable) setConfirmingMerge(undefined);
+  }, [mergeConfirmationUnavailable]);
+  const activeMergeConfirmation = mergeConfirmationUnavailable ? undefined : confirmingMerge;
   const titleId = `thread-todo-title-${todo.id}`;
   const prompt = action?.type === "start_thread" || action?.type === "send_message" ? action.prompt : undefined;
   const hasFacts = action?.type === "merge_pull_request" || action?.type === "add_forge_hands_off_rule";
   const runningLabel = ciTitle ? "Approving…"
     : sendingMessage ? "Sending…"
-    : action?.type === "merge_pull_request" ? mergeQueue ? "Adding to queue…" : "Merging…"
+    : action?.type === "merge_pull_request"
+      ? mergeQueue
+        ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"
+        : "Merging…"
     : action?.type === "add_forge_hands_off_rule" ? "Adding rule…"
+    : action?.type === "mark_dependency_done" ? "Marking done…"
     : "Starting…";
   const progress = threadTodoItemProgress(todo);
   const prerequisites = threadTodoPrerequisites(todo);
   const blocking = threadTodoBlockingItems(todo);
   const openSteps = blocking.length;
   const openStepsText = `${openSteps} ${threadTodoItemNoun(blocking)} still open.`;
+  const confirmationHandlerWithdrawn =
+    (confirmingSteps?.requiresHandler === "do_here" && !props.onDoHere)
+    || (confirmingSteps?.requiresHandler === "start_review" && !props.onStartReview);
   // Ticking the last step while the question is up answers it: the card
-  // goes back to its buttons instead of asking about "0 steps".
-  const stepsConfirmation = openSteps > 0 ? confirmingSteps : undefined;
+  // goes back to its buttons instead of asking about "0 steps". Likewise,
+  // locking the thread withdraws same-thread handlers so a stale confirmation
+  // cannot invoke them.
+  const stepsConfirmation = openSteps > 0 && !confirmationHandlerWithdrawn
+    ? confirmingSteps
+    : undefined;
   const confirmationRequiresUpdate = stepsConfirmation?.startNewThread === true && !canStartFromMessage;
   useEffect(() => {
-    if (openSteps === 0) setConfirmingSteps(undefined);
-  }, [openSteps]);
+    if (openSteps === 0 || confirmationHandlerWithdrawn) setConfirmingSteps(undefined);
+  }, [openSteps, confirmationHandlerWithdrawn]);
 
   // The click that asked unmounts with the buttons it sat among, so focus
   // moves to Cancel; when the question goes away and took focus with it,
@@ -991,22 +1042,36 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
       case "start_review":
         if (props.reviewSetup?.todoId === todo.id) {
           const reviewSetup = props.reviewSetup;
+          const start = reviewSetup.start;
           return (
             <>
               <span role="status" className="thread-todo-card__waiting">
                 <span className="thread-todo-card__waiting-dot" aria-hidden="true" />
-                Finish setup in the composer
+                <span className="thread-todo-card__waiting-text">
+                  {start ? "Ready to start" : "Finish setup in the composer"}
+                </span>
               </span>
               {done}
-              <button
-                type="button"
-                className="button thread-todo-card__button"
-                aria-label={`Show review setup for ${todo.title}`}
-                onClick={() => reviewSetup.onShow(todo)}
-              >
-                <ChevronDownIcon size={12} />
-                Show
-              </button>
+              {start ? (
+                <button
+                  type="button"
+                  className="button button--primary thread-todo-card__button"
+                  onClick={start.run}
+                >
+                  <ReviewIcon size={12} />
+                  {start.label}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="button thread-todo-card__button"
+                  aria-label={`Show review setup for ${todo.title}`}
+                  onClick={() => reviewSetup.onShow(todo)}
+                >
+                  <ChevronDownIcon size={12} />
+                  Show
+                </button>
+              )}
             </>
           );
         }
@@ -1015,7 +1080,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             <>
               <span role="status" className="thread-todo-card__waiting">
                 <span className="thread-todo-card__waiting-dot" aria-hidden="true" />
-                Review queued
+                <span className="thread-todo-card__waiting-text">Review queued</span>
               </span>
               {done}
             </>
@@ -1027,9 +1092,10 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             <button
               type="button"
               className="button button--primary thread-todo-card__button"
+              disabled={!props.onStartReview}
               onClick={() => completeCard(
-                { question: "Start the review anyway?", label: "Start review" },
-                (allowOpenItems) => props.onStartReview(todo, resolveOptions(allowOpenItems)),
+                { question: "Start the review anyway?", label: "Start review", requiresHandler: "start_review" },
+                (allowOpenItems) => props.onStartReview?.(todo, resolveOptions(allowOpenItems)),
               )}
             >
               <ReviewIcon size={12} />
@@ -1038,16 +1104,27 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "merge_pull_request": {
+        if (mergePullRequest?.viewerCanMerge === false) {
+          return (
+            <>
+              {done}
+              <span role="status" className="thread-todo-card__hint">
+                No merge permission on this repository
+              </span>
+            </>
+          );
+        }
         // An owner that cannot answer still refuses a held merge itself.
         if (mergeHeld || (!mergeHolds.ready && !mergeHolds.error)) return <span role="status" className="thread-todo-card__hint">{mergeHeld
           ? `Merge waits for ${blockingMergeHolds.flatMap((dependency) => dependency.conditions.map(conditionName)).join("; ")}`
           : "Checking what merging waits for…"}</span>;
-        if (confirmingMerge) {
+        if (activeMergeConfirmation) {
           return (
             <>
               <button
                 type="button"
                 className="button thread-todo-card__button thread-todo-card__button--quiet"
+                aria-describedby={confirmTextId}
                 onClick={() => setConfirmingMerge(undefined)}
               >
                 Cancel
@@ -1055,8 +1132,9 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
               <button
                 type="button"
                 className="button button--primary thread-todo-card__button"
+                aria-describedby={confirmTextId}
                 onClick={() => {
-                  const confirmation = confirmingMerge;
+                  const confirmation = activeMergeConfirmation;
                   setConfirmingMerge(undefined);
                   // The confirmation text already says how many steps are
                   // open, so this one click is the override too.
@@ -1068,14 +1146,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                 }}
               >
                 {mergeQueue ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
-                {mergeQueue ? "Add to queue" : THREAD_TODO_MERGE_METHOD_LABELS[confirmingMerge.method].verb}
+                {mergeQueue
+                  ? mergeQueue.kind === "merge_train" ? "Add to merge train" : "Add to queue"
+                  : THREAD_TODO_MERGE_METHOD_LABELS[activeMergeConfirmation.method].verb}
               </button>
             </>
           );
         }
         // The live PR knows which methods its repository allows; a pick it
         // refuses gives way to the first one it takes, as main's does.
-        const offered = mergePullRequest ? pullRequestMergeMethods(mergePullRequest) : THREAD_TODO_MERGE_METHODS;
+        const offered = pullRequestMergeMethods(mergePullRequest ?? { url: action.pullRequest });
         const resolved = resolveThreadTodoMergeMethod(todo, props.mergeMethods);
         const method = offered.includes(resolved) ? resolved : offered[0] ?? resolved;
         if (mergeQueue) {
@@ -1134,10 +1214,23 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             </button>
           </>
         );
+      case "mark_dependency_done":
+        // No quiet "Done": beside Mark done it would read as marking the wait
+        // done. The header's Dismiss hides the card.
+        return (
+          <button
+            type="button"
+            className="button button--primary thread-todo-card__button"
+            onClick={() => props.onRun(todo, resolveOptions(false))}
+          >
+            <CheckIcon size={12} />
+            {todo.error ? "Retry" : "Mark done"}
+          </button>
+        );
       case "start_thread":
       case "send_message": {
         const entries: TodoSplitMenuEntry[] = [];
-        if (canSendMessage && dispatch.api?.getNavigationQueryPage) {
+        if (todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
           entries.push({
             kind: "item", id: "message", label: "Send to thread…", checked: sendingMessage,
             onSelect: () => chooseMessage({ dispatchMode: "message" }),
@@ -1149,9 +1242,9 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             onSelect: () => chooseMessage({ dispatchMode: "new_thread" }),
           });
         }
-        const doHere = props.onDoHere;
+        const doHere = todo.ownerKind === "project" ? undefined : props.onDoHere;
         const runHere = doHere ? () => completeCard(
-          { question: "Send it here anyway?", label: "Do it here" },
+          { question: "Send it here anyway?", label: "Do it here", requiresHandler: "do_here" },
           (allowOpenItems) => void doHere(todo, resolveOptions(allowOpenItems)),
         ) : undefined;
         if (runHere && !targetsOwnThread) {
@@ -1179,7 +1272,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             <TodoSplitButton
               label={sendingMessage ? "Send request" : todo.error ? "Retry" : "Start thread"}
               // Without Do it here, a send to the card's own thread is refused.
-              disabled={startRequiresUpdate || accessBlocksStart
+              disabled={startRequiresUpdate || dispatchBlocksStart
                 || (sendingMessage && (!messageTarget || !canSendMessage || targetsOwnThread))}
               Icon={HandoffIcon}
               menuLabel="Handoff options"
@@ -1369,7 +1462,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                   tabIndex={promptExpanded ? 0 : undefined}
                   inert={!promptExpanded}
                 >
-                  <ThreadMarkdown text={prompt} variant="summary" />
+                  <ThreadMarkdown text={prompt} />
                 </div>
                 <button
                   type="button"
@@ -1402,18 +1495,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         </div>
       ) : null}
 
-      {confirmingApproval && ciTitle ? (
-        <p id={confirmTextId} className="thread-todo-card__confirm">
-          {confirmCiApprovalText(confirmingApproval, todo.federationTarget !== undefined)}
-        </p>
-      ) : confirmingMerge && action?.type === "merge_pull_request" ? (
-        <p className="thread-todo-card__confirm">
-          {openSteps > 0 ? `${openStepsText} ` : ""}
-          {mergeQueue
-            ? confirmQueueText(action.pullRequest, mergeQueue.kind, mergePullRequest?.baseRefName, todo.targetProject?.label)
-            : confirmMergeText(action.pullRequest, confirmingMerge.method, todo.targetProject?.label)}
-        </p>
-      ) : mergeQueue && action?.type === "merge_pull_request" && !stepsConfirmation ? (
+      {mergeQueue && action?.type === "merge_pull_request" ? (
         <p
           role="status"
           className={`thread-todo-card__queue${mergeQueue.state === "removed" ? " is-removed" : ""}`}
@@ -1421,16 +1503,31 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           {mergeQueueLine(mergeQueue, mergePullRequest?.baseRefName)}
         </p>
       ) : null}
-      {stepsConfirmation ? (
-        <p id={confirmTextId} className="thread-todo-card__confirm">
-          {openStepsText} {stepsConfirmation.question}
-        </p>
-      ) : null}
 
       <div className="thread-todo-card__footer">
         {props.pager ? <ThreadTodoCardPager pager={props.pager} /> : null}
         <div ref={actionsRef} className="thread-todo-card__actions">{renderAction()}</div>
       </div>
+      {/* A confirmation's question opens under the buttons. The stack hangs
+          from the top, so text above them would push the button that goes
+          ahead out from under the pointer that just pressed the first step. */}
+      {confirmingApproval && ciTitle ? (
+        <p id={confirmTextId} className="thread-todo-card__confirm">
+          {confirmCiApprovalText(confirmingApproval, todo.federationTarget !== undefined)}
+        </p>
+      ) : activeMergeConfirmation && action?.type === "merge_pull_request" ? (
+        <p id={confirmTextId} className="thread-todo-card__confirm">
+          {openSteps > 0 ? `${openStepsText} ` : ""}
+          {mergeQueue
+            ? confirmQueueText(action.pullRequest, mergeQueue.kind, mergePullRequest?.baseRefName, todo.targetProject?.label)
+            : confirmMergeText(action.pullRequest, activeMergeConfirmation.method, todo.targetProject?.label)}
+        </p>
+      ) : null}
+      {stepsConfirmation ? (
+        <p id={confirmTextId} className="thread-todo-card__confirm">
+          {openStepsText} {stepsConfirmation.question}
+        </p>
+      ) : null}
       {copying.menu}
     </article>
   );

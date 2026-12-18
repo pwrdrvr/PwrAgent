@@ -284,14 +284,15 @@ describe("onboarding project seed", () => {
     return dir;
   }
 
-  it("registers each seeded folder once, in order, then removes the seed", async () => {
+  it("registers each seeded folder once, in order, with decreasing registeredAt so newest stays first", async () => {
     const dir = await profileDir();
     writeOnboardingProjectSeed(dir, ["/home/dev/shop", " /home/dev/blog ", "/home/dev/shop", ""]);
-    const register = vi.fn(async (folder: string) => folder === "/home/dev/blog"
+    const register = vi.fn(async (folder: string, _options?: { registeredAt?: number }) => folder === "/home/dev/blog"
       ? { ok: false as const, message: "gone" }
       : { ok: true as const });
-    const result = await importOnboardingProjectSeed(dir, register);
+    const result = await importOnboardingProjectSeed(dir, register, { now: () => 50_000 });
     expect(register.mock.calls.map(([folder]) => folder)).toEqual(["/home/dev/shop", "/home/dev/blog"]);
+    expect(register.mock.calls.map(([, options]) => options?.registeredAt)).toEqual([50_000, 49_999]);
     expect(result).toEqual({ registered: ["/home/dev/shop"], failed: [{ path: "/home/dev/blog", message: "gone" }] });
     expect(await readdir(dir)).toEqual([]);
     expect(await importOnboardingProjectSeed(dir, register)).toBeUndefined();

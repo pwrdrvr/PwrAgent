@@ -2,10 +2,21 @@ import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/cl
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ProbeMcpConnectionResponse } from "@pwragent/shared/contracts/mcp-connections";
 import { MCP_CONNECTION_PROBE_TIMEOUT_MS } from "./mcp-connection-timeouts";
-import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared/github-mcp";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
+import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
 import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
+
+type ServerInfo = { title?: unknown; name?: unknown };
+
+/**
+ * A server's own name for itself, from initialize's `serverInfo`: its title,
+ * else its name, cleaned for display. Absent when neither is usable.
+ */
+export function mcpServerInfoDisplayName(info: ServerInfo | undefined): string | undefined {
+  return usableRemoteMcpDisplayName(info?.title) ?? usableRemoteMcpDisplayName(info?.name);
+}
 
 async function probeIpc(serverUrl: string, executable?: string): Promise<ProbeMcpConnectionResponse> {
   const { Client } = await mcpClient.load();
@@ -22,7 +33,7 @@ async function probeIpc(serverUrl: string, executable?: string): Promise<ProbeMc
   try {
     await client.connect(transport, { signal, timeout: MCP_CONNECTION_PROBE_TIMEOUT_MS });
     return {
-      ok: true, serverUrl, authMode: "none", serverName: client.getServerVersion()?.name,
+      ok: true, serverUrl, authMode: "none", serverName: mcpServerInfoDisplayName(client.getServerVersion()),
     };
   } catch (error) {
     if (isStreamableHttpError(error) && error.code === 401) {
@@ -111,7 +122,7 @@ function isStorableProbeUrl(url: URL): boolean {
 
 type InitializeProbe =
   | { kind: "mcp"; serverName?: string }
-  | { kind: "oauth_challenge"; scheme?: string }
+  | { kind: "oauth_challenge"; scheme?: string; status: number }
   | { kind: "not_mcp"; status: number }
   | { kind: "unreachable"; detail: string };
 
@@ -126,6 +137,7 @@ type InitializeProbe =
 async function probeInitialize(
   url: URL,
   fetchFn: FetchLike,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): Promise<InitializeProbe> {
   const controller = new AbortController();
   const timer = setTimeout(
@@ -136,6 +148,7 @@ async function probeInitialize(
     const response = await fetchFn(url, {
       method: "POST",
       headers: {
+        ...extraHeaders,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
       },
@@ -156,6 +169,7 @@ async function probeInitialize(
       return {
         kind: "oauth_challenge",
         scheme: challenge?.split(/[\s,]/, 1)[0]?.toLowerCase(),
+        status: response.status,
       };
     }
     if (!response.ok) {
@@ -170,15 +184,14 @@ async function probeInitialize(
     try {
       const parsed = JSON.parse(payload) as {
         jsonrpc?: unknown;
-        result?: { serverInfo?: { name?: unknown } };
+        result?: { serverInfo?: ServerInfo };
       };
       if (parsed.jsonrpc !== "2.0") {
         return { kind: "not_mcp", status: response.status };
       }
-      const serverName = parsed.result?.serverInfo?.name;
       return {
         kind: "mcp",
-        serverName: typeof serverName === "string" ? serverName : undefined,
+        serverName: mcpServerInfoDisplayName(parsed.result?.serverInfo),
       };
     } catch {
       return { kind: "not_mcp", status: response.status };
@@ -203,7 +216,7 @@ async function probeInitialize(
 export async function probeMcpConnectionUrl(
   serverUrl: string,
   fetchFn: FetchLike,
-  options: { ipcExecutable?: string } = {},
+  options: { ipcExecutable?: string; headers?: Readonly<Record<string, string>> } = {},
 ): Promise<ProbeMcpConnectionResponse> {
   if (isMcpIpcUrl(serverUrl)) return await probeIpc(serverUrl.trim(), options.ipcExecutable);
   if (looksLikeStdioCommand(serverUrl)) {
@@ -211,18 +224,21 @@ export async function probeMcpConnectionUrl(
       ok: false,
       problem: "looks_like_stdio",
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     };
   }
-  if (isGithubMcpServerUrl(serverUrl)) {
+  const githubHost = githubMcpServerUrlHost(serverUrl);
+  if (githubHost) {
     // Discovery finds GitHub's sign-in server, which has no dynamic client
     // registration, and a bearer header is not something a Server URL
     // connection can send. The GitHub option signs in with gh or a token.
     return {
       ok: false,
       problem: "github_server",
-      message:
-        "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins, which signs in with the GitHub CLI or a token.",
+      githubHost,
+      message: githubHost === GITHUB_MCP_PUBLIC_HOST
+        ? "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins & MCPs, which signs in with the GitHub CLI or a token."
+        : `That is GitHub's MCP server for ${githubHost}. Set it up as GitHub Enterprise, which signs in with gh for ${githubHost} or a token.`,
     };
   }
   const url = parseProbeUrl(serverUrl);
@@ -241,14 +257,66 @@ export async function probeMcpConnectionUrl(
     };
   }
 
+  const hasHeaders = Boolean(options.headers && Object.keys(options.headers).length > 0);
+  if (hasHeaders) {
+    const initialize = await probeInitialize(url, fetchFn, options.headers);
+    if (initialize.kind === "mcp") {
+      return {
+        ok: true,
+        serverUrl: url.href,
+        authMode: "none",
+        headersAccepted: true,
+        ...(initialize.serverName ? { serverName: initialize.serverName } : {}),
+      };
+    }
+    if (initialize.kind === "unreachable") {
+      return {
+        ok: false,
+        problem: "unreachable",
+        message: `PwrAgent could not reach ${url.host}. Check the address and that the server is running.`,
+      };
+    }
+    if (initialize.kind === "not_mcp") {
+      return {
+        ok: false,
+        problem: "not_mcp",
+        message: `${url.host} answered, but not as an MCP server. Check that the address includes the server's MCP path.`,
+      };
+    }
+    // Headers were sent and rejected (401/403). Fall through to OAuth discovery
+    // in case the server uses OAuth alongside extra headers; otherwise report.
+  }
+
   try {
     const { discoverOAuthServerInfo } = await mcpClientAuth.load();
-    await discoverOAuthServerInfo(url, { fetchFn });
-    return { ok: true, serverUrl: url.href, authMode: "oauth" };
+    const discovered = await discoverOAuthServerInfo(url, { fetchFn });
+    const serverName = usableRemoteMcpDisplayName(discovered.resourceMetadata?.resource_name);
+    const hasRegistrationEndpoint = Boolean(
+      discovered.authorizationServerMetadata?.registration_endpoint,
+    );
+    const issuer = discovered.authorizationServerMetadata?.issuer
+      ?? (typeof discovered.authorizationServerUrl === "string"
+        ? discovered.authorizationServerUrl
+        : undefined);
+    return {
+      ok: true,
+      serverUrl: url.href,
+      authMode: "oauth",
+      ...(serverName ? { serverName } : {}),
+      ...(issuer ? { issuer } : {}),
+      ...(!hasRegistrationEndpoint ? { requiresCustomOAuthClient: true } : {}),
+    };
   } catch {
     // Discovery failing is not yet an answer: the initialize probe below
-    // decides whether the address is wrong, unreachable, or simply
-    // authenticated in a way the gateway cannot hold.
+    // decides whether the address is wrong, unreachable, open, or header-authenticated.
+  }
+
+  if (hasHeaders) {
+    return {
+      ok: false,
+      problem: "unsupported_auth",
+      message: `${url.host} rejected the configured HTTP headers. Check your token or API key and try again.`,
+    };
   }
 
   const initialize = await probeInitialize(url, fetchFn);
@@ -267,21 +335,20 @@ export async function probeMcpConnectionUrl(
     };
   }
   if (initialize.kind === "oauth_challenge") {
-    // It is protected, and it is not OAuth-discoverable: a bearer token or an
-    // API key. Naming the scheme is the difference between a usable message
-    // and "authorization failed".
-    const scheme = initialize.scheme && initialize.scheme !== "bearer"
-      ? initialize.scheme
-      : "a token";
+    // Protected endpoint with no OAuth discovery: guide the operator to add
+    // static/secret HTTP headers (e.g. Authorization: Bearer or X-API-Key).
     return {
-      ok: false,
-      problem: "unsupported_auth",
-      message: `${url.host} is an MCP server, but it authenticates with ${scheme} rather than OAuth. The managed gateway can only hold OAuth credentials — configure this one in the agent itself.`,
+      ok: true,
+      serverUrl: url.href,
+      authMode: "none",
+      requiresHeaders: true,
+      httpStatus: initialize.status,
     };
   }
   return {
-    ok: false,
-    problem: "unsupported_auth",
-    message: `${url.host} is an MCP server that needs no authorization, so there is nothing for the gateway to hold. Configure it in the agent itself.`,
+    ok: true,
+    serverUrl: url.href,
+    authMode: "none",
+    ...(initialize.serverName ? { serverName: initialize.serverName } : {}),
   };
 }

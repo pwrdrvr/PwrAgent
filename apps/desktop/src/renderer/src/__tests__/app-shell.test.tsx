@@ -133,6 +133,15 @@ async function renderApp(): Promise<ReturnType<typeof render>> {
   return view;
 }
 
+/** The new-thread machine picker, which sits in the title rail. */
+function machinePicker(): HTMLElement {
+  return screen.getByRole("button", { name: /^Machine(?::|$)/ });
+}
+
+function findMachinePicker(): Promise<HTMLElement> {
+  return screen.findByRole("button", { name: /^Machine(?::|$)/ });
+}
+
 async function clickButton(name: string | RegExp, getContainer?: () => HTMLElement): Promise<void> {
   const getButton = () => {
     const scope = getContainer ? within(getContainer()) : screen;
@@ -380,6 +389,52 @@ describe("App", () => {
     expect(listOperatorRequests).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps visible transcript rows and reading anchors when a sibling changes environment", async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const threads = ["reader", "sibling"].map((id, i) => ({
+      id, title: id, source: "codex" as const, titleSource: "explicit" as const,
+      linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 2 - i,
+    }));
+    let entryTypeReads = 0;
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        listBackends: async () => ({ fetchedAt: 1, backends: [] }),
+        listThreadTodos: async () => ({ todos: [] }),
+        getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
+          backend: "all", fetchedAt: 1, unchanged: false, threads, directories: [],
+          inboxThreadKeys: threads.map((thread) => `codex:${thread.id}`),
+          launchpadDefaults: { backend: "codex", executionMode: "default" },
+        }),
+        onAgentEvent: (listener: (event: AgentEvent) => void) => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        readThread: async () => ({
+          backend: "codex", threadId: "reader", fetchedAt: 1, replay: {
+            entries: [{ id: "prompt", get type() { entryTypeReads++; return "message" as const; },
+              role: "user", text: "Visible prompt" }],
+            messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+          },
+        }),
+      }),
+    });
+    await renderThreadApp();
+    const anchor = screen.getByText("Visible prompt").closest("[data-entry-id]")!;
+    const anchorId = anchor.id;
+    expect(anchorId).toBeTruthy();
+    expect(entryTypeReads).toBeGreaterThan(0);
+    entryTypeReads = 0;
+    await act(async () => {
+      for (const listener of listeners) listener({ backend: "codex", notification: {
+        method: "thread/codexEnvironment/updated",
+        params: { threadId: "sibling", codexEnvironmentRuntime: { environmentId: "changed", executionTarget: "local" } },
+      } });
+    });
+    expect(entryTypeReads).toBe(0);
+    expect(document.getElementById(anchorId)).toBe(anchor);
+  });
+
   it("keeps a selected document intact while another thread queues and refunds a CI repair", async () => {
     const listeners = new Set<(event: AgentEvent) => void>();
     const reader = {
@@ -477,6 +532,10 @@ describe("App", () => {
     } finally {
       selection.removeAllRanges();
       cleanup();
+      // jsdom's focus fixup shares its animation-frame interval. Unmounting
+      // can schedule a fixup on the fake clock; let it finish before the
+      // clock is restored so later animation frames can be scheduled.
+      vi.advanceTimersByTime(20);
       vi.useRealTimers();
     }
   });
@@ -565,7 +624,7 @@ describe("App", () => {
       name: "Jump to thread or project",
     });
     fireEvent.change(
-      within(quickSearch).getByRole("textbox", { name: "Jump to thread or project" }),
+      within(quickSearch).getByRole("combobox", { name: "Jump to thread or project" }),
       { target: { value: "something" } },
     );
 
@@ -582,6 +641,74 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { level: 2, name: "Search" }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps terminal attachments across thread search", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const sessions = Array.from({ length: 5 }, (_, index) => ({
+      sessionId: `terminal-${index}`,
+      threadKey: "codex:terminal-thread",
+      cwd: "/repo/history",
+      shell: "/bin/zsh",
+      panelHidden: true,
+      createdAt: index,
+      status: "running" as const,
+    }));
+    const snapshot = {
+      data: `${"x".repeat(62)}\r\n`.repeat(100) + "\x1b[?25h",
+      seq: 10,
+      timestamp: 1,
+      cols: 80,
+      rows: 24,
+      truncated: false,
+    };
+    let snapshotCharacters = 0;
+    const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(async (request) => {
+      expect(request.attachOnly).toBe(true);
+      const session = sessions.find(({ sessionId }) => sessionId === request.sessionId)!;
+      snapshotCharacters += snapshot.data.length;
+      return { ...session, snapshot };
+    });
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        platform: "darwin",
+        listBackends: async () => ({ fetchedAt: 1, backends: [] }),
+        getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
+          backend: "all", fetchedAt: 1, unchanged: false,
+          directories: [], inboxThreadKeys: ["codex:terminal-thread"],
+          launchpadDefaults: { backend: "codex", executionMode: "default" },
+          threads: [{
+            id: "terminal-thread", title: "Terminal thread", source: "codex", titleSource: "explicit",
+            linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 1,
+          }],
+        }),
+        listIntegratedTerminals: async () => sessions,
+        createIntegratedTerminal: attach,
+      }),
+    });
+
+    await renderThreadApp();
+    const main = within(screen.getByRole("main"));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+    expect(attach).toHaveBeenCalledTimes(sessions.length);
+    attach.mockClear();
+    snapshotCharacters = 0;
+
+    fireEvent.keyDown(window, { metaKey: true, shiftKey: true, code: "KeyF", key: "F" });
+    await main.findByRole("heading", { level: 2, name: "Search" });
+    expect(main.queryByRole("heading", { level: 2, name: "Terminal thread" })).toBeNull();
+    await clickButton("Back", () => main.getByRole("group", { name: "History navigation" }));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+
+    // Window navigation must reuse every unchanged shell's attachment and history.
+    expect({ attaches: attach.mock.calls.length, snapshotCharacters }).toEqual({ attaches: 0, snapshotCharacters: 0 });
   });
 
   it("puts the caret in the new-thread composer after jumping to a project", async () => {
@@ -646,11 +773,11 @@ describe("App", () => {
       const quickSearch = await screen.findByRole("dialog", {
         name: "Jump to thread or project",
       });
-      const field = within(quickSearch).getByRole("textbox", {
+      const field = within(quickSearch).getByRole("combobox", {
         name: "Jump to thread or project",
       });
       fireEvent.change(field, { target: { value: label } });
-      await within(quickSearch).findByRole("option", { name: new RegExp(label) });
+      await within(quickSearch).findByRole("row", { name: new RegExp(label) });
       await act(async () => {
         fireEvent.keyDown(field, { key: "Enter" });
       });
@@ -949,8 +1076,8 @@ describe("App", () => {
     // event itself precedes the React update that installs the component.
     expect(await screen.findByRole("textbox", { name: "New thread" }))
       .toBeInTheDocument();
-    // The composer says where the thread will start, before anything is sent.
-    expect(screen.getByRole("button", { name: /^Machine(?::|$)/ }))
+    // The title rail says where the thread will start, before anything is sent.
+    expect(machinePicker())
       .toHaveTextContent("Studio Mac / work");
 
     fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
@@ -1181,7 +1308,7 @@ describe("App", () => {
         fireEvent.click(await screen.findByRole("menuitem", { name: "Composer owner" }));
       } else {
         await clickButton("New thread");
-        fireEvent.click(await screen.findByRole("button", { name: /^Machine(?::|$)/ }));
+        fireEvent.click(await findMachinePicker());
         fireEvent.click(await screen.findByRole("option", { name: "Composer owner" }));
       }
       await waitFor(() => expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
@@ -1316,7 +1443,7 @@ describe("App", () => {
     await renderApp();
     await waitFor(() => expect(readFederationHealth).toHaveBeenCalled());
     await clickButton("New thread");
-    const chip = await screen.findByRole("button", { name: /^Machine(?::|$)/ });
+    const chip = await findMachinePicker();
     expect(chip).toHaveTextContent("Harold-MBP-M5-Max");
     expect(chip).not.toHaveTextContent("Harold-Mac-Mini-M4");
     expect(chip.closest(".composer-dropdown")).toHaveClass("composer-dropdown--remote");
@@ -1344,9 +1471,9 @@ describe("App", () => {
     await waitFor(() => expect(getComposerValueHost(screen.getByRole("textbox", { name: "New thread" })))
       .toHaveAttribute("data-value", "Create this on the M5"));
     if (otherPeers) {
-      fireEvent.click(screen.getByRole("button", { name: /^Machine(?::|$)/ }));
+      fireEvent.click(machinePicker());
       await act(async () => { fireEvent.click(screen.getByRole("option", { name: "Laptop" })); });
-      await waitFor(() => expect(screen.getByRole("button", { name: /^Machine(?::|$)/ })).toHaveTextContent("Laptop"));
+      await waitFor(() => expect(machinePicker()).toHaveTextContent("Laptop"));
       // A machine label can commit before its editor scope. Finish restoring
       // the moved draft before the next peer event or machine selection.
       await waitFor(() => expect(getComposerValueHost(screen.getByRole("textbox", { name: "New thread" })))
@@ -1366,14 +1493,14 @@ describe("App", () => {
             params: { instanceId: target.instanceId, status: ownerStatus } },
         });
       });
-      fireEvent.click(screen.getByRole("button", { name: /^Machine(?::|$)/ }));
+      fireEvent.click(machinePicker());
       const disconnectedOwner = await screen.findByRole("option", { name: /Harold-MBP-M5-Max/, description: "Offline" });
       expect(disconnectedOwner).toHaveAttribute("aria-disabled", "true");
       const launchpadReadCount = ensureDirectoryLaunchpad.mock.calls.length;
       fireEvent.click(disconnectedOwner);
       await flushReactUpdates();
       expect(ensureDirectoryLaunchpad).toHaveBeenCalledTimes(launchpadReadCount);
-      expect(screen.getByRole("button", { name: /^Machine(?::|$)/ })).toHaveTextContent("Laptop");
+      expect(machinePicker()).toHaveTextContent("Laptop");
       expect(getComposerValueHost(screen.getByRole("textbox", { name: "New thread" })))
         .toHaveAttribute("data-value", "Create this on the M5");
 
@@ -1387,7 +1514,7 @@ describe("App", () => {
       });
       const reconnectedOwner = await screen.findByRole("option", { name: /Harold-MBP-M5-Max/, description: "This window" });
       await act(async () => { fireEvent.click(reconnectedOwner); });
-      await waitFor(() => expect(screen.getByRole("button", { name: /^Machine(?::|$)/ })).toHaveTextContent("Harold-MBP-M5-Max"));
+      await waitFor(() => expect(machinePicker()).toHaveTextContent("Harold-MBP-M5-Max"));
       // The machine chip updates before the scoped editor restores its draft.
       await waitFor(() => expect(getComposerValueHost(screen.getByRole("textbox", { name: "New thread" })))
         .toHaveAttribute("data-value", "Create this on the M5"));
@@ -1838,7 +1965,7 @@ describe("App", () => {
     }
 
     expect(screen.getByText("Turn failed")).toBeInTheDocument();
-    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+    expect(await screen.findByText("1 of 3")).toBeInTheDocument();
     if (rendererTarget?.scope === "remote") {
       fireEvent.contextMenu(screen.getByRole("button", {
         name: "Open thread Codex thread turn-failure-thread",
@@ -1871,14 +1998,79 @@ describe("App", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Previous notice" }));
     fireEvent.click(screen.getByRole("button", { name: "Previous notice" }));
-    expect(screen.getByText("Task monitor failed")).toBeInTheDocument();
-    expect(screen.getByText(rendererTarget
+    const monitorNotice = screen.getByText("Task monitor failed").closest(".app-notice-toast");
+    expect(monitorNotice).not.toBeNull();
+    // Scoped to the notice: the context rail's Location row also names the machine.
+    expect(within(monitorNotice as HTMLElement).getByText(rendererTarget
       ? "Remote instance: remote-gateway" : "This machine")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Open thread Release fixture" }));
     await waitFor(() => expect(selectedDetail).toHaveBeenCalledWith(expect.objectContaining({
       ref: expect.objectContaining({ threadId: "monitor-parent" }),
       ...(rendererTarget ? { federationTarget: rendererTarget } : {}),
     }), expect.anything()));
+  });
+
+  it.each([
+    "immediate replay", "delayed replay", "dismiss during late status", "replay during next turn",
+  ] as const)("keeps Codex refusal notices tied to their turn on %s", async (order) => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    Object.defineProperty(window, "pwragent", { configurable: true, value: ownerApi({
+      getNavigationSnapshot: async () => ({
+        backend: "all", fetchedAt: Date.now(), unchanged: false,
+        inboxThreadKeys: [], threads: [], directories: [],
+        launchpadDefaults: { backend: "codex", executionMode: "default" },
+      }),
+      listBackends: async () => ({ fetchedAt: Date.now(), backends: [] }),
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    }) });
+    await renderApp();
+    await waitFor(() => expect(listeners.size).toBeGreaterThan(0));
+    const threadId = `refusal-${order}`;
+    const message = "This content was flagged for possible cybersecurity risk.";
+    const status: AgentEvent = { backend: "codex", notification: {
+      method: "thread/status/changed", params: { threadId, status: { type: "systemError" } },
+    } };
+    const failed: AgentEvent = { backend: "codex", notification: {
+      method: "turn/failed", params: { threadId, turnId: "flagged", turn: {
+        id: "flagged", status: "failed", error: { message, codexErrorInfo: "cyberPolicy" },
+      } },
+    } };
+    const emit = (event: AgentEvent) => act(() => {
+      for (const listener of listeners) listener(event);
+    });
+    vi.useFakeTimers();
+    try {
+      emit(status);
+      expect(screen.queryByText("Agent backend error")).not.toBeInTheDocument();
+      emit(failed);
+      expect(screen.getByText("Codex refused this turn")).toBeInTheDocument();
+      expect(screen.getByText(message)).toBeInTheDocument();
+      expect(screen.getByText("1 of 1")).toBeInTheDocument();
+      if (order === "dismiss during late status") {
+        await settleFakeTimers(351);
+        emit(status);
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+      if (order === "delayed replay") await settleFakeTimers(351);
+      if (order === "replay during next turn") {
+        emit({ backend: "codex", notification: {
+          method: "turn/started", params: { threadId, turn: { id: "next" } },
+        } });
+      }
+      if (order !== "dismiss during late status") {
+        emit(status);
+        emit(failed);
+      }
+      await settleFakeTimers(351);
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+      // Only the second turn lacks an explanation of its own.
+      expect(screen.queryAllByText("Agent backend error")).toHaveLength(order === "replay during next turn" ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("starts Claude Code sign-in from the failed-turn toast", async () => {
@@ -2667,7 +2859,7 @@ describe("App", () => {
         spendAlerts: {
           activeTurnSpendEnabled: { value: true, source: "config" },
           activeTurnSpendThresholdUsd: { value: 5, source: "default" },
-          threadSpendEnabled: { value: true, source: "default" },
+          threadSpendEnabled: { value: false, source: "default" },
           threadSpendThresholdUsd: { value: 25, source: "default" },
         },
         appearance: {
@@ -2736,12 +2928,14 @@ describe("App", () => {
       },
       federation: {
         mode: { value: "disabled", source: "default" },
+        protocolMode: { value: "legacy", source: "default" },
         memberRole: { value: "full", source: "default" },
         instanceLabel: { value: "", source: "default" },
         instanceNotes: { value: "", source: "default" },
         listenHost: { value: "127.0.0.1", source: "default" },
         listenPort: { value: 47830, source: "default" },
         compressionEnabled: { value: true, source: "default" },
+        resourceCheckoutsEnabled: { value: true, source: "default" },
         allowRemoteShells: { value: true, source: "default" },
         allowPortForwarding: { value: false, source: "default" },
         allowFilePush: { value: false, source: "default" },
@@ -2911,6 +3105,7 @@ describe("App", () => {
         gemini: { cliPath: { value: "", source: "default" }, enabled: true },
         grok: { cliPath: { value: "", source: "default" }, enabled: true },
         kimi: { cliPath: { value: "", source: "default" }, enabled: true },
+        opencode: { cliPath: { value: "", source: "default" }, enabled: true },
         qwen: { cliPath: { value: "", source: "default" }, enabled: true },
       },
       git: {
@@ -3093,6 +3288,9 @@ describe("App", () => {
     const writeSettingsConfig = vi.fn(
       async () => await new Promise<never>(() => {}),
     );
+    const listBackends = vi.fn<NonNullable<DesktopApi["listBackends"]>>(
+      async () => ({ fetchedAt: Date.now(), backends: [] }),
+    );
 
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -3118,7 +3316,7 @@ describe("App", () => {
         })),
         readSettings: () => settings.promise,
         writeSettingsConfig,
-        listBackends: async () => ({ fetchedAt: Date.now(), backends: [] }),
+        listBackends,
         getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
           backend: "all",
           fetchedAt: Date.now(),
@@ -3189,13 +3387,14 @@ describe("App", () => {
       });
       // Let the read land in state; React has not rendered it yet.
       await probe("timer", () => new Promise((resolve) => setTimeout(resolve, 0)));
-      fireEvent.click(within(context).getByRole("tab", { name: "Linked projects" }));
+      fireEvent.click(within(context).getByRole("tab", { name: "Changes" }));
       fireEvent.click(screen.getAllByRole("button", { name: "Hide sidebar" })[0]!);
     });
     await flushReactUpdates();
 
     expect(writeSettingsConfig).toHaveBeenCalledWith({
-      patch: { ui: { activeContextTab: "projects" } },
+      // Details › Changes is stored as the Edits tab it replaced.
+      patch: { ui: { activeContextTab: "edits" } },
     });
     expect(writeSettingsConfig).toHaveBeenCalledWith({
       patch: { ui: { sidebarHidden: true } },
@@ -3203,11 +3402,33 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Hide sidebar" })).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Show sidebar" }).length).toBeGreaterThan(0);
     expect(
-      within(context).getByRole("tab", { name: "Linked projects" }),
+      within(context).getByRole("tab", { name: "Changes" }),
     ).toHaveAttribute("aria-selected", "true");
-    expect(
-      within(context).getByRole("heading", { level: 3, name: "Linked projects" }),
-    ).toBeInTheDocument();
+    expect(within(context).getByRole("tab", { name: "Details" })).toHaveAttribute("aria-selected", "true");
+
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    try {
+      const quotaRequests = () => listBackends.mock.calls.filter(([request]) => request?.refreshAntigravityQuota);
+      expect(quotaRequests()).toHaveLength(0);
+      await act(async () => { fireEvent.click(within(context).getByRole("tab", { name: "AI provider info" })); });
+      expect(quotaRequests()).toHaveLength(1);
+      await clickButton("Hide context rail");
+      expect(quotaRequests()).toHaveLength(1);
+      await clickButton("Show context rail");
+      expect(quotaRequests()).toHaveLength(2);
+      await act(async () => {
+        fireEvent.keyDown(window, { metaKey: true, altKey: true, code: "KeyB", key: "b" });
+      });
+      expect(quotaRequests()).toHaveLength(2);
+      await act(async () => {
+        fireEvent.keyDown(window, { metaKey: true, altKey: true, code: "KeyB", key: "b" });
+      });
+      expect(quotaRequests()).toHaveLength(3);
+    } finally {
+      focus.mockRestore();
+      visibility.mockRestore();
+    }
   });
 
   it("renders the live thread shell with transcript history", async () => {
@@ -3517,24 +3738,22 @@ describe("App", () => {
     expect(screen.getByText("Render plan card")).toBeInTheDocument();
     expect(screen.getByText("Explored 2 files, ran 1 command")).toBeInTheDocument();
     const context = screen.getByLabelText("Thread context");
-    fireEvent.click(within(context).getByRole("tab", { name: "Linked projects" }));
+    // Details opens on Thread, whose Folders & git took in Linked projects.
     expect(
-      await screen.findByRole("heading", { level: 3, name: "Linked projects" })
+      await screen.findByRole("heading", { level: 3, name: "Folders & git" })
     ).toBeInTheDocument();
     expect(
       within(context).getByText("/Users/fixture-user/.codex/worktrees/0f38/PwrAgent")
     ).toBeVisible();
     fireEvent.click(
-      within(context).getByRole("button", { name: "Copy path for PwrAgent" })
+      within(context).getByRole("button", { name: "Folder actions for PwrAgent" })
     );
-    fireEvent.click(
-      within(context).getByRole("button", { name: "Copy path for worktree PwrAgent" })
-    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Copy path/ }));
     expect(copyText).toHaveBeenNthCalledWith(1, "/Users/fixture-user/.codex/worktrees/0f38/PwrAgent");
-    expect(copyText).toHaveBeenNthCalledWith(2, "/Users/fixture-user/.codex/worktrees/0f38/PwrAgent");
     expect(screen.getAllByText("Codex app server").length).toBeGreaterThan(0);
-    fireEvent.click(within(context).getByRole("tab", { name: "Thread info" }));
-    expect(screen.getByText("darwin")).toBeInTheDocument();
+    fireEvent.click(within(context).getByRole("button", { name: "Execution context" }));
+    expect(within(screen.getByRole("menu", { name: "Execution context" })).getByText("darwin")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Execution context" }), { key: "Escape" });
     // Provider availability now lives under its own context-rail tab.
     fireEvent.click(within(context).getByRole("tab", { name: "AI provider info" }));
     expect(screen.getByText("Grok")).toBeInTheDocument();
@@ -3759,12 +3978,14 @@ describe("App", () => {
   }, 10_000);
 
   it("creates and sends on a new Grok thread", async () => {
+    const agentEventListeners = new Set<(event: AgentEvent) => void>();
     let resolveMaterializeLaunchpad: (() => void) | undefined;
     const materializeDirectoryLaunchpad = vi.fn(
       () =>
         new Promise<{
           backend: "acp:grok";
           threadId: string;
+          turnId: string;
           executionMode: "default";
           workMode: "local";
         }>((resolve) => {
@@ -3772,6 +3993,7 @@ describe("App", () => {
             resolve({
               backend: "acp:grok" as const,
               threadId: "thread-2",
+              turnId: "turn-1",
               executionMode: "default" as const,
               workMode: "local" as const,
             });
@@ -3917,7 +4139,7 @@ describe("App", () => {
             backend: "all",
             fetchedAt: Date.now(),
             unchanged: false,
-            inboxThreadKeys: ["grok:thread-2"],
+            inboxThreadKeys: ["acp:grok:thread-2"],
             directories: [],
             launchpadDefaults: {
               backend: "acp:grok",
@@ -3965,7 +4187,10 @@ describe("App", () => {
           threadId,
           seenAt: Date.now()
         }),
-        onAgentEvent: () => () => undefined,
+        onAgentEvent: (listener: (event: AgentEvent) => void) => {
+          agentEventListeners.add(listener);
+          return () => agentEventListeners.delete(listener);
+        },
         onWindowFocus: () => () => undefined,
         readThread: async ({
           backend,
@@ -4057,6 +4282,17 @@ describe("App", () => {
           };
         },
         materializeDirectoryLaunchpad,
+        // The owner's startup status: the first read checks support, later
+        // reads report the steps so far.
+        manageLaunchpadCreation: vi.fn()
+          .mockResolvedValueOnce({})
+          .mockImplementation(async ({ operationId }: { operationId: string }) => ({
+            operation: {
+              operationId, directoryKey: "workspace:new-thread", submittedAt: 1, startedAt: 1, updatedAt: 2,
+              phase: "creating", cancellable: true,
+              stages: [{ id: "provider", startedAt: Date.now() }],
+            },
+          })),
         startTurn,
         platform: "darwin",
         versions: {
@@ -4092,6 +4328,11 @@ describe("App", () => {
     expect(
       await screen.findByRole("region", { name: "Preparing transcript" })
     ).toBeInTheDocument();
+    // The owner still holds the materialization response. A visible prompt
+    // must remain pending until the backend has accepted the first turn.
+    expect(screen.getByRole("region", { name: "Preparing transcript" })).toHaveTextContent("Your prompt is pending");
+    expect(await within(screen.getByRole("region", { name: "Preparing transcript" }))
+      .findByRole("list", { name: "Startup steps" })).toHaveTextContent(/^Starting Grok thread\d+s$/);
     const followUpComposer = screen.getByRole("textbox", { name: "New thread" });
     expect(followUpComposer).toBe(newThreadComposer);
     expect(followUpComposer).toHaveAttribute("contenteditable", "true");
@@ -4134,6 +4375,17 @@ describe("App", () => {
       );
     });
 
+    await act(async () => {
+      for (const listener of agentEventListeners) {
+        listener({
+          backend: "acp:grok",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: "thread-2", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+          },
+        });
+      }
+    });
     pasteComposerText(
       await screen.findByLabelText("Reply"),
       "Can you check the plugin sdk boundary?",
@@ -4257,12 +4509,167 @@ describe("App", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       preferredBackend: "acp:grok",
     });
     await flushReactUpdates();
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands on the newest registered project on startup when no thread exists", async () => {
+    const ensureDirectoryLaunchpad = vi.fn(
+      async (request: EnsureDirectoryLaunchpadRequest) => ({
+        launchpad: {
+          directoryKey: request.directoryKey,
+          directoryKind: request.directoryKind,
+          directoryLabel: request.directoryLabel,
+          directoryPath: request.directoryPath,
+          backend: "codex" as const,
+          executionMode: "default" as const,
+          prompt: "",
+          workMode: "local" as const,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        defaults: {
+          backend: "codex" as const,
+          executionMode: "default" as const,
+        },
+      }),
+    );
+
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        readSettings: async () => ({
+          snapshot: {
+            general: {
+              appearance: {
+                theme: { value: "system", source: "default" },
+                darkTheme: { value: "tangerine-dark", source: "default" },
+                lightTheme: { value: "tangerine-light", source: "default" },
+                themedDockIcon: { value: true, source: "default" },
+                terminalMinimumContrast: { value: false, source: "default" },
+                calmMotion: { value: false, source: "default" },
+                density: { value: "mission-control", source: "default" },
+                sidebarTextSize: { value: "md", source: "default" },
+                transcriptTextSize: { value: "md", source: "default" },
+              },
+            },
+            onboarding: {
+              completed: { value: true, source: "config" },
+              completedSource: { value: "wizard", source: "config" },
+            },
+            models: {
+              codex: {
+                path: { value: "", source: "default" },
+                profile: { value: "", source: "default" },
+                discovery: {
+                  selectedCommand: undefined,
+                  candidates: [],
+                },
+                profiles: {
+                  profileRoot: "/home/example/.codex/profiles",
+                  effectiveCodexHome: "/home/example/.codex",
+                  profiles: [],
+                },
+              },
+            },
+            imageUploads: {
+              pastedImageMaxPatches: { value: 1536, source: "default" },
+            },
+            experimental: {
+              fullAccessRiskWarningDismissed: {
+                value: false,
+                source: "default",
+              },
+            },
+          } as unknown as DesktopSettingsSnapshot,
+        }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [
+            {
+              kind: "codex" as const,
+              source: "builtin" as const,
+              label: "Codex",
+              available: true,
+              methods: ["thread/start", "turn/start"],
+              capabilities: {
+                listThreads: true,
+                createThread: true,
+                resumeThread: true,
+                renameThread: true,
+                readThread: true,
+                startTurn: true,
+                interruptTurn: true,
+                steerTurn: true,
+                transcriptPagination: true,
+                toolUse: true,
+                approvalRequests: true,
+                multiDirectoryThreads: true,
+              },
+              executionModes: [
+                {
+                  mode: "default" as const,
+                  label: "Default Access",
+                  available: true,
+                  isDefault: true,
+                },
+              ],
+            },
+          ],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all" as const,
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: [],
+          threads: [],
+          directories: [
+            {
+              key: "directory:/Users/harold/src/older-repo",
+              kind: "directory" as const,
+              label: "older-repo",
+              path: "/Users/harold/src/older-repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              latestUpdatedAt: 100,
+            },
+            {
+              key: "directory:/Users/harold/src/newest-repo",
+              kind: "directory" as const,
+              label: "newest-repo",
+              path: "/Users/harold/src/newest-repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              latestUpdatedAt: 200,
+            },
+          ],
+          launchpadDefaults: {
+            backend: "codex" as const,
+            executionMode: "default" as const,
+          },
+        }),
+        ensureDirectoryLaunchpad,
+        onAgentEvent: () => () => undefined,
+      }),
+    });
+
+    await renderApp();
+
+    expect(
+      await screen.findByRole("textbox", { name: "New thread" }),
+    ).toBeInTheDocument();
+    expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
+      directoryKey: "directory:/Users/harold/src/newest-repo",
+      directoryKind: "directory",
+      directoryLabel: "newest-repo",
+      directoryPath: "/Users/harold/src/newest-repo",
+      currentBranch: undefined,
+      preferredBackend: "codex",
+    });
   });
 
   it("keeps the startup thread selection instead of opening the workspace composer", async () => {
@@ -4705,7 +5112,7 @@ describe("App", () => {
                 source: "default",
               },
             },
-          } as DesktopSettingsSnapshot,
+          } as unknown as DesktopSettingsSnapshot,
         }),
         listBackends: async () => ({
           fetchedAt: Date.now(),
@@ -4862,7 +5269,8 @@ describe("App", () => {
 
     // `[onboarding] completed = true` says this operator already answered every
     // question the wizard asks. A missing provider is a health problem to point
-    // at, not setup to redo, so the wizard must stay closed.
+    // at, not setup to redo, so the wizard must stay closed. The restored
+    // thread covers the main pane's agent setup, so the notice points at it.
     expect(
       await screen.findByText("No agent backend is available"),
     ).toBeInTheDocument();
@@ -4872,6 +5280,104 @@ describe("App", () => {
     expect(
       screen.queryByRole("heading", { name: /A few short choices/i }),
     ).not.toBeInTheDocument();
+    expect(ensureDirectoryLaunchpad).not.toHaveBeenCalled();
+  });
+
+  it("turns an empty completed profile's main pane into agent setup when no backend is usable", async () => {
+    const ensureDirectoryLaunchpad = vi.fn();
+
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        readSettings: async () => ({
+          snapshot: {
+            general: {
+              appearance: {
+                theme: { value: "system", source: "default" },
+                darkTheme: { value: "tangerine-dark", source: "default" },
+                lightTheme: { value: "tangerine-light", source: "default" },
+                themedDockIcon: { value: true, source: "default" },
+                terminalMinimumContrast: { value: false, source: "default" },
+                calmMotion: { value: false, source: "default" },
+                density: { value: "mission-control", source: "default" },
+                sidebarTextSize: { value: "md", source: "default" },
+                transcriptTextSize: { value: "md", source: "default" },
+              },
+              codexProfileModel: { value: "shared", source: "default" },
+            },
+            onboarding: {
+              completed: { value: true, source: "config" },
+              completedSource: { value: "migrated", source: "default" },
+            },
+            imageUploads: {
+              pastedImageMaxPatches: { value: 1536, source: "default" },
+            },
+            models: {
+              codex: {
+                path: { value: "", source: "default" },
+                profile: { value: "", source: "default" },
+                discovery: {
+                  selectedCommand: undefined,
+                  candidates: [],
+                },
+                profiles: {
+                  profileRoot: "/home/example/.codex/profiles",
+                  effectiveCodexHome: "/home/example/.codex",
+                  profiles: [],
+                },
+              },
+            },
+            experimental: {
+              fullAccessRiskWarningDismissed: {
+                value: false,
+                source: "default",
+              },
+            },
+          } as unknown as DesktopSettingsSnapshot,
+        }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all" as const,
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: [],
+          threads: [],
+          directories: [],
+          launchpadDefaults: {
+            backend: "codex" as const,
+            executionMode: "default" as const,
+          },
+        }),
+        ensureDirectoryLaunchpad,
+        onAgentEvent: () => () => undefined,
+      }),
+    });
+
+    // The pane is lazy, and its first import compiles Get started's module.
+    // Load it before rendering so the wait below doesn't race that compile on
+    // a slow lane.
+    await import("../features/onboarding/AgentSetupPane");
+    await renderApp();
+
+    // A fresh install that skipped Get started without an agent. The wizard
+    // stays closed (first run is done), but the window must still carry the
+    // next step: with no thread to show, the main pane is the agent setup,
+    // offering Codex's one-click install, and no warning toast repeats it.
+    const pane = await screen.findByTestId("agent-setup-pane", {}, { timeout: 3_000 });
+    expect(
+      within(pane).getByRole("heading", { name: "Set up an agent to start." }),
+    ).toBeInTheDocument();
+    expect(
+      await within(pane).findByRole("button", { name: "Install Codex" }),
+    ).toBeInTheDocument();
+    expect({
+      selectAThread: Boolean(screen.queryByText("Select a thread")),
+      notice: Boolean(screen.queryByText("No agent backend is available")),
+      wizard: Boolean(screen.queryByRole("dialog", { name: "Get started" })),
+    }).toEqual({ selectAThread: false, notice: false, wizard: false });
     expect(ensureDirectoryLaunchpad).not.toHaveBeenCalled();
   });
 
@@ -5095,16 +5601,16 @@ describe("App", () => {
       });
 
       const { container } = await renderApp();
-      await waitFor(() => expect(screen.getByRole("button", { name: /^Access mode(?::|$)/ })).toHaveTextContent("Full Access"));
+      await waitFor(() => expect(screen.getByRole("button", { name: /^Access: / })).toHaveAccessibleName("Access: Full Access"));
       if (entryPoint === "Cmd+N") {
         expect(openNewThreadListener).toBeDefined();
         await act(async () => { openNewThreadListener!(); });
       } else if (entryPoint === "Cmd+K") {
         fireEvent.keyDown(window, { metaKey: true, code: "KeyK", key: "k" });
         const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
-        const input = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
+        const input = within(dialog).getByRole("combobox", { name: "Jump to thread or project" });
         fireEvent.change(input, { target: { value: project.label } });
-        await within(dialog).findByRole("option", { name: /Example.*Project/ });
+        await within(dialog).findByRole("row", { name: /Example.*Project/ });
         await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
       } else {
         if (entryPoint === "relocated workspace menu") {
@@ -5116,14 +5622,14 @@ describe("App", () => {
         expect(masthead).not.toBeNull();
         const newThreadButton = within(masthead).getByRole("button", { name: "New thread" });
         fireEvent.mouseEnter(newThreadButton.parentElement!);
-        fireEvent.click(await within(masthead).findByRole("menuitem", { name: "New chat without a directory" }));
+        fireEvent.click(await within(masthead).findByRole("menuitem", { name: "New scratch thread" }));
       }
 
       expect(await screen.findByRole("textbox", { name: "New thread" })).toBeInTheDocument();
       expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
         directoryKey: entryPoint.includes("workspace") ? "workspace:new-thread" : project.key,
       }));
-      expect(screen.getByRole("button", { name: /^Access mode(?::|$)/ })).toHaveTextContent("Auto");
+      expect(screen.getByRole("button", { name: /^Access: / })).toHaveAccessibleName("Access: Auto");
       expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
     },
   );
@@ -5219,7 +5725,7 @@ describe("App", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       preferredBackend: undefined,
     });
@@ -5289,7 +5795,7 @@ describe("App", () => {
           buildIdentity: { kind: "packaged" as const },
           copyright: "Copyright © 2026 PwrDrvr LLC.",
           homepage: "https://pwragent.ai",
-          documentationUrl: "https://docs.pwragent.ai",
+          documentationUrl: "https://pwragent.ai/docs/",
           electronVersion: "41.2.1",
           chromeVersion: "142.0.0.0",
           nodeVersion: "24.0.0",
@@ -7071,7 +7577,7 @@ describe("App", () => {
     });
     expect(readThread).toHaveBeenNthCalledWith(1, {
       backend: "codex",
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true, deferCommandOutput: true },
       limit: 5,
       threadId: "thread-1",
     });
@@ -7088,7 +7594,7 @@ describe("App", () => {
     });
     expect(readThread).toHaveBeenNthCalledWith(2, {
       backend: "codex",
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true, deferCommandOutput: true },
       limit: 5,
       threadId: "thread-2",
     });
@@ -7233,6 +7739,121 @@ describe("App", () => {
       await new Promise((resolve) => requestAnimationFrame(resolve));
     });
     expect(row).toHaveFocus();
+  });
+
+  // ⌘K, a query, Enter: the operator picked a thread to work in, so the
+  // keyboard lands in its composer. The palette used to hand focus back to
+  // whatever opened it, which is the previous thread's composer (replaced by
+  // the switch) or nothing, leaving the next keystroke nowhere.
+  it.each([
+    { opener: "previous composer", deferDetail: false },
+    { opener: "previous composer", deferDetail: true },
+    { opener: "nothing", deferDetail: false },
+  ])("focuses the jumped-to thread's composer after ⌘K from $opener, deferred detail=$deferDetail", async ({ opener, deferDetail }) => {
+    const detailReady = createDeferred<void>();
+    const threads = ["First thread", "Jump target"].map((title, index) => ({
+      id: `thread-${index + 1}`,
+      title,
+      titleSource: "explicit" as const,
+      source: "codex" as const,
+      threadStatus: "active" as const,
+      linkedDirectories: [],
+      inbox: { inInbox: true, reason: "new-thread" as const },
+      updatedAt: 3_000 - index,
+    }));
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        ping: () => "pong",
+        listSkills: async () => ({ backend: "codex", fetchedAt: Date.now(), data: [] }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [{
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/list", "thread/read", "turn/start"],
+            capabilities: {
+              listThreads: true,
+              createThread: false,
+              resumeThread: true,
+              renameThread: true,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: true,
+              steerTurn: false,
+              transcriptPagination: true,
+              toolUse: false,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [{ mode: "default", label: "Default Access", available: true, isDefault: true }],
+          }],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all",
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: threads.map((thread) => `codex:${thread.id}`),
+          directories: [],
+          threads,
+        }),
+        markThreadSeen: async ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) => ({
+          backend, threadId, seenAt: Date.now(),
+        }),
+        onAgentEvent: () => () => undefined,
+        onWindowFocus: () => () => undefined,
+        platform: "darwin",
+        readThread: async ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) => ({
+          backend,
+          fetchedAt: Date.now(),
+          threadId,
+          replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+        }),
+      }),
+    });
+    const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
+    const readSelectedDetail = api.getNavigationSelectedDetail!;
+    api.getNavigationSelectedDetail = async (...args) => {
+      if (args[0].ref.threadId === "thread-2" && deferDetail) {
+        await detailReady.promise;
+      }
+      return readSelectedDetail(...args);
+    };
+    // jsdom has no scrollIntoView, and the jump reveals the row with it.
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    onTestFinished(() => {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", descriptor);
+      else delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    });
+    await renderThreadApp();
+    await screen.findByRole("heading", { level: 2, name: "First thread" });
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply" })).toBeEnabled());
+    if (opener === "previous composer") {
+      act(() => screen.getByRole("textbox", { name: "Reply" }).focus());
+    } else {
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+    }
+
+    fireEvent.keyDown(window, { metaKey: true, code: "KeyK", key: "k" });
+    const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
+    const field = within(dialog).getByRole("combobox", { name: "Jump to thread or project" });
+    await waitFor(() => expect(field).toHaveFocus());
+    fireEvent.change(field, { target: { value: "Jump target" } });
+    await within(dialog).findByRole("row", { name: /Jump target/ });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(screen.queryByRole("dialog", { name: "Jump to thread or project" })).toBeNull();
+    await screen.findByRole("heading", { level: 2, name: "Jump target" });
+    if (deferDetail) {
+      act(() => detailReady.resolve());
+    }
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply" })).toHaveFocus());
   });
 
   it.each(["ready", "pending"])("skips the archived thread after automatic fallback with %s selected detail", async (detailState) => {
@@ -7964,7 +8585,7 @@ describe("App", () => {
     expect(
       getComposerValueHost(screen.getByRole("textbox", { name: "New thread" })),
     ).toHaveAttribute("data-value", draft);
-    expect(screen.getAllByText("Full Access").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /^Access: / })).toHaveAccessibleName("Access: Full Access");
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
 
     await waitFor(() => {
@@ -8261,7 +8882,7 @@ describe("App", () => {
     await screen.findByRole("heading", { level: 2, name: "Build Codex client" });
     const browseSection = screen.getByRole("region", { name: "Thread browser" });
     fireEvent.click(await within(browseSection).findByRole("button", {
-      name: "Question: Which region should we deploy to?",
+      name: "Question: Which region should we deploy to?, unread",
     }));
 
     await screen.findByRole("heading", { level: 2, name: "Deploy the gateway" });
@@ -8284,7 +8905,7 @@ describe("App", () => {
 
     const browseSection = screen.getByRole("region", { name: "Thread browser" });
     fireEvent.click(await within(browseSection).findByRole("button", {
-      name: "Question: Which region should we deploy to?",
+      name: "Question: Which region should we deploy to?, unread",
     }));
 
     await screen.findByRole("heading", { level: 2, name: "Build Codex client" });

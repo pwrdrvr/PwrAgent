@@ -13,8 +13,9 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createKimiAcpRegistry,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { registryModules } from "../app-server/backend-registry-wiring";
 import { traceUnbornWorkspace } from "./helpers/unborn-workspace-trace";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import * as gitExecutable from "../app-server/git-executable";
@@ -50,7 +51,7 @@ import type { PrSummary, ThreadOverlayState } from "@pwragent/shared/contracts/n
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { BACKGROUND_WORKTREE_WORKING_STATE_BATCH_SIZE, WORKTREE_WORKING_STATE_CACHE_MAX_AGE_MS } from "../app-server/thread-working-state-refresh-policy";
 import { GitDirectoryService } from "../app-server/git-directory-service";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 import navigationListingBudgets from "./fixtures/navigation-listing-budgets.json";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -61,6 +62,62 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 
 describe("DesktopBackendRegistry", () => {
+  it("fences cached provider summaries on resume without a sidebar or an eager listing", async () => {
+    const row = { id: "child", source: "codex" as const, title: "Before", titleSource: "explicit" as const, linkedDirectories: [] };
+    const client = new MockBackendClient({ threads: [row] });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    const list = () => registry.listThreads({ backend: "codex", callerReason: "navigation-snapshot" });
+    try {
+      const before = await list();
+      expect(before[0]?.title).toBe(row.title);
+      const scope = registry.navigationDirectoryScope;
+      scope.remember({ threads: [{ ...row, inbox: { inInbox: false } }], directories: [], coverage: { state: "complete" } }, scope.checkpoint());
+      const calls = client.listThreadsCallCount;
+      const updated = { ...row, title: "Provider rename", updatedAt: 123 };
+      client.setThreads([updated]);
+      await client.emit({ method: "thread/started", params: { threadId: row.id } });
+      expect(client.listThreadsCallCount).toBe(calls);
+      expect(await list()).toMatchObject([{ id: updated.id, title: updated.title, updatedAt: updated.updatedAt }]);
+    } finally { await registry.close(); }
+  });
+
+  it("keeps known Codex children out of discovery when a resume replays thread/started", async () => {
+    const client = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    const { navigationQueryEventRequiresRefresh } = await import("@pwragent/shared/navigation-query-events");
+    const { navigationInvalidationForLocalEvent, eventMatchesThreadSelection } = await import("../federation/federation-runtime");
+    try {
+      for (const size of [8, 64, 512]) {
+        const threads = Array.from({ length: size }, (_, i) => ({
+          id: `child-${i}`, parentThreadId: "parent", source: "codex" as const, title: "Child", titleSource: "explicit" as const,
+          linkedDirectories: [], inbox: { inInbox: false },
+        }));
+        const scope = registry.navigationDirectoryScope;
+        scope.remember({ threads, directories: [], coverage: { state: "complete" } }, scope.checkpoint());
+        const before = scope.checkpoint();
+        for (const id of [threads.at(-1)!.id, threads.at(-1)!.id, "undiscovered"]) {
+          await client.emit({ method: "thread/started", params: { threadId: id, thread: { id } } });
+          const event = events.findLast(({ notification }) => notification.method === "thread/started" && notification.params.threadId === id)!;
+          const discovery = id === "undiscovered";
+          const notice = navigationInvalidationForLocalEvent(event)!;
+          const matches = (threadId: string) => eventMatchesThreadSelection(notice, "navigation", {
+            kind: "threads", threads: [{ backend: "codex", threadId }],
+          });
+          expect(matches(id)).toBe(true);
+          expect({
+            membershipChanged: scope.checkpoint() !== before,
+            sidebarRefresh: navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params),
+            unrelatedPeer: matches("another-thread"),
+          }).toEqual({ membershipChanged: discovery, sidebarRefresh: discovery, unrelatedPeer: discovery });
+        }
+      }
+    } finally { await registry.close(); }
+  });
+
   it("supplies authoritative directory scope and withdraws it before asynchronous membership recording", async () => {
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ threads: [] }),
@@ -581,6 +638,244 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("passes attached open PR base hints without leaking detached PRs into base inference", async () => {
+    const worktreePath = "/worktrees/disktree";
+    const attachedHeadSha = "a".repeat(40);
+    const detachedHeadSha = "b".repeat(40);
+    const readWorkingStateEntries = vi.fn(async function* () {
+      yield {
+        worktreePath,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+        },
+      };
+    });
+    const overlayStore = {
+      ...createOverlayStoreMock({
+        overlays: {
+          "codex:thread-open-pr": {
+            backend: "codex",
+            threadId: "thread-open-pr",
+            extraLinkedDirectories: [],
+            detachedPrs: [{
+              provider: "github.com",
+              number: 99,
+              org: "pwrdrvr",
+              repo: "PwrDisk",
+              state: "passing",
+              lifecycleState: "open",
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              headSha: detachedHeadSha,
+              url: "https://github.com/pwrdrvr/PwrDisk/pull/99",
+            }],
+          },
+        },
+      }),
+      readThreadGitWorkingStateCache: vi.fn(async () => ({})),
+      writeThreadGitWorkingStateCacheEntry: vi.fn(async () => undefined),
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      gitWorkingStateService: {
+        readWorkingStateEntries,
+      } as unknown as GitWorkingStateService,
+      overlayStore,
+    });
+    const thread: AppServerThreadSummary & { prs: PrSummary[] } = {
+      id: "thread-open-pr",
+      title: "Add CI memory-budget tests",
+      titleSource: "explicit",
+      source: "codex",
+      projectKey: worktreePath,
+      linkedDirectories: [
+        {
+          id: "disktree",
+          kind: "worktree",
+          label: "disktree",
+          path: "/repos/disktree",
+          worktreePath,
+        },
+        {
+          id: "pwragent",
+          kind: "local",
+          label: "PwrAgnt",
+          path: "/repos/PwrAgnt",
+        },
+      ],
+      prs: [{
+        provider: "github.com",
+        number: 144,
+        org: "tobi",
+        repo: "disktree",
+        state: "passing",
+        lifecycleState: "open",
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        headSha: attachedHeadSha,
+        url: "https://github.com/tobi/disktree/pull/144",
+      }],
+    };
+
+    try {
+      await registry.hydrateThreadGitWorkingStates(
+        [thread],
+        { probeMissing: true },
+      );
+      expect(readWorkingStateEntries).toHaveBeenCalledWith(
+        [worktreePath],
+        {
+          acceptedPushedCommitShasByWorktreePath: {
+            [worktreePath]: [attachedHeadSha, detachedHeadSha],
+          },
+          openPrBaseHintsByWorktreePath: {
+            [worktreePath]: [{
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              repositoryKey: "github.com/tobi/disktree",
+            }],
+          },
+        },
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses canonicalized PR state when thread.prs and overlay.prs overlap and deduplicate", async () => {
+    const worktreePath = "/worktrees/disktree-dedupe";
+    const retargetedHeadSha = "c".repeat(40);
+    const mergedHeadSha = "d".repeat(40);
+    const readWorkingStateEntries = vi.fn(async function* () {
+      yield {
+        worktreePath,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+        },
+      };
+    });
+    const staleOpenPr: PrSummary = {
+      provider: "github.com",
+      number: 144,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "perf/old-stack-base",
+      headSha: retargetedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/144",
+    };
+    const staleMergedPr: PrSummary = {
+      provider: "github.com",
+      number: 145,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "stale-merged-base",
+      headSha: mergedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/145",
+    };
+    const overlayStore = {
+      ...createOverlayStoreMock({
+        overlays: {
+          "codex:thread-dedupe": {
+            backend: "codex",
+            threadId: "thread-dedupe",
+            extraLinkedDirectories: [],
+            prs: [staleOpenPr, staleMergedPr],
+            detachedPrs: [],
+          },
+        },
+      }),
+      readThreadGitWorkingStateCache: vi.fn(async () => ({})),
+      writeThreadGitWorkingStateCacheEntry: vi.fn(async () => undefined),
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      gitWorkingStateService: {
+        readWorkingStateEntries,
+      } as unknown as GitWorkingStateService,
+      overlayStore,
+    });
+    // Mirror DesktopAppServerService.canonicalizePrs: deduplicates overlapping
+    // thread.prs + overlay.prs and replaces stale fields with registry truth.
+    registry.setThreadPullRequestCanonicalizer(async (prs) => {
+      const seen = new Set<number>();
+      return prs.flatMap((pr) => {
+        if (seen.has(pr.number)) return [];
+        seen.add(pr.number);
+        if (pr.number === 144) {
+          return [{ ...pr, baseRefName: "main" }];
+        }
+        if (pr.number === 145) {
+          return [{ ...pr, lifecycleState: "merged" as const }];
+        }
+        return [pr];
+      });
+    });
+    const thread: AppServerThreadSummary & { prs: PrSummary[] } = {
+      id: "thread-dedupe",
+      title: "Deduplicated canonical PR hints",
+      titleSource: "explicit",
+      source: "codex",
+      projectKey: worktreePath,
+      linkedDirectories: [
+        {
+          id: "disktree",
+          kind: "worktree",
+          label: "disktree",
+          path: "/repos/disktree",
+          worktreePath,
+        },
+        {
+          id: "pwragent",
+          kind: "local",
+          label: "PwrAgnt",
+          path: "/repos/PwrAgnt",
+        },
+      ],
+      prs: [staleOpenPr, staleMergedPr],
+    };
+
+    try {
+      await registry.hydrateThreadGitWorkingStates(
+        [thread],
+        { probeMissing: true },
+      );
+      expect(readWorkingStateEntries).toHaveBeenCalledWith(
+        [worktreePath],
+        {
+          acceptedPushedCommitShasByWorktreePath: {
+            [worktreePath]: [retargetedHeadSha, mergedHeadSha],
+          },
+          openPrBaseHintsByWorktreePath: {
+            [worktreePath]: [{
+              headRefName: "ci/memory-budget-gate",
+              baseRefName: "main",
+              repositoryKey: "github.com/tobi/disktree",
+            }],
+          },
+        },
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("does not start an automatic Git fleet for inactive history", async () => {
     const readWorkingStateEntries = vi.fn();
     const registry = createDesktopBackendRegistry({
@@ -868,8 +1163,12 @@ describe("DesktopBackendRegistry", () => {
       } as unknown as GitWorkingStateService,
       overlayStore,
     });
+    const automaticFleetBudget = readProcessFanoutBudget("automatic-fleet-working-state-100x");
+    const worktreeCount = 100;
+    const navigationRequestsWhileInFlight = 100;
+    const baselineRoundsStarted = 13;
     const worktreePaths = Array.from(
-      { length: gitSubprocessBudgets.automaticFleet.worktreeCount },
+      { length: worktreeCount },
       (_unused, index) => `${worktreePath}-${index}`,
     );
     const threads = worktreePaths.map((path) =>
@@ -877,7 +1176,7 @@ describe("DesktopBackendRegistry", () => {
     );
     expect(Math.ceil(
       worktreePaths.length / BACKGROUND_WORKTREE_WORKING_STATE_BATCH_SIZE,
-    )).toBe(gitSubprocessBudgets.automaticFleet.baselineRoundsStarted);
+    )).toBe(baselineRoundsStarted);
 
     try {
       await expect(
@@ -887,7 +1186,7 @@ describe("DesktopBackendRegistry", () => {
       });
       for (
         let request = 1;
-        request < gitSubprocessBudgets.automaticFleet.navigationRequestsWhileInFlight;
+        request < navigationRequestsWhileInFlight;
         request += 1
       ) {
         await expect(
@@ -896,7 +1195,7 @@ describe("DesktopBackendRegistry", () => {
       }
       await expectEventually(
         async () => readWorkingStateEntries.mock.calls.length,
-        gitSubprocessBudgets.automaticFleet.maxRoundsStarted,
+        automaticFleetBudget.roundsStarted,
       );
       expect(readWorkingStateEntries.mock.calls.map(([paths]) => paths))
         .toEqual([
@@ -916,7 +1215,14 @@ describe("DesktopBackendRegistry", () => {
     // worktree, or Git and sqlite cost scale with the thread count. The other
     // tests stub the service; this one runs the real service, its read cache,
     // and a real state database behind the registry.
-    const budget = gitSubprocessBudgets.sharedWorktree;
+    const sharedWorktreeBudget = readProcessFanoutBudget("shared-worktree-working-state-100x");
+    const threadsSharingWorktree = 24;
+    const budget = {
+      threadsSharingWorktree,
+      gitCommandsPerProbe: sharedWorktreeBudget.sharedWorktreeGitSpawns,
+      probesPerRound: sharedWorktreeBudget.sharedWorktreeProbes,
+      turnCompletionBurstProbes: sharedWorktreeBudget.turnCompletionBurstProbes,
+    };
     const sharedPath = "/worktrees/shared-checkout";
     const otherPath = "/worktrees/other-checkout";
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -3722,6 +4028,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("keeps future turns in the primary cwd when a secondary directory is attached", async () => {
+    await mockArchiveWorktreePresence([expectedDir("/repo/pwragent-wt")]);
     const secondaryDirectory = {
       id: expectedDir("/repo/agent-kit"),
       kind: "local" as const,
@@ -3775,6 +4082,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("lets an agent detach a secondary directory from the current thread", async () => {
+    await mockArchiveWorktreePresence([expectedDir("/repo/pwragent-wt")]);
     const secondaryDirectory = {
       id: expectedDir("/repo/agent-kit"),
       kind: "local" as const,

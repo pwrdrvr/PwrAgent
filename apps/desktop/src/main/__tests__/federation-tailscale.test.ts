@@ -1,5 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
-import { FederationTailscaleService } from "../federation/federation-tailscale";
+import {
+  FEDERATION_TAILSCALE_LINK_TARGETS,
+  isFederationTailscaleLinkTarget,
+} from "@pwragent/shared/contracts/federation";
+import {
+  buildTailscaleChildEnv,
+  classifyTailscaleOutput,
+  FEDERATION_TAILSCALE_LINK_URLS,
+  FederationTailscaleService,
+  isListenerReachableByTailscaleServe,
+  parseTailscaleServeState,
+  PWRAGENT_TAILSCALE_PATH,
+} from "../federation/federation-tailscale";
 
 describe("FederationTailscaleService", () => {
   it("reports only sanitized local Tailscale status", async () => {
@@ -7,13 +19,16 @@ describe("FederationTailscaleService", () => {
       if (args[0] === "status") {
         return commandResult(JSON.stringify({
           BackendState: "Running",
+          CertDomains: ["studio.example.ts.net"],
           Self: {
             Online: true,
+            HostName: "studio",
             DNSName: "studio.example.ts.net.",
-            TailscaleIPs: ["100.64.0.1"],
+            TailscaleIPs: ["100.64.0.1", "fd7a:115c:a1e0::1"],
             NodeKey: "nodekey:secret",
+            CapMap: { https: [], funnel: [] },
           },
-          CurrentTailnet: { Name: "Example Tailnet" },
+          CurrentTailnet: { Name: "Example Tailnet", MagicDNSEnabled: true },
           Peer: { secret: { HostName: "private-peer" } },
         }));
       }
@@ -27,6 +42,10 @@ describe("FederationTailscaleService", () => {
       return commandResult("{}");
     });
     const service = new FederationTailscaleService({
+      platform: "darwin",
+      detectAppVariant: async () => "standalone",
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
       discoverCommand: async () => ({
         command: "/usr/local/bin/tailscale",
         version: "1.98.10",
@@ -40,11 +59,24 @@ describe("FederationTailscaleService", () => {
       version: "1.98.10",
       backendState: "Running",
       dnsName: "studio.example.ts.net",
+      hostName: "studio",
       tailnetName: "Example Tailnet",
+      magicDnsSuffix: "example.ts.net",
       serveConfigured: true,
       funnelConfigured: false,
       gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
       unavailableReason: undefined,
+      deviceState: "running",
+      platform: "darwin",
+      appVariant: "standalone",
+      cliPath: "/usr/local/bin/tailscale",
+      tailnetIPv4: "100.64.0.1",
+      tailnetIPv6: "fd7a:115c:a1e0::1",
+      addressSource: "cli",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      funnelAllowed: true,
+      serve: { state: "on", proxyPort: 47_830, funnel: false },
     });
     expect(runCommand).toHaveBeenCalledWith(
       "/usr/local/bin/tailscale",
@@ -56,8 +88,117 @@ describe("FederationTailscaleService", () => {
     );
   });
 
+  it("classifies the macOS GUI-launch exit-0 regression instead of returning a generic error", async () => {
+    const guiFailure =
+      "The Tailscale GUI failed to start: The operation couldn\u2019t be completed. (Tailscale.CLIError error 3.)\n";
+    const service = new FederationTailscaleService({
+      platform: "darwin",
+      detectAppVariant: async () => "standalone",
+      collectInterfaceAddresses: () => [
+        { name: "utun4", address: "100.120.240.52", family: "IPv4", internal: false },
+        { name: "utun4", address: "fd7a:115c:a1e0::d801:f0af", family: "IPv6", internal: false },
+      ],
+      discoverCommand: async () => ({
+        command: "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+      }),
+      runCommand: async () => commandResult(guiFailure),
+      now: () => new Date("2026-12-08T14:00:00.000Z"),
+    });
+
+    const status = await service.readStatus();
+    expect(status.deviceState).toBe("cli-blocked");
+    expect(status.diagnostic).toEqual({
+      code: "cli-launched-gui",
+      command: "status",
+      checkedAt: "2026-12-08T14:00:00.000Z",
+    });
+    expect(status.tailnetIPv4).toBe("100.120.240.52");
+    expect(status.addressSource).toBe("interface");
+    expect(status.unavailableReason).not.toBe("Unable to read Tailscale status.");
+  });
+
+  it("classifies macOS App Store Group Container blocks and preserves interface fallback", async () => {
+    const service = new FederationTailscaleService({
+      platform: "darwin",
+      detectAppVariant: async () => "app-store",
+      collectInterfaceAddresses: () => [
+        { name: "utun4", address: "100.120.240.52", family: "IPv4", internal: false },
+        { name: "utun4", address: "fd7a:115c:a1e0::d801:f0af", family: "IPv6", internal: false },
+      ],
+      discoverCommand: async () => ({
+        command: "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        version: "1.104.7",
+      }),
+      runCommand: async () => {
+        const err = new Error("Command failed") as Error & { stderr?: string };
+        err.stderr =
+          "open /Users/alice/Library/Group Containers/group.W5364U7YZB.io.tailscale.shared/ipnport: Operation not permitted";
+        throw err;
+      },
+    });
+
+    const status = await service.readStatus();
+    expect(status.deviceState).toBe("cli-blocked");
+    expect(status.appVariant).toBe("app-store");
+    expect(status.diagnostic?.code).toBe("macos-app-data-blocked");
+    expect(status.tailnetIPv4).toBe("100.120.240.52");
+    expect(status.addressSource).toBe("interface");
+    expect(JSON.stringify(status)).not.toContain("/Users/alice");
+  });
+
+  it("keeps device status connected when serve status fails or returns null", async () => {
+    const serviceNull = new FederationTailscaleService({
+      platform: "linux",
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
+      discoverCommand: async () => ({ command: "/usr/bin/tailscale", version: "1.98.10" }),
+      runCommand: async (_command, args) =>
+        commandResult(
+          args[0] === "status"
+            ? JSON.stringify({
+                BackendState: "Running",
+                Self: { Online: true, DNSName: "box.tail.ts.net.", TailscaleIPs: ["100.64.1.9"] },
+                CurrentTailnet: { MagicDNSEnabled: true },
+              })
+            : "null\n",
+        ),
+    });
+
+    const nullStatus = await serviceNull.readStatus();
+    expect(nullStatus.deviceState).toBe("running");
+    expect(nullStatus.connected).toBe(true);
+    expect(nullStatus.serve).toEqual({ state: "off", funnel: false });
+    expect(nullStatus.diagnostic).toBeUndefined();
+
+    const serviceServeFail = new FederationTailscaleService({
+      platform: "linux",
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
+      discoverCommand: async () => ({ command: "/usr/bin/tailscale", version: "1.98.10" }),
+      runCommand: async (_command, args) => {
+        if (args[0] === "status") {
+          return commandResult(JSON.stringify({
+            BackendState: "Running",
+            Self: { Online: true, DNSName: "box.tail.ts.net.", TailscaleIPs: ["100.64.1.9"] },
+          }));
+        }
+        const err = new Error("failed") as Error & { stderr?: string };
+        err.stderr = "Access denied: serve config requires root or --operator";
+        throw err;
+      },
+    });
+
+    const partialStatus = await serviceServeFail.readStatus();
+    expect(partialStatus.connected).toBe(true);
+    expect(partialStatus.deviceState).toBe("running");
+    expect(partialStatus.operatorRequired).toBe(true);
+    expect(partialStatus.diagnostic?.code).toBe("linux-operator-required");
+  });
+
   it("does not mistake a private Serve handler for Funnel", async () => {
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand: async (_command, args) => commandResult(
         args[0] === "status"
@@ -83,12 +224,12 @@ describe("FederationTailscaleService", () => {
     await expect(service.readStatus()).resolves.toMatchObject({
       serveConfigured: true,
       funnelConfigured: false,
+      serve: { state: "on", proxyPort: 47_830, funnel: false },
     });
   });
 
-  it("configures only the dedicated PwrAgent Funnel path", async () => {
-    let configured = false;
-    const events: string[] = [];
+  it("detects a stale Serve port and repoints it while preserving Funnel state", async () => {
+    let proxyPort = 47_830;
     const runCommand = vi.fn(async (_command: string, args: string[]) => {
       if (args[0] === "status") {
         return commandResult(JSON.stringify({
@@ -97,36 +238,107 @@ describe("FederationTailscaleService", () => {
         }));
       }
       if (args[0] === "funnel" && args[1] === "--bg") {
-        events.push("publish");
-        configured = true;
+        proxyPort = 48_000;
         return commandResult("");
       }
-      if (args[0] === "serve") {
-        return commandResult(configured
-          ? JSON.stringify({
-              Web: {
-                "studio.example.ts.net:443": {
-                  Handlers: {
-                    "/pwragent-federation": {
-                      Proxy: "http://127.0.0.1:47830",
+      return commandResult(JSON.stringify({
+        Web: {
+          "studio.example.ts.net:443": {
+            Handlers: {
+              "/pwragent-federation": { Proxy: `http://127.0.0.1:${proxyPort}` },
+            },
+          },
+        },
+        AllowFunnel: { "studio.example.ts.net:443": true },
+      }));
+    });
+    const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 48_000,
+      discoverCommand: async () => ({ command: "tailscale" }),
+      runCommand,
+      verifyListener: async () => undefined,
+    });
+
+    const before = await service.readStatus();
+    expect(before.serve).toEqual({ state: "stale-port", proxyPort: 47_830, funnel: true });
+
+    const updated = await service.configure({ action: "repoint", listenPort: 48_000 });
+    expect(updated.status.serve).toEqual({ state: "on", proxyPort: 48_000, funnel: true });
+    expect(runCommand).toHaveBeenCalledWith("tailscale", [
+      "funnel",
+      "--bg",
+      "--yes",
+      "--set-path=/pwragent-federation",
+      "http://127.0.0.1:48000",
+    ]);
+  });
+
+  it("configures only the dedicated PwrAgent Funnel path and supports funnel-off and remove without reset", async () => {
+    let serveOn = false;
+    let funnelOn = false;
+    const events: string[] = [];
+    const clearPublicUrlIfMatching = vi.fn(async (url: string) => {
+      events.push(`clear:${url}`);
+    });
+    const runCommand = vi.fn(async (_command: string, args: string[]) => {
+      if (args[0] === "status") {
+        return commandResult(JSON.stringify({
+          BackendState: "Running",
+          Self: { Online: true, DNSName: "studio.example.ts.net." },
+        }));
+      }
+      if (args[0] === "funnel" && args[1] === "--bg") {
+        events.push("publish-funnel");
+        serveOn = true;
+        funnelOn = true;
+        return commandResult("");
+      }
+      if (args[0] === "funnel" && args.includes("off")) {
+        events.push("funnel-off");
+        funnelOn = false;
+        return commandResult("");
+      }
+      if (args[0] === "serve" && args[1] === "--bg") {
+        events.push("publish-serve");
+        serveOn = true;
+        return commandResult("");
+      }
+      if (args[0] === "serve" && args.includes("off")) {
+        events.push("serve-off");
+        serveOn = false;
+        funnelOn = false;
+        return commandResult("");
+      }
+      if (args[0] === "serve" && args[1] === "status") {
+        return commandResult(
+          serveOn
+            ? JSON.stringify({
+                Web: {
+                  "studio.example.ts.net:443": {
+                    Handlers: {
+                      "/pwragent-federation": { Proxy: "http://127.0.0.1:47830" },
                     },
                   },
                 },
-              },
-              AllowFunnel: {
-                "studio.example.ts.net:443": true,
-              },
-            })
-          : "{}");
+                ...(funnelOn
+                  ? { AllowFunnel: { "studio.example.ts.net:443": true } }
+                  : {}),
+              })
+            : "{}",
+        );
       }
       return commandResult("{}");
     });
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand,
       verifyListener: async () => {
         events.push("verify-listener");
       },
+      clearPublicUrlIfMatching,
     });
 
     await expect(service.configure({
@@ -134,17 +346,37 @@ describe("FederationTailscaleService", () => {
       listenPort: 47_830,
     })).resolves.toMatchObject({
       gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
-      status: { funnelConfigured: true },
+      status: { funnelConfigured: true, serve: { state: "on", funnel: true } },
     });
-    expect(runCommand).toHaveBeenCalledWith("tailscale", [
-      "funnel",
-      "--bg",
-      "--yes",
-      "--set-path=/pwragent-federation",
-      "http://127.0.0.1:47830",
-    ]);
+
+    await expect(service.configure({
+      action: "funnel-off",
+      listenPort: 47_830,
+    })).resolves.toMatchObject({
+      gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      status: { serveConfigured: true, funnelConfigured: false, serve: { state: "on", funnel: false } },
+    });
+
+    await expect(service.configure({
+      action: "remove",
+      listenPort: 47_830,
+    })).resolves.toMatchObject({
+      status: { serveConfigured: false, funnelConfigured: false, serve: { state: "off", funnel: false } },
+    });
+
     expect(runCommand.mock.calls.flatMap((call) => call[1])).not.toContain("reset");
-    expect(events).toEqual(["verify-listener", "publish"]);
+    expect(clearPublicUrlIfMatching).toHaveBeenCalledWith(
+      "wss://studio.example.ts.net/pwragent-federation",
+    );
+    expect(events).toEqual([
+      "verify-listener",
+      "publish-funnel",
+      "verify-listener",
+      "funnel-off",
+      "publish-serve",
+      "serve-off",
+      "clear:wss://studio.example.ts.net/pwragent-federation",
+    ]);
   });
 
   it("does not run setup while Tailscale is disconnected", async () => {
@@ -155,12 +387,13 @@ describe("FederationTailscaleService", () => {
       return commandResult("{}");
     });
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand,
     });
 
     await expect(service.configure({ mode: "serve", listenPort: 47_830 }))
-      .rejects.toThrow("not connected");
+      .rejects.toThrow("Tailscale is turned off");
     expect(runCommand).not.toHaveBeenCalledWith(
       "tailscale",
       expect.arrayContaining(["--bg"]),
@@ -174,6 +407,7 @@ describe("FederationTailscaleService", () => {
       Padding: "x".repeat(2 * 1024 * 1024),
     });
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand: async (_command, args) =>
         commandResult(args[0] === "status" ? largeStatus : "{}"),
@@ -188,6 +422,7 @@ describe("FederationTailscaleService", () => {
   it("never exposes raw command output through status errors", async () => {
     const privateTopology = "private-peer.internal 100.64.0.42 nodekey:secret";
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand: async () => {
         throw new Error(privateTopology);
@@ -195,8 +430,8 @@ describe("FederationTailscaleService", () => {
     });
 
     const status = await service.readStatus();
-    expect(status.unavailableReason).toContain("command failed");
-    expect(status.unavailableReason).not.toContain(privateTopology);
+    expect(status.diagnostic?.code).toBe("command-failed");
+    expect(JSON.stringify(status)).not.toContain(privateTopology);
     expect(status).not.toHaveProperty("stdout");
     expect(status).not.toHaveProperty("stderr");
   });
@@ -212,6 +447,7 @@ describe("FederationTailscaleService", () => {
       return commandResult("{}");
     });
     const service = new FederationTailscaleService({
+      collectInterfaceAddresses: () => [],
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand,
       verifyListener: async () => {
@@ -227,9 +463,12 @@ describe("FederationTailscaleService", () => {
     );
   });
 
-  it("never exposes raw command output through setup errors", async () => {
+  it("never exposes raw command output through setup errors and returns classified diagnostic codes", async () => {
     const privateTopology = "private-peer.internal 100.64.0.42 nodekey:secret";
     const service = new FederationTailscaleService({
+      platform: "linux",
+      collectInterfaceAddresses: () => [],
+      readExpectedListenPort: async () => 47_830,
       discoverCommand: async () => ({ command: "tailscale" }),
       runCommand: async (_command, args) => {
         if (args[0] === "status") {
@@ -239,20 +478,317 @@ describe("FederationTailscaleService", () => {
           }));
         }
         if (args[0] === "serve" && args[1] === "--bg") {
-          throw new Error(privateTopology);
+          const err = new Error(privateTopology) as Error & { stderr?: string };
+          err.stderr = `Access denied: requires --operator (${privateTopology})`;
+          throw err;
         }
         return commandResult("{}");
       },
       verifyListener: async () => undefined,
     });
 
-    const setup = service.configure({ mode: "serve", listenPort: 47_830 });
-    await expect(setup)
-      .rejects.toThrow(
-        "Tailscale Serve command failed. Run it in Terminal for details.",
-      );
-    await expect(setup)
-      .rejects.not.toThrow(privateTopology);
+    const result = await service.configure({ action: "serve-on", listenPort: 47_830 });
+    expect(result.diagnosticCode).toBe("linux-operator-required");
+    expect(result.status.operatorRequired).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(privateTopology);
+  });
+
+  it("accepts IPv4 loopback and wildcard listeners for Tailscale Serve and rejects IPv6-only and LAN binds", () => {
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:47830", 47_830)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://0.0.0.0:47830", 47_830)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://[::1]:47830", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://[::]:47830", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://localhost:47830", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://::1:47830", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://192.168.1.10:47830", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:47831", 47_830)).toBe(false);
+    expect(isListenerReachableByTailscaleServe(undefined, 47_830)).toBe(false);
+  });
+
+  it("does not fall back to stale OS tunnel interface IPs when status --json reports a disconnected state", async () => {
+    for (const backendState of ["Stopped", "NeedsLogin", "NeedsMachineAuth", "Starting"] as const) {
+      const service = new FederationTailscaleService({
+        platform: "darwin",
+        discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+        collectInterfaceAddresses: () => [
+          { name: "utun4", address: "100.120.240.52", family: "IPv4", internal: false },
+          { name: "utun4", address: "fd7a:115c:a1e0::d801:f0af", family: "IPv6", internal: false },
+        ],
+        runCommand: async () =>
+          commandResult(
+            JSON.stringify({
+              BackendState: backendState,
+              Self: {
+                Online: false,
+                TailscaleIPs: ["100.120.240.52", "fd7a:115c:a1e0::d801:f0af"],
+              },
+            }),
+          ),
+      });
+
+      const status = await service.readStatus();
+      expect(status.connected).toBe(false);
+      expect(status.tailnetIPv4).toBeUndefined();
+      expect(status.tailnetIPv6).toBeUndefined();
+      expect(status.addressSource).toBeUndefined();
+    }
+  });
+
+  it("exposes magicDnsSuffix separately from human display tailnetName", async () => {
+    const service = new FederationTailscaleService({
+      platform: "darwin",
+      discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+      runCommand: async (_command, args) => {
+        if (args[0] === "status") {
+          return commandResult(
+            JSON.stringify({
+              BackendState: "Running",
+              CurrentTailnet: {
+                Name: "alice@gmail.com",
+                MagicDNSSuffix: "tail9c1f.ts.net",
+                MagicDNSEnabled: true,
+              },
+              Self: {
+                Online: true,
+                DNSName: "studio.tail9c1f.ts.net.",
+                TailscaleIPs: ["100.120.240.52"],
+              },
+            }),
+          );
+        }
+        return commandResult("{}");
+      },
+    });
+
+    const status = await service.readStatus();
+    expect(status.tailnetName).toBe("alice@gmail.com");
+    expect(status.magicDnsSuffix).toBe("tail9c1f.ts.net");
+  });
+
+  it("gates linux-operator-required classification to Linux only", () => {
+    expect(
+      classifyTailscaleOutput({
+        output: "Access denied: prefs write access denied",
+        platform: "linux",
+        command: "serve",
+      }),
+    ).toBe("linux-operator-required");
+    expect(
+      classifyTailscaleOutput({
+        output: "Access denied: Windows service ACL rejected request",
+        platform: "win32",
+        command: "serve",
+      }),
+    ).toBe("command-failed");
+    expect(
+      classifyTailscaleOutput({
+        output: "Access denied: non-Linux failure",
+        platform: "darwin",
+        command: "funnel",
+      }),
+    ).toBe("command-failed");
+  });
+
+  it("attributes funnel-off and funnel-remove failures to command funnel", async () => {
+    for (const action of ["funnel-off", "remove"] as const) {
+      const service = new FederationTailscaleService({
+        platform: "linux",
+        discoverCommand: async () => ({ command: "/usr/bin/tailscale", version: "1.104.7" }),
+        runCommand: async (_command, args) => {
+          if (args[0] === "status") {
+            return commandResult(
+              JSON.stringify({
+                BackendState: "Running",
+                Self: { Online: true, DNSName: "studio.example.ts.net." },
+              }),
+            );
+          }
+          if (args[0] === "serve" && args[1] === "status") {
+            return commandResult(
+              JSON.stringify({
+                Web: {
+                  "studio.example.ts.net:443": {
+                    Handlers: {
+                      "/pwragent-federation": { Proxy: "http://127.0.0.1:47830" },
+                    },
+                  },
+                },
+                AllowFunnel: { "studio.example.ts.net:443": true },
+              }),
+            );
+          }
+          if (args[0] === "funnel" && args.includes("off")) {
+            const err = new Error("funnel off failed") as Error & { stderr?: string };
+            err.stderr = "Access denied: requires --operator";
+            throw err;
+          }
+          return commandResult("{}");
+        },
+        verifyListener: async () => undefined,
+      });
+
+      const result = await service.configure({ action, listenPort: 47_830 });
+      expect(result.diagnosticCode).toBe("linux-operator-required");
+      expect(result.status.diagnostic?.command).toBe("funnel");
+    }
+  });
+
+  it("forces TAILSCALE_BE_CLI=1 and strips ELECTRON_RENDERER_URL in child env", () => {
+    const childEnv = buildTailscaleChildEnv({
+      PATH: "/usr/bin:/bin",
+      ELECTRON_RENDERER_URL: "http://localhost:5173",
+      TAILSCALE_BE_CLI: "0",
+    });
+    expect(childEnv.TAILSCALE_BE_CLI).toBe("1");
+    expect(childEnv.ELECTRON_RENDERER_URL).toBeUndefined();
+  });
+
+  it("ignores unrelated Serve handlers and detects proxy port formats", () => {
+    expect(
+      parseTailscaleServeState(
+        {
+          Web: {
+            "studio.ts.net:443": {
+              Handlers: {
+                "/": { Proxy: "http://127.0.0.1:3000" },
+              },
+            },
+          },
+          AllowFunnel: { "studio.ts.net:443": true },
+        },
+        47_830,
+      ),
+    ).toEqual({ state: "off", funnel: false });
+
+    expect(
+      classifyTailscaleOutput({
+        output: "open /Library/Tailscale/sameuserproof-49349: permission denied",
+        platform: "darwin",
+        command: "status",
+      }),
+    ).toBe("macos-admin-required");
+  });
+
+  it("kills diagnostic classifier and multi-hostPort Serve parser boundary mutants", () => {
+    // Timeout takes priority over output text.
+    expect(
+      classifyTailscaleOutput({
+        output: "Operation not permitted",
+        platform: "darwin",
+        command: "status",
+        timedOut: true,
+      }),
+    ).toBe("timeout");
+
+    // Non-macOS platforms never return macOS TCC / admin codes.
+    expect(
+      classifyTailscaleOutput({
+        output: "Group Containers tailscale Operation not permitted",
+        platform: "linux",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // macOS generic permission denied without sameuserproof is not macos-admin-required.
+    expect(
+      classifyTailscaleOutput({
+        output: "permission denied",
+        platform: "darwin",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // Linux status command with access denied is not linux-operator-required.
+    expect(
+      classifyTailscaleOutput({
+        output: "access denied",
+        platform: "linux",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // Unparseable exit-0 output without GUI error maps to unparseable-output.
+    expect(
+      classifyTailscaleOutput({
+        output: "unexpected plain text",
+        platform: "linux",
+        command: "status",
+        exitCodeZeroUnparseable: true,
+      }),
+    ).toBe("unparseable-output");
+
+    // Funnel policy denial classification.
+    expect(
+      classifyTailscaleOutput({
+        output: "Funnel not available; add nodeAttrs funnel",
+        platform: "linux",
+        command: "funnel",
+      }),
+    ).toBe("funnel-not-allowed");
+
+    // Multi-hostPort Serve status prefers :443 and detects Funnel if any matching hostPort allows it.
+    expect(
+      parseTailscaleServeState(
+        {
+          Web: {
+            "studio.ts.net:8443": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:9999" } },
+            },
+            "studio.ts.net:443": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+            },
+          },
+          AllowFunnel: {
+            "studio.ts.net:8443": false,
+            "studio.ts.net:443": true,
+          },
+        },
+        47_830,
+      ),
+    ).toEqual({ state: "on", proxyPort: 47_830, funnel: true });
+
+    // Boundary ports 1 and 65535 are accepted; 0 and 65536 are rejected.
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:1", 1)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65535", 65_535)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:0", 0)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65536", 65_536)).toBe(false);
+  });
+
+  it("does not expose stale OS interface IPs when daemon is unreachable or CLI fails", async () => {
+    for (const errText of ["failed to connect to local Tailscale daemon", "generic error"] as const) {
+      const service = new FederationTailscaleService({
+        platform: "darwin",
+        discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+        collectInterfaceAddresses: () => [
+          { name: "utun4", address: "100.120.240.52", family: "IPv4", internal: false },
+          { name: "utun4", address: "fd7a:115c:a1e0::1", family: "IPv6", internal: false },
+        ],
+        runCommand: async () => {
+          const err = new Error(errText) as Error & { stderr?: string };
+          err.stderr = errText;
+          throw err;
+        },
+      });
+      const status = await service.readStatus();
+      expect(status.deviceState).not.toBe("cli-blocked");
+      expect(status.tailnetIPv4).toBeUndefined();
+      expect(status.tailnetIPv6).toBeUndefined();
+      expect(status.addressSource).toBeUndefined();
+    }
+  });
+
+  it("enforces an exhaustive fixed allowlist for external Tailscale help and system-settings links", () => {
+    for (const target of FEDERATION_TAILSCALE_LINK_TARGETS) {
+      expect(isFederationTailscaleLinkTarget(target)).toBe(true);
+      const url = FEDERATION_TAILSCALE_LINK_URLS[target];
+      expect(url).toMatch(/^(?:https:\/\/|x-apple\.systempreferences:)/);
+    }
+    expect(Object.keys(FEDERATION_TAILSCALE_LINK_URLS).sort()).toEqual(
+      [...FEDERATION_TAILSCALE_LINK_TARGETS].sort(),
+    );
+    for (const bad of ["__proto__", "constructor", "toString", "javascript:alert(1)", ""]) {
+      expect(isFederationTailscaleLinkTarget(bad)).toBe(false);
+    }
   });
 });
 

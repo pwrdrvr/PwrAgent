@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { readFederatedAntigravitySkills } from "../federation/federation-file-pull";
+import { readFederatedAcpSkills } from "../federation/federation-file-pull";
 import { createAcpAvailableCommandsStoreMock, createKimiAcpRegistry, createOverlayStoreMock } from "./helpers/backend-registry-fixture";
 
 const backend = "acp:antigravity";
@@ -71,7 +71,7 @@ it("keeps restricted Antigravity discovery inside the authorized workspace", asy
     const { registry } = createKimiAcpRegistry({ acpBackendId: backend });
     const { data } = await registry.listSkills({
       backend, cwd: outside, catalog: "skills",
-      antigravityWorkspace: {
+      authorizedSkillWorkspace: {
         cwds: [repo],
         resolvePath: async (file) => {
           const resolved = await realpath(file).catch(() => undefined);
@@ -101,13 +101,13 @@ it("discovers peer skills from the owner's thread or registered launchpad under 
     };
     const catalog = "skills" as const;
     const request = { threadId: session.sessionId, cwd: outside, cwds: [outside], catalog };
-    await expect(readFederatedAntigravitySkills(request, options)).resolves.toEqual({ data: [] });
+    await expect(readFederatedAcpSkills(request, options)).resolves.toEqual({ data: [] });
     permissions.filePull = true;
-    await expect(readFederatedAntigravitySkills({ cwd: outside, catalog }, options)).resolves.toEqual({ data: [] });
-    await expect(readFederatedAntigravitySkills({ ...request, threadId: "unknown" }, options)).resolves.toEqual({ data: [] });
+    await expect(readFederatedAcpSkills({ cwd: outside, catalog }, options)).resolves.toEqual({ data: [] });
+    await expect(readFederatedAcpSkills({ ...request, threadId: "unknown" }, options)).resolves.toEqual({ data: [] });
     expect(listSkills).not.toHaveBeenCalled();
     for (const peerRequest of [request, { cwd: repo, cwds: [outside], catalog }]) {
-      const { data } = await readFederatedAntigravitySkills(peerRequest, options);
+      const { data } = await readFederatedAcpSkills(peerRequest, options);
       expect(data.map(({ cwd, skills }) => [cwd, skills.map(({ path }) => path)])).toEqual([[repo, [inside]]]);
     }
   });

@@ -1,14 +1,22 @@
 import {
   buildHotCpuProfileHandoffMessage,
-  formatHotCpuProfileTriggerSummary,
+  formatHotCpuProfileTriggerLines,
   type HotCpuFinalCaptureFailedEvent,
   type HotCpuPostCapEvent,
   type HotCpuProfileCapturedEvent,
   type RearmHotCpuProfileRequest,
 } from "../../../../shared/hot-cpu-profile";
-import type { AppNoticeToastNotice } from "./AppNoticeToast";
+import type { UncoalescedDurableNotice } from "./app-notice-state";
 
-const CPU_PROFILE_DISMISS_GROUP = { key: "hot-cpu-profile", label: "CPU profile notices" };
+export const CPU_PROFILE_DISMISS_GROUP = { key: "hot-cpu-profile", label: "CPU profile notices" };
+
+/**
+ * Every CPU profile notice is one shape: a title, one line of text, and six
+ * fact rows. A batch fills the stack with them, and paging between a
+ * capture, a failed capture and a post-cap warning, or rearming one, must
+ * not move the stack's top edge. Six is the capture notice's row count.
+ */
+export const CPU_PROFILE_NOTICE_SHAPE = { factRows: 6 };
 
 /**
  * The capture toast and the post-cap toast can both offer one batch's Rearm.
@@ -32,34 +40,38 @@ function formatObservationTime(timestamp: string): string {
 export function buildHotCpuCaptureNotice(
   event: HotCpuProfileCapturedEvent | HotCpuFinalCaptureFailedEvent,
   rearm?: (request: RearmHotCpuProfileRequest) => Promise<boolean>,
-  updateNotice?: (notice: AppNoticeToastNotice) => void,
+  updateNotice?: (notice: UncoalescedDurableNotice) => void,
   rearmGroup?: HotCpuRearmGroup,
-): AppNoticeToastNotice {
+): UncoalescedDurableNotice {
   const capture = "profilePath" in event ? event : undefined;
   const heapSnapshotCount = capture?.heapSnapshotArtifacts?.length ?? 0;
   const process = event.target === "main" ? "Main" : "Renderer";
   const captureLimit = event.captureLimit;
-  const captureMessage = capture ? [
-    `Matched ${formatHotCpuProfileTriggerSummary(capture)}. Saved ${event.profileFilename}.`,
-    heapSnapshotCount > 0 ? ` ${heapSnapshotCount} heap snapshots captured.` : "",
-  ].join("") : "The final capture did not complete.";
-  const notice: AppNoticeToastNotice = {
+  const trigger = capture ? formatHotCpuProfileTriggerLines(capture) : undefined;
+  const captureMessage = trigger?.headline ?? "The final capture did not complete.";
+  const profile = heapSnapshotCount === 0 ? event.profileFilename
+    : `${event.profileFilename} + ${heapSnapshotCount} heap snapshot${heapSnapshotCount === 1 ? "" : "s"}`;
+  const notice: UncoalescedDurableNotice = {
     autoDismiss: false,
     copyText: capture ? buildHotCpuProfileHandoffMessage(capture) : undefined,
     facts: [
+      ...trigger ? [{ label: "Rule", value: trigger.rule }, { label: "CPU", value: trigger.cpu }] : [],
+      { label: "Profile", value: profile },
+      { label: capture ? "Captured" : "Attempted", value: formatObservationTime(event.capturedAt) },
+      { label: "Session", value: event.sessionDirectoryName },
       {
         label: "Source",
         value: `Local app${capture?.sourceHostname ? ` on ${capture.sourceHostname}` : ""}`,
       },
-      { label: capture ? "Captured" : "Attempted", value: formatObservationTime(event.capturedAt) },
-      { label: "Session", value: event.sessionDirectoryName },
     ],
     dismissGroup: CPU_PROFILE_DISMISS_GROUP,
+    fixedShape: CPU_PROFILE_NOTICE_SHAPE,
     id: `hot-cpu-profile:${event.sessionDirectoryName}:${event.profileFilename}`,
     title: capture ? `${process} CPU profile captured` : `${process} CPU profile capture failed`,
     tone: capture ? undefined : "warning",
     message: captureLimit === undefined ? captureMessage
-      : `${captureMessage} The capture limit (${captureLimit}) has been reached. CPU sampling continues.`,
+      : capture ? `Capture limit (${captureLimit}) reached. CPU sampling continues.`
+      : `The final capture (${captureLimit} of ${captureLimit}) did not complete.`,
   };
   if (captureLimit === undefined || !rearm || !updateNotice) return notice;
   return withRearmAction(notice, {
@@ -73,14 +85,14 @@ export function buildHotCpuCaptureNotice(
 }
 
 /** Every CPU profile notice offers Rearm, and reports its progress, the same way. */
-function withRearmAction(notice: AppNoticeToastNotice, options: {
+function withRearmAction(notice: UncoalescedDurableNotice, options: {
   captureLimit: number;
   rearm: (request: RearmHotCpuProfileRequest) => Promise<boolean>;
   rearmedMessage: string;
   rearmGroup?: HotCpuRearmGroup;
   request: RearmHotCpuProfileRequest;
-  updateNotice: (notice: AppNoticeToastNotice) => void;
-}): AppNoticeToastNotice {
+  updateNotice: (notice: UncoalescedDurableNotice) => void;
+}): UncoalescedDurableNotice {
   const { captureLimit, rearm, rearmedMessage, rearmGroup, request, updateNotice } = options;
   const rearmableNotice = { ...notice, revealOnArrival: true };
   const showRearmed = () => updateNotice({
@@ -118,21 +130,30 @@ function withRearmAction(notice: AppNoticeToastNotice, options: {
 export function buildHotCpuPostCapNotice(
   event: HotCpuPostCapEvent,
   rearm?: (request: RearmHotCpuProfileRequest) => Promise<boolean>,
-  updateNotice?: (notice: AppNoticeToastNotice) => void,
+  updateNotice?: (notice: UncoalescedDurableNotice) => void,
   rearmGroup?: HotCpuRearmGroup,
-): AppNoticeToastNotice {
-  const process = event.target === "main" ? "Main process" : "Renderer";
+): UncoalescedDurableNotice {
+  const process = event.target === "main" ? "Main" : "Renderer";
   const rearmedMessage = "CPU sampling continues.";
-  const message = `${rearmedMessage} This batch reached its capture limit.`;
-  const notice: AppNoticeToastNotice = {
+  const notice: UncoalescedDurableNotice = {
     autoDismiss: false,
     dismissGroup: CPU_PROFILE_DISMISS_GROUP,
-    facts: [{ label: "Detected", value: formatObservationTime(event.capturedAt) }],
+    facts: [
+      { label: "Detected", value: formatObservationTime(event.capturedAt) },
+      // The count alone: Rearm keeps these facts, and a rearmed batch is no
+      // longer at its limit. The title says when this was detected.
+      { label: "Captures", value: String(event.captureCount) },
+      ...event.rearm ? [
+        { label: "Last", value: event.rearm.profileFilename },
+        { label: "Session", value: event.rearm.sessionDirectoryName },
+      ] : [],
+    ],
+    fixedShape: CPU_PROFILE_NOTICE_SHAPE,
     id: `hot-cpu-post-cap:${event.target}:${event.sessionId}:${event.captureCount}`,
     revealOnArrival: true,
     tone: "warning",
-    title: `${process} high CPU detected after capture limit`,
-    message,
+    title: `${process} CPU high after capture limit`,
+    message: rearmedMessage,
   };
   if (!event.rearm || !rearm || !updateNotice) return notice;
   const { captureLimit, ...request } = event.rearm;

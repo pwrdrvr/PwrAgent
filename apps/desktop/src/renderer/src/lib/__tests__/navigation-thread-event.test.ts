@@ -2,6 +2,19 @@ import { expect, it } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { applyCheckoutHibernationUpdate, applyNavigationThreadEvent } from "../navigation-thread-event";
 
+it("clears Cyber only for an explicit reset in a model settings event", () => {
+  const thread: NavigationThreadSummary = {
+    id: "thread", source: "codex", title: "Saved settings", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: true }, cyberAccessProgram: "daybreakRed",
+  };
+  const update = (params: { cyberAccessProgram?: null }) => applyNavigationThreadEvent(thread, {
+    backend: "codex",
+    notification: { method: "thread/modelSettings/updated", params: { threadId: thread.id, fastMode: false, ...params } },
+  });
+  expect(update({}).cyberAccessProgram).toBe("daybreakRed");
+  expect(update({ cyberAccessProgram: null }).cyberAccessProgram).toBeUndefined();
+});
+
 it("applies status updates only to the destination repository when PR numbers overlap", () => {
   const fork: PrSummary = {
     provider: "github.com",
@@ -88,4 +101,26 @@ it("patches a hibernated checkout, its row mark, and Keep it awake from one even
   expect(applyNavigationThreadEvent(thread, {
     backend: "codex", notification: { method: "thread/checkoutHibernation/updated", params: { threadId: "other", workspace } },
   } as never)).toBe(thread);
+});
+
+it.each([
+  ["/wt", "/wt"],
+  ["C:/worktrees/wt", "C:\\worktrees\\wt"],
+  ["//share/worktrees/wt", "\\\\share\\worktrees\\wt"],
+])("replaces a stale warning when the owner retries %s at %s", (missingPath, restoredPath) => {
+  const missing = { worktreePath: missingPath, repositoryPath: "/repo", repositoryAvailable: true };
+  const thread: NavigationThreadSummary = {
+    id: "thread", source: "codex", title: "Build", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: true }, workspaceMissing: missing,
+  };
+  const workspace = { worktreePath: restoredPath, repositoryPath: "/repo", hibernatedAt: 1, restoring: true };
+  const other = applyCheckoutHibernationUpdate(thread, { threadId: thread.id,
+    workspace: { ...workspace, worktreePath: "/unrelated" } });
+  expect(other.workspaceMissing).toEqual(missing);
+  const restoring = applyCheckoutHibernationUpdate(thread, { threadId: thread.id, workspace });
+  expect(restoring.workspaceMissing).toBeUndefined();
+  expect(restoring.workspaceHibernated).toEqual(workspace);
+  const restored = applyCheckoutHibernationUpdate(restoring, { threadId: thread.id, workspace: null });
+  expect(restored.workspaceMissing).toBeUndefined();
+  expect(restored.workspaceHibernated).toBeUndefined();
 });

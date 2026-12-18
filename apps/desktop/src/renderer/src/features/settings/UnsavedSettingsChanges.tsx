@@ -51,6 +51,9 @@ export function useUnsavedSettingsChanges(
  */
 export function useUnsavedSettingsGuard(): {
   confirmLeave: ConfirmSettingsLeave;
+  /** Forgets a pending leave: a newer route stays on this page, so the
+   *  question no longer has anywhere to go. */
+  cancelLeave: () => void;
   provide: (children: ReactNode) => ReactNode;
   dialog: ReactNode;
 } {
@@ -92,6 +95,10 @@ export function useUnsavedSettingsGuard(): {
       // not where focus returns to.
       returnFocus: current ? current.returnFocus : document.activeElement,
     });
+  }, [setPendingLeave]);
+
+  const cancelLeave = useCallback(() => {
+    if (pendingRef.current) setPendingLeave(undefined);
   }, [setPendingLeave]);
 
   const keepEditing = () => {
@@ -136,6 +143,7 @@ export function useUnsavedSettingsGuard(): {
 
   return {
     confirmLeave,
+    cancelLeave,
     provide: (children) => (
       <UnsavedSettingsContext.Provider value={register}>
         {children}

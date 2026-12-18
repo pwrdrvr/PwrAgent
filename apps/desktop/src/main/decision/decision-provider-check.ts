@@ -65,7 +65,11 @@ export async function listDecisionModels(
     case "listed":
       return { ok: true, models: read.models };
     case "unreachable":
-      return { ok: false, detail: provider === "local" ? `Nothing answered at ${endpoint}.` : "TypeSafe did not answer." };
+      return {
+        ok: false,
+        detail: provider === "local" ? `Nothing answered at ${endpoint}.` : "TypeSafe did not answer.",
+        unreachable: true,
+      };
     case "refused":
       return { ok: false, detail: provider === "local" ? "The server refused the API key." : "TypeSafe rejected the API key." };
     case "status":

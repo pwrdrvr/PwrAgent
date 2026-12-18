@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SettingsPanelHead,
   SettingsSection,
@@ -147,11 +147,16 @@ describe("SettingsLayout", () => {
     // The header is `position: sticky`. Chromium aligns a sticky box where it
     // is painted, which for a section above the viewport is the card's bottom
     // edge, so aiming at the header left only the pinned header in view.
-    const scrolled: Element[] = [];
+    const scrollTargets = new Set<Element>();
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
       configurable: true,
       value(this: HTMLElement) {
-        scrolled.push(this);
+        scrollTargets.add(this);
       },
     });
     try {
@@ -174,8 +179,13 @@ describe("SettingsLayout", () => {
       await waitFor(() => {
         expect(beta).toHaveFocus();
       });
-      expect(scrolled).toEqual([beta.closest("section")]);
+      // Check the immediate and next-frame scrolls regardless of when focus settles.
+      for (const frame of frames.splice(0)) {
+        frame(0);
+      }
+      expect(scrollTargets).toEqual(new Set([beta.closest("section")]));
     } finally {
+      requestFrame.mockRestore();
       delete (HTMLElement.prototype as { scrollIntoView?: unknown })
         .scrollIntoView;
     }

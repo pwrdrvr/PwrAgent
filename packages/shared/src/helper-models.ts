@@ -1,4 +1,5 @@
 import type { BackendModelOption } from "./contracts/backend";
+import { findOfferedModelOption } from "./model-context-variant";
 
 /**
  * Model turns PwrAgent starts on the operator's behalf. Each one resolves its
@@ -8,7 +9,22 @@ import type { BackendModelOption } from "./contracts/backend";
  *
  * Ids are persisted in the profile `config.toml`; never rename one.
  */
+export const CAPTURE_HELPER_IDS = {
+  codex: "token_miser_capture_codex",
+  claude: "token_miser_capture_claude",
+  "acp:antigravity": "token_miser_capture_antigravity",
+  "acp:opencode": "token_miser_capture_opencode",
+} as const;
+
+const CAPTURE_ORIGIN_LABELS: Record<keyof typeof CAPTURE_HELPER_IDS, string> = {
+  codex: "Codex",
+  claude: "Claude",
+  "acp:antigravity": "Antigravity",
+  "acp:opencode": "OpenCode",
+};
+
 export const HELPER_MODEL_IDS = [
+  ...Object.values(CAPTURE_HELPER_IDS),
   "thread_titles",
   "task_monitors",
   "token_miser_evaluation",
@@ -19,6 +35,7 @@ export const HELPER_MODEL_IDS = [
   "usage_analysis",
   "federation_instance_names",
   "queued_message_titles",
+  "commit_messages",
 ] as const;
 
 export type HelperModelId = (typeof HELPER_MODEL_IDS)[number];
@@ -33,6 +50,15 @@ export type HelperModelDefinition = {
 };
 
 export const HELPER_MODEL_DEFINITIONS: readonly HelperModelDefinition[] = [
+  ...(Object.entries(CAPTURE_HELPER_IDS) as [
+    keyof typeof CAPTURE_HELPER_IDS,
+    (typeof CAPTURE_HELPER_IDS)[keyof typeof CAPTURE_HELPER_IDS],
+  ][]).map(([origin, id]) => ({
+    id,
+    label: `Token Miser v2 · ${CAPTURE_ORIGIN_LABELS[origin]} threads`,
+    defaultReasoningEffort: "low",
+    backends: origin === "claude" ? ["claude", "codex", "acp:grok"] : ["codex", "claude", "acp:grok"],
+  })),
   {
     id: "thread_titles",
     label: "Thread titles",
@@ -90,6 +116,12 @@ export const HELPER_MODEL_DEFINITIONS: readonly HelperModelDefinition[] = [
   {
     id: "queued_message_titles",
     label: "Queued message titles",
+    defaultReasoningEffort: "low",
+    backends: ["codex"],
+  },
+  {
+    id: "commit_messages",
+    label: "Commit messages",
     defaultReasoningEffort: "low",
     backends: ["codex"],
   },
@@ -243,7 +275,7 @@ export function resolveHelperModel(params: {
   }
 
   const offered = (model: string) =>
-    params.models.find((entry) => entry.id === model);
+    findOfferedModelOption(params.models, model);
   const unavailable = {
     ...(choiceModel && !offered(choiceModel)
       ? { unavailableHelperModel: choiceModel }
@@ -256,7 +288,8 @@ export function resolveHelperModel(params: {
     const entry = offered(candidate.model);
     if (entry) {
       return {
-        model: entry.id,
+        // A bare Claude id keeps running the Default context window.
+        model: candidate.model,
         reasoningEffort: resolveHelperReasoningEffort(entry, efforts),
         source: candidate.source,
         verified: true,
@@ -303,7 +336,7 @@ export type DesktopTaskMonitorModelChoice = {
 /** Whole name segments only: "gemini-3-pro" must not pass as "mini". */
 export function isLightweightHelperModel(modelId: string): boolean {
   return /(?:^|[^a-z])(?:mini|lite|flash|haiku|small|nano|luna)(?:$|[^a-z])/iu
-    .test(modelId);
+    .test(modelId) || /^gemini-\d+(?:\.\d+)*-hydrogen$/iu.test(modelId);
 }
 
 /**

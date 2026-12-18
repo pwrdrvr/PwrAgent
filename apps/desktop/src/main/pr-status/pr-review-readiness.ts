@@ -178,7 +178,7 @@ export type OpenPrOffer = {
   headSha?: string;
 };
 
-export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "closed" | "never_merge" | "not_offered";
+export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "closed" | "never_merge" | "no_permission" | "not_offered";
 
 export type PrOfferPlan = {
   retire?: { cardId: string; reason: PrOfferRetireReason };
@@ -268,6 +268,7 @@ export const PR_OFFER_RETIRE_RESULTS: Record<PrOfferRetireReason, string> = {
   stale: "Withdrawn: the head changed since this was offered",
   closed: "The pull request closed",
   never_merge: "Withdrawn: this project never merges its pull requests",
+  no_permission: "Withdrawn: you do not have permission to merge this pull request",
   not_offered: "Withdrawn: Forge Automation no longer offers this pull request here",
 };
 
@@ -291,9 +292,12 @@ export function describePrReviewReadiness(params: {
   neverMergeProject?: string;
   /** With `neverMergeProject`, the branches it still merges into; this PR targets another. */
   mergeBranches?: readonly string[];
+  /** The authenticated forge account lacks write/merge permission on the target repository. */
+  noMergePermission?: boolean;
 }): string {
   const name = `#${params.prNumber}`;
   if (params.neverMergeProject !== undefined) return describeNeverMergeReadiness(name, params);
+  if (params.noMergePermission) return describeNoMergePermissionReadiness(name, params);
   const at = params.headSha ? ` at ${params.headSha.slice(0, 7)}` : "";
   if (params.readiness === "closed") return `${name} is closed.`;
   if (params.readiness === "stack_parent_open") return `${name} is waiting for its lower stack layers to merge and its base to be trunk.`;
@@ -338,4 +342,30 @@ function describeNeverMergeReadiness(
   }
   if (!params.reviewed) return `${name} has no review covering its head${at}. PwrAgent offers a review once CI is green. ${never}`;
   return `${name} is reviewed${at} and its findings are settled. ${never}`;
+}
+
+/**
+ * Readiness guidance when the authenticated forge account has no merge
+ * permission on the target repository: reviews still apply, merges do not.
+ */
+function describeNoMergePermissionReadiness(
+  name: string,
+  params: {
+    readiness: PrReviewReadiness;
+    headSha?: string;
+    reviewed: boolean;
+    openFindings?: number;
+  },
+): string {
+  const at = params.headSha ? ` at ${params.headSha.slice(0, 7)}` : "";
+  const noPerm = `You do not have permission to merge ${name}, so do not merge ${name}, offer a merge, or raise a merge card.`;
+  if (params.readiness === "closed") return `${name} is closed.`;
+  if (params.readiness === "stack_parent_open") {
+    return `${name} is waiting for its lower stack layers to merge and its base to be trunk. ${noPerm}`;
+  }
+  if ((params.openFindings ?? 0) > 0) {
+    return `${name}'s latest review has ${params.openFindings} unsettled finding(s). Commit and push each fix, then settle the finding with update_review_item. ${noPerm}`;
+  }
+  if (!params.reviewed) return `${name} has no review covering its head${at}. PwrAgent offers a review once CI is green. ${noPerm}`;
+  return `${name} is reviewed${at} and its findings are settled. ${noPerm}`;
 }

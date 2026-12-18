@@ -34,6 +34,7 @@ export type ForgeAutomationDialogProps = {
   /** Read once as the dialog opens on a paused project, for its status line. */
   listHeldWakeups?: () => Promise<ProjectHeldWakeup[]>;
   onCancel: () => void;
+  onOpenWorkflows?: () => void;
   /** Rejects with a message to show in the dialog. */
   onSubmit: (automation: ProjectForgeAutomation) => Promise<void>;
   /** Clock for the status line. Defaults to `Date.now`. */
@@ -67,6 +68,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
   const mergeBranches = draft.mergeBranches ?? [];
   /** The hands-off add row holds a rule not yet added to the list. */
   const [handsOffPending, setHandsOffPending] = useState(false);
+  const unsaved = handsOffPending || !!branchInput || JSON.stringify(stored) !== JSON.stringify(draft);
   const heldCount = useHeldWakeupCount(stored.paused ? props.listHeldWakeups : undefined);
   const dialogRef = useModalDialog<HTMLElement>({
     // A save in flight cannot be called back, so the dialog waits for it.
@@ -187,6 +189,18 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
         <p id={descriptionId} className="forge-automation-dialog__lede">
           What this project's pull requests may do to its threads. Your own messages and messaging apps are never blocked.
         </p>
+        {props.onOpenWorkflows && (
+          <div className="forge-automation-dialog__group">
+            <button className="button button--secondary" type="button"
+              disabled={busy || unsaved}
+              onClick={props.onOpenWorkflows}>Open workflows</button>
+            <p className="forge-automation-dialog__hint">
+              {unsaved
+                ? "Save or undo changes before opening workflows."
+                : "Check which templates include this project or set up a workflow."}
+            </p>
+          </div>
+        )}
         <div className="forge-automation-dialog__group">
           <p aria-hidden="true" className="forge-automation-dialog__label">Forge activity</p>
           <SegmentedControl<ForgeActivity>
@@ -244,12 +258,12 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
           </div>
         ) : (
           <fieldset className="forge-automation-dialog__group forge-automation-dialog__fieldset">
-            <legend className="forge-automation-dialog__label">Start turns automatically for</legend>
+            <legend className="forge-automation-dialog__label">Handle automatically</legend>
             {option({
               id: `${optionId}-conflicts`,
               type: "checkbox",
               title: "Merge conflicts",
-              description: "Auto-fix rebases a PR that can no longer merge.",
+              description: "Auto-fix runs the matching enabled workflow first. A successful rebase stays quiet. The thread takes over if resolution fails or no workflow applies.",
               checked: draft.autoFixMergeConflicts,
               onChange: () => update({ autoFixMergeConflicts: !draft.autoFixMergeConflicts }),
             })}
@@ -257,7 +271,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
               id: `${optionId}-ci`,
               type: "checkbox",
               title: "Failing CI",
-              description: "Auto-fix repairs a failed check on the PR's head commit.",
+              description: "Auto-fix sends the failure to the matching enabled workflow. Without a match, the thread handles the repair.",
               checked: draft.autoFixCiFailures,
               onChange: () => update({ autoFixCiFailures: !draft.autoFixCiFailures }),
             })}
@@ -270,7 +284,7 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
               onChange: () => update({ prWatches: !draft.prWatches }),
             })}
             <p className="forge-automation-dialog__hint">
-              These only turn things off for this project. A thread whose own Auto-fix is off stays off.
+              For CI failures and merge conflicts, Auto-fix PR must also be on in Git Settings and on the thread.
             </p>
           </fieldset>
         )}

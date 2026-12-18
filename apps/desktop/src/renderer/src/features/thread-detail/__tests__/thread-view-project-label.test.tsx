@@ -66,6 +66,28 @@ it("shows a read-only starting transcript and setup output for a to-do start", (
   expect(screen.queryByRole("button", { name: /cancel/i })).toBeNull();
 });
 
+it("shows a worktree start's steps while Git runs, before any setup output", () => {
+  vi.spyOn(Date, "now").mockReturnValue(21_820 + 4_000);
+  const start = { startId: "start-1", backend: "claude" as const, submittedAt: 21_000, title: "Fix the import",
+    prompt: "Fix it.", workMode: "worktree" as const, cwd: "/repo/PwrAgnt" };
+  const [creation] = pendingThreadStartRows([{ start, stages: [{ id: "worktree", startedAt: 21_820 }] }], undefined);
+  const { rerender } = render(<ThreadView {...baseProps} pendingThreadStart={creation} />);
+  const steps = () => within(screen.getByRole("list", { name: "Startup steps" })).getAllByRole("listitem")
+    .map((item) => item.textContent);
+  expect(steps()).toEqual(["Creating worktree4s"]);
+  expect(screen.queryByRole("region", { name: "Preparing transcript" })).toBeNull();
+
+  // The report's timings: Git until 29.208, setup 29.375 for 6.563s, then the provider.
+  const [settled] = pendingThreadStartRows([{ start, stages: [
+    { id: "worktree", startedAt: 21_820, endedAt: 29_208 },
+    { id: "setup", startedAt: 29_375, endedAt: 35_938 },
+    { id: "provider", startedAt: 35_939 },
+  ] }], undefined);
+  vi.spyOn(Date, "now").mockReturnValue(37_000);
+  rerender(<ThreadView {...baseProps} pendingThreadStart={settled} />);
+  expect(steps()).toEqual(["Created worktree7.3s", "Ran environment setup6.5s", "Starting Claude thread1s"]);
+});
+
 it("shows the to-do setup failure after its first turn has started", () => {
   const dismiss = vi.fn();
   render(<ThreadView {...baseProps}
@@ -167,6 +189,31 @@ describe("ThreadView project breadcrumb", () => {
     const header = within(screen.getByRole("banner"));
     expect(header.getByText("Catalog")).toBeInTheDocument();
     expect(header.queryByText("Inventory")).not.toBeInTheDocument();
+  });
+
+  it("places the owner's worktree image even when an earlier local directory has the same filename", () => {
+    const selectedThread = thread("first", "Catalog");
+    selectedThread.linkedDirectories.push({
+      id: "project-Inventory", kind: "local", label: "Inventory", path: "/repo/Inventory", worktreePath: "/work",
+    });
+    const text = "![Preview](./shot.png)\n\n[Other](/repo/Catalog/shot.png)";
+    const { container } = render(
+      <ThreadView
+        {...baseProps}
+        selectedThread={selectedThread}
+        messageCount={1}
+        transcriptEntries={[{
+          type: "message", id: "preview", role: "assistant", text,
+          parts: [
+            { type: "text", text },
+            { type: "image", url: "pwragent-image://file/work", sourceUrl: "file:///work/shot.png" },
+            { type: "image", url: "pwragent-image://file/other", sourceUrl: "file:///repo/Catalog/shot.png" },
+          ],
+        }]}
+      />,
+    );
+    expect(container.querySelector(".thread-markdown__inline-image img")).toHaveAttribute("src", "pwragent-image://file/work");
+    expect(container.querySelector(".transcript-message__image-grid img")).toHaveAttribute("src", "pwragent-image://file/other");
   });
 
   it("uses the directory summary label when it arrives", () => {

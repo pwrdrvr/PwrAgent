@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   helperChoiceBackend,
   resolveHelperModel,
@@ -127,8 +127,18 @@ export function UsageInspector(props: {
     bodyRef.current?.scrollTo?.({ top: 0 });
   }, [analysisMark]);
   const lead = group?.rows[0] ?? props.row!;
-  const turns = group ? [...group.rows].sort((a, b) => (b.line.completedAt ?? 0) - (a.line.completedAt ?? 0)) : [];
-  const largest = Math.max(1, ...turns.map((row) => priced(row) ? row.line.totalCostMicros : 0));
+  const { turns, largest, helperRowsSet } = useMemo(() => {
+    const sorted = group ? [...group.rows].sort((a, b) => (b.line.completedAt ?? 0) - (a.line.completedAt ?? 0)) : [];
+    let maxCost = 1;
+    for (const row of sorted) {
+      if (priced(row) && row.line.totalCostMicros > maxCost) maxCost = row.line.totalCostMicros;
+    }
+    return {
+      turns: sorted,
+      largest: maxCost,
+      helperRowsSet: new Set(group?.helperRows ?? []),
+    };
+  }, [group]);
   const target = turn ?? lead;
   const turnScope = props.scope === "turn" && target.line.turnId !== undefined && !target.rollup;
   // Each model names the agent it runs in, since the owner may offer several.
@@ -140,7 +150,7 @@ export function UsageInspector(props: {
     <div className="usage-eyebrow">Turns in window <span className="usage-subtle">· cached · cost</span></div>
     <div className="usage-turns__list" role="group" aria-label="Turns in window">
       {turns.slice(0, 40).map((row) => {
-        const isHelper = group.helperRows.includes(row);
+        const isHelper = helperRowsSet.has(row);
         const signals = turnSignals(row.line, isHelper ? row.title : undefined, row.rollup);
         return <button type="button" key={row.line.usageLineId} className="usage-turn" aria-pressed={row === turn}
           aria-label={`Turn ${usageClock(row.line.startedAt ?? row.line.createdAt)} to ${usageClock(row.line.completedAt!)}${isHelper ? `, helper ${row.title}` : ""}`}

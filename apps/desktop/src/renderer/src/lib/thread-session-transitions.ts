@@ -1,3 +1,4 @@
+import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitation-purpose";
 import type {
   AppServerNotification,
   AppServerPendingRequestNotification,
@@ -17,7 +18,21 @@ export function isAutoCompactionActive(status: ThreadAutoCompactionStatus | unde
 }
 
 export type ThreadLiveLifecycleVersion = { revision: number; turnRevision: number };
+export type PendingRequestResolution =
+  | { requestId: string }
+  | { elicitationId: string; serverName?: string; requestId?: string };
+
+export function resolvesHydratedRequest(resolution: PendingRequestResolution, pending?: AppServerPendingRequestNotification): boolean {
+  if (!pending) return false;
+  if ("elicitationId" in resolution) {
+    return pending.method === "mcpServer/elicitation/request" && pending.params.mode === "url"
+      && matchesMcpElicitationCompletion(pending.params, resolution);
+  }
+  return resolution.requestId === pending.params.requestId;
+}
+
 export type ThreadHydrationAttempt = {
+  resolutions?: PendingRequestResolution[];
   requestVersion: number;
   lifecycle?: ThreadLiveLifecycleVersion;
 };
@@ -69,6 +84,7 @@ export type ThreadActiveTurnState = {
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   backendReportedActive?: boolean;
+  confirmedActiveTurnId?: string;
 };
 
 export function transitionHydratedActiveTurn(
@@ -78,7 +94,6 @@ export function transitionHydratedActiveTurn(
     pendingTurnId?: string;
     adoptTurn?: AppServerThreadTurnMetadata;
     backendReportedActive?: boolean;
-    hasInteraction: boolean;
   },
 ): ThreadActiveTurnState {
   const activeTurnId = event.pendingTurnId
@@ -90,10 +105,18 @@ export function transitionHydratedActiveTurn(
         ? event.adoptTurn.startedAt
           ?? (current.activeTurnId === event.adoptTurn.id ? current.activeTurnStartedAt : undefined)
         : current.activeTurnStartedAt;
+  const confirmedActiveTurnId = event.pendingTurnId
+    ?? (event.clear
+      ? undefined
+      : event.adoptTurn?.id
+        ?? (activeTurnId && current.confirmedActiveTurnId === activeTurnId
+          ? current.confirmedActiveTurnId
+          : undefined));
   return {
     activeTurnId,
     activeTurnStartedAt,
-    backendReportedActive: event.hasInteraction || event.backendReportedActive,
+    backendReportedActive: Boolean(event.pendingTurnId) || event.backendReportedActive,
+    confirmedActiveTurnId,
   };
 }
 

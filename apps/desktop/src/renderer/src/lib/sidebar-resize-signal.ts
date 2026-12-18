@@ -1,7 +1,7 @@
 // Renderer-local signal shared between the App sidebar-resize drag handler and
 // the transcript's scroll/resize sync. While the left sidebar is being actively
 // dragged, every pointer frame changes `--sidebar-width`, which resizes the main
-// pane and reflows the (un-virtualized) transcript. The transcript's
+// pane and reflows the mounted transcript rows. The transcript's
 // ResizeObserver/onScroll handlers normally respond by reading layout
 // (scrollHeight/clientHeight) and writing scrollTop + calling setState — a
 // read→write→read layout thrash plus a full re-render, once per frame.

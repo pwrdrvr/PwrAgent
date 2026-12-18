@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchesThreadSearchProjects, parseThreadSearchQuery, threadSearchTextTerms } from "../thread-search-query";
+import { matchesThreadSearchProjects, parseThreadSearchQuery, threadSearchAlternatives, threadSearchTextTerms } from "../thread-search-query";
 
 describe("project search mentions", () => {
   it("extracts either syntax, deduplicates names and preserves text", () => {
@@ -39,4 +39,9 @@ describe("threadSearchTextTerms", () => {
       { text: "@disk", quoted: true },
     ]);
   });
+});
+
+it("splits OR and pipes only outside quoted text", () => {
+  expect(threadSearchAlternatives('"call or wait" OR "build | test"|docs/or/status'))
+    .toEqual(['"call or wait"', '"build | test"', "docs/or/status"]);
 });

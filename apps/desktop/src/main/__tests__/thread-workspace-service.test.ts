@@ -12,6 +12,7 @@ import {
   type PendingThreadWorkspaceMoveSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { registryModules } from "../app-server/backend-registry-wiring";
+import type { RegistryTurnState } from "../app-server/registry-turn-state";
 import {
   ThreadWorkspaceService,
   type ThreadWorkspaceServiceDependencies,
@@ -36,9 +37,14 @@ function workspaceService(params: {
   host?: object | (() => object);
   providers?: { codex?: object; claude?: object; acp?: object };
   overlayStore?: object;
+  turnState?: RegistryTurnState;
   dependencies?: Partial<ThreadWorkspaceServiceDependencies>;
 } = {}): ThreadWorkspaceService {
-  const context = registryContextStandIn({ overlayStore: params.overlayStore, providers: params.providers });
+  const context = registryContextStandIn({
+    overlayStore: params.overlayStore,
+    providers: params.providers,
+    turnState: params.turnState,
+  });
   const host = params.host;
   return new ThreadWorkspaceService(context, {
     threadArchiveCoordinator: {
@@ -61,12 +67,135 @@ function internals(service: ThreadWorkspaceService) {
   };
 }
 
-type BusySignal = "pendingStart" | "queueBlocked" | "queued" | "pausedQueued";
-const BUSY_SIGNALS: BusySignal[] = ["pendingStart", "queueBlocked", "queued", "pausedQueued"];
+describe("checkout reservation work", () => {
+  const readThread = (
+    { backend, threadId }: { backend: AppServerBackendKind; threadId: string }, cwd: string,
+  ): AppServerThreadSummary => ({
+    source: backend, id: threadId, title: threadId, titleSource: "fallback", linkedDirectories: [], projectKey: cwd,
+  });
+  const noLock = {
+    assertThreadNotLocked: async () => {},
+    assertThreadNotHandingOff: () => {},
+    pendingStartedThreads: new Map(),
+  };
+
+  async function measureRelease(historicalThreads: number, actions: number) {
+    const identity = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const summary = (thread: ReturnType<typeof identity>) => readThread(
+      thread, ["sender", "idle-sibling"].includes(thread.threadId) ? "/fixture/git-0" : `/fixture/${thread.threadId}`,
+    );
+    const started: string[] = [];
+    const queue = new ThreadTurnQueue({
+      isThreadActive: (thread) => service.threadCheckoutReserved(thread),
+      startTurn: async ({ backend, threadId }) => {
+        started.push(threadId);
+        return { backend, threadId, turnId: "turn" };
+      },
+    });
+    const service = workspaceService({
+      overlayStore: { getThreadOverlayState: async () => undefined },
+      dependencies: { resolveCheckoutIdentity: async (cwd) => cwd },
+      host: {
+        ...noLock, threadTurnQueue: queue, threadStarts: { hasPending: () => false },
+        threadHasActiveTurn: () => false, threadInfoStore: { getSummary: summary },
+        findThreadForWorkspaceHandoff: async (thread: ReturnType<typeof identity>) => summary(thread),
+      },
+    });
+    const workDone = { ok: true } as const;
+    try {
+      // Warm the checkout cache through turn admission while a different checkout is held.
+      await service.withIdleThreadCheckout(identity("warming"), async () => {
+        const ids = Array.from({ length: historicalThreads }, (_, index) => `historical-${index}`);
+        for (const id of [...ids, "sender", "idle-sibling"]) await service.admitTurnCheckout(identity(id));
+        return workDone;
+      });
+      const cache = (service as unknown as { threadCheckouts: Map<string, unknown> }).threadCheckouts;
+      const entries = cache[Symbol.iterator].bind(cache);
+      let cacheRows = 0;
+      vi.spyOn(cache, Symbol.iterator).mockImplementation(() => {
+        cacheRows += cache.size;
+        return entries();
+      });
+      const drains = vi.spyOn(queue, "scheduleThreadDrain");
+      for (let index = 0; index < actions; index += 1) {
+        const result = await service.withIdleThreadCheckout(identity(`git-${index}`), async () => {
+          if (index === 0) {
+            await expect(queue.submit({
+              ...identity("sender"), origin: "manual", input: [{ type: "text", text: "Queued during Git" }],
+            })).resolves.toMatchObject({ status: "queued" });
+            expect(started).toEqual([]);
+          }
+          return workDone;
+        });
+        expect(result).toBe(workDone);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return {
+        cacheRows,
+        siblingDrains: drains.mock.calls.map(([thread]) => thread.threadId).filter((id) => !id.startsWith("git-")),
+        started,
+      };
+    } finally {
+      queue.close();
+    }
+  }
+
+  async function measureOccupancy(activeThreads: number, sameCheckout = false) {
+    const registry = registryWithInMemoryStore(databases);
+    try {
+      const { turnState } = registryModules(registry);
+      const { threadHasActiveTurn, threadStarts, threadTurnQueue } = registry.constructionPorts();
+      const target = { backend: "codex" as const, threadId: "git" };
+      const summaries = new Map([[target.threadId, readThread(target, "/fixture/git")]]);
+      const summary = ({ threadId }: { threadId: string }) => summaries.get(threadId);
+      const resolveCheckoutIdentity = vi.fn(async (cwd: string) => cwd);
+      const service = workspaceService({
+        turnState, overlayStore: { getThreadOverlayState: async () => undefined },
+        dependencies: { resolveCheckoutIdentity },
+        host: {
+          ...noLock, threadHasActiveTurn, threadStarts, threadTurnQueue, threadInfoStore: { getSummary: summary },
+          findThreadForWorkspaceHandoff: async (thread: typeof target) => summary(thread),
+        },
+      });
+      for (let index = 0; index < activeThreads; index += 1) {
+        const thread = { backend: "acp:grok" as const, threadId: `session-${index}` };
+        summaries.set(thread.threadId, readThread(thread, sameCheckout ? "/fixture/git" : `/fixture/${thread.threadId}`));
+        turnState.registerTurn({ ...thread, turnId: sameCheckout ? "native:turn" : "turn" });
+      }
+      const readKeys = turnState.registeredTurnKeys.bind(turnState);
+      let enumeratedKeys = 0;
+      const census = vi.spyOn(turnState, "registeredTurnKeys").mockImplementation(() => {
+        const keys = readKeys();
+        enumeratedKeys += keys.length;
+        return keys;
+      });
+      const outcome = await service.withIdleThreadCheckout(target, async () => ({ ok: true as const }));
+      census.mockRestore();
+      return { outcome, enumeratedKeys, checkoutLookups: resolveCheckoutIdentity.mock.calls.length };
+    } finally {
+      await registry.close();
+    }
+  }
+
+  it("wakes only the queue blocked by the released checkout without scanning cached threads", async () => {
+    expect(await measureRelease(2, 2)).toEqual({ cacheRows: 0, siblingDrains: ["sender"], started: ["sender"] });
+  });
+
+  it("checks unrelated ACP turns without rebuilding the registered turn list", async () => {
+    expect(await measureOccupancy(4)).toEqual({ outcome: { ok: true }, enumeratedKeys: 0, checkoutLookups: 5 });
+  });
+
+  it("refuses Git when an externally observed ACP turn with a colon in its ID occupies the checkout", async () => {
+    expect((await measureOccupancy(1, true)).outcome).toMatchObject({ ok: false, reason: "busy" });
+  });
+});
+
+type BusySignal = "pendingStart" | "activeTurn" | "queueBlocked" | "queued" | "pausedQueued";
+const BUSY_SIGNALS: BusySignal[] = ["pendingStart", "activeTurn", "queueBlocked", "queued", "pausedQueued"];
 
 describe("instance handoff admission", () => {
-  // Rule: a handoff runs only while its Codex thread has no pending start, no
-  // queue hold and no queued prompt. A refusal names paused prompts when one
+  // Rule: a handoff runs only while its thread has no pending start, no running
+  // turn, no queue hold and no queued prompt. A refusal names paused prompts when one
   // is queued. The thread is reserved for exactly the duration of the work:
   // a second handoff of it is refused meanwhile, other threads are not, and
   // the reservation is released whether the work succeeds or fails.
@@ -89,6 +218,7 @@ describe("instance handoff admission", () => {
             }
           },
           threadStarts: { hasPending: ({ threadId }: { threadId: string }) => signals(threadId).has("pendingStart") },
+          threadHasActiveTurn: (threadId: string) => signals(threadId).has("activeTurn"),
           threadTurnQueue: {
             canStartImmediately: ({ threadId }: { threadId: string }) => !signals(threadId).has("queueBlocked"),
             getQueuedEntries: ({ threadId }: { threadId: string }) => [
@@ -430,7 +560,7 @@ describe("registry facades and reads", () => {
       const handoff = Promise.resolve("handed off");
       const withHandoff = vi.spyOn(service, "withThreadHandoff").mockReturnValue(handoff as never);
       expect(registry.withThreadHandoff("t", work)).toBe(handoff);
-      expect(withHandoff).toHaveBeenCalledWith("t", work);
+      expect(withHandoff).toHaveBeenCalledWith("t", work, "codex");
     } finally {
       await registry.close();
     }
@@ -495,5 +625,207 @@ describe("registry facades and reads", () => {
     } finally {
       await registry.close();
     }
+  });
+
+  it("evicts all backend thread list caches (including ACP) and advances archive workspace revision on invalidateAllThreadListCaches", async () => {
+    const registry = registryFixture();
+    try {
+      const archiveCoordinator = registryModules(registry).threadArchiveCoordinator;
+      const advanceSpy = vi.spyOn(archiveCoordinator, "advanceArchiveWorkspaceRevision");
+      const invalidateReadsSpy = vi.spyOn(archiveCoordinator, "invalidateArchiveCleanupReads");
+      const cache = (registry as unknown as { threadListCache: Map<string, unknown> }).threadListCache;
+      cache.set("codex:active", { fetchedAt: Date.now(), threads: [] });
+      cache.set("acp:antigravity:active", { fetchedAt: Date.now(), threads: [] });
+
+      registry.invalidateAllThreadListCaches();
+
+      expect(cache.size).toBe(0);
+      expect(advanceSpy).toHaveBeenCalledTimes(1);
+      expect(invalidateReadsSpy).toHaveBeenCalledWith(undefined, undefined, true);
+    } finally {
+      await registry.close();
+    }
+  });
+});
+
+describe("relinkMovedMainCheckoutThread", () => {
+  it("enforces lock, active turn, Claude movability, and ACP handoff guards", async () => {
+    const idleQueueHost = {
+      threadStarts: { hasPending: () => false },
+      threadTurnQueue: {
+        hasDispatchInFlight: () => false,
+        scheduleThreadDrain: () => {},
+      },
+    };
+    const lockedService = workspaceService({
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => { throw new Error("Thread is locked"); },
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    await expect(
+      lockedService.relinkMovedMainCheckoutThread({
+        backend: "codex",
+        threadId: "t-locked",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("Thread is locked");
+
+    const activeService = workspaceService({
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => true,
+      },
+    });
+    await expect(
+      activeService.relinkMovedMainCheckoutThread({
+        backend: "codex",
+        threadId: "t-active",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow(/turn is in progress/i);
+
+    const claudeService = workspaceService({
+      providers: {
+        claude: {
+          assertWorkspaceMovable: () => { throw new Error("Claude session busy"); },
+        },
+      },
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    await expect(
+      claudeService.relinkMovedMainCheckoutThread({
+        backend: "claude",
+        threadId: "t-claude",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("Claude session busy");
+
+    const acpService = workspaceService({
+      providers: {
+        acp: {
+          hasActiveTurn: () => true,
+        },
+      },
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    const acpGuardSpy = vi
+      .spyOn(acpService as unknown as { assertAcpWorkspaceHandoffAllowed: (arg: unknown) => Promise<void> }, "assertAcpWorkspaceHandoffAllowed")
+      .mockRejectedValueOnce(new Error("ACP workspace move blocked"));
+    await expect(
+      acpService.relinkMovedMainCheckoutThread({
+        backend: "acp:antigravity",
+        threadId: "t-acp",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("ACP workspace move blocked");
+    expect(acpGuardSpy).toHaveBeenCalledWith({ backend: "acp:antigravity", threadId: "t-acp" });
+  });
+
+  it("updates linked directory, provider CWD, git branch metadata, and ACP session state, and warns cleanly when CWD sync fails", async () => {
+    const replaceWorkspaceLinkedDirectory = vi.fn(async () => {});
+    const updateThreadGitBranchMetadata = vi.fn(async () => {});
+    const service = workspaceService({
+      providers: {
+        claude: {
+          assertWorkspaceMovable: () => {},
+        },
+      },
+      host: {
+        threadStarts: { hasPending: () => false },
+        threadTurnQueue: {
+          hasDispatchInFlight: () => false,
+          scheduleThreadDrain: () => {},
+        },
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+        replaceWorkspaceLinkedDirectory,
+        updateThreadGitBranchMetadata,
+      },
+    });
+    const updateCwdSpy = vi
+      .spyOn(service as unknown as { updateThreadWorkspaceCwd: (arg: unknown) => Promise<void> }, "updateThreadWorkspaceCwd")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("codex offline"))
+      .mockRejectedValueOnce(new Error("claude move failed"))
+      .mockResolvedValueOnce(undefined);
+    const acpGuardSpy = vi
+      .spyOn(service as unknown as { assertAcpWorkspaceHandoffAllowed: (arg: unknown) => Promise<void> }, "assertAcpWorkspaceHandoffAllowed")
+      .mockResolvedValue(undefined);
+    const acpUpdateSpy = vi
+      .spyOn(service as unknown as { updateAcpSessionWorkspaceAfterHandoff: (arg: unknown) => void }, "updateAcpSessionWorkspaceAfterHandoff")
+      .mockImplementation(() => {});
+
+    // 1. Codex happy path
+    const codexOk = await service.relinkMovedMainCheckoutThread({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(codexOk.warnings).toEqual([]);
+    expect(replaceWorkspaceLinkedDirectory).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      directory: expect.objectContaining({ kind: "local", path: "/contrived/new/Repo", label: "Repo" }),
+    }));
+    expect(updateCwdSpy).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      cwd: "/contrived/new/Repo",
+    }));
+    expect(updateThreadGitBranchMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+    }));
+
+    // 2. Codex CWD sync failure falls back to warning without dropping metadata update
+    const codexWarn = await service.relinkMovedMainCheckoutThread({
+      backend: "codex",
+      threadId: "t-codex-warn",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(codexWarn.warnings).toHaveLength(1);
+    expect(updateThreadGitBranchMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-warn",
+    }));
+
+    // 3. Claude CWD sync failure surfaces Claude-specific warning
+    const claudeWarn = await service.relinkMovedMainCheckoutThread({
+      backend: "claude",
+      threadId: "t-claude-warn",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(claudeWarn.warnings).toHaveLength(1);
+    expect(claudeWarn.warnings[0]).not.toBe(codexWarn.warnings[0]);
+
+    // 4. ACP happy path invokes ACP handoff guard + session workspace updater
+    const acpOk = await service.relinkMovedMainCheckoutThread({
+      backend: "acp:antigravity",
+      threadId: "t-acp-ok",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(acpOk.warnings).toEqual([]);
+    expect(acpGuardSpy).toHaveBeenCalledWith({ backend: "acp:antigravity", threadId: "t-acp-ok" });
+    expect(acpUpdateSpy).toHaveBeenCalledWith({
+      backend: "acp:antigravity",
+      threadId: "t-acp-ok",
+      cwd: "/contrived/new/Repo",
+    });
   });
 });

@@ -4,7 +4,11 @@ import type { TokenMiserFocusedSummaries, FocusedRequest } from "../token-miser/
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import { retrievalSuccess } from "./token-miser-delivery";
 
-export function buildFocusedTokenMiserTools(store: TokenMiserStore, focused?: TokenMiserFocusedSummaries): AgentToolDefinition[] {
+export function buildFocusedTokenMiserTools(
+  store: TokenMiserStore,
+  focused?: TokenMiserFocusedSummaries,
+  options?: { directDelivery?: boolean },
+): AgentToolDefinition[] {
   return [{
     namespace: PWRAGENT_TOOL_NAMESPACE,
     advertise: focused?.isEnabled() ?? false,
@@ -43,6 +47,7 @@ export function buildFocusedTokenMiserTools(store: TokenMiserStore, focused?: To
         const objectId = results[0]!.sources[0]!.objectId;
         return await retrievalSuccess({ store, context, objectId, kind: "summary",
           structuredContent: {}, visibleText: JSON.stringify({ results }),
+          directDelivery: options?.directDelivery,
         });
       } catch (error) {
         return agentToolFailure({ code: "focused_summary_failed", message: error instanceof Error ? error.message : "Focused summary failed." });
@@ -66,6 +71,7 @@ export function buildFocusedTokenMiserTools(store: TokenMiserStore, focused?: To
       if (!result) return unavailable();
       return await retrievalSuccess({ store, context, objectId: result.sources[0]!.objectId,
         structuredContent: {}, visibleText: JSON.stringify(result),
+        directDelivery: options?.directDelivery,
       });
     },
   }];

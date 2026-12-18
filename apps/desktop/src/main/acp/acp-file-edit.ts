@@ -8,6 +8,7 @@ import {
   readAcpProviderTool,
   readFirstLocationPath,
 } from "./acp-command-extraction.js";
+import { ACP_DIFF_WINDOW_START_LINE_META_KEY, CONTEXT_LINES, sharedLineRuns, splitLines } from "./acp-file-diff-window.js";
 
 /**
  * File edits made through an ACP tool call: the file, the verb, and, once the
@@ -25,26 +26,6 @@ export type AcpFileEdit = {
   verb: "Edited" | "Wrote";
   fileDiff?: AppServerThreadFileDiff;
 };
-
-const CONTEXT_LINES = 3;
-
-/**
- * Whether an agent's ACP `diff` content holds the whole file before and after
- * the edit. The ACP shape is `{path, oldText, newText}` either way, with no
- * position, so the agent is the only evidence:
- *
- * - Gemini CLI 0.46 sends the file's `originalContent` and `newContent`, with
- *   `_meta.kind` of `add`, `modify` or `delete` on live updates.
- * - Qwen Code 0.26.9 sends the same, without `_meta`; a file too large to
- *   keep arrives as text content instead.
- * - Antigravity sends full snapshots for edit_file and omits oldText for a
- *   new file written by write_file.
- * - Kimi Code 0.34 sends the edit's `old_string` and `new_string`, and Grok
- *   sends snippets positioned by `_meta.details`.
- */
-export function acpDiffContentIsWholeFile(backendId: string): boolean {
-  return backendId === "acp:gemini" || backendId === "acp:qwen" || backendId === "acp:antigravity";
-}
 
 export type ReadAcpFileEditOptions = {
   /** The agent sends whole files in `diff` content. */
@@ -97,9 +78,10 @@ type AcpDiffContent = {
   oldText?: string | null;
   newText: string;
   replacements?: AcpReplacement[];
+  /** Where a stored window of a whole-file diff starts, in both files. */
+  windowStartLine?: number;
 };
 
-/** One replacement Grok applied, positioned in the file before and after. */
 type AcpReplacement = {
   oldString: string;
   newString: string;
@@ -123,12 +105,15 @@ function readDiffContent(record: Record<string, unknown>): AcpDiffContent[] {
       typeof diff.oldText === "string" || diff.oldText === null
         ? diff.oldText
         : undefined;
-    const replacements = readReplacements(asRecord(diff._meta)?.details);
+    const meta = asRecord(diff._meta);
+    const replacements = readReplacements(meta?.details);
+    const windowStartLine = meta?.[ACP_DIFF_WINDOW_START_LINE_META_KEY];
     return [{
       path: readString(diff, "path"),
       oldText,
       newText: diff.newText,
       ...(replacements ? { replacements } : {}),
+      ...(isLineNumber(windowStartLine) ? { windowStartLine } : {}),
     }];
   });
 }
@@ -200,7 +185,8 @@ function buildFileDiff(
       if (options.antigravity || diff.oldText !== "") {
         created = false;
       }
-      for (const hunk of lineHunks(splitLines(diff.oldText), splitLines(diff.newText), 1, 1)) {
+      const start = diff.windowStartLine ?? 1;
+      for (const hunk of lineHunks(splitLines(diff.oldText), splitLines(diff.newText), start, start)) {
         hunks.push(hunk);
       }
     } else {
@@ -354,22 +340,7 @@ const LINE_DIFF_BUDGET = 1_000_000;
  * are all removed and added: still exact, only less precise.
  */
 function lineDiff(oldLines: string[], newLines: string[]): LineOp[] {
-  let prefix = 0;
-  while (
-    prefix < oldLines.length
-    && prefix < newLines.length
-    && oldLines[prefix] === newLines[prefix]
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < oldLines.length - prefix
-    && suffix < newLines.length - prefix
-    && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
+  const { prefix, suffix } = sharedLineRuns(oldLines, newLines);
   const oldMiddle = oldLines.slice(prefix, oldLines.length - suffix);
   const newMiddle = newLines.slice(prefix, newLines.length - suffix);
   const middle =
@@ -474,15 +445,6 @@ function groupChanges(ops: LineOp[]): LineOp[] {
   }
   flush();
   return grouped;
-}
-
-/** The lines of a file's text; a final newline ends the last line. */
-function splitLines(text: string): string[] {
-  const normalized = text.replace(/\r\n?/g, "\n");
-  if (normalized === "") {
-    return [];
-  }
-  return normalized.replace(/\n$/, "").split("\n");
 }
 
 /** Every piece between newlines, a trailing empty one included. */

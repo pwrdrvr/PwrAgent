@@ -177,7 +177,7 @@ it("shares identities across candidate roots without reusing another root's enri
     const reads = vi.spyOn(run.client, "readArchiveCleanupThreadSummary");
     await run.registry.withThreadWorkspaceMutation({ backend: "codex", threadId: "second" }, async () => {});
     await run.inventory.findThreadForArchiveCleanup({ backend: "codex", threadId: "second", context: run.context });
-    expect(reads).toHaveBeenCalledWith("second", expect.any(Function));
+    expect(reads).toHaveBeenCalledWith("second", expect.any(Function), { directoryFilter: expect.any(Function) });
   } finally { await run.registry.close(); }
 });
 

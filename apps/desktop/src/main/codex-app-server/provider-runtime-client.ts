@@ -1,4 +1,5 @@
 import {
+  formatCodexProviderModelId,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
@@ -17,6 +18,8 @@ type Route = CodexClientRoute;
 export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   close: "all",
   getAppServerRestartStatus: "primary",
+  // Every runtime registers the same bundled skill roots at its handshake.
+  readSkillExtraRoots: "primary",
   onAppServerRestartStatusChanged: "primary",
   onAppServerUnexpectedExit: "subscribe",
   restartAppServer: "all",
@@ -27,8 +30,11 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readAppServerExecutable: "primary",
   hasAppServerProcess: "primary",
   threadDependsOnAppServer: "primary",
+  hasPendingFirstTurn: "primary",
   releaseThread: "primary",
   retireAppServerWhenIdle: "primary",
+  inspectAppServerSilentWatchdog: "primary",
+  retireHungAppServer: "primary",
   // Each runtime owns a process; each decides from its own sample.
   maybeRecycleIdleAppServer: "all",
   getSubscribedThreadCount: "primary",
@@ -37,6 +43,8 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   recoverInvalidPersistedResponseMessageIds: "thread",
   onRealtimeEvent: "subscribe",
   onRealtimeDisconnect: "subscribe",
+  startDirectorWorker: "model",
+  isDirectorWorker: "primary",
   startRealtime: "thread",
   stopRealtime: "threadId",
   appendRealtimeText: "threadId",
@@ -51,6 +59,8 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readCodexHome: "primary",
   trustProject: "primary",
   invalidateThreadListings: "all",
+  shouldDeferArchivedThreadMetadataRefresh: "primary",
+  scheduleArchivedThreadMetadataRefresh: "primary",
   listThreads: "primary",
   listNativeSubAgentThreads: "primary",
   listThreadsForMigration: "primary",
@@ -61,12 +71,15 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   enrichArchiveCleanupThreads: "primary",
   enrichThreadDirectories: "primary",
   listSkills: "primary",
+  readMcpApp: "thread",
+  callMcpAppTool: "thread",
   listMcpServers: "thread",
   reloadMcpConfig: "all",
-  startMcpServerOAuthLogin: "primary",
+  startMcpServerOAuthLogin: "thread",
   removeMcpServer: "all",
   resolveHelperModelSelection: "model",
   listModels: "primary",
+  listModelsIfRunning: "primary",
   readAccount: "primary",
   readRateLimits: "primary",
   readAccountUsage: "primary",
@@ -81,6 +94,14 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readThreadSummary: "threadId",
   listBackgroundTerminals: "threadId",
   terminateBackgroundTerminal: "threadId",
+  cleanBackgroundTerminals: "threadId",
+  approveGuardianDeniedAction: "threadId",
+  listHooks: "primary",
+  batchWriteConfig: "primary",
+  readConfigRequirements: "primary",
+  consumeRateLimitResetCredit: "primary",
+  sampleThread: "thread",
+  cancelThreadSample: "thread",
   readThread: "thread",
   readThreadProtocolResult: "thread",
   readThreadModelSettings: "thread",
@@ -96,6 +117,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   startThread: "model",
   forkThread: "thread",
   startTurn: "thread",
+  startFactoryBuilderTurn: "thread",
   generateTitle: "model",
   generateStructuredObject: "model",
   runHelperToolTurn: "model",
@@ -133,8 +155,29 @@ const PERSISTED_OPERATIONS = new Set<Method>([
 ]);
 const PROVIDER_WORK = new Set<Method>([
   "startThread", "forkThread", "startTurn", "steerTurn", "startReview", "compactThread",
-  "startRealtime", "appendRealtimeText", "runHelperToolTurn",
+  "startRealtime", "appendRealtimeText", "runHelperToolTurn", "startDirectorWorker",
 ]);
+
+function providerAllowsModel(provider: CodexModelProviderSettings, model: string): boolean {
+  return provider.toolDiscovery !== "portable"
+    || provider.modelMetadata?.some((entry) => entry.id === model && entry.supportsPortableDiscovery === true) === true;
+}
+
+function selectTitleProvider(
+  choices: readonly (string | undefined)[],
+  resolveProviders: () => readonly CodexModelProviderSettings[],
+): { provider: CodexModelProviderSettings; model: string } | undefined {
+  for (const value of choices) {
+    const choice = value?.trim();
+    if (!choice) continue;
+    const { providerId, model } = parseCodexProviderModelId(choice);
+    // Leave an unqualified choice to the runtime's existing catalog resolver.
+    if (!providerId) return undefined;
+    const provider = resolveProviders().find((entry) => entry.id === providerId);
+    if (provider && providerAllowsModel(provider, model)) return { provider, model };
+  }
+  return undefined;
+}
 
 /** Independent clients own their processes, caches, turn state, recovery and RPC IDs. */
 export function createProviderRuntimeClient(
@@ -142,6 +185,7 @@ export function createProviderRuntimeClient(
   options: {
     resolveProviders: () => readonly CodexModelProviderSettings[];
     create: (provider: CodexModelProviderSettings) => CodexAppServerClient;
+    resolveTitleHelperModels?: () => readonly (string | undefined)[];
     openAiProviderEnabled?: boolean;
   },
 ): CodexAppServerClient {
@@ -151,7 +195,7 @@ export function createProviderRuntimeClient(
   let generation = 0;
 
   const invoke = (client: CodexAppServerClient, method: Method, args: unknown[]): unknown =>
-    (client[method] as Callback).apply(client, args);
+    Reflect.apply(client[method] as Callback, client, args);
   const providerForThread = (threadId: string): string | undefined => {
     if (owners.has(threadId)) return owners.get(threadId);
     return primary.modelProviderForThread?.(threadId)
@@ -215,11 +259,21 @@ export function createProviderRuntimeClient(
   const dispatch = async (method: Method, route: Route, args: unknown[]): Promise<unknown> => {
     const startedAtGeneration = generation;
     const params = record(args[0]);
-    const threadId = route === "threadId" ? args[0] : params?.threadId;
-    const selection = typeof params?.model === "string" ? parseCodexProviderModelId(params.model) : undefined;
+    const titleHelper = method === "generateTitle" || (method === "resolveHelperModelSelection" && params?.helper === "thread_titles");
+    const configuredModel = typeof params?.model === "string" ? params.model : undefined;
+    const selection = configuredModel ? parseCodexProviderModelId(configuredModel) : undefined;
+    const titleSelection = titleHelper
+      ? selectTitleProvider(
+          [configuredModel, ...(options.resolveTitleHelperModels?.() ?? [])],
+          options.resolveProviders,
+        )
+      : undefined;
+    const requested = titleHelper ? titleSelection?.provider.id : selection?.providerId;
+    // A title uses a new helper thread and may explicitly choose its own provider.
+    const threadId = titleSelection ? undefined : route === "threadId" ? args[0] : params?.threadId;
     const openAiDisabled = options.openAiProviderEnabled === false;
     if (openAiDisabled && (method === "generateTitle" || method === "generateStructuredObject" || method === "resolveHelperModelSelection")
-      && !options.resolveProviders().some((provider) => provider.id === selection?.providerId)) {
+      && !titleSelection && !options.resolveProviders().some((provider) => provider.id === requested)) {
       return method === "resolveHelperModelSelection" ? { source: "backend_current", verified: false }
         : { status: "unavailable", reason: "codex_structured_generation_unavailable" };
     }
@@ -239,26 +293,34 @@ export function createProviderRuntimeClient(
       }
       owner = providerForThread(threadId);
     }
-    const requested = selection?.providerId;
     if (typeof threadId === "string" && requested && requested !== owner && method !== "forkThread") {
       throw new Error(`This thread runs on ${owner ?? "Codex's default provider"}. Hand it off to a new thread to change providers.`);
     }
     if (generation !== startedAtGeneration) throw new Error("Codex runtime pool closed during routing.");
     const provider = method === "forkThread" ? requested ?? owner : owner ?? requested;
-    const settings = options.resolveProviders().find(entry => entry.id === provider);
+    const settings = titleSelection?.provider ?? options.resolveProviders().find(entry => entry.id === provider);
+    const exactProviderModel = method === "generateStructuredObject" && params?.requireExactModel === true && requested;
+    if (exactProviderModel && !settings) return { status: "unavailable", reason: "configured_helper_provider_unavailable" };
     if (restricted) {
       assertOutpostCodexProvider(provider);
       if (!settings) throw new Error(`Codex model provider ${provider} is no longer configured on this Outpost.`);
     }
-    const selectedModel = selection?.model;
-    if (settings?.toolDiscovery === "portable" && selectedModel && !PERSISTED_OPERATIONS.has(method)
-      && !settings.modelMetadata?.some(model => model.id === selectedModel && model.supportsPortableDiscovery === true)) {
+    const selectedModel = titleHelper ? titleSelection?.model : selection?.model;
+    if (settings && selectedModel && !PERSISTED_OPERATIONS.has(method) && !providerAllowsModel(settings, selectedModel)) {
       throw new Error(`Test portable discovery for ${selectedModel} in Settings → Models and save before using it.`);
     }
     // Persisted history remains manageable when the inference server is offline.
     const client = provider && PERSISTED_OPERATIONS.has(method) && !runtimes.has(provider) ? primary : runtime(provider, selectedModel);
-    const result = await invoke(client, method, args);
-    observe(result, client === primary ? undefined : provider);
+    // The qualifier selects the runtime. Its own model catalog contains upstream IDs.
+    const result = await invoke(client, method, exactProviderModel || titleSelection
+      ? [{ ...params, model: selectedModel }, ...args.slice(1)] : args);
+    if (method !== "startDirectorWorker") observe(result, client === primary ? undefined : provider);
+    if (titleHelper && settings) {
+      const value = record(result);
+      if (typeof value?.model === "string") {
+        return { ...value, model: formatCodexProviderModelId(settings.id, value.model) };
+      }
+    }
     return result;
   };
   attach(primary);
@@ -278,10 +340,28 @@ export function createProviderRuntimeClient(
           return combineCodexAppServerRolloverOutcomes(outcomes);
         };
       }
+      if (property === "checkAppServerHealth") {
+        if (typeof Reflect.get(target, property, target) !== "function") return undefined;
+        return async (...args: unknown[]): Promise<void> => {
+          await Promise.all([primary, ...runtimes.values()].map((client) => {
+            const checkHealth = Reflect.get(client, property, client) as
+              | ((...values: unknown[]) => Promise<void>)
+              | undefined;
+            return checkHealth ? checkHealth.apply(client, args) : Promise.resolve();
+          }));
+        };
+      }
       if (typeof property !== "string" || !Object.hasOwn(ROUTES, property)
         || typeof Reflect.get(target, property, target) !== "function") return Reflect.get(target, property, target);
       const method = property as Method;
       const route = ROUTES[method];
+      if (method === "hasPendingFirstTurn") return (threadId: string) => {
+        const provider = providerForThread(threadId);
+        const runtime = provider ? runtimes.get(provider) : primary;
+        return runtime?.hasPendingFirstTurn(threadId) ?? false;
+      };
+      if (method === "isDirectorWorker") return (threadId: string) =>
+        primary.isDirectorWorker(threadId) || [...runtimes.values()].some((client) => client.isDirectorWorker(threadId));
       if (route === "provider") return providerForThread;
       if (route === "reportedProvider") return reportedProviderForThread;
       if (route === "subscribe") return (...args: unknown[]) => {

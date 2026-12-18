@@ -102,6 +102,8 @@ export function isForgeAgentToolAccess(
 export const FORGE_AGENT_WRITE_TOOL_GROUPS = {
   create_pull_request: "pull_requests",
   update_pull_request: "pull_requests",
+  publish_pull_request_artifact: "pull_requests",
+  delete_pull_request_artifact: "pull_requests",
   add_issue_comment: "comments",
   reply_to_review_comment: "comments",
   submit_pull_request_review: "comments",
@@ -111,6 +113,7 @@ export const FORGE_AGENT_WRITE_TOOL_GROUPS = {
   rerun_failed_ci_jobs: "ci",
   apply_stack_operation: "stacks",
   publish_stack_layer: "stack_publish",
+  create_pull_request_stack: "pull_requests",
   manage_stack_operation: "stacks",
   merge_pull_request: "approve_merge",
 } as const satisfies Record<string, Exclude<ForgeAgentToolGroup, "read">>;

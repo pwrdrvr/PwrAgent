@@ -73,6 +73,34 @@ describe("ScheduledThreadActionStore", () => {
     leaseExpiresAt: now + 30_000,
   });
 
+  it("keeps both notice payloads readable when a recovery batch rolls back", () => {
+    const payloads = new MemoryScheduledThreadActionPayloadStore();
+    const notices = new ScheduledThreadActionStore(stateDb, payloads);
+    const ids = ["notice-a", "notice-b"];
+    for (const id of ids) {
+      notices.create({
+        id, backend: "codex", threadId: "thread-1", kind: "notification", origin: "agent",
+        scheduledFor: 1, now: 1, displayText: id,
+        notification: { title: id, body: "Pending notice", urgency: "normal" },
+      });
+      expect(notices.claim(id, claim(2))?.status).toBe("dispatching");
+    }
+
+    // A failed replacement later in the batch must leave earlier payloads
+    // available at the refs the SQLite rollback restores.
+    const write = payloads.write.bind(payloads);
+    const failSecondWrite = vi.spyOn(payloads, "write")
+      .mockImplementationOnce(write)
+      .mockImplementationOnce(() => { throw new Error("Unable to store notice payload"); });
+    expect(() => notices.recoverExpiredClaims(40_000)).toThrow("Unable to store notice payload");
+    failSecondWrite.mockRestore();
+
+    for (const id of ids) {
+      expect(notices.get(id)).toMatchObject({ status: "dispatching", notification: { title: id } });
+    }
+    expect(notices.recoverExpiredClaims(40_000).map((action) => action.status)).toEqual(["failed", "failed"]);
+  });
+
   it("persists scheduled actions and filters them by thread", () => {
     store.create({
       id: "scheduled-1",

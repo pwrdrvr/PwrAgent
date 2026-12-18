@@ -17,6 +17,10 @@ import type {
   NormalizedToolStatus,
 } from "@pwrdrvr/agent-core";
 import type {
+  ReducedNormalizedReasoningEntry,
+  ReducedNormalizedThread,
+} from "./normalized-thread-reducer.js";
+import type {
   AppServerThreadActivityDetail,
   AppServerThreadActivityStatus,
   AppServerThreadEntry,
@@ -26,10 +30,15 @@ import type {
   AppServerThreadStatus,
 } from "@pwragent/shared/contracts/normalized-app-server";
 
-export function normalizedThreadToReplay(thread: NormalizedThread): AppServerThreadReplay {
+export function normalizedThreadToReplay(
+  thread: NormalizedThread | ReducedNormalizedThread,
+): AppServerThreadReplay {
   const entries: AppServerThreadEntry[] = thread.entries.map((entry) => {
     if (entry.type === "message") {
       return messageEntryToReplay(entry);
+    }
+    if (entry.type === "reasoning") {
+      return reasoningEntryToReplay(entry);
     }
     if (entry.type === "activity") {
       return activityEntryToReplay(entry);
@@ -63,6 +72,16 @@ function messageEntryToReplay(entry: NormalizedMessageEntry): AppServerThreadEnt
     id: entry.id,
     role: entry.role === "system" ? "assistant" : entry.role,
     text: entry.text,
+  };
+}
+
+function reasoningEntryToReplay(entry: ReducedNormalizedReasoningEntry): AppServerThreadEntry {
+  return {
+    type: "reasoning",
+    id: entry.id,
+    summary: entry.summary,
+    content: entry.content,
+    ...(entry.status ? { status: entry.status } : {}),
   };
 }
 

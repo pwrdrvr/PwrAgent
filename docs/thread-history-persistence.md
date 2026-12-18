@@ -15,9 +15,30 @@ sqlite payload columns.
 - ACP providers that support `session/load` should restore history from the ACP
   provider process. Desktop should cache only the session metadata needed to
   locate and resume that provider-owned session.
+- Antigravity 1.5.19 and 1.5.20 replay their own history in a fresh ACP process,
+  including completed edit diffs, without per-message timestamps. Releases
+  from 1.5.19 onward retain local prompt inputs and times, turn lifecycle, and
+  client-owned terminal output. Cold opens combine those records with native
+  replay and attempt `session/load` even if the runtime reports it disabled.
+  A later release that stops replaying requires a compatibility fix.
+  Frozen archive snapshots include Job Monitor completions already displayed.
+  Later completions extend the snapshot. On restore, the local rollout records
+  their order relative to replayed rows as IDs, without duplicating their text.
+  Earlier or unrecognized builds,
+  hidden helpers and sessions without a faithful reload keep the fallback policy.
+  Archiving provider-backed history takes an offline snapshot before releasing
+  the checkout.
 - If an ACP provider cannot return history itself and PwrAgent must persist a
   fallback transcript, that fallback must use append-only JSONL rollout files,
   not sqlite.
+- Agents that send whole files in edit `diff` content (Antigravity, Gemini,
+  Qwen) have each stored diff cut to its changed lines and three lines of
+  context, with `_meta.pwragentWindowStartLine` naming the line both texts
+  start on. Older rollouts are cut the same way in memory when read. Startup
+  storage maintenance also rewrites existing Antigravity rollout files, one
+  file at a time, to reclaim the redundant diff context on disk. It works with
+  a small profile database and leaves archive snapshots in place. An older build reading a
+  cut diff shows the right lines numbered from 1.
 - The Claude SDK backend keeps its desktop history in append-only JSONL under
   the active profile's `state/claude/`. This is the fallback copy described
   above: Claude's own session cannot return the history PwrAgent shows. See
@@ -100,12 +121,37 @@ Claude cannot continue it or rewind it:
   resumed. The turn then fails with a message that says Claude no longer has
   the conversation. Any other resume failure keeps Claude's own message.
 - A rewind reads the session as empty. When `getSessionInfo` also finds the
-  session in no project folder, the preview and the rewind both say Claude
-  no longer has the conversation.
+  session in no project folder (without a reader error), the preview and the
+  rewind both say Claude no longer has the conversation.
 
-The thread keeps its `sdkSessionId`. PwrAgent never changes the operator's
-`cleanupPeriodDays`: Claude Code applies it to every session on the machine,
-not only PwrAgent's.
+When the owning host detects either condition for a durable thread's own
+`sdkSessionId` (archive-on-detection only; PwrAgent does not run a proactive
+background sweep across idle Claude threads, because threads can run under
+per-project `CLAUDE_CONFIG_DIR` environments and the hourly sweeper never
+auto-archives idle threads), PwrAgent automatically archives the thread:
+
+- The archive sets `archivedAt`, records archive retention, broadcasts
+  `thread/archived`, removes the thread from active lenses and Attention,
+  retires PR watches, Auto-fix, `Continue After` dependencies, and pending
+  scheduled actions, and revokes messaging bindings so background refreshes
+  and automatic wakes stop targeting the deleted session.
+- PwrAgent preserves its own transcript copy in `state/claude/<thread-id>.jsonl`
+  and leaves any Git worktree on disk (`preserveWorktrees: true`).
+- The thread keeps its `sdkSessionId` until the operator explicitly chooses
+  **Continue in a new session**, which confirms the old session is still gone,
+  clears `sdkSessionId`, primes the next turn from PwrAgent's transcript, and
+  restores the thread if it was archived.
+- An unstarted fork (`forkFromSdkSessionId` with no own `sdkSessionId`) that
+  hits `CLAUDE_FORK_SOURCE_GONE_MESSAGE` is not auto-archived: it has no own
+  session yet and may have been created shortly before its source aged out. A
+  fork that has already run a turn owns its own `sdkSessionId` (independent of
+  its source) and is auto-archived only if that own session is deleted.
+- Transient errors, unrelated resume errors, `ClaudeSessionReaderError` or
+  other session-reader failures, and federated remote `claudeSessionGone`
+  events owned by another peer never auto-archive a thread.
+
+PwrAgent never changes the operator's `cleanupPeriodDays`: Claude Code applies
+it to every session on the machine, not only PwrAgent's.
 
 ### Copy size
 
@@ -162,16 +208,17 @@ way.
 - **Excerpts only.** Each record keeps the review title, a summary, and each
   finding's title, body, priority, and code location, capped by
   `THREAD_REVIEW_TEXT_LIMITS` in
-  `apps/desktop/src/main/thread-reviews/thread-review-service.ts`: 300
+  `packages/shared/src/contracts/thread-reviews.ts`: 300
   characters per title, 1,000 for the summary, and 4,000 per finding body.
   No other transcript content is stored: no prompts, no surrounding
   messages, and no tool output.
 - **The transcript never renders from it.** The transcript's review card
-  draws every finding's text from the transcript entry. It reads only state
-  from the record: status, the resolution note, the actor, the evidence link,
-  and the time. The To-do card, the finding titles in the "Fix N findings"
-  reply, and the agent's `list_reviews` tool are the only consumers of the
-  stored text.
+  draws every finding's text from the transcript entry. It compares the
+  stored excerpts and available location to identify the finding. A unique
+  match supplies the ID for actions and the stored resolution details.
+  Ambiguous rows display their transcript text without item controls.
+  The To-do card, the "Fix N findings" reply, and `list_reviews` can display
+  the stored excerpts.
 
 Extend this exception only by updating this section. Any other table that
 stores history text needs its own documented exception.
@@ -199,14 +246,29 @@ for providers that do not implement usable history loading. Keep any such API
 provider-neutral and preserve append-only writes, provider continuity metadata,
 replay reconstruction, and path-specific errors for malformed rollout files.
 
+### Preparing a compact Antigravity rollout copy
+
+Run `pnpm --filter @pwragent/desktop exec tsx scripts/compact-antigravity-rollouts.ts <acp_antigravity directory> <new output directory>` to prepare a separate tree. Use absolute paths. It preserves visible diffs and archive snapshots and reports bytes before and after.
+
+With `--verify-with <agy executable>`, the command also loads each eligible
+session through a fresh Antigravity ACP process using its session metadata from
+the adjacent PwrAgent state database. Use this option with the profile and
+its Antigravity sessions stopped. The command removes provider-owned records
+from the output only when the ordinary PwrAgent replay path reproduces the
+visible conversation, tools, and attachments. Missing checkouts, incompatible
+replay, and unavailable provider history keep their compact local fallback.
+The command leaves the source tree untouched. Install a verified output tree
+only on a quiescent profile with a build that supports these records.
+
 ## Cross-thread correspondence
 
 PwrAgent stores supplemental outbound messages in the active profile's
 `state/thread-correspondence/<thread-identity-hash>.jsonl`. A message event holds
 its full input once; later status events contain only delivery metadata. These
 are PwrAgent's own correspondence records, not a copy of provider history.
-They are materialized as ordinary transcript messages on the sender's latest
-history page, so activity rollup and renderer reload do not discard them.
+Replay materializes them on the sender's transcript page that owns the source
+turn. A send between turns appears after the preceding turn as a standalone
+message. Sends after the last turn appear on the latest history page.
 
 The recipient FIFO remains owned by its main process. Navigation snapshots
 contain only previews. `readQueuedTurn` reads one entry through its owner;

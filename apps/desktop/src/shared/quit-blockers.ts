@@ -31,6 +31,7 @@ export type QuitBlockerQueueSnapshot = {
   terminalSessionCount: number;
   actionRunCount: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items: QuitBlockerItem[];
 };
 

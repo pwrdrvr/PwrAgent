@@ -1,9 +1,11 @@
+import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   AutomationBacklogPolicy,
+  AutomationScriptBinding,
   AutomationDetail,
   AutomationExecutionProfile,
   AutomationPriorRunLookback,
@@ -30,7 +32,7 @@ import type {
   AutomationThreadSummary,
 } from "@pwragent/shared/contracts/automations";
 
-export type AutomationRecord = {
+export type AutomationRecord = AutomationScriptBinding & {
   id: string;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
@@ -62,7 +64,7 @@ export type AutomationRecord = {
   deletedAt?: number;
 };
 
-export type CreateAutomationInput = {
+export type CreateAutomationInput = AutomationScriptBinding & {
   id?: string;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
@@ -84,7 +86,7 @@ export type CreateAutomationInput = {
   now?: number;
 };
 
-export type UpdateAutomationInput = {
+export type UpdateAutomationInput = AutomationScriptBinding & {
   backend?: AppServerBackendKind;
   threadId?: ThreadIdentifier;
   name?: string;
@@ -210,10 +212,12 @@ export interface AutomationStorage {
   getAutomation(id: string, options?: {
     includeDeleted?: boolean;
   }): AutomationRecord | undefined;
+  dreamingSchedule(): DreamingSchedule | undefined;
   listAutomations(options?: {
     includeDeleted?: boolean;
   }): AutomationRecord[];
   listEnabledInboundAutomations(): AutomationRecord[];
+  hasNonDeletedThreadAutomation(identity: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean;
   listAutomationsForThread(params: {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
@@ -277,6 +281,7 @@ export interface AutomationStorage {
     now?: number;
   }): AutomationRunSummary | undefined;
   markRunTerminal(params: {
+    usage?: AutomationRunUsage;
     runId: string;
     status: Extract<AutomationRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
     completedAt?: number;

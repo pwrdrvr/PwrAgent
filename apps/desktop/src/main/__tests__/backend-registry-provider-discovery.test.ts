@@ -4,6 +4,7 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createAcpAgentStoreMock,
+  createKimiAgentRecord,
   createAcpSessionStoreMock,
   createKimiAcpRegistry,
   toTestRepositoryPath,
@@ -12,6 +13,9 @@ import {
   discoverCodexBackendForTest,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import * as backendRegistry from "../app-server/backend-registry";
+import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
+import { CLAUDE_SETUP_INSTRUCTIONS, CLAUDE_SIGN_IN_REQUIRED, inspectClaudeInstallation } from "../claude/claude-executable";
 import fc from "fast-check";
 import {
   mkdir,
@@ -37,7 +41,10 @@ import type {
   AppServerThreadSummary,
   LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { ThreadTodoFeed } from "../thread-todos/thread-todo-feed";
+import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operations";
 import type {
   BackendAccountSummary,
   BackendAcpSessionRuntimeState,
@@ -50,13 +57,29 @@ import { DesktopConfigStore } from "../settings/config-store/desktop-config-stor
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import type { ProviderThreadSnapshot } from "@pwragent/owner-core/provider-thread-snapshot-storage";
 import { ProviderThreadSnapshotStore } from "@pwragent/sqlite-storage/provider-thread-snapshot-store";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { AcpSessionStore } from "../storage/acp-session-store";
 
 describe("DesktopBackendRegistry", () => {
+  it("requires explicit Antigravity usage intent independently of background or generic quota refresh", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}),
+      overlayStore: createOverlayStoreMock(),
+    });
+    const describeAcp = vi.spyOn(AcpBackendAdapter.prototype, "describeInstalledBackends").mockResolvedValue([]);
+    onTestFinished(async () => {
+      describeAcp.mockRestore();
+      await registry.close();
+    });
+    await registry.listBackends();
+    await registry.listBackends({ refreshRateLimits: true });
+    await registry.listBackends({ refreshAntigravityQuota: true });
+    expect(describeAcp.mock.calls).toEqual([[false], [false], [true]]);
+  });
+
   it("serves cached ACP provider commands to a launchpad draft with no thread", async () => {
     const repositoryPath = toTestRepositoryPath("/repo");
     const commands: AppServerAvailableCommandSummary[] = [
@@ -335,31 +358,22 @@ describe("DesktopBackendRegistry", () => {
   it("caches ACP commands reported by a live session under its repository", async () => {
     const repositoryPath = toTestRepositoryPath("/repo");
     const worktreePath = toTestRepositoryPath("/worktrees/ab12/repo");
-    const commands: AppServerAvailableCommandSummary[] = [
-      {
-        name: "compact",
-        backend: "acp:grok",
-        scope: "session",
-        source: "provider",
-      },
-    ];
+    const backend = "acp:grok";
+    const sessionId = "grok-session-1";
+    const commands = [{ name: "compact", backend, scope: "session", source: "provider" }];
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId },
+      "_x.ai/skills/list": { result: { skills: [] } },
+    });
     const acpAvailableCommandsStore = createAcpAvailableCommandsStoreMock();
-    const { registry } = createKimiAcpRegistry({
-      acpBackendId: "acp:grok" as AcpBackendId,
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
       acpAvailableCommandsStore,
-      sessionId: "grok-session-1",
-      sessions: [
-        {
-          backendId: "acp:grok" as AcpBackendId,
-          sessionId: "grok-session-1",
-          title: "Grok session",
-          cwd: worktreePath,
-          createdAt: 1000,
-          updatedAt: 1000,
-          executionMode: "default",
-          status: "idle",
-        },
-      ],
       acpWorktreeRepositoryResolver: async (cwd) =>
         path.resolve(cwd) === path.resolve(worktreePath)
           ? {
@@ -371,17 +385,12 @@ describe("DesktopBackendRegistry", () => {
             }
           : undefined,
     });
+    onTestFinished(() => registry.close());
 
-    (
-      registry as unknown as {
-        rememberAcpAvailableCommands(event: AgentEvent): void;
-      }
-    ).rememberAcpAvailableCommands({
-      backend: "acp:grok" as AppServerBackendKind,
-      notification: {
-        method: "thread/availableCommands/updated",
-        params: { threadId: "grok-session-1", commands },
-      },
+    await registry.startThread({ backend, cwd: worktreePath, executionMode: "default" });
+    transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [{ name: "compact" }],
     });
     await vi.waitFor(() => {
       expect(acpAvailableCommandsStore.records).toEqual([
@@ -389,14 +398,10 @@ describe("DesktopBackendRegistry", () => {
       ]);
     });
 
-    // The draft on the checkout now answers from what the worktree session saw.
-    await expect(
-      registry.listSkills({
-        backend: "acp:grok" as AppServerBackendKind,
-        cwd: "/repo",
-        cwds: ["/repo"],
-      }),
-    ).resolves.toEqual({ data: [{ skills: [], commands }] });
+    // The draft on the checkout reuses the worktree's advertisement without opening a probe session.
+    await expect(registry.listSkills({ backend, cwd: repositoryPath }))
+      .resolves.toEqual({ data: [{ skills: [], commands }] });
+    expect(transport.requests.filter(({ method }) => method === "session/new")).toHaveLength(1);
   });
 
   it("leaves Codex launchpad skill requests on the Codex client path", async () => {
@@ -579,8 +584,20 @@ describe("DesktopBackendRegistry", () => {
         launchpadOptions: {
           models: [
             {
+              id: "gpt-6.2-astra",
+              label: "GPT-6.2-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
               id: "gpt-6-astra",
               label: "GPT-6-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
+              id: "gpt-6.2-sol",
+              label: "GPT-6.2-Sol",
               supportsReasoning: true,
               supportsFast: true,
             },
@@ -2086,6 +2103,130 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each(["bundled and signed in", "bundled and signed out", "absent", "inspection failed"] as const)(
+    "publishes only verified Claude availability at startup when %s",
+    async (scenario) => {
+      const versionStarted = createDeferred<void>();
+      const answerVersion = createDeferred<string>();
+      const answerModels = createDeferred<[]>();
+      const catalogStarted = createDeferred<void>();
+      const statusPublished = createDeferred<BackendSummary | undefined>();
+      const readAuthStatus = vi.fn(async () => JSON.stringify({ loggedIn: scenario === "bundled and signed in" }));
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({}),
+        overlayStore: createOverlayStoreMock(),
+        acpAgentStore: createAcpAgentStoreMock([]),
+        claudeBackendOptions: {
+          inspectInstallation: (options) => inspectClaudeInstallation({
+            ...options,
+            resolveExecutable: async () => undefined,
+            resolveBundledExecutable: async () => {
+              if (scenario === "inspection failed") throw new Error("Fixture installation check failed");
+              return scenario === "absent" ? undefined : "/fixture/bundled/claude";
+            },
+            readVersion: () => {
+              versionStarted.resolve();
+              return answerVersion.promise;
+            },
+            readGatewayUrl: async () => undefined,
+            readAuthStatus,
+          }),
+          discoverModels: async () => {
+            catalogStarted.resolve();
+            return await answerModels.promise;
+          },
+        },
+      });
+      const readClaude = async () => (await registry.listBackends({ includeUnavailable: true })).backends
+        .find((backend) => backend.kind === "claude");
+      registry.onEvent(async (event) => {
+        if (event.notification.method === "backend/providerStatus/updated"
+          && event.notification.params.backend === "claude") {
+          statusPublished.resolve(await readClaude());
+        }
+      });
+      registry.markStartupProviderRefreshPending();
+      const beforeProbe = await readClaude();
+      const refresh = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      try {
+        expect(beforeProbe).toMatchObject({ available: false, discoveryPending: true });
+        expect(beforeProbe?.unavailableReason).toBeUndefined();
+        expect(beforeProbe?.claude).toBeUndefined();
+        if (scenario === "bundled and signed in" || scenario === "bundled and signed out") {
+          await versionStarted.promise;
+          expect(await readClaude()).toMatchObject({ available: false, discoveryPending: true });
+        }
+        answerVersion.resolve("2.1.330 (Claude Code)");
+        if (scenario === "bundled and signed in") {
+          await catalogStarted.promise;
+          // The owner publishes readiness even while the gateway's model list is still pending.
+          expect(await Promise.race([statusPublished.promise, readClaude().then(() => undefined)])).toMatchObject({
+            available: true, claude: { source: "bundled", authStatus: "signed-in" },
+          });
+          expect(readAuthStatus).toHaveBeenCalledWith("/fixture/bundled/claude", expect.anything());
+        } else {
+          await refresh;
+          const summary = await readClaude();
+          expect(summary?.discoveryPending).toBeUndefined();
+          expect(summary?.available).toBe(false);
+          if (scenario === "inspection failed") {
+            expect(summary?.unavailableReason).toBeUndefined();
+            expect(summary?.claude).toBeUndefined();
+          } else {
+            expect(summary?.unavailableReason).toBe(
+              scenario === "absent" ? CLAUDE_SETUP_INSTRUCTIONS : CLAUDE_SIGN_IN_REQUIRED,
+            );
+          }
+          expect(readAuthStatus).toHaveBeenCalledTimes(scenario === "bundled and signed out" ? 1 : 0);
+        }
+      } finally {
+        answerVersion.resolve("2.1.330 (Claude Code)");
+        answerModels.resolve([]);
+        await refresh;
+        await registry.close();
+      }
+    },
+  );
+
+  it("publishes the startup inventory and initial Claude choices while gateway validation is pending", async () => {
+    const checking = createDeferred<void>();
+    const verified = createDeferred<void>();
+    const initial = [{ id: "opus", label: "Opus 4.7" }];
+    const latest = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { ...initial[0], other: true }];
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([]),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+        discoverModels: async ({ onInitialGatewayModels }) => {
+          onInitialGatewayModels?.(initial);
+          checking.resolve();
+          await verified.promise;
+          return latest;
+        },
+      },
+    });
+    const inventory = vi.fn();
+    const models = async () => (await registry.listBackends({ includeUnavailable: true })).backends
+      .find(({ kind }) => kind === "claude")?.launchpadOptions?.models;
+    registry.onEvent((event) => {
+      if (event.notification.method === "navigation/providerThreads/refreshed") inventory();
+    });
+    const startup = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    try {
+      await checking.promise;
+      await vi.waitFor(() => expect(inventory).toHaveBeenCalledOnce());
+      expect(await models()).toEqual(initial);
+      verified.resolve();
+      await vi.waitFor(async () => expect(await models()).toEqual(latest));
+      expect(inventory).toHaveBeenCalledOnce();
+    } finally {
+      verified.resolve();
+      await startup;
+      await registry.close();
+    }
+  });
+
   it("marks the durable Codex summary pending while startup discovery runs", async () => {
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({}),
@@ -2388,7 +2529,7 @@ describe("DesktopBackendRegistry", () => {
         localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
       ).toHaveBeenCalledWith(
         expect.objectContaining({
-          enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity"],
+          enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity", "opencode"],
           preferences: {
             kimi: { overridePath: "/opt/pwragent/bin/kimi" },
           },
@@ -2583,6 +2724,110 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.listThreadsCallCount).toBe(1);
     await registry.close();
   });
+
+  it("serves every retained navigation row after a bounded startup prewarm", async () => {
+    const provider = createDeferred<void>();
+    const acpDiscovery = createDeferred<void>();
+    const codexClient = new MockBackendClient({ listThreadsDelay: provider.promise });
+    const threads = Array.from({ length: 70 }, (_, index) => ({
+      id: `saved-${index}`, source: "codex" as const, title: `Saved ${index}`,
+      titleSource: "explicit" as const, linkedDirectories: [], updatedAt: 100 - index,
+    }));
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), discoverLocalAcpAgents: async () => {
+        await acpDiscovery.promise;
+        return [];
+      },
+      providerThreadSnapshotStore: {
+        list: () => [{ backend: "codex", observedAt: 100, threads }], replace: vi.fn(),
+      },
+    });
+    await registry.listThreads({ callerReason: "startup-prewarm", limit: 50, maxPages: 1 });
+    expect(registry.readStartupNavigationThreads()).toBeUndefined();
+    registry.markStartupProviderRefreshPending();
+    const refresh = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    const sidebar = registry.readStartupNavigationThreads();
+    try {
+      // A display read must finish with complete saved membership while a live
+      // provider read cannot make progress.
+      await vi.waitFor(() => expect(codexClient.listThreadsCallCount).toBe(1));
+      expect((await sidebar)?.map(({ id }) => id)).toEqual(threads.map(({ id }) => id));
+    } finally {
+      provider.resolve();
+      acpDiscovery.resolve();
+      await Promise.allSettled([refresh, sidebar]);
+      await registry.close();
+    }
+  });
+
+  it("excludes saved Codex rows archived after the provider observation", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const snapshots = new ProviderThreadSnapshotStore(db);
+    const rows = ["visible", "retention", "tombstone", "restored"].map((id): AppServerThreadSummary => ({
+      id, source: "codex", title: id, titleSource: "explicit", linkedDirectories: [],
+    }));
+    snapshots.replace({ backend: "codex", observedAt: 100, threads: rows });
+    await overlayStore.observeArchivedThreads(["retention", "restored"].map((threadId) => ({ backend: "codex", threadId })), 200);
+    await overlayStore.setThreadArchiveTombstone({ backend: "codex", threadId: "tombstone", archivedAt: 300 });
+    await overlayStore.setThreadArchiveTombstone({ backend: "codex", threadId: "restored", restoredAt: 400 });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore, providerThreadSnapshotStore: snapshots,
+    });
+    try {
+      registry.markStartupProviderRefreshPending();
+      const saved = await registry.readStartupNavigationThreads();
+      expect(saved?.map(({ id }) => id)).toEqual(["visible", "restored"]);
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it.each([false, true])("reports startup listing completeness when Codex is installed: %s", async (installed) => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ listThreadsError: new Error("Codex did not list") }),
+      overlayStore: createOverlayStoreMock(), discoverLocalAcpAgents: async () => [],
+      providerThreadSnapshotStore: { list: () => [], replace: vi.fn() },
+      resolveCodexRuntimeCommand: async () => {
+        if (!installed) throw new Error("Codex is absent");
+        return { command: "/fixture/codex" };
+      },
+    });
+    try {
+      await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      const published = await registry.listThreads({ enrichDirectories: false });
+      expect(registry.isIncompleteThreadList(published)).toBe(installed);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([[16, 4], [32, 4], [64, 4], [16, 8], [16, 16], [64, 16]])(
+    "reads live review records once for %i saved rows and %i active reviews", async (rowCount, reviewCount) => {
+      const threads = Array.from({ length: rowCount }, (_, index): AppServerThreadSummary => ({
+        id: `row-${index}`, source: "codex", title: "Saved thread", titleSource: "explicit",
+        threadStatus: "idle", linkedDirectories: [],
+      }));
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(),
+        providerThreadSnapshotStore: { list: () => [{ backend: "codex", observedAt: 100, threads }], replace: vi.fn() },
+      });
+      try {
+        registry.markStartupProviderRefreshPending();
+        const turnState = registry.context.turnState;
+        const active = threads.slice(0, reviewCount).map(({ id }) => id);
+        for (const parentThreadId of active) turnState.activateReview({
+          backend: "codex", parentBackend: "codex", parentThreadId, mode: "managed", reviewThreadId: `review-${parentThreadId}`,
+          turnId: "review-turn", task: "Review", displayText: "Review", createdAt: 101,
+        });
+        const reads = vi.spyOn(turnState, "liveReviewRecords");
+        const rows = await registry.readStartupNavigationThreads();
+        expect(rows?.filter(({ threadStatus }) => threadStatus === "active").map(({ id }) => id)).toEqual(active);
+        expect(reads).toHaveBeenCalledOnce();
+      } finally { await registry.close(); }
+    },
+  );
 
   it.each(["before", "after"] as const)("keeps the live inventory when startup publishes %s the first live read", async (publication) => {
     const listed = createDeferred<void>();
@@ -2855,6 +3100,71 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each(["recovers", "stays unavailable"] as const)("preserves To-do ownership when startup fails and Codex %s", async (outcome) => {
+    const thread = (id: string): AppServerThreadSummary => ({
+      id, source: "codex", title: id, titleSource: "explicit", linkedDirectories: [],
+    });
+    const previous = thread("previous-live");
+    const saved = thread("saved-but-archived");
+    const live = thread("current-live");
+    let startup = false;
+    const client = new MockBackendClient({});
+    const providerLists = vi.spyOn(client, "listThreads").mockImplementation(async (params, diagnostics) => {
+      if (params?.archived) return [];
+      if (diagnostics?.callerReason === "startup-provider-refresh" || (startup && outcome === "stays unavailable")) {
+        throw new Error("Codex unavailable");
+      }
+      return startup ? [live] : [previous];
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      discoverLocalAcpAgents: async () => [],
+      resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex" }),
+      providerThreadSnapshotStore: {
+        list: () => [{ backend: "codex", observedAt: 1, threads: [saved] }],
+        replace: vi.fn(),
+      },
+    });
+    const getRegistry = vi.spyOn(backendRegistry, "getDesktopBackendRegistry").mockReturnValue(registry);
+    const cards = [previous, saved, live].map(({ id }): ThreadTodo => ({
+      id, backend: "codex", threadId: id, kind: "reminder", status: "open", title: id, createdAt: 1, updatedAt: 1,
+    }));
+    const feed = new ThreadTodoFeed({
+      readOpenCards: () => cards,
+      loadOwners: listLocalTodoOwnerThreads,
+      managedThreadKeys: () => new Set(),
+      withDispatchDefaults: async (todos) => todos,
+      mergeMethods: () => ({ defaultMethod: "squash", byProject: {} }),
+    }, () => {});
+    const unsubscribe = registry.onEvent((event) => feed.handleBackendEvent(event));
+    onTestFinished(async () => {
+      unsubscribe();
+      getRegistry.mockRestore();
+      await registry.close();
+    });
+
+    expect((await feed.snapshot()).todos.map(({ threadId }) => threadId)).toEqual([previous.id]);
+    providerLists.mockClear();
+    expect((await listLocalTodoOwnerThreads()).map(({ id }) => id)).toEqual([previous.id]);
+    expect(providerLists).not.toHaveBeenCalled();
+
+    // A navigation snapshot may be useful during a failed refresh. Eligible
+    // cards must come from a complete provider inventory or the last good feed.
+    startup = true;
+    await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    expect(registry.getStartupProviderRefreshStatus()?.state).toBe("degraded");
+    await feed.idle();
+    expect((await feed.snapshot()).todos.map(({ threadId }) => threadId))
+      .toEqual([outcome === "recovers" ? live.id : previous.id]);
+    expect((await registry.listThreads({ enrichDirectories: false })).map(({ id }) => id)).toEqual([saved.id]);
+    if (outcome === "recovers") {
+      expect((await listLocalTodoOwnerThreads()).map(({ id }) => id)).toEqual([live.id]);
+    }
+    const ownerReads = providerLists.mock.calls.filter(([, diagnostics]) => diagnostics?.callerReason === "thread-todo-owners");
+    expect(ownerReads.map(([params]) => params?.enrichDirectories)).toEqual([false]);
+  });
+
   async function createSelectedCodexRegistry(codexClient: MockBackendClient) {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-incomplete-listing-"));
     const configStore = new DesktopConfigStore({ configPath: path.join(tempRoot, "config.toml") });
@@ -2941,7 +3251,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("does not mark a listing incomplete when no Codex executable is selected", async () => {
-    const noExecutable = new Error("Codex discovery has not selected an executable. Refresh Codex in Settings.");
+    const noExecutable = new Error("Codex discovery has not selected an executable. Select Check again under Setup in Settings → Codex.");
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ listThreadsError: noExecutable }),
       overlayStore: createOverlayStoreMock(),

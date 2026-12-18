@@ -1,6 +1,8 @@
 import { ipcMain, shell } from "electron";
 import fs from "node:fs";
 import type {
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   CreateDesktopPwrAgentProfileRequest,
   CreateDesktopPwrAgentProfileResponse,
   DeleteDesktopPwrAgentProfileRequest,
@@ -22,6 +24,7 @@ import type {
   WriteDesktopSecretsToProfileResponse,
 } from "@pwragent/shared/contracts/settings";
 import {
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_CREATE_CHANNEL,
   PROFILES_DELETE_CHANNEL,
   PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL,
@@ -34,12 +37,14 @@ import {
   PROFILES_WRITE_SECRETS_CHANNEL,
 } from "../../../shared/ipc";
 import { spawnDetachedProcess } from "../../detached-launch";
+import { isProfileRecentlyUsed } from "@pwragent/shared/profile-menu";
 import {
   PWRAGENT_PROFILE_ENV,
   assertProfileCanBeDeleted,
   deleteProfile,
   ensureProfileExists,
   ensureNamedProfileExists,
+  findLiveProfileRuntimeMarkers,
   forgetDeletedProfile,
   normalizeProfileName,
   readProfilesRegistry,
@@ -49,6 +54,7 @@ import {
   resolveDefaultProfileName,
   resolveProfileDir,
   setDefaultProfileName,
+  updateLastUsed,
   writeProfilesRegistry,
   type ProfileEntry,
 } from "../../profile";
@@ -67,26 +73,87 @@ export { writeDesktopSecretsToProfile } from "../../settings/profile-secret-serv
 
 type ProfilesIpcHandlerOptions = {
   onProfilesChanged?: () => void;
+  activateGraduatedBootstrapProfile?: (
+    request: ActivateGraduatedBootstrapProfileRequest,
+    sender: Electron.WebContents,
+  ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
 };
 
-export function listDesktopPwrAgentProfiles(): ListDesktopPwrAgentProfilesResponse {
+function isStaleProfileRunning(
+  profile: ProfileEntry,
+  activeProfile: string,
+  defaultProfile: string,
+  now: number,
+): boolean {
+  if (
+    profile.show_in_menu === false
+    || profile.name === activeProfile
+    || profile.name === defaultProfile
+    || isProfileRecentlyUsed(profile.last_used, now)
+  ) {
+    return false;
+  }
+  return findLiveProfileRuntimeMarkers(profile.name, { now }).length > 0;
+}
+
+export type DesktopPwrAgentMenuProfile = {
+  name: string;
+  displayName?: string;
+  lastUsed?: string;
+  active: boolean;
+  default: boolean;
+  showInMenu: boolean;
+  running?: boolean;
+};
+
+/**
+ * Lightweight profile listing for the application and Dock menus. Skips
+ * reading each profile's `config.toml` and scanning Codex auth homes, which
+ * the menus never display and which otherwise scales with profile count on
+ * every menu rebuild.
+ */
+export function listDesktopPwrAgentProfilesForMenu(
+  now = Date.now(),
+): DesktopPwrAgentMenuProfile[] {
   const activeProfile = resolveActiveProfileName();
   const defaultProfile = resolveDefaultProfileName();
-
-  return {
-    activeProfile,
-    defaultProfile,
-    profiles: listOrderedProfileEntries().map((profile) => ({
+  return listOrderedProfileEntries().map((profile) => {
+    const running = isStaleProfileRunning(profile, activeProfile, defaultProfile, now);
+    return {
       name: profile.name,
       displayName: profile.display_name,
       lastUsed: profile.last_used,
       active: profile.name === activeProfile,
       default: profile.name === defaultProfile,
-      profileDir: resolveProfileDir(profile.name),
-      canDelete: profile.name !== activeProfile && profile.name !== "default",
-      codexProfile: readPwrAgentProfileCodexProfile(profile.name),
       showInMenu: profile.show_in_menu !== false,
-    })),
+      ...(running ? { running: true } : {}),
+    };
+  });
+}
+
+export function listDesktopPwrAgentProfiles(): ListDesktopPwrAgentProfilesResponse {
+  const activeProfile = resolveActiveProfileName();
+  const defaultProfile = resolveDefaultProfileName();
+  const now = Date.now();
+
+  return {
+    activeProfile,
+    defaultProfile,
+    profiles: listOrderedProfileEntries().map((profile) => {
+      const running = isStaleProfileRunning(profile, activeProfile, defaultProfile, now);
+      return {
+        name: profile.name,
+        displayName: profile.display_name,
+        lastUsed: profile.last_used,
+        active: profile.name === activeProfile,
+        default: profile.name === defaultProfile,
+        profileDir: resolveProfileDir(profile.name),
+        canDelete: profile.name !== activeProfile && profile.name !== "default",
+        codexProfile: readPwrAgentProfileCodexProfile(profile.name),
+        showInMenu: profile.show_in_menu !== false,
+        ...(running ? { running: true } : {}),
+      };
+    }),
   };
 }
 
@@ -196,9 +263,9 @@ function readPwrAgentProfileCodexProfile(profileName: string) {
     ?? discovery.profiles[0]!;
 }
 
-export function openDesktopPwrAgentProfile(
+export async function openDesktopPwrAgentProfile(
   request: OpenDesktopPwrAgentProfileRequest,
-): OpenDesktopPwrAgentProfileResponse {
+): Promise<OpenDesktopPwrAgentProfileResponse> {
   const profile = normalizeProfileName(request.profile);
   if (!profile) {
     throw new Error(
@@ -215,6 +282,12 @@ export function openDesktopPwrAgentProfile(
   }
 
   if (requestProfileInstanceFocus(profile)) {
+    try {
+      updateLastUsed(profile);
+    } catch {
+      // Focusing an already-running instance should not fail if another process
+      // holds the profiles registry temporarily.
+    }
     return { opened: false, profile, reason: "focused" };
   }
 
@@ -234,10 +307,16 @@ export function openDesktopPwrAgentProfile(
   // main process needs electron-vite's renderer endpoint to render correctly.
   // The new instance outlives this one, so it must not keep this process's
   // open files (see spawnDetachedProcess).
-  spawnDetachedProcess(process.execPath, args, {
+  await spawnDetachedProcess(process.execPath, args, {
     ...process.env,
     [PWRAGENT_PROFILE_ENV]: profile,
   });
+  try {
+    updateLastUsed(profile);
+  } catch {
+    // Launching the new profile already succeeded; registry contention should
+    // not turn a successful open into a failure.
+  }
 
   return { opened: true, profile };
 }
@@ -468,8 +547,13 @@ export function registerProfilesIpcHandlers(
     async (
       _event,
       request: OpenDesktopPwrAgentProfileRequest,
-    ): Promise<OpenDesktopPwrAgentProfileResponse> =>
-      openDesktopPwrAgentProfile(request),
+    ): Promise<OpenDesktopPwrAgentProfileResponse> => {
+      const response = await openDesktopPwrAgentProfile(request);
+      if (response.opened || response.reason === "focused") {
+        options.onProfilesChanged?.();
+      }
+      return response;
+    },
   );
 
   ipcMain.removeHandler(PROFILES_CREATE_CHANNEL);
@@ -562,6 +646,29 @@ export function registerProfilesIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL);
+  ipcMain.handle(
+    PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+    async (
+      event,
+      request: ActivateGraduatedBootstrapProfileRequest,
+    ): Promise<ActivateGraduatedBootstrapProfileResponse> => {
+      const profile = normalizeProfileName(request.profile);
+      if (!profile) {
+        throw new Error(
+          `Profile name "${request.profile}" must contain at least one letter or number.`,
+        );
+      }
+      if (!options.activateGraduatedBootstrapProfile) {
+        return { profile, status: "not-bootstrap-mode" };
+      }
+      return await options.activateGraduatedBootstrapProfile(
+        { profile },
+        event.sender,
+      );
+    },
+  );
+
   ipcMain.removeHandler(PROFILES_WRITE_SECRETS_CHANNEL);
   ipcMain.handle(
     PROFILES_WRITE_SECRETS_CHANNEL,
@@ -579,7 +686,10 @@ export function disposeProfilesIpcHandlers(): void {
   ipcMain.removeHandler(PROFILES_CREATE_CHANNEL);
   ipcMain.removeHandler(PROFILES_SET_DEFAULT_CHANNEL);
   ipcMain.removeHandler(PROFILES_DELETE_CHANNEL);
+  ipcMain.removeHandler(PROFILES_REORDER_CHANNEL);
+  ipcMain.removeHandler(PROFILES_SET_MENU_VISIBILITY_CHANNEL);
   ipcMain.removeHandler(PROFILES_SET_CODEX_PROFILE_CHANNEL);
   ipcMain.removeHandler(PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL);
+  ipcMain.removeHandler(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(PROFILES_WRITE_SECRETS_CHANNEL);
 }

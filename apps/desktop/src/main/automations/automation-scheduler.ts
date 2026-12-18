@@ -1,3 +1,5 @@
+import type { ScriptRunRecord } from "@pwragent/shared/scripts";
+import type { ScriptService } from "../scripts/script-service";
 import type {
   AutomationPriorRunContext,
   AutomationRunSourceBatchedEntry,
@@ -28,9 +30,20 @@ import type { AutomationRecord, AutomationStorage } from "@pwragent/owner-core/a
 
 const automationSchedulerLog = getMainLogger("pwragent:automation-scheduler");
 
+export type WorkflowSchedules = {
+  inbound?(event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean): Promise<void>;
+  next(): number | undefined;
+  evaluate(now: number, available: () => boolean, clock: () => number): Promise<void> | undefined;
+};
+
 export type AutomationSchedulerOptions = {
+  workflows?: () => WorkflowSchedules | undefined;
   store: AutomationStorage;
   runner: AutomationRunner;
+  scripts?: Pick<ScriptService, "automate">;
+  onScriptComplete?: (
+    automation: AutomationRecord, run: AutomationRunSummary, result?: ScriptRunRecord,
+  ) => Promise<void>;
   gateRunner?: AutomationGateRunner;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
@@ -141,6 +154,9 @@ export class AutomationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private stopped = false;
+  private workflowScan?: symbol;
+  private workflowRetryAt?: number;
+  private readonly scriptControllers = new Set<AbortController>();
   private dispatchPauseCount = 0;
   private readonly pausedDispatchWaiters = new Set<(proceed: boolean) => void>();
   private readonly leaseBlockedLanes = new Set<string>();
@@ -175,6 +191,9 @@ export class AutomationScheduler {
 
   stop(): void {
     this.stopped = true;
+    this.workflowScan = undefined;
+    this.workflowRetryAt = undefined;
+    for (const controller of this.scriptControllers) controller.abort();
     this.running = false;
     this.options.gateRunner?.stopAll?.();
     clearTimeout(this.providerRetryTimer);
@@ -206,6 +225,7 @@ export class AutomationScheduler {
    */
   quiesceDispatch(): () => Promise<void> {
     this.dispatchPauseCount += 1;
+    this.workflowScan = undefined;
     if (this.timer) {
       this.clearTimer(this.timer);
       this.timer = null;
@@ -235,6 +255,7 @@ export class AutomationScheduler {
         error: error instanceof Error ? error.message : String(error),
       });
     };
+    const workflow = this.options.workflows && !this.workflowScan ? this.evaluateWorkflows(now) : undefined;
     try {
       try {
         // A run whose instance died would otherwise hold its lane until a
@@ -264,7 +285,13 @@ export class AutomationScheduler {
     } catch (error) {
       logFailure("automation schedule evaluation failed", error);
     } finally {
-      this.scheduleNextTimer(failed ? AUTOMATION_EVALUATION_RETRY_MS : 0);
+      const delay = failed ? AUTOMATION_EVALUATION_RETRY_MS : 0;
+      // Agent authorization can outlast the next regular deadline.
+      if (workflow && this.workflowScan) {
+        this.scheduleNextTimer(delay);
+        await workflow;
+      }
+      this.scheduleNextTimer(delay);
     }
   }
 
@@ -712,6 +739,36 @@ export class AutomationScheduler {
     return undefined;
   }
 
+  private async finishScript(automation: AutomationRecord, run: AutomationRunSummary): Promise<void> {
+    const controller = new AbortController();
+    this.scriptControllers.add(controller);
+    try {
+      let result: ScriptRunRecord | undefined;
+      try {
+        result = await this.options.scripts?.automate(automation, controller.signal);
+      } catch {
+        // Dispatch errors can contain local paths or input. Persist only a summary.
+      }
+      const failed = !result || result.status === "failed" || result.status === "timed_out";
+      const terminal = this.options.store.markRunTerminal({
+        runId: run.id,
+        // A quiet execution consumes the same run allowance as any other.
+        status: failed ? "failed" : "completed",
+        failureReason: result?.status === "timed_out" ? "timed_out" : undefined,
+        errorMessage: !result ? "Script dispatch failed" : failed ? "Script run failed. See " + result.runId : undefined,
+        usage: result?.agentPromptCount === 0 ? { totalCostMicros: 0, totalTokens: 0, currency: "USD" } : undefined,
+        now: this.now(),
+      });
+      if (terminal) await this.options.onScriptComplete?.(automation, terminal, result);
+    } finally {
+      this.scriptControllers.delete(controller);
+      // There is no provider completion notification to release this lane.
+      if (!this.stopped) void this.startNextQueuedRun(automation.id).catch((error: unknown) => {
+        automationSchedulerLog.warn("script lane dispatch failed", { error: String(error) });
+      });
+    }
+  }
+
   private async submitRun(params: {
     automation: AutomationRecord;
     runId: string;
@@ -763,6 +820,14 @@ export class AutomationScheduler {
         if (!proceed) return undefined;
       }
       if (this.stopped) return undefined;
+      if (params.automation.executionMode === "script") {
+        // The durable running claim serializes this lane. The scheduler can
+        // now admit other lanes and rearm its timer before this script ends.
+        void this.finishScript(params.automation, claimed).catch((error: unknown) => {
+          automationSchedulerLog.warn("script completion failed", { error: String(error) });
+        });
+        return { status: "started", queueEntryId: buildLaneQueueEntryId(claimed.id), runId: claimed.id };
+      }
       const priorRuns = this.collectPriorRunContext(params.automation, run.id, params.now);
       const result = await this.options.runner.submitRun({
         automation: params.automation,
@@ -1239,13 +1304,50 @@ export class AutomationScheduler {
     }
   }
 
+  // Re-arming a timer can race a permission lookup. Share the active scan
+  // across callbacks, and fence it across a pause or loss of ownership.
+  private async evaluateWorkflows(now: number) {
+    if (!this.running || this.stopped || this.dispatchPauseCount
+      || (this.workflowRetryAt !== undefined && now < this.workflowRetryAt)) return;
+    const scan = Symbol();
+    this.workflowScan = scan;
+    this.workflowRetryAt = undefined;
+    const available = () => this.workflowScan === scan;
+    try {
+      const pending = this.options.workflows?.()?.evaluate(now, available, () => this.now());
+      if (pending) await pending;
+    } catch (error) {
+      if (available()) this.deferWorkflows(error);
+    } finally {
+      if (available()) this.workflowScan = undefined;
+    }
+  }
+
+  private deferWorkflows(error: unknown) {
+    this.workflowRetryAt = this.now() + AUTOMATION_EVALUATION_RETRY_MS;
+    automationSchedulerLog.warn("workflow schedule evaluation failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return this.workflowRetryAt;
+  }
+
+  private nextWorkflowAt() {
+    if (this.dispatchPauseCount || this.workflowScan) return;
+    if (this.workflowRetryAt !== undefined) return this.workflowRetryAt;
+    try {
+      return this.options.workflows?.()?.next();
+    } catch (error) {
+      return this.deferWorkflows(error);
+    }
+  }
+
   private scheduleNextTimer(minDelayMs = 0): void {
     if (!this.running) return;
     if (this.timer) {
       this.clearTimer(this.timer);
       this.timer = null;
     }
-    const nextRunAt = this.options.store
+    const automationAt = this.options.store
       .listAutomations()
       .filter((automation) =>
         automation.status === "enabled"
@@ -1253,8 +1355,10 @@ export class AutomationScheduler {
       .map((automation) => automation.nextRunAt)
       .filter((value): value is number => value !== undefined)
       .sort((left, right) => left - right)[0];
-    if (nextRunAt === undefined) return;
-    const delayMs = Math.max(minDelayMs, nextRunAt - this.now());
+    const workflowAt = this.nextWorkflowAt();
+    const nextRunAt = Math.min(automationAt ?? Infinity, workflowAt ?? Infinity);
+    if (!Number.isFinite(nextRunAt)) return;
+    const delayMs = Math.min(2_147_483_647, Math.max(minDelayMs, nextRunAt - this.now()));
     this.timer = this.setTimer(() => {
       void this.evaluateDueAutomations();
     }, delayMs);
@@ -1368,6 +1472,7 @@ function buildLaneQueuedResult(params: {
 }): AutomationRunSubmissionResult {
   return {
     status: "queued",
+    runId: params.run.id,
     queueEntryId: buildLaneQueueEntryId(params.run.id),
     position: params.position,
   };

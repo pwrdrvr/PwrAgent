@@ -1,8 +1,9 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type {
   NavigationDirectoryRow,
   NavigationQueryEntry,
+  NavigationQueryPage,
   NavigationQueryRequest,
   NavigationRow,
 } from "@pwragent/shared/contracts/navigation";
@@ -95,6 +96,26 @@ function offPageSelection(childCount: number, selectedIndex: number, remote: boo
   };
   return { children, childResource, allEntries, render };
 }
+
+it("keeps a selected grandchild under its pinned root while the nested child page is loading", () => {
+  const data = fixture([0, 0, 0], [-1, 0, 1]);
+  const [root, parent, selected] = data.rows;
+  const directory = data.directories[0]!;
+  root!.pinnedRank = "1024";
+  const resource = data.resources.get(`children:${navigationIdentityKey(parent!.ref)}`)!;
+  const chain = [root!, parent!, selected!];
+  const selectionAncestry: NavigationQueryPage = { ...resource.state.page!, selectionDirectory: directory,
+    entries: chain.map((row, i) => ({ row, placement: i ? { kind: "child", parent: chain[i - 1]!.ref } : { kind: "root" },
+      orderKey: String(i) })) };
+  const displayed = () => {
+    const model = buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry });
+    const trays = createSubthreadTrays(model.childThreadsByParentKey, model.directoryPinnedThreads, model.ownerChildOrder);
+    return trays.subtree(`codex:${root!.id}`).map((row) => row.id);
+  };
+  expect(displayed()).toEqual([parent!.id, selected!.id]);
+  resource.state = { ...resource.state, page: undefined };
+  expect(displayed()).toEqual([parent!.id, selected!.id]);
+});
 
 // Oracle: the owner's complete sibling order. Selecting a child missing from
 // an otherwise current page inserts it in that order, and a refreshed page
@@ -229,4 +250,84 @@ it("orders only mounted directory children by native owner ranks across exact ba
     expect(trays.subtree(`remote:peer:codex:${parent.id}`).map((row) => row.id))
       .toEqual([...mounted].sort((a, b) => rank.get(a.id)! - rank.get(b.id)!).map((row) => row.id));
   }));
+});
+
+it("classifies a viewer root without searching the window for its unmounted legacy parent", () => {
+  const data = fixture([0], [-1]);
+  const root = data.rows[0]!;
+  root.parentThreadId = "unmounted";
+  root.ref.ownerInstanceId = "studio";
+  root.federation = { ref: buildFederatedThreadRef({ backend: root.source, instanceId: "studio", threadId: root.id }),
+    instanceLabel: "Studio" };
+  data.threadsByKey = new Map([[`remote:studio:codex:${root.id}`, root]]);
+  const directory = data.directories[0]!;
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const iterate = vi.spyOn(data.threadsByKey, Symbol.iterator);
+  const model = buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry: { ...page, selectionDirectory: directory } });
+  expect(model.unpinnedThreads).toEqual([root]);
+  expect(iterate).not.toHaveBeenCalled();
+});
+
+it("drops a woken child's old detached placement while its parent tray admits it again", () => {
+  const data = fixture([0, 0], [-1, 0]);
+  const [parent, child] = data.rows;
+  parent!.pinnedRank = "1024";
+  child!.snoozedUntil = 100;
+  const directory = { ...data.directories[0]!, directoryThreadsCollapsed: true };
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const model = buildPagedDirectoryPresentation({ ...data, directory, now: 101, selectionAncestry: {
+    ...page,
+    selectionDirectory: { ...directory, nextSnoozeWakeAt: 100 },
+    entries: [{ row: child!, placement: { kind: "root" }, orderKey: "0" }],
+  } });
+  expect(model.childThreadsByParentKey.get(`codex:${parent!.id}`)).toEqual([child]);
+  expect(model.selectedUnpinnedThreads).toEqual([]);
+});
+
+it.each([true, false])("retains a selected viewer root at its wake deadline (Unpinned folded: %s)", (folded) => {
+  const data = fixture([0], [-1]);
+  const root = data.rows[0]!;
+  root.ref.ownerInstanceId = "studio";
+  root.federation = { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "studio", threadId: root.id }), instanceLabel: "Studio" };
+  root.parentThreadId = "owner-parent";
+  root.snoozedUntil = 100;
+  data.threadsByKey = new Map([[`remote:studio:codex:${root.id}`, root]]);
+  const directory = { ...data.directories[0]!, directoryThreadsCollapsed: folded, snoozedRootCount: 1, nextSnoozeWakeAt: 100 };
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const selected = { ...page, selectionDirectory: directory, entries: [{ row: root, placement: { kind: "root" as const }, orderKey: "0" }] };
+  data.resources.clear();
+  const at = (now: number) => buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry: selected, now });
+  expect(at(99).selectedSnoozedThreads).toEqual([root]);
+  const awake = at(100);
+  expect(awake.selectedUnpinnedThreads).toEqual(folded ? [root] : []);
+  expect(awake.unpinnedThreads).toEqual(folded ? [] : [root]);
+});
+
+it.each([true, false])("moves a selected snoozed child to Settled when its tray settles (Snoozed folded: %s)", (snoozedCollapsed) => {
+  const data = fixture([0, 0], [-1, 0]);
+  const [parent, child] = data.rows;
+  child!.snoozedUntil = 100;
+  const directory = { ...data.directories[0]!, snoozedRootCount: 1, snoozedCollapsed, nextSnoozeWakeAt: 100 };
+  const collection = data.resources.get(`directory:${directory.key}`)!;
+  const entry: NavigationQueryEntry = { row: child!, placement: { kind: "root" }, orderKey: "0" };
+  data.resources.clear();
+  if (snoozedCollapsed) {
+    entry.placement = { kind: "root", directoryAncestors: [parent!.ref] };
+  } else {
+    data.resources.set(collection.id, collection);
+    const id = `directory-snoozed:${directory.key}`;
+    data.resources.set(id, { id, loading: false, state: {
+      ...createNavigationPageState({ protocol: 2, consumer: "main-sidebar",
+        query: { kind: "directory", directoryKey: directory.key, snoozed: "only" } }),
+      page: { ...collection.state.page!, entries: [entry] },
+    } });
+  }
+  const selected = { ...collection.state.page!, selectionDirectory: directory, entries: [entry] };
+  // Settling the parent settles its local descendants too, clearing their snooze.
+  const settledChild = { ...child!, settledAt: 50, snoozedUntil: undefined };
+  data.threadsByKey.set(`codex:${parent!.id}`, { ...parent!, settledAt: 50 });
+  data.threadsByKey.set(`codex:${child!.id}`, settledChild);
+  const model = buildPagedDirectoryPresentation({ ...data, directory: { ...directory, settledRootCount: 1 }, selectionAncestry: selected, now: 60 });
+  expect(model.selectedSettledThreads).toEqual([settledChild]);
+  expect([...model.selectedSnoozedThreads, ...model.snoozedThreads]).toEqual([]);
 });

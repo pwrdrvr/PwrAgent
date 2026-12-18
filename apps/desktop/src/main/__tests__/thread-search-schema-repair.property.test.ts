@@ -31,7 +31,7 @@ it.each([false, true].flatMap((legacyFts) =>
       } else {
         db.raw.exec("DROP TABLE thread_search_fts_rows");
       }
-      db.raw.exec("DROP INDEX idx_thread_usage_lines_identity");
+      db.raw.exec("DROP INDEX idx_thread_usage_lines_turn");
       const version = CURRENT_STATE_DB_USER_VERSION + Number(newer);
       db.raw.pragma(`user_version = ${version}`);
       db.close();
@@ -40,7 +40,8 @@ it.each([false, true].flatMap((legacyFts) =>
       expect(db.raw.pragma("user_version", { simple: true })).toBe(version);
       const mapping = db.raw.prepare("SELECT fts_rowid AS rowid, identity_key FROM thread_search_fts_rows ORDER BY identity_key").all();
       expect(mapping).toEqual(db.raw.prepare("SELECT rowid, identity_key FROM thread_search_fts ORDER BY identity_key").all());
-      expect(db.raw.prepare("SELECT name FROM sqlite_schema WHERE name = 'idx_thread_usage_lines_identity'").get()).toBeDefined();
+      expect(db.raw.prepare("SELECT name FROM sqlite_schema WHERE name = 'idx_thread_usage_lines_turn'").get()).toBeDefined();
+      expect(db.raw.prepare("SELECT name FROM sqlite_schema WHERE name = 'idx_thread_usage_lines_identity'").get()).toBeUndefined();
       store.upsertThreads(threads.slice(1));
       store.upsertThread({ ...threads[1], title: "Updated Needle" });
       expect(store.search({ query: "Updated", identityKeys: ["codex:thread-1"], limit: 10 }).map((r) => r.threadId)).toEqual(["thread-1"]);

@@ -9,10 +9,11 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
@@ -21,11 +22,11 @@ const checkerModule = new URL("./check-signing-input.mjs", import.meta.url);
 const materializerModule = new URL("./materialize-signing-input.mjs", import.meta.url);
 const archiveVerifierModule = new URL("./verify-signing-input-archive.mjs", import.meta.url);
 
-function check(code) {
+function check(code, env = process.env) {
   return spawnSync(process.execPath, [
     "--experimental-vm-modules", "--input-type=module", "-e",
     `import { checkPlatformRuntimeClosure, checkSigningInput, checkPlatformSigningInput, signingInputPaths } from ${JSON.stringify(checkerModule.href)};\n${code}`,
-  ], { encoding: "utf8" });
+  ], { encoding: "utf8", env });
 }
 
 function copyWindowsSigningInputSources(input, paths) {
@@ -80,6 +81,11 @@ materializeSigningInput("windows", ${JSON.stringify(output)}, signingInputPaths.
   ], { encoding: "utf8" });
 }
 
+function fileInode(path) {
+  // Distinct 64-bit NTFS file IDs can round to the same JavaScript number.
+  return statSync(path, { bigint: true }).ino;
+}
+
 function verifyWindowsSigningInputArchive(archive, mode = "quiet") {
   const options = mode === "quiet" ? "{}" : `{
   spawnTar(command, args, options) {
@@ -107,7 +113,7 @@ await verifySigningInputArchive("windows", ${JSON.stringify(archive)}, signingIn
   ], { encoding: "utf8" });
 }
 
-for (const platform of ["windows", "macos"]) {
+for (const platform of ["windows", "macos-x64", "macos-arm64"]) {
   it(`${platform} archive includes the ASAR helper and all static local imports`, () => {
     const result = spawnSync(process.execPath, ["--experimental-vm-modules", checker, platform], { encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
@@ -115,24 +121,23 @@ for (const platform of ["windows", "macos"]) {
   });
 
   it(`${platform} rejects the beta.2 missing-helper regression`, () => {
-    const result = check(`checkPlatformSigningInput("${platform}", signingInputPaths.${platform}.filter(path => !path.endsWith("/packaged-html-rules.mjs")));`);
+    const result = check(`checkPlatformSigningInput("${platform}", signingInputPaths[${JSON.stringify(platform)}].filter(path => !path.endsWith("/packaged-html-rules.mjs")));`);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("verify-asar-contents.mjs imports ./packaged-html-rules.mjs");
   });
 }
 
-// These replaced the old release.yml tar-list assertions. Neither is a
-// static import, so dropping either must still fail the platform contract.
-for (const path of [
-  "apps/desktop/release-stage-arm64",
-  "apps/desktop/scripts/assemble-mac-release.mjs",
-]) {
-  it(`rejects the macOS archive without ${path}`, () => {
-    const result = check(`checkPlatformSigningInput("macos", signingInputPaths.macos.filter(path => path !== ${JSON.stringify(path)}));`);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`Signing input omits required entry point ${path}`);
-  });
-}
+it.each(["x64", "arm64"])("requires exactly the signing stage for macOS %s", (arch) => {
+  const platform = JSON.stringify("macos-" + arch);
+  const stage = "apps/desktop/release-stage-" + arch;
+  const otherStage = "apps/desktop/release-stage-" + (arch === "x64" ? "arm64" : "x64");
+  const missing = check(`const paths = signingInputPaths[${platform}]; checkPlatformSigningInput(${platform}, paths.filter(path => path !== ${JSON.stringify(stage)}));`);
+  expect(missing.status).toBe(1);
+  expect(missing.stderr).toContain(`Signing input omits required entry point ${stage}`);
+  const mixed = check(`checkPlatformSigningInput(${platform}, [...signingInputPaths[${platform}], ${JSON.stringify(otherStage)}]);`);
+  expect(mixed.status).toBe(1);
+  expect(mixed.stderr).toContain(`includes unrelated stage ${otherStage}`);
+});
 
 it("checks transitive re-exports without executing staged scripts or reading import-like comments", () => {
   const sources = {
@@ -155,12 +160,13 @@ it.each(["quiet", "noisy", "failed", "missing", ...(process.platform === "win32"
       const materialized = join(temp, "materialized");
       copyWindowsSigningInputSources(input, paths);
       const { cache, nestedSemver } = writeStagedToolchain(input);
-      expect(statSync(join(cache, "index.js")).ino).toBe(statSync(join(nestedSemver, "index.js")).ino);
+      const cacheFile = join(cache, "index.js");
+      expect(fileInode(join(nestedSemver, "index.js"))).toBe(fileInode(cacheFile));
 
       const copied = materializeWindowsSigningInput(input, materialized);
       expect(copied.status, copied.stderr).toBe(0);
-      expect(statSync(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/index.js")).ino)
-        .not.toBe(statSync(join(cache, "index.js")).ino);
+      expect(fileInode(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/index.js")))
+        .not.toBe(fileInode(cacheFile));
       if (mode === "missing-runtime") {
         rmSync(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/ranges/simplify.js"));
       }
@@ -206,3 +212,173 @@ it("rejects a staged Windows toolchain with a missing transitive dependency", ()
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+function writeMacosPnpmFixture(input, paths, platform) {
+  const root = resolve(dirname(checker), "../..");
+  const stage = "apps/desktop/release-stage-" + platform.slice("macos-".length);
+  const generated = new Set([
+    stage,
+    "apps/desktop/node_modules",
+    "node_modules",
+  ]);
+  for (const path of paths.filter((entry) => !generated.has(entry))) {
+    mkdirSync(dirname(join(input, path)), { recursive: true });
+    cpSync(join(root, path), join(input, path), { recursive: true });
+  }
+  mkdirSync(join(input, stage), { recursive: true });
+  writeFileSync(join(input, stage, "package.json"), "{}\n");
+
+  const pnpm = join(input, "node_modules/.pnpm");
+  const ebEntry = "electron-builder@26.18.0";
+  const ablEntry = "app-builder-lib@26.18.0";
+  const yamlEntry = "js-yaml@4.3.2";
+  const asarEntry = "@electron+asar@4.3.2";
+  const electronEntry = "electron@44.11.3";
+  const playwrightEntry = "playwright-core@1.63.0";
+
+  // Toolchain closure: electron-builder -> app-builder-lib -> js-yaml, plus @electron/asar
+  mkdirSync(join(pnpm, ebEntry, "node_modules/electron-builder"), { recursive: true });
+  writeFileSync(
+    join(pnpm, ebEntry, "node_modules/electron-builder/package.json"),
+    '{"name":"electron-builder","main":"index.js"}\n',
+  );
+  writeFileSync(
+    join(pnpm, ebEntry, "node_modules/electron-builder/index.js"),
+    'module.exports = require("app-builder-lib");\n',
+  );
+  symlinkSync(
+    `../../${ablEntry}/node_modules/app-builder-lib`,
+    join(pnpm, ebEntry, "node_modules/app-builder-lib"),
+  );
+
+  mkdirSync(join(pnpm, ablEntry, "node_modules/app-builder-lib"), { recursive: true });
+  writeFileSync(
+    join(pnpm, ablEntry, "node_modules/app-builder-lib/package.json"),
+    '{"name":"app-builder-lib","main":"index.js"}\n',
+  );
+  writeFileSync(
+    join(pnpm, ablEntry, "node_modules/app-builder-lib/index.js"),
+    'module.exports = require("js-yaml");\n',
+  );
+  mkdirSync(join(pnpm, yamlEntry, "node_modules/js-yaml"), { recursive: true });
+  writeFileSync(
+    join(pnpm, yamlEntry, "node_modules/js-yaml/package.json"),
+    '{"name":"js-yaml","main":"index.js"}\n',
+  );
+  writeFileSync(
+    join(pnpm, yamlEntry, "node_modules/js-yaml/index.js"),
+    "module.exports = { load: () => ({}) };\n",
+  );
+  symlinkSync(
+    `../../${yamlEntry}/node_modules/js-yaml`,
+    join(pnpm, ablEntry, "node_modules/js-yaml"),
+  );
+
+  mkdirSync(join(pnpm, asarEntry, "node_modules/@electron/asar"), { recursive: true });
+  writeFileSync(
+    join(pnpm, asarEntry, "node_modules/@electron/asar/package.json"),
+    '{"name":"@electron/asar","main":"index.js"}\n',
+  );
+  writeFileSync(
+    join(pnpm, asarEntry, "node_modules/@electron/asar/index.js"),
+    "module.exports = {};\n",
+  );
+
+  // Non-toolchain workspace bloat that must be pruned out
+  for (const [entry, pkg] of [[electronEntry, "electron"], [playwrightEntry, "playwright-core"]]) {
+    mkdirSync(join(pnpm, entry, "node_modules", pkg), { recursive: true });
+    writeFileSync(join(pnpm, entry, "node_modules", pkg, "index.js"), "module.exports = {};\n");
+  }
+
+  // apps/desktop/node_modules links into root node_modules/.pnpm
+  mkdirSync(join(input, "apps/desktop/node_modules/@electron"), { recursive: true });
+  symlinkSync(
+    `../../../node_modules/.pnpm/${ebEntry}/node_modules/electron-builder`,
+    join(input, "apps/desktop/node_modules/electron-builder"),
+  );
+  symlinkSync(
+    `../../../../node_modules/.pnpm/${asarEntry}/node_modules/@electron/asar`,
+    join(input, "apps/desktop/node_modules/@electron/asar"),
+  );
+  symlinkSync(
+    `../../../node_modules/.pnpm/${electronEntry}/node_modules/electron`,
+    join(input, "apps/desktop/node_modules/electron"),
+  );
+  return [asarEntry, yamlEntry].map((entry) => join(pnpm, entry, "node_modules"));
+}
+
+it.skipIf(process.platform === "win32").each(["macos-x64", "macos-arm64"])(
+  "prunes the %s signing input to the electron-builder and @electron/asar closure",
+  (platform) => {
+    const target = JSON.stringify(platform);
+    const list = check(`process.stdout.write(signingInputPaths[${target}].join("\\n"));`);
+    expect(list.status, list.stderr).toBe(0);
+    const paths = list.stdout.split("\n");
+    const temp = mkdtempSync(join(tmpdir(), "signing-input-macos-prune-"));
+    try {
+      const input = join(temp, "input");
+      const materialized = join(temp, "materialized");
+      const ambientPaths = writeMacosPnpmFixture(input, paths, platform);
+      const ambientEnv = { ...process.env, NODE_PATH: ambientPaths.join(delimiter) };
+
+      const copied = spawnSync(process.execPath, [
+        "--experimental-vm-modules", "--input-type=module", "-e",
+        `import { materializeSigningInput } from ${JSON.stringify(materializerModule.href)};
+import { signingInputPaths } from ${JSON.stringify(checkerModule.href)};
+materializeSigningInput(${target}, ${JSON.stringify(materialized)}, signingInputPaths[${target}], ${JSON.stringify(input)});`,
+      ], { encoding: "utf8" });
+      expect(copied.status, copied.stderr).toBe(0);
+
+      // Verify workspace bloat was excluded from both node_modules trees
+      expect(existsSync(join(materialized, "apps/desktop/node_modules/electron"))).toBe(false);
+      const stagedPnpmEntries = readdirSync(join(materialized, "node_modules/.pnpm"));
+      expect(stagedPnpmEntries).toContain("electron-builder@26.18.0");
+      expect(stagedPnpmEntries).toContain("app-builder-lib@26.18.0");
+      expect(stagedPnpmEntries).toContain("js-yaml@4.3.2");
+      expect(stagedPnpmEntries).toContain("@electron+asar@4.3.2");
+      expect(stagedPnpmEntries).not.toContain("electron@44.11.3");
+      expect(stagedPnpmEntries).not.toContain("playwright-core@1.63.0");
+
+      // Pack and verify the archive in isolation
+      const archive = join(temp, "macos-input.tgz");
+      const packed = spawnSync("tar", ["-czf", "../macos-input.tgz", ...paths], {
+        cwd: materialized,
+        encoding: "utf8",
+      });
+      expect(packed.status, packed.stderr).toBe(0);
+
+      const verified = spawnSync(process.execPath, [
+        "--experimental-vm-modules", "--input-type=module", "-e",
+        `import { verifySigningInputArchive } from ${JSON.stringify(archiveVerifierModule.href)};
+import { signingInputPaths } from ${JSON.stringify(checkerModule.href)};
+await verifySigningInputArchive(${target}, ${JSON.stringify(archive)}, signingInputPaths[${target}]);`,
+      ], { encoding: "utf8" });
+      expect(verified.status, verified.stderr).toBe(0);
+
+      const stagedAsar = join(materialized, "apps/desktop/node_modules/@electron/asar");
+      rmSync(stagedAsar);
+      const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
+      expect(missing.status, missing.stderr).toBe(1);
+      expect(missing.stderr).toContain("cannot load @electron/asar");
+      expect(missing.stderr).toContain("@electron/asar resolves outside the signing input");
+      symlinkSync("../../../../node_modules/.pnpm/@electron+asar@4.3.2/node_modules/@electron/asar", stagedAsar);
+
+      const stagedYaml = join(materialized, "node_modules/.pnpm/app-builder-lib@26.18.0/node_modules/js-yaml");
+      rmSync(stagedYaml);
+      const missingTransitive = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
+      expect(missingTransitive.status, missingTransitive.stderr).toBe(1);
+      expect(missingTransitive.stderr).toContain("cannot load electron-builder");
+      expect(missingTransitive.stderr).toContain("js-yaml resolves outside the signing input");
+      symlinkSync("../../js-yaml@4.3.2/node_modules/js-yaml", stagedYaml);
+
+      // If non-toolchain bloat leaks into node_modules/.pnpm, the closure check must reject it
+      mkdirSync(join(materialized, "node_modules/.pnpm/electron@44.11.3"), { recursive: true });
+      const leaked = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`);
+      expect(leaked.status).toBe(1);
+      expect(leaked.stderr).toContain("non-toolchain workspace packages");
+      expect(leaked.stderr).toContain("electron@44.11.3");
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  },
+);

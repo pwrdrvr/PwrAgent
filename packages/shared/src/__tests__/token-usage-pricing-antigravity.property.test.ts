@@ -25,6 +25,7 @@ function usdMicros(tokens: number, usdPerMillion: number): number {
 // - Gemini 4 Hydrogen: launched 2026-11-12, flat $1.50 / $0.075 / $7.50 output.
 // - Gemini 3.8 Flash: launched 2026-09-02, intro $0.75 / $0.075 / $3.75 through 2026-12-31,
 //   standard $1.50 / $0.15 / $7.50 starting 2027-01-01 UTC.
+// - Gemini 3.5 Flash-Lite: flat $0.30 / $0.03 / $2.50 output.
 const GEMINI_RATE_CARDS = [
   {
     aliases: ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"],
@@ -51,10 +52,31 @@ const GEMINI_RATE_CARDS = [
     ],
   },
   {
-    aliases: ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"],
+    aliases: [
+      "gemini-4-hydrogen-low",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-tiered",
+      "gemini-4-hydrogen-tiered-low",
+      "gemini-4-hydrogen-tiered-medium",
+      "gemini-4-hydrogen-tiered-high",
+      "gemini-4-hydrogen-tiered-xhigh",
+    ],
     launchAt: Date.UTC(2026, 10, 12),
     model: "gemini-4-hydrogen",
     rates: [{ at: Date.UTC(2026, 10, 12), cached: 0.075, input: 1.5, output: 7.5 }],
+  },
+  {
+    aliases: [
+      "gemini-3.5-flash-lite-minimal",
+      "gemini-3.5-flash-lite-low",
+      "gemini-3.5-flash-lite-medium",
+      "gemini-3.5-flash-lite-high",
+    ],
+    launchAt: Date.UTC(2026, 2, 3),
+    model: "gemini-3.5-flash-lite",
+    rates: [{ at: Date.UTC(2026, 2, 3), cached: 0.03, input: 0.3, output: 2.5 }],
   },
   {
     aliases: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"],
@@ -277,7 +299,7 @@ describe("Antigravity Gemini and Claude 5.5 list pricing", () => {
     expect(flashBefore?.rateId).not.toBe(flashAfter?.rateId);
 
     const googleRates = listTokenUsagePricingRates().filter((rate) => rate.provider === "google");
-    expect(googleRates.length).toBeGreaterThanOrEqual(8);
+    expect(googleRates.length).toBeGreaterThanOrEqual(9);
     expect(new Set(googleRates.map((rate) => rate.rateId)).size).toBe(googleRates.length);
   });
 });

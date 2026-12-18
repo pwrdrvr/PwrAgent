@@ -8,7 +8,7 @@ import {
   vi,
 } from "vitest";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import { type AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessageOrigin, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type PullRequestTerminalDetails,
   type ThreadPullRequestWatchEvent,
@@ -29,6 +29,7 @@ import {
   SQLITE_WRITE_METRICS_ENV,
 } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
 import {
   createTempStateDb,
   openInMemoryStateDb,
@@ -116,6 +117,7 @@ async function registerWatch(
 
 type SubmitTurnIfIdle = (_request: {
   input: AppServerTurnInputItem[];
+  messageOrigin?: AppServerThreadMessageOrigin;
 }) => Promise<
   | { status: "started"; turnId: string }
   | { status: "busy" }
@@ -136,6 +138,32 @@ function createHarness(
     submitTurnIfIdle,
   };
 }
+
+it("reads stack holds only when a matching CI watch exists after advancing the head", async () => {
+  const stackHold = vi.fn<() => Promise<string | undefined>>().mockResolvedValue("Held by a lower layer");
+  const submitTurnIfIdle = vi.fn(async () => ({ status: "started" as const, turnId: "watch-wake" }));
+  const coordinator = new PrStatusWatchCoordinator({
+    store, registry: { submitTurnIfIdle }, stackHold, now: () => now,
+  });
+  const passing = pr({ state: "passing", checkState: "passing" });
+  await coordinator.handleStatusSnapshot(passing, now);
+  await coordinator.handleStatusSnapshot(pr({ ...passing, lifecycleState: "merged" }), ++now);
+  await coordinator.handleStatusSnapshot(pr({ ...passing, lifecycleState: "closed" }), ++now);
+  await registerWatch(store, ["failure"]);
+  await coordinator.handleStatusSnapshot(passing, ++now);
+  expect(stackHold).not.toHaveBeenCalled();
+
+  const watch = await registerWatch(store, ["success"], "success-thread");
+  const nextHead = pr({ ...passing, headSha: "b".repeat(40) });
+  await coordinator.handleStatusSnapshot(nextHead, ++now);
+  expect(stackHold).toHaveBeenCalledOnce();
+  expect(submitTurnIfIdle).not.toHaveBeenCalled();
+  expect(await store.listActiveThreadPrStatusWatches(watch)).toMatchObject([{ headSha: nextHead.headSha }]);
+
+  stackHold.mockResolvedValue(undefined);
+  await coordinator.handleStatusSnapshot(nextHead, ++now);
+  expect(submitTurnIfIdle).toHaveBeenCalledOnce();
+});
 
 it("preserves a held failure watch until a fresh eligible check result", async () => {
   const watch = await registerWatch(store, ["failure"]);
@@ -174,6 +202,36 @@ it("keeps a busy CI wake outside the turn queue and checks the latest head on th
   expect(await store.listActiveThreadPrStatusWatches(watch)).toMatchObject([{ headSha: fresh.headSha, notifyOn: ["failure"] }]);
 });
 
+it.each([
+  ["conflicting", "before"], ["mergeable", "before"], ["conflicting", "during"], ["mergeable", "during"],
+] as const)("retries a failure watch when its %s classification changes %s the stack check", async (initial, changeAt) => {
+  const watch = await registerWatch(store, ["failure"]);
+  const before = pr({ state: "failing", checkState: "failing", mergeState: initial });
+  const after = { ...before, mergeState: initial === "conflicting" ? "mergeable" as const : "conflicting" as const };
+  let fresh = before;
+  let admitting = false;
+  const admitted: Array<AppServerThreadMessageOrigin["prAutomation"]> = [];
+  const submitTurnIfIdle = vi.fn(async (request: { canAdmit?: () => Promise<boolean>; messageOrigin?: AppServerThreadMessageOrigin }) => {
+    admitting = true;
+    if (changeAt === "before") fresh = after;
+    if (!await request.canAdmit?.()) return { status: "busy" as const };
+    admitted.push(request.messageOrigin?.prAutomation);
+    return { status: "started" as const, turnId: "fresh-watch" };
+  });
+  const coordinator = new PrStatusWatchCoordinator({ store, registry: { submitTurnIfIdle }, currentPr: () => fresh, now: () => now,
+    stackHold: async () => {
+      if (changeAt === "during" && admitting) fresh = after;
+      return undefined;
+    },
+  });
+  await coordinator.handleStatusSnapshot(before, now);
+  expect(admitted).toEqual([]);
+  expect(await store.listActiveThreadPrStatusWatches(watch)).toMatchObject([{ watchId: watch.watchId }]);
+  await coordinator.handleStatusSnapshot(after, ++now);
+  expect(admitted).toHaveLength(1);
+  expect(admitted[0]?.eventKinds).toEqual(after.mergeState === "conflicting" ? ["merge-conflict"] : undefined);
+});
+
 it("does not claim or release CI watches on each poll of a known busy consumer", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   useFileStateDb();
@@ -196,6 +254,50 @@ it("does not claim or release CI watches on each poll of a known busy consumer",
 });
 
 describe("PrStatusWatchCoordinator", () => {
+  it("delivers one attributed wake after a duplicate registration and checks current grants on its tools", async () => {
+    const f = await messagingAccessHarness();
+    try {
+      const thread = { backend: "codex" as const, threadId: "fixture-thread" };
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      f.policy.named = new Set(["tools.thread_inspection", "thread.control.schedule", "tools.thread_orchestration"]);
+      const check = { ...thread, turnId: "register", category: "thread_inspection" as const,
+        tool: "watch_thread_pull_request", arguments: { action: "watch" } };
+      const source = { causalMessagingSource: f.source.ref };
+      expect(await f.controller.authorizeRetainedTool({ ...check, ...source }, check)).toMatchObject({ allowed: true, owns: true });
+      for (const watchId of ["first", "retry"]) {
+        const target = pr();
+        await store.registerThreadPrStatusWatch({ now, watch: {
+          ...thread, ...source, watchId, createdBy: "agent", kind: "checks", createdAt: now,
+          prKey: buildPullRequestStatusKey(target), prUrl: target.url, prNumber: target.number,
+          headSha: target.headSha!, notifyOn: ["success"], failureHandledByAutoFix: false,
+        } });
+      }
+      // An accepted watch isn't a stored grant. Delivery and tool use are separate decisions.
+      f.policy.named.clear();
+      const { coordinator, submitTurnIfIdle } = createHarness();
+      const passing = pr({ state: "passing", checkState: "passing" });
+      await coordinator.handleStatusSnapshot(passing, now);
+      await coordinator.handleStatusSnapshot(passing, now);
+      expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+      const wake = submitTurnIfIdle.mock.calls[0]![0];
+      expect(wake).toMatchObject({ ...thread, origin: "automation", messageOrigin: { ...source, prAutomation: { kind: "watch" } } });
+      expect(wake.messageOrigin?.operatorApproved).toBeUndefined();
+      const context = { ...thread, turnId: "turn-watch-1", causalMessagingSource: wake.messageOrigin?.causalMessagingSource };
+      const review = { ...thread, turnId: context.turnId, category: "thread_orchestration" as const,
+        tool: "start_review", arguments: { afterReview: "auto-fix" } };
+      expect(await f.controller.authorizeRetainedTool(context, review))
+        .toMatchObject({ allowed: false, permission: "tools.thread_orchestration" });
+      f.policy.named.add("tools.thread_orchestration");
+      expect(await f.controller.authorizeRetainedTool(context, review)).toMatchObject({ allowed: true });
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => false;
+      expect(await f.controller.authorizeRetainedTool(context, review))
+        .toMatchObject({ allowed: false, denialReason: "unverified_messaging_source" });
+    } finally {
+      await f.close();
+    }
+  });
+
   it("migrates a legacy fork-keyed watch and completes it only for its destination", async () => {
     const dbPath = useFileStateDb();
     const watch = await registerWatch();
@@ -423,16 +525,26 @@ describe("PrStatusWatchCoordinator", () => {
     })).toEqual([]);
   });
 
-  it("dispatches failure notification when Auto-fix does not accept the event", async () => {
+  it.each([
+    { scenario: "CI failure", lifecycleState: "open", mergeState: "mergeable" },
+    { scenario: "merge conflict", lifecycleState: "open", mergeState: "conflicting" },
+    { scenario: "closed PR with stale conflict status", lifecycleState: "closed", mergeState: "conflicting" },
+  ] as const)("dispatches a failure watch for $scenario", async ({ lifecycleState, mergeState }) => {
     await registerWatch();
     const harness = createHarness();
 
     await harness.coordinator.handleStatusSnapshot(pr({
       state: "failing",
       checkState: "failing",
+      lifecycleState,
+      mergeState,
     }), now);
 
     expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+    const [request] = harness.submitTurnIfIdle.mock.calls[0]!;
+    expect(request.messageOrigin?.prAutomation?.eventKinds).toEqual(
+      lifecycleState === "open" && mergeState === "conflicting" ? ["merge-conflict"] : undefined,
+    );
   });
 
   it("does not spend an attempt while the watched thread is busy", async () => {

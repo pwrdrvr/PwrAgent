@@ -314,6 +314,20 @@ export function resolveActiveProfileName(options?: {
   return resolveActiveProfileNameUncached(options);
 }
 
+export function setActiveProfileNameForBootstrapGraduation(
+  profileName: string,
+): string {
+  const normalized = normalizeProfileName(profileName);
+  if (!normalized) {
+    throw new Error(
+      `Profile name "${profileName}" must contain at least one letter or number.`,
+    );
+  }
+  cachedProcessActiveProfileName = normalized;
+  process.env[PWRAGENT_PROFILE_ENV] = normalized;
+  return normalized;
+}
+
 export function resetCachedActiveProfileNameForTests(): void {
   cachedProcessActiveProfileName = undefined;
 }
@@ -676,7 +690,7 @@ function writeInitialBootstrapConfig(configPath: string): void {
     ? fs.readFileSync(configPath, "utf8")
     : "[onboarding]\ncompleted = false\n";
   const tables = parseTomlTables(source, configPath);
-  const edits: TomlEdit[] = ["antigravity", "gemini", "grok", "kimi", "qwen"].flatMap(
+  const edits: TomlEdit[] = ["antigravity", "gemini", "grok", "kimi", "opencode", "qwen"].flatMap(
     (registryId) =>
       tables[`acp_agents.${registryId}`]?.enabled === undefined
         ? [{
@@ -766,6 +780,7 @@ export function startProfileRuntimeHeartbeat(
     now?: () => number;
     processId?: number;
     startedAt?: number;
+    recordsRendererReady?: boolean;
   },
 ): ProfileRuntimeHeartbeat {
   if (!normalizeProfileName(profileName)) {
@@ -819,6 +834,7 @@ export function requestProfileInstanceFocus(
     homeDir?: string;
     now?: number;
     processId?: number;
+    deepLinkUrl?: string;
   },
 ): boolean {
   const normalizedProfileName = normalizeProfileName(profileName);
@@ -841,9 +857,16 @@ export function requestProfileInstanceFocus(
     profileName: normalizedProfileName,
     processId,
     requestedAt: now,
+    ...(options?.deepLinkUrl ? { deepLinkUrl: options.deepLinkUrl } : {}),
   });
   return true;
 }
+
+export type ProfileFocusRequestEvent = {
+  profileName: string;
+  requestedAt: number;
+  deepLinkUrl?: string;
+};
 
 export function startProfileFocusRequestWatcher(
   profileName = resolveActiveProfileName(),
@@ -852,7 +875,7 @@ export function startProfileFocusRequestWatcher(
     homeDir?: string;
     intervalMs?: number;
     now?: () => number;
-    onFocus: () => void;
+    onFocus: (request?: ProfileFocusRequestEvent) => void;
   },
 ): ProfileFocusRequestWatcher {
   const normalizedProfileName = normalizeProfileName(profileName);
@@ -870,8 +893,10 @@ export function startProfileFocusRequestWatcher(
     } catch {
       return;
     }
+    const livePaths = new Set<string>();
     for (const entry of entries) {
       const requestPath = path.join(requestDir, entry);
+      livePaths.add(requestPath);
       if (seen.has(requestPath)) {
         continue;
       }
@@ -884,7 +909,12 @@ export function startProfileFocusRequestWatcher(
       if (now() - request.requestedAt > PROFILE_RUNTIME_HEARTBEAT_TTL_MS) {
         continue;
       }
-      options.onFocus();
+      options.onFocus(request);
+    }
+    for (const tracked of seen) {
+      if (!livePaths.has(tracked)) {
+        seen.delete(tracked);
+      }
     }
   };
   scan();
@@ -977,11 +1007,12 @@ function resolveProfileFocusRequestDir(
 
 function readProfileFocusRequest(
   requestPath: string,
-): { profileName: string; requestedAt: number } | undefined {
+): ProfileFocusRequestEvent | undefined {
   try {
     const parsed = JSON.parse(fs.readFileSync(requestPath, "utf8")) as Partial<{
       profileName: string;
       requestedAt: number;
+      deepLinkUrl: string;
     }>;
     if (
       typeof parsed.profileName === "string"
@@ -990,6 +1021,9 @@ function readProfileFocusRequest(
       return {
         profileName: parsed.profileName,
         requestedAt: parsed.requestedAt,
+        ...(typeof parsed.deepLinkUrl === "string" && parsed.deepLinkUrl.trim()
+          ? { deepLinkUrl: parsed.deepLinkUrl.trim() }
+          : {}),
       };
     }
   } catch {

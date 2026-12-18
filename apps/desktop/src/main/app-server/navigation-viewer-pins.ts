@@ -2,6 +2,7 @@ import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/s
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   findRemoteHomeDirectoryIndex,
+  indexRemoteHomeDirectories,
   remoteThreadPlaceholderDirectory,
 } from "@pwragent/shared/federation-project-match";
 import type { FederatedThreadRef, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -17,20 +18,42 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 
 /** Resolve compact viewer membership through the live owner cache, without awaiting a peer. */
 export async function loadViewerNavigationPins(
-  store: Pick<DesktopOwnerStorage, "readMountedRemoteThreadPinNavigationRows" | "updateRemoteThreadPinSnapshots" | "removeRemoteThreadPin">,
+  store: Pick<DesktopOwnerStorage, "readMountedRemoteThreadPinNavigationRows" | "updateRemoteThreadPinSnapshots" | "removeRemoteThreadPin">
+    & Partial<Pick<DesktopOwnerStorage, "removeRemoteThreadPins">>,
   cache: Pick<RemoteThreadSummaryCache, "resolvePinnedThreads">,
+  options?: { reconcileMounts?: false },
 ): Promise<NavigationThreadSummary[]> {
   const pins = await store.readMountedRemoteThreadPinNavigationRows();
   const resolved = await cache.resolvePinnedThreads(pins);
-  for (const mount of archivedRemoteThreadPinMounts(pins, resolved.archived)) {
-    if (await store.removeRemoteThreadPin(mount)) resolved.acknowledgeArchiveDeletion?.(mount);
-  }
-  await store.updateRemoteThreadPinSnapshots(resolved.refreshed);
+  if (options?.reconcileMounts !== false) await reconcileViewerNavigationPins(store, pins, resolved);
   const ranks = new Map(pins.map((pin) => [federatedThreadIdentityKey(pin.ref), pin.localPinnedRank]));
   return resolved.threads.map(({ pinnedRank: _ownerRank, ...thread }) => {
     const rank = thread.federation ? ranks.get(federatedThreadIdentityKey(thread.federation.ref)) : undefined;
     return rank ? { ...thread, pinnedRank: rank } : thread;
   });
+}
+
+async function reconcileViewerNavigationPins(
+  store: Parameters<typeof loadViewerNavigationPins>[0],
+  pins: RemoteThreadPin[],
+  resolved: Awaited<ReturnType<RemoteThreadSummaryCache["resolvePinnedThreads"]>>,
+): Promise<void> {
+  const mountsToRemove = archivedRemoteThreadPinMounts(pins, [...resolved.archived, ...(resolved.settled ?? [])]);
+  if (mountsToRemove.length > 0) {
+    const deleted = typeof store.removeRemoteThreadPins === "function"
+      ? await store.removeRemoteThreadPins(mountsToRemove)
+      : (await Promise.all(mountsToRemove.map(async (mount) =>
+          (await store.removeRemoteThreadPin(mount)) ? mount : undefined))).filter(
+            (mount): mount is (typeof mountsToRemove)[number] => mount !== undefined);
+    if (deleted.length > 0) {
+      if (resolved.acknowledgeArchiveDeletions) {
+        resolved.acknowledgeArchiveDeletions(deleted);
+      } else {
+        for (const mount of deleted) resolved.acknowledgeArchiveDeletion?.(mount);
+      }
+    }
+  }
+  await store.updateRemoteThreadPinSnapshots(resolved.refreshed);
 }
 
 /** Delete only the mount that supplied the archived view. */
@@ -93,7 +116,14 @@ function mergePlaceholderRepositories(
       ...(incoming.repositoryKeys ? { repositoryKeys: incoming.repositoryKeys } : {}),
     };
   }
-  const added = incomingRepositories.filter((repository) => !existingRepositories.includes(repository));
+  const existingLower = new Set(existingRepositories.map((repository) => repository.toLowerCase()));
+  const added: string[] = [];
+  for (const repository of incomingRepositories) {
+    const lower = repository.toLowerCase();
+    if (existingLower.has(lower)) continue;
+    existingLower.add(lower);
+    added.push(repository);
+  }
   return added.length
     ? { ...existing, repositoryKeys: [...existing.repositoryKeys ?? [], ...added] }
     : existing;
@@ -133,6 +163,7 @@ export function attachRemoteThreadsToLocalDirectories(
     return directories;
   }
   const mergedDirectories = [...directories];
+  const lookup = remoteThreads.length > 1 ? indexRemoteHomeDirectories(mergedDirectories) : undefined;
   const addedByDirectoryIndex = new Map<
     number,
     Array<{ threadKey: string; inInbox: boolean }>
@@ -145,25 +176,42 @@ export function attachRemoteThreadsToLocalDirectories(
     let homeIndex = findRemoteHomeDirectoryIndex(
       mergedDirectories,
       thread,
+      lookup,
     );
     if (homeIndex === undefined) {
       const placeholder = remoteThreadPlaceholderDirectory(thread);
       if (!placeholder) {
         continue;
       }
-      homeIndex = mergedDirectories.findIndex(
-        (directory) => directory.key === placeholder.key,
-      );
+      homeIndex = lookup ? lookup.byKey.get(placeholder.key) ?? -1 : mergedDirectories.findIndex((directory) => directory.key === placeholder.key);
       if (homeIndex === -1) {
         homeIndex = mergedDirectories.push(placeholder) - 1;
+        lookup?.append(homeIndex);
+      } else {
+        const previous = mergedDirectories[homeIndex]!;
+        const updated = mergePlaceholderRepositories(previous, placeholder);
+        if (updated !== previous) {
+          mergedDirectories[homeIndex] = updated;
+          lookup?.update(homeIndex);
+        }
       }
     } else if (mergedDirectories[homeIndex]!.localAvailability === "unconfigured") {
-      // A later thread finds an earlier thread's placeholder by name. Only
-      // its home project's identity belongs there: a secondary link's name
-      // can match too, and the home repository is a different project.
+      // A later thread finds an earlier thread's placeholder by repository or
+      // name. Merge its home repository identity when either the placeholder
+      // key matches or their normalized repositories already overlap.
       const placeholder = remoteThreadPlaceholderDirectory(thread);
-      if (placeholder?.key === mergedDirectories[homeIndex]!.key) {
-        mergedDirectories[homeIndex] = mergePlaceholderRepositories(mergedDirectories[homeIndex]!, placeholder);
+      if (placeholder) {
+        const existingRepos = repositoriesOf(mergedDirectories[homeIndex]!).map((r) => r.toLowerCase());
+        const incomingRepos = repositoriesOf(placeholder).map((r) => r.toLowerCase());
+        const sharesRepository = incomingRepos.some((repo) => existingRepos.includes(repo));
+        if (placeholder.key === mergedDirectories[homeIndex]!.key || sharesRepository) {
+          const previous = mergedDirectories[homeIndex]!;
+          const updated = mergePlaceholderRepositories(previous, placeholder);
+          if (updated !== previous) {
+            mergedDirectories[homeIndex] = updated;
+            lookup?.update(homeIndex);
+          }
+        }
       }
     }
     // Every member counts, including one that found the placeholder by
@@ -188,10 +236,11 @@ export function attachRemoteThreadsToLocalDirectories(
       ? federatedThreadIdentityKey(thread.federation.ref) : buildThreadIdentityKey(thread.source, thread.id), thread]))
     : undefined;
   return mergedDirectories.map((directory, index) => {
-    const added = addedByDirectoryIndex
-      .get(index)
-      ?.filter((entry) => !directory.threadKeys.includes(entry.threadKey));
-    if (!added?.length) {
+    const incomingRows = addedByDirectoryIndex.get(index);
+    if (!incomingRows) return directory;
+    const known = incomingRows.length > 1 && directory.threadKeys.length ? new Set(directory.threadKeys) : undefined;
+    const added = incomingRows.filter((entry) => !(known ? known.has(entry.threadKey) : directory.threadKeys.includes(entry.threadKey)));
+    if (!added.length) {
       return directory;
     }
     const incoming = placeholderThreads.get(index);

@@ -1,13 +1,24 @@
+import { scriptSdkTool, type ScriptSdkHandler } from "./pwragent-script-sdk-tool";
+import type { AgentToolDefinition } from "./agent-tool-definition";
+import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
+import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
+import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
+import { allowsForgeHint, forgeEntryPoints } from "./pwragent-capability-orientation";
 import { buildResourceCheckoutToolDefinitions, type CheckoutToolHandler, type CheckoutToolMode } from "./pwragent-resource-checkout-agent-tools";
 import type { ForgeReadHandler } from "./pwragent-forge-agent-tools";
 import { buildForgeToolDefinitions, type ForgePrToolHandler } from "./pwragent-forge-pr-agent-tools";
+import {
+  buildTerminalOutputToolDefinitions,
+  type TerminalOutputToolHandler,
+} from "./pwragent-terminal-output-tools";
 import type { TokenMiserFocusedSummaries } from "../token-miser/token-miser-focused";
 import type { AgentToolCatalogId, AgentToolCatalogSummary } from "@pwragent/shared/contracts/agent-tools";
 import type { ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agent-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { buildTurnRoutingTools, type RoutingTools } from "./pwragent-turn-routing-agent-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
-  buildAutomationInspectionToolRouter,
+  buildAutomationInspectionToolDefinitions,
   type AutomationInspectionHandler,
 } from "../automations/automation-inspection-agent-tools.js";
 import {
@@ -15,7 +26,7 @@ import {
   type PwrAgentAppManagementHandler,
 } from "./pwragent-app-agent-tools.js";
 import {
-  buildPwrAgentThreadToolRouter,
+  buildPwrAgentThreadToolDefinitions,
   type PwrAgentThreadInspectionHandler,
 } from "./pwragent-thread-agent-tools.js";
 import {
@@ -51,8 +62,13 @@ import {
   buildPwrAgentOpenAIDecisionsToolRouter,
   type PwrAgentOpenAIDecisionsHandler,
 } from "./pwragent-openai-decisions-agent-tools.js";
+import {
+  buildPwrAgentFactoryToolRouter,
+  type PwrAgentFactoryHandler,
+} from "./pwragent-factory-agent-tools.js";
 import { buildPwrAgentToolGuideDefinition } from "./pwragent-tool-guide.js";
 import { buildCurrentTurnInputSourceTool, type CurrentTurnInputSourceHandler } from "./current-turn-input-source-tool";
+import { buildPromptTemplateToolDefinitions, type PromptTemplateOwner } from "./pwragent-prompt-template-agent-tools";
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { buildTokenMiserToolDefinitions } from "./token-miser-agent-tools.js";
 import type { TokenMiserStore } from "../token-miser/token-miser-store.js";
@@ -63,21 +79,61 @@ import type { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-
 export type ResolvedAgentToolCatalog = {
   id: AgentToolCatalogId;
   summary: AgentToolCatalogSummary;
+  scriptEnabled?: boolean;
   dynamicTools: DynamicToolSpec[];
   router: AgentToolRouter;
 };
 
+type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
+let forgeDeclarations: ReturnType<typeof buildForgeToolDefinitions> | undefined;
+let parentDeclarations: McpLookupCatalog[] | undefined;
+
+// Ordinary parent threads only. The wiring selects managed review and
+// monitor catalogs first. Keep outline dispatch in its owning RBAC catalog.
+export function resolveParentMcpLookup(
+  scope: "orientation" | "file_outline",
+  fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
+  forgePolicy?: ForgeAgentToolPolicy,
+): McpLookupCatalog[] {
+  const catalogs: McpLookupCatalog[] = [];
+  if (fileOutlineTool) {
+    catalogs.push({ id: "thread_inspection", router: new AgentToolRouter([fileOutlineTool]) });
+  }
+  if (scope === "orientation") {
+    // Share only handler-free declarations. Per-thread visibility is still
+    // checked by the server on each read, and outline availability is live.
+    forgeDeclarations ??= buildForgeToolDefinitions({}).filter(({ name }) => forgeEntryPoints.includes(name));
+    const visible = forgePolicy ? forgeDeclarations.filter(({ name }) => allowsForgeHint(name, forgePolicy)) : forgeDeclarations;
+    if (visible.length) catalogs.push({ id: "forge", router: new AgentToolRouter(visible) });
+    parentDeclarations ??= [
+      { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
+      { id: "thread_orchestration", router: new AgentToolRouter([
+        ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
+        ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
+      ]) },
+    ];
+    catalogs.push(...parentDeclarations);
+  }
+  return catalogs;
+}
+
 export function resolveAgentToolCatalogs(params: {
+  routingTools?: RoutingTools;
   appManagementHandler?: PwrAgentAppManagementHandler;
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  assignedAgentHandler?: AssignedAgentHandler;
+  workflowHandler?: WorkflowHandler;
+  scriptHandler?: ScriptHandler;
+  scriptSdk?: ScriptSdkHandler;
   federationHandler?: PwrAgentFederationHandler;
   mcpConnectionHandler?: PwrAgentMcpConnectionHandler;
   mcpGatewayTools?: McpGatewayToolService;
   messagingHandler?: PwrAgentMessagingHandler;
   messagingWorkingUpdatesHandler?: MessagingWorkingUpdatesHandler;
   taskMonitorHandler?: PwrAgentTaskMonitorHandler;
+  promptTemplateOwner?: PromptTemplateOwner;
   threadInspectionHandler?: PwrAgentThreadInspectionHandler;
   forgeReadHandler?: ForgeReadHandler;
   forgePrToolHandler?: ForgePrToolHandler;
@@ -85,11 +141,18 @@ export function resolveAgentToolCatalogs(params: {
   forgeToolPolicy?: ForgeAgentToolPolicy;
   threadOrchestrationHandler?: PwrAgentThreadOrchestrationHandler;
   tokenMiserStore?: TokenMiserStore;
+  tokenMiserDirectDelivery?: boolean;
+  boundedCommandCapture?: import("../token-miser/bounded-command").BoundedCommandCapture;
   tokenMiserFocused?: TokenMiserFocusedSummaries;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  fileOutlineTool?: import("./agent-tool-definition").AgentToolDefinition;
+  terminalOutputHandler?: TerminalOutputToolHandler;
+  embeddingAgentTool?: AgentToolDefinition;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
+  factoryHandler?: PwrAgentFactoryHandler;
   researchHandler?: ResearchAgentHandler;
+  researchDecisionsReady?: boolean;
   checkoutHandler?: CheckoutToolHandler;
   checkoutMode?: CheckoutToolMode;
 }, options?: {
@@ -97,17 +160,33 @@ export function resolveAgentToolCatalogs(params: {
   jobMonitorCreationEnabled?: boolean;
   antigravityMcpContext?: boolean;
 }): ResolvedAgentToolCatalog[] {
-  const automationRouter = buildAutomationInspectionToolRouter(
-    params.automationInspectionHandler,
-  );
+  // Keep compatibility definitions in the native catalog even when the
+  // backing service is absent. They cannot fulfill a programmatic call.
+  function bound<T extends import("./agent-tool-definition").AgentToolDefinition>(handler: unknown, tools: T[]) {
+    return handler ? tools : tools.map(tool => ({ ...tool, scriptAvailable: false }));
+  }
+
+  const automationRouter = new AgentToolRouter([
+    ...bound(params.automationInspectionHandler, buildAutomationInspectionToolDefinitions(params.automationInspectionHandler)),
+    ...assignedAgentTools(params.assignedAgentHandler),
+    ...workflowTools(params.workflowHandler),
+    ...scriptTools(params.scriptHandler),
+    ...(params.scriptSdk ? [scriptSdkTool(params.scriptSdk)] : []),
+  ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
-    ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),
+    ...bound(params.appManagementHandler, buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true })),
+    ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),
     ...(params.currentTurnInputSource ? [buildCurrentTurnInputSourceTool(params.currentTurnInputSource)] : []),
   ]);
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
-  const threadRouter = buildPwrAgentThreadToolRouter(params.threadInspectionHandler);
+  const threadRouter = new AgentToolRouter([
+    ...bound(params.threadInspectionHandler, buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler)),
+    ...(params.promptTemplateOwner ? buildPromptTemplateToolDefinitions(params.promptTemplateOwner) : []),
+    ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
+    ...bound(params.terminalOutputHandler, buildTerminalOutputToolDefinitions(params.terminalOutputHandler)),
+  ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
   const threadDynamicTools = threadRouter.buildDynamicToolSpecs();
   const forgeRouter = new AgentToolRouter(buildForgeToolDefinitions({
     forgeReadHandler: params.forgeReadHandler,
@@ -116,25 +195,28 @@ export function resolveAgentToolCatalogs(params: {
   }));
   const forgeDynamicTools = forgeRouter.buildDynamicToolSpecs();
   const messagingRouter = new AgentToolRouter([
-    ...buildPwrAgentMessagingToolDefinitions(params.messagingHandler),
+    ...bound(params.messagingHandler, buildPwrAgentMessagingToolDefinitions(params.messagingHandler)),
     ...buildMessagingWorkingUpdatesToolDefinitions(params.messagingWorkingUpdatesHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent messaging tool." });
   const messagingDynamicTools = messagingRouter.buildDynamicToolSpecs();
   const threadOrchestrationRouter = new AgentToolRouter(
     [
-      ...buildPwrAgentThreadOrchestrationToolDefinitions(
+      ...bound(params.threadOrchestrationHandler, buildPwrAgentThreadOrchestrationToolDefinitions(
         params.threadOrchestrationHandler,
-      ),
+      )),
       ...buildResourceCheckoutToolDefinitions(
         options?.taskMonitorRole === "monitor" ? undefined : params.checkoutHandler,
         params.checkoutMode,
       ),
-      ...buildResearchToolDefinitions(options?.taskMonitorRole === "monitor" ? undefined : params.researchHandler),
-      ...buildPwrAgentTaskMonitorToolDefinitions(
+      ...buildResearchToolDefinitions(
+        options?.taskMonitorRole === "monitor" ? undefined : params.researchHandler,
+        { decisionsReady: params.researchDecisionsReady === true },
+      ),
+      ...bound(params.taskMonitorHandler, buildPwrAgentTaskMonitorToolDefinitions(
         params.taskMonitorHandler,
         options?.taskMonitorRole,
         options?.jobMonitorCreationEnabled,
-      ),
+      )),
     ],
   );
   const threadOrchestrationDynamicTools =
@@ -145,12 +227,17 @@ export function resolveAgentToolCatalogs(params: {
   const federationDynamicTools = federationRouter.buildDynamicToolSpecs();
   const mcpConnectionRouter = new AgentToolRouter([
     ...buildPwrAgentMcpConnectionToolDefinitions(params.mcpConnectionHandler),
-    ...buildMcpGatewayToolDefinitions(params.mcpGatewayTools, params.tokenMiserStore),
+    ...bound(params.mcpGatewayTools, buildMcpGatewayToolDefinitions(params.mcpGatewayTools, params.tokenMiserStore)),
     ...(options?.antigravityMcpContext && params.mcpGatewayTools ? [buildMcpContextToolDefinition(params.mcpGatewayTools)] : []),
   ]);
   const mcpConnectionDynamicTools = mcpConnectionRouter.buildDynamicToolSpecs();
   const tokenMiserRouter = new AgentToolRouter(
-    buildTokenMiserToolDefinitions(params.tokenMiserStore, params.tokenMiserFocused),
+    buildTokenMiserToolDefinitions(
+      params.tokenMiserStore,
+      params.tokenMiserFocused,
+      params.boundedCommandCapture,
+      params.tokenMiserDirectDelivery ? { directDelivery: true } : undefined,
+    ),
   );
   const tokenMiserDynamicTools = tokenMiserRouter.buildDynamicToolSpecs();
   const starMapRouter = buildPwrAgentStarMapToolRouter(params.starMapHandler);
@@ -167,6 +254,10 @@ export function resolveAgentToolCatalogs(params: {
     params.openAIDecisionsHandler,
   );
   const openAIDecisionsDynamicTools = openAIDecisionsRouter.buildDynamicToolSpecs();
+  const embeddingsRouter = params.embeddingAgentTool ? new AgentToolRouter([params.embeddingAgentTool]) : undefined;
+  const embeddingsDynamicTools = embeddingsRouter?.buildDynamicToolSpecs() ?? [];
+  const factoryRouter = buildPwrAgentFactoryToolRouter(params.factoryHandler);
+  const factoryDynamicTools = factoryRouter.buildDynamicToolSpecs();
   return [
     {
       id: "automation_inspection",
@@ -269,6 +360,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "star_map",
+      scriptEnabled: Boolean(params.starMapHandler),
       dynamicTools: starMapDynamicTools,
       router: starMapRouter,
       summary: {
@@ -285,6 +377,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "thread_todos",
+      scriptEnabled: Boolean(params.threadTodoHandler),
       dynamicTools: threadTodoDynamicTools,
       router: threadTodoRouter,
       summary: {
@@ -301,6 +394,7 @@ export function resolveAgentToolCatalogs(params: {
     },
     {
       id: "openai_decisions",
+      scriptEnabled: Boolean(params.openAIDecisionsHandler),
       dynamicTools: openAIDecisionsDynamicTools,
       router: openAIDecisionsRouter,
       summary: {
@@ -318,8 +412,45 @@ export function resolveAgentToolCatalogs(params: {
         }),
       },
     },
+    ...(embeddingsRouter ? [{
+      id: "embeddings" as const,
+      dynamicTools: embeddingsDynamicTools,
+      router: embeddingsRouter,
+      summary: {
+        id: "embeddings" as const,
+        namespace: PWRAGENT_TOOL_NAMESPACE,
+        enabled: true,
+        toolCount: countDynamicTools(embeddingsDynamicTools),
+        fingerprint: buildCatalogFingerprint({
+          id: "embeddings",
+          namespace: PWRAGENT_TOOL_NAMESPACE,
+          tools: embeddingsDynamicTools,
+        }),
+      },
+    }] : []),
+    {
+      id: "factory",
+      scriptEnabled: Boolean(params.factoryHandler),
+      dynamicTools: factoryDynamicTools,
+      router: factoryRouter,
+      summary: {
+        id: "factory",
+        namespace: PWRAGENT_TOOL_NAMESPACE,
+        enabled: Boolean(params.factoryHandler),
+        toolCount: countDynamicTools(factoryDynamicTools),
+        ...(!params.factoryHandler
+          ? { unavailableReason: "Factory tools are unavailable in this PwrAgent runtime." }
+          : {}),
+        fingerprint: buildCatalogFingerprint({
+          id: "factory",
+          namespace: PWRAGENT_TOOL_NAMESPACE,
+          tools: factoryDynamicTools,
+        }),
+      },
+    },
     {
       id: "federation",
+      scriptEnabled: Boolean(params.federationHandler),
       dynamicTools: federationDynamicTools,
       router: federationRouter,
       summary: {
@@ -360,9 +491,9 @@ export function resolveAgentToolCatalogs(params: {
       summary: {
         id: "token_miser",
         namespace: PWRAGENT_TOOL_NAMESPACE,
-        enabled: Boolean(params.tokenMiserStore),
+        enabled: Boolean(tokenMiserDynamicTools.length),
         toolCount: countDynamicTools(tokenMiserDynamicTools),
-        ...(!params.tokenMiserStore
+        ...(!tokenMiserDynamicTools.length
           ? { unavailableReason: "Token Miser is disabled." }
           : {}),
         fingerprint: buildCatalogFingerprint({

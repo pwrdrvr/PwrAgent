@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { buildPwrAgentCapabilityOrientation } from "../agent-tools/pwragent-capability-orientation";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildPwrAgentMcpInstructions } from "../agent-tools/agent-tool-mcp-server";
 import { PWRAGENT_IMAGE_REPLY_GUIDANCE } from "../agent-tools/agent-tool-router";
 import {
   buildPwrAgentToolSearchDefinition,
+  compactSearchDescription,
+  compactSearchSchema,
   MESSAGING_EAGER_TOOLS,
   PWRAGENT_TOOL_SEARCH_DESCRIPTION,
   searchPwrAgentTools,
@@ -22,6 +25,40 @@ const catalog: DynamicToolSpec[] = [{
 }];
 
 describe("PwrAgent tool discovery", () => {
+  it.each(["codex", "codexDirect", "claude", "acp", "acpDirect"] as const)(
+    "names only available forge entry points before discovery on %s",
+    (route) => {
+      const names = ["get_pull_request", "create_pull_request", "get_forge_status"];
+      for (let mask = 0; mask < 8; mask++) {
+        const available = names.filter((_, index) => mask & (1 << index));
+        const hint = buildPwrAgentCapabilityOrientation((name) => available.includes(name), route);
+        const instructions = buildPwrAgentMcpInstructions(available);
+        for (const message of [hint ?? "", instructions]) {
+          expect(message.includes("gh/glab")).toBe(Boolean(mask));
+          for (const name of names) expect(message.includes(name)).toBe(available.includes(name));
+        }
+        expect(buildPwrAgentMcpInstructions(available, true)).not.toContain("gh/glab");
+        const baseline = buildPwrAgentCapabilityOrientation((name) => name === "file_outline", route)!;
+        const withForge = buildPwrAgentCapabilityOrientation((name) => name === "file_outline" || available.includes(name), route)!;
+        expect(withForge.length - baseline.length).toBeLessThanOrEqual(200);
+      }
+    },
+  );
+
+  it.each([
+    ["gh pr view", "get_pull_request"],
+    ["create PR", "create_pull_request"],
+    ["merge pull request", "merge_pull_request"],
+    ["gh pr create", "create_pull_request"],
+    ["gh pr edit", "update_pull_request"],
+    ["gh pr diff", "get_pull_request_diff"],
+    ["gh pr checks", "get_forge_status"],
+    ["gh pr merge", "merge_pull_request"],
+    ["glab mr view", "get_pull_request"],
+  ])("ranks the first-party equivalent of %s first", (query, name) => {
+    expect(searchPwrAgentTools(catalog, query)[0]?.name).toBe(name);
+  });
+
   it("finds original-file export from a request to save a Telegram PDF", () => {
     for (const query of ["save original telegram pdf to folder", "copy received attachment", "download original file"]) {
       expect(searchPwrAgentTools(catalog, query, 3).map((tool) => tool.name)).toContain("export_messaging_attachment");
@@ -53,10 +90,9 @@ describe("PwrAgent tool discovery", () => {
     expect(instructions).toContain("local_file for watcher markers");
     expect(instructions).not.toContain("Other waits: create_monitor_delegation");
   });
-  it("leaves the default catalog untouched and keeps only search eager when enabled", () => {
+  it("leaves the input catalog untouched and keeps search eager", () => {
     const before = JSON.stringify(catalog);
-    expect(withPwrAgentToolDiscovery(catalog, false)).toBe(catalog);
-    const discovered = withPwrAgentToolDiscovery(catalog, true);
+    const discovered = withPwrAgentToolDiscovery(catalog);
     const tools = discovered.flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
     expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name)).toEqual(["tool_search"]);
     expect(tools.slice(1)).toEqual(catalog.flatMap((spec) => spec.type === "namespace" ? spec.tools.map((tool) => ({ ...tool, deferLoading: true })) : []));
@@ -73,17 +109,19 @@ describe("PwrAgent tool discovery", () => {
     for (const eager of [VOICE_MANAGER_EAGER_TOOLS, MESSAGING_EAGER_TOOLS]) {
       // A renamed or removed tool would otherwise silently fall back to search.
       expect(names).toEqual(expect.arrayContaining([...eager]));
-      const tools = withPwrAgentToolDiscovery(catalog, true, eager)
+      const tools = withPwrAgentToolDiscovery(catalog, eager)
         .flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
       expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name).sort())
         .toEqual(["tool_search", ...eager].sort());
       expect(tools).toHaveLength(names.length + 1);
       // Each eager schema is sent on every turn. Character budget, not tokens.
-      // Raised from 20,000 for open_thread's warning that it moves the
-      // operator's window, which other threads must read before calling it.
+      // Raised from 20,000 for open_thread's warning, from 20,500 to 24,500
+      // when the seven Factory co-pilot tools joined Director Voice, and to
+      // 25,000 for review_factory_pr: without an eager review route the
+      // Director sent "review this" through prepare_factory_pr.
       const eagerCharacters = tools.filter((tool) => eager.has(tool.name))
         .reduce((total, tool) => total + JSON.stringify(tool).length, 0);
-      expect(eagerCharacters).toBeLessThan(20_500);
+      expect(eagerCharacters).toBeLessThan(25_000);
     }
   });
 
@@ -104,9 +142,8 @@ describe("PwrAgent tool discovery", () => {
     expect(used.filter((name) => !VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(forbidden.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(onDemand.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
-    // The manager's one route to a thread with more access than its own: a
-    // card the operator starts. Without it the refusal is a dead end.
-    expect(onDemand).toEqual(["add_todo"]);
+    // Load project setup and thread replacement tools only on demand.
+    expect(onDemand.sort()).toEqual(["add_todo", "attach_thread_pull_request", "configure_factory_project_workflow", "mutate_thread", "read_factory_project_setup"]);
     // Every eager tool earns its per-turn cost by being one the instructions use.
     expect([...VOICE_MANAGER_EAGER_TOOLS].filter((name) => !used.includes(name))).toEqual([]);
   });
@@ -124,6 +161,19 @@ describe("PwrAgent tool discovery", () => {
     expect(names("register a Jev decision")[0]).toBe("decisions_register");
   });
 
+  it("finds Factory co-pilot tools from natural Factory voice queries", () => {
+    const names = (query: string, limit = 5) =>
+      searchPwrAgentTools(catalog, query, limit).map((tool) => tool.name);
+    expect(names("set up factory project workflows")).toContain("configure_factory_project_workflow");
+    expect(names("inspect project workflow setup readiness")).toContain("read_factory_project_setup");
+    expect(names("factory board lanes backlog todos")).toContain("read_factory_state");
+    expect(names("factory pr review staleness logic diff")).toContain("read_factory_pr_evidence");
+    expect(names("factory risk assessment factory_pr_review_v1")).toContain("assess_factory_pr");
+    expect(names("focus factory pr drawer next item")).toContain("focus_factory_item");
+    expect(names("can you do a review of this pr")).toContain("review_factory_pr");
+    expect(names("conditional merge after ci green skills")).toContain("schedule_factory_merge_after_ready");
+  });
+
   it("returns every exact tool name in a query regardless of limit", () => {
     // The 2026-10-01 Voice manager turn: four names, limit 2, two returned.
     const query = "read_operator_focus list_federation_instances list_instance_projects create_instance_thread";
@@ -136,15 +186,43 @@ describe("PwrAgent tool discovery", () => {
     // Prefixed and comma-separated names count; the limit still caps ranked fill.
     expect(searchPwrAgentTools(catalog, "tools.pwragent__steer_thread, pwragent.stop_thread", 1).map((tool) => tool.name))
       .toEqual(["steer_thread", "stop_thread"]);
+    expect(searchPwrAgentTools(catalog, "mcp__pwragent__list_federation_instances mcp__pwragent__list_instance_projects", 1).map((tool) => tool.name))
+      .toEqual(["list_federation_instances", "list_instance_projects"]);
     const mixed = searchPwrAgentTools(catalog, "read_thread watch pull request", 3).map((tool) => tool.name);
     expect(mixed[0]).toBe("read_thread");
     expect(mixed).toContain("watch_thread_pull_request");
     expect(mixed).toHaveLength(3);
   });
 
+  it("checks catalog names a bounded number of times for a multi-name search", () => {
+    const names = Array.from({ length: 240 }, (_, index) => `fixture${index}`);
+    const requested = names.slice(0, 16).reverse();
+    let nameReads = 0;
+    const fixture: DynamicToolSpec[] = [{
+      type: "namespace", name: "pwragent", description: "Fixture",
+      tools: names.map((name) => ({
+        type: "function", description: "Fixture", inputSchema: { type: "object" },
+        get name() { nameReads++; return name; },
+      })),
+    }];
+
+    const results = searchPwrAgentTools(fixture, [...requested, requested[0]].join(" "), 1);
+    expect(results.map(({ name }) => name)).toEqual(requested);
+    expect(nameReads).toBeLessThanOrEqual(2 * (names.length + requested.length));
+  });
+
   it.each([
     ["handoff child thread", "handoff_task"],
     ["split parallel tasks", "handoff_task"],
+    ["spawn parallel workers", "handoff_task"],
+    ["list_agent_models", "list_instance_projects"],
+    ["list_providers", "list_instance_projects"],
+    ["list available models", "list_instance_projects"],
+    ["what models can I use", "list_instance_projects"],
+    ["check models", "list_instance_projects"],
+    ["list available backends", "list_instance_projects"],
+    ["list available providers", "list_instance_projects"],
+    ["available modelOptions", "list_instance_projects"],
     ["close thread", "mutate_thread"],
     ["rename this thread", "rename_current_thread"],
     ["name my thread", "rename_current_thread"],
@@ -162,6 +240,15 @@ describe("PwrAgent tool discovery", () => {
     ["telegram attach topic", "attach_thread_here"],
     ["feishu send file", "send_messaging_file"],
     ["read star map", "read_star_map_view"],
+    ["run a review", "start_review"],
+    ["start code review", "start_review"],
+    ["review with auto-fix high reasoning", "start_review"],
+    ["run review with PwrAgent Sub Agent Astra 6.2 high reasoning auto-fix", "start_review"],
+    ["review uncommitted changes", "start_review"],
+    ["review pull request with high reasoning", "start_review"],
+    ["submit pull request review", "submit_pull_request_review"],
+    ["approve pull request", "submit_pull_request_review"],
+    ["record code review", "record_review"],
     ["watch pull request", "watch_thread_pull_request"],
     ["cancel pr watch", "watch_thread_pull_request"],
     ["list my watches", "watch_thread_pull_request"],
@@ -172,14 +259,15 @@ describe("PwrAgent tool discovery", () => {
     expect(results.length).toBeLessThanOrEqual(3);
   });
 
-  it("returns exact schemas and usage instructions for exact tool names", () => {
+  it("returns exact schemas and compacted usage instructions for exact tool names", () => {
     for (const spec of catalog) {
       if (spec.type !== "namespace") continue;
       for (const original of spec.tools) {
         expect(searchPwrAgentTools(catalog, `tools.pwragent__${original.name}`, 1)).toEqual([{
           namespace: "pwragent", name: original.name,
           codeModeName: `pwragent__${original.name}`,
-          description: original.description, inputSchema: original.inputSchema,
+          description: compactSearchDescription(original.description, 700),
+          inputSchema: compactSearchSchema(original.inputSchema as Record<string, unknown>, 100),
         }]);
       }
     }

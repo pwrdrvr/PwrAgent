@@ -51,6 +51,49 @@ export function formatStackNotice(notice: StackNotice): string {
   ].join("\n");
 }
 
+export const THREAD_DEPENDENCY_NOTICE_INTRO = "PwrAgent: another thread waits until this thread's work is marked done. A finished turn does not count.";
+
+/** One `marked_done` wait that names the notified thread. */
+export type DependencyPrerequisiteNoticeWait = {
+  /** The waiting thread. */
+  backend: string;
+  threadId: string;
+  title?: string;
+  dependencyId: string;
+  /** Its `marked_done` conditions naming the notified thread. */
+  conditionIndexes: number[];
+  /** The waiting thread's owner, when it is a connected peer. */
+  instanceId?: string;
+};
+
+/**
+ * The one notice a `marked_done` prerequisite thread receives when it goes
+ * idle without marking done a wait that names it. Its own context then says
+ * the wait exists, so it does not depend on the thread loading the
+ * dependency tool's description. Every line costs the thread a replay, so
+ * the notice is short, names the exact call, asks for the brief answer, and
+ * asks for a one-sentence reply.
+ */
+export function buildDependencyPrerequisiteNotice(waits: readonly DependencyPrerequisiteNoticeWait[]): string {
+  const lines = waits.flatMap((wait) => wait.conditionIndexes.map((conditionIndex) => {
+    const call = {
+      action: "mark_done", backend: wait.backend, threadId: wait.threadId, dependencyId: wait.dependencyId, conditionIndex,
+      ...wait.instanceId ? { federationTarget: { scope: "remote", instanceId: wait.instanceId } } : {},
+      brief: true, note: "<what finished>",
+    };
+    const name = wait.title ? `${JSON.stringify(wait.title)} (${wait.backend} thread ${wait.threadId})` : `${wait.backend} thread ${wait.threadId}`;
+    return `- ${name}: manage_thread_dependencies ${JSON.stringify(call)}`;
+  }));
+  return [
+    THREAD_DEPENDENCY_NOTICE_INTRO,
+    ...lines,
+    "If that work is finished, make the call with a short note, then end your turn with one sentence."
+      + " If it is not, keep working and make the call when it is. Do not call it only to acknowledge this notice.",
+    "Waiting on something first? Use the same call with action \"hold\" and a note on what you wait for,"
+      + " plus blockedOn \"operator\" if only the operator can act. A turn ending with neither call leaves the waiting thread blind.",
+  ].join("\n");
+}
+
 /*
  * PwrAgent writes two transcript messages for another model to read: the
  * Continue-after prompt that resumes a thread when its dependency fires, and
@@ -65,15 +108,69 @@ export function formatStackNotice(notice: StackNotice): string {
 export const THREAD_DEPENDENCY_PROMPT_INTRO = "PwrAgent resumed this thread because ";
 export const THREAD_DEPENDENCY_PROMPT_ANY_MET = "one of its prerequisites was met";
 export const THREAD_DEPENDENCY_PROMPT_FAILED = "a prerequisite failed";
+export const THREAD_DEPENDENCY_PROMPT_COALESCED_SUFFIX =
+  " dependencies were ready together (coalesced into one turn)";
 export const THREAD_DEPENDENCY_PROMPT_PLAN_LEAD =
   "Do what was planned when this dependency was registered:";
 export const THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD =
   "The work planned for success, not to start now:";
 
+const RESOURCE_VERIFICATION = "Before using the resource, verify the current grant with resource_checkout_status for resource ";
+const REQUEST_KEY_SEPARATOR = " and request key ";
+
+export function buildResourceCheckoutVerification(checkout: { resourceId: string; requestKey: string }): string {
+  return `${RESOURCE_VERIFICATION}${JSON.stringify(checkout.resourceId)}${REQUEST_KEY_SEPARATOR}${JSON.stringify(checkout.requestKey)}.`;
+}
+
+export type TranscriptResourceCheckout = {
+  resourceId?: string;
+  requestKey?: string;
+  name: string;
+  detail: string;
+  allocation?: { id: string; generation: number; epoch: number };
+};
+
+function parseResourceCheckout(lines: string[], evidence: string[]): TranscriptResourceCheckout | undefined {
+  // The owner appends this pair AFTER the free-form continuation. A plan
+  // can itself quote another grant, including its entire verification line.
+  if (evidence.length !== 1) return undefined;
+  let end = lines.length - 1;
+  while (end > 0 && !lines[end]?.trim()) end--;
+  const footer = lines[end];
+  if (footer?.startsWith("Dependency ") && !footer.endsWith(" (resource_checkout).")) return undefined;
+  const grant = /^("(?:[^"\\]|\\.)*") is granted: (.*)$/.exec(evidence[0]!);
+  if (!grant) return undefined;
+  // Only the owner's final instruction can identify a resource. When it
+  // is missing, the evidence still identifies an older checkout message.
+  const verification = lines[end - 1];
+  const fields = footer?.endsWith(" (resource_checkout).") && verification?.startsWith(RESOURCE_VERIFICATION)
+    ? /^("(?:[^"\\]|\\.)*") and request key ("(?:[^"\\]|\\.)*")\.$/.exec(verification.slice(RESOURCE_VERIFICATION.length))
+    : undefined;
+  try {
+    const resourceId: string | undefined = fields ? JSON.parse(fields[1]!) : undefined;
+    const requestKey: string | undefined = fields ? JSON.parse(fields[2]!) : undefined;
+    const identified = resourceId && resourceId.length <= 160 && requestKey && requestKey.length <= 160;
+    const name = JSON.parse(grant[1]!) as string;
+    const detail = grant[2]!;
+    const allocation = /^Allocation ([^,]+), generation (\d+), authority epoch (\d+)\.(?: |$)/.exec(detail);
+    return {
+      ...(identified ? { resourceId, requestKey } : {}),
+      detail,
+      name: name && name !== "Resource checkout" ? name : identified ? resourceId : "Resource checkout",
+      ...(allocation ? { allocation: {
+        id: allocation[1]!, generation: Number(allocation[2]), epoch: Number(allocation[3]),
+      } } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export type ThreadDependencyPromptSummary = {
   outcome: "success" | "failure";
   /** `"Foundation" passes CI`, or a count when several prerequisites are listed. */
   summary: string;
+  resourceCheckout?: TranscriptResourceCheckout;
   /** First line of the registered continuation, when there is one. */
   plan?: string;
 };
@@ -81,10 +178,38 @@ export type ThreadDependencyPromptSummary = {
 export function summarizeThreadDependencyPrompt(
   text: string,
 ): ThreadDependencyPromptSummary | undefined {
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   const intro = lines[0] ?? "";
   if (!intro.startsWith(THREAD_DEPENDENCY_PROMPT_INTRO)) return undefined;
   const reason = intro.slice(THREAD_DEPENDENCY_PROMPT_INTRO.length);
+  const coalescedMatch = /^(\d+) dependencies were ready together/.exec(reason);
+  if (coalescedMatch) {
+    const count = Number(coalescedMatch[1]);
+    const failedHeaderSuffix = `. [failed] ${THREAD_DEPENDENCY_PROMPT_FAILED}:`;
+    const failedIndices = new Set<number>();
+    for (let index = 1; index < lines.length; index += 1) {
+      if (lines[index - 1] !== "") continue;
+      const line = lines[index]!;
+      if (!line.endsWith(failedHeaderSuffix)) continue;
+      const prefix = line.slice(0, line.length - failedHeaderSuffix.length);
+      if (!/^\d+$/.test(prefix)) continue;
+      const sectionIndex = Number(prefix);
+      if (sectionIndex >= 1 && sectionIndex <= count) failedIndices.add(sectionIndex);
+    }
+    const failedCount = failedIndices.size;
+    const outcome = failedCount > 0 ? "failure" : "success";
+    const planIndex = lines.findIndex(
+      (line) => line === THREAD_DEPENDENCY_PROMPT_PLAN_LEAD || line === THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD,
+    );
+    const plan = planIndex >= 0 ? lines[planIndex + 1]?.trim() : undefined;
+    return {
+      outcome,
+      summary: failedCount > 0
+        ? `${count} dependencies ready (${failedCount} failed)`
+        : `${count} dependencies ready together`,
+      ...(plan ? { plan } : {}),
+    };
+  }
   const outcome = reason.startsWith(THREAD_DEPENDENCY_PROMPT_FAILED)
     ? "failure"
     : "success";
@@ -97,8 +222,10 @@ export function summarizeThreadDependencyPrompt(
     : THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD;
   const planIndex = lines.indexOf(planLead);
   const plan = planIndex >= 0 ? lines[planIndex + 1]?.trim() : undefined;
+  const resourceCheckout = parseResourceCheckout(lines, evidence);
   return {
     outcome,
+    ...(resourceCheckout ? { resourceCheckout } : {}),
     summary: dependencySummary(outcome, evidence, reason.startsWith(THREAD_DEPENDENCY_PROMPT_ANY_MET)),
     ...(plan ? { plan } : {}),
   };

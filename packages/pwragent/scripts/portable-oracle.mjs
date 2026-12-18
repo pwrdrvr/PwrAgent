@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // These libraries belong to configured-only providers or first-use features.
 // Their code must be absent from the static emitted startup closure, even if
 // a bundler would defer their initializer inside a giant startup file.
-const optionalInput = /messaging\/core\/messaging-controller\.[jt]s$|messaging\/providers\/|node_modules\/(?:discord\.js|grammy|@slack\/(?:socket-mode|web-api)|@larksuiteoapi\/node-sdk|@line\/bot-sdk|@mattermost\/client|@anthropic-ai\/claude-agent-sdk|@modelcontextprotocol\/sdk|@agentclientprotocol\/sdk|@napi-rs\/canvas|pdfjs-dist|sigstore|zod|ajv)\//;
+const optionalInput = /factory\/(?:factory-landing|factory-publication|factory-standing|factory-scaling-runtime)\.ts$|messaging\/core\/messaging-controller\.[jt]s$|messaging\/providers\/|node_modules\/(?:discord\.js|grammy|@slack\/(?:socket-mode|web-api)|@larksuiteoapi\/node-sdk|@line\/bot-sdk|@mattermost\/client|@anthropic-ai\/claude-agent-sdk|@modelcontextprotocol\/sdk|@agentclientprotocol\/sdk|@napi-rs\/canvas|pdfjs-dist|sigstore|zod|ajv)\//;
 
 /** Assert the daemon's own load trace at readiness, before feature requests. */
 export function assertPortableStartupLoads(directory, urls) {
@@ -50,6 +50,9 @@ export async function checkPortableRuntime(directory) {
   }
   for (const sdk of ["claude-agent-sdk", "sigstore", "@modelcontextprotocol/sdk"]) {
     assert.ok(optional.some(([, chunk]) => chunk.entryPoint.includes(sdk)), `Missing lazy SDK: ${sdk}`);
+  }
+  for (const command of ["landing", "publication", "standing", "scaling-runtime"]) {
+    assert.ok(optional.some(([, chunk]) => chunk.entryPoint.endsWith(`factory/factory-${command}.ts`)), `Missing lazy Factory command: ${command}`);
   }
   const loaded = new Set();
   const hook = registerHooks({

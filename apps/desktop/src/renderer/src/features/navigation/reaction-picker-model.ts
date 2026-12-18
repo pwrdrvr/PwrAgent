@@ -565,6 +565,62 @@ export function computeReactionPickerPosition(
   return { top, left, side };
 }
 
+/**
+ * What prompted a placement pass while the picker is open.
+ *
+ * - `content`: the picker's own size may have changed (portal mount, category
+ *   switch, search, async catalog load). It never re-reads the anchor.
+ * - `viewport`: the window resized, so layout under the picker reflowed and
+ *   the pointer is not resting on the picker. It re-pins to the anchor.
+ */
+export type ReactionPickerPlacementTrigger = "content" | "viewport";
+
+export type ReactionPickerPlacementInput = {
+  trigger: ReactionPickerPlacementTrigger;
+  /** The anchor button's rect at the time of this pass. */
+  anchor: ReactionPickerAnchorRect;
+  picker: ReactionPickerSize;
+  viewport: ReactionPickerViewport;
+};
+
+export type ReactionPickerPlacementState = {
+  /** The anchor rect the open picker is pinned to. */
+  pinnedAnchor: ReactionPickerAnchorRect;
+  placement: ReactionPickerPlacement;
+};
+
+/**
+ * Places the open picker against the anchor rect it pinned when it opened.
+ *
+ * The sidebar row under the add-reaction button keeps changing while the
+ * picker is open: a chip line appears on a row above, Attention re-ranks,
+ * scroll anchoring shifts the list. The pointer is on the picker by then, so
+ * following the button would yank the picker out from under it. Only a
+ * window resize re-pins; content passes keep the pinned anchor and only
+ * account for the picker's own size.
+ */
+export function placeReactionPicker(
+  state: ReactionPickerPlacementState | undefined,
+  input: ReactionPickerPlacementInput,
+): ReactionPickerPlacementState {
+  const pinnedAnchor = state === undefined || input.trigger === "viewport"
+    ? input.anchor
+    : state.pinnedAnchor;
+  const next = computeReactionPickerPosition(
+    pinnedAnchor,
+    input.picker,
+    input.viewport,
+  );
+  const previous = state?.placement;
+  const placement = previous
+    && previous.top === next.top
+    && previous.left === next.left
+    && previous.side === next.side
+    ? previous
+    : next;
+  return { pinnedAnchor, placement };
+}
+
 export function moveReactionGridIndex(
   currentIndex: number,
   key: string,
@@ -635,6 +691,98 @@ export type LazyValueCache<T> = {
   getCached: () => T | undefined;
   load: () => Promise<T>;
 };
+
+export type ReactionPickerLeaveState = {
+  hasPicked: boolean;
+  leaveTimerArmed: boolean;
+};
+
+export type ReactionPickerLeaveEvent =
+  | "pick"
+  | "pointer_enter"
+  | "pointer_leave"
+  | "interact_inside"
+  | "dismiss_immediate";
+
+export type ReactionPickerLeaveTransition = {
+  state: ReactionPickerLeaveState;
+  effect: "none" | "arm_timer" | "cancel_timer" | "dismiss_now";
+};
+
+export type ReactionPickerPointerPoint = {
+  x: number;
+  y: number;
+};
+
+/**
+ * Returns true when a `mouseleave` event fires at the exact same viewport
+ * coordinates as the last pointer position observed inside the picker.
+ *
+ * That happens when layout shrinks or shifts out from under a stationary
+ * cursor (for example, hiding category tabs or narrowing search results, or
+ * repositioning an above-anchored picker), rather than when the user actually
+ * moved the pointer away.
+ */
+export function isSyntheticStationaryPointerLeave(
+  lastInsidePointer: ReactionPickerPointerPoint | undefined,
+  leavePointer: ReactionPickerPointerPoint,
+): boolean {
+  if (!lastInsidePointer) {
+    return false;
+  }
+  return (
+    lastInsidePointer.x === leavePointer.x
+    && lastInsidePointer.y === leavePointer.y
+  );
+}
+
+export const INITIAL_REACTION_PICKER_LEAVE_STATE: ReactionPickerLeaveState = {
+  hasPicked: false,
+  leaveTimerArmed: false,
+};
+
+/**
+ * Coordinates multi-select stay-open and pointer-leave auto-close behavior:
+ *
+ * - Before any reaction is picked, leaving the popover does nothing so the
+ *   user can cross from the trigger or read the sidebar without losing it.
+ * - Picking a reaction keeps the popover open and arms pointer-leave close.
+ * - Leaving after a pick schedules a short grace timer; re-entering, typing,
+ *   or picking again cancels the timer.
+ * - Explicit dismissal (outside click or Escape) always cancels and closes
+ *   immediately.
+ */
+export function transitionReactionPickerLeaveState(
+  state: ReactionPickerLeaveState,
+  event: ReactionPickerLeaveEvent,
+): ReactionPickerLeaveTransition {
+  switch (event) {
+    case "pick":
+      return {
+        state: { hasPicked: true, leaveTimerArmed: false },
+        effect: state.leaveTimerArmed ? "cancel_timer" : "none",
+      };
+    case "pointer_leave":
+      if (!state.hasPicked) {
+        return { state, effect: "none" };
+      }
+      return {
+        state: { hasPicked: true, leaveTimerArmed: true },
+        effect: "arm_timer",
+      };
+    case "pointer_enter":
+    case "interact_inside":
+      return {
+        state: { ...state, leaveTimerArmed: false },
+        effect: state.leaveTimerArmed ? "cancel_timer" : "none",
+      };
+    case "dismiss_immediate":
+      return {
+        state: { hasPicked: false, leaveTimerArmed: false },
+        effect: "dismiss_now",
+      };
+  }
+}
 
 export function createLazyValueCache<T>(
   loader: () => Promise<T>,

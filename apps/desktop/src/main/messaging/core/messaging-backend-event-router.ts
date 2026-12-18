@@ -1,4 +1,5 @@
 import { correspondenceNotice } from "./messaging-thread-notifications";
+import { looksLikeReviewJson } from "@pwragent/shared/review-output";
 import { rememberBoundedMap } from "../../bounded-map";
 import {
   readCodexAsyncQuestionRepliesFromNotification,
@@ -6,12 +7,14 @@ import {
 } from "@pwragent/shared/codex-async-questions";
 import { readProviderResponseBlockNotification } from "@pwragent/shared/provider-response-block";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
+  AppServerThreadGuardianReviewDetail,
   AppServerThreadPlanEntry,
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { MessagingBindingRecord } from "@pwragent/messaging-interface";
+import type { MessagingActiveTurnSummary, MessagingBindingRecord } from "@pwragent/messaging-interface";
 import { buildErrorIntent } from "./messaging-renderer.js";
 import { artifactFromPlanEntry, artifactFromReviewEntry } from "./messaging-artifact-renderer.js";
 import { artifactFromMarkdownFileSelection, MessagingMarkdownFileAttachmentSelector } from "./messaging-markdown-file-attachment-selector.js";
@@ -41,6 +44,7 @@ import {
   reviewStartOutcomeForBackendEvent,
   automationRunUpdateForBackendEvent,
   planEntryForBackendEvent,
+  proposesPlanForBackendEvent,
   isThreadStatusIdleEvent,
   assistantDeltaForBackendEvent,
   isUnphasedAssistantMessageEvent,
@@ -66,6 +70,8 @@ export class MessagingBackendEventRouter {
   >();
   private readonly pendingReviewAssistantTextByTurnKey = new Map<string, string>();
   private readonly planArtifactsByTurnKey = new Map<string, AppServerThreadPlanEntry>();
+  /** Turns that proposed a plan; their end reads it from the transcript. */
+  private readonly planProposalTurnKeys = new Set<string>();
   private readonly markdownFileAttachmentSelector =
     new MessagingMarkdownFileAttachmentSelector();
   private readonly pendingTurnFailureHandlersByThreadKey = new Map<
@@ -115,6 +121,20 @@ export class MessagingBackendEventRouter {
 
   private async handleBackendEventNow(event: AgentEvent): Promise<void> {
     const threadId = threadIdForBackendEvent(event);
+    if (
+      event.notification.method === "thread/todos/changed"
+      || event.notification.method === "thread/todoDetails/changed"
+    ) {
+      const params = event.notification.params as ThreadTodosChangedEvent;
+      await this.context.host().handleThreadTodosChanged?.({
+        ...params,
+        at: typeof params?.at === "number" ? params.at : this.context.now(),
+        ...(event.federationTarget?.scope === "remote"
+          ? { federationTarget: event.federationTarget }
+          : {}),
+      });
+      return;
+    }
     if (!threadId && event.notification.method === "account/updated") {
       await this.context.host().refreshStatusSurfacesForBackend(
         event.backend,
@@ -152,6 +172,7 @@ export class MessagingBackendEventRouter {
     if (
       event.notification.method === "item/transientMessage/updated"
       || event.notification.method === "thread/subAgents/updated"
+      || event.notification.method === "thread/subAgentActivity/updated"
       || isPrivateTaskMonitorEvent(event)
     ) {
       // Private monitor/sub-agent activity and transient transcript text
@@ -201,6 +222,34 @@ export class MessagingBackendEventRouter {
       }
       return;
     }
+    if (
+      scheduledAction?.kind === "notification"
+      && scheduledAction.status === "started"
+      && scheduledAction.notification
+    ) {
+      // An agent's notice reaches each conversation bound to its thread
+      // once, as the operator's windows get it.
+      const notice = scheduledAction.notification;
+      const bindings = this.context.host().filterBindingsForChannel(
+        await this.context.store.findActiveBindingsForThread({ backend: event.backend, threadId }),
+      ).filter((binding) => bindingMatchesFederationTarget(binding, event.federationTarget));
+      for (const binding of bindings) {
+        const key = `${binding.id}\0${scheduledAction.id}\0notice`;
+        if (this.context.host().deliveredThreadNoticeKeys.has(key)) continue;
+        rememberBoundedKey(this.context.host().deliveredThreadNoticeKeys, key);
+        const link = notice.link?.kind === "url" ? `\n${notice.link.url}` : "";
+        await this.context.host().deliver({
+          id: this.context.host().newIntentId("agent-notice"),
+          kind: "message",
+          bindingId: binding.id,
+          createdAt: this.context.now(),
+          role: "system",
+          attribution: { label: "PwrAgent notification" },
+          parts: [{ type: "text", text: `${notice.title}\n${notice.body}${link}`, markdown: "plain" }],
+        }, binding);
+      }
+      return;
+    }
     const eventTurnId = turnIdForBackendEvent(event);
     const turnQueueUpdate = turnQueueUpdateForBackendEvent(event);
     if (turnQueueUpdate) {
@@ -219,6 +268,7 @@ export class MessagingBackendEventRouter {
     const eventTurnKey = eventTurnId
       ? artifactTurnKey(event.backend, threadId, eventTurnId)
       : undefined;
+    this.notePlanProposal(event, eventTurnKey);
     if (eventTurnKey && isReviewTurnMarkerEvent(event)) {
       rememberBoundedKey(
         this.reviewTurnKeys,
@@ -284,7 +334,7 @@ export class MessagingBackendEventRouter {
       : reviewCompletionReady && pendingReviewArtifact
         ? {
             ...pendingReviewArtifact,
-            ...(pendingReviewAssistantText
+            ...(pendingReviewAssistantText && !looksLikeReviewJson(pendingReviewArtifact.review)
               ? { review: pendingReviewAssistantText }
               : {}),
           }
@@ -320,12 +370,23 @@ export class MessagingBackendEventRouter {
         revokedAt: this.context.now(),
       });
     }
-    if (event.notification.method === "thread/tokenUsage/updated") {
+    if (
+      event.notification.method === "thread/tokenUsage/updated"
+      || event.notification.method === "thread/contextWindow/updated"
+    ) {
       this.context.host().rememberContextUsageSummary(event);
       return;
     }
-    if (event.notification.method === "serverRequest/resolved") {
+    if (
+      event.notification.method === "serverRequest/resolved"
+      || event.notification.method === "mcpServer/elicitation/complete"
+    ) {
       await this.context.host().handleBackendRequestResolved(event);
+      return;
+    }
+    const guardianReview = guardianReviewForBackendEvent(event);
+    if (guardianReview) {
+      await this.context.host().handleBackendGuardianReview(event, guardianReview);
       return;
     }
     const queuedParams = readExecutionModeQueuedParams(event.notification);
@@ -359,6 +420,7 @@ export class MessagingBackendEventRouter {
       event.notification.method === "thread/lock/updated" ||
       event.notification.method === "thread/stackHold/updated" ||
       event.notification.method === "thread/rewound" ||
+      event.notification.method === "thread/claudeSession/recovered" ||
       event.notification.method === "thread/prAutoDispatch/updated" ||
       event.notification.method === "thread/prAutoDispatch/pendingUpdated" ||
       event.notification.method === "thread/codexEnvironment/updated" ||
@@ -567,18 +629,10 @@ export class MessagingBackendEventRouter {
       }
       return;
     }
-    const planUpdate = planEntryForBackendEvent(event, this.context.now());
-    if (planUpdate) {
-      this.planArtifactsByTurnKey.set(
-        artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id),
-        planUpdate,
-      );
-    }
+    const plans = await this.plansForTurnEvent(event, threadId, lifecycle, bindings);
     const markdownFileArtifactSelection =
       this.markdownFileAttachmentSelector.selectFromBackendEvent(event);
-    const completedPlan = lifecycle && isTerminalTurnLifecycle(lifecycle)
-      ? this.planArtifactsByTurnKey.get(artifactTurnKey(event.backend, threadId, lifecycle.turnId))
-      : undefined;
+    const reviewArtifactToDeliver = completedReviewArtifact ? artifactFromReviewEntry(completedReviewArtifact) : undefined;
     for (const binding of bindings) {
       let activeTurn = this.context.host().getActiveTurn(binding);
       let turnStateChanged = false;
@@ -879,21 +933,41 @@ export class MessagingBackendEventRouter {
         await this.context.host().deliverResponseBlockedNotice(responseBlock, event, binding);
       }
 
-      if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {
-        await this.context.host().deliverArtifactForBinding({
-          artifact: artifactFromPlanEntry(completedPlan),
-          binding,
-          intentId: `artifact:plan:${completedPlan.turn?.id ?? completedPlan.id}:${binding.id}`,
-        });
+      if (
+        event.notification.method === "warning"
+        && event.notification.params.presentation !== "activity-only"
+        && !suppressSourceResponse
+        && !automationTurnEvent
+        && !privateReplyCompletion
+      ) {
+        const rawWarningMessage = event.notification.params.message;
+        const warningMessage =
+          typeof rawWarningMessage === "string" ? rawWarningMessage.trim() : "";
+        if (warningMessage) {
+          const warningKey = `${binding.id}\0warning\0${activeTurn?.turnId ?? "idle"}\0${warningMessage}`;
+          if (!this.context.host().deliveredThreadNoticeKeys.has(warningKey)) {
+            rememberBoundedKey(this.context.host().deliveredThreadNoticeKeys, warningKey);
+            await this.context.host().deliver({
+              id: this.context.host().newIntentId("thread-warning"),
+              kind: "message",
+              bindingId: binding.id,
+              createdAt: this.context.now(),
+              role: "system",
+              parts: [{ type: "text", text: `Warning: ${warningMessage}`, markdown: "plain" }],
+            }, binding);
+          }
+        }
       }
 
+      if (!automationTurnEvent && !suppressSourceResponse) await this.deliverTurnPlan(plans, binding);
+
       if (
-        completedReviewArtifact
+        completedReviewArtifact && reviewArtifactToDeliver
         && !automationTurnEvent
         && !suppressSourceResponse
       ) {
         await this.context.host().deliverArtifactForBinding({
-          artifact: artifactFromReviewEntry(completedReviewArtifact),
+          artifact: reviewArtifactToDeliver,
           binding,
           intentId: `artifact:review:${completedReviewArtifact.id}:${binding.id}`,
         });
@@ -984,7 +1058,112 @@ export class MessagingBackendEventRouter {
       this.context.host().privateResponses.completeReply(turnKey);
       this.context.host().forgetAutomationTurn(event.backend, threadId, lifecycle.turnId);
       this.context.host().forgetAgentMessagingOrigin(event.backend, threadId, lifecycle.turnId);
-      this.planArtifactsByTurnKey.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
+      this.forgetTurnPlans(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
     }
   }
+
+  /** A turn that signals a proposed plan reads it from the transcript at its end. */
+  private notePlanProposal(event: AgentEvent, eventTurnKey: string | undefined): void {
+    if (eventTurnKey && proposesPlanForBackendEvent(event)) {
+      rememberBoundedKey(this.planProposalTurnKeys, eventTurnKey, MAX_TRACKED_REVIEW_TURNS);
+    }
+  }
+
+  /**
+   * Tracks the turn's plan updates. At a turn's end, returns its plan, and
+   * the plan still waiting for review when the turn proposed one; at a
+   * turn's start, closes the plan cards it answers or moves past.
+   */
+  private async plansForTurnEvent(
+    event: AgentEvent,
+    threadId: string,
+    lifecycle: MessagingActiveTurnSummary | undefined,
+    bindings: readonly MessagingBindingRecord[],
+  ): Promise<TurnPlans> {
+    const planUpdate = planEntryForBackendEvent(event, this.context.now());
+    if (planUpdate) {
+      const key = artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id);
+      if (planUpdate.steps.length || planUpdate.explanation) this.planArtifactsByTurnKey.set(key, planUpdate);
+      else this.planArtifactsByTurnKey.delete(key);
+    }
+    if (event.notification.method === "turn/started") {
+      // A new turn answers the plan or moves past it, as desktop's card shows.
+      for (const binding of bindings) await this.context.host().closePlanReviews(binding);
+    }
+    if (!lifecycle || !isTerminalTurnLifecycle(lifecycle)) return {};
+    const turnKey = artifactTurnKey(event.backend, threadId, lifecycle.turnId);
+    // Read once for every binding, and only after a turn that proposed one.
+    const proposed = bindings.length > 0 && this.planProposalTurnKeys.has(turnKey)
+      ? await this.context.host().readPendingPlan({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId,
+        })
+      : undefined;
+    return { completed: this.planArtifactsByTurnKey.get(turnKey), proposed };
+  }
+
+  /** A proposed plan gets its review card; any other plan is shown as is. */
+  private async deliverTurnPlan(plans: TurnPlans, binding: MessagingBindingRecord): Promise<void> {
+    if (plans.proposed) {
+      await this.context.host().presentPlanReview(plans.proposed, binding);
+    } else if (plans.completed) {
+      await this.context.host().deliverArtifactForBinding({
+        artifact: artifactFromPlanEntry(plans.completed),
+        binding,
+        intentId: `artifact:plan:${plans.completed.turn?.id ?? plans.completed.id}:${binding.id}`,
+      });
+    }
+  }
+
+  private forgetTurnPlans(turnKey: string): void {
+    this.planArtifactsByTurnKey.delete(turnKey);
+    this.planProposalTurnKeys.delete(turnKey);
+  }
+}
+
+type TurnPlans = { completed?: AppServerThreadPlanEntry; proposed?: AppServerThreadPlanEntry };
+
+function guardianReviewForBackendEvent(
+  event: AgentEvent,
+): AppServerThreadGuardianReviewDetail | undefined {
+  if (event.notification.method !== "item/completed") {
+    return undefined;
+  }
+  const params = event.notification.params as { item?: unknown } | undefined;
+  const item = params?.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return undefined;
+  }
+  const record = item as { type?: unknown; data?: unknown };
+  if (record.type !== "autoApprovalReview" || !record.data || typeof record.data !== "object") {
+    return undefined;
+  }
+  const review = (record.data as { guardianReview?: unknown }).guardianReview;
+  if (!review || typeof review !== "object" || Array.isArray(review)) {
+    return undefined;
+  }
+  const candidate = review as Partial<AppServerThreadGuardianReviewDetail>;
+  if (
+    typeof candidate.reviewId !== "string"
+    || !candidate.reviewId.trim()
+    || typeof candidate.threadId !== "string"
+    || !candidate.threadId.trim()
+    || typeof candidate.actionSummary !== "string"
+    || typeof candidate.status !== "string"
+  ) {
+    return undefined;
+  }
+  if (candidate.status === "approved") {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  if (
+    candidate.status === "denied"
+    && candidate.approvalEvent
+    && typeof candidate.approvalEvent === "object"
+    && !Array.isArray(candidate.approvalEvent)
+  ) {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  return undefined;
 }

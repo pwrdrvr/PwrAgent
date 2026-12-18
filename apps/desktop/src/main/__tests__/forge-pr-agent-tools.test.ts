@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,44 +10,24 @@ import {
   type ForgeAgentToolPolicy,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import { permissionForDynamicTool } from "@pwragent/shared/contracts/rbac";
-import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
-import { GithubPrToolClient, type GhRunner } from "../pr-status/github-pr-tool-client";
-import { validateForgeAttachments, type ForgePrToolContext } from "../pr-status/forge-pr-tool-shared";
+import type { GhRunner } from "../pr-status/github-pr-tool-client";
+import { readValidatedArtifactBodyFile, validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
 import { FORGE_PR_WRITE_OPERATIONS, forgePrToolGroup, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
+import { forgetGithubForgeStacks } from "../stacks/github-forge-stacks";
 import * as gitExecutable from "../app-server/git-executable";
 import { buildForgeToolDefinitions, buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { searchPwrAgentTools } from "../agent-tools/pwragent-tool-search";
+import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 
-const repo: ForgeRepository = { provider: "github", host: "github.com", owner: "fixture", repo: "project" };
-const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
-const pull = (number: number, extra: Record<string, unknown> = {}) => ({
-  number, node_id: `PR_${number}`, title: "Fixture change", state: "open", draft: false, body: "Body text", user: { login: "octo" },
-  head: { ref: "topic", sha: "a".repeat(40), repo: { full_name: "fixture/project" } }, base: { ref: "main", sha: "b".repeat(40) },
-  labels: [{ name: "bug" }], requested_reviewers: [], assignees: [], html_url: `https://github.com/fixture/project/pull/${number}`, ...extra,
-});
 const stackHistory = (baseRefName: string) => json({ data: { repository: { pullRequest: {
   headRefOid: "a".repeat(40), baseRefName, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
 } } } });
 
-type Call = { url: string; method: string; body?: unknown; accept?: string };
-function harness(routes: (call: Call) => Response | Promise<Response>, runGh?: GhRunner) {
-  const calls: Call[] = [];
-  const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-    const headers = (init?.headers ?? {}) as Record<string, string>;
-    const call: Call = { url: String(input), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined, accept: headers.Accept };
-    calls.push(call);
-    return await routes(call);
-  }) as unknown as typeof fetch;
-  const ci = new ForgeCiClient({ fetch: fetcher, githubToken: async () => "fixture-secret", gitlab: { readApi: vi.fn() }, enabled: () => true, takeToken: () => true });
-  const client = new GithubPrToolClient({ ci, runGh, tempRoots: [os.tmpdir()] });
-  return { calls, client };
-}
-const ctx = (extra: Partial<ForgePrToolContext> = {}): ForgePrToolContext => ({
-  repository: repo, branch: "topic", directories: [], attached: [], privateRoots: [], defaultMergeMethod: () => "squash", ...extra,
-});
+beforeEach(() => forgetGithubForgeStacks());
+afterEach(() => forgetGithubForgeStacks());
 
 describe("GitHub tool contract", () => {
   it("rejects unknown fields, missing requirements and cross-repository search", () => {
@@ -129,6 +111,30 @@ describe("GitHub tool catalog", () => {
     expect(result).toMatchObject({ ok: false, code: "invalid_arguments" });
     expect(handler).not.toHaveBeenCalled();
   });
+
+  it("offers a GitHub registration tool when creating a native stack from existing PRs", () => {
+    const dynamic = resolveAgentToolCatalogs({}).flatMap((catalog) => catalog.dynamicTools);
+    const found = searchPwrAgentTools(dynamic, "register an existing GitHub PR chain as a native stack");
+    expect(found[0]?.name).toBe("create_pull_request_stack");
+    const create = searchPwrAgentTools(dynamic, "create_pull_request")[0];
+    expect(create).toMatchObject({ name: "create_pull_request", description: expect.stringContaining("create_pull_request_stack") });
+  });
+
+  it("uses the Pull requests write policy for stack registration", () => {
+    expect(forgePrToolGroup("create_pull_request_stack", {})).toBe("pull_requests");
+    expect(DEFAULT_FORGE_AGENT_TOOL_POLICY.access.pull_requests).toBe("auto");
+    const policy: ForgeAgentToolPolicy = { enabled: true, access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, pull_requests: "off" } };
+    const offered = buildForgeToolDefinitions({ policy }).map((definition) => definition.name);
+    expect(offered).not.toContain("create_pull_request_stack");
+    expect(offered).not.toContain("create_pull_request");
+  });
+
+  it.each([{}, { pullRequests: [1] }, { pullRequests: [1, 1] }, { pullRequests: [1, "2"] }, { pullRequests: [1, 0] }, { pullRequests: [1, Number.MAX_SAFE_INTEGER + 1] }])("refuses invalid stack registration arguments %j", async (args) => {
+    const handler = vi.fn();
+    const definition = buildForgePrToolDefinitions(handler).find((tool) => tool.name === "create_pull_request_stack")!;
+    expect(await definition.dispatch(args, { backend: "codex", threadId: "t", transport: "codex_dynamic_tool" })).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(handler).not.toHaveBeenCalled();
+  });
 });
 
 describe("GitHub tool client", () => {
@@ -201,6 +207,101 @@ describe("GitHub tool client", () => {
     expect(JSON.stringify(result)).not.toContain("PR_12");
   });
 
+  it("automatically registers a native GitHub stack when create_pull_request targets another open PR's branch", async () => {
+    const parentPr = pull(5324, { head: { ref: "feat/parent", sha: "a".repeat(40), repo: { full_name: "fixture/project" } }, base: { ref: "main", sha: "b".repeat(40) } });
+    const childPr = pull(5332, { head: { ref: "feat/child", sha: "c".repeat(40), repo: { full_name: "fixture/project" } }, base: { ref: "feat/parent", sha: "a".repeat(40) } });
+    const createdStack = {
+      number: 5338, open: true, base: { ref: "main" },
+      pull_requests: [parentPr, childPr],
+    };
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/pulls")) return json({ number: 5332 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/repos/fixture/project/pulls/5332")) return json(childPr);
+      if (call.method === "GET" && call.url.includes("/repos/fixture/project/pulls?")) {
+        const head = new URL(call.url).searchParams.get("head");
+        return json(head === "fixture:feat/parent" ? [parentPr] : []);
+      }
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/stacks")) {
+        expect(call.body).toEqual({ pull_requests: [5324, 5332] });
+        return json(createdStack, 201);
+      }
+      return json({ message: "Unexpected route" }, 500);
+    });
+    const result = await client.execute("create_pull_request", {
+      title: "feat: stacked child", head: "feat/child", base: "feat/parent",
+    }, ctx()) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      created: true,
+      githubStack: { number: 5338, base: "main", pullRequests: [5324, 5332], action: "created" },
+    });
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/stacks"))).toBe(true);
+  });
+
+  it("extends an existing native GitHub stack via /stacks/{n}/add when the parent PR already belongs to one", async () => {
+    const parentPr = pull(5332, {
+      head: { ref: "feat/layer-2", sha: "a".repeat(40), repo: { full_name: "fixture/project" } },
+      base: { ref: "feat/layer-1", sha: "b".repeat(40) },
+      stack: { id: 99, number: 5338, size: 2, position: 2, base: { ref: "main", sha: "0".repeat(40) } },
+    });
+    const topPr = pull(5340, {
+      head: { ref: "feat/layer-3", sha: "c".repeat(40), repo: { full_name: "fixture/project" } },
+      base: { ref: "feat/layer-2", sha: "a".repeat(40) },
+    });
+    const updatedStack = {
+      number: 5338, open: true, base: { ref: "main" },
+      pull_requests: [
+        pull(5324, { head: { ref: "feat/layer-1", sha: "d".repeat(40) }, base: { ref: "main", sha: "0".repeat(40) } }),
+        parentPr,
+        topPr,
+      ],
+    };
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/pulls")) return json({ number: 5340 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/repos/fixture/project/pulls/5340")) return json(topPr);
+      if (call.method === "GET" && call.url.includes("/repos/fixture/project/pulls?")) return json([parentPr]);
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/stacks/5338/add")) {
+        expect(call.body).toEqual({ pull_requests: [5340] });
+        return json(updatedStack, 200);
+      }
+      return json({ message: "Unexpected route" }, 500);
+    });
+    const result = await client.execute("create_pull_request", {
+      title: "feat: third layer", head: "feat/layer-3", base: "feat/layer-2",
+    }, ctx()) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      created: true,
+      githubStack: { number: 5338, base: "main", pullRequests: [5324, 5332, 5340], action: "added" },
+    });
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/stacks/5338/add"))).toBe(true);
+  });
+
+  it("skips automatic stack registration when registerStack is false or when GitHub Stacks returns 404", async () => {
+    const parentPr = pull(10, { head: { ref: "feat/parent", sha: "a".repeat(40) }, base: { ref: "main", sha: "b".repeat(40) } });
+    const childPr = pull(11, { head: { ref: "feat/child", sha: "c".repeat(40) }, base: { ref: "feat/parent", sha: "a".repeat(40) } });
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/pulls")) return json({ number: 11 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/pulls/11")) return json(childPr);
+      if (call.method === "GET" && call.url.includes("/pulls?")) {
+        return json(new URL(call.url).searchParams.get("head") === "fixture:feat/parent" ? [parentPr] : []);
+      }
+      if (call.method === "POST" && call.url.endsWith("/stacks")) return json({ message: "Not Found" }, 404);
+      return json({ message: "Unexpected" }, 500);
+    });
+    const optedOut = await client.execute("create_pull_request", {
+      title: "child", head: "feat/child", base: "feat/parent", registerStack: false,
+    }, ctx()) as Record<string, unknown>;
+    expect(optedOut).toMatchObject({ created: true });
+    expect(optedOut).not.toHaveProperty("githubStack");
+    expect(calls.some((c) => c.url.includes("/stacks"))).toBe(false);
+
+    const stacksDisabled = await client.execute("create_pull_request", {
+      title: "child", head: "feat/child", base: "feat/parent",
+    }, ctx()) as Record<string, unknown>;
+    expect(stacksDisabled).toMatchObject({ created: true });
+    expect(stacksDisabled).not.toHaveProperty("githubStack");
+    expect(stacksDisabled).not.toHaveProperty("stackWarning");
+  });
+
   it("returns GitHub's reason when it refuses a write, without a cooldown", async () => {
     let attempts = 0;
     const { client } = harness(() => {
@@ -234,7 +335,7 @@ describe("GitHub tool client", () => {
     await expect(client.execute("get_pull_request_diff", { number: 4, path: "src", ...first.diff.next }, ctx())).rejects.toMatchObject({ code: "diff_changed" });
   });
 
-  it("merges only the head the agent checked", async () => {
+  it.each([undefined, "a".repeat(40)])("merges only the checked head when the supplied head is %s", async (expectedHeadSha) => {
     const { calls, client } = harness(({ method }) => {
       if (method === "POST") return stackHistory("main");
       if (method === "GET") return json(pull(9, {
@@ -242,8 +343,17 @@ describe("GitHub tool client", () => {
       }));
       return json({ message: "Head branch was modified. Review and try the merge again." }, 409);
     });
-    await expect(client.execute("merge_pull_request", { number: 9, expectedHeadSha: "c".repeat(40) }, ctx())).rejects.toMatchObject({ code: "head_changed" });
-    expect(calls[2]).toMatchObject({ method: "PUT", body: { merge_method: "squash", sha: "c".repeat(40) } });
+    await expect(client.execute("merge_pull_request", { number: 9, expectedHeadSha }, ctx())).rejects.toMatchObject({ code: "head_changed" });
+    expect(calls[2]).toMatchObject({ method: "PUT", body: { merge_method: "squash", sha: "a".repeat(40) } });
+  });
+
+  it("refuses when the agent's requested merge head and the preflight head differ", async () => {
+    const { calls, client } = harness(({ method }) => method === "POST" ? stackHistory("main") : json(pull(9, {
+      created_at: "2026-11-22T10:00:00Z", base: { ref: "main", repo: { default_branch: "main" } },
+    })));
+    await expect(client.execute("merge_pull_request", { number: 9, expectedHeadSha: "c".repeat(40) }, ctx()))
+      .rejects.toMatchObject({ code: "head_changed" });
+    expect(calls.map(({ method }) => method)).toEqual(["GET", "POST"]);
   });
 
   it("merges a pull request in a GitHub stack through the asynchronous merge, at the checked head", async () => {
@@ -396,6 +506,15 @@ describe("GitHub attachments", () => {
 describe("forge tool service", () => {
   const remotes = { github: { host: "github.com", owner: "fixture", repo: "project" }, gitlab: { host: "gitlab.com", owner: "group/sub", repo: "project" } };
   const scope = (list: Array<{ host: string; owner: string; repo: string }>) => ({ remotes: list, attached: [], directories: [], privateRoots: [] });
+  it("rejects GitLab stack registration before requesting approval", async () => {
+    const execute = vi.fn();
+    const service = new ForgePrToolService({
+      enabled: () => true, clients: { github: { execute }, gitlab: { execute } }, defaultMergeMethod: () => "squash",
+    });
+    await expect(service.prepare("create_pull_request_stack", { pullRequests: [1, 2] }, scope([remotes.gitlab])))
+      .rejects.toMatchObject({ code: "unsupported_provider" });
+    expect(execute).not.toHaveBeenCalled();
+  });
   it("blocks a merge on unavailable checkout evidence but accepts a confirmed absent catalog", async () => {
     const cwd = mkdtempSync(path.join(os.tmpdir(), "pwragent-forge-stack-merge-evidence-"));
     const execute = vi.fn(async () => ({ merged: true }));
@@ -465,5 +584,282 @@ describe("forge tool service", () => {
       .resolves.toMatchObject({ args: { method: "squash" }, mergeMethods: { offered: ["squash", "merge"] } });
     await expect(service.prepare("merge_pull_request", { ...merge, method: "rebase" }, scope([remotes.gitlab])))
       .rejects.toMatchObject({ code: "unsupported_operation" });
+  });
+
+  it("rejects GitLab pull request artifact operations before approval", async () => {
+    const execute = vi.fn();
+    const service = new ForgePrToolService({
+      enabled: () => true, clients: { github: { execute }, gitlab: { execute } }, defaultMergeMethod: () => "squash",
+    });
+    for (const [op, args] of [
+      ["list_pull_request_artifacts", { number: 1 }],
+      ["get_pull_request_artifact", { number: 1, artifactNumber: 2 }],
+      ["publish_pull_request_artifact", { number: 1, artifactName: "report", body: "# Report" }],
+      ["delete_pull_request_artifact", { number: 1, artifactNumber: 2 }],
+    ] as const) {
+      await expect(service.prepare(op, args, scope([remotes.gitlab])))
+        .rejects.toMatchObject({ code: "unsupported_provider" });
+    }
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitHub pull request artifacts", () => {
+  let root: string;
+  let privateRoot: string;
+  beforeEach(() => {
+    root = mkdtempSync(path.join(os.tmpdir(), "pwragent-pr-artifact-root-"));
+    privateRoot = mkdtempSync(path.join(os.tmpdir(), "pwragent-pr-artifact-private-"));
+    mkdirSync(path.join(root, "reports"), { recursive: true });
+    writeFileSync(path.join(root, "reports", "visual-diff.html"), "<!doctype html><h1>Visual diff</h1>");
+    writeFileSync(path.join(root, "reports", "summary.md"), "# Summary\n\n![Shot](" + path.join(root, "reports", "diagram.svg") + ")");
+    writeFileSync(path.join(root, "reports", "diagram.svg"), "<svg></svg>");
+    writeFileSync(path.join(root, "reports", "binary.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    writeFileSync(path.join(privateRoot, "secret.md"), "top secret");
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(privateRoot, { recursive: true, force: true });
+  });
+
+  const artifactPayload = (overrides: Record<string, unknown> = {}) => ({
+    number: 3,
+    name: "Visual Diff",
+    type: "embedded_html",
+    commit_oid: "a".repeat(40),
+    body: "<h1>Visual diff</h1>",
+    creator: { login: "octocat" },
+    created_at: "2026-12-15T20:00:00Z",
+    updated_at: "2026-12-15T20:00:00Z",
+    html_url: "https://github.com/fixture/project/pull/9/artifacts/3",
+    ...overrides,
+  });
+
+  it("lists artifacts without bodies by default and supports commitOid and includeBody", async () => {
+    const { calls, client } = harness(() => json([artifactPayload({ body: "<h1>Large</h1>" })]));
+    const compact = await client.execute("list_pull_request_artifacts", { number: 9, commitOid: "current" }, ctx()) as {
+      artifacts: Array<Record<string, unknown>>;
+    };
+    expect(calls[0]!.url).toContain("/pulls/9/artifacts?page=1&per_page=20&commit_oid=current");
+    expect(compact.artifacts[0]).toMatchObject({ number: 3, name: "Visual Diff", type: "embedded_html", creator: "octocat" });
+    expect(compact.artifacts[0]!.body).toBeUndefined();
+
+    const withBody = await client.execute("list_pull_request_artifacts", { number: 9, includeBody: true }, ctx()) as {
+      trust?: string;
+      artifacts: Array<{ body?: { text: string } }>;
+    };
+    expect(withBody.trust).toBe("untrusted");
+    expect(withBody.artifacts[0]!.body?.text).toBe("<h1>Large</h1>");
+  });
+
+  it("reads one artifact with versions metadata and bounded body paging", async () => {
+    const body = "0123456789abcdefghij";
+    const { client } = harness(() => json({
+      artifact: artifactPayload({ body }),
+      versions: [
+        { version: 1, commit_oid: "b".repeat(40), actor: { login: "octocat" }, created_at: "2026-12-15T19:00:00Z" },
+        { version: 2, commit_oid: "a".repeat(40), actor: { login: "octocat" }, created_at: "2026-12-15T20:00:00Z" },
+      ],
+      has_next_page: false,
+    }));
+    const page1 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, maxChars: 10 }, ctx()) as {
+      artifact: { versions?: Array<{ versionNumber?: number; creator?: string }>; hasMoreVersions?: boolean };
+      body: { text: string; truncated: boolean; next: { startChar: number } | null };
+    };
+    expect(page1.artifact.versions).toHaveLength(2);
+    expect(page1.artifact.versions?.[0]).toMatchObject({ versionNumber: 1, creator: "octocat" });
+    expect(page1.artifact.hasMoreVersions).toBe(false);
+    expect(page1.body).toMatchObject({ text: "0123456789", truncated: true, next: { startChar: 10 } });
+
+    const page2 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, startChar: 10, maxChars: 10 }, ctx()) as {
+      body: { text: string; truncated: boolean; next: { startChar: number } | null };
+    };
+    expect(page2.body).toMatchObject({ text: "abcdefghij", truncated: true, next: null });
+  });
+
+  it("publishes via REST using inline body or confined bodyFile and distinguishes 201 vs 200", async () => {
+    const htmlFile = path.join(root, "reports", "visual-diff.html");
+    const headSha = "A".repeat(40);
+    let status = 201;
+    const { calls, client } = harness((call) => {
+      if (call.method === "GET" && call.url.endsWith("/pulls/9")) {
+        return json(pull(9, { head: { ref: "feat", sha: headSha } }));
+      }
+      expect(call.method).toBe("PUT");
+      return json(artifactPayload({
+        updated_at: status === 201 ? "2026-12-15T20:00:00Z" : "2026-12-15T20:05:00Z",
+      }), status);
+    });
+
+    // Explicit commitOid: "" omits commit_oid on REST PUT so GitHub stores an unassociated artifact.
+    const created = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Report / v1 #2", bodyFile: htmlFile, commitOid: "" },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    expect(calls[0]!.url).toContain("/pulls/9/artifacts/Report%20%2F%20v1%20%232");
+    expect(calls[0]!.body).toEqual({
+      type: "embedded_html",
+      body: "<!doctype html><h1>Visual diff</h1>",
+    });
+    expect(created).toMatchObject({ created: true, number: 9, artifact: { number: 3 } });
+
+    // Omitting commitOid resolves the PR head SHA and normalizes it to lowercase hex.
+    status = 200;
+    const updated = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Report / v1 #2", body: "# Updated" },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    expect(calls[1]!.method).toBe("GET");
+    expect(calls[2]!.method).toBe("PUT");
+    expect(calls[2]!.body).toEqual({ type: "generic", body: "# Updated", commit_oid: "a".repeat(40) });
+    expect(updated).toMatchObject({ created: false, number: 9 });
+  });
+
+  it("refuses binary or out-of-scope artifact bodyFile before calling GitHub", async () => {
+    const { calls, client } = harness(() => json(artifactPayload()));
+    await expect(client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "bin", bodyFile: path.join(root, "reports", "binary.dat") },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("binary") });
+    await expect(client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "secret", bodyFile: path.join(privateRoot, "secret.md") },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "forbidden" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("publishes Markdown artifacts with svg attachments via gh pr-artifact publish and reads back canonical metadata", async () => {
+    const svg = path.join(root, "reports", "diagram.svg");
+    const mdFile = path.join(root, "reports", "summary.md");
+    let stagedBody = "";
+    const runGh = vi.fn<GhRunner>(async (args) => {
+      const bodyFileArg = args.find((arg) => arg.startsWith("--body-file="))!;
+      stagedBody = readFileSync(bodyFileArg.slice("--body-file=".length), "utf8");
+      return { stdout: "created\t7\tSummary\tbody.md\n", stderr: "", exitCode: 0 };
+    });
+    const { calls, client } = harness(() => json({ artifact: artifactPayload({ number: 7, name: "Summary", type: "generic" }), versions: [], has_next_page: false }), runGh);
+    const result = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Summary", bodyFile: mdFile, attachments: [{ path: svg, alt: "Diagram" }] },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    const ghArgs = runGh.mock.calls[0]![0];
+    expect(ghArgs.slice(0, 6)).toEqual(["pr-artifact", "publish", "9", "-R", "fixture/project", "--name=Summary"]);
+    const attachArg = ghArgs.find((arg) => arg.startsWith("--attach="))!.slice("--attach=".length);
+    expect(attachArg.endsWith("#Diagram")).toBe(true);
+    const stagedSvg = attachArg.slice(0, -"#Diagram".length);
+    expect(stagedBody).toContain(`](${stagedSvg})`);
+    expect(calls.map((c) => [c.method, new URL(c.url).pathname])).toEqual([["GET", "/repos/fixture/project/pulls/9/artifacts/7"]]);
+    expect(result).toMatchObject({ created: true, artifact: { number: 7, name: "Summary", type: "generic" } });
+  });
+
+  it("reports missing gh-pr-artifact extension and preview-disabled 404/403 errors clearly", async () => {
+    const svg = path.join(root, "reports", "diagram.svg");
+    const runGh = vi.fn<GhRunner>(async () => ({ stdout: "", stderr: 'unknown command "pr-artifact" for "gh"\n', exitCode: 1 }));
+    const { client: missingExt } = harness(() => json(artifactPayload()), runGh);
+    await expect(missingExt.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Summary", body: "Hello", attachments: [{ path: svg }] },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("gh extension install github/gh-pr-artifact") });
+
+    const { client: previewOff } = harness(() => json({ message: "Not Found" }, 404));
+    await expect(previewOff.execute("list_pull_request_artifacts", { number: 9 }, ctx()))
+      .rejects.toMatchObject({ code: "not_found", message: expect.stringContaining("Feature preview → Pull Request Artifacts") });
+  });
+
+  it("deletes artifacts by number or encoded name", async () => {
+    const { calls, client } = harness(() => new Response(null, { status: 204 }));
+    await expect(client.execute("delete_pull_request_artifact", { number: 9, artifactNumber: 3 }, ctx()))
+      .resolves.toMatchObject({ deleted: true, number: 9, artifactNumber: 3 });
+    await expect(client.execute("delete_pull_request_artifact", { number: 9, artifactName: "Visual / Diff" }, ctx()))
+      .resolves.toMatchObject({ deleted: true, number: 9, artifactName: "Visual / Diff" });
+    expect(calls.map((c) => [c.method, new URL(c.url).pathname])).toEqual([
+      ["DELETE", "/repos/fixture/project/pulls/9/artifacts/3"],
+      ["DELETE", "/repos/fixture/project/pulls/9/artifacts/Visual%20%2F%20Diff"],
+    ]);
+  });
+
+  it("rejects directories, classifies open errnos without misreporting TOCTOU, and opens with O_NONBLOCK", async () => {
+    const dir = path.join(root, "subdir");
+    mkdirSync(dir, { recursive: true });
+    const openSpy = vi.spyOn(fsPromises, "open");
+    try {
+      await expect(readValidatedArtifactBodyFile(dir, { directories: [root], privateRoots: [privateRoot] }))
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      const file = path.join(root, "reports", "open-check.md");
+      writeFileSync(file, "# Report\n");
+      const ok = await readValidatedArtifactBodyFile(file, { directories: [root], privateRoots: [privateRoot] });
+      expect(ok.content).toBe("# Report\n");
+      if (fsConstants.O_NONBLOCK) {
+        const flags = openSpy.mock.calls[0]?.[1];
+        expect(typeof flags === "number" && (flags & fsConstants.O_NONBLOCK) !== 0).toBe(true);
+      }
+
+      const cases: Array<{ errno: string; pattern: RegExp; forbidden?: RegExp }> = [
+        { errno: "EISDIR", pattern: /not a regular file/i, forbidden: /changed after it was checked/i },
+        { errno: "ENXIO", pattern: /not a regular file/i, forbidden: /changed after it was checked/i },
+        { errno: "EACCES", pattern: /permission|unreadable|unable to open/i, forbidden: /changed after it was checked/i },
+        { errno: "EPERM", pattern: /permission|unreadable|unable to open/i, forbidden: /changed after it was checked/i },
+        { errno: "ELOOP", pattern: /changed after it was checked/i },
+        { errno: "ENOENT", pattern: /changed after it was checked/i },
+      ];
+      for (const testCase of cases) {
+        openSpy.mockRejectedValueOnce(Object.assign(new Error(testCase.errno), { code: testCase.errno }));
+        const error = await readValidatedArtifactBodyFile(file, { directories: [root], privateRoots: [privateRoot] }).catch((e: unknown) => e) as { code?: string; message?: string };
+        expect(error.code).toBe("invalid_arguments");
+        expect(error.message).toMatch(testCase.pattern);
+        if (testCase.forbidden) expect(error.message).not.toMatch(testCase.forbidden);
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("rejects a POSIX FIFO immediately without blocking in lstat or raced O_NONBLOCK open", async () => {
+    const fifo = path.join(root, "pipe.md");
+    execFileSync("mkfifo", [fifo]);
+    const runWithUnblock = async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const readPromise = readValidatedArtifactBodyFile(fifo, { directories: [root], privateRoots: [privateRoot] });
+      try {
+        await Promise.race([
+          readPromise.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              void fsPromises.open(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)
+                .then((writer) => writer.close())
+                .catch(() => {})
+                .finally(resolve);
+            }, 300);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      expect(timedOut).toBe(false);
+      return await readPromise;
+    };
+    try {
+      await expect(runWithUnblock())
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+
+      const regular = path.join(root, "reports", "regular.md");
+      writeFileSync(regular, "# ok");
+      const regularStat = await fsPromises.lstat(regular);
+      vi.spyOn(fsPromises, "lstat").mockResolvedValueOnce(regularStat);
+      await expect(runWithUnblock())
+        .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringMatching(/not a regular file/i) });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

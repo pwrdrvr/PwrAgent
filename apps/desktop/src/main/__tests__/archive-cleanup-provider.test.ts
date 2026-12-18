@@ -51,7 +51,12 @@ describe("archive cleanup provider slices", () => {
       const directoryFilter = vi.fn(async () => false);
       await client.listArchiveCleanupThreadsPage({ archived: false, limit: 100, checkpoint, directoryFilter });
       await client.listArchiveCleanupThreadsPage({ archived: false, limit: 100, checkpoint, directoryFilter });
-      expect(ArchiveCleanupTransport.latest.listings).toHaveLength(2);
+      const cwd = "/fixture/project";
+      const scopedRequest = vi.fn(() => undefined);
+      ArchiveCleanupTransport.latest.listReply = scopedRequest;
+      await client.listArchiveCleanupThreadsPage({ archived: true, cwd, limit: 100, checkpoint, directoryFilter });
+      expect(ArchiveCleanupTransport.latest.listings).toHaveLength(3);
+      expect(scopedRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ archived: true, cwd, useStateDbOnly: true }));
       expect(enrich).not.toHaveBeenCalled();
       expect(checkpoint).not.toHaveBeenCalled();
       expect(directoryFilter).toHaveBeenCalled();

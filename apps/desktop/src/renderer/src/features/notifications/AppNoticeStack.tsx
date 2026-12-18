@@ -35,6 +35,7 @@ export function AppNoticeStack(props: {
     durableNotices.findIndex((notice) => notice.id === activeId),
   );
   const activeNotice = durableNotices[activeIndex];
+  const activeNoticeDismiss = activeNotice?.onDismiss;
   const activeDismissGroup = activeNotice?.dismissGroup;
   const groupedNotices = activeDismissGroup
     ? durableNotices.filter(
@@ -110,6 +111,13 @@ export function AppNoticeStack(props: {
     setActiveId(next.id);
   };
 
+  const dismissActiveNotice = (dismiss?: () => void): void => {
+    if (!activeNotice) return;
+    lastActiveIndexRef.current = activeIndex;
+    if (dismiss) dismiss();
+    else props.onDismissDurable(activeNotice.id);
+  };
+
   return (
     <div
       ref={stackRef}
@@ -120,7 +128,9 @@ export function AppNoticeStack(props: {
       {props.transientNotices?.map(({ notice, onDismiss }) =>
         notice ? (
           <AppNoticeToast
-            key={notice.id}
+            // A slot's card keeps its DOM, and so its focus, as the slot
+            // moves from one notice to the next.
+            key={notice.transientSlot ?? notice.id}
             desktopApi={props.desktopApi}
             historyQueued
             notice={notice}
@@ -134,7 +144,9 @@ export function AppNoticeStack(props: {
       <AppNoticeToast
         desktopApi={props.desktopApi}
         historyQueued
-        notice={activeNotice}
+        notice={activeNotice && activeNoticeDismiss
+          ? { ...activeNotice, onDismiss: () => dismissActiveNotice(activeNoticeDismiss) }
+          : activeNotice}
         noticeRef={durableToastRef}
         onFocusLeave={revealPendingNotice}
         onOpenThread={props.onOpenThread}
@@ -154,7 +166,7 @@ export function AppNoticeStack(props: {
                           reportToastHistory(notice, "dismissed");
                         }
                         if (activeDismissGroup.onDismissAll) {
-                          activeDismissGroup.onDismissAll();
+                          activeDismissGroup.onDismissAll(groupedNotices);
                           return;
                         }
                         for (const notice of groupedNotices) {
@@ -176,11 +188,7 @@ export function AppNoticeStack(props: {
                 : undefined,
             }
           : undefined}
-        onDismiss={() => {
-          if (!activeNotice) return;
-          lastActiveIndexRef.current = activeIndex;
-          props.onDismissDurable(activeNotice.id);
-        }}
+        onDismiss={dismissActiveNotice}
       />
       {props.children}
     </div>

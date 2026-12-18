@@ -22,6 +22,7 @@ import {
 import { SearchIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useKeybindings, writeKeybindings } from "../../lib/keybindings-store";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import {
@@ -75,6 +76,14 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [resetting, setResetting] = useState(false);
   const resetAllRef = useRef<HTMLButtonElement>(null);
+  // Escape in the filter clears it. A layer, so the Settings sheet does not
+  // take the key and close around the field.
+  const filterRef = useRef<HTMLInputElement>(null);
+  useDismissableLayer({
+    open: filter !== "",
+    surfaceRef: filterRef,
+    onDismiss: () => setFilter(""),
+  });
   const overrides = snapshot?.overrides ?? {};
   const label = (chord: string) => formatChordLabel(chord, platform);
 
@@ -184,10 +193,6 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
     event.preventDefault();
     event.stopPropagation();
     if (target.saving || event.repeat) return;
-    if (event.key === "Escape") {
-      setRecording(undefined);
-      return;
-    }
     if (event.nativeEvent.isComposing || event.key === "Process") {
       setRecording({
         ...fresh(target),
@@ -303,13 +308,8 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
             spellCheck={false}
             type="search"
             value={filter}
+            ref={filterRef}
             onChange={(event) => setFilter(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && filter !== "") {
-                event.preventDefault();
-                setFilter("");
-              }
-            }}
           />
         </div>
         <SegmentedControl
@@ -320,7 +320,7 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
         />
         <button
           ref={resetAllRef}
-          className="button button--secondary"
+          className="button button--secondary settings-section-controls__button"
           disabled={changedCount === 0}
           type="button"
           onClick={() => {
@@ -503,6 +503,16 @@ function KeybindingRow(props: {
   useLayoutEffect(() => {
     if (recordingActive) recorderRef.current?.focus();
   }, [recordingActive]);
+  // Escape while recording cancels the recording, not the Settings sheet
+  // around it. Held while a save is in flight, so the key is still claimed.
+  const recordingSaving = recording?.saving === true;
+  useDismissableLayer({
+    open: recordingActive,
+    surfaceRef: rowRef,
+    onDismiss: () => {
+      if (!recordingSaving) props.onCancel();
+    },
+  });
 
   return (
     <li ref={rowRef} className={`settings-keyboard__row${recordingActive ? " is-recording" : ""}`}>

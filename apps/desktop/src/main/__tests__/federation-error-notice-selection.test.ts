@@ -3,12 +3,45 @@ import { describe, expect, it } from "vitest";
 import { FederationAccountingStream } from "../federation/federation-event-stream";
 import {
   eventMatchesThreadSelection,
+  federationEventClassForMethod,
   navigationInvalidationForLocalEvent,
   projectLocalEventForFederation,
   unsequencedFederationEventPayload,
 } from "../federation/federation-runtime";
 
 describe("federation error notice selection", () => {
+  it("projects a Grok catalog update as a thread-scoped invalidation for remote viewers", () => {
+    const event: AgentEvent = { backend: "acp:grok", notification: { method: "thread/availableCommands/updated",
+      params: { threadId: "thread", commands: [{ name: "release" }], skills: [{ name: "release", path: "/repo/skill" }] },
+    } };
+    expect(projectLocalEventForFederation(event, "owner").notification).toEqual({
+      method: "skills/changed", params: { threadId: "thread" },
+    });
+  });
+  it("delivers sidebar enrichment as a navigation invalidation to a sparse subscriber", () => {
+    const event = navigationInvalidationForLocalEvent({ backend: "codex", notification: { method: "navigation/sidebarEnrichment/updated", params: {} } });
+    expect(event?.notification).toMatchObject({ method: "navigation/invalidated", params: { sourceMethod: "navigation/sidebarEnrichment/updated" } });
+    expect(federationEventClassForMethod(event!.notification.method)).toBe("navigation");
+    expect(eventMatchesThreadSelection(event!, "navigation", { kind: "threads", threads: [] })).toBe(true);
+  });
+
+  it("preserves bounded sidebar enrichment identities through both transports", () => {
+    const sidebarEnrichmentRows = [{ backend: "claude", threadId: "changed" }] as const;
+    const event = navigationInvalidationForLocalEvent({
+      backend: "codex", notification: { method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows } },
+    })!;
+    const stream = new FederationAccountingStream();
+    const encoded = stream.encode(event, { epoch: "scope", sequence: 1 });
+    for (const payload of [stream.decode(JSON.parse(JSON.stringify(encoded))), unsequencedFederationEventPayload(event)]) {
+      expect(payload?.notification.params).toMatchObject({ sidebarEnrichmentRows });
+    }
+    const oversized = navigationInvalidationForLocalEvent({ backend: "codex", notification: {
+      method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: Array(33).fill(sidebarEnrichmentRows[0]) },
+    } });
+    expect(oversized?.notification.params).toMatchObject({ sourceMethod: "navigation/sidebarEnrichment/updated",
+      sidebarEnrichmentRows: undefined });
+  });
+
   it("preserves owner-local directory scope through tiny invalidations and both event transports", () => {
     const event = { backend: "codex", navigationDirectoryScope: { version: 1, directoryKeys: ["directory:/off-page"] },
       notification: { method: "thread/backgroundTasks/updated", params: { threadId: "hidden-descendant", tasks: [] } },

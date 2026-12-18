@@ -81,7 +81,7 @@ export async function verifySigningInputArchive(
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [platform, archivePath] = process.argv.slice(2);
   if (!platform || !archivePath) {
-    console.error("Usage: verify-signing-input-archive.mjs <macos|windows> <archive>");
+    console.error("Usage: verify-signing-input-archive.mjs <macos-x64|macos-arm64|windows> <archive>");
     process.exitCode = 1;
   } else {
     try {

@@ -249,6 +249,9 @@ describe("Token Miser parent model resolution", () => {
     db = StateDb.open(temp.dbPath);
     store = new SqliteOverlayStore(db);
     registry = createRegistry(store);
+    // Let the registry's fire-and-forget startup repair finish before opening
+    // an uncommitted second writer connection on the same SQLite file.
+    await (registry as unknown as { usageTurnStartupRepair?: Promise<void> }).usageTurnStartupRepair;
     const writer = StateDb.open(temp.dbPath);
     try {
       seed(writer, [{ id: "old", model: "old" }]);

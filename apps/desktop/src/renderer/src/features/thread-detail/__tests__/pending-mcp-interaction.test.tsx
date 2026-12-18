@@ -108,11 +108,11 @@ describe("PendingMcpInteraction", () => {
   });
 
   it("renders native tool argument objects and long display names without hiding credentials", () => {
-    const name = "pwragent-hosted-sandboxer-smoke-fixture";
+    const name = "pwragent-boat-smoke-fixture";
     const state = createMcpElicitationState({
       method: "mcpServer/elicitation/request",
       params: {
-        threadId: "thread-1", turnId: "turn-1", requestId: "native-1", serverName: "Sandboxer",
+        threadId: "thread-1", turnId: "turn-1", requestId: "native-1", serverName: "Boat",
         mode: "form", message: "Create a sandbox?", requestedSchema: { type: "object", properties: {} },
         _meta: {
           codex_approval_kind: "mcp_tool_call",
@@ -156,7 +156,7 @@ describe("PendingMcpInteraction", () => {
       method: "mcpServer/elicitation/request",
       params: {
         threadId: "thread-1", turnId: "turn-1", requestId: "mcp-gateway:server",
-        serverName: "Sandboxer", mode: "form", message: "Allow the agent to call exec on Sandboxer?",
+        serverName: "Boat", mode: "form", message: "Allow the agent to call exec on Boat?",
         requestedSchema: { type: "object", properties: {} },
         _meta: { pwragent_approval_kind: "mcp_tool_call", persist: ["session", "server-session"] },
       },
@@ -166,10 +166,10 @@ describe("PendingMcpInteraction", () => {
     expect(onSubmit).toHaveBeenLastCalledWith(state, "accept");
     fireEvent.click(screen.getByRole("button", { name: "Allow this tool for this conversation" }));
     expect(onSubmit).toHaveBeenLastCalledWith(state, "accept", "session");
-    fireEvent.click(screen.getByRole("button", { name: "Allow Sandboxer for this conversation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow Boat for this conversation" }));
     expect(onSubmit).toHaveBeenLastCalledWith(state, "accept", "server-session");
     rerender(<PendingMcpInteraction busy state={state} onChange={vi.fn()} onSubmit={onSubmit} />);
-    expect(screen.getByRole("button", { name: "Allow Sandboxer for this conversation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Allow Boat for this conversation" })).toBeDisabled();
   });
 
   it.each([
@@ -489,7 +489,7 @@ describe("PendingMcpInteraction forge remember menu", () => {
     const onSubmit = vi.fn();
     const offer = {
       label: "Allow all Linear tools in PwrApps",
-      description: "Every thread in PwrApps can call any Linear tool without asking. Change it in Settings → Plugins.",
+      description: "Every thread in PwrApps can call any Linear tool without asking. Change it in Settings → Plugins & MCPs.",
     };
     const state = createMcpElicitationState({
       method: "mcpServer/elicitation/request",
@@ -647,7 +647,7 @@ describe("PendingMcpInteraction forge remember menu", () => {
       method: "mcpServer/elicitation/request",
       params: {
         threadId: "thread-1", turnId: "turn-1", requestId: "native-remember",
-        serverName: "Sandboxer", mode: "form", message: "Create a sandbox?",
+        serverName: "Boat", mode: "form", message: "Create a sandbox?",
         requestedSchema: { type: "object", properties: {} },
         _meta: {
           codex_approval_kind: "mcp_tool_call",

@@ -28,6 +28,10 @@ import {
   type ThreadSearchResult,
 } from "@pwragent/shared/contracts/thread-search";
 import type { DesktopApi } from "../../lib/desktop-api";
+import {
+  describeRemotePeerOffline,
+  type RemotePeerOfflineState,
+} from "../../lib/federation-peer-offline";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { ThreadPlaceholderHeader } from "../thread-detail/ThreadPlaceholderHeader";
@@ -162,6 +166,8 @@ type ThreadSearchPanelProps = {
   masthead?: MastheadActionsProps;
   /** Back/Forward pair for the title bar, forwarded to the header. */
   history?: HistoryNavControls;
+  /** Set when the active remote viewer window cannot reach its owning instance. */
+  remotePeerOffline?: RemotePeerOfflineState;
   /**
    * The full navigation thread list, used to resolve bare PR-number queries
    * ("#779" / "779") and Agent metadata. Those aren't in the FTS index, so
@@ -765,6 +771,17 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
       />
 
       <div className="thread-search__body" ref={bodyRef}>
+        {props.remotePeerOffline ? (
+          <div className="thread-peer-offline-notice" role="status">
+            <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
+            <span>
+              {describeRemotePeerOffline({
+                ...props.remotePeerOffline,
+                surface: "window",
+              }).message}
+            </span>
+          </div>
+        ) : null}
         <ThreadSearchForm
           state={store}
           desktopApi={props.desktopApi}

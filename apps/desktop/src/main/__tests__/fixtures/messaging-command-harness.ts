@@ -15,7 +15,10 @@ export function commandEvent(command: string, args: string[] = []): MessagingInb
   };
 }
 
-export function commandHarness(overrides: Partial<MessagingCommandHost> = {}) {
+export function commandHarness(
+  overrides: Partial<MessagingCommandHost> = {},
+  backend: MessagingCommandContext["backend"] = {},
+) {
   const trace: string[] = [];
   const delivered: MessagingSurfaceIntent[] = [];
   const unexpected = (): never => { throw new Error("Unexpected workflow port"); };
@@ -24,6 +27,7 @@ export function commandHarness(overrides: Partial<MessagingCommandHost> = {}) {
     requireRemoteScopeForBinding: async () => { trace.push("scope"); return true; },
     handleStatusCallback: async () => { trace.push("handoff"); },
     presentStatus: async () => { trace.push("status"); },
+    presentTodos: async () => { trace.push("todos"); },
     detachBinding: async () => { trace.push("detach"); },
     presentResumeBrowser: async event => { trace.push(event.args[0] === "--new" ? "new" : "resume"); },
     presentAgentBrowser: async () => { trace.push("agent"); },
@@ -51,11 +55,12 @@ export function commandHarness(overrides: Partial<MessagingCommandHost> = {}) {
     renderTopicCleanupProposal: async () => unexpected(),
     runTopicMonitorFanout: async () => unexpected(),
     renderTopicControlStatus: async () => unexpected(),
+    readSavedPromptProject: async () => "/repo",
     ...overrides,
   };
   const context: MessagingCommandContext = {
     store: { findActiveBindingForChannel: async () => { trace.push("binding"); return commandBinding; } },
-    backend: {}, capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, now: () => 1_000, host: () => host,
+    backend, capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, now: () => 1_000, host: () => host,
   };
   return { trace, delivered, host, context, owner: new MessagingCommandHandlers(context) };
 }

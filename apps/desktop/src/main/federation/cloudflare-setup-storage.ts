@@ -16,8 +16,129 @@ function stateFile(name: string) {
 const SETUP_FILE = "cloudflare-federation.enc";
 const SESSION_FILE = "cloudflare-access-session.enc";
 const DRAFT_FILE = "cloudflare-federation-draft.json";
+const CONNECT_FILE = "connect-personal-v3.enc";
 
-function requireSecureStorage() {
+export interface ConnectRegistration {
+  host: string;
+  hostname: string;
+  // Absent on early direct-tunnel registrations. Never reconnect those.
+  gateway?: { applicationId: string; audience: string; team: string };
+  devices: { key: string; send: boolean }[];
+  privateKeyPem: string;
+}
+
+export async function loadConnectRegistration(): Promise<ConnectRegistration | undefined> {
+  const data = await readOptional(CONNECT_FILE);
+  if (!data) return undefined;
+  requireSecureStorage();
+  return JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration;
+}
+
+export async function saveConnectRegistration(value?: ConnectRegistration) {
+  if (!value) return fs.rm(stateFile(CONNECT_FILE), { force: true });
+  requireSecureStorage();
+  await writeAtomic(CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(value)));
+}
+
+let cloudflareSetupStorageVersion = 0;
+
+export function getCloudflareSetupStorageVersion(): number {
+  return cloudflareSetupStorageVersion;
+}
+
+export type CloudflareAccessVerificationTarget = {
+  applicationAud: string;
+  teamDomain: string;
+};
+
+const VERIFICATION_TARGET_CACHE_TTL_MS = 30_000;
+
+/**
+ * Single-flight, version-checked, TTL-bounded in-memory cache of the gateway's
+ * Cloudflare Access JWT verification metadata (`applicationAud`, `teamDomain`).
+ * Prevents per-request disk reads and OS keychain decryptions when verifying
+ * Cloudflare-proxied pairing HTTP requests.
+ */
+export class CloudflareAccessVerificationTargetCache {
+  private cached?: {
+    version: number;
+    fetchedAt: number;
+    target: CloudflareAccessVerificationTarget | undefined;
+  };
+  private inFlight?: {
+    version: number;
+    promise: Promise<CloudflareAccessVerificationTarget | undefined>;
+  };
+  private readonly loadSetup: () => Promise<CloudflareSetupState | undefined>;
+  private readonly getVersion: () => number;
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+  private readonly warn?: (message: string) => void;
+
+  constructor(options?: {
+    loadSetup?: () => Promise<CloudflareSetupState | undefined>;
+    getVersion?: () => number;
+    now?: () => number;
+    ttlMs?: number;
+    warn?: (message: string) => void;
+  }) {
+    this.warn = options?.warn;
+    this.loadSetup = options?.loadSetup ?? loadCloudflareSetup;
+    this.getVersion = options?.getVersion ?? getCloudflareSetupStorageVersion;
+    this.now = options?.now ?? (() => Date.now());
+    this.ttlMs = options?.ttlMs ?? VERIFICATION_TARGET_CACHE_TTL_MS;
+  }
+
+  invalidate(): void {
+    this.cached = undefined;
+    this.inFlight = undefined;
+  }
+
+  isCurrent(target: CloudflareAccessVerificationTarget): boolean {
+    return this.cached?.target === target && this.cached.version === this.getVersion();
+  }
+
+  async resolve(): Promise<CloudflareAccessVerificationTarget | undefined> {
+    const version = this.getVersion();
+    const now = this.now();
+    if (
+      this.cached
+      && this.cached.version === version
+      && now >= this.cached.fetchedAt
+      && now - this.cached.fetchedAt < this.ttlMs
+    ) {
+      return this.cached.target;
+    }
+    if (this.inFlight?.version === version) return await this.inFlight.promise;
+    const pending = this.loadSetup().catch(() => undefined).then(setup => {
+      // A save or clear advances the version. Explicit invalidation can
+      // replace a pending read even when the version is unchanged.
+      if (this.inFlight?.promise !== pending || this.getVersion() !== version) return undefined;
+      const target: CloudflareAccessVerificationTarget | undefined =
+        setup?.dnsId && setup.applicationId && setup.applicationAud && setup.teamDomain
+          ? {
+              applicationAud: setup.applicationAud,
+              teamDomain: setup.teamDomain,
+            }
+          : undefined;
+      // The management API token only lives in the setup service's memory.
+      // Its authenticated audit can repair pre-Access-verification records.
+      if (!target && setup?.dnsId) {
+        this.warn?.("Cloudflare Access JWT verification is unavailable. Connect a Cloudflare API token and run Audit Cloudflare settings on this gateway.");
+      }
+      this.cached = { version, fetchedAt: this.now(), target };
+      return target;
+    }).finally(() => {
+      if (this.inFlight?.promise === pending) {
+        this.inFlight = undefined;
+      }
+    });
+    this.inFlight = { version, promise: pending };
+    return await pending;
+  }
+}
+
+export function requireSecureStorage() {
   if (!secretEncryption.isEncryptionAvailable()
     || (process.platform === "linux" && secretEncryption.getSelectedStorageBackend?.() === "basic_text")
     || isSecretStorageDisabledByEnv()) {
@@ -64,11 +185,13 @@ export async function loadCloudflareSetup(): Promise<CloudflareSetupState | unde
 export async function saveCloudflareSetup(state: CloudflareSetupState): Promise<void> {
   requireSecureStorage();
   await writeAtomic(SETUP_FILE, secretEncryption.encryptString(JSON.stringify(state)));
+  cloudflareSetupStorageVersion += 1;
 }
 
 /** Forget the gateway setup record. Callers delete what it names in Cloudflare first. */
 export async function clearCloudflareSetup(): Promise<void> {
   await fs.rm(stateFile(SETUP_FILE), { force: true });
+  cloudflareSetupStorageVersion += 1;
 }
 
 /**

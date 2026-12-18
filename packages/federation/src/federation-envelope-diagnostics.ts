@@ -50,8 +50,21 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
   const rows = Array.isArray(entries) ? entries as Record<string, unknown>[] : [];
   const display = result.display as { pricingPage?: { rows?: Array<{ gates?: unknown[]; gatesDeferred?: boolean }> } } | undefined;
   const pricingRows = display?.pricingPage?.rows;
+  const replayDelta = result.replayDelta as { preservedPrefixCount?: unknown } | undefined;
   return {
     replayEntryCount: Array.isArray(entries) ? entries.length : 0,
+    replayEntriesBytes: measure(entries),
+    ...(typeof replayDelta?.preservedPrefixCount === "number"
+      ? { replayDeltaPreservedPrefixCount: replayDelta.preservedPrefixCount }
+      : {}),
+    activityDetailsBytes: rows.reduce((sum, row) => sum + (row.type === "activity" ? size(row.details) : 0), 0),
+    deferredActivityCount: rows.filter((row) => row.type === "activity" && row.detailsRef).length,
+    messageTextBytes: rows.reduce((sum, row) => sum + (row.type === "message" ? size(row.text) : 0), 0),
+    reasoningBodyBytes: rows.reduce(
+      (sum, row) => sum + (row.type === "reasoning" ? size(row.summary) + size(row.content) : 0),
+      0,
+    ),
+    deferredReasoningCount: rows.filter((row) => row.type === "reasoning" && row.bodyDeferred === true).length,
     replayMessageCount: Array.isArray(messages) ? messages.length : 0,
     ...(display ? { displayBytes: size(display) } : {}),
     ...(Array.isArray(pricingRows) ? {
@@ -60,7 +73,6 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
       pricingNestedRowCount: pricingRows.reduce((sum, row) => sum + (row.gates?.length ?? 0), 0),
       deferredPricingGroupCount: pricingRows.filter((row) => row.gatesDeferred).length,
     } : {}),
-    replayEntriesBytes: measure(entries),
     replayMessagesBytes: measure(messages),
     replayMetadataBytes: measure(metadata),
     pricingBytes: measure(pricing),
@@ -68,9 +80,6 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
     otherResultBytes: measure(other),
     inlineImageUrlCount,
     inlineImageUrlBytes,
-    messageTextBytes: rows.reduce((sum, row) => sum + (row.type === "message" ? size(row.text) : 0), 0),
-    activityDetailsBytes: rows.reduce((sum, row) => sum + (row.type === "activity" ? size(row.details) : 0), 0),
-    deferredActivityCount: rows.filter((row) => row.type === "activity" && row.detailsRef).length,
   };
 }
 
@@ -86,6 +95,7 @@ export class FederationEnvelopeDiagnostics {
     readReason?: string;
     displayResource?: string;
     deferredActivityDetails?: string;
+    deferredReasoningBodies?: string;
     deferredPricingGates?: string;
     pricingGateFilter?: string;
     conditionalRead?: string;
@@ -144,6 +154,7 @@ export class FederationEnvelopeDiagnostics {
         : request && request.expiresAt > this.now()
           ? { threadId: request.threadId, readReason: request.readReason,
             displayResource: request.displayResource, deferredActivityDetails: request.deferredActivityDetails,
+            deferredReasoningBodies: request.deferredReasoningBodies,
             deferredPricingGates: request.deferredPricingGates, pricingGateFilter: request.pricingGateFilter,
             conditionalRead: request.conditionalRead }
           : {}),
@@ -175,6 +186,7 @@ function threadReadLogFields(envelope: FederationProtocolEnvelope): {
   readReason?: string;
   displayResource?: string;
   deferredActivityDetails?: string;
+  deferredReasoningBodies?: string;
   deferredPricingGates?: string;
   pricingGateFilter?: string;
   conditionalRead?: string;
@@ -190,9 +202,10 @@ function threadReadLogFields(envelope: FederationProtocolEnvelope): {
     readReason: "readReason" in params && (params.readReason === "star-map-card" || params.readReason === "thread-view")
       ? params.readReason : undefined,
     displayResource: display && "resource" in display && typeof display.resource === "string"
-      && ["transcript", "activity", "accounting", "pricing", "tools", "incident", "subagents", "subagent"].includes(display.resource)
+      && ["transcript", "activity", "reasoning", "accounting", "pricing", "native-usage", "tools", "incident", "subagents", "subagent"].includes(display.resource)
       ? display.resource : undefined,
     deferredActivityDetails: display && "deferActivityDetails" in display && display.deferActivityDetails === true ? "true" : undefined,
+    deferredReasoningBodies: display && "deferReasoningBodies" in display && display.deferReasoningBodies === true ? "true" : undefined,
     deferredPricingGates: display && "deferPricingGates" in display && display.deferPricingGates === true ? "true" : undefined,
     pricingGateFilter: group && "filter" in group && (group.filter === "primary" || group.filter === "small") ? group.filter : undefined,
     conditionalRead: "knownRevision" in params && typeof params.knownRevision === "string"

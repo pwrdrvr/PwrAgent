@@ -1,25 +1,40 @@
-import { dialog, ipcMain, shell } from "electron";
+import { dialog, ipcMain } from "electron";
+import { connectComputerEndpoint } from "@pwragent/shared/federation-pairing";
+import { ConnectComputerJoin } from "../../federation/connect-computer";
+import { startConnectComputerPairing } from "./federation-pairing";
+import { isFederationWindowWebContents } from "../federation-window-registry";
+import { openExternal } from "../open-external";
 import fs from "node:fs/promises";
 import type {
   CloudflareSetupRequest,
   CloudflareSetupStatus,
+  ConnectRepairStep,
+  ConnectRepairStop,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { FEDERATION_CLOUDFLARE_SETUP_CHANNEL } from "../../../shared/ipc";
 import { CloudflareSetupService, cloudflareSetupGate, cloudflareSetupResources } from "../../federation/cloudflare-setup-service";
 import {
   clearCloudflareSetup,
+  loadCloudflareAccessSession,
+  saveCloudflareAccessSession,
+  requireSecureStorage,
   loadCloudflareSetup,
   loadCloudflareSetupDraft,
   saveCloudflareSetup,
   saveCloudflareSetupDraft,
 } from "../../federation/cloudflare-setup-storage";
 import { cloudflareConnector } from "../../federation/cloudflare-connector";
-import { CLOUDFLARE_LINKS, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
+import { getManagedConnect } from "../../federation/connect-service";
+import { repairConnect } from "../../federation/connect-repair";
+import { phoneVerificationMessage } from "../../federation/connect-readiness";
+import { CLOUDFLARE_LINKS, cloudflareAccountTokenUrl, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
 import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../../federation/cloudflared-release";
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
+import { authorizeCloudflareAccount, setupClientId } from "../../federation/cloudflare-account-oauth";
 import { CloudflareSignInCancelledError } from "../../federation/cloudflare-access-oauth";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
+import { getRuntimeLeaseManager } from "../../runtime-lease-manager";
 import { getMainLogger } from "../../log";
 import { bundleGate, decryptCloudflareBundle, encryptCloudflareBundle } from "../../federation/cloudflare-client-bundle";
 import { decodeFederationInvite, encodeFederationInvite } from "../../federation/federation-enrollment";
@@ -49,8 +64,55 @@ const setup = new CloudflareSetupService({
   revokeEnrollment: (enrollmentId) => getDesktopFederationRuntime().revokeEnrollment(enrollmentId),
 });
 
+const computerJoin = new ConnectComputerJoin({
+  access: getCloudflareAccessSignIn,
+  checkClient: async (endpoint) => {
+    requireSecureStorage();
+    const enrollment = getDesktopFederationRuntime().clientEnrollment();
+    const cfg = getDesktopSettingsService().readFederationConfig();
+    if (enrollment) throw new Error("This profile is already paired. Disconnect its gateway before pairing another.");
+    if (cfg.cloudflareAccessServiceAuthEnabled || cfg.cloudflareMtlsEnabled
+      || (cfg.cloudflareEndpoint && connectComputerEndpoint(cfg.cloudflareEndpoint) !== endpoint)) {
+      throw new Error("This profile has a different Access configuration. Check Federation settings before pairing.");
+    }
+  },
+  enroll: async (session, invite) => {
+    const { gatewayInstanceId } = decodeFederationInvite(invite);
+    // The IPC latch is local. Hold a separate claim through grant rollback
+    // even if restart releases the Federation runtime's own claim.
+    const manager = getRuntimeLeaseManager();
+    if (!manager.acquire("federation", "connect_enrollment").acquired) {
+      throw new Error("Another PwrAgent instance owns Federation for this profile. Pair there instead.");
+    }
+    try {
+      const runtime = getDesktopFederationRuntime();
+      if (runtime.clientEnrollment()) throw new Error("This profile is already paired.");
+      const previous = await loadCloudflareAccessSession();
+      await saveCloudflareAccessSession(session);
+      try {
+        await runtime.importInvite(invite, session.endpoint);
+      } catch (error) {
+        // A restart failure after the pins were saved must leave the new
+        // grant available to the runtime on its next connection.
+        const enrollment = runtime.clientEnrollment();
+        if (enrollment?.gatewayInstanceId !== gatewayInstanceId || enrollment.gatewayUrl !== session.endpoint) {
+          await saveCloudflareAccessSession(previous);
+        }
+        throw error;
+      }
+    } finally {
+      manager.release("federation", "connect_enrollment");
+    }
+  },
+});
+
 const log = getMainLogger("pwragent:federation-cloudflare");
 let busy = false;
+let authorization: AbortController | undefined;
+let gatewayProgress: string[] = [];
+let repairStep: ConnectRepairStep | undefined;
+/** Every step the running repair reached, so a step that ends between two polls still shows it ran. */
+let repairReached: ConnectRepairStep[] = [];
 
 /** The pane shows each failed check; the log keeps why, for a report after the fact. */
 function logFailedChecks(run: string, checks: CloudflareSetupStatus["checks"]): void {
@@ -104,7 +166,10 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
   const gatewayConnection = await getDesktopFederationRuntime().cloudflareGatewayStatus(options.refreshConnector);
   return {
     ...status, connectorVersion, connectorUpdate, connectorHealth, gatewayListening, gatewayEnabled, gatewayConnection,
-    draft, signIn, clientConnection, signInPending,
+    draft, signIn, clientConnection, signInPending, gatewayProgress,
+    computerPairing: getDesktopFederationRuntime().clientEnrollment() ? "enrolled"
+      : federation.cloudflareAccessServiceAuthEnabled || federation.cloudflareMtlsEnabled ? "private-credentials" : "available",
+    browserAuthorization: Boolean(setupClientId),
     ...(message ? { message } : {}),
   };
 }
@@ -128,11 +193,49 @@ function signInEndpoint(): string {
   return endpoint;
 }
 
+function emptyStatus(): CloudflareSetupStatus {
+  return { connected: false, connectorRunning: false, connectorInstalled: false, clients: [] };
+}
+
+// Status polling must never repeat the gateway's network checks.
+function connectStatus(): CloudflareSetupStatus {
+  return {
+    connect: getManagedConnect().status,
+    connected: false,
+    connectorRunning: false,
+    connectorInstalled: false,
+    clients: [],
+    ...repairStep ? { connectRepair: { step: repairStep, reached: [...repairReached] } } : {},
+  };
+}
+
 export function registerCloudflareSetupIpc(): void {
   ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
   ipcMain.handle(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, async (_event, request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (!request || typeof request !== "object") throw new Error("Invalid Cloudflare setup request.");
+    if (request.action === "start-computer" || request.action === "authorize-computer"
+      || request.action === "join-computer" || request.action === "cancel-computer") {
+      if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Pair from a local window.");
+      if (request.action === "cancel-computer") {
+        computerJoin.cancel(_event.sender.id, request.attempt);
+        return emptyStatus();
+      }
+    }
     if (request.action === "status") return describe(undefined, { refreshConnector: request.refresh === true });
+    if (request.action === "gateway-progress") {
+      return { ...emptyStatus(), gatewayProgress };
+    }
+    if (request.action === "cancel-authorization") {
+      authorization?.abort();
+      return describe();
+    }
+    if (request.action === "connect-status") return connectStatus();
+    // Cancel only the outstanding phone invite. ManagedConnect serializes
+    // this with pairing operations independently of the gateway checks.
+    if (request.action === "connect-dismiss") {
+      await getManagedConnect().run(request);
+      return connectStatus();
+    }
     // Outside the latch: it exists to release a sign-in that holds it.
     if (request.action === "cancel-sign-in") {
       getCloudflareAccessSignIn().cancel();
@@ -154,7 +257,7 @@ export function registerCloudflareSetupIpc(): void {
       const state = await loadCloudflareSetup().catch(() => undefined);
       const status = await setup.status().catch(() => undefined);
       const draft = await loadCloudflareSetupDraft().catch(() => undefined);
-      await shell.openExternal(resolveCloudflareLink(template, {
+      await openExternal(resolveCloudflareLink(template, {
         accountId: state?.accountId ?? status?.accountId ?? draft?.accountId,
         zoneId: state?.zoneId ?? status?.zoneId ?? draft?.zoneId,
         applicationId: state?.applicationId ?? status?.applicationId,
@@ -165,17 +268,86 @@ export function registerCloudflareSetupIpc(): void {
     busy = true;
     try {
       switch (request.action) {
+        case "connect-gateway":
+        case "connect-unlink":
+        case "connect-retry":
+        case "connect-pair":
+        case "connect-approve":
+        case "connect-revoke":
+          if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
+          await getManagedConnect().run(request);
+          return connectStatus();
+        // One click from a phone that cannot reach this Mac: sign in only when
+        // the Access values are missing and no account is held, read them,
+        // then check Connect. The renderer pairs once Connect is online.
+        case "connect-repair": {
+          authorization = new AbortController();
+          const signal = authorization.signal;
+          let stopped: ConnectRepairStop | undefined;
+          let reached: ConnectRepairStep[] = [];
+          try {
+            stopped = await repairConnect({
+              accountConnected: async () => (await setup.status()).connected,
+              browserAuthorization: Boolean(setupClientId),
+              authorize: async (abort) => {
+                const token = await authorizeCloudflareAccount(openExternal, abort);
+                await setup.connect(token, "", "", "oauth", abort);
+              },
+              verification: async () => (await setup.status()).accessVerification,
+              audit: async () => { logFailedChecks("audit", await setup.audit()); },
+              linked: () => getManagedConnect().status.linked,
+              connect: (action) => getManagedConnect().run({ action }),
+              step: (step) => {
+                repairStep = step;
+                repairReached.push(step);
+              },
+            }, { reauthorize: request.reauthorize === true, signal });
+          } catch (error) {
+            if (!signal.aborted) throw error;
+          } finally {
+            authorization = undefined;
+            repairStep = undefined;
+            reached = repairReached;
+            repairReached = [];
+          }
+          if (!stopped) return connectStatus();
+          const accessVerification = (await setup.status()).accessVerification;
+          return { ...connectStatus(), accessVerification, connectRepair: { stopped, reached } };
+        }
+        case "authorize-account": {
+          authorization = new AbortController();
+          try {
+            const token = await authorizeCloudflareAccount(openExternal, authorization.signal);
+            await setup.connect(token, "", "", "oauth", authorization.signal);
+          } finally {
+            authorization = undefined;
+          }
+          break;
+        }
+        case "account-token-link":
+          await openExternal(cloudflareAccountTokenUrl(request.gate === "mtls"));
+          break;
+        case "select-zone":
+          await setup.selectZone(request.key);
+          break;
+        case "check-gateway-review":
+          await setup.checkGatewayReview(request.hostname, request.emails, request.reviewKey);
+          return setup.status();
+        case "plan-gateway": {
+          const gatewayPlan = await setup.planGateway(request.hostname, request.emails);
+          return { ...await describe(), gatewayPlan };
+        }
         case "token-link": {
           const current = await loadCloudflareSetup().catch(() => undefined);
           const draft = await loadCloudflareSetupDraft().catch(() => undefined);
-          await shell.openExternal(cloudflareTokenTemplateUrl(
+          await openExternal(cloudflareTokenTemplateUrl(
             [current?.accountId, request.accountId, draft?.accountId],
             [current?.zoneId, request.zoneId, draft?.zoneId],
           ));
           break;
         }
         case "install-link":
-          await shell.openExternal("https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/");
+          await openExternal("https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/");
           break;
         case "save-draft":
           await saveCloudflareSetupDraft(request.draft);
@@ -183,10 +355,12 @@ export function registerCloudflareSetupIpc(): void {
         case "connect": await setup.connect(request.token, request.accountId, request.zoneId, request.gate); break;
         case "disconnect": setup.disconnect(); break;
         case "provision":
+          gatewayProgress = [];
           // The renderer has saved the listener config; wait for runtime ownership
           // instead of racing the asynchronous settings-change subscription.
           await getDesktopFederationRuntime().restart();
-          await setup.provision(request.hostname, request.listenPort, request.gate, request.emails);
+          await setup.provision(request.hostname, request.listenPort, request.gate, request.emails,
+            step => { gatewayProgress.push(step); }, request.reviewedTeamDomain, request.reviewKey);
           // The setup record now holds everything the draft did.
           await saveCloudflareSetupDraft({});
           break;
@@ -218,7 +392,13 @@ export function registerCloudflareSetupIpc(): void {
         case "set-emails":
           await setup.setEmails(request.emails);
           return describe("Sign-in allowlist updated. A removed person's PwrAgent disconnects at its next access refresh, within 15 minutes.");
-        case "audit": logFailedChecks("audit", await setup.audit()); break;
+        case "audit": {
+          const before = (await setup.status()).accessVerification?.missing ?? [];
+          logFailedChecks("audit", await setup.audit());
+          const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
+          if (message) return describe(message);
+          break;
+        }
         case "validate":
           await setup.validate();
           logFailedChecks("validation", (await setup.status()).checks);
@@ -257,6 +437,38 @@ export function registerCloudflareSetupIpc(): void {
           await getCloudflareAccessSignIn().signOut();
           await getDesktopFederationRuntime().restart();
           return describe("Signed out of Cloudflare Access on this instance.");
+        case "start-computer": {
+          const status = await setup.status();
+          const endpoint = connectComputerEndpoint(request.hostname);
+          if (!endpoint || status.hostname !== request.hostname || status.gate !== "oauth"
+            || status.dnsCheckAfter || status.dnsValidationDue || status.phase !== "Published") {
+            throw new Error("Wait for the sign-in gateway to finish setup before pairing.");
+          }
+          const state = await setup.assertShareable();
+          if (!state.teamDomain || !state.applicationAud || state.hostname !== request.hostname
+            || (await getDesktopFederationRuntime().cloudflareGatewayStatus()).state !== "connected") {
+            throw new Error("Check this gateway’s connection and Access settings before pairing.");
+          }
+          setup.requirePhonePairingAllowed();
+          await startConnectComputerPairing(endpoint);
+          break;
+        }
+        case "authorize-computer":
+          await computerJoin.authorize(_event.sender.id, request.attempt, request.address, cancel => {
+            const sender = _event.sender;
+            sender.once("destroyed", cancel);
+            sender.once("render-process-gone", cancel);
+            return () => {
+              sender.removeListener("destroyed", cancel);
+              sender.removeListener("render-process-gone", cancel);
+            };
+          });
+          return emptyStatus();
+        case "join-computer": {
+          const endpoint = await computerJoin.join(_event.sender.id, request.attempt, request.code);
+          await awaitCloudflareConnection(endpoint);
+          return describe();
+        }
         case "export-client": {
           if (typeof request.password !== "string" || request.password.length < 12 || request.password.length > 1024) throw new Error("Use a bundle password with at least 12 characters.");
           const hours = Number.isInteger(request.inviteTtlHours) ? Math.min(24, Math.max(1, request.inviteTtlHours as number)) : 1;
@@ -372,4 +584,9 @@ export function registerCloudflareSetupIpc(): void {
       return describe();
     } finally { busy = false; }
   });
+}
+
+export function disposeCloudflareSetupIpc(): void {
+  authorization?.abort();
+  ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
 }

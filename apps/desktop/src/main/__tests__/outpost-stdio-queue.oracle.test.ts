@@ -1,3 +1,6 @@
+import { draftTurnId, waitForDraftEvent } from "./helpers/outpost-draft";
+import { ThreadTodoViewHub } from "../thread-todos/thread-todo-views";
+import { FEDERATION_THREAD_TODO_METHODS } from "../federation/federation-thread-todos";
 import fs from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -11,7 +14,7 @@ import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/naviga
 import type { SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildOwnerFixture } from "./helpers/built-owner-fixture";
-import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon, type OutpostDaemon } from "./helpers/outpost-daemon";
+import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon, type OutpostDaemon } from "./helpers/vitest-outpost-daemon";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 
@@ -52,6 +55,79 @@ describe.skipIf(process.platform === "win32")("the E2E Outpost's real Codex prot
     preload = await buildOwnerFixture(directory, "headless", "", "stdio");
   });
   afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  it("shows contained drafts only to an authorized mounted viewer and starts once on operator dispatch", async ({ signal }) => {
+    const outpost = await startOutpostDaemon({ packageRoot: directory, fixturePreload: preload,
+      capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "event_subscriptions"],
+      env: { PWRAGENT_OUTPOST_FEDERATION_ROLE: "contained" }, signal });
+    const { client, rpc, workspace } = outpost;
+    const target = { scope: "remote" as const, instanceId: outpost.ownerInstanceId };
+    const methods = FEDERATION_THREAD_TODO_METHODS;
+    try {
+      const { threadId } = await client.startThread({ backend: "codex", cwd: workspace });
+      const ref = { backend: "codex" as const, threadId };
+      const calls = () => fs.readFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, "calls.jsonl"), "utf8")
+        .trim().split("\n").map((line) => JSON.parse(line));
+      const starts = () => calls().filter((call) => call.method === "thread/start" && !call.params.ephemeral);
+      outpost.subscribe(["transcript"]);
+      const responses = () => calls().filter((call) => String(call.id).startsWith("fixture-tool-"));
+      const submitDraft = (args: unknown) => client.startTurn({
+        ...ref, input: [{ type: "text", text: "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true }) }],
+      });
+      const finishDraft = async (receipt: Awaited<ReturnType<typeof submitDraft>>) => {
+        const turnId = await draftTurnId(outpost, receipt, signal);
+        expect((await client.resolveThreadAdmissionState(ref)).activeTurn?.turnId).toBe(turnId);
+        fs.writeFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, turnId + ".admitted"), "ready");
+        const terminal = await waitForDraftEvent(outpost, receipt, "terminal", signal);
+        expect(terminal).toMatchObject({ turnId, terminalStatus: "turn/completed" });
+        const result = responses().find(call => call.id === `fixture-tool-${turnId}`)?.result;
+        expect(result).toBeDefined();
+        expect(result.success, JSON.stringify(result.contentItems)).toBe(true);
+        return turnId;
+      };
+      const action = { type: "start_thread", prompt: "Review the documentation" };
+      const first = await submitDraft({ title: "Checklist", items: ["Read", "Verify"] });
+      expect(first.queueStatus).toBe("started");
+      // Submit while the first fixture tool call is still gated. A queued
+      // start returns a queue entry ID until the owner dispatches that entry.
+      const second = await submitDraft({ title: "Proposal", action });
+      expect(second.queueStatus).toBe("queued");
+      expect(second.turnId).toBe(second.queueEntryId);
+      await finishDraft(first);
+      expect(await finishDraft(second)).not.toBe(second.turnId);
+      const viewer = new ThreadTodoViewHub({
+        local: { snapshot: async () => ({ epoch: "viewer", revision: 0, todos: [] }) },
+        remote: {
+          supportsFeed: () => true, watchFeeds: () => {},
+          snapshot: () => rpc.request({ method: methods.snapshotFeed, params: {} }),
+          list: (_, params) => rpc.request({ method: methods.listTodos, params }),
+        },
+        mountedThreads: async () => [{ target, ...ref }], hasViewers: () => true, send: () => {},
+      });
+      const mounted = await viewer.snapshot(undefined);
+      expect(mounted.todos).toHaveLength(2);
+      expect(mounted.todos.find((todo) => todo.title === "Checklist")).toMatchObject({
+        ...ref, federationTarget: target, items: [{ text: "Read" }, { text: "Verify" }],
+      });
+      expect(mounted.todos.find((todo) => todo.title === "Proposal")).toMatchObject({ ...ref, federationTarget: target, action, dispatchDefaults: { startThroughViewer: true } });
+      const panel = await viewer.snapshot(target);
+      expect(panel.todos.map((todo) => todo.id)).toEqual(mounted.todos.map((todo) => todo.id));
+      const denied = await outpost.enrollViewer(["thread_navigation"]);
+      for (const method of [methods.snapshotFeed, methods.listTodos]) {
+        await expect(denied.rpc.request({ method, params: {} })).rejects.toThrow();
+      }
+      expect(starts()).toHaveLength(1);
+      const snapshot = await rpc.request<{ todos: { id: string; title: string }[] }>({ method: methods.snapshotFeed, params: {} });
+      const id = snapshot.todos.find((todo) => todo.title === "Proposal")!.id;
+      const modelSettings = { backend: "codex", model: "fixture-model" };
+      const result = await rpc.request({ method: methods.runAction, params: { id, seenPrompt: action.prompt, modelSettings } });
+      expect(result).toMatchObject({ todo: { ...ref, status: "done", startedThread: { backend: "codex" } } });
+      expect(starts()).toHaveLength(2);
+      expect(calls().filter((call) => call.method === "turn/start").at(-1).params.input[0].text).toBe(action.prompt);
+    } finally {
+      await outpost.close();
+    }
+  }, 20000);
 
   it("admits remote launches only through the configured provider when OpenAI is off", async ({ signal, onTestFinished }) => {
     const root = prepareProxyProfile(`

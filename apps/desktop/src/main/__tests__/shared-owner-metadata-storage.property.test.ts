@@ -178,9 +178,17 @@ it("retains live tails without streaming writes and flushes once for the next ho
       await writer.setThreadCodexEnvironmentRuntime({ ...target, codexEnvironmentRuntime: { executionTarget: "local", actionRuns: [
         { runId: "run", actionId: "fixture", actionName: "Fixture", command: "fixture", startedAt: 1, status: "started", output: "stored" },
       ] } });
+      const peerVersion = reader.readEnvironmentActionRunsVersion(target);
+      const unrelatedVersion = writer.readEnvironmentActionRunsVersion(identity(1));
+      expect(left.raw.transaction(() => writer.readEnvironmentActionRunsVersion(target))()).toBeUndefined();
       const streamed = await measureSqliteWrites(async () => {
         for (const output of outputs) {
+          const oldOutput = await read(writer);
+          const oldVersion = writer.readEnvironmentActionRunsVersion(target);
           writer.setThreadCodexEnvironmentActionLiveOutput({ ...target, runId: "run", output });
+          if (output !== oldOutput) expect(writer.readEnvironmentActionRunsVersion(target)).not.toBe(oldVersion);
+          expect(writer.readEnvironmentActionRunsVersion(identity(1))).toBe(unrelatedVersion);
+          expect(reader.readEnvironmentActionRunsVersion(target)).toBe(peerVersion);
           expect(await read(writer)).toBe(output);
           expect(await read(reader)).toBe("stored");
         }
@@ -189,6 +197,7 @@ it("retains live tails without streaming writes and flushes once for the next ho
       const flushed = await measureSqliteWrites(() => writer.flushThreadCodexEnvironmentActionLiveOutputs());
       expect(flushed.result).toBe(outputs.at(-1) === "stored" ? 0 : 1);
       expect(flushed.writes.commits).toBe(flushed.result);
+      if (flushed.result) expect(reader.readEnvironmentActionRunsVersion(target)).not.toBe(peerVersion);
       expect(await read(reader)).toBe(outputs.at(-1));
       const again = await measureSqliteWrites(() => writer.flushThreadCodexEnvironmentActionLiveOutputs());
       expect(again.result).toBe(0); expect(again.writes.commits).toBe(0);

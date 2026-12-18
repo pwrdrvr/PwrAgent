@@ -1,6 +1,6 @@
 import { matchesAutomationConversation } from "@pwragent/shared/contracts/automations";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AppServerBackendKind,
   ThreadExecutionMode,
@@ -52,6 +52,8 @@ import { buildThreadIdentityKey, parseThreadIdentityKey } from "@pwragent/shared
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { MessagingSurfacePicker } from "../../components/MessagingSurfacePicker";
 import { Select, type SelectOption } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
@@ -223,6 +225,19 @@ const DAY_LABELS: Record<AutomationWeekday, string> = {
 const DEFER_AGENT_KEY = "__defer_agent__";
 const DEFER_AGENT_LABEL = "I'll set this up later...";
 
+/**
+ * Closes the Agent picker, which floats over the form, on a press outside
+ * it or on Escape. The trigger sits inside the returned root, so pressing it
+ * still toggles the picker.
+ */
+function useDismissablePicker(open: boolean, setOpen: (open: boolean) => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), [setOpen]);
+  useDismissOnOutsidePointer(open, ref, close);
+  useDismissableLayer({ open, onDismiss: close, surfaceRef: ref });
+  return ref;
+}
+
 export function AutomationEditor(props: AutomationEditorProps) {
   const initialAutomation =
     props.mode.kind === "edit" ? props.mode.automation : undefined;
@@ -286,6 +301,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
     [],
   );
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
+  const agentPickerRef = useDismissablePicker(agentPickerOpen, setAgentPickerOpen);
   const [agentPickerTab, setAgentPickerTab] = useState<AgentPickerTab>("agents");
   const [agentQuery, setAgentQuery] = useState("");
   // Sidebar rows are a retained viewport, not the owner's Agent inventory.
@@ -933,7 +949,8 @@ export function AutomationEditor(props: AutomationEditorProps) {
     setGroupSelection(MANUAL_GROUP_VALUE);
   };
 
-  useEffect(() => {
+  // Pairing IPC has no replay. Subscribe in the commit that exposes the code.
+  useLayoutEffect(() => {
     if (!captureEntry) return;
     const { id: captureEntryId, connectionId: captureConnectionId } = captureEntry;
     const subscribe = props.desktopApi?.onMessagingPairingChanged;
@@ -2774,7 +2791,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
                 </div>
                 <p className="automation-field__hint">
                   Runs execute here. Pick a project, or allocate a fresh sandbox
-                  under this profile&rsquo;s Workspaces directory when the
+                  under this profile&rsquo;s Scratch directory when the
                   automation shouldn&rsquo;t touch a repo.
                 </p>
               </div>
@@ -2942,7 +2959,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
                         look up data.
                       </div>
                     ) : null}
-                    <div className="automation-agent-picker">
+                    <div className="automation-agent-picker" ref={agentPickerRef}>
                       <button
                         aria-expanded={agentPickerOpen}
                         aria-haspopup="listbox"

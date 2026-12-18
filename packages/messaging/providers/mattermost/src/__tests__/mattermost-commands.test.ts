@@ -119,11 +119,13 @@ describe("desiredMattermostCommands", () => {
       "pwragent_agent",
       "pwragent_new",
       "pwragent_status",
+      "pwragent_todos",
       "pwragent_continue",
       "pwragent_detach",
       "pwragent_monitor",
       "pwragent_schedule",
       "pwragent_scheduled",
+      "pwragent_p",
       "pwragent_help",
     ]);
   });
@@ -135,11 +137,13 @@ describe("desiredMattermostCommands", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
   });
@@ -151,11 +155,13 @@ describe("desiredMattermostCommands", () => {
       "agent.agent",
       "agent.new",
       "agent.status",
+      "agent.todos",
       "agent.continue",
       "agent.detach",
       "agent.monitor",
       "agent.schedule",
       "agent.scheduled",
+      "agent.p",
       "agent.help",
     ]);
   });

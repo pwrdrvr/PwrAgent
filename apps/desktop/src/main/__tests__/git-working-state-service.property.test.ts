@@ -7,7 +7,9 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { probeWorktreeWorkingState } from "../app-server/git-working-state-service";
 import { createGitHubRepositoryParentLookup, type GitHubRepositoryParentLookup } from "../pr-status/github-repository-parent";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
+
+const WORKING_STATE_MAX_GIT_COMMANDS = readProcessFanoutBudget("working-state-probe-100x").coldGitSpawns;
 
 type ForkCheckout = {
   parentRemote: string;
@@ -68,8 +70,11 @@ async function probeFork({
     }),
   };
   const state = await probeWorktreeWorkingState("/repo/wt", options);
-  expect(state).toMatchObject({ baseBranch: branch, baseBehindCommitCount: baseOnParent ? behind : 0 });
-  expect(calls).toHaveLength(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+  const expectedBaseBranch = baseOnParent && parentRemote !== "origin"
+    ? `${parentRemote}/${branch}`
+    : branch;
+  expect(state).toMatchObject({ baseBranch: expectedBaseBranch, baseBehindCommitCount: baseOnParent ? behind : 0 });
+  expect(calls).toHaveLength(WORKING_STATE_MAX_GIT_COMMANDS);
   return state;
 }
 

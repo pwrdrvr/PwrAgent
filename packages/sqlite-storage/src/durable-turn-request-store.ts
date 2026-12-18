@@ -1,6 +1,13 @@
-import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
+import { DurableTurnRequestError, type DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { DurableRequestReceipt, DurableTurnRequestStorage } from "@pwragent/owner-core/durable-turn-request-storage";
 import type { StateDb } from "./state-db";
+
+// Legacy steer has a separate inbox, but both operations share the native ID.
+export function legacyCommandKey(scope: string, receipt: DurableRequestReceipt) {
+  const caller = "operation" in receipt && scope.startsWith('["steerTurn",')
+    ? JSON.parse(scope)[1] as string : scope;
+  return JSON.stringify([receipt.ownerInstanceId, caller, receipt.id]);
+}
 
 export class SqliteDurableTurnRequestStore implements DurableTurnRequestStorage {
   constructor(private readonly stateDb: StateDb) {}
@@ -36,6 +43,13 @@ export class SqliteDurableTurnRequestStore implements DurableTurnRequestStorage 
   }
 
   insert(scope: string, receipt: DurableRequestReceipt): void {
+    // The service holds BEGIN IMMEDIATE from admission through this insert.
+    // Native admission checks both legacy inboxes under the same writer lock.
+    const claimed = this.stateDb.raw.prepare(`
+      SELECT 1 FROM pwf3_command_events
+      WHERE command_key = ? AND work_id IS NOT NULL AND expires_at > ? LIMIT 1
+    `).get(legacyCommandKey(scope, receipt), receipt.acceptedAt);
+    if (claimed) throw new DurableTurnRequestError("request_conflict");
     this.stateDb.raw.prepare(`INSERT INTO durable_turn_requests
         (caller_scope, request_id, payload_hash, expires_at, receipt_json, queue_entry_id)
         VALUES (?, ?, ?, ?, ?, ?)`).run(scope, receipt.id, receipt.payloadHash, receipt.expiresAt, JSON.stringify(receipt), receipt.queueEntryId);

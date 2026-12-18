@@ -103,3 +103,24 @@ export function isSameNumberInAnotherRepository(
     && a.number === b.number
     && `${a.org}/${a.repo}`.toLowerCase() !== `${b.org}/${b.repo}`.toLowerCase();
 }
+
+/** Batch equivalent of testing every observed URL with isSameNumberInAnotherRepository. */
+export function indexPossiblePrRenames(urls: Iterable<string>): (url: string) => boolean {
+  const repositories = new Map<string, Set<string>>();
+  const key = (ref: PullRequestReferenceIdentity) => `${ref.provider}#${ref.number}`;
+  const repository = (ref: PullRequestReferenceIdentity) => `${ref.org}/${ref.repo}`.toLowerCase();
+  for (const url of urls) {
+    const ref = parsePullRequestReferenceUrl(url);
+    if (!ref) continue;
+    const id = key(ref);
+    const names = repositories.get(id);
+    if (names) names.add(repository(ref));
+    else repositories.set(id, new Set([repository(ref)]));
+  }
+  return (url) => {
+    const ref = parsePullRequestReferenceUrl(url);
+    if (!ref) return false;
+    const names = repositories.get(key(ref));
+    return !!names && (names.size > 1 || !names.has(repository(ref)));
+  };
+}

@@ -6,8 +6,12 @@ const ON_FAILURE_APPROVAL_REMOVED_VERSION = [0, 143, 0] as const;
 const GENERATED_MODEL_LIST_MIN_VERSION = [0, 144, 0] as const;
 const THREAD_SCOPED_MCP_STATUS_MIN_VERSION = [0, 144, 0] as const;
 const THREAD_REVERT_MIN_VERSION = [0, 153, 0] as const;
+const THREAD_FORK_LAST_TURN_MIN_VERSION = [0, 144, 0] as const;
+const THREAD_FORK_BEFORE_TURN_MIN_VERSION = [0, 159, 2] as const;
 
 export type CodexProtocolCompatibility = {
+  supportsPersistentEffort: boolean;
+  supportsAnswerModeration: boolean;
   supportsAutoReview: boolean;
   dynamicToolFormat: "flat" | "namespaced";
   includePersistExtendedHistory: boolean;
@@ -15,8 +19,13 @@ export type CodexProtocolCompatibility = {
   supportsThreadScopedMcpServerStatus: boolean;
   supportsThreadSkillExclusions: boolean;
   supportsThreadRevert: boolean;
+  /** `thread/fork` takes `lastTurnId`, ending the fork at that turn. */
+  supportsThreadForkLastTurn: boolean;
+  /** `thread/fork` takes `beforeTurnId`, ending the fork before that turn. */
+  supportsThreadForkBeforeTurn: boolean;
   supportsThreadGoals: boolean;
   supportsTurnAncestry: boolean;
+  supportsDeferredCommandOutput: boolean;
 };
 
 type ModernDynamicToolFunction = Extract<
@@ -35,11 +44,22 @@ export type CompatibleDynamicToolSpec =
   | DynamicToolSpec
   | LegacyDynamicToolSpec;
 
+export type GranularApprovalPolicy = {
+  granular: {
+    sandbox_approval: boolean;
+    rules: boolean;
+    skill_approval: boolean;
+    request_permissions: boolean;
+    mcp_elicitations: boolean;
+  };
+};
+
 export type CompatibleApprovalPolicy =
   | "untrusted"
   | "on-failure"
   | "on-request"
-  | "never";
+  | "never"
+  | GranularApprovalPolicy;
 
 /**
  * These experimental App Server contracts changed independently between the
@@ -50,6 +70,8 @@ export type CompatibleApprovalPolicy =
  * - 0.144.0 made MCP status inventory thread-scoped.
  * - `thread/revert` arrived after 0.144.0; 0.153.0 is the oldest tested
  *   release that has it.
+ * - `thread/fork` `lastTurnId` is in the 0.144.0 snapshot; `beforeTurnId`
+ *   arrived after it, and 0.159.2 is the oldest snapshot that has it.
  *
  * Missing or unparseable versions stay on the legacy shape. That preserves
  * the contract PwrAgent used before this migration instead of assuming that
@@ -63,6 +85,8 @@ export function resolveCodexProtocolCompatibility(
     version !== undefined && compareSemanticVersions(version, minimum) >= 0;
 
   return {
+    supportsPersistentEffort: isAtLeast([0, 151, 0]),
+    supportsAnswerModeration: isAtLeast([0, 174, 0]),
     // Conservative floor: the tested protocol supports live reviewer updates.
     supportsAutoReview: isAtLeast([0, 153, 0]),
     dynamicToolFormat: isAtLeast(NAMESPACED_DYNAMIC_TOOLS_MIN_VERSION)
@@ -75,9 +99,12 @@ export function resolveCodexProtocolCompatibility(
     supportsThreadScopedMcpServerStatus:
       isAtLeast(THREAD_SCOPED_MCP_STATUS_MIN_VERSION),
     supportsThreadRevert: isAtLeast(THREAD_REVERT_MIN_VERSION),
+    supportsThreadForkLastTurn: isAtLeast(THREAD_FORK_LAST_TURN_MIN_VERSION),
+    supportsThreadForkBeforeTurn: isAtLeast(THREAD_FORK_BEFORE_TURN_MIN_VERSION),
     supportsThreadSkillExclusions: isAtLeast([0, 164, 0]),
     supportsThreadGoals: isAtLeast([0, 164, 0]),
     supportsTurnAncestry: isAtLeast([0, 164, 0]),
+    supportsDeferredCommandOutput: isAtLeast([0, 174, 0]),
   };
 }
 
@@ -103,6 +130,16 @@ export function codexVersionFromUserAgent(
   return token?.includes("/") && version && /^\d+\.\d+\.\d+/.test(version)
     ? version
     : undefined;
+}
+
+/** The published review/start schema dropped detached delivery in 0.166.0-alpha.6. */
+export function requiresInlineCodexReview(userAgent?: string): boolean {
+  const release = codexVersionFromUserAgent(userAgent);
+  const version = parseSemanticVersion(release);
+  if (!release || !version) return false;
+  const alpha = /^0\.166\.0-alpha\.(\d+)(?:$|[.+-])/u.exec(release);
+  if (alpha) return Number(alpha[1]) >= 6;
+  return compareSemanticVersions(version, [0, 166, 0]) >= 0;
 }
 
 export function usesGeneratedCodexModelListResponse(
@@ -136,11 +173,43 @@ export function serializeCompatibleDynamicTools(
   });
 }
 
+export function isGranularApprovalPolicy(value: unknown): value is GranularApprovalPolicy {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const granular = (value as Record<string, unknown>).granular;
+  if (!granular || typeof granular !== "object" || Array.isArray(granular)) {
+    return false;
+  }
+  const record = granular as Record<string, unknown>;
+  return (
+    typeof record.sandbox_approval === "boolean"
+    && typeof record.rules === "boolean"
+    && typeof record.skill_approval === "boolean"
+    && typeof record.request_permissions === "boolean"
+    && typeof record.mcp_elicitations === "boolean"
+  );
+}
+
 export function normalizeCompatibleApprovalPolicy(
-  value: string | undefined,
+  value: string | GranularApprovalPolicy | undefined,
   compatibility: CodexProtocolCompatibility,
 ): CompatibleApprovalPolicy | undefined {
-  const normalized = value?.trim();
+  if (isGranularApprovalPolicy(value)) {
+    return {
+      granular: {
+        sandbox_approval: value.granular.sandbox_approval,
+        rules: value.granular.rules,
+        skill_approval: value.granular.skill_approval,
+        request_permissions: value.granular.request_permissions,
+        mcp_elicitations: value.granular.mcp_elicitations,
+      },
+    };
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const normalized = value.trim();
   if (normalized === "on-failure") {
     // New App Servers no longer accept on-failure. Preserve the old value for
     // old servers and choose the safer interactive policy for modern servers.

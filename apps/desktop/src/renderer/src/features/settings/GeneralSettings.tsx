@@ -1,10 +1,19 @@
 import { useState } from "react";
 import {
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
+  MAX_AGENT_NOTIFICATION_BOUND,
+  type DesktopAgentNotificationPolicy,
   type DesktopColorTheme,
   type DesktopContextMoonStyle,
   type DesktopSettingsSnapshot,
+  type DesktopTerminalDock,
 } from "@pwragent/shared/contracts/settings";
+import {
+  DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+  DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+  type DesktopTurnRecoverySettings,
+} from "@pwragent/shared/turn-recovery";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { xrayKeyLabel } from "../../lib/xray-mode";
@@ -12,19 +21,21 @@ import type {
   AppearanceController,
   DarkThemePreference,
   LightThemePreference,
-  TextSizePreference,
   ThemePreference,
 } from "../../lib/useAppearance";
 import {
   SegmentedControl,
   SegmentedField,
   SettingsField,
+  SettingsGroupLabel,
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
   ToggleField,
 } from "./SettingsLayout";
 import { DensityPicker } from "./DensityPicker";
+import { AlertNumberField } from "./PricingSettings";
+import { TypeSettingsGroups } from "./FontSettings";
 import { sourceBadge } from "./settings-fields";
 
 const CONTEXT_MOON_OPTIONS: Array<{
@@ -34,6 +45,15 @@ const CONTEXT_MOON_OPTIONS: Array<{
 }> = [
   { label: "Wax to full", meta: "Full at 100%", value: "wax" },
   { label: "Lunar cycle", meta: "Full at 50%, then wanes", value: "lunar-cycle" },
+];
+
+const TERMINAL_DOCK_OPTIONS: Array<{
+  label: string;
+  meta: string;
+  value: DesktopTerminalDock;
+}> = [
+  { label: "Bottom", meta: "Under the composer", value: "bottom" },
+  { label: "Right", meta: "Beside the chat", value: "right" },
 ];
 
 const THEME_OPTIONS: Array<{
@@ -167,46 +187,6 @@ function themeFieldSub(
 
 const THEME_PICKER_CLASS = "settings-select settings-select--chip";
 
-/* One notch scale serves both text-size axes (sidebar titles,
-   transcript body). */
-const TEXT_SIZE_OPTIONS: Array<{
-  label: string;
-  value: TextSizePreference;
-}> = [
-  { label: "XS", value: "xs" },
-  { label: "S", value: "sm" },
-  { label: "M", value: "md" },
-  { label: "L", value: "lg" },
-  { label: "XL", value: "xl" },
-];
-
-/* One field per text-size axis — a shared control so a radiogroup fix
-   (keyboard handling, aria, styling) lands once for every axis. */
-function TextSizeField(props: {
-  label: string;
-  sub: string;
-  value: TextSizePreference;
-  onChange: (value: TextSizePreference) => void;
-}) {
-  return (
-    <SettingsField
-      label={props.label}
-      sub={props.sub}
-      control={
-        // No pending tracker: the appearance controller applies the axis
-        // optimistically, so the sidebar or transcript resizes on the click
-        // and the persist is fire-and-forget behind it.
-        <SegmentedControl
-          label={props.label}
-          options={TEXT_SIZE_OPTIONS}
-          value={props.value}
-          onChange={props.onChange}
-        />
-      }
-    />
-  );
-}
-
 const PASTED_IMAGE_PATCH_OPTIONS: Array<{
   description: string;
   label: string;
@@ -266,11 +246,14 @@ export function GeneralSettings(props: {
   onMarkdownMathRenderingChange: (value: boolean) => Promise<void>;
   onIncrementalMarkdownRenderingChange: (value: boolean) => Promise<void>;
   onPdfAnalysisEnabledChange: (value: boolean) => Promise<void>;
+  onTurnRecoveryChange?: (patch: Partial<DesktopTurnRecoverySettings>) => Promise<void>;
   onPastedImageMaxPatchesChange: (value: number) => Promise<void>;
   onNotificationsEnabledChange: (value: boolean) => Promise<void>;
+  onAgentNotificationsChange?: (value: Partial<DesktopAgentNotificationPolicy>) => Promise<void>;
   onThemedDockIconChange: (value: boolean) => Promise<void>;
   onTerminalMinimumContrastChange: (value: boolean) => Promise<void>;
   onContextMoonChange: (value: DesktopContextMoonStyle) => Promise<void>;
+  onTerminalDockChange: (value: DesktopTerminalDock) => Promise<void>;
   onClearMessagingAcknowledgment: () => Promise<void>;
 }) {
   const pastedImageMaxPatches =
@@ -301,13 +284,24 @@ export function GeneralSettings(props: {
     props.snapshot.general.markdown?.incrementalRendering
     ?? { value: true, source: "default" as const };
   const pdfAnalysisEnabled = props.snapshot.general.pdfAnalysisEnabled;
+  const turnRecoveryRateLimitAutoContinue =
+    props.snapshot.general.turnRecovery?.rateLimitAutoContinue
+    ?? { value: DEFAULT_RATE_LIMIT_AUTO_CONTINUE, source: "default" as const };
+  const turnRecoveryTransientAutoRetry =
+    props.snapshot.general.turnRecovery?.transientErrorAutoRetry
+    ?? { value: DEFAULT_TRANSIENT_ERROR_AUTO_RETRY, source: "default" as const };
   const notificationsEnabled = props.snapshot.general.notificationsEnabled;
+  const agentNotifications = props.snapshot.general.agentNotifications;
   const themedDockIcon = props.snapshot.general.appearance.themedDockIcon;
   const terminalMinimumContrast =
     props.snapshot.general.appearance.terminalMinimumContrast;
   const calmMotion = props.snapshot.general.appearance.calmMotion;
   const contextMoon = props.snapshot.general.appearance.contextMoon ?? {
     value: DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+    source: "default" as const,
+  };
+  const terminalDock = props.snapshot.general.appearance.terminalDock ?? {
+    value: DESKTOP_TERMINAL_DOCK_DEFAULT,
     source: "default" as const,
   };
   const messagingAcknowledgment =
@@ -331,10 +325,12 @@ export function GeneralSettings(props: {
       />
 
       {props.appearanceController && appearance ? (
-        <SettingsSection eyebrow="General" title="Appearance">
+        <SettingsSection title="Appearance">
           <div className="settings-fields">
             <SettingsField
+              layout="trailing"
               label="Theme"
+              searchKeywords={["dark mode", "light mode", "appearance"]}
               sub="System follows your OS appearance and flips live when you change it."
               help={
                 appearance.theme === "system"
@@ -355,6 +351,7 @@ export function GeneralSettings(props: {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Dark theme"
               sub={themeFieldSub("dark", appearance.theme, appearance.darkTheme)}
               source={appearance.resolvedTheme === "dark" ? "Showing" : undefined}
@@ -389,6 +386,7 @@ export function GeneralSettings(props: {
               }
             />
             <SettingsField
+              layout="trailing"
               label="Light theme"
               sub={themeFieldSub("light", appearance.theme, appearance.lightTheme)}
               source={appearance.resolvedTheme === "light" ? "Showing" : undefined}
@@ -448,6 +446,7 @@ export function GeneralSettings(props: {
               checked={appearance.calmMotion}
               disabled={props.saving}
               label="Calm motion"
+              searchKeywords={["animation", "reduce motion"]}
               sub="Spinners, the thinking scanner and status pulses move twice when they start, then hold still. Saves GPU work. Your system's Reduce Motion setting stops them entirely."
               source={sourceBadge(calmMotion)}
               onChange={async (next) => {
@@ -455,7 +454,9 @@ export function GeneralSettings(props: {
               }}
             />
             <SettingsField
+              layout="stacked"
               label="Info density"
+              searchKeywords={["compact", "thread rows"]}
               sub="How much rides on each thread row. Each preview is the same four threads."
               help={`In Compact and Minimal, hold ${xrayKeyLabel(props.desktopApi?.platform)} to x-ray every chip of the thread under the pointer, or of the selected thread. Press it twice to keep X-ray on.`}
               control={
@@ -470,22 +471,6 @@ export function GeneralSettings(props: {
                 />
               }
             />
-            <TextSizeField
-              label="Sidebar text size"
-              sub="Scales the thread and directory titles in the left sidebar. M is the tuned default; each notch moves the titles one pixel."
-              value={appearance.sidebarTextSize}
-              onChange={(value) => {
-                props.appearanceController?.setSidebarTextSize(value);
-              }}
-            />
-            <TextSizeField
-              label="Transcript text size"
-              sub="Scales body text in the thread transcript — messages, plans, reviews, and prompts. M is the tuned default; each notch moves the text one pixel."
-              value={appearance.transcriptTextSize}
-              onChange={(value) => {
-                props.appearanceController?.setTranscriptTextSize(value);
-              }}
-            />
             <SegmentedField
               label="Context moon"
               sub="How the moon beside the composer tracks the context window. Wax to full lights the share of the window in use. Lunar cycle runs a whole month across the window, so the moon wanes as the window runs out."
@@ -498,35 +483,44 @@ export function GeneralSettings(props: {
                 return props.onContextMoonChange(value);
               }}
             />
+            <SegmentedField
+              label="Terminal position"
+              searchKeywords={["dock", "split", "side", "integrated terminal"]}
+              sub="Where a thread's terminal opens. Right keeps it beside the chat, left of the context rail."
+              help="When the window is too narrow to keep the chat at least 400px wide beside it, the terminal opens at the bottom."
+              source={sourceBadge(terminalDock)}
+              disabled={props.saving}
+              options={TERMINAL_DOCK_OPTIONS}
+              value={terminalDock.value}
+              onChange={(value) => {
+                return props.onTerminalDockChange(value);
+              }}
+            />
+            {/* Type by surface: the interface's font, weight and text sizes,
+                then the editor's, with its preview under all three. */}
+            <TypeSettingsGroups appearanceController={props.appearanceController} />
           </div>
         </SettingsSection>
       ) : null}
 
-      <SettingsSection
-        eyebrow="General"
-        title="Attention lens"
-        chip={sourceBadge(attentionPromoteOnTurnEnd)}
-      >
+      {/* One card per subject, not per setting: twelve one-setting cards
+          stacked a card header over every switch. Each old card's name is
+          a group label inside its card. */}
+      <SettingsSection title="Threads">
         <div className="settings-fields">
+          <SettingsGroupLabel>Attention lens</SettingsGroupLabel>
           <ToggleField
             checked={attentionPromoteOnTurnEnd.value}
             disabled={props.saving}
             label="Move a thread to the top when its turn finishes"
+            searchKeywords={["attention lens"]}
             sub="Attention ranks threads by when their current turn started, so streaming output, sub-agents, and tool results never re-sort the queue mid-turn. Turn this off to keep a thread parked where its turn started until the next one begins."
             source={sourceBadge(attentionPromoteOnTurnEnd)}
             onChange={(next) => {
               return props.onAttentionPromoteOnTurnEndChange(next);
             }}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Pinned threads"
-        chip={sourceBadge(pinnedThreadsOnTop)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>Pinned threads</SettingsGroupLabel>
           <ToggleField
             checked={pinnedThreadsOnTop.value}
             disabled={props.saving}
@@ -537,15 +531,7 @@ export function GeneralSettings(props: {
               return props.onPinnedThreadsOnTopChange(next);
             }}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Reviews"
-        chip={sourceBadge(autoFixReviews)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>Reviews</SettingsGroupLabel>
           <ToggleField
             checked={autoFixReviews.value}
             disabled={props.saving}
@@ -556,15 +542,40 @@ export function GeneralSettings(props: {
               return props.onAutoFixReviewsChange(next);
             }}
           />
+          {props.onTurnRecoveryChange ? (
+            <>
+              <SettingsGroupLabel>Turn recovery</SettingsGroupLabel>
+              <ToggleField
+                checked={turnRecoveryRateLimitAutoContinue.value}
+                disabled={props.saving}
+                label="Auto-continue after rate limit"
+                searchKeywords={["turn recovery"]}
+                sub="Automatically send “Continue where you left off.” once a provider's usage-limit window resets. You can still opt in or cancel inline on any rate-limited thread."
+                source={sourceBadge(turnRecoveryRateLimitAutoContinue)}
+                onChange={(next) => props.onTurnRecoveryChange!({ rateLimitAutoContinue: next })}
+              />
+              <ToggleField
+                checked={turnRecoveryTransientAutoRetry.value}
+                disabled={props.saving}
+                label="Auto-retry transient turn errors"
+                searchKeywords={["turn recovery"]}
+                sub="Automatically retry turns interrupted by temporary 5xx, overload, or transport disconnects with exponential backoff (up to 4 attempts). Auth, billing, permission, and cancelled turns never retry."
+                source={sourceBadge(turnRecoveryTransientAutoRetry)}
+                onChange={(next) => props.onTurnRecoveryChange!({ transientErrorAutoRetry: next })}
+              />
+            </>
+          ) : null}
         </div>
       </SettingsSection>
 
-      <SettingsSection eyebrow="General" title="Markdown rendering">
+      <SettingsSection title="Rendering">
         <div className="settings-fields">
+          <SettingsGroupLabel>Markdown rendering</SettingsGroupLabel>
           <ToggleField
             checked={incrementalMarkdownRendering.value}
             disabled={props.saving}
             label="Incremental rendering"
+            searchKeywords={["markdown"]}
             sub="Reuse finished Markdown blocks while a response streams, instead of parsing the whole message again."
             help="Off uses the standard renderer, which re-parses the full message on every update."
             source={sourceBadge(incrementalMarkdownRendering)}
@@ -574,22 +585,13 @@ export function GeneralSettings(props: {
             checked={markdownMathRendering.value}
             disabled={props.saving}
             label="Math rendering"
+            searchKeywords={["markdown", "katex"]}
             sub="Typeset \(…\) and \[…\] expressions with KaTeX."
             help="KaTeX loads only for messages that may contain math. Off shows the Markdown source as written."
             source={sourceBadge(markdownMathRendering)}
             onChange={props.onMarkdownMathRenderingChange}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Interactive SVGs"
-        chip={sourceBadge(interactiveSvgAutoOpen.source === "default"
-          ? interactiveSvgSkipNotice
-          : interactiveSvgAutoOpen)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>Interactive SVGs</SettingsGroupLabel>
           <ToggleField
             checked={trustsSvgScripts}
             disabled={props.saving}
@@ -616,15 +618,7 @@ export function GeneralSettings(props: {
               return props.onInteractiveSvgChange({ interactiveSvgAutoOpen: next });
             }}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="HTML previews"
-        chip={sourceBadge(htmlPreviewRunScripts)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>HTML previews</SettingsGroupLabel>
           <ToggleField
             checked={htmlPreviewRunScripts.value}
             disabled={props.saving}
@@ -635,56 +629,10 @@ export function GeneralSettings(props: {
               return props.onHtmlPreviewRunScriptsChange(next);
             }}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Quit confirmation"
-        chip={sourceBadge(confirmQuitWithInProgressThreads)}
-      >
-        <div className="settings-fields">
-          <ToggleField
-            checked={confirmQuitWithInProgressThreads.value}
-            disabled={props.saving}
-            label="Confirm quit when threads or terminals are active"
-            sub="Warn before quitting while agent turns, integrated terminal commands, or environment actions are running. On macOS and Linux, idle terminal prompts do not block quit. The prompt auto-quits after a short countdown so shutdown can continue."
-            source={sourceBadge(confirmQuitWithInProgressThreads)}
-            onChange={(next) => {
-              return props.onConfirmQuitWithInProgressThreadsChange(next);
-            }}
-          />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Notifications"
-        chip={sourceBadge(notificationsEnabled)}
-      >
-        <div className="settings-fields">
-          <ToggleField
-            checked={notificationsEnabled.value}
-            disabled={props.saving}
-            label="Desktop notifications"
-            sub="Native alerts for approval/questions and turn completion while PwrAgent is unfocused or minimized."
-            help="If you don't see notifications, allow them for PwrAgent in your OS notification settings."
-            source={sourceBadge(notificationsEnabled)}
-            onChange={(next) => {
-              return props.onNotificationsEnabledChange(next);
-            }}
-          />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="Pasted images"
-        chip={sourceBadge(pastedImageMaxPatches)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>Pasted images</SettingsGroupLabel>
           <SegmentedField
             label="Image patch budget"
+            searchKeywords={["pasted images"]}
             sub="Keep ordinary screenshots unchanged and limit large still images before upload."
             help={
               <>
@@ -706,15 +654,7 @@ export function GeneralSettings(props: {
               return props.onPastedImageMaxPatchesChange(value);
             }}
           />
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        eyebrow="General"
-        title="PDF analysis"
-        chip={sourceBadge(pdfAnalysisEnabled)}
-      >
-        <div className="settings-fields">
+          <SettingsGroupLabel>PDF analysis</SettingsGroupLabel>
           <ToggleField
             checked={pdfAnalysisEnabled.value}
             disabled={props.saving}
@@ -729,10 +669,84 @@ export function GeneralSettings(props: {
         </div>
       </SettingsSection>
 
-      <SettingsSection eyebrow="General" title="Messaging acknowledgment">
+      <SettingsSection title="App">
         <div className="settings-fields">
+          <SettingsGroupLabel>Quit confirmation</SettingsGroupLabel>
+          <ToggleField
+            checked={confirmQuitWithInProgressThreads.value}
+            disabled={props.saving}
+            label="Confirm quit when threads or terminals are active"
+            searchKeywords={["quit warning", "quit confirmation"]}
+            sub="Warn before quitting while agent turns, integrated terminal commands, or environment actions are running. On macOS and Linux, idle terminal prompts do not block quit. The prompt auto-quits after a short countdown so shutdown can continue."
+            source={sourceBadge(confirmQuitWithInProgressThreads)}
+            onChange={(next) => {
+              return props.onConfirmQuitWithInProgressThreadsChange(next);
+            }}
+          />
+          <SettingsGroupLabel>Notifications</SettingsGroupLabel>
+          <ToggleField
+            checked={notificationsEnabled.value}
+            disabled={props.saving}
+            label="Desktop notifications"
+            searchKeywords={["alerts"]}
+            sub="Native alerts for approval/questions and turn completion while PwrAgent is unfocused or minimized."
+            help="If you don't see notifications, allow them for PwrAgent in your OS notification settings."
+            source={sourceBadge(notificationsEnabled)}
+            onChange={(next) => {
+              return props.onNotificationsEnabledChange(next);
+            }}
+          />
+          {agentNotifications && props.onAgentNotificationsChange ? (
+            <>
+              <AlertNumberField
+                disabled={props.saving}
+                label="Agent notices per thread"
+                max={MAX_AGENT_NOTIFICATION_BOUND}
+                min={0}
+                source={sourceBadge(agentNotifications.maxPerThreadPerDay)}
+                step={1}
+                sub="Notices one thread's agent may send you in a rolling 24 hours. 0 means no limit."
+                suffix="a day"
+                value={agentNotifications.maxPerThreadPerDay.value}
+                onSave={(next) => {
+                  void props.onAgentNotificationsChange?.({ maxPerThreadPerDay: Math.floor(next) });
+                }}
+              />
+              <AlertNumberField
+                disabled={props.saving}
+                label="Agent notices per profile"
+                max={MAX_AGENT_NOTIFICATION_BOUND}
+                min={0}
+                source={sourceBadge(agentNotifications.maxPerProfilePerDay)}
+                step={1}
+                sub="Notices all agents on this profile may send you in a rolling 24 hours. 0 means no limit."
+                suffix="a day"
+                value={agentNotifications.maxPerProfilePerDay.value}
+                onSave={(next) => {
+                  void props.onAgentNotificationsChange?.({ maxPerProfilePerDay: Math.floor(next) });
+                }}
+              />
+              <AlertNumberField
+                disabled={props.saving}
+                label="Scheduled agent notices per thread"
+                max={MAX_AGENT_NOTIFICATION_BOUND}
+                min={0}
+                source={sourceBadge(agentNotifications.maxScheduledPerThread)}
+                step={1}
+                sub="Notices one thread may have waiting for a later time. 0 means no limit."
+                suffix="waiting"
+                value={agentNotifications.maxScheduledPerThread.value}
+                onSave={(next) => {
+                  void props.onAgentNotificationsChange?.({ maxScheduledPerThread: Math.floor(next) });
+                }}
+              />
+            </>
+          ) : null}
+          <SettingsGroupLabel>Messaging acknowledgment</SettingsGroupLabel>
           <SettingsField
+            layout="trailing"
             label="Safety acknowledgment"
+            searchKeywords={["messaging"]}
             sub="Your record of when you acknowledged the messaging-safety principles. Settings → Messaging shows them again until one is on record."
             help={
               messagingAcknowledgment.value ? (

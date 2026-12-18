@@ -308,4 +308,53 @@ describe("resolveThreadTodoStartAccess", () => {
       expect(started.executionMode === "full-access").toBe(level === "full-access");
     }));
   });
+
+  it("checks the peer catalog for same-provider inherited access when sameMachine is false", () => {
+    const peerOnlyDefaultAuto: ThreadTodoAccessDestination = {
+      kind: "codex",
+      label: "OpenAI",
+      executionModes: [
+        { mode: "default", label: "Default Access", available: true },
+        { mode: "auto", label: "Auto", available: true },
+        { mode: "full-access", label: "Full Access", available: false },
+      ],
+    };
+    const lowered = resolveThreadTodoStartAccess({
+      card: {},
+      sourceBackend: "codex",
+      sourceExecutionMode: "full-access",
+      destination: peerOnlyDefaultAuto,
+      destinationBackend: "codex",
+      sameMachine: false,
+    });
+    expect(lowered).toMatchObject({
+      status: "ready",
+      source: "lowered",
+      executionMode: "default",
+      selected: { kind: "mode", mode: "default" },
+    });
+
+    const peerNoneAvailable: ThreadTodoAccessDestination = {
+      kind: "codex",
+      label: "OpenAI",
+      executionModes: [
+        { mode: "default", label: "Default Access", available: false },
+        { mode: "auto", label: "Auto", available: false },
+        { mode: "full-access", label: "Full Access", available: false },
+      ],
+    };
+    const refused = resolveThreadTodoStartAccess({
+      card: {},
+      sourceBackend: "codex",
+      sourceExecutionMode: "full-access",
+      destination: peerNoneAvailable,
+      destinationBackend: "codex",
+      sameMachine: false,
+    });
+    expect(refused).toMatchObject({
+      status: "refused",
+      reason: "no_fit",
+      options: [],
+    });
+  });
 });

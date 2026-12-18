@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -7,8 +7,14 @@ import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contra
 import * as gitExecutable from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
-import { StackReader, StackReadObservation } from "../stacks/stack-reader";
+import { StackReader, StackReadObservation, type StackThreadActivity } from "../stacks/stack-reader";
+import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, lstat: vi.fn(fs.lstat) };
+});
 
 let restoreGit: (() => void) | undefined;
 
@@ -78,6 +84,185 @@ async function packagedGitFixture() {
 }
 
 describe("StackReader installed-Git and unavailable checkout budgets", () => {
+  it("admits a catalog published while another scoped catalog is still being read", async () => {
+    const { sandbox } = await packagedGitFixture();
+    const first = path.join(sandbox, "first");
+    const second = path.join(sandbox, "second");
+    await Promise.all([mkdir(first), mkdir(second)]);
+    const head = initialize(first);
+    initialize(second);
+    git(first, "branch", "feat");
+
+    const observation = new StackReadObservation({}, { source: "publication" });
+    const readCatalog = observation.catalog.bind(observation);
+    const sampledFirst = Promise.withResolvers<void>();
+    const repository = "github.com:fixture/publishing";
+    vi.spyOn(observation, "catalog").mockImplementation(async (commonDir) => {
+      if (commonDir === path.join(first, ".git")) {
+        const result = await readCatalog(commonDir);
+        sampledFirst.resolve();
+        return result;
+      }
+      await sampledFirst.promise;
+      await writeFile(path.join(first, ".git", "gh-stack"), JSON.stringify({
+        schemaVersion: 1, repository, stacks: [{
+          trunk: { branch: "main", head },
+          branches: [{ branch: "feat", head, base: head }],
+        }],
+      }));
+      return await readCatalog(commonDir);
+    });
+
+    // The scope must match a fresh Git-backed read when its initially missing
+    // catalog becomes visible before the other scoped read completes.
+    const reader = new StackReader();
+    const rows = [row(first, "first"), row(second, "second")];
+    const scope = [first, second];
+    const target: PrSummary = { provider: "github.com", org: "fixture", repo: "publishing", number: 1,
+      url: "https://github.com/fixture/publishing/pull/1", state: "passing", headRefName: "feat" };
+    const launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => launches.mockRestore());
+    const interrupted = await reader.read(rows, [], scope, undefined, observation, undefined, [target]);
+    const checkoutSources = launches.mock.calls.filter(([, , purpose]) => purpose === "stack-checkout")
+      .map(([, , , source]) => source);
+    expect(checkoutSources.length).toBeGreaterThan(scope.length);
+    expect(new Set(checkoutSources)).toEqual(new Set(["publication"]));
+    const fresh = await reader.read(rows, [], scope);
+    expect(fresh.stacks.map((stack) => stack.name)).toEqual(["feat"]);
+    expect(interrupted).toEqual(fresh);
+  });
+
+  it.skipIf(process.platform === "win32")("observes only the scoped Git anchors when publication has no tracked stack", async () => {
+    const { sandbox, executable } = await packagedGitFixture();
+    const repo = path.join(sandbox, "repo");
+    const lower = path.join(sandbox, "lower");
+    const upper = path.join(sandbox, "upper");
+    await mkdir(repo);
+    const head = initialize(repo);
+    git(repo, "worktree", "add", "-q", "-b", "lower", lower);
+    git(repo, "worktree", "add", "-q", "-b", "upper", upper);
+    const wrapper = path.join(sandbox, "external-git");
+    const redirect = path.join(sandbox, "redirect");
+    const redirected = path.join(sandbox, "redirected");
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    await writeFile(wrapper, [
+      "#!/bin/sh",
+      "if [ -f " + quote(redirect) + " ] && [ \"$1\" = \"-C\" ] && [ \"$2\" = " + quote(upper)
+        + " ] && [ \"$3\" = \"rev-parse\" ]; then",
+      "  shift 2; set -- -C " + quote(redirected) + " \"$@\"",
+      "fi",
+      "exec " + quote(executable) + " \"$@\"",
+      "",
+    ].join("\n"), { mode: 0o700 });
+    vi.stubEnv("PWRAGENT_GIT_PATH", wrapper);
+    const repository = "github.com:fixture/publishing";
+    const layer = (cwd: string, number: number, branch: string, base: string): NavigationThreadSummary => ({
+      ...row(cwd, branch), gitBranch: branch, prs: [{
+        number, provider: "github.com", org: "fixture", repo: "publishing", lifecycleState: "open", state: "passing",
+        url: `https://github.com/fixture/publishing/pull/${number}`, headRefName: branch, baseRefName: base,
+        headSha: head, baseSha: head, linkedDirectoryPaths: [cwd],
+      }],
+    });
+    const lowerRow = layer(lower, 1, "lower", "main");
+    const upperRow = layer(upper, 2, "upper", "lower");
+    const starts = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => starts.mockRestore());
+    onTestFinished(forgetGithubForgeStacks);
+    const publishing = upperRow.prs!;
+    const readForPublication = (reader: StackReader, rows: NavigationThreadSummary[]) =>
+      reader.read(rows, [], [upper], undefined, undefined, undefined, publishing);
+    const checkoutStarts = () => starts.mock.calls.flatMap(([cwd, [verb], purpose]) =>
+      verb === "rev-parse" && purpose === "stack-checkout" ? [cwd] : []);
+    const reader = new StackReader();
+
+    // Publishing cannot act on inferred stacks. Adding rows with an inferred
+    // edge cannot require more checkout discoveries than the live scope itself.
+    await fc.assert(fc.asyncProperty(fc.boolean(), async (reverse) => {
+      const rows = reverse ? [upperRow, lowerRow] : [lowerRow, upperRow];
+      const ordinary = await new StackReader().read(rows, [], [upper]);
+      expect(ordinary.stacks.map((stack) => stack.inferred)).toEqual([true]);
+      starts.mockClear();
+      const result = await readForPublication(reader, rows);
+      expect(checkoutStarts()).toEqual([upper]);
+      expect(result.stacks).toEqual(ordinary.stacks.filter((stack) => !stack.inferred));
+    }), { numRuns: 2, examples: [[false]] });
+
+    // A catalog created after a negative read must still be admitted, even
+    // with a Git runtime chosen explicitly and an identical set of rows.
+    const catalog = path.join(repo, ".git", "gh-stack");
+    const rows = [lowerRow, upperRow];
+    await writeFile(catalog, JSON.stringify({
+      schemaVersion: 1, repository, stacks: [{
+        number: 42,
+        trunk: { branch: "main", head },
+        branches: [{ branch: "lower", head, base: head }, { branch: "upper", head, base: head }],
+      }],
+    }));
+    starts.mockClear();
+    const local = await readForPublication(reader, rows);
+    expect(local.stacks.map((stack) => stack.inferred)).toEqual([false]);
+    expect(checkoutStarts()).toContain(lower);
+
+    // An unrelated PR in the same clone cannot publish a catalog's layers.
+    const unrelated = { ...publishing[0]!, number: 99, headRefName: "unrelated" };
+    starts.mockClear();
+    const skipped = await reader.read(rows, [], [upper], undefined, undefined, undefined, [unrelated]);
+    expect(skipped).toEqual({ stacks: [], catalogs: local.catalogs });
+    expect(checkoutStarts()).toEqual([upper]);
+    expect(await reader.read(rows, [], [upper])).toEqual(local);
+
+    await writeFile(path.join(repo, ".git", "pwragent-stack-op.json"), "{}");
+    const busy = await readForPublication(reader, rows);
+    expect(busy.stacks[0]).toMatchObject({ githubStack: 42, journalHeld: true });
+    expect(busy.stacks[0]?.layers.map((entry) => entry.health)).toEqual(["held", "held"]);
+
+    await rm(catalog);
+    const advertised = { ...publishing[0]!, githubStack: { number: 3, position: 2, size: 2 } };
+    const advertisedRows = [{ ...upperRow, prs: [advertised] }, row(lower, "unbound")];
+    const advertisedReader = new StackReader();
+    const readAdvertised = () => advertisedReader.read(advertisedRows, [], [upper], undefined, undefined, undefined, [advertised]);
+    starts.mockClear();
+    expect((await readAdvertised()).stacks).toEqual([]);
+    expect(checkoutStarts()).toEqual([upper]);
+
+    recordGithubForgeStack({
+      repository, number: 3, trunk: "main",
+      layers: [
+        { number: 1, branch: "lower", head, open: true, merged: false },
+        { number: 2, branch: "upper", head, open: true, merged: false },
+      ],
+    });
+    starts.mockClear();
+    expect((await readAdvertised()).stacks).toEqual([]);
+    expect(checkoutStarts()).toEqual([upper]);
+    const forge = await advertisedReader.read(advertisedRows, [], [upper]);
+    expect(forge.stacks.map((stack) => stack.githubStack)).toEqual([3]);
+    expect(forge.stacks[0]?.journalHeld).toBeUndefined();
+
+    // A separate local publishing target must not admit the forge-only stack.
+    await writeFile(catalog, JSON.stringify({
+      schemaVersion: 1, repository, stacks: [{
+        trunk: { branch: "main", head },
+        branches: [{ branch: "unrelated", head, base: head, pullRequest: { number: unrelated.number } }],
+      }],
+    }));
+    const mixed = await advertisedReader.read(advertisedRows, [], [upper], undefined, undefined, undefined, [unrelated, advertised]);
+    expect(mixed.stacks.map((stack) => stack.name)).toEqual(["unrelated"]);
+
+    forgetGithubForgeStacks();
+    await mkdir(redirected);
+    initialize(redirected);
+    await writeCatalog(redirected, "publishing");
+    await writeFile(redirect, "");
+    starts.mockClear();
+    const moved = await reader.read(rows, [], [upper], undefined, undefined, undefined, [
+      { ...publishing[0]!, headRefName: "feat" },
+    ]);
+    expect(checkoutStarts()).toContain(upper);
+    expect(moved.stacks[0]?.name).toBe("feat");
+    expect(moved.stacks[0]?.key).not.toBe(local.stacks[0]?.key);
+  });
+
   it.skipIf(process.platform === "win32")("skips ordinary unrelated checkouts for explicitly selected packaged Git while matching the live Git projection", async () => {
     const { sandbox, executable } = await packagedGitFixture();
     const stacked = path.join(sandbox, "stacked");
@@ -114,6 +299,15 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
       expect(checkoutReads()).toContain(missing);
       expect(checkoutReads().filter((cwd) => paths.includes(cwd))).toEqual([]);
     }), { numRuns: 3, examples: [[[unrelated, nested]]] });
+
+    const scopedRows = [layer, row(unrelated, "unrelated")];
+    process.env.PWRAGENT_GIT_PATH = wrapper;
+    const scopedOracle = await new StackReader().read(scopedRows, [], [stacked]);
+    starts.mockClear();
+    process.env.PWRAGENT_GIT_PATH = executable;
+    const scoped = await new StackReader().read(scopedRows, [], [stacked]);
+    expect(scoped).toEqual(scopedOracle);
+    expect(checkoutReads()).toEqual([stacked]);
 
     // A wrapper can discover the stack from a path with no catalog of its own.
     await writeFile(wrapper, [
@@ -164,6 +358,109 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     expect((await reader.read(unrelatedRows, [])).stacks[0]?.repository).toBe("github.com:fixture/unrelated");
   });
 
+  it.skipIf(process.platform === "win32")("budgets absent Auto-fix checkouts and rechecks a path restored during admission", async () => {
+    const { sandbox, executable } = await packagedGitFixture();
+    vi.stubEnv("PWRAGENT_GIT_PATH", executable);
+    const stacked = path.join(sandbox, "stacked");
+    await mkdir(stacked);
+    initialize(stacked);
+    await writeCatalog(stacked, "stacked");
+    const missing = path.join(sandbox, "missing");
+    const dangling = path.join(sandbox, "dangling");
+    await symlink(path.join(sandbox, "unresolved"), dangling);
+    const attached = path.join(sandbox, "attached");
+    const provenance = path.join(sandbox, "provenance");
+    const other = path.join(sandbox, "other");
+    const sibling = path.join(sandbox, "sibling");
+    const unrelatedPr: PrSummary = { provider: "github.com", org: "fixture", repo: "other", number: 1,
+      state: "passing", url: "https://github.com/fixture/other/pull/1", linkedDirectoryPaths: [provenance] };
+    const multi = row(other, "multi");
+    multi.linkedDirectories.push(...row(sibling, "sibling").linkedDirectories);
+    const rows = [row(stacked, "anchor"), row(missing, "missing"), row(dangling, "dangling"),
+      row(dangling + "/", "unresolved-with-slash"), row(provenance, "provenance"), multi,
+      { ...row(attached, "attached"), prs: [unrelatedPr] }];
+    const launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => launches.mockRestore());
+    const checkouts = () => launches.mock.calls.flatMap(([cwd, , purpose]) => purpose === "stack-checkout" ? [cwd] : []);
+    const reader = new StackReader();
+    const read = (activity?: () => Promise<StackThreadActivity>) => reader.read(rows, [], [stacked], activity,
+      new StackReadObservation({}, { source: "auto-fix" }));
+
+    const live = await new StackReader().read(rows, [], [stacked]);
+    launches.mockClear();
+    vi.mocked(lstat).mockClear();
+    expect(await read()).toEqual(live);
+    expect(checkouts().sort()).toEqual([stacked, dangling, dangling + "/", attached, provenance, other, sibling].sort());
+    const missingProbes = () => vi.mocked(lstat).mock.calls.filter(([file]) => file === missing).length;
+    expect(missingProbes()).toBe(2);
+    launches.mockClear();
+    vi.mocked(lstat).mockClear();
+    expect(await read()).toEqual(live);
+    expect(checkouts()).not.toContain(missing);
+    expect(missingProbes()).toBe(2);
+    launches.mockClear();
+
+    let restored = false;
+    const admission = await read(async () => {
+      if (!restored) {
+        await symlink(stacked, missing);
+        restored = true;
+      }
+      return {};
+    });
+    expect(restored).toBe(true);
+    expect(checkouts()).toContain(missing);
+    expect(admission).toEqual(await new StackReader().read(rows, [], [stacked]));
+  });
+
+  it("prunes unrelated and absent sidebar checkouts with a configured Git", async () => {
+    const { sandbox, executable } = await packagedGitFixture();
+    const stacked = path.join(sandbox, "stacked");
+    const unrelated = path.join(sandbox, "unrelated");
+    const missing = path.join(sandbox, "missing");
+    for (const cwd of [stacked, unrelated]) {
+      await mkdir(cwd);
+      initialize(cwd);
+    }
+    await writeCatalog(stacked, "stacked");
+    // An explicit Git selection in development is external to any package.
+    configureBundledGit(undefined);
+    vi.stubEnv("PWRAGENT_GIT_PATH", executable);
+    const rows = [stacked, unrelated, missing].map((cwd) => ({ ...row(cwd, cwd), gitBranch: "feat" }));
+    const oracle = await new StackReader().read(rows, []);
+    expect(oracle.stacks.map((stack) => stack.repository)).toEqual(["github.com:fixture/stacked"]);
+
+    const starts = vi.spyOn(gitExecutable, "runGitCommand");
+    onTestFinished(() => starts.mockRestore());
+    const checkouts = () => starts.mock.calls.flatMap(([cwd, args]) =>
+      args.includes("--show-toplevel") ? [cwd] : []);
+    const reader = new StackReader();
+    const sidebar = () => reader.read(rows, [], undefined, undefined, new StackReadObservation({}, { source: "sidebar" }));
+    expect(await sidebar()).toEqual(oracle);
+    expect(checkouts()).toEqual([stacked]);
+    starts.mockClear();
+    expect(await sidebar()).toEqual(oracle);
+    expect(checkouts()).toEqual([]);
+
+    // A previous negative observation must not hide a newly created catalog.
+    await writeCatalog(unrelated, "unrelated");
+    expect((await sidebar()).stacks.map((stack) => stack.repository).sort()).toEqual([
+      "github.com:fixture/stacked", "github.com:fixture/unrelated",
+    ]);
+    expect(checkouts()).toEqual([unrelated]);
+
+    starts.mockClear();
+    await reader.read(rows, [], [missing]);
+    expect(checkouts()).toEqual([missing]);
+
+    // An explicit common directory still overrides the filesystem candidate.
+    vi.stubEnv("GIT_COMMON_DIR", path.join(stacked, ".git"));
+    starts.mockClear();
+    const overridden = await reader.read([rows[1]!], [], undefined, undefined, new StackReadObservation({}, { source: "sidebar" }));
+    expect(overridden.stacks.map((stack) => stack.repository)).toEqual(["github.com:fixture/stacked"]);
+    expect(checkouts()).toContain(unrelated);
+  });
+
   it.skipIf(process.platform === "win32")("admits a nested inferred stack only in the clone found by Git", async () => {
     const { sandbox, executable } = await packagedGitFixture();
     const outer = path.join(sandbox, "outer");
@@ -189,10 +486,11 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     const wrapper = path.join(sandbox, "git-wrapper");
     const quoted = "'" + executable.replaceAll("'", "'\\''") + "'";
     await writeFile(wrapper, `#!/bin/sh\nexec ${quoted} "$@"\n`, { mode: 0o700 });
-    const read = async (command: string) => {
-      process.env.PWRAGENT_GIT_PATH = command;
+    const read = async (command: string | undefined, source: "sidebar" | "unknown" = "unknown") => {
+      vi.stubEnv("PWRAGENT_GIT_PATH", command);
       const validated: string[] = [];
-      const projection = await new StackReader().read(rows, [], undefined, undefined, undefined, async (candidate) => {
+      const observation = new StackReadObservation({}, { source });
+      const projection = await new StackReader().read(rows, [], undefined, undefined, observation, async (candidate) => {
         validated.push(candidate.id);
         return candidate.prs;
       });
@@ -211,6 +509,11 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     expect(await read(executable)).toEqual(live);
     expect(starts.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout")
       .map(([cwd]) => cwd)).toEqual([inner]);
+    starts.mockClear();
+    expect(await read(wrapper, "sidebar")).toEqual(live);
+    expect(starts.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout")
+      .map(([cwd]) => cwd)).toEqual([inner]);
+    expect(await read(undefined, "sidebar")).toEqual(await read(undefined));
   });
 
   it("revalidates attachment checkouts without repeating Git on unrelated repositories", async () => {
@@ -360,6 +663,8 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     const sandbox = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-stack-ttl-default-")));
     restoreGit = isolateProcessGitEnvironment();
     const start = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    const realRunGit = gitExecutable.runGitCommand;
+    const runSpy = vi.spyOn(gitExecutable, "runGitCommand");
     try {
       const tracked = path.join(sandbox, "tracked");
       await mkdir(tracked, { recursive: true });
@@ -373,12 +678,19 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
       ];
 
       process.env.PWRAGENT_GIT_PATH = await gitExecutable.resolveGitExecutable();
-      const probedPaths = () => start.mock.calls.filter(([, args]) => args[0] === "rev-parse").map(([cwd]) => cwd);
       const oracle = await new StackReader().read([rows[0]!], []);
+      const missing = new Set(rows.slice(1).map((item) => item.linkedDirectories[0]!.path));
+      // The budget depends on the missing-path answer. Keep the tracked
+      // checkout live and model the same Git error for the 17 absent paths.
+      runSpy.mockImplementation(async (cwd, args, options) => {
+        if (args[0] === "rev-parse" && missing.has(cwd)) throw missingCheckoutError(cwd);
+        return await realRunGit(cwd, args, options);
+      });
+      const probedPaths = () => runSpy.mock.calls.filter(([, args]) => args[0] === "rev-parse").map(([cwd]) => cwd);
 
       let now = 0;
       const reader = new StackReader(() => now);
-      start.mockClear();
+      runSpy.mockClear();
       const cold = await reader.read(rows, []);
       expect(cold.stacks).toEqual(oracle.stacks);
       expect(probedPaths()).toHaveLength(totalDirs);
@@ -386,7 +698,7 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
       // Expire all cached entries at once: one background pass must cap
       // synchronous TTL revalidations at the default budget (16).
       now += 31_000;
-      start.mockClear();
+      runSpy.mockClear();
       const firstRefresh = await reader.read(rows, []);
       expect(firstRefresh.stacks).toEqual(oracle.stacks);
       const firstPass = probedPaths();
@@ -395,13 +707,15 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
       // Another long gap expires even the just-refreshed entries. The last
       // two must still get slots on the second pass.
       now += 31_000;
-      start.mockClear();
+      runSpy.mockClear();
       const secondRefresh = await reader.read(rows, []);
       expect(secondRefresh.stacks).toEqual(oracle.stacks);
       const secondPass = probedPaths();
       expect(secondPass).toHaveLength(16);
       expect(new Set([...firstPass, ...secondPass])).toEqual(new Set(rows.map((item) => item.linkedDirectories[0]!.path)));
+      expect(start.mock.calls.filter(([cwd]) => missing.has(cwd))).toHaveLength(0);
     } finally {
+      runSpy.mockRestore();
       start.mockRestore();
       await rm(sandbox, { recursive: true, force: true });
     }

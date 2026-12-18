@@ -5,6 +5,7 @@ import {
   canClaimAgentReview,
   claimAgentReviewBudget,
   rearmAgentReviewBudget,
+  recordAgentReviewRepair,
   type AgentReviewBudget,
   type AgentReviewRefusal,
 } from "../agent-review-admission.js";
@@ -13,7 +14,8 @@ import {
  * Model-based test of the agent review admission guard across:
  * - Genuine operator turns (desktop / federation / messaging)
  * - Review-fix turns (automatic Auto-fix and Review card Auto-fix / Fix)
- * - Automated wakes (PR watch wakes, agent handoffs)
+ * - Automated wakes (PR watch wakes, scheduled follow-ups, agent handoffs)
+ * - Dynamic repair transitions (any live turn addressing a finding)
  * - Multiple processes sharing one persisted profile budget
  * - Process restarts (clearing per-process in-memory caches)
  * - Wall-clock ties (+0 ms) and backward NTP steps (-5 ms)
@@ -23,12 +25,15 @@ import {
  * 1. Between genuine non-review-fix operator turns, at most AGENT_REVIEW_LIMIT
  *    agent-requested reviews are admitted — regardless of new commits/diffs,
  *    CI wakes, review-fix turns, restarts, shared-profile peers, or clock jitter.
- * 2. Review-fix turns never reset the allowance and never admit `start_review`.
+ * 2. Review-fix turns never reset the allowance, never admit `start_review`,
+ *    and lock further non-operator `start_review` calls (`after_repair`) until
+ *    the next genuine non-review-fix operator turn.
  * 3. Duplicate review in the same turn is always refused (`duplicate_turn`).
  * 4. Duplicate immutable diff across turns since the last genuine operator turn
  *    is always refused (`duplicate_diff`).
- * 5. A genuine non-review-fix operator turn always rearms the allowance, even
- *    on a same-millisecond clock tie or backward wall-clock step.
+ * 5. A genuine non-review-fix operator turn always rearms the allowance and
+ *    clears any repair lock, even on a same-millisecond clock tie or backward
+ *    wall-clock step.
  */
 
 const THREAD = { backend: "codex" as const, threadId: "thread-1" };
@@ -44,6 +49,7 @@ type Model = {
   /** True when the current operator turn's eager rearm failed transiently and will retry on same-turn claim. */
   currentOperatorPendingRearm: boolean;
   admittedSinceOperator: number;
+  lockedAfterRepair: boolean;
   claimedTurns: Set<string>;
   claimedDiffs: Set<string>;
 };
@@ -67,6 +73,11 @@ function observeOperatorOnReal(
   const next = rearmAgentReviewBudget(real.persisted, { turnId, observedAt });
   if (next) real.persisted = next;
   real.observedOperatorTurnId[proc] = turnId;
+}
+
+function observeRepairOnReal(real: Real, turnId: string): void {
+  const next = recordAgentReviewRepair(real.persisted, turnId);
+  if (next) real.persisted = next;
 }
 
 function claimOnReal(
@@ -113,13 +124,14 @@ class GenuineOperatorTurn implements fc.Command<Model, Real> {
     model.currentTurnId = turnId;
     model.currentTurnKind = "operator";
     // When eager rearm persistence fails transiently, the guard fails closed
-    // (preserving prior persisted attempts) unless the same operator turn later
-    // calls start_review and retries persistence atomically.
+    // (preserving prior persisted attempts and repair lock) unless the same
+    // operator turn later calls start_review and retries persistence atomically.
     if (this.transientPersistFailure) {
       model.currentOperatorPendingRearm = true;
     } else {
       model.currentOperatorPendingRearm = false;
       model.admittedSinceOperator = 0;
+      model.lockedAfterRepair = false;
       model.claimedTurns.clear();
       model.claimedDiffs.clear();
     }
@@ -136,11 +148,16 @@ class NonResettingTurn implements fc.Command<Model, Real> {
     readonly clockDelta: number,
   ) {}
   check(): boolean { return true; }
-  run(model: Model): void {
+  run(model: Model, real: Real): void {
     model.clock = Math.max(1, model.clock + this.clockDelta);
-    model.currentTurnId = `${this.kind}-${model.nextTurnId++}`;
+    const turnId = `${this.kind}-${model.nextTurnId++}`;
+    model.currentTurnId = turnId;
     model.currentTurnKind = this.kind;
     model.currentOperatorPendingRearm = false;
+    if (this.kind === "review-fix-card" || this.kind === "auto-fix") {
+      model.lockedAfterRepair = true;
+      observeRepairOnReal(real, turnId);
+    }
   }
   toString(): string {
     return `turn(${this.kind}, dt=${this.clockDelta})`;
@@ -169,6 +186,7 @@ class AgentStartReview implements fc.Command<Model, Real> {
     if (model.currentTurnKind === "operator" && model.currentOperatorPendingRearm) {
       model.currentOperatorPendingRearm = false;
       model.admittedSinceOperator = 0;
+      model.lockedAfterRepair = false;
       model.claimedTurns.clear();
       model.claimedDiffs.clear();
     }
@@ -177,10 +195,12 @@ class AgentStartReview implements fc.Command<Model, Real> {
       expected = "review_fix_turn";
     } else if (model.claimedTurns.has(turnId)) {
       expected = "duplicate_turn";
-    } else if (this.diff !== undefined && model.claimedDiffs.has(this.diff)) {
-      expected = "duplicate_diff";
     } else if (model.admittedSinceOperator >= AGENT_REVIEW_LIMIT) {
       expected = "limit";
+    } else if (model.lockedAfterRepair) {
+      expected = "after_repair";
+    } else if (this.diff !== undefined && model.claimedDiffs.has(this.diff)) {
+      expected = "duplicate_diff";
     }
 
     const actual = claimOnReal(real, this.proc, turnId, model.currentTurnKind, this.diff, model.clock);
@@ -232,6 +252,7 @@ function setup(): { model: Model; real: Real } {
       currentTurnKind: "agent-handoff",
       currentOperatorPendingRearm: false,
       admittedSinceOperator: 0,
+      lockedAfterRepair: false,
       claimedTurns: new Set(),
       claimedDiffs: new Set(),
     },
@@ -243,7 +264,7 @@ function setup(): { model: Model; real: Real } {
 }
 
 describe("agent review admission model", () => {
-  it("enforces review cap, dedup, review-fix refusal, and operator rearm across restarts, peers, and clock jitter", () => {
+  it("enforces review cap, repair lock, dedup, review-fix refusal, and operator rearm across restarts, peers, and clock jitter", () => {
     fc.assert(
       fc.property(commandsArb, (cmds) => {
         fc.modelRun(setup, cmds);
@@ -286,6 +307,35 @@ describe("agent review admission model", () => {
     expect(rearmAgentReviewBudget(legacy, { turnId: "op-legacy" })).toBeUndefined();
     expect(canClaimAgentReview(legacy, { turnId: "auto-4", diff: "d4" })).toBe("limit");
     const rearmed = rearmAgentReviewBudget(legacy, { turnId: "op-next" });
-    expect(rearmed).toEqual({ operatorTurnId: "op-next", attempts: [] });
+    expect(rearmed).toEqual({ operatorTurnId: "op-next", attempts: [],
+      beforeOperatorTurn: { operatorTurnId: "op-legacy", attempts: legacy.attempts },
+    });
+  });
+
+  it("restores an earlier window and locks after repair when the repair owns the current operator boundary", () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: AGENT_REVIEW_LIMIT }), fc.boolean(), (count, queuedReview) => {
+      const prior: AgentReviewBudget = {
+        operatorTurnId: "earlier-operator",
+        attempts: Array.from({ length: count }, (_, index) => ({ turnId: `attempt-${index}` })),
+      };
+      const reset = rearmAgentReviewBudget(prior, { turnId: "repair" });
+      const pending = queuedReview ? claimAgentReviewBudget(reset, {
+        backend: "codex", threadId: "thread", turnId: "repair", isOperatorTurn: true,
+      }) : reset;
+      if (!pending || typeof pending === "string") throw new Error("Expected the provisional window");
+      const reloaded: AgentReviewBudget = JSON.parse(JSON.stringify(pending));
+      const locked = recordAgentReviewRepair(reloaded, "repair");
+      expect(locked).toEqual({ ...prior, lockedAfterRepair: true });
+      // Recording another repair while already locked writes nothing.
+      expect(recordAgentReviewRepair(locked, "later-repair")).toBeUndefined();
+      // A later non-operator wake that ran on top of reloaded keeps its attempt and becomes locked.
+      const next = claimAgentReviewBudget(reloaded, { backend: "codex", threadId: "thread", turnId: "later-wake" });
+      if (typeof next === "string") throw new Error("Expected admission for the later wake");
+      expect(recordAgentReviewRepair(next, "later-wake")).toEqual({
+        operatorTurnId: "repair",
+        attempts: next.attempts,
+        lockedAfterRepair: true,
+      });
+    }));
   });
 });

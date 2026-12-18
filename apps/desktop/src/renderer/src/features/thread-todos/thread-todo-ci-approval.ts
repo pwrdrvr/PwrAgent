@@ -18,7 +18,11 @@ export function threadTodoCiApprovalTitle(approvals: readonly ThreadTodoCiApprov
 export function confirmCiApprovalText(approval: ThreadTodoCiApproval, remote: boolean): string {
   const run = [`run #${approval.runId}`, approval.attempt ? `attempt ${approval.attempt}` : undefined,
     approval.headSha?.slice(0, 12)].filter(Boolean).join(", ");
-  return `Approve ${approval.environments.join(", ")} for ${approval.repository} ${run}? `
-    + "PwrAgent checks GitHub again first and approves only if nothing changed. "
+  return `Approve ${approval.environments.join(", ")} for ${approval.repository} ${run}? ${ciApprovalCheckText(remote)}`;
+}
+
+/** How an approval is sent, and whose it is on GitHub. */
+export function ciApprovalCheckText(remote: boolean): string {
+  return "PwrAgent checks GitHub again first and approves only if nothing changed. "
     + (remote ? "GitHub records the approval for the account signed in on the card's PwrAgent." : "GitHub records the approval as yours.");
 }

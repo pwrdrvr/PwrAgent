@@ -4,22 +4,36 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { DesktopGlabDiscoverySnapshot } from "@pwragent/shared/contracts/settings";
-import type { GlabStatus, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { GlabStatus, PrMergeMethod, PrSummary, ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
+import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
 import { FORGE_PRODUCTS } from "@pwragent/shared/forge-product";
+import { describeMergeQueueState, isMergeQueueActive } from "@pwragent/shared/pr-merge-queue";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGlabCommands } from "../settings/glab-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { assertGitLabStackMergeAllowed } from "../stacks/gitlab-stack-merge";
+import type { GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 import { resolveGitLabReposForDirectory } from "./git-remote";
+import { ForgeReadError } from "./forge-tool-contract";
 import { FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
+import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import type { GitLabTerminalPayload } from "./pr-terminal-details";
 import { gitlabMergeTrainStatus } from "./pr-merge-queue";
 import { readsHandsOffLabels } from "./hands-off-label-repositories";
+import type { ThreadPullRequestMergeResult } from "./thread-pull-request-merge";
 
 const execFileAsync = promisify(execFile);
 /** How long a project whose merge train setting could not be read waits before it is asked again. */
 const MERGE_TRAIN_RETRY_MS = 60 * 60_000;
 const GRAPHQL_COMPATIBILITY_RETRY_MS = 60 * 60_000;
 const DEFERRED_OBSERVATION_TTL_MS = 60_000;
+/** Diff stats are read once per MR head; this many heads stay remembered. */
+const MAX_DIFF_STATS = 512;
+/** How long a head whose diff stats could not be read waits before it is asked again. */
+const DIFF_STATS_RETRY_MS = 10 * 60_000;
+/** GitLab prepares a pushed head's diff in seconds; ask again soon, not in ten minutes. */
+const DIFF_STATS_PREPARING_RETRY_MS = 60_000;
 const MAX_DEFERRED_OBSERVATIONS = 64;
 /** Concurrent `glab` subprocesses admitted at once. */
 const API_CONCURRENCY = 3;
@@ -46,6 +60,14 @@ function readGitLabErrorReason(body: string): string | undefined {
 }
 
 /** Parse only transport metadata; raw CLI errors may contain credentials. */
+function gitLabRetryDeadline(status: number, headers: string): number | undefined {
+  const now = Date.now();
+  const retry = headers.match(/^retry-after:\s*([^\r\n]+)/im)?.[1];
+  const delay = retry && Number.isFinite(Number(retry)) ? now + Number(retry) * 1000 : Date.parse(retry ?? "");
+  const reset = Number(headers.match(/^(?:ratelimit-reset|x-ratelimit-reset):\s*(\d+)/im)?.[1]) * 1000;
+  return status === 429 ? Math.max(now + 60_000, reset || 0, delay || 0) : delay || undefined;
+}
+
 function readApiBody(output: string): string {
   const status = output.match(/^HTTP\/[\d.]+ (\d{3})[^\r\n]*\r?\n/i);
   if (!status) return output;
@@ -53,11 +75,7 @@ function readApiBody(output: string): string {
   const header = boundary ? output.slice(0, boundary.index) : output;
   const code = Number(status[1]);
   if (code >= 400) {
-    const retry = header.match(/^retry-after:\s*([^\r\n]+)/im)?.[1];
-    const delay = retry && Number.isFinite(Number(retry)) ? Date.now() + Number(retry) * 1000 : Date.parse(retry ?? "");
-    const reset = Number(header.match(/^(?:ratelimit-reset|x-ratelimit-reset):\s*(\d+)/im)?.[1]) * 1000;
-    const retryAt = code === 429 ? Math.max(Date.now() + 60_000, reset || 0, delay || 0) : delay || undefined;
-    throw new GitLabReadError(code, retryAt);
+    throw new GitLabReadError(code, gitLabRetryDeadline(code, header));
   }
   return boundary ? output.slice(boundary.index! + boundary[0].length) : output;
 }
@@ -72,10 +90,24 @@ export type GitLabPollRequest = {
 };
 
 type GitLabPollRoute = { command: string; takeToken: () => boolean };
-type GitLabActiveRequest = { pending: Promise<unknown>; startedAt: number };
+type GitLabApiOptions = {
+  reportFailure?: boolean;
+  signal?: AbortSignal;
+  raw?: boolean;
+  includeHeaders?: boolean;
+  poll?: GitLabPollRoute;
+  query?: string;
+  onStarted?: (startedAt: number) => void;
+  /** Budgeted like a status read, but its failure says nothing about the host. */
+  quiet?: boolean;
+};
 
-class GitLabBudgetDeferred extends Error {
+export class GitLabBudgetDeferred extends Error {
   constructor() { super("PR status refresh budget is temporarily exhausted."); }
+}
+
+function gitLabAdmissionDeferred(error: unknown): boolean {
+  return error instanceof GitLabBudgetDeferred || error instanceof ForgeRequestQueueFull;
 }
 
 function providerRetryAt(error: unknown): number | undefined {
@@ -98,6 +130,40 @@ export function parseGitLabMrUrl(value: string): GitLabRef | undefined {
   }
 }
 
+/**
+ * Parse a GitLab MR URL for an explicit merge action, allowing web tab
+ * subpaths (e.g. `/diffs`, `/commits`) while keeping `parseGitLabMrUrl`'s
+ * HTTPS, no-credentials, and non-github.com checks.
+ */
+function parseGitLabMrMergeUrl(value: string): GitLabRef | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.hostname === "github.com") return undefined;
+    const match = url.pathname.match(/^\/(.+?)\/(?:-\/)?merge_requests\/(\d+)(?:\/.*)?$/);
+    if (!match) return undefined;
+    const parts = match[1]!.split("/");
+    const repo = parts.pop();
+    const number = Number(match[2]);
+    if (!repo || !parts.length || parts.some((part) => !part) || !Number.isSafeInteger(number) || number < 1) return undefined;
+    return { host: url.host.toLowerCase(), owner: parts.join("/"), repo, number };
+  } catch {
+    return undefined;
+  }
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error: unknown) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 export type GitLabMrPayload = {
   iid: number;
   web_url: string;
@@ -114,8 +180,96 @@ export type GitLabMrPayload = {
   closed_at?: string;
   /** REST sends label names; the poll sends them only when it asked. */
   labels?: string[];
+  /** REST detail includes whether the authenticated user can merge this MR. */
+  user?: { can_merge?: boolean | null } | null;
   head_pipeline?: { status?: string; web_url?: string; sha?: string; ref?: string; project_id?: number } | null;
+  /**
+   * GraphQL only: GitLab's REST detail has no line counts. Null when the poll
+   * asked and GitLab had none yet, so the observation needs no read of its own.
+   */
+  diff_stats?: GitLabDiffStats | null;
 };
+
+/** GitLab's `diffStatsSummary` and `commitCount`, under `PrSummary`'s names. */
+export type GitLabDiffStats = {
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  commitCount?: number;
+};
+
+type GitLabDiffStatsNode = {
+  diffHeadSha?: string | null;
+  commitCount?: number | null;
+  diffStatsSummary?: { additions?: number | null; deletions?: number | null; fileCount?: number | null } | null;
+};
+
+function readGitLabCount<K extends keyof GitLabDiffStats>(value: unknown, key: K): Partial<Record<K, number>> {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return {};
+  return { [key]: Math.trunc(value) } as Record<K, number>;
+}
+
+/**
+ * All or nothing, keyed on the line counts. GitLab answers null while it
+ * prepares a new head's diff; a card that showed part of the diff, or a
+ * commit count one read and not the next, would misstate it.
+ */
+export function readGitLabDiffStats(node: GitLabDiffStatsNode): GitLabDiffStats | undefined {
+  const summary = node.diffStatsSummary;
+  const additions = readGitLabCount(summary?.additions, "additions");
+  const deletions = readGitLabCount(summary?.deletions, "deletions");
+  if (additions.additions === undefined || deletions.deletions === undefined) return undefined;
+  return {
+    ...additions,
+    ...deletions,
+    ...readGitLabCount(summary?.fileCount, "changedFiles"),
+    ...readGitLabCount(node.commitCount, "commitCount"),
+  };
+}
+
+function diffStatsKey(host: string, project: string, iid: number, head: string): string {
+  return JSON.stringify([host.toLowerCase(), project.toLowerCase(), iid, head]);
+}
+
+type GitLabDiffStatsGraphql = {
+  data?: { project?: { mergeRequest?: GitLabDiffStatsNode | null } | null };
+  errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+};
+
+/** The single-MR read for an observation the poll did not supply stats for. */
+export function diffStatsQuery(project: string, iid: number): string {
+  return `query PwrAgentMergeRequestDiffStats {
+    project(fullPath: ${JSON.stringify(project)}) {
+      mergeRequest(iid: ${JSON.stringify(String(iid))}) {
+        diffHeadSha commitCount diffStatsSummary { additions deletions fileCount }
+      }
+    }
+  }`;
+}
+
+type GitLabProjectMergeSettings = {
+  mergeTrainsEnabled: boolean;
+  allowedMergeMethods?: PrMergeMethod[];
+};
+
+function readGitLabAllowedMergeMethods(squashOption: unknown): PrMergeMethod[] | undefined {
+  if (squashOption === "never") return ["merge"];
+  if (squashOption === "always") return ["squash"];
+  if (squashOption === "default_on" || squashOption === "default_off") return ["squash", "merge"];
+  return undefined;
+}
+
+type GitLabThreadMergeObserver = (
+  thread: ThreadPullRequestMergeTarget,
+  url: string,
+  run: () => Promise<ThreadPullRequestMergeResult>,
+) => Promise<ThreadPullRequestMergeResult>;
+
+let observeGitLabThreadMerge: GitLabThreadMergeObserver | undefined;
+
+export function setGitLabThreadMergeObserver(observer: GitLabThreadMergeObserver | undefined): void {
+  observeGitLabThreadMerge = observer;
+}
 
 type GitLabObservation = {
   payload: GitLabMrPayload;
@@ -126,11 +280,14 @@ type GitLabObservation = {
 
 function compactMrPayload(payload: GitLabMrPayload): GitLabMrPayload {
   const { iid, web_url, state, title, draft, source_branch, target_branch, sha,
-    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, head_pipeline } = payload;
+    detailed_merge_status, has_conflicts, created_at, merged_at, closed_at, labels, user, head_pipeline,
+    diff_stats } = payload;
   return {
     iid, web_url, state, title, draft, source_branch, target_branch, sha,
     detailed_merge_status, has_conflicts, created_at, merged_at, closed_at,
+    ...(diff_stats !== undefined ? { diff_stats: diff_stats && { ...diff_stats } } : {}),
     ...(Array.isArray(labels) ? { labels: labels.filter((label) => typeof label === "string") } : {}),
+    ...(typeof user?.can_merge === "boolean" ? { user: { can_merge: user.can_merge } } : {}),
     head_pipeline: head_pipeline ? {
       status: head_pipeline.status, sha: head_pipeline.sha, ref: head_pipeline.ref,
       project_id: head_pipeline.project_id, web_url: head_pipeline.web_url,
@@ -152,8 +309,11 @@ type GitLabPollNode = {
   createdAt: string;
   mergedAt: string | null;
   closedAt: string | null;
+  commitCount?: number | null;
+  diffStatsSummary?: { additions?: number | null; deletions?: number | null; fileCount?: number | null } | null;
   /** Asked for only in a project a hands-off label rule names. */
   labels?: { nodes?: Array<{ title?: string | null } | null> | null } | null;
+  userPermissions?: { canMerge?: boolean | null } | null;
   headPipeline: {
     status: string; sha: string | null; ref: string | null; path: string | null;
     project: { id: string } | null;
@@ -186,6 +346,8 @@ export function pollQuery(
 ): string {
   // GitLab 19.4 charges an IID-filtered connection by first as well as field
   // cost. The eight-node cap leaves room in its default complexity budget.
+  // Measured on gitlab.com: 67 of 250 points with the diff stats (58 without),
+  // 66 for a labeled four-node page.
   const iids = JSON.stringify(refs.map((ref) => String(ref.number)));
   return `query PwrAgentMergeRequestStatus {
     project(fullPath: ${JSON.stringify(project)}) {
@@ -193,9 +355,11 @@ export function pollQuery(
         pageInfo { hasNextPage endCursor }
         nodes {
           iid webUrl state title draft sourceBranch targetBranch diffHeadSha
-          detailedMergeStatus conflicts createdAt mergedAt closedAt${withLabels
+          detailedMergeStatus conflicts createdAt mergedAt closedAt commitCount
+          diffStatsSummary { additions deletions fileCount }${withLabels
             ? `\n          labels(first: ${GITLAB_POLL_LABELS_FIRST}) { nodes { title } }`
             : ""}
+          userPermissions { canMerge }
           headPipeline { status sha ref path project { id } }
         }
       }
@@ -234,10 +398,14 @@ function toPolledMr(node: GitLabPollNode, ref: GitLabRef): GitLabMrPayload | und
     ...(node.labels ? {
       labels: (node.labels.nodes ?? []).flatMap((label) => typeof label?.title === "string" ? [label.title] : []),
     } : {}),
+    ...(typeof node.userPermissions?.canMerge === "boolean"
+      ? { user: { can_merge: node.userPermissions.canMerge } }
+      : {}),
     head_pipeline: {
       sha: pipeline.sha, status, ref: pipeline.ref ?? undefined,
       web_url: pipelineUrl, project_id: projectId ? Number(projectId) : undefined,
     },
+    diff_stats: readGitLabDiffStats(node) ?? null,
   };
 }
 
@@ -281,6 +449,7 @@ export function parseGitLabMr(payload: GitLabMrPayload, pipelineSourceHeadSha?: 
     reviewState: payload.draft ? "draft" : "ready_for_review",
     mergeState: payload.has_conflicts || merge === "conflict" ? "conflicting"
       : merge === "mergeable" ? "mergeable" : "unknown",
+    ...(typeof payload.user?.can_merge === "boolean" ? { viewerCanMerge: payload.user.can_merge } : {}),
     failedCheckUrl: checkState === "failing" ? pipeline?.web_url : undefined,
     createdAt: timestamp(payload.created_at),
     mergedAt: lifecycleState === "merged" ? timestamp(payload.merged_at) : undefined,
@@ -297,7 +466,8 @@ export type GitLabPrFetcherOptions = {
   discover?: () => Promise<DesktopGlabDiscoverySnapshot>;
   run?: (command: string, args: string[]) => Promise<string>;
   resolveRepos?: typeof resolveGitLabReposForDirectory;
-  tryTakeRequestToken?: () => boolean;
+  isEnabled?: () => boolean;
+  tryTakeRequestToken?: (host?: string) => boolean;
   getObservationTimestamp?: () => number;
   /** Attachment uploads only; every other request goes through glab. */
   fetch?: typeof fetch;
@@ -320,15 +490,18 @@ export class GitLabPrFetcher {
 
   private discovery?: { at: number; pending: Promise<DesktopGlabDiscoverySnapshot> };
   private readonly statuses = new Map<string, { at: number; pending: Promise<GlabStatus> }>();
-  private readonly requests = new Map<string, GitLabActiveRequest>();
+  private readonly requests = new Map<string, Promise<{ value: unknown; startedAt: number }>>();
+  private readonly readSlotsByHost = new Map<string, ForgeRequestSlots>();
+  private readonly writeSlotsByHost = new Map<string, ForgeRequestSlots>();
   private deferredObservations = new Map<string, GitLabObservation>();
   private readonly retryAt = new Map<string, number>();
   private readonly graphqlUnavailableUntil = new Map<string, number>();
   private requestSequence = 0;
-  private activeWrites = 0;
   private readonly tokens = new Map<string, { at: number; token: string }>();
-  private readonly mergeTrains = new Map<string, Promise<boolean | undefined>>();
-  private readonly mergeTrainRetryAt = new Map<string, number>();
+  private readonly projectMergeSettings = new Map<string, Promise<GitLabProjectMergeSettings | undefined>>();
+  private readonly projectMergeSettingsRetryAt = new Map<string, number>();
+  /** Keyed by MR and head: stats change only with a new head. */
+  private readonly diffStats = new Map<string, GitLabDiffStats | { retryAt: number }>();
   private readonly options: GitLabPrFetcherOptions;
 
   constructor(options: GitLabPrFetcherOptions = {}) {
@@ -346,9 +519,10 @@ export class GitLabPrFetcher {
     // A re-check follows a sign-in change; never upload with the previous account's token.
     this.tokens.clear();
     this.graphqlUnavailableUntil.clear();
+    this.diffStats.clear();
     this.deferredObservations = new Map();
-    this.mergeTrains.clear();
-    this.mergeTrainRetryAt.clear();
+    this.projectMergeSettings.clear();
+    this.projectMergeSettingsRetryAt.clear();
   }
 
   private discover(): Promise<DesktopGlabDiscoverySnapshot> {
@@ -374,16 +548,25 @@ export class GitLabPrFetcher {
   async writeApi<T>(host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/i.test(host) || host === "github.com") throw new Error("Invalid GitLab hostname.");
+    this.assertEnabled(host);
+    this.assertCooldownElapsed(host);
     const command = (await this.discover()).selectedCommand;
     if (!command) throw new Error("GitLab CLI is unavailable. Install glab or select its path in Settings → Git.");
-    if (this.activeWrites >= API_CONCURRENCY) throw new Error("GitLab request concurrency limit reached.");
-    if (this.options.tryTakeRequestToken && !this.options.tryTakeRequestToken()) throw new Error("PR status refresh budget is temporarily exhausted.");
-    this.activeWrites++;
+    return await this.slotsFor(this.writeSlotsByHost, host).run(signal, () => this.runWrite<T>(command, host, endpoint, method, body, signal));
+  }
+
+  private async runWrite<T>(command: string, host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
+    this.assertEnabled(host);
+    this.assertCooldownElapsed(host);
     let dir: string | undefined;
     try {
       dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-glab-"));
       const file = path.join(dir, "body.json");
       await fs.writeFile(file, JSON.stringify(body ?? {}), { encoding: "utf8", mode: 0o600 });
+      signal?.throwIfAborted();
+      this.assertEnabled(host);
+      this.assertCooldownElapsed(host);
+      if (this.options.tryTakeRequestToken?.(host) === false) throw new GitLabBudgetDeferred();
       const args = ["api", "--hostname", host, "--method", method, "--include", "--header", "Content-Type: application/json", "--input", file, endpoint];
       let stdout = "";
       let answered = true;
@@ -407,12 +590,12 @@ export class GitLabPrFetcher {
       const code = status ? Number(status[1]) : 200;
       if (code >= 400) {
         const header = boundary ? stdout.slice(0, boundary.index) : stdout;
-        const reset = Number(header.match(/^(?:ratelimit-reset|x-ratelimit-reset):\s*(\d+)/im)?.[1]) * 1000;
-        throw new GitLabReadError(code, code === 429 ? Math.max(Date.now() + 60_000, reset || 0) : undefined, readGitLabErrorReason(responseBody));
+        const retryAt = gitLabRetryDeadline(code, header);
+        this.recordCooldown(host, retryAt);
+        throw new GitLabReadError(code, retryAt, readGitLabErrorReason(responseBody));
       }
       return (responseBody.trim() ? JSON.parse(responseBody) : null) as T;
     } finally {
-      this.activeWrites--;
       if (dir) await fs.rm(dir, { recursive: true, force: true });
     }
   }
@@ -468,95 +651,112 @@ export class GitLabPrFetcher {
     return this.api<T>(host, endpoint, { reportFailure: true, signal, raw, includeHeaders: true });
   }
 
-  private async api<T>(host: string, endpoint: string, options: {
-    reportFailure?: boolean;
-    signal?: AbortSignal;
-    raw?: boolean;
-    includeHeaders?: boolean;
-    poll?: GitLabPollRoute;
-    query?: string;
-    onStarted?: (startedAt: number) => void;
-  } = {}): Promise<T> {
+  private async api<T>(host: string, endpoint: string, options: GitLabApiOptions = {}): Promise<T> {
     const { reportFailure, signal, raw, poll, query, onStarted, includeHeaders = Boolean(poll) } = options;
     signal?.throwIfAborted();
     if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/i.test(host) || host === "github.com") {
       throw new Error("Invalid GitLab hostname.");
     }
+    // Sign-in probes are still available in Settings with integration off.
+    if (reportFailure) this.assertEnabled(host);
     const command = poll?.command ?? (await this.discover()).selectedCommand;
     if (!command) throw new Error("GitLab CLI is unavailable. Install glab or select its path in Settings → Git.");
     signal?.throwIfAborted();
     // Independently cancellable callers must not abort another caller's request.
     const route = `${command}\0${host}`;
     const key = JSON.stringify([route, endpoint, query, raw, includeHeaders, signal ? ++this.requestSequence : 0]);
-    for (;;) {
-      const existing = this.requests.get(key);
-      if (existing) {
-        onStarted?.(existing.startedAt);
-        return await existing.pending as T;
-      }
-      // Recheck after each wait. An active request may have set Retry-After
-      // while this page was waiting for a slot. A denied start costs no token.
-      const retryAt = this.retryAt.get(route);
-      if (retryAt !== undefined) {
-        if (retryAt > Date.now()) throw new GitLabReadError(429, retryAt);
-        this.retryAt.delete(route);
-      }
-      if (this.requests.size < API_CONCURRENCY) break;
-      // Only the scheduler's bounded batches wait. Manual and detail reads
-      // retain their existing concurrency behavior.
-      if (!poll) throw new Error("GitLab request concurrency limit reached.");
-      await Promise.race([...this.requests.values()].map(({ pending }) => pending.then(() => {}, () => {})));
+    let pending = this.requests.get(key);
+    if (!pending) {
+      this.assertCooldownElapsed(host);
+      pending = this.slotsFor(this.readSlotsByHost, host).run(signal, async () => {
+        // A request ahead of this one may have set Retry-After.
+        if (reportFailure) this.assertEnabled(host);
+        this.assertCooldownElapsed(host);
+        if (poll ? !poll.takeToken() : reportFailure && this.options.tryTakeRequestToken?.(host) === false) {
+          throw new GitLabBudgetDeferred();
+        }
+        const startedAt = this.options.getObservationTimestamp?.() ?? Date.now();
+        const value = await this.runRead(command, host, endpoint, { ...options, includeHeaders });
+        return { value, startedAt };
+      }).finally(() => { this.requests.delete(key); });
+      this.requests.set(key, pending);
     }
-    if (poll ? !poll.takeToken() : reportFailure && this.options.tryTakeRequestToken?.() === false) {
-      throw new GitLabBudgetDeferred();
-    }
-    const startedAt = this.options.getObservationTimestamp?.() ?? Date.now();
+    const { value, startedAt } = await pending;
     onStarted?.(startedAt);
-    const pending = (async () => {
-      try {
-        const args = ["api", "--hostname", host, "--method", query ? "POST" : "GET",
-          ...(includeHeaders ? ["--include"] : []), ...(query ? ["--raw-field", `query=${query}`] : []), endpoint];
-        const maxBytes = raw ? FORGE_LOG_MAX_BYTES : FORGE_JSON_MAX_BYTES;
-        const stdout = this.options.run
-          ? await this.options.run(command, args)
-          : (await execFileAsync(command, args, {
-            env: { ...buildPwrAgentChildProcessEnv(process.env), GLAB_CHECK_UPDATE: "0", GLAB_SEND_SURVEY: "0", GIT_TERMINAL_PROMPT: "0" },
-            signal,
-            timeout: 15_000,
-            maxBuffer: maxBytes + (includeHeaders ? 64 * 1024 : 0),
-            encoding: "utf8",
-          })).stdout;
-        const body = includeHeaders ? readApiBody(stdout) : stdout;
-        if (Buffer.byteLength(body, "utf8") > maxBytes) throw new GitLabReadError(413);
-        return (raw ? body : JSON.parse(body)) as T;
-      } catch (error) {
-        if (error && typeof error === "object" && "code" in error && error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new GitLabReadError(413);
-        let failure = error;
-        if (includeHeaders && error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string") {
-          try {
-            const body = readApiBody(error.stdout);
-            // Some glab versions exit nonzero for GraphQL errors in a 2xx
-            // response. Its data and structured errors are still usable.
-            if (query && /^HTTP\/[\d.]+ 2\d\d\b/i.test(error.stdout)) return JSON.parse(body) as T;
-          } catch (httpError) {
-            failure = httpError;
-          }
-        }
-        if (includeHeaders && failure instanceof GitLabReadError) {
-          if (failure.retryAt) this.retryAt.set(route, Math.max(this.retryAt.get(route) ?? 0, failure.retryAt));
-          throw failure;
-        }
-        const message = `GitLab request failed on ${host}. Check glab login, read_api permission, project access, and connectivity.`;
-        if (reportFailure) this.failures.set(host, message);
-        throw new Error(message);
-      }
-    })();
-    const active = { pending, startedAt };
-    this.requests.set(key, active);
+    return value as T;
+  }
+
+  private slotsFor(map: Map<string, ForgeRequestSlots>, host: string): ForgeRequestSlots {
+    const key = host.toLowerCase();
+    let slots = map.get(key);
+    if (!slots) {
+      slots = new ForgeRequestSlots(API_CONCURRENCY);
+      map.set(key, slots);
+    }
+    return slots;
+  }
+
+  private assertEnabled(host?: string): void {
+    if (this.options.isEnabled?.() === false) {
+      throw new ForgeReadError("provider_disabled", "GitLab is disabled in Settings → Git.");
+    }
+    if (host && !getForgeHostRegistry().isHostEnabled("gitlab", host)) {
+      throw new ForgeReadError("provider_disabled", `GitLab host ${host} is disabled in Settings → Git.`);
+    }
+  }
+
+  private assertCooldownElapsed(host: string): void {
+    const key = host.toLowerCase();
+    const retryAt = this.retryAt.get(key);
+    if (retryAt === undefined) return;
+    if (retryAt > Date.now()) throw new GitLabReadError(429, retryAt);
+    this.retryAt.delete(key);
+  }
+
+  private recordCooldown(host: string, retryAt: number | undefined): void {
+    if (retryAt === undefined) return;
+    const key = host.toLowerCase();
+    this.retryAt.set(key, Math.max(this.retryAt.get(key) ?? 0, retryAt));
+  }
+
+  private async runRead(command: string, host: string, endpoint: string, options: GitLabApiOptions): Promise<unknown> {
+    const { reportFailure, signal, raw, query, includeHeaders, quiet } = options;
     try {
-      return await pending;
-    } finally {
-      if (this.requests.get(key) === active) this.requests.delete(key);
+      const args = ["api", "--hostname", host, "--method", query ? "POST" : "GET",
+        ...(includeHeaders ? ["--include"] : []), ...(query ? ["--raw-field", `query=${query}`] : []), endpoint];
+      const maxBytes = raw ? FORGE_LOG_MAX_BYTES : FORGE_JSON_MAX_BYTES;
+      const stdout = this.options.run
+        ? await this.options.run(command, args)
+        : (await execFileAsync(command, args, {
+          env: { ...buildPwrAgentChildProcessEnv(process.env), GLAB_CHECK_UPDATE: "0", GLAB_SEND_SURVEY: "0", GIT_TERMINAL_PROMPT: "0" },
+          signal,
+          timeout: 15_000,
+          maxBuffer: maxBytes + (includeHeaders ? 64 * 1024 : 0),
+          encoding: "utf8",
+        })).stdout;
+      const body = includeHeaders ? readApiBody(stdout) : stdout;
+      if (Buffer.byteLength(body, "utf8") > maxBytes) throw new GitLabReadError(413);
+      return raw ? body : JSON.parse(body);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new GitLabReadError(413);
+      let failure = error;
+      if (includeHeaders && error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string") {
+        try {
+          const body = readApiBody(error.stdout);
+          // Some glab versions exit nonzero for GraphQL errors in a 2xx
+          // response. Its data and structured errors are still usable.
+          if (query && /^HTTP\/[\d.]+ 2\d\d\b/i.test(error.stdout)) return JSON.parse(body);
+        } catch (httpError) {
+          failure = httpError;
+        }
+      }
+      if (includeHeaders && failure instanceof GitLabReadError) {
+        this.recordCooldown(host, failure.retryAt);
+        throw failure;
+      }
+      const message = `GitLab request failed on ${host}. Check glab login, read_api permission, project access, and connectivity.`;
+      if (reportFailure && !quiet) this.failures.set(host, message);
+      throw new Error(message);
     }
   }
 
@@ -629,43 +829,215 @@ export class GitLabPrFetcher {
   }
 
   /**
-   * Whether the project merges through merge trains. A project setting
-   * (GitLab Premium), so it is read once per project and kept for the life
-   * of the process; the status poll and the merge tool share the answer.
-   * GitLab's free tier has no setting, which reads as no. Every MR of a
-   * project shares one read, including reads that start together. The read
-   * is charged to the PR status budget; when it cannot run (the budget is
-   * spent, or GitLab fails) the answer is unknown, the caller treats the
-   * project as having no train, and the project is not asked again for
-   * `MERGE_TRAIN_RETRY_MS`. A status poll never pays for it per MR.
+   * Project-level merge settings (`merge_trains_enabled`, `squash_option`).
+   * Read once per project and kept for the life of the process; the status
+   * poll and the merge tool share the answer. Every MR of a project shares one
+   * read, including reads that start together. When it cannot run (the budget
+   * is spent, or GitLab fails) the answer is unknown and the project is not
+   * asked again for `MERGE_TRAIN_RETRY_MS`. A status poll never pays for it
+   * per MR.
    */
-  async mergeTrainsEnabled(host: string, project: string, poll?: GitLabPollRoute): Promise<boolean | undefined> {
-    const command = poll?.command ?? (await this.discover()).selectedCommand;
+  private async readProjectMergeSettings(
+    host: string,
+    project: string,
+    poll?: GitLabPollRoute,
+    signal?: AbortSignal,
+  ): Promise<GitLabProjectMergeSettings | undefined> {
+    signal?.throwIfAborted();
+    const command = poll?.command ?? (await awaitWithSignal(this.discover(), signal)).selectedCommand;
     if (!command) return undefined;
-    const key = JSON.stringify([command, host, project]);
-    const retryAt = this.mergeTrainRetryAt.get(key);
+    const key = JSON.stringify([command, host.toLowerCase(), project.toLowerCase()]);
+    const retryAt = this.projectMergeSettingsRetryAt.get(key);
     if (retryAt !== undefined && Date.now() < retryAt) return undefined;
-    let read = this.mergeTrains.get(key);
+    let read = this.projectMergeSettings.get(key);
     if (!read) {
-      read = this.api<{ merge_trains_enabled?: boolean }>(
+      read = this.api<{ merge_trains_enabled?: boolean; squash_option?: unknown }>(
         host, `projects/${encodeURIComponent(project)}`, { reportFailure: true, includeHeaders: true, poll },
-      ).then((payload) => payload?.merge_trains_enabled === true, (error: unknown) => {
-        const deferred = error instanceof GitLabBudgetDeferred
+      ).then((payload): GitLabProjectMergeSettings => {
+        const allowedMergeMethods = readGitLabAllowedMergeMethods(payload?.squash_option);
+        return {
+          mergeTrainsEnabled: payload?.merge_trains_enabled === true,
+          ...(allowedMergeMethods ? { allowedMergeMethods } : {}),
+        };
+      }, (error: unknown) => {
+        const deferred = gitLabAdmissionDeferred(error)
           || (error instanceof GitLabReadError && error.retryAt !== undefined);
-        if (this.mergeTrains.get(key) === read) {
-          this.mergeTrains.delete(key);
-          if (!deferred) this.mergeTrainRetryAt.set(key, Date.now() + MERGE_TRAIN_RETRY_MS);
+        if (this.projectMergeSettings.get(key) === read) {
+          this.projectMergeSettings.delete(key);
+          if (!deferred) this.projectMergeSettingsRetryAt.set(key, Date.now() + MERGE_TRAIN_RETRY_MS);
         }
         if (deferred) throw error;
         return undefined;
       });
-      this.mergeTrains.set(key, read);
+      // Prevent unhandledRejection if the initiating caller aborts before a deferred error settles.
+      void read.catch(() => {});
+      this.projectMergeSettings.set(key, read);
     }
     try {
-      return await read;
+      return await awaitWithSignal(read, signal);
     } catch (error) {
-      if (poll) throw error;
+      if (poll || signal?.aborted) throw error;
       return undefined;
+    }
+  }
+
+  /** Whether the project merges through merge trains (GitLab Premium). */
+  async mergeTrainsEnabled(
+    host: string,
+    project: string,
+    poll?: GitLabPollRoute,
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
+    return (await this.readProjectMergeSettings(host, project, poll, signal))?.mergeTrainsEnabled;
+  }
+
+  /**
+   * Merge one GitLab merge request from an explicit operator click (a PR card
+   * or to-do merge card). Supports merge trains (enqueuing or enabling
+   * auto-merge on the train) and direct merge/squash.
+   */
+  async mergeMergeRequest(params: {
+    pullRequest: string;
+    method: ThreadTodoMergeMethod;
+    thread?: ThreadPullRequestMergeTarget;
+    assertCanMerge?: (url: string) => void;
+    checkStackOrder?: boolean;
+    stackCatalogs?: readonly GhStackCatalog[];
+    expectedHeadSha?: string;
+    commitTitle?: string;
+    commitMessage?: string;
+    deadlineAt?: number;
+  }): Promise<ThreadPullRequestMergeResult> {
+    const deadlineAt = params.deadlineAt;
+    const signal = deadlineAt === undefined
+      ? undefined
+      : AbortSignal.timeout(Math.max(0, Math.min(2_147_483_647, deadlineAt - Date.now())));
+    const assertWithinDeadline = () => {
+      if (signal?.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)) {
+        throw new ForgeReadError("timed_out", "Merge request deadline expired.");
+      }
+    };
+    assertWithinDeadline();
+    const ref = parseGitLabMrMergeUrl(params.pullRequest);
+    if (!ref) throw new Error("Could not identify the GitLab merge request before merging.");
+    const canonicalUrl = `https://${ref.host}/${ref.owner}/${ref.repo}/-/merge_requests/${ref.number}`;
+    params.assertCanMerge?.(canonicalUrl);
+    const run = async (): Promise<ThreadPullRequestMergeResult> => {
+      assertWithinDeadline();
+      const requestedProject = `${ref.owner}/${ref.repo}`;
+      const requestedPrefix = `projects/${encodeURIComponent(requestedProject)}`;
+      const label = `!${ref.number}`;
+      const mr = await this.readApi<GitLabMrPayload & {
+        target_project_id?: number;
+        source_project_id?: number;
+      }>(ref.host, `${requestedPrefix}/merge_requests/${ref.number}`, signal);
+      assertWithinDeadline();
+      // A renamed or transferred project redirects the GET; use its canonical
+      // path for subsequent reads and POST/PUT writes, matching `observeMr`.
+      let canonicalRef = ref;
+      let mrUrl = canonicalUrl;
+      if (typeof mr.web_url === "string" && mr.web_url.trim()) {
+        const parsedMrUrl = parseGitLabMrUrl(mr.web_url);
+        if (!parsedMrUrl || parsedMrUrl.host !== ref.host || parsedMrUrl.number !== ref.number) {
+          throw new Error("GitLab returned a different merge request identity.");
+        }
+        canonicalRef = parsedMrUrl;
+        mrUrl = mr.web_url;
+      }
+      const project = `${canonicalRef.owner}/${canonicalRef.repo}`;
+      const prefix = `projects/${encodeURIComponent(project)}`;
+      if (mr.state === "merged") {
+        return { summary: `Merge request ${label} was already merged`, mergedUrl: mrUrl, alreadyMerged: true };
+      }
+      if (mr.state !== "opened") {
+        throw new Error(`Merge request ${label} is not open.`);
+      }
+      if (mr.user?.can_merge === false) {
+        throw new Error(`You do not have permission to merge ${label}.`);
+      }
+      if (params.checkStackOrder) {
+        await assertGitLabStackMergeAllowed({ provider: "gitlab", host: canonicalRef.host, owner: canonicalRef.owner, repo: canonicalRef.repo },
+          canonicalRef.number, mr, params.stackCatalogs ?? [], (route) => this.readApi(canonicalRef.host, `${prefix}${route}`, signal));
+        assertWithinDeadline();
+      }
+      params.assertCanMerge?.(mrUrl);
+      const sha = mr.sha?.trim() || undefined;
+      const expectedHead = params.expectedHeadSha?.trim();
+      if (expectedHead && sha && sha.toLowerCase() !== expectedHead.toLowerCase()) {
+        throw new ForgeReadError(
+          "head_changed",
+          `Merge request ${label} head moved from ${expectedHead.slice(0, 7)} to ${sha.slice(0, 7)} before merge.`,
+        );
+      }
+      const matchSha = expectedHead || sha;
+      const customCommitMessage = params.commitTitle || params.commitMessage
+        ? [params.commitTitle, params.commitMessage].filter(Boolean).join("\n\n")
+        : undefined;
+      if (await this.mergeTrainsEnabled(canonicalRef.host, project, undefined, signal) === true) {
+        assertWithinDeadline();
+        const car = await this.readMergeTrainCar(canonicalRef.host, project, canonicalRef.number, undefined, signal);
+        assertWithinDeadline();
+        const current = gitlabMergeTrainStatus({
+          lifecycle: "open",
+          enabled: true,
+          car: car ? { status: car.status ?? null, createdAt: car.created_at ?? null } : null,
+        });
+        if (isMergeQueueActive(current)) {
+          return {
+            queued: true,
+            summary: `${label} is already on the merge train · ${describeMergeQueueState(current) ?? "queued"}`,
+          };
+        }
+        const waitForPipeline = mr.head_pipeline?.status !== "success";
+        await this.writeApi(canonicalRef.host, `${prefix}/merge_trains/merge_requests/${canonicalRef.number}`, "POST", {
+          ...(matchSha ? { sha: matchSha } : {}),
+          ...(waitForPipeline ? { auto_merge: true } : {}),
+        }, signal);
+        return {
+          queued: true,
+          summary: waitForPipeline
+            ? `Auto-merge on for ${label}: GitLab adds it to the merge train when its pipeline passes`
+            : `Added ${label} to the merge train`,
+        };
+      }
+      assertWithinDeadline();
+      if (params.method === "rebase") {
+        throw new Error("GitLab merges with the project's merge method. Use merge or squash.");
+      }
+      const result = await this.writeApi<{ state?: string; web_url?: string }>(
+        canonicalRef.host,
+        `${prefix}/merge_requests/${canonicalRef.number}/merge`,
+        "PUT",
+        {
+          ...(matchSha ? { sha: matchSha } : {}),
+          squash: params.method === "squash",
+          ...(customCommitMessage
+            ? (params.method === "squash"
+                ? { squash_commit_message: customCommitMessage }
+                : { merge_commit_message: customCommitMessage })
+            : {}),
+        },
+        signal,
+      );
+      const parsedResultUrl = typeof result?.web_url === "string" ? parseGitLabMrUrl(result.web_url) : undefined;
+      const mergedUrl = parsedResultUrl && parsedResultUrl.host === canonicalRef.host
+        && parsedResultUrl.number === canonicalRef.number
+        ? result.web_url! : mrUrl;
+      if (result?.state === "merged") {
+        return {
+          mergedUrl,
+          summary: `${params.method === "squash" ? "Squash-merged" : "Merged"} ${label}`,
+        };
+      }
+      return { queued: true, summary: `GitLab accepted the merge of ${label}` };
+    };
+    try {
+      return params.thread && observeGitLabThreadMerge
+        ? await observeGitLabThreadMerge(params.thread, canonicalUrl, run)
+        : await run();
+    } catch (error) {
+      assertWithinDeadline();
+      throw error;
     }
   }
 
@@ -675,20 +1047,35 @@ export class GitLabPrFetcher {
    * the poller keeps what it last saw rather than flipping a queued MR to
    * unqueued for a round.
    */
-  async readMergeTrainCar(host: string, project: string, iid: number, poll?: GitLabPollRoute): Promise<{
+  async readMergeTrainCar(
+    host: string,
+    project: string,
+    iid: number,
+    poll?: GitLabPollRoute,
+    signal?: AbortSignal,
+  ): Promise<{
     status?: string; created_at?: string; updated_at?: string; pipeline?: { status?: string } | null;
   } | undefined> {
     try {
-      return await this.api(host, `projects/${encodeURIComponent(project)}/merge_trains/merge_requests/${iid}`, { reportFailure: true, includeHeaders: true, poll });
+      return await this.api(
+        host,
+        `projects/${encodeURIComponent(project)}/merge_trains/merge_requests/${iid}`,
+        { reportFailure: true, includeHeaders: true, poll, signal },
+      );
     } catch (error) {
       if (error instanceof GitLabReadError && error.status === 404) return undefined;
       throw error;
     }
   }
 
-  private async readMergeTrain(ref: GitLabRef, pr: PrSummary, poll?: GitLabPollRoute): Promise<PrSummary["mergeQueue"]> {
+  private async readMergeTrain(
+    ref: GitLabRef,
+    pr: PrSummary,
+    settings: GitLabProjectMergeSettings | undefined,
+    poll?: GitLabPollRoute,
+  ): Promise<PrSummary["mergeQueue"]> {
+    if (settings?.mergeTrainsEnabled !== true) return undefined;
     const project = `${ref.owner}/${ref.repo}`;
-    if (await this.mergeTrainsEnabled(ref.host, project, poll) !== true) return undefined;
     // A merged or closed MR is not polled again, and its train is over.
     const car = pr.lifecycleState === "open" ? await this.readMergeTrainCar(ref.host, project, ref.number, poll) : undefined;
     return gitlabMergeTrainStatus({
@@ -730,7 +1117,7 @@ export class GitLabPrFetcher {
     const deferFor = (iid: number, error: unknown) => {
       const retryAt = providerRetryAt(error);
       if (retryAt !== undefined) request.defer(iid, retryAt);
-      else if (error instanceof GitLabBudgetDeferred) request.defer(iid);
+      else if (gitLabAdmissionDeferred(error)) request.defer(iid);
     };
     const accept = async (ref: GitLabRef, read: () => Promise<GitLabObservation>) => {
       pending.delete(ref.number);
@@ -741,7 +1128,7 @@ export class GitLabPrFetcher {
         results.push(pr);
         request.recordObservation?.(pr, observation.fetchedAt);
       } catch (error) {
-        if (observation && error instanceof GitLabBudgetDeferred) {
+        if (observation && gitLabAdmissionDeferred(error)) {
           // Carry only the fields used for status. Keep the original read time
           // and any completed source-parent check across short budget stalls.
           if (deferredObservations.size >= MAX_DEFERRED_OBSERVATIONS) {
@@ -774,6 +1161,8 @@ export class GitLabPrFetcher {
             let payload: GitLabMrPayload | undefined;
             try { payload = toPolledMr(node, ref); } catch { continue; }
             if (payload) await accept(ref, async () => ({ payload, fetchedAt: page.fetchedAt }));
+            // The REST detail read below still reuses the stats this page paid for.
+            else this.rememberPolledDiffStats(node, ref);
           }
           if (pending.size === 0) break;
         }
@@ -844,6 +1233,8 @@ export class GitLabPrFetcher {
     const payload = await this.api<GitLabMrPayload>(ref.host,
       `projects/${encodeURIComponent(`${ref.owner}/${ref.repo}`)}/merge_requests/${ref.number}`,
       { reportFailure: true, includeHeaders: true, poll, onStarted: (at) => { fetchedAt = at; } });
+    // Line counts come only from GraphQL; never trust a REST field by that name.
+    if (payload && typeof payload === "object") delete payload.diff_stats;
     return { payload, fetchedAt };
   }
 
@@ -870,8 +1261,85 @@ export class GitLabPrFetcher {
       throw new Error("GitLab returned a different merge request identity.");
     }
     this.failures.delete(ref.host);
-    const mergeQueue = await this.readMergeTrain({ ...ref, owner: pr.org, repo: pr.repo }, pr, poll);
-    return mergeQueue ? { ...pr, mergeQueue } : pr;
+    const projectRef = { ...ref, owner: pr.org, repo: pr.repo };
+    const settings = await this.readProjectMergeSettings(projectRef.host, `${projectRef.owner}/${projectRef.repo}`, poll);
+    const mergeQueue = await this.readMergeTrain(projectRef, pr, settings, poll);
+    // Last, so an optional read never spends budget a status read needed.
+    const diffStats = await this.observeDiffStats(pr, payload, poll);
+    return {
+      ...pr,
+      ...diffStats,
+      ...(settings?.allowedMergeMethods ? { allowedMergeMethods: settings.allowedMergeMethods } : {}),
+      ...(mergeQueue ? { mergeQueue } : {}),
+    };
+  }
+
+  /**
+   * GitLab's REST detail has no line counts. An observation the poll did not
+   * supply reads them once per head, and every later observation of that
+   * head, from either path, reuses them. Stats are optional: a read that
+   * fails or is out of budget never fails or defers the status observation.
+   */
+  private async observeDiffStats(pr: PrSummary, payload: GitLabMrPayload, poll?: GitLabPollRoute): Promise<GitLabDiffStats> {
+    const head = payload.sha;
+    if (!head) return {};
+    const project = `${pr.org}/${pr.repo}`;
+    const key = diffStatsKey(pr.provider, project, pr.number, head);
+    const known = this.diffStats.get(key);
+    const cached = known && !("retryAt" in known) ? known : undefined;
+    if (payload.diff_stats !== undefined) {
+      // The poll asked. Null is a diff GitLab is still preparing.
+      if (!payload.diff_stats) return cached ?? {};
+      this.rememberDiffStats(key, payload.diff_stats);
+      return payload.diff_stats;
+    }
+    if (cached) return cached;
+    if (known && "retryAt" in known && known.retryAt > Date.now()) return {};
+    let retryMs = DIFF_STATS_RETRY_MS;
+    try {
+      const command = poll?.command ?? (await this.discover()).selectedCommand;
+      const route = `${command}\0${pr.provider}`;
+      if (!command || (this.graphqlUnavailableUntil.get(route) ?? 0) > Date.now()) return {};
+      const response = await this.api<GitLabDiffStatsGraphql>(
+        pr.provider, "graphql", { reportFailure: true, quiet: true, includeHeaders: true, poll, query: diffStatsQuery(project, pr.number) });
+      if (response?.errors?.some((error) => ["undefinedField", "argumentNotAccepted"].includes(error.extensions?.code ?? ""))) {
+        // The poll asks for the same fields, so the host refuses both.
+        this.graphqlUnavailableUntil.set(route, Date.now() + GRAPHQL_COMPATIBILITY_RETRY_MS);
+        return {};
+      }
+      const node = response?.data?.project?.mergeRequest;
+      // A head pushed after the status read belongs to the next observation.
+      if (node && node.diffHeadSha === head) {
+        const stats = readGitLabDiffStats(node);
+        if (stats) {
+          this.rememberDiffStats(key, stats);
+          return stats;
+        }
+        // GitLab is still preparing this head's diff, as it is just after a push.
+        retryMs = DIFF_STATS_PREPARING_RETRY_MS;
+      }
+    } catch (error) {
+      if (gitLabAdmissionDeferred(error) || providerRetryAt(error) !== undefined) return {};
+    }
+    this.rememberDiffStats(key, { retryAt: Date.now() + retryMs });
+    return {};
+  }
+
+  /** A node the poll could not vouch for still carries its head's stats. */
+  private rememberPolledDiffStats(node: GitLabPollNode, ref: GitLabRef): void {
+    const identity = parseGitLabMrUrl(node.webUrl);
+    const stats = readGitLabDiffStats(node);
+    if (!stats || !node.diffHeadSha || !identity || identity.host !== ref.host || identity.number !== ref.number) return;
+    this.rememberDiffStats(diffStatsKey(identity.host, `${identity.owner}/${identity.repo}`, ref.number, node.diffHeadSha), stats);
+  }
+
+  private rememberDiffStats(key: string, value: GitLabDiffStats | { retryAt: number }): void {
+    this.diffStats.delete(key);
+    if (this.diffStats.size >= MAX_DIFF_STATS) {
+      const oldest = this.diffStats.keys().next();
+      if (!oldest.done) this.diffStats.delete(oldest.value);
+    }
+    this.diffStats.set(key, value);
   }
 
   /** One MR read for merge details when a merge or close watch fires. */
@@ -891,8 +1359,8 @@ export class GitLabPrFetcher {
           `${prefix}?scope=all&state=all&source_branch=${encodeURIComponent(branch)}&per_page=100&page=${page}`, { reportFailure: true });
         if (!Array.isArray(rows)) throw new Error("GitLab returned an invalid merge request list.");
         // The list endpoint omits head_pipeline, so each MR still needs its
-        // own read. Run them at the transport's own concurrency bound rather
-        // than one at a time — a fourth in flight would be rejected.
+        // own read. Submit them in batches at the transport's concurrency
+        // bound so one branch scan does not fill the queue.
         for (let index = 0; index < rows.length; index += API_CONCURRENCY) {
           prs.push(...await Promise.all(
             rows.slice(index, index + API_CONCURRENCY)

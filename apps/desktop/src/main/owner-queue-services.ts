@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
+import { getDesktopBackendRegistry } from "./app-server/backend-registry";
 import { readLocalNavigationDirectoryIndex } from "./app-server/navigation-directory-index";
 import type { DesktopFederationRuntime } from "./federation/federation-runtime";
 import {
@@ -20,9 +21,9 @@ export type OwnerQueueEvents = EventEmitter<{
   threadTodoDelta: [ThreadTodoFeedDelta];
 }>;
 
-/** Include the entire Directories index, which can span many pages. */
-async function listLocalProjects(): Promise<ThreadTodoProjectCandidate[]> {
-  return (await readLocalNavigationDirectoryIndex()).map((directory) => ({
+/** Read the requested project or the full index for repository matching. */
+async function listLocalProjects(key?: string): Promise<ThreadTodoProjectCandidate[]> {
+  return (await readLocalNavigationDirectoryIndex(key)).map((directory) => ({
     key: directory.key,
     label: directory.label,
     kind: directory.kind,
@@ -76,6 +77,12 @@ export function startOwnerQueues(runtime: DesktopFederationRuntime, options: Tod
     runtime.publishOperatorRequestsChanged(event);
     if (event.reason === "questions" && event.backend && event.threadId) {
       runtime.publishOperatorQuestionsChanged({ backend: event.backend, threadId: event.threadId });
+      // Refresh local navigation index & Attention windows so snoozed threads
+      // with newly opened or resolved async questions update immediately.
+      void getDesktopBackendRegistry().publishLocalEvent?.({
+        backend: event.backend,
+        notification: { method: "thread/operatorRequests/changed", params: event },
+      }).catch(() => undefined);
     }
     events.emit("operatorRequestsChanged", event);
   });

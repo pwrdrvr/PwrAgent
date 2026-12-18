@@ -29,6 +29,23 @@ export type MessagingToolActivity = {
 export function summarizeToolActivityFromBackendEvent(
   event: AgentEvent,
 ): MessagingToolActivity | undefined {
+  if (event.notification.method === "warning") {
+    const params = event.notification.params;
+    if (params.presentation !== "activity-only") {
+      return undefined;
+    }
+    const message = readString(readRecord(params) ?? {}, "message");
+    if (!message) {
+      return undefined;
+    }
+    return {
+      id: `warning:${event.backend}:${message}`,
+      kind: "tool",
+      status: "completed",
+      title: truncateTitle(message),
+    };
+  }
+
   if (event.notification.method !== "item/completed") {
     return undefined;
   }
@@ -54,6 +71,23 @@ export function summarizeToolActivityFromBackendEvent(
     `${event.backend}:${String(params.turnId ?? "turn")}:${itemType}`;
   const status = normalizeToolStatus(item);
   const durationMs = readDurationMs(item);
+
+  if (itemType === "contextcompaction") {
+    const title =
+      readString(item, "title")
+      ?? (status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Compacted context");
+    return {
+      id,
+      kind: "tool",
+      status,
+      title: truncateTitle(title),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
 
   if (itemType === "commandexecution") {
     return {
@@ -130,6 +164,7 @@ export function formatToolActivityDuration(durationMs: number): string {
 function isRecognizedToolItemType(itemType: string): boolean {
   return (
     itemType === "commandexecution" ||
+    itemType === "contextcompaction" ||
     itemType === "mcptoolcall" ||
     itemType === "dynamictoolcall" ||
     itemType === "websearch" ||

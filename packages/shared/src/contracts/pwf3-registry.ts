@@ -1,0 +1,1122 @@
+import {
+  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, WireErrorCode as E, wireRetryable,
+  type DetCbor,
+} from "./pwf3";
+import {
+  array, bigint, bool, bytes, decodeValue, dictionary, encodeValue, enumeration as one,
+  integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
+  tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
+} from "./pwf3-schema";
+
+import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
+import { selection, selectionRequest } from "./pwf3-selected-detail";
+import { desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+
+export const CORE_NATIVE = 0x100n;
+export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
+export type PeerRole = typeof PeerRole[keyof typeof PeerRole];
+export const GrantScope = Pwf3GrantScope;
+export const ProfileId = {
+  NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
+  WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
+  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12,
+} as const;
+export type ProfileId = typeof ProfileId[keyof typeof ProfileId];
+export interface OperationSupport {
+  profiles: ReadonlyMap<number, number>;
+  coreFeatureBits: bigint;
+}
+export interface SubscriptionInterestPolicy {
+  maxLiveTranscripts: 1 | 2 | 3 | 4;
+  liveTranscriptsLru: readonly { owner: string; thread: ThreadKey }[];
+  watchedWorkspaces: ReadonlySet<string>;
+  attachedTerminals: ReadonlySet<string>;
+}
+
+// Each policy belongs to a single authenticated viewer. Most recent last.
+// The caller releases the evicted feed before opening the new subscription.
+export function selectTranscript(policy: SubscriptionInterestPolicy, owner: string, thread: ThreadKey) {
+  const lru = policy.liveTranscriptsLru.filter(v => v.owner !== owner
+    || v.thread.threadId !== thread.threadId || v.thread.backend !== thread.backend);
+  lru.push({ owner, thread });
+  const evicted = lru.splice(0, Math.max(0, lru.length - policy.maxLiveTranscripts));
+  return { evicted, policy: { ...policy, liveTranscriptsLru: lru } };
+}
+
+const id = text(512, 1);
+const peer = text(128, 1);
+const label = text(1024);
+const body = text(32768);
+const digest = bytes(32, 32);
+const revision = bytes(16, 16);
+const limit = integer(1, 200);
+const positive = integer(1, 65535);
+const cursor = bytes(64);
+const profiles = dictionary(positive, 65535, 512);
+const scopes = bigint(0n, 8191n);
+const native = refine(u64, "CORE_NATIVE", bits => (bits & CORE_NATIVE) !== 0n);
+export const clientInit = row({
+  version: lit(3), ephemeral: digest, nonce: digest, offeredFeatures: native,
+  offeredProfiles: profiles, requestedScopes: scopes, pqEk: opt(bytes(1184, 1184)),
+});
+export const serverAccept = row({
+  version: lit(3), ephemeral: digest, nonce: digest, selectedFeatures: native,
+  encryptedAuth: bytes(4096, 1), pqCt: opt(bytes(1088, 1088)),
+});
+export const hello = row({
+  version: lit(3), peerId: peer, peerPk: digest, features: native,
+  profiles, scopes, signature: bytes(64, 64),
+});
+export const sessionRole = refine(row({
+  role: one(...Object.values(PeerRole)), receiveScopes: scopes,
+}), "client receives no calls", v => v.role !== PeerRole.client || !v.receiveScopes);
+
+export function checkNegotiation(offer: OperationSupport, selection: OperationSupport,
+  requested: bigint, granted: bigint): E | undefined {
+  if (!(offer.coreFeatureBits & CORE_NATIVE) || !(selection.coreFeatureBits & CORE_NATIVE)) {
+    return E.ERR_UNSUPPORTED_VERSION;
+  }
+  if ((selection.coreFeatureBits & ~offer.coreFeatureBits) || (granted & ~requested)
+    || (requested & ~8191n) || (selection.coreFeatureBits & ~511n)) return E.ERR_PROTOCOL_VIOLATION;
+  for (const [key, version] of selection.profiles) {
+    if (!(version > 0 && version <= (offer.profiles.get(key) ?? 0))) return E.ERR_PROTOCOL_VIOLATION;
+  }
+}
+
+const errors = Object.values(E);
+export const wireError = refine(row({
+  code: one(...errors), retryable: bool, retryAfterMs: opt(u32), detailCode: opt(u16), message: opt(text(256)),
+}), "registered retry policy", e => wireRetryable[e.code] === e.retryable
+  && (e.retryable || e.retryAfterMs === undefined));
+
+export const threadKey = row({ threadId: id, backend: id });
+export type ThreadKey = Infer<typeof threadKey>;
+const project = row({ kind: lit("project"), projectKey: id });
+const ownerTarget = row({ owner: peer });
+const directory = row({ dirId: id });
+const threadScope = row({ kind: lit("thread"), thread: threadKey });
+// A bare ThreadKey can contain any two strings, including ["project", "p"].
+// Keep the exact pair inside the thread variant wherever target types mix.
+const searchTargets = [["thread", threadScope], ["project", project]] as const;
+const resourceTarget = tagged("kind", 1, [
+  ...searchTargets, ["owner", row({ kind: lit("owner"), owner: peer })],
+]);
+const workScope = union(threadScope, project, row({ kind: lit("feed"), feedId: id }));
+export const route = refine(row({
+  destination: peer, path: array(peer, 8, 1), effectiveScopeMask: scopes, delegatedCaller: opt(id),
+}), "simple route", r => new Set(r.path).size === r.path.length && !r.path.includes(r.destination));
+
+const uploadPurpose = one("threadFile", "turnInput", "filePush", "messagingAttachment");
+const downloadPurpose = one("filePull", "transcriptMedia", "preview");
+const resourceMetadata = { digest, length: u64, name: id, mediaType: text(256, 1) };
+export const resourceRef = row({
+  transferId: id, ...resourceMetadata, owner: peer, lifetime: u64,
+  purpose: union(uploadPurpose, downloadPurpose),
+});
+export type ResourceRef = Infer<typeof resourceRef>;
+const ref = row({ ref: resourceRef });
+const resources = array(resourceRef, 32);
+const status = row({
+  state: one("prepared", "transferring", "committed", "aborted", "expired"), verifiedOffset: u64,
+});
+const prepare = tagged("direction", 1, [
+  ["upload", row({
+    direction: lit("upload"), ...resourceMetadata, requestedLifetime: u64,
+    purpose: uploadPurpose, target: resourceTarget,
+  })],
+  ["download", row({
+    direction: lit("download"), purpose: downloadPurpose, target: resourceTarget,
+    selector: union(row({ path: id }), row({ turnId: id, itemId: id })),
+  })],
+]);
+
+const compactFields = {
+  threadId: id, parentId: opt(id), title: label, providerKind: one(1, 2, 3),
+  updatedAtMs: opt(u64), backend: id,
+};
+export const compactRow = row(compactFields, {
+  threadId: 1, parentId: 2, title: 4, providerKind: 6, updatedAtMs: 8, backend: 17,
+});
+// The owner cuts presentation text by UTF-16 units; three UTF-8 bytes cover each unit.
+function units(max: number) {
+  return refine(text(3 * max), `${max} UTF-16 units`, value => value.length <= max);
+}
+// Inventory rows keep compact numbering and add closed dashboard fields. Review
+// rows carry no forge URL, only its product kind.
+const inventoryReview = row({
+  provider: id, org: id, repo: id, number: integer(1, 0xffffffff), title: opt(units(160)),
+  checkState: one("failing", "passing", "pending", "unknown", "skipped"),
+  lifecycleState: one("open", "merged", "closed"), reviewState: opt(one("draft", "ready_for_review")),
+  baseRefName: opt(id), headRefName: opt(id), mergeState: opt(one("mergeable", "conflicting", "unknown")),
+  headSha: opt(id), forgeKind: opt(one("github", "gitlab")), checksStillRunning: opt(bool),
+  mergeQueueKind: opt(one("merge_queue", "merge_train")),
+  mergeQueueState: opt(one("not_queued", "queued", "group_checks_running", "merging", "unmergeable",
+    "removed", "merged_by_queue")),
+  mergeQueueRemovedReason: opt(one("checks_failed", "checks_timed_out", "merge_conflict", "other")),
+  changedFiles: opt(u32), additions: opt(u32), deletions: opt(u32), commitCount: opt(u32), baseSha: opt(id),
+  allowedMergeMethods: opt(array(one("squash", "rebase", "merge"), 3)), mergeQueuePosition: opt(u32),
+});
+const inventoryRow = refine(row({
+  ...compactFields,
+  attention: one("recent", "approval", "input", "question", "failed", "held", "blocked", "running", "review"),
+  inInbox: bool, projectLabel: opt(units(100)), reviews: opt(array(inventoryReview, 8, 1)), reviewCount: opt(u32),
+  summary: opt(units(160)), pinned: opt(lit(true)),
+  createdAtMs: opt(u64),
+}, {
+  threadId: 1, parentId: 2, title: 4, providerKind: 6, updatedAtMs: 8, backend: 17, attention: 18, inInbox: 19,
+  projectLabel: 20, reviews: 21, reviewCount: 22, summary: 23, pinned: 25,
+  createdAtMs: 27,
+}), "review count covers reviews", v => v.reviews === undefined
+  ? v.reviewCount === undefined
+  : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
+const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
+export const fullRow = row({
+  threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
+  providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
+  linkedRepoCount: u16, unreadCount: u16, pendingCount: u16, prBadgeCount: opt(u16),
+  queueDepth: u16, linkOrigin: opt(id), rowRev: revision, backend: id, navigation: opt(desktopEntry),
+});
+const gitSummary = row({
+  dirId: id, path: text(4096, 1), repoKey: opt(id), headBranch: opt(id), headShaShort: opt(text(64, 1)),
+  gitFlags: u16, ahead: u16, behind: u16, branchCount: u16, commitCount: u16, gitRev: revision,
+});
+const pr = row({ org: id, repo: id, number: integer(1, 0xffffffff), title: label });
+const commit = row({ sha: id, summary: label, author: id, time: u64 });
+// Keep the owner's raw Markdown bound in UTF-16 units, including multibyte link targets.
+const queueDisplay = refine(text(3 * QUEUED_DISPLAY_TEXT_MAX_RAW), "bounded queue display",
+  value => value.length <= QUEUED_DISPLAY_TEXT_MAX_RAW);
+const queueFields = {
+  queueEntryId: id, origin: id, displayText: queueDisplay, createdAtMs: u64, position: u32, paused: bool, revision,
+};
+const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
+const queueEntry = row({ ...queueFields, input: body, resources });
+const todo = row({ id, title: label, status: id, thread: threadKey });
+const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
+const peerSummary = row({ peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16 });
+export const peerDirDelta = row({
+  epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(peerSummary, 200), removes: array(peer, 200),
+});
+
+const projection = one("compact", "full");
+function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
+  return [kind, row({ kind: lit(kind), projection, selector })] as const;
+}
+const baseListScope = tagged("kind", 1, [
+  listSelector("lens", lensSelector),
+  listSelector("project", row({ projectKey: id, group: opt(id) })),
+  listSelector("exact", threadKey),
+  listSelector("archive", array(threadKey, 200, 1)),
+  listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
+]);
+const listScope = union(baseListScope,
+  row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
+  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey }),
+);
+const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
+  !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
+    && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
+    && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
+    && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
+const queueScope = tagged("kind", 2, [
+  ["summary", row({ thread: threadKey, kind: lit("summary") })],
+  ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
+]);
+
+function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, item: Schema<T>) {
+  return { profileId, mask, scope, item };
+}
+
+export const collections = {
+  [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
+  [Id.PROJECT_DIRS]: collection(1, 1n, union(
+    row({ kind: lit("roots") }), row({ kind: lit("children"), projectKey: id }),
+  ), row({ key: id, label, path: id })),
+  [Id.WORKSPACE_DIRS]: collection(5, 17n, threadKey, gitSummary),
+  [Id.WORKSPACE_BRANCHES]: collection(5, 17n, directory, row({ name: id, flags: u8, lastCommitAtMs: opt(u64) })),
+  [Id.WORKSPACE_COMMITS]: collection(5, 17n, directory, commit),
+  [Id.THREAD_QUEUE]: collection(2, 1n, queueScope, union(queueSummary, queueEntry)),
+  [Id.THREAD_PRS]: collection(5, 17n, threadKey, pr),
+  [Id.THREAD_SUBAGENTS]: collection(2, 1n, threadKey, row({ monitor: id, task: id, title: label })),
+  [Id.THREAD_AUDIT_LOGS]: collection(2, 3n, threadKey, row({
+    transitionId: id, fromMode: id, toMode: id, status: id, time: u64,
+  })),
+  [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope, project), row({
+    id, kind: id, status: id, displayText: label, scheduledTime: u64,
+  })),
+  [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
+  [Id.THREAD_DEPENDENCIES]: collection(4, 1n, workScope, edge),
+  [Id.PEER_DIRECTORY]: collection(1, 1n, row({ kind: lit("visible") }), peerSummary),
+} satisfies Record<Id, ReturnType<typeof collection>>;
+
+export const replayCursor = row({ epoch: u64, seq: u64 });
+export type ReplayCursor = Infer<typeof replayCursor>;
+const paging = {
+  cursor: opt(cursor), pageLimit: opt(limit),
+  knownRev: opt(digest), knownBaseline: opt(row({ baselineToken: revision, rangeRev: digest })), resume: opt(replayCursor),
+};
+export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Schema<S>, anchor: Schema<A>) {
+  return row({
+    collectionId: lit(collectionId), scope, cursor: paging.cursor, pageLimit: paging.pageLimit,
+    anchor: opt(anchor), knownRev: paging.knownRev, knownBaseline: paging.knownBaseline, resume: paging.resume,
+  });
+}
+
+const listMetadata = union(lensMetadata, queueMetadata);
+export function collectionResponse<T, M = Infer<typeof listMetadata>>(
+  item: Schema<T>, metadataSchema: Schema<M> = listMetadata as Schema<M>,
+) {
+  const base = { collectionRev: digest, snapshot: replayCursor };
+  const metadata = opt(metadataSchema);
+  const window = { ...base, rangeRev: digest };
+  const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)) };
+  const ops = array(union(pair(lit(1), u16), pair(lit(2), item)), 200);
+  return tagged("kind", 1, [
+    [1, row({ kind: lit(1), ...base, metadata }, { kind: 1, collectionRev: 2, snapshot: 3, metadata: 10 })],
+    [2, row({ kind: lit(2), ...window, nextCursor: meta.nextCursor, metadata }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7, metadata: 10,
+    })],
+    [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta, metadata })],
+    [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta, metadata })],
+  ]);
+}
+
+const header = refine(row({
+  threadId: id, model: opt(id), executionMode: opt(id), providerState: opt(id), lease: opt(id),
+  workspaceCount: u16, inline: array(gitSummary, 16), manifest: dictionary(row({ count: u32, rev: digest }), 13),
+  selected: opt(selectedSummary), selection: opt(selection),
+}), "inline subset", h => h.inline.length <= h.workspaceCount);
+export const describe = refine(row({ thread: threadKey, viewOnly: bool, selection: opt(selectionRequest) }),
+  "read-only link lookup", request => !request.viewOnly || !request.selection?.probeWorkingStates && !request.selection?.collection);
+export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
+  "matching header thread", v => v.header.threadId === v.thread.threadId);
+export function descriptionFor(request: Infer<typeof describe>) {
+  return refine(detail, "matching selected thread and page", result => {
+    if (result.thread.backend !== request.thread.backend || result.thread.threadId !== request.thread.threadId) return false;
+    const answer = result.header.selection;
+    if (!answer || !request.selection) return !answer && !request.selection;
+    const expected = request.selection.collection;
+    if (answer.collectionPage) {
+      return answer.collectionPage.name === expected?.name && answer.collectionPage.revision === answer.revision
+        && !answer.configuration && !answer.unchanged;
+    }
+    if (answer.unchanged) return !expected && answer.revision === request.selection.knownRevision && !answer.configuration;
+    if (answer.identity === "present" || answer.identity === "archived") return !expected && !!answer.configuration;
+    return !answer.configuration;
+  });
+}
+
+export const history = refine(row({
+  thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
+}), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
+const segment = row({
+  itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
+  content: union(body, resourceRef), origin: id, offset: u32,
+});
+const turn = row({ turnId: id, items: array(segment, 512), gapAfterOffset: opt(u32) });
+export const historyWindow = row({
+  turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+
+// §8.9. Each key is a native discriminator. The migration inventory lives
+// exclusively in tests. Keep selector and result together for each query.
+const empty = row({});
+const page = { cursor: opt(cursor), limit: opt(limit) };
+const threadPage = row({ thread: threadKey, ...page });
+const projectPage = row({ projectKey: id, ...page });
+const listing = row(page);
+function list<T>(item: Schema<T>) {
+  return row({ items: array(item, 200), nextCursor: opt(cursor) });
+}
+const named = row({ id, name: label });
+const state = row({ id, status: id, revision });
+const totals = row({ inputTokens: u64, outputTokens: u64, costMicros: u64 });
+const file = row({ path: id, name: id, length: u64 });
+const model = row({ backend: id, model: id, effort: opt(id) });
+const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
+const run = row({ runId: id });
+const service = row({ serviceId: id });
+const terminal = row({ sessionId: id });
+const size = { columns: positive, rows: positive };
+const pty = row({ sessionId: id, lease: id, ...size, outputSeq: u64 });
+const snapshot = row({ session: pty, screen: bytes(131072), reset: bool });
+const lease = row({ serviceId: id, lease: id, port: positive, expiresAtMs: u64 });
+const allocation = row({ allocationId: id, authority: peer, holder: peer, generation: u64, expiry: u64 });
+const policy = row({ enabled: bool, revision });
+const review = row({ reviewId: id, thread: threadKey, revision, status: id });
+const researchItem = row({ itemId: id, runId: id, title: label, text: body, updatedAtMs: u64 });
+const notification = row({ requestId: id, thread: threadKey, text: body, createdAtMs: u64 });
+const destination = row({ platform: id, channelId: id, bindingId: opt(id) });
+const factory = row({ projectKey: id, runId: id, step: id, generation: u64 });
+const access = row({ peerId: peer, role: one(...Object.values(PeerRole)), revision });
+const flag = row({ enabled: bool });
+
+function query(profileId: ProfileId, mask: bigint) {
+  return <S, T>(selector: Schema<S>, result: Schema<T>) => ({ profileId, mask, selector, result });
+}
+const terminalScope = row({ sessionId: id, lease: id });
+const terminalState = row({
+  sessionId: id, state: one("attached", "detached", "exit", "interrupted"), exitCode: opt(u32),
+});
+const lifecycle = row({
+  state: one("pending", "draining", "running", "completed", "failed"),
+  progress: integer(0, 100), error: opt(wireError),
+});
+function atomic<T>(typedState: Schema<T>) {
+  return row({ typedState, snapshot: replayCursor });
+}
+
+function buildQueries() {
+  const nav = query(1, 1n);
+  const metadata = query(2, 1n);
+  const sensitive = query(2, 3n);
+  const git = query(5, 17n);
+  const messaging = query(7, 2048n);
+  const production = query(8, 1024n);
+  const research = query(9, 3n);
+  const admin = query(1, 4096n);
+
+  return {
+    "directory.roots": nav(listing, list(named)),
+    "directory.browse": nav(row({ path: id, ...page }), list(file)),
+    "directory.launchpad": nav(directory, row({ command: label, path: id })),
+    "thread.admission": metadata(threadKey, state),
+    "thread.skills": metadata(threadPage, list(named)),
+    "thread.backends": metadata(listing, list(named)),
+    "model.recents": metadata(listing, list(model)),
+    "usage.activity": sensitive(threadPage, list(totals)),
+    "usage.pricing": sensitive(threadKey, totals),
+    "usage.analysis": sensitive(threadKey, totals),
+    "output.inspect": sensitive(row({ thread: threadKey, outputId: id, offset: u32 }), row({ text: body, end: bool })),
+    "tools.history": sensitive(threadPage, list(row({ tool: id, calls: u32, tokens: u64 }))),
+    "turn.active": query(2, 4n)(threadKey, row({ turnId: opt(id) })),
+    "rewind.preview": sensitive(row({ thread: threadKey, turnId: id }), list(file)),
+    "mcp.connections": sensitive(listing, list(state)),
+    "mcp.threadConnections": sensitive(threadPage, list(state)),
+    "mcp.describe": sensitive(threadPage, list(named)),
+    "mcp.app": sensitive(row({ appId: id }), named),
+    "mcp.servers": sensitive(threadPage, list(named)),
+    "agent.memory": sensitive(threadKey, row({ text: body, revision })),
+    "files.recent": sensitive(threadPage, list(file)),
+    "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
+    "git.forge": git(projectPage, list(pr)),
+    "git.preflight": git(pull, row({ head: id, base: id, mergeable: bool, checksPassed: bool })),
+    "git.heldWakes": git(projectPage, list(state)),
+    "git.drift": git(directory, row({ expected: id, actual: id })),
+    "git.plan": git(directory, list(file)),
+    "git.pullRequests": git(threadPage, list(pr)),
+    "git.status": git(directory, atomic(gitSummary)),
+    "git.workingState": git(threadPage, list(gitSummary)),
+    "git.commits": git(row({ dirId: id, ...page }), list(commit)),
+    "git.diff": git(row({ dirId: id, base: id, head: id, ...page }), list(row({ path: id, patch: body }))),
+    "git.lock": git(directory, row({ holder: opt(threadKey), revision })),
+    "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
+    "pty.list": query(10, 64n)(listing, list(pty)),
+    "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
+    "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
+    "messaging.pdf": messaging(destination, flag),
+    "messaging.platforms": messaging(listing, list(state)),
+    "messaging.destinations": messaging(listing, list(destination)),
+    "messaging.binding": messaging(destination, state),
+    "admin.workspace": admin(directory, flag),
+    "admin.applications": admin(listing, list(named)),
+    "admin.capture": admin(empty, state),
+    "admin.load": admin(empty, row({ busy: u16, capacity: u16 })),
+    "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
+    "admin.update": admin(ownerTarget, atomic(lifecycle)),
+    "admin.hostPolicy": admin(empty, policy),
+    "admin.peers": admin(listing, list(access)),
+    "admin.probe": admin(ownerTarget, row({ reachable: bool, latencyMs: u32 })),
+    "factory.items": production(projectPage, list(factory)),
+    "factory.prStates": production(projectPage, list(pr)),
+    "factory.projects": production(listing, list(named)),
+    "factory.policies": production(projectPage, list(policy)),
+    "todo.review": query(3, 1n)(workScope, list(review)),
+    "todo.environment": query(3, 1n)(threadKey, state),
+    "todo.autoFix": query(3, 1n)(threadKey, policy),
+    "operator.requests": sensitive(row({ thread: threadKey, filter: one("all", "pending", "dismissed"), ...page }), list(notification)),
+    "notifications.snapshot": sensitive(threadPage, list(notification)),
+    "research.snapshot": research(run, atomic(state)),
+    "research.changes": research(row({ runId: id, since: u64, ...page }), list(researchItem)),
+    "research.events": research(row({ runId: id, ...page }), list(state)),
+    "research.search": research(row({ runId: id, query: id, ...page }), list(researchItem)),
+    "research.readItem": research(row({ runId: id, itemId: id }), researchItem),
+    "research.harnessStatus": research(run, state),
+    "research.harnessCheck": research(run, policy),
+    "research.listMathosSwarms": research(listing, list(named)),
+    "checkout.discovery": query(12, 1024n)(listing, list(named)),
+    "checkout.status": query(12, 1024n)(allocation, state),
+  };
+}
+
+export const queries = /* @__PURE__ */ buildQueries();
+
+type QueryTag = keyof typeof queries;
+function queryRequest<K extends QueryTag>(tag: K) {
+  const selector: (typeof queries)[K]["selector"] = queries[tag].selector;
+  return row({ tag: lit(tag), selector });
+}
+export type DomainRead = {
+  [K in QueryTag]: Infer<ReturnType<typeof queryRequest<K>>>
+}[QueryTag];
+
+const changed = row({ revision });
+interface CommandSpec<T, I, R> {
+  profileId: ProfileId;
+  mask: bigint;
+  target: Schema<T>;
+  input: Schema<I>;
+  result: Schema<R>;
+}
+
+function command(profileId: ProfileId, mask: bigint) {
+  function define<T, I>(target: Schema<T>, input: Schema<I>): CommandSpec<T, I, Infer<typeof changed>>;
+  function define<T, I, R>(target: Schema<T>, input: Schema<I>, result: Schema<R>): CommandSpec<T, I, R>;
+  function define(target: Schema, input: Schema, result: Schema = changed) {
+    return { profileId, mask, target, input, result };
+  }
+  return define;
+}
+
+const bindingId = integer(1, 0x7fffffff);
+
+function buildCommands() {
+  const place = command(1, 8n);
+  const manage = command(2, 8n);
+  const submit = command(2, 7n);
+  const operate = command(2, 4n);
+  const todos = command(3, 8n);
+  const writeGit = command(5, 32n);
+  const schedule = command(6, 8n);
+  const deliver = command(7, 2048n);
+  const build = command(8, 1024n);
+  const investigate = command(9, 1028n);
+  const shell = command(10, 64n);
+  const forward = command(11, 128n);
+  const checkout = command(12, 1024n);
+  const host = command(1, 4096n);
+
+  const expected = { expectedTurnId: id };
+  const message = { input: body, resources: opt(resources) };
+  const turnInput = row({ ...message, queuePolicy: one("reject", "queue") });
+  const queued = { queueEntryId: id, expectedRevision: revision };
+  const scheduled = { actionId: id, expectedRevision: revision };
+  const scheduleTarget = tagged("kind", 1, [
+    ["thread", row({ kind: lit("thread"), ...message })],
+    ["prReview", row({ kind: lit("prReview"), pull })],
+    ["extendedReview", row({ kind: lit("extendedReview"), instructions: body })],
+  ]);
+  const approval = row({ ...expected, requestId: id, decision: one("approve", "decline", "cancel") });
+  const branch = row({ branch: id, expectedHead: id });
+  const move = row({ dirId: id, destination: id, expectedHead: id });
+  const work = row({ runId: id, itemId: id, revision });
+  const todoAction = { itemId: id, revision };
+  const reviewedStart = row({
+    model: id, program: one("daybreakBlue", "daybreakRed"), promptHash: digest,
+    executionMode: one("inherit", "default", "auto", "full-access"), nativeAccessMode: opt(id),
+    instanceId: opt(peer), reasoningEffort: opt(id), workMode: opt(one("local", "worktree")),
+    environment: opt(id), speed: opt(one("standard", "fast", "ultrafast")),
+    placement: opt(one("sibling", "sub_thread", "top_level")), startNewThread: opt(bool), allowOpenItems: opt(bool),
+  });
+  const request = row({ requestId: id });
+  const action = row({ actionId: id });
+  const setting = row({ name: id, value: union(id, bool, u32) });
+  const order = row({ threads: array(threadKey, 200), revision });
+  const binding = { lease: id, streamId: bindingId };
+  const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
+
+  return {
+    "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
+    "directory.remove": place(directory, changed),
+    "directory.archive": place(directory, changed),
+    "directory.seen": place(directory, changed),
+    "attention.release": place(ownerTarget, row({ lease: id })),
+    "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label) }), threadKey),
+    "thread.fork": manage(threadKey, row({ turnId: opt(id), title: opt(label) }), threadKey),
+    "thread.archive": manage(threadKey, changed),
+    "thread.restore": manage(threadKey, changed),
+    "thread.undoArchive": manage(threadKey, request),
+    "thread.rename": manage(threadKey, row({ title: label })),
+    "thread.seen": manage(threadKey, row({ seq: u64 })),
+    "thread.reaction": manage(threadKey, row({ reaction: label })),
+    "thread.lock": manage(threadKey, flag),
+    "thread.hibernate": manage(threadKey, flag),
+    "thread.pin": manage(threadKey, flag),
+    "thread.settle": manage(threadKey, flag),
+    "directory.settle": manage(directory, changed),
+    "thread.snooze": manage(threadKey, row({ until: u64 })),
+    "thread.undoPlacement": manage(threadKey, request),
+    "thread.reorderPins": manage(project, order),
+    "directory.pin": manage(directory, flag),
+    "directory.reorderPins": manage(ownerTarget, row({ dirs: array(id, 200), revision })),
+    "thread.mount": manage(threadKey, row({ owner: peer, child: threadKey })),
+    "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
+    "thread.order": manage(threadKey, order),
+    "thread.collapse": manage(threadKey, flag),
+    "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
+    "turn.steer": submit(threadKey, row({ ...message, ...expected, fallback: one("none", "queue", "start") }), row({ turnId: id })),
+    "turn.queue": submit(threadKey, row(message), row({ queueEntryId: id })),
+    "turn.restart": operate(threadKey, row(expected)),
+    "queue.edit": operate(threadKey, row({ ...queued, ...message })),
+    "queue.cancel": operate(threadKey, row(queued)),
+    "queue.release": operate(threadKey, row(queued)),
+    "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
+    "queue.pause": operate(threadKey, row({ ...queued, paused: bool })),
+    "turn.recover": operate(threadKey, row({ ...expected, action: one("resume", "abandon", "retry") })),
+    "review.start": operate(threadKey, row({ ...expected, instructions: body })),
+    "review.pr": operate(threadKey, row({ ...expected, pull })),
+    "review.extended": operate(threadKey, row({ ...expected, instructions: body, scope: id })),
+    "review.messaging": command(2, 2052n)(threadKey, row({ ...expected, destination })),
+    "turn.control": operate(threadKey, row({ ...expected, action: one("pause", "resume", "stop") })),
+    "turn.interrupt": operate(threadKey, row(expected)),
+    "agent.stop": operate(threadKey, row({ ...expected, agentId: id })),
+    "agent.dismissFailed": operate(threadKey, row(expected)),
+    "thread.compact": operate(threadKey, row(expected)),
+    "thread.rewind": operate(threadKey, row({ ...expected, toTurnId: id })),
+    "thread.undoRewind": operate(threadKey, request),
+    "schedule.upsert": schedule(threadKey, row({
+      existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget,
+    }), action),
+    "schedule.cancel": schedule(threadKey, row(scheduled)),
+    "schedule.run": schedule(threadKey, row(scheduled)),
+    "mcp.configure": manage(threadKey, row({ connections: array(id, 100) })),
+    "execution.set": manage(threadKey, row({ mode: id })),
+    "execution.queue": manage(threadKey, row({ mode: id, ...expected })),
+    "execution.cancel": manage(threadKey, request),
+    "runtime.option": manage(threadKey, setting),
+    "thread.agent": manage(threadKey, row({ agentId: id })),
+    "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
+    "thread.tokenMiser": manage(threadKey, flag),
+    "thread.jobMonitor": manage(threadKey, flag),
+    "thread.model": manage(threadKey, model),
+    "model.record": manage(ownerTarget, model),
+    "mcp.call": operate(threadKey, row({ ...expected, appId: id, tool: id, arguments: array(setting, 64) })),
+    "approval.decide": operate(threadKey, approval),
+    "approval.guardian": operate(threadKey, approval),
+    "environment.continue": operate(threadKey, action),
+    "environment.acknowledge": operate(threadKey, action),
+    "environment.run": operate(threadKey, action),
+    "environment.stop": operate(threadKey, action),
+    "environment.set": manage(threadKey, row({ environmentId: id })),
+    "launchpad.ensure": manage(directory, empty),
+    "directory.attach": manage(threadKey, directory),
+    "directory.detach": manage(threadKey, directory),
+    "launchpad.materialize": manage(directory, changed),
+    "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision })),
+    "files.record": manage(threadKey, row({ files: array(file, 100) })),
+    "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
+    "git.cancelClone": writeGit(project, request),
+    "git.detach": writeGit(threadKey, pull),
+    "git.autoDispatch": writeGit(pull, flag),
+    "git.cancelDispatch": writeGit(pull, request),
+    "git.dispatch": writeGit(pull, row({ expectedHead: id })),
+    "git.watch": writeGit(pull, flag),
+    "git.automation": writeGit(project, policy),
+    "git.resolveWake": writeGit(project, row({ wakeId: id, decision: one("resume", "dismiss") })),
+    "git.squashMerge": writeGit(pull, row({ expectedHead: id, expectedBase: id, strategy: lit("squash") }), row({ sha: id })),
+    "git.expectedBranch": writeGit(directory, branch),
+    "git.retainDrift": writeGit(directory, branch),
+    "git.switch": writeGit(directory, branch),
+    "git.draft": writeGit(directory, branch, row({ message: body })),
+    "git.commitPush": writeGit(directory, row({ expectedHead: id, message: body, branch: id })),
+    "git.handoff": writeGit(threadKey, move),
+    "git.newWorktree": writeGit(threadKey, move),
+    "git.recreate": writeGit(threadKey, move),
+    "git.moveMain": writeGit(threadKey, move),
+    "git.remove": writeGit(threadKey, row({ dirId: id, lease: id })),
+    "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id) }), pty),
+    "pty.resize": shell(terminal, row({ ...binding, ...size })),
+    "pty.detach": shell(terminal, row(binding)),
+    "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
+    "pty.close": shell(terminal, row({ lease: id })),
+    "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
+    "tcp.renew": forward(service, lease, lease),
+    "tcp.release": forward(service, lease),
+    "tcp.open": forward(service, tcpBinding, tcpBinding),
+    "tcp.close": forward(service, tcpBinding),
+    "tcp.remove": forward(service, lease),
+    "dependency.write": command(4, 8n)(threadKey, row({ action: one("upsert", "remove"), edge, revision })),
+    "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
+    "todo.review": todos(workScope, review),
+    "todo.resolve": todos(workScope, row(todoAction)),
+    "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
+    "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
+    "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
+    "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
+    "todo.action": todos(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
+      "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
+      row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
+        setupFailure: opt(label) })), result: opt(body), prelaunchRefusal: opt(bool) })),
+    "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
+    "todo.disarm": todos(workScope, row(todoAction)),
+    "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
+    "todo.ack": todos(row({ feedId: id }), row({ seq: u64 })),
+    "operator.reply": operate(threadKey, row({ requestId: id, text: body })),
+    "notifications.seen": operate(threadKey, request),
+    "notifications.dismiss": operate(threadKey, request),
+    "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
+    "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
+    "handoff.send": manage(threadKey, row({ destination: peer, resources })),
+    "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
+    "messaging.deliver": deliver(destination, row(message)),
+    "messaging.upload": deliver(destination, ref),
+    "factory.step": build(project, factory),
+    "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
+    "factory.continuation": build(threadKey, row({ factory, enabled: bool })),
+    "factory.autopilot": build(project, policy),
+    "factory.refinery": build(project, row({ factory, assignee: peer })),
+    "research.work": investigate(run, work),
+    "research.prepare": investigate(run, row({ instructions: body })),
+    "research.withdraw": investigate(run, work),
+    "research.update": investigate(run, researchItem),
+    "research.harnessStart": investigate(run, model),
+    "research.harnessReconcile": investigate(run, work),
+    "checkout.request": checkout(ownerTarget, row({ resourceId: id, units: positive, durationMs: bigint(1n), holder: peer }), allocation),
+    "checkout.extend": checkout(allocation, row({ expiry: u64 }), allocation),
+    "checkout.release": checkout(allocation, empty),
+    "checkout.cancel": checkout(ownerTarget, request),
+    "checkout.delegate": checkout(allocation, row({ delegate: peer }), allocation),
+    "admin.reloadMcp": host(ownerTarget, empty),
+    "admin.launch": host(ownerTarget, row({ applicationId: id })),
+    "admin.trust": host(project, flag),
+    "admin.icon": host(ownerTarget, row({ icon: id })),
+    "admin.name": host(ownerTarget, row({ shortName: id })),
+    "admin.intake": host(ownerTarget, row({ peerId: peer })),
+    "admin.peerPolicy": host(ownerTarget, access),
+    "admin.membership": host(ownerTarget, row({ peerId: peer, member: bool })),
+    "outpost.modelSync": host(ownerTarget, model),
+    "outpost.update": host(ownerTarget, row({ version: id })),
+    "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
+  };
+}
+
+export const commands = /* @__PURE__ */ buildCommands();
+
+type Command = typeof commands;
+export type CommandTag = keyof Command;
+type CommandValue<S extends "dispatch" | "lookup" | "receipt"> = {
+  [K in CommandTag]: Infer<ReturnType<typeof commandSchemas<K>>[S]>
+}[CommandTag];
+export type Dispatch = CommandValue<"dispatch">;
+export type Lookup = CommandValue<"lookup">;
+export type Receipt = CommandValue<"receipt">;
+
+export function dispatchHashInput(dispatch: Dispatch): DetCbor {
+  const spec = commands[dispatch.tag];
+  return encodeValue(row({
+    tag: lit(dispatch.tag), owner: peer, target: spec.target, typedInput: spec.input,
+  }, { tag: 1, owner: 2, target: 6, typedInput: 7 }), {
+    tag: dispatch.tag, owner: dispatch.owner, target: dispatch.target, typedInput: dispatch.typedInput,
+  });
+}
+
+export function commandSchemas<K extends CommandTag>(tag: K) {
+  const spec: Command[K] = commands[tag];
+  const target: Command[K]["target"] = spec.target;
+  const input: Command[K]["input"] = spec.input;
+  const result: Command[K]["result"] = spec.result;
+  const identity = { tag: lit(tag), owner: peer, requestId: id };
+  const callerScope = opt(id);
+  const dispatch = row({
+    ...identity, createdAtMs: u64, payloadHash: digest, target, typedInput: input, callerScope,
+  });
+  const lookup = row({ ...identity, target, callerScope });
+  const receipt = refine(row({
+    requestId: id, owner: peer, payloadHash: digest,
+    state: one("accepted", "dispatching", "dispatched", "completed", "uncertain"),
+    acceptedAtMs: u64, updatedAtMs: u64, expiresAtMs: u64,
+    queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
+    tag: lit(tag), target, snapshot: replayCursor,
+  }), "owner receipt lifecycle", v =>
+    (v.state === "completed") === (v.outcome !== undefined)
+    && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
+    && (tag !== "turn.queue" || v.queueEntryId !== undefined));
+  return { dispatch, lookup, receipt };
+}
+
+const streamId = integer(0x40000000, 0x7fffffff);
+const relay = row({ linkStreamId: streamId });
+const relayed = row({ ownerLinkStreamId: streamId });
+const ack = row({ subId: u32, current: replayCursor });
+export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
+export const close = row({ subId: u32, reasonCode: opt(u16) });
+export function eventBatch<T>(event: Schema<T>) {
+  return refine(row({
+    subId: u32, baseSeq: u64, newSeq: u64, events: array(event, 512, 1),
+    stringTable: opt(array(text(4096), 4096)), epoch: u64,
+  }), "increasing sequence", b => b.newSeq > b.baseSeq);
+}
+
+// Only an applied snapshot or successfully committed batch advances the cursor.
+// Neither SUB_ACK nor SUB_RESET supplies a cursor.
+export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch: bigint; baseSeq: bigint; newSeq: bigint }) {
+  if (applied === undefined) return "snapshot";
+  if (batch.epoch !== applied.epoch || batch.newSeq <= batch.baseSeq) return "reset";
+  if (batch.newSeq <= applied.seq) return "duplicate";
+  return batch.baseSeq === applied.seq ? "apply" : "reset";
+}
+
+type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
+interface Gate {
+  profileId: ProfileId;
+  profileVersion: number;
+  additionalProfiles: readonly (readonly [ProfileId, number])[];
+  requiredGrantScopes: bigint;
+  coreFeatureBits: bigint;
+  allowedResponderRoles: readonly PeerRole[];
+}
+
+export interface Operation extends Gate {
+  method: string;
+  variant?: string | number;
+  lane: 1 | 2 | 3;
+  streaming: Streaming;
+  allowedCallerRoles: readonly PeerRole[];
+  requestSchema: Schema;
+  responseSchema: Schema;
+  streamItemSchema?: Schema;
+  errorCodes: readonly E[];
+  resolve: (request: DetCbor) => Operation;
+}
+const requesters = [PeerRole.client, PeerRole.owner, PeerRole.dual];
+const owners = [PeerRole.owner, PeerRole.dual];
+const gateways = [PeerRole.gateway, PeerRole.dual];
+const servers = [...owners, PeerRole.gateway];
+const relayFeature = Feature.CORE_STREAM_RELAY;
+
+// Construct the index privately so bundlers can drop all registrations when
+// an import only needs a standalone contract or replay helper.
+function buildRegistry() {
+  const variants = new Map<string, Map<string | number | undefined, Operation>>();
+  type Options = Partial<Omit<Operation, "method" | "profileId" | "requiredGrantScopes" | "resolve">>;
+
+  function register<T>(
+    method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
+    options: Options = {}, specialize?: (request: T) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
+  ) {
+    const operation: Operation = {
+      method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
+      allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
+      requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
+      coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
+      resolve(request) {
+        const value = decodeValue(requestSchema, request);
+        return specialize ? { ...operation, ...specialize(value) } : operation;
+      },
+    };
+    const family = variants.get(method) ?? new Map();
+    if (family.has(operation.variant)) throw RangeError("duplicate operation " + method);
+    family.set(operation.variant, operation);
+    variants.set(method, family);
+  }
+
+  function subscription<S>(topic: string, scope: Schema<S>) {
+    return row({ subId: u32, topic: lit(topic), scope, resume: replayCursor, route: opt(route) });
+  }
+  function subscribe<S, T>(
+    topic: string, profile: ProfileId, mask: bigint, scope: Schema<S>, event: Schema<T>,
+    matches?: (scope: S, event: T) => boolean,
+  ) {
+    register(topic === "thread" ? "thread.subscribe" : "events.subscribe", profile, mask,
+      subscription(topic, scope), ack,
+      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event) },
+      matches ? request => ({
+        streamItemSchema: eventBatch(refine(event, "matching subscription scope", v => matches(request.scope, v))),
+      }) : undefined);
+  }
+
+  for (const key of Object.values(Id)) {
+    const { scope, item, profileId, mask } = collections[key];
+    const request = collectionRequest<Id, unknown, unknown>(key, scope, key === Id.THREAD_LIST ? threadKey : id);
+    register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
+      variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
+      allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
+    }, value => {
+      let projection: Schema = item;
+      let metadata: Schema | undefined;
+      let profileVersion = 1;
+      let requiredGrantScopes = mask;
+      if (key === Id.THREAD_LIST) {
+        const selected = listScope.parse(value.scope, "encode", []).value;
+        projection = selected.projection === "full" ? fullRow : compactRow;
+        if (selected.projection === "summary") {
+          profileVersion = 2;
+          const target = selected.kind === "exact" ? selected.selector : undefined;
+          projection = target ? refine(inventoryRow, "requested thread", item =>
+            item.threadId === target.threadId && item.backend === target.backend) : inventoryLinkRow;
+          metadata = inventoryMetadata;
+        }
+      } else if (key === Id.THREAD_QUEUE) {
+        const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
+        requiredGrantScopes = entry ? 3n : mask;
+        projection = entry ? queueEntry : queueSummary;
+      }
+      return {
+        requiredGrantScopes, profileVersion,
+        responseSchema: refine(collectionResponse(projection, metadata), "matching reuse revision", response => {
+          if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
+          if (response.kind === 2) {
+            return !!value.knownBaseline && sameValue(value.knownBaseline.rangeRev, response.rangeRev);
+          }
+          return true;
+        }),
+      };
+    });
+  }
+
+  register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
+  register("thread.history", 2, 3n, history, historyWindow);
+  register("search.content", 1, 3n,
+    row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
+      streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
+      streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
+    });
+  for (const tag of Object.keys(queries) as QueryTag[]) {
+    const q = queries[tag];
+    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
+  }
+
+  function attached(input: unknown): boolean {
+    if (!input || typeof input !== "object") return false;
+    if ("ref" in input) return true;
+    if ("resources" in input && Array.isArray(input.resources) && input.resources.length) return true;
+    return "target" in input && attached(input.target);
+  }
+
+  for (const tag of Object.keys(commands) as CommandTag[]) {
+    const { profileId, mask } = commands[tag];
+    const { dispatch, lookup, receipt } = commandSchemas(tag);
+    const additionalProfiles: Gate["additionalProfiles"] =
+      tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+    const shared = {
+      variant: tag, additionalProfiles,
+      coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
+    };
+    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      if (!attached(v.typedInput)) return {};
+      return {
+        requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
+        additionalProfiles: [...additionalProfiles, [2, 2]],
+      };
+    });
+    register("command.receipt", profileId, mask, lookup, receipt, shared);
+  }
+
+  const bulk = { profileVersion: 2 };
+  function resourceGate(purpose: ResourceRef["purpose"], resume = false) {
+    const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
+    return {
+      requiredGrantScopes: (read ? 256n : 512n)
+        | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
+        | (purpose === "messagingAttachment" ? 2049n : 0n),
+      additionalProfiles: purpose === "messagingAttachment" ? [[7, 1]] as const : [],
+      coreFeatureBits: CORE_NATIVE | (resume ? Feature.CORE_BULK_RESUME : 0n),
+    };
+  }
+
+  register("resource.prepare", 2, 512n, prepare, row({ ref: resourceRef, status }), bulk,
+    v => resourceGate(v.purpose));
+  const open = refine(row({
+    ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
+    verifiedOffset: u64, prefixDigest: opt(digest),
+  }), "direction and verified prefix", v =>
+    (v.direction === "download") === !!(resourceGate(v.ref.purpose).requiredGrantScopes & 256n)
+    && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
+  const opened = row({ acceptedOffset: u64, streamId: bindingId });
+  register("resource.open", 2, 512n, open, opened,
+    { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
+    v => ({
+      ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
+      responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
+    }));
+  for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
+    register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
+      v => resourceGate(v.ref.purpose));
+  }
+  for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
+    register(method, profile, grant, relay, relayed, {
+      streaming: "duplex_lane4", coreFeatureBits: relayFeature, streamItemSchema: bytes(65536),
+    });
+  }
+
+  subscribe("thread", 2, 3n, threadKey, turn);
+  subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
+  subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
+  subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
+  for (const topic of ["shutdown", "update"]) subscribe(topic, 1, 4096n, ownerTarget, lifecycle);
+
+  // Subscriptions inherit the exact same access and projection as their read.
+  function subscribeFamily(topic: "collection" | "command", method: string, name: string) {
+    const sources = [...variants.get(method)!.values()].filter(op => op.variant !== Id.PEER_DIRECTORY);
+    const cases = sources.map(op => [op.variant!, op.requestSchema] as const);
+    const scope = tagged(name, 1, cases);
+    register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
+      variant: topic, lane: 3, streaming: "server_stream",
+      streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
+    }, v => {
+      const source = resolveOperation(method, encodeValue(scope, v.scope));
+      return {
+        profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
+        requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,
+        coreFeatureBits: source.coreFeatureBits, streamItemSchema: eventBatch(source.responseSchema),
+      };
+    });
+  }
+  subscribeFamily("command", "command.receipt", "tag");
+  subscribeFamily("collection", "collection.read", "collectionId");
+  // Control PEER_DIR_DELTA travels from the gateway to an interested peer.
+  // No Lane 3 SUB_OPEN or additional wire RPC is involved.
+  register("directory", 1, 1n, row({ kind: lit("visible") }), peerDirDelta, {
+    lane: 1, streaming: "server_stream", allowedResponderRoles: gateways,
+    coreFeatureBits: Feature.CORE_PEER_DIR_DELTA, streamItemSchema: peerDirDelta,
+  });
+  return variants;
+}
+
+const variants = /* @__PURE__ */ buildRegistry();
+
+function allOperations(): readonly Operation[] {
+  return Array.from(variants.values()).flatMap(family => [...family.values()]);
+}
+
+export const pwf3Operations = /* @__PURE__ */ allOperations();
+
+export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
+export function getPwf3Operation(method: string): {
+  method: string; variants: Operation[]; requestSchema: Schema;
+  resolve: (request: DetCbor) => Operation;
+} | undefined;
+export function getPwf3Operation(method: string, variant?: string | number) {
+  const family = variants.get(method);
+  if (!family) return undefined;
+  if (variant !== undefined) return family.get(variant);
+  const entries = [...family.values()];
+  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
+  const name = key === 2 ? "topic" : method === "collection.read" ? "collectionId" : "tag";
+  return {
+    method, variants: entries,
+    requestSchema: entries.length === 1 ? entries[0].requestSchema
+      : tagged(name, key, entries.map(v => [v.variant!, v.requestSchema] as const)),
+    resolve: (request: DetCbor) => resolveOperation(method, request),
+  };
+}
+
+function operationFor(method: string, request: DetCbor) {
+  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
+  const tag = request instanceof Map ? request.get(key) : undefined;
+  const op = variants.get(method)?.get(undefined) ?? (typeof tag === "string" || typeof tag === "number"
+    ? getPwf3Operation(method, tag) : undefined);
+  if (!op) throw new SchemaError("tag", [method, key], "registered method and variant");
+  return op;
+}
+
+function resolveOperation(method: string, request: DetCbor) {
+  return operationFor(method, request).resolve(request);
+}
+
+export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
+export function validatePwf3Request(method: "command.receipt", request: DetCbor): Lookup;
+export function validatePwf3Request(method: "domain.read", request: DetCbor): DomainRead;
+export function validatePwf3Request(method: "thread.describe", request: DetCbor): Infer<typeof describe>;
+export function validatePwf3Request(method: "thread.history", request: DetCbor): Infer<typeof history>;
+export function validatePwf3Request(method: string, request: DetCbor): unknown;
+export function validatePwf3Request(method: string, request: DetCbor) {
+  return decodeValue(operationFor(method, request).requestSchema, request);
+}
+
+// Only compared after the registered request and response have validated.
+function sameValue(a: DetCbor, b: DetCbor): boolean {
+  if (a instanceof Map && b instanceof Map) {
+    return a.size === b.size && [...a].every(([k, v]) => b.has(k) && sameValue(v, b.get(k)));
+  }
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+  if (typeof a === "number" && typeof b === "bigint") return BigInt(a) === b;
+  if (typeof a === "bigint" && typeof b === "number") return a === BigInt(b);
+  return a === b;
+}
+
+export function validatePwf3Response(
+  method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
+): Receipt;
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint): unknown;
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE) {
+  const op = resolveOperation(method, request);
+  const result = decodeValue(op.responseSchema, response);
+  if (request instanceof Map && response instanceof Map) {
+    if (method === "command.dispatch" || method === "command.receipt") {
+      const dispatch = method === "command.dispatch";
+      if (response.get(1) !== request.get(3) || response.get(2) !== request.get(2)
+        || !sameValue(response.get(12), request.get(dispatch ? 6 : 4))
+        || (dispatch && !sameValue(response.get(3), request.get(5)))) {
+        throw new SchemaError("constraint", [method], "matching command identity");
+      }
+    }
+    if (method === "resource.commit" && !sameValue(request.get(1), response)) {
+      throw new SchemaError("constraint", [method], "matching committed resource");
+    }
+    if (op.lane === 3 && response.get(1) !== request.get(1)) {
+      throw new SchemaError("constraint", [method], "matching subscription");
+    }
+  }
+  if (method === "collection.read" && response instanceof Map
+    && (response.get(1) === 2 || response.get(1) === 4) && !(features & Feature.CORE_COLLECTION_DELTA)) {
+    throw new SchemaError("constraint", [method], "CORE_COLLECTION_DELTA");
+  }
+  return result;
+}
+
+export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint) {
+  const op = resolveOperation(method, request);
+  if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
+    throw new SchemaError("constraint", [method], "negotiated stream");
+  }
+  const value = decodeValue(op.streamItemSchema, item);
+  if (op.lane === 3 && request instanceof Map && item instanceof Map) {
+    if (request.get(1) !== item.get(1)) throw new SchemaError("constraint", [method], "subscription ID");
+    if (op.variant === "collection" || op.variant === "command") {
+      const events = item.get(4);
+      if (Array.isArray(events)) for (const event of events) {
+        validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
+          request.get(3), event, features);
+      }
+    }
+  }
+  return value;
+}
+
+export function authorizePwf3Operation(
+  role: PeerRole, support: OperationSupport, grants: bigint, method: string, request: DetCbor,
+  responder: PeerRole = PeerRole.owner,
+  interest?: SubscriptionInterestPolicy,
+  authenticatedOwner?: string,
+): E | undefined {
+  if (!(support.coreFeatureBits & CORE_NATIVE)) return E.ERR_UNSUPPORTED_VERSION;
+  let op: Operation;
+  try {
+    op = resolveOperation(method, request);
+  } catch (error) {
+    if (error instanceof SchemaError) return E.ERR_INVALID_REQUEST;
+    throw error;
+  }
+  if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
+  if ((op.coreFeatureBits & ~support.coreFeatureBits)
+    || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
+    || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {
+    return E.ERR_PROFILE_UNSUPPORTED;
+  }
+  // Transport support and grants can be checked independently at setup.
+  // Supply the current viewer's interest again at delivery time.
+  if (interest && method === "thread.subscribe" && request instanceof Map) {
+    const thread = decodeValue(threadKey, request.get(3));
+    if (!authenticatedOwner || !interest.liveTranscriptsLru.some(live =>
+      live.owner === authenticatedOwner && live.thread.threadId === thread.threadId
+      && live.thread.backend === thread.backend)) return E.ERR_SCOPE_DENIED;
+  }
+  if (interest && method === "events.subscribe" && request instanceof Map) {
+    const scope = request.get(3);
+    if (scope instanceof Map && ((op.variant === "git" && !interest.watchedWorkspaces.has(scope.get(1)))
+      || (op.variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))))) return E.ERR_SCOPE_DENIED;
+  }
+  if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
+}

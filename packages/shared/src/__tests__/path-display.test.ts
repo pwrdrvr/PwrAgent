@@ -103,4 +103,28 @@ describe("formatPathRelativeToDirectories", () => {
     }
     expect(failureCount, `${failureCount}/${caseCount} cases failed:\n${failures.join("\n")}`).toBe(0);
   });
+
+  it("relativizes paths across macOS NFC/NFD normalization mismatches", () => {
+    expect(
+      formatPathRelativeToDirectories(
+        "/Users/cafe\u0301/repo/src/カ\u3099イド.ts",
+        ["/Users/café/repo"],
+      ),
+    ).toBe("src/カ\u3099イド.ts");
+    expect(
+      formatPathRelativeToDirectories(
+        "/Users/café/repo/src/한글.md",
+        ["/Users/cafe\u0301/repo"],
+      ),
+    ).toBe("src/한글.md");
+  });
+
+  it("survives Windows length-changing Unicode case folding without shifting slice offsets", () => {
+    expect(
+      formatPathRelativeToDirectories("C:\\i\u0307repo\\src\\app.ts", ["C:\\\u0130repo"]),
+    ).toBe("src\\app.ts");
+    expect(
+      formatPathRelativeToDirectories("C:\\\u0130repo\\src\\app.ts", ["C:\\i\u0307repo"]),
+    ).toBe("src\\app.ts");
+  });
 });

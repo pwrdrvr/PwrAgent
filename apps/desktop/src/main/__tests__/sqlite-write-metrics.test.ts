@@ -1,5 +1,4 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +20,8 @@ import { projectActiveThreadSubAgents } from "@pwragent/shared/subagent-visibili
 import type { AutomationRunSourceMetadata } from "@pwragent/shared/contracts/automations";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
+import { AcpBackendAdapter, type AcpSessionMetadata } from "../app-server/acp-backend-adapter";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { runGitCommand } from "../app-server/git-executable";
 import { CodexEnvironmentHydrationStore } from "../storage/codex-environment-hydration-store";
@@ -30,6 +31,10 @@ import { AutomationStore } from "../storage/automation-store";
 import { AutomationScheduler } from "../automations/automation-scheduler";
 import { DesktopAutomationService } from "../automations/desktop-automation-service";
 import { RuntimeLeaseManager } from "../runtime-lease-manager";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { createHash, randomUUID } from "node:crypto";
 import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
@@ -292,6 +297,43 @@ describe("sqlite write metrics", () => {
     } finally { await registry.close(); }
   });
 
+  it("budgets a Details branch switch", async () => {
+    const cwd = path.join(tempDir, "repo");
+    mkdirSync(cwd);
+    const config = path.join(tempDir, "gitconfig");
+    writeFileSync(config, "");
+    const git = (args: string[]) => runGitCommand(cwd, [
+      "-c", "core.hooksPath=" + path.join(tempDir, "empty-hooks"),
+      "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+      "-c", "user.email=fixture@example.invalid", ...args,
+    ], { env: { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" } });
+    await git(["init", "-b", "main"]);
+    await git(["commit", "--allow-empty", "-m", "init"]);
+    await git(["branch", "topic"]);
+    const threadId = "a2222222-2222-4222-8222-222222222222";
+    const identity = { backend: "claude" as const, threadId };
+    const sessions = new ClaudeSessionStore(path.join(tempDir, "claude"));
+    await sessions.save({ cwd, thread: {
+      id: threadId, source: "claude", title: "Switch budget", titleSource: "explicit", projectKey: cwd,
+      linkedDirectories: [{ id: cwd, path: cwd, label: "repo", kind: "local" }],
+    } });
+    await store.setThreadExpectedBranch({ ...identity, branch: "main" });
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(), overlayStore: store,
+      agentToolMcpServer: null, pdfToolMcpServer: null, claudeBackendOptions: { store: sessions },
+    });
+    try {
+      await registry.listThreads({ backend: "claude" });
+      const switched = await measureSqliteWrites(() => registry.switchThreadBranch({ ...identity, branch: "topic" }));
+      expect((await git(["branch", "--show-current"])).stdout.trim()).toBe("topic");
+      expect(await store.getThreadOverlayState(identity)).toMatchObject({
+        gitBranch: "topic", observedGitBranch: "topic",
+      });
+      expectSqliteWriteBudget({ scenario: "details-branch-switch",
+        note: "One operator branch switch from the Details rail: the expected-branch overlay write. Operator-paced; ~0.3 MB/day at 20 switches/day; nothing on idle.", writes: switched.writes });
+    } finally { await registry.close(); }
+  });
+
   it.each([false, true])("steers Claude once per request and dispatches queued input only after completion (causal messaging=%s)", async (causal) => {
     const run = gitCommand.getMockImplementation()!;
     // This fixture is not a Git repository. Queue completion must wait on the
@@ -491,8 +533,8 @@ describe("sqlite write metrics", () => {
       expectSqliteWriteBudget({
         scenario: `antigravity-${status}-${reportsUsage ? "with-usage" : "without-usage"}`,
         note: reportsUsage
-          ? "One Antigravity prompt settlement with usage. Usage adds 2 commits and 148,320 WAL bytes over the completion baseline, or 14.8 MB/day at 100 turns/day."
-          : "One Antigravity prompt settlement without usage, the baseline for terminal accounting.",
+          ? "One Antigravity prompt settlement with usage. Usage adds one commit and 78,280 WAL bytes over the completion baseline, or 7.83 MB/day at 100 turns/day."
+          : "One Antigravity prompt settlement without usage. Terminal accounting makes no writes.",
         writes,
       });
     } finally {
@@ -529,7 +571,7 @@ describe("sqlite write metrics", () => {
       const pricing = await store.readThreadPricing(target);
       expect(pricing.lines).toHaveLength(1);
       expect(pricing.lines[0]).toMatchObject({ totalCostMicros: 400_000, outputTokens: 80 });
-      expectSqliteWriteBudget({ scenario: "claude-live-turn-usage", note: "Three live usage reports and the result's, each in its own flush window: one commit per report. Reports run at most every 30 s and only while Claude streams, so ~120 commits per streaming hour (~6.8 MB at ~57 KB each); 0 MB/day idle", writes });
+      expectSqliteWriteBudget({ scenario: "claude-live-turn-usage", note: "Three live reports and the result, each in its own flush window. One commit per changed report. At one report every 30 seconds, the measured mix projects about 3.1 MB of WAL per streaming hour.", writes });
     } finally { await registry.close(); }
   });
 
@@ -684,6 +726,227 @@ describe("sqlite write metrics", () => {
       expectSqliteWriteBudget({ scenario: "claude-subagent-cards",
         note: "one Claude sub-agent's start and end, then a late report: 2 commits per sub-agent, ~24.7 KB WAL each; ~1 MB/day at 20 sub-agents/day, ~10 MB/day at 200; zero idle", writes });
     } finally { await registry.close(); }
+  });
+
+  it("budgets real streamed ACP native sub-agent writes (Antigravity coalesced launch/settle and Grok zero-write progress)", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(), overlayStore: store,
+      agentToolMcpServer: null, pdfToolMcpServer: null,
+    });
+    const internal = registryModules(registry).subAgentMonitorService;
+    const buildAgent = (backendId: "acp:antigravity" | "acp:grok", registryId: string): AcpInstalledAgentRecord => ({
+      backendId,
+      registryId,
+      name: registryId,
+      version: "1.0.0",
+      installStatus: "installed",
+      authStatus: "authenticated",
+      distributionKind: "local",
+      distributionSource: registryId,
+      verificationStatus: "not-applicable",
+      allowlistRuleId: `local-${registryId}`,
+      launchDescriptor: {
+        backendId,
+        registryId,
+        distributionKind: "local",
+        command: `/opt/example/${registryId}`,
+        args: [],
+        env: {},
+      },
+      installedAt: 1_000,
+      updatedAt: 1_000,
+    });
+
+    // 1. Antigravity: 4 parallel invoke_subagent tool_calls coalesced into 1 launch commit
+    //    + 1 turn-settlement commit (2 commits total) driven through AcpBackendAdapter.
+    let resolveAgPrompt!: (value: { stopReason: string }) => void;
+    const agTransport = new FakeAcpAgentTransport({ "session/new": { sessionId: "ag-thread" } });
+    const agBaseRequest = agTransport.request.bind(agTransport);
+    agTransport.request = async (method, params, timeoutMs) => {
+      if (method === "session/prompt") {
+        agTransport.requests.push({ method, params, timeoutMs });
+        return await new Promise((resolve) => {
+          resolveAgPrompt = resolve as (value: { stopReason: string }) => void;
+        });
+      }
+      return await agBaseRequest(method, params, timeoutMs);
+    };
+    const agAgent = buildAgent("acp:antigravity", "antigravity");
+    const agSessions = new Map<string, AcpSessionMetadata>();
+    const agAdapter = new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      acpAgentStore: {
+        getInstalledAgent: (id) => (id === "acp:antigravity" ? agAgent : undefined),
+        listInstalledAgents: () => [agAgent],
+        upsertInstalledAgent: () => {},
+      },
+      acpSessionStore: {
+        getSession: (_backendId, sessionId) => agSessions.get(sessionId),
+        listSessions: () => [...agSessions.values()],
+        upsertSession: (metadata) => { agSessions.set(metadata.sessionId, metadata); },
+      },
+      createAcpTransport: () => agTransport,
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      recordSubAgents: async (params) => { await internal.recordAcpSubAgents(params); },
+    });
+
+    // 2. Grok: 25 streamed subagent_progress ticks through AcpBackendAdapter write 0 commits.
+    let resolveGrokPrompt!: (value: { stopReason: string }) => void;
+    const grokTransport = new FakeAcpAgentTransport({ "session/new": { sessionId: "grok-thread" } });
+    const grokBaseRequest = grokTransport.request.bind(grokTransport);
+    grokTransport.request = async (method, params, timeoutMs) => {
+      if (method === "session/prompt") {
+        grokTransport.requests.push({ method, params, timeoutMs });
+        return await new Promise((resolve) => {
+          resolveGrokPrompt = resolve as (value: { stopReason: string }) => void;
+        });
+      }
+      return await grokBaseRequest(method, params, timeoutMs);
+    };
+    const grokAgent = buildAgent("acp:grok", "grok");
+    const grokSessions = new Map<string, AcpSessionMetadata>();
+    const grokAdapter = new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      acpAgentStore: {
+        getInstalledAgent: (id) => (id === "acp:grok" ? grokAgent : undefined),
+        listInstalledAgents: () => [grokAgent],
+        upsertInstalledAgent: () => {},
+      },
+      acpSessionStore: {
+        getSession: (_backendId, sessionId) => grokSessions.get(sessionId),
+        listSessions: () => [...grokSessions.values()],
+        upsertSession: (metadata) => { grokSessions.set(metadata.sessionId, metadata); },
+      },
+      createAcpTransport: () => grokTransport,
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      recordSubAgents: async (params) => { await internal.recordAcpSubAgents(params); },
+    });
+
+    try {
+      const agClient = await agAdapter.getClient("acp:antigravity");
+      const agSession = await agClient.startSession({ cwd: "/tmp/ag-budget", executionMode: "default" });
+      await agClient.startPrompt({ sessionId: agSession.sessionId, prompt: "Audit four repos", turnId: "ag-turn-1" });
+
+      const agMeasured = await measureSqliteWrites(async () => {
+        for (const index of [1, 2, 3, 4]) {
+          agTransport.emitSessionUpdate(agSession.sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: `call-${index}`,
+            name: "invoke_subagent",
+            title: "Run invoke_subagent",
+            status: "in_progress",
+            args: { Role: `Auditor ${index}`, TypeName: "research", Prompt: `Audit repo ${index}` },
+          });
+          agTransport.emitSessionUpdate(agSession.sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: `call-${index}`,
+            status: "completed",
+          });
+        }
+        const monitorIds = [1, 2, 3, 4].map((index) => `acp-native:call-${index}`);
+        await vi.waitFor(async () => {
+          const cards = await store.getThreadSubAgents({
+            backend: "acp:antigravity",
+            threadId: agSession.sessionId,
+            monitorIds,
+          });
+          expect(cards).toHaveLength(4);
+          expect(cards.every((c) => c.status === "running")).toBe(true);
+        });
+
+        agTransport.emitSessionUpdate(agSession.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Finished auditing all four repos." },
+        });
+        resolveAgPrompt({ stopReason: "end_turn" });
+
+        await vi.waitFor(async () => {
+          const cards = await store.getThreadSubAgents({
+            backend: "acp:antigravity",
+            threadId: agSession.sessionId,
+            monitorIds,
+          });
+          expect(cards).toHaveLength(4);
+          expect(cards.every((c) => c.status === "success")).toBe(true);
+        });
+      });
+
+      expect(await store.readThreadSubAgentLensCounts({
+        backend: "acp:antigravity",
+        threadId: agSession.sessionId,
+        visibleSince: 0,
+      })).toEqual({ harness: 4, pwragent: 0, "token-miser": 0 });
+      expectSqliteWriteBudget({
+        scenario: "acp-subagent-cards",
+        note: "four parallel Antigravity invoke_subagent session/updates coalesced into 1 launch commit + 1 turn-settlement commit through AcpBackendAdapter (2 commits total; ~1.0 MB/day at 20 batches/day, zero progress/idle writes)",
+        writes: agMeasured.writes,
+      });
+
+      const grokClient = await grokAdapter.getClient("acp:grok");
+      const grokSession = await grokClient.startSession({ cwd: "/tmp/grok-budget", executionMode: "default" });
+      await grokClient.startPrompt({ sessionId: grokSession.sessionId, prompt: "Research docs", turnId: "grok-turn-1" });
+      grokTransport.emitSessionUpdate(grokSession.sessionId, {
+        sessionUpdate: "subagent_spawned",
+        subagent_id: "grok-sa-budget-1",
+        subagent_type: "Explore",
+        description: "Research docs",
+        model: "grok-4.7",
+      });
+      await vi.waitFor(async () => {
+        const stored = await store.getThreadSubAgent({
+          backend: "acp:grok",
+          threadId: grokSession.sessionId,
+          monitorId: "acp-native:grok-sa-budget-1",
+        });
+        expect(stored?.status).toBe("running");
+      });
+
+      const progressMeasured = await measureSqliteWrites(async () => {
+        for (let tick = 1; tick <= 25; tick += 1) {
+          grokTransport.emitSessionUpdate(grokSession.sessionId, {
+            sessionUpdate: "subagent_progress",
+            subagent_id: "grok-sa-budget-1",
+            tool_calls: tick,
+            tokens_used: tick * 500,
+          });
+        }
+        // Wait past the 25ms coalescing window so any regressed scheduled flush fires inside measurement.
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      expectSqliteWriteBudget({
+        scenario: "acp-subagent-progress",
+        note: "25 streamed Grok subagent_progress ticks through AcpBackendAdapter; progress stays in memory, zero commits",
+        writes: progressMeasured.writes,
+      });
+
+      grokTransport.emitSessionUpdate(grokSession.sessionId, {
+        sessionUpdate: "subagent_finished",
+        subagent_id: "grok-sa-budget-1",
+        status: "completed",
+        output: "Done",
+      });
+      grokTransport.emitSessionUpdate(grokSession.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Done." },
+      });
+      resolveGrokPrompt({ stopReason: "end_turn" });
+      await vi.waitFor(async () => {
+        const stored = await store.getThreadSubAgent({
+          backend: "acp:grok",
+          threadId: grokSession.sessionId,
+          monitorId: "acp-native:grok-sa-budget-1",
+        });
+        expect(stored?.status).toBe("success");
+      });
+    } finally {
+      await agAdapter.close();
+      await grokAdapter.close();
+      await registry.close();
+    }
   });
 
   it("persists a federated bulk dismissal in one commit and retains the original cards", async () => {
@@ -1411,6 +1674,124 @@ describe("sqlite write metrics", () => {
       scenario: "queued-scheduled-action-hold",
       writes,
     });
+  });
+
+  it("batches archived-thread scheduled action cancellations in one SQLite commit", async () => {
+    const actionStore = new ScheduledThreadActionStore(stateDb);
+    const now = 10_000;
+    for (let i = 0; i < 12; i += 1) {
+      actionStore.create({
+        id: `archive-sched-${i}`,
+        backend: "claude",
+        threadId: "thread-archived-batch",
+        kind: "turn",
+        origin: "desktop",
+        scheduledFor: now + 60_000 + i,
+        displayText: `Scheduled ${i}`,
+        turn: { input: [{ type: "text", text: `Scheduled ${i}` }] },
+        now,
+      });
+    }
+    actionStore.create({
+      id: "archive-held-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "turn",
+      origin: "desktop",
+      scheduledFor: now + 60_000,
+      displayText: "Held turn",
+      turn: { input: [{ type: "text", text: "Held turn" }] },
+      now,
+    });
+    actionStore.claim("archive-held-1", { now, ownerId: "scheduler-1", leaseExpiresAt: now + 30_000 });
+    actionStore.markQueued("archive-held-1", "scheduled-turn:archive-held-1", now, "scheduler-1");
+    actionStore.markHeld("archive-held-1", "scheduled-turn:archive-held-1", "Previous turn failed", now + 1, "scheduler-1");
+
+    actionStore.create({
+      id: "archive-queued-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "turn",
+      origin: "desktop",
+      scheduledFor: now + 60_000,
+      displayText: "Queued turn",
+      turn: { input: [{ type: "text", text: "Queued turn" }] },
+      now,
+    });
+    actionStore.claim("archive-queued-1", { now, ownerId: "scheduler-1", leaseExpiresAt: now + 30_000 });
+    actionStore.markQueued("archive-queued-1", "scheduled-turn:archive-queued-1", now, "scheduler-1");
+
+    actionStore.create({
+      id: "archive-notice-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "notification",
+      origin: "agent",
+      scheduledFor: now + 60_000,
+      displayText: "Operator reminder",
+      notification: { title: "Reminder", body: "Keep reminder", urgency: "normal" },
+      now,
+    });
+
+    const listeners = new Set<(event: AgentEvent) => void | Promise<void>>();
+    const cancelQueuedTurn = vi.fn();
+    const cancelPendingReview = vi.fn();
+    const service = new ScheduledThreadActionService({
+      store: actionStore,
+      now: () => now + 5_000,
+      registry: {
+        onEvent: (listener: (event: AgentEvent) => void | Promise<void>) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        publishLocalEvent: vi.fn(async () => {}),
+        cancelQueuedTurn,
+        cancelPendingReview,
+      } as never,
+    });
+    service.start();
+    await Promise.resolve();
+    await service.evaluateDueActions();
+
+    try {
+      const emitArchived = async (threadId: string) => {
+        const event: AgentEvent = {
+          backend: "claude",
+          notification: { method: "thread/archived", params: { threadId } },
+        };
+        await Promise.all([...listeners].map((listener) => listener(event)));
+      };
+
+      const { writes } = await measureSqliteWrites(async () => {
+        await emitArchived("thread-archived-batch");
+      });
+
+      expect(actionStore.get("archive-sched-11")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-held-1")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-queued-1")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-notice-1")?.status).toBe("scheduled");
+      expect(cancelQueuedTurn).toHaveBeenCalledWith("scheduled-turn:archive-held-1", "Scheduled action cancelled.");
+      expect(cancelQueuedTurn).toHaveBeenCalledWith("scheduled-turn:archive-queued-1", "Scheduled action cancelled.");
+      expect(writes.commits).toBe(1);
+      expect(writes.statements).toBe(1);
+      expectSqliteWriteBudget({
+        note:
+          "archiving a thread cancels all 14 unstarted scheduled/held/queued actions "
+          + "in one SQLite transaction and one UPDATE statement; archiving a thread "
+          + "with no pending actions writes nothing (~0 MB/day idle).",
+        scenario: "archived-thread-scheduled-actions-cancel-batch",
+        writes,
+      });
+
+      const emptyMeasurement = await measureSqliteWrites(async () => {
+        await emitArchived("thread-archived-empty");
+      });
+      expect(emptyMeasurement.writes.commits).toBe(0);
+      expect(emptyMeasurement.writes.statements).toBe(0);
+      expect(emptyMeasurement.writes.rowsChanged).toBe(0);
+    } finally {
+      service.dispose();
+    }
   });
 
   it("persists live Token Miser helper pricing and batches terminal cards", async () => {
@@ -2416,11 +2797,16 @@ describe("sqlite write metrics", () => {
       try {
         await internal.emit(workerUsage(1_000));
         expect(await storedWorkerLine()).toBeUndefined();
+        registryModules(registry).subAgentMonitorService.setCodexNativeSubAgentParent("worker-review", "flattened-parent");
         expect((await registryModules(registry).threadUsageLedger.readThreadPricingWithLiveTokenMiser({
           backend: "codex", threadId: "worker-review",
         })).lines.find((line) => line.scope === "monitor")).toMatchObject({
           threadId: "worker-review", inputTokens: 1_000,
         });
+        const monitors = registryModules(registry).subAgentMonitorService;
+        await monitors.persistLiveCodexNativeSubAgentUsage("worker-review");
+        expect([...monitors.heldWorkerPricingLines("worker-review")]).toEqual([]);
+        expect(await storedWorkerLine()).toMatchObject({ threadId: "worker-review", inputTokens: 1_000 });
       } finally {
         await registry.close();
       }
@@ -4337,6 +4723,7 @@ describe("sqlite write metrics", () => {
     leases.acquire("federation");
     leases.acquire("mcp_connections");
     leases.acquire("background");
+    leases.acquire("factory");
 
     const { writes } = await measureSqliteWrites(() => {
       for (let tick = 0; tick < 360; tick += 1) {
@@ -4344,12 +4731,37 @@ describe("sqlite write metrics", () => {
         leases.snapshot("federation");
         leases.snapshot("mcp_connections");
         leases.snapshot("background");
+        leases.snapshot("factory");
       }
     });
 
     expectSqliteWriteBudget({
-      note: "one idle hour: PID-owned messaging, federation, MCP connection, and background leases",
+      note: "one idle hour: PID-owned messaging, federation, MCP connection, background, and Factory leases",
       scenario: "idle-hour-runtime-leases",
+      writes,
+    });
+  });
+
+  it("persists each change of Factory owner in one commit", async () => {
+    const store = new AppRuntimeInstanceStore(stateDb);
+    const manager = (instanceId: string, processId: number) => new RuntimeLeaseManager({
+      store, instanceId, processId, profileName: "default", cwd: "/tmp/PwrAgnt",
+      now: () => 1_800_000_000_000, processIsAlive: () => true,
+    });
+    const original = manager("factory-original", 1234);
+    const replacement = manager("factory-replacement", 1235);
+    original.ensureInstanceRecorded();
+    replacement.ensureInstanceRecorded();
+    const { writes } = await measureSqliteWrites(() => {
+      expect(original.acquire("factory").acquired).toBe(true);
+      expect(replacement.acquire("factory").acquired).toBe(false);
+      expect(replacement.takeOverFactoryLease("factory-original").acquired).toBe(true);
+      expect(original.release("factory")).toBe(false);
+      expect(replacement.release("factory")).toBe(true);
+    });
+    expectSqliteWriteBudget({
+      note: "Factory acquisition, explicit takeover, and release each commit once",
+      scenario: "factory-profile-owner-lifecycle",
       writes,
     });
   });
@@ -4426,14 +4838,12 @@ describe("sqlite write metrics", () => {
       store: instances,
     });
     const owner = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery,
       leaseManager: ownerLeases,
       registry,
       settings,
     });
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery,
       leaseManager: viewerLeases,
       registry,
@@ -4493,6 +4903,52 @@ describe("sqlite write metrics", () => {
     });
   });
 
+  it("holds a federated child mount with local parent subthreadOrder prepend to one commit", async () => {
+    await store.setThreadParent({
+      backend: "codex",
+      threadId: "local-sibling",
+      parentThreadId: "thread-parent",
+      parentThreadBackend: "codex",
+    });
+    const pinArgs = {
+      ref: buildFederatedThreadRef({
+        backend: "claude",
+        instanceId: "pwr_child",
+        threadId: "thread-remote-child",
+      }),
+      instanceLabel: "Child Mac",
+      pinnedVia: "child" as const,
+      localInstanceId: "pwr_parent",
+      summary: {
+        source: "claude" as const,
+        id: "thread-remote-child",
+        title: "Remote child",
+        titleSource: "fallback" as const,
+        linkedDirectories: [],
+        inbox: { inInbox: false },
+        parentThreadId: "thread-parent",
+        parentThreadBackend: "codex" as const,
+        parentThreadInstanceId: "pwr_parent",
+      },
+    };
+    const { writes } = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect((await store.getThreadOverlayState({ backend: "codex", threadId: "thread-parent" }))?.subthreadOrder)
+      .toEqual(["thread-remote-child", "local-sibling"]);
+    expectSqliteWriteBudget({
+      note: "one atomic commit for remote pin, routing target, and local parent subthreadOrder prepend; at 20 mounts/day and ~37 KiB/commit, ~0.74 MB/day; no idle writes",
+      scenario: "federated-child-mount-local-parent-order",
+      writes,
+    });
+    const remount = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect(remount.writes.commits).toBe(1);
+    expect(remount.writes.statements).toBe(2);
+    expect(remount.writes.rowsChanged).toBe(2);
+  });
+
   it("holds federated child archive-ungrouping to its write budget", async () => {
     const ref = buildFederatedThreadRef({
       backend: "codex",
@@ -4547,6 +5003,85 @@ describe("sqlite write metrics", () => {
       scenario: "federated-child-archive-ungroup",
       writes,
     });
+  });
+
+  it("Connect dispatches a durable phone reply only once across retries and receipt reads", async () => {
+    const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));
+    const service = new DurableTurnRequestService({
+      storage: new SqliteDurableTurnRequestStore(stateDb), ownerInstanceId: "owner", authorize: async () => {}, dispatch,
+    });
+    const request = { backend: "codex" as const, threadId: "a", input: [{ type: "text" as const, text: "hello" }] };
+    const clientRequest = { version: 1 as const, id: randomUUID(), createdAt: Date.now(), payloadHash: "" };
+    clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", { clientRequest, request })).digest("hex");
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let i = 0; i < 2; i++) {
+        expect((await service.submit("phone:device", { request, clientRequest })).state).toBe("dispatched");
+        expect((await service.get("phone:device", { backend: "codex", threadId: "a", id: clientRequest.id }))?.state).toBe("dispatched");
+      }
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expectSqliteWriteBudget({ scenario: "connect-phone-reply", note: "one text turn, one retry and two receipt reads", writes });
+  });
+
+  it("Connect budgets real restoration retries with a missing listener and a shared gateway", async () => {
+    const storage = await import("../federation/cloudflare-setup-storage");
+    const federation = await import("../federation/federation-runtime");
+    const validation = await import("../federation/cloudflare-security-validation");
+    const runtime = await import("../runtime-lease-manager");
+    const { getManagedConnect, disposeManagedConnect } = await import("../federation/connect-service");
+    const leases = new RuntimeLeaseManager({
+      instanceId: "connect-owner", processId: 1234, profileName: "default",
+      store: new AppRuntimeInstanceStore(stateDb),
+    });
+    leases.acquire("messaging");
+    const hostname = "test.example.com";
+    const gateway = { team: "team.cloudflareaccess.com", applicationId: "app", audience: "aud" };
+    const connectGateway = vi.fn<() => object | undefined>();
+    const mocks = [
+      vi.spyOn(runtime, "getRuntimeLeaseManager").mockReturnValue(leases),
+      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ connectGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
+      vi.spyOn(storage, "requireSecureStorage").mockImplementation(() => {}),
+      vi.spyOn(storage, "loadConnectRegistration").mockResolvedValue({
+        host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: "unused",
+      }),
+      vi.spyOn(storage, "saveConnectRegistration").mockResolvedValue(undefined),
+      vi.spyOn(storage, "loadCloudflareSetup").mockResolvedValue({
+        version: 1, hostname, accountId: "a", zoneId: "z", zoneName: "example.com", name: "test", listenPort: 1,
+        gate: "oauth", teamDomain: gateway.team, applicationId: "app", applicationAud: "aud", dnsId: "dns",
+        clients: [], verifier: { id: "id", label: "test", expiresAt: "", revoked: false, clientId: "id", clientSecret: "test" },
+      }),
+      vi.spyOn(validation, "validateCloudflareBoundary").mockRejectedValue(new Error("Tunnel starting")),
+    ];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const restore = async () => {
+      connectGateway.mockClear();
+      const service = getManagedConnect();
+      await service.run({ action: "restore" });
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(connectGateway).toHaveBeenCalledTimes(6);
+      expect(service.status.state).toBe("failed");
+      await disposeManagedConnect();
+    };
+    try {
+      const missing = await measureSqliteWrites(restore);
+      expectSqliteWriteBudget({
+        scenario: "connect-missing-gateway", note: "restore and five retries before the listener starts", writes: missing.writes,
+      });
+      const { writes } = await measureSqliteWrites(async () => {
+        leases.acquire("federation");
+        connectGateway.mockReturnValue({ securityProbes: {} });
+        await restore();
+        expect(leases.snapshot("federation").leaseHeld).toBe(true);
+        leases.release("federation");
+      });
+      expectSqliteWriteBudget({
+        scenario: "connect-profile-lease", note: "gateway start, Connect restore and five tunnel retries, gateway stop", writes,
+      });
+    } finally {
+      await disposeManagedConnect();
+      vi.useRealTimers();
+      for (const mock of mocks) mock.mockRestore();
+    }
   });
 
   it("holds runtime lease acquisition and release to its budget", async () => {
@@ -4863,6 +5398,37 @@ function buildUnpricedGrokUsageLine(index: number): ThreadUsageLineRecord {
         + "exactly one journal row survives, and commits track save calls "
         + "because each save is its own transaction",
       scenario: "composer-draft-typing",
+      writes,
+    });
+  });
+
+  it("budgets the short-draft journal commit when a composer is cleared", async () => {
+    const drafts = new ComposerDraftRecoveryStore(stateDb);
+    const draft = drafts.save({ draft: {
+      scopeKey: "thread:codex:short-draft",
+      scopeKind: "thread",
+      backend: "codex",
+      threadId: "short-draft",
+      text: "how about now",
+      skillTokens: [],
+      imageAttachments: [],
+      status: "unsent",
+      createdAt: 1,
+      updatedAt: 2,
+      contentHash: "short-draft",
+      charCount: 13,
+    } });
+    const { writes } = await measureSqliteWrites(() => {
+      drafts.recordHistory({ ...draft, status: "abandoned", updatedAt: 3 });
+      drafts.clear(draft.scopeKey);
+    });
+
+    expect(drafts.listLatest()).toEqual([]);
+    expect(drafts.listCandidates({ scopeKey: draft.scopeKey, includeUnsent: false }))
+      .toMatchObject([{ text: draft.text, status: "abandoned" }]);
+    expectSqliteWriteBudget({
+      note: "Clearing one short draft commits its final journal entry and removes the live draft in a second commit.",
+      scenario: "composer-short-draft-finalization",
       writes,
     });
   });

@@ -75,6 +75,8 @@ export function selectedThreadDockPlacement(
 // A project's header sits 2px under the one above it, so the next header
 // is this close to the list's top at the moment the last one leaves.
 const STUCK_SLACK_PX = 4;
+// Chromium snaps a stuck box to a layout unit, a fraction short of its edge.
+const STUCK_EDGE_PX = 0.5;
 
 function firstStuckExtent<T>(
   nodes: readonly T[],
@@ -119,4 +121,59 @@ export function stuckBandTop<T>(
   const top = header ? listTop + (header.bottom - header.top) : listTop;
   const divider = firstStuckExtent(dividers, top, read);
   return divider ? divider.bottom : top;
+}
+
+/**
+ * Where the band ends: above the divider stuck to the bottom of the list.
+ * Each project's divider also sticks to the bottom while its pinned rows run
+ * past it, so the section that holds the rest stays one click away. Only the
+ * project crossing the list's bottom edge can hold a divider there, and the
+ * dividers are in document order, so the first one that reaches the edge is
+ * the only one that can cover it.
+ */
+export function stuckBandBottom<T>(
+  listBottom: number,
+  dividers: readonly T[],
+  read: (node: T) => DockExtent,
+): number {
+  const seen = new Map<number, DockExtent>();
+  const measure = (index: number): DockExtent => {
+    const cached = seen.get(index);
+    if (cached) return cached;
+    const extent = read(dividers[index]!);
+    seen.set(index, extent);
+    return extent;
+  };
+  let first = 0;
+  let end = dividers.length;
+  let candidate: DockExtent | undefined;
+  let candidateIndex = -1;
+  while (first < end) {
+    const middle = first + Math.floor((end - first) / 2);
+    const extent = measure(middle);
+    if (extent.bottom < listBottom - STUCK_EDGE_PX) {
+      first = middle + 1;
+    } else {
+      end = middle;
+      candidate = extent;
+      candidateIndex = middle;
+    }
+  }
+  // A project's Unpinned, Snoozed, and Settled dividers can stack at the
+  // bottom edge (at most two stacked above the bottom-most divider), so walk
+  // back across consecutively touching dividers.
+  if (candidate && candidate.top < listBottom && candidate.bottom > candidate.top) {
+    let top = candidate.top;
+    const minIndex = Math.max(0, candidateIndex - 2);
+    for (let index = candidateIndex - 1; index >= minIndex; index -= 1) {
+      const above = measure(index);
+      if (above.bottom > above.top && above.top < top && above.bottom >= top - STUCK_SLACK_PX) {
+        top = above.top;
+      } else {
+        break;
+      }
+    }
+    return top;
+  }
+  return listBottom;
 }

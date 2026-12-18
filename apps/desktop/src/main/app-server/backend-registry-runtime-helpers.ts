@@ -3,6 +3,8 @@ import { PROJECT_PAUSED_ERROR_CODE } from "@pwragent/shared/project-forge-automa
 import { execFile as execFileCallback } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
+import type { TurnStartIdentity } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { type AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type PwrAgentThreadOrchestrationErrorCode,
@@ -78,6 +80,25 @@ export class ProjectPausedThreadMessageError extends Error {
   }
 }
 export class ThreadAlreadyActiveError extends Error {}
+
+export async function withDirectTurnStart<T>(
+  queue: ThreadTurnQueue,
+  identity: TurnStartIdentity,
+  start: () => Promise<T>,
+): Promise<T> {
+  if (queue.hasDispatchInFlight(identity)) {
+    throw new ThreadAlreadyActiveError("A queued turn is already dispatching for this thread.");
+  }
+  // Claim the gap before checkout and provider preparation can yield. A send
+  // arriving during a direct start waits for the ordinary queue drain.
+  const resume = queue.suspendDispatch(identity);
+  try {
+    return await start();
+  } finally {
+    resume();
+  }
+}
+
 export const execFile = promisify(execFileCallback);
 
 export async function pathExists(filePath: string): Promise<boolean> {

@@ -1,8 +1,12 @@
-import type {
-  AppServerReviewOutput,
-  AppServerReviewFinding,
-  AppServerThreadReviewEntry,
-} from "@pwragent/shared/contracts/normalized-app-server";
+import { recoverReviewFindings, validReviewLocation } from "./review-finding-recovery";
+import {
+  REVIEW_COULD_NOT_RUN_REASONS,
+  type AppServerReviewCouldNotRun,
+  type AppServerReviewCouldNotRunReason,
+  type AppServerReviewOutput,
+  type AppServerReviewFinding,
+  type AppServerThreadReviewEntry,
+} from "./contracts/normalized-app-server";
 
 /**
  * Exiting review mode is not proof that a review completed. Codex emits its
@@ -46,6 +50,9 @@ const REVIEW_OUTPUT_RUBRIC_LINES = [
 const EXPLICIT_REVIEW_FINDING_FIELDS =
   "Each explicit finding must contain title, body, confidence_score (0 to 1, reflecting certainty that the issue is real and verified in the code), priority (integer 0-3), and code_location with absolute_file_path plus line_range.start/end. Put the numeric priority in the priority field and leave the [P0]-[P3] tag out of the title.";
 
+const REVIEW_COULD_NOT_RUN_REASON_TEXT =
+  `reason is one of ${REVIEW_COULD_NOT_RUN_REASONS.map((reason) => `"${reason}"`).join(", ")}: access_denied when a permission or approval was refused, sandbox when the sandbox blocked a command or file you needed, missing_context when the diff, branch, or files to review were not available, other for anything else. explanation says in one or two sentences what blocked you, naming the command or path.`;
+
 /**
  * The structured review contract a PwrAgent Sub Agent child answers in when no
  * managed review tool is attached. Main parses the child's reply into the
@@ -57,6 +64,9 @@ export const REVIEW_OUTPUT_INSTRUCTIONS = [
   EXPLICIT_REVIEW_FINDING_FIELDS,
   ...REVIEW_OUTPUT_RUBRIC_LINES,
   "Do not wrap the JSON in Markdown fences and do not include prose outside it.",
+  "If access, the sandbox, or missing context stops you from reviewing the change, do not describe the problem in prose and do not guess a verdict. Return this JSON object instead:",
+  '{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked by the sandbox."}',
+  REVIEW_COULD_NOT_RUN_REASON_TEXT,
 ].join("\n");
 
 /**
@@ -73,6 +83,9 @@ export const REVIEW_OUTPUT_TOOL_INSTRUCTIONS = [
   EXPLICIT_REVIEW_FINDING_FIELDS,
   ...REVIEW_OUTPUT_RUBRIC_LINES,
   "After `submit_review_output` succeeds, end your turn with a brief one-sentence confirmation rather than repeating the JSON in plain text.",
+  "If access, the sandbox, or missing context stops you from reviewing the change, do not describe the problem in prose and do not guess a verdict. Call `submit_review_output` with `status: \"could_not_run\"` instead:",
+  '{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked by the sandbox."}',
+  REVIEW_COULD_NOT_RUN_REASON_TEXT,
 ].join("\n");
 
 /**
@@ -103,18 +116,48 @@ export function normalizeReviewConfidenceScore(
     : undefined;
 }
 
+function readReviewFinding(value: unknown): AppServerReviewFinding | undefined {
+  const finding = asRecord(value);
+  // Native reviews can omit a per-finding score. Use the same unscored
+  // value as plain-text and ledger findings, preserving invalid scores for rejection.
+  const score = finding?.confidence_score === undefined ? 0 : finding.confidence_score;
+  if (!finding || typeof finding.title !== "string" || !finding.title.trim()
+    || typeof finding.body !== "string"
+    || typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1
+    || (finding.priority != null && (typeof finding.priority !== "number"
+      || !Number.isInteger(finding.priority) || finding.priority < 0 || finding.priority > 3))
+    || !validReviewLocation(finding.code_location)) return undefined;
+  const category = normalizeReviewCategory(finding.category);
+  return {
+    title: finding.title, body: finding.body, confidence_score: score,
+    ...(typeof finding.priority === "number" ? { priority: finding.priority } : {}),
+    ...(category ? { category } : {}),
+    code_location: { absolute_file_path: finding.code_location.absolute_file_path,
+      line_range: { start: finding.code_location.line_range.start, end: finding.code_location.line_range.end } },
+  };
+}
+
 export function parseReviewOutputText(
   text: string | undefined,
+  options?: { exactVerdict?: boolean },
 ): AppServerReviewOutput | undefined {
-  if (!text?.trim()) {
-    return undefined;
-  }
-  const record = readReviewArtifactObject(text.trim());
-  if (!record) {
-    return undefined;
-  }
+  const envelope = text && reviewEnvelope(text);
+  return envelope ? parseReviewEnvelope(envelope.text, options) : undefined;
+}
+
+function parseReviewEnvelope(text: string, options?: { exactVerdict?: boolean }): AppServerReviewOutput | undefined {
+  if (!text.startsWith("{")) return undefined;
+  const record = readReviewArtifactObject(text);
+  return normalizeReviewOutputRecord(record, options);
+}
+
+export function normalizeReviewOutputRecord(
+  value: unknown, options?: { exactVerdict?: boolean },
+): AppServerReviewOutput | undefined {
+  const record = asRecord(value);
   if (
-    !Array.isArray(record.findings)
+    !record
+    || !Array.isArray(record.findings)
     || typeof record.overall_correctness !== "string"
     || !record.overall_correctness.trim()
     || typeof record.overall_explanation !== "string"
@@ -125,44 +168,15 @@ export function parseReviewOutputText(
   const confidenceScore = normalizeReviewConfidenceScore(
     record.overall_confidence_score,
   );
-  const findings = record.findings.flatMap(
-    (value): AppServerReviewOutput["findings"] => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return [];
-      }
-      const finding = value as Record<string, unknown>;
-      const location = asRecord(finding.code_location);
-      const lineRange = asRecord(location?.line_range);
-      if (
-        typeof finding.title !== "string"
-        || typeof finding.body !== "string"
-        || typeof finding.confidence_score !== "number"
-        || typeof location?.absolute_file_path !== "string"
-        || typeof lineRange?.start !== "number"
-        || typeof lineRange?.end !== "number"
-      ) {
-        return [];
-      }
-      return [{
-        title: finding.title,
-        body: finding.body,
-        confidence_score: finding.confidence_score,
-        ...(typeof finding.priority === "number"
-          ? { priority: finding.priority }
-          : {}),
-        ...(normalizeReviewCategory(finding.category)
-          ? { category: normalizeReviewCategory(finding.category) }
-          : {}),
-        code_location: {
-          absolute_file_path: location.absolute_file_path,
-          line_range: {
-            start: lineRange.start,
-            end: lineRange.end,
-          },
-        },
-      }];
-    },
-  );
+  const findings: AppServerReviewFinding[] = [];
+  for (const value of record.findings) {
+    const finding = readReviewFinding(value);
+    if (!finding) return undefined;
+    findings.push(finding);
+  }
+
+  if (options?.exactVerdict && ((record.overall_correctness !== "patch is correct"
+    && record.overall_correctness !== "patch is incorrect") || !record.overall_explanation.trim())) return undefined;
 
   return {
     findings,
@@ -178,6 +192,114 @@ export function parseReviewOutputText(
 }
 
 /**
+ * Reads a reviewer's report that it could not review. Requires
+ * `status: "could_not_run"` and a non-empty explanation; a reason PwrAgent
+ * does not know becomes `other` rather than discarding the report.
+ */
+export function normalizeReviewCouldNotRunRecord(value: unknown): AppServerReviewCouldNotRun | undefined {
+  const record = asRecord(value);
+  if (record?.status !== "could_not_run") return undefined;
+  const explanation = typeof record.explanation === "string" ? record.explanation.trim() : "";
+  if (!explanation) return undefined;
+  return { reason: readCouldNotRunReason(record.reason), explanation };
+}
+
+function readCouldNotRunReason(value: unknown): AppServerReviewCouldNotRunReason {
+  return (REVIEW_COULD_NOT_RUN_REASONS as readonly unknown[]).includes(value)
+    ? value as AppServerReviewCouldNotRunReason
+    : "other";
+}
+
+/** Reads the published `couldNotRun` field back from an item or entry. */
+export function readReviewCouldNotRun(value: unknown): AppServerReviewCouldNotRun | undefined {
+  const record = asRecord(value);
+  const explanation = typeof record?.explanation === "string" ? record.explanation.trim() : "";
+  if (!record || !explanation) return undefined;
+  return { reason: record.reason === "no_verdict" ? "no_verdict" : readCouldNotRunReason(record.reason), explanation };
+}
+
+const COULD_NOT_RUN_OBJECT_START = /\{\s*"(?:status|reason|explanation)"\s*:/g;
+
+/**
+ * Finds a could-not-run report in a reviewer's final text, fenced or not.
+ * Each candidate is read to its own closing brace, so prose after the report
+ * (even prose with braces) does not hide it.
+ */
+export function parseReviewCouldNotRunText(text: string | undefined): AppServerReviewCouldNotRun | undefined {
+  if (!text) return undefined;
+  for (const start of text.matchAll(COULD_NOT_RUN_OBJECT_START)) {
+    const candidate = balancedJsonObject(text, start.index);
+    if (!candidate) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    const report = normalizeReviewCouldNotRunRecord(value);
+    if (report) return report;
+  }
+  return undefined;
+}
+
+/** The object that opens at `start`, read to its matching brace outside strings. */
+function balancedJsonObject(text: string, start: number): string | undefined {
+  let depth = 0;
+  let inString = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (char === "\\") index += 1;
+      else if (char === "\"") inString = false;
+    } else if (char === "\"") {
+      inString = true;
+    } else if (char === "{") {
+      depth += 1;
+    } else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, index + 1);
+    }
+  }
+  return undefined;
+}
+
+const COULD_NOT_RUN_REASON_LABELS: Record<AppServerReviewCouldNotRunReason, string> = {
+  access_denied: "Access denied",
+  sandbox: "Blocked by sandbox",
+  missing_context: "Missing context",
+  other: "Blocked",
+  no_verdict: "No verdict",
+};
+
+export function reviewCouldNotRunReasonLabel(reason: AppServerReviewCouldNotRunReason): string {
+  return COULD_NOT_RUN_REASON_LABELS[reason] ?? COULD_NOT_RUN_REASON_LABELS.other;
+}
+
+/** The provider and older snapshots use both field spellings and locations. */
+export function reviewOutputFromItem(item: Record<string, unknown>): unknown {
+  const data = asRecord(item.data);
+  return data?.reviewOutput ?? data?.review_output ?? item.reviewOutput ?? item.review_output;
+}
+
+/** Preserve damaged provider objects as evidence for the text recovery path. */
+export function reviewFieldsFromItem(
+  item: Record<string, unknown>, text: string,
+): Pick<AppServerThreadReviewEntry, "review" | "output" | "couldNotRun"> {
+  const couldNotRun = readReviewCouldNotRun(asRecord(item.data)?.couldNotRun);
+  if (couldNotRun) return { review: text || couldNotRun.explanation, couldNotRun };
+  const raw = reviewOutputFromItem(item);
+  if (raw == null) return { review: text };
+  const output = normalizeReviewOutputRecord(raw);
+  if (output) return { review: text || output.overall_explanation, output };
+  const serialized = typeof raw === "string" ? raw : JSON.stringify(raw);
+  if (asRecord(raw) || looksLikeReviewJson(serialized)) return { review: serialized };
+  if (looksLikeReviewJson(text)) return { review: text };
+  // The field itself identified this payload as structured. Carry that
+  // information through a text-only entry even if the first token is broken.
+  return { review: ["```json", serialized, "```"].join("\n") };
+}
+
+/**
  * The prompt asks for a bare JSON object and nothing else. Grok Build streams
  * two or three narration sentences first ("I'll review this branch against
  * `main`…") and only then the object, so the artifact has to be recovered from
@@ -188,21 +310,13 @@ export function parseReviewOutputText(
 function readReviewArtifactObject(
   text: string,
 ): Record<string, unknown> | undefined {
-  for (const candidate of [unwrapJsonFence(text), extractJsonObject(text)]) {
-    if (!candidate) {
-      continue;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(candidate);
-    } catch {
-      continue;
-    }
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
+  const candidate = extractJsonObject(text);
+  if (!candidate) return undefined;
+  try {
+    return asRecord(JSON.parse(candidate));
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
 /**
@@ -322,26 +436,26 @@ export function formatReviewOutputText(
     return [...lines, "", "No findings."].join("\n");
   }
   lines.push("");
-  for (const finding of output.findings.map(withoutRedundantPriorityTag)) {
-    const tag = reviewFindingTag(finding);
-    const range = finding.code_location.line_range;
-    lines.push(
-      `- ${tag ? `[${tag}] ` : ""}${finding.title} (${finding.code_location.absolute_file_path}:${range.start}-${range.end})`,
-      `  ${finding.body}`,
-    );
-  }
+  lines.push(...output.findings.map(formatReviewFindingText));
   return lines.join("\n");
 }
 
-function unwrapJsonFence(value: string): string {
-  const match = value.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  return match?.[1]?.trim() ?? value;
+export function formatReviewFindingText(row: AppServerReviewFinding): string {
+  const finding = withoutRedundantPriorityTag(row);
+  const tag = reviewFindingTag(finding);
+  const { absolute_file_path, line_range } = finding.code_location;
+  return `- ${tag ? `[${tag}] ` : ""}${finding.title} (${absolute_file_path}:${line_range.start}-${line_range.end})\n  ${finding.body}`;
 }
 
 function extractJsonObject(value: string): string {
   const start = value.indexOf("{");
   const end = value.lastIndexOf("}");
-  return start === -1 || end <= start ? "" : value.slice(start, end + 1);
+  if (start === -1 || end <= start) return "";
+  // Prose or a closing Markdown fence may follow a report. An unmatched
+  // JSON delimiter belongs to the artifact and must fail strict parsing.
+  const suffix = value.slice(end + 1).trimStart();
+  if (suffix && "[]{}:,".includes(suffix[0]!)) return "";
+  return value.slice(start, end + 1);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -350,31 +464,38 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+const PLAIN_REVIEW_COMMENTS = /(?:^|\n)[ \t]*(?:Full[ \t]+)?Review comments?:[ \t]*\r?\n/i;
+
 export function parsePlainReview(review: string): {
   explanation: string;
   findings: AppServerReviewFinding[];
 } {
-  const [rawExplanation, rawComments] = review.split(
-    /\n\s*(?:Full\s+)?Review comments?:\s*\n/i
-  );
-  if (!rawComments) {
+  const heading = PLAIN_REVIEW_COMMENTS.exec(review);
+  if (!heading) {
     return {
       explanation: review,
       findings: [],
     };
   }
 
+  const rawComments = review.slice(heading.index + heading[0].length).replace(/\r\n/g, "\n");
   const findingPattern =
-    /(?:^|\n)- \[P(\d+)\] ([^\n—]+?)\s+—\s+(.+?):(\d+)(?:-(\d+))?\n([\s\S]*?)(?=\n- \[P\d+\] |\n*$)/g;
+    /(?:^|\n)- \[P(\d+)\] ([^\n]+):(\d+)(?:-(\d+))?\n([\s\S]*?)(?=\n- \[P\d+\] |$)/g;
   const findings: AppServerReviewFinding[] = [];
 
   for (const match of rawComments.matchAll(findingPattern)) {
     const priority = Number.parseInt(match[1] ?? "", 10);
-    const title = match[2]?.trim();
-    const absoluteFilePath = match[3]?.trim();
-    const start = Number.parseInt(match[4] ?? "", 10);
-    const end = Number.parseInt(match[5] ?? match[4] ?? "", 10);
-    const body = match[6]?.trim();
+    const heading = match[2]!;
+    // Titles and paths may themselves contain an em dash. Prefer the
+    // separator introducing an absolute path, retaining older relative paths.
+    const separator = /[ \t]+—[ \t]+(?=\/|[A-Za-z]:[\\/]|\\\\)/.exec(heading)
+      ?? /[ \t]+—[ \t]+/.exec(heading);
+    if (!separator) continue;
+    const title = heading.slice(0, separator.index).trim();
+    const absoluteFilePath = heading.slice(separator.index + separator[0].length).trim();
+    const start = Number.parseInt(match[3] ?? "", 10);
+    const end = Number.parseInt(match[4] ?? match[3] ?? "", 10);
+    const body = match[5]?.trim();
 
     if (
       !title ||
@@ -403,7 +524,7 @@ export function parsePlainReview(review: string): {
   }
 
   return {
-    explanation: rawExplanation.trim(),
+    explanation: review.slice(0, heading.index).trim(),
     findings,
   };
 }
@@ -436,19 +557,80 @@ function withLegacyClaudeCategory(
 }
 
 /**
- * A review entry's findings in display order, without a title's redundant
- * priority tag. The transcript renders these and review tracking records them,
- * so a tracked finding's index names the same row in both.
+ * Resolve the artifact once for tracking and presentation. Only prose reviews
+ * use the plain-text fallback. An unreadable structured report has no verdict.
  */
-export function reviewEntryFindings(entry: {
+export function readReviewContent(entry: {
   output?: AppServerReviewOutput;
   review: string;
   reviewer?: { backend: string };
-}): AppServerReviewFinding[] {
-  const output = entry.output ?? parseReviewOutputText(entry.review);
-  const findings = output?.findings.map(withoutRedundantPriorityTag)
-    ?? parsePlainReview(entry.review).findings;
-  return entry.reviewer?.backend === "claude"
-    ? findings.map(withLegacyClaudeCategory)
-    : findings;
+}): {
+  output?: AppServerReviewOutput;
+  invalid: boolean;
+  partialTitle?: string;
+  sourceIndices?: number[];
+  explanation: string;
+  findings: AppServerReviewFinding[];
+} {
+  // Older owners can send an already-projected entry with unchecked rows.
+  const supplied = entry.output && normalizeReviewOutputRecord(entry.output);
+  const text = entry.output && !supplied ? JSON.stringify(entry.output) : entry.review;
+  const envelope = supplied ? undefined : reviewEnvelope(text);
+  const output = supplied ?? (envelope && parseReviewEnvelope(envelope.text));
+  if (!output && envelope?.structured) {
+    const partial = recoverReviewFindings(envelope.text, readReviewFinding);
+    return partial
+      ? { invalid: false, partialTitle: partial.title, explanation: partial.explanation, sourceIndices: partial.sourceIndices,
+          findings: partial.findings.map(withoutRedundantPriorityTag) }
+      : { invalid: true, explanation: "", findings: [] };
+  }
+  const { explanation, findings } = output
+    ? { explanation: output.overall_explanation, findings: output.findings.map(withoutRedundantPriorityTag) }
+    : parsePlainReview(entry.review);
+  return {
+    output, invalid: false, explanation,
+    findings: entry.reviewer?.backend === "claude" ? findings.map(withLegacyClaudeCategory) : findings,
+  };
+}
+
+export const INVALID_REVIEW_JSON_MESSAGE = "Could not parse the review JSON. Run the review again.";
+
+const REVIEW_OBJECT_START = /\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/;
+const REVIEW_OBJECT_LINE = new RegExp(`^[ \\t]*(${REVIEW_OBJECT_START.source})`, "m");
+
+/** Both parsers must start at the same object. A native finding can quote a
+ * complete report in its body without granting that example a verdict. */
+function reviewEnvelope(text: string): { text: string; structured: boolean } | undefined {
+  // A real native comments section identifies the outer document even when
+  // its introduction shows a complete JSON example.
+  if (/(?:^|\n)[ \t]*(?:Full[ \t]+)?Review comments?:[ \t]*\r?\n(?:[ \t]*\r?\n)*- \[P\d+\] /i.test(text)) return undefined;
+  // A bare array has no report-level verdict. Recognize JSON element starts
+  // without mistaking a Markdown priority tag or a link for a review.
+  const candidate = text.trimStart();
+  const fence = /^(?:```json\b\s*|```\s*(?=\{|\[))/i.exec(candidate);
+  if (fence) return { text: candidate.slice(fence[0].length), structured: true };
+  if (candidate.startsWith("{") || /^\[\s*(?:\{|\](?!\()|"|null\b|$)/.test(candidate)) {
+    return { text: candidate, structured: true };
+  }
+  const report = REVIEW_OBJECT_LINE.exec(text) ?? REVIEW_OBJECT_START.exec(text);
+  const start = report ? text.indexOf("{", report.index) : text.indexOf("{");
+  if (start < 0 || PLAIN_REVIEW_COMMENTS.test(text.slice(0, start))) return undefined;
+  const line = text.slice(text.lastIndexOf("\n", start) + 1, start);
+  if (line.trimStart().startsWith(">")) return undefined;
+  let inlineDelimiter: string | undefined;
+  for (const [ticks] of line.matchAll(/`+/g)) {
+    if (!inlineDelimiter) inlineDelimiter = ticks;
+    else if (ticks === inlineDelimiter) inlineDelimiter = undefined;
+  }
+  if (inlineDelimiter) return undefined;
+  return { text: text.slice(start), structured: Boolean(report) };
+}
+
+/** Also recognizes the review envelope in a clipped summary from older builds. */
+export function looksLikeReviewJson(text: string): boolean {
+  return reviewEnvelope(text)?.structured === true;
+}
+
+export function reviewEntryFindings(entry: Pick<AppServerThreadReviewEntry, "review" | "reviewer" | "output">): AppServerReviewFinding[] {
+  return readReviewContent(entry).findings;
 }

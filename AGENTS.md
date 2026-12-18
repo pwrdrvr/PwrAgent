@@ -8,11 +8,12 @@ Read the task-specific references below before doing the work they cover. They c
 - Before desktop application work, read [apps/desktop/AGENTS.md](apps/desktop/AGENTS.md).
 - Before renderer UI work, read [docs/design/desktop-style-guide.md](docs/design/desktop-style-guide.md); before color or theme work, read [docs/UI-THEME.md](docs/UI-THEME.md).
 - The [PwrAgent v2 design bundle](docs/design/pwragent-v2/) contains HTML, CSS, and JSX prototypes. Use it as a reference, not an exact copy; read its [SOURCE.md](docs/design/pwragent-v2/SOURCE.md) for history and usage policy.
-- Operator documentation belongs in [pwrdrvr/docs.pwragent.ai](https://github.com/pwrdrvr/docs.pwragent.ai): platform setup, streaming, webhooks, and Settings references. Keep contributor messaging documentation in [docs/](docs/).
+- Operator documentation belongs in [the `docs/` directory of pwrdrvr/pwragent.ai](https://github.com/pwrdrvr/pwragent.ai/tree/main/docs) and publishes at [pwragent.ai/docs](https://pwragent.ai/docs/). Look up the local checkout by repository name. Keep contributor messaging documentation in [docs/](docs/).
 - Treat `docs/brainstorms/`, `docs/plans/`, and `docs/solutions/` as historical records. Do not delete or rewrite them without explicit user authorization. Read one only for a specific provenance question or explicit document reference.
 - Default `rg` searches exclude those records through [`.rgignore`](.rgignore). Use `rg --no-ignore` or `rg -u` only when you need them.
 - Exclude `apps/desktop/.local/protocol-captures/` from broad searches; search it only for captured E2E protocol work.
 - Put a `CLAUDE.md` symlink next to every `AGENTS.md`, pointing to its sibling `AGENTS.md`, so Codex and Claude receive the same guidance.
+- Add repository skills under `.agents/skills/`. `.claude/skills` is a symlink to it because Claude Code discovers project skills only there; never replace it with a directory.
 - Keep this file under 24 KiB, `apps/desktop/AGENTS.md` under 16 KiB, and every AGENTS.md chain from the root down under 32 KiB (`pnpm lint:agent-instructions`, also checked by CI's classifier). Codex silently drops AGENTS.md text past 32 KiB along a path. Put details in a linked document and leave a line here saying when to read it.
 
 ## Deferred Work and Reviews
@@ -29,12 +30,14 @@ Read the task-specific references below before doing the work they cover. They c
 - Give `sed` an explicit file and line range; it does not use an ignore file. Use the minimum context needed for the next decision.
 - Do not combine content-producing reads and searches with `&&`: their standard output becomes one tool result.
 - For an intentionally broad scan, redirect all output to an ignored `.local/` log. Report the exact command, exit state, matching file and result counts, failures and warnings, then return only a bounded tail or the fields needed next.
+- For native file reads, locate the symbol and request its line range. Start Git inspection with `git diff --stat`, then open the relevant hunks.
+- Run the smallest test target that exercises the change. For verbose commands, archive both output streams, preserve the original exit status, and return failing test names and the relevant error block. When available, `capture_token_miser_command` provides an exact-output handle for supported foreground commands.
 - Do not use tool-result truncation as an output budget.
 
 ## Ownership and Data Boundaries
 
 - PwrAgent code must not read Codex-owned session JSONL, rollout files, or SQLite databases. They are private implementation details; use the Codex App Server protocol for Codex data.
-- Never extract or refresh a harness's credentials, call its provider with them, or spoof its User-Agent; use its protocol or CLI. Before touching usage limits, account probes, or harness auth, read [the rules](docs/harness-and-provider-usage.md).
+- Never extract or refresh a harness's credentials, call its provider with them, or spoof its User-Agent; use its protocol or CLI. Before touching usage limits, account probes, harness auth, or provider harness choice, read [the rules](docs/harness-and-provider-usage.md).
 - Features may read PwrAgent-owned files under `~/.pwragent/`; tests may read repository-local fixtures they own. Do not bypass `pnpm lint:codex-storage` with variable renames or shell commands.
 - PwrDrvr LLC authorizes only `apps/desktop/src/main/codex-app-server/invalid-response-message-id-recovery.ts` for a narrow repair: only protocol-identified rollouts, only the Responses API invalid message-ID-prefix failure. Validate the thread first, create a backup, make the repair atomic, and remove only invalid `id` fields from response items of type `message`.
 - Store desktop configuration and state under the **PwrAgent root**, `~/.pwragent/`. Isolate E2E/development with `PWRAGENT_HOME=/path/to/root`; select `PWRAGENT_PROFILE=<name>` (default: `default`). Settings live in `profiles/<name>/config.toml`; state in `profiles/<name>/state/state.db` under that root.
@@ -51,6 +54,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 - Run unit tests, lint, and typecheck locally or in repository CI. After code edits, run `pnpm lint:oxlint`; production unbound-method checking uses `pnpm lint:oxlint:typed`. Fix all lint errors. `pnpm build` strips types and does not replace lint or `pnpm typecheck`. Run `pnpm lint:boundaries` before pushing.
 - If a macOS desktop test bootstrap fails in `stage-runtime.mjs` with a `codesign` invalid-signature error inside a Codex sandbox, follow [the codesign note](docs/development-checks.md#codex-sandbox-codesign-failure); never re-sign binaries, weaken signature checks, drop the build hook, or open a repair card.
 - Bug fixes must state the broken rule as a property, model, or oracle test and confirm it fails on pre-fix code; so must rule-heavy logic, state machines, concurrency, and state derived from git, provider events, or an owning instance. Commit counterexamples as examples; generated tests only within [CI budget](docs/property-model-oracle-testing.md#what-to-check-in). Read it first: examples alone have asserted bugs as correct.
+- Use [model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md) (state/ordering), [pwragent-scaling-audit](.agents/skills/pwragent-scaling-audit/SKILL.md) (quadratic fanout), [pwragent-parity-audit](.agents/skills/pwragent-parity-audit/SKILL.md) (field drops/parity), [dst-state-machine-audit](.agents/skills/dst-state-machine-audit/SKILL.md) (async seams), [ui-geometric-invariant-audit](.agents/skills/ui-geometric-invariant-audit/SKILL.md) (UI layout/a11y), and [boundary-mutation-policy-audit](.agents/skills/boundary-mutation-policy-audit/SKILL.md) (mutation/policy).
 - Keep a separate `pnpm install` per worktree. Never share root or package `node_modules`: package links can bind to donor source and installs/native staging can mutate shared files.
 - Never automatically request sudo during install/launch, run the app as root, or disable sandboxing. Before Linux dependency installation, dev/preview launch, or fatal SUID sandbox repair, read [Linux sandbox setup](docs/development-checks.md#linux-sandbox-setup).
 - Linux checks do not verify macOS or Windows behavior. Use native CI or the corresponding PwrSuiteLab skill. For lab operations, read the exact macOS/Windows skill routes in [desktop test operations](docs/development-checks.md#desktop-test-operations); do not improvise product-local Tart labs or direct Tart/SSH access.
@@ -58,6 +62,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 - macOS CI and release jobs must use free GitHub-hosted `macos-26`, never paid larger runners, `macos-26-intel`, or self-hosted machines. Fork PRs run every macOS job; actool 26 requires a macOS 26 host.
 - Check whether Boat is available in PwrAgent before planning remote verification. If Boat is busy or unavailable, use local checks and repository CI without waiting for a slot. Use Boat only when it can start a sandbox and the operator approves or asks in this thread, and read the [Boat verification skill](.agents/skills/boat-verification/SKILL.md) first.
 - Read the [workflow label list](.github/workflows/README.md) before using a CI-triggering label.
+- Before GHA CI performance claims, read [CI benchmarking](docs/gha-ci-benchmarking.md) and the [GHA benchmarking skill](.agents/skills/gha-ci-benchmarking/SKILL.md).
 
 ### SQLite write budgets
 
@@ -90,7 +95,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 
 ## Pull Requests, Releases, and Licenses
 
-- Before drafting or editing a PR title or description, or capturing or attaching PR media, read [docs/pull-request-guidance.md](docs/pull-request-guidance.md), `~/.codex/pr-style.md`, and the PR template. They hold the title scopes, the required before/after screenshots, and the `gh --attach` media rules.
+- Before opening or editing a PR or attaching media, read [docs/pull-request-guidance.md](docs/pull-request-guidance.md), `~/.codex/pr-style.md`, and the PR template. Prefer PwrAgent's PR tools (with `attachments`) over `gh` CLI; fall back to `gh` only when needed.
 - Before release/distribution work, read [docs/desktop-release-runbook.md](docs/desktop-release-runbook.md) for packaging, signing, notarization, publishing, and updates.
 - Before app/Dock icon, macOS packaging, actool/Xcode, or icon-compiling CI changes, read [docs/macos-app-icons.md](docs/macos-app-icons.md). Keep `mac.icon` on `build/icon.icon`; do not hand-build or restore a `.icns`. Packaging requires actool 26+ and icon changes require verification on the newest shipped macOS.
 - PwrDrvr LLC owns PwrAgent; keep first-party code MIT and preserve `LICENSE` and third-party disclosures. Before changing shipped dependencies (including fonts), licenses, license tooling/allowlists, embedded Git, or AppImage packaging, read [docs/third-party-license-notices.md](docs/third-party-license-notices.md): copyleft and source-available terms (GPL, AGPL, LGPL, BSL, SSPL, Commons Clause) are prohibited outside its scoped approvals, and adding an allowlist id is a legal decision.

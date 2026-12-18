@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
+import { SqliteWalSampler, type SqliteWalWrites } from "./sqlite-wal-sampler.js";
 
 /**
  * Opt-in accounting for how much a process makes sqlite write.
@@ -17,11 +18,8 @@ import type BetterSqlite3 from "better-sqlite3";
  * — it then covers the E2E app process, dev runs, and the tests that do use a
  * real store, all from one place.
  *
- * The signal that matters is **commits**, not statements. Each implicit
- * transaction flushes its dirty pages, and a row update drags every index it
- * moved along with it, so commits are what write volume is proportional to.
- * Counting statements instead would rank a batched migration as expensive and
- * a per-event write loop as cheap — exactly backwards.
+ * Logical counters keep test budgets deterministic. WAL counters measure
+ * committed frames and can differ even for identical logical workloads.
  */
 
 export type SqliteTableWriteMetrics = {
@@ -31,13 +29,8 @@ export type SqliteTableWriteMetrics = {
   table: string;
 };
 
-export type SqliteWriteMetricsSnapshot = {
-  commits: number;
+export type SqliteWriteMetricsSnapshot = SqliteWriteDelta & {
   label: string;
-  rowsChanged: number;
-  statements: number;
-  tables: SqliteTableWriteMetrics[];
-  walBytes: number;
 };
 
 /**
@@ -55,94 +48,94 @@ const WRITE_STATEMENT = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i;
 const TABLE_NAME =
   /^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+["'`[]?(\w+)/i;
 
+// The physical sampler also observes statement forms that don't participate
+// in the legacy logical budgets. Strip leading comments for this purpose only.
+const SQL_PREFIX = /^(?:\s|;|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/;
+const WITH_STATEMENT = /^WITH\b/i;
+const PRAGMA_STATEMENT = /^PRAGMA\b/i;
+const TRANSACTION_END = /^(?:COMMIT|END|RELEASE|ROLLBACK)\b/i;
+
 class SqliteWriteMetricsCollector {
   private commits = 0;
+  private preparedDmlAttempts = 0;
   private rowsChanged = 0;
   private statements = 0;
   private walBytes = 0;
+  private walCommits = 0;
+  private walFrames = 0;
+  private walSampleErrors = 0;
   private readonly tables = new Map<string, SqliteTableWriteMetrics>();
-  private readonly walSizes = new Map<string, number>();
+  revision = 0;
 
-  record(params: {
-    changes: number;
-    committed: boolean;
-    table: string;
-    walPath: string | undefined;
-  }): void {
-    this.statements += 1;
-    this.rowsChanged += params.changes;
-    const table = this.tables.get(params.table) ?? {
+  record(changes: number, committed: boolean, name: string): void {
+    this.revision++;
+    this.statements++;
+    this.rowsChanged += changes;
+    const table = this.tables.get(name) ?? {
       commits: 0,
       rowsChanged: 0,
       statements: 0,
-      table: params.table,
+      table: name,
     };
-    table.statements += 1;
-    table.rowsChanged += params.changes;
-    if (params.committed) {
-      this.commits += 1;
-      table.commits += 1;
-      this.sampleWal(params.walPath);
+    table.statements++;
+    table.rowsChanged += changes;
+    if (committed) {
+      this.commits++;
+      table.commits++;
     }
-    this.tables.set(params.table, table);
+    this.tables.set(name, table);
   }
 
-  recordExplicitCommit(walPath: string | undefined): void {
-    this.commits += 1;
-    this.sampleWal(walPath);
+  recordExplicitCommit(): void {
+    this.revision++;
+    this.commits++;
+  }
+
+  recordDmlAttempt(): void {
+    this.revision++;
+    this.preparedDmlAttempts++;
+  }
+
+  recordWal(writes: SqliteWalWrites): void {
+    if (writes.walFrames === 0) return;
+    this.revision++;
+    this.walBytes += writes.walBytes;
+    this.walCommits += writes.walCommits;
+    this.walFrames += writes.walFrames;
+  }
+
+  recordWalSampleError(): void {
+    this.revision++;
+    this.walSampleErrors++;
   }
 
   snapshot(label: string): SqliteWriteMetricsSnapshot {
     return {
       commits: this.commits,
       label,
+      preparedDmlAttempts: this.preparedDmlAttempts,
       rowsChanged: this.rowsChanged,
       statements: this.statements,
       tables: [...this.tables.values()].map((table) => ({ ...table })).sort(
         (left, right) => right.commits - left.commits,
       ),
       walBytes: this.walBytes,
+      walCommits: this.walCommits,
+      walFrames: this.walFrames,
+      walSampleErrors: this.walSampleErrors,
     };
-  }
-
-  /** Seed a database's WAL baseline so pre-existing frames are not counted. */
-  observe(walPath: string | undefined): void {
-    if (walPath && !this.walSizes.has(walPath)) {
-      this.walSizes.set(walPath, readWalSize(walPath));
-    }
   }
 
   reset(): void {
     this.commits = 0;
+    this.preparedDmlAttempts = 0;
     this.rowsChanged = 0;
     this.statements = 0;
     this.walBytes = 0;
+    this.walCommits = 0;
+    this.walFrames = 0;
+    this.walSampleErrors = 0;
     this.tables.clear();
-    for (const walPath of [...this.walSizes.keys()]) {
-      this.walSizes.set(walPath, readWalSize(walPath));
-    }
-  }
-
-  private sampleWal(walPath: string | undefined): void {
-    if (!walPath) {
-      return;
-    }
-    const size = readWalSize(walPath);
-    // A checkpoint only ever shrinks the file, so counting growth alone
-    // survives one without double-counting the frames it folded into the db.
-    const previous = this.walSizes.get(walPath) ?? 0;
-    if (size > previous) {
-      this.walBytes += size - previous;
-    }
-    this.walSizes.set(walPath, size);
-  }
-}
-
-function readWalSize(walPath: string): number {
-  try {
-    return fs.statSync(walPath).size;
-  } catch {
-    return 0;
   }
 }
 
@@ -153,6 +146,73 @@ function readWalSize(walPath: string): number {
  * "which file did it land in".
  */
 let collector: SqliteWriteMetricsCollector | undefined;
+const attached = new WeakSet<BetterSqlite3.Database>();
+const sampledFiles = new Map<string, {
+  sampler: SqliteWalSampler;
+  connections: number;
+  baselined: boolean;
+  pendingMultiple: boolean;
+}>();
+
+function attachWalSampler(
+  db: BetterSqlite3.Database,
+  dbPath: string,
+  active: SqliteWriteMetricsCollector,
+): (mode?: "single" | "multiple") => void {
+  if (db.memory || db.readonly || !dbPath) return () => {};
+
+  // NOOP reports SQLite's own committed end mark without backfilling the
+  // database. The pinned SQLite in better-sqlite3 supports this mode.
+  let readEndMark: BetterSqlite3.Statement<[], { busy: number; log: number }>;
+  try {
+    readEndMark = db.prepare("PRAGMA main.wal_checkpoint(NOOP)");
+  } catch {
+    active.recordWalSampleError();
+    return () => {};
+  }
+
+  const walPath = `${path.resolve(dbPath)}-wal`;
+  const file = sampledFiles.get(walPath) ?? {
+    sampler: new SqliteWalSampler(walPath),
+    connections: 0,
+    baselined: false,
+    pendingMultiple: false,
+  };
+  sampledFiles.set(walPath, file);
+  file.connections++;
+  const sample = (mode: "baseline" | "single" | "multiple") => {
+    try {
+      const status = readEndMark.get();
+      if (!status || status.busy !== 0) throw new Error("SQLite WAL end mark unavailable");
+      active.recordWal(file.sampler.observe(status.log, file.baselined ? mode : "baseline"));
+      file.baselined = true;
+      if (mode !== "baseline") file.pendingMultiple = false;
+    } catch {
+      // Profiling must never alter the SQL result or surface its own errors.
+      active.recordWalSampleError();
+      if (mode !== "baseline") file.pendingMultiple = true;
+    }
+  };
+  // A peer may attach before the connection that ran an exec batch can
+  // sample it. Keep the shared cursor until those commits are counted.
+  if (!file.pendingMultiple) sample("baseline");
+
+  const originalClose = db.close.bind(db);
+  db.close = (() => {
+    const wasOpen = db.open;
+    const result = originalClose();
+    if (wasOpen && --file.connections === 0) sampledFiles.delete(walPath);
+    return result;
+  }) as typeof db.close;
+
+  return (mode = "single") => {
+    if (!db.open) return;
+    // A batch can commit writes before leaving a transaction open. Keep
+    // scanning for multiple commit markers until this WAL is sampled.
+    if (mode === "multiple") file.pendingMultiple = true;
+    if (!db.inTransaction) sample(file.pendingMultiple ? "multiple" : "single");
+  };
+}
 
 /**
  * Wrap a database so every write statement is counted. Called from
@@ -162,40 +222,113 @@ export function attachSqliteWriteMetrics(params: {
   db: BetterSqlite3.Database;
   dbPath: string;
 }): void {
+  const { db, dbPath } = params;
+  if (attached.has(db)) return;
+  attached.add(db);
   collector ??= new SqliteWriteMetricsCollector();
   const active = collector;
   registerProcessExitFlush();
-  const walPath =
-    params.dbPath === ":memory:" || params.dbPath === ""
-      ? undefined
-      : `${params.dbPath}-wal`;
-  active.observe(walPath);
-  const db = params.db;
+  const sampleWal = attachWalSampler(db, dbPath, active);
   const originalPrepare = db.prepare.bind(db);
   const originalTransaction = db.transaction.bind(db);
+  const originalExec = db.exec.bind(db);
+  const originalPragma = db.pragma.bind(db);
   const totalChanges = originalPrepare("SELECT total_changes() AS changes");
   let writeStatements = 0;
 
+  db.exec = ((source: string) => {
+    try {
+      return originalExec(source);
+    } finally {
+      // Even an exec that throws can have committed earlier statements.
+      sampleWal("multiple");
+    }
+  }) as typeof db.exec;
+
+  db.pragma = ((source, options) => {
+    try {
+      return originalPragma(source, options);
+    } finally {
+      sampleWal("multiple");
+    }
+  }) as typeof db.pragma;
+
   db.prepare = ((source: string) => {
     const statement = originalPrepare(source);
-    if (!WRITE_STATEMENT.test(source)) {
-      return statement;
-    }
-    const table = TABLE_NAME.exec(source)?.[1] ?? "unknown";
+    const sql = source.replace(SQL_PREFIX, "");
+    const pragma = PRAGMA_STATEMENT.test(sql);
+    const legacyDml = WRITE_STATEMENT.test(source);
+    const readOnly = statement.readonly;
+    // SQLite's WITH prefix can lead a SELECT or DML. The native statement
+    // flag distinguishes them without tokenizing CTE bodies.
+    const dml = WRITE_STATEMENT.test(sql) || (WITH_STATEMENT.test(sql) && !readOnly);
+
+    // A few PRAGMAs act at prepare time. Transaction control statements can
+    // commit even though sqlite3_stmt_readonly() describes them as read-only.
+    if (pragma) sampleWal("multiple");
+    if (readOnly && !pragma && !dml && !TRANSACTION_END.test(sql)) return statement;
+
+    const table = legacyDml ? TABLE_NAME.exec(source)?.[1] ?? "unknown" : "";
+    const sampleStatement = () => sampleWal(pragma ? "multiple" : "single");
+    const countAttempt = () => {
+      if (dml) active.recordDmlAttempt();
+    };
+
     const originalRun = statement.run.bind(statement);
-    statement.run = ((...args: unknown[]) => {
-      const result = originalRun(...(args as never[]));
-      writeStatements++;
-      active.record({
-        changes: result.changes,
-        // Inside an explicit transaction the commit belongs to the
-        // transaction, not this statement; `transaction()` counts that one.
-        committed: !db.inTransaction,
-        table,
-        walPath,
-      });
-      return result;
-    }) as typeof statement.run;
+    statement.run = (...args: unknown[]) => {
+      countAttempt();
+      try {
+        const result = originalRun(...args);
+        if (legacyDml) {
+          writeStatements++;
+          active.record(result.changes, !db.inTransaction, table);
+        }
+        return result;
+      } finally {
+        sampleStatement();
+      }
+    };
+
+    const afterStatement = <Result>(execute: (...args: unknown[]) => Result) =>
+      (...args: unknown[]): Result => {
+        countAttempt();
+        try {
+          return execute(...args);
+        } finally {
+          sampleStatement();
+        }
+      };
+    statement.get = afterStatement(statement.get.bind(statement));
+    statement.all = afterStatement(statement.all.bind(statement));
+
+    const originalIterate = statement.iterate.bind(statement);
+    statement.iterate = (...args: unknown[]) => {
+      countAttempt();
+      const iterator = originalIterate(...args);
+      // better-sqlite3 resets the statement on exhaustion or early return.
+      const next = iterator.next.bind(iterator);
+      iterator.next = () => {
+        let finished = true;
+        try {
+          const result = next();
+          finished = Boolean(result.done);
+          return result;
+        } finally {
+          if (finished) sampleStatement();
+        }
+      };
+      const finish = iterator.return?.bind(iterator);
+      if (finish) {
+        iterator.return = () => {
+          try {
+            return finish();
+          } finally {
+            sampleStatement();
+          }
+        };
+      }
+      return iterator;
+    };
     return statement;
   }) as typeof db.prepare;
 
@@ -212,14 +345,17 @@ export function attachSqliteWriteMetrics(params: {
       const nested = db.inTransaction;
       const before = writeStatements;
       const beforeChanges = (totalChanges.get() as { changes: number }).changes;
-      const result = transactionFn(...args);
-      // A read-only transaction commits a snapshot without flushing pages.
-      // total_changes also catches writes through exec() or RETURNING .get().
-      if (!nested && (writeStatements !== before
-        || (totalChanges.get() as { changes: number }).changes !== beforeChanges)) {
-        active.recordExplicitCommit(walPath);
+      try {
+        const result = transactionFn(...args);
+        // Keep the legacy transaction heuristic for deterministic budgets.
+        if (!nested && (writeStatements !== before
+          || (totalChanges.get() as { changes: number }).changes !== beforeChanges)) {
+          active.recordExplicitCommit();
+        }
+        return result;
+      } finally {
+        if (!nested) sampleWal();
       }
-      return result;
     }) as T;
 
   db.transaction = ((fn: (...args: unknown[]) => unknown) => {
@@ -241,12 +377,14 @@ export function attachSqliteWriteMetrics(params: {
   }) as unknown as typeof db.transaction;
 }
 
-export type SqliteWriteDelta = {
+export type SqliteWriteDelta = SqliteWalWrites & {
+  /** Legacy logical write transactions, retained for deterministic budgets. */
   commits: number;
+  preparedDmlAttempts: number;
   rowsChanged: number;
   statements: number;
   tables: SqliteTableWriteMetrics[];
-  walBytes: number;
+  walSampleErrors: number;
 };
 
 /**
@@ -273,7 +411,10 @@ function diffSnapshots(
   after: SqliteWriteMetricsSnapshot | undefined,
 ): SqliteWriteDelta {
   if (!after) {
-    return { commits: 0, rowsChanged: 0, statements: 0, tables: [], walBytes: 0 };
+    return {
+      commits: 0, preparedDmlAttempts: 0, rowsChanged: 0, statements: 0, tables: [],
+      walBytes: 0, walCommits: 0, walFrames: 0, walSampleErrors: 0,
+    };
   }
   const baseline = new Map(
     (before?.tables ?? []).map((table) => [table.table, table]),
@@ -293,15 +434,20 @@ function diffSnapshots(
   }
   return {
     commits: after.commits - (before?.commits ?? 0),
+    preparedDmlAttempts: after.preparedDmlAttempts - (before?.preparedDmlAttempts ?? 0),
     rowsChanged: after.rowsChanged - (before?.rowsChanged ?? 0),
     statements: after.statements - (before?.statements ?? 0),
     tables: tables.sort((left, right) => right.commits - left.commits),
     walBytes: after.walBytes - (before?.walBytes ?? 0),
+    walCommits: after.walCommits - (before?.walCommits ?? 0),
+    walFrames: after.walFrames - (before?.walFrames ?? 0),
+    walSampleErrors: after.walSampleErrors - (before?.walSampleErrors ?? 0),
   };
 }
 
 export function isSqliteWriteMetricsEnabled(): boolean {
-  return Boolean(process.env[SQLITE_WRITE_METRICS_ENV]);
+  const enabled = process.env[SQLITE_WRITE_METRICS_ENV];
+  return Boolean(enabled && enabled !== "0");
 }
 
 export function readSqliteWriteMetrics(
@@ -319,19 +465,20 @@ export function resetSqliteWriteMetrics(): void {
  * harness both point `PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE` at a run-scoped
  * file so `report-sqlite-writes.mjs` can rank whatever produced it.
  */
-let flushedStatements = 0;
+let flushedRevision = 0;
 let exitFlushRegistered = false;
 
 export function flushSqliteWriteMetrics(label: string): void {
   const target = process.env[SQLITE_WRITE_METRICS_FILE_ENV];
   const snapshot = collector?.snapshot(label);
-  if (!target || !snapshot || snapshot.statements === 0) {
+  if (!target || !snapshot || !(snapshot.statements || snapshot.commits
+    || snapshot.preparedDmlAttempts || snapshot.walCommits || snapshot.walSampleErrors)) {
     return;
   }
   try {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.appendFileSync(target, `${JSON.stringify(snapshot)}\n`);
-    flushedStatements = snapshot.statements;
+    flushedRevision = collector?.revision ?? 0;
   } catch {
     // Instrumentation must never fail a run it is only observing.
   }
@@ -354,12 +501,8 @@ function registerProcessExitFlush(): void {
   }
   exitFlushRegistered = true;
   process.once("exit", () => {
-    const snapshot = collector?.snapshot("");
-    // Skip when an explicit flush (the vitest setup) already reported these
-    // statements, so a worker's exit cannot double-count its own test file.
-    if (!snapshot || snapshot.statements <= flushedStatements) {
-      return;
-    }
+    // Vitest can explicitly flush. Skip if no more work was recorded.
+    if (!collector || collector.revision === flushedRevision) return;
     flushSqliteWriteMetrics(resolveProcessLabel());
   });
 }

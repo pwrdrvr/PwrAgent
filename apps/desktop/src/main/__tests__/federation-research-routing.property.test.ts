@@ -105,19 +105,20 @@ vi.mock("electron", () => ({
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({
     resolveResearchEnabled: () => true,
-    resolveCodexToolDiscovery: () => true,
   }),
 }));
 vi.mock("../research/research-runtime", () => ({
   getResearchService: () => fixture.localResearch,
   getResearchHarnessService: () => fixture.localHarness,
   researchHarnessPlatformKeyStored: vi.fn(async () => false),
+  researchHarnessModelKeyStored: vi.fn(async () => false),
   researchHarnessStatus: (...args: unknown[]) => fixture.localHarnessStatus(...args),
   listResearchMathosSwarms: (...args: unknown[]) => fixture.localListMathosSwarms(...args),
   listResearchMathosTeams: (...args: unknown[]) => fixture.localListMathosTeams(...args),
 }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
+    canStartCodexResearch: vi.fn(async () => true),
     resolveThreadWorkspaceCwd: vi.fn(async () => process.cwd()),
     getCachedThreadSummary: vi.fn(() => undefined),
   }),
@@ -367,7 +368,7 @@ describe("research federation protocol authorization and secret safety", () => {
       search: vi.fn(() => ({ runId: "run-1", revision: 1, total: 0, items: [] })),
       readItem: vi.fn(() => ({ run: {} as never, item: {} as never })),
       work: vi.fn(async () => ({ run: {} as never, item: {} as never })),
-      prepare: vi.fn(() => ({ intentId: "intent-1" })),
+      prepare: vi.fn(async () => ({ intentId: "intent-1" })),
       withdraw: vi.fn(() => undefined),
       update: vi.fn(async () => ({ runId: "run-1", revision: 2, status: "stopped" as const })),
       harnessStatus: vi.fn(async () => ({

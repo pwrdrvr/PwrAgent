@@ -6,6 +6,7 @@ import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragen
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadPricingDisplay } from "@pwragent/shared/thread-pricing-display";
 import type { DesktopApi } from "../desktop-api";
+import { isTranscriptAppend } from "../segmented-transcript";
 import { useThreadSessionState } from "../useThreadSessionState";
 
 async function observeWarmTurn(remote: boolean, fromMessaging: boolean, historySize: number, chunks: number) {
@@ -172,12 +173,14 @@ it.each(["reconnect", "reload", "overlapping reload"])("reconciles the owner cur
     const expected = ["first", usage.id, ...Array.from({ length: turnCount }, (_, index) => [`user-${index}`, `answer-${index}`]).flat()];
     expect(result.current.entries.map((entry) => entry.id)).toEqual(expected);
     const reads = readThread.mock.calls.length;
+    const committed = result.current.entries;
     firstRowVisits = 0;
     act(() => {
       send("next-turn", "turn/started", { turn: { id: "next-turn", status: "in_progress" } });
       send("next-turn", "item/completed", { item: { type: "userMessage", id: "next-user", text: "Next prompt" } });
     });
     expect(firstRowVisits).toBe(0);
+    expect(isTranscriptAppend(committed, result.current.entries)).toBe(true);
     expect(readThread).toHaveBeenCalledTimes(reads);
     expect(result.current.entries.map((entry) => entry.id)).toEqual([...expected, "next-user"]);
     act(() => send("first-turn", "item/completed", {
@@ -185,6 +188,7 @@ it.each(["reconnect", "reload", "overlapping reload"])("reconciles the owner cur
     }));
     expect(result.current.entries.map((entry) => entry.id)).toEqual([...expected, "next-user"]);
     expect(result.current.entries[0]).toMatchObject({ id: "first", text: "First answer revised." });
+    expect(isTranscriptAppend(committed, result.current.entries)).toBe(false);
     recovering = true;
     await act(async () => {
       if (trigger !== "reconnect") {

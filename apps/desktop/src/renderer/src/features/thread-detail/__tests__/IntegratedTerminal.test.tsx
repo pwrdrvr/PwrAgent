@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { IntegratedTerminalCreateResponse, IntegratedTerminalExitEvent, IntegratedTerminalOutputEvent } from "../../../../../shared/integrated-terminal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TerminalPreferencesProvider } from "../../../lib/terminal-preferences";
 import { IntegratedTerminal } from "../IntegratedTerminal";
@@ -10,54 +11,102 @@ const xtermState = vi.hoisted(() => ({
     cols: number;
     rows: number;
     options: unknown;
+    unicode: { activeVersion: string };
     focus: ReturnType<typeof vi.fn>;
     handlers: Array<(data: string) => void>;
     emitData: (data: string) => void;
     write: ReturnType<typeof vi.fn>;
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection: string;
+    screenData: string;
+    modes: { bracketedPasteMode: boolean };
+    selectionHandlers: Array<() => void>;
+    emitSelectionChange: (selection: string) => void;
+    bufferLines: string[];
+    linkProviders: unknown[];
   }>,
   deferWriteCallbacks: false,
+  deferParsing: false,
+  pendingWrites: [] as Array<() => void>,
   pendingWriteCallbacks: [] as Array<() => void>,
   replayDataEvents: new Map<string, string[]>(),
   fit: vi.fn(),
+  searchFindNext: vi.fn(() => true),
+  searchFindPrevious: vi.fn(() => true),
+  searchClearDecorations: vi.fn(),
+  searchResultsListener: undefined as ((event: { resultIndex: number; resultCount: number }) => void) | undefined,
+  webLinksHandler: undefined as ((event: MouseEvent, uri: string) => void) | undefined,
+  webglAttachCount: 0,
 }));
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     cols = 80;
     rows = 24;
+    unicode = { activeVersion: "6" };
     focus = vi.fn();
     handlers: Array<(data: string) => void> = [];
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection = "";
+    screenData = "";
+    modes = { bracketedPasteMode: true };
+    selectionHandlers: Array<() => void> = [];
+    bufferLines: string[] = [];
+    buffer = {
+      active: {
+        get length() {
+          return this._lines().length;
+        },
+        _lines: () => this.bufferLines,
+        getLine: (index: number) => {
+          const text = this.bufferLines[index];
+          return text === undefined
+            ? undefined
+            : { translateToString: (trimRight?: boolean) => (trimRight ? text.trimEnd() : text) };
+        },
+      },
+    };
+    linkProviders: unknown[] = [];
 
     constructor(public options: unknown) {
       xtermState.instances.push(this);
     }
 
-    loadAddon = vi.fn();
+    loadAddon = vi.fn((addon?: { activate?: (terminal: unknown) => void }) => {
+      if (addon && typeof addon.activate === "function") {
+        addon.activate(this);
+      }
+    });
+    registerLinkProvider = vi.fn((provider: unknown) => {
+      this.linkProviders.push(provider);
+      return { dispose: vi.fn() };
+    });
     attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
       this.keyHandler = handler;
     }
     hasSelection = () => this.selection.length > 0;
     getSelection = () => this.selection;
+    onSelectionChange(callback: () => void) {
+      this.selectionHandlers.push(callback);
+      return { dispose: vi.fn() };
+    }
+    emitSelectionChange(selection: string) {
+      this.selection = selection;
+      for (const handler of this.selectionHandlers) handler();
+    }
     open = vi.fn();
-    reset = vi.fn();
+    reset = vi.fn(() => { this.screenData = ""; });
     resize = vi.fn();
     write = vi.fn((data: string, callback?: () => void) => {
-      const responses = xtermState.replayDataEvents.get(data) ?? [];
-      for (const response of responses) {
-        this.emitData(response);
-      }
-      if (!callback) {
-        return;
-      }
-      if (xtermState.deferWriteCallbacks) {
-        xtermState.pendingWriteCallbacks.push(callback);
-      } else {
-        callback();
-      }
+      const parse = () => {
+        this.screenData += data;
+        const responses = xtermState.replayDataEvents.get(data) ?? [];
+        for (const response of responses) this.emitData(response);
+        if (callback && xtermState.deferWriteCallbacks) xtermState.pendingWriteCallbacks.push(callback);
+        else callback?.();
+      };
+      if (xtermState.deferParsing) xtermState.pendingWrites.push(parse);
+      else parse();
     });
     dispose = vi.fn();
 
@@ -81,11 +130,47 @@ vi.mock("@xterm/addon-fit", () => ({
   },
 }));
 
-// The real lookup caches per window, which would leak one test's fonts into
-// the next; each test decides what the lookup finds and when.
+vi.mock("@xterm/addon-unicode11", () => ({
+  Unicode11Addon: class {},
+}));
+
+vi.mock("@xterm/addon-search", () => ({
+  SearchAddon: class {
+    findNext = xtermState.searchFindNext;
+    findPrevious = xtermState.searchFindPrevious;
+    clearDecorations = xtermState.searchClearDecorations;
+    onDidChangeResults = (listener: (event: { resultIndex: number; resultCount: number }) => void) => {
+      xtermState.searchResultsListener = listener;
+      return { dispose: vi.fn() };
+    };
+  },
+}));
+
+vi.mock("@xterm/addon-web-links", () => ({
+  WebLinksAddon: class {
+    constructor(readonly handler?: (event: MouseEvent, uri: string) => void) {
+      xtermState.webLinksHandler = handler;
+    }
+    activate(terminal: { registerLinkProvider: (provider: unknown) => { dispose: () => void } }) {
+      terminal.registerLinkProvider({ provideLinks: (_y: number, cb: (links: undefined) => void) => cb(undefined) });
+    }
+    dispose = vi.fn();
+  },
+}));
+
+vi.mock("@xterm/addon-webgl", () => ({
+  WebglAddon: class {
+    activate() {
+      xtermState.webglAttachCount += 1;
+    }
+    onContextLoss = vi.fn(() => ({ dispose: vi.fn() }));
+    dispose = vi.fn();
+  },
+}));
+
 const nerdFontState = vi.hoisted(() => ({
-  discovered: undefined as string | undefined,
-  lookup: undefined as Promise<string | undefined> | undefined,
+  loadPromise: undefined as Promise<boolean> | undefined,
+  loadCalls: 0,
 }));
 
 vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
@@ -93,9 +178,10 @@ vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
     await importActual<typeof import("../../../lib/nerd-font-fallback")>();
   return {
     ...actual,
-    discoveredNerdFontFamily: () => nerdFontState.discovered,
-    discoverNerdFontFamily: () =>
-      nerdFontState.lookup ?? Promise.resolve(undefined),
+    ensureBundledNerdFontLoaded: () => {
+      nerdFontState.loadCalls += 1;
+      return nerdFontState.loadPromise ?? Promise.resolve(true);
+    },
   };
 });
 
@@ -112,11 +198,18 @@ describe("IntegratedTerminal", () => {
   beforeEach(() => {
     xtermState.instances.length = 0;
     xtermState.deferWriteCallbacks = false;
+    xtermState.deferParsing = false;
+    xtermState.pendingWrites.length = 0;
     xtermState.pendingWriteCallbacks.length = 0;
     xtermState.replayDataEvents.clear();
     xtermState.fit.mockClear();
-    nerdFontState.discovered = undefined;
-    nerdFontState.lookup = undefined;
+    xtermState.searchFindNext.mockClear();
+    xtermState.searchFindPrevious.mockClear();
+    xtermState.searchClearDecorations.mockClear();
+    xtermState.searchResultsListener = undefined;
+    xtermState.webglAttachCount = 0;
+    nerdFontState.loadPromise = undefined;
+    nerdFontState.loadCalls = 0;
     MockResizeObserver.instances = [];
     Object.defineProperty(window, "ResizeObserver", {
       configurable: true,
@@ -436,18 +529,17 @@ describe("IntegratedTerminal", () => {
     ).toBe(1);
   });
 
-  it("adds an installed Nerd Font behind the mono stack once it is found", async () => {
+  it("loads the bundled Symbols Nerd Font Mono face before opening with the cross-platform Nerd Font fallback stack", async () => {
     // A powerline prompt's icons are Nerd Font private-use glyphs that
     // nothing in --font-mono carries, so they drew as tofu boxes.
     document.documentElement.style.setProperty(
       "--font-mono",
       '"Geist Mono", "SF Mono", monospace',
     );
-    let resolveLookup: (family: string | undefined) => void = () => undefined;
-    nerdFontState.lookup = new Promise((resolve) => {
-      resolveLookup = resolve;
+    let resolveLoad: (loaded: boolean) => void = () => undefined;
+    nerdFontState.loadPromise = new Promise((resolve) => {
+      resolveLoad = resolve;
     });
-    const resizeIntegratedTerminal = vi.fn(async () => undefined);
     render(
       <IntegratedTerminal
         desktopApi={{
@@ -457,7 +549,6 @@ describe("IntegratedTerminal", () => {
             cwd: "/repo/a",
             shell: "/bin/zsh",
           })),
-          resizeIntegratedTerminal,
         }}
         threadKey="codex:thread-a"
         height={260}
@@ -465,28 +556,28 @@ describe("IntegratedTerminal", () => {
         onExit={() => undefined}
       />,
     );
+    await waitFor(() => expect(nerdFontState.loadCalls).toBe(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(xtermState.instances).toHaveLength(0);
+
+    await act(async () => {
+      resolveLoad(true);
+      await nerdFontState.loadPromise;
+    });
     await waitFor(() => expect(xtermState.instances).toHaveLength(1));
     const options = xtermState.instances[0]!.options as { fontFamily: string };
-    // The terminal opens without waiting on the 1.5s lookup.
-    expect(options.fontFamily).toBe('"Geist Mono", "SF Mono", monospace');
-
-    resolveLookup("MesloLGS NF");
-    await waitFor(() => {
-      expect(options.fontFamily).toBe(
-        '"Geist Mono", "SF Mono", "MesloLGS NF", monospace',
-      );
-    });
+    expect(options.fontFamily).toContain('"Geist Mono", "SF Mono", "Symbols Nerd Font Mono"');
+    expect(options.fontFamily).toContain('"MesloLGS NF"');
+    expect(options.fontFamily).toMatch(/monospace$/);
   });
 
-  it("opens with the Nerd Font when an earlier terminal already found it", async () => {
-    document.documentElement.style.setProperty(
-      "--font-mono",
-      '"Geist Mono", monospace',
-    );
-    nerdFontState.discovered = "Hack NFM";
+  it("enables Unicode 11, WebGL, link providers, and the Cmd/Ctrl+F terminal Find bar", async () => {
     render(
       <IntegratedTerminal
         desktopApi={{
+          platform: "darwin",
           createIntegratedTerminal: vi.fn(async () => ({
             sessionId: "session-1",
             threadKey: "codex:thread-a",
@@ -495,14 +586,130 @@ describe("IntegratedTerminal", () => {
           })),
         }}
         threadKey="codex:thread-a"
+        cwd="/repo/a"
         height={260}
         onClose={() => undefined}
         onExit={() => undefined}
       />,
     );
     await waitFor(() => expect(xtermState.instances).toHaveLength(1));
-    expect((xtermState.instances[0]!.options as { fontFamily: string }).fontFamily)
-      .toBe('"Geist Mono", "Hack NFM", monospace');
+    const terminal = xtermState.instances[0]!;
+    expect(terminal.unicode.activeVersion).toBe("11");
+    expect(xtermState.webglAttachCount).toBe(1);
+    expect(terminal.linkProviders.length).toBeGreaterThanOrEqual(2);
+
+    const openEvent = new KeyboardEvent("keydown", { key: "f", metaKey: true, cancelable: true });
+    act(() => {
+      expect(terminal.keyHandler!(openEvent)).toBe(false);
+    });
+    expect(openEvent.defaultPrevented).toBe(true);
+
+    const input = await screen.findByRole("textbox", { name: "Find in terminal" });
+    fireEvent.change(input, { target: { value: "error" } });
+    expect(xtermState.searchFindNext).toHaveBeenCalledWith(
+      "error",
+      expect.objectContaining({ incremental: true, caseSensitive: false, regex: false }),
+    );
+    act(() => {
+      xtermState.searchResultsListener?.({ resultIndex: 1, resultCount: 4 });
+    });
+    expect(screen.getByText("2 of 4")).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(xtermState.searchFindPrevious).toHaveBeenCalledWith(
+      "error",
+      expect.objectContaining({ caseSensitive: false, regex: false }),
+    );
+
+    terminal.focus.mockClear();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find in terminal" })).not.toBeInTheDocument();
+    expect(xtermState.searchClearDecorations).toHaveBeenCalled();
+    expect(terminal.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("activates OSC-8, web, and workspace file links using response.cwd when cwd prop is omitted and blocks secrets/remote tilde", async () => {
+    const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const fileViewerContext = {
+      key: "codex:thread-a",
+      title: "Thread A",
+      projectPath: "/repo/resolved",
+    };
+
+    try {
+      render(
+        <IntegratedTerminal
+          desktopApi={{
+            platform: "darwin",
+            createIntegratedTerminal: vi.fn(async () => ({
+              sessionId: "session-links",
+              threadKey: "codex:thread-a",
+              cwd: "/repo/resolved",
+              shell: "/bin/zsh",
+            })),
+            openMarkdownFileViewer,
+          }}
+          fileViewerContext={fileViewerContext}
+          threadKey="codex:thread-a"
+          height={260}
+          onClose={() => undefined}
+          onExit={() => undefined}
+        />,
+      );
+      await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("/repo/resolved"));
+      const terminal = xtermState.instances[0]!;
+      const click = { button: 0 } as MouseEvent;
+      const dummyRange = { start: { x: 1, y: 1 }, end: { x: 8, y: 1 } };
+
+      // 1. Web links addon opens allowed HTTP(S) URLs via window.open.
+      xtermState.webLinksHandler?.(click, "https://pwragent.ai/docs");
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/docs", "_blank", "noopener,noreferrer");
+
+      // 2. OSC-8 linkHandler routes https to external browser, previewable file:// to Files viewer, and blocks secrets.
+      const linkHandler = (terminal.options as {
+        linkHandler?: { activate: (event: MouseEvent, text: string, range: unknown) => void };
+      }).linkHandler;
+      expect(linkHandler).toBeDefined();
+      linkHandler!.activate(click, "https://pwragent.ai/osc8", dummyRange);
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/osc8", "_blank", "noopener,noreferrer");
+      linkHandler!.activate(click, "file:///repo/resolved/src/main.ts#L12C4", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/main.ts",
+          label: "main.ts",
+          line: 12,
+          column: 4,
+        },
+      });
+      linkHandler!.activate(click, "file:///repo/resolved/.env#L1", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(1);
+
+      // 3. Workspace file link provider resolves relative paths against response.cwd even with cwd prop omitted.
+      terminal.bufferLines = ["FAIL src/app.ts:42:7 and .env:1"];
+      const fileProvider = terminal.linkProviders[1] as {
+        provideLinks: (y: number, cb: (links: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined) => void) => void;
+      };
+      let provided: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined;
+      fileProvider.provideLinks(1, (links) => { provided = links; });
+      expect(provided).toHaveLength(1);
+      expect(provided![0]!.text).toBe("src/app.ts:42:7");
+      provided![0]!.activate(click, provided![0]!.text);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/app.ts",
+          label: "app.ts",
+          line: 42,
+          column: 7,
+        },
+      });
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(2);
+    } finally {
+      windowOpen.mockRestore();
+    }
   });
 
   it("opens xterm only after the mono faces load", async () => {
@@ -642,6 +849,85 @@ describe("IntegratedTerminal", () => {
     expect(xtermState.instances[0]!.write).not.toHaveBeenCalledWith("already buffered");
     expect(xtermState.instances[0]!.write).toHaveBeenCalledWith("next frame");
     expect(createIntegratedTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks hidden output queued during the attach replay once, above the snapshot watermark", async () => {
+    const replay = await mountOutputReplay();
+    await replay.answer(1, "snapshot");
+    replay.show(false);
+    replay.frame(1, "duplicate");
+    replay.frame(2, "live");
+    replay.frame(2, "duplicate");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("snapshotlive");
+    expect(replay.onHiddenOutput).toHaveBeenCalledTimes(1);
+    expect(replay.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies an owner replacement snapshot queued during attach before its following delta", async () => {
+    const replay = await mountOutputReplay();
+    replay.snapshot(3, "replacement", "\x1b[");
+    replay.frame(3, "covered");
+    replay.frame(4, "0mnext");
+    await replay.answer(1, "outdated");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("replacement\x1b[0mnext");
+    expect(replay.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["live text", "a replacement snapshot"] as const)(
+    "orders the owner's replacement after %s in xterm's parse queue",
+    async (prior) => {
+      const replay = await mountOutputReplay();
+      await replay.answer(1, "saved");
+      replay.drain();
+      if (prior === "live text") replay.frame(2, "live");
+      else replay.snapshot(2, "savedlive");
+      replay.snapshot(2, "savedlive");
+      replay.drain();
+
+      expect(replay.terminal.screenData).toBe("savedlive");
+      expect(replay.attach).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["first attach", "gap recovery"] as const)("keeps a shell read-only when it exits before the %s reply", async (phase) => {
+    const replay = await mountOutputReplay();
+    if (phase === "gap recovery") {
+      await replay.answer(1, "saved");
+      replay.drain();
+      replay.frame(3, "after a gap");
+    }
+    replay.exit(4);
+    await replay.answer(3, "final screen");
+    replay.drain();
+    act(() => replay.terminal.emitData("key"));
+    expect(replay.terminal.screenData).toBe("final screen");
+    expect(replay.onExit).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Shell exited with exit code 4")).toBeInTheDocument();
+    expect(replay.write).not.toHaveBeenCalled();
+  });
+
+  it("repairs a gap queued during replay by attaching to the same shell without resuming it", async () => {
+    const replay = await mountOutputReplay({ resume: true });
+    await replay.answer(1, "snapshot");
+    replay.show(false);
+    replay.frame(3, "after missing frame");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("snapshot");
+    expect(replay.attach).toHaveBeenCalledTimes(2);
+    expect(replay.attach.mock.calls[1]?.[0]).toMatchObject({ sessionId: "replay-shell", attachOnly: true });
+    expect(replay.attach.mock.calls[1]?.[0].resume).toBeUndefined();
+    await replay.answer(3, "repaired");
+    replay.frame(4, "live");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("repairedlive");
+    expect(replay.onHiddenOutput).toHaveBeenCalled();
+    expect(replay.attach).toHaveBeenCalledTimes(2);
   });
 
   it("does not send terminal replies from replayed output back to the pty", async () => {
@@ -893,6 +1179,253 @@ describe("IntegratedTerminal", () => {
     expect(xtermState.fit).toHaveBeenCalledTimes(1);
     expect(api.resizeIntegratedTerminal).toHaveBeenCalledExactlyOnceWith({ sessionId: "session-1", cols: 80, rows: 30 });
   });
+
+  it("takes one bridge crossing per output chunk however many panes are mounted", async () => {
+    // Every pane of every thread stays mounted. Each one used to register its
+    // own output listener, so one shell's chunk was copied across the
+    // context bridge once per mounted pane before all but one dropped it.
+    const bridge = new Set<(event: { sessionId: string; data: string; seq?: number }) => void>();
+    let crossings = 0;
+    const api = {
+      ...terminalApiStub(),
+      createIntegratedTerminal: vi.fn(async (request: { sessionId?: string }) => ({
+        sessionId: request.sessionId!, threadKey: "codex:thread-a", cwd: "/repo/a", shell: "/bin/zsh",
+      })),
+      onIntegratedTerminalOutput: (listener: (event: { sessionId: string; data: string; seq?: number }) => void) => {
+        bridge.add(listener);
+        return () => { bridge.delete(listener); };
+      },
+    } as unknown as DesktopApi;
+    const sessions = ["s0", "s1", "s2", "s3"];
+    const panes = (count: number) => <>{sessions.slice(0, count).map((sessionId) => (
+      <IntegratedTerminal key={sessionId} desktopApi={api} sessionId={sessionId} threadKey="codex:thread-a"
+        height={260} visible={sessionId === "s0"} onClose={() => undefined} onExit={() => undefined} />
+    ))}</>;
+    // One pane at a time, as threads gain terminals. Panes mounted in the
+    // same tick race Vitest's module mock and load the real xterm.
+    const { unmount, rerender } = render(panes(1));
+    for (let count = 1; count <= sessions.length; count++) {
+      if (count > 1) rerender(panes(count));
+      await waitFor(() => expect(xtermState.instances[count - 1]?.write).toHaveBeenCalled());
+    }
+
+    act(() => {
+      for (const listener of [...bridge]) { crossings += 1; listener({ sessionId: "s2", data: "only s2", seq: 1 }); }
+    });
+    expect(bridge.size).toBe(1);
+    expect(crossings).toBe(1);
+    const wrote = xtermState.instances.map((terminal) =>
+      terminal.write.mock.calls.some(([data]) => data === "only s2"));
+    expect(wrote).toEqual([false, false, true, false]);
+
+    unmount();
+    expect(bridge.size).toBe(0);
+  });
+
+  it("keeps its palette when an appearance write leaves the theme attributes as they were", async () => {
+    // Appearance re-sets every attribute when any appearance setting changes.
+    // Re-setting `data-color-theme` to its value still queues a mutation, and
+    // each terminal re-read its palette and repainted every row for a
+    // density or text size change.
+    const root = document.documentElement;
+    root.setAttribute("data-color-theme", "blue-dark");
+    try {
+      render(<IntegratedTerminal desktopApi={terminalApiStub()} threadKey="codex:thread-a" height={260}
+        onClose={() => undefined} onExit={() => undefined} />);
+      await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+      const options = xtermState.instances[0]!.options as { theme?: unknown };
+      let themeWrites = 0;
+      let theme = options.theme;
+      Object.defineProperty(options, "theme", {
+        configurable: true,
+        get: () => theme,
+        set: (next) => { themeWrites += 1; theme = next; },
+      });
+
+      await act(async () => {
+        root.setAttribute("data-color-theme", "blue-dark");
+        root.setAttribute("data-density", "compact");
+        await Promise.resolve();
+      });
+      expect(themeWrites).toBe(0);
+
+      await act(async () => {
+        root.setAttribute("data-color-theme", "gray-dark");
+        await Promise.resolve();
+      });
+      expect(themeWrites).toBe(1);
+    } finally {
+      // Later tests read the palette off these attributes.
+      root.removeAttribute("data-color-theme");
+      root.removeAttribute("data-density");
+    }
+  });
+
+  it("sends an operator-initiated pendingCommand once with bracketed paste and never replays it", async () => {
+    const writeIntegratedTerminal = vi.fn(async () => undefined);
+    const onPendingCommandConsumed = vi.fn();
+    let outputListener: ((event: IntegratedTerminalOutputEvent) => void) | undefined;
+
+    const { rerender } = render(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-run",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+          writeIntegratedTerminal,
+          onIntegratedTerminalOutput: (listener) => {
+            outputListener = listener;
+            return () => undefined;
+          },
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-run"
+        height={260}
+        pendingCommand={{ id: 7, command: "echo line1\necho line2" }}
+        onPendingCommandConsumed={onPendingCommandConsumed}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    // Simulate first shell output arriving (prompt ready).
+    act(() => {
+      outputListener?.({ sessionId: "session-run", seq: 1, data: "$ " });
+    });
+
+    await waitFor(() => expect(writeIntegratedTerminal).toHaveBeenCalledTimes(1));
+    expect(writeIntegratedTerminal).toHaveBeenCalledWith({
+      sessionId: "session-run",
+      data: "\x1b[200~echo line1\necho line2\x1b[201~\r",
+    });
+    expect(onPendingCommandConsumed).toHaveBeenCalledWith(7);
+
+    // Rerendering with the same command id must not send it again.
+    rerender(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-run",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+          writeIntegratedTerminal,
+          onIntegratedTerminalOutput: () => () => undefined,
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-run"
+        height={260}
+        pendingCommand={{ id: 7, command: "echo line1\necho line2" }}
+        onPendingCommandConsumed={onPendingCommandConsumed}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+    expect(writeIntegratedTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches sanitized terminal output or selection to the composer only on explicit click", async () => {
+    const onAttachSnippet = vi.fn();
+    render(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-snip",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-snip"
+        label="zsh"
+        height={260}
+        onAttachSnippet={onAttachSnippet}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    const terminal = xtermState.instances[0]!;
+    terminal.bufferLines = ["$ pnpm test", "FAIL src/app.test.ts"];
+
+    // Never implicitly dumps output into composer on mount.
+    expect(onAttachSnippet).not.toHaveBeenCalled();
+
+    const attachBtn = screen.getByRole("button", { name: "Attach terminal output to prompt" });
+    fireEvent.click(attachBtn);
+    expect(onAttachSnippet).toHaveBeenCalledTimes(1);
+    expect(onAttachSnippet.mock.calls[0]?.[0]).toContain("Terminal output (`zsh`):");
+    expect(onAttachSnippet.mock.calls[0]?.[0]).toContain("FAIL src/app.test.ts");
+
+    // When text is selected, the button switches to attaching the sanitized selection.
+    act(() => {
+      terminal.emitSelectionChange("\x1b[31mAssertionError: boom\x1b[0m");
+    });
+    const selBtn = screen.getByRole("button", { name: "Add selection to prompt" });
+    fireEvent.click(selBtn);
+    expect(onAttachSnippet).toHaveBeenCalledTimes(2);
+    expect(onAttachSnippet.mock.calls[1]?.[0]).toContain("Terminal selection (`zsh`):");
+    expect(onAttachSnippet.mock.calls[1]?.[0]).toContain("AssertionError: boom");
+    expect(onAttachSnippet.mock.calls[1]?.[0]).not.toContain("\x1b");
+  });
+
+  it("re-syncs hasSelection when selection changes while onAttachSnippet is undefined", async () => {
+    const onAttachSnippet = vi.fn();
+    const api = {
+      ...terminalApiStub(),
+      createIntegratedTerminal: vi.fn(async () => ({
+        sessionId: "session-snip-sync",
+        threadKey: "codex:thread-a",
+        cwd: "/repo/a",
+        shell: "/bin/zsh",
+      })),
+    };
+    const renderPane = (attach?: (snippet: string) => void) => (
+      <IntegratedTerminal
+        desktopApi={api}
+        threadKey="codex:thread-a"
+        sessionId="session-snip-sync"
+        label="zsh"
+        height={260}
+        onAttachSnippet={attach}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />
+    );
+
+    const view = render(renderPane(undefined));
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    const terminal = xtermState.instances[0]!;
+
+    // Select text while onAttachSnippet is temporarily undefined.
+    act(() => {
+      terminal.emitSelectionChange("selected while disabled");
+    });
+
+    // When onAttachSnippet becomes defined, button reflects the active selection.
+    view.rerender(renderPane(onAttachSnippet));
+    expect(screen.getByRole("button", { name: "Add selection to prompt" })).toBeInTheDocument();
+
+    // Clear selection while onAttachSnippet is undefined again.
+    view.rerender(renderPane(undefined));
+    act(() => {
+      terminal.emitSelectionChange("");
+    });
+
+    // When onAttachSnippet returns, button reflects the cleared selection.
+    view.rerender(renderPane(onAttachSnippet));
+    expect(screen.getByRole("button", { name: "Attach terminal output to prompt" })).toBeInTheDocument();
+  });
 });
 
 function mockAnimationFrames() {
@@ -908,6 +1441,67 @@ function mockAnimationFrames() {
     pending.clear();
     for (const callback of callbacks) callback(0);
   } };
+}
+
+async function mountOutputReplay({ resume }: { resume?: boolean } = {}) {
+  xtermState.deferParsing = true;
+  const session = {
+    sessionId: "replay-shell", threadKey: "codex:thread-a", cwd: "/repo/a", shell: "/bin/zsh",
+  };
+  const replies: ((response: IntegratedTerminalCreateResponse) => void)[] = [];
+  const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(
+    () => new Promise((resolve) => { replies.push(resolve); }),
+  );
+  let output: (event: IntegratedTerminalOutputEvent) => void;
+  let exit: (event: IntegratedTerminalExitEvent) => void;
+  const write = vi.fn(async () => undefined);
+  const api: DesktopApi = {
+    createIntegratedTerminal: attach,
+    writeIntegratedTerminal: write,
+    onIntegratedTerminalOutput: (listener) => {
+      output = listener;
+      return () => undefined;
+    },
+    onIntegratedTerminalExit: (listener) => {
+      exit = listener;
+      return () => undefined;
+    },
+  };
+  const onHiddenOutput = vi.fn();
+  const onExit = vi.fn();
+  const pane = (visible: boolean) => <IntegratedTerminal
+    desktopApi={api} threadKey={session.threadKey} sessionId={session.sessionId}
+    attachOnly resume={resume} visible={visible} height={260} chrome="hosted"
+    onHiddenOutput={onHiddenOutput} onClose={() => undefined} onExit={onExit}
+  />;
+  const view = render(pane(true));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(replies).toHaveLength(1);
+  const screen = (seq: number, data: string, pendingEscape?: string) => ({
+    seq, data, pendingEscape, cols: 80, rows: 24, timestamp: 1, truncated: false,
+  });
+  return {
+    attach,
+    onHiddenOutput,
+    onExit,
+    write,
+    terminal: xtermState.instances.at(-1)!,
+    unmount: view.unmount,
+    show: (visible: boolean) => { view.rerender(pane(visible)); },
+    answer: async (seq: number, data: string) => {
+      const resolve = replies.shift();
+      expect(resolve).toBeDefined();
+      await act(async () => { resolve!({ ...session, status: "running", snapshot: screen(seq, data) }); });
+    },
+    exit: (exitCode: number) => act(() => exit({ sessionId: session.sessionId, exitCode, signal: null })),
+    frame: (seq: number, data: string) =>
+      act(() => output({ sessionId: session.sessionId, seq, data })),
+    snapshot: (seq: number, data: string, pendingEscape?: string) =>
+      act(() => output({ sessionId: session.sessionId, data: "", snapshot: screen(seq, data, pendingEscape) })),
+    drain: () => act(() => {
+      while (xtermState.pendingWrites.length) xtermState.pendingWrites.shift()!();
+    }),
+  };
 }
 
 function terminalApiStub(): DesktopApi {

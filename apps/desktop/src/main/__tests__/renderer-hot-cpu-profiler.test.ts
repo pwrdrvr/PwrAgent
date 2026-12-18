@@ -1025,7 +1025,8 @@ describe("HotCpuProfiler", () => {
     const config = createEnabledConfig(workspace.path, {
       PWRAGENT_HOT_CPU_PROFILING_START_DELAY_MS: "0",
       PWRAGENT_HOT_CPU_PROFILING_DURATION_MS: "10000",
-      PWRAGENT_HOT_CPU_PROFILING_MAX_PROFILES: "1",
+      // Leave room in the batch to persist the baseline after the first profile.
+      PWRAGENT_HOT_CPU_PROFILING_MAX_PROFILES: "2",
     });
     const sessionResult = await createHotCpuProfileSession({
       config,

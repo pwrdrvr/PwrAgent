@@ -1,9 +1,11 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { SubAgentLens } from "../subagent-kind";
 import type { ProjectForgeAutomation } from "../project-forge-automation";
 import type { ToolAccountingTotals } from "../thread-tool-display";
 import type { ThreadIncidentSummary } from "../thread-incident-summary";
 import type { ThreadPricingDisplay } from "../thread-pricing-display";
+import type { AppServerThreadTurnRecoveryStatus } from "../turn-recovery";
 import type { ThreadGoalState, ThreadGoalView } from "./thread-goal";
 import type {
   AutomationRunFailureReason,
@@ -24,6 +26,7 @@ import type {
 } from "./federation";
 import type {
   PrSummary,
+  RemoteThreadPin,
   NavigationIdentity,
   NavigationDirectoryGitRevisions,
   NavigationDirectoryGitStatusUpdatedNotification,
@@ -162,12 +165,33 @@ export type AppServerAvailableCommandSummary = {
   source?: "provider";
 };
 
+export type AppServerSkillInputItem = {
+  type: "skill";
+  name: string;
+  path: string;
+};
+
+export type AppServerGranularApprovalPolicy = {
+  granular: {
+    sandbox_approval: boolean;
+    rules: boolean;
+    skill_approval: boolean;
+    request_permissions: boolean;
+    mcp_elicitations: boolean;
+  };
+};
+
+export type AppServerApprovalPolicy = string | AppServerGranularApprovalPolicy;
+
+export type AppServerReasoningSummary = "auto" | "concise" | "detailed" | "none";
+
 export type AppServerTurnInputItem =
   | AppServerTextInputItem
   | AppServerImageInputItem
   | AppServerLocalImageInputItem
   | AppServerLocalFileInputItem
-  | AppServerFileInputItem;
+  | AppServerFileInputItem
+  | AppServerSkillInputItem;
 
 export type AppServerReviewPullRequestSnapshot = {
   pullRequest: AppServerReviewPullRequest;
@@ -278,6 +302,24 @@ export type AppServerReviewOutput = {
    * must render the verdict without a number rather than substituting zero.
    */
   overall_confidence_score?: number;
+};
+
+/** What a reviewer may name as the reason it could not review. */
+export const REVIEW_COULD_NOT_RUN_REASONS = ["access_denied", "sandbox", "missing_context", "other"] as const;
+
+/**
+ * Why a review produced no verdict. `no_verdict` is PwrAgent's own reason:
+ * the reviewer finished without submitting a result or reporting why.
+ */
+export type AppServerReviewCouldNotRunReason = (typeof REVIEW_COULD_NOT_RUN_REASONS)[number] | "no_verdict";
+
+/**
+ * A review that did not happen. It is not a verdict: it never counts as a
+ * completed review, and it carries no findings.
+ */
+export type AppServerReviewCouldNotRun = {
+  reason: AppServerReviewCouldNotRunReason;
+  explanation: string;
 };
 
 /**
@@ -625,7 +667,7 @@ export function normalizeRenamedTitleSource(
   return value === "derived" ? "derived" : "explicit";
 }
 
-export type AppServerThreadStatus = "active" | "idle" | "notLoaded" | "unknown";
+export type AppServerThreadStatus = "active" | "idle" | "notLoaded" | "systemError" | "unknown";
 
 /**
  * A live command owned by the agent backend, not a PwrAgent environment
@@ -727,7 +769,7 @@ export type AppServerAcpSessionRuntimeState = {
  * or the probe failed.
  */
 export type ThreadGitWorkingState = {
-  /** Files with staged or unstaged modifications vs HEAD. */
+  /** Files with staged or unstaged modifications vs HEAD, plus untracked files. */
   dirtyFiles: number;
   /** Added lines across staged + unstaged changes vs HEAD. */
   dirtyAdditions: number;
@@ -739,6 +781,8 @@ export type ThreadGitWorkingState = {
   unpushedCommits: number;
   /** Best-effort git-derived branch this work appears to be based on. */
   baseBranch?: string;
+  /** Canonical host/owner/repo of the remote owning `baseBranch`, when remote-tracking. */
+  baseRepository?: string;
   /** Merge-base commit between HEAD and `baseBranch`. */
   baseCommit?: string;
   /** Current tip commit of `baseBranch` when probed. */
@@ -747,6 +791,16 @@ export type ThreadGitWorkingState = {
   baseBehindCommitCount?: number;
   /** Commits on HEAD after `baseCommit`. */
   baseAheadCommitCount?: number;
+  /**
+   * Files HEAD's commits change since `baseCommit` (`git diff baseCommit HEAD`):
+   * what a pull request from this branch would show. Uncommitted work is not
+   * included. Absent when HEAD is not ahead of its base or the diff failed.
+   */
+  baseDiffFiles?: number;
+  /** Added lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffAdditions?: number;
+  /** Removed lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffDeletions?: number;
   /** True when `baseBranch` has commits after `baseCommit`. */
   isBehindBase?: boolean;
   /** The matching branch on the fork parent's remote, when it differs from the selected base ref. */
@@ -755,7 +809,14 @@ export type ThreadGitWorkingState = {
   upstreamBehindCommitCount?: number;
 };
 
+export type CodexInternalSubAgentProvenance = {
+  kind: "guardian_review" | "subAgentReview";
+  parentThreadId?: string;
+};
+
 export type AppServerThreadSummary = {
+  /** Latest owner-observed context fill, independent of cumulative token usage. */
+  contextWindow?: { totalTokens: number; modelContextWindow: number };
   id: ThreadIdentifier;
   title: string;
   titleSource: AppServerThreadTitleSource;
@@ -781,6 +842,7 @@ export type AppServerThreadSummary = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: AppServerAcpSessionRuntimeState;
   /** Owner-local ACP session with a verified HTTP Job Monitor catalog refresh. */
   jobMonitorCreationControl?: true;
@@ -797,6 +859,8 @@ export type AppServerThreadSummary = {
   worktreeSnapshots?: WorktreeSnapshotSummary[];
   /** Native Codex provenance when this summary itself is a spawned worker. */
   codexNativeSubAgent?: CodexNativeSubAgentProvenance;
+  /** Internal Codex sub-agent provenance (Guardian auto-review or Codex-spawned review). */
+  codexInternalSubAgent?: CodexInternalSubAgentProvenance;
   /**
    * Native Codex workers grouped below this ordinary parent. Rendered only
    * through the parent-scoped, on-demand Sub-agents disclosure.
@@ -804,7 +868,18 @@ export type AppServerThreadSummary = {
   codexNativeSubAgents?: CodexNativeSubAgentSummary[];
 };
 
-export type AppServerThreadMessage = {
+export type AppServerItemTimes = {
+  startedAtMs?: number;
+  completedAtMs?: number;
+};
+
+export type AppServerMemoryCitation = {
+  entries: Array<{ path: string; lineStart: number; lineEnd: number; note: string }>;
+  threadIds: string[];
+};
+
+export type AppServerThreadMessage = AppServerItemTimes & {
+  memoryCitation?: AppServerMemoryCitation;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -834,12 +909,14 @@ export type AppServerThreadMessageOrigin = {
   kind: AppServerThreadMessageOriginKind;
   /** Host-owned causal source. A continuation keeps its own kind; this is not a new human message. */
   causalMessagingSource?: MessagingCausalSourceRef;
-  /** Grouped inputs with different sources must never acquire last-writer attachment authority. */
+  /** Messaging caused the turn, but no single transferable source is established. */
   causalMessagingAmbiguous?: boolean;
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;
-  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction";
+  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction" | "turn-recovery" | "thread-handoff" | "dependency-notice";
+  /** Sequence in the sender's durable correspondence log, scoped to this message ID. */
+  correspondenceRevision?: number;
   /**
    * The operator sent this agent-routed message by acting on a to-do card,
    * so a paused project's refusal of messages from other threads skips it.
@@ -947,6 +1024,15 @@ export type AppServerThreadImagePart = {
    */
   sourceUrl?: string;
   /**
+   * The image's pixel size as a browser reports it (`naturalWidth` and
+   * `naturalHeight`, JPEG EXIF orientation applied), read by the owner from
+   * the cached file's header. Renderers size the image's frame from it before
+   * the bytes load, so the transcript does not shift when they arrive.
+   * Absent when the owner could not read it or predates these fields.
+   */
+  width?: number;
+  height?: number;
+  /**
    * Set when the owner could not obtain the image's bytes, such as a PwrSnap
    * resource whose MCP session has ended. Renderers show this text in place
    * of the image and never load `url`.
@@ -955,10 +1041,18 @@ export type AppServerThreadImagePart = {
 };
 
 export type AppServerThreadFilePart = {
+  /** Native Codex audio source. A file ID alone has no playback endpoint. */
+  audio?: { url?: string; fileId?: string };
   type: "file";
   name: string;
   mimeType?: string;
   sizeBytes?: number;
+  /**
+   * The owner's retained copy of a sent attachment, under the thread's
+   * immutable asset store. Absolute and owner-local: only the owning
+   * instance can read it, and it is absent for parts the owner never kept.
+   */
+  path?: string;
 };
 
 export type AppServerThreadMessagePart =
@@ -984,6 +1078,8 @@ export type AppServerThreadTurnStatus =
 export type ProviderResponseBlock = "contentFilter";
 
 export type AppServerThreadTurnMetadata = {
+  /** Present on the terminal failure activity, never copied onto every transcript row. */
+  error?: import("../turn-error").ThreadTurnError;
   id: string;
   /** Server-reported attribution. Null or absent means unknown. */
   rootTurnId?: string | null;
@@ -1056,6 +1152,8 @@ export type AppServerThreadFileDiff = {
 export type AppServerThreadCommandDetail = {
   displayCommand: string;
   rawCommand?: string;
+  /** The provider retained a nonempty command result. Resolve the activity before displaying it. */
+  outputDeferred?: true;
   source?: "shell" | "tool" | "agent";
   cwd?: string;
   output?: string;
@@ -1092,7 +1190,135 @@ export type AppServerThreadSubAgentCallDetail = {
   fastMode?: boolean;
 };
 
-export type AppServerThreadActivityDetail = {
+export type AppServerThreadBrowserUseHandoffReason =
+  | "authentication"
+  | "captcha"
+  | "user_requested"
+  | "other";
+
+export type AppServerThreadBrowserUseWebMcpTool = {
+  name: string;
+  title?: string;
+  sourceHostname?: string;
+};
+
+export type AppServerThreadBrowserUseDetail = {
+  backend?: string;
+  browserFamily?: string;
+  browserId?: string;
+  url?: string;
+  tabId?: string;
+  handoffReason?: AppServerThreadBrowserUseHandoffReason;
+  cloudHandoff?: boolean;
+  sessionEnded?: boolean;
+  screenshotUrl?: string;
+  webMcpTools?: AppServerThreadBrowserUseWebMcpTool[];
+};
+
+export type AppServerThreadBrowserUsePresentation = {
+  /** True when rendered from a standalone ::browser-complete marker with no matched browser activity. */
+  standalone?: boolean;
+  /** Matched headline from ::browser-complete or derived browser title. */
+  title: string;
+  surfaceLabel?: string;
+  backend?: string;
+  browserFamily?: string;
+  browserId?: string;
+  url?: string;
+  handoffReason?: AppServerThreadBrowserUseHandoffReason;
+  cloudHandoff?: boolean;
+  sessionEnded?: boolean;
+  screenshotUrl?: string;
+  stepCount: number;
+  webMcpTools?: AppServerThreadBrowserUseWebMcpTool[];
+  /** True when the activity batch also includes non-browser tool details. */
+  hasNonBrowserDetails?: boolean;
+  /** True when browser details in the batch span multiple distinct browser surfaces. */
+  ambiguousSurface?: boolean;
+};
+
+export type AppServerThreadGuardianReviewDetail = {
+  reviewId: string;
+  threadId: string;
+  turnId?: string;
+  status: "in_progress" | "approved" | "denied" | "timed_out" | "aborted";
+  actionSummary: string;
+  riskLevel?: string;
+  userAuthorization?: string;
+  rationale?: string;
+  decisionSource?: string;
+  /**
+   * Serialized snake_case `GuardianAssessmentEvent` accepted by
+   * `thread/approveGuardianDeniedAction` when this denial is operator-overrideable.
+   */
+  approvalEvent?: Record<string, unknown>;
+};
+
+export type AppServerThreadImageGenerationDetail = {
+  status: string;
+  revisedPrompt?: string;
+  savedPath?: string;
+  transparentBackground?: boolean;
+  failureMessage?: string;
+};
+
+export type AppServerThreadArtifactChange =
+  | "created"
+  | "updated"
+  | "unchanged"
+  | "read"
+  | "opened"
+  | "deleted"
+  | "touched";
+
+export type AppServerThreadArtifactDetail = {
+  id?: string;
+  url: string;
+  title?: string;
+  version?: string;
+  change: AppServerThreadArtifactChange;
+  pageName?: string;
+};
+
+/**
+ * Entry-level artifact ref carried on an activity entry so turn-end artifact
+ * cards and Details › Changes › Artifacts stay complete even when collapsed
+ * history arrives with `detailsRef` and no inline details.
+ */
+export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
+  touchedAt?: number;
+};
+
+export type AppServerResourceOwner = {
+  server: string;
+  /** Environment on the originating native Codex MCP call. */
+  environmentId?: string;
+  /** Distinguishes server-local resources when the upstream owner cannot be verified. */
+  sourceKey?: string;
+  /** Older transcripts used the requested gateway connection as a deduplication key. */
+  connectionId?: string;
+};
+
+export type AppServerThreadOutputFile =
+  | (AppServerResourceOwner & { kind: "resource"; uri: string; name: string; mimeType?: string; title?: string })
+  | { kind: "projectDocument"; documentId: string; name: string };
+
+/**
+ * Marks a Codex `sleep` item. The duration is what the agent asked for, not
+ * time measured on a clock: an interrupted sleep ends before it.
+ */
+export type AppServerThreadSleepDetail = {
+  requestedDurationMs?: number;
+  /**
+   * Built from a history read, which has no item lifecycle: it shows the
+   * sleep was requested, not how it ended. A live start, end, or
+   * cancellation outranks it.
+   */
+  replayed?: true;
+};
+
+export type AppServerThreadActivityDetail = AppServerItemTimes & {
+  hookRunId?: string;
   id: string;
   kind: "read" | "write" | "command";
   label: string;
@@ -1103,9 +1329,19 @@ export type AppServerThreadActivityDetail = {
   status?: AppServerThreadActivityStatus;
   command?: AppServerThreadCommandDetail;
   fileDiff?: AppServerThreadFileDiff;
+  mcpAppResourceUri?: string;
+  browserUse?: AppServerThreadBrowserUseDetail;
+  guardianReview?: AppServerThreadGuardianReviewDetail;
+  imageGeneration?: AppServerThreadImageGenerationDetail;
+  artifact?: AppServerThreadArtifactDetail;
+  sleep?: AppServerThreadSleepDetail;
+  /** Origin of Claude output metadata, retained for task notifications after a resume. */
+  outputSource?: AppServerResourceOwner | "project_write";
+  outputFiles?: AppServerThreadOutputFile[];
 };
 
-export type AppServerThreadActivityEntry = {
+export type AppServerThreadActivityEntry = AppServerItemTimes & {
+  hookPrompt?: true;
   type: "activity";
   id: string;
   summary: string;
@@ -1113,6 +1349,10 @@ export type AppServerThreadActivityEntry = {
   tone?: "warning";
   status?: AppServerThreadActivityStatus;
   details: AppServerThreadActivityDetail[];
+  /** Artifact refs touched by this activity; survives collapsed `detailsRef`. */
+  artifacts?: AppServerThreadArtifactRef[];
+  /** Enriched Codex Browser Use presentation for transcript rendering. */
+  browserUse?: AppServerThreadBrowserUsePresentation;
   /** Exact provider item IDs for a group that can be reloaded independently. */
   itemIds?: string[];
   /** Owner-prepared collapsed history; resolve before expanding its details. */
@@ -1147,7 +1387,7 @@ export type AppServerThreadPlanStep = {
   status: AppServerThreadPlanStepStatus;
 };
 
-export type AppServerThreadPlanEntry = {
+export type AppServerThreadPlanEntry = AppServerItemTimes & {
   type: "plan";
   id: string;
   createdAt?: number;
@@ -1157,7 +1397,9 @@ export type AppServerThreadPlanEntry = {
   turn?: AppServerThreadTurnMetadata;
 };
 
-export type AppServerThreadReviewEntry = {
+export type PinnedBranchReviewVerdict = "clear" | "findings" | "inconclusive";
+
+export type AppServerThreadReviewEntry = AppServerItemTimes & {
   type: "review";
   id: string;
   createdAt?: number;
@@ -1181,6 +1423,36 @@ export type AppServerThreadReviewEntry = {
    */
   context?: AppServerReviewContext;
   output?: AppServerReviewOutput;
+  /** Set instead of `output` when the reviewer could not review. */
+  couldNotRun?: AppServerReviewCouldNotRun;
+  /** Owner proof paired with the terminal artifact for restart recovery. */
+  pinnedBranchReview?: { attemptId: string; verdict: PinnedBranchReviewVerdict };
+  turn?: AppServerThreadTurnMetadata;
+};
+
+export type AppServerThreadReasoningBodyRef = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  turnId?: string;
+  entryId: string;
+  revision: string;
+};
+
+export type AppServerThreadReasoningEntry = AppServerItemTimes & {
+  type: "reasoning";
+  id: string;
+  createdAt?: number;
+  completedAt?: number;
+  durationMs?: number;
+  status?: AppServerThreadActivityStatus;
+  summary: string[];
+  content: string[];
+  /** Bounded 1-line preview (<= 96 chars) supplied when the full body is deferred. */
+  preview?: string;
+  /** True when `summary` and `content` were stripped on the owner side and hydrate on expand. */
+  bodyDeferred?: boolean;
+  /** Owner-prepared collapsed reasoning history; resolve before expanding its body. */
+  bodyRef?: AppServerThreadReasoningBodyRef;
   turn?: AppServerThreadTurnMetadata;
 };
 
@@ -1188,7 +1460,8 @@ export type AppServerThreadEntry =
   | AppServerThreadMessageEntry
   | AppServerThreadActivityEntry
   | AppServerThreadPlanEntry
-  | AppServerThreadReviewEntry;
+  | AppServerThreadReviewEntry
+  | AppServerThreadReasoningEntry;
 
 export type AppServerThreadReplayPagination = {
   supportsPagination: boolean;
@@ -1197,8 +1470,14 @@ export type AppServerThreadReplayPagination = {
 };
 
 export type AppServerThreadReplay = {
+  /** A compact status read can carry a failure without loading transcript items. */
+  lastError?: import("../turn-error").ThreadTurnError;
   /** Latest context occupancy; separate from billed token totals. */
-  contextWindow?: { usedTokens: number; modelContextWindow: number };
+  contextWindow?: {
+    usedTokens: number;
+    modelContextWindow: number;
+    cost?: { amount: number; currency: string };
+  };
   entries: AppServerThreadEntry[];
   messages: AppServerThreadMessage[];
   /** Native Codex nickname when a replay belongs to a delegated sub-agent. */
@@ -1271,9 +1550,15 @@ export type ArchiveThreadCleanupResult = {
   unchanged?: boolean;
 };
 
+/** Cleanup jobs an owner runs at once. The progress notice draws one row
+ * for each, so the owner's queue and the notice read the same number. */
+export const ARCHIVE_CLEANUP_CONCURRENCY = 4;
+
 export type ArchiveCleanupProgress = {
   batchId: string;
-  active: Array<{ backend: AppServerBackendKind; threadId: string; worktreePath?: string }>;
+  /** Jobs running now. `threadTitle` is the archived thread's title as the
+   * owner's cache held it, so a viewer can name a thread it never loaded. */
+  active: Array<{ backend: AppServerBackendKind; threadId: string; worktreePath?: string; threadTitle?: string }>;
   queued: number;
   completed: number;
   total: number;
@@ -1283,18 +1568,38 @@ export type ArchiveThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   federationTarget?: FederationTarget;
+  /** Viewer-local mount recovery for sidebar archives. Never sent to the owner. */
+  captureViewerMount?: true;
   /** Return after archival; cleanup completion arrives as thread/archiveCleanup/completed. */
   backgroundCleanup?: boolean;
   /** Group archive admission revalidates the exact persisted parent before mutation. */
   expectedParent?: { threadId: ThreadIdentifier; backend: AppServerBackendKind; instanceId?: FederationInstanceId } | null;
+  /**
+   * The caller reads `refusal` from the response. Without it, an owner that
+   * refuses a busy thread fails the request, so an older viewer that never
+   * reads `refusal` does not take a refused archive for a done one.
+   */
+  acceptsRefusal?: true;
 };
+
+/**
+ * Why the owner holds an operation back from a thread: a turn or its
+ * sub-agents or background tasks are running, a send is queued, or a thread
+ * in its tray is doing either.
+ */
+export type ThreadBusyRefusal = "running" | "queued" | "subthread-working";
 
 export type ArchiveThreadResponse = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  /** 0 with `refusal`: nothing was archived. */
   archivedAt: number;
+  /** The owner refused to archive a busy thread; nothing changed. */
+  refusal?: ThreadBusyRefusal;
   cleanup: ArchiveThreadCleanupResult[];
   cleanupPending?: boolean;
+  /** The viewer mount removed for this archive, if capture was requested. */
+  viewerMount?: RemoteThreadPin | null;
   /** The archived thread's title, as cleanup read it. A viewer cannot look
    * an archived thread up among its loaded rows. */
   threadTitle?: string;
@@ -1317,9 +1622,14 @@ export type ResolveMissingCodexThreadsResponse = {
   failedThreadIds: ThreadIdentifier[];
 };
 
+export const ARCHIVE_UNDO_SUPERSEDED_MESSAGE = "This archive was already undone or the thread was archived again.";
+
 export type RestoreThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  federationTarget?: FederationTarget;
+  /** Undo may only restore the archive that created its entry. */
+  expectedArchivedAt?: number;
 };
 
 export type RestoreThreadWorktreeResult = {
@@ -1405,6 +1715,14 @@ export type HandoffThreadWorkspaceRequest = {
   sourcePath?: string;
   sourceBranch?: string;
   leaveLocalBranch?: string;
+  /**
+   * worktree-to-worktree `move-branch` only: what the old worktree checks
+   * out when it stays on disk because another thread or someone outside
+   * PwrAgent still uses it. A local branch, or `"HEAD"` (the default) for a
+   * detached HEAD at the moved commit. Ignored when the old worktree is
+   * archived. Older owners ignore it and refuse a shared worktree.
+   */
+  leaveSourceBranch?: string;
   newBranchName?: string;
   /**
    * For a handoff into a new worktree: start it at this ref (such as
@@ -1608,8 +1926,9 @@ export type MoveThreadToMainCheckoutResponse = {
 
 /**
  * Reads Git's lock on one of a thread's worktrees, so the operator can be
- * asked before it is removed. A single file read. `lock` is present only for
- * someone else's lock: PwrAgent's own drive lock is cleared without asking.
+ * asked before it is removed: one file read, plus three Git reads for
+ * `recentBranches`. `lock` is present only for someone else's lock:
+ * PwrAgent's own drive lock is cleared without asking.
  */
 export type ReadThreadWorktreeLockRequest = {
   backend: AppServerBackendKind;
@@ -1622,6 +1941,12 @@ export type ReadThreadWorktreeLockRequest = {
 export type ReadThreadWorktreeLockResponse = {
   worktreePath: string;
   lock?: WorktreeLockedKept;
+  /**
+   * Local branches this worktree had checked out before, newest first, from
+   * its own HEAD reflog. Only ones it could check out again: they exist and
+   * no worktree holds them. Older owners omit it.
+   */
+  recentBranches?: string[];
 };
 
 /**
@@ -1697,9 +2022,13 @@ export const THREAD_DISPLAY_LEGACY_MAX_PAGE_ROWS = 50;
 /** Display resources have independent pages. Transcript loads never carry accounting ledgers. */
 export type ThreadDisplayRead = {
   subAgentLens?: SubAgentLens;
-  resource: "transcript" | "activity" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
+  resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "native-usage" | "tools" | "incident" | "subagents" | "subagent";
   /** Opt in only when the viewer supports resolving collapsed activity details. */
   deferActivityDetails?: boolean;
+  /** Accept native command-output references on bounded transcript reads. */
+  deferCommandOutput?: boolean;
+  /** Opt in only when the viewer supports resolving collapsed reasoning bodies on expand. */
+  deferReasoningBodies?: boolean;
   /** New viewers load folded Pricing gate cards only on expansion. */
   deferPricingGates?: boolean;
   pricingGateGroup?: { usageLineId: string; filter: "primary" | "small" };
@@ -1709,6 +2038,11 @@ export type ThreadDisplayRead = {
     itemIds?: string[];
     /** Returns toolInvocationDetails only; the invocation's transcript group is unknown. */
     invocationItemId?: string;
+  };
+  /** Targeted single-entry reasoning body hydration (`resource: "reasoning"`). */
+  reasoning?: {
+    turnId?: string;
+    entryId: string;
   };
   firstWarningAt?: number;
   largeOutputThresholdChars?: number;
@@ -1727,11 +2061,21 @@ export type ThreadDisplayData = {
   incident?: ThreadIncidentSummary;
   /** The accounting resource carries an empty summary and returns usage activities in replay. */
   pricing: Omit<ThreadPricingDisplay, "rows" | "spendByModel">;
-  pricingPage?: ThreadPricingDisplay;
+  pricingPage?: ThreadPricingDisplay & {
+    /** The owner can serve native usage independently of the recorded ledger. */
+    nativeUsageDeferred?: true;
+  };
   toolsPage?: ThreadToolAccounting;
   toolTotals?: ToolAccountingTotals;
   nextCursor?: string;
   revision: string;
+};
+
+/** Opaque hash of a transcript page prefix (`entries[0..count-1]`) for delta revalidation. */
+export type ThreadReplayPrefixCheckpoint = {
+  count: number;
+  lastEntryId: string;
+  hash: string;
 };
 
 export type AppServerReadThreadRequest = {
@@ -1742,6 +2086,8 @@ export type AppServerReadThreadRequest = {
   readReason?: "thread-view" | "star-map-card";
   /** Opt into conditional page revalidation. Empty string requests a first revision. */
   knownRevision?: string;
+  /** Prefix checkpoints from a cached `replayRevision` page for delta revalidation. */
+  knownPrefixes?: ThreadReplayPrefixCheckpoint[];
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
   threadId: ThreadIdentifier;
@@ -1785,13 +2131,24 @@ export type AppServerThreadAutoCompactionStatus = {
 };
 
 export type AppServerReadThreadResponse = {
+  /** Most recent known failure. A later turn may already be active or have succeeded. */
+  lastError?: import("../turn-error").ThreadTurnError;
   /** Isolated invocation bodies; never a transcript page or a complete activity group. */
   toolInvocationDetails?: { turnId: string; itemId: string; details: AppServerThreadActivityDetail[] };
   display?: ThreadDisplayData;
   /** Transcript read: null if the owner tracks no compaction state. */
   autoCompaction?: AppServerThreadAutoCompactionStatus | null;
+  /** Transcript read: null if the owner tracks no active turn-recovery state. */
+  turnRecovery?: AppServerThreadTurnRecoveryStatus | null;
   /** Opaque hash of the complete owner response, excluding observation timings. */
   replayRevision?: string;
+  /** Opaque prefix checkpoints of `replay.entries` for stateless delta revalidation. */
+  replayPrefixCheckpoints?: ThreadReplayPrefixCheckpoint[];
+  /** Only in response to `knownPrefixes`. Prepend the cached prefix (`0..preservedPrefixCount-1`) before `replay.entries`. */
+  replayDelta?: {
+    preservedPrefixCount: number;
+    prefixHash: string;
+  };
   /** Only in response to knownRevision. Reuse that exact cached response, not this empty replay. */
   unchanged?: boolean;
   backend: AppServerBackendKind;
@@ -1821,6 +2178,8 @@ export type AppServerReadThreadResponse = {
     snapshot?: import("../token-usage-pricing").ThreadPricingSnapshot;
     /** Observed context compactions, oldest first. */
     compactions?: ThreadCompactionRecord[];
+    /** Read-time count of native Antigravity sub-agents omitted upstream, even before parent summaries exist. */
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -2004,7 +2363,9 @@ export type ThreadTokenMiserSavings = {
 
 export type ThreadTokenMiserAccounting = {
   savings?: ThreadTokenMiserSavings;
+  suppressSavings?: true;
   interceptionCount: number;
+  boundedCaptureCount?: number;
   passThroughCount?: number;
   policyPassThroughCount?: number;
   helperPassThroughCount?: number;
@@ -2068,6 +2429,7 @@ export type ThreadTokenMiserCodeModeAccounting = {
 
 export type ThreadTokenMiserInterceptionAccounting = {
   objectId: string;
+  boundedCapture?: true;
   /** Owner-process snapshot; retained until the next turn, eviction, archive or restart. */
   originalOutputAvailable?: boolean;
   /** Legacy peers may still report a fixed expiry deadline. */
@@ -2134,6 +2496,8 @@ export type PersistThreadUsageActivityResponse = {
 
 export type AppServerListSkillsRequest = {
   backend?: AppServerBackendKind;
+  /** Request a fresh provider skill listing when available. */
+  refresh?: boolean;
   /** Antigravity can read either catalog independently. Omit for both. */
   catalog?: "skills" | "commands";
   cwd?: string;
@@ -2171,18 +2535,47 @@ export type AppServerPendingRequestNotification = {
     turnId?: string | null;
     requestId: string;
     prompt?: string;
+    /** True when the agent explicitly requested execution outside its sandbox. */
+    bypassSandbox?: boolean;
+    /** File or directory path outside allowed roots that triggered the permission request. */
+    blockedPath?: string;
+    /** Explicit security or risk warning surfaced alongside the request. */
+    securityWarning?: string;
+    /** Explicit reason or justification separate from a generic lead-in prompt. */
+    justification?: string;
     /** Display name of an MCP tool approval target. Display metadata only, never a grant key. */
     acpMcpToolName?: string;
     /** Redacted, bounded invocation detail (such as formatted arguments) for an MCP tool approval. */
     acpMcpToolDetail?: string;
     options?: string[];
+    /** The sub-agent that asked, when the request waits on the thread that owns it. */
+    subAgent?: PendingRequestSubAgentOrigin;
     [key: string]: unknown;
   };
+};
+
+/**
+ * Which sub-agent raised a request that waits on its owning thread. Display
+ * metadata only: the answer goes back through the request id, never through
+ * these fields.
+ */
+export type PendingRequestSubAgentOrigin = {
+  kind: "codex-native" | "claude";
+  /**
+   * A Codex worker's own thread id, readable with `thread/read`, so the
+   * card can open its transcript. Claude sub-agents have none.
+   */
+  threadId?: string;
+  /** The worker's nickname, or the task a Claude sub-agent was given. */
+  label?: string;
+  /** The worker's role, or a Claude sub-agent's type. */
+  role?: string;
 };
 
 export type AppServerToolRequestUserInputOption = {
   label: string;
   description: string;
+  preview?: string;
 };
 
 export type AppServerToolRequestUserInputQuestion = {
@@ -2192,6 +2585,8 @@ export type AppServerToolRequestUserInputQuestion = {
   isOther: boolean;
   isSecret: boolean;
   options: AppServerToolRequestUserInputOption[] | null;
+  /** The form uses the same field for a choice and an Other answer. */
+  otherAnswerExclusive?: true;
   /**
    * The operator may pick any number of `options`. Codex never sets it; ACP
    * forms, Grok's ask_user_question, and Claude's AskUserQuestion can. A
@@ -2206,6 +2601,8 @@ export type AppServerToolRequestUserInputQuestion = {
  */
 export type AppServerToolRequestUserInputAnswer = {
   answers: string[];
+  /** For an exclusive Other answer, these strings are literal text even if one matches an option label. */
+  kind?: "text";
 };
 
 export type AppServerToolRequestUserInputResponse = {
@@ -2266,6 +2663,20 @@ export type StarMapIntakeStatusNotification = {
   };
 };
 
+/**
+ * A Factory review-coverage Decision Model answer that a board read reported
+ * as pending has settled. Local Factory windows re-read that project's
+ * inventory without waiting for a manual refresh.
+ */
+export type FactoryReviewCoverageUpdatedNotification = {
+  method: "factory/reviewCoverage/updated";
+  params: {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  };
+};
+
 export type AppServerMcpElicitationAction = "accept" | "decline" | "cancel";
 
 export type AppServerMcpElicitationSchema = {
@@ -2284,6 +2695,8 @@ export type AppServerMcpElicitationResponse = {
 export type AppServerMcpElicitationRequestNotification = {
   method: "mcpServer/elicitation/request";
   params: AppServerPendingRequestNotification["params"] & {
+    /** Set only by the owner for a workflow gate independent of the provider turn. */
+    workflowApproval?: true;
     turnId: string | null;
     serverName: string;
     mode: "form" | "url";
@@ -2332,6 +2745,8 @@ export type AppServerPendingThreadStartReport = {
   start: AppServerPendingThreadStart;
   phase: AppServerPendingThreadStartPhase;
   createdThreadId?: string;
+  /** The steps begun so far, in order. */
+  stages?: import("./agent").ThreadStartupStage[];
   /** Latest setup state, with bounded cumulative output. */
   setupProgress?: import("./agent").CodexEnvironmentSetupProgressEvent;
   setupFailure?: import("./agent").CodexEnvironmentStartupFailure;
@@ -2363,7 +2778,13 @@ export type AppServerNotification =
        * re-list watches; the event carries no watch rows.
        */
       method: "thread/prWatches/updated";
-      params: { backend: AppServerBackendKind; threadId: string; prKey?: string };
+      params: {
+        backend: AppServerBackendKind;
+        threadId: string;
+        prKey?: string;
+        /** Auto-fix changed without a change to the row's CI watch marks. */
+        ciWatchMarksChanged?: false;
+      };
     }
   | NavigationDirectoryGitStatusUpdatedNotification
   | NavigationThreadGitWorkingStateUpdatedNotification
@@ -2402,6 +2823,12 @@ export type AppServerNotification =
         message: string;
         /** Keep routine notices in the transcript without a global toast. */
         presentation?: "activity-only";
+        /**
+         * The transcript row that records this warning, when the backend
+         * stores one. The live transcript shows this row under its own id, so
+         * a later read replaces it instead of showing the warning twice.
+         */
+        entry?: AppServerThreadActivityEntry;
       };
     }
   | {
@@ -2423,6 +2850,7 @@ export type AppServerNotification =
   | {
       method: "item/agentMessage/delta";
       params: {
+        startedAtMs?: number;
         threadId: string;
         turnId?: string;
         itemId: string;
@@ -2449,6 +2877,8 @@ export type AppServerNotification =
       params: {
         threadId: string;
         turnId: string;
+        /** An ACP compaction request finished. Ordinary fill must still verify shrink. */
+        completedAcpCompactionRequest?: true;
         turn: {
           id: string;
           /** Attribution only; never a permission or consent source. */
@@ -2535,6 +2965,16 @@ export type AppServerNotification =
           durationMs?: number | null;
           error: {
             message: string;
+            /** This refusal installed a timed account hold for queued work. */
+            quotaHeldUntil?: number;
+            /** Explicit rate-limit reset epoch ms reported by the provider protocol. */
+            rateLimitResetAt?: number;
+            /** Sanitized Codex protocol error info for structured failure classification. */
+            codexErrorInfo?: unknown;
+            /** Structured HTTP status code when surfaced by the backend protocol. */
+            httpStatusCode?: number;
+            /** Structured backend error code or result subtype (e.g. Claude subtype or JSON-RPC code). */
+            errorCode?: string | number;
             /**
              * A way forward the client can offer.
              * `claudeSessionGone` resumes the thread in a new session.
@@ -2594,6 +3034,8 @@ export type AppServerNotification =
       params: {
         threadId: string;
         turnId: string;
+        /** ACP accepted the stop, and its prompt result can still report usage. */
+        acpPromptSettling?: true;
         turn: {
           id: string;
           /** Attribution only; never a permission or consent source. */
@@ -2608,6 +3050,8 @@ export type AppServerNotification =
   | {
       method: "item/started" | "item/completed";
       params: {
+        startedAtMs?: number;
+        completedAtMs?: number;
         threadId: string;
         turnId?: string;
         /** Server- or owner-correlated root turn ID when this item runs inside a child turn (e.g. inline Codex review). */
@@ -2616,6 +3060,10 @@ export type AppServerNotification =
           id: string;
           type: string;
           text?: string;
+          startedAtMs?: number | null;
+          completedAtMs?: number | null;
+          memoryCitation?: AppServerMemoryCitation | null;
+          fragments?: Array<{ hookRunId: string; text: string }>;
           origin?: AppServerThreadMessageOrigin;
           /**
            * A `userMessage` the owner accepted into a turn that was already
@@ -2666,6 +3114,71 @@ export type AppServerNotification =
         threadId: string;
         turnId?: string;
         diff: string;
+      };
+    }
+  | {
+      method: "item/fileChange/patchUpdated";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        changes: Array<{
+          path: string;
+          kind: unknown;
+          diff: string;
+        }>;
+      };
+    }
+  | {
+      method: "item/reasoning/textDelta";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        delta: string;
+        contentIndex: number;
+      };
+    }
+  | {
+      method: "item/reasoning/summaryTextDelta";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        delta: string;
+        summaryIndex: number;
+      };
+    }
+  | {
+      method: "item/reasoning/summaryPartAdded";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        summaryIndex: number;
+      };
+    }
+  | {
+      method: "hook/started" | "hook/completed";
+      params: {
+        threadId: string;
+        turnId?: string | null;
+        run: {
+          id: string;
+          eventName: string;
+          handlerType?: string;
+          executionMode?: string;
+          scope?: string;
+          sourcePath?: string;
+          source?: string;
+          status: string;
+          statusMessage?: string | null;
+          durationMs?: number | bigint | null;
+          entries?: Array<{
+            kind: string;
+            text: string;
+          }>;
+        };
       };
     }
   | {
@@ -2727,6 +3240,15 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "mcpServer/elicitation/complete";
+      params: {
+        threadId: string;
+        serverName?: string;
+        elicitationId: string;
+        requestId?: string;
+      };
+    }
+  | {
       method: "thread/questionnaireActivity/updated";
       params: {
         threadId: string;
@@ -2762,6 +3284,10 @@ export type AppServerNotification =
         turnId?: string;
         usedTokens: number;
         modelContextWindow: number;
+        /** Optional provider-reported cumulative session cost (e.g. ACP `usage_update.cost`). */
+        cost?: { amount: number; currency: string };
+        /** Ordinary live model calls omit this. Session readings may be cached. */
+        source?: "compaction" | "session";
       };
     }
   | {
@@ -2770,8 +3296,18 @@ export type AppServerNotification =
       params: AppServerThreadAutoCompactionStatus;
     }
   | {
+      /** Sent when the owner's transient turn-recovery status changes. */
+      method: "thread/turnRecovery/updated";
+      params: AppServerThreadTurnRecoveryStatus;
+    }
+  | {
       method: "thread/pricing/updated";
       params: {
+        /** Owner listeners may receive changed turn lines. Viewers refetch their selected display. */
+        /** Transcript accounting turns to refresh. An absent list invalidates all loaded turns. */
+        changedTurnIds?: string[];
+        /** A change requires a full transcript accounting refresh, even when turn IDs are known. */
+        pricingHistoryRevision?: string;
         displayInvalidated?: true;
         threadId: string;
         pricing: {
@@ -2827,16 +3363,29 @@ export type AppServerNotification =
       method: "navigation/invalidated";
       params: {
         sourceMethod: string;
+        /** A PR watch notice that only changes Auto-fix detail. */
+        ciWatchMarksChanged?: false;
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
+        /** Complete Git-only delta of one provider's reconciled inventory. */
+        directoryGitBackend?: AppServerBackendScope;
+        directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
         threadId?: string;
+        threadIds?: string[];
+        settled?: boolean;
+        sidebarEnrichmentRows?: readonly NavigationIdentity[];
         automationId?: string;
         runId?: string;
       };
     }
   | {
+      method: "navigation/sidebarEnrichment/updated";
+      params: { sidebarEnrichmentRows?: readonly NavigationIdentity[] };
+    }
+  | {
       method: "navigation/providerThreads/refreshed";
       params: {
+        backend?: AppServerBackendKind;
         failedProviders: number;
       };
     }
@@ -2872,6 +3421,8 @@ export type AppServerNotification =
         turnId?: string;
         itemId: string;
         delta: string;
+        /** UTF-16 lengths of the original records in a batched delivery. */
+        deltaLengths?: number[];
       };
     }
   | {
@@ -2906,6 +3457,8 @@ export type AppServerNotification =
   | {
       method: "thread/started";
       params: {
+        /** The owner already has this Codex thread in its complete navigation inventory. */
+        navigationChanged?: false;
         threadId?: string;
         thread?: Record<string, unknown>;
       };
@@ -2927,6 +3480,7 @@ export type AppServerNotification =
         threadId?: string;
         message: string;
         presentation?: "activity-only";
+        entry?: AppServerThreadActivityEntry;
       };
     }
   | {
@@ -2971,6 +3525,10 @@ export type AppServerNotification =
         threadId: string;
         itemId?: string;
       };
+    }
+  | {
+      method: "thread/claudeSession/recovered";
+      params: { threadId: string };
     }
   | {
       method: "thread/rewound";
@@ -3041,6 +3599,8 @@ export type AppServerNotification =
         threadId: string;
         model?: string;
         fastMode?: boolean;
+        /** null explicitly removes the override across JSON transports. */
+        cyberAccessProgram?: CyberAccessProgram | null;
         reasoningEffort?: string;
         serviceTier?: string;
       };
@@ -3090,6 +3650,8 @@ export type AppServerNotification =
       params: {
         threadId: string;
         commands: AppServerAvailableCommandSummary[];
+        /** Full skill replacement when the provider identifies skills in the advertisement. */
+        skills?: AppServerSkillSummary[];
         /** Workspace where this command list was observed, when known. */
         cwd?: string;
       };
@@ -3141,6 +3703,20 @@ export type AppServerNotification =
         batchId: string;
         status: "running" | "success" | "failed" | "cancelled";
       };
+    }
+  | {
+      /**
+       * What the thread's running sub-agents are doing now, keyed by their
+       * Sub-agents card (`monitorId`): one line such as "Reading app.css".
+       * Carries only changes (`SubAgentActivityChanges`): lines that started
+       * or changed, and the cards whose line ended. A window that missed an
+       * event shows a line from the sub-agent's next tool call on, and shows
+       * none once its card stops running. Live only: never persisted, and it
+       * changes with every tool call a sub-agent makes, so it never
+       * invalidates navigation.
+       */
+      method: "thread/subAgentActivity/updated";
+      params: { threadId: string } & import("../sub-agent-activity-lines").SubAgentActivityChanges;
     }
   | {
       /**
@@ -3230,6 +3806,10 @@ export type AppServerNotification =
       params: {
         threadId: string;
         queueEntryId: string;
+        /** The queue withdrew an unsent wake for its owner to re-evaluate. */
+        recheck?: true;
+        /** More terminal receipts for this same delivery follow. */
+        moreMembers?: true;
         /** Owner-clock creation time for ordering against navigation snapshots. */
         queueEntryCreatedAt?: number;
         messageOrigin?: AppServerThreadMessageOrigin;
@@ -3249,6 +3829,8 @@ export type AppServerNotification =
          * waiting for the next navigation snapshot.
          */
         displayText?: string;
+        /** Explicit model override on the queued entry. */
+        model?: string;
         /** The owner replaced pending input, so existing previews must refresh. */
         inputUpdated?: boolean;
         /**
@@ -3288,6 +3870,14 @@ export type AppServerNotification =
       };
     }
   | {
+      /**
+       * The owner's agent notices changed: one was delivered, dismissed,
+       * scheduled or cancelled. Windows re-read the snapshot.
+       */
+      method: "agentNotifications/updated";
+      params: { threadId?: string };
+    }
+  | {
       method: "thread/reactions/updated";
       params: {
         threadId: string;
@@ -3314,6 +3904,32 @@ export type AppServerNotification =
       method: "thread/pin/removed";
       params: {
         threadId: string;
+      };
+    }
+  | {
+      /** Settle or Unsettle, including the unsettle any turn start makes. */
+      method: "thread/settled/updated";
+      params: {
+        threadId: string;
+        /** Absent once the thread is unsettled. */
+        settledAt?: number;
+        /**
+         * One commit that changed several threads the same way, such as
+         * Settle Unpinned… or a turn start un-settling a tray, is announced
+         * once: every changed thread, `threadId` first.
+         */
+        threadIds?: string[];
+      };
+    }
+  | {
+      /** Snooze or early Unsnooze (including operator reply unsnooze). */
+      method: "thread/snooze/updated";
+      params: {
+        threadId: string;
+        /** Absent once the thread is unsnoozed. */
+        snoozedUntil?: number;
+        snoozedAt?: number;
+        threadIds?: string[];
       };
     }
   | {
@@ -3447,6 +4063,20 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "directory/settledCollapsed/updated";
+      params: {
+        directoryKey: string;
+        collapsed: boolean;
+      };
+    }
+  | {
+      method: "directory/snoozedCollapsed/updated";
+      params: {
+        directoryKey: string;
+        collapsed: boolean;
+      };
+    }
+  | {
       method: "directory/forgeAutomation/updated";
       params: {
         directoryKey: string;
@@ -3462,4 +4092,5 @@ export type AppServerNotification =
   | FederationShortNamesChangedNotification
   | StarMapArrangementChangedNotification
   | StarMapIntakeStatusNotification
+  | FactoryReviewCoverageUpdatedNotification
   | AppServerPendingRequestNotification;

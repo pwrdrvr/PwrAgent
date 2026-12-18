@@ -3,7 +3,10 @@ import {
   threadExecutionModeExceeds,
   threadExecutionModeForRawPermissions,
 } from "@pwragent/shared/thread-execution-mode";
-import { type ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  type AppServerApprovalPolicy,
+  type ThreadExecutionMode,
+} from "@pwragent/shared/contracts/normalized-app-server";
 
 const EXECUTION_MODE_LABELS: Record<ThreadExecutionMode, string> = {
   default: "Default Access",
@@ -13,7 +16,7 @@ const EXECUTION_MODE_LABELS: Record<ThreadExecutionMode, string> = {
 
 export type AgentAccessRequest = {
   executionMode?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
 };
 
@@ -46,6 +49,7 @@ export function checkAgentAccessRequest(
   request: AgentAccessRequest,
   /** Whose mode is the ceiling. The calling thread unless named. */
   ceiling: AgentAccessCeiling = "caller",
+  advice?: string,
 ): AgentAccessRefusal | undefined {
   const { executionMode, approvalPolicy, sandbox } = request;
   if (executionMode !== undefined && !isThreadExecutionMode(executionMode)) {
@@ -58,7 +62,7 @@ export function checkAgentAccessRequest(
     executionMode !== undefined
     && threadExecutionModeExceeds(executionMode, callerMode)
   ) {
-    return escalationRefusal(`executionMode="${executionMode}"`, callerMode, ceiling);
+    return escalationRefusal(`executionMode="${executionMode}"`, callerMode, ceiling, advice);
   }
   if (
     (approvalPolicy !== undefined || sandbox !== undefined)
@@ -68,10 +72,12 @@ export function checkAgentAccessRequest(
     )
   ) {
     const requested = [
-      ...(approvalPolicy !== undefined ? [`approvalPolicy="${approvalPolicy}"`] : []),
+      ...(approvalPolicy !== undefined
+        ? [`approvalPolicy="${typeof approvalPolicy === "string" ? approvalPolicy : JSON.stringify(approvalPolicy)}"`]
+        : []),
       ...(sandbox !== undefined ? [`sandbox="${sandbox}"`] : []),
     ].join(" with ");
-    return escalationRefusal(requested, callerMode, ceiling);
+    return escalationRefusal(requested, callerMode, ceiling, advice);
   }
   return undefined;
 }
@@ -90,6 +96,7 @@ function escalationRefusal(
   requested: string,
   ceilingMode: ThreadExecutionMode,
   ceiling: AgentAccessCeiling,
+  advice?: string,
 ): AgentAccessRefusal {
   const subject = ceiling === "target" ? "the target thread" : "this thread";
   // A new thread at more access is still reachable: the operator starts a
@@ -98,11 +105,11 @@ function escalationRefusal(
     ? "To start a new thread at that access, propose it with add_todo as a "
       + "start_thread card at that executionMode for the operator to start. "
     : "";
+  const guidance = advice ?? `${propose}Ask the operator to raise it in PwrAgent, or retry with ${subject}'s access or less.`;
   return {
     code: "forbidden",
     message:
       `${requested} asks for more access than ${subject} has (${EXECUTION_MODE_LABELS[ceilingMode]}). `
-      + `${AGENT_ACCESS_REFUSAL_MARKER} ${propose}Ask the operator to raise it in PwrAgent, `
-      + `or retry with ${subject}'s access or less.`,
+      + `${AGENT_ACCESS_REFUSAL_MARKER} ${guidance}`,
   };
 }

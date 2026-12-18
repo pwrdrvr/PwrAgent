@@ -42,6 +42,7 @@ describe("rbac permission coverage", () => {
     // this test forces a permission mapping.
     const GATED_STATUS_ACTIONS = [
       "status:refresh",
+      "status:todos",
       "status:detach",
       "status:model",
       "status:set-model",

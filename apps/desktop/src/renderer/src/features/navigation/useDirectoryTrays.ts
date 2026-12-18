@@ -87,11 +87,17 @@ const NO_KEYS: string[] = [];
 export function readDirectoryTrays(
   plan: DirectoryTrayProjection,
   rows: ReadonlyMap<string, NavigationThreadSummary>,
-): SubthreadTrays & { hasInSubtree: (trayKey: string, threadKey: string) => boolean } {
+): SubthreadTrays & {
+  hasInSubtree: (trayKey: string, threadKey: string) => boolean;
+  subtreeKeys: (trayKey: string) => readonly string[];
+  foldedKeys: ReadonlySet<string>;
+} {
   const current = (keys: readonly string[]): NavigationThreadSummary[] => keys
     .map((key) => rows.get(key)).filter((row): row is NavigationThreadSummary => Boolean(row));
   return {
     subtree: (key) => current(plan.subtrees.get(key) ?? NO_KEYS),
+    subtreeKeys: (key) => plan.subtrees.get(key) ?? NO_KEYS,
+    foldedKeys: plan.folded,
     directChildKeys: (key) => plan.directChildren.get(key) ?? NO_KEYS,
     depth: (key) => plan.depths.get(key) ?? 1,
     pagesAfter: (key) => current(plan.closingParents.get(key) ?? NO_KEYS),

@@ -1,6 +1,5 @@
 import type { OwnerRuntimePolicy } from "./owner-runtime-policy";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
-import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { StorageMaintenanceHost } from "./storage-maintenance-host";
 import type { BootstrapAppearance } from "./settings/appearance-bootstrap";
 import type { SettingsSecretEncryption } from "@pwragent/owner-core/settings-secret-storage";
@@ -15,9 +14,15 @@ import type {
   StarMapCommandResponse,
   StarMapViewSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
+import type {
+  FactoryUiCommandInput,
+  FocusFactoryItemToolData,
+  PwrAgentFactoryResponse,
+} from "@pwragent/shared/contracts/factory-tools";
 import type { WindowShowThreadRequest } from "../shared/window-show-thread";
 import type { AppUpdateCancelResult, AppUpdateCheckResult, AppUpdateInstallResult, AppUpdateNotice, AppUpdateStatus } from "../shared/app-metadata";
 import type { ClaudeSessionReaderChild } from "./claude/claude-session-reader-contracts";
+import type { TerminalOutputSource } from "./terminal/terminal-output-reader";
 import type { OwnerReplayClients } from "./testing/replay-clients";
 import type { CodexClientHost } from "@pwragent/owner-core/codex-app-server/host";
 
@@ -30,11 +35,10 @@ export interface RendererEventTarget {
 export interface RendererEventSink {
   /** Preserve subscriber order and synchronous delivery, including thrown errors. */
   subscribers(channel: string): RendererEventTarget[];
-  agentEvent(event: AgentEvent): void;
+  agentEvent(event: AgentEvent, ownerFlushed?: boolean): void;
   environmentSetupProgress(event: CodexEnvironmentSetupProgressEvent): void;
   inboundPreview(message: InboundPreviewMessage): void;
   managedRuntimeProgress(event: ManagedRuntimeProgress): void;
-  managedGrokSignatureRejected(event: ManagedGrokSignatureRejectedEvent): void;
 }
 
 export interface HostImage {
@@ -74,15 +78,24 @@ export interface FilePickerOptions {
 }
 
 export interface OwnerHostServices {
+  confirmFederationPairing?(code: string, words: string[]): Promise<boolean>;
   runtimePolicy?: OwnerRuntimePolicy;
+  /** Development desktop hosts can share an operator's provider inventory. */
+  disableAutomaticCheckoutHibernation?: boolean;
   /** Native desktop integration; headless and replay hosts omit this service. */
   createComputerUseRuntime?: (env: () => NodeJS.ProcessEnv) => {
     prepare: NonNullable<CodexClientHost["prepareThreadRequest"]>;
   };
+  /** Read-only adapter for local desktop integrated terminals; headless hosts omit it. */
+  localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource | undefined;
   application: { getVersion(): string; isPackaged: boolean; getPath(name: "downloads"): string; relaunch(): void; quit(): void };
   secrets: SettingsSecretEncryption<Buffer>;
   links: { openExternal(url: string): Promise<void>; openPath(path: string): Promise<string>; showItemInFolder(path: string): void; trashItem(path: string): Promise<void> };
-  images: { createFromBuffer(buffer: Buffer): Promise<HostImage> };
+  images: {
+    createFromBuffer(buffer: Buffer): Promise<HostImage>;
+    /** Windows-only Shell icon lookup (e.g. MSIX App Execution Aliases); never implemented on macOS. */
+    readWindowsFileIcon?(filePath: string): Promise<HostImage | undefined>;
+  };
   renderer: RendererEventSink;
   appearance: { broadcast(value: BootstrapAppearance): void; syncDock(value: Pick<BootstrapAppearance, "theme" | "darkTheme" | "lightTheme"> & { themedDockIcon: boolean }): void };
   threads: ThreadPresenter;
@@ -97,6 +110,10 @@ export interface OwnerHostServices {
     readView(): StarMapViewSnapshot | undefined;
     readFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
   };
+  factory?: {
+    sendCommand(command: FactoryUiCommandInput): Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
+    readFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
+  };
   updates: {
     check(source: "manual"): Promise<AppUpdateCheckResult>;
     download?(options: { expectedVersion: string }): Promise<AppUpdateStatus>;
@@ -107,8 +124,8 @@ export interface OwnerHostServices {
     subscribeToNotices?: (listener: (notice: AppUpdateNotice) => void) => () => void;
     stateToken?(): string;
     reserveQuit?(): () => void;
-    install(options: { expectedVersion?: string; requestQuit: (performQuit: () => void, beforeQuit?: () => boolean) => Promise<boolean> }): Promise<AppUpdateInstallResult>;
-    requestQuit(options: { performQuit: () => void; source: "agent-tool" | "update-install"; quietRestart?: boolean; beforeQuit?: () => boolean; authorizeAgent?: () => Promise<boolean>; holdIdleUpdateAdmission?: () => (() => void) | undefined }): Promise<boolean>;
+    install(options: { expectedVersion?: string; requestQuit: (performQuit: () => void, beforeQuit?: () => boolean | Promise<boolean>) => Promise<boolean> }): Promise<AppUpdateInstallResult>;
+    requestQuit(options: { performQuit: () => void; source: "agent-tool" | "update-install"; quietRestart?: boolean; beforeQuit?: () => boolean | Promise<boolean>; authorizeAgent?: () => Promise<boolean>; holdIdleUpdateAdmission?: () => (() => void) | undefined }): Promise<boolean>;
   };
   workers: { forkClaudeSessionReader(path: string, env: NodeJS.ProcessEnv): Promise<ClaudeSessionReaderChild> };
   storageMaintenance: StorageMaintenanceHost;
@@ -124,6 +141,15 @@ export function installOwnerHostServices(services: OwnerHostServices): void {
 export function getOwnerHostServices(): OwnerHostServices {
   if (!host) throw new Error("Owner host services are unavailable before startOwnerServices().");
   return host;
+}
+
+export function getOptionalOwnerHostServices(): OwnerHostServices | undefined {
+  return host;
+}
+
+/** Standalone protocol tools can run before an owner supplies application metadata. */
+export function getOwnerApplication(): OwnerHostServices["application"] | undefined {
+  return host?.application;
 }
 
 export const applicationHost: OwnerHostServices["application"] = {
@@ -151,6 +177,8 @@ export const externalLinks: OwnerHostServices["links"] = {
 
 export const imageCodec: OwnerHostServices["images"] = {
   createFromBuffer: (buffer) => getOwnerHostServices().images.createFromBuffer(buffer),
+  readWindowsFileIcon: async (filePath) =>
+    await getOwnerHostServices().images.readWindowsFileIcon?.(filePath),
 };
 
 export const rendererSubscribers = (channel: string): RendererEventTarget[] => getOwnerHostServices().renderer.subscribers(channel);

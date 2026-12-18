@@ -15,8 +15,12 @@ export class NavigationQueryStore extends OwnerNavigationQueryStore {
   }
 }
 
-const desktopNavigationQueryStore = new NavigationQueryStore();
+let desktopNavigationQueryStore = new NavigationQueryStore();
 
 export function getDesktopNavigationQueryStore(): NavigationQueryStore {
   return desktopNavigationQueryStore;
+}
+
+export function resetDesktopNavigationQueryStore(): void {
+  desktopNavigationQueryStore = new NavigationQueryStore();
 }

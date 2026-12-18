@@ -21,10 +21,10 @@ import type {
   ListComposerDraftRecoveryCandidatesRequest,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type { DesktopApi } from "../../lib/desktop-api";
-import type {
-  ComposerDraftSnapshot,
-  ComposerDraftHydrationStatus,
-  ComposerDraftStore,
+import {
+  type ComposerDraftSnapshot,
+  type ComposerDraftHydrationStatus,
+  type ComposerDraftStore,
 } from "./useComposerDraftStore";
 
 /**
@@ -43,18 +43,13 @@ import type {
  * crash is not what this exists to prevent.
  */
 const DURABLE_SAVE_INTERVAL_MS = 5_000;
-const HISTORY_TEXT_THRESHOLD = 120;
 
 type SaveComposerDraft = NonNullable<DesktopApi["saveComposerDraft"]>;
 
 type PendingDraftSave = {
   saveComposerDraft: SaveComposerDraft;
   snapshot: ComposerDraftSnapshot;
-  timer: number;
-};
-
-type LocalRecoveryCandidate = ComposerDraftRecoveryCandidate & {
-  localSequence: number;
+  timer?: number;
 };
 
 export function useDurableComposerDraftStore(
@@ -67,8 +62,7 @@ export function useDurableComposerDraftStore(
   // "edited" half of the rule: opening a thread and leaving, or any other
   // re-save of identical content, must not cost a write.
   const persistedHashRef = useRef(new Map<string, string>());
-  const localRecoveryCandidatesRef = useRef<LocalRecoveryCandidate[]>([]);
-  const localRecoverySequenceRef = useRef(0);
+  const localRecoveryCandidatesRef = useRef<ComposerDraftRecoveryCandidate[]>([]);
   const [hydrationVersion, setHydrationVersion] = useState(0);
   const [hydration, setHydration] = useState<{
     baseStore: ComposerDraftStore;
@@ -84,22 +78,9 @@ export function useDurableComposerDraftStore(
 
   const rememberLocalRecoveryCandidate = useCallback(
     (record: ComposerDraftSnapshotRecord): void => {
-      const nextCandidate = {
-        ...record,
-        localSequence: localRecoverySequenceRef.current,
-      };
-      localRecoverySequenceRef.current += 1;
-      const [previousCandidate] = localRecoveryCandidatesRef.current;
-      if (shouldReplacePreviousUnsentCandidate(previousCandidate, nextCandidate)) {
-        localRecoveryCandidatesRef.current = [
-          nextCandidate,
-          ...localRecoveryCandidatesRef.current.slice(1),
-        ].slice(0, 80);
-        return;
-      }
-      const dedupeKey = getRecoveryCandidateKey(nextCandidate);
+      const dedupeKey = getRecoveryCandidateKey(record);
       localRecoveryCandidatesRef.current = [
-        nextCandidate,
+        record,
         ...localRecoveryCandidatesRef.current.filter(
           (candidate) => getRecoveryCandidateKey(candidate) !== dedupeKey,
         ),
@@ -119,19 +100,13 @@ export function useDurableComposerDraftStore(
         createdAtRef,
       );
       persistedHashRef.current.set(scopeKey, record.contentHash);
-      if (shouldRecordHistory(pending.snapshot, "unsent")) {
-        rememberLocalRecoveryCandidate(record);
-      }
       void pending
-        .saveComposerDraft({
-          draft: record,
-          recordHistory: shouldRecordHistory(pending.snapshot, "unsent"),
-        })
+        .saveComposerDraft({ draft: record })
         .catch((error) => {
           console.warn("Failed to save composer draft", error);
         });
     },
-    [rememberLocalRecoveryCandidate],
+    [],
   );
 
   const persistDraftHistory = useCallback(
@@ -139,15 +114,16 @@ export function useDurableComposerDraftStore(
       scopeKey: string,
       snapshot: ComposerDraftSnapshot,
       status: ComposerDraftLifecycle,
-      force = false,
+      sentText?: string,
     ): void => {
       if (!desktopApi?.recordComposerDraftHistory) {
         return;
       }
-      if (!force && !shouldRecordHistory(snapshot, status)) {
+      if (!shouldRecordHistory(snapshot, status)) {
         return;
       }
       const record = buildDraftRecord(scopeKey, snapshot, status, createdAtRef);
+      if (status === "sent" && sentText !== undefined && sentText !== record.text) record.sentText = sentText;
       rememberLocalRecoveryCandidate(record);
       void desktopApi.recordComposerDraftHistory({ draft: record }).catch((error) => {
         console.warn("Failed to record composer draft history", error);
@@ -171,7 +147,7 @@ export function useDurableComposerDraftStore(
         let hydratedAny = false;
         for (const draft of response.drafts) {
           if (!baseStore.get(draft.scopeKey)) {
-            baseStore.set(draft.scopeKey, snapshotFromDraftRecord(draft));
+            baseStore.set(draft.scopeKey, snapshotFromDraftRecord(draft, true));
             createdAtRef.current.set(draft.scopeKey, draft.createdAt);
             persistedHashRef.current.set(draft.scopeKey, draft.contentHash);
             hydratedAny = true;
@@ -269,8 +245,7 @@ export function useDurableComposerDraftStore(
           request,
         );
         const localCandidates = localRecoveryCandidatesRef.current
-          .filter((candidate) => matchesLocalRecoveryRequest(candidate, request))
-          .map(({ localSequence: _localSequence, ...candidate }) => candidate);
+          .filter((candidate) => matchesLocalRecoveryRequest(candidate, request));
         return mergeRecoveryCandidates(
           localCandidates,
           response?.candidates ?? [],
@@ -281,26 +256,37 @@ export function useDurableComposerDraftStore(
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
         if (threadOwner) snapshot = { ...snapshot, threadOwner };
         baseStore.pushDraft(scopeKey, snapshot);
-        persistDraftHistory(scopeKey, snapshot, "abandoned", true);
+        persistDraftHistory(scopeKey, snapshot, "abandoned");
       },
       recordHistory: (
         scopeKey: string,
         snapshot: ComposerDraftSnapshot,
         status: ComposerDraftLifecycle,
+        sentText?: string,
       ): void => {
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
         if (threadOwner) snapshot = { ...snapshot, threadOwner };
-        persistDraftHistory(scopeKey, snapshot, status);
+        persistDraftHistory(scopeKey, snapshot, status, sentText);
       },
       set: (scopeKey, snapshot) => {
         const threadOwner = snapshot.threadOwner ?? baseStore.getScopeOwner?.(scopeKey);
         if (threadOwner) snapshot = { ...snapshot, threadOwner };
+        const previous = baseStore.get(scopeKey);
         baseStore.set(scopeKey, snapshot);
+        snapshot = baseStore.get(scopeKey) ?? snapshot;
         if (!desktopApi?.saveComposerDraft) {
           return;
         }
 
         const existingPending = pendingSavesRef.current.get(scopeKey);
+        if (previous?.tokenMiserSend !== snapshot.tokenMiserSend) {
+          flushPendingSave(scopeKey, {
+            saveComposerDraft: desktopApi.saveComposerDraft,
+            snapshot,
+            timer: existingPending?.timer,
+          });
+          return;
+        }
         if (existingPending) {
           // A write is already scheduled. Take the newer snapshot but LEAVE
           // the timer alone — resetting it here is what would turn this back
@@ -350,12 +336,14 @@ export function useDurableComposerDraftStore(
 
 export function snapshotFromDraftRecord(
   record: ComposerDraftSnapshotRecord,
+  restoreHeldSend = false,
 ): ComposerDraftSnapshot {
   const legacy = record.textFormat === "canonical-markdown"
     ? hydrateComposerDraft(record.text, [], undefined, undefined) : undefined;
   return {
     ...(record.threadOwner ? { threadOwner: record.threadOwner } : {}),
     draft: legacy?.draft ?? record.text,
+    ...(restoreHeldSend && record.tokenMiserSend ? { tokenMiserSend: record.tokenMiserSend } : {}),
     editorDocument: record.editorDocument as JSONContent | undefined,
     imageAttachments: record.imageAttachments,
     fileAttachments: record.fileAttachments,
@@ -383,6 +371,7 @@ function buildDraftRecord(
     threadId: scope.threadId,
     directoryKey: scope.directoryKey,
     text: snapshot.draft,
+    ...(status === "unsent" && snapshot.tokenMiserSend ? { tokenMiserSend: snapshot.tokenMiserSend } : {}),
     editorDocument: snapshot.editorDocument as ComposerDraftJsonValue | undefined,
     skillTokens: snapshot.skillTokens,
     imageAttachments: snapshot.imageAttachments,
@@ -426,25 +415,15 @@ function shouldRecordHistory(
   snapshot: ComposerDraftSnapshot,
   status: ComposerDraftLifecycle,
 ): boolean {
-  if (status === "cleared") {
+  if (status !== "sent" && status !== "abandoned") {
     return false;
   }
-  const hasRecoverableContent =
+  return (
     snapshot.draft.trim().length > 0 ||
     snapshot.imageAttachments.length > 0 ||
     (snapshot.fileAttachments?.length ?? 0) > 0 ||
-    snapshot.skillTokens.length > 0;
-  if (status === "sent") {
-    return hasRecoverableContent;
-  }
-  if (
-    snapshot.imageAttachments.length > 0 ||
-    (snapshot.fileAttachments?.length ?? 0) > 0 ||
     snapshot.skillTokens.length > 0
-  ) {
-    return true;
-  }
-  return snapshot.draft.trim().length >= HISTORY_TEXT_THRESHOLD;
+  );
 }
 
 function mergeRecoveryCandidates(
@@ -497,6 +476,9 @@ function matchesLocalRecoveryRequest(
   if (candidate.status === "sent" && !request.includeSent) {
     return false;
   }
+  if (candidate.status === "unsent" && request.includeUnsent === false) {
+    return false;
+  }
   if (request.backend && candidate.backend !== request.backend) {
     return false;
   }
@@ -516,6 +498,9 @@ function scoreRecoveryCandidate(
   candidate: ComposerDraftRecoveryCandidate,
   request: ListComposerDraftRecoveryCandidatesRequest,
 ): number {
+  if (request.includeLiveDraftAliases && candidate.status === "unsent" && candidate.journalId === undefined) {
+    return 1_000;
+  }
   let score = 0;
   if (request.scopeKey && candidate.scopeKey === request.scopeKey) {
     score += 100;
@@ -533,26 +518,6 @@ function scoreRecoveryCandidate(
     score -= 10;
   }
   return score;
-}
-
-function shouldReplacePreviousUnsentCandidate(
-  previous: ComposerDraftRecoveryCandidate | undefined,
-  next: ComposerDraftRecoveryCandidate,
-): boolean {
-  if (!previous || previous.status === "sent" || next.status === "sent") {
-    return false;
-  }
-  if (previous.scopeKey !== next.scopeKey) {
-    return false;
-  }
-  const previousText = previous.text.trimEnd();
-  const nextText = next.text.trimEnd();
-  // Must stay in step with `shouldReplacePreviousUnsentDraft` in
-  // composer-draft-recovery-store.ts — this is the in-memory half of the same
-  // rule, and it carried the same bug: both sides are `trimEnd`ed, so a
-  // strict length comparison failed on every typed space and left one
-  // candidate per word instead of one per edit.
-  return previousText.length > 0 && nextText.startsWith(previousText);
 }
 
 /**

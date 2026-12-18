@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 import type { DesktopAppearanceDensity } from "@pwragent/shared/contracts/settings";
 import { CheckIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import { placeAnchoredMenu } from "../chrome/anchored-menu-placement";
 import { DENSITY_CHOICES } from "../settings/DensityPicker";
 
 /** What each row style keeps, short enough for a menu line. */
@@ -40,18 +42,61 @@ export function SidebarViewMenu(props: {
 }): ReactElement {
   const [open, setOpen] = useState(false);
   const [indexReason, setIndexReason] = useState<string>();
+  const [position, setPosition] = useState<{ x: number; y: number }>();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
-  const close = useCallback(() => setOpen(false), []);
-  useMenuNavigation({ open, menuRef, triggerRef, onClose: close });
+  const close = useCallback(() => {
+    setOpen(false);
+    setPosition(undefined);
+  }, []);
+  useMenuNavigation({ open: open && position !== undefined, menuRef, triggerRef, onClose: close });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      return;
+    }
+    const place = (): void => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const menuWidth = menu.offsetWidth || 248;
+      const placed = placeAnchoredMenu(
+        {
+          x: triggerRect.right - menuWidth,
+          y: triggerRect.bottom + 6,
+          anchorTop: triggerRect.top,
+          anchorLeft: triggerRect.left,
+          anchorRight: triggerRect.right,
+        },
+        { width: menu.offsetWidth, height: menu.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        248,
+      );
+      setPosition((current) =>
+        current && current.x === placed.x && current.y === placed.y ? current : placed,
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, indexReason]);
 
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent): void => {
-      if (!wrapperRef.current?.contains(event.target as Node)) close();
+      const target = event.target as Node | null;
+      if (wrapperRef.current?.contains(target) || menuRef.current?.contains(target)) {
+        return;
+      }
+      close();
     };
     document.addEventListener("pointerdown", outside, true);
     return () => document.removeEventListener("pointerdown", outside, true);
@@ -75,8 +120,13 @@ export function SidebarViewMenu(props: {
         aria-controls={open ? menuId : undefined}
         onClick={() => {
           tooltip.hide();
-          if (!open) setIndexReason(projectIndex?.unavailableReason?.());
-          setOpen(!open);
+          if (open) {
+            close();
+            return;
+          }
+          setIndexReason(projectIndex?.unavailableReason?.());
+          setPosition(undefined);
+          setOpen(true);
         }}
         onMouseEnter={(event) => showTooltip(event.currentTarget)}
         onMouseLeave={tooltip.hide}
@@ -86,7 +136,7 @@ export function SidebarViewMenu(props: {
         <SidebarViewGlyph />
       </button>
       {tooltip.tooltipNode}
-      {open ? (
+      {open ? createPortal(
         <div
           ref={menuRef}
           id={menuId}
@@ -94,6 +144,9 @@ export function SidebarViewMenu(props: {
           role="menu"
           aria-label="Sidebar view"
           tabIndex={-1}
+          style={position
+            ? { left: position.x, top: position.y }
+            : { left: 0, top: 0, visibility: "hidden" }}
         >
           {props.onDensityChange ? (
             <div role="group" aria-label="Thread rows" className="sidebar-view-menu__group">
@@ -176,7 +229,8 @@ export function SidebarViewMenu(props: {
               </button>
             </>
           ) : null}
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </div>
   );

@@ -10,6 +10,7 @@ import {
   operatorSystemConfig,
   validateBundledGit,
 } from "./bundled-git";
+import { buildPwrAgentChildProcessEnv } from "./child-process-env";
 import { getConfiguredGitCommand, getSelectedManagedGit } from "./git-command";
 import { managedGitRoot } from "./managed-git-paths";
 import { resolveManagedGitRuntime } from "./managed-git-runtime";
@@ -84,16 +85,22 @@ export function customGitEnvironment(source: NodeJS.ProcessEnv, command: string)
   return env;
 }
 
+type GitRuntimeOptions = { worktreeAdd?: boolean };
+
 /**
  * Explicit commands win (PWRAGENT_GIT_PATH, then a manual path), then the
  * downloaded PwrDrvr release chosen with Use, then the bundle. A downloaded
- * release runs exactly as the bundle does: its own helpers, templates, Git
- * LFS, system config and, on Linux, CA bundle.
+ * release uses its own helpers, templates, Git LFS, system config and, on
+ * Linux, CA bundle.
  */
-export function gitRuntimeEnvironment(source: NodeJS.ProcessEnv, preference = gitCommandPreference(source)): NodeJS.ProcessEnv {
+export function gitRuntimeEnvironment(
+  source: NodeJS.ProcessEnv,
+  preference = gitCommandPreference(source),
+  options?: GitRuntimeOptions,
+): NodeJS.ProcessEnv {
   if (preference) return customGitEnvironment(source, preference);
   const managed = getSelectedManagedGit();
-  if (!managed) return bundledGitEnvironment(source);
+  if (!managed) return bundledGitEnvironment(source, options);
   try {
     return bundledGitEnvironment(source, { root: resolveManagedGitRuntime(managed).root });
   } catch {
@@ -102,6 +109,18 @@ export function gitRuntimeEnvironment(source: NodeJS.ProcessEnv, preference = gi
     // rather than the rejected one.
     return customGitEnvironment(source, "git");
   }
+}
+
+export function gitCommandEnvironment(
+  source: NodeJS.ProcessEnv,
+  preference?: string,
+  options?: GitRuntimeOptions,
+): NodeJS.ProcessEnv {
+  return {
+    ...gitRuntimeEnvironment(buildPwrAgentChildProcessEnv(source), preference, options),
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "Never",
+  };
 }
 
 export async function resolveRuntimeGitExecutable(source: NodeJS.ProcessEnv): Promise<string> {

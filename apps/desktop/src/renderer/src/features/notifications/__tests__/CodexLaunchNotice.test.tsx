@@ -55,7 +55,7 @@ describe("Codex launch recovery notice", () => {
     render(<NoticeHarness discovery={broken} onOpenCodexSettings={onOpenCodexSettings} />);
 
     expect(screen.getByRole("status")).toHaveTextContent("Codex installation failed to start");
-    expect(screen.getByRole("status")).toHaveTextContent("Refresh Codex");
+    expect(screen.getByRole("status")).toHaveTextContent("Check again under Setup");
     expect(screen.getByRole("definition")).toHaveTextContent(command);
     const guide = screen.getByRole("link", { name: "Codex CLI installation guide" });
     expect(guide).toHaveAttribute("href", CODEX_CLI_INSTALL_URL);
@@ -246,6 +246,19 @@ describe("Codex launch recovery notice", () => {
         INITIAL_APP_NOTICE_STATE,
       );
       expect(state.durable).toEqual([specific]);
+    }
+  });
+
+  it("stays silent in a federation viewer window", () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
+    try {
+      render(<NoticeHarness discovery={broken} />);
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    } finally {
+      delete win.__pwragentFederationTarget;
     }
   });
 });

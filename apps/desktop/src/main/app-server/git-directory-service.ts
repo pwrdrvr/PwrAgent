@@ -26,6 +26,10 @@ import { DESKTOP_WORKTREE_STORAGE_DEFAULT } from "@pwragent/shared/contracts/set
 import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { readStatusWithoutNestedWorktrees } from "@pwragent/shared/nested-worktree-pathspec";
 import { WORKTREE_FOLDER_CODEX_SUBFOLDER } from "@pwragent/shared/worktree-paths";
+import { bundledGitExecutable, isPackagedBundledGit } from "../bundled-git";
+import { getSelectedManagedGit } from "../git-command";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
+import { gitCommandPreference } from "../git-runtime";
 import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { checkWorktreeFolder, markWorktreeFolder } from "../settings/worktree-folder-check";
 import { addManagedWorktree, lockExternallyAddedWorktree, removeManagedWorktree } from "./managed-worktree";
@@ -126,6 +130,64 @@ async function defaultRunGit(
   env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return (await runGitCommand(cwd, args, { env, purpose: "directory-status" })).stdout.trim();
+}
+
+function emptyUnlessGitCircuitOpen(error: unknown): string {
+  if (isGitLaunchCircuitOpenError(error)) throw error;
+  return "";
+}
+
+const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
+
+export class MissingProjectDirectoryError extends Error {
+  readonly code = "ENOENT";
+
+  constructor(cwd: string) {
+    super(`Folder not found on disk: ${cwd}`);
+    this.name = "MissingProjectDirectoryError";
+  }
+}
+
+async function assertDirectoryExistsBeforeGitSpawn(cwd: string): Promise<void> {
+  if (await statIfPresent(cwd)) return;
+  throw new MissingProjectDirectoryError(cwd);
+}
+
+async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, metadataRead: { signal: AbortSignal; selected: () => boolean }) {
+  const preference = gitCommandPreference(env);
+  if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
+  const bundled = bundledGitExecutable();
+  try {
+    const { stdout, stderr } = await runGitCommand(cwd, [
+      "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--is-inside-work-tree",
+      "--abbrev-ref", "--revs-only", "HEAD",
+    ], {
+      env,
+      purpose: "directory-status",
+      metadataRead,
+      async beforeSpawn(executable) {
+        if (executable !== bundled) throw DIRECTORY_GIT_EXECUTABLE_CHANGED;
+        await assertDirectoryExistsBeforeGitSpawn(cwd);
+      },
+    });
+    const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
+    const hasWorktreeFlag = insideWorktree === "true" || insideWorktree === "false";
+    // A newline in a path can shift the flag into the missing unborn branch.
+    const branchCouldBeWorktreeFlag = branch === "true" || branch === "false";
+    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir)
+      && hasWorktreeFlag && !branchCouldBeWorktreeFlag && rest.length === 0) {
+      // A redirected root may be a different checkout when Git runs there.
+      // Unborn HEAD has no revision output and still needs workspace inspection.
+      const head = branch && insideWorktree === "true" && path.normalize(repoRoot) === cwd
+        ? { commonGitDir: path.normalize(commonGitDir), branch } : undefined;
+      return { repoRoot, head };
+    }
+  } catch (error) {
+    if (error === DIRECTORY_GIT_EXECUTABLE_CHANGED) return undefined;
+    if (isNotGitRepositoryError(error)) return null;
+    throw error;
+  }
+  return undefined;
 }
 
 function errorText(error: unknown): string {
@@ -992,6 +1054,7 @@ type GitDirectoryServiceOptions = {
 
 export class GitDirectoryService {
   private readonly statusCache: GitReadCache<NavigationDirectoryGitStatus | undefined>;
+  private readonly directoryStatusLifetime = new AbortController();
   private readonly branchInventoryCache = new Map<string, CachedBranchInventory>();
   private readonly commonGitDirByCwd = new Map<string, string>();
   // Git worktree commands update the shared common Git directory. Git for
@@ -1072,6 +1135,7 @@ export class GitDirectoryService {
     directory: Pick<NavigationDirectorySummary, "path">,
     request: GitReadRequest = {},
   ): Promise<NavigationDirectoryGitStatus | undefined> {
+    this.directoryStatusLifetime.signal.throwIfAborted();
     const cwd = directory.path?.trim() ? path.resolve(directory.path.trim()) : undefined;
     if (!cwd) {
       return undefined;
@@ -1079,14 +1143,38 @@ export class GitDirectoryService {
 
     return this.statusCache.read(cwd, async ({ userRefresh }) => {
       try {
-        return await this.loadDirectoryStatus(cwd, userRefresh);
+        const status = await this.loadDirectoryStatus(cwd, userRefresh, request.selected === true);
+        this.directoryStatusLifetime.signal.throwIfAborted();
+        return status;
       } catch (error) {
+        this.directoryStatusLifetime.signal.throwIfAborted();
+        const message = error instanceof Error ? error.message : String(error);
+        const missing = isMissingDirectoryGitError(error, message);
         return {
           syncState: "status-unavailable",
-          statusUnavailableReason: error instanceof Error ? error.message : String(error),
+          ...(missing ? { directoryMissing: true } : {}),
+          statusUnavailableReason: missing
+            ? `Folder not found on disk: ${cwd}`
+            : message,
         };
       }
     }, request);
+  }
+
+  closeStatusReads(): void {
+    this.directoryStatusLifetime.abort();
+  }
+
+  private statusGitRunner(selected: boolean): GitCommandRunner {
+    if (this.runGitCommand !== defaultRunGit) return this.runGitCommand;
+    const metadataRead = { signal: this.directoryStatusLifetime.signal, selected: () => selected };
+    return async (cwd, args, env) =>
+      (await runGitCommand(cwd, args, {
+        env,
+        purpose: "directory-status",
+        metadataRead,
+        beforeSpawn: () => assertDirectoryExistsBeforeGitSpawn(cwd),
+      })).stdout.trim();
   }
 
   invalidateDirectoryStatus(directoryPath?: string): void {
@@ -1107,15 +1195,21 @@ export class GitDirectoryService {
   private async loadDirectoryStatus(
     cwd: string,
     userRefresh: boolean,
+    selected: boolean,
   ): Promise<NavigationDirectoryGitStatus | undefined> {
-    const runGit = this.runGitCommand;
+    const runGit = this.statusGitRunner(selected);
     const gitEnv = this.gitEnv;
-    const repoRoot = await readGitRoot(cwd, runGit, gitEnv);
+    const observation = this.runGitCommand === defaultRunGit
+      ? await readBundledDirectoryHead(cwd, gitEnv ?? process.env,
+        { signal: this.directoryStatusLifetime.signal, selected: () => selected }) : undefined;
+    if (observation === null) return undefined;
+    const repoRoot = observation?.repoRoot ?? await readGitRoot(cwd, runGit, gitEnv);
     if (!repoRoot) {
       return undefined;
     }
 
-    const commonGitDir = await readGitCommonDir({
+    const head = observation?.head;
+    const commonGitDir = head?.commonGitDir ?? await readGitCommonDir({
       repoRoot,
       runGit,
       env: gitEnv,
@@ -1131,10 +1225,8 @@ export class GitDirectoryService {
       workspaceInspection,
       rawRemoteUrls,
     ] = await Promise.all([
-      runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], gitEnv).catch(
-        () => "",
-      ),
-      this.readBranchInventory({ commonGitDir, repoRoot, userRefresh }),
+      head?.branch ?? runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], gitEnv).catch(emptyUnlessGitCircuitOpen),
+      this.readBranchInventory({ commonGitDir, repoRoot, userRefresh, runGit }),
       runGit(
         repoRoot,
         [
@@ -1143,13 +1235,11 @@ export class GitDirectoryService {
           "--format=%H%x1f%h%x1f%ct%x1f%s",
         ],
         gitEnv,
-      ).catch(() => ""),
-      inspectGitWorkspace(cwd, { env: gitEnv, runGit }),
+      ).catch(emptyUnlessGitCircuitOpen),
+      head ? undefined : inspectGitWorkspace(cwd, { env: gitEnv, runGit }),
       // One local config read, no network. Fetch URLs also link a fork to
       // its upstream; push URLs do not establish project identity.
-      runGit(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.url$"], gitEnv).catch(
-        () => "",
-      ),
+      runGit(repoRoot, ["config", "--get-regexp", "^remote\\..*\\.url$"], gitEnv).catch(emptyUnlessGitCircuitOpen),
     ]);
     const currentBranch =
       rawCurrentBranch.trim() === "HEAD" ? "" : rawCurrentBranch.trim();
@@ -1177,16 +1267,6 @@ export class GitDirectoryService {
       ...(originRepository ? { originRepository } : {}),
       ...(remoteRepositories.length ? { remoteRepositories } : {}),
     };
-    const upstreamBranch = await runGit(
-      repoRoot,
-      [
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{upstream}",
-      ],
-      gitEnv,
-    ).catch(() => "");
     const parsedBranchDetailsAll = parseGitBranchDetails(
       branchInventory.branchesOutput,
     );
@@ -1213,12 +1293,16 @@ export class GitDirectoryService {
     });
     const branches = parsedBranchDetails.map((detail) => detail.name);
     const baseBranches = parsedBaseBranchDetails.map((detail) => detail.name);
+    // A successful log confirms that HEAD resolves to a commit. If it did
+    // not, use the full inspection to distinguish unborn from broken refs.
+    const inspection = workspaceInspection ?? (recentCommits.length === 0
+      ? await inspectGitWorkspace(cwd, { env: gitEnv, runGit }) : undefined);
     const unbornWorktreeAvailability =
-      workspaceInspection.kind === "worktree" && !workspaceInspection.headHasCommit
+      inspection?.kind === "worktree" && !inspection.headHasCommit
         ? {
             worktreeCreationAvailable:
-              workspaceInspection.worktreeCreationAvailable,
-            ...(!workspaceInspection.worktreeCreationAvailable
+              inspection.worktreeCreationAvailable,
+            ...(!inspection.worktreeCreationAvailable
               ? {
                   worktreeCreationUnavailableReason:
                     UNPUBLISHED_BASE_BRANCH_WORKTREE_REASON,
@@ -1231,66 +1315,56 @@ export class GitDirectoryService {
         .map((entry) => entry.branch)
         .filter((branch): branch is string => Boolean(branch)),
     );
-    const buildBranchDetails = (): NavigationGitBranchDetail[] =>
-      parsedBranchDetails.map((detail) =>
-        detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
-          ? { ...detail, inUse: true }
-          : { ...detail },
-      );
-    const buildBaseBranchDetails = (): NavigationGitBranchDetail[] =>
-      parsedBaseBranchDetails.map((detail) =>
-        detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
-          ? { ...detail, inUse: true }
-          : { ...detail },
-      );
-    if (!currentBranch) {
-      return {
-        ...origin,
-        ...unbornWorktreeAvailability,
-        defaultBranch,
-        branches,
-        baseBranches,
-        branchDetails: buildBranchDetails(),
-        baseBranchDetails: buildBaseBranchDetails(),
-        recentCommits,
-        handoffBranches: branches,
-        syncState: "untracked",
-      };
-    }
-
-    const handoffBranches = orderHandoffBranches({
-      branches,
-      currentBranch,
+    const markInUse = (detail: NavigationGitBranchDetail): NavigationGitBranchDetail =>
+      detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
+        ? { ...detail, inUse: true }
+        : { ...detail };
+    const directoryStatus = {
+      ...origin,
+      ...unbornWorktreeAvailability,
+      ...(currentBranch ? { currentBranch } : {}),
       defaultBranch,
-      worktreeList: branchInventory.worktreeList,
-    });
+      branches,
+      baseBranches,
+      branchDetails: parsedBranchDetails.map(markInUse),
+      baseBranchDetails: parsedBaseBranchDetails.map(markInUse),
+      recentCommits,
+      handoffBranches: currentBranch
+        ? orderHandoffBranches({ branches, currentBranch, defaultBranch, worktreeList: branchInventory.worktreeList })
+        : branches,
+    };
+    if (!currentBranch) return { ...directoryStatus, syncState: "untracked" };
 
-    if (!upstreamBranch) {
-      return {
-        ...origin,
-        ...unbornWorktreeAvailability,
-        currentBranch,
-        defaultBranch,
-        branches,
-        baseBranches,
-        branchDetails: buildBranchDetails(),
-        baseBranchDetails: buildBaseBranchDetails(),
-        recentCommits,
-        handoffBranches,
-        syncState: "untracked",
-      };
+    let upstreamBranch: string;
+    try {
+      upstreamBranch = await runGit(repoRoot,
+        ["rev-parse", "--verify", "--quiet", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], gitEnv);
+    } catch (error) {
+      const result = error as { code?: number; status?: number; signal?: string; killed?: boolean; stdout?: string; stderr?: string };
+      // Quiet verification exits 1 without output when there is no upstream ref.
+      if ((result?.code ?? result?.status) === 1 && !result?.killed && !result?.signal
+        && result?.stdout === "" && result.stderr === "") {
+        return { ...directoryStatus, syncState: "untracked" };
+      }
+      return { ...directoryStatus, syncState: "status-unavailable",
+        statusUnavailableReason: error instanceof Error ? error.message : String(error) };
     }
+    if (!upstreamBranch) return { ...directoryStatus, syncState: "untracked" };
 
-    const counts = await runGit(
-      cwd,
-      ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`],
-      gitEnv,
-    ).catch(() => "");
-    const [aheadValue, behindValue] = counts
-      .split(/\s+/)
-      .map((value) => Number.parseInt(value, 10));
-    const ahead = Number.isFinite(aheadValue) ? aheadValue : 0;
-    const behind = Number.isFinite(behindValue) ? behindValue : 0;
+    const trackedStatus = { ...directoryStatus, upstreamBranch };
+    let counts: string;
+    try {
+      counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`], gitEnv);
+    } catch (error) {
+      return { ...trackedStatus, syncState: "status-unavailable",
+        statusUnavailableReason: error instanceof Error ? error.message : String(error) };
+    }
+    const match = /^(\d+)[ \t]+(\d+)$/.exec(counts.trim());
+    const ahead = Number(match?.[1]);
+    const behind = Number(match?.[2]);
+    if (!Number.isSafeInteger(ahead) || !Number.isSafeInteger(behind)) {
+      return { ...trackedStatus, syncState: "status-unavailable", statusUnavailableReason: "Git returned an incomplete ahead/behind count." };
+    }
     const syncState =
       ahead > 0 && behind > 0
         ? "diverged"
@@ -1301,19 +1375,9 @@ export class GitDirectoryService {
             : "in-sync";
 
     return {
-      ...origin,
-      ...unbornWorktreeAvailability,
-      currentBranch,
-      upstreamBranch,
+      ...trackedStatus,
       ahead,
       behind,
-      defaultBranch,
-      branches,
-      baseBranches,
-      branchDetails: buildBranchDetails(),
-      baseBranchDetails: buildBaseBranchDetails(),
-      recentCommits,
-      handoffBranches,
       syncState,
     };
   }
@@ -1322,6 +1386,7 @@ export class GitDirectoryService {
     commonGitDir: string;
     repoRoot: string;
     userRefresh: boolean;
+    runGit: GitCommandRunner;
   }): Promise<BranchInventory> {
     const cached = this.branchInventoryCache.get(params.commonGitDir);
     const now = Date.now();
@@ -1333,7 +1398,7 @@ export class GitDirectoryService {
       return cached.inventory;
     }
 
-    const inFlight = this.loadBranchInventory(params.repoRoot)
+    const inFlight = this.loadBranchInventory(params.repoRoot, params.runGit)
       .then((inventory) => {
         this.branchInventoryCache.set(params.commonGitDir, {
           expiresAt: Date.now() + this.cacheTtlMs,
@@ -1364,8 +1429,7 @@ export class GitDirectoryService {
     return await inFlight;
   }
 
-  private async loadBranchInventory(repoRoot: string): Promise<BranchInventory> {
-    const runGit = this.runGitCommand;
+  private async loadBranchInventory(repoRoot: string, runGit: GitCommandRunner): Promise<BranchInventory> {
     const gitEnv = this.gitEnv;
     const [
       branchesOutput,
@@ -1398,9 +1462,9 @@ export class GitDirectoryService {
         repoRoot,
         ["symbolic-ref", "refs/remotes/origin/HEAD", "--short"],
         gitEnv,
-      ).catch(() => ""),
+      ).catch(emptyUnlessGitCircuitOpen),
       runGit(repoRoot, ["worktree", "list", "--porcelain"], gitEnv).catch(
-        () => "",
+        emptyUnlessGitCircuitOpen,
       ),
     ]);
 
@@ -1428,13 +1492,21 @@ export class GitDirectoryService {
     });
   }
 
+  async allocateFactoryPoolPath(repoRoot: string, backend: AppServerBackendKind): Promise<string> {
+    const checkout = await computeWorktreePath({
+      backend, repoRoot, codexHome: this.codexHome, homeDir: this.homeDir,
+      storage: await this.resolveStorage(), worktreeFolder: await this.resolveWorktreeFolder(),
+    });
+    return path.join(await realpath(path.dirname(checkout)), path.basename(checkout));
+  }
+
   // Stack callers hold the clone's worktree mutation lock and the operation
   // journal lock across reservation, checkout creation and provider admission.
   async reserveStackWorktree(params: {
-    cwd: string; commonDir: string; backend: AppServerBackendKind; branch: string; tip: string;
+    cwd: string; commonDir: string; backend: AppServerBackendKind; branch: string; tip: string; runGit?: GitCommandRunner;
   }): Promise<StackWorktreeReservation> {
-    const { cwd, commonDir, backend, branch, tip } = params;
-    const [primary] = await readWorktreeEntries({ repoRoot: cwd, runGit: this.runGitCommand, gitEnv: this.gitEnv });
+    const { cwd, commonDir, backend, branch, tip, runGit = this.runGitCommand } = params;
+    const [primary] = await readWorktreeEntries({ repoRoot: cwd, runGit, gitEnv: this.gitEnv });
     const repoRoot = primary?.path;
     if (!repoRoot) throw new Error("Cannot locate the primary checkout for the stack worktree.");
     const allocated = await computeWorktreePath({
@@ -1454,10 +1526,11 @@ export class GitDirectoryService {
   }
 
   async prepareStackWorktree(cwd: string, reservation: StackWorktreeReservation, options: {
-    create: boolean; ownerThreadId?: string; onAddFailed?: () => Promise<void>;
+    create: boolean; ownerThreadId?: string; onAddFailed?: () => Promise<void>; runGit?: GitCommandRunner;
   }): Promise<Required<Pick<PreparedLaunchpadWorkspace, "cwd" | "repositoryPath" | "workMode">>> {
     const { path: checkout, commonDir, branch, tip, directory } = reservation;
-    const git = (at: string, args: string[]) => this.runGitCommand(at, args, this.gitEnv);
+    const runGit = options.runGit ?? this.runGitCommand;
+    const git = (at: string, args: string[]) => runGit(at, args, this.gitEnv);
     const verifyClone = async (at: string) => path.relative(commonDir,
       await realpath((await git(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())) === "";
     const refused = () => new Error(`Cannot verify the reserved stack worktree at ${checkout}. Its files were kept.`);
@@ -1468,10 +1541,11 @@ export class GitDirectoryService {
     };
     if (!path.isAbsolute(checkout) || !await directoryMatches() || !await verifyClone(cwd)) throw refused();
 
-    const readEntries = () => readWorktreeEntries({ repoRoot: cwd, runGit: this.runGitCommand, gitEnv: this.gitEnv });
+    const readEntries = () => readWorktreeEntries({ repoRoot: cwd, runGit, gitEnv: this.gitEnv });
     let entries = await readEntries();
     const repoRoot = entries[0]?.path;
     if (!repoRoot || path.relative(repoRoot, checkout) === "") throw refused();
+    const repositoryGit = (args: string[]) => git(options.runGit ? cwd : repoRoot, args);
     const branchRef = `refs/heads/${branch}`;
     if ((await git(cwd, ["rev-parse", "--verify", branchRef])).trim() !== tip) throw refused();
     const pointer = path.join(checkout, ".git");
@@ -1482,7 +1556,7 @@ export class GitDirectoryService {
       // Never detach another checkout or force-remove a partial checkout. Git
       // can finish the add before the host sees its result (e.g. a checkout hook).
       try {
-        await addManagedWorktree({ repoRoot, worktreePath: checkout, addArgs: ["--", checkout, branch], git: (args) => git(repoRoot, args) });
+        await addManagedWorktree({ repoRoot, worktreePath: checkout, addArgs: ["--", checkout, branch], git: repositoryGit });
       } catch (error) {
         // A failing post-checkout hook can leave a valid-looking checkout.
         if (await statIfPresent(pointer)) await options.onAddFailed?.();
@@ -1503,7 +1577,7 @@ export class GitDirectoryService {
     if (!await matchesStackWorktreeOwner(ownerFile, options.ownerThreadId)) throw refused();
     // A crash can leave Git's checkout in place before the managed add locks
     // it against pruning on removal of an external drive.
-    if (options.create && !added) await lockExternallyAddedWorktree({ repoRoot, worktreePath: checkout, git: (args) => git(repoRoot, args) });
+    if (options.create && !added) await lockExternallyAddedWorktree({ repoRoot, worktreePath: checkout, git: repositoryGit });
     return { cwd: toForwardSlashes(checkout), repositoryPath: toForwardSlashes(repoRoot), workMode: "worktree" };
   }
 
@@ -1966,4 +2040,10 @@ export class GitDirectoryService {
       };
     }
   }
+}
+
+export function isMissingDirectoryGitError(error: unknown, message?: string): boolean {
+  if (error instanceof MissingProjectDirectoryError) return true;
+  const text = message ?? (error instanceof Error ? error.message : String(error));
+  return /cannot change to ['"][^'"]+['"]:\s*(?:No such file or directory|The system cannot find the (?:path|file) specified)/i.test(text);
 }

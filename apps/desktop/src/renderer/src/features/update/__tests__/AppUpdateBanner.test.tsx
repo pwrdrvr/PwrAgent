@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateStatus,
 } from "../../../../../shared/app-metadata";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -59,6 +60,13 @@ function renderBanner(initialStatus: AppUpdateStatus) {
 
 function progressBar(): HTMLElement | null {
   return document.querySelector("[role='progressbar']");
+}
+
+/** The status line the strip shows, not the invisible lines that hold its height. */
+function visibleStatusLine(): string | null | undefined {
+  return document.querySelector(
+    ".app-update-banner--progress .progress-strip__status > :not(.progress-strip__reserve)",
+  )?.textContent;
 }
 
 describe("AppUpdateBanner", () => {
@@ -123,6 +131,133 @@ describe("AppUpdateBanner", () => {
     });
   });
 
+  it("says who holds the package lock while a Linux install waits, and cancels without an error", async () => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    let finishInstall!: (result: { status: "error"; message: string; canceled: true }) => void;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateCheckResult: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      cancelAppUpdateInstall: vi.fn(async () => {
+        finishInstall({ status: "error", message: "Update installation canceled.", canceled: true });
+        return true;
+      }),
+      installAppUpdate: vi.fn(() => new Promise<{ status: "error"; message: string; canceled: true }>((resolve) => { finishInstall = resolve; })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    await waitFor(() => expect(desktopApi.installAppUpdate).toHaveBeenCalledOnce());
+    act(() => {
+      progressListener?.({
+        version: "1.6.17",
+        phase: "waiting-for-package-manager",
+        lockHolder: "Ubuntu's automatic updates (unattended-upgrades, process 1243062)",
+        cancelable: true,
+      });
+    });
+    expect(screen.getByText(
+      "Waiting for Ubuntu's automatic updates (unattended-upgrades, process 1243062) to finish before installing v1.6.17.",
+    )).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Waiting..." })).toBeDisabled();
+    // The way out holds the last slot while nothing has been authorized.
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.at(-1)).toHaveTextContent("Cancel");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled());
+    expect(screen.queryByText("Update installation canceled.")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for Ubuntu/)).not.toBeInTheDocument();
+  });
+
+  it("says an installed update needs a restart when the operator kept running work", async () => {
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateCheckResult: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn(() => vi.fn()),
+      installAppUpdate: vi.fn(async () => ({
+        status: "error" as const,
+        message: "v1.6.17 is installed. Restart PwrAgent to finish updating.",
+        canceled: true as const,
+        installed: true as const,
+      })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    const note = await screen.findByText("v1.6.17 is installed. Restart PwrAgent to finish updating.");
+    // A note beside the Restart that finishes the job, not an error.
+    expect(note).toHaveClass("app-update-banner__detail");
+    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+  });
+
+  // Rule: a window that mounts mid-install shows the install's current
+  // phase, and an install event newer than that read wins over it.
+  it.each([
+    { eventBeforeRead: false, expected: "waiting" },
+    { eventBeforeRead: true, expected: "restart" },
+  ])("picks up an install already running when it mounts: %o", async ({ eventBeforeRead, expected }) => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    let resolveRead!: (progress: AppUpdateInstallProgress | null) => void;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      readAppUpdateInstallProgress: vi.fn(async () => await new Promise<AppUpdateInstallProgress | null>((resolve) => {
+        resolveRead = resolve;
+      })),
+      installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await screen.findByRole("button", { name: "Restart" });
+    if (eventBeforeRead) act(() => progressListener?.(null));
+    await act(async () => {
+      resolveRead({ version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true });
+    });
+    if (expected === "waiting") {
+      expect(screen.getByText("Waiting for Ubuntu's automatic updates to finish before installing v1.6.17.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Waiting..." })).toBeDisabled();
+    } else {
+      expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+    }
+  });
+
+  it("explains an install another surface started", async () => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    const desktopApi = {
+      readAppUpdateStatus: vi.fn(async (): Promise<AppUpdateStatus> => ({ status: "downloaded", version: "1.6.17" })),
+      onAppUpdateStatus: vi.fn(() => vi.fn()),
+      onAppUpdateInstallProgress: vi.fn((callback: (progress: AppUpdateInstallProgress | null) => void) => {
+        progressListener = callback;
+        return vi.fn();
+      }),
+      installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+    } satisfies DesktopApi;
+    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await screen.findByRole("button", { name: "Restart" });
+
+    act(() => {
+      progressListener?.({ version: "1.6.17", phase: "authorizing", cancelable: false });
+    });
+    expect(screen.getByText("Approve the administrator prompt to install v1.6.17.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Authorizing..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Dismiss update notification" })).toBeDisabled();
+
+    act(() => {
+      progressListener?.(null);
+    });
+    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
+    expect(desktopApi.installAppUpdate).not.toHaveBeenCalled();
+  });
+
   it("can be dismissed for the current downloaded version", async () => {
     const { desktopApi, emit } = renderBanner({ status: "idle" });
 
@@ -179,7 +314,8 @@ describe("AppUpdateBanner", () => {
     act(() => {
       emit({ status: "available", version: "1.0.0" });
     });
-    expect(screen.getByText("Starting download of v1.0.0...")).toBeInTheDocument();
+    expect(visibleStatusLine()).toBe("Starting the download…");
+    expect(screen.getByText("v1.0.0")).toBeInTheDocument();
     // Cancel is live from `available`, before any byte moves — which is why
     // main registers its cancelable download at that same moment.
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
@@ -195,10 +331,7 @@ describe("AppUpdateBanner", () => {
       });
     });
 
-    expect(screen.getByText("PwrAgent v1.0.0 - 42%")).toBeInTheDocument();
-    expect(
-      screen.getByText("48 MB of 113 MB - 3.1 MB/s"),
-    ).toBeInTheDocument();
+    expect(visibleStatusLine()).toBe("48 MB of 113 MB · 3.1 MB/s · about 21 s left");
     expect(progressBar()?.getAttribute("aria-valuenow")).toBe("42");
     // Still nothing in the notice stack to expire.
     expect(notices).toHaveLength(0);
@@ -307,7 +440,9 @@ describe("AppUpdateBanner", () => {
       emitResult({ status: "checking" });
     });
 
-    expect(await screen.findByText("PwrAgent v1.0.0 - 70%")).toBeInTheDocument();
+    expect(await screen.findByText("Downloading update")).toBeInTheDocument();
+    expect(visibleStatusLine()).toBe("70% downloaded");
+    expect(progressBar()?.getAttribute("aria-valuenow")).toBe("70");
     expect(screen.queryByText("Checking for updates")).toBeNull();
   });
 
@@ -599,5 +734,35 @@ describe("the release page every card names a version to", () => {
       expect(notices).toHaveLength(1);
     });
     expect(notices[0]?.actions).toBeUndefined();
+  });
+});
+
+describe("AppUpdateBanner federation viewer isolation", () => {
+  it("stays silent and renders nothing in a federation viewer window", () => {
+    const win = window as typeof window & {
+      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
+    };
+    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m2_max" };
+    try {
+      const { desktopApi, emit, emitResult, notices } = renderBanner({
+        status: "downloaded",
+        version: "1.6.3",
+      });
+
+      expect(desktopApi.readAppUpdateStatus).not.toHaveBeenCalled();
+      expect(desktopApi.onAppUpdateStatus).not.toHaveBeenCalled();
+      expect(desktopApi.onAppUpdateCheckResult).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Restart to update/i)).toBeNull();
+
+      act(() => {
+        emitResult({ status: "checking" });
+        emit({ status: "downloaded", version: "1.6.3" });
+      });
+
+      expect(screen.queryByText(/Restart to update/i)).toBeNull();
+      expect(notices).toEqual([]);
+    } finally {
+      delete win.__pwragentFederationTarget;
+    }
   });
 });

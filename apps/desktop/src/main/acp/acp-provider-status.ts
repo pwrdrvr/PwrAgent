@@ -1,8 +1,11 @@
 import type { BackendAccountSummary, BackendRateLimitSummary } from "@pwragent/shared/contracts/backend";
+import type { AntigravityQuotaPool } from "@pwragent/shared/contracts/backend";
+import { antigravityLimitPool } from "./acp-quota-holds";
 
 export type AcpProviderStatus = {
   account?: BackendAccountSummary;
   rateLimits?: BackendRateLimitSummary[];
+  incompleteQuotaPools?: ReadonlySet<AntigravityQuotaPool | undefined>;
 };
 
 /** Antigravity's headless /usage reports one quota group per shared pool. */
@@ -14,21 +17,33 @@ export function normalizeAntigravityUsageStatus(value: unknown): AcpProviderStat
     return undefined;
   }
 
+  const incompleteQuotaPools = new Set<AntigravityQuotaPool | undefined>();
   const rateLimits = new Map<string, BackendRateLimitSummary>();
   for (const value of groups) {
     const group = asRecord(value);
     const groupName = readString(group, "name");
-    if (!groupName || !Array.isArray(group?.buckets)) continue;
+    if (!groupName) {
+      incompleteQuotaPools.add(undefined);
+      continue;
+    }
     const label = groupName === "Claude and GPT models"
       ? "Claude/GPT"
       : groupName.replace(/ models$/i, "");
+    const groupPool = /^gemini$/i.test(label) ? "gemini" : label === "Claude/GPT" ? "claude-gpt" : undefined;
+    if (!Array.isArray(group?.buckets) || !group.buckets.length) {
+      incompleteQuotaPools.add(groupPool);
+      continue;
+    }
     for (const value of group.buckets) {
       const bucket = asRecord(value);
       const windowSpec = antigravityWindowSpec(bucket?.window);
       const limitId = readString(bucket, "id");
       const remaining = readFiniteNumber(bucket, "remaining_fraction");
       if (!windowSpec || !limitId || remaining === undefined
-        || remaining < 0 || remaining > 1) continue;
+        || remaining < 0 || remaining > 1) {
+        incompleteQuotaPools.add(antigravityLimitPool({ name: label, limitId }) ?? groupPool);
+        continue;
+      }
       const resetAt = parseTimestamp(readString(bucket, "reset_time"));
       rateLimits.set(limitId, {
         name: `${windowSpec.prefix} ${label} limit`,
@@ -39,7 +54,10 @@ export function normalizeAntigravityUsageStatus(value: unknown): AcpProviderStat
       });
     }
   }
-  return rateLimits.size ? { rateLimits: [...rateLimits.values()] } : undefined;
+  return rateLimits.size ? {
+    rateLimits: [...rateLimits.values()],
+    ...(incompleteQuotaPools.size ? { incompleteQuotaPools } : {}),
+  } : undefined;
 }
 
 /**

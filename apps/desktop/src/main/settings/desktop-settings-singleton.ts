@@ -1,5 +1,6 @@
 import { applicationHost as app, secretEncryption as safeStorage, getOwnerHostServices, rendererSubscribers as subscribersForChannel } from "../owner-host";
 import { setGitCommandResolver, setManagedGitSelectionResolver } from "../git-command";
+import { setHostSpawnEnvResolver } from "../host-spawn-env";
 import { codexAuthState } from "../codex-auth-state";
 import { DesktopSettingsService } from "./desktop-settings-service";
 import { createDesktopSecretStorage, getAppStateMode, releaseTelegramConnectionId, reserveTelegramConnectionId } from "../storage/desktop-settings-storage";
@@ -10,7 +11,9 @@ import {
   MemoryDesktopSecretStore,
 } from "./desktop-secret-store";
 import { ensureManagedCodexRuntime, retainManagedCodexCommand } from "../codex-managed-runtime";
+import { ensureOpenAiCodexRuntime, retainOpenAiCodexCommand } from "../codex-openai-runtime";
 import { resolveActiveManagedGrokCommand } from "../acp/grok-managed-runtime";
+import { resolveActiveManagedOpenCodeCommand } from "../acp/opencode-managed-runtime";
 import { SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import {
   disposeDesktopConfigStore,
@@ -21,9 +24,20 @@ import { readEvalManagedRuntime } from "../eval-managed-runtime";
 import { closeSharedCommandDiscovery } from "./command-discovery";
 import { onManagedGitVerificationFailed } from "../managed-git-runtime";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
+import {
+  registerProviderAutomationConditionalRule,
+  setProviderAutomationGlobalDefaultResolver,
+  setProviderAutomationPoliciesResolver,
+} from "./provider-automation-policy-service";
+import { createAntigravityAutomationPolicyRule } from "../acp/antigravity-automation-policy";
+import { getAntigravityBillingDetector } from "../acp/antigravity-billing-singleton";
+import { getAppleSpeechStatusCache } from "../apple-speech-transcription";
 
 let unsubscribeAuth: (() => void) | undefined;
 let unsubscribeManagedGitFailure: (() => void) | undefined;
+let unsubscribeAntigravityBilling: (() => void) | undefined;
+let unsubscribeAppleSpeech: (() => void) | undefined;
+let unregisterAntigravityAutomationRule: (() => void) | undefined;
 let desktopSettingsService: DesktopSettingsService | undefined;
 let commandDiscoveryClosed = false;
 
@@ -74,28 +88,35 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
       codexHome: getOwnerHostServices().runtimePolicy?.codexHome,
       defaultDeveloperMode: app.isPackaged === true ? false : true,
       configStore,
-      // Dev follows the newest downstream build automatically. Packaged apps
-      // keep managed downloads opt-in until the downstream signing lane is
-      // configured and publishing signed Apple/Windows assets.
-      defaultManagedGrokBuilds: app.isPackaged !== true,
-      retainCachedCodexCommand: async (command) => await retainManagedCodexCommand(command, {
-        requirePlatformSignature: app.isPackaged === true,
-      }),
+      retainCachedCodexCommand: async (command, channel) => {
+        await retainManagedCodexCommand(command, {
+          channel,
+          requirePlatformSignature: app.isPackaged === true,
+        });
+        await retainOpenAiCodexCommand(command);
+      },
+      ensureOpenAiCodexRuntime: async ({ checkMode, signal }) =>
+        await ensureOpenAiCodexRuntime({ checkMode, ...(signal ? { signal } : {}) }),
       ensureManagedCodexRuntime: async ({
         channel,
         checkMode,
+        onBackgroundUpdate,
         signal,
-        waitForUpdate,
       }) =>
         await (evalRuntime ??= readEvalManagedRuntime(app.isPackaged))
         ?? await ensureManagedCodexRuntime({
           channel,
           checkMode,
+          onBackgroundUpdate,
           requirePlatformSignature: app.isPackaged === true,
           signal,
-          waitForUpdate,
         }),
       resolveActiveManagedGrokCommand,
+      resolveActiveManagedOpenCodeCommand,
+      readAntigravityBillingStatus: () =>
+        getAntigravityBillingDetector().getStatus({ canRefresh: true }),
+      readAppleSpeechStatus: () =>
+        getAppleSpeechStatusCache().getStatus({ canRefresh: true }),
       resolveAppVersion: () => app.getVersion(),
       secretStore,
       configPath,
@@ -118,12 +139,22 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     const service = desktopSettingsService;
     setGitCommandResolver(() => service.resolveGitCommandPreference());
     setManagedGitSelectionResolver(() => service.resolveManagedGitSelection());
+    setHostSpawnEnvResolver(() => service.resolveHostSpawnEnvAsync());
+    setProviderAutomationGlobalDefaultResolver(() => service.resolveProviderAutomationGlobalDefault());
+    setProviderAutomationPoliciesResolver(() => service.resolveProviderAutomationPolicies());
+    const antigravityBillingDetector = getAntigravityBillingDetector();
+    unregisterAntigravityAutomationRule = registerProviderAutomationConditionalRule(
+      "acp:antigravity",
+      createAntigravityAutomationPolicyRule(),
+    );
     const announceRuntimeChange = (): void => {
       for (const webContents of subscribersForChannel(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL)) {
         webContents.send(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL);
       }
     };
     unsubscribeAuth = codexAuthState.subscribe(announceRuntimeChange);
+    unsubscribeAntigravityBilling = antigravityBillingDetector.subscribe(announceRuntimeChange);
+    unsubscribeAppleSpeech = getAppleSpeechStatusCache().subscribe(announceRuntimeChange);
     // The full check of the selected release runs after startup; when it
     // rejects the release, Settings must stop showing it as healthy.
     unsubscribeManagedGitFailure = onManagedGitVerificationFailed(() => {
@@ -162,11 +193,20 @@ export function disposeDesktopSettingsService(): void {
   unsubscribeAuth = undefined;
   unsubscribeManagedGitFailure?.();
   unsubscribeManagedGitFailure = undefined;
+  unsubscribeAntigravityBilling?.();
+  unsubscribeAntigravityBilling = undefined;
+  unsubscribeAppleSpeech?.();
+  unsubscribeAppleSpeech = undefined;
+  unregisterAntigravityAutomationRule?.();
+  unregisterAntigravityAutomationRule = undefined;
   desktopSettingsService = undefined;
   setConfiguredWorktreeFolder(undefined);
   commandDiscoveryClosed = false;
   setGitCommandResolver(undefined);
   setManagedGitSelectionResolver(undefined);
+  setHostSpawnEnvResolver(undefined);
+  setProviderAutomationGlobalDefaultResolver(undefined);
+  setProviderAutomationPoliciesResolver(undefined);
   disposeDesktopConfigStore();
 }
 

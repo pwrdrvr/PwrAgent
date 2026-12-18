@@ -5,6 +5,7 @@ import type {
 import { macosTitleBarChrome } from "./macos-window-chrome";
 import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
 import { themedTitleBarOverlay } from "./native-appearance";
+import { attachWindowFullscreenSync } from "./window-fullscreen-sync";
 
 const supportsPerWindowMenuBar =
   process.platform === "linux" || process.platform === "win32";
@@ -21,9 +22,28 @@ const auxiliaryWindowRaiseRetryTimers = new Map<
   Array<ReturnType<typeof setTimeout>>
 >();
 
+/**
+ * Replay E2E sizes a window past a small display, as `createMainWindow`
+ * allows for the main window. macOS otherwise caps a resize at the screen's
+ * visible height. Portfolio captures need it for the Star Map and Factory
+ * windows: the lab guest's display is 1920x1080 at 1x, and a 2x capture is
+ * a 3200x2000 window at zoom 200%.
+ */
+export function e2eLargerThanScreenOption(
+  isPackaged: () => boolean,
+): Pick<BrowserWindowConstructorOptions, "enableLargerThanScreen"> {
+  return {
+    enableLargerThanScreen:
+      process.env.PWRAGENT_E2E === "1"
+      && process.env.PWRAGENT_E2E_LARGER_THAN_SCREEN === "1"
+      && !isPackaged(),
+  };
+}
+
 export function auxiliaryWindowChromeOptions(): Pick<
   BrowserWindowConstructorOptions,
   | "autoHideMenuBar"
+  | "roundedCorners"
   | "titleBarStyle"
   | "trafficLightPosition"
   | "titleBarOverlay"
@@ -40,7 +60,8 @@ export function auxiliaryWindowChromeOptions(): Pick<
     // `fullscreenable` false the green traffic light reverts to its
     // classic macOS Zoom: a windowed maximize that fills the screen
     // without leaving the current Space. Keep `maximizable` true so that
-    // button stays live (it'd grey out otherwise).
+    // button stays live (it'd grey out otherwise). The exception is a window
+    // opened from a full-screen window: see `followSourceFullScreen`.
     return {
       ...macosTitleBarChrome(),
       fullscreenable: false,
@@ -59,6 +80,19 @@ export function auxiliaryWindowChromeOptions(): Pick<
       titleBarStyle: "hidden",
       titleBarOverlay: themedTitleBarOverlay(readBootstrapAppearance()),
       autoHideMenuBar: true,
+    };
+  }
+
+  if (process.platform === "linux") {
+    // Frameless, matching the main window (`mainWindowChromeOptions`): Linux
+    // has neither macOS stoplights nor a Window Controls Overlay, so the
+    // native title bar is dropped and each auxiliary window's
+    // `.activity-titlebar` strip paints `WindowControls` at the right edge.
+    // Keep corners square so the renderer's `#root::after` edge hairline is
+    // not clipped on Electron 43+.
+    return {
+      titleBarStyle: "hidden",
+      roundedCorners: false,
     };
   }
 
@@ -86,11 +120,19 @@ export function registerAuxiliaryWindowTitle(
   window.setTitle(title);
   window.webContents.on("page-title-updated", (event) => {
     event.preventDefault();
-    window.setTitle(title);
+    window.setTitle(auxiliaryWindowTitles.get(window.id) ?? title);
   });
   window.once("closed", () => {
     auxiliaryWindowTitles.delete(window.id);
   });
+}
+
+/** The window now shows something else under the same window, such as a renamed thread. */
+export function updateAuxiliaryWindowTitle(window: BrowserWindow, title: string): void {
+  if (window.isDestroyed() || !auxiliaryWindowTitles.has(window.id)) return;
+  if (auxiliaryWindowTitles.get(window.id) === title) return;
+  auxiliaryWindowTitles.set(window.id, title);
+  window.setTitle(title);
 }
 
 export function getAuxiliaryWindowMenuTitle(window: BrowserWindow): string {
@@ -102,7 +144,43 @@ export function showAndFocusAuxiliaryWindow(window: BrowserWindow): void {
   scheduleAuxiliaryWindowRaiseRetries(window);
 }
 
-export function showAuxiliaryWindowWhenReady(window: BrowserWindow): void {
+/**
+ * On macOS a window that cannot go full screen, shown over a full-screen
+ * window, joins that window's Space and is drawn above it until it closes:
+ * focusing the full-screen window does not send it behind (measured on the
+ * macOS E2E VM). Opened from a full-screen window, an auxiliary window may go
+ * full screen instead, and macOS gives it its own Space beside the source.
+ * Once it leaves full screen it is a windowed helper again, whose green button
+ * zooms.
+ */
+export function followSourceFullScreen(
+  window: BrowserWindow,
+  sourceWindow: BrowserWindow | null | undefined,
+): void {
+  if (process.platform !== "darwin") return;
+  if (!sourceWindow || sourceWindow.isDestroyed() || !sourceWindow.isFullScreen()) return;
+  // A window that may already go full screen, such as the Star Map, keeps its own rules.
+  if (window.isFullScreenable()) return;
+
+  attachWindowFullscreenSync(window);
+  window.setFullScreenable(true);
+  window.once("show", () => {
+    if (!window.isDestroyed() && !window.isFullScreen()) window.setFullScreen(true);
+  });
+  window.on("leave-full-screen", () => {
+    if (!window.isDestroyed()) window.setFullScreenable(false);
+  });
+}
+
+/**
+ * Shows a new auxiliary window once it can paint. Pass the window it was
+ * opened from, so it can follow that window into full screen on macOS.
+ */
+export function showAuxiliaryWindowWhenReady(
+  window: BrowserWindow,
+  sourceWindow?: BrowserWindow | null,
+): void {
+  followSourceFullScreen(window, sourceWindow);
   let shown = false;
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let postLoadTimer: ReturnType<typeof setTimeout> | undefined;

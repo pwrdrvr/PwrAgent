@@ -150,6 +150,6 @@ it("treats an unavailable native probe as an inspection error", async () => {
   await expect(readLocalFile({ path: marker, since: 1 })).rejects.toThrow("metadata could not be verified");
 });
 
-it.runIf(process.platform === "win32")("rejects drive-relative marker paths", async () => {
-  await expect(readLocalFile({ path: "C:result", since: 1 })).rejects.toThrow("path is unsafe");
+it("rejects drive-relative marker paths", async () => {
+  await expect(readLocalFile({ path: "C:result", since: 1 })).rejects.toThrow("The watcher marker path is unsafe.");
 });

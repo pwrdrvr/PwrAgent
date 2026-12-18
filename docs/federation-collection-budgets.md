@@ -214,6 +214,24 @@ viewer refused it on every refresh. `readRemoteNavigationPageWithinBudget` still
 asks for fewer rows when an owner sends more than the budget or the block is
 over its cap.
 
+The same rule applies to remote exact reads: `remoteNavigationSelectedDetail`
+stamps `ref.ownerInstanceId` and `thread.federation`, and
+`remoteNavigationQueueProjection` stamps `ref.ownerInstanceId`. The viewer
+checks the owner's raw wire payload against 252 KiB before stamping, and the
+query pool and queue reader measure the owner's content
+(`navigationSelectedDetailBudgetBytes`, `navigationQueueProjectionBudgetBytes`)
+against 252 KiB while capping the viewer stamp at 32 KiB and charging the full
+serialized bytes to retained backing.
+
+Selected thread detail bounds inline `workspaceDirectories` to the 252 KiB
+owner budget (putting the primary directory first and stopping Git probes once
+the contiguous prefix fills the ceiling). Routine selection refreshes request
+`workspaceDirectoryScope: "primary"` (`O(1)` Git probe). When any linked
+directories are omitted inline, the owner sets
+`workspaceDirectoriesIncomplete: true`, and callers needing every linked
+directory page `collection: { name: "workspaceDirectories" }` in bounded 100-row
+/ 252 KiB pages with zero silent truncation.
+
 ### Owner directory read action
 
 `markNavigationDirectorySeen` resolves directory membership and per-thread seen
@@ -300,6 +318,13 @@ an already-aborted read. Selected detail and launchpad configuration release on
 selection change, hiding and unmount; FIFO assembly releases on completion or
 unmount, independently of visible navigation. Completed exact results share only the current owned identity; final release
 drops backing. Process-wide decoded heap is not inferred from byte accounting.
+
+PWF3 collection projections enter that pool before the first owner read.
+Up to six admitted projections can each assemble 8 MiB of serialized backing.
+A process-wide continuation cache retains up to 16 MiB and 256 snapshots,
+partitioned by authenticated viewer and collection scope. These two budgets
+total 64 MiB. The next page of an evicted snapshot returns cursor expiry so
+the viewer can restart at the first page.
 
 ### Star Map owner readiness
 

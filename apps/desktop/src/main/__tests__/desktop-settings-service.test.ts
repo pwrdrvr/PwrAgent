@@ -4,18 +4,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { detectUsageSpendAlerts } from "../app-server/usage-spend-alerts";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import * as gitDiscovery from "../settings/git-discovery";
 import { suggestedSlackAppName } from "../messaging/messaging-settings-domain";
-import { managedGrokBuildsEnabledForRuntime, readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
+import { readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
 import {
   MemoryDesktopSecretStore,
   type DesktopSecretStore,
 } from "../settings/desktop-secret-store";
 import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
+import {
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  DESKTOP_TEXT_SIZES,
+} from "@pwragent/shared/contracts/settings";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
+import type { ManagedCodexRuntime } from "../codex-managed-runtime";
 import { StateDb } from "../state/state-db";
 import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -267,6 +273,27 @@ describe("DesktopSettingsService", () => {
         .toEqual({ value: allowed, source: "config" });
       expect(service.readFederationConfig().allowPortForwarding).toBe(allowed);
     }
+  });
+
+  it.each(["future_v4", "EXPERIMENTAL_V3", "experimental_v3 "])("defaults unknown federation protocol %s to legacy and round-trips explicit modes", async unknown => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const original = '[federation]\n# Keep this pairing\nmode = "dual"\nprotocol_mode = "' + unknown + '"\n';
+    fs.writeFileSync(configPath, original);
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const read = async () => (await service.readSettingsProjection()).federation.protocolMode;
+    expect(await read()).toEqual({ value: "legacy", source: "default" });
+    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+    for (const protocolMode of ["experimental_v3", "auto", "force_legacy"] as const) {
+      await service.writeConfigPatchTargeted({ federation: { protocolMode } });
+      expect(await read()).toEqual({ value: protocolMode, source: "config" });
+      expect(service.readFederationConfig().protocolMode).toBe(protocolMode);
+      expect(fs.readFileSync(configPath, "utf8")).toContain('protocol_mode = "' + protocolMode + '"');
+    }
+    await service.writeConfigPatchTargeted({ federation: { protocolMode: "legacy" } });
+    expect(await read()).toEqual({ value: "legacy", source: "default" });
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).not.toContain("protocol_mode");
+    expect(saved).toContain('# Keep this pairing\nmode = "dual"');
   });
 
   it("projects this instance's member role, with full as an absent key", async () => {
@@ -1390,7 +1417,12 @@ describe("DesktopSettingsService", () => {
       "",
     ].join("\n");
     fs.writeFileSync(configPath, legacy);
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = new DesktopSettingsService({
+      appVersion: "1.5.9",
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
     const initial = (await service.readSettingsProjection()).general.hotCpuProfilingCaptureRules;
     expect(initial).toMatchObject({
       source: "config", value: migrateHotCpuCaptureRules("slowburn", 26),
@@ -1409,8 +1441,8 @@ describe("DesktopSettingsService", () => {
     await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
     await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
     const saved = fs.readFileSync(configPath, "utf8");
-    expect(saved.match(/pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode/g)).toHaveLength(1);
-    expect(saved).toContain('hot_cpu_profiling_trigger_mode = "spike"');
+    expect(saved.match(/pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode/g) ?? []).toHaveLength(1);
+    expect(saved).toContain('kept_for_older_clients\nhot_cpu_profiling_trigger_mode = "spike"');
     expect(saved).toContain("# Representative operator comment");
     expect(readDesktopSettingsConfig(configPath).general?.hotCpuProfilingCaptureRules).toEqual(rules);
 
@@ -1458,7 +1490,12 @@ describe("DesktopSettingsService", () => {
     async (legacy) => {
       const configPath = path.join(createTempRoot(), "config.toml");
       if (legacy) fs.writeFileSync(configPath, "[general]\n" + legacy);
-      const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+      const service = new DesktopSettingsService({
+        appVersion: "1.5.9",
+        configPath,
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+      });
       const rules = migrateHotCpuCaptureRules();
       await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
       const saved = fs.readFileSync(configPath, "utf8");
@@ -1492,6 +1529,8 @@ describe("DesktopSettingsService", () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     fs.writeFileSync(configPath, [
       "[general]",
+      "# Representative operator comment",
+      "# pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode shape=mode-string used_through=1.4.16 kept_for_older_clients",
       'hot_cpu_profiling_trigger_mode = "slowburn"',
       "hot_cpu_profiling_slowburn_threshold_percent = 27",
       'hot_cpu_profiling_high_mode = "typo"',
@@ -1499,6 +1538,9 @@ describe("DesktopSettingsService", () => {
     expect(retireLegacyDesktopSettings(configPath, "1.5.9").changed).toBe(false);
     expect(retireLegacyDesktopSettings(configPath, "1.6.0-alpha.1").retired)
       .toContain("general.hot_cpu_profiling_trigger_mode");
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).not.toContain("hot_cpu_profiling_trigger_mode");
+    expect(saved).toContain("# Representative operator comment");
     const migrated = migrateHotCpuCaptureRules("slowburn", 27);
     expect(readDesktopSettingsConfig(configPath).general?.hotCpuProfilingCaptureRules)
       .toEqual({ ...migrated, slowburn: { ...migrated.slowburn, legacyIntervalTiming: true } });
@@ -1955,6 +1997,68 @@ describe("DesktopSettingsService", () => {
       return { ensureManaged, service };
     }
 
+    it("keeps the stock command for a profile opting in only to bounded shell output", async () => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      fs.writeFileSync(configPath, "[experimental]\ntoken_miser_bounded_commands = true\n");
+      const ensureManaged = vi.fn(async () => managedRuntime());
+      const service = new DesktopSettingsService({
+        configPath, env: {}, secretStore: new MemoryDesktopSecretStore(), ensureManagedCodexRuntime: ensureManaged,
+        codexDiscoveryCoordinator: {
+          invalidate: vi.fn(), resolve: vi.fn(),
+          discover: async () => ({
+            candidates: [{ command: "/path/codex", source: "path", executable: true, selected: true, version: "0.169.0" }],
+            selectedCommand: "/path/codex",
+          }),
+        },
+      });
+      expect(service.resolveTokenMiserBoundedCommands()).toBe(true);
+      await service.writeConfigPatchTargeted({ models: { helperModels: { defaultModel: "global-codex",
+        helpers: { token_miser_capture_codex: { backend: "claude" } },
+      } } });
+      expect(service.resolveHelperModelSettings().helpers.token_miser_capture_codex).toEqual({ backend: "claude" });
+      expect(service.resolveTokenMiserBoundedHelper()).toBe("deterministic");
+      // A stale viewer's excerpt-selector patch cannot broaden inference or introduce a retired key.
+      await service.writeConfigPatchTargeted({ experimental: { tokenMiserBoundedHelper: "openai" } });
+      expect(service.resolveTokenMiserGate()).toBe("none");
+      expect(service.resolveTokenMiserSummarizer()).toBe("off");
+      expect(fs.readFileSync(configPath, "utf8")).not.toContain("token_miser_bounded_helper");
+      await service.writeConfigPatchTargeted({ experimental: { tokenMiserBoundedCommands: false } });
+      expect(service.resolveTokenMiserBoundedCommands()).toBe(false);
+      await service.writeConfigPatchTargeted({ experimental: { tokenMiserBoundedCommands: true } });
+      expect(service.resolveTokenMiserEnabled()).toBe(false);
+      expect(service.resolveManagedCodexEnabled()).toBe(false);
+      await service.refreshCodexDiscovery(issueProviderDiscoveryPermit("settings-user-action"));
+      await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: "/path/codex" });
+      expect(ensureManaged).not.toHaveBeenCalled();
+    });
+
+    it("only authorizes the new inference frequency from an explicit split setting", async () => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      for (const legacy of ["deterministic", "configured", "openai", "jev", "local", "codex", "decision"]) {
+        const raw = `[experimental]\n# keep me\ntoken_miser_bounded_helper = "${legacy}"\ntoken_miser_gate = 42\n`;
+        fs.writeFileSync(configPath, raw);
+        const { service } = buildService(configPath);
+        expect(service.resolveTokenMiserGate()).toBe("none");
+        expect(service.resolveTokenMiserSummarizer()).toBe("off");
+        expect(fs.readFileSync(configPath, "utf8")).toBe(raw);
+        await service.writeConfigPatchTargeted({ experimental: { tokenMiserSummarizer: "configured" } });
+        expect(service.resolveTokenMiserBoundedHelper()).toBe("configured");
+        await service.writeConfigPatchTargeted({ experimental: { tokenMiserGate: "jev" } });
+        const saved = fs.readFileSync(configPath, "utf8");
+        expect(saved).toContain('# keep me');
+        expect(saved.match(/pwragent-legacy-settings key=token_miser_bounded_helper/g)).toHaveLength(1);
+        expect(saved).toMatch(/kept_for_older_clients\ntoken_miser_bounded_helper = "jev"/u);
+        const reloaded = buildService(configPath).service;
+        expect(reloaded.resolveTokenMiserGate()).toBe("jev");
+        expect(reloaded.resolveTokenMiserSummarizer()).toBe("configured");
+      }
+      fs.writeFileSync(configPath, "");
+      const { service } = buildService(configPath);
+      await service.writeConfigPatchTargeted({ experimental: { tokenMiserGate: "local" } });
+      expect(fs.readFileSync(configPath, "utf8")).not.toContain("token_miser_bounded_helper");
+      expect((await service.readSettingsProjection()).experimental.tokenMiserGate?.value).toBe("local");
+    });
+
     it("downloads and selects the build without Token Miser", async () => {
       const configPath = path.join(createTempRoot(), "config.toml");
       const { ensureManaged, service } = buildService(configPath);
@@ -2168,7 +2272,7 @@ describe("DesktopSettingsService", () => {
       },
     });
     await expect(service.resolveCodexCommand()).rejects.toThrow(
-      "Refresh Codex in Settings",
+      "Check again under Setup in Settings → Codex",
     );
     expect(resolve).not.toHaveBeenCalled();
   });
@@ -2619,7 +2723,7 @@ describe("DesktopSettingsService", () => {
     // still pending would leave a startup surface waiting forever for one.
     expect(service.isCodexDiscoveryPending()).toBe(false);
     await expect(service.resolveCodexCommand()).rejects.toThrow(
-      "Refresh Codex in Settings",
+      "Check again under Setup in Settings → Codex",
     );
   });
 
@@ -2906,6 +3010,117 @@ describe("DesktopSettingsService", () => {
     stop();
     configStore.dispose();
   });
+
+  it.each([
+    { installation: "already installed", background: false, switchTrack: false },
+    { installation: "installed in the background", background: true, switchTrack: false },
+    { installation: "installed after a track switch", background: true, switchTrack: true },
+  ])(
+    "uses the current managed track when a Prerelease build is $installation",
+    async ({ background, switchTrack }) => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      fs.writeFileSync(configPath, [
+        "[models.codex]",
+        "managed_builds = true",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"));
+      const makeRuntime = (version: string, channel: "latest" | "prerelease"): ManagedCodexRuntime => {
+        const tag = `pwragent-v${version}`;
+        const root = path.join(process.env.PWRAGENT_HOME!, "agents", "codex", "versions", tag);
+        return {
+          appServerCommand: path.join(root, "codex-app-server"),
+          codeModeHostCommand: path.join(root, "codex-code-mode-host"),
+          command: path.join(root, "codex"),
+          metadata: {
+            asset: `pwragent-codex-${version}-test.tar.gz`,
+            channel,
+            checkedAt: 1,
+            installedAt: 1,
+            repository: "pwrdrvr/codex",
+            schemaVersion: 1,
+            sha256: "a".repeat(64),
+            tag,
+            version,
+          },
+        };
+      };
+      const previous = makeRuntime("0.163.0-pwragent.1", "latest");
+      const update = makeRuntime("0.171.0-pwragent.5", "prerelease");
+      fs.mkdirSync(path.dirname(previous.command), { recursive: true });
+      fs.writeFileSync(previous.command, "fixture", { mode: 0o755 });
+      const configStore = new DesktopConfigStore({ configPath });
+      configStore.recordProviderDiscovery("codex", {
+        candidates: [{ command: previous.command, source: "config", version: previous.metadata.version }],
+        selectedCommand: previous.command,
+        selectedVersion: previous.metadata.version,
+      });
+      const discover = vi.fn(async (command?: string) => {
+        const runtime = command === update.command ? update : previous;
+        return {
+          candidates: [{
+            command: runtime.command, source: "config" as const,
+            executable: true, selected: true, version: runtime.metadata.version,
+          }],
+          selectedCommand: runtime.command,
+        };
+      });
+      let finishUpdate: ((runtime: ManagedCodexRuntime) => Promise<void>) | undefined;
+      const firstInstall = Promise.withResolvers<ManagedCodexRuntime>();
+      const ensureManaged = vi.fn(async (options: {
+        onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
+      }) => {
+        finishUpdate = options.onBackgroundUpdate;
+        return await firstInstall.promise;
+      });
+      const service = new DesktopSettingsService({
+        configPath, configStore, env: {}, secretStore: new MemoryDesktopSecretStore(),
+        ensureManagedCodexRuntime: ensureManaged,
+        retainCachedCodexCommand: vi.fn(async () => undefined),
+        codexDiscoveryCoordinator: { discover, invalidate: vi.fn(), resolve: vi.fn() },
+      });
+      const changes = vi.fn(async () => (await service.resolveCodexCommand()).command);
+      const stop = service.watchManagedCodexRuntime(changes);
+      try {
+        const startup = service.refreshStartupDiscovery(issueProviderDiscoveryPermit("startup"));
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+        firstInstall.resolve(background ? previous : update);
+        await startup;
+        expect(ensureManaged).toHaveBeenCalledWith(expect.objectContaining({
+          channel: "prerelease",
+          checkMode: "ttl",
+        }));
+        if (background) {
+          await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+          const completeStartupUpdate = finishUpdate;
+          if (switchTrack) {
+            await service.writeConfigPatchTargeted(
+              { models: { codex: { managedBuildChannel: "latest" } } },
+              issueProviderDiscoveryPermit("settings-user-action"),
+            );
+          }
+          await completeStartupUpdate?.(update);
+        }
+
+        const expected = switchTrack ? previous : update;
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: expected.command });
+        if (switchTrack) {
+          expect(changes).not.toHaveBeenCalled();
+        } else {
+          expect(changes).toHaveBeenCalledExactlyOnceWith({ enabled: true, reason: "update", runtime: update });
+          await expect(changes.mock.results[0]?.value).resolves.toBe(update.command);
+        }
+        const snapshot = await service.readSettingsProjection();
+        expect(snapshot.runtime.tokenMiser?.managedCodex).toMatchObject({ version: expected.metadata.version });
+        expect(snapshot.models.codex.discovery.selectedCommand).toBe(expected.command);
+        expect(configStore.read("providers").codex.lastKnownGood?.selectedCommand).toBe(expected.command);
+      } finally {
+        stop();
+        configStore.dispose();
+        fs.rmSync(previous.command, { force: true });
+      }
+    },
+  );
 
   it("does not start a managed Codex update from a passive observer", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
@@ -3274,7 +3489,7 @@ describe("DesktopSettingsService", () => {
     expect(contents).toContain("untouched = \"keep\"");
   });
 
-  it("persists bounded active-turn and thread spend alerts", async () => {
+  it("defaults a fresh profile to no spend alerts and preserves threshold-only settings", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
     const service = new DesktopSettingsService({
@@ -3286,7 +3501,7 @@ describe("DesktopSettingsService", () => {
     expect((await service.readSettingsProjection()).general.spendAlerts).toEqual({
       activeTurnSpendEnabled: { value: false, source: "default" },
       activeTurnSpendThresholdUsd: { value: 5, source: "default" },
-      threadSpendEnabled: { value: true, source: "default" },
+      threadSpendEnabled: { value: false, source: "default" },
       threadSpendThresholdUsd: { value: 25, source: "default" },
     });
 
@@ -3306,10 +3521,62 @@ describe("DesktopSettingsService", () => {
     expect(service.resolveSpendAlertPolicy()).toEqual({
       activeTurnSpendEnabled: false,
       activeTurnSpendThresholdUsd: 7.5,
-      threadSpendEnabled: true,
+      threadSpendEnabled: false,
       threadSpendThresholdUsd: 40,
     });
   });
+
+  it.each([undefined, true, false])(
+    "requires explicit thread spend opt-in in an existing profile (%s)",
+    async (configured) => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      const initialToml = "[general.spend_alerts]\nthread_spend_threshold_usd = 40\n"
+        + (configured === undefined ? "" : `thread_spend_enabled = ${configured}\n`);
+      fs.writeFileSync(configPath, initialToml);
+      const openProfile = () => new DesktopSettingsService({
+        configPath,
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+      });
+      const service = openProfile();
+      // Crossing a saved threshold only triggers a warning after explicit opt-in.
+      const alertKinds = (profile: DesktopSettingsService) => detectUsageSpendAlerts({
+        backend: "codex",
+        policy: profile.resolveSpendAlertPolicy(),
+        pricing: { lines: [], summaries: [] },
+        threadId: "thread-estimated-spend",
+        threadSpendMicros: 41_000_000,
+        triggeredAlertIds: new Set(),
+      }).map((alert) => alert.kind);
+
+      expect(alertKinds(service)).toEqual(configured === true ? ["thread-spend"] : []);
+      expect(service.resolveSpendAlertPolicy()).toMatchObject({
+        threadSpendEnabled: configured === true,
+        threadSpendThresholdUsd: 40,
+      });
+      expect((await service.readSettingsProjection()).general.spendAlerts.threadSpendEnabled).toEqual({
+        value: configured === true,
+        source: configured === undefined ? "default" : "config",
+      });
+      expect(fs.readFileSync(configPath, "utf8")).toBe(initialToml);
+
+      const toggled = configured !== true;
+      await service.writeConfigPatchTargeted({
+        general: { spendAlerts: { threadSpendEnabled: toggled } },
+      });
+
+      const reopened = openProfile();
+      expect(alertKinds(reopened)).toEqual(toggled ? ["thread-spend"] : []);
+      expect(reopened.resolveSpendAlertPolicy()).toMatchObject({
+        threadSpendEnabled: toggled,
+        threadSpendThresholdUsd: 40,
+      });
+      expect((await reopened.readSettingsProjection()).general.spendAlerts.threadSpendEnabled).toEqual({
+        value: toggled,
+        source: "config",
+      });
+    },
+  );
 
   it("defaults quit confirmation to enabled and persists overrides", async () => {
     const root = createTempRoot();
@@ -3555,6 +3822,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Write non-default values. The byte-preserving patch path should
@@ -3571,6 +3839,7 @@ describe("DesktopSettingsService", () => {
           density: "compact",
           sidebarTextSize: "lg",
           contextMoon: "lunar-cycle",
+          terminalDock: "right",
         },
       },
     });
@@ -3586,6 +3855,7 @@ describe("DesktopSettingsService", () => {
     expect(writtenFile).toContain('density = "compact"');
     expect(writtenFile).toContain('sidebar_text_size = "lg"');
     expect(writtenFile).toContain('context_moon = "lunar-cycle"');
+    expect(writtenFile).toContain('terminal_dock = "right"');
 
     const afterWrite = await service.readSettingsProjection();
     expect(afterWrite.general.appearance.theme).toEqual({
@@ -3624,6 +3894,10 @@ describe("DesktopSettingsService", () => {
       value: "lunar-cycle",
       source: "config",
     });
+    expect(afterWrite.general.appearance.terminalDock).toEqual({
+      value: "right",
+      source: "config",
+    });
     expect(readBootstrapAppearance(configPath)).toEqual({
       theme: "light",
       darkTheme: "solarized-dark",
@@ -3632,6 +3906,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "lg",
       transcriptTextSize: "md",
       calmMotion: true,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Restore to defaults: the patch path should DELETE the keys
@@ -3648,6 +3923,7 @@ describe("DesktopSettingsService", () => {
           density: "mission-control",
           sidebarTextSize: "md",
           contextMoon: "wax",
+          terminalDock: "bottom",
         },
       },
     });
@@ -3662,6 +3938,7 @@ describe("DesktopSettingsService", () => {
     expect(restoredFile).not.toContain('density = "');
     expect(restoredFile).not.toContain('sidebar_text_size = "');
     expect(restoredFile).not.toContain("context_moon");
+    expect(restoredFile).not.toContain("terminal_dock");
 
     const afterRestore = await service.readSettingsProjection();
     expect(afterRestore.general.appearance.theme.source).toBe("default");
@@ -3677,6 +3954,10 @@ describe("DesktopSettingsService", () => {
     });
     expect(afterRestore.general.appearance.contextMoon).toEqual({
       value: "wax",
+      source: "default",
+    });
+    expect(afterRestore.general.appearance.terminalDock).toEqual({
+      value: "bottom",
       source: "default",
     });
     expect(afterRestore.general.appearance.calmMotion).toEqual({
@@ -3695,7 +3976,146 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
+  });
+
+  it("round-trips the font settings as flat keys and deletes each default", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    const initial = await service.readSettingsProjection();
+    expect(initial.general.appearance.fonts).toEqual({
+      value: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      source: "default",
+    });
+
+    const chosen = {
+      interfaceFamily: "Fira Sans",
+      interfaceWeight: "bold",
+      interfaceTextSize: "xl",
+      editorFamily: "JetBrains Mono",
+      editorWeight: "bold",
+      editorTextSize: "lg",
+    } as const;
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: chosen } },
+    });
+    const written = fs.readFileSync(configPath, "utf8");
+    expect(written).toContain("[general.appearance]");
+    expect(written).toContain('interface_font = "Fira Sans"');
+    expect(written).toContain('interface_font_weight = "bold"');
+    expect(written).toContain('interface_text_size = "xl"');
+    expect(written).toContain('editor_font = "JetBrains Mono"');
+    expect(written).toContain('editor_font_weight = "bold"');
+    expect(written).toContain('editor_text_size = "lg"');
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: chosen,
+      source: "config",
+    });
+    expect(readBootstrapAppearance(configPath).fonts).toEqual(chosen);
+
+    // A family CSS cannot quote safely is never written; the field falls
+    // back to its default, which is no key at all.
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: { interfaceFamily: 'Evil"; }' } } },
+    });
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain("interface_font =");
+
+    await service.writeConfigPatchTargeted({
+      general: { appearance: { fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT } },
+    });
+    const restored = fs.readFileSync(configPath, "utf8");
+    for (const key of [
+      "interface_font",
+      "interface_font_weight",
+      "interface_text_size",
+      "editor_font",
+      "editor_font_weight",
+      "editor_text_size",
+    ]) {
+      expect(restored, key).not.toContain(`${key} =`);
+    }
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      source: "default",
+    });
+  });
+
+  it("round-trips every interface text-size notch, writing only a non-default one", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(
+      configPath,
+      '[general.appearance]\n# keep me\ntheme = "dark"\n',
+    );
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    // Every notch, in an order that also steps back to "md" from each side.
+    for (const notch of [...DESKTOP_TEXT_SIZES, "md", "xs", "md"] as const) {
+      await service.writeConfigPatchTargeted({
+        general: { appearance: { fonts: { interfaceTextSize: notch } } },
+      });
+      const written = fs.readFileSync(configPath, "utf8");
+      if (notch === "md") {
+        expect(written, notch).not.toContain("interface_text_size");
+      } else {
+        expect(written, notch).toContain(`interface_text_size = "${notch}"`);
+      }
+      // The write touches only its own key.
+      expect(written, notch).toContain("# keep me");
+      expect(written, notch).toContain('theme = "dark"');
+
+      const expected = { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, interfaceTextSize: notch };
+      expect(
+        (await service.readSettingsProjection()).general.appearance.fonts?.value,
+        notch,
+      ).toEqual(expected);
+      // The pre-paint bootstrap reads the same value from the same file.
+      expect(readBootstrapAppearance(configPath).fonts, notch).toEqual(expected);
+    }
+  });
+
+  it("reads a hand-edited font key it can use and ignores one it cannot", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(
+      configPath,
+      [
+        "[general.appearance]",
+        'editor_font = "Iosevka"',
+        'editor_font_weight = "heavy"',
+        'interface_font = ".SF NS"',
+        'interface_text_size = "lg"',
+        'editor_text_size = "xxl"',
+        "",
+      ].join("\n"),
+    );
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+
+    const expected = {
+      ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+      interfaceTextSize: "lg",
+      editorFamily: "Iosevka",
+    };
+    expect((await service.readSettingsProjection()).general.appearance.fonts).toEqual({
+      value: expected,
+      source: "config",
+    });
+    expect(readBootstrapAppearance(configPath).fonts).toEqual(expected);
   });
 
   it("drops the development-only palette key once a color theme is saved", async () => {
@@ -3767,6 +4187,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Patch that restores defaults still fires (the renderer needs to
@@ -3791,6 +4212,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Patch with `general` but only developerMode (not appearance) must
@@ -3818,6 +4240,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // A theme-only patch is an appearance change too: every window has to
@@ -3836,6 +4259,7 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: false,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
     });
 
     // Calm motion is an appearance axis: every window re-applies
@@ -3854,6 +4278,29 @@ describe("DesktopSettingsService", () => {
       sidebarTextSize: "md",
       transcriptTextSize: "md",
       calmMotion: true,
+      fonts: DESKTOP_APPEARANCE_FONTS_DEFAULT,
+    });
+
+    // Fonts are an appearance axis too, and the payload carries all five
+    // font fields resolved, not just the one the patch named.
+    await service.writeConfigPatchTargeted({
+      general: {
+        appearance: { fonts: { editorFamily: "JetBrains Mono" } },
+      },
+    });
+    expect(onAppearanceChange).toHaveBeenCalledTimes(6);
+    expect(onAppearanceChange).toHaveBeenLastCalledWith({
+      theme: "dark",
+      darkTheme: "tangerine-dark",
+      lightTheme: "blue-light",
+      density: "mission-control",
+      sidebarTextSize: "md",
+      transcriptTextSize: "md",
+      calmMotion: true,
+      fonts: {
+        ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+        editorFamily: "JetBrains Mono",
+      },
     });
   });
 
@@ -4532,55 +4979,32 @@ describe("DesktopSettingsService", () => {
     expect(snapshot.acpAgents.gemini.enabled).toBe(true);
   });
 
-  it("defaults managed Grok builds on and round-trips the opt-out", async () => {
+  it("retires legacy Grok fork managed-build keys after the 1.6 series", () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    const service = new DesktopSettingsService({
+    fs.writeFileSync(
       configPath,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
+      [
+        "[acp_agents.grok]",
+        "enabled = true",
+        "managed_builds = false",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
 
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(true);
-
-    const packagedDefault = new DesktopSettingsService({
-      configPath: path.join(root, "packaged-config.toml"),
-      defaultManagedGrokBuilds: false,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
-    expect(
-      (await packagedDefault.readSettingsProjection()).acpAgents.grok.managedBuilds,
-    ).toBe(false);
-
-    await service.writeConfigPatchTargeted({
-      acpAgents: { grok: { managedBuilds: false } },
-    });
-
-    const tomlOnDisk = fs.readFileSync(configPath, "utf8");
-    expect(tomlOnDisk).toContain("[acp_agents.grok]");
-    expect(tomlOnDisk).toContain("managed_builds = false");
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(false);
-  });
-
-  it("suppresses managed Grok builds only for unpackaged E2E runtimes", () => {
-    const config = {
-      acpAgents: { grok: { managedBuilds: true } },
-    } as Parameters<typeof managedGrokBuildsEnabledForRuntime>[0];
-    const e2eEnv = { PWRAGENT_E2E: "1" };
-
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: false,
-    })).toBe(false);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: true,
-    })).toBe(true);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: {},
-      isPackaged: false,
-    })).toBe(true);
+    expect(retireLegacyDesktopSettings(configPath, "1.6.9").changed).toBe(false);
+    const retired = retireLegacyDesktopSettings(configPath, "1.7.0");
+    expect(retired.changed).toBe(true);
+    expect(retired.retired).toEqual(expect.arrayContaining([
+      "acp_agents.grok.managed_builds",
+      "acp_agents.grok.managed_build_channel",
+    ]));
+    const after = fs.readFileSync(configPath, "utf8");
+    expect(after).toContain("enabled = true");
+    expect(after).not.toContain("managed_builds");
+    expect(after).not.toContain("managed_build_channel");
   });
 
   it("sets CODEX_HOME for the selected Codex auth profile", () => {
@@ -4676,7 +5100,6 @@ describe("DesktopSettingsService", () => {
         })),
       },
       configPath,
-      defaultManagedGrokBuilds: true,
       ensureManagedCodexRuntime,
       env: {},
       resolveActiveManagedGrokCommand,
@@ -4716,7 +5139,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       secretStore: new MemoryDesktopSecretStore(),
     });
@@ -4750,7 +5172,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),
@@ -4785,7 +5206,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),
@@ -5903,6 +6323,23 @@ describe("DesktopSettingsService", () => {
     expect(contents).toContain("codex_config_warnings_dismissed = ");
   });
 
+  it("keeps both Codex warning dismissals when their writes overlap", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const options = { configPath, env: {}, secretStore: new MemoryDesktopSecretStore() };
+    const service = new DesktopSettingsService(options);
+    const original = JSON.stringify(["An earlier warning", "", "", "", ""]);
+    const first = JSON.stringify(["First warning", "", "", "", ""]);
+    const second = JSON.stringify(["Second warning", "", "", "", ""]);
+    await service.writeConfigPatchTargeted({ experimental: { codexConfigWarningsDismissed: [original] } });
+    await Promise.all([first, second].map((id) => service.writeConfigPatchTargeted({
+      experimental: { addCodexConfigWarningDismissal: id },
+    })));
+
+    const restarted = new DesktopSettingsService(options);
+    expect((await restarted.readSettingsProjection()).experimental.codexConfigWarningsDismissed?.value)
+      .toEqual([original, first, second]);
+  });
+
   it("defaults Codex default-mode request_user_input to false and persists it", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
@@ -5948,22 +6385,28 @@ describe("DesktopSettingsService", () => {
     );
   });
 
-  it("defaults tool discovery on and preserves an explicit opt-out without replacing other config", async () => {
+  it.each([false, true])("ignores legacy Codex discovery %s and preserves it for downgrade", async (discovery) => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    fs.writeFileSync(configPath, "# keep this comment\n[experimental]\nmanaged_review = true\n");
+    const original = `[experimental]\n# keep this comment\ncodex_tool_discovery = ${discovery}\nmanaged_review = true\n`;
+    fs.writeFileSync(configPath, original);
     const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect((await service.readSettingsProjection()).experimental.codexToolDiscovery).toEqual({ value: true, source: "default" });
-    expect(service.resolveCodexToolDiscovery()).toBe(true);
-    for (const enabled of [false, true]) {
-      await service.writeConfigPatchTargeted({ experimental: { codexToolDiscovery: enabled } });
-      expect(service.resolveCodexToolDiscovery()).toBe(enabled);
-      expect((await service.readSettingsProjection()).experimental.codexToolDiscovery).toEqual({ value: enabled, source: "config" });
-      const config = fs.readFileSync(configPath, "utf8");
-      expect(config).toContain(`codex_tool_discovery = ${enabled}`);
-      expect(config).toContain("# keep this comment");
-      expect(config).toContain("managed_review = true");
-    }
+    expect((await service.readSettingsProjection()).experimental).not.toHaveProperty("codexToolDiscovery");
+    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+    await service.writeConfigPatchTargeted({ experimental: { researchEnabled: true } });
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).toContain(`codex_tool_discovery = ${discovery}`);
+    expect(saved.match(/pwragent-legacy-settings key=codex_tool_discovery/g)).toHaveLength(1);
+    await service.writeConfigPatchTargeted({ experimental: { researchEnabled: false } });
+    expect(fs.readFileSync(configPath, "utf8").match(/pwragent-legacy-settings key=codex_tool_discovery/g)).toHaveLength(1);
+    expect(saved).toContain("# keep this comment");
+    expect(saved).toContain("managed_review = true");
+    expect(retireLegacyDesktopSettings(configPath, "1.6.9").retired).toEqual([]);
+    expect(retireLegacyDesktopSettings(configPath, "1.7.0-alpha.1").retired).toEqual(["experimental.codex_tool_discovery"]);
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain("codex_tool_discovery");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("managed_review = true");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("# keep this comment");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("research_enabled = false");
   });
 
   it("research is an additive default-off experiment with a targeted config round trip", async () => {
@@ -5982,7 +6425,7 @@ describe("DesktopSettingsService", () => {
     }
   });
 
-  it("research is on exactly when its own setting is on; Codex Tool Discovery never turns it off", async () => {
+  it("resolves Research independently of the retired discovery value", async () => {
     for (const research of [undefined, false, true]) {
       for (const discovery of [undefined, false, true]) {
         const root = createTempRoot();
@@ -5994,33 +6437,108 @@ describe("DesktopSettingsService", () => {
         fs.writeFileSync(configPath, `[experimental]\n${lines.join("\n")}\n`);
         const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
         expect(service.resolveResearchEnabled()).toBe(research === true);
-        expect(service.resolveCodexToolDiscovery()).toBe(discovery ?? true);
       }
     }
   });
 
-  it("defaults Federation resource checkout tools to off and persists the additive flag", async () => {
+  it("persists file outlines independently of Token Miser", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, "[experimental]\ntoken_miser_enabled = true\n");
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    expect((await service.readSettingsProjection()).experimental.fileOutlineEnabled).toEqual({ value: false, source: "default" });
+    for (const enabled of [true, false]) {
+      await service.writeConfigPatchTargeted({ experimental: { fileOutlineEnabled: enabled } });
+      const reopened = open();
+      expect(reopened.readExperimentalConfig().fileOutlineEnabled).toBe(enabled);
+      const { experimental } = await reopened.readSettingsProjection();
+      expect(experimental.fileOutlineEnabled).toEqual({ value: enabled, source: "config" });
+      expect(experimental.tokenMiserEnabled.value).toBe(true);
+    }
+  });
+
+  it.each([
+    { canonical: undefined, legacy: undefined, value: true, source: "default" },
+    { canonical: undefined, legacy: false, value: false, source: "config" },
+    { canonical: undefined, legacy: true, value: true, source: "config" },
+    { canonical: "invalid", legacy: false, value: false, source: "config" },
+    { canonical: "invalid", legacy: "invalid", value: true, source: "default" },
+    { canonical: true, legacy: false, value: true, source: "config" },
+    { canonical: false, legacy: true, value: false, source: "config" },
+  ])("resolves and retains checkout preference with canonical=$canonical and legacy=$legacy", async ({ canonical, legacy, value, source }) => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    const config = [
+      "# existing profile",
+      ...(legacy === undefined ? [] : ["[experimental]", `resource_checkouts_enabled = ${JSON.stringify(legacy)}`]),
+      ...(canonical === undefined ? [] : ["[federation]", `resource_checkouts_enabled = ${JSON.stringify(canonical)}`]),
+      "",
+    ].join("\n");
+    fs.writeFileSync(configPath, config);
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const check = async () => {
+      const service = open();
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(value);
+      expect((await service.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({ value, source });
+    };
+    await check();
+    expect(fs.readFileSync(configPath, "utf8")).toBe(config);
+    expect(retireLegacyDesktopSettings(configPath, "1.7.9").changed).toBe(false);
+    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(
+      legacy === undefined ? [] : ["experimental.resource_checkouts_enabled"],
+    );
+    const retiredConfig = fs.readFileSync(configPath, "utf8");
+    expect(retiredConfig).toContain("# existing profile");
+    expect(retiredConfig).not.toMatch(/\[experimental\]\nresource_checkouts_enabled/);
+    await check();
+  });
+
+  it("persists the Federation resource checkout preference", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
     fs.writeFileSync(configPath, "# keep this comment\n[experimental]\nmanaged_review = true\n");
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect((await service.readSettingsProjection()).experimental.resourceCheckoutsEnabled).toEqual({
-      value: false,
-      source: "default",
-    });
-    expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
-    for (const enabled of [true, false, true]) {
-      await service.writeConfigPatchTargeted({ experimental: { resourceCheckoutsEnabled: enabled } });
-      const reopened = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-      expect((await reopened.readSettingsProjection()).experimental.resourceCheckoutsEnabled).toEqual({
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    for (const enabled of [false, true, false]) {
+      await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
+      expect(service.resolveResourceCheckoutsEnabled()).toBe(enabled);
+      const reopened = open();
+      expect((await reopened.readSettingsProjection()).federation.resourceCheckoutsEnabled).toEqual({
         value: enabled,
         source: "config",
       });
       expect(reopened.resolveResourceCheckoutsEnabled()).toBe(enabled);
-      expect(fs.readFileSync(configPath, "utf8")).toContain(`resource_checkouts_enabled = ${enabled}`);
-      expect(fs.readFileSync(configPath, "utf8")).toContain("# keep this comment");
-      expect(fs.readFileSync(configPath, "utf8")).toContain("managed_review = true");
+      expect(fs.readFileSync(configPath, "utf8")).toBe(
+        `# keep this comment\n[experimental]\nmanaged_review = true\n\n[federation]\nresource_checkouts_enabled = ${enabled}\n`,
+      );
     }
+  });
+
+  it("updates an existing experimental key for downgrades when the Federation setting is saved", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, [
+      "[experimental]",
+      "# keep this operator comment",
+      "resource_checkouts_enabled = false",
+      "[federation]",
+      'resource_checkouts_enabled = "invalid"',
+      "",
+    ].join("\n"));
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    expect(service.resolveResourceCheckoutsEnabled()).toBe(false);
+    for (const enabled of [false, true]) {
+      await service.writeConfigPatchTargeted({ federation: { resourceCheckoutsEnabled: enabled } });
+      const text = fs.readFileSync(configPath, "utf8");
+      expect(text).toContain(`\nresource_checkouts_enabled = ${enabled}\n[federation]\nresource_checkouts_enabled = ${enabled}\n`);
+      expect(text).toContain("# keep this operator comment");
+      expect(text.match(/pwragent-legacy-settings key=resource_checkouts_enabled /g)).toHaveLength(1);
+    }
+    expect(retireLegacyDesktopSettings(configPath, "1.8.0").retired).toEqual(["experimental.resource_checkouts_enabled"]);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(
+      "[experimental]\n# keep this operator comment\n[federation]\nresource_checkouts_enabled = true\n",
+    );
   });
 
   it("defaults managed review to false and persists the additive flag", async () => {

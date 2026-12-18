@@ -72,13 +72,15 @@ it.each([
       params: { threadId: "thread", turnId: "turn", itemId: `call-${calls - 1}`, delta: "x" },
     } }));
   }
+  await waitFor(() => {
+    const live = result.current.entries.find((entry) => entry.type === "activity" && !entry.id.startsWith("hydrated"));
+    expect(live?.type === "activity" && live.details.at(-1)?.command?.output).toBe("xxxx");
+  });
   const reads = replayIdReads;
   const entryReads = replayEntryReads;
   if (process.env.TOOL_OUTPUT_BENCHMARK === "1") {
     process.stdout.write(`${JSON.stringify({ calls, grouped, chunks: 4, replayIdReads: reads, replayEntryReads: entryReads })}\n`);
   }
-  const live = result.current.entries.find((entry) => entry.type === "activity" && !entry.id.startsWith("hydrated"));
-  expect(live?.type === "activity" && live.details.at(-1)?.command?.output).toBe("xxxx");
   expect(reads).toBeLessThanOrEqual(calls * 4);
   expect(entryReads).toBeLessThanOrEqual(calls * 4 * 40);
 

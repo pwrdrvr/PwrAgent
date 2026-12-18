@@ -1,8 +1,11 @@
+import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerBackendKind,
   type AppServerThreadSummary,
   type AppServerThreadTitleSource,
 } from "@pwragent/shared/contracts/normalized-app-server";
+
+export type ThreadWithEnvironmentOptions = AppServerThreadSummary & { codexEnvironmentOptions?: CodexEnvironmentOption[] };
 
 /**
  * Where a piece of thread information came from. Higher-trust sources are not
@@ -12,6 +15,7 @@ import {
  */
 export type ThreadInfoSource =
   | "lifecycle-notification"
+  | "name-notification"
   | "local-rename"
   | "provider-list"
   | "remote-navigation"
@@ -59,6 +63,7 @@ type ThreadInfoSummaryEntry = {
   enriched: boolean;
   observationSequence: number;
   value: AppServerThreadSummary;
+  environmentSource?: AppServerThreadSummary;
 };
 
 type ThreadInfoEntry = {
@@ -72,6 +77,7 @@ type ThreadInfoEntry = {
   identity: ThreadInfoIdentity;
   /** Highest sequence any accepted field on this entry carries. */
   lastObservedSequence: number;
+  lastNameNotificationSequence?: number;
   summary?: ThreadInfoSummaryEntry;
   /**
    * The latest row from a listing that ran directory enrichment, kept in its
@@ -146,6 +152,18 @@ function isUsableTitle(
   return (title?.trim().length ?? 0) > 0;
 }
 
+function projectKnownTitle(
+  thread: AppServerThreadSummary,
+  title: string,
+  titleSource: AppServerThreadTitleSource | undefined,
+): AppServerThreadSummary {
+  return {
+    ...thread,
+    title,
+    titleSource: titleSource ?? (thread.title === title ? thread.titleSource : "derived"),
+  };
+}
+
 /**
  * The process-lifetime record of what PwrAgent knows about each thread it has
  * seen, keyed by thread identity rather than by the shape of the query that
@@ -166,6 +184,7 @@ function isUsableTitle(
  * the render path and unaffected by clock adjustment.
  */
 export class ThreadInfoStore {
+  private readonly environmentProjections = new WeakMap<AppServerThreadSummary, ThreadWithEnvironmentOptions>();
   private readonly entries = new Map<string, ThreadInfoEntry>();
   private readonly summaryInvalidations = new Map<
     string,
@@ -219,6 +238,9 @@ export class ThreadInfoStore {
     // a fallback source from arriving without its title and downgrading a name
     // the store already holds.
     const titleIsUsable = isUsableTitle(observation.title, observation.titleSource);
+    if (observation.source === "name-notification" && titleIsUsable) {
+      entry.lastNameNotificationSequence = Math.max(entry.lastNameNotificationSequence ?? 0, observation.observationSequence);
+    }
     const changed: ThreadInfoFieldName[] = [];
 
     for (const field of TRACKED_FIELDS) {
@@ -313,6 +335,18 @@ export class ThreadInfoStore {
     return info;
   }
 
+  /** Keep a newer local title when this thread was renamed during the read. */
+  projectTitleAfterNameNotification(
+    thread: AppServerThreadSummary,
+    sequence: number,
+  ): AppServerThreadSummary {
+    const entry = this.entries.get(identityKey({ backend: thread.source, threadId: thread.id.trim() }));
+    if (!entry || (entry.lastNameNotificationSequence ?? 0) <= sequence) return thread;
+    const { title, titleSource } = entry.fields;
+    if (!title || title.observationSequence <= sequence) return thread;
+    return projectKnownTitle(thread, title.value, titleSource?.value);
+  }
+
   /**
    * Record the whole row a listing returned, so a later point query about this
    * thread can be answered without walking the collection again.
@@ -327,6 +361,7 @@ export class ThreadInfoStore {
     identity: ThreadInfoIdentity;
     observationSequence: number;
     summary: AppServerThreadSummary;
+    environmentSource?: AppServerThreadSummary;
   }): void {
     const threadId = params.identity.threadId.trim();
     if (!threadId) {
@@ -349,6 +384,7 @@ export class ThreadInfoStore {
       enriched: params.enriched,
       observationSequence: params.observationSequence,
       value: params.summary,
+      environmentSource: params.environmentSource,
     };
     const invalidation = this.summaryInvalidations.get(key);
     if (params.observationSequence <= (invalidation?.observationSequence ?? 0)) {
@@ -375,6 +411,17 @@ export class ThreadInfoStore {
       params.observationSequence,
     );
     this.entries.set(key, entry);
+  }
+
+  /** A saved overlay can copy a live row before or after its picker finishes. */
+  rememberEnvironmentProjection(original: AppServerThreadSummary, projected: ThreadWithEnvironmentOptions): void {
+    this.environmentProjections.set(original, projected);
+  }
+
+  withEnvironmentProjection(row: ThreadWithEnvironmentOptions, source: AppServerThreadSummary = row): ThreadWithEnvironmentOptions {
+    const projected = this.environmentProjections.get(source);
+    if (!projected || projected.codexEnvironmentOptions === row.codexEnvironmentOptions) return row;
+    return row === source ? projected : { ...row, codexEnvironmentOptions: projected.codexEnvironmentOptions };
   }
 
   /**
@@ -430,6 +477,7 @@ export class ThreadInfoStore {
     ) {
       return undefined;
     }
+    summary.value = this.withEnvironmentProjection(summary.value, summary.environmentSource);
     const title = entry.fields.title;
     if (!title) {
       return summary.value;
@@ -452,15 +500,7 @@ export class ThreadInfoStore {
     // here, it describes this title. Otherwise the row's source still applies
     // if the row is talking about the same string, and only a title whose
     // provenance nothing records is reported as `derived`.
-    const titleSource = entry.fields.titleSource?.value
-      ?? (summary.value.title === title.value
-        ? summary.value.titleSource
-        : "derived");
-    return {
-      ...summary.value,
-      title: title.value,
-      titleSource,
-    };
+    return projectKnownTitle(summary.value, title.value, entry.fields.titleSource?.value);
   }
 
   /**

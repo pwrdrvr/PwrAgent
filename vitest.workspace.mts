@@ -101,8 +101,8 @@ const BUDGET_THREAD_ENV = LOCAL_CPU_BUDGET
   ? buildBudgetThreadEnv(LOCAL_CPU_BUDGET.units, process.env)
   : {};
 if (LOCAL_CPU_BUDGET && !process.env.GOMAXPROCS) {
-  // Keep globalSetup tools (such as desktop-main's esbuild Outpost bundle)
-  // within the thread's CPU checkout even when Vitest is invoked directly.
+  // Keep globalSetup tools within the thread's CPU checkout even when Vitest
+  // is invoked directly.
   process.env.GOMAXPROCS = String(LOCAL_CPU_BUDGET.units);
 }
 const DEFAULT_MAX_WORKERS =
@@ -162,6 +162,7 @@ const RENDERER_DOM_TS_TESTS = [
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/html-preview-document.test.ts",
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/interactive-svg-document.test.ts",
   "apps/desktop/src/renderer/src/features/thread-detail/__tests__/token-miser-savings-layout.test.ts",
+  "apps/desktop/src/renderer/src/lib/__tests__/appearance-bootstrap-parity.property.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/appearance.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/bundled-font-preload.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/copy-image.test.ts",
@@ -169,6 +170,7 @@ const RENDERER_DOM_TS_TESTS = [
   "apps/desktop/src/renderer/src/lib/__tests__/diagram-image.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/keyboard-accel.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/load-image-blob.test.ts",
+  "apps/desktop/src/renderer/src/lib/__tests__/local-fonts.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/mermaid-runtime.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/nerd-font-fallback.test.ts",
   "apps/desktop/src/renderer/src/lib/__tests__/tildify-path.test.ts",
@@ -189,6 +191,17 @@ export default defineConfig({
   test: {
     ...(DEFAULT_MAX_WORKERS !== undefined ? { maxWorkers: DEFAULT_MAX_WORKERS } : {}),
     projects: [
+      {
+        test: {
+          name: "evals",
+          env: SANDBOX_ENV,
+          pool: "threads",
+          globals: true,
+          testTimeout: Math.max(TEST_TIMEOUT_MS, 15_000),
+          environment: "node",
+          include: ["evals/**/__tests__/**/*.test.{ts,mjs}"],
+        },
+      },
       {
         test: {
           name: "messaging",
@@ -235,6 +248,19 @@ export default defineConfig({
       },
       {
         test: {
+          name: "federation",
+          env: SANDBOX_ENV,
+          pool: "threads",
+          globals: true,
+          testTimeout: TEST_TIMEOUT_MS,
+          environment: "node",
+          // Suites sit in per-module `__tests__` folders (pwf3/, pwf3-crypto/).
+          // No other project includes packages/federation, so each runs once.
+          include: ["packages/federation/src/**/__tests__/**/*.test.ts"]
+        }
+      },
+      {
+        test: {
           name: "desktop-main",
           pool: DESKTOP_MAIN_POOL,
           globals: true,
@@ -249,20 +275,20 @@ export default defineConfig({
             "scripts/**/*.test.mjs",
             ".agents/skills/codex-rollout-forensics/tests/**/*.test.mjs",
             "apps/desktop/scripts/**/*.test.mjs",
+            "packages/sqlite-storage/src/**/__tests__/**/*.test.ts",
             "apps/desktop/src/main/__tests__/**/*.test.ts",
             "apps/desktop/src/main/agent-tools/__tests__/**/*.test.ts",
+            "apps/desktop/src/main/factory/__tests__/**/*.test.ts",
             "apps/desktop/src/preload/__tests__/**/*.test.ts",
             "apps/desktop/src/shared/__tests__/**/*.test.ts"
           ],
-          // Machine-level cold starts, paid once per run so neither is billed
-          // to whichever test file happens to reach it first.
+          // Cold starts and fixtures that need to be ready before workers run.
           globalSetup: [
-            // Outpost consumers import its published JavaScript, whose bundle
-            // must exist before workers start, regardless of test selection.
-            "apps/desktop/src/test-setup/outpost-build.ts",
             // The conformance shard needs both real owner bundles before its
             // workers start, outside the suite's test and hook deadlines.
             "apps/desktop/src/test-setup/owner-conformance-fixtures.ts",
+            // Selected oracle suites share run-owned bundles and evidence.
+            "apps/desktop/src/test-setup/desktop-oracle-fixtures.ts",
             // Windows only in effect: warms the Job-object wrapper that owns
             // `git worktree remove` so its one-time PowerShell + helper-compile
             // cold start is not billed to whichever test reaches it first.
@@ -290,11 +316,16 @@ export default defineConfig({
             // instead of a temporary directory or repository.
             "apps/desktop/src/main/__tests__/setup/checkout-git-spawn-guard.ts",
             "apps/desktop/src/main/__tests__/setup/owner-host-fixture.ts",
+            // Keeps link opens on each test's Electron `shell` mock on Linux.
+            "apps/desktop/src/main/__tests__/setup/electron-link-opener.ts",
             // Fails a test that makes a real outbound HTTP request — the step
             // that runs *before* the probe the guard above catches.
             "apps/desktop/src/test-setup/outbound-fetch-guard.ts",
             // Serves each new on-disk StateDb from a migrated copy.
             "apps/desktop/src/test-setup/state-db-template.ts",
+            // Routes `windowsJobLauncherPath()` to the run-owned compiled
+            // Windows Job launcher fixture when selected by the shard.
+            "apps/desktop/src/test-setup/windows-job-launcher-fixture.ts",
           ],
           // Inline @pwrdrvr/codex-discovery so vitest transforms it. Without
           // this, the kit's bundled `import { spawn } from "child_process"`

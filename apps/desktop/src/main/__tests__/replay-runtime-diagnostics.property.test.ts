@@ -22,21 +22,22 @@ afterEach(() => {
 });
 
 describe("replay main-process timing bridge", () => {
-  it("exposes the rings exactly when E2E=1, a replay fixture exists, and the app is unpackaged", () => {
+  it("exposes timing only to unpackaged benchmark or fixture runs", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-timing-"));
     const fixture = path.join(root, "replay.fixture.json");
     fs.writeFileSync(fixture, JSON.stringify({ metadata: { backend: "codex", scenario: "timing" }, steps: [] }));
     try {
       fc.assert(fc.property(
-        fc.constantFrom(undefined, "", "0", "true", "1", " 1 "), fc.boolean(), fc.boolean(),
-        (e2e, hasFixture, isPackaged) => {
+        fc.constantFrom(undefined, "", "0", "true", "1", " 1 "), fc.boolean(), fc.boolean(), fc.boolean(),
+        (e2e, hasFixture, isPackaged, liveBenchmark) => {
           delete globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__;
           vi.stubEnv("PWRAGENT_E2E", e2e);
+          vi.stubEnv("PWRAGENT_E2E_MAIN_PROCESS_TIMING", liveBenchmark ? "1" : undefined);
           vi.stubEnv("PWRAGENT_REPLAY_FIXTURE_PATH", hasFixture ? fixture : "");
           electron.app.isPackaged = isPackaged;
           createReplayClientsFromEnv();
           const snapshot = readTimingBridge();
-          if (e2e !== "1" || !hasFixture || isPackaged) {
+          if (isPackaged || (!liveBenchmark && (e2e !== "1" || !hasFixture))) {
             expect(snapshot).toBeUndefined();
           } else {
             expect(snapshot).toBeTypeOf("function");
@@ -51,7 +52,7 @@ describe("replay main-process timing bridge", () => {
             expect(JSON.stringify(timing)).not.toContain("request-text");
           }
         },
-      ), { examples: [["1", true, false], ["1", true, true], ["1", false, false]] });
+      ), { examples: [["1", true, false, false], ["1", true, true, true], ["1", false, false, false], [undefined, false, false, true]] });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

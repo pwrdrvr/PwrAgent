@@ -255,7 +255,7 @@ describe("status pulse wiring", () => {
     // pulsing dot happens to be mounted.
     const sites = sourceFiles(rendererSrc)
       .filter((file) => !file.endsWith(path.join("lib", "status-pulse.ts")))
-      .filter((file) => /status-dot--blink|rail-chip__dot--blink|pr-chip__dot/.test(readFileSync(file, "utf8")));
+      .filter((file) => /status-dot--blink|rail-chip__dot--blink|pr-chip__dot|turn-outline__pulse/.test(readFileSync(file, "utf8")));
     expect(sites.length).toBeGreaterThanOrEqual(10);
     const unwired = sites
       .filter((file) => !/\b(?:statusPulseRef|ensureStatusPulse)\b/.test(readFileSync(file, "utf8")))
@@ -268,7 +268,7 @@ describe("status pulse wiring", () => {
       .replace(/\/\*[\s\S]*?\*\//g, "");
     expect(css).not.toMatch(/status-blink/);
     expect(css).not.toMatch(
-      /(?:\.status-dot--blink|\.rail-chip__dot--blink|\.pr-chip--checks-running\s+\.pr-chip__dot)[^{}]*\{[^}]*\banimation\b/,
+      /(?:\.status-dot--blink|\.rail-chip__dot--blink|\.pr-chip--checks-running\s+\.pr-chip__dot|\.turn-outline__pulse)[^{}]*\{[^}]*\banimation\b/,
     );
   });
 });

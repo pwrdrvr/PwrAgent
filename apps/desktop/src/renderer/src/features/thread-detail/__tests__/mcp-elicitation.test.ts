@@ -402,7 +402,7 @@ describe("MCP elicitation helpers", () => {
   });
 
   it("shows long names and structured arguments while redacting nested credentials", () => {
-    const name = "pwragent-hosted-sandboxer-smoke-fixture";
+    const name = "pwragent-boat-smoke-fixture";
     expect(redactDisplayValue(name, { key: "name" })).toBe(name);
     expect(redactDisplayValue("Bearer private-value", { key: "name" })).toBe("[redacted]");
     expect(redactDisplayValue("short-secret", { key: "api_key" })).toBe("[redacted]");
@@ -542,5 +542,88 @@ describe("MCP elicitation helpers", () => {
       email: "pat@example.com",
       note: " as typed ",
     });
+  });
+
+  it.each(["openai/form", "openaiForm"] as const)(
+    "normalizes Codex %s elicitation mode to form",
+    (rawMode) => {
+      const state = createMcpElicitationState(
+        buildRequest({
+          mode: rawMode as unknown as "form",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              branch: { type: "string", title: "Branch" },
+            },
+            required: ["branch"],
+          },
+        }),
+      );
+
+      expect(state).toBeDefined();
+      expect(state?.mode).toBe("form");
+      expect(state?.purpose).toBe("form");
+      expect(state?.form?.fields).toHaveLength(1);
+    },
+  );
+
+  it("classifies Codex cua_repl computer-use elicitation as tool-approval with metadata", () => {
+    const state = createMcpElicitationState(
+      buildRequest({
+        serverName: "cua_repl",
+        message: "Allow Computer Use to control Safari?",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          connector_id: "computer-use",
+          connector_name: "Computer Use",
+          persist: ["session", "always"],
+          riskLevel: "high",
+          subtitle: "Grants mouse and keyboard access to Safari.",
+          tool_params: { app: "com.apple.Safari" },
+          tool_params_display: [
+            { name: "app", display_name: "App", value: "Safari" },
+          ],
+        },
+      }),
+    );
+
+    expect(state).toBeDefined();
+    expect(state?.purpose).toBe("tool-approval");
+    expect(state?.computerUse).toEqual({
+      appId: "com.apple.Safari",
+      appName: "Safari",
+      riskLevel: "high",
+      warning: "Grants mouse and keyboard access to Safari.",
+    });
+    expect(readMcpApprovalPersistence(state!)).toEqual(["session", "always"]);
+  });
+
+  it("allows Codex cua_repl computer-use elicitations without requestedSchema as an empty form", () => {
+    const state = createMcpElicitationState(
+      buildRequest({
+        serverName: "cua_repl",
+        message: "Allow Computer Use to control Safari?",
+        mode: "openai/form" as "form",
+        requestedSchema: undefined,
+        _meta: {
+          connector_id: "computer-use",
+          tool_params: { app: "com.apple.Safari" },
+        },
+      }),
+    );
+
+    expect(state).toBeDefined();
+    expect(state?.purpose).toBe("tool-approval");
+    expect(state?.form).toEqual({ empty: true, fields: [] });
+
+    // Non-cua_repl form requests without requestedSchema still return undefined.
+    const genericMissingSchema = createMcpElicitationState(
+      buildRequest({
+        serverName: "github",
+        message: "Provide input",
+        requestedSchema: undefined,
+      }),
+    );
+    expect(genericMissingSchema).toBeUndefined();
   });
 });

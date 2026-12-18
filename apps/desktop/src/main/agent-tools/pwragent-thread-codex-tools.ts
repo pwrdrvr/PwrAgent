@@ -15,6 +15,7 @@ import {
 } from "./agent-tool-router.js";
 import {
   buildPwrAgentThreadToolRouter,
+  PWRAGENT_ONLY_THREAD_OPERATIONS,
   type PwrAgentThreadInspectionHandler,
 } from "./pwragent-thread-agent-tools.js";
 
@@ -25,7 +26,9 @@ export function isPwrAgentThreadDynamicToolCall(
   tool: PwrAgentThreadInspectionOperationName;
 } {
   return (
-    (call.namespace === PWRAGENT_THREAD_TOOL_NAMESPACE && call.tool !== "rename_current_thread") ||
+    (call.namespace === PWRAGENT_THREAD_TOOL_NAMESPACE
+      && call.tool !== "rename_current_thread"
+      && !PWRAGENT_ONLY_THREAD_OPERATIONS.has(call.tool as PwrAgentThreadInspectionOperationName)) ||
     (call.namespace === PWRAGENT_TOOL_NAMESPACE &&
       PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES.includes(
         call.tool as PwrAgentThreadInspectionOperationName,

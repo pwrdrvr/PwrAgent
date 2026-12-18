@@ -90,6 +90,69 @@ describe("observable messaging access protocol", () => {
     }), { numRuns: 25 });
   });
 
+  it("requires current create, remote scope and Full Access grants independently", async () => {
+    const f = await fixture();
+    try {
+      const context = { backend: "codex" as const, threadId: "fixture-thread", turnId: "fixture-turn",
+        causalMessagingSource: f.source.ref };
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      const required = ["thread.new", "federation.remote_control", "thread.execution.full_access"] as const;
+      for (const warningPolicy of ["never", "always"] as const) {
+        for (const allowEscalation of [true, false]) {
+          f.controllerOptions.fullAccessControls = { allowThreadResume: true, allowEscalation, warningPolicy };
+          for (let mask = 0; mask < 2 ** required.length; mask++) {
+            f.policy.named = new Set(["message.reply", "tools.thread_inspection", ...required.filter((_, i) => mask & (1 << i))]);
+            const check = { ...context, category: "federation_placement" as const };
+            const discovery = await f.controller.authorizeRetainedTool(context, { ...check, tool: "list_federation_instances" });
+            const create = await f.controller.authorizeRetainedTool(context, { ...check, tool: "create_instance_thread",
+              arguments: { instanceId: "peer", executionMode: "full-access" } });
+            expect({ mask, warningPolicy, allowEscalation, discovery: discovery.allowed, create: create.allowed }).toEqual({
+              mask, warningPolicy, allowEscalation, discovery: Boolean(mask & 2),
+              create: mask === 7 && allowEscalation && warningPolicy === "never",
+            });
+          }
+        }
+      }
+    } finally { await f.close(); }
+  });
+
+  it("refuses a retained placement when the binding is revoked during the Full Access policy read", async () => {
+    const f = await fixture();
+    try {
+      f.policy.named = new Set(["thread.new", "federation.remote_control", "thread.execution.full_access"]);
+      f.controllerOptions.adapter.retainedSourceConnectionId = () => "fixture-connection";
+      f.controllerOptions.adapter.authorizeRetainedSource = async () => true;
+      f.controllerOptions.fullAccessControls = async () => {
+        await f.store.revokeBinding({ bindingId: "fixture-binding", revokedAt: 2_000 });
+        return { allowEscalation: true, allowThreadResume: true, warningPolicy: "never" };
+      };
+      const context = { backend: "codex" as const, threadId: "fixture-thread", turnId: "fixture-turn",
+        causalMessagingSource: f.source.ref };
+      expect(await f.controller.authorizeRetainedTool(context, { ...context, category: "federation_placement", tool: "create_instance_thread",
+        arguments: { instanceId: "peer", executionMode: "full-access" } })).toMatchObject({ owns: true, allowed: false });
+    } finally { await f.close(); }
+  });
+
+  it("admits a live Discord Agent only while its actor and route authorize placement", async () => {
+    const f = await fixture("discord", false, "default-agent");
+    try {
+      f.policy.named = new Set(["message.reply", "tools.thread_inspection", "federation.remote_control", "thread.new", "thread.execution.full_access"]);
+      f.controllerOptions.fullAccessControls = { allowEscalation: true, allowThreadResume: true, warningPolicy: "never" };
+      await f.controller.handleInboundEvent(f.event());
+      expect(f.starts).toHaveLength(1);
+      expect(f.starts[0]?.messageOrigin?.causalMessagingSource).toBeUndefined();
+      const context = { backend: "codex" as const, threadId: "fixture-thread", turnId: "fixture-turn-1" };
+      const check = { ...context, category: "federation_placement" as const, tool: "create_instance_thread",
+        arguments: { instanceId: "peer", executionMode: "full-access" } };
+      expect(await f.controller.authorizeRetainedTool(context, check)).toMatchObject({ owns: true, allowed: true });
+      f.policy.named.delete("thread.execution.full_access");
+      expect(await f.controller.authorizeRetainedTool(context, check)).toMatchObject({ owns: true, allowed: false });
+      await f.finish("completed");
+      expect(await f.controller.authorizeRetainedTool(context, check)).toMatchObject({ owns: false, allowed: false });
+    } finally { await f.close(); }
+  });
+
   it("verifies retained connection and current binding after provider authorization yields", async () => {
     await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom("valid", "revoked", "rebound", "provider-denied", "unknown", "connection"), async (scheduler, outcome) => {
       const f = await fixture();

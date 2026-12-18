@@ -20,6 +20,13 @@ Read this before changing desktop configuration, profiles, runtime storage, deve
 - Instances running the same PwrAgent version can share one profile database.
 - Do not add a lock file for this database.
 
+`PWRAGENT_HOME` selects PwrAgent state. Codex keeps its own home and thread
+inventory. The unpackaged Electron app skips automatic checkout hibernation,
+including when the profile enables hibernation. For development checks that
+exercise hibernation, use a disposable Codex inventory and run **Sweep now** in
+Worktrees or review the checkouts in **Thread Maintenance**. A **Sweep now**
+request received during an automatic sweep runs after it finishes.
+
 ### Sharing a profile across versions
 
 Quit every instance using a profile before opening it with a different
@@ -91,6 +98,52 @@ provider-wide threshold also covers model switches within one process. A
 context setting is installed on the primary process or another provider, and
 the local stream idle timeout remains 15 minutes.
 
+### PwrAgent auto-compaction
+
+By default, a `[[models.auto_compaction]]` rule uses only its context budget
+and percentage. Registering a dependency wait, completing a turn, or nearing
+prompt-cache expiry cannot lower that threshold. A provider may also manage
+its own context independently.
+
+Two optional rule fields enable earlier compaction independently.
+
+- `pre_sleep_min_tokens` sets a token minimum for compaction when a thread
+  enters a dependency wait. It has no default.
+- `idle_before_cache_expiry = true` enables a warm-cache timer. Only this
+  timer uses `idle_min_tokens`. Setting the timer does not opt into waits.
+
+Older versions copied the Gemini default's five-minute TTL, two-minute lead,
+and 150,000-token minimum into Antigravity `gemini-*` overrides on save.
+PwrAgent treats this exact combination as inherited. To explicitly enable
+that timer, omit the TTL and let PwrAgent infer it from Gemini.
+
+### Network proxy
+
+`[network.proxy]` in `config.toml` (Settings → Network & Proxy) sets the
+outbound proxy for every process PwrAgent starts from the shared host spawn
+environment: Codex, Claude, ACP agents, local MCP servers, terminals and setup
+commands. The shared module is
+[`packages/shared/src/network-proxy.ts`](../packages/shared/src/network-proxy.ts).
+
+- `mode = "system"` (default) passes the login shell's proxy variables through.
+  `"manual"` replaces them with `http_proxy`, `https_proxy` and `all_proxy`.
+  `"none"` removes them.
+- Whenever a proxy remains, `localhost`, `127.0.0.1` and `::1` lead `NO_PROXY`.
+  PwrAgent's MCP gateway, IPC endpoint and same-machine Federation peers
+  listen on loopback, so they are never proxied. Do not remove this merge.
+- Variables are set in both casings, except on Windows, where names are
+  case-insensitive and only the uppercase name is set.
+- A URL keeps at most a user name. Its password is a secret
+  (`networkHttpProxyPassword`, `networkHttpsProxyPassword`,
+  `networkAllProxyPassword`) and is joined in only when the child environment
+  is built. The writer refuses a URL that carries a password.
+- The main logger, Codex and ACP stderr previews and Claude error messages
+  pass through `redactUrlCredentials`.
+- Running processes keep the environment they started with. The settings
+  apply to processes started after a save.
+
+The table is additive: no older shape exists, so there is no legacy key.
+
 ### Dev-only env vars
 
 These variables are for development only.
@@ -121,7 +174,9 @@ These variables are for development only.
 
 `PWRAGENT_DEV_SQLITE_WRITE_METRICS=1`
 
-- Count process-level SQLite commits, statements, rows, WAL growth, and table activity.
+- Count committed WAL frames and bytes, prepared DML attempts, and the logical
+  write counters used by test budgets.
+- Use `PWRAGENT_DEV_SQLITE_WRITE_METRICS=0` to opt out of desktop E2E collection.
 - `StateDb.open` installs the metrics wrapper after schema setup.
 - Set `PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE=<path>` to select an output file.
 - The metrics file gets one JSON line of totals for each source.

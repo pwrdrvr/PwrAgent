@@ -53,6 +53,7 @@ vi.mock("../shell/native-appearance", () => ({
 }));
 vi.mock("../shell/auxiliary-window-chrome", () => ({
   auxiliaryWindowChromeOptions: () => ({ frame: true }),
+  e2eLargerThanScreenOption: () => ({ enableLargerThanScreen: false }),
   hideAuxiliaryWindowMenuBar: vi.fn(),
   registerAuxiliaryWindowTitle: vi.fn(),
   showAndFocusAuxiliaryWindow: vi.fn(),

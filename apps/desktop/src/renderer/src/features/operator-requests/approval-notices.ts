@@ -7,12 +7,21 @@ import {
   type ThreadTodo,
   type ThreadTodoCiApproval,
 } from "@pwragent/shared/contracts/thread-todos";
+import {
+  extractPendingRequestApprovalWarnings,
+  readPendingRequestBlockedPath,
+  readPendingRequestBypassSandbox,
+  readPendingRequestDistinctReason,
+  readPendingRequestNetworkTarget,
+  SANDBOX_BYPASS_APPROVAL_WARNING,
+  splitPendingRequestWarnings,
+} from "@pwragent/shared/pending-request-response";
 import { openExternalUrl } from "../../lib/open-external-url";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { approvalDisplayCommand } from "../thread-detail/approval-display-command";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import type { TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
-import { confirmCiApprovalText, threadTodoCiApprovals } from "../thread-todos/thread-todo-ci-approval";
+import { ciApprovalCheckText, threadTodoCiApprovals } from "../thread-todos/thread-todo-ci-approval";
 import {
   APPROVAL_STILL_OPEN_MESSAGE,
   approvalChoices,
@@ -160,29 +169,92 @@ function approvalNoticeText(
         : {}),
     };
   }
-  const acpMcpToolName = wait.request?.params.acpMcpToolName;
+  const params = wait.request?.params;
+  const warnings = params ? extractPendingRequestApprovalWarnings(params) : [];
+  const bypassSandbox = params ? readPendingRequestBypassSandbox(params) : false;
+  const blockedPath = params ? readPendingRequestBlockedPath(params) : undefined;
+  const networkTarget = params ? readPendingRequestNetworkTarget(params) : undefined;
+  const acpMcpToolName = params?.acpMcpToolName;
   if (acpMcpToolName) {
+    const promptBody = splitPendingRequestWarnings(params?.prompt).body;
+    const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+    const message = promptBody || distinctReason || "The agent wants to use an MCP tool.";
     return {
-      message: wait.request?.params.prompt || "The agent wants to use an MCP tool.",
-      facts: [{ label: "MCP tool", value: acpMcpToolName }],
+      message,
+      facts: [
+        { label: "MCP tool", value: acpMcpToolName },
+        ...approvalNoticeMetadataFacts({ warnings, bypassSandbox, blockedPath, networkTarget, shownMessage: message }),
+      ],
     };
   }
-  const command = wait.request ? approvalDisplayCommand(wait.request.params) : "";
+  const command = params ? approvalDisplayCommand(params) : "";
   if (command) {
+    const distinctReason = params ? readPendingRequestDistinctReason(params, command) : undefined;
+    const message = distinctReason || warnings[0] || "The agent wants to run a command.";
     return {
-      message: "The agent wants to run a command.",
-      facts: [{ label: "Command", value: command }],
+      message,
+      facts: [
+        { label: "Command", value: command },
+        ...approvalNoticeMetadataFacts({ warnings, bypassSandbox, blockedPath, networkTarget, shownMessage: message }),
+      ],
     };
   }
   if (wait.request?.method === "item/fileChange/requestApproval") {
-    const reason = wait.request.params.reason;
+    const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+    const message = distinctReason || warnings[0] || "The agent wants to apply file changes.";
+    const facts = approvalNoticeMetadataFacts({
+      warnings,
+      bypassSandbox,
+      blockedPath,
+      networkTarget,
+      shownMessage: message,
+    });
     return {
-      message: typeof reason === "string" && reason.trim()
-        ? reason.trim()
-        : "The agent wants to apply file changes.",
+      message,
+      ...(facts.length > 0 ? { facts } : {}),
     };
   }
-  return { message: wait.title };
+  const distinctReason = params ? readPendingRequestDistinctReason(params) : undefined;
+  const message = distinctReason || warnings[0] || wait.title;
+  const facts = approvalNoticeMetadataFacts({
+    warnings,
+    bypassSandbox,
+    blockedPath,
+    networkTarget,
+    shownMessage: message,
+  });
+  return {
+    message,
+    ...(facts.length > 0 ? { facts } : {}),
+  };
+}
+
+function approvalNoticeMetadataFacts(input: {
+  warnings: readonly string[];
+  bypassSandbox: boolean;
+  blockedPath?: string;
+  networkTarget?: string;
+  shownMessage: string;
+}): Array<{ label: string; value: string }> {
+  const facts: Array<{ label: string; value: string }> = [];
+  const normalizedShown = input.shownMessage.trim().replace(/\s+/g, " ");
+  for (const warning of input.warnings) {
+    if (warning.trim().replace(/\s+/g, " ") === normalizedShown) {
+      continue;
+    }
+    if (input.bypassSandbox && warning === SANDBOX_BYPASS_APPROVAL_WARNING) {
+      facts.push({ label: "Sandbox", value: "Outside sandbox" });
+    } else {
+      facts.push({ label: "Warning", value: warning });
+    }
+  }
+  if (input.blockedPath) {
+    facts.push({ label: "Path", value: input.blockedPath });
+  }
+  if (input.networkTarget) {
+    facts.push({ label: "Network", value: input.networkTarget });
+  }
+  return facts;
 }
 
 /**
@@ -199,36 +271,79 @@ type CiApprovalNoticeReview = {
   onApprove: () => void;
 };
 
+const CI_APPROVAL_WAITING = "GitHub holds this run until a reviewer approves it.";
+const CI_APPROVAL_RUNNING = "Approving…";
+/** Repository, Run, Environments, Ref and Commit. */
+const CI_APPROVAL_FACT_ROWS = 5;
+
+/**
+ * The question Approve asks. The facts below it name the repository, run,
+ * attempt and commit, so the question names only what it opens.
+ */
+function confirmCiApprovalNoticeText(approval: ThreadTodoCiApproval, remote: boolean): string {
+  return `Approve ${approval.environments.join(", ")} for this run? ${ciApprovalCheckText(remote)}`;
+}
+
+/**
+ * Every text a deployment notice can show before a refusal arrives. A notice
+ * that cannot approve never changes state, so a refusal it already carries is
+ * sized in full rather than cut to the waiting line.
+ */
+function ciApprovalNoticeTexts(todo: ThreadTodo, approval: ThreadTodoCiApproval, approvable: boolean): string[] {
+  if (approvable) {
+    return [CI_APPROVAL_WAITING, confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined), CI_APPROVAL_RUNNING];
+  }
+  return todo.error ? [CI_APPROVAL_WAITING, todo.error] : [CI_APPROVAL_WAITING];
+}
+
+/**
+ * A deployment notice keeps one shape from the gate's arrival to its
+ * approval, as the stack's other long-lived notices do. Approve used to
+ * widen the card and add three lines of question, and the running
+ * state took them away again, so the card's top edge and Approve itself
+ * jumped at each click. The card takes the stack's width, its text holds
+ * the height of the longest of `texts` (every deployment notice's, so paging
+ * does not resize it either), each fact is one line, the button beside
+ * Approve is as wide as Review on GitHub or Cancel, whichever it shows, and
+ * Approve keeps its slot, disabled, while the approval runs.
+ */
 function toCiApprovalNotice(
   key: string,
   todo: ThreadTodo,
   approval: ThreadTodoCiApproval,
   titleFor: ApprovalNoticeInput["threadTitleForKey"],
+  texts: readonly string[],
   onHide: () => void,
   onHideAll: () => void,
   review?: CiApprovalNoticeReview,
 ): AppNoticeToastNotice {
   const ownerTitle = todo.threadTitle?.trim();
   const github = { label: "Review on GitHub", onClick: () => openExternalUrl(approval.url) };
+  // Confirming swaps this button for Cancel. Both take the wider one's width,
+  // so the footer wraps the same way and Approve stays where it was clicked.
+  const secondaryLabels = ["Review on GitHub", "Cancel"];
   const refusal = review?.error ?? todo.error;
   return {
     id: approvalNoticeId(key),
     // The one-shot watch saved a milestone. GitHub has the current gate state.
     title: "Deployment approval gate reached",
     message: review?.confirming
-      ? confirmCiApprovalText(approval, todo.federationTarget !== undefined)
-      : `${approval.repository} run #${approval.runId}`,
+      ? confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined)
+      : CI_APPROVAL_WAITING,
     tone: "warning",
     autoDismiss: false,
     facts: [
+      { label: "Repository", value: approval.repository },
+      { label: "Run", value: `#${approval.runId}${approval.attempt ? `, attempt ${approval.attempt}` : ""}` },
       { label: "Environments", value: approval.environments.join(", ") },
       ...(approval.ref ? [{ label: "Ref", value: approval.ref }] : []),
-      ...(approval.attempt ? [{ label: "Attempt", value: String(approval.attempt) }] : []),
       ...(approval.headSha ? [{ label: "Commit", value: approval.headSha.slice(0, 12) }] : []),
     ],
+    fixedShape: { factRows: CI_APPROVAL_FACT_ROWS, texts },
+    // The question outranks an earlier refusal: Approve asks it again.
     ...(review?.running
-      ? { status: { label: "Approving…", state: "progress" as const } }
-      : refusal ? { status: { label: refusal, state: "error" as const } } : {}),
+      ? { status: { label: CI_APPROVAL_RUNNING, state: "progress" as const } }
+      : refusal && !review?.confirming ? { status: { label: refusal, state: "error" as const } } : {}),
     threadLink: {
       backend: todo.backend,
       threadId: todo.threadId,
@@ -237,13 +352,16 @@ function toCiApprovalNotice(
       ...(todo.federationTarget ? { instanceId: todo.federationTarget.instanceId } : {}),
     },
     actions: !review ? [{ ...github, tone: "primary" }]
-      : review.running ? [{ ...github, tone: "secondary" }]
+      : review.running ? [
+          { ...github, tone: "secondary", labels: secondaryLabels },
+          { label: "Approve", tone: "primary", onClick: () => {}, disabled: true },
+        ]
       : review.confirming ? [
-          { label: "Cancel", tone: "secondary", onClick: review.onCancel },
+          { label: "Cancel", tone: "secondary", onClick: review.onCancel, labels: secondaryLabels },
           { label: "Approve", tone: "primary", onClick: review.onApprove },
         ]
       : [
-          { ...github, tone: "secondary" },
+          { ...github, tone: "secondary", labels: secondaryLabels },
           { label: "Approve", tone: "primary", onClick: review.onConfirm },
         ],
     dismissLabel: "Hide notice. The reminder stays in To-dos.",
@@ -359,37 +477,43 @@ export function useApprovalNotices(
           });
       }
     : undefined, [respond, setAnswer]);
-  return useMemo(
-    () => [
+  return useMemo(() => {
+    const shownCiApprovals = ciApprovals.filter(({ key }) => !hiddenKeys.has(key)).map((entry) => ({
+      ...entry,
+      approvable: reviewCiDeployment !== undefined
+        && threadTodoCiDeploymentReviewRequest(entry.todo, entry.approval) !== undefined,
+    }));
+    const ciTexts = [...new Set(shownCiApprovals.flatMap(({ todo, approval, approvable }) =>
+      ciApprovalNoticeTexts(todo, approval, approvable)))];
+    return [
       ...buildApprovalNotices({
         waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
-      ...ciApprovals.filter(({ key }) => !hiddenKeys.has(key))
-        .map(({ key, todo, approval }) => toCiApprovalNotice(key, todo, approval, threadTitleForKey, () => hide([key]), onHideAll,
-          reviewCiDeployment && threadTodoCiDeploymentReviewRequest(todo, approval)
-            ? {
-                confirming: confirmingKey === key,
-                running: runningTodoIds.has(todo.id),
-                ...(ciErrors.has(key) ? { error: ciErrors.get(key) } : {}),
-                onConfirm: () => {
-                  setCiError(key, undefined);
-                  setConfirmingKey(key);
-                },
-                onCancel: () => setConfirmingKey(undefined),
-                onApprove: () => {
-                  setConfirmingKey(undefined);
-                  void reviewCiDeployment(todo, approval).catch((cause: unknown) => {
-                    const reason = cleanComposerErrorMessage(cause instanceof Error ? cause.message : String(cause));
-                    setCiError(key, `Could not approve: ${reason}`);
-                  });
-                },
-              }
-            : undefined)),
-    ],
-    [
-      waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
-      onAnswer, answers, ciApprovals, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
-    ],
-  );
+      ...shownCiApprovals.map(({ key, todo, approval, approvable }) => toCiApprovalNotice(key, todo, approval,
+        threadTitleForKey, ciTexts, () => hide([key]), onHideAll,
+        approvable && reviewCiDeployment
+          ? {
+              confirming: confirmingKey === key,
+              running: runningTodoIds.has(todo.id),
+              ...(ciErrors.has(key) ? { error: ciErrors.get(key) } : {}),
+              onConfirm: () => {
+                setCiError(key, undefined);
+                setConfirmingKey(key);
+              },
+              onCancel: () => setConfirmingKey(undefined),
+              onApprove: () => {
+                setConfirmingKey(undefined);
+                void reviewCiDeployment(todo, approval).catch((cause: unknown) => {
+                  const reason = cleanComposerErrorMessage(cause instanceof Error ? cause.message : String(cause));
+                  setCiError(key, `Could not approve: ${reason}`);
+                });
+              },
+            }
+          : undefined)),
+    ];
+  }, [
+    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
+    onAnswer, answers, ciApprovals, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
+  ]);
 }

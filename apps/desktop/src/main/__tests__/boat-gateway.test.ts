@@ -12,7 +12,6 @@ import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-g
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import type { McpStdioSecretVault } from "../mcp-connections/mcp-stdio-secret-vault";
 import { FAKE_HOST_KEY, fakeTunnelRuntime } from "./helpers/boat-tunnel-fake";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 
 /**
  * Boat end to end through the gateway: a pasted key is checked and vaulted,
@@ -167,7 +166,6 @@ function harness(boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-boat-gateway-"));
   directories.push(directory);
   const registry = new McpConnectionRegistry({ configPath: path.join(directory, "config.toml") });
-  registry.setSandboxerTransport("local_cli");
   const stored = new Map<string, Record<string, string>>();
   const stdioSecrets = {
     read: async (connectionId: string) => stored.get(connectionId) ?? {},
@@ -193,7 +191,6 @@ function harness(boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: 
   };
   const tunnels = fakeTunnelRuntime();
   const service = new McpConnectionGatewayService({
-    sandboxer: sandboxerStub(),
     registry,
     settings: {
       clearMcpConnectionCredentials: vi.fn(async () => undefined),

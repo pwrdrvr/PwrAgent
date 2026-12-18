@@ -1,3 +1,4 @@
+import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +42,8 @@ import { createFederationAgentToolsHandler } from "../federation/federation-agen
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { mountCreatedThreadOnTurnViewers, TurnInputViewers } from "../federation/turn-input-viewers";
+import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 
 const localHostInfo: FederationHostInfo = {
   platform: "darwin",
@@ -102,6 +105,272 @@ function buildSnapshot(
     ...overrides,
   } as NavigationSnapshot;
 }
+
+it("admission checks the actual project mode and deduplicates accepted creation on the owner", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const operations = new LaunchpadCreationOperations();
+  const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "child",
+    workMode: "worktree" as const, executionMode: "full-access" as const }));
+  const materializeDirectoryLaunchpad = vi.fn((request: MaterializeDirectoryLaunchpadRequest) => request.operationId
+    ? operations.run(request, undefined, launch) : launch());
+  const checkPlacement = vi.fn(async () => null);
+  let mode: "auto" | "full-access" = "auto";
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => mode,
+    placementDenial: checkPlacement,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "full-access", workMode: "worktree",
+      } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const request = { operation: "create_instance_thread" as const, context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, backend: "codex" as const, model: "gpt-6.2-sol",
+      reasoningEffort: "high", input: "Set up the lab" } };
+  const refused = await handler(request);
+  expect(refused).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  mode = "full-access";
+  const results = await Promise.all([handler(request), handler(request)]);
+  expect(results).toEqual([expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })]);
+  expect(checkPlacement).toHaveBeenCalledWith(context, expect.objectContaining({
+    instanceId: "pwr_local", executionMode: "full-access", model: "gpt-6.2-sol", reasoningEffort: "high",
+  }), { kind: "agent", sourceThread: { backend: "codex", threadId: context.threadId } });
+  expect(launch).toHaveBeenCalledOnce();
+});
+
+it("reads shared backend menus once per capability group during discovery", async () => {
+  let reads = 0;
+  const tiers = ["flex", "priority", "ultrafast"];
+  const catalog = new Proxy(tiers, {
+    get(target, key) {
+      if (/^\d+$/.test(String(key))) reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        serviceTiers: catalog,
+        reasoningEfforts: catalog,
+        models: [true, false, true, false].map((supportsFast, i) => ({
+          id: String(i), supportsFast, supportsReasoning: true, defaultReasoningEffort: "priority",
+        })),
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    reads = 0;
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    // One effort menu and separate tier menus with and without Fast.
+    expect(reads).toBeLessThanOrEqual(3 * tiers.length);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions?.map((model) => model.serviceTiers);
+  };
+  expect(await list()).toEqual([["flex", "priority"], ["flex"], ["flex", "priority"], ["flex"]]);
+  tiers[0] = "standard";
+  expect(await list()).toEqual([["standard", "priority"], ["standard"], ["standard", "priority"], ["standard"]]);
+});
+
+it("withdraws unavailable access programs from discovery when the account loses permission", async () => {
+  const access = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        models: [
+          { id: "sample", availableAccessPrograms: access },
+          { id: "@other/sample", providerId: "other", availableAccessPrograms: access },
+        ],
+      } }] }),
+    })) as never }),
+  });
+  const list = async () => {
+    const result = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    if (!result.ok) throw new Error(result.error.message);
+    return (result.data as ListInstanceProjectsResult).backends?.[0]?.modelOptions
+      ?.map((model) => model.availableAccessPrograms?.cyber ?? []);
+  };
+  expect.soft(await list()).toEqual([["standard", "daybreakBlue"], []]);
+  access.daybreakAvailability = "enrollmentRequired";
+  expect.soft(await list()).toEqual([["standard"], []]);
+  access.daybreakAvailability = "unavailableForModel";
+  expect(await list()).toEqual([["standard"], []]);
+  expect(access.cyber).toEqual(["standard", "daybreakBlue"]);
+});
+
+it("honors owner Fast policy in discovery and before materialization", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, codexFastAllowed: false,
+        launchpadOptions: { serviceTiers: ["flex"], models: [
+          { id: "sample", supportsFast: true, serviceTiers: ["priority"], supportsReasoning: true, reasoningEfforts: ["low"] },
+          { id: "fallback", supportsFast: true },
+        ] },
+      }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const instanceId = "pwr_local";
+  const listed = await handler({ operation: "list_instance_projects", context, args: { instanceId } });
+  expect.soft(listed).toMatchObject({ ok: true, data: { backends: [{ modelOptions: [
+    { id: "sample", supportsFast: false, serviceTiers: [], options: [{ id: "reasoningEffort" }] },
+    { id: "fallback", supportsFast: false, serviceTiers: [] },
+  ] }] } });
+  const disallowed: Pick<CreateInstanceThreadToolArgs, "model" | "modelOptions" | "fastMode">[] = [
+    { model: "sample", modelOptions: { fastMode: true } },
+    { model: "sample", modelOptions: { serviceTier: "priority" } },
+    { model: "fallback", modelOptions: { serviceTier: "flex" } },
+    { model: "sample", fastMode: true },
+    { fastMode: true },
+  ];
+  for (const choice of disallowed) {
+    const response = await handler({ operation: "create_instance_thread", context,
+      args: { instanceId, projectKey: directory.key, ...choice } });
+    expect.soft(response).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  }
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
+
+it("preserves explicit service tiers through the create tool contract", () => {
+  const tool = buildPwrAgentFederationToolDefinitions(undefined).find(({ name }) => name === "create_instance_thread");
+  expect.soft(tool?.inputSchema).toMatchObject({ properties: { serviceTier: { type: "string" } } });
+  const args = { instanceId: "pwr_local", projectKey: "dir:/repo", model: "sample", modelOptions: { serviceTier: "priority" } };
+  const normalize = (serviceTier: string) => normalizePwrAgentFederationRequest({
+    operation: "create_instance_thread", context, args: { ...args, serviceTier },
+  });
+  expect(normalize(" flex ")).toMatchObject({ ok: true, request: { args: { ...args, serviceTier: "flex" } } });
+  expect(normalize(" ")).toMatchObject({ ok: false });
+});
+
+it("materializes only an explicitly approved Daybreak program still offered by the selected model", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const access = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "local", executionMode: "default",
+  }));
+  const runtime = buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+    readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+      backend: "claude", executionMode: "default", providerSettings: { codex: { model: "sample", cyberAccessProgram: "daybreakRed" } },
+    } }),
+    listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+      models: [{ id: "sample", availableAccessPrograms: access }],
+    } }] }),
+    materializeDirectoryLaunchpad,
+  })) as never });
+  const create = (approved: boolean, cyberAccessProgram?: "daybreakBlue") => createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo, operatorApproved: approved, cyberAccessProgram, runtime,
+  })({ operation: "create_instance_thread", context, args: {
+    instanceId: "pwr_local", projectKey: directory.key, backend: "codex", model: "sample",
+  } });
+  expect(await create(false, "daybreakBlue")).toMatchObject({ ok: false });
+  expect(await create(true, "daybreakBlue")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ model: "sample", cyberAccessProgram: "daybreakBlue" }),
+  }), expect.anything());
+  access.daybreakAvailability = "enrollmentRequired";
+  expect(await create(true, "daybreakBlue")).toMatchObject({ ok: false });
+  expect(await create(true)).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(2);
+  expect(materializeDirectoryLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({
+    launchpad: expect.not.objectContaining({ cyberAccessProgram: expect.any(String) }),
+  }), expect.anything());
+});
+
+it("uses the project catalog and replaces saved speed before creating the thread", async () => {
+  const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
+    threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "worktree", executionMode: "default",
+  }));
+  let unrelatedReads = 0;
+  const other = {
+    id: "other",
+    get serviceTiers() {
+      unrelatedReads++;
+      return ["priority"];
+    },
+  };
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => "full-access",
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory], launchpadDefaults: {
+        backend: "codex", executionMode: "default", workMode: "worktree", fastMode: true, serviceTier: "priority", reasoningEffort: "high",
+      } }),
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        serviceTiers: ["flex"], reasoningEfforts: ["low"],
+        models: [other, { id: "sample", label: "Sample model", supportsFast: true, supportsReasoning: true }],
+      } }] }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "Sample model", modelOptions: { serviceTier } } });
+  const direct = (serviceTier: string, modelOptions?: { serviceTier: string }) => handler({
+    operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, model: "sample", serviceTier, modelOptions },
+  });
+  expect(await direct("priority", { serviceTier: "flex" })).toMatchObject({ ok: false });
+  expect(await direct("unknown")).toMatchObject({ ok: false });
+  expect(await create("unknown")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+  expect(await direct("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ serviceTier: "flex", fastMode: undefined }),
+  }), expect.anything());
+  expect(await create("flex")).toMatchObject({ ok: true });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    launchpad: expect.objectContaining({ model: "sample", serviceTier: "flex", fastMode: undefined, reasoningEffort: undefined }),
+  }), expect.anything());
+  expect(unrelatedReads).toBe(0);
+});
+
+it.each(["native mode", "steer", "lowered ceiling"] as const)("refuses placement after checking %s at admission", async (scenario) => {
+  const projectKey = "dir:/repo";
+  const backend = scenario === "native mode" ? "acp:qwen" : "codex";
+  const executionMode = scenario === "native mode" ? "default" : "full-access";
+  let requestId = "initial";
+  let callerMode: "default" | "full-access" = scenario === "native mode" ? "default" : "full-access";
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({ backend, executionMode, threadId: "child", workMode: "local" as const }));
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    resolveCallerExecutionMode: () => callerMode,
+    resolveMessageOrigin: () => ({ kind: "agent", causalMessagingSource: { ownerId: "profile", requestId } }),
+    placementDenial: async (_caller, _args, origin) => {
+      if (scenario === "lowered ceiling") callerMode = "default";
+      return origin.causalMessagingSource?.requestId !== requestId ? "The requester changed" : null;
+    },
+    runtime: buildRuntime({ health: async () => {
+      if (scenario === "steer") requestId = "steer";
+      return buildHealth();
+    }, localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [{ key: projectKey, kind: "directory", label: "Repo", path: "/repo",
+        threadKeys: [], needsAttentionCount: 0, launchpad: { backend, executionMode, workMode: "local", directoryKey: projectKey,
+          directoryKind: "directory", directoryLabel: "Repo", prompt: "", createdAt: 1, updatedAt: 1,
+          ...(scenario === "native mode" ? { acpRuntime: { currentModeId: "yolo", updatedAt: 1 } } : {}),
+        } }], launchpadDefaults: { backend, executionMode, workMode: "local" } }),
+      materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  await expect(handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey, executionMode } })).resolves.toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+});
 
 function buildRuntime(overrides: Partial<DesktopFederationRuntime>): () =>
   DesktopFederationRuntime {
@@ -673,6 +942,64 @@ describe("federation agent tools service", () => {
     ]);
   });
 
+  it("forwards non-empty executionModes from listBackends in list_instance_projects and omits empty lists", async () => {
+    const codexModes = [
+      { mode: "default" as const, label: "Default Access", available: true },
+      { mode: "auto" as const, label: "Auto", available: true },
+      { mode: "full-access" as const, label: "Full Access", available: false },
+    ];
+    const listBackends = vi.fn(async () => ({
+      fetchedAt: 1,
+      backends: [
+        {
+          kind: "codex",
+          label: "OpenAI",
+          available: true,
+          executionModes: codexModes,
+          launchpadOptions: { models: [{ id: "sample-codex-a", current: true }] },
+        },
+        {
+          kind: "acp:kimi",
+          label: "Kimi",
+          available: true,
+          executionModes: [],
+          launchpadOptions: { models: [{ id: "kimi-k2" }] },
+        },
+      ],
+    }));
+    const studio = buildHealth({
+      peers: [{ id: "pwr_studio", label: "Studio Mac", role: "client", status: "connected", capabilities: ["thread_navigation"] }],
+    });
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        health: async () => studio,
+        remoteBackend: (() => ({ readPopulation: async () => buildSnapshot({ directories: [] }), listBackends })) as never,
+      }),
+    });
+
+    const response = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_studio" } });
+    const backends = (response as { ok: true; data: ListInstanceProjectsResult }).data.backends;
+
+    expect(backends).toEqual([
+      {
+        backend: "codex",
+        label: "OpenAI",
+        models: ["sample-codex-a"],
+        modelOptions: [{ id: "sample-codex-a", current: true }],
+        defaultModel: "sample-codex-a",
+        executionModes: codexModes,
+      },
+      {
+        backend: "acp:kimi",
+        label: "Kimi",
+        models: ["kimi-k2"],
+        modelOptions: [{ id: "kimi-k2" }],
+      },
+    ]);
+    expect(backends?.[1]).not.toHaveProperty("executionModes");
+  });
+
   it.each(["local", "remote"])("preserves Claude picker labels and launch aliases in %s project discovery", async (location) => {
     // Initialize metadata names the latest model through `opus`, while the
     // explicit claude-opus-5 entry is an older, separately selectable version.
@@ -710,12 +1037,18 @@ describe("federation agent tools service", () => {
     const response = await handler({ operation: "list_instance_projects", context,
       args: { instanceId: location === "local" ? "pwr_local" : "pwr_studio" } });
     expect(response).toMatchObject({ ok: true, data: { backends: [{
-      backend: "claude", label: "Claude", defaultModel: "opus",
-      models: ["opus", "claude-opus-5", "deployment-id"],
-      modelOptions: models,
+      backend: "claude", label: "Claude", defaultModel: "opus[1m]",
+      models: ["opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "deployment-id"],
+      modelOptions: models.map((model) => model.id === "opus[200k]" ? {
+        ...model, options: expect.arrayContaining([expect.objectContaining({
+          id: "reasoningEffort", kind: "select", choices: expect.arrayContaining([{ value: "high", label: "high" }]),
+        })]),
+      } : model),
     }] } });
-    expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus");
-    expect(models.find((model) => model.id === "claude-opus-5")?.other).toBe(true);
+    expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus[200k]");
+    expect(models.find((model) => model.label === "Opus 5.5 1M")?.id).toBe("opus[1m]");
+    expect(models.find((model) => model.id === "claude-opus-5[200k]")?.other).toBe(true);
+    expect(models.find((model) => model.id === "claude-opus-5[1m]")?.other).toBe(true);
     expect(listBackends).toHaveBeenCalledExactlyOnceWith({});
   });
 
@@ -757,8 +1090,34 @@ describe("federation agent tools service", () => {
 
     expect(response).toMatchObject({
       ok: false,
-      error: { code: "not_found" },
+      error: { code: "not_found", message: expect.not.stringContaining("pwr_ghost") },
     });
+  });
+
+  it("refuses file-bearing launches before staging or opening a legacy peer thread", async () => {
+    const stageAgentFiles = vi.fn(async () => "manifest");
+    const handler = createFederationAgentToolsHandler({
+      stageAgentFiles,
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        requireThreadFileRoute: () => { throw new Error("PWF3 required"); },
+        health: async () => buildHealth({
+          peers: [{
+            id: "pwr_rack", label: "Rack Mini", role: "client", status: "connected",
+            capabilities: ["turn_input_blobs", "file_push"],
+          }],
+        }),
+      }),
+    });
+    const response = await handler({
+      operation: "create_instance_thread", context,
+      args: {
+        instanceId: "pwr_rack", projectKey: "dir:/repo", input: "Review",
+        attachments: [{ sourcePath: "/workspace/big.py" }],
+      },
+    });
+    expect(response).toMatchObject({ ok: false, error: { code: "forbidden", message: expect.stringContaining("PWF3") } });
+    expect(stageAgentFiles).not.toHaveBeenCalled();
   });
 
   it("returns peer_unavailable for a disconnected instance", async () => {
@@ -772,6 +1131,7 @@ describe("federation agent tools service", () => {
               {
                 id: "pwr_rack",
                 label: "Rack Mini",
+                shortLabel: "Mini",
                 role: "client",
                 status: "disconnected",
                 capabilities: [],
@@ -789,7 +1149,7 @@ describe("federation agent tools service", () => {
 
     expect(response).toMatchObject({
       ok: false,
-      error: { code: "peer_unavailable" },
+      error: { code: "peer_unavailable", message: "Federation instance Mini is disconnected." },
     });
   });
 
@@ -924,6 +1284,7 @@ describe("federation agent tools service", () => {
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       {
+        operationId: expect.stringMatching(/^create-instance-thread:/),
         directoryKey: "dir:/Users/op/pwragent",
         launchpad: expect.objectContaining({
           backend: "codex",
@@ -1343,6 +1704,7 @@ describe("federation agent tools service", () => {
         projectKey: "dir:/repo",
         backend: "codex",
         model: "gpt-6-astra",
+        executionMode: "default",
         tokenMiserEnabled: false,
       },
     });
@@ -1482,7 +1844,7 @@ describe("federation agent tools service", () => {
       workMode: "local" as const,
       turnId: "remote-turn",
     }));
-    const addRemoteThreadPin = vi.fn(async () => undefined);
+    const addRemoteChildMountOnce = vi.fn(async () => true);
     const mountRemoteChild = vi.fn(async () => ({ mounted: true as const }));
     const onRemoteChildMounted = vi.fn(async () => undefined);
     const rememberRemoteThreadTarget = vi.fn(async (target) => ({
@@ -1494,7 +1856,7 @@ describe("federation agent tools service", () => {
       collectHostInfo: async () => localHostInfo,
       onRemoteChildMounted,
       targetStore: {
-        addRemoteThreadPin,
+        addRemoteChildMountOnce,
         rememberRemoteThreadTarget,
         listRemoteThreadTargets: vi.fn(async () => []),
       },
@@ -1588,7 +1950,7 @@ describe("federation agent tools service", () => {
         parentThreadInstanceId: "pwr_root",
       }),
     }));
-    expect(addRemoteThreadPin).not.toHaveBeenCalled();
+    expect(addRemoteChildMountOnce).not.toHaveBeenCalled();
     expect(onRemoteChildMounted).not.toHaveBeenCalled();
     expect(rememberRemoteThreadTarget).toHaveBeenCalledWith({
       instanceId: "pwr_studio",
@@ -1644,7 +2006,7 @@ describe("federation agent tools service", () => {
     });
 
     expect(response).toMatchObject({ ok: true, data: { isLocal: true, threadId: "created-child" } });
-    expect(mountCreatedThreadOnTurnViewers).toHaveBeenCalledWith({
+    expect(mountCreatedThreadOnTurnViewers).toHaveBeenCalledWith(expect.objectContaining({
       turn: context,
       created: {
         backend: "codex",
@@ -1654,17 +2016,21 @@ describe("federation agent tools service", () => {
         title: "PwrAgent",
         parent: { backend: "codex", threadId: "thread-1", instanceId: "pwr_local" },
       },
-    });
+    }));
   });
 
-  it("mounts a locally created sibling on its remote group-root owner", async () => {
+  it.each([false, true])("mounts a sibling on the remote grouping root with viewer fallback (first RPC fails=%s)", async (firstMountFails) => {
     const materializeDirectoryLaunchpad = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "local-sibling",
       executionMode: "default" as const,
       workMode: "local" as const,
     }));
-    const mountRemoteChild = vi.fn(async () => ({ mounted: true as const }));
+    const mountRemoteChild = vi.fn<FederationBackendOperations["mountRemoteChild"]>(async () => ({ mounted: true }));
+    if (firstMountFails) mountRemoteChild.mockRejectedValueOnce(new Error("Connection reset"));
+    const viewers = new TurnInputViewers();
+    viewers.accepted("pwr_root", context, { kind: "turn", turnId: context.turnId });
+    const viewerMounts: Promise<string[]>[] = [];
     const localSnapshot = buildSnapshot({
       directories: [{
         key: "dir:/repo",
@@ -1704,10 +2070,26 @@ describe("federation agent tools service", () => {
           materializeDirectoryLaunchpad,
         })) as never,
         remoteBackend: (() => ({ mountRemoteChild })) as never,
+        mountCreatedThreadOnTurnViewers: (params) => {
+          const pending = mountCreatedThreadOnTurnViewers({
+            ...params,
+            created: {
+              ...params.created,
+              instanceId: "pwr_local",
+              instanceLabel: "Local Mac",
+              parent: { backend: "codex", threadId: "group-root", instanceId: "pwr_root" },
+            },
+            localInstanceId: "pwr_local",
+            viewers,
+            mount: (_viewer, request) => mountRemoteChild(request),
+          });
+          viewerMounts.push(pending);
+          return pending;
+        },
       }),
     });
 
-    const response = await handler({
+    const request = {
       operation: "create_instance_thread",
       context,
       args: {
@@ -1716,7 +2098,9 @@ describe("federation agent tools service", () => {
         groupingMode: "subthread",
         workMode: "local",
       },
-    });
+    } as const;
+    const [response, replay] = await Promise.all([handler(request), handler(request)]);
+    await Promise.all(viewerMounts);
 
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1728,7 +2112,8 @@ describe("federation agent tools service", () => {
         messageOrigin: expect.objectContaining({ kind: "agent" }),
       }),
     );
-    expect(mountRemoteChild).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mountRemoteChild).toHaveBeenCalledTimes(firstMountFails ? 2 : 1);
+    expect(mountRemoteChild).toHaveBeenLastCalledWith(expect.objectContaining({
       ref: {
         backend: "codex",
         target: { scope: "remote", instanceId: "pwr_local" },
@@ -1747,6 +2132,7 @@ describe("federation agent tools service", () => {
         groupedUnderThreadId: "group-root",
       },
     });
+    expect(replay).toEqual(response);
   });
 
   it("merges local and peer results in search_federation_threads", async () => {
@@ -1996,6 +2382,38 @@ it("returns one bounded project page and requires an explicit continuation", asy
     args: { instanceId: "pwr_local", limit: 10, cursor: page.nextCursor } });
   expect((next as { ok: true; data: ListInstanceProjectsResult }).data.projects[0]?.key).toBe("directory:10");
   expect(readPopulation).toHaveBeenCalledTimes(2);
+});
+
+it("uses a keyed owner navigation query without mistaking a checkout alias for the exact Director destination", async () => {
+  const projectKey = "directory:/repo/last";
+  const readPopulation = vi.fn(async () => buildSnapshot({
+    directories: [
+      { key: "directory:/repo/parent", kind: "directory", label: "Repo", path: "/repo/parent",
+        checkoutPaths: ["/repo/last"], threadKeys: [], needsAttentionCount: 0 },
+      ...Array.from({ length: 200 }, (_, index) => ({
+        key: `directory:/repo/${index}`, kind: "directory" as const, label: "Repo", threadKeys: [], needsAttentionCount: 0,
+      })),
+      { key: projectKey, kind: "directory", label: "Repo", path: "/repo/last", threadKeys: [], needsAttentionCount: 0 },
+    ],
+  }));
+  const listBackends = vi.fn(async () => ({ fetchedAt: 1, backends: [] }));
+  const runtime = buildRuntime({
+    health: async () => buildHealth(),
+    localBackend: (() => ({ readPopulation, listBackends })) as never,
+  })();
+  const backend = runtime.localBackend();
+  vi.spyOn(runtime, "localBackend").mockReturnValue(backend);
+  const query = vi.spyOn(backend, "getNavigationQueryPage");
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: () => runtime,
+  });
+  await expect(handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local", projectKey } }))
+    .resolves.toMatchObject({ ok: true, data: { projects: [{ key: projectKey, path: "/repo/last" }], complete: true } });
+  expect(query).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    query: { kind: "directory-index", keys: [projectKey] }, pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
+  }));
+  expect(listBackends).toHaveBeenCalledOnce();
 });
 
 it.each([1, NAVIGATION_QUERY_MAX_PAGE_ROWS])("honors a valid project page limit of %s without hiding continuation", async (limit) => {
@@ -2536,16 +2954,14 @@ describe("create_instance_thread access ceiling", () => {
     },
   );
 
-  it("keeps the project's own mode when the request names none", async () => {
-    const { create, materializeDirectoryLaunchpad, resolver } = buildCase(() => "default");
-
-    const response = await create();
-
-    expect(response).toMatchObject({ ok: true });
-    expect(resolver).not.toHaveBeenCalled();
-    expect(materializeDirectoryLaunchpad.mock.calls[0][0].launchpad).toMatchObject({
-      executionMode: "full-access",
-    });
+  it("inherits the project's mode only when the caller has that access", async () => {
+    for (const caller of THREAD_EXECUTION_MODES_BY_ACCESS) {
+      const { create, materializeDirectoryLaunchpad } = buildCase(() => caller);
+      const canInherit = caller === "full-access";
+      expect(await create()).toMatchObject(canInherit ? { ok: true, data: { executionMode: "full-access" } }
+        : { ok: false, error: { code: "forbidden" } });
+      expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(canInherit ? 1 : 0);
+    }
   });
 
   // Model: an agent's request is refused exactly when it ranks above the

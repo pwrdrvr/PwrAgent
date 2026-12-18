@@ -56,6 +56,54 @@ it("four queries do not rebuild the identity maps of sixteen rows", async () => 
   await assertProjectionBudget(16, 4);
 });
 
+function checkThreadLinkProjection(n: number, q: number, offset: number) {
+  const raw = inventory(n);
+  const snapshot = projection.createNavigationQuerySnapshot(raw);
+  const directoryKeys = new Set(snapshot.directories.map((directory) => directory.threadKeys));
+  const originalFilter = Array.prototype.filter;
+  const iteratorDescriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator)!;
+  const originalIterator = Array.prototype[Symbol.iterator];
+  const originalSome = Array.prototype.some;
+  const work = { threadRows: 0, directoryMembers: 0 };
+  const filter = vi.spyOn(Array.prototype, "filter").mockImplementation(function (this: unknown[], callback, thisArg) {
+    if (this === snapshot.threads) work.threadRows += this.length;
+    return originalFilter.call(this, callback, thisArg);
+  });
+  Object.defineProperty(Array.prototype, Symbol.iterator, { ...iteratorDescriptor, value: function (this: unknown[]) {
+    if (this === snapshot.threads) work.threadRows += this.length;
+    return originalIterator.call(this);
+  } });
+  const some = vi.spyOn(Array.prototype, "some").mockImplementation(function (this: string[], callback, thisArg) {
+    if (directoryKeys.has(this)) work.directoryMembers += this.length;
+    return originalSome.call(this, callback, thisArg);
+  });
+  try {
+    for (let i = 0; i < q; i++) {
+      const row = raw.threads[(offset + i) % 8]!;
+      const page = projection.projectNavigationQuery({ index: snapshot, request: { protocol: 2, consumer: "exact-link",
+        query: { kind: "exact", identities: [{ backend: row.source, threadId: row.id }] } } });
+      expect(page.entries.map(({ row }) => row.title)).toEqual([row.title]);
+    }
+  } finally {
+    some.mockRestore();
+    Object.defineProperty(Array.prototype, Symbol.iterator, iteratorDescriptor);
+    filter.mockRestore();
+  }
+  return work;
+}
+
+it("reads one warm thread link without walking the inventory or its directories", () => {
+  expect(checkThreadLinkProjection(8, 1, 0)).toEqual({ threadRows: 0, directoryMembers: 0 });
+});
+
+it("projects only requested thread-link facts as inventories and lookups grow", () => {
+  fc.assert(fc.property(fc.integer({ min: 8, max: 80 }), fc.integer({ min: 1, max: 18 }), fc.nat(),
+    (n, q, offset) => {
+      expect(checkThreadLinkProjection(n, q, offset)).toEqual({ threadRows: 0, directoryMembers: 0 });
+    }),
+  { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
 it("isolates certified snapshots from reused mutable provider objects and query results", () => {
   const raw = inventory(24);
   const saved = structuredClone(raw);

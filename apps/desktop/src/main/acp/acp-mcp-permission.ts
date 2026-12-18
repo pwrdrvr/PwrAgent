@@ -113,7 +113,14 @@ export function inspectAcpMcpPermission(params: {
   if (toolCall.kind !== "other") {
     return undefined;
   }
-  const reportedName = readReportedMcpToolName(toolCall);
+  const geminiMcp = backendId === "acp:gemini"
+    ? asRecord(asRecord(asRecord(toolCall._meta)?.["gemini-cli"])?.mcp)
+    : undefined;
+  const geminiServer = readString(geminiMcp, "server_name");
+  const geminiTool = readString(geminiMcp, "tool_name");
+  const reportedName = geminiServer === PWRAGENT_TOOL_NAMESPACE && geminiTool
+    && /^[A-Za-z0-9_.-]+$/u.test(geminiTool) && servers?.registeredNames?.has(geminiServer)
+    ? `mcp__${geminiServer}__${geminiTool}` : readReportedMcpToolName(toolCall);
   if (!reportedName) {
     return undefined;
   }
@@ -141,10 +148,12 @@ function inspectGrokUseToolPermission(params: {
     servers?.registeredNames && servers.registeredNames.size > 0,
   );
   const pwragentRegistered = Boolean(servers?.registeredNames?.has(PWRAGENT_TOOL_NAMESPACE));
+  const uniqueAgentNames = servers ? new Set(servers.agentNames) : undefined;
   const onlyPwrAgentServer =
     pwragentRegistered
-    && servers !== undefined
-    && new Set(servers.agentNames).size === 1;
+    && uniqueAgentNames !== undefined
+    && uniqueAgentNames.size === 1
+    && uniqueAgentNames.has(PWRAGENT_TOOL_NAMESPACE);
 
   if (!rawToolName) {
     return {
@@ -450,7 +459,7 @@ function inspectFlattenedMcpPermission(params: {
   };
 }
 
-function readReportedMcpToolName(toolCall: Record<string, unknown>): string | undefined {
+export function readReportedMcpToolName(toolCall: Record<string, unknown>): string | undefined {
   const direct = readString(toolCall, "name");
   if (direct !== undefined) {
     return /^mcp_[A-Za-z0-9_.-]+$/u.test(direct) ? direct : undefined;

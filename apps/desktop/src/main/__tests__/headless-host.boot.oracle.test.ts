@@ -3,12 +3,12 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { build } from "esbuild";
 import fc from "fast-check";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
-import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
-import { buildHeadless } from "../../../scripts/build-headless.mjs";
-import { createNativeHelperFixture } from "../../test-setup/native-helper-fixture";
+import { expect, inject, it, onTestFinished } from "vitest";
+// Keep the build script in Vitest's watch graph. Global setup runs the build.
+import "../../../scripts/build-headless.mjs";
+import { requireOracleFixture } from "../../test-setup/oracle-fixture-context";
 import { ensureNamedProfileExists } from "../profile";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { AppRuntimeInstanceStore } from "../storage/app-runtime-instance-store";
@@ -20,53 +20,13 @@ import { OUTPOST_AGENT_TOOL_ALLOWLIST } from "../headless/outpost-agent-tools";
 // threads, egress, MCP connections, and monitor-only calls never advertised.
 const REFUSED_PROBES = [
   "manage_pwragent", "handoff_task", "steer_thread", "stop_thread", "send_message_to_thread",
-  "add_todo", "send_private_response", "send_messaging_file", "manage_mcp_connections",
+  "update_review_item", "send_private_response", "send_messaging_file", "manage_mcp_connections",
   "call_mcp_tool", "create_instance_thread", "push_instance_file", "read_thread",
   "create_monitor_delegation", "inject_progress", "complete_monitoring", "merge_pull_request",
 ];
 
-type BootFixture = { outputDirectory: string; guard: string };
-
-async function buildBootFixture(root: string): Promise<BootFixture> {
-  const outputDirectory = path.join(root, "runtime");
-  await buildHeadless({ outputDirectory, sourcemap: false, logLevel: "warning", plugins: [{ name: "owned-codex-protocol", setup(builder) {
-    builder.onResolve({ filter: /(?:^|\/)stdio-transport$/ }, () => ({ path: "fixture-codex", namespace: "owned-codex" }));
-    builder.onLoad({ filter: /.*/, namespace: "owned-codex" }, () => ({
-      contents: `export { OwnerConformanceCodexTransport as StdioJsonRpcTransport } from ${JSON.stringify(path.join(import.meta.dirname, "fixtures/owner-conformance-codex-transport.ts"))};`,
-      loader: "ts", resolveDir: import.meta.dirname,
-    }));
-  } }] });
-  // Reuse the repository's CLI guard in the child. Probe failures may be
-  // caught by owners, so the recorded violations still fail process exit.
-  const guard = path.join(root, "guard.cjs");
-  await build({
-    entryPoints: [path.join(import.meta.dirname, "setup/agent-cli-spawn-guard.ts")], outfile: guard,
-    bundle: true, platform: "node", format: "cjs", logLevel: "silent",
-    plugins: [{ name: "child-test-hooks", setup(builder) {
-      builder.onResolve({ filter: /^vitest$/ }, () => ({ path: "hooks", namespace: "child-test" }));
-      builder.onLoad({ filter: /.*/, namespace: "child-test" }, () => ({
-        contents: `export const afterEach = () => {}; export const afterAll = fn => process.once("exit", () => { try { fn(); } catch (error) { require("node:fs").writeSync(2, error.message + "\\n"); process.exitCode = 1; } });`,
-        loader: "js",
-      }));
-    } }],
-  });
-  return { outputDirectory, guard };
-}
-
-let fixture: ReturnType<typeof createNativeHelperFixture<BootFixture>>;
-
-beforeAll(async () => {
-  // Build the runtime and CLI guard before measuring boot and shutdown.
-  fixture = createNativeHelperFixture(buildBootFixture);
-  await fixture.ready;
-});
-
-afterAll(async () => {
-  await fixture?.dispose();
-});
-
 it("boots and shuts down the real Node owners while preserving desktop-encrypted federation keys", async ({ signal }) => {
-  const { outputDirectory, guard } = await fixture.ready;
+  const { outputDirectory, guard } = requireOracleFixture(inject("headlessDriver"));
   signal.throwIfAborted();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "headless-host-boot-"));
   let stopChild: (() => Promise<unknown[]>) | undefined;
@@ -106,6 +66,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
     app.startHeadlessHost().then(async services => {
       process.once("message", () => { process.disconnect(); process.emit("SIGTERM", "SIGTERM"); });
       const registry = services.registry;
+      const standing = await app.handleOutpostCommand(services, "factory-standing", { action: "status", projectKey: "directory:/synthetic" });
       const advertisedNames = [];
       for (const tokenMiser of [true, false]) for (const discovery of [true, false]) {
         advertisedNames.push(...names(await registry.buildCodexParentDynamicTools(tokenMiser, discovery)));
@@ -116,7 +77,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
         responses.push(await registry.handleServerRequest("codex", { method: "item/tool/call", params: { threadId: "fixture-thread", turnId: "fixture-turn", requestId: "r" + index, callId: "c" + index, arguments: {}, ...call } }));
       }
       const pdfServer = await registry.registerPdfMcpClient({});
-      process.send({ ready: true, advertised, responses, pdfServerOffered: pdfServer !== undefined, pdfServerWired: Boolean(registry.pdfToolMcpServer), errors: await services.settings.readFederationKeyAccessErrors(), leaseHeld: services.leaseManager.snapshot("federation").leaseHeld, messagingHeld: services.leaseManager.snapshot("messaging").leaseHeld });
+      process.send({ ready: true, standing, advertised, responses, pdfServerOffered: pdfServer !== undefined, pdfServerWired: Boolean(registry.pdfToolMcpServer), errors: await services.settings.readFederationKeyAccessErrors(), leaseHeld: services.leaseManager.snapshot("federation").leaseHeld, messagingHeld: services.leaseManager.snapshot("messaging").leaseHeld });
     }).catch(error => { require("node:fs").writeSync(2, error.stack + "\\n"); process.exitCode = 1; });`);
   const child = fork(driver, [], { env, execArgv: ["--require", guard], stdio: ["ignore", "pipe", "pipe", "ipc"] });
   let output = "";
@@ -142,7 +103,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
     exited.then(([code]) => { throw new Error(`Node owner exited before ready (${code}): ${output}`); }),
   ]);
   signal.throwIfAborted();
-  expect(ready).toMatchObject({ ready: true, leaseHeld: true, messagingHeld: true, errors: [
+  expect(ready).toMatchObject({ ready: true, standing: { status: "shadow" }, leaseHeld: true, messagingHeld: true, errors: [
     { name: "federationInstancePrivateKey", reason: expect.stringContaining("desktop OS keychain") },
     { name: "federationNoiseStaticPrivateKey", reason: expect.stringContaining("desktop OS keychain") },
   ] });

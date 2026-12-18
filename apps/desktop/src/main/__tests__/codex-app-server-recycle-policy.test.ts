@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
   DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS,
   codexAppServerRecycleCheckIntervalMs,
   decideCodexAppServerRecycle,
+  decideCodexAppServerRssDrain,
   type CodexAppServerProcessSample,
 } from "../codex-app-server/app-server-recycle-policy";
 import { parseDesktopSettingsToml } from "../settings/desktop-config";
@@ -65,6 +67,25 @@ describe("decideCodexAppServerRecycle", () => {
     expect(codexAppServerRecycleCheckIntervalMs({ ...settings, idleMs: 8 * MINUTE })).toBe(2 * MINUTE);
     expect(codexAppServerRecycleCheckIntervalMs({ ...settings, idleMs: MINUTE })).toBe(30_000);
   });
+
+  it("triggers own-rss recycle and generation drain at or above 1.5 GiB", () => {
+    expect(decideCodexAppServerRecycle(settings, sample({
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES - 1,
+    }))).toEqual([]);
+    expect(decideCodexAppServerRssDrain(settings, sample({
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES - 1,
+    }))).toBe(false);
+    expect(decideCodexAppServerRecycle(settings, sample({
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
+    }))).toEqual(["own-rss"]);
+    expect(decideCodexAppServerRssDrain(settings, sample({
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
+    }))).toBe(true);
+    expect(decideCodexAppServerRssDrain(settings, sample({
+      uptimeMs: 10 * MINUTE,
+      ownRssBytes: 3 * 1024 * 1024 * 1024,
+    }))).toBe(false);
+  });
 });
 
 describe("[models.codex.app_server_recycle]", () => {
@@ -77,6 +98,8 @@ describe("[models.codex.app_server_recycle]", () => {
         "max_uptime_hours = 2.5",
         "max_child_processes = 0",
         "max_open_fds = \"many\"",
+        "max_own_rss_mb = 2048",
+        "turn_silent_timeout_seconds = 90",
         "",
       ].join("\n"),
       "/fixture/config.toml",
@@ -87,6 +110,8 @@ describe("[models.codex.app_server_recycle]", () => {
       maxUptimeHours: 2.5,
       maxChildProcesses: undefined,
       maxOpenFds: undefined,
+      maxOwnRssMb: 2048,
+      turnSilentTimeoutSeconds: 90,
     });
   });
 

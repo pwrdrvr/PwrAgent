@@ -1,12 +1,27 @@
+import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
+import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
+import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
+import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
+import { SCRIPT_SCHEMA } from "./script-store";
+import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
 import {
+  NOTICE_SCHEDULED,
+  PROTECT_ACTIVE_NOTICES_SCHEMA,
+  hasActiveNoticeProtection,
   hasScheduledActionProjectionSchema,
   SCHEDULED_ACTION_PROJECTION_SCHEMA,
 } from "./scheduled-thread-action-projection-schema";
+import { TURN_ROUTING_SCHEMA } from "./turn-routing-store";
 import { OWNER_JOB_SCHEMA } from "./owner-job-schema";
 import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
+import { FACTORY_AUTOPILOT_SCHEMA } from "./factory-autopilot-store";
+import { FACTORY_WORKTREE_POOL_SCHEMA } from "./factory-worktree-pool-store";
+import { FACTORY_DELIVERY_LOOP_SCHEMA } from "./factory-delivery-loop-store";
+import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
+import { ensureSettledTrayDescendantsBackfilled } from "./settled-tray-backfill";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -31,6 +46,7 @@ import { RESTART_CONTINUATION_SCHEMA } from "./state-schema.js";
 import { MESSAGING_REQUEST_SCHEMA } from "./state-schema.js";
 import { OPENAI_DECISION_VERSIONS_SCHEMA, THREAD_SANDBOX_SCHEMA } from "./state-schema.js";
 import { migratePrReferenceIdentities } from "./migrate-pr-reference-identities.js";
+import { PWF3_COMMAND_RECEIPT_SCHEMA } from "./pwf3-command-receipt-schema";
 import { DURABLE_TURN_REQUEST_SCHEMA } from "./durable-turn-request-schema";
 import {
   ensureThreadSubAgentPanelSchema,
@@ -45,10 +61,19 @@ import {
   attachSqliteWriteMetrics,
   isSqliteWriteMetricsEnabled,
 } from "./sqlite-write-metrics.js";
-import { ensureThreadPricingSummaryDeltas } from "./thread-pricing-summary-schema";
+import {
+  DIRECT_REPLACEMENT,
+  DIRECT_SPEND_HISTORY,
+  GAP_CEILING,
+  ROLLED_UP_REPLACEMENT,
+  ROLLED_UP_SPEND_HISTORY,
+  ensureThreadPricingSummaryDeltas,
+  hasGuardedThreadPricingSummaryUpdateTrigger,
+  replaceThreadPricingSummaryUpdateTrigger,
+} from "./thread-pricing-summary-schema";
 import { ensureThreadManagedMembershipSchema, reclaimEmptyLegacyMembershipIndex } from "./thread-managed-membership";
 
-export const CURRENT_STATE_DB_USER_VERSION = 88;
+export const CURRENT_STATE_DB_USER_VERSION = 90;
 export const STATE_DB_WAL_AUTOCHECKPOINT_PAGES = 1000;
 export const STATE_DB_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
 
@@ -229,6 +254,7 @@ CREATE TABLE IF NOT EXISTS app_runtime_instances (
   process_id                  INTEGER NOT NULL,
   cwd_hint                    TEXT,
   cwd_hash                    TEXT,
+  device_name                 TEXT,
   started_at                  INTEGER NOT NULL,
   heartbeat_at                INTEGER NOT NULL,
   exited_at                   INTEGER,
@@ -1139,6 +1165,34 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_completion_turn
     AND status != 'superseded' AND usage_turn_id IS NOT NULL;
 `;
 
+const THREAD_USAGE_LINE_PARTIAL_PARENT_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_parent
+  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC)
+  WHERE parent_thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
+  ON thread_usage_lines(provider, backend, currency, parent_thread_id)
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
+`;
+
+// Window-friendly activity indexes for readUsageActivity: finalized/monitor
+// lines key on immutable completion/creation time (zero updated_at writes),
+// uncompleted live lines key on updated_at DESC so historical live turns are
+// skipped with a range seek, and completed turns key on completed_at DESC.
+const THREAD_USAGE_ACTIVITY_READ_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_completed
+  ON thread_usage_lines(COALESCE(completed_at, created_at) DESC, usage_line_id)
+  WHERE status != 'superseded'
+    AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized'));
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_activity_open
+  ON thread_usage_lines(updated_at DESC, usage_line_id)
+  WHERE status != 'superseded'
+    AND completed_at IS NULL
+    AND NOT (scope = 'monitor' AND status = 'finalized');
+CREATE INDEX IF NOT EXISTS idx_thread_usage_turns_activity_completed
+  ON thread_usage_turns(completed_at DESC, usage_turn_id, backend, thread_id)
+  WHERE completed_at IS NOT NULL;
+`;
+
 const THREAD_USAGE_PRICING_SCHEMA = `
 CREATE TABLE IF NOT EXISTS pricing_catalog_versions (
   catalog_id      TEXT NOT NULL,
@@ -1194,6 +1248,7 @@ CREATE TABLE IF NOT EXISTS thread_usage_turns (
   final_context_tokens         INTEGER,
   peak_context_tokens          INTEGER,
   model_context_window         INTEGER,
+  acp_compaction_before_tokens INTEGER,
   rate_limit_snapshot          TEXT,
   completed_at_inferred        INTEGER,
   updated_at          INTEGER NOT NULL
@@ -1226,6 +1281,7 @@ CREATE TABLE IF NOT EXISTS thread_usage_lines (
   input_tokens               INTEGER NOT NULL,
   cache_write_input_tokens   INTEGER NOT NULL DEFAULT 0,
   cached_input_tokens        INTEGER NOT NULL,
+  cache_reads_reported       INTEGER,
   uncached_input_tokens      INTEGER NOT NULL,
   output_tokens              INTEGER NOT NULL,
   reasoning_output_tokens    INTEGER NOT NULL,
@@ -1265,7 +1321,8 @@ CREATE TABLE IF NOT EXISTS thread_usage_lines (
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_thread
   ON thread_usage_lines(provider, backend, thread_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_parent
-  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC);
+  ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC)
+  WHERE parent_thread_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_read_thread
   ON thread_usage_lines(backend, thread_id, created_at DESC, usage_line_id DESC)
   WHERE status != 'superseded';
@@ -1274,7 +1331,7 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_thread
   WHERE status != 'superseded';
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
   ON thread_usage_lines(provider, backend, currency, parent_thread_id)
-  WHERE status != 'superseded';
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
 
 -- A navigation search document can be pruned after archive or page omission.
 -- Keep its last observed title only for threads represented in the usage ledger.
@@ -1614,6 +1671,10 @@ const MESSAGING_ACTIVITY_LOG_PER_PLATFORM_CAP = 500;
  */
 const FEDERATION_SESSION_AUDIT_CAP = 500;
 
+const OPEN_REPLAY_INDEX = `CREATE INDEX IF NOT EXISTS idx_token_miser_open_replay
+  ON token_miser_objects(json_extract(payload, '$.threadId'), object_id, json_extract(payload, '$.createdAt'))
+  WHERE ${OPEN_REPLAY_GATE};`;
+
 const TOKEN_MISER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS token_miser_objects (
   object_id TEXT PRIMARY KEY,
@@ -1634,7 +1695,7 @@ CREATE TABLE IF NOT EXISTS token_miser_retention (
   generation TEXT NOT NULL,
   archived INTEGER NOT NULL
 );
-`;
+` + OPEN_REPLAY_INDEX;
 
 export class StateDb {
   private db: BetterSqlite3.Database;
@@ -2363,6 +2424,21 @@ export class StateDb {
         }).immediate();
       }
       ensureAutomationCostAccounting(db);
+      if ((db.pragma("user_version", { simple: true }) as number) < 89 || !hasActiveNoticeProtection(db)) {
+        db.transaction(() => {
+          const version = db.pragma("user_version", { simple: true }) as number;
+          if (version >= 89 && hasActiveNoticeProtection(db)) return;
+          db.exec(PROTECT_ACTIVE_NOTICES_SCHEMA);
+          // Move waiting notices from the original notice build before the
+          // scheduler starts. Claims already taken settle under their leases.
+          db.prepare(
+            "UPDATE scheduled_thread_actions SET status = ? WHERE kind = 'notification' AND status = 'scheduled'",
+          ).run(NOTICE_SCHEDULED);
+          if (version < 89) db.pragma("user_version = 89");
+        }).immediate();
+      }
+      ensureThreadUsageIndexCleanupV90(db);
+      db.exec(TURN_ROUTING_SCHEMA);
       db.exec(OWNER_JOB_SCHEMA);
       db.exec(OPERATOR_ALERT_HISTORY_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
@@ -2370,6 +2446,26 @@ export class StateDb {
       ensureThreadSubAgentSchema(db);
       ensureThreadManagedMembershipSchema(db);
       ensureThreadUsageActivitySchema(db);
+      if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {
+        db.transaction(() => {
+          if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {
+            db.exec("ALTER TABLE thread_usage_turns ADD COLUMN acp_compaction_before_tokens INTEGER");
+          }
+        }).immediate();
+      }
+      // Only ordinary ACP root turns with a recorded fill enter the baseline
+      // index. Idle compaction can seek by completion time without a sort.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_thread_usage_turns_navigation_context
+          ON thread_usage_turns(backend, thread_id, observed_at)
+          WHERE final_context_tokens >= 0 AND model_context_window > 0;
+        CREATE INDEX IF NOT EXISTS idx_thread_usage_turns_pending_acp_compaction
+          ON thread_usage_turns(backend, thread_id, completed_at DESC, observed_at DESC)
+          WHERE parent_thread_id IS NULL AND acp_compaction_before_tokens > 0;
+        CREATE INDEX IF NOT EXISTS idx_thread_usage_turns_acp_context
+          ON thread_usage_turns(backend, thread_id, completed_at DESC, observed_at DESC)
+          WHERE backend GLOB 'acp:*' AND parent_thread_id IS NULL AND final_context_tokens > 0
+      `);
       removeUsageActivityIndex(db);
       db.exec(THREAD_TODO_THREAD_PREFS_SCHEMA);
       // Additive columns on the card tables, with no version of their own so
@@ -2386,6 +2482,7 @@ export class StateDb {
         db.exec(`CREATE INDEX IF NOT EXISTS idx_threads_pending_spend_alert
           ON threads(thread_id)
           WHERE CASE WHEN json_valid(payload) THEN json_type(payload, '$.threadSpendAlertPending') END = 'object'`);
+        ensureSettledTrayDescendantsBackfilled(db);
       }
 
     };
@@ -2533,14 +2630,17 @@ export class StateDb {
   }
 
   /** Ordinary expiry is independent of optional compaction admission. */
-  startDeferredGc(intervalMs = 60 * 60 * 1000): void {
+  startDeferredGc(intervalMs = 60 * 60 * 1000, onPeriodicCleanup?: () => void): void {
     this.stopGc();
     this.initialGcTimer = setTimeout(() => {
       this.initialGcTimer = null;
       this.cleanupExpired(Date.now(), 256);
     }, 0);
     this.initialGcTimer.unref?.();
-    this.gcTimer = setInterval(() => this.cleanupExpired(Date.now(), 256), intervalMs);
+    this.gcTimer = setInterval(() => {
+      this.cleanupExpired(Date.now(), 256);
+      onPeriodicCleanup?.();
+    }, intervalMs);
     this.gcTimer.unref?.();
   }
 
@@ -2549,6 +2649,12 @@ export class StateDb {
       this.db
         .prepare("DELETE FROM browse_sessions WHERE expires_at < ?")
         .run(now);
+      // Probe the time index after acquiring the writer lock. An idle sweep
+      // should not issue a savings DELETE or upgrade a stale read snapshot.
+      const cutoff = savingsWindowStart(now, 90);
+      if (this.db.prepare("SELECT 1 FROM automation_savings WHERE at < ? LIMIT 1").get(cutoff)) {
+        this.db.prepare(expireSavingsSql).run(cutoff);
+      }
       this.db
         .prepare("DELETE FROM pending_intents WHERE expires_at < ?")
         .run(now);
@@ -2724,8 +2830,8 @@ export class StateDb {
  * applies, so it removes exactly what the fixed code would never have written
  * and nothing else:
  *
- * - Only `unsent`/`abandoned` rows participate, matching the runtime's
- *   previous-row query. `sent` rows are never read and never deleted.
+ * - Only legacy `unsent` autosave rows participate. Sent messages and
+ *   explicitly abandoned drafts each record a completed editing session.
  * - Within a scope, rows are walked oldest-first and a row is dropped only
  *   when the NEXT surviving row's trimmed text starts with it — i.e. the later
  *   row already contains everything the earlier one held. The longest text in
@@ -2750,7 +2856,7 @@ function collapseComposerDraftJournalPrefixChains(
     .prepare(
       `SELECT id, scope_key, payload
        FROM composer_draft_journal
-       WHERE status IN ('unsent', 'abandoned')
+       WHERE status = 'unsent'
        ORDER BY scope_key, updated_at, id`,
     )
     .all() as Array<{ id: number; payload: string; scope_key: string }>;
@@ -3078,6 +3184,11 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(MESSAGING_ACTIVITY_SUMMARY_SCHEMA);
     db.exec(MESSAGING_DEFAULT_AGENT_ASSIGNMENT_SCHEMA);
     db.exec(MESSAGING_OBSERVED_SURFACE_SCHEMA);
+    if (tableExists(db, "callback_handles")) {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_callback_handles_handle_expiry
+        ON callback_handles(json_extract(payload, '$.handle'), expires_at)
+        WHERE json_valid(payload)`);
+    }
     db.exec(THREAD_SEARCH_SCHEMA);
     db.exec(PR_STATUS_CACHE_SCHEMA);
     db.exec(PR_LOOKUP_CACHE_SCHEMA);
@@ -3100,6 +3211,12 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     ensureThreadUsagePricingIndexes(db);
     ensureThreadPricingSummaryReadIndexes(db);
     ensureThreadAccountingReadIndexes(db);
+    if (tableExists(db, "token_miser_objects")) {
+      if (db.prepare("SELECT 1 FROM pragma_index_info('idx_token_miser_open_replay') WHERE seqno = 0 AND name = 'thread_id'").get()) {
+        db.exec("DROP INDEX idx_token_miser_open_replay");
+      }
+      db.exec(OPEN_REPLAY_INDEX);
+    }
     // Current and newer partial profiles skip the numbered migration ladder.
     // Repair the mapping after FTS convergence, in this same transaction. Older
     // profiles first finish identity migrations, then create it in v82.
@@ -3130,12 +3247,154 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     // claimed version 74, so a profile can hold either version without the
     // other's table. Both are idempotent.
     db.exec(DURABLE_TURN_REQUEST_SCHEMA);
+    db.exec(PWF3_COMMAND_RECEIPT_SCHEMA);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS factory_admission (
+        project_key TEXT NOT NULL,
+        issue_id TEXT NOT NULL,
+        active INTEGER NOT NULL CHECK (active IN (0, 1)),
+        revision INTEGER NOT NULL,
+        row_json TEXT NOT NULL,
+        PRIMARY KEY (project_key, issue_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_admission_active
+        ON factory_admission(active) WHERE active = 1;
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_admission_approval
+        ON factory_admission(json_extract(row_json, '$.id'));
+      CREATE TABLE IF NOT EXISTS factory_branch_reviews (
+        id TEXT PRIMARY KEY NOT NULL,
+        approval_id TEXT NOT NULL,
+        worktree TEXT NOT NULL,
+        runtime_id TEXT NOT NULL,
+        merge_base_oid TEXT NOT NULL,
+        reviewer_thread_id TEXT,
+        turn_id TEXT,
+        result TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_branch_review_active_approval
+        ON factory_branch_reviews(approval_id) WHERE result IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_branch_review_active_worktree
+        ON factory_branch_reviews(worktree) WHERE result IS NULL;
+      CREATE TABLE IF NOT EXISTS factory_publications (
+        approval_id TEXT PRIMARY KEY NOT NULL,
+        plan_id TEXT NOT NULL,
+        plan_json TEXT NOT NULL,
+        pr_number INTEGER,
+        pr_id TEXT UNIQUE,
+        CHECK ((pr_number IS NULL) = (pr_id IS NULL))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_grants (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL UNIQUE,
+        scope_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        job_cap INTEGER NOT NULL CHECK (job_cap BETWEEN 1 AND 3),
+        state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'revoked'))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_jobs (
+        approval_id TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL REFERENCES factory_standing_grants(id),
+        plan_id TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
+        assessment_json TEXT,
+        pr_key TEXT UNIQUE,
+        attachment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (attachment_confirmed IN (0, 1)),
+        wake_used INTEGER NOT NULL DEFAULT 0,
+        wake_result TEXT
+      );
+      CREATE INDEX IF NOT EXISTS factory_standing_jobs_grant ON factory_standing_jobs(grant_id);
+      CREATE TABLE IF NOT EXISTS factory_landings (
+        approval_id TEXT PRIMARY KEY NOT NULL,
+        revision INTEGER NOT NULL,
+        state_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_review_coverage_verdicts (
+        pr_key TEXT PRIMARY KEY NOT NULL,
+        head_oid TEXT NOT NULL,
+        cache_key TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('covered', 'needs_review')),
+        reason_code TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        judged_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_queue_snoozes (
+        repository_key TEXT NOT NULL,
+        pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+        head_oid TEXT NOT NULL,
+        snoozed_until INTEGER NOT NULL,
+        snoozed_at INTEGER NOT NULL,
+        PRIMARY KEY (repository_key, pr_number)
+      );
+      CREATE TABLE IF NOT EXISTS factory_workflow_runs (
+        thread_key TEXT PRIMARY KEY,
+        backend TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        done_json TEXT NOT NULL,
+        running_json TEXT,
+        failed_json TEXT,
+        resumed_json TEXT NOT NULL,
+        held_until INTEGER,
+        log_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_thread_continuations (
+        thread_key TEXT PRIMARY KEY,
+        backend TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        loop_enabled INTEGER NOT NULL DEFAULT 0 CHECK (loop_enabled IN (0, 1)),
+        paused_until INTEGER,
+        wave_count INTEGER NOT NULL DEFAULT 0,
+        handled_prs_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    if (!tableColumnExists(db, "factory_publications", "creation_state")) {
+      db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
+        CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
+    }
+    if (!tableColumnExists(db, "factory_standing_jobs", "attachment_confirmed")) {
+      db.exec(`ALTER TABLE factory_standing_jobs ADD COLUMN attachment_confirmed INTEGER NOT NULL DEFAULT 0
+        CHECK (attachment_confirmed IN (0, 1))`);
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS factory_publication_creation_branch ON factory_publications (
+        json_extract(plan_json, '$.repositoryId'), json_extract(plan_json, '$.selection.branch')
+      ) WHERE creation_state IN ('pending', 'returned', 'fenced')`);
     db.exec(THREAD_REVIEW_SCHEMA);
+    db.exec(FACTORY_AUTOPILOT_SCHEMA);
+    db.exec(FACTORY_DELIVERY_LOOP_SCHEMA);
+    db.exec(FACTORY_WORKTREE_POOL_SCHEMA);
+    db.exec(FACTORY_WORK_ITEM_DAG_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCOPE_INDEXES);
     ensureThreadReviewFindingStatusNames(db);
-    db.exec(OPENAI_DECISION_VERSIONS_SCHEMA);
+    ensureOpenAIDecisionResearchScopeSchema(db);
     db.exec(RESEARCH_SCHEMA);
+    db.exec(SCRIPT_SCHEMA);
+    db.exec(WORKFLOW_GRAPH_SCHEMA);
+    if (!tableColumnExists(db, "workflow_event_claims", "rule_key")) {
+      // Existing claims still deduplicate events but cannot identify the matching filter.
+      db.exec("ALTER TABLE workflow_event_claims ADD COLUMN rule_key BLOB");
+      db.exec("DROP INDEX IF EXISTS workflow_event_recent");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
+    db.exec(ASSIGNED_AGENT_SCHEMA);
+    if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
+      db.exec(TASK_HANDOFF_SCHEMA);
+    }
+    if (!tableColumnExists(db, "assigned_waiters", "caller")) {
+      db.exec("ALTER TABLE assigned_waiters ADD COLUMN caller TEXT");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
+    if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
+      db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    db.exec(AUTOMATION_SAVINGS_SCHEMA);
+    if (!tableColumnExists(db, "automation_savings", "cache_saved")) {
+      db.exec("ALTER TABLE automation_savings ADD COLUMN cache_saved INTEGER");
+    }
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.
@@ -3148,6 +3407,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
 
     if (!tableColumnExists(db, "app_runtime_instances", "cwd_hash")) {
       db.exec("ALTER TABLE app_runtime_instances ADD COLUMN cwd_hash TEXT");
+    }
+    if (!tableColumnExists(db, "app_runtime_instances", "device_name")) {
+      db.exec("ALTER TABLE app_runtime_instances ADD COLUMN device_name TEXT");
     }
     db.exec(`
 CREATE INDEX IF NOT EXISTS idx_app_runtime_instances_profile_cwd_hash
@@ -3541,6 +3803,10 @@ function ensureThreadUsageRequestPricingColumns(db: BetterSqlite3.Database): voi
 
   const columns: Array<{ name: string; sql: string }> = [
     {
+      name: "cache_reads_reported",
+      sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_reads_reported INTEGER",
+    },
+    {
       name: "cache_write_input_tokens",
       sql: "ALTER TABLE thread_usage_lines ADD COLUMN cache_write_input_tokens INTEGER NOT NULL DEFAULT 0",
     },
@@ -3723,8 +3989,6 @@ function ensureThreadSearchIdentityIndexes(db: BetterSqlite3.Database): void {
     INSERT INTO thread_search_fts_rows (fts_rowid, identity_key)
       SELECT rowid, identity_key FROM thread_search_fts;`);
   }
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_identity
-    ON thread_usage_lines(backend, thread_id)`);
 }
 
 function ensureThreadSearchFtsThreadIdColumn(db: BetterSqlite3.Database): void {
@@ -3880,9 +4144,77 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_thread
   WHERE status != 'superseded';
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_summary_parent
   ON thread_usage_lines(provider, backend, currency, parent_thread_id)
-  WHERE status != 'superseded';
+  WHERE parent_thread_id IS NOT NULL AND status != 'superseded';
 `);
   db.exec(THREAD_USAGE_LINE_PARENT_INDEX);
+}
+
+function schemaObjectSql(
+  db: BetterSqlite3.Database,
+  type: "index" | "trigger",
+  name: string,
+): string | null | undefined {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = ? AND name = ?")
+    .get(type, name) as { sql: string | null } | undefined;
+  return row?.sql;
+}
+
+function hasThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): boolean {
+  if (!tableExists(db, "thread_usage_lines")) return true;
+  if (schemaObjectSql(db, "index", "idx_thread_usage_lines_identity") !== undefined) return false;
+  const parentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_parent");
+  if (!parentSql || !parentSql.includes("parent_thread_id IS NOT NULL")) return false;
+  const summaryParentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_summary_parent");
+  if (!summaryParentSql || !summaryParentSql.includes("parent_thread_id IS NOT NULL")) return false;
+  if (tableExists(db, "thread_usage_turns")) {
+    const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
+    if (
+      schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_completed") === undefined
+      || !openActivitySql
+      || !openActivitySql.includes("updated_at DESC")
+      || schemaObjectSql(db, "index", "idx_thread_usage_turns_activity_completed") === undefined
+    ) {
+      return false;
+    }
+  }
+  if (tableExists(db, "thread_pricing_summaries") && !hasGuardedThreadPricingSummaryUpdateTrigger(db)) {
+    return false;
+  }
+  return true;
+}
+
+function ensureThreadUsageIndexCleanupV90(db: BetterSqlite3.Database): void {
+  if ((db.pragma("user_version", { simple: true }) as number) >= 90 && hasThreadUsageIndexCleanupV90(db)) {
+    return;
+  }
+  db.transaction(() => {
+    const version = db.pragma("user_version", { simple: true }) as number;
+    if (version >= 90 && hasThreadUsageIndexCleanupV90(db)) return;
+    if (tableExists(db, "thread_usage_lines")) {
+      db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_identity");
+      const parentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_parent");
+      if (parentSql && !parentSql.includes("parent_thread_id IS NOT NULL")) {
+        db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_parent");
+      }
+      const summaryParentSql = schemaObjectSql(db, "index", "idx_thread_usage_lines_summary_parent");
+      if (summaryParentSql && !summaryParentSql.includes("parent_thread_id IS NOT NULL")) {
+        db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_summary_parent");
+      }
+      db.exec(THREAD_USAGE_LINE_PARTIAL_PARENT_INDEXES);
+      if (tableExists(db, "thread_usage_turns")) {
+        const openActivitySql = schemaObjectSql(db, "index", "idx_thread_usage_lines_activity_open");
+        if (openActivitySql && !openActivitySql.includes("updated_at DESC")) {
+          db.exec("DROP INDEX IF EXISTS idx_thread_usage_lines_activity_open");
+        }
+        db.exec(THREAD_USAGE_ACTIVITY_READ_INDEXES);
+      }
+      if (tableExists(db, "thread_pricing_summaries") && !hasGuardedThreadPricingSummaryUpdateTrigger(db)) {
+        replaceThreadPricingSummaryUpdateTrigger(db);
+      }
+    }
+    if (version < 90) db.pragma("user_version = 90");
+  }).immediate();
 }
 
 function ensureThreadPricingSummaryReadIndexes(db: BetterSqlite3.Database): void {
@@ -3922,10 +4254,21 @@ CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_gate_usage_turn
 }
 
 function ensureThreadAccountingReadIndexes(db: BetterSqlite3.Database): void {
-  // Direct turn reads reuse the existing identity index. Keep the child
-  // index specific to turn rows and the repair indexes specific to unpriced
-  // rows so normal priced root writes do not maintain any of these indexes.
+  // Direct turn reads reuse the identity index. Child turn and unpriced
+  // repair lookups each have their own partial index below.
+  // Schema convergence is one transaction. Keep the names forced by older
+  // WAL owners and replace the original two-column definitions exactly once.
+  if (db.prepare("SELECT COUNT(*) AS n FROM pragma_index_info('idx_thread_usage_lines_spend_thread') HAVING n = 2").get()) {
+    db.exec("DROP INDEX idx_thread_usage_lines_spend_thread");
+  }
+  if (db.prepare("SELECT COUNT(*) AS n FROM pragma_index_info('idx_thread_usage_lines_spend_parent') HAVING n = 2").get()) {
+    db.exec("DROP INDEX idx_thread_usage_lines_spend_parent");
+  }
   db.exec(`
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_spend_thread
+  ON thread_usage_lines(backend, thread_id, (${DIRECT_REPLACEMENT}), ${GAP_CEILING}) WHERE ${DIRECT_SPEND_HISTORY};
+CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_spend_parent
+  ON thread_usage_lines(backend, parent_thread_id, (${ROLLED_UP_REPLACEMENT}), ${GAP_CEILING}) WHERE ${ROLLED_UP_SPEND_HISTORY};
 CREATE INDEX IF NOT EXISTS idx_thread_usage_lines_child_turn
   ON thread_usage_lines(backend, parent_thread_id, turn_id)
   WHERE scope = 'turn' AND status != 'superseded' AND parent_thread_id IS NOT NULL;
@@ -4689,9 +5032,15 @@ function tableColumnExists(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
+    | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_publications"
+    | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4702,11 +5051,80 @@ function tableColumnExists(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
   columnName: string,
 ): boolean {
   const rows = readTableInfo(db, tableName);
   return rows.some((row) => row.name === columnName);
+}
+
+function ensureOpenAIDecisionResearchScopeSchema(db: BetterSqlite3.Database): void {
+  const table = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'openai_decision_versions'")
+    .get() as { sql: string | null } | undefined;
+  if (!table) {
+    db.exec(OPENAI_DECISION_VERSIONS_SCHEMA);
+    return;
+  }
+  const hasProvider = tableColumnExists(db, "openai_decision_versions", "provider");
+  const hasResearchRunId = tableColumnExists(db, "openai_decision_versions", "research_run_id");
+  const allowsResearchRun = typeof table.sql === "string" && table.sql.includes("'research_run'");
+  if (hasProvider && hasResearchRunId && allowsResearchRun) {
+    db.exec(OPENAI_DECISION_VERSIONS_SCHEMA);
+    return;
+  }
+  const copyLegacyRowsSql = hasProvider && hasResearchRunId
+    ? `
+INSERT INTO openai_decision_versions (
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+)
+SELECT
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+FROM openai_decision_versions_legacy;
+`
+    : hasProvider
+      ? `
+INSERT INTO openai_decision_versions (
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+)
+SELECT
+  decision_id, version, name, scope, owner_backend, owner_thread_id, NULL,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+FROM openai_decision_versions_legacy;
+`
+      : hasResearchRunId
+        ? `
+INSERT INTO openai_decision_versions (
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+)
+SELECT
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, 'openai', questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+FROM openai_decision_versions_legacy;
+`
+        : `
+INSERT INTO openai_decision_versions (
+  decision_id, version, name, scope, owner_backend, owner_thread_id, research_run_id,
+  status, provider, questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+)
+SELECT
+  decision_id, version, name, scope, owner_backend, owner_thread_id, NULL,
+  status, 'openai', questions_json, prefix_text, input_schema_json, prompt_cache_key, created_at
+FROM openai_decision_versions_legacy;
+`;
+  const migrate = db.transaction(() => {
+    db.exec("DROP INDEX IF EXISTS idx_openai_decision_versions_active_name;");
+    db.exec("ALTER TABLE openai_decision_versions RENAME TO openai_decision_versions_legacy;");
+    db.exec(OPENAI_DECISION_VERSIONS_SCHEMA);
+    db.exec(copyLegacyRowsSql);
+    db.exec("DROP TABLE openai_decision_versions_legacy;");
+  });
+  migrate();
 }
 
 function ensureThreadMessageOriginSchema(db: BetterSqlite3.Database): void {
@@ -4733,9 +5151,15 @@ function readTableInfo(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
+    | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_publications"
+    | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4746,7 +5170,8 @@ function readTableInfo(
     | "thread_search_fts"
     | "thread_todos"
     | "thread_usage_lines"
-    | "thread_usage_turns",
+    | "thread_usage_turns"
+    | "workflow_event_claims",
 ): Array<{ name: string }> {
   switch (tableName) {
     case "thread_todos":
@@ -4757,10 +5182,18 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(openai_decision_versions)").all() as Array<{
         name: string;
       }>;
+    case "workflow_event_claims":
+      return db.prepare("PRAGMA table_info(workflow_event_claims)").all() as Array<{ name: string }>;
+    case "assigned_waiters":
+      return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
+    case "task_handoffs":
+      return db.prepare("PRAGMA table_info(task_handoffs)").all() as Array<{ name: string }>;
     case "app_runtime_instances":
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;
       }>;
+    case "automation_savings":
+      return db.prepare("PRAGMA table_info(automation_savings)").all() as Array<{ name: string }>;
     case "automation_pruned_run_costs":
       return db.prepare("PRAGMA table_info(automation_pruned_run_costs)").all() as Array<{ name: string }>;
     case "automation_runs":
@@ -4769,6 +5202,12 @@ function readTableInfo(
       }>;
     case "automations":
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
+    case "factory_publications":
+      return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
+    case "factory_standing_jobs":
+      return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
+    case "factory_workflow_runs":
+      return db.prepare("PRAGMA table_info(factory_workflow_runs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

@@ -11,6 +11,7 @@ import type { ThreadTodo, ThreadTodosChangedEvent } from "@pwragent/shared/contr
 import { threadReviewDisplayTitle, threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TranscriptReview } from "../../thread-detail/TranscriptReview";
+import { TranscriptReviewActionContext } from "../../thread-detail/TranscriptReviewActionContext";
 import { ThreadTodoCard } from "../ThreadTodoCard";
 import { formatEvidenceLabel } from "../review-tracking";
 import { reducedMotionPairedRingSelectors } from "../../../styles/__tests__/css-style-rules";
@@ -64,6 +65,21 @@ describe("review status controls", () => {
     expect(api.listThreadReviews).toHaveBeenCalledWith({ backend: "codex", threadId: "owner", status: "all", federationTarget: target });
     expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", itemId: "finding", status: "addressed", federationTarget: target });
     await screen.findByText("Handled");
+  });
+
+  it("addresses the surviving finding by its stored identity after an upgrade", async () => {
+    const good = entry.output!.findings[0]!;
+    const damaged = { ...good, code_location: { ...good.code_location, line_range: { start: 0, end: 2 } } };
+    const old = { ...review, items: [damaged, good].map((finding, i) => ({
+      ...review.items[0]!, id: `stored-${i}`, title: finding.title, body: finding.body, codeLocation: finding.code_location,
+    })) };
+    const api = installApi(old, old);
+    render(<TranscriptReview entry={{ ...entry, output: undefined,
+      review: JSON.stringify({ ...entry.output, findings: [damaged, good] }),
+    }} parentThreadId="owner" />);
+    const button = await screen.findByRole("button", { name: "Mark addressed: Abort pending exports" });
+    await act(async () => { fireEvent.click(button); });
+    expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", itemId: "stored-1", status: "addressed" });
   });
 
   it("offers tracking controls for a native result replayed before its turn ends", async () => {
@@ -199,10 +215,11 @@ describe("review status controls", () => {
     expect(screen.getByText("Settled by the agent · Replaced by the queue rewrite.")).toBeVisible();
   });
 
-  it("renders what a finding says from the transcript and reads only its state from the record", async () => {
+  it("renders the transcript finding without item actions when stored evidence identifies a different finding", async () => {
     installApi(review, { ...review, items: [{ ...review.items[0]!, title: "Stored excerpt…", body: "Stored body" }] });
     render(<TranscriptReview entry={entry} parentThreadId="owner" />);
-    await screen.findByRole("button", { name: "Mark addressed: Abort pending exports" });
+    await screen.findByRole("button", { name: "Dismiss review" });
+    expect(screen.queryByRole("button", { name: "Mark addressed: Abort pending exports" })).not.toBeInTheDocument();
     expect(screen.getByText("Stop the export when its owner closes.")).toBeVisible();
     expect(screen.queryByText("Stored excerpt…")).not.toBeInTheDocument();
     expect(screen.queryByText("Stored body")).not.toBeInTheDocument();
@@ -574,6 +591,25 @@ describe("review Auto-fix status", () => {
     await waitFor(() => expect(document.querySelector(`.review-todo__auto[data-phase="${phase}"]`)).toHaveTextContent(text!));
   });
 
+  it("names the owner's stack hold on a queued Auto-fix and drops it once admission resumes", async () => {
+    const base = installApi(review, review);
+    let changed: (event: ThreadTodosChangedEvent) => void = () => {};
+    vi.mocked(base.onThreadTodosChanged!).mockImplementation((listener) => { changed = listener; return () => {}; });
+    const api = installAutoFix(base,
+      { armedTurnIds: [], runs: { review: { phase: "queued", at: 1, hold: "Held by #12: CI running" } } });
+    render(<ThreadTodoCard todo={threadReviewTodo(review)} running={false}
+      onRun={vi.fn()} onStartReview={vi.fn()} onResolve={vi.fn()} onDoHere={vi.fn()} onSetItemChecked={vi.fn()} />);
+    await waitFor(() => expect(document.querySelector(`.review-todo__auto[data-phase="queued"]`))
+      .toHaveTextContent("Auto-fix waiting · Held by #12: CI running"));
+    expect(screen.queryByText("sends when the current turn ends", { exact: false })).not.toBeInTheDocument();
+    // The owner cleared the hold; a running turn is now what it waits on.
+    vi.mocked(api.readReviewAutoFix).mockResolvedValueOnce(
+      { status: { armedTurnIds: [], runs: { review: { phase: "queued", at: 1 } } } });
+    act(() => changed({ backend: "codex", threadId: "owner", at: 2 }));
+    await waitFor(() => expect(document.querySelector(`.review-todo__auto[data-phase="queued"]`))
+      .toHaveTextContent("Auto-fix queued · sends when the current turn ends"));
+  });
+
   it("hides a failed send once the card sends its own fix, and shows a new failure", async () => {
     const base = installApi(review, review);
     let changed: (event: ThreadTodosChangedEvent) => void = () => {};
@@ -645,5 +681,56 @@ describe("review naming", () => {
     expect(formatEvidenceLabel("https://github.com/example/atlas/commit/9c41e07aa")).toBe("Commit 9c41e07");
     expect(formatEvidenceLabel("https://github.com/example/atlas/pull/412#discussion_r1")).toBe("PR #412");
     expect(formatEvidenceLabel("https://www.example.com/notes")).toBe("example.com");
+  });
+});
+
+describe("reviews that could not run", () => {
+  const couldNotRun = { reason: "sandbox" as const, explanation: "git diff was blocked by the sandbox." };
+  const blocked: ThreadReview = { ...review, items: [], couldNotRun };
+  const blockedEntry: AppServerThreadReviewEntry = {
+    type: "review", id: "artifact", review: `Review could not run: ${couldNotRun.explanation}`, couldNotRun,
+    pinnedBranchReview: { verdict: "inconclusive" },
+  } as AppServerThreadReviewEntry;
+
+  it("shows the reason on the transcript card and offers Run again and Dismiss, not Mark handled", async () => {
+    const api = installApi({ ...blocked, status: "dismissed" }, blocked);
+    const runAgain = vi.fn();
+    render(
+      <TranscriptReviewActionContext.Provider value={runAgain}>
+        <TranscriptReview entry={blockedEntry} parentThreadId="owner" />
+      </TranscriptReviewActionContext.Provider>,
+    );
+    const row = await waitFor(() => {
+      const found = document.querySelector('.review-status[data-status="could-not-run"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    expect(within(row).getByText("Review could not run")).toBeInTheDocument();
+    expect(within(row).getByText("· Blocked by sandbox")).toBeInTheDocument();
+    expect(within(row).getByText(couldNotRun.explanation)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark handled" })).not.toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("button", { name: "Run again" }));
+    // The tracked review goes along, so the new review replaces it.
+    expect(runAgain).toHaveBeenCalledWith(expect.objectContaining({ id: "review", couldNotRun }));
+    fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", status: "dismissed" }));
+  });
+
+  it("keeps the reason on the transcript card once the review is dismissed", async () => {
+    installApi(blocked, { ...blocked, status: "dismissed" });
+    render(<TranscriptReview entry={blockedEntry} parentThreadId="owner" />);
+    await waitFor(() => expect(document.querySelector(".review-status")).not.toBeNull());
+    expect(screen.getByText(couldNotRun.explanation)).toBeInTheDocument();
+  });
+
+  it("runs the review again from its To-do card instead of marking it handled", async () => {
+    const { handlers, todo } = renderCard(blocked);
+    await screen.findByText("Blocked by sandbox");
+    expect(screen.queryByText("No findings to settle")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark handled" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Run again" }));
+    expect(handlers.onStartReview).toHaveBeenCalledWith(expect.objectContaining({
+      id: todo.id, action: { type: "start_review" },
+    }));
   });
 });

@@ -117,6 +117,13 @@ const DISCORD_COMMAND_DEFINITIONS: Array<
   },
   {
     contexts: COMMAND_CONTEXTS,
+    description: "Show open to-do cards for the bound PwrAgent thread.",
+    integration_types: COMMAND_INTEGRATION_TYPES,
+    name: "todos",
+    type: ApplicationCommandType.ChatInput,
+  },
+  {
+    contexts: COMMAND_CONTEXTS,
     description: "Continue a Claude thread after its session was deleted.",
     integration_types: COMMAND_INTEGRATION_TYPES,
     name: "continue",
@@ -159,6 +166,21 @@ const DISCORD_COMMAND_DEFINITIONS: Array<
     options: [
       {
         description: "Optional action, such as: cancel abcdef12",
+        name: "args",
+        required: false,
+        type: ApplicationCommandOptionType.String,
+      },
+    ],
+    type: ApplicationCommandType.ChatInput,
+  },
+  {
+    contexts: COMMAND_CONTEXTS,
+    description: "Send a saved prompt to the bound PwrAgent thread.",
+    integration_types: COMMAND_INTEGRATION_TYPES,
+    name: "p",
+    options: [
+      {
+        description: "Prompt name, then any text to add, such as: review focus on auth",
         name: "args",
         required: false,
         type: ApplicationCommandOptionType.String,

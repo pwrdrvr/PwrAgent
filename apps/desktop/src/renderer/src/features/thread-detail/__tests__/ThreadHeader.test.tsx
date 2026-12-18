@@ -206,7 +206,7 @@ describe("ThreadHeader", () => {
     );
   });
 
-  it("leaves the integrated terminal control to the composer", () => {
+  it("does not render an integrated terminal toggle in the thread header", () => {
     render(
       <ThreadHeader
         thread={thread}
@@ -233,22 +233,6 @@ describe("ThreadHeader", () => {
 
     fireEvent.click(
       screen.getByRole("button", { name: "Rewind to before the last prompt" }),
-    );
-
-    expect(onOpen).toHaveBeenCalledOnce();
-  });
-
-  it("opens Grok workflow budgets from the header control", () => {
-    const onOpen = vi.fn();
-    render(
-      <ThreadHeader
-        thread={{ ...thread, source: "acp:grok" }}
-        workflowBudget={{ onOpen }}
-      />,
-    );
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Configure Grok workflow budgets" }),
     );
 
     expect(onOpen).toHaveBeenCalledOnce();

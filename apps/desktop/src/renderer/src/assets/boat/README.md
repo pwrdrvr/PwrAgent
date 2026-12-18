@@ -1,7 +1,7 @@
 # Boat mark
 
 `boat-mark.svg` is Boat's own site icon, **unaltered**. The New thread
-launchpad's Boat tile and Boat's row in Settings → Plugins draw it.
+launchpad's Boat tile and Boat's row in Settings → Plugins & MCPs draw it.
 
 ## Source
 

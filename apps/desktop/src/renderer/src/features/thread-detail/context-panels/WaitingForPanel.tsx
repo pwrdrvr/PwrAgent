@@ -598,7 +598,9 @@ function describeWake(
     }
     case "scheduled_action": {
       // The agent set this one for itself; the operator's are messages.
-      const noun = wake.actionKind === "review" ? "Review" : wake.createdBy === "agent" ? "Follow-up" : "Message";
+      const noun = wake.actionKind === "review" ? "Review"
+        : wake.actionKind === "notification" ? "Notice"
+        : wake.createdBy === "agent" ? "Follow-up" : "Message";
       const plainTitle = wake.status === "held"
         ? `${noun} held`
         : wake.wakesAt !== undefined && wake.wakesAt > now
@@ -809,7 +811,7 @@ function renderDetail(
                 <span className="waiting-for-panel__cond-dot" aria-hidden="true" />
                 {`${name} ${threadDependencyConditionPhrase(condition)}`}
                 {condition.ciRun?.environments?.length ? ` · ${condition.ciRun.environments.join(", ")} only` : ""}
-                {met ? ` · ${condition.ciRun || condition.when === "merge_build" ? `${evidence!.reason} · ` : ""}${formatWatchTime(evidence!.observedAt, now)}` : failed ? ` · ${evidence!.reason}` : ""}
+                {met ? ` · ${condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal" ? `${evidence!.reason} · ` : ""}${formatWatchTime(evidence!.observedAt, now)}` : failed ? ` · ${evidence!.reason}` : ""}
                 {run ? ` · ${summarizeThreadDependencyCiRun(run)} · checked ${formatWatchTime(run.checkedAt, now)}` : ""}
                 {build ? ` · ${summarizeThreadDependencyMergeBuild(build)} · checked ${formatWatchTime(build.checkedAt, now)}` : ""}
               </span>
@@ -835,7 +837,7 @@ function renderDetail(
             {wake.model ? <><dt>Runs on</dt><dd>{wake.model}</dd></> : null}
             {wake.createdAt !== undefined ? <><dt>Since</dt><dd>{formatWatchTime(wake.createdAt, now)}</dd></> : null}
           </dl>
-          {showTab("subagents", "Show in Sub-agents")}
+          {showTab("subagents", "Show in Jobs")}
         </span>
       );
     case "scheduled_action":
@@ -863,14 +865,14 @@ function renderDetail(
       return (
         <span className="waiting-for-panel__detail">
           {wake.task.progress ? <span className="pr-watch-list__sub">{wake.task.progress}</span> : null}
-          {showTab("actions", "Show in Actions")}
+          {showTab("actions", "Show in Jobs")}
         </span>
       );
     case "pr_watch":
     case "pr_auto_fix":
       return (
         <span className="waiting-for-panel__detail">
-          {showTab("prs", "Show in Pull requests")}
+          {showTab("prs", "Show in PRs")}
         </span>
       );
     case "held_message":

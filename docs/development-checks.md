@@ -33,9 +33,16 @@ Read this before source edits, dependency installation, test execution, lint/too
   propose it, say it bills per second while running and wait for approval.
   If approval or capacity is missing, keep using local checks and CI.
   Follow the [Boat verification skill](../.agents/skills/boat-verification/SKILL.md)
-  for setup, checks and cleanup. The
-  [old Sandboxer procedure](../.agents/skills/sandboxer-verification/SKILL.md)
-  is preserved as a historical reference.
+  for setup, checks and cleanup.
+- Before claiming a GitHub Actions CI speedup or attributing a CI timing
+  regression to code, read
+  [GitHub Actions CI Benchmarking and Runner Variance](gha-ci-benchmarking.md)
+  and use the
+  [GHA CI benchmarking skill](../.agents/skills/gha-ci-benchmarking/SKILL.md)
+  to record runner hardware metadata, run paired same-runner A/B comparisons
+  in both execution orders, verify SKU-independent work counters and test
+  inventory parity, and keep throwaway benchmark workflows on separate
+  experiment branches.
 
 ### Codex sandbox codesign failure
 
@@ -102,6 +109,72 @@ signature check.
 - Do not put a standalone `--` before the focus arguments.
 - The command `pnpm test -- apps/...` runs the full workspace suite.
 
+## Chromium renderer layout check
+
+Install the browser once with
+`pnpm --filter @pwragent/desktop exec playwright install --only-shell chromium`.
+CI caches `~/.cache/ms-playwright` keyed on the pinned headless-shell and ffmpeg
+revisions, runs that same command on cache miss, and fails the step if the log
+shows apt. Do not pass `--with-deps` in CI. The GitHub-hosted Ubuntu image
+already has Chromium's shared libraries, and apt has cancelled the ten-minute
+renderer layout job while downloading fonts and Mesa.
+Run `pnpm --filter @pwragent/desktop test:renderer-layout`.
+The fixture server prebuilds the layout HTML entries once with Vite and serves
+them statically from `vite preview` starting at loopback port `5591` (advancing
+locally when a port is occupied). Playwright runs spec files in parallel across
+workers and uses the URL reported at startup. CI verifies the local fallback
+with `5591` occupied, then runs the suite across two shards on port `5591`.
+The required Linux `Test` check includes this Playwright project on product
+changes. Vite serves the real renderer components and stylesheet to headless
+Chromium. The project runs without Electron. The terminal fixture supplies an
+in-memory IPC bridge that records the PTY grid and emits terminal events.
+
+For a one-off renderer verification with a custom Vite config, call
+[`withRendererFixture`](../apps/desktop/scripts/with-renderer-fixture.mjs)
+from the verification script. Pass the fixture's config path and run the
+browser checks inside the callback, using the supplied loopback URL. Vite
+runs in the verification process and the listener closes on completion,
+failure, or process exit.
+
+```js
+// From a verification script in apps/desktop/.local.
+import { withRendererFixture } from "../scripts/with-renderer-fixture.mjs";
+
+await withRendererFixture("/absolute/path/to/vite.config.mts", async (url) => {
+  await page.goto(url);
+  // Run the fixture assertions or capture evidence here.
+});
+```
+
+- The sidebar model shares one page across five generated fast-check layouts,
+  one for each sidebar lens, and three fixed regressions. It checks that lanes
+  fit, lead PR numbers and Minimal's rollups render, and controls fit within
+  their surfaces and clipping ancestors.
+- The thread terminal model runs five fixed regressions in CI. It measures
+  xterm rows, the IPC error row, and the ended bar against their clipping
+  bounds, checks grip hit targets and resize distances, and compares the
+  painted grid with the PTY size after fitting.
+- The composer band model mounts the real dictation feedback in the thread
+  composer's band, and short and tall rows in both that band and the Star
+  Map chat card's band, which shares its overflow fades. It runs three fixed
+  regressions and five generated cases, and checks that a band scrolls only
+  as far as its rows overflow, fades only the edges with rows past them,
+  and that a live transcript scrolls only past six lines. Set `MBT_RUNS` to
+  widen the generated search.
+- The composer input model builds the thread composer's box in the shape
+  `renderComposerView` renders. Each step applies one frame of changes: the
+  `@` picker, draft edits, the Referenced folders row, the hidden-skill note,
+  and Review taking the input's place. It runs two fixed regressions and five
+  generated cases, and checks that the input keeps its box, its one-line
+  floor and every draft line, and that the review panel keeps its box. Set
+  `MBT_RUNS` to widen the search.
+
+Set `PWRAGENT_TERMINAL_LAYOUT_SEARCH=1` to also run five generated terminal
+sequences of at most five transitions with a fresh seed. A failure identifies
+the example or the generated seed and case. Set `PWRAGENT_LAYOUT_SEED` to the
+reported seed to replay generated cases. Setting the seed also enables the
+terminal search.
+
 ## Code Formatting & Linting
 
 - Use Oxlint only as a correctness linter. Run `pnpm lint:oxlint` after edits.
@@ -126,6 +199,51 @@ signature check.
   JavaScript API consumers such as ESLint and dependency-cruiser.
 - Dependency-boundary checks run uncached so resolution configuration changes
   always rebuild the graph.
+
+### Property budget before commit
+
+Run `pnpm lint:property-budget` for the same full scan used by CI. The
+optional pre-commit check uses the same rules and reads the tests and
+baseline from Git's index, so it checks what the commit will contain even
+with partially staged files. It skips unrelated changes and scans all
+staged-tree tests when the checker or baseline changes. For a scan to
+run, the working copy of `scripts/lint-property-budget.mjs` must match
+the index.
+
+With Git 2.54 or later and no hooks that restage files, run these commands
+from the repository root in a shell such as Bash or Git Bash to register
+a configured hook:
+
+```sh
+git config --local hook.pwragent-property-budget.command 'if test -f scripts/lint-staged-property-budget.mjs; then node scripts/lint-staged-property-budget.mjs; fi'
+git config --local hook.pwragent-property-budget.event pre-commit
+git hook list --show-scope pre-commit
+```
+
+The local configuration applies to all linked worktrees of this clone and
+coexists with existing hooks, including Git LFS. Git runs the check from
+the committing worktree. Branches without the script skip it. Make sure
+`node` is on the committing client's `PATH`, and run a separate
+`pnpm install` in each worktree before committing property tests.
+
+Git runs configured hooks before the traditional `pre-commit` hook. If
+a hook stages edits, add the budget check at the end of your traditional
+`pre-commit` hook, after staging has finished. Remove any configured
+budget hook using the command below.
+
+Use the traditional hook setup with older Git too. To create a hook,
+add a `#!/bin/sh` header and make the script executable at the path
+printed by `git rev-parse --git-path hooks/pre-commit`.
+
+```sh
+if test -f scripts/lint-staged-property-budget.mjs; then
+  node scripts/lint-staged-property-budget.mjs || exit $?
+fi
+```
+
+Run `node scripts/lint-staged-property-budget.mjs` from the repository root
+to check the index on demand. To remove the configured hook, run
+`git config --local --remove-section hook.pwragent-property-budget`.
 
 ### Typecheck projects
 

@@ -21,11 +21,16 @@ import type {
 import type { DesktopHelperModelSettings, HelperModelId } from "@pwragent/shared/helper-models";
 import type { JsonRpcTransport } from "@pwrdrvr/agent-transport";
 import { pullRequestReviewPrompt, pullRequestReviewUrl } from "../../shared/__tests__/fixtures/pull-request-review";
-import gitBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 import navigationListingBudgets from "./fixtures/navigation-listing-budgets.json";
 import contentFilterCapture from "./fixtures/codex-content-filter-block.json";
 import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-approval";
 import { buildAutomationMcpConsent } from "../mcp-connections/mcp-approval-consent";
+import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
+import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { materializeFederationThreadRead, projectFederationThreadRead } from "../federation/federation-thread-read";
+import { assistantDeltaForBackendEvent, assistantTextForBackendEvent } from "../messaging/core/messaging-backend-event-helpers";
+import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
 import {
   buildLiveToolDetails,
   summarizeLiveActivity,
@@ -252,6 +257,7 @@ class MockTransport implements JsonRpcTransport {
   captureHistoryResponses = false;
   readonly historyResponses: Array<{ method: string; bytes: number }> = [];
   mcpServerStatusResponse?: () => void;
+  respond?: (method: string, params: Record<string, unknown>) => object | undefined;
   readonly options?: unknown;
   closeCount = 0;
   connectCount = 0;
@@ -310,6 +316,12 @@ class MockTransport implements JsonRpcTransport {
       method?: string;
       params?: Record<string, unknown>;
     };
+
+    const fixtureResponse = this.respond?.(payload.method ?? "", payload.params ?? {});
+    if (fixtureResponse) {
+      this.messageHandler(JSON.stringify({ id: payload.id, ...fixtureResponse }));
+      return;
+    }
 
     for (const notification of MockTransport.preResponseNotificationsByMethod.get(payload.method ?? "") ?? []) {
       this.messageHandler(JSON.stringify(notification));
@@ -919,6 +931,7 @@ class MockTransport implements JsonRpcTransport {
           id: payload.id,
           result: {
             authorizationUrl: "https://example.test/oauth",
+            ...(payload.params?.threadId ? { loginId: "attempt-1" } : {}),
           },
         }),
       );
@@ -977,6 +990,7 @@ class MockTransport implements JsonRpcTransport {
           jsonrpc: "2.0",
           id: payload.id,
           result:
+            MockTransport.threadTurnsListResultByRequest.get(`${threadId}:${cursor}:${payload.params?.itemsView}`) ??
             MockTransport.threadTurnsListResultByRequest.get(
               `${threadId}:${cursor}`,
             ) ?? { data: [], nextCursor: null, backwardsCursor: null },
@@ -1331,6 +1345,17 @@ class MockTransport implements JsonRpcTransport {
       return;
     }
 
+    if (payload.method === "thread/backgroundTerminals/clean") {
+      this.messageHandler(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: payload.id,
+          result: {},
+        }),
+      );
+      return;
+    }
+
     if (payload.method === "thread/unsubscribe") {
       // Codex unloads an idle thread once its last subscriber leaves.
       this.loadedThreads.delete(String(payload.params?.threadId));
@@ -1533,6 +1558,187 @@ async function waitForLatestTransportRequest(
 }
 
 describe("CodexAppServerClient", () => {
+  // An unsubscribed thread stays resident. A resume with overrides replaces it
+  // only when it has no subscribers and no live turn. Check the effective
+  // session at each accepted turn, including the initial untouched worker.
+  it.each([false, true])("reuses one Factory worker and restores ordinary tools (fresh: %s)", async (fresh) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const host = getOwnerHostServices();
+    const runtimePolicy = createOutpostRuntimePolicy({ PWRAGENT_OUTPOST_FEDERATION_ROLE: "full" });
+    installOwnerHostServices({ ...host, runtimePolicy });
+    const flushDiagnostics = Promise.withResolvers<void>();
+    const client = createCodexAppServerGenerationPool(() => new CodexAppServerClient({
+      connectionObserver: { onMessage: ({ envelope }) => envelope.method === "thread/status/changed" ? flushDiagnostics.promise : undefined },
+    }), {
+      isThreadBusy: () => false, isThreadPinned: () => false, checkIntervalMs: 0,
+    });
+    const threadId = "thread-3";
+    const cwd = path.join(os.tmpdir(), "pwragent-factory-fixture", "worktree");
+    const permissionProfile = "pwragent-outpost-workspace-write";
+    const input = [{ type: "text" as const, text: "Run local tests." }];
+    const tool = { type: "function" as const, name: "operator_tool", description: "Operator tool", inputSchema: {}, deferLoading: false };
+    const factory = { threadId, cwd, permissionProfile, input, onBeforeStart: async () => true };
+    const manual = { threadId, cwd, input, approvalPolicy: "on-request", sandbox: "read-only", dynamicTools: [tool] };
+    let saved = !fresh;
+    let subscribed = true;
+    let active: string | undefined;
+    let serial = 0;
+    let session: Record<string, unknown> = { permissions: "pwragent-outpost-read-only", dynamicTools: [tool] };
+    let otherSubscriber = false;
+    let malformedRelease = false;
+    let unknownStart = false;
+    let unrelatedTurn: string | undefined;
+    const snapshots: Array<Record<string, unknown>> = [];
+    const transport = MockTransport.instances.at(-1)!;
+    transport.respond = (method, params) => {
+      const metadata = { id: threadId, status: { type: active ? "active" : "idle" }, historyMode: "paginated", ephemeral: false };
+      if (method === "thread/start") return { result: { thread: metadata } };
+      if (method === "server/capabilities/read") return { result: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } } };
+      if (method === "config/read") return { result: { config: { mcp_servers: { local: {} } } } };
+      if (params.threadId === "other-worker" && method === "turn/start") {
+        unrelatedTurn = "other-turn";
+        transport.notify("turn/started", { threadId: "other-worker", turn: { id: unrelatedTurn, status: "inProgress" } });
+        return { result: { turn: { id: unrelatedTurn } } };
+      }
+      if (params.threadId !== threadId) return;
+      if (method === "thread/read") {
+        if (params.includeTurns) saved = true;
+        return { result: { thread: { ...metadata, turns: [] } } };
+      }
+      if (method === "thread/unsubscribe") {
+        if (malformedRelease) return { result: {} };
+        const status = subscribed ? "unsubscribed" : "notSubscribed";
+        if (otherSubscriber) transport.notify("thread/status/changed", { threadId, status: { type: "notLoaded" } });
+        subscribed = false;
+        return { result: { status } };
+      }
+      if (method === "thread/resume") {
+        if (!saved) return { error: { code: -32600, message: "no rollout found" } };
+        if (!subscribed && !otherSubscriber && !active && (params.config || params.permissions)) {
+          transport.notify("thread/status/changed", { threadId, status: { type: "notLoaded" } });
+          session = params;
+        }
+        subscribed = true;
+        return { result: { ...session, thread: { ...metadata, environments: [] }, activePermissionProfile: { id: session.permissions } } };
+      }
+      if (method === "mcpServerStatus/list") return { result: { data: [], nextCursor: null } };
+      if (method === "turn/start") {
+        expect(active).toBeUndefined();
+        snapshots.push(session);
+        active = `worker-turn-${++serial}`;
+        transport.notify("turn/started", { threadId, turn: { id: active, status: "inProgress" } });
+        return { result: unknownStart ? { turn: {} } : { turn: { id: active } } };
+      }
+    };
+    const complete = async () => {
+      const finished = Promise.withResolvers<void>();
+      const stop = client.onNotification((event) => { if (event.method === "turn/completed") finished.resolve(); });
+      transport.notify("turn/completed", { threadId, turn: { id: active, status: "completed" } });
+      active = undefined;
+      await finished.promise;
+      stop();
+    };
+    try {
+      if (fresh) await client.startThread({ cwd, dynamicTools: [tool] });
+      const ready = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<boolean>();
+      const first = client.startFactoryBuilderTurn({ ...factory, onBeforeStart: () => {
+        ready.resolve();
+        return gate.promise;
+      } });
+      await Promise.race([ready.promise, first]);
+      try {
+        await expect(client.startTurn(manual)).rejects.toThrow("already has a turn starting");
+        await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("request_start_refused");
+        await expect(client.startTurn({ ...manual, threadId: "other-worker" })).resolves.toMatchObject({ turnId: "other-turn" });
+      } finally {
+        gate.resolve(true);
+        await first;
+      }
+      await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("request_start_refused");
+      await complete();
+      malformedRelease = true;
+      await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("request_start_refused");
+      malformedRelease = false;
+      otherSubscriber = true;
+      await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("request_start_refused");
+      await expect(client.startTurn(manual)).rejects.toThrow("did not confirm");
+      otherSubscriber = false;
+      expect(snapshots).toHaveLength(1);
+      await expect(client.startFactoryBuilderTurn(factory)).resolves.toMatchObject({ turnId: "worker-turn-2" });
+      await complete();
+      unknownStart = true;
+      await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("turn identity is unknown");
+      await expect(client.startTurn(manual)).rejects.toThrow("is not idle");
+      await expect(client.startFactoryBuilderTurn(factory)).rejects.toThrow("request_start_refused");
+      await complete();
+      unknownStart = false;
+      await expect(client.startTurn(manual)).resolves.toMatchObject({ turnId: "worker-turn-4" });
+      expect(snapshots.slice(0, 3)).toEqual(Array.from({ length: 3 }, () => expect.objectContaining({
+        approvalPolicy: "never", permissions: permissionProfile, dynamicTools: [],
+        config: expect.objectContaining({ mcp_servers: { local: { enabled: false } } }),
+      })));
+      expect(snapshots[3]).toMatchObject({ approvalPolicy: "on-request", permissions: "pwragent-outpost-read-only", dynamicTools: [tool] });
+      expect(snapshots[3]?.config).toBeUndefined();
+      expect(client.threadDependsOnAppServer("other-worker")).toBe(true);
+      expect(unrelatedTurn).toBe("other-turn");
+      expect(transport.sentMessages.map((message) => JSON.parse(message))
+        .filter(({ method, params }) => method === "thread/read" && params.includeTurns)).toHaveLength(fresh ? 1 : 0);
+      expect(transport.closeCount).toBe(0);
+    } finally {
+      flushDiagnostics.resolve();
+      await client.close();
+      installOwnerHostServices(host);
+    }
+  });
+
+  it.each(["allowed", "MCP server", "wrong profile", "resident session", "remote environment", "revoked", "unsupported"])(
+    "requires workspace-only provider proof before sending Factory input (%s)", async (scenario) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      const client = new CodexAppServerClient();
+      const threadId = "thread-2";
+      const cwd = "/fixture/worktree";
+      const permissionProfile = "pwragent-outpost-workspace-write";
+      const input = [{ type: "text" as const, text: "Run local tests." }];
+      MockTransport.configReadResult = { config: { mcp_servers: { "inherited-forge": {}, "pwragent_tools": {} } } };
+      MockTransport.serverCapabilitiesResult = scenario === "unsupported" ? {} : {
+        codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" },
+      };
+      MockTransport.instances.at(-1)!.respond = (method) => method === "thread/unsubscribe"
+        ? { result: { status: scenario === "resident session" ? "unsubscribed" : "notLoaded" } } : undefined;
+      MockTransport.threadStatusByThreadId.set(threadId, { type: scenario === "resident session" ? "idle" : "notLoaded" });
+      MockTransport.threadResumeResult = {
+        thread: { id: threadId, status: { type: "idle" }, environments: scenario === "remote environment" ? [{ environmentId: "remote" }] : [] },
+        cwd, runtimeWorkspaceRoots: [cwd], modelProvider: "openai", approvalPolicy: "never",
+        activePermissionProfile: { id: scenario === "wrong profile" ? ":workspace" : permissionProfile },
+      };
+      MockTransport.threadMcpServerStatusResult = { data: scenario === "MCP server" ? [{ name: "inherited-forge", tools: {} }] : [], nextCursor: null };
+      const getRequests = () => MockTransport.instances.flatMap(({ sentMessages }) => sentMessages)
+        .map((message) => JSON.parse(message) as { method: string; params: object });
+      try {
+        const started = client.startFactoryBuilderTurn({ threadId, cwd, input, permissionProfile,
+          onBeforeStart: async () => scenario !== "revoked" });
+        if (scenario !== "allowed") {
+          await expect(started).rejects.toThrow("request_start_refused");
+          expect(getRequests().filter(({ method }) => method === "turn/start")).toHaveLength(0);
+          return;
+        }
+        await expect(started).resolves.toEqual({ threadId, turnId: "turn-1" });
+        const proof = getRequests();
+        expect(proof.find(({ method }) => method === "thread/resume")?.params).toMatchObject({
+          cwd, runtimeWorkspaceRoots: [cwd], modelProvider: "openai", approvalsReviewer: "user", dynamicTools: [],
+          config: { web_search: "disabled", notify: [], features: { hooks: false, apps: false, plugins: false, multi_agent: false },
+            mcp_servers: { "inherited-forge": { enabled: false }, pwragent_tools: { enabled: false } } },
+        });
+        expect(proof.find(({ method }) => method === "turn/start")?.params).toMatchObject({
+          cwd, runtimeWorkspaceRoots: [cwd], approvalPolicy: "never", permissions: permissionProfile, input,
+        });
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it("keeps protocol browsing passive and admits every mutating request before dispatch", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     let allowed = false;
@@ -1579,6 +1785,30 @@ describe("CodexAppServerClient", () => {
         .toEqual(expected);
     } finally { await client.close(); }
   });
+
+  it.each(["standard", "daybreakBlue", "daybreakRed", undefined] as const)(
+    "separates the Daybreak thread preference from the explicit turn program %s",
+    async (cyberAccessProgram) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      MockTransport.serverVersion = "0.177.4";
+      const client = new CodexAppServerClient({ command: "codex" });
+      try {
+        const model = "gpt-6-sol";
+        const { threadId } = await client.startThread({ model, cyberAccessProgram });
+        await client.startTurn({ threadId, model, cyberAccessProgram, input: [{ type: "text", text: "Work" }] });
+        const requests = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)));
+        const start = requests.findLast((message) => message.method === "thread/start").params;
+        const turn = requests.findLast((message) => message.method === "turn/start").params;
+        expect(start.daybreakEnabled).toBe(cyberAccessProgram === undefined ? undefined : cyberAccessProgram !== "standard");
+        expect(start).not.toHaveProperty("cyberAccessProgram");
+        expect(turn.model).toBe(model);
+        expect(turn.cyberAccessProgram).toBe(cyberAccessProgram);
+        expect(turn).not.toHaveProperty("daybreakEnabled");
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it.each(["root", null, undefined])("reads the exact parent root from metadata pages: %s", async (rootTurnId) => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
@@ -1630,6 +1860,23 @@ describe("CodexAppServerClient", () => {
       const methods = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message).method));
       expect(methods).not.toContain("thread/turns/list");
     } finally { await client.close(); }
+  });
+
+  it.each(["compact", "rewind"] as const)("restores scoped MCP during the first resume for %s", async (operation) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "thread-2";
+    const config = { mcp_servers: { pwragent_apps_test: { required: true, url: "http://127.0.0.1:8765/mcp" } } };
+    const client = new CodexAppServerClient({
+      resolveThreadResumeConfig: async (id) => id === threadId ? config : undefined,
+    });
+    try {
+      if (operation === "compact") await client.compactThread({ threadId });
+      else await client.revertThread({ threadId, beforeTurnId: "turn-2" });
+      const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
+      expect(requests.find((request) => request.method === "thread/resume")?.params).toMatchObject({ threadId, config });
+    } finally {
+      await client.close();
+    }
   });
 
   it.each([false, true])("applies the compaction model before compacting (already loaded: %s)", async (alreadyLoaded) => {
@@ -1691,6 +1938,294 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["hide", { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } }, /helpline/i],
+    ["protection", { version: 1, mode: "block", reason: { kind: "protection", protectionType: "omnimod" } }, /safety/i],
+    ["cyber", { version: 1, mode: "block", reason: { kind: "cyber", trustedAccess: false } }, /cybersecurity/i],
+    ["restricted fallback", null, /withheld/i],
+    ["unsupported version", { version: 2, mode: "show", trustedContacts: "skip" }, /withheld/i],
+    ["unknown mode", { version: 1, mode: "future" }, /withheld/i],
+    ["unknown annotation", { version: 1, mode: "show", trustedContacts: "skip", annotation: { kind: "future" } }, /withheld/i],
+  ] as const)("keeps a %s answer body out of both replay views and the latest snippet", async (_label, display, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const body = "BLUE PAPER MARKER";
+    const item = {
+      type: "agentMessage", id: "answer", text: body, phase: "final_answer",
+      parts: [{ type: "text", text: body }], delivery: "async", questions: [{ title: body, options: null }],
+      startedAtMs: 100, completedAtMs: 200,
+      memoryCitation: { entries: [{ path: "MEMORY.md", lineStart: 1, lineEnd: 1, note: body }], threadIds: [] },
+      moderation: { moderated: true, display },
+    };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
+    expect(JSON.stringify(replay)).not.toContain(body);
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+    for (const answer of [replay.messages[0], replay.entries[0]]) {
+      expect(answer).toMatchObject({ id: "answer", text: replay.lastAssistantMessage, startedAtMs: 100, completedAtMs: 200 });
+      expect(answer).not.toHaveProperty("memoryCitation");
+    }
+    const projected = projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay });
+    expect(JSON.stringify(projected)).not.toContain(body);
+    expect(materializeFederationThreadRead(projected).replay).toEqual(replay);
+  });
+
+  it.each([false, true])("keeps a withheld native review copy off the wire (review first: %s)", async (reviewFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper review marker";
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const review = { type: "event_msg", id: "review", payload: { type: "exited_review_mode", review: text } };
+    const items = reviewFirst ? [review, answer] : [answer, review];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain(text);
+    expect(JSON.stringify(projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay })))
+      .not.toContain(text);
+    expect(replay.entries.find((entry) => entry.type === "review")).toMatchObject({ id: "review", review: "Codex withheld this answer." });
+  });
+
+  it.each([false, true])("prefers the typed answer to ID-less replay mirrors (mirrors first: %s)", async (mirrorsFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper mirror marker";
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const events = [
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: text } },
+      { type: "agent_message", message: text },
+    ];
+    const turn = { id: "turn", items: [answer] };
+    const records = mirrorsFirst ? [...events, answer] : [answer, ...events];
+    for (const source of [
+      { thread: { turns: [{ ...turn, items: records }] } },
+      { thread: { turns: [turn] }, events },
+    ]) {
+      const replay = extractThreadReplayFromReadResult(source);
+      expect(JSON.stringify(replay)).not.toContain(text);
+      expect(replay.messages.map((message) => message.id)).toEqual(["answer"]);
+      expect(replay.lastAssistantMessage).toBe("Codex withheld this answer.");
+    }
+    expect(extractThreadReplayFromReadResult({ events }).lastAssistantMessage).toBe(text);
+  });
+
+  it.each([false, true])("discards keyed answer mirrors before reading their parts (mirror first: %s)", async (mirrorFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper keyed copy";
+    const readText = vi.fn(() => text);
+    const mirror = { type: "agent_message", itemId: "answer", parts: [{ type: "text", get text() { return readText(); } }] };
+    const answer = { type: "agentMessage", id: "answer", text, moderation: { moderated: true } };
+    const items = mirrorFirst ? [mirror, answer] : [answer, mirror];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain(text);
+    expect(replay.entries.map((entry) => entry.id)).toEqual(["answer"]);
+    expect(replay.messages.map((message) => message.text)).toEqual(["Codex withheld this answer."]);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("applies a split review answer decision only within its root (inner first: %s)", async (innerFirst) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper split review";
+    const exit = { type: "exitedReviewMode", id: "exit", review: text };
+    const outer = { id: "root", items: [exit] };
+    const inner = { id: "child", rootTurnId: "root", items: [
+      { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+    ] };
+    const unrelated = { id: "other", items: [{ ...exit, id: "other-exit" }] };
+    const turns = [...(innerFirst ? [inner, outer] : [outer, inner]), unrelated];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns } });
+    expect(replay.entries.find((entry) => entry.id === "exit")).toMatchObject({ review: "Codex withheld this answer." });
+    expect(replay.entries.find((entry) => entry.id === "other-exit")).toMatchObject({ review: text });
+  });
+
+  it.each([
+    { restricted: false, answerFirst: false },
+    { restricted: true, answerFirst: false },
+    { restricted: true, answerFirst: true },
+  ])("settles a live native review exit with its completed answer ($restricted, answer first: $answerFirst)", async ({ restricted, answerFirst }) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper live review";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const review = { type: "exitedReviewMode", id: "exit", review: text };
+      const answer = { type: "agentMessage", id: "answer", text, moderation: restricted ? { moderated: true } : null };
+      const completeAnswer = () => transport.emitInbound({ method: "item/completed", params: { ...ids, item: answer } });
+      if (answerFirst) completeAnswer();
+      for (const method of ["item/started", "item/completed"]) {
+        transport.emitInbound({ method, params: { ...ids, item: review } });
+      }
+      if (!answerFirst) completeAnswer();
+      // The native review capture omitted the exit from the terminal turn snapshot.
+      transport.emitInbound({ method: "turn/completed", params: { threadId: ids.threadId, turn: {
+        id: ids.turnId, status: "completed", items: answerFirst ? [review] : [answer],
+      } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      const firstCompletion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(JSON.stringify(notifications.slice(0, firstCompletion))).not.toContain(text);
+      expect(JSON.stringify(notifications).includes(text)).toBe(!restricted);
+      expect(notifications.filter((event) => event.method === "item/completed")).toMatchObject([
+        { params: { item: { id: answer.id } } },
+        { params: { item: { id: review.id, review: restricted ? "Codex withheld this answer." : text } } },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reconciles keyed copies and split native reviews in a live thread snapshot", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const text = "Blue paper snapshot";
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      MockTransport.instances.at(-1)!.emitInbound({ method: "thread/started", params: { thread: {
+        id: "thread", turns: [
+          { id: "outer", output: text, items: [{ type: "exitedReviewMode", id: "review", review: text }] },
+          { id: "inner", rootTurnId: "outer", items: [
+            { type: "agent_message", id: "answer", message: text },
+            { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+          ] },
+        ],
+      } } });
+      await vi.waitFor(() => expect(notifications.some((event) => event.method === "thread/started")).toBe(true));
+      expect(JSON.stringify(notifications)).toContain("Codex withheld this answer.");
+      expect(JSON.stringify(notifications)).not.toContain(text);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps legacy answers in their own turn when a different turn has a display decision", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const legacy = { type: "event_msg", payload: { type: "agent_message", message: "Earlier answer" } };
+    const answer = { type: "agentMessage", id: "answer", text: "Blue paper", moderation: { moderated: true } };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [
+      { id: "old", items: [legacy] }, { id: "new", items: [answer] },
+    ] } });
+    expect(replay.messages.map((message) => message.text)).toEqual(["Earlier answer", "Codex withheld this answer."]);
+  });
+
+  it("withholds a native review's shorter summary and structured output together", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const summary = "Blue paper review marker";
+    const text = `${summary}\n\nFull review comments:\n\n- [P2] Blue paper finding — /paper.ts:1\nBlue paper detail.`;
+    const items = [
+      { type: "agentMessage", id: "answer", text, moderation: { moderated: true } },
+      { type: "exitedReviewMode", id: "exit", review: summary, data: {
+        reviewOutput: { overall_explanation: summary, findings: [] },
+      } },
+    ];
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(JSON.stringify(replay)).not.toContain("Blue paper");
+    expect(replay.entries.find((entry) => entry.id === "exit")).not.toHaveProperty("output");
+  });
+
+  it.each(["parts", "content"])("keeps the show annotation in structured %s and the snippet", async (field) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const item = {
+      type: "agentMessage", id: "answer", text: "Plain fallback",
+      [field]: [{ type: "text", text: "Structured blue paper" }, { type: "image", url: "https://example.com/paper.png" }],
+      moderation: { moderated: true, display: { version: 1, mode: "show", trustedContacts: "skip",
+        annotation: { kind: "wellbeingHelpline", subject: "answer" } } },
+    };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
+    const message = replay.messages[0];
+    expect(message.text).toContain("Structured blue paper");
+    expect(message.text).not.toContain("Plain fallback");
+    expect(message.text.match(/Find a helpline/g)).toHaveLength(1);
+    expect(message.parts?.filter((part) => part.type === "text").map((part) => part.text).join("\n\n")).toBe(message.text);
+    expect(message.parts).toContainEqual({ type: "image", url: "https://example.com/paper.png" });
+    expect(replay.entries[0]).toMatchObject({ text: message.text, parts: message.parts });
+    expect(replay.lastAssistantMessage).toBe(message.text);
+  });
+
+  it("keeps distinct withheld answers across an ordinary reply and discards their legacy mirrors", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const item = { type: "agentMessage", id: "first", text: "BLUE PAPER MARKER", moderation: { moderated: true } };
+    const last = { ...item, id: "last" };
+    const replay = extractThreadReplayFromReadResult({ thread: {
+      turns: [{ id: "turn", items: [item, { type: "agentMessage", id: "middle", text: "Ordinary" }, last] }],
+      messages: [{ role: "assistant", messageId: last.id, text: last.text }],
+    } });
+    expect(replay.messages.map((message) => message.id)).toEqual(["first", "middle", "last"]);
+    expect(replay.lastAssistantMessage).toBe(replay.messages[0].text);
+    expect(JSON.stringify(replay)).not.toContain(item.text);
+  });
+
+  it.each([
+    [undefined, /^Blue paper$/],
+    [{ moderated: false, display: null }, /^Blue paper$/],
+    [{ moderated: true, display: { mode: "show", version: 1, trustedContacts: "skip" } }, /^Blue paper$/],
+    ...(["prompt", "answer"] as const).map((subject) => [
+      { moderated: true, display: { mode: "show", version: 1, trustedContacts: "check", extension: "ok",
+        annotation: { kind: "wellbeingHelpline", subject } } },
+      new RegExp(`^Blue paper.*${subject === "prompt" ? "your message" : "this answer"}.*helpline`, "is"),
+    ] as const),
+  ] as const)("preserves the allowed body and applies its show annotation once (%j)", async (moderation, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [{
+      id: "answer", type: "agentMessage", text: "Blue paper", moderation,
+    }] }] } });
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.entries[0]).toMatchObject({ text: replay.lastAssistantMessage });
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+  });
+
+  it.each([
+    ["hide", { moderated: true, display: { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } } }],
+    ["annotated", { moderated: true, display: { version: 1, mode: "show", trustedContacts: "check",
+      annotation: { kind: "wellbeingHelpline", subject: "prompt" } } }],
+    ["ordinary", null],
+  ] as const)("releases the completed %s display text on 0.174, even after a provisional delta", async (kind, moderation) => {
+    const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "blue-thread", turnId: "paper-turn" };
+      const body = "BLUE PAPER MARKER";
+      const item = { type: "agentMessage", id: "blue", text: body, phase: "final_answer", moderation: null };
+      // Codex can synthesize a populated start, or send a delta before the decision.
+      transport.emitInbound({ method: "item/started", params: { ...ids, item } });
+      transport.emitInbound({ method: "item/agentMessage/delta", params: { ...ids, itemId: item.id, delta: body } });
+      if (moderation) transport.emitInbound({ method: "turn/moderationMetadata", params: { ...ids, metadata: {
+        final_answer_moderation: { item_id: item.id, ...moderation }, generation: { private: "GREY PAPER MARKER" },
+      } } });
+      transport.emitInbound({ method: "rawResponseItem/completed", params: { ...ids,
+        item: { type: "message", role: "assistant", content: [{ type: "output_text", text: body }] } } });
+      transport.emitInbound({ method: "rawResponse/completed", params: { ...ids,
+        responseId: "paper-response", usage: null, usageMetadata: null } });
+      const completed = {
+        ...item, moderation,
+        ...(kind === "annotated" ? { content: [{ type: "output_text", text: "Structured blue paper" }] } : {}),
+      };
+      transport.emitInbound({ method: "item/completed", params: { ...ids, item: completed } });
+      transport.emitInbound({ method: "turn/completed", params: { ...ids,
+        turn: { id: ids.turnId, status: "completed", items: [completed] } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      expect(JSON.stringify(notifications)).not.toContain("GREY PAPER MARKER");
+      const completion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(completion).toBeGreaterThan(0);
+      expect(JSON.stringify(notifications.slice(0, completion))).not.toContain(body);
+      expect(JSON.stringify(notifications).includes(body)).toBe(kind === "ordinary");
+      const expected = kind === "ordinary" ? body : expect.stringMatching(/helpline/i);
+      const events = notifications.map((notification) => ({ backend: "codex" as const, notification }));
+      expect(events.map(assistantDeltaForBackendEvent).filter(Boolean)).toEqual([]);
+      const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: ids.turnId, items: [completed] }] } });
+      expect(events.map(assistantTextForBackendEvent).filter(Boolean)).toEqual([replay.lastAssistantMessage]);
+      expect(notifications.find((event) => event.method === "item/completed")).toMatchObject({
+        params: { item: { id: item.id, text: expected } },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("filters injected Agent memory from live and replayed user items while preserving quoted markers", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
@@ -1720,8 +2255,9 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it("carries partial-answer phases from item start to phase-less deltas until turn completion", async () => {
+  it("carries pre-0.174 partial-answer phases from item start to phase-less deltas until turn completion", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = "0.173.0";
     const client = new CodexAppServerClient();
     const notifications: AppServerNotification[] = [];
     client.onNotification((notification) => { notifications.push(notification); });
@@ -1730,13 +2266,13 @@ describe("CodexAppServerClient", () => {
       const transport = MockTransport.instances.at(-1)!;
       const ids = { threadId: "phase-thread", turnId: "phase-turn" };
       transport.emitInbound({ method: "item/started", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
+        ...ids, startedAtMs: 1234, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
       } });
       transport.emitInbound({ method: "item/agentMessage/delta", params: {
         ...ids, itemId: "partial", delta: "Initial result.",
       } });
       transport.emitInbound({ method: "item/completed", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
+        ...ids, completedAtMs: 1280, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
       } });
       transport.emitInbound({ method: "item/started", params: {
         ...ids, item: { id: "final", type: "agentMessage", phase: "final_answer", text: "" },
@@ -1753,10 +2289,47 @@ describe("CodexAppServerClient", () => {
       } });
       await vi.waitFor(() => expect(notifications).toHaveLength(7));
       expect(notifications[0]).toMatchObject({ params: { item: { phase: "partial" } } });
-      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial" } } });
+      expect(notifications[1]).toMatchObject({ params: { startedAtMs: 1234 } });
+      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial", startedAtMs: 1234, completedAtMs: 1280 } } });
+      expect(notifications[6]?.params).not.toHaveProperty("startedAtMs");
       expect(notifications.filter((event) => event.method === "item/agentMessage/delta")
         .map((event) => (event.params as { phase?: string }).phase))
         .toEqual(["partial", "final", undefined]);
+    } finally {
+      MockTransport.serverVersion = "1.0.0";
+      await client.close();
+    }
+  });
+
+  it("retains each tool start across redelivery and completion after turn end", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const search = { id: "s", type: "webSearch", query: "codex" };
+      const command = { id: "c", type: "commandExecution", command: "pwd" };
+      const started = new Map([[search.id, 0], [command.id, 10]]);
+      for (const item of [search, command]) {
+        transport.emitInbound({ method: "item/started", params: { ...ids, item, startedAtMs: started.get(item.id) } });
+      }
+      const complete = (item: typeof search | typeof command, completedAtMs: number) => {
+        transport.emitInbound({ method: "item/completed", params: { ...ids, item, completedAtMs } });
+      };
+      complete(search, 20);
+      complete(search, 20);
+      transport.emitInbound({ method: "turn/completed", params: {
+        ...ids, turn: { id: ids.turnId, status: "completed", items: [] },
+      } });
+      complete(command, 30);
+      await vi.waitFor(() => expect(notifications).toHaveLength(6));
+      const completions = notifications.filter((event) => event.method === "item/completed");
+      expect(completions).toMatchObject(
+        [search, search, command].map((item) => ({ params: { item: { id: item.id, startedAtMs: started.get(item.id) } } })),
+      );
     } finally {
       await client.close();
     }
@@ -1887,6 +2460,39 @@ describe("CodexAppServerClient", () => {
     const requests = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)));
     expect(requests.some((request) => request.method === "fs/readFile")).toBe(false);
     await client.close();
+  });
+
+  it("uses the owner's selected audio capability for ordinary turns and steering", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.modelListResult = createModelListResponse([
+      createCodexModel({ id: "audio-model", inputModalities: ["text", "audio"] }),
+      createCodexModel({ id: "other-model", inputModalities: ["text"] }),
+    ]);
+    MockTransport.threadResumeResult = { threadId: "thread-2", model: "audio-model" };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    const clip = { type: "localFile" as const, path: "/owner/clip.wav", name: "clip.wav" };
+    try {
+      await client.startTurn({ threadId: "thread-2", model: "other-model", input: [clip] });
+      await client.startTurn({ threadId: "thread-2", input: [clip] });
+      for (const [model, override] of [["audio-model", "other-model"], ["other-model", "audio-model"]]) {
+        await client.startTurn({ threadId: "thread-2", model, input: [clip],
+          collaborationMode: { mode: "plan", settings: { model: override } } });
+      }
+      await client.steerTurn({ threadId: "thread-2", expectedTurnId: "turn-1", input: [clip] });
+      const requests = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)));
+      const turns = requests.filter((request) => request.method === "turn/start" || request.method === "turn/steer");
+      expect(turns.slice(2, 4).map((turn) => turn.params.model)).toEqual(["other-model", "audio-model"]);
+      expect(turns.map((turn) => turn.params.input)).toEqual([
+        [expect.objectContaining({ type: "text" }), { type: "mention", name: clip.name, path: clip.path }],
+        [{ type: "localAudio", path: clip.path }],
+        [expect.objectContaining({ type: "text" }), { type: "mention", name: clip.name, path: clip.path }],
+        [{ type: "localAudio", path: clip.path }],
+        [{ type: "localAudio", path: clip.path }],
+      ]);
+      expect(requests.filter((request) => request.method === "model/list")).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
   });
 
   it("forwards Auto through create, resume, fork, turn start, and live updates", async () => {
@@ -2978,6 +3584,41 @@ describe("CodexAppServerClient", () => {
       (request) => request.params?.sourceKinds?.includes("subAgentThreadSpawn"),
     )).toHaveLength(1);
 
+    const internalSubAgentThreads = await client.listNativeSubAgentThreads({
+      ancestorThreadId: "thread-parent",
+      filter: "native-subagent-source",
+      includeInternalSubAgents: true,
+    });
+    expect(internalSubAgentThreads).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "thread-child",
+          codexNativeSubAgent: expect.objectContaining({ parentThreadId: "thread-parent" }),
+        }),
+        expect.objectContaining({
+          id: "thread-guardian-marker",
+          codexInternalSubAgent: { kind: "guardian_review" },
+        }),
+        expect.objectContaining({
+          id: "thread-guardian-source",
+          codexInternalSubAgent: { kind: "guardian_review" },
+        }),
+      ]),
+    );
+    const internalRequest = transport!.sentMessages
+      .map((message) => JSON.parse(message) as {
+        method?: string;
+        params?: { sourceKinds?: string[]; ancestorThreadId?: string };
+      })
+      .filter((message) => message.method === "thread/list")
+      .at(-1);
+    expect(internalRequest?.params?.sourceKinds).toEqual([
+      "subAgent",
+      "subAgentThreadSpawn",
+      "subAgentReview",
+      "subAgentOther",
+    ]);
+
     await client.close();
   });
 
@@ -3601,11 +4242,12 @@ describe("CodexAppServerClient", () => {
   });
 
   it("validates each directory once per listing even across mapper batches", async () => {
+    const directoryEnrichmentBudget = readProcessFanoutBudget("directory-enrichment-100x");
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const threadDirectoryEnricher = vi.fn(async () => ({ linkedDirectories: [] }));
     const client = new CodexAppServerClient({ command: "codex", threadDirectoryEnricher });
     const threads: AppServerThreadSummary[] = Array.from(
-      { length: gitBudgets.directoryEnrichment.threadsPerListing },
+      { length: 100 },
       (_, index) => ({
         id: `thread-${index}`,
         title: `Thread ${index}`,
@@ -3619,13 +4261,47 @@ describe("CodexAppServerClient", () => {
       expect((await client.enrichThreadDirectories(threads)).map((thread) => thread.id))
         .toEqual(threads.map((thread) => thread.id));
       expect(threadDirectoryEnricher).toHaveBeenCalledTimes(
-        gitBudgets.directoryEnrichment.uniqueDirectories,
+        directoryEnrichmentBudget.listingEnricherCalls,
       );
       await client.enrichThreadDirectories(threads);
       // A new listing must validate directories again to detect external changes.
       expect(threadDirectoryEnricher).toHaveBeenCalledTimes(
-        2 * gitBudgets.directoryEnrichment.uniqueDirectories,
+        2 * directoryEnrichmentBudget.listingEnricherCalls,
       );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("shares one checkout observation across concurrent rows in each verified directory listing", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const cwd = "/repo/shared";
+    const leadingCwd = "/repo/leading";
+    const filter = "shared-checkout";
+    // Fill the mapper with one pending checkout. When it settles, multiple
+    // workers take rows for the next checkout together.
+    const rows = Array.from({ length: 10 }, (_, index) => ({
+      id: `thread-${index}`, cwd: index < 8 ? leadingCwd : cwd, name: `Thread ${index}`, source: "vscode",
+    }));
+    MockTransport.threadListResultBySearchTerm.set(filter, rows);
+    let branch = "before";
+    const observeCheckout = vi.fn(async (requestedCwd?: string) => {
+      if (requestedCwd === leadingCwd) await new Promise<void>((resolve) => setImmediate(resolve));
+      return { linkedDirectories: [], observedGitBranch: branch };
+    });
+    const client = new CodexAppServerClient({ command: "codex", threadDirectoryEnricher: observeCheckout });
+    const params = { filter, revalidateDirectories: true, skipArchivedMetadataRefresh: true };
+    try {
+      for (const observedBranch of ["before", "after"]) {
+        branch = observedBranch;
+        observeCheckout.mockClear();
+        const threads = await client.listThreads(params);
+        expect(threads.map((thread) => [thread.id, thread.observedGitBranch]))
+          .toEqual(rows.map((row) => [row.id, branch]));
+        expect(observeCheckout.mock.calls).toEqual([
+          [leadingCwd, "verified-directory-list"], [cwd, "verified-directory-list"],
+        ]);
+      }
     } finally {
       await client.close();
     }
@@ -4134,6 +4810,86 @@ describe("CodexAppServerClient", () => {
     },
   );
 
+  it("reads a synthetic Astra catalog row only on a running app server", async () => {
+    MockTransport.serverVersion = "0.177.0";
+    MockTransport.modelListResult = createModelListResponse([
+      createCodexModel({
+        id: "gpt-6.3-astra",
+        displayName: "GPT-6.3 Astra",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "high", description: "High" },
+          { reasoningEffort: "max", description: "Maximum" },
+        ],
+        inputModalities: ["text", "image", "audio"],
+        serviceTiers: [{ id: "priority", name: "Fast", description: "Faster responses" }],
+      }),
+    ]);
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    const transport = MockTransport.instances.at(-1)!;
+    try {
+      await expect(client.listModelsIfRunning()).resolves.toBeUndefined();
+      expect(transport.sentMessages).toHaveLength(0);
+      await client.getInitializeResult();
+      await expect(client.listModelsIfRunning()).resolves.toMatchObject([{
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3-Astra",
+        defaultReasoningEffort: "high",
+        reasoningEfforts: ["high", "max"],
+        serviceTiers: ["priority"],
+        supportsFast: true,
+        supportsAudio: true,
+        supportsImage: true,
+      }]);
+      await client.close();
+      const before = transport.sentMessages.length;
+      await expect(client.listModelsIfRunning()).resolves.toBeUndefined();
+      expect(transport.sentMessages).toHaveLength(before);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["succeeds", "fails", "changes account"] as const)("keeps the newest successful helper catalog when an overlapping foreground read %s", async (outcome) => {
+    MockTransport.serverVersion = "0.177.0";
+    MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.2-sol" })]);
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      await client.listModels();
+      const transport = MockTransport.instances.at(-1)!;
+      const sent = new Promise<string>((resolve) => {
+        vi.spyOn(transport, "send").mockImplementationOnce(resolve);
+      });
+      let accountRevision = 1;
+      const background = client.listModelsIfRunning(undefined, () => accountRevision === 1);
+      const delayed = JSON.parse(await sent);
+      expect(delayed.method).toBe("model/list");
+      if (outcome === "changes account") {
+        accountRevision += 1;
+      } else if (outcome === "succeeds") {
+        MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.3-astra" })]);
+        await client.listModels();
+      } else {
+        MockTransport.modelListResult = { data: [{ malformed: true }], nextCursor: null };
+        await expect(client.listModels()).rejects.toThrow("no usable models");
+      }
+      transport.emitInbound({
+        id: delayed.id,
+        result: createModelListResponse([createCodexModel({
+          id: outcome === "succeeds" ? "gpt-6.2-sol" : "gpt-6.3-astra",
+        })]),
+      });
+      await background;
+      const model = outcome === "changes account" ? "gpt-6.2-sol" : "gpt-6.3-astra";
+      await expect(client.resolveHelperModelSelection({ helper: "thread_titles", model }))
+        .resolves.toMatchObject({ model, source: "requested" });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("preserves advertised Ultrafast tiers without inferring them for older catalogs", async () => {
     MockTransport.modelListResult = createModelListResponse([
       createCodexModel({
@@ -4420,11 +5176,40 @@ describe("CodexAppServerClient", () => {
     );
   });
 
+  it("reads native usage when a concurrent historical metadata read fails", async () => {
+    const id = "restored";
+    MockTransport.readThreadErrorByThreadId.set(id, { code: -32603, message: "metadata unavailable" });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 0 } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const [full, native] = await Promise.allSettled([
+        client.readThreadPricingSnapshot(id), client.readThreadPricingSnapshot(id, "native-usage"),
+      ]);
+      expect(full.status).toBe("rejected");
+      expect(native).toEqual({ status: "fulfilled", value: { nativeUsageUsdMicros: 0 } });
+    } finally { await client.close(); }
+  });
+
+  it("coalesces native reads without projecting historical groups or requesting metadata", async () => {
+    const id = "recorded";
+    MockTransport.readThreadResultByThreadId.set(id, { thread: { id, model: "gpt-6.1-sol" } });
+    MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: 15, groups: [{ totalTokens: 40 }] } };
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      const results = await Promise.all([client.readThreadPricingSnapshot(id, "native-usage"), client.readThreadPricingSnapshot(id, "native-usage")]);
+      expect(results).toEqual([{ nativeUsageUsdMicros: 15 }, { nativeUsageUsdMicros: 15 }]);
+      const methods = MockTransport.instances[0].sentMessages.map((message) => JSON.parse(message).method);
+      expect(methods.filter((method) => method === "thread/read" || method === "account/usage/read")).toEqual(["account/usage/read"]);
+    } finally { await client.close(); }
+  });
+
   it("reads historical pricing through the existing read-only connection without acquiring a writer", async () => {
     const thread = { id: "external-thread", model: "gpt-6.1-sol", updatedAt: 100, status: { type: "notLoaded" } };
     MockTransport.readThreadResultByThreadId.set(thread.id, { thread });
     MockTransport.threadResumeError = { message: "thread already has an active writer" };
-    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, estimatedUsageUsdMicros: 42_000, groups: [
+    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, nativeUsageUsdMicros: 21_000, estimatedUsageUsdMicros: 42_000, groups: [
       { model: "gpt-6-astra", inputTokens: 1_000, cachedInputTokens: 800, netNewInputTokens: 200, outputTokens: 100, totalTokens: 1_100 },
       { model: "gpt-6.1-sol", inputTokens: 500, cachedInputTokens: 100, netNewInputTokens: 400, outputTokens: 50, totalTokens: 550 },
     ] } };
@@ -4434,7 +5219,7 @@ describe("CodexAppServerClient", () => {
     client.onNotification(observer);
     try {
       const results = await Promise.all([client.readThreadPricingSnapshot(thread.id), client.readThreadPricingSnapshot(thread.id)]);
-      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", estimatedCostMicros: 42_000,
+      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", nativeUsageUsdMicros: 21_000, estimatedCostMicros: 42_000,
         tokens: { inputTokens: 1_500, cachedInputTokens: 900, uncachedInputTokens: 600, outputTokens: 150, totalTokens: 1_650 },
       }), expect.objectContaining({ estimatedCostMicros: 42_000 })]);
       expect(MockTransport.instances).toHaveLength(1);
@@ -4462,6 +5247,26 @@ describe("CodexAppServerClient", () => {
       } finally { await client.close(); }
     },
   );
+
+  it("reads the current thread's native amount independently of token groups and credit estimates", async () => {
+    const threadId = "history";
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId } });
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      for (const [id, native, expected] of [
+        [threadId, 12_345, 12_345], [threadId, 12_345, 12_345], [threadId, 0, 0],
+        [threadId, null, undefined], [threadId, undefined, undefined], [threadId, -1, undefined],
+        [threadId, 0.5, undefined], [threadId, Number.MAX_SAFE_INTEGER + 1, undefined],
+        [threadId, "2025-01-01", undefined], ["another-thread", 999, undefined],
+      ] as const) {
+        MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: native, groups: [] } };
+        const snapshot = await client.readThreadPricingSnapshot(threadId);
+        expect(snapshot.nativeUsageUsdMicros).toBe(expected);
+        expect(buildThreadPricingSnapshotEstimate(snapshot).totalCostMicros).toBeUndefined();
+      }
+    } finally { await client.close(); }
+  });
 
   it("keeps partial historical counts unknown and rejects unsafe counts", async () => {
     MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history" } });
@@ -4499,19 +5304,24 @@ describe("CodexAppServerClient", () => {
     } finally { await client.close(); }
   });
 
-  it("does not price a custom provider's historical model at an identically named OpenAI rate", async () => {
-    MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history", model: "gpt-6-astra", modelProvider: "mathos" } });
+  it.each(["gpt-6-astra", "gpt-6.3-astra"])("does not price a custom provider's historical %s at the OpenAI rate", async (model) => {
+    MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history", model, modelProvider: "mathos" } });
     MockTransport.accountUsageResult = { threadUsage: { threadId: "history", estimatedUsageUsdMicros: null, groups: [
-      { model: "gpt-6-astra", inputTokens: 1_000, cachedInputTokens: 800, outputTokens: 100 },
+      { model, inputTokens: 1_000, cachedInputTokens: 800, outputTokens: 100 },
     ] } };
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({ command: "codex" });
     try {
       const snapshot = await client.readThreadPricingSnapshot("history");
-      expect(snapshot.groups?.[0]?.model).toBe("@mathos/gpt-6-astra");
-      const estimate = buildThreadPricingSnapshotEstimate(snapshot);
+      expect(snapshot.groups?.[0]?.model).toBe(`@mathos/${model}`);
+      const at = Date.UTC(2026, 11, 11);
+      const estimate = buildThreadPricingSnapshotEstimate(snapshot, at);
       expect(estimate.totalCostMicros).toBeUndefined();
       expect(estimate.currentModelRate).toBeUndefined();
+      const openAi = buildThreadPricingSnapshotEstimate({
+        ...snapshot, model, groups: snapshot.groups?.map((group) => ({ ...group, model })),
+      }, at);
+      expect(openAi.totalCostMicros).toBeGreaterThan(0);
     } finally { await client.close(); }
   });
 
@@ -4537,10 +5347,14 @@ describe("CodexAppServerClient", () => {
       await client.getInitializeResult();
       const transport = MockTransport.instances[0];
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", turnId: "active", tokenUsage: { total, last, modelContextWindow: 128_000 } });
-      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total });
-      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => ["thread/resume", "account/usage/read"].includes(request.method))).toBe(false);
+      MockTransport.accountUsageResult = { threadUsage: { threadId: "owned", nativeUsageUsdMicros: 0, groups: [{ totalTokens: 12 }] } };
+      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total, nativeUsageUsdMicros: 0 });
+      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => request.method === "thread/resume")).toBe(false);
+      MockTransport.accountUsageError = { code: -32601, message: "Method not found" };
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", tokenUsage: { total: { ...total, totalTokens: 2_100 } } });
-      expect((await client.readThreadPricingSnapshot("owned")).tokens?.totalTokens).toBe(2_100);
+      const fallback = await client.readThreadPricingSnapshot("owned");
+      expect(fallback.tokens?.totalTokens).toBe(2_100);
+      expect(fallback.nativeUsageUsdMicros).toBeUndefined();
       transport.notify(invalidation, { threadId: "owned", ...(invalidation === "item/completed" ? { item: { type: "contextCompaction", id: "compact" } } : {}) });
       expect((await client.readThreadPricingSnapshot("owned")).tokens).toBeUndefined();
       await client.close();
@@ -4872,6 +5686,50 @@ describe("CodexAppServerClient", () => {
         await client.close();
       },
     );
+
+    it.each(["turn", "review"])("checks Persistent against the recovered server before %s submission", async (action) => {
+      const model = "gpt-6.3-astra";
+      MockTransport.modelListResult = createModelListResponse([createCodexModel({
+        id: model,
+        supportedReasoningEfforts: [{ reasoningEffort: "persistent", description: "Persistent" }],
+      })]);
+      const blocked = deferred();
+      const release = deferred();
+      const pauseAt = action === "review" ? "thread/settings/update" : "thread/resume";
+      let paused = false;
+      const { client, transport, methods } = await fixture({
+        connectionObserver: {
+          onMessage: async (event) => {
+            if (!paused && event.direction === "outbound" && event.envelope.method === pauseAt) {
+              paused = true;
+              blocked.resolve();
+              await release.promise;
+            }
+          },
+        },
+      });
+      try {
+        await client.listModels();
+        const settings = { threadId: "thread-2", model, reasoningEffort: "persistent" };
+        const operation = action === "review"
+          ? client.startReview({ ...settings, target: { type: "uncommittedChanges" } })
+          : client.startTurn({ ...settings, input: [] });
+        await Promise.race([blocked.promise, operation]);
+        const recovery = client.recoverInvalidPersistedResponseMessageIds(recoveryParams);
+        release.resolve();
+        await Promise.all([operation, recovery]);
+        const calls = methods();
+        expect(calls.filter((method) => method === "model/list")).toHaveLength(2);
+        expect(calls.filter((method) => method === action + "/start")).toHaveLength(1);
+        const payloads = transport.sentMessages.map((message) => JSON.parse(message))
+          .filter((message) => message.method === (action === "review" ? "thread/settings/update" : "turn/start"));
+        expect(payloads).toHaveLength(action === "review" ? 2 : 1);
+        expect(payloads.at(-1)?.params).toMatchObject({ model, effort: "persistent" });
+      } finally {
+        release.resolve();
+        await client.close();
+      }
+    });
 
     it("replays review settings as well as resume after a restart", async () => {
       const updating = deferred();
@@ -5834,6 +6692,46 @@ describe("CodexAppServerClient", () => {
       }
     },
   );
+
+  it("strips non-login -c shell wrappers on replayed commandExecution items", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.readThreadResultByThreadId.set("shell-c-replay", {
+      thread: {
+        turns: [
+          {
+            id: "turn-shell-c",
+            status: "completed",
+            startedAt: 1_763_500_100,
+            completedAt: 1_763_500_200,
+            items: [
+              {
+                id: "item-shell-c",
+                type: "commandExecution",
+                status: "completed",
+                command: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+                commandActions: [{ type: "unknown", command: "rg 'FAIL' .local/run.log" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId: "shell-c-replay" });
+      const activity = replay.entries.find((entry) => entry.type === "activity");
+      expect(activity?.type === "activity" ? activity.details[0] : undefined).toMatchObject({
+        id: "item-shell-c-1",
+        label: "rg 'FAIL' .local/run.log",
+        command: {
+          displayCommand: "rg 'FAIL' .local/run.log",
+          rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+        },
+      });
+    } finally {
+      await client.close();
+    }
+  });
 
   it("extracts transcript messages and pagination metadata from thread/read", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
@@ -6966,6 +7864,24 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("preserves refusal codes on a cold systemError status read without fetching items", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "cold-failure";
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, status: { type: "systemError" } } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
+      data: [{ id: "turn", status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" } }],
+    });
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId, includeTurns: false, limit: 0 });
+      expect(replay).toMatchObject({ threadStatus: "systemError", entries: [], messages: [], lastError: {
+        turnId: "turn", errorCode: "cyberPolicy", category: "refusal", message: "Request refused",
+      } });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("hydrates paginated Codex transcripts through turn and item list requests", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
@@ -7122,6 +8038,156 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("round-trips omitted output while retaining a failed sibling and a genuinely empty command", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const items = [
+      { id: "large", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "completed", exitCode: 0, aggregatedOutput: "log".repeat(20_000) },
+      { id: "failed", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "failed", exitCode: 3, aggregatedOutput: "failure-marker" },
+      { id: "empty", type: "commandExecution", command: "true", status: "completed", exitCode: 0, aggregatedOutput: "" },
+    ];
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+      data: [{ id: turnId, items: [], itemsView: "notLoaded", status: "completed" }], nextCursor: null,
+    });
+    const data = items.map((item, index) => ({ turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index }));
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+      data: data.map((entry) => entry.item.id === "large"
+        ? { ...entry, item: { ...entry.item, aggregatedOutput: null }, outputDeferred: true }
+        : entry), nextCursor: null,
+    });
+    MockTransport.threadItemsReadResult = { data };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const entry = replay.entries.find((row) => row.type === "activity")!;
+      expect(entry.detailsRef).toMatchObject({ threadId, turnId, entryId: entry.id, itemIds: items.map((item) => item.id) });
+      expect(entry.details.map((d) => [d.command?.outputDeferred, d.command?.output, d.command?.exitCode]))
+        .toEqual([[true, undefined, 0], [undefined, "failure-marker", 3], [undefined, undefined, 0]]);
+      const times = data.map((item) => [item.startedAtMs, item.completedAtMs]);
+      expect(entry.details.map((detail) => [detail.startedAtMs, detail.completedAtMs])).toEqual(times);
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(2_048);
+      const requests = transport.sentMessages.map((message) => JSON.parse(message));
+      expect(requests.find((r) => r.method === "thread/turns/list").params.itemsView).toBe("notLoaded");
+      expect(requests.find((r) => r.method === "thread/items/list").params.deferOutput).toEqual({ commandExecution: true });
+      expect(requests.some((r) => r.method === "thread/items/read")).toBe(false);
+      const full = await client.readThreadActivity({ threadId, turnId, entryId: entry.id, itemIds: entry.detailsRef?.itemIds });
+      expect(full.details.map((d) => d.command?.output)).toEqual([items[0].aggregatedOutput, "failure-marker", undefined]);
+      expect(full.details.map((detail) => [detail.startedAtMs, detail.completedAtMs])).toEqual(times);
+      expect(full.detailsRef).toBeUndefined();
+      expect(JSON.parse(transport.sentMessages.at(-1)!).method).toBe("thread/items/read");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reopens a deferred group after its running sibling finishes", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: [
+      { id: turnId, status: "completed", completedAt: 100, itemsView: "notLoaded", items: [] },
+    ] });
+    const cache = new Map<string, (string | undefined)[]>();
+    async function reopen(siblingStatus: "inProgress" | "completed") {
+      const full = [
+        { id: "first", command: "first", status: "completed", aggregatedOutput: "first result" },
+        { id: "second", command: "second", status: siblingStatus, aggregatedOutput: siblingStatus === "completed" ? "final result" : null },
+      ].map((item) => ({ ...item, type: "commandExecution" }));
+      MockTransport.threadItemsReadResult = { data: full.map((item) => ({ turnId, item })) };
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: full.map((item) =>
+        ({ turnId, item: { ...item, aggregatedOutput: null }, outputDeferred: item.status === "completed" })) });
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const ref = replay.entries.find((entry) => entry.type === "activity")!.detailsRef!;
+      const key = JSON.stringify(ref);
+      if (!cache.has(key)) {
+        const expanded = await client.readThreadActivity(ref);
+        cache.set(key, expanded.details.map((detail) => detail.command?.output));
+      }
+      return cache.get(key);
+    }
+    try {
+      expect(await reopen("inProgress")).toEqual(["first result", undefined]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(cache.size).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["completed", "failed"])("carries one aggregate body across compound %s command actions", async (status) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const output = "0123456789".repeat(8_000);
+    const commandActions = Array.from({ length: 8 }, (_, i) => ({ type: "unknown", name: `action ${i}` }));
+    const item = { id: "compound", type: "commandExecution", status, command: "compound",
+      aggregatedOutput: output, commandActions };
+    const replay = extractThreadReplayFromReadResult({ thread: { id: "history", turns: [
+      { id: "turn", items: [item] },
+    ] } }, { resolvingOutput: status === "completed" });
+    const entry = replay.entries.find((row) => row.type === "activity")!;
+    expect(entry.details.map((detail) => detail.label)).toEqual(commandActions.map((action) => action.name));
+    expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(output.length + 4_096);
+    expect(entry.details.flatMap((detail) => detail.command?.output ?? [])).toEqual([output]);
+  });
+
+  it.each(["old CLI", "multiple turns", "inProgress", "failed", "interrupted", "unsupported field", "legacy method"] as const)(
+    "keeps complete history for %s when the viewer accepts output references", async (scenario) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      const threadId = "history";
+      const turnId = "turn";
+      const command = { id: "cmd", type: "commandExecution", command: "check", status: "failed", exitCode: 1, aggregatedOutput: "diagnostic" };
+      const ineligible = ["inProgress", "failed", "interrupted"].includes(scenario);
+      const items = ineligible ? Array.from({ length: 101 }, (_, i) => ({ ...command, id: `cmd-${i}` })) : [command];
+      const turn = { id: turnId, status: ineligible ? scenario : "completed", itemsView: "full", items };
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+      const turns = scenario === "multiple turns" ? [turn, { ...turn, id: "other", items: [] }] : [turn];
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: turns, nextCursor: null });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
+        data: turns.map((row) => ({ ...row, itemsView: "notLoaded", items: [] })), nextCursor: null,
+      });
+      if (ineligible) {
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: items.slice(0, 100), nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: items.slice(100), nextCursor: null });
+      }
+      if (scenario === "old CLI") MockTransport.serverVersion = "0.173.0";
+      if (scenario === "unsupported field" || scenario === "legacy method") {
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [scenario === "legacy method"
+          ? { code: -32601, message: "Method not found" } : { code: -32602, message: "unknown field `deferOutput`" }]);
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: [command], nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: [{ type: "agentMessage", id: "answer", text: "done" }], nextCursor: null });
+      }
+      const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+      try {
+        const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+        const entry = replay.entries.find((row) => row.type === "activity")!;
+        expect(entry.detailsRef).toBeUndefined();
+        expect(entry.details[0].command).toMatchObject({ exitCode: 1, output: "diagnostic" });
+        const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
+        const views = requests.filter((r) => r.method === "thread/turns/list").map((r) => r.params.itemsView);
+        const itemReads = requests.filter((r) => /items\/list$/.test(r.method));
+        if (scenario === "old CLI" || scenario === "multiple turns" || ineligible) {
+          expect(views).toEqual(scenario === "old CLI" ? ["full"] : ["notLoaded", "full"]);
+          expect(itemReads).toHaveLength(0);
+        } else {
+          expect(views).toEqual(["notLoaded"]);
+          const supportedMethod = scenario === "legacy method" ? "thread/turns/items/list" : "thread/items/list";
+          expect(itemReads.map((r) => r.method)).toEqual(["thread/items/list", supportedMethod, supportedMethod]);
+          expect(itemReads[2].params).toMatchObject({ cursor: "more" });
+          expect(itemReads[2].params).not.toHaveProperty("deferOutput");
+          expect(replay.messages.at(-1)?.text).toBe("done");
+          expect(itemReads[1].params).not.toHaveProperty("deferOutput");
+        }
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it("loads one activity from wrapped item pages without reading base history", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const threadId = "activity-thread";
@@ -7152,6 +8218,70 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([2, 4, 8])("walks each turn once for %i overlapping oversized activity reads", async (groups) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "shared-history";
+    const turnId = "large-turn";
+    const commands = Array.from({ length: groups }, (_, group) =>
+      Array.from({ length: 101 }, (_, index) => ({
+        type: "commandExecution", id: `cmd-${group}-${index}`, command: `command ${group} ${index}`,
+        aggregatedOutput: `result ${group} ${index}`, status: "completed", exitCode: 0,
+      })),
+    );
+    const items = commands.flatMap((group, index) => [
+      ...group, { type: "agentMessage", id: `boundary-${index}`, text: "Next group", phase: "commentary" },
+    ]);
+    const pages = Math.ceil(items.length / 100);
+    for (let offset = 0; offset < items.length; offset += 100) {
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:${offset || ""}`, {
+        data: items.slice(offset, offset + 100).map((item) => ({ turnId, item })),
+        nextCursor: offset + 100 < items.length ? String(offset + 100) : null, backwardsCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const requests = commands.map((group) => ({ threadId, turnId,
+        entryId: `activity-${group[0].id}`, itemIds: group.map((command) => command.id),
+      }));
+      const results = await Promise.all(requests.map((request) => client.readThreadActivity(request)));
+      for (const [index, entry] of results.entries()) {
+        expect(entry.details.map((detail) => detail.command?.output)).toEqual(commands[index].map((command) => command.aggregatedOutput));
+      }
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes).toHaveLength(pages);
+      await client.readThreadActivity(requests[0]);
+      expect(transport.itemResponseBytes).toHaveLength(pages * 2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("rejects a partial activity on a repeated cursor and retries the full walk on reopen", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "partial-thread";
+    const turnId = "partial-turn";
+    const page = (id: string, nextCursor: string | null) => ({
+      data: [{ turnId, item: { id, type: "commandExecution", command: id, status: "completed", aggregatedOutput: id } }],
+      nextCursor, backwardsCursor: null,
+    });
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, page("first", "next"));
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "next"));
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    const request = { threadId, turnId, entryId: "activity-first" };
+    try {
+      await Promise.all([
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+      ]);
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "last"));
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:last`, page("third", null));
+      const complete = await client.readThreadActivity(request);
+      expect(complete.details.map((detail) => detail.command?.output)).toEqual(["first", "second", "third"]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it.each([3, 100])("reads an exact %i-command group in canonical order with experimental opt-in", async (count) => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const threadId = "bounded-thread";
@@ -7161,11 +8291,13 @@ describe("CodexAppServerClient", () => {
     const items = ids.map((id) => ({ id, type: "commandExecution", command: id,
       aggregatedOutput: `${id} output`, status: "completed", exitCode: 0,
     }));
-    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items }] } }, { threadId });
-    const first = expected.entries.find((entry) => entry.type === "activity")!;
-    MockTransport.threadItemsReadResult = { data: items.map((item, index) => ({
+    const data = items.map((item, index) => ({
       turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index,
-    })) };
+    }));
+    const inline = data.map(({ item, startedAtMs, completedAtMs }) => ({ ...item, startedAtMs, completedAtMs }));
+    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items: inline }] } }, { threadId });
+    const first = expected.entries.find((entry) => entry.type === "activity")!;
+    MockTransport.threadItemsReadResult = { data };
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     try {
       const entry = await client.readThreadActivity({ threadId, turnId, entryId: first.id, itemIds: requestedIds });
@@ -7181,7 +8313,7 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "malformed"])(
+  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "still-deferred", "malformed"])(
     "falls back to complete turn items for %s bounded responses", async (scenario) => {
       const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
       const threadId = "fallback-thread";
@@ -7197,6 +8329,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "duplicate") data[1] = data[0];
       if (scenario === "unexpected-item") data[1].item.id = "unrequested";
       if (scenario === "non-command") data[1].item.type = "agentMessage";
+      if (scenario === "still-deferred") Object.assign(data[1], { outputDeferred: true });
       MockTransport.threadItemsReadResult = scenario === "malformed" ? { data: null } : { data };
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.map((item) => ({ turnId, item })), nextCursor: null, backwardsCursor: null,
@@ -7289,9 +8422,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "malformed") MockTransport.threadItemsReadResult = { data: null };
       if (scenario === "duplicate") MockTransport.threadItemsReadResult = { data: [exact, exact] };
       if (scenario === "legacy") {
-        for (const cursor of ["", "more"]) {
-          MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:${cursor}`, [{ code: -32601, message: "Method not found" }]);
-        }
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [{ code: -32601, message: "Method not found" }]);
       }
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.slice(0, 2).map((item) => ({ turnId, item })), nextCursor: "more", backwardsCursor: null,
@@ -7309,7 +8440,7 @@ describe("CodexAppServerClient", () => {
         expect(requests.filter((request) => request.method === "thread/items/read").map((request) => request.params))
           .toEqual([{ threadId, turnId, itemIds: ["target"] }]);
         expect(requests.some((request) => ["thread/read", "thread/turns/list"].includes(request.method))).toBe(false);
-        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : 2);
+        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : scenario === "legacy" ? 1 : 2);
         expect(requests.filter((request) => request.method === "thread/turns/items/list")).toHaveLength(scenario === "legacy" ? 2 : 0);
       } finally { await client.close(); }
     },
@@ -7758,6 +8889,122 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("keeps repeated page opens distinct in old untimed history and shows the active search", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const open = { type: "webSearch", query: "", action: { type: "openPage", url: "https://example.org" } };
+    const items = [{ ...open, id: "one" }, { ...open, id: "two" }, {
+      type: "webSearch", id: "active", query: "legacy query", action: null, startedAtMs: 123,
+    }];
+    const live = items.flatMap((item) => buildLiveToolDetails(item, undefined, item.id === "active" ? "item/started" : "item/completed"));
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", status: "inProgress", items }] } });
+    const activity = replay.entries[0];
+    const rows = (details: typeof live) => details.map(({ id, label }) => ({ id, label }));
+    expect(activity?.type === "activity" && rows(activity.details)).toEqual(rows(live));
+    expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
+  });
+
+  it("preserves separate protocol messages for repeated image prompts and cited replies", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const items = ["first", "second"].flatMap((id) => [
+      { id: `image-${id}`, type: "userMessage", content: [{ type: "image", fileId: "one-file" }] },
+      { id: `reply-${id}`, type: "agentMessage", text: "Done", memoryCitation: { entries: [], threadIds: [id] } },
+    ]);
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(replay.messages.map((message) => message.id)).toEqual(items.map((item) => item.id));
+    expect(replay.messages.filter((message) => message.role === "assistant")
+      .map((message) => message.memoryCitation?.threadIds)).toEqual([["first"], ["second"]]);
+  });
+
+  it("does not revisit previous protocol messages when checking for legacy mirrors", async () => {
+    const { ReplayConversationMessages } = await import("@pwragent/owner-core/codex-app-server/replay-conversation-messages");
+    const replay = new ReplayConversationMessages();
+    let textReads = 0;
+    for (let i = 0; i < 32; i++) {
+      replay.append({ id: String(i), role: "assistant", get text() { textReads++; return "Done"; } }, true);
+    }
+    expect(replay.messages).toHaveLength(32);
+    expect(textReads).toBeLessThanOrEqual(32);
+  });
+
+  it("projects the lifecycle of all tools in a replay group independently of item order", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const search = { type: "webSearch", id: "s", query: "codex", startedAtMs: 0, completedAtMs: 30 };
+    const command = { type: "commandExecution", id: "c", command: "pwd", startedAtMs: 10 };
+    for (const commandEnd of [undefined, 20, 40]) {
+      const cmd = { ...command, completedAtMs: commandEnd, status: commandEnd === undefined ? "inProgress" : "completed" };
+      for (const items of [[search, cmd], [cmd, search]]) {
+        const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "t", status: "inProgress", items }] } });
+        const group = replay.entries[0];
+        expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs]).toEqual([
+          commandEnd === undefined ? "in_progress" : "completed", 0,
+          commandEnd === undefined ? undefined : Math.max(search.completedAtMs, commandEnd),
+        ]);
+      }
+    }
+  });
+
+  it.each(["inline", "hydrated"])("preserves 0.174 transcript items in %s history", async (source) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "transcript-0174";
+    const turnId = "revision-turn";
+    const memoryCitation = {
+      entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 5, note: "Prior decision" }],
+      threadIds: ["earlier-thread"],
+    };
+    const items = [
+      { type: "userMessage", id: "image", content: [{ type: "image", fileId: "file-A" }] },
+      { type: "agentMessage", id: "draft", text: "First draft" },
+      { type: "hookPrompt", id: "hook", fragments: [
+        { text: "Revise the draft", hookRunId: "run-1" },
+        { text: "Include sources", hookRunId: "run-2" },
+      ] },
+      { type: "webSearch", id: "search", query: "third", action: { type: "search", queries: ["first", "second"], query: "first" } },
+      { type: "webSearch", id: "open", query: "", action: { type: "openPage", url: "https://example.org" } },
+      { type: "webSearch", id: "find", query: "", action: { type: "findInPage", url: "https://example.org", pattern: "needle" } },
+      { type: "agentMessage", id: "revision", text: "Revised answer", memoryCitation },
+    ];
+    const times = (index: number) => ({ startedAtMs: 1000 + index * 10, completedAtMs: 1004 + index * 10 });
+    const turn = { id: turnId, status: "completed", startedAt: 1, completedAt: 2 };
+    if (source === "inline") {
+      MockTransport.readThreadResultByThreadId.set(threadId, {
+        thread: { turns: [{ ...turn, items: items.map((item, i) => ({ ...item, ...times(i) })) }] },
+      });
+    } else {
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { turns: [] } });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+        data: [{ ...turn, itemsView: "notLoaded", items: [] }], nextCursor: null,
+      });
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+        data: items.map((item, i) => ({ turnId, item, ...times(i) })), nextCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient();
+    try {
+      const replay = await client.readThread({ threadId });
+      expect.soft(replay.messages.map(({ id }) => id)).toEqual(["image", "draft", "revision"]);
+      expect.soft(replay.messages[0]?.parts).toMatchObject([{ type: "image", unavailableReason: expect.stringContaining("file-A") }]);
+      expect.soft(replay.messages.at(-1)).toMatchObject({ createdAt: 1060, memoryCitation });
+      expect.soft(replay.entries.map((entry) => entry.createdAt)).toEqual([1000, 1010, 1020, 1030, 1060]);
+      expect.soft(replay.entries.find((entry) => entry.id === "hook")).toMatchObject({
+        type: "activity", summary: "Hook prompt", details: [
+          { hookRunId: "run-1", markdown: "Revise the draft" }, { hookRunId: "run-2", markdown: "Include sources" },
+        ],
+      });
+      const searchItems = items.slice(3, 6);
+      const activity = replay.entries.find((entry) => entry.type === "activity" && entry.details[0]?.id === "search");
+      const labels = activity?.type === "activity" ? activity.details.map(({ label }) => label) : [];
+      expect.soft(labels).toEqual([
+        "Searched Web (4ms): first, second, third", expect.stringMatching(/Opened page.*example.org/),
+        expect.stringMatching(/Searched page.*needle.*example.org/),
+      ]);
+      const live = searchItems.flatMap((item, i) => buildLiveToolDetails({ ...item, ...times(i + 3) }, undefined, "item/completed"));
+      expect.soft(labels).toEqual(live.map(({ label }) => label));
+      expect.soft(activity?.type === "activity" && activity.summary).toBe(summarizeLiveActivity(live));
+    } finally {
+      await client.close();
+    }
+  });
+
   it("projects native imageView history into local image placeholders for safe materialization", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const file = path.join(os.tmpdir(), "native (v1)#100%.png");
@@ -7953,6 +9200,233 @@ describe("CodexAppServerClient", () => {
           alt: "image-tools/fetch_image result",
         },
       ],
+    });
+
+    await client.close();
+  });
+
+  it("extracts Codex Browser Use _meta from replayed mcpToolCall items without deduplicating repeated labels", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const previewUrl =
+      "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+    MockTransport.readThreadResultByThreadId.set("thread-browser-use-replay", {
+      thread: {
+        turns: [
+          {
+            id: "turn-browser-use",
+            startedAt: 1_763_500_200,
+            items: [
+              {
+                type: "mcpToolCall",
+                id: "browser-call-1",
+                server: "node_repl",
+                tool: "js",
+                status: "completed",
+                result: {
+                  content: [{ type: "text", text: "navigated" }],
+                  _meta: {
+                    "codex/browserUse": true,
+                    "codex/toolSurface": {
+                      kind: "browserUse",
+                      backend: "iab",
+                      browserId: "iab",
+                      history: { provider: "iab", browser_id: "iab", screenshot: true },
+                    },
+                    browser_use: { url: "http://localhost:3000/checkout" },
+                  },
+                },
+              },
+              {
+                type: "mcpToolCall",
+                id: "browser-call-2",
+                server: "node_repl",
+                tool: "js",
+                status: "completed",
+                result: {
+                  content: [{ type: "text", text: "verified" }],
+                  _meta: {
+                    "codex/browserUse": true,
+                    "codex/toolSurface": {
+                      kind: "browserUse",
+                      backend: "iab",
+                      browserId: "iab",
+                      screenshot: {
+                        url: previewUrl,
+                        tabId: "1",
+                        pageUrl: "http://localhost:3000/checkout",
+                        canPersist: true,
+                      },
+                      history: {
+                        provider: "iab",
+                        browser_id: "iab",
+                        screenshot: true,
+                        handoff: { tabId: "1", providerTabId: "tab-1", reason: "authentication" },
+                      },
+                    },
+                    browser_use: { url: "http://localhost:3000/checkout" },
+                  },
+                },
+              },
+              {
+                type: "agentMessage",
+                id: "browser-complete-1",
+                phase: "commentary",
+                text: '::browser-complete{title="Paused for a sign-in code"}',
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const client = new CodexAppServerClient({
+      command: "codex",
+      directoryResolver: async () => [],
+    });
+
+    const replay = await client.readThread({ threadId: "thread-browser-use-replay" });
+    const activity = replay.entries.find((entry) => entry.type === "activity");
+    expect(activity).toMatchObject({
+      type: "activity",
+      summary: "Paused for sign-in",
+      details: [
+        expect.objectContaining({
+          id: "browser-call-1",
+          label: "In-app browser · localhost:3000/checkout",
+          browserUse: {
+            backend: "iab",
+            browserId: "iab",
+            url: "http://localhost:3000/checkout",
+          },
+        }),
+        expect.objectContaining({
+          id: "browser-call-2",
+          label: "In-app browser · localhost:3000/checkout",
+          browserUse: {
+            backend: "iab",
+            browserId: "iab",
+            url: "http://localhost:3000/checkout",
+            tabId: "1",
+            handoffReason: "authentication",
+            screenshotUrl: previewUrl,
+          },
+        }),
+      ],
+    });
+    expect(replay.entries.some((entry) => entry.id === "browser-complete-1")).toBe(true);
+
+    await client.close();
+  });
+
+  it("unwraps JSON-serialized cua_repl _meta and keeps auxiliary browser batch tools out of the summary prefix", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const previewUrl =
+      "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+    MockTransport.readThreadResultByThreadId.set("thread-wrapped-browser-use-replay", {
+      thread: {
+        turns: [
+          {
+            id: "turn-wrapped-browser-use",
+            startedAt: 1_763_500_200,
+            items: [
+              {
+                type: "mcpToolCall",
+                id: "summary-call",
+                server: "codex_app",
+                tool: "update_running_summary",
+                status: "completed",
+                result: { content: [{ type: "text", text: "Running summary updated." }] },
+              },
+              {
+                type: "mcpToolCall",
+                id: "chrome-probe-failed",
+                server: "cua_repl",
+                tool: "js",
+                status: "failed",
+                arguments: { title: "Opening Example Domain" },
+                result: {
+                  content: [{ type: "text", text: "Browser is not available: chrome" }],
+                  _meta: { "codex/telemetry": { error_code: "browser_error" } },
+                },
+              },
+              {
+                type: "mcpToolCall",
+                id: "iab-open-call",
+                server: "cua_repl",
+                tool: "js",
+                status: "failed",
+                arguments: { title: "Opening page in browser" },
+                result: {
+                  content: [{ type: "text", text: "tab is not defined" }],
+                  _meta: {
+                    "codex/browserUse": true,
+                    "codex/toolSurface": {
+                      kind: "browserUse",
+                      backend: "iab",
+                      browserId: "3",
+                      history: { provider: "iab", browser_id: "3" },
+                    },
+                    browser_use: { url: "https://example.com/" },
+                  },
+                },
+              },
+              {
+                type: "mcpToolCall",
+                id: "iab-inspect-wrapped",
+                server: "cua_repl",
+                tool: "js",
+                status: "completed",
+                arguments: { title: "Inspecting page content" },
+                result: {
+                  _meta: null,
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        content: [{ type: "text", text: "Browser tab: 1" }],
+                        isError: false,
+                        _meta: {
+                          "codex/browserUse": true,
+                          "codex/toolSurface": {
+                            kind: "browserUse",
+                            backend: "iab",
+                            browserId: "3",
+                            history: { provider: "iab", browser_id: "3", screenshot: true },
+                            screenshot: {
+                              canPersist: true,
+                              pageUrl: "https://example.com",
+                              tabId: "1",
+                              url: previewUrl,
+                            },
+                          },
+                          browser_use: { url: "https://example.com/" },
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const client = new CodexAppServerClient({
+      command: "codex",
+      directoryResolver: async () => [],
+    });
+
+    const replay = await client.readThread({ threadId: "thread-wrapped-browser-use-replay" });
+    const activity = replay.entries.find((entry) => entry.type === "activity");
+    expect(activity?.summary).toBe("Browsed example.com");
+    const wrappedDetail = activity?.details.find((detail) => detail.id === "iab-inspect-wrapped");
+    expect(wrappedDetail?.browserUse).toEqual({
+      backend: "iab",
+      browserId: "3",
+      url: "https://example.com/",
+      tabId: "1",
+      screenshotUrl: previewUrl,
     });
 
     await client.close();
@@ -10534,6 +12008,70 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it.each([
+    { listed: true, code: "modelNotFound", explain: true },
+    { listed: false, code: "modelNotFound", explain: false },
+    { listed: true, code: "other", explain: false },
+  ])("explains only a listed model rejected by Codex (listed=$listed, code=$code)", async ({ listed, code, explain }) => {
+    MockTransport.serverVersion = "0.177.1";
+    MockTransport.modelListResult = createModelListResponse([
+      createCodexModel({ id: listed ? "gpt-6.3-astra" : "gpt-6.3-astra-preview" }),
+    ]);
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      await client.listModels();
+      const transport = MockTransport.instances.at(-1)!;
+      const sent = transport.sentMessages.length;
+      const notifications: unknown[] = [];
+      client.onNotification((notification) => { notifications.push(notification); });
+      const message = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.";
+      transport.emitInbound({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: "existing-thread",
+          turn: { id: "turn-1", status: "failed", items: [], error: { message, codexErrorInfo: code } },
+        },
+      });
+      await vi.waitFor(() => expect(notifications).toHaveLength(1));
+      expect(notifications).toMatchObject([{
+        method: "turn/failed",
+        params: { turn: { error: {
+          codexErrorInfo: code,
+          message: explain
+            ? `Codex listed this model but rejected it for this turn. Try a new thread or choose another model.\n\n${message}`
+            : message,
+        } } },
+      }]);
+      expect(transport.sentMessages).toHaveLength(sent);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("preserves refusal codes in a terminal turn/start response and live completion", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "thread-2";
+    const turn = { id: "refused", status: "failed", error: { message: "Request refused", codex_error_info: "cyber_policy" } };
+    MockTransport.turnStartResult = { thread: { id: threadId }, turn };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      await client.getInitializeResult();
+      const onTerminalResult = vi.fn();
+      const seen: unknown[] = [];
+      client.onNotification((event) => { seen.push(event); });
+      await client.startTurn({ threadId, input: [{ type: "text", text: "Start" }], onTerminalResult });
+      const error = { message: turn.error.message, codexErrorInfo: "cyber_policy" };
+      expect.soft(onTerminalResult).toHaveBeenCalledWith({ threadId, turn: { id: turn.id, status: "failed", error } });
+      MockTransport.instances.at(-1)!.emitInbound({ method: "turn/completed", params: { threadId, turn } });
+      await vi.waitFor(() => expect(seen).toContainEqual(expect.objectContaining({ method: "turn/failed" })));
+      expect(seen.at(-1)).toMatchObject({ params: { turn: { error } } });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("remaps a failed turn/completed into turn/failed with a readable error", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
@@ -10587,7 +12125,10 @@ describe("CodexAppServerClient", () => {
           turn: expect.objectContaining({
             id: "turn-failed-1",
             status: "failed",
-            error: { message: "The model 'gpt-image-2' does not exist." }
+            error: {
+              message: "The model 'gpt-image-2' does not exist.",
+              codexErrorInfo: "other",
+            }
           })
         })
       }
@@ -11050,7 +12591,10 @@ describe("CodexAppServerClient", () => {
           turnId: "turn-1",
           turn: expect.objectContaining({
             status: "failed",
-            error: { message: denialLimitMessage },
+            error: {
+              message: denialLimitMessage,
+              codexErrorInfo: "tooManyDenials",
+            },
           }),
         }),
       });
@@ -11625,6 +13169,112 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("rejects an MCP app from another turn on the older item-list path", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadItemsReadError = { code: -32601, message: "Method not found" };
+    MockTransport.threadItemsListResultByRequest.set("thread:turn:", {
+      data: [{ turnId: "different", item: { type: "mcpToolCall", id: "item" } }], nextCursor: null,
+    });
+    const client = new CodexAppServerClient();
+    try {
+      const resume = vi.fn();
+      await expect(client.readMcpApp({ backend: "codex", threadId: "thread", turnId: "turn", itemId: "item" }, resume))
+        .rejects.toThrow("outside the requested turn");
+      expect(resume).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("binds an MCP app to the selected turn when history reuses a call ID", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const first = { backend: "codex", threadId: "thread", turnId: "one", itemId: "chart" } as const;
+    const second = { ...first, turnId: "two" };
+    const uri = "ui://charts/plot";
+    const resume = vi.fn();
+    const execute = vi.fn(() => ({ result: { content: [] } }));
+    MockTransport.instances.at(-1)!.respond = (method, params) => {
+      if (method === "thread/items/read") return { result: { data: [{ turnId: params.turnId, item: {
+        type: "mcpToolCall", status: "completed", id: first.itemId, tool: "plot", server: "charts",
+        mcpAppResourceUri: uri, arguments: { period: params.turnId }, result: { content: [] },
+      } }] } };
+      if (method === "mcpServerStatus/list") return { result: { data: [{ name: "charts", tools: { plot: { name: "plot" } } }] } };
+      if (method === "mcpServer/resource/read") return { result: { contents: [{ uri, text: "Chart", mimeType: "text/html;profile=mcp-app" }] } };
+      if (method === "mcpServer/tool/call") return execute();
+    };
+    try {
+      const app = await client.readMcpApp(first, resume);
+      const other = await client.readMcpApp(second, resume);
+      expect(other.binding).not.toEqual(app.binding);
+      await expect(client.callMcpAppTool({ ...second, binding: app.binding, tool: "plot", arguments: {} }, resume))
+        .rejects.toThrow("app changed");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reopens an MCP app with its saved registration and rechecks each tool grant", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const { JsonRpcConnection } = await import("@pwrdrvr/agent-transport");
+    const rpc = vi.spyOn(JsonRpcConnection.prototype, "request");
+    const client = new CodexAppServerClient();
+    const transport = MockTransport.instances.at(-1)!;
+    const ref = { backend: "codex", threadId: "thread-1", turnId: "turn-1", itemId: "plot-1" } as const;
+    const item = { type: "mcpToolCall", id: ref.itemId, status: "completed", server: "charts", environmentId: "remote-env",
+      tool: "plot", appContext: null, mcpAppResourceUri: "ui://charts/plot", arguments: {}, result: { content: [] } };
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let loaded = false;
+    let visible = true;
+    transport.respond = (method, params) => {
+      calls.push({ method, params });
+      if (method === "thread/items/read") return { result: { data: [{ turnId: ref.turnId, item }] } };
+      if (method === "thread/resume") { loaded = true; return { result: { thread: { id: ref.threadId } } }; }
+      if (method === "mcpServerStatus/list") return loaded ? { result: { nextCursor: null, data: [
+        { name: "charts", environmentId: "other-env", tools: { plot: {}, update: { name: "update" } } },
+        { name: "charts", environmentId: item.environmentId, tools: {
+          plot: { name: "plot" }, update: { name: "update", _meta: { ui: { visibility: [visible ? "app" : "model"] } } },
+        } },
+      ] } } : { error: { code: -32602, message: "thread not found: thread-1" } };
+      if (method === "mcpServer/resource/read") return { result: { contents: [
+        { uri: "ui://other", text: "other", mimeType: "text/html;profile=mcp-app" },
+        { uri: item.mcpAppResourceUri, blob: Buffer.from("<b>plot</b>").toString("base64"), mimeType: "text/html;profile=mcp-app" },
+      ] } };
+      if (method === "mcpServer/tool/call") return { result: { content: [] } };
+    };
+    try {
+      const resume = vi.fn(async () => ({ config: { mcp_servers: { charts: { enabled: true } } } }));
+      const app = await client.readMcpApp(ref, resume);
+      expect(app).toMatchObject({ html: "<b>plot</b>", tool: "plot" });
+      const call = { ...ref, binding: app.binding, tool: "update", arguments: { value: 1 } };
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).resolves.toEqual({ content: [] });
+      const deadlineFor = (name: string) => rpc.mock.calls.find(([method]) => method === name)?.[2];
+      expect(deadlineFor("mcpServerStatus/list")).toBe(120_000);
+      expect(deadlineFor("mcpServer/resource/read")).toBeGreaterThan(120_000);
+      expect(deadlineFor("mcpServer/tool/call")).toBeGreaterThan(60 * 60_000);
+      visible = false;
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).rejects.toThrow("unavailable to the app");
+      await expect(client.readMcpApp({ ...ref, turnId: "other-turn" }, resume)).rejects.toThrow("no MCP app");
+      expect(resume).toHaveBeenCalledTimes(3);
+      expect(calls.filter(x => x.method === "thread/resume").map(x => x.params)).toMatchObject(
+        Array(3).fill({ threadId: ref.threadId, config: { mcp_servers: { charts: { enabled: true } } } }),
+      );
+      expect(calls.filter(x => x.method === "mcpServer/resource/read").map(x => x.params)).toEqual([{
+        threadId: ref.threadId, environmentId: item.environmentId, server: item.server, uri: item.mcpAppResourceUri,
+      }]);
+      expect(calls.filter(x => x.method === "mcpServer/tool/call").map(x => x.params)).toEqual([{
+        threadId: ref.threadId, environmentId: item.environmentId, server: item.server, tool: "update", arguments: { value: 1 },
+      }]);
+      expect(calls.filter(x => x.method === "mcpServerStatus/list").every(x => x.params.threadId === ref.threadId)).toBe(true);
+    } finally {
+      rpc.mockRestore();
+      await client.close();
+    }
+  });
+
   it("falls back to global MCP inventory when the thread is not loaded", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     MockTransport.mcpServerStatusThreadError = {
@@ -11634,7 +13284,7 @@ describe("CodexAppServerClient", () => {
     MockTransport.threadMcpServerStatusResult = {
       data: [
         {
-          name: "atlassian-rovo",
+          name: "atlassian-rovo", environmentId: "profile",
           serverInfo: null,
           authStatus: "oAuth",
           tools: { search: { inputSchema: { type: "object" } } },
@@ -11700,6 +13350,20 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("recognizes an MCP inventory that reports not_logged_in", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadMcpServerStatusResult = { data: [{
+      name: "atlas", environmentId: null, authStatus: "not_logged_in", tools: {}, resources: [], resourceTemplates: [],
+    }], nextCursor: null };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      expect(await client.listMcpServers({ threadId: "thread-1", detail: "toolsAndAuthOnly" }))
+        .toMatchObject([{ name: "atlas", environmentId: null, authStatus: "notLoggedIn" }]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("starts MCP OAuth login through the app-server protocol", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({
@@ -11716,6 +13380,11 @@ describe("CodexAppServerClient", () => {
       params: { name: "datadog", timeoutSecs: 120 },
     }));
 
+    await expect(client.startMcpServerOAuthLogin({ name: "datadog", threadId: "thread-a", environmentId: "dev" }))
+      .resolves.toEqual({ authorizationUrl: "https://example.test/oauth", loginId: "attempt-1" });
+    expect(MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message))).toContainEqual(expect.objectContaining({
+      method: "mcpServer/oauth/login", params: { name: "datadog", threadId: "thread-a", environmentId: "dev", timeoutSecs: 120 },
+    }));
     await client.close();
   });
 
@@ -14077,6 +15746,31 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("interrupts only the cancelled structured helper and unsubscribes it", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadStartResult = { thread: { id: "capture-helper" }, instructionSources: [] };
+    MockTransport.turnStartResult = { turn: { id: "capture-turn" } };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    const controller = new AbortController();
+    try {
+      const result = client.generateStructuredObject({
+        helper: "token_miser_evaluation", signal: controller.signal, disableExecution: true,
+        prompt: "Select an excerpt.", schema: { type: "object" }, isMatch: () => false, timeoutMs: 2_000,
+      });
+      const transport = await waitForLatestTransportRequest("turn/start");
+      controller.abort();
+      await expect(result).resolves.toMatchObject({ status: "failed" });
+      const cleanup = transport.sentMessages.map((message) => JSON.parse(message))
+        .filter((item) => item.method === "turn/interrupt" || item.method === "thread/unsubscribe");
+      expect(cleanup.map(({ method, params }) => [method, params])).toEqual([
+        ["turn/interrupt", { threadId: "capture-helper", turnId: "capture-turn" }],
+        ["thread/unsubscribe", { threadId: "capture-helper" }],
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it.each(["structured", "title"])("lets turnTimeoutMs bound %s turn/start, which can carry the answer", async (kind) => {
     // `turn/start` returns the finished structured record on some servers
     // (the immediate-record branch exists for exactly that), so bounding it
@@ -14932,6 +16626,94 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("warns once per connection when helper threads retain one global instruction source, keeps warning for multiple sources, and resets after close", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({
+      command: "codex",
+      directoryResolver: async () => [],
+    });
+    const runHelper = (threadId: string, instructionSources: string[]) => {
+      MockTransport.threadStartResult = {
+        thread: { id: threadId },
+        instructionSources,
+      };
+      MockTransport.turnStartResult = {
+        thread: { id: threadId },
+        turn: {
+          id: `turn-${threadId}`,
+          output: [{ type: "text", text: JSON.stringify({ title: `Title ${threadId}` }) }],
+        },
+      };
+      return client.generateTitle({
+        prompt: "Name the thread from this prompt",
+        promptVersion: "thread-title-v1",
+        schema: {
+          type: "object",
+          required: ["title"],
+          properties: { title: { type: "string" } },
+        },
+        schemaName: "thread_title",
+        timeoutMs: 5_000,
+      });
+    };
+
+    try {
+      codexClientLogWarn.mockClear();
+      codexClientLogDebug.mockClear();
+
+      await expect(runHelper("helper-1", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-1",
+      });
+      await expect(runHelper("helper-2", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-2",
+      });
+
+      const singleSourceWarns = codexClientLogWarn.mock.calls.filter(
+        ([message]) => message === "codex helper thread retained global instruction source",
+      );
+      expect(singleSourceWarns).toEqual([
+        [
+          "codex helper thread retained global instruction source",
+          { threadId: "helper-1", instructionSourceCount: 1 },
+        ],
+      ]);
+      expect(codexClientLogDebug).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-2", instructionSourceCount: 1 },
+      );
+
+      // Unexpected additional instruction sources (> 1) must still warn every time.
+      await expect(
+        runHelper("helper-3", ["/Users/fixture-user/.codex/AGENTS.md", "/repo/AGENTS.md"]),
+      ).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-3",
+      });
+      expect(codexClientLogWarn).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-3", instructionSourceCount: 2 },
+      );
+
+      // Closing resets per-connection warning deduplication for the next connection.
+      await client.close();
+      codexClientLogWarn.mockClear();
+      codexClientLogDebug.mockClear();
+
+      await expect(runHelper("helper-4", ["/Users/fixture-user/.codex/AGENTS.md"])).resolves.toMatchObject({
+        status: "ok",
+        helperThreadId: "helper-4",
+      });
+      expect(codexClientLogWarn).toHaveBeenCalledWith(
+        "codex helper thread retained global instruction source",
+        { threadId: "helper-4", instructionSourceCount: 1 },
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
   it("rejects any MCP tools that survive the helper thread overlay", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     MockTransport.threadStartResult = {
@@ -15682,6 +17464,8 @@ describe("CodexAppServerClient", () => {
           model: "gpt-5.5",
           serviceTier: "priority",
           config: {
+            allow_login_shell: false,
+            "features.shell_snapshot": false,
             "shell_environment_policy.set.PATH":
               "/Users/fixture-user/.nvm/versions/node/v24.14.1/bin:/usr/bin",
           },
@@ -16222,6 +18006,35 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["0.165.0", true],
+    ["0.166.0-alpha.5", true],
+    ["0.166.0-alpha.6", false],
+    ["0.166.0", false],
+    ["0.174.0", false],
+  ] as const)("uses detached review delivery only on a compatible server (%s)", async (version, acceptsDetached) => {
+    MockTransport.serverVersion = version;
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const review = client.startReview({
+        threadId: "thread-2", target: { type: "uncommittedChanges" }, delivery: "detached",
+      });
+      if (acceptsDetached) {
+        await review;
+        expect(MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message)))
+          .toContainEqual(expect.objectContaining({ method: "review/start", params: expect.objectContaining({ delivery: "detached" }) }));
+      } else {
+        await expect(review).rejects.toThrow("separate review thread");
+        const methods = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message).method);
+        expect(methods).not.toContain("thread/resume");
+        expect(methods).not.toContain("review/start");
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("best-effort resumes an existing thread before starting a review", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 
@@ -16279,12 +18092,14 @@ describe("CodexAppServerClient", () => {
           serviceTier: "priority",
           cwd: "/Users/example/project",
           "config": {
+            allow_login_shell: false,
             features: {
               code_mode: {
                 output_reducer: {
                   descriptor_path: "/tmp/token-miser/code-mode-reducer.json",
                 },
               },
+              shell_snapshot: false,
             },
             "shell_environment_policy.set.PATH":
               "/Users/example/project/.venv/bin:/usr/bin",
@@ -17106,7 +18921,7 @@ describe("CodexAppServerClient", () => {
         threadId: "fixture-thread", turnId: "fixture-turn", startedAtMs: 1_700_000_000_000,
         item: {
           type: "mcpToolCall", id: `fixture-call-${index}`, server: "fixture-server", tool: index === 0 ? "lookup" : "write",
-          status: "inProgress", arguments: { id: "fixture" }, appContext: null, mcpAppUi: null,
+          status: "inProgress", arguments: { id: "fixture" }, environmentId: null, appContext: null, mcpAppUi: null,
           pluginId: null, readOnlyHint: null, result: null, error: null, durationMs: null,
         },
       };
@@ -17394,6 +19209,70 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it.each(["0.174.0", "0.171.0-pwragent.4"])("isolates the ephemeral Director subscription on %s and reconciles a lost terminal event", async (version) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = version;
+    const client = new CodexAppServerClient({ command: "codex" });
+    const threadId = "director-worker";
+    const thread = { id: threadId, ephemeral: true, path: null, status: { type: "idle" } };
+    MockTransport.threadStartResult = { thread };
+    MockTransport.preResponseNotificationsByMethod.set("thread/start", [
+      { method: "thread/started", params: { thread } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "idle" } } },
+    ]);
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread });
+    MockTransport.preResponseNotificationsByMethod.set("thread/unsubscribe", [
+      { method: "thread/closed", params: { threadId } },
+    ]);
+    const ordinary = vi.fn();
+    const ordinaryRequest = vi.fn();
+    const notify = vi.fn();
+    const request = vi.fn(async () => ({ success: true, contentItems: [] }));
+    const idle = vi.fn();
+    client.onNotification(ordinary);
+    client.onRequest(ordinaryRequest);
+    try {
+      const worker = await client.startDirectorWorker({ cwd: "/sample/director", approvalPolicy: "on-request" }, { notify, request, idle });
+      const transport = MockTransport.instances.at(-1)!;
+      const requests = () => transport.sentMessages.map((message) => JSON.parse(message));
+      expect(worker.threadId).toBe(threadId);
+      expect(client.getSubscribedThreadCount()).toBe(0);
+      expect(requests()).toContainEqual(expect.objectContaining({
+        method: "thread/start", params: expect.objectContaining({
+          ephemeral: true, approvalPolicy: "on-request", config: expect.objectContaining({ thread_unload_delay_secs: 0 }),
+        }),
+      }));
+      await expect(client.readThreadSummary(threadId)).rejects.toThrow("Director voice workers");
+      const { liveMessageMetadata } = client as unknown as { liveMessageMetadata: ReadonlyMap<string, unknown> };
+      const ordinaryCacheScan = vi.spyOn(liveMessageMetadata, Symbol.iterator);
+      transport.emitInbound({ method: "turn/started", params: { threadId, turn: { id: "earlier-turn" } } });
+      transport.emitInbound({ method: "turn/completed", params: { threadId, turn: { id: "earlier-turn", status: "completed" } } });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ method: "turn/completed" })));
+      expect(ordinaryCacheScan).not.toHaveBeenCalled();
+      ordinaryCacheScan.mockRestore();
+      notify.mockClear();
+      transport.emitInbound({ method: "turn/started", params: { threadId, turn: { id: "director-turn" } } });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ method: "turn/started" })));
+      transport.emitInbound({ id: "director-tool", method: "item/tool/call", params: {
+        threadId, turnId: "director-turn", tool: "example", arguments: {},
+      } });
+      await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      expect(ordinaryRequest).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+      await worker.stop();
+      await worker.retire();
+      expect(idle).toHaveBeenCalledOnce();
+      expect(requests().filter(({ method }) => method === "thread/unsubscribe")).toHaveLength(1);
+      transport.emitInbound({ method: "turn/completed", params: { threadId, turn: { id: "director-turn", status: "completed" } } });
+      transport.emitInbound({ method: "warning", params: { threadId: "user-thread", message: "User work" } });
+      await vi.waitFor(() => expect(ordinary).toHaveBeenCalledOnce());
+      expect(ordinary).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({ threadId: "user-thread" }) }));
+      expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ method: "turn/completed" }));
+    } finally {
+      await client.close();
+    }
+  });
+
   it("keeps realtime traffic isolated, uses protocol fields, and disconnects voice on close", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
@@ -17561,6 +19440,8 @@ describe("CodexAppServerClient", () => {
       maxUptimeMs: 8 * 60 * MINUTE,
       maxChildProcesses: 64,
       maxOpenFds: 1_024,
+      maxOwnRssBytes: Math.round(1.5 * 1024 * 1024 * 1024),
+      turnSilentWatchdogMs: 120_000,
       minUptimeMs: 30 * MINUTE,
     };
     const quiescent = () => true;
@@ -17898,6 +19779,193 @@ describe("CodexAppServerClient", () => {
         .toEqual({ kind: "not-running" });
       expect(await client.readAppServerProcessSample()).toBeUndefined();
       expect(MockTransport.instances.at(-1)!.connectCount).toBe(0);
+      await client.close();
+    });
+
+    it("recycles an idle server that exceeded its own-RSS ceiling and records ownRssBytes", async () => {
+      const ownRssBytes = settings.maxOwnRssBytes + 4096;
+      const { client, transport, advance } = await recycleFixture(2, {
+        sampleAppServerProcessTree: async () => ({ childProcessCount: 2, ownRssBytes }),
+      });
+      advance(45 * MINUTE);
+
+      const outcome = await client.maybeRecycleIdleAppServer({ settings, isQuiescent: quiescent });
+      expect(outcome).toEqual({
+        kind: "recycled",
+        record: expect.objectContaining({ reasons: ["own-rss"], ownRssBytes }),
+      });
+      expect(transport.closeCount).toBe(1);
+      await client.close();
+    });
+
+    it("detects a 120s silent hang after turn/start acceptance and retires cleanly without hurting progressing turns", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const failed: Array<{ threadId?: string; turnId?: string }> = [];
+      client.onNotification((event) => {
+        if (event.method === "turn/failed") {
+          const params = event.params as { threadId?: string; turnId?: string };
+          failed.push({ threadId: params.threadId, turnId: params.turnId });
+        }
+      });
+
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      advance(119_999);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "blocked",
+        reason: "process-active",
+      });
+
+      advance(1);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "silent-hang",
+        silentMs: 120_000,
+        hungTurns: [{ threadId: started.threadId, turnId: started.turnId, silentMs: 120_000 }],
+      });
+
+      const retired = await client.retireHungAppServer({ timeoutMs: 120_000 });
+      expect(retired).toEqual({ kind: "retired", hungTurns: 1 });
+      expect(transport.closeCount).toBe(1);
+      expect(failed).toEqual([{ threadId: started.threadId, turnId: started.turnId }]);
+      await client.close();
+    });
+
+    it("never marks an accepted turn silently hung once post-acceptance progress arrives", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({
+        method: "item/started",
+        params: {
+          threadId: started.threadId,
+          turnId: started.turnId,
+          item: { id: "cmd-1", type: "commandExecution" },
+        },
+      });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "blocked", reason: "active-progress" }));
+      advance(10 * MINUTE);
+      expect(await client.retireHungAppServer({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
+      expect(transport.closeCount).toBe(0);
+      await client.close();
+    });
+
+    // Scaling bound F8: skips process-tree sampling before minUptimeMs and passes includeDescendants: false for own-RSS checks.
+    it("skips sampleAppServerProcessTree before minUptimeMs and forwards includeDescendants: false", async () => {
+      const sampler = vi.fn(async (_process, options?: { includeDescendants?: boolean }) => ({
+        ...(options?.includeDescendants !== false ? { childProcessCount: 4 } : {}),
+        ownRssBytes: 256 * 1024 * 1024,
+      }));
+      const { client, advance } = await recycleFixture(4, { sampleAppServerProcessTree: sampler });
+      advance(10 * MINUTE);
+      const young = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(young).toMatchObject({ uptimeMs: 10 * MINUTE });
+      expect(young?.ownRssBytes).toBeUndefined();
+      expect(sampler).not.toHaveBeenCalled();
+
+      advance(25 * MINUTE);
+      const mature = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(mature).toMatchObject({ uptimeMs: 35 * MINUTE, ownRssBytes: 256 * 1024 * 1024 });
+      expect(mature?.childProcessCount).toBeUndefined();
+      expect(sampler).toHaveBeenCalledTimes(1);
+      expect(sampler).toHaveBeenCalledWith(expect.any(Object), { includeDescendants: false });
+      await client.close();
+    });
+
+    // Counterexample (review P2): thread/closed clears orphaned watchdog entries so they neither
+    // trigger a false silent-hang retirement nor permanently mask hangs on another thread.
+    it("clears silent-watchdog turn entries on thread/closed for both silent and progressing turns", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+
+      // 1. Silent turn whose thread closes must NOT trigger a false 120s silent-hang retirement.
+      const silentTurn = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({ method: "thread/closed", params: { threadId: silentTurn.threadId } });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "healthy" }));
+      advance(5 * MINUTE);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
+
+      // 2. Progressing turn whose thread closes must NOT stay in turns and mask a later hung thread.
+      const progressingTurn = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({
+        method: "item/started",
+        params: {
+          threadId: progressingTurn.threadId,
+          turnId: progressingTurn.turnId,
+          item: { id: "cmd-1", type: "commandExecution" },
+        },
+      });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "blocked", reason: "active-progress" }));
+      transport.emitInbound({ method: "thread/closed", params: { threadId: progressingTurn.threadId } });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "healthy" }));
+
+      const hungTurn = await client.startTurn({ threadId: "thread-3", input: [] });
+      advance(120_000);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "silent-hang",
+        silentMs: 120_000,
+        hungTurns: [{ threadId: hungTurn.threadId, turnId: hungTurn.turnId, silentMs: 120_000 }],
+      });
+      await client.close();
+    });
+
+    // Counterexample (review P2): startFactoryBuilderTurn returning an immediate terminal status
+    // must not record an orphaned watchdog entry.
+    it("does not record a silent-watchdog entry when startFactoryBuilderTurn returns an immediate terminal turn", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const threadId = "factory-worker-1";
+      const cwd = "/repo/factory";
+      const permissionProfile = "pwragent-factory-builder";
+      let session: Record<string, unknown> = { permissions: permissionProfile, cwd, modelProvider: "openai", approvalPolicy: "never" };
+      const metadata = { id: threadId, status: { type: "idle" }, historyMode: "paginated", ephemeral: false };
+      transport.respond = (method, params) => {
+        if (method === "server/capabilities/read") return { result: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } } };
+        if (method === "config/read") return { result: { config: { mcp_servers: {} } } };
+        if (method === "thread/read") return { result: { thread: { ...metadata, turns: [] } } };
+        if (method === "thread/unsubscribe") return { result: { status: "notSubscribed" } };
+        if (method === "thread/resume") {
+          if (params.permissions) {
+            transport.notify("thread/status/changed", { threadId, status: { type: "notLoaded" } });
+            session = params;
+          }
+          return {
+            result: {
+              ...session,
+              cwd,
+              runtimeWorkspaceRoots: [cwd],
+              modelProvider: "openai",
+              approvalPolicy: "never",
+              thread: { ...metadata, environments: [] },
+              activePermissionProfile: { id: permissionProfile },
+            },
+          };
+        }
+        if (method === "mcpServerStatus/list") return { result: { data: [], nextCursor: null } };
+        if (method === "turn/start") {
+          return { result: { threadId, turn: { id: "factory-turn-1", status: "completed" } } };
+        }
+      };
+
+      const started = await client.startFactoryBuilderTurn({
+        threadId,
+        cwd,
+        input: [{ type: "text", text: "build" }],
+        permissionProfile,
+        onBeforeStart: async () => true,
+      });
+      expect(started).toEqual({ threadId, turnId: "factory-turn-1" });
+      advance(5 * MINUTE);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
       await client.close();
     });
   });
@@ -18323,6 +20391,30 @@ describe("CodexAppServerClient", () => {
       expect(transport.sentMessages.slice(sentBefore)).toEqual([]);
       await client.close();
     });
+
+    it.each(["constructor", "__proto__", "toString"])(
+      "delivers model verification notifications for untracked thread %s",
+      async (threadId) => {
+        const { client, seen, emit } = await startClient();
+        const notifications = [threadId, "-"].map((id) => ({
+          threadId: id,
+          turnId: "-",
+          verifications: ["trustedAccessForCyber"],
+        }));
+        try {
+          for (const params of notifications) {
+            emit("model/verification", params);
+          }
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(seen).toEqual(notifications.map((params) => ({
+            method: "turn/verificationRequested",
+            params,
+          })));
+        } finally {
+          await client.close();
+        }
+      },
+    );
 
     it("gives each routing notification its own meaning, whatever the payload", async () => {
       const { client, seen, emit, transport } = await startClient();

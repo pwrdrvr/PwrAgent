@@ -1,11 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import type {
+  NavigationAttentionScope,
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { FixtureDirectoriesList, FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { FederationDisplayLabelsProvider } from "../../../lib/federation-display-label";
 import type {
   PendingLaunchpadCreation,
   SubthreadLaunchpadDraft,
@@ -13,17 +16,36 @@ import type {
 import {
   interleaveStartingSubthreads,
   pendingThreadTitleLine,
+  StartingThreadRow,
   type PendingSidebarRow,
 } from "../StartingThreadRow";
 import { buildSubthreadLaunchpadKey } from "../../../lib/subthread-launchpads";
 import type { AppServerPendingThreadStart } from "@pwragent/shared/contracts/normalized-app-server";
 import { applyPendingThreadStartReport, pendingThreadStartRows } from "../pending-thread-starts";
-import { startingThreadHomeDirectoryKey } from "../starting-thread-home";
+import { indexStartingThreadHomes, withStartingPlaceholderDirectories } from "../starting-thread-home";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const PROJECT_PATH = "/Users/fixture-user/pwrdrvr/PwrSnap";
 const PROJECT_KEY = `directory:${PROJECT_PATH}`;
+const PEER_TARGET = { scope: "remote", instanceId: "fixture-peer" } as const;
+const PEER_HEALTH: FederationHealthStatus = {
+  enabled: true,
+  role: "gateway",
+  status: "listening",
+  peers: [{
+    id: PEER_TARGET.instanceId,
+    label: "Fixture Studio",
+    shortLabel: "Studio",
+    celestialIcon: "ringed-planet",
+    role: "client",
+    status: "connected",
+    capabilities: [],
+  }],
+};
 
 function thread(id: string, patch: Partial<NavigationThreadSummary> = {}): NavigationThreadSummary {
   return {
@@ -106,6 +128,8 @@ function renderSidebar(props: {
   directories?: NavigationDirectorySummary[];
   drafts?: SubthreadLaunchpadDraft[];
   selectedItemKey?: string;
+  loading?: boolean;
+  attentionScope?: NavigationAttentionScope;
   onSelectPendingLaunchpad?: (entry: PendingSidebarRow) => void;
   onDiscardSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
   onDetachSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
@@ -115,10 +139,11 @@ function renderSidebar(props: {
     <Sidebar
       backends={[]}
       browseMode={props.browseMode}
+      attentionScope={props.attentionScope}
       directories={props.directories ?? directories}
       inboxThreads={[]}
       loaded
-      loading={false}
+      loading={props.loading ?? false}
       pendingLaunchpadCreations={props.creations}
       pendingThreadStartRows={props.pendingThreadStarts}
       subthreadLaunchpadDrafts={props.drafts}
@@ -142,6 +167,53 @@ function rowNames(list: HTMLElement): string[] {
 }
 
 describe("a thread that is still starting", () => {
+  it.each(["active", "active-local"] as const)("keeps idle completed rows out of %s Attention while their collection catches up", (attentionScope) => {
+    const finished = { ...creation({ threadKey: "codex:finished" }), awaitingCollection: true };
+    const view = renderSidebar({ browseMode: "attention", attentionScope, creations: [finished],
+      threads: [thread("finished", { threadStatus: "idle" })] });
+    expect(screen.queryByRole("button", { name: /Add a crop tool, starting/ })).toBeNull();
+    view.unmount();
+
+    renderSidebar({ browseMode: "directories", creations: [finished], selectedItemKey: finished.selectionKey, threads: [] });
+    expect(screen.getByRole("button", { name: /Add a crop tool, starting/ })).toBeVisible();
+  });
+
+  it.each(["kind", "label"] as const)("identifies the remote owner with %s location chips", (locationMode) => {
+    const starting = creation({ target: PEER_TARGET });
+    const pendingRow = (health?: FederationHealthStatus) => (
+      <FederationDisplayLabelsProvider health={health}>
+        <StartingThreadRow creation={starting} locationMode={locationMode} selected={false} />
+      </FederationDisplayLabelsProvider>
+    );
+    const { rerender } = render(pendingRow());
+    const button = screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" });
+    rerender(pendingRow(PEER_HEALTH));
+    expect(button).toHaveAccessibleDescription("Runs on Studio (Fixture Studio)");
+    const chip = screen.getByLabelText("Runs on Studio (Fixture Studio)");
+    expect(chip.querySelector(".chip--instance__label")).toHaveTextContent(/^Studio$/);
+    expect(chip.querySelector("svg")).not.toHaveClass("instance-glyph");
+
+    rerender(pendingRow());
+    expect(button).toHaveAccessibleDescription("Runs on fixture-peer");
+  });
+
+  it("keeps machine chips out of local starts and dedicated Federation windows", () => {
+    const pendingRow = (starting: PendingLaunchpadCreation) => (
+      <FederationDisplayLabelsProvider health={PEER_HEALTH}>
+        <StartingThreadRow creation={starting} locationMode="kind" selected={false} />
+      </FederationDisplayLabelsProvider>
+    );
+    const { rerender } = render(pendingRow(creation({ target: { scope: "local" } })));
+    expect(screen.queryByLabelText(/^Runs on /)).not.toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" });
+    expect(button).not.toHaveAccessibleDescription();
+
+    vi.stubGlobal("__pwragentFederationTarget", PEER_TARGET);
+    rerender(pendingRow(creation({ target: PEER_TARGET })));
+    expect(screen.queryByLabelText(/^Runs on /)).not.toBeInTheDocument();
+    expect(button).not.toHaveAccessibleDescription();
+  });
+
   it("takes the top unpinned slot in its project, as a thread row", () => {
     const onSelectPendingLaunchpad = vi.fn();
     const starting = creation();
@@ -183,6 +255,75 @@ describe("a thread that is still starting", () => {
     expect(screen.getByRole("list", { name: "Threads in PwrSnap" }))
       .toContainElement(screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" }));
     expect(screen.queryByText("No threads in this directory yet.")).not.toBeInTheDocument();
+  });
+
+  it.each(["directories", "inbox", "recents", "attention"] as const)("keeps a submitted row while %s reloads during setup", (browseMode) => {
+    const starting = creation();
+    renderSidebar({
+      browseMode,
+      threads: [thread("Older thread")],
+      creations: [starting],
+      selectedItemKey: starting.selectionKey,
+      loading: true,
+    });
+
+    expect(screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" })).toBeVisible();
+  });
+
+  it("keeps a newly admitted pin visible while the unpinned page loads", () => {
+    renderSidebar({
+      browseMode: "inbox",
+      threads: [thread("Created thread", { pinnedRank: "1024" })],
+      creations: [],
+      selectedItemKey: "codex:Created thread",
+      loading: true,
+    });
+
+    expect(screen.getByRole("button", { name: "Created thread, pinned" })).toBeVisible();
+  });
+
+  it.each(["root", "child"] as const)("keeps an unplaced %s start until a list actually admits its created row", (placement) => {
+    const parentThreadId = placement === "child" ? "parent" : undefined;
+    const starting = creation({ directoryKey: "directory:/other/checkout", threadKey: "codex:created",
+      parentThreadKey: parentThreadId && `codex:${parentThreadId}` });
+    const created = thread("created", { parentThreadId });
+    const threads = parentThreadId ? [thread(parentThreadId), created] : [created];
+    const view = (ownerThreads: NavigationThreadSummary[]) => (
+      <FixtureDirectoriesList
+        directories={directories}
+        ownerThreads={ownerThreads}
+        threads={threads}
+        startingThreads={[starting]}
+        selectedItemKey="codex:created"
+        onSelectThread={() => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onOpenThreadContextMenu={() => undefined}
+      />
+    );
+    const { rerender } = render(view([]));
+    const pending = screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" });
+    expect(pending).toBeVisible();
+    expect(pending).toHaveAttribute("aria-pressed", "true");
+    expect(pending.closest(".thread-row-shell")).toHaveAttribute("data-starting-thread-key", "codex:created");
+    rerender(view(threads));
+    expect(screen.getByRole("button", { name: "created" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /starting in PwrSnap/ })).toBeNull();
+  });
+
+  it("does not inspect unrelated starting rows for every project", () => {
+    let reads = 0;
+    const creations = Array.from({ length: 12 }, (_, index) => ({
+      ...creation({ selectionKey: `waiting-${index}`, directoryKey: `directory:/waiting/${index}` }),
+      get threadKey() { reads++; return `codex:starting-${index}`; },
+    }));
+    renderSidebar({ browseMode: "directories", threads: [], creations,
+      directories: Array.from({ length: 32 }, (_, index) => ({
+        key: `directory:/project-${index}`, label: `Project ${index}`, kind: "directory", path: `/project-${index}`,
+        threadKeys: [], needsAttentionCount: 0,
+      })),
+    });
+    expect(screen.getAllByRole("button", { name: /Add a crop tool, starting/ })).toHaveLength(creations.length);
+    expect(reads).toBeLessThanOrEqual(creations.length * 8);
   });
 
   it("starts a peer's thread in the local project its row lands in", () => {
@@ -266,7 +407,7 @@ describe("a thread that is still starting", () => {
   });
 
   it.each([
-    { name: "Directory threads is collapsed", collapsed: true, hasUnpinned: true, hasKept: true, hasOrdinary: true },
+    { name: "Unpinned is collapsed", collapsed: true, hasUnpinned: true, hasKept: true, hasOrdinary: true },
     { name: "archiving leaves only pins", collapsed: false, hasUnpinned: false, hasKept: true, hasOrdinary: true },
     { name: "no pin is kept at top", collapsed: true, hasUnpinned: true, hasKept: false, hasOrdinary: true },
     { name: "every pin is kept at top", collapsed: false, hasUnpinned: false, hasKept: true, hasOrdinary: false },
@@ -304,11 +445,11 @@ describe("a thread that is still starting", () => {
     const after = hasOrdinary ? ["Pinned thread, pinned"] : [];
     expect(rowNames(project)).toEqual([...before, "Add a crop tool, starting in PwrSnap", ...after]);
     if (hasUnpinned) {
-      const divider = screen.getByRole("button", { name: "Show directory threads for PwrSnap" });
+      const divider = screen.getByRole("button", { name: "Show unpinned threads for PwrSnap" });
       expect(within(project).getByRole("button", { name: "Add a crop tool, starting in PwrSnap" })
         .compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     } else {
-      expect(screen.queryByText("Directory threads")).not.toBeInTheDocument();
+      expect(screen.queryByText("Unpinned")).not.toBeInTheDocument();
     }
 
     fireEvent.pointerOver(within(project).getAllByRole("button")[0]!, { pointerType: "mouse" });
@@ -324,7 +465,7 @@ describe("a thread that is still starting", () => {
     }
     fireEvent.pointerLeave(project.closest<HTMLElement>(".sidebar__scroll-region")!, { pointerType: "mouse" });
     expect(rowNames(project)).toEqual([...before, ...after, "Crop tool implementation, pinned"]);
-    if (!hasUnpinned) expect(screen.queryByText("Directory threads")).not.toBeInTheDocument();
+    if (!hasUnpinned) expect(screen.queryByText("Unpinned")).not.toBeInTheDocument();
   });
 
   it("opens the parent's project for a starting sub-thread", () => {
@@ -432,7 +573,7 @@ describe("a to-do card's thread while its worktree and setup run", () => {
   });
   const rowsFor = (start: AppServerPendingThreadStart, createdThreadId?: string) => pendingThreadStartRows(
     applyPendingThreadStartReport([], { start, phase: createdThreadId ? "landed" : "starting",
-      ...(createdThreadId ? { createdThreadId } : {}) }, new Set()),
+      ...(createdThreadId ? { createdThreadId } : {}) }, new Set(), 0),
     undefined,
   );
 
@@ -480,12 +621,12 @@ describe("a to-do card's thread while its worktree and setup run", () => {
   it("starts in the project that groups the raising thread's worktree", () => {
     const worktree = "/Users/fixture-user/.pwragent/worktrees/abc123/PwrSnap";
     const [row] = rowsFor(report({ cwd: worktree, directoryKey: undefined, directoryLabel: undefined }));
-    expect(startingThreadHomeDirectoryKey(row!, [
+    expect(indexStartingThreadHomes([
       { key: "directory:/Users/fixture-user/pwrdrvr/Other", kind: "directory", label: "Other" },
       { ...directories[0]!, checkoutPaths: [PROJECT_PATH, worktree] },
-    ])).toBe(PROJECT_KEY);
+    ])(row!)).toBe(PROJECT_KEY);
     // A checkout no project groups has no row to start in.
-    expect(startingThreadHomeDirectoryKey(row!, directories)).toBeUndefined();
+    expect(indexStartingThreadHomes(directories)(row!)).toBeUndefined();
   });
 
   it("renders a Windows start inside the project identified by its owner", () => {
@@ -709,4 +850,45 @@ describe("interleaveStartingSubthreads", () => {
   it("leaves a tray alone when the parent is elsewhere", () => {
     expect(place({ parentThreadKey: "codex:Q", sourceThreadKey: "codex:Q" })).toEqual(["A", "A1", "B"]);
   });
+
+  it("keeps nested starts inside a source subtree when several starts share its end", () => {
+    const result = interleaveStartingSubthreads({ trayKey: "codex:P", subtree,
+      depthOf: (key) => depths[key] ?? 1,
+      creations: [
+        creation({ selectionKey: "sibling", parentThreadKey: "codex:P", sourceThreadKey: "codex:A" }),
+        creation({ selectionKey: "nested", parentThreadKey: "codex:A", sourceThreadKey: "codex:A1" }),
+        creation({ selectionKey: "new sibling", parentThreadKey: "codex:P", sourceThreadKey: "codex:A" }),
+      ],
+    });
+    expect(result.map((entry) => entry.kind === "thread" ? entry.thread.id : entry.creation.selectionKey))
+      .toEqual(["A", "A1", "nested", "new sibling", "sibling", "B"]);
+  });
+
+  it("reads the original tray identities once for overlapping starts", () => {
+    let reads = 0;
+    const subtree = Array.from({ length: 32 }, (_, index) => ({
+      ...thread(`row-${index}`), get id() { reads++; return `row-${index}`; },
+    }));
+    const starts = Array.from({ length: 8 }, (_, index) => creation({ selectionKey: `${index}`,
+      parentThreadKey: "codex:P", sourceThreadKey: `codex:row-${subtree.length - 1}` }));
+    const result = interleaveStartingSubthreads({ trayKey: "codex:P", subtree, depthOf: () => 1, creations: starts });
+    expect(result.slice(subtree.length).map((entry) => entry.kind === "starting" ? entry.creation : undefined)).toEqual(starts.toReversed());
+    expect(reads).toBeLessThanOrEqual(subtree.length);
+  });
+});
+
+it("indexes directory names once as peer starts add placeholder projects", () => {
+  let labels = 0;
+  const directories: NavigationDirectorySummary[] = Array.from({ length: 32 }, (_, index) => ({
+    key: `directory:/host/project-${index}`, kind: "directory", path: `/host/project-${index}`,
+    threadKeys: [], needsAttentionCount: 0,
+    get label() { labels++; return `Project ${index}`; },
+  }));
+  const creations = Array.from({ length: 12 }, (_, index) => creation({ target: PEER_TARGET,
+    directoryKey: `directory:/peer/missing-${index}`, directoryLabel: `Missing ${index}`,
+    launchpad: { ...creation().launchpad, directoryPath: `/peer/missing-${index}` },
+  }));
+  const result = withStartingPlaceholderDirectories(directories, creations, undefined, (placeholder) => placeholder);
+  expect(result).toHaveLength(directories.length + creations.length);
+  expect(labels).toBeLessThanOrEqual(directories.length * 3);
 });

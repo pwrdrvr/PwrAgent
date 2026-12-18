@@ -65,7 +65,16 @@ updates:
       - dependency-name: "node-fetch"
         update-types:
           - "version-update:semver-major"
+      # mermaid 12 pulls in elkjs (EPL-2.0 OR GPL-3.0-or-later), a copyleft
+      # dependency that cannot be allowlisted. Hold mermaid on 11.x and block
+      # the major until a non-copyleft renderer path is chosen.
+      - dependency-name: "mermaid"
+        update-types:
+          - "version-update:semver-major"
     groups:
+      npm-tar-security:
+        applies-to: security-updates
+        patterns: ["tar"]
       agent-kit:
         patterns:
           - "@pwrdrvr/agent-*"
@@ -171,6 +180,4 @@ updates:
           - "version-update:semver-patch"
           - "version-update:semver-minor"
 
-# docs-site dependabot entries (bundler + docker for /docs-site)
-# moved to pwrdrvr/docs.pwragent.ai when the docs split out of this
-# repo on 2026-05-25. Add new entries to that repo's dependabot.yml.
+# pwrdrvr/pwragent.ai owns the operator docs and the site's Ruby and Docker dependencies.

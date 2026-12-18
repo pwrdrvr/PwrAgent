@@ -13,6 +13,7 @@ export type DirectoryEnrichmentReason =
   | "cache-hit"
   | "observation-unavailable"
   | "unversioned"
+  | "missing-worktree-admin"
   | "cold"
   | "relationship-changed"
   | "head-changed";

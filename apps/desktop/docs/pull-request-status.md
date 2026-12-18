@@ -3,6 +3,19 @@
 Moved from [apps/desktop/AGENTS.md](../AGENTS.md), which keeps a summary and
 says when to read this document. Relative links were updated for this location.
 
+## Shared request budget
+
+Each forge host starts with 120 requests and refills continuously at 40 per
+minute (one every 1.5 seconds). A five-PR investigation can use 25 requests
+before opening job logs. This leaves room for concurrent threads and polling.
+Local exhaustion is distinct from a provider cooldown.
+
+GitHub PR detail and CI JSON reads revalidate cached responses when GitHub
+supplies an ETag. Each revalidation reserves a token and counts as a provider
+request. A validated 304 returns the token to the bucket that paid for it.
+Failed authentication and cancelled dispatch checks also return the token.
+Dispatched failures still cost a token. Cache-only status reads skip admission.
+
 ## GitHub merge preflight budget
 
 When the operator runs a merge from a PR card or a to-do card, its stack checks
@@ -11,7 +24,10 @@ When the reserve is empty, the preflight can also spend from the shared PR
 request budget. The owner selects this route when it executes the operator's merge.
 Polling, automated merge offers and agent forge tools keep using the shared
 budget, including agent tool calls that require an approval. Both routes honor
-the forge client's provider cooldown and concurrency limit.
+the forge client's provider cooldown and concurrency limit. When all three
+slots are active, requests wait in arrival order. A queued request checks
+provider availability and cooldown again before spending a token. Each forge
+admission queue holds up to 32 waiting requests.
 
 ## Pull-Request Status Source of Truth
 
@@ -33,7 +49,8 @@ For open GitHub PRs, the registry keeps the last confirmed mergeability
 while the forge recalculates it for the same head and base refs and commits.
 Branch discovery and by-number polling use the same rule. When a poll
 confirms the same mergeability for a new base commit, the registry persists
-the new baseline without publishing a status event.
+the new baseline. A base-only update publishes a status event for an open
+GitHub stack member, whose stack projection uses the exact base commit.
 
 **Every path that serves PR chips to a client MUST canonicalize the
 overlay rows through the status registry.** The seam is the injected
@@ -64,7 +81,10 @@ Compact navigation rows carry a preview of up to 16 PRs and the full count
 when attachments exceed that preview. The preview retains the lead and the
 PRs whose readiness determines the two rollup indicators. The shared
 membership index carries stored attachments. A status observation can refresh a
-page without rebuilding that index. The owner validates automatic attachments
+page without rebuilding that index. Sidebar reads reuse checkout verification
+for the same attachment binding and apply current registry status. A status
+update or a new commit on the same PR branch keeps a verified attachment visible.
+The owner validates automatic attachments
 and applies canonical statuses before calculating the page's preview, attachment
 count, and wire bytes. Cursor backing keeps compact row references and observed
 previews. The owner reads full attachments only when the page demands them.
@@ -89,11 +109,26 @@ three per tick, and excludes focused threads. Selection and the owner’s
 seen timestamp can put a thread in that pool. A background inventory event
 does not count as access.
 
+Settled threads and their filed-away trays contribute no passive checkout
+validation, implicit poll targets, or automatic repair demand. Saved PR rows
+remain visible, with canonical status when the owner already has it. A PR
+attached only to filed-away threads no longer claims local status authority
+through those attachments. Active attachments can still own the same PR.
+Persisted watches supply their own by-number demand and can wake the thread.
+When a tray returns to active navigation, the owner reconciles its current
+attachments before restoring ordinary polling and repair eligibility.
+
 Watch creation and Auto-fix delivery check the attached PR against the current
 primary checkout. Auto-fix validates candidates in election order before a
 repair claim. Sandbox cleanup validates attachment membership before treating
 terminal PRs as completion evidence. Forge project rules resolve the checkout
 on demand. Stored polling identity supplies status ownership and poll targets.
+
+New assigned workers start with Auto-fix off, even when the desktop default
+is on. An isolated worker or a singleton can discover a PR from its checkout
+without becoming a repair candidate. Reusing a singleton preserves its own
+Auto-fix setting. Check that setting separately on existing workers because
+disabling Auto-fix on the caller only removes the caller from the election.
 
 The sidebar's PR disclosure and row menu request the owner's complete list through the paged
 selected-detail collection, with one restart on an expired cursor. The owner
@@ -144,10 +179,13 @@ gap it alone can see**:
 - `broadcastAgentEvent` drops a remote-stamped `pullRequest/status/updated`
   before it reaches any non-federation window when
   `registry.isPullRequestLocallyMonitored(prKey)` — the PR is attached to
-  a local thread's primary workspace, so our own poller owns it. The
-  resolver is injected from `DesktopAppServerService` and uses the same
-  test as `collectPrPollTargets`. Terminal PRs still count as ours: they
-  leave the poll rotation, but our last observation of them is final.
+  a local thread's primary workspace or covered by an eligible secondary
+  merge-build wait. The resolver in `DesktopAppServerService` shares the
+  poller's eligibility checks. Primary attachments retain authority after
+  the PR becomes terminal. An explicitly attached secondary github.com PR
+  retains authority through merge and build checks while its explicit
+  `merge_build` wait remains active and polling is enabled. This grants
+  no primary auto-dispatch eligibility.
 - Federation windows always receive the event. The peer is their only
   source of truth, and their renderer-side target filter decides whether
   it belongs to the instance they front.
@@ -169,8 +207,8 @@ Two deliberate cases where we defer to the peer rather than claim
 ownership, both because claiming it would assert a freshness we do not
 have:
 
-- **Non-primary attachments.** The test is the PR matching a local
-  thread's *primary* repository, matching `collectPrPollTargets`. Fork
+- **Non-primary attachments without an eligible merge-build wait.**
+  Primary ownership follows the thread's *primary* repository. Fork
   contributions match their separate `sourceRepository`; an explicitly attached
   contribution also matches its destination repository. Use the shared
   `pullRequestMatchesRepositoryKey` predicate. Keep `explicitlyAttached` on the
@@ -217,6 +255,31 @@ have:
   watch. The thread that confirmed the merge gets first choice. Locked
   threads are ineligible, including when the lock lands during registration.
 
+### Issue and stack chips, and numbers that are not PRs
+
+GitHub numbers issues, PRs and stacks from one sequence per repository. A
+transcript link to a github.com issue (`/issues/N`) or stack (`/stack/N`), or
+to a gitlab.com issue (`/-/issues/N`, `/-/work_items/N`), renders as a chip
+built from the PR chip's face and card (`ForgeReferenceChip`). The owner
+serves its state through `TranscriptForgeReferences`, using the same window
+interest model and exact-origin allowlist as transcript PRs. It reads each
+number once, through the forge client's admission and the shared PR budget.
+Visible answers refresh in batches (`REFRESH_BATCH_WINDOW_MS`), and nothing
+is persisted.
+
+- One `issueOrPullRequest` query per GitHub repository resolves a batch of
+  numbers. NOT_FOUND under a repository that resolved means a stack or
+  nothing, and only then does the owner read `GET /repos/…/stacks/N`. A stack
+  read also feeds the status poll's stack cache.
+- `ForgeNumberKinds` records what each number is. Issues, PRs and stacks are
+  final. `not_pull_request` (NOT_FOUND from a PR poll) and `missing` expire
+  after 30 minutes, because an unallocated number answers the same way. Agents
+  link the next PR before they open it.
+- A transcript `/pull/N` link whose number is not a PR leaves the PR poll and
+  logs no provider outage. Its windows receive `notPullRequests`, and the chip
+  resolves as a forge reference. If the number later turns out to be a PR, the
+  link returns to polling.
+
 ### Hands-off pull requests
 
 A project's Forge Automation can list hands-off rules: a destination
@@ -236,6 +299,23 @@ repository rule needs no labels. GitLab reads merge request labels under the
 same rule: the REST detail carries them, and the GraphQL poll adds
 `labels(first: 20)` only for those projects, on pages of four merge requests
 so the label connection stays inside GitLab's default complexity budget.
+
+The PR card's Changes section (lines added and removed, files, commits)
+comes from GitHub's PR fields and from GitLab's `diffStatsSummary` and
+`commitCount`. GitLab's REST detail has no line counts, so a merge request
+observed through REST (a lone watched MR, an attach, a manual refresh, or a
+poll node GraphQL cannot vouch for) reads them with one small GraphQL query,
+after its status reads so it never spends their budget. The fetcher keeps
+the result per merge request head, so a head costs one stats read however
+often it is polled, and alternating poll and REST observations never drop
+the section. The counts are all or nothing: GitLab answers null while it
+prepares a new head's diff, and the card then shows the head's earlier
+answer or no section. A diff still being prepared, as it is just after a
+push, is asked again after a minute; a refused read waits ten minutes; a
+read that is out of budget is asked again on the next observation. A host
+whose schema refuses the fields is marked as having no usable GraphQL, as
+the poll does. The property test is
+`apps/desktop/src/main/__tests__/gitlab-diff-stats.property.test.ts`.
 
 The sidebar's PR card lists a PR's labels when they were read, marking the
 one a rule matched, and its Auto-fix row links to the project's Forge
@@ -278,12 +358,29 @@ closed. Inconclusive status also waits for evidence. A merged layer stops
 blocking once its operation finishes. Its immediate child becomes eligible
 for sync. A PR closed without a merge requires an explicit stack change.
 
+For a stack known only to GitHub, the reader can verify the PR's reported
+base against the matching local head. An upper layer missing the confirmed
+tip of its parent needs a restack. Mismatched parent evidence and ancestry
+obscured by shallow history keep stacked-layer repairs on hold. After a
+retarget, the reported base must match the observed trunk tip and be an
+ancestor of the PR head. The reader checks local objects without triggering
+a fetch. This proof supplies no local replay boundary for the stack publisher.
+
 PR Auto-fix, review Auto-fix, watches, Continue After CI, and forge offers use
 the same gate as the stack projection. The lowest unsettled layer supplies the
-reason. A stale layer waits for its own new published head before dispatchers
-use its CI. Held snapshots spend no repair attempts. Inferred GitHub chains can
-hold automation, and adopting the chain gives the operation engine a catalog
-and an exact replay boundary.
+reason. A scheduled CI repair marks its own PR, even when several layers
+share a thread. The owner and navigation resolve that repair's PR key the
+same way, including after a repository rename. A review fix checks the gate
+for the PRs it covers, including attachments that appear on its captured
+branch and workspace while the review runs. The fix counts as a repair in
+progress as soon as the queue admits its turn. This lets a review of
+multiple layers wait for lower layers without becoming its own prerequisite.
+Each review admission check shares one owner inventory and projects each
+checkout scope once. The final admission guard reads fresh evidence. A stale
+layer waits for its own new published head before dispatchers use its CI.
+Held snapshots spend no repair attempts.
+Inferred GitHub chains can hold automation, and adopting the chain gives the
+operation engine a catalog and an exact replay boundary.
 CI watches and Continue After retain evidence-dependent wakes until immediate
 admission is possible. A saved merge-queue removal is reconsidered on a fresh
 poll once its stack settles.
@@ -294,10 +391,20 @@ therefore needs at most *n*−1 upper replays and pushes after a bottom fix that
 settles without further repair. The stack publisher uses the normal Git
 agent-tool policy under **Stack publishing**, which defaults to Ask and
 supports repository and agent rules. Project Forge Automation can pause the
-background publisher. Approval is bound to the current PR head. Unchanged
-transport or local-operation failures can retry on a later observation after
-a short cooldown. A local sync forecast reads the remote trunk tip and
+background publisher. Approval is bound to the current PR head. Once the
+approval card is delivered, a timeout or publish failure suppresses repeat
+requests until the evidence changes, such as the local branch tip. An explicit
+decline applies to that PR head. Failures before approval delivery can retry
+after a short cooldown. A local sync forecast reads the remote trunk tip and
 requires that commit to be available locally. The publisher fetches it.
+
+For GitLab, publishing an existing MR above an explicit parent verifies the
+two source branches are in the same project and the upper thread owns its
+worktree. The local catalog and replay receipt are written before the forge
+mutation. If retargeting succeeds and the leased push fails, a retry can reuse
+the journalled pre-replay tip. GitLab publication reads the MR back to verify
+the pushed head and target. This path uses the existing stack-notice watermark
+and preserves the stack's lead assignment.
 
 Sync proves trunk contains the parent's merge commit and excludes the parent's
 branch commits from the replay. If the child was already replayed on an earlier

@@ -2,13 +2,21 @@ import { createHash } from "node:crypto";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
+  extractPendingRequestApprovalWarnings,
+  readPendingRequestSubAgent,
+  SANDBOX_BYPASS_APPROVAL_WARNING,
+  splitPendingRequestWarnings,
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
-import { mcpElicitationPurpose } from "@pwragent/shared/mcp-elicitation-purpose";
+import {
+  mcpElicitationPurpose,
+  normalizeMcpElicitationMode,
+} from "@pwragent/shared/mcp-elicitation-purpose";
 import {
   type AppServerMcpElicitationRequestNotification,
   type AppServerPendingRequestNotification,
+  type AppServerThreadGuardianReviewDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   MessagingApprovalDecision,
@@ -29,10 +37,33 @@ export function buildApprovalIntent(params: {
   id: string;
   request: AppServerPendingRequestNotification;
 }): MessagingApprovalIntent {
-  const prompt =
-    stringField(params.request.params.prompt)
-    ?? stringField(params.request.params.message)
+  const rawPrompt = stringField(params.request.params.prompt);
+  const rawReason = stringField(params.request.params.reason);
+  const rawJustification =
+    stringField(params.request.params.justification)
+    ?? stringField(params.request.params.decisionReason)
+    ?? stringField(params.request.params.decision_reason);
+  const rawMessage = stringField(params.request.params.message);
+  const primaryPrompt =
+    rawPrompt
+    ?? rawReason
+    ?? rawJustification
+    ?? rawMessage
     ?? "Approve this action?";
+  const primaryBody = splitPendingRequestWarnings(primaryPrompt).body;
+  const secondaryReason = [rawReason, rawJustification]
+    .map((value) => splitPendingRequestWarnings(value).body)
+    .filter((value): value is string => Boolean(value))
+    .find((value) => !textContainsNormalized(primaryBody || primaryPrompt, value));
+  const prompt = secondaryReason ? `${primaryPrompt}\n\n${secondaryReason}` : primaryPrompt;
+  const extraWarnings = extractPendingRequestApprovalWarnings(params.request.params)
+    .filter((warning) => !textContainsNormalized(prompt, warning))
+    .map((warning) =>
+      warning === SANDBOX_BYPASS_APPROVAL_WARNING
+        ? warning
+        : `Security warning: ${warning}`,
+    );
+  const warningsBlock = extraWarnings.length > 0 ? extraWarnings.join("\n") : undefined;
   const mcpToolName = params.request.params.acpMcpToolName;
   const mcpToolDetail = mcpToolName
     ? formatMessagingMcpDetail(stringField(params.request.params.acpMcpToolDetail))
@@ -54,6 +85,7 @@ export function buildApprovalIntent(params: {
   );
   const persistentPrefixContext = persistentPrefixMarkdown(decisions);
   const replyInstruction = approvalReplyInstruction(decisions, textResponseKey);
+  const subAgentLine = subAgentAttribution(params.request);
 
   const intent: MessagingApprovalIntent = {
     id: params.id,
@@ -63,10 +95,12 @@ export function buildApprovalIntent(params: {
     title: mcpToolName ? "MCP Tool Approval" : titleForRequest(params.request),
     ...(context ? { context } : {}),
     body: [
+      subAgentLine,
       mcpToolName
         ? markdownCodeBlock(mcpToolDetail ? `${mcpToolName}\n${mcpToolDetail}` : mcpToolName)
         : undefined,
       prompt,
+      warningsBlock,
       command
         ? ["Command:", "```shell", stripDisplayShellWrapper(command), "```"].join("\n")
         : undefined,
@@ -91,12 +125,123 @@ export function buildApprovalIntent(params: {
     const refusal = approvalReplyInstruction(intent.decisions, textResponseKey);
     intent.body = [
       "The complete proposal exceeds this messaging surface's limit. Review and approve it in PwrAgent desktop. You can decline or cancel here.",
-      prompt, mcpContext, refusal.body,
+      subAgentLine, prompt, mcpContext, refusal.body,
     ].filter(Boolean).join("\n\n");
     intent.fallbackText = refusal.fallbackText;
   }
   return intent;
 
+}
+
+export function buildGuardianOverrideApprovalIntent(params: {
+  capabilityProfile?: MessagingCapabilityProfile;
+  createdAt: number;
+  id: string;
+  review: AppServerThreadGuardianReviewDetail & {
+    approvalEvent: Record<string, unknown>;
+  };
+}): MessagingApprovalIntent {
+  // Require a per-card response key for text replies so casual chat messages
+  // cannot accidentally override a Guardian denial.
+  const textResponseKey = createHash("sha256")
+    .update(params.id)
+    .digest("hex")
+    .slice(0, 12);
+  const rawDecisions: MessagingApprovalIntent["decisions"] = [
+    {
+      id: "approval:guardian-approve",
+      label: "Approve & retry",
+      decision: "accept",
+      style: "primary",
+      fallbackText: `approve ${textResponseKey}`,
+    },
+    {
+      id: "approval:guardian-dismiss",
+      label: "Dismiss",
+      decision: "decline",
+      style: "secondary",
+      fallbackText: `dismiss ${textResponseKey}`,
+    },
+  ];
+  const decisions = applyActionCapabilityLimits(rawDecisions, params.capabilityProfile);
+  const replyInstruction = approvalReplyInstruction(decisions, textResponseKey);
+  const riskMeta = [
+    params.review.riskLevel ? `Risk: ${params.review.riskLevel}` : undefined,
+    params.review.userAuthorization
+      ? `Authorization: ${params.review.userAuthorization}`
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const actionBlock = markdownCodeBlock(redactCommandText(params.review.actionSummary));
+
+  const intent: MessagingApprovalIntent = {
+    id: params.id,
+    kind: "approval",
+    textResponseKey,
+    guardianOverride: {
+      reviewId: params.review.reviewId,
+      event: params.review.approvalEvent,
+    },
+    createdAt: params.createdAt,
+    title: "Auto review: Denied",
+    body: [
+      actionBlock,
+      riskMeta || undefined,
+      params.review.rationale ? redactSecretStringValue(params.review.rationale) : undefined,
+      replyInstruction.body,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join("\n\n"),
+    fallbackText: replyInstruction.fallbackText,
+    decisions,
+  };
+  const text = params.capabilityProfile?.text;
+  const proposalLength = measureMessageText(
+    `${intent.title}\n\n${intent.body}`,
+    text?.encoding === "utf8-bytes" ? "bytes" : "chars",
+  );
+  if (
+    text
+    && !text.supportsApprovalContinuation
+    && proposalLength > (text.maxApprovalLength ?? text.maxLength)
+  ) {
+    intent.decisions = intent.decisions.filter((decision) => decision.decision !== "accept");
+    const refusal = approvalReplyInstruction(intent.decisions, textResponseKey);
+    intent.body = [
+      "The complete Guardian denial exceeds this messaging surface's limit. Review and approve it in PwrAgent desktop, or dismiss it here.",
+      riskMeta || undefined,
+      refusal.body,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    intent.fallbackText = refusal.fallbackText;
+  }
+  return intent;
+}
+
+/** Longest sub-agent name a prompt repeats; a Claude task can be a paragraph. */
+const SUB_AGENT_NAME_MAX_LENGTH = 80;
+
+/**
+ * Says which sub-agent asked, when the request waits on the thread that owns
+ * it. The name comes from the agent, so it is one plain, bounded line.
+ */
+function subAgentAttribution(request: AppServerPendingRequestNotification): string | undefined {
+  const origin = readPendingRequestSubAgent(request.params.subAgent);
+  if (!origin) return undefined;
+  const plain = (value: string | undefined) => {
+    const line = value?.replace(/\s+/gu, " ").replace(/[`*_[\]<>]/gu, "").trim();
+    if (!line) return undefined;
+    const points = Array.from(line);
+    return points.length > SUB_AGENT_NAME_MAX_LENGTH
+      ? `${points.slice(0, SUB_AGENT_NAME_MAX_LENGTH - 1).join("")}…`
+      : line;
+  };
+  const name = plain(origin.label);
+  const role = plain(origin.role);
+  if (!name) return role ? `Asked by a sub-agent (${role}).` : "Asked by a sub-agent.";
+  return role ? `Asked by sub-agent ${name} (${role}).` : `Asked by sub-agent ${name}.`;
 }
 
 function titleForRequest(request: AppServerPendingRequestNotification): string {
@@ -200,7 +345,8 @@ function buildDecisions(
 }
 
 function execpolicyPrefix(action: PendingRequestAction): string | undefined {
-  const responseDecision = objectField(action.response.decision);
+  const responseDecision =
+    "decision" in action.response ? objectField(action.response.decision) : undefined;
   const amendment = objectField(
     responseDecision?.acceptWithExecpolicyAmendment
     ?? responseDecision?.accept_with_execpolicy_amendment,
@@ -266,7 +412,7 @@ function mcpElicitationContext(
   if (!isMcpElicitationRequest(request)) {
     return undefined;
   }
-  if (request.params.mode === "url") {
+  if (normalizeMcpElicitationMode(request.params.mode) === "url") {
     // Never the address itself: chat history keeps its one-time query
     // state, and link previews fetch the page before anyone consents.
     const host = urlHost(request.params.url);
@@ -325,11 +471,17 @@ const MCP_PARAM_VALUE_LIMIT = 300;
 function mcpElicitationCanAcceptWithoutFormInput(
   request: AppServerMcpElicitationRequestNotification,
 ): boolean {
-  if (request.params.mode === "url") {
+  if (normalizeMcpElicitationMode(request.params.mode) === "url") {
     // Consent belongs where the full address is visible; see above.
     return false;
   }
   const schema = request.params.requestedSchema;
+  const isComputerUsePrompt =
+    request.params.serverName === "cua_repl"
+    && objectField(request.params._meta)?.connector_id === "computer-use";
+  if (schema === undefined && isComputerUsePrompt) {
+    return true;
+  }
   if (
     !schema
     || typeof schema !== "object"
@@ -495,8 +647,27 @@ function approvalContextMarkdown(
   } else if (context.displayPath) {
     lines.push(`File: ${context.displayPath}`);
   }
+  if (context.displayBlockedPath && !fileContexts.some((file) => file.path === context.blockedPath)) {
+    lines.push(`Path: ${context.displayBlockedPath}`);
+  }
   if (context.displayGrantRoot) {
     lines.push(`Write root: ${context.displayGrantRoot}`);
+  }
+  if (context.additionalFileSystem?.read?.length) {
+    lines.push(`Read access: ${context.additionalFileSystem.read.map((entry) => entry.displayPath).join(", ")}`);
+  }
+  if (context.additionalFileSystem?.write?.length) {
+    lines.push(`Write access: ${context.additionalFileSystem.write.map((entry) => entry.displayPath).join(", ")}`);
+  }
+  if (context.networkTarget) {
+    lines.push(`Network: ${context.networkTarget}`);
+  } else if (context.additionalNetwork) {
+    lines.push("Network: allowed");
+  }
+  if (context.macosPermissions?.length) {
+    lines.push(
+      `macOS: ${context.macosPermissions.map((permission) => `${permission.label}: ${permission.access}`).join(", ")}`,
+    );
   }
   const diffSummary = summarizeApprovalDiffs(fileContexts, context.diff);
   if (diffSummary) {
@@ -504,6 +675,14 @@ function approvalContextMarkdown(
   }
 
   return lines.join("\n") || undefined;
+}
+
+function textContainsNormalized(haystack: string, needle: string): boolean {
+  const normalizedNeedle = needle.trim().replace(/\s+/g, " ");
+  if (!normalizedNeedle) {
+    return true;
+  }
+  return haystack.trim().replace(/\s+/g, " ").includes(normalizedNeedle);
 }
 
 function summarizeApprovalDiffs(

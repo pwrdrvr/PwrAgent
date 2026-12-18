@@ -4,13 +4,14 @@ import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/
 import { type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { CelestialIcon } from "../../icons";
 import { stackHoldForPr } from "../stacks/stack-presentation";
-import { PrChip } from "../pr-status/PrChip";
+import { ThreadRowPrChip } from "../navigation/ThreadRowPrChips";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import {
   StarMapCardMenu,
   type StarMapCardMenuAction,
 } from "./StarMapCardMenu";
 import { ThreadMetaChips } from "../navigation/ThreadMetaChips";
+import { needsRepoPrefix } from "../navigation/ThreadRow";
 import {
   getThreadRowStatus,
   isThreadRemoteWorkHere,
@@ -204,6 +205,12 @@ function sameCardProps(
     && keys.every((key) => previousRest[key] === nextRest[key]);
 }
 
+function openPullRequestInBrowser(url: string): void {
+  if (typeof window !== "undefined") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
 const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
   props: StarMapThreadCardProps,
 ) {
@@ -346,15 +353,17 @@ const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
             }}
           />
           {visiblePullRequests(thread.prs, props.cardFields).filter((pr) => !stackHoldForPr(thread, pr)).map((pr) => (
-            <PrChip
+            // The sidebar row's chip: its watch, stack tag, and enterable
+            // card with Copy URL and merge. The card opens beside the chip,
+            // not beside a sidebar, and portals out of the map's DOM; it
+            // stops its own presses, and the map leaves its Escape alone.
+            <ThreadRowPrChip
               key={`${pr.org}/${pr.repo}#${pr.number}`}
+              thread={thread}
               pr={pr}
-              showRepoPrefix={false}
-              onOpen={(url) => {
-                if (typeof window !== "undefined") {
-                  window.open(url, "_blank", "noopener,noreferrer");
-                }
-              }}
+              showRepoPrefix={needsRepoPrefix(thread, pr, thread.prs ?? [])}
+              cardPlacement="inline"
+              onOpen={openPullRequestInBrowser}
             />
           ))}
         </span>

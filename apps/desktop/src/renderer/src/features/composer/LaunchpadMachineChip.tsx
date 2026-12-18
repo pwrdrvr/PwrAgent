@@ -107,6 +107,7 @@ export function FixedMachineChip(props: { machine: MachineChipValue; verb?: stri
   return (
     <span
       className="composer__fixed-value composer__fixed-value--machine"
+      role="group"
       aria-label={`${props.verb ?? "Runs on"} ${label}${machine.offline ? ", offline" : ""}`}
       title={machine.label}
       data-remote={machine.remote ? "true" : undefined}

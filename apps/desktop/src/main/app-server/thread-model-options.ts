@@ -1,3 +1,4 @@
+import { isRetiredDaybreakAlias, modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
 import { acpRuntimeModeIsFullAccess, findAcpMirroredModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import { CODEX_GOAL_METHODS } from "@pwragent/shared/contracts/thread-goal";
 import {
@@ -21,7 +22,7 @@ import {
   isAcpBackendId,
   navigationLaunchpadProviderKey,
 } from "@pwragent/shared/contracts/navigation";
-import { modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
+import { findOfferedModelOption, modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
 import {
   DEFAULT_REASONING_EFFORT,
   defaultModelOption,
@@ -85,8 +86,26 @@ export const OPENAI_GPT56_ULTRA_REASONING_EFFORTS = [
 
 export const OPENAI_FALLBACK_MODELS: BackendModelOption[] = [
   {
+    id: "gpt-6.2-astra",
+    label: "GPT-6.2-Astra",
+    defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+    reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
+    supportsReasoning: true,
+    supportsFast: true,
+    supportsSteering: true,
+  },
+  {
     id: "gpt-6-astra",
     label: "GPT-6-Astra",
+    defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+    reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
+    supportsReasoning: true,
+    supportsFast: true,
+    supportsSteering: true,
+  },
+  {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2-Sol",
     defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
     reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
     supportsReasoning: true,
@@ -390,6 +409,17 @@ export function buildCapabilities(
       && resolveCodexProtocolCompatibility(serverVersion).supportsThreadRevert
       ? { threadRewind: { files: false, undo: false } }
       : {}),
+    // `thread/fork` ends a fork at a turn once it takes `lastTurnId`; before
+    // that, Codex forks only at the tip.
+    ...(backend === "codex" && (supported.has("thread/fork") || assumeCodexAppServerSurface)
+      ? {
+          threadForkFromTurn: {
+            scope: resolveCodexProtocolCompatibility(serverVersion).supportsThreadForkLastTurn
+              ? "any-turn" as const
+              : "latest-turn" as const,
+          },
+        }
+      : {}),
   };
 }
 
@@ -544,7 +574,7 @@ export function dedupeModelOptions(
 ): BackendModelOption[] {
   const byId = new Map<string, BackendModelOption>();
   for (const model of models) {
-    if (!model.id.trim()) {
+    if (!model.id.trim() || (backend === "codex" && isRetiredDaybreakAlias(model.id))) {
       continue;
     }
 
@@ -619,7 +649,10 @@ export function buildLaunchpadOptions(
     backend === "codex" && normalizedModels.some((model) => model.supportsFast);
   const modelReasoningEfforts = mergeStringOptions(
     ownModels.flatMap((model) =>
-      model.supportsReasoning ? model.reasoningEfforts ?? [] : [],
+      // Persistent is model-specific, never a backend-wide fallback.
+      model.supportsReasoning
+        ? (model.reasoningEfforts ?? []).filter((effort) => backend !== "codex" || effort !== "persistent")
+        : [],
     ),
   );
 
@@ -687,7 +720,8 @@ export function hasExplicitModelSettings(settings: ModelSettings): boolean {
     settings.model !== undefined ||
     settings.reasoningEffort !== undefined ||
     settings.serviceTier !== undefined ||
-    settings.fastMode !== undefined
+    settings.fastMode !== undefined ||
+    settings.cyberAccessProgram !== undefined
   );
 }
 
@@ -736,7 +770,7 @@ export function selectLowestMonitorReasoningEffort(
       return match;
     }
   }
-  return reasoningEfforts[0];
+  return reasoningEfforts.find((effort) => effort !== "persistent");
 }
 
 /**
@@ -777,17 +811,29 @@ export function resolveModelSettingsFromOptions(
 ): ModelSettings {
   const providerKey = navigationLaunchpadProviderKey({ backend, ...settings });
   const providerId = parseProviderPickerValue(providerKey).codexModelProviderId;
+  const program = settings.cyberAccessProgram;
+  if (program !== undefined && (backend !== "codex" || providerId)) {
+    throw new Error("Daybreak requires an OpenAI model.");
+  }
   const models = (options?.models ?? []).filter((model) =>
     backend !== "codex" || modelMenuEntryProviderId(model) === providerId,
   );
   if (backend === "codex" && providerId && models.length === 0) {
     return { model: settings.model, reasoningEffort: settings.reasoningEffort };
   }
-  if (backend === "claude" && settings.model && !models.some((model) => model.id === settings.model)) {
+  if (
+    (backend === "claude" || isAcpBackendId(backend))
+    && settings.model
+    && !findOfferedModelOption(models, settings.model)
+  ) {
     // A saved explicit model can outlive this process's catalog or belong to
-    // the user's CLI configuration. Let the CLI validate it, never silently
-    // replace a resumed thread's model with a fallback alias.
-    return { model: settings.model, reasoningEffort: settings.reasoningEffort };
+    // the user's CLI configuration. Never silently replace an existing
+    // thread's explicit model with a fallback default.
+    return {
+      model: settings.model,
+      reasoningEffort: settings.reasoningEffort,
+      ...(isAcpBackendId(backend) ? { serviceTier: settings.serviceTier, fastMode: undefined } : {}),
+    };
   }
   if (models.length === 0 && isAcpBackendId(backend)) {
     return {
@@ -797,9 +843,12 @@ export function resolveModelSettingsFromOptions(
       fastMode: undefined,
     };
   }
-  const selectedModel =
-    models.find((model) => model.id === settings.model) ??
-    defaultModelOption(backend, { ...options, models });
+  const namedModel = findOfferedModelOption(models, settings.model);
+  const selectedModel = namedModel ?? defaultModelOption(backend, { ...options, models });
+  const programs = modelCyberPrograms(selectedModel);
+  if (program !== undefined && ((settings.model && !namedModel) || !programs.includes(program))) {
+    throw new Error("The selected Cyber access option is unavailable for this account and model. Choose a supported model or change Cyber access.");
+  }
   const supportsReasoning = Boolean(selectedModel?.supportsReasoning);
   const rememberedReasoningEffort = selectedModel
     ? settings.reasoningEffortsByModel?.[selectedModel.id] ??
@@ -823,7 +872,9 @@ export function resolveModelSettingsFromOptions(
       settings.fastMode === false);
 
   return {
-    model: selectedModel?.id,
+    // A bare Claude id keeps running the Default context window.
+    model: namedModel ? settings.model : selectedModel?.id,
+    ...(program !== undefined ? { cyberAccessProgram: program } : {}),
     reasoningEffort,
     serviceTier: resolveCodexFastModeServiceTier({
       backend,

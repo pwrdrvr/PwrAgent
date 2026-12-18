@@ -283,6 +283,19 @@ describe("KeyboardSettings", () => {
     expect(screen.getByRole("button", { name: "Reset All" })).toBeDisabled();
   });
 
+  it("sizes its toolbar actions like Archived Threads' toolbar", async () => {
+    installKeybindingsApi();
+    await renderPage();
+
+    // The toolbar borrows Archived Threads' row, whose actions are all 26px
+    // beside a 28px filter; a bare `.button` would stand 34px tall there.
+    const actions = document.querySelectorAll(".settings-keyboard__toolbar > .button");
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) {
+      expect(action).toHaveClass("settings-section-controls__button");
+    }
+  });
+
   it("confirms Reset All, listing what each shortcut goes back to", async () => {
     const { writes } = installKeybindingsApi({
       "threads.copy_link": ["CmdOrCtrl+Alt+C"],

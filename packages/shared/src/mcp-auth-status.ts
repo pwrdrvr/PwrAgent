@@ -1,13 +1,15 @@
 import type { CodexMcpAuthStatus } from "./contracts/agent";
+import type { McpConnectionStatus } from "./contracts/mcp-connections";
+import { isMcpIpcUrl } from "./mcp-ipc-url";
 import {
-  isSandboxerAccountLimited,
-  type McpConnectionStatus,
-} from "./contracts/mcp-connections";
-import { describeGithubMcpAccount, githubMcpAccountHeadline } from "./github-mcp";
+  describeGithubMcpAccount,
+  githubMcpAccountHeadline,
+  githubMcpHost,
+} from "./github-mcp";
 
 /**
  * One wording for the Codex MCP sign-in enum, shared by every surface that
- * renders it: the Settings → Plugins → MCPs pane and the thread rail's MCP
+ * renders it: the Settings → Plugins & MCPs pane and the thread rail's MCP
  * inventory panel.
  *
  * Two rules the previous per-surface copies broke:
@@ -84,7 +86,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
 /**
  * The same chip for a PwrAgent-managed connection.
  *
- * Settings → Plugins lists both kinds of server one above the other, and they
+ * Settings → Plugins & MCPs lists both kinds of server one above the other, and they
  * used to describe one state in two dialects: a Codex server with no
  * credentials read `Sign-in required` while a managed one in the same position
  * read `Not set up`, and a working one read `Signed in` in one list and
@@ -95,7 +97,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
  * PwrAgent here, Codex there.
  */
 export function describeMcpConnectionAuth(
-  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "sandboxerCliState" | "detail" | "github" | "githubAccount">>,
+  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "detail" | "github" | "githubAccount" | "githubSetupProblem">>,
 ): McpAuthStatusPresentation {
   if (connection.kind === "pwrsnap" || connection.kind === "pwrgit") {
     // PwrAgent starts the app's bundled relay, and the app asks the operator
@@ -120,6 +122,23 @@ export function describeMcpConnectionAuth(
     // PwrAgent signs in to nothing itself: the GitHub CLI holds the login,
     // or the operator pasted a token.
     const cli = connection.github?.account !== "token";
+    const host = githubMcpHost(connection.github);
+    if (connection.githubSetupProblem === "needs_local_server") {
+      return {
+        label: "Needs a local server",
+        description: connection.detail ?? `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        tone: "warn",
+        canSignIn: false,
+      };
+    }
+    if (connection.githubSetupProblem === "server_missing") {
+      return {
+        label: "Server missing",
+        description: connection.detail ?? "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy.",
+        tone: "warn",
+        canSignIn: false,
+      };
+    }
     return connection.configured
       ? {
           label: cli ? "GitHub CLI sign-in" : "Personal access token",
@@ -132,7 +151,7 @@ export function describeMcpConnectionAuth(
       : {
           label: connection.githubAccount ? githubMcpAccountHeadline(connection.githubAccount) : "Not signed in",
           description: connection.detail
-            ?? (connection.githubAccount ? describeGithubMcpAccount(connection.githubAccount) : "Check this connection's GitHub account."),
+            ?? (connection.githubAccount ? describeGithubMcpAccount(connection.githubAccount, host) : "Check this connection's GitHub account."),
           tone: "warn",
           canSignIn: false,
         };
@@ -154,6 +173,38 @@ export function describeMcpConnectionAuth(
         };
   }
   if (connection.authMode === "none") {
+    if (connection.kind === "remote") {
+      if (connection.serverUrl && isMcpIpcUrl(connection.serverUrl)) {
+        return {
+          label: "Local IPC",
+          description: "Connects over a local socket or named pipe on this computer. Access is approved in the server app.",
+          tone: "ok",
+          canSignIn: false,
+        };
+      }
+      const hasHeaders = Boolean(connection.headers?.length);
+      if (hasHeaders) {
+        return connection.configured
+          ? {
+              label: "HTTP headers",
+              description: "PwrAgent sends this server's configured HTTP headers on each request. Secret headers are stored encrypted and never exposed to agents.",
+              tone: "ok",
+              canSignIn: false,
+            }
+          : {
+              label: "Secret missing",
+              description: connection.detail ?? "A stored secret header for this server could not be read. Edit it and enter the header value again.",
+              tone: "warn",
+              canSignIn: false,
+            };
+      }
+      return {
+        label: "No sign-in",
+        description: "This remote MCP server connects over HTTP without authentication.",
+        tone: "ok",
+        canSignIn: false,
+      };
+    }
     // A local command signs in to nothing. What it can be missing is a
     // stored secret that encrypted storage no longer gives back.
     return connection.configured
@@ -170,20 +221,6 @@ export function describeMcpConnectionAuth(
           canSignIn: false,
         };
   }
-  if (connection.authMode === "local_cli") {
-    // An account that can't start a machine is still signed in. Its own
-    // chip names what the account lacks; this one says the login is fine.
-    const cliState = connection.sandboxerCliState;
-    const signedIn = connection.configured || isSandboxerAccountLimited(cliState);
-    return {
-      label: cliState === "cli_missing" ? "CLI missing"
-        : cliState === "unavailable" ? "Status unavailable"
-        : signedIn ? "Signed in" : "Not signed in",
-      description: connection.detail ?? "Uses the Sandboxer CLI login on this machine.",
-      tone: signedIn ? "ok" : "warn",
-      canSignIn: false,
-    };
-  }
   const signedIn =
     connection.configured
     && connection.state !== "disconnected"
@@ -191,8 +228,9 @@ export function describeMcpConnectionAuth(
   if (signedIn) {
     return {
       ...PRESENTATIONS.oAuth,
-      description:
-        "PwrAgent holds OAuth credentials for this server, encrypted in this profile, and refreshes them itself.",
+      description: connection.oauthClient?.clientId
+        ? "PwrAgent holds OAuth credentials for this server using your configured OAuth client, encrypted in this profile, and refreshes them itself."
+        : "PwrAgent holds OAuth credentials for this server, encrypted in this profile, and refreshes them itself.",
     };
   }
   return {

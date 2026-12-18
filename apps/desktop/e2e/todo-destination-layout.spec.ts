@@ -115,9 +115,9 @@ test("a to-do destination and its picker rows stay inside the card for any label
     const stack = app.window.getByRole("region", { name: "To-dos for this thread" });
     await expect(stack.getByRole("button", { name: "Open thread Per-route rate limits", exact: true })).toBeVisible();
     await stack.getByRole("button", { name: "Change", exact: true }).click();
-    const options = stack.getByRole("option");
+    const rows = stack.getByRole("row");
     // The card's own thread is never offered; the other three are.
-    await expect(options).toHaveCount(3);
+    await expect(rows).toHaveCount(3);
     await expect(stack.locator(".jump-palette__row-branch").first()).toBeVisible();
     await expect(stack.locator(".jump-palette__row-repo").first()).toBeVisible();
 

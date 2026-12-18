@@ -15,6 +15,7 @@ function fixture() {
   const store = new DesktopConfigStore({ configPath });
   const runtime = {
     restart: vi.fn(async () => {}),
+    pendingRestart: vi.fn((): Promise<void> | undefined => undefined),
     applyCloudflareGatewaySetting: vi.fn(async () => {}),
   };
   const onError = vi.fn();
@@ -28,6 +29,28 @@ function fixture() {
 }
 
 describe("federation config subscription", () => {
+  it("restarts once per protocol change from a patch or external edit", async () => {
+    const { configPath, store, runtime, onError } = fixture();
+    await store.write({ federation: { protocolMode: "experimental_v3" } }, ["federation"]);
+    expect(runtime.restart).toHaveBeenCalledOnce();
+    writeFileSync(configPath, '[federation]\nmode = "dual"\nlisten_port = 47830\nprotocol_mode = "force_legacy"\n');
+    store.reloadFromDisk("watch");
+    expect(runtime.restart).toHaveBeenCalledTimes(2);
+    await store.write({ federation: { protocolMode: "legacy" } }, ["federation"]);
+    expect(runtime.restart).toHaveBeenCalledTimes(3);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("keeps Federation sessions open when resource checkout availability changes", async () => {
+    const { configPath, store, runtime } = fixture();
+    await store.write({ federation: { resourceCheckoutsEnabled: false } }, ["federation"]);
+    await applyFederationConfigPatch(runtime, { resourceCheckoutsEnabled: false });
+    writeFileSync(configPath, '[federation]\nmode = "dual"\nlisten_port = 47830\nresource_checkouts_enabled = true\n');
+    store.reloadFromDisk("watch");
+    expect(runtime.restart).not.toHaveBeenCalled();
+    expect(runtime.applyCloudflareGatewaySetting).not.toHaveBeenCalled();
+  });
+
   it("applies persisted Cloudflare toggles without restarting unrelated connections", async () => {
     const { store, runtime } = fixture();
     for (const enabled of [false, true]) {
@@ -71,8 +94,9 @@ describe("federation config subscription", () => {
     writeFileSync(configPath, '[federation]\nmode = "dual"\nlisten_port = 47830\nallow_port_forwarding = false\n');
     store.reloadFromDisk("watch");
     expect(runtime.restart).toHaveBeenCalledTimes(2);
+    // The Settings IPC's follow-up waits on the store's restart, never a second one.
     await applyFederationConfigPatch(runtime, { allowPortForwarding: false });
-    expect(runtime.restart).toHaveBeenCalledTimes(3);
+    expect(runtime.restart).toHaveBeenCalledTimes(2);
     expect(runtime.applyCloudflareGatewaySetting).not.toHaveBeenCalled();
   });
 
@@ -85,12 +109,29 @@ describe("federation config subscription", () => {
     expect(runtime.restart).not.toHaveBeenCalled();
   });
 
-  it("keeps direct Settings writes on the targeted path but restarts for mixed patches", async () => {
+  it("keeps direct Settings writes on the targeted path and awaits the store's restart for mixed patches", async () => {
     const { runtime } = fixture();
     await applyFederationConfigPatch(runtime, { cloudflareGatewayEnabled: false });
     expect(runtime.applyCloudflareGatewaySetting).toHaveBeenCalledOnce();
     expect(runtime.restart).not.toHaveBeenCalled();
-    await applyFederationConfigPatch(runtime, { cloudflareGatewayEnabled: true, listenPort: 49000 });
-    expect(runtime.restart).toHaveBeenCalledOnce();
+    let finish!: () => void;
+    const inFlight = new Promise<void>((resolve) => { finish = resolve; });
+    runtime.pendingRestart.mockReturnValueOnce(inFlight);
+    let settled = false;
+    const applied = applyFederationConfigPatch(runtime, { cloudflareGatewayEnabled: true, listenPort: 49000 })
+      .then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    finish();
+    await applied;
+    expect(runtime.restart).not.toHaveBeenCalled();
+  });
+
+  it("returns the store's restart failure to the Settings write", async () => {
+    const { runtime } = fixture();
+    const error = new Error("listener failed");
+    runtime.pendingRestart.mockReturnValueOnce(Promise.reject(error));
+    await expect(applyFederationConfigPatch(runtime, { listenPort: 49000 })).rejects.toBe(error);
+    expect(runtime.restart).not.toHaveBeenCalled();
   });
 });

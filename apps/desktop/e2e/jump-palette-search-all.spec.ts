@@ -14,7 +14,7 @@ async function openJumpPalette(page: Page) {
   ).toBeVisible();
   await page.keyboard.press(jumpChord);
   const dialog = page.getByRole("dialog", { name: "Jump to thread" });
-  await expect(dialog.getByRole("textbox")).toBeFocused();
+  await expect(dialog.getByRole("combobox")).toBeFocused();
   return dialog;
 }
 
@@ -37,7 +37,7 @@ test("jump palette hands a query to the search screen and runs it", async () => 
     await test.step("no quick match: Enter runs the full search", async () => {
       const query = "zzqx no such thread";
       const dialog = await openJumpPalette(app.window);
-      await dialog.getByRole("textbox").fill(query);
+      await dialog.getByRole("combobox").fill(query);
       await expect(
         dialog.getByRole("button", { name: `Search message content for “${query}”` }),
       ).toBeVisible();
@@ -58,7 +58,7 @@ test("jump palette hands a query to the search screen and runs it", async () => 
     await test.step("quick match present: the chord still runs the full search", async () => {
       const query = "Replay smoke";
       const dialog = await openJumpPalette(app.window);
-      await dialog.getByRole("textbox").fill(query);
+      await dialog.getByRole("combobox").fill(query);
       await expect(
         dialog.locator(".jump-palette__row-title").filter({
           hasText: "Replay smoke thread",

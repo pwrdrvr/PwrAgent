@@ -1,10 +1,11 @@
-import type { PrSummary, ThreadPullRequestMergeTarget } from "@pwragent/shared/contracts/navigation";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
+import type { TooltipKeep } from "../../lib/useViewportTooltip";
 import { copyText } from "../../lib/copy-text";
 import { PrCardMergeControl } from "./PrCardMergeControl";
-import type { PullRequestMergeService } from "./pull-request-merge-context";
+import type { PrCardMerge } from "./pull-request-merge-context";
 
-export type PrCardMerge = { thread: ThreadPullRequestMergeTarget; service: PullRequestMergeService };
+export type { PrCardMerge } from "./pull-request-merge-context";
 
 export function PrCardActions(props: {
   pr: PrSummary;
@@ -13,16 +14,19 @@ export function PrCardActions(props: {
   merge?: PrCardMerge;
   /** The PR's stack membership: a GitHub stack's merge can land layers below it. */
   stack?: CompactStackMembership;
-  onLayoutChange: () => void;
+  onLayoutChange: (keep?: TooltipKeep) => void;
+  /** Keep action buttons in the Tab order and exposed to assistive tech (paged artifact card). */
+  interactive?: boolean;
 }) {
-  const { pr, onDismiss, onDetach, merge } = props;
+  const { pr, onDismiss, onDetach, merge, interactive = false } = props;
+  const buttonTabIndex = interactive ? 0 : -1;
   // Pointer shortcuts. The chip or list row keeps the keyboard's route to
   // these actions, and its description announces only the details.
   const buttons = (
     <>
       <button
         type="button"
-        tabIndex={-1}
+        tabIndex={buttonTabIndex}
         className="pr-status-card__action"
         onClick={() => {
           onDismiss();
@@ -34,7 +38,7 @@ export function PrCardActions(props: {
       {onDetach ? (
         <button
           type="button"
-          tabIndex={-1}
+          tabIndex={buttonTabIndex}
           className="pr-status-card__action pr-status-card__action--detach"
           onClick={onDetach}
         >
@@ -47,11 +51,15 @@ export function PrCardActions(props: {
     <PrCardMergeControl
       key={pr.url}
       pr={pr}
-      thread={merge.thread}
-      service={merge.service}
+      {...merge}
       {...(props.stack ? { stack: props.stack } : {})}
       trailing={buttons}
       onLayoutChange={props.onLayoutChange}
+      interactive={interactive}
     />
-  ) : <div className="pr-status-card__actions" aria-hidden="true">{buttons}</div>;
+  ) : (
+    <div className="pr-status-card__actions" aria-hidden={interactive ? undefined : "true"}>
+      {buttons}
+    </div>
+  );
 }

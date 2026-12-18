@@ -16,6 +16,7 @@ import type { PwrAgentAppManagementHandler } from "../agent-tools/pwragent-app-a
 import type {
   PwrAgentFederatedThreadInspectionHandler,
   PwrAgentFederatedThreadMutationHandler,
+  PwrAgentFederatedThreadReactionsHandler,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import type {
   PwrAgentFederatedThreadControlHandler,
@@ -24,6 +25,7 @@ import type {
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import type { PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 import type {
   AgentThreadActions,
@@ -66,9 +68,11 @@ export interface RegistryHandlers {
   agentThreadActions?: AgentThreadActions;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  terminalOutputHandler?: TerminalOutputToolHandler;
   federatedThreadMessageHandler?: PwrAgentFederatedThreadMessageHandler;
   federatedThreadInspectionHandler?: PwrAgentFederatedThreadInspectionHandler;
   federatedThreadMutationHandler?: PwrAgentFederatedThreadMutationHandler;
+  federatedThreadReactionsHandler?: PwrAgentFederatedThreadReactionsHandler;
   federatedThreadControlHandler?: PwrAgentFederatedThreadControlHandler;
   threadPullRequestStatusToolHandler?: ThreadPullRequestStatusToolHandler;
   threadPullRequestCanonicalizer?: ThreadPullRequestCanonicalizer;
@@ -80,6 +84,7 @@ export interface RegistryHandlers {
   threadMaintenanceToolHandler?: ThreadMaintenanceToolHandler;
   threadDependencyToolHandler?: ((args: import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest, provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">, actor?: string) => Promise<PwrAgentThreadInspectionResponse>);
   agentFollowUpToolHandler?: AgentFollowUpToolHandler;
+  agentNotificationToolHandler?: AgentNotificationToolHandler;
   directoryGitStatusWriter?: DirectoryGitStatusWriter;
   threadPrAutoDispatchHandler?: ThreadPrAutoDispatchHandler;
   threadPullRequestDetachHandler?: ThreadPullRequestDetachHandler;
@@ -95,6 +100,15 @@ export interface RegistryHandlers {
 }
 
 /**
+ * `notify_operator` for the calling thread. `thread` comes from the tool
+ * call's trusted context, never from a tool argument.
+ */
+export type AgentNotificationToolHandler = (
+  args: import("@pwragent/shared/contracts/scheduled-thread-actions").NotifyOperatorToolArgs,
+  thread: { backend: AppServerBackendKind; threadId: string },
+) => Promise<PwrAgentThreadInspectionResponse>;
+
+/**
  * `schedule_follow_up` for the calling thread. `thread` comes from the tool
  * call's trusted context and `provenance` from that turn's stored origin;
  * neither is a tool argument.
@@ -103,4 +117,5 @@ export type AgentFollowUpToolHandler = (
   args: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduleFollowUpToolArgs,
   thread: { backend: AppServerBackendKind; threadId: string },
   provenance: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
+  options?: { reviewFix?: boolean; invokingTurnId?: string },
 ) => Promise<PwrAgentThreadInspectionResponse>;

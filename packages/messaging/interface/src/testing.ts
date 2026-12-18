@@ -5,7 +5,10 @@
 // come from a real provider's profile declaration, not from a permissive
 // catch-all that bypasses capability discovery.
 
+import assert from "node:assert/strict";
 import type {
+  MessagingAttachmentDownloadRequest,
+  MessagingAttachmentDownloadResult,
   MessagingCapabilityProfile,
   MessagingInboundRejectedListener,
   MessagingRejectedInboundEvent,
@@ -93,4 +96,63 @@ export function failingInboundRejectedListeners() {
       process.off("unhandledRejection", onUnhandled);
     },
   };
+}
+
+// With no prefetch, each pull corresponds to a read by the downloader.
+// Fail on a fourth pull so a regression cannot hang CI or exhaust memory.
+function attachmentStreamFixture(length?: string, status = 200) {
+  const stats = { pulls: 0, cancelled: false };
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (++stats.pulls > 3) throw new Error("Read beyond the first excess chunk");
+      controller.enqueue(stats.pulls === 3 ? Uint8Array.of(5) : Uint8Array.of(1, 2));
+    },
+    cancel() {
+      stats.cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  const response = new Response(body, {
+    status,
+    headers: length === undefined ? {} : { "content-length": length },
+  });
+  return { response, stats };
+}
+
+export async function checkAttachmentDownload(
+  download: (request: MessagingAttachmentDownloadRequest, response: Response) => Promise<MessagingAttachmentDownloadResult>,
+): Promise<void> {
+  const request: MessagingAttachmentDownloadRequest = {
+    attachment: {
+      id: "123",
+      kind: "file",
+      disposition: "available",
+      name: "test.txt",
+      mimeType: "text/plain",
+    },
+    maxBytes: 4,
+    signal: new AbortController().signal,
+  };
+  for (const [length, pulls] of [["5", 0], [undefined, 3], ["1", 3], ["4", 3], ["invalid", 3]] as const) {
+    const { response, stats } = attachmentStreamFixture(length);
+    await assert.rejects(download(request, response), /limit/, `Content-Length: ${length}`);
+    assert.deepEqual(stats, { pulls, cancelled: true }, `Content-Length: ${length}`);
+  }
+
+  const failed = attachmentStreamFixture(undefined, 503);
+  await assert.rejects(download(request, failed.response), /503/);
+  assert.deepEqual(failed.stats, { pulls: 0, cancelled: true });
+
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Uint8Array.of(1));
+      controller.enqueue(Uint8Array.of(2, 3, 4));
+      controller.close();
+    },
+  }), { headers: { "content-length": "4" } });
+  assert.deepEqual(await download(request, response), {
+    data: Uint8Array.of(1, 2, 3, 4),
+    fileName: "test.txt",
+    mimeType: "text/plain",
+    sizeBytes: 4,
+  });
 }

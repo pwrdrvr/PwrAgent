@@ -8,8 +8,14 @@ export type NavigationDirectoryDisclosure = {
   handledRevealRequestRef: RefObject<number>;
   expandedByKey: Record<string, boolean>;
   unpinnedExpandedByKey: Record<string, boolean>;
+  /** The Settled section's window-local fold, ahead of the owner's saved one. */
+  settledExpandedByKey?: Record<string, boolean>;
+  /** The Snoozed section's window-local fold, ahead of the viewer's saved one. */
+  snoozedExpandedByKey?: Record<string, boolean>;
   setExpandedByKey: Dispatch<SetStateAction<Record<string, boolean>>>;
   setUnpinnedExpandedByKey: Dispatch<SetStateAction<Record<string, boolean>>>;
+  setSettledExpandedByKey?: Dispatch<SetStateAction<Record<string, boolean>>>;
+  setSnoozedExpandedByKey?: Dispatch<SetStateAction<Record<string, boolean>>>;
 };
 
 export function useNavigationDirectoryDisclosure(resume?: NavigationResumeState): NavigationDirectoryDisclosure {
@@ -17,7 +23,11 @@ export function useNavigationDirectoryDisclosure(resume?: NavigationResumeState)
   const handledRevealRequestRef = useRef(0);
   const [expandedByKey, setExpandedByKey] = useState<Record<string, boolean>>(() => resume?.expandedByKey ?? {});
   const [unpinnedExpandedByKey, setUnpinnedExpandedByKey] = useState<Record<string, boolean>>(() => resume?.unpinnedExpandedByKey ?? {});
+  const [settledExpandedByKey, setSettledExpandedByKey] = useState<Record<string, boolean>>({});
+  const [snoozedExpandedByKey, setSnoozedExpandedByKey] = useState<Record<string, boolean>>({});
   return useMemo(() => ({
-    expandedByKey, unpinnedExpandedByKey, setExpandedByKey, setUnpinnedExpandedByKey, previousSelectedItemKeyRef, handledRevealRequestRef,
-  }), [expandedByKey, unpinnedExpandedByKey]);
+    expandedByKey, unpinnedExpandedByKey, settledExpandedByKey, snoozedExpandedByKey,
+    setExpandedByKey, setUnpinnedExpandedByKey, setSettledExpandedByKey, setSnoozedExpandedByKey,
+    previousSelectedItemKeyRef, handledRevealRequestRef,
+  }), [expandedByKey, unpinnedExpandedByKey, settledExpandedByKey, snoozedExpandedByKey]);
 }

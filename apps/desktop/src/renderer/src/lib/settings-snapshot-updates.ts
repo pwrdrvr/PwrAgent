@@ -1,3 +1,4 @@
+import { isApiKeySecretName } from "@pwragent/shared/api-keys";
 import type {
   DesktopSettingsConfigPatch,
   DesktopSettingsSecretName,
@@ -94,6 +95,7 @@ function replaceNestedValue<T>(
 function secretSnapshotPath(
   secret: DesktopSettingsSecretName,
 ): readonly string[] | undefined {
+  if (isApiKeySecretName(secret)) return undefined;
   switch (secret) {
     case "telegramBotToken":
       return ["messaging", "telegram", "botToken"];
@@ -143,10 +145,18 @@ function secretSnapshotPath(
       return ["models", "audioTranscriptionApiKey"];
     case "mathosPlatformApiKey":
       return ["research", "platformApiKey"];
+    case "networkHttpProxyPassword":
+      return ["network", "proxy", "passwords", "http"];
+    case "networkHttpsProxyPassword":
+      return ["network", "proxy", "passwords", "https"];
+    case "networkAllProxyPassword":
+      return ["network", "proxy", "passwords", "all"];
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
       return undefined;
   }
 }

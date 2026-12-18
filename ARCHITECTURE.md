@@ -58,6 +58,37 @@ handles the owner lock, Codex sandbox preflight, local socket and signals.
 `startOwnerServices` in active-profile mode. Socket requests go through
 `handleOutpostCommand` to the shared registry and federation services.
 
+**Local script boundary**
+
+The desktop and headless owners launch a fresh `script-executor.js` worker per
+run. QuickJS runs inside WebAssembly with a 16 MiB allocator limit and a
+512 KiB stack. The owner enforces the wall deadline independently and terminates
+the worker on every exit. There is no native execution fallback. Only the owner
+holds the caller, authorization checks, revision, cursor and abort controller.
+
+Protocol v1 uses JSON tuples. A request carries version, consecutive sequence
+number starting at one, exact operation and payload. A reply carries version,
+request sequence, outcome and data. Requests are limited to 64 KiB and replies
+to 256 KiB. A run has at most 64 calls, including denied and invalid attempts,
+eight decision calls and one prompt. The eighth validation error disconnects
+the run. Invalid frames, unknown operations and that validation limit quarantine
+the published revision. A permission denial never grants a retry extra rights.
+
+Quarantine is local to the active profile. Each incident creates a separate
+file under `state/script-quarantine/<revision>/active/<runId>.json`. The
+owner checks for active markers before starting, dispatching and replying.
+When an owner records a violation it also cancels its other live runs of
+that revision in the same profile. The incident contains
+identifiers and the violation category only. Recovery requires local profile
+write authority and a reason. The maintenance command
+`node scripts/recover-script-quarantine.mjs <profile-directory> <revision> <runId> "<reason>"`
+archives that incident with the OS user and time before removing its block.
+An incomplete marker is archived byte-for-byte as base64. If recovery stops
+after archiving, retrying verifies the original audit against the active
+incident before removing the marker. Other incidents remain active. Neither
+the script SDK nor MCP exposes recovery. Fixture-only `script_test` runs
+disconnect on violations without reading or changing live quarantine state.
+
 A few invariants worth knowing up front:
 
 - The renderer may only import `@pwragent/shared` from the workspace.
@@ -174,17 +205,15 @@ an opt-in, default-off experiment stored as `experimental.research_enabled`.
 Its context-rail tab, MCP catalog, IPC and dispatch require only this flag, for
 every local thread. Codex threads are offered the five ordinary functions
 `research_start`, `research_read`, `research_update`, `research_search` and
-`research_assign` only while Codex Tool Discovery is on, so they stay deferred
-and are discovered on demand there; they have no eager exemption. Claude and
-ACP threads receive them from the PwrAgent MCP server like every other
-PwrAgent tool. Providers without native tool search can use the existing
-portable discovery transport. `researchToolsOffered` holds both rules, and a
-call is accepted only from a live turn on a surface that offers the tools; a
-Codex thread cannot prepare a run without them. Turning Codex Tool Discovery
-off removes the tools from Codex threads, refuses their stale calls and stops
-the owned native runs a Codex thread coordinates; runs coordinated from Claude
-or ACP continue. Disabling the feature fences admissions immediately and stops
-owned active runs through the existing cancellation lifecycle.
+`research_assign` through the on-demand catalog, with no eager exemption.
+Claude and ACP threads receive the tools from the PwrAgent MCP server.
+Codex models without native tool search can use portable Code Mode. Before
+preparing a native Codex run, the owner checks for the recorded `research_start`
+tool, the thread's PwrAgent MCP transport, or negotiated catalog refresh. A
+frozen Codex thread without a record of the tool needs a new thread. Calls
+require a live turn on the owning instance. Disabling Research fences
+admissions immediately and stops owned active runs through the existing
+cancellation lifecycle.
 Retained evidence is preserved for re-enabling. Missing or malformed flags
 remain off, and stale loaded schemas cannot bypass the live gate.
 Disabling a three-worker run uses the existing five-commit stop budget,
@@ -380,6 +409,12 @@ results for one second and negative or unconfirmed results for five seconds.
 After that window, filesystem identity decides whether Git needs to run. External
 branch changes therefore become visible on the next admitted read; missing paths
 and failed probes retry after the negative window. No watcher or timer is required.
+When a worktree's `.git` file names a missing `.git/worktrees/<name>`
+directory, a non-directory, or an admin directory with no `HEAD` entry,
+enrichment keeps the inferred repository path and skips Git. Later admitted
+reads detect repairs. Git resolves symbolic `HEAD` entries whose filesystem
+targets are missing. With Git discovery overrides, admitted reads use Git
+to identify both the branch and the checkout.
 `GitDirectoryService` and `GitWorkingStateService` use the same admission primitive
 for their status reads, retaining their three-second default freshness windows.
 
@@ -391,6 +426,16 @@ cold or expired entries still load normally. Errors identify the caller and path
 rate-limited to one log per ten seconds with suppressed denials counted. Actual
 mutation events may invalidate affected working state. Admission state is entirely
 in memory and adds no SQLite writes.
+
+Sidebar stack checkout discovery has its own Git-backed inventory cache in
+`StackReader`. Cold paths and paths without a reusable filesystem witness
+require live Git. The shared Git runner admits at most 32 sidebar checkout
+starts per rolling two seconds across all observations and backend scopes.
+Excess work waits in FIFO order before acquiring a PR metadata process slot.
+A circuit warning identifies the observation, backend and checkout operations,
+at most once per 30 seconds of pressure. Owner events cancel obsolete passes,
+and Git admission checks the owner version for silent overlay changes. Current
+passes keep their progress while waiting, including final relationship checks.
 
 An admitted user refresh also refreshes branch/worktree inventory beneath the
 directory status cache. Automatic forced scheduling carries no user intent and
@@ -448,6 +493,11 @@ discovery for one checkout is shared until a row it covers changes or a row is
 written near it. Otherwise scoped Git observations stay job-local. Broad repair
 discovers candidates across all archived workspaces with one complete,
 uncached read, then processes that candidate list through queued removals.
+The serial empty-container pass retains its fleet index between candidates.
+When admission reuses the index, it rechecks the candidate's archived
+membership. Codex uses one archived page scoped to the provider cwd. If that
+page has more results and does not contain the owner, admission reads the
+complete fleet again. Claude and ACP recheck the owner by identity.
 Adapters without paged archive discovery keep their aggregate read contract.
 The fleet index is the only inventory shared within a batch.
 
@@ -486,7 +536,8 @@ What the reservation serializes, and what it cannot:
   read, and direct filesystem or Git use of the checkout by something that is not a
   thread. The archive service still rechecks Git's lock immediately before
   removal. An unreported provider removal keeps the checkout protected until
-  the next batch reads the fleet.
+  the next batch reads the fleet. The empty-container pass also detects a
+  missing archived owner during its membership check and keeps the container.
 
 Archive snapshot preparation and the final lock recheck resolve only the
 target's Git admin directory. The checkout's `.git` file, the admin entry's
@@ -497,8 +548,23 @@ before Windows link cleanup. `worktree-archive-git.property.test.ts` measures
 the real Git boundary while archiving 201 checkouts and uses Git as the
 registration, branch and snapshot oracle across layouts and late mutations.
 
-Only one physical cleanup runs at a time. A bulk archive beyond the queue's 256
-slots waits as an intent and is admitted as slots free; quit checkpoints it.
+Git removal is serialized per common directory. On macOS, a queued archive or
+hibernation can atomically move a top-level ignored `node_modules` directory
+into the profile's archive dependency trash immediately before Git dispatch,
+after the snapshot ref and final ownership checks. Parking requires the exact
+directory spelling and exclusion from the live index and saved tree.
+Cross-volume moves and full trash queues use Git's in-place removal. Successful
+Git removal and an absent checkout make a parked entry eligible for deletion:
+bounded background draining keeps large batches from hitting the cap, and
+remaining entries purge serially after the queue drains. On failure or restart,
+an unconfirmed entry can be restored to the original checkout when its
+directory identity still matches and the destination is vacant. Recovery uses
+each owner's PID and process start signature so a reused PID does not keep old
+entries indefinitely.
+
+A bulk archive or startup checkpoint replay beyond the queue's 256 slots
+waits as intents and refills the queue as slots free. Quit checkpoints waiting
+intents, including recovered claims whose deferred references are still loading.
 Waiting references are indexed by blocker, checkout and supplied path, so a
 release or a freed slot touches only its rows. The checkpoint stores one SQLite
 row per intent and writes only rows that changed. A reference boundary writes
@@ -639,6 +705,23 @@ delivery use the same queue's individual `submitSteer` admission on both hosts.
 Each accepted message keeps one immutable queue identity, including additional
 input from the same sender, and nothing is appended to an earlier acceptance.
 Cancel, replace and pause by id therefore touch exactly one message.
+
+**Coordination receipts.** A queued `send_message_to_thread` or `steer_thread`
+result reports admission. The legacy `turnId` then names the queue entry.
+`queueEntryId`, one-based `position` and any known `queueBlocker` describe
+that admission. When paused rows or internal goal activations sit ahead of a
+message, `sendPosition` excludes them to match the composer. A protected review
+Auto-fix blocks even explicit steers.
+For current state, `get_thread_status` on the local recipient returns
+`thread.pendingMessages` in FIFO order for the calling thread. This lookup
+survives a new coordinator turn and uses the restored queue after a quiet
+restart. Dispatch, cancellation and operator edits retire sender access.
+To consolidate one pending instruction, pass its ID as `replaceQueueEntryId`
+with the full prompt to `send_message_to_thread`. The new acceptance takes
+the old FIFO and provider wait slots with a fresh ID. A checkpointed row
+changes identity in one write before the old acceptance is retired. A stale
+ID never appends work.
+
 **Combined deliveries.** Combining happens at dispatch, never at admission. When
 the FIFO head is such a message, `planQueuedDeliveries` takes the contiguous run
 behind it that shares its turn terms (requested settings and operator
@@ -654,8 +737,10 @@ and PR watch wakes enter the same way, through `submitTurnIfIdle` with
 `joinRunningTurn`: a running turn no longer reads as busy, while a lock, an
 archive, a handoff, a workspace move or a checkout restore still does. A
 queued Continue After claim stays `dispatching` until its own `started` queue
-event delivers it, including after a quiet restart restores the queue; one the
-operator cancels ends as `cancelled` without waking the thread. A receipt for
+event delivers it. Cancelling a queued wake ends it as `cancelled`. CI waits
+revalidate each member after input preparation. The queue reports a withdrawal
+with `recheck` when evidence changes or a quiet restart loses the in-memory
+guard. The owner reevaluates that wait while valid siblings go through. A receipt for
 crash recovery is any persisted message origin naming the dependency, alone or
 inside a combined delivery's `deliveredMessages`. A
 review's Auto-fix and a PR Auto-fix repair keep their own turns. A mutable batch
@@ -907,6 +992,16 @@ recovery. The shared shutdown path drains services and releases their leases
 before the host closes profile state. Both hosts use the profile file heartbeat,
 and the portable Outpost bundle loads its pinned native SQLite dependency at
 runtime. Configured enablement and effective runtime ownership remain separate.
+
+Host-owned Outpost model proxies (`OutpostModelProxyManager` /
+`OutpostModelProxyListener`) run directly in-process inside
+`DesktopFederationRuntime` under that same federation lease: host PwrAgent
+reads the upstream API key (`outpost_model_proxy` feature in the API Key Vault)
+and placeholder token from host Secure Storage, binds only explicit non-wildcard
+host addresses, reconciles in-place on key/placeholder/peer updates without
+restarting peer WebSocket sessions, enforces live Outpost peer enrollment and
+revocation on every HTTP request and WebSocket upgrade, and stops listeners
+before releasing the federation lease.
 
 The earlier Outpost runtime's v81 migration added owner-job acceptance and
 outcome metadata. It validated host identity, backed up legacy jobs and threads,

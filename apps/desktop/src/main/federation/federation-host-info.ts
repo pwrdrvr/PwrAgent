@@ -3,9 +3,11 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { FederationHostInfo, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
+import { getOptionalOwnerHostServices } from "../owner-host";
 import { resolvePwragentRoot } from "../profile";
 import { readAvailableMemoryBytes } from "./federation-available-memory";
 import { detectVirtualMachine } from "./federation-virtual-machine";
+import { detectOutpostInstallEnvironment, type OutpostInstallEnvironment } from "./outpost-self-update";
 
 const MACHINE_ID_FILENAME = "machine-id";
 
@@ -61,8 +63,17 @@ export async function readOrCreateFederationMachineId(options?: {
 export async function collectFederationHostInfo(options?: {
   rootDir?: string;
   detectVirtualMachine?: () => Promise<boolean | undefined>;
+  appVersion?: string;
+  isOutpost?: boolean;
+  detectOutpostInstall?: () => OutpostInstallEnvironment;
 }): Promise<FederationHostInfo> {
   const rootDir = options?.rootDir ?? resolvePwragentRoot();
+  const hostServices = getOptionalOwnerHostServices();
+  const appVersion = (options?.appVersion ?? hostServices?.application.getVersion())?.trim() || undefined;
+  const isOutpost = options?.isOutpost ?? Boolean(hostServices?.runtimePolicy);
+  const outpostInstall = isOutpost
+    ? (options?.detectOutpostInstall ?? detectOutpostInstallEnvironment)()
+    : undefined;
   // The probe can spawn a process; let it run beside the file reads.
   const virtualMachinePending = (options?.detectVirtualMachine ?? detectVirtualMachine)()
     .catch(() => undefined);
@@ -77,6 +88,22 @@ export async function collectFederationHostInfo(options?: {
   }
   const virtualMachine = await virtualMachinePending;
   return {
+    ...(appVersion ? { appVersion } : {}),
+    ...(isOutpost
+      ? {
+          outpost: {
+            kind: "outpost" as const,
+            role: "remote_agent" as const,
+            persistence: "disk_only" as const,
+            retainUntil: null,
+            threadStorage: "owner" as const,
+            ...(outpostInstall ? {
+              installKind: outpostInstall.installKind,
+              selfUpdateSupported: outpostInstall.selfUpdateSupported,
+            } : {}),
+          },
+        }
+      : {}),
     platform: process.platform,
     osVersion: os.release(),
     hostname: os.hostname(),

@@ -10,6 +10,7 @@ export function OperatorAlertHistorySettings({ desktopApi }: { desktopApi?: Desk
 
   return (
     <SettingsField
+      layout="trailing"
       label="Operator alert history"
       sub="Copy recent toast and desktop notification categories, timestamps, and outcomes."
       control={

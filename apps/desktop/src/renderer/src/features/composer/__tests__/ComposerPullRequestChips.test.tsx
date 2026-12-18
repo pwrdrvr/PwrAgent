@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/react";
@@ -158,4 +159,16 @@ it("prefers a pinned peer's newer status over an earlier local composer hover fe
   expect(screen.getByRole("tooltip")).not.toHaveTextContent("checks passing");
   await act(async () => { await vi.advanceTimersByTimeAsync(60); });
   expect(set).toHaveBeenLastCalledWith({ updates: [], removedUrls: [fork.url] });
+});
+
+it("gives pull-request mention chips a valid ARIA group role without prohibited attributes", async () => {
+  vi.useRealTimers();
+  const view = render(composer());
+  const chip = screen.getByLabelText("Pull request contributor/diskhound#4");
+  const results = await axe.run(view.container, {
+    runOnly: ["aria-prohibited-attr", "aria-allowed-role", "nested-interactive"],
+  });
+  expect(results.violations).toEqual([]);
+  expect(results.incomplete).toEqual([]);
+  expect(screen.getByRole("group", { name: "Pull request contributor/diskhound#4" })).toBe(chip);
 });

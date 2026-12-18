@@ -1,11 +1,18 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
-import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import {
-  PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, appendPeerDependents, collectPeerActiveDependencies,
-  manageRemoteThreadDependencies, qualifyPeerDependentOwners, readFederationThreadDependenciesRequest,
+  THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
+  type ThreadDependency,
+} from "@pwragent/shared/contracts/thread-dependencies";
+import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-store";
+import {
+  PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE,
+  appendPeerDependents, collectPeerActiveDependencies,
+  manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, qualifyPeerDependentOwners, readFederationThreadDependenciesRequest,
   readFederationThreadDependencyProvenance, THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE,
+  collectUntoldPeerNoticeWaits, recordPeerNotices, untoldPeerNoticeWaits,
   type ThreadDependenciesFederationRuntime,
 } from "../app-server/thread-dependencies-federation";
 
@@ -110,6 +117,61 @@ describe("Continue After across machines", () => {
     expect(readFederationThreadDependenciesRequest({ action: "drop_table" })).toBeUndefined();
   });
 
+  // A peer's prerequisite thread holds the owner's wait the way it marks it
+  // done: through its own machine, which forwards to the wait's owner.
+  it("round-trips a hold from a peer's prerequisite thread to the wait's owner", async () => {
+    const store = new MemoryThreadDependencyStore();
+    const owner = new ThreadDependencyCoordinator({
+      store, now: () => 5_000,
+      readThread: async () => ({ turns: [], prs: [] }),
+      submit: async () => ({ status: "started", turnId: "continuation" }),
+      changed: async () => {},
+    });
+    const [created] = (await owner.manage({
+      action: "create", backend: "codex", threadId: "waiting", continuation: "Merge once the Windows run is checked.",
+      conditions: [{ backend: "codex", threadId: "prereq", when: "marked_done", target: { scope: "remote", instanceId: "mac" } }],
+    })).dependencies;
+    // The owner side of the wire: only named fields cross, and the actor is the peer.
+    const ownerAnswers = async (request: unknown) =>
+      await owner.manage(readFederationThreadDependenciesRequest(request) as Parameters<ThreadDependencyCoordinator["manage"]>[0], undefined, "peer:mac");
+    const peers = (capabilities: FederationCapability[]): ThreadDependenciesFederationRuntime => ({
+      connectedPeerTargets: () => [{ target: lab, capabilities }],
+      remoteTargetSupportsCapability: (_target, capability) => capabilities.includes(capability),
+      remoteBackend: () => ({ manageThreadDependencies: ownerAnswers }),
+    });
+    const hold = {
+      action: "hold" as const, backend: "codex" as const, threadId: "waiting", dependencyId: created!.id,
+      note: "Waiting for an operator-started review of c23096db", blockedOn: "operator" as const,
+      federationTarget: lab, brief: true,
+    };
+    // An owner that cannot record a hold is never sent one.
+    await expect(manageRemoteThreadDependencies(hold, lab, "mac", peers(["thread_dependencies_v1", "turn_control"])))
+      .rejects.toThrow(THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE);
+    expect(store.active()[0]!.evidence[0]?.hold).toBeUndefined();
+
+    const response = await manageRemoteThreadDependencies(hold, lab, "mac",
+      peers(["thread_dependencies_v1", THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, "turn_control"]));
+    const expected = { note: hold.note, blockedOn: "operator", heldBy: "peer:mac", heldAt: 5_000 };
+    expect(response.dependencies[0]!.evidence[0]!.hold).toEqual(expected);
+    expect(store.active()[0]!.evidence[0]!.hold).toEqual(expected);
+    expect(store.active()[0]!.status).toBe("waiting");
+
+    // Marking done from the same peer ends the hold with the wait.
+    await manageRemoteThreadDependencies({ ...hold, action: "mark_done", note: "Review settled", blockedOn: undefined }, lab, "mac",
+      peers(["thread_dependencies_v1", THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, "turn_control"]));
+    const done = [...store.rows.values()][0]!;
+    expect(done.evidence[0]).toMatchObject({ state: "satisfied", markedDoneBy: "peer:mac" });
+    expect(done.evidence[0]!.hold).toBeUndefined();
+  });
+
+  it("forwards a hold's blocker and nothing the viewer added", () => {
+    expect(readFederationThreadDependenciesRequest({
+      action: "hold", backend: "codex", threadId: "waiting", dependencyId: "d", conditionIndex: 1,
+      note: "Waiting on you", blockedOn: "operator", federationTarget: lab, heldBy: "operator",
+    })).toEqual({ action: "hold", backend: "codex", threadId: "waiting", dependencyId: "d", conditionIndex: 1,
+      note: "Waiting on you", blockedOn: "operator" });
+  });
+
   it("forwards a merge card's PR, so the owner answers its merge holds", () => {
     expect(readFederationThreadDependenciesRequest({
       action: "list", backend: "codex", threadId: "merging", pullRequest: "https://github.com/acme/app/pull/17",
@@ -132,6 +194,28 @@ describe("Continue After across machines", () => {
     ]);
     const response = await appendPeerDependents({ dependencies: [] }, { backend: "codex", threadId: "prereq" }, "mac", value);
     expect(response.peerDependents?.map((entry) => [entry.dependency.id, entry.owner])).toEqual([["on-us", lab]]);
+  });
+
+  it("does not keep a stopping owner alive for an unanswered peer snapshot", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const { value } = runtime([
+      { target: lab, capabilities: ["thread_dependencies_v1", "turn_control"], answer: async () => {
+        await pending;
+        return { dependencies: [] };
+      } },
+    ]);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const listed = collectPeerActiveDependencies(value);
+    try {
+      await Promise.resolve();
+      const deadlines = timers.mock.results.filter((_, i) => timers.mock.calls[i][1] === PEER_ACTIVE_TIMEOUT_MS);
+      expect(deadlines.map(result => result.value.hasRef())).toEqual([false]);
+    } finally {
+      timers.mockRestore();
+      finish();
+      await listed;
+    }
   });
 
   it("leaves out a peer that does not answer in time instead of holding up the rest", async () => {
@@ -157,3 +241,197 @@ describe("Continue After across machines", () => {
     expect(seen.peerDependents?.map((entry) => [entry.dependency.id, entry.owner])).toEqual([["mac-wait", { scope: "local" }]]);
   });
 });
+
+describe("Settle across machines", () => {
+  /**
+   * The rule: when this owner settles threads, every connected peer that
+   * takes Continue After from it gets one Mark Done for each open
+   * `marked_done` prerequisite of a waiting or ready wait that names a
+   * settled thread on this owner, and nothing else. A peer's wait on another
+   * machine, a milestone, an already-done prerequisite and an ended wait
+   * are left alone.
+   */
+  const OWNER = "owner";
+  const GRANTS: FederationCapability[] = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control"];
+  const threads = ["a", "b", "c"] as const;
+  const conditionArb = fc.oneof(
+    fc.record({ threadId: fc.constantFrom(...threads), on: fc.constantFrom(OWNER, "elsewhere"), when: fc.constantFrom("marked_done" as const, "pr_merged" as const), done: fc.boolean() }),
+  );
+  const waitArb = fc.record({
+    status: fc.constantFrom<ThreadDependency["status"]>("waiting", "ready", "delivered"),
+    conditions: fc.uniqueArray(conditionArb, { minLength: 1, maxLength: 3, selector: (entry) => `${entry.threadId}:${entry.on}:${entry.when}` }),
+  });
+  const peerArb = fc.record({ capable: fc.boolean(), waits: fc.array(waitArb, { maxLength: 3 }) });
+
+  it("marks done exactly the open marked-done prerequisites peers keep on settled threads here", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(peerArb, { minLength: 1, maxLength: 3 }), fc.subarray([...threads]), fc.option(fc.integer({ min: 0, max: 2 }), { nil: undefined }),
+      async (peers, settledIds, only) => {
+        const targets = peers.map((_, index): FederationRemoteTarget => ({ scope: "remote", instanceId: `peer-${index}` }));
+        const dependencies = peers.map(({ waits }, peerIndex) => waits.map(({ status, conditions }, waitIndex): ThreadDependency => {
+          const built = conditions.map(({ threadId, on, when }) => ({
+            backend: "codex" as const, threadId, when, ...(when === "marked_done" ? { target: { scope: "remote" as const, instanceId: on } } : {}),
+          }));
+          return {
+            id: `wait-${peerIndex}-${waitIndex}`, backend: "codex", threadId: "waiting", status, mode: "all", onFailure: "notify",
+            createdAt: 1, updatedAt: 1, conditions: built,
+            evidence: conditions.flatMap(({ done }, index) => done ? [{ condition: built[index]!, state: "satisfied" as const, reason: "Done", observedAt: 1 }] : []),
+          };
+        }));
+        const marks: string[] = [];
+        const value: ThreadDependenciesFederationRuntime = {
+          connectedPeerTargets: () => targets.map((target, index) => ({ target, capabilities: peers[index]!.capable ? GRANTS : [] })),
+          remoteTargetSupportsCapability: (target, capability) => {
+            const index = targets.findIndex((entry) => entry.instanceId === target.instanceId);
+            return peers[index]!.capable && GRANTS.includes(capability);
+          },
+          remoteBackend: (target) => ({
+            manageThreadDependencies: async (request) => {
+              const index = targets.findIndex((entry) => entry.instanceId === target.instanceId);
+              if (request.action === "active") return { dependencies: dependencies[index]! };
+              marks.push(`${target.instanceId}/${request.dependencyId}/${request.conditionIndex}/${request.note}`);
+              return { dependencies: [] };
+            },
+          }),
+        };
+        const settled = new Set<string>(settledIds);
+        const onlyInstanceId = only === undefined ? undefined : `peer-${only}`;
+        await markPeerWaitsOnSettledThreadsDone({
+          runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: ({ threadId }) => settled.has(threadId),
+          ...(onlyInstanceId ? { onlyInstanceId } : {}),
+        });
+        const expected = peers.flatMap(({ capable, waits }, peerIndex) => !capable || (onlyInstanceId && onlyInstanceId !== `peer-${peerIndex}`) ? []
+          : waits.flatMap(({ status, conditions }, waitIndex) => status === "delivered" ? [] : conditions.flatMap(({ threadId, on, when, done }, conditionIndex) =>
+            when === "marked_done" && on === OWNER && !done && settled.has(threadId)
+              ? [`peer-${peerIndex}/wait-${peerIndex}-${waitIndex}/${conditionIndex}/Settled`] : [])));
+        expect([...marks].sort()).toEqual(expected.sort());
+      },
+    ));
+  });
+
+  it("skips a peer that refuses and still reaches the rest", async () => {
+    const { value } = runtime([]);
+    const marks: string[] = [];
+    value.connectedPeerTargets = () => [lab, win].map((target) => ({ target, capabilities: [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control"] as FederationCapability[] }));
+    value.remoteTargetSupportsCapability = () => true;
+    value.remoteBackend = (target) => ({
+      manageThreadDependencies: async (request) => {
+        if (request.action === "active") return { dependencies: [wait(`wait-${target.instanceId}`, "owner")] };
+        if (target.instanceId === "lab") throw new Error("This wait is no longer active.");
+        marks.push(target.instanceId);
+        return { dependencies: [] };
+      },
+    });
+    await expect(markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: "owner", note: "Settled", isSettled: () => true }))
+      .resolves.toEqual({ marked: 1, failed: 1 });
+    expect(marks).toEqual(["win"]);
+  });
+
+  it("catches up a reconnecting peer by asking that peer alone, so an owner restart lists each peer once", async () => {
+    // Before the fix each reconnect listed every connected peer: 16 peers
+    // reconnecting after a restart made 256 listings instead of 16.
+    const targets = Array.from({ length: 4 }, (_, index): FederationRemoteTarget => ({ scope: "remote", instanceId: `peer-${index}` }));
+    const listed: string[] = [];
+    const value: ThreadDependenciesFederationRuntime = {
+      connectedPeerTargets: () => targets.map((target) => ({ target, capabilities: GRANTS })),
+      remoteTargetSupportsCapability: () => true,
+      remoteBackend: (target) => ({
+        manageThreadDependencies: async (request) => {
+          if (request.action === "active") listed.push(target.instanceId);
+          return { dependencies: [] };
+        },
+      }),
+    };
+    await markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true, onlyInstanceId: "peer-2" });
+    expect(listed).toEqual(["peer-2"]);
+  });
+
+  it("lists afresh at Settle, so a wait registered just before it is not missed", async () => {
+    const waits: ThreadDependency[] = [];
+    const marks: string[] = [];
+    const value: ThreadDependenciesFederationRuntime = {
+      connectedPeerTargets: () => [{ target: lab, capabilities: GRANTS }],
+      remoteTargetSupportsCapability: () => true,
+      remoteBackend: () => ({
+        manageThreadDependencies: async (request) => {
+          if (request.action === "active") return { dependencies: [...waits] };
+          marks.push(request.dependencyId!);
+          return { dependencies: [] };
+        },
+      }),
+    };
+    // A window's read caches the peer's (empty) snapshot; then the peer registers a wait.
+    expect(await collectPeerActiveDependencies(value)).toEqual([]);
+    waits.push(wait("fresh", OWNER));
+    await expect(markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true }))
+      .resolves.toEqual({ marked: 1, failed: 0 });
+    expect(marks).toEqual(["fresh"]);
+  });
+
+  it("reaches every peer while one does not answer, and gives up on that one after the peer timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const marks: string[] = [];
+      const value: ThreadDependenciesFederationRuntime = {
+        connectedPeerTargets: () => [lab, win].map((target) => ({ target, capabilities: GRANTS })),
+        remoteTargetSupportsCapability: () => true,
+        remoteBackend: (target) => ({
+          manageThreadDependencies: async (request) => {
+            if (request.action === "active") return { dependencies: [wait(`wait-${target.instanceId}`, OWNER)] };
+            if (target.instanceId === "lab") return await new Promise<never>(() => {});
+            marks.push(target.instanceId);
+            return { dependencies: [] };
+          },
+        }),
+      };
+      const done = markPeerWaitsOnSettledThreadsDone({ runtime: value, localInstanceId: OWNER, note: "Settled", isSettled: () => true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(marks).toEqual(["win"]);
+      await vi.advanceTimersByTimeAsync(PEER_ACTIVE_TIMEOUT_MS);
+      await expect(done).resolves.toEqual({ marked: 1, failed: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("telling a prerequisite thread about a peer's wait", () => {
+  const thread = { backend: "codex", threadId: "prereq" };
+
+  it("offers only waiting, unmarked, untold conditions naming this machine's thread", () => {
+    const told = wait("told", "here");
+    told.evidence = [{ condition: told.conditions[0]!, state: "waiting", reason: "Waiting to be marked done", observedAt: 1, notifiedAt: 2 }];
+    const marked = wait("marked", "here");
+    marked.evidence = [{ condition: marked.conditions[0]!, state: "satisfied", reason: "Done", observedAt: 1 }];
+    const delivered = { ...wait("delivered", "here"), status: "delivered" as const };
+    const offered = untoldPeerNoticeWaits([
+      { dependency: wait("open", "here"), owner: lab },
+      { dependency: told, owner: lab },
+      { dependency: marked, owner: lab },
+      { dependency: delivered, owner: lab },
+      { dependency: wait("elsewhere", "another-machine"), owner: lab },
+      { dependency: wait("other-thread", "here", "another-thread"), owner: win },
+    ], thread, "here");
+    expect(offered).toEqual([{ backend: "codex", threadId: "waiting", dependencyId: "open", conditionIndexes: [0], instanceId: "lab" }]);
+  });
+
+  it("asks only peers that keep notice records, and records the notice on the wait's owner", async () => {
+    const notices = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY, "turn_control"] as FederationCapability[];
+    const older = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control"] as FederationCapability[];
+    const { value, calls } = runtime([
+      { target: lab, capabilities: notices, answer: async () => ({ dependencies: [wait("lab-wait", "here")] }) },
+      { target: win, capabilities: older, answer: async () => ({ dependencies: [wait("win-wait", "here")] }) },
+    ]);
+    const waits = await collectUntoldPeerNoticeWaits(value, thread, "here");
+    // An older owner could not keep the record, so its wait is never offered.
+    expect(waits.map((entry) => entry.dependencyId)).toEqual(["lab-wait"]);
+    calls.length = 0;
+    await recordPeerNotices(value, waits, "here");
+    expect(calls).toEqual([{ instanceId: "lab", request: {
+      action: "record_notice", backend: "codex", threadId: "waiting", dependencyId: "lab-wait", conditionIndex: 0,
+    } }]);
+    expect(readFederationThreadDependenciesRequest({ action: "record_notice", dependencyId: "x", conditionIndex: 0, brief: true }))
+      .toEqual({ action: "record_notice", dependencyId: "x", conditionIndex: 0, brief: true });
+  });
+});
+

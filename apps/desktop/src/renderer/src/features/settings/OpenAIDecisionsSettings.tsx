@@ -5,27 +5,22 @@ import type {
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import { decisionImageCapabilities, decisionImageCapabilityLabel } from "@pwragent/shared/decision-models";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import { DraftTextField } from "./DecisionModelSettings";
-import { SecretField } from "./SecretField";
 import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
   ToggleField,
 } from "./SettingsLayout";
+import {
+  OPENAI_DECISIONS_FOCUS,
+  openAIDecisionsEnabled,
+  openAIDecisionsKeyState,
+} from "./provider-kinds";
 
-export const OPENAI_DECISIONS_FOCUS = "openai-decisions";
-
-const UNSET_SECRET: DesktopSettingsSecretState = { configured: false, source: "unset", writable: false };
-
-export function openAIDecisionsKeyState(snapshot: DesktopSettingsSnapshot): DesktopSettingsSecretState {
-  return snapshot.models.openaiDecisions?.apiKey ?? UNSET_SECRET;
-}
-
-/** Whether agents may run decisions on OpenAI. On unless turned off. */
-export function openAIDecisionsEnabled(snapshot: DesktopSettingsSnapshot): boolean {
-  return snapshot.models.openaiDecisions?.enabled !== false;
-}
+export { OPENAI_DECISIONS_FOCUS, openAIDecisionsEnabled, openAIDecisionsKeyState };
 
 /** Where the key comes from: an env override is not a saved key. */
 export function openAIDecisionsKeyLabel(state: DesktopSettingsSecretState): string {
@@ -47,23 +42,27 @@ export function openAIDecisionsIdProblem(value: string): string | undefined {
  */
 export function OpenAIDecisionsScreen(props: {
   snapshot: DesktopSettingsSnapshot;
+  desktopApi?: DesktopApi;
   saving: boolean;
   onSave: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
-  onReplaceSecret: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
+  onReplaceSecret?: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
 }) {
   const settings = props.snapshot.models.openaiDecisions;
   const accountIds: DesktopOpenAIDecisionsSettings = {
     ...(settings?.organizationId ? { organizationId: settings.organizationId } : {}),
     ...(settings?.projectId ? { projectId: settings.projectId } : {}),
+    ...(settings?.apiKeyId ? { apiKeyId: settings.apiKeyId } : {}),
   };
-  // Every save sends the whole section, so an id edit keeps the switch.
+  // Every save sends the whole section, so an id edit keeps the switch and key binding.
   const ids: DesktopOpenAIDecisionsSettings = {
     ...(settings?.enabled === false ? { enabled: false } : {}),
     ...accountIds,
   };
   const keyState = openAIDecisionsKeyState(props.snapshot);
   const enabled = openAIDecisionsEnabled(props.snapshot);
+  const legacyConfigured = Boolean(props.snapshot.apiKeys?.legacySlots.openaiDecisions);
   return (
     <SettingsSectionStack paneId="models-openai-decisions" aria-label="OpenAI Decisions settings">
       <SettingsPanelHead
@@ -86,14 +85,20 @@ export function OpenAIDecisionsScreen(props: {
             sub="Agents can register and run decisions on OpenAI. Turning this off keeps the saved key and IDs."
             onChange={async (next) => await props.onSave({ ...accountIds, ...(next ? {} : { enabled: false }) })}
           />
-          <SecretField
+          <ApiKeyPicker
             label="API key"
             sub="An OpenAI platform API key from a project that can call POST /v1/decisions. Signing in to ChatGPT or Codex does not provide one. Each run bills that API project, not your subscription."
-            secret="openaiDecisionsApiKey"
-            state={keyState}
+            feature="openai_decisions"
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            selectedKeyId={settings?.apiKeyId}
+            envOverrideName="PWRAGENT_OPENAI_DECISIONS_API_KEY"
+            envOverrideActive={keyState.source === "env"}
+            legacyConfigured={legacyConfigured}
             disabled={props.saving}
-            onClearSecret={props.onClearSecret}
-            onReplaceSecret={props.onReplaceSecret}
+            onApplySnapshot={props.onApplySnapshot}
+            onClearLegacy={() => props.onClearSecret("openaiDecisionsApiKey")}
+            onSelectKeyId={async (apiKeyId) => await props.onSave({ ...ids, apiKeyId })}
           />
           <DraftTextField
             label="Project ID"

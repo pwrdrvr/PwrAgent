@@ -17,8 +17,18 @@ import { repositoryUrl } from "../pr-status/forge-tool-contract";
  * The wait ends when every check on that commit has finished.
  */
 
+/** Optional cache controls for merge-build REST GETs. */
+export type MergeBuildGetOptions = {
+  /** Bypass any TTL-cached entry and fetch a fresh response from the forge. */
+  bypassCache?: boolean;
+  /** Invoked when a read was served from a cached entry rather than a fresh forge request. */
+  onCacheHit?: () => void;
+  /** Deadline for optional workflow metadata. */
+  signal?: AbortSignal;
+};
+
 /** One admitted forge REST GET, relative to the API root. */
-export type MergeBuildGet = (repository: ForgeRepository, path: string) => Promise<unknown>;
+export type MergeBuildGet = (repository: ForgeRepository, path: string, options?: MergeBuildGetOptions) => Promise<unknown>;
 
 export type MergeBuildTarget = {
   repository: ForgeRepository;
@@ -43,6 +53,114 @@ export const MERGE_BUILD_NO_CHECKS_MS = 20 * 60_000;
 export const MERGE_BUILD_GONE_CHECKS = 3;
 /** Any failure that lasts this long ends the wait, so no wait polls forever. */
 export const MERGE_BUILD_UNREADABLE_MS = 24 * 60 * 60_000;
+/** Post-merge builds cannot decide within the first minute, so poll every 60 s for ten minutes, then every 2 min. */
+export const MERGE_BUILD_POLL_FAST_MS = 60_000;
+export const MERGE_BUILD_POLL_SLOW_MS = 120_000;
+export const MERGE_BUILD_READ_CACHE_TTL_MS = 55_000;
+const MERGE_BUILD_READ_CACHE_MAX_ENTRIES = 256;
+
+export function mergeBuildPollDelay(firstCheckedAt: number, now: number): number {
+  return now - firstCheckedAt < 10 * 60_000 ? MERGE_BUILD_POLL_FAST_MS : MERGE_BUILD_POLL_SLOW_MS;
+}
+
+const IMMUTABLE_GITHUB_COMPARE_PATTERN = /\/compare\/[0-9a-f]{40}(?:[0-9a-f]{24})?\.\.\.[0-9a-f]{40}(?:[0-9a-f]{24})?(?:\?|$)/i;
+const IMMUTABLE_GITLAB_MERGE_BASE_PATTERN = /\/repository\/merge_base\?refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?&refs%5B%5D=[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+function isImmutableAncestryPath(path: string): boolean {
+  return IMMUTABLE_GITHUB_COMPARE_PATTERN.test(path) || IMMUTABLE_GITLAB_MERGE_BASE_PATTERN.test(path);
+}
+
+/**
+ * Coalesces duplicate merge-build reads across concurrent or back-to-back
+ * merged PRs watching the same `(repository, sha)` or branch head. Mutable
+ * reads stay cached just under one poll interval so a single watch still
+ * refreshes every tick, and immediately expire if the wall clock jumps
+ * backward; SHA-to-SHA ancestry checks are immutable. Callers that would act
+ * terminally on a cached branch head re-read with `bypassCache: true`.
+ * Rejected reads are never cached.
+ */
+export class MergeBuildReadCache {
+  private readonly entries = new Map<string, { value: unknown; storedAt: number; expiresAt: number; seq: number }>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private generation = 0;
+  private dispatchSeq = 0;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {
+    this.ttlMs = options.ttlMs ?? MERGE_BUILD_READ_CACHE_TTL_MS;
+    this.maxEntries = options.maxEntries ?? MERGE_BUILD_READ_CACHE_MAX_ENTRIES;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  wrap(get: MergeBuildGet): MergeBuildGet {
+    return (repository, path, options) => this.read(repository, path, get, options);
+  }
+
+  read(repository: ForgeRepository, path: string, get: MergeBuildGet, options?: MergeBuildGetOptions): Promise<unknown> {
+    const key = `${repository.provider}:${repository.host.toLowerCase()}/${repository.owner.toLowerCase()}/${repository.repo.toLowerCase()}:${path}`;
+    const bypass = options?.bypassCache === true;
+    const now = this.now();
+    if (!bypass) {
+      const cached = this.entries.get(key);
+      if (cached) {
+        const fresh = cached.expiresAt === Number.POSITIVE_INFINITY
+          || (cached.storedAt <= now && cached.expiresAt > now);
+        if (fresh) {
+          this.entries.delete(key);
+          this.entries.set(key, cached);
+          options?.onCacheHit?.();
+          return Promise.resolve(cached.value);
+        }
+        this.entries.delete(key);
+      }
+      const existing = this.inFlight.get(key);
+      if (existing) return existing;
+    } else {
+      this.entries.delete(key);
+    }
+    const generation = this.generation;
+    const seq = ++this.dispatchSeq;
+    const immutable = isImmutableAncestryPath(path);
+    const pending = Promise.resolve().then(() => options?.signal ? get(repository, path, { signal: options.signal }) : get(repository, path)).then((value) => {
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      if (generation === this.generation) {
+        const current = this.entries.get(key);
+        if (!current || current.seq <= seq) {
+          const storedAt = this.now();
+          this.entries.delete(key);
+          this.entries.set(key, {
+            value,
+            storedAt,
+            expiresAt: immutable ? Number.POSITIVE_INFINITY : storedAt + this.ttlMs,
+            seq,
+          });
+          while (this.entries.size > this.maxEntries) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest === undefined) break;
+            this.entries.delete(oldest);
+          }
+        }
+      }
+      return value;
+    }, (error) => {
+      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      throw error;
+    });
+    if (!bypass || !this.inFlight.has(key)) {
+      this.inFlight.set(key, pending);
+    }
+    return pending;
+  }
+
+  clear(): void {
+    this.generation += 1;
+    this.entries.clear();
+    this.inFlight.clear();
+  }
+}
+
 /** Checks run at most 2 min apart; a longer gap starts a new failure streak. */
 const STREAK_GAP_MS = 15 * 60_000;
 /** Up to 300 check runs on one commit. */
@@ -54,9 +172,14 @@ const CANCELLED = new Set(["cancelled", "canceled", "stale"]);
 const SKIPPED = new Set(["skipped"]);
 const PASSED = new Set(["success", "neutral"]);
 
+function optionalRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
 function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("The forge returned an invalid object.");
-  return value as Record<string, unknown>;
+  const row = optionalRecord(value);
+  if (!row) throw new Error("The forge returned an invalid object.");
+  return row;
 }
 
 function list(value: unknown): Record<string, unknown>[] {
@@ -92,7 +215,9 @@ export function mergeCommitOf(details: { mergeCommitSha?: string; detailsUnavail
   throw Object.assign(new Error("The forge has not reported the merge commit."), { code: "not_found" });
 }
 
-type Check = { name: string; url: string; state: "passed" | "failed" | "cancelled" | "skipped" | "running" | "queued" };
+type FailedCheck = NonNullable<ThreadDependencyMergeBuildObservation["failedChecks"]>[number];
+type WorkflowRun = NonNullable<FailedCheck["workflowRun"]>;
+type Check = FailedCheck & { state: "passed" | "failed" | "cancelled" | "skipped" | "running" | "queued" };
 
 /**
  * Every check on the merge commit, in the one vocabulary
@@ -115,7 +240,8 @@ export async function readMergeBuild(get: MergeBuildGet, target: MergeBuildTarge
     : undefined;
   for (;;) {
     const sha = follow?.sha ?? target.mergeCommitSha;
-    const checks = target.repository.provider === "gitlab" ? await readGitlabPipelines(get, target, sha) : await readGithubChecks(get, target, sha);
+    const checks = target.repository.provider === "gitlab" ? await readGitlabPipelines(get, target, sha)
+      : await readGithubChecks(get, target, sha);
     const observation = observe(target, checks, now, follow);
     if (observation.conclusion !== "cancelled" || (follow?.count ?? 0) >= THREAD_DEPENDENCY_MERGE_BUILD_MAX_FOLLOWS || !target.baseBranch) {
       return observation;
@@ -132,17 +258,17 @@ export async function readMergeBuild(get: MergeBuildGet, target: MergeBuildTarge
   }
 }
 
-/**
- * The target branch's head, when it is newer than `sha` and contains the
- * merge commit. Asked only when a build was cancelled, so at most a few times
- * per merge.
- */
-async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<string | undefined> {
+async function readBranchHeadForMerge(
+  get: MergeBuildGet,
+  target: MergeBuildTarget,
+  sha: string,
+  options?: MergeBuildGetOptions,
+): Promise<string | undefined> {
   const { repository, mergeCommitSha, baseBranch } = target;
   if (!baseBranch) return undefined;
   if (repository.provider === "gitlab") {
     const project = `projects/${encodeURIComponent(`${repository.owner}/${repository.repo}`)}`;
-    const branch = record(await get(repository, `${project}/repository/branches/${encodeURIComponent(baseBranch)}`));
+    const branch = record(await get(repository, `${project}/repository/branches/${encodeURIComponent(baseBranch)}`, options));
     const head = commitId(record(branch.commit ?? {}).id);
     if (!head || head === sha) return undefined;
     const query = new URLSearchParams();
@@ -153,11 +279,27 @@ async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget,
     return commitId(base.id) === mergeCommitSha ? head : undefined;
   }
   const repo = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
-  const branch = record(await get(repository, `${repo}/branches/${encodeURIComponent(baseBranch)}`));
+  const branch = record(await get(repository, `${repo}/branches/${encodeURIComponent(baseBranch)}`, options));
   const head = commitId(record(branch.commit ?? {}).sha);
   if (!head || head === sha) return undefined;
   const compare = record(await get(repository, `${repo}/compare/${encodeURIComponent(mergeCommitSha)}...${encodeURIComponent(head)}?per_page=1`));
   return compare.status === "ahead" ? head : undefined;
+}
+
+/**
+ * The target branch's head, when it is newer than `sha` and contains the
+ * merge commit. Asked only when a build was cancelled, so at most a few times
+ * per merge. If a cached branch head would stop following (because it matches
+ * `sha` or no longer contains the merge), re-reads fresh from the forge before
+ * giving up.
+ */
+async function readNewerBranchHead(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<string | undefined> {
+  let fromCache = false;
+  const head = await readBranchHeadForMerge(get, target, sha, {
+    onCacheHit: () => { fromCache = true; },
+  });
+  if (head || !fromCache) return head;
+  return await readBranchHeadForMerge(get, target, sha, { bypassCache: true });
 }
 
 /** The forge answered that a ref, or a comparison of two, does not exist. */
@@ -170,10 +312,84 @@ function commitId(value: unknown): string | undefined {
   return typeof value === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value) ? value.toLowerCase() : undefined;
 }
 
+function githubId(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Accept run links only for this repository. Job links keep their original destination. */
+function githubWorkflowUrl(repoUrl: string, url: string): string | undefined {
+  const prefix = `${repoUrl}/actions/runs/`;
+  if (!url.toLowerCase().startsWith(prefix.toLowerCase())) return undefined;
+  const match = url.slice(prefix.length).match(/^([1-9]\d{0,15})(?:\/attempts\/[1-9]\d*)?(?:\/job\/[1-9]\d*)?\/?$/);
+  const id = githubId(Number(match?.[1]));
+  return id ? `${prefix}${id}` : undefined;
+}
+
+export const MERGE_BUILD_WORKFLOW_DETAILS_MS = 750;
+
+/** Optional report enrichment for a settled failure. The poller delivers it outside its read loop. */
+export function readMergeBuildWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository,
+  observation: ThreadDependencyMergeBuildObservation, previous?: ThreadDependencyMergeBuildObservation):
+  Promise<ThreadDependencyMergeBuildObservation> | undefined {
+  const { failedChecks, mergeCommitSha } = observation;
+  const sha = observation.followedSha ?? mergeCommitSha;
+  const startedAt = observation.followedAt ?? observation.mergedAt
+    ?? (previous?.mergeCommitSha === mergeCommitSha ? previous?.mergedAt : undefined);
+  if (repository.provider !== "github" || observation.conclusion !== "failure" || !sha || startedAt === undefined
+    || observation.checkedAt - startedAt < MERGE_BUILD_SETTLE_MS
+    || !failedChecks?.some((check) => check.workflowRun || check.githubCheckSuiteId)) return undefined;
+  return enrichGithubWorkflowDetails(get, repository, observation, sha, failedChecks);
+}
+
+async function enrichGithubWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository,
+  observation: ThreadDependencyMergeBuildObservation, sha: string, failed: FailedCheck[]): Promise<ThreadDependencyMergeBuildObservation> {
+  const repoPath = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
+  const path = `${repoPath}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`;
+  const controller = new AbortController();
+  const deadline = Promise.withResolvers<undefined>();
+  const timer = setTimeout(() => {
+    deadline.resolve(undefined);
+    controller.abort();
+  }, MERGE_BUILD_WORKFLOW_DETAILS_MS);
+  timer.unref?.();
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = optionalRecord(await Promise.race([get(repository, path, { signal: controller.signal }), deadline.promise]));
+  } catch {
+    return observation;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!Array.isArray(body?.workflow_runs)) return observation;
+  const byUrl = new Map<string, WorkflowRun>();
+  const bySuite = new Map<number, WorkflowRun>();
+  const repoUrl = repositoryUrl(repository);
+  const headSha = sha.toLowerCase();
+  for (const value of body.workflow_runs.slice(0, 100)) {
+    const row = optionalRecord(value);
+    const id = githubId(row?.id);
+    if (!row || !id || commitId(row.head_sha) !== headSha) continue;
+    const url = `${repoUrl}/actions/runs/${id}`;
+    const name = label(row.name);
+    const event = label(row.event, 40);
+    const run = { url, ...name ? { name } : {}, ...event ? { event } : {} };
+    byUrl.set(url, run);
+    const suite = githubId(row.check_suite_id);
+    if (suite) bySuite.set(suite, run);
+  }
+  const failedChecks = failed.map((check) => {
+    const run = check.workflowRun ? byUrl.get(check.workflowRun.url) : bySuite.get(check.githubCheckSuiteId ?? 0);
+    return run ? { ...check, workflowRun: run } : check;
+  });
+  return { ...observation, failedChecks };
+}
+
 async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sha: string): Promise<Check[]> {
   const { repository } = target;
-  const commit = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}/commits/${encodeURIComponent(sha)}`;
-  const fallback = `${repositoryUrl(repository)}/commit/${sha}`;
+  const repoPath = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}`;
+  const commit = `${repoPath}/commits/${encodeURIComponent(sha)}`;
+  const repoUrl = repositoryUrl(repository);
+  const fallback = `${repoUrl}/commit/${sha}`;
   const checks: Check[] = [];
   for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
     const body = record(await get(repository, `${commit}/check-runs?filter=latest&per_page=100&page=${page}`));
@@ -181,13 +397,25 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
     for (const row of rows) {
       const status = typeof row.status === "string" ? row.status : "queued";
       const conclusion = typeof row.conclusion === "string" ? row.conclusion : undefined;
-      checks.push({
+      const check: Check = {
         name: label(row.name) ?? "check",
         url: link(row.html_url ?? row.details_url, fallback),
         state: status !== "completed" ? (status === "in_progress" ? "running" : "queued") : classify(conclusion ?? "unknown"),
-      });
+      };
+      if (check.state === "failed" && optionalRecord(row.app)?.slug === "github-actions") {
+        const workflowUrl = githubWorkflowUrl(repoUrl, check.url) ?? githubWorkflowUrl(repoUrl, link(row.details_url, fallback));
+        if (workflowUrl) check.workflowRun = { url: workflowUrl };
+        const suite = githubId(optionalRecord(row.check_suite)?.id);
+        if (suite) check.githubCheckSuiteId = suite;
+      }
+      checks.push(check);
     }
     if (rows.length < 100 || typeof body.total_count !== "number" || checks.length >= body.total_count) break;
+  }
+  // A merge build never decides while any check run is still queued or running,
+  // so defer the combined commit-status read until check runs finish.
+  if (checks.some((check) => check.state === "running" || check.state === "queued")) {
+    return checks;
   }
   // Commit statuses from other CI systems. The combined endpoint lists the
   // latest status per context.
@@ -238,7 +466,9 @@ function observe(target: MergeBuildTarget, checks: Check[], now: number,
   };
   const finished = counts.running === 0 && counts.queued === 0;
   const failedChecks = checks.filter((check) => check.state === "failed").slice(0, MAX_FAILED_CHECKS)
-    .map(({ name, url }) => ({ name, url }));
+    .map(({ name, url, workflowRun, githubCheckSuiteId }) => ({
+      name, url, ...workflowRun ? { workflowRun } : {}, ...githubCheckSuiteId ? { githubCheckSuiteId } : {},
+    }));
   return {
     mergeCommitSha: target.mergeCommitSha,
     ...target.baseBranch ? { baseBranch: target.baseBranch } : {},
@@ -328,9 +558,76 @@ export function describeMergeBuildObservation(observation: ThreadDependencyMerge
       .filter(([, count]) => count > 0).map(([name, count]) => `${count} ${name}`);
     lines.push(`  Checks: ${parts.length ? parts.join(", ") : "none reported"}`);
   }
-  for (const check of observation.failedChecks ?? []) lines.push(`  Failed check: ${check.name}; ${check.url}`);
+  lines.push(...describeMergeBuildFailedChecks(observation));
   if (observation.error) lines.push(`  Last check failed: ${observation.error}`);
   return lines;
+}
+
+export function mergeBuildFailedCheckGroups(observation: ThreadDependencyMergeBuildObservation): { heading: string; jobs: string[] }[] {
+  const groups = new Map<string | undefined, FailedCheck[]>();
+  for (const check of observation.failedChecks ?? []) {
+    const key = check.workflowRun?.url;
+    const group = groups.get(key);
+    if (group) group.push(check);
+    else groups.set(key, [check]);
+  }
+  return [...groups.values()].map((group) => {
+    const run = group[0]!.workflowRun;
+    return {
+      heading: run
+        ? `${run.name ?? "GitHub Actions run"}${run.event ? ` (${run.event})` : ""}: ${run.url}`
+        : "Workflow unknown",
+      jobs: group.map((check) => `    - ${check.name}: ${check.url}`),
+    };
+  });
+}
+
+/** Include a heading only with a complete job link and reserve room for the omitted count. */
+export function formatMergeBuildFailedChecks(groups: ReturnType<typeof mergeBuildFailedCheckGroups>, total: number,
+  maxLength = Number.POSITIVE_INFINITY): string[] {
+  const lines: string[] = [];
+  let length = 0;
+  let shown = 0;
+  const omittedLine = (count: number) => `  ${count} more failed ${count === 1 ? "check" : "checks"}`;
+  for (const { heading, jobs } of groups) {
+    let nextHeading = `  ${heading}`;
+    for (const job of jobs) {
+      const addition = (nextHeading ? nextHeading.length + 1 : 0) + job.length;
+      const omitted = total - shown - 1;
+      const reserve = omitted > 0 ? omittedLine(omitted).length + 1 : 0;
+      if (length + addition + (lines.length ? 1 : 0) + reserve > maxLength) continue;
+      if (nextHeading) lines.push(nextHeading);
+      lines.push(job);
+      length += addition + (shown ? 1 : 0);
+      nextHeading = "";
+      shown++;
+    }
+  }
+  if (total > shown && length + (lines.length ? 1 : 0) + omittedLine(total - shown).length <= maxLength) {
+    lines.push(omittedLine(total - shown));
+  }
+  return lines;
+}
+
+function describeMergeBuildFailedChecks(observation: ThreadDependencyMergeBuildObservation): string[] {
+  return formatMergeBuildFailedChecks(mergeBuildFailedCheckGroups(observation), observation.checks?.failed ?? 0);
+}
+
+/** Diagnostic instructions shared by single and coalesced failure wakes. */
+export function mergeBuildFailureGuidance(evidence: readonly ThreadDependencyEvidence[]): string[] {
+  const failed = evidence.filter((entry) => entry.condition.when === "merge_build" && entry.state === "failed");
+  return [
+    ...failed.some(({ mergeBuild }) => mergeBuild?.conclusion === "failure" && !mergeBuild.error)
+      ? [
+        "Report what failed in each workflow run. Inspect the linked jobs' steps and logs. If they show that an aggregate check reported another job's failure, name the aggregate and cite the underlying job separately from failures in other runs.",
+        "If CI passed on the PR head, check whether a comparable job ran there. Compare its workflow and inputs with the job on the observed target-branch commit and the previous target-branch build. A comparable passing job supports hypotheses such as an interaction with changes already on the target branch or a difference in the push workflow. Attribute a cause only when evidence confirms it, and label any remaining hypothesis as unconfirmed.",
+        "Make repairs in a new branch and PR only if the operator already authorized that.",
+      ]
+      : [],
+    ...failed.some(({ mergeBuild }) => mergeBuild?.followedSha)
+      ? ["A newer push cancelled the merge commit's own build, so the followed checks are from a later commit on the branch. A failure may come from a change pushed after this merge."]
+      : [],
+  ];
 }
 
 /**

@@ -144,6 +144,21 @@ for (const count of [32, 64]) {
   });
 }
 
+it.each(["settledChildCount", "snoozedChildCount"] as const)("restores a tray when a turn clears its last child's %s", (field) => {
+  const [root, parent] = population(2);
+  const row = { ...parent!, [field]: 1 };
+  const entry: NavigationQueryEntry = { row, placement: { kind: "child", parent: root!.ref }, orderKey: "0" };
+  const children = resource("children", { kind: "children", directoryKey: "a", parent: root!.ref }, [entry]);
+  const resources = new Map([[children.id, children]]);
+  const key = threadSummaryIdentityKey(row);
+  const params = { resources, threadsByKey: new Map([[key, row]]) };
+  const before = projectPagedDirectoryChildren(undefined, params);
+  expect(before.children.get("a")!.ordinaryChildCounts.get(key)).toBe(0);
+  children.state.page = { ...children.state.page!, entries: [{ ...entry, row: { ...row, [field]: 0 } }] };
+  const after = projectPagedDirectoryChildren(before, params);
+  expect(after.children.get("a")!.ordinaryChildCounts.get(key)).toBe(1);
+});
+
 it("admits a previously missing parent bucket in owner order and releases removed directory scopes", () => {
   const rows = population(4);
   const page = resource("children", { kind: "children", directoryKey: "a", parent: rows[0]!.ref }, [

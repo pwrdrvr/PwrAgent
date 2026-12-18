@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  readBackendSummariesRefreshDetail,
+} from "../../lib/useBackendSummaries";
 
 /**
  * Settings-screen display order. Gemini CLI sorts last: Google withdrew CLI
@@ -83,7 +86,10 @@ export function useAcpAgentCatalog(
         setLoaded(true);
       }
     };
-    const onSummariesRefreshed = (): void => {
+    const onSummariesRefreshed = (event: Event): void => {
+      if (readBackendSummariesRefreshDetail(event)?.provider === "codex") {
+        return;
+      }
       void read();
     };
     window.addEventListener(

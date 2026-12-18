@@ -6,10 +6,9 @@ import { DesktopConfigStore } from "./desktop-config-store";
 
 let desktopConfigStore: DesktopConfigStore | undefined;
 
-export function initializeDesktopConfigStore(options?: {
-  /** Retires legacy keys whose release series has passed; see `LEGACY_SETTINGS_RETIREMENTS`. */
-  appVersion?: string;
-}): DesktopConfigStore {
+export function initializeDesktopConfigStore(
+  options?: Pick<ConstructorParameters<typeof DesktopConfigStore>[0], "appVersion" | "applyProviderModelDefaults" | "onboardingCompletedByHost">,
+): DesktopConfigStore {
   if (!desktopConfigStore) {
     const bootstrap = getAppStateMode() === "bootstrap";
     const configPath = bootstrap
@@ -32,6 +31,9 @@ export function initializeDesktopConfigStore(options?: {
     }
     desktopConfigStore = new DesktopConfigStore({
       configPath,
+      appVersion: options?.appVersion,
+      applyProviderModelDefaults: options?.applyProviderModelDefaults,
+      onboardingCompletedByHost: options?.onboardingCompletedByHost,
       storage: createDesktopConfigSnapshotStorage(),
       onDiagnostic: (event) => {
         log.debug("config-store-operation", event);

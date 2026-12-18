@@ -1,11 +1,18 @@
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import { useNavigationSelectedDetail } from "../../lib/useNavigationSelectedDetail";
-import { useState } from "react";
-import { claudeSubAgentTranscriptThreadIdForMonitor } from "@pwragent/shared/subagent-kind";
+import { memo, useId, useState } from "react";
+import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
+import {
+  CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  claudeSubAgentTranscriptThreadIdForMonitor,
+} from "@pwragent/shared/subagent-kind";
 import { SubAgentsIcon } from "../../icons";
+import { formatBackendLabel } from "../../lib/backend-label";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
+import { useSubAgentActivities } from "../../lib/sub-agent-activity";
+import { SubAgentActivityLine } from "../../components/SubAgentActivityLine";
 
 type NativeSubAgentsDisclosureProps = {
   compact?: boolean;
@@ -18,21 +25,9 @@ type NativeSubAgentsDisclosureProps = {
   thread: NavigationPresentedThread;
 };
 
-/**
- * The parent row's existing disclosure owns all child content. Native Codex
- * workers occupy one child slot, so they do not inflate ordinary thread rows
- * while still remaining reachable from their parent.
- *
- * A child thread's own workers do not count here: they render inside the tray
- * this count opens, under the child row that owns them, so they can never be
- * the reason the tray exists.
- */
-export function getSubthreadDisclosureCount(
-  thread: NavigationPresentedThread,
-  ordinaryChildCount: number,
-  scopedOrdinaryChildCount?: number,
-): number {
-  return (scopedOrdinaryChildCount ?? thread.ordinaryChildCount ?? ordinaryChildCount) + (thread.nativeSubAgentGroupPresent ?? Boolean(thread.codexNativeSubAgents?.length) ? 1 : 0);
+export function hasNativeSubAgents(thread: NavigationPresentedThread): boolean {
+  return (thread.nativeSubAgentCount ?? thread.codexNativeSubAgents?.length ?? 0) > 0
+    || thread.nativeSubAgentGroupPresent === true;
 }
 
 /** The ordinary child-section preference remains authoritative. */
@@ -46,7 +41,7 @@ const CLAUDE_DEFAULT_AGENT_TYPE = "general-purpose";
 // The group draws native workers only; the thread's other card history stays unread.
 const NATIVE_SUB_AGENT_COLLECTIONS = ["codexNativeSubAgents"] as const;
 
-export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps) {
+export const NativeSubAgentsDisclosure = memo(function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps) {
   const [expanded, setExpanded] = useState(false);
   const desktopApi = useDesktopApi();
   const openSubAgentTranscriptWindow = desktopApi?.openSubAgentTranscriptWindow;
@@ -56,14 +51,25 @@ export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps)
       ownerInstanceId: target?.scope === "remote" ? target.instanceId : undefined } : undefined });
   const nativeSubAgents = detail.state?.detail?.thread?.codexNativeSubAgents ?? props.thread.codexNativeSubAgents ?? [];
   const count = props.thread.nativeSubAgentCount ?? nativeSubAgents.length;
-
+  const activities = useSubAgentActivities(desktopApi, threadSummaryIdentityKey(props.thread));
+  const activityIdPrefix = useId();
 
   if (count === 0 && !props.thread.nativeSubAgentGroupPresent) {
     return null;
   }
 
   const claude = props.thread.source === "claude";
-  const harnessLabel = claude ? "Claude" : "native Codex";
+  const acp = isAcpBackendId(props.thread.source);
+  const harnessLabel = claude
+    ? "Claude"
+    : acp
+      ? formatBackendLabel(props.thread.source)
+      : "native Codex";
+  const listHarnessLabel = claude
+    ? "Claude"
+    : acp
+      ? formatBackendLabel(props.thread.source)
+      : "Native Codex";
   const activeCount = nativeSubAgents.filter(
     (subAgent) => subAgent.threadStatus === "active",
   ).length;
@@ -120,23 +126,43 @@ export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps)
         <div
           className="native-subagents__list"
           role="list"
-          aria-label={`${props.thread.source === "claude" ? "Claude" : "Native Codex"} sub-agents for ${props.thread.title}`}
+          aria-label={`${listHarnessLabel} sub-agents for ${props.thread.title}`}
         >
-          {nativeSubAgents.map((subAgent) => {
+          {nativeSubAgents.map((subAgent, index) => {
             // A Claude row's nickname is its agent type, which most share
             // ("general-purpose"), so the row names its task instead and
-            // keeps a type that tells it apart as the role.
-            const label = claude ? subAgent.title : subAgent.agentNickname ?? subAgent.title;
+            // keeps a type that tells it apart as the role. ACP rows carry
+            // their role/description in `title` and distinct agent type in
+            // `agentRole`.
+            const label = claude || acp
+              ? subAgent.title || subAgent.agentNickname || subAgent.threadId
+              : subAgent.agentNickname ?? subAgent.title;
             const role = claude
               ? subAgent.agentNickname && subAgent.agentNickname !== CLAUDE_DEFAULT_AGENT_TYPE
                 ? subAgent.agentNickname
                 : undefined
-              : subAgent.agentRole;
+              : acp
+                ? subAgent.agentRole
+                  ?? (subAgent.agentNickname
+                    && subAgent.agentNickname !== label
+                    && subAgent.agentNickname !== CLAUDE_DEFAULT_AGENT_TYPE
+                    ? subAgent.agentNickname
+                    : undefined)
+                : subAgent.agentRole;
             // A Claude sub-agent is a task in its parent's session, not a
             // thread; its transcript is read from the parent by the task id.
+            // ACP native sub-agents do not yet expose a separate transcript.
             const transcriptThreadId = claude
               ? claudeSubAgentTranscriptThreadIdForMonitor(subAgent.threadId, props.thread.id)
               : props.thread.source === "codex" ? subAgent.threadId : undefined;
+            // What a working sub-agent is doing now, keyed by its card. A
+            // Claude or ACP row is its card; a Codex row names the worker
+            // thread its card is named for.
+            const monitorId = props.thread.source === "codex"
+              ? `${CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}${subAgent.threadId}`
+              : subAgent.threadId;
+            const activity = subAgent.threadStatus === "active" ? activities.get(monitorId) : undefined;
+            const activityId = activity ? `${activityIdPrefix}-activity-${index}` : undefined;
             const content = (
               <>
                 {subAgent.threadStatus === "active" ? (
@@ -146,16 +172,29 @@ export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps)
                     role="img"
                   />
                 ) : null}
-                <span className="native-subagents__agent-label">{label}</span>
-                {role ? (
-                  <span className="native-subagents__agent-role">{role}</span>
-                ) : null}
+                <span className="native-subagents__agent-text">
+                  <span className="native-subagents__agent-line">
+                    <span className="native-subagents__agent-label">{label}</span>
+                    {role ? (
+                      <span className="native-subagents__agent-role">{role}</span>
+                    ) : null}
+                  </span>
+                  {activity ? (
+                    <span className="native-subagents__agent-activity" id={activityId}>
+                      <SubAgentActivityLine activity={activity} />
+                    </span>
+                  ) : null}
+                </span>
               </>
             );
             if (!transcriptThreadId) {
               return (
                 <div key={subAgent.threadId} role="listitem">
-                  <span className="native-subagents__agent native-subagents__agent--static" title={subAgent.title}>
+                  <span
+                    aria-describedby={activityId}
+                    className="native-subagents__agent native-subagents__agent--static"
+                    title={subAgent.title}
+                  >
                     {content}
                   </span>
                 </div>
@@ -164,6 +203,7 @@ export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps)
             return (
               <div key={subAgent.threadId} role="listitem">
                 <button
+                  aria-describedby={activityId}
                   aria-label={`Open transcript for ${label}`}
                   className="native-subagents__agent"
                   disabled={!openSubAgentTranscriptWindow}
@@ -192,4 +232,4 @@ export function NativeSubAgentsDisclosure(props: NativeSubAgentsDisclosureProps)
       ) : null}
     </div>
   );
-}
+});

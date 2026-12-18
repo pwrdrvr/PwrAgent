@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  automaticProviderMonitorModel,
+  CAPTURE_HELPER_IDS,
+  getHelperModelDefinition,
   HELPER_MODEL_DEFINITIONS,
   HELPER_MODEL_IDS,
   helperChoiceBackend,
@@ -192,11 +195,29 @@ describe("helper model reasoning", () => {
 });
 
 describe("helper model catalog", () => {
-  it("defines every helper once, with Codex first", () => {
+  it("defines every helper once and uses the Claude backend for Claude capture by default", () => {
     expect(HELPER_MODEL_DEFINITIONS.map((definition) => definition.id))
       .toEqual([...HELPER_MODEL_IDS]);
     for (const definition of HELPER_MODEL_DEFINITIONS) {
-      expect(definition.backends[0]).toBe("codex");
+      expect(definition.backends[0]).toBe(definition.id === "token_miser_capture_claude" ? "claude" : "codex");
     }
+    expect(CAPTURE_HELPER_IDS["acp:opencode"]).toBe("token_miser_capture_opencode");
+    expect(getHelperModelDefinition("token_miser_capture_codex").label)
+      .toBe("Token Miser v2 · Codex threads");
+    expect(getHelperModelDefinition("token_miser_capture_claude").label)
+      .toBe("Token Miser v2 · Claude threads");
+    expect(getHelperModelDefinition("token_miser_capture_antigravity").label)
+      .toBe("Token Miser v2 · Antigravity threads");
+    expect(getHelperModelDefinition("token_miser_capture_opencode").label)
+      .toBe("Token Miser v2 · OpenCode threads");
   });
+});
+
+it("selects Gemini Hydrogen on either side of the parent in the live monitor catalog", () => {
+  const other = ["gemini-4-neon", "other-hydrogen", "gemini-pro-orchestrator", "claude-opus-5-5"];
+  expect(automaticProviderMonitorModel(catalog(...other))).toBeUndefined();
+  for (let index = 0; index <= other.length; index++) {
+    expect(automaticProviderMonitorModel(catalog(...other.toSpliced(index, 0, "gemini-4-hydrogen"))))
+      .toBe("gemini-4-hydrogen");
+  }
 });

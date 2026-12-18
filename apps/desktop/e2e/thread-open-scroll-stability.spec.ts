@@ -146,7 +146,7 @@ async function selectCompanionThread(page: Page, transcript: Locator) {
   ).toHaveCount(0);
 }
 
-async function selectLongThread(page: Page, transcript: Locator) {
+async function selectLongThread(page: Page, transcript: Locator, savedEntryId: string) {
   await page
     .getByRole("button", { name: /Long scroll stability thread/i })
     .first()
@@ -158,8 +158,8 @@ async function selectLongThread(page: Page, transcript: Locator) {
     })
   ).toBeVisible();
   await expect(
-    transcript.getByText("Long thread message 180: final transcript marker.")
-  ).toBeVisible();
+    transcript.locator(`[data-entry-id="${savedEntryId}"]`)
+  ).toBeInViewport();
   await expect(
     transcript.getByText(
       "Short companion thread message 20: top viewport marker."
@@ -237,16 +237,22 @@ test("opens a long transcript without drift and restores saved scroll positions 
           320,
           Math.floor(currentMetrics.maxScrollTop / 3)
         );
-        const savedViewport = await setTranscriptScrollTop(
-          list,
-          targetScrollTop
-        );
-
-        await expect
-          .poll(async () =>
-            await list.evaluate((element) => Math.round(element.scrollTop))
-          )
-          .toBe(savedViewport.scrollTop);
+        await setTranscriptScrollTop(list, targetScrollTop);
+        // Crossing the virtual window mounts and measures the new rows. Save
+        // the message at the reading line once that layout has settled.
+        const savedRow = await list.evaluate(async (element) => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const top = element.getBoundingClientRect().top;
+          const row = Array.from(element.querySelectorAll<HTMLElement>("[data-entry-id]")).find(item => {
+            const rect = item.getBoundingClientRect();
+            return rect.bottom >= top + 32 && rect.top < top + element.clientHeight;
+          });
+          if (!row?.dataset.entryId) throw new Error("No message in saved viewport");
+          return { id: row.dataset.entryId, offset: row.getBoundingClientRect().top - top };
+        });
+        const savedMetrics = await readScrollMetrics(list);
+        expect(savedMetrics.scrollTop).toBeGreaterThan(0);
+        expect(savedMetrics.distanceFromBottom).toBeGreaterThan(24);
 
         await selectCompanionThread(app.window, transcript);
         await expect
@@ -264,20 +270,16 @@ test("opens a long transcript without drift and restores saved scroll positions 
         expectStableSeries(topSeries, "companion-thread saved top viewport");
         expect(Math.max(...topSeries)).toBeLessThanOrEqual(4);
 
-        await selectLongThread(app.window, transcript);
+        await selectLongThread(app.window, transcript, savedRow.id);
 
         const restoredSeries = await collectScrollSamples(list);
         expectStableSeries(restoredSeries, "long-thread middle viewport restore");
 
+        const restoredOffset = await list.locator(`[data-entry-id="${savedRow.id}"]`).evaluate(row =>
+          row.getBoundingClientRect().top - row.closest(".transcript-list__items")!.getBoundingClientRect().top,
+        );
+        expect(Math.abs(restoredOffset - savedRow.offset)).toBeLessThanOrEqual(4);
         const restoredMetrics = await readScrollMetrics(list);
-        expect(
-          Math.abs(restoredMetrics.scrollTop - savedViewport.scrollTop)
-        ).toBeLessThanOrEqual(4);
-        expect(
-          Math.abs(
-            restoredMetrics.distanceFromBottom - savedViewport.distanceFromBottom
-          )
-        ).toBeLessThanOrEqual(4);
         expect(restoredMetrics.scrollTop).toBeLessThan(
           restoredMetrics.maxScrollTop - 24
         );
@@ -425,7 +427,7 @@ test("jump-to-latest reaches the bottom on one click and stays pinned as content
 
   try {
     const transcript = app.window.getByRole("region", { name: "Transcript" });
-    await selectLongThread(app.window, transcript);
+    await selectLongThread(app.window, transcript, "long-message-180");
 
     const list = app.window.locator(".transcript-list__items");
     const jumpToLatest = app.window.getByRole("button", {
@@ -514,6 +516,31 @@ test("jump-to-latest reaches the bottom on one click and stays pinned as content
         timeout: 1000,
       })
       .toBeLessThanOrEqual(4);
+    await expect(jumpToLatest).toHaveCount(0);
+
+    // Assigning scrollTop does not cancel Chromium's keyboard smooth scroll:
+    // the rest of a PageUp still arrives after the jump. Click while that
+    // animation runs; the jump must hold the bottom once scrolling settles.
+    await list.press("PageUp");
+    await list.evaluate(async (element) => {
+      const button = () => element.parentElement?.querySelector<HTMLButtonElement>(
+        "button[aria-label='Jump to latest message']"
+      );
+      for (let frame = 0; !button(); frame += 1) {
+        if (frame >= 120) throw new Error("PageUp never showed Jump to latest");
+        await new Promise(requestAnimationFrame);
+      }
+      button()!.click();
+      let stableFrames = 0;
+      let scrollTop = element.scrollTop;
+      for (let frame = 0; stableFrames < 10; frame += 1) {
+        if (frame >= 240) throw new Error("Transcript scrolling never settled");
+        await new Promise(requestAnimationFrame);
+        stableFrames = element.scrollTop === scrollTop ? stableFrames + 1 : 0;
+        scrollTop = element.scrollTop;
+      }
+    });
+    expect(await distanceFromTranscriptBottom(list)).toBeLessThanOrEqual(1);
     await expect(jumpToLatest).toHaveCount(0);
   } finally {
     await app.close();

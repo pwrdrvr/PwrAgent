@@ -589,7 +589,8 @@ export class MessagingStore {
   async findActivePendingIntentsForRequest(params: {
     backend: MessagingBindingRecord["backend"];
     threadId: MessagingBindingRecord["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<MessagingPendingIntentRecord[]> {
     const now = params.now ?? Date.now();
@@ -597,12 +598,20 @@ export class MessagingStore {
       Object.values(data.pendingIntents)
         .filter((intent) => {
           const requestContext = intent.intent.requestContext;
-          return (
-            intent.expiresAt > now &&
-            requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId &&
-            requestContext.requestId === params.requestId
-          );
+          if (
+            intent.expiresAt <= now
+            || requestContext?.backend !== params.backend
+            || requestContext.threadId !== params.threadId
+          ) {
+            return false;
+          }
+          if (params.requestId && requestContext.requestId === params.requestId) {
+            return true;
+          }
+          if (params.elicitationId && requestContext.elicitationId === params.elicitationId) {
+            return true;
+          }
+          return false;
         })
         .sort((a, b) => b.createdAt - a.createdAt)
         .map((intent) => structuredClone(intent)),
@@ -651,22 +660,32 @@ export class MessagingStore {
     backend: MessagingBindingRecord["backend"];
     threadId: MessagingBindingRecord["threadId"];
   }): Promise<string[]> {
+    return await this.deletePendingIntentsForThreads([params]);
+  }
+
+  async deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: MessagingBindingRecord["backend"];
+      threadId: MessagingBindingRecord["threadId"];
+    }>,
+  ): Promise<string[]> {
+    if (threads.length === 0) return [];
+    const threadKeys = new Set(threads.map((thread) => `${thread.backend}\0${thread.threadId}`));
     return await this.withData((data) => {
       const bindingIds = new Set(
         Object.values(data.bindings)
-          .filter((binding) => {
-            if (binding.threadId !== params.threadId) return false;
-            return !binding.backend || binding.backend === params.backend;
-          })
+          .filter((binding) => (binding.backend
+            ? threadKeys.has(`${binding.backend}\0${binding.threadId}`)
+            : threads.some((thread) => thread.threadId === binding.threadId)))
           .map((binding) => binding.id),
       );
       const removed: string[] = [];
       for (const [intentId, intent] of Object.entries(data.pendingIntents)) {
         const requestContext = intent.intent.requestContext;
         if (
-          (requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId) ||
-          (intent.bindingId && bindingIds.has(intent.bindingId))
+          (requestContext?.backend && requestContext.threadId
+            && threadKeys.has(`${requestContext.backend}\0${requestContext.threadId}`))
+          || (intent.bindingId && bindingIds.has(intent.bindingId))
         ) {
           delete data.pendingIntents[intentId];
           removed.push(intentId);
@@ -793,6 +812,7 @@ export class MessagingStore {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined> {
     const channelKey = buildMessagingConversationKey(params.channel);
@@ -803,6 +823,7 @@ export class MessagingStore {
           .filter(
             (handle) =>
               handle.handle === params.handle &&
+              (params.nonce === undefined || handle.nonce === params.nonce) &&
               handle.expiresAt > now &&
               (handle.audience === "conversation" || handle.allowedActorIds.includes(params.actorId)) &&
               buildMessagingConversationKey(handle.channel) === channelKey,
@@ -810,6 +831,15 @@ export class MessagingStore {
           .sort((a, b) => b.updatedAt - a.updatedAt)[0],
       ),
     );
+  }
+
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    return await this.withData((data) => {
+      const record = data.callbackHandles[id];
+      if (!record || record.nonce !== nonce) return false;
+      delete record.nonce;
+      return true;
+    });
   }
 
   async deleteCallbackHandle(id: string): Promise<void> {
@@ -991,6 +1021,7 @@ function sanitizeBinding(binding: MessagingBindingRecord): MessagingBindingRecor
     authorizedActorIds: [...new Set(binding.authorizedActorIds)],
     monitorSurface: sanitizeSurfaceRef(binding.monitorSurface),
     pinnedStatusSurface: sanitizeSurfaceRef(binding.pinnedStatusSurface),
+    pinnedTodoSurface: sanitizeSurfaceRef(binding.pinnedTodoSurface),
     privateReplyContinuation: binding.privateReplyContinuation
       ? {
           ...binding.privateReplyContinuation,
@@ -1022,6 +1053,7 @@ function sanitizeBinding(binding: MessagingBindingRecord): MessagingBindingRecor
         ? binding.statusPresentation
         : undefined,
     statusSurface: sanitizeSurfaceRef(binding.statusSurface),
+    todoSurface: sanitizeSurfaceRef(binding.todoSurface),
     targetKind: normalizeMessagingBindingTargetKind(binding.targetKind),
   };
 }

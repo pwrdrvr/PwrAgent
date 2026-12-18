@@ -1,5 +1,6 @@
 import type { ThreadModelSettings } from "./thread-model-settings";
 import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
+import type { AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
 import type { TurnEventObservers } from "./turn-event-observer";
 import type { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
@@ -24,7 +25,10 @@ import type { ArchiveCleanupCheckpointStorage, TaskMonitorWakeStorage } from "..
 import type { RestartDispatchPlanOptions } from "./restart-continuation-gate";
 import type { CodexModelProviderCatalog } from "./codex-model-provider-catalog";
 import type { CodexProviderCatalogRetry, CodexProviderCatalogRetryTimer } from "./codex-provider-catalog-retry";
-import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
+import type {
+  CodexModelProviderSettings,
+  OpenCodeVaultProviderEndpoint,
+} from "@pwragent/shared/codex-model-providers";
 import type { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import type { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import type { RetainedOwnerThreadStorage } from "@pwragent/owner-core/retained-owner-thread-storage";
@@ -56,8 +60,10 @@ import type { ThreadSearchService } from "../thread-search/thread-search-service
 import type { PwrAgentAppManagementHandler } from "../agent-tools/pwragent-app-agent-tools";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import type { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
+import type { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
+import type { BoundedCommandCaller } from "../token-miser/bounded-command";
+import type { BoundedCommandHelper } from "../token-miser/bounded-command-helper";
 import type { TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
-import type { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
 import type { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
 import type { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -79,6 +85,10 @@ import type { BackendModelCatalog } from "./backend-model-catalog";
 import type { CodexEnvironmentCommandRunner } from "./codex-environment-runtime";
 import type { CodexEnvironmentHydrationStoreLike } from "../storage/codex-environment-hydration-store";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
 import type { QueuedMessageTitler } from "./queued-message-title";
 import type {
   BackendClient,
@@ -92,6 +102,7 @@ import type {
 } from "./backend-registry-types";
 
 export type DesktopBackendRegistryOptions = {
+  turnRouting?: import("../turn-routing").TurnRoutingService;
   handlers?: RegistryHandlers;
   ownerAdmission?: ThreadOwnerAdmission;
   getThreadArchivePolicy?: () => DesktopThreadArchivePolicy;
@@ -109,6 +120,7 @@ export type DesktopBackendRegistryOptions = {
   acpAgentStore?: AcpBackendAdapterOptions["acpAgentStore"];
   acpRolloutStore?: AcpBackendAdapterOptions["acpRolloutStore"];
   acpSessionStore?: AcpSessionStoreLike | null;
+  acpQuotaHoldStorage?: AcpQuotaHoldStorage;
   acpAvailableCommandsStore?: AcpAvailableCommandsStorage | null;
   providerThreadSnapshotStore?: ProviderThreadSnapshotStorage | null;
   retainedOwnerThreadStorage?: RetainedOwnerThreadStorage | null;
@@ -152,7 +164,7 @@ export type DesktopBackendRegistryOptions = {
   isCodexBootstrapDeferred?: () => boolean;
   isBootstrapMode?: () => boolean;
   resolveCodexDefaultModeRequestUserInput?: () => boolean;
-  resolveCodexToolDiscovery?: () => boolean;
+  resolveCodexAgentToolsMcp?: () => boolean;
   /** Legacy injection accepted for older callers; runMode owns routing. */
   resolveManagedReviewEnabled?: () => boolean;
   resolveDefaultPrAutoDispatchEnabled?: () => boolean;
@@ -171,6 +183,8 @@ export type DesktopBackendRegistryOptions = {
   resolveCodexFastAllowed?: () => boolean;
   resolveCodexLocalModelIds?: () => string[];
   resolveCodexModelProviders?: () => CodexModelProviderSettings[];
+  /** Standalone vault entries OpenCode runs as providers, by classified id. */
+  resolveOpenCodeVaultProviders?: () => OpenCodeVaultProviderEndpoint[];
   resolveCodexModelProviderKeys?: () => Promise<Record<string, string>>;
   /** Test seam for provider model discovery; never the network in Vitest. */
   codexModelProviderFetch?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -179,6 +193,8 @@ export type DesktopBackendRegistryOptions = {
   /** Test seam: the timer of the retry after a failed provider read. */
   codexProviderCatalogRetryTimer?: CodexProviderCatalogRetryTimer;
   resolvePdfAnalysisEnabled?: () => boolean;
+  tokenMiserStore?: TokenMiserStore;
+  resolveTokenMiserBoundedCommands?: () => boolean;
   resolveTokenMiserEnabled?: () => boolean;
   resolveTokenMiserPollingReviewsEnabled?: () => boolean;
   /** Test seam: how long an ACP session idles before it is closed. */
@@ -223,6 +239,7 @@ export type DesktopBackendRegistryOptions = {
   };
 
 export interface RegistryDependencies {
+  routingTools?: import("../agent-tools/pwragent-turn-routing-agent-tools").RoutingTools;
   handlers: RegistryHandlers;
   context: RegistryContext;
   turnEventObservers: TurnEventObservers;
@@ -255,7 +272,7 @@ export interface RegistryDependencies {
   correspondenceStore: ThreadCorrespondenceStore;
   pendingEnvironmentLaunchStore: PendingEnvironmentLaunchStore;
   resolveCodexDefaultModeRequestUserInputFn: () => boolean;
-  resolveCodexToolDiscoveryFn: () => boolean;
+  resolveCodexAgentToolsMcpFn: () => boolean;
   resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   resolveProviderModelDefaultsFn: () => Record<
     string,
@@ -271,10 +288,15 @@ export interface RegistryDependencies {
   >;
   resolveCodexLocalModelIdsFn: () => string[];
   resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   resolveCodexModelProviderKeysFn: () => Promise<Record<string, string>>;
   resolveCodexFastAllowedFn: () => boolean;
   resolvePdfAnalysisEnabledFn: () => boolean;
   acpSessionIdleCloseMs: number;
+  resolveTokenMiserBoundedCommands: () => boolean;
+  resolveBoundedCommandHelper: (caller: BoundedCommandCaller) => BoundedCommandHelper | undefined;
+  flushBoundedCommandDecisionsUsageFn?: () => Promise<void>;
+  closeBoundedCommandDecisionsUsageFn?: () => Promise<void>;
   resolveTokenMiserEnabledFn: () => boolean;
   resolveTokenMiserDefaultEnabledFn: () => boolean;
   resolveTokenMiserPollingReviewsEnabledFn: () => boolean;
@@ -293,15 +315,16 @@ export interface RegistryDependencies {
     codexEnv: NodeJS.ProcessEnv;
   }>;
   codexEnvironmentCommandEnv?: NodeJS.ProcessEnv;
+  resolveCodexEnvironmentCommandEnv?: () => Promise<NodeJS.ProcessEnv>;
   localFilePrivateStorageRoots: readonly string[];
   codexClient: BackendClient;
   tokenMiserDiagnostics?: TokenMiserDiagnostics;
   tokenMiserStore?: TokenMiserStore;
   tokenMiserService?: TokenMiserService;
+  automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
   tokenMiserHookBridge?: TokenMiserHookBridge;
   tokenMiserCodeModeReducerDescriptorPath?: string;
   tokenMiserStateDir?: string;
-  tokenMiserPluginManager?: TokenMiserPluginManager;
   acpWorktreeRepositoryResolver: (
     cwd: string,
     options?: { fresh?: boolean },
@@ -315,7 +338,7 @@ export interface RegistryDependencies {
   worktreeArchiveService: WorktreeArchiveService;
   worktreeRecoveryService: WorktreeRecoveryService;
   pdfToolMcpServer?: AgentToolMcpServerLike;
-  claudeAgentToolMcpServer?: AgentToolMcpServerLike;
+  agentToolMcpServer?: AgentToolMcpServerLike;
   claudeBackend: ClaudeBackend;
   acpBackend: AcpBackendAdapter;
   providerRuntimeFingerprints?: Readonly<Record<ProviderId, string>>;
@@ -335,6 +358,10 @@ export interface RegistryDependencies {
   modelCatalog: BackendModelCatalog;
   queuedMessageTitler: QueuedMessageTitler;
   threadTurnQueue: ThreadTurnQueue;
+  providerConcurrencyScheduler: ProviderConcurrencyScheduler;
+  providerConcurrencyAdmissionListeners: Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >;
   isCodexBootstrapDeferredFn: () => boolean;
   isBootstrapModeFn: () => boolean;
   planLimits: PlanLimitStore;

@@ -7,7 +7,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { useThreadLinks } from "../../lib/thread-links";
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
-import { TranscriptImageTile } from "./TranscriptMessage";
+import { TranscriptImageGrid } from "./TranscriptImageTile";
 import { openImageGallery } from "./ImageGalleryLayer";
 
 /** Rich input inspection uses the same Markdown, image and navigation primitives as history. */
@@ -23,15 +23,37 @@ export function TurnInputContent(props: {
   // them, as a sent message's images page in the transcript. The window's
   // gallery holds its own copy, so sending the message (which removes this
   // view) leaves an open lightbox where it is.
-  const images: AppServerThreadImagePart[] = props.imageParts
-    ?? props.input.flatMap((item) => item.type === "image"
-      ? [{ type: "image" as const, url: item.url, alt: item.name ?? "Attached image" }]
-      : []);
-  const openImage = (index: number) => openImageGallery({
-    items: images.map((image) => ({ src: image.url, alt: image.alt ?? "Attached image" })),
-    index,
-    ...(props.onFallbackFocus ? { onFallbackFocus: props.onFallbackFocus } : {}),
-  });
+  const hasResolvedImageParts = Boolean(props.imageParts && props.imageParts.length > 0);
+  const images: AppServerThreadImagePart[] =
+    hasResolvedImageParts
+      ? props.imageParts!
+      : props.input.flatMap((item) =>
+          item.type === "image"
+            ? [{ type: "image" as const, url: item.url, alt: item.name ?? "Attached image" }]
+            : [],
+        );
+  const nonImageItems = props.input.filter(
+    (item): item is Exclude<AppServerTurnInputItem, { type: "image" }> => {
+      if (item.type === "image") {
+        return false;
+      }
+      if (hasResolvedImageParts && item.type === "localImage") {
+        return false;
+      }
+      if (item.type === "text" && item.text.trim() === "") {
+        return false;
+      }
+      return true;
+    },
+  );
+  const openImage = (target: AppServerThreadImagePart) => {
+    const index = Math.max(0, images.indexOf(target));
+    openImageGallery({
+      items: images.map((image) => ({ src: image.url, alt: image.alt ?? "Attached image" })),
+      index,
+      ...(props.onFallbackFocus ? { onFallbackFocus: props.onFallbackFocus } : {}),
+    });
+  };
   const links = useThreadLinks();
   const source = props.origin?.sourceThread;
   const link = source
@@ -42,36 +64,30 @@ export function TurnInputContent(props: {
       {link && links ? (
         <ThreadChip link={link} onOpen={links.show} fallbackLabel={source?.title} />
       ) : null}
-      {props.input.map((item, index) => {
-        if (item.type === "text") {
-          return <ThreadMarkdown key={index} text={item.text} desktopApi={props.desktopApi} />;
-        }
-        if (props.imageParts && (item.type === "image" || item.type === "localImage")) {
-          return null;
-        }
-        if (item.type === "image") {
-          const imageIndex = props.input
-            .slice(0, index)
-            .filter((candidate) => candidate.type === "image").length;
-          return <TranscriptImageTile
-            key={index}
-            imagePart={images[imageIndex]!}
-            imageNumber={index + 1}
-            onOpenImage={() => openImage(imageIndex)}
+      {images.length > 0 ? (
+        <div className="turn-input-content__media">
+          <TranscriptImageGrid
+            align="start"
             desktopApi={props.desktopApi}
-          />;
-        }
-        return <div key={index}>{item.name ?? (item.type === "file" ? "Attached file" : item.path)}</div>;
-      })}
-      {props.imageParts?.map((image, index) => (
-        <TranscriptImageTile
-          key={`image:${index}`}
-          imagePart={image}
-          imageNumber={index + 1}
-          onOpenImage={() => openImage(index)}
-          desktopApi={props.desktopApi}
-        />
-      ))}
+            images={images}
+            onOpenImage={openImage}
+          />
+        </div>
+      ) : null}
+      {nonImageItems.length > 0 ? (
+        <div className="turn-input-content__body">
+          {nonImageItems.map((item, index) => {
+            if (item.type === "text") {
+              return <ThreadMarkdown key={index} text={item.text} desktopApi={props.desktopApi} />;
+            }
+            return (
+              <div key={index}>
+                {item.name ?? (item.type === "file" ? "Attached file" : item.path)}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -23,6 +23,10 @@ import type { ArchiveCleanupCheckpointStore } from "../../state/archive-cleanup-
  * The test file must mock `node:fs/promises` so that `realpath` and `stat`
  * consult its `ArchiveFleetFs` for paths under `/contrived` (see
  * archive-cleanup-scaling.test.ts).
+ *
+ * A Claude or ACP row's repository resolves to none, as the real
+ * `acpWorktreeRepositoryResolver` would for a `/contrived` path, without
+ * the real filesystem walk.
  */
 export type ArchiveFleetFs = {
   removed: Set<string>;
@@ -139,13 +143,15 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
     return { ...row, linkedDirectories: [toplevel ? worktree(cwd, toplevel) : { id: cwd, kind: "local" as const, label: "repo", path: cwd }] };
   }));
   const listPage = async (params: {
-    archived: boolean; cursor?: string; limit: number; checkpoint: () => Promise<void>;
+    archived: boolean; cwd?: string; cursor?: string; limit: number; checkpoint: () => Promise<void>;
     directoryObservations?: Map<string, Promise<unknown>>;
     directoryFilter?: (cwd: string | undefined) => Promise<boolean>;
     sortKey?: "created_at" | "updated_at";
   }) => {
     counts.providerPages += 1;
-    const all = [...fleet.rows.values()].filter((row) => row.archived === params.archived);
+    const all = [...fleet.rows.values()].filter((row) =>
+      row.archived === params.archived
+      && (!params.cwd || row.thread.projectKey === params.cwd));
     if (params.sortKey === "updated_at") all.sort((left, right) => right.updatedAt - left.updatedAt);
     const offset = Number(params.cursor ?? 0);
     const page = all.slice(offset, offset + params.limit);
@@ -161,7 +167,9 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
       row.updatedAt = (clock += 1);
       return { threadId };
     }),
-    listThreads: vi.fn(async () => { throw new Error("Aggregate discovery is outside the archive budget."); }),
+    listThreads: vi.fn(async (_params?: { archived?: boolean; enrichDirectories?: boolean }): Promise<AppServerThreadSummary[]> => {
+      throw new Error("Aggregate discovery is outside the archive budget.");
+    }),
     listArchiveCleanupThreadsPage: vi.fn(listPage),
     archiveCleanupRecencyReads: true,
     readArchiveCleanupThreadSummary: vi.fn(async (threadId: string) => {
@@ -264,6 +272,11 @@ export function buildFleetRegistry(fs: ArchiveFleetFs, fleet: Fleet, checkpoint:
   vi.spyOn(claudeStore, "list").mockImplementation(async () => { counts.claudeLists += 1; return []; });
   const registry = createDesktopBackendRegistry({ codexClient: client as never, overlayStore: store as never,
     claudeBackendOptions: { store: claudeStore }, archiveCleanupCheckpointStore: checkpoint,
+    // A Claude or ACP row's cwd resolves through this, not the simulated
+    // enrichment above. The real resolver walks the real filesystem for a
+    // `.git` that no `/contrived` path has, in wall-clock time the fake
+    // timers driving the queue cannot advance; it answers no repository.
+    acpWorktreeRepositoryResolver: async () => undefined,
     runtimeInstanceId: options.instanceId ?? "scaling-fixture", resolveLiveProfileRuntimeInstanceIds: () => [options.instanceId ?? "scaling-fixture"],
     worktreeArchiveService: { archive } as never, threadTitleGenerationService: null });
   const receiveProviderNotification = async (notification: AppServerNotification) => {

@@ -242,4 +242,77 @@ describe("DataTooltipLayer", () => {
       expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     });
   });
+  it("opens a clipped-only tooltip only while its text is cut short", async () => {
+    let clipped = false;
+    const scrollWidth = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.hasAttribute("data-tooltip-clip") && clipped ? 240 : 120;
+      });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(120);
+    render(
+      <>
+        <DataTooltipLayer />
+        <div
+          data-testid="row"
+          className="tooltip-target"
+          data-tooltip="feat/a-branch-name-longer-than-its-row"
+          data-tooltip-if-clipped=""
+        >
+          <span data-tooltip-clip="">feat/a-branch-name-longer-than-its-row</span>
+        </div>
+      </>,
+    );
+    const row = screen.getByTestId("row");
+
+    // Whole on screen: the tooltip would only repeat it.
+    enter(row);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    leave(row);
+
+    clipped = true;
+    enter(row);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("feat/a-branch-name-longer-than-its-row");
+    expect(scrollWidth).toHaveBeenCalled();
+
+    // Rewritten to a name that fits while it shows: it would only repeat the row.
+    clipped = false;
+    act(() => {
+      row.setAttribute("data-tooltip", "feat/short");
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    });
+  });
+
+  it("lays out an identifier tooltip only when the control opts in", async () => {
+    const branch = "fix/nightly-zig-0-15-linker-flags-for-cross-compiled-macos-arm64-targets";
+    render(<>
+      <span className="tooltip-target" data-testid="prose" data-tooltip="Copy the branch name">Copy</span>
+      <span className="tooltip-target" data-testid="branch" data-tooltip={branch} data-tooltip-format="identifier">
+        fix/nightly…
+      </span>
+      <DataTooltipLayer />
+    </>);
+    const prose = screen.getByTestId("prose");
+    const identifier = screen.getByTestId("branch");
+
+    enter(prose);
+    expect(screen.getByRole("tooltip").querySelector(".identifier-tooltip")).toBeNull();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Copy the branch name");
+
+    enter(identifier, prose);
+    const tooltip = screen.getByRole("tooltip");
+    // Drawn as filled lines; described as the whole value, once.
+    expect([...tooltip.querySelectorAll(".identifier-tooltip__line")].map((line) => line.textContent)).toEqual([
+      "fix/nightly-zig-0-15-linker-flags-for-cross-compiled-",
+      "macos-arm64-targets",
+    ]);
+    expect(identifier).toHaveAccessibleDescription(branch);
+
+    // Dropping the format while it shows goes back to the prose rules.
+    act(() => identifier.removeAttribute("data-tooltip-format"));
+    await waitFor(() => {
+      expect(screen.getByRole("tooltip").querySelector(".identifier-tooltip")).toBeNull();
+    });
+  });
 });

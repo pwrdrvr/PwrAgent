@@ -1,6 +1,7 @@
 import { TOOL_DETAILS_UNAVAILABLE_LABEL } from "@pwragent/shared/tool-activity-burst";
 import {
   type AppServerNotification,
+  type AppServerThreadActivityEntry,
   type AppServerThreadImagePart,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -22,17 +23,32 @@ import {
   readAcpToolInvocation,
   readAcpWebFetchUrl,
   readAcpWebSearch,
+  unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
+import { isGrokExitPlanCall } from "./grok-exit-plan.js";
 import { extractAcpToolImageParts } from "./acp-tool-images.js";
 import { type ReadAcpFileEditOptions, readAcpFileEdit } from "./acp-file-edit.js";
 import { type AcpFileRead, fileBaseName, readAcpFileRead } from "./acp-file-read.js";
+import {
+  formatAcpInvokeSubAgentLabel,
+  readAcpInvokeSubAgentDetails,
+} from "./acp-subagents.js";
 import {
   foldAcpTurnUsage,
   readAcpUsageEnvelope,
   type AcpTokenUsage,
   type AcpUsageEnvelope,
 } from "./acp-usage.js";
+import {
+  parseAcpCompactionUpdate,
+  parseAcpNoticeUpdate,
+  parseAcpUsageUpdateCost,
+  parseAcpV2PlanUpdate,
+  parseAcpV2TerminalUpdate,
+  type AcpUsageCost,
+} from "./acp-protocol-schemas.js";
 
 /**
  * Turns an ACP provider's model retries into the stream-notice signals Codex
@@ -137,6 +153,7 @@ export class AcpLiveToolUpdateResolver {
   private readonly fileReads = new Map<string, AcpFileRead>();
   private readonly toolImages = new Map<string, AppServerThreadImagePart[]>();
   private readonly toolImageUrls = new Map<string, Set<string>>();
+  private readonly terminalMetadata = new Map<string, { command?: string; cwd?: string }>();
 
   resolve(params: {
     backendId: string;
@@ -204,7 +221,10 @@ export class AcpLiveToolUpdateResolver {
       this.fileReads.set(key, fileRead);
       resolvedFileReads.set(resolved, fileRead);
     }
-    const incomingImages = extractAcpToolImageParts(params.update, readString(resolved, "title"));
+    const incomingImages = extractAcpToolImageParts(
+      params.update,
+      unwrapAutomaticAcpTitle(readString(resolved, "title")),
+    );
     let mergedImages = this.toolImages.get(key);
     if (incomingImages.length > 0) {
       let seen = this.toolImageUrls.get(key);
@@ -270,6 +290,66 @@ export class AcpLiveToolUpdateResolver {
     return updates;
   }
 
+  resolveTerminalUpdate(params: {
+    backendId: string;
+    threadId: string;
+    turnId?: string;
+    update: Record<string, unknown>;
+  }): Record<string, unknown> {
+    if (readKind(params.update) !== "terminal_update") {
+      return params.update;
+    }
+    const parsed = parseAcpV2TerminalUpdate(params.update);
+    if (!parsed || parsed.kind !== "terminal_update") {
+      return params.update;
+    }
+    const key = [
+      params.backendId,
+      params.threadId,
+      params.turnId ?? "no-turn",
+      parsed.terminalId,
+    ].join("\0");
+    const previous = this.terminalMetadata.get(key);
+    const command =
+      parsed.command === undefined
+        ? previous?.command
+        : (parsed.command ?? undefined);
+    const cwd =
+      parsed.cwd === undefined
+        ? previous?.cwd
+        : (parsed.cwd ?? undefined);
+    const isTerminal =
+      (parsed.exitCode !== undefined && parsed.exitCode !== null)
+      || Boolean(parsed.signal);
+    if (isTerminal) {
+      this.terminalMetadata.delete(key);
+    } else if (command || cwd) {
+      this.terminalMetadata.delete(key);
+      this.terminalMetadata.set(key, {
+        ...(command ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+      });
+      while (this.terminalMetadata.size > 512) {
+        const oldest = this.terminalMetadata.keys().next().value;
+        if (typeof oldest !== "string") {
+          break;
+        }
+        this.terminalMetadata.delete(oldest);
+      }
+    }
+    if (
+      (parsed.command !== undefined || !command)
+      && (parsed.cwd !== undefined || !cwd)
+    ) {
+      return params.update;
+    }
+    return {
+      ...params.update,
+      ...(parsed.command === undefined && command ? { command } : {}),
+      ...(parsed.cwd === undefined && cwd ? { cwd } : {}),
+    };
+  }
+
   clearTurn(params: {
     backendId: string;
     threadId: string;
@@ -307,6 +387,11 @@ export class AcpLiveToolUpdateResolver {
         this.toolImageUrls.delete(key);
       }
     }
+    for (const key of this.terminalMetadata.keys()) {
+      if (key.startsWith(`${prefix}\0`)) {
+        this.terminalMetadata.delete(key);
+      }
+    }
   }
 
   clear(): void {
@@ -317,6 +402,7 @@ export class AcpLiveToolUpdateResolver {
     this.fileReads.clear();
     this.toolImages.clear();
     this.toolImageUrls.clear();
+    this.terminalMetadata.clear();
   }
 
   private rememberTerminalUpdate(key: string, update: Record<string, unknown>): void {
@@ -371,6 +457,13 @@ export function acpToolUpdateNotifications(params: {
     }
   }
 
+  // Grok proposes its plan by calling exit_plan_mode; the plan itself is
+  // rebuilt in the transcript. Messaging reads it from there once it sees a
+  // call that proposes one, as it does after Codex's and Claude's plan items.
+  if (isGrokExitPlanCall(params.update)) {
+    item.proposesPlan = true;
+  }
+
   const method = isTerminalToolStatus(item.status) ? "item/completed" : "item/started";
   return [
     {
@@ -382,6 +475,231 @@ export function acpToolUpdateNotifications(params: {
       },
     } as AppServerNotification,
   ];
+}
+
+/**
+ * Translate ACP v2 live session updates (`notice`, `compaction_update`,
+ * `plan_update`, `terminal_update`) into normalized `AppServerNotification`s
+ * so Messaging and live subscribers receive them during active turns instead
+ * of waiting for Desktop replay.
+ */
+export function acpLiveUpdateNotifications(params: {
+  vendorTaskActivity?: AppServerThreadActivityEntry;
+  threadId: string;
+  turnId?: string;
+  update: Record<string, unknown>;
+}): AppServerNotification[] {
+  const kind = readKind(params.update);
+
+  const task = params.vendorTaskActivity;
+  if (task) {
+    const detail = task.details[0];
+    const command = detail?.command;
+    const output = command ? command.output : detail?.label !== task.summary ? detail?.label : undefined;
+    return [{
+      method: task.status === "in_progress" ? "item/started" : "item/completed",
+      params: {
+        threadId: params.threadId,
+        ...(task.turn ? { turnId: task.turn.id } : {}),
+        item: {
+          id: task.id, type: "commandExecution", toolName: "background_task",
+          command: command?.displayCommand ?? task.summary, status: task.status,
+          ...(command?.cwd ? { cwd: command.cwd } : {}),
+          ...(command?.exitCode !== undefined ? { exitCode: command.exitCode } : {}),
+          ...(output ? { data: { output } } : {}),
+        },
+      },
+    }];
+  }
+
+  if (kind === "notice") {
+    const notice = parseAcpNoticeUpdate(params.update);
+    if (!notice) {
+      return [];
+    }
+    const hasDistinctDescription = Boolean(
+      notice.description
+      && notice.description.trim()
+      && notice.description.trim() !== notice.title.trim(),
+    );
+    const message = hasDistinctDescription
+      ? `${notice.title}: ${notice.description!.trim()}`
+      : notice.title;
+    const isWarningOrError =
+      notice.severity === "warning" || notice.severity === "error";
+    return [
+      {
+        method: "warning",
+        params: {
+          threadId: params.threadId,
+          message,
+          ...(!isWarningOrError ? { presentation: "activity-only" as const } : {}),
+        },
+      },
+    ];
+  }
+
+  if (kind === "compaction_update") {
+    const compaction = parseAcpCompactionUpdate(params.update);
+    if (!compaction || compaction.kind !== "compaction_update") {
+      return [];
+    }
+    const itemId = `acp-compaction:${params.threadId}:${compaction.compactionId}`;
+    const status: "in_progress" | "completed" | "failed" | "cancelled" =
+      compaction.status === "completed"
+        ? "completed"
+        : compaction.status === "failed"
+          ? "failed"
+          : compaction.status === "cancelled"
+            ? "cancelled"
+            : "in_progress";
+    const title =
+      status === "completed"
+        ? "Compacted context"
+        : status === "failed"
+          ? "Context compaction failed"
+          : status === "cancelled"
+            ? "Context compaction stopped"
+            : "Compacting context";
+    const method = status === "in_progress" ? "item/started" : "item/completed";
+    const notifications: AppServerNotification[] = [
+      {
+        method,
+        params: {
+          threadId: params.threadId,
+          ...(params.turnId ? { turnId: params.turnId } : {}),
+          item: {
+            id: itemId,
+            type: "contextCompaction",
+            status,
+            title,
+            ...(compaction.error ? { error: compaction.error } : {}),
+            ...(compaction.summaryText ? { summary: compaction.summaryText } : {}),
+          },
+        },
+      } as AppServerNotification,
+    ];
+    if (status === "completed") {
+      notifications.push({
+        method: "thread/compacted",
+        params: {
+          threadId: params.threadId,
+          itemId,
+        },
+      });
+    }
+    return notifications;
+  }
+
+  if (kind === "plan_update") {
+    if (!params.turnId) {
+      return [];
+    }
+    const parsed = parseAcpV2PlanUpdate(params.update);
+    if (!parsed || parsed.kind !== "plan_update") {
+      return [];
+    }
+    if (parsed.planType === "items") {
+      const steps = parsed.entries.map((entry) => ({
+        step: entry.content,
+        status: (
+          entry.status === "in_progress" || entry.status === "completed"
+            ? entry.status
+            : "pending"
+        ) as "pending" | "in_progress" | "completed",
+      }));
+      if (steps.length === 0) {
+        return [];
+      }
+      return [
+        {
+          method: "turn/plan/updated",
+          params: {
+            threadId: params.threadId,
+            turnId: params.turnId,
+            plan: { steps },
+          },
+        },
+      ];
+    }
+    if (parsed.planType === "markdown") {
+      const explanation = parsed.content.trim();
+      if (!explanation) {
+        return [];
+      }
+      return [
+        {
+          method: "turn/plan/updated",
+          params: {
+            threadId: params.threadId,
+            turnId: params.turnId,
+            plan: { explanation, steps: [] },
+          },
+        },
+      ];
+    }
+    return [
+      {
+        method: "turn/plan/updated",
+        params: {
+          threadId: params.threadId,
+          turnId: params.turnId,
+          plan: { explanation: parsed.uri, steps: [] },
+        },
+      },
+    ];
+  }
+
+  if (kind === "terminal_update") {
+    const parsed = parseAcpV2TerminalUpdate(params.update);
+    if (!parsed || parsed.kind !== "terminal_update") {
+      return [];
+    }
+    const id = `acp-terminal:${params.threadId}:${parsed.terminalId}`;
+    const parsedCommand =
+      typeof parsed.command === "string" && parsed.command.trim()
+        ? unwrapAutomaticAcpCommand(parsed.command.trim())
+        : undefined;
+    const command = parsedCommand ?? "Terminal";
+    const cwd =
+      typeof parsed.cwd === "string" && parsed.cwd.trim()
+        ? parsed.cwd.trim()
+        : undefined;
+    const rawOutput =
+      typeof parsed.outputBase64 === "string"
+        ? Buffer.from(parsed.outputBase64, "base64").toString("utf8")
+        : undefined;
+    const output = sanitizeAcpToolOutput(rawOutput);
+    const status: "in_progress" | "completed" | "failed" =
+      parsed.exitCode !== undefined && parsed.exitCode !== null
+        ? (parsed.exitCode === 0 ? "completed" : "failed")
+        : parsed.signal
+          ? "failed"
+          : "in_progress";
+    const method = status === "in_progress" ? "item/started" : "item/completed";
+    return [
+      {
+        method,
+        params: {
+          threadId: params.threadId,
+          ...(params.turnId ? { turnId: params.turnId } : {}),
+          item: {
+            id,
+            type: "commandExecution",
+            toolName: "terminal",
+            status,
+            command,
+            commandSource: "shell",
+            ...(cwd ? { cwd } : {}),
+            ...(output ? { data: { output } } : {}),
+            ...(typeof parsed.exitCode === "number" ? { exitCode: parsed.exitCode } : {}),
+          },
+        },
+      } as AppServerNotification,
+    ];
+  }
+
+  return [];
 }
 
 export function acpUsageNotification(params: {
@@ -417,9 +735,9 @@ export function acpUsageNotification(params: {
  * Read how many tokens an ACP update says are in context, in either shape an
  * agent reports it:
  *
- *  - Standard ACP `usage_update`: `used` of `size` tokens. The optional
- *    cumulative `cost` is not surfaced yet. Kimi Code 2.0.0 sends this after
- *    the prompt response, so it must not require a live turn.
+ *  - Standard ACP `usage_update`: `used` of `size` tokens, plus optional
+ *    cumulative `cost` (`{ amount, currency }`). Kimi Code 2.0.0 sends this
+ *    after the prompt response, so it must not require a live turn.
  *  - Grok Build's xAI extension: every `session/update` envelope carries the
  *    session's current context size as `_meta.totalTokens` (the client folds
  *    envelope `_meta` into the update). The window size is not on the update;
@@ -427,11 +745,25 @@ export function acpUsageNotification(params: {
  *    Values seen before the first model call of a session omit the system
  *    prompt and tools, then match the request once a call completes.
  */
+export function readAcpUsageCost(
+  update: Record<string, unknown>,
+): AcpUsageCost | undefined {
+  if (!isAcpUsageUpdateKind(readKind(update))) {
+    return undefined;
+  }
+  return parseAcpUsageUpdateCost(update);
+}
+
 export function readAcpContextTokens(
   update: Record<string, unknown>,
-): { usedTokens: unknown; modelContextWindow?: unknown } | undefined {
+): { usedTokens: unknown; modelContextWindow?: unknown; cost?: AcpUsageCost } | undefined {
   if (isAcpUsageUpdateKind(readKind(update))) {
-    return { usedTokens: update.used, modelContextWindow: update.size };
+    const cost = parseAcpUsageUpdateCost(update);
+    return {
+      usedTokens: update.used,
+      modelContextWindow: update.size,
+      ...(cost ? { cost } : {}),
+    };
   }
   const usedTokens = readRecord(update._meta)?.totalTokens;
   return usedTokens !== undefined ? { usedTokens } : undefined;
@@ -466,15 +798,19 @@ export function acpContextWindowFill(
 export function acpContextWindowNotification(params: {
   threadId: string;
   turnId?: string;
+  source?: "compaction" | "session";
   fill: AcpContextWindowFill;
+  cost?: AcpUsageCost;
 }): AppServerNotification {
   return {
     method: "thread/contextWindow/updated",
     params: {
       threadId: params.threadId,
       ...(params.turnId ? { turnId: params.turnId } : {}),
+      ...(params.source ? { source: params.source } : {}),
       usedTokens: params.fill.usedTokens,
       modelContextWindow: params.fill.modelContextWindow,
+      ...(params.cost ? { cost: params.cost } : {}),
     },
   };
 }
@@ -536,10 +872,11 @@ function liveItemForAcpToolUpdate(
   const mcpToolLabel = readAcpMcpToolLabel(update);
   const description = mcpToolLabel
     ?? (rawCommand ? readAcpToolDescription(update) : undefined);
+  const cleanTitle = unwrapAutomaticAcpTitle(readString(update, "title"));
   const title =
     description ??
-    readString(update, "title") ??
-    readString(update, "command") ??
+    cleanTitle ??
+    rawCommand ??
     readString(update, "name") ??
     readFirstLocationPath(update) ??
     (isGenericAcpToolKind(toolKind)
@@ -563,6 +900,22 @@ function liveItemForAcpToolUpdate(
         ? { arguments: { query: webSearch.query } }
         : {}),
       ...(webSearch.sources.length ? { sources: webSearch.sources } : {}),
+    };
+  }
+
+  const invokeSubAgent = readAcpInvokeSubAgentDetails(update);
+  if (invokeSubAgent) {
+    const subAgentLabel = formatAcpInvokeSubAgentLabel(invokeSubAgent, status);
+    return {
+      id: id ?? `invoke_subagent:${subAgentLabel}`,
+      type: "commandExecution",
+      toolName: "invoke_subagent",
+      status,
+      command: subAgentLabel,
+      commandSource: "tool",
+      commandToolName: "invoke_subagent",
+      commandActions: [{ type: "unknown", name: subAgentLabel }],
+      ...(output ? { data: { output } } : {}),
     };
   }
 

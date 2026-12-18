@@ -1,3 +1,7 @@
+import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
+import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
+import { modelOptionsSchema } from "./model-options-schema";
+import type { QueueReceipt } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -31,6 +35,9 @@ import {
   HANDOFF_TASK_SEED_MODES,
   HANDOFF_TASK_WORKSPACE_MODES,
   PWRAGENT_THREAD_ORCHESTRATION_OPERATION_NAMES,
+  START_REVIEW_AFTER_ACTIONS,
+  START_REVIEW_RUN_MODES,
+  START_REVIEW_TARGET_TYPES,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { parseInitialThreadContinueAfter } from "@pwragent/shared/contracts/thread-dependencies";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -50,11 +57,19 @@ import {
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { normalizePullRequestUrl, PULL_REQUEST_SET_MAX, PULL_REQUEST_SET_MIN, pullRequestSetProblem } from "../../shared/pull-request-review";
 
+import { factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 export const PWRAGENT_THREAD_ORCHESTRATION_UNAVAILABLE_MESSAGE =
   "PwrAgent thread handoff tools are not available.";
 
+export type LocalThreadOrchestrationRequest<
+  Operation extends PwrAgentThreadOrchestrationOperationName = PwrAgentThreadOrchestrationOperationName,
+> = PwrAgentThreadOrchestrationRequest<Operation> & {
+  signal?: AbortSignal;
+  scriptRouting?: import("./agent-tool-definition").AgentToolCallContext["scriptRouting"];
+};
+
 export type PwrAgentThreadOrchestrationHandler = (
-  request: PwrAgentThreadOrchestrationRequest,
+  request: LocalThreadOrchestrationRequest,
 ) =>
   | PwrAgentThreadOrchestrationResponse
   | Promise<PwrAgentThreadOrchestrationResponse>;
@@ -78,12 +93,12 @@ export type PwrAgentFederatedThreadMessageRequest = {
   sandbox?: string;
 };
 
-export type PwrAgentFederatedThreadMessageResult = {
+export type PwrAgentFederatedThreadMessageResult = QueueReceipt & {
+  turnError?: import("@pwragent/shared/turn-error").ThreadTurnError;
   backend: SendMessageToThreadToolArgs["backend"];
   threadId: SendMessageToThreadToolArgs["threadId"];
   turnId: string;
   queueStatus?: "queued";
-  queueEntryId?: string;
   title?: string;
   instanceId: string;
   instanceLabel: string;
@@ -105,7 +120,7 @@ export type PwrAgentFederatedThreadControlRequest = {
   messageOrigin?: AppServerThreadMessageOrigin;
 };
 
-export type PwrAgentFederatedThreadControlResult = {
+export type PwrAgentFederatedThreadControlResult = QueueReceipt & {
   backend: StopThreadToolArgs["backend"];
   threadId: StopThreadToolArgs["threadId"];
   turnId: string;
@@ -131,8 +146,14 @@ export class PwrAgentFederatedThreadMessageError extends Error {
       | "stale_target"
       | "unsupported_backend"
       | "unsupported_capability"
-      | "project_paused",
+      | "project_paused"
+      | "provider_automation_restricted",
     message: string,
+    readonly targetMeta?: {
+      instanceId?: string;
+      instanceLabel?: string;
+      title?: string;
+    },
   ) {
     super(message);
     this.name = "PwrAgentFederatedThreadMessageError";
@@ -174,15 +195,17 @@ export function buildPwrAgentThreadOrchestrationToolDefinitions(
       }
       const normalizedArgs = normalizeArgsForOperation(operation, args);
       if (!normalizedArgs) {
-        const continueAfterError =
+        const specificError =
           operation === "handoff_task" && args.continueAfter !== undefined
             ? parseInitialThreadContinueAfter(args.continueAfter)
-            : undefined;
+            : operation === "start_review"
+              ? validateStartReviewArgs(args)
+              : undefined;
         return agentToolFailure({
           code: "invalid_arguments",
           message:
-            continueAfterError && !continueAfterError.ok
-              ? continueAfterError.message
+            specificError && !specificError.ok
+              ? specificError.message
               : invalidArgumentsMessageForOperation(operation),
         });
       }
@@ -194,8 +217,10 @@ export function buildPwrAgentThreadOrchestrationToolDefinitions(
           callId: context.callId,
           turnId: context.turnId,
         },
+        ...(operation === "handoff_task" && context.signal ? { signal: context.signal } : {}),
+        ...(operation === "handoff_task" && context.scriptRouting ? { scriptRouting: context.scriptRouting } : {}),
         args: normalizedArgs,
-      } as PwrAgentThreadOrchestrationRequest);
+      } as LocalThreadOrchestrationRequest);
       return threadOrchestrationResponseToAgentToolResult(response);
     },
   }));
@@ -208,7 +233,7 @@ function descriptionForOperation(
     case "register_thread_worktree":
       return "Register a known current-profile thread's existing linked checkout for snapshot and cleanup, including outside PwrAgent roots. Use only when the operator explicitly requests ownership registration. Pass the target backend, threadId and exact canonical worktreePath. Find them with search_threads/get_thread_status. Register and unregister always show an operator approval card, including in Full Access. Registration changes no files and grants no immediate removal: idle, activity, shared-owner and snapshot protections still apply. Tracked edits and non-ignored untracked files are saved before removal. Ignored files are deleted without recovery. Main checkouts, aliases and unrelated paths are refused. Use action=inspect to read the receipt and validity without writes, or action=unregister to revoke authorization. Provider cwd, PR links, directory trust and to-project moves never authorize registration.";
     case "handoff_task":
-      return "Create a PwrAgent-managed thread for delegated work. Prefer this to backend spawning unless the user requests it or needs an unsupported feature. Agent settings inherit from the current turn. Same-project handoffs create grouped subthreads in new worktrees by default. Assigned worktrees remain authoritative for child threads. Children must not edit, build, or run Git in another worktree because a branch is checked out there. When the user names another local project, pass its path as cwd. Also pass cwd when the user links or references a local directory. Never put the target path only in task or context. For an isolated worktree in that project, set workspaceMode=new_worktree. Set branchName only to an existing base ref. Omit cwd only to inherit the current project. Cross-project handoffs are not grouped. Use fork or same_workspace only when the user requests them. Use project_local for the project checkout. workspaceMode=none creates an unscoped scratch workspace. Do not use none as a fallback for work in a named project. Provider overrides need a registered backend and exact model ID. Set environment to an environment id or name from the project's .codex/environments, or environment=none for no environment. Omit it to give a same-project child this thread's environment. Report a failed setup from the result's environment field. Pass continueAfter to register a wait when the child starts. Omit backend and threadId to wait on this thread. Do not retry while startup is pending. Inspect pendingHandoffs and return threadLink verbatim.";
+      return "Delegate to a PwrAgent child thread. Prefer this to backend spawning unless requested or required. For any named or linked local project, pass its path as cwd and set workspaceMode=new_worktree for isolation. workspaceMode=none creates an unscoped scratch workspace. Children must edit, build and run Git only in their assigned worktree. Use fork or same_workspace only on user request. Inherit turn settings unless overridden. Set environment=none to skip setup. Check environment, turnStartFailure and turnError. Reuse the child ID on failure. Never retry pendingHandoffs. Return threadLink verbatim. With continueAfter the child waits on the parent by default. To wake the parent use manage_thread_dependencies with the child backend and threadId. For PR investigations follow the waiting-on-work guide. For Factory selection see routing_rule_test. Assigned workers require Full Access and accept only task, selection and optional title.";
     case "attach_thread_directory":
       return "Attach another Git directory to the current PwrAgent thread. Use this for user-requested cross-project work. Omit backend for the current thread. Use workspaceMode=local for the repository or new_worktree for a managed worktree. Default Access requires confirmation for an untrusted path. This tool does not change the primary cwd. To continue this thread in an existing worktree, use move_thread_workspace with direction=to-project and targetPath. Use detach_thread_directory to remove a temporary link.";
     case "detach_thread_directory":
@@ -216,15 +241,18 @@ function descriptionForOperation(
     case "move_thread_workspace":
       return "Move the current thread workspace after this turn ends. Use direction=to-project with targetPath to adopt an existing Git checkout or worktree, including one managed by another agent. Files and branches stay in place, and adopted worktrees are preserved on thread archive. Default Access requires confirmation for an untrusted destination. Omit direction to create an isolated new worktree from the current checkout or worktree. Dirty non-ignored changes move with the thread. A previous worktree this thread owns is archived with a checkpoint. Pass baseRef, such as origin/main, to start fresh instead. A fresh move takes no changes and leaves the old workspace untouched. Archiving a Codex thread later removes an old worktree it owns. Pass sourcePath if that source is unclear. Do not create a child thread. After success, stop work and end the turn. PwrAgent updates cwd, reconnects ACP when necessary, and starts a continuation. Check pendingWorkspaceMoves only after the turn.";
     case "send_message_to_thread":
-      return "Message another unarchived PwrAgent thread. Prefer steer_thread for cross-thread communication. By default the message joins the target's running turn, or starts one turn if it is idle. Messages from agents, monitors and PwrAgent that wait together are delivered together. Each keeps its sender and time context and its own queue entry. Set delivery=new_turn only when a distinct new turn is required. To replace your pending contribution, pass its queueEntryId as replaceQueueEntryId. Supply your complete consolidated prompt. Other messages and queue position are preserved. A replacement fails if already dispatched. Use stop_thread for urgent interruption. Find unknown targets with search_threads or read_thread. Pass instanceId for remote targets when known. Set includeRemote=false for local resolution. Reply normally to the current thread. Return threadLink verbatim.";
+      return "Prefer steer_thread. A turnError means the accepted turn already failed. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Use get_thread_status on the local target for thread.pendingMessages. Replace one of yours with replaceQueueEntryId and a complete prompt before dispatch. Find targets with search_threads. Return threadLink verbatim.";
     case "steer_thread":
-      return "Message another unarchived thread. Prefer this tool. Guidance steers a matching active turn at the next tool boundary, or starts one turn if idle. Guidance that waits with other agent messages is delivered together, each with its sender and time context. The result disposition is steered, started, or queued. Use send_message_to_thread with delivery=new_turn for a distinct new turn and stop_thread for urgent interruption. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same steer. This thread cannot steer itself.";
+      return "Request delivery at another unarchived thread's next tool boundary. This starts one turn if idle. Compatible pending messages are delivered together with sender and time. A queued result awaits delivery, possibly behind Auto-fix or earlier tasks. Replace that queueEntryId via send_message_to_thread. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
-      return "Schedule a review of this PwrAgent thread after the current turn ends successfully. Use this only after an explicit operator request. Select one target type. Use pullRequests with a list of attached PR URLs to review them together. After success, stop work and end the turn. Do not poll or call this tool again.";
+      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports all Review composer options: target, runMode, reviewBackend, model, reasoningEffort, afterReview, serviceTier, fastMode, and cwd. Target types are uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, and path. Pass exact model IDs or display names like Astra 6.2. Set afterReview to auto-fix to automatically fix findings, or wait to leave them for the operator. For a requested next step, pass continuation instead of scheduling a timed follow-up. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
   }
 }
+
+const reasoningEffortDescription =
+  "Use a model-supported effort. Codex persistent can use far more tokens.";
 
 function inputSchemaForOperation(
   operation: PwrAgentThreadOrchestrationOperationName,
@@ -306,61 +334,67 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["task"],
         properties: {
+          attachments: threadFilesSchema,
+          selection: factorySelectionSchema,
           task: {
             type: "string",
             description:
-              "Give the child a concrete task in its assigned checkout. Select the workspace with cwd and workspaceMode. Do not ask the child to create a worktree.",
+              "Task in the assigned checkout. Do not ask the child to create a worktree.",
           },
           title: {
             type: "string",
             description:
-              "Optional short title for the created thread or handoff task.",
+              "Short child title.",
           },
           context: {
             type: "string",
             description:
-              "Optional bounded context the parent Agent wants to include in the created thread's first prompt.",
+              "Bounded context for the child's first prompt.",
           },
           seedMode: {
             type: "string",
             enum: HANDOFF_TASK_SEED_MODES,
             description:
-              "`clean` starts a new thread and is the default. `fork` copies this transcript. Use `fork` only when the user requests it.",
+              "Default clean. Fork copies this transcript only on user request.",
           },
           groupingMode: {
             type: "string",
             enum: HANDOFF_TASK_GROUPING_MODES,
             description:
-              "`subthread` is the same-project default. `none` does not group the thread. Cross-project handoffs are never grouped.",
+              "subthread is the same-project default. Cross-project always ungrouped.",
           },
           workspaceMode: {
             type: "string",
             enum: HANDOFF_TASK_WORKSPACE_MODES,
             description:
-              "`new_worktree` is the default for workspace handoffs. Combine it with cwd when the user selects another local project. `same_workspace` requires groupingMode=subthread. `project_local` uses the selected project checkout. `none` creates an unscoped scratch workspace. Do not use `none` as a fallback for work in a named project. `same` aliases `same_workspace`.",
+              "Default new_worktree. Combine it with cwd for another project. same_workspace (alias same) requires groupingMode=subthread. project_local uses the checkout. none creates an unscoped scratch workspace. Do not use `none` as a fallback for named projects.",
           },
           cwd: {
             type: "string",
             description:
-              "Filesystem path of the workspace source. This field is required when the user names another local project. It is also required when the user links or references a local directory. Combine it with workspaceMode=new_worktree for an isolated worktree. Omit it only to inherit the current project. A path in task or context does not select cwd.",
+              "Path required when the user names another local project and required when the user links or references a local directory. A path in task or context does not select cwd. Omit only to inherit the project.",
           },
           messagingAttachment: {
             type: "string",
             enum: HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES,
             description:
-              "Whether to attach the created thread to the current messaging location. Defaults to `auto` for messaging-originated turns and `none` otherwise.",
+              "Attach to this messaging location. Default auto for messaging turns, none otherwise.",
           },
           backend: {
             type: "string",
             description:
-              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok.",
+              "Registered backend, e.g. `acp:grok` or `acp:opencode`. Defaults to current.",
           },
           model: {
             type: "string",
             description:
-              "Exact model ID for the selected backend. Match the requested UI label in list_instance_projects backends[].modelOptions and pass its id. IDs may be aliases. backends[].models also lists the exact IDs.",
+              "Exact model ID for the UI label in list_instance_projects backends[].modelOptions.",
           },
-          reasoningEffort: { type: "string" },
+          modelOptions: modelOptionsSchema,
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },
@@ -369,20 +403,20 @@ function inputSchemaForOperation(
           branchName: {
             type: "string",
             description:
-              "For new_worktree. An existing local branch for attached mode, or an existing base ref such as origin/main for detached mode.",
+              "Use an existing local branch for attached mode or a base ref such as origin/main.",
           },
           worktreeBranchMode: {
             type: "string",
             enum: [...ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES],
-            description: "For new_worktree. Omit for a detached HEAD with legacy branch-name parsing. Set detached to resolve branchName as an exact ref or revision in the source checkout. Set attached with the exact name of an existing local branch.",
+            description: "Omit for legacy parsing and detached HEAD. detached uses an exact ref or revision. attached requires an existing local branch name.",
           },
           environment: {
             type: "string",
             description:
-              "Environment id or name from the project's `.codex/environments/*.toml`, or `none`. PwrAgent runs its setup in the child's workspace before the first turn. The child gets its Run commands and captured shell environment, such as PATH. Omit it and a same-project child inherits the parent thread's environment. A cross-project child gets none. An unknown name fails before a child exists and lists the available environments.",
+              "Project .codex/environments/*.toml ID or name, or none. By default a same-project child inherits the parent thread's environment, others get none. Setup supplies Run commands and shell environment before the first turn. Unknown names fail before creation and list choices.",
           },
           continueAfter: buildInitialContinueAfterInputSchema(
-            "Continue After wait registered after Turn 1.",
+            "The child waits after its first turn starts.",
           ),
         },
       };
@@ -447,14 +481,15 @@ function inputSchemaForOperation(
         additionalProperties: false,
         required: ["backend", "threadId", "prompt"],
         properties: {
+          attachments: threadFilesSchema,
           backend: {
             type: "string",
             description:
-              "Backend type for the target thread. PwrAgent resolves its owning instance automatically.",
+              "Target backend. PwrAgent resolves the owner.",
           },
           threadId: {
             type: "string",
-            description: "Existing target thread id that should receive the prompt.",
+            description: "Target thread id.",
           },
           instanceId: {
             type: "string",
@@ -464,7 +499,7 @@ function inputSchemaForOperation(
           includeRemote: {
             type: "boolean",
             description:
-              "Defaults to true. Set false to restrict resolution to the local instance.",
+              "Set false for local lookup only. Defaults to true.",
           },
           replaceQueueEntryId: {
             type: "string",
@@ -481,7 +516,10 @@ function inputSchemaForOperation(
               "The guidance to deliver to the target thread.",
           },
           model: { type: "string" },
-          reasoningEffort: { type: "string" },
+          reasoningEffort: {
+            type: "string",
+            description: reasoningEffortDescription,
+          },
           serviceTier: { type: "string" },
           fastMode: { type: "boolean" },
           executionMode: { type: "string" },
@@ -501,8 +539,37 @@ function inputSchemaForOperation(
         properties: {
           runMode: {
             type: "string",
-            enum: ["codex-sub-agent", "pwragent-sub-agent", "claude-code-review"],
-            description: "Combined reviews default to PwrAgent Sub Agent, or Claude Code's /code-review in its own Claude thread and workspace. For other targets, Codex Sub Agent is the default where supported. ACP and secondary workspaces require PwrAgent Sub Agent.",
+            enum: START_REVIEW_RUN_MODES,
+            description: "Review engine: `codex-sub-agent`, `pwragent-sub-agent`, or `claude-code-review`. Combined `pullRequests` default to `pwragent-sub-agent`, or `claude-code-review` in its own Claude thread and workspace. Cross-provider, ACP, and secondary-workspace reviews require `pwragent-sub-agent`. `branch` and `path` targets require `claude-code-review`.",
+          },
+          continuation: {
+            type: "string",
+            description: "Optional next instruction for this thread, e.g. 'Make a PR'. Runs once after a successful review and any requested auto-fix turn, including clean reviews. Leave out when no next step was requested.",
+          },
+          afterReview: {
+            type: "string",
+            enum: START_REVIEW_AFTER_ACTIONS,
+            description: "Action after the review lands. `auto-fix` dispatches findings to this thread's agent, or passes `--fix` in `claude-code-review`. `wait` (default) leaves findings on the To-do card for the operator. Not supported for combined `pullRequests` reviews.",
+          },
+          reviewBackend: {
+            type: "string",
+            description: "Optional reviewer provider override such as `codex`, `acp:grok`, `acp:gemini`, or `acp:antigravity`. Omit to use this thread's provider, or the first installed managed reviewer. Picking another provider runs via `pwragent-sub-agent`.",
+          },
+          model: {
+            type: "string",
+            description: "Optional reviewer model ID or display name such as `gpt-6.2-astra` or `Astra 6.2`. Applies only to this review without changing the parent thread's model. Validated immediately against the reviewer's catalog. Unknown names return the available models.",
+          },
+          reasoningEffort: {
+            type: "string",
+            description: "Optional reasoning effort such as `low`, `medium`, `high`, `xhigh`, or `max`. In `claude-code-review`, sets the `/code-review` effort level.",
+          },
+          serviceTier: {
+            type: "string",
+            description: "Optional Codex service tier such as `fast`, `priority`, `flex`, or `ultrafast`.",
+          },
+          fastMode: {
+            type: "boolean",
+            description: "Optional Codex fast mode toggle for the review.",
           },
           cwd: {
             type: "string",
@@ -516,21 +583,14 @@ function inputSchemaForOperation(
             properties: {
               type: {
                 type: "string",
-                enum: [
-                  "uncommittedChanges",
-                  "baseBranch",
-                  "pullRequest",
-                  "pullRequests",
-                  "commit",
-                  "custom",
-                ],
+                enum: START_REVIEW_TARGET_TYPES,
               },
-              url: { type: "string", description: "Attached pull request URL. Base and head commits are pinned at submission." },
+              url: { type: "string", description: "Attached pull request URL for `pullRequest`. Base and head commits are pinned at submission." },
               pullRequests: {
                 type: "array",
                 minItems: PULL_REQUEST_SET_MIN,
                 maxItems: PULL_REQUEST_SET_MAX,
-                description: "Distinct GitHub.com PRs from one repository, all attached to this thread. Required for the pullRequests target.",
+                description: "Distinct GitHub.com PRs from one repository, all attached to this thread. Required for the `pullRequests` target.",
                 items: {
                   type: "object",
                   additionalProperties: false,
@@ -538,12 +598,14 @@ function inputSchemaForOperation(
                   properties: { url: { type: "string" } },
                 },
               },
-              branch: { type: "string" },
-              sha: { type: "string" },
+              branch: { type: "string", description: "Base branch name for `baseBranch`, or target branch name for `branch` (`claude-code-review`)." },
+              path: { type: "string", description: "File or directory path for `path` (`claude-code-review`)." },
+              sha: { type: "string", description: "Commit SHA for `commit`." },
               title: {
                 anyOf: [{ type: "string" }, { type: "null" }],
+                description: "Optional commit title for `commit`.",
               },
-              instructions: { type: "string" },
+              instructions: { type: "string", description: "Custom review instructions for `custom`." },
             },
           },
         },
@@ -708,6 +770,14 @@ function normalizeDetachThreadDirectoryArgs(
 function normalizeHandoffTaskArgs(
   args: Record<string, unknown>,
 ): HandoffTaskToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
+  let selection;
+  try {
+    selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection, args);
+  } catch {
+    return undefined;
+  }
   const task = readTrimmedString(args.task);
   const worktreeBranchMode = readChoice(args.worktreeBranchMode, ATTACH_THREAD_DIRECTORY_WORKTREE_BRANCH_MODES);
   if (!task || (args.worktreeBranchMode !== undefined && !worktreeBranchMode)) {
@@ -719,8 +789,12 @@ function normalizeHandoffTaskArgs(
     if (!parsed.ok) return undefined;
     continueAfter = parsed.value;
   }
+  if (args.modelOptions !== undefined && !isModelOptionSelections(args.modelOptions)) return undefined;
   return {
+    ...(args.modelOptions !== undefined ? { modelOptions: args.modelOptions } : {}),
     task,
+    ...(selection ? { selection } : {}),
+    ...(attachments ? { attachments } : {}),
     ...(readTrimmedString(args.title)
       ? { title: readTrimmedString(args.title) }
       : {}),
@@ -803,6 +877,8 @@ function normalizeHandoffTaskArgs(
 function normalizeSendMessageToThreadArgs(
   args: Record<string, unknown>,
 ): SendMessageToThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -838,6 +914,7 @@ function normalizeSendMessageToThreadArgs(
       ? { includeRemote: args.includeRemote }
       : {}),
     prompt,
+    ...(attachments ? { attachments } : {}),
     ...(args.delivery === "new_turn" ? { delivery: "new_turn" as const } : {}),
     ...(replaceQueueEntryId ? { replaceQueueEntryId } : {}),
     ...(readTrimmedString(args.model)
@@ -908,6 +985,7 @@ function threadTurnControlInputSchema(
       },
       ...(options.prompt
         ? {
+            attachments: threadFilesSchema,
             prompt: {
               type: "string",
               description:
@@ -943,6 +1021,8 @@ function normalizeThreadTurnControlArgs(
   args: Record<string, unknown>,
   promptRequired: boolean,
 ): StopThreadToolArgs | SteerThreadToolArgs | undefined {
+  const attachments = readThreadFiles(args.attachments);
+  if (args.attachments !== undefined && !attachments) return undefined;
   const backend = readTrimmedString(args.backend);
   const threadId = readTrimmedString(args.threadId);
   const instanceId = readTrimmedString(args.instanceId);
@@ -972,78 +1052,177 @@ function normalizeThreadTurnControlArgs(
     ...(expectedTurnId ? { expectedTurnId } : {}),
   };
   return promptRequired
-    ? { ...target, prompt: prompt as string }
+    ? { ...target, prompt: prompt as string, ...(attachments ? { attachments } : {}) }
     : target;
 }
 
 function normalizeStartReviewArgs(
   args: Record<string, unknown>,
 ): StartReviewToolArgs | undefined {
-  const runMode = args.runMode;
-  if (runMode !== undefined
-    && runMode !== "codex-sub-agent" && runMode !== "pwragent-sub-agent" && runMode !== "claude-code-review") {
-    return undefined;
+  const parsed = validateStartReviewArgs(args);
+  return parsed.ok ? parsed.value : undefined;
+}
+
+function validateStartReviewArgs(
+  args: Record<string, unknown>,
+): { ok: true; value: StartReviewToolArgs } | { ok: false; message: string } {
+  const runMode =
+    args.runMode === undefined
+      ? undefined
+      : readChoice(args.runMode, START_REVIEW_RUN_MODES);
+  if (args.runMode !== undefined && !runMode) {
+    return {
+      ok: false,
+      message: `start_review runMode must be one of: ${START_REVIEW_RUN_MODES.join(", ")}.`,
+    };
+  }
+  const afterReview =
+    args.afterReview === undefined
+      ? undefined
+      : readChoice(args.afterReview, START_REVIEW_AFTER_ACTIONS);
+  if (args.afterReview !== undefined && !afterReview) {
+    return {
+      ok: false,
+      message: `start_review afterReview must be one of: ${START_REVIEW_AFTER_ACTIONS.join(", ")}.`,
+    };
   }
   const targetRecord =
     args.target && typeof args.target === "object" && !Array.isArray(args.target)
       ? args.target as Record<string, unknown>
       : undefined;
   if (!targetRecord) {
-    return undefined;
+    return {
+      ok: false,
+      message: "start_review requires a structured target object with a valid type.",
+    };
   }
 
   let target: StartReviewToolArgs["target"] | undefined;
-  if (targetRecord.type === "uncommittedChanges") {
-    target = { type: "uncommittedChanges" };
-  } else if (targetRecord.type === "pullRequest") {
-    const url = readTrimmedString(targetRecord.url);
-    if (url) target = { type: "pullRequest", url };
-  } else if (targetRecord.type === "pullRequests") {
-    const members: unknown = targetRecord.pullRequests;
-    if (!Array.isArray(members) || members.length < PULL_REQUEST_SET_MIN
-      || members.length > PULL_REQUEST_SET_MAX) return undefined;
-    const urls: string[] = [];
-    for (const member of members as unknown[]) {
-      const url = member && typeof member === "object" && "url" in member
-        ? readTrimmedString(member.url) : undefined;
-      if (!url) return undefined;
-      urls.push(normalizePullRequestUrl(url));
+  switch (targetRecord.type) {
+    case "uncommittedChanges":
+      target = { type: "uncommittedChanges" };
+      break;
+    case "pullRequest": {
+      const url = readTrimmedString(targetRecord.url);
+      if (url) target = { type: "pullRequest", url: normalizePullRequestUrl(url) };
+      break;
     }
-    if (!pullRequestSetProblem(urls)) {
-      target = { type: "pullRequests", pullRequests: urls.map(url => ({ url })) };
+    case "pullRequests": {
+      const members: unknown = targetRecord.pullRequests;
+      if (!Array.isArray(members) || members.length < PULL_REQUEST_SET_MIN
+        || members.length > PULL_REQUEST_SET_MAX) {
+        return {
+          ok: false,
+          message: `start_review pullRequests target requires ${PULL_REQUEST_SET_MIN} to ${PULL_REQUEST_SET_MAX} distinct GitHub.com pull request URLs.`,
+        };
+      }
+      const urls: string[] = [];
+      for (const member of members as unknown[]) {
+        const url = member && typeof member === "object" && "url" in member
+          ? readTrimmedString(member.url) : undefined;
+        if (!url) {
+          return {
+            ok: false,
+            message: "Each entry in start_review target.pullRequests requires a non-empty url.",
+          };
+        }
+        urls.push(normalizePullRequestUrl(url));
+      }
+      const problem = pullRequestSetProblem(urls);
+      if (problem) {
+        return { ok: false, message: `start_review target.pullRequests is invalid: ${problem}` };
+      }
+      target = { type: "pullRequests", pullRequests: urls.map((url) => ({ url })) };
+      break;
     }
-  } else if (targetRecord.type === "baseBranch") {
-    const branch = readTrimmedString(targetRecord.branch);
-    if (branch) {
-      target = { type: "baseBranch", branch };
+    case "baseBranch": {
+      const branch = readTrimmedString(targetRecord.branch);
+      if (branch) {
+        target = { type: "baseBranch", branch };
+      }
+      break;
     }
-  } else if (targetRecord.type === "commit") {
-    const sha = readTrimmedString(targetRecord.sha);
-    if (sha) {
-      target = {
-        type: "commit",
-        sha,
-        title: readTrimmedString(targetRecord.title) ?? null,
+    case "branch": {
+      const branch = readTrimmedString(targetRecord.branch);
+      if (branch) {
+        target = { type: "branch", branch };
+      }
+      break;
+    }
+    case "path": {
+      const targetPath = readTrimmedString(targetRecord.path);
+      if (targetPath) {
+        target = { type: "path", path: targetPath };
+      }
+      break;
+    }
+    case "commit": {
+      const sha = readTrimmedString(targetRecord.sha);
+      if (sha) {
+        target = {
+          type: "commit",
+          sha,
+          title: readTrimmedString(targetRecord.title) ?? null,
+        };
+      }
+      break;
+    }
+    case "custom": {
+      const instructions = readTrimmedString(targetRecord.instructions);
+      if (instructions) {
+        target = { type: "custom", instructions };
+      }
+      break;
+    }
+    default:
+      return {
+        ok: false,
+        message: `start_review target.type must be one of: ${START_REVIEW_TARGET_TYPES.join(", ")}.`,
       };
-    }
-  } else if (targetRecord.type === "custom") {
-    const instructions = readTrimmedString(targetRecord.instructions);
-    if (instructions) {
-      target = { type: "custom", instructions };
-    }
   }
   if (!target) {
-    return undefined;
+    return {
+      ok: false,
+      message: `start_review target of type "${String(targetRecord.type)}" is missing its required non-empty field.`,
+    };
+  }
+
+  for (const field of ["continuation", "cwd", "reviewBackend", "model", "reasoningEffort", "serviceTier"] as const) {
+    if (Object.hasOwn(args, field) && args[field] !== undefined && !readTrimmedString(args[field])) {
+      return {
+        ok: false,
+        message: `start_review ${field} must be a non-empty string when provided.`,
+      };
+    }
+  }
+  if (Object.hasOwn(args, "fastMode") && args.fastMode !== undefined && typeof args.fastMode !== "boolean") {
+    return {
+      ok: false,
+      message: "start_review fastMode must be a boolean when provided.",
+    };
   }
 
   const cwd = readTrimmedString(args.cwd);
-  if (Object.hasOwn(args, "cwd") && !cwd) {
-    return undefined;
-  }
+  const reviewBackend = readTrimmedString(args.reviewBackend);
+  const model = readTrimmedString(args.model);
+  const reasoningEffort = readTrimmedString(args.reasoningEffort);
+  const serviceTier = readTrimmedString(args.serviceTier);
+  const fastMode = typeof args.fastMode === "boolean" ? args.fastMode : undefined;
+
   return {
-    target,
-    ...(runMode ? { runMode } : {}),
-    ...(cwd ? { cwd } : {}),
+    ok: true,
+    value: {
+      target,
+      ...(runMode ? { runMode } : {}),
+      ...(afterReview ? { afterReview } : {}),
+      ...(args.continuation ? { continuation: readTrimmedString(args.continuation) } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(reviewBackend ? { reviewBackend: reviewBackend as StartReviewToolArgs["reviewBackend"] } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
+      ...(fastMode !== undefined ? { fastMode } : {}),
+    },
   };
 }
 

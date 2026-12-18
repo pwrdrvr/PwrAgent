@@ -11,13 +11,19 @@ function fixture() {
   const startThread = vi.spyOn(client, "startThread").mockResolvedValue({ threadId });
   const startTurn = vi.spyOn(client, "startTurn").mockResolvedValue({ threadId, turnId });
   const order: string[] = [];
+  const outcomes: unknown[] = [];
   const bindThread = vi.fn((id: string) => { order.push(`bind:${id}`); });
   const revoke = vi.fn(() => { order.push("revoke"); });
+  const routing = { route: vi.fn(async (_request: unknown, settings: unknown) => settings), accepted: vi.fn() };
+  const overlay = vi.fn(async ({ backend }: { backend: string }) => backend === "claude" ? {
+    backend: "claude" as const, threadId: "agent", executionMode: "full-access" as const, model: "source-only", extraLinkedDirectories: [],
+  } : undefined);
   const owner = new HeadlessAutomationTurns({
-    stores: { threads: { getThreadOverlayState: async () => undefined } },
+    stores: { threads: { getThreadOverlayState: overlay } },
     emit: async ({ notification }) => {
       if (notification.method === "thread/turnQueue/updated" && typeof notification.params.status === "string") {
         order.push(notification.params.status);
+        if (notification.params.status === "terminal") outcomes.push(notification.params.terminalStatus);
       }
     },
   }, {
@@ -36,9 +42,10 @@ function fixture() {
     getClient: () => client,
     resolveThreadEnvironmentCwd: async () => undefined,
     withArchiveWorkspaceWrite: async (_paths, work) => await work(),
-  }));
+    threadStarts: { admit: async (_identity, start) => await start() },
+  }), routing as unknown as import("../turn-routing").TurnRoutingService);
   return {
-    owner, startThread, startTurn, order, revoke,
+    routing, owner, overlay, startThread, startTurn, order, revoke, outcomes,
     start: () => owner.startAutomationHeadlessTurn({
       backend: "codex", agentThreadId: "agent", automationRunId: "run",
       input: [{ type: "text", text: "Fixture prompt" }],
@@ -60,6 +67,10 @@ it.each(["before", "after"] as const)("revokes the grant once when the terminal 
     return { threadId, turnId };
   });
   await run.start();
+  expect(run.routing.accepted).toHaveBeenCalledExactlyOnceWith(run.routing.route.mock.calls[0]![0], {
+    backend: "codex", threadId, turnId,
+  });
+  expect(run.routing.accepted.mock.calls[0]![0]).toBe(run.routing.route.mock.calls[0]![0]);
   await run.owner.emitHeadlessAutomationLifecycle("codex", terminal);
   await run.owner.emitHeadlessAutomationLifecycle("codex", terminal);
   expect(run.order).toEqual([`bind:${threadId}`, "started", "revoke", "terminal"]);
@@ -72,7 +83,40 @@ it.each(["startThread", "startTurn"] as const)("revokes the grant when %s reject
   const failure = new Error("Contrived provider failure");
   run[stage].mockRejectedValueOnce(failure);
   await expect(run.start()).rejects.toBe(failure);
+  expect(run.routing.accepted).not.toHaveBeenCalled();
   expect(run.revoke).toHaveBeenCalledTimes(1);
   expect([...run.owner.runningTurns()]).toEqual([]);
   expect(run.order).not.toContain("started");
+});
+
+it.each([
+  ["interrupted", "turn/cancelled"],
+  ["cancelled", "turn/cancelled"],
+  ["completed", "turn/completed"],
+] as const)("mirrors the provider's %s outcome even on turn/completed", async (status, expected) => {
+  const run = fixture();
+  await run.start();
+  await run.owner.emitHeadlessAutomationLifecycle("codex", {
+    method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status, output: [] } },
+  });
+  expect(run.outcomes).toEqual([expected]);
+});
+
+it("looks up the source Agent even when its worker runs on a different backend", async () => {
+  const run = fixture();
+  await run.owner.startAutomationHeadlessTurn({
+    backend: "codex", agentBackend: "claude", agentThreadId: "agent", automationRunId: "run",
+    cwd: "/work", input: [{ type: "text", text: "Fixture prompt" }],
+  });
+  expect(run.startTurn.mock.calls[0]?.[0]).toMatchObject({ sandbox: "danger-full-access", approvalPolicy: "never" });
+  expect(run.startTurn.mock.calls[0]?.[0].model).toBeUndefined();
+  expect(run.overlay).toHaveBeenCalledWith({ backend: "claude", threadId: "agent" });
+});
+
+it("keeps journaled inline turns available to the next owner without changing ordinary automation", async () => {
+  const run = fixture();
+  const request = { backend: "codex" as const, agentThreadId: "agent", automationRunId: "workflow",
+    input: [{ type: "text" as const, text: "Review" }], persistWorkflowTurn: true as const };
+  await run.owner.startAutomationHeadlessTurn(request);
+  expect(run.startThread.mock.calls[0]![0]?.ephemeral).toBeFalsy();
 });

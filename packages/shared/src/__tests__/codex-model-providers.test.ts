@@ -232,6 +232,49 @@ describe("model option references", () => {
       .toBe("@refuseless/glm-5.3-abliterated");
   });
 
+  it("resolves reordered token-subset labels uniquely while rejecting ambiguous short names", () => {
+    const astraCatalog = [
+      { id: "gpt-6.2-astra", label: "GPT-6.2-Astra" },
+      { id: "gpt-6-astra", label: "GPT-6-Astra" },
+      { id: "gpt-6.1-sol", label: "GPT-6.1-Sol" },
+      { id: "gpt-5.4", label: "GPT-5.4" },
+      { id: "gpt-5.4-mini", label: "GPT-5.4-Mini" },
+      { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+    ];
+    expect(resolveModelOptionReference(astraCatalog, "Astra 6.2").id).toBe("gpt-6.2-astra");
+    expect(resolveModelOptionReference(astraCatalog, "GPT-6.2-Astra").id).toBe("gpt-6.2-astra");
+    expect(resolveModelOptionReference(astraCatalog, "GPT 6.2 Astra").id).toBe("gpt-6.2-astra");
+    expect(resolveModelOptionReference(astraCatalog, "Astra 6").id).toBe("gpt-6-astra");
+    expect(resolveModelOptionReference(astraCatalog, "Sol 6.1").id).toBe("gpt-6.1-sol");
+    expect(resolveModelOptionReference(astraCatalog, "Opus 4.6").id).toBe("claude-opus-4-6");
+    expect(resolveModelOptionReference(astraCatalog, "GPT-5.4").id).toBe("gpt-5.4");
+
+    const ambiguous = resolveModelOptionReference(astraCatalog, "Astra");
+    expect(ambiguous.id).toBeUndefined();
+    expect(ambiguous.candidates.map((option) => option.id)).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6-astra",
+    ]);
+    expect(resolveModelOptionReference(astraCatalog, "nonexistent 9.9").candidates).toEqual([]);
+
+    // Symmetric dotted/dashed version matching even when no label repeats the version in the other punctuation.
+    expect(resolveModelOptionReference([{ id: "claude-opus-4-6" }], "Opus 4.6").id).toBe("claude-opus-4-6");
+    expect(resolveModelOptionReference([{ id: "claude-opus-4.6" }], "Opus 4-6").id).toBe("claude-opus-4.6");
+    expect(resolveModelOptionReference([{ id: "claude-opus-14-6" }], "Opus 4.6").id).toBeUndefined();
+
+    // Ambiguous Tier-2 normalized equality must return its candidates without falling through to Tier-3.
+    const tier2Ambiguous = resolveModelOptionReference(
+      [
+        { id: "@p1/alpha", label: "Alpha" },
+        { id: "@p2/alpha", label: "Alpha" },
+        { id: "@p3/alpha-extra", label: "Alpha Extra" },
+      ],
+      "alpha",
+    );
+    expect(tier2Ambiguous.id).toBeUndefined();
+    expect(tier2Ambiguous.candidates.map((option) => option.id)).toEqual(["@p1/alpha", "@p2/alpha"]);
+  });
+
   it("refuses a name two providers serve and reports both", () => {
     const result = resolveModelOptionReference(options, "glm-5.3-flash");
     expect(result.id).toBeUndefined();

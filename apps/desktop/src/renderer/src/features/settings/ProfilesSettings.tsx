@@ -189,7 +189,7 @@ export function ProfilesSettings(props: {
       <SettingsSection
         eyebrow="Profiles"
         title="Profile list"
-        description={`Choose which profile opens when no environment profile is set, or open another profile in a new app instance. Drag a profile by its grip, or press ↑ or ↓ on the grip, to set the Profiles menu order; the first nine it shows get ${formatPrimaryAccel("1")} through ${formatPrimaryAccel("9")}. A Codex auth change applies the next time that profile launches.`}
+        description={`Choose which profile opens when no environment profile is set, or open another profile in a new app instance. Drag a profile by its grip, or press ↑ or ↓ on the grip, to set the Profiles menu order. Active, startup default, running, and recently used profiles stay at the top (the first nine get ${formatPrimaryAccel("1")} through ${formatPrimaryAccel("9")}), while older profiles move to Other Profiles. A Codex auth change applies the next time that profile launches.`}
         chip={
           profiles.activeProfile ? `active:${profiles.activeProfile}` : "profiles"
         }
@@ -456,7 +456,7 @@ function PwrAgentProfileCard(props: {
             past a wider gap so it is not a misclick neighbour of Open.
           */}
           <button
-            className="button button--ghost settings-profile-card__button settings-danger-button settings-profile-card__button--apart"
+            className="button button--danger settings-profile-card__button settings-profile-card__button--apart"
             disabled={props.busy || !profile.canDelete}
             type="button"
             onClick={props.onDelete}
@@ -555,7 +555,7 @@ function ProfileDeleteDialog(props: {
         ref={dialogRef}
         aria-labelledby="delete-profile-heading"
         aria-modal="true"
-        className="settings-confirm-dialog settings-confirm-dialog--danger"
+        className="settings-confirm-dialog"
         role="dialog"
       >
         <h2 id="delete-profile-heading">Delete profile?</h2>
@@ -588,7 +588,7 @@ function ProfileDeleteDialog(props: {
             Cancel
           </button>
           <button
-            className="button button--ghost settings-danger-button"
+            className="button button--danger"
             disabled={props.busy}
             type="button"
             onClick={props.onConfirm}

@@ -12,7 +12,7 @@
 let segmenter: Intl.Segmenter | undefined;
 
 /** Grapheme clusters in order, lazily, falling back to code points. */
-function* clusters(value: string): Generator<string> {
+export function* iterateGraphemes(value: string): Generator<string> {
   if (typeof Intl.Segmenter !== "function") {
     yield* value;
     return;
@@ -27,7 +27,7 @@ function* clusters(value: string): Generator<string> {
 
 /** Split into grapheme clusters, falling back to code points. */
 export function splitGraphemes(value: string): string[] {
-  return Array.from(clusters(value));
+  return Array.from(iterateGraphemes(value));
 }
 
 /** The longest run of whole leading clusters whose length is at most `maxLength`. */
@@ -37,7 +37,7 @@ export function graphemePrefix(value: string, maxLength: number): string {
   }
   // Lazy: a long prompt is segmented only as far as the budget reaches.
   let end = 0;
-  for (const cluster of clusters(value)) {
+  for (const cluster of iterateGraphemes(value)) {
     if (end + cluster.length > maxLength) {
       break;
     }

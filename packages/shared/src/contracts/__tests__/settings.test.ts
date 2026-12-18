@@ -104,7 +104,7 @@ describe("desktop settings contracts", () => {
         spendAlerts: {
           activeTurnSpendEnabled: { value: false, source: "default" },
           activeTurnSpendThresholdUsd: { value: 5, source: "default" },
-          threadSpendEnabled: { value: true, source: "default" },
+          threadSpendEnabled: { value: false, source: "default" },
           threadSpendThresholdUsd: { value: 25, source: "default" },
         },
         appearance: {
@@ -189,12 +189,14 @@ describe("desktop settings contracts", () => {
       },
       federation: {
         mode: { value: "disabled", source: "default" },
+        protocolMode: { value: "legacy", source: "default" },
         memberRole: { value: "full", source: "default" },
         instanceLabel: { value: "", source: "default" },
         instanceNotes: { value: "", source: "default" },
         listenHost: { value: "127.0.0.1", source: "default" },
         listenPort: { value: 8765, source: "default" },
         compressionEnabled: { value: true, source: "default" },
+        resourceCheckoutsEnabled: { value: true, source: "default" },
         allowRemoteShells: { value: true, source: "default" },
         allowPortForwarding: { value: false, source: "default" },
         allowFilePush: { value: false, source: "default" },
@@ -431,6 +433,10 @@ describe("desktop settings contracts", () => {
           enabled: true,
         },
         kimi: {
+          cliPath: { value: "", source: "default" },
+          enabled: true,
+        },
+        opencode: {
           cliPath: { value: "", source: "default" },
           enabled: true,
         },

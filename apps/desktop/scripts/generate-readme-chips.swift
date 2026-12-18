@@ -99,18 +99,14 @@ struct Chip {
 // Linux. At the 250px display width a row holds three chips in GitHub's ~836px
 // content column, so Linux takes its own row rather than wrapping a fourth.
 //
-// Universal is the primary rather than Apple Silicon, which is where PwrGit
-// puts it. PwrAgent supports macOS 12, which still runs on Intel, and Safari
-// does not say which CPU a Mac has, so the loudest chip has to be the build
-// that runs on every supported Mac. Apple Silicon links straight to
-// PwrAgent-arm64.dmg, the smaller download.
+// macOS downloads label the target processor explicitly.
 //
 // link-linux.png is no longer in the README; the README Header artboard in
 // docs/design still shows it, so it stays in the inventory.
 let chips: [Chip] = [
   Chip(
-    file: "download-mac-universal.png", family: .download, style: .primary,
-    title: "Download for Mac", subtitle: "Universal · Intel + Apple Silicon"
+    file: "download-mac-intel.png", family: .download, style: .primary,
+    title: "Download for Mac", subtitle: "Intel"
   ),
   Chip(
     file: "download-mac-apple-silicon.png", family: .download, style: .secondary,

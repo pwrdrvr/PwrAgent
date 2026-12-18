@@ -305,7 +305,7 @@ describe("compact results", () => {
         { type: "refusal" },
       ],
     });
-    expect(compact.usage).toMatchObject({ inputTokens: 2000, priceStatus: "estimated", pricedItems: 2 });
+    expect(compact.usage).toMatchObject({ inputTokens: 2000, priceStatus: "estimated", pricedItems: 2, promptCacheSavedMicros: 0 });
 
     const full = await service.batchResults(CALLER, { batchId: compact.batchId, detail: "full" }) as unknown as {
       results: Array<{ response?: { id?: string; answers?: unknown[] }; usage?: unknown }>;

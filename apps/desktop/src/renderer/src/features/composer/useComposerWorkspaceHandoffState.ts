@@ -30,6 +30,9 @@ export function useComposerWorkspaceHandoffState({
   const [worktreeHandoffStrategy, setWorktreeHandoffStrategy] =
     useState<"keep-local-branch" | "move-branch">("keep-local-branch");
   const [leaveLocalBranch, setLeaveLocalBranch] = useState("");
+  // Handoff Current Branch from a worktree another thread still uses: what
+  // that worktree checks out instead ("HEAD" = detached).
+  const [leaveSourceBranch, setLeaveSourceBranch] = useState("HEAD");
   const [newLocalBranch, setNewLocalBranch] = useState("");
   // Empty until the operator picks one; the default follows the branch list.
   const [pickedFreshBaseRef, setFreshBaseRef] = useState("");
@@ -89,6 +92,8 @@ export function useComposerWorkspaceHandoffState({
     setWorktreeHandoffStrategy,
     leaveLocalBranch,
     setLeaveLocalBranch,
+    leaveSourceBranch,
+    setLeaveSourceBranch,
     newLocalBranch,
     setNewLocalBranch,
     pickedFreshBaseRef,

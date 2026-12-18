@@ -7,7 +7,7 @@ export type ForgePrRef = PrRef & { kind: ForgeKind; host: string };
 const PR_URL_PARSERS: Record<ForgeKind, (url: string) => Omit<ForgePrRef, "kind"> | undefined> = {
   github: (url) => {
     const ref = parsePrRefFromUrl(url);
-    return ref ? { ...ref, host: FORGE_PRODUCTS.github.saasHost } : undefined;
+    return ref ? { ...ref, host: ref.host ?? FORGE_PRODUCTS.github.saasHost } : undefined;
   },
   gitlab: parseGitLabMrUrl,
 };

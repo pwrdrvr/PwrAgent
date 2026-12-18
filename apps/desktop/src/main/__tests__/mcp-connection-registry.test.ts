@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  BOAT_MCP_CONNECTION_ID,
+  PWRGIT_MCP_CONNECTION_ID,
+  PWRSNAP_MCP_CONNECTION_ID,
+} from "@pwragent/shared/contracts/mcp-connections";
 import {
   McpConnectionRegistry,
   normalizeMcpServerUrl,
@@ -22,6 +28,24 @@ afterEach(() => {
 });
 
 describe("McpConnectionRegistry", () => {
+  it("requires a separate operator opt-in for each remote endpoint", () => {
+    const file = configPath();
+    const registry = new McpConnectionRegistry({ configPath: file });
+    const connection = registry.create({ displayName: "SSO", serverUrl: "https://a.example/mcp" });
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    registry.update({ connectionId: connection.id, autoReauthorize: true });
+    expect(registry.get(connection.id)?.autoReauthorize).toBe(true);
+    const approved = fs.readFileSync(file, "utf8");
+    // An older build can edit the endpoint while preserving unknown keys.
+    fs.writeFileSync(file, approved.replace('server_url = "https://a.example/mcp"', 'server_url = "https://other.example/mcp"'));
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    fs.writeFileSync(file, approved);
+    registry.update({ connectionId: connection.id, serverUrl: "https://b.example/mcp" });
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    registry.remove(connection.id);
+    expect(registry.create({ displayName: "SSO", serverUrl: "https://a.example/mcp" }).autoReauthorize).toBeFalsy();
+  });
+
   it("keeps project tool approvals for built-in and stored connections beside rows it cannot read", () => {
     const target = configPath();
     fs.writeFileSync(target, [
@@ -64,7 +88,7 @@ describe("McpConnectionRegistry", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target });
     const serverUrl = process.platform === "win32" ? "pipe:///pipe/example#/mcp?x=%23" : "unix:///tmp/private/server.sock#/mcp?x=%23";
-    const connection = registry.create({ displayName: "Local app", serverUrl });
+    const connection = registry.create({ displayName: "Local app", serverUrl, selectForNewThreads: false });
     expect(connection).toMatchObject({ authMode: "none", selectForNewThreads: false });
     registry.setSelectForNewThreads(connection.id, true);
     registry.setToolApproval(connection.id, "approve");
@@ -76,89 +100,12 @@ describe("McpConnectionRegistry", () => {
     });
     expect(registry.update({ connectionId: connection.id, serverUrl }).connection.authMode).toBe("none");
   });
-  it("synthesizes Sandboxer with opt-in compute and persists independent profile choices", () => {
-    const target = configPath();
-    const registry = new McpConnectionRegistry({ configPath: target, randomId: () => "custom" });
-    expect(registry.get("builtin:sandboxer")).toMatchObject({
-      kind: "sandboxer", authMode: "oauth", serverUrl: "https://sandboxer.com/mcp", sandboxerRole: "compute",
-      enabled: false, selectForNewThreads: false, toolApproval: "approve",
-    });
-    expect(registry.get("pwrsnap")?.toolApproval).toBe("auto");
-    expect(registry.get("pwrgit")?.toolApproval).toBe("auto");
-    registry.setEnabled("builtin:sandboxer", true);
-    registry.setSelectForNewThreads("builtin:sandboxer", true);
-    registry.setToolApproval("builtin:sandboxer", "auto");
-    const reread = new McpConnectionRegistry({ configPath: target });
-    expect(reread.get("builtin:sandboxer")).toMatchObject({ enabled: true, selectForNewThreads: true, toolApproval: "auto" });
-    registry.setEnabled("builtin:sandboxer", false);
-    expect(registry.get("builtin:sandboxer")?.selectForNewThreads).toBe(true);
-    registry.setToolApproval("builtin:sandboxer", "prompt");
-    expect(fs.readFileSync(target, "utf8")).toContain("sandboxer_tool_approval = \"prompt\"");
-    expect(registry.get("builtin:sandboxer")?.toolApproval).toBe("prompt");
-    registry.setToolApproval("builtin:sandboxer", "approve");
-    expect(fs.readFileSync(target, "utf8")).not.toContain("sandboxer_tool_approval");
-    expect(new McpConnectionRegistry({ configPath: target }).get("builtin:sandboxer")?.toolApproval).toBe("approve");
-    expect(() => registry.remove("builtin:sandboxer")).toThrow("Built-in");
-    expect(() => registry.update({ connectionId: "builtin:sandboxer", serverUrl: "https://example.com" })).toThrow("Built-in");
-    expect(registry.create({ displayName: "Sandboxer", serverUrl: "https://example.com/mcp" }).id).toBe("sandboxer");
-    expect(fs.readFileSync(target, "utf8")).not.toContain("sandboxer:compute");
-  });
-
-  it("retains legacy local transport without writing on read and switches explicitly", () => {
-    const target = configPath();
-    const legacy = "# Keep my comment\n[mcp_connections]\nsandboxer_enabled = true\nsandboxer_tool_approval = \"prompt\"\n";
-    fs.writeFileSync(target, legacy);
-    const registry = new McpConnectionRegistry({ configPath: target });
-    expect(registry.get("builtin:sandboxer")).toMatchObject({ authMode: "local_cli", serverUrl: "sandboxer:compute" });
-    expect(fs.readFileSync(target, "utf8")).toBe(legacy);
-    registry.setSandboxerTransport("hosted");
-    expect(registry.get("builtin:sandboxer")).toMatchObject({ authMode: "oauth", enabled: true, toolApproval: "prompt" });
-    expect(fs.readFileSync(target, "utf8")).toContain("# Keep my comment");
-    registry.setSandboxerTransport("local_cli");
-    expect(registry.get("builtin:sandboxer")?.authMode).toBe("local_cli");
-  });
-
-  it("pins the fresh hosted default before saving preferences and falls back from invalid modes", () => {
-    const target = configPath();
-    const registry = new McpConnectionRegistry({ configPath: target });
-    registry.setEnabled("builtin:sandboxer", true);
-    expect(new McpConnectionRegistry({ configPath: target }).get("builtin:sandboxer")?.authMode).toBe("oauth");
-    fs.writeFileSync(target, '[mcp_connections]\nsandboxer_transport = "invalid"\nsandboxer_enabled = true\n');
-    expect(registry.get("builtin:sandboxer")?.authMode).toBe("local_cli");
-    expect(() => registry.setSandboxerTransport("invalid" as "hosted")).toThrow("transport");
-  });
-
-  it("pins only Sandboxer saves and preserves unrelated config on mode changes", () => {
-    const target = configPath();
-    fs.writeFileSync(target, '# operator comment\n[mcp_connections]\npwrsnap_enabled = false\n');
-    const registry = new McpConnectionRegistry({ configPath: target });
-    registry.setEnabled("pwrsnap", true);
-    expect(fs.readFileSync(target, "utf8")).not.toContain("sandboxer_transport");
-    registry.setSandboxerTransport("hosted");
-    registry.setSandboxerTransport("hosted");
-    const saved = fs.readFileSync(target, "utf8");
-    expect(saved).toContain("# operator comment");
-    expect(saved).toContain("pwrsnap_enabled = true");
-    expect(saved.match(/sandboxer_transport/g)).toHaveLength(1);
-  });
-
-  it("cleans up Sandboxer sandboxes on PR close unless the profile turns it off", () => {
-    const target = configPath();
-    const registry = new McpConnectionRegistry({ configPath: target });
-    expect(registry.get("builtin:sandboxer")?.sandboxerCleanupOnPrClose).toBe(true);
-    expect(registry.setSandboxerCleanupOnPrClose(false).sandboxerCleanupOnPrClose).toBe(false);
-    expect(fs.readFileSync(target, "utf8")).toContain("sandboxer_cleanup_on_pr_close = false");
-    expect(new McpConnectionRegistry({ configPath: target }).get("builtin:sandboxer")?.sandboxerCleanupOnPrClose)
-      .toBe(false);
-    expect(registry.setSandboxerCleanupOnPrClose(true).sandboxerCleanupOnPrClose).toBe(true);
-    expect(fs.readFileSync(target, "utf8")).toContain("sandboxer_cleanup_on_pr_close = true");
-    // Only Sandboxer has the setting.
-    expect(registry.get("pwrgit")?.sandboxerCleanupOnPrClose).toBeUndefined();
-  });
 
   it("synthesizes Boat off, approval-gated, and held to a policy that keeps its own invariants", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target });
+    expect(registry.get("pwrsnap")?.toolApproval).toBe("auto");
+    expect(registry.get("pwrgit")?.toolApproval).toBe("auto");
     expect(registry.get("builtin:boat")).toMatchObject({
       kind: "boat",
       authMode: "api_key",
@@ -183,7 +130,9 @@ describe("McpConnectionRegistry", () => {
     // No key is ever written to the config file.
     expect(fs.readFileSync(target, "utf8")).not.toMatch(/api_key|boat_live/);
     // Only Boat carries the policy.
-    expect(registry.get("builtin:sandboxer")?.boatPolicy).toBeUndefined();
+    expect(registry.get("pwrgit")?.boatPolicy).toBeUndefined();
+    expect(() => registry.remove("builtin:boat")).toThrow("Built-in");
+    expect(() => registry.update({ connectionId: "builtin:boat", serverUrl: "https://example.com" })).toThrow("Built-in");
   });
 
   it("marks Linear connections with the profile's pasted-image setting", () => {
@@ -201,50 +150,7 @@ describe("McpConnectionRegistry", () => {
       .toBe(false);
     // Only a Linear connection carries it.
     expect(registry.get(other.id)?.linearPasteImages).toBeUndefined();
-    expect(registry.get("builtin:sandboxer")?.linearPasteImages).toBeUndefined();
-  });
-
-  it("reads a hand-written sandboxer_cleanup_on_pr_close = false as off", () => {
-    const target = configPath();
-    fs.writeFileSync(target, "[mcp_connections]\nsandboxer_cleanup_on_pr_close = false\n");
-    expect(new McpConnectionRegistry({ configPath: target }).get("builtin:sandboxer")?.sandboxerCleanupOnPrClose)
-      .toBe(false);
-  });
-
-  it("preserves a pre-existing sandboxer custom identity alongside the built-in", () => {
-    const target = configPath();
-    const legacy = `[mcp_connections]
-# Existing operator configuration
-[[mcp_connections.connections]]
-id = "sandboxer"
-display_name = "Sandboxer"
-server_url = "https://legacy.example/mcp"
-auth_mode = "oauth"
-enabled = true
-select_for_new_threads = true
-tool_approval = "approve"
-created_at = 123
-updated_at = 456
-`;
-    fs.writeFileSync(target, legacy);
-    const registry = new McpConnectionRegistry({ configPath: target });
-    expect(registry.get("sandboxer")).toMatchObject({
-      id: "sandboxer", kind: "remote", authMode: "oauth",
-      serverUrl: "https://legacy.example/mcp", selectForNewThreads: true,
-      toolApproval: "approve", createdAt: 123, updatedAt: 456,
-    });
-    expect(registry.get("builtin:sandboxer")).toMatchObject({ kind: "sandboxer", enabled: false });
-    expect(fs.readFileSync(target, "utf8")).toBe(legacy);
-    registry.setEnabled("builtin:sandboxer", true);
-    expect(registry.get("sandboxer")?.enabled).toBe(true);
-    registry.setEnabled("sandboxer", false);
-    expect(registry.get("builtin:sandboxer")?.enabled).toBe(true);
-    registry.update({ connectionId: "sandboxer", displayName: "Existing remote" });
-    expect(new McpConnectionRegistry({ configPath: target }).get("sandboxer")).toMatchObject({
-      kind: "remote", enabled: false, displayName: "Existing remote", selectForNewThreads: true,
-    });
-    expect(registry.remove("sandboxer")).toBe(true);
-    expect(registry.get("builtin:sandboxer")).toBeDefined();
+    expect(registry.get("builtin:boat")?.linearPasteImages).toBeUndefined();
   });
 
   it("reserves PwrGit's routing ID when creating a custom connection", () => {
@@ -260,12 +166,26 @@ updated_at = 456
     expect(registry.get(created.id)?.serverUrl).toBe("https://mcp.example.com/mcp");
   });
 
-  it("refuses a second connection for an address that already has one", () => {
-    // `uniqueId` only keeps the slug distinct, so the same endpoint could be
-    // registered repeatedly -- each row needing its own consent and showing
-    // up separately in every thread's picker. The agent tool reaches this
-    // without a person: a model retrying a `create` it never saw the answer
-    // to would write the second row.
+  it("adds a second account at an address that already has one", () => {
+    // Two Atlassian sites, one MCP endpoint: each connection signs in on its
+    // own, because credentials are stored per connection id.
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    const acme = registry.create({
+      displayName: "Atlassian Rovo - Acme",
+      serverUrl: "https://mcp.atlassian.com/v2/mcp",
+    });
+    const globex = registry.create({
+      displayName: "Atlassian Rovo - Globex",
+      serverUrl: "https://mcp.atlassian.com/v2/mcp",
+    });
+    expect(globex.id).not.toBe(acme.id);
+    expect(registry.list().filter((entry) => entry.kind === "remote").map((entry) => entry.displayName))
+      .toEqual(["Atlassian Rovo - Acme", "Atlassian Rovo - Globex"]);
+  });
+
+  it("refuses the same address under the same name", () => {
+    // The agent tool reaches this without a person: a model retrying a
+    // `create` it never saw the answer to must not write a second row.
     const registry = new McpConnectionRegistry({ configPath: configPath() });
     registry.create({
       displayName: "Datadog",
@@ -273,22 +193,102 @@ updated_at = 456
     });
     expect(() =>
       registry.create({
-        displayName: "Datadog again",
-        serverUrl: "https://mcp.example.com/mcp",
+        displayName: "  datadog ",
+        serverUrl: "https://MCP.example.com/mcp",
       }),
-    ).toThrow("Datadog is already registered for that address.");
+    ).toThrow("Datadog already uses this name for that address. Give the new connection a different name.");
     expect(registry.list().filter((entry) => entry.kind === "remote")).toHaveLength(1);
+  });
+
+  it("refuses a rename or re-point onto another connection's address and name", () => {
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    registry.create({ displayName: "Work", serverUrl: "https://a.example/mcp" });
+    const other = registry.create({ displayName: "Home", serverUrl: "https://a.example/mcp" });
+    const moved = registry.create({ displayName: "Work", serverUrl: "https://b.example/mcp" });
+    expect(() => registry.update({ connectionId: other.id, displayName: "work" }))
+      .toThrow("Work already uses this name for that address.");
+    expect(() => registry.update({ connectionId: moved.id, serverUrl: "https://a.example/mcp" }))
+      .toThrow("Work already uses this name for that address.");
+    // Renaming a connection to its own name in another case is not a clash.
+    expect(registry.update({ connectionId: other.id, displayName: "HOME" }).connection.displayName).toBe("HOME");
+  });
+
+  it("allows a create exactly when no stored connection has the same address and name (model)", () => {
+    // Model: a set of (normalized address, lower-cased name) pairs. Pre-fix,
+    // any second create at an address threw, whatever its name.
+    const urls = ["https://a.example/mcp", "https://A.example/mcp/", "https://b.example/mcp"];
+    const names = ["Work", "work", "Home", " Home  "];
+    fc.assert(
+      fc.property(
+        fc.array(fc.record({ url: fc.constantFrom(...urls), name: fc.constantFrom(...names) }), { minLength: 1, maxLength: 8 }),
+        (attempts) => {
+          const registry = new McpConnectionRegistry({ configPath: configPath() });
+          const model = new Set<string>();
+          for (const attempt of attempts) {
+            const key = `${normalizeMcpServerUrl(attempt.url)}\u0000${attempt.name.trim().toLowerCase()}`;
+            const create = () => registry.create({ displayName: attempt.name, serverUrl: attempt.url });
+            if (model.has(key)) {
+              expect(create).toThrow("already uses this name for that address");
+            } else {
+              create();
+              model.add(key);
+            }
+          }
+          expect(registry.list().filter((entry) => entry.kind === "remote")).toHaveLength(model.size);
+        },
+      ),
+      { numRuns: 5 },
+    );
   });
 
   it("refuses a connection that shadows a built-in's address", () => {
     const registry = new McpConnectionRegistry({ configPath: configPath() });
-    registry.setSandboxerTransport("hosted");
     expect(() =>
       registry.create({
-        displayName: "Not Sandboxer",
-        serverUrl: "https://sandboxer.com/mcp",
+        displayName: "Not Boat",
+        serverUrl: "https://boat.dev/api/v1",
       }),
-    ).toThrow("Sandboxer is already registered for that address.");
+    ).toThrow("Boat is already registered for that address.");
+  });
+
+  it("refuses updating a remote connection onto a built-in server's address", () => {
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    const created = registry.create({
+      displayName: "Custom",
+      serverUrl: "https://custom.example/mcp",
+    });
+    expect(() =>
+      registry.update({
+        connectionId: created.id,
+        serverUrl: "https://boat.dev/api/v1",
+      }),
+    ).toThrow("Boat is already registered for that address.");
+    expect(registry.get(created.id)?.serverUrl).toBe("https://custom.example/mcp");
+  });
+
+  it("refuses duplicate names that differ only in repeated internal whitespace on hand-edited rows", () => {
+    const target = configPath();
+    fs.writeFileSync(
+      target,
+      [
+        "[[mcp_connections.connections]]",
+        'id = "atlassian-work"',
+        'display_name = "Atlassian   Rovo"',
+        'server_url = "https://mcp.atlassian.com/v2/mcp"',
+        'auth_mode = "oauth"',
+        "enabled = true",
+        "created_at = 1",
+        "updated_at = 1",
+      ].join("\n"),
+      "utf8",
+    );
+    const registry = new McpConnectionRegistry({ configPath: target });
+    expect(() =>
+      registry.create({
+        displayName: "Atlassian Rovo",
+        serverUrl: "https://mcp.atlassian.com/v2/mcp",
+      }),
+    ).toThrow("already uses this name for that address");
   });
 
   it("re-points a connection in place instead of forcing remove-and-retype", () => {
@@ -366,7 +366,6 @@ updated_at = 456
     expect(registry.list()).toMatchObject([
       { id: "pwrsnap", kind: "pwrsnap" },
       { id: "pwrgit", kind: "pwrgit" },
-      { id: "builtin:sandboxer", kind: "sandboxer" },
       { id: "builtin:boat", kind: "boat" },
       {
         id: "atlassian-rovo",
@@ -380,7 +379,6 @@ updated_at = 456
     expect(registry.list().map((connection) => connection.id)).toEqual([
       "pwrsnap",
       "pwrgit",
-      "builtin:sandboxer",
       "builtin:boat",
     ]);
     expect(fs.readFileSync(target, "utf8")).toContain("theme = \"dark\"");
@@ -453,7 +451,7 @@ updated_at = 456
     });
 
     expect(registry.list().map((connection) => connection.id))
-      .toEqual(["pwrsnap", "pwrgit", "builtin:sandboxer", "builtin:boat", "acme"]);
+      .toEqual(["pwrsnap", "pwrgit", "builtin:boat", "acme"]);
 
     registry.setEnabled("acme", false);
 
@@ -507,11 +505,11 @@ updated_at = 456
 
     expect(registry.remove("acme")).toBe(true);
     expect(registry.list().map((connection) => connection.id))
-      .toEqual(["pwrsnap", "pwrgit", "builtin:sandboxer", "builtin:boat"]);
+      .toEqual(["pwrsnap", "pwrgit", "builtin:boat"]);
     expect(fs.readFileSync(target, "utf8")).not.toContain("acme");
   });
 
-  it("selects a connection for new threads only when asked to", () => {
+  it("starts a connection someone adds on in new threads", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({
       configPath: target,
@@ -521,13 +519,9 @@ updated_at = 456
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
-    // Opt-in. A connection that started handing itself to every new thread
-    // the moment it was added would be the thing this switch exists to avoid.
-    expect(created.selectForNewThreads).toBe(false);
-
-    expect(
-      registry.setSelectForNewThreads(created.id, true).selectForNewThreads,
-    ).toBe(true);
+    // A server someone just added is meant to be used. Created off, it sat
+    // unselected in every new thread with nothing on its row to say so.
+    expect(created.selectForNewThreads).toBe(true);
     expect(
       new McpConnectionRegistry({ configPath: target }).get(created.id),
     ).toMatchObject({ enabled: true, selectForNewThreads: true });
@@ -604,14 +598,16 @@ updated_at = 456
     registry.create({
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
+      selectForNewThreads: false,
     });
-    // Nor onto a row as it is created: off is the absence of the key.
+    // Nor onto a row created off: off is the absence of the key.
     expect(fs.readFileSync(target, "utf8")).not.toContain(
       "select_for_new_threads",
     );
     const acme = registry.create({
       displayName: "Acme",
       serverUrl: "https://mcp.acme.example/mcp",
+      selectForNewThreads: false,
     });
 
     // A rewrite of the block for one connection's sake must not stamp the
@@ -623,21 +619,32 @@ updated_at = 456
     expect(registry.get("datadog")?.selectForNewThreads).toBe(false);
   });
 
-  it("selects a built-in for new threads through its own key", () => {
+  it("starts PwrSnap and PwrGit on in new threads, Boat off, each through its own key", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target });
 
-    expect(registry.get("pwrgit")?.selectForNewThreads).toBe(false);
+    // Never touched: the apps' own tools are meant to be used, while a
+    // selected Boat can start billed sandboxes.
+    expect(registry.get("pwrgit")?.selectForNewThreads).toBe(true);
+    expect(registry.get("pwrsnap")?.selectForNewThreads).toBe(true);
+    expect(registry.get("builtin:boat")?.selectForNewThreads).toBe(false);
+
     expect(
-      registry.setSelectForNewThreads("pwrgit", true).selectForNewThreads,
-    ).toBe(true);
+      registry.setSelectForNewThreads("pwrgit", false).selectForNewThreads,
+    ).toBe(false);
+    // Off is written out, so the default cannot turn it back on.
     expect(fs.readFileSync(target, "utf8")).toContain(
-      "pwrgit_select_for_new_threads = true",
+      "pwrgit_select_for_new_threads = false",
     );
     const reread = new McpConnectionRegistry({ configPath: target });
-    expect(reread.get("pwrgit")?.selectForNewThreads).toBe(true);
+    expect(reread.get("pwrgit")?.selectForNewThreads).toBe(false);
     // Each built-in has its own key; one does not carry the other along.
-    expect(reread.get("pwrsnap")?.selectForNewThreads).toBe(false);
+    expect(reread.get("pwrsnap")?.selectForNewThreads).toBe(true);
+
+    registry.setSelectForNewThreads("builtin:boat", true);
+    expect(
+      new McpConnectionRegistry({ configPath: target }).get("builtin:boat")?.selectForNewThreads,
+    ).toBe(true);
   });
 
   it("refuses to park a connection that no longer exists", () => {
@@ -824,4 +831,238 @@ describe("McpConnectionRegistry GitHub connections", () => {
     expect(new McpConnectionRegistry({ configPath: target }).get("gh")?.github)
       .toEqual({ account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: true });
   });
+
+  it("persists optional GitHub MCP artifact feature flags and clears them when turned off", () => {
+    const target = configPath();
+    const registry = new McpConnectionRegistry({ configPath: target });
+    const created = registry.createGithub({
+      displayName: "GitHub Preview",
+      github: { ...github, pullRequestArtifacts: true, issueArtifacts: true },
+    });
+    const saved = fs.readFileSync(target, "utf8");
+    expect(saved).toContain("pull_request_artifacts = true");
+    expect(saved).toContain("issue_artifacts = true");
+    expect(new McpConnectionRegistry({ configPath: target }).get(created.id)?.github).toEqual({
+      ...github,
+      pullRequestArtifacts: true,
+      issueArtifacts: true,
+    });
+
+    const cleared = registry.update({ connectionId: created.id, github });
+    expect(cleared.launchChanged).toBe(true);
+    const updatedSource = fs.readFileSync(target, "utf8");
+    expect(updatedSource).not.toContain("pull_request_artifacts");
+    expect(updatedSource).not.toContain("issue_artifacts");
+    expect(new McpConnectionRegistry({ configPath: target }).get(created.id)?.github).toEqual(github);
+  });
+
+  it("persists remote HTTP headers (plain + secret names only) and custom OAuth client config in config.toml", () => {
+    const target = configPath();
+    const registry = new McpConnectionRegistry({ configPath: target, randomId: () => "remote1" });
+    const created = registry.create({
+      displayName: "Google Workspace",
+      serverUrl: "https://mcp.workspace.example/mcp",
+      authMode: "oauth",
+      headers: [
+        { name: "X-Tenant", secret: false, value: "${TENANT_ID:-default}" },
+        { name: "X-Api-Key", secret: true },
+      ],
+      oauthClient: {
+        clientId: "client-abc",
+        hasClientSecret: true,
+        issuer: "https://accounts.google.com",
+        tokenEndpoint: "https://oauth2.googleapis.com/token",
+      },
+    });
+
+    const reread = new McpConnectionRegistry({ configPath: target }).get(created.id);
+    expect(reread?.headers).toEqual([
+      { name: "X-Tenant", secret: false, value: "${TENANT_ID:-default}" },
+      { name: "X-Api-Key", secret: true },
+    ]);
+    expect(reread?.oauthClient).toEqual({
+      clientId: "client-abc",
+      hasClientSecret: true,
+      issuer: "https://accounts.google.com",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+    });
+
+    // Clearing headers and oauthClient removes those TOML keys cleanly.
+    const updated = registry.update({
+      connectionId: created.id,
+      headers: [],
+      oauthClient: null,
+      authMode: "none",
+    });
+    expect(updated.headersChanged).toBe(true);
+    expect(updated.oauthClientChanged).toBe(true);
+    expect(updated.authModeChanged).toBe(true);
+    const afterClear = new McpConnectionRegistry({ configPath: target }).get(created.id);
+    expect(afterClear?.headers).toBeUndefined();
+    expect(afterClear?.oauthClient).toBeUndefined();
+    expect(afterClear?.authMode).toBe("none");
+  });
 });
+
+describe("McpConnectionRegistry new-thread default", () => {
+  /*
+   * The rule: a connection someone adds is on in new threads unless its
+   * caller says otherwise, on every create path, and it reads back the same.
+   * Every path used to write it off, so a server added in Settings sat
+   * unselected in each new thread while its row's only switch read "on".
+   */
+  it("starts every created kind on in new threads unless told otherwise, and keeps it", () => {
+    const launch = { command: "/opt/fixture/bin/server", args: [], env: [] };
+    const ipcUrl = process.platform === "win32" ? "pipe:///pipe/fixture#/mcp" : "unix:///tmp/fixture/server.sock#/mcp";
+    const github = {
+      account: "gh_cli" as const,
+      server: "hosted" as const,
+      toolsets: ["repos"] as Array<"repos">,
+      readOnly: false,
+      skills: false,
+    };
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            kind: fc.constantFrom("remote", "ipc", "stdio", "github"),
+            choice: fc.constantFrom(undefined, true, false),
+          }),
+          { minLength: 1, maxLength: 6 },
+        ),
+        (steps) => {
+          const target = configPath();
+          const registry = new McpConnectionRegistry({ configPath: target });
+          const expected = new Map<string, boolean>();
+          steps.forEach((step, index) => {
+            const choice = step.choice === undefined ? {} : { selectForNewThreads: step.choice };
+            const displayName = `Server ${index}`;
+            const created = step.kind === "stdio"
+              ? registry.createStdio({ displayName, launch, ...choice })
+              : step.kind === "github"
+                ? registry.createGithub({ displayName, github, ...choice })
+                : registry.create({
+                  displayName,
+                  serverUrl: step.kind === "ipc" ? ipcUrl : `https://mcp${index}.example.com/mcp`,
+                  ...choice,
+                });
+            expect(created.selectForNewThreads).toBe(step.choice ?? true);
+            expect(created.enabled).toBe(true);
+            expected.set(created.id, step.choice ?? true);
+          });
+          const reread = new McpConnectionRegistry({ configPath: target });
+          for (const [id, selected] of expected) {
+            expect(reread.get(id)?.selectForNewThreads).toBe(selected);
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
+  });
+
+  /**
+   * The new-thread choice is the operator's: once a connection exists, only
+   * its own switch changes it. Enabling, editing, toggling or removing other
+   * connections, and reading the file back in a new process, leave it where
+   * it was. Built-ins start on (PwrSnap, PwrGit) or off (Boat, which bills).
+   */
+  it("keeps every connection's new-thread choice through any edit sequence", () => {
+    fc.assert(
+      fc.property(fc.array(newThreadChoiceOperation, { minLength: 1, maxLength: 16 }), replayNewThreadChoices),
+      { numRuns: Number(process.env.MBT_RUNS ?? 40) },
+    );
+  });
+
+  // A created row defaults on, so turning it off has to remove the stored
+  // `true` rather than leave the merge keeping it.
+  it("keeps a created connection off in new threads after a reload", () => {
+    replayNewThreadChoices([
+      { op: "create", kind: "remote", choice: undefined },
+      { op: "select", target: 0, value: false },
+      { op: "reload" },
+    ]);
+  });
+});
+
+type NewThreadChoiceOperation =
+  | { op: "create"; kind: "remote" | "stdio" | "github"; choice: boolean | undefined }
+  | { op: "select" | "enable"; target: number; value: boolean }
+  | { op: "rename" | "remove"; target: number }
+  | { op: "reload" };
+
+const newThreadChoiceTarget = fc.nat({ max: 7 });
+const newThreadChoiceOperation: fc.Arbitrary<NewThreadChoiceOperation> = fc.oneof(
+  fc.record({
+    op: fc.constant("create" as const),
+    kind: fc.constantFrom("remote" as const, "stdio" as const, "github" as const),
+    choice: fc.constantFrom(undefined, true, false),
+  }),
+  fc.record({
+    op: fc.constantFrom("select" as const, "enable" as const),
+    target: newThreadChoiceTarget,
+    value: fc.boolean(),
+  }),
+  fc.record({ op: fc.constantFrom("rename" as const, "remove" as const), target: newThreadChoiceTarget }),
+  fc.constant({ op: "reload" as const }),
+);
+
+function replayNewThreadChoices(operations: NewThreadChoiceOperation[]): void {
+  const launch = { command: "/opt/fixture/bin/server", args: [], env: [] };
+  const github = {
+    account: "gh_cli" as const,
+    server: "hosted" as const,
+    toolsets: ["repos"] as Array<"repos">,
+    readOnly: false,
+    skills: false,
+  };
+  const file = configPath();
+  let registry = new McpConnectionRegistry({ configPath: file });
+  const builtIns: readonly string[] = [PWRSNAP_MCP_CONNECTION_ID, PWRGIT_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID];
+  const expected = new Map<string, boolean>([
+    [PWRSNAP_MCP_CONNECTION_ID, true],
+    [PWRGIT_MCP_CONNECTION_ID, true],
+    [BOAT_MCP_CONNECTION_ID, false],
+  ]);
+  const ids = (): string[] => [...expected.keys()];
+  const check = (label: string) => {
+    const actual = Object.fromEntries(ids().map((id) => [id, registry.get(id)?.selectForNewThreads]));
+    expect({ label, actual }).toEqual({ label, actual: Object.fromEntries(expected) });
+  };
+  check("initial");
+  operations.forEach((step, index) => {
+    const label = `${index}: ${step.op}`;
+    if (step.op === "create") {
+      const choice = step.choice === undefined ? {} : { selectForNewThreads: step.choice };
+      const displayName = `Server ${index}`;
+      const created = step.kind === "stdio"
+        ? registry.createStdio({ displayName, launch, ...choice })
+        : step.kind === "github"
+          ? registry.createGithub({ displayName, github, ...choice })
+          : registry.create({ displayName, serverUrl: `https://mcp${index}.example.com/mcp`, ...choice });
+      expected.set(created.id, step.choice ?? true);
+    } else if (step.op === "reload") {
+      registry = new McpConnectionRegistry({ configPath: file });
+    } else {
+      // Counted from the newest, so short sequences reach created rows.
+      const all = ids();
+      const id = all[all.length - 1 - (step.target % all.length)]!;
+      if (step.op === "select") {
+        registry.setSelectForNewThreads(id, step.value);
+        expected.set(id, step.value);
+      } else if (step.op === "enable") {
+        registry.setEnabled(id, step.value);
+      } else if (builtIns.includes(id)) {
+        // Built-ins cannot be renamed or removed.
+        return;
+      } else if (step.op === "rename") {
+        registry.update({ connectionId: id, displayName: `Renamed ${index}` });
+      } else {
+        registry.remove(id);
+        expected.delete(id);
+      }
+    }
+    check(label);
+  });
+  registry = new McpConnectionRegistry({ configPath: file });
+  check("final reload");
+}

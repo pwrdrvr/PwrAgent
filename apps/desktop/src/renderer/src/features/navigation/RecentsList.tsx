@@ -13,6 +13,7 @@ import type {
   NavigationRelativePinMove,
   PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { isSettledThread } from "./paged-directory-presentation";
 import { comparePinnedThreads, isKeptAtTopThread, isPinnedThread } from "@pwragent/shared/thread-pins";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { PinIcon } from "../../icons";
@@ -20,14 +21,20 @@ import { useDropIndicatorController } from "./drag-drop";
 import type { NestThreadHandler } from "./thread-nest-drop";
 import { useSubthreadReorderDrag } from "./useSubthreadReorderDrag";
 import { useThreadNestDrag } from "./useThreadNestDrag";
-import { canFoldSubthreads, createSubthreadTrays, ordinaryChildCountOf } from "./subthread-trays";
+import {
+  canFoldSubthreads,
+  createSubthreadTrays,
+  getSubthreadDisclosureCount,
+  ordinaryChildCountOf,
+  subthreadTrayContent,
+} from "./subthread-trays";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import {
   threadSummaryIdentityKey,
   threadSupportsFederationCapability,
 } from "../../lib/federated-thread-events";
 import {
-  getSubthreadDisclosureCount,
+  hasNativeSubAgents,
   isSubthreadSectionCollapsed,
   NativeSubAgentsDisclosure,
 } from "./NativeSubAgentsDisclosure";
@@ -42,13 +49,16 @@ import { isThreadActive, isThreadAwaitingReview, isThreadRemoteWork } from "./Th
 import { isFederationViewerWindow } from "../../lib/federation-window";
 import { useThreadPinOrdering, type ThreadPinScope } from "./useThreadPinOrdering";
 import {
+  indexStartingSubthreads,
   interleaveStartingSubthreads,
   isSubthreadLaunchpadDraft,
   selectUnlandedStartingThreads,
+  startingThreadIsSelected,
   type PendingSidebarRow,
 } from "./StartingThreadRow";
 import { PendingThreadRow } from "./SubthreadDraftRow";
 import type { SubthreadLaunchpadDraft } from "../../lib/useThreadNavigation";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 type RecentsListProps = {
   presentationOrder?: NavigationPresentationOrder;
@@ -76,6 +86,8 @@ type RecentsListProps = {
   queuedMessageThreadKeys?: Record<string, ThreadQueuedMessageState>;
   draftThreadKeys?: Record<string, boolean>;
   composerSourceThreadKey?: string;
+  /** Single renderer snooze wake clock timestamp. */
+  snoozeClockNow?: number;
   /** The thread whose ⋮ actions menu is open, for that button's `aria-expanded`. */
   actionsMenuThreadKey?: string;
   /** The row whose title is a rename field. */
@@ -129,10 +141,11 @@ type RecentsListProps = {
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -272,7 +285,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     const children = childrenByParentKey.get(parentKey) ?? [];
     const key = entry.key;
     const row = threadByKey.get(key);
-    if (row && !children.some((child) => threadSummaryIdentityKey(child) === key)) children.push(row);
+    if (row && !isSettledThread(row) && !children.some((child) => threadSummaryIdentityKey(child) === key)) children.push(row);
     childrenByParentKey.set(parentKey, children);
   }
   const canSetSubthreadsCollapsed = Boolean(props.onSetSubthreadsCollapsed);
@@ -312,7 +325,8 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   const visitingLabelId = useId();
   const startingSubthreads = startingThreads.filter((creation) =>
     creation.parentThreadKey && renderedThreadKeys.has(creation.parentThreadKey));
-  const startingRootThreads = startingThreads.filter((creation) => !startingSubthreads.includes(creation));
+  const startsInTray = indexStartingSubthreads(startingSubthreads);
+  const startingRootThreads = startingThreads.filter((creation) => !creation.parentThreadKey || !renderedThreadKeys.has(creation.parentThreadKey));
   // The list's section exists only under a drawn Pinned group: with no pin
   // the list is all there is, and folding it would leave the lens blank.
   const listSection = props.listSection;
@@ -363,7 +377,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     const children = trays.subtree(parentKey);
     const directChildKeys = trays.directChildKeys(parentKey);
     const directChildKeySet = new Set(directChildKeys);
-    const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+    const hasParentNativeSubAgents = hasNativeSubAgents(parent);
     const subthreadsCollapsed = isSubthreadSectionCollapsed(parent);
     const canManageSubthreads = threadSupportsFederationCapability(
       parent,
@@ -373,28 +387,31 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       trayKey: parentKey,
       subtree: children,
       depthOf: trays.depth,
-      creations: startingSubthreads,
+      creations: startingSubthreads.length ? startsInTray(parentKey, children.map(threadSummaryIdentityKey)) : [],
     });
     // A starting child opens its tray: the created thread does the same when
     // it lands, so the row is already where it will be.
     const startsSubthread = trayEntries.length > children.length;
-    if (
-      (((parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
-        || subthreadsCollapsed)
-      && !startsSubthread
-    ) {
+    const content = subthreadTrayContent({
+      ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length),
+      hasNativeSubAgents: hasParentNativeSubAgents,
+      collapsed: subthreadsCollapsed,
+      startsSubthread,
+    });
+    if (!content.drawn) {
       return null;
     }
 
     return (
-      <div className="subthread-list" role="list" aria-label={`Sub-threads of ${parent.title}`} data-subthread-tray={parentKey}>
+      // A folded tray, or one with only sub-agents, holds no thread rows.
+      <div className="subthread-list" role="list" aria-label={`${content.childRows ? "Sub-threads" : "Sub-agents"} of ${parent.title}`} data-subthread-tray={parentKey}>
         {/* The parent's own workers lead its tray. Trailing them after every
             child read as the last child's workers and buried them under a
             long child list. */}
-        {nativeSubAgentCount > 0 ? (
+        {hasParentNativeSubAgents ? (
           <NativeSubAgentsDisclosure thread={parent} />
         ) : null}
-        {trayEntries.flatMap((entry) => {
+        {content.childRows ? trayEntries.flatMap((entry) => {
           if (entry.kind === "starting") {
             return [
               <PendingThreadRow
@@ -402,7 +419,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
                 entry={entry.creation}
                 locationMode="label"
                 nestedDepth={entry.depth}
-                selected={props.selectedThreadKey === entry.creation.selectionKey}
+                selected={startingThreadIsSelected(entry.creation, props.selectedThreadKey)}
                 onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
                 onSelect={props.onSelectStartingThread}
               />,
@@ -431,6 +448,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
               queuedMessageThreadKeys={props.queuedMessageThreadKeys}
               hasUnsentDraft={props.draftThreadKeys?.[childKey] === true}
               composerSourceThreadKey={props.composerSourceThreadKey}
+              snoozeClockNow={child.snoozedUntil !== undefined ? props.snoozeClockNow : undefined}
               actionsMenuOpen={childKey === props.actionsMenuThreadKey}
               renaming={isRenamingRow(props.renamingRow, childKey, undefined)}
               onRequestRename={props.onRequestRenameThread}
@@ -458,6 +476,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
               onDetachPullRequests={props.onDetachPullRequests}
               onPrefetchPullRequests={props.onPrefetchPullRequests}
               onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+              onPrefetchTranscript={props.onPrefetchTranscript}
               onRevealSelectedThreadComplete={
                 props.onRevealSelectedThreadComplete
               }
@@ -469,7 +488,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
             // A child's workers belong to the child, so they render under its
             // own row. They follow it out of this tray when it is unlinked,
             // because the child summary is what carries them.
-            child.codexNativeSubAgents?.length ? (
+            hasNativeSubAgents(child) ? (
               <NativeSubAgentsDisclosure
                 key={`${childKey}:subagents`}
                 nested
@@ -481,8 +500,8 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
             ...trays.pagesAfter(childKey).flatMap((pageParent) =>
               renderSubthreadPages(pageParent, props.pagedNavigation)),
           ];
-        })}
-        {renderSubthreadPages(parent, props.pagedNavigation)}
+        }) : null}
+        {content.childRows ? renderSubthreadPages(parent, props.pagedNavigation) : null}
       </div>
     );
   };
@@ -547,6 +566,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       queuedMessageThreadKeys: props.queuedMessageThreadKeys,
       hasUnsentDraft: props.draftThreadKeys?.[key] === true,
       composerSourceThreadKey: props.composerSourceThreadKey,
+      snoozeClockNow: thread.snoozedUntil !== undefined ? props.snoozeClockNow : undefined,
       actionsMenuOpen: key === props.actionsMenuThreadKey,
       renaming: isRenamingRow(props.renamingRow, key, undefined),
       onRequestRename: props.onRequestRenameThread,
@@ -563,6 +583,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       onDetachPullRequests: props.onDetachPullRequests,
       onPrefetchPullRequests: props.onPrefetchPullRequests,
       onPrefetchGitWorkingState: props.onPrefetchGitWorkingState,
+      onPrefetchTranscript: props.onPrefetchTranscript,
       onRevealSelectedThreadComplete: props.onRevealSelectedThreadComplete,
       onSelectThread: selectThread,
       onSetReaction: props.onSetReaction,
@@ -615,12 +636,16 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   // Its recovery control must still show with no pin loaded: the list below
   // never carries a pin, so without it every pin would stay hidden.
   const pinnedFooter = pinnedResource && (pinnedResource.state.rebaselineRequired
-    || pinnedResource.state.page?.nextCursor) ? (
+    || pinnedResource.state.page?.nextCursor
+    || (pinnedResource.state.page?.rangeStart ?? 0) > 0) ? (
     <div role="listitem">
+      {(pinnedResource.state.page?.rangeStart ?? 0) > 0 && !pinnedResource.state.rebaselineRequired ? (
+        <SidebarShowMore kind="reload" busy={Boolean(pinnedResource.loadingMore)} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
+      ) : null}
       {pinnedResource.state.rebaselineRequired ? (
         <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
       ) : pinnedResource.state.page?.nextCursor ? (
-        <SidebarShowMore busy={pinnedResource.loading} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
+        <SidebarShowMore busy={Boolean(pinnedResource.loadingMore)} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
       ) : null}
     </div>
   ) : null;
@@ -689,7 +714,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
           <PendingThreadRow
             entry={creation}
             locationMode="label"
-            selected={props.selectedThreadKey === creation.selectionKey}
+            selected={startingThreadIsSelected(creation, props.selectedThreadKey)}
             showParent
             onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
             onSelect={props.onSelectStartingThread}
@@ -809,6 +834,34 @@ function formatUnreadThreadCount(count: number): string {
 }
 
 /**
+ * A section header's accessible name. It opens with the text the header
+ * shows, in the order the DOM shows it: the title, then (collapsed) each
+ * readout's digits, then the count. WCAG 2.5.3 (Label in Name) needs that
+ * run intact, so a speech-input user who says what they see ("click Pinned
+ * 3") reaches the header. The words after it say what each digit counts, in
+ * the same order.
+ */
+export function describeThreadSectionHeader(
+  title: string,
+  counts: PinnedGroupCounts,
+  collapsed: boolean,
+): string {
+  const shown = collapsed
+    ? [
+      counts.activeLocal,
+      ...(counts.activeRemote === undefined ? [] : [counts.activeRemote]),
+      counts.review,
+      counts.total,
+    ]
+    : [counts.total];
+  return [
+    [title, ...shown].join(" "),
+    ...(collapsed ? [describeAttentionCounts(counts, formatUnreadThreadCount)] : []),
+    formatPinnedThreadCount(counts.total),
+  ].join(", ");
+}
+
+/**
  * A section of Updated and Created: the Pinned group, or the time-sorted
  * list under it, headed by its lens tab's name. Both use a project header's
  * primitives (the disclosure caret, the label, the right-aligned meta), so
@@ -832,11 +885,7 @@ function ThreadSection(props: {
   children: ReactNode;
 }) {
   const { counts } = props;
-  const label = [
-    props.title,
-    formatPinnedThreadCount(counts.total),
-    ...(props.collapsed ? [describeAttentionCounts(counts, formatUnreadThreadCount)] : []),
-  ].join(", ");
+  const label = describeThreadSectionHeader(props.title, counts, props.collapsed);
   return (
     <section
       className={`pinned-group${props.className ? ` ${props.className}` : ""}`}
@@ -863,6 +912,11 @@ function ThreadSection(props: {
               <span className="thread-row__title directory-row__title">{props.title}</span>
             </span>
           </span>
+          {/* The spaces between the visible pieces render nothing (grid and
+              flex drop whitespace-only text), but a tool that reads the
+              header's text joins its nodes as they stand: axe read "Pinned1"
+              without them and matched no word of the name. */}
+          {" "}
           <span className="directory-row__summary-meta">
             {props.collapsed ? (
               <>
@@ -870,7 +924,9 @@ function ThreadSection(props: {
                   activeLocal={counts.activeLocal}
                   activeRemote={counts.activeRemote}
                 />
+                {" "}
                 <AttentionReviewReadout count={counts.review} />
+                {" "}
               </>
             ) : null}
             <span aria-hidden="true" className="pinned-group__count">

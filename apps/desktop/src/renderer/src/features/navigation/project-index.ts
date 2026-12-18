@@ -93,6 +93,37 @@ export function spyProjects(
   return { current: inView[0] ?? null, inView };
 }
 
+/**
+ * The one project the index marks with the accent rail: the project the
+ * operator last chose, while it is on screen. A name clicked in the index
+ * counts until the selection changes; otherwise it is the selected thread's
+ * project. With neither on screen, it is the project at the top of the list
+ * (`spy.current`), so scrolling away follows the list, as in PwrGit.
+ *
+ * The accent once always went to the top project. Scrolled so the selected
+ * project sat below another project's tail, the index then lit the top
+ * project's rail and the selected project's tint, both in the accent, which
+ * read as two selections. Preferring the selection alone broke the other
+ * way: clicking a name above the selected project left the accent on the
+ * selection. The on-screen run still starts at the top project, so the grey
+ * rail keeps showing where the list is.
+ */
+export function projectIndexLocation(
+  spy: ProjectSpy,
+  selectedKeys: ReadonlySet<string>,
+  jumpedKey: string | null = null,
+): string | null {
+  if (jumpedKey !== null && spy.inView.includes(jumpedKey)) return jumpedKey;
+  return spy.inView.find((key) => selectedKeys.has(key)) ?? spy.current;
+}
+
+/** The selection as one comparable value, so a click in the index can be
+ *  dropped once the selection moves on. Sorted: reordering the projects is
+ *  not a new selection. */
+export function projectSelectionSignature(selectedKeys: Iterable<string>): string {
+  return [...selectedKeys].sort().join("\n");
+}
+
 export function sameProjectSpy(a: ProjectSpy, b: ProjectSpy): boolean {
   return (
     a.current === b.current
@@ -122,13 +153,20 @@ export function jumpScrollPlan(input: {
   tailHeight: number;
   /** Where the headers stick, below the list's top edge, in px. */
   topInset?: number;
+  /**
+   * The list's content, the tail included, in px. A list shorter than its
+   * viewport reports a `scrollHeight` of the viewport, so the free space
+   * below its content would go uncounted and the tail fall short.
+   */
+  contentHeight?: number;
 }): { scrollTop: number; tailHeight: number } {
   const target = Math.max(
     0,
     Math.round(input.scrollTop + input.blockTop - (input.topInset ?? 0)),
   );
-  const maxScroll = Math.max(0, input.scrollHeight - input.clientHeight);
-  const missing = target - maxScroll;
+  // Below zero for a list shorter than its viewport.
+  const maxScroll = (input.contentHeight ?? input.scrollHeight) - input.clientHeight;
+  const missing = target > Math.max(0, maxScroll) ? target - maxScroll : 0;
   return {
     scrollTop: target,
     tailHeight: missing > 0 ? input.tailHeight + missing : input.tailHeight,

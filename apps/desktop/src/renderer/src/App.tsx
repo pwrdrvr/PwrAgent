@@ -1,3 +1,8 @@
+import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
+import { resolveActiveDictationProvider } from "../../shared/audio-transcription";
+import { useThreadActionUndo } from "./lib/useThreadActionUndo";
+import { useThreadPlacementActions } from "./lib/useThreadPlacementActions";
+import { ownerTakesSettle } from "@pwragent/shared/contracts/thread-settle";
 import { TodoDispatchProvider } from "./features/thread-todos/TodoDispatchProvider";
 import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { type AddRemoteThreadPinResponse } from "@pwragent/shared/contracts/navigation";
@@ -5,6 +10,8 @@ import { FederationShutdownNotices } from "./features/notifications/FederationSh
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
+import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
+import { SettingsSheet } from "./features/settings/SettingsSheet";
 import { XrayMode } from "./features/navigation/XrayBadge";
 import { ThreadRowDensityContext } from "./features/navigation/thread-row-density";
 import { navigationIdentityFromThreadKey } from "./lib/navigation-query-state";
@@ -15,7 +22,6 @@ import {
   withSeenExecutionMode,
 } from "./features/thread-todos/useThreadTodoFullAccessGate";
 import { formatBackendLabel } from "./lib/backend-label";
-import { ipcErrorMessage } from "./lib/open-path-failure";
 import { classifyDirectory, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
 import { detectProviderResponseBlock } from "@pwragent/shared/provider-response-block";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -61,6 +67,7 @@ import {
   type DesktopBootInfo,
   type DesktopSettingsSnapshot,
   type PrAutoDispatchBudgetStatus,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
 } from "@pwragent/shared/contracts/settings";
 import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
@@ -80,6 +87,7 @@ import {
 import { type ThreadSpendAlert, type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { Sidebar } from "./features/navigation/Sidebar";
+import { ProjectFolderActionsContext, useProjectMove } from "./features/navigation/useProjectMove";
 import type { ProjectRevealRequest } from "./features/navigation/DirectoriesList";
 import { isSubthreadLaunchpadDraft, pendingThreadTitleLine } from "./features/navigation/StartingThreadRow";
 import { isPendingThreadStartSelectionKey } from "./features/navigation/pending-thread-starts";
@@ -94,12 +102,16 @@ import {
 } from "./features/chrome/federation-thread-targets";
 import { FederationDisplayLabelsProvider, federationLocalDisplayLabel } from "./lib/federation-display-label";
 import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-targets";
+import { useRemoteProjects } from "./features/federation/useRemoteProjects";
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
+  type LoadThreadHandoffTargetBackends,
   type SendThreadToMachineRequest,
   type SendThreadToMachineSource,
 } from "./features/federation/SendThreadToMachineDialog";
+import { EvacuationHost, EvacuationToast } from "./features/federation/EvacuationHost";
+import type { ProjectIdentity } from "./lib/federation-project-match";
 import {
   ThreadHandoffBandContext,
   LiveThreadHandoff,
@@ -112,22 +124,21 @@ import { useThreadHandoffTransfers } from "./features/federation/useThreadHandof
 import { flyBetween } from "./lib/fly-between";
 import { ContinueAfterDialog } from "./features/thread-dependencies/ContinueAfterDialog";
 import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanceDialog";
-import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
+import { ArchiveSettledLauncherContext, ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
 import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
+import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
   useThreadDependencyIndicatorsValue,
 } from "./features/thread-dependencies/useThreadDependencyIndicators";
-import { cancelMergeBuildWatches, createMergeBuildWatch } from "./features/pr-watches/merge-build-watches";
-import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   buildWatchCiRequestText,
   ThreadPrWatchIndicatorsContext,
   useThreadPrWatchIndicators,
-  type PrWatchStopTarget,
 } from "./features/pr-watches/useThreadPrWatchIndicators";
+import { useThreadPrWatchActions } from "./features/pr-watches/useThreadPrWatchActions";
 import { ThreadForgeAutomationProvider } from "./features/forge-automation/thread-hands-off";
 import {
   ThreadProvidersContext,
@@ -149,6 +160,9 @@ import { useHistoryNavHotkeys } from "./features/chrome/useHistoryNavHotkeys";
 import { useLayoutChordHotkeys } from "./features/chrome/useLayoutChordHotkeys";
 import { pluginsConnectionRoute } from "./features/settings/plugins-route";
 import type { SettingsSection } from "./features/settings/SettingsScreen";
+import { useFederationPairingDeepLink } from "./features/settings/guided-setup/useFederationPairingDeepLink";
+import { useSettingsRouteRequests } from "./features/settings/useSettingsRouteRequests";
+import type { JumpPaletteSettingsSource } from "./features/navigation/useJumpPaletteSettings";
 import { encodeEnvironmentsRoute } from "./features/settings/environments-route";
 import { encodeForgeRulesRoute } from "./features/settings/forge-rules-route";
 import { checkForManagedCodexUpdates, refreshManagedCodexModelCatalog } from "./features/settings/managed-codex-actions";
@@ -162,6 +176,9 @@ import {
   type DesktopConfigBootstrapState,
 } from "./features/settings/useDesktopConfigBootstrap";
 import type { ThreadViewProps } from "./features/thread-detail/ThreadView";
+import { ThreadTerminalPanels, useThreadTerminalHost } from "./features/thread-detail/ThreadTerminalPanels";
+import { useThreadTerminalDockSetting } from "./features/thread-detail/useThreadTerminalDockSetting";
+import { useOpenThreadContextReader } from "./features/thread-detail/useOpenThreadContextReader";
 import {
   DEFAULT_CONTEXT_TAB,
   DEFAULT_ACTION_RUNS_DOCK,
@@ -175,6 +192,7 @@ import {
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
 } from "./features/thread-detail/context-panels/context-tab";
+import type { ProviderStatusHostContext } from "./features/thread-detail/context-panels/ProviderStatusPanel";
 import { ThreadPlaceholderHeader } from "./features/thread-detail/ThreadPlaceholderHeader";
 import { handoffLaunchpadComposer } from "./features/composer/launchpad-composer-handoff";
 import { hasComposerDraftContent } from "./features/composer/useComposerDraftStore";
@@ -182,16 +200,20 @@ import { usePendingComposerInsert } from "./features/composer/usePendingComposer
 import { useRecoverableState, useRecoverableComposerDraftStore } from "./lib/RendererRecoveryState";
 import { readBootstrapLayoutPreferences } from "./lib/layout-preferences";
 import { useAppearance, type AppearanceController } from "./lib/useAppearance";
-import { useBackendSummaries } from "./lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  useBackendSummaries,
+} from "./lib/useBackendSummaries";
 import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
-import { useDesktopApplications } from "./lib/useDesktopApplications";
+import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
 import {
   readRendererFederationLabel,
   readRendererFederationTarget,
 } from "./lib/federation-window";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
+import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
 import { useFederationThreadEventSubscriptions } from "./lib/useFederationThreadEventSubscriptions";
 import { useRecentRemoteThreads } from "./lib/useRecentRemoteThreads";
@@ -223,6 +245,7 @@ import {
 import { ArchiveGroupConfirmation, useArchiveGroupConfirmation } from "./features/navigation/ArchiveGroupConfirmation";
 import { detachedRestoreNotice, detachedRestoreNotices } from "./features/workspace-recovery/detached-restore-notice";
 import { usePwrAgentProfiles } from "./lib/usePwrAgentProfiles";
+import { WorkflowNavigation } from "./features/workflows/workflow-navigation";
 import { PullRequestMergeProvider } from "./features/pr-status/pull-request-merge-context";
 import { usePullRequestRefresh } from "./features/pr-status/usePullRequestRefresh";
 import { useThreadGitWorkingStateRefresh } from "./features/navigation/useThreadGitWorkingStateRefresh";
@@ -240,12 +263,14 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
+import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
 import { StackNavigationContext } from "./features/stacks/StackBody";
-import { stackThreadKey } from "./features/stacks/stack-pr-data";
+import { createStackThreadFinder } from "./features/stacks/stack-pr-data";
 import { readReviewTranscriptEntryId } from "./features/thread-todos/review-tracking";
 import {
+  resolveThreadTodoRevealTarget,
   ThreadTodoRevealContext,
   type ThreadTodoRevealRequest,
 } from "./features/thread-todos/thread-todo-reveal";
@@ -271,18 +296,18 @@ import {
 import { turnFailureAcknowledgements, turnFailureNoticeId, turnFailureScopeKey } from "./features/notifications/turn-failure-acknowledgements";
 import { AppNoticeStack } from "./features/notifications/AppNoticeStack";
 import { useJobMonitorWakeNotices } from "./features/notifications/useJobMonitorWakeNotices";
+import { useAgentNotificationsSurface } from "./features/agent-notifications/useAgentNotificationsSurface";
 import { useClaudeSignIn } from "./features/notifications/useClaudeSignIn";
+import { useNoAgentLanding } from "./features/onboarding/useNoAgentLanding";
+import { usePostOnboardingLaunchpad } from "./features/onboarding/usePostOnboardingLaunchpad";
 import { buildModelVerificationNotice } from "./features/notifications/model-verification-notice";
-import {
-  buildNoStartupBackendNotice,
-  NO_STARTUP_BACKEND_NOTICE_ID,
-} from "./features/notifications/provider-startup-notice";
 import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueueToast";
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
+import { useCodexSystemErrorGate } from "./features/notifications/useCodexSystemErrorGate";
 import {
   appNoticeReducer,
+  syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
-  type AppNoticeState,
 } from "./features/notifications/app-notice-state";
 import {
   resolveThreadActionErrorNotice,
@@ -313,7 +338,6 @@ import {
   RestartGateNotice,
 } from "./features/notifications/RestartGateNotice";
 import { buildGithubPrSamlEnforcementNotice } from "./features/notifications/github-pr-saml-notice";
-import { buildManagedGrokSignatureRejectedNotice } from "./features/notifications/managed-grok-signature-notice";
 import { buildBundledGitLfsNotice } from "./features/notifications/bundled-git-lfs-notice";
 import { resolveProjectRevealNotice } from "./features/notifications/project-reveal-notice";
 import {
@@ -347,16 +371,16 @@ import {
   type GithubPrSamlEnforcementEvent,
 } from "../../shared/github-pr-access";
 import { buildLocalThreadDiagnosticsInfo } from "../../shared/local-diagnostics-info";
-import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { AppUpdateBanner } from "./features/update/AppUpdateBanner";
+import { CodexUpdatePill } from "./features/update/CodexUpdatePill";
 import { isNativeVoiceApi, useNativeVoiceNotices } from "./features/native-voice/NativeVoice";
 import {
   DirectorVoiceButton,
   DirectorVoicePanel,
   operatorFocusFor,
   useOperatorFocusPublisher,
-  useDirectorVoiceShortcut,
 } from "./features/native-voice/DirectorVoice";
+import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -439,6 +463,14 @@ export function resolveNormalAppEnabled(params: {
   return false;
 }
 
+/** Changes when the launched Codex does, so the update pill reads its offer again. */
+function codexUpdateIdentity(snapshot: DesktopSettingsSnapshot | undefined): string | undefined {
+  const discovery = snapshot?.models?.codex?.discovery;
+  if (!discovery?.selectedCommand) return undefined;
+  const version = discovery.candidates.find((candidate) => candidate.selected)?.version ?? "";
+  return `${discovery.selectedCommand}\0${version}`;
+}
+
 export function App() {
   const desktopApi = useDesktopApi();
   const settings = useDesktopSettings(desktopApi);
@@ -464,6 +496,9 @@ export function App() {
         transcriptTextSize:
           settings.snapshot.general.appearance.transcriptTextSize.value,
         calmMotion: settings.snapshot.general.appearance.calmMotion.value,
+        fonts:
+          settings.snapshot.general.appearance.fonts?.value
+          ?? DESKTOP_APPEARANCE_FONTS_DEFAULT,
       }
       : undefined,
     writeConfig: settings.writeConfig,
@@ -505,6 +540,25 @@ export function App() {
   );
 }
 
+function useDesktopClaudeSignIn(
+  desktopApi: DesktopApi | undefined,
+  openSettingsSection: (section: SettingsSection, providerFocus?: string) => void,
+  suppressToast: boolean,
+) {
+  const openClaudeSettings = useCallback(() => {
+    openSettingsSection("models", "claude");
+  }, [openSettingsSection]);
+  const federated = Boolean(readRendererFederationTarget());
+  return useClaudeSignIn(
+    federated ? undefined : desktopApi?.signInClaude,
+    openClaudeSettings,
+    {
+      cancelSignIn: federated ? undefined : desktopApi?.cancelClaudeSignIn,
+      suppressToast,
+    },
+  );
+}
+
 function DesktopAppShell(props: {
   appearanceController: AppearanceController;
   bootstrapConfig: DesktopConfigBootstrapState;
@@ -525,8 +579,11 @@ function DesktopAppShell(props: {
     editedFilesDock,
     actionRunsDock,
     launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
     threadJump,
     closeThreadJump,
+    toggleSidebar,
+    toggleContextRail,
     setSidebarHiddenPersisted,
     setContextRailPinnedPersisted,
     setProjectIndexHiddenPersisted,
@@ -537,7 +594,12 @@ function DesktopAppShell(props: {
     setLaunchpadConnectionsDockPersisted,
     resizeSidebar,
     startSidebarResize,
-  } = useShellLayout(props.settings);
+  } = useShellLayout(props.settings, {
+    onSidebarOpened: () => windowBackendSummaries.requestAntigravityQuota(),
+    onProvidersOpened: () => {
+      if (mainView === "thread") backendSummaries.requestAntigravityQuota();
+    },
+  });
   const [revealSelectedThreadRequest, setRevealSelectedThreadRequest] =
     useState(0);
   // The open thread whose title strip holds a rename field.
@@ -545,9 +607,16 @@ function DesktopAppShell(props: {
   const [projectRevealRequest, setProjectRevealRequest] =
     useState<ProjectRevealRequest>();
   const {
-    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
+    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   } = useMainView();
+  const settingsSnapshot = props.settings.snapshot;
+  const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
+    snapshot: settingsSnapshot,
+    onOpen: openSettingsTarget,
+    onSearch: openSettingsSearch,
+  }), [openSettingsSearch, openSettingsTarget, settingsSnapshot]);
   // In-thread find bar (⌘F). `manualFindOpen` is the ⌘F toggle; `findRequest`
   // is a deep-link from a search result (seeded query + its target thread).
   // The bar is open when either applies (see `threadFindOpen` below).
@@ -563,7 +632,8 @@ function DesktopAppShell(props: {
     threadKey: string;
   }>();
   const messageLinkNonceRef = useRef(0);
-  // Bumped on every ⌘F so an already-open find bar takes focus back.
+  // Bumped on every ⌘F: an already-open find bar takes focus back, and
+  // Settings, while open, focuses its search.
   const [findFocusNonce, setFindFocusNonce] = useState(0);
   const [threadViewReady, setThreadViewReady] = useState(false);
   // Onboarding wizard overlay state. Three paths into it:
@@ -572,18 +642,16 @@ function DesktopAppShell(props: {
   //  (2) explicit replay via Help → Replay Onboarding (main process
   //      menu push → renderer subscribes below);
   //  (3) the "Run setup" action on the no-backend startup notice.
-  // A completed profile that lands with no provider gets that notice, never
-  // an unrequested wizard: it has already answered every question the wizard
-  // asks, so a missing provider is a health problem to point at, not setup to
-  // redo. The auto-launch leans on `autoOpenSeen` so we don't re-open after
-  // the user dismisses without persisting (snapshot refresh case).
+  // A completed profile that lands with no provider never gets an
+  // unrequested wizard: it has already answered every question the wizard
+  // asks. Its main pane shows the agent setup instead (`noAgentLanding`), so
+  // the window always carries the next step. The auto-launch leans on
+  // `autoOpenSeen` so we don't re-open after the user dismisses without
+  // persisting (snapshot refresh case).
   const [onboardingOpen, setOnboardingOpen] = useState<
     "auto" | "replay" | null
   >(null);
   const [autoOpenSeen, setAutoOpenSeen] = useState(false);
-  const startupLandingStateRef = useRef<
-    "pending" | "notice-shown" | "complete"
-  >("pending");
   // Boot info is fetched once on mount and is stable across the
   // renderer's lifetime (the main process recorded it before this
   // window opened — see `recordBootDecision` in app-state.ts). The
@@ -620,14 +688,6 @@ function DesktopAppShell(props: {
   // effect below, once `navigation` is defined.
   const backendErrorThreadsRef = useRef<NavigationThreadSummary[]>([]);
   const backendErrorDirectoriesRef = useRef<NavigationDirectorySummary[]>([]);
-  const codexConfigWarningsDismissed =
-    props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value;
-  // Read by the toast subscription without re-subscribing on every settings
-  // write, which replaces this array.
-  const codexConfigWarningsDismissedRef = useRef(codexConfigWarningsDismissed);
-  useEffect(() => {
-    codexConfigWarningsDismissedRef.current = codexConfigWarningsDismissed;
-  }, [codexConfigWarningsDismissed]);
   /* Per-thread incident disposition, keyed by notice id. Mirrors what the
      overlay persists so a reply to a live notification does not need to wait
      on a round trip to know whether the operator already silenced this. */
@@ -676,70 +736,23 @@ function DesktopAppShell(props: {
     });
   }, [desktopApi]);
   const {
-    health: liveFederationHealth,
-    refresh: refreshFederationHealth,
-  } = useFederationHealth({
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  } = useAppFederationProjects(desktopApi);
+  const federationOwnerSettle = useFederationOwnerSettle(liveFederationHealth);
+  const claudeSignIn = useDesktopClaudeSignIn(
     desktopApi,
-    enabled: true,
+    openSettingsSection,
+    onboardingOpen !== null,
+  );
+  const noAgentLanding = useNoAgentLanding({
+    settings: props.settings,
+    desktopApi,
+    claudeSignIn: claudeSignIn.controls,
+    openSettingsSection,
   });
-  const newThreadFederationTargets = useMemo(
-    () =>
-      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
-        ? buildFederationThreadTargets(
-            liveFederationHealth,
-            readRendererFederationTarget()?.instanceId,
-          )
-        : [],
-    [
-      desktopApi?.ensureDirectoryLaunchpad,
-      desktopApi?.getNavigationQueryPage,
-      liveFederationHealth,
-    ],
-  );
-  // The machine pickers list connected peers only. Lookups that name a
-  // thread's or launchpad's machine keep the full list.
-  const listedNewThreadFederationTargets = useMemo(
-    () => listedFederationPeerTargets(newThreadFederationTargets),
-    [newThreadFederationTargets],
-  );
-  // A peer window offers its projects' Forge Automation only when the peer
-  // can store and enforce it, and lets this machine control its turns.
-  const federationOwnerForgeAutomation = useMemo(() => {
-    const ownerId = readRendererFederationTarget()?.instanceId;
-    const capabilities = ownerId === undefined
-      ? undefined
-      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
-    return capabilities?.includes("project_forge_automation") === true
-      && capabilities.includes("turn_control");
-  }, [liveFederationHealth]);
-  // This instance's windows offer the same items on a placeholder row
-  // standing for a connected peer's project, under the same rule.
-  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
-    readRendererFederationTarget()
-      ? []
-      : (liveFederationHealth?.peers ?? [])
-        .filter((peer) => peer.status === "connected"
-          && peer.capabilities?.includes("project_forge_automation") === true
-          && peer.capabilities.includes("turn_control"))
-        .map((peer) => peer.id),
-  ), [liveFederationHealth]);
-  // Every known machine, the window's owner included, for naming one.
-  const federationMachines = useMemo(
-    () => buildFederationThreadTargets(liveFederationHealth),
-    [liveFederationHealth],
-  );
-  useEffect(() => {
-    return desktopApi?.onWindowFocus?.(() => {
-      refreshFederationHealth();
-    });
-  }, [desktopApi, refreshFederationHealth]);
-  const openClaudeSettings = useCallback(() => {
-    openSettingsSection("models", "claude");
-  }, [openSettingsSection]);
-  const claudeSignIn = useClaudeSignIn(
-    readRendererFederationTarget() ? undefined : desktopApi?.signInClaude,
-    openClaudeSettings,
-  );
+  const setNoAgentLanding = noAgentLanding.set;
   const {
     openMessagingActivityWindow,
     openMessagingSettings,
@@ -756,9 +769,18 @@ function DesktopAppShell(props: {
     syncCodexLaunchNotice,
     changeCodexManagedBuilds,
     checkCodexManagedBuildUpdates,
+    refreshAfterOpenAiCodexInstall,
   } = useAppOwnerNotifications(claudeSignIn.controls.onSignIn);
 
   function useAppOwnerNotifications(onClaudeLogin: (() => void) | undefined) {
+    const codexConfigWarningsDismissed =
+      props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value;
+    // Read by the toast subscription without re-subscribing on every settings
+    // write, which replaces this array.
+    const codexConfigWarningsDismissedRef = useRef(codexConfigWarningsDismissed);
+    useEffect(() => {
+      codexConfigWarningsDismissedRef.current = codexConfigWarningsDismissed;
+    }, [codexConfigWarningsDismissed]);
     const resumePrAutoDispatchBudget = useCallback(() => {
       void desktopApi?.resumePrAutoDispatchBudget?.()
         .then((status) => {
@@ -953,40 +975,20 @@ function DesktopAppShell(props: {
     const syncGrokCliUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // Sweep every id family this producer can emit, not just the vendor one:
-      // both its notices are durable, so one left standing after its condition
-      // cleared would sit on screen until the window reloaded.
-      for (const prefix of GROK_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, GROK_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncAntigravityUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncCodexVersionNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // A notice whose condition cleared (Codex updated, or the managed build
-      // took over) must leave the screen, so sweep before showing the current one.
-      for (const prefix of CODEX_VERSION_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_VERSION_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const syncRestartGateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
@@ -998,18 +1000,16 @@ function DesktopAppShell(props: {
     const syncCodexRestartNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of CODEX_RESTART_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_RESTART_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const openCodexSettings = useCallback(() => {
       openSettingsSection("models", "codex");
     }, [openSettingsSection]);
     const openAntigravitySettings = useCallback(() => {
       openSettingsSection("models", "antigravity");
+    }, [openSettingsSection]);
+    const openGrokSettings = useCallback(() => {
+      openSettingsSection("models", "grok");
     }, [openSettingsSection]);
     const continueClaudeThreadInNewSession = useCallback((threadId: string, failureNoticeId: string) => {
       const noticeId = `claude-new-session:${threadId}`;
@@ -1053,8 +1053,16 @@ function DesktopAppShell(props: {
       await checkForManagedCodexUpdates(desktopApi);
       await refreshSettings();
     }, [desktopApi, refreshSettings]);
+    // Discovery has already selected the new Codex; read it and its models.
+    // Codex is installed by now, so a model-list failure is not an install
+    // failure: the picker keeps its last list and Settings → Codex can retry.
+    const refreshAfterOpenAiCodexInstall = useCallback(async () => {
+      await refreshSettings();
+      await refreshManagedCodexModelCatalog(desktopApi).catch(() => undefined);
+    }, [desktopApi, refreshSettings]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrSamlEnforcement?.((event) => {
         setGithubPrSamlEvents((current) => {
           const eventKey = githubPrAccessTargetKey(event.target);
@@ -1068,6 +1076,7 @@ function DesktopAppShell(props: {
     }, [desktopApi]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrAuthenticationFailure?.((event) => {
         setGithubPrAuthenticationFailure(event);
       });
@@ -1076,31 +1085,14 @@ function DesktopAppShell(props: {
     // Raised where it happens rather than in Settings: the operator's own shell
     // is where the push fails, and nothing takes them past Settings first.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onBundledGitLfsAdvisory?.((event) => {
         setBundledGitLfsAdvisory(event);
       });
     }, [desktopApi]);
 
-    // A rejected Grok download has no screen of its own: whatever triggered the
-    // discovery may already be closed, so the notice is raised here and stays
-    // until the operator dismisses it.
     useEffect(() => {
-      return desktopApi?.onManagedGrokSignatureRejected?.((event) => {
-        showAppNotice(
-          buildManagedGrokSignatureRejectedNotice({
-            event,
-            onDismiss: () => {
-              dispatchAppNotice({
-                type: "dismiss-prefix",
-                prefix: "managed-grok-signature:",
-              });
-            },
-          }),
-        );
-      });
-    }, [desktopApi, showAppNotice]);
-
-    useEffect(() => {
+      if (readRendererFederationTarget()) return;
       let cancelled = false;
       const unsubscribe = desktopApi?.onPrAutoDispatchBudgetChanged?.((status) => {
         if (!cancelled) showPrAutoDispatchBudgetNotice(status);
@@ -1123,6 +1115,7 @@ function DesktopAppShell(props: {
     // On-demand heap snapshots. The capture (and its countdown) run in main, so
     // the result can land here even if Settings was closed to stage the scenario.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onHeapSnapshotCaptured?.((result) => {
         const failed = result.artifacts.length === 0;
         // A capture can half-succeed (main written, renderer window gone). Saying
@@ -1158,7 +1151,7 @@ function DesktopAppShell(props: {
     // couldn't load. Startup reconciliation runs before this window exists, so a
     // pushed event would be missed — we pull the result once the renderer is up.
     useEffect(() => {
-      if (!desktopApi?.listAutomationLoadIssues) {
+      if (readRendererFederationTarget() || !desktopApi?.listAutomationLoadIssues) {
         return;
       }
       let cancelled = false;
@@ -1191,6 +1184,8 @@ function DesktopAppShell(props: {
         cancelled = true;
       };
     }, [desktopApi, showAppNotice]);
+
+    const codexErrors = useCodexSystemErrorGate(appNotices);
 
     // Surface backend turn failures + system errors as a durable toast. The
     // matching transcript entry (rendered from the thread overlay's
@@ -1236,11 +1231,14 @@ function DesktopAppShell(props: {
             skillQuestionsWarningDismissed:
               props.settings.snapshot?.experimental.codexSkillQuestionsWarningDismissed?.value,
             dismissedWarningIds: codexConfigWarningsDismissedRef.current,
-            threadLabel: labelForThread(
-              event.errorNoticeContext?.backend ?? event.backend,
-              event.errorNoticeContext?.threadId
-                ?? (typeof params.threadId === "string" ? params.threadId : undefined),
-            ),
+            // Progress reuses the original notice, including its thread link.
+            threadLabel: event.notification.method === "error" || event.notification.method === "warning"
+              ? labelForThread(
+                  event.errorNoticeContext?.backend ?? event.backend,
+                  event.errorNoticeContext?.threadId
+                    ?? (typeof params.threadId === "string" ? params.threadId : undefined),
+                )
+              : "",
           });
         }
         if (event.notification.method === "thread/pricing/updated") {
@@ -1541,13 +1539,23 @@ function DesktopAppShell(props: {
           if (notice) dispatchAppNotice({ type: "show", notice });
           return;
         }
+        if (event.backend === "codex" && (event.notification.method === "turn/started"
+          || event.notification.method === "turn/completed" || event.notification.method === "turn/cancelled")) {
+          const { threadId, turnId, turn } = event.notification.params;
+          const id = turnId ?? (turn && typeof turn === "object" && "id" in turn ? turn.id : undefined);
+          if (typeof id === "string" && id) {
+            const scope = turnFailureScopeKey("codex", threadId, instanceId);
+            if (event.notification.method === "turn/started") codexErrors.started(scope, id);
+            else codexErrors.finished(scope, id);
+          }
+        }
         // Params are cast explicitly: the AppServerNotification union is too
         // wide for the discriminant to narrow `params` reliably here.
         if (event.notification.method === "turn/failed") {
           const params = event.notification.params as {
             threadId?: string;
             turnId?: string;
-            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown } };
+            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown; codexErrorInfo?: unknown } };
           };
           const recovery = params.turn?.error?.recovery;
           // A peer on an older build forwards the text without the tag.
@@ -1565,11 +1573,15 @@ function DesktopAppShell(props: {
           };
           const noticeId = turnFailureNoticeId(identity);
           const scope = turnFailureScopeKey(identity.backend, identity.threadId, instanceId);
+          // Even an acknowledged replay can explain a pending status. The
+          // gate checks the turn ID before touching a newer turn's timer.
+          if (event.backend === "codex") codexErrors.detail(scope, identity.turnId);
           if (!turnFailureAcknowledgements.report(scope, noticeId, errorMessage)) return;
           dispatchAppNotice({
             type: "backend-error",
             signal: {
               kind: "turn-failed",
+              codexErrorInfo: params.turn?.error?.codexErrorInfo,
               onDismiss: () => {
                 if (!turnFailureAcknowledgements.dismiss(noticeId)) {
                   dispatchAppNotice({ type: "dismiss", id: noticeId });
@@ -1625,6 +1637,7 @@ function DesktopAppShell(props: {
             recoveryError?: string;
             waitingForThreadIds?: string[];
           };
+          codexErrors.detail(turnFailureScopeKey("codex", params.threadId, instanceId), params.turnId ?? "unknown");
           dispatchAppNotice({
             type: "backend-error",
             signal: {
@@ -1651,26 +1664,36 @@ function DesktopAppShell(props: {
           if (params.status?.type !== "systemError") {
             return;
           }
-          dispatchAppNotice({
+          const scope = event.backend === "codex" && params.threadId
+            ? turnFailureScopeKey("codex", params.threadId, instanceId) : undefined;
+          const signal = {
+            kind: "system-error" as const,
+            errorNoticeContext: event.errorNoticeContext,
+            originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
+            backend: event.backend,
+            instanceId,
+            threadId: params.threadId ?? "unknown",
+            turnId: scope ? codexErrors.activeTurn(scope) : undefined,
+            threadLabel: event.errorNoticeContext?.title?.trim() ?? "",
+          };
+          const show = () => dispatchAppNotice({
             type: "backend-error",
             signal: {
-              kind: "system-error",
-              errorNoticeContext: event.errorNoticeContext,
-              originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
-              backend: event.backend,
-              ...(instanceId ? { instanceId } : {}),
-              threadId: params.threadId ?? "unknown",
-              threadLabel: event.errorNoticeContext?.title?.trim() || labelForThread(
+              ...signal,
+              threadLabel: signal.threadLabel || labelForThread(
                 event.errorNoticeContext?.backend ?? event.backend,
                 event.errorNoticeContext?.threadId ?? params.threadId,
               ),
             },
           });
+          if (scope) codexErrors.status(scope, signal, show);
+          else show();
           return;
         }
       });
     }, [
       acknowledgeThreadSpendAlert,
+      codexErrors,
       desktopApi,
       continueClaudeThreadInNewSession,
       onClaudeLogin,
@@ -1690,6 +1713,7 @@ function DesktopAppShell(props: {
       agentUpdateNotices: {
         desktopApi,
         onGrokNoticeChanged: syncGrokCliUpdateNotice,
+        onOpenGrokSettings: openGrokSettings,
         onAntigravityNoticeChanged: syncAntigravityUpdateNotice,
         onOpenAntigravitySettings: openAntigravitySettings,
       },
@@ -1700,6 +1724,7 @@ function DesktopAppShell(props: {
       syncCodexLaunchNotice,
       changeCodexManagedBuilds,
       checkCodexManagedBuildUpdates,
+      refreshAfterOpenAiCodexInstall,
     };
   }
 
@@ -1715,7 +1740,7 @@ function DesktopAppShell(props: {
   const revealSelectedThreadInList = useCallback(
     (options?: { instant?: boolean }) => {
       // A selected row can be unmounted behind a collapsed directory,
-      // Directory threads divider, overflow cap, or parent-thread group. The
+      // Unpinned divider, overflow cap, or parent-thread group. The
       // request nonce lets the active sidebar lens open those containers
       // before ThreadRow's mount effect performs the final nearest-edge
       // scroll. A mounted row that is off screen is centered right away; one
@@ -1739,10 +1764,7 @@ function DesktopAppShell(props: {
   // The config banner and the thread warning toast save into one list.
   const suppressCodexWarning = (id: string): Promise<boolean> => writeConfig({
     experimental: {
-      codexConfigWarningsDismissed: [...new Set([
-        ...(codexConfigWarningsDismissedRef.current ?? []),
-        id,
-      ])],
+      addCodexConfigWarningDismissal: id,
     },
   });
   const interactiveSvgSkipNotice =
@@ -1789,25 +1811,7 @@ function DesktopAppShell(props: {
     threadViewVisible: mainView === "thread",
     localFederationInstanceId: liveFederationHealth?.instanceId,
   });
-  // Handed to the sidebar, which hands them to memoized thread rows. Inline
-  // arrows here were a new function on every render of this component, and a
-  // row's `memo` cannot bail out past one.
-  const detachThreadPullRequest = useEventCallback(
-    async (thread: NavigationThreadSummary, pr: PrSummary) => {
-      if (!desktopApi?.detachThreadPullRequest) return;
-      await desktopApi.detachThreadPullRequest({
-        backend: thread.source,
-        // Remote threads detach on their owning instance; without
-        // the target the write lands in the viewer's overlay store
-        // and reverts on the next remote snapshot.
-        federationTarget: thread.federation?.ref.target ??
-          readRendererFederationTarget(),
-        threadId: thread.id,
-        pr,
-      });
-      await navigation.refresh?.("action/pr-detach");
-    },
-  );
+  const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
   const unbindMessagingBinding = useEventCallback(
     async (
       _thread: NavigationThreadSummary,
@@ -1821,32 +1825,14 @@ function DesktopAppShell(props: {
       await navigation.refresh?.("action/messaging-unbind");
     },
   );
-  const pendingSpendAlertCapacity = Math.max(0, 10 - appNotices.durable.filter((notice) =>
-    notice.id.startsWith("spend-alert:thread:")).length);
-  useEffect(() => {
-    if (!normalAppEnabled || readRendererFederationTarget() || !desktopApi?.listPendingThreadSpendAlerts
-      || !pendingSpendAlertCapacity) return;
-    let disposed = false;
-    let pending = false;
-    const read = async () => {
-      if (pending || disposed) return;
-      pending = true;
-      try {
-        const page = await desktopApi.listPendingThreadSpendAlerts!({ limit: pendingSpendAlertCapacity });
-        if (disposed) return;
-        for (const { alert, backend } of page.alerts) {
-          dispatchAppNotice({ type: "show", notice: buildSpendAlertNotice({ alert, backend,
-            threadLink: { backend, threadId: alert.threadId, title: alert.threadId, inThreadList: false, linkedDirectories: [] } }) });
-          acknowledgeThreadSpendAlert({ alert, backend });
-        }
-      } catch {
-        // Undelivered alerts remain durable on the owner. Focus retries the read.
-      } finally { pending = false; }
-    };
-    void read();
-    const unsubscribe = desktopApi.onWindowFocus?.(() => { void read(); });
-    return () => { disposed = true; unsubscribe?.(); };
-  }, [acknowledgeThreadSpendAlert, desktopApi, normalAppEnabled, pendingSpendAlertCapacity]);
+  usePendingThreadSpendAlerts({
+    acknowledge: acknowledgeThreadSpendAlert,
+    desktopApi,
+    durableNotices: appNotices.durable,
+    // The owner also gates reads made before the settings snapshot arrives.
+    enabled: normalAppEnabled && settings.snapshot?.general.spendAlerts?.threadSpendEnabled.value !== false,
+    show: showAppNotice,
+  });
 
   // Help → Copy Diagnostics Info reports the selected thread; the sidebar's
   // thread menu reports the thread it was opened on, without selecting it.
@@ -1931,13 +1917,8 @@ function DesktopAppShell(props: {
     threads: navigation.threads,
     retainedRemoteThreads: recentRemoteThreads,
   });
-  // Director voice and the focus it resolves "this thread" against are local
-  // surfaces: a federation window fronts a peer's threads, not this machine.
-  const directorVoiceApi =
-    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.openVoiceManager
-      ? desktopApi
-      : undefined;
-  useDirectorVoiceShortcut(directorVoiceApi);
+  const { api: directorVoiceApi, openSettings: openDirectorVoiceSettings } =
+    useMainWindowDirectorVoice(desktopApi, openSettingsSection);
   useNativeVoiceNotices(
     isNativeVoiceApi(desktopApi) ? desktopApi : undefined,
     showAppNotice,
@@ -1960,20 +1941,11 @@ function DesktopAppShell(props: {
   );
   const selectedThreadFederationTarget =
     navigation.selectedThread?.federation?.ref.target;
-  const selectedLaunchpadFederationTarget =
-    navigation.selectedLaunchpad?.federationTarget;
-  const navigationFederationTarget = navigation.federationTarget;
-  const remoteApplicationInstanceId =
-    selectedThreadFederationTarget
-    && isRemoteFederationTarget(selectedThreadFederationTarget)
-      ? selectedThreadFederationTarget.instanceId
-      : selectedLaunchpadFederationTarget
-        && isRemoteFederationTarget(selectedLaunchpadFederationTarget)
-        ? selectedLaunchpadFederationTarget.instanceId
-      : navigationFederationTarget
-        && isRemoteFederationTarget(navigationFederationTarget)
-        ? navigationFederationTarget.instanceId
-        : readRendererFederationTarget()?.instanceId;
+  const remoteApplicationInstanceId = remoteApplicationInstanceIdFor([
+    selectedThreadFederationTarget,
+    navigation.selectedLaunchpad?.federationTarget,
+    navigation.federationTarget,
+  ]);
   const activeFederationTarget = useMemo(
     () => remoteApplicationInstanceId
       ? { scope: "remote" as const, instanceId: remoteApplicationInstanceId }
@@ -2002,6 +1974,11 @@ function DesktopAppShell(props: {
   const remoteReadsSuspended = Boolean(
     activeFederationTarget
     && (!peerConnectivity.ready || !peerConnectivity.connected),
+  );
+  const remotePeerOffline = useRemotePeerOfflineState(
+    peerConnectivity,
+    liveFederationHealth?.enabled,
+    activeFederationOwnerLabel,
   );
   const applications = useDesktopApplications({
     desktopApi,
@@ -2040,26 +2017,9 @@ function DesktopAppShell(props: {
           .repeatedLargeOutputMinimumPercent,
     );
   }, [settings.snapshot?.general.toolOutputAlerts]);
-  // The sidebar belongs to the window's navigation owner even when its
-  // selected transcript belongs to a peer. A peer's provider catalog must
-  // not remove management actions from this window's local thread rows.
-  const windowFederationTarget = useMemo(() => readRendererFederationTarget(), []);
-  const windowBackendSummaries = useBackendSummaries(desktopApi, {
-    enabled: normalAppEnabled,
-    federationTarget: windowFederationTarget,
-    suspended: Boolean(windowFederationTarget && remoteReadsSuspended),
-    pollRateLimits: !sidebarHidden,
-  });
-  const selectedPeerCatalog = !federationTargetsEqual(activeFederationTarget, windowFederationTarget);
-  const selectedPeerBackendSummaries = useBackendSummaries(desktopApi, {
-    enabled: normalAppEnabled && selectedPeerCatalog,
-    federationTarget: activeFederationTarget,
-    suspended: remoteReadsSuspended,
-    pollRateLimits: !sidebarHidden,
-  });
-  const backendSummaries = selectedPeerCatalog
-    ? selectedPeerBackendSummaries
-    : windowBackendSummaries;
+  const { windowFederationTarget, windowBackendSummaries, backendSummaries } = useShellBackendSummaries(
+    desktopApi, normalAppEnabled, activeFederationTarget, remoteReadsSuspended, !sidebarHidden,
+  );
   const remoteSidebarBackends = useSidebarOwnerBackends(desktopApi, navigation.threads, {
     enabled: normalAppEnabled,
     windowInstanceId: windowFederationTarget?.instanceId,
@@ -2187,7 +2147,25 @@ function DesktopAppShell(props: {
   );
   const showThread = navigation.showThread;
   const selectDirectoryLaunchpad = navigation.selectDirectoryLaunchpad;
-  const openWorkspaceLaunchpad = navigation.openWorkspaceLaunchpad;
+  const postOnboardingLaunchpad = usePostOnboardingLaunchpad({
+    desktopApi,
+    navigation,
+    backendSummaries,
+    startupBackend,
+    onboardingCompleted: settings.snapshot?.onboarding?.completed.value,
+    onboardingOpen,
+    mainView,
+    remoteReadsSuspended,
+    launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
+    settingsFailed: Boolean(settings.error),
+    onShowThreadView: () => setMainView("thread"),
+    setNoAgentLanding,
+    showAppNotice,
+    dismissAppNotice,
+    openSettingsSection,
+    onRunSetup: () => setOnboardingOpen("replay"),
+  });
   const queueMessageLinkRequest = useCallback((request: {
     backend: AppServerBackendKind;
     instanceId?: FederationInstanceId;
@@ -2381,18 +2359,18 @@ function DesktopAppShell(props: {
       // anywhere else ⌘F finds within the open thread. Focus decides — which is
       // precisely why ⌘K exists: reaching for the thread list from inside a
       // thread would otherwise open the in-thread find.
+      // Settings has its own search; ⌘F there always means that.
       const active = document.activeElement as HTMLElement | null;
-      if (active?.closest(".sidebar")) {
+      if (mainView !== "settings" && active?.closest(".sidebar")) {
         threadJump.openJump();
         return;
       }
-      if (mainView === "thread") {
-        setManualFindOpen(true);
-        // Re-arm focus: a second ⌘F with the bar already open (operator clicked
-        // into the transcript, then reached back for find) must put the caret
-        // back in the field, the way a browser's find does.
-        setFindFocusNonce((nonce) => nonce + 1);
-      }
+      if (mainView === "thread") setManualFindOpen(true);
+      // Re-arm focus: a second ⌘F with the bar already open (operator clicked
+      // into the transcript, then reached back for find) must put the caret
+      // back in the field, the way a browser's find does. Settings reads the
+      // same bump as "focus the search"; outside both, nothing listens.
+      setFindFocusNonce((nonce) => nonce + 1);
     },
     // ⌘K toggles, like ⌘⇧F toggles the search screen: pressing it again backs
     // out of a jump you didn't mean to start, without reaching for Escape.
@@ -2632,13 +2610,10 @@ function DesktopAppShell(props: {
     ...(submitServerRequest ? { respond: respondToOperatorWait } : {}),
   });
   const monitorWakeNotices = useJobMonitorWakeNotices(desktopApi, showAppNotice);
-  const { durableNotices, transientNotices } = useAppNoticeLists(
-    appNotices,
-    approvalNotices,
-    monitorWakeNotices,
-    claudeSignIn,
-    navigation,
-    dismissAppNotice,
+  // The durable notice stack: approvals, agent notices, then the rest.
+  const agentNotices = useAgentNotificationsSurface(
+    desktopApi, localThreadTitles, showThreadFromLink, showAppNotice,
+    approvalNotices, monitorWakeNotices, appNotices.durable,
   );
   const listThreadTodos = desktopApi?.listThreadTodos;
   const listThreadTodoProjects = desktopApi?.listThreadTodoProjects;
@@ -2718,8 +2693,7 @@ function DesktopAppShell(props: {
   }, [selectThreadNavigation, setActiveContextTabPersisted, setContextRailPinnedPersisted, setMainView]);
   const showStackThread = navigation.showThread;
   const stackNavigation = useMemo(() => ({
-    findThread: (owner: NavigationThreadSummary, key: string) => navigation.threads.find((thread) =>
-      stackThreadKey(thread) === key && federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target)),
+    findThread: createStackThreadFinder(navigation.threads),
     openThread: (owner: NavigationThreadSummary, key: string) => {
       const target = parseThreadIdentityKey(key);
       if (!target) return;
@@ -2731,14 +2705,6 @@ function DesktopAppShell(props: {
       }).catch((error) => console.warn("Opening the stack thread failed.", error));
     },
   }), [navigation.threads, setMainView, showStackThread]);
-  const revealThreadTodos = useCallback((thread: NavigationThreadSummary) => {
-    const threadKey = threadSummaryIdentityKey(thread);
-    setThreadTodoRevealRequest({ threadKey });
-    setMainView("thread");
-    // Already selected: selecting it again would refresh its git status
-    // and clear its errors for nothing.
-    if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
-  }, [selectThreadNavigation, setMainView]);
   // A request whose thread never came on screen must not fire when the
   // operator opens that thread some other way later.
   useEffect(() => {
@@ -2805,6 +2771,35 @@ function DesktopAppShell(props: {
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
+  const todoStaleness = useThreadTodoStaleness(
+    navigation.threads,
+    threadTodoController.openTodos,
+    threadTodoController.openByThreadKey,
+  );
+  // A thread row's to-do/items chip: open the thread as its row would, then
+  // show its items — in the rail's To-dos panel when it is already open or
+  // when the thread has waits/questions or no active stack cards, else in the
+  // transcript's stack, expanded.
+  const revealThreadTodos = useEventCallback((thread: NavigationThreadSummary) => {
+    const threadKey = threadSummaryIdentityKey(thread);
+    const waitCount = operatorRequests.waitsByThreadKey.get(threadKey)?.length ?? 0;
+    const activeTodoCount = todoStaleness.activeOpenByThreadKey.get(threadKey)?.length ?? 0;
+    const target = resolveThreadTodoRevealTarget({
+      contextRailPinned,
+      activeContextTab,
+      waitCount,
+      activeTodoCount,
+    });
+    setThreadTodoRevealRequest({ threadKey, target });
+    setMainView("thread");
+    if (target === "rail") {
+      if (!contextRailPinned) setContextRailPinnedPersisted(true);
+      if (activeContextTab !== "todos") setActiveContextTabPersisted("todos");
+    }
+    // Already selected: selecting it again would refresh its git status
+    // and clear its errors for nothing.
+    if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
+  });
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -2839,6 +2834,12 @@ function DesktopAppShell(props: {
           ?? "Untitled thread",
       resolve: (todo, status, resolution, options) =>
         threadTodoController.resolve(todo.id, status, resolution, options),
+      resolveBatch: (items) => threadTodoController.resolveBatch(items),
+      threadStalenessByKey: todoStaleness.threadStalenessByKey,
+      keepActiveIds: todoStaleness.keepActiveIds,
+      keepActive: todoStaleness.markKeepActive,
+      staleIds: todoStaleness.staleIds,
+      staleEntries: todoStaleness.staleEntries,
       setItemChecked: (todo, itemId, checked) =>
         threadTodoController.setItemChecked(todo.id, itemId, checked),
       run: (todo, requested, hooks) => {
@@ -2916,6 +2917,7 @@ function DesktopAppShell(props: {
     threadTodoController,
     todoProjectMenu,
     todoHandoffInstances,
+    todoStaleness,
     todoLocalMachine,
     waitThreadTitle,
   ]);
@@ -2990,30 +2992,13 @@ function DesktopAppShell(props: {
       cancelled = true;
     };
   }, [ThreadViewComponent, desktopApi, threadViewReady]);
-  useEffect(() => {
-    // Subscribe to the PwrAgent → Settings… menu push. The Settings
-    // overlay is in-renderer (not a separate BrowserWindow), so the
-    // main process sends a fire-and-forget message instead of opening
-    // a window directly. Mirrors what the sidebar's gear-icon button
-    // does inline.
-    if (!desktopApi?.onOpenSettingsRequested) {
-      return;
-    }
-    return desktopApi.onOpenSettingsRequested((section, subsection) => {
-      if (
-        section === "profiles"
-        && subsection === PROFILES_SETTINGS_CREATE_SUBSECTION
-      ) {
-        openSettingsSection("profiles");
-        setProfileCreateRequested(true);
-        return;
-      }
-      openSettingsSection(
-        isSettingsSection(section) ? section : undefined,
-        subsection,
-      );
-    });
-  }, [desktopApi, openSettingsSection, setProfileCreateRequested]);
+  const settingsDeepLink = useFederationPairingDeepLink(
+    desktopApi,
+    closeThreadJump,
+    openSettingsSection,
+    setProfileCreateRequested,
+    isSettingsSection,
+  );
   useEffect(() => {
     // View → Search Threads / View → Automations. The menu opens rather than
     // toggles: the row names a screen, so choosing it again keeps it up.
@@ -3086,105 +3071,6 @@ function DesktopAppShell(props: {
     onboardingOpen,
     settings.snapshot?.onboarding?.completed.value,
   ]);
-  useEffect(() => {
-    if (
-      settings.snapshot?.onboarding?.completed.value !== true
-      || onboardingOpen !== null
-      || Boolean(readRendererFederationTarget())
-      || desktopApi?.replayFixtureActive === true
-      || !navigation.loaded
-      || !backendSummaries.loaded
-      || !desktopApi?.listBackends
-      || startupLandingStateRef.current === "complete"
-    ) {
-      return;
-    }
-
-    // Backend discovery changes scope after restoring a remote selection.
-    // While its owner is unresolved or disconnected, the previous local
-    // result is not evidence that setup is required. Keep the decision
-    // pending so reconnect can provide authoritative remote capabilities.
-    if (navigation.selectedThreadKey && remoteReadsSuspended) {
-      return;
-    }
-
-    if (!startupBackend) {
-      // A discovery failure is not proof that the profile has no configured
-      // provider. Let a later refresh make the startup decision instead of
-      // sending the operator through setup because of a transient outage.
-      if (backendSummaries.error) {
-        return;
-      }
-      // Nor is a discovery that has not answered yet. The Codex summary is
-      // derived from a durable last-known-good that is legitimately empty for
-      // the whole window between process start and the first published startup
-      // discovery — several seconds when a managed runtime has to be verified.
-      // `navigation/providerThreads/refreshed` re-runs this effect with the
-      // real answer once that discovery lands.
-      if (
-        backendSummaries.backends.some((backend) => backend.discoveryPending)
-      ) {
-        return;
-      }
-      if (startupLandingStateRef.current === "pending") {
-        startupLandingStateRef.current = "notice-shown";
-        showAppNotice(
-          buildNoStartupBackendNotice({
-            backends: backendSummaries.backends,
-            // Every exit from the notice returns the landing decision to
-            // "pending". Without that, closing the toast — or opening setup
-            // and cancelling it — left a provider-less window with nothing on
-            // screen and no way to get the notice back, which the modal wizard
-            // this replaced could not do. A notice-supplied `onDismiss`
-            // replaces the stack's own removal, so it has to dismiss too.
-            onDismiss: () => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-            },
-            onOpenProviderSettings: (registryId) => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-              openSettingsSection("models", registryId);
-            },
-            onRunSetup: () => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-              setOnboardingOpen("replay");
-            },
-          }),
-        );
-      }
-      return;
-    }
-
-    // A provider that showed up late clears the notice it caused.
-    dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-    startupLandingStateRef.current = "complete";
-    // Landing is for a window that is still sitting on the startup view. The
-    // notice sends operators into Settings to fix exactly this, so a provider
-    // appearing while they are mid-edit there must not navigate away from the
-    // pane that repaired it.
-    if (navigation.selectedThreadKey || mainView !== "thread") {
-      return;
-    }
-    void openWorkspaceLaunchpad(startupBackend.kind);
-  }, [
-    backendSummaries.backends,
-    backendSummaries.error,
-    backendSummaries.loaded,
-    desktopApi,
-    dismissAppNotice,
-    mainView,
-    navigation.loaded,
-    navigation.selectedThreadKey,
-    onboardingOpen,
-    openSettingsSection,
-    openWorkspaceLaunchpad,
-    remoteReadsSuspended,
-    settings.snapshot?.onboarding?.completed.value,
-    showAppNotice,
-    startupBackend,
-  ]);
   const loadThreadDetail = threadViewReady && mainView === "thread";
   const session = useThreadSessionState({
     desktopApi,
@@ -3193,6 +3079,7 @@ function DesktopAppShell(props: {
     suspended: remoteReadsSuspended,
     thread: loadThreadDetail ? navigation.selectedThread : undefined,
   });
+  const readOpenThreadContext = useOpenThreadContextReader(navigation.selectedThread, session.contextWindow);
   const skills = useThreadSkills({
     desktopApi,
     launchpad: navigation.selectedLaunchpad,
@@ -3205,11 +3092,11 @@ function DesktopAppShell(props: {
   const openCodexSkillProfiles = useCallback(() => {
     openSettingsSection("models", "codex-skill-profiles");
   }, [openSettingsSection]);
-  // Lives here, not in ThreadView: ThreadView unmounts on the search view and
-  // on any refresh that flips `threadDetailPending`, and terminal state kept
-  // inside it left the main process's PTYs running with nothing in the UI
-  // pointing at them.
+  // Search and pending thread detail replace the slot. Keep the terminal
+  // panels and their output subscriptions alive in the window.
   const terminals = useIntegratedTerminals(desktopApi);
+  const terminalHost = useThreadTerminalHost();
+  const terminalDock = useThreadTerminalDockSetting(settings);
   // Sidebar rows wear a terminal chip when a shell is alive for that thread —
   // without it, a collapsed terminal is unfindable from the thread list.
   const terminalThreadKeys = useMemo(
@@ -3252,6 +3139,9 @@ function DesktopAppShell(props: {
       : undefined,
     [revealPath, showAppNotice],
   );
+  // Move or Relink Project: the Directories menu, a project's hover card, a
+  // missing folder's card in the composer, and the launchpad's notice.
+  const projectMove = useProjectMove(desktopApi, revealProjectPath, dismissAppNotice, navigation);
 
   const createThreadOnFederationTarget = async (
     instanceId: string,
@@ -3294,10 +3184,14 @@ function DesktopAppShell(props: {
   // the dialog's Close or the notice's Discard ends it.
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
-  const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
-  const openThreadMaintenance = useCallback((request: { projectKey?: string } = {}) => {
-    if (canMaintainThreads) launchThreadMaintenance(request);
-  }, [canMaintainThreads, launchThreadMaintenance]);
+  // A remote window runs the sidebar's Archive Settled alone, on the peer.
+  const maintenanceAccess = threadMaintenanceAccess(Boolean(desktopApi?.scanThreadMaintenance));
+  const { canMaintainThreads } = maintenanceAccess;
+  // Archive Settled runs as part of Thread Maintenance. Its run lives in
+  // App, so closing, minimizing or changing tabs never drops one still archiving.
+  const settledRun = useThreadMaintenanceArchiveSettled(
+    threadMaintenance, maintenanceAccess, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+  const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
     return desktopApi.onOpenThreadMaintenanceRequested((request) => {
@@ -3357,69 +3251,8 @@ function DesktopAppShell(props: {
   const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
   const canManagePrWatches = Boolean(desktopApi?.manageThreadPrWatches);
   const canAskAgentToWatchCi = canManagePrWatches && !readRendererFederationTarget();
-  const stopPrWatch = useEventCallback(async (
-    watch: PrWatchStopTarget,
-    thread?: Pick<NavigationThreadSummary, "federation">,
-  ) => {
-    const failed = (message: string) => showAppNotice({
-      id: `pr-watch-stop:${watch.watchId}`,
-      title: "The watch is still running",
-      message,
-    });
-    try {
-      const federationTarget = thread?.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "cancel",
-        backend: watch.backend,
-        threadId: watch.threadId,
-        ...(federationTarget ? { federationTarget } : {}),
-        watchId: watch.watchId,
-      });
-      // The list refreshes from `thread/prWatches/updated`.
-      if (response && !response.ok) {
-        // The watch ended, or is waking its thread, before the click landed.
-        if (response.error.code === "not_found") {
-          showAppNotice({
-            id: `pr-watch-stop:${watch.watchId}`,
-            title: "The watch already ended",
-            message: response.error.message,
-          });
-        } else {
-          failed(response.error.message);
-        }
-      }
-    } catch (error) {
-      failed(error instanceof Error ? error.message : String(error));
-    }
-  });
-  // Watch CI arms the watch in main, as the agent tool would. The list
-  // refreshes from `thread/prWatches/updated`; only a wait that did not
-  // start is worth a notice.
-  const watchPrCi = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    const id = `pr-watch-ci:${threadSummaryIdentityKey(thread)}:${pr.url}`;
-    try {
-      const federationTarget = thread.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "watch",
-        backend: thread.source,
-        threadId: thread.id,
-        ...(federationTarget ? { federationTarget } : {}),
-        prUrl: pr.url,
-      });
-      if (!response) return;
-      if (!response.ok) {
-        showAppNotice({ id, title: "Couldn't watch CI", message: response.error.message });
-      } else if (response.watch && !response.watch.armed) {
-        showAppNotice({ id, title: "Not waiting for CI", message: response.watch.message });
-      }
-    } catch (error) {
-      showAppNotice({
-        id,
-        title: "Couldn't watch CI",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
+  // Stop and Watch CI, and the merge build watch, as every PR card offers.
+  const prWatchActions = useThreadPrWatchActions(desktopApi, showAppNotice);
   // "Ask Agent to Watch CI" drafts into the thread's composer and never
   // sends. It first shows the thread; the composer takes the request once
   // it shows that thread. Showing anything else drops it, so it never lands
@@ -3446,50 +3279,19 @@ function DesktopAppShell(props: {
     ? (settings.snapshot.git?.backgroundPrPolling?.value ?? DEFAULT_BACKGROUND_PR_POLLING)
       && (settings.snapshot.git?.prAutoDispatchAllowed?.value ?? DEFAULT_PR_AUTO_DISPATCH_ALLOWED)
     : undefined;
-  // Merge build watches are Continue After waits. The lists refresh from
-  // `thread/dependencies/updated`; only a change that did not go through is
-  // worth a notice.
-  const watchMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    try {
-      await createMergeBuildWatch(desktopApi ?? {}, thread, pr.url);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${threadSummaryIdentityKey(thread)}:${pr.url}`,
-        title: "Couldn't watch the merge build",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
-  const stopMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, wait: ThreadDependency) => {
-    try {
-      await cancelMergeBuildWatches(desktopApi ?? {}, thread, [wait]);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${wait.id}`,
-        title: "The merge build watch is still running",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
   const threadPrWatchContext = useMemo(
     () => ({
       byThreadKey: threadPrWatchIndicators,
       ...(prAutoFixAvailable !== undefined ? { autoFixAvailable: prAutoFixAvailable } : {}),
-      ...(canManagePrWatches ? { stop: stopPrWatch, watchCi: watchPrCi } : {}),
+      ...prWatchActions,
       ...(canAskAgentToWatchCi ? { askAgentToWatchCi } : {}),
-      ...(canContinueAfter ? { watchMergeBuild, stopMergeBuild } : {}),
     }),
     [
       threadPrWatchIndicators,
       prAutoFixAvailable,
-      canManagePrWatches,
+      prWatchActions,
       canAskAgentToWatchCi,
-      canContinueAfter,
-      stopPrWatch,
-      watchPrCi,
       askAgentToWatchCi,
-      watchMergeBuild,
-      stopMergeBuild,
     ],
   );
   const threadHandoffTargets = useMemo(
@@ -3528,13 +3330,11 @@ function DesktopAppShell(props: {
     },
     [findFederatedCounterpartDirectory],
   );
-  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
-    if (!sendToMachineThread) {
-      return undefined;
-    }
-    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
-    const live = navigation.threads.find((thread) =>
-      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+  /**
+   * The thread's Git project as a receiver looks it up, or undefined for a
+   * workspace without Git, which travels as an archive.
+   */
+  const handoffProjectFor = (live: NavigationThreadSummary): ProjectIdentity | undefined => {
     // The primary workspace decides the project, as sidebar grouping does.
     const linked = live.linkedDirectories[0];
     const descriptor = linked ? classifyDirectory(linked) : undefined;
@@ -3551,7 +3351,7 @@ function DesktopAppShell(props: {
       || live.gitWorkingState
       || directoryRow?.gitStatus,
     );
-    const project = isGitProject && descriptor
+    return isGitProject && descriptor
       ? {
           kind: "directory" as const,
           label: directoryRow?.label ?? descriptor.label,
@@ -3562,8 +3362,24 @@ function DesktopAppShell(props: {
           ...(directoryRow?.repositoryKeys !== undefined ? { repositoryKeys: directoryRow.repositoryKeys } : {}),
         }
       : undefined;
+  };
+  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
+    if (!sendToMachineThread) {
+      return undefined;
+    }
+    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
+    const live = navigation.threads.find((thread) =>
+      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+    const linked = live.linkedDirectories[0];
+    const project = handoffProjectFor(live);
+    const backend = windowBackendSummaries.backends.find((summary) => summary.kind === live.source);
     return {
       title: live.title,
+      backend: live.source,
+      ...(backend ? { backendLabel: backend.label, backendAvailable: backend.available } : {}),
+      executionMode: live.executionMode ?? "default",
+      ...(live.model ? { model: live.model } : {}),
+      ...(live.reasoningEffort ? { reasoningEffort: live.reasoningEffort } : {}),
       ...(project ? { project } : {}),
       ...(live.gitBranch ?? linked?.gitBranch
         ? { gitBranch: live.gitBranch ?? linked?.gitBranch }
@@ -3572,6 +3388,19 @@ function DesktopAppShell(props: {
       busy: live.threadStatus === "active",
     };
   })();
+  // The receiver's agents, models and access levels, for "Continue with".
+  const listBackends = desktopApi?.listBackends;
+  const loadThreadHandoffTargetBackends = useCallback<LoadThreadHandoffTargetBackends>(
+    async (instanceId) => {
+      if (!listBackends) return [];
+      const response = await listBackends({
+        includeUnavailable: true,
+        federationTarget: { scope: "remote", instanceId },
+      });
+      return response.backends;
+    },
+    [listBackends],
+  );
   const threadHandoffs = useThreadHandoffTransfers(desktopApi);
   const handoffTransfers = threadHandoffs.transfers;
   const removeThreadHandoff = threadHandoffs.remove;
@@ -3618,11 +3447,14 @@ function DesktopAppShell(props: {
     handoffThreadsRef.current.set(threadKey, thread);
     const targetLabel = threadHandoffTargets.find((target) =>
       target.instanceId === request.targetInstanceId)?.label ?? request.targetInstanceId;
+    const agentLabel = windowBackendSummaries.backends.find((summary) => summary.kind === thread.source)?.label;
     void threadHandoffs.start({
       sourceThreadId: thread.id,
+      sourceBackend: thread.source,
       threadKey,
       title: thread.title,
       targetLabel,
+      ...(agentLabel ? { agentLabel } : {}),
       choice: request,
     });
   };
@@ -3708,21 +3540,26 @@ function DesktopAppShell(props: {
         const result = transfer.result;
         // A Move whose archive could not be confirmed is a completed Copy, and
         // says so: the backend returns the ready destination with a warning.
-        const moved = transfer.choice.operation === "move" && result.sourceArchived;
+        // A continuation Move locks the source rather than archiving it.
+        const moved = transfer.choice.operation === "move"
+          && (result.sourceArchived || result.sourceLocked === true);
         const link = {
           backend: result.backend,
           threadId: result.threadId,
           instanceId: result.instanceId,
           instanceLabel: transfer.targetLabel,
         };
+        const continuedTitle = result.title ?? transfer.title;
         showAppNotice({
           id: `thread-handoff:${result.handoffId}`,
           title: `${moved ? "Moved" : "Copied"} to ${transfer.targetLabel}`,
-          message: moved
-            ? `The original thread is archived.${
-              transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
-            }`
-            : "The original thread is still here.",
+          message: transfer.choice.continuation
+            ? `\u201c${continuedTitle}\u201d continues there${moved ? "" : " too"}.`
+            : moved
+              ? `The original thread is archived.${
+                transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
+              }`
+              : "The original thread is still here.",
           ...(result.warnings.length > 0 ? { detail: result.warnings.join("\n") } : {}),
           tone: result.warnings.length > 0 ? "warning" : "success",
           autoDismiss: result.warnings.length === 0,
@@ -3730,7 +3567,13 @@ function DesktopAppShell(props: {
           // operator went back to work. It offers the way there instead.
           ...(inDialog
             ? {}
-            : { actions: [{ label: "Open Thread", tone: "primary" as const, onClick: () => showThreadFromLink(link) }] }),
+            : {
+                actions: [{
+                  label: `Open on ${transfer.targetLabel}`,
+                  tone: "primary" as const,
+                  onClick: () => showThreadFromLink(link),
+                }],
+              }),
         });
         removeThreadHandoff(transfer.handoffId);
         if (inDialog) {
@@ -3814,32 +3657,64 @@ function DesktopAppShell(props: {
     setTitleRenameKey(threadSummaryIdentityKey(thread));
   }, []);
   const restoreArchivedThreads = navigation.restoreArchivedThreads;
-  // Archive is one keystroke away now, so it can be taken back from the toast.
+  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice,
+    navigation.setArchiveUndoShownKeys);
+  const threadPlacementActions = useThreadPlacementActions(desktopApi, navigation, pushThreadUndo, showThreadFromLink);
   const offerArchiveUndo = useCallback((
     archived: ArchivedThreadRef[],
-    details: { title?: string; reopenKey?: string },
+    details: { title?: string; reopenKey?: string; onRestored?: () => void },
   ) => {
-    const restorable = archived.filter((thread) => !thread.remote);
-    if (restorable.length === 0) return;
-    const id = `thread-archived:${restorable.map((thread) => `${thread.backend}:${thread.threadId}`).join(",")}`;
-    showAppNotice({
-      id,
+    let remaining = archived.filter((thread) => !thread.remote || thread.federationTarget?.scope === "remote");
+    if (!desktopApi?.restoreThread || !remaining.length) return;
+    const single = remaining.length === 1 ? remaining[0] : undefined;
+    let reopenKey = details.reopenKey;
+    const archivedThreadKey = ({ backend, threadId, federationTarget }: ArchivedThreadRef) =>
+      federationTarget?.scope === "remote"
+        ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+        : buildThreadIdentityKey(backend, threadId);
+    pushThreadUndo({
       title: archived.length === 1 ? "Thread archived" : `${archived.length} threads archived`,
-      // A peer's thread cannot be restored from here, so say what Undo covers.
-      message: restorable.length < archived.length
-        ? `Undo brings back the ${restorable.length} on this machine.`
-        : details.title ?? "Undo brings them all back.",
-      actions: [{
-        label: "Undo",
-        onClick: () => {
-          dismissAppNotice(id);
-          void restoreArchivedThreads(restorable, details.reopenKey).then((responses) => {
-            for (const notice of detachedRestoreNotices(responses, restorable.length === 1 ? details.title : undefined)) showAppNotice(notice);
-          });
-        },
-      }],
+      message: details.title,
+      archivedThreadKeys: archived.map(archivedThreadKey),
+      run: async () => {
+        const failures: ArchivedThreadRef[] = [];
+        let firstError: string | undefined;
+        let skipped = 0;
+        const responses = await restoreArchivedThreads(remaining, reopenKey, {
+          onFailure: (thread, error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes(ARCHIVE_UNDO_SUPERSEDED_MESSAGE)) {
+              skipped += 1;
+              return;
+            }
+            failures.push(thread);
+            firstError ??= message;
+          },
+        });
+        if (responses.length) details.onRestored?.();
+        for (const notice of detachedRestoreNotices(responses, single ? details.title : undefined)) showAppNotice(notice);
+        remaining = failures;
+        if (reopenKey && !failures.some((thread) => archivedThreadKey(thread) === reopenKey)) reopenKey = undefined;
+        if (failures.length) return { retry: true, message: firstError };
+        if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: responses.length > 0 };
+        if (single) return { threadLink: {
+          backend: single.backend, threadId: single.threadId, title: details.title ?? "Open thread",
+          ...(single.viewerMount ? { inThreadList: true } : {}),
+          ...(single.federationTarget?.scope === "remote" ? { instanceId: single.federationTarget.instanceId } : {}),
+        } };
+      },
     });
-  }, [dismissAppNotice, restoreArchivedThreads, showAppNotice]);
+  }, [desktopApi?.restoreThread, pushThreadUndo, restoreArchivedThreads, showAppNotice]);
+  settledRun.offerArchiveUndoRef.current = offerArchiveUndo;
+  const archiveThreadWithUndo = useEventCallback(async (thread: NavigationThreadSummary) => {
+    const key = threadSummaryIdentityKey(thread);
+    const archived = await navigation.archiveThread(thread);
+    if (archived.length) offerArchiveUndo(archived, {
+      title: thread.title,
+      reopenKey: key === selectedItemKey ? key : undefined,
+    });
+    return archived;
+  });
   const setBrowseMode = navigation.setBrowseMode;
   const revealSelectedProjectInList = useCallback((directory: NavigationDirectorySummary) => {
     if (!selectedItemKey) return;
@@ -3856,17 +3731,16 @@ function DesktopAppShell(props: {
     setSidebarHiddenPersisted,
     sidebarHidden,
   ]);
-  // This instance, as the machine chips name it.
-  const localMachine: MachineChipValue = {
-    label: liveFederationHealth?.localLabel ?? "This machine",
-    shortLabel: federationLocalDisplayLabel(liveFederationHealth),
-    ...(liveFederationHealth?.localCelestialIcon
-      ? { celestialIcon: liveFederationHealth.localCelestialIcon }
-      : {}),
-    ...(liveFederationHealth?.instanceId
-      ? { instanceId: liveFederationHealth.instanceId }
-      : {}),
-  };
+  const { localMachine, threadMachine, providerHost } = useShellHostMachines(
+    liveFederationHealth,
+    navigation.selectedThread,
+    newThreadFederationTargets.length,
+    federationMachines,
+    activeFederationTarget,
+    windowFederationTarget,
+    windowBackendSummaries,
+    desktopApi,
+  );
   const selectedLaunchpadForMachine = navigation.selectedLaunchpad;
   const launchpadMachine = ((): LaunchpadMachineControl | undefined => {
     const windowTarget = readRendererFederationTarget();
@@ -3947,37 +3821,13 @@ function DesktopAppShell(props: {
         : {}),
     };
   })();
-  // The thread header names the thread's machine wherever the launchpad
-  // showed its machine chip, so starting a thread leaves the machine put.
-  const selectedThreadForMachine = navigation.selectedThread;
-  const threadMachine = ((): MachineChipValue | undefined => {
-    const windowTarget = readRendererFederationTarget();
-    if (!selectedThreadForMachine
-      || (!windowTarget && newThreadFederationTargets.length === 0)) {
-      return undefined;
-    }
-    const target = selectedThreadForMachine.federation?.ref.target;
-    const ownerId = target && isRemoteFederationTarget(target)
-      ? target.instanceId
-      : windowTarget?.instanceId;
-    if (!ownerId) return localMachine;
-    const owner = federationMachines.find(
-      (candidate) => candidate.instanceId === ownerId,
-    );
-    return {
-      label: owner?.label
-        ?? selectedThreadForMachine.federation?.instanceLabel
-        ?? readRendererFederationLabel()
-        ?? ownerId,
-      shortLabel: owner?.shortLabel,
-      celestialIcon: owner?.celestialIcon,
-      instanceId: ownerId,
-      remote: true,
-      offline: owner?.availability === "offline",
-    };
-  })();
+  const [remoteProjectActions, remoteProjectDialog] = useRemoteProjects(
+    liveFederationHealth, federationMachines, desktopApi?.remoteProject,
+    navigation.openRegisteredFederatedProject, () => setMainView("thread"),
+  );
   const mastheadActions = {
     voiceControl: directorVoiceControl,
+    notificationsControl: agentNotices.control,
     addingProjectDirectory: navigation.pickingDirectory,
     automationsActive: mainView === "automations",
     automationsSchedulingStatus,
@@ -3986,6 +3836,7 @@ function DesktopAppShell(props: {
     creatingThread: Boolean(navigation.creatingThread),
     newThreadDirectoryLabel: navigation.newThreadDirectoryLabel,
     newThreadFederationTargets: listedNewThreadFederationTargets,
+    remoteProjectActions,
     onAddProjectDirectory: readRendererFederationTarget()
       ? undefined
       : addProjectDirectory,
@@ -4008,38 +3859,7 @@ function DesktopAppShell(props: {
     },
     onCreateThreadOnFederationTarget: createThreadOnFederationTarget,
   };
-  // The Star Map is a whole-federation surface owned by the primary window;
-  // federation remote-viewer windows never render its toggle. The map
-  // itself lives in a dedicated OS window — the control opens (or
-  // focuses) it via main-process IPC.
-  const starMapControls = readRendererFederationTarget()
-    ? undefined
-    : {
-        onOpen: () => {
-          // The control can mount before useDesktopApi resolves. Report
-          // the missing bridge and any rejection from the native handler.
-          if (!desktopApi?.openStarMapWindow) {
-            console.error(
-              "Open Star Map ignored: the desktop bridge is not ready.",
-              { bridgePresent: Boolean(desktopApi) },
-            );
-            return;
-          }
-          if (desktopApi.replayFixtureActive) {
-            console.debug("[star-map-open] invoking main");
-          }
-          void desktopApi.openStarMapWindow()
-            .then(() => {
-              if (desktopApi.replayFixtureActive) {
-                console.debug("[star-map-open] main acknowledged open");
-              }
-            })
-            .catch((error) => {
-              console.error("Opening the Star Map window failed.", error);
-            });
-        },
-        onOpenFederationSettings: () => openSettingsSection("federation"),
-      };
+  const starMapControls = appStarMapControls(desktopApi, () => openSettingsSection("federation"));
   useEffect(() => {
     const thread = navigation.selectedThread;
     const lines = session.response?.pricing?.lines;
@@ -4104,14 +3924,40 @@ function DesktopAppShell(props: {
   // draft's composer it runs the discard itself, exactly as Cancel does.
   const [launchpadCancelRequest, setLaunchpadCancelRequest] =
     useState<{ directoryKey: string; id: number }>();
-  // A mouse click on a sidebar row hands focus to that thread's composer.
-  // The shell owns its lifetime across composer unmounts and delayed loads.
+  // The shell keeps focus requests alive across composer unmounts and delayed loads.
   const [composerFocusRequest, setComposerFocusRequest] =
     useState<ThreadViewProps["composerFocusRequest"]>();
   const composerFocusRequestIdRef = useRef(0);
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
   });
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
+    setComposerFocusRequest({
+      threadKey,
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+      trigger,
+    });
+  };
+  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
+    if (mainView === "thread" && navigation.selectedItemKey) {
+      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
+    }
+  });
+  // A ⌘K jump picks a thread to work in, so the keyboard goes to its
+  // composer. Focus waits on the main pane: left alone, the closing palette
+  // hands it back to its opener, usually the outgoing thread's composer, and
+  // a palette opened from nothing leaves it on <body>. The composer takes it
+  // from there once it shows the thread, unless the operator moves on first.
+  const mainRef = useRef<HTMLElement>(null);
+  const parkJumpFocus = (): void => {
+    mainRef.current?.focus({ preventScroll: true });
+  };
+  const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
+    const origin = mainRef.current;
+    if (!origin || document.activeElement !== origin) return;
+    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
+  };
   useEffect(() => {
     if (!composerFocusRequest) {
       return;
@@ -4195,8 +4041,12 @@ function DesktopAppShell(props: {
   const handleRestoreArchivedThread = useEventCallback(async () => {
     const thread = navigation.selectedThread;
     if (!thread) throw new Error("Select the thread again, then try once more.");
+    const target = thread.federation?.ref.target ?? readRendererFederationTarget();
     const responses = await navigation.restoreArchivedThreads(
-      [{ backend: thread.source, threadId: thread.id, remote: false }],
+      [{
+        backend: thread.source, threadId: thread.id,
+        remote: target?.scope === "remote", federationTarget: target,
+      }],
       threadSummaryIdentityKey(thread),
       { rethrow: true },
     );
@@ -4265,6 +4115,7 @@ function DesktopAppShell(props: {
   function buildThreadViewProps() {
     return (
       {
+        ...noAgentLanding.threadViewProps,
         titleRename,
         onForkThread: navigation.forkThread,
         onCreateSubthread: navigation.createSubthread,
@@ -4277,9 +4128,13 @@ function DesktopAppShell(props: {
         ),
         activeFederationOwnerLabel,
         activeFederationTarget,
+        activeTurnConfirmed: session.activeTurnConfirmed,
         activeTurnId: session.activeTurnId,
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,
+        terminalSlotRef: terminalHost.attach,
+        terminalDock: terminalDock.preference,
+        onTerminalPlacementChange: terminalDock.setPlacement,
         addOptimisticReviewEntry: session.addOptimisticReviewEntry,
         bindOptimisticReviewEntryToTurn: session.bindOptimisticReviewEntryToTurn,
         beginReviewSubmission: session.beginReviewSubmission,
@@ -4287,6 +4142,9 @@ function DesktopAppShell(props: {
         bindOptimisticUserMessageToTurn: session.bindOptimisticUserMessageToTurn,
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
+        providerHost,
+        onOpenProviderSettings: (focus?: string) => openSettingsSection("models", focus),
+        onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:
           settings.snapshot?.models?.codex.allowFast?.value ?? true,
@@ -4297,6 +4155,8 @@ function DesktopAppShell(props: {
         launchpadConfigurationReady: navigation.selectedLaunchpadConfigurationReady,
         launchpadConfigurationError: navigation.selectedLaunchpadConfigurationError,
         onReloadLaunchpadConfiguration: navigation.refreshSelectedLaunchpadConfiguration,
+        threadConfigurationReady: navigation.selectedThreadDetailReady,
+        threadConfigurationPreview: navigation.composerConfigurationPreview,
         composerDisabled:
           !navigation.selectedThread ||
           !navigation.selectedThreadConfigurationReady ||
@@ -4313,11 +4173,24 @@ function DesktopAppShell(props: {
           ),
         composerImplementation: settings.composerImplementation,
         composerCovered: layerView !== undefined,
-        dictationAvailable: Boolean(settings.snapshot?.models?.audioTranscriptionApiKey?.configured)
-          && settings.snapshot?.models?.audioTranscriptionEnabled?.value !== false,
+        ...(() => {
+          const dictationProvider = resolveActiveDictationProvider({
+            enabled: settings.snapshot?.models?.audioTranscriptionEnabled?.value,
+            provider: settings.snapshot?.models?.audioTranscriptionProvider?.value,
+            appleAvailability: settings.snapshot?.models?.audioTranscriptionAppleStatus?.availability,
+            hasOpenAiKey: Boolean(settings.snapshot?.models?.audioTranscriptionApiKey?.configured),
+          });
+          return {
+            dictationAvailable: dictationProvider !== undefined,
+            dictationProvider,
+          };
+        })(),
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
+        localDesktopApi: desktopApi,
+        remotePeerOffline,
         launchpadError: navigation.launchpadError,
+        onClearLaunchpadError: navigation.clearLaunchpadError,
         onProviderSelected: refreshSelectedAcpProvider,
         onShowNotice: showAppNotice,
         onReloadThread: async () => {
@@ -4328,6 +4201,20 @@ function DesktopAppShell(props: {
         loadingMore: session.loadingMore,
         messageCount: session.messages.length,
         autoCompaction: session.autoCompaction,
+        turnRecovery: session.turnRecovery,
+        onControlTurnRecovery: desktopApi?.controlThreadTurnRecovery && navigation.selectedThread
+          && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
+          ? async (action) => {
+              const target = navigation.selectedThread;
+              if (!target || !desktopApi?.controlThreadTurnRecovery) return;
+              await desktopApi.controlThreadTurnRecovery({
+                backend: target.source,
+                threadId: target.id,
+                action,
+                ...(activeFederationTarget ? { federationTarget: activeFederationTarget } : {}),
+              });
+            }
+          : undefined,
         contextWindow: session.contextWindow,
         pricing: session.response?.pricing,
         tokenMiserAccounting: session.response?.toolAccounting?.tokenMiser,
@@ -4361,6 +4248,8 @@ function DesktopAppShell(props: {
           settings.snapshot?.imageUploads.pastedImageMaxPatches.value,
         pdfAnalysisEnabled: settings.snapshot?.general.pdfAnalysisEnabled?.value,
         reviewAutoFixDefault: settings.snapshot?.general.autoFixReviews?.value,
+        tokenMiserCaptureEnabled: settings.snapshot?.runtime?.tokenMiser?.boundedCommandsSupported === true
+          && settings.snapshot.experimental.tokenMiserBoundedCommands?.value === true,
         tokenMiserEnabled: settings.snapshot?.experimental.tokenMiserEnabled?.value,
         monitorJobSuggestionsDefaultEnabled:
           settings.snapshot?.general.toolOutputAlerts?.monitorJobSuggestionsEnabled?.value ?? true,
@@ -4378,6 +4267,7 @@ function DesktopAppShell(props: {
             }
           : {}),
         selectedDirectory: navigation.selectedDirectory,
+        selectedWorkspaceDirectories: navigation.selectedWorkspaceDirectories,
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,
@@ -4409,8 +4299,11 @@ function DesktopAppShell(props: {
         onAttachDirectoryReferences: handleAttachDirectoryReferences,
         onClearPickDirectoryError: navigation.clearPickDirectoryError,
         setExecutionModeError: navigation.setThreadExecutionModeError,
+        onClearExecutionModeError: navigation.clearSetThreadExecutionModeError,
         setThreadModelSettingsError: navigation.setThreadModelSettingsError,
+        onClearThreadModelSettingsError: navigation.clearSetThreadModelSettingsError,
         skillError: skills.error,
+        onClearSkillError: skills.clearError,
         skillCatalogTargetKey: skills.skillCatalogTargetKey,
         skillLoading: skills.loading,
         codexSkillProfiles: remoteSkillProfileOwner
@@ -4432,7 +4325,7 @@ function DesktopAppShell(props: {
         updatingExecutionMode: navigation.updatingThreadExecutionMode,
         worktreeArchiveError: navigation.worktreeArchiveError,
         onActiveTurnIdChange: session.setActiveTurnId,
-        onArchiveThread: navigation.archiveThread,
+        onArchiveThread: archiveThreadWithUndo,
         onArchiveWorktree: navigation.archiveWorktree,
         onEnsureSkillsLoaded: skills.ensureLoaded,
         onDismissFullAccessRiskWarning: handleDismissFullAccessRiskWarning,
@@ -4442,6 +4335,7 @@ function DesktopAppShell(props: {
         onOpenMessagingActivity: openMessagingActivityWindow,
         onOpenMessagingSettings: openMessagingSettings,
         onOpenPluginSettings: openPluginSettings,
+        onOpenMcpImport: () => openSettingsSection("plugins", "import"),
         decisionSettings: props.settings,
         onOpenDecisionSettings: (focus?: string) => openSettingsSection("models", focus),
         onOpenResearchSettings: () => openSettingsSection("experimental"),
@@ -4459,6 +4353,7 @@ function DesktopAppShell(props: {
           },
         },
         contextRailPinned,
+        onToggleContextRail: toggleContextRail,
         onContextRailPinnedChange: setContextRailPinnedPersisted,
         activeContextTab,
         onActiveContextTabChange: setActiveContextTabPersisted,
@@ -4466,15 +4361,10 @@ function DesktopAppShell(props: {
         onEditedFilesDockChange: setEditedFilesDockPersisted,
         actionRunsDock,
         onActionRunsDockChange: setActionRunsDockPersisted,
-        // A settings read that failed never delivers the stored choice; show the
-        // cards where they live by default rather than nowhere.
-        launchpadConnectionsDock:
-          launchpadConnectionsDock === "pending" && settings.error
-            ? "launchpad"
-            : launchpadConnectionsDock,
+        ...postOnboardingLaunchpad.threadViewProps,
         onLaunchpadConnectionsDockChange: setLaunchpadConnectionsDockPersisted,
         sidebarHidden,
-        onToggleSidebar: () => setSidebarHiddenPersisted(!sidebarHidden),
+        onToggleSidebar: toggleSidebar,
         mastheadActions,
         historyNav,
         starMap: starMapControls,
@@ -4514,10 +4404,8 @@ function DesktopAppShell(props: {
         onSetThreadCheckoutHibernation: navigation.selectedThread && navigation.setThreadCheckoutHibernation
           ? handleSetThreadCheckoutHibernation : undefined,
         selectedThreadArchived: navigation.selectedThreadArchived,
-        // A peer's archived thread is restored on that peer, not from here.
-        onRestoreArchivedThread: navigation.selectedThread
-          && navigation.selectedThread.federation?.ref.target.scope !== "remote"
-          && !activeFederationTarget
+        onRestoreArchivedThread: desktopApi?.restoreThread && navigation.selectedThread
+          && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
           ? handleRestoreArchivedThread : undefined,
         onLoadOlder: session.loadOlder,
         onLiveTranscriptEntry: session.upsertLiveTranscriptEntry,
@@ -4559,6 +4447,7 @@ function DesktopAppShell(props: {
         onCancelExecutionModeQueue: navigation.selectedThread ? handleCancelExecutionModeQueue : undefined,
         onSetThreadModelSettings: navigation.selectedThread ? handleSetThreadModelSettings : undefined,
         onSetThreadPrAutoDispatch: navigation.selectedThread ? handleSetThreadPrAutoDispatch : undefined,
+        localMachineLabel: localMachine.label,
         onSetThreadLock: navigation.selectedThread ? handleSetThreadLock : undefined,
         onCancelThreadPrAutoDispatch: navigation.selectedThread ? handleCancelThreadPrAutoDispatch : undefined,
         onSendThreadPrAutoDispatchNow: navigation.selectedThread ? handleSendThreadPrAutoDispatchNow : undefined,
@@ -4590,7 +4479,7 @@ function DesktopAppShell(props: {
   function renderAppLayout() {
     return (
       <FederationDisplayLabelsProvider health={liveFederationHealth}>
-      <ThreadTodoCountsContext.Provider value={threadTodoController.openByThreadKey}>
+      <ThreadTodoCountsContext.Provider value={todoStaleness.activeOpenByThreadKey}>
       <ThreadTodoRevealContext.Provider value={threadTodosView ? revealThreadTodos : undefined}>
       <StackRailContext.Provider value={openStackRail}>
       <StackNavigationContext.Provider value={stackNavigation}>
@@ -4607,14 +4496,17 @@ function DesktopAppShell(props: {
       <ThreadForgeAutomationProvider directories={navigation.directories}>
       {/* A peer's thread merges on its owner, which holds the thread's
           attachments and merge holds; see threadPullRequestMergeTarget. */}
+      <WorkflowNavigation.Provider value={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}>
       <PullRequestMergeProvider
         desktopApi={desktopApi}
         showNotice={showAppNotice}
       >
       <ThreadProvidersContext.Provider value={threadProviders}>
       <ThreadProviderCatalogsContext.Provider value={threadProviderCatalogs}>
+      <ProjectFolderActionsContext.Provider value={projectMove.actions}>
       <ThreadHandoffBandContext.Provider value={threadHandoffBand}>
       <ThreadMaintenanceLauncherContext.Provider value={canMaintainThreads ? openThreadMaintenance : undefined}>
+      <ArchiveSettledLauncherContext.Provider value={settledRun.openArchiveSettled}>
       <TranscriptLinkProvider
         localInstanceId={liveFederationHealth?.instanceId}
         activeThread={navigation.selectedThread}
@@ -4622,6 +4514,16 @@ function DesktopAppShell(props: {
         onShowThread={showThreadFromLink}
         threads={navigation.threads}
       >
+        <EvacuationHost
+          desktopApi={desktopApi}
+          threads={navigation.threads}
+          queuedMessageThreadKeys={queuedMessageThreadKeys}
+          projectFor={handoffProjectFor}
+          targets={threadHandoffTargets}
+          findRepository={findThreadHandoffRepository}
+          loadTargetBackends={loadThreadHandoffTargetBackends}
+          showThread={showThreadFromLink}
+        />
         {sendToMachineThread && sendToMachineSource ? (
           <LiveThreadHandoff store={threadHandoffStore} handoffId={dialogHandoff?.handoffId}>
             {(liveHandoff) => (
@@ -4630,6 +4532,10 @@ function DesktopAppShell(props: {
                 source={sendToMachineSource}
                 targets={threadHandoffTargets}
                 findRepository={findThreadHandoffRepository}
+                loadTargetBackends={loadThreadHandoffTargetBackends}
+                desktopApi={desktopApi}
+                fullAccessWarningDismissed={settings.snapshot?.experimental.fullAccessRiskWarningDismissed.value ?? false}
+                onDismissFullAccessWarning={handleDismissFullAccessRiskWarning}
                 {...(liveHandoff ? { transfer: liveHandoff } : {})}
                 {...(sendToMachineEntry.flyFrom ? { flyFrom: sendToMachineEntry.flyFrom } : {})}
                 {...(sendToMachineEntry.initialChoice
@@ -4650,6 +4556,8 @@ function DesktopAppShell(props: {
             )}
           </LiveThreadHandoff>
         ) : null}
+        {remoteProjectDialog}
+        {projectMove.dialog}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4669,6 +4577,8 @@ function DesktopAppShell(props: {
             policy={settings.snapshot?.worktrees?.archive}
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
+            settled={settledRun.dialogSettled}
+            settledOnly={settledRun.settledOnly}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -4696,12 +4606,19 @@ function DesktopAppShell(props: {
           layout={{
             sidebarOpen: !sidebarHidden,
             railOpen: contextRailPinned,
-            onToggleSidebar: () => setSidebarHiddenPersisted(!sidebarHidden),
-            onToggleRail: () => setContextRailPinnedPersisted(!contextRailPinned),
+            onToggleSidebar: toggleSidebar,
+            onToggleRail: toggleContextRail,
           }}
           starMap={starMapControls}
           actions={mastheadActions}
         />
+        <ContextMoonPreferencesProvider
+          style={
+            settings.snapshot?.general.appearance.contextMoon?.value
+              ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
+          }
+          autoCompactionRules={settings.snapshot?.models?.autoCompaction}
+        >
         <div
           ref={appShellRef}
           className="app-shell"
@@ -4710,9 +4627,17 @@ function DesktopAppShell(props: {
         >
           <Sidebar
             mastheadVoiceControl={directorVoiceControl}
+            mastheadNotificationsControl={agentNotices.control}
+            onOpenFactory={desktopApi?.openFactoryWindow}
+            footerStatus={windowFederationTarget ? undefined : (
+              <CodexUpdatePill
+                desktopApi={desktopApi}
+                codexIdentity={codexUpdateIdentity(settings.snapshot)}
+              />
+            )}
             inert={layerView !== undefined}
             directoryDisclosure={navigation.directoryDisclosure}
-            pendingLaunchpadCreations={navigation.pendingLaunchpadCreations}
+            pendingLaunchpadCreations={navigation.sidebarLaunchpadCreations}
             pendingThreadStartRows={navigation.pendingThreadStartRows}
             subthreadLaunchpadDrafts={navigation.subthreadLaunchpadDrafts}
             onSelectPendingLaunchpad={(entry) => {
@@ -4741,9 +4666,14 @@ function DesktopAppShell(props: {
             backends={windowBackendSummaries.backends}
             remoteBackends={remoteSidebarBackends}
             onRefreshRateLimits={windowBackendSummaries.refreshRateLimits}
+            onRequestAntigravityQuota={windowBackendSummaries.requestAntigravityQuota}
             browseMode={navigation.browseMode}
             attentionScope={navigation.attentionScope}
             onAttentionScopeChange={navigation.setAttentionScope}
+            reactionFilter={navigation.reactionFilter}
+            onReactionFilterChange={navigation.setReactionFilter}
+            directoryFilter={navigation.directoryFilter}
+            onDirectoryFilterChange={navigation.setDirectoryFilter}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}
@@ -4768,6 +4698,7 @@ function DesktopAppShell(props: {
             approvalRequestThreadKeys={session.approvalRequestThreadKeys}
             inputRequestThreadKeys={session.inputRequestThreadKeys}
             terminalThreadKeys={terminalThreadKeys}
+            onOpenThreadTerminal={terminals.openPanel}
             queuedMessageThreadKeys={queuedMessageThreadKeys}
             draftThreadKeys={draftThreadKeys}
             unassignedThreadDraftCount={unassignedThreadDraftCount}
@@ -4804,9 +4735,14 @@ function DesktopAppShell(props: {
               });
             }}
             newThreadFederationTargets={newThreadFederationTargets}
+            remoteProjectActions={remoteProjectActions}
             localMachineLabel={federationLocalDisplayLabel(liveFederationHealth)}
+            localApplications={settings.snapshot?.applications}
+            contextWindows={navigation.contextWindows}
+            readOpenThreadContext={readOpenThreadContext}
             platform={desktopApi?.platform}
             onRevealPath={revealProjectPath}
+            onMoveProject={projectMove.actions.onMoveProject}
             checkFederationTargetProject={checkFederationTargetProject}
             onCreateThreadOnFederationTarget={createThreadOnFederationTarget}
             onSendThreadToMachine={listedThreadHandoffTargets.length > 0
@@ -4828,6 +4764,7 @@ function DesktopAppShell(props: {
               setMainView("thread");
               await navigation.forkThread(thread, mode);
             }}
+            onOpenWorkflows={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}
             onOpenAutomations={() => {
               setMainView("automations");
             }}
@@ -4838,6 +4775,7 @@ function DesktopAppShell(props: {
               threadSearchState.requestSearch(query);
               setMainView("search");
             }}
+            jumpPaletteSettings={jumpPaletteSettings}
             onOpenLaunchpad={async (directory, preferredBackend) => {
               setMainView("thread");
               await navigation.openDirectoryLaunchpad(directory, preferredBackend);
@@ -4846,21 +4784,14 @@ function DesktopAppShell(props: {
               openSettingsSection(undefined);
             }}
             onOpenProfile={profiles.openProfile}
-            onOpenUsageActivity={desktopApi?.openUsageActivity
-              ? () => void desktopApi.openUsageActivity?.()
-              : undefined}
-            onOpenResources={desktopApi?.openResourceCheckoutsWindow
-              ? () => void desktopApi.openResourceCheckoutsWindow?.()
-              : undefined}
+            onRequestComposerFocus={handleSidebarComposerFocus}
             onSelectThread={(thread, options) => {
               setMainView("thread");
-              setComposerFocusRequest(options?.focusComposer && options.focusOrigin
-                ? {
-                  threadKey: threadSummaryIdentityKey(thread),
-                  id: ++composerFocusRequestIdRef.current,
-                  origin: options.focusOrigin,
-                }
-                : undefined);
+              if (options?.focusComposer && options.focusOrigin) {
+                requestComposerFocus(threadSummaryIdentityKey(thread), options.focusOrigin);
+              } else {
+                setComposerFocusRequest(undefined);
+              }
               navigation.selectThread(thread);
             }}
             threadJumpOpen={threadJump.open}
@@ -4880,6 +4811,8 @@ function DesktopAppShell(props: {
             }}
             onJumpToThread={(thread) => {
               setMainView("thread");
+              parkJumpFocus();
+              requestJumpComposerFocus(thread);
               navigation.selectThread(thread);
               // Reveal on the next frame, once the new selection has rendered.
               // Do it even when the sidebar is hidden (⌘B): peek it open for the
@@ -4901,6 +4834,7 @@ function DesktopAppShell(props: {
               // selection scopes ThreadView's IPC to the owning instance via
               // selectedThreadFederationTarget.
               const instant = threadJump.beginRevealPeek();
+              parkJumpFocus();
               void (async () => {
                 let pinResponse: AddRemoteThreadPinResponse | undefined;
                 try {
@@ -4914,6 +4848,7 @@ function DesktopAppShell(props: {
                 }
                 await navigation.refresh("action/remote-pin-add", pinResponse?.publication);
                 setMainView("thread");
+                requestJumpComposerFocus(thread);
                 navigation.selectThread(thread);
                 requestAnimationFrame(() =>
                   revealSelectedThreadInList({ instant }),
@@ -4932,6 +4867,7 @@ function DesktopAppShell(props: {
               }
               await navigation.refresh("action/remote-pin-remove");
             }}
+            onStopThread={sidebarThreadActions.stopThread}
             onArchiveThread={navigation.archiveThread}
             onArchiveThreads={navigation.archiveThreads}
             onArchiveDirectories={desktopApi?.removeNavigationDirectory ? navigation.archiveDirectories : undefined}
@@ -4964,6 +4900,14 @@ function DesktopAppShell(props: {
             onSetDirectoryThreadsCollapsed={
               navigation.setDirectoryThreadsCollapsed
             }
+            onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
+            onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
+            onSetThreadSettled={desktopApi?.setThreadSettled ? threadPlacementActions.settle : undefined}
+            onThreadPlacementUndo={threadPlacementActions.offer}
+            onSetThreadSnooze={desktopApi?.setThreadSnooze ? threadPlacementActions.snooze : undefined}
+            snoozeClockNow={navigation.snoozeClockNow}
+            onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? threadPlacementActions.settleProject : undefined}
+            federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
               desktopApi?.setProjectForgeAutomation
                 ? navigation.setProjectForgeAutomation
@@ -4980,7 +4924,8 @@ function DesktopAppShell(props: {
               : (repository) => openSettingsSection("git", encodeForgeRulesRoute(repository))}
             onPrefetchPullRequests={pullRequests.prefetch}
             onPrefetchGitWorkingState={gitWorkingState.prefetch}
-            onDetachPullRequest={detachThreadPullRequest}
+            onPrefetchTranscript={session.prefetch}
+            onDetachPullRequest={sidebarThreadActions.detachPullRequest}
             onUnbindMessagingBinding={unbindMessagingBinding}
             onCopyThreadDiagnostics={
               desktopApi?.readAppMetadata ? copyThreadDiagnosticsInfo : undefined
@@ -5005,25 +4950,15 @@ function DesktopAppShell(props: {
           )}
 
           <main
+            ref={mainRef}
+            // Only a resting place for focus between a ⌘K jump and the
+            // composer taking it; never a Tab stop.
+            tabIndex={-1}
             inert={layerView ? true : undefined}
             className={`app-main${
               threadDetailPending ? " app-main--thread-detail-pending" : ""
-            }${
-              !peerConnectivity.connected
-                ? " app-main--federation-disconnected"
-                : ""
             }`}
           >
-            {!peerConnectivity.connected ? (
-              // The runtime keeps reconnecting on its own; this banner
-              // explains why the window went read-only (composer disabled,
-              // remote polling suspended) instead of leaving a half-dead
-              // surface that fails silently.
-              <div className="federation-disconnected-banner" role="alert">
-                <span className="federation-disconnected-banner__dot" aria-hidden="true" />
-                {`${activeFederationOwnerLabel ?? "Remote instance"} is unreachable — reconnecting. Threads shown may be stale.`}
-              </div>
-            ) : null}
             {mainView === "search" ? (
               <ThreadSearchPanel
                 desktopApi={desktopApi}
@@ -5032,11 +4967,12 @@ function DesktopAppShell(props: {
                 layout={{
                   sidebarOpen: !sidebarHidden,
                   railOpen: contextRailPinned,
-                  onToggleSidebar: () => setSidebarHiddenPersisted(!sidebarHidden),
-                  onToggleRail: () => setContextRailPinnedPersisted(!contextRailPinned),
+                  onToggleSidebar: toggleSidebar,
+                  onToggleRail: toggleContextRail,
                 }}
                 masthead={mastheadActions}
                 history={historyNav}
+                remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
                 threads={navigation.threads}
                 onClose={() => {
@@ -5121,8 +5057,8 @@ function DesktopAppShell(props: {
                   layout={{
                     sidebarOpen: !sidebarHidden,
                     railOpen: contextRailPinned,
-                    onToggleSidebar: () => setSidebarHiddenPersisted(!sidebarHidden),
-                    onToggleRail: () => setContextRailPinnedPersisted(!contextRailPinned),
+                    onToggleSidebar: toggleSidebar,
+                    onToggleRail: toggleContextRail,
                   }}
                   masthead={mastheadActions}
                   history={historyNav}
@@ -5142,33 +5078,36 @@ function DesktopAppShell(props: {
                       settings.snapshot?.general.htmlPreviewRunScripts?.value ?? false
                     }
                   >
-                    <TerminalPreferencesProvider
-                      minimumContrast={
-                        settings.snapshot?.general.appearance.terminalMinimumContrast
-                          ?.value ?? false
-                      }
-                    >
-                      <ContextMoonPreferencesProvider
-                        style={
-                          settings.snapshot?.general.appearance.contextMoon?.value
-                            ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
-                        }
-                        autoCompactionRules={settings.snapshot?.models?.autoCompaction}
-                      >
-                        <ThreadViewComponent {...threadViewProps} />
-                      </ContextMoonPreferencesProvider>
-                    </TerminalPreferencesProvider>
+                    <ThreadViewComponent {...threadViewProps} />
                   </HtmlPreviewPreferencesProvider>
                 </InteractiveSvgPreferencesProvider>
               </MarkdownRenderingOptionsProvider>
             ) : null}
+            <DesktopThreadTerminalDock
+              desktopApi={desktopApi}
+              terminals={terminals}
+              minimumContrast={
+                settings.snapshot?.general.appearance.terminalMinimumContrast?.value ?? false
+              }
+              host={terminalHost.host}
+              activeThread={
+                terminalHost.attached && mainView !== "search" && !threadDetailPending
+                  ? threadViewProps.selectedThread : undefined
+              }
+              selectedThread={threadViewProps.selectedThread}
+              composerDisabled={threadViewProps.composerDisabled}
+              dock={terminalDock}
+              peers={liveFederationHealth?.peers}
+              issueComposerInsertRequest={issueComposerInsertRequest}
+            />
           </main>
 
           {mainView === "settings" ? (
-            <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
+            <SettingsSheet layerRef={layerRef} onClose={() => setMainView("thread")}>
               <Suspense fallback={null}>
                 <LazySettingsScreen
                   appearanceController={props.appearanceController}
+                  banner={<FactoryReturnBar desktopApi={desktopApi} />}
                   skillProfileDirectories={navigation.directories}
                   skillProfileThreads={navigation.threads}
                   cachedBackends={windowBackendSummaries.backends}
@@ -5176,26 +5115,44 @@ function DesktopAppShell(props: {
                   desktopApi={desktopApi}
                   initialSection={settingsInitialSection}
                   initialSubsection={settingsInitialSubsection}
+                  openRequest={settingsOpenRequest}
+                  presentation="sheet"
+                  resume={settingsResumeMemory}
+                  pendingGuidedSetup={settingsDeepLink.pendingGuidedSetup}
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  onOpenWorkflows={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}
+                  searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
-                  onOpenMessagingActivity={openMessagingActivityWindow}
+                  onPendingGuidedSetupConsumed={settingsDeepLink.clearPendingGuidedSetup}
                   onProfileCreateRequestHandled={clearProfileCreateRequest}
                   onOpenThread={(target) => {
                     setMainView("thread");
                     void navigation.showThread(target);
                   }}
                   onShowNotice={showAppNotice}
+                  onThreadArchived={({ backend, threadId, archivedAt }, title, onRestored) => {
+                    offerArchiveUndo([{ backend, threadId, remote: false, archivedAt }], { title, onRestored });
+                  }}
                 />
               </Suspense>
-            </div>
+            </SettingsSheet>
           ) : null}
 
           {mainView === "automations" ? (
             <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
               <AutomationsScreen
+                workflowTarget={workflowTarget}
+                onOpenPrompts={sectionSlug => openSettingsTarget({
+                  section: "saved-prompts",
+                  reveal: { kind: "section", sectionSlug, label: sectionSlug === "model-selectors" ? "Model selectors" : "Stock prompts" },
+                })}
+                onOpenWorkflowAgent={target => {
+                  setMainView("thread");
+                  void navigation.showThread(target);
+                }}
                 desktopApi={desktopApi}
                 directories={navigation.directories}
                 threads={navigation.threads}
@@ -5235,7 +5192,11 @@ function DesktopAppShell(props: {
                       connect: true,
                     });
                     await settings.refresh();
+                  } else if (onboardingOpen === "replay") {
+                    await settings.refresh();
                   }
+                  await navigation.refresh();
+                  window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
                   setOnboardingOpen(null);
                 }}
                 onDismiss={(persistCompleted) => {
@@ -5259,7 +5220,7 @@ function DesktopAppShell(props: {
               Boolean(props.settings.snapshot)
               || !desktopApi?.readSettings
             }
-            dismissedWarningIds={codexConfigWarningsDismissed}
+            dismissedWarningIds={props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value}
             onSuppressWarning={suppressCodexWarning}
           />
           <FederationShutdownNotices desktopApi={desktopApi} onNoticeChanged={syncFederationShutdownNotice} />
@@ -5269,36 +5230,41 @@ function DesktopAppShell(props: {
             onNoticeChanged={syncCloudflareSignInNotice}
             onRefreshHealth={refreshFederationHealth}
           />
-          <MessagingErrorNotices
-            desktopApi={desktopApi}
-            onNoticeChanged={syncMessagingErrorNotice}
-          />
-          <AgentUpdateNotices handlers={agentUpdateNotices} />
-          <CodexVersionNotice
-            desktopApi={desktopApi}
-            snapshot={settings.snapshot}
-            onNoticeChanged={syncCodexVersionNotice}
-            onOpenCodexSettings={openCodexSettings}
-            onManagedBuildsChange={changeCodexManagedBuilds}
-            onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
-          />
-          <CodexLaunchNotice
-            discovery={settings.snapshot?.models?.codex?.discovery}
-            onNoticeChanged={syncCodexLaunchNotice}
-            onOpenCodexSettings={openCodexSettings}
-          />
-          <CodexRestartNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncCodexRestartNotice}
-          />
-          <RestartGateNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncRestartGateNotice}
-          />
+          {!windowFederationTarget ? (
+            <>
+              <MessagingErrorNotices
+                desktopApi={desktopApi}
+                onNoticeChanged={syncMessagingErrorNotice}
+              />
+              <AgentUpdateNotices handlers={agentUpdateNotices} />
+              <CodexVersionNotice
+                desktopApi={desktopApi}
+                snapshot={settings.snapshot}
+                onNoticeChanged={syncCodexVersionNotice}
+                onOpenCodexSettings={openCodexSettings}
+                onManagedBuildsChange={changeCodexManagedBuilds}
+                onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+                onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
+              />
+              <CodexLaunchNotice
+                discovery={settings.snapshot?.models?.codex?.discovery}
+                onNoticeChanged={syncCodexLaunchNotice}
+                onOpenCodexSettings={openCodexSettings}
+              />
+              <CodexRestartNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncCodexRestartNotice}
+              />
+              <RestartGateNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncRestartGateNotice}
+              />
+            </>
+          ) : null}
           <ArchiveGroupConfirmation controller={archiveGroupConfirmation} />
           <AppNoticeStack
             desktopApi={desktopApi}
-            durableNotices={durableNotices}
+            durableNotices={agentNotices.durable}
             onDismissDurable={(id) => {
               const acknowledge = monitorWakeNotices.find((notice) => notice.id === id)?.onDismiss;
               if (acknowledge) acknowledge();
@@ -5309,16 +5275,37 @@ function DesktopAppShell(props: {
               experimental: { codexSkillQuestionsWarningDismissed: true },
             })}
             onSuppressCodexWarning={suppressCodexWarning}
-            transientNotices={transientNotices}
+            transientNotices={[
+              { notice: claudeSignIn.notice, onDismiss: claudeSignIn.dismissNotice },
+              {
+                notice: navigation.archiveCleanupSummaryNotice,
+                onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
+              },
+              {
+                notice: settledRun.cleanupNotice,
+                onDismiss: navigation.dismissArchiveCleanupProgressNotice,
+              },
+              {
+                notice: navigation.archiveThreadNotice,
+                onDismiss: navigation.dismissArchiveThreadNotice,
+              },
+              ...appNotices.transient.map((notice) => ({
+                notice,
+                onDismiss: () => dispatchAppNotice({ type: "dismiss-notice", notice }),
+              })),
+            ]}
           >
             <QuitBlockerQueueToast desktopApi={desktopApi} />
-            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} />
+            <EvacuationToast desktopApi={desktopApi} />
+            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} {...settledRun.noticeProps} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
-            <AppUpdateBanner
-              desktopApi={desktopApi}
-              showNotice={showAppNotice}
-              dismissNotice={dismissAppNotice}
-            />
+            {!windowFederationTarget ? (
+              <AppUpdateBanner
+                desktopApi={desktopApi}
+                showNotice={showAppNotice}
+                dismissNotice={dismissAppNotice}
+              />
+            ) : null}
             {Object.values(handoffTransfers)
               .filter((transfer) => transfer.status === "running" && !isHandoffInDialog(transfer))
               .sort((a, b) => a.startedAt - b.startedAt)
@@ -5339,18 +5326,22 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
-              onOpenThread={(threadId) => showThreadFromLink({ backend: "codex", threadId })}
+              onOpenSettings={openDirectorVoiceSettings}
             />
           ) : null}
         </div>
+        </ContextMoonPreferencesProvider>
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>
+      </ArchiveSettledLauncherContext.Provider>
       </ThreadMaintenanceLauncherContext.Provider>
       </ThreadHandoffBandContext.Provider>
+      </ProjectFolderActionsContext.Provider>
       </ThreadProviderCatalogsContext.Provider>
       </ThreadProvidersContext.Provider>
       </PullRequestMergeProvider>
+      </WorkflowNavigation.Provider>
       </ThreadForgeAutomationProvider>
       </ThreadPrWatchIndicatorsContext.Provider>
       </ThreadDependencyIndicatorsContext.Provider>
@@ -5367,6 +5358,49 @@ function DesktopAppShell(props: {
   return renderAppLayout();
 }
 
+// Stable handlers let memoized thread rows keep their props across shell renders.
+function useSidebarThreadActions(
+  desktopApi: DesktopApi | undefined,
+  showAppNotice: (notice: AppNoticeToastNotice) => void,
+  refreshNavigation: ReturnType<typeof useThreadNavigation>["refresh"],
+) {
+  const stopThread = useEventCallback(async (thread: NavigationThreadSummary) => {
+    try {
+      await desktopApi?.stopThread?.({
+        backend: thread.source,
+        threadId: thread.id,
+        federationTarget: thread.federation?.ref.target ?? readRendererFederationTarget(),
+      });
+    } catch (error) {
+      showAppNotice({
+        id: `stop-thread:${threadSummaryIdentityKey(thread)}`,
+        title: "Couldn't stop the turn",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+  const detachPullRequest = useEventCallback(
+    async (thread: NavigationThreadSummary, pr: PrSummary) => {
+      if (!desktopApi?.detachThreadPullRequest) return;
+      await desktopApi.detachThreadPullRequest({
+        backend: thread.source,
+        // Remote threads detach on their owning instance; without
+        // the target the write lands in the viewer's overlay store
+        // and reverts on the next remote snapshot.
+        federationTarget: thread.federation?.ref.target ??
+          readRendererFederationTarget(),
+        threadId: thread.id,
+        pr,
+      });
+      await refreshNavigation?.("action/pr-detach");
+    },
+  );
+  return {
+    stopThread: desktopApi?.stopThread ? stopThread : undefined,
+    detachPullRequest,
+  };
+}
+
 function isSettingsSection(
   section: string | undefined,
 ): section is SettingsSection {
@@ -5375,8 +5409,315 @@ function isSettingsSection(
   );
 }
 
+/**
+ * A peer window offers Settle only when the peer holds it and lets this
+ * machine change its sidebar.
+ */
+function appStarMapControls(
+  desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"],
+  onOpenFederationSettings: () => void,
+) {
+  // The Star Map is a whole-federation surface owned by the primary window;
+  // federation remote-viewer windows never render its toggle. The map
+  // itself lives in a dedicated OS window — the control opens (or
+  // focuses) it via main-process IPC.
+  return readRendererFederationTarget()
+    ? undefined
+    : {
+        onOpen: () => {
+          // The control can mount before useDesktopApi resolves. Report
+          // the missing bridge and any rejection from the native handler.
+          if (!desktopApi?.openStarMapWindow) {
+            console.error(
+              "Open Star Map ignored: the desktop bridge is not ready.",
+              { bridgePresent: Boolean(desktopApi) },
+            );
+            return;
+          }
+          if (desktopApi.replayFixtureActive) {
+            console.debug("[star-map-open] invoking main");
+          }
+          void desktopApi.openStarMapWindow()
+            .then(() => {
+              if (desktopApi.replayFixtureActive) {
+                console.debug("[star-map-open] main acknowledged open");
+              }
+            })
+            .catch((error) => {
+              console.error("Opening the Star Map window failed.", error);
+            });
+        },
+        onOpenFederationSettings,
+      };
+}
+
+function useAppFederationProjects(desktopApi: Parameters<typeof useFederationHealth>[0]["desktopApi"]) {
+  const {
+    health: liveFederationHealth,
+    refresh: refreshFederationHealth,
+  } = useFederationHealth({
+    desktopApi,
+    enabled: true,
+  });
+  const newThreadFederationTargets = useMemo(
+    () =>
+      desktopApi?.getNavigationQueryPage && desktopApi?.ensureDirectoryLaunchpad
+        ? buildFederationThreadTargets(
+            liveFederationHealth,
+            readRendererFederationTarget()?.instanceId,
+          )
+        : [],
+    [
+      desktopApi?.ensureDirectoryLaunchpad,
+      desktopApi?.getNavigationQueryPage,
+      liveFederationHealth,
+    ],
+  );
+  // The machine pickers list connected peers only. Lookups that name a
+  // thread's or launchpad's machine keep the full list.
+  const listedNewThreadFederationTargets = useMemo(
+    () => listedFederationPeerTargets(newThreadFederationTargets),
+    [newThreadFederationTargets],
+  );
+  // A peer window offers its projects' Forge Automation only when the peer
+  // can store and enforce it, and lets this machine control its turns.
+  const federationOwnerForgeAutomation = useMemo(() => {
+    const ownerId = readRendererFederationTarget()?.instanceId;
+    const capabilities = ownerId === undefined
+      ? undefined
+      : liveFederationHealth?.peers.find((peer) => peer.id === ownerId)?.capabilities;
+    return capabilities?.includes("project_forge_automation") === true
+      && capabilities.includes("turn_control");
+  }, [liveFederationHealth]);
+  // This instance's windows offer the same items on a placeholder row
+  // standing for a connected peer's project, under the same rule.
+  const peerForgeAutomationInstanceIds = useMemo(() => new Set(
+    readRendererFederationTarget()
+      ? []
+      : (liveFederationHealth?.peers ?? [])
+        .filter((peer) => peer.status === "connected"
+          && peer.capabilities?.includes("project_forge_automation") === true
+          && peer.capabilities.includes("turn_control"))
+        .map((peer) => peer.id),
+  ), [liveFederationHealth]);
+  // Every known machine, the window's owner included, for naming one.
+  const federationMachines = useMemo(
+    () => buildFederationThreadTargets(liveFederationHealth),
+    [liveFederationHealth],
+  );
+  useEffect(() => {
+    return desktopApi?.onWindowFocus?.(() => {
+      refreshFederationHealth();
+    });
+  }, [desktopApi, refreshFederationHealth]);
+  return {
+    liveFederationHealth, refreshFederationHealth, federationMachines,
+    newThreadFederationTargets, listedNewThreadFederationTargets,
+    federationOwnerForgeAutomation, peerForgeAutomationInstanceIds,
+  };
+}
+
+function useFederationOwnerSettle(health: ReturnType<typeof useFederationHealth>["health"]) {
+  return useMemo(() => {
+    const ownerId = readRendererFederationTarget()?.instanceId;
+    const capabilities = ownerId === undefined
+      ? undefined
+      : health?.peers.find((peer) => peer.id === ownerId)?.capabilities;
+    return ownerTakesSettle(capabilities);
+  }, [health]);
+}
+
+function useShellBackendSummaries(
+  desktopApi: DesktopApi | undefined,
+  enabled: boolean,
+  activeFederationTarget: FederationTarget | undefined,
+  remoteReadsSuspended: boolean,
+  pollRateLimits: boolean,
+) {
+  // The sidebar belongs to the window's navigation owner even when its
+  // selected transcript belongs to a peer.
+  const windowFederationTarget = useMemo(() => readRendererFederationTarget(), []);
+  const windowBackendSummaries = useBackendSummaries(desktopApi, {
+    enabled,
+    federationTarget: windowFederationTarget,
+    suspended: Boolean(windowFederationTarget && remoteReadsSuspended),
+    pollRateLimits,
+  });
+  const selectedPeerCatalog = !federationTargetsEqual(activeFederationTarget, windowFederationTarget);
+  const selectedPeerBackendSummaries = useBackendSummaries(desktopApi, {
+    enabled: enabled && selectedPeerCatalog,
+    federationTarget: activeFederationTarget,
+    suspended: remoteReadsSuspended,
+    pollRateLimits,
+  });
+  return {
+    windowFederationTarget,
+    windowBackendSummaries,
+    backendSummaries: selectedPeerCatalog ? selectedPeerBackendSummaries : windowBackendSummaries,
+  };
+}
+
+function useShellHostMachines(
+  liveFederationHealth: ReturnType<typeof useFederationHealth>["health"],
+  selectedThread: NavigationThreadSummary | undefined,
+  remoteTargetCount: number,
+  federationMachines: readonly {
+    instanceId: string;
+    label: string;
+    shortLabel?: string;
+    celestialIcon?: MachineChipValue["celestialIcon"];
+    availability?: string;
+  }[],
+  activeFederationTarget: FederationTarget | undefined,
+  windowFederationTarget: FederationTarget | undefined,
+  windowBackendSummaries: Pick<ReturnType<typeof useBackendSummaries>, "backends" | "error">,
+  desktopApi: DesktopApi | undefined,
+) {
+  // This instance, as the machine chips name it.
+  const localMachine: MachineChipValue = {
+    label: liveFederationHealth?.localLabel ?? "This machine",
+    shortLabel: federationLocalDisplayLabel(liveFederationHealth),
+    ...(liveFederationHealth?.localCelestialIcon
+      ? { celestialIcon: liveFederationHealth.localCelestialIcon }
+      : {}),
+    ...(liveFederationHealth?.instanceId
+      ? { instanceId: liveFederationHealth.instanceId }
+      : {}),
+  };
+  const threadMachine = resolveThreadMachine(
+    selectedThread,
+    remoteTargetCount,
+    localMachine,
+    federationMachines,
+  );
+  const providerHost = useProviderHostContext(
+    activeFederationTarget,
+    federationMachines,
+    selectedThread?.federation?.instanceLabel,
+    windowFederationTarget,
+    localMachine,
+    windowBackendSummaries,
+    desktopApi,
+  );
+  return { localMachine, threadMachine, providerHost };
+}
+
+function useRemotePeerOfflineState(
+  peerConnectivity: ReturnType<typeof useFederationPeerConnectivity>,
+  healthEnabled: boolean | undefined,
+  ownerLabel: string | undefined,
+) {
+  return useMemo(
+    () =>
+      resolveRemotePeerOfflineState({
+        connected: peerConnectivity.connected,
+        healthEnabled,
+        ownerLabel,
+        peerUnavailableReason: peerConnectivity.unavailableReason,
+      }),
+    [
+      healthEnabled,
+      ownerLabel,
+      peerConnectivity.connected,
+      peerConnectivity.unavailableReason,
+    ],
+  );
+}
+
+function resolveThreadMachine(
+  selectedThread: NavigationThreadSummary | undefined,
+  remoteTargetCount: number,
+  localMachine: MachineChipValue,
+  federationMachines: readonly {
+    instanceId: string;
+    label: string;
+    shortLabel?: string;
+    celestialIcon?: MachineChipValue["celestialIcon"];
+    availability?: string;
+  }[],
+): MachineChipValue | undefined {
+  const windowTarget = readRendererFederationTarget();
+  if (!selectedThread || (!windowTarget && remoteTargetCount === 0)) {
+    return undefined;
+  }
+  const target = selectedThread.federation?.ref.target;
+  const ownerId = target && isRemoteFederationTarget(target)
+    ? target.instanceId
+    : windowTarget?.instanceId;
+  if (!ownerId) return localMachine;
+  const owner = federationMachines.find(
+    (candidate) => candidate.instanceId === ownerId,
+  );
+  return {
+    label: owner?.label
+      ?? selectedThread.federation?.instanceLabel
+      ?? readRendererFederationLabel()
+      ?? ownerId,
+    shortLabel: owner?.shortLabel,
+    celestialIcon: owner?.celestialIcon,
+    instanceId: ownerId,
+    remote: true,
+    offline: owner?.availability === "offline",
+  };
+}
+
+function useProviderHostContext(
+  activeFederationTarget: FederationTarget | undefined,
+  federationMachines: readonly { instanceId: string; label: string; shortLabel?: string }[],
+  selectedThreadInstanceLabel: string | undefined,
+  windowFederationTarget: FederationTarget | undefined,
+  localMachine: { label: string; shortLabel?: string },
+  windowBackendSummaries: Pick<ReturnType<typeof useBackendSummaries>, "backends" | "error">,
+  desktopApi: DesktopApi | undefined,
+): ProviderStatusHostContext | undefined {
+  const remoteId = activeFederationTarget && isRemoteFederationTarget(activeFederationTarget)
+    ? activeFederationTarget.instanceId
+    : undefined;
+  const activeMachine = remoteId
+    ? federationMachines.find((candidate) => candidate.instanceId === remoteId)
+    : undefined;
+  const remoteLabel = remoteId
+    ? (activeMachine?.shortLabel
+      ?? activeMachine?.label
+      ?? selectedThreadInstanceLabel
+      ?? readRendererFederationLabel()
+      ?? remoteId)
+    : undefined;
+  const localLabel = localMachine.shortLabel ?? localMachine.label;
+  return useMemo<ProviderStatusHostContext | undefined>(() => {
+    if (!remoteLabel) return undefined;
+    return {
+      remoteId,
+      remoteLabel,
+      ...(!windowFederationTarget
+        ? {
+            local: {
+              label: localLabel,
+              backends: windowBackendSummaries.backends,
+              backendError: windowBackendSummaries.error,
+              readUsageActivity: desktopApi?.readUsageActivity,
+              openUsageActivity: desktopApi?.openUsageActivity,
+            },
+          }
+        : {}),
+    };
+  }, [
+    remoteId,
+    remoteLabel,
+    windowFederationTarget,
+    localLabel,
+    windowBackendSummaries.backends,
+    windowBackendSummaries.error,
+    desktopApi?.readUsageActivity,
+    desktopApi?.openUsageActivity,
+  ]);
+}
+
 // Own window layout, including live drag width and startup preference adoption.
-function useShellLayout(settings: DesktopSettingsState) {
+function useShellLayout(settings: DesktopSettingsState, actions: {
+  onSidebarOpened: () => void;
+  onProvidersOpened: () => void;
+}) {
   const [sidebarWidth, setSidebarWidth] = useState(408);
   // Live mirror of `sidebarWidth`. A pointer drag updates this ref (and the
   // DOM) on every move WITHOUT calling setState, so the `.app-shell` rerender
@@ -5432,6 +5773,8 @@ function useShellLayout(settings: DesktopSettingsState) {
   // operator moved to the rail never flash on the launchpad at launch.
   const [launchpadConnectionsDock, setLaunchpadConnectionsDock] =
     useState<LaunchpadConnectionsDock | "pending">("pending");
+  const [launchpadConnectionsDockExplicit, setLaunchpadConnectionsDockExplicit] =
+    useState(false);
   const writeConfig = settings.writeConfig;
   // Thread-jump palette (⌘K anywhere, ⌘F while the sidebar is focused). Owns
   // its own open state and the sidebar peek a jump's landing scroll needs.
@@ -5471,13 +5814,18 @@ function useShellLayout(settings: DesktopSettingsState) {
     },
     [writeConfig],
   );
-  // Single owner of the window-layout keyboard chords (⌘B/⌃B sidebar,
-  // ⌘⌥B/⌃⌥B rail, ⇧⌘B/⇧⌃B project index). Bound once here — never per
-  // PanelToggleButtons chip — so it fires exactly once regardless of how many
-  // chips are mounted.
+  const toggleSidebar = useEventCallback(() => {
+    if (sidebarHidden) actions.onSidebarOpened();
+    setSidebarHiddenPersisted(!sidebarHidden);
+  });
+  const toggleContextRail = useEventCallback(() => {
+    if (!contextRailPinned && activeContextTab === "providers") actions.onProvidersOpened();
+    setContextRailPinnedPersisted(!contextRailPinned);
+  });
+  // Bind once per window so each layout chord runs exactly one action.
   useLayoutChordHotkeys({
-    onToggleSidebar: () => setSidebarHiddenPersisted(!sidebarHidden),
-    onToggleRail: () => setContextRailPinnedPersisted(!contextRailPinned),
+    onToggleSidebar: toggleSidebar,
+    onToggleRail: toggleContextRail,
     onToggleProjectIndex: () => setProjectIndexHiddenPersisted(!projectIndexHidden),
   });
   // Called once per drag and once per arrow-key run, on release.
@@ -5516,6 +5864,7 @@ function useShellLayout(settings: DesktopSettingsState) {
   const setLaunchpadConnectionsDockPersisted = useCallback(
     (dock: LaunchpadConnectionsDock) => {
       layoutPrefsChosenRef.current.add("launchpadConnectionsDock");
+      setLaunchpadConnectionsDockExplicit(true);
       setLaunchpadConnectionsDock(dock);
       void writeConfig({ ui: { launchpadConnectionsDock: dock } });
     },
@@ -5576,6 +5925,9 @@ function useShellLayout(settings: DesktopSettingsState) {
     }
     if (!chosen.has("launchpadConnectionsDock")) {
       const connectionsDockPref = uiPrefs.launchpadConnectionsDock?.value;
+      setLaunchpadConnectionsDockExplicit(
+        uiPrefs.launchpadConnectionsDock?.source === "config",
+      );
       setLaunchpadConnectionsDock(
         isLaunchpadConnectionsDock(connectionsDockPref) ? connectionsDockPref : "launchpad",
       );
@@ -5666,8 +6018,11 @@ function useShellLayout(settings: DesktopSettingsState) {
     editedFilesDock,
     actionRunsDock,
     launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
     threadJump,
     closeThreadJump,
+    toggleSidebar,
+    toggleContextRail,
     setSidebarHiddenPersisted,
     setContextRailPinnedPersisted,
     setProjectIndexHiddenPersisted,
@@ -5686,6 +6041,7 @@ function useMainView() {
   const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
   const mainView = savedView === "resources" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
+  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string; prKey?: string }>();
   // The control that opened Settings or Automations. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
@@ -5718,6 +6074,7 @@ function useMainView() {
             target instanceof HTMLElement && target !== document.body ? target : null;
         }
         mainViewRef.current = target;
+        if (target !== "automations") setWorkflowTarget(undefined);
         setMainViewState(target);
         onShown?.();
       };
@@ -5742,21 +6099,16 @@ function useMainView() {
     }
     return () => restoreFocusIfDropped(layerOpenerRef.current, layer);
   }, [layerView]);
-  // Initial section for SettingsScreen — non-undefined when navigation
-  // came from a deep-link to a specific section. Resets when the user
-  // switches mainView. The Messaging Activity surface is its own
-  // dedicated BrowserWindow, NOT a settings section, so it never
-  // appears through this slot.
-  const [settingsInitialSection, setSettingsInitialSection] = useState<
-    SettingsSection | undefined
-  >(undefined);
-  // Sub-screen within `settingsInitialSection` (a provider registry id under
-  // "models", a platform kind under "messaging"). Always written together with
-  // the section through `openSettingsSection` so a deep link can never carry a
-  // previous link's sub-screen into a different section.
-  const [settingsInitialSubsection, setSettingsInitialSubsection] = useState<
-    string | undefined
-  >(undefined);
+  const showSettings = useCallback(() => setMainView("settings"), [setMainView]);
+  const {
+    initialSection: settingsInitialSection,
+    initialSubsection: settingsInitialSubsection,
+    openRequest: settingsOpenRequest,
+    openSettingsSection,
+    openSettingsTarget,
+    openSettingsSearch,
+    resumeMemory: settingsResumeMemory,
+  } = useSettingsRouteRequests(showSettings);
   // Profiles → New Profile… asks Settings → Profiles to open its create form.
   // A one-shot flag rather than a route: ProfilesSettings clears it once the
   // form is open, so a second click opens it again and a later visit to the
@@ -5773,72 +6125,62 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openSettingsSection = useCallback(
-    (section: SettingsSection | undefined, subsection?: string) => {
-      setSettingsInitialSection(section);
-      setSettingsInitialSubsection(section ? subsection : undefined);
-      setMainView("settings");
-    },
-    [setMainView],
-  );
-  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
+  const openWorkflows = useCallback((project?: string, prKey?: string) => {
+    setMainView("automations", () => setWorkflowTarget({ project, prKey }));
+  }, [setMainView]);
+  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   };
 }
 
-function useAppNoticeLists(
-  appNotices: AppNoticeState,
-  approvalNotices: readonly AppNoticeToastNotice[],
-  monitorWakeNotices: readonly AppNoticeToastNotice[],
-  claudeSignIn: Pick<ReturnType<typeof useClaudeSignIn>, "notice" | "dismissNotice">,
-  navigation: Pick<ReturnType<typeof useThreadNavigation>,
-    | "archiveCleanupProgressNotice"
-    | "archiveCleanupSummaryNotice"
-    | "archiveThreadNotice"
-    | "dismissArchiveCleanupProgressNotice"
-    | "dismissArchiveCleanupSummaryNotice"
-    | "dismissArchiveThreadNotice"
-  >,
-  dismissAppNotice: (id: string) => void,
-) {
-  const durableNotices = useMemo(
-    () => [...approvalNotices, ...monitorWakeNotices, ...appNotices.durable],
-    [appNotices.durable, approvalNotices, monitorWakeNotices],
-  );
-  const transientNotices = useMemo(() => [
-    { notice: claudeSignIn.notice, onDismiss: claudeSignIn.dismissNotice },
-    {
-      notice: navigation.archiveCleanupSummaryNotice,
-      onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
-    },
-    {
-      notice: navigation.archiveCleanupProgressNotice,
-      onDismiss: navigation.dismissArchiveCleanupProgressNotice,
-    },
-    {
-      notice: navigation.archiveThreadNotice,
-      onDismiss: navigation.dismissArchiveThreadNotice,
-    },
-    ...appNotices.transient.map((notice) => ({
-      notice,
-      onDismiss: () => dismissAppNotice(notice.id),
-    })),
-  ], [
-    appNotices.transient,
-    claudeSignIn.dismissNotice,
-    claudeSignIn.notice,
-    dismissAppNotice,
-    navigation.archiveCleanupProgressNotice,
-    navigation.archiveCleanupSummaryNotice,
-    navigation.archiveThreadNotice,
-    navigation.dismissArchiveCleanupProgressNotice,
-    navigation.dismissArchiveCleanupSummaryNotice,
-    navigation.dismissArchiveThreadNotice,
-  ]);
-  return { durableNotices, transientNotices };
+// Own the authentication/configuration notice producers and login dialog state.
+function usePendingThreadSpendAlerts({
+  acknowledge,
+  desktopApi,
+  durableNotices,
+  enabled,
+  show,
+}: {
+  acknowledge: (params: { alert: ThreadSpendAlert; backend: AppServerBackendKind }) => void;
+  desktopApi?: DesktopApi;
+  durableNotices: readonly AppNoticeToastNotice[];
+  enabled: boolean;
+  show: (notice: AppNoticeToastNotice) => void;
+}) {
+  const capacity = Math.max(0, 10 - durableNotices.filter((notice) =>
+    notice.id.startsWith("spend-alert:thread:")).length);
+  useEffect(() => {
+    if (!enabled || readRendererFederationTarget() || !desktopApi?.listPendingThreadSpendAlerts
+      || !capacity) return;
+    let disposed = false;
+    let pending = false;
+    const read = async () => {
+      if (pending || disposed) return;
+      pending = true;
+      try {
+        const page = await desktopApi.listPendingThreadSpendAlerts!({ limit: capacity });
+        if (disposed) return;
+        for (const { alert, backend } of page.alerts) {
+          show(buildSpendAlertNotice({
+            alert,
+            backend,
+            threadLink: { backend, threadId: alert.threadId, title: alert.threadId, inThreadList: false, linkedDirectories: [] },
+          }));
+          acknowledge({ alert, backend });
+        }
+      } catch {
+        // Undelivered alerts remain durable on the owner. Focus retries the read.
+      } finally {
+        pending = false;
+      }
+    };
+    void read();
+    const unsubscribe = desktopApi.onWindowFocus?.(() => { void read(); });
+    return () => { disposed = true; unsubscribe?.(); };
+  }, [acknowledge, capacity, desktopApi, enabled, show]);
 }
 
-// Own the authentication/configuration notice producers and login dialog state.
 function useAppNoticeProducers(props: {
   desktopApi?: DesktopApi;
   settings: DesktopSettingsState;
@@ -5961,4 +6303,39 @@ function useAppNoticeProducers(props: {
     openCodexReauthentication,
     handleThreadActionError,
   };
+}
+
+function DesktopThreadTerminalDock(props: {
+  desktopApi?: DesktopApi;
+  terminals: ReturnType<typeof useIntegratedTerminals>;
+  minimumContrast: boolean;
+  host: HTMLElement;
+  activeThread?: NavigationThreadSummary;
+  selectedThread?: NavigationThreadSummary;
+  composerDisabled?: boolean;
+  dock: Pick<ReturnType<typeof useThreadTerminalDockSetting>, "placement" | "change">;
+  peers?: Parameters<typeof ThreadTerminalPanels>[0]["peers"];
+  issueComposerInsertRequest: (threadKey: string, text: string) => void;
+}) {
+  const onAttachSnippet = useEventCallback((snippet: string) => {
+    if (!props.selectedThread) return;
+    props.issueComposerInsertRequest(threadSummaryIdentityKey(props.selectedThread), snippet);
+  });
+  if (props.terminals.panes.length === 0) return null;
+  return (
+    <TerminalPreferencesProvider minimumContrast={props.minimumContrast}>
+      <ThreadTerminalPanels
+        desktopApi={props.desktopApi}
+        terminals={props.terminals}
+        host={props.host}
+        activeThread={props.activeThread}
+        peers={props.peers}
+        placement={props.dock.placement}
+        onDockChange={props.dock.change}
+        onAttachSnippet={
+          props.selectedThread && !props.composerDisabled ? onAttachSnippet : undefined
+        }
+      />
+    </TerminalPreferencesProvider>
+  );
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { AppServerThreadPlanEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { MessagingActivityStorage } from "@pwragent/owner-core/messaging-activity-storage";
 import type { MessagingBindingRecord, MessagingDeliveryResult, MessagingSurfaceIntent } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
@@ -139,6 +140,7 @@ function world() {
     transcript: new Map<string, { turnId: string; text: string }>(),
     clock: 1_000,
     partials: 0,
+    pendingPlan: undefined as AppServerThreadPlanEntry | undefined,
     db: undefined as StateDb | undefined,
   };
   cleanups.push(() => {
@@ -191,6 +193,7 @@ function boot(
       const entry = w.transcript.get(request.itemId);
       return entry?.turnId === request.turnId ? entry.text : undefined;
     },
+    readThreadPendingPlan: async () => w.pendingPlan,
   } satisfies MessagingBackendBridge;
   const activityLog = {
     record: (entry: Parameters<MessagingActivityStorage["record"]>[0]) => {
@@ -504,6 +507,55 @@ describe("final reply delivery model", () => {
       scenario: "messaging-final-reply-receipt",
       note: "Five final replies to one binding: per reply, a pending marker and one settle commit that replaces the delivery row every send already wrote; no message text.",
       writes,
+    });
+  });
+
+  it("has a checked-in write budget: a proposed plan's card and its approval", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const w = world();
+    const process = boot(w, {});
+    await bind(process.store);
+    const turnId = "plan-turn";
+    const lifecycle = (method: "turn/started" | "turn/completed") => ({
+      backend: "codex" as const,
+      notification: {
+        method,
+        params: { threadId: THREAD_ID, turnId, turn: { id: turnId, status: method === "turn/started" ? "inProgress" : "completed" } },
+      },
+    }) as Parameters<MessagingController["handleBackendEvent"]>[0];
+    w.pendingPlan = { type: "plan", id: "plan-1", createdAt: 1, markdown: "## Fixture plan\n1. One step", steps: [], turn: { id: turnId } };
+    await process.controller.handleBackendEvent(lifecycle("turn/started"));
+    await process.controller.handleBackendEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: { threadId: THREAD_ID, turnId, item: { id: "plan-1", type: "plan", text: w.pendingPlan.markdown } },
+      },
+    });
+    const presented = await measureSqliteWrites(async () => {
+      await process.controller.handleBackendEvent(lifecycle("turn/completed"));
+    });
+    const card = await process.store.findActivePendingIntentForChannel({ actorId: "fixture-actor", channel: CHANNEL, now: w.clock });
+    expect(card?.intent.kind === "questionnaire" && card.intent.planReview?.planId).toBe("plan-1");
+    const approved = await measureSqliteWrites(async () => {
+      await process.controller.handleInboundEvent({
+        id: "fixture-approve", kind: "callback", actor: { platformUserId: "fixture-actor" }, channel: CHANNEL,
+        receivedAt: w.clock, interaction: { channel: "telegram", id: "plan-review:approve" },
+        sourceSurface: card!.surface, actionId: "plan-review:approve",
+      });
+    });
+    process.controller.dispose();
+    expect(await process.store.findActivePendingIntentForChannel({ actorId: "fixture-actor", channel: CHANNEL, now: w.clock }))
+      .toBeUndefined();
+    expectSqliteWriteBudget({
+      scenario: "messaging-plan-review-present",
+      note: "A turn that proposed a plan ends, once per proposing turn and binding: three delivery rows (the plan message, the card, the turn end) and two pending-intent commits (the card, then its surface).",
+      writes: presented.writes,
+    });
+    expectSqliteWriteBudget({
+      scenario: "messaging-plan-review-approve",
+      note: "Approve on the plan card, once per operator decision: one pending-intent delete, then the ordinary reply path's delivery and observed-surface rows and the card's closing update.",
+      writes: approved.writes,
     });
   });
 

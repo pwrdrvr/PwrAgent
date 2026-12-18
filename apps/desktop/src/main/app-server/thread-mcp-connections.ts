@@ -1,6 +1,8 @@
 import { turnIdFromTerminalNotification } from "./backend-registry-notifications";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts } from "./registry-host-ports";
+import { signInCodexThreadServer } from "./codex-thread-mcp-sign-in";
+import { externalLinks } from "../owner-host";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import os from "node:os";
@@ -52,6 +54,7 @@ import {
   type ReloadCodexMcpServersResponse,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type SubmitServerRequestRequest,
@@ -64,11 +67,18 @@ import type { ThreadStartParams as CodexThreadStartParams } from "@pwrdrvr/codex
 import { collectConcurrent } from "../../shared/concurrent-work";
 import type { AcpMcpServerRegistration } from "../acp/acp-client";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
+import { messagingSourceDenialMessage } from "../agent-tools/app-management-authorization";
 import { automationMcpToolAllowed, buildAutomationMcpPolicy, type AutomationMcpServer } from "../automations/automation-mcp-policy";
 import { claudePlanTurnRefusal } from "../claude/claude-permissions";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getMainLogger } from "../log";
 import { buildMcpToolApprovalConsent } from "../mcp-connections/mcp-approval-consent";
+import { readProviderConfiguredMcpServers } from "../mcp-connections/agent-mcp-import";
+import { CodexAuthFailedMcpTracker } from "../mcp-connections/codex-auth-failed-mcp-tracker";
+import {
+  findClaudeDuplicateManagedConnections,
+  findCodexDuplicateInheritedServerNames,
+} from "../mcp-connections/mcp-connection-dedup";
 import type { McpConnectionBridgeRegistration } from "../mcp-connections/mcp-connection-gateway-service";
 import {
   elicitationUnavailable,
@@ -113,6 +123,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
 /** A headless automation turn as the MCP gateway reads it. */
 type McpHeadlessAutomationTurn = {
+  agentBackend?: AppServerBackendKind;
   agentThreadId: string;
   backend: AppServerBackendKind;
   automationName?: string;
@@ -173,6 +184,31 @@ export class ThreadMcpConnections {
     this.forgeToolBridge = dependencies.forgeToolBridge;
   }
 
+  observeCodexProtocolEvent(event: {
+    backend: AppServerBackendKind;
+    notification: { method: string; params?: unknown };
+  }): void {
+    if (event.backend !== "codex") return;
+    const method = event.notification.method;
+    if (method === "mcpServer/startupStatus/updated") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      const status = typeof params?.status === "string" ? params.status : undefined;
+      const error = typeof params?.error === "string" ? params.error : undefined;
+      if (name && status) {
+        this.codexAuthFailedTracker.observeStartupStatus(name, status, error);
+      }
+      return;
+    }
+    if (method === "mcpServer/oauthLogin/completed") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      if (name) {
+        this.codexAuthFailedTracker.observeOAuthLoginCompleted(name, params?.success === true);
+      }
+    }
+  }
+
   turnEventObserver(): TurnEventObserver {
     return { name: "mcp-terminal", onTurnTerminal: ({ event }) => {
       if (event.notification.method !== "turn/completed"
@@ -190,9 +226,116 @@ export class ThreadMcpConnections {
   // Process-local conversation grants. A source's revision also includes the
   // broker's authorization generation, so reauthorization needs fresh consent.
   private readonly mcpGatewaySessionApprovals = new Map<string, Map<string, McpGatewayConversationConsent>>();
+  private readonly codexAuthFailedTracker = new CodexAuthFailedMcpTracker();
+
+  knownAuthFailedCodexMcpServerNames(): string[] {
+    return this.codexAuthFailedTracker.disabledServerNames();
+  }
+
+  /**
+   * Returns inherited Codex MCP server names that should be disabled for a
+   * thread start/turn: inherited servers duplicating any selected PwrAgent
+   * managed connection under a different name, plus inherited servers known to
+   * be unauthenticated or failing auth discovery.
+   */
+  async resolveCodexExtraDisabledServerNames(params: {
+    connectionIds?: readonly string[];
+    inheritedNames?: readonly string[];
+    cwd?: string;
+    isolateFromInherited?: boolean;
+  }): Promise<string[]> {
+    const inheritedNames = params.inheritedNames;
+    if (params.isolateFromInherited || !inheritedNames?.length) return [];
+    const inheritedSet = new Set(inheritedNames);
+    const disabled = new Set<string>(
+      this.codexAuthFailedTracker.disabledServerNames().filter((name) => inheritedSet.has(name)),
+    );
+    const selectedIds = params.connectionIds?.filter(Boolean) ?? [];
+    if (selectedIds.length > 0) {
+      try {
+        const statuses = await this.host().mcpConnectionService?.listConnections?.({ cachedLocalStatus: true });
+        if (statuses?.length) {
+          const selectedSet = new Set(selectedIds);
+          const selectedConnections = statuses.filter((connection) => selectedSet.has(connection.id));
+          if (selectedConnections.length > 0) {
+            const directServers = await readProviderConfiguredMcpServers({
+              sourceId: "codex",
+              env: this.host().codexEnvironmentCommandEnv ?? process.env,
+              includeDisabled: true,
+              ...(params.cwd ? { projectDirectories: [params.cwd] } : {}),
+            });
+            for (const duplicateName of findCodexDuplicateInheritedServerNames(
+              selectedConnections,
+              directServers,
+              inheritedNames,
+            )) {
+              disabled.add(duplicateName);
+            }
+          }
+        }
+      } catch (error) {
+        backendRegistryLog.warn("connection_mcp_codex_dedup_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return [...disabled].sort();
+  }
+
+  /**
+   * Removes managed connections from Claude's native stdio bridge list when
+   * Claude Code already loads the same MCP server directly from `~/.claude.json`
+   * or `<project>/.mcp.json`, avoiding duplicate tool catalogs and instructions.
+   */
+  async filterClaudeDirectDuplicateConnections(
+    connectionIds: readonly string[] | undefined,
+    threadId: string,
+    extraProjectDirectories?: readonly string[],
+  ): Promise<string[] | undefined> {
+    if (!connectionIds?.length) return connectionIds ? [...connectionIds] : undefined;
+    const service = this.host().mcpConnectionService;
+    if (!service?.listConnections) return [...connectionIds];
+    try {
+      const [statuses, rootDirs] = await Promise.all([
+        service.listConnections({ cachedLocalStatus: true }),
+        this.resolveThreadMcpRootDirectories({ backend: "claude", threadId }).catch(() => []),
+      ]);
+      if (!statuses.length) return [...connectionIds];
+      const selectedSet = new Set(connectionIds);
+      const selectedConnections = statuses.filter((connection) => selectedSet.has(connection.id));
+      if (selectedConnections.length === 0) return [...connectionIds];
+      const projectDirectories = [
+        ...rootDirs.map((dir) => dir.path),
+        ...(extraProjectDirectories ?? []),
+      ];
+      const directServers = await readProviderConfiguredMcpServers({
+        sourceId: "claude_code",
+        ...(projectDirectories.length > 0 ? { projectDirectories } : {}),
+      });
+      if (directServers.length === 0) return [...connectionIds];
+      const duplicates = findClaudeDuplicateManagedConnections(selectedConnections, directServers);
+      if (duplicates.size === 0) return [...connectionIds];
+      for (const [connectionId, directServerName] of duplicates) {
+        backendRegistryLog.info("connection_mcp_bridge_deduplicated_direct", {
+          backend: "claude",
+          connectionId,
+          directServerName,
+          threadId,
+        });
+      }
+      return connectionIds.filter((id) => !duplicates.has(id));
+    } catch (error) {
+      backendRegistryLog.warn("connection_mcp_claude_dedup_failed", {
+        error: error instanceof Error ? error.message : String(error),
+        threadId,
+      });
+      return [...connectionIds];
+    }
+  }
 
   async prepareAutomationMcp(params: {
     client: BackendClient;
+    agentBackend?: AppServerBackendKind;
     agentThreadId: string;
     cwd?: string;
     overlay?: ThreadOverlayState;
@@ -245,16 +388,29 @@ export class ThreadMcpConnections {
       }
       let inventory: ListThreadMcpServersResponse["servers"] = [];
       if (params.client.listMcpServers && (inheritedNames?.length || registrations.length)) {
-        inventory = await params.client.listMcpServers({ threadId: params.agentThreadId, detail: "toolsAndAuthOnly" });
+        inventory = await params.client.listMcpServers({
+          ...(params.agentBackend && params.agentBackend !== "codex" ? {} : { threadId: params.agentThreadId }),
+          detail: "toolsAndAuthOnly",
+        });
       }
       const bridgeRegistrations = registrations.map(({ registration }) => registration);
-      const baseConfig = buildCodexConnectionMcpConfig(bridgeRegistrations, inheritedNames, { isolateFromInherited: !providerEnabled });
+      const extraDisabledServerNames = await this.resolveCodexExtraDisabledServerNames({
+        connectionIds: registrations.map(({ connectionId }) => connectionId),
+        inheritedNames,
+        cwd: params.cwd,
+        isolateFromInherited: !providerEnabled,
+      });
+      const baseConfig = buildCodexConnectionMcpConfig(bridgeRegistrations, inheritedNames, {
+        isolateFromInherited: !providerEnabled,
+        extraDisabledServerNames,
+      });
       const baseServers = readRecord(baseConfig?.mcp_servers) ?? {};
       const servers: AutomationMcpServer[] = (inheritedNames ?? [])
         .filter((name) => providerEnabled && readRecord(baseServers[name])?.enabled !== false)
         .map((name) => ({ name, tools: inventory.find((server) => server.name === name)?.tools }));
       for (const { connectionId, registration } of registrations) {
-        const parentBridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, params.agentThreadId);
+        const parentBridge = params.agentBackend && params.agentBackend !== "codex" ? undefined
+          : this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, params.agentThreadId);
         const parentName = parentBridge ? buildCodexConnectionMcpServerName(parentBridge) : undefined;
         const name = buildCodexConnectionMcpServerName(registration.server);
         const displayName = connectionStatuses?.find((connection) => connection.id === connectionId)?.displayName;
@@ -293,14 +449,16 @@ export class ThreadMcpConnections {
     threadId?: string,
     /** The thread's backend, so a managed local server can be given its directories. */
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
-    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend));
+    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend, pendingSelection));
   }
 
   private async registerSelectedMcpConnections(
     connectionIds: string[] | undefined,
     threadId?: string,
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
     const selected = [
       ...new Set(
@@ -322,6 +480,7 @@ export class ThreadMcpConnections {
     }
     const registered = await collectConcurrent(selected, 4, async (connectionId) => {
       try {
+        if (pendingSelection) return await service.registerBridge(connectionId, threadId, undefined, backend, true);
         return await service.registerBridge(connectionId, threadId, undefined, backend);
       } catch (error) {
         // A connection the operator parked, removed, or locked behind the
@@ -411,6 +570,7 @@ export class ThreadMcpConnections {
         });
       },
     );
+    this.codexAuthFailedTracker.observeInventory(servers);
     return {
       backend: params.backend,
       threadId: params.threadId,
@@ -431,6 +591,7 @@ export class ThreadMcpConnections {
       }
       await client.reloadMcpConfig();
     });
+    this.codexAuthFailedTracker.clear();
     return {
       backend: params.backend,
       threadId: params.threadId,
@@ -446,10 +607,12 @@ export class ThreadMcpConnections {
     }
     const detail = params.detail ?? "toolsAndAuthOnly";
     const codexHome = await this.readActiveCodexMcpHome();
+    const servers = await this.context.providers.codex.listMcpServers({ detail });
+    this.codexAuthFailedTracker.observeInventory(servers);
     return {
       codexHome,
       detail,
-      servers: await this.context.providers.codex.listMcpServers({ detail }),
+      servers,
     };
   }
 
@@ -461,7 +624,14 @@ export class ThreadMcpConnections {
       throw new Error("Selected Codex version does not support MCP config reload");
     }
     await this.context.providers.codex.reloadMcpConfig();
+    this.codexAuthFailedTracker.clear();
     return { codexHome, queued: true };
+  }
+
+  async signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    await this.host().withCodexThreadClient(params.threadId, async (client) =>
+      await signInCodexThreadServer(client, params, (url) => externalLinks.openExternal(url)));
+    this.codexAuthFailedTracker.clear(params.name);
   }
 
   async startCodexMcpServerLogin(
@@ -474,9 +644,11 @@ export class ThreadMcpConnections {
     const result = await this.context.providers.codex.startMcpServerOAuthLogin({
       name: params.name,
     });
+    this.codexAuthFailedTracker.clear(params.name);
     return {
       codexHome,
       name: params.name,
+      ...(result.loginId ? { loginId: result.loginId } : {}),
       authorizationUrl: result.authorizationUrl,
     };
   }
@@ -489,6 +661,7 @@ export class ThreadMcpConnections {
       throw new Error("Selected Codex version does not support MCP removal");
     }
     await this.context.providers.codex.removeMcpServer({ name: params.name });
+    this.codexAuthFailedTracker.clear(params.name);
     return { codexHome, name: params.name, removed: true };
   }
 
@@ -531,6 +704,27 @@ export class ThreadMcpConnections {
         !canIsolateMcpProviderServers(request.backend)
         || overlay?.mcpProviderServersEnabled !== false,
     };
+  }
+
+  /** Resolve the caller's live identities without opening a provider session. */
+  async scriptMcpServers(request: ReadThreadMcpConnectionsRequest): Promise<AutomationMcpServer[]> {
+    const selection = await this.readThreadMcpConnections(request);
+    const service = this.host().mcpConnectionService;
+    const connections = await service?.listConnections?.({ cachedLocalStatus: true });
+    const names = new Map(connections?.map(({ id, displayName }) => [id, displayName]));
+    return selection.connectionIds.map((connectionId) => {
+      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId);
+      const display = names.get(connectionId);
+      return {
+        connectionId,
+        name: this.threadMcpServerNameInAgent(connectionId, request) ?? connectionId,
+        aliases: [
+          connectionId,
+          ...(bridge ? [bridge.name, buildCodexConnectionMcpServerName(bridge)] : []),
+          ...(display ? [display, display.toLowerCase()] : []),
+        ],
+      };
+    });
   }
 
   /**
@@ -887,7 +1081,8 @@ export class ThreadMcpConnections {
       const denied = await this.host().dynamicToolPermissionDenied(monitor.parentBackend, "mcp_connections", {
         threadId: monitor.parentThreadId, turnId: monitor.parentTurnId, tool: "call_mcp_tool",
       });
-      if (denied) throw new Error(`The delegating messaging actor lacks permission for MCP gateway tools (${denied}).`);
+      if (denied) throw new Error(messagingSourceDenialMessage(denied)
+        ?? `The delegating messaging actor lacks permission for MCP gateway tools (${denied}).`);
       const access = monitor.mcpAccess;
       if (!access || monitor.cancellation || monitor.finalizationStarted) return [];
       const selected = await this.readThreadMcpConnections(access.selectionOwner);
@@ -896,7 +1091,7 @@ export class ThreadMcpConnections {
     }
     const automation = this.host().findHeadlessAutomationForThread(context.backend, context.threadId);
     if (automation?.mcpConnectionIds) {
-      const selected = await this.readThreadMcpConnections({ backend: context.backend, threadId: automation.agentThreadId });
+      const selected = await this.readThreadMcpConnections({ backend: automation.agentBackend ?? context.backend, threadId: automation.agentThreadId });
       return automation.mcpConnectionIds.filter((id) => selected.connectionIds.includes(id) || automation.mcpGrantedConnectionIds?.includes(id));
     }
     return (await this.readThreadMcpConnections(context)).connectionIds;
@@ -907,7 +1102,7 @@ export class ThreadMcpConnections {
     const automation = this.host().findHeadlessAutomationForThread(context.backend, context.threadId);
     return {
       connectionIds: await this.readMcpGatewaySelection(context),
-      selectionOwner: inherited?.selectionOwner ?? { backend: context.backend, threadId: automation?.agentThreadId ?? context.threadId },
+      selectionOwner: inherited?.selectionOwner ?? { backend: automation?.agentBackend ?? context.backend, threadId: automation?.agentThreadId ?? context.threadId },
       ...(inherited?.automation || automation ? {
         automation: inherited?.automation ?? {
           grantedConnectionIds: automation?.mcpGrantedConnectionIds?.slice(),
@@ -1153,7 +1348,7 @@ export class ThreadMcpConnections {
    */
   async requestUpstreamMcpForm(
     request: ElicitRequestParams,
-    invocation: McpGatewayInvocation,
+    invocation: Pick<McpGatewayInvocation, "serverName">,
     context: AgentToolCallContext,
     signal: AbortSignal,
   ): Promise<unknown> {
@@ -1429,6 +1624,9 @@ export class ThreadMcpConnections {
         const connection = await service.createConnection({
           displayName: request.args.displayName,
           serverUrl: probe.serverUrl,
+          // An agent registers it; a person decides whether every new
+          // thread gets it.
+          selectForNewThreads: false,
         });
         const setup = resolveMcpConnectionSetup({
           connection,
@@ -1443,7 +1641,7 @@ export class ThreadMcpConnections {
             serverUrl: connection.serverUrl,
             setupState: setup.state,
             nextStep:
-              `Registered, but not yet usable. A person has to authorize ${connection.displayName} in Settings → Plugins; PwrAgent cannot complete the OAuth consent on its own. After that it can be selected per thread under MCP access.`,
+              `Registered, but not yet usable. A person has to authorize ${connection.displayName} in Settings → Plugins & MCPs; PwrAgent cannot complete the OAuth consent on its own. After that it can be selected per thread under MCP access.`,
           },
         };
       }

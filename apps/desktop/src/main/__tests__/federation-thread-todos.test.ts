@@ -20,6 +20,8 @@ function operations() {
     readReviewAutoFix: vi.fn((_request?: unknown) => ({ status: { armedTurnIds: ["review-turn"], runs: {} } })),
     disarmReviewAutoFix: vi.fn((_request?: unknown) => ({ disarmed: true, status: { armedTurnIds: [], runs: {} } })),
     resolveTodo: vi.fn((_request?: unknown) => ({ todo: card })),
+    resolveTodosBatch: vi.fn((_request?: unknown) => ({ todos: [card] })),
+    viewerStart: vi.fn(async (_request?: unknown) => ({ todo: card })),
     runAction: vi.fn(async (_request?: unknown) => ({ todo: card })),
     listProjects: vi.fn(async (_request?: unknown) => ({ projects: [] })),
     setItemChecked: vi.fn((_request?: unknown) => ({ todo: card })),
@@ -163,12 +165,12 @@ describe("federated To-do ownership", () => {
   it("keeps local cards available when a mounted owner is offline", async () => {
     const local = operations();
     const onUnavailable = vi.fn();
-    const service = new FederatedThreadTodoService({ local, onUnavailable,
+    const service = new FederatedThreadTodoService({ local, onUnavailable, peerLabel: () => "Mini",
       remote: async () => { throw new Error("Peer offline"); },
       mountedThreads: async () => [{ target, backend: card.backend, threadId: card.threadId }] });
     const response = await service.request("listTodos", {});
     expect(response.todos).toEqual([card]);
-    expect(response.errors).toEqual(["peer: Peer offline"]);
+    expect(response.errors).toEqual(["Mini: Peer offline"]);
     expect(onUnavailable).toHaveBeenCalledOnce();
   });
 
@@ -193,7 +195,7 @@ describe("federated To-do ownership", () => {
     });
     const response = await service.request("listTodos", { status: "open" });
     expect(response.todos).toEqual([card]);
-    expect(response.errors).toEqual(["peer: Owner store failed"]);
+    expect(response.errors).toEqual(["Unknown peer: Owner store failed"]);
     expect(response.busyThreads).toEqual([{ federationTarget: busyTarget, backend: "codex", threadId: "busy-thread" }]);
     expect(onUnavailable).toHaveBeenCalledOnce();
   });
@@ -214,9 +216,138 @@ describe("federated To-do ownership", () => {
     expect(response.unavailableInstances).toEqual([unavailable]);
     expect(response.errors).toBeUndefined();
   });
+
+  it("collects open to-dos across all connected peers once when includeConnectedPeers is set, and reports disconnected peers", async () => {
+    const local = operations();
+    const peerACard: ThreadTodo = {
+      id: "peer-a-card",
+      backend: "codex",
+      threadId: "t-peer-a",
+      kind: "handoff",
+      status: "open",
+      title: "Deferred follow-up on Mac Studio",
+      sourceProject: { key: "directory:/workspace/Aster", label: "Aster", path: "/workspace/Aster", repositoryKey: "github.com/northwind/aster" },
+      action: { type: "start_thread", prompt: "Ship follow-up" },
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const remote = vi.fn(async (peerTarget: FederationRemoteTarget, operation: string, req: unknown) => {
+      expect(operation).toBe("listTodos");
+      // Must strip includeConnectedPeers before forwarding so peers never fan out recursively.
+      expect((req as { includeConnectedPeers?: boolean }).includeConnectedPeers).toBeUndefined();
+      if (peerTarget.instanceId === "peer-a") return { todos: [peerACard] };
+      return { todos: [] };
+    }) as unknown as ThreadTodoRemoteRequest;
+
+    const service = new FederatedThreadTodoService({
+      local,
+      remote,
+      mountedThreads: async () => [
+        // Mounted thread on peer-a must NOT trigger a redundant second RPC to peer-a.
+        { target: { scope: "remote", instanceId: "peer-a" }, backend: "codex", threadId: "t-peer-a" },
+      ],
+      federationPeers: () => [
+        { instanceId: "peer-a", label: "Mac Studio", status: "connected", capabilities: ["thread_detail"] },
+        { instanceId: "peer-offline", label: "Linux Outpost", status: "disconnected", capabilities: ["thread_detail"] },
+      ],
+    });
+
+    const response = await service.request("listTodos", { status: "open", includeConnectedPeers: true });
+    expect(remote).toHaveBeenCalledTimes(1);
+    expect(remote).toHaveBeenCalledWith({ scope: "remote", instanceId: "peer-a" }, "listTodos", { status: "open" });
+    expect(response.todos).toHaveLength(2);
+    expect(response.todos.find((item) => item.federationTarget?.instanceId === "peer-a")).toMatchObject({
+      title: "Deferred follow-up on Mac Studio",
+      sourceProject: expect.objectContaining({ repositoryKey: "github.com/northwind/aster" }),
+    });
+    expect(response.unavailableInstances).toEqual([
+      { instanceId: "peer-offline", label: "Linux Outpost", reason: "disconnected" },
+    ]);
+  });
 });
 
 describe("To-do federation protocol", () => {
+  // One pending launch per owner with the same owner-local card id. A
+  // reconnect can retry that owner's receipt, never another owner's.
+  async function replayReconnects(owners: number, reconnects: number[]) {
+    const calls: string[] = [];
+    const remote = async (owner: FederationRemoteTarget, _operation: string, request: { phase: string }) => {
+      if (request.phase === "claim") return { todo: card, token: owner.instanceId };
+      calls.push(owner.instanceId);
+      throw new Error("offline");
+    };
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", instanceId: "viewer" }));
+    const viewer = new FederatedThreadTodoService({
+      local: operations(), remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      startReviewedProposal: launch,
+    });
+    for (let index = 0; index < owners; index++) {
+      await expect(viewer.request("runAction", {
+        id: `remote-todo:peer-${index}:same-card`, startThroughViewer: true, startOnInstanceId: "viewer",
+      })).rejects.toThrow("offline");
+    }
+    calls.length = 0;
+    const expected: string[] = [];
+    for (const index of reconnects) {
+      viewer.retryStartCompletions(`peer-${index}`);
+      if (index < owners) expected.push(`peer-${index}`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(launch).toHaveBeenCalledTimes(owners);
+    expect(calls).toEqual(expected);
+  }
+
+  it("only redelivers the reconnecting owner's pending receipt", () => replayReconnects(2, [1]));
+
+  it("does no receipt work for an unrelated peer", () => replayReconnects(1, [1]));
+
+  it.each(["retry", "reconnect"])("retries only completion after losing the owner connection on %s", async (event) => {
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", instanceId: "viewer" }));
+    const phases: string[] = [];
+    const remote = vi.fn(async (_owner, _operation, request) => {
+      phases.push(request.phase);
+      if (request.phase === "claim") return { todo: card, token: "reservation" };
+      if (phases.length === 2) throw new Error("offline");
+      return { todo: { ...card, status: "done", startedThread: request.started } };
+    });
+    const viewer = new FederatedThreadTodoService({
+      local: operations(), remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      startReviewedProposal: launch,
+    });
+    const run = () => viewer.request("runAction", {
+      id: "remote-todo:peer:same-card", startThroughViewer: true, startOnInstanceId: "viewer",
+    });
+    await expect(run()).rejects.toThrow(/offline/);
+    if (event === "reconnect") viewer.retryStartCompletions("peer");
+    expect((await run()).todo.startedThread?.threadId).toBe("new");
+    expect(phases).toEqual(["claim", "complete", "complete"]);
+    expect(launch).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispatches a contained proposal from the viewer and returns the result to the original owner", async () => {
+    const local = operations();
+    const proposal: ThreadTodo = { ...card, kind: "handoff", action: { type: "start_thread", prompt: "Inspect" } };
+    const launch = vi.fn(async () => ({ backend: "codex" as const, threadId: "launched", instanceId: "viewer" }));
+    const remote = vi.fn(async (_owner, _operation, request) => request.phase === "claim"
+      ? { todo: proposal, token: "reservation" }
+      : { todo: { ...proposal, startedThread: request.started, status: "done" } });
+    const viewer = new FederatedThreadTodoService({
+      local, remote: remote as unknown as ThreadTodoRemoteRequest, mountedThreads: async () => [],
+      startReviewedProposal: launch,
+    });
+    const modelSettings = { backend: "codex" as const, model: "fixture-model", reasoningEffort: "high" };
+    const id = "remote-todo:peer:same-card";
+    const request = { startThroughViewer: true as const, startOnInstanceId: "viewer", modelSettings, seenPrompt: "Inspect" };
+    const result = await viewer.request("runAction", { ...request, id });
+    expect(launch).toHaveBeenCalledExactlyOnceWith({ ...proposal, id, federationTarget: target }, { ...request, id: card.id });
+    expect(remote).toHaveBeenLastCalledWith(target, "viewerStart", {
+      phase: "complete", id: card.id, token: "reservation",
+      started: { backend: "codex", threadId: "launched", instanceId: "viewer" },
+    });
+    expect(result.todo).toMatchObject({ id, federationTarget: target, status: "done" });
+    expect(local.runAction).not.toHaveBeenCalled();
+  });
+
   it("serves owner-local reads and refuses mutations from read-only peers", async () => {
     const local = operations();
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_THREAD_TODO_CAPABILITIES });
@@ -226,7 +357,7 @@ describe("To-do federation protocol", () => {
       id: "request", protocolVersion: 1, createdAt: Date.now(), kind: "request", sourceInstanceId: "viewer", targetInstanceId: "owner", method, params,
     } });
     expect((await send(FEDERATION_THREAD_TODO_METHODS.listTodos, { status: "open" })).status).toBe("handled");
-    for (const operation of ["updateReview", "resolveTodo", "runAction", "setItemChecked", "setProject", "raisePlan", "reviewCiDeployment"] as const) {
+    for (const operation of ["updateReview", "resolveTodo", "viewerStart", "runAction", "setItemChecked", "setProject", "raisePlan", "reviewCiDeployment"] as const) {
       expect((await send(FEDERATION_THREAD_TODO_METHODS[operation], { id: card.id, status: "dismissed" })).status).toBe("rejected");
       expect(local[operation]).not.toHaveBeenCalled();
     }

@@ -1,3 +1,4 @@
+import { ForgeRequestQueueFull } from "../pr-status/forge-request-slots";
 import { ForgeReadError } from "../pr-status/forge-tool-contract";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -170,6 +171,18 @@ describe("GitLab merge request tools", () => {
     await expect(client.execute("add_issue_comment", { number: 4, body: "x", kind: "pr" }, ctx())).rejects.toMatchObject({ code: "rejected", message: expect.stringContaining("already exists") });
   });
 
+  it("retains exclusion IDs beyond the discussion body limit", async () => {
+    const notes = Array.from({ length: 21 }, (_, i) => ({
+      id: i + 1, resolvable: true, resolved: true, body: "note " + i,
+    }));
+    const { client } = harness(() => [{ id: "d1", notes }]);
+    const response = await client.execute("list_pull_request_review_threads", { number: 2 }, ctx());
+    expect(response).toMatchObject({ threads: [{
+      commentCount: 21, additionalCommentIds: [21], comments: expect.any(Array),
+    }] });
+    expect(JSON.stringify(response)).not.toContain("note 20");
+  });
+
   it("maps resolvable discussions to review threads and replies by note id", async () => {
     const discussions = [
       { id: "d1", individual_note: false, notes: [{ id: 101, body: "Rename this.", author: { username: "rev" }, resolvable: true, resolved: false, position: { new_path: "src/a.ts", new_line: 4 } }] },
@@ -258,5 +271,12 @@ describe("placing uploaded attachments", () => {
       { path: "/tmp/a.png", alt: "After", url: "/uploads/2/a.png", video: false },
       { path: "/tmp/demo.mp4", url: "/uploads/3/demo.mp4", video: true },
     ])).toBe("Before ![b](/uploads/1/b.png)\n\n![After](/uploads/2/a.png)\n\n[demo.mp4](/uploads/3/demo.mp4)");
+  });
+});
+
+it("reports a full GitLab transport queue as busy with retry advice", async () => {
+  const { client } = harness(() => { throw new ForgeRequestQueueFull(); });
+  await expect(client.execute("get_pull_request", { number: 17 }, ctx())).rejects.toMatchObject({
+    code: "busy", message: expect.stringContaining("Retry after a request completes"),
   });
 });

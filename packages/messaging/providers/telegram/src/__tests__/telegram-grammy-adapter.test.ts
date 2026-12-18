@@ -1174,6 +1174,10 @@ describe("TelegramAdapter callback persistence", () => {
         description: "Show the current PwrAgent binding",
       },
       {
+        command: "todos",
+        description: "Show open to-do cards for this thread",
+      },
+      {
         command: "continue",
         description: "Continue a Claude thread after its session was deleted",
       },
@@ -1192,6 +1196,10 @@ describe("TelegramAdapter callback persistence", () => {
       {
         command: "scheduled",
         description: "List or manage scheduled messages",
+      },
+      {
+        command: "p",
+        description: "Send a saved prompt to this thread",
       },
       {
         command: "help",

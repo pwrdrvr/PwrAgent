@@ -175,6 +175,41 @@ describe("DesktopMessagingRuntime", () => {
     expect(namedFactory).not.toHaveBeenCalled();
   });
 
+  it("only forwards text to workflows while RBAC is enforcing and rechecks a revoked role", async () => {
+    await prepareRuntimeStore();
+    const { getRbacPolicyService } = await import("../messaging/rbac-policy-service");
+    const { DesktopMessagingRuntime: Runtime } = await import("../messaging/messaging-runtime");
+    const policy = getRbacPolicyService();
+    const subject = { kind: "actor" as const, platform: "telegram" as const, actorId: "user-1" };
+    const adapter = createAdapter("telegram");
+    const check = vi.fn((_event: unknown, permitted: () => boolean) => { expect(permitted()).toBe(true); return undefined; });
+    const runtime = trackRuntime(new Runtime({
+      adapterFactory: () => [adapter], backendBridge: createBackendBridge(), workflowInboundHandler: check,
+      config: { inputDebounceMs: 0, telegram: { channel: "telegram", botToken: "synthetic-token",
+        authorizedActorIds: [{ id: "user-1", displayName: "" }] } },
+    }));
+    await runtime.start();
+    try {
+      policy.setEnforced(false);
+      await adapter.listener!(buildTextEvent("disabled"));
+      expect(check).not.toHaveBeenCalled();
+      policy.setEnforced(true, [{ subject, roleIds: ["admin"] }]);
+      const incoming = { ...buildTextEvent("enabled"), id: "active", routingState: { opaque: { messageId: "provider-id" } } };
+      await adapter.listener!(incoming);
+      expect(check).toHaveBeenCalledOnce();
+      const [event, permitted] = check.mock.calls[0]!;
+      expect(event).toMatchObject({ platform: "telegram", actorId: "user-1", id: "active", text: "enabled" });
+      await adapter.listener!({ ...incoming, id: "adapter-retry" });
+      const { buildSourceEventKey } = await import("../automations/automation-trigger-matcher");
+      const sourceKey = buildSourceEventKey(incoming);
+      expect(check.mock.calls.map(([value]) => value)).toMatchObject([{ sourceKey }, { sourceKey }]);
+      policy.upsertAttachment({ subject, roleIds: [] });
+      expect(permitted()).toBe(false);
+    } finally {
+      policy.setEnforced(false);
+    }
+  });
+
   it("only admits observed messages for the verified running Telegram connection", async () => {
     await prepareRuntimeStore();
     const storage = await import("../storage/desktop-messaging-storage");
@@ -4642,6 +4677,87 @@ describe("DesktopMessagingRuntime", () => {
       kind: "confirmation",
       title: "Thread detached",
     });
+  });
+
+  it("revokes a remote messaging binding when its owner settles the thread without touching local bindings", async () => {
+    await prepareRuntimeStore();
+    const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+    const store = getDesktopMessagingStore();
+    const telegramAdapter = createAdapter("telegram");
+    let backendListener: ((event: import("@pwragent/shared/contracts/agent").AgentEvent) => void | Promise<void>) | undefined;
+    const bridge = {
+      ...createBackendBridge(),
+      onEvent: (listener: (event: import("@pwragent/shared/contracts/agent").AgentEvent) => void | Promise<void>) => {
+        backendListener = listener;
+        return () => { backendListener = undefined; };
+      },
+      setRemoteEventSubscriptions: vi.fn(),
+    };
+    const { DesktopMessagingRuntime: Runtime } = await import(
+      "../messaging/messaging-runtime"
+    );
+    const runtime = new Runtime({
+      adapterFactory: () => [telegramAdapter],
+      backendBridge: bridge,
+      config: {
+        inputDebounceMs: 0,
+        telegram: {
+          channel: "telegram",
+          botToken: "telegram-token",
+          authorizedActorIds: [{ id: "user-1", displayName: "" }],
+        },
+      },
+    });
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-mini" };
+    await store.upsertBinding({
+      id: "binding-local-shared",
+      channel: { channel: "telegram", conversation: { kind: "topic", id: "local-topic", title: "Local" } },
+      backend: "codex",
+      threadId: "shared-thread",
+      authorizedActorIds: ["user-1"],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await store.upsertBinding({
+      id: "binding-remote-shared",
+      channel: { channel: "telegram", conversation: { kind: "topic", id: "remote-topic", title: "Remote" } },
+      backend: "codex",
+      threadId: "shared-thread",
+      federatedThread: { backend: "codex", threadId: "shared-thread", target: remoteTarget },
+      authorizedActorIds: ["user-1"],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await runtime.start();
+    await vi.waitFor(() => expect(backendListener).toBeDefined());
+
+    // Local settle must not touch the remote binding on peer-mini.
+    const localResult = await runtime.requestBindingRevokeAllForThread({
+      backend: "codex",
+      threadId: "shared-thread",
+      origin: "thread-settle",
+    });
+    expect(localResult.revokedCount).toBe(1);
+    expect((await store.getBinding("binding-local-shared"))?.revokedAt).toBeDefined();
+    expect((await store.getBinding("binding-remote-shared"))?.revokedAt).toBeUndefined();
+
+    // Remote owner settles the thread: navigation/invalidated with settled: true revokes the remote binding.
+    await backendListener!({
+      backend: "codex",
+      federationTarget: remoteTarget,
+      notification: {
+        method: "navigation/invalidated",
+        params: {
+          sourceMethod: "thread/settled/updated",
+          threadId: "shared-thread",
+          settled: true,
+        },
+      },
+    });
+    await vi.waitFor(async () => {
+      expect((await store.getBinding("binding-remote-shared"))?.revokedAt).toBeDefined();
+    });
+    await runtime.stop();
   });
 
   it("stops the started adapter instances without rebuilding the factory", async () => {

@@ -1,8 +1,16 @@
+import type { OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
+import { CodexSharedHistoryField } from "./CodexProfileFields";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { buildProviderPickerEntries, providerPickerValue } from "@pwragent/shared/provider-picker";
+import {
+  buildProviderPickerEntries,
+  codexModelProviderLabels,
+  openCodeModelProviderLabels,
+  parseProviderPickerValue,
+  providerPickerValue,
+} from "@pwragent/shared/provider-picker";
 import { DECISION_PROVIDER_IDS, resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import {
@@ -16,6 +24,9 @@ import {
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import type {
+  ClaudeContextWindowSetting,
+  DesktopAppleSpeechStatus,
+  DesktopAudioTranscriptionProvider,
   DesktopCodexAuthProfileCandidate,
   DesktopCodexDiscoveryCandidate,
   DesktopOpenAIDecisionsSettings,
@@ -41,7 +52,10 @@ import {
   formatExecutionModeLabel,
 } from "../../lib/execution-mode";
 import { useNavigationSettingsPreview, isNavigationPreviewCancelled } from "../../lib/navigation-settings-preview";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  createBackendSummariesRefreshEvent,
+} from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
   SettingsContextStrip,
@@ -59,7 +73,6 @@ import {
   SettingsPathRow,
   type SettingsPathRowChip,
 } from "./SettingsPathRow";
-import { SettingsTestBlock } from "./SettingsTestBlock";
 import { sourceBadge } from "./settings-fields";
 import {
   checkForManagedCodexUpdates,
@@ -72,25 +85,52 @@ import {
 import { ClaudeSettings } from "./ClaudeSettings";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { claudeProviderStatus } from "./claude-provider-status";
+import {
+  acpSetupStatus,
+  codexSetupStatus,
+  openCodeProvidersAttentionSummary,
+} from "./harness-setup-status";
+import {
+  ClaudeSetupChecklist,
+  CODEX_AUTH_PROFILE_FIELD_ID,
+  CODEX_PATH_FIELD_ID,
+  CodexSetupChecklist,
+  OPENCODE_MODEL_PROVIDERS_SECTION_ID,
+} from "./HarnessSetupPanels";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
+import { ProviderEnvironmentSettings } from "./ProviderEnvironmentSettings";
+import { isProviderEnvOverlayBackend, type ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
+import type {
+  ProviderAutomationGlobalDefaultMode,
+  ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
+import {
+  AgentDispatchDefaultsSettings,
+  ProviderAutomationPolicySettings,
+  type ProviderAutomationPolicyExtensionRenderer,
+} from "./ProviderAutomationPolicySettings";
 import { UsageAccountSettings } from "./UsageAccountSettings";
-import { CodexModelProvidersSettings } from "./CodexModelProvidersSettings";
+import { ModelProvidersSettings } from "./CodexModelProvidersSettings";
+import { AddApiKeyDialog } from "./AddApiKeyDialog";
+import { RotateApiKeyDialog } from "./ApiKeyDialogs";
+import type { DesktopApiKeySnapshotEntry } from "@pwragent/shared/api-keys";
 import {
   ManagedRuntimeProgressStrip,
   useManagedRuntimeProgress,
 } from "./ManagedRuntimeProgress";
+import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import {
-  ProviderCatalogRefreshControl,
+  ProviderCatalogRefreshPanel,
   useProviderCatalogRefresh,
-  type ProviderCatalogRefreshController,
 } from "./ProviderCatalogRefresh";
 import {
   acpRelativeTime,
-  acpStatusLabel,
   MANAGED_BUILD_TRACK_SUB,
   managedBuildTrackOptions,
 } from "./acp-agent-copy";
@@ -100,8 +140,17 @@ import {
   useAcpAgentCatalog,
 } from "./useAcpAgentCatalog";
 import { SettingsSwitch } from "./SettingsSwitch";
-import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
-import { SecretField } from "./SecretField";
+import {
+  DICTATION_PRICE,
+  describeAudioTranscriptionIndexRow,
+} from "../../../../shared/audio-transcription";
+import {
+  API_KEYS_FOCUS,
+  ApiKeysScreen,
+  apiKeysNavSummary,
+  OPENCODE_STANDALONE_KEY_PROVIDERS,
+} from "./ApiKeysSettings";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   DECISION_PROVIDER_FOCUS,
   DecisionModelDefaults,
@@ -115,9 +164,17 @@ import {
   openAIDecisionsKeyState,
 } from "./OpenAIDecisionsSettings";
 import { ProfileDecisionsSettings } from "./ProfileDecisionsSettings";
+import {
+  EmbeddingsScreen,
+  embeddingProviderLabel,
+  embeddingProviderNeedsKey,
+} from "./EmbeddingsSettings";
+import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import { GuidedSetupButton } from "./guided-setup/GuidedSetupLauncher";
+import { PlusIcon } from "../../icons/PlusIcon";
 import {
   AUDIO_TRANSCRIPTION_FOCUS,
+  EMBEDDINGS_FOCUS,
   modelServicesByKind,
   PROVIDER_KINDS,
   type ModelServiceEntry,
@@ -175,6 +232,7 @@ function migrationMatchesSelection(
 }
 
 export function ModelsSettings(props: {
+  onShowNotice?: (notice: AppNoticeToastNotice) => void;
   skillProfileDirectories?: readonly SkillProfileDirectory[];
   skillProfileThreads?: readonly NavigationThreadSummary[];
   onSaveCodexSkillProfiles?: (profiles: CodexSkillProfile[]) => Promise<boolean>;
@@ -188,6 +246,7 @@ export function ModelsSettings(props: {
   onFocusChange?: (focus?: string) => void;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
   onReplaceSecret: (
     secret: DesktopSettingsSecretName,
@@ -196,6 +255,7 @@ export function ModelsSettings(props: {
   onRefresh: () => Promise<void>;
   onSaveCodexPath: (path: string) => Promise<void>;
   onSaveCodexProfile: (profile: string) => Promise<void>;
+  onSaveCodexAuthOverlay?: (enabled: boolean) => Promise<unknown>;
   onSaveProviderDefaults: (
     defaults: Record<string, DesktopProviderModelDefaults>,
   ) => Promise<void>;
@@ -213,14 +273,32 @@ export function ModelsSettings(props: {
   onSaveUsageAccountGroups?: (groups: Record<string, string>) => Promise<unknown>;
   /** Persist a provider screen's Auto-compaction rules (every saved rule). */
   onSaveAutoCompaction?: (rules: DesktopAutoCompactionRule[]) => Promise<boolean>;
+  /** Replaces one agent's Settings environment rows and custom models. */
+  onSaveProviderEnvOverlay?: (backendId: string, overlay: ProviderEnvOverlay) => Promise<boolean>;
+  /** Persist the global default Agent dispatch policy. */
+  onSaveProviderAutomationDefault?: (
+    mode: ProviderAutomationGlobalDefaultMode,
+  ) => Promise<boolean>;
+  /** Persist the per-provider automated invocation policy table. */
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  /** Optional provider-specific automation policy extension slot. */
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
-  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
+  onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[], proxies?: OutpostModelProxyConfig[]) => Promise<boolean>;
   /** Persist Defaults → Decisions and the decision provider screens. */
   onSaveDecisionModels?: (settings: DesktopDecisionModelSettings) => Promise<unknown>;
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
+  /** Persist AI Providers → Embeddings. A config write only; no provider request. */
+  onSaveEmbeddings?: (settings: EmbeddingSettings, onError?: (message: string) => void) => Promise<boolean>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
+  onAudioTranscriptionProviderChange?: (provider: DesktopAudioTranscriptionProvider) => Promise<unknown>;
+  onAudioTranscriptionApiKeyIdChange?: (apiKeyId: string | null) => Promise<unknown>;
+  /** Saves `[models.claude] context_window`; main re-reads Claude's models. */
+  onClaudeContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
   /** Persist whether PwrAgent downloads and prefers its own Codex build. */
   onManagedCodexBuildsChange?: (enabled: boolean) => Promise<boolean>;
   /** Persist which pwrdrvr/codex track the managed runtime follows. */
@@ -233,11 +311,6 @@ export function ModelsSettings(props: {
   onAcpCliPathChange: (registryId: string, cliPath: string) => Promise<boolean>;
   /** Persist a per-ACP-agent enabled flag (off = hidden from the model picker). */
   onAcpEnabledChange: (registryId: string, enabled: boolean) => Promise<void>;
-  /** Persist the Grok managed-build preference. */
-  onManagedGrokBuildsChange?: (enabled: boolean) => Promise<boolean>;
-  onManagedGrokBuildChannelChange?: (
-    channel: DesktopUpdateChannel,
-  ) => Promise<boolean>;
 }) {
   const [codexPath, setCodexPath] = useState(props.snapshot.models.codex.path.value);
   const [backends, setBackends] = useState<BackendSummary[]>(
@@ -257,8 +330,31 @@ export function ModelsSettings(props: {
   const catalogBusy = refreshingCatalog || catalogRefresh.running;
   const codex = props.snapshot.models.codex;
   const audioTranscriptionEnabled = props.snapshot.models.audioTranscriptionEnabled?.value ?? true;
+  const audioTranscriptionProvider = props.snapshot.models.audioTranscriptionProvider?.value ?? "auto";
+  const appleSpeechStatus = props.snapshot.models.audioTranscriptionAppleStatus;
+  const [installingAppleSpeech, setInstallingAppleSpeech] = useState(false);
+  const [appleSpeechInstallError, setAppleSpeechInstallError] = useState<string | undefined>();
+  const [appleSpeechStatusOverride, setAppleSpeechStatusOverride] = useState<DesktopAppleSpeechStatus | undefined>();
+  const [openCodeNewDraftSignal, setOpenCodeNewDraftSignal] = useState(0);
+  const [openCodeAddKeyOpen, setOpenCodeAddKeyOpen] = useState(false);
+  const [openCodeRotateKey, setOpenCodeRotateKey] = useState<DesktopApiKeySnapshotEntry | undefined>();
+  const effectiveAppleSpeechStatus = appleSpeechStatusOverride ?? appleSpeechStatus;
+  useEffect(() => {
+    if (!appleSpeechStatusOverride || !appleSpeechStatus) return;
+    if (
+      appleSpeechStatus.availability === "ready"
+      || appleSpeechStatus.availability === appleSpeechStatusOverride.availability
+    ) {
+      setAppleSpeechStatusOverride(undefined);
+    }
+  }, [appleSpeechStatus, appleSpeechStatusOverride]);
   const envForced = codex.path.source === "env";
   const managedCodexProgress = useManagedRuntimeProgress(props.desktopApi, "codex");
+  const codexStatus = codexSetupStatus({
+    codex,
+    backend: backends.find((backend) => backend.kind === "codex"),
+    managedProgress: managedCodexProgress,
+  });
   const managedCodexRuntime = props.snapshot.runtime.tokenMiser?.managedCodex;
   const managedCodexRequiredBy = codex.managedBuildsRequiredBy;
   const managedCodexOn =
@@ -293,6 +389,11 @@ export function ModelsSettings(props: {
       : undefined;
   const onRefreshRef = useRef(props.onRefresh);
   onRefreshRef.current = props.onRefresh;
+  const suppressSelfRefreshRef = useRef(false);
+  const catalogInFlightCountRef = useRef(0);
+  const catalogRequestIdRef = useRef(0);
+  const appliedCatalogRequestIdRef = useRef(0);
+  const appliedCatalogFetchedAtRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     // A background check finished an install; the snapshot still names the
     // old build. Keyed on the event, not the callback, so it cannot loop.
@@ -341,14 +442,30 @@ export function ModelsSettings(props: {
   // reads the catalog cache, or refreshes Codex alone from its own screen.
   const refreshCatalog = async (
     refreshModels: "codex" | false = false,
-  ): Promise<boolean> => {
+  ): Promise<boolean> => (await readCatalog(refreshModels)) === undefined;
+
+  /** Re-read the provider catalog; the failure's message when it fails.
+   *  A caller that shows the failure itself passes `reportsFailure`, so the
+   *  models strip does not say it a second time. */
+  const readCatalog = async (
+    refreshModels: "codex" | false,
+    options: { reportsFailure?: boolean; discovered?: boolean } = {},
+  ): Promise<string | undefined> => {
+    const requestId = ++catalogRequestIdRef.current;
+    const fail = (message: string): string => {
+      if (requestId >= appliedCatalogRequestIdRef.current) {
+        appliedCatalogRequestIdRef.current = requestId;
+        setCatalogError(options.reportsFailure ? undefined : message);
+      }
+      return message;
+    };
     if (!props.desktopApi?.listBackends) {
-      setCatalogError("Provider model discovery is unavailable in this build.");
-      return false;
+      return fail("Provider model discovery is unavailable in this build.");
     }
+    catalogInFlightCountRef.current += 1;
     setRefreshingCatalog(true);
     try {
-      if (refreshModels) {
+      if (refreshModels && !options.discovered) {
         if (!props.desktopApi.refreshCodexDiscovery) {
           throw new Error("Codex executable discovery is unavailable in this build.");
         }
@@ -365,19 +482,61 @@ export function ModelsSettings(props: {
             }
           : {}),
       });
+      if (
+        requestId < appliedCatalogRequestIdRef.current
+        || (
+          typeof response.fetchedAt === "number"
+          && appliedCatalogFetchedAtRef.current !== undefined
+          && response.fetchedAt < appliedCatalogFetchedAtRef.current
+        )
+      ) {
+        return undefined;
+      }
+      appliedCatalogRequestIdRef.current = requestId;
+      if (typeof response.fetchedAt === "number") {
+        appliedCatalogFetchedAtRef.current = response.fetchedAt;
+      }
       setBackends(response.backends);
       setCatalogError(undefined);
       if (refreshModels) {
+        // Notify shell/composer listeners without re-triggering this screen's
+        // own cache-read listener (we already applied `response.backends`) or
+        // the unrelated ACP catalog.
+        suppressSelfRefreshRef.current = true;
+        try {
+          window.dispatchEvent(
+            createBackendSummariesRefreshEvent({ provider: refreshModels }),
+          );
+        } finally {
+          suppressSelfRefreshRef.current = false;
+        }
         await props.onRefresh();
       }
-      return true;
+      return undefined;
     } catch (error) {
-      setCatalogError(error instanceof Error ? error.message : String(error));
-      return false;
+      return fail(error instanceof Error ? error.message : String(error));
     } finally {
-      setRefreshingCatalog(false);
+      catalogInFlightCountRef.current = Math.max(
+        0,
+        catalogInFlightCountRef.current - 1,
+      );
+      setRefreshingCatalog(catalogInFlightCountRef.current > 0);
     }
   };
+
+  // OpenAI's Codex that PwrAgent installed: its daily update check and any
+  // install report here, so a checksum failure or an offline backoff is not
+  // silent. Retry asks for the install again, then rediscovers.
+  const openAiCodexInstall = useOpenAiCodexInstall({
+    desktopApi: props.desktopApi,
+    discoveryIntent: "settings-user-action",
+    // The install's discovery already selected the new Codex: read its
+    // models, which the catalog cache does not have yet. A failure here shows
+    // in the models strip, not as an install failure.
+    onInstalled: async () => {
+      await readCatalog("codex", { discovered: true });
+    },
+  });
 
   const checkManagedCodexUpdates = async (): Promise<void> => {
     setManagedCodexCheckError(undefined);
@@ -420,12 +579,16 @@ export function ModelsSettings(props: {
   useEffect(() => {
     void refreshCatalog();
     // Mount is a cache-only read. Provider discovery belongs to the explicit
-    // all-provider Refresh action below, not navigation into Settings.
+    // all-provider Refresh action at the top of the Providers list, not
+    // navigation into Settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
   useEffect(() => {
     const refresh = (): void => {
+      if (suppressSelfRefreshRef.current) {
+        return;
+      }
       void refreshCatalog();
     };
     window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, refresh);
@@ -434,6 +597,15 @@ export function ModelsSettings(props: {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
+
+  // A Claude check or sign-in re-inspected Claude in main; read back the
+  // summary it left so this list, the nav, and the composer agree with it.
+  const readClaudeSummary = async (): Promise<void> => {
+    if (!props.desktopApi?.listBackends) return;
+    const result = await props.desktopApi.listBackends({ includeUnavailable: true });
+    setBackends(result.backends);
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+  };
 
   const saveCodexPath = (path: string): void => {
     // Skip a no-op write. Without this, blur alone flips `saving` true
@@ -457,9 +629,43 @@ export function ModelsSettings(props: {
       : undefined;
   const editDefaults = (): void => props.onFocusChange?.(undefined);
 
+  const checklistShowsOpenAiInstall =
+    (props.focus === "codex" || props.focus === "codex-skill-profiles")
+    && codexStatus.action === "install"
+    && !envForced
+    && props.desktopApi?.refreshCodexDiscovery !== undefined;
+
   const codexSection = (
       <SettingsSection eyebrow="Models" title="Codex">
         <div className="settings-fields">
+          {(openAiCodexInstall.progress || openAiCodexInstall.error)
+            && !checklistShowsOpenAiInstall ? (
+            <SettingsField
+              layout="stacked"
+              label="OpenAI Codex"
+              sub="PwrAgent installs OpenAI's Codex release and keeps it up to date."
+              source="openai/codex"
+              error={openAiCodexInstall.progress?.phase === "failed" ? undefined : openAiCodexInstall.error}
+              control={openAiCodexInstall.progress ? (
+                <ManagedRuntimeProgressStrip
+                  progress={openAiCodexInstall.progress}
+                  onRetry={openAiCodexInstall.installing
+                    ? undefined
+                    : () => void openAiCodexInstall.install()}
+                />
+              ) : (
+                <div className="settings-inline-actions">
+                  <button
+                    className="button button--primary"
+                    type="button"
+                    onClick={() => void openAiCodexInstall.install()}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
+            />
+          ) : null}
           {props.onManagedCodexBuildsChange ? (
             <ToggleField
               checked={managedCodexOn}
@@ -537,7 +743,9 @@ export function ModelsSettings(props: {
             />
           ) : null}
           <SettingsField
+            layout="stacked"
             label="Codex path"
+            fieldId={CODEX_PATH_FIELD_ID}
             sub="Absolute path to the Codex binary. Leave blank to use auto discovery."
             source={codexSource}
             control={
@@ -609,6 +817,7 @@ export function ModelsSettings(props: {
           />
 
           <SettingsField
+            layout="stacked"
             label="Available paths"
             sub="Detected on this machine. The newest supported version is used automatically."
             source={codexSource}
@@ -635,24 +844,13 @@ export function ModelsSettings(props: {
                     ))
                   )}
                 </div>
-                <div
-                  className="settings-inline-actions"
-                  data-codex-path-actions
-                >
-                  <button
-                    className="button button--secondary"
-                    disabled={catalogBusy || props.saving}
-                    type="button"
-                    onClick={() => void refreshCatalog("codex")}
-                  >
-                    {catalogBusy ? "Refreshing…" : "Refresh Codex"}
-                  </button>
-                </div>
               </>
             }
           />
           <SettingsField
+            layout="stacked"
             label="Auth profile"
+            fieldId={CODEX_AUTH_PROFILE_FIELD_ID}
             sub="Select the Codex home used for auth, config, sessions, skills, and state on the next app launch."
             source={codexProfileSource}
             error={codex.profiles.error}
@@ -684,25 +882,14 @@ export function ModelsSettings(props: {
               </div>
             }
           />
-          <SettingsField
-            label="Connection test"
-            sub="Spawns the selected Codex binary with --version and validates the version banner."
-            control={
-              <SettingsTestBlock
-                kind="codex"
-                desktopApi={props.desktopApi}
-                icon={<span aria-hidden="true">C</span>}
-                defaultName={
-                  formatFilesystemPath(codex.discovery.selectedCommand ?? "codex --version")
-                }
-                defaultSub={
-                  codex.discovery.selectedCommand
-                    ? "spawn --version"
-                    : "no executable Codex selected"
-                }
-              />
-            }
-          />
+          {props.onSaveCodexAuthOverlay ? (
+            <CodexSharedHistoryField
+              disabled={props.saving}
+              setting={codex.authOverlay ?? { value: false, source: "default" }}
+              status={codex.authOverlayStatus}
+              onChange={props.onSaveCodexAuthOverlay}
+            />
+          ) : null}
         </div>
       </SettingsSection>
   );
@@ -710,6 +897,10 @@ export function ModelsSettings(props: {
   const saveDecisionModels = async (settings: DesktopDecisionModelSettings) =>
     await props.onSaveDecisionModels?.(settings);
   const decisionProvider = DECISION_PROVIDER_IDS.find((id) => DECISION_PROVIDER_FOCUS[id] === props.focus);
+  const applySnapshot = (nextSnapshot: DesktopSettingsSnapshot) => {
+    if (props.onApplySnapshot) props.onApplySnapshot(nextSnapshot);
+    else void props.onRefresh();
+  };
   if (decisionProvider) {
     return (
       <DecisionProviderScreen
@@ -718,8 +909,20 @@ export function ModelsSettings(props: {
         desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={saveDecisionModels}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
+      />
+    );
+  }
+
+  if (props.focus === API_KEYS_FOCUS) {
+    return (
+      <ApiKeysScreen
+        snapshot={props.snapshot}
+        backends={backends}
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        onApplySnapshot={applySnapshot}
       />
     );
   }
@@ -728,23 +931,68 @@ export function ModelsSettings(props: {
     return (
       <OpenAIDecisionsScreen
         snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={async (settings) => await props.onSaveOpenAIDecisions?.(settings)}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
+      />
+    );
+  }
+
+  if (props.focus === EMBEDDINGS_FOCUS) {
+    return (
+      <EmbeddingsScreen
+        snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        onSave={async (settings, onError) => await props.onSaveEmbeddings?.(settings, onError) ?? false}
+        onApplySnapshot={applySnapshot}
       />
     );
   }
 
   if (props.focus === AUDIO_TRANSCRIPTION_FOCUS) {
-    const key = props.snapshot.models.audioTranscriptionApiKey
-      ?? { configured: false, source: "unset", writable: false };
+    const providerOptions: SelectOption<DesktopAudioTranscriptionProvider>[] = [
+      { value: "auto", label: "Automatic (Apple on-device, then OpenAI)" },
+      { value: "apple", label: "Apple on-device (macOS 26+)" },
+      { value: "openai", label: "OpenAI Realtime" },
+    ];
+    const showAppleSpeechStatus = effectiveAppleSpeechStatus !== undefined
+      && effectiveAppleSpeechStatus.availability !== "unsupported";
+    const appleStatusSub = !effectiveAppleSpeechStatus
+      ? ""
+      : effectiveAppleSpeechStatus.availability === "ready"
+        ? `Ready on this Mac (${effectiveAppleSpeechStatus.locales.length} ${effectiveAppleSpeechStatus.locales.length === 1 ? "locale" : "locales"} installed). Runs locally with no API key or network.`
+        : effectiveAppleSpeechStatus.availability === "assets-missing"
+          ? "Apple on-device Speech is supported on this Mac, but no speech language model is installed yet."
+          : effectiveAppleSpeechStatus.availability === "needs-macos-26"
+            ? "Requires macOS 26 or later."
+            : "The Apple speech helper is unavailable in this build.";
+    const installAppleSpeechAssets = async (): Promise<void> => {
+      const install = props.desktopApi?.dictation?.installAppleAssets;
+      if (!install || installingAppleSpeech) return;
+      setInstallingAppleSpeech(true);
+      setAppleSpeechInstallError(undefined);
+      try {
+        const nextStatus = await install();
+        setAppleSpeechStatusOverride(nextStatus);
+      } catch (error) {
+        setAppleSpeechInstallError(
+          error instanceof Error
+            ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")
+            : "Could not download the Apple speech model.",
+        );
+      } finally {
+        setInstallingAppleSpeech(false);
+      }
+    };
     return (
       <SettingsSectionStack paneId="models-audio-transcription" aria-label="Audio transcription settings">
         <SettingsPanelHead
           eyebrow="AI Providers"
           title="Audio transcription"
-          help={`Use the composer microphone to dictate with OpenAI gpt-live-transcribe. OpenAI bills your API project ${DICTATION_PRICE} of audio. Stop dictation to add the transcript to your draft.`}
+          help={`Use the composer microphone to dictate into your draft. On macOS 26+, Apple on-device Speech runs locally for free with no API key. OpenAI gpt-live-transcribe bills your API project ${DICTATION_PRICE} of audio.`}
         />
         <SettingsSection title="Connection" sectionId="audio-transcription-connection">
           <div className="settings-fields">
@@ -754,18 +1002,75 @@ export function ModelsSettings(props: {
                 disabled={props.saving}
                 label="Enabled"
                 switchQualifier="Audio transcription"
-                sub="Show the composer microphone when a key is saved. Turning this off keeps the saved key."
+                sub="Show the composer microphone when a transcription engine is ready. Turning this off keeps saved keys."
                 onChange={props.onAudioTranscriptionEnabledChange}
               />
             ) : null}
-            <SecretField
+            {props.onAudioTranscriptionProviderChange ? (
+              <SettingsField
+                layout="trailing"
+                label="Transcription engine"
+                sub="Automatic prefers Apple on-device Speech on macOS 26+ when installed, and falls back to OpenAI when an API key is saved."
+                control={
+                  <Select
+                    aria-label="Transcription engine"
+                    className="settings-select"
+                    disabled={props.saving}
+                    value={audioTranscriptionProvider}
+                    options={providerOptions}
+                    onChange={(nextProvider) => {
+                      if (nextProvider === audioTranscriptionProvider) return;
+                      void props.onAudioTranscriptionProviderChange?.(nextProvider);
+                    }}
+                  />
+                }
+              />
+            ) : null}
+            {showAppleSpeechStatus ? (
+              <SettingsField
+                layout="trailing"
+                label="Apple on-device Speech"
+                sub={appleStatusSub}
+                error={appleSpeechInstallError}
+                control={
+                  effectiveAppleSpeechStatus.availability === "assets-missing"
+                    && props.desktopApi?.dictation?.installAppleAssets ? (
+                    <button
+                      type="button"
+                      className="settings-button"
+                      disabled={props.saving || installingAppleSpeech}
+                      onClick={() => void installAppleSpeechAssets()}
+                    >
+                      {installingAppleSpeech ? "Downloading speech model…" : "Download speech model"}
+                    </button>
+                  ) : (
+                    <span className="settings-field-value">
+                      {effectiveAppleSpeechStatus.availability === "ready"
+                        ? "Ready"
+                        : effectiveAppleSpeechStatus.availability === "assets-missing"
+                          ? "Model needed"
+                          : effectiveAppleSpeechStatus.availability === "needs-macos-26"
+                            ? "Requires macOS 26+"
+                            : "Unavailable"}
+                    </span>
+                  )
+                }
+              />
+            ) : null}
+            <ApiKeyPicker
               label="OpenAI project API key"
               sub="Use an OpenAI Platform project key with Realtime API access. Billing is separate from your ChatGPT or Codex subscription."
-              secret="openaiTranscriptionApiKey"
-              state={key}
-              disabled={props.saving || !key.writable}
-              onClearSecret={props.onClearSecret}
-              onReplaceSecret={props.onReplaceSecret}
+              feature="audio_transcription"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={props.snapshot.models.audioTranscriptionApiKeyId}
+              legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.audioTranscription)}
+              disabled={props.saving}
+              onApplySnapshot={applySnapshot}
+              onClearLegacy={() => props.onClearSecret("openaiTranscriptionApiKey")}
+              onSelectKeyId={async (apiKeyId) => {
+                await props.onAudioTranscriptionApiKeyIdChange?.(apiKeyId ?? null);
+              }}
             />
           </div>
         </SettingsSection>
@@ -780,11 +1085,12 @@ export function ModelsSettings(props: {
           eyebrow="AI Providers"
           title="Claude"
           help="PwrAgent runs Claude Code with your CLI sign-in."
-          action={
-            <GuidedSetupButton request={{ flow: "agents", agent: "claude" }}>
-              Set up step by step
-            </GuidedSetupButton>
-          }
+        />
+        <ClaudeSetupChecklist
+          backend={claude}
+          desktopApi={props.desktopApi}
+          claudeSignIn={props.claudeSignIn}
+          onChecked={readClaudeSummary}
         />
         <ProviderDefaultsStrip
           backendKind="claude"
@@ -815,19 +1121,35 @@ export function ModelsSettings(props: {
             onSave={props.onSaveAutoCompaction}
           />
         ) : null}
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            backendId="claude"
+            providerLabel="Claude"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
+            policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+            status={props.snapshot.models.providerAutomationStatus?.claude}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
+          />
+        ) : null}
         <ClaudeSettings
           backend={claude}
-          desktopApi={props.desktopApi}
-          {...props.claudeSignIn}
-          onChecked={async () => {
-            // The test re-inspected Claude in main; read back the summary it
-            // left so this list, the nav, and the composer agree with it.
-            if (!props.desktopApi?.listBackends) return;
-            const result = await props.desktopApi.listBackends({ includeUnavailable: true });
-            setBackends(result.backends);
-            window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
-          }}
+          contextWindow={props.snapshot.models.claudeContextWindow?.value}
+          onContextWindowChange={props.onClaudeContextWindowChange}
+          customModelIds={props.snapshot.models.providerEnvOverlays?.claude?.customModels.map((model) => model.id)}
         />
+        {props.onSaveProviderEnvOverlay ? (
+          <ProviderEnvironmentSettings
+            backendId="claude"
+            providerLabel="Claude Code"
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            saving={props.saving === true}
+            onApplySnapshot={applySnapshot}
+            onSave={async (overlay) => await props.onSaveProviderEnvOverlay?.("claude", overlay) ?? false}
+          />
+        ) : null}
       </SettingsSectionStack>
     );
   }
@@ -842,12 +1164,26 @@ export function ModelsSettings(props: {
         <SettingsPanelHead
           eyebrow="AI Providers"
           title="Codex"
-          help="Binary path, auth profile, and connection checks for the Codex CLI behind OpenAI threads."
-          action={
-            <GuidedSetupButton request={{ flow: "agents", agent: "codex" }}>
-              Set up step by step
-            </GuidedSetupButton>
-          }
+          help="Setup and sign-in, the Codex binary, auth profiles, and models for OpenAI threads."
+        />
+        <CodexSetupChecklist
+          codex={codex}
+          backend={backends.find((backend) => backend.kind === "codex")}
+          desktopApi={props.desktopApi}
+          managedProgress={managedCodexProgress}
+          openAiCodexInstall={openAiCodexInstall}
+          busy={props.saving === true || catalogBusy}
+          onRefreshCodex={() => readCatalog("codex", { reportsFailure: true })}
+          onUseAutoDiscovery={envForced ? undefined : () => {
+            setCodexPath("");
+            saveCodexPath("");
+          }}
+          onSignedIn={async () => {
+            const failure = await readCatalog("codex", { discovered: true });
+            if (failure !== undefined) {
+              await props.onRefresh();
+            }
+          }}
         />
         <ProviderDefaultsStrip
           backendKind="codex"
@@ -868,16 +1204,31 @@ export function ModelsSettings(props: {
             onSave={props.onSaveAutoCompaction}
           />
         ) : null}
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            backendId="codex"
+            providerLabel="Codex"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
+            policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+            status={props.snapshot.models.providerAutomationStatus?.codex}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
+          />
+        ) : null}
         {props.onSaveCodexModelProviders ? (
-          <CodexModelProvidersSettings
+          <ModelProvidersSettings
+            harness="codex"
             codexHomesKey={[
               codex.profiles.effectiveCodexHome,
               ...codex.profiles.profiles.map((profile) => profile.codexHome),
             ].join("\n")}
             backends={backends}
             desktopApi={props.desktopApi}
+            snapshot={props.snapshot}
             providers={props.snapshot.models.codex.providers ?? []}
             saving={props.saving}
+            onApplySnapshot={applySnapshot}
             onRefresh={props.onRefresh}
             onRefreshCatalogs={props.desktopApi?.refreshCodexModelProviderCatalogs
               ? async (providerId: string) => {
@@ -914,6 +1265,35 @@ export function ModelsSettings(props: {
   }
 
   if (props.focus) {
+    const isOpenCodeFocus = props.focus === "opencode" || focusedAcpEntry?.registryId === "opencode";
+    const openCodeBackend = isOpenCodeFocus
+      ? backends.find((backend) => backend.kind === "acp:opencode")
+      : undefined;
+    const openCodeProviders = openCodeBackend?.openCodeModelProviders;
+    const openCodeTokenMiserEnabled = isOpenCodeFocus
+      && (props.snapshot.runtime?.tokenMiser?.activation?.state === "active"
+        || openCodeBackend?.tokenMiser?.enabled === true);
+    const openCodeModelCount = openCodeBackend?.launchpadOptions?.models?.length;
+    const openReplaceKeyForId = (apiKeyId: string | undefined) => {
+      const record = apiKeyId
+        ? props.snapshot.apiKeys?.keys.find((entry) => entry.id === apiKeyId)
+        : undefined;
+      if (record) {
+        setOpenCodeRotateKey(record);
+      } else {
+        props.onFocusChange?.(API_KEYS_FOCUS);
+      }
+    };
+    const refreshOpenCodeProviderCatalogs = props.desktopApi?.refreshCodexModelProviderCatalogs
+      ? async (providerIds?: string[]) => {
+          await props.desktopApi?.refreshCodexModelProviderCatalogs?.(
+            providerIds?.length ? { providerIds } : undefined,
+          );
+          if (!await refreshCatalog(false)) {
+            throw new Error("The model list was read, but this window could not load it. Reopen Settings to see it.");
+          }
+        }
+      : undefined;
     return (
       <SettingsSectionStack
         paneId={`models-${props.focus}`}
@@ -922,58 +1302,139 @@ export function ModelsSettings(props: {
         <SettingsPanelHead
           eyebrow="AI Providers"
           title={focusedAcpEntry?.name ?? "Provider"}
-          help="Install status, detected binaries, and discovery for this agent."
+          help={isOpenCodeFocus
+            ? "Runs third-party models over Chat Completions with keys PwrAgent holds. No OpenCode account needed."
+            : "Setup and sign-in, detected binaries, and models for this agent."}
         />
-        <ProviderDefaultsStrip
-          backendKind={focusedAcpEntry?.backendId}
-          backends={backends}
-          defaults={props.snapshot.models.providerDefaults ?? {}}
-          error={catalogError}
-          onEditDefaults={editDefaults}
-        />
-        {focusedAcpEntry && props.onSaveTaskMonitorModels ? (
-          <TaskMonitorModelSettings
-            backendId={focusedAcpEntry.backendId}
-            providerLabel={focusedAcpEntry.name}
-            backends={backends}
-            helperModels={props.snapshot.models.helperModels ?? { helpers: {} }}
-            choices={props.snapshot.models.taskMonitorModels ?? {}}
-            catalogReading={refreshingCatalog}
-            saving={props.saving}
-            onSave={props.onSaveTaskMonitorModels}
-          />
-        ) : null}
-        {focusedAcpEntry && props.onSaveAutoCompaction ? (
-          <AutoCompactionSettings
-            backendId={focusedAcpEntry.backendId}
-            providerLabel={focusedAcpEntry.name}
-            backends={backends}
-            saved={props.snapshot.models.autoCompaction ?? []}
-            saving={props.saving}
-            onSave={props.onSaveAutoCompaction}
-          />
-        ) : null}
-        {focusedAcpEntry && props.onSaveUsageAccountGroups ? (
-          <UsageAccountSettings
-            backend={focusedAcpEntry.backendId}
-            groups={props.snapshot.models.usageAccountGroups ?? {}}
-            saving={props.saving}
-            onSave={props.onSaveUsageAccountGroups}
-          />
-        ) : null}
         <AcpAgentsSettings
           catalogRefreshing={catalogBusy}
           desktopApi={props.desktopApi}
           only={props.focus}
           saving={props.saving}
           snapshot={props.snapshot}
+          openCodeProviders={openCodeProviders}
+          openCodeTokenMiserEnabled={openCodeTokenMiserEnabled}
+          openCodeModelCount={openCodeModelCount}
+          onAddOpenCodeProvider={isOpenCodeFocus && props.onSaveCodexModelProviders
+            ? () => setOpenCodeNewDraftSignal((value) => value + 1)
+            : undefined}
+          onAddOpenCodeApiKey={isOpenCodeFocus
+            ? () => setOpenCodeAddKeyOpen(true)
+            : undefined}
+          onReplaceOpenCodeKey={isOpenCodeFocus
+            ? (provider) => openReplaceKeyForId(provider.apiKeyId)
+            : undefined}
+          onRefreshOpenCodeProviders={isOpenCodeFocus && refreshOpenCodeProviderCatalogs
+            ? async () => {
+                const ids = (openCodeProviders ?? [])
+                  .filter((provider) => provider.source === "provider")
+                  .map((provider) => provider.id);
+                await refreshOpenCodeProviderCatalogs(ids.length > 0 ? ids : undefined);
+              }
+            : undefined}
+          onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+          renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
-          onManagedGrokBuildsChange={props.onManagedGrokBuildsChange}
-          onManagedGrokBuildChannelChange={
-            props.onManagedGrokBuildChannelChange
-          }
-        />
+        >
+          <ProviderDefaultsStrip
+            backendKind={focusedAcpEntry?.backendId}
+            backends={backends}
+            defaults={props.snapshot.models.providerDefaults ?? {}}
+            error={catalogError}
+            onEditDefaults={editDefaults}
+          />
+          {isOpenCodeFocus && props.onSaveCodexModelProviders ? (
+            <ModelProvidersSettings
+              harness="opencode"
+              anchorId={OPENCODE_MODEL_PROVIDERS_SECTION_ID}
+              openNewDraftSignal={openCodeNewDraftSignal}
+              backends={backends}
+              desktopApi={props.desktopApi}
+              snapshot={props.snapshot}
+              providers={props.snapshot.models.codex.providers ?? []}
+              saving={props.saving}
+              onApplySnapshot={applySnapshot}
+              onRefresh={props.onRefresh}
+              onRefreshCatalogs={refreshOpenCodeProviderCatalogs
+                ? async (providerId: string) => {
+                    await refreshOpenCodeProviderCatalogs([providerId]);
+                  }
+                : undefined}
+              onManageApiKeys={props.onFocusChange
+                ? () => props.onFocusChange?.(API_KEYS_FOCUS)
+                : undefined}
+              onReplaceVaultKey={(apiKeyId) => openReplaceKeyForId(apiKeyId)}
+              onSave={props.onSaveCodexModelProviders}
+            />
+          ) : null}
+          {focusedAcpEntry && props.onSaveTaskMonitorModels ? (
+            <TaskMonitorModelSettings
+              backendId={focusedAcpEntry.backendId}
+              providerLabel={focusedAcpEntry.name}
+              backends={backends}
+              helperModels={props.snapshot.models.helperModels ?? { helpers: {} }}
+              choices={props.snapshot.models.taskMonitorModels ?? {}}
+              catalogReading={refreshingCatalog}
+              saving={props.saving}
+              onSave={props.onSaveTaskMonitorModels}
+            />
+          ) : null}
+          {focusedAcpEntry && props.onSaveAutoCompaction ? (
+            <AutoCompactionSettings
+              backendId={focusedAcpEntry.backendId}
+              providerLabel={focusedAcpEntry.name}
+              backends={backends}
+              saved={props.snapshot.models.autoCompaction ?? []}
+              saving={props.saving}
+              onSave={props.onSaveAutoCompaction}
+            />
+          ) : null}
+          {focusedAcpEntry && props.onSaveProviderEnvOverlay && isProviderEnvOverlayBackend(focusedAcpEntry.backendId) ? (
+            <ProviderEnvironmentSettings
+              backendId={focusedAcpEntry.backendId}
+              providerLabel={focusedAcpEntry.name}
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              saving={props.saving === true}
+              onApplySnapshot={applySnapshot}
+              onSave={async (overlay) => await props.onSaveProviderEnvOverlay?.(focusedAcpEntry.backendId, overlay) ?? false}
+            />
+          ) : null}
+          {focusedAcpEntry && props.onSaveUsageAccountGroups ? (
+            <UsageAccountSettings
+              backend={focusedAcpEntry.backendId}
+              groups={props.snapshot.models.usageAccountGroups ?? {}}
+              saving={props.saving}
+              onSave={props.onSaveUsageAccountGroups}
+            />
+          ) : null}
+        </AcpAgentsSettings>
+        {openCodeAddKeyOpen ? (
+          <AddApiKeyDialog
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            initialProvider="mathos"
+            // An OpenAI or Anthropic key added here would land in Keys not used.
+            allowedProviders={OPENCODE_STANDALONE_KEY_PROVIDERS}
+            onCreated={(_key, nextSnapshot) => {
+              applySnapshot(nextSnapshot);
+              void refreshCatalog(false);
+            }}
+            onClose={() => setOpenCodeAddKeyOpen(false)}
+          />
+        ) : null}
+        {openCodeRotateKey ? (
+          <RotateApiKeyDialog
+            entry={openCodeRotateKey}
+            desktopApi={props.desktopApi}
+            onRotated={(nextSnapshot) => {
+              applySnapshot(nextSnapshot);
+              void refreshCatalog(false);
+            }}
+            onClose={() => setOpenCodeRotateKey(undefined)}
+          />
+        ) : null}
       </SettingsSectionStack>
     );
   }
@@ -984,59 +1445,44 @@ export function ModelsSettings(props: {
         eyebrow="Models"
         title="AI providers"
         help="Choose models for new threads and for work PwrAgent starts on its own, inspect discovered models, and configure provider credentials."
-        action={
-          <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
-            Set up an agent
-          </GuidedSetupButton>
-        }
       />
-
-      <ProviderModelDefaultsSettings
-        backends={backends}
-        desktopApi={props.desktopApi}
-        defaults={props.snapshot.models.providerDefaults ?? {}}
-        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
-        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
-        error={catalogError}
-        catalogRefresh={catalogRefresh}
-        catalogReading={refreshingCatalog}
-        saving={props.saving}
-        onSave={props.onSaveProviderDefaults}
-        onSaveMigrations={props.onSaveProviderThreadMigrations}
-        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
-      />
-
-      <HelperModelSettings
-        backends={backends}
-        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
-        catalogReading={refreshingCatalog}
-        saving={props.saving}
-        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
-      />
-
-      <DecisionModelDefaults
-        snapshot={props.snapshot}
-        saving={props.saving}
-        onSave={saveDecisionModels}
-      />
-
-      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
 
       <SettingsSection
         eyebrow="Models"
         title="Providers"
         sectionId="provider-index"
         description="Each provider has its own screen for paths, auth, and connection checks."
+        searchKeywords={["refresh all providers", "model catalog", "discovered models", "set up an agent"]}
       >
+        <ProviderCatalogRefreshPanel
+          controller={catalogRefresh}
+          disabled={refreshingCatalog || props.saving}
+          catalogError={catalogError}
+          onShowNotice={props.onShowNotice}
+          action={
+            <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
+              <PlusIcon size={14} />
+              Set up an agent
+            </GuidedSetupButton>
+          }
+        />
         <div className="settings-index" aria-label="Provider index">
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
-            <SettingsIndexRow
-              name="Codex"
-              meta={codex.discovery.selectedCommand ?? "No executable selected"}
-              chip={codex.discovery.selectedCommand ? "Discovered" : "Not found"}
-              chipKind={codex.discovery.selectedCommand ? "ok" : "muted"}
-              onOpen={() => props.onFocusChange?.("codex")}
-            />
+            {(() => {
+              const codexProviders = [...codexModelProviderLabels(backends).values()];
+              const codexMeta = codexProviders.length > 0
+                ? ["OpenAI", ...codexProviders].join(" · ")
+                : codex.discovery.selectedCommand ?? "No executable selected";
+              return (
+                <SettingsIndexRow
+                  name="Codex"
+                  meta={codexMeta}
+                  chip={codexStatus.label}
+                  chipKind={codexStatus.tone}
+                  onOpen={() => props.onFocusChange?.("codex")}
+                />
+              );
+            })()}
             <SettingsIndexRow
               name="Claude"
               meta={claude?.claude?.executable
@@ -1050,26 +1496,41 @@ export function ModelsSettings(props: {
                 props.snapshot,
                 entry.registryId,
               );
-              // Only a legacy CLI on disk: the operator must act, and the
-              // remediation card lives on the focused screen — the hub
-              // chip is their only hint anything is wrong.
-              const legacyOnly =
-                !entry.installed && Boolean(entry.incompatibleInstances?.length);
+              const isOpenCode = entry.registryId === "opencode";
+              const openCodeBackend = isOpenCode
+                ? backends.find((backend) => backend.kind === "acp:opencode")
+                : undefined;
+              const openCodeProviders = openCodeBackend?.openCodeModelProviders;
+              const openCodeAttention = isOpenCode
+                ? openCodeProvidersAttentionSummary(openCodeProviders)
+                : undefined;
+              const status = acpSetupStatus(entry, {
+                enabled,
+                registryId: entry.registryId,
+                ...(isOpenCode
+                  ? {
+                      openCodeProviders,
+                      openCodeModelCount: openCodeBackend?.launchpadOptions?.models?.length,
+                    }
+                  : {}),
+              });
+              const openCodeLabels = isOpenCode
+                ? [...openCodeModelProviderLabels(backends).values()]
+                : [];
+              const meta = isOpenCode && openCodeLabels.length > 0
+                ? openCodeLabels.join(" · ")
+                : isOpenCode && entry.activeCommand
+                  ? formatFilesystemPath(entry.activeCommand)
+                  : entry.version ? `v${entry.version}` : undefined;
+              const chip = openCodeAttention ? openCodeAttention.hubChip : status.label;
+              const chipKind = openCodeAttention ? "warn" : status.tone;
               return (
                 <SettingsIndexRow
                   key={entry.registryId}
                   name={entry.name}
-                  meta={entry.version ? `v${entry.version}` : undefined}
-                  chip={enabled ? acpStatusLabel(entry) : "Disabled"}
-                  chipKind={
-                    enabled
-                      ? entry.installed
-                        ? (entry.unavailableReason ? "warn" : "ok")
-                        : legacyOnly
-                          ? "warn"
-                          : "muted"
-                      : "muted"
-                  }
+                  meta={meta}
+                  chip={chip}
+                  chipKind={chipKind}
                   off={!enabled}
                   onOpen={() => props.onFocusChange?.(entry.registryId)}
                 />
@@ -1099,8 +1560,69 @@ export function ModelsSettings(props: {
               ))}
             </ProviderKindGroup>
           ))}
+          {(() => {
+            const summary = apiKeysNavSummary(props.snapshot);
+            const keyCount = props.snapshot.apiKeys?.keys.length ?? 0;
+            return (
+              <ProviderKindGroup kind={PROVIDER_KINDS[3]}>
+                <SettingsIndexRow
+                  name="API Keys"
+                  meta="Named provider keys, expiration tracking, and feature permissions"
+                  chip={
+                    summary.hasWarning
+                      ? summary.chip
+                      : keyCount > 0
+                        ? `${keyCount} ${keyCount === 1 ? "key" : "keys"}`
+                        : summary.chip ?? "None"
+                  }
+                  chipKind={summary.dot === "bad" ? "warn" : keyCount > 0 ? "ok" : "muted"}
+                  onOpen={() => props.onFocusChange?.(API_KEYS_FOCUS)}
+                />
+              </ProviderKindGroup>
+            );
+          })()}
         </div>
       </SettingsSection>
+
+      <ProviderModelDefaultsSettings
+        backends={backends}
+        desktopApi={props.desktopApi}
+        defaults={props.snapshot.models.providerDefaults ?? {}}
+        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
+        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
+        saving={props.saving}
+        onSave={props.onSaveProviderDefaults}
+        onSaveMigrations={props.onSaveProviderThreadMigrations}
+        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
+      />
+
+      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
+        <AgentDispatchDefaultsSettings
+          globalDefault={props.snapshot.models.providerAutomationDefault}
+          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+          statuses={props.snapshot.models.providerAutomationStatus}
+          saving={props.saving}
+          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
+          onSavePolicies={props.onSaveProviderAutomationPolicies}
+          onOpenProvider={props.onFocusChange}
+        />
+      ) : null}
+
+      <HelperModelSettings
+        backends={backends}
+        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
+        catalogReading={refreshingCatalog}
+        saving={props.saving}
+        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
+      />
+
+      <DecisionModelDefaults
+        snapshot={props.snapshot}
+        saving={props.saving}
+        onSave={saveDecisionModels}
+      />
+
+      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
     </SettingsSectionStack>
   );
 }
@@ -1140,13 +1662,38 @@ function ModelServiceIndexRow(props: {
   const { decision, service } = props;
   if (service.focus === AUDIO_TRANSCRIPTION_FOCUS) {
     const enabled = props.snapshot.models.audioTranscriptionEnabled?.value ?? true;
+    const provider = props.snapshot.models.audioTranscriptionProvider?.value ?? "auto";
+    const appleStatus = props.snapshot.models.audioTranscriptionAppleStatus;
+    const { meta, chip, chipKind } = describeAudioTranscriptionIndexRow({
+      enabled,
+      provider,
+      appleAvailability: appleStatus?.availability,
+      hasOpenAiKey: service.keyReady,
+    });
     return (
       <SettingsIndexRow
         name={service.name}
-        meta="Live composer dictation with gpt-live-transcribe"
-        chip={enabled ? (service.keyReady ? "Enabled" : "No API key") : "Disabled"}
-        chipKind={enabled && service.keyReady ? "ok" : "muted"}
+        meta={meta}
+        chip={chip}
+        chipKind={chipKind}
         off={!enabled}
+        onOpen={props.onOpen}
+      />
+    );
+  }
+  if (service.focus === EMBEDDINGS_FOCUS) {
+    const embeddings = props.snapshot.models.embeddings;
+    const provider = embeddings?.provider ?? "off";
+    const off = provider === "off";
+    return (
+      <SettingsIndexRow
+        name={service.name}
+        meta={off ? "Text to vectors" : `${embeddingProviderLabel(provider)} · ${embeddings?.model ?? ""}`}
+        chip={off
+          ? "Off"
+          : embeddingProviderNeedsKey(provider) && !service.keyReady ? "No API key" : embeddingProviderLabel(provider)}
+        chipKind={!off && service.keyReady ? "ok" : "muted"}
+        off={off}
         onOpen={props.onOpen}
       />
     );
@@ -1186,12 +1733,111 @@ function ModelServiceIndexRow(props: {
 }
 
 /**
+ * Compute the ordered summary chips for `ProviderDefaultsStrip`, surfacing
+ * per-provider defaults (`codex-provider:*`, `opencode-provider:*`) alongside
+ * the native backend default.
+ */
+export function describeProviderDefaultsStrip(params: {
+  backendKind?: string;
+  backends: readonly BackendSummary[];
+  codexFastAllowed?: boolean;
+  defaults: Readonly<Record<string, DesktopProviderModelDefaults>>;
+}): string[] {
+  const { backendKind, backends, codexFastAllowed, defaults } = params;
+  const backend = backends.find(
+    (candidate) => candidate.kind === backendKind,
+  );
+  const pickerEntries = backend ? buildProviderPickerEntries([backend]) : [];
+  const allBackendModels = backend?.launchpadOptions?.models ?? [];
+
+  type EntryDefault = {
+    key: string;
+    label?: string;
+    model: string;
+    effort?: string;
+    models: readonly BackendModelOption[];
+  };
+
+  const entryDefaults: EntryDefault[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of pickerEntries) {
+    const pref = defaults[entry.value];
+    if (!pref?.model) continue;
+    seenKeys.add(entry.value);
+    entryDefaults.push({
+      key: entry.value,
+      label: entry.label,
+      model: pref.model,
+      effort: pref.reasoningEffortsByModel?.[pref.model],
+      models: entry.models.length > 0 ? entry.models : allBackendModels,
+    });
+  }
+  if (backendKind) {
+    for (const [key, pref] of Object.entries(defaults)) {
+      if (seenKeys.has(key) || !pref?.model) continue;
+      if (parseProviderPickerValue(key).backend !== backendKind) continue;
+      seenKeys.add(key);
+      const parsed = parseProviderPickerValue(key);
+      const fallbackLabel = parsed.openCodeProviderId
+        ? openCodeModelProviderLabels(backends).get(parsed.openCodeProviderId) ?? `OC ${parsed.openCodeProviderId}`
+        : parsed.codexModelProviderId
+          ? codexModelProviderLabels(backends).get(parsed.codexModelProviderId) ?? parsed.codexModelProviderId
+          : undefined;
+      entryDefaults.push({
+        key,
+        label: fallbackLabel,
+        model: pref.model,
+        effort: pref.reasoningEffortsByModel?.[pref.model],
+        models: allBackendModels,
+      });
+    }
+  }
+
+  // A new thread on this backend opens on its own entry, so only that entry's
+  // default leads. Choosing a model provider's entry in the picker applies
+  // that entry's own default, which the count stands for; leading with one of
+  // them would claim new threads start on it.
+  const primary = entryDefaults.find((candidate) => candidate.key === backendKind);
+  const otherOwnDefaultsCount = entryDefaults.filter((candidate) => candidate !== primary).length;
+
+  const items: string[] = [];
+  if (primary) {
+    if (primary.label) {
+      items.push(primary.label);
+    }
+    const modelLabel = findModelOption(primary.models, primary.model)?.label ?? primary.model;
+    items.push(modelLabel);
+    if (primary.effort) {
+      items.push(`${primary.effort} effort`);
+    }
+  } else {
+    items.push(
+      backendKind === "acp:opencode"
+        ? "OpenCode · built-in default model"
+        : "Catalog default model",
+    );
+  }
+  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
+    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+    // "Default Access" and "Full Access" already name themselves.
+    items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
+  }
+  if (codexFastAllowed !== undefined) {
+    items.push(codexFastAllowed ? "Faster speeds allowed" : "Standard speed only");
+  }
+  if (otherOwnDefaultsCount > 0) {
+    items.push(`+${otherOwnDefaultsCount} with own defaults`);
+  }
+  return items;
+}
+
+/**
  * Defaults cross-link strip for focused provider screens. Editing a
  * provider's paths must not strand the operator away from the model
  * defaults, so each screen leads with the hub's current answer for
  * this provider and one action back to the full editor.
  */
-function ProviderDefaultsStrip(props: {
+export function ProviderDefaultsStrip(props: {
   backendKind?: string;
   backends: BackendSummary[];
   /** Codex only: surface the Fast-mode master switch state. */
@@ -1202,32 +1848,12 @@ function ProviderDefaultsStrip(props: {
   error?: string;
   onEditDefaults: () => void;
 }) {
-  const backend = props.backends.find(
-    (candidate) => candidate.kind === props.backendKind,
-  );
-  const providerDefaults = props.backendKind
-    ? props.defaults[props.backendKind]
-    : undefined;
-  const model = providerDefaults?.model;
-  const modelLabel = model
-    ? backend?.launchpadOptions?.models?.find((option) => option.id === model)
-      ?.label ?? model
-    : "Catalog default model";
-  const effort = model
-    ? providerDefaults?.reasoningEffortsByModel?.[model]
-    : undefined;
-  const items: ReactNode[] = [modelLabel];
-  if (effort) {
-    items.push(`${effort} effort`);
-  }
-  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
-    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, props.defaults);
-    // "Default Access" and "Full Access" already name themselves.
-    items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
-  }
-  if (props.codexFastAllowed !== undefined) {
-    items.push(props.codexFastAllowed ? "Faster speeds allowed" : "Standard speed only");
-  }
+  const items = describeProviderDefaultsStrip({
+    backendKind: props.backendKind,
+    backends: props.backends,
+    codexFastAllowed: props.codexFastAllowed,
+    defaults: props.defaults,
+  });
   return (
     <>
       <SettingsContextStrip
@@ -1252,10 +1878,6 @@ function ProviderModelDefaultsSettings(props: {
   defaults: Record<string, DesktopProviderModelDefaults>;
   migrations: Record<string, DesktopProviderThreadModelMigration>;
   codexFastAllowed: boolean;
-  error?: string;
-  catalogRefresh: ProviderCatalogRefreshController;
-  /** A cache read or Codex-only refresh is out. */
-  catalogReading: boolean;
   saving: boolean;
   onSave: (
     defaults: Record<string, DesktopProviderModelDefaults>,
@@ -1276,7 +1898,7 @@ function ProviderModelDefaultsSettings(props: {
   const [status, setStatus] = useState<string | undefined>();
   const providers = buildProviderPickerEntries(props.backends).flatMap((entry) => {
     const backend = props.backends.find((candidate) => candidate.kind === entry.backend);
-    if (!backend || (entry.models.length === 0 && !entry.codexModelProviderId)) return [];
+    if (!backend || (entry.models.length === 0 && !entry.codexModelProviderId && !entry.openCodeProviderId)) return [];
     return [{
       key: entry.value,
       backend: {
@@ -1573,32 +2195,10 @@ function ProviderModelDefaultsSettings(props: {
           );
         })}
         {providers.length === 0 ? (
-          <SettingsField
-            label="Discovered models"
-            sub={props.error ?? "No provider has reported a model catalog yet."}
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        ) : (
-          <SettingsField
-            label="Model catalog"
-            sub={
-              props.error
-                ? `Last refresh failed: ${props.error}`
-                : "Refresh every provider after installing or upgrading a CLI."
-            }
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        )}
+          <p className="settings-empty">
+            No provider has reported a model catalog yet. Refresh all providers in the Providers list to read them.
+          </p>
+        ) : null}
         {status ? <p className="settings-empty">{status}</p> : null}
       </div>
       {pendingMigration ? (
@@ -1860,7 +2460,7 @@ function ProviderModelDefaultField(props: {
     useSettingsFieldPending();
   const models = props.backend.launchpadOptions?.models ?? [];
   const selectedModel = props.defaults?.model ?? "";
-  const modelOption = models.find((model) => model.id === selectedModel);
+  const modelOption = findOfferedModelOption(models, selectedModel);
   const reasoningOptions = reasoningOptionsFor(
     modelOption,
     props.backend.launchpadOptions?.reasoningEfforts,
@@ -1878,6 +2478,7 @@ function ProviderModelDefaultField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.backend.label}
       sub={
         props.backend.available

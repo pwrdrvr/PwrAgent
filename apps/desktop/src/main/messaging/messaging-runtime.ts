@@ -13,10 +13,13 @@ import type {
   MessagingControllerOptions,
 } from "./core/messaging-controller";
 import { isMessagingInteractivePendingRequest } from "./core/messaging-pending-request";
+import { bindingMatchesFederationTarget } from "./core/messaging-backend-event-helpers";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { getRbacPolicyService } from "./rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { MessagingStoreLike } from "./core/messaging-storage";
-import { setNamedMessagingBindingReader } from "./named-messaging-bindings";
+import { noteMessagingBindingsChange, setNamedMessagingBindingReader } from "./named-messaging-bindings";
 import type {
   MessagingAdapter,
   MessagingBackendBridge,
@@ -25,6 +28,7 @@ import type {
   MessagingConversationTitleUpdateResult,
 } from "./core/messaging-adapter";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   GenerateMessagingPairingTokenRequest,
@@ -126,6 +130,7 @@ import {
 } from "./core/messaging-delivery-budget";
 import { MessagingDeliveryLane } from "./core/messaging-delivery-lane";
 import type {
+  DiscoveryTool,
   DynamicToolPermissionCheck,
   DynamicToolPermissionResult,
   MessagingAgentToolService,
@@ -368,6 +373,7 @@ const REJECTED_ROUTE_AGENT_METADATA_TTL_MS = 60_000;
 const ADAPTER_VALIDATION_ACTIVITY_INTERVAL_MS = 30 * 60 * 1000;
 const ADAPTER_VALIDATION_ACTIVITY_RETRY_MS = 60 * 1000;
 const ADAPTER_VALIDATION_ACTIVITY_SUMMARY = {
+  "callback-validity-window": "Rejected callback outside its validity window",
   "callback-signature": "Rejected callback with an invalid signature",
   "callback-handle-unavailable": "Rejected callback with an unavailable action handle",
   "command-authentication": "Rejected command with invalid authentication",
@@ -422,6 +428,7 @@ export type BindingRevokeOrigin =
   | "ui"
   | "platform-command"
   | "thread-archive"
+  | "thread-settle"
   | "permanent-failure";
 
 export type BindingRevokeRequest = {
@@ -434,6 +441,16 @@ export type BindingRevokeAllForThreadRequest = {
   backend: MessagingBindingRecord["backend"];
   threadId: MessagingBindingRecord["threadId"];
   origin: BindingRevokeOrigin;
+  federationTarget?: FederationTarget;
+};
+
+export type BindingRevokeAllForThreadsRequest = {
+  threads: ReadonlyArray<{
+    backend: MessagingBindingRecord["backend"];
+    threadId: MessagingBindingRecord["threadId"];
+  }>;
+  origin: BindingRevokeOrigin;
+  federationTarget?: FederationTarget;
 };
 
 export type BindingRevokeResult = {
@@ -579,6 +596,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   private readonly bindingsChangedListeners = new Set<() => void>();
   /** Channels that already replayed interrupted automation runs. */
   private readonly interruptedRunReplayedChannels = new Set<MessagingChannelKind>();
+  /** Remote peer instance IDs that currently have at least one active binding on this runtime. */
+  private remoteBindingInstanceIds = new Set<string>();
   private readonly pairingChangedListeners = new Set<
     (event: MessagingPairingChangedEvent) => void
   >();
@@ -594,6 +613,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       };
       config: DesktopMessagingConfig | DesktopMessagingConfigLoader;
       readDevelopmentWorkingUpdatesDefault?: () => MessagingToolUpdateMode;
+      workflowInboundHandler?: MessagingControllerOptions["workflowInboundHandler"];
       automationInboundHandler?: MessagingAutomationInboundHandler;
       automationInboundMatches?: MessagingAutomationInboundMatcher;
       /**
@@ -623,6 +643,16 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       const tool = operation?.kind === "authorize" ? operation.check?.tool : operation?.kind === "request" ? operation.request?.operation : undefined;
       if (contained && !(CONTAINED_OUTPOST_MESSAGING_OPERATIONS as readonly string[]).includes(tool ?? "")) {
         return { allowed: false, permission: "federation.remote_control" };
+      }
+      if (operation?.kind === "discover") {
+        const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
+        if (contained || !context.causalMessagingSource
+          || context.causalMessagingSource.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()
+          || !Array.isArray(operation.tools) || operation.tools.length > 512) return { allowed: false };
+        const tools = operation.tools.filter(entry => typeof entry?.tool === "string" && entry.tool.length <= 96
+          && typeof entry.category === "string" && entry.category.length <= 64
+          && (entry.tool !== "send_messaging_file" || getDesktopFederationRuntime().receiverPermissions().filePush));
+        return { allowed: false, visibleTools: await this.discoverTools(context, tools) };
       }
       if (operation?.kind === "authorize") {
         const context = { ...operation.context, requestingInstanceId: callerInstanceId, containedPeer: contained };
@@ -724,11 +754,37 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     };
   }
 
+  async discoverTools(context: PwrAgentMessagingContext, tools: DiscoveryTool[]): Promise<string[]> {
+    if (!tools.length || tools.length > 512 || context.causalMessagingAmbiguous) return [];
+    const source = context.causalMessagingSource;
+    if (source?.instanceId && source.instanceId !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
+      try {
+        const reply = await getDesktopFederationRuntime().requestMessagingDestination(source.instanceId, {
+          kind: "discover", context, tools,
+        });
+        if ("allowed" in reply && !reply.allowed && Array.isArray(reply.visibleTools)
+          && reply.visibleTools.length <= tools.length) return reply.visibleTools;
+      } catch {
+        // Older or unavailable owners cannot establish visibility.
+      }
+      return [];
+    }
+    const localSettings = source?.instanceId && !context.requestingInstanceId
+      && source.instanceId === getDesktopFederationRuntime().knownLocalInstanceId();
+    const candidates = tools.filter(t => localSettings
+      || permissionForDynamicTool(t.category, t.tool) !== "tools.messaging_profile_settings");
+    for (const controller of source ? this.controllersForTurn(context) : this.allControllers()) {
+      const names = await controller.discoverTools(context, candidates);
+      if (names) return names;
+    }
+    return source ? [] : candidates.map(t => t.tool);
+  }
+
   async authorizeRetainedTool(
     context: PwrAgentMessagingContext,
     check: DynamicToolPermissionCheck,
   ): Promise<DynamicToolPermissionResult> {
-    if (context.causalMessagingAmbiguous) return { allowed: false, permission: "message.reply" };
+    if (context.causalMessagingAmbiguous) return { allowed: false, denialReason: "ambiguous_messaging_source" };
     const sourceOwner = context.causalMessagingSource?.instanceId;
     if (permissionForDynamicTool(check.category, check.tool) === "tools.messaging_profile_settings"
       && (context.requestingInstanceId || !sourceOwner
@@ -738,6 +794,10 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     if (sourceOwner && sourceOwner !== getDesktopFederationRuntime().messagingSourceInstanceId()) {
       try {
         const result = await getDesktopFederationRuntime().requestMessagingDestination(sourceOwner, { kind: "authorize", context, check });
+        if (check.category === "federation_placement" && "allowed" in result
+          && result.allowed && result.federationPlacementAuthorized !== true) {
+          return { allowed: false, permission: "placement authorization from the original messaging owner" };
+        }
         return "allowed" in result ? result : { allowed: false, permission: "federation.remote_control" };
       } catch {
         return { allowed: false, permission: "federation.remote_control" };
@@ -745,11 +805,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     for (const controller of this.controllersForTurn(context)) {
       const result = await controller.authorizeRetainedTool(context, check);
-      if (result.owns) return result;
+      if (result.owns) return check.category === "federation_placement" && result.allowed
+        ? { ...result, federationPlacementAuthorized: true }
+        : result;
     }
     // Messaging attribution survives controller shutdown/restart. Missing
     // owners and unsupported providers never become desktop authority.
-    return { allowed: false, permission: "message.reply" };
+    return { allowed: false, denialReason: "unverified_messaging_source" };
   }
 
   checkDynamicToolPermission(
@@ -1661,6 +1723,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       });
       for (const binding of bindings) {
         if (binding.channel.connectionId !== runtime.options.connection?.id) continue;
+        if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
         const result = await runtime.revokeBinding(binding, request.origin);
         if (result.revoked) revokedCount++;
         if (result.notifiedPlatform) notifiedCount++;
@@ -1673,6 +1736,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         let count = 0;
         for (const binding of bindings) {
           if (binding.channel.connectionId !== id) continue;
+          if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
           await this.revokeBinding(binding, request.origin, store, false);
           count++;
         }
@@ -1680,6 +1744,74 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       }) ?? 0;
     }
     return { revokedCount, notifiedCount };
+  }
+
+  /**
+   * Batch entry point for revoking bindings across many settled threads (for
+   * example `Settle Unpinned…`). Scans active bindings once per active runtime
+   * and opens each offline connection database at most once instead of once
+   * per settled thread.
+   */
+  async requestBindingRevokeAllForThreads(
+    request: BindingRevokeAllForThreadsRequest,
+  ): Promise<BindingRevokeAllForThreadResult> {
+    if (request.threads.length === 0) return { revokedCount: 0, notifiedCount: 0 };
+    if (request.threads.length === 1) {
+      const [single] = request.threads;
+      return await this.requestBindingRevokeAllForThread({
+        backend: single!.backend,
+        threadId: single!.threadId,
+        origin: request.origin,
+        federationTarget: request.federationTarget,
+      });
+    }
+    const targetKeys = new Set(request.threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+    let revokedCount = 0;
+    let notifiedCount = 0;
+    const handledConnections = new Set<string>();
+    for (const runtime of [this, ...this.namedConnections.values()]) {
+      if (runtime.options.connection && !runtime.options.connection.isRegistered()) continue;
+      if (runtime.options.connection) handledConnections.add(runtime.options.connection.id);
+      const bindings = await runtime.bindingStore().findActiveBindings();
+      for (const binding of bindings) {
+        if (binding.channel.connectionId !== runtime.options.connection?.id) continue;
+        if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
+        if (!targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId))) continue;
+        const result = await runtime.revokeBinding(binding, request.origin);
+        if (result.revoked) revokedCount++;
+        if (result.notifiedPlatform) notifiedCount++;
+      }
+    }
+    for (const id of await this.options.readSavedTelegramConnectionIds?.() ?? []) {
+      if (handledConnections.has(id)) continue;
+      revokedCount += await withExistingMessagingConnectionBindings(id, async (store) => {
+        const bindings = await store.findActiveBindings();
+        let count = 0;
+        for (const binding of bindings) {
+          if (binding.channel.connectionId !== id) continue;
+          if (!bindingMatchesFederationTarget(binding, request.federationTarget)) continue;
+          if (!targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId))) continue;
+          await this.revokeBinding(binding, request.origin, store, false);
+          count++;
+        }
+        return count;
+      }) ?? 0;
+    }
+    return { revokedCount, notifiedCount };
+  }
+
+  async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
+    await Promise.allSettled(
+      this.allControllers().map(async (controller) => {
+        try {
+          await controller.handleThreadTodosChanged(event);
+        } catch (error) {
+          messagingLog.debug?.("messaging controller threadTodosChanged failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }),
+    );
   }
 
   async listNamedBindings(thread?: { backend: AppServerBackendKind; threadId: string }, includeOffline = false): Promise<MessagingBindingRecord[]> {
@@ -1920,6 +2052,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       adapter,
       appUpdateControls: () => this.started && !this.pendingAdapterStopReason
         && this.runningAdapters.get(adapter.channel)?.adapter === adapter ? this.appUpdateControls : undefined,
+      resolveAutoCompactionRules: () => getDesktopSettingsService().resolveAutoCompactionRules(),
       requestStore: connection?.storage.requests ?? createMessagingRequestStorage(),
       sourceInstanceId: getDesktopFederationRuntime().messagingSourceInstanceId(),
       attachmentPolicy: config.attachmentPolicy,
@@ -1936,6 +2069,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
           }] : [],
         }),
       } : getRbacPolicyService().providerFor(adapter.channel),
+      workflowInboundHandler: this.options.workflowInboundHandler,
       automationInboundHandler: this.options.automationInboundHandler,
       onInboundPreview: (event) => publishInboundPreview(event),
       backend: this.options.backendBridge,
@@ -2642,7 +2776,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     running.controller.dispose();
     this.captureRateLimitCarryover(running.adapter);
+    const startedAt = Date.now();
+    messagingLog.info("stopping messaging adapter", { channel: running.adapter.channel });
     await running.adapter.stop?.();
+    messagingLog.info("messaging adapter stopped", {
+      channel: running.adapter.channel,
+      durationMs: Date.now() - startedAt,
+    });
   }
 
   private subscribeBackendEvents(): void {
@@ -2651,6 +2791,31 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
 
     this.unsubscribeBackendEvents = this.options.backendBridge.onEvent?.(async (event) => {
+      // When a remote owner settles a thread that has an active remote
+      // messaging binding on this machine, revoke that matching binding too.
+      // Fast-path gated by `remoteBindingInstanceIds` so unbound instances pay O(1).
+      if (
+        !this.options.connection
+        && event.federationTarget?.scope === "remote"
+        && this.remoteBindingInstanceIds.has(event.federationTarget.instanceId)
+      ) {
+        const settledIds = settledThreadIdsFromRemoteEvent(event);
+        if (settledIds.length > 0) {
+          try {
+            await this.requestBindingRevokeAllForThreads({
+              threads: settledIds.map((threadId) => ({ backend: event.backend, threadId })),
+              origin: "thread-settle",
+              federationTarget: event.federationTarget,
+            });
+          } catch (error) {
+            messagingLog.warn("remote settled thread messaging cleanup failed", {
+              backend: event.backend,
+              instanceId: event.federationTarget.instanceId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
       await Promise.all(
         this.controllers.map(async (controller) => {
           try {
@@ -2682,6 +2847,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     if (!this.options.backendBridge.setRemoteEventSubscriptions) return;
     if (!this.started) {
+      this.remoteBindingInstanceIds = new Set();
       this.options.backendBridge.setRemoteEventSubscriptions([]);
       return;
     }
@@ -2714,6 +2880,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         }
       }
     }
+    this.remoteBindingInstanceIds = new Set(threadsByInstanceId.keys());
     this.options.backendBridge.setRemoteEventSubscriptions(
       [...threadsByInstanceId].map(([sourceInstanceId, threads]) => ({
         sourceInstanceId,
@@ -2868,6 +3035,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   }
 
   private broadcastBindingsChanged(): void {
+    noteMessagingBindingsChange();
     void this.syncFederationEventSubscriptions().catch((error) => {
       messagingLog.warn("federation event subscription sync failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -3945,6 +4113,7 @@ export function initializeDesktopMessagingRuntime(
         const { readSavedTelegramConnectionIds } = await import("../settings/config-store/saved-telegram-connection-ids");
         return readSavedTelegramConnectionIds();
       },
+      workflowInboundHandler: (event, permitted) => getDesktopAutomationService().onWorkflowMessage(event, permitted),
       automationInboundHandler: (event) =>
         getDesktopAutomationService().handleMessagingInboundEvent(event),
       automationInboundMatches: (event) =>
@@ -4413,6 +4582,27 @@ function formatDurationForStatus(durationMs: number): string {
   }
   const minutes = Math.ceil(seconds / 60);
   return `${minutes}m`;
+}
+
+function settledThreadIdsFromRemoteEvent(event: AgentEvent): string[] {
+  const n = event.notification;
+  if (n.method === "thread/settled/updated") {
+    const params = n.params as { threadId?: unknown; threadIds?: unknown; settledAt?: unknown };
+    if (params?.settledAt === undefined) return [];
+    const batch = Array.isArray(params.threadIds)
+      ? params.threadIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    return batch.length > 0 ? batch : (typeof params.threadId === "string" && params.threadId ? [params.threadId] : []);
+  }
+  if (n.method === "navigation/invalidated") {
+    const params = n.params as { sourceMethod?: unknown; threadId?: unknown; threadIds?: unknown; settled?: unknown };
+    if (params?.sourceMethod !== "thread/settled/updated" || params?.settled !== true) return [];
+    const batch = Array.isArray(params.threadIds)
+      ? params.threadIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    return batch.length > 0 ? batch : (typeof params.threadId === "string" && params.threadId ? [params.threadId] : []);
+  }
+  return [];
 }
 
 /** Reading an owner cannot construct an unwired messaging runtime. */

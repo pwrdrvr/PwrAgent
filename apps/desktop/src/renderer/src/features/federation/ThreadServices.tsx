@@ -23,12 +23,24 @@ type Props = {
 
 const LIFETIME_NOTE = "Forwarding stops when you leave this thread or close the window.";
 const REMOVE_NOTE = "Withdraw this port for every viewer. Ends their forwards.";
+const SERVICE_WATCH_BASE_POLL_MS = 3_000;
+const SERVICE_WATCH_MAX_ERROR_BACKOFF_MS = 30_000;
+
+function nextServiceWatchDelayMs(consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return SERVICE_WATCH_BASE_POLL_MS;
+  return Math.min(
+    SERVICE_WATCH_BASE_POLL_MS * 2 ** consecutiveErrors,
+    SERVICE_WATCH_MAX_ERROR_BACKOFF_MS,
+  );
+}
 
 /** Key the mounted component by owner/backend/thread, so stale async results
  * never populate the next thread and unmount releases only its own forwards. */
 export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel, onOpenFederationSettings }: Props) {
   const [state, setState] = useState<ServiceUiResponse>({ services: [], forwards: [] });
   const viewId = useRef("");
+  const requestSeq = useRef(0);
+  const appliedSeq = useRef(0);
   const [actionError, setActionError] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -39,36 +51,68 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
   useEffect(() => {
     const currentViewId = crypto.randomUUID();
     viewId.current = currentViewId;
+    appliedSeq.current = ++requestSeq.current;
+    setBusy(false);
     let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let consecutiveErrors = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async (): Promise<void> => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      const seq = ++requestSeq.current;
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
         // which clear watches and forwards without remounting this component.
         const result = await api({ action: "watch", viewId: currentViewId, backend, threadId, instanceId });
-        if (alive) {
+        consecutiveErrors = 0;
+        if (alive && !result.cancelled && seq >= appliedSeq.current) {
+          appliedSeq.current = seq;
           setState(result);
           setError(undefined);
           if (result.services.length) setHadServices(true);
         }
       } catch (cause) {
-        if (alive) { setState({ services: [], forwards: [] }); setError(cause instanceof Error ? cause.message : "Services unavailable."); }
-      } finally { if (alive) timer = setTimeout(() => { void refresh(); }, 3000); }
+        consecutiveErrors += 1;
+        if (alive && seq >= appliedSeq.current) {
+          appliedSeq.current = seq;
+          setState({ services: [], forwards: [] });
+          setError(cause instanceof Error ? cause.message : "Services unavailable.");
+        }
+      } finally {
+        inFlight = false;
+        if (alive) {
+          timer = setTimeout(() => { void refresh(); }, nextServiceWatchDelayMs(consecutiveErrors));
+        }
+      }
     };
     void refresh();
     return () => {
       alive = false;
+      appliedSeq.current = ++requestSeq.current;
       clearTimeout(timer);
       void api({ action: "leave", viewId: currentViewId, backend, threadId, instanceId }).catch(() => undefined);
     };
   }, [api, backend, threadId, instanceId]);
 
   const act = async (action: ServiceUiRequest["action"], serviceId?: string, forwardId?: string): Promise<void> => {
+    const activeViewId = viewId.current;
+    const seq = ++requestSeq.current;
     setBusy(true);
     setActionError(undefined);
-    try { setState(await api({ action, viewId: viewId.current, backend, threadId, instanceId, serviceId, forwardId })); }
-    catch (cause) { setActionError(cause instanceof Error ? cause.message : "Service action failed."); }
-    finally { setBusy(false); }
+    try {
+      const result = await api({ action, viewId: activeViewId, backend, threadId, instanceId, serviceId, forwardId });
+      if (viewId.current === activeViewId && seq >= appliedSeq.current) {
+        appliedSeq.current = seq;
+        setState(result);
+        setError(undefined);
+        if (result.services.length) setHadServices(true);
+      }
+    } catch (cause) {
+      if (viewId.current === activeViewId) setActionError(cause instanceof Error ? cause.message : "Service action failed.");
+    } finally {
+      if (viewId.current === activeViewId) setBusy(false);
+    }
   };
 
   // Most threads advertise nothing. Show the bar only for a thread that has

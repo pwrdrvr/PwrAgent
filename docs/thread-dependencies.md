@@ -113,10 +113,12 @@ The guard table is additive and introduces no timer.
 Use `watch_thread_pull_request` for CI or merge notifications on this thread's
 attached PR. Follow `prAutomation.guidance` for Auto-fix PR coordination.
 Use `manage_thread_dependencies` (**Continue After…**) when work should resume
-after another local thread finishes, its CI passes, or its PR merges. Several
-prerequisite PRs belong in one registration with `mode: "all"`. Find their
-owning threads with `search_threads` and confirm their PRs with
-`get_thread_status`; they do not need to be attached to the waiting thread.
+after a local or peer turn ends, or after a local thread’s CI passes or its PR merges. Several
+prerequisite PRs belong in one registration with `mode: "all"`. Start with
+`search_threads` and `contentMode: "metadata"`. Confirm each candidate's PR
+attachment with `get_thread_status`. If an owner is still unconfirmed, repeat
+the search with `contentMode: "available"` and verify the attachment before
+registering the wait.
 
 For example, "after #9, #10, and #11 merge, rebase #12 and update its tests"
 is a dependency on three owning threads with `when: "pr_merged"`, plus that
@@ -141,9 +143,228 @@ so, use a `marked_done` condition. It names a thread on this instance, a
 thread on a connected peer (`target: { scope: "remote", instanceId }`), or
 work outside PwrAgent (`threadId: ""` with a `subject`). It is met only by
 `action: "mark_done"`, from the operator's **Mark Done…** or an agent, with
-an optional note. A finished turn, idle state, archive, or disconnection
-never marks it done. A peer's thread can only be `marked_done`; turn and PR
-milestones stay on the waiting thread's own instance.
+an optional note. A finished turn, idle state, or disconnection never marks
+it done. Settle and Archive do (see below). PR milestones stay on the
+waiting thread's own instance.
+
+### Waiting for a peer's turn
+
+Use `turn_completed` with an explicit backend, thread ID and
+`target: { scope: "remote", instanceId }` for a turn on a connected peer.
+Supply `turnId` to watch an exact turn. Otherwise registration pins the
+owner's active or latest turn, including a turn that finished before
+registration. Failure, interruption and cancellation follow the same
+failure policy as local turns. The worker has no sign-off step.
+When `send_message_to_thread` returns `queueStatus: "queued"`, its ID
+identifies the queue entry. Wait for the actual provider turn to start
+before registering, or arrange explicit sign-off with `marked_done`.
+
+The waiting owner subscribes to navigation for prerequisite threads and
+their owner-local ancestors before checking the pinned turns again.
+Ancestor settlement therefore reaches even a viewer with no sidebar open.
+Settlements and parent changes recheck only watched threads in the
+affected trays. A refresh retains known ancestor subscriptions if the
+owner read fails. Terminal invalidations, reconnects and gaps in a
+sequenced stream trigger a fresh `read_turn` through
+`backend.manageThreadDependencies`. The owner answers with turn IDs and
+statuses in provider order, the active ID, ancestor identities and any
+settle or archive state. A recent terminal event can precede provider
+replay. For rolling plans the requester supplies prior pins so the owner
+can page back to compare their order.
+
+The waiting owner restores subscriptions from durable waits at startup.
+Catch-up combines queued hints and shares reads of each pin. Hints
+arriving during a read start a new batch because the response may already
+be stale. When a read reveals a new ancestor, only unresolved turns need
+a second read after subscription. Up to four reads run per peer outside
+the local event queue. The coordinator checks the stored wait again before
+delivery. A failed pinned read gets one recovery attempt without polling.
+The prerequisite owner must support `thread_dependency_turns_v1`, Continue
+After, turn control, navigation and event subscriptions. An unavailable
+owner prevents registration. A later disconnect leaves the wait intact.
+
+### When a prerequisite thread is settled or archived
+
+Settle and Archive are the operator saying a thread is finished, and no wait
+keeps waiting on a thread that ended. Every condition naming a settled or
+archived thread on this instance is decided at once:
+
+| Condition | Decided as |
+| --- | --- |
+| `marked_done`, `turn_completed` | Met, with a note to check the outcome (`markedDoneBy: "settle"` or `"archive"`) |
+| `ci_passed`, `pr_attached`, `pr_merged`, `pr_terminal` | By the PR this owner last saw, by its remembered URL: a merged PR whose head passed CI meets `ci_passed`. A PR short of the milestone, or no PR, fails with `Settled before its PR passed CI` (or `Archived …`) |
+| `merge_build` | A merged PR keeps its build watched by URL; otherwise it fails as above |
+
+The PR's own status decides even after archive drops the thread's PR
+attachments, so a wait on merged, green PRs fires instead of reading
+`Waiting for a primary-workspace PR`. A failure caused by the thread ending
+is never one a CI repair can clear, so `onFailure: "wait"` does not keep it
+open. The waiting thread's own conditions follow its own rules: archiving it
+retires its waits, and Settle stops them. Peers' `marked_done` waits on a
+settled or archived thread are marked done through the owner, including for
+a peer that reconnects later. The owner checks archive and settle state
+whenever it evaluates a wait, so a restart, an archive the provider reported
+or a wait registered afterwards is decided the same way.
+
+### Telling the prerequisite thread
+
+A thread named by a `marked_done` condition does not see the wait unless
+something tells it. An orchestrator that hands work to new threads and then
+waits on them cannot rely on each worker loading the dependency tool. So the
+owner of the prerequisite thread tells it once, in its own transcript, with
+a notice labeled **PwrAgent System - Continue After**. Every waiting
+registration naming the thread that it has not been told about goes into one
+notice. Each line names the waiting thread and the exact
+`manage_thread_dependencies` call to make (`mark_done` with `dependencyId`,
+`conditionIndex`, `brief: true`, and `federationTarget` for a peer's wait),
+and the notice asks for a short note and a one-sentence reply.
+
+- **What it costs.** The notice starts a turn on the prerequisite thread, and
+  every request of that turn replays the thread's context. Cached input is
+  cheap; what counts is uncached input, which is the notice, the tool's
+  answer and the reply, plus the whole context if the provider's prompt
+  cache has gone cold. So the notice is short (about 250 tokens), `brief`
+  makes `mark_done` answer with only the marked wait, and a thread is told
+  only while its cache is warm: right after a completed turn, or within five
+  minutes of it (`DEPENDENCY_NOTICE_WARM_MS`). A colder thread is told after
+  its next turn. See [Notice cost](#notice-cost) for measurements.
+- **When.** After the thread's turn completes, on an idle, unlock or queue
+  event while it is still warm, and right after a registration names a
+  thread that is idle and warm.
+- **Only an idle thread whose latest turn completed.** A running turn, a lock,
+  an archive, a workspace move, a closed restart gate, or a latest turn that
+  failed or was interrupted answers busy, and nothing is recorded. A notice
+  never joins a running turn, and an interrupted thread stays stopped until
+  the operator resumes it. A paused project holds or drops the notice by its
+  wake-up policy, as it does a Continue After wake, and either counts as told.
+- **Once.** The notice is recorded as `notifiedAt` on that condition's
+  evidence, one commit per wait and prerequisite. Later turns, including the
+  turn the notice starts, tell nothing more. A wait that was marked done, and
+  a thread waiting on itself, are never told. A crash between the notice and
+  its record can tell the thread a second time.
+- **A peer's wait.** A wait on another machine that names a thread here with
+  `target` joins the same notice. The waiting machine asks this owner to
+  check that thread when it registers the wait (`check_notices`), and this
+  owner checks the waits a peer keeps on its threads when that peer
+  reconnects, so a thread that already finished its turn, or a wait made
+  while the machines were apart, is told if the thread is still warm. After
+  that, this owner looks up peers only when such a thread completes a turn,
+  from one listing per connected peer (the short-lived snapshot Settle and
+  the windows use); a turn of a thread no peer wait names costs no listing.
+  It then sends `record_notice` to the wait's owner, which records
+  `notifiedAt` the same way. The record is sent after the notice, outside
+  the coordinator's queue, and this owner also remembers in memory which
+  peer notices it sent, so a record the peer refuses or never receives does
+  not tell the thread again in this run. Only an owner that advertises
+  `thread_dependency_notices_v1` is asked or asks, and only the machine a
+  condition names may record its notice. A peer without the capability
+  keeps its wait untold. A `subject` is never told.
+- **A replaced wait.** A rolling re-registration that replaces a wait with
+  the same plan on later turns carries each `marked_done` prerequisite's Mark
+  Done, or else its notice, into the replacement in the registering
+  transaction. A worker is not asked again for a judgement it made, and is
+  not told again about a plan it was told about.
+
+The dialog's activity lines read each prerequisite thread at most once per
+ten seconds (`PREREQUISITE_ACTIVITY_TTL_MS`), sharing a read in flight, and
+any event for that thread drops its entry. A wave of N workers marking done
+while the dialog is open costs N reads, not one per worker per refresh.
+
+The notice does not replace a handoff prompt that says when to mark done;
+it covers the worker that was not told. A thread marks done only when its
+work is finished, never to acknowledge the notice. The rule is a model test,
+`thread-dependency-prerequisite-notice.property.test.ts`: once a named
+thread's latest turn completed and it is idle, unlocked and warm, it has been
+told about each waiting registration, and no registration tells it twice.
+`thread-dependency-peer-notice.property.test.ts` states the same rule for a
+peer's wait across registration, record loss, disconnects and reconnects,
+and `thread-dependency-rolling-notice.property.test.ts` for a plan that a
+rolling re-registration replaces, over the real SQLite store.
+
+#### Notice cost
+
+Measured on 2026-12-11 with read-only worker threads (about 28k tokens of
+Codex context and 90k of Claude context), each told seconds after its task
+turn ended, so its prompt cache was warm. Both workers marked the wait done
+correctly every time. "Before" is the first notice: a longer text, and a
+`mark_done` answer that listed every registration on the waiting thread with
+its plan. "After" is the notice described above, sent by the owner itself.
+
+| Notice turn | Model | Uncached input | Cached input | Output |
+| --- | --- | ---: | ---: | ---: |
+| Codex, before | gpt-6.1-terra | 17,357 | 129,792 | 254 |
+| Codex, after | gpt-6.2-sol | 5,054 | 119,808 | 757 |
+| Claude, before | Opus | 27,324 | 317,397 | 924 |
+| Claude, after | Opus | 10,970 | 257,723 | 619 |
+
+Claude Code loads PwrAgent's tools on demand, so a Claude thread first loads
+the `manage_thread_dependencies` definition with `ToolSearch` (about 3.6k
+tokens) before it can call `mark_done`. Codex lists its tools up front and
+skips that load. About 1k of each turn is the end of the previous turn,
+which the thread's next turn would pay anyway. A thread told after its cache
+went cold would pay its whole context uncached, which is why a cold thread
+waits for its next turn instead.
+
+### Holding a wait open
+
+A prerequisite thread that stops before its work is finished says why with
+`action: "hold"`: the same `dependencyId`, `conditionIndex` and
+`federationTarget` as `mark_done`, a required `note` of at most 500
+characters, and `blockedOn: "operator"` when only the operator can unblock
+it. Without it, the waiting thread and the operator see only "not marked
+done", and a child waiting on a review only the operator may start, while
+its parent waits on the child, deadlocks silently.
+
+- **Stored on the condition's evidence** as `hold: { note, blockedOn?,
+  heldBy, heldAt }`, beside `notifiedAt`. Re-evaluation keeps it; turn ends,
+  availability and notices never rewrite it.
+- **Never satisfies the wait.** A later hold replaces the earlier one; the
+  same hold again writes nothing. A rolling re-registration of the same plan
+  keeps the newest hold, as it keeps a notice record. `mark_done`, Settle and archive replace
+  the waiting evidence, so the hold ends with it. A finished prerequisite
+  or a wait no longer waiting refuses a hold.
+- **Across machines.** A hold on a peer's wait crosses like `mark_done`,
+  with `blockedOn` among the forwarded fields, but only to an owner that
+  advertises `thread_dependency_holds_v1`; an older owner is never sent one.
+- **Shown in Continue After** under the prerequisite's activity line: "Waiting
+  on you since 10:46 AM: …" when only the operator can unblock it, "Held
+  since 10:46 AM: …" otherwise.
+- **A Waiting on you card** on the waiting thread, for each prerequisite held
+  on the operator while the wait waits: "\<prerequisite\> is waiting on you",
+  with the hold's note. Its Mark done (`mark_dependency_done`) marks that
+  prerequisite done as the operator; Dismiss only hides it. The waiting
+  thread hosts it because the wait, and so the hold, lives with that thread's
+  owner, whichever machine the prerequisite runs on. Each card names one hold
+  (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
+  dismissed until the prerequisite holds on the operator again. A rolling
+  re-registration carries the hold into the replacement wait, whose new id
+  raises the card again. A lifted hold,
+  Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
+  from the wait's change notification; agents can neither raise nor edit one,
+  and messaging offers its Mark done under `message.reply`.
+- **In Attention.** The owner marks the waiting thread's row
+  `dependencyBlocked` (`operatorBlockedConsumers`), so it stays an Attention
+  member once read and through Snooze, under its own Waiting on you card row
+  and Directories filter, and its Continue After chip says "Waiting on you".
+  See [Attention lens](thread-navigation-rules.md#attention-lens). The card,
+  the row mark and the chip share one rule,
+  `threadDependencyOperatorHeldIndexes`.
+
+The rules are a model test, `thread-dependency-hold.property.test.ts`, over
+holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and
+`thread-dependency-hold-cards.test.ts` for the cards. The
+`thread-dependency-hold` write budget is one commit per changed hold, and
+`thread-dependency-hold-card` one commit to raise a card and one to withdraw
+it.
+
+When supervising a local child investigation, register `mode: "any"` with
+`marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report
+the child made before the wait existed. Record it with `mark_done` if the
+wait is still waiting. Ask the parent to read the
+child's report and verify outstanding work. One registration admits one
+reassessment whether the child reports first or its PR ends first. A strict
+sign-off stays on a separate `marked_done` wait, with its own merge hold if
+required.
 
 `holdMerge: true` refuses merging the waiting thread's PRs, and any PR
 attached to it, while the wait is waiting or ready. Merge cards and the
@@ -199,9 +420,27 @@ or on the add form when there is nothing to show. In the form, searching
 adds a prerequisite row per chosen thread, each with its own condition;
 threads already waiting on this one are not offered. **Instructions** are
 required. Active registrations show one line per prerequisite with its state
-and the registered plan, and finished ones collapse under **History**. The
+and the registered plan, and finished ones collapse under **History**. A
+local `marked_done` prerequisite that is not yet marked done shows its
+thread's activity. The dialog's `list` sets `includeActivity`, and only then
+does the owner read those threads; the result is never stored. A peer's
+prerequisite shows only `Not marked done · told at 10:42 PM` once its owner
+has told it:
+`Working · not marked done`, or `Idle since 10:41 PM · not marked done`,
+followed by `told at 10:42 PM` once PwrAgent has told that thread about the
+wait. An idle line means the work may be finished and not reported: use
+**Mark Done…**, or Settle or archive the prerequisite thread. The
 prerequisite thread lists its dependents under **Waiting on this thread**,
 and every change notifies the waiting thread and each prerequisite thread.
+
+A card whose prerequisites all show met but whose wait has not fired reads
+**All N met · Not resumed yet**, or **Not reminded yet** for a reminder. Any
+waiting or ready card says why its turn has not started: CI is being
+rechecked, the thread is in a turn, a delivery needs review, PR watches or
+background pull request status are off, a stack holds the PR, or PwrAgent is
+still starting. The owner keeps
+that reason in memory and adds it to list responses as `admission`; it is
+never stored, and a change to it notifies windows without a database write.
 
 Uncertain deliveries leave the card list for one **Delivery review** section
 above it. Claims are grouped by exact error, and each group prints its error
@@ -305,6 +544,7 @@ idle consumer, because it starts no turn.
 | `pr_attached` | A reviewable primary-workspace PR exists. Drafts remain pending. |
 | `ci_passed` | Fresh status for the current head reports passing checks with no checks still running, no conflict, and no draft. A merge alone does not prove CI passed. |
 | `pr_merged` | The selected PR merged. Closure without merging reports failure. |
+| `pr_terminal` | The selected primary-workspace PR merged or closed without merging. Either event satisfies the condition and its evidence identifies which occurred. The observation survives a reopen while delivery waits. |
 | `marked_done` | Someone sent `mark_done` for this condition. Nothing else satisfies it. |
 | `ci_run` | The run reached a milestone in `ciRun.on`: `approval_gate`, `job_failed` or `finished` (all three when omitted). A finished run always ends the wait. See below. |
 | `merge_build` | The PR merged and every check on its merge commit, on the branch it merged into, finished. Any failed check fails it. May name the waiting thread itself. See [Merge builds](#merge-builds). |
@@ -518,17 +758,26 @@ then for the build of the merge commit (the squash commit for a squash
 merge) on the branch it merged into. Until the merge it reads exactly as
 `pr_merged`. After it, the owner asks the forge once for the merge commit and
 base branch (`PullRequestTerminalDetails`, cached per merge) and reads every
-check on that commit from the main process, on the `ci_run` cadence: every
-30 s for ten minutes, then every 2 min. GitHub reads the latest check runs
+check on that commit from the main process every minute for ten minutes,
+then every 2 min. GitHub reads the latest check runs
 (up to 300) and the combined commit statuses; GitLab reads the pipelines for
 the commit on the target branch, one check each.
 
 The checks decide the outcome once none is queued or running:
 
 - Any failed check (failure, timed out, startup failure, action required,
-  error, or an unknown conclusion) fails the wait. The wake lists each failed
-  check with its link and asks the agent to investigate a combination with
-  earlier merges, fixing only in a new PR it was already authorized to make.
+  error, or an unknown conclusion) fails the wait. The notice groups linked
+  failed checks by GitHub Actions run when identified and lists checks whose
+  workflow is unknown. A settled failure can read one page of workflow runs
+  for that SHA through the shared read cache to add names and trigger events.
+  This lookup runs outside the serial polling loop and has 750 ms to enrich
+  the report before it uses the available job and run links. The commit checks
+  decide the outcome.
+- The wake asks the agent to verify aggregate checks against their linked job
+  evidence and report what failed in each run. If the PR head passed, the
+  agent compares the relevant workflow on the head, the observed target-branch
+  commit, and the previous target-branch build. It labels unconfirmed causes
+  as hypotheses and repairs only in a new PR it was already authorized to make.
 - Cancelled checks with nothing failed mean a newer push to the branch
   replaced the build. The owner then follows the build of the branch head,
   when that head contains the merge commit (GitHub's compare reports it
@@ -614,10 +863,27 @@ is never superseded. A different continuation, thread set, PR or delivery is
 an independent wait and is kept.
 
 The coordinator serializes local events and uses a SQLite compare-and-swap
-to claim delivery across instances sharing a profile. Busy consumers retain
-readiness; their terminal turn event retries admission after rechecking the
-prerequisites. CI continuations wait outside the send queue until the owner
-can start them with current evidence. Stack holds follow the PR that supplied
+to claim delivery across instances sharing a profile. Compatible wakes waiting
+together share one steer into the running turn, or one new turn when the
+provider cannot steer and the thread becomes idle. Each wait keeps its own
+queue entry and receipt. CI wakes recheck their stack and evidence at dispatch.
+If a head moves while queued, the owner withdraws just that member and
+reevaluates its wait. A quiet restart also returns saved CI wakes to the
+coordinator for validation because the queue cannot persist a live check.
+
+An active worker's open PR counts for `ci_passed` only on status read in
+the last minute. Archive stops polling the worker's PR. Admission rechecks
+the archive decision against the last known status, including a failure if
+the PR never passed. A restored worker again needs fresh status. A settled
+worker's open PR still needs a fresh read to decide the wait.
+PRs poll on their own cadences (150 s warm, 300 s cold, four times
+longer while every window is hidden), so a PR event finds the other PRs'
+reads older than that. When stale CI status is all that holds a wait the
+stored evidence would release, the owner asks the PR poller to read every
+`ci_passed` PR of that wait together, ahead of its cadence and even when
+iceboxed. One evaluation then sees them all fresh. Each wait asks at most
+once a minute. A hold on PR watches, owner startup or restart, or a
+confirmed busy refusal defers that request until the gate clears. Each forced read spends the PR poller's normal token budget. Stack holds follow the PR that supplied
 the evidence, including when another thread owns that PR. A held CI success
 also leaves failure-only waits active. Dependencies leave unrelated manual
 messages alone.
@@ -626,15 +892,14 @@ an active turn is a confirmed busy result, before `turn/start`. It retains the
 wait for an idle event. Transport errors and errors after sending `turn/start`
 remain uncertain and are never automatically retried.
 
-A busy refusal or a started continuation holds the consumer until its own
+A busy refusal holds the consumer until its own
 terminal or idle notification. The registry tracks only turns it started, so
 an active turn started elsewhere can refuse admission and its idle notification
 can be delayed or lost. The owner then confirms idle: the registry holds no
 turn for the thread, the thread is not locked, and the provider's thread read
 shows no turn in progress. The coordinator asks on a prerequisite's thread
 event, on `list` (opening Continue After), and on reconcile. It does not poll.
-After confirmation it evaluates the ready waits and admits at most one; the
-next waits for that turn to end.
+After confirmation it reevaluates ready waits for the same queue.
 
 Watching/ready registrations survive restart and reconcile through the
 provider protocol. Runtime code never reads Codex storage. An admitted turn
@@ -668,7 +933,14 @@ delivery costs four commits and approximately 62 KB for registration through
 its card (~6.2 MB/day at 100 reminders). The card and the delivered claim
 share one commit. A marked-done wait costs five commits and approximately
 70 KB from registration through Mark Done and its card (~3.5 MB/day at 50
-waits); only the operator's or an agent's Mark Done writes. A rolling
+waits); only the operator's or an agent's Mark Done writes. Telling a
+prerequisite thread about its wait is one more commit per wait and
+prerequisite, about 8 KB of WAL, and a busy answer, later turns and idle
+events write nothing (`thread-dependency-prerequisite-notice`; 300 told
+prerequisites a day is about 2.5 MB/day). A peer's `record_notice` costs the
+waiting thread's owner the same single commit, and a repeat writes nothing
+(`thread-dependency-peer-notice-record`). Reading prerequisite activity for
+the dialog writes nothing. A rolling
 re-registration that supersedes its older wait costs the same two commits as
 any registration: the insert and the retirement share one transaction
 (about 25 KB of WAL; 300 worker turns a day is about 7 MB/day, with or without

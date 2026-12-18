@@ -30,6 +30,28 @@ export function isUnitRunComplete({ reason, planned, finished, modules, collecte
   return true;
 }
 
+// A `running` report is the reporter's last progress write before the step
+// was killed, usually by its timeout. It can name failures in finished
+// modules, but a retry cannot clear modules that never ran, so this only
+// explains the failure.
+export function describeUnfinishedUnitRun(report, limit = 10) {
+  if (report?.reason !== "running" || !Array.isArray(report.suites) || !report.completion) return undefined;
+  const { plannedModules, finishedModules, elapsedMs, unfinishedModules = [] } = report.completion;
+  const failed = report.suites.flatMap((suite) => (suite.tests ?? [])
+    .filter((test) => test.state === "failed")
+    .map((test) => `${suite.project}: ${suite.file} — ${test.name}`));
+  const suiteErrors = report.suites.filter((suite) => suite.errors).map((suite) => `${suite.project}: ${suite.file}`);
+  const seconds = Number.isFinite(elapsedMs) ? ` after ${Math.round(elapsedMs / 1000)}s` : "";
+  const more = (count) => count > limit ? [`- … and ${count - limit} more`] : [];
+  return [
+    `The first unit run stopped before Vitest finished: the step timed out or the process was killed. Its last progress record${seconds} shows ${finishedModules} of ${plannedModules} modules finished.`,
+    `A retry cannot cover the ${unfinishedModules.length} module(s) that never ran, so this lane fails.`,
+    ...(failed.length ? [`Failed tests in finished modules (${failed.length}):`, ...failed.slice(0, limit).map((line) => `- ${line}`), ...more(failed.length)] : []),
+    ...(suiteErrors.length ? [`Modules with suite-level errors (${suiteErrors.length}):`, ...suiteErrors.slice(0, limit).map((line) => `- ${line}`), ...more(suiteErrors.length)] : []),
+    ...(unfinishedModules.length ? [`Unfinished modules (${unfinishedModules.length}):`, ...unfinishedModules.slice(0, limit).map(([project, file]) => `- ${project}: ${file}`), ...more(unfinishedModules.length)] : []),
+  ];
+}
+
 export function unitRetryNamePattern(tests) {
   return `^(?:${tests.map((test) => test.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`;
 }
@@ -45,20 +67,29 @@ export function planUnitRetry(report, budget) {
     if (suite.errors || !suite.project || !suite.file || !Array.isArray(suite.tests)) {
       throw new Error("A suite failed outside an individual test");
     }
+    const failedNames = new Set();
     for (const test of suite.tests) {
       if (!["passed", "failed", "skipped"].includes(test.state)) {
         throw new Error("The first run left an unfinished test");
       }
       if (test.state !== "failed") continue;
       if (!test.id || !test.name || ids.has(test.id)) throw new Error("Ambiguous test identity");
-      if (suite.tests.filter((candidate) => candidate.name === test.name).length !== 1) {
-        throw new Error(`Cannot select duplicate test name: ${test.name}`);
-      }
+      if (tests.length >= budget) throw new Error(`Cannot retry more than ${budget} failed tests (budget exceeded)`);
+      if (failedNames.has(test.name)) throw new Error(`Cannot select duplicate test name: ${test.name}`);
+      failedNames.add(test.name);
       ids.add(test.id);
       tests.push({ ...test, project: suite.project, file: suite.file });
     }
+    // The name filter must not also select a passing or skipped sibling.
+    if (failedNames.size) {
+      for (const test of suite.tests) {
+        if (test.state !== "failed" && failedNames.has(test.name)) {
+          throw new Error(`Cannot select duplicate test name: ${test.name}`);
+        }
+      }
+    }
   }
-  if (!tests.length || tests.length > budget) {
+  if (!tests.length) {
     throw new Error(`Cannot retry ${tests.length} failed tests (budget: ${budget})`);
   }
   return { tests };
@@ -72,8 +103,29 @@ export function verifyInitialUnitRun(report) {
     && report.suites.some((suite) => suite.tests.some((test) => test.state === "passed"));
 }
 
+/**
+ * Why the first attempt's Electron shutdown circuit forbids an E2E retry, or
+ * undefined when the retry may continue that circuit. The retry is seeded with
+ * this state, so the one abnormal close a run tolerates stays counted and one
+ * more abnormal close in the retry trips it. A force-kill in the current
+ * streak still refuses: Electron ignored a graceful close until the harness
+ * killed its process tree, and the runner may not be fit for another launch.
+ */
+export function shutdownRetryRefusal(state) {
+  if (state?.schemaVersion !== 1 || !Number.isInteger(state.consecutiveAbnormalCloses)
+    || state.consecutiveAbnormalCloses < 0 || typeof state.open !== "boolean") {
+    return "the circuit state is unreadable";
+  }
+  if (state.open) return "the circuit is open after consecutive abnormal closes";
+  // A state without the field may come from a fixture that did not record it.
+  if (state.consecutiveAbnormalCloses > 0 && state.forceKilledInStreak !== false) {
+    return "the current run of abnormal closes includes a force-killed close";
+  }
+  return undefined;
+}
+
 export function canRetryAfterShutdown(state) {
-  return state?.schemaVersion === 1 && state.consecutiveAbnormalCloses === 0 && state.open === false;
+  return shutdownRetryRefusal(state) === undefined;
 }
 
 export function groupUnitRetries(plan, report) {
@@ -134,17 +186,26 @@ export function verifyE2eRetry(plan, report) {
     && expected.size === 0;
 }
 
-export function verifyUnitRetry(plan, report) {
-  if (!report?.complete || report.shutdownComplete !== true || report.unhandledErrors !== 0 || !Array.isArray(report.suites)) return false;
-  const expected = new Set(plan.tests.map((test) => test.id));
-  const seen = new Set();
+export function unresolvedUnitTests(plan, report, status) {
+  if (report?.complete !== true || report.shutdownComplete !== true || report.unhandledErrors !== 0
+    || !Array.isArray(report.suites)) throw new Error("Unit retry did not finish cleanly");
+  const remaining = new Map(plan.tests.map((test) => [test.id, test]));
+  if (remaining.size !== plan.tests.length) throw new Error("Duplicate unit replay identity");
+  const failed = [];
   for (const suite of report.suites) {
-    if (suite.errors || !Array.isArray(suite.tests)) return false;
+    if (suite.errors !== 0 || !Array.isArray(suite.tests)) throw new Error("Unit retry suite failed");
     for (const test of suite.tests) {
       if (test.state === "skipped") continue;
-      if (!expected.has(test.id) || test.state !== "passed" || seen.has(test.id)) return false;
-      seen.add(test.id);
+      const expected = remaining.get(test.id);
+      if (!expected || expected.name !== test.name || expected.file !== suite.file || expected.project !== suite.project
+        || !["passed", "failed"].includes(test.state)) throw new Error("Unexpected test in unit retry");
+      remaining.delete(test.id);
+      if (test.state === "failed") failed.push(expected);
     }
   }
-  return seen.size === expected.size;
+  if (remaining.size) throw new Error("Unit retry missed selected tests");
+  if (status !== (failed.length ? 1 : 0) || report.reason !== (failed.length ? "failed" : "passed")) {
+    throw new Error("Unit retry process and test results disagree");
+  }
+  return failed;
 }

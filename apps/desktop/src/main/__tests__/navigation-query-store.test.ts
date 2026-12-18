@@ -1036,7 +1036,7 @@ it("keeps both owner cursors when only Git proofs exceed the shared generation b
   expect(size()).toBe(16 * 1024 * 1024);
   const index = createNavigationQuerySnapshot(raw);
   const store = new NavigationQueryStore();
-  const read = (scopeKey: string, cursor?: string) => store.readPage({ request: { ...query, cursor }, scopeKey, loadIndex: async () => index });
+  const read = (scopeKey: string, cursor?: string) => store.readPage({ incremental: true, request: { ...query, cursor }, scopeKey, loadIndex: async () => index });
   const first = await read("first");
   const second = await read("second");
   for (const [scope, page] of [["first", first], ["second", second]] as const) {
@@ -1046,6 +1046,19 @@ it("keeps both owner cursors when only Git proofs exceed the shared generation b
     expect(next.countsRevision).toBe(page.countsRevision);
     expect(next.directoryGitProof).toBeUndefined();
   }
+});
+
+it("keeps both Git dependencies when two directory keys supply the same linked path", async () => {
+  const row = thread("1");
+  row.linkedDirectories = [{ id: "1", kind: "local", label: "Project", path: "/checkout" }];
+  const data = snapshot([row]);
+  data.directories = ["a", "b"].map((key) => ({ key, label: key, kind: "directory", path: "/checkout",
+    needsAttentionCount: 0, threadKeys: key === "a" ? ["codex:1"] : [] }));
+  const index = createNavigationQuerySnapshot({ ...data, coverage: { state: "complete" } });
+  const page = await new NavigationQueryStore().readPage({ scopeKey: "owner", loadIndex: async () => index,
+    request: request({ inventory: "owner", query: { kind: "directory", directoryKey: "a" } }) });
+  expect(page.entries).toHaveLength(1);
+  expect(page.directoryGitProof?.directories.map(([key]) => key)).toEqual(["a", "b"]);
 });
 
 it("keeps directory Git dependencies immutable across an owner cursor", async () => {
@@ -1094,7 +1107,7 @@ it.each([
   const canonical = JSON.stringify(overflow ? expected : { ...expected, viewerRowOwners: [] });
   expect(Buffer.byteLength(canonical)).toBeLessThanOrEqual(limit);
   const store = new NavigationQueryStore();
-  const read = (cursor?: string) => store.readPage({ request: { ...query, cursor }, scopeKey: "viewer", loadIndex: async () => index,
+  const read = (cursor?: string) => store.readPage({ incremental: deferredPr, request: { ...query, cursor }, scopeKey: "viewer", loadIndex: async () => index,
     ...(deferredPr ? { pullRequests: { read: async () => [[]], verify: async () => [] } } : {}) });
   const first = await read();
   expect(first.entries).toHaveLength(1);

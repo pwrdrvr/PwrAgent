@@ -1,10 +1,21 @@
+import {
+  commonTranscriptPrefixLength,
+  isRecordedTranscriptAppend,
+  registerTranscriptTurnScanner,
+  transcriptArrayView,
+} from "./transcript-append";
 import type {
   AppServerReadThreadResponse,
+  AppServerThreadActivityDetail,
+  AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
+import { applyCorrespondenceRevision, isCorrespondenceEntry } from "./transcript-correspondence";
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { mergeDetailOutputFiles } from "../features/thread-detail/live-transcript-activity";
 import { isTurnAnswer, lateWorkBelongsAboveAnswer } from "../features/thread-detail/turn-answer-placement";
 import {
   addTranscriptReviewSegmentToIndex,
@@ -18,6 +29,7 @@ import {
 } from "./transcript-review-presentation";
 
 export type TranscriptHistoryPage = {
+  ordinal: number;
   entries: AppServerThreadEntry[];
   entryCount: number;
   messageCount: number;
@@ -29,14 +41,13 @@ export type TranscriptHistoryPage = {
 };
 
 export type LoadedTranscriptHistory = {
+  activityRevision: number;
   entryCount: number;
   messageCount: number;
   newestPage?: TranscriptHistoryPage;
   oldestPage?: TranscriptHistoryPage;
   newestPromptPage?: TranscriptHistoryPage;
   oldestPromptPage?: TranscriptHistoryPage;
-  previous?: LoadedTranscriptHistory;
-  appendedPage?: TranscriptHistoryPage;
   pagination: AppServerReadThreadResponse["replay"]["pagination"];
 };
 
@@ -67,13 +78,16 @@ export type TranscriptHistoryIndex = {
   warmMessageIds: Set<string>;
   warmEntryOverrides: Map<string, TranscriptRevision<AppServerThreadEntry>>;
   warmMessageOverrides: Map<string, TranscriptRevision<AppServerThreadMessage>>;
+  correspondenceById: Map<string, AppServerThreadMessageEntry>;
   warmRevisionVersion: number;
   activityRevision: number;
-  promptsById: Map<string, AppServerThreadMessageEntry>;
+  promptsById: Map<string, { prompt: AppServerThreadMessageEntry; page: TranscriptHistoryPage }>;
   promptsByTurn: Map<string, AppServerThreadMessageEntry[]>;
   retainedEntryPlacements: Map<string, CachedRetainedEntryPlacement>;
   review: TranscriptReviewHistoryIndex;
   turnPages: Map<string, TranscriptHistoryTurnPage[]>;
+  /** Built only for turns that receive a file after archival. */
+  fileCallLocations: Map<string, Map<string, { row: AppServerThreadActivityEntry; position: number }>>;
 };
 
 export function createTranscriptHistoryIndex(): TranscriptHistoryIndex {
@@ -84,6 +98,7 @@ export function createTranscriptHistoryIndex(): TranscriptHistoryIndex {
     warmMessageIds: new Set(),
     warmEntryOverrides: new Map(),
     warmMessageOverrides: new Map(),
+    correspondenceById: new Map(),
     warmRevisionVersion: 0,
     activityRevision: 0,
     promptsById: new Map(),
@@ -91,6 +106,7 @@ export function createTranscriptHistoryIndex(): TranscriptHistoryIndex {
     retainedEntryPlacements: new Map(),
     review: createTranscriptReviewHistoryIndex(),
     turnPages: new Map(),
+    fileCallLocations: new Map(),
   };
 }
 
@@ -98,6 +114,47 @@ function transcriptRevisionAt<T>(revisions: ReadonlyMap<string, TranscriptRevisi
   let revision = revisions.get(id);
   while (revision && revision.version > version) revision = revision.previous;
   return revision?.value;
+}
+
+/** Apply a late completion in its archived slot, using the same versioned overrides as warm page revisions. */
+export function reviseArchivedOutputFiles(
+  history: LoadedTranscriptHistory,
+  index: TranscriptHistoryIndex,
+  turnId: string,
+  detail: AppServerThreadActivityDetail,
+): LoadedTranscriptHistory | undefined {
+  const pages = index.turnPages.get(turnId);
+  if (!pages) return;
+  let locations = index.fileCallLocations.get(turnId);
+  if (!locations) {
+    locations = new Map();
+    for (const { page, entryIndexes } of pages) {
+      for (const entryIndex of entryIndexes) {
+        const original = page.entries[entryIndex]!;
+        const row = index.warmEntryOverrides.get(original.id)?.value ?? original;
+        if (row.type !== "activity") continue;
+        for (const [position, item] of row.details.entries()) {
+          if (!locations.has(item.id)) locations.set(item.id, { row, position });
+        }
+      }
+    }
+    index.fileCallLocations.set(turnId, locations);
+  }
+  const location = locations.get(detail.id);
+  if (!location) return;
+  const previous = index.warmEntryOverrides.get(location.row.id);
+  const row = previous?.value ?? location.row;
+  if (row.type !== "activity" || row.turn?.id !== turnId || row.details[location.position]?.id !== detail.id) return;
+  const oldDetail = row.details[location.position]!;
+  const updated = mergeDetailOutputFiles(oldDetail, detail);
+  if (updated !== oldDetail) {
+    const details = row.details.slice();
+    details[location.position] = updated;
+    const revised = { ...row, details, ...summarizeActivityLifecycle(details) };
+    index.warmEntryOverrides.set(row.id, { value: revised, previous, version: ++index.warmRevisionVersion });
+    index.activityRevision++;
+  }
+  return history.activityRevision === index.activityRevision ? history : { ...history, activityRevision: index.activityRevision };
 }
 
 function messagesForEntries(
@@ -158,31 +215,44 @@ export function appendTranscriptHistoryPage(params: TranscriptHistoryPageInput):
 
 function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "older" | "newer"): LoadedTranscriptHistory {
   const tailEntryIds = new Set(params.tailEntries.map((entry) => entry.id));
+  const correspondence = params.index.correspondenceById;
   if (position === "newer") {
     const revisions = params.page.replay.entries.filter((entry) => params.index.entryIds.has(entry.id) && !tailEntryIds.has(entry.id));
     if (revisions.length > 0) {
       // Record only the touched IDs. An existing view captures its revision
       // version, so later updates need no copies of its historical overrides.
       const version = ++params.index.warmRevisionVersion;
-      for (const entry of revisions) {
-        if (entry.type === "activity") params.index.activityRevision++;
+      const updated = revisions.map((entry) => {
+        const original = correspondence.get(entry.id);
+        if (entry.type !== "message" || !original) return entry;
+        const latest = params.index.warmEntryOverrides.get(entry.id)?.value;
+        return applyCorrespondenceRevision(latest?.type === "message" ? latest : original, entry, true);
+      });
+      for (const entry of updated) {
+        if (entry.type === "activity") {
+          params.index.activityRevision++;
+          // An owner revision can regroup or reorder calls in this turn.
+          if (entry.turn?.id) params.index.fileCallLocations.delete(entry.turn.id);
+          else params.index.fileCallLocations.clear();
+        }
         params.index.warmEntryIds.add(entry.id);
         const entries = params.index.warmEntryOverrides;
         entries.set(entry.id, { value: entry, version, previous: entries.get(entry.id) });
       }
-      const revisedMessages = messagesForEntries(revisions, params.page.replay.messages);
+      const revisedMessages = messagesForEntries(updated,
+        params.page.replay.messages.filter((message) => !correspondence.has(message.id)));
       for (const message of revisedMessages) {
         if (!params.index.messageIds.has(message.id)) continue;
         params.index.warmMessageIds.add(message.id);
         const messages = params.index.warmMessageOverrides;
         messages.set(message.id, { value: message, version, previous: messages.get(message.id) });
       }
-      reviseArchivedAssistantReviewEvidence(params.index.review, revisions, revisedMessages);
+      reviseArchivedAssistantReviewEvidence(params.index.review, updated, revisedMessages);
     }
   }
   const entries = params.page.replay.entries.filter(
     (entry) =>
-      !tailEntryIds.has(entry.id)
+      (!tailEntryIds.has(entry.id) || isCorrespondenceEntry(entry))
       && !params.index.entryIds.has(entry.id),
   );
   const prompts: AppServerThreadMessageEntry[] = [];
@@ -191,11 +261,12 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
 
   for (const entry of entries) {
     params.index.entryIds.add(entry.id);
-    if (position === "newer") params.index.warmEntryIds.add(entry.id);
+    if (isCorrespondenceEntry(entry)) correspondence.set(entry.id, entry);
+    if (position === "newer" || correspondence.has(entry.id)) params.index.warmEntryIds.add(entry.id);
   }
   for (const message of messages) {
     params.index.messageIds.add(message.id);
-    if (position === "newer") params.index.warmMessageIds.add(message.id);
+    if (position === "newer" || correspondence.has(message.id)) params.index.warmMessageIds.add(message.id);
   }
   addTranscriptReviewSegmentToIndex(
     params.index.review, reviewSummary, position,
@@ -208,9 +279,9 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
   let newestPage = params.history?.newestPage;
   let newestPromptPage = params.history?.newestPromptPage;
   let oldestPromptPage = params.history?.oldestPromptPage;
-  let appendedPage: TranscriptHistoryPage | undefined;
   if (entries.length > 0) {
     const page: TranscriptHistoryPage = {
+      ordinal: position === "newer" ? (newestPage?.ordinal ?? -1) + 1 : (oldestPage?.ordinal ?? 1) - 1,
       entries,
       entryCount: entries.length,
       messageCount: messages.length,
@@ -224,7 +295,6 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       if (newestPage) newestPage.newerPage = page;
       newestPage = page;
       oldestPage ??= page;
-      appendedPage = page;
     } else {
       page.newerPage = oldestPage;
       if (oldestPage) oldestPage.olderPage = page;
@@ -243,7 +313,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       }
       const promptsByTurn = new Map<string, AppServerThreadMessageEntry[]>();
       for (const prompt of prompts) {
-        params.index.promptsById.set(prompt.id, prompt);
+        params.index.promptsById.set(prompt.id, { prompt, page });
         if (!prompt.turn?.id) continue;
         const byTurn = promptsByTurn.get(prompt.turn.id) ?? [];
         byTurn.push(prompt);
@@ -267,6 +337,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       entryIndexesByTurn.set(turnId, entryIndexes);
     });
     for (const [turnId, entryIndexes] of entryIndexesByTurn) {
+      params.index.fileCallLocations.delete(turnId);
       const turnPages = params.index.turnPages.get(turnId) ?? [];
       // The insertion helper visits the oldest page first.
       if (position === "newer") turnPages.unshift({ entryIndexes, page });
@@ -276,13 +347,13 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
   }
 
   return {
+    activityRevision: params.index.activityRevision,
     entryCount: previousEntryCount + entries.length,
     messageCount: previousMessageCount + messages.length,
     newestPage,
     oldestPage,
     newestPromptPage,
     oldestPromptPage,
-    ...(appendedPage ? { previous: params.history, appendedPage } : {}),
     pagination: position === "newer" && params.history ? params.history.pagination : params.page.replay.pagination,
   };
 }
@@ -484,13 +555,6 @@ function readSegmentedIndex<T extends { id: string }>(
   return undefined;
 }
 
-function isArrayIndex(property: PropertyKey): property is string {
-  return (
-    typeof property === "string"
-    && /^(?:0|[1-9]\d*)$/u.test(property)
-  );
-}
-
 /**
  * Presents linked pages as the array shape the rest of the renderer already
  * consumes. Length reads and newest-window slices stay lazy; an operation
@@ -505,130 +569,97 @@ function createSegmentedArray<T extends { id: string }>(
     - source.excludedHistoryIds.size
     + source.tail.length
     - (source.excludedTailIds?.size ?? 0);
-  const target = new Array<T>(length);
   let materialized: T[] | undefined;
   const materialize = (): T[] => {
     materialized ??= [...iterateSegmentedArray(source)];
     return materialized;
   };
 
-  const proxy = new Proxy(target, {
-    deleteProperty: () => false,
-    get: (_target, property) => {
-      if (property === Symbol.iterator || property === "values") {
-        return () => materialized?.values() ?? iterateSegmentedArray(source);
-      }
-      if (property === "entries") {
-        return function* entries(): Generator<[number, T]> {
-          let index = 0;
-          for (const item of iterateSegmentedArray(source)) {
-            yield [index, item];
-            index += 1;
-          }
-        };
-      }
-      if (property === "keys") {
-        return function* keys(): Generator<number> {
-          for (let index = 0; index < length; index += 1) {
-            yield index;
-          }
-        };
-      }
-      if (property === "slice") {
-        return (start?: number, end?: number) =>
-          materialized?.slice(start, end)
-          ?? segmentedSlice(source, length, start, end);
-      }
-      if (property === "at") {
-        return (index: number) => {
-          const normalizedIndex = index < 0
-            ? length + Math.trunc(index)
-            : Math.trunc(index);
-          return materialized?.at(normalizedIndex)
-            ?? readSegmentedIndex(source, normalizedIndex, length);
-        };
-      }
-      if (
-        property === "concat"
-        || property === "every"
-        || property === "filter"
-        || property === "find"
-        || property === "findIndex"
-        || property === "findLast"
-        || property === "findLastIndex"
-        || property === "flat"
-        || property === "flatMap"
-        || property === "forEach"
-        || property === "includes"
-        || property === "indexOf"
-        || property === "join"
-        || property === "lastIndexOf"
-        || property === "map"
-        || property === "reduce"
-        || property === "reduceRight"
-        || property === "some"
-        || property === "toLocaleString"
-        || property === "toString"
-      ) {
-        return (...args: unknown[]) => {
-          const method = Reflect.get(materialize(), property) as (
-            ...methodArgs: unknown[]
-          ) => unknown;
-          return method.apply(materialize(), args);
-        };
-      }
-      if (property === "toJSON") {
-        return () => materialize();
-      }
-      if (
-        property === "copyWithin"
-        || property === "fill"
-        || property === "pop"
-        || property === "push"
-        || property === "reverse"
-        || property === "shift"
-        || property === "sort"
-        || property === "splice"
-        || property === "unshift"
-      ) {
-        return () => {
-          throw new TypeError("Transcript entry views are read-only");
-        };
-      }
-      if (isArrayIndex(property)) {
-        // Existing renderer searches walk this array backwards with numeric
-        // indexing. Materialize on the first indexed read so that one scan is
-        // O(n) rather than traversing the page chain once per entry (O(n²)).
-        return materialize()[Number(property)];
-      }
-      return Reflect.get(target, property, proxy);
-    },
-    getOwnPropertyDescriptor: (_target, property) => {
-      if (isArrayIndex(property) && Number(property) < length) {
-        return {
-          configurable: true,
-          enumerable: true,
-          value: materialize()[Number(property)],
-          writable: false,
-        };
-      }
-      return Reflect.getOwnPropertyDescriptor(target, property);
-    },
-    has: (_target, property) =>
-      isArrayIndex(property)
-        ? Number(property) < length
-        : Reflect.has(target, property),
-    ownKeys: () => {
-      materialize();
-      return [
-        ...Array.from({ length }, (_value, index) => String(index)),
-        "length",
-      ];
-    },
-    set: () => false,
+  // Numeric scans materialize once instead of traversing the page chain for
+  // each index. Tail slices and iteration use the page-aware methods below.
+  return transcriptArrayView(length, index => materialize()[index], property => {
+    if (property === Symbol.iterator || property === "values") {
+      return () => materialized?.values() ?? iterateSegmentedArray(source);
+    }
+    if (property === "entries") {
+      return function* entries(): Generator<[number, T]> {
+        let index = 0;
+        for (const item of iterateSegmentedArray(source)) {
+          yield [index, item];
+          index += 1;
+        }
+      };
+    }
+    if (property === "keys") {
+      return function* keys(): Generator<number> {
+        for (let index = 0; index < length; index += 1) {
+          yield index;
+        }
+      };
+    }
+    if (property === "slice") {
+      return (start?: number, end?: number) =>
+        materialized?.slice(start, end)
+        ?? segmentedSlice(source, length, start, end);
+    }
+    if (property === "at") {
+      return (index: number) => {
+        const normalizedIndex = index < 0
+          ? length + Math.trunc(index)
+          : Math.trunc(index);
+        return materialized?.at(normalizedIndex)
+          ?? readSegmentedIndex(source, normalizedIndex, length);
+      };
+    }
+    if (
+      property === "concat"
+      || property === "every"
+      || property === "filter"
+      || property === "find"
+      || property === "findIndex"
+      || property === "findLast"
+      || property === "findLastIndex"
+      || property === "flat"
+      || property === "flatMap"
+      || property === "forEach"
+      || property === "includes"
+      || property === "indexOf"
+      || property === "join"
+      || property === "lastIndexOf"
+      || property === "map"
+      || property === "reduce"
+      || property === "reduceRight"
+      || property === "some"
+      || property === "toLocaleString"
+      || property === "toString"
+    ) {
+      return (...args: unknown[]) => {
+        const method = Reflect.get(materialize(), property) as (
+          ...methodArgs: unknown[]
+        ) => unknown;
+        return method.apply(materialize(), args);
+      };
+    }
+    if (property === "toJSON") {
+      return () => materialize();
+    }
+    if (
+      property === "copyWithin"
+      || property === "fill"
+      || property === "pop"
+      || property === "push"
+      || property === "reverse"
+      || property === "shift"
+      || property === "sort"
+      || property === "splice"
+      || property === "unshift"
+    ) {
+      return () => {
+        throw new TypeError("Transcript entry views are read-only");
+      };
+    }
+    return undefined;
   });
-
-  return proxy;
 }
 
 function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: ReadonlySet<string>) {
@@ -643,12 +674,14 @@ function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: Re
 }
 
 export type SegmentedTranscriptDisplay = {
+  appendSource?: HistoryAppendSource;
   history: LoadedTranscriptHistory;
   tail: readonly AppServerThreadEntry[];
   activityRevision: number;
   historicalActivityOverlays: readonly AppServerThreadEntry[];
   entriesForPage: (page: TranscriptHistoryPage) => Iterable<AppServerThreadEntry>;
   entriesForTurn: (turnId: string | undefined) => Iterable<AppServerThreadEntry>;
+  promptsNewestFirst: () => Iterable<AppServerThreadMessageEntry>;
   latestPrompt: (predicate?: (entry: AppServerThreadMessageEntry) => boolean) => AppServerThreadMessageEntry | undefined;
   hasRewindablePrompt: (allowUnbound: boolean) => boolean;
   isFirstPrompt: (id: string, allowUnbound: boolean) => boolean;
@@ -658,6 +691,90 @@ const displaySegments = new WeakMap<readonly unknown[], SegmentedTranscriptDispl
 
 export function segmentedTranscriptDisplay(entries: readonly unknown[]): SegmentedTranscriptDisplay | undefined {
   return displaySegments.get(entries);
+}
+
+/** Traverse loaded prompts without flattening archived pages or scanning their non-prompt rows. */
+export function* transcriptPromptsNewestFirst(
+  entries: readonly AppServerThreadEntry[],
+): Iterable<AppServerThreadMessageEntry> {
+  const display = segmentedTranscriptDisplay(entries);
+  if (display) {
+    yield* display.promptsNewestFirst();
+    return;
+  }
+  for (let position = entries.length - 1; position >= 0; position -= 1) {
+    const entry = entries[position]!;
+    if (isTranscriptPrompt(entry)) yield entry;
+  }
+}
+
+// Only clean history views participate. Review exclusions, retained artifacts,
+// and live overrides can all change the middle while the ends stay identical.
+type HistoryAppendSource = {
+  index: TranscriptHistoryIndex;
+  history: LoadedTranscriptHistory;
+  revision: number;
+  tail: readonly AppServerThreadEntry[];
+};
+
+// A render can skip several owner publications, including metadata-only pages.
+// Certify ancestry on the actual page chain and visit only the appended pages.
+export function appendedTranscriptPages(before: LoadedTranscriptHistory, after: LoadedTranscriptHistory) {
+  if (after.oldestPage !== before.oldestPage || after.entryCount < before.entryCount) return;
+  const pages: TranscriptHistoryPage[] = [];
+  let page = after.newestPage;
+  while (page !== before.newestPage) {
+    if (!page || (before.newestPage && page.ordinal <= before.newestPage.ordinal)) return;
+    pages.push(page);
+    page = page.olderPage;
+  }
+  return pages.reverse();
+}
+
+export function isTranscriptAppend(base: readonly unknown[], result: readonly unknown[]): boolean {
+  if (isRecordedTranscriptAppend(base, result)) return true;
+  if (result.length <= base.length) return false;
+  const before = segmentedTranscriptDisplay(base)?.appendSource;
+  const after = segmentedTranscriptDisplay(result)?.appendSource;
+  if (!before || !after || before.index !== after.index || before.revision !== after.revision) return false;
+  const pages = appendedTranscriptPages(before.history, after.history);
+  if (!pages) return false;
+  if (!pages.length && isRecordedTranscriptAppend(before.tail, after.tail)) return true;
+  // Promotion must preserve every old warm object, including rows that
+  // crossed different page boundaries or remained in the new warm tail.
+  let offset = 0;
+  for (const page of pages) {
+    for (const entry of page.entries) {
+      if (offset === before.tail.length) return true;
+      if (before.tail[offset++] !== entry) return false;
+    }
+  }
+  for (let i = offset; i < before.tail.length; i++) {
+    if (before.tail[i] !== after.tail[i - offset]) return false;
+  }
+  return true;
+}
+
+export function isTranscriptTailRevision(
+  base: readonly unknown[],
+  result: readonly unknown[],
+): boolean {
+  if (base.length === 0 || result.length !== base.length) return false;
+  if (commonTranscriptPrefixLength(base, result) >= base.length - 1) return true;
+  const before = segmentedTranscriptDisplay(base)?.appendSource;
+  const after = segmentedTranscriptDisplay(result)?.appendSource;
+  if (
+    !before
+    || !after
+    || before.index !== after.index
+    || before.revision !== after.revision
+    || before.history !== after.history
+    || before.tail.length === 0
+    || before.tail.length !== after.tail.length
+  ) {
+    return false;
+  }
+  return commonTranscriptPrefixLength(before.tail, after.tail) >= before.tail.length - 1;
 }
 
 export function combineTranscriptEntries(
@@ -682,6 +799,13 @@ export function combineTranscriptEntries(
   );
   const warmOverrides = index.warmEntryOverrides;
   const warmRevisionVersion = index.warmRevisionVersion;
+  for (const [id, tailRevision] of revisions) {
+    const historical = index.correspondenceById.get(id);
+    if (historical && tailRevision.type === "message") {
+      const warmRevision = transcriptRevisionAt(warmOverrides, id, warmRevisionVersion);
+      revisions.set(id, applyCorrespondenceRevision(warmRevision?.type === "message" ? warmRevision : historical, tailRevision, true));
+    }
+  }
   const historyInsertions = placeRetainedArtifactsInHistory(
     retainedEntries,
     index,
@@ -711,27 +835,50 @@ export function combineTranscriptEntries(
   };
   const entries = createSegmentedArray(source);
   const visibleTail = insertedEntryIds.size ? tail.filter((entry) => !insertedEntryIds.has(entry.id)) : tail;
+  const oldest = history.oldestPage.ordinal;
+  const newest = history.newestPage!.ordinal;
+  const includesPage = (page: TranscriptHistoryPage) => oldest <= page.ordinal && page.ordinal <= newest;
   const visiblePrompt = (prompt: AppServerThreadMessageEntry) => {
-    if (excludedHistoryIds.has(prompt.id)) return undefined;
+    if (excludedHistoryIds.size && excludedHistoryIds.has(prompt.id)) return undefined;
     const resolved = source.itemOverrides?.get(prompt.id) ?? prompt;
     return isTranscriptPrompt(resolved) ? resolved : undefined;
   };
-  const latestPrompt: SegmentedTranscriptDisplay["latestPrompt"] = (predicate) => {
-    const live = visibleTail.findLast((entry): entry is AppServerThreadMessageEntry =>
-      isTranscriptPrompt(entry) && (!predicate || predicate(entry)));
-    if (live) return live;
+  const promptsNewestFirst = function* (): Iterable<AppServerThreadMessageEntry> {
+    for (let position = visibleTail.length - 1; position >= 0; position -= 1) {
+      const entry = visibleTail[position]!;
+      if (isTranscriptPrompt(entry)) yield entry;
+    }
     let page = history.newestPromptPage;
     while (page) {
       for (let position = page.prompts.length - 1; position >= 0; position--) {
         const prompt = visiblePrompt(page.prompts[position]!);
-        if (prompt && (!predicate || predicate(prompt))) return prompt;
+        if (prompt) yield prompt;
       }
       if (page === history.oldestPromptPage) break;
       page = page.olderPromptPage;
     }
+  };
+  const latestPrompt: SegmentedTranscriptDisplay["latestPrompt"] = (predicate) => {
+    for (const prompt of promptsNewestFirst()) {
+      if (!predicate || predicate(prompt)) return prompt;
+    }
     return undefined;
   };
+  const entriesForTurn: SegmentedTranscriptDisplay["entriesForTurn"] = function* (turnId) {
+    for (const entry of visibleTail) if (!turnId || entry.turn?.id === turnId) yield entry;
+    if (!turnId) return;
+    const pages = index.turnPages.get(turnId) ?? [];
+    for (const { page, entryIndexes } of pages) {
+      if (!includesPage(page)) continue;
+      for (const position of entryIndexes) {
+        const entry = page.entries[position]!;
+        if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
+      }
+    }
+  };
   displaySegments.set(entries, {
+    appendSource: !excludedHistoryIds.size && !insertedEntryIds.size && !revisions.size && !presentation?.historyEntryOverrides.size
+      ? { history, index, revision: warmRevisionVersion, tail: tailEntries } : undefined,
     history,
     tail: visibleTail,
     activityRevision: index.activityRevision,
@@ -742,17 +889,8 @@ export function combineTranscriptEntries(
         if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
       }
     },
-    *entriesForTurn(turnId) {
-      for (const entry of visibleTail) if (!turnId || entry.turn?.id === turnId) yield entry;
-      if (!turnId) return;
-      const pages = index.turnPages.get(turnId) ?? [];
-      for (const { page, entryIndexes } of pages) {
-        for (const position of entryIndexes) {
-          const entry = page.entries[position]!;
-          if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
-        }
-      }
-    },
+    entriesForTurn,
+    promptsNewestFirst,
     latestPrompt,
     hasRewindablePrompt: (allowUnbound) => allowUnbound
       ? Boolean(latestPrompt())
@@ -761,15 +899,17 @@ export function combineTranscriptEntries(
     isFirstPrompt(id, allowUnbound) {
       const live = visibleTail.find((entry): entry is AppServerThreadMessageEntry => entry.id === id && isTranscriptPrompt(entry));
       const historical = index.promptsById.get(id);
-      const candidate = live ?? (historical && visiblePrompt(historical));
+      const candidate = live ?? (historical && includesPage(historical.page) && visiblePrompt(historical.prompt));
       if (!candidate) return false;
       const turnId = candidate.turn?.id;
       if (!turnId) return allowUnbound;
-      const firstHistorical = index.promptsByTurn.get(turnId)?.find((entry) => visiblePrompt(entry)?.turn?.id === turnId);
+      const firstHistorical = index.promptsByTurn.get(turnId)?.find(entry =>
+        includesPage(index.promptsById.get(entry.id)!.page) && visiblePrompt(entry)?.turn?.id === turnId);
       if (firstHistorical) return firstHistorical.id === id;
       return visibleTail.find((entry) => isTranscriptPrompt(entry) && entry.turn?.id === turnId)?.id === id;
     },
   });
+  registerTranscriptTurnScanner(entries, entriesForTurn);
   return entries;
 }
 
@@ -1025,6 +1165,13 @@ export function combineTranscriptMessages(
   );
   const warmOverrides = index.warmMessageOverrides;
   const warmRevisionVersion = index.warmRevisionVersion;
+  for (const [id, live] of revisions) {
+    const historical = index.correspondenceById.get(id);
+    if (historical) {
+      const stored = transcriptRevisionAt(warmOverrides, id, warmRevisionVersion);
+      revisions.set(id, applyCorrespondenceRevision(stored ?? historical, live, true));
+    }
+  }
   return createSegmentedArray({
     excludedHistoryIds,
     historyCount: history.messageCount,

@@ -1,3 +1,61 @@
+import { eligibleEmbeddingKey, embeddingConfigurationId, resolveEmbeddingSettings } from "../embeddings/embedding-config";
+import { randomBytes } from "node:crypto";
+import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
+import {
+  API_KEY_FEATURE_META,
+  API_KEY_MAX_COUNT,
+  apiKeySecretName,
+  compatibleFeaturesForProvider,
+  defaultAllowedFeaturesForProvider,
+  computeApiKeySha256Prefix,
+  deriveApiKeyFingerprint,
+  detectApiKeyProvider,
+  detectJwtExpiresAt,
+  evaluateApiKeyEligibility,
+  filterAllowedFeaturesForProvider,
+  isApiKeyProvider,
+  isApiKeySecretName,
+  normalizeApiKeyExpiresAt,
+  suggestApiKeyName,
+  validateApiKeyBaseUrl,
+  validateApiKeyName,
+  validateApiKeyNote,
+  validateApiKeyRawValue,
+  validateOpenAiDashboardId,
+  type ApiKeyFeatureId,
+  type ApiKeyLastAuthError,
+  type ApiKeyProvider,
+  type ApiKeyRecord,
+  type DesktopApiKeySnapshotEntry,
+  type DesktopApiKeysSnapshot,
+  type LegacyApiKeySlotStatus,
+} from "@pwragent/shared/api-keys";
+import {
+  buildBindFeaturesPatch,
+  buildClearInvalidBindingsPatch,
+  collectApiKeyBindings,
+  indexApiKeyBindings,
+} from "./api-key-vault-helpers";
+import {
+  isOpenCodeStandaloneVaultRecord,
+  readEligibleOpenCodeVaultEntries,
+  resolveOpenCodeRuntimeConfigFromSettings,
+  type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
+} from "../acp/opencode-provider-config";
+import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
+import { verifyApiKey } from "./api-key-verifier";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  EMPTY_PROVIDER_AUTOMATION_POLICIES,
+  normalizeProviderAutomationGlobalDefault,
+  normalizeProviderAutomationPolicies,
+  type DesktopProviderAutomationStatus,
+  type ProviderAutomationGlobalDefaultMode,
+  type ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
+import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
+import { resolveDesktopProviderConcurrencyStatus } from "./provider-automation-policy-service";
 import { assertHotCpuCaptureRules, primaryHotCpuRule } from "@pwragent/shared/hot-cpu-rules";
 import { telegramBotAccountId } from "@pwragent/shared/messaging-id-validation";
 import { createTelegramConnectionId, telegramConnectionSecretName } from "./telegram-connections-config";
@@ -18,28 +76,82 @@ import {
 import { DEFAULT_THREAD_TODO_MERGE_METHOD } from "@pwragent/shared/contracts/thread-todos";
 import {
   codexModelProviderApiKeyEnv,
+  filterProvidersForHarness,
   isValidCodexModelProviderId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  ensureCodexHomeOverlay,
+  inspectCodexHomeOverlay,
+  isSharedCodexHome,
+  nodeCodexHomeOverlayFs,
+  removeCodexHomeOverlay,
+  type CodexHomeOverlayFs,
+  type CodexHomeOverlayResult,
+} from "./codex-home-overlay";
+import {
+  codexProviderHeaderEnv,
+  codexProviderHeaderEnvNames,
+  codexProviderHeaderEnvValue,
+  type CodexProviderGatewayRequest,
+  type CodexProviderHeader,
+} from "@pwragent/shared/codex-provider-gateway";
+import { mergeOutpostProviders } from "./outpost-model-providers";
+import {
+  isValidOutpostModelProxyId,
+  outpostProxyGrantId,
+  outpostProxyPeers,
+  validateOutpostModelProxyPlaceholder,
+  type DesktopOutpostModelProxySnapshotEntry,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
 import { normalizeCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import { normalizeThreadArchivePolicy } from "@pwragent/shared/thread-archive-policy";
-import { bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { bundledGitDirectory, bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
+import { getSelectedManagedGit } from "../git-command";
 import { gitRuntimeEnvironment } from "../git-runtime";
 import { createTokenMiserStorage } from "../storage/desktop-runtime-storage";
-import { resolveResearchHarnessSource } from "@pwragent/shared/research-harness";
+import {
+  MATHOS_PLATFORM_DEFAULT_ORIGIN,
+  resolveResearchHarnessSource,
+  type ResearchHarnessConfig,
+} from "@pwragent/shared/research-harness";
+import { DECISION_LOCAL_DEFAULT_ENDPOINT } from "@pwragent/shared/decision-models";
+import {
+  DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+  DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+  type DesktopTurnRecoverySettings,
+} from "@pwragent/shared/turn-recovery";
 import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   DESKTOP_UI_LAYOUT_DEFAULTS,
+  type DesktopAppleSpeechStatus,
+  type DesktopAudioTranscriptionProvider,
 } from "@pwragent/shared/contracts/settings";
+import {
+  AGENT_NOTIFICATION_LIMITS_DEFAULT,
+  type AgentNotificationLimits,
+} from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { FORGE_PRODUCTS, type ForgeKind } from "@pwragent/shared/forge-product";
 import { codexAuthState } from "../codex-auth-state";
 import type {
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
   DesktopAppearanceDensity,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
   DesktopTextSize,
   DesktopContextMoonStyle,
+  DesktopTerminalDock,
+  DesktopAgentNotificationPolicy,
+  DesktopAppearanceFonts,
   DesktopSpendAlertPolicy,
   DesktopToolOutputAlertPolicy,
   DesktopApplicationsSnapshot,
@@ -48,12 +160,15 @@ import type {
   DesktopTelegramPairingGrants,
   DesktopTelegramConnection,
   SaveTelegramConnectionRequest,
+  DesktopCodexAuthOverlayProfileStatus,
+  DesktopCodexAuthProfileCandidate,
   DesktopCodexAuthProfileDiscoverySnapshot,
   DesktopCodexCandidateSource,
   DesktopCodexDiscoverySnapshot,
   DesktopCodexVersionAdvisory,
   DesktopCodexProfileModel,
   DesktopFederationMode,
+  DesktopFederationProtocolMode,
   DesktopGitDiscoverySnapshot,
   DesktopGitRuntimeChoice,
   DesktopManagedGitSnapshot,
@@ -88,6 +203,9 @@ import type {
   DesktopHelperModelSettings,
   DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import type {
+  AntigravityBillingDetectionStatus,
+} from "@pwragent/shared/antigravity-billing";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
 import type { DesktopDecisionModelSettings, DecisionProviderId } from "@pwragent/shared/decision-models";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
@@ -98,10 +216,18 @@ import { readFile, realpath } from "node:fs/promises";
 import { accessSync, constants, statSync } from "node:fs";
 import { readManagedCodexTrackTags, retainManagedCodexCommand } from "../codex-managed-runtime";
 import { managedCodexTagForCommand } from "../codex-build-channel";
+import {
+  applyOpenAiCodexFallback,
+  openAiCodexVersionForCommand,
+  type OpenAiCodexCheckMode,
+  type OpenAiCodexRuntime,
+} from "../codex-openai-runtime";
 import { buildCodexVersionAdvisory } from "./codex-version-advisory";
+import type { CodexUpdateTarget } from "../../shared/codex-user-update";
 import path from "node:path";
 import {
   DEFAULT_BACKGROUND_PR_POLLING,
+  DEFAULT_MERGE_CONFLICT_WORKFLOW,
   DEFAULT_PR_AUTO_DISPATCH_ALLOWED,
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
@@ -113,12 +239,15 @@ import {
   DESKTOP_LIGHT_THEME_DEFAULT,
   DESKTOP_APPEARANCE_THEME_DEFAULT,
   DESKTOP_TEXT_SIZE_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+  DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
   DESKTOP_TOOL_OUTPUT_ALERT_POLICY_DEFAULT,
   DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
+  DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
   DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT,
   DESKTOP_HOT_CPU_PROFILE_START_DELAY_DEFAULT_MS,
   DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT,
@@ -128,13 +257,13 @@ import {
   MANAGED_CODEX_BUILD_CHANNEL_DEFAULT,
   MANAGED_GIT_BUILD_CHANNEL_DEFAULT,
   parseDesktopUpdateChannel,
-  MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
   MAX_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   MAX_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MAX_REPEATED_LARGE_OUTPUT_CALLS,
   MAX_REPEATED_LARGE_OUTPUT_PERCENT,
   isMessagingRuntimeSecret,
   MAX_SPEND_ALERT_THRESHOLD_USD,
+  MAX_AGENT_NOTIFICATION_BOUND,
   MIN_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   MIN_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MIN_REPEATED_LARGE_OUTPUT_CALLS,
@@ -164,12 +293,14 @@ import {
   DEFAULT_GITHUB_ENTERPRISE_HOSTS,
   resolveDesktopConfigPath,
   userHomeWorktreesRoot,
+  type DesktopConfigWriteGuard,
   type DesktopSettingsConfig,
 } from "./desktop-config";
 import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
   CONFIG_DOMAIN_KEYS,
+  resolveProviderAutomationGlobalDefault,
   resolveSpendAlertPolicy,
   resolveToolOutputAlertPolicy,
   type ConfigDomainMap,
@@ -187,6 +318,7 @@ import {
   ACP_AGENTS_GEMINI_CLI_PATH_ENV,
   ACP_AGENTS_GROK_CLI_PATH_ENV,
   ACP_AGENTS_KIMI_CLI_PATH_ENV,
+  ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
   ACP_AGENTS_QWEN_CLI_PATH_ENV,
   CODEX_COMMAND_ENV,
   DISCORD_APPLICATION_ID_ENV,
@@ -272,7 +404,9 @@ import {
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   discoverCodexAuthProfiles,
+  readCommandVersion,
   resolveCodexHomeForProfile,
+  resolveDefaultCodexHome,
   type ResolvedCodexCommandCandidate,
 } from "@pwrdrvr/codex-discovery";
 import { discoverDesktopApplications, withApplicationIcons } from "./application-discovery";
@@ -305,10 +439,28 @@ import { resolvePwragentRoot } from "../profile";
 import { discoverGlabCommands } from "./glab-discovery";
 import { discoverGhCommands } from "./gh-discovery";
 import { getMainLogger } from "../log";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import {
-  buildPwrAgentChildProcessEnv,
-  mergePwrAgentChildProcessEnv,
-} from "../child-process-env";
+  DEFAULT_NETWORK_PROXY_MODE,
+  NETWORK_PROXY_KINDS,
+  applyNetworkProxyEnvironment,
+  describeProxyEnvironment,
+  networkProxyCacheKey,
+  networkProxyUrlFor,
+  redactUrlCredentials,
+  validateProxyUrl,
+  type NetworkProxyKind,
+  type NetworkProxyPasswords,
+  type NetworkProxySettings,
+} from "@pwragent/shared/network-proxy";
+import {
+  NETWORK_PROXY_PASSWORD_SECRETS,
+  type DesktopNetworkSettingsSnapshot,
+} from "@pwragent/shared/contracts/settings";
+import {
+  assertNetworkProxyPatch,
+  resolveNetworkProxySettings,
+} from "./network-proxy-config";
 // Login-shell PATH hydration is now shared via @pwrdrvr/agent-transport (it was
 // extracted FROM this file). Behavior-identical: same `mergeLoginShellEnvIntoEnv`
 // shape + the `resolveShellEnv` test seam; the kit takes an injected logger
@@ -324,6 +476,14 @@ import {
   type ProviderDiscoveryPermit,
 } from "./provider-discovery-permit";
 import { providerLastKnownGoodMatchesConfig } from "./config-store/config-domains";
+import type { ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays";
+import {
+  providerEnvOverlayRevision,
+  resolveProviderEnvOverlay,
+  wholeProviderEnvOverlay,
+  type ProviderEnvOverlayResolution,
+  type ResolvedProviderEnvOverlay,
+} from "./provider-env-overlay-resolver";
 import type {
   ManagedCodexCheckMode,
   ManagedCodexRuntime,
@@ -367,6 +527,8 @@ function normalizeCodexProfilesSnapshot(
 }
 
 type DesktopSettingsServiceOptions = {
+  /** Filesystem for shared-history links; tests inject an in-memory one. */
+  codexHomeOverlayFs?: CodexHomeOverlayFs;
   telegramPairingStorage?: Pick<MessagingPairingStorage, "readTelegramGrants" | "dismissTelegramGrantWarning">;
   reserveTelegramConnectionId?: (attempt: string, proposedId: string) => string;
   releaseTelegramConnectionId?: (attempt: string, id: string) => void;
@@ -380,15 +542,25 @@ type DesktopSettingsServiceOptions = {
   configPath?: string;
   configStore?: DesktopConfigStore;
   defaultDeveloperMode?: boolean;
-  defaultManagedGrokBuilds?: boolean;
-  retainCachedCodexCommand?: (command: string) => Promise<void>;
+  retainCachedCodexCommand?: (command: string, channel?: DesktopUpdateChannel) => Promise<void>;
   ensureManagedCodexRuntime?: (options: {
     channel: DesktopUpdateChannel;
     checkMode: ManagedCodexCheckMode;
+    onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
     signal?: AbortSignal;
-    waitForUpdate?: boolean;
   }) => Promise<ManagedCodexRuntime>;
+  /**
+   * OpenAI's own Codex, installed by PwrAgent for an operator who has no
+   * working one. Absent in tests that do not exercise it.
+   */
+  ensureOpenAiCodexRuntime?: (options: {
+    checkMode: OpenAiCodexCheckMode;
+    signal?: AbortSignal;
+  }) => Promise<OpenAiCodexRuntime | undefined>;
   resolveActiveManagedGrokCommand?: () => string | undefined;
+  resolveActiveManagedOpenCodeCommand?: () => string | undefined;
+  readAntigravityBillingStatus?: () => AntigravityBillingDetectionStatus;
+  readAppleSpeechStatus?: () => DesktopAppleSpeechStatus;
   env?: NodeJS.ProcessEnv;
   argv?: readonly string[];
   secretStore: DesktopSecretStore;
@@ -414,6 +586,7 @@ type DesktopSettingsServiceOptions = {
     sidebarTextSize: DesktopTextSize;
     transcriptTextSize: DesktopTextSize;
     calmMotion: boolean;
+    fonts: DesktopAppearanceFonts;
   }) => void;
   onManagedCodexRuntimeSwitchComplete?: () => void;
   /**
@@ -434,6 +607,13 @@ export type ManagedCodexSelectionChange = {
   runtime?: ManagedCodexRuntime;
 };
 
+/** Reads shared while resolving several providers' gateway headers. */
+type GatewayResolution = {
+  /** Vault secrets by API key id. */
+  secrets: Map<string, string | undefined>;
+  spawnEnv?: NodeJS.ProcessEnv;
+};
+
 type ConfigReadResult = {
   config: DesktopSettingsConfig;
   error?: string;
@@ -442,19 +622,11 @@ type ConfigReadResult = {
 function providerConfigSection(provider: ProviderProjection): {
   cliPath?: string;
   enabled?: boolean;
-  managedBuilds?: boolean;
-  managedBuildChannel?: DesktopUpdateChannel;
 } {
   return {
     enabled: provider.configured.enabled,
     ...(provider.configured.commandOverride
       ? { cliPath: provider.configured.commandOverride }
-      : {}),
-    ...(provider.configured.managedBuilds !== undefined
-      ? { managedBuilds: provider.configured.managedBuilds }
-      : {}),
-    ...(provider.configured.managedBuildChannel !== undefined
-      ? { managedBuildChannel: provider.configured.managedBuildChannel }
       : {}),
   };
 }
@@ -680,6 +852,8 @@ function forgeCliPresent(
   return discovery?.candidates.some((candidate) => candidate.executable) === true;
 }
 
+const EMPTY_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [];
+
 export class DesktopSettingsService {
   private readonly commandDiscoveryLifetime = new CommandDiscoveryLifetime();
 
@@ -711,6 +885,7 @@ export class DesktopSettingsService {
     promise: Promise<DesktopGitDiscoverySnapshot>;
     result?: DesktopGitDiscoverySnapshot;
   };
+  private peerApplicationsInFlight?: Promise<DesktopApplicationsSnapshot>;
   private applicationsDiscoveryPromise?: Promise<DesktopApplicationsSnapshot>;
   private applicationsDiscovery?: DesktopApplicationsSnapshot;
   // Icons for the discovered snapshot, added on the first projection read.
@@ -721,6 +896,8 @@ export class DesktopSettingsService {
     snapshot: Promise<DesktopApplicationsSnapshot>;
   };
   private codexProfiles: DesktopCodexAuthProfileDiscoverySnapshot;
+  /** The last failed shared-history pass per Codex home, shown in Settings. */
+  private readonly codexAuthOverlayErrors = new Map<string, string>();
   private managedCodexError?: string;
   private readonly codexDiscoveryCoordinator: Pick<
     CodexDiscoveryCoordinator,
@@ -736,13 +913,17 @@ export class DesktopSettingsService {
     promise: ReturnType<typeof discoverGlabCommands>;
     result?: Awaited<ReturnType<typeof discoverGlabCommands>>;
   };
-  private codexSpawnEnv?: NodeJS.ProcessEnv;
-  private codexSpawnEnvHydratedAt?: number;
-  private codexSpawnEnvHydrationSucceeded = false;
-  private codexSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
-  private terminalSpawnEnv?: NodeJS.ProcessEnv;
-  private terminalSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
+  private rawHostSpawnEnv?: NodeJS.ProcessEnv;
+  private rawHostSpawnEnvRevision = 0;
+  private hostSpawnEnv?: NodeJS.ProcessEnv;
+  /** Git runtime and proxy inputs the shared host env was last built from. */
+  private hostSpawnEnvKey?: string;
+  private hostSpawnEnvHydratedAt?: number;
+  private hostSpawnEnvHydrationSucceeded = false;
+  private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
   private managedCodexRuntime?: ManagedCodexRuntime;
+  /** The PwrAgent-installed OpenAI Codex, while discovery selects it. */
+  private openAiCodexRuntime?: OpenAiCodexRuntime;
   private sessionCodexCommand?: ResolvedCodexCommandCandidate;
   private sessionCodexSelectionGeneration = 0;
   private sessionCodexRetention: Promise<void> = Promise.resolve();
@@ -780,6 +961,7 @@ export class DesktopSettingsService {
       resolveDesktopConfigPath();
     this.configStore = options.configStore ?? new DesktopConfigStore({
       configPath: this.configPath,
+      appVersion: this.currentAppVersion() || undefined,
     });
     this.now = options.now ?? Date.now;
     this.startupCodexHome = options.codexHome ?? resolveCodexHomeForProfile(
@@ -806,6 +988,13 @@ export class DesktopSettingsService {
       path.join(path.dirname(this.configPath), "state", "token-miser", "objects"),
       {},
     );
+    try {
+      await this.tokenMiserUsageStore.prune();
+    } catch (error) {
+      settingsLog.warn("Token Miser legacy usage import failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     return await this.tokenMiserUsageStore.summarizeUsage();
   }
 
@@ -908,28 +1097,28 @@ export class DesktopSettingsService {
       undefined,
       secretStorage.available,
     );
-    const decisionLocalApiKey = await this.readSecretState(
+    const legacyDecisionLocalApiKey = await this.readSecretState(
       "decisionLocalApiKey",
       undefined,
       secretStorage.available,
     );
-    const typesafeJevApiKey = await this.readSecretState(
+    const legacyTypesafeJevApiKey = await this.readSecretState(
       "typesafeJevApiKey",
       undefined,
       secretStorage.available,
     );
-    const openaiDecisionsApiKey = await this.readSecretState(
+    const legacyOpenaiDecisionsApiKey = await this.readSecretState(
       "openaiDecisionsApiKey",
       OPENAI_DECISIONS_API_KEY_ENV,
       secretStorage.available,
     );
-    const audioTranscriptionApiKey = await this.readSecretState(
+    const legacyAudioTranscriptionApiKey = await this.readSecretState(
       "openaiTranscriptionApiKey",
       undefined,
       secretStorage.available,
     );
     // No environment fallback: the bridge receives this key only from the store.
-    const mathosPlatformApiKey = await this.readSecretState(
+    const legacyMathosPlatformApiKey = await this.readSecretState(
       "mathosPlatformApiKey",
       undefined,
       secretStorage.available,
@@ -937,26 +1126,78 @@ export class DesktopSettingsService {
     const codexModelProviderKeyIds = secretStorage.available && config.models?.codex?.providers?.length
       ? await this.readCodexModelProviderKeyIds()
       : new Set<string>();
+    const configuredOutpostProxies = config.federation?.outpostModelProxies ?? [];
+    const outpostProxyPlaceholderIds = secretStorage.available && configuredOutpostProxies.length > 0
+      ? await this.readOutpostModelProxyPlaceholderIds()
+      : new Set<string>();
+    const outpostProxyPlaceholderError = configuredOutpostProxies.length > 0
+      ? this.options.secretStore.getSecretAccessError?.("outpostModelProxyPlaceholders")
+      : undefined;
+    const apiKeysSnapshot = await this.buildApiKeysSnapshot(config, secretStorage.available, {
+      audioTranscription: legacyAudioTranscriptionApiKey.configured && legacyAudioTranscriptionApiKey.source === "keychain",
+      openaiDecisions: legacyOpenaiDecisionsApiKey.source === "keychain"
+        || (legacyOpenaiDecisionsApiKey.source === "env" && await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false)),
+      decisionJev: legacyTypesafeJevApiKey.configured && legacyTypesafeJevApiKey.source === "keychain",
+      decisionLocal: legacyDecisionLocalApiKey.configured && legacyDecisionLocalApiKey.source === "keychain",
+      researchMathos: legacyMathosPlatformApiKey.configured && legacyMathosPlatformApiKey.source === "keychain",
+      codexModelProviderIds: [...codexModelProviderKeyIds],
+    });
+    const apiKeysById = new Map(apiKeysSnapshot.keys.map((k) => [k.id, k]));
+    const hasBoundKey = (
+      feature: ApiKeyFeatureId,
+      keyId: string | undefined,
+      endpointUrl?: string,
+    ): boolean => {
+      if (!keyId) return false;
+      const entry = apiKeysById.get(keyId);
+      return Boolean(entry?.secretStored && evaluateApiKeyEligibility(entry, feature, endpointUrl).eligible);
+    };
+    const effectiveSecretState = (
+      legacy: DesktopSettingsSecretState,
+      boundConfigured: boolean,
+    ): DesktopSettingsSecretState => {
+      if (legacy.source === "env") return legacy;
+      if (boundConfigured) {
+        return {
+          configured: true,
+          source: "keychain",
+          writable: secretStorage.available,
+        };
+      }
+      return legacy;
+    };
+    const decisionLocalApiKey = effectiveSecretState(
+      legacyDecisionLocalApiKey,
+      hasBoundKey(
+        "decision_local",
+        config.models?.decisionModels?.local?.apiKeyId,
+        config.models?.decisionModels?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT,
+      ),
+    );
+    const typesafeJevApiKey = effectiveSecretState(
+      legacyTypesafeJevApiKey,
+      hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
+    );
+    const embeddingProjection = await this.readEmbeddingSettingsProjection(config);
+    const openaiDecisionsApiKey = effectiveSecretState(
+      legacyOpenaiDecisionsApiKey,
+      hasBoundKey("openai_decisions", config.models?.openaiDecisions?.apiKeyId),
+    );
+    const audioTranscriptionApiKey = effectiveSecretState(
+      legacyAudioTranscriptionApiKey,
+      hasBoundKey("audio_transcription", config.models?.audioTranscriptionApiKeyId),
+    );
+    const mathosPlatformApiKey = effectiveSecretState(
+      legacyMathosPlatformApiKey,
+      hasBoundKey(
+        "research_mathos",
+        config.research?.mathos?.apiKeyId,
+        config.research?.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN,
+      ),
+    );
     const managedCodexRuntime = this.managedCodexRuntime;
     const managedCodexError = this.managedCodexError;
-    const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(this.configStore.read("providers").codex);
-    // Startup discovery may find the next launch's executable while this
-    // process retains its current one. "Using" must describe that selection.
-    const sessionCommand = this.sessionCodexCommand;
-    if (sessionCommand) {
-      const candidates = codexDiscovery.candidates
-        .filter((candidate) => candidate.command !== sessionCommand.command)
-        .map((candidate) => ({ ...candidate, selected: false }));
-      codexDiscovery = {
-        ...codexDiscovery,
-        selectedCommand: sessionCommand.command,
-        selectedSource: sessionCommand.source,
-        candidates: [{ ...sessionCommand, executable: true, selected: true }, ...candidates],
-      };
-    }
+    const codexDiscovery = this.readActiveCodexDiscovery(config);
     const codexProfiles = this.readCodexProfiles();
     const codexVersionAdvisory = await this.readCodexVersionAdvisory(
       codexDiscovery,
@@ -984,12 +1225,6 @@ export class DesktopSettingsService {
     const applications = this.applicationsDiscovery
       ? await this.readApplicationsWithIcons(this.applicationsDiscovery)
       : emptyApplicationsSnapshot();
-    const preferredEditorId = this.resolveConfigString(
-      config.applications?.editor?.preferredId,
-    );
-    const preferredTerminalId = this.resolveConfigString(
-      config.applications?.terminal?.preferredId,
-    );
     const messagingOverride = resolveRuntimeMessagingOverride({
       argv: this.argv,
       env: this.env,
@@ -1025,8 +1260,10 @@ export class DesktopSettingsService {
       fetchedAt: this.now(),
       configPath: this.configPath,
       configError: error,
+      apiKeys: apiKeysSnapshot,
       runtime: {
         tokenMiser: {
+          boundedCommandsSupported: process.platform !== "win32",
           ...(tokenMiserActivation ? { activation: tokenMiserActivation } : {}),
           ...(managedCodexRuntime
             ? {
@@ -1133,6 +1370,16 @@ export class DesktopSettingsService {
           config.general?.pdfAnalysisEnabled,
           true,
         ),
+        turnRecovery: {
+          rateLimitAutoContinue: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.rateLimitAutoContinue,
+            DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+          ),
+          transientErrorAutoRetry: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.transientErrorAutoRetry,
+            DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+          ),
+        },
         developerMode: this.resolveConfigBoolean(
           config.general?.developerMode,
           this.defaultDeveloperMode(),
@@ -1221,6 +1468,9 @@ export class DesktopSettingsService {
             MAX_SPEND_ALERT_THRESHOLD_USD,
           ),
         },
+        agentNotifications: this.resolveAgentNotificationSettings(
+          config.general?.agentNotifications,
+        ),
         appearance: {
           theme: this.resolveAppearanceTheme(
             config.general?.appearance?.theme,
@@ -1254,6 +1504,12 @@ export class DesktopSettingsService {
           ),
           contextMoon: this.resolveContextMoonStyle(
             config.general?.appearance?.contextMoon,
+          ),
+          terminalDock: this.resolveTerminalDock(
+            config.general?.appearance?.terminalDock,
+          ),
+          fonts: this.resolveAppearanceFonts(
+            config.general?.appearance?.fonts,
           ),
         },
         codexProfileModel: this.resolveCodexProfileModel(
@@ -1297,6 +1553,19 @@ export class DesktopSettingsService {
           config.experimental?.threadPricingDisplayCodexCredits,
           false,
         ),
+        tokenMiserBoundedCommands: this.resolveConfigBoolean(config.experimental?.tokenMiserBoundedCommands, false),
+        tokenMiserGate: {
+          value: config.experimental?.tokenMiserGate ?? "none",
+          source: config.experimental?.tokenMiserGate === undefined ? "default" : "config",
+        },
+        tokenMiserSummarizer: {
+          value: config.experimental?.tokenMiserSummarizer ?? "off",
+          source: config.experimental?.tokenMiserSummarizer === undefined ? "default" : "config",
+        },
+        tokenMiserBoundedHelper: {
+          value: config.experimental?.tokenMiserBoundedHelper ?? "deterministic",
+          source: config.experimental?.tokenMiserBoundedHelper === undefined ? "default" : "config",
+        },
         tokenMiserEnabled: this.resolveConfigBoolean(
           config.experimental?.tokenMiserEnabled,
           false,
@@ -1317,18 +1586,15 @@ export class DesktopSettingsService {
           config.experimental?.tokenMiserDefaultEnabled,
           true,
         ),
-        codexToolDiscovery: this.resolveConfigBoolean(
-          config.experimental?.codexToolDiscovery,
-          true,
+        codexAgentToolsMcp: this.resolveConfigBoolean(
+          config.experimental?.codexAgentToolsMcp,
+          false,
         ),
         researchEnabled: this.resolveConfigBoolean(
           config.experimental?.researchEnabled,
           false,
         ),
-        resourceCheckoutsEnabled: this.resolveConfigBoolean(
-          config.experimental?.resourceCheckoutsEnabled,
-          false,
-        ),
+        fileOutlineEnabled: this.resolveConfigBoolean(config.experimental?.fileOutlineEnabled, false),
         codexDefaultModeRequestUserInput: this.resolveConfigBoolean(
           config.experimental?.codexDefaultModeRequestUserInput,
           false,
@@ -1358,6 +1624,10 @@ export class DesktopSettingsService {
         windowsShell: this.resolveIntegratedTerminalWindowsShellValue(
           config.integratedTerminal?.windowsShell,
         ),
+      },
+      network: await this.readNetworkSettingsSnapshot(config, secretStorage.available),
+      factory: {
+        requireExactHeadReview: this.resolveConfigBoolean(config.factory?.requireExactHeadReview, false),
       },
       ui: {
         sidebarHidden: this.resolveConfigBoolean(
@@ -1400,55 +1670,40 @@ export class DesktopSettingsService {
         },
       },
       federation: {
-        mode: this.resolveFederationMode(config.federation?.mode),
-        memberRole: this.resolveFederationMemberRole(config.federation?.memberRole),
-        instanceLabel: this.resolveConfigString(config.federation?.instanceLabel),
-        instanceNotes: this.resolveConfigString(config.federation?.instanceNotes),
-        listenHost: this.resolveConfigStringWithDefault(
-          config.federation?.listenHost,
-          "127.0.0.1",
-        ),
-        listenPort: this.resolveConfigNumber(config.federation?.listenPort, 47830),
-        compressionEnabled: this.resolveConfigBoolean(
-          config.federation?.compressionEnabled,
-          true,
-        ),
-        allowRemoteShells: this.resolveConfigBoolean(config.federation?.allowRemoteShells, true),
-        allowPortForwarding: this.resolveConfigBoolean(config.federation?.allowPortForwarding, false),
-        allowFilePush: this.resolveConfigBoolean(config.federation?.allowFilePush, false),
-        allowFilePull: this.resolveConfigBoolean(config.federation?.allowFilePull, false),
-        allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(config.federation?.allowFilePullOutsideThreadDirectories, false),
-        filePushDirectory: this.resolveConfigString(config.federation?.filePushDirectory),
-        publicUrl: this.resolveConfigString(config.federation?.publicUrl),
-        gatewayUrl: this.resolveConfigString(config.federation?.gatewayUrl),
-        gatewayEndpoints: this.resolveFederationEndpointList(
-          config.federation?.gatewayEndpoints,
-          config.federation?.gatewayUrl,
-        ),
-        advertisedEndpoints: this.resolveFederationEndpointList(
-          config.federation?.advertisedEndpoints,
-        ),
-        cloudflareEndpoint: this.resolveConfigString(
-          config.federation?.cloudflareEndpoint,
-        ),
-        cloudflareMtlsEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareMtlsEnabled,
-          false,
-        ),
-        cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessServiceAuthEnabled,
-          false,
-        ),
-        cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
-          config.federation?.cloudflareAccessOAuthEnabled,
-          false,
-        ),
+        ...this.resolveFederationSettings(config.federation),
         instancePrivateKey: federationInstancePrivateKey,
         noiseStaticPrivateKey: federationNoiseStaticPrivateKey,
         cloudflareClientCertificate: federationCloudflareClientCertificate,
         cloudflareClientPrivateKey: federationCloudflareClientPrivateKey,
         cloudflareAccessClientId: federationCloudflareAccessClientId,
         cloudflareAccessClientSecret: federationCloudflareAccessClientSecret,
+        ...(configuredOutpostProxies.length > 0
+          ? {
+              outpostModelProxies: configuredOutpostProxies.map((proxy): DesktopOutpostModelProxySnapshotEntry => {
+                const linked = config.models?.codex?.providers?.find((provider) => provider.id === proxy.codexProviderId);
+                const keyId = linked?.apiKeyId ?? proxy.apiKeyId;
+                const boundKey = keyId ? apiKeysById.get(keyId) : undefined;
+                const eligibleKey = boundKey
+                  ? evaluateApiKeyEligibility(boundKey, "outpost_model_proxy", linked?.baseUrl ?? proxy.upstreamUrl).eligible
+                    && (!linked || evaluateApiKeyEligibility(boundKey, "codex_model_provider", linked.baseUrl).eligible)
+                  : false;
+                const hasApiKey = Boolean(boundKey?.secretStored && eligibleKey)
+                  || Boolean(linked && !keyId && codexModelProviderKeyIds.has(linked.id));
+                const apiKeyError = boundKey?.secretError
+                  ?? (!secretStorage.available && proxy.apiKeyId
+                    ? secretStorage.unavailableReason ?? "Secret storage is unavailable."
+                    : undefined);
+                return {
+                  ...proxy,
+                  hasPlaceholder: Boolean(proxy.allOutposts) || outpostProxyPlaceholderIds.has(proxy.id)
+                    || outpostProxyPlaceholderIds.has(outpostProxyGrantId(proxy.id, proxy.authorizedPeerId)),
+                  ...(outpostProxyPlaceholderError ? { placeholderError: outpostProxyPlaceholderError } : {}),
+                  hasApiKey,
+                  ...(apiKeyError ? { apiKeyError } : {}),
+                };
+              }),
+            }
+          : {}),
       },
       messaging: {
         enabled: this.resolveConfigBoolean(config.messaging?.enabled, true),
@@ -1753,6 +2008,23 @@ export class DesktopSettingsService {
         helperModels: config.models?.helperModels ?? { helpers: {} },
         taskMonitorModels: config.models?.taskMonitorModels ?? {},
         autoCompaction: config.models?.autoCompaction ?? [],
+        providerAutomationDefault: {
+          value: normalizeProviderAutomationGlobalDefault(
+            config.models?.providerAutomationDefault,
+          ),
+          source:
+            config.models?.providerAutomationDefault === undefined
+              ? "default"
+              : "config",
+        },
+        providerAutomationPolicies: normalizeProviderAutomationPolicies(
+          config.models?.providerAutomationPolicies,
+        ),
+        providerAutomationStatus: this.buildProviderAutomationStatuses(
+          config.models?.providerAutomationPolicies,
+          config.models?.providerAutomationDefault,
+        ),
+        ...embeddingProjection,
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -1763,7 +2035,22 @@ export class DesktopSettingsService {
           config.models?.audioTranscriptionEnabled,
           true,
         ),
+        audioTranscriptionProvider: {
+          value: (config.models?.audioTranscriptionProvider ?? "auto") as DesktopAudioTranscriptionProvider,
+          source: config.models?.audioTranscriptionProvider === undefined ? "default" : "config",
+        },
+        ...(this.options.readAppleSpeechStatus
+          ? { audioTranscriptionAppleStatus: this.options.readAppleSpeechStatus() }
+          : {}),
         audioTranscriptionApiKey,
+        ...(config.models?.audioTranscriptionApiKeyId
+          ? { audioTranscriptionApiKeyId: config.models.audioTranscriptionApiKeyId }
+          : {}),
+        claudeContextWindow: {
+          value: config.models?.claude?.contextWindow ?? "1m",
+          source: config.models?.claude?.contextWindow === undefined ? "default" : "config",
+        },
+        ...(config.models?.providerEnvOverlays ? { providerEnvOverlays: config.models.providerEnvOverlays } : {}),
         codex: {
           path: this.resolveString(config.models?.codex?.path, CODEX_COMMAND_ENV),
           profile: this.resolveConfigString(config.models?.codex?.profile),
@@ -1778,7 +2065,8 @@ export class DesktopSettingsService {
           skillProfiles: config.models?.codex?.skillProfiles ?? [],
           providers: (config.models?.codex?.providers ?? []).map((provider) => ({
             ...provider,
-            hasApiKey: codexModelProviderKeyIds.has(provider.id),
+            hasApiKey: codexModelProviderKeyIds.has(provider.id)
+              || hasBoundKey("codex_model_provider", provider.apiKeyId, provider.baseUrl),
           })),
           allowFast: this.resolveConfigBoolean(
             config.models?.codex?.allowFast,
@@ -1802,6 +2090,12 @@ export class DesktopSettingsService {
           ...(codexVersionAdvisory ? { versionAdvisory: codexVersionAdvisory } : {}),
           discovery: codexDiscovery,
           profiles: codexProfiles,
+          authOverlay: this.resolveConfigBoolean(config.models?.codex?.authOverlay, false),
+          // Settings shows each home's links only while shared history is
+          // on; off, no Settings read (startup's included) touches the homes.
+          authOverlayStatus: config.models?.codex?.authOverlay === true
+            ? await this.readCodexAuthOverlayStatus(codexProfiles)
+            : [],
         },
       },
       acpAgents: {
@@ -1811,6 +2105,21 @@ export class DesktopSettingsService {
             ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.antigravity?.enabled ?? true,
+          ...(config.acpAgents?.antigravity?.automationRestrictionDisabled !== undefined
+            ? {
+                automationRestrictionDisabled:
+                  config.acpAgents.antigravity.automationRestrictionDisabled,
+              }
+            : {}),
+          ...(config.acpAgents?.antigravity?.apiBillingAttestation
+            ? {
+                apiBillingAttestation:
+                  config.acpAgents.antigravity.apiBillingAttestation,
+              }
+            : {}),
+          ...(this.options.readAntigravityBillingStatus
+            ? { billingStatus: this.options.readAntigravityBillingStatus() }
+            : {}),
         },
         gemini: {
           cliPath: this.resolveString(
@@ -1825,13 +2134,6 @@ export class DesktopSettingsService {
             ACP_AGENTS_GROK_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.grok?.enabled ?? true,
-          managedBuilds:
-            config.acpAgents?.grok?.managedBuilds
-            ?? this.options.defaultManagedGrokBuilds
-            ?? true,
-          managedBuildChannel:
-            config.acpAgents?.grok?.managedBuildChannel
-            ?? MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
         },
         kimi: {
           cliPath: this.resolveString(
@@ -1847,11 +2149,17 @@ export class DesktopSettingsService {
           ),
           enabled: config.acpAgents?.qwen?.enabled ?? true,
         },
+        opencode: {
+          cliPath: this.resolveString(
+            config.acpAgents?.opencode?.cliPath,
+            ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
+          ),
+          enabled: config.acpAgents?.opencode?.enabled ?? true,
+        },
       },
       applications: {
         ...applications,
-        preferredEditorId,
-        preferredTerminalId,
+        ...this.applicationPreferences(config.applications),
         glab: {
           // Derived default: an operator who has never heard of glab gets a
           // resting "off" instead of a red failure for a forge they cannot
@@ -1860,11 +2168,27 @@ export class DesktopSettingsService {
           enabled: this.resolveForgeEnabled("gitlab", glabDiscovery),
           path: this.resolveString(config.applications?.glab?.path, GLAB_COMMAND_ENV),
           host: this.resolveString(config.applications?.glab?.host, GLAB_HOST_ENV),
+          hostSelection: {
+            value: config.applications?.glab?.hostSelection ?? "all",
+            source: config.applications?.glab?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.glab?.allowedHosts ?? [],
+            source: config.applications?.glab?.allowedHosts ? "config" : "default",
+          },
           discovery: glabDiscovery,
         },
         gh: {
           enabled: this.resolveForgeEnabled("github", ghDiscovery),
           path: this.resolveString(config.applications?.gh?.path, GH_COMMAND_ENV),
+          hostSelection: {
+            value: config.applications?.gh?.hostSelection ?? "all",
+            source: config.applications?.gh?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.gh?.allowedHosts ?? [],
+            source: config.applications?.gh?.allowedHosts ? "config" : "default",
+          },
           discovery: ghDiscovery,
         },
         git: {
@@ -1886,6 +2210,7 @@ export class DesktopSettingsService {
           config.git?.defaultPrAutoDispatchEnabled,
           DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS,
         ),
+        mergeConflictWorkflow: config.git?.mergeConflictWorkflow ?? DEFAULT_MERGE_CONFLICT_WORKFLOW,
         watchMergeBuilds: this.resolveConfigBoolean(
           config.git?.watchMergeBuilds,
           DEFAULT_WATCH_MERGE_BUILDS,
@@ -2125,6 +2450,83 @@ export class DesktopSettingsService {
     return snapshot;
   }
 
+  private codexSharedHome(): string | undefined {
+    return this.codexProfiles.profiles.find((profile) => profile.source === "default")?.codexHome
+      || resolveDefaultCodexHome({ env: this.env });
+  }
+
+  /** Auth-profile homes that can link to the shared home: they exist and are not it. */
+  private codexOverlayHomes(
+    profiles: DesktopCodexAuthProfileDiscoverySnapshot = this.codexProfiles,
+  ): DesktopCodexAuthProfileCandidate[] {
+    const shared = this.codexSharedHome();
+    if (!shared) return [];
+    return profiles.profiles.filter((profile) =>
+      profile.source !== "default"
+      && profile.exists
+      && profile.codexHome
+      && !isSharedCodexHome(profile.codexHome, shared, process.platform));
+  }
+
+  private recordCodexAuthOverlayResult(codexHome: string, result: CodexHomeOverlayResult): void {
+    if (result.error) {
+      this.codexAuthOverlayErrors.set(codexHome, result.error);
+      settingsLog.warn("codex shared history pass failed", { codexHome, error: result.error });
+    } else {
+      this.codexAuthOverlayErrors.delete(codexHome);
+    }
+  }
+
+  /**
+   * Before a Codex launch: when shared history is on, link the active
+   * auth-profile home's history folders to the default home. A failed pass
+   * undoes itself and Codex runs on the profile's own folders.
+   */
+  async prepareCodexHomeOverlay(): Promise<void> {
+    if (this.readModelsConfig().codex?.authOverlay !== true) return;
+    const shared = this.codexSharedHome();
+    const home = this.startupCodexHome;
+    if (!shared || !home || isSharedCodexHome(home, shared, process.platform)) return;
+    const result = await ensureCodexHomeOverlay({
+      overlayHome: home,
+      sharedHome: shared,
+      fs: this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs,
+    });
+    this.recordCodexAuthOverlayResult(home, result);
+  }
+
+  /** Turning shared history on links every auth-profile home; off removes only PwrAgent's links. */
+  private async applyCodexAuthOverlaySetting(enabled: boolean): Promise<void> {
+    const shared = this.codexSharedHome();
+    if (!shared) return;
+    const fs = this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs;
+    for (const profile of this.codexOverlayHomes()) {
+      const options = { overlayHome: profile.codexHome, sharedHome: shared, fs };
+      const result = enabled ? await ensureCodexHomeOverlay(options) : await removeCodexHomeOverlay(options);
+      this.recordCodexAuthOverlayResult(profile.codexHome, result);
+    }
+  }
+
+  private async readCodexAuthOverlayStatus(
+    profiles: DesktopCodexAuthProfileDiscoverySnapshot,
+  ): Promise<DesktopCodexAuthOverlayProfileStatus[]> {
+    const shared = this.codexSharedHome();
+    if (!shared) return [];
+    const fs = this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs;
+    return await Promise.all(this.codexOverlayHomes(profiles).map(async (profile) => {
+      const error = this.codexAuthOverlayErrors.get(profile.codexHome);
+      const entries = await inspectCodexHomeOverlay({ overlayHome: profile.codexHome, sharedHome: shared, fs })
+        .catch(() => []);
+      return {
+        profile: profile.name,
+        displayName: profile.displayName,
+        codexHome: profile.codexHome,
+        entries,
+        ...(error ? { error } : {}),
+      };
+    }));
+  }
+
   // Applications discovery is config-independent (depends only on this.env
   // + filesystem), so memoize the promise per instance to avoid re-spawning the
   // same probe child processes on every readSettings() call. See the cache
@@ -2163,6 +2565,22 @@ export class DesktopSettingsService {
       this.gitDiscoveryCache = cache;
     }
     return this.gitDiscoveryCache.promise;
+  }
+
+  /** A peer reads only this owner's application inventory and current selections. */
+  async readApplications(): Promise<DesktopApplicationsSnapshot> {
+    this.peerApplicationsInFlight ??= discoverDesktopApplications({ env: this.env })
+      .then(withApplicationIcons)
+      .finally(() => { this.peerApplicationsInFlight = undefined; });
+    const applications = await this.peerApplicationsInFlight;
+    return { ...applications, ...this.applicationPreferences(this.configStore.read("applications")) };
+  }
+
+  private applicationPreferences(config: ConfigDomainMap["applications"] | undefined) {
+    return {
+      preferredEditorId: this.resolveConfigString(config?.editor?.preferredId),
+      preferredTerminalId: this.resolveConfigString(config?.terminal?.preferredId),
+    };
   }
 
   private readApplicationsWithIcons(
@@ -2303,6 +2721,11 @@ export class DesktopSettingsService {
     ).value;
   }
 
+  /** Settings → Factory "Require review strictly on the exact final commit". */
+  resolveFactoryRequireExactHeadReview(): boolean {
+    return this.configStore.read("factory").requireExactHeadReview === true;
+  }
+
   resolveIntegratedTerminalWindowsShell(): DesktopIntegratedTerminalWindowsShell {
     const windowsShell = this.configStore.read("integratedTerminal").windowsShell;
     return this.resolveIntegratedTerminalWindowsShellValue(
@@ -2331,11 +2754,107 @@ export class DesktopSettingsService {
     ).value;
   }
 
+  resolveTurnRecoverySettings(): DesktopTurnRecoverySettings {
+    const turnRecovery = this.readGeneralConfig().turnRecovery;
+    return {
+      rateLimitAutoContinue: this.resolveConfigBoolean(
+        turnRecovery?.rateLimitAutoContinue,
+        DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+      ).value,
+      transientErrorAutoRetry: this.resolveConfigBoolean(
+        turnRecovery?.transientErrorAutoRetry,
+        DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+      ).value,
+    };
+  }
+
+  /** The operator's bounds on agents' `notify_operator` notices. */
+  resolveAgentNotificationLimits(): AgentNotificationLimits {
+    const resolved = this.resolveAgentNotificationSettings(
+      this.readGeneralConfig().agentNotifications,
+    );
+    return {
+      maxPerThreadPerDay: resolved.maxPerThreadPerDay.value,
+      maxPerProfilePerDay: resolved.maxPerProfilePerDay.value,
+      maxScheduledPerThread: resolved.maxScheduledPerThread.value,
+    };
+  }
+
+  private resolveAgentNotificationSettings(
+    config: Partial<DesktopAgentNotificationPolicy> | undefined,
+  ): NonNullable<DesktopSettingsSnapshot["general"]["agentNotifications"]> {
+    const bound = (value: number | undefined, fallback: number): DesktopSettingsValue<number> =>
+      value !== undefined && Number.isFinite(value) && value >= 0
+        ? { value: Math.min(MAX_AGENT_NOTIFICATION_BOUND, Math.floor(value)), source: "config" }
+        : { value: fallback, source: "default" };
+    return {
+      maxPerThreadPerDay: bound(config?.maxPerThreadPerDay, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxPerThreadPerDay),
+      maxPerProfilePerDay: bound(config?.maxPerProfilePerDay, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxPerProfilePerDay),
+      maxScheduledPerThread: bound(config?.maxScheduledPerThread, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxScheduledPerThread),
+    };
+  }
+
   resolveNotificationsEnabled(): boolean {
     return this.resolveConfigBoolean(
       this.readGeneralConfig().notificationsEnabled,
       false,
     ).value;
+  }
+
+  /** Discovery as "Using" shows it: the session's retained command wins. */
+  private readActiveCodexDiscovery(
+    config: Pick<DesktopSettingsConfig, "models">,
+  ): DesktopCodexDiscoverySnapshot {
+    const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
+    const provider = this.configStore.read("providers").codex;
+    let codexDiscovery = applyOpenAiCodexFallback(
+      this.codexDiscoveryCoordinator.peek?.(
+        codexDiscoveryCommand,
+      ) ?? codexDiscoveryFromProvider(
+        this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+      ),
+      this.openAiCodexRuntime,
+    );
+    // Startup discovery may find the next launch's executable while this
+    // process retains its current one. "Using" must describe that selection.
+    const sessionCommand = this.sessionCodexCommand;
+    if (sessionCommand) {
+      const candidates = codexDiscovery.candidates
+        .filter((candidate) => candidate.command !== sessionCommand.command)
+        .map((candidate) => ({ ...candidate, selected: false }));
+      codexDiscovery = {
+        ...codexDiscovery,
+        selectedCommand: sessionCommand.command,
+        selectedSource: sessionCommand.source,
+        candidates: [{ ...sessionCommand, executable: true, selected: true }, ...candidates],
+      };
+    }
+    return codexDiscovery;
+  }
+
+  /**
+   * The Codex PwrAgent launches, with its version and where it came from, for
+   * the update check. Waits for a discovery that is already running, and never
+   * starts one: an unanswered discovery means there is nothing to check yet.
+   */
+  async readCodexUpdateTarget(): Promise<CodexUpdateTarget | undefined> {
+    await this.codexDiscoveryPromise?.catch(() => undefined);
+    const { config } = this.readConfig();
+    const discovery = this.readActiveCodexDiscovery(config);
+    const managed = this.managedCodexRuntime;
+    const selected = discovery.candidates.find((candidate) => candidate.selected);
+    const command = managed?.command ?? discovery.selectedCommand;
+    const version = managed?.metadata.version ?? selected?.version;
+    if (!command || !version) return undefined;
+    return {
+      command,
+      version,
+      ...(discovery.selectedSource ? { source: discovery.selectedSource } : {}),
+      managedByPwrAgent:
+        managed !== undefined || managedCodexTagForCommand(command) !== undefined,
+      openAiInstalledByPwrAgent:
+        managed === undefined && openAiCodexVersionForCommand(command) !== undefined,
+    };
   }
 
   /**
@@ -2359,6 +2878,10 @@ export class DesktopSettingsService {
       managedByPwrAgent:
         managed !== undefined
         || (command !== undefined && managedCodexTagForCommand(command) !== undefined),
+      // Never PwrAgent's own build: its notice names OpenAI and the one-click
+      // update, not the custom build's update check.
+      openAiInstalledByPwrAgent:
+        managed === undefined && openAiCodexVersionForCommand(command) !== undefined,
       resolvePath: async (target) => {
         // Keyed on the version too, so an upgrade or reinstall at the same
         // path is looked at again. A failed lookup is not remembered: the
@@ -2371,6 +2894,22 @@ export class DesktopSettingsService {
         return resolved;
       },
     });
+  }
+
+  resolveTokenMiserGate() {
+    return this.configStore.read("experimental").tokenMiserGate ?? "none";
+  }
+
+  resolveTokenMiserSummarizer() {
+    return this.configStore.read("experimental").tokenMiserSummarizer ?? "off";
+  }
+
+  resolveTokenMiserBoundedHelper() {
+    return this.configStore.read("experimental").tokenMiserBoundedHelper ?? "deterministic";
+  }
+
+  resolveTokenMiserBoundedCommands(): boolean {
+    return this.configStore.read("experimental").tokenMiserBoundedCommands ?? false;
   }
 
   resolveTokenMiserEnabled(): boolean {
@@ -2417,6 +2956,12 @@ export class DesktopSettingsService {
         ? { maxChildProcesses: configured.maxChildProcesses }
         : {}),
       ...(configured?.maxOpenFds !== undefined ? { maxOpenFds: configured.maxOpenFds } : {}),
+      ...(configured?.maxOwnRssMb !== undefined
+        ? { maxOwnRssBytes: Math.round(configured.maxOwnRssMb * 1024 * 1024) }
+        : {}),
+      ...(configured?.turnSilentTimeoutSeconds !== undefined
+        ? { turnSilentWatchdogMs: Math.round(configured.turnSilentTimeoutSeconds * 1_000) }
+        : {}),
     };
   }
 
@@ -2455,18 +3000,22 @@ export class DesktopSettingsService {
     ).value;
   }
 
-  resolveCodexToolDiscovery(): boolean {
-    return this.readExperimentalConfig().codexToolDiscovery ?? true;
+  resolveCodexAgentToolsMcp(): boolean {
+    return this.readExperimentalConfig().codexAgentToolsMcp === true;
   }
 
-  /** Research is for every local backend. Codex Tool Discovery decides only whether Codex threads are offered its tools. */
+  /** Research is for every local backend and defaults off. */
   resolveResearchEnabled(): boolean {
     return this.readExperimentalConfig().researchEnabled === true;
   }
 
-  /** Federation and local resource checkout tools for agents. Disabled by default. */
+  /** Federation and local resource checkout tools for agents. On by default. */
   resolveResourceCheckoutsEnabled(): boolean {
-    return this.readExperimentalConfig().resourceCheckoutsEnabled === true;
+    return this.resolveResourceCheckoutSetting(this.readFederationConfig()).value;
+  }
+
+  private resolveResourceCheckoutSetting(federation: DesktopSettingsConfig["federation"]): DesktopSettingsValue<boolean> {
+    return this.resolveConfigBoolean(federation?.resourceCheckoutsEnabled, true);
   }
 
   resolveManagedReviewEnabled(): boolean {
@@ -2578,6 +3127,10 @@ export class DesktopSettingsService {
     ).value;
   }
 
+  resolveMergeConflictWorkflow() {
+    return this.configStore.read("git")?.mergeConflictWorkflow ?? DEFAULT_MERGE_CONFLICT_WORKFLOW;
+  }
+
   resolveDefaultPrAutoDispatchEnabled(): boolean {
     const git = this.configStore.read("git");
     return this.resolveConfigBoolean(
@@ -2646,12 +3199,32 @@ export class DesktopSettingsService {
     }
   }
 
+  async activateManagedEmbeddings(expectedEmbeddings: ConfigDomainMap["models"]["embeddings"]): Promise<void> {
+    await this.writeConfigPatchUnheld(
+      { models: { embeddings: { provider: "local", managedLocal: true } } },
+      undefined,
+      { expectedEmbeddings },
+    );
+  }
+
   private async writeConfigPatchUnheld(
     patch: DesktopSettingsConfigPatch,
     discoveryPermit?: ProviderDiscoveryPermit,
+    guard?: DesktopConfigWriteGuard,
   ): Promise<ConfigUpdateResult<keyof ConfigDomainMap>> {
     if (patch.general?.hotCpuProfilingCaptureRules !== undefined) {
       assertHotCpuCaptureRules(patch.general.hotCpuProfilingCaptureRules);
+    }
+    if (patch.network?.proxy) {
+      assertNetworkProxyPatch(patch.network.proxy, this.configStore.read("network").proxy);
+    }
+    const embeddingPatch = patch.models?.embeddings;
+    if (embeddingPatch?.apiKeyId) {
+      const resolved = resolveEmbeddingSettings(embeddingPatch);
+      const keys = patch.apiKeys?.keys ?? this.readApiKeyRecords();
+      if (!resolved || !eligibleEmbeddingKey(resolved, keys)) {
+        throw new Error("Choose an embedding API key authorized for the selected provider and endpoint.");
+      }
     }
     const fileStatus = this.configStore.fileStatus();
     if (fileStatus.kind === "invalid") {
@@ -2692,7 +3265,8 @@ export class DesktopSettingsService {
         "setup-user-action",
       ]);
       // Install the track this write saves, not the one it replaces.
-      await this.ensureManagedCodexRuntime("force", {
+      this.managedCodexRuntime = await this.options.ensureManagedCodexRuntime({
+        checkMode: "force",
         channel: patch.models?.codex?.managedBuildChannel
           ?? this.resolveManagedCodexBuildChannel(),
       });
@@ -2700,7 +3274,28 @@ export class DesktopSettingsService {
     if (disablingManagedCodex) {
       this.abortManagedCodexUpdate();
     }
-    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
+    // Bind pre-upgrade, proxy-only tokens to the original peer before any reassignment.
+    if (patch.federation?.outpostModelProxies && this.resolveOutpostModelProxies().some((old) =>
+      !patch.federation?.outpostModelProxies?.some((next) =>
+        next.id === old.id && next.authorizedPeerId === old.authorizedPeerId))) {
+      const prepared = await this.prepareOutpostModelProxyPlaceholders(false);
+      if (prepared.error && patch.federation.outpostModelProxies.some((next) =>
+        this.resolveOutpostModelProxies().some((old) => old.id === next.id && old.authorizedPeerId !== next.authorizedPeerId))) {
+        throw new Error("Unlock Secure Storage before reassigning a proxy placeholder.");
+      }
+    }
+    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS, guard);
+    if (patch.models?.codex?.providers !== undefined) {
+      this.emitCodexModelProviderKeysChanged();
+    }
+    if (patch.models?.codex?.authOverlay !== undefined) {
+      await this.applyCodexAuthOverlaySetting(patch.models.codex.authOverlay);
+    }
+    if (patch.federation?.outpostModelProxies !== undefined) {
+      const validIds = new Set(this.resolveOutpostModelProxies().flatMap((entry) =>
+        [entry.id, ...outpostProxyPeers(entry).map((peer) => outpostProxyGrantId(entry.id, peer))]));
+      await this.pruneOutpostModelProxyPlaceholders(validIds);
+    }
     if (
       patch.models?.codex?.path !== undefined
       || managedCodexPatched
@@ -2722,7 +3317,8 @@ export class DesktopSettingsService {
         || appearancePatch.density !== undefined
         || appearancePatch.sidebarTextSize !== undefined
         || appearancePatch.transcriptTextSize !== undefined
-        || appearancePatch.calmMotion !== undefined)
+        || appearancePatch.calmMotion !== undefined
+        || appearancePatch.fonts !== undefined)
     ) {
       const next = update.values.general?.appearance;
       this.options.onAppearanceChange?.({
@@ -2735,6 +3331,7 @@ export class DesktopSettingsService {
         transcriptTextSize:
           next?.transcriptTextSize ?? DESKTOP_TEXT_SIZE_DEFAULT,
         calmMotion: next?.calmMotion ?? false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, ...next?.fonts },
       });
     }
     // Any successful write notifies generic listeners so main-process services
@@ -2789,6 +3386,10 @@ export class DesktopSettingsService {
     value: string,
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection setup to save this credential.");
+    if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to manage named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to manage proxy placeholder tokens.");
+    }
     if (isMessagingRuntimeSecret(secret)) {
       this.configStore.requireSavedMessagingSafetyAcknowledgment();
     }
@@ -2812,6 +3413,10 @@ export class DesktopSettingsService {
     secret: DesktopSettingsSecretName,
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection settings to remove this credential.");
+    if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to remove named API keys.");
+    if (secret === "outpostModelProxyPlaceholders") {
+      throw new Error("Use Outpost Model Proxies settings to remove proxy placeholder tokens.");
+    }
     if (secret === "telegramBotToken" && this.readConfiguredTelegramConnections() !== undefined) {
       throw new Error("Disable the Telegram connection to stop using it.");
     }
@@ -2959,6 +3564,19 @@ export class DesktopSettingsService {
     await this.options.secretStore.deleteSecret("mcpStdioConnectionSecrets");
   }
 
+  /** Remote HTTP connections' secret headers and OAuth client secrets, one encrypted blob. */
+  async resolveMcpRemoteConnectionSecrets(): Promise<string | undefined> {
+    return await this.options.secretStore.getSecret("mcpRemoteConnectionSecrets");
+  }
+
+  async saveMcpRemoteConnectionSecrets(value: string): Promise<void> {
+    await this.options.secretStore.setSecret("mcpRemoteConnectionSecrets", value);
+  }
+
+  async clearMcpRemoteConnectionSecrets(): Promise<void> {
+    await this.options.secretStore.deleteSecret("mcpRemoteConnectionSecrets");
+  }
+
   async savePwrSnapMcpCredential(value: string): Promise<void> {
     await this.options.secretStore.setSecret("pwrsnapMcpCredential", value);
   }
@@ -2974,12 +3592,60 @@ export class DesktopSettingsService {
    */
   /** Presence of the MathOS Platform key, without decrypting it. */
   async hasMathosPlatformApiKey(): Promise<boolean> {
+    const research = this.configStore.read("research");
+    const origin = research.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN;
+    if (await this.hasBoundApiKey("research_mathos", research.mathos?.apiKeyId, origin)) {
+      return true;
+    }
     return await this.options.secretStore.hasSecret("mathosPlatformApiKey");
   }
 
   resolveMathosPlatformApiKeySync(): string | undefined {
+    const research = this.configStore.read("research");
+    const origin = research.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN;
+    const bound = this.resolveBoundApiKeySync("research_mathos", research.mathos?.apiKeyId, origin);
+    if (bound) return bound;
     // A store that cannot be read throws, so the bridge never starts silently signed out.
     return this.options.secretStore.getSecretSync?.("mathosPlatformApiKey") || undefined;
+  }
+
+  /**
+   * Ordered resolution for the Research custom bridge model:
+   * (1) configured `api_key_env` process env var -> (2) bound `research.harness.api_key_id`
+   * validated against `research_harness_model` & endpoint origin.
+   */
+  resolveResearchHarnessModelApiKeySync(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): string | undefined {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return undefined;
+    const fromEnv = config.apiKeyEnv ? readEnvString(env, config.apiKeyEnv) : undefined;
+    if (fromEnv) return fromEnv;
+    return this.resolveBoundApiKeySync("research_harness_model", config.apiKeyId, config.endpoint);
+  }
+
+  hasResearchHarnessModelApiKeySync(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): boolean {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return false;
+    if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
+    const record = this.findEligibleBoundKeyRecord("research_harness_model", config.apiKeyId, config.endpoint);
+    if (!record) return false;
+    return Boolean(this.options.secretStore.hasSecretSync?.(apiKeySecretName(record.id)));
+  }
+
+  /** Whether a Research bridge model key is configured (env or stored vault slot). Never decrypts. */
+  async hasResearchHarnessModelApiKey(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): Promise<boolean> {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return false;
+    if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
+    return await this.hasBoundApiKey("research_harness_model", config.apiKeyId, config.endpoint);
   }
 
   async resolvePwrGitMcpCredential(): Promise<string | undefined> {
@@ -3292,7 +3958,14 @@ export class DesktopSettingsService {
           this.sessionCodexRetention = Promise.resolve()
             .then(async () => {
               if (this.commandDiscoveryLifetime.signal.aborted) return;
-              await (this.options.retainCachedCodexCommand ?? retainManagedCodexCommand)(cached.command);
+              const channel = this.resolveManagedCodexEnabled()
+                ? this.resolveManagedCodexBuildChannel()
+                : undefined;
+              if (this.options.retainCachedCodexCommand) {
+                await this.options.retainCachedCodexCommand(cached.command, channel);
+              } else {
+                await retainManagedCodexCommand(cached.command, { channel });
+              }
             })
             .then(() => {
               if (this.commandDiscoveryLifetime.signal.aborted
@@ -3352,13 +4025,78 @@ export class DesktopSettingsService {
     return await this.readSettingsProjection();
   }
 
+  /** Verify the updated path. Only a confirmed deletion releases the session pin. */
+  async refreshCodexUpdateVersion(
+    command: string,
+    permit: ProviderDiscoveryPermit,
+  ): Promise<string | undefined> {
+    assertProviderDiscoveryPermit(permit, ["settings-user-action"]);
+    await this.sessionCodexRetention;
+    await this.codexDiscoveryPromise?.catch(() => undefined);
+    const selected = this.readSelectedCodexCommand();
+    if (selected?.command !== command) return;
+    this.sessionCodexCommand ??= selected;
+
+    const generation = this.sessionCodexSelectionGeneration;
+    const signal = this.commandDiscoveryLifetime.signal;
+    const selectionChanged = () => signal.aborted || generation !== this.sessionCodexSelectionGeneration;
+    return await this.commandDiscoveryLifetime.run(async () => {
+      const env = await this.resolveCodexSpawnEnvAsync();
+      if (selectionChanged()) return;
+      const { outcome, version } = await readCommandVersion({
+        command,
+        env,
+        parseVersion: (output) => output.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u)?.[1],
+      });
+      if (selectionChanged()) return;
+      if (outcome === "ok" && version) {
+        const changed = this.sessionCodexCommand?.version !== version;
+        if (changed) this.codexDiscoveryCoordinator.invalidate();
+        this.noteRunningCodexVersion(command, version);
+        this.configStore.recordCodexVersion(command, version, changed);
+        return version;
+      }
+
+      // Spawn can report ENOENT for a missing interpreter, and on Windows a
+      // missing shim can instead return a nonzero exit. Check the path itself.
+      const hasPath = command.includes("/") || (path.sep === "\\" && command.includes("\\"));
+      const missing = hasPath && await realpath(command).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR",
+      );
+      if (selectionChanged()) return;
+      if (missing) {
+        this.sessionCodexSelectionGeneration += 1;
+        this.sessionCodexCommand = undefined;
+        this.rejectedStartupCachedCommand = true;
+        this.codexDiscoveryCoordinator.invalidate();
+        await this.runCodexDiscovery(permit);
+        throw new Error("The Codex executable was removed during the update.");
+      }
+      throw new Error(outcome === "timed_out"
+        ? "Checking the installed Codex version timed out."
+        : "PwrAgent could not verify the installed Codex version.");
+    }, undefined);
+  }
+
   async refreshCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    options: { installOpenAiCodex?: boolean } = {},
   ): Promise<DesktopSettingsSnapshot> {
     assertProviderDiscoveryPermit(permit, [
       "settings-user-action",
       "setup-user-action",
     ]);
+    if (options.installOpenAiCodex) {
+      // The operator asked for OpenAI's Codex. Install or update it before
+      // discovery runs, so the discovery below can select it; a failure
+      // reaches the caller instead of a selection that silently lacks it.
+      if (!this.options.ensureOpenAiCodexRuntime) {
+        throw new Error("PwrAgent can't install Codex on this computer.");
+      }
+      const installed = await this.options.ensureOpenAiCodexRuntime({ checkMode: "force" });
+      if (!installed) throw new Error("PwrAgent couldn't install Codex.");
+    }
     // Explicit Settings/setup discovery retains its existing opt-in switch
     // behavior; only automatic background startup discovery is pinned.
     this.sessionCodexSelectionGeneration += 1;
@@ -3369,23 +4107,25 @@ export class DesktopSettingsService {
 
   private runCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
     assertProviderDiscoveryPermit(permit);
     return this.commandDiscoveryLifetime.run(
-      () => this.runAdmittedCodexDiscovery(permit),
+      () => this.runAdmittedCodexDiscovery(permit, installedUpdate),
       undefined,
     );
   }
 
   private async runAdmittedCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
     assertProviderDiscoveryPermit(permit);
     let releaseCommandSelection!: () => void;
     const commandSelection = new Promise<void>((resolve) => {
       releaseCommandSelection = resolve;
     });
-    const attempt = this.runCodexDiscoveryAttempt(permit, releaseCommandSelection).finally(() => {
+    const attempt = this.runCodexDiscoveryAttempt(permit, releaseCommandSelection, installedUpdate).finally(() => {
       // Settled marks the attempt, not its outcome. A discovery that ran and
       // found nothing is a real answer that surfaces must be free to act on;
       // only a discovery that has not run yet leaves them without one.
@@ -3406,24 +4146,47 @@ export class DesktopSettingsService {
   private async runCodexDiscoveryAttempt(
     permit: ProviderDiscoveryPermit,
     releaseCommandSelection: () => void,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
+    const selectionGeneration = this.sessionCodexSelectionGeneration;
     await this.sessionCodexRetention;
     const signal = this.commandDiscoveryLifetime.signal;
-    if (signal.aborted) return;
-    this.codexSpawnEnvHydratedAt = undefined;
+    const selectionChanged = () =>
+      signal.aborted || selectionGeneration !== this.sessionCodexSelectionGeneration;
+    if (selectionChanged()) return;
+    this.hostSpawnEnvHydratedAt = undefined;
     const config = this.readConfig().config;
     const checkMode = permit.intent === "startup" ? "ttl" : "force";
     const previousManagedCommand =
-      this.managedCodexRuntime?.command
+      this.sessionCodexCommand?.command
+      ?? this.managedCodexRuntime?.command
       ?? this.configStore.read("providers").codex.lastKnownGood?.selectedCommand;
     const managedStartedAt = performance.now();
     try {
-      this.managedCodexRuntime = await this.resolveManagedCodexRuntime(
+      const runtime = installedUpdate ?? await this.resolveManagedCodexRuntime(
         config,
         checkMode,
+        checkMode === "ttl" ? async (updated) => {
+          // Let the original executable probes finish recording the cache
+          // before the verified update starts a new selection.
+          await this.codexDiscoveryPromise?.catch(() => undefined);
+          if (selectionChanged() || !this.resolveManagedCodexEnabled()
+            || this.resolveManagedCodexBuildChannel() !== (
+              config.models?.codex?.managedBuildChannel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT
+            )) return;
+          if (updated.command === this.managedCodexRuntime?.command) {
+            this.managedCodexRuntime = updated;
+            this.options.onStartupDiscoveryResult?.();
+            return;
+          }
+          await this.runCodexDiscovery(permit, updated);
+        } : undefined,
       );
+      if (selectionChanged()) return;
+      this.managedCodexRuntime = runtime;
       this.managedCodexError = undefined;
     } catch (error) {
+      if (selectionChanged()) return;
       this.managedCodexError = error instanceof Error
         ? error.message
         : String(error);
@@ -3435,7 +4198,7 @@ export class DesktopSettingsService {
         failed: Boolean(this.managedCodexError),
       });
     }
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     if (this.managedCodexRuntime) {
       // Release callers already awaiting selection before a listener closes
       // their client. close() drains initialization, which would otherwise
@@ -3446,8 +4209,10 @@ export class DesktopSettingsService {
       this.managedCodexRuntime
       && this.resolveManagedCodexEnabled()
       && this.managedCodexRuntime.command !== previousManagedCommand
-      && !this.sessionCodexCommand
     ) {
+      // A retained startup executable can launch promptly. Once the managed
+      // build is verified, the next generation must resolve the new command.
+      this.sessionCodexCommand = undefined;
       this.managedCodexRuntimeSwitchPending = true;
       await this.publishManagedCodexSelectionChange({
         enabled: true,
@@ -3455,7 +4220,7 @@ export class DesktopSettingsService {
         runtime: this.managedCodexRuntime,
       });
     }
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     const configuredCommand = this.resolveActiveCodexCommand(config);
     const executableStartedAt = performance.now();
     const discovery = await this.codexDiscoveryCoordinator.discover(
@@ -3466,11 +4231,13 @@ export class DesktopSettingsService {
         signal,
       },
     );
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     settingsLog.info("Codex discovery executable probes completed", {
       durationMs: Math.round(performance.now() - executableStartedAt),
       candidateCount: discovery.candidates.length,
     });
+    const effective = await this.applyInstalledOpenAiCodex(discovery);
+    if (selectionChanged()) return;
     const profilesStartedAt = performance.now();
     this.codexProfiles = normalizeCodexProfilesSnapshot(
       discoverCodexAuthProfiles({
@@ -3478,9 +4245,9 @@ export class DesktopSettingsService {
         env: this.env,
       }),
     );
-    const selected = discovery.candidates.find((candidate) => candidate.selected);
+    const selected = effective.candidates.find((candidate) => candidate.selected);
     this.configStore.recordProviderDiscovery("codex", {
-      candidates: discovery.candidates.map((candidate) => ({
+      candidates: effective.candidates.map((candidate) => ({
         command: candidate.command,
         source: candidate.source,
         ...(candidate.version ? { version: candidate.version } : {}),
@@ -3491,16 +4258,48 @@ export class DesktopSettingsService {
             }
           : {}),
       })),
-      ...(discovery.error ? { error: discovery.error } : {}),
-      ...(discovery.selectedCommand
-        ? { selectedCommand: discovery.selectedCommand }
+      ...(effective.error ? { error: effective.error } : {}),
+      ...(effective.selectedCommand
+        ? { selectedCommand: effective.selectedCommand }
         : {}),
       ...(selected?.version ? { selectedVersion: selected.version } : {}),
     });
-    if (discovery.selectedCommand) this.rejectedStartupCachedCommand = false;
+    if (effective.selectedCommand) this.rejectedStartupCachedCommand = false;
     settingsLog.info("Codex discovery profile snapshot completed", {
       durationMs: Math.round(performance.now() - profilesStartedAt),
     });
+  }
+
+  /**
+   * Discovery's answer with the PwrAgent-installed OpenAI Codex filling in when
+   * no user-installed Codex works. Only an install discovery actually selects
+   * is marked in use and checked for updates: one a working PATH Codex
+   * outranks stays on disk untouched rather than downloading releases nobody
+   * runs.
+   */
+  private async applyInstalledOpenAiCodex(
+    discovery: DesktopCodexDiscoverySnapshot,
+  ): Promise<DesktopCodexDiscoverySnapshot> {
+    const ensure = this.options.ensureOpenAiCodexRuntime;
+    if (!ensure) return discovery;
+    try {
+      const installed = await ensure({ checkMode: "read" });
+      const effective = applyOpenAiCodexFallback(discovery, installed);
+      if (!installed || effective.selectedCommand !== installed.command) {
+        this.openAiCodexRuntime = undefined;
+        return effective;
+      }
+      // Marks this version in use, prunes the others, and starts the daily
+      // update check. The selection stays on this version for the session.
+      this.openAiCodexRuntime = await ensure({ checkMode: "ttl" }) ?? installed;
+      return applyOpenAiCodexFallback(discovery, this.openAiCodexRuntime);
+    } catch (error) {
+      settingsLog.warn("OpenAI Codex install could not be read", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.openAiCodexRuntime = undefined;
+      return discovery;
+    }
   }
 
   async resolveCodexCommand(): Promise<ResolvedCodexCommandCandidate> {
@@ -3539,8 +4338,21 @@ export class DesktopSettingsService {
       }
     }
     throw new Error(
-      "Codex discovery has not selected an executable. Refresh Codex in Settings.",
+      "Codex discovery has not selected an executable. Select Check again under Setup in Settings → Codex.",
     );
+  }
+
+  /**
+   * The currently selected Codex executable and version, without probing.
+   */
+  readSelectedCodexSelection(): { command?: string; version?: string } {
+    const selected = this.readSelectedCodexCommand();
+    return selected
+      ? {
+          command: selected.command,
+          ...(selected.version ? { version: selected.version } : {}),
+        }
+      : {};
   }
 
   /**
@@ -3560,9 +4372,11 @@ export class DesktopSettingsService {
       };
     }
     const configuredCommand = this.resolveCodexCommandPreference();
-    const cached = this.codexDiscoveryCoordinator.peek?.(configuredCommand)
+    const observed = this.codexDiscoveryCoordinator.peek?.(configuredCommand)
       ?? (this.rejectedStartupCachedCommand ? undefined
         : codexDiscoveryFromProvider(this.configStore.read("providers").codex));
+    const cached = observed
+      && applyOpenAiCodexFallback(observed, this.openAiCodexRuntime);
     const selected = cached?.candidates.find((candidate) => candidate.selected);
     if (
       !selected
@@ -3595,15 +4409,14 @@ export class DesktopSettingsService {
 
   /**
    * The Codex this process runs was replaced in place (a package manager
-   * repointed or rewrote the same command) and a new app server generation
-   * reported `version`. The retained selection keeps its command and source;
-   * only the version it describes moves, so Settings stops naming the build
-   * that was removed. Never probes the machine.
+   * repointed or rewrote the same command). Update the retained selection with
+   * the version reported by the CLI probe or a new app server generation.
+   * Never probes the machine.
    */
   noteRunningCodexVersion(command: string, version: string): void {
     const session = this.sessionCodexCommand;
     if (!session || session.command !== command || session.version === version) return;
-    settingsLog.info("retained Codex selection now runs a new version", {
+    settingsLog.info("retained Codex version changed", {
       source: session.source,
       ...(session.version ? { previousVersion: session.version } : {}),
       version,
@@ -3656,14 +4469,7 @@ export class DesktopSettingsService {
         .value
         .trim() || undefined
       : undefined;
-    const shouldResolveManagedGrok =
-      grokEnabled
-      && !grokOverride
-      && (
-        grok.managedBuilds
-        ?? this.options.defaultManagedGrokBuilds
-        ?? true
-      );
+    const shouldResolveManagedGrok = grokEnabled && !grokOverride;
     const codexCommand = this.resolveActiveCodexCommand({
       models: structuredClone(this.configStore.read("models")),
     });
@@ -3671,8 +4477,20 @@ export class DesktopSettingsService {
       ?? (shouldResolveManagedGrok
         ? this.options.resolveActiveManagedGrokCommand?.()
         : undefined);
+    const opencode = providerConfigSection(this.configStore.read("providers").opencode);
+    const opencodeEnabled = opencode.enabled !== false;
+    const opencodeOverride = opencodeEnabled
+      ? this.resolveString(opencode.cliPath, ACP_AGENTS_OPENCODE_CLI_PATH_ENV)
+        .value
+        .trim() || undefined
+      : undefined;
+    const shouldResolveManagedOpenCode = opencodeEnabled && !opencodeOverride;
+    const opencodeCommand = opencodeOverride
+      ?? (shouldResolveManagedOpenCode
+        ? this.options.resolveActiveManagedOpenCodeCommand?.()
+        : undefined);
     const gitCommand = this.resolveGitCommandPreference();
-    return [...(gitCommand ? [gitCommand] : this.resolveRuntimeGitCommands()), codexCommand, grokCommand].filter(
+    return [...(gitCommand ? [gitCommand] : this.resolveRuntimeGitCommands()), codexCommand, grokCommand, opencodeCommand].filter(
       (command): command is string => command !== undefined,
     );
   }
@@ -3774,8 +4592,59 @@ export class DesktopSettingsService {
   }
 
   /** Saved `[[models.auto_compaction]]` rules, defaults excluded. */
-  resolveAutoCompactionRules(): DesktopAutoCompactionRule[] {
-    return this.readModelsConfig().autoCompaction ?? [];
+  resolveAutoCompactionRules(): readonly DesktopAutoCompactionRule[] {
+    return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
+  }
+
+  /** Saved `[models] provider_automation_default`, normalized to a valid mode. */
+  resolveProviderAutomationGlobalDefault(): ProviderAutomationGlobalDefaultMode {
+    return resolveProviderAutomationGlobalDefault(this.readModelsConfig());
+  }
+
+  /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
+  resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
+    return (
+      this.readModelsConfig().providerAutomationPolicies
+      ?? EMPTY_PROVIDER_AUTOMATION_POLICIES
+    );
+  }
+
+  private buildProviderAutomationStatuses(
+    policies: ProviderAutomationPolicyTable | undefined,
+    globalDefault?: ProviderAutomationGlobalDefaultMode,
+  ): Record<string, DesktopProviderAutomationStatus> {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      globalDefault,
+    );
+    const normalized = normalizeProviderAutomationPolicies(policies);
+    const knownProviders: AppServerBackendKind[] = [
+      "codex",
+      "claude",
+      "acp:antigravity",
+      "acp:gemini",
+      "acp:grok",
+      "acp:kimi",
+      "acp:opencode",
+      "acp:qwen",
+    ];
+    const providers = new Set<AppServerBackendKind>(knownProviders);
+    for (const entry of Object.values(normalized)) {
+      providers.add(entry.provider);
+    }
+    const statuses: Record<string, DesktopProviderAutomationStatus> = {};
+    for (const provider of providers) {
+      statuses[provider] = buildProviderAutomationStatus({
+        provider,
+        globalDefault: normalizedDefault,
+        policies: normalized,
+        conditionalRule: getProviderAutomationConditionalRule(provider),
+        concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+          provider,
+          normalized,
+        ),
+      });
+    }
+    return statuses;
   }
 
   resolveUsageAccountGroups(): Record<string, string> {
@@ -3787,41 +4656,106 @@ export class DesktopSettingsService {
   }
 
   /** Whether OpenAI Decisions is on, and its dashboard ids. Not secrets. */
-  resolveOpenAIDecisionsSettings(): { enabled?: boolean; organizationId?: string; projectId?: string } {
-    return this.readModelsConfig().openaiDecisions ?? {};
+  resolveOpenAIDecisionsSettings(apiKeyId?: string): { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string } {
+    const raw = this.readModelsConfig().openaiDecisions ?? {};
+    const bound = this.findEligibleBoundKeyRecord("openai_decisions", apiKeyId ?? raw.apiKeyId);
+    return {
+      ...raw,
+      ...(apiKeyId ? { apiKeyId } : {}),
+      ...(raw.organizationId ? {} : bound?.organizationId ? { organizationId: bound.organizationId } : {}),
+      ...(raw.projectId ? {} : bound?.projectId ? { projectId: bound.projectId } : {}),
+    };
   }
 
   /**
-   * The OpenAI Decisions key: the env override first, as for messaging
-   * tokens, then the saved secret. Only the decisions service calls this,
-   * once per request.
+   * Ordered OpenAI Decisions key resolution with source attribution:
+   * (1) env override -> (2) bound `openai_decisions.api_key_id` validated against
+   * `[[api_keys.keys]]` & `allowed_features` -> (3) legacy `openaiDecisionsApiKey`.
    */
+  async resolveOpenAIDecisionsApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "env" | "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const fromEnv = readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV);
+    if (fromEnv) return { value: fromEnv, source: "env" };
+    const keyId = this.readModelsConfig().openaiDecisions?.apiKeyId;
+    const bound = await this.resolveBoundApiKey("openai_decisions", keyId);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
   async resolveOpenAIDecisionsApiKey(): Promise<string | undefined> {
-    return readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV)
-      ?? await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    return (await this.resolveOpenAIDecisionsApiKeyWithSource()).value;
+  }
+
+  /**
+   * Ordered Audio Transcription key resolution with source attribution:
+   * (1) bound `models.audio_transcription_api_key_id` -> (2) legacy `openaiTranscriptionApiKey`.
+   */
+  async resolveOpenAITranscriptionApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const keyId = this.readModelsConfig().audioTranscriptionApiKeyId;
+    const bound = await this.resolveBoundApiKey("audio_transcription", keyId);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
   }
 
   async resolveOpenAITranscriptionApiKey(): Promise<string | undefined> {
-    return await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    return (await this.resolveOpenAITranscriptionApiKeyWithSource()).value;
   }
 
-  /** Whether an OpenAI Decisions key is set, from env or the store. Never decrypts. */
+  /** Whether an OpenAI Decisions key is set, from env, named vault, or legacy slot. Never decrypts. */
   async hasOpenAIDecisionsApiKey(): Promise<boolean> {
-    return Boolean(readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV))
-      || await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false);
+    if (readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV)) return true;
+    const keyId = this.readModelsConfig().openaiDecisions?.apiKeyId;
+    if (await this.hasBoundApiKey("openai_decisions", keyId)) return true;
+    return await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false);
   }
 
-  /** Whether a local or Jev decision key is saved. Never decrypts. */
+  /** Whether a local or Jev decision key is saved (named vault or legacy slot). Never decrypts. */
   async hasDecisionApiKey(provider: DecisionProviderId): Promise<boolean> {
+    const decision = this.readModelsConfig().decisionModels;
+    const feature: ApiKeyFeatureId = provider === "local" ? "decision_local" : "decision_jev";
+    const keyId = provider === "local" ? decision?.local?.apiKeyId : decision?.jev?.apiKeyId;
+    const endpoint = provider === "local"
+      ? decision?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT
+      : undefined;
+    if (await this.hasBoundApiKey(feature, keyId, endpoint)) return true;
     return await this.options.secretStore
       .hasSecret(provider === "local" ? "decisionLocalApiKey" : "typesafeJevApiKey")
       .catch(() => false);
   }
 
-  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
-    return await this.options.secretStore.getSecret(
+  async resolveDecisionApiKeyWithSource(provider: DecisionProviderId): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const decision = this.readModelsConfig().decisionModels;
+    const feature: ApiKeyFeatureId = provider === "local" ? "decision_local" : "decision_jev";
+    const keyId = provider === "local" ? decision?.local?.apiKeyId : decision?.jev?.apiKeyId;
+    const endpoint = provider === "local"
+      ? decision?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT
+      : undefined;
+    const bound = await this.resolveBoundApiKey(feature, keyId, endpoint);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret(
       provider === "local" ? "decisionLocalApiKey" : "typesafeJevApiKey",
     );
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
+  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
+    return (await this.resolveDecisionApiKeyWithSource(provider)).value;
   }
 
   resolveCodexConfigOverrides(): string[] {
@@ -3836,8 +4770,38 @@ export class DesktopSettingsService {
     return [...(this.readModelsConfig().codex?.providers ?? [])];
   }
 
-  /** Stored provider API keys, keyed by provider id. Main process only. */
-  async resolveCodexModelProviderKeys(): Promise<Record<string, string>> {
+  /** A backend's saved environment rows and custom models. Vault rows hold key ids only. */
+  readProviderEnvOverlay(backend: string): ProviderEnvOverlay | undefined {
+    return this.readModelsConfig().providerEnvOverlays?.[backend];
+  }
+
+  /** A backend's environment with its vault keys read, for launching its process. */
+  async resolveProviderEnvOverlay(backend: string): Promise<ProviderEnvOverlayResolution> {
+    return await resolveProviderEnvOverlay(backend, {
+      readOverlay: (id) => this.readProviderEnvOverlay(id),
+      readApiKeyRecords: () => this.readApiKeyRecords(),
+      readSecret: async (id) => await this.options.secretStore.getSecret(apiKeySecretName(id)),
+    });
+  }
+
+  /**
+   * The rows a Settings check of the agent applies: all of them, or none
+   * when a vault key cannot be used, so the check reaches the same endpoint
+   * and account as the agent's turns.
+   */
+  async resolveCheckProviderEnvOverlay(backend: string): Promise<ResolvedProviderEnvOverlay | undefined> {
+    return wholeProviderEnvOverlay(await this.resolveProviderEnvOverlay(backend), (problems) => {
+      settingsLog.warn("provider_env_rows_skipped_for_check", { backend, problems });
+    });
+  }
+
+  /** Changes whenever a backend's launch environment would; holds no secret. */
+  providerEnvOverlayRevision(backend: string): string | undefined {
+    return providerEnvOverlayRevision(this.readProviderEnvOverlay(backend), this.readApiKeyRecords());
+  }
+
+  /** Legacy Codex provider keys stored in the single JSON map slot. */
+  private async readLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
     try {
       const keys = parseCodexModelProviderKeys(
         await this.options.secretStore.getSecret("codexModelProviderKeys"),
@@ -3850,7 +4814,43 @@ export class DesktopSettingsService {
   }
 
   /**
-   * Which providers have a stored key. Snapshots are read often, so the key
+   * Stored provider API keys, keyed by provider id. Main process only.
+   * Ordered fallback per provider: bound `api_key_id` -> legacy `codexModelProviderKeys[id]`.
+   */
+  async resolveCodexModelProviderKeys(): Promise<Record<string, string>> {
+    const legacy = await this.readLegacyCodexModelProviderKeys();
+    const resolved: Record<string, string> = { ...legacy };
+    const providers = this.resolveCodexModelProviders();
+    for (const provider of providers) {
+      if (provider.managedByGateway) delete resolved[provider.id];
+    }
+    if (!providers.some((provider) => provider.apiKeyId)) {
+      return resolved;
+    }
+    const recordsById = new Map(this.readApiKeyRecords().map((record) => [record.id, record]));
+    const decryptedById = new Map<string, string | undefined>();
+    for (const provider of providers) {
+      if (!provider.apiKeyId || provider.managedByGateway) continue;
+      const record = recordsById.get(provider.apiKeyId);
+      if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+        continue;
+      }
+      let secret: string | undefined;
+      if (decryptedById.has(record.id)) {
+        secret = decryptedById.get(record.id);
+      } else {
+        secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+        decryptedById.set(record.id, secret);
+      }
+      if (secret) {
+        resolved[provider.id] = secret;
+      }
+    }
+    return resolved;
+  }
+
+  /**
+   * Which providers have a stored legacy key. Snapshots are read often, so the key
    * map is decrypted at most once per process; every write goes through
    * `setCodexModelProviderApiKey`, which keeps the ids current.
    */
@@ -3861,7 +4861,7 @@ export class DesktopSettingsService {
     if (!await this.options.secretStore.hasSecret("codexModelProviderKeys").catch(() => false)) {
       return new Set();
     }
-    await this.resolveCodexModelProviderKeys();
+    await this.readLegacyCodexModelProviderKeys();
     return this.codexModelProviderKeyIds ?? new Set();
   }
 
@@ -3871,8 +4871,152 @@ export class DesktopSettingsService {
    */
   async resolveCodexModelProviderEnv(): Promise<Record<string, string>> {
     const keys = await this.resolveCodexModelProviderKeys();
-    return Object.fromEntries(this.resolveCodexModelProviders().flatMap((provider) =>
+    const providers = filterProvidersForHarness(this.resolveCodexModelProviders(), "codex");
+    const env: Record<string, string> = Object.fromEntries(providers.flatMap((provider) =>
       keys[provider.id] ? [[codexModelProviderApiKeyEnv(provider.id), keys[provider.id]]] : []));
+    // Gateway header values ride the same private channel as keys: the App
+    // Server's environment, named by `env_http_headers`.
+    const secrets = new Map<string, string | undefined>();
+    for (const provider of providers) {
+      if (provider.managedByGateway) continue;
+      for (const [index, name] of codexProviderHeaderEnvNames(provider.id, provider.headers ?? [])) {
+        const header = provider.headers![index];
+        const value = codexProviderHeaderEnvValue(
+          header,
+          await this.readGatewayHeaderSecret(provider, header, secrets),
+        );
+        if (value) env[name] = value;
+      }
+    }
+    return env;
+  }
+
+  /**
+   * The headers and query parameters PwrAgent's own requests to a provider
+   * send (model discovery, Test connection), with each header value
+   * resolved. Main process only. An `env` header reads the same login-shell
+   * environment Codex gets; a header with no value is left out.
+   */
+  async resolveCodexProviderGateway(
+    provider: CodexModelProviderSettings,
+    shared: GatewayResolution = { secrets: new Map() },
+  ): Promise<CodexProviderGatewayRequest> {
+    const headers: Record<string, string> = {};
+    for (const header of provider.headers ?? []) {
+      let value: string | undefined;
+      if (header.source === "env") {
+        shared.spawnEnv ??= await this.resolveHostSpawnEnvAsync();
+        value = shared.spawnEnv[header.env] || undefined;
+      } else {
+        value = codexProviderHeaderEnvValue(
+          header,
+          await this.readGatewayHeaderSecret(provider, header, shared.secrets),
+        );
+      }
+      if (value) headers[header.name] = value;
+    }
+    return {
+      headers,
+      query: (provider.queryParams ?? []).map(({ name, value }) => [name, value]),
+    };
+  }
+
+  /**
+   * Gateway settings for every provider that has any, by provider id, for
+   * OpenCode's config. Each vault key and the login-shell environment are
+   * read once for the whole set. Gateway-managed providers are left out, as
+   * for Codex.
+   */
+  async resolveCodexProviderGateways(
+    providers: readonly CodexModelProviderSettings[],
+  ): Promise<Record<string, CodexProviderGatewayRequest>> {
+    const gateways: Record<string, CodexProviderGatewayRequest> = {};
+    const shared: GatewayResolution = { secrets: new Map() };
+    for (const provider of providers) {
+      if (provider.managedByGateway) continue;
+      if (!provider.headers?.length && !provider.queryParams?.length) continue;
+      Object.defineProperty(gateways, provider.id, {
+        value: await this.resolveCodexProviderGateway(provider, shared),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return gateways;
+  }
+
+  /**
+   * Environment entries one provider's gateway headers need in a Codex
+   * process of its own, such as the portable discovery probe, whose
+   * environment holds nothing else from the operator's.
+   */
+  async resolveCodexProviderHeaderEnv(
+    provider: CodexModelProviderSettings,
+  ): Promise<Record<string, string>> {
+    const env: Record<string, string> = {};
+    const secrets = new Map<string, string | undefined>();
+    let spawnEnv: NodeJS.ProcessEnv | undefined;
+    for (const [index, header] of (provider.headers ?? []).entries()) {
+      if (header.source === "env") {
+        spawnEnv ??= await this.resolveHostSpawnEnvAsync();
+        const value = spawnEnv[header.env];
+        if (value) env[header.env] = value;
+        continue;
+      }
+      const value = codexProviderHeaderEnvValue(header, await this.readGatewayHeaderSecret(provider, header, secrets));
+      if (value) env[codexProviderHeaderEnv(provider.id, index)] = value;
+    }
+    return env;
+  }
+
+  /** The vault key an `apiKey` header names, when it may be used for this provider. */
+  private async readGatewayHeaderSecret(
+    provider: CodexModelProviderSettings,
+    header: CodexProviderHeader,
+    cache: Map<string, string | undefined>,
+  ): Promise<string | undefined> {
+    if (header.source !== "apiKey" || !header.apiKeyId) return undefined;
+    // Eligibility depends on the provider's endpoint, so it is checked for
+    // each provider; only the vault read is shared, once per key.
+    const record = this.readApiKeyRecords().find((candidate) => candidate.id === header.apiKeyId);
+    if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+      return undefined;
+    }
+    if (cache.has(record.id)) return cache.get(record.id);
+    const secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
+    cache.set(record.id, secret);
+    return secret;
+  }
+
+  /**
+   * Standalone API key vault entries eligible for third-party OpenAI-compatible
+   * OpenCode providers (e.g. MathOS, OpenRouter, custom endpoints).
+   */
+  async resolveEligibleOpenCodeVaultEntries(
+    coveredBaseUrls?: readonly string[],
+    options?: { onlyProviderIds?: readonly string[] },
+  ): Promise<OpenCodeVaultProviderInput[]> {
+    // The same configured providers the Settings summary classifies against
+    // (`buildOpenCodeCatalogSummary`), so a key bound to a provider is never
+    // also launched as a standalone entry, and both sides agree on each id.
+    return await readEligibleOpenCodeVaultEntries({
+      records: this.readApiKeyRecords(),
+      getSecret: (secretName) => this.options.secretStore.getSecret(secretName),
+      coveredProviders: this.resolveCodexModelProviders(),
+      coveredBaseUrls,
+      ...(options?.onlyProviderIds ? { onlyProviderIds: options.onlyProviderIds } : {}),
+    });
+  }
+
+  /**
+   * Build the secret-free OpenCode provider config + companion env map from
+   * PwrAgent's configured third-party providers and eligible vault entries.
+   * A local provider without a configured window is sized from its server.
+   */
+  async resolveOpenCodeRuntimeConfig(): Promise<OpenCodeRuntimeConfig | undefined> {
+    return await resolveOpenCodeRuntimeConfigFromSettings(this, {
+      probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
+    });
   }
 
   /** Save or, with no key, clear one provider's API key. */
@@ -3896,7 +5040,7 @@ export class DesktopSettingsService {
   private codexModelProviderKeyWrites: Promise<void> = Promise.resolve();
 
   private async writeCodexModelProviderApiKey(providerId: string, key: string | undefined): Promise<void> {
-    const keys = await this.resolveCodexModelProviderKeys();
+    const keys = await this.readLegacyCodexModelProviderKeys();
     if (key) {
       keys[providerId] = key;
     } else {
@@ -3919,7 +5063,28 @@ export class DesktopSettingsService {
     return () => this.codexModelProviderKeyListeners.delete(listener);
   }
 
+  private readonly openCodeVaultConfigListeners = new Set<() => void>();
+
+  /** Standalone OpenAI-compatible vault key changes invalidate OpenCode only. */
+  onOpenCodeVaultConfigChanged(listener: () => void): () => void {
+    this.openCodeVaultConfigListeners.add(listener);
+    return () => this.openCodeVaultConfigListeners.delete(listener);
+  }
+
+  private emitOpenCodeVaultConfigChanged(): void {
+    for (const listener of this.openCodeVaultConfigListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener failure must not undo a saved key.
+      }
+    }
+  }
+
   private emitCodexModelProviderKeysChanged(): void {
+    if (this.resolveOutpostModelProxies().some((proxy) => proxy.codexProviderId)) {
+      this.emitOutpostModelProxySecretsChanged();
+    }
     for (const listener of this.codexModelProviderKeyListeners) {
       try {
         listener();
@@ -3927,6 +5092,323 @@ export class DesktopSettingsService {
         // A listener failure must not undo a saved key.
       }
     }
+  }
+
+  async syncOutpostProviders(gateway: string, declarations: unknown): Promise<"synced" | { conflicts: string[] }> {
+    this.configStore.reloadFromDisk("watch");
+    if (this.configStore.fileStatus().kind === "invalid") throw new Error("Invalid Outpost config.");
+    const current = this.resolveCodexModelProviders();
+    const { providers, result } = mergeOutpostProviders(gateway, declarations, current);
+    if (providers !== current) {
+      await this.writeConfigPatchTargeted({ models: { codex: { providers } } });
+    }
+    return result;
+  }
+
+  resolveOutpostModelProxies(): OutpostModelProxyConfig[] {
+    return [...(this.readFederationConfig().outpostModelProxies ?? [])];
+  }
+
+  // A single serialized map update covers every grant, including upgrades from
+  // the old proxy-only slot. Never regenerate a token on a storage read error.
+  async prepareOutpostModelProxyPlaceholders(generate = true, enrolled?: readonly string[]): Promise<{
+    placeholders: Record<string, string>; error?: string;
+  }> {
+    const task = this.outpostModelProxyPlaceholderWrites.catch(() => undefined).then(async () => {
+      const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+      if (error) return { placeholders: {}, error };
+      let changed = false;
+      const proxies = this.resolveOutpostModelProxies();
+      // Only an authoritative enrollment snapshot can retire dynamic grants.
+      // Offline peers remain enrolled. A future enrollment needs a fresh token.
+      if (enrolled) {
+        const roster = new Set(enrolled);
+        const dynamic = new Set(proxies.filter((proxy) => proxy.allOutposts).map((proxy) => proxy.id));
+        for (const slot of Object.keys(placeholders)) {
+          const [id, peer] = slot.replace(/^cleared:/u, "").split(":");
+          if (id && peer && dynamic.has(id) && !roster.has(peer)) {
+            delete placeholders[slot];
+            changed = true;
+          }
+        }
+      }
+      for (const proxy of proxies) {
+        if (!proxy.allOutposts && Object.hasOwn(placeholders, proxy.id)) {
+          placeholders[outpostProxyGrantId(proxy.id, proxy.authorizedPeerId)] ??= placeholders[proxy.id]!;
+          delete placeholders[proxy.id];
+          changed = true;
+        }
+        if (!generate || proxy.enabled === false) continue;
+        for (const peer of outpostProxyPeers(proxy, enrolled)) {
+          const id = outpostProxyGrantId(proxy.id, peer);
+          if (placeholders[id] || placeholders[`cleared:${id}`]) continue;
+          placeholders[id] = `ph_${randomBytes(16).toString("hex")}`;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this.options.secretStore.setSecret("outpostModelProxyPlaceholders", JSON.stringify(placeholders));
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+      }
+      return { placeholders };
+    });
+    this.outpostModelProxyPlaceholderWrites = task.then(() => undefined, () => undefined);
+    return await task;
+  }
+
+  private outpostModelProxyPlaceholderIds?: Set<string>;
+  private outpostModelProxyPlaceholderWrites: Promise<void> = Promise.resolve();
+  private readonly outpostModelProxySecretListeners = new Set<() => void>();
+
+  onOutpostModelProxySecretsChanged(listener: () => void): () => void {
+    this.outpostModelProxySecretListeners.add(listener);
+    return () => this.outpostModelProxySecretListeners.delete(listener);
+  }
+
+  private emitOutpostModelProxySecretsChanged(): void {
+    for (const listener of this.outpostModelProxySecretListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener failure must not undo a saved secret.
+      }
+    }
+  }
+
+  private async readOutpostModelProxyPlaceholderMap(): Promise<{
+    placeholders: Record<string, string>;
+    error?: string;
+    errorKind?: "storage_unavailable" | "access_error" | "malformed";
+  }> {
+    const storageState = this.options.secretStore.describe();
+    if (!storageState.available) {
+      return {
+        placeholders: {},
+        error: storageState.unavailableReason ?? "Host Secure Storage is unavailable.",
+        errorKind: "storage_unavailable",
+      };
+    }
+    const raw = await this.options.secretStore.getSecret("outpostModelProxyPlaceholders");
+    const accessError = this.options.secretStore.getSecretAccessError?.("outpostModelProxyPlaceholders");
+    if (accessError) {
+      return { placeholders: {}, error: accessError, errorKind: "access_error" };
+    }
+    try {
+      const parsed = parseStringSecretMap(raw);
+      this.outpostModelProxyPlaceholderIds = new Set(Object.keys(parsed));
+      return { placeholders: parsed };
+    } catch {
+      return {
+        placeholders: {},
+        error: "Stored Outpost model proxy placeholders are malformed; re-save or rotate the placeholder.",
+        errorKind: "malformed",
+      };
+    }
+  }
+
+  private async readOutpostModelProxyPlaceholderIds(): Promise<Set<string>> {
+    if (this.outpostModelProxyPlaceholderIds) return this.outpostModelProxyPlaceholderIds;
+    if (!await this.options.secretStore.hasSecret("outpostModelProxyPlaceholders").catch(() => false)) {
+      return new Set();
+    }
+    await this.readOutpostModelProxyPlaceholderMap();
+    return this.outpostModelProxyPlaceholderIds ?? new Set();
+  }
+
+  async readOutpostModelProxyPlaceholder(
+    proxyId: string,
+  ): Promise<{ value?: string; error?: string }> {
+    if (!isValidOutpostModelProxyId(proxyId)) return {};
+    const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+    if (error) return { error };
+    const proxy = this.resolveOutpostModelProxies().find((entry) => entry.id === proxyId);
+    return { value: (proxy && placeholders[outpostProxyGrantId(proxyId, proxy.authorizedPeerId)]) ?? placeholders[proxyId] };
+  }
+
+  async setOutpostModelProxyPlaceholder(
+    proxyId: string,
+    placeholder: string | undefined,
+    peerId?: string,
+  ): Promise<{ fingerprint?: string }> {
+    if (!isValidOutpostModelProxyId(proxyId)) {
+      throw new Error("Unknown Outpost model proxy id.");
+    }
+    const proxy = this.resolveOutpostModelProxies().find((entry) => entry.id === proxyId);
+    if (peerId !== undefined && (!proxy || (!proxy.allOutposts && !outpostProxyPeers(proxy).includes(peerId)))) {
+      throw new Error("Unknown Outpost grant.");
+    }
+    const primary = !peerId || peerId === proxy?.authorizedPeerId;
+    const slot = proxy ? outpostProxyGrantId(proxyId, peerId ?? proxy.authorizedPeerId) : proxyId;
+    const validated = placeholder === undefined || placeholder.trim() === ""
+      ? undefined
+      : validateOutpostModelProxyPlaceholder(placeholder);
+    let fingerprint: string | undefined;
+    const write = this.outpostModelProxyPlaceholderWrites
+      .catch(() => undefined)
+      .then(async () => {
+        const { placeholders, error, errorKind } = await this.readOutpostModelProxyPlaceholderMap();
+        if (error) {
+          // Never wipe existing secrets on Secure Storage unavailability or
+          // transient decryption/Keychain access errors (for either set or clear).
+          // Allow replacing malformed JSON when setting/rotating a new placeholder.
+          if (errorKind !== "malformed" || validated === undefined) {
+            throw new Error(error);
+          }
+        }
+        if (primary) delete placeholders[proxyId];
+        if (validated) {
+          delete placeholders[`cleared:${slot}`];
+          placeholders[slot] = validated;
+          fingerprint = deriveApiKeyFingerprint(validated);
+        } else {
+          delete placeholders[slot];
+          // An explicit clear must remain disabled through reconnects.
+          if (proxy) placeholders[`cleared:${slot}`] = "true";
+        }
+        if (Object.keys(placeholders).length > 0) {
+          await this.options.secretStore.setSecret(
+            "outpostModelProxyPlaceholders",
+            JSON.stringify(placeholders),
+          );
+        } else {
+          await this.options.secretStore.deleteSecret("outpostModelProxyPlaceholders");
+        }
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+      });
+    this.outpostModelProxyPlaceholderWrites = write;
+    await write;
+    const configured = this.resolveOutpostModelProxies();
+    if (primary && configured.some((entry) => entry.id === proxyId && entry.authorizedPeerId === proxy?.authorizedPeerId)) {
+      const nextProxies = configured.map((entry) => {
+        if (entry.id !== proxyId) return entry;
+        const { placeholderFingerprint: _old, ...rest } = entry;
+        return fingerprint ? { ...rest, placeholderFingerprint: fingerprint } : rest;
+      });
+      await this.writeConfigPatchTargeted({
+        federation: { outpostModelProxies: nextProxies },
+      });
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    return { fingerprint };
+  }
+
+  async generateOutpostModelProxyPlaceholder(
+    proxyId: string,
+    peerId?: string,
+  ): Promise<{ placeholder: string; fingerprint: string }> {
+    const placeholder = `ph_${randomBytes(16).toString("hex")}`;
+    const { fingerprint } = await this.setOutpostModelProxyPlaceholder(proxyId, placeholder, peerId);
+    return {
+      placeholder,
+      fingerprint: fingerprint ?? deriveApiKeyFingerprint(placeholder),
+    };
+  }
+
+  async pruneOutpostModelProxyPlaceholders(validProxyIds: ReadonlySet<string>): Promise<void> {
+    const write = this.outpostModelProxyPlaceholderWrites
+      .catch(() => undefined)
+      .then(async () => {
+        if (!await this.options.secretStore.hasSecret("outpostModelProxyPlaceholders").catch(() => false)) {
+          this.outpostModelProxyPlaceholderIds = new Set();
+          return;
+        }
+        const { placeholders, error } = await this.readOutpostModelProxyPlaceholderMap();
+        if (error) return;
+        let changed = false;
+        const all = new Set(this.resolveOutpostModelProxies().filter((proxy) => proxy.allOutposts).map((proxy) => proxy.id));
+        for (const id of Object.keys(placeholders)) {
+          const grant = id.replace(/^cleared:/u, "");
+          if (!validProxyIds.has(grant) && !all.has(grant.split(":")[0]!)) {
+            delete placeholders[id];
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        if (Object.keys(placeholders).length > 0) {
+          await this.options.secretStore.setSecret(
+            "outpostModelProxyPlaceholders",
+            JSON.stringify(placeholders),
+          );
+        } else {
+          await this.options.secretStore.deleteSecret("outpostModelProxyPlaceholders");
+        }
+        this.outpostModelProxyPlaceholderIds = new Set(Object.keys(placeholders));
+        this.emitOutpostModelProxySecretsChanged();
+      });
+    this.outpostModelProxyPlaceholderWrites = write;
+    await write;
+  }
+
+  async resolveOutpostModelProxyApiKey(
+    proxy: OutpostModelProxyConfig,
+  ): Promise<
+    | { status: "ok"; value: string; keyId: string }
+    | { status: "missing" | "unreadable" | "ineligible"; reason: string }
+  > {
+    if (proxy.codexProviderId) {
+      const provider = this.resolveCodexModelProviders().find((entry) => entry.id === proxy.codexProviderId);
+      if (!provider || provider.baseUrl !== proxy.upstreamUrl || provider.managedByGateway) {
+        return { status: "missing", reason: "Select an available host Codex provider." };
+      }
+      if (!provider.apiKeyId) {
+        const keys = await this.readLegacyCodexModelProviderKeys();
+        const key = Object.hasOwn(keys, provider.id) ? keys[provider.id]?.trim() : undefined;
+        return key ? { status: "ok", value: key, keyId: provider.id }
+          : { status: "missing", reason: "Store an API key for this provider in AI Providers → Codex." };
+      }
+      proxy = { ...proxy, apiKeyId: provider.apiKeyId };
+    }
+    if (!proxy.apiKeyId) {
+      return {
+        status: "missing",
+        reason: "No API key is bound in Secure Storage. Select or add a key in Settings → Federation.",
+      };
+    }
+    const storageState = this.options.secretStore.describe();
+    if (!storageState.available) {
+      return {
+        status: "unreadable",
+        reason: storageState.unavailableReason ?? "Host Secure Storage is unavailable.",
+      };
+    }
+    const record = this.readApiKeyRecords().find((entry) => entry.id === proxy.apiKeyId);
+    if (!record) {
+      return {
+        status: "missing",
+        reason: "The bound API key no longer exists. Select or add a replacement key in Settings → Federation.",
+      };
+    }
+    if (proxy.codexProviderId && !evaluateApiKeyEligibility(record, "codex_model_provider", proxy.upstreamUrl).eligible) {
+      return { status: "ineligible", reason: "The key is no longer eligible for this Codex provider." };
+    }
+    const eligibility = evaluateApiKeyEligibility(record, "outpost_model_proxy", proxy.upstreamUrl);
+    if (!eligibility.eligible) {
+      const detail = eligibility.originMismatch
+        ? "does not match the proxy's upstream origin"
+        : !eligibility.enabled
+          ? "is not enabled for Outpost model proxies"
+          : "is not compatible with Outpost model proxies";
+      return {
+        status: "ineligible",
+        reason: `Bound API key "${record.name}" ${detail}. Update the key or select another in Settings → Federation.`,
+      };
+    }
+    const slot = apiKeySecretName(record.id);
+    const value = await this.options.secretStore.getSecret(slot);
+    const accessError = this.options.secretStore.getSecretAccessError?.(slot);
+    if (accessError) {
+      return {
+        status: "unreadable",
+        reason: `Could not read API key "${record.name}" from Secure Storage: ${accessError}`,
+      };
+    }
+    if (!value?.trim()) {
+      return {
+        status: "missing",
+        reason: `API key "${record.name}" has no secret stored in Secure Storage. Rotate or re-enter it in Settings → API Keys.`,
+      };
+    }
+    return { status: "ok", value: value.trim(), keyId: record.id };
   }
 
   private readonly codexModelProviderCatalogRefreshers = new Set<(providerIds?: readonly string[]) => Promise<void>>();
@@ -3960,11 +5442,16 @@ export class DesktopSettingsService {
   }
 
   /** Registry construction needs the cached env, not an interactive shell.
-   * Actual provider launches await resolveCodexSpawnEnvAsync before spawning. */
-  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+   * Actual provider, ACP, terminal, and setup-script launches await
+   * resolveHostSpawnEnvAsync before spawning. */
+  readHostSpawnEnvSnapshot(): NodeJS.ProcessEnv {
     return this.options.resolveCodexShellEnv
       ? this.resolveCodexSpawnEnv()
-      : this.ensureBaseCodexSpawnEnv();
+      : this.ensureBaseHostSpawnEnv();
+  }
+
+  readCodexSpawnEnvSnapshot(): NodeJS.ProcessEnv {
+    return this.readHostSpawnEnvSnapshot();
   }
 
   resolveCodexSpawnEnv(): NodeJS.ProcessEnv {
@@ -3981,27 +5468,33 @@ export class DesktopSettingsService {
       );
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    void this.resolveCodexSpawnEnvAsync();
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    void this.resolveHostSpawnEnvAsync();
     return targetEnv;
   }
 
-  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+  /**
+   * Single hydrated interactive login-shell environment shared by every
+   * provider (Codex, Claude, ACP), integrated terminals, and workspace setup
+   * commands so no runtime can drift or miss the user's shell PATH.
+   */
+  async resolveHostSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
     if (this.options.resolveCodexShellEnv) {
       return this.resolveCodexSpawnEnv();
     }
 
-    if (this.codexSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.codexSpawnEnvHydrationPromise);
+    if (this.hostSpawnEnvHydrationPromise) {
+      await this.hostSpawnEnvHydrationPromise;
+      return this.syncHostSpawnEnvGitRuntime();
     }
 
-    const targetEnv = this.ensureBaseCodexSpawnEnv();
-    const hydrationTtlMs = this.codexSpawnEnvHydrationSucceeded
+    const targetEnv = this.ensureBaseHostSpawnEnv();
+    const hydrationTtlMs = this.hostSpawnEnvHydrationSucceeded
       ? CODEX_DISCOVERY_SUCCESS_TTL_MS
       : CODEX_DISCOVERY_NOT_INSTALLED_TTL_MS;
     if (
-      this.codexSpawnEnvHydratedAt !== undefined
-      && this.now() - this.codexSpawnEnvHydratedAt < hydrationTtlMs
+      this.hostSpawnEnvHydratedAt !== undefined
+      && this.now() - this.hostSpawnEnvHydratedAt < hydrationTtlMs
     ) {
       return targetEnv;
     }
@@ -4011,14 +5504,14 @@ export class DesktopSettingsService {
         .then((shellEnv) => {
           const logger = getMainLogger("pwragent:shell-environment");
           if (!shellEnv || Object.keys(shellEnv).length === 0) {
-            this.codexSpawnEnvHydratedAt = this.now();
-            this.codexSpawnEnvHydrationSucceeded = false;
+            this.hostSpawnEnvHydratedAt = this.now();
+            this.hostSpawnEnvHydrationSucceeded = false;
             logger.warn("login-shell-env-merge-empty", {
               parentPathLength: this.env.PATH?.length ?? 0,
               parentShell: this.env.SHELL,
               shellCandidates: defaultLoginShellCandidates(this.env),
             });
-            return targetEnv;
+            return this.syncHostSpawnEnvGitRuntime();
           }
 
           logger.info("login-shell-env-merged", {
@@ -4028,88 +5521,47 @@ export class DesktopSettingsService {
             hadNvmDir: Boolean(shellEnv.NVM_DIR),
             hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
           });
-          mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-          const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-          for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-          Object.assign(targetEnv, bundledEnv);
+          const rebuiltRaw = buildPwrAgentChildProcessEnv(this.env, shellEnv);
           if (this.startupCodexHome) {
-            targetEnv.CODEX_HOME = this.startupCodexHome;
+            rebuiltRaw.CODEX_HOME = this.startupCodexHome;
           }
-          this.codexSpawnEnvHydratedAt = this.now();
-          this.codexSpawnEnvHydrationSucceeded = true;
-          return targetEnv;
+          this.rawHostSpawnEnv = rebuiltRaw;
+          this.rawHostSpawnEnvRevision += 1;
+          this.hostSpawnEnvHydratedAt = this.now();
+          this.hostSpawnEnvHydrationSucceeded = true;
+          return this.syncHostSpawnEnvGitRuntime();
         }),
       targetEnv,
     );
-    this.codexSpawnEnvHydrationPromise = hydrationPromise;
+    this.hostSpawnEnvHydrationPromise = hydrationPromise;
     try {
       return await hydrationPromise;
     } finally {
-      if (this.codexSpawnEnvHydrationPromise === hydrationPromise) {
-        this.codexSpawnEnvHydrationPromise = undefined;
+      if (this.hostSpawnEnvHydrationPromise === hydrationPromise) {
+        this.hostSpawnEnvHydrationPromise = undefined;
       }
     }
   }
 
-  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
-    if (this.options.resolveCodexShellEnv) {
-      return this.withStartupCodexHome(
-        buildPwrAgentChildProcessEnv(
-          mergeLoginShellEnvIntoEnv(buildPwrAgentChildProcessEnv(this.env), {
-            resolveShellEnv: this.options.resolveCodexShellEnv,
-            logger: getMainLogger("pwragent:shell-environment"),
-          }),
-        ),
-      );
-    }
-
-    if (this.terminalSpawnEnvHydrationPromise) {
-      return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
-    }
-
-    const targetEnv = this.ensureBaseTerminalSpawnEnv();
-    this.terminalSpawnEnvHydrationPromise = this.commandDiscoveryLifetime.run(
-      () => resolveInteractiveLoginShellEnvAsync(
-        this.env,
-        this.commandDiscoveryLifetime.signal,
-      ).then((shellEnv) => {
-        const logger = getMainLogger("pwragent:shell-environment");
-        if (!shellEnv || Object.keys(shellEnv).length === 0) {
-          logger.warn("terminal-login-shell-env-merge-empty", {
-            parentPathLength: this.env.PATH?.length ?? 0,
-            parentShell: this.env.SHELL,
-            shellCandidates: defaultLoginShellCandidates(this.env),
-          });
-          return targetEnv;
-        }
-
-        logger.info("terminal-login-shell-env-merged", {
-          keys: Object.keys(shellEnv).length,
-          parentPathLength: this.env.PATH?.length ?? 0,
-          hydratedPathLength: shellEnv.PATH?.length ?? 0,
-          hadNvmDir: Boolean(shellEnv.NVM_DIR),
-          hadHomebrewPrefix: Boolean(shellEnv.HOMEBREW_PREFIX),
-        });
-        mergePwrAgentChildProcessEnv(targetEnv, shellEnv);
-        const bundledEnv = gitRuntimeEnvironment(targetEnv, this.resolveGitCommandPreference());
-        for (const key of Object.keys(targetEnv)) delete targetEnv[key];
-        Object.assign(targetEnv, bundledEnv);
-        if (this.startupCodexHome) {
-          targetEnv.CODEX_HOME = this.startupCodexHome;
-        }
-        return targetEnv;
-      }),
-      targetEnv,
-    );
-
-    return this.applyGitRuntime(await this.terminalSpawnEnvHydrationPromise);
+  async resolveCodexSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
   }
 
-  private ensureBaseCodexSpawnEnv(): NodeJS.ProcessEnv {
-    this.codexSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.codexSpawnEnv);
+  async resolveTerminalSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
+    return await this.resolveHostSpawnEnvAsync();
+  }
+
+  private ensureBaseHostSpawnEnv(): NodeJS.ProcessEnv {
+    if (!this.rawHostSpawnEnv) {
+      const baseRaw = buildPwrAgentChildProcessEnv(this.env);
+      if (this.startupCodexHome) {
+        baseRaw.CODEX_HOME = this.startupCodexHome;
+      }
+      this.rawHostSpawnEnv = baseRaw;
+      this.rawHostSpawnEnvRevision += 1;
+    }
+    this.hostSpawnEnv ??= {};
+    return this.syncHostSpawnEnvGitRuntime();
   }
 
   /**
@@ -4138,10 +5590,7 @@ export class DesktopSettingsService {
   private async resolveManagedCodexRuntime(
     config: DesktopSettingsConfig,
     checkMode: ManagedCodexCheckMode,
-    options: {
-      signal?: AbortSignal;
-      waitForUpdate?: boolean;
-    } = {},
+    onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>,
   ): Promise<ManagedCodexRuntime | undefined> {
     if (
       !this.options.ensureManagedCodexRuntime
@@ -4158,37 +5607,13 @@ export class DesktopSettingsService {
     ) {
       return undefined;
     }
-    return await this.ensureManagedCodexRuntime(checkMode, {
+    return await this.options.ensureManagedCodexRuntime({
+      checkMode,
       channel: config.models?.codex?.managedBuildChannel
         ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT,
-      signal: options.signal ?? this.resolveManagedCodexUpdateSignal(),
-      ...(options.waitForUpdate !== undefined
-        ? { waitForUpdate: options.waitForUpdate }
-        : {}),
+      signal: this.resolveManagedCodexUpdateSignal(),
+      ...(onBackgroundUpdate ? { onBackgroundUpdate } : {}),
     });
-  }
-
-  private async ensureManagedCodexRuntime(
-    checkMode: ManagedCodexCheckMode,
-    options: {
-      channel: DesktopUpdateChannel;
-      signal?: AbortSignal;
-      waitForUpdate?: boolean;
-    },
-  ): Promise<ManagedCodexRuntime> {
-    if (!this.options.ensureManagedCodexRuntime) {
-      throw new Error("Managed Codex installation is unavailable.");
-    }
-    const runtime = await this.options.ensureManagedCodexRuntime({
-      channel: options.channel,
-      checkMode,
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.waitForUpdate !== undefined
-        ? { waitForUpdate: options.waitForUpdate }
-        : {}),
-    });
-    this.managedCodexRuntime = runtime;
-    return runtime;
   }
 
   private resolveManagedCodexUpdateSignal(): AbortSignal {
@@ -4206,27 +5631,105 @@ export class DesktopSettingsService {
     this.managedCodexUpdateAbortController = undefined;
   }
 
-  private ensureBaseTerminalSpawnEnv(): NodeJS.ProcessEnv {
-    this.terminalSpawnEnv ??= this.withStartupCodexHome(
-      buildPwrAgentChildProcessEnv(this.env),
-    );
-    return this.applyGitRuntime(this.terminalSpawnEnv);
-  }
-
-  private applyGitRuntime(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const next = gitRuntimeEnvironment(env, this.resolveGitCommandPreference());
-    for (const key of Object.keys(env)) delete env[key];
-    Object.assign(env, next);
-    return env;
+  private syncHostSpawnEnvGitRuntime(): NodeJS.ProcessEnv {
+    const gitPreference = this.resolveGitCommandPreference();
+    const proxy = this.resolveNetworkProxyEnvInputs();
+    const envKey = [
+      this.rawHostSpawnEnvRevision,
+      gitPreference ?? "",
+      getSelectedManagedGit() ?? "",
+      bundledGitDirectory(),
+      resolvePwragentRoot(),
+      networkProxyCacheKey(proxy.settings, proxy.passwords),
+    ].join("\0");
+    if (this.hostSpawnEnvKey === envKey) {
+      return this.hostSpawnEnv!;
+    }
+    const next = gitRuntimeEnvironment(this.rawHostSpawnEnv!, gitPreference);
+    if (this.startupCodexHome) {
+      next.CODEX_HOME = this.startupCodexHome;
+    }
+    applyNetworkProxyEnvironment(next, proxy.settings, {
+      passwords: proxy.passwords,
+      platform: process.platform,
+    });
+    const target = this.hostSpawnEnv!;
+    for (const key of Object.keys(target)) delete target[key];
+    Object.assign(target, next);
+    this.hostSpawnEnvKey = envKey;
+    return target;
   }
 
   private withStartupCodexHome(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     env = gitRuntimeEnvironment(env, this.resolveGitCommandPreference());
+    const proxy = this.resolveNetworkProxyEnvInputs();
+    applyNetworkProxyEnvironment(env, proxy.settings, {
+      passwords: proxy.passwords,
+      platform: process.platform,
+    });
     if (!this.startupCodexHome) return env;
     return {
       ...env,
       CODEX_HOME: this.startupCodexHome,
     };
+  }
+
+  private async readNetworkSettingsSnapshot(
+    config: DesktopSettingsConfig,
+    storageAvailable: boolean,
+  ): Promise<DesktopNetworkSettingsSnapshot> {
+    const proxy = config.network?.proxy;
+    const value = <T,>(saved: T | undefined, fallback: T): DesktopSettingsValue<T> =>
+      saved !== undefined ? { value: saved, source: "config" } : { value: fallback, source: "default" };
+    // A password typed into config.toml by hand still reaches the launcher,
+    // but never the renderer: show the URL without it.
+    const url = (saved: string | undefined, kind: NetworkProxyKind): string | undefined => {
+      if (saved === undefined) return undefined;
+      const result = validateProxyUrl(saved, kind);
+      return result.ok && !result.empty ? result.url : redactUrlCredentials(saved);
+    };
+    const passwordStates = await Promise.all(NETWORK_PROXY_KINDS.map(async (spec) => [
+      spec.kind,
+      await this.readSecretState(NETWORK_PROXY_PASSWORD_SECRETS[spec.kind], undefined, storageAvailable),
+    ] as const));
+    return {
+      proxy: {
+        mode: value(proxy?.mode, DEFAULT_NETWORK_PROXY_MODE),
+        httpProxy: value(url(proxy?.httpProxy, "http"), ""),
+        httpsProxy: value(url(proxy?.httpsProxy, "https"), ""),
+        allProxy: value(url(proxy?.allProxy, "all"), ""),
+        noProxy: value(proxy?.noProxy, []),
+        passwords: Object.fromEntries(passwordStates) as DesktopNetworkSettingsSnapshot["proxy"]["passwords"],
+        passwordInConfig: Object.fromEntries(NETWORK_PROXY_KINDS.map((spec) => {
+          const saved = networkProxyUrlFor(resolveNetworkProxySettings(proxy), spec.kind);
+          const result = saved ? validateProxyUrl(saved, spec.kind) : undefined;
+          return [spec.kind, Boolean(result?.ok && !result.empty && result.password !== undefined)];
+        })),
+        // What System mode passes on: the login-shell env before PwrAgent's
+        // proxy settings apply, never with credentials.
+        inherited: describeProxyEnvironment(this.rawHostSpawnEnv ?? this.env),
+      },
+    };
+  }
+
+  /**
+   * `[network.proxy]` and the passwords its URLs need. Passwords are read only
+   * for a manual URL that names a user, and only to build a child env.
+   */
+  private resolveNetworkProxyEnvInputs(): {
+    settings: NetworkProxySettings;
+    passwords: NetworkProxyPasswords;
+  } {
+    const settings = resolveNetworkProxySettings(this.configStore.read("network").proxy);
+    const passwords: NetworkProxyPasswords = {};
+    if (settings.mode === "manual") {
+      for (const spec of NETWORK_PROXY_KINDS) {
+        if (!networkProxyUrlFor(settings, spec.kind)?.includes("@")) continue;
+        const password = this.options.secretStore.getSecretSync?.(NETWORK_PROXY_PASSWORD_SECRETS[spec.kind]);
+        if (password) passwords[spec.kind] = password;
+      }
+    }
+    return { settings, passwords };
   }
 
   resolveGhCommandPreference(): string | undefined {
@@ -4284,6 +5787,27 @@ export class DesktopSettingsService {
       || configured
       || undefined
     );
+  }
+
+  resolveGlabHostPreference(): string | undefined {
+    const configured = this.configStore.read("applications").glab?.host;
+    return (
+      readEnvString(this.env, GLAB_HOST_ENV)
+      || configured?.trim()
+      || undefined
+    );
+  }
+
+  resolveForgeHostSelection(provider: ForgeKind): {
+    mode: "all" | "selected";
+    allowedHosts: string[];
+  } {
+    const applications = this.configStore.read("applications");
+    const entry = applications[FORGE_PRODUCTS[provider].cli];
+    return {
+      mode: entry?.hostSelection ?? "all",
+      allowedHosts: entry?.allowedHosts ?? [],
+    };
   }
 
   resolveGitCommandPreference(): string | undefined {
@@ -4487,6 +6011,7 @@ export class DesktopSettingsService {
     const fileStatus = this.configStore.fileStatus();
     return {
       config: structuredClone({
+        apiKeys: this.configStore.read("apiKeys"),
         general: this.configStore.read("general").settings,
         onboarding: onboarding.completedSource === "migrated"
           ? {}
@@ -4501,10 +6026,25 @@ export class DesktopSettingsService {
         federation: this.configStore.read("federation"),
         models: this.configStore.read("models"),
         acpAgents: {
-          antigravity: providerConfigSection(providers.antigravity),
+          antigravity: {
+            ...providerConfigSection(providers.antigravity),
+            ...(providers.antigravity.configured.automationRestrictionDisabled !== undefined
+              ? {
+                  automationRestrictionDisabled:
+                    providers.antigravity.configured.automationRestrictionDisabled,
+                }
+              : {}),
+            ...(providers.antigravity.configured.apiBillingAttestation
+              ? {
+                  apiBillingAttestation:
+                    providers.antigravity.configured.apiBillingAttestation,
+                }
+              : {}),
+          },
           gemini: providerConfigSection(providers.gemini),
           grok: providerConfigSection(providers.grok),
           kimi: providerConfigSection(providers.kimi),
+          opencode: providerConfigSection(providers.opencode),
           qwen: providerConfigSection(providers.qwen),
         },
         applications: this.configStore.read("applications"),
@@ -4513,8 +6053,10 @@ export class DesktopSettingsService {
         worktrees: this.configStore.read("worktrees"),
         ui: this.configStore.read("ui"),
         integratedTerminal: this.configStore.read("integratedTerminal"),
+        network: this.configStore.read("network"),
         imageUploads: this.configStore.read("imageUploads"),
         research: this.configStore.read("research"),
+        factory: this.configStore.read("factory"),
       } satisfies DesktopSettingsConfig),
       ...(fileStatus.kind === "invalid" ? { error: fileStatus.error } : {}),
     };
@@ -4731,11 +6273,29 @@ export class DesktopSettingsService {
     };
   }
 
+  private resolveAppearanceFonts(
+    configValue: Partial<DesktopAppearanceFonts> | undefined,
+  ): DesktopSettingsValue<DesktopAppearanceFonts> {
+    return {
+      value: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT, ...configValue },
+      source: configValue === undefined ? "default" : "config",
+    };
+  }
+
   private resolveContextMoonStyle(
     configValue: DesktopContextMoonStyle | undefined,
   ): DesktopSettingsValue<DesktopContextMoonStyle> {
     return {
       value: configValue ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT,
+      source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  private resolveTerminalDock(
+    configValue: DesktopTerminalDock | undefined,
+  ): DesktopSettingsValue<DesktopTerminalDock> {
+    return {
+      value: configValue ?? DESKTOP_TERMINAL_DOCK_DEFAULT,
       source: configValue === undefined ? "default" : "config",
     };
   }
@@ -4785,6 +6345,59 @@ export class DesktopSettingsService {
     return {
       value: configValue ?? DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
       source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  private resolveFederationSettings(federation: DesktopSettingsConfig["federation"]) {
+    return {
+      mode: this.resolveFederationMode(federation?.mode),
+      protocolMode: {
+        value: federation?.protocolMode ?? DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
+        source: federation?.protocolMode === undefined ? "default" : "config",
+      } satisfies DesktopSettingsValue<DesktopFederationProtocolMode>,
+      memberRole: this.resolveFederationMemberRole(federation?.memberRole),
+      instanceLabel: this.resolveConfigString(federation?.instanceLabel),
+      instanceNotes: this.resolveConfigString(federation?.instanceNotes),
+      listenHost: this.resolveConfigStringWithDefault(
+        federation?.listenHost,
+        "127.0.0.1",
+      ),
+      listenPort: this.resolveConfigNumber(federation?.listenPort, 47830),
+      compressionEnabled: this.resolveConfigBoolean(
+        federation?.compressionEnabled,
+        true,
+      ),
+      resourceCheckoutsEnabled: this.resolveResourceCheckoutSetting(federation),
+      allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
+      allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
+      allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),
+      allowFilePull: this.resolveConfigBoolean(federation?.allowFilePull, false),
+      allowFilePullOutsideThreadDirectories: this.resolveConfigBoolean(federation?.allowFilePullOutsideThreadDirectories, false),
+      filePushDirectory: this.resolveConfigString(federation?.filePushDirectory),
+      publicUrl: this.resolveConfigString(federation?.publicUrl),
+      gatewayUrl: this.resolveConfigString(federation?.gatewayUrl),
+      gatewayEndpoints: this.resolveFederationEndpointList(
+        federation?.gatewayEndpoints,
+        federation?.gatewayUrl,
+      ),
+      advertisedEndpoints: this.resolveFederationEndpointList(
+        federation?.advertisedEndpoints,
+      ),
+      cloudflareEndpoint: this.resolveConfigString(
+        federation?.cloudflareEndpoint,
+      ),
+      cloudflareMtlsEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareMtlsEnabled,
+        false,
+      ),
+      cloudflareAccessServiceAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessServiceAuthEnabled,
+        false,
+      ),
+      cloudflareAccessOAuthEnabled: this.resolveConfigBoolean(
+        federation?.cloudflareAccessOAuthEnabled,
+        false,
+      ),
     };
   }
 
@@ -5387,6 +7000,711 @@ export class DesktopSettingsService {
     }
   }
 
+  private readonly apiKeyAuthErrors = new Map<
+    string,
+    { valueSha256Prefix: string; error: ApiKeyLastAuthError }
+  >();
+  /** Serializes vault read-modify-write mutations so concurrent calls never clobber `[[api_keys.keys]]`. */
+  private apiKeyMutationTail: Promise<unknown> = Promise.resolve();
+
+  private runApiKeyMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.apiKeyMutationTail.then(fn, fn);
+    this.apiKeyMutationTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /** Read the current named API key metadata records from config. */
+  readApiKeyRecords(): ApiKeyRecord[] {
+    return [...(this.configStore.read("apiKeys").keys ?? [])];
+  }
+
+  /** Record an in-memory auth failure for a named key; cleared automatically when rotated. */
+  recordApiKeyAuthError(
+    keyId: string,
+    error: Omit<ApiKeyLastAuthError, "at"> & { at?: string },
+  ): void {
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return;
+    this.apiKeyAuthErrors.set(keyId, {
+      valueSha256Prefix: record.valueSha256Prefix,
+      error: {
+        ...error,
+        at: error.at ?? new Date(this.now()).toISOString(),
+      },
+    });
+  }
+
+  clearApiKeyAuthError(keyId: string): void {
+    this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  private async readEmbeddingSettingsProjection(config: ConfigReadResult["config"]) {
+    const embeddings = config.models?.embeddings;
+    const settings = resolveEmbeddingSettings(embeddings);
+    const key = settings ? eligibleEmbeddingKey(settings, config.apiKeys?.keys ?? []) : undefined;
+    const embeddingsKeyPresent = Boolean(settings && key
+      && await this.hasBoundApiKey("embeddings", key.id, settings.endpoint));
+    return {
+      embeddings,
+      embeddingsKeyPresent,
+      embeddingsConfigurationId: settings ? embeddingConfigurationId(settings, key, embeddingsKeyPresent) : undefined,
+    };
+  }
+
+  readEmbeddingConfigurationId(): string | undefined {
+    const settings = resolveEmbeddingSettings(this.readModelsConfig().embeddings);
+    if (!settings) return undefined;
+    const key = eligibleEmbeddingKey(settings, this.readApiKeyRecords());
+    return embeddingConfigurationId(settings, key, key ? this.hasNamedApiKeySecretSync(key.id) : false);
+  }
+
+  hasNamedApiKeySecretSync(keyId: string): boolean {
+    try {
+      return this.options.secretStore.hasSecretSync?.(apiKeySecretName(keyId)) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Resolve a specific named key by id, validating eligibility for `feature` (and optional endpoint origin). */
+  async resolveNamedApiKeyById(
+    keyId: string,
+    feature?: ApiKeyFeatureId,
+    endpointUrl?: string,
+  ): Promise<string | undefined> {
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return undefined;
+    if (feature && !evaluateApiKeyEligibility(record, feature, endpointUrl).eligible) {
+      return undefined;
+    }
+    return await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+  }
+
+  private findEligibleBoundKeyRecord(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): ApiKeyRecord | undefined {
+    if (!keyId) return undefined;
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return undefined;
+    return evaluateApiKeyEligibility(record, feature, endpointUrl).eligible
+      ? record
+      : undefined;
+  }
+
+  private async hasBoundApiKey(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): Promise<boolean> {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return false;
+    return await this.options.secretStore
+      .hasSecret(apiKeySecretName(record.id))
+      .catch(() => false);
+  }
+
+  private async resolveBoundApiKey(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): Promise<string | undefined> {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return undefined;
+    return await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+  }
+
+  private resolveBoundApiKeySync(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): string | undefined {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return undefined;
+    return this.options.secretStore.getSecretSync?.(apiKeySecretName(record.id)) || undefined;
+  }
+
+  private async buildApiKeysSnapshot(
+    config: DesktopSettingsConfig,
+    secretStoreAvailable: boolean,
+    legacySlots: LegacyApiKeySlotStatus,
+  ): Promise<DesktopApiKeysSnapshot> {
+    const records = config.apiKeys?.keys ?? [];
+    if (records.length === 0) {
+      return { keys: [], legacySlots };
+    }
+    const bindingsByKeyId = indexApiKeyBindings(config);
+    const hasSecretSync = this.options.secretStore.hasSecretSync?.bind(this.options.secretStore);
+    const keys = await Promise.all(records.map(async (record): Promise<DesktopApiKeySnapshotEntry> => {
+      const slot = apiKeySecretName(record.id);
+      let secretStored = false;
+      let secretError: string | undefined;
+      if (secretStoreAvailable) {
+        try {
+          secretStored = hasSecretSync
+            ? hasSecretSync(slot)
+            : await this.options.secretStore.hasSecret(slot);
+          secretError = this.options.secretStore.getSecretAccessError?.(slot);
+        } catch (error) {
+          secretError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      const authErrorEntry = this.apiKeyAuthErrors.get(record.id);
+      const lastAuthError =
+        authErrorEntry && authErrorEntry.valueSha256Prefix === record.valueSha256Prefix
+          ? authErrorEntry.error
+          : undefined;
+      if (authErrorEntry && !lastAuthError) {
+        this.apiKeyAuthErrors.delete(record.id);
+      }
+      return {
+        ...record,
+        secretStored,
+        ...(secretError ? { secretError } : {}),
+        ...(lastAuthError ? { lastAuthError } : {}),
+        boundFeatures: bindingsByKeyId.get(record.id) ?? [],
+      };
+    }));
+    return { keys, legacySlots };
+  }
+
+  private async readLegacySlotsForAutoBind(): Promise<LegacyApiKeySlotStatus> {
+    const has = (secret: DesktopSettingsSecretName) =>
+      this.options.secretStore.hasSecret(secret).catch(() => false);
+    const [audio, openaiDec, jev, local, mathos, codexIds] = await Promise.all([
+      has("openaiTranscriptionApiKey"),
+      has("openaiDecisionsApiKey"),
+      has("typesafeJevApiKey"),
+      has("decisionLocalApiKey"),
+      has("mathosPlatformApiKey"),
+      this.readCodexModelProviderKeyIds(),
+    ]);
+    return {
+      audioTranscription: audio,
+      openaiDecisions: openaiDec,
+      decisionJev: jev,
+      decisionLocal: local,
+      researchMathos: mathos,
+      codexModelProviderIds: [...codexIds],
+    };
+  }
+
+  /** Create a new named API key: encrypts secret in `state.db`, writes non-secret metadata + optional bindings to `config.toml`. */
+  async createApiKey(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.createApiKeyLocked(request));
+  }
+
+  private async createApiKeyLocked(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    if (!isApiKeyProvider(request.provider)) {
+      throw new Error("Choose a valid API key provider.");
+    }
+    const existing = this.readApiKeyRecords();
+    if (existing.length >= API_KEY_MAX_COUNT) {
+      throw new Error(`You can store at most ${API_KEY_MAX_COUNT} API keys in one profile.`);
+    }
+    const valueProblem = validateApiKeyRawValue(request.value);
+    if (valueProblem) throw new Error(valueProblem);
+    const trimmedValue = request.value.trim();
+
+    const nameProblem = validateApiKeyName(request.name, request.provider, existing);
+    if (nameProblem) throw new Error(nameProblem);
+    const noteProblem = validateApiKeyNote(request.note);
+    if (noteProblem) throw new Error(noteProblem);
+
+    const orgProblem = request.provider === "openai"
+      ? validateOpenAiDashboardId(request.organizationId)
+      : undefined;
+    if (orgProblem) throw new Error(`Organization ID: ${orgProblem}`);
+    const projProblem = request.provider === "openai"
+      ? validateOpenAiDashboardId(request.projectId)
+      : undefined;
+    if (projProblem) throw new Error(`Project ID: ${projProblem}`);
+
+    const baseUrlResult = request.provider === "custom"
+      ? validateApiKeyBaseUrl(request.baseUrl)
+      : { ok: true as const, value: undefined };
+    if (!baseUrlResult.ok) throw new Error(baseUrlResult.error);
+
+    let expiresAt = request.expiresAt ? normalizeApiKeyExpiresAt(request.expiresAt) : undefined;
+    if (request.expiresAt && !expiresAt) {
+      throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+    }
+    let expiresAtSource = expiresAt ? (request.expiresAtSource ?? "user") : undefined;
+    if (!expiresAt) {
+      const jwtExpiry = detectJwtExpiresAt(trimmedValue);
+      if (jwtExpiry) {
+        expiresAt = jwtExpiry;
+        expiresAtSource = "detected";
+      }
+    }
+
+    const allowedFeatures = filterAllowedFeaturesForProvider(
+      request.provider,
+      request.allowedFeatures,
+    );
+    const id = `ak_${randomBytes(12).toString("base64url")}`;
+    const nowIso = new Date(this.now()).toISOString();
+    const record: ApiKeyRecord = {
+      id,
+      provider: request.provider,
+      name: request.name.trim(),
+      ...(request.note?.trim() ? { note: request.note.trim() } : {}),
+      fingerprint: deriveApiKeyFingerprint(trimmedValue),
+      valueSha256Prefix: computeApiKeySha256Prefix(trimmedValue),
+      ...(request.provider === "openai" && request.organizationId?.trim()
+        ? { organizationId: request.organizationId.trim() }
+        : {}),
+      ...(request.provider === "openai" && request.projectId?.trim()
+        ? { projectId: request.projectId.trim() }
+        : {}),
+      ...(baseUrlResult.value ? { baseUrl: baseUrlResult.value } : {}),
+      ...(expiresAt ? { expiresAt, expiresAtSource } : {}),
+      allowedFeatures,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    // Store encrypted secret first so an unavailable keychain fails cleanly before touching TOML.
+    const slot = apiKeySecretName(id);
+    await this.options.secretStore.setSecret(slot, trimmedValue);
+    try {
+      const currentConfig = this.readCurrentConfigObject();
+      const legacySlots = await this.readLegacySlotsForAutoBind();
+      const { patch: bindPatch } = request.bindFeatures?.length
+        ? buildBindFeaturesPatch(currentConfig, record, request.bindFeatures, legacySlots)
+        : { patch: {} };
+      await this.writeConfigPatchTargeted({
+        ...bindPatch,
+        apiKeys: { keys: [...existing, record] },
+      });
+    } catch (error) {
+      await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
+      throw error;
+    }
+
+    const snapshot = await this.readSettingsProjection();
+    if (isOpenCodeStandaloneVaultRecord(record)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    const key = snapshot.apiKeys?.keys.find((entry) => entry.id === id);
+    return { key, snapshot };
+  }
+
+  /** Update non-secret metadata for an existing named key and clear any bindings invalidated by the change. */
+  async updateApiKey(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.updateApiKeyLocked(request));
+  }
+
+  private async updateApiKeyLocked(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const index = existing.findIndex((entry) => entry.id === request.id);
+    if (index === -1) throw new Error("API key not found.");
+    const current = existing[index]!;
+
+    const nextName = request.name !== undefined ? request.name.trim() : current.name;
+    const nameProblem = validateApiKeyName(nextName, current.provider, existing, current.id);
+    if (nameProblem) throw new Error(nameProblem);
+
+    const nextNote = request.note === null
+      ? undefined
+      : request.note !== undefined
+        ? request.note.trim() || undefined
+        : current.note;
+    const noteProblem = validateApiKeyNote(nextNote);
+    if (noteProblem) throw new Error(noteProblem);
+
+    const nextOrg = current.provider === "openai"
+      ? request.organizationId === null
+        ? undefined
+        : request.organizationId !== undefined
+          ? request.organizationId.trim() || undefined
+          : current.organizationId
+      : undefined;
+    const orgProblem = validateOpenAiDashboardId(nextOrg);
+    if (orgProblem) throw new Error(`Organization ID: ${orgProblem}`);
+
+    const nextProj = current.provider === "openai"
+      ? request.projectId === null
+        ? undefined
+        : request.projectId !== undefined
+          ? request.projectId.trim() || undefined
+          : current.projectId
+      : undefined;
+    const projProblem = validateOpenAiDashboardId(nextProj);
+    if (projProblem) throw new Error(`Project ID: ${projProblem}`);
+
+    let nextBaseUrl = current.baseUrl;
+    if (current.provider === "custom" && request.baseUrl !== undefined) {
+      if (request.baseUrl === null || !request.baseUrl.trim()) {
+        nextBaseUrl = undefined;
+      } else {
+        const validated = validateApiKeyBaseUrl(request.baseUrl);
+        if (!validated.ok) throw new Error(validated.error);
+        nextBaseUrl = validated.value;
+      }
+    }
+
+    let nextExpiresAt = current.expiresAt;
+    let nextExpiresAtSource = current.expiresAtSource;
+    if (request.expiresAt === null) {
+      nextExpiresAt = undefined;
+      nextExpiresAtSource = undefined;
+    } else if (request.expiresAt !== undefined) {
+      if (!request.expiresAt.trim()) {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      } else {
+        const normalized = normalizeApiKeyExpiresAt(request.expiresAt);
+        if (!normalized) throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+        nextExpiresAt = normalized;
+        nextExpiresAtSource = request.expiresAtSource ?? "user";
+      }
+    }
+
+    const nextAllowed = request.allowedFeatures !== undefined
+      ? filterAllowedFeaturesForProvider(current.provider, request.allowedFeatures)
+      : current.allowedFeatures;
+
+    const updated: ApiKeyRecord = {
+      ...current,
+      name: nextName,
+      ...(nextNote ? { note: nextNote } : { note: undefined }),
+      ...(nextOrg ? { organizationId: nextOrg } : { organizationId: undefined }),
+      ...(nextProj ? { projectId: nextProj } : { projectId: undefined }),
+      ...(nextBaseUrl ? { baseUrl: nextBaseUrl } : { baseUrl: undefined }),
+      ...(nextExpiresAt
+        ? { expiresAt: nextExpiresAt, expiresAtSource: nextExpiresAtSource ?? "user" }
+        : { expiresAt: undefined, expiresAtSource: undefined }),
+      allowedFeatures: nextAllowed,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    // Strip explicit undefined fields cleanly
+    const cleanUpdated: ApiKeyRecord = {
+      id: updated.id,
+      provider: updated.provider,
+      name: updated.name,
+      ...(updated.note ? { note: updated.note } : {}),
+      fingerprint: updated.fingerprint,
+      valueSha256Prefix: updated.valueSha256Prefix,
+      ...(updated.organizationId ? { organizationId: updated.organizationId } : {}),
+      ...(updated.projectId ? { projectId: updated.projectId } : {}),
+      ...(updated.baseUrl ? { baseUrl: updated.baseUrl } : {}),
+      ...(updated.expiresAt ? { expiresAt: updated.expiresAt, expiresAtSource: updated.expiresAtSource } : {}),
+      allowedFeatures: updated.allowedFeatures,
+      createdAt: updated.createdAt,
+      updatedAt: updated.updatedAt,
+    };
+
+    const nextKeys = existing.map((entry, idx) => (idx === index ? cleanUpdated : entry));
+    const currentConfig = this.readCurrentConfigObject();
+    const { patch: unbindPatch } = buildClearInvalidBindingsPatch(
+      currentConfig,
+      current.id,
+      cleanUpdated,
+    );
+    await this.writeConfigPatchTargeted({
+      ...unbindPatch,
+      apiKeys: { keys: nextKeys },
+    });
+    if (isOpenCodeStandaloneVaultRecord(current) || isOpenCodeStandaloneVaultRecord(cleanUpdated)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
+      snapshot,
+    };
+  }
+
+  /** Rotate a named key's secret in place without breaking feature bindings, clearing stale auth errors. */
+  async rotateApiKey(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.rotateApiKeyLocked(request));
+  }
+
+  private async rotateApiKeyLocked(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const index = existing.findIndex((entry) => entry.id === request.id);
+    if (index === -1) throw new Error("API key not found.");
+    const current = existing[index]!;
+
+    const valueProblem = validateApiKeyRawValue(request.value);
+    if (valueProblem) throw new Error(valueProblem);
+    const trimmedValue = request.value.trim();
+
+    const newShaPrefix = computeApiKeySha256Prefix(trimmedValue);
+    let nextExpiresAt = current.expiresAt;
+    let nextExpiresAtSource = current.expiresAtSource;
+    if (request.expiresAt === null) {
+      nextExpiresAt = undefined;
+      nextExpiresAtSource = undefined;
+    } else if (request.expiresAt !== undefined) {
+      if (!request.expiresAt.trim()) {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      } else {
+        const normalized = normalizeApiKeyExpiresAt(request.expiresAt);
+        if (!normalized) throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+        nextExpiresAt = normalized;
+        nextExpiresAtSource = request.expiresAtSource ?? "user";
+      }
+    } else {
+      const jwtExpiry = detectJwtExpiresAt(trimmedValue);
+      if (jwtExpiry) {
+        nextExpiresAt = jwtExpiry;
+        nextExpiresAtSource = "detected";
+      } else if (current.expiresAtSource === "detected") {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      }
+    }
+
+    const slot = apiKeySecretName(current.id);
+    const previousSecret = await this.options.secretStore.getSecret(slot).catch(() => undefined);
+    await this.options.secretStore.setSecret(slot, trimmedValue);
+    const rotated: ApiKeyRecord = {
+      id: current.id,
+      provider: current.provider,
+      name: current.name,
+      ...(current.note ? { note: current.note } : {}),
+      fingerprint: deriveApiKeyFingerprint(trimmedValue),
+      valueSha256Prefix: newShaPrefix,
+      ...(current.organizationId ? { organizationId: current.organizationId } : {}),
+      ...(current.projectId ? { projectId: current.projectId } : {}),
+      ...(current.baseUrl ? { baseUrl: current.baseUrl } : {}),
+      ...(nextExpiresAt ? { expiresAt: nextExpiresAt, expiresAtSource: nextExpiresAtSource ?? "user" } : {}),
+      allowedFeatures: current.allowedFeatures,
+      createdAt: current.createdAt,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    const nextKeys = existing.map((entry, idx) => (idx === index ? rotated : entry));
+    try {
+      await this.writeConfigPatchTargeted({ apiKeys: { keys: nextKeys } });
+    } catch (error) {
+      if (previousSecret !== undefined) {
+        await this.options.secretStore.setSecret(slot, previousSecret).catch(() => undefined);
+      } else {
+        await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
+      }
+      throw error;
+    }
+    // Rotation clears any previously recorded auth error for this key.
+    this.apiKeyAuthErrors.delete(current.id);
+    const bindings = collectApiKeyBindings(this.readCurrentConfigObject(), current.id);
+    if (bindings.some((binding) => binding.feature === "codex_model_provider")) {
+      this.emitCodexModelProviderKeysChanged();
+    } else if (isOpenCodeStandaloneVaultRecord(current)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
+      snapshot,
+    };
+  }
+
+  /** Atomically remove a named key from `config.toml`, clear all referencing bindings, and delete its `state.db` slot. */
+  async deleteApiKey(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.deleteApiKeyLocked(request));
+  }
+
+  private async deleteApiKeyLocked(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const target = existing.find((entry) => entry.id === request.id);
+    if (!target) {
+      return { snapshot: await this.readSettingsProjection() };
+    }
+    const remaining = existing.filter((entry) => entry.id !== request.id);
+    const currentConfig = this.readCurrentConfigObject();
+    const { patch: clearBindingsPatch } = buildClearInvalidBindingsPatch(
+      currentConfig,
+      request.id,
+    );
+    await this.writeConfigPatchTargeted({
+      ...clearBindingsPatch,
+      apiKeys: { keys: remaining },
+    });
+    await this.options.secretStore.deleteSecret(apiKeySecretName(request.id));
+    this.apiKeyAuthErrors.delete(request.id);
+    if (isOpenCodeStandaloneVaultRecord(target)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
+    this.emitOutpostModelProxySecretsChanged();
+    return { snapshot: await this.readSettingsProjection() };
+  }
+
+  /** Promote an unmigrated legacy single-purpose secret into a named key and bind the feature atomically. */
+  async promoteLegacyApiKey(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.promoteLegacyApiKeyLocked(request));
+  }
+
+  private async promoteLegacyApiKeyLocked(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    let rawValue: string | undefined;
+    let legacySecretToDelete: DesktopSettingsSecretName | undefined;
+    let codexTargetId: string | undefined;
+    let customBaseUrl: string | undefined;
+
+    switch (request.feature) {
+      case "audio_transcription":
+        rawValue = await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+        legacySecretToDelete = "openaiTranscriptionApiKey";
+        break;
+      case "openai_decisions":
+        rawValue = await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+        legacySecretToDelete = "openaiDecisionsApiKey";
+        break;
+      case "decision_jev":
+        rawValue = await this.options.secretStore.getSecret("typesafeJevApiKey");
+        legacySecretToDelete = "typesafeJevApiKey";
+        break;
+      case "decision_local":
+        rawValue = await this.options.secretStore.getSecret("decisionLocalApiKey");
+        legacySecretToDelete = "decisionLocalApiKey";
+        customBaseUrl = this.readModelsConfig().decisionModels?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT;
+        break;
+      case "research_mathos":
+        rawValue = await this.options.secretStore.getSecret("mathosPlatformApiKey");
+        legacySecretToDelete = "mathosPlatformApiKey";
+        break;
+      case "codex_model_provider": {
+        if (!request.targetId) throw new Error("Choose a Codex model provider to promote its legacy key.");
+        const legacyMap = await this.readLegacyCodexModelProviderKeys();
+        rawValue = legacyMap[request.targetId];
+        codexTargetId = request.targetId;
+        const providerConfig = this.resolveCodexModelProviders().find((p) => p.id === request.targetId);
+        customBaseUrl = providerConfig?.baseUrl;
+        break;
+      }
+      case "research_harness_model":
+        throw new Error("Research bridge model uses an environment variable, not a legacy stored secret.");
+      case "outpost_model_proxy":
+        throw new Error("Outpost model proxies use named API keys directly, not a legacy stored secret.");
+    }
+
+    if (!rawValue?.trim()) {
+      throw new Error(`No legacy key is stored for ${API_KEY_FEATURE_META[request.feature].label}.`);
+    }
+
+    const detected = detectApiKeyProvider(rawValue);
+    const defaultProvider: ApiKeyProvider =
+      detected && compatibleFeaturesForProvider(detected).includes(request.feature)
+        ? detected
+        : API_KEY_FEATURE_META[request.feature].defaultProvider;
+    const existing = this.readApiKeyRecords();
+    const suggestedName = request.name?.trim() || suggestApiKeyName(defaultProvider, existing);
+    const allowedFeatures = request.allowedFeatures?.length
+      ? filterAllowedFeaturesForProvider(defaultProvider, [...request.allowedFeatures, request.feature])
+      : defaultAllowedFeaturesForProvider(defaultProvider);
+
+    const created = await this.createApiKeyLocked({
+      provider: defaultProvider,
+      name: suggestedName,
+      value: rawValue,
+      ...(request.note ? { note: request.note } : {}),
+      ...(request.expiresAt ? { expiresAt: request.expiresAt } : {}),
+      ...(defaultProvider === "custom" && customBaseUrl ? { baseUrl: customBaseUrl } : {}),
+      allowedFeatures,
+      bindFeatures: [{
+        feature: request.feature,
+        ...(codexTargetId ? { targetId: codexTargetId } : {}),
+        force: true,
+      }],
+    });
+
+    // Clear the old legacy slot after the named key and binding are safely committed.
+    if (legacySecretToDelete) {
+      await this.options.secretStore.deleteSecret(legacySecretToDelete).catch(() => undefined);
+    } else if (codexTargetId) {
+      await this.setCodexModelProviderApiKey(codexTargetId, undefined).catch(() => undefined);
+    }
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: created.key ? snapshot.apiKeys?.keys.find((entry) => entry.id === created.key?.id) : undefined,
+      snapshot,
+    };
+  }
+
+  /** Opt-in zero-cost key verification (plus OpenRouter `expires_at` auto-detection). */
+  async testApiKey(
+    request: TestApiKeyRequest,
+    fetchImpl?: typeof globalThis.fetch,
+  ): Promise<TestApiKeyResponse> {
+    const explicitValue = request.value?.trim();
+    let rawValue = explicitValue;
+    let provider = request.provider;
+    let organizationId = request.organizationId;
+    let projectId = request.projectId;
+    let baseUrl = request.baseUrl;
+    let savedRecord: ApiKeyRecord | undefined;
+
+    if (request.id) {
+      savedRecord = this.readApiKeyRecords().find((entry) => entry.id === request.id);
+      if (!savedRecord) {
+        return { ok: false, summary: "API key not found." };
+      }
+      provider = savedRecord.provider;
+      if (!explicitValue) {
+        // When decrypting a stored secret, ignore caller-supplied URL/account overrides so the secret
+        // can never be sent to an arbitrary host or project/org header.
+        organizationId = savedRecord.organizationId;
+        projectId = savedRecord.projectId;
+        baseUrl = savedRecord.baseUrl;
+        rawValue = (await this.options.secretStore.getSecret(apiKeySecretName(savedRecord.id)))?.trim();
+      } else {
+        organizationId ??= savedRecord.organizationId;
+        projectId ??= savedRecord.projectId;
+        baseUrl ??= savedRecord.baseUrl;
+      }
+    }
+    if (!rawValue) {
+      return { ok: false, summary: "Enter an API key to test." };
+    }
+    const result = await verifyApiKey({
+      provider,
+      apiKey: rawValue,
+      organizationId,
+      projectId,
+      baseUrl,
+      mathosOrigin: this.configStore.read("research").mathos?.origin,
+      fetch: fetchImpl,
+    });
+    if (savedRecord) {
+      if (result.ok) {
+        this.clearApiKeyAuthError(savedRecord.id);
+        if (
+          result.detectedExpiresAt
+          && (!savedRecord.expiresAt || savedRecord.expiresAtSource === "detected")
+          && savedRecord.expiresAt !== result.detectedExpiresAt
+        ) {
+          await this.updateApiKey({
+            id: savedRecord.id,
+            expiresAt: result.detectedExpiresAt,
+            expiresAtSource: result.detectedExpiresAtSource ?? "detected",
+          }).catch(() => undefined);
+        }
+      } else if (result.statusCode === 401 || result.statusCode === 403) {
+        this.recordApiKeyAuthError(savedRecord.id, {
+          message: result.summary,
+          statusCode: result.statusCode,
+        });
+      }
+    }
+    const { statusCode: _statusCode, ...response } = result;
+    return response;
+  }
+
+  private readCurrentConfigObject(): DesktopSettingsConfig {
+    return {
+      apiKeys: this.configStore.read("apiKeys"),
+      federation: this.configStore.read("federation"),
+      models: this.configStore.read("models"),
+      research: this.configStore.read("research"),
+    };
+  }
+
   private async readAndPublishSecretState(
     secret: DesktopSettingsSecretName,
   ): Promise<DesktopSettingsSecretState> {
@@ -5411,6 +7729,7 @@ export class DesktopSettingsService {
 function secretEnvironmentKey(
   secret: DesktopSettingsSecretName,
 ): string | undefined {
+  if (isApiKeySecretName(secret)) return undefined;
   switch (secret) {
     case "telegramBotToken":
       return TELEGRAM_BOT_TOKEN_ENV;
@@ -5447,11 +7766,16 @@ function secretEnvironmentKey(
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "decisionLocalApiKey":
     case "typesafeJevApiKey":
     case "openaiTranscriptionApiKey":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
+    case "networkHttpProxyPassword":
+    case "networkHttpsProxyPassword":
+    case "networkAllProxyPassword":
       return undefined;
     case "openaiDecisionsApiKey":
       return OPENAI_DECISIONS_API_KEY_ENV;
@@ -5459,6 +7783,10 @@ function secretEnvironmentKey(
 }
 
 function parseCodexModelProviderKeys(value: string | undefined): Record<string, string> {
+  return parseStringSecretMap(value);
+}
+
+function parseStringSecretMap(value: string | undefined): Record<string, string> {
   if (!value) return {};
   const parsed = JSON.parse(value) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};

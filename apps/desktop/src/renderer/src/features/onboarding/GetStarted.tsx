@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type FormEvent,
   type ReactNode,
 } from "react";
 import type { AcpAgentSettingsEntry, BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -21,9 +22,15 @@ import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { findCodexLaunchFailure } from "../notifications/CodexLaunchNotice";
-import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "../settings/ManagedRuntimeProgress";
+import { acpSignInGuidance } from "../settings/acp-agent-copy";
+import {
+  ManagedRuntimeProgressStrip,
+  useManagedRuntimeProgress,
+} from "../settings/ManagedRuntimeProgress";
+import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
 import type { DesktopSettingsState } from "../settings/useDesktopSettings";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
+import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../../shared/antigravity-setup";
 import {
   CheckIcon,
   CloseIcon,
@@ -38,19 +45,27 @@ import {
   codexAgentState,
   codexInstallOffer,
   getStartedAgentAction,
+  getStartedHeadline,
+  getStartedStartHint,
+  planBootstrapProvision,
   selectedCodexCandidate,
   type CodexInstallOffer,
   type CodexSignInState,
   type GetStartedAgentState,
 } from "./get-started-agents";
 import {
+  addManualProjectChoice,
   checkedProjectPaths,
   compareAgents,
   isProjectChecked,
   keepListedChoices,
+  mergeManualProjects,
+  projectKey,
   projectRecencyLabel,
   projectScanNotices,
   rankProjectCandidates,
+  selectAllProjects,
+  selectNoProjects,
   splitProjectCandidates,
   type ProjectCandidate,
   type ProjectScanNotice,
@@ -152,29 +167,35 @@ export function GetStarted(props: {
   }, [claudeSigningIn, refreshAgents]);
 
   const provisionAndOpen = useCallback(
-    async (useSeparateLogin: boolean): Promise<void> => {
+    async (useSeparateLogin: boolean, options?: { withoutAgent?: boolean }): Promise<void> => {
       const api = props.desktopApi;
       const profileName = bootstrapProvisionProfileName(props.bootInfo);
       if (!api?.createPwrAgentProfile) {
         props.onDismiss(false);
         return;
       }
-      await props.settings.writeConfig({
-        general: { codexProfileModel: useSeparateLogin ? "isolated" : "shared" },
-      } satisfies DesktopSettingsConfigPatch);
-      let target: string | undefined = profileName;
+      const plan = planBootstrapProvision({
+        profileName,
+        separateLogin: useSeparateLogin,
+        withoutAgent: options?.withoutAgent === true,
+      });
+      if (plan.codexProfileModel !== undefined) {
+        await props.settings.writeConfig({
+          general: { codexProfileModel: plan.codexProfileModel },
+        } satisfies DesktopSettingsConfigPatch);
+      }
+      let target: string | undefined = plan.profileName;
       // The new profile registers these the first time it starts; this
       // bootstrap profile's own state is thrown away.
       const seedProjectPaths = checkedPathsRef.current;
-      if (useSeparateLogin) {
+      if (plan.pairCodexProfile) {
         // A PwrAgent profile paired with a Codex login of the same name.
         // Its Codex sign-in happens in the new window, under Settings →
         // Profiles, so this page never signs in the wrong account.
-        target = (await provisionPairedProfiles(api, [profileName], { seedProjectPaths }))[0];
+        target = (await provisionPairedProfiles(api, [plan.profileName], { seedProjectPaths }))[0];
       } else {
-        // No Codex pairing means this computer's own Codex login.
         await api.createPwrAgentProfile({
-          profile: profileName,
+          profile: plan.profileName,
           seedOnboardingCompleted: true,
           ...(seedProjectPaths.length > 0 ? { seedProjectPaths } : {}),
         });
@@ -191,7 +212,13 @@ export function GetStarted(props: {
       // Not handed off: the new window never reported in, or could not
       // open. The profile exists, so a second Start would only fail; close
       // this page and leave the bootstrap window up as the fallback.
-      if (!handedOff) await props.onComplete();
+      if (!handedOff) {
+        if (plan.fallbackCompletion === "dismiss-without-agent") {
+          props.onDismiss(true);
+        } else {
+          await props.onComplete();
+        }
+      }
     },
     [inBootstrapMode, props],
   );
@@ -211,7 +238,7 @@ export function GetStarted(props: {
           await props.onComplete();
           return;
         }
-        await provisionAndOpen(separateLogin);
+        await provisionAndOpen(separateLogin, { withoutAgent: options?.withoutAgent === true });
       } catch (caught) {
         console.warn("Get started: Start failed", caught);
         setStartError(caught instanceof Error ? caught.message : String(caught));
@@ -231,7 +258,11 @@ export function GetStarted(props: {
     }
   }, [props]);
 
+  const codexInstalled = Boolean(selectedCodexCandidate(props.settings.snapshot));
+  const readyCount = agents.rows.filter((row) => row.state.kind === "ready").length;
   const startReady = canStartWithAgents(agents.rows.map((row) => row.state));
+  const headline = getStartedHeadline({ readyCount, refreshing: agents.refreshing });
+  const startHint = getStartedStartHint({ readyCount, refreshing: agents.refreshing });
   const eyebrow = props.isReplay ? "Replay" : requestedName ? "Set up profile" : "Welcome";
   const crumb = confirmingProfile ? "Confirm new profile" : "Get started";
 
@@ -271,9 +302,7 @@ export function GetStarted(props: {
           <>
             <div className="get-started__body">
               <header className="get-started__head">
-                <h1 className="get-started__title">
-                  {startReady ? "Your agents are ready." : "Set up an agent to start."}
-                </h1>
+                <h1 className="get-started__title">{headline}</h1>
                 <p className="get-started__sub">
                   PwrAgent runs the coding agents already on this computer.
                   Each provider bills you for its own usage. PwrAgent has no
@@ -292,7 +321,12 @@ export function GetStarted(props: {
                 desktopApi={props.desktopApi}
                 claudeSignIn={props.claudeSignIn}
               />
-              {projects.status === "off" ? null : <ProjectList projects={projects} />}
+              {projects.status === "off" ? null : (
+                <ProjectList
+                  projects={projects}
+                  showCodexThreadsNote={codexInstalled && !separateLogin}
+                />
+              )}
               {startError ? (
                 <p className="get-started__error" role="alert">
                   PwrAgent couldn&rsquo;t finish setting up: {startError}
@@ -305,25 +339,27 @@ export function GetStarted(props: {
               <p className="get-started__fine">{TRADEMARK_NOTE}</p>
             </div>
             <footer className="get-started__footer">
-              <button
-                type="button"
-                className="get-started__btn get-started__btn--link"
-                disabled={submitting}
-                onClick={() => void start({ withoutAgent: true })}
-              >
-                {props.isReplay ? "Close" : "Start without an agent"}
-              </button>
+              {props.isReplay || !startReady ? (
+                <button
+                  type="button"
+                  className="get-started__btn get-started__btn--link"
+                  disabled={submitting}
+                  onClick={() => void start({ withoutAgent: true })}
+                >
+                  {props.isReplay ? "Close" : "Start without an agent"}
+                </button>
+              ) : null}
               <span className="get-started__spacer" />
-              {startReady ? null : (
+              {startHint ? (
                 <span className="get-started__hint" id="get-started-start-hint">
-                  Set up one agent to start.
+                  {startHint}
                 </span>
-              )}
+              ) : null}
               <button
                 type="button"
                 className="get-started__btn get-started__btn--primary"
                 disabled={!startReady || submitting}
-                aria-describedby={startReady ? undefined : "get-started-start-hint"}
+                aria-describedby={startHint ? "get-started-start-hint" : undefined}
                 onClick={() => void start()}
               >
                 {submitting ? "Starting…" : props.isReplay ? "Done" : "Start"}
@@ -362,18 +398,54 @@ export function bootstrapProvisionProfileName(
 }
 
 /**
- * Opens the new profile's window, then quits this bootstrap instance once
- * that window reports it is alive. Leaving the bootstrap open on a timeout
- * keeps a window on screen if the new one never comes up.
+ * Transitions the bootstrap instance into the newly created profile.
  *
- * Resolves `true` once this instance has asked to quit, so the caller
- * leaves the page up for the moment before the window closes.
+ * Prefers in-process graduation (`activateGraduatedBootstrapProfile`), which
+ * swaps `.bootstrap/` out for `targetProfile` inside the same Electron process
+ * and reloads the window directly into the active profile — eliminating the
+ * cross-process relaunch tax, the blind post-heartbeat sleep, and the dev-mode
+ * quit. If another live instance already owns `targetProfile`, main focuses it
+ * and this bootstrap instance quits immediately.
+ *
+ * Falls back to cross-process launch + renderer-ready heartbeat handoff when
+ * `activateGraduatedBootstrapProfile` is unavailable. Leaving the bootstrap
+ * open on a timeout keeps a window on screen if the new one never comes up.
+ *
+ * Resolves `true` once this instance is reloading or quitting, so the caller
+ * leaves the page up for the moment before reload/close.
  */
 async function openProfileAndQuitBootstrap(
   api: DesktopApi,
   targetProfile: string,
   inBootstrapMode: boolean,
 ): Promise<boolean> {
+  if (inBootstrapMode && api.activateGraduatedBootstrapProfile) {
+    try {
+      const result = await api.activateGraduatedBootstrapProfile({
+        profile: targetProfile,
+      });
+      if (result.status === "activated") {
+        return true;
+      }
+      if (result.status === "focused-existing") {
+        if (!api.quitApp) return false;
+        try {
+          await api.quitApp();
+          return true;
+        } catch (caught) {
+          console.warn("Get started: quitApp after focusing existing profile failed", caught);
+          return false;
+        }
+      }
+      return false;
+    } catch (caught) {
+      console.warn(
+        `Get started: in-process graduation for "${targetProfile}" failed; falling back`,
+        caught,
+      );
+    }
+  }
+
   if (!api.openPwrAgentProfile) return false;
   // Messaging adapters hold exclusive upstream connections; release them
   // before another process opens the same profile.
@@ -385,8 +457,7 @@ async function openProfileAndQuitBootstrap(
     }
   }
   // Dev mode cannot open a second Electron instance against electron-vite's
-  // single dev server. The profile is set up and is now the default, so
-  // exit and let the next `pnpm dev` open it.
+  // single dev server when in-process graduation isn't available.
   if (import.meta.env.DEV && inBootstrapMode) {
     console.info(
       `Get started: profile "${targetProfile}" is ready. Dev mode can't open a second app `
@@ -410,7 +481,11 @@ async function openProfileAndQuitBootstrap(
   if (!inBootstrapMode) return false;
   if (api.waitForProfileAlive) {
     try {
-      const result = await api.waitForProfileAlive({ profile: targetProfile, timeoutMs: 10_000 });
+      const result = await api.waitForProfileAlive({
+        profile: targetProfile,
+        timeoutMs: 10_000,
+        waitForRendererReady: true,
+      });
       if (!result.alive) {
         console.warn(`Get started: "${targetProfile}" didn't report alive in time; keeping this window open`);
         return false;
@@ -420,9 +495,6 @@ async function openProfileAndQuitBootstrap(
       return false;
     }
   }
-  // The new window still has to fetch and paint its renderer after its
-  // heartbeat appears. In dev that comes from Vite, which quits with us.
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
   if (!api.quitApp) return false;
   try {
     await api.quitApp();
@@ -437,7 +509,7 @@ async function openProfileAndQuitBootstrap(
    Agents
    ---------------------------------------------------------------- */
 
-type AcpAgentId = Exclude<keyof DesktopSettingsSnapshot["acpAgents"], "antigravity">;
+type AcpAgentId = keyof DesktopSettingsSnapshot["acpAgents"];
 type AgentId = "codex" | "claude" | AcpAgentId;
 type DesktopPlatform = "darwin" | "win32" | "linux";
 type InstallCommand = { label: string; command: string };
@@ -487,11 +559,38 @@ const NATIVE_AGENTS: readonly AgentDefinition[] = [
     mark: "cli",
     primary: true,
     docsUrl: "https://code.claude.com/docs/en/setup",
-    installCommands: { darwin: [], linux: [], win32: [] },
+    installCommands: {
+      darwin: [
+        { label: "Recommended", command: "curl -fsSL https://claude.ai/install.sh | bash" },
+        { label: "Homebrew", command: "brew install --cask claude-code" },
+      ],
+      linux: [
+        { label: "Recommended", command: "curl -fsSL https://claude.ai/install.sh | bash" },
+      ],
+      win32: [
+        { label: "PowerShell (recommended)", command: "irm https://claude.ai/install.ps1 | iex" },
+      ],
+    },
   },
 ];
 
 const ACP_AGENT_DEFINITIONS: Record<AcpAgentId, Omit<AgentDefinition, "id">> = {
+  antigravity: {
+    name: "Antigravity",
+    mark: "cli",
+    docsUrl: "https://antigravity.google/docs/cli/tutorial",
+    installCommands: {
+      darwin: [
+        { label: "Recommended", command: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
+      ],
+      linux: [
+        { label: "Recommended", command: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
+      ],
+      win32: [
+        { label: "PowerShell", command: "irm https://antigravity.google/cli/install.ps1 | iex" },
+      ],
+    },
+  },
   gemini: {
     name: "Gemini CLI",
     mark: "cli",
@@ -575,6 +674,25 @@ const ACP_AGENT_DEFINITIONS: Record<AcpAgentId, Omit<AgentDefinition, "id">> = {
       win32: [{ label: "PowerShell", command: "irm https://x.ai/cli/install.ps1 | iex" }],
     },
   },
+  opencode: {
+    name: "OpenCode",
+    mark: "cli",
+    docsUrl: "https://opencode.ai/docs",
+    installCommands: {
+      darwin: [
+        { label: "Recommended", command: "curl -fsSL https://opencode.ai/install | bash" },
+        { label: "Homebrew", command: "brew install anomalyco/tap/opencode" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      linux: [
+        { label: "Recommended", command: "curl -fsSL https://opencode.ai/install | bash" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      win32: [
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+    },
+  },
 };
 
 const ACP_AGENT_IDS = Object.keys(ACP_AGENT_DEFINITIONS) as AcpAgentId[];
@@ -585,8 +703,10 @@ const AGENTS: readonly AgentDefinition[] = [
 
 const ACP_AGENT_TRADEMARKS: Record<AcpAgentId, string> = {
   grok: "Grok and the Grok logo are trademarks of SpaceXAI, formerly xAI.",
+  antigravity: "Google Antigravity is a trademark of Google LLC.",
   gemini: "Gemini is a trademark of Google LLC.",
   kimi: "Kimi is a trademark of Moonshot AI.",
+  opencode: "OpenCode is a trademark of Anomaly.",
   qwen: "Qwen is a trademark of Alibaba Cloud.",
 };
 
@@ -600,10 +720,15 @@ const TRADEMARK_NOTE = [
 ].join(" ");
 
 const CLAUDE_SIGN_IN_COMMAND = "claude auth login";
+const ANTIGRAVITY_SIGN_IN_COMMAND = "agy acp --login";
 
-type AgentRow = { definition: AgentDefinition; state: GetStartedAgentState };
+type AgentRow = {
+  definition: AgentDefinition;
+  state: GetStartedAgentState;
+  acpEntry?: AcpAgentSettingsEntry;
+};
 
-type AgentsModel = {
+export type AgentsModel = {
   rows: AgentRow[];
   refreshing: boolean;
   error?: string;
@@ -617,15 +742,48 @@ type AgentsModel = {
   /** The command that signs in the Claude Code CLI PwrAgent found. */
   claudeLoginCommand: string;
   codexInstall: CodexInstallModel;
+  grokInstall?: GrokInstallModel;
+  antigravitySetup?: AntigravitySetupModel;
 };
 
-/** PwrAgent installing its own verified Codex build from this page. */
+/** PwrAgent installing OpenAI’s Codex from this page. */
 type CodexInstallModel = {
   offer?: CodexInstallOffer;
   installing: boolean;
   error?: string;
   progress?: ManagedRuntimeProgress;
   install: () => Promise<void>;
+};
+
+/** PwrAgent installing SpaceXAI’s official Grok Build from this page. */
+type GrokInstallModel = {
+  supported: boolean;
+  installing: boolean;
+  error?: string;
+  progress?: ManagedRuntimeProgress;
+  install: () => Promise<void>;
+};
+
+type AntigravitySignInStep = "opening" | "code" | "verifying";
+
+/** PwrAgent installing and signing in Google Antigravity from this page. */
+type AntigravitySetupModel = {
+  available: boolean;
+  supported: boolean;
+  installing: boolean;
+  installError?: string;
+  progress?: ManagedRuntimeProgress;
+  install: () => Promise<void>;
+  signInStep?: AntigravitySignInStep;
+  signInError?: string;
+  signInCancelled: boolean;
+  expiresAt: number;
+  linkCopied: boolean;
+  startSignIn: () => Promise<void>;
+  submitCode: (code: string) => Promise<void>;
+  reopenBrowser: () => Promise<void>;
+  copySignInLink: () => Promise<void>;
+  cancelSignIn: () => void;
 };
 
 function desktopPlatform(platform?: string): DesktopPlatform {
@@ -643,12 +801,27 @@ function acpEnabled(snapshot: DesktopSettingsSnapshot | undefined, id: AcpAgentI
  * after an install or a browser sign-in. Nothing installs or signs in
  * until its button is clicked.
  */
-function useGetStartedAgents(params: {
+export function useGetStartedAgents(params: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
   separateLogin: boolean;
+  /**
+   * The Codex login Codex's row checks and signs in to. First run signs in
+   * to this computer's own (`""`, `~/.codex/`); an existing profile signs in
+   * to the one it runs Codex with.
+   */
+  codexAuthProfile?: string;
+  /**
+   * When coming back to the window rechecks every agent. Get started does
+   * while no agent is ready yet; a page that can stay up indefinitely only
+   * after the user opened an install or sign-in step from it.
+   */
+  recheckOnFocus?: "while-not-ready" | "after-setup-step";
 }): AgentsModel {
   const { settings, desktopApi, separateLogin } = params;
+  const codexAuthProfile = params.codexAuthProfile ?? "";
+  const codexAuthProfileRef = useRef(codexAuthProfile);
+  codexAuthProfileRef.current = codexAuthProfile;
   // Read here, not from the app's backend summaries, which first run does
   // not load. Claude Code's row is drawn from it.
   const [backends, setBackends] = useState<readonly BackendSummary[]>();
@@ -657,6 +830,8 @@ function useGetStartedAgents(params: {
   const [error, setError] = useState<string>();
   const [optimisticEnabled, setOptimisticEnabled] = useState<Partial<Record<AcpAgentId, boolean>>>({});
   const [codexSignIn, setCodexSignIn] = useState<CodexSignInState>({ kind: "unknown" });
+  const signInInitiatedRef = useRef(false);
+  const codexLoginAttemptRef = useRef(0);
   const refreshingRef = useRef(false);
   const apiRef = useRef(desktopApi);
   apiRef.current = desktopApi;
@@ -677,78 +852,96 @@ function useGetStartedAgents(params: {
       || (current.kind === "signed-out" && current.cancelled === true);
     setCodexSignIn((current) => keep(current) ? current : { kind: "checking" });
     try {
-      const result = await api.checkCodexAuthProfileStatus({ profile: "" });
+      const result = await api.checkCodexAuthProfileStatus({ profile: codexAuthProfileRef.current });
+      if (result.authenticated) {
+        codexLoginAttemptRef.current += 1;
+      }
       setCodexSignIn((current) => result.authenticated
         ? { kind: "signed-in", email: result.email, planType: result.planType }
         : keep(current)
           ? current
           : { kind: "signed-out", detail: result.detail });
+      if (result.authenticated && signInInitiatedRef.current) {
+        signInInitiatedRef.current = false;
+        // Refresh Codex's live model catalog once the user finishes signing in
+        // so the newly authenticated account's models are immediately usable.
+        await api.listBackends?.({
+          includeUnavailable: true,
+          refreshModels: "codex",
+          discoveryIntent: "setup-user-action",
+        }).catch(() => undefined);
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      }
     } catch (caught) {
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, []);
 
   const refreshAgainRef = useRef(false);
+  const refreshPromiseRef = useRef<Promise<void> | undefined>(undefined);
   const refresh = useCallback(async (): Promise<void> => {
     if (refreshingRef.current) {
       // A check asked for mid-flight may follow something the running one
-      // started too early to see, such as a sign-in that just finished.
+      // started too early to see, such as an install or sign-in that just
+      // finished. Queue a follow-up pass and wait until the whole cycle settles.
       refreshAgainRef.current = true;
+      await refreshPromiseRef.current;
       return;
     }
     refreshingRef.current = true;
     setRefreshing(true);
-    setError(undefined);
-    const api = apiRef.current;
-    try {
-      const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
-        api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
-        api?.listAcpAgents?.({
-          discoveryIntent: "setup-user-action",
-          refresh: true,
-          probeCapabilities: false,
-        }),
-        // Claude Code's row comes from this summary, and the summary only
-        // knows the CLI once Claude discovery has run. PwrAgent ships the
-        // CLI, so a summary read before that would call it not installed.
-        api?.listBackends?.({
-          includeUnavailable: true,
-          refreshModels: "claude",
-          discoveryIntent: "setup-user-action",
-        }),
-      ]);
-      const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
-      setBackends((current) => backendsValue?.backends ?? current ?? []);
-      const currentSettings = settingsRef.current;
-      if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
-        currentSettings.applySnapshot(codexResult.value.snapshot);
-      } else {
-        await currentSettings.refresh();
-      }
-      const errors: string[] = [];
-      if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
-      if (acpResult.status === "fulfilled") {
-        setAcpEntries(acpResult.value?.entries ?? []);
-        if (acpResult.value?.error) errors.push(acpResult.value.error);
-      } else {
-        setAcpEntries((current) => current ?? []);
-        errors.push(String(acpResult.reason));
-      }
-      if (errors.length > 0) setError(errors.join(" "));
-      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
-      await checkCodexSignIn();
-    } finally {
-      refreshingRef.current = false;
-      if (refreshAgainRef.current) {
-        refreshAgainRef.current = false;
-        void refreshRef.current();
-      } else {
+    const run = (async (): Promise<void> => {
+      try {
+        do {
+          refreshAgainRef.current = false;
+          setError(undefined);
+          const api = apiRef.current;
+          const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
+            api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
+            api?.listAcpAgents?.({
+              discoveryIntent: "setup-user-action",
+              refresh: true,
+              probeCapabilities: false,
+            }),
+            // Claude Code's row comes from this summary, and the summary only
+            // knows the CLI once Claude discovery has run. PwrAgent ships the
+            // CLI, so a summary read before that would call it not installed.
+            api?.listBackends?.({
+              includeUnavailable: true,
+              refreshModels: "claude",
+              discoveryIntent: "setup-user-action",
+            }),
+          ]);
+          const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
+          setBackends((current) => backendsValue?.backends ?? current ?? []);
+          const currentSettings = settingsRef.current;
+          if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
+            currentSettings.applySnapshot(codexResult.value.snapshot);
+          } else {
+            await currentSettings.refresh();
+          }
+          const errors: string[] = [];
+          if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
+          if (acpResult.status === "fulfilled") {
+            setAcpEntries(acpResult.value?.entries ?? []);
+            if (acpResult.value?.error) errors.push(acpResult.value.error);
+          } else {
+            setAcpEntries((current) => current ?? []);
+            errors.push(String(acpResult.reason));
+          }
+          if (errors.length > 0) setError(errors.join(" "));
+          window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+          await checkCodexSignIn();
+        } while (refreshAgainRef.current);
+      } finally {
+        refreshingRef.current = false;
+        refreshPromiseRef.current = undefined;
         setRefreshing(false);
       }
-    }
+    })();
+    refreshPromiseRef.current = run;
+    await run;
   }, [checkCodexSignIn]);
-  const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
 
   const initialRefreshStarted = useRef(false);
   useEffect(() => {
@@ -778,23 +971,65 @@ function useGetStartedAgents(params: {
   const startCodexSignIn = useCallback(async (): Promise<void> => {
     const api = apiRef.current;
     if (!api?.startCodexAuthProfileLogin) return;
+    const attempt = ++codexLoginAttemptRef.current;
     setupStepOpenedRef.current = true;
+    signInInitiatedRef.current = true;
     setCodexSignIn({ kind: "starting" });
     try {
-      // This computer's own login: the empty profile is `~/.codex/`.
-      const result = await api.startCodexAuthProfileLogin({ profile: "" });
+      // First run: this computer's own login, the empty profile `~/.codex/`.
+      const result = await api.startCodexAuthProfileLogin({ profile: codexAuthProfileRef.current });
+      if (codexLoginAttemptRef.current !== attempt) return;
       if (result.authenticated) {
         await checkCodexSignIn();
         return;
       }
+      if (result.started === false) {
+        signInInitiatedRef.current = false;
+        setCodexSignIn((current) => current.kind === "signed-in"
+          ? current
+          : { kind: "signed-out", detail: result.detail });
+        if (api.checkCodexAuthProfileStatus) {
+          const status = await api.checkCodexAuthProfileStatus({
+            profile: codexAuthProfileRef.current,
+          }).catch(() => undefined);
+          if (codexLoginAttemptRef.current !== attempt) return;
+          if (status?.authenticated) {
+            codexLoginAttemptRef.current += 1;
+            setCodexSignIn({ kind: "signed-in", email: status.email, planType: status.planType });
+            await api.listBackends?.({
+              includeUnavailable: true,
+              refreshModels: "codex",
+              discoveryIntent: "setup-user-action",
+            }).catch(() => undefined);
+            window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+          }
+        }
+        return;
+      }
       setCodexSignIn({ kind: "waiting", url: result.loginUrl });
     } catch (caught) {
+      if (codexLoginAttemptRef.current !== attempt) return;
+      signInInitiatedRef.current = false;
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, [checkCodexSignIn]);
 
   const cancelCodexSignIn = useCallback((): void => {
+    codexLoginAttemptRef.current += 1;
+    signInInitiatedRef.current = false;
     setCodexSignIn({ kind: "signed-out", detail: "Sign-in didn't finish. Nothing changed.", cancelled: true });
+    void apiRef.current?.cancelCodexAuthProfileLogin?.({
+      profile: codexAuthProfileRef.current,
+    }).catch(() => undefined);
+  }, []);
+
+  useEffect(() => () => {
+    if (!signInInitiatedRef.current) return;
+    codexLoginAttemptRef.current += 1;
+    signInInitiatedRef.current = false;
+    void apiRef.current?.cancelCodexAuthProfileLogin?.({
+      profile: codexAuthProfileRef.current,
+    }).catch(() => undefined);
   }, []);
 
   const turnOn = useCallback(async (id: AcpAgentId): Promise<void> => {
@@ -808,16 +1043,25 @@ function useGetStartedAgents(params: {
   }, []);
 
   const snapshot = settings.snapshot;
+  const platform = desktopPlatform(desktopApi?.platform);
   const codexDiscovering = refreshing && !selectedCodexCandidate(snapshot);
   const codexInstall = useCodexInstall({
     snapshot,
     discovering: codexDiscovering,
     desktopApi,
-    settingsRef,
+    refresh,
+  });
+  const grokInstall = useGrokInstall({
+    desktopApi,
+    refresh,
+  });
+  const antigravitySetup = useAntigravitySetup({
+    desktopApi,
     refresh,
   });
   const rows = useMemo((): AgentRow[] => AGENTS.map((definition) => {
     let state: GetStartedAgentState;
+    let acpEntry: AcpAgentSettingsEntry | undefined;
     if (definition.id === "codex") {
       state = codexAgentState({
         snapshot,
@@ -832,17 +1076,19 @@ function useGetStartedAgents(params: {
       );
     } else {
       const id = definition.id;
+      acpEntry = acpEntries?.find((entry) => entry.registryId === id);
       state = acpAgentState({
-        entry: acpEntries?.find((entry) => entry.registryId === id),
+        entry: acpEntry,
         entriesLoaded: acpEntries !== undefined,
         enabled: optimisticEnabled[id] ?? acpEnabled(snapshot, id),
+        platform,
       });
     }
-    return { definition, state };
-  }), [acpEntries, backends, codexDiscovering, codexSignIn, optimisticEnabled, separateLogin, snapshot]);
+    return { definition, state, ...(acpEntry ? { acpEntry } : {}) };
+  }), [acpEntries, backends, codexDiscovering, codexSignIn, optimisticEnabled, platform, separateLogin, snapshot]);
 
   recheckOnFocusRef.current = codexSignIn.kind === "waiting"
-    || !canStartWithAgents(rows.map((row) => row.state));
+    || (params.recheckOnFocus !== "after-setup-step" && !canStartWithAgents(rows.map((row) => row.state)));
 
   return {
     rows,
@@ -858,62 +1104,260 @@ function useGetStartedAgents(params: {
     claudeLoginCommand: backends?.find((backend) => backend.kind === "claude")?.claude?.loginCommand
       ?? CLAUDE_SIGN_IN_COMMAND,
     codexInstall,
+    grokInstall,
+    antigravitySetup,
   };
 }
 
 /**
- * Install PwrAgent's verified Codex build for a user with no working Codex,
- * as T3 Code does, instead of sending them to a terminal. Turning the build
- * on downloads, verifies and activates it before the write returns; the
- * discovery that follows makes it the Codex this page signs in with. If the
- * build is already on and a first install failed, discovery retries it.
+ * Install OpenAI's Codex for a user with no working Codex, as T3 Code does,
+ * instead of sending them to a terminal. The request downloads, verifies and
+ * places the latest release under the PwrAgent root before it returns; the
+ * discovery it runs makes that the Codex this page signs in with, and PwrAgent
+ * keeps it current from then on. A user-installed Codex that works still wins.
  */
 function useCodexInstall(params: {
   snapshot: DesktopSettingsSnapshot | undefined;
   discovering: boolean;
   desktopApi?: DesktopApi;
-  settingsRef: { current: DesktopSettingsState };
   refresh: () => Promise<void>;
 }): CodexInstallModel {
-  const { snapshot, discovering, desktopApi, settingsRef, refresh } = params;
-  const [installing, setInstalling] = useState(false);
-  const [error, setError] = useState<string>();
-  const progress = useManagedRuntimeProgress(desktopApi, "codex");
+  const { snapshot, discovering, desktopApi, refresh } = params;
   const offer = codexInstallOffer({
     snapshot,
     discovering,
     launchFailure: findCodexLaunchFailure(snapshot?.models?.codex?.discovery),
   });
+  const install = useOpenAiCodexInstall({
+    desktopApi,
+    discoveryIntent: "setup-user-action",
+    onInstalled: async () => {
+      await refresh();
+      // The install selected a new Codex binary and invalidated main's cached
+      // summary; refresh Codex's live model catalog so the new version's
+      // models and capabilities are immediately usable.
+      await desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    },
+  });
+  return { offer, ...install };
+}
+
+/**
+ * Install SpaceXAI's official Grok Build for a user with no working Grok CLI.
+ */
+function useGrokInstall(params: {
+  desktopApi?: DesktopApi;
+  refresh: () => Promise<void>;
+}): GrokInstallModel {
+  const { desktopApi, refresh } = params;
+  const request = desktopApi?.grokSetup;
+  const [supported, setSupported] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState<string>();
+  const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
+
+  useEffect(() => {
+    if (!request) {
+      setSupported(false);
+      return;
+    }
+    let current = true;
+    void request({ action: "read" }).then((result) => {
+      if (!current) return;
+      setSupported(result.ok && result.runtime?.status !== "unsupported");
+    }).catch(() => {
+      if (current) setSupported(false);
+    });
+    return () => { current = false; };
+  }, [request]);
+
   const install = useCallback(async (): Promise<void> => {
+    if (!request) return;
     setInstalling(true);
     setError(undefined);
+    const result = await request({ action: "install" }).catch(() => ({
+      ok: false as const,
+      message: "Could not finish setting up Grok Build. Try again or install it manually.",
+    }));
+    setInstalling(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    await refresh();
+  }, [refresh, request]);
+
+  return { supported, installing, error, progress, install };
+}
+
+/**
+ * Managed install and Google sign-in for Google Antigravity, using the same
+ * `desktopApi.antigravitySetup` contract as Settings → AI Providers → Antigravity.
+ */
+function useAntigravitySetup(params: {
+  desktopApi?: DesktopApi;
+  refresh: () => Promise<void>;
+}): AntigravitySetupModel {
+  const { desktopApi, refresh } = params;
+  const request = desktopApi?.antigravitySetup;
+  const [supported, setSupported] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const installingRef = useRef(false);
+  const [installError, setInstallError] = useState<string>();
+  const [signInStep, setSignInStep] = useState<AntigravitySignInStep>();
+  const [signInError, setSignInError] = useState<string>();
+  const [signInCancelled, setSignInCancelled] = useState(false);
+  const [expiresAt, setExpiresAt] = useState(0);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const attemptRef = useRef<string | undefined>(undefined);
+  const progress = useManagedRuntimeProgress(desktopApi, "antigravity", { installing });
+
+  const send = useCallback(async (action: AntigravitySetupRequest): Promise<AntigravitySetupResult> => {
+    return await request?.(action).catch(() => ({
+      ok: false as const,
+      message: "Antigravity setup is unavailable. Try again.",
+    })) ?? { ok: false as const, message: "Antigravity setup is unavailable in this build." };
+  }, [request]);
+
+  useEffect(() => {
+    if (!request) {
+      setSupported(false);
+      return;
+    }
+    let current = true;
+    void request({ action: "read" }).then((result) => {
+      if (!current) return;
+      setSupported(result.ok && result.runtime?.status !== "unsupported");
+    }).catch(() => {
+      if (current) setSupported(false);
+    });
+    return () => {
+      current = false;
+      const id = attemptRef.current;
+      attemptRef.current = undefined;
+      if (id) void request({ action: "cancel", attemptId: id }).catch(() => undefined);
+    };
+  }, [request]);
+
+  const install = useCallback(async (): Promise<void> => {
+    if (!request || installingRef.current) return;
+    installingRef.current = true;
+    setInstalling(true);
+    setInstallError(undefined);
     try {
-      const codex = settingsRef.current.snapshot?.models.codex;
-      const managedOn = codex?.managedBuildsRequiredBy !== undefined || codex?.managedBuilds?.value === true;
-      if (!managedOn) {
-        const saved = await settingsRef.current.writeConfig({ models: { codex: { managedBuilds: true } } });
-        if (!saved) {
-          setError("PwrAgent couldn't install its Codex build. Try again, or install Codex yourself.");
-          return;
-        }
+      const result = await send({ action: "install" });
+      if (!result.ok) {
+        setInstallError(result.message);
+        return;
       }
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
       await refresh();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
+      installingRef.current = false;
       setInstalling(false);
     }
-  }, [refresh, settingsRef]);
+  }, [refresh, request, send]);
+
+  const startSignIn = useCallback(async (): Promise<void> => {
+    if (!request) return;
+    const previousId = attemptRef.current;
+    if (previousId) {
+      attemptRef.current = undefined;
+      void send({ action: "cancel", attemptId: previousId });
+    }
+    const id = crypto.randomUUID();
+    attemptRef.current = id;
+    setSignInError(undefined);
+    setSignInCancelled(false);
+    setLinkCopied(false);
+    setSignInStep("opening");
+    const ready = await send({ action: "start", attemptId: id });
+    if (attemptRef.current !== id) return;
+    if (!ready.ok) {
+      attemptRef.current = undefined;
+      setSignInStep(undefined);
+      setSignInError(ready.message);
+      return;
+    }
+    setExpiresAt(ready.expiresAt ?? 0);
+    setSignInStep("code");
+    const completed = await send({ action: "wait", attemptId: id });
+    if (attemptRef.current !== id) return;
+    attemptRef.current = undefined;
+    setSignInStep(undefined);
+    if (!completed.ok) {
+      setSignInError(completed.message);
+      return;
+    }
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    await refresh();
+  }, [refresh, request, send]);
+
+  const submitCode = useCallback(async (code: string): Promise<void> => {
+    const id = attemptRef.current;
+    if (!id) return;
+    setSignInError(undefined);
+    setSignInStep("verifying");
+    const result = await send({ action: "submit", attemptId: id, code: code.trim() });
+    if (!result.ok && attemptRef.current === id) {
+      setSignInStep("code");
+      setSignInError(result.message);
+    }
+  }, [send]);
+
+  const browserAction = useCallback(async (action: "reopen" | "copy-link"): Promise<void> => {
+    const id = attemptRef.current;
+    if (!id) return;
+    const result = await send({ action, attemptId: id });
+    if (attemptRef.current !== id) return;
+    if (!result.ok) setSignInError(result.message);
+    else if (action === "copy-link") setLinkCopied(true);
+  }, [send]);
+
+  const reopenBrowser = useCallback(async (): Promise<void> => {
+    await browserAction("reopen");
+  }, [browserAction]);
+
+  const copySignInLink = useCallback(async (): Promise<void> => {
+    await browserAction("copy-link");
+  }, [browserAction]);
+
+  const cancelSignIn = useCallback((): void => {
+    const id = attemptRef.current;
+    attemptRef.current = undefined;
+    setSignInStep(undefined);
+    setSignInError(undefined);
+    setSignInCancelled(true);
+    if (id) void send({ action: "cancel", attemptId: id });
+  }, [send]);
+
   return {
-    offer,
+    available: Boolean(request),
+    supported,
     installing,
-    ...(error ? { error } : {}),
-    ...(progress ? { progress } : {}),
+    installError,
+    progress,
     install,
+    signInStep,
+    signInError,
+    signInCancelled,
+    expiresAt,
+    linkCopied,
+    startSignIn,
+    submitCode,
+    reopenBrowser,
+    copySignInLink,
+    cancelSignIn,
   };
 }
 
-function AgentList(props: {
+export function AgentList(props: {
   agents: AgentsModel;
   desktopApi?: DesktopApi;
   claudeSignIn?: ClaudeSignInControls;
@@ -923,7 +1367,8 @@ function AgentList(props: {
   const shown = agents.rows.filter((row) => row.definition.primary
     || row.state.kind === "ready"
     || row.state.kind === "off"
-    || row.state.kind === "needs-sign-in");
+    || row.state.kind === "needs-sign-in"
+    || row.state.kind === "error");
   const hidden = agents.rows.filter((row) => !shown.includes(row));
   const readyCount = agents.rows.filter((row) => row.state.kind === "ready").length;
   return (
@@ -986,7 +1431,7 @@ function AgentRowView(props: {
   desktopApi?: DesktopApi;
   claudeSignIn?: ClaudeSignInControls;
 }) {
-  const { definition, state } = props.row;
+  const { definition, state, acpEntry } = props.row;
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState<string>();
   const action = getStartedAgentAction(state);
@@ -1000,6 +1445,32 @@ function AgentRowView(props: {
   const codexProgress = definition.id === "codex" ? codexInstall.progress : undefined;
   const codexInstalling = codexInstall.installing
     || (codexProgress !== undefined && codexProgress.phase !== "ready" && codexProgress.phase !== "failed");
+  const grokInstall = definition.id === "grok" ? props.agents.grokInstall : undefined;
+  const grokInstallOffer = definition.id === "grok" && state.kind === "not-installed" && grokInstall?.supported === true;
+  const grokProgress = grokInstall?.progress;
+  const grokInstalling = grokInstall?.installing === true
+    || (grokProgress !== undefined && grokProgress.phase !== "ready" && grokProgress.phase !== "failed");
+  const antigravitySetup = definition.id === "antigravity" ? props.agents.antigravitySetup : undefined;
+  const antigravityInstallOffer = definition.id === "antigravity"
+    && state.kind === "not-installed"
+    && antigravitySetup?.supported === true;
+  const antigravityProgress = antigravitySetup?.progress;
+  const antigravityInstalling = antigravitySetup?.installing === true
+    || (antigravityProgress !== undefined
+      && antigravityProgress.phase !== "ready"
+      && antigravityProgress.phase !== "failed");
+  const antigravitySigningIn = Boolean(antigravitySetup?.signInStep);
+  const claudeError = definition.id === "claude" && state.kind === "needs-sign-in"
+    ? props.claudeSignIn?.error
+    : undefined;
+  const claudeCancelled = definition.id === "claude" && state.kind === "needs-sign-in"
+    && props.claudeSignIn?.cancelled === true;
+  const acpGuidance = acpEntry ? acpSignInGuidance(acpEntry) : undefined;
+  const acpLoginCommand = acpGuidance?.kind === "terminal-command"
+    ? acpGuidance.command(acpEntry?.activeCommand, platform === "win32")
+    : definition.id === "antigravity"
+      ? ANTIGRAVITY_SIGN_IN_COMMAND
+      : undefined;
 
   const copy = (value: string): void => {
     setCopied(undefined);
@@ -1047,6 +1518,28 @@ function AgentRowView(props: {
         {codexInstalling ? "Installing…" : "Install Codex"}
       </button>
     );
+  } else if (action === "install" && grokInstallOffer && grokInstall) {
+    actionNode = (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--primary"
+        disabled={grokInstalling}
+        onClick={() => void grokInstall.install()}
+      >
+        {grokInstalling ? "Installing…" : "Install Grok Build"}
+      </button>
+    );
+  } else if (action === "install" && antigravityInstallOffer && antigravitySetup) {
+    actionNode = (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--primary"
+        disabled={antigravityInstalling}
+        onClick={() => void antigravitySetup.install()}
+      >
+        {antigravityInstalling ? "Installing…" : "Install Antigravity"}
+      </button>
+    );
   } else if (action === "install") {
     actionNode = (
       <button
@@ -1087,18 +1580,72 @@ function AgentRowView(props: {
     );
   } else if (action === "sign-in" && definition.id === "claude") {
     actionNode = props.claudeSignIn?.onSignIn ? (
+      <div className="get-started__row-actions">
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--primary"
+          disabled={props.claudeSignIn.signingIn}
+          onClick={() => {
+            props.agents.noteSetupStep();
+            props.claudeSignIn?.onSignIn?.();
+          }}
+        >
+          {props.claudeSignIn.signingIn
+            ? "Waiting for sign-in…"
+            : claudeCancelled || claudeError
+              ? "Try again"
+              : "Sign in"}
+        </button>
+        {props.claudeSignIn.signingIn && props.claudeSignIn.onCancel ? (
+          <button
+            type="button"
+            className="get-started__btn get-started__btn--link"
+            onClick={props.claudeSignIn.onCancel}
+          >
+            Cancel
+          </button>
+        ) : null}
+      </div>
+    ) : (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--ghost"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => {
+          if (!expanded) props.agents.noteSetupStep();
+          setExpanded(!expanded);
+        }}
+      >
+        Sign in
+      </button>
+    );
+  } else if (action === "sign-in" && definition.id === "antigravity" && antigravitySetup?.available) {
+    actionNode = antigravitySigningIn ? (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--link"
+        onClick={antigravitySetup.cancelSignIn}
+      >
+        Cancel
+      </button>
+    ) : (
       <button
         type="button"
         className="get-started__btn get-started__btn--primary"
-        disabled={props.claudeSignIn.signingIn}
+        disabled={antigravityInstalling}
         onClick={() => {
           props.agents.noteSetupStep();
-          props.claudeSignIn?.onSignIn?.();
+          void antigravitySetup.startSignIn();
         }}
       >
-        {props.claudeSignIn.signingIn ? "Waiting for sign-in…" : "Sign in"}
+        {antigravitySetup.signInCancelled || antigravitySetup.signInError
+          ? "Try again"
+          : "Sign in with Google"}
       </button>
-    ) : (
+    );
+  } else if (action === "sign-in") {
+    actionNode = (
       <button
         type="button"
         className="get-started__btn get-started__btn--ghost"
@@ -1127,13 +1674,36 @@ function AgentRowView(props: {
 
   const detail = codexWaiting
     ? "Finish signing in on the page that opened. PwrAgent checks again when you come back."
-    : codexInstallOffer?.reason === "missing" && state.kind === "not-installed"
-      ? "PwrAgent can download and verify its own Codex build for you."
-      : codexInstallOffer?.reason === "broken" && state.kind === "not-installed"
-        ? "The Codex on this computer doesn't start. PwrAgent can install its own verified build."
-        : "detail" in state ? state.detail : undefined;
+    : claudeCancelled
+      ? "Sign-in didn't finish. Nothing changed."
+      : definition.id === "antigravity" && antigravitySetup?.signInCancelled && state.kind === "needs-sign-in"
+        ? "Sign-in didn't finish. Nothing changed."
+        : codexInstallOffer?.reason === "missing" && state.kind === "not-installed"
+          ? "PwrAgent can install OpenAI’s Codex for you and keep it up to date."
+          : codexInstallOffer?.reason === "broken" && state.kind === "not-installed"
+            ? "The Codex on this computer doesn't start. PwrAgent can install OpenAI’s Codex for you."
+            : grokInstallOffer
+              ? "PwrAgent can install SpaceXAI’s Grok Build for you and keep it up to date."
+              : antigravityInstallOffer
+                ? "PwrAgent can install Google Antigravity for you and keep it up to date."
+                : "detail" in state ? state.detail : undefined;
   const showCodexInstallPanel = definition.id === "codex"
     && (codexInstallOffer !== undefined || codexProgress !== undefined || codexInstall.error !== undefined);
+  const showGrokInstallPanel = definition.id === "grok"
+    && grokInstall !== undefined
+    && (grokInstallOffer || grokProgress !== undefined || grokInstall.error !== undefined);
+  const showAntigravityInstallPanel = definition.id === "antigravity"
+    && antigravitySetup !== undefined
+    && (antigravityInstallOffer || antigravityProgress !== undefined || antigravitySetup.installError !== undefined);
+  const showAntigravitySignInPanel = definition.id === "antigravity"
+    && antigravitySetup !== undefined
+    && state.kind === "needs-sign-in"
+    && antigravitySetup.available
+    && (antigravitySigningIn || antigravitySetup.signInError !== undefined || antigravitySetup.signInCancelled);
+  const showClaudeRecoveryPanel = definition.id === "claude"
+    && state.kind === "needs-sign-in"
+    && Boolean(props.claudeSignIn?.onSignIn)
+    && (claudeError !== undefined || claudeCancelled);
 
   return (
     <li className={`get-started__agent is-${state.kind}`} data-agent={definition.id}>
@@ -1158,22 +1728,119 @@ function AgentRowView(props: {
           } : undefined}
         />
       ) : null}
+      {showGrokInstallPanel && grokInstall ? (
+        <GrokInstallPanel
+          install={grokInstall}
+          installing={grokInstalling}
+          manualOpen={expanded}
+          manualPanelId={panelId}
+          onToggleManual={state.kind === "not-installed" ? () => {
+            if (!expanded) props.agents.noteSetupStep();
+            setExpanded(!expanded);
+          } : undefined}
+        />
+      ) : null}
+      {showAntigravityInstallPanel && antigravitySetup ? (
+        <AntigravityInstallPanel
+          setup={antigravitySetup}
+          installing={antigravityInstalling}
+          manualOpen={expanded}
+          manualPanelId={panelId}
+          onToggleManual={state.kind === "not-installed" ? () => {
+            if (!expanded) props.agents.noteSetupStep();
+            setExpanded(!expanded);
+          } : undefined}
+        />
+      ) : null}
+      {showAntigravitySignInPanel && antigravitySetup ? (
+        <AntigravitySignInPanel
+          setup={antigravitySetup}
+          manualOpen={expanded}
+          manualPanelId={panelId}
+          onToggleManual={!antigravitySigningIn ? () => {
+            if (!expanded) props.agents.noteSetupStep();
+            setExpanded(!expanded);
+          } : undefined}
+        />
+      ) : null}
+      {showClaudeRecoveryPanel ? (
+        <div className="get-started__agent-panel">
+          {claudeError ? (
+            <p className="get-started__error" role="alert">{claudeError}</p>
+          ) : null}
+          <button
+            type="button"
+            className="get-started__btn get-started__btn--link get-started__more"
+            aria-expanded={expanded}
+            aria-controls={panelId}
+            onClick={() => {
+              if (!expanded) props.agents.noteSetupStep();
+              setExpanded(!expanded);
+            }}
+          >
+            {expanded ? "Hide terminal sign-in" : "Sign in in terminal instead"}
+          </button>
+        </div>
+      ) : null}
       {expanded ? (
         <div id={panelId} className="get-started__agent-panel">
           {definition.id === "claude" ? (
-            <>
+            state.kind === "not-installed" ? (
+              <>
+                {definition.installCommands[platform].map((install) => (
+                  <CommandLine
+                    key={install.command}
+                    label={install.label}
+                    command={install.command}
+                    copied={copied === install.command}
+                    onCopy={props.desktopApi?.copyText ? () => copy(install.command) : undefined}
+                  />
+                ))}
+                <p className="get-started__agent-note">
+                  Then sign in from your terminal:
+                </p>
+                <CommandLine
+                  label="Claude sign-in"
+                  command={props.agents.claudeLoginCommand}
+                  copied={copied === props.agents.claudeLoginCommand}
+                  onCopy={props.desktopApi?.copyText ? () => copy(props.agents.claudeLoginCommand) : undefined}
+                />
+              </>
+            ) : (
+              <>
+                <p className="get-started__agent-note">
+                  Sign in from your terminal, then check again:
+                </p>
+                <CommandLine
+                  label="Claude sign-in"
+                  command={props.agents.claudeLoginCommand}
+                  copied={copied === props.agents.claudeLoginCommand}
+                  onCopy={props.desktopApi?.copyText ? () => copy(props.agents.claudeLoginCommand) : undefined}
+                />
+              </>
+            )
+          ) : state.kind === "needs-sign-in" ? (
+            acpLoginCommand ? (
+              <>
+                <p className="get-started__agent-note">
+                  {acpGuidance
+                    ? acpGuidance.detail(definition.name)
+                    : `Sign in to ${definition.name} from your terminal, then check again:`}
+                </p>
+                <CommandLine
+                  label={`${definition.name} sign-in`}
+                  command={acpLoginCommand}
+                  copied={copied === acpLoginCommand}
+                  onCopy={props.desktopApi?.copyText ? () => copy(acpLoginCommand) : undefined}
+                />
+              </>
+            ) : (
               <p className="get-started__agent-note">
-                {state.kind === "not-installed"
-                  ? "Install Claude Code from Anthropic's guide, then sign in from your terminal:"
-                  : "Sign in from your terminal, then check again:"}
+                {acpGuidance
+                  ? acpGuidance.detail(definition.name)
+                  : `Open ${definition.name} in a terminal and run /auth, then check again.`}
               </p>
-              <CommandLine
-                label="Claude sign-in"
-                command={props.agents.claudeLoginCommand}
-                copied={copied === props.agents.claudeLoginCommand}
-                onCopy={props.desktopApi?.copyText ? () => copy(props.agents.claudeLoginCommand) : undefined}
-              />
-            </>
+            )
           ) : (
             definition.installCommands[platform].map((install) => (
               <CommandLine
@@ -1185,7 +1852,7 @@ function AgentRowView(props: {
               />
             ))
           )}
-          {definition.platformNotes?.[platform] ? (
+          {state.kind === "not-installed" && definition.platformNotes?.[platform] ? (
             <p className="get-started__agent-note">{definition.platformNotes[platform]}</p>
           ) : null}
           <a href={definition.docsUrl} target="_blank" rel="noreferrer" className="get-started__agent-link">
@@ -1222,8 +1889,8 @@ function CodexInstallPanel(props: {
         <>
           <p className="get-started__agent-note">
             Codex {offer.version} is too old for the newest models, which need
-            Codex {offer.minimumVersion} or later. PwrAgent can install its own
-            verified build and keep it current.
+            Codex {offer.minimumVersion} or later. PwrAgent can install
+            OpenAI’s latest Codex and keep it up to date.
           </p>
           <div className="get-started__row-actions">
             <button
@@ -1232,7 +1899,7 @@ function CodexInstallPanel(props: {
               disabled={props.installing}
               onClick={() => void install.install()}
             >
-              {props.installing ? "Installing…" : "Use PwrAgent's Codex"}
+              {props.installing ? "Installing…" : "Install latest Codex"}
             </button>
           </div>
         </>
@@ -1255,6 +1922,184 @@ function CodexInstallPanel(props: {
   );
 }
 
+function GrokInstallPanel(props: {
+  install: GrokInstallModel;
+  installing: boolean;
+  manualOpen: boolean;
+  manualPanelId: string;
+  onToggleManual?: () => void;
+}) {
+  const { install } = props;
+  return (
+    <div className="get-started__agent-panel">
+      {install.progress ? (
+        <ManagedRuntimeProgressStrip
+          progress={install.progress}
+          onRetry={props.installing ? undefined : () => void install.install()}
+        />
+      ) : null}
+      {install.error && install.progress?.phase !== "failed" ? (
+        <p className="get-started__error" role="status">{install.error}</p>
+      ) : null}
+      {props.onToggleManual ? (
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--link"
+          aria-expanded={props.manualOpen}
+          aria-controls={props.manualPanelId}
+          onClick={props.onToggleManual}
+        >
+          {props.manualOpen ? "Hide install commands" : "Install it yourself instead"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function AntigravityInstallPanel(props: {
+  setup: AntigravitySetupModel;
+  installing: boolean;
+  manualOpen: boolean;
+  manualPanelId: string;
+  onToggleManual?: () => void;
+}) {
+  const { setup } = props;
+  return (
+    <div className="get-started__agent-panel">
+      {setup.progress ? (
+        <ManagedRuntimeProgressStrip
+          progress={setup.progress}
+          onRetry={props.installing ? undefined : () => void setup.install()}
+        />
+      ) : null}
+      {setup.installError && setup.progress?.phase !== "failed" ? (
+        <p className="get-started__error" role="status">{setup.installError}</p>
+      ) : null}
+      {props.onToggleManual ? (
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--link"
+          aria-expanded={props.manualOpen}
+          aria-controls={props.manualPanelId}
+          onClick={props.onToggleManual}
+        >
+          {props.manualOpen ? "Hide install commands" : "Install it yourself instead"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function AntigravityExpiryCountdown(props: { expiresAt: number }) {
+  const { expiresAt } = props;
+  const remainingNow = () => Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  const [secondsRemaining, setSecondsRemaining] = useState(remainingNow);
+
+  useEffect(() => {
+    const first = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    setSecondsRemaining(first);
+    if (first === 0) return undefined;
+    const timer = window.setInterval(() => {
+      const next = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setSecondsRemaining(next);
+      if (next === 0) {
+        window.clearInterval(timer);
+      }
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt]);
+
+  return (
+    <>
+      {Math.floor(secondsRemaining / 60)}:
+      {String(secondsRemaining % 60).padStart(2, "0")}
+    </>
+  );
+}
+
+function AntigravitySignInPanel(props: {
+  setup: AntigravitySetupModel;
+  manualOpen: boolean;
+  manualPanelId: string;
+  onToggleManual?: () => void;
+}) {
+  const { setup } = props;
+  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    const field = event.currentTarget.elements.namedItem("authorization-code");
+    if (!(field instanceof HTMLInputElement)) return;
+    const code = field.value.trim();
+    if (!code) return;
+    field.value = "";
+    void setup.submitCode(code);
+  };
+  return (
+    <div className="get-started__agent-panel">
+      {setup.signInStep === "opening" ? (
+        <p className="get-started__agent-note" role="status">Opening Google sign-in…</p>
+      ) : null}
+      {setup.signInStep === "verifying" ? (
+        <p className="get-started__agent-note" role="status">
+          Verifying Google sign-in and checking available models…
+        </p>
+      ) : null}
+      {setup.signInStep === "code" ? (
+        <form className="get-started__antigravity-form" autoComplete="off" onSubmit={handleSubmit}>
+          <p className="get-started__agent-note">
+            Finish signing in with Google, then paste the code from the browser. This link expires in{" "}
+            <AntigravityExpiryCountdown expiresAt={setup.expiresAt} />.
+          </p>
+          <label className="get-started__antigravity-field">
+            <span className="get-started__command-label">Authorization code</span>
+            <input
+              name="authorization-code"
+              type="password"
+              className="settings-input"
+              autoComplete="off"
+              spellCheck={false}
+              required
+              maxLength={2048}
+            />
+          </label>
+          <div className="get-started__row-actions get-started__antigravity-actions">
+            <button type="submit" className="get-started__btn get-started__btn--primary">
+              Verify code
+            </button>
+            <button
+              type="button"
+              className="get-started__btn get-started__btn--ghost"
+              onClick={() => void setup.reopenBrowser()}
+            >
+              Reopen browser
+            </button>
+            <button
+              type="button"
+              className="get-started__btn get-started__btn--link"
+              onClick={() => void setup.copySignInLink()}
+            >
+              {setup.linkCopied ? "Copied" : "Copy sign-in link"}
+            </button>
+          </div>
+        </form>
+      ) : null}
+      {setup.signInError ? (
+        <p className="get-started__error" role="alert">{setup.signInError}</p>
+      ) : null}
+      {props.onToggleManual ? (
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--link get-started__more"
+          aria-expanded={props.manualOpen}
+          aria-controls={props.manualPanelId}
+          onClick={props.onToggleManual}
+        >
+          {props.manualOpen ? "Hide terminal sign-in" : "Sign in in terminal instead"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 function AgentStatus(props: { state: GetStartedAgentState }) {
   switch (props.state.kind) {
     case "ready":
@@ -1269,11 +2114,11 @@ function AgentStatus(props: { state: GetStartedAgentState }) {
     case "needs-sign-in":
       return <span className="get-started__status get-started__status--warn">Needs sign-in</span>;
     case "off":
-      return <span className="get-started__status get-started__status--muted">Installed, off</span>;
+      return <span className="get-started__status">Installed, off</span>;
     case "error":
       return <span className="get-started__status get-started__status--warn">Can&rsquo;t start</span>;
     case "not-installed":
-      return <span className="get-started__status get-started__status--muted">Not installed</span>;
+      return <span className="get-started__status">Not installed</span>;
   }
 }
 
@@ -1303,7 +2148,7 @@ function CommandLine(props: {
 
 function AgentMark(props: { mark: AgentDefinition["mark"] }) {
   return (
-    <span aria-hidden="true" className={`get-started__mark get-started__mark--${props.mark}`}>
+    <span aria-hidden="true" className="get-started__mark">
       {props.mark === "codex" ? <OpenAIIcon /> : props.mark === "grok" ? <GrokIcon /> : <TerminalIcon />}
     </span>
   );
@@ -1315,8 +2160,9 @@ function AgentMark(props: { mark: AgentDefinition["mark"] }) {
 
 type ProjectsModel = {
   /**
-   * `off` in a replay, or on a bridge that cannot look. `ready` once either
-   * part of the search answered; `pending` says the other is still out.
+   * `off` in a replay, or on a bridge that cannot look or pick a folder.
+   * `ready` once either part of the search answered (or discovery is absent);
+   * `pending` says another discovery part is still out.
    */
   status: "off" | "loading" | "ready";
   pending: boolean;
@@ -1327,6 +2173,11 @@ type ProjectsModel = {
   readAt: number;
   isChecked: (candidate: ProjectCandidate) => boolean;
   toggle: (candidate: ProjectCandidate) => void;
+  selectAll: () => void;
+  selectNone: () => void;
+  canAddFolder: boolean;
+  pickingFolder: boolean;
+  addFolder: () => Promise<void>;
   checkedPaths: string[];
 };
 
@@ -1390,9 +2241,14 @@ function useGetStartedProjects(params: {
   claudeReady: boolean;
 }): ProjectsModel {
   const { desktopApi, enabled, ready, includeCodex, codexInstalled, claudeReady } = params;
-  const available = enabled && Boolean(desktopApi?.discoverRecentProjects);
+  const hasDiscover = Boolean(desktopApi?.discoverRecentProjects);
+  const canAddFolder = Boolean(desktopApi?.pickDirectoryFromDisk);
+  const available = enabled && (hasDiscover || canAddFolder);
   const [agentsAnswer, setAgentsAnswer] = useState<ProjectPartAnswer>();
   const [historyAnswer, setHistoryAnswer] = useState<ProjectPartAnswer>();
+  const [manualPaths, setManualPaths] = useState<string[]>([]);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const pickingFolderRef = useRef(false);
   const [choices, setChoices] = useState<ReadonlyMap<string, boolean>>(new Map());
   const agentsRequestRef = useRef(0);
   const historyRequestRef = useRef(0);
@@ -1438,6 +2294,12 @@ function useGetStartedProjects(params: {
     };
   }, [agentsAnswer, historyAnswer]);
 
+  const candidates = useMemo(
+    () => mergeManualProjects(result?.candidates ?? [], manualPaths),
+    [manualPaths, result?.candidates],
+  );
+  listedRef.current = candidates;
+
   const toggle = useCallback((candidate: ProjectCandidate): void => {
     setChoices((current) => {
       const next = new Map(current);
@@ -1445,26 +2307,57 @@ function useGetStartedProjects(params: {
       return next;
     });
   }, []);
+  const selectAll = useCallback((): void => {
+    setChoices((current) => selectAllProjects(listedRef.current, current));
+  }, []);
+  const selectNone = useCallback((): void => {
+    setChoices((current) => selectNoProjects(listedRef.current, current));
+  }, []);
+  const addFolder = useCallback(async (): Promise<void> => {
+    const pick = desktopApi?.pickDirectoryFromDisk;
+    if (!pick || pickingFolderRef.current) return;
+    pickingFolderRef.current = true;
+    setPickingFolder(true);
+    try {
+      const picked = await pick();
+      if (picked.canceled || !picked.path) return;
+      const key = projectKey(picked.path);
+      if (!key) return;
+      setChoices((current) => addManualProjectChoice(listedRef.current, current, picked.path!).choices);
+      setManualPaths((current) => current.some((existing) => projectKey(existing) === key)
+        ? current
+        : [key, ...current]);
+    } catch (caught) {
+      console.warn("Get started: pickDirectoryFromDisk failed", caught);
+    } finally {
+      pickingFolderRef.current = false;
+      setPickingFolder(false);
+    }
+  }, [desktopApi]);
+
   const isChecked = useCallback(
     (candidate: ProjectCandidate): boolean => isProjectChecked(candidate, choices),
     [choices],
   );
-  const candidates = result?.candidates;
-  listedRef.current = candidates ?? [];
   const checkedPaths = useMemo(
-    () => (candidates ? checkedProjectPaths(candidates, choices) : []),
+    () => checkedProjectPaths(candidates, choices),
     [candidates, choices],
   );
 
   return {
-    status: !available ? "off" : result ? "ready" : "loading",
-    pending: available && (!agentsAnswer || !historyAnswer),
-    candidates: result?.candidates ?? [],
+    status: !available ? "off" : !hasDiscover || result || manualPaths.length > 0 ? "ready" : "loading",
+    pending: available && hasDiscover && (!agentsAnswer || !historyAnswer),
+    candidates,
     notices: result?.notices ?? [],
     agentLabels: result?.agentLabels ?? new Map(),
     readAt: result?.readAt ?? 0,
     isChecked,
     toggle,
+    selectAll,
+    selectNone,
+    canAddFolder,
+    pickingFolder,
+    addFolder,
     checkedPaths: available ? checkedPaths : [],
   };
 }
@@ -1472,9 +2365,14 @@ function useGetStartedProjects(params: {
 /** Start in an existing profile registers the checked folders here. */
 async function registerCheckedProjects(api: DesktopApi | undefined, paths: readonly string[]): Promise<void> {
   if (!api?.registerDirectoryFromDisk) return;
-  for (const folder of paths) {
+  const baseRegisteredAt = Date.now();
+  for (let index = 0; index < paths.length; index += 1) {
+    const folder = paths[index]!;
     try {
-      const result = await api.registerDirectoryFromDisk({ path: folder });
+      const result = await api.registerDirectoryFromDisk({
+        path: folder,
+        registeredAt: Math.max(1, baseRegisteredAt - index),
+      });
       if (!result.ok) console.warn(`Get started: couldn't add ${folder}: ${result.message}`);
     } catch (caught) {
       console.warn(`Get started: couldn't add ${folder}`, caught);
@@ -1482,17 +2380,55 @@ async function registerCheckedProjects(api: DesktopApi | undefined, paths: reado
   }
 }
 
-function ProjectList(props: { projects: ProjectsModel }) {
+function ProjectList(props: {
+  projects: ProjectsModel;
+  showCodexThreadsNote: boolean;
+}) {
   const { projects } = props;
   const [showAll, setShowAll] = useState(false);
   const { shown, collapsed } = splitProjectCandidates(projects.candidates);
   const checkedCount = projects.checkedPaths.length;
+  const totalCount = projects.candidates.length;
   return (
     <section className="get-started__section" aria-labelledby="get-started-projects-heading">
       <div className="get-started__section-head">
         <h2 id="get-started-projects-heading" className="get-started__label">
           Projects{checkedCount > 0 ? ` · ${checkedCount} selected` : ""}
         </h2>
+        {totalCount > 0 || projects.canAddFolder ? (
+          <div className="get-started__row-actions">
+            {totalCount > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="get-started__btn get-started__btn--link"
+                  disabled={checkedCount === totalCount}
+                  onClick={projects.selectAll}
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="get-started__btn get-started__btn--link"
+                  disabled={checkedCount === 0}
+                  onClick={projects.selectNone}
+                >
+                  Select none
+                </button>
+              </>
+            ) : null}
+            {projects.canAddFolder ? (
+              <button
+                type="button"
+                className="get-started__btn get-started__btn--ghost"
+                disabled={projects.pickingFolder}
+                onClick={() => void projects.addFolder()}
+              >
+                {projects.pickingFolder ? "Choosing…" : "Add folder…"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
       {projects.status === "loading" || (projects.pending && projects.candidates.length === 0) ? (
         <p className="get-started__fine" role="status">Looking for recent projects…</p>
@@ -1532,10 +2468,12 @@ function ProjectList(props: { projects: ProjectsModel }) {
           {notice.text}
         </p>
       ))}
-      <p className="get-started__fine">
-        Codex threads in these folders appear on their own when this profile
-        shares this computer&rsquo;s Codex login.
-      </p>
+      {props.showCodexThreadsNote ? (
+        <p className="get-started__fine">
+          Codex threads in these folders appear on their own when this profile
+          shares this computer&rsquo;s Codex login.
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -1549,9 +2487,11 @@ function ProjectRow(props: {
   onToggle: () => void;
 }) {
   const { candidate } = props;
-  const agents = candidate.agents
-    .map((agent) => props.agentLabels.get(agent) ?? agent)
-    .join(", ");
+  const agents = candidate.agents.length > 0
+    ? candidate.agents
+      .map((agent) => props.agentLabels.get(agent) ?? agent)
+      .join(", ")
+    : "Added folder";
   const recency = projectRecencyLabel(candidate.lastActiveAt, props.readAt);
   return (
     <li className="get-started__agent get-started__project" data-project={candidate.path}>
@@ -1722,18 +2662,10 @@ function DismissConfirmModal(props: {
             You can set up agents later in Settings.
           </p>
         ) : (
-          <>
-            <p className="get-started__dismiss-prose">
-              PwrAgent will create a <code>default</code> profile that uses
-              this computer&rsquo;s Codex login at <code>~/.codex/</code>, so
-              your Codex threads appear in the sidebar. You can set up agents
-              later in Settings.
-            </p>
-            <p className="get-started__dismiss-prose">
-              To keep PwrAgent apart from your Codex account, quit and launch
-              with <code>--profile</code> and a new name instead.
-            </p>
-          </>
+          <p className="get-started__dismiss-prose">
+            You can open PwrAgent now and connect a coding agent later in
+            Settings. No account is created and nothing is uploaded.
+          </p>
         )}
         <div className="get-started__dismiss-actions">
           <button

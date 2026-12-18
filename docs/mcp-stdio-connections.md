@@ -4,7 +4,7 @@ A PwrAgent-managed connection can be a remote URL that signs in with OAuth or
 a local command that PwrAgent starts and talks to over stdin and stdout. Both
 reach agents through the same managed gateway: the per-connection bridge
 server that Codex and ACP agents load, and the fixed `search_mcp_tools` /
-`call_mcp_tool` entry tools. Offer to threads, Select for new threads, the
+`call_mcp_tool` entry tools. Enabled, In new threads, the
 thread MCP access panel, and tool approval work the same for both.
 
 The operator adds one in **Settings → Plugins → Add an MCP server → Local
@@ -96,17 +96,19 @@ This is a new row shape, not a change to an existing key, so the
   escaped, the same path ACP agent launches take. Everything else starts
   directly.
 - The environment is an allowlist, not PwrAgent's own environment: `HOME`,
-  `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`
-  (and the Windows equivalents), plus the login-shell `PATH` with the
-  command's own folder first, plus the connection's variables, which win.
-  Values that look like exported shell functions are dropped. Nothing from
-  Electron, PwrAgent, or the agent's environment leaks in.
+  `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+  `TMPDIR`, and `XDG_RUNTIME_DIR` on POSIX (with a separate allowlist on
+  Windows), plus the login-shell `PATH` with the command's own folder first.
+  On Linux, `XDG_RUNTIME_DIR` lets local commands find per-user sockets when
+  PwrAgent inherits it. The connection's variables take precedence.
+  Other ambient variables and inherited values that look like exported shell
+  functions are excluded.
 
 ## Session scope
 
 **One process per thread and connection.** Stdio servers keep state per
 process: a filesystem server's allowed roots, a browser server's open page, a
-database server's transaction, Sandboxer's "last sandbox used". Sharing a
+database server's transaction. Sharing a
 process between threads would let one thread's state answer another's call,
 which is the isolation the gateway gives remote servers through one upstream
 session per grant. Each bridge grant (thread × connection) therefore gets its
@@ -119,7 +121,7 @@ The process stops when any of these happens, with no timer involved:
 | The agent's bridge child exits | The bridge holds an `attach` socket to the gateway from startup. When the last one for a grant closes, the gateway closes that grant's session. |
 | The thread turns the connection off | `setThreadMcpConnections` calls `closeThreadSessions` for the released ids. |
 | The command is edited | Sessions close; the next call starts the new version. |
-| Offer to threads turned off, connection removed, or gateway switched off | Existing session closure paths. |
+| Enabled turned off, connection removed, or gateway switched off | Existing session closure paths. |
 | PwrAgent quits | `close()` destroys attach sockets, test processes, and sessions. |
 
 A Settings test or tool listing starts a short-lived process of its own and

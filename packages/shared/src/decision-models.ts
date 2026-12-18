@@ -1,3 +1,5 @@
+import { isValidApiKeyId } from "./api-keys";
+
 /**
  * Decision models answer typed questions (choice, score, yes/no) with a
  * probability for every allowed answer instead of generating text. PwrAgent
@@ -104,7 +106,8 @@ export const DECISION_KNOWN_MODELS: Record<DecisionProviderId, readonly Decision
 /** What a provider's `GET /v1/models` answered, for the Model picker. */
 export type DecisionModelListing =
   | { ok: true; models: DecisionModelInfo[] }
-  | { ok: false; detail: string };
+  /** `unreachable`: nothing answered at all, as when no server is running. */
+  | { ok: false; detail: string; unreachable?: true };
 
 export type DecisionModelOption = DecisionModelInfo & {
   /** listed: the provider offers it now; known: PwrAgent's catalog; saved: only in Settings. */
@@ -162,12 +165,16 @@ export type DesktopDecisionModelSettings = {
     endpoint?: string;
     /** Absent = {@link DECISION_LOCAL_DEFAULT_MODEL}. */
     model?: string;
+    /** Named API key id from `[[api_keys.keys]]`. */
+    apiKeyId?: string;
   };
   jev?: {
     /** Agents may run decisions on it. Absent = on. */
     enabled?: boolean;
     /** Absent = {@link DECISION_JEV_DEFAULT_MODEL}. */
     model?: string;
+    /** Named API key id from `[[api_keys.keys]]`. */
+    apiKeyId?: string;
   };
 };
 
@@ -295,12 +302,16 @@ export function normalizeDecisionModelSettings(value: {
   jevModel?: unknown;
   localEnabled?: unknown;
   jevEnabled?: unknown;
+  localApiKeyId?: unknown;
+  jevApiKeyId?: unknown;
 }): DesktopDecisionModelSettings | undefined {
   const model = value.model === "local" || value.model === "jev" || value.model === "off" ? value.model : undefined;
   const cameraCues = typeof value.cameraCues === "boolean" ? value.cameraCues : undefined;
   const endpoint = typeof value.localEndpoint === "string" ? normalizeDecisionLocalEndpoint(value.localEndpoint) : undefined;
   const localModel = modelId(value.localModel);
   const jevModel = modelId(value.jevModel);
+  const localApiKeyId = isValidApiKeyId(value.localApiKeyId) ? value.localApiKeyId : undefined;
+  const jevApiKeyId = isValidApiKeyId(value.jevApiKeyId) ? value.jevApiKeyId : undefined;
   // Only "off" is written: on is the default, so an absent key means on.
   const localOff = value.localEnabled === false;
   const jevOff = value.jevEnabled === false;
@@ -308,8 +319,13 @@ export function normalizeDecisionModelSettings(value: {
     ...(localOff ? { enabled: false } : {}),
     ...(endpoint ? { endpoint } : {}),
     ...(localModel ? { model: localModel } : {}),
+    ...(localApiKeyId ? { apiKeyId: localApiKeyId } : {}),
   };
-  const jev = { ...(jevOff ? { enabled: false } : {}), ...(jevModel ? { model: jevModel } : {}) };
+  const jev = {
+    ...(jevOff ? { enabled: false } : {}),
+    ...(jevModel ? { model: jevModel } : {}),
+    ...(jevApiKeyId ? { apiKeyId: jevApiKeyId } : {}),
+  };
   if (model === undefined && cameraCues === undefined && !Object.keys(local).length && !Object.keys(jev).length) {
     return undefined;
   }
@@ -388,4 +404,21 @@ export function decisionProvidersReadiness(input: DecisionProviderReadinessInput
         ? "jev"
         : order.find((provider) => enabled[provider]) ?? "openai";
   return { providers, defaultProvider };
+}
+
+/** Providers currently enabled and configured to run decisions, in preference order. */
+export function readyDecisionProviders(
+  readiness: Pick<DecisionProvidersReadiness, "providers"> | undefined,
+): DecisionRunProvider[] {
+  if (!readiness) return [];
+  return readiness.providers.filter((entry) => entry.ready).map((entry) => entry.provider);
+}
+
+/** Human-readable provider label for prompts and setup surfaces. */
+export function decisionRunProviderName(provider: DecisionRunProvider): string {
+  switch (provider) {
+    case "openai": return "OpenAI Decisions (gpt-6-luna)";
+    case "jev": return "TypeSafe Jev";
+    case "local": return "local Clef";
+  }
 }

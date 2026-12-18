@@ -64,7 +64,54 @@ the eight newest reviews are read.
   edit is not.
 
 What does reset it is any edit to the change itself, including resolving a
-rebase conflict differently.
+rebase conflict differently, unless substantial coverage (below) accepts the
+edit.
+
+### Substantial review coverage
+
+Factory merge readiness and these offers share one evaluator
+(`packages/owner-core/src/factory-review-coverage.ts`, run by
+`apps/desktop/src/main/factory/factory-review-coverage-runtime.ts`), so the
+Factory board and thread PR chips agree. It asks whether the newest handled
+review still covers a moved head. A dismissed review never anchors
+substantial coverage. In order:
+
+1. **Hard gates fail closed.** No settled review, open findings, an
+   unreadable or truncated diff, an always-human or policy-enforcement path
+   (instruction files, workflows, `.pwragent/FACTORY.md`, `.pwragent/workflows/`, and the Factory
+   policy, landing-risk, and coverage sources), a sensitive change (auth,
+   secrets, payments, personal data, migrations), product logic outside the
+   files the reviewed patch touched, or more than 600 changed logic lines or
+   20 logic files all need a re-review. A Decision Model answer never
+   overrides a gate.
+2. **Strict mode** (`exact_head`) covers only the reviewed or fixed-through
+   commit.
+3. **Zero-cost passes** cover the exact head, a tree- or patch-equal rebase,
+   and docs-only or tests-only changes. Test setup (`test-setup/`,
+   `vitest*.ts`, `playwright*.config.*`) counts as tests. Text under a
+   `src/` tree, any `SKILL.md`, and `requirements*.txt` ship as behavior and
+   count as logic, never docs.
+4. **Otherwise** the configured Decision Model answers
+   `FACTORY_REVIEW_COVERAGE_DECISION_V1` from the review, the classified
+   post-review files, a bounded interdiff (12,000 characters at most), and
+   summaries of at most 12 post-review turns read through the owning
+   backend's protocol. Coverage needs `coverage = covered`, a narrative that
+   matches the diff, and residual risk at most medium. With no model
+   configured, or on an error, the exact-head rule applies.
+
+The delta is each head's PR patch against its own merge base, so a rebase
+adds nothing. Only the verdict, its reason code, a reason of at most 280
+characters, and the cache key are stored: one row per PR in
+`factory_review_coverage_verdicts`, written once per Decision Model verdict
+(budget `factory-review-coverage-verdicts`). The cache key covers the review,
+fixed-through commit, head, merge base, the linked threads' turn cursor, the
+evaluator version, and the policy.
+
+The strictest setting wins: Settings → Factory "Require review strictly on
+the exact final commit" (`[factory] require_exact_head_review` in the
+profile's `config.toml`, default `false`), or the repository's
+`.pwragent/FACTORY.md` (`review.coverage: exact_head`) read from the
+default branch.
 
 ### Known limits
 
@@ -164,8 +211,9 @@ separate poll or repository scan for merge offers.
 - **Stack evidence.** After CI and review coverage qualify the head, an
   offer checks stack order through the same GitHub guard as merge execution.
   An ordinary uncatalogued PR costs a PR read and one filtered timeline
-  read. The timeline is limited to 16 retarget events, four branch lookups,
-  and eight commit comparisons. The offer leaves four shared request tokens
+  read. The evidence is limited to 16 retarget events, 16 head rewrites per PR,
+  four branch lookups, four former-parent timelines, and eight commit
+  comparisons. The offer leaves four shared request tokens
   available to the poller and foreground tools. A confirmed hold withdraws a merge offer.
   A transient read failure defers a new offer. A same-head card revalidates
   before executing, and a card for an older head is withdrawn.
@@ -173,8 +221,17 @@ separate poll or repository scan for merge offers.
   PwrAgent matches a same-repository PR whose lifetime overlaps that base
   window and checks commit ancestry before indexing its number. A fork or
   a PR that opened after the retarget cannot become the prior parent.
+  For a standalone PR retargeted to trunk and rewritten, the guard compares
+  the child's off-trunk commits with the former parent's current and
+  pre-force-push tips. The parent's PR must cover the child's former base
+  window, and the comparison includes parent rewrites after the retarget.
+  Each comparison must return its complete range within one page of 64
+  commits. This checks for parent commits while allowing the child to retain
+  its own commits across an amend. A retarget alone cannot clear a plausible
+  unmerged parent. A direct merge rechecks the base after proving detachment
+  and uses the head checked by preflight.
   Truncated or inconsistent history, and a plausible parent whose ancestry
-  cannot be verified, hold the merge. On older GitHub Enterprise schemas,
+  cannot be resolved, hold the merge. On older GitHub Enterprise schemas,
   a bounded REST timeline can establish there was no retarget. It cannot
   establish old and new refs for a retarget, so that case holds the merge
   unless a local catalog establishes the ordering.

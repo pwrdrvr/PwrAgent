@@ -36,7 +36,7 @@ roots:
 
 | Surface | Seam |
 |---|---|
-| ACP discovery | `listExecutables` + `fallbackRootDir` (+ `bundledGrokCommand: null`) to confine candidates to the fixture, or inject `discover` / `readVersionOutput` |
+| ACP discovery | `listExecutables` + `fallbackRootDir` (leave `useManagedGrok` off) to confine candidates to the fixture, or inject `discover` / `readVersionOutput` |
 | Codex discovery | inject `codexDiscoveryCoordinator`, or `vi.mock("@pwrdrvr/codex-discovery")` via [`__tests__/helpers/codex-discovery-stub.ts`](../src/main/__tests__/helpers/codex-discovery-stub.ts) |
 | Anything else | `vi.mock` the discovery module, as `settings-ipc` and `backend-registry` already do |
 
@@ -134,8 +134,8 @@ for the same reason the spawn guard hooks a prototype: it is the one chokepoint
 every request funnels through, so it also covers `acp-registry-service`,
 `mcp-connection-gateway-service`, and `auto-updater` — none of which were given a
 seam — plus any network path added later. Injection is how you *fix* a failure
-(`fetchLatestCompatibleRelease` honors `options.fetch`, and
-`grok-managed-runtime.test.ts` passes one); it cannot be what enforces the
+(`installManagedGrokRuntime` and `checkLatestGrokRelease` honor `options.fetch`,
+and `grok-managed-runtime.test.ts` passes one); it cannot be what enforces the
 rule, because a module with no seam is exactly the case that needs catching.
 
 Like the spawn guard it records **and** throws — every one of these callers

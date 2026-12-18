@@ -21,6 +21,8 @@ export function GuidedSetupFrame(props: {
   steps: readonly GuidedRailStep[];
   /** Index of the current step in `steps`. */
   currentIndex: number;
+  /** Keep controls anchored as progress rows and results arrive. */
+  stableHeight?: boolean;
   /** Refuse to close while a step is mid-write. */
   busy?: boolean;
   onClose: () => void;
@@ -58,7 +60,7 @@ export function GuidedSetupFrame(props: {
       tabIndex={-1}
     >
       <div className="guided-setup-overlay__scrim" />
-      <div className="guided-setup">
+      <div className={props.stableHeight ? "guided-setup guided-setup--stable" : "guided-setup"}>
         <header className="guided-setup__titlebar">
           <span className="guided-setup__eyebrow">Settings</span>
           <span className="guided-setup__sep">/</span>

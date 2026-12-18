@@ -1,11 +1,140 @@
 import { ResearchService } from "@pwragent/owner-core/research-service";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { MemoryResearchStorage } from "../../../../../packages/owner-core/src/__tests__/fixtures/research-memory-storage";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
+import { buildPwrAgentFederationToolRouter } from "../agent-tools/pwragent-federation-agent-tools";
+import { buildResourceCheckoutToolDefinitions } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { createResearchAgentHandler } from "../research/research-runtime";
+
+it("isolates the legacy placement MCP registration from the full catalog for the same thread", async () => {
+  const identity = { backend: "codex" as const, threadId: "old-manager", turnId: "current-turn" };
+  const handler = vi.fn(async () => ({ ok: true as const, data: { federationEnabled: true, instances: [], totalCount: 0 } }));
+  const server = new AgentToolMcpServer({ verifyCodexThreadId: true, resolveCallContext: () => identity,
+    resolveCatalogs: () => [
+      { id: "federation", router: buildPwrAgentFederationToolRouter(handler) },
+      { id: "thread_orchestration", router: new AgentToolRouter(buildResourceCheckoutToolDefinitions(async () => [])) },
+    ] });
+  const scoped = new Client({ name: "placement", version: "1" });
+  const full = new Client({ name: "full", version: "1" });
+  const checkout = new Client({ name: "checkout", version: "1" });
+  const combined = new Client({ name: "combined", version: "1" });
+  const connect = async (client: Client, scope: { federationPlacementOnly?: true; checkoutBridge?: "checkouts" | "checkouts_and_placement" } = {}) => {
+    const { server: registration } = await server.registerClient({ ...identity, ...scope });
+    await client.connect(new StreamableHTTPClientTransport(new URL(registration.url), { requestInit: {
+      headers: Object.fromEntries(registration.headers.map(({ name, value }) => [name, value])),
+    } }));
+  };
+  try {
+    await connect(scoped, { federationPlacementOnly: true });
+    await connect(checkout, { checkoutBridge: "checkouts" });
+    await connect(combined, { checkoutBridge: "checkouts_and_placement" });
+    await connect(full);
+    expect((await full.listTools()).tools.some(({ name }) => name === "push_instance_file")).toBe(true);
+    expect((await scoped.listTools()).tools.map(({ name }) => name)).toEqual([
+      "create_instance_thread", "list_federation_instances", "list_instance_projects",
+    ]);
+    const checkoutTools = (await checkout.listTools()).tools.map(({ name }) => name);
+    expect(checkoutTools).toContain("resource_checkout_discover");
+    expect(checkoutTools.every(name => name.startsWith("resource_checkout_"))).toBe(true);
+    expect((await combined.listTools()).tools.map(({ name }) => name)).toEqual([
+      "create_instance_thread", "list_federation_instances", "list_instance_projects", ...checkoutTools,
+    ]);
+    expect(await checkout.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
+    expect(await scoped.callTool({ name: "resource_checkout_discover", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
+    expect(await scoped.callTool({ name: "push_instance_file", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .toMatchObject({ isError: true });
+    expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: "child" } }))
+      .toMatchObject({ isError: true });
+    expect(handler).not.toHaveBeenCalled();
+    expect(await scoped.callTool({ name: "list_federation_instances", arguments: {}, _meta: { threadId: identity.threadId } }))
+      .not.toMatchObject({ isError: true });
+    expect(handler).toHaveBeenCalledOnce();
+  } finally {
+    await Promise.all([scoped.close(), full.close(), checkout.close(), combined.close()]);
+    await server.close();
+  }
+});
+
+it("retires one Antigravity HTTP registration without revoking its replacement or a peer", async () => {
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => [],
+    resolveCallContext: (context) => context.threadId
+      ? { backend: context.backend, threadId: context.threadId, turnId: "turn" } : undefined,
+  });
+  const backend = "acp:antigravity";
+  const post = async ({ server: config }: Awaited<ReturnType<AgentToolMcpServer["registerClient"]>>) => {
+    const response = await fetch(config.url, {
+      method: "POST",
+      headers: {
+        ...Object.fromEntries(config.headers.map(({ name, value }) => [name, value])),
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    await response.text();
+    return response.status;
+  };
+  try {
+    const [first, replacement, peer] = await Promise.all(["one", "one", "two"].map((threadId) =>
+      server.registerClient({ backend, threadId, sessionRegistration: true })));
+    expect(await Promise.all([first!, replacement!, peer!].map(post))).toEqual([200, 200, 200]);
+    first!.releaseSessionRegistration?.();
+    expect(await Promise.all([first!, replacement!, peer!].map(post))).toEqual([404, 200, 200]);
+  } finally {
+    await server.close();
+  }
+});
+
+it("dispatches a scoped Codex call only for the thread identified by its registration", async () => {
+  const parent = { backend: "codex", threadId: "parent", turnId: "active-turn" } as const;
+  const source = vi.fn(() => "desktop" as const);
+  const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(source)]);
+  const server = new AgentToolMcpServer({
+    verifyCodexThreadId: true,
+    resolveCatalogs: () => [{ id: "app_management", router }],
+    resolveCallContext: () => parent,
+  });
+  try {
+    const { server: registration } = await server.registerClient(parent);
+    const headers = Object.fromEntries(registration.headers.map(({ name, value }) => [name, value]));
+    await fc.assert(fc.asyncProperty(
+      fc.oneof(fc.constant(parent.threadId), fc.constant(undefined), fc.uuid()),
+      async (threadId) => {
+        source.mockClear();
+        const response = await fetch(registration.url, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+            name: "get_current_turn_input_source",
+            ...(threadId === undefined ? {} : { _meta: { threadId } }),
+          } }),
+        });
+        expect(response.status).toBe(200);
+        const data = (await response.text()).split("\n").find((line) => line.startsWith("data:"));
+        expect(data).toBeDefined();
+        const { result } = JSON.parse(data!.slice("data:".length));
+        if (threadId === parent.threadId) {
+          expect(result).toMatchObject({ structuredContent: { source: "desktop" } });
+          expect(source).toHaveBeenCalledOnce();
+        } else {
+          expect(result).toMatchObject({ isError: true, structuredContent: { code: "forbidden" } });
+          expect(source).not.toHaveBeenCalled();
+        }
+      },
+    ), { examples: [[parent.threadId], [undefined], ["child"]], numRuns: 10 });
+  } finally {
+    await server.close();
+  }
+});
 
 async function checkResearchCalls(
   backend: "claude" | "acp:grok", requestId: number | string, notes: [string, string], initializeAs: "none" | "object" | "batch",

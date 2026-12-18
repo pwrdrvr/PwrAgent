@@ -264,6 +264,25 @@ type ThreadPullRequestLookupPorts = {
   isFederationMethodNotFoundError(error: unknown): boolean;
 };
 
+function classifyRemotePrRefreshSkipError(
+  error: unknown,
+): "thread_not_found" | "no_refresh_context" | undefined {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  if (code === "not_found") {
+    return "thread_not_found";
+  }
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/No owner PR refresh context is available for/i.test(message)) {
+    return "no_refresh_context";
+  }
+  if (/thread\b.*\bnot found\b|does not exist/i.test(message)) {
+    return "thread_not_found";
+  }
+  return undefined;
+}
+
 /** Owns shared branch lookups and writes each subscriber's thread attachments. */
 export class ThreadPullRequestLookup {
   constructor(private readonly ports: ThreadPullRequestLookupPorts) {}
@@ -372,6 +391,18 @@ export class ThreadPullRequestLookup {
         }
         if (this.ports.isFederationMethodNotFoundError(error)) {
           return skippedResponse("remote-method-not-found");
+        }
+        const remoteSkip = classifyRemotePrRefreshSkipError(error);
+        if (remoteSkip) {
+          return {
+            backend: request.backend ?? "codex",
+            threadId: request.threadId,
+            provider: request.provider ?? DEFAULT_PULL_REQUEST_PROVIDER,
+            ghAvailable: false,
+            prs: [],
+            refreshStarted: false,
+            skippedReason: remoteSkip,
+          };
         }
         throw error;
       }
@@ -719,7 +750,7 @@ export class ThreadPullRequestLookup {
       cwd: params.lookupDirectoryPaths[0] ?? params.request.directoryPaths[0],
     });
     const statusPrs = dedupePrsByStatusKey([...discoveredPrs, ...retainedPrs]);
-    const { accepted, changed } = this.ports.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.ports.rememberPrStatuses(
       statusPrs,
       fetchedAt,
       `thread-lookup:${trigger}`,
@@ -727,7 +758,7 @@ export class ThreadPullRequestLookup {
     await this.ports.writePrStatusesToCache(accepted, fetchedAt);
     await this.ports.publishPullRequestStatusUpdates({
       backend: params.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     // Keep discovery membership and provenance. The registry supplies the
     // status written to the attachment row and published to its subscribers.
@@ -1334,10 +1365,6 @@ export class ThreadPullRequestLookup {
 
   private async writePrLookupToCache(entry: PrLookupCacheEntry): Promise<void> {
     await this.ports.getOverlayStore().writePrLookupCacheEntry(entry);
-  }
-
-  get loaded(): boolean {
-    return this.prLookupRegistryLoaded;
   }
 
   startedAt(prKey: string): number | undefined {

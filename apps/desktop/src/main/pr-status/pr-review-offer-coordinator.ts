@@ -84,6 +84,15 @@ export type PrReviewOfferPorts = {
   listReviews(thread: PrReviewOfferThread, pr: PrSummary): ThreadReview[];
   liveReviews?(): Iterable<{ context?: AppServerReviewContext }>;
   recordFixedThrough(reviewId: string, commit: string, settledAt: number): void;
+  /**
+   * Whether a settled review still substantially covers the moved head, by
+   * the same evaluator Factory merge readiness uses, so thread PR chips and
+   * the Factory board agree. Absent, only the reviewed change counts.
+   * "pending" means a Decision Model answer is still running: the PR's offer
+   * cards stay as they are, and the port re-evaluates the PR (`reevaluate`)
+   * once the answer lands, so no reconcile ever waits on a model.
+   */
+  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean | "pending">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -104,6 +113,7 @@ const READINESS_FIELDS = [
   "mergeState",
   "mergeQueueState",
   "reviewState",
+  "viewerCanMerge",
 ] as const;
 
 /** Where one PR stands for one thread. */
@@ -112,6 +122,8 @@ export type PrReviewAssessment = {
   headSha?: string;
   /** A review covers the head, whatever CI says. */
   headCovered: boolean;
+  /** Substantial coverage is still being judged; offers wait for it. */
+  coveragePending?: boolean;
   /** Where the reviews leave the head, when they were read. */
   standing?: ReviewStanding;
   /**
@@ -159,7 +171,9 @@ export class PrReviewOfferCoordinator {
     if (this.closed) return;
     if (!READINESS_FIELDS.some((field) => transition.changed[field] !== undefined)) return;
     const keys = new Set([transition.prKey]);
-    if (READINESS_FIELDS.some((field) => field !== "reviewState" && transition.changed[field] !== undefined)) {
+    if (READINESS_FIELDS.some((field) =>
+      field !== "reviewState" && field !== "viewerCanMerge" && transition.changed[field] !== undefined
+    )) {
       this.lowerChanges.delete(transition.prKey);
       this.lowerChanges.set(transition.prKey, ++this.lowerChangeSequence);
       if (this.lowerChanges.size > MAX_TRACKED_CHILDREN) {
@@ -370,10 +384,12 @@ export class PrReviewOfferCoordinator {
           ...(parsed.headSha ? { headSha: parsed.headSha } : {}),
         }
       : undefined;
-    // A never-merge project keeps its review offers; an open merge offer is
-    // withdrawn whatever the PR's state, so no early return below keeps it.
+    // A never-merge project or read-only repository keeps its review offers;
+    // an open merge offer is withdrawn whatever the PR's state, so no early
+    // return below keeps it.
     const neverMerge = this.ports.neverMergeRefusal?.(thread, pr) !== undefined;
-    const withdrawMerge = neverMerge && open?.kind === "merge";
+    const noMergePermission = pr.viewerCanMerge === false;
+    const withdrawMerge = (neverMerge || noMergePermission) && open?.kind === "merge";
 
     // Git runs only when CI is green, or to withdraw an open offer: a review
     // offer that a review started some other way has answered, or a merge
@@ -398,6 +414,7 @@ export class PrReviewOfferCoordinator {
     }
     const latest = this.ports.getPr(prKey);
     if (this.closed || !latest || latest.headSha !== pr.headSha || latest.baseRefName !== pr.baseRefName
+      || (latest.viewerCanMerge === false) !== (pr.viewerCanMerge === false)
       || prGateReadiness(latest) !== prGateReadiness(pr)) return undefined;
     if (!assessment.retryOnObservation || assessment.stackHold) {
       this.evaluated.delete(prKey);
@@ -425,6 +442,9 @@ export class PrReviewOfferCoordinator {
     // verified card stays put; executing it always rechecks live evidence.
     if (assessment.retryOnObservation && !assessment.stackHold && open?.kind === "merge" && open.headSha === pr.headSha
       && !withdrawMerge) return undefined;
+    // Coverage is still being judged: neither a review nor a merge offer is
+    // known to be right yet. The coverage port re-evaluates when it lands.
+    if (assessment.coveragePending && !withdrawMerge && assessment.readiness !== "closed") return undefined;
     const { readiness, reviewId, headContentId, headCovered, standing } = assessment;
     const offer = desiredPrOffer({
       prKey,
@@ -432,7 +452,7 @@ export class PrReviewOfferCoordinator {
       ...(pr.headSha ? { headSha: pr.headSha } : {}),
       ...(headContentId ? { headContentId } : {}),
     });
-    const desired = ((neverMerge && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
+    const desired = (((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
       ? undefined : offer;
     if (recoveryOnly && standing !== "ready_to_merge" && !withdrawMerge
       && !(reviewInProgress && open?.kind === "review")) {
@@ -442,8 +462,8 @@ export class PrReviewOfferCoordinator {
       if (earlier?.status !== "dismissed" || earlier.result !== PR_OFFER_RETIRE_RESULTS.review_running
         || earlier.backend !== thread.backend || earlier.threadId !== thread.threadId) return undefined;
     }
-    const plan = withdrawMerge && open
-      ? { retire: { cardId: open.cardId, reason: "never_merge" as const }, raise: desired }
+    const plan = readiness !== "closed" && withdrawMerge && open
+      ? { retire: { cardId: open.cardId, reason: neverMerge ? "never_merge" as const : "no_permission" as const }, raise: desired }
       : assessment.stackHold && open
       ? { retire: { cardId: open.cardId, reason: "stale" as const }, raise: undefined } : planPrOffer({
       open,
@@ -507,6 +527,9 @@ export class PrReviewOfferCoordinator {
     if (!pr) return undefined;
     const neverMerge = this.ports.neverMergeRefusal?.(thread, pr);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
+    if (pr.viewerCanMerge === false) {
+      return `You do not have permission to merge #${pr.number}. This card was not raised.`;
+    }
     const hold = await this.ports.stackHold?.(pr);
     if (hold) return hold.reason;
     const assessment = await this.assessPr(thread, pr, true, false);
@@ -524,7 +547,7 @@ export class PrReviewOfferCoordinator {
       headSha: assessment.headSha,
       reviewed: assessment.headCovered,
       ...(assessment.openFindings !== undefined ? { openFindings: assessment.openFindings } : {}),
-    })} This card was not raised. If the operator asks to merge now, use the merge_pull_request tool, which asks for their approval.`;
+    })} This card was not raised. If the operator asks to merge now, use the merge_pull_request tool, which raises an operator merge request card (or merges immediately if allowed by Settings).`;
   }
 
   /**
@@ -562,6 +585,7 @@ export class PrReviewOfferCoordinator {
       standing: standing.readiness,
       headSha: head!,
       headCovered: coverage.reviews.some((review) => review.coversHead),
+      ...(coverage.pending && !coverage.reviews.some((review) => review.coversHead) ? { coveragePending: true } : {}),
       ...(standing.reviewId ? { reviewId: standing.reviewId } : {}),
       ...(standing.openFindings !== undefined ? { openFindings: standing.openFindings } : {}),
       ...(coverage.headContentId ? { headContentId: coverage.headContentId } : {}),
@@ -577,10 +601,11 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
-  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string }> {
+  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
-      .filter((review) => reviewMatchesPr(review, pr) && review.context?.headCommit)
+      // A review that never ran covers nothing, even after it is dismissed.
+      .filter((review) => reviewMatchesPr(review, pr) && review.context?.headCommit && !review.couldNotRun)
       .sort((left, right) => right.createdAt - left.createdAt)
       .slice(0, MAX_REVIEWS_CONSIDERED);
     const cwd = this.ports.directories(thread, pr)[0];
@@ -618,6 +643,8 @@ export class PrReviewOfferCoordinator {
       return headContentId;
     };
     const coverage: PrReviewCoverage[] = [];
+    let substantialChecked = false;
+    let pending = false;
     for (const review of reviews) {
       const reviewed = review.context!.headCommit!;
       const covered = [reviewed, review.fixedThroughCommit]
@@ -640,6 +667,19 @@ export class PrReviewOfferCoordinator {
           }
         }
       }
+      // Only the newest settled review is asked about substantial coverage.
+      if (
+        !coversHead
+        && !substantialChecked
+        && review.status === "handled"
+        && openFindingCount(review) === 0
+        && this.ports.substantialCoverage
+      ) {
+        substantialChecked = true;
+        const substantial = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
+        pending = substantial === "pending";
+        coversHead = substantial === true;
+      }
       coverage.push({
         reviewId: review.id,
         createdAt: review.createdAt,
@@ -653,7 +693,7 @@ export class PrReviewOfferCoordinator {
     // A review offer is keyed by change, so a rebase does not ask again.
     const anyCovers = coverage.some((entry) => entry.coversHead);
     if (!anyCovers && keyUncoveredHead) await headChange();
-    return { reviews: coverage, ...(headContentId ? { headContentId } : {}) };
+    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}) };
   }
 
   /**
@@ -725,7 +765,6 @@ function offerCard(
         key,
         withdrawnResults: PR_OFFER_WITHDRAWN_RESULTS,
         title: `Review ${title}`.slice(0, 120),
-        detail: `CI is green at ${shortSha(offer.headSha)}, and no review covers this change yet.`,
         action: { type: "start_review", pullRequest: pr.url },
         ...(cwd ? { cwd } : {}),
       }

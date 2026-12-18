@@ -1,10 +1,12 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { usageChartStep, usageRollupStep } from "@pwragent/shared/contracts/usage-activity";
 import {
   describeLimitPace,
   usageBucketBounds,
   usageBucketLabel,
   usageCompletionBuckets,
+  usageCount,
+  usageMoney,
   usageSpendStrip,
 } from "./usage-activity-presentation";
 import { buildLimitAccounts, sinceResetSeries } from "./usage-limits";
@@ -105,4 +107,61 @@ it("withholds stale pace descriptions once the reset or projected exhaustion has
   expect(describeLimitPace(series, start + HOUR, true)?.short).toBe(true);
   expect(describeLimitPace(series, start + 3 * HOUR, true)).toBeUndefined();
   expect(describeLimitPace(series, resetAt, true)).toBeUndefined();
+});
+
+it("reuses hoisted Intl.NumberFormat instances across usageMoney and usageCount calls", () => {
+  const numberFormatSpy = vi.spyOn(Intl, "NumberFormat");
+  try {
+    expect(usageMoney(0)).toBe("$0.00");
+    expect(usageMoney(5_000)).toBe("$0.005");
+    expect(usageMoney(1_250_000)).toBe("$1.25");
+    expect(usageCount(12_345)).toMatch(/12\.3K/i);
+    for (let i = 0; i < 100; i += 1) {
+      usageMoney(i * 1_000);
+      usageCount(i * 1_000);
+    }
+    expect(numberFormatSpy).not.toHaveBeenCalled();
+  } finally {
+    numberFormatSpy.mockRestore();
+  }
+});
+
+it("matches linear bucket search across window boundaries and reused bounds", () => {
+  const from = at(1, 0);
+  const to = at(30, 0);
+  const bounds = usageBucketBounds(from, to);
+  expect(bounds.length).toBeGreaterThan(20);
+  const timestamps = [
+    undefined,
+    from - 1,
+    from,
+    bounds[0].to - 1,
+    bounds[0].to,
+    bounds[Math.floor(bounds.length / 2)].from,
+    bounds[Math.floor(bounds.length / 2)].to - 1,
+    bounds.at(-1)!.from,
+    bounds.at(-1)!.to - 1,
+    to,
+    to + 1,
+  ];
+  const rows = timestamps.map((completedAt, index) =>
+    usageFixture({
+      threadId: `thread-${index}`,
+      usageLineId: `line-${index}`,
+      completedAt,
+      totalCostMicros: (index + 1) * 100,
+    }),
+  );
+  const expectedStrip = Array<number>(bounds.length).fill(0);
+  for (const row of rows) {
+    const completedAt = row.line.completedAt;
+    if (completedAt === undefined) continue;
+    const idx = bounds.findIndex((bound) => completedAt >= bound.from && completedAt < bound.to);
+    if (idx >= 0) expectedStrip[idx] += row.line.totalCostMicros;
+  }
+
+  expect(usageSpendStrip(rows, from, to)).toEqual(expectedStrip);
+  expect(usageSpendStrip(rows, from, to, bounds)).toEqual(expectedStrip);
+  const buckets = usageCompletionBuckets(rows, from, to, undefined, undefined, bounds);
+  expect(buckets.map((bucket) => bucket.cost)).toEqual(expectedStrip);
 });

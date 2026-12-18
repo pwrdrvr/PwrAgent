@@ -54,7 +54,7 @@ export function describeInvalidEntry(line: number, entry: unknown): string {
 export const MIN_GH_ENTERPRISE_DISCOVERY_MINOR = 81;
 
 export function isGithubEnterpriseLogin(value: unknown): value is string {
-  return typeof value === "string" && /^[a-z\d][a-z\d-]{0,99}(?:\[bot\])?$/i.test(value);
+  return typeof value === "string" && /^[a-z\d][a-z\d_-]{0,99}(?:\[bot\])?$/i.test(value);
 }
 
 /** The first 16 distinct normalized entries are the slots used by Continue After. */

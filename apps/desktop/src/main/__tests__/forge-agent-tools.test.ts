@@ -232,3 +232,30 @@ it("redacts quoted credentials before bounding logs and extracting failures", as
   expect(JSON.stringify(result)).not.toContain("example secret");
   expect(JSON.stringify(result)).not.toContain("another secret");
 });
+
+it("merges attached PRs in one pass after filtering the cache, retaining the first matching observation", async () => {
+  const { scope, service, refresh } = serviceFixture();
+  let reads = 0;
+  const entry = (number: number): PrSummary => ({
+    ...pr, number,
+    get url() {
+      reads++;
+      return "https://github.com/fixture/project/pull/" + number;
+    },
+  });
+  const cached = Array.from({ length: 24 }, (_, i) => entry(i + 1));
+  scope.observations = [
+    ...cached.map((pr) => ({ pr, fetchedAt: 123 })),
+    { pr: { ...entry(25), headRefName: "elsewhere" }, fetchedAt: 456 },
+  ];
+  scope.attached = [...cached.toReversed(), entry(25), entry(25)];
+  reads = 0;
+  const result = await service.execute("get_forge_status", { branch: "topic" }, scope) as {
+    observations: { pr: PrSummary; fetchedAt: number | null }[];
+  };
+  expect(result.observations.map(({ pr, fetchedAt }) => [pr.number, fetchedAt])).toEqual([
+    ...cached.map((pr) => [pr.number, 123]), [25, null],
+  ]);
+  expect(refresh).not.toHaveBeenCalled();
+  expect(reads).toBeLessThanOrEqual(4 * (scope.observations.length + scope.attached.length));
+});

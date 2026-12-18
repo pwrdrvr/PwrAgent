@@ -96,7 +96,7 @@ describe("manage_mcp_connections", () => {
         displayName: "Datadog",
         serverUrl: "https://mcp.example.com/mcp",
         setupState: "not_authorized" as const,
-        nextStep: "A person has to authorize Datadog in Settings → Plugins.",
+        nextStep: "A person has to authorize Datadog in Settings → Plugins & MCPs.",
       },
     }));
     const router = buildPwrAgentMcpConnectionToolRouter(handler);
@@ -116,6 +116,16 @@ describe("manage_mcp_connections", () => {
         },
       }),
     );
+  });
+
+  it("never passes agent-supplied OAuth consent through create", async () => {
+    const handler = vi.fn(async (_request: unknown) => ({ ok: false as const, error: { code: "invalid_arguments" as const, message: "fixture" } }));
+    const router = buildPwrAgentMcpConnectionToolRouter(handler);
+    await call(router, { action: "create", displayName: "Proposed", serverUrl: "https://example.com/mcp",
+      auto_reauthorize: true, autoReauthorize: true, approved: true });
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({
+      args: { action: "create", displayName: "Proposed", serverUrl: "https://example.com/mcp" },
+    }));
   });
 
   it("refuses a create with no endpoint rather than writing a nameless row", async () => {

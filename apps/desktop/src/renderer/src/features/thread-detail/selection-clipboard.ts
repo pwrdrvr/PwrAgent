@@ -13,6 +13,11 @@
 // that starts at item 3 has no way to know it was item 3.
 
 import { decodeMarkdownDestination } from "../../lib/directory-references";
+import {
+  CLIPBOARD_TABLE_STYLE,
+  clipboardTableCellStyle,
+  katexTexSource,
+} from "./table-clipboard";
 
 export type SelectionClipboard = {
   html: string;
@@ -177,15 +182,17 @@ function cloneSelectedNode(node: Node, range: Range): Node | null {
   }
 
   // A PR chip renders a short `org/repo#n` label; the URL is what can
-  // hydrate again wherever the text lands.
+  // hydrate again wherever the text lands. An artifact chip with authored
+  // prose keeps `[label](url)` so pasting rehydrates the same chip.
   if (node.hasAttribute("data-pr-chip")) {
     const href = node.getAttribute("data-pr-url");
     if (!href) {
       return document.createTextNode(node.textContent ?? "");
     }
+    const authoredLabel = node.getAttribute("data-pr-chip-label");
     const link = document.createElement("a");
     link.href = href;
-    link.textContent = href;
+    link.textContent = authoredLabel || href;
     return link;
   }
 
@@ -206,14 +213,17 @@ function cloneSelectedNode(node: Node, range: Range): Node | null {
 
   if (node.classList.contains("katex-display")) {
     const paragraph = document.createElement("p");
-    paragraph.textContent = `$$${mathSource(node)}$$`;
+    paragraph.textContent = `$$${katexTexSource(node)}$$`;
     return paragraph;
   }
   if (node.classList.contains("katex")) {
-    return document.createTextNode(`$${mathSource(node)}$`);
+    return document.createTextNode(`$${katexTexSource(node)}$`);
   }
 
-  if (node.getAttribute("aria-hidden") === "true") {
+  if (
+    node.getAttribute("aria-hidden") === "true"
+    || node.classList.contains("transcript-codeblock__header")
+  ) {
     return null;
   }
 
@@ -365,20 +375,14 @@ function copyAllowedAttributes(source: Element, clone: Element): void {
       clone.setAttribute("class", `language-${language}`);
     }
   }
+  // Paste targets drop stylesheets, so a copied table carries the same
+  // inline borders and header shading as the message and table copies.
+  if (tag === "table") {
+    clone.setAttribute("style", CLIPBOARD_TABLE_STYLE);
+  }
   if (tag === "th" || tag === "td") {
-    const align = tableCellAlignment(source);
-    if (align) {
-      clone.setAttribute("style", `text-align: ${align}`);
-    }
+    clone.setAttribute("style", clipboardTableCellStyle(tag, tableCellAlignment(source)));
   }
-}
-
-function mathSource(element: Element): string {
-  const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
-  if (annotation?.textContent) {
-    return annotation.textContent.trim();
-  }
-  return (element.querySelector(".katex-html")?.textContent ?? element.textContent ?? "").trim();
 }
 
 // A checkbox alone is not content: a task item the selection only grazed
@@ -528,6 +532,32 @@ function directTableRows(table: Element): Element[] {
   return rows;
 }
 
+// Serializes a live rendered table through the same clean tree a selection
+// copy builds, so formulas read back as their TeX source and cell controls
+// (the formula Copy button, `aria-hidden` layers) are dropped. Each cell is
+// cleaned on its own: a selection prunes rows without text, but a table copy
+// keeps every row, empty or image-only.
+export function serializeTableElementToMarkdown(table: Element): string {
+  const range = document.createRange();
+  range.selectNodeContents(table);
+  const clean = document.createElement("table");
+  for (const row of directTableRows(table)) {
+    const cleanRow = document.createElement("tr");
+    for (const cell of Array.from(row.children)) {
+      const tag = cell.tagName.toLowerCase();
+      if (tag !== "td" && tag !== "th") {
+        continue;
+      }
+      const cleanCell = cloneSelectedNode(cell, range);
+      if (cleanCell) {
+        cleanRow.append(cleanCell);
+      }
+    }
+    clean.append(cleanRow);
+  }
+  return tableToMarkdown(clean);
+}
+
 function tableToMarkdown(table: Element): string {
   const rowCells = directTableRows(table)
     .map((row) =>
@@ -651,17 +681,28 @@ function linkToMarkdown(link: Element, text: string): string {
     return text;
   }
 
+  const children = Array.from(link.childNodes).filter(
+    (child) => child.nodeType !== Node.TEXT_NODE || (child.textContent ?? "").trim(),
+  );
+  // Trimmed like the code span it came from: the href never carries padding.
+  const onlyCode = children.length === 1 && tagOf(children[0]) === "code"
+    ? (children[0].textContent ?? "").trim()
+    : undefined;
+
   if (href.startsWith("file://")) {
     // A transcript file link: inline code that resolved to a file, or a
     // Markdown link to a local path. Copy the code alone, as it was written.
-    const children = Array.from(link.childNodes).filter(
-      (child) => child.nodeType !== Node.TEXT_NODE || (child.textContent ?? "").trim(),
-    );
-    if (children.length === 1 && tagOf(children[0]) === "code") {
+    if (onlyCode !== undefined) {
       return text;
     }
     const path = decodeMarkdownDestination(href.slice("file://".length));
     return `[${text}](${/[\s()]/.test(path) ? `<${path}>` : path})`;
+  }
+
+  // A code span holding one URL renders as a link to itself. Copy the code
+  // alone, as it was written; it renders the same link again.
+  if (onlyCode !== undefined && (onlyCode === href || onlyCode === decodeMarkdownDestination(href))) {
+    return text;
   }
 
   if (!text || text === href || text === decodeMarkdownDestination(href)) {

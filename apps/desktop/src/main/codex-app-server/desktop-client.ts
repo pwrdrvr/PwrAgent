@@ -9,7 +9,12 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { CODEX_SIGN_IN_REQUIRED, codexAuthState } from "../codex-auth-state";
 import { getMainLogger } from "../log";
 import { enrichThreadDirectory } from "../app-server/thread-directory-enricher";
-import { collectDescendants, countOpenFileDescriptors, readProcessTable } from "../process-descendants";
+import {
+  collectDescendants,
+  countOpenFileDescriptors,
+  readProcessRssBytes,
+  readProcessTable,
+} from "../process-descendants";
 import { StdioJsonRpcTransport, type StdioJsonRpcTransportOptions } from "./stdio-transport";
 import { createOutpostCodexMessageRewriter } from "../headless/outpost-codex-sandbox";
 import { createOutpostAgentToolMessageRewriter } from "../headless/outpost-agent-tools";
@@ -22,7 +27,7 @@ export * from "@pwragent/owner-core/codex-app-server/client";
 type DesktopCodexClientOptions = CodexClientOptions & Partial<Pick<StdioJsonRpcTransportOptions,
   "command" | "args" | "resolveArgs" | "resolveCommand"
 >>;
-type ProviderCodexClientOptions = DesktopCodexClientOptions & { portableDiscovery?: boolean };
+type ProviderCodexClientOptions = DesktopCodexClientOptions & { portableDiscovery?: boolean | (() => boolean) };
 
 /** Desktop owns process launch, profile state, diagnostics, and rollout repair. */
 export class CodexAppServerClient extends OwnerCodexAppServerClient {
@@ -31,7 +36,11 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
     let spawnEnv = options.env ?? process.env;
     const computerUse = runtimePolicy ? undefined
       : getOwnerHostServices().createComputerUseRuntime?.(() => spawnEnv);
-    super({ ...options, ...(runtimePolicy ? { helperExecutionPolicy: { approvalPolicy: "never" as const, sandbox: "read-only" as const } } : {}) }, {
+    super({
+      ...options,
+      tagTitleHelperThread: options.portableDiscovery,
+      ...(runtimePolicy ? { helperExecutionPolicy: { approvalPolicy: "never" as const, sandbox: "read-only" as const } } : {}),
+    }, {
       createTransport: (callbacks) => {
         const transport = new StdioJsonRpcTransport({
           ...options,
@@ -55,10 +64,14 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
           })
           : (message: string) => message;
         const agentTools = createOutpostAgentToolMessageRewriter(localAgentToolAllowlist);
+        const isPortableDiscovery = () =>
+          typeof options.portableDiscovery === "function"
+            ? options.portableDiscovery()
+            : Boolean(options.portableDiscovery);
         // The class's own send, looked up per message, so the rewrite stays
         // the only layer this adds.
         transport.send = (message) => StdioJsonRpcTransport.prototype.send.call(transport,
-          agentTools(sandbox(options.portableDiscovery ? portableThreadRequest(message) : message)));
+          agentTools(sandbox(isPortableDiscovery() ? portableThreadRequest(message) : message)));
         return transport;
       },
       clientInfo: { name: "pwragent-desktop", title: "PwrAgent" },
@@ -72,14 +85,20 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
         buildPwrAgentChildProcessEnv(env), directory ? { directory } : {},
       ),
       enrichThreadDirectory,
-      sampleAppServerProcessTree: async (process) => {
-        const [table, openFdCount] = await Promise.all([
+      sampleAppServerProcessTree: async (process, options) => {
+        if (options?.includeDescendants === false) {
+          const ownRssBytes = await readProcessRssBytes(process.pid);
+          return ownRssBytes !== undefined ? { ownRssBytes } : {};
+        }
+        const [table, openFdCount, ownRssBytes] = await Promise.all([
           readProcessTable().catch(() => undefined),
           countOpenFileDescriptors(process.pid),
+          readProcessRssBytes(process.pid),
         ]);
         return {
           ...(table ? { childProcessCount: collectDescendants(table, process.pid).length } : {}),
           ...(openFdCount !== undefined ? { openFdCount } : {}),
+          ...(ownRssBytes !== undefined ? { ownRssBytes } : {}),
         };
       },
       invalidResponseMessageIdRecovery: {

@@ -1,5 +1,6 @@
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -21,15 +22,25 @@ import {
   buildDirectoryReferenceInsertText,
   findDirectoryReferenceTrigger,
 } from "../../lib/directory-references";
+import { directoryLabelHints } from "../../lib/directory-label-hints";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
   buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
+  hashReferenceOptionKey,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
+import {
+  observeHashReferencePullRequests,
+  useHashReferencePreferences,
+} from "../../lib/hash-reference-preferences";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { buildSkillTooltip, findSkillTrigger } from "../../lib/skill-mentions";
 import {
   EMOJI_AUTOCOMPLETE_LIMIT,
@@ -37,10 +48,7 @@ import {
   searchEmojiShortcodes,
 } from "../../lib/emoji-shortcodes";
 import { useEmojiShortcodeCatalog } from "../../lib/useEmojiShortcodeCatalog";
-import {
-  FEDERATED_THREAD_SEARCH_LIMIT,
-  useFederatedThreadSearch,
-} from "../../lib/useFederatedThreadSearch";
+import { useComposerThreadSearch, type ViewerThreadSearch } from "./useComposerThreadSearch";
 import type {
   ComposerInputHandle,
   ComposerSkillToken,
@@ -117,6 +125,8 @@ export type ComposerMentionSources = {
    * shared hook otherwise falls back to this window's own bridge.
    */
   searchRemoteThreads?: DesktopApi["jumpSearchRemoteThreads"];
+  /** In a remote window, also search the viewing machine for named references. */
+  viewerSearch?: ViewerThreadSearch;
   /** Skills behind `$`. Thread-scoped, so the host owns this fetch. */
   skills?: readonly AppServerSkillSummary[];
   /** Local threads (and, through them, pull requests) behind `#`. */
@@ -286,11 +296,14 @@ export function useComposerMentions(params: {
   const rawHashTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashDismissal = useHashReferenceDismissal(rawHashTrigger);
   const hashTrigger =
     rawHashTrigger
-    && !coldHashAnchors.has(hashReferenceAnchorKey(rawHashTrigger.query))
+    && !isHashReferenceQueryCold(coldHashAnchors, rawHashTrigger.query)
+    && !hashDismissal.dismissed
       ? rawHashTrigger
       : undefined;
+  const hashTriggerLive = Boolean(hashTrigger);
 
   const skillQuery = skillTrigger?.query;
   const slashQuery = slashTrigger?.query;
@@ -309,9 +322,9 @@ export function useComposerMentions(params: {
     loading: remoteSearchLoading,
     results: remoteThreads,
     settledQuery: remoteSettledQuery,
-  } = useFederatedThreadSearch({
-    query: remoteSearch ? (hashQuery ?? "") : "",
-    limit: FEDERATED_THREAD_SEARCH_LIMIT,
+  } = useComposerThreadSearch({
+    query: remoteSearch || sources?.viewerSearch ? (hashQuery ?? "") : "",
+    viewerSearch: sources?.viewerSearch,
     search: remoteSearch,
   });
 
@@ -337,6 +350,17 @@ export function useComposerMentions(params: {
         : filterAtReferenceCandidates(directories, instances, directoryQuery, ownerRankedDirectoryQuery),
     [directories, instances, directoryQuery, ownerRankedDirectoryQuery],
   );
+  const directoryHints = useMemo(
+    () => directoryLabelHints(directoryOptions.flatMap((directory) =>
+      directory.kind === "instance"
+        ? []
+        : [{
+          key: directory.key,
+          label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+          path: directory.path,
+        }])),
+    [directoryOptions],
+  );
   const emojiOptions = useMemo(
     () =>
       emojiQuery === undefined
@@ -344,6 +368,20 @@ export function useComposerMentions(params: {
         : searchEmojiShortcodes(emojiQuery, emojiCatalog, EMOJI_AUTOCOMPLETE_LIMIT),
     [emojiCatalog, emojiQuery],
   );
+  const {
+    numericOrder: hashNumericOrder,
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    setNumericOrder: setHashNumericOrder,
+  } = useHashReferencePreferences();
+  useEffect(() => {
+    if (hasSeenHashPullRequests) return;
+    observeHashReferencePullRequests([
+      sources?.currentThread,
+      ...threads,
+      ...remoteThreads,
+    ]);
+  }, [hasSeenHashPullRequests, remoteThreads, sources?.currentThread, threads]);
+
   const hashOptions = useMemo(
     () =>
       hashQuery === undefined
@@ -353,12 +391,25 @@ export function useComposerMentions(params: {
             currentThread: sources?.currentThread,
             localThreads: threads,
             localOwnerMatched: sources?.navigationSettledQuery === hashQuery.trim().toLowerCase(),
+            numericOrder: hashNumericOrder,
             query: hashQuery,
             remoteThreads,
             remoteOwnerMatched: remoteSettledQuery === hashQuery.trim(),
           }),
-    [hashQuery, remoteThreads, remoteSettledQuery, sources?.currentThread, sources?.currentThreadKey, sources?.navigationSettledQuery, threads],
+    [hashNumericOrder, hashQuery, remoteThreads, remoteSettledQuery, sources?.currentThread, sources?.currentThreadKey, sources?.navigationSettledQuery, threads],
   );
+  const hashOptionKeys = useMemo(
+    () => hashOptions.map(hashReferenceOptionKey),
+    [hashOptions],
+  );
+  const hashSelectionScope = hashQuery === undefined
+    ? undefined
+    : JSON.stringify([sources?.currentThreadKey ?? "", hashQuery, hashNumericOrder]);
+  const [hashSelection, setHashSelection] = useState<{ scope: string; key: string }>();
+  const selectedHashKey = hashSelection?.scope === hashSelectionScope ? hashSelection?.key : undefined;
+  const activeHashIndex = selectedHashKey === undefined
+    ? 0
+    : Math.max(0, hashOptionKeys.indexOf(selectedHashKey));
 
   // Skills keep an empty picker open so a missing result can be refreshed.
   // Other triggers still yield when they have no candidates.
@@ -423,7 +474,34 @@ export function useComposerMentions(params: {
     : undefined;
   const open =
     Boolean(kind) && !params.disabled && dismissKey !== dismissedKey;
-  const activeOption = Math.min(activeIndex, Math.max(optionCount - 1, 0));
+  const dismissableHashStart = kind === "hash" ? hashTrigger?.start : undefined;
+  const dismissHashAt = hashDismissal.dismiss;
+  const dismissPopover = useCallback((): void => {
+    if (dismissableHashStart !== undefined) {
+      dismissHashAt(dismissableHashStart);
+    } else {
+      setDismissedKey(dismissKey);
+    }
+  }, [dismissHashAt, dismissKey, dismissableHashStart]);
+  const activeOption = kind === "hash"
+    ? Math.min(activeHashIndex, Math.max(optionCount - 1, 0))
+    : Math.min(activeIndex, Math.max(optionCount - 1, 0));
+
+  // Pin the visible `#` option by identity key so async owner/peer arrivals
+  // cannot silently jump the highlight before Enter or Tab.
+  const visibleHashKey = open && kind === "hash"
+    ? hashOptionKeys[activeOption]
+    : undefined;
+  if (
+    visibleHashKey !== hashSelection?.key
+    || (visibleHashKey !== undefined && hashSelection?.scope !== hashSelectionScope)
+  ) {
+    setHashSelection(
+      visibleHashKey !== undefined && hashSelectionScope !== undefined
+        ? { scope: hashSelectionScope, key: visibleHashKey }
+        : undefined,
+    );
+  }
 
   const skillPickerScope = sources?.skillCatalogTargetKey ?? sources?.currentThreadKey ?? "";
   const isSlashSkillPicker = !skillTrigger && Boolean(slashTrigger);
@@ -433,11 +511,11 @@ export function useComposerMentions(params: {
       ? `${skillPickerScope}:slash:${slashTrigger.start}`
       : undefined;
   const loadedSkillPickerRef = useRef<string | undefined>(undefined);
-  const navigationTriggered = Boolean(directoryTrigger || rawHashTrigger);
+  const navigationTriggered = Boolean(directoryTrigger || hashTrigger);
   const ensureSkillsLoaded = sources?.ensureSkillsLoaded;
   const ensureNavigationLoaded = sources?.ensureNavigationLoaded;
   const releaseNavigationLoaded = sources?.releaseNavigationLoaded;
-  const navigationQuery = directoryQuery ?? rawHashTrigger?.query ?? "";
+  const navigationQuery = directoryQuery ?? hashTrigger?.query ?? "";
   // Keyed on the trigger existing, NOT on there being candidates: an empty
   // population is exactly the state a load is supposed to fix.
   useEffect(() => {
@@ -461,7 +539,7 @@ export function useComposerMentions(params: {
   // search hook's effect, so for one commit after a keystroke it still
   // reads `false` while holding the previous query's results.
   const remoteSearchSettled =
-    !remoteSearch
+    (!remoteSearch && !sources?.viewerSearch)
     || !remoteSearchAvailable
     || (!remoteSearchLoading
       && remoteSettledQuery === (rawHashTrigger?.query ?? "").trim());
@@ -472,6 +550,9 @@ export function useComposerMentions(params: {
   useEffect(() => {
     if (
       rawHashQuery === undefined
+      // Only a live `#` can go cold. A dismissed one has no rows because
+      // Escape hid them, not because its query matched nothing.
+      || !hashTriggerLive
       || rawHashQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
       || !remoteSearchSettled
       || !localSearchSettled
@@ -479,11 +560,10 @@ export function useComposerMentions(params: {
     ) {
       return;
     }
-    const key = hashReferenceAnchorKey(rawHashQuery);
     setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
+      retireHashReferenceQuery(current, rawHashQuery),
     );
-  }, [hashOptions.length, localSearchSettled, rawHashQuery, remoteSearchSettled]);
+  }, [hashOptions.length, hashTriggerLive, localSearchSettled, rawHashQuery, remoteSearchSettled]);
 
   // Cold anchors belong to one composing session: a run that matched
   // nothing must not suppress `#` in the next message.
@@ -519,11 +599,11 @@ export function useComposerMentions(params: {
       // Already handled by the editor path, which prevents the default.
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      setDismissedKey(dismissKey);
+      dismissPopover();
     };
     window.addEventListener("keydown", dismissOnEscape);
     return () => window.removeEventListener("keydown", dismissOnEscape);
-  }, [dismissKey, open]);
+  }, [dismissPopover, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -722,7 +802,7 @@ export function useComposerMentions(params: {
       event.preventDefault();
       // Closing the picker must not clear the star map's card selection.
       event.stopPropagation();
-      setDismissedKey(dismissKey);
+      dismissPopover();
       return true;
     }
     if (optionCount === 0) return false;
@@ -739,12 +819,24 @@ export function useComposerMentions(params: {
 
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setActiveIndex((activeOption + 1) % optionCount);
+      const nextIndex = (activeOption + 1) % optionCount;
+      if (kind === "hash" && hashSelectionScope !== undefined) {
+        const nextKey = hashOptionKeys[nextIndex];
+        if (nextKey !== undefined) setHashSelection({ scope: hashSelectionScope, key: nextKey });
+      } else {
+        setActiveIndex(nextIndex);
+      }
       return true;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      setActiveIndex((activeOption - 1 + optionCount) % optionCount);
+      const nextIndex = (activeOption - 1 + optionCount) % optionCount;
+      if (kind === "hash" && hashSelectionScope !== undefined) {
+        const nextKey = hashOptionKeys[nextIndex];
+        if (nextKey !== undefined) setHashSelection({ scope: hashSelectionScope, key: nextKey });
+      } else {
+        setActiveIndex(nextIndex);
+      }
       return true;
     }
     if (
@@ -884,9 +976,15 @@ export function useComposerMentions(params: {
             <HighlightedAutocompleteLabel
               label={directory.kind === "instance"
                 ? directory.shortLabel ?? directory.label
-                : directory.label}
+                : formatDirectoryDisplayLabel(directory) ?? directory.label}
               query={query}
             />
+            {directory.kind !== "instance" && directoryHints.has(directory.key) ? (
+              <>
+                {" "}
+                <span className="directory-label-hint">{directoryHints.get(directory.key)}</span>
+              </>
+            ) : null}
           </span>
           <span className="compact-composer__mention-meta">
             {directory.kind === "instance"
@@ -1001,6 +1099,16 @@ export function useComposerMentions(params: {
           onRefresh={() => ensureSkillsLoaded({ force: true })}
         />
       ) : null}
+      {kind === "hash" && hasSeenHashPullRequests ? (
+        <HashReferencePickerHeader
+          numericOrder={hashNumericOrder}
+          onChangeNumericOrder={setHashNumericOrder}
+          onDismiss={() => {
+            dismissPopover();
+            inputRef.current?.focus();
+          }}
+        />
+      ) : null}
       {kind === "skills" && optionCount === 0 ? (
         <p className="composer__skill-picker-empty" role="status">
           {sources?.skillLoading ? "Loading skills…" : "No matching skills."}
@@ -1040,6 +1148,7 @@ export function useComposerMentions(params: {
       setContent({ draft: "", skillTokens: [] });
       setActiveIndex(0);
       setDismissedKey(undefined);
+      hashDismissal.clear();
     },
     draft,
     handleChange,

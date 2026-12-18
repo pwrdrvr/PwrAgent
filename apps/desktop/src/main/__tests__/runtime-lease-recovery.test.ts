@@ -1,5 +1,7 @@
 import { rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
+import { startFactoryInventoryScheduler } from "../factory/factory-inventory-scheduler";
 import { RuntimeLeaseManager } from "../runtime-lease-manager";
 import { RuntimeFederationLeaseCoordinator } from "../runtime-federation-lease";
 import { RuntimeMessagingLeaseCoordinator } from "../runtime-messaging-lease";
@@ -88,6 +90,43 @@ function expectRecovered() {
 }
 
 describe("automatic runtime lease recovery", () => {
+  it("budgets the Factory inventory timer's dead-owner recovery", async () => {
+    expect(owner.acquire("factory").acquired).toBe(true);
+    const challenger = new RuntimeLeaseManager({
+      store, profileName: "dev", instanceId: "factory-challenger", processId: 789,
+      cwd: "/tmp/fixture", systemBootedAt: 0, processIsAlive: () => ownerAlive,
+    });
+    challenger.ensureInstanceRecorded();
+    const factoryOwner = new FactoryProfileOwner(challenger);
+    const scheduler = startFactoryInventoryScheduler({
+      recoverOwner: () => { factoryOwner.recover(); },
+      leaseHeld: () => factoryOwner.status().held,
+      list: async () => [],
+      mode: async () => "off",
+      sync: async () => {},
+      failed: (error) => { throw error; },
+    });
+    try {
+      const idle = await measureSqliteWrites(() => vi.advanceTimersByTimeAsync(3_600_000));
+      expect(idle.writes.commits).toBe(0);
+      ownerAlive = false;
+      const { writes } = await measureSqliteWrites(async () => {
+        await vi.advanceTimersByTimeAsync(150_000);
+        expect(factoryOwner.status().held).toBe(false);
+        await vi.advanceTimersByTimeAsync(150_000);
+        expect(factoryOwner.status().held).toBe(true);
+        await vi.advanceTimersByTimeAsync(150_000);
+      });
+      expectSqliteWriteBudget({
+        scenario: "factory-profile-timed-recovery",
+        note: "One commit to observe the dead Factory owner and establish grace, one to acquire, zero on the next idle sweep",
+        writes,
+      });
+    } finally {
+      scheduler.stop();
+    }
+  });
+
   it("writes nothing during an hour blocked behind a live owner", async () => {
     await startBlocked();
     const { writes } = await measureSqliteWrites(async () => {

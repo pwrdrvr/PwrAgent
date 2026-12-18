@@ -39,8 +39,20 @@ export function isClaudeInstallationAvailable(installation: ClaudeInstallation):
   return Boolean(installation.executable) && installation.authStatus !== "sign-in-required";
 }
 
+/**
+ * Which context window Claude models run with. `1m` keeps Claude Code's own
+ * default: models with a native 1M window use it, and the picker offers the
+ * `[1m]` variant of Opus 4.6 and Sonnet 4.6. `standard` sets
+ * `CLAUDE_CODE_DISABLE_1M_CONTEXT`, which drops those variants and runs every
+ * model at its standard window.
+ */
+export type ClaudeContextWindowPreference = "1m" | "standard";
+
 /** The CLI owns authentication. Never supply an application credential fallback. */
-export function claudeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function claudeEnvironment(
+  env: NodeJS.ProcessEnv,
+  options: { contextWindow?: ClaudeContextWindowPreference } = {},
+): NodeJS.ProcessEnv {
   const result = buildPwrAgentChildProcessEnv(env);
   for (const key of [
     "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
@@ -63,6 +75,16 @@ export function claudeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // A first publish opens the browser by default. A background thread should
   // not, so the transcript row carries the link instead.
   result.CLAUDE_CODE_ARTIFACT_AUTO_OPEN ??= "0";
+  // A gateway's own model list reaches the picker only when asked: without
+  // this, Claude Code skips the gateway's `GET /v1/models` and offers its
+  // short built-in list. The operator's own value, including `0`, wins.
+  result.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY ??= "1";
+  // Every Bash call starts in the thread's directory. Without this, a `cd`
+  // persists into later calls, the model cannot see where the shell is, and
+  // it starts prefixing each command with an absolute `cd`. The operator's
+  // own value, including `0`, wins.
+  result.CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR ??= "1";
+  if (options.contextWindow === "standard") result.CLAUDE_CODE_DISABLE_1M_CONTEXT ??= "1";
   return result;
 }
 
@@ -132,6 +154,13 @@ export function supportsClaudeMcpInitialize(version: string | undefined): boolea
   return version !== undefined && compareVersions(version, "2.1.330") >= 0;
 }
 
+export function supportsClaudeThinkingDisplay(version: string | undefined): boolean {
+  // SDK 0.3.321's own `thinking.display` option emits `--thinking-display`,
+  // so its CLI accepts it. An older CLI rejects the unknown option and fails
+  // every turn.
+  return version !== undefined && compareVersions(version, "2.1.321") >= 0;
+}
+
 async function runClaude(command: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal,
   options?: { timeout: number; cwd: string }): Promise<string> {
   signal?.throwIfAborted();
@@ -156,6 +185,11 @@ export async function signInWithClaudeCode(executable: string, env: NodeJS.Proce
     // a one-time authorization URL, so keep it out of IPC and logs.
     await runClaude(executable, ["auth", "login"], env, signal, { timeout: 180_000, cwd: os.homedir() });
   } catch {
+    if (signal.aborted) {
+      const cancelled = new Error("Claude Code sign-in was cancelled.");
+      cancelled.name = "AbortError";
+      throw cancelled;
+    }
     // The child error includes its output. Expose only the recovery step.
     throw new Error("Claude Code sign-in did not finish. Try again or run the sign-in command in your terminal.");
   }

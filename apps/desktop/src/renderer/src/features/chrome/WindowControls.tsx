@@ -28,7 +28,16 @@ const glyph = {
  * double-click on the drag strip, Super+Up or a tiling keybind all maximize
  * behind our back, and main pushes those through `onWindowFrameState`.
  */
-export function WindowControls(): ReactElement | null {
+export function WindowControls(props?: {
+  /** Hide the maximize/restore button for fixed-size windows. */
+  maximizable?: boolean;
+  /** Override platform detection when the window uses a lightweight preload. */
+  platform?: string;
+  /** Override the IPC runner when the window uses a lightweight preload. */
+  onControl?: (action: WindowControlAction) => Promise<void> | void;
+}): ReactElement | null {
+  const maximizable = props?.maximizable ?? true;
+  const onControl = props?.onControl;
   // Subscribed unconditionally — hooks cannot sit behind the platform gate —
   // but the store is Linux-only, so off Linux this reads a frozen `false` and
   // the component returns null below.
@@ -46,7 +55,8 @@ export function WindowControls(): ReactElement | null {
     // `unhandledrejection` listener and files a renderer error report, which
     // is not what a caption button failing deserves. There is no recovery to
     // offer either: log it and leave the window alone.
-    void api?.runWindowControl?.(action)?.catch((error: unknown) => {
+    const invocation = onControl ? onControl(action) : api?.runWindowControl?.(action);
+    void Promise.resolve(invocation).catch((error: unknown) => {
       void api
         ?.logRendererDiagnostic?.({
           level: "warn",
@@ -55,9 +65,9 @@ export function WindowControls(): ReactElement | null {
         })
         ?.catch(() => undefined);
     });
-  }, []);
+  }, [onControl]);
 
-  if (!paintsOwnWindowControls()) return null;
+  if (!paintsOwnWindowControls(props?.platform)) return null;
 
   return (
     <div className="app-titlebar__controls">
@@ -72,24 +82,26 @@ export function WindowControls(): ReactElement | null {
           <path d="M4 8h8" />
         </svg>
       </button>
-      <button
-        type="button"
-        className="app-titlebar__control"
-        aria-label={maximized ? "Restore" : "Maximize"}
-        title={maximized ? "Restore" : "Maximize"}
-        onClick={() => run("toggle-maximize")}
-      >
-        <svg aria-hidden="true" {...glyph}>
-          {maximized ? (
-            <>
-              <rect x="3.5" y="6" width="6.5" height="6.5" rx="1.2" />
-              <path d="M6 3.5h4.5A2 2 0 0 1 12.5 6v4.5" />
-            </>
-          ) : (
-            <rect x="4" y="4" width="8" height="8" rx="1.4" />
-          )}
-        </svg>
-      </button>
+      {maximizable ? (
+        <button
+          type="button"
+          className="app-titlebar__control"
+          aria-label={maximized ? "Restore" : "Maximize"}
+          title={maximized ? "Restore" : "Maximize"}
+          onClick={() => run("toggle-maximize")}
+        >
+          <svg aria-hidden="true" {...glyph}>
+            {maximized ? (
+              <>
+                <rect x="3.5" y="6" width="6.5" height="6.5" rx="1.2" />
+                <path d="M6 3.5h4.5A2 2 0 0 1 12.5 6v4.5" />
+              </>
+            ) : (
+              <rect x="4" y="4" width="8" height="8" rx="1.4" />
+            )}
+          </svg>
+        </button>
+      ) : null}
       <button
         type="button"
         className="app-titlebar__control app-titlebar__control--close"

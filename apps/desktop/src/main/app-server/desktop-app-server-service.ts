@@ -1,4 +1,18 @@
+import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { observeWorkflowCondition } from "../workflows/workflow-evidence";
+import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
+import type { ForgeDelivery } from "../workflows/forge-delivery";
+import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import {
+  applyThreadReactionMutation,
+  diffThreadReactionsForRemoteSync,
+  type ThreadReactionMutation,
+} from "@pwragent/shared/thread-reactions";
+import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
 import { ThreadPullRequestLookup } from "./thread-pull-request-lookup";
@@ -25,28 +39,195 @@ import {
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { ThreadPendingWakesCache } from "../app-server/thread-pending-wakes-cache";
 import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thread-archive-policy";
+import { remoteTurnHint, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, manageRemoteThreadDependencies, readFederationThreadDependenciesRequest,
+  appendPeerDependents, collectPeerActiveDependencies, compactAgentDependencyResponse, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
+  invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
+  dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { GithubPrToolClient } from "../pr-status/github-pr-tool-client";
+import { PullRequestArtifactsService } from "../pr-status/pull-request-artifacts-service";
+import type {
+  ListPullRequestArtifactsRequest,
+  ListPullRequestArtifactsResponse,
+  PublishReviewArtifactRequest,
+  PublishReviewArtifactResponse,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
-import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
+import {
+  hasFactoryAutomaticWorkflowGrant,
+  isFactoryProjectTracked,
+  trackedFactoryPath,
+} from "../factory/factory-local-authority";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
+import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
+import type {
+  FactoryMergeRequest,
+  FactoryPullRequestAction,
+  FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRequest,
+  FactoryQueueUnsnoozeRequest,
+} from "@pwragent/shared/factory-proof";
+import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
+import { getExistingRuntimeLeaseManager } from "../runtime-lease-manager";
+import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
+import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
+import {
+  collectFactoryProject,
+  FactoryForgeCache,
+  rethrowFactoryGitThrottleError,
+  searchFactoryRemotePullRequests,
+} from "../factory/factory-evidence-collector";
+import {
+  collectFactoryLocalPrStates,
+  createFactoryActivitySnapshot,
+  projectPersistedRemotePinForFactory,
+  type FactoryLiveReviewRef,
+} from "../factory/factory-local-pr-state";
+import { effectiveFactoryPolicy, createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
+import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
+import {
+  FactoryReviewCoverageRuntime,
+  resolveReviewCoverageDecisionPort,
+  selectReviewCoverageAnchor,
+  summarizePostReviewTurns,
+  type FactoryReviewCoverageEvaluationRequest,
+} from "../factory/factory-review-coverage-runtime";
+import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
+import {
+  createFactoryAutopilotStorage,
+  createFactoryQueueSnoozeStorage,
+  createFactoryReviewCoverageStorage,
+  createFactoryThreadContinuationStorage,
+  createFactoryWorkflowRunStorage,
+} from "../storage/factory-admission-storage";
+import {
+  createFactoryPostMergeContinuationCoordinator,
+  type FactoryPostMergeContinuationCoordinator,
+  type ObserveMergedPullRequestInput,
+} from "../factory/factory-post-merge-continuation";
+import {
+  canonicalContinuationPrKey,
+  FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP,
+  isSemiAutoContinuationPolicyEnabled,
+  type FactoryControlThreadContinuationRequest,
+  type FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { defaultThreadGitRunner } from "./thread-git-actions";
+import { resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import {
+  advanceFactoryLocalStep,
+  collectFactoryLocalItems,
+  collectFactoryProjectSkills,
+  FactoryWorkflowAuthorityChanged,
+  indexFactoryOwnershipThreads,
+  normalizeFactoryLocalProjectKey,
+  openFactoryLocalPullRequest,
+  projectFactoryRepoThreads,
+  recordFactoryAutomaticWorkflowFailure,
+  settleFactoryWorkflowRun,
+  type FactoryOwnershipThreadSummary,
+} from "../factory/factory-local-threads";
+import {
+  compareFactoryRefineryAssignments,
+  evaluateFactoryRefineryAuthority,
+  nextFactoryRefineryEpoch,
+  planFactoryRefineryHandoffOrder,
+  reconcileFactoryRefineryAssignment,
+  resolveHighestFactoryRefineryAssignment,
+  type FactoryRefineryPeerObservation,
+} from "@pwragent/owner-core/factory-refinery";
+import {
+  matchOwnerProjectsByRepositoryKeys,
+  mergeLocalAndPeerFactoryProjects,
+  remapPeerLocalItemsForViewer,
+  stampPeerPrStateForViewer,
+} from "../factory/factory-federation-peer";
+import {
+  collectCanonicalRepositoryKeys,
+  isFactoryProjectKey,
+  isRemoteFactoryProjectKey,
+  mergeViewerAndPeerPrStates,
+  normalizeCanonicalRepositoryKey,
+  parseRemoteFactoryProjectKey,
+} from "@pwragent/shared/factory-federation";
+import {
+  FACTORY_FEDERATION_V2_CAPABILITY,
+  type FactoryFederationHostPolicyEntry,
+  type FactoryFederationRepositoryPolicySummary,
+  type FactoryPeerPoliciesRequest,
+  type FactoryPeerPoliciesResponse,
+  type FactoryPeerProjectPolicyStatus,
+  type FactoryReadFederationPoliciesRequest,
+  type FactoryReadFederationPoliciesResponse,
+  type FactoryRefineryAssignment,
+  type FactoryRefineryAuthorityDecision,
+  type FactorySetPeerAutopilotModeRequest,
+  type FactorySetPeerAutopilotModeResponse,
+  type FactorySyncRefineryAssignmentRequest,
+  type FactorySyncRefineryAssignmentResponse,
+  type FactoryViewerSetPeerAutopilotModeRequest,
+  type FactoryViewerSetRefineryHostRequest,
+  type FactoryViewerSetRefineryHostResponse,
+} from "@pwragent/shared/factory-refinery";
+import {
+  FACTORY_PEER_PROJECTS_LIMIT,
+  type FactoryPeerProjectsRequest,
+  type FactoryPeerProjectsResponse,
+  type FactoryPeerProjectSummary,
+} from "@pwragent/shared/factory-projection";
+import {
+  FACTORY_FEDERATION_CAPABILITY,
+  FACTORY_PEER_LOCAL_ITEMS_LIMIT,
+  type FactoryAdvanceLocalStepRequestPayload,
+  factoryOpenPrAuthority,
+  resolveEffectiveProjectWorkflow,
+  type FactoryAdvanceLocalStepResultPayload,
+  type FactoryListProjectSkillsRequestPayload,
+  type FactoryLocalItem,
+  type FactoryOpenLocalPrRequestPayload,
+  type FactoryOpenLocalPrResultPayload,
+  type FactoryPeerLocalItemsRequest,
+  type FactoryPeerLocalItemsResponse,
+  type FactoryProjectSkillsResponse,
+  type FactoryReadLocalItemsRequest,
+  type FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
-import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
-import { getDesktopStackReader, StackReadObservation, stackMemberships } from "../stacks/stack-reader";
-import { GithubForgeStackDiscovery, githubForgeStackRepository, type GithubForgeStack } from "../stacks/github-forge-stacks";
+import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
+import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
+import {
+  GithubForgeStackDiscovery,
+  githubForgeStackRepository,
+  parseGithubForgeStack,
+  recordGithubForgeStack,
+  type GithubForgeStack,
+} from "../stacks/github-forge-stacks";
+import type {
+  SetTranscriptForgeReferencesRequest,
+  TranscriptForgeReferenceStatuses,
+} from "@pwragent/shared/contracts/forge-references";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackOperationError } from "@pwragent/owner-core/stacks/stack-coordinator";
-import { assertGithubStackMergeAllowed, githubStackRepository, isObservedStackParent } from "../stacks/stack-merge-guard";
-import { readStackPublishHead } from "../stacks/github-stack-publish";
+import { PrStatusRegistry, type PrStatusRegistryEntry } from "../pr-status/pr-status-registry";
+import { assertGithubStackMergeAllowed, stackRepositoryKey, isObservedStackParent } from "../stacks/stack-merge-guard";
+import { readGithubStackPublishHead, readGithubStackPublishTarget, type ReadStackPublishTarget } from "../stacks/forge-stack-publish";
+import { GitLabStackPublisher } from "../stacks/gitlab-stack-publish";
 import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { describeStackAutomationBlock, nextStackAdvance, stackDispatchBlock } from "@pwragent/shared/stacks/stack-automation";
 import { readLocalHeadPastPrHead } from "../pr-status/local-pr-head";
@@ -59,8 +240,14 @@ import {
 } from "../pr-status/pr-review-offer-owner";
 import { describePrReviewReadiness } from "../pr-status/pr-review-readiness";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
+import { reviewContextPullRequests, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ReviewStackHoldObservation } from "../thread-reviews/review-auto-fix";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
-import { publishedPrCommitShas } from "../../shared/pull-request-publication";
+import {
+  openPrBaseHints,
+  publishedPrCommitShas,
+  type OpenPrBaseHint,
+} from "../../shared/pull-request-publication";
 import {
   THREAD_PR_WATCH_HISTORY_MAX_LIMIT,
   type ThreadPrAutoFixState,
@@ -69,14 +256,21 @@ import {
 } from "@pwragent/shared/contracts/thread-pr-watches";
 import { type WatchThreadPullRequestReason } from "@pwragent/shared/contracts/thread-tools";
 import {
+  DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
   isThreadDependencyLocalThreadCondition,
   threadDependencyDeliveryKey,
+  type DependencyTurnSnapshot,
   type ManageThreadDependenciesRequest,
   type ManageThreadDependenciesResponse,
   type ThreadDependency,
   type ThreadDependencyCondition,
   type ThreadDependencyMergeBuildObservation,
+  type ThreadDependencyPrerequisiteActivity,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  buildDependencyPrerequisiteNotice,
+  type DependencyPrerequisiteNoticeWait,
+} from "@pwragent/shared/contracts/thread-system-messages";
 import {
   type AppServerThreadTurnMetadata,
   type AppServerNotification,
@@ -91,26 +285,41 @@ import {
   type ThreadPendingWakesResponse,
 } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { findRemoteHomeDirectoryIndex } from "@pwragent/shared/federation-project-match";
+import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
+import {
+  compareFactoryProjectPriority,
+  type FactoryLocalPullRequestState,
+  type FactoryPeerPrStatesRequest,
+  type FactoryPeerPrStatesResponse,
+  type FactoryProjectOption,
+} from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
+  stopSettledThreadWakes,
   stopThreadPendingWake,
   type ThreadPendingWakeReaders,
+  type ThreadPendingWakeStoppers,
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
-import { evaluateCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
+import {
+  canTellPrerequisiteNow, evaluateCondition, evaluateEndedPr, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
+  validateDependencyCreate, type DependencyThreadSnapshot, type EndedCiPrerequisites, type ThreadDependencyUnreadablePr,
+} from "../app-server/thread-dependency-coordinator";
+import { extractDeliveryDependencyIds } from "./thread-dependency-coalescing";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
 import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-todos/ci-deployment-review";
 import { FORGE_AGENT_TOOL_GROUP_LABELS, resolveForgeAgentToolAccess } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ReviewThreadTodoCiDeploymentRequest } from "@pwragent/shared/contracts/thread-todos";
 import type { ThreadDependencyCiRunObservation } from "@pwragent/shared/contracts/thread-dependencies";
-import { mergeCommitOf, readMergeBuild } from "../app-server/thread-dependency-merge-builds";
+import { MergeBuildReadCache, mergeBuildPollDelay, mergeCommitOf, readMergeBuild, readMergeBuildWorkflowDetails } from "../app-server/thread-dependency-merge-builds";
 import {
   getProjectForgeAutomationIndex,
   summarizeProjectHeldWakeup,
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
 import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -132,6 +341,12 @@ import { isDeepStrictEqual } from "node:util";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { readRemoteNavigationPageWithinBudget } from "../federation/federation-navigation-query";
 import { OneTimeProfileNotice } from "../notices/one-time-profile-notice";
+import {
+  isSubthreadLaunchpadKey,
+  navigationLaunchpadProviderKey,
+  projectNavigationLaunchpadProviderSettings,
+  type NavigationLaunchpadDefaults,
+} from "@pwragent/shared/contracts/navigation";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import type {
   MarkNavigationDirectorySeenRequest,
@@ -239,6 +454,7 @@ import {
   type SetPullRequestPollingFocusRequest,
   type SetTranscriptPullRequestsRequest,
   type TranscriptPullRequestStatuses,
+  buildPullRequestStatusKey,
   type RefreshThreadPullRequestsResponse,
   type MarkThreadSeenRequest,
   type MarkThreadSeenResponse,
@@ -325,6 +541,7 @@ import {
 import {
   type CheckThreadPullRequestStatusToolArgs,
   type WatchThreadPullRequestToolArgs,
+  type WatchThreadPullRequestAutoAttached,
   type WatchThreadPullRequestResult,
   type ThreadPullRequestWatchListResult,
   type ThreadPullRequestAutomationStatus,
@@ -348,7 +565,6 @@ import {
   type SetThreadToolIncidentNoticeRequest,
   type SetThreadToolIncidentNoticeResponse,
 } from "@pwragent/shared/contracts/tool-output-incidents";
-import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import { type AutomationThreadSummary } from "@pwragent/shared/contracts/automations";
 import {
   type PrAutoDispatchBudgetConfig,
@@ -411,7 +627,7 @@ import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { rankInboxThreadKeys } from "@pwragent/shared/inbox";
-import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
+import { IncompleteNavigationDirectoryInventoryError, readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { readWorktreeImage } from "../app-server/worktree-image-reader";
 import {
@@ -419,6 +635,7 @@ import {
   getExistingDesktopBackendRegistry,
   getDesktopBackendRegistry,
 } from "../app-server/backend-registry";
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import {
   selectStaleWorktreeWorkingStatePaths,
 } from "../app-server/thread-working-state-refresh-policy";
@@ -426,14 +643,33 @@ import { materializeTranscriptImageUrlsForRenderer } from "../transcript-images"
 import { hydrateLaunchpadCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins, rejectNonUserDirectoryKey } from "./local-directory-pins";
-import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
-  SandboxerPrCleanupService,
+  THREAD_SETTLE_FEDERATION_CAPABILITY,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementRequest,
+  type UndoThreadPlacementResponse,
+  type SetThreadSettledRequest,
+  type SetThreadSettledResponse,
+  type SettleDirectoryUnpinnedRequest,
+  type SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import {
+  type SetThreadSnoozeRequest,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
+import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
+import { withIsolatedThreadsLifecycleMutations } from "./batch-thread-lifecycle-mutation";
+import { afterLocalThreadParentChanged, setLocalThreadSettled, setLocalThreadsSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
+import { setLocalThreadSnooze } from "./thread-snooze-service";
+import { undoLocalThreadPlacement } from "./thread-placement-undo";
+import { markLocalThreadSeen, markLocalThreadsSeen } from "../app-server/mark-local-thread-seen";
+import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
+import {
+  SandboxPrCleanupService,
   formatSandboxCleanupLines,
   summarizeSandboxCleanup,
   type SandboxCleanupReport,
-} from "../mcp-connections/sandboxer-pr-cleanup";
+} from "../mcp-connections/sandbox-pr-cleanup";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import {
   listModelSettingsRecents,
@@ -451,11 +687,18 @@ import {
   NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
 } from "../../shared/ipc";
 import { githubPrAccessTargetKey } from "../../shared/github-pr-access";
-import { getDesktopFederationRuntime } from "../federation/federation-runtime";
+import {
+  getDesktopFederationRuntime,
+  getExistingDesktopFederationRuntime,
+} from "../federation/federation-runtime";
 import {
   PROJECT_FORGE_AUTOMATION_UNSUPPORTED_MESSAGE,
   type FederationRemoteBackendClient,
 } from "../federation/federation-backend-bridge";
+import {
+  pickRegistryReadThreadRequest,
+  pickRemoteReadThreadRequest,
+} from "../federation/federation-thread-read";
 import {
   assertProjectHeldWakeupResolutions,
   readProjectForgeDirectoryKey,
@@ -463,9 +706,10 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
-import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { createThreadSettlementReader } from "./thread-settlement-placement";
 import { updateLocalSubthreadOrder } from "../app-server/subthread-order-actions";
 import { getDesktopNavigationDetailService } from "../app-server/navigation-detail-service";
 import {
@@ -474,6 +718,7 @@ import {
 import { renderComposerPdfPreview } from "../pdf/composer-pdf-preview";
 import { getMainLogger } from "../log";
 import { buildMessagingBindingsByThreadKey } from "../messaging/messaging-bindings-snapshot";
+import { getRbacPolicyService } from "../messaging/rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
 import { ForgePrFetcher, parseForgePrRefFromUrl as parsePrRefFromUrl, type ForgePrRef } from "../pr-status/forge-pr-fetcher";
@@ -491,6 +736,8 @@ import type { BranchRef } from "../pr-status/github-graphql-client";
 import { primaryCheckoutKey, readStoredPrimaryThreadRepository, resolvePrimaryThreadRepoKey, resolvePullRequestDirectoryPath } from "../pr-status/primary-thread-repository";
 import { PrPollingScheduler } from "../pr-status/pr-polling-scheduler";
 import { TranscriptPrSubscriptions } from "../pr-status/transcript-pr-subscriptions";
+import { TranscriptForgeReferences } from "../pr-status/transcript-forge-references";
+import { createForgeReferenceFetchers } from "../pr-status/forge-reference-fetchers";
 import { PrThreadIndex } from "../pr-status/pr-thread-index";
 import type { PrPollTarget } from "../pr-status/pr-polling-scheduler";
 import { PrPollingFocusTracker } from "../pr-status/pr-polling-focus";
@@ -499,6 +746,7 @@ import {
   getPrAutoDispatchEventKinds,
   isPrAutoDispatchTurnedOn,
   pullRequestMatchesRepositoryKey,
+  type MergeConflictDispatch,
   type ThreadPrAutoDispatchPreferenceChange,
 } from "../pr-status/pr-auto-dispatch";
 import {
@@ -509,10 +757,12 @@ import {
   prRepairDecisionTone,
 } from "../pr-status/pr-activity";
 import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
+import { forgeHostBucketKey } from "@pwragent/shared/forge-hosts";
+import { getForgeHostRegistry } from "../pr-status/forge-host-registry";
 import {
+  ForgeHostTokenBuckets,
   PR_STATUS_TOKEN_BUCKET_CAPACITY,
   PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE,
-  PrStatusTokenBucket,
 } from "../pr-status/pr-status-token-bucket";
 import {
   buildPullRequestReferenceUrl,
@@ -534,12 +784,14 @@ import {
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import type { ThreadPullRequestMergeResult } from "../pr-status/thread-pull-request-merge";
 import { setPullRequestBaseLookup } from "../pr-status/pull-request-base-lookup";
+import { setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import { selectDiscoveryDueThreadKeys, selectRecentPrDiscoveryThreads } from "../pr-status/pr-discovery";
 
 /** Listener registered via `onPrStatusTransition`. */
 type PrStatusTransitionListener = (transition: PrStatusTransition) => void;
 import {
   getDesktopConfigStore,
+  getExistingDesktopConfigStore,
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
 import { resolvePrAutomationConfig } from "../settings/config-store/config-domains";
@@ -559,7 +811,6 @@ function readThreadLockNoteRequest(request: ThreadLockNoteRequest | undefined): 
   return typeof request?.note === "string" ? request.note : "";
 }
 
-const navigationQueryPool = getDesktopNavigationQueryPool();
 let nextTransientNavigationConsumer = 0;
 
 const isDevelopment = process.env.NODE_ENV !== "production";
@@ -569,6 +820,12 @@ const PR_STATUS_WATCH_CURRENT_OUTCOME_MAX_AGE_MS = 30_000;
  * soon after `rerun_failed_ci_jobs` may still be the attempt it replaced.
  */
 const RERUN_SETTLE_MS = 20_000;
+/**
+ * How long Continue After readability checks share one poller target list:
+ * long enough to cover a sweep over every wait, short enough that a target
+ * change it misses is seen at the wait's next evaluation.
+ */
+const DEPENDENCY_POLL_SNAPSHOT_MAX_AGE_MS = 2_000;
 /** A recorded re-run older than this no longer explains a cached outcome. */
 const RERUN_RECORD_MAX_AGE_MS = 24 * 60 * 60_000;
 /** How long a merge/close wake waits for sandbox cleanup to report. */
@@ -613,9 +870,13 @@ type AppServerOverlayStoreLike = OverlayStoreLike &
     | "readThreadGitWorkingStateCache"
     | "writeThreadGitWorkingStateCacheEntry"
     | "addRemoteThreadPin"
+    | "readRemoteThreadPin"
+    | "takeRemoteThreadPin"
+    | "restoreRemoteThreadPin"
     | "hasRemoteThreadPin"
     | "listPinnedThreadOverlayRanks"
     | "removeRemoteThreadPin"
+    | "removeRemoteThreadPins"
     | "setRemoteThreadLocalPin"
     | "listRemoteThreadPins"
     | "updateRemoteThreadPinSnapshots"
@@ -668,6 +929,21 @@ function remoteProjectForgeOwner(request: {
   return runtime.remoteBackend(target);
 }
 
+/**
+ * The peer that owns a thread or project being settled. An owner that does
+ * not advertise Settle, or grants this machine no `thread_navigation`, is
+ * refused here rather than asked.
+ */
+function remoteSettleOwner(target: FederationRemoteTarget): FederationRemoteBackendClient {
+  const runtime = getDesktopFederationRuntime();
+  if (!runtime.remoteTargetSupportsCapability(target, THREAD_SETTLE_FEDERATION_CAPABILITY)) {
+    throw new Error("The owning instance does not support Settle. Update PwrAgent there to settle its threads.");
+  }
+  if (!runtime.remoteTargetSupportsCapability(target, "thread_navigation")) {
+    throw new Error("The owning instance does not allow this machine to change its sidebar.");
+  }
+  return runtime.remoteBackend(target);
+}
 
 /**
  * `preferredBackendFallback` for an ensure response, given the provider the
@@ -684,82 +960,170 @@ function preferredBackendFallback(
     : {};
 }
 
+function hasViewerUnsentDraftContent(draft: NavigationLaunchpadDraft): boolean {
+  return (
+    draft.prompt.trim().length > 0
+    || (draft.imageAttachments?.length ?? 0) > 0
+    || (draft.fileAttachments?.length ?? 0) > 0
+    || draft.agent !== undefined
+    || draft.agentPresetId !== undefined
+  );
+}
+
 /**
- * The viewer's draft for a thread another instance runs, switched to a
- * provider that instance can start.
+ * Reconcile a viewer's peer launchpad draft against the owning instance's
+ * canonical sticky launchpad state.
  *
- * The viewer stores the draft and resolves its provider against its own
- * providers: its sticky default, the request's `preferredBackend`, or what
- * the draft already held. That can name one the owner lacks, such as this
- * instance's Claude on a peer without a Claude sign-in, and the thread could
- * not start. The owner resolves `preferredBackend` to itself whenever it can
- * start it, so its `defaults.backend` answers the question when the owner was
- * asked about the draft's provider. Otherwise the owner's provider list does,
- * by the rule the owner itself applies, without a second ensure there.
- *
- * A provider the owner can start stays. So does a draft whose settings the
- * operator picked (`settingsTouchedAt`): that choice is theirs to change.
+ * The viewer stores only its local unsent draft text/attachments and
+ * in-progress composer edits; sticky launchpad settings belong to the owning
+ * instance. Untouched viewer drafts always adopt the owner's sticky settings
+ * (provider, model, access, workspace mode, base branch, environment, and
+ * per-provider defaults). A viewer draft with unsent text keeps its local
+ * choices, while an empty viewer draft whose owner's sticky state changed
+ * since it last synced refreshes to the owner's newer sticky state.
  */
 async function resolveRemoteLaunchpadSettings(params: {
+  directoryKey: string;
+  directoryKind: EnsureDirectoryLaunchpadRequest["directoryKind"];
+  directoryPath: string | undefined;
   localResponse: EnsureDirectoryLaunchpadResponse;
   ownerResponse: EnsureDirectoryLaunchpadResponse;
+  ownerGitStatus: NavigationDirectoryGitStatus | null | undefined;
   preferredBackend: AppServerBackendKind | undefined;
-  listOwnerBackends: () => Promise<BackendSummary[]>;
-  /** Seeds the stored draft only while it still holds `from`, untouched. */
+  /** Seeds or refreshes the viewer's stored peer draft under an atomic guard. */
   updateDraftSettings: (
-    from: AppServerBackendKind,
     patch: Partial<NavigationLaunchpadDraft>,
+    ownerProviderSettings: NavigationLaunchpadDefaults["providerSettings"],
+    options: {
+      clearSettingsTouched?: boolean;
+      onlyIf: (current: NavigationLaunchpadDraft) => boolean;
+    },
   ) => Promise<NavigationLaunchpadDraft>;
-}): Promise<EnsureDirectoryLaunchpadResponse> {
-  const { localResponse, ownerResponse } = params;
-  const draftBackend = localResponse.launchpad.backend;
-  if (localResponse.launchpad.settingsTouchedAt !== undefined) {
-    return localResponse;
-  }
-  let ownerBackend: AppServerBackendKind | undefined =
-    ownerResponse.defaults.backend;
-  if (ownerBackend !== draftBackend && params.preferredBackend !== draftBackend) {
-    try {
-      // Undefined while the owner can start nothing (discovery still
-      // running): keep the draft rather than guess.
-      ownerBackend = resolveNewThreadBackend(
-        await params.listOwnerBackends(),
-        draftBackend,
-      )?.kind;
-    } catch (error) {
-      // The draft is already stored; keep it rather than fail the open.
-      appServerLog.warn("remote_launchpad_backend_check_failed", {
-        backend: draftBackend,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return localResponse;
-    }
-  }
-  if (!ownerBackend) {
-    return localResponse;
-  }
-  // The viewer stores the prompt, but automatic model settings belong to the
-  // owner. Its independent draft may have edits, so take resolved defaults.
-  // For another supported provider, omit viewer preferences and let the owner
-  // resolve that provider's defaults when the draft is sent.
-  const defaults = ownerResponse.defaults.backend === ownerBackend
-    ? ownerResponse.defaults
-    : undefined;
-  const patch: Partial<NavigationLaunchpadDraft> = {
-    ...(ownerBackend !== draftBackend ? { backend: ownerBackend } : {}),
-    model: defaults?.model,
-    reasoningEffort: defaults?.reasoningEffort,
-    serviceTier: defaults?.serviceTier,
-    fastMode: defaults?.fastMode,
-    acpRuntime: defaults?.acpRuntime,
+}): Promise<{ response: EnsureDirectoryLaunchpadResponse; ownerSettingsKey: string }> {
+  const { localResponse, ownerResponse, ownerGitStatus } = params;
+  const ownerLaunchpad = projectNavigationLaunchpadProviderSettings(ownerResponse.launchpad);
+  const ownerDefaults = projectNavigationLaunchpadProviderSettings(ownerResponse.defaults);
+  const isSubthread = isSubthreadLaunchpadKey(params.directoryKey);
+  const useDirectorySticky =
+    !isSubthread
+    && ownerLaunchpad.settingsTouchedAt !== undefined
+    && (params.preferredBackend === undefined || ownerLaunchpad.backend === ownerDefaults.backend);
+  const providerSource = useDirectorySticky ? ownerLaunchpad : ownerDefaults;
+  const ownerBackend = providerSource.backend;
+  const ownerProviderSettings = {
+    ...(ownerDefaults.providerSettings ?? {}),
+    ...(useDirectorySticky ? (ownerLaunchpad.providerSettings ?? {}) : {}),
   };
-  if (Object.entries(patch).every(([key, value]) =>
-    isDeepStrictEqual(localResponse.launchpad[key as keyof NavigationLaunchpadDraft], value))) {
-    return localResponse;
+  const codexModelProviderId = ownerBackend === "codex" ? providerSource.codexModelProviderId : undefined;
+  const codexSkillProfileId = ownerBackend === "codex" ? providerSource.codexSkillProfileId : undefined;
+  const isDirectory = params.directoryKind === "directory" && Boolean(params.directoryPath);
+  const ownerWorkMode = isDirectory
+    ? (providerSource.workMode ?? ownerLaunchpad.workMode ?? ownerDefaults.workMode ?? "local")
+    : "local";
+  const localDraft = localResponse.launchpad;
+  const hasUnsentContent = hasViewerUnsentDraftContent(localDraft);
+  const ownerBranchName = isDirectory
+    ? reconcileRemoteLaunchpadBranch(ownerLaunchpad.branchName, ownerGitStatus)
+    : undefined;
+  const ownerEnvironmentId = ownerLaunchpad.codexEnvironmentId;
+  const ownerEnvironmentTarget = ownerEnvironmentId !== undefined
+    ? (ownerLaunchpad.codexEnvironmentExecutionTarget ?? "local")
+    : undefined;
+  const ownerEnvironmentActionId = ownerEnvironmentId !== undefined
+    ? ownerLaunchpad.codexEnvironmentActionId
+    : undefined;
+  const ownerStickySettings: Partial<NavigationLaunchpadDraft> = {
+    backend: ownerBackend,
+    codexModelProviderId,
+    codexSkillProfileId,
+    executionMode: providerSource.executionMode,
+    model: providerSource.model,
+    reasoningEffort: providerSource.reasoningEffort,
+    serviceTier: providerSource.serviceTier,
+    fastMode: providerSource.fastMode,
+    acpRuntime: providerSource.acpRuntime,
+    workMode: ownerWorkMode,
+    branchName: ownerBranchName,
+    codexEnvironmentId: ownerEnvironmentId,
+    codexEnvironmentExecutionTarget: ownerEnvironmentTarget,
+    codexEnvironmentActionId: ownerEnvironmentActionId,
+    prAutoDispatchEnabled: ownerLaunchpad.prAutoDispatchEnabled,
+    tokenMiserEnabled: ownerLaunchpad.tokenMiserEnabled,
+    mcpConnectionIds: ownerLaunchpad.mcpConnectionIds,
+    mcpConnectionIdsFromDefaults: ownerLaunchpad.mcpConnectionIdsFromDefaults,
+    mcpProviderServersEnabled: ownerLaunchpad.mcpProviderServersEnabled,
+  };
+  const canonicalProviderSettings = Object.fromEntries(
+    Object.keys(ownerProviderSettings)
+      .sort()
+      .map((provider) => [provider, ownerProviderSettings[provider]]),
+  );
+  const ownerSettingsKey = JSON.stringify({
+    ...ownerStickySettings,
+    providerSettings: canonicalProviderSettings,
+  });
+  const stickyPatch: Partial<NavigationLaunchpadDraft> = {
+    ...ownerStickySettings,
+  };
+  if (hasUnsentContent) {
+    delete stickyPatch.branchName;
   }
+
+  const isUntouched = localDraft.settingsTouchedAt === undefined;
+  const ownerMovedForwardOnEmptyDraft =
+    !isUntouched
+    && !hasUnsentContent
+    && localDraft.syncedOwnerSettingsKey !== undefined
+    && localDraft.syncedOwnerSettingsKey !== ownerSettingsKey;
+  if (!isUntouched && !ownerMovedForwardOnEmptyDraft) {
+    return { response: localResponse, ownerSettingsKey };
+  }
+
+  const activeProvider = navigationLaunchpadProviderKey({
+    backend: ownerBackend,
+    model: stickyPatch.model,
+    codexModelProviderId,
+  });
+  const inactive = (settings: NavigationLaunchpadDefaults["providerSettings"]) =>
+    Object.fromEntries(Object.entries(settings ?? {}).filter(([provider]) => provider !== activeProvider));
+  const hasOwnerProviders = Object.keys(ownerProviderSettings).length > 0;
+  const providerSettingsChanged =
+    !isDeepStrictEqual(inactive(ownerProviderSettings), inactive(localDraft.providerSettings));
+  const fieldsChanged = Object.entries(stickyPatch).some(([key, value]) => {
+    const currentValue = key === "workMode"
+      ? (localDraft.workMode ?? "local")
+      : localDraft[key as keyof NavigationLaunchpadDraft];
+    return !isDeepStrictEqual(currentValue, value);
+  });
+  if (!ownerMovedForwardOnEmptyDraft && !providerSettingsChanged && !fieldsChanged) {
+    return { response: localResponse, ownerSettingsKey };
+  }
+
+  const patch: Partial<NavigationLaunchpadDraft> = {
+    ...stickyPatch,
+    syncedOwnerSettingsKey: ownerSettingsKey,
+  };
+  const previousSyncedKey = localDraft.syncedOwnerSettingsKey;
+  const updated = await params.updateDraftSettings(
+    patch,
+    hasOwnerProviders || Object.keys(localDraft.providerSettings ?? {}).length > 0
+      ? ownerProviderSettings
+      : undefined,
+    {
+      clearSettingsTouched: ownerMovedForwardOnEmptyDraft,
+      onlyIf: ownerMovedForwardOnEmptyDraft
+        ? (current) =>
+            !hasViewerUnsentDraftContent(current)
+            && current.syncedOwnerSettingsKey === previousSyncedKey
+        : (current) => current.settingsTouchedAt === undefined,
+    },
+  );
   return {
-    ...localResponse,
-    launchpad: await params.updateDraftSettings(draftBackend, patch),
+    response: {
+      ...localResponse,
+      launchpad: updated,
+    },
+    ownerSettingsKey,
   };
 }
 
@@ -1132,6 +1496,33 @@ const PR_STATUS_WATCH_EVENTS: ReadonlySet<string> = new Set([
   "closed",
 ]);
 
+function parseRepositoryKey(
+  repositoryKey: string | undefined,
+): { provider: string; org: string; repo: string } | undefined {
+  const trimmed = repositoryKey?.trim();
+  if (!trimmed) return undefined;
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length < 3) return undefined;
+  return {
+    provider: parts[0]!,
+    org: parts.slice(1, -1).join("/"),
+    repo: parts[parts.length - 1]!,
+  };
+}
+
+function describePrWatchAutoAttach(params: {
+  autoAttached: WatchThreadPullRequestAutoAttached;
+  watchIds: readonly string[];
+}): string {
+  const ref = `${params.autoAttached.provider}/${params.autoAttached.org}/${params.autoAttached.repo}#${params.autoAttached.prNumber}`;
+  const cancelHint = params.watchIds.length === 1
+    ? `cancel the watch with watch_thread_pull_request (action "cancel", watchId "${params.watchIds[0]}"), `
+    : params.watchIds.length > 1
+      ? `cancel the watches with watch_thread_pull_request (action "cancel" for watchId ${params.watchIds.map((id) => `"${id}"`).join(" and ")}), `
+      : "";
+  return `PR #${params.autoAttached.prNumber} was not attached to this thread, so PwrAgent found and attached ${ref} (${params.autoAttached.prUrl}) before continuing. If that is the wrong PR, ${cancelHint}detach it with detach_thread_pull_request, and try again with the full PR URL.`;
+}
+
 /** One or two plain sentences on what will wake the thread, for the agent. */
 function describePrWatchArming(params: {
   prNumber: number;
@@ -1221,22 +1612,72 @@ function describePrWatchCancel(
     : `${stopped} ${describePrWatchList(remaining)}`;
 }
 
+function isExplicitGithubAttachment(pr: PrSummary): boolean {
+  return pr.explicitlyAttached === true && typeof pr.url === "string" && pr.url.startsWith("https://github.com/")
+    && parsePrRefFromUrl(pr.url)?.host === "github.com";
+}
+
 function normalizePrWatchUrl(url: string | undefined): string | undefined {
   const normalized = url?.trim().replace(/\/+$/, "").toLowerCase();
   return normalized || undefined;
 }
 
-type PrStatusRegistryEntry = {
-  pr: PrSummary;
-  fetchedAt: number;
-  lastScheduledRefreshRequestedAt?: number;
-  lastUserRefreshRequestedAt?: number;
-};
+function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedAt: number): boolean {
+  // A merge is irreversible, including across a restart or a racing read.
+  return current.fetchedAt > fetchedAt
+    || (current.pr.lifecycleState === "merged" && pr.lifecycleState !== "merged");
+}
 
 /** Bounded sample of PR keys carried by the stale-observation debug line. */
 const STALE_PR_OBSERVATION_LOG_SAMPLE = 5;
 
+type FactoryOrigin = GitHubRepoRef & { remoteName?: string };
+
+function factoryDeliveryPolicyBranch(source: { ref: string; commitOid: string } | undefined, remote: string): string | undefined {
+  const prefix = `refs/remotes/${remote}/`;
+  if (!source?.ref.startsWith(prefix) || /^0+$/.test(source.commitOid)) return undefined;
+  const branch = source.ref.slice(prefix.length);
+  return branch && branch !== "HEAD" ? branch : undefined;
+}
+type FactoryOriginCacheEntry = {
+  at: number;
+  origin: Promise<FactoryOrigin | undefined>;
+  /** Whether the folder is a linked worktree; read the first time the project list needs it. */
+  linkedWorktree?: Promise<boolean>;
+};
+/** How long a project's origin is reused when Factory re-lists projects on focus. */
+const FACTORY_ORIGIN_TTL_MS = 30_000;
+/** Upper bound on cached Factory project origin entries (LRU evicted). */
+const FACTORY_ORIGIN_CACHE_LIMIT = 512;
+
 class DesktopAppServerService {
+  /** Origins by project path. Factory re-lists projects on every focus of its window. */
+  private readonly factoryOrigins = new Map<string, FactoryOriginCacheEntry>();
+  private readonly factoryForgeCache = new FactoryForgeCache();
+  private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
+  private readonly factoryPeerObservations = new Map<string, {
+    repoKeys: Set<string>;
+    absentRepoKeys: Set<string>;
+    repoListComplete: boolean;
+    refineryEligible: boolean;
+    isAlwaysOn: boolean;
+    observedAt: number;
+    assignmentsByRepo: Map<string, FactoryRefineryAssignment>;
+  }>();
+  private readonly refineryHandoffInFlightCounts = new Map<string, number>();
+  private readonly refineryHandoffChains = new Map<string, Promise<unknown>>();
+  private readonly refineryWriteChains = new Map<string, Promise<unknown>>();
+  private inFlightLocalFactoryProjects: Promise<FactoryProjectOption[]> | undefined;
+  private readonly automaticFactorySteps = new Map<string, string>();
+  private readonly runningFactoryWorkflowSteps = new Set<string>();
+  private readonly openingFactoryPullRequests = new Set<string>();
+  private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
+  private readonly pendingFactoryReviewCoverageNotifications = new Map<string, {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  }>();
+  private factoryReviewCoverageNotifyQueued = false;
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
     await buildThreadPendingWakes(this.pendingWakeReaders(), thread, {
       ...options,
@@ -1258,7 +1699,7 @@ class DesktopAppServerService {
     string,
     Promise<ResolveEditCommitStatesResponse>
   >();
-  private readonly prStatusRegistry = new Map<string, PrStatusRegistryEntry>();
+  private readonly prStatusRegistry = new PrStatusRegistry();
   private readonly prCardMerges = new Map<string, { transition?: PrStatusTransition }>();
   private readonly stackReader = getDesktopStackReader();
   private readonly stackPublishAttempts = new Map<string,
@@ -1267,7 +1708,9 @@ class DesktopAppServerService {
   private readonly stackPublishActive = new Map<string, AbortController>();
   private readonly stackPublishAwaitingObservation = new Map<string, string>();
   private readonly stackOperations = new StackOperationsService(undefined, async (cwd) =>
-    (await this.readScopedStacks([cwd], undefined, new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }))).stacks);
+    (await this.readScopedStacks([cwd], undefined, new StackReadObservation(
+      { priority: () => PR_METADATA_PRIORITY.selected }, { source: "selected-stack" },
+    ))).stacks);
 
   async resumeInterruptedStackOperations(): Promise<void> {
     const registry = getDesktopBackendRegistry();
@@ -1282,6 +1725,26 @@ class DesktopAppServerService {
   private readonly githubForgeStackDiscovery = new GithubForgeStackDiscovery({
     read: async (repository, path) => await this.getForgeCiClient().requestGithub(repository, { path }),
     learned: (stack) => this.publishGithubForgeStackLearned(stack),
+  });
+  /** Issue and stack chips' status; PR links stay with `transcriptPrSubscriptions`. */
+  private readonly transcriptForgeReferences = new TranscriptForgeReferences({
+    fetchers: createForgeReferenceFetchers({
+      requestGithub: async (repository, request) => await this.getForgeCiClient().requestGithub(repository, request),
+      readGitlab: async (repository, endpoint) => await this.getForgeCiClient().readGitlab(repository, endpoint),
+      isAllowed: (identity) => getForgeHostRegistry().isTranscriptHostAllowed(identity.forge, identity.host),
+      onGithubStack: (identity, raw) => {
+        const stack = parseGithubForgeStack(identity, identity.number, raw);
+        if (!stack) return;
+        recordGithubForgeStack(stack);
+        this.publishGithubForgeStackLearned(stack);
+      },
+    }),
+    // A number learned to be an issue or a stack leaves the PR poll at once.
+    onKindsLearned: (identities) => {
+      this.transcriptPrSubscriptions.applyKnownKinds(identities.map((identity) => buildPullRequestStatusKey({
+        provider: identity.host, org: identity.owner, repo: identity.repo, number: identity.number,
+      })));
+    },
   });
   private readonly prActivity = new PrActivityJournal();
   /** Repository renames the forge has answered with. See its class. */
@@ -1325,7 +1788,9 @@ class DesktopAppServerService {
     result: Promise<string | undefined>;
     answered: boolean;
   }>();
-  private readonly prStatusTokenBucket = new PrStatusTokenBucket();
+  /** Serializes post-fetch check-and-attach critical sections per thread. */
+  private readonly prWatchAutoAttachLocks = new Map<string, Promise<void>>();
+  private readonly prStatusTokenBuckets = new ForgeHostTokenBuckets();
   private lastPrObservationTimestamp = 0;
   private prStatusRegistryLoaded = false;
   private prStatusRegistryLoadPromise: Promise<void> | undefined;
@@ -1340,10 +1805,12 @@ class DesktopAppServerService {
     (error) => appServerLog.warn("Could not persist bundled Git LFS advisory", { error }),
   );
   private prPollingScheduler: PrPollingScheduler | undefined;
+  private prPollingStartup: "ready" | "started" | undefined;
   private readonly transcriptPrSubscriptions = new TranscriptPrSubscriptions((key) => {
     if (!this.primaryPrThreadsByKey.has(key)) this.prPollingScheduler?.forgetTarget(key);
   });
   private backgroundPrPollingEnabled = false;
+  private prPollingShuttingDown = false;
   private prAutoDispatchAllowed = false;
   private prAutoDispatchBudgetConfig: PrAutoDispatchBudgetConfig = {
     capacity: DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
@@ -1367,23 +1834,46 @@ class DesktopAppServerService {
     requestedAt: number;
   }>();
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
+  private onDependencyAgentWaitRegistered: ((target: { backend: AppServerBackendKind; threadId: string }) => void) | undefined;
+  // Terminal events can lead the provider's replay. Keep only bounded metadata
+  // for peer reads during that gap. Restart catch-up uses provider history.
+  private readonly dependencyTerminals = new Map<string, { thread: string; turn: AppServerThreadTurnMetadata }>();
+  private readonly latestDependencyTerminal = new Map<string, AppServerThreadTurnMetadata>();
+  /** Peer notices sent this run, so a lost `record_notice` never tells a thread twice. */
+  private readonly sentPeerNotices = new SentPeerNotices();
+  /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
+  private readonly peerNamedThreads = new PeerNamedThreads();
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
   private unsubscribeResourceCheckouts?: () => void;
   private threadDependencyCiRunPoller: ThreadDependencyCiRunPoller | undefined;
   private threadDependencyMergeBuildPoller: ThreadDependencyCiRunPoller<ThreadDependencyMergeBuildObservation> | undefined;
+  private readonly mergeBuildReadCache = new MergeBuildReadCache();
   /** Open CI approval cards' runs, read until GitHub no longer holds their gates. */
   private ciApprovalPoller: ThreadDependencyCiRunPoller | undefined;
   /** The latest check of each run an approval card waits on. Memory only. */
   private readonly ciApprovalRuns = new Map<string, ThreadDependencyCiRunObservation>();
-  private sandboxerPrCleanup: SandboxerPrCleanupService | undefined;
+  private sandboxPrCleanup: SandboxPrCleanupService | undefined;
   private ownerNavigationActive = false;
+  /** Archived threads whose peers' waits are marked done in the next batch. */
+  private readonly pendingArchivedPeerThreads = new Set<string>();
+  private pendingArchivedPeerFlush: Promise<void> | undefined;
   private unsubscribeRestartGate?: () => void;
   private ownerNavigationMetadataVersion = 0;
   private ownerNavigationMetadataRead: Promise<void> | undefined;
   private ownerNavigationMetadataAbort: AbortController | undefined;
+  private ownerNavigationPrInventory: { abort: AbortController; supersede: () => void } | undefined;
+  private settledNavigationThreadKeys = new Set<string>();
+  private readonly parkedPrWorkspaceKeys = new Map<string, string | undefined>();
+  private ownerNavigationDemandReady = false;
+  private autoFixEligibilityChanged = false;
+  private readonly autoFixPlacementNotifications = new Set<string>();
   private readonly primaryPrThreadsByKey = new PrThreadIndex();
+  // Explicit attachments are candidates for status ownership only. They
+  // must never confer primary auto-dispatch or merge eligibility.
+  private readonly explicitGithubThreadsByKey = new PrThreadIndex();
+  private secondaryMergeWaits?: Map<string, Set<string>>;
   /** Owner thread→PR attachments plus the primary workspace's repository. */
   private readonly attachedPrsByThreadKey = new Map<string, ThreadPrAttachment>();
   /**
@@ -1402,6 +1892,20 @@ class DesktopAppServerService {
   private prPollingSettingsUnsubscribe: (() => void) | undefined;
   /** Monotonically increases so an older settings read cannot overwrite a newer one. */
   private prPollingSettingsSyncGeneration = 0;
+  /** The background PR polling setting the last settings read settled on. */
+  private settledBackgroundPrPolling: boolean | undefined;
+  /**
+   * The poller's full target list, by canonical key, and the PR watches,
+   * shared by the Continue After readability checks of one sweep: each wait
+   * held for fresh CI checks every evaluation, so a sweep over many waits
+   * would otherwise collect every target once per wait. Cleared when a
+   * project or the polling setting stops or starts reads.
+   */
+  private dependencyPollSnapshot: {
+    takenAt: number;
+    listed: Promise<Map<string, string>>;
+    watches?: Promise<ThreadPullRequestWatchSummary[]>;
+  } | undefined;
   /**
    * Threads the operator currently has selected / on screen, pushed from the
    * renderer per window. Drives the poller's fast tier — main cannot infer
@@ -1412,6 +1916,11 @@ class DesktopAppServerService {
   private readonly prPollBackendByKey = new Map<string, AppServerBackendKind>();
   /** Subscribers to typed PR status transitions. */
   private readonly prStatusTransitionListeners = new Set<PrStatusTransitionListener>();
+  private factoryContinuationCoordinator: FactoryPostMergeContinuationCoordinator | undefined;
+  private readonly viewerAutoContinuationAttempted = new Map<
+    string,
+    { state: "in_flight" | "settled" | "retry_after"; retryAfterAt?: number }
+  >();
   private readonly previousDirectoriesByBackend = new Map<
     AppServerBackendScope,
     NavigationSnapshot["directories"]
@@ -1425,7 +1934,7 @@ class DesktopAppServerService {
   >();
   private readonly directoryGitStatus = new DesktopDirectoryGitStatus({
     getNavigationQueryPage: (request, consumerId) => this.getNavigationQueryPage(request, consumerId),
-    releaseNavigationPage: (consumerId) => navigationQueryPool.release(consumerId),
+    releaseNavigationPage: (consumerId) => getDesktopNavigationQueryPool().release(consumerId),
     findDirectory: (key) => this.lastDirectoriesByKey.get(key),
     getOverlayStore: () => this.getOverlayStore(),
     readDirectoryStatusEntries: (...args) => getDesktopBackendRegistry().readDirectoryStatusEntries(...args),
@@ -1441,11 +1950,13 @@ class DesktopAppServerService {
     ThreadPrRefreshContext[]
   >();
   // Provider-observed PR commits are published even with stale local remote
-  // refs or a deleted source branch. Keep PR identities to read fresh status.
+  // refs or a deleted source branch. Keep PR identities to read fresh status,
+  // indexed by worktree so per-worktree lookups stay O(threads-in-worktree).
   private readonly publishedPrCommitsByThread = new Map<
     string,
-    { worktreePath: string; prs: PrSummary[] }
+    { worktreePath: string; attachedPrs: PrSummary[]; detachedPrs: PrSummary[] }
   >();
+  private readonly publishedPrThreadKeysByWorktree = new Map<string, Set<string>>();
   private threadSearchService: ThreadSearchService | null = null;
   private threadMigrationService: ThreadMigrationService | null = null;
   // Parent of the most recently picked directory, used as the "Add directory"
@@ -1497,10 +2008,13 @@ class DesktopAppServerService {
         });
     }
     const backend = request.backend;
+    const callerReason = "ipc-list-threads";
     const threads = await getDesktopBackendRegistry().listThreads({
       backend,
       archived: request.archived,
-      callerReason: "ipc-list-threads",
+      callerReason,
+      archiveDisplay: !request.archived && !request.filter?.trim() && (!backend || backend === "codex")
+        ? new ArchiveDisplayDemand(callerReason) : undefined,
       forceRefresh: request.archived === true,
       filter: request.filter,
     });
@@ -1552,6 +2066,7 @@ class DesktopAppServerService {
         .listSkills({
           backend: request.backend,
           catalog: request.catalog,
+          ...(request.refresh ? { refresh: true } : {}),
           cwd: request.cwd,
           cwds: request.cwds,
           threadId: request.threadId,
@@ -1562,6 +2077,7 @@ class DesktopAppServerService {
     const response = await getDesktopBackendRegistry().listSkills({
       backend,
       catalog: request.catalog,
+      ...(request.refresh ? { refresh: true } : {}),
       cwd: request.cwd,
       cwds: request.cwds,
       threadId: request.threadId,
@@ -1593,32 +2109,13 @@ class DesktopAppServerService {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await getDesktopFederationRuntime()
         .remoteBackend(request.federationTarget)
-        .readThread({
-          backend: request.backend,
-          display: request.display,
-          ...(request.countsAsActivity !== undefined ? { countsAsActivity: request.countsAsActivity } : {}),
-          threadId: request.threadId,
-          before: request.before,
-          includeAllToolInvocations: request.includeAllToolInvocations,
-          includeTurns: request.includeTurns,
-          limit: request.limit,
-          viewOnly: request.viewOnly,
-          knownRevision: request.knownRevision,
-          readReason: request.readReason,
-        });
+        .readThread(pickRemoteReadThreadRequest(request));
     }
     const backend = request.backend ?? "codex";
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
+      ...pickRegistryReadThreadRequest(request),
       backend,
-      display: request.display,
-      ...(request.countsAsActivity !== undefined ? { countsAsActivity: request.countsAsActivity } : {}),
-      threadId: request.threadId,
-      includeAllToolInvocations: request.includeAllToolInvocations,
-      includeTurns: request.includeTurns,
-      before: request.before,
-      limit: request.limit,
-      viewOnly: request.viewOnly,
     });
 
     logDebug("readThread", {
@@ -1644,6 +2141,11 @@ class DesktopAppServerService {
             backend,
             threadId: request.threadId,
           }),
+        resolveRelativeImageLinkBase: async () =>
+          await registry.getThreadTranscriptRelativeLinkBase({
+            backend,
+            threadId: request.threadId,
+          }),
       },
     );
     // Transcript bodies are lossless. Character cuts can split Markdown tables,
@@ -1652,6 +2154,7 @@ class DesktopAppServerService {
     return conditionalThreadRead(
       shapeReadThreadFileDiffsForRenderer(materialized),
       request.knownRevision,
+      request.knownPrefixes,
     );
   }
 
@@ -1668,6 +2171,14 @@ class DesktopAppServerService {
    * this machine asks each one for its part, wherever the root lives.
    */
   async readThreadFamilyPricing(request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> {
+    const readLineage = () => {
+      const tree = getDesktopBackendRegistry().assignedAgents?.lineage(request, request);
+      return tree && (tree.tasks > 1 || tree.ancestors?.length || tree.turns?.length || request.lineageFocus)
+        ? tree : undefined;
+    };
+    if (request.lineageOnly && !request.federationTarget) {
+      return { readAt: Date.now(), members: [], lineage: readLineage() };
+    }
     const federation = getDesktopFederationRuntime();
     // Without health, pins still resolve by their recorded owner; only the
     // alias for this machine's own id is lost.
@@ -1675,7 +2186,7 @@ class DesktopAppServerService {
     const localInstanceId = health?.instanceId;
     const owner = request.federationTarget && isRemoteFederationTarget(request.federationTarget)
       ? request.federationTarget.instanceId : undefined;
-    return await readFederatedThreadFamilyPricing({
+    const family = await readFederatedThreadFamilyPricing({
       root: { backend: request.backend, threadId: request.threadId, ...(owner ? { ownerInstanceId: owner } : {}) },
       readLocal: createLocalThreadFamilyPricingReader(localInstanceId),
       readRemote: (instanceId, root, deadlineAt) => federation.remoteBackend({ scope: "remote", instanceId })
@@ -1683,6 +2194,8 @@ class DesktopAppServerService {
       localInstanceId,
       peerLabel: (instanceId) => health?.peers?.find((peer) => peer.id === instanceId)?.label,
     });
+    const lineage = !owner && request.includeLineage ? readLineage() : undefined;
+    return lineage ? { ...family, lineage } : family;
   }
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
@@ -1744,21 +2257,36 @@ class DesktopAppServerService {
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
     ) {
-      const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const ref = { backend: request.backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await getDesktopFederationRuntime()
         .remoteBackend(federationTarget)
-        .archiveThread(remoteRequest);
+        .archiveThread({ ...remoteRequest, acceptsRefusal: true });
+      if (response.refusal) return response;
+      if (!store) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can arrive at the same archive first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
     }
     const backend = request.backend ?? "codex";
-    await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
-      backend, parentThreadId: request.threadId, expectedParent: request.expectedParent,
+    const response = await archiveLocalThreadUnlessBusy({ ...request, backend }, async () => {
+      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+        backend, parentThreadId: request.threadId, expectedParent: request.expectedParent,
+      });
     });
-    const response = await getDesktopBackendRegistry().archiveThread({ ...request, backend });
 
     logDebug("archiveThread", {
       backend,
       threadId: request.threadId,
       cleanupCount: response.cleanup.length,
+      ...(response.refusal ? { refusal: response.refusal } : {}),
     });
 
     return response;
@@ -1796,9 +2324,13 @@ class DesktopAppServerService {
   async restoreThread(
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
+    const { federationTarget, ...ownerRequest } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await getDesktopFederationRuntime().remoteBackend(federationTarget).restoreThread(ownerRequest);
+    }
     const backend = request.backend ?? "codex";
     const response = await getDesktopBackendRegistry().restoreThread({
-      ...request,
+      ...ownerRequest,
       backend,
     });
 
@@ -1983,11 +2515,14 @@ class DesktopAppServerService {
   async getNavigationSnapshot(
     request: GetNavigationSnapshotRequest = {},
   ): Promise<NavigationSnapshot> {
-    const requestKey = request.federationTarget
-      && isRemoteFederationTarget(request.federationTarget)
+    const remoteTarget =
+      request.federationTarget && isRemoteFederationTarget(request.federationTarget)
+        ? request.federationTarget
+        : undefined;
+    const requestKey = remoteTarget
       ? getRemoteNavigationSnapshotCacheKey({
           ...request,
-          federationTarget: request.federationTarget,
+          federationTarget: remoteTarget,
         })
       : getNavigationSnapshotRequestKey(request);
     const pending = this.pendingNavigationSnapshots.get(requestKey);
@@ -1995,7 +2530,12 @@ class DesktopAppServerService {
       return await pending;
     }
 
-    const promise = this.readNavigationSnapshot(request).finally(() => {
+    const promise = (async () => {
+      if (!remoteTarget && this.onboardingProjectSeedPromise) {
+        await this.awaitOnboardingProjectSeed();
+      }
+      return await this.readNavigationSnapshot(request);
+    })().finally(() => {
       if (this.pendingNavigationSnapshots.get(requestKey) === promise) {
         this.pendingNavigationSnapshots.delete(requestKey);
       }
@@ -2023,8 +2563,9 @@ class DesktopAppServerService {
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
     if (consumerId) {
-      return navigationQueryPool.read({
+      return getDesktopNavigationQueryPool().read({
         consumerId,
+        summaryRevision: nonLiveNavigationSummaryRevision(request),
         request,
         load: async ({ signal, deadlineAt }) => {
           signal.throwIfAborted();
@@ -2036,12 +2577,62 @@ class DesktopAppServerService {
   }
 
   private readonly remoteNavigationPageBaselines = new RemoteNavigationPageBaselines();
+  private onboardingProjectSeedPromise?: Promise<void>;
+
+  /**
+   * Register the startup onboarding-project seed promise so the first local
+   * navigation query sees projects checked in Get started before landing.
+   */
+  setOnboardingProjectSeedPromise(promise: Promise<unknown>): void {
+    const wrapped = promise.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      if (this.onboardingProjectSeedPromise === wrapped) {
+        this.onboardingProjectSeedPromise = undefined;
+      }
+    });
+    this.onboardingProjectSeedPromise = wrapped;
+  }
+
+  private async awaitOnboardingProjectSeed(signal?: AbortSignal): Promise<void> {
+    const pending = this.onboardingProjectSeedPromise;
+    if (!pending) {
+      return;
+    }
+    if (!signal) {
+      await pending;
+      return;
+    }
+    if (signal.aborted) {
+      throw signal.reason ?? new Error("Navigation query aborted.");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new Error("Navigation query aborted."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void pending.then(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      );
+    });
+  }
 
   private async readNavigationQueryPage(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
   ): Promise<NavigationQueryPage> {
     if (!request.federationTarget || !isRemoteFederationTarget(request.federationTarget)) {
+      if (this.onboardingProjectSeedPromise) {
+        await this.awaitOnboardingProjectSeed(rpcOptions?.signal);
+      }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
     // The viewer's additions ride in `remoteOwner` and do not count against
@@ -2068,7 +2659,7 @@ class DesktopAppServerService {
         const result = await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
         rpcOptions?.signal.throwIfAborted();
         return result;
-      });
+      }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
       rpcOptions?.signal.throwIfAborted();
       // The owner's rows are returned untouched. Everything this viewer adds
       // goes in one block, so the page costs here what it cost its owner.
@@ -2102,35 +2693,67 @@ class DesktopAppServerService {
       // The owner's Forge Automation rides on its rows as stored there; only
       // the disclosure is this viewer's own.
       const directoryThreadsCollapsed: Record<string, boolean> = {};
+      const settledCollapsed: Record<string, boolean> = {};
+      const snoozedCollapsed: Record<string, boolean> = {};
       for (const directory of [...(page.directories ?? []), ...(page.selectionDirectory ? [page.selectionDirectory] : [])]) {
-        const collapsed = overlays[directory.key]?.directoryThreadsCollapsed;
-        if (collapsed !== undefined && collapsed !== directory.directoryThreadsCollapsed) {
-          directoryThreadsCollapsed[directory.key] = collapsed;
+        const overlay = overlays[directory.key];
+        if (!overlay) continue;
+        if (overlay.directoryThreadsCollapsed !== undefined && overlay.directoryThreadsCollapsed !== directory.directoryThreadsCollapsed) {
+          directoryThreadsCollapsed[directory.key] = overlay.directoryThreadsCollapsed;
+        }
+        if (overlay.settledCollapsed !== undefined && overlay.settledCollapsed !== directory.settledCollapsed) {
+          settledCollapsed[directory.key] = overlay.settledCollapsed;
+        }
+        if (overlay.snoozedCollapsed !== undefined && overlay.snoozedCollapsed !== directory.snoozedCollapsed) {
+          snoozedCollapsed[directory.key] = overlay.snoozedCollapsed;
         }
       }
-      return Object.keys(directoryThreadsCollapsed).length
-        ? { ...page, remoteOwner: { ...page.remoteOwner!, directoryThreadsCollapsed } } : page;
+      const hasDirectoryThreadsCollapsed = Object.keys(directoryThreadsCollapsed).length > 0;
+      const hasSettledCollapsed = Object.keys(settledCollapsed).length > 0;
+      const hasSnoozedCollapsed = Object.keys(snoozedCollapsed).length > 0;
+      return hasDirectoryThreadsCollapsed || hasSettledCollapsed || hasSnoozedCollapsed
+        ? {
+            ...page,
+            remoteOwner: {
+              ...page.remoteOwner!,
+              ...(hasDirectoryThreadsCollapsed ? { directoryThreadsCollapsed } : {}),
+              ...(hasSettledCollapsed ? { settledCollapsed } : {}),
+              ...(hasSnoozedCollapsed ? { snoozedCollapsed } : {}),
+            },
+          }
+        : page;
     }
+    const sidebar = isSidebarDisplayQuery(request);
     return await getDesktopNavigationQueryStore().readPage({
-      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal }),
+      incremental: sidebar,
+      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: sidebar, backend: request.backend,
+        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
-        await awaitStartupProviderCoverage({ query: request.query,
+        await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
           deadlineAt: rpcOptions?.deadlineAt ?? request.deadlineAt, signal: rpcOptions?.signal });
         const summaries = request.inventory === "viewer"
           ? getDesktopFederationRuntime().remoteThreadSummaries() : undefined;
-        const index = await loadLocalNavigationQueryIndex({
+        const prepare = async () => {
+          const pins = await loadViewerNavigationPins(getDesktopOverlayStore(), summaries!);
+          const localInstanceId = pins.length ? (await getDesktopFederationRuntime().health()).instanceId : undefined;
+          return (local: NavigationQueryIndex) => pins.length ? appendViewerNavigationPins({ ...local, localInstanceId }, pins) : local;
+        };
+        const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
+        const params = {
           backend: request.backend,
           callerReason: "renderer-navigation-query",
+          archiveDisplay: true,
+          useSavedStartupInventory: archivePlanning,
+          reuseSettledLive: archivePlanning,
           includeStacks: navigationQueryShowsStacks(request.query, request.consumer),
           signal: rpcOptions?.signal,
-          ...(summaries ? { viewer: { source: summaries, project: async (local: NavigationQueryIndex) => {
-            const pins = await loadViewerNavigationPins(getDesktopOverlayStore(), summaries);
-            if (!pins.length) return local;
-            const localInstanceId = (await getDesktopFederationRuntime().health()).instanceId;
-            return appendViewerNavigationPins({ ...local, localInstanceId }, pins);
-          } } } : {}),
-        });
+        };
+        const viewerPins = summaries && { source: summaries, prepare, appendsPins: true as const };
+        const index = sidebar
+          ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins })
+          : await loadLocalNavigationQueryIndex({ ...params, viewerPins, viewer: summaries && { source: summaries,
+            project: async (local) => (await prepare())(local) } });
         rpcOptions?.signal.throwIfAborted();
         if (summaries) {
           // Drafts name threads on any instance. Peer rows come from the cache
@@ -2187,8 +2810,9 @@ class DesktopAppServerService {
   ): Promise<NavigationLaunchpadConfigResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "launchpad", consumerId: token,
+      return await pool.readExact({ kind: "launchpad", consumerId: token,
         owner: request.federationTarget,
         identity: JSON.stringify([request.directoryKey ?? null]),
         operation: JSON.stringify([request.knownRevision ?? null]),
@@ -2199,7 +2823,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readLaunchpadConfig(request, { includeLocalAgentDraft: true });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationSelectedDetail(
@@ -2208,12 +2832,15 @@ class DesktopAppServerService {
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+      return await pool.readExact({ kind: "detail", consumerId: token,
+        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-          request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null]),
+          request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
+          request.collection ?? null, request.lookup ?? null]),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationSelectedDetail(request.federationTarget, request, options);
@@ -2221,7 +2848,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readSelectedDetail(request, { signal: options.signal });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationQueueProjection(
@@ -2230,8 +2857,9 @@ class DesktopAppServerService {
   ): Promise<NavigationQueueProjection> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "queue", consumerId: token,
+      return await pool.readExact({ kind: "queue", consumerId: token,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
@@ -2243,7 +2871,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readQueueProjection(request);
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   setNavigationResumeState(state: NavigationResumeState): void {
@@ -2431,11 +3059,19 @@ class DesktopAppServerService {
     });
     await this.loadPrStatusRegistry();
     await this.threadPullRequestLookup.loadPrLookupRegistry();
-    this.seedPrStatusRegistryFromThreads(snapshot.threads);
+    const inSettled = navigationSettledThreadResolver(snapshot);
+    const readPlacement = backend !== "all" || request.filter?.trim() ? createThreadSettlementReader(this.getOverlayStore()) : undefined;
+    const isActive = (thread: NavigationSnapshot["threads"][number]) => {
+      const placement = readPlacement?.({ backend: thread.source, threadId: thread.id });
+      return placement !== "settled" && placement !== "unknown" && !inSettled(thread)
+        && !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(thread.source, thread.id));
+    };
+    this.seedPrStatusRegistryFromThreads(snapshot.threads.filter(isActive));
     const canonicalSnapshot = this.applyCanonicalPrStatuses(snapshot.threads);
+    const activeThreads = canonicalSnapshot.threads.filter(isActive);
     const replaceThreadPrAttachments =
       backend === "all" && !request.filter?.trim();
-    await this.rememberThreadPrAttachments(canonicalSnapshot.threads, {
+    await this.rememberThreadPrAttachments(activeThreads, {
       replace: replaceThreadPrAttachments,
       resolveUnattached: true,
     });
@@ -2462,19 +3098,20 @@ class DesktopAppServerService {
     this.previousDirectoriesByBackend.set(backend, directories);
     this.directoryGitStatus.startDirectoryGitStatusRefresh({
       automatic: true,
-      directories: ownerDirectories,
+      directories: navigationDirectoriesWithActiveDemand(ownerDirectories,
+        new Set(canonicalSnapshot.threads.filter((thread) => !isActive(thread)).map((thread) => buildThreadIdentityKey(thread.source, thread.id)))),
       requestKey: getNavigationSnapshotRequestKey(request),
     });
 
     await this.loadThreadGitWorkingStateCache();
-    this.rememberThreadWorktreePaths(canonicalSnapshot.threads);
-    this.rememberThreadPrRefreshContexts(canonicalSnapshot.threads);
+    this.rememberThreadWorktreePaths(activeThreads);
+    this.rememberThreadPrRefreshContexts(activeThreads);
     this.syncPrPollingSchedulerState();
     const detachedPrsByThreadKey = await this.readDetachedPrsByThreadKey(
-      canonicalSnapshot.threads,
+      activeThreads,
     );
     this.rememberPublishedPrCommitShas(
-      canonicalSnapshot.threads,
+      activeThreads,
       detachedPrsByThreadKey,
     );
     const threadsWithWorkingState = await getDesktopBackendRegistry()
@@ -2487,15 +3124,15 @@ class DesktopAppServerService {
     // messaging, and federated navigation. Focused, user, and event-driven
     // refreshes still use this window's single-worktree lane below.
     void getDesktopBackendRegistry()
-      .refreshThreadGitWorkingStates(canonicalSnapshot.threads)
+      .refreshThreadGitWorkingStates(activeThreads)
       .catch((error) => {
         logDebug("worktreeWorkingStateRefresh:failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
 
-    const { stacks } = await this.stackReader.read(threadsWithWorkingState, this.knownStackPullRequests(), undefined,
-      (key) => this.stackThreadActivity(key));
+    const { stacks } = await this.stackReader.read(threadsWithWorkingState.filter(isActive), this.knownStackPullRequests(), undefined,
+      (key) => this.stackThreadActivity(key), new StackReadObservation({}, { source: "owner-navigation" }));
     if (replaceThreadPrAttachments) this.publishedStacks = stacks;
     const memberships = stackMemberships(stacks);
     const threadsWithStacks = threadsWithWorkingState.map((thread) => {
@@ -2634,12 +3271,23 @@ class DesktopAppServerService {
             },
           ),
         };
-        if (resolution.archived.length > 0) {
-          await Promise.all(
-            archivedRemoteThreadPinMounts(pins, resolution.archived).map(async (mount) => {
-              if (await overlayStore.removeRemoteThreadPin(mount)) resolution.acknowledgeArchiveDeletion?.(mount);
-            }),
-          );
+        const mountsToRemove = archivedRemoteThreadPinMounts(
+          pins,
+          [...resolution.archived, ...(resolution.settled ?? [])],
+        );
+        if (mountsToRemove.length > 0) {
+          const deleted = typeof overlayStore.removeRemoteThreadPins === "function"
+            ? await overlayStore.removeRemoteThreadPins(mountsToRemove)
+            : (await Promise.all(mountsToRemove.map(async (mount) =>
+                (await overlayStore.removeRemoteThreadPin(mount)) ? mount : undefined))).filter(
+                  (mount): mount is (typeof mountsToRemove)[number] => mount !== undefined);
+          if (deleted.length > 0) {
+            if (resolution.acknowledgeArchiveDeletions) {
+              resolution.acknowledgeArchiveDeletions(deleted);
+            } else {
+              for (const mount of deleted) resolution.acknowledgeArchiveDeletion?.(mount);
+            }
+          }
         }
         if (resolution.refreshed.length > 0) {
           await this.getOverlayStore().updateRemoteThreadPinSnapshots(
@@ -2863,16 +3511,19 @@ class DesktopAppServerService {
     const identity = parseThreadIdentityKey(threadKey);
     // An in-flight lookup can finish after archive removed the subscription.
     if (attachment && identity && getDesktopBackendRegistry().getThreadInfo(identity)?.archived === true) attachment = undefined;
-    this.primaryPrThreadsByKey.set(threadKey, (attachment?.prs ?? [])
+    this.primaryPrThreadsByKey.set(threadKey, (this.settledNavigationThreadKeys.has(threadKey) ? [] : attachment?.prs ?? [])
       .filter((pr) => this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey))
       .map((pr) => getPrStatusKey(this.prRepositoryAliases.canonicalize(pr))));
+    this.explicitGithubThreadsByKey.set(threadKey, (attachment?.prs ?? [])
+      .filter(isExplicitGithubAttachment).map(getPrStatusKey));
     if (attachment) this.attachedPrsByThreadKey.set(threadKey, attachment);
     else this.attachedPrsByThreadKey.delete(threadKey);
   }
 
   private async rememberThreadPrAttachments(
     threads: NavigationSnapshot["threads"],
-    options: { replace: boolean; isCurrent?: () => boolean; resolveUnattached?: boolean; inventoryDemand?: PrMetadataDemand },
+    options: { replace: boolean; isCurrent?: () => boolean; resolveUnattached?: boolean;
+      inventoryDemand?: { reusable: PrMetadataDemand; checkout: PrMetadataDemand } },
   ): Promise<void> {
     const inventoryConfig = options.inventoryDemand && createInventoryRemoteConfigReader();
     const primaryRepoResolutionByPath = new Map<string, Promise<string | undefined>>();
@@ -2880,28 +3531,49 @@ class DesktopAppServerService {
     const storedRepositories = options.inventoryDemand
       ? threads.map((thread) => thread.prs?.length ? readStoredPrimaryThreadRepository(thread) : undefined)
       : undefined;
-    const primaryRepoKeys = await Promise.all(threads.map((thread, index) => {
+    const resolvePrimaryRepo = (thread: NavigationThreadSummary, index: number) => {
+      if (options.isCurrent?.() === false) return undefined;
+      if (!thread.prs?.length && (options.inventoryDemand || !options.resolveUnattached)) return undefined;
+      const key = buildThreadIdentityKey(thread.source, thread.id);
+      const previous = this.attachedPrsByThreadKey.get(key)?.workspace;
+      const checkout = primaryCheckoutKey(thread);
+      const wasParked = this.parkedPrWorkspaceKeys.has(key);
+      const workspaceChanged = wasParked ? this.parkedPrWorkspaceKeys.get(key) !== checkout
+        : previous !== undefined && primaryCheckoutKey(previous) !== checkout;
       if (!options.inventoryDemand) {
-        return thread.prs?.length || options.resolveUnattached
-          ? resolvePrimaryThreadRepoKey(thread, primaryRepoResolutionByPath)
-          : undefined;
+        return workspaceChanged && wasParked
+          ? resolvePrimaryThreadRepoKey(thread, freshPrimaryRepoResolutionByPath, { fresh: true })
+          : resolvePrimaryThreadRepoKey(thread, primaryRepoResolutionByPath);
       }
       const stored = storedRepositories?.[index];
       if (!stored || !thread.prs?.length) return undefined;
-      const previous = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(thread.source, thread.id));
-      const workspaceChanged = previous?.workspace && primaryCheckoutKey(previous.workspace) !== primaryCheckoutKey(thread);
       const live = thread.prs.filter((pr) => !isTerminalPullRequest(pr));
       // Terminal attachments still need primary identity to arbitrate status
       // from peers. A saved origin can also name an unexpanded SSH alias.
       const unresolved = !stored.key || (live.length > 0
         && !live.some((pr) => this.matchesPrimaryRepository(pr, stored.key)));
+      const demand = workspaceChanged || !inventoryConfig ? options.inventoryDemand.checkout : options.inventoryDemand.reusable;
       return workspaceChanged || (stored.canProbe && unresolved)
         ? prGitSubprocessCaller.run("pr-owner-navigation-inventory", () =>
             resolvePrimaryThreadRepoKey(thread, workspaceChanged ? freshPrimaryRepoResolutionByPath : primaryRepoResolutionByPath, {
-              demand: options.inventoryDemand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
+              demand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
             }))
         : stored.key;
-    }));
+    };
+    let primaryRepoKeys: Array<string | undefined>;
+    if (options.inventoryDemand) {
+      // Keep a bounded number of checkout reads in the priority queue even
+      // when the owner lists thousands of attached threads at startup.
+      primaryRepoKeys = [];
+      const reads = new IterableMapper(threads.entries(), async ([index, thread]) => ({
+        index,
+        key: await resolvePrimaryRepo(thread, index),
+      }), { concurrency: 32, maxUnread: 32 });
+      // Reads can finish out of order. Keep each result with its original thread.
+      for await (const { index, key } of reads) primaryRepoKeys[index] = key;
+    } else {
+      primaryRepoKeys = await Promise.all(threads.map(resolvePrimaryRepo));
+    }
     const liveThreadKeys = new Set<string>();
     const candidates: Array<{ backend: AppServerBackendKind; threadId: string; prKeys: string[] }> = [];
     for (const [index, thread] of threads.entries()) {
@@ -2920,6 +3592,7 @@ class DesktopAppServerService {
         ...(primaryRepoKey ? { primaryRepoKey } : {}),
         prs: thread.prs ?? [],
       });
+      if (!this.settledNavigationThreadKeys.has(threadKey)) this.parkedPrWorkspaceKeys.delete(threadKey);
       candidates.push({
         backend: thread.source,
         threadId: thread.id,
@@ -2931,6 +3604,9 @@ class DesktopAppServerService {
         if (options.isCurrent && !options.isCurrent()) return;
         if (!liveThreadKeys.has(threadKey)) {
           this.setThreadPrAttachment(threadKey, undefined);
+          // Park existing durable election membership. It cannot win while
+          // Settled, and reactivation reconciles it with the current checkout.
+          if (this.settledNavigationThreadKeys.has(threadKey)) continue;
           const identity = parseThreadIdentityKey(threadKey);
           if (identity) {
             candidates.push({ ...identity, prKeys: [] });
@@ -2948,9 +3624,12 @@ class DesktopAppServerService {
     backend: AppServerBackendKind;
     threadId: string;
     prs: PrSummary[];
+    primaryRepoKey?: string;
   }): Promise<void> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const current = this.attachedPrsByThreadKey.get(threadKey);
+    if (this.settledNavigationThreadKeys.has(threadKey)) return;
+    const knownPrimaryRepoKey = params.primaryRepoKey ?? current?.primaryRepoKey;
     // Write the PR list before any await so overlapping updates keep their
     // arrival order.
     this.setThreadPrAttachment(
@@ -2959,9 +3638,10 @@ class DesktopAppServerService {
         ...current,
         backend: params.backend,
         prs: params.prs,
+        ...(knownPrimaryRepoKey ? { primaryRepoKey: knownPrimaryRepoKey } : {}),
       },
     );
-    if (params.prs.length > 0 && !current?.primaryRepoKey) {
+    if (params.prs.length > 0 && !knownPrimaryRepoKey) {
       const primaryRepoKey = (await this.resolveUncachedPrimaryRepository(params))?.key;
       // Patch only the key onto whatever list is now current. A refresh may
       // have supplied a key, or dropped the thread, while this resolved.
@@ -2983,16 +3663,19 @@ class DesktopAppServerService {
     backend: AppServerBackendKind;
     threadId: string;
   }, demand?: PrMetadataDemand, overlay?: ThreadOverlayState, fresh = false) {
-    const summary = getDesktopBackendRegistry().getCachedThreadSummary(params)
+    const registry = getDesktopBackendRegistry();
+    const summary = registry.getCachedNavigationThread?.(params)
+      ?? registry.getCachedThreadSummary?.(params)
       ?? this.attachedPrsByThreadKey.get(buildThreadIdentityKey(params.backend, params.threadId))?.workspace;
-    if (!summary) return undefined;
     overlay ??= await this.getOverlayStore().getThreadOverlayState(params);
+    const linkedDirectories = mergeThreadLinkedDirectories([
+      ...(summary?.linkedDirectories ?? []),
+      ...(overlay?.extraLinkedDirectories ?? []),
+    ]);
+    if (!summary && linkedDirectories.length === 0) return undefined;
     const workspace = {
-      gitOriginUrl: summary.gitOriginUrl,
-      linkedDirectories: mergeThreadLinkedDirectories([
-        ...summary.linkedDirectories,
-        ...(overlay?.extraLinkedDirectories ?? []),
-      ]),
+      gitOriginUrl: summary?.gitOriginUrl,
+      linkedDirectories,
     };
     let sampleOrder: number | undefined;
     const key = await resolvePrimaryThreadRepoKey(workspace, undefined, demand ? {
@@ -3110,7 +3793,7 @@ class DesktopAppServerService {
           threadId: thread.threadId,
         });
       }
-      await this.publishPrWatchesUpdated([...threads.values()]);
+      await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix candidate change", {
         error: error instanceof Error ? error.message : String(error),
@@ -3130,7 +3813,7 @@ class DesktopAppServerService {
       await this.publishPrWatchesUpdated(holders.map((holder) => ({
         backend: holder.backend,
         threadId: holder.threadId,
-      })));
+      })), { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix PR end", {
         error: error instanceof Error ? error.message : String(error),
@@ -3142,7 +3825,7 @@ class DesktopAppServerService {
   private async readPrimaryAttachedPrs(params: {
     backend: AppServerBackendKind;
     threadId: string;
-  }, fresh = true): Promise<{ overlay: ThreadOverlayState | undefined; prs: PrSummary[]; primaryRepoKey?: string }> {
+  }, fresh = true, includeExplicitGithub = false): Promise<{ overlay: ThreadOverlayState | undefined; prs: PrSummary[]; primaryRepoKey?: string }> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const before = this.attachedPrsByThreadKey.get(threadKey);
     const overlay = await this.getOverlayStore().getThreadOverlayState(params);
@@ -3167,11 +3850,15 @@ class DesktopAppServerService {
       if ((observed.conclusiveSampleOrder ?? 0) > repository.sampleOrder) pollingRepoKey = observed.key;
     }
     this.setThreadPrAttachment(threadKey, {
-      backend: params.backend, prs: this.canonicalizePrs(overlay.prs), ...latest,
+      backend: params.backend, ...latest,
+      // An explicit attach can precede navigation's next inventory. Publish
+      // the owner read unless an attachment event overtook it during lookup.
+      prs: latest && (latest !== before || !includeExplicitGithub) ? latest.prs : prs,
       primaryRepoKey: pollingRepoKey,
     });
     return { overlay, primaryRepoKey, prs: prs.filter((pr) =>
-      this.matchesPrimaryRepository(pr, primaryRepoKey) && (!updatedKeys || updatedKeys.has(getPrStatusKey(pr))),
+      (this.matchesPrimaryRepository(pr, primaryRepoKey) || (includeExplicitGithub && isExplicitGithubAttachment(pr)))
+        && (!updatedKeys || updatedKeys.has(getPrStatusKey(pr))),
     ) };
   }
 
@@ -3283,11 +3970,24 @@ class DesktopAppServerService {
         backend: thread.source,
         threadId: thread.id,
         worktreePath: this.resolveThreadWorkingStatePath(thread),
-        prs: [
-          ...(thread.prs ?? []),
-          ...(detachedPrsByThreadKey.get(threadKey) ?? []),
-        ],
+        prs: thread.prs ?? [],
+        detachedPrs: detachedPrsByThreadKey.get(threadKey) ?? [],
       });
+    }
+  }
+
+  private removePublishedPrCommitsForThread(threadKey: string): void {
+    const previous = this.publishedPrCommitsByThread.get(threadKey);
+    if (!previous) {
+      return;
+    }
+    this.publishedPrCommitsByThread.delete(threadKey);
+    const keys = this.publishedPrThreadKeysByWorktree.get(previous.worktreePath);
+    if (keys) {
+      keys.delete(threadKey);
+      if (keys.size === 0) {
+        this.publishedPrThreadKeysByWorktree.delete(previous.worktreePath);
+      }
     }
   }
 
@@ -3296,38 +3996,85 @@ class DesktopAppServerService {
     threadId: string;
     worktreePath?: string;
     prs: PrSummary[];
+    detachedPrs?: PrSummary[];
   }): string | undefined {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const worktreePath = params.worktreePath?.trim()
       || this.worktreePathByThreadKey.get(threadKey);
     if (!worktreePath) {
-      this.publishedPrCommitsByThread.delete(threadKey);
+      this.removePublishedPrCommitsForThread(threadKey);
       return undefined;
     }
-    const prs = this.canonicalizePrs(params.prs);
-    if (prs.length === 0) {
-      this.publishedPrCommitsByThread.delete(threadKey);
+    const attachedPrs = this.canonicalizePrs(params.prs);
+    const detachedPrs = this.canonicalizePrs(params.detachedPrs ?? []);
+    if (attachedPrs.length === 0 && detachedPrs.length === 0) {
+      this.removePublishedPrCommitsForThread(threadKey);
       return worktreePath;
+    }
+    const previous = this.publishedPrCommitsByThread.get(threadKey);
+    if (previous && previous.worktreePath !== worktreePath) {
+      const prevKeys = this.publishedPrThreadKeysByWorktree.get(previous.worktreePath);
+      if (prevKeys) {
+        prevKeys.delete(threadKey);
+        if (prevKeys.size === 0) {
+          this.publishedPrThreadKeysByWorktree.delete(previous.worktreePath);
+        }
+      }
     }
     this.publishedPrCommitsByThread.set(threadKey, {
       worktreePath,
-      prs,
+      attachedPrs,
+      detachedPrs,
     });
+    let keys = this.publishedPrThreadKeysByWorktree.get(worktreePath);
+    if (!keys) {
+      keys = new Set<string>();
+      this.publishedPrThreadKeysByWorktree.set(worktreePath, keys);
+    }
+    keys.add(threadKey);
     return worktreePath;
   }
 
-  private getPublishedPrCommitShasForWorktree(worktreePath: string): string[] {
+  private getWorktreePrHints(worktreePath: string): {
+    acceptedPushedCommitShas: string[];
+    openPrBaseHints: OpenPrBaseHint[];
+  } {
     const accepted = new Set<string>();
+    const attachedPrs: PrSummary[] = [];
     const normalizedWorktreePath = worktreePath.trim();
-    for (const entry of this.publishedPrCommitsByThread.values()) {
-      if (entry.worktreePath !== normalizedWorktreePath) {
+    const threadKeys = this.publishedPrThreadKeysByWorktree.get(normalizedWorktreePath);
+    if (!threadKeys) {
+      return { acceptedPushedCommitShas: [], openPrBaseHints: [] };
+    }
+    for (const threadKey of threadKeys) {
+      const entry = this.publishedPrCommitsByThread.get(threadKey);
+      if (!entry || entry.worktreePath !== normalizedWorktreePath) {
         continue;
       }
-      for (const sha of publishedPrCommitShas(this.canonicalizePrs(entry.prs))) {
+      const canonicalAttached = entry.attachedPrs.length > 0
+        ? this.canonicalizePrs(entry.attachedPrs)
+        : [];
+      const canonicalDetached = entry.detachedPrs.length > 0
+        ? this.canonicalizePrs(entry.detachedPrs)
+        : [];
+      for (const sha of publishedPrCommitShas([
+        ...canonicalAttached,
+        ...canonicalDetached,
+      ])) {
         accepted.add(sha);
       }
+      if (canonicalAttached.length > 0) {
+        attachedPrs.push(...canonicalAttached);
+      }
     }
-    return [...accepted];
+    return {
+      acceptedPushedCommitShas: [...accepted],
+      openPrBaseHints: openPrBaseHints(attachedPrs),
+    };
+  }
+
+  private getPublishedPrCommitShasForWorktree(worktreePath: string): string[] {
+    return this.getWorktreePrHints(worktreePath).acceptedPushedCommitShas;
   }
 
   private applyCachedWorktreeWorkingState(
@@ -3395,6 +4142,11 @@ class DesktopAppServerService {
     return this.directoryGitStatus.writeDirectoryGitStatusEntry(params);
   }
 
+  forgetDirectoryGitStatus(directoryKey: string): void {
+    this.directoryGitStatus.forgetDirectoryStatus(directoryKey);
+    this.lastDirectoriesByKey.delete(directoryKey);
+  }
+
   /**
    * The registry owns the cache both refresh lanes read. This window's lane
    * used to keep a second copy, loaded exactly once and never re-read, so a
@@ -3426,11 +4178,13 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     let scheduled = 0;
     for (const worktreePath of worktreePaths) {
+      const { acceptedPushedCommitShas, openPrBaseHints } =
+        this.getWorktreePrHints(worktreePath);
       if (registry.scheduleWorktreeGitWorkingStateRefresh({
         worktreePath,
         ...(params.userAction ? { userAction: true } : {}),
-        acceptedPushedCommitShas:
-          this.getPublishedPrCommitShasForWorktree(worktreePath),
+        acceptedPushedCommitShas,
+        ...(openPrBaseHints.length > 0 ? { openPrBaseHints } : {}),
       })) {
         scheduled += 1;
       }
@@ -3622,11 +4376,15 @@ class DesktopAppServerService {
   }
 
   handleAgentEventForPrAttachments(event: AgentEvent): void {
+    if (event.notification.method === "thread/started" && event.notification.params.navigationChanged === false) return;
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     if (event.notification.method === "thread/archived") {
-      this.setThreadPrAttachment(buildThreadIdentityKey(event.backend, event.notification.params.threadId), undefined);
+      const key = buildThreadIdentityKey(event.backend, event.notification.params.threadId);
+      this.setThreadPrAttachment(key, undefined);
+      this.parkedPrWorkspaceKeys.delete(key);
     }
     if (["navigation/providerThreads/refreshed", "thread/started", "thread/archived", "thread/unarchived",
+      "thread/settled/updated", "thread/lock/updated", "thread/pin/added", "thread/snooze/updated",
       "navigation/threadDirectories/updated", "navigation/directory/removed", "thread/parent/set", "thread/parent/cleared",
       "thread/branch/updated"].includes(event.notification.method)) {
       if (this.ownerNavigationActive) void this.refreshOwnerNavigationMetadata().catch((error) => {
@@ -3635,7 +4393,7 @@ class DesktopAppServerService {
       return;
     }
     if (event.notification.method !== "thread/pullRequests/updated") return;
-    this.ownerNavigationMetadataVersion += 1;
+    this.invalidateOwnerNavigationMetadata();
     const params = event.notification.params as {
       threadId: string;
       prs: PrSummary[];
@@ -3653,7 +4411,60 @@ class DesktopAppServerService {
     });
   }
 
+  private workflows?: WorkflowService;
+
+  async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
+    if (!this.workflows) throw new Error("Workflows require an active profile.");
+    return this.workflows.desktop(request);
+  }
+
+  private async runMergeConflictWorkflow(input: MergeConflictDispatch): Promise<string | null> {
+    if (!this.workflows) throw new Error("Workflow service unavailable");
+    const pr = this.prStatusRegistry.get(input.prKey)?.pr;
+    const event = pr && this.forgeDelivery(input, pr, "merge-conflict", input.canAdmit);
+    if (!event) throw new Error("The conflict workflow binding changed.");
+    const settings = getDesktopSettingsService().resolveMergeConflictWorkflow();
+    return this.workflows.runConflict(input, settings, event);
+  }
+
+  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
+    if (!this.workflows) throw new Error("Dreaming requires an active profile.");
+    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
+  }
+
+  private startWorkflows() {
+    if (this.workflows || getAppStateMode() !== "active-profile") return;
+    const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
+    const registry = getDesktopBackendRegistry();
+    registry.assignedAgents = new DesktopAssignedAgents(registry);
+    this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
+      observeWorkflowCondition(actor, node,
+        (condition) => this.readDependencyThread(condition),
+        canonicalize,
+        async () => {
+          const cwd = await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+          return cwd ? readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args)) : undefined;
+        }), (actor) => {
+      const registry = getDesktopBackendRegistry();
+      const key = this.threadForgeDirectoryKey(actor);
+      return Boolean(key && !registry.resolvePausedThreadProject(actor)
+        && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+        && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
+    }, canonicalize);
+    const automations = getDesktopAutomationService();
+    const schedules = this.workflows.schedules;
+    this.workflows.start({
+      available: () => automations.getSchedulingStatus().state === "active",
+      eventsEnabled: () => automations.workflowEventsEnabled(),
+      legacyConflict: () => getDesktopConfigStore().read("git")?.mergeConflictWorkflow,
+      inboundEnabled: () => getRbacPolicyService().isEnforcing(),
+      changed: () => automations.setWorkflowSchedules(schedules),
+    });
+    automations.setWorkflowSchedules(schedules);
+  }
+
   async startOwnerNavigation(): Promise<void> {
+    if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
     this.installCiDeploymentReviewer();
     // Continue After waits while a quiet restart's continuations go first.
@@ -3668,6 +4479,8 @@ class DesktopAppServerService {
     });
     // Gates read Forge Automation from memory; load it before polling starts.
     await this.hydrateProjectForgeAutomation();
+    if (!this.ownerNavigationActive) return;
+    this.startWorkflows();
     this.syncPrPollingSchedulerState();
     const state = getDesktopBackendRegistry().getStartupProviderRefreshStatus()?.state;
     if (state === "ready" || state === "degraded") {
@@ -3687,8 +4500,65 @@ class DesktopAppServerService {
     }
   }
 
-  private refreshOwnerNavigationMetadata(): Promise<void> {
+  private invalidateOwnerNavigationMetadata(): void {
     this.ownerNavigationMetadataVersion += 1;
+    this.ownerNavigationPrInventory?.supersede();
+  }
+
+  private readonly canUseAutomaticPrAttachment = ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }): boolean =>
+    !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(backend, threadId));
+
+  private readActiveOwnerNavigationThreads(index: NavigationQueryIndex, complete: boolean): NavigationSnapshot["threads"] {
+    const inSettled = navigationSettledThreadResolver(index);
+    const hasPartialPlacement = !complete && this.settledNavigationThreadKeys.size > 0;
+    const readPlacement = hasPartialPlacement ? createThreadSettlementReader(this.getOverlayStore()) : undefined;
+    const ancestryKnown = hasPartialPlacement ? navigationLocalAncestryKnown(index) : undefined;
+    const settled = complete ? new Set<string>() : new Set(this.settledNavigationThreadKeys);
+    const present = new Set<string>();
+    const active = index.threads.filter((thread) => {
+      const key = buildThreadIdentityKey(thread.source, thread.id);
+      present.add(key);
+      if (inSettled(thread)) {
+        settled.add(key);
+        return false;
+      }
+      if (settled.has(key) && (ancestryKnown?.(thread)
+        || readPlacement?.({ backend: thread.source, threadId: thread.id }) === "active")) settled.delete(key);
+      return !settled.has(key);
+    });
+    const previous = this.settledNavigationThreadKeys;
+    this.settledNavigationThreadKeys = settled;
+    const changed = previous.size !== settled.size || [...settled].some((key) => !previous.has(key));
+    if (changed && this.ownerNavigationDemandReady) {
+      for (const thread of index.threads) {
+        if (!thread.prAutoDispatchEnabled) continue;
+        const key = buildThreadIdentityKey(thread.source, thread.id);
+        if (settled.has(key) !== previous.has(key)) this.autoFixPlacementNotifications.add(key);
+      }
+    }
+    if (changed || !this.ownerNavigationDemandReady) {
+      this.autoFixEligibilityChanged = true;
+    }
+    this.ownerNavigationDemandReady = true;
+    for (const key of settled) {
+      if (previous.has(key)) continue;
+      const workspace = this.attachedPrsByThreadKey.get(key)?.workspace;
+      if (!this.parkedPrWorkspaceKeys.has(key)) {
+        this.parkedPrWorkspaceKeys.set(key, workspace && primaryCheckoutKey(workspace));
+      }
+      this.primaryPrThreadsByKey.set(key, []);
+      this.worktreePathByThreadKey.delete(key);
+      this.prRefreshContextByThreadKey.delete(key);
+      this.prDiscoveryAccessByThreadKey.delete(key);
+    }
+    if (complete) {
+      for (const key of this.parkedPrWorkspaceKeys.keys()) if (!present.has(key)) this.parkedPrWorkspaceKeys.delete(key);
+    }
+    return active;
+  }
+
+  private refreshOwnerNavigationMetadata(): Promise<void> {
+    this.invalidateOwnerNavigationMetadata();
     if (this.ownerNavigationMetadataRead) {
       return this.ownerNavigationMetadataAbort?.signal.aborted
         ? this.ownerNavigationMetadataRead.then(() => this.ownerNavigationActive ? this.refreshOwnerNavigationMetadata() : undefined)
@@ -3703,7 +4573,8 @@ class DesktopAppServerService {
       while (this.ownerNavigationActive) {
         const version = this.ownerNavigationMetadataVersion;
         const isCurrent = () => this.ownerNavigationActive && this.ownerNavigationMetadataVersion === version;
-        const index = await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-navigation-metadata", signal: abort.signal });
+        const index = await loadLocalNavigationQueryIndex({ backend: "all", callerReason: "owner-navigation-metadata",
+          useSavedStartupInventory: true, signal: abort.signal });
         if (!this.ownerNavigationActive) return;
         if (!isCurrent()) continue;
         if (index.coverage?.state === "checking") return;
@@ -3714,19 +4585,44 @@ class DesktopAppServerService {
         if (!isCurrent()) continue;
         // Polls address stored attachments by forge repository and number.
         // Branch and default-ref validation belongs to demand-driven reads.
-        this.seedPrStatusRegistryFromThreads(index.threads);
-        const canonical = this.applyCanonicalPrStatuses(index.threads);
         const complete = !index.coverage || index.coverage.state === "complete";
-        await this.rememberThreadPrAttachments(canonical.threads, {
-          replace: complete, isCurrent, inventoryDemand: { signal: abort.signal, priority: () => PR_METADATA_PRIORITY.background },
+        const active = this.readActiveOwnerNavigationThreads(index, complete);
+        this.seedPrStatusRegistryFromThreads(active);
+        const canonical = this.applyCanonicalPrStatuses(active);
+        const previous = this.ownerNavigationPrInventory;
+        const inventory = new AbortController();
+        const checkout = new AbortController();
+        const superseded = Promise.withResolvers<void>();
+        this.ownerNavigationPrInventory = {
+          abort: inventory,
+          supersede: () => {
+            superseded.resolve();
+            checkout.abort();
+          },
+        };
+        // Invalidation pauses queued work and lets the successor build its
+        // snapshot. Register its readers before releasing the old ones so
+        // required checkout reads and their existing evidence can carry over.
+        const attachments = this.rememberThreadPrAttachments(canonical.threads, {
+          replace: complete, isCurrent,
+          inventoryDemand: {
+            reusable: { signal: inventory.signal,
+              priority: () => isCurrent() ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.paused },
+            // Re-read changed workspace authority for the current generation.
+            checkout: { signal: AbortSignal.any([inventory.signal, checkout.signal]) },
+          },
         });
+        previous?.abort.abort();
+        await Promise.race([attachments, superseded.promise]);
         if (!isCurrent()) continue;
+        this.ownerNavigationPrInventory = undefined;
         const ownerThreads = this.applyPrimaryGitRepositories(canonical.threads);
         this.rememberPublishedPrimaryGitRepositories(ownerThreads, { replace: complete });
         await Promise.all([this.directoryGitStatus.loadDirectoryGitStatusCache(), this.loadThreadGitWorkingStateCache()]);
         if (!isCurrent()) continue;
         for (const directory of index.directories) this.lastDirectoriesByKey.set(directory.key, directory);
-        this.directoryGitStatus.startDirectoryGitStatusRefresh({ automatic: true, directories: index.directories, requestKey: "owner-navigation-metadata" });
+        this.directoryGitStatus.startDirectoryGitStatusRefresh({ automatic: true,
+          directories: navigationDirectoriesWithActiveDemand(index.directories, this.settledNavigationThreadKeys), requestKey: "owner-navigation-metadata" });
         this.rememberThreadWorktreePaths(ownerThreads);
         this.rememberThreadPrRefreshContexts(ownerThreads);
         for (const thread of ownerThreads) {
@@ -3745,17 +4641,31 @@ class DesktopAppServerService {
         });
         if (complete) {
           const live = new Set(canonical.threads.map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
-          for (const map of [this.prRefreshContextByThreadKey, this.worktreePathByThreadKey, this.publishedPrCommitsByThread, this.prDiscoveryAccessByThreadKey]) {
+          for (const map of [this.prRefreshContextByThreadKey, this.worktreePathByThreadKey, this.prDiscoveryAccessByThreadKey]) {
             for (const key of map.keys()) if (!live.has(key)) map.delete(key);
+          }
+          for (const key of [...this.publishedPrCommitsByThread.keys()]) {
+            if (!live.has(key)) this.removePublishedPrCommitsForThread(key);
           }
           const liveDirectories = new Set(index.directories.map((directory) => directory.key));
           for (const key of this.lastDirectoriesByKey.keys()) if (!liveDirectories.has(key)) this.lastDirectoriesByKey.delete(key);
         }
-        await this.getPrAutoDispatchCoordinator().resume();
+        const refreshAutoFixEligibility = this.autoFixEligibilityChanged;
+        this.autoFixEligibilityChanged = false;
+        if (this.autoFixPlacementNotifications.size) {
+          const changed = [...this.autoFixPlacementNotifications];
+          this.autoFixPlacementNotifications.clear();
+          await this.publishPrAutoFixStatesChanged(changed);
+        }
+        await this.getPrAutoDispatchCoordinator().resume(refreshAutoFixEligibility);
         if (isCurrent()) return;
       }
     })().catch((error: unknown) => { if (!abort.signal.aborted) throw error; }).finally(() => {
-      if (this.ownerNavigationMetadataRead === read) this.ownerNavigationMetadataRead = undefined;
+      if (this.ownerNavigationMetadataRead === read) {
+        this.ownerNavigationPrInventory?.abort.abort();
+        this.ownerNavigationPrInventory = undefined;
+        this.ownerNavigationMetadataRead = undefined;
+      }
     });
     this.ownerNavigationMetadataRead = read;
     return read;
@@ -3801,17 +4711,55 @@ class DesktopAppServerService {
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
+  private evictThreadPullRequestRefreshTarget(threadKey: string): void {
+    this.prRefreshContextByThreadKey.delete(threadKey);
+    this.prDiscoveryAccessByThreadKey.delete(threadKey);
+    this.prDiscoveryLastRefreshedAt.delete(threadKey);
+  }
+
   async refreshOwnedThreadPullRequests(
     request: RefreshOwnedThreadPullRequestsRequest,
   ): Promise<RefreshThreadPullRequestsResponse> {
     const backend = request.backend ?? "codex";
+    const provider = request.provider ?? DEFAULT_PULL_REQUEST_PROVIDER;
     const threadKey = buildThreadIdentityKey(backend, request.threadId);
     const [firstContext, ...remainingContexts] =
       this.prRefreshContextByThreadKey.get(threadKey) ?? [];
     if (!firstContext) {
-      throw new Error(
-        `No owner PR refresh context is available for ${threadKey}.`,
-      );
+      const threadInfo = getDesktopBackendRegistry().getThreadInfo({
+        backend,
+        threadId: request.threadId,
+      });
+      if (!threadInfo || threadInfo.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+        logDebug("refreshOwnedThreadPullRequests:skipped-missing-thread", {
+          backend,
+          threadId: request.threadId,
+          archived: Boolean(threadInfo?.archived),
+        });
+        return {
+          backend,
+          threadId: request.threadId,
+          provider,
+          ghAvailable: false,
+          prs: [],
+          refreshStarted: false,
+          skippedReason: "thread_not_found",
+        };
+      }
+      logDebug("refreshOwnedThreadPullRequests:skipped-no-context", {
+        backend,
+        threadId: request.threadId,
+      });
+      return {
+        backend,
+        threadId: request.threadId,
+        provider,
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      };
     }
     const refreshContext = async (
       context: ThreadPrRefreshContext,
@@ -3834,28 +4782,3831 @@ class DesktopAppServerService {
   private forgeCiClient?: ForgeCiClient;
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
+  private pullRequestArtifactsService?: PullRequestArtifactsService;
+
+  getCachedPrStatus(prKey: string): Readonly<Pick<PrStatusRegistryEntry, "pr" | "fetchedAt">> | undefined {
+    return this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
+  }
+
+  async readFactoryCachedPrStatus(prKey: string) {
+    if (this.prStatusRegistryLoaded) return this.getCachedPrStatus(prKey);
+    // Read one durable row without hydrating the registry or publishing status.
+    const key = this.prRepositoryAliases.canonicalizeKey(prKey);
+    const persisted = (await this.getOverlayStore().readPrStatusCache(key))[key];
+    const current = this.getCachedPrStatus(prKey);
+    if (this.prStatusRegistryLoaded || !persisted || key !== this.prRepositoryAliases.canonicalizeKey(prKey)
+      || (current && isStalePrStatus(current, persisted.pr, persisted.fetchedAt))) return current;
+    return persisted;
+  }
+
+  private async readFactoryCachedPrStatuses(prKeys: readonly string[]) {
+    const keys = prKeys.map((key) => this.prRepositoryAliases.canonicalizeKey(key));
+    const persisted = !this.prStatusRegistryLoaded && keys.length
+      ? await this.getOverlayStore().readPrStatusCache(keys) : undefined;
+    return new Map(prKeys.map((key, index) => {
+      let best = this.getCachedPrStatus(key);
+      const canonical = this.prRepositoryAliases.canonicalizeKey(key);
+      const stored = !this.prStatusRegistryLoaded && canonical === keys[index] ? persisted?.[canonical] : undefined;
+      if (stored && !(best && isStalePrStatus(best, stored.pr, stored.fetchedAt))) {
+        best = stored;
+      }
+      const transcriptCached = this.transcriptPrSubscriptions.getCachedStatus(canonical)
+        ?? (canonical !== key ? this.transcriptPrSubscriptions.getCachedStatus(key) : undefined);
+      if (transcriptCached && !(best && isStalePrStatus(best, transcriptCached.pr, transcriptCached.fetchedAt))) {
+        best = transcriptCached;
+      }
+      return [key, best];
+    }));
+  }
+
+  private async resolveFactoryProject(
+    directoryKey: string,
+    resolveSsh?: (host: string) => Promise<string | undefined>,
+    options?: { useCachedOrigin?: boolean; fallbackToCachedOriginOnThrottle?: boolean },
+  ): Promise<{ path: string; origin?: FactoryOrigin; remoteOnly?: boolean } | undefined> {
+    const tracked = getExistingDesktopConfigStore()?.read("factory").tracking?.[directoryKey];
+    const remoteRepo = parseRemoteFactoryProjectKey(directoryKey);
+    if (remoteRepo) {
+      if (tracked !== true) return undefined;
+      return {
+        path: "",
+        origin: { host: remoteRepo.host, owner: remoteRepo.owner, repo: remoteRepo.name },
+        remoteOnly: true,
+      };
+    }
+    const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
+    const directory = trackedFactoryPath(directoryKey, tracked, project);
+    if (!directory) return undefined;
+    if (options?.useCachedOrigin) {
+      return { path: directory, origin: await this.readCachedFactoryOrigin(directory, resolveSsh) };
+    }
+    try {
+      const origin = await readFactoryDeliveryRemote(directory, resolveSsh);
+      const previous = this.factoryOrigins.get(directory);
+      this.setCachedFactoryOrigin(directory, {
+        at: Date.now(),
+        origin: Promise.resolve(origin),
+        ...(previous?.linkedWorktree ? { linkedWorktree: previous.linkedWorktree } : {}),
+      });
+      return { path: directory, origin };
+    } catch (error) {
+      if (isGitLaunchCircuitOpenError(error) && options?.fallbackToCachedOriginOnThrottle) {
+        const cached = this.getFreshFactoryOriginEntry(directory);
+        if (cached) {
+          const origin = await cached.origin.catch(() => undefined);
+          if (origin) return { path: directory, origin };
+        }
+      }
+      throw error;
+    }
+  }
+
+  private factoryActionPorts() {
+    const policyReader = this.factoryPolicyReader;
+    return {
+      enabled: () => getDesktopSettingsService().isForgeEnabled("github"),
+      origin: async (key: string) => (await this.resolveFactoryProject(key))?.origin,
+      alwaysHumanPatterns: async (key: string) => {
+        const project = await this.resolveFactoryProject(key);
+        if (!project?.path) return undefined;
+        const { policy } = await policyReader.readDefaultBranchPolicy(project.path);
+        return policy.seats.alwaysHuman;
+      },
+      requestGithub: (...args: Parameters<ReturnType<typeof this.getForgeCiClient>["requestGithub"]>) =>
+        this.getForgeCiClient().requestGithub(...args),
+      merge: mergeFactoryGithubHead,
+      ready: (url: string) => new GithubPrFetcher().markPullRequestReady(url),
+      invalidate: (origin: GitHubRepoRef, number: number) => this.factoryForgeCache.invalidatePullRequest(origin, number),
+    };
+  }
+
+  async mergeFactoryPullRequest(request: FactoryMergeRequest) {
+    const result = await performFactoryPullRequestAction("merge", request, this.factoryActionPorts());
+    if (result.ok) {
+      // Await the fast local prStatusRegistry update so immediate renderer refreshes
+      // (`localRefreshNonce`) observe `lifecycleState: "merged"` without racing.
+      await this.recordFactoryMergedPullRequestStatus({
+        prUrl: request.prUrl,
+        headSha: result.headOid,
+      }).catch((error: unknown) => {
+        appServerLog.warn("Factory local PR merge status update failed", {
+          prNumber: result.prNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      void this.handleFactoryMergedPullRequest({
+        projectKey: request.projectKey,
+        prNumber: result.prNumber,
+        prUrl: request.prUrl,
+        headSha: result.headOid,
+        mergeCommitSha: result.mergeCommitSha,
+        source: "factory_merge",
+      }).catch((error: unknown) => {
+        appServerLog.warn("Factory post-merge continuation hook failed after merge", {
+          prNumber: result.prNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return result;
+  }
+
+  markFactoryPullRequestReady(request: FactoryPullRequestAction) {
+    return performFactoryPullRequestAction("ready", request, this.factoryActionPorts());
+  }
+
+  async listFactoryQueueSnoozes() {
+    return createFactoryQueueSnoozeStorage().list(Date.now());
+  }
+
+  async snoozeFactoryPullRequest(request: FactoryQueueSnoozeRequest) {
+    return createFactoryQueueSnoozeStorage().snooze({
+      repositoryKey: request.repositoryKey,
+      prNumber: request.prNumber,
+      headOid: request.headOid,
+      ...(request.snoozedUntil !== undefined ? { snoozedUntil: request.snoozedUntil } : {}),
+    });
+  }
+
+  async unsnoozeFactoryPullRequest(request: FactoryQueueUnsnoozeRequest) {
+    return {
+      removed: createFactoryQueueSnoozeStorage().unsnooze({
+        repositoryKey: request.repositoryKey,
+        prNumber: request.prNumber,
+      }),
+    };
+  }
+
+  async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {
+    const stored = getExistingDesktopConfigStore()?.read("factory").workflowLibrary;
+    return stored ?? { workflows: [], snippets: [], assignments: {} };
+  }
+
+  async saveFactoryWorkflowLibrary(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> {
+    await getDesktopSettingsService().writeConfigPatchTargeted({
+      factory: { workflowLibrary: library },
+    });
+    return await this.readFactoryWorkflowLibrary();
+  }
+
+  async listFactoryProjectSkills(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> {
+    const projectKey = request?.projectKey;
+    if (!projectKey || !projectKey.startsWith("directory:")) {
+      throw new Error("Select a local Factory project.");
+    }
+    const projectPath = projectKey.slice("directory:".length);
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    const harnesses: AppServerBackendKind[] = ["codex", "claude", "acp:antigravity"];
+    return await collectFactoryProjectSkills(
+      {
+        configuredHarnesses: () => harnesses,
+        listBackendSkills: async (backend, cwd) => {
+          if (!registry) return [];
+          const response = await registry.listSkills({ backend, cwd, cwds: [cwd], catalog: "skills" });
+          return response.data.flatMap((entry) => entry.skills ?? []);
+        },
+      },
+      projectKey,
+      projectPath,
+    );
+  }
+
+  private async hydrateFactoryLocalThreadSummaries(
+    threads: AppServerThreadSummary[],
+    registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
+    includeFactoryTurnCwd = false,
+  ): Promise<FactoryOwnershipThreadSummary[]> {
+    if (threads.length === 0) return [];
+    await this.loadPrStatusRegistry();
+    const overlayStore = this.getOverlayStore();
+    const threadIdsByBackend = new Map<AppServerBackendKind, Set<string>>();
+    for (const thread of threads) {
+      const ids = threadIdsByBackend.get(thread.source) ?? new Set<string>();
+      ids.add(thread.id);
+      threadIdsByBackend.set(thread.source, ids);
+    }
+    const overlayEntries = await Promise.all(
+      [...threadIdsByBackend.entries()].map(async ([backend, ids]) => [
+        backend,
+        await overlayStore.getThreadOverlayStates({ backend, threadIds: [...ids] }),
+      ] as const),
+    );
+    const overlaysByBackend = new Map(overlayEntries);
+    return threads.map((thread) => {
+      const overlay = overlaysByBackend.get(thread.source)?.[thread.id];
+      const threadKey = buildThreadIdentityKey(thread.source, thread.id);
+      const rawPrs = this.attachedPrsByThreadKey.get(threadKey)?.prs ?? overlay?.prs;
+      const prs = Array.isArray(rawPrs) && rawPrs.length > 0
+        ? this.canonicalizePrs(rawPrs)
+        : undefined;
+      const worktreePath = this.resolveThreadWorkingStatePath(thread);
+      const cached = worktreePath
+        ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+        : undefined;
+      return {
+        ...thread,
+        ...(includeFactoryTurnCwd ? { factoryTurnCwd: resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) } : {}),
+        ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
+        ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
+        ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
+        ...(prs ? { prs } : {}),
+        ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
+      } as FactoryOwnershipThreadSummary;
+    });
+  }
+
+  private factoryOwnershipObservation?: Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+  private factoryCachedPeerOwnershipObservation?: Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+
+  private readFactoryOwnershipObservation() {
+    const registry = getDesktopBackendRegistry();
+    return this.factoryOwnershipObservation ??= registry.listThreads({
+      callerReason: "factory-delivery-ownership", archived: false, enrichDirectories: true,
+      skipArchivedMetadataRefresh: true, requireComplete: true,
+    }).then((threads) => this.hydrateFactoryLocalThreadSummaries(threads, registry, true))
+      .then(indexFactoryOwnershipThreads)
+      .finally(() => { this.factoryOwnershipObservation = undefined; });
+  }
+
+  private readFactoryCachedPeerOwnershipObservation() {
+    return this.factoryCachedPeerOwnershipObservation ??= this.readFactoryFederatedThreads()
+      .then(indexFactoryOwnershipThreads)
+      .finally(() => { this.factoryCachedPeerOwnershipObservation = undefined; });
+  }
+
+  async readFactoryDeliveryRepoThreads(projectKey: string, localHostLabel: string) {
+    const registry = getDesktopBackendRegistry();
+    const [localIndex, cachedIndex, repositoryKey] = await Promise.all([
+      this.readFactoryOwnershipObservation(),
+      this.readFactoryCachedPeerOwnershipObservation(),
+      this.resolveCanonicalRepositoryKeyForProject(projectKey),
+    ]);
+    const federation = getExistingDesktopFederationRuntime();
+    const peers = federation?.connectedPeerTargets().filter((peer) =>
+      peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation")) ?? [];
+    const peerIds = new Set(peers.map((peer) => peer.target.instanceId));
+    const peerRows = federation && repositoryKey
+      ? await Promise.all(peers.map(async (peer) => {
+        const backend = federation.remoteBackend(peer.target);
+        const response = await backend.readFactoryPeerLocalItems?.(
+          { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
+        );
+        if (!response?.deliveryOwnership) {
+          throw new Error(`Cannot verify Factory thread ownership on ${peer.label}.`);
+        }
+        const threads = response.deliveryOwnership[repositoryKey];
+        if (response.truncated || !Array.isArray(threads)) {
+          throw new Error(`Factory thread ownership inventory from ${peer.label} is incomplete.`);
+        }
+        return threads.map((thread) => {
+          const ref = parseThreadUrl(thread.threadRef);
+          if (!ref?.backend || ref.instanceId) throw new Error("Invalid owner thread reference in Factory inventory.");
+          return {
+            ...thread,
+            threadRef: buildThreadUrl({ backend: ref.backend, threadId: ref.threadId, instanceId: peer.target.instanceId }),
+            hostLabel: peer.shortLabel ?? peer.label,
+          };
+        });
+      })) : [];
+    const visible = projectFactoryRepoThreads({
+      projectKey, repositoryKey, localHostLabel,
+      threads: [...localIndex(projectKey, repositoryKey), ...cachedIndex(projectKey, repositoryKey).filter((thread) => {
+        const target = thread.federation?.ref.target;
+        return !repositoryKey || target?.scope !== "remote" || !peerIds.has(target.instanceId);
+      })],
+      hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
+    });
+    return [...visible, ...peerRows.flat()];
+  }
+
+  private async readLocalOnlyFactoryItems(
+    projectKeys: readonly string[],
+    options?: {
+      repoKeyByProjectKey?: ReadonlyMap<string, string>;
+      includeLegacyFederatedPeerIds?: ReadonlySet<string>;
+      effectivePoliciesByProjectKey?: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>;
+    },
+  ): Promise<FactoryLocalItem[]> {
+    if (projectKeys.length === 0) return [];
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    const workflowRunStore = createFactoryWorkflowRunStorage();
+    let continuationByThreadKey = new Map<string, ReturnType<ReturnType<typeof createFactoryThreadContinuationStorage>["list"]>[number]>();
+    try {
+      const continuationStore = createFactoryThreadContinuationStorage();
+      continuationByThreadKey = new Map(
+        continuationStore.list(2000).map((record) => [`${record.backend}:${record.threadId}`, record]),
+      );
+    } catch {
+      continuationByThreadKey = new Map();
+    }
+    const openTodosByThreadKey = new Map<string, ThreadTodo[]>();
+    try {
+      const todoStore = createThreadTodoStorage();
+      for (const todo of todoStore.list({ status: "open", limit: 2000 })) {
+        const key = `${todo.backend}:${todo.threadId}`;
+        const bucket = openTodosByThreadKey.get(key);
+        if (bucket) bucket.push(todo);
+        else openTodosByThreadKey.set(key, [todo]);
+      }
+    } catch {
+      // Storage may be unavailable before owner state initializes.
+    }
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+    const effectivePolicies = options?.effectivePoliciesByProjectKey
+      ?? await this.readEffectiveFactoryProjectPolicies(projectKeys, { allowUntrackedProjects: true });
+    const localBases = new Map<string, string | undefined>();
+    const localPaths = new Map<string, string>();
+    const deliveryRemotes = new Map<string, string>();
+    const landingWarnings = new Map<string, Promise<string | undefined>>();
+    for (const projectKey of projectKeys) {
+      const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
+      if (!project?.path) continue;
+      if (project.origin) {
+        deliveryRemotes.set(projectKey, project.origin.remoteName ?? "origin");
+        continue;
+      }
+      const ref = await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
+      localBases.set(projectKey, ref);
+      localPaths.set(projectKey, project.path);
+    }
+    const deliveryBase = (projectKey: string) => {
+      const remote = deliveryRemotes.get(projectKey);
+      return remote ? factoryDeliveryPolicyBranch(effectivePolicies.get(projectKey)?.source, remote) : undefined;
+    };
+
+    return await collectFactoryLocalItems(
+      {
+        listThreads: async () => {
+          const localThreads = registry
+            ? await registry.listThreads({ callerReason: "factory-local-items", enrichDirectories: true })
+            : [];
+          const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry);
+          if (!options?.includeLegacyFederatedPeerIds || options.includeLegacyFederatedPeerIds.size === 0) {
+            return withGit;
+          }
+          const legacyPeers = options.includeLegacyFederatedPeerIds;
+          const federated = (await this.readFactoryFederatedThreads()).filter((thread) => {
+            const target = thread.federation?.ref.target;
+            return target?.scope === "remote" && legacyPeers.has(target.instanceId);
+          });
+          return [...withGit, ...federated];
+        },
+        hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+        isLiveReviewRunning: (identity) => {
+          if (!registry) return false;
+          for (const live of registry.reviewsInProgress()) {
+            if (live.parentBackend === identity.backend && live.parentThreadId === identity.threadId) {
+              return true;
+            }
+          }
+          return false;
+        },
+        iterateThreadReviews: (identity) => {
+          try {
+            const store = (reviews ??= createThreadReviewStorage());
+            return typeof store?.iterate === "function" ? store.iterate({ ...identity, status: "all" }) : [];
+          } catch {
+            return [];
+          }
+        },
+        readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+        readContinuationRecord: (backend, threadId) => continuationByThreadKey.get(`${backend}:${threadId}`),
+        listOpenThreadTodos: (identity) => openTodosByThreadKey.get(`${identity.backend}:${identity.threadId}`) ?? [],
+        readWorkflowLibrary: () => library,
+        isLocalOnly: (projectKey) => localBases.has(projectKey),
+        localBaseRef: (projectKey) => localBases.get(projectKey),
+        readDeliveryBaseBranch: deliveryBase,
+        readLandingWarning: (projectKey, baseRef) => {
+          const existing = landingWarnings.get(projectKey);
+          if (existing) return existing;
+          const pending = readLocalDeliveryTargetWarning(localPaths.get(projectKey)!, baseRef)
+            .catch(() => "Factory could not confirm the local target checkout.");
+          landingWarnings.set(projectKey, pending);
+          return pending;
+        },
+        readRepoWorkflow: (projectKey) => {
+          const workflow = effectivePolicies.get(projectKey)?.workflow;
+          return workflow && workflow.steps.length > 0 ? workflow : undefined;
+        },
+        readProjectAutopilotMode: (projectKey) => {
+          const mode = this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode;
+          if (mode !== "semi_auto" && mode !== "enforce") return mode;
+          return hasFactoryAutomaticWorkflowGrant(projectKey, factoryConfig)
+            && (localBases.has(projectKey) || deliveryBase(projectKey)) ? mode : "observe";
+        },
+        readProjectAutoContinueAfterMerge: (projectKey) =>
+          this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autoContinueAfterMerge,
+        projectLabel: (projectKey) => {
+          const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
+          return path.basename(folder) || folder;
+        },
+        repositoryKey: (projectKey) => options?.repoKeyByProjectKey?.get(projectKey),
+      },
+      projectKeys,
+    );
+  }
+
+  async readFactoryPeerLocalItemsForFederation(
+    request: FactoryPeerLocalItemsRequest,
+  ): Promise<FactoryPeerLocalItemsResponse> {
+    if (!request.repositoryKeys.length) return { items: [], ...(request.deliveryOwnership ? { deliveryOwnership: {} } : {}) };
+    const projectRead = this.listLocalFactoryProjects(true);
+    const projects = await (request.deliveryOwnership ? projectRead : projectRead.catch(() => [] as FactoryProjectOption[]));
+    const matched = matchOwnerProjectsByRepositoryKeys(projects, request.repositoryKeys);
+    if (request.deliveryOwnership) {
+      const deliveryOwnership: NonNullable<FactoryPeerLocalItemsResponse["deliveryOwnership"]> = Object.fromEntries(
+        request.repositoryKeys.map((repositoryKey) => [repositoryKey, []]),
+      );
+      const localIndex = await this.readFactoryOwnershipObservation();
+      const registry = getDesktopBackendRegistry();
+      const byRepo = new Map<string, Map<string, NonNullable<FactoryPeerLocalItemsResponse["deliveryOwnership"]>[string][number]>>();
+      let count = 0;
+      const registered = new Set(matched.values());
+      const targets = [...matched.entries(), ...request.repositoryKeys
+        .filter((repositoryKey) => !registered.has(repositoryKey))
+        .map((repositoryKey): [string, string] => [`repo:${repositoryKey}`, repositoryKey])];
+      for (const [projectKey, repositoryKey] of targets) {
+        const byThread = byRepo.get(repositoryKey) ?? new Map();
+        byRepo.set(repositoryKey, byThread);
+        for (const thread of projectFactoryRepoThreads({
+          projectKey, repositoryKey, localHostLabel: "This machine",
+          threads: localIndex(projectKey, repositoryKey),
+          hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
+        })) {
+          const existing = byThread.get(thread.threadRef);
+          if (existing) {
+            if (!existing.adoptionAllowed && thread.adoptionAllowed) byThread.set(thread.threadRef, thread);
+            continue;
+          }
+          if (count >= FACTORY_PEER_LOCAL_ITEMS_LIMIT) return { items: [], deliveryOwnership, truncated: true };
+          byThread.set(thread.threadRef, thread);
+          count += 1;
+        }
+      }
+      for (const [repositoryKey, byThread] of byRepo) deliveryOwnership[repositoryKey] = [...byThread.values()];
+      return { items: [], deliveryOwnership };
+    }
+    if (matched.size === 0) return { items: [] };
+    const allItems = await this.readLocalOnlyFactoryItems([...matched.keys()], {
+      repoKeyByProjectKey: matched,
+    });
+    const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
+    return {
+      items: truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
+  async readFactoryLocalItems(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> {
+    const projectKeys = Array.isArray(request?.projectKeys)
+      ? request.projectKeys.filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key))
+      : [];
+    if (projectKeys.length === 0) return [];
+
+    const localProjectKeys = projectKeys.filter((key) => key.startsWith("directory:"));
+    const remoteProjectKeys = projectKeys.filter((key) => isRemoteFactoryProjectKey(key));
+    const localProjectSet = new Set(localProjectKeys);
+    const knownProjects = localProjectKeys.length > 0
+      ? await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[])
+      : [];
+    const viewerProjectsByRepoKey = new Map<string, { projectKey: string; projectLabel: string }>();
+    const repoKeyByProjectKey = new Map<string, string>();
+    for (const project of knownProjects) {
+      if (!localProjectSet.has(project.key)) continue;
+      const canonicalKeys = collectCanonicalRepositoryKeys(project);
+      if (canonicalKeys.length === 0) continue;
+      repoKeyByProjectKey.set(project.key, canonicalKeys[0]!);
+      for (const repoKey of canonicalKeys) {
+        if (!viewerProjectsByRepoKey.has(repoKey)) {
+          viewerProjectsByRepoKey.set(repoKey, {
+            projectKey: project.key,
+            projectLabel: project.label,
+          });
+        }
+      }
+    }
+    // Resolve any requested local projectKey whose origin wasn't cached in listLocalFactoryProjects yet.
+    const unresolvedKeys = localProjectKeys.filter((key) => !repoKeyByProjectKey.has(key));
+    if (unresolvedKeys.length > 0) {
+      await Promise.all(
+        unresolvedKeys.map(async (projectKey) => {
+          const resolved = await this.resolveFactoryProject(projectKey, undefined, {
+            useCachedOrigin: true,
+            fallbackToCachedOriginOnThrottle: true,
+          }).catch(() => undefined);
+          if (!resolved?.origin) return;
+          const repoKey = normalizeCanonicalRepositoryKey(
+            `${resolved.origin.host}/${resolved.origin.owner}/${resolved.origin.repo}`,
+          );
+          if (!repoKey) return;
+          repoKeyByProjectKey.set(projectKey, repoKey);
+          if (!viewerProjectsByRepoKey.has(repoKey)) {
+            const folder = projectKey.slice("directory:".length);
+            viewerProjectsByRepoKey.set(repoKey, {
+              projectKey,
+              projectLabel: path.basename(folder) || folder,
+            });
+          }
+        }),
+      );
+    }
+    for (const projectKey of remoteProjectKeys) {
+      const parsed = parseRemoteFactoryProjectKey(projectKey);
+      if (!parsed) continue;
+      repoKeyByProjectKey.set(projectKey, parsed.repositoryKey);
+      if (!viewerProjectsByRepoKey.has(parsed.repositoryKey)) {
+        viewerProjectsByRepoKey.set(parsed.repositoryKey, {
+          projectKey,
+          projectLabel: parsed.name,
+        });
+      }
+    }
+
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const factoryPeers = connectedPeers.filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
+        && peer.capabilities.includes("thread_navigation"),
+    );
+    const legacyPeerIds = new Set(
+      connectedPeers
+        .filter((peer) => !peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY))
+        .map((peer) => peer.target.instanceId),
+    );
+    const requestedRepoKeys = [...viewerProjectsByRepoKey.keys()];
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const effectivePolicies = await this.readEffectiveFactoryProjectPolicies(projectKeys, {
+      allowUntrackedProjects: true,
+    });
+    const viewerContinuationPolicyByRepoKey = new Map<string, {
+      autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+      autoContinueAfterMerge: boolean;
+    }>();
+    for (const [repoKey, viewerProject] of viewerProjectsByRepoKey.entries()) {
+      viewerContinuationPolicyByRepoKey.set(
+        repoKey,
+        this.resolveContinuationPolicyFromMap(viewerProject.projectKey, effectivePolicies, factoryConfig),
+      );
+    }
+
+    const [localItems, peerBuckets] = await Promise.all([
+      localProjectKeys.length > 0
+        ? this.readLocalOnlyFactoryItems(localProjectKeys, {
+            repoKeyByProjectKey,
+            effectivePoliciesByProjectKey: effectivePolicies,
+            ...(legacyPeerIds.size > 0 ? { includeLegacyFederatedPeerIds: legacyPeerIds } : {}),
+          })
+        : Promise.resolve([] as FactoryLocalItem[]),
+      federation && requestedRepoKeys.length > 0 && factoryPeers.length > 0
+        ? Promise.all(
+          factoryPeers.map(async (peer) => {
+            try {
+              const backend = federation.remoteBackend(peer.target);
+              if (!backend.readFactoryPeerLocalItems) return [];
+              const response = await backend.readFactoryPeerLocalItems(
+                { repositoryKeys: requestedRepoKeys },
+                { deadlineAt: Date.now() + 8_000 },
+              );
+              return remapPeerLocalItemsForViewer({
+                items: response.items ?? [],
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                peerStatus: "connected",
+                viewerProjectsByRepoKey,
+                viewerContinuationPolicyByRepoKey,
+              });
+            } catch {
+              return [];
+            }
+          }),
+        )
+        : Promise.resolve([] as FactoryLocalItem[][]),
+    ]);
+
+    const merged: FactoryLocalItem[] = [];
+    const seen = new Set<string>();
+    for (const item of [...localItems, ...peerBuckets.flat()]) {
+      if (seen.has(item.key)) continue;
+      seen.add(item.key);
+      merged.push(item);
+    }
+    this.scheduleAutoEligibleContinuationDispatches(merged);
+    this.scheduleAutomaticFactorySteps(localItems);
+    return merged;
+  }
+
+  private async resolveOwnedFactoryProjectContext(
+    directoryKey: string,
+    fallbackWorktreePath?: string,
+  ): Promise<{ path: string; origin?: FactoryOrigin } | undefined> {
+    const tracked = await this.resolveFactoryProject(directoryKey).catch(() => undefined);
+    if (tracked?.path && tracked.origin) {
+      return tracked;
+    }
+    const knownProjects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const matched = knownProjects.find((candidate) => candidate.key === directoryKey);
+    const trustedPath = tracked?.path
+      ?? matched?.path
+      ?? (fallbackWorktreePath && path.isAbsolute(fallbackWorktreePath) ? fallbackWorktreePath : undefined);
+    if (!trustedPath) return undefined;
+    const origin = await readFactoryDeliveryRemote(trustedPath).catch(() => undefined);
+    return { path: trustedPath, origin };
+  }
+
+  private resolveContinuationPolicyFromMap(
+    projectKey: string,
+    effectivePolicies: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>,
+    factoryConfig = getExistingDesktopConfigStore()?.read("factory"),
+  ): {
+    autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  } {
+    const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
+    const effective = effectivePolicies.get(projectKey);
+    if (effective?.autopilot) {
+      return {
+        autopilotMode: effective.autopilot.mode,
+        autoContinueAfterMerge: effective.autopilot.autoContinueAfterMerge === true,
+      };
+    }
+    return {
+      autopilotMode: localPolicy?.autopilotMode ?? "off",
+      autoContinueAfterMerge: localPolicy?.autoContinueAfterMerge === true,
+    };
+  }
+
+  private async readEffectiveFactoryProjectPolicies(
+    projectKeys: readonly string[],
+    options?: {
+      allowUntrackedProjects?: boolean;
+      pathByProjectKey?: ReadonlyMap<string, string>;
+    },
+  ): Promise<Map<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>> {
+    const map = new Map<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>();
+    const uniqueKeys = [...new Set(projectKeys)];
+    if (uniqueKeys.length === 0) return map;
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    let knownProjectPaths: Map<string, string> | undefined;
+    const resolveUntrackedPath = async (projectKey: string): Promise<string | undefined> => {
+      const explicit = options?.pathByProjectKey?.get(projectKey);
+      if (explicit) return explicit;
+      if (!knownProjectPaths) {
+        const known = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+        knownProjectPaths = new Map(known.map((candidate) => [candidate.key, candidate.path]));
+      }
+      return knownProjectPaths.get(projectKey);
+    };
+    await Promise.all(
+      uniqueKeys.map(async (projectKey) => {
+        try {
+          const tracked = await this.resolveFactoryProject(projectKey).catch(() => undefined);
+          const projectPath = tracked?.path
+            ?? (options?.allowUntrackedProjects ? await resolveUntrackedPath(projectKey) : undefined);
+          if (!projectPath) return;
+          const localRef = tracked && !tracked.origin ? await readFactoryLocalBaseRef(localDeliveryGit, projectPath).catch(() => undefined) : undefined;
+          const selection = tracked?.origin ? { remote: tracked.origin.remoteName ?? "origin" } : localRef;
+          const parsed = selection
+            ? await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath, selection)
+            : await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
+          const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
+          const resolved = parsed.policy?.source
+            ? effectiveFactoryPolicy(parsed, localPolicy)
+            : parsed;
+          if (resolved.policy) {
+            map.set(projectKey, resolved.policy);
+          }
+        } catch {
+          // Ignore unreadable repo policies; profile-local config remains fallback.
+        }
+      }),
+    );
+    return map;
+  }
+
+  private async readEffectiveFactoryContinuationPolicy(projectKey: string): Promise<{
+    autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  }> {
+    const policies = await this.readEffectiveFactoryProjectPolicies([projectKey], {
+      allowUntrackedProjects: true,
+    });
+    return this.resolveContinuationPolicyFromMap(projectKey, policies);
+  }
+
+  private async readRepoFactoryWorkflows(
+    projectKeys: readonly string[],
+    options?: {
+      allowUntrackedProjects?: boolean;
+      pathByProjectKey?: ReadonlyMap<string, string>;
+    },
+  ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
+    const policies = await this.readEffectiveFactoryProjectPolicies(projectKeys, options);
+    const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
+    for (const [projectKey, policy] of policies.entries()) {
+      if (policy.workflow && policy.workflow.steps.length > 0) {
+        map.set(projectKey, policy.workflow);
+      }
+    }
+    return map;
+  }
+
+  private async settleFactoryWorkflowRunForThread(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    options?: { turnFailed?: { message?: string } },
+  ): Promise<void> {
+    try {
+      const workflowRunStore = createFactoryWorkflowRunStorage();
+      const existing = workflowRunStore.get(identity.backend, identity.threadId);
+      if (!existing?.running) return;
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        registry = undefined;
+      }
+      let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+      const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+      const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+      const localThreads = registry
+        ? await registry.listThreads({ callerReason: "factory-local-settle", enrichDirectories: true })
+        : [];
+      const hydratedLocal = await hydrateRetainedThreadOverlayData(this.getOverlayStore(), localThreads);
+      const threadSummaries = hydratedLocal.map((thread) => {
+        const worktreePath = this.resolveThreadWorkingStatePath(thread);
+        const cached = worktreePath
+          ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+          : undefined;
+        return {
+          ...thread,
+          ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
+        } as unknown as NavigationThreadSummary;
+      });
+      const settlingThread = threadSummaries.find(
+        (candidate) => candidate.source === identity.backend && candidate.id === identity.threadId,
+      );
+      const settlingProjectKey = settlingThread ? normalizeFactoryLocalProjectKey(settlingThread) : undefined;
+      const pathByProjectKey = new Map<string, string>();
+      if (settlingProjectKey && settlingThread?.linkedDirectories[0]?.path) {
+        pathByProjectKey.set(settlingProjectKey, settlingThread.linkedDirectories[0].path);
+      }
+      const workflowKeys = [
+        ...Object.entries(factoryConfig?.tracking ?? {})
+          .filter(([, tracked]) => Boolean(tracked))
+          .map(([key]) => key),
+        ...(settlingProjectKey ? [settlingProjectKey] : []),
+      ];
+      const effectivePolicies = await this.readEffectiveFactoryProjectPolicies(workflowKeys, {
+        allowUntrackedProjects: true,
+        pathByProjectKey,
+      });
+
+      await settleFactoryWorkflowRun(
+        {
+          listThreads: async () => threadSummaries,
+          hasActiveTurn: (id) => registry?.getActiveTurnForThread(id) !== undefined,
+          isLiveReviewRunning: (id) => {
+            if (!registry) return false;
+            for (const live of registry.reviewsInProgress()) {
+              if (live.parentBackend === id.backend && live.parentThreadId === id.threadId) {
+                return true;
+              }
+            }
+            return false;
+          },
+          iterateThreadReviews: (id) => {
+            try {
+              const store = (reviews ??= createThreadReviewStorage());
+              return typeof store?.iterate === "function" ? store.iterate({ ...id, status: "all" }) : [];
+            } catch {
+              return [];
+            }
+          },
+          readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+          saveWorkflowRun: (run) => {
+            workflowRunStore.upsert(run);
+          },
+          readWorkflowLibrary: () => library,
+          readRepoWorkflow: (projectKey) => {
+            const workflow = effectivePolicies.get(projectKey)?.workflow;
+            return workflow && workflow.steps.length > 0 ? workflow : undefined;
+          },
+          readProjectAutopilotMode: (projectKey) =>
+            this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode,
+          projectLabel: (projectKey) => {
+            const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
+            return path.basename(folder) || folder;
+          },
+        },
+        identity,
+        options,
+      );
+    } catch {
+      // Never throw out of background turn/review settlement.
+    }
+  }
+
+  private resolveRemoteFactoryPeer(instanceId: string) {
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) {
+      throw new Error("Federation runtime is unavailable.");
+    }
+    const localId = federation.knownLocalInstanceId();
+    if (localId && instanceId === localId) {
+      return undefined;
+    }
+    const peer = federation.connectedPeerTargets().find((candidate) => candidate.target.instanceId === instanceId);
+    if (!peer) {
+      throw new Error("The owning machine is offline. Reconnect it to run Factory workflow actions.");
+    }
+    if (!peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)) {
+      throw new Error(`${peer.shortLabel ?? peer.label} needs an update to support remote Factory workflow actions.`);
+    }
+    if (!peer.capabilities.includes("turn_control")) {
+      throw new Error(`${peer.shortLabel ?? peer.label} does not allow turn control for remote Factory actions.`);
+    }
+    return { federation, peer };
+  }
+
+  private async resolveOwnedLocalItemForAction(
+    candidateProjectKey: string,
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<FactoryLocalItem | undefined> {
+    if (candidateProjectKey.startsWith("directory:")) {
+      const direct = await this.readLocalOnlyFactoryItems([candidateProjectKey]);
+      const found = direct.find((candidate) => candidate.backend === backend && candidate.threadId === threadId);
+      if (found) return found;
+    }
+    // Security & cross-machine resilience: resolve the thread's real local project from our own registry.
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      return undefined;
+    }
+    const threads = await registry.listThreads({ callerReason: "factory-local-action", enrichDirectories: true });
+    const thread = threads.find((candidate) => candidate.source === backend && candidate.id === threadId);
+    if (!thread) return undefined;
+    const ownedProjectKey = normalizeFactoryLocalProjectKey(thread as unknown as NavigationThreadSummary);
+    if (!ownedProjectKey) return undefined;
+    const items = await this.readLocalOnlyFactoryItems([ownedProjectKey]);
+    return items.find((candidate) => candidate.backend === backend && candidate.threadId === threadId);
+  }
+
+  async openFactoryLocalPullRequestForOwner(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    authorize?: (headOid: string) => Promise<void>,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    if (this.openingFactoryPullRequests.has(key)) throw new Error("Factory is already opening a pull request for this thread.");
+    this.openingFactoryPullRequests.add(key);
+    try {
+      return await this.openFactoryPullRequestFromWorktree(request, authorize);
+    } finally {
+      this.openingFactoryPullRequests.delete(key);
+    }
+  }
+
+  private async openFactoryPullRequestFromWorktree(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    authorize?: (headOid: string) => Promise<void>,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    const candidateProjectKey = request.ownerProjectKey ?? request.projectKey;
+    const item = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
+    if (!item) {
+      throw new Error("This local thread is no longer eligible in Factory.");
+    }
+    if (item.peer) {
+      throw new Error(`This thread runs on ${item.peer.instanceLabel}. Open the pull request from that host.`);
+    }
+    if (!item.worktreePath) {
+      throw new Error("This local thread has no local checkout path.");
+    }
+    const ownedProjectKey = item.ownerProjectKey ?? item.projectKey;
+    const project = authorize ? await this.resolveFactoryProject(ownedProjectKey)
+      : await this.resolveOwnedFactoryProjectContext(ownedProjectKey, item.worktreePath);
+    const origin = project?.origin;
+    if (!origin) {
+      throw new Error("This project has no confirmed GitHub origin.");
+    }
+    const cwd = item.worktreePath;
+    const rebaseRequired = Boolean(item.plan.some((entry) => entry.step.kind === "rebase" && entry.step.enabled !== false));
+
+    return await openFactoryLocalPullRequest(
+      {
+        authorize: authorize ? async (headOid) => {
+          await authorize(headOid);
+          await this.assertFactoryPublicationPolicy(ownedProjectKey, cwd, origin, item.baseBranch, request.draft === true);
+        } : undefined,
+        resolveWorktree: async () => ({
+          cwd,
+          origin,
+          remoteName: origin.remoteName,
+          title: item.title,
+          baseBranch: item.baseBranch,
+          badges: item.badges,
+          rebaseRequired,
+        }),
+        requestGithub: (...args) => this.getForgeCiClient().requestGithub(...args),
+        attachPullRequest: async (attached) => {
+          await getDesktopBackendRegistry().attachThreadPullRequest({
+            backend: attached.backend,
+            threadId: attached.threadId,
+            url: attached.prUrl,
+          });
+        },
+        clearWorkflowRun: (backend, threadId) => {
+          const store = createFactoryWorkflowRunStorage();
+          if (store.get(backend, threadId)) {
+            store.delete(backend, threadId);
+          }
+        },
+      },
+      { ...request, projectKey: ownedProjectKey },
+    );
+  }
+
+  async openFactoryLocalPullRequest(
+    request: FactoryOpenLocalPrRequestPayload,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    if (request.instanceId) {
+      const remote = this.resolveRemoteFactoryPeer(request.instanceId);
+      if (remote) {
+        const remoteBackend = remote.federation.remoteBackend(remote.peer.target);
+        if (!remoteBackend.openFactoryLocalPullRequest) {
+          throw new Error(`${remote.peer.shortLabel ?? remote.peer.label} does not support remote Factory PR creation.`);
+        }
+        const { instanceId: _ignored, ...wireRequest } = request;
+        return await remoteBackend.openFactoryLocalPullRequest({
+          ...wireRequest,
+          projectKey: request.ownerProjectKey ?? request.projectKey,
+        });
+      }
+    }
+    const { instanceId: _ignored, ...ownerRequest } = request;
+    return await this.openFactoryLocalPullRequestForOwner(ownerRequest);
+  }
+
+  async advanceFactoryLocalStepForOwner(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    automatic?: { headOid: string; draft?: boolean },
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    if (this.runningFactoryWorkflowSteps.has(key)) throw new Error("A Factory workflow step is already running for this thread.");
+    this.runningFactoryWorkflowSteps.add(key);
+    try {
+      return await this.advanceOwnedWorkflowStep(request, automatic);
+    } finally {
+      this.runningFactoryWorkflowSteps.delete(key);
+    }
+  }
+
+  private async assertFactoryPublicationPolicy(projectKey: string, cwd: string, expected: FactoryOrigin, baseBranch: string, draft: boolean) {
+    const origin = await readFactoryDeliveryRemote(cwd);
+    const remote = expected.remoteName ?? "origin";
+    if (!origin || (origin.remoteName ?? "origin") !== remote || origin.host !== expected.host
+      || origin.owner.toLowerCase() !== expected.owner.toLowerCase() || origin.repo.toLowerCase() !== expected.repo.toLowerCase()) {
+      throw new FactoryWorkflowAuthorityChanged("The Factory delivery remote changed. Refresh the workflow before opening a pull request.");
+    }
+    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(cwd, { remote });
+    const config = getExistingDesktopConfigStore()?.read("factory");
+    const policy = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[projectKey]).policy;
+    const library = config?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+    const { steps } = resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow);
+    const authority = factoryOpenPrAuthority(steps.find((step) => step.kind === "open_pr"));
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld || !hasFactoryAutomaticWorkflowGrant(projectKey, config)
+      || factoryDeliveryPolicyBranch(policy.source, remote) !== baseBranch
+      || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")
+      || authority !== (draft ? "auto_draft" : "auto_ready")) {
+      throw new FactoryWorkflowAuthorityChanged("Factory publication authority changed. Refresh the workflow before opening a pull request.");
+    }
+  }
+
+  private async advanceOwnedWorkflowStep(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    automatic?: { headOid: string; draft?: boolean },
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    const workflowRunStore = createFactoryWorkflowRunStorage();
+    const candidateProjectKey = request.ownerProjectKey ?? request.projectKey;
+    const resolvedItem = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
+    const ownedProjectKey = resolvedItem?.ownerProjectKey ?? resolvedItem?.projectKey ?? candidateProjectKey;
+    if (automatic && (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+      || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
+      || !resolvedItem?.disposition.auto || resolvedItem.headOid !== automatic.headOid
+      || resolvedItem.disposition.nextStep?.step.id !== request.stepId
+      || (automatic.draft !== undefined && Boolean(resolvedItem.disposition.nextStep.step.draft) !== automatic.draft))) {
+      throw new FactoryWorkflowAuthorityChanged("Factory workflow authority or the worktree head changed.");
+    }
+    return await advanceFactoryLocalStep(
+      {
+        readLocalItem: async (_projectKey, backend, threadId) => {
+          if (resolvedItem && resolvedItem.backend === backend && resolvedItem.threadId === threadId) {
+            return resolvedItem;
+          }
+          return await this.resolveOwnedLocalItemForAction(ownedProjectKey, backend, threadId);
+        },
+        readWorkflowLibrary: () => getExistingDesktopConfigStore()?.read("factory").workflowLibrary
+          ?? { workflows: [], snippets: [], assignments: {} },
+        readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+        saveWorkflowRun: (run) => {
+          workflowRunStore.upsert(run);
+        },
+        listProjectSkills: (projectKey) => this.listFactoryProjectSkills({ projectKey }),
+        submitThreadReply: async ({ backend, threadId, prompt }) => {
+          const result = await getDesktopBackendRegistry().submitThreadReply(
+            {
+              backend,
+              threadId,
+              input: [{ type: "text", text: prompt }],
+            },
+            "desktop",
+          );
+          return { turnId: "turnId" in result && typeof result.turnId === "string" ? result.turnId : undefined };
+        },
+        startManagedReview: async ({ backend, threadId, baseBranch }) => {
+          await getDesktopBackendRegistry().startReview({
+            backend,
+            threadId,
+            target: { type: "baseBranch", branch: baseBranch },
+            ...(resolvedItem?.prMode === "local" ? { runMode: "pwragent-sub-agent" as const, cwd: resolvedItem.worktreePath } : {}),
+          });
+        },
+        declineOpenReviewFindings: async ({ backend, threadId, reviewId, reason }) => {
+          const store = createThreadReviewStorage();
+          store.runExclusive(() => {
+            const targetReview = reviewId
+              ? store.get(reviewId)
+              : [...store.iterate({ backend, threadId, status: "open" })][0];
+            if (!targetReview) return;
+            const now = Date.now();
+            const updatedItems = targetReview.items.map((finding) => (
+              finding.status === "open"
+                ? {
+                  ...finding,
+                  status: "declined" as const,
+                  updatedAt: now,
+                  resolution: { note: reason, actor: "user" as const, at: now },
+                }
+                : finding
+            ));
+            store.update({
+              ...targetReview,
+              status: "handled",
+              updatedAt: now,
+              items: updatedItems,
+            });
+          });
+        },
+        openLocalPullRequest: (openReq) => this.openFactoryLocalPullRequestForOwner(openReq, automatic ? async (headOid) => {
+          const current = await this.resolveOwnedLocalItemForAction(ownedProjectKey, request.backend, request.threadId);
+          const step = current?.disposition.nextStep?.step;
+          if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+            || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
+            || !current?.disposition.auto || current.headOid !== automatic.headOid || headOid !== automatic.headOid
+            || step?.id !== request.stepId || step.kind !== "open_pr" || Boolean(step.draft) !== automatic.draft) {
+            throw new FactoryWorkflowAuthorityChanged("Factory workflow authority or the worktree head changed.");
+          }
+        } : undefined),
+        verifyLocal: async (item) => {
+          const { project, baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
+          const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path, baseRef);
+          if (parsed.policy.source.commitOid !== item.git.baseTipCommit) {
+            throw new Error("The local worktree or base moved. Refresh and run Verify again.");
+          }
+          return await verifyFactoryLocalDelivery({
+            cwd: item.worktreePath!, baseRef, commands: parsed.policy.verify.commands ?? [],
+            expectedBaseOid: item.git.baseTipCommit, expectedHeadOid: item.headOid,
+            authorize: automatic ? () => {
+              const config = getExistingDesktopConfigStore()?.read("factory");
+              const { policy } = effectiveFactoryPolicy(parsed, config?.projectPolicies?.[ownedProjectKey]);
+              if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, config)
+                || (policy.autopilot.mode !== "semi_auto" && policy.autopilot.mode !== "enforce")) {
+                throw new FactoryWorkflowAuthorityChanged("Factory Verify authority changed.");
+              }
+            } : undefined,
+          });
+        },
+        rebaseLocal: async (item) => {
+          const { baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
+          await localDeliveryGit(item.worktreePath!, ["rebase", "--no-autostash", baseRef], { timeoutMs: 120_000 });
+        },
+        landLocal: async (item, landing) => {
+          const { project, baseRef } = await this.resolveFactoryLocalDelivery(ownedProjectKey, item);
+          return await landFactoryLocalDelivery(localDeliveryGit, {
+            ...landing, projectPath: project.path, cwd: item.worktreePath!, baseRef, title: item.title,
+          });
+        },
+      },
+      { ...request, projectKey: ownedProjectKey },
+    ).catch((error: unknown) => {
+      const step = resolvedItem?.disposition.nextStep?.step;
+      if (automatic && resolvedItem && step && !(error instanceof FactoryWorkflowAuthorityChanged)) {
+        recordFactoryAutomaticWorkflowFailure({
+          readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+          saveWorkflowRun: (run) => { workflowRunStore.upsert(run); },
+        }, resolvedItem, step, Date.now());
+      }
+      throw error;
+    });
+  }
+
+  private async resolveFactoryLocalDelivery(projectKey: string, item: FactoryLocalItem) {
+    const project = await this.resolveFactoryProject(projectKey);
+    if (!project?.path || project.origin || !item.worktreePath || item.prMode !== "local") {
+      throw new Error("Local delivery requires a tracked local-only Git checkout.");
+    }
+    const baseRef = await readFactoryLocalBaseRef(localDeliveryGit, project.path);
+    if (!baseRef || baseRef !== `refs/heads/${item.baseBranch}`) throw new Error("The local default branch changed. Refresh Factory.");
+    return { project, baseRef };
+  }
+
+  private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
+    const config = getExistingDesktopConfigStore()?.read("factory");
+    const item = items.find((candidate) => {
+      const step = candidate.disposition.nextStep?.step;
+      return !candidate.peer && candidate.headOid && candidate.disposition.auto && step
+        && hasFactoryAutomaticWorkflowGrant(candidate.ownerProjectKey ?? candidate.projectKey, config)
+        && !this.runningFactoryWorkflowSteps.has(buildThreadIdentityKey(candidate.backend, candidate.threadId))
+        && (step.kind === "open_pr" || candidate.prMode === "local")
+        && this.automaticFactorySteps.get(candidate.key) !== `${candidate.headOid}:${candidate.git.baseTipCommit}:${step.id}:${step.draft}`;
+    });
+    if (!item) return;
+    const { step } = item.disposition.nextStep!;
+    const signature = `${item.headOid}:${item.git.baseTipCommit}:${step.id}:${step.draft}`;
+    if (this.automaticFactorySteps.size >= 500) this.automaticFactorySteps.delete(this.automaticFactorySteps.keys().next().value!);
+    this.automaticFactorySteps.set(item.key, signature);
+    void this.advanceFactoryLocalStepForOwner({
+      projectKey: item.projectKey, backend: item.backend, threadId: item.threadId, stepId: step.id,
+    }, { headOid: item.headOid!, ...(step.kind === "open_pr" ? { draft: Boolean(step.draft) } : {}) })
+      .then((result) => result.action === "verified_locally" || result.action === "rebased_locally"
+        ? this.advanceFactoryWorkflowAfterTurn(item) : undefined)
+      .catch((error: unknown) => {
+        if (error instanceof FactoryWorkflowAuthorityChanged && this.automaticFactorySteps.get(item.key) === signature) {
+          this.automaticFactorySteps.delete(item.key);
+        }
+        logDebug("Factory automatic workflow action failed", {
+          backend: item.backend, threadId: item.threadId, step: step.kind,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  private async advanceFactoryWorkflowAfterTurn(identity: { backend: AppServerBackendKind; threadId: string }) {
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
+    const thread = getDesktopBackendRegistry().getCachedNavigationThread(identity);
+    const projectKey = thread && normalizeFactoryLocalProjectKey(thread as NavigationThreadSummary);
+    const config = getExistingDesktopConfigStore()?.read("factory");
+    if (!projectKey || !hasFactoryAutomaticWorkflowGrant(projectKey, config)) return;
+    const items = await this.readLocalOnlyFactoryItems([projectKey]);
+    this.scheduleAutomaticFactorySteps(items.filter((item) => item.backend === identity.backend && item.threadId === identity.threadId));
+  }
+
+  async advanceFactoryLocalStep(
+    request: FactoryAdvanceLocalStepRequestPayload,
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    if (request.instanceId) {
+      const remote = this.resolveRemoteFactoryPeer(request.instanceId);
+      if (remote) {
+        const remoteBackend = remote.federation.remoteBackend(remote.peer.target);
+        if (!remoteBackend.advanceFactoryLocalStep) {
+          throw new Error(`${remote.peer.shortLabel ?? remote.peer.label} does not support remote Factory workflow actions.`);
+        }
+        const { instanceId: _ignored, ...wireRequest } = request;
+        return await remoteBackend.advanceFactoryLocalStep({
+          ...wireRequest,
+          projectKey: request.ownerProjectKey ?? request.projectKey,
+        });
+      }
+    }
+    const { instanceId: _ignored, ...ownerRequest } = request;
+    return await this.advanceFactoryLocalStepForOwner(ownerRequest);
+  }
+
+  private getFactoryPostMergeContinuationCoordinator(): FactoryPostMergeContinuationCoordinator {
+    if (this.factoryContinuationCoordinator) return this.factoryContinuationCoordinator;
+    this.factoryContinuationCoordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: async () => {
+        let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+        try {
+          registry = getDesktopBackendRegistry();
+        } catch {
+          registry = undefined;
+        }
+        if (!registry) return [];
+        const localThreads = await registry.listThreads({
+          callerReason: "factory-post-merge-continuation",
+          enrichDirectories: true,
+        });
+        return await this.hydrateFactoryLocalThreadSummaries(localThreads, registry);
+      },
+      listOpenThreadTodos: (identity) => {
+        try {
+          return createThreadTodoStorage().list({ status: "open", backend: identity.backend, threadId: identity.threadId });
+        } catch {
+          return [];
+        }
+      },
+      readContinuation: (backend, threadId) => {
+        try {
+          return createFactoryThreadContinuationStorage().get(backend, threadId);
+        } catch {
+          return undefined;
+        }
+      },
+      saveContinuation: (record) => createFactoryThreadContinuationStorage().upsert(record),
+      hasActiveTurn: (identity) => {
+        try {
+          return getDesktopBackendRegistry().getActiveTurnForThread(identity) !== undefined;
+        } catch {
+          return false;
+        }
+      },
+      isLiveReviewRunning: (identity) => {
+        try {
+          for (const live of getDesktopBackendRegistry().reviewsInProgress()) {
+            if (live.parentBackend === identity.backend && live.parentThreadId === identity.threadId) {
+              return true;
+            }
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      },
+      readProjectPolicy: async (projectKey) => await this.readEffectiveFactoryContinuationPolicy(projectKey),
+      // `git status` walks the worktree, so it keeps the runner's default read timeout.
+      readWorktreeHead: async (cwd) => await readFactoryContinuationWorktreeHead(
+        cwd,
+        (args) => defaultThreadGitRunner(cwd, args),
+      ),
+      submitThreadReply: async ({ backend, threadId, prompt }) => {
+        const result = await getDesktopBackendRegistry().submitThreadReply(
+          {
+            backend,
+            threadId,
+            input: [{ type: "text", text: prompt }],
+          },
+          "desktop",
+        );
+        return { turnId: "turnId" in result && typeof result.turnId === "string" ? result.turnId : undefined };
+      },
+      onContinuationChanged: (identity) => {
+        const at = Date.now();
+        try {
+          getDesktopBackendRegistry().publishLocalEvent({
+            backend: identity.backend,
+            notification: {
+              method: "thread/todos/changed",
+              params: { backend: identity.backend, threadId: identity.threadId, at },
+            },
+          });
+        } catch {
+          // Registry may not be active in isolated unit tests.
+        }
+        try {
+          getExistingDesktopFederationRuntime()?.publishThreadTodosChanged({
+            backend: identity.backend,
+            threadId: identity.threadId,
+            at,
+          });
+        } catch {
+          // Federation runtime may not be active.
+        }
+      },
+      onLog: (level, message, details) => {
+        if (level === "warn") appServerLog.warn(message, details);
+        else appServerLog.info(message, details);
+      },
+    });
+    return this.factoryContinuationCoordinator;
+  }
+
+  async controlFactoryThreadContinuationForOwner(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    const ownedProjectKey = request.ownerProjectKey ?? request.projectKey;
+    return await this.getFactoryPostMergeContinuationCoordinator().controlThreadContinuation({
+      ...request,
+      projectKey: ownedProjectKey,
+    });
+  }
+
+  async controlFactoryThreadContinuation(
+    request: FactoryControlThreadContinuationRequest,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    if (request.instanceId) {
+      const remote = this.resolveRemoteFactoryPeer(request.instanceId);
+      if (remote) {
+        const remoteBackend = remote.federation.remoteBackend(remote.peer.target);
+        if (!remoteBackend.controlFactoryThreadContinuation) {
+          throw new Error(
+            `${remote.peer.shortLabel ?? remote.peer.label} does not support remote Factory post-merge continuation.`,
+          );
+        }
+        const { instanceId: _ignored, ...wireRequest } = request;
+        return await remoteBackend.controlFactoryThreadContinuation({
+          ...wireRequest,
+          projectKey: request.ownerProjectKey ?? request.projectKey,
+        });
+      }
+    }
+    const { instanceId: _ignored, ...ownerRequest } = request;
+    return await this.controlFactoryThreadContinuationForOwner(ownerRequest);
+  }
+
+  async observeMergedPrForFactoryContinuation(input: ObserveMergedPullRequestInput): Promise<void> {
+    await this.getFactoryPostMergeContinuationCoordinator().observeMergedPullRequest(input);
+  }
+
+  async runFactoryStrandedContinuationSweep(options?: {
+    autoDispatch?: boolean;
+  }): Promise<void> {
+    // Clear transient retry backoffs when an explicit sweep runs (e.g. startup or peer reconnect).
+    for (const [key, entry] of this.viewerAutoContinuationAttempted.entries()) {
+      if (entry.state === "retry_after") {
+        this.viewerAutoContinuationAttempted.delete(key);
+      }
+    }
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const trackedKeys = new Set(
+      Object.entries(factoryConfig?.tracking ?? {})
+        .filter(([, tracked]) => Boolean(tracked))
+        .map(([key]) => key),
+    );
+    await this.getFactoryPostMergeContinuationCoordinator().runStrandedContinuationSweep({
+      ...(trackedKeys.size > 0 ? { trackedProjectKeys: trackedKeys } : {}),
+      autoDispatch: options?.autoDispatch ?? true,
+    });
+  }
+
+  private scheduleAutoEligibleContinuationDispatches(items: readonly FactoryLocalItem[]): void {
+    const eligible = items.filter((item) => item.continuation?.autoEligible === true);
+    if (eligible.length === 0) return;
+    const now = Date.now();
+    const retryBackoffMs = 10_000;
+    let queued = 0;
+    for (const item of eligible) {
+      if (queued >= FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP) break;
+      const continuation = item.continuation!;
+      const attemptKey = `${item.key}:${continuation.mergedPr.prKey}`;
+      const existingAttempt = this.viewerAutoContinuationAttempted.get(attemptKey);
+      if (existingAttempt?.state === "in_flight" || existingAttempt?.state === "settled") {
+        continue;
+      }
+      if (existingAttempt?.state === "retry_after") {
+        // Guard against backward wall-clock jumps (NTP/sleep): never wait longer than retryBackoffMs.
+        const remainingMs = (existingAttempt.retryAfterAt ?? 0) - now;
+        if (remainingMs > 0 && remainingMs <= retryBackoffMs) {
+          continue;
+        }
+      }
+      this.viewerAutoContinuationAttempted.set(attemptKey, { state: "in_flight" });
+      if (this.viewerAutoContinuationAttempted.size > 500) {
+        const first = this.viewerAutoContinuationAttempted.keys().next().value;
+        if (first) this.viewerAutoContinuationAttempted.delete(first);
+      }
+      queued++;
+      void this.controlFactoryThreadContinuation({
+        projectKey: item.projectKey,
+        backend: item.backend,
+        threadId: item.threadId,
+        action: "dispatch",
+        prKey: continuation.mergedPr.prKey,
+        prNumber: continuation.mergedPr.prNumber,
+        prUrl: continuation.mergedPr.prUrl,
+        automatic: true,
+        ...(item.peer?.instanceId ? { instanceId: item.peer.instanceId } : {}),
+        ...(item.ownerProjectKey ? { ownerProjectKey: item.ownerProjectKey } : {}),
+      }).then((result) => {
+        if (
+          result.status === "dispatched"
+          || result.status === "already_handled"
+          || result.status === "dismissed"
+        ) {
+          this.viewerAutoContinuationAttempted.set(attemptKey, { state: "settled" });
+        } else {
+          // Transient thread_busy or temporary ineligibility: allow retry after a short backoff.
+          this.viewerAutoContinuationAttempted.set(attemptKey, {
+            state: "retry_after",
+            retryAfterAt: Date.now() + retryBackoffMs,
+          });
+        }
+      }).catch((error: unknown) => {
+        // Transient RPC/transport error or peer disconnect: allow retry after backoff.
+        this.viewerAutoContinuationAttempted.set(attemptKey, {
+          state: "retry_after",
+          retryAfterAt: Date.now() + retryBackoffMs,
+        });
+        appServerLog.warn("Automatic Factory post-merge continuation failed", {
+          itemKey: item.key,
+          prKey: continuation.mergedPr.prKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  private async recordFactoryMergedPullRequestStatus(input: {
+    prUrl: string;
+    headSha?: string;
+  }): Promise<void> {
+    const ref = parsePullRequestReferenceUrl(input.prUrl);
+    if (!ref) return;
+    await this.loadPrStatusRegistry();
+    const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
+    const statusKey = getPrStatusKey(identity);
+    const current = this.prStatusRegistry.get(statusKey)?.pr;
+    if (current?.lifecycleState === "merged") return;
+    const observedAt = this.nextPrObservationTimestamp();
+    const mergedPr: PrSummary = {
+      ...(current ?? { ...identity, state: "unknown" as const }),
+      ...identity,
+      lifecycleState: "merged",
+      mergeQueue: undefined,
+      mergedAt: Date.now(),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+    };
+    const { changed } = this.rememberPrStatuses([mergedPr], observedAt, "factory-merge");
+    if (changed.length === 0) return;
+    void this.writePrStatusesToCache(changed, observedAt).catch(() => undefined);
+    // Notify open windows so any locally attached PR thread immediately re-projects as merged.
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    if (!registry) return;
+    const affectedBackends = new Set<AppServerBackendKind>();
+    for (const [threadKey, attachment] of this.attachedPrsByThreadKey.entries()) {
+      if (!attachment.prs.some((candidate) => getPrStatusKey(candidate) === statusKey)) continue;
+      const parsed = parseThreadIdentityKey(threadKey);
+      if (!parsed) continue;
+      affectedBackends.add(parsed.backend);
+      void registry.publishLocalEvent({
+        backend: parsed.backend,
+        notification: {
+          method: "thread/pullRequests/updated",
+          params: {
+            threadId: parsed.threadId,
+            prs: attachment.prs,
+          },
+        },
+      }).catch(() => undefined);
+    }
+    for (const backend of affectedBackends) {
+      void this.publishPullRequestStatusUpdates({ backend, prs: changed }).catch(() => undefined);
+    }
+  }
+
+  private async handleFactoryMergedPullRequest(input: {
+    projectKey: string;
+    prNumber: number;
+    prUrl: string;
+    headSha?: string;
+    mergeCommitSha?: string;
+    source: "factory_merge";
+  }): Promise<void> {
+    const prKey = canonicalContinuationPrKey({ url: input.prUrl, number: input.prNumber });
+    if (!prKey) return;
+    // Ensure local prStatusRegistry reflects the merge even if called outside mergeFactoryPullRequest.
+    await this.recordFactoryMergedPullRequestStatus({
+      prUrl: input.prUrl,
+      headSha: input.headSha,
+    });
+    // 1. Check local owning threads immediately (idempotent with transition observer).
+    await this.observeMergedPrForFactoryContinuation({
+      prKey,
+      prNumber: input.prNumber,
+      prUrl: input.prUrl,
+      headSha: input.headSha,
+      mergeCommitSha: input.mergeCommitSha,
+      mergedAt: Date.now(),
+      source: input.source,
+    });
+    // 2. Prompt any connected remote owning peer to refresh the merged PR's status
+    // so its own owner-side continuation observer catches up immediately.
+    const federation = getExistingDesktopFederationRuntime();
+    if (federation) {
+      const federatedThreads = await this.readFactoryFederatedThreads().catch(() => []);
+      const remoteOwners = federatedThreads.filter((thread) =>
+        thread.federation?.ref.target.scope === "remote"
+        && (thread.prs ?? []).some((pr) => canonicalContinuationPrKey(pr) === prKey));
+      const connectedPeersById = new Map(
+        federation.connectedPeerTargets().map((peer) => [peer.target.instanceId, peer]),
+      );
+      await Promise.all(
+        remoteOwners.slice(0, 4).map(async (thread) => {
+          try {
+            const target = thread.federation?.ref.target;
+            if (target?.scope !== "remote") return;
+            const peer = connectedPeersById.get(target.instanceId);
+            if (!peer) return;
+            const remoteBackend = federation.remoteBackend(peer.target);
+            if (typeof remoteBackend.refreshThreadPullRequests !== "function") return;
+            await remoteBackend.refreshThreadPullRequests({
+              backend: thread.source,
+              threadId: thread.id,
+            });
+          } catch {
+            // Peer may be offline or older; stranded check will catch up on reconnect.
+          }
+        }),
+      );
+    }
+    // 3. If this project has Semi-auto continuation enabled on this viewer (resolving
+    // .pwragent/FACTORY.md + local profile overrides), also check connected federated peers.
+    const policy = await this.readEffectiveFactoryContinuationPolicy(input.projectKey);
+    if (!isSemiAutoContinuationPolicyEnabled(policy.autopilotMode, policy.autoContinueAfterMerge)) {
+      return;
+    }
+    const items = await this.readFactoryLocalItems({ projectKeys: [input.projectKey] }).catch(() => []);
+    const remoteMatches = items.filter(
+      (item) => Boolean(item.peer?.instanceId) && item.continuation?.mergedPr.prKey === prKey,
+    );
+    if (remoteMatches.length > 0) {
+      this.scheduleAutoEligibleContinuationDispatches(remoteMatches);
+    }
+  }
+
+  /**
+   * The branch Autopilot reads a project's policy from: Local delivery's local
+   * base branch, the GitHub remote Factory delivers through when it is not
+   * origin, or undefined for origin's default branch.
+   */
+  async resolveFactoryPolicySelection(projectKey: string): Promise<string | { remote: string } | undefined> {
+    const project = await this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true }).catch(() => undefined);
+    if (!project?.path || project.remoteOnly) return undefined;
+    if (project.origin) return project.origin.remoteName ? { remote: project.origin.remoteName } : undefined;
+    return await readFactoryLocalBaseRef(localDeliveryGit, project.path).catch(() => undefined);
+  }
+
+  /**
+   * The remote Factory delivers through: `origin` or another GitHub remote, or
+   * null for Local delivery. Reads the checkout fresh so a pool base never comes
+   * from a stale delivery mode, and rejects when the project cannot be read.
+   */
+  async resolveFactoryDeliveryRemoteName(projectKey: string): Promise<string | null> {
+    const project = await this.resolveFactoryProject(projectKey, createScopedSshResolver(), {
+      fallbackToCachedOriginOnThrottle: true,
+    });
+    if (!project?.path || project.remoteOnly) throw new Error("The Factory project has no local checkout.");
+    return project.origin ? project.origin.remoteName ?? "origin" : null;
+  }
+
+  async resolveFactoryProjectOrigin(projectKey: string): Promise<string | undefined> {
+    const project = await this.resolveFactoryProject(projectKey, undefined, {
+      fallbackToCachedOriginOnThrottle: true,
+    });
+    const origin = project?.origin;
+    return origin?.host === "github.com" && !origin.owner.includes("/")
+      ? `${origin.owner}/${origin.repo}`
+      : undefined;
+  }
+
+  readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
+    const activity = createFactoryActivitySnapshot();
+    const resolveSsh = createScopedSshResolver();
+    const refreshedRepos = new Set<string>();
+    const batchProjectKeys = [...new Set(
+      (Array.isArray(request?.projects) ? request.projects : [])
+        .map((item) => item?.projectKey)
+        .filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key)),
+    )];
+    // Memoize federated thread discovery once across the entire batch so both
+    // `linkedPullRequestNumbers` and `collectFactoryLocalPrStates` stay O(1).
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
+    // Pre-index explicitly imported PRs once across all batch projects (<= P SQLite reads,
+    // O(1) lookup per project instead of 2P reads + O(P^2 * R) inner scans).
+    let batchImportIndex: {
+      byProjectAndRepo: Map<string, Map<string, number[]>>;
+      byRepo: Map<string, number[]>;
+    } | undefined;
+    const ensureBatchImportIndex = () => {
+      if (batchImportIndex) return batchImportIndex;
+      const byProjectAndRepo = new Map<string, Map<string, number[]>>();
+      const byRepo = new Map<string, number[]>();
+      try {
+        const store = createFactoryAutopilotStorage();
+        for (const key of batchProjectKeys) {
+          const perRepo = new Map<string, number[]>();
+          byProjectAndRepo.set(key, perRepo);
+          for (const run of store.listRuns(key, 200)) {
+            if (run.source.kind !== "manual_pr" || run.source.importedAt === undefined) continue;
+            if (run.status === "completed" || run.status === "cancelled") continue;
+            const repoLower = run.source.repository.toLowerCase();
+            let list = perRepo.get(repoLower);
+            if (!list) {
+              list = [];
+              perRepo.set(repoLower, list);
+            }
+            list.push(run.source.prNumber);
+            let shared = byRepo.get(repoLower);
+            if (!shared) {
+              shared = [];
+              byRepo.set(repoLower, shared);
+            }
+            shared.push(run.source.prNumber);
+          }
+        }
+      } catch {
+        // No profile state yet: nothing explicitly imported.
+      }
+      batchImportIndex = { byProjectAndRepo, byRepo };
+      return batchImportIndex;
+    };
+    const sharedImportPorts = this.factoryImportPorts({
+      readFederatedThreads: readFederatedThreadsOnce,
+      importedPullRequestNumbers: (projectKey, repository) =>
+        ensureBatchImportIndex().byProjectAndRepo.get(projectKey)?.get(repository.toLowerCase()) ?? [],
+      batchIndexLinked: true,
+    });
+    const extraPinnedNumbers = (repository: string): number[] => {
+      if (batchProjectKeys.length <= 1) return [];
+      return ensureBatchImportIndex().byRepo.get(repository.toLowerCase()) ?? [];
+    };
+    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
+      let project: Awaited<ReturnType<DesktopAppServerService["resolveFactoryProject"]>>;
+      try {
+        project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
+          useCachedOrigin: !refresh,
+          fallbackToCachedOriginOnThrottle: true,
+        });
+      } catch (error) {
+        rethrowFactoryGitThrottleError(error);
+      }
+      if (!project) throw new Error("Registered project unavailable.");
+      if (!project.origin) {
+        if (project.path && await readFactoryGitCheckout(project.path)) return { localOnly: true };
+        throw new Error("Registered project Git checkout unavailable.");
+      }
+      const repository = item.repository ?? project.origin.repo;
+      const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();
+      const shouldRefresh = refresh && !refreshedRepos.has(repoKey);
+      const projection = await this.readFactoryProject(
+        {
+          projectKey: item.projectKey,
+          repository,
+          waitForReviewCoverage,
+          ...(shouldRefresh ? { refresh: true } : {}),
+        },
+        {
+          ...project,
+          activity,
+          extraPinnedNumbers,
+          readFederatedThreads: readFederatedThreadsOnce,
+          importPorts: sharedImportPorts,
+        },
+      );
+      if (shouldRefresh && projection.inventory === "observed") refreshedRepos.add(repoKey);
+      return projection;
+    });
+  }
+
+  factoryNoticeThread(prUrl: string, available: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean = () => true) {
+    const ref = parsePrRefFromUrl(prUrl);
+    if (!ref) return undefined;
+    const key = getPrStatusKey({ provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number });
+    const overlay = this.getOverlayStore();
+    const pick = (prKey: string) => {
+      let settled: { backend: AppServerBackendKind; threadId: string } | undefined;
+      for (const row of overlay.readLocalThreadAttachmentsForPr?.(prKey) ?? []) {
+        if (!available(row)) continue;
+        const owner = { backend: row.backend, threadId: row.threadId };
+        if (row.settledAt === undefined) return owner;
+        settled ??= owner;
+      }
+      return settled;
+    };
+    const direct = pick(key);
+    if (direct) return direct;
+    for (const alias of this.prRepositoryAliases.equivalentStatusKeys(key)) {
+      const owner = pick(alias);
+      if (owner) return owner;
+    }
+    return undefined;
+  }
+
+  /**
+   * What decides which open PRs are Factory items: the profile-local import
+   * policy, the operator's explicit imports (marked manual-PR runs), and the
+   * PRs this owner's threads have attached. All local reads; no writes.
+   */
+  private factoryImportPorts(options?: {
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+    importedPullRequestNumbers?: (projectKey: string, repository: string) => number[];
+    batchIndexLinked?: boolean;
+  }) {
+    let autopilotStore: ReturnType<typeof createFactoryAutopilotStorage> | undefined;
+    const readFederated = options?.readFederatedThreads ?? (() => this.readFactoryFederatedThreads());
+    let linkedIndexPromise: Promise<Map<string, number[]>> | undefined;
+    const buildLinkedIndex = async (): Promise<Map<string, number[]>> => {
+      const byRepo = new Map<string, Set<number>>();
+      const addNumber = (repoKey: string, number: number) => {
+        if (!Number.isSafeInteger(number) || number <= 0) return;
+        const canonical = this.prRepositoryAliases.canonicalizeRepositoryKey(repoKey).toLowerCase();
+        let set = byRepo.get(canonical);
+        if (!set) {
+          set = new Set<number>();
+          byRepo.set(canonical, set);
+        }
+        set.add(number);
+      };
+      for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+        const hash = prKey.lastIndexOf("#");
+        if (hash <= 0) continue;
+        addNumber(prKey.slice(0, hash), Number(prKey.slice(hash + 1)));
+      }
+      try {
+        const registry = getDesktopBackendRegistry();
+        for (const record of registry.reviewsInProgress()) {
+          const prs = record.context?.pullRequests?.length
+            ? record.context.pullRequests
+            : record.context?.pullRequest ? [record.context.pullRequest] : [];
+          for (const pr of prs) {
+            addNumber(`${pr.provider}/${pr.org}/${pr.repo}`, pr.number);
+          }
+        }
+      } catch {
+        // Backend registry may be uninitialized in isolated tests.
+      }
+      for (const thread of await readFederated()) {
+        if (thread.archivedAt !== undefined || !thread.prs?.length) continue;
+        const running = thread.threadStatus === "active"
+          || thread.hasActiveSubAgent === true
+          || thread.hasBackgroundTasks === true;
+        if (thread.lock !== undefined && !running) continue;
+        for (const pr of thread.prs) {
+          if (pr.lifecycleState === "merged" || pr.lifecycleState === "closed") continue;
+          addNumber(`${pr.provider}/${pr.org}/${pr.repo}`, pr.number);
+        }
+      }
+      const sorted = new Map<string, number[]>();
+      for (const [repo, set] of byRepo) {
+        // Newest first: older attachments are the likeliest to be merged already.
+        sorted.set(repo, [...set].sort((a, b) => b - a));
+      }
+      return sorted;
+    };
+    return {
+      prImportPolicy: (projectKey: string) =>
+        getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[projectKey]?.prImport,
+      importedPullRequestNumbers: options?.importedPullRequestNumbers ?? ((projectKey: string, repository: string) => {
+        let runs: FactoryRun[];
+        try {
+          runs = (autopilotStore ??= createFactoryAutopilotStorage()).listRuns(projectKey, 200);
+        } catch {
+          // No profile state (a read before the owner opened it): nothing is imported yet.
+          return [];
+        }
+        const numbers: number[] = [];
+        for (const run of runs) {
+          if (run.source.kind !== "manual_pr" || run.source.importedAt === undefined) continue;
+          if (run.status === "completed" || run.status === "cancelled") continue;
+          if (run.source.repository.toLowerCase() !== repository.toLowerCase()) continue;
+          numbers.push(run.source.prNumber);
+        }
+        return numbers;
+      }),
+      linkedPullRequestNumbers: async (repositoryKey: string) => {
+        if (options?.batchIndexLinked) {
+          const index = await (linkedIndexPromise ??= buildLinkedIndex());
+          const canonicalTarget = this.prRepositoryAliases.canonicalizeRepositoryKey(repositoryKey).toLowerCase();
+          return index.get(canonicalTarget) ?? [];
+        }
+        const canonicalTarget = this.prRepositoryAliases.canonicalizeRepositoryKey(repositoryKey).toLowerCase();
+        const matchesRepo = (candidateRepoKey: string) =>
+          this.prRepositoryAliases.canonicalizeRepositoryKey(candidateRepoKey).toLowerCase() === canonicalTarget;
+        const numbers = new Set<number>();
+        for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+          const hash = prKey.lastIndexOf("#");
+          if (hash <= 0) continue;
+          const repoPart = prKey.slice(0, hash);
+          if (!matchesRepo(repoPart)) continue;
+          const number = Number(prKey.slice(hash + 1));
+          if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
+        }
+        try {
+          const registry = getDesktopBackendRegistry();
+          for (const record of registry.reviewsInProgress()) {
+            const prs = record.context?.pullRequests?.length
+              ? record.context.pullRequests
+              : record.context?.pullRequest ? [record.context.pullRequest] : [];
+            for (const pr of prs) {
+              if (!matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)) continue;
+              if (Number.isSafeInteger(pr.number) && pr.number > 0) numbers.add(pr.number);
+            }
+          }
+        } catch {
+          // Backend registry may be uninitialized in isolated tests.
+        }
+        for (const thread of await readFederated()) {
+          if (thread.archivedAt !== undefined || !thread.prs?.length) continue;
+          const running = thread.threadStatus === "active"
+            || thread.hasActiveSubAgent === true
+            || thread.hasBackgroundTasks === true;
+          if (thread.lock !== undefined && !running) continue;
+          for (const pr of thread.prs) {
+            if (pr.lifecycleState === "merged" || pr.lifecycleState === "closed") continue;
+            if (!matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)) continue;
+            if (Number.isSafeInteger(pr.number) && pr.number > 0) numbers.add(pr.number);
+          }
+        }
+        // Newest first: older attachments are the likeliest to be merged already.
+        return [...numbers].sort((a, b) => b - a);
+      },
+    };
+  }
+
+  private async readFactoryLocalAndPeerPrStates(params: {
+    repository: { host: "github.com"; owner: string; name: string };
+    pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[];
+    now: number;
+    projectPath?: string;
+    projectKey?: string;
+    coverageWaitUntil: number;
+    readOnly: boolean;
+    peerTimeoutMs: number;
+    reviewsRef: { get: () => ReturnType<typeof createThreadReviewStorage> };
+    fleetActivity?: ReturnType<typeof createFactoryActivitySnapshot>;
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+  }): Promise<Map<number, FactoryLocalPullRequestState>> {
+    const localPromise = this.collectOwnedFactoryPrStates({
+      repository: params.repository,
+      pullRequests: params.pullRequests,
+      now: params.now,
+      projectPath: params.projectPath,
+      projectKey: params.projectKey,
+      coverageWaitUntil: params.coverageWaitUntil,
+      readOnly: params.readOnly,
+      includeFederatedThreads: true,
+      reviewsRef: params.reviewsRef,
+      fleetActivity: params.fleetActivity,
+      readFederatedThreads: params.readFederatedThreads,
+    });
+
+    const federation = getExistingDesktopFederationRuntime();
+    const factoryPeers = (federation?.connectedPeerTargets() ?? []).filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
+        && peer.capabilities.includes("thread_navigation"),
+    );
+    const peerPromises = federation && params.pullRequests.length > 0 && factoryPeers.length > 0
+      ? Promise.all(
+        factoryPeers.map(async (peer) => {
+          try {
+            const backend = federation.remoteBackend(peer.target);
+            if (!backend.readFactoryPeerPrStates) return undefined;
+            const response = await backend.readFactoryPeerPrStates(
+              {
+                repository: params.repository,
+                pullRequests: params.pullRequests.map((pr) => ({
+                  number: pr.number,
+                  ...(pr.headOid ? { headOid: pr.headOid } : {}),
+                  ...(pr.baseOid ? { baseOid: pr.baseOid } : {}),
+                })),
+              },
+              { deadlineAt: Date.now() + params.peerTimeoutMs },
+            );
+            return {
+              peer: {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                peerStatus: "connected" as const,
+              },
+              states: response.states ?? {},
+            };
+          } catch {
+            return undefined;
+          }
+        }),
+      )
+      : Promise.resolve([]);
+
+    const [localMap, peerResults] = await Promise.all([localPromise, peerPromises]);
+    const validPeers = peerResults.filter(
+      (entry): entry is NonNullable<typeof entry> => entry !== undefined,
+    );
+    if (validPeers.length === 0) return localMap;
+
+    const stampedPeerMaps = validPeers.map(({ peer, states }) => {
+      const map = new Map<number, FactoryLocalPullRequestState>();
+      for (const [key, raw] of Object.entries(states)) {
+        const num = Number(key);
+        if (!Number.isSafeInteger(num) || num <= 0 || !raw) continue;
+        map.set(num, stampPeerPrStateForViewer(raw, peer));
+      }
+      return { instanceId: peer.instanceId, states: map };
+    });
+    return mergeViewerAndPeerPrStates(localMap, stampedPeerMaps);
+  }
+
+  /** The explicit remote PR lookup: reads GitHub, never persists. */
+  async searchFactoryRemotePullRequests(request: unknown) {
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
+    return await searchFactoryRemotePullRequests(request, {
+      resolveProject: async (key) => await this.resolveFactoryProject(key, undefined, {
+        fallbackToCachedOriginOnThrottle: true,
+      }),
+      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      readLocalPrStates: (repository, pullRequests, now, resolved) =>
+        this.readFactoryLocalAndPeerPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: resolved.path,
+          projectKey: resolved.projectKey,
+          coverageWaitUntil: 0,
+          readOnly: true,
+          peerTimeoutMs: 2_500,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
+      ...this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce }),
+    });
+  }
+
+  factoryAllowsBackgroundPolling(projectKey: string): boolean {
+    return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
+  }
+
+  /** Background observation reads forge facts and local/federated/peer thread ownership only. */
+  async readFactoryInventory(projectKey: string, active = () => true) {
+    const project = await this.resolveFactoryProject(projectKey);
+    if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
+    return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
+      forgeCache: this.factoryForgeCache,
+      resolveProject: async () => project,
+      cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readLocalPrStates: (repository, pullRequests, now, resolved) =>
+        this.readFactoryLocalAndPeerPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: resolved.path,
+          projectKey: resolved.projectKey,
+          coverageWaitUntil: 0,
+          readOnly: true,
+          peerTimeoutMs: 3_000,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
+      readReview: () => undefined,
+      ...this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce }),
+      github: (...args) => {
+        if (!active()) throw new Error("Factory background polling paused.");
+        return this.getForgeCiClient().requestGithub(...args);
+      },
+    });
+  }
+
+  readFactoryProject(
+    request: unknown,
+    fleetProject?: {
+      path: string;
+      origin?: GitHubRepoRef;
+      remoteOnly?: boolean;
+      activity: ReturnType<typeof createFactoryActivitySnapshot>;
+      extraPinnedNumbers?: (repository: string) => Iterable<number>;
+      readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+      importPorts?: ReturnType<DesktopAppServerService["factoryImportPorts"]>;
+    },
+  ) {
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let localFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = fleetProject?.readFederatedThreads
+      ?? (() => (localFederatedThreads ??= this.readFactoryFederatedThreads()));
+    return collectFactoryProject(request, {
+      ...(fleetProject?.importPorts ?? this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce })),
+      ...(fleetProject?.extraPinnedNumbers ? { extraPinnedNumbers: fleetProject.extraPinnedNumbers } : {}),
+      forgeCache: this.factoryForgeCache,
+      resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key, undefined, {
+        fallbackToCachedOriginOnThrottle: true,
+      }),
+      cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readLocalPrStates: (repository, pullRequests, now, project) =>
+        this.readFactoryLocalAndPeerPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: project.path,
+          projectKey: project.projectKey,
+          // One wait budget for Decision Model answers across the whole page;
+          // coverage-update re-reads return immediately without stalling on other pending PRs.
+          coverageWaitUntil: project.waitForReviewCoverage ? Date.now() + 6_000 : 0,
+          readOnly: !!fleetProject,
+          peerTimeoutMs: fleetProject ? 3_000 : 4_000,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+          fleetActivity: fleetProject?.activity,
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
+      readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
+      github: (...args) => {
+        const client = this.getForgeCiClient();
+        return typeof client.requestGithubForFactoryBoard === "function"
+          ? client.requestGithubForFactoryBoard(...args)
+          : client.requestGithub(...args);
+      },
+    });
+  }
+
+  private collectOwnedFactoryPrStates(params: {
+    repository: { host: "github.com"; owner: string; name: string };
+    pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[];
+    now: number;
+    projectPath?: string;
+    projectKey?: string;
+    coverageWaitUntil: number;
+    readOnly: boolean;
+    includeFederatedThreads: boolean;
+    reviewsRef: { get: () => ReturnType<typeof createThreadReviewStorage> };
+    fleetActivity?: ReturnType<typeof createFactoryActivitySnapshot>;
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+  }): Promise<Map<number, FactoryLocalPullRequestState>> {
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    return collectFactoryLocalPrStates(params.repository, params.pullRequests, params.now, {
+      linkedThreadKeys: (prKey) =>
+        this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
+      readOverlays: (backend, threadIds) =>
+        this.getOverlayStore().getThreadOverlayStates({ backend, threadIds }),
+      cachedThreadMeta: (identity) => {
+        const cached = registry?.getCachedNavigationThread?.(identity) ?? registry?.getCachedThreadSummary?.(identity);
+        const info = registry?.getThreadInfo?.(identity);
+        const rawTitle = (cached?.titleSource !== "fallback" ? cached?.title : undefined)
+          ?? (info?.titleSource !== "fallback" ? info?.title : undefined);
+        const title = rawTitle?.trim() || undefined;
+        const model = cached?.model?.trim() || undefined;
+        if (!title && !model && !cached?.updatedAt) return undefined;
+        return { updatedAt: cached?.updatedAt, ...(title ? { title } : {}), ...(model ? { model } : {}) };
+      },
+      isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
+      hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+      liveReviews: () => {
+        if (!registry) return [];
+        const live: FactoryLiveReviewRef[] = [];
+        for (const record of registry.reviewsInProgress()) {
+          const pullRequests = record.context?.pullRequests?.length
+            ? record.context.pullRequests
+            : record.context?.pullRequest ? [record.context.pullRequest] : undefined;
+          live.push({
+            parentBackend: record.parentBackend,
+            parentThreadId: record.parentThreadId,
+            ...(pullRequests ? { pullRequests } : {}),
+            ...(record.context?.headCommit ? { headCommit: record.context.headCommit } : {}),
+          });
+        }
+        return live;
+      },
+      iterateThreadReviews: (identity) => {
+        try {
+          const store = params.reviewsRef.get();
+          return typeof store?.iterate === "function" ? store.iterate({ ...identity, status: "all" }) : [];
+        } catch {
+          return [];
+        }
+      },
+      ...(params.includeFederatedThreads
+        ? { federatedThreads: () => (params.readFederatedThreads ? params.readFederatedThreads() : this.readFactoryFederatedThreads()) }
+        : {}),
+      ...(params.projectPath
+        ? {
+          evaluateReviewCoverage: (request) => this.factoryReviewCoverage().evaluate({
+            prKey: request.prKey,
+            projectDir: params.projectPath!,
+            currentHead: request.headOid,
+            ...(request.baseOid ? { baseSha: request.baseOid } : {}),
+            anchor: request.anchor,
+            agentRunning: request.agentRunning,
+            waitUntil: params.coverageWaitUntil,
+            readOnly: params.readOnly,
+            ...(params.projectKey
+              ? {
+                onSettledKey: `factory:${params.projectKey}`,
+                onSettled: () => this.notifyFactoryReviewCoverageUpdated({
+                  projectKey: params.projectKey!,
+                  prKey: request.prKey,
+                  prNumber: request.prNumber,
+                }),
+              }
+              : {}),
+            ...this.reviewCoverageThreads(request.prKey, request.threads),
+          }),
+        }
+        : {}),
+    }, params.fleetActivity);
+  }
+
+  async readFactoryPeerPrStatesForFederation(
+    request: FactoryPeerPrStatesRequest,
+  ): Promise<FactoryPeerPrStatesResponse> {
+    if (request.pullRequests.length === 0) return { states: {} };
+    const canonicalKey = normalizeCanonicalRepositoryKey(
+      `${request.repository.host}/${request.repository.owner}/${request.repository.name}`,
+    );
+    let projectPath: string | undefined;
+    let projectKey: string | undefined;
+    if (canonicalKey) {
+      const projects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+      const matched = matchOwnerProjectsByRepositoryKeys(projects, [canonicalKey]);
+      const firstKey = matched.keys().next().value;
+      if (firstKey) {
+        projectKey = firstKey;
+        projectPath = projects.find((candidate) => candidate.key === firstKey)?.path;
+      }
+    }
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    const map = await this.collectOwnedFactoryPrStates({
+      repository: request.repository,
+      pullRequests: request.pullRequests,
+      now: Date.now(),
+      projectPath,
+      projectKey,
+      coverageWaitUntil: 0,
+      readOnly: true,
+      includeFederatedThreads: false,
+      reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+    });
+    const states: Record<string, FactoryLocalPullRequestState> = {};
+    for (const [prNumber, state] of map.entries()) {
+      states[String(prNumber)] = state;
+    }
+    return { states };
+  }
+
+  /**
+   * Evaluates review coverage on the owner's shared runtime, reusing the same
+   * thread list and turn cursor as the Factory board and PR review offer
+   * coordinator so every surface shares one verdict and cache key.
+   */
+  async evaluateFactoryReviewCoverage(
+    request: FactoryReviewCoverageEvaluationRequest,
+  ): Promise<FactoryReviewCoverageSummary> {
+    let projectDir = request.projectDir;
+    if (!projectDir && request.projectKey) {
+      const project = await this.getOverlayStore()
+        .getDirectoryLaunchpad({ directoryKey: request.projectKey })
+        .catch(() => undefined);
+      if (project?.registeredAt && project.directoryPath && project.federationTarget?.scope !== "remote") {
+        projectDir = project.directoryPath;
+      }
+    }
+    return this.factoryReviewCoverage().evaluate({
+      prKey: request.prKey,
+      ...(projectDir ? { projectDir } : {}),
+      currentHead: request.currentHead,
+      ...(request.baseSha ? { baseSha: request.baseSha } : {}),
+      ...(request.anchor ? { anchor: request.anchor } : {}),
+      ...(request.agentRunning !== undefined ? { agentRunning: request.agentRunning } : {}),
+      ...(request.waitUntil !== undefined ? { waitUntil: request.waitUntil } : {}),
+      ...(request.waitForModel !== undefined ? { waitForModel: request.waitForModel } : {}),
+      ...(request.onSettled ? { onSettled: request.onSettled } : {}),
+      ...this.reviewCoverageThreads(request.prKey, request.threads),
+    });
+  }
+
+  /**
+   * The PR's attached threads, so Factory and the PR offer coordinator ask
+   * about the same turns under the same cache key. The cursor changes when
+   * one of them finishes a turn, so a model verdict is re-asked only after
+   * new post-review turns.
+   */
+  private reviewCoverageThreads(
+    prKey: string,
+    fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+  ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
+    const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
+    const linked = keys.slice(0, 8).flatMap((key) => {
+      const identity = parseThreadIdentityKey(key);
+      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
+    });
+    const threads = linked.length ? linked : [...fallback];
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    let cursor = 0;
+    for (const thread of threads) cursor = Math.max(cursor, registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
+    return { threads, ...(cursor > 0 ? { turnCursor: String(cursor) } : {}) };
+  }
+
+  /**
+   * One review-coverage runtime per owner: in-memory delta and verdict caches,
+   * Decision Model verdicts persisted per PR. Turn text comes only from the
+   * owning backend's protocol read and is never stored.
+   */
+  invalidateFactoryReviewPolicy(projectKey: string): void {
+    this.factoryReviewCoverageRuntime?.invalidatePolicy(projectKey.slice("directory:".length));
+  }
+
+  private factoryReviewCoverage(): FactoryReviewCoverageRuntime {
+    if (this.factoryReviewCoverageRuntime) return this.factoryReviewCoverageRuntime;
+    const policyReader = createGitDefaultBranchPolicyReader();
+    let verdicts: ReturnType<typeof createFactoryReviewCoverageStorage> | undefined;
+    this.factoryReviewCoverageRuntime = new FactoryReviewCoverageRuntime({
+      operatorRequiresExactHead: () => getDesktopSettingsService().resolveFactoryRequireExactHeadReview(),
+      readRepositoryPolicy: async (projectDir) => {
+        const repo = await policyReader.readDefaultBranchPolicy(projectDir);
+        const local = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[`directory:${projectDir}`];
+        const { policy } = effectiveFactoryPolicy(repo, local);
+        return {
+          ...(policy.review.coverage ? { coverage: policy.review.coverage } : {}),
+          alwaysHuman: policy.seats.alwaysHuman,
+        };
+      },
+      resolveDecisionPort: () => resolveReviewCoverageDecisionPort({
+        settings: getDesktopSettingsService(),
+        recordUsage: recordOpenAIDecisionsAttemptsUsage,
+      }),
+      readPostReviewTurns: async ({ threads, since, limit }) => {
+        const registry = getDesktopBackendRegistry();
+        const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {
+          const response = await registry.readThread({
+            backend: thread.backend,
+            threadId: thread.threadId,
+            includeTurns: true,
+            limit,
+            viewOnly: true,
+            countsAsActivity: false,
+          }).catch(() => undefined);
+          return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
+        }));
+        return turns.flat().slice(-limit);
+      },
+      verdicts: {
+        read: (prKey, cacheKey) => (verdicts ??= createFactoryReviewCoverageStorage()).read(prKey, cacheKey),
+        record: (row) => (verdicts ??= createFactoryReviewCoverageStorage()).record(row),
+      },
+      log: (message, fields) => appServerLog.debug(message, fields),
+    });
+    return this.factoryReviewCoverageRuntime;
+  }
+
+  private notifyFactoryReviewCoverageUpdated(params: {
+    projectKey: string;
+    prKey: string;
+    prNumber: number;
+  }): void {
+    if (!this.factoryReviewCoverageRuntime) return;
+    const key = `${params.projectKey}\0${params.prKey}`;
+    this.pendingFactoryReviewCoverageNotifications.set(key, params);
+    if (this.factoryReviewCoverageNotifyQueued) return;
+    this.factoryReviewCoverageNotifyQueued = true;
+    queueMicrotask(() => {
+      this.factoryReviewCoverageNotifyQueued = false;
+      const batch = [...this.pendingFactoryReviewCoverageNotifications.values()];
+      this.pendingFactoryReviewCoverageNotifications.clear();
+      if (batch.length === 0 || !this.factoryReviewCoverageRuntime) return;
+      let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+      try {
+        registry = getDesktopBackendRegistry();
+      } catch {
+        return;
+      }
+      for (const entry of batch) {
+        void registry.publishLocalEvent({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: entry,
+          },
+        }).catch((error: unknown) => {
+          appServerLog.debug("failed to publish factory review coverage update", {
+            projectKey: entry.projectKey,
+            prKey: entry.prKey,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    });
+  }
+
+  private async readFactoryFederatedThreads(): Promise<NavigationThreadSummary[]> {
+    const seen = new Set<string>();
+    const threads: NavigationThreadSummary[] = [];
+    let connectedByInstanceId = new Map<string, string>();
+    try {
+      const federation = getDesktopFederationRuntime();
+      connectedByInstanceId = new Map(
+        federation.connectedPeerTargets().map((peer) => [peer.target.instanceId, peer.label]),
+      );
+      for (const thread of federation.remoteThreadSummaries().cachedRemoteThreads()) {
+        const key = thread.federation?.ref
+          ? federatedThreadIdentityKey(thread.federation.ref)
+          : buildThreadIdentityKey(thread.source, thread.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        threads.push(thread);
+      }
+    } catch {
+      // Federation runtime may be uninitialized in isolated local tests.
+    }
+    try {
+      const overlayStore = this.getOverlayStore();
+      if (typeof overlayStore.listRemoteThreadPins === "function") {
+        const pins = await overlayStore.listRemoteThreadPins();
+        for (const pin of pins) {
+          if (pin.ref.target.scope !== "remote" || !pin.summary) continue;
+          const key = federatedThreadIdentityKey(pin.ref);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const instanceId = pin.ref.target.instanceId;
+          threads.push(projectPersistedRemotePinForFactory({
+            pin: { ref: pin.ref, summary: pin.summary, instanceLabel: pin.instanceLabel },
+            connectedLabel: connectedByInstanceId.get(instanceId),
+          }));
+        }
+      }
+    } catch {
+      // Overlay pin reads are best-effort; cached remote threads still apply.
+    }
+    return threads;
+  }
+
+  private setCachedFactoryOrigin(folder: string, entry: FactoryOriginCacheEntry): void {
+    this.factoryOrigins.delete(folder);
+    this.factoryOrigins.set(folder, entry);
+    while (this.factoryOrigins.size > FACTORY_ORIGIN_CACHE_LIMIT) {
+      const oldest = this.factoryOrigins.keys().next().value;
+      if (oldest === undefined) break;
+      this.factoryOrigins.delete(oldest);
+    }
+  }
+
+  private getFreshFactoryOriginEntry(folder: string, now = Date.now()): FactoryOriginCacheEntry | undefined {
+    const cached = this.factoryOrigins.get(folder);
+    if (!cached) return undefined;
+    if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) {
+      this.factoryOrigins.delete(folder);
+      return undefined;
+    }
+    this.factoryOrigins.delete(folder);
+    this.factoryOrigins.set(folder, cached);
+    return cached;
+  }
+
+  private readCachedFactoryOrigin(
+    folder: string,
+    resolveSsh?: (host: string) => Promise<string | undefined>,
+    now = Date.now(),
+  ): Promise<FactoryOrigin | undefined> {
+    let cached = this.getFreshFactoryOriginEntry(folder, now);
+    if (!cached) {
+      const entry: FactoryOriginCacheEntry = {
+        at: now,
+        origin: readFactoryDeliveryRemote(folder, resolveSsh).catch((error) => {
+          // Never poison the 30s origin cache when Git is temporarily throttled.
+          if (this.factoryOrigins.get(folder) === entry) this.factoryOrigins.delete(folder);
+          if (isGitLaunchCircuitOpenError(error)) throw error;
+          return undefined;
+        }),
+      };
+      this.setCachedFactoryOrigin(folder, entry);
+      cached = entry;
+    }
+    return cached.origin;
+  }
+
+  async setFactoryProjectTracking(projectKey: string, tracked: boolean, requireOwner: () => void): Promise<void> {
+    const config = getExistingDesktopConfigStore();
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
+    const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
+    if (remoteRepo) {
+      const normalizedKey = `repo:${remoteRepo.repositoryKey}`;
+      const currentTracked = tracking?.[normalizedKey] === true;
+      if (currentTracked === tracked) return;
+      requireOwner();
+      await getDesktopSettingsService().writeConfigPatchTargeted({
+        factory: { projectTracking: { projectKey: normalizedKey, tracked } },
+      });
+      return;
+    }
+    if (!projectKey.startsWith("directory:")) throw new Error("Select a Git checkout or a remote GitHub project.");
+    const store = this.getOverlayStore();
+    const launchpad = await store.getDirectoryLaunchpad({ directoryKey: projectKey });
+
+    let candidatePath: string | undefined;
+    let fromPinnedOnly = false;
+
+    if (launchpad) {
+      if (
+        launchpad.directoryKind === "directory"
+        && !launchpad.hiddenFromDirectoryList
+        && launchpad.directoryPath
+        && launchpad.federationTarget?.scope !== "remote"
+      ) {
+        candidatePath = launchpad.directoryPath;
+      }
+    }
+
+    if (!candidatePath && !launchpad) {
+      const sidebar = config
+        ? await readLocalNavigationDirectoryIndex()
+        : this.lastDirectoriesByKey.values();
+      for (const row of sidebar) {
+        if (row.key !== projectKey) continue;
+        if (
+          row.kind === "directory"
+          && row.path
+          && !("localAvailability" in row && row.localAvailability === "unconfigured")
+        ) {
+          candidatePath = row.path;
+        }
+        break;
+      }
+    }
+
+    if (!candidatePath && isFactoryProjectTracked(projectKey, factoryConfig)) {
+      candidatePath = trackedFactoryPath(projectKey, true);
+    }
+
+    if (!candidatePath) {
+      const overlays = await store.readAllDirectoryOverlays();
+      const pin = overlays[projectKey];
+      if (
+        pin?.pinnedRank
+        && (!launchpad || (
+          launchpad.registeredAt == null
+          && !launchpad.hiddenFromDirectoryList
+          && launchpad.directoryKind === "directory"
+          && launchpad.federationTarget?.scope !== "remote"
+        ))
+      ) {
+        const folder = projectKey.slice("directory:".length);
+        if (path.isAbsolute(folder)) {
+          candidatePath = folder;
+          fromPinnedOnly = true;
+        }
+      }
+    }
+
+    if (!candidatePath) throw new Error("Select a local Git checkout.");
+
+    const currentTracked = fromPinnedOnly ? false : isFactoryProjectTracked(projectKey, factoryConfig);
+    if (currentTracked === tracked) return;
+    if (tracked && !await readFactoryGitCheckout(candidatePath)) throw new Error("Select a local Git checkout.");
+    requireOwner();
+    await getDesktopSettingsService().writeConfigPatchTargeted({ factory: { projectTracking: { projectKey, tracked } } });
+  }
+
+  async listLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    const store = this.getOverlayStore();
+    const launchpads = await store.listDirectoryLaunchpads();
+    const config = getExistingDesktopConfigStore();
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
+    const sidebarRows = config
+      ? await readLocalNavigationDirectoryIndex().catch((error: unknown) => {
+        if (!(error instanceof IncompleteNavigationDirectoryInventoryError)) throw error;
+        // Startup coverage limits sidebar discovery, while profile projects remain authoritative.
+        return [];
+      })
+      : [...this.lastDirectoriesByKey.values()];
+    const sidebarByKey = new Map(sidebarRows.map((row) => [row.key, row]));
+    const linkedPrCountsByRepo = new Map<string, number>();
+    for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+      const hash = prKey.lastIndexOf("#");
+      if (hash <= 0) continue;
+      const repoKey = prKey.slice(0, hash).toLowerCase();
+      linkedPrCountsByRepo.set(repoKey, (linkedPrCountsByRepo.get(repoKey) ?? 0) + 1);
+    }
+
+    type ProjectCandidate = {
+      key: string;
+      label: string;
+      path: string;
+      registered: boolean;
+      lastActivityAt?: number;
+      recentThreadCount?: number;
+      activeThreadCount?: number;
+      pinned?: true;
+    };
+    const activityFor = (key: string, launchpadUpdatedAt?: number): Pick<
+      ProjectCandidate,
+      "lastActivityAt" | "recentThreadCount" | "activeThreadCount" | "pinned"
+    > => {
+      const sidebar = sidebarByKey.get(key);
+      const sidebarUpdatedAt = typeof sidebar?.latestUpdatedAt === "number" && Number.isFinite(sidebar.latestUpdatedAt)
+        ? sidebar.latestUpdatedAt
+        : 0;
+      const launchpadAt = typeof launchpadUpdatedAt === "number" && Number.isFinite(launchpadUpdatedAt)
+        ? launchpadUpdatedAt
+        : 0;
+      const lastActivityAt = Math.max(sidebarUpdatedAt, launchpadAt) || undefined;
+      const recentThreadCount = sidebar
+        ? (("counts" in sidebar ? sidebar.counts.total : sidebar.threadKeys.length) || undefined)
+        : undefined;
+      const activeThreadCount = sidebar && "counts" in sidebar && sidebar.counts.active > 0
+        ? sidebar.counts.active
+        : undefined;
+      const pinned = sidebar?.pinnedRank ? true as const : undefined;
+      return {
+        ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+        ...(recentThreadCount !== undefined ? { recentThreadCount } : {}),
+        ...(activeThreadCount !== undefined ? { activeThreadCount } : {}),
+        ...(pinned ? { pinned } : {}),
+      };
+    };
+
+    const projects: ProjectCandidate[] = launchpads.flatMap((project) =>
+      project.directoryKey.startsWith("directory:")
+        && project.directoryKind === "directory" && !project.hiddenFromDirectoryList
+        && project.directoryPath && project.federationTarget?.scope !== "remote"
+        ? [{
+          key: project.directoryKey,
+          label: project.directoryLabel,
+          path: project.directoryPath,
+          registered: project.registeredAt !== undefined,
+          ...activityFor(project.directoryKey, project.updatedAt),
+        }]
+        : [],
+    );
+    const seen = new Set(launchpads.map((project) => project.directoryKey));
+    for (const row of sidebarRows) {
+      if (row.kind !== "directory" || !row.path || ("localAvailability" in row && row.localAvailability === "unconfigured") || seen.has(row.key) || !row.key.startsWith("directory:")) continue;
+      seen.add(row.key);
+      projects.push({
+        key: row.key,
+        label: row.label,
+        path: row.path,
+        registered: false,
+        ...activityFor(row.key),
+      });
+    }
+    const configKeys = new Set([
+      ...Object.keys(tracking ?? {}),
+      ...Object.keys(factoryConfig?.projectPolicies ?? {}),
+    ]);
+    for (const key of configKeys) {
+      const enabled = isFactoryProjectTracked(key, factoryConfig);
+      const folder = enabled && !seen.has(key) ? trackedFactoryPath(key, true) : undefined;
+      if (folder) {
+        seen.add(key);
+        projects.push({
+          key,
+          label: path.basename(folder),
+          path: folder,
+          registered: false,
+          ...activityFor(key),
+        });
+      }
+    }
+    // The operator picks a project, not a repository name: origin names it.
+    // Sort by real activity before inspecting origins so active projects always
+    // claim Git and GitHub budgets ahead of dormant repositories.
+    const now = Date.now();
+    projects.sort((a, b) => compareFactoryProjectPriority(a, b, now));
+    const resolveSsh = createScopedSshResolver();
+    for (const [cachedPath, cached] of this.factoryOrigins) {
+      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(cachedPath);
+    }
+    let gitThrottled = false;
+    const inspect = async (project: ProjectCandidate): Promise<FactoryProjectOption> => {
+      const existingCached = this.getFreshFactoryOriginEntry(project.path, now);
+      const originPromise = (existingCached
+        ? existingCached.origin
+        : gitThrottled
+          ? Promise.resolve(undefined)
+          : this.readCachedFactoryOrigin(project.path, resolveSsh, now)
+      ).catch((error) => {
+        if (isGitLaunchCircuitOpenError(error)) gitThrottled = true;
+        return undefined;
+      });
+      const cached = existingCached ?? this.factoryOrigins.get(project.path);
+      // A linked worktree's `.git` is a file naming the clone's Git directory.
+      const linkedWorktreePromise = cached
+        ? (cached.linkedWorktree ??= fs.promises.lstat(path.join(project.path, ".git"))
+          .then((entry) => entry.isFile(), () => false))
+        : fs.promises.lstat(path.join(project.path, ".git")).then((entry) => entry.isFile(), () => false);
+      const [origin, linkedWorktree] = await Promise.all([originPromise, linkedWorktreePromise]);
+      const githubOrigin = origin?.host === "github.com" && !origin.owner.includes("/")
+        ? { owner: origin.owner, repository: origin.repo }
+        : undefined;
+      const cachedRepo = this.directoryGitStatus.getCachedRepositoryIdentity(project.key);
+      const originKey = githubOrigin
+        ? `github.com/${githubOrigin.owner}/${githubOrigin.repository}`.toLowerCase()
+        : undefined;
+      const repositoryKey = originKey ?? cachedRepo?.repositoryKey;
+      const isGitRepository = Boolean(repositoryKey || linkedWorktree || (!gitThrottled
+        && await readFactoryGitCheckout(project.path).catch(() => false)));
+      const mergedRemoteKeys = [...new Set([
+        ...(repositoryKey ? [repositoryKey] : []),
+        ...(cachedRepo?.repositoryKeys ?? []),
+      ])];
+      const linkedPrCount = repositoryKey ? linkedPrCountsByRepo.get(repositoryKey) : undefined;
+      const tracked = isFactoryProjectTracked(project.key, factoryConfig);
+      const requiresRegistration = !project.registered && !tracked;
+      return {
+        key: project.key, label: project.label, path: project.path, tracked,
+        ...(!githubOrigin ? { isGitRepository } : {}),
+        ...(requiresRegistration ? { requiresRegistration: true as const } : {}),
+        ...(githubOrigin ? { origin: githubOrigin } : {}),
+        ...(repositoryKey ? { repositoryKey } : {}),
+        ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
+        ...(linkedWorktree ? { linkedWorktree: true as const } : {}),
+        ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+        ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+        ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+        ...(linkedPrCount !== undefined && linkedPrCount > 0 ? { linkedPrCount } : {}),
+        ...(project.pinned ? { pinned: true as const } : {}),
+      };
+    };
+    // Limit simultaneous Git subprocesses when a large sidebar opens cold.
+    const available: FactoryProjectOption[] = [];
+    for (let start = 0; start < projects.length; start += 4) {
+      const batch = await Promise.all(projects.slice(start, start + 4).map(inspect));
+      available.push(...batch.filter((row) => !row.requiresRegistration || row.origin || row.isGitRepository));
+    }
+    available.sort((a, b) => compareFactoryProjectPriority(a, b, now));
+    if (!includePinned) return available;
+
+    const byKey = new Map(launchpads.map((row) => [row.directoryKey, row]));
+    const options: FactoryProjectOption[] = [...available];
+    const listed = new Set(available.map((row) => row.key));
+    const pinnedCandidates: ProjectCandidate[] = [];
+    for (const pin of Object.values(await store.readAllDirectoryOverlays())) {
+      if (listed.has(pin.directoryKey) || !pin.pinnedRank || !pin.directoryKey.startsWith("directory:")) continue;
+      const row = byKey.get(pin.directoryKey);
+      if (row && (row.registeredAt != null || row.hiddenFromDirectoryList
+        || row.directoryKind !== "directory" || row.federationTarget?.scope === "remote")) continue;
+      const folder = pin.directoryKey.slice("directory:".length);
+      if (!path.isAbsolute(folder)) continue;
+      pinnedCandidates.push({
+        key: pin.directoryKey,
+        label: row?.directoryLabel ?? path.basename(folder),
+        path: folder,
+        registered: false,
+        ...activityFor(pin.directoryKey, row?.updatedAt),
+        pinned: true,
+      });
+    }
+    for (let start = 0; start < pinnedCandidates.length; start += 4) {
+      const batch = await Promise.all(pinnedCandidates.slice(start, start + 4).map(inspect));
+      for (const inspected of batch) {
+        options.push({ ...inspected, tracked: false, requiresRegistration: true });
+      }
+    }
+    options.sort((a, b) => compareFactoryProjectPriority(a, b, now));
+    return options;
+  }
+
+  private localFactoryIdentity(): {
+    instanceId: string;
+    instanceLabel: string;
+    isAlwaysOn: boolean;
+    contained: boolean;
+  } {
+    const federation = getExistingDesktopFederationRuntime();
+    const config = getExistingDesktopConfigStore();
+    const fedConfig = config?.read("federation");
+    const instanceId = federation?.knownLocalInstanceId() ?? "local";
+    const instanceLabel = fedConfig?.instanceLabel?.trim() || os.hostname() || "This machine";
+    const isAlwaysOn = !process.versions.electron;
+    const contained = fedConfig?.memberRole === "contained";
+    return { instanceId, instanceLabel, isAlwaysOn, contained };
+  }
+
+  private recordPeerFactoryObservation(
+    instanceId: string,
+    update: {
+      repoKeys?: Iterable<string>;
+      absentRepoKeys?: Iterable<string>;
+      repoListComplete?: boolean;
+      refineryEligible?: boolean;
+      isAlwaysOn?: boolean;
+      assignments?: Iterable<FactoryRefineryAssignment>;
+    },
+  ): void {
+    const existing = this.factoryPeerObservations.get(instanceId) ?? {
+      repoKeys: new Set<string>(),
+      absentRepoKeys: new Set<string>(),
+      repoListComplete: false,
+      refineryEligible: true,
+      isAlwaysOn: false,
+      observedAt: Date.now(),
+      assignmentsByRepo: new Map<string, FactoryRefineryAssignment>(),
+    };
+    if (update.repoListComplete === true) {
+      existing.repoKeys.clear();
+      existing.absentRepoKeys.clear();
+      existing.repoListComplete = true;
+    } else if (update.repoListComplete === false) {
+      existing.repoListComplete = false;
+    }
+    if (update.repoKeys) {
+      for (const key of update.repoKeys) {
+        const normalized = normalizeCanonicalRepositoryKey(key);
+        if (normalized) {
+          existing.repoKeys.add(normalized);
+          existing.absentRepoKeys.delete(normalized);
+        }
+      }
+    }
+    if (update.absentRepoKeys) {
+      for (const key of update.absentRepoKeys) {
+        const normalized = normalizeCanonicalRepositoryKey(key);
+        if (normalized && !existing.repoKeys.has(normalized)) {
+          existing.absentRepoKeys.add(normalized);
+        }
+      }
+    }
+    if (update.refineryEligible !== undefined) {
+      existing.refineryEligible = update.refineryEligible;
+    }
+    if (update.isAlwaysOn !== undefined) {
+      existing.isAlwaysOn = update.isAlwaysOn;
+    }
+    if (update.assignments) {
+      for (const assignment of update.assignments) {
+        const normalized = normalizeCanonicalRepositoryKey(assignment.repositoryKey);
+        if (!normalized) continue;
+        const current = existing.assignmentsByRepo.get(normalized);
+        const joined = reconcileFactoryRefineryAssignment(current, assignment).assignment;
+        existing.assignmentsByRepo.set(normalized, joined);
+      }
+    }
+    existing.observedAt = Date.now();
+    this.factoryPeerObservations.set(instanceId, existing);
+  }
+
+  /**
+   * Serialized, strictly monotonic persistence for `[[factory.refinery]]`.
+   * Re-reads the latest stored assignment under a per-repository write chain so
+   * concurrent handoffs or peer syncs can never downgrade a higher fencing epoch.
+   */
+  private async persistFactoryRefineryAssignmentMonotonic(
+    incoming: FactoryRefineryAssignment,
+  ): Promise<{ assignment: FactoryRefineryAssignment; changed: boolean }> {
+    const repoKey = normalizeCanonicalRepositoryKey(incoming.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid Refinery repositoryKey.");
+    }
+    const normalizedIncoming: FactoryRefineryAssignment = {
+      ...incoming,
+      repositoryKey: repoKey,
+    };
+    const previous = this.refineryWriteChains.get(repoKey) ?? Promise.resolve();
+    let result: { assignment: FactoryRefineryAssignment; changed: boolean } = {
+      assignment: normalizedIncoming,
+      changed: false,
+    };
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const current = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey];
+        const reconciled = reconcileFactoryRefineryAssignment(current, normalizedIncoming);
+        result = reconciled;
+        if (reconciled.changed) {
+          await getDesktopSettingsService().writeConfigPatchTargeted({
+            factory: { refineryAssignment: reconciled.assignment },
+          });
+        }
+      });
+    this.refineryWriteChains.set(repoKey, next);
+    try {
+      await next;
+    } finally {
+      if (this.refineryWriteChains.get(repoKey) === next) {
+        this.refineryWriteChains.delete(repoKey);
+      }
+    }
+    return result;
+  }
+
+  async listFactoryPeerProjectsForFederation(
+    request: FactoryPeerProjectsRequest = { includeUntracked: true },
+  ): Promise<FactoryPeerProjectsResponse> {
+    const includeUntracked = request.includeUntracked !== false;
+    const localProjects = await this.listLocalFactoryProjects(includeUntracked).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const byRepoKey = new Map<string, FactoryPeerProjectSummary>();
+    for (const project of localProjects) {
+      if (!project.origin) continue;
+      const isTracked = project.tracked ?? !project.requiresRegistration;
+      if (!includeUntracked && !isTracked) continue;
+      const repoKey = normalizeCanonicalRepositoryKey(
+        project.repositoryKey ?? `github.com/${project.origin.owner}/${project.origin.repository}`,
+      );
+      if (!repoKey) continue;
+      const existing = byRepoKey.get(repoKey);
+      if (existing) {
+        // Prefer a tracked checkout, then non-worktree primary clone.
+        if (!existing.tracked && isTracked) {
+          byRepoKey.set(repoKey, {
+            repositoryKey: repoKey,
+            origin: { owner: project.origin.owner, repository: project.origin.repository },
+            label: project.label,
+            ownerProjectKey: project.key,
+            tracked: isTracked,
+            ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+            ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+            ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+            ...(project.linkedPrCount !== undefined ? { linkedPrCount: project.linkedPrCount } : {}),
+          });
+        }
+        continue;
+      }
+      byRepoKey.set(repoKey, {
+        repositoryKey: repoKey,
+        origin: { owner: project.origin.owner, repository: project.origin.repository },
+        label: project.label,
+        ownerProjectKey: project.key,
+        tracked: isTracked,
+        ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+        ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+        ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+        ...(project.linkedPrCount !== undefined ? { linkedPrCount: project.linkedPrCount } : {}),
+      });
+    }
+    const all = [...byRepoKey.values()];
+    const truncated = all.length > FACTORY_PEER_PROJECTS_LIMIT;
+    return {
+      projects: truncated ? all.slice(0, FACTORY_PEER_PROJECTS_LIMIT) : all,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
+  async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    const localProjects = await this.listLocalFactoryProjects(includePinned);
+    const config = getExistingDesktopConfigStore();
+    const tracking = config?.read("factory").tracking;
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const v2Peers = connectedPeers.filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && peer.capabilities.includes("thread_navigation"),
+    );
+
+    const peerBuckets = federation && v2Peers.length > 0
+      ? await Promise.all(
+        v2Peers.map(async (peer) => {
+          try {
+            const backend = federation.remoteBackend(peer.target);
+            if (!backend.listFactoryPeerProjects) return undefined;
+            const response = await backend.listFactoryPeerProjects(
+              { includeUntracked: true },
+              { deadlineAt: Date.now() + 4_000 },
+            );
+            const projects = response.projects ?? [];
+            this.recordPeerFactoryObservation(peer.target.instanceId, {
+              repoKeys: projects.map((entry) => entry.repositoryKey),
+              repoListComplete: !response.truncated,
+            });
+            return {
+              instanceId: peer.target.instanceId,
+              instanceLabel: peer.shortLabel ?? peer.label,
+              status: "connected" as const,
+              projects,
+            };
+          } catch {
+            return undefined;
+          }
+        }),
+      )
+      : [];
+
+    const validBuckets = peerBuckets.filter(
+      (entry): entry is NonNullable<typeof entry> => entry !== undefined,
+    );
+    return mergeLocalAndPeerFactoryProjects({
+      localProjects,
+      peerBuckets: validBuckets,
+      tracking,
+      now: Date.now(),
+    });
+  }
+
+  private async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
+    const remote = parseRemoteFactoryProjectKey(projectKey);
+    if (remote) return remote.repositoryKey;
+    const direct = normalizeCanonicalRepositoryKey(projectKey);
+    if (direct) return direct;
+    if (!projectKey.startsWith("directory:")) return undefined;
+    const cachedRepo = this.directoryGitStatus.getCachedRepositoryIdentity(projectKey);
+    if (cachedRepo?.repositoryKey) {
+      const normalized = normalizeCanonicalRepositoryKey(cachedRepo.repositoryKey);
+      if (normalized) return normalized;
+    }
+    const resolved = await this.resolveFactoryProject(projectKey, undefined, {
+      useCachedOrigin: true,
+      fallbackToCachedOriginOnThrottle: true,
+    }).catch(() => undefined);
+    if (resolved?.origin) {
+      return normalizeCanonicalRepositoryKey(
+        `${resolved.origin.host}/${resolved.origin.owner}/${resolved.origin.repo}`,
+      );
+    }
+    const localProjects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const matched = localProjects.find((candidate) => candidate.key === projectKey);
+    if (matched) {
+      return collectCanonicalRepositoryKeys(matched)[0];
+    }
+    return undefined;
+  }
+
+  private buildRefineryPeerObservations(
+    repositoryKey: string,
+    liveOverrides?: ReadonlyMap<string, {
+      hasRepository: "yes" | "no" | "unknown";
+      refineryEligible: boolean;
+      isAlwaysOn?: boolean;
+      observedAssignment?: FactoryRefineryAssignment;
+    }>,
+  ): FactoryRefineryPeerObservation[] {
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) return [];
+    const localId = federation.knownLocalInstanceId();
+    const visible = typeof federation.listVisiblePeers === "function"
+      ? federation.listVisiblePeers()
+      : federation.connectedPeerTargets().map((peer) => ({
+        instanceId: peer.target.instanceId,
+        label: peer.shortLabel ?? peer.label,
+        status: "connected" as const,
+        capabilities: peer.capabilities,
+      }));
+    const observations: FactoryRefineryPeerObservation[] = [];
+    for (const peer of visible) {
+      if (!peer.instanceId || (localId && peer.instanceId === localId)) continue;
+      const live = liveOverrides?.get(peer.instanceId);
+      const cached = this.factoryPeerObservations.get(peer.instanceId);
+      const hasRepository: "yes" | "no" | "unknown" = live
+        ? live.hasRepository
+        : cached
+          ? (cached.repoKeys.has(repositoryKey)
+            ? "yes"
+            : (cached.repoListComplete || cached.absentRepoKeys.has(repositoryKey) ? "no" : "unknown"))
+          : "unknown";
+      const observedAssignment = live?.observedAssignment
+        ?? cached?.assignmentsByRepo.get(repositoryKey);
+      observations.push({
+        instanceId: peer.instanceId,
+        instanceLabel: peer.label,
+        status: peer.status,
+        supportsFactoryV2: peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY),
+        hasRepository,
+        refineryEligible: live?.refineryEligible ?? cached?.refineryEligible ?? true,
+        isAlwaysOn: live?.isAlwaysOn ?? cached?.isAlwaysOn ?? false,
+        ...(observedAssignment ? { observedAssignment } : {}),
+      });
+    }
+    return observations;
+  }
+
+  private async listLocalFactoryProjectsCoalesced(): Promise<FactoryProjectOption[]> {
+    if (this.inFlightLocalFactoryProjects) {
+      return await this.inFlightLocalFactoryProjects;
+    }
+    const pending = this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    this.inFlightLocalFactoryProjects = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.inFlightLocalFactoryProjects === pending) {
+        this.inFlightLocalFactoryProjects = undefined;
+      }
+    }
+  }
+
+  /**
+   * Evaluates whether THIS instance currently holds singleton per-repo Refinery
+   * authority for `repositoryKeyOrProjectKey`. Fails closed whenever another
+   * host is pinned/elected, Refinery is disabled, or a known repo peer is
+   * offline in `"auto"` mode.
+   */
+  async evaluateLocalFactoryRefineryAuthority(
+    repositoryKeyOrProjectKey: string,
+    options?: {
+      hasLocalCheckout?: boolean;
+      leaseHeld?: boolean;
+      livePeerOverrides?: ReadonlyMap<string, {
+        hasRepository: "yes" | "no" | "unknown";
+        refineryEligible: boolean;
+        isAlwaysOn?: boolean;
+        observedAssignment?: FactoryRefineryAssignment;
+      }>;
+    },
+  ): Promise<FactoryRefineryAuthorityDecision> {
+    const canonicalKey = await this.resolveCanonicalRepositoryKeyForProject(repositoryKeyOrProjectKey);
+    const repositoryKey = canonicalKey ?? repositoryKeyOrProjectKey.toLowerCase();
+    const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
+    const config = getExistingDesktopConfigStore();
+    const localAssignment = config?.read("factory").refineryAssignments?.[repositoryKey];
+
+    if ((this.refineryHandoffInFlightCounts.get(repositoryKey) ?? 0) > 0) {
+      return {
+        repositoryKey,
+        authorized: false,
+        role: "standby",
+        reason: "local_ineligible",
+        mode: localAssignment?.mode ?? "auto",
+        epoch: localAssignment?.epoch ?? 0,
+        detail: "Refinery handoff is in progress for this repository; standing by until peers confirm.",
+      };
+    }
+
+    let hasLocalCheckout = options?.hasLocalCheckout;
+    if (hasLocalCheckout === undefined) {
+      if (isRemoteFactoryProjectKey(repositoryKeyOrProjectKey)) {
+        hasLocalCheckout = false;
+      } else if (repositoryKeyOrProjectKey.startsWith("directory:")) {
+        hasLocalCheckout = Boolean(
+          await this.resolveFactoryProject(repositoryKeyOrProjectKey, undefined, {
+            useCachedOrigin: true,
+            fallbackToCachedOriginOnThrottle: true,
+          }).catch(() => undefined),
+        );
+      } else {
+        const localProjects = await this.listLocalFactoryProjectsCoalesced();
+        hasLocalCheckout = matchOwnerProjectsByRepositoryKeys(localProjects, [repositoryKey]).size > 0;
+      }
+    }
+
+    let githubEnabled = true;
+    try {
+      githubEnabled = getDesktopSettingsService().isForgeEnabled("github");
+    } catch {
+      githubEnabled = true;
+    }
+    const leaseHeld = options?.leaseHeld ?? getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld;
+    const localOnly = !canonicalKey && repositoryKeyOrProjectKey.startsWith("directory:");
+    const localEligible = Boolean(hasLocalCheckout && leaseHeld && (localOnly || githubEnabled) && !contained);
+    const peers = this.buildRefineryPeerObservations(repositoryKey, options?.livePeerOverrides);
+
+    return evaluateFactoryRefineryAuthority({
+      repositoryKey,
+      localInstanceId: instanceId,
+      localInstanceLabel: instanceLabel,
+      localEligible,
+      localIsAlwaysOn: isAlwaysOn,
+      localAssignment,
+      peers,
+    });
+  }
+
+  private async readLocalProjectPolicyStatus(
+    project: FactoryProjectOption,
+    repositoryKey: string,
+  ): Promise<FactoryPeerProjectPolicyStatus> {
+    const config = getExistingDesktopConfigStore();
+    const factoryConfig = config?.read("factory");
+    const localPolicy = factoryConfig?.projectPolicies?.[project.key];
+    const localMode = localPolicy?.autopilotMode ?? "off";
+    const parsedRepo = await this.factoryPolicyReader
+      .readDefaultBranchPolicy(project.path)
+      .catch(() => undefined);
+    const effective = parsedRepo
+      ? effectiveFactoryPolicy(parsedRepo, localPolicy)
+      : undefined;
+    const effectiveMode = effective?.policy.autopilot.mode ?? localMode;
+    const repoPolicyFound = Boolean(effective?.policy.source.found);
+    const policySource = effective?.policy.policySource ?? (localPolicy ? "local" : "default");
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repositoryKey, {
+      hasLocalCheckout: true,
+    });
+    const assignment = factoryConfig?.refineryAssignments?.[repositoryKey];
+
+    return {
+      repositoryKey,
+      ownerProjectKey: project.key,
+      projectLabel: project.label,
+      effectiveMode,
+      localMode,
+      policySource,
+      repoPolicyFound,
+      tracked: Boolean(project.tracked ?? !project.requiresRegistration),
+      refinery: {
+        mode: authority.mode,
+        role: authority.role,
+        authorized: authority.authorized,
+        reason: authority.reason,
+        epoch: authority.epoch,
+        ...(authority.activeHostInstanceId ? { activeHostInstanceId: authority.activeHostInstanceId } : {}),
+        ...(authority.activeHostLabel ? { activeHostLabel: authority.activeHostLabel } : {}),
+        ...(assignment ? { assignment } : {}),
+      },
+    };
+  }
+
+  async readFactoryPeerPoliciesForFederation(
+    request: FactoryPeerPoliciesRequest,
+  ): Promise<FactoryPeerPoliciesResponse> {
+    const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
+    const localPlacement = getExistingDesktopFederationRuntime()?.localPlacementHostInfo?.();
+    const isOutpost = localPlacement?.isOutpost ?? false;
+    const effectiveRole = contained ? "contained" : (localPlacement?.effectiveRole ?? "full");
+    const isContainedOutpost = isOutpost && effectiveRole === "contained";
+    let githubEnabled = true;
+    try {
+      githubEnabled = getDesktopSettingsService().isForgeEnabled("github");
+    } catch {
+      githubEnabled = true;
+    }
+    const refineryEligible = githubEnabled && !contained;
+    if (request.repositoryKeys.length === 0) {
+      return {
+        instanceId,
+        instanceLabel,
+        refineryEligible,
+        isAlwaysOn,
+        ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+        isOutpost,
+        effectiveRole,
+        isContainedOutpost,
+        policies: [],
+      };
+    }
+    const localProjects = await this.listLocalFactoryProjects(true).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, request.repositoryKeys);
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
+    const bestByRepoKey = new Map<string, FactoryProjectOption>();
+    for (const [projectKey, repoKey] of matched.entries()) {
+      const candidate = projectByKey.get(projectKey);
+      if (!candidate) continue;
+      const existing = bestByRepoKey.get(repoKey);
+      if (!existing) {
+        bestByRepoKey.set(repoKey, candidate);
+        continue;
+      }
+      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
+      if (candTracked !== existingTracked) {
+        if (candTracked) bestByRepoKey.set(repoKey, candidate);
+      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
+        bestByRepoKey.set(repoKey, candidate);
+      }
+    }
+
+    const policies = await Promise.all(
+      [...bestByRepoKey.entries()].map(([repoKey, project]) =>
+        this.readLocalProjectPolicyStatus(project, repoKey),
+      ),
+    );
+    return {
+      instanceId,
+      instanceLabel,
+      refineryEligible,
+      isAlwaysOn,
+      ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+      isOutpost,
+      effectiveRole,
+      isContainedOutpost,
+      policies,
+    };
+  }
+
+  async setFactoryPeerAutopilotModeForFederation(
+    request: FactorySetPeerAutopilotModeRequest,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    const localProjects = await this.listLocalFactoryProjects(true).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, [request.repositoryKey]);
+    if (matched.size === 0) {
+      throw new Error(`This machine has no checkout for ${request.repositoryKey}.`);
+    }
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    let targetProject: FactoryProjectOption | undefined;
+    if (request.ownerProjectKey && matched.has(request.ownerProjectKey)) {
+      targetProject = projectByKey.get(request.ownerProjectKey);
+    }
+    if (!targetProject) {
+      // Pick best matched local project (tracked primary clone preferred).
+      for (const projectKey of matched.keys()) {
+        const candidate = projectByKey.get(projectKey);
+        if (!candidate) continue;
+        if (!targetProject) {
+          targetProject = candidate;
+          continue;
+        }
+        const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+        const curTracked = Boolean(targetProject.tracked ?? !targetProject.requiresRegistration);
+        if (candTracked && !curTracked) targetProject = candidate;
+      }
+    }
+    if (!targetProject) {
+      throw new Error(`This machine has no accessible checkout for ${request.repositoryKey}.`);
+    }
+    await getDesktopSettingsService().writeConfigPatchTargeted({
+      factory: {
+        projectPolicy: {
+          projectKey: targetProject.key,
+          patch: { autopilotMode: request.mode },
+        },
+      },
+    });
+    this.invalidateFactoryReviewPolicy(targetProject.key);
+    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey);
+    return { ok: true, policy };
+  }
+
+  async syncFactoryRefineryAssignmentForFederation(
+    request: FactorySyncRefineryAssignmentRequest,
+  ): Promise<FactorySyncRefineryAssignmentResponse> {
+    const incoming = request.assignment;
+    const repoKey = normalizeCanonicalRepositoryKey(incoming.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid Refinery repositoryKey.");
+    }
+    const { assignment: winner, changed } = await this.persistFactoryRefineryAssignmentMonotonic({
+      ...incoming,
+      repositoryKey: repoKey,
+    });
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
+    return {
+      ok: true,
+      accepted: changed,
+      effectiveAssignment: winner,
+      authority,
+    };
+  }
+
+  async syncRefineryAssignmentsToPeer(instanceId: string): Promise<void> {
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) return;
+    const peer = federation.connectedPeerTargets().find(
+      (candidate) =>
+        candidate.target.instanceId === instanceId
+        && candidate.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && candidate.capabilities.includes("turn_control"),
+    );
+    if (!peer) return;
+    const assignments = getExistingDesktopConfigStore()?.read("factory").refineryAssignments;
+    if (!assignments) return;
+    const entries = Object.values(assignments);
+    if (entries.length === 0) return;
+    const backend = federation.remoteBackend(peer.target);
+    if (!backend.syncFactoryRefineryAssignment) return;
+    const SYNC_CONCURRENCY = 4;
+    for (let offset = 0; offset < entries.length; offset += SYNC_CONCURRENCY) {
+      const batch = entries.slice(offset, offset + SYNC_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (assignment) => {
+          try {
+            const response = await backend.syncFactoryRefineryAssignment!(
+              { assignment },
+              { deadlineAt: Date.now() + 4_000 },
+            );
+            if (response.effectiveAssignment) {
+              this.recordPeerFactoryObservation(instanceId, {
+                assignments: [response.effectiveAssignment],
+              });
+              // If peer held a strictly higher epoch, converge locally too!
+              await this.persistFactoryRefineryAssignmentMonotonic(response.effectiveAssignment);
+            }
+          } catch {
+            // Non-fatal reconnect catchup error; peer remains fenced on next refresh.
+          }
+        }),
+      );
+    }
+  }
+
+  async readFactoryFederationPolicies(
+    request: FactoryReadFederationPoliciesRequest,
+  ): Promise<FactoryReadFederationPoliciesResponse> {
+    const repoKeys = [...new Set(
+      (request.repositoryKeys ?? [])
+        .map((key) => normalizeCanonicalRepositoryKey(key))
+        .filter((key): key is string => Boolean(key)),
+    )].slice(0, 100);
+    if (repoKeys.length === 0) return { repositories: {} };
+
+    const localIdentity = this.localFactoryIdentity();
+    const localPoliciesResponse = await this.readFactoryPeerPoliciesForFederation({
+      repositoryKeys: repoKeys,
+    });
+    const localByRepo = new Map(localPoliciesResponse.policies.map((entry) => [entry.repositoryKey, entry]));
+
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const visiblePeers = federation && typeof federation.listVisiblePeers === "function"
+      ? federation.listVisiblePeers()
+      : connectedPeers.map((peer) => ({
+        instanceId: peer.target.instanceId,
+        label: peer.shortLabel ?? peer.label,
+        status: "connected" as const,
+        capabilities: peer.capabilities,
+      }));
+    const placementPeersById = new Map(
+      (federation && typeof federation.listFactoryPlacementPeers === "function"
+        ? federation.listFactoryPlacementPeers()
+        : []).map((peer) => [peer.instanceId, peer]),
+    );
+    const localPlacement = federation?.localPlacementHostInfo?.();
+    const connectedById = new Map(connectedPeers.map((peer) => [peer.target.instanceId, peer]));
+
+    const peerResponses = federation
+      ? await Promise.all(
+        connectedPeers
+          .filter(
+            (peer) =>
+              peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+              && peer.capabilities.includes("thread_navigation"),
+          )
+          .map(async (peer) => {
+            try {
+              const backend = federation.remoteBackend(peer.target);
+              if (!backend.readFactoryPeerPolicies) return undefined;
+              const response = await backend.readFactoryPeerPolicies(
+                { repositoryKeys: repoKeys },
+                { deadlineAt: Date.now() + 5_000 },
+              );
+              const matchedKeys = response.policies.map((entry) => entry.repositoryKey);
+              const matchedKeySet = new Set(
+                matchedKeys
+                  .map((key) => normalizeCanonicalRepositoryKey(key))
+                  .filter((key): key is string => Boolean(key)),
+              );
+              const absentRepoKeys = repoKeys.filter((key) => !matchedKeySet.has(key));
+              const assignments = response.policies
+                .map((entry) => entry.refinery?.assignment)
+                .filter((entry): entry is FactoryRefineryAssignment => Boolean(entry));
+              this.recordPeerFactoryObservation(peer.target.instanceId, {
+                repoKeys: matchedKeys,
+                absentRepoKeys,
+                refineryEligible: response.refineryEligible,
+                isAlwaysOn: Boolean(response.isAlwaysOn),
+                assignments,
+              });
+              return {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                canTogglePolicy: peer.capabilities.includes("turn_control"),
+                response,
+              };
+            } catch (error) {
+              return {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                canTogglePolicy: peer.capabilities.includes("turn_control"),
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }),
+      )
+      : [];
+
+    const peerResponseById = new Map(
+      peerResponses
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
+        .map((entry) => [entry.instanceId, entry]),
+    );
+
+    const repositories: Record<string, FactoryFederationRepositoryPolicySummary> = {};
+    const localAssignments = getExistingDesktopConfigStore()?.read("factory").refineryAssignments ?? {};
+
+    for (const repoKey of repoKeys) {
+      const localPolicy = localByRepo.get(repoKey);
+      const livePeerOverrides = new Map<string, {
+        hasRepository: "yes" | "no" | "unknown";
+        refineryEligible: boolean;
+        isAlwaysOn?: boolean;
+        observedAssignment?: FactoryRefineryAssignment;
+      }>();
+      const observedAssignments: Array<FactoryRefineryAssignment | undefined> = [localAssignments[repoKey]];
+      const hosts: FactoryFederationHostPolicyEntry[] = [
+        {
+          instanceId: localIdentity.instanceId,
+          instanceLabel: localIdentity.instanceLabel,
+          isLocal: true,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: Boolean(localPolicy),
+          refineryEligible: localPoliciesResponse.refineryEligible && Boolean(localPolicy),
+          isAlwaysOn: localIdentity.isAlwaysOn,
+          ...(localPlacement?.machineId ? { machineId: localPlacement.machineId } : {}),
+          isOutpost: localPlacement?.isOutpost ?? false,
+          effectiveRole: localIdentity.contained ? "contained" : (localPlacement?.effectiveRole ?? "full"),
+          isContainedOutpost: Boolean(
+            (localPlacement?.isOutpost ?? false)
+            && (localIdentity.contained || localPlacement?.effectiveRole === "contained"),
+          ),
+          hasCheckout: Boolean(localPolicy),
+          ...(localPolicy ? {
+            ownerProjectKey: localPolicy.ownerProjectKey,
+            effectiveMode: localPolicy.effectiveMode,
+            localMode: localPolicy.localMode,
+            policySource: localPolicy.policySource,
+            repoPolicyFound: localPolicy.repoPolicyFound,
+            tracked: localPolicy.tracked,
+            refineryRole: localPolicy.refinery?.role,
+            refineryAuthorized: localPolicy.refinery?.authorized,
+            refineryReason: localPolicy.refinery?.reason,
+          } : {}),
+        },
+      ];
+
+      for (const peer of visiblePeers) {
+        if (!peer.instanceId || peer.instanceId === localIdentity.instanceId) continue;
+        const connected = connectedById.get(peer.instanceId);
+        const supportsV2 = peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY);
+        const fetched = peerResponseById.get(peer.instanceId);
+        const fetchedPolicy = fetched && "response" in fetched && fetched.response
+          ? fetched.response.policies.find((entry) => entry.repositoryKey === repoKey)
+          : undefined;
+        const cached = this.factoryPeerObservations.get(peer.instanceId);
+        const peerAssignment = fetchedPolicy?.refinery?.assignment ?? cached?.assignmentsByRepo.get(repoKey);
+        if (peerAssignment) observedAssignments.push(peerAssignment);
+
+        if (fetched && "response" in fetched && fetched.response) {
+          livePeerOverrides.set(peer.instanceId, {
+            hasRepository: fetchedPolicy ? "yes" : "no",
+            refineryEligible: Boolean(fetched.response.refineryEligible && fetchedPolicy),
+            isAlwaysOn: fetched.response.isAlwaysOn,
+            ...(peerAssignment ? { observedAssignment: peerAssignment } : {}),
+          });
+        }
+
+        const hasCheckout = fetched && "response" in fetched && fetched.response
+          ? Boolean(fetchedPolicy)
+          : Boolean(cached?.repoKeys.has(repoKey));
+        const placementPeer = placementPeersById.get(peer.instanceId);
+        const fetchedResponse = fetched && "response" in fetched ? fetched.response : undefined;
+        const peerMachineId = placementPeer?.machineId ?? fetchedResponse?.machineId;
+        const peerIsOutpost = Boolean(placementPeer?.isOutpost || fetchedResponse?.isOutpost);
+        // Containment is strictly fail-closed: if either local gateway permission
+        // role or the peer's own reported role is contained, effectiveRole is contained.
+        const peerEffectiveRole = (
+          placementPeer?.effectiveRole === "contained"
+          || fetchedResponse?.effectiveRole === "contained"
+        )
+          ? "contained"
+          : "full";
+        const peerIsContainedOutpost = peerIsOutpost && peerEffectiveRole === "contained";
+
+        hosts.push({
+          instanceId: peer.instanceId,
+          instanceLabel: connected?.shortLabel ?? connected?.label ?? peer.label,
+          isLocal: false,
+          status: peer.status,
+          supportsRemotePolicy: supportsV2,
+          canTogglePolicy: Boolean(
+            peer.status === "connected"
+            && supportsV2
+            && hasCheckout
+            && peer.capabilities.includes("turn_control")
+            && !fetchedPolicy?.repoPolicyFound,
+          ),
+          refineryEligible: Boolean(
+            (fetchedResponse ? fetchedResponse.refineryEligible : cached?.refineryEligible ?? true)
+            && hasCheckout,
+          ),
+          isAlwaysOn: fetchedResponse ? fetchedResponse.isAlwaysOn : (placementPeer?.isAlwaysOn ?? cached?.isAlwaysOn),
+          ...(peerMachineId ? { machineId: peerMachineId } : {}),
+          isOutpost: peerIsOutpost,
+          effectiveRole: peerEffectiveRole,
+          isContainedOutpost: peerIsContainedOutpost,
+          hasCheckout,
+          ...(fetchedPolicy ? {
+            ownerProjectKey: fetchedPolicy.ownerProjectKey,
+            effectiveMode: fetchedPolicy.effectiveMode,
+            localMode: fetchedPolicy.localMode,
+            policySource: fetchedPolicy.policySource,
+            repoPolicyFound: fetchedPolicy.repoPolicyFound,
+            tracked: fetchedPolicy.tracked,
+            refineryRole: fetchedPolicy.refinery?.role,
+            refineryAuthorized: fetchedPolicy.refinery?.authorized,
+            refineryReason: fetchedPolicy.refinery?.reason,
+          } : {}),
+          ...(fetched && "error" in fetched && fetched.error ? { error: fetched.error } : {}),
+        });
+      }
+
+      const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey, {
+        hasLocalCheckout: Boolean(localPolicy),
+        livePeerOverrides,
+      });
+      const assignment = resolveHighestFactoryRefineryAssignment(observedAssignments);
+
+      // Update local host's resolved Refinery role in the summary with live observations.
+      if (hosts[0]) {
+        hosts[0].refineryRole = authority.role;
+        hosts[0].refineryAuthorized = authority.authorized;
+        hosts[0].refineryReason = authority.reason;
+      }
+
+      repositories[repoKey] = {
+        repositoryKey: repoKey,
+        hosts,
+        ...(assignment ? { assignment } : {}),
+        authority,
+      };
+    }
+
+    return { repositories };
+  }
+
+  async setFactoryPeerAutopilotMode(
+    request: FactoryViewerSetPeerAutopilotModeRequest,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    const repoKey = normalizeCanonicalRepositoryKey(request.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid repositoryKey.");
+    }
+    const { instanceId: localId } = this.localFactoryIdentity();
+    if (!request.instanceId || request.instanceId === localId) {
+      return await this.setFactoryPeerAutopilotModeForFederation({
+        repositoryKey: repoKey,
+        mode: request.mode,
+        ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
+      });
+    }
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) throw new Error("Federation runtime is unavailable.");
+    const peer = federation.connectedPeerTargets().find(
+      (candidate) => candidate.target.instanceId === request.instanceId,
+    );
+    if (!peer) {
+      throw new Error("The selected machine is offline. Reconnect it to change its Semi-auto mode.");
+    }
+    if (!peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)) {
+      throw new Error(`${peer.shortLabel ?? peer.label} needs an update to support remote Semi-auto policy control.`);
+    }
+    if (!peer.capabilities.includes("turn_control")) {
+      throw new Error(`${peer.shortLabel ?? peer.label} does not grant turn control to this machine.`);
+    }
+    const backend = federation.remoteBackend(peer.target);
+    if (!backend.setFactoryPeerAutopilotMode) {
+      throw new Error(`${peer.shortLabel ?? peer.label} does not support remote Semi-auto policy control.`);
+    }
+    return await backend.setFactoryPeerAutopilotMode({
+      repositoryKey: repoKey,
+      mode: request.mode,
+      ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
+    });
+  }
+
+  async setFactoryRefineryHost(
+    request: FactoryViewerSetRefineryHostRequest,
+  ): Promise<FactoryViewerSetRefineryHostResponse> {
+    const repoKey = normalizeCanonicalRepositoryKey(request.repositoryKey);
+    if (!repoKey) throw new Error("Invalid repositoryKey for Refinery assignment.");
+    if (request.mode === "pinned" && (!request.hostInstanceId || !request.hostInstanceId.trim())) {
+      throw new Error("Select a host to pin as Refinery.");
+    }
+
+    // Serialize concurrent Refinery handoffs per repository so epochs increment
+    // strictly monotonically and in-flight fencing is never cleared prematurely.
+    const previous = this.refineryHandoffChains.get(repoKey) ?? Promise.resolve();
+    const runHandoff = previous
+      .catch(() => undefined)
+      .then(async () => await this.executeFactoryRefineryHostHandoff(repoKey, request));
+    this.refineryHandoffChains.set(repoKey, runHandoff);
+    try {
+      return await runHandoff;
+    } finally {
+      if (this.refineryHandoffChains.get(repoKey) === runHandoff) {
+        this.refineryHandoffChains.delete(repoKey);
+      }
+    }
+  }
+
+  private async executeFactoryRefineryHostHandoff(
+    repoKey: string,
+    request: FactoryViewerSetRefineryHostRequest,
+  ): Promise<FactoryViewerSetRefineryHostResponse> {
+    const { instanceId: localId, instanceLabel: localLabel } = this.localFactoryIdentity();
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const syncablePeers = connectedPeers.filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && peer.capabilities.includes("turn_control"),
+    );
+    const peerById = new Map(syncablePeers.map((peer) => [peer.target.instanceId, peer]));
+
+    // Collect all known epochs across local config + cached peer observations.
+    const knownAssignments: Array<FactoryRefineryAssignment | undefined> = [
+      getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey],
+    ];
+    for (const obs of this.factoryPeerObservations.values()) {
+      knownAssignments.push(obs.assignmentsByRepo.get(repoKey));
+    }
+    const epoch = nextFactoryRefineryEpoch(knownAssignments);
+    const targetId = request.mode === "pinned" ? request.hostInstanceId!.trim() : undefined;
+    const targetLabel = targetId
+      ? (targetId === localId
+        ? localLabel
+        : (peerById.get(targetId)?.shortLabel ?? peerById.get(targetId)?.label ?? request.hostLabel?.trim() ?? targetId))
+      : undefined;
+
+    const assignment: FactoryRefineryAssignment = {
+      repositoryKey: repoKey,
+      mode: request.mode,
+      epoch,
+      updatedAt: Date.now(),
+      updatedByInstanceId: localId,
+      ...(targetId ? { hostInstanceId: targetId } : {}),
+      ...(targetLabel ? { hostLabel: targetLabel } : {}),
+    };
+
+    // Two-phase demote-first handoff:
+    // 1. Demote all non-target connected peers first (plus persist locally if local is NOT the new target).
+    // 2. Promote the new target host last so two hosts never overlap as primary.
+    const { demoteFirst, promoteLast } = planFactoryRefineryHandoffOrder({
+      targetHostInstanceId: targetId,
+      connectedPeerIds: syncablePeers.map((peer) => peer.target.instanceId),
+    });
+
+    const syncedPeerIds: string[] = [];
+    const failedPeers: Array<{ instanceId: string; instanceLabel: string; error: string }> = [];
+    let higherObserved: FactoryRefineryAssignment | undefined;
+
+    const syncOnePeer = async (peerId: string) => {
+      const peer = peerById.get(peerId);
+      if (!peer || !federation) return;
+      const peerLabel = peer.shortLabel ?? peer.label;
+      try {
+        const backend = federation.remoteBackend(peer.target);
+        if (!backend.syncFactoryRefineryAssignment) return;
+        const response = await backend.syncFactoryRefineryAssignment(
+          { assignment },
+          { deadlineAt: Date.now() + 5_000 },
+        );
+        if (response.effectiveAssignment) {
+          this.recordPeerFactoryObservation(peerId, {
+            assignments: [response.effectiveAssignment],
+          });
+          const cmp = compareFactoryRefineryAssignments(response.effectiveAssignment, assignment);
+          if (cmp > 0) {
+            higherObserved = reconcileFactoryRefineryAssignment(
+              higherObserved,
+              response.effectiveAssignment,
+            ).assignment;
+            failedPeers.push({
+              instanceId: peerId,
+              instanceLabel: peerLabel,
+              error: `Peer holds a newer Refinery assignment (epoch ${response.effectiveAssignment.epoch}).`,
+            });
+            return;
+          }
+          if (!response.accepted && cmp < 0) {
+            failedPeers.push({
+              instanceId: peerId,
+              instanceLabel: peerLabel,
+              error: "Peer rejected Refinery assignment.",
+            });
+            return;
+          }
+        }
+        syncedPeerIds.push(peerId);
+      } catch (error) {
+        failedPeers.push({
+          instanceId: peerId,
+          instanceLabel: peerLabel,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
+    let finalAssignment: FactoryRefineryAssignment = assignment;
+    this.refineryHandoffInFlightCounts.set(
+      repoKey,
+      (this.refineryHandoffInFlightCounts.get(repoKey) ?? 0) + 1,
+    );
+    try {
+      // Phase 1: demote all non-target connected peers first while local is fenced in-flight.
+      await Promise.all(demoteFirst.map(syncOnePeer));
+
+      // Reconcile any higher concurrent epoch from a peer or local config.toml before promoting.
+      const currentLocal = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey];
+      const winningBeforePromote = resolveHighestFactoryRefineryAssignment([
+        currentLocal,
+        higherObserved,
+      ]);
+      if (
+        winningBeforePromote
+        && compareFactoryRefineryAssignments(winningBeforePromote, assignment) > 0
+      ) {
+        const converged = await this.persistFactoryRefineryAssignmentMonotonic(winningBeforePromote);
+        finalAssignment = converged.assignment;
+      } else if (request.mode === "pinned" && failedPeers.length > 0) {
+        // Fail closed: never promote a new pinned host when a connected peer failed Phase 1 demotion.
+        const names = failedPeers.map((peer) => peer.instanceLabel).join(", ");
+        throw new Error(
+          `Refinery handoff aborted before promotion because ${names} could not be demoted.`,
+        );
+      } else {
+        // Phase 2: persist monotonically locally, then promote the designated target peer (if remote).
+        const persisted = await this.persistFactoryRefineryAssignmentMonotonic(assignment);
+        finalAssignment = persisted.assignment;
+        if (compareFactoryRefineryAssignments(persisted.assignment, assignment) === 0) {
+          await Promise.all(promoteLast.map(syncOnePeer));
+          if (
+            higherObserved
+            && compareFactoryRefineryAssignments(higherObserved, finalAssignment) > 0
+          ) {
+            const converged = await this.persistFactoryRefineryAssignmentMonotonic(higherObserved);
+            finalAssignment = converged.assignment;
+          }
+        }
+      }
+    } finally {
+      const remaining = (this.refineryHandoffInFlightCounts.get(repoKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.refineryHandoffInFlightCounts.delete(repoKey);
+      } else {
+        this.refineryHandoffInFlightCounts.set(repoKey, remaining);
+      }
+    }
+
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
+    return {
+      ok: true,
+      assignment: finalAssignment,
+      authority,
+      syncedPeerIds,
+      failedPeers,
+    };
+  }
 
   getForgeCiClient(): ForgeCiClient {
     this.forgeCiClient ??= new ForgeCiClient({
       gitlab: this.getPrFetcher().gitlab,
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
-      takeToken: (source) => this.takePrPollingToken(source === "operator_merge_preflight" ? "Operator merge preflight" : "Agent CI read"),
+      refundToken: (key) => {
+        const bucket = this.prStatusTokenBuckets.forKey(key);
+        bucket.refund();
+        this.prActivity.record({
+          category: "budget", budget: "polling", source: "Forge request", prKeys: [], threadKeys: [],
+          delta: 1, availableTokens: bucket.availableTokens,
+          message: "Request budget returned after cache validation or skipped dispatch",
+        });
+      },
+      takeToken: (source, bucketKey) => {
+        if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4, bucketKey);
+        const label = source === "operator_merge_preflight"
+          ? "Operator merge preflight"
+          : source === "factory_board"
+            ? "Factory board read"
+            : "Agent CI read";
+        return this.takePrPollingToken(label, [], [], 0, bucketKey);
+      },
     });
     return this.forgeCiClient;
   }
 
-  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
-  private async resolveForgeThreadScope(backend: string, threadId: string) {
+  private async findForgeToolThread(backend: AppServerBackendKind, threadId: string) {
+    const active = await getDesktopBackendRegistry().listThreads({
+      backend, callerReason: "forge-thread-scope", cacheOnlyArchivedMetadata: true,
+    });
+    const match = active.find(thread => thread.id === threadId);
+    if (match) return (await hydrateRetainedThreadOverlayData(this.getOverlayStore(), [match]))[0];
+    const archived = await this.listThreads({ backend, archived: true });
+    return archived.threads.find(thread => thread.id === threadId);
+  }
+
+  private async resolveForgeThreadCheckoutScope(backend: string, threadId: string) {
     if (!isAppServerBackendKind(backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
-    const active = await this.listThreads({ backend });
-    const thread = active.threads.find((t) => t.id === threadId)
-      ?? (await this.listThreads({ backend, archived: true })).threads.find((t) => t.id === threadId);
+    const thread = await this.findForgeToolThread(backend, threadId);
     if (!thread) throw new ForgeReadError("thread_not_found", "Thread is not owned by this instance.");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     const directories = resolveThreadPullRequestDirectoryPaths({ linkedDirectories: [...(thread.linkedDirectories ?? []), ...(overlay?.extraLinkedDirectories ?? [])] });
     if (directories.length > 20) throw new ForgeReadError("scope_too_large", "Forge reads support up to 20 linked directories per thread.");
+    return { backend, thread, overlay, directories };
+  }
+
+  async readForgeThreadMergeDirectories(backend: AppServerBackendKind, threadId: string) {
+    return (await this.resolveForgeThreadCheckoutScope(backend, threadId)).directories;
+  }
+
+  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
+  private async resolveForgeThreadScope(backend: string, threadId: string) {
+    const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
-    return { backend, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+    return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
   }
 
   /** The calling thread's repositories, PRs, branch and directories. */
@@ -3871,14 +8622,16 @@ class DesktopAppServerService {
     return [...this.prStatusRegistry.values()].map(({ pr }) => pr);
   }
 
-  private async stackThreadActivity(key: string) {
+  async stackThreadActivity(key: string): Promise<StackThreadActivity> {
     const identity = parseThreadIdentityKey(key);
     if (!identity) return {};
     const registry = getDesktopBackendRegistry();
-    const held = registry.stackThreadHeld?.(identity) ?? false;
-    const repair = !held && (Boolean(await this.getOverlayStore().getThreadPrAutoDispatchPending(identity))
-      || await registry.stackRepairActive?.(identity) === true);
-    return { held, repair };
+    if (registry.stackThreadHeld?.(identity)) return { held: true };
+    const pending = await this.getOverlayStore().getThreadPrAutoDispatchPending(identity);
+    return {
+      repair: await registry.stackRepairActive?.(identity),
+      pendingRepairPrKey: pending && this.prRepositoryAliases.canonicalizeKey(pending.pending.prKey),
+    };
   }
 
   private prStackDirectories(pr: PrSummary): string[] {
@@ -3889,30 +8642,85 @@ class DesktopAppServerService {
     }))];
   }
 
-  private async readPrStacks(pr: PrSummary, observation = new StackReadObservation()): Promise<readonly StackSummary[]> {
-    observation.demand.signal?.throwIfAborted();
+  private async listScopedStackThreads(source?: StackCheckoutSource): Promise<AppServerThreadSummary[]> {
+    const threads = await getDesktopBackendRegistry().listThreads({
+      callerReason: "stack-inventory",
+      cacheOnlyArchivedMetadata: true,
+    });
+    // Auto-fix joins live PR attachments below and reads pending repairs per
+    // bound layer. Its stack decision consumes no archive-retention fields.
+    if (source === "auto-fix") return threads;
+    return await hydrateRetainedThreadOverlayData(this.getOverlayStore(), threads);
+  }
+
+  private createPrStackScopeReader(
+    source: StackCheckoutSource = "review-hold",
+    demand: PrMetadataDemand = {},
+    observeActivity?: ReviewStackHoldObservation["readActivity"],
+  ) {
+    const scopes = new Map<string, {
+      catalogs: ReturnType<StackReader["preflightCatalogs"]>;
+      project: () => ReturnType<StackReader["read"]>;
+    }>();
+    let listing: Promise<AppServerThreadSummary[]> | undefined;
+    let inventory: ReturnType<DesktopAppServerService["readScopedStackInventory"]> | undefined;
+    return (directories: readonly string[]) => {
+      demand.signal?.throwIfAborted();
+      if (!directories.length) return;
+      const key = JSON.stringify(directories);
+      const existing = scopes.get(key);
+      if (existing) return existing;
+      const observation = new StackReadObservation(demand, { source });
+      let projection: ReturnType<StackReader["read"]> | undefined;
+      const project = async () => {
+        const threads = await (listing ??= this.listScopedStackThreads(source));
+        await observation.revalidateAfterListing();
+        return await this.projectScopedStackInventory(
+          directories, observation, inventory ??= this.readScopedStackInventory(threads), undefined, observeActivity,
+        );
+      };
+      const scope = {
+        catalogs: this.stackReader.preflightCatalogs(directories, observation),
+        project: () => projection ??= project(),
+      };
+      scopes.set(key, scope);
+      return scope;
+    };
+  }
+
+  private async readPrStacks(pr: PrSummary, readScope = this.createPrStackScopeReader()): Promise<readonly StackSummary[]> {
     const repository = `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase();
     const matches = (stack: StackSummary) => stack.repository === repository
       && stack.layers.some((layer) => layer.pullRequest?.number === pr.number);
-    const directories = this.prStackDirectories(pr);
-    if (!directories.length) return this.publishedStacks.filter(matches);
-    const catalogs = await this.stackReader.preflightCatalogs(directories, observation);
+    const scope = readScope(this.prStackDirectories(pr));
+    if (!scope) return this.publishedStacks.filter(matches);
+    const catalogs = await scope.catalogs;
     if (catalogs.some(({ status }) => status === "unavailable")) throw new Error("Stack catalog evidence is unavailable.");
     const tracked = catalogs.some((read) => read.status === "ok" && read.catalog.repository.toLowerCase() === repository
       && read.catalog.stacks.some((stack) => stack.branches.some((layer) =>
         layer.pullRequest?.number === pr.number || layer.branch === pr.headRefName)));
-    if (!tracked && !this.knownStackPullRequests().some((lower) => isObservedStackParent(lower, pr))) return [];
-    const scoped = await this.readScopedStacks(directories, undefined, observation);
+    if (!tracked && ![...this.prStatusRegistry.baseCandidates(pr)].some((lower) => isObservedStackParent(lower, pr))) return [];
+    const scoped = await scope.project();
     if (scoped.catalogs.some(({ status }) => status === "unavailable")) throw new Error("Stack catalog evidence is unavailable.");
     return scoped.stacks.filter(matches);
   }
 
-  private async prStackHoldEvidence(pr: PrSummary): Promise<{ reason: string; lowerKey?: string } | undefined> {
+  private async prStackHoldEvidence(
+    pr: PrSummary,
+    readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<{ reason: string; lowerKey?: string } | undefined> {
     try {
-      for (const stack of await this.readPrStacks(pr)) {
+      for (const stack of await this.readPrStacks(pr, readScope)) {
+        observation?.observeOperation?.(stack.layers.flatMap(({ thread }) => thread ? [thread.key] : []), stack.journalHeld === true);
         const layer = stack.layers.find((entry) => entry.pullRequest?.number === pr.number);
         const block = layer && stackDispatchBlock(layer);
-        if (block) return {
+        if (!block) continue;
+        if (observation && block.reason === "repair in progress") {
+          const lower = stack.layers.find(({ branch }) => branch === block.branch);
+          if (lower?.thread) observation.heldBy(lower.thread.key);
+        }
+        return {
           reason: describeStackAutomationBlock(block),
           ...(layer?.heldBy?.number !== undefined && {
             lowerKey: getPrStatusKey({ provider: pr.provider, org: pr.org, repo: pr.repo, number: layer.heldBy.number }),
@@ -3920,20 +8728,50 @@ class DesktopAppServerService {
         };
       }
     } catch (error) {
+      observation?.unavailable?.();
       appServerLog.debug("could not read stack automation gate", { pr: pr.url, error: String(error) });
       return { reason: "Held while stack settlement is unavailable" };
     }
   }
 
-  private async prStackHold(pr: PrSummary): Promise<string | undefined> {
-    return (await this.prStackHoldEvidence(pr))?.reason;
+  private async prStackHold(
+    pr: PrSummary,
+    readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<string | undefined> {
+    return (await this.prStackHoldEvidence(pr, readScope, observation))?.reason;
   }
 
-  async automationStackHold(thread: PrReviewOfferThread): Promise<string | undefined> {
-    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(thread.backend, thread.threadId));
+  async automationStackHold(
+    review: Pick<ThreadReview, "backend" | "threadId" | "context">,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<string | undefined> {
+    const reviewed = reviewContextPullRequests(review.context);
+    const reviewedKeys = new Set(reviewed.map((pr) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr))));
+    const observed = review.context ? undefined : getDesktopBackendRegistry().getCachedThreadSummary(review);
+    const branch = review.context?.gitBranch ?? observed?.observedGitBranch ?? observed?.gitBranch;
+    if (!reviewedKeys.size && !branch) return;
+    const attachment = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(review.backend, review.threadId));
+    const pathKey = (value: string) => navigationPathIdentity(value, process.platform === "win32");
+    const workspacePaths = new Set<string>();
+    if (!reviewedKeys.size && review.context) {
+      workspacePaths.add(pathKey(review.context.workspacePath));
+      if (review.context.repositoryPath) workspacePaths.add(pathKey(review.context.repositoryPath));
+    }
+    let threadPaths: string[] | undefined;
+    // Share one observation per checkout scope within this admission. The
+    // final admission guard creates a fresh reader and rechecks live state.
+    const readScope = this.createPrStackScopeReader("auto-fix", {}, observation?.readActivity);
     for (const pr of this.canonicalizePrs(attachment?.prs ?? [])) {
       if (isTerminalPullRequest(pr) || !this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey)) continue;
-      const hold = await this.prStackHold(pr);
+      if (reviewedKeys.size ? !reviewedKeys.has(getPrStatusKey(pr)) : branch && pr.headRefName !== branch) continue;
+      if (workspacePaths.size) {
+        const paths = pr.linkedDirectoryPaths?.length ? pr.linkedDirectoryPaths
+          : threadPaths ??= resolveThreadPullRequestDirectoryPaths(attachment?.workspace
+            ?? getDesktopBackendRegistry().getCachedThreadSummary(review) ?? { linkedDirectories: [] });
+        if (!paths.some((value) => workspacePaths.has(pathKey(value)))) continue;
+      }
+      const hold = await this.prStackHold(pr, readScope, observation);
       if (hold) return hold;
     }
   }
@@ -3957,19 +8795,21 @@ class DesktopAppServerService {
       const parentHead = parent && this.prStatusRegistry.get(getPrStatusKey({
         provider: pr.provider, org: pr.org, repo: pr.repo, number: parent.number,
       }))?.pr.headSha;
-      const signature = JSON.stringify([stack.key, next.unsettled, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
+      const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
-      if (ref?.kind !== "github") return;
+      if (!ref?.kind || this.prHandsOff(actor, pr)) return;
       const controller = new AbortController();
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
       if (this.stackPublishAttempts.size > 1024) this.stackPublishAttempts.delete(this.stackPublishAttempts.keys().next().value!);
+      let approvalDelivered = false;
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
-          repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
-        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) });
+          repository: { provider: ref.kind, host: ref.provider, owner: ref.org, repo: ref.repo },
+        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
+        () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
           this.stackPublishAwaitingObservation.set(key, pr.headSha);
           if (this.stackPublishAwaitingObservation.size > 1024) {
@@ -3977,9 +8817,13 @@ class DesktopAppServerService {
           }
         }
       } catch (error) {
-        this.stackPublishAttempts.set(key, error instanceof ForgeReadError && error.code === "declined"
-          ? { declinedHead: pr.headSha }
-          : { signature, retryAfter: Date.now() + 30_000 });
+        if (error instanceof ForgeReadError && error.code === "declined") {
+          this.stackPublishAttempts.set(key, { declinedHead: pr.headSha });
+        } else if (!approvalDelivered) {
+          this.stackPublishAttempts.set(key, { signature, retryAfter: Date.now() + 30_000 });
+        }
+        // Once an approval was delivered, keep the attempt recorded until its
+        // evidence changes, including when it timed out or the write failed.
         this.prActivity.record({
           category: "repair", source: "Stack publishing", tone: "warning", prKeys: [key], threadKeys: [next.thread.key],
           message: error instanceof Error ? error.message : String(error),
@@ -3991,42 +8835,64 @@ class DesktopAppServerService {
     }
   }
 
-  private observeStackMerge(prUrls?: ReadonlySet<string>): void {
-    if (!prUrls?.size) return;
-    const parents = [...prUrls].flatMap((url) => {
-      const ref = parsePullRequestReferenceUrl(url);
-      const pr = ref && this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))?.pr;
-      return pr?.lifecycleState === "merged" ? [pr] : [];
-    });
-    if (!parents.length) return;
-    const affected: PrSummary[] = [];
-    for (const { pr } of this.prStatusRegistry.values()) {
-      if (!this.primaryPrThreadsByKey.has(getPrStatusKey(pr))) continue;
-      const parent = parents.find((entry) => isObservedStackParent(entry, pr)
-        || this.publishedStacks.some((stack) => stack.repository === `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase()
-          && entry.provider === pr.provider && entry.org.toLowerCase() === pr.org.toLowerCase() && entry.repo.toLowerCase() === pr.repo.toLowerCase()
-          && stack.layers.some((layer, index) => layer.pullRequest?.number === pr.number
-            && stack.layers[index - 1]?.pullRequest?.number === entry.number)));
-      if (parent) affected.push(pr);
+  private stackAdvanceCandidates(prs: readonly PrSummary[]): PrSummary[] {
+    const parents = prs.filter((pr) => pr.lifecycleState === "merged");
+    const candidates = new Map(prs.filter((pr) => !isTerminalPullRequest(pr) && pr.headSha)
+      .map((pr) => [getPrStatusKey(pr), pr]));
+    if (!parents.length) return [...candidates.values()];
+    const repositoryKey = ({ provider, org, repo }: Pick<PrSummary, "provider" | "org" | "repo">) => `${provider}:${org}/${repo}`.toLowerCase();
+    const merged = new Set<string>();
+    const parentsByBranch = new Map<string, PrSummary[]>();
+    for (const parent of parents) {
+      const repository = repositoryKey(parent);
+      merged.add(`${repository}#${parent.number}`);
+      if (parent.headRefName === undefined || parent.mergedAt === undefined
+        || (parent.sourceRepository && repositoryKey(parent.sourceRepository) !== repository)) continue;
+      const key = `${repository}:${parent.headRefName}`;
+      const latest = [...(parentsByBranch.get(key) ?? []), parent].sort((a, b) => b.mergedAt! - a.mergedAt!);
+      const first = latest[0]!;
+      // Keep one other MR so replayed observations cannot make a PR its own parent.
+      const second = latest.find((entry) => entry.number !== first.number);
+      parentsByBranch.set(key, second ? [first, second] : [first]);
     }
-    this.queueStackAdvance(affected);
+    const trackedChildren = new Set<string>();
+    for (const { repository, layers } of this.publishedStacks) {
+      for (let index = 1; index < layers.length; index++) {
+        const parent = layers[index - 1]?.pullRequest?.number;
+        const child = layers[index]?.pullRequest?.number;
+        if (child !== undefined && parent !== undefined && merged.has(`${repository}#${parent}`)) {
+          trackedChildren.add(`${repository}#${child}`);
+        }
+      }
+    }
+    for (const { pr } of this.prStatusRegistry.values()) {
+      const key = getPrStatusKey(pr);
+      if (candidates.has(key) || !this.primaryPrThreadsByKey.has(key) || isTerminalPullRequest(pr) || !pr.headSha) continue;
+      const repository = repositoryKey(pr);
+      const possibleParents = pr.baseRefName === undefined ? undefined : parentsByBranch.get(`${repository}:${pr.baseRefName}`);
+      if (trackedChildren.has(`${repository}#${pr.number}`) || possibleParents?.some((parent) => isObservedStackParent(parent, pr))) {
+        candidates.set(key, pr);
+      }
+    }
+    return [...candidates.values()];
   }
 
   private queueStackAdvance(prs: readonly PrSummary[]): void {
     if (!this.ownerNavigationActive || !this.backgroundPrPollingEnabled || !prs.length) return;
-    void this.advanceObservedStacks(prs).catch((error) => {
+    const candidates = this.stackAdvanceCandidates(prs);
+    if (!candidates.length) return;
+    void this.advanceObservedStacks(candidates).catch((error) => {
       appServerLog.debug("stack publishing evaluation failed", { error: String(error) });
     });
   }
 
-  private async advanceObservedStacks(prs: readonly PrSummary[]): Promise<void> {
-    const open = prs.filter((pr) => !isTerminalPullRequest(pr) && pr.headSha);
+  private async advanceObservedStacks(open: readonly PrSummary[]): Promise<void> {
     const byLayer = new Map(open.map((pr) => [`${pr.provider}:${pr.org}/${pr.repo}#${pr.number}`.toLowerCase(), pr]));
-    // Inferred stacks can hold dispatch but cannot publish automatically.
-    const observation = new StackReadObservation();
+    // Publication requires a checkout with a local stack catalog.
+    const observation = new StackReadObservation({}, { source: "publication" });
     const directories = await observation.hints.markerCandidates(open.flatMap((pr) => this.prStackDirectories(pr)));
     if (!directories.length) return;
-    const { stacks } = await this.readScopedStacks(directories, undefined, observation);
+    const { stacks } = await this.readScopedStacks(directories, undefined, observation, open);
     await Promise.all(stacks.flatMap((stack) => {
       const next = !stack.inferred && nextStackAdvance(stack.layers);
       const pr = next && next.pullRequest && byLayer.get(`${stack.repository}#${next.pullRequest.number}`);
@@ -4043,18 +8909,14 @@ class DesktopAppServerService {
     }
     const repository = { provider: "github" as const, host: ref.provider, owner: ref.org, repo: ref.repo };
     const preflight = await this.stackReader.preflightCatalogs(
-      this.prReviewOfferDirectories(thread, pr), new StackReadObservation(),
+      this.prReviewOfferDirectories(thread, pr), new StackReadObservation({}, { source: "merge-preflight" }),
     );
     const catalogs = preflight.flatMap((catalog) => catalog.status === "ok" ? [catalog.catalog] : []);
     const ci = this.getForgeCiClient();
     const path = `repos/${encodeURIComponent(ref.org)}/${encodeURIComponent(ref.repo)}`;
     const lowerKeys = new Set<string>();
-    const request = async (params: Parameters<ForgeCiClient["requestGithub"]>[1]) => {
-      // Offers share the poll budget but leave capacity for the next ordinary
-      // status batch and foreground forge reads.
-      if (this.prStatusTokenBucket.peek() <= 4) throw new ForgeReadError("rate_limited", "Review offer stack check is waiting for forge capacity.");
-      return await ci.requestGithub(repository, params);
-    };
+    const request = (params: Parameters<ForgeCiClient["requestGithubForMergeOffer"]>[1]) =>
+      ci.requestGithubForMergeOffer(repository, params);
     try {
       const base = await assertGithubStackMergeAllowed(repository, pr.number, catalogs,
         (route) => request({ path: path + route }),
@@ -4075,15 +8937,10 @@ class DesktopAppServerService {
     }
   }
 
-  private async readScopedStacks(
-    directories: readonly string[],
+  private readScopedStackInventory(
+    threads: AppServerThreadSummary[],
     scope?: { backend: string; threadId: string; prs: PrSummary[] },
-    observation = new StackReadObservation(),
   ) {
-    observation.demand.signal?.throwIfAborted();
-    if (!directories.length) return { stacks: [], catalogs: [] };
-    const { threads } = await this.listThreads({});
-    await observation.revalidateAfterListing();
     const attached = getDesktopOverlayStore().readNavigationPullRequests(threads.map((thread) => ({
       backend: thread.source, threadId: thread.id,
     })));
@@ -4092,11 +8949,64 @@ class DesktopAppServerService {
       const isScope = scope && thread.source === scope.backend && thread.id === scope.threadId;
       return {
         ...thread, linkedDirectories: attachment?.workspace?.linkedDirectories ?? thread.linkedDirectories,
-        prs: this.canonicalizePrs(isScope ? scope.prs : attachment?.prs ?? attached[index] ?? []),
+        prs: this.canonicalizePrs(isScope ? scope.prs : attached[index] ?? []),
       };
     });
-    return await this.stackReader.read(rows, this.knownStackPullRequests(), directories,
-      (key) => this.stackThreadActivity(key), observation);
+    return { rows, knownPrs: this.knownStackPullRequests() };
+  }
+
+  private async readScopedStacks(
+    directories: readonly string[],
+    scope?: { backend: string; threadId: string; prs: PrSummary[] },
+    observation = new StackReadObservation(),
+    publishingPrs?: readonly PrSummary[],
+  ) {
+    observation.demand.signal?.throwIfAborted();
+    if (!directories.length) return { stacks: [], catalogs: [] };
+    const threads = await this.listScopedStackThreads();
+    await observation.revalidateAfterListing();
+    return await this.projectScopedStackInventory(
+      directories, observation, this.readScopedStackInventory(threads, scope), publishingPrs,
+    );
+  }
+
+  private projectScopedStackInventory(
+    directories: readonly string[], observation: StackReadObservation,
+    inventory: ReturnType<DesktopAppServerService["readScopedStackInventory"]>,
+    publishingPrs?: readonly PrSummary[],
+    observeActivity?: ReviewStackHoldObservation["readActivity"],
+  ) {
+    const { rows, knownPrs } = inventory;
+    return this.stackReader.read(rows, knownPrs, directories,
+      (key) => {
+        observeActivity?.(key);
+        return this.stackThreadActivity(key);
+      }, observation, undefined, publishingPrs);
+  }
+
+  private getPullRequestArtifactsService(): PullRequestArtifactsService {
+    this.pullRequestArtifactsService ??= new PullRequestArtifactsService({
+      isGithubEnabled: () => getDesktopSettingsService().isForgeEnabled("github"),
+      isHostAllowed: (host) => getForgeHostRegistry().isTranscriptHostAllowed("github", host),
+      getGithubPrToolClient: () => {
+        this.githubPrToolClient ??= new GithubPrToolClient({ ci: this.getForgeCiClient() });
+        return this.githubPrToolClient;
+      },
+      defaultMergeMethod: () => getDesktopSettingsService().resolveDefaultMergeMethod(),
+    });
+    return this.pullRequestArtifactsService;
+  }
+
+  async listPullRequestArtifacts(
+    request: ListPullRequestArtifactsRequest,
+  ): Promise<ListPullRequestArtifactsResponse> {
+    return await this.getPullRequestArtifactsService().listPullRequestArtifacts(request);
+  }
+
+  async publishPullRequestReviewArtifact(
+    request: PublishReviewArtifactRequest,
+  ): Promise<PublishReviewArtifactResponse> {
+    return await this.getPullRequestArtifactsService().publishPullRequestReviewArtifact(request);
   }
 
   private forgePrToolService(context?: AgentToolCallContext): ForgePrToolService {
@@ -4182,11 +9092,26 @@ class DesktopAppServerService {
     if (operation === "publish_stack_layer") {
       const prepared = await this.forgePrToolService().prepare(operation, args, scope, context.signal);
       const { repository } = prepared;
-      if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
       const pr = this.stackPublishAttachment(args, scope, repository);
-      if (args.expectedHeadSha) return prepared;
-      const head = await readStackPublishHead(repository, pr.number,
+      if (repository.provider === "gitlab") {
+        const gitlab = this.gitLabStackPublisher(repository, context);
+        const current = await gitlab.read(pr.number);
+        if (current.state !== "open" || current.branch !== pr.headRefName
+          || (args.expectedHeadSha && current.head !== args.expectedHeadSha)) {
+          throw new ForgeReadError("stale_plan", "The open GitLab MR head changed. Read it again before publishing.");
+        }
+        const link = args.parentNumber === undefined ? undefined : await gitlab.readLink(current, args.parentNumber);
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, current.branch, current.head, link);
+        return { ...prepared, args: { ...prepared.args, expectedHeadSha: current.head, ...(link && { stackLink: link }) } };
+      }
+      if (args.parentNumber !== undefined) throw new ForgeReadError("unsupported_provider", "Use parentNumber to link GitLab merge requests.");
+      const head = args.expectedHeadSha ?? await readGithubStackPublishHead(repository, pr.number,
         (...params) => this.getForgeCiClient().requestGithub(...params), context.signal);
+      if (pr.headRefName) {
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, pr.headRefName, head);
+      }
       return { ...prepared, args: { ...prepared.args, expectedHeadSha: head } };
     }
     if (operation !== "merge_pull_request") {
@@ -4206,24 +9131,48 @@ class DesktopAppServerService {
   private stackPublishAttachment(args: ForgePrToolArgs, scope: Awaited<ReturnType<DesktopAppServerService["forgePrToolScope"]>>, repository: ForgeRepository) {
     const pr = this.canonicalizePrs(scope.attached).find((entry) =>
       entry.number === args.number && !isTerminalPullRequest(entry)
-      && `${entry.provider}:${entry.org}/${entry.repo}`.toLowerCase() === githubStackRepository(repository));
+      && `${entry.provider}:${entry.org}/${entry.repo}`.toLowerCase() === stackRepositoryKey(repository));
     if (!pr) throw new ForgeReadError("not_found", "Select a live PR attached to this layer thread.");
     return pr;
+  }
+
+  private gitLabStackPublisher(repository: ForgeRepository, context: AgentToolCallContext) {
+    return new GitLabStackPublisher(repository, this.getPrFetcher().gitlab, context.signal, (mr) => {
+      const project = this.threadForgeAutomation(context);
+      if (findHandsOffMatch(project, { org: repository.owner, repo: repository.repo, labels: mr.labels })) {
+        throw new ForgeReadError("forbidden", `Merge request !${mr.number} is hands-off in this project's Forge Automation settings.`);
+      }
+    });
+  }
+
+  private stackPublishTarget(repository: ForgeRepository, context: AgentToolCallContext, link?: ForgePrToolArgs["stackLink"]): ReadStackPublishTarget {
+    if (repository.provider === "gitlab") return this.gitLabStackPublisher(repository, context).target(link);
+    return (stack, index, number, observedParent, expectedHead) => readGithubStackPublishTarget(repository, stack, index, number,
+      (...params) => this.getForgeCiClient().requestGithub(...params), context.signal, observedParent, expectedHead);
   }
 
   private async publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext,
     scope: Awaited<ReturnType<DesktopAppServerService["forgePrToolScope"]>>) {
     const repository = this.forgePrToolService().resolveRepository(args, scope);
-    if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
     const pr = this.stackPublishAttachment(args, scope, repository);
     if (!args.expectedHeadSha) throw new ForgeReadError("invalid_arguments", "Stack publishing requires a verified PR head.");
+    const link = args.parentNumber !== undefined && args.stackLink && repository.provider === "gitlab"
+      ? { ...args.stackLink, parentNumber: args.parentNumber } : undefined;
+    if (args.parentNumber !== undefined && (!link || !context.turnId || link.childBranch !== pr.headRefName)) {
+      throw new ForgeReadError("stale_plan", "Stacking an existing GitLab MR requires a verified upper branch and lower MR in this turn.");
+    }
     const readGate = async () => {
       const live = this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr;
       if (isTerminalPullRequest(live)) throw new ForgeReadError("stale_plan", "The PR closed before publishing.");
+      if (this.prHandsOff(context, live)) throw new ForgeReadError("forbidden", "This layer is hands-off in the project's Forge Automation settings.");
       if (!context.turnId && (!this.ownerNavigationActive || !projectAllowsPrWatches(this.threadForgeAutomation(context)))) {
         throw new ForgeReadError("tools_disabled", "Project automation is paused.");
       }
-      const stacks = (await this.readPrStacks(live, new StackReadObservation({
+      if (link) {
+        if (live.headRefName !== link.childBranch) throw new ForgeReadError("stale_plan", "The GitLab MR changed its source branch.");
+        return undefined;
+      }
+      const stacks = (await this.readPrStacks(live, this.createPrStackScopeReader("publish-action", {
         signal: context.signal,
         priority: () => context.turnId ? PR_METADATA_PRIORITY.selected : PR_METADATA_PRIORITY.background,
       }))).filter((stack) => !stack.inferred);
@@ -4238,11 +9187,10 @@ class DesktopAppServerService {
       }
       return { stack, layer };
     };
-    const ci = this.getForgeCiClient();
     return await this.stackOperations.publish({
       actor: { backend: context.backend, threadId: context.threadId }, number: pr.number, repository, directories: scope.directories,
       expectedHead: args.expectedHeadSha, signal: context.signal, automated: !context.turnId,
-      readGate, github: (...parameters) => ci.requestGithub(...parameters),
+      readGate, link, readTarget: this.stackPublishTarget(repository, context, link),
     }, getDesktopBackendRegistry());
   }
 
@@ -4255,16 +9203,16 @@ class DesktopAppServerService {
     if (operation === "plan_stack_operation" || operation === "apply_stack_operation" || operation === "manage_stack_operation") {
       if (!isAppServerBackendKind(context.backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
       const repository = this.forgePrToolService().resolveRepository(args, scope);
-      if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack operations use the gh stack catalog for GitHub repositories.");
       const actor = { backend: context.backend, threadId: context.threadId };
       try {
         return await this.stackOperations.call(operation, args, actor, {
-          directories: scope.directories, repository: githubStackRepository(repository), branch: scope.branch,
+          directories: scope.directories, repository: stackRepositoryKey(repository), branch: scope.branch,
           ...(args.operation === "sync" ? {
-            sync: { repository, github: (...parameters) => this.getForgeCiClient().requestGithub(...parameters), signal: context.signal },
+            sync: { repository, readTarget: this.stackPublishTarget(repository, context) },
           } : {}),
           infer: async () => (await this.readScopedStacks(
-            scope.directories, { ...actor, prs: this.canonicalizePrs(scope.attached) }, new StackReadObservation(stackDemand),
+            scope.directories, { ...actor, prs: this.canonicalizePrs(scope.attached) },
+            new StackReadObservation(stackDemand, { source: "selected-stack" }),
           )).stacks,
         }, getDesktopBackendRegistry());
       } catch (error) {
@@ -4276,9 +9224,9 @@ class DesktopAppServerService {
       const repository = args.repository && this.forgePrToolService().resolveRepository(args, scope);
       const { stacks, catalogs } = await this.readScopedStacks(scope.directories, {
         backend: context.backend, threadId: context.threadId, prs: this.canonicalizePrs(scope.attached),
-      }, new StackReadObservation(stackDemand));
+      }, new StackReadObservation(stackDemand, { source: "selected-stack" }));
       return {
-        stacks: repository ? stacks.filter((stack) => stack.repository === githubStackRepository(repository)) : stacks,
+        stacks: repository ? stacks.filter((stack) => stack.repository === stackRepositoryKey(repository)) : stacks,
         catalogIssues: catalogs.flatMap((catalog) => ["ok", "missing"].includes(catalog.status) ? [] : [catalog]),
         backend: context.backend, threadId: context.threadId,
       };
@@ -4393,16 +9341,26 @@ class DesktopAppServerService {
         if (urls.length) {
           for (const url of urls) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent explicit forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            const parsedRef = parsePrRefFromUrl(url);
+            const parsedRepo = parsedRef ? undefined : repositoryFromPr(url);
+            const bucketKey = parsedRef
+              ? forgeHostBucketKey(parsedRef.kind, parsedRef.host)
+              : parsedRepo
+                ? forgeHostBucketKey(parsedRepo.provider, parsedRepo.host)
+                : undefined;
+            if (!this.takePrPollingToken("Agent explicit forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
             const pr = await fetcher.fetchPullRequestByUrl({ cwd: directories[0] ?? os.homedir(), url, onProviderFailure: () => { failed = true; } });
             this.learnPullRequestRepository(url, pr);
             if (!pr) failed = true;
             else results.push(pr);
           }
         } else {
+          const branchBucketKeys = [...new Set(repositories.map((r) => forgeHostBucketKey(r.provider, r.host)))];
           for (const cwd of directories) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent branch forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            for (const bucketKey of branchBucketKeys.length ? branchBucketKeys : [undefined]) {
+              if (!this.takePrPollingToken("Agent branch forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            }
             results.push(...await fetcher.fetchAllPullRequestsForBranch({ allowPrimed: false, providers: [...new Set(repositories.map((r) => r.provider))], cwd, branch: request.branch ?? thread.observedGitBranch ?? thread.gitBranch ?? "HEAD", onProviderFailure: () => { failed = true; } }));
           }
         }
@@ -4445,15 +9403,7 @@ class DesktopAppServerService {
       };
     }
 
-    const activeThreads = await this.listThreads({ backend: args.backend });
-    let thread = activeThreads.threads.find((candidate) => candidate.id === threadId);
-    if (!thread) {
-      const archivedThreads = await this.listThreads({
-        backend: args.backend,
-        archived: true,
-      });
-      thread = archivedThreads.threads.find((candidate) => candidate.id === threadId);
-    }
+    const thread = await this.findForgeToolThread(args.backend, threadId);
     if (!thread) {
       return {
         ok: false,
@@ -4561,10 +9511,31 @@ class DesktopAppServerService {
       data: { pullRequestWatches: result },
     });
     if (args.action === "list") {
-      const requestedUrl = normalizePrWatchUrl(args.url);
-      const watches = requestedUrl
-        ? waiting.filter((watch) => normalizePrWatchUrl(watch.prUrl) === requestedUrl)
-        : waiting;
+      const trimmedUrl = args.url?.trim();
+      const parsedUrl = trimmedUrl ? parsePullRequestReferenceUrl(trimmedUrl) : undefined;
+      if (trimmedUrl && !parsedUrl) {
+        return invalid("url must look like a GitHub/GHE /pull/<number> URL or a GitLab /merge_requests/<number> URL.");
+      }
+      const requestedNumber = args.number === undefined
+        ? undefined
+        : (Number.isInteger(args.number) && args.number > 0 ? args.number : null);
+      if (requestedNumber === null) {
+        return invalid("number must be a positive integer.");
+      }
+      if (parsedUrl && requestedNumber !== undefined && parsedUrl.number !== requestedNumber) {
+        return invalid("url and number refer to different pull requests.");
+      }
+      const requestedUrl = normalizePrWatchUrl(
+        trimmedUrl && this.prRepositoryAliases.canonicalizeUrl(trimmedUrl),
+      );
+      const watches = waiting.filter((watch) => {
+        if (requestedUrl) {
+          const watchUrl = normalizePrWatchUrl(this.prRepositoryAliases.canonicalizeUrl(watch.prUrl));
+          if (watchUrl !== requestedUrl) return false;
+        }
+        if (requestedNumber !== undefined && watch.prNumber !== requestedNumber) return false;
+        return true;
+      });
       return respond({ action: "list", watches, message: describePrWatchList(watches) });
     }
     const watchId = args.watchId?.trim();
@@ -4600,6 +9571,28 @@ class DesktopAppServerService {
       cancelled: target,
       message: describePrWatchCancel(target, watches),
     });
+  }
+
+  private async withThreadPrWatchAutoAttachLock<T>(
+    threadKey: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.prWatchAutoAttachLocks.get(threadKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.prWatchAutoAttachLocks.set(threadKey, tail);
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+      if (this.prWatchAutoAttachLocks.get(threadKey) === tail) {
+        this.prWatchAutoAttachLocks.delete(threadKey);
+      }
+    }
   }
 
   /**
@@ -4650,7 +9643,8 @@ class DesktopAppServerService {
     }
     const project = this.resolveThreadForgeProject({ backend: args.backend, threadId });
     if (project && !projectAllowsPrWatches(project.automation)) {
-      const pullRequest = args.url?.trim().match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1];
+      const pullRequest = args.url?.trim().match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1]
+        ?? (Number.isInteger(args.number) && (args.number ?? 0) > 0 ? String(args.number) : undefined);
       return {
         ok: false,
         error: {
@@ -4674,40 +9668,204 @@ class DesktopAppServerService {
       };
     }
 
-    const { overlay, prs: primaryPrs, primaryRepoKey } = await this.readPrimaryAttachedPrs({
+    const trimmedUrl = args.url?.trim();
+    const parsedUrl = trimmedUrl ? parsePullRequestReferenceUrl(trimmedUrl) : undefined;
+    if (trimmedUrl && !parsedUrl) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message:
+            "url must look like a GitHub/GHE /pull/<number> URL or a GitLab /merge_requests/<number> URL.",
+        },
+      };
+    }
+    const requestedNumber = args.number === undefined
+      ? undefined
+      : (Number.isInteger(args.number) && args.number > 0 ? args.number : null);
+    if (requestedNumber === null) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "number must be a positive integer.",
+        },
+      };
+    }
+    if (parsedUrl && requestedNumber !== undefined && parsedUrl.number !== requestedNumber) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "url and number refer to different pull requests.",
+        },
+      };
+    }
+
+    let { overlay, prs: attachedPrs, primaryRepoKey } = await this.readPrimaryAttachedPrs({
       backend: args.backend,
       threadId,
     });
-    let attachedPrs = primaryPrs;
     const matchesUrl = (url: string | undefined) => {
       const requested = normalizePrWatchUrl(url);
       return requested
         ? attachedPrs.filter((pr) => normalizePrWatchUrl(pr.url) === requested)
         : attachedPrs;
     };
-    const requestedUrl = normalizePrWatchUrl(args.url);
-    let matches = matchesUrl(args.url && this.prRepositoryAliases.canonicalizeUrl(args.url.trim()));
-    if (requestedUrl && matches.length === 0) {
-      // A renamed repository's old URL: ask the forge which PR it names.
-      const cwd = attachedPrs[0]?.linkedDirectoryPaths?.[0];
-      const resolved = await this.resolvePullRequestReference({
-        url: args.url!.trim(),
-        ...(cwd ? { cwd } : {}),
-      });
-      if (resolved) {
-        // The answer can teach a rename, which changes both the rows and
-        // which of them belong to the primary repository.
-        attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
-          .filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
-        matches = matchesUrl(resolved.url);
+    const requestedUrl = normalizePrWatchUrl(trimmedUrl);
+    let matches = requestedUrl
+      ? matchesUrl(trimmedUrl && this.prRepositoryAliases.canonicalizeUrl(trimmedUrl))
+      : requestedNumber !== undefined
+        ? attachedPrs.filter((pr) => pr.number === requestedNumber)
+        : attachedPrs;
+    let autoAttached: WatchThreadPullRequestAutoAttached | undefined;
+    let repoMismatchMessage: string | undefined;
+
+    if ((requestedUrl || requestedNumber !== undefined) && matches.length === 0) {
+      // Resolve the primary checkout even when the thread has zero attached
+      // PRs yet (`readPrimaryAttachedPrs` short-circuits when `overlay.prs` is empty).
+      let primaryWorkspaceCwd = attachedPrs[0]?.linkedDirectoryPaths?.[0];
+      if (!primaryRepoKey || !primaryWorkspaceCwd) {
+        const primary = await this.resolveUncachedPrimaryRepository(
+          { backend: args.backend, threadId },
+          { priority: () => PR_METADATA_PRIORITY.selected },
+          overlay,
+          true,
+        );
+        primaryRepoKey = primaryRepoKey ?? primary?.key;
+        const primaryDir = primary?.workspace.linkedDirectories[0];
+        primaryWorkspaceCwd = primaryWorkspaceCwd
+          ?? primaryDir?.worktreePath?.trim()
+          ?? primaryDir?.path.trim();
+      }
+      const canonicalPrimaryKey = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
+      const primaryRepoRef = parseRepositoryKey(canonicalPrimaryKey);
+      const canonicalHost = (provider: string) => {
+        const normalized = provider.trim().toLowerCase();
+        return normalized === "github" ? "github.com" : normalized;
+      };
+      let candidateUrl = trimmedUrl;
+      let skipForgeFetch = false;
+      if (!candidateUrl && requestedNumber !== undefined) {
+        if (!primaryRepoRef) {
+          return {
+            ok: false,
+            error: {
+              code: "not_found",
+              message: `Could not infer this thread's primary workspace repository for PR #${requestedNumber}. Pass the full PR url, or attach it with attach_thread_pull_request first.`,
+            },
+          };
+        }
+        const kind = getForgeHostRegistry().resolveHostKind(primaryRepoRef.provider);
+        candidateUrl = buildPullRequestReferenceUrl({
+          ...primaryRepoRef,
+          ...(kind ? { kind } : {}),
+          number: requestedNumber,
+        });
+      } else if (parsedUrl) {
+        // Neither a missing primary repository nor a cross-host URL can ever
+        // match `primaryRepoKey` (renames and fork PRs stay on one forge host).
+        // Skip the live forge fetch and shared polling token spend up front.
+        if (!primaryRepoRef) {
+          const prRepo = `${parsedUrl.provider}/${parsedUrl.org}/${parsedUrl.repo}`;
+          repoMismatchMessage = `PR #${parsedUrl.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
+          skipForgeFetch = true;
+        } else if (canonicalHost(parsedUrl.provider) !== canonicalHost(primaryRepoRef.provider)) {
+          const prRepo = `${parsedUrl.provider}/${parsedUrl.org}/${parsedUrl.repo}`;
+          repoMismatchMessage = `PR #${parsedUrl.number} (${prRepo}) does not belong to this thread's primary workspace repository (${canonicalPrimaryKey}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`;
+          skipForgeFetch = true;
+        }
+      }
+      const fetched = !skipForgeFetch && candidateUrl
+        ? await this.fetchPullRequestByUrlForAttach({
+            url: candidateUrl,
+            ...(primaryWorkspaceCwd ? { cwd: primaryWorkspaceCwd } : {}),
+          })
+        : undefined;
+      if (fetched) {
+        const backend = args.backend;
+        const threadKey = buildThreadIdentityKey(backend, threadId);
+        await this.withThreadPrWatchAutoAttachLock(threadKey, async () => {
+          // Re-read the overlay inside the per-thread lock so concurrent watch
+          // calls for the same unattached PR cannot both observe an empty match
+          // and double-attach or double-report `autoAttached`.
+          overlay = await this.getOverlayStore().getThreadOverlayState({
+            backend,
+            threadId,
+          }) ?? overlay;
+          // The forge answer can teach a repository rename, which changes both
+          // the stored rows and which of them belong to the primary repository.
+          attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
+            .filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
+          matches = requestedUrl
+            ? matchesUrl(fetched.url)
+            : attachedPrs.filter((pr) => pr.number === fetched.number);
+          if (matches.length === 0 && args.createdBy === "agent") {
+            const linkedDirs = Array.from(new Set([
+              ...(fetched.linkedDirectoryPaths ?? []),
+              ...(primaryWorkspaceCwd ? [primaryWorkspaceCwd] : []),
+            ].filter(Boolean)));
+            const candidatePr = this.prRepositoryAliases.canonicalize(normalizePrSummary({
+              ...fetched,
+              explicitlyAttached: true,
+              ...(linkedDirs.length > 0 ? { linkedDirectoryPaths: linkedDirs } : {}),
+            }));
+            if (!this.matchesPrimaryRepository(candidatePr, primaryRepoKey)) {
+              const prRepo = `${candidatePr.provider}/${candidatePr.org}/${candidatePr.repo}`;
+              const primaryLabel = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
+              repoMismatchMessage = primaryLabel
+                ? `PR #${candidatePr.number} (${prRepo}) does not belong to this thread's primary workspace repository (${primaryLabel}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`
+                : `PR #${candidatePr.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
+            } else {
+              const fetchedAt = this.nextPrObservationTimestamp();
+              const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach");
+              void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
+              overlay = await this.getOverlayStore().addThreadPullRequestReference({
+                backend,
+                threadId,
+                pr: candidatePr,
+              });
+              const canonicalOverlayPrs = await this.canonicalizeStoredPullRequests(overlay.prs ?? []);
+              await this.publishThreadPullRequestsUpdated({
+                backend,
+                threadId,
+                prs: canonicalOverlayPrs,
+                detachedPrs: overlay.detachedPrs ?? [],
+                ...(primaryRepoKey ? { primaryRepoKey } : {}),
+              });
+              attachedPrs = canonicalOverlayPrs.filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
+              const candidateKey = getPrStatusKey(candidatePr);
+              matches = [attachedPrs.find((pr) => getPrStatusKey(pr) === candidateKey) ?? candidatePr];
+              autoAttached = {
+                prKey: candidateKey,
+                prUrl: candidatePr.url,
+                prNumber: candidatePr.number,
+                provider: candidatePr.provider,
+                org: candidatePr.org,
+                repo: candidatePr.repo,
+              };
+            }
+          }
+        });
       }
     }
     if (matches.length !== 1) {
-      const message = requestedUrl
-        ? "The requested pull request is not attached to this thread's primary workspace."
-        : attachedPrs.length === 0
-          ? "This thread's primary workspace does not have an attached pull request to watch."
-          : "url is required when a thread has more than one attached pull request.";
+      let message: string;
+      if (matches.length > 1) {
+        if (requestedNumber !== undefined) {
+          const labels = matches
+            .map((pr) => `${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`)
+            .join(", ");
+          message = `Multiple attached pull requests match #${requestedNumber} (${labels}). Pass url to disambiguate.`;
+        } else {
+          message = "url or number is required when a thread has more than one attached pull request.";
+        }
+      } else {
+        message = repoMismatchMessage
+          ?? (requestedUrl || requestedNumber !== undefined
+            ? "The requested pull request is not attached to this thread's primary workspace and could not be verified on its forge. Check the URL or PR number, or attach it with attach_thread_pull_request first."
+            : "This thread's primary workspace does not have an attached pull request to watch. Pass url or number to watch_thread_pull_request to attach and watch a primary-repo PR, or call attach_thread_pull_request first.");
+      }
       return {
         ok: false,
         error: {
@@ -4718,20 +9876,49 @@ class DesktopAppServerService {
     }
 
     const attachedPr = matches[0]!;
-    const prKey = getPrStatusKey(attachedPr);
-    const currentPrEntry = this.prStatusRegistry.get(prKey);
-    const pr = currentPrEntry?.pr ?? attachedPr;
-    const headSha = pr.headSha?.trim();
+    let prKey = getPrStatusKey(attachedPr);
+    let currentPrEntry = this.prStatusRegistry.get(prKey);
+    let pr = currentPrEntry?.pr ?? attachedPr;
+    let headSha = pr.headSha?.trim();
     const ciEvents = requestedEvents.filter((event) =>
       event === "success" || event === "failure"
     );
     const terminalEvents = requestedEvents.filter((event) =>
       event === "merged" || event === "closed"
     );
+    // An explicitly attached stub has no head SHA until the first forge read.
+    if (!headSha && ciEvents.length > 0 && !isTerminalPullRequest(pr)) {
+      const summary = getDesktopBackendRegistry().getCachedThreadSummary({
+        backend: args.backend,
+        threadId,
+      });
+      const fallbackCwd = attachedPr.linkedDirectoryPaths?.[0]
+        ?? summary?.linkedDirectories?.[0]?.worktreePath?.trim()
+        ?? summary?.linkedDirectories?.[0]?.path.trim();
+      const hydrated = await this.fetchPullRequestByUrlForAttach({
+        url: pr.url,
+        ...(fallbackCwd ? { cwd: fallbackCwd } : {}),
+      });
+      if (hydrated) {
+        const fetchedAt = this.nextPrObservationTimestamp();
+        const canonicalHydrated = this.prRepositoryAliases.canonicalize(normalizePrSummary({
+          ...hydrated,
+          ...(attachedPr.explicitlyAttached ? { explicitlyAttached: true } : {}),
+          ...(attachedPr.linkedDirectoryPaths?.length ? { linkedDirectoryPaths: attachedPr.linkedDirectoryPaths } : {}),
+        }));
+        const { accepted } = this.rememberPrStatuses([canonicalHydrated], fetchedAt, "pr-watch-hydrate");
+        void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
+        const canonicalKey = getPrStatusKey(canonicalHydrated);
+        currentPrEntry = this.prStatusRegistry.get(canonicalKey) ?? currentPrEntry;
+        pr = currentPrEntry?.pr ?? canonicalHydrated;
+        prKey = getPrStatusKey(pr);
+        headSha = pr.headSha?.trim();
+      }
+    }
     const prAutomation = await this.getThreadPullRequestAutomationStatus({
       backend: args.backend,
       threadId,
-    });
+    }, undefined, "pr-watch");
     const failureCoveredByAutoFix = prAutomation.autoFixActive
       && ciEvents.includes("failure");
     if (isTerminalPullRequest(pr)) {
@@ -4743,18 +9930,22 @@ class DesktopAppServerService {
       const currentOutcome = terminalEvents.length > 0 || ciEvents.length === 0
         ? terminalOutcome
         : getPrStatusWatchOutcome(pr);
+      const terminalMessage = `No watch was created: PR #${pr.number} is already ${
+        terminalOutcome === "merged" ? "merged" : "closed without merge"
+      }.`;
       return {
         ok: true,
         result: {
+          ...(autoAttached ? { autoAttached } : {}),
           ...(currentOutcome ? { currentOutcome } : {}),
           ...(terminal ? { terminal } : {}),
           coveredByAutoFix: failureCoveredByAutoFix ? ["failure"] : [],
           prAutomation,
           armed: false,
           reason: "pr_terminal",
-          message: `No watch was created: PR #${pr.number} is already ${
-            terminalOutcome === "merged" ? "merged" : "closed without merge"
-          }.`,
+          message: autoAttached
+            ? `${describePrWatchAutoAttach({ autoAttached, watchIds: [] })} ${terminalMessage}`
+            : terminalMessage,
         },
       };
     }
@@ -4792,7 +9983,9 @@ class DesktopAppServerService {
       ? await this.readPushedPrHeadSha({
           backend: args.backend,
           threadId,
-          pr: attachedPr,
+          pr: pr.linkedDirectoryPaths?.length
+            ? pr
+            : { ...pr, ...(attachedPr.linkedDirectoryPaths?.length ? { linkedDirectoryPaths: attachedPr.linkedDirectoryPaths } : {}) },
           headSha,
           overlay,
         })
@@ -4883,10 +10076,14 @@ class DesktopAppServerService {
     if (watch || terminalWatch) {
       await this.publishPrWatchesUpdated([{ backend: args.backend, threadId, prKey }]);
     }
-    // A baseline is the outcome the watch must not fire on, so it is never
-    // offered as a snapshot.
-    if (watch && currentOutcomeIsFresh && !watch.baseline) {
-      await this.getPrStatusWatchCoordinator().handleStatusSnapshot(pr, createdAt);
+    if (watch) {
+      // The last poll can publish a terminal status before it can see the
+      // new watch. Replay canonical evidence after the registration commits.
+      const latest = this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
+      if (latest && (isTerminalPullRequest(latest.pr)
+        || (!watch.baseline && Date.now() - latest.fetchedAt <= PR_STATUS_WATCH_CURRENT_OUTCOME_MAX_AGE_MS))) {
+        await this.getPrStatusWatchCoordinator().handleStatusSnapshot(latest.pr, latest.fetchedAt);
+      }
     }
 
     const coveredByAutoFix: ThreadPullRequestWatchEvent[] =
@@ -4902,32 +10099,39 @@ class DesktopAppServerService {
       : (!watch || watchExisted) && (!terminalWatch || terminalWatchExisted)
         ? "already_armed"
         : "armed";
+    const armingMessage = describePrWatchArming({
+      prNumber: pr.number,
+      headSha: headSha ?? "",
+      ciEvents,
+      watch,
+      watchExisted,
+      terminalWatch,
+      terminalWatchExisted,
+      knownOutcome: ciOutcomeAlreadyKnown ? currentOutcome : undefined,
+      knownAgeMs: observedAt !== undefined ? createdAt - observedAt : undefined,
+      pushedHeadSha,
+      audience: args.createdBy,
+    });
+    const armedWatchIds = [watch?.watchId, terminalWatch?.watchId].filter(
+      (id): id is string => Boolean(id),
+    );
     return {
       ok: true,
       result: {
         ...(watch ? { watch } : {}),
         ...(terminalWatch ? { terminalWatch } : {}),
+        ...(autoAttached ? { autoAttached } : {}),
         ...(ciOutcomeAlreadyKnown && currentOutcome ? { currentOutcome } : {}),
         coveredByAutoFix,
         prAutomation: await this.getThreadPullRequestAutomationStatus({
           backend: args.backend,
           threadId,
-        }),
+        }, undefined, "pr-watch"),
         armed,
         reason,
-        message: describePrWatchArming({
-          prNumber: pr.number,
-          headSha: headSha ?? "",
-          ciEvents,
-          watch,
-          watchExisted,
-          terminalWatch,
-          terminalWatchExisted,
-          knownOutcome: ciOutcomeAlreadyKnown ? currentOutcome : undefined,
-          knownAgeMs: observedAt !== undefined ? createdAt - observedAt : undefined,
-          pushedHeadSha,
-          audience: args.createdBy,
-        }),
+        message: autoAttached
+          ? `${describePrWatchAutoAttach({ autoAttached, watchIds: armedWatchIds })} ${armingMessage}`
+          : armingMessage,
       },
     };
   }
@@ -5029,7 +10233,7 @@ class DesktopAppServerService {
       dependencies: async (thread, endedLimit) => {
         const dependencies = createThreadDependencyStorage().listPendingWakes(thread.backend, thread.threadId, endedLimit);
         // A waiting CI run shows its latest check, held in memory.
-        return this.threadDependencyCoordinator?.withCiRunObservations(dependencies) ?? dependencies;
+        return this.threadDependencyCoordinator?.withLiveObservations(dependencies) ?? dependencies;
       },
       scheduledActions: (thread, endedLimit) => getAppScheduledThreadActionStore().listPendingWakes({ ...thread, endedLimit }),
       monitors: (thread) => registry.listPendingTaskMonitorWakes(thread),
@@ -5110,43 +10314,196 @@ class DesktopAppServerService {
     if (request.action !== "stop" || typeof request.key !== "string") {
       return { ok: false, error: { code: "invalid_arguments", message: "key is required." } };
     }
-    const registry = getDesktopBackendRegistry();
     try {
-      return await stopThreadPendingWake({
-        cancelPrWatch: async (owner, watchId) => {
-          const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
-          return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
-        },
-        cancelDependency: async (owner, dependencyId) => {
-          await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
-        },
-        stopMonitor: async (owner, monitorId) => {
-          await registry.stopSubAgent({ ...owner, monitorId });
-        },
-        cancelScheduledAction: async (owner, actionId) => {
-          const service = getScheduledThreadActionService();
-          // Cancel takes a bare id; a stop names this thread's wake only.
-          if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
-            throw new Error("That scheduled action is no longer waiting on this thread.");
-          }
-          await service.cancel({ id: actionId });
-        },
-        stopBackendTask: async (owner, processId) => {
-          const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
-          if (!terminated) throw new Error("The task has already ended.");
-        },
-        discardHeldMessage: async (owner, entryId) => {
-          // The queue cancels by bare id; a stop names this thread's entry only.
-          // Cancelling a project-held entry also drops its stored copy.
-          if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
-            || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
-            throw new Error("That message is no longer held on this thread.");
-          }
-        },
-      }, thread, request.key);
+      return await stopThreadPendingWake(this.pendingWakeStoppers(), thread, request.key);
     } finally {
       this.pendingWakesCache.invalidate(thread);
     }
+  }
+
+  /**
+   * Settle files these threads away. Each one's own wakes stop through
+   * their sources' cancel paths, so nothing automatic starts a turn that
+   * would un-settle it. Then every wait condition naming one of them is
+   * decided as on an ended prerequisite, which may wake its thread.
+   * Undo Settle does not bring the stopped wakes back.
+   */
+  async releaseSettledThreads(requested: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
+    if (!requested.length || !getAppStateMode()) return;
+    // The release runs after Settle answers. An Undo, Unsettle or turn start
+    // since then un-settled the tray, and that tray keeps everything.
+    const threads: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+    for (const thread of requested) {
+      if (await this.isFiledAway(thread)) threads.push(thread);
+    }
+    if (!threads.length) return;
+    const readers = this.pendingWakeReaders();
+    const stoppers = this.pendingWakeStoppers();
+    for (const thread of threads) {
+      try {
+        // Read past the cache: a wake armed since its last read must stop too.
+        for (const failure of await stopSettledThreadWakes(readers, stoppers, thread)) {
+          appServerLog.warn("settle could not stop a pending wake", { ...thread, key: failure.key, error: failure.message });
+        }
+      } catch (error) {
+        appServerLog.warn("settle could not list pending wakes", {
+          ...thread, error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.pendingWakesCache.invalidate(thread);
+      }
+    }
+    try {
+      await this.threadDependencyCoordinator?.markSettledPrerequisitesDone(threads);
+    } catch (error) {
+      appServerLog.warn("settle could not mark its prerequisites done", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const settled = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+    await this.markPeerWaitsOnEndedThreadsDone((thread) =>
+      isAppServerBackendKind(thread.backend) && settled.has(buildThreadIdentityKey(thread.backend, thread.threadId)),
+    THREAD_DEPENDENCY_SETTLED_REASON);
+  }
+
+  /**
+   * A peer that was offline at Settle or Archive catches up when it
+   * connects: its `marked_done` waits on a thread this owner has filed away
+   * or archived are marked done.
+   */
+  async catchUpPeerWaitsOnSettledThreads(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    const local = (thread: { backend: string; threadId: string }) => isAppServerBackendKind(thread.backend)
+      ? { backend: thread.backend, threadId: thread.threadId } : undefined;
+    const archived = async (thread: { backend: string; threadId: string }) => {
+      const target = local(thread);
+      const overlay = target && await this.getOverlayStore().getThreadOverlayState(target);
+      return overlay ? overlay.archiveRetentionStartedAt !== undefined || overlay.archiveTombstonedAt !== undefined : false;
+    };
+    // One listing of the peer: its waits on archived and settled threads together.
+    await this.markPeerWaitsOnEndedThreadsDone(async (thread) => {
+      const target = local(thread);
+      return target !== undefined && (await archived(thread) || await this.isFiledAway(target));
+    }, async (thread) => await archived(thread) ? THREAD_DEPENDENCY_ARCHIVED_REASON : THREAD_DEPENDENCY_SETTLED_REASON, instanceId);
+  }
+
+  /**
+   * A peer that was offline when it registered a wait, or when this owner's
+   * thread finished, catches up when it connects: each of this owner's
+   * threads its untold `marked_done` waits name is checked once, and told
+   * if it is idle and still warm.
+   */
+  async catchUpPeerPrerequisiteNotices(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    const runtime = getDesktopFederationRuntime();
+    const threads = await untoldThreadsNamedByPeer(runtime, instanceId, runtime.knownLocalInstanceId()).catch(() => []);
+    for (const thread of threads) {
+      if (!isAppServerBackendKind(thread.backend)) continue;
+      this.peerNamedThreads.note(thread);
+      await this.getThreadDependencyCoordinator().checkPrerequisiteNotices({ backend: thread.backend, threadId: thread.threadId })
+        .catch((error) => appServerLog.warn("prerequisite notice catch-up failed", { error: String(error) }));
+    }
+  }
+
+  /**
+   * Archive Settled and provider listings archive threads in bursts, one
+   * event each. Gather a burst and list each peer once for all of it, as
+   * Settle does for its tray.
+   */
+  private markPeerWaitsOnArchivedThread(thread: { backend: string; threadId: string }): Promise<void> {
+    this.pendingArchivedPeerThreads.add(JSON.stringify([thread.backend, thread.threadId]));
+    this.pendingArchivedPeerFlush ??= new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+      const archived = new Set(this.pendingArchivedPeerThreads);
+      this.pendingArchivedPeerThreads.clear();
+      this.pendingArchivedPeerFlush = undefined;
+      await this.markPeerWaitsOnEndedThreadsDone((candidate) =>
+        archived.has(JSON.stringify([candidate.backend, candidate.threadId])), THREAD_DEPENDENCY_ARCHIVED_REASON);
+    });
+    return this.pendingArchivedPeerFlush;
+  }
+
+  /** Settle or Archive on this owner marks done the peers' `marked_done` waits on those threads. */
+  private async markPeerWaitsOnEndedThreadsDone(
+    isEnded: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>,
+    note: string | ((thread: { backend: string; threadId: string }) => string | Promise<string>),
+    onlyInstanceId?: string,
+  ): Promise<void> {
+    try {
+      const runtime = getDesktopFederationRuntime();
+      const { marked, failed } = await markPeerWaitsOnSettledThreadsDone({
+        runtime, localInstanceId: runtime.knownLocalInstanceId(), isSettled: isEnded, note,
+        ...(onlyInstanceId !== undefined ? { onlyInstanceId } : {}),
+      });
+      if (marked || failed) appServerLog.info("settle marked peer waits done", { marked, failed, peer: onlyInstanceId ?? null });
+    } catch (error) {
+      appServerLog.warn("settle could not reach peer waits", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Whether the thread itself is settled. Settlement lives on each thread;
+   * optionally records local ancestors when requested for peer compatibility.
+   */
+  private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string },
+    ancestors?: DependencyTurnSnapshot["ancestors"]): Promise<boolean> {
+    const store = this.getOverlayStore();
+    const overlay = await store.getThreadOverlayState(thread);
+    const settled = overlay?.settledAt !== undefined && overlay.pinnedRank === undefined;
+    if (ancestors && overlay?.parentThreadId && !overlay.parentThreadInstanceId) {
+      const seen = new Set<string>([buildThreadIdentityKey(thread.backend, thread.threadId)]);
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = {
+        backend: overlay.parentThreadBackend ?? thread.backend,
+        threadId: overlay.parentThreadId,
+      };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        ancestors.push(current);
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const parentOverlay = await store.getThreadOverlayState(current);
+        current = parentOverlay?.parentThreadId && !parentOverlay.parentThreadInstanceId
+          ? { backend: parentOverlay.parentThreadBackend ?? current.backend, threadId: parentOverlay.parentThreadId }
+          : undefined;
+      }
+    }
+    return settled;
+  }
+
+  /** Each wake source's own stop, for a thread this instance owns. */
+  private pendingWakeStoppers(): ThreadPendingWakeStoppers {
+    const registry = getDesktopBackendRegistry();
+    return {
+      cancelPrWatch: async (owner, watchId) => {
+        const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
+        return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
+      },
+      cancelDependency: async (owner, dependencyId) => {
+        await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
+      },
+      stopMonitor: async (owner, monitorId) => {
+        await registry.stopSubAgent({ ...owner, monitorId });
+      },
+      cancelScheduledAction: async (owner, actionId) => {
+        const service = getScheduledThreadActionService();
+        // Cancel takes a bare id; a stop names this thread's wake only.
+        if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
+          throw new Error("That scheduled action is no longer waiting on this thread.");
+        }
+        await service.cancel({ id: actionId });
+      },
+      stopBackendTask: async (owner, processId) => {
+        const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
+        if (!terminated) throw new Error("The task has already ended.");
+      },
+      discardHeldMessage: async (owner, entryId) => {
+        // The queue cancels by bare id; a stop names this thread's entry only.
+        // Cancelling a project-held entry also drops its stored copy.
+        if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
+          || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
+          throw new Error("That message is no longer held on this thread.");
+        }
+      },
+    };
   }
 
   /**
@@ -5156,7 +10513,11 @@ class DesktopAppServerService {
    */
   private async listThreadPrAutoFixStates(thread?: { backend: AppServerBackendKind; threadId: string }): Promise<ThreadPrAutoFixState[]> {
     if (!this.backgroundPrPollingEnabled || !this.prAutoDispatchAllowed) return [];
-    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates(thread);
+    if (thread && !this.canUseAutomaticPrAttachment(thread)) return [];
+    const store = this.getOverlayStore();
+    const candidates = this.settledNavigationThreadKeys.size
+      ? await store.listPrAutoDispatchCandidates(thread, this.canUseAutomaticPrAttachment)
+      : await store.listPrAutoDispatchCandidates(thread);
     const winners = new Map<string, (typeof candidates)[number]>();
     for (const candidate of candidates) {
       if (!winners.has(candidate.prKey)) winners.set(candidate.prKey, candidate);
@@ -5193,18 +10554,23 @@ class DesktopAppServerService {
   }
 
   /** Auto-fix's states changed: opted-in threads' windows re-list them. */
-  private async publishPrAutoFixStatesChanged(): Promise<void> {
-    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates();
+  private async publishPrAutoFixStatesChanged(changed: readonly string[] = []): Promise<void> {
+    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates(undefined, this.canUseAutomaticPrAttachment);
     const threads = new Map(candidates.map((candidate) => [
       buildThreadIdentityKey(candidate.backend, candidate.threadId),
       { backend: candidate.backend, threadId: candidate.threadId },
     ]));
-    await this.publishPrWatchesUpdated([...threads.values()]);
+    for (const key of changed) {
+      const ref = parseThreadIdentityKey(key);
+      if (ref) threads.set(key, ref);
+    }
+    await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
   }
 
   /** Tell windows a thread's PR watches changed; they re-list them. */
   private async publishPrWatchesUpdated(
     threads: Array<{ backend: AppServerBackendKind; threadId: string; prKey?: string }>,
+    options?: { ciWatchMarksChanged: false },
   ): Promise<void> {
     for (const thread of threads) {
       await getDesktopBackendRegistry().publishLocalEvent({
@@ -5215,6 +10581,7 @@ class DesktopAppServerService {
             backend: thread.backend,
             threadId: thread.threadId,
             ...(thread.prKey ? { prKey: thread.prKey } : {}),
+            ...options,
           },
         },
       });
@@ -5227,6 +10594,7 @@ class DesktopAppServerService {
       threadId: string;
     },
     context?: PwrAgentThreadInspectionContext,
+    stackCheckoutSource: "selected-stack" | "pr-watch" = "selected-stack",
   ): Promise<ThreadPullRequestAutomationStatus> {
     const overlay = await this.getOverlayStore().getThreadOverlayState(params);
     const autoFixEnabled = overlay?.prAutoDispatchEnabled === true;
@@ -5318,10 +10686,11 @@ class DesktopAppServerService {
     const readinessGuidance = reviewReadiness
       .filter((entry) => entry.readiness !== "closed")
       .map((entry) => {
+        const matchedPr = primaryPrs.find((pr) => pr.url === entry.prUrl);
         // A PR into a branch the project still merges into reads as in any project.
         const blocked = neverMerge && !projectMergesPullRequest(
           forgeProject?.automation,
-          primaryPrs.find((pr) => pr.number === entry.prNumber)?.baseRefName,
+          matchedPr?.baseRefName,
         );
         return describePrReviewReadiness({
           prNumber: entry.prNumber,
@@ -5331,6 +10700,7 @@ class DesktopAppServerService {
           ...(entry.openFindings !== undefined ? { openFindings: entry.openFindings } : {}),
           ...(blocked ? { neverMergeProject: neverMerge } : {}),
           ...(blocked && mergeBranches.length ? { mergeBranches } : {}),
+          ...(matchedPr?.viewerCanMerge === false ? { noMergePermission: true } : {}),
         });
       });
     const automationGuidance = autoFixEnabled && forgeProject && projectBlocksAutoFix
@@ -5346,7 +10716,7 @@ class DesktopAppServerService {
     const neverMergeGuidance = neverMerge && readinessGuidance.length === 0 && !showsOnlyMergeablePrs
       ? [buildProjectNeverMergeRefusal({ projectLabel: neverMerge, mergeBranches })]
       : [];
-    const stackGuidance = await this.threadStackGuidance(primaryPrs);
+    const stackGuidance = await this.threadStackGuidance(primaryPrs, stackCheckoutSource);
     const stackLines = stackGuidance.map(({ text }) => text);
     const guidance = (stackGuidance.some(({ held }) => held)
       ? [...stackLines, ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
@@ -5406,10 +10776,11 @@ class DesktopAppServerService {
   }
 
   private async threadStackGuidance(
-    prs: PrSummary[],
+    prs: PrSummary[], source: StackCheckoutSource,
   ): Promise<Array<{ text: string; held?: boolean }>> {
     if (!prs.length) return [];
-    const scoped = await Promise.allSettled(prs.map((pr) => this.readPrStacks(pr)));
+    const readScope = this.createPrStackScopeReader(source);
+    const scoped = await Promise.allSettled(prs.map((pr) => this.readPrStacks(pr, readScope)));
     return prs.flatMap((pr, offset) => {
       const result = scoped[offset]!;
       if (result.status === "rejected") {
@@ -5634,7 +11005,9 @@ class DesktopAppServerService {
     const accepted: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
+    const stackBaseChanged: PrSummary[] = [];
     const transitions: PrStatusTransition[] = [];
+    let terminal: Map<string, DependencyThreadSnapshot["prs"][number]> | undefined;
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
     const endedChanged = new Set<string>();
@@ -5643,16 +11016,21 @@ class DesktopAppServerService {
       const key = getPrStatusKey(normalized);
       const prFetchedAt = options.fetchedAtByKey?.get(key) ?? fetchedAt;
       const current = this.prStatusRegistry.get(key);
-      // A merge is irreversible. Reads started either side of the write can
-      // briefly report the pre-merge state.
-      if (current && (current.fetchedAt > prFetchedAt
-        || (current.pr.lifecycleState === "merged" && normalized.lifecycleState !== "merged"))) {
+      if (current && isStalePrStatus(current, normalized, prFetchedAt)) {
         staleKeys.push(key);
         continue;
       }
       const pr = stabilizeGithubPrMergeState(current?.pr, normalized);
       if (!current || !prSummariesEqual([current.pr], [pr])) {
         changed.push(pr);
+        // Capture accepted terminal edges before a later observation can reopen the PR.
+        if (this.threadDependencyCoordinator && prFetchedAt > 0) {
+          const lifecycle = resolveLifecycleState(pr);
+          if (lifecycle !== "open" && (!current || resolveLifecycleState(current.pr) !== lifecycle)) {
+            terminal ??= new Map();
+            terminal.set(this.prRepositoryAliases.canonicalizeUrl(pr.url), { pr, fetchedAt: prFetchedAt });
+          }
+        }
         cacheChanged.push(pr);
         // A meaningful field flip (CI, merge, conflict, draft, title) becomes a
         // typed transition. `current?.pr` undefined (first sight / cache load)
@@ -5670,10 +11048,11 @@ class DesktopAppServerService {
         if (current && isTerminalPullRequest(current.pr) !== isTerminalPullRequest(pr)) {
           endedChanged.add(key);
         }
-      } else if (pr.baseSha !== current.pr.baseSha && confirmedGithubPrMergeState(pr)) {
+      } else if (pr.baseSha !== current.pr.baseSha) {
         // A confirmed result applies to this base tip after a restart too.
-        // Advancing the baseline alone doesn't change the published status.
-        cacheChanged.push(pr);
+        if (confirmedGithubPrMergeState(pr)) cacheChanged.push(pr);
+        // The cached ancestry proof for native stacks uses the exact base.
+        if (pr.lifecycleState === "open" && pr.githubStack) stackBaseChanged.push(pr);
       }
       this.prStatusRegistry.set(key, {
         ...current,
@@ -5682,6 +11061,10 @@ class DesktopAppServerService {
       });
       this.applyPrStatusToAttachments(pr);
       accepted.push(pr);
+    }
+    if (terminal) {
+      void this.threadDependencyCoordinator?.handleTerminalPrObservations(terminal)
+        .catch((error: unknown) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     const transcriptPrs = options.transcriptOnlyPrs ? [...accepted, ...options.transcriptOnlyPrs] : accepted;
     this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
@@ -5704,7 +11087,7 @@ class DesktopAppServerService {
     }
     if (labelChangedKeys.length > 0) this.prReviewOfferCoordinator?.reevaluate(labelChangedKeys);
     this.publishPrAutoFixPrEndedChanges(endedChanged);
-    return { accepted, changed, cacheChanged };
+    return { accepted, changed, cacheChanged, ...(stackBaseChanged.length ? { stackBaseChanged } : {}) };
   }
 
   /**
@@ -5803,21 +11186,25 @@ class DesktopAppServerService {
   }
 
   /**
-   * True when this instance already owns the status of a PR, because the
-   * PR is attached to the primary workspace of one of its own threads —
-   * the same test `collectPrPollTargets` uses to decide what to poll.
-   *
-   * Terminal PRs count. They drop out of the poll rotation, but the
-   * status this instance last observed for them is final, so a peer's
-   * observation of the same PR must not be allowed to overwrite it.
-   *
-   * Note the primary-workspace qualifier: a PR attached to a local
-   * thread but not to its primary repository is deliberately NOT ours.
-   * `collectPrPollTargets` skips those too, so we hold no fresher view
-   * of them than the peer does — deferring is the better answer.
+   * Primary attachments retain authority even after the PR becomes terminal.
+   * A secondary attachment owns status only during its explicit merge wait,
+   * including the interval between merge and build completion.
    */
   isPullRequestLocallyMonitored(prKey: string): boolean {
-    return this.findThreadKeysForPrKey(prKey).length > 0;
+    if (this.primaryPrThreadsByKey.has(prKey)) return true;
+    if (!this.backgroundPrPollingEnabled) return false;
+    for (const threadKey of this.explicitGithubThreadsByKey.get(prKey) ?? []) {
+      this.secondaryMergeWaits ??= this.secondaryMergeBuildKeys();
+      if (this.secondaryMergeWaits.get(threadKey)?.has(prKey) && this.canMonitorSecondaryPr(threadKey)) return true;
+    }
+    return false;
+  }
+
+  private canMonitorSecondaryPr(threadKey: string, project = this.threadKeyForgeAutomation(threadKey)): boolean {
+    const identity = parseThreadIdentityKey(threadKey);
+    return !!identity && !this.settledNavigationThreadKeys.has(threadKey)
+      && projectAllowsForgePolling(project) && projectAllowsPrWatches(project)
+      && getDesktopBackendRegistry().getThreadInfo(identity)?.archived !== true;
   }
 
   private async loadPrStatusRegistry(): Promise<void> {
@@ -5965,6 +11352,27 @@ class DesktopAppServerService {
   }
 
   /**
+   * Fetch a single PR by URL from its forge for auto-attaching or hydrating a
+   * watch. Uses the shared forge budget and teaches any learned repository rename.
+   */
+  private async fetchPullRequestByUrlForAttach(params: {
+    url: string;
+    cwd?: string;
+  }): Promise<PrSummary | undefined> {
+    const requested = parsePullRequestReferenceUrl(params.url);
+    if (!requested) return undefined;
+    const requestedKind = requested.kind ?? getForgeHostRegistry().resolveHostKind(requested.provider) ?? "github";
+    const attachBucketKey = forgeHostBucketKey(requestedKind, requested.provider);
+    if (!this.takePrPollingToken("Agent PR attach", [], [], 0, attachBucketKey)) return undefined;
+    const pr = await this.getPrFetcher().fetchPullRequestByUrl({
+      cwd: params.cwd ?? os.homedir(),
+      url: params.url,
+    });
+    this.learnPullRequestRepository(params.url, pr);
+    return pr;
+  }
+
+  /**
    * Ask the forge which repository a PR URL names now, for an attach. One
    * by-URL fetch from the shared budget; undefined when it cannot answer.
    */
@@ -5978,12 +11386,7 @@ class DesktopAppServerService {
     if (known && (known.org !== requested.org || known.repo !== requested.repo)) {
       return known;
     }
-    if (!this.takePrPollingToken("Agent PR attach")) return undefined;
-    const pr = await this.getPrFetcher().fetchPullRequestByUrl({
-      cwd: params.cwd ?? os.homedir(),
-      url: params.url,
-    });
-    this.learnPullRequestRepository(params.url, pr);
+    const pr = await this.fetchPullRequestByUrlForAttach(params);
     const answered = parsePullRequestReferenceUrl(pr?.url);
     return answered
       && answered.provider === requested.provider
@@ -6168,11 +11571,13 @@ class DesktopAppServerService {
     threadId: string;
     prs: PrSummary[];
     detachedPrs?: PrSummary[];
+    primaryRepoKey?: string;
   }): Promise<void> {
     await this.rememberThreadPrAttachmentUpdate(params);
     const worktreePath = this.rememberPublishedPrCommitShasForThread({
       ...params,
-      prs: [...params.prs, ...(params.detachedPrs ?? [])],
+      prs: params.prs,
+      detachedPrs: params.detachedPrs,
     });
     if (worktreePath) {
       getDesktopBackendRegistry().invalidateWorktreeWorkingState(worktreePath);
@@ -6224,13 +11629,15 @@ class DesktopAppServerService {
   private async publishPullRequestStatusUpdates(params: {
     backend: AppServerBackendKind;
     prs: PrSummary[];
+    stackAlreadyObserved?: boolean;
   }): Promise<void> {
+    // Persistence may have yielded to a newer status observation.
+    const current = params.prs.flatMap((pr) => this.matchingPrStatus(pr)?.pr ?? []);
+    // A poll evaluates the open layers and merged parents as one batch before
+    // publishing its status events. Other status sources enter here.
+    if (!params.stackAlreadyObserved) this.queueStackAdvance(current.filter((pr) => pr.lifecycleState === "merged"));
     await Promise.all(
-      params.prs.map(async (observed) => {
-        // A newer observation can supersede this one while the caller
-        // awaits cache persistence or downstream automation.
-        const pr = this.matchingPrStatus(observed)?.pr;
-        if (!pr) return;
+      current.map(async (pr) => {
         const prKey = getPrStatusKey(pr);
         const aliases = this.prRepositoryAliases.equivalentStatusKeys(prKey);
         await getDesktopBackendRegistry().publishLocalEvent({
@@ -6304,6 +11711,16 @@ class DesktopAppServerService {
 
   clearTranscriptPullRequestsForSender(senderKey: number): void {
     this.transcriptPrSubscriptions.clearSender(senderKey);
+    this.transcriptForgeReferences.clearSender(senderKey);
+  }
+
+  setTranscriptForgeReferences(
+    request: SetTranscriptForgeReferencesRequest,
+    senderKey: number,
+    publish: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ): TranscriptForgeReferenceStatuses {
+    if (this.prPollingShuttingDown) return { statuses: [] };
+    return this.transcriptForgeReferences.set(senderKey, request, publish);
   }
 
   async probePullRequestPollingAfterReconnect(): Promise<void> {
@@ -6413,6 +11830,7 @@ class DesktopAppServerService {
    * both gates take effect independently of renderer navigation demand.
    */
   syncPrPollingSchedulerState(): void {
+    if (this.prPollingShuttingDown) return;
     const settingsSyncGeneration = ++this.prPollingSettingsSyncGeneration;
     void (async () => {
       let backgroundPollingEnabled = DEFAULT_BACKGROUND_PR_POLLING;
@@ -6460,6 +11878,22 @@ class DesktopAppServerService {
       }
 
       this.backgroundPrPollingEnabled = backgroundPollingEnabled;
+      const pollingChanged = this.settledBackgroundPrPolling !== undefined
+        && this.settledBackgroundPrPolling !== backgroundPollingEnabled;
+      this.settledBackgroundPrPolling = backgroundPollingEnabled;
+      if (pollingChanged) {
+        this.dependencyPollSnapshot = undefined;
+        this.secondaryMergeWaits = undefined;
+      }
+      if (pollingChanged && this.threadDependencyCoordinator && getAppStateMode()) {
+        // Turning polling off sends no PR event: re-evaluate, so a held
+        // Continue After wait says why instead of claiming a recheck.
+        void this.threadDependencyCoordinator.handlePrEvent().catch((error: unknown) => {
+          appServerLog.warn("dependency re-evaluation after PR polling change failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
       // CI run and merge build waits are checked under the same switch as PR polling.
       this.threadDependencyCiRunPoller?.sync();
       this.threadDependencyMergeBuildPoller?.sync();
@@ -6492,8 +11926,28 @@ class DesktopAppServerService {
     );
   }
 
-  private takePrPollingToken(source: string, prKeys: string[] = [], threadKeys: string[] = []): boolean {
-    const admitted = this.prStatusTokenBucket.tryTake();
+  private inferPrTokenBucketKey(prKeys: string[], explicitBucketKey?: string): string {
+    if (explicitBucketKey) return explicitBucketKey;
+    const firstKey = prKeys[0];
+    if (firstKey) {
+      const host = firstKey.split("/")[0]?.toLowerCase();
+      if (host) {
+        const kind = getForgeHostRegistry().resolveHostKind(host) ?? "github";
+        return forgeHostBucketKey(kind, host);
+      }
+    }
+    return forgeHostBucketKey("github", "github.com");
+  }
+
+  private takePrPollingToken(
+    source: string,
+    prKeys: string[] = [],
+    threadKeys: string[] = [],
+    minimumRemaining = 0,
+    explicitBucketKey?: string,
+  ): boolean {
+    const bucketKey = this.inferPrTokenBucketKey(prKeys, explicitBucketKey);
+    const admitted = this.prStatusTokenBuckets.tryTake(bucketKey, undefined, minimumRemaining);
     this.prActivity.record({
       category: "budget",
       budget: "polling",
@@ -6501,9 +11955,11 @@ class DesktopAppServerService {
       prKeys,
       threadKeys,
       delta: admitted ? -1 : 0,
-      availableTokens: this.prStatusTokenBucket.availableTokens,
+      availableTokens: this.prStatusTokenBuckets.availableTokens(bucketKey),
       ...(admitted ? {} : { tone: "warning" as const }),
-      message: admitted ? "PR check allowed" : "PR check postponed: request budget empty",
+      message: admitted ? "PR check allowed" : minimumRemaining > 0
+        ? "PR check postponed: preserving foreground request budget"
+        : "PR check postponed: request budget empty",
     });
     return admitted;
   }
@@ -6522,7 +11978,7 @@ class DesktopAppServerService {
         autoFixAllowed: this.prAutoDispatchAllowed,
         repairBudgetPaused: this.prAutoDispatchBudgetPaused,
         pollingBudget: {
-          availableTokens: this.prStatusTokenBucket.peek(),
+          availableTokens: this.prStatusTokenBuckets.peekMinimum(),
           capacity: PR_STATUS_TOKEN_BUCKET_CAPACITY,
           refillPerMinute: PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE,
         },
@@ -6625,8 +12081,22 @@ class DesktopAppServerService {
     }
   }
 
+  preparePrPollingShutdown(): void {
+    if (this.prPollingShuttingDown) return;
+    this.prPollingShuttingDown = true;
+    this.ownerNavigationActive = false;
+    this.invalidateOwnerNavigationMetadata();
+    this.ownerNavigationPrInventory?.abort.abort();
+    this.ownerNavigationMetadataAbort?.abort();
+    this.prPollingSettingsSyncGeneration += 1;
+    this.backgroundPrPollingEnabled = false;
+    this.prAutoDispatchAllowed = false;
+    this.stopPrPollingScheduler();
+  }
+
   private stopPrPollingScheduler(): void {
     const wasRunning = this.prPollingScheduler !== undefined;
+    this.prPollingStartup = undefined;
     if (this.prPollingScheduler) {
       this.prPollingScheduler.stop();
       this.prPollingScheduler = undefined;
@@ -6644,95 +12114,127 @@ class DesktopAppServerService {
   }
 
   /**
-   * Boot the background poller once we have a navigation snapshot (and thus
-   * thread→PR contexts to poll). Idempotent: called on every snapshot.
+   * Prepare a scheduler for transcript requests and start background polling
+   * once the owner's PR registries and forge discovery are ready.
    */
   private ensurePrPollingSchedulerStarted(): void {
+    if (this.prPollingShuttingDown) return;
     this.ensurePrReviewOfferCoordinator();
     if (this.prPollingScheduler) {
-      if (this.backgroundPrPollingEnabled && this.prStatusRegistryLoaded && this.threadPullRequestLookup.loaded) {
-        this.prPollingScheduler.start();
-        this.startPrDiscoveryRefresh();
-      }
+      this.startReadyPrPollingScheduler(this.prPollingScheduler);
       return;
     }
     appServerLog.debug("creating PR polling scheduler");
     const scheduler = new PrPollingScheduler({
-      listTargets: () => this.collectPrPollTargets(),
+      listTargets: async () => await this.collectPrPollTargetsWithWatches(),
       getFocusedThreadKeys: () => this.prPollingFocus.union(),
       isWindowVisible: () =>
         getOwnerHostServices().ui.isWindowVisible(),
       // GitLab takes this token when its first request actually starts.
       onPollUnavailable: (targets, failed) => {
-        for (const target of targets) this.prActivity.record({
+        // A transcript link whose number GitHub says is an issue or a stack
+        // is not an unavailable provider; it leaves the poll here.
+        const notPullRequests = failed
+          ? new Set<string>()
+          : this.transcriptPrSubscriptions.applyKnownKinds(targets.map((target) => target.prKey));
+        for (const target of targets) if (!notPullRequests.has(target.prKey)) this.prActivity.record({
           category: "check", source: "background poll", threadKeys: target.threadKeys, prKeys: [target.prKey],
           tone: failed ? "error" : "warning",
           message: failed ? "PR check failed; retry on next poll" : "No fresh status returned; provider may be unavailable or cooling down",
         });
       },
-      tryTakeToken: (targets = []) => this.takePrPollingToken("background poll", targets.map((t) => t.prKey), targets.flatMap((t) => t.threadKeys)),
+      tryTakeToken: (targets = []) => {
+        const firstRef = targets[0] ? parsePrRefFromUrl(targets[0].pr.url) : undefined;
+        const bucketKey = firstRef ? forgeHostBucketKey(firstRef.kind, firstRef.host) : undefined;
+        return this.takePrPollingToken(
+          "background poll",
+          targets.map((t) => t.prKey),
+          targets.flatMap((t) => t.threadKeys),
+          0,
+          bucketKey,
+        );
+      },
       fetchPullRequests: async (refs, gitlabPoll) =>
         await this.fetchForgePullRequests(refs, { gitlabPoll }),
       fetchPullRequestsAfterReconnect: async (refs, gitlabPoll) =>
         await this.fetchForgePullRequests(refs, { reconnect: true, gitlabPoll }),
       getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       onTargetsHandled: (keys) => this.transcriptPrSubscriptions.markHandled(keys),
-      applyResults: async (prs, fetchedAt, fetchedAtByKey) => {
+      applyResults: async (prs, fetchedAt, fetchedAtByKey, watchKeys) => {
         // Mention-only results must never enter persistence, transitions, or
         // automatic repair. The registry supplies the status for attached PRs.
         const attached: PrSummary[] = [];
         const mentions: PrSummary[] = [];
+        const watched = new Set<string>();
         for (const pr of prs) {
-          (this.primaryPrThreadsByKey.has(getPrStatusKey(pr)) ? attached : mentions).push(pr);
+          const key = getPrStatusKey(pr);
+          const hasWatch = watchKeys && (watchKeys.has(key)
+            || this.prRepositoryAliases.equivalentStatusKeys(key).some((alias) => watchKeys.has(alias)));
+          if (hasWatch) watched.add(key);
+          (hasWatch || this.primaryPrThreadsByKey.has(key) ? attached : mentions).push(pr);
         }
         if (!attached.length) {
           this.transcriptPrSubscriptions.observe(mentions, fetchedAt, fetchedAtByKey);
           return [];
         }
-        return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions);
+        return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions, watched);
       },
     });
     this.prPollingScheduler = scheduler;
+    this.prPollingStartup = undefined;
 
     // The registries are lazily hydrated from sqlite; polling before they load
-    // would see an empty target list and idle for a tick.
-    void Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()])
+    // would see an empty target list and idle for a tick. Also discover
+    // configured gh/glab hosts so secondary GHE and GitLab remotes classify
+    // before the first poll tick.
+    void Promise.all([
+      this.loadPrStatusRegistry(),
+      this.threadPullRequestLookup.loadPrLookupRegistry(),
+      getForgeHostRegistry().discoverAll().catch(() => undefined),
+    ])
       .then(() => {
-        // A late toggle-off could have torn the scheduler down while the
-        // registries were still loading; don't resurrect it.
+        // Toggling off or beginning shutdown can retire the scheduler while
+        // the registries are loading and forge discovery is settling.
         if (this.prPollingScheduler !== scheduler) {
           return;
         }
-        if (!this.backgroundPrPollingEnabled) return;
-        scheduler.start();
-        this.startPrDiscoveryRefresh();
-        appServerLog.info("background PR polling started", {
-          trackedPrCount: this.collectPrPollTargets().length,
-        });
-        void this.retryPendingPrTerminalWatches()
-          .then(() => this.resolveRenamedPrWatchRepositories())
-          .catch((error) => {
-            appServerLog.warn("pr watch repository resolve failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          })
-          .then(() => this.retryPendingPrTerminalWatches())
-          .catch((error) => {
-            appServerLog.warn("pr terminal watch startup retry failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        void this.retryPendingSandboxCleanups().catch((error) => {
-          appServerLog.warn("sandboxer cleanup startup retry failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+        this.prPollingStartup = "ready";
+        this.startReadyPrPollingScheduler(scheduler);
       })
       .catch((error) => {
+        if (this.prPollingScheduler === scheduler) this.stopPrPollingScheduler();
         appServerLog.warn("failed to start PR polling scheduler", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+  }
+
+  private startReadyPrPollingScheduler(scheduler: PrPollingScheduler): void {
+    if (this.prPollingStartup !== "ready" || !this.backgroundPrPollingEnabled) return;
+    this.prPollingStartup = "started";
+    scheduler.start();
+    this.startPrDiscoveryRefresh();
+    appServerLog.info("background PR polling started", {
+      trackedPrCount: this.collectPrPollTargets().length,
+    });
+    void this.retryPendingPrTerminalWatches()
+      .then(() => this.resolveRenamedPrWatchRepositories())
+      .catch((error) => {
+        appServerLog.warn("pr watch repository resolve failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .then(() => this.retryPendingPrTerminalWatches())
+      .catch((error) => {
+        appServerLog.warn("pr terminal watch startup retry failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    void this.retryPendingSandboxCleanups().catch((error) => {
+      appServerLog.warn("sandbox cleanup startup retry failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /**
@@ -6760,6 +12262,15 @@ class DesktopAppServerService {
     }
 
     const now = Date.now();
+    const registry = getDesktopBackendRegistry();
+    for (const threadKey of [...this.prRefreshContextByThreadKey.keys()]) {
+      const identity = parseThreadIdentityKey(threadKey);
+      if (!identity) continue;
+      const info = registry.getThreadInfo(identity);
+      if (info?.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+      }
+    }
     const threadKeys = [...this.prRefreshContextByThreadKey.keys()];
     this.prunePrDiscoveryState(threadKeys);
 
@@ -6925,26 +12436,33 @@ class DesktopAppServerService {
    * and excludes detached PRs even though lookup history retains them for
    * non-UI bookkeeping.
    */
-  private collectPrPollTargets(): PrPollTarget[] {
+  private collectPrPollTargets(mergeWaits?: Map<string, Set<string>>): PrPollTarget[] {
     const byKey = new Map<string, PrPollTarget>();
     this.prPollBackendByKey.clear();
 
     for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
       if (!this.backgroundPrPollingEnabled) break;
+      if (this.settledNavigationThreadKeys.has(threadKey)) continue;
       // A paused project's PRs are not polled; their chips keep the last
       // status. Another project's thread on the same PR still polls it.
-      if (!projectAllowsForgePolling(this.threadKeyForgeAutomation(threadKey))) continue;
-      for (const pr of attachment.prs.filter((candidate) =>
-        this.matchesPrimaryRepository(candidate, attachment.primaryRepoKey)
-      )) {
+      const project = this.threadKeyForgeAutomation(threadKey);
+      if (!projectAllowsForgePolling(project)) continue;
+      const wanted = mergeWaits?.get(threadKey);
+      const eligible = wanted && this.canMonitorSecondaryPr(threadKey, project);
+      for (const pr of attachment.prs) {
+        const secondary = !this.matchesPrimaryRepository(pr, attachment.primaryRepoKey);
+        if (secondary && !(eligible && isExplicitGithubAttachment(pr))) continue;
         const prKey = getPrStatusKey(pr);
+        if (secondary && !wanted?.has(prKey)) continue;
         const status = this.prStatusRegistry.get(prKey);
         const latest = status?.pr ?? pr;
         if (isTerminalPullRequest(latest)) continue;
         this.prPollBackendByKey.set(prKey, attachment.backend);
         const existing = byKey.get(prKey);
         if (existing) {
-          if (!existing.threadKeys.includes(threadKey)) {
+          if (secondary) existing.durableWatch = true;
+          // Each thread's attachments are contiguous, including duplicates.
+          if (existing.threadKeys.at(-1) !== threadKey) {
             existing.threadKeys.push(threadKey);
           }
           continue;
@@ -6959,6 +12477,7 @@ class DesktopAppServerService {
         byKey.set(prKey, {
           prKey,
           pr: latest,
+          ...(secondary ? { durableWatch: true } : {}),
           threadKeys: [threadKey],
           ...(fetchedAt > 0 ? { fetchedAt } : {}),
         });
@@ -6973,6 +12492,65 @@ class DesktopAppServerService {
         subscriptionTier: target.subscriptionTier,
         ...(fetchedAt > 0 ? { fetchedAt } : {}),
       } : target);
+    }
+    return [...byKey.values()];
+  }
+
+  // Secondary attachments have no primary checkout poller. Only subscribe
+  // while an explicit wait on that very thread still needs the PR to merge.
+  private secondaryMergeBuildKeys(): Map<string, Set<string>> {
+    const wanted = new Map<string, Set<string>>();
+    for (const dependency of this.threadDependencyCoordinator?.active() ?? []) {
+      if (dependency.automatic || dependency.status !== "waiting") continue;
+      let allowed: boolean | undefined;
+      for (const { condition, state, prUrl } of dependency.evidence) {
+        if (condition.when !== "merge_build" || !condition.prUrl || state !== "waiting" || !prUrl) continue;
+        allowed ??= projectAllowsPrWatches(this.threadForgeAutomation(dependency));
+        if (!allowed) break;
+        const threadKey = buildThreadIdentityKey(condition.backend, condition.threadId);
+        const ref = parsePrRefFromUrl(prUrl);
+        if (ref?.host !== "github.com") continue;
+        let keys = wanted.get(threadKey);
+        if (!keys) {
+          keys = new Set();
+          wanted.set(threadKey, keys);
+        }
+        keys.add(getPrStatusKey({ provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number }));
+      }
+    }
+    return wanted;
+  }
+
+  private async collectPrPollTargetsWithWatches(): Promise<PrPollTarget[]> {
+    const watches = this.backgroundPrPollingEnabled
+      ? await this.getOverlayStore().listAllActiveThreadPrStatusWatches() : [];
+    if (this.prPollingShuttingDown) return [];
+    this.secondaryMergeWaits = this.backgroundPrPollingEnabled ? this.secondaryMergeBuildKeys() : undefined;
+    const targets = this.collectPrPollTargets(this.secondaryMergeWaits);
+    if (!this.backgroundPrPollingEnabled) return targets;
+    const byKey = new Map(targets.map((target) => [target.prKey, target]));
+    for (const watch of watches) {
+      if (getDesktopBackendRegistry().getThreadInfo(watch)?.archived === true) continue;
+      const project = this.threadForgeAutomation(watch);
+      if (!projectAllowsForgePolling(project) || !projectAllowsPrWatches(project)) continue;
+      const url = this.prRepositoryAliases.canonicalizeUrl(watch.prUrl);
+      const ref = parsePrRefFromUrl(url);
+      if (!ref) continue;
+      const key = this.prRepositoryAliases.canonicalizeKey(watch.prKey);
+      const known = this.prStatusRegistry.get(key);
+      if (known && isTerminalPullRequest(known.pr)) continue;
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.durableWatch = true;
+        continue;
+      }
+      if (!this.settledNavigationThreadKeys.has(buildThreadIdentityKey(watch.backend, watch.threadId))) continue;
+      this.prPollBackendByKey.set(key, watch.backend);
+      byKey.set(key, { prKey: key, durableWatch: true, subscriptionTier: "cold",
+        threadKeys: [buildThreadIdentityKey(watch.backend, watch.threadId)],
+        pr: known?.pr ?? { provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number, url, state: "pending" },
+        fetchedAt: known?.fetchedAt,
+      });
     }
     return [...byKey.values()];
   }
@@ -7087,26 +12665,31 @@ class DesktopAppServerService {
     const eventKinds = getPrAutoDispatchEventKinds(pr);
     const hasProjectRules = getProjectForgeAutomationIndex().hasAny();
     const validate = this.isPrAutoDispatchAvailable() && Boolean(pr.headSha) && eventKinds.length > 0;
+    const active = (candidate: { backend: AppServerBackendKind; threadId: string }) =>
+      this.canUseAutomaticPrAttachment(candidate) && this.isThreadPlacementEligibleForAutoFix(candidate);
     if (eventKinds.length === 0 || (!validate && !hasProjectRules)) {
-      return await store.getPrAutoDispatchCandidateWinner({ prKey });
+      return await store.getPrAutoDispatchCandidateWinner({ prKey, accepts: active });
     }
     // A thread whose project leaves this PR hands-off cannot claim it ahead
     // of a thread in a project that repairs it.
     const allowsRepair = (candidate: { backend: AppServerBackendKind; threadId: string }) => {
       const automation = this.threadForgeAutomation(candidate);
-      return eventKinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
+      const kinds = pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled(candidate)
+        ? ["merge-conflict" as const] : eventKinds;
+      return kinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
         && !(automation?.handsOff && findHandsOffMatch(automation, pr));
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,
-      accepts: (candidate) => allowsRepair(candidate)
-        && (!validate || this.isPrimaryPrAttached({ ...candidate, prKey }, false)),
+      // Attachment verification can yield while the owner commits Settle.
+      accepts: async (candidate) => active(candidate) && allowsRepair(candidate)
+        && (!validate || (await this.isPrimaryPrAttached({ ...candidate, prKey }, false) && active(candidate))),
     });
     if (winner) return winner;
     // A project-blocked candidate can still report the gate and cancel a
     // pending repair. It cannot claim the same incident ahead of a valid one.
     return hasProjectRules ? await store.getPrAutoDispatchCandidateWinner({
-      prKey, accepts: (candidate) => !allowsRepair(candidate),
+      prKey, accepts: (candidate) => active(candidate) && !allowsRepair(candidate),
     }) : undefined;
   }
 
@@ -7115,13 +12698,19 @@ class DesktopAppServerService {
     observedAt: number,
     operatorInitiated = false,
     fetchedAtByKey?: ReadonlyMap<string, number>,
+    watchedPrKeys?: ReadonlySet<string>,
   ): Promise<void> {
     await this.refreshPrAutoDispatchBudgetSafetyStop();
     const coordinator = this.getPrAutoDispatchCoordinator();
     for (const pr of prs) {
       const prKey = getPrStatusKey(pr);
       const prObservedAt = fetchedAtByKey?.get(prKey) ?? observedAt;
-      const winner = await this.getPrAutoDispatchWinner(pr, prKey);
+      const hasWatch = watchedPrKeys?.has(prKey);
+      const watchOnly = hasWatch && !this.primaryPrThreadsByKey.has(prKey);
+      const winner = watchOnly ? undefined : await this.getPrAutoDispatchWinner(pr, prKey);
+      if (!watchOnly && this.backgroundPrPollingEnabled && this.workflows) {
+        this.observeWorkflowPr(pr, prKey, winner);
+      }
       const threadKeys = winner
         ? [buildThreadIdentityKey(winner.backend, winner.threadId)]
         : [];
@@ -7134,7 +12723,7 @@ class DesktopAppServerService {
             operatorInitiated,
           })
         : [];
-      if (!winner) {
+      if (!winner && !watchOnly) {
         this.prActivity.record({
           category: "repair",
           source: "Auto-fix",
@@ -7168,11 +12757,13 @@ class DesktopAppServerService {
         && [...watchThreadKeys!].every((threadKey) =>
           !projectAllowsPrWatches(this.threadKeyForgeAutomation(threadKey))
         );
-      if (this.backgroundPrPollingEnabled && !watchesHeld) {
+      if (this.backgroundPrPollingEnabled && (hasWatch || !watchesHeld)) {
         const failureCoveredThreadKeys = new Set(
           outcomes.flatMap((outcome) =>
             outcome.status === "scheduled"
             || outcome.status === "pending"
+            || (outcome.status === "duplicate" && pr.mergeState === "conflicting"
+              && winner && this.mergeConflictWorkflowEnabled(winner))
               ? [outcome.threadKey]
               : [],
           ),
@@ -7186,7 +12777,7 @@ class DesktopAppServerService {
           });
         }
       }
-      if (isTerminalPullRequest(pr)) {
+      if (!watchOnly && isTerminalPullRequest(pr)) {
         this.startSandboxCleanupForPr(prKey);
       }
     }
@@ -7199,11 +12790,12 @@ class DesktopAppServerService {
    */
   private startSandboxCleanupForPr(prKey: string): void {
     for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
+      if (this.settledNavigationThreadKeys.has(threadKey)) continue;
       if (!attachment.prs.some((candidate) => getPrStatusKey(candidate) === prKey)) continue;
       const identity = parseThreadIdentityKey(threadKey);
       if (!identity) continue;
       void this.cleanupThreadSandboxesIfDone(identity.backend, identity.threadId)
-        .catch((error) => appServerLog.warn("sandboxer cleanup failed", {
+        .catch((error) => appServerLog.warn("sandbox cleanup failed", {
           threadKey,
           error: error instanceof Error ? error.message : String(error),
         }));
@@ -7211,7 +12803,7 @@ class DesktopAppServerService {
   }
 
   /**
-   * Release the Sandboxer sandboxes this thread created, but only once every
+   * Release the compute sandboxes this thread created, but only once every
    * PR attached to it has merged or closed. A thread with several PRs may
    * still be testing the open ones, and a thread with no attached PR has
    * nothing to say its work is done, so neither is touched. Detached PRs do
@@ -7220,17 +12812,28 @@ class DesktopAppServerService {
   private async cleanupThreadSandboxesIfDone(
     backend: AppServerBackendKind,
     threadId: string,
+    watchPrKey?: string,
   ): Promise<SandboxCleanupReport | undefined> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return undefined;
     const threadKey = buildThreadIdentityKey(backend, threadId);
     const attachment = this.attachedPrsByThreadKey.get(threadKey);
-    if (!attachment || !this.canonicalizePrs(attachment.prs).some(isTerminalPullRequest)) return undefined;
+    const ref = { backend, threadId };
+    const readSaved = async () => {
+      const overlay = await this.getOverlayStore().getThreadOverlayState(ref);
+      return overlay?.archiveRetentionStartedAt === undefined && overlay?.archiveTombstonedAt === undefined ? overlay?.prs : undefined;
+    };
+    const saved = watchPrKey ? await readSaved() : attachment?.prs;
+    if (!saved || !this.canonicalizePrs(saved).some(isTerminalPullRequest)) return undefined;
     // Cached membership can nominate a thread for cleanup. Verify its
     // automatic attachments and abandon the decision if membership changed.
-    const prs = await this.canonicalizeStoredPullRequests(attachment.prs);
-    if (this.attachedPrsByThreadKey.get(threadKey) !== attachment
-      || prs.length === 0 || !prs.every(isTerminalPullRequest)) return undefined;
+    const prs = await this.canonicalizeStoredPullRequests(saved);
+    if (prs.length === 0 || !prs.every(isTerminalPullRequest)) return undefined;
+    if (watchPrKey) {
+      if (!prs.some((pr) => getPrStatusKey(pr) === this.prRepositoryAliases.canonicalizeKey(watchPrKey))
+        || !isDeepStrictEqual(await readSaved(), saved)) return undefined;
+    } else if (this.settledNavigationThreadKeys.has(threadKey)
+      || this.attachedPrsByThreadKey.get(threadKey) !== attachment) return undefined;
     // A sandbox created after the last PR closed is for later work on this
     // thread. Without a forge timestamp, everything recorded so far counts.
     const closedAt = prs.map((pr) => pr.mergedAt ?? pr.closedAt);
@@ -7246,7 +12849,7 @@ class DesktopAppServerService {
 
   /** Startup: threads whose PRs all closed while a cleanup was pending. */
   private async retryPendingSandboxCleanups(): Promise<void> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return;
     const pendingThreadIds = new Set(service.threadIdsWithPending());
     if (pendingThreadIds.size === 0) return;
@@ -7258,11 +12861,11 @@ class DesktopAppServerService {
     }
   }
 
-  private getSandboxerPrCleanup(): SandboxerPrCleanupService | undefined {
+  private getSandboxPrCleanup(): SandboxPrCleanupService | undefined {
     if (!getAppStateMode()) return undefined;
-    if (!this.sandboxerPrCleanup) {
+    if (!this.sandboxPrCleanup) {
       const store = createThreadSandboxStorage();
-      this.sandboxerPrCleanup = new SandboxerPrCleanupService({
+      this.sandboxPrCleanup = new SandboxPrCleanupService({
         store,
         openTransport: async (params) =>
           await getMcpConnectionGatewayService().openPwrAgentToolSession({
@@ -7274,12 +12877,14 @@ class DesktopAppServerService {
             ]),
             signal: params.signal,
           }),
+        isSupportedConnection: (connectionId) =>
+          getMcpConnectionGatewayService().isSandboxCleanupSupported(connectionId),
         isEnabled: (connectionId) =>
           getMcpConnectionGatewayService().isSandboxCleanupOnPrCloseEnabled(connectionId),
         onReport: (report) => this.recordSandboxCleanup(report),
       });
     }
-    return this.sandboxerPrCleanup;
+    return this.sandboxPrCleanup;
   }
 
   private recordSandboxCleanup(report: SandboxCleanupReport): void {
@@ -7294,7 +12899,7 @@ class DesktopAppServerService {
     const skipped = report.entries.every((entry) => entry.action === "skipped");
     this.prActivity.record({
       category: "cleanup",
-      source: "Sandboxer cleanup",
+      source: "Sandbox cleanup",
       threadKeys: [threadKey],
       prKeys,
       tone: failed ? "error" : skipped ? "warning" : "ok",
@@ -7302,7 +12907,7 @@ class DesktopAppServerService {
         `${entry.sandboxId}: ${entry.action}${entry.detail ? ` (${entry.detail})` : ""}`
       ).join("; "),
     });
-    appServerLog.info("sandboxer cleanup", {
+    appServerLog.info("sandbox cleanup", {
       threadKey,
       summary: summarizeSandboxCleanup(report),
       sandboxes: report.entries.map((entry) => ({
@@ -7333,9 +12938,9 @@ class DesktopAppServerService {
     try {
       await this.applyThreadPrAutoDispatchPreferences(requests);
     } finally {
-      // A toggle can move the election to or from another thread, so every
-      // window re-lists the Auto-fix rows.
-      await this.publishPrWatchesUpdated(requests);
+      // The registry already published the preference change. This notice
+      // refreshes the Auto-fix projection after the election is updated.
+      await this.publishPrWatchesUpdated(requests, { ciWatchMarksChanged: false });
     }
   }
 
@@ -7468,7 +13073,7 @@ class DesktopAppServerService {
       return;
     }
     const fetchedAt = this.nextPrObservationTimestamp();
-    const { accepted, changed } = this.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.rememberPrStatuses(
       refreshed,
       fetchedAt,
       "auto-fix-enable",
@@ -7476,7 +13081,7 @@ class DesktopAppServerService {
     await this.writePrStatusesToCache(accepted, fetchedAt);
     await this.publishPullRequestStatusUpdates({
       backend: enabledRequests[0]!.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     await this.handlePrAutoDispatchSnapshots(
       accepted,
@@ -7561,6 +13166,7 @@ class DesktopAppServerService {
     fetchedAt: number,
     fetchedAtByKey?: ReadonlyMap<string, number>,
     transcriptOnlyPrs?: PrSummary[],
+    watchedPrKeys?: ReadonlySet<string>,
   ): Promise<string[]> {
     // The GraphQL client fetches only the PR's head commit (see the cost note
     // in github-graphql-client). Union forward so a status poll does not
@@ -7571,7 +13177,7 @@ class DesktopAppServerService {
       return commitShas.length > 0 ? { ...pr, commitShas } : pr;
     });
 
-    const { changed, cacheChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
+    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
     const canonical = this.canonicalizePrs(merged);
     const changedKeys = new Set(changed.map(getPrStatusKey));
     const hasCurrentObservation = (pr: PrSummary) => {
@@ -7583,11 +13189,18 @@ class DesktopAppServerService {
       && !changedKeys.has(getPrStatusKey(pr))
       && hasCurrentObservation(pr)));
     this.recordPrCheck(canonical, "background poll");
-    await this.handlePrAutoDispatchSnapshots(canonical, fetchedAt, false, fetchedAtByKey);
+    await this.handlePrAutoDispatchSnapshots(canonical, fetchedAt, false, fetchedAtByKey, watchedPrKeys);
     // An unchanged accepted poll refreshes CI freshness without publishing a
     // field-change event. Dependencies still need that observation for admission.
     const fresh = canonical.filter(hasCurrentObservation);
-    this.queueStackAdvance(fresh);
+    // A newer identical read can advance a merge's timestamp while the
+    // watch handler waits. Its still-current transition needs a stack read.
+    const currentMergeChanges = changed.flatMap((pr) =>
+      pr.lifecycleState === "merged" && !hasCurrentObservation(pr) ? this.matchingPrStatus(pr)?.pr ?? [] : []);
+    this.queueStackAdvance([...fresh, ...currentMergeChanges].filter((pr) => {
+      const key = getPrStatusKey(pr);
+      return !watchedPrKeys?.has(key) || this.primaryPrThreadsByKey.has(key);
+    }));
     const freshPrUrls = fresh.map((pr) => pr.url);
     // Evaluation can start a continuation turn; the poll must not wait on it.
     if (freshPrUrls.length > 0) {
@@ -7595,14 +13208,15 @@ class DesktopAppServerService {
         .catch((error) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     if (cacheChanged.length > 0) await this.writePrStatusesToCache(cacheChanged, fetchedAt, fetchedAtByKey);
-    if (changed.length === 0) {
+    const published = stackBaseChanged ? [...changed, ...stackBaseChanged] : changed;
+    if (published.length === 0) {
       return [];
     }
 
     // Publish on the backend that owns each PR's thread. Group so we emit one
     // batch per backend rather than one call per PR.
     const changedByBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of changed) {
+    for (const pr of published) {
       const backend = this.prPollBackendByKey.get(getPrStatusKey(pr)) ?? "codex";
       const bucket = changedByBackend.get(backend);
       if (bucket) {
@@ -7613,10 +13227,10 @@ class DesktopAppServerService {
     }
     await Promise.all(
       [...changedByBackend].map(async ([backend, prs]) =>
-        await this.publishPullRequestStatusUpdates({ backend, prs }),
+        await this.publishPullRequestStatusUpdates({ backend, prs, stackAlreadyObserved: true }),
       ),
     );
-    return changed.map((pr) => getPrStatusKey(pr));
+    return published.map((pr) => getPrStatusKey(pr));
   }
 
   private async refreshPendingPrAutoDispatches(
@@ -7631,12 +13245,23 @@ class DesktopAppServerService {
     if (refsByPrKey.size === 0) {
       return new Set();
     }
-    if (!this.takePrPollingToken("recovery refresh")) {
+    const refsByBucket = new Map<string, Array<[string, ForgePrRef]>>();
+    for (const entry of refsByPrKey.entries()) {
+      const bucketKey = forgeHostBucketKey(entry[1].kind, entry[1].host);
+      const list = refsByBucket.get(bucketKey);
+      if (list) list.push(entry);
+      else refsByBucket.set(bucketKey, [entry]);
+    }
+    const admittedRefs: ForgePrRef[] = [];
+    for (const [bucketKey, entries] of refsByBucket) {
+      if (this.takePrPollingToken("recovery refresh", entries.map(([prKey]) => prKey), [], 0, bucketKey)) {
+        admittedRefs.push(...entries.map(([, ref]) => ref));
+      }
+    }
+    if (admittedRefs.length === 0) {
       throw new Error("PR status refresh budget is temporarily exhausted");
     }
-    const refreshed = await this.fetchForgePullRequests(
-      [...refsByPrKey.values()],
-    );
+    const refreshed = await this.fetchForgePullRequests(admittedRefs);
     if (refreshed.length > 0) {
       await this.applyPolledPrStatuses(
         refreshed,
@@ -7732,6 +13357,9 @@ class DesktopAppServerService {
   }
 
   async listPendingThreadSpendAlerts(request: ListPendingThreadSpendAlertsRequest): Promise<ListPendingThreadSpendAlertsResponse> {
+    if (!getDesktopSettingsService().resolveSpendAlertPolicy().threadSpendEnabled) {
+      return { alerts: [], hasMore: false };
+    }
     return this.getOverlayStore().listPendingThreadSpendAlerts(request);
   }
 
@@ -7825,6 +13453,149 @@ class DesktopAppServerService {
       backend,
       threadId: request.threadId,
       reactions,
+    };
+  }
+
+  async mutateThreadReactions(request: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    mutation: ThreadReactionMutation;
+    dryRun?: boolean;
+    maxReactions?: number;
+  }): Promise<
+    | {
+        ok: true;
+        backend: AppServerBackendKind;
+        threadId: string;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  > {
+    const backend = request.backend ?? "codex";
+    const store = this.getOverlayStore();
+    if (request.dryRun) {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const preview = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!preview.ok) {
+        return {
+          ok: false,
+          code: preview.code,
+          message: preview.message,
+        };
+      }
+      return {
+        ok: true,
+        backend,
+        threadId: request.threadId,
+        previousReactions: preview.previousReactions,
+        reactions: preview.reactions,
+        changed: preview.changed,
+        added: preview.added,
+        removed: preview.removed,
+      };
+    }
+
+    let previousReactions: string[];
+    let reactions: string[];
+    let changed: boolean;
+    let added: string[];
+    let removed: string[];
+
+    if (store.mutateThreadReactions) {
+      const applied = await store.mutateThreadReactions({
+        backend,
+        threadId: request.threadId,
+        mutation: request.mutation,
+        maxReactions: request.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      previousReactions = applied.previousReactions;
+      reactions = applied.reactions;
+      changed = applied.changed;
+      added = applied.added;
+      removed = applied.removed;
+    } else {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const planned = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!planned.ok) {
+        return {
+          ok: false,
+          code: planned.code,
+          message: planned.message,
+        };
+      }
+      previousReactions = planned.previousReactions;
+      reactions = planned.reactions;
+      changed = planned.changed;
+      added = planned.added;
+      removed = planned.removed;
+      if (changed) {
+        const steps = diffThreadReactionsForRemoteSync(previousReactions, reactions);
+        for (const step of steps) {
+          const updated = await store.setThreadReaction({
+            backend,
+            threadId: request.threadId,
+            emoji: step.emoji,
+            present: step.present,
+          });
+          reactions = updated.reactions ?? [];
+        }
+      }
+    }
+
+    if (changed) {
+      logDebug("mutateThreadReactions", {
+        backend,
+        threadId: request.threadId,
+        action: request.mutation.action,
+        reactionCount: reactions.length,
+      });
+
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend,
+        notification: {
+          method: "thread/reactions/updated",
+          params: {
+            threadId: request.threadId,
+            reactions,
+          },
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      backend,
+      threadId: request.threadId,
+      previousReactions,
+      reactions,
+      changed,
+      added,
+      removed,
     };
   }
 
@@ -7928,6 +13699,204 @@ class DesktopAppServerService {
       threadId: request.threadId,
       pinnedRank: overlay.pinnedRank,
     };
+  }
+
+  async markThreadsSeen(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
+  }): Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>> {
+    const responses = await markLocalThreadsSeen(request.threads);
+    logDebug("markThreadsSeen", {
+      count: request.threads.length,
+      changedCount: responses.filter((response) => response.changed).length,
+      failedCount: responses.filter((response) => response.error).length,
+    });
+    return responses;
+  }
+
+  async setThreadsPin(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+    pinned: boolean;
+  }): Promise<Array<{ backend: AppServerBackendKind; threadId: string; pinnedRank?: string; changed: boolean; error?: string }>> {
+    if (!request.threads.length) return [];
+    const overlayStore = this.getOverlayStore();
+    const registry = getExistingDesktopBackendRegistry();
+    const admittedIndices: number[] = [];
+    const { result: committed, errorsByKey } = await withIsolatedThreadsLifecycleMutations(
+      registry,
+      request.threads,
+      async (admittedKeys) => {
+        admittedIndices.length = 0;
+        const admitted: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+        for (let i = 0; i < request.threads.length; i += 1) {
+          const thread = request.threads[i]!;
+          if (!admittedKeys.has(buildThreadIdentityKey(thread.backend, thread.threadId))) continue;
+          admittedIndices.push(i);
+          admitted.push(thread);
+        }
+        if (!admitted.length) return [];
+        if (overlayStore.setThreadsPin) {
+          return overlayStore.setThreadsPin({ threads: admitted, pinned: request.pinned });
+        }
+        const fallback: Array<{ state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }> = [];
+        for (const thread of admitted) {
+          const state = await overlayStore.setThreadPin({ ...thread, pinned: request.pinned });
+          fallback.push({ state, changed: true });
+        }
+        return fallback;
+      },
+    );
+    const committedByIndex = new Map<number, { state: { backend: AppServerBackendKind; threadId: string; pinnedRank?: string }; changed: boolean }>();
+    for (let i = 0; i < admittedIndices.length; i += 1) {
+      const entry = committed[i];
+      if (entry) committedByIndex.set(admittedIndices[i]!, entry);
+    }
+    const eventRegistry = getDesktopBackendRegistry();
+    for (const entry of committed) {
+      if (!entry.changed) continue;
+      await eventRegistry.publishLocalEvent({
+        backend: entry.state.backend,
+        notification: entry.state.pinnedRank
+          ? {
+              method: "thread/pin/added",
+              params: {
+                threadId: entry.state.threadId,
+                pinnedRank: entry.state.pinnedRank,
+              },
+            }
+          : {
+              method: "thread/pin/removed",
+              params: {
+                threadId: entry.state.threadId,
+              },
+            },
+      });
+    }
+    logDebug("setThreadsPin", {
+      count: request.threads.length,
+      pinned: request.pinned,
+      changedCount: committed.filter((entry) => entry.changed).length,
+      failedCount: errorsByKey.size,
+    });
+    return request.threads.map((thread, index) => {
+      const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const error = errorsByKey.get(key);
+      if (error) {
+        return {
+          backend: thread.backend,
+          threadId: thread.threadId,
+          changed: false,
+          error: error.message,
+        };
+      }
+      const entry = committedByIndex.get(index);
+      return {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        ...(entry?.state.pinnedRank ? { pinnedRank: entry.state.pinnedRank } : {}),
+        changed: entry?.changed === true,
+      };
+    });
+  }
+
+  async setThreadsSettled(request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+  }) {
+    const responses = await setLocalThreadsSettled(request);
+    logDebug("setThreadsSettled", {
+      count: request.threads.length,
+      settled: request.settled,
+      changedCount: responses.filter((entry) => entry.changed).length,
+      refusedCount: responses.filter((entry) => entry.refusal).length,
+    });
+    return responses;
+  }
+
+  /**
+   * Settle or Unsettle one thread on its owner. A peer's thread goes to its
+   * owner, which must advertise Settle; this machine never writes a phantom
+   * settle that the owner's next page would overwrite.
+   */
+  async setThreadSettled(request: SetThreadSettledRequest): Promise<SetThreadSettledResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const backend = request.backend ?? "codex";
+      const ref = { backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount && request.settled ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await remoteSettleOwner(federationTarget).setThreadSettledV1(remoteRequest);
+      if (response.refusal || response.settledAt === undefined) return response;
+      if (request.settled) {
+        await getDesktopBackendRegistry().cleanupMessagingForSettledThreads(
+          [{ backend, threadId: request.threadId }],
+          federationTarget,
+        );
+      }
+      if (!store) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can observe the same settle first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
+    }
+    const response = await setLocalThreadSettled(request);
+    logDebug("setThreadSettled", {
+      backend: response.backend,
+      threadId: response.threadId,
+      settled: response.settledAt !== undefined,
+      refusal: response.refusal ?? null,
+    });
+    return response;
+  }
+
+  /**
+   * Snooze or unsnooze one thread on its owner. A peer's thread goes to its
+   * owner, which must advertise the Settle/Snooze capability.
+   */
+  async setThreadSnooze(request: SetThreadSnoozeRequest): Promise<SetThreadSnoozeResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      const { federationTarget, ...remoteRequest } = request;
+      return await remoteSettleOwner(federationTarget).setThreadSnoozeV1(remoteRequest);
+    }
+    const response = await setLocalThreadSnooze(request);
+    logDebug("setThreadSnooze", {
+      backend: response.backend,
+      threadId: response.threadId,
+      snoozedUntil: response.snoozedUntil ?? null,
+      refusal: response.refusal ?? null,
+    });
+    return response;
+  }
+
+  async undoThreadPlacement(request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> {
+    const tokens = readUndoThreadPlacementTokens(request?.tokens);
+    if (!tokens) throw new Error("Invalid thread Undo request.");
+    const { federationTarget } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await remoteSettleOwner(federationTarget).undoThreadPlacementV1(tokens);
+    }
+    return await undoLocalThreadPlacement(tokens);
+  }
+
+  /** Settle Unpinned…: preview, then settle the confirmed list, on the project's owner. */
+  async settleDirectoryUnpinned(request: SettleDirectoryUnpinnedRequest): Promise<SettleDirectoryUnpinnedResponse> {
+    rejectNonUserDirectoryKey(request.directoryKey);
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      const { federationTarget, ...remoteRequest } = request;
+      return await remoteSettleOwner(federationTarget).settleDirectoryUnpinnedV1(remoteRequest);
+    }
+    const response = await settleLocalDirectoryUnpinned(request);
+    if (request.threads) {
+      logDebug("settleDirectoryUnpinned", {
+        directoryKey: request.directoryKey,
+        confirmed: request.threads.length,
+        settled: response.settled ?? 0,
+      });
+    }
+    return response;
   }
 
   async accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
@@ -8107,16 +14076,50 @@ class DesktopAppServerService {
     request: AddRemoteThreadPinRequest,
   ): Promise<AddRemoteThreadPinResponse> {
     const instanceId = validateRemoteThreadPinRef(request.ref);
+    if (request.restoreArchivedMount) {
+      const mount = request.restoreArchivedMount;
+      if (federatedThreadIdentityKey(mount.ref) !== federatedThreadIdentityKey(request.ref)) {
+        throw new Error("Archived viewer mount does not match the restored thread.");
+      }
+      const store = this.getOverlayStore();
+      if (await store.restoreRemoteThreadPin(mount)) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: mount.ref.backend,
+          notification: { method: "navigation/remoteThreadPins/changed", params: {
+            instanceId, threadId: mount.ref.threadId, pinned: Boolean(mount.localPinnedRank), membershipChanged: true,
+          } },
+        });
+      }
+      return { pin: await store.readRemoteThreadPin(request.ref) ?? mount };
+    }
     const instanceLabel =
       request.instanceLabel
       ?? request.summary?.federation?.instanceLabel
       ?? instanceId;
+    let localInstanceId: string | undefined;
+    try {
+      localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+    } catch {
+      // Without a federation identity no remote child can match a local parent.
+    }
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     const pin = await this.getOverlayStore().addRemoteThreadPin({
       ref: request.ref,
       summary: request.summary,
       instanceLabel,
       pinnedVia: "explicit",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
     const companionParentRef = await this.pinCompanionParent(
       request,
       instanceId,
@@ -8187,10 +14190,8 @@ class DesktopAppServerService {
       return undefined;
     }
     try {
-      if (
-        parentInstanceId
-        === (await getDesktopFederationRuntime().health()).instanceId
-      ) {
+      const localInstanceId = (await getDesktopFederationRuntime().health()).instanceId;
+      if (parentInstanceId === localInstanceId) {
         return undefined;
       }
       const parentRef = buildFederatedThreadRef({
@@ -8207,7 +14208,7 @@ class DesktopAppServerService {
       try {
         page = await this.getNavigationQueryPage({
           protocol: 2,
-          consumer: "exact-link",
+          consumer: "remote-window",
           inventory: "owner",
           federationTarget: { scope: "remote", instanceId: parentInstanceId },
           query: {
@@ -8218,7 +14219,7 @@ class DesktopAppServerService {
           pageSize: 1,
         }, consumer);
       } finally {
-        navigationQueryPool.release(consumer);
+        getDesktopNavigationQueryPool().release(consumer);
       }
       if (page.protocol !== 2 || page.coverage.state !== "complete" || !page.complete || page.nextCursor || page.unchanged) {
         return undefined;
@@ -8229,13 +14230,25 @@ class DesktopAppServerService {
       if (!parentSummary || parentSummary.archivedAt !== undefined) {
         return undefined;
       }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await overlayStore.addRemoteThreadPin({
         ref: parentRef,
         summary: parentSummary,
         instanceLabel:
           parentSummary.federation?.instanceLabel ?? instanceLabel,
         pinnedVia: "companion",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       logDebug("addRemoteThreadPin:companion-parent", {
         backend: parentBackend,
         instanceId: parentInstanceId,
@@ -8256,7 +14269,7 @@ class DesktopAppServerService {
   /**
    * Mirror of the created-thread visibility auto-pin (backend-registry):
    * when the freshly pinned remote thread's home directory group has its
-   * Directory Threads section collapsed and the pinned section is in use,
+   * Unpinned section collapsed and the pinned section is in use,
    * the row would be invisible — give its top-level row a VIEWER-owned rank
    * so it surfaces at the top of Pins. The top-level row is the companion
    * parent when one is pinned; otherwise the thread itself, since a child
@@ -8351,21 +14364,18 @@ class DesktopAppServerService {
       removed,
     });
 
-    if (removed) {
-      await getDesktopBackendRegistry().publishLocalEvent({
-        backend: request.ref.backend,
-        notification: {
-          method: "navigation/remoteThreadPins/changed",
-          params: {
-            instanceId,
-            threadId: request.ref.threadId,
-            pinned: false,
-          },
-        },
-      });
-    }
-
+    if (removed) await this.publishRemovedRemoteThreadPin(request.ref, instanceId);
     return { removed };
+  }
+
+  private async publishRemovedRemoteThreadPin(ref: FederatedThreadRef, instanceId: string): Promise<void> {
+    await getDesktopBackendRegistry().publishLocalEvent({
+      backend: ref.backend,
+      notification: {
+        method: "navigation/remoteThreadPins/changed",
+        params: { instanceId, threadId: ref.threadId, pinned: false },
+      },
+    });
   }
 
   /**
@@ -8382,7 +14392,9 @@ class DesktopAppServerService {
       ref: request.ref,
       pinned: request.pinned,
       pinnedRank: request.pinnedRank,
+      expectedPinnedRank: request.expectedPinnedRank,
     });
+    if (result.applied === false) return { ref: request.ref, ...result };
     await getDesktopBackendRegistry().publishLocalEvent({
       backend: request.ref.backend,
       notification: {
@@ -8395,7 +14407,10 @@ class DesktopAppServerService {
         },
       },
     });
-    return { ref: request.ref, pinnedRank: result.pinnedRank };
+    return {
+      ref: request.ref, pinnedRank: result.pinnedRank,
+      ...(result.applied === true ? { applied: true } : {}),
+    };
   }
 
   async jumpSearchRemoteThreads(
@@ -8407,7 +14422,7 @@ class DesktopAppServerService {
       readPage: async (query) => {
         const consumer = `jump-search:${randomUUID()}`;
         try { return await this.getNavigationQueryPage(query, consumer); }
-        finally { navigationQueryPool.release(consumer); }
+        finally { getDesktopNavigationQueryPool().release(consumer); }
       },
     });
   }
@@ -8481,6 +14496,9 @@ class DesktopAppServerService {
       parentThreadInstanceId: request.parentThreadInstanceId,
       expectedParent: request.expectedParent,
     });
+
+    // A working thread moved into a settled tray brings that tray back.
+    await afterLocalThreadParentChanged({ backend, threadId: request.threadId });
 
     logDebug("setThreadParent", {
       backend,
@@ -8622,45 +14640,99 @@ class DesktopAppServerService {
           instanceId: request.federationTarget.instanceId,
           directoryKey: request.directoryKey,
           collapsed: request.collapsed,
+          ...(request.section ? { section: request.section } : {}),
         });
-      const collapsed = overlay.directoryThreadsCollapsed === true;
+      const collapsed = request.section === "settled"
+        ? overlay.settledCollapsed === true
+        : request.section === "snoozed"
+          ? overlay.snoozedCollapsed !== false
+          : overlay.directoryThreadsCollapsed === true;
       logDebug("setDirectoryThreadsCollapsed:remote-viewer", {
         instanceId: request.federationTarget.instanceId,
         directoryKey: request.directoryKey,
+        section: request.section ?? "unpinned",
         collapsed,
       });
       return {
         directoryKey: request.directoryKey,
         collapsed,
+        ...(request.section ? { section: request.section } : {}),
       };
     }
 
     const overlay = await this.getOverlayStore().setDirectoryThreadsCollapsed({
       directoryKey: request.directoryKey,
       collapsed: request.collapsed,
+      ...(request.section ? { section: request.section } : {}),
     });
-    const collapsed = overlay.directoryThreadsCollapsed === true;
+    const collapsed = request.section === "settled"
+      ? overlay.settledCollapsed === true
+      : request.section === "snoozed"
+        ? overlay.snoozedCollapsed !== false
+        : overlay.directoryThreadsCollapsed === true;
 
     logDebug("setDirectoryThreadsCollapsed", {
       directoryKey: request.directoryKey,
+      section: request.section ?? "unpinned",
       collapsed,
     });
 
     await getDesktopBackendRegistry().publishLocalEvent({
       backend: "codex",
-      notification: {
-        method: "directory/threadsCollapsed/updated",
-        params: {
-          directoryKey: request.directoryKey,
-          collapsed,
-        },
-      },
+      notification: request.section === "settled"
+        ? { method: "directory/settledCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } }
+        : request.section === "snoozed"
+          ? { method: "directory/snoozedCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } }
+          : { method: "directory/threadsCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } },
     });
 
     return {
       directoryKey: request.directoryKey,
       collapsed,
+      ...(request.section ? { section: request.section } : {}),
     };
+  }
+
+  /**
+   * A Waiting on you card's Mark done: the operator marks the held
+   * prerequisite done on this thread's own wait. The coordinator refuses one
+   * that is no longer open, and the card keeps that error.
+   */
+  async markHeldDependencyDone(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    dependencyId: string;
+    conditionIndex: number;
+  }): Promise<{ summary: string }> {
+    await this.manageLocalThreadDependencies({
+      action: "mark_done", backend: request.backend, threadId: request.threadId,
+      dependencyId: request.dependencyId, conditionIndex: request.conditionIndex,
+      note: "Marked done from its Waiting on you card", brief: true,
+    }, undefined, "operator");
+    return { summary: "Marked done" };
+  }
+
+  /**
+   * Raises a Waiting on you card for each prerequisite this wait holds on the
+   * operator, and withdraws the wait's other open ones. A card is a courtesy
+   * on top of the wait, so a failure is logged and never stops the wait.
+   */
+  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
+    try {
+      const desired = dependencyHoldCards(dependency);
+      const todos = getThreadTodoService();
+      // Only a card still to raise needs the thread's workspace.
+      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
+        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
+        : {};
+      todos.syncDependencyHoldCards({
+        backend: dependency.backend, threadId: dependency.threadId,
+        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
+        desired: desired.map((card) => ({ ...card, ...placement })),
+      });
+    } catch (error) {
+      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
+    }
   }
 
   /**
@@ -8804,6 +14876,7 @@ class DesktopAppServerService {
     previous: ProjectForgeAutomation | undefined,
     next: ProjectForgeAutomation | undefined,
   ): Promise<void> {
+    this.secondaryMergeWaits = undefined;
     const threadKeys = this.projectThreadKeys(directoryKey);
     if (threadKeys.length === 0) return;
     const narrowsAutoFix = Boolean(next)
@@ -8861,6 +14934,7 @@ class DesktopAppServerService {
       this.ciApprovalPoller?.sync();
     }
     if (!projectAllowsPrWatches(previous) && projectAllowsPrWatches(next) && getAppStateMode()) {
+      this.dependencyPollSnapshot = undefined;
       await this.getThreadDependencyCoordinator().handlePrEvent();
       // A merge or close seen while watches were held left its watch
       // pending, and the poller no longer fetches a terminal PR. Re-offer it.
@@ -8868,6 +14942,12 @@ class DesktopAppServerService {
         const identity = parseThreadIdentityKey(threadKey);
         if (identity) await this.retryPendingPrTerminalWatches(identity);
       }
+    } else if (projectAllowsPrWatches(previous) && !projectAllowsPrWatches(next) && getAppStateMode()) {
+      // Pausing sends no PR event, and a paused project's PRs send none
+      // after it. Re-evaluate now, so a wait whose read was just dropped
+      // says it is not being checked instead of claiming a recheck.
+      this.dependencyPollSnapshot = undefined;
+      await this.getThreadDependencyCoordinator().handlePrEvent();
     }
   }
 
@@ -8900,15 +14980,18 @@ class DesktopAppServerService {
           ? { currentBranch: request.currentBranch }
           : undefined);
       const registry = getDesktopBackendRegistry();
+      const resolvedDirectoryKind =
+        ownerResponse?.launchpad.directoryKind ?? request.directoryKind;
+      const resolvedDirectoryLabel =
+        ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel;
+      const resolvedDirectoryPath =
+        ownerResponse?.launchpad.directoryPath ?? request.directoryPath;
       const localResponse = await registry.ensureDirectoryLaunchpad(
         {
           ...ownerRequest,
-          directoryKind:
-            ownerResponse?.launchpad.directoryKind ?? request.directoryKind,
-          directoryLabel:
-            ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel,
-          directoryPath:
-            ownerResponse?.launchpad.directoryPath ?? request.directoryPath,
+          directoryKind: resolvedDirectoryKind,
+          directoryLabel: resolvedDirectoryLabel,
+          directoryPath: resolvedDirectoryPath,
           currentBranch: undefined,
         },
         {
@@ -8917,48 +15000,49 @@ class DesktopAppServerService {
           owner: federationTarget,
         },
       );
-      const resolvedLocalResponse = ownerResponse
+      const resolved = ownerResponse
         ? await resolveRemoteLaunchpadSettings({
+            directoryKey: request.directoryKey,
+            directoryKind: resolvedDirectoryKind,
+            directoryPath: resolvedDirectoryPath,
             localResponse,
             ownerResponse,
+            ownerGitStatus,
             preferredBackend: request.preferredBackend,
-            listOwnerBackends: async () =>
-              (await federationRuntime
-                .remoteBackend(federationTarget)
-                .listBackends({ includeUnavailable: true })).backends,
-            updateDraftSettings: async (from, patch) =>
+            updateDraftSettings: async (patch, ownerProviderSettings, options) =>
               (await registry.updateDirectoryLaunchpad(
                 { directoryKey: request.directoryKey, patch },
                 {
                   skipFilesystemInspection: true,
-                  // The owner was asked over the wire; an operator pick made
-                  // meanwhile, here or in another window, is theirs.
-                  onlyIf: (current) =>
-                    current.backend === from
-                    && current.settingsTouchedAt === undefined,
+                  ...(ownerProviderSettings ? { ownerProviderSettings } : {}),
+                  ...(options.clearSettingsTouched ? { clearSettingsTouched: true } : {}),
+                  onlyIf: options.onlyIf,
                   owner: federationTarget,
                 },
               )).launchpad,
           })
-        : localResponse;
+        : { response: localResponse, ownerSettingsKey: undefined };
+      const resolvedLocalResponse = resolved.response;
       const branchName = reconcileRemoteLaunchpadBranch(
         resolvedLocalResponse.launchpad.branchName,
         ownerGitStatus,
       );
       return {
         ...resolvedLocalResponse,
+        defaults: ownerResponse?.defaults ?? resolvedLocalResponse.defaults,
         launchpad: {
           ...resolvedLocalResponse.launchpad,
           federationTarget,
-          directoryKind:
-            ownerResponse?.launchpad.directoryKind ?? request.directoryKind,
-          directoryLabel:
-            ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel,
-          directoryPath:
-            ownerResponse?.launchpad.directoryPath ?? request.directoryPath,
+          directoryKind: resolvedDirectoryKind,
+          directoryLabel: resolvedDirectoryLabel,
+          directoryPath: resolvedDirectoryPath,
           codexEnvironmentOptions:
             ownerResponse?.launchpad.codexEnvironmentOptions,
           branchName,
+          ...(resolved.ownerSettingsKey !== undefined
+            && resolvedLocalResponse.launchpad.syncedOwnerSettingsKey === undefined
+            ? { syncedOwnerSettingsKey: resolved.ownerSettingsKey }
+            : {}),
         },
         gitStatus: ownerGitStatus,
         // The owner resolved its defaults from `preferredBackend` against its
@@ -9169,6 +15253,153 @@ class DesktopAppServerService {
     recordModelSettingsRecent(request.scope, request.recent);
   }
 
+  async withDirectoryRegistrationBatch<T>(
+    run: (
+      register: (
+        request: RegisterDirectoryFromDiskRequest,
+      ) => Promise<RegisterDirectoryFromDiskResponse>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let cachedLaunchpads:
+      | Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>
+      | undefined;
+    let cachedLaunchpadsPromise:
+      | Promise<Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>>
+      | undefined;
+    const knownKeys = new Set<string>();
+    const macRegisteredPaths = new Set<string>();
+    const macPathsByInode = new Map<string, string[]>();
+    let macIndexPromise: Promise<void> | undefined;
+    let macIndexReady = false;
+    let registeredAny = false;
+
+    const loadCachedLaunchpads = async () => {
+      if (cachedLaunchpads) {
+        return cachedLaunchpads;
+      }
+      if (!cachedLaunchpadsPromise) {
+        cachedLaunchpadsPromise = this.getOverlayStore()
+          .listDirectoryLaunchpads()
+          .then((rows) => {
+            const loaded = rows.map(({ directoryKey, directoryKind, registeredAt }) => ({
+              directoryKey,
+              directoryKind,
+              registeredAt,
+            }));
+            for (const row of loaded) {
+              knownKeys.add(row.directoryKey);
+            }
+            cachedLaunchpads = loaded;
+            return loaded;
+          })
+          .catch((error) => {
+            cachedLaunchpadsPromise = undefined;
+            throw error;
+          });
+      }
+      return await cachedLaunchpadsPromise;
+    };
+
+    const ensureMacIndex = async () => {
+      if (!macIndexPromise) {
+        macIndexPromise = (async () => {
+          const launchpads = await loadCachedLaunchpads();
+          for (const { directoryKey, directoryKind, registeredAt } of launchpads) {
+            if (
+              directoryKind !== "directory"
+              || registeredAt === undefined
+              || !directoryKey.startsWith("directory:/")
+            ) {
+              continue;
+            }
+            const registeredPath = directoryKey.slice("directory:".length);
+            macRegisteredPaths.add(registeredPath);
+            const stat = await fs.promises.stat(registeredPath, { bigint: true }).catch(() => undefined);
+            if (stat) {
+              const inodeKey = `${stat.dev}:${stat.ino}`;
+              const bucket = macPathsByInode.get(inodeKey);
+              if (bucket) bucket.push(registeredPath);
+              else macPathsByInode.set(inodeKey, [registeredPath]);
+            }
+          }
+          macIndexReady = true;
+        })().catch((error) => {
+          macIndexPromise = undefined;
+          throw error;
+        });
+      }
+      await macIndexPromise;
+    };
+
+    const macRegisteredProjectLookup =
+      process.platform === "darwin"
+        ? {
+            hasPath: async (candidate: string) => {
+              await ensureMacIndex();
+              return macRegisteredPaths.has(candidate);
+            },
+            findByInode: async (dev: bigint, ino: bigint) => {
+              await ensureMacIndex();
+              return macPathsByInode.get(`${dev}:${ino}`) ?? [];
+            },
+            rememberPath: (registeredPath: string, stat?: { dev: bigint; ino: bigint }) => {
+              if (!macIndexReady) return;
+              if (!macRegisteredPaths.has(registeredPath)) {
+                macRegisteredPaths.add(registeredPath);
+                if (stat) {
+                  const inodeKey = `${stat.dev}:${stat.ino}`;
+                  const bucket = macPathsByInode.get(inodeKey);
+                  if (bucket) bucket.push(registeredPath);
+                  else macPathsByInode.set(inodeKey, [registeredPath]);
+                }
+              }
+            },
+          }
+        : undefined;
+
+    const registerInBatch = async (
+      request: RegisterDirectoryFromDiskRequest,
+    ): Promise<RegisterDirectoryFromDiskResponse> => {
+      const response = await registerDirectoryFromDisk(request, {
+        ensureDirectoryLaunchpad: (req) => this.ensureDirectoryLaunchpad(req),
+        listDirectoryLaunchpads: loadCachedLaunchpads,
+        macRegisteredProjectLookup,
+      });
+      if (response.ok) {
+        registeredAny = true;
+        if (cachedLaunchpads && !knownKeys.has(response.directoryKey)) {
+          knownKeys.add(response.directoryKey);
+          cachedLaunchpads.push({
+            directoryKey: response.directoryKey,
+            directoryKind: "directory",
+            registeredAt: response.launchpad.registeredAt,
+          });
+        }
+        this.lastDirectoriesByKey.set(response.directoryKey, {
+          key: response.directoryKey,
+          kind: "directory",
+          label: response.directoryLabel,
+          path: response.directoryPath,
+          threadKeys: [],
+          needsAttentionCount: 0,
+        });
+      }
+      return response;
+    };
+
+    try {
+      return await run(registerInBatch);
+    } finally {
+      if (registeredAny) {
+        for (const webContents of subscribersForChannel(
+          NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+        )) {
+          webContents.send(NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL);
+        }
+      }
+    }
+  }
+
   async registerDirectoryFromDisk(
     request: RegisterDirectoryFromDiskRequest,
   ): Promise<RegisterDirectoryFromDiskResponse> {
@@ -9231,11 +15462,16 @@ class DesktopAppServerService {
       }
 
       const directory = linkedDirectoryForRegistration(registered);
-      await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
+      const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
         backend,
         threadId: request.threadId,
         directory,
       }));
+      await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+        backend,
+        threadId: request.threadId,
+        directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+      });
 
       await getDesktopBackendRegistry().publishLocalEvent({
         backend,
@@ -9276,15 +15512,16 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.preparePrPollingShutdown();
+    this.workflows?.stop();
+    if (this.workflows) getDesktopBackendRegistry().assignedAgents?.stop();
+    this.workflows = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();
-    this.ownerNavigationActive = false;
     for (const pending of this.stackPublishActive.values()) pending.abort();
     this.stackPublishAttempts.clear();
     this.stackPublishAwaitingObservation.clear();
-    this.ownerNavigationMetadataVersion += 1;
-    this.ownerNavigationMetadataAbort?.abort();
     this.prFetcher = undefined;
     this.forgeCiClient = undefined;
     this.localFilePoller?.dispose();
@@ -9295,8 +15532,12 @@ class DesktopAppServerService {
     this.unsubscribeResourceCheckouts = undefined;
     this.threadDependencyCiRunPoller?.dispose();
     this.threadDependencyCiRunPoller = undefined;
+    this.threadDependencyCoordinator?.dispose();
+    this.threadDependencyCoordinator = undefined;
+    this.onDependencyAgentWaitRegistered = undefined;
     this.threadDependencyMergeBuildPoller?.dispose();
     this.threadDependencyMergeBuildPoller = undefined;
+    this.mergeBuildReadCache.clear();
     this.ciApprovalPoller?.dispose();
     this.ciApprovalPoller = undefined;
     this.ciApprovalRuns.clear();
@@ -9305,37 +15546,42 @@ class DesktopAppServerService {
     } catch {
       // Profile state never opened; nothing was installed.
     }
-    this.prPollingScheduler?.stop();
-    this.prPollingScheduler = undefined;
-    this.prPollingSettingsSyncGeneration += 1;
-    this.backgroundPrPollingEnabled = false;
-    this.prAutoDispatchAllowed = false;
     this.prAutoDispatchBudgetPaused = false;
     this.prAutoDispatchBudgetPausedAt = undefined;
-    if (this.prDiscoveryTimer) {
-      clearInterval(this.prDiscoveryTimer);
-      this.prDiscoveryTimer = undefined;
-    }
-    this.prDiscoveryLastRefreshedAt.clear();
     this.prPollingSettingsUnsubscribe?.();
     this.prPollingSettingsUnsubscribe = undefined;
     this.prGraphqlClient = undefined;
     this.githubSamlBlockedRepositories.clear();
     this.prPollingFocus.clear();
     this.transcriptPrSubscriptions.clear();
+    this.transcriptForgeReferences.clear();
     this.prPollBackendByKey.clear();
     this.prStatusTransitionListeners.clear();
+    this.factoryContinuationCoordinator = undefined;
+    this.viewerAutoContinuationAttempted.clear();
     this.prAutoDispatchCoordinator?.close();
     this.prAutoDispatchCoordinator = undefined;
     this.prReviewOfferUnsubscribe?.();
     this.prReviewOfferUnsubscribe = undefined;
     this.prReviewOfferCoordinator?.close();
     this.prReviewOfferCoordinator = undefined;
+    this.pendingFactoryReviewCoverageNotifications.clear();
+    this.factoryReviewCoverageRuntime = undefined;
+    this.factoryPeerObservations.clear();
+    this.refineryHandoffInFlightCounts.clear();
+    this.refineryHandoffChains.clear();
+    this.refineryWriteChains.clear();
+    this.inFlightLocalFactoryProjects = undefined;
     this.prStatusWatchCoordinator = undefined;
-    this.sandboxerPrCleanup = undefined;
+    this.sandboxPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
+    this.settledNavigationThreadKeys.clear();
+    this.parkedPrWorkspaceKeys.clear();
+    this.autoFixPlacementNotifications.clear();
     this.prDiscoveryAccessByThreadKey.clear();
     this.primaryPrThreadsByKey.clear();
+    this.explicitGithubThreadsByKey.clear();
+    this.secondaryMergeWaits = undefined;
     this.publishedPrimaryGitRepositoriesByThreadKey.clear();
     this.pendingNavigationSnapshots.clear();
     this.remoteNavigationSnapshotCache.clear();
@@ -9356,9 +15602,15 @@ class DesktopAppServerService {
     this.lastDirectoriesByKey.clear();
     this.worktreePathByThreadKey.clear();
     this.prRefreshContextByThreadKey.clear();
+    this.publishedPrCommitsByThread.clear();
+    this.publishedPrThreadKeysByWorktree.clear();
     await disposeDesktopBackendRegistry();
     await this.threadMigrationService?.dispose();
     this.threadMigrationService = null;
+  }
+
+  getGitLabPrFetcher(): GitLabPrFetcher {
+    return this.getPrFetcher().gitlab;
   }
 
   private getPrFetcher(): ForgePrFetcher {
@@ -9370,7 +15622,14 @@ class DesktopAppServerService {
         isProviderEnabled: (provider) =>
           getDesktopSettingsService().isForgeEnabled(provider),
       }, new GitLabPrFetcher({
-        tryTakeRequestToken: () => this.takePrPollingToken("GitLab additional request"),
+        isEnabled: () => getDesktopSettingsService().isForgeEnabled("gitlab"),
+        tryTakeRequestToken: (host) => this.takePrPollingToken(
+          "GitLab additional request",
+          [],
+          [],
+          0,
+          host ? forgeHostBucketKey("gitlab", host) : undefined,
+        ),
         getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       }));
     }
@@ -9381,21 +15640,143 @@ class DesktopAppServerService {
     return getDesktopOverlayStore();
   }
 
+  private isThreadPlacementEligibleForAutoFix(thread: { backend: AppServerBackendKind; threadId: string }): boolean {
+    const placement = createThreadSettlementReader(this.getOverlayStore())(thread);
+    return placement !== "settled" && placement !== "unknown";
+  }
+
+  private workflowProject(thread: ForgeDelivery["context"]["owner"]) {
+    const key = this.threadForgeDirectoryKey(thread);
+    return key?.startsWith("directory:") ? key.slice("directory:".length) : undefined;
+  }
+
+  private mergeConflictWorkflowEnabled(thread: ForgeDelivery["context"]["owner"]): boolean {
+    const project = this.workflows && this.workflowProject(thread);
+    return Boolean(project && this.lookupWorkflowBinding(thread, "merge-conflict", project));
+  }
+
+  private lookupWorkflowBinding(
+    thread: ForgeDelivery["context"]["owner"], event: WorkflowForgeEvent, project: string, prKey?: string,
+  ) {
+    try {
+      return this.workflows?.matchForge(event, project);
+    } catch {
+      // A damaged setup file belongs to this binding, not the polling batch.
+      this.prActivity.record({
+        category: "repair", source: "Auto-fix", prKeys: prKey ? [prKey] : [],
+        threadKeys: [buildThreadIdentityKey(thread.backend, thread.threadId)], tone: "warning",
+        message: "Cannot read the " + event + " workflow setup. Check the Agent’s saved binding.",
+      });
+      return undefined;
+    }
+  }
+
+  private forgeDelivery(
+    thread: ForgeDelivery["context"]["owner"], pr: PrSummary, event: WorkflowForgeEvent, canAdmit: () => Promise<boolean>,
+  ): ForgeDelivery | undefined {
+    const owner = { backend: thread.backend, threadId: thread.threadId };
+    const project = this.workflows && this.workflowProject(owner);
+    if (!project) return;
+    const prKey = getPrStatusKey(pr);
+    const match = this.lookupWorkflowBinding(owner, event, project, prKey);
+    if (!match) return;
+    const repository = repositoryFromPr(pr.url);
+    if (!repository) return;
+    return {
+      pr, match, context: { event, owner, project, repository, prKey },
+      canAdmit: async () => await canAdmit() && this.workflowProject(owner) === project,
+    };
+  }
+
+  // Feedback and lifecycle transitions are read-only observations. They do
+  // not require Auto-fix, but still belong to a live, attached PR project.
+  private observeWorkflowPr(pr: PrSummary, prKey: string, winner?: ForgeDelivery["context"]["owner"]) {
+    const workflows = this.workflows;
+    if (!workflows || pr.lifecycleState === "closed") return;
+    const merged = pr.lifecycleState === "merged";
+    const event = merged ? "pr-merged" : "pr-review";
+    const keys = this.primaryPrThreadsByKey.get(prKey);
+    if (!keys?.size) return;
+    const preferred = winner && buildThreadIdentityKey(winner.backend, winner.threadId);
+    for (const key of new Set([...(preferred ? [preferred] : []), ...keys])) {
+      const thread = parseThreadIdentityKey(key);
+      if (!thread) continue;
+      const allowed = () => {
+        const current = this.prStatusRegistry.get(prKey)?.pr;
+        return this.workflows === workflows && this.backgroundPrPollingEnabled
+          && this.primaryPrThreadsByKey.get(prKey)?.has(key) === true
+          && this.canUseAutomaticPrAttachment(thread) && this.isThreadPlacementEligibleForAutoFix(thread)
+          && projectAllowsForgePolling(this.threadForgeAutomation(thread)) && !this.prHandsOff(thread, pr)
+          && current?.lifecycleState === pr.lifecycleState && current?.headSha === pr.headSha;
+      };
+      const delivery = this.forgeDelivery(thread, pr, event, async () => allowed()
+        && await this.isPrimaryPrAttached({ ...thread, prKey }, false) && allowed());
+      if (!delivery || !allowed()) continue;
+      if (merged && pr.mergedAt !== undefined && pr.mergedAt < delivery.match.since) return;
+      const job = merged ? workflows.dispatchForge(delivery) : workflows.observeFeedback(delivery);
+      void job.catch(() => {
+        this.prActivity.record({
+          category: "repair", source: "Auto-fix", prKeys: [prKey], threadKeys: [key],
+          tone: "warning", message: "Forge workflow was not admitted. Check the Agent’s access and workflow setup.",
+        });
+      });
+      return;
+    }
+  }
+
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
     if (!this.prAutoDispatchCoordinator) {
+      const registry = getDesktopBackendRegistry();
       this.prAutoDispatchCoordinator = new PrAutoDispatchCoordinator({
         store: this.getOverlayStore(),
-        registry: getDesktopBackendRegistry(),
+        registry,
+        providerConcurrency: registry.getProviderConcurrencyScheduler?.(),
+        onProviderConcurrencyAdmitted: registry.onProviderConcurrencyAdmitted
+          ? (listener) => registry.onProviderConcurrencyAdmitted(listener)
+          : undefined,
         isBackgroundPollingEnabled: () => this.isPrAutoDispatchAvailable(),
+        isThreadEligible: (thread) =>
+          (!this.ownerNavigationActive || this.ownerNavigationDemandReady)
+          && this.canUseAutomaticPrAttachment(thread),
+        isThreadEligibleNow: (thread) => this.isThreadPlacementEligibleForAutoFix(thread),
+        isCurrentWinner: async (thread, pr) => {
+          const winner = await this.getPrAutoDispatchWinner(pr, getPrStatusKey(pr));
+          return winner?.backend === thread.backend && winner.threadId === thread.threadId;
+        },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
+        ciWorkflow: (thread, pr) => {
+          const workflows = this.workflows;
+          if (!workflows) return;
+          const delivery = this.forgeDelivery(thread, pr, "ci-failure", async () => true);
+          if (!delivery) return;
+          return async canAdmit => {
+            const run = await workflows.dispatchForge({ ...delivery, canAdmit: async () => await canAdmit() && await delivery.canAdmit() });
+            return run ? "CI workflow · " + delivery.match.slug + " · " + run.id : undefined;
+          };
+        },
+        mergeConflictWorkflow: {
+          enabled: (thread) => this.mergeConflictWorkflowEnabled(thread),
+          directory: (thread) => registry.resolveThreadWorkspaceCwd(thread.backend, thread.threadId),
+          isIdle: (thread) => !registry.hasActiveTurn(thread.threadId, thread.backend),
+          run: (input: MergeConflictDispatch) => this.runMergeConflictWorkflow(input),
+        },
         onActivity: (event) => this.prActivity.record(event),
-        stackHold: (pr) => this.prStackHold(pr),
+        stackHold: (pr) => this.prStackHold(pr, this.createPrStackScopeReader("auto-fix")),
         getCurrentPr: (prKey) => this.prStatusRegistry.get(prKey)?.pr,
         allowsEventKind: (identity, kind) =>
           projectAllowsAutoFixKind(this.threadForgeAutomation(identity), kind),
         handsOff: (identity, pr) => {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : undefined;
+        },
+        providerAutomationBlockedReason: (backend) => {
+          const policy = evaluateDesktopProviderAutomationPolicy({
+            provider: backend,
+            callerOrigin: "pr_auto_dispatch",
+          });
+          return policy.decision === "require_human_dispatch"
+            ? (policy.reason ?? `${backend} requires direct operator dispatch.`)
+            : undefined;
         },
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),
@@ -9471,6 +15852,29 @@ class DesktopAppServerService {
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
       },
+      substantialCoverage: async (thread, pr, review) => {
+        const anchor = selectReviewCoverageAnchor([review]);
+        if (!anchor || !pr.headSha) return false;
+        const prKey = getPrStatusKey(pr);
+        const projectDir = this.prReviewOfferDirectories(thread, pr)[0];
+        const coverage = await this.factoryReviewCoverage().evaluate({
+          prKey,
+          ...(projectDir ? { projectDir } : {}),
+          currentHead: pr.headSha,
+          ...(pr.baseSha ? { baseSha: pr.baseSha } : {}),
+          anchor,
+          // The coordinator judges a concrete head, mid-turn or not. It never
+          // blocks a reconcile on the model: a slow answer reads as pending,
+          // which leaves the PR's cards alone, and lands as a re-evaluation.
+          agentRunning: false,
+          waitUntil: Date.now(),
+          onSettledKey: "pr-review-offer",
+          onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
+          ...this.reviewCoverageThreads(prKey, [thread]),
+        });
+        if (coverage.judgedBy === "pending") return "pending";
+        return coverage.verdict === "covered";
+      },
       cards: todos,
       identity: new PrChangeIdentityReader(),
       log: (message, fields) => appServerLog.debug(message, fields),
@@ -9516,11 +15920,21 @@ class DesktopAppServerService {
     pullRequest: string,
   ): Promise<string | undefined> {
     const pr = this.findPrimaryAttachedPr(thread, pullRequest);
-    // Before the owner and coordinator gates: a never-merge project refuses
-    // every merge card, whoever owns the PR's offers.
-    const live = pr && (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr);
+    // Before the owner and coordinator gates: a never-merge project or
+    // read-only repository refuses every merge card, whoever owns the PR's
+    // offers. Fall back to URL lookup in the status registry when the PR is
+    // not in the thread's primary repository.
+    const ref = !pr ? parsePullRequestReferenceUrl(pullRequest) : undefined;
+    const live = pr
+      ? (this.prStatusRegistry.get(getPrStatusKey(pr))?.pr ?? pr)
+      : ref
+        ? this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))?.pr
+        : undefined;
     const neverMerge = this.projectNeverMergeRefusal(thread, live);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
+    if (live?.viewerCanMerge === false) {
+      return `You do not have permission to merge #${live.number}. This card was not raised.`;
+    }
     const coordinator = this.prReviewOfferCoordinator;
     if (!coordinator || !pr) return undefined;
     const hold = await this.prStackHold(pr);
@@ -9608,6 +16022,26 @@ class DesktopAppServerService {
     }).slice(0, 4);
   }
 
+  private async readWatchStackDirectories(watch: ThreadPullRequestWatchSummary, pr: PrSummary): Promise<string[]> {
+    const overlay = await this.getOverlayStore().getThreadOverlayState(watch);
+    const key = getPrStatusKey(pr);
+    const saved = overlay?.prs?.find((candidate) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(candidate)) === key);
+    if (saved?.linkedDirectoryPaths?.length) return saved.linkedDirectoryPaths.slice(0, 4);
+    return [...new Set([...this.prReviewOfferDirectories(watch, pr),
+      ...resolveThreadPullRequestDirectoryPaths({ linkedDirectories: overlay?.extraLinkedDirectories ?? [] })])].slice(0, 4);
+  }
+
+  private async readPrWatchStackHold(pr: PrSummary, watch?: ThreadPullRequestWatchSummary): Promise<string | undefined> {
+    const primary = this.prStackDirectories(pr);
+    const key = getPrStatusKey(pr);
+    const watches = watch ? [watch] : primary.length ? []
+      : await this.getOverlayStore().listAllActiveThreadPrStatusWatches(key);
+    const scopes = await Promise.all(watches.filter((item) =>
+      this.prRepositoryAliases.canonicalizeKey(item.prKey) === key).map((item) => this.readWatchStackDirectories(item, pr)));
+    const read = this.createPrStackScopeReader("pr-watch");
+    return await this.prStackHold(pr, (directories) => read([...new Set([...directories, ...scopes.flat()])]));
+  }
+
   private getPrStatusWatchCoordinator(): PrStatusWatchCoordinator {
     if (!this.prStatusWatchCoordinator) {
       let archivedSubscriptionsRetired = false;
@@ -9617,11 +16051,13 @@ class DesktopAppServerService {
         isBackgroundPollingEnabled: () => this.backgroundPrPollingEnabled,
         currentPr: (key) => this.prStatusRegistry.get(key)?.pr,
         canStartChecksWake: (thread) => getDesktopBackendRegistry().canStartThreadTurnImmediately(thread),
-        stackHold: async (pr) => {
-          const hold = await this.prStackHold(pr);
+        stackHold: async (pr, watch) => {
+          const hold = await this.readPrWatchStackHold(pr, watch);
           if (hold) this.prActivity.record({
             category: "repair", source: "PR watch", tone: "warning", message: hold,
-            prKeys: [getPrStatusKey(pr)], threadKeys: [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],
+            prKeys: [getPrStatusKey(pr)], threadKeys: watch
+              ? [buildThreadIdentityKey(watch.backend, watch.threadId)]
+              : [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],
           });
           return hold;
         },
@@ -9632,7 +16068,7 @@ class DesktopAppServerService {
           await this.getPrFetcher().fetchPullRequestTerminalDetails(pr),
         prepareTerminalWake: async ({ watch }) => {
           const report = await withTimeout(
-            this.cleanupThreadSandboxesIfDone(watch.backend, watch.threadId),
+            this.cleanupThreadSandboxesIfDone(watch.backend, watch.threadId, watch.prKey),
             SANDBOX_CLEANUP_WAKE_WAIT_MS,
           );
           if (report === "timeout") {
@@ -9657,18 +16093,32 @@ class DesktopAppServerService {
     return this.prStatusWatchCoordinator;
   }
 
+  setThreadDependencyWaitRegisteredHook(
+    listener: ((target: { backend: AppServerBackendKind; threadId: string }) => void) | undefined,
+  ): void {
+    this.onDependencyAgentWaitRegistered = listener;
+  }
+
   private getThreadDependencyCoordinator(): ThreadDependencyCoordinator {
     if (!this.threadDependencyCoordinator) {
       const store = createThreadDependencyStorage();
       this.threadDependencyCoordinator = new ThreadDependencyCoordinator({
         store,
+        coalesceWindowMs: DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
+        onAgentWaitRegistered: (target) => {
+          this.onDependencyAgentWaitRegistered?.(target);
+        },
         hasDeliveryReceipt: (dependency) => store.hasDeliveryReceipt(dependency),
         operatorTodos: {
           prepare: (dependency) => readThreadTodoPlacement(getDesktopBackendRegistry(), dependency),
           raise: (card, placement) => getThreadTodoService().raiseForDependency({ ...card, ...placement }).todo,
           publish: (todo) => getThreadTodoService().publish(todo),
         },
-        readThread: (condition, automaticMergeBuild) => this.readDependencyThread(condition, automaticMergeBuild),
+        readThread: (condition, mergeBuildRead) => this.readDependencyThread(condition, mergeBuildRead),
+        readRemoteTurn: (condition, brief, compare) => readRemoteDependencyTurn(getDesktopFederationRuntime(), condition, brief, compare),
+        subscribeRemoteTurns: (subscriptions) => {
+          getDesktopFederationRuntime().setEventSubscriptions("continue-after-turns", subscriptions);
+        },
         authorizeLocalFile: async ({ backend, threadId }, file) => authorizeLocalFile(
           await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(backend, threadId), file),
         readLocalFile,
@@ -9692,12 +16142,12 @@ class DesktopAppServerService {
         canonicalizePrUrl: (url) => this.prRepositoryAliases.canonicalizeUrl(url),
         resolvePrUrl: async (url) => await this.resolveCurrentPullRequestUrl(url),
         submit: async (request) => await this.submitDependencyWakeup(request),
-        onPrObservation: (urls) => this.observeStackMerge(urls),
-        stackHold: async (dependency) => {
-          const hold = await this.dependencyCiHold(dependency);
+        stackHold: async (dependency, endedCi) => {
+          const hold = await this.dependencyCiHold(dependency, endedCi);
           if (hold) appServerLog.debug("Continue After CI held", { threadId: dependency.threadId, reason: hold });
           return hold;
         },
+        currentCiHold: (dependency, endedCi) => this.currentDependencyCiHold(dependency, endedCi),
         recoverCompaction: async (dependency, prompt, canSubmit, admit) => {
           const registry = getDesktopBackendRegistry();
           return await registry.steerCompactionRecovery({
@@ -9711,16 +16161,30 @@ class DesktopAppServerService {
           () => canSubmit() && !this.resolveThreadForgeProject(dependency)?.automation.paused, admit);
         },
         confirmConsumerIdle: async (target) => await this.confirmDependencyConsumerIdle(target),
+        isPrerequisiteSettled: async (target) => await this.isFiledAway(target),
+        readPullRequest: async (prUrl) => {
+          // An archived thread's PR is no longer polled: its last status lives in the cache.
+          await this.loadPrStatusRegistry();
+          return this.cachedDependencyPr(prUrl);
+        },
+        notifyPrerequisite: async (target, waits, context) => await this.notifyDependencyPrerequisite(target, waits, context),
+        peerMayNameThread: (target) => this.peerNamedThreads.has(target) && hasPeerNoticeOwners(getDesktopFederationRuntime()),
+        hintPeerPrerequisites: (dependency) => {
+          const runtime = getDesktopFederationRuntime();
+          void hintPeerPrerequisiteOwners(runtime, dependency, runtime.knownLocalInstanceId()).catch(() => undefined);
+        },
+        readPrerequisiteActivity: async (target) => {
+          const activity = await this.readDependencyPrerequisiteActivity(target);
+          return activity && { working: activity.working, ...activity.lastTurnEndedAt !== undefined ? { lastTurnEndedAt: activity.lastTurnEndedAt } : {} };
+        },
         // PR conditions also wait while the consumer's project holds PR
         // watches. A paused project's turn-only wake is held or discarded
         // in submit, by its wake-up policy.
         // A quiet restart's continuations go first; the gate opening
         // reconciles again (see `startAppServerOwnerNavigation`).
-        canDispatch: (dependency) => this.ownerNavigationActive
-          && !getDesktopBackendRegistry().isRestartGateClosed?.()
-          && (dependency.conditions.every((condition) => condition.when === "turn_completed" || condition.when === "marked_done" || condition.when === "compaction_completed" || condition.when === "local_file" || condition.when === "resource_checkout")
-            || (this.backgroundPrPollingEnabled
-              && projectAllowsPrWatches(this.threadForgeAutomation(dependency)))),
+        canDispatch: (dependency) => this.describeDependencyDispatchBlock(dependency) === undefined,
+        describeDispatchBlock: (dependency) => this.describeDependencyDispatchBlock(dependency),
+        refreshPrStatus: (request) => this.refreshDependencyPrStatus(request),
         changed: async (dependency) => {
           // A wait that starts, fires or ends changes which runs need checks.
           // After close() the poller is gone; a late change must not rebuild it.
@@ -9729,11 +16193,16 @@ class DesktopAppServerService {
             // A delivered approval gate raised a card whose run the owner now follows.
             this.ciApprovalPoller?.sync();
           }
-          if (dependency.conditions.some((condition) => condition.when === "merge_build")) this.threadDependencyMergeBuildPoller?.sync();
+          if (dependency.conditions.some((condition) => condition.when === "merge_build")) {
+            this.secondaryMergeWaits = undefined;
+            this.threadDependencyMergeBuildPoller?.sync();
+          }
           if (dependency.conditions.some((condition) => condition.localFile)) this.syncLocalFileChecks();
           if (dependency.conditions.some((condition) => condition.resourceCheckout)) {
             this.syncResourceCheckoutChecks(dependency.status === "waiting" ? 0 : undefined);
           }
+          // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
+          if (dependency.conditions.some((condition) => condition.when === "marked_done")) await this.syncDependencyHoldCards(dependency);
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
           for (const target of [dependency, ...dependency.conditions.filter(isThreadDependencyLocalThreadCondition)]) {
@@ -9760,6 +16229,21 @@ class DesktopAppServerService {
     return text ? [{ type: "text", text }] : entry.input;
   }
 
+  async withdrawEndedResourceCheckoutContinuations(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+  ): Promise<void> {
+    await this.getThreadDependencyCoordinator().withdrawEndedResourceCheckouts(target, resourceId);
+  }
+
+  hasResourceCheckoutContinuation(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+    requestKey: string,
+  ): boolean {
+    return this.getThreadDependencyCoordinator().hasResourceCheckoutContinuation(target, resourceId, requestKey);
+  }
+
   async registerResourceCheckoutContinuation(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
     resourceId: string,
@@ -9767,7 +16251,7 @@ class DesktopAppServerService {
     continuation: string,
   ): Promise<ManageThreadDependenciesResponse> {
     return await this.getThreadDependencyCoordinator().manage({
-      action: "create", backend: context.backend, threadId: context.threadId, continuation,
+      action: "create", backend: context.backend, threadId: context.threadId, continuation, brief: true,
       conditions: [{ backend: context.backend, threadId: "", when: "resource_checkout", resourceCheckout: { resourceId, requestKey } }],
     }, await getDesktopBackendRegistry().readCausalMessagingContext(context), "owner:resource-checkout");
   }
@@ -9787,7 +16271,9 @@ class DesktopAppServerService {
     if (!this.ownerNavigationActive) return;
     const coordinator = this.getThreadDependencyCoordinator();
     this.resourceCheckoutPoller ??= new LocalFilePoller({
-      intervalMs: 500,
+      // Every checkout revision checks at once (below); this interval only
+      // bounds a missed one. Each check reads one status per pending wait.
+      intervalMs: 5_000,
       hasPending: () => coordinator.hasPendingResourceCheckouts(),
       check: () => coordinator.checkResourceCheckouts(),
       onError: (error) => appServerLog.warn("Resource checkout check failed", { error: String(error) }),
@@ -9822,7 +16308,17 @@ class DesktopAppServerService {
         && projectAllowsPrWatches(this.threadForgeAutomation(dependency))),
       read: async (prUrl) => await this.readDependencyMergeBuild(prUrl),
       failed: (_prUrl, error, code, now) => ({ status: "unknown", error, ...code ? { errorCode: code } : {}, checkedAt: now }),
+      enrichObservation: (prUrl, observation) => {
+        const repository = repositoryFromPr(prUrl);
+        if (!repository) return undefined;
+        const client = this.getForgeCiClient();
+        const get = this.mergeBuildReadCache.wrap((target, path, options) =>
+          client.requestGithubWorkflowMetadata(target, path, options?.signal));
+        return readMergeBuildWorkflowDetails(get, repository, observation,
+          this.getThreadDependencyCoordinator().mergeBuildObservation(prUrl));
+      },
       observe: async (prUrl, observation) => await this.getThreadDependencyCoordinator().handleMergeBuildObservation(prUrl, observation),
+      pollDelay: mergeBuildPollDelay,
     });
     return this.threadDependencyMergeBuildPoller;
   }
@@ -9836,9 +16332,10 @@ class DesktopAppServerService {
     const mergeCommitSha = mergeCommitOf(details);
     const mergedAt = details?.mergedAt ? Date.parse(details.mergedAt) : pr.mergedAt ?? Number.NaN;
     const client = this.getForgeCiClient();
-    return await readMergeBuild(async (target, path) => target.provider === "gitlab"
+    const get = this.mergeBuildReadCache.wrap(async (target, path) => target.provider === "gitlab"
       ? await client.readGitlab(target, path)
-      : await client.requestGithub(target, { path }), {
+      : await client.requestGithub(target, { path, conditional: true }));
+    return await readMergeBuild(get, {
       repository, mergeCommitSha,
       ...details?.baseBranch ?? pr.baseRefName ? { baseBranch: details?.baseBranch ?? pr.baseRefName } : {},
       ...Number.isFinite(mergedAt) ? { mergedAt } : {},
@@ -9883,7 +16380,7 @@ class DesktopAppServerService {
     const ref = parseCiRunUrl(url, this.ciRunUrlOptions());
     if (!ref || ref.repository.provider !== "github") throw new Error(`Not a GitHub Actions run PwrAgent may read: ${CI_RUN_URL_FORMS}.`);
     const client = this.getForgeCiClient();
-    return await readGithubRunGates(async (repository, path) => await client.requestGithub(repository, { path, enterpriseCi: true }), ref, Date.now());
+    return await readGithubRunGates(async (repository, path) => await client.requestGithub(repository, { path, enterpriseCi: true, conditional: true }), ref, Date.now());
   }
 
   /** Lets CI approval cards approve their gates on this owner's GitHub sign-in. */
@@ -9938,32 +16435,29 @@ class DesktopAppServerService {
     const client = this.getForgeCiClient();
     return await readCiRun(async (repository, path) => repository.provider === "gitlab"
       ? await client.readGitlab(repository, path)
-      : await client.requestGithub(repository, { path, enterpriseCi: true }), ref, Date.now());
+      : await client.requestGithub(repository, { path, enterpriseCi: true, conditional: true }), ref, Date.now());
   }
 
   private ciRunUrlOptions(): CiRunUrlOptions {
     return { githubEnterpriseHosts: getDesktopSettingsService().resolveGithubEnterpriseHosts() };
   }
 
-  private async dependencyCiHold(dependency: ThreadDependency): Promise<string | undefined> {
+  private cachedDependencyPr(prUrl: string): PrStatusRegistryEntry | undefined {
+    const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+    return ref ? this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(
+      getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }))) : undefined;
+  }
+
+  /** One synchronous pass after all stack reads, including those of later conditions. */
+  private currentDependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): string | undefined {
     const state = dependency.outcome === "success" ? "satisfied" : "failed";
-    for (const entry of dependency.evidence) {
-      if (entry.state !== state) continue;
-      const { condition } = entry;
-      if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
-        const ref = parseCiRunUrl(condition.ciRun.url, this.ciRunUrlOptions());
-        if (!ref) continue;
-        const repo = githubStackRepository(ref.repository);
-        for (const { pr } of this.prStatusRegistry.values()) {
-          if (pr.headSha !== entry.ciRun.headSha || isTerminalPullRequest(pr)
-            || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
-            || `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() !== repo) continue;
-          const hold = await this.prStackHold(pr);
-          if (hold) return hold;
-        }
-      } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
-        const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(entry.prUrl));
-        const fresh = ref && this.prStatusRegistry.get(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
+    for (const [index, entry] of dependency.evidence.entries()) {
+      if (entry.state !== state || !entry.prUrl) continue;
+      const end = endedCi.get(index);
+      if (!end) {
+        const { condition } = entry;
+        if (condition.when !== "ci_passed" && condition.when !== "merge_build") continue;
+        const fresh = this.cachedDependencyPr(entry.prUrl);
         if (!fresh) return "Waiting for fresh CI status for the prerequisite PR";
         if (entry.headSha !== fresh.pr.headSha) return "Waiting for CI evidence for the prerequisite PR's current head";
         if (condition.when === "ci_passed") {
@@ -9973,12 +16467,46 @@ class DesktopAppServerService {
             return "Waiting for fresh CI status for the prerequisite PR";
           }
         }
+        continue;
+      }
+      const current = evaluateEndedPr(entry, end, entry.prUrl, this.cachedDependencyPr(entry.prUrl), Date.now());
+      if (current?.state !== entry.state || current.reason !== entry.reason || current.headSha !== entry.headSha) {
+        return "Waiting for current CI evidence for the ended prerequisite";
+      }
+    }
+  }
+
+  private async dependencyCiHold(dependency: ThreadDependency, endedCi: EndedCiPrerequisites): Promise<string | undefined> {
+    const state = dependency.outcome === "success" ? "satisfied" : "failed";
+    const readScope = this.createPrStackScopeReader("dependency");
+    for (const [index, entry] of dependency.evidence.entries()) {
+      if (entry.state !== state) continue;
+      const { condition } = entry;
+      if (condition.when === "ci_run" && condition.ciRun && entry.ciRun?.headSha) {
+        const ref = parseCiRunUrl(condition.ciRun.url, this.ciRunUrlOptions());
+        if (!ref) continue;
+        const repo = stackRepositoryKey(ref.repository);
+        for (const pr of this.prStatusRegistry.atHead(entry.ciRun.headSha)) {
+          if (isTerminalPullRequest(pr)
+            || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
+            || `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() !== repo) continue;
+          const hold = await this.prStackHold(pr, readScope);
+          if (hold) return hold;
+        }
+      } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
+        const fresh = this.cachedDependencyPr(entry.prUrl);
+        if (!fresh) {
+          // An ended prerequisite can have a final failure with no cached PR.
+          if (endedCi.has(index)) continue;
+          return "Waiting for fresh CI status for the prerequisite PR";
+        }
         if (!isTerminalPullRequest(fresh.pr)) {
-          const hold = await this.prStackHold(fresh.pr);
+          const hold = await this.prStackHold(fresh.pr, readScope);
           if (hold) return hold;
         }
       }
     }
+    return this.currentDependencyCiHold(dependency, endedCi);
   }
 
   /**
@@ -9993,13 +16521,15 @@ class DesktopAppServerService {
     origin: "automation";
     messageOrigin: import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin;
     canAdmit?: () => Promise<boolean>;
+    stillCurrent?: () => boolean;
   }): Promise<{ status: "started" | "queued" | "busy" | "held" | "discarded"; turnId?: string }> {
     const registry = getDesktopBackendRegistry();
     const project = this.resolveThreadForgeProject(request);
-    if (request.canAdmit) {
-      if (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request))) return { status: "busy" };
-      const submitted = await registry.submitTurnIfIdle(request);
-      return submitted.status === "started" ? { status: "started", turnId: submitted.turnId } : { status: submitted.status };
+    if (request.canAdmit && (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request)))) {
+      // Let canAdmit record per-claim PR dispatch blocks so mixed coalesced batches
+      // isolate only the blocked CI wait(s) instead of latching busyConsumers.
+      await request.canAdmit();
+      return { status: "busy" };
     }
     // A lock already holds every source, so it wins: the dependency waits
     // for unlock exactly as it does in an active project.
@@ -10025,6 +16555,108 @@ class DesktopAppServerService {
    * notification: no turn the registry started, no lock, and no turn in
    * progress in the provider's own latest page of the thread.
    */
+  /**
+   * Why a met wait cannot start its turn now, or undefined when it can. PR
+   * conditions also wait while background PR status is off or the waiting
+   * thread's project holds PR watches.
+   */
+  private describeDependencyDispatchBlock(dependency: ThreadDependency): string | undefined {
+    if (!this.ownerNavigationActive) return "Waiting for PwrAgent to finish starting.";
+    if (getDesktopBackendRegistry().isRestartGateClosed?.()) return "Waiting for PwrAgent to finish restarting.";
+    const prConditions = !dependency.conditions.every((condition) => condition.when === "turn_completed" || condition.when === "marked_done"
+      || condition.when === "compaction_completed" || condition.when === "local_file" || condition.when === "resource_checkout");
+    if (!prConditions) return undefined;
+    if (!this.backgroundPrPollingEnabled) {
+      return "Background pull request status is off in Settings → Git, so PR prerequisites can't resume this thread.";
+    }
+    const project = this.threadForgeAutomation(dependency);
+    if (!projectAllowsPrWatches(project)) {
+      return project?.paused
+        ? "This thread's project is paused in Forge Automation."
+        : "PR watches are off in this thread's project Forge Automation.";
+    }
+    return undefined;
+  }
+
+  /**
+   * Continue After needs the `read` PRs read together now: one batched poll
+   * of the ones the poller lists. `refreshNow` silently drops a PR its full
+   * pass does not list, so each `check` PR it does not list is returned with
+   * why, for the wait's note.
+   */
+  private async refreshDependencyPrStatus({ check, read }: { check: readonly string[]; read: readonly string[] }):
+    Promise<ThreadDependencyUnreadablePr[]> {
+    const scheduler = this.prPollingScheduler;
+    const unreadable = (reason: string) => check.map((prUrl) => ({ prUrl, reason }));
+    if (!this.backgroundPrPollingEnabled) return unreadable("background pull request status is off in Settings → Git.");
+    if (!scheduler) return unreadable("PwrAgent's pull request poller is not running.");
+    const snapshot = this.readDependencyPollSnapshot();
+    const listed = await snapshot.listed;
+    const keys: string[] = [];
+    const unlisted: { prUrl: string; prKey: string }[] = [];
+    const result: ThreadDependencyUnreadablePr[] = [];
+    const wanted = new Set(read);
+    for (const prUrl of check) {
+      const ref = parsePullRequestReferenceUrl(this.prRepositoryAliases.canonicalizeUrl(prUrl));
+      if (!ref) {
+        result.push({ prUrl, reason: "PwrAgent cannot read a pull request from its URL." });
+        continue;
+      }
+      const prKey = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey({ provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number }));
+      const targetKey = listed.get(prKey);
+      if (!targetKey) unlisted.push({ prUrl, prKey });
+      else if (wanted.has(prUrl)) keys.push(targetKey);
+    }
+    if (keys.length) {
+      void scheduler.refreshNow(keys).catch((error: unknown) => {
+        appServerLog.debug("Continue After PR refresh failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }
+    if (!unlisted.length) return result;
+    // The reads above have started; a failed watch read only loses the cause.
+    snapshot.watches ??= this.getOverlayStore().listAllActiveThreadPrStatusWatches().catch(() => []);
+    const watches = await snapshot.watches;
+    for (const { prUrl, prKey } of unlisted) result.push({ prUrl, reason: this.describeUnpolledPr(prKey, watches) });
+    return result;
+  }
+
+  private readDependencyPollSnapshot(): NonNullable<typeof this.dependencyPollSnapshot> {
+    const now = Date.now();
+    const current = this.dependencyPollSnapshot;
+    if (current && now >= current.takenAt && now - current.takenAt < DEPENDENCY_POLL_SNAPSHOT_MAX_AGE_MS) return current;
+    // Attachment targets keep the key they were attached under, which can name
+    // a renamed repository's old path. Match on the canonical key, and ask the
+    // poller for the target's own key: `refreshNow` matches that exactly.
+    const listed = this.collectPrPollTargetsWithWatches().then((targets) =>
+      new Map(targets.map((target) => [this.prRepositoryAliases.canonicalizeKey(target.prKey), target.prKey])));
+    const snapshot = { takenAt: now, listed };
+    this.dependencyPollSnapshot = snapshot;
+    listed.catch(() => {
+      if (this.dependencyPollSnapshot === snapshot) this.dependencyPollSnapshot = undefined;
+    });
+    return snapshot;
+  }
+
+  /** Why the PR poller's full pass does not list this PR, completing "is not being checked: ". */
+  private describeUnpolledPr(prKey: string, watches: readonly ThreadPullRequestWatchSummary[]): string {
+    const known = this.prStatusRegistry.get(prKey);
+    if (known && isTerminalPullRequest(known.pr)) return "it is merged or closed.";
+    const projects = [
+      ...[...this.attachedPrsByThreadKey].flatMap(([threadKey, attachment]) =>
+        attachment.prs.some((pr) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr)) === prKey)
+          ? [this.threadKeyForgeAutomation(threadKey)] : []),
+      ...watches.flatMap((watch) => this.prRepositoryAliases.canonicalizeKey(watch.prKey) === prKey
+        ? [this.threadForgeAutomation(watch)] : []),
+    ];
+    if (projects.length && projects.every((project) => !projectAllowsForgePolling(project))) {
+      return "its project is paused in Forge Automation.";
+    }
+    if (projects.length && projects.every((project) => !projectAllowsPrWatches(project))) {
+      return "PR watches are off in its project's Forge Automation.";
+    }
+    return "no active thread tracks it, so PwrAgent does not poll it.";
+  }
+
   private async confirmDependencyConsumerIdle(target: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;
@@ -10034,9 +16666,94 @@ class DesktopAppServerService {
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
 
+  /**
+   * A `marked_done` prerequisite thread's latest turn, from this owner's
+   * registry and the provider's own latest page of the thread.
+   */
+  private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
+    Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    const registry = getDesktopBackendRegistry();
+    const response = await registry.readThread({
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+    });
+    // Entries arrive oldest first; a turn's latest metadata wins.
+    const turns = new Map<string, AppServerThreadTurnMetadata>();
+    for (const entry of response.replay.entries) {
+      if (entry.turn) turns.set(entry.turn.id, { ...turns.get(entry.turn.id), ...entry.turn });
+    }
+    const latest = [...turns.values()].at(-1);
+    const working = Boolean(registry.getActiveTurnForThread(target)) || latest?.status === "in_progress";
+    const ended = [...turns.values()].reverse().find((turn) => turn.status !== "in_progress" && turn.completedAt !== undefined);
+    return {
+      working,
+      ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
+      ...latest?.status ? { latestStatus: latest.status } : {},
+    };
+  }
+
+  /**
+   * Tells an idle prerequisite thread which `marked_done` waits name it:
+   * this instance's `waits`, and after a turn that just ended, the untold
+   * waits connected peers keep on it. Only after a turn that completed: an
+   * interrupted or failed turn is the operator's to resume, and a thread
+   * that never finished a turn has not started its work. Only while its
+   * prompt cache is warm: right after that turn, or within
+   * `DEPENDENCY_NOTICE_WARM_MS` of it. A cold notice would replay the whole
+   * thread uncached, so it waits for the thread's next turn. A lock, a
+   * running turn, an archive or a closed restart gate answers busy. A paused
+   * project holds or drops the notice by its wake-up policy, as it does a
+   * Continue After wake. The notice never joins a running turn.
+   */
+  private async notifyDependencyPrerequisite(target: { backend: AppServerBackendKind; threadId: string },
+    waits: DependencyPrerequisiteNoticeWait[], context: { justEnded: boolean; lookupPeers: boolean }): Promise<"told" | "busy"> {
+    const registry = getDesktopBackendRegistry();
+    if (!this.ownerNavigationActive || registry.isRestartGateClosed?.()) return "busy";
+    if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return "busy";
+    // Peer waits first: with none and no local wait, the thread is not read.
+    const runtime = getDesktopFederationRuntime();
+    const localInstanceId = context.lookupPeers ? runtime.knownLocalInstanceId() : undefined;
+    const peerWaits = localInstanceId
+      ? await peerNoticeWaitsToTell(runtime, this.sentPeerNotices, target, localInstanceId)
+      : [];
+    if (context.lookupPeers && !peerWaits.length) this.peerNamedThreads.forget(target);
+    if (!waits.length && !peerWaits.length) return "busy";
+    const activity = await this.readDependencyPrerequisiteActivity(target).catch(() => undefined);
+    if (!canTellPrerequisiteNow(activity, context.justEnded, Date.now())) return "busy";
+    const text = buildDependencyPrerequisiteNotice([...waits, ...peerWaits].map((wait) => {
+      const title = registry.getThreadInfo({
+        backend: wait.backend as AppServerBackendKind, threadId: wait.threadId, ...wait.instanceId ? { instanceId: wait.instanceId } : {},
+      })?.title?.trim();
+      return title ? { ...wait, title } : wait;
+    }));
+    const request = {
+      ...target,
+      input: [{ type: "text" as const, text }],
+      origin: "automation" as const,
+      messageOrigin: { kind: "pwragent" as const, systemReason: "dependency-notice" as const },
+    };
+    const project = this.resolveThreadForgeProject(target);
+    if (!project?.automation.paused) {
+      const submitted = await registry.submitTurnIfIdle(request);
+      if (submitted.status === "busy") return "busy";
+    } else {
+      await registry.deliverProjectPausedWakeup({
+        ...request,
+        project,
+        queueEntryId: `dependency-notice:${[...waits, ...peerWaits].map((wait) => wait.dependencyId).join(",")}`,
+        source: "dependency",
+        summary: summarizeProjectHeldWakeup("Continue After: a thread waits for this work to be marked done"),
+      });
+    }
+    // Recorded outside the coordinator's queue: a slow peer must not hold
+    // up other dependency events. A lost record is covered by sentPeerNotices.
+    if (peerWaits.length && localInstanceId) void notePeerNoticesSent(runtime, this.sentPeerNotices, peerWaits, localInstanceId);
+    return "told";
+  }
+
   private async readDependencyThread(
     condition: Pick<ThreadDependencyCondition, "backend" | "threadId"> & Partial<ThreadDependencyCondition>,
-    automaticMergeBuild?: "recover" | "verified",
+    mergeBuildRead?: "recover" | "verified" | "explicit",
+    compareTurnIds?: string[],
   ): Promise<DependencyThreadSnapshot> {
     const registry = getDesktopBackendRegistry();
     const turns = new Map<string, AppServerThreadTurnMetadata>();
@@ -10046,28 +16763,35 @@ class DesktopAppServerService {
       let before: string | undefined;
       // Pages arrive newest first; keep the turns in provider order.
       const pages: AppServerThreadTurnMetadata[][] = [];
+      const missing = new Set(compareTurnIds);
+      if (condition.turnId) missing.add(condition.turnId);
       for (let page = 0; page < 50; page++) {
         const response = await registry.readThread({
           backend: condition.backend, threadId: condition.threadId,
           includeTurns: true, limit: 100, viewOnly: true, preserveAutomaticArchive: true, ...(before ? { before } : {}),
         });
-        pages.unshift(response.replay.entries.flatMap((entry) => entry.turn ? [entry.turn] : []));
+        const entries = response.replay.entries.flatMap((entry) => entry.turn ? [entry.turn] : []);
+        pages.push(entries);
+        for (const turn of entries) missing.delete(turn.id);
         const pagination = response.replay.pagination;
-        if (!condition.turnId || pages.some((turnsOnPage) => turnsOnPage.some((turn) => turn.id === condition.turnId))
+        if (!missing.size
           || !pagination.hasPreviousPage || !pagination.previousCursor || pagination.previousCursor === before) break;
         before = pagination.previousCursor;
       }
       // A turn's latest metadata wins; its first position keeps the order.
-      for (const turn of pages.flat()) turns.set(turn.id, turn);
+      for (const page of pages.reverse()) for (const turn of page) {
+        // Usage and other trailing rows can repeat the turn without its error.
+        if (!turns.get(turn.id)?.error || turn.error) turns.set(turn.id, turn);
+      }
     }
     let prs: PrSummary[] = [];
-    if (automaticMergeBuild && condition.when === "merge_build" && condition.prUrl) {
+    if (mergeBuildRead && mergeBuildRead !== "explicit" && condition.when === "merge_build" && condition.prUrl) {
       // A watch already following a merged PR can outlive a checkout move.
       // A legacy wait that never saw its merge still checks its stored attachment.
       const overlay = await this.getOverlayStore().getThreadOverlayState(condition);
-      prs = await this.canonicalizeStoredPullRequests(overlay?.prs ?? [], undefined, automaticMergeBuild === "recover");
+      prs = await this.canonicalizeStoredPullRequests(overlay?.prs ?? [], undefined, mergeBuildRead === "recover");
     } else if (!condition.when || isPrDependencyCondition({ when: condition.when })) {
-      prs = (await this.readPrimaryAttachedPrs(condition, false)).prs;
+      prs = (await this.readPrimaryAttachedPrs(condition, false, mergeBuildRead === "explicit")).prs;
     }
     return {
       activeTurnId: registry.getActiveTurnForThread(condition)?.turnId,
@@ -10106,26 +16830,93 @@ class DesktopAppServerService {
     }
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
-      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn",
+      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "blockedOn", "pullRequest", "federationTarget", "repeat",
+      "wakeOn", "coalesceWindowMs", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
+    if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+      throw new Error("includeHistory must be true or false.");
+    }
+    if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100)) {
+      throw new Error("limit must be an integer from 1 to 100.");
+    }
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
       throw new Error("dependencyIds is for the operator's reviewed cleanup. Dismiss one reviewed delivery with dependencyId.");
     }
     const { federationTarget, ...owned } = request;
+    const isAgent = actor.startsWith("agent:");
     const runtime = getDesktopFederationRuntime();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
       const source = provenance?.causalMessagingSource;
-      return await manageRemoteThreadDependencies(owned, federationTarget, localInstanceId, runtime, {
+      const remoteOwned: ManageThreadDependenciesRequest = isAgent
+        ? owned.action === "list"
+          ? { ...owned, includeHistory: owned.includeHistory ?? false }
+          : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            || owned.action === "hold"
+            ? { ...owned, brief: true }
+            : owned
+        : owned;
+      const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.messagingSourceInstanceId() } } : {}),
       });
+      return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
-    return owned.action === "list" ? await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime) : response;
+    if (owned.action !== "list") return response;
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
+      return {
+        ...withPeers,
+        peerDependents: withPeers.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      };
+    }
+    return withPeers;
+  }
+
+  private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {
+    const { backend, threadId, turnId, compareTurnIds } = request;
+    if (typeof backend !== "string" || !isAppServerBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
+      || (turnId !== undefined && (typeof turnId !== "string" || !turnId.trim() || turnId.length > 2000))) {
+      throw new Error("A turn read requires a backend, threadId and optional turnId.");
+    }
+    if (compareTurnIds !== undefined && (!Array.isArray(compareTurnIds) || compareTurnIds.length > 512
+      || compareTurnIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 2000))) {
+      throw new Error("A turn comparison requires at most 512 valid prior turn IDs.");
+    }
+    const thread = { backend, threadId };
+    // A terminal can arrive during the replay read. Only append it when the
+    // provider has not placed it in history yet. A newer active turn still wins.
+    const observed = () => turnId
+      ? this.dependencyTerminals.get(JSON.stringify([backend, threadId, turnId]))?.turn
+      : this.latestDependencyTerminal.get(buildThreadIdentityKey(backend, threadId));
+    const known = observed();
+    if (turnId && known && request.brief === true) {
+      return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ turns: [known] }) };
+    }
+    const ancestors: NonNullable<DependencyTurnSnapshot["ancestors"]> = [];
+    const overlay = await this.getOverlayStore().getThreadOverlayState(thread);
+    const ended = overlay?.archiveRetentionStartedAt !== undefined || overlay?.archiveTombstonedAt !== undefined
+      ? "archived" : await this.isFiledAway(thread, ancestors) ? "settled" : undefined;
+    const snapshot = await this.readDependencyThread({ ...thread, when: "turn_completed", turnId }, undefined, compareTurnIds).catch((error) => {
+      if (!(turnId && observed()) && !ended) throw error;
+      return { turns: [], activeTurnId: undefined };
+    });
+    const turns = request.brief && turnId ? snapshot.turns.filter((turn) => turn.id === turnId) : [...snapshot.turns];
+    const terminal = observed();
+    if (terminal) {
+      const index = turns.findIndex((turn) => turn.id === terminal.id);
+      if (index < 0) turns.push(terminal);
+      else turns[index] = terminal;
+    }
+    const activeTurnId = snapshot.activeTurnId;
+    if (!request.brief && activeTurnId && !turns.some((entry) => entry.id === activeTurnId)) turns.push({ id: activeTurnId });
+    return { dependencies: [], turnSnapshot: dependencyTurnSnapshot({ activeTurnId, turns, ended, ancestors }) };
   }
 
   /**
@@ -10139,6 +16930,20 @@ class DesktopAppServerService {
     if (!owned) throw new Error("Unknown Continue After action.");
     if (owned.action === "active") {
       return getAppStateMode() ? { dependencies: this.getThreadDependencyCoordinator().active() } : { dependencies: [] };
+    }
+    if (owned.action === "read_turn") return await this.readDependencyTurnForPeer(owned);
+    if (owned.action === "check_notices") {
+      // The requester just registered a wait naming this thread. Its listing
+      // is read fresh, and the check runs after this answer: a notice is a
+      // turn start, longer than the peer waits for a reply.
+      if (!requesterInstanceId || !getAppStateMode() || typeof owned.backend !== "string" || !isAppServerBackendKind(owned.backend)
+        || typeof owned.threadId !== "string" || !owned.threadId.trim()) return { dependencies: [] };
+      invalidatePeerActiveDependencies(getDesktopFederationRuntime(), requesterInstanceId);
+      const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
+      this.peerNamedThreads.note(thread);
+      void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
+        .catch((error) => appServerLog.warn("prerequisite notice check failed", { error: String(error) }));
+      return { dependencies: [] };
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, requesterInstanceId ? `peer:${requesterInstanceId}` : "peer");
     if (owned.action !== "list") return response;
@@ -10331,12 +17136,28 @@ class DesktopAppServerService {
     }
   }
 
+  async catchUpPeerTurns(instanceId: string, selection?: RemoteTurnSelection): Promise<void> {
+    if (!getAppStateMode()) return;
+    await this.threadDependencyCoordinator?.handleRemoteTurnEvent(instanceId, selection)
+      .catch((error) => appServerLog.warn("Continue After peer turn catch-up failed", { instanceId, error: String(error) }));
+  }
+
+  async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
+    const hint = remoteTurnHint(event);
+    if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.selection);
+  }
+
   handleAgentEventForDependencies(event: AgentEvent): void {
     if (!getAppStateMode()) return;
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     const notification = event.notification as AppServerNotification;
     let task: Promise<void> | undefined;
-    if (event.backend === "codex" && (notification.method === "item/started" || notification.method === "item/completed")) {
+    if (notification.method === "thread/dependencies/updated") {
+      const { threadId, dependencyId } = notification.params;
+      if (typeof dependencyId === "string") {
+        this.threadDependencyCoordinator?.refreshRemoteTurnWatch({ backend: event.backend, threadId, id: dependencyId });
+      }
+    } else if (event.backend === "codex" && (notification.method === "item/started" || notification.method === "item/completed")) {
       task = this.getThreadDependencyCoordinator().handleCompactionNotification(notification);
     } else if (notification.method === "turn/completed" || notification.method === "turn/failed" || notification.method === "turn/cancelled") {
       // Codex also completes interrupted turns through this method. Missing
@@ -10347,9 +17168,31 @@ class DesktopAppServerService {
         ? observedStatus as AppServerThreadTurnMetadata["status"]
         : notification.method === "turn/failed" ? "failed" : notification.method === "turn/cancelled" ? "cancelled" : undefined;
       const turnId = notification.params.turnId;
+      const error = terminalTurnError(notification, Date.now());
+      const terminal = turnId && status ? { id: turnId, status, ...(error ? { error } : {}) } : undefined;
+      if (terminal) {
+        const thread = buildThreadIdentityKey(event.backend, notification.params.threadId);
+        const key = JSON.stringify([event.backend, notification.params.threadId, turnId]);
+        // Repeated notifications must not move an older turn ahead of a newer one.
+        if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
+          this.latestDependencyTerminal.set(thread, terminal);
+        }
+        this.dependencyTerminals.set(key, { thread, turn: terminal });
+        if (this.dependencyTerminals.size > 512) {
+          const [oldest, entry] = this.dependencyTerminals.entries().next().value!;
+          this.dependencyTerminals.delete(oldest);
+          if (this.latestDependencyTerminal.get(entry.thread) === entry.turn) this.latestDependencyTerminal.delete(entry.thread);
+        }
+      }
+      const didFail = status === "failed" || status === "cancelled" || status === "interrupted";
+      const identity = { backend: event.backend, threadId: notification.params.threadId };
+      void this.settleFactoryWorkflowRunForThread(
+        identity,
+        didFail ? { turnFailed: { message: error ? describeTurnError(error) : `Turn ${status}` } } : undefined,
+      ).then(() => didFail ? undefined : this.advanceFactoryWorkflowAfterTurn(identity)).catch(() => undefined);
       task = this.getThreadDependencyCoordinator().handleThreadEvent(
         { backend: event.backend, threadId: notification.params.threadId },
-        status && turnId ? { id: turnId, status } : undefined,
+        terminal,
         true,
       );
     } else if (notification.method === "thread/pullRequests/updated") {
@@ -10361,16 +17204,29 @@ class DesktopAppServerService {
       }
     } else if (notification.method === "thread/turnQueue/updated" && typeof notification.params.status === "string"
       && ["started", "cancelled", "terminal"].includes(notification.params.status)) {
+      // Keep every receipt, but only the final one signals availability.
+      if (notification.params.status === "terminal" && notification.params.moreMembers) return;
       const coordinator = this.getThreadDependencyCoordinator();
       const { status, threadId, turnId } = notification.params;
-      const dependencyId = (notification.params.messageOrigin as import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin | undefined)?.dependencyId;
+      const dependencyIds = extractDeliveryDependencyIds(
+        notification.params.messageOrigin as import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin | undefined,
+      );
       // A continuation that waited in the queue is delivered by its own event.
-      const progress = dependencyId && (status === "started" || status === "cancelled")
-        ? coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status,
-          ...(typeof turnId === "string" ? { turnId } : {}) })
-        : Promise.resolve();
-      task = status === "started" ? progress
-        : progress.then(async () => await coordinator.handleThreadEvent({ backend: event.backend, threadId }, undefined, true));
+      if (dependencyIds.length && status === "cancelled" && notification.params.recheck) {
+        // The queue never sent these members. Re-evaluate them together so unheld siblings re-coalesce.
+        task = coordinator.handleDeliveryRecheck({ backend: event.backend, threadId }, dependencyIds);
+      } else {
+        const progress = dependencyIds.length && (status === "started" || status === "cancelled")
+          ? Promise.all(dependencyIds.map((dependencyId) =>
+              coordinator.handleDeliveryProgress({
+                backend: event.backend, threadId, dependencyId, status,
+                ...(typeof turnId === "string" ? { turnId } : {}),
+              }),
+            )).then(() => undefined)
+          : Promise.resolve();
+        task = status === "started" ? progress
+          : progress.then(async () => await coordinator.handleThreadEvent({ backend: event.backend, threadId }, undefined, true));
+      }
     } else if (notification.method === "pullRequest/status/updated") {
       const pr = notification.params.pr;
       if (pr && typeof pr === "object" && "url" in pr && typeof pr.url === "string") {
@@ -10380,6 +17236,12 @@ class DesktopAppServerService {
       // A lock reads as busy at admission. Unlocking is the consumer's only
       // availability signal when it stays idle.
       task = this.getThreadDependencyCoordinator().handleThreadEvent({ backend: event.backend, threadId: notification.params.threadId }, undefined, true);
+    } else if (notification.method === "thread/archived") {
+      // Archive ends the thread as a prerequisite: waits naming it resolve
+      // here, and peers' marked_done waits on it are marked done.
+      const archived = { backend: event.backend, threadId: notification.params.threadId };
+      task = this.getThreadDependencyCoordinator().handleThreadEvent(archived)
+        .then(async () => await this.markPeerWaitsOnArchivedThread(archived));
     } else if (notification.method === "navigation/providerThreads/refreshed") {
       task = this.getThreadDependencyCoordinator().reconcile();
     }
@@ -10494,12 +17356,18 @@ export let appServerService: DesktopAppServerService;
 export function initializeDesktopAppServerService(): DesktopAppServerService {
   // Reads the live binding, so a service swapped in by a test answers too.
   setPullRequestBaseLookup((thread, pullRequest) => appServerService?.readThreadPullRequestBaseRef(thread, pullRequest));
+  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher(),
+    async ({ backend, threadId }) => await appServerService?.readForgeThreadMergeDirectories(backend, threadId));
   return appServerService ??= new DesktopAppServerService();
 }
 
 export function getDesktopAppServerService(): DesktopAppServerService {
   if (!appServerService) throw new Error("getDesktopAppServerService is unavailable before startOwnerServices().");
   return appServerService;
+}
+
+export function disposeDesktopAppServerService(): void {
+  appServerService = undefined as unknown as DesktopAppServerService;
 }
 
 /**
@@ -10515,10 +17383,4 @@ export function resetAppServerServiceForTests(): void {
 export async function startAppServerOwnerNavigation(): Promise<void> {
   await appServerService.startOwnerNavigation();
   await appServerService.reconcileThreadDependencies();
-}
-
-/** A prerequisite that waits on a PR, so it needs background PR polling. */
-function isPrDependencyCondition(condition: Pick<ThreadDependencyCondition, "when">): boolean {
-  return condition.when === "pr_attached" || condition.when === "ci_passed"
-    || condition.when === "pr_merged" || condition.when === "merge_build";
 }

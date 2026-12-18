@@ -81,7 +81,40 @@ docker build \
 
 The Dockerfile pins the Codex CLI with `CODEX_VERSION`. That version is the
 App Server contract the Outpost was tested against. Change it on purpose,
-not to fix a build.
+not to fix a build. To include the opt-in OpenCode ACP backend in the image,
+add `--build-arg OPENCODE_VERSION=1.19.6`, then opt in at runtime with
+`-e PWRAGENT_OUTPOST_OPENCODE=on` and `--opencode-bin /opt/outpost-tools/node_modules/.bin/opencode`
+(or `-e PWRAGENT_OPENCODE_COMMAND=/opt/outpost-tools/node_modules/.bin/opencode`).
+
+### Check the Image's Developer Tools
+
+Use the Dockerfile's Debian-based `node:24-bookworm` as the baseline. On the
+final image, check that the service user's `PATH` includes `bash`, `git`,
+`rg` (ripgrep), `awk`, `sed`, `grep`, `find`, `xargs`, `sort`, `diff`,
+`curl`, and `tar`. Add `jq` to the image when the workload needs to process
+JSON. The seccomp recipe below uses `jq` on the Docker host.
+
+Check the candidate before touching a running Outpost. Set `OUTPOST_IMAGE` to
+the image tag you built:
+
+```sh
+docker run --rm --network none --entrypoint sh "$OUTPOST_IMAGE" -ec '
+  missing=0
+  for tool in bash git rg awk sed grep find xargs sort diff curl tar; do
+    if ! command -v "$tool" >/dev/null; then
+      printf "Missing from PATH: %s\n" "$tool" >&2
+      missing=1
+    fi
+  done
+  test "$missing" -eq 0
+  printf "outpost-tool-check\n" | rg -q "^outpost-tool-check$"
+'
+```
+
+The Codex package may have a private `rg` that shell commands and other
+harnesses cannot find. Add missing system packages at image build time so
+recreating the container preserves the toolset, including on an internal
+network.
 
 ## Make the Seccomp Profile
 
@@ -115,9 +148,10 @@ docker logs --tail 40 <container>
 stops startup with its diagnostic and never retries with broader
 permissions. Read the log before you trust the container.
 
-The operator's policy is set here, with `-e`, and only here. With no
-variables the Outpost asks for approval in each mode, as a desktop does, and
-is a contained federation member. Pass the variables the operator chose, for
+Set the operator's policy in the profile's `config.toml` or override it here
+with `-e`. New profiles default to `never` approvals. Existing profiles with
+no operator setting retain `ask`. The default federation role is contained.
+Pass the variables the operator chose, for
 example `-e PWRAGENT_OUTPOST_APPROVALS=never` for an Outpost nobody watches or
 `-e PWRAGENT_OUTPOST_FEDERATION_ROLE=full` for one whose models the operator
 trusts with the federation. The package README lists every variable.
@@ -197,8 +231,10 @@ before you start a thread. The workspace root is always listed, as
 
 - Find the Outpost's instance id with `list_federation_instances`.
 - Start a thread with `create_instance_thread`: that instance id, the
-  `directory:` project key, backend `codex`, work mode `local`, and execution
-  mode `default` (read-only) or `auto` (workspace-write).
+  `directory:` project key, backend `codex` (or `acp:opencode` when OpenCode is
+  opted in), work mode `local`, execution mode `default` (read-only) or `auto`
+  (workspace-write), and model `@<provider>/<model>` for Codex or
+  `<provider>/<model>` for OpenCode.
 - Queue more turns with `send_message_to_thread` and `delivery: new_turn`.
 - Read results with `read_thread`. The local `list` and `show` commands read
   the same threads inside the container.
@@ -223,7 +259,8 @@ before you start a thread. The workspace root is always listed, as
 4. Run the new image with the same name, options, environment, and volume.
    Read the old container's `-e` settings with
    `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' <container>-before-<change>-<date>`
-   and carry each `PWRAGENT_OUTPOST_*` one over. Images from before approvals
+   and carry each `PWRAGENT_OUTPOST_*` one over (plus `--opencode-bin` or
+   `PWRAGENT_OPENCODE_COMMAND` if OpenCode is enabled). Images from before approvals
    existed never asked; ask the operator before an upgrade starts asking.
 5. Verify: the log shows a passed sandbox check, `federation-status` reports
    the same instance id and a connected gateway, and a short `auto` turn
@@ -235,12 +272,10 @@ before you start a thread. The workspace root is always listed, as
 
 ## Current Limits
 
-- Viewers cannot see or change the Outpost policy. The operator picks it at
-  `docker run`: the execution modes viewers may use, whether agent commands
-  get network, whether modes ask for approval, and whether the Outpost is a
-  contained or full federation member (`PWRAGENT_OUTPOST_EXECUTION_MODES`,
-  `PWRAGENT_OUTPOST_AGENT_NETWORK`, `PWRAGENT_OUTPOST_APPROVALS`,
-  `PWRAGENT_OUTPOST_FEDERATION_ROLE`); see the package README.
+- Paired viewers need Full Federation access and the host-policy capability
+  to read Outpost host policy.
+  The operator controls it through the profile's `config.toml` and container
+  environment. See the package README for the per-mode network settings.
 - A viewer answers an Outpost's approval requests only with the
   `pending_request_control` grant.
 - In Default and Auto, the Outpost's Codex permission profiles deny agent
@@ -253,6 +288,7 @@ before you start a thread. The workspace root is always listed, as
 - For research with an untrusted model and no network, use the bundled
   `outpost-security-research` skill
   (`apps/desktop/src/main/agent-tools/skills/outpost-security-research/`). It
-  adds an internal Docker network, a model key proxy on the host, and scripts
-  that move repositories and dependencies in without giving the container a
-  route out.
+  pairs an internal Docker network and read-only egress relay with host
+  PwrAgent's durable in-process Outpost Model Proxies (**Settings → Federation →
+  Outpost Proxies**, backed by host Secure Storage) so keys never enter the
+  container and proxy listeners never depend on disposable worktrees.

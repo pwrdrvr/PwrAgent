@@ -6,6 +6,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type SteerTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadSteeringSubmission } from "./thread-steering-lifecycle";
+import { ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
 
 type ProviderSteerResult = { threadId: string; turnId: string };
 
@@ -24,11 +25,23 @@ export type PreparedCodexSteer = {
 export type PreparedCodexSteerPorts = Pick<PreparedCodexSteer, "submit">
   & Partial<Pick<PreparedCodexSteer, "retain" | "forget">>;
 
+/** A FIFO dispatch must restore its existing members instead of enqueueing a copy. */
+export class CompactTurnSteerDeferred extends Error {
+  constructor(message = "Cannot steer a compact turn") {
+    super(message);
+  }
+}
+
 export interface ThreadSteerSubmissionHost {
+  isSteerTargetCompacting?(request: SteerTurnRequest): boolean;
+  recordCompactTurn?(request: SteerTurnRequest): void;
+  isQueueDispatch?(request: SteerTurnRequest): boolean;
   assertUnlocked(request: SteerTurnRequest): Promise<void>;
   isRestartGateClosed(): boolean;
   isReviewAutoFixActive?(request: SteerTurnRequest): boolean;
-  queue(request: SteerTurnRequest, origin: AppServerThreadMessageOrigin | undefined, queueOrigin: "messaging" | "manual"):
+  canDeferForQuota?(request: SteerTurnRequest): boolean;
+  isQuotaHeld?(request: SteerTurnRequest): boolean;
+  queue(request: SteerTurnRequest, origin: AppServerThreadMessageOrigin | undefined, queueOrigin: "messaging" | "manual", compact?: boolean):
     Promise<{ id: string; createdAt: number }>;
   reviewMode(request: SteerTurnRequest): "native" | "managed" | undefined;
   prepareInput(request: SteerTurnRequest): Promise<AppServerTurnInputItem[]>;
@@ -56,26 +69,31 @@ export class ThreadSteerSubmissionLifecycle {
       throw new Error("This backend cannot interrupt a running response. Steer or queue the message instead.");
     }
     await this.host.assertUnlocked(request);
+    if (this.host.canDeferForQuota?.(request) && this.host.isQuotaHeld?.(request)) {
+      return await this.defer(request, origin);
+    }
     // The restart notice itself must still be able to reach the running turn.
     const restarting = this.host.isRestartGateClosed?.() && origin;
     if (origin?.systemReason !== "app-restart" && (restarting || this.host.isReviewAutoFixActive?.(request))) {
-      if (origin?.systemReason === "auto-compaction") {
-        // The compaction monitor owns the retry after the active turn ends.
-        return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
-          disposition: "held" } };
-      }
-      if (!this.host.queue) throw new Error("This host cannot defer steering");
-      const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual");
-      return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
-        disposition: "queued", queueEntryId: entry.id, queueEntryCreatedAt: entry.createdAt } };
+      return await this.defer(request, origin);
     }
     if (this.host.reviewMode?.(request) === "native") {
       throw new Error("Native review steering is unsupported; queue a follow-up instead.");
     }
+    // The monitor enters "steering" before submitting the compact command itself.
+    if (origin?.systemReason !== "auto-compaction" && this.host.isSteerTargetCompacting?.(request)) {
+      return this.deferCompactSteer(request, origin);
+    }
     const input = await this.host.prepareInput(request);
     if (request.backend === "claude") {
       if (!this.host.steerClaude || !this.host.retainClaude) throw new Error("This host cannot steer Claude");
-      const result = await this.host.steerClaude(request, input, origin);
+      let result: ProviderSteerResult & { messageId: string };
+      try {
+        result = await this.host.steerClaude(request, input, origin);
+      } catch (error) {
+        if (error instanceof CompactTurnSteerDeferred) return this.deferCompactSteer(request, origin);
+        throw error;
+      }
       return {
         response: { backend: "claude", threadId: result.threadId, turnId: result.turnId, disposition: "steered" },
         complete: () => this.host.retainClaude!(request, result.messageId, origin),
@@ -89,6 +107,10 @@ export class ThreadSteerSubmissionLifecycle {
         result = await prepared.submit();
       } catch (error) {
         prepared.forget();
+        if (error instanceof CompactTurnSteerDeferred) return this.deferCompactSteer(request, origin);
+        if (error instanceof ThreadTurnQueueDispatchDeferred && this.host.canDeferForQuota?.(request)) {
+          return await this.defer(request, origin);
+        }
         throw error;
       }
       // A next-turn steer has no turn id yet. Its unbound context is claimed
@@ -106,9 +128,34 @@ export class ThreadSteerSubmissionLifecycle {
       result = await prepared.submit();
     } catch (error) {
       prepared.forget?.();
+      if (error instanceof CompactTurnSteerDeferred) return this.deferCompactSteer(request, origin);
+      // The provider can learn the turn kind before the owner sees its events.
+      if (error instanceof Error && /^(?:json-rpc error \(-32600\): )?cannot steer a compact turn(?:$|:)/i.test(error.message)) {
+        this.host.recordCompactTurn?.(request);
+        return this.deferCompactSteer(request, origin);
+      }
       throw error;
     }
     return { response: { backend: request.backend, ...result, disposition: "steered" },
       ...(prepared.retain ? { complete: () => prepared.retain!(result) } : {}) };
+  }
+
+  private async deferCompactSteer(request: SteerTurnRequest, origin?: AppServerThreadMessageOrigin): Promise<ThreadSteeringSubmission> {
+    if (this.host.isQueueDispatch?.(request) || origin?.systemReason === "app-restart") {
+      throw new CompactTurnSteerDeferred();
+    }
+    return this.defer(request, origin, true);
+  }
+
+  private async defer(request: SteerTurnRequest, origin?: AppServerThreadMessageOrigin, compact = false): Promise<ThreadSteeringSubmission> {
+    if (origin?.systemReason === "auto-compaction") {
+      // The compaction monitor owns the retry after the active turn ends.
+      return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
+        disposition: "held" } };
+    }
+    if (!this.host.queue) throw new Error("This host cannot defer steering");
+    const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual", compact);
+    return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
+      disposition: "queued", queueEntryId: entry.id, queueEntryCreatedAt: entry.createdAt } };
   }
 }

@@ -16,6 +16,9 @@ import {
 import { SECRET_STORAGE_DISABLED_ENV } from "../settings/desktop-secret-store";
 import { readProfileConfigFile } from "../settings/config-store/profile-config-file";
 import {
+  APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+  PROFILES_OPEN_CHANNEL,
   PROFILES_REORDER_CHANNEL,
   PROFILES_SET_DEFAULT_CHANNEL,
   PROFILES_SET_MENU_VISIBILITY_CHANNEL,
@@ -409,7 +412,7 @@ describe("profile IPC helpers", () => {
     const { openDesktopPwrAgentProfile } = await import("../shell/ipc/profiles");
 
     try {
-      expect(openDesktopPwrAgentProfile({ profile: "scratch" })).toEqual({
+      expect(await openDesktopPwrAgentProfile({ profile: "scratch" })).toEqual({
         opened: false,
         profile: "scratch",
         reason: "focused",
@@ -488,7 +491,7 @@ describe("profile IPC helpers", () => {
     Object.defineProperty(process, "defaultApp", { configurable: true, value: true });
     let response;
     try {
-      response = openDesktopPwrAgentProfile({ profile: "My Work Profile" });
+      response = await openDesktopPwrAgentProfile({ profile: "My Work Profile" });
     } finally {
       process.argv = previousArgv;
       if (previousDefaultApp) {
@@ -523,7 +526,7 @@ describe("profile IPC helpers", () => {
     getAppStateModeMock.mockReturnValue("bootstrap");
     const { openDesktopPwrAgentProfile } = await import("../shell/ipc/profiles");
 
-    const response = openDesktopPwrAgentProfile({ profile: "test2" });
+    const response = await openDesktopPwrAgentProfile({ profile: "test2" });
 
     expect(response).toEqual({ opened: true, profile: "test2" });
     expect(spawnDetachedProcessMock).toHaveBeenCalledWith(
@@ -934,5 +937,252 @@ describe("profile IPC helpers", () => {
       "dev",
       "scratch",
     ]);
+  });
+
+  it("dispatches in-process bootstrap graduation through PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL", async () => {
+    const { registerProfilesIpcHandlers } = await import("../shell/ipc/profiles");
+    const activateGraduatedBootstrapProfile = vi.fn(async ({ profile }: { profile: string }) => ({
+      profile,
+      status: "activated" as const,
+    }));
+    const sender = { id: 42 } as unknown as Electron.WebContents;
+
+    registerProfilesIpcHandlers({ activateGraduatedBootstrapProfile });
+    const handler = ipcMainHandleMock.mock.calls.find(
+      ([channel]) => channel === PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+    )?.[1] as
+      | ((event: { sender: Electron.WebContents }, request: { profile: string }) => Promise<unknown>)
+      | undefined;
+    if (!handler) {
+      throw new Error("activate-graduated-bootstrap handler was not registered");
+    }
+
+    await expect(handler({ sender }, { profile: "My Work" })).resolves.toEqual({
+      profile: "my-work",
+      status: "activated",
+    });
+    expect(activateGraduatedBootstrapProfile).toHaveBeenCalledWith(
+      { profile: "my-work" },
+      sender,
+    );
+  });
+
+  it("waitForProfileAlive waits for rendererReadyAt when requested and resolves immediately once stamped", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    ensureNamedProfileExists("work", { env });
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    const heartbeat = startProfileRuntimeHeartbeat("work", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { registerBootInfoIpcHandlers } = await import("../shell/ipc/boot-info");
+      registerBootInfoIpcHandlers();
+      const handler = ipcMainHandleMock.mock.calls.find(
+        ([channel]) => channel === APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
+      )?.[1] as
+        | ((
+            event: unknown,
+            request: { profile: string; timeoutMs?: number; waitForRendererReady?: boolean },
+          ) => Promise<{ profile: string; alive: boolean; rendererReady?: boolean; waitedMs: number }>)
+        | undefined;
+      if (!handler) {
+        throw new Error("wait-for-profile-alive handler was not registered");
+      }
+
+      const waitPromise = handler(
+        {},
+        { profile: "work", timeoutMs: 5_000, waitForRendererReady: true },
+      );
+      setTimeout(() => heartbeat.markRendererReady(), 80);
+
+      const response = await waitPromise;
+      expect(response.profile).toBe("work");
+      expect(response.alive).toBe(true);
+      expect(response.rendererReady).toBe(true);
+      expect(response.waitedMs).toBeLessThan(1_500);
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
+  it("listDesktopPwrAgentProfilesForMenu flags running stale profiles and skips Codex auth discovery", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    const now = Date.now();
+    const staleIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    ensureNamedProfileExists("dev", { env });
+    ensureNamedProfileExists("old_running", { env });
+    ensureNamedProfileExists("old_hidden_running", { env });
+    ensureNamedProfileExists("old_idle", { env });
+    ensureNamedProfileExists("recent", { env });
+    fs.writeFileSync(
+      path.join(root, "profiles.toml"),
+      [
+        "[[profiles]]",
+        'name = "dev"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "old_running"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "old_hidden_running"',
+        `last_used = "${staleIso}"`,
+        "show_in_menu = false",
+        "",
+        "[[profiles]]",
+        'name = "old_idle"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "recent"',
+        `last_used = "${recentIso}"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "dev");
+
+    const codexDiscovery = await import("@pwrdrvr/codex-discovery");
+    const discoverSpy = vi.spyOn(codexDiscovery, "discoverCodexAuthProfiles");
+    const heartbeat = startProfileRuntimeHeartbeat("old_running", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    const hiddenHeartbeat = startProfileRuntimeHeartbeat("old_hidden_running", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { listDesktopPwrAgentProfilesForMenu } = await import("../shell/ipc/profiles");
+      const menuProfiles = listDesktopPwrAgentProfilesForMenu(now);
+
+      expect(discoverSpy).not.toHaveBeenCalled();
+      expect(
+        menuProfiles.map((profile) => ({
+          name: profile.name,
+          active: profile.active,
+          running: profile.running ?? false,
+        })),
+      ).toEqual([
+        { name: "dev", active: true, running: false },
+        { name: "old_running", active: false, running: true },
+        { name: "old_hidden_running", active: false, running: false },
+        { name: "old_idle", active: false, running: false },
+        { name: "recent", active: false, running: false },
+      ]);
+    } finally {
+      heartbeat.stop();
+      hiddenHeartbeat.stop();
+      discoverSpy.mockRestore();
+    }
+  });
+
+  it("updates last_used when focusing an already-running profile", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    const staleIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    ensureNamedProfileExists("dev", { env });
+    ensureNamedProfileExists("work", { env });
+    fs.writeFileSync(
+      path.join(root, "profiles.toml"),
+      [
+        "[[profiles]]",
+        'name = "dev"',
+        "",
+        "[[profiles]]",
+        'name = "work"',
+        `last_used = "${staleIso}"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "dev");
+
+    const heartbeat = startProfileRuntimeHeartbeat("work", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { openDesktopPwrAgentProfile } = await import("../shell/ipc/profiles");
+      const response = await openDesktopPwrAgentProfile({ profile: "work" });
+      expect(response).toEqual({ opened: false, profile: "work", reason: "focused" });
+
+      const updated = readProfilesRegistry({ env }).profiles.find(
+        (entry) => entry.name === "work",
+      );
+      expect(updated?.last_used).toBeDefined();
+      expect(Date.parse(updated!.last_used!)).toBeGreaterThan(Date.parse(staleIso));
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
+  it("updates last_used on detached launch and triggers onProfilesChanged from PROFILES_OPEN_CHANNEL", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    const staleIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    ensureNamedProfileExists("dev", { env });
+    ensureNamedProfileExists("old_profile", { env });
+    fs.writeFileSync(
+      path.join(root, "profiles.toml"),
+      [
+        "[[profiles]]",
+        'name = "dev"',
+        "",
+        "[[profiles]]",
+        'name = "old_profile"',
+        `last_used = "${staleIso}"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "dev");
+
+    const onProfilesChanged = vi.fn();
+    const { registerProfilesIpcHandlers } = await import("../shell/ipc/profiles");
+    registerProfilesIpcHandlers({ onProfilesChanged });
+    const openHandler = ipcMainHandleMock.mock.calls.find(
+      ([channel]) => channel === PROFILES_OPEN_CHANNEL,
+    )?.[1] as
+      | ((event: unknown, request: { profile: string }) => Promise<{ opened: boolean; profile: string; reason?: string }>)
+      | undefined;
+    if (!openHandler) {
+      throw new Error("profiles:open handler was not registered");
+    }
+
+    // Active profile no-ops without triggering menu refresh.
+    await expect(openHandler({}, { profile: "dev" })).resolves.toEqual({
+      opened: false,
+      profile: "dev",
+      reason: "active",
+    });
+    expect(onProfilesChanged).not.toHaveBeenCalled();
+
+    // Detached launch stamps last_used immediately and refreshes menus.
+    await expect(openHandler({}, { profile: "old_profile" })).resolves.toEqual({
+      opened: true,
+      profile: "old_profile",
+    });
+    expect(onProfilesChanged).toHaveBeenCalledTimes(1);
+    const updated = readProfilesRegistry({ env }).profiles.find(
+      (entry) => entry.name === "old_profile",
+    );
+    expect(updated?.last_used).toBeDefined();
+    expect(Date.parse(updated!.last_used!)).toBeGreaterThan(Date.parse(staleIso));
   });
 });

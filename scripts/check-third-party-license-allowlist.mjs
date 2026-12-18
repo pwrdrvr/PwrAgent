@@ -75,7 +75,8 @@
  * which fails to parse and is reported.
  */
 
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -386,6 +387,142 @@ export function checkThirdPartyLicenseAllowlist({ productionRecords = [], allRec
   ].sort((a, b) => a.localeCompare(b));
 }
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const VENDORED_NERD_FONT_PATH = join(
+  REPO_ROOT,
+  "apps/desktop/src/renderer/src/assets/fonts/SymbolsNerdFontMono-Regular.ttf",
+);
+
+/**
+ * Per-icon-set SPDX licenses allowed in the vendored `SymbolsNerdFontMono-Regular.ttf`
+ * subset. Non-allowlisted upstream Nerd Font sets (Codicons CC BY 4.0, Font Awesome
+ * CC BY 4.0, Font Logos unlicensed, Pomicons OFL-1.1 RFN, Weather Icons OFL-1.1)
+ * must stay excluded from the bundled binary.
+ */
+export const VENDORED_NERD_FONT_SET_LICENSES = Object.freeze({
+  iec: "MIT",
+  uni2630: "MIT",
+  uni276C: "MIT",
+  uni276D: "MIT",
+  uni276E: "MIT",
+  uni276F: "MIT",
+  uni2770: "MIT",
+  uni2771: "MIT",
+  oct: "MIT",
+  pl: "MIT",
+  ple: "MIT",
+  fae: "MIT",
+  custom: "MIT",
+  seti: "MIT",
+  indentation: "MIT",
+  dev: "MIT",
+  extra: "MIT",
+  md: "Apache-2.0",
+});
+
+/**
+ * Inspects the bundled Nerd Font binary's `cmap` (format 12) and `post` (v2.0)
+ * tables so every mapped glyph is gated against `ALLOWED_LICENSE_IDS`.
+ */
+export function checkVendoredNerdFontSubset(fontPath = VENDORED_NERD_FONT_PATH) {
+  const failures = [];
+  let buf;
+  try {
+    buf = readFileSync(fontPath);
+  } catch (error) {
+    return [`vendored terminal symbol font could not be read (${fontPath}): ${error.message}`];
+  }
+
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const numTables = dv.getUint16(4);
+  const tables = new Map();
+  for (let i = 0; i < numTables; i += 1) {
+    const off = 12 + i * 16;
+    tables.set(buf.toString("ascii", off, off + 4), {
+      offset: dv.getUint32(off + 8),
+      length: dv.getUint32(off + 12),
+    });
+  }
+  const postTable = tables.get("post");
+  const cmapTable = tables.get("cmap");
+  if (!postTable || !cmapTable) {
+    return [`vendored terminal symbol font ${fontPath} is missing required post/cmap tables`];
+  }
+  if (dv.getUint32(postTable.offset) !== 0x00020000) {
+    return [`vendored terminal symbol font ${fontPath} must retain post v2.0 glyph names for license auditing`];
+  }
+
+  const numGlyphs = dv.getUint16(postTable.offset + 32);
+  const nameIndices = new Array(numGlyphs);
+  for (let i = 0; i < numGlyphs; i += 1) {
+    nameIndices[i] = dv.getUint16(postTable.offset + 34 + i * 2);
+  }
+  const customNames = [];
+  let p = postTable.offset + 34 + numGlyphs * 2;
+  const postEnd = postTable.offset + postTable.length;
+  while (p < postEnd) {
+    const len = buf[p++];
+    customNames.push(buf.toString("ascii", p, p + len));
+    p += len;
+  }
+
+  const numSubtables = dv.getUint16(cmapTable.offset + 2);
+  let format12Offset = -1;
+  for (let i = 0; i < numSubtables; i += 1) {
+    const subOff = dv.getUint32(cmapTable.offset + 4 + i * 8 + 4);
+    if (dv.getUint16(cmapTable.offset + subOff) === 12) {
+      format12Offset = cmapTable.offset + subOff;
+      break;
+    }
+  }
+  if (format12Offset < 0) {
+    return [`vendored terminal symbol font ${fontPath} is missing cmap format 12 subtable`];
+  }
+
+  const nGroups = dv.getUint32(format12Offset + 12);
+  let mappedGlyphs = 0;
+  const disallowedSets = new Map();
+  const checkedSets = new Set();
+
+  for (let i = 0; i < nGroups; i += 1) {
+    const startChar = dv.getUint32(format12Offset + 16 + i * 12);
+    const endChar = dv.getUint32(format12Offset + 20 + i * 12);
+    const startGlyphId = dv.getUint32(format12Offset + 24 + i * 12);
+    for (let cp = startChar; cp <= endChar; cp += 1) {
+      mappedGlyphs += 1;
+      const gid = startGlyphId + (cp - startChar);
+      const nameIdx = nameIndices[gid];
+      const glyphName = nameIdx !== undefined && nameIdx >= 258
+        ? (customNames[nameIdx - 258] ?? `gid_${gid}`)
+        : `std_${nameIdx}`;
+      const prefix = glyphName.includes("-") ? glyphName.split("-")[0] : glyphName;
+      const declaredLicense = VENDORED_NERD_FONT_SET_LICENSES[prefix];
+      if (!declaredLicense) {
+        disallowedSets.set(prefix, (disallowedSets.get(prefix) ?? 0) + 1);
+        continue;
+      }
+      if (!checkedSets.has(prefix)) {
+        checkedSets.add(prefix);
+        if (!evaluateSpdxExpression(declaredLicense, isPermissive)) {
+          failures.push(
+            `vendored terminal symbol font set "${prefix}" declares "${declaredLicense}", which is not on ALLOWED_LICENSE_IDS`,
+          );
+        }
+      }
+    }
+  }
+
+  if (mappedGlyphs === 0) {
+    failures.push(`vendored terminal symbol font ${fontPath} mapped zero glyphs`);
+  }
+  for (const [prefix, count] of Array.from(disallowedSets.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    failures.push(
+      `vendored terminal symbol font contains ${count} glyph(s) from non-allowlisted icon set "${prefix}"`,
+    );
+  }
+  return failures;
+}
+
 function main() {
   // Two reports for the same reason the generator takes two: the production
   // tree, plus the `all` tree that Electron (a devDependency that ships) is
@@ -396,6 +533,7 @@ function main() {
   const failures = [
     ...checkSurfaceCoverage({ productionRecords, allRecords }),
     ...checkThirdPartyLicenseAllowlist({ productionRecords, allRecords }),
+    ...checkVendoredNerdFontSubset(),
   ];
 
   if (failures.length > 0) {

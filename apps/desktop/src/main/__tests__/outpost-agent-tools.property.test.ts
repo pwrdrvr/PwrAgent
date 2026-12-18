@@ -26,7 +26,7 @@ function fullCatalog() {
     taskMonitorHandler: stub, threadInspectionHandler: stub, forgeReadHandler: stub,
     forgePrToolHandler: stub, threadOrchestrationHandler: stub, tokenMiserStore: {} as never,
     starMapHandler: stub, threadTodoHandler: stub,
-  }, { taskMonitorRole: "all" })), true);
+  }, { taskMonitorRole: "all" })));
 }
 function names(specs: readonly unknown[]): string[] {
   return specs.flatMap((spec) => {
@@ -38,12 +38,12 @@ function names(specs: readonly unknown[]): string[] {
 }
 
 const catalogNames = names(fullCatalog());
-const allowlist = agentToolAllowlistForRole("contained")!;
+const allowlist = agentToolAllowlistForRole("contained", true)!;
 const toolName = fc.oneof(fc.constantFrom(...catalogNames.map((name) => name.split("/").at(-1)!)), fc.string({ minLength: 1 }));
 const namespaceName = fc.oneof(fc.constant(PWRAGENT_TOOL_NAMESPACE), fc.string({ minLength: 1 }));
 
 describe("Outpost agent tool allowlist", () => {
-  it("is the grant every contained member runs, and names only tools the catalogs define", () => {
+  it("is the grant a contained Outpost runs, and names only tools the catalogs define", () => {
     expect(allowlist).toEqual(OUTPOST_AGENT_TOOL_ALLOWLIST);
     // A renamed tool would otherwise silently drop out of the grant.
     for (const name of allowlist) expect(catalogNames).toContain(name);

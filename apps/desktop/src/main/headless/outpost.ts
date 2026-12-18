@@ -22,9 +22,39 @@ export async function prepareOutpostProfile(profile: string): Promise<void> {
 export async function handleOutpostCommand(services: Services, method: string, params: Record<string, unknown>): Promise<unknown> {
   const { registry, federationRuntime: federation, settings } = services;
   switch (method) {
-    case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(), federation: await federation.health() };
-    case "list": return registry.listThreads({ backend: "codex", callerReason: "outpost-cli", enrichDirectories: false, ...params });
+    case "status": return { codex: await settings.resolveCodexCommand(), backends: await registry.listBackends(),
+      federation: await federation.health(), ...federation.localOutpostHostPolicy() };
+    case "list": return registry.listThreads({ callerReason: "outpost-cli", enrichDirectories: false, ...params });
     case "show": return registry.readThread(params as Parameters<typeof registry.readThread>[0]);
+    case "factory-admission": {
+      if (!services.factoryAdmission) throw new Error("Factory requires an active owner profile.");
+      return services.factoryAdmission.command(params);
+    }
+    case "factory-review": {
+      if (!services.factoryBranchReview) throw new Error("Factory review requires an active owner profile.");
+      return services.factoryBranchReview.command(params);
+    }
+    case "factory-scaling": {
+      if (!services.factoryScaling) throw new Error("Factory requires an active owner profile.");
+      return services.factoryScaling(params);
+    }
+    case "factory-publication": {
+      if (!services.factoryPublication) throw new Error("Factory publication requires the operator's active owner profile.");
+      return services.factoryPublication(params);
+    }
+    case "factory-landing": {
+      if (!services.factoryLanding) throw new Error("Factory landing requires the operator's active owner profile.");
+      return services.factoryLanding(params);
+    }
+    case "factory-standing": {
+      if (!services.factoryStanding) throw new Error("Factory standing authority requires the operator's active owner profile.");
+      return services.factoryStanding.command(params);
+    }
+    case "factory-autopilot": {
+      if (!services.factoryAutopilot) throw new Error("Factory Autopilot requires the operator's active owner profile.");
+      return services.factoryAutopilot.command(params);
+    }
+    case "factory-board": return services.service.readFactoryProject(params);
     case "start-thread": return registry.startThread(params as Parameters<typeof registry.startThread>[0]);
     case "register-directory": {
       // The same registration the desktop's Add Project Directory performs; the project then lists for viewers.
@@ -44,6 +74,7 @@ export async function handleOutpostCommand(services: Services, method: string, p
     case "release": return registry.releaseQueuedTurnWithDisposition(String(params.queueEntryId));
     case "interrupt": return registry.controlActiveTurn(params as Parameters<typeof registry.controlActiveTurn>[0]);
     case "federation-status": return federation.health();
+    case "outpost-model-proxy-status": return federation.readOutpostModelProxies();
     case "federation-join": return federation.importInvite(String(params.invite));
     case "federation-revoke": return federation.revokePeer(String(params.peer));
     case "federation-invite": {

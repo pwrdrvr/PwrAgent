@@ -126,6 +126,22 @@ describe("research run bounds are the operator's", () => {
  * approach says why it stopped.
  */
 describe("a per-worker time limit", () => {
+  it.each(["cancelled", "failed", "completed"] as const)("keeps the exact terminal outcome when a timed interrupt reports %s before replying", async (terminal) => {
+    const { service, ports, advanceTo } = world();
+    ports.stop = async (worker) => {
+      service.observeEnd(worker, worker.turnId!, { cancelled: terminal === "cancelled", failed: terminal === "failed" });
+    };
+    const { id } = await service.start(request(1, undefined, { turnMinutes: 1 }), context);
+    await advanceTo(START + MINUTE);
+    const run = service.read(id, operator);
+    const state = terminal === "cancelled" ? "stopped" : terminal === "failed" ? "failed" : "ended";
+    expect(run.approaches[0]?.state).toBe(state);
+    if (terminal === "cancelled") expect(run.approaches[0]?.note).toMatch(/per-worker time limit of 1 minute/);
+    expect(run.activeWorkers).toBe(0);
+    expect(run.events.filter(({ data }) => data.type === "worker" && data.state === state)).toHaveLength(1);
+    service.close();
+  });
+
   it("stops each worker exactly when its turn passes the limit, and only that worker", async () => {
     const scenario = fc.integer({ min: 1, max: 5 }).chain((workers) => fc.record({
       workers: fc.constant(workers),

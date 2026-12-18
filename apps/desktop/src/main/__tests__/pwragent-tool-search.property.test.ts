@@ -2,8 +2,16 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
-import { buildPwrAgentToolSearchDefinition, searchPwrAgentTools } from "../agent-tools/pwragent-tool-search";
-import { CLAUDE_MONITOR_JOB_SUGGESTION, MONITOR_JOB_SUGGESTION } from "../app-server/monitor-job-suggestion";
+import {
+  buildPwrAgentToolSearchDefinition,
+  PWRAGENT_TOOL_SEARCH_RANKED_BUDGET,
+  searchPwrAgentTools,
+} from "../agent-tools/pwragent-tool-search";
+import {
+  CLAUDE_MONITOR_JOB_SUGGESTION,
+  MONITOR_JOB_SUGGESTION,
+  TIGHT_POLLING_SUGGESTION,
+} from "../app-server/monitor-job-suggestion";
 
 const catalog: DynamicToolSpec[] = [{
   type: "namespace",
@@ -27,7 +35,28 @@ function syntheticCatalog(sizes: number[]): DynamicToolSpec[] {
 }
 
 describe("PwrAgent tool search relevance and delivery properties", () => {
-  it.each([MONITOR_JOB_SUGGESTION, CLAUDE_MONITOR_JOB_SUGGESTION])(
+  it("finds stack publishing for GitLab MR stacking and the catalog for stack reads", () => {
+    fc.assert(fc.property(
+      fc.constantFrom("MR", "MRs", "merge request", "merge requests"),
+      fc.constantFrom("", "GitLab "),
+      fc.constantFrom("stack", "stack the", "how do I stack"),
+      fc.integer({ min: 2, max: 1_000_000 }),
+      (subject, provider, action, number) => {
+        expect(searchPwrAgentTools(catalog, `${action} ${provider}${subject} !${number} on top of !1`, 1)[0]?.name)
+          .toBe("publish_stack_layer");
+        expect(searchPwrAgentTools(catalog, `list ${provider}${subject} stacks`, 1)[0]?.name).toBe("list_stacks");
+      },
+    ));
+  });
+
+  it.each(["stack MR !2 on top of !1", "stack GitLab MR !3 on top of !2"])(
+    "finds the stack publisher for %s",
+    (query) => {
+      expect(searchPwrAgentTools(catalog, query, 1)[0]?.name).toBe("publish_stack_layer");
+    },
+  );
+
+  it.each([MONITOR_JOB_SUGGESTION, TIGHT_POLLING_SUGGESTION, CLAUDE_MONITOR_JOB_SUGGESTION])(
     "presents built-in waits before offering a Job Monitor in polling guidance %#",
     (suggestion) => {
       const registration = suggestion.indexOf("manage_thread_dependencies");
@@ -121,22 +150,67 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
     expect(searchPwrAgentTools(catalog, "list threads by model").map((tool) => tool.name)).toContain("search_threads");
   });
 
-  // No tool in this catalog lists runtime models. Thread operations and
-  // registered decisions cannot answer that request, regardless of context.
-  it("abstains from unrelated tools for runtime model discovery", () => {
+  // list_instance_projects exposes each instance's available backends, models,
+  // and modelOptions. Runtime model/backend discovery must surface it without
+  // leaking unrelated thread-mutation or registered-decision schemas.
+  it("discovers list_instance_projects without unrelated tools for runtime model discovery", () => {
     fc.assert(fc.property(
-      fc.constantFrom("available", "list", "inspect available", "show available", "supported", "which available"),
-      fc.constantFrom("model", "models", "agent models", "provider models", "subscription models"),
+      fc.constantFrom("available", "list", "inspect available", "show available", "supported", "which available", "what", "check"),
+      fc.constantFrom("models", "agent models", "provider models", "subscription models", "backends", "providers", "modelOptions"),
       fc.subarray(["current", "thread", "agent", "subscription", "providers", "settings"]),
       fc.integer({ min: 1, max: 5 }),
       (action, subject, context, limit) => {
-        expect(searchPwrAgentTools(catalog, [action, subject, ...context].join(" "), limit)).toEqual([]);
+        expect(
+          searchPwrAgentTools(catalog, [action, subject, ...context].join(" "), limit).map((tool) => tool.name),
+        ).toEqual(["list_instance_projects"]);
       },
     ));
   });
 
-  it("explains the original unsupported model query without loading schemas", async () => {
-    const result = await buildPwrAgentToolSearchDefinition(catalog).dispatch({
+  it("discovers list_instance_projects for list_agent_models instead of claiming no tool exists", async () => {
+    // 2026-12-13 Rayon Codex thread asked for "Neon 4 workers", checked Codex's
+    // own list_agent_models, then searched PwrAgent tool_search("list_agent_models", limit: 1).
+    // Returning noMatchReason caused it to report Neon unavailable.
+    const definition = buildPwrAgentToolSearchDefinition(catalog);
+    const context = { backend: "codex" as const, threadId: "thread-1", transport: "codex_dynamic_tool" as const };
+    for (const args of [
+      { query: "list_agent_models", limit: 1 },
+      { query: "list_providers", limit: 3 },
+      { query: "what models can I use", limit: 1 },
+      { query: "check backends", limit: 3 },
+      { query: "available modelOptions", limit: 3 },
+      { query: "list models available providers", limit: 3 },
+      { query: "inspect current thread available agent models subscription providers settings", limit: 3 },
+    ]) {
+      const result = await definition.dispatch(args, context);
+      expect(result.ok).toBe(true);
+      const text = result.contentItems?.find((item) => item.type === "inputText");
+      expect(text).toMatchObject({ type: "inputText" });
+      if (text?.type !== "inputText") throw new Error("Missing search result");
+      const parsed = JSON.parse(text.text) as { tools: Array<{ name: string }>; noMatchReason?: string };
+      expect(parsed.tools.map((tool) => tool.name)).toEqual(["list_instance_projects"]);
+      expect(parsed.noMatchReason).toBeUndefined();
+    }
+  });
+
+  // When a catalog genuinely omits every model/backend discovery tool,
+  // thread operations and registered decisions must still be filtered out.
+  it("abstains from unrelated tools when no model discovery tool is in the catalog", async () => {
+    const withoutModelDiscovery: DynamicToolSpec[] = catalog.map((spec) =>
+      spec.type === "namespace"
+        ? { ...spec, tools: spec.tools.filter((tool) => tool.name !== "list_instance_projects") }
+        : spec,
+    );
+    fc.assert(fc.property(
+      fc.constantFrom("available", "list", "inspect available", "show available", "supported", "which available", "what", "check"),
+      fc.constantFrom("models", "agent models", "provider models", "subscription models", "backends", "providers", "modelOptions"),
+      fc.subarray(["current", "thread", "agent", "subscription", "providers", "settings"]),
+      fc.integer({ min: 1, max: 5 }),
+      (action, subject, context, limit) => {
+        expect(searchPwrAgentTools(withoutModelDiscovery, [action, subject, ...context].join(" "), limit)).toEqual([]);
+      },
+    ));
+    const result = await buildPwrAgentToolSearchDefinition(withoutModelDiscovery).dispatch({
       query: "inspect current thread available agent models subscription providers settings",
       limit: 3,
     }, { backend: "codex", threadId: "thread-1", transport: "codex_dynamic_tool" });
@@ -155,7 +229,9 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
       description: "List available runtime models and subscription providers.",
       inputSchema: { type: "object" },
     };
-    const extended = catalog.map((spec) => spec.type === "namespace" ? { ...spec, tools: [...spec.tools, tool] } : spec);
+    const extended = catalog.map((spec) => spec.type === "namespace"
+      ? { ...spec, tools: [...spec.tools.filter((item) => item.name !== "list_instance_projects"), tool] }
+      : spec);
     fc.assert(fc.property(
       fc.subarray(["current", "thread", "agent", "subscription", "providers", "settings"]),
       (context) => {
@@ -192,9 +268,51 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
   it("preserves decision discovery and model changes when those are requested", () => {
     expect(searchPwrAgentTools(catalog, "show available decision models").map((tool) => tool.name)).toContain("decisions_list");
     expect(searchPwrAgentTools(catalog, "change current thread model settings").map((tool) => tool.name)).toContain("mutate_thread");
+    expect(searchPwrAgentTools(catalog, "list github providers").map((tool) => tool.name)).not.toEqual(["list_instance_projects"]);
+    expect(searchPwrAgentTools(catalog, "check pull request provider availability").map((tool) => tool.name)).toContain("check_thread_pull_request_status");
+    expect(searchPwrAgentTools(catalog, "list pr providers").map((tool) => tool.name))
+      .toEqual(expect.arrayContaining([expect.stringMatching(/^list_pull_request/)]));
+    expect(searchPwrAgentTools(catalog, "list pull requests provider").map((tool) => tool.name)).toContain("list_pull_requests");
+    expect(searchPwrAgentTools(catalog, "list ci providers").map((tool) => tool.name)).toContain("list_ci_runs");
+    expect(searchPwrAgentTools(catalog, "list mcp providers").map((tool) => tool.name)).toContain("manage_mcp_connections");
+    const checkoutCatalog: DynamicToolSpec[] = [{
+      type: "namespace",
+      name: "pwragent",
+      description: "PwrAgent",
+      tools: resolveAgentToolCatalogs({ checkoutHandler: (async () => ({ ok: true as const, data: {} })) as never })
+        .flatMap((entry) => entry.dynamicTools.flatMap((spec) => spec.type === "namespace" ? spec.tools : [])),
+    }];
+    expect(searchPwrAgentTools(checkoutCatalog, "list checkout providers").map((tool) => tool.name)).toContain("resource_checkout_discover");
+    expect(searchPwrAgentTools(catalog, "list machines load and backends").map((tool) => tool.name))
+      .toEqual(expect.arrayContaining(["list_federation_instances", "list_instance_projects"]));
+    expect(searchPwrAgentTools(catalog, "discover local machines, their load, projects, and available backends/models").map((tool) => tool.name))
+      .toEqual(expect.arrayContaining(["list_federation_instances", "list_instance_projects"]));
   });
 
-  // Ranked results have an 8,000-character JSON budget. A single oversized
+  it("keeps ranked search property reads linear in catalog size and schema reads bounded by limit", () => {
+    const count = 240;
+    let nameReads = 0;
+    let descriptionReads = 0;
+    let inputSchemaReads = 0;
+    const fixture: DynamicToolSpec[] = [{
+      type: "namespace",
+      name: "pwragent",
+      description: "Fixture",
+      tools: Array.from({ length: count }, (_, index) => ({
+        type: "function" as const,
+        get name() { nameReads++; return `inspect_widget_${index}`; },
+        get description() { descriptionReads++; return `Inspect widget ${index} across workspaces.`; },
+        get inputSchema() { inputSchemaReads++; return { type: "object" }; },
+      })),
+    }];
+    const results = searchPwrAgentTools(fixture, "inspect widget workspaces", 5);
+    expect(results).toHaveLength(5);
+    expect(nameReads).toBeLessThanOrEqual(4 * count);
+    expect(descriptionReads).toBeLessThanOrEqual(count + 5);
+    expect(inputSchemaReads).toBeLessThanOrEqual(5);
+  });
+
+  // Ranked results have a bounded JSON budget. A single oversized
   // definition remains callable; further candidates cannot make it larger.
   it("bounds ranked output without truncating any returned definition", () => {
     fc.assert(fc.property(
@@ -203,7 +321,9 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
         const source = syntheticCatalog(sizes);
         const results = searchPwrAgentTools(source, "inspect item", 5);
         expect(results.length).toBeGreaterThan(0);
-        if (results.length > 1) expect(JSON.stringify({ tools: results }).length).toBeLessThanOrEqual(8_000);
+        if (results.length > 1) {
+          expect(JSON.stringify({ tools: results }).length).toBeLessThanOrEqual(PWRAGENT_TOOL_SEARCH_RANKED_BUDGET);
+        }
         for (const result of results) {
           const index = Number(result.name.split("_").at(-1));
           expect(result.inputSchema).toEqual({ type: "object", description: "x".repeat(sizes[index]) });
@@ -213,7 +333,7 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
   });
 
   it("excludes the next ranked definition when it would exceed the budget by one character", () => {
-    fc.assert(fc.property(fc.integer({ min: 500, max: 3_500 }), (firstSize) => {
+    fc.assert(fc.property(fc.integer({ min: 500, max: 2_500 }), (firstSize) => {
       const definitions = [firstSize, 0].map((size, index) => ({
         namespace: "pwragent",
         name: `inspect_item_${index}`,
@@ -221,7 +341,7 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
         description: "Inspect an item.",
         inputSchema: { type: "object", description: "x".repeat(size) },
       }), { numRuns: 32 });
-      const secondSize = 8_001 - JSON.stringify({ tools: definitions }).length;
+      const secondSize = PWRAGENT_TOOL_SEARCH_RANKED_BUDGET + 1 - JSON.stringify({ tools: definitions }).length;
       const results = searchPwrAgentTools(syntheticCatalog([firstSize, secondSize]), "inspect item", 5);
       expect(results).toEqual([definitions[0]]);
     }), { numRuns: 32 });

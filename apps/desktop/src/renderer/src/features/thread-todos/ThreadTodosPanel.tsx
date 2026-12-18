@@ -5,6 +5,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentType,
@@ -20,6 +21,10 @@ import {
   THREAD_TODO_RESOLUTION_RESULTS,
   threadTodoItemProgress,
 } from "@pwragent/shared/contracts/thread-todos";
+import {
+  partitionThreadTodosByStaleness,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 import { codexAsyncQuestionItemId } from "@pwragent/shared/codex-async-questions";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
@@ -34,12 +39,20 @@ import { ThreadTodoCard, formatTodoAge, type ThreadTodoReviewSetup } from "./Thr
 import { threadTodoCiApprovals, threadTodoCiApprovalTitle } from "./thread-todo-ci-approval";
 import type { ThreadTodoDoHereOptions, ThreadTodoResolveOptions, ThreadTodosView } from "./thread-todos-view";
 import { keepBusyThreadTodos } from "./busy-thread-todos";
-import { consumeThreadTodoReveal, type ThreadTodoRevealRequest } from "./thread-todo-reveal";
+import {
+  consumeThreadTodoReveal,
+  isThreadTodoRevealPending,
+  type ThreadTodoRevealRequest,
+} from "./thread-todo-reveal";
 import { operatorWaitMatchesFilter, threadTodoMatchesFilter, type ThreadTodoFilter } from "./thread-todo-filters";
 import { tooltipHandlers, useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useCloseOnOutsidePointer } from "./TodoFactMenu";
 import { isNavigationBusy } from "../../../../shared/navigation-ipc-result";
+import { StaleTodosTray } from "./StaleTodosTray";
+import { useStaleTodoKeepActiveIds } from "./stale-todo-keep-active";
+
+const EMPTY_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 
 export type ThreadTodoScope = "thread" | "project" | "all";
 
@@ -111,7 +124,7 @@ export type ThreadTodosPanelProps = {
   projectKey?: string;
   /** Owner of the selected project; absent for this instance. */
   projectOwner?: FederationRemoteTarget;
-  onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+  onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
   reviewSetup?: ThreadTodoReviewSetup;
   onDoHere?: (
     todo: ThreadTodo,
@@ -138,9 +151,17 @@ export type ThreadTodosPanelProps = {
  * as the panel is open, so the operator can still tell what was new.
  */
 export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
-  const { view, threadKey, projectKey } = props;
-  const [scope, setScopeState] = useState<ThreadTodoScope>(rememberedScope);
-  const [collapsed, setCollapsedState] = useState<ReadonlySet<string>>(() => new Set(rememberedCollapsed));
+  const { view, threadKey, projectKey, revealRequest } = props;
+  const revealPendingForThread = isThreadTodoRevealPending(revealRequest, "rail", threadKey);
+  const revealPendingForRail = isThreadTodoRevealPending(revealRequest, "rail");
+  const [scope, setScopeState] = useState<ThreadTodoScope>(() =>
+    revealPendingForThread ? "thread" : rememberedScope,
+  );
+  const [collapsed, setCollapsedState] = useState<ReadonlySet<string>>(() => {
+    const next = new Set(rememberedCollapsed);
+    if (revealPendingForThread) next.delete(collapseKey("thread", threadKey));
+    return next;
+  });
   const setCollapsed = useCallback((keys: readonly string[], fold: boolean): void => {
     for (const key of keys) {
       if (fold) rememberedCollapsed.add(key);
@@ -151,6 +172,11 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   const [groupMenu, setGroupMenu] = useState<{ x: number; y: number }>();
   const [showResolved, setShowResolved] = useState(false);
   const [actionError, setActionError] = useState<string>();
+  const [staleBusy, setStaleBusy] = useState(false);
+  const [staleError, setStaleError] = useState<string>();
+  const localKeepActive = useStaleTodoKeepActiveIds();
+  const effectiveKeepActiveIds = view.keepActiveIds ?? localKeepActive.keepActiveIds;
+  const markKeepActive = view.keepActive ?? ((todo: ThreadTodo) => localKeepActive.markKeepActive(todo.id));
   // A Done-list owner failure, apart from card actions so neither clears
   // the other.
   const [listingError, setListingError] = useState<string>();
@@ -166,13 +192,13 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     rememberedScope = next;
     setScopeState(next);
   };
-  // The chip names one thread, so its cards show under the Thread lens.
-  const revealRequest = props.revealRequest;
+  // The chip names one thread, so its open items show under the Thread lens.
   useEffect(() => {
-    if (!consumeThreadTodoReveal(revealRequest, threadKey)) return;
+    if (!consumeThreadTodoReveal(revealRequest, threadKey, "rail")) return;
     rememberedScope = "thread";
     setScopeState("thread");
-    // The chip asked to see these cards; a folded group would hide them.
+    setShowResolved(false);
+    // The chip asked to see these items; a folded group would hide them.
     setCollapsed([collapseKey("thread", threadKey)], false);
   }, [revealRequest, threadKey, setCollapsed]);
 
@@ -235,14 +261,61 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
         return true;
     }
   };
+  const stalenessPartition = useMemo(() => {
+    if (view.staleEntries && view.staleIds) {
+      const active = view.staleIds.size === 0
+        ? view.open
+        : view.open.filter((todo) => !view.staleIds!.has(todo.id));
+      return { active, stale: view.staleEntries };
+    }
+    return partitionThreadTodosByStaleness(
+      view.open,
+      view.threadStalenessByKey ?? EMPTY_STALENESS_MAP,
+      { now: Date.now(), keepActiveIds: effectiveKeepActiveIds },
+    );
+  }, [effectiveKeepActiveIds, view.open, view.staleEntries, view.staleIds, view.threadStalenessByKey]);
+
   const openItemsIn = (lens: ThreadTodoScope): PanelItem[] => [
     ...view.waits
       .filter((wait) => waitInScope(wait, lens) && operatorWaitMatchesFilter(wait, props.filter))
       .map((wait): PanelItem => ({ type: "wait", key: wait.key, wait })),
-    ...view.open
+    ...stalenessPartition.active
       .filter((todo) => todoInScope(todo, lens) && threadTodoMatchesFilter(todo, props.filter))
       .map((todo): PanelItem => ({ type: "todo", key: operatorTodoItemKey(todo.id), todo })),
   ];
+  const scopedStaleEntries = useMemo(
+    () => stalenessPartition.stale.filter(
+      ({ todo }) => todoInScope(todo, activeScope) && threadTodoMatchesFilter(todo, props.filter),
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stalenessPartition.stale, activeScope, props.filter, threadKey, projectKey, props.projectOwner?.instanceId],
+  );
+  const handleTidyAllStale = useCallback(async () => {
+    if (scopedStaleEntries.length === 0) return;
+    setStaleBusy(true);
+    setStaleError(undefined);
+    try {
+      const batchItems = scopedStaleEntries.map(({ todo, assessment }) => ({
+        id: todo.id,
+        status: assessment.suggestedResolution,
+        allowOpenItems: true,
+      }));
+      if (view.resolveBatch) {
+        const result = await view.resolveBatch(batchItems);
+        if (result.failed?.length) {
+          setStaleError(`Could not tidy ${result.failed.length} ${result.failed.length === 1 ? "card" : "cards"}: ${result.failed[0]!.error}`);
+        }
+      } else {
+        for (const { todo, assessment } of scopedStaleEntries) {
+          await view.resolve(todo, assessment.suggestedResolution, undefined, { allowOpenItems: true });
+        }
+      }
+    } catch (error) {
+      setStaleError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStaleBusy(false);
+    }
+  }, [scopedStaleEntries, view]);
   const items: PanelItem[] | undefined = showResolved
     ? resolved
       ?.filter((todo) => todoInScope(todo, activeScope) && threadTodoMatchesFilter(todo, props.filter))
@@ -253,8 +326,13 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
 
   // Rows on screen in a focused window are seen. The panel is mounted only
   // while the rail shows it, so being rendered here is being on screen. A
-  // folded group's rows are not, so they stay unread until it opens.
-  const unseenKeys = showResolved || !groups
+  // folded group's rows are not, so they stay unread until it opens. Hold off
+  // while a rail-targeted reveal is still settling onto its target thread and
+  // Thread lens so off-thread items are never marked seen on an intermediate
+  // Project/All or previous-thread render.
+  const awaitingRevealSettle = revealPendingForRail
+    && (activeScope !== "thread" || revealRequest?.threadKey !== threadKey || showResolved);
+  const unseenKeys = showResolved || awaitingRevealSettle || !groups
     ? []
     : groups
       .filter((group) => !isCollapsed(group))
@@ -408,7 +486,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
           {!groups ? (
             <p className="context-empty">Loading to-dos…</p>
           ) : groups.length === 0 ? (
-            <p className="context-empty">{emptyText}</p>
+            scopedStaleEntries.length > 0 && !showResolved ? null : <p className="context-empty">{emptyText}</p>
           ) : (
             groups.map((group, index) => {
               const folded = isCollapsed(group);
@@ -598,6 +676,30 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
               );
             })
           )}
+          {!showResolved && scopedStaleEntries.length > 0 ? (
+            <StaleTodosTray
+              entries={scopedStaleEntries}
+              busy={staleBusy}
+              error={staleError}
+              testId="stale-todos-tray"
+              getThreadTitle={(todo) => (threadTodoThreadKey(todo) === threadKey ? undefined : view.threadTitle(todo))}
+              onTidyAll={() => void handleTidyAllStale()}
+              onMarkDone={(todo) => {
+                setStaleError(undefined);
+                void view.resolve(todo, "done", undefined, { allowOpenItems: true }).catch((error: unknown) => {
+                  setStaleError(error instanceof Error ? error.message : String(error));
+                });
+              }}
+              onDismiss={(todo) => {
+                setStaleError(undefined);
+                void view.resolve(todo, "dismissed").catch((error: unknown) => {
+                  setStaleError(error instanceof Error ? error.message : String(error));
+                });
+              }}
+              onKeepActive={(todo) => markKeepActive(todo)}
+              onOpenThread={(todo) => view.openThread(todo)}
+            />
+          ) : null}
         </div>
         {unavailableInstances.length > 0 ? (
           <footer className="thread-todos-panel__footnote">
@@ -870,17 +972,29 @@ function groupItems(
  */
 function nameMachinesOnSharedTitles(groups: TodoGroup[], view: ThreadTodosView): void {
   const byTitle = new Map<string, TodoGroup[]>();
-  for (const group of groups) byTitle.set(group.title, [...(byTitle.get(group.title) ?? []), group]);
+  for (const group of groups) {
+    const bucket = byTitle.get(group.title);
+    if (bucket) bucket.push(group);
+    else byTitle.set(group.title, [group]);
+  }
+  let instanceLabels: Map<string, string> | undefined;
   for (const shared of byTitle.values()) {
     if (shared.length < 2) continue;
+    const ownerCounts = new Map<string | undefined, number>();
     for (const group of shared) {
-      const others = shared.filter((other) => other !== group);
-      const machine = others.some((other) => other.ownerInstanceId !== group.ownerInstanceId)
+      ownerCounts.set(group.ownerInstanceId, (ownerCounts.get(group.ownerInstanceId) ?? 0) + 1);
+    }
+    const hasMultipleMachines = ownerCounts.size > 1;
+    if (hasMultipleMachines && !instanceLabels) {
+      instanceLabels = new Map(view.instances.map((instance) => [instance.instanceId, instance.label]));
+    }
+    for (const group of shared) {
+      const machine = hasMultipleMachines
         ? group.ownerInstanceId
-          ? view.instances.find((instance) => instance.instanceId === group.ownerInstanceId)?.label
+          ? instanceLabels?.get(group.ownerInstanceId)
           : view.localMachine?.label
         : undefined;
-      const directory = others.some((other) => other.ownerInstanceId === group.ownerInstanceId)
+      const directory = (ownerCounts.get(group.ownerInstanceId) ?? 0) > 1
         ? directoryTail(group.path)
         : undefined;
       const suffix = [machine, directory].filter(Boolean).join(" · ");

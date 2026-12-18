@@ -1,3 +1,5 @@
+import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
+import type { AppServerThreadPlanStep } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import fc from "fast-check";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
@@ -50,13 +52,15 @@ import {
 } from "../storage/desktop-overlay-store";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import { FederationStore } from "../storage/federation-store";
 import {
   measureSqliteWrites,
   resetSqliteWriteMetrics,
   SQLITE_WRITE_METRICS_ENV,
 } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents } from "../shell/renderer-agent-event-delivery";
 import {
   FEDERATION_PEER_UNAVAILABLE_ERROR_CODE,
   FederationPeerUnavailableError,
@@ -65,7 +69,9 @@ import { FederationRouter } from "../federation/federation-router";
 import type { FederationGatewayConnection } from "../federation/federation-transport";
 import { replacementPages } from "../federation/federation-replacement-pages";
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
+import { RemoteTurnWatches, remoteTurnHint } from "../app-server/thread-dependency-remote-turns";
 import { appendPeerDependents, collectPeerActiveDependencies } from "../app-server/thread-dependencies-federation";
+import * as containment from "../member-containment";
 import * as appState from "../state/app-state";
 import * as navigationQuerySource from "../app-server/navigation-query-source";
 import * as directoryRegistration from "../app-server/directory-registration-service";
@@ -82,17 +88,20 @@ vi.mock("../acp/acp-instance-discovery", async (importOriginal) => ({
 }));
 
 type RuntimeHarness = {
+  localEventStream: { flush: () => void; push(event: AgentEvent): void };
+  removeEventSubscriptionsForPeer: (peerId: string) => void;
   router?: FederationRouter;
   receiveEnvelope: (
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
   ) => Promise<void>;
-  applyPeerDirectory: (envelope: FederationProtocolEnvelope) => boolean;
+  applyPeerDirectory: (envelope: FederationProtocolEnvelope, sourcePeerId?: string) => boolean;
   applyEventSubscription: (
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
   ) => boolean;
   forwardLocalBackendEvent: (event: AgentEvent) => void;
+  relaySubscribedBackendEvent: (envelope: FederationProtocolEnvelope, sourcePeerId: string, eventClass: FederationEventClass) => boolean;
   hydrateLiveThreadMessageOrigin: (event: AgentEvent) => AgentEvent;
   broadcastStarMapArrangement: (
     entries: StarMapArrangementEntry[],
@@ -117,6 +126,7 @@ type RuntimeHarness = {
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
   ) => boolean;
+  rpcByPeer: Map<FederationInstanceId, FederationRpcEndpoint>;
   publishRemotePtyStreamEvent: (
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
@@ -138,7 +148,8 @@ type RuntimeHarness = {
     notifyPeerConnected: (peerId: FederationInstanceId) => void;
     notifyPeerDisconnected: (peerId: FederationInstanceId) => void;
   };
-  onPeerStatusChanged: (listener: () => void) => () => void;
+  onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
+  onPeerLabelsChanged: DesktopFederationRuntime["onPeerLabelsChanged"];
   recordClientConnection: (params: {
     gatewayInstanceId: FederationInstanceId;
     gatewayUrl: string;
@@ -252,6 +263,7 @@ type RuntimeHarness = {
     id: FederationInstanceId;
     label?: string;
     role?: "gateway" | "client" | "dual";
+    permissionRole?: FederationPeerSummary["permissionRole"];
     status: string;
     capabilities?: FederationCapability[];
   }>;
@@ -306,6 +318,166 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it("admits streaming work only while a subscriber selects the emitting thread", () => {
+    const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    owner.localInstanceId = "owner";
+    owner.router = new FederationRouter({ localInstanceId: "owner" });
+    const subscribe = (peer: string, classes: FederationEventClass[], id?: string) => {
+      owner.router!.registerConnection(createConnection({ peerId: peer,
+        capabilities: ["event_subscriptions", "thread_navigation", "thread_detail"] }));
+      applyEventSubscription({ runtime: owner, sourceInstanceId: "owner", subscriberInstanceId: peer, eventClasses: classes,
+        threadSelection: id ? { kind: "threads", threads: [{ backend: "codex", threadId: id }] } : { kind: "all" } });
+    };
+    const emit = (id: string) => owner.forwardLocalBackendEvent({ backend: "codex", notification: {
+      method: "item/agentMessage/delta", params: { threadId: id, itemId: "item", delta: "x" },
+    } });
+    subscribe("nav", ["navigation"]);
+    const push = vi.spyOn(owner.localEventStream, "push");
+    try {
+      for (let n = 0; n < 1024; n++) emit("quiet");
+      expect(push).not.toHaveBeenCalled();
+      subscribe("detail", ["transcript"], "A");
+      subscribe("second", ["transcript"], "B");
+      emit("A"); emit("B"); emit("quiet");
+      expect(push).toHaveBeenCalledTimes(2);
+      subscribe("detail", ["navigation"]);
+      owner.removeEventSubscriptionsForPeer("second");
+      emit("A"); emit("B");
+      expect(push).toHaveBeenCalledTimes(2);
+      subscribe("all", ["transcript"]);
+      emit("quiet");
+      expect(push).toHaveBeenCalledTimes(3);
+    } finally {
+      owner.localEventStream.flush();
+    }
+  });
+
+  it("batches IPC and Federation output without SQLite writes and drains the old subscription before its replacement", async () => {
+    const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    owner.localInstanceId = "owner";
+    owner.router = new FederationRouter({ localInstanceId: "owner" });
+    const frames: FederationProtocolEnvelope[] = [];
+    owner.router.registerConnection(createConnection({ peerId: "viewer", capabilities: ["event_subscriptions", "thread_detail"],
+      sendEnvelope: (frame) => frames.push(frame) }));
+    function subscribe(fileChangeDeltaParts?: true) {
+      owner.applyEventSubscription({ id: "subscribe", kind: "notification", method: "federation.eventSubscription",
+        sourceInstanceId: "viewer", targetInstanceId: "owner", protocolVersion: 1, createdAt: 1,
+        params: { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: "s", fileChangeDeltaParts } },
+      }, "viewer");
+    }
+    const send = vi.fn();
+    const contents = { send, isDestroyed: () => false } as unknown as Electron.WebContents;
+    const base = { threadId: "thread", turnId: "turn", itemId: "item" };
+    const file = (delta: string): AgentEvent => ({ backend: "codex",
+      notification: { method: "item/fileChange/outputDelta", params: { ...base, delta } } });
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { dbPath, tempDir } = createTempStateDb("streaming-delta-");
+    const db = StateDb.open(dbPath);
+    const dbPort = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+    try {
+      subscribe();
+      frames.length = 0;
+      const { writes } = await measureSqliteWrites(() => {
+        for (let i = 0; i < 1024; i++) {
+          const event: AgentEvent = { backend: "codex",
+            notification: { method: "item/commandExecution/outputDelta", params: { ...base, delta: "x" } } };
+          owner.forwardLocalBackendEvent(event);
+          deliverRendererAgentEvent(contents, event, true);
+        }
+        const barrier: AgentEvent = { backend: "codex", notification: { method: "item/completed", params: {
+          threadId: base.threadId, turnId: base.turnId, item: { id: base.itemId, type: "commandExecution" },
+        } } };
+        owner.forwardLocalBackendEvent(barrier);
+        deliverRendererAgentEvent(contents, barrier, true);
+      });
+      expectSqliteWriteBudget({ scenario: "host-streaming-delta-burst", note: "1024 command chunks and completion across IPC and Federation", writes });
+      expect(writes).toMatchObject({ commits: 0, walCommits: 0, walBytes: 0, walSampleErrors: 0 });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(frames).toHaveLength(2);
+      expect(frames[0]).toMatchObject({ params: { stream: { sequence: 1 }, notification: { params: { delta: "x".repeat(1024) } } } });
+      frames.length = 0;
+
+      // The old viewer parses files per notification, even without newlines.
+      owner.forwardLocalBackendEvent(file("A one"));
+      owner.forwardLocalBackendEvent(file("D two"));
+      subscribe(true);
+      expect(frames.map((frame) => frame.kind === "notification" && frame.method)).toEqual([FEDERATION_BACKEND_EVENT_METHOD, FEDERATION_BACKEND_EVENT_METHOD, FEDERATION_EVENT_STREAM_METHOD]);
+      expect(frames[0]).toMatchObject({ params: { notification: file("A one").notification, stream: { sequence: 3 } } });
+      expect(frames[1]).toMatchObject({ params: { notification: file("D two").notification, stream: { sequence: 4 } } });
+      frames.length = 0;
+      owner.forwardLocalBackendEvent(file("A one"));
+      owner.forwardLocalBackendEvent(file("D two"));
+      // Removing a peer drains its last frame before its route is retired.
+      owner.removeEventSubscriptionsForPeer("viewer");
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({ params: { stream: { sequence: 1 },
+        notification: { params: { delta: "A oneD two", deltaLengths: [5, 5] } } } });
+      owner.forwardLocalBackendEvent(file("after disconnect"));
+      owner.localEventStream.flush();
+      expect(frames).toHaveLength(1);
+    } finally {
+      forgetRendererAgentEvents(contents);
+      dbPort.mockRestore();
+      db.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["base", "v1.5.2"])("delivers the quota refresh and the next transcript delta through a %s gateway on one stream", (version) => {
+    const runtime = (id: string) => {
+      const instance = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+      instance.localInstanceId = id;
+      instance.router = new FederationRouter({ localInstanceId: id });
+      return instance;
+    };
+    const viewer = runtime("viewer_one");
+    const gateway = runtime("gateway_one");
+    const owner = runtime("owner_one");
+    viewer.gatewayInstanceId = "gateway_one";
+    owner.gatewayInstanceId = "gateway_one";
+    const capabilities: FederationCapability[] = ["gateway_relay", "event_subscriptions", "thread_navigation", "thread_detail"];
+    viewer.router!.registerConnection(createConnection({ peerId: "gateway_one", capabilities,
+      sendEnvelope: envelope => gateway.applyEventSubscription(envelope, "viewer_one") }));
+    gateway.router!.registerConnection(createConnection({ peerId: "owner_one", capabilities,
+      sendEnvelope: envelope => owner.applyEventSubscription(envelope, "gateway_one") }));
+    owner.router!.registerConnection(createConnection({ peerId: "gateway_one", capabilities, sendEnvelope: envelope => {
+      if (envelope.kind === "notification" && envelope.method === FEDERATION_BACKEND_EVENT_METHOD) {
+        // Freeze the old gateways' classification for this trace. Both treated provider status
+        // as transcript. Only the base gateway knew the ACP capability notification.
+        const method = (envelope.params as AgentEvent).notification.method;
+        const navigation = method === "navigation/invalidated"
+          || (version === "base" && method === "backend/acpRuntimeCapabilities/updated");
+        gateway.relaySubscribedBackendEvent(envelope, "owner_one", navigation ? "navigation" : "transcript");
+      } else {
+        gateway.publishRemoteBackendEvent(envelope, "owner_one");
+      }
+    } }));
+    gateway.router!.registerConnection(createConnection({ peerId: "viewer_one", capabilities,
+      sendEnvelope: envelope => viewer.publishRemoteBackendEvent(envelope, "gateway_one") }));
+
+    const backend = "acp:antigravity";
+    const threadId = "selected";
+    const received: AgentEvent[] = [];
+    viewer.setAgentEventPublisher(event => received.push(event));
+    viewer.setRendererEventSubscriptions(7, "thread-view", [{ sourceInstanceId: "owner_one",
+      eventClasses: ["navigation", "transcript"], threadSelection: { kind: "threads", threads: [{ backend, threadId }] } }]);
+    const invalidate = vi.fn();
+    viewer.remoteThreadSummaryCache = { invalidate };
+    owner.forwardLocalBackendEvent({ backend, notification: { method: "backend/providerStatus/updated", params: { backend } } });
+    // Other providers retain their original classification and consume no sequence on this subscription.
+    owner.forwardLocalBackendEvent({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
+    const delta: AgentEvent = { backend, notification: { method: "item/agentMessage/delta",
+      params: { threadId, turnId: "turn", itemId: "item", delta: "next" } } };
+    owner.forwardLocalBackendEvent(delta);
+    owner.localEventStream.flush();
+    expect(received.at(-1)?.notification).toEqual(delta.notification);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(received.map(event => event.notification.method)).toEqual([
+      "federation/eventStream/changed", "backend/acpRuntimeCapabilities/updated", "item/agentMessage/delta",
+    ]);
+  });
+
   it.each([true, false])("delivers owner identity and review correlation to the viewer (sequenced=%s)", (sequenced) => {
     const viewer = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
@@ -362,23 +534,19 @@ describe("DesktopFederationRuntime", () => {
     }));
   });
 
-  it("identifies local and disconnected navigation owners and falls back to the exact peer ID", () => {
-    const settings = vi.spyOn(desktopSettingsSingleton, "getDesktopSettingsService").mockReturnValue({
-      readFederationConfig: () => ({ instanceLabel: "Fixture Desktop" }),
-    } as unknown as ReturnType<typeof desktopSettingsSingleton.getDesktopSettingsService>);
+  it("names local, disconnected and unknown navigation owners without exposing IDs", () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
     harness.localInstanceId = "pwr_local";
     const initialized = vi.spyOn(appState, "isAppStateInitialized").mockReturnValue(false);
     harness.remotePeerDirectory.set("pwr_remote", { id: "pwr_remote", label: "Fixture Laptop", status: "disconnected" });
     try {
-      expect(runtime.navigationActionOwnerLabel()).toBe("Fixture Desktop (pwr_local, local)");
+      expect(runtime.navigationActionOwnerLabel()).toBe("this machine");
       expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_remote" }))
-        .toBe("Fixture Laptop (pwr_remote)");
-      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("pwr_missing");
+        .toBe("Fixture Laptop");
+      expect(runtime.navigationActionOwnerLabel({ scope: "remote", instanceId: "pwr_missing" })).toBe("Unknown peer");
     } finally {
       initialized.mockRestore();
-      settings.mockRestore();
     }
   });
 
@@ -455,6 +623,41 @@ describe("DesktopFederationRuntime", () => {
     } finally { await runtime.stop(); }
   });
 
+  it("cancels an in-flight watch superseded by a newer view without disturbing the newer view", async () => {
+    const runtime = new DesktopFederationRuntime();
+    (runtime as unknown as RuntimeHarness).localInstanceId = "service-owner";
+    const firstList = Promise.withResolvers<never[]>();
+    const secondService = {
+      backend: "codex" as const, threadId: "thread-2", serviceId: "svc-2", ownerInstanceId: "service-owner",
+      ownerSessionId: "session", address: "127.0.0.1" as const, port: 3001, name: "Second", description: "",
+      protocol: "http" as const, createdAt: 1, expiresAt: 2,
+    };
+    vi.spyOn(runtime, "threadServices").mockReturnValue({
+      list: async (thread: { threadId: string }) => thread.threadId === "thread-1" ? await firstList.promise : [secondService],
+      leaseHolders: () => [],
+    } as never);
+    vi.spyOn(runtime as unknown as { visiblePeers: () => unknown[] }, "visiblePeers").mockReturnValue([]);
+    vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
+      remoteShells: false, portForwarding: true, filePush: false, filePull: false, filePullOutsideThreadDirectories: false,
+    });
+    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    try {
+      const watch1 = runtime.threadServiceAction(1, { action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      await runtime.threadServiceAction(1, { action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      const watch2 = await runtime.threadServiceAction(1, { action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2" });
+      expect(watch2.services).toEqual([secondService]);
+      const leaveCallsBeforeStale = leave.mock.calls.length;
+
+      firstList.resolve([]);
+      await expect(watch1).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(leave.mock.calls.length).toBe(leaveCallsBeforeStale);
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-2", backend: "codex", threadId: "thread-2" }))
+        .resolves.toMatchObject({ services: [secondService] });
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-1", backend: "codex", threadId: "thread-1" }))
+        .rejects.toThrow("Service viewer closed or changed thread.");
+    } finally { await runtime.stop(); }
+  });
+
   it("collates family pricing on the owner from its recursive membership and stored summaries", async () => {
     const threads = [
       { id: "parent", title: "Parent" },
@@ -472,8 +675,9 @@ describe("DesktopFederationRuntime", () => {
       inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0,
     }));
     const readSummaries = vi.fn(async (_threads: Array<{ backend: string; threadId: string }>) => summaries);
+    const repairTokenMiserFamilyCharges = vi.fn(async () => undefined);
     const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
-      .mockReturnValue({} as never);
+      .mockReturnValue({ repairTokenMiserFamilyCharges } as never);
     setDesktopOverlayStoreForTests({ readThreadPricingSummaries: readSummaries } as never);
     try {
       // An inbound routing field must not turn an owner read into another peer read.
@@ -484,6 +688,8 @@ describe("DesktopFederationRuntime", () => {
       expect(readSummaries).toHaveBeenCalledOnce();
       expect(readSummaries.mock.calls[0]![0].map(({ backend, threadId }) => `${backend}:${threadId}`).sort())
         .toEqual(["codex:child", "codex:grandchild", "codex:parent"]);
+      expect(repairTokenMiserFamilyCharges).toHaveBeenCalledExactlyOnceWith(readSummaries.mock.calls[0]![0]);
+      expect(repairTokenMiserFamilyCharges).toHaveBeenCalledBefore(readSummaries);
       expect(family.members.map(({ threadId, self, active, totalCostMicros }) => ({ threadId, self, active, totalCostMicros })))
         .toEqual([
           { threadId: "parent", self: true, active: false, totalCostMicros: 1_000_000 },
@@ -495,6 +701,80 @@ describe("DesktopFederationRuntime", () => {
       source.mockRestore();
       registry.mockRestore();
       resetDesktopOverlayStoreForTests();
+    }
+  });
+
+  it("archives directory members through archiveThread when removing a directory over federation", async () => {
+    const stateDb = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(stateDb);
+    setDesktopOverlayStoreForTests(overlayStore);
+    const directoryKey = "directory:/eval/remote-project";
+    await overlayStore.upsertDirectoryLaunchpad({
+      directoryKey,
+      directoryKind: "directory",
+      directoryLabel: "remote-project",
+      directoryPath: "/eval/remote-project",
+      backend: "codex",
+      workMode: "local",
+      executionMode: "default",
+      prompt: "",
+      createdAt: 1,
+      updatedAt: 1,
+      registeredAt: 1,
+    });
+    const archivedMembers = new Set<string>();
+    const archiveThread = vi.fn(async (request: { backend?: string; threadId: string }) => {
+      archivedMembers.add(`${request.backend ?? "codex"}:${request.threadId}`);
+      return { backend: (request.backend ?? "codex") as "codex", threadId: request.threadId, archivedAt: 2, cleanup: [] };
+    });
+    const publishLocalEvent = vi.fn(async () => undefined);
+    const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
+      .mockReturnValue({
+        archiveThread,
+        threadArchiveBusy: () => undefined,
+        publishLocalEvent,
+        onEvent: () => () => undefined,
+      } as never);
+    const source = vi.spyOn(await import("../app-server/navigation-query-source"), "loadLocalNavigationQueryIndex")
+      .mockImplementation(async () => {
+        const remaining = archivedMembers.has("codex:remote-thread") ? [] : ["codex:remote-thread"];
+        return {
+          threads: remaining.length
+            ? [{ id: "remote-thread", source: "codex", title: "Remote", titleSource: "derived", linkedDirectories: [], inbox: { inInbox: false }, updatedAt: 1 }]
+            : [],
+          directories: [{ key: directoryKey, kind: "directory", label: "remote-project", path: "/eval/remote-project", threadKeys: remaining, needsAttentionCount: 0 }],
+          coverage: { state: "complete" },
+        } as never;
+      });
+    const federationRuntimeModule = await import("../federation/federation-runtime");
+    federationRuntimeModule.initializeDesktopFederationRuntime();
+    const ungroup = vi.spyOn(
+      federationRuntimeModule.getDesktopFederationRuntime(),
+      "ungroupRemoteChildrenOfArchivedThread",
+    ).mockResolvedValue(undefined);
+    const { navigationDirectoryMembershipRevision } = await import("@pwragent/owner-core/navigation-query-projection");
+    const displayedMembershipRevision = navigationDirectoryMembershipRevision(directoryKey, new Set(["codex:remote-thread"]));
+    try {
+      const response = await new DesktopFederationRuntime().localBackend().removeNavigationDirectory!({
+        directoryKey,
+        archiveThreads: true,
+        displayedMembershipRevision,
+      });
+      expect(response).toEqual({ directoryKey, cleanup: [] });
+      expect(ungroup).toHaveBeenCalledExactlyOnceWith({
+        backend: "codex",
+        parentThreadId: "remote-thread",
+        expectedParent: undefined,
+      });
+      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread", refuseBusy: true });
+      expect(await overlayStore.getDirectoryLaunchpad({ directoryKey })).toBeUndefined();
+    } finally {
+      ungroup.mockRestore();
+      await federationRuntimeModule.disposeDesktopFederationRuntime();
+      source.mockRestore();
+      registry.mockRestore();
+      resetDesktopOverlayStoreForTests();
+      stateDb.close();
     }
   });
 
@@ -647,9 +927,22 @@ describe("DesktopFederationRuntime", () => {
     expect(published).toHaveBeenCalledWith(expect.objectContaining({ notification: {
       method: "federation/shutdown/changed", params: { notices: [expect.objectContaining({ label: "Test gateway" })] },
     } }));
+    // Scheduled shutdown is a temporary route loss for remote reads. Use
+    // the same classification whether the viewer or its peer is quitting.
+    const backend = runtime.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+    for (const side of ["peer", "viewer"]) {
+      if (side === "viewer") {
+        runtime.shutdown.disconnected("gateway_one");
+        runtime.shutdown.begin(Date.now() + 10_000);
+        sent.mockClear();
+      }
+      await expect(backend.listBackends()).rejects.toMatchObject({
+        code: "FEDERATION_PEER_UNAVAILABLE", instanceId: "gateway_one",
+      });
+      expect(sent).not.toHaveBeenCalled();
+    }
+    runtime.shutdown.cancel();
     const request: FederationProtocolEnvelope = { id: "request", kind: "request", method: "work", params: {}, protocolVersion: 1, sourceInstanceId: "viewer_one", createdAt: Date.now() };
-    expect(() => harness.sendEnvelopeToTarget("gateway_one", request)).toThrow("preparing to shut down");
-    runtime.shutdown.disconnected("gateway_one");
     expect(() => harness.sendEnvelopeToTarget("gateway_one", request)).not.toThrow();
     expect(sent).toHaveBeenCalledWith(request);
   });
@@ -684,8 +977,9 @@ describe("DesktopFederationRuntime", () => {
       sendEnvelope: (envelope) => {
         frames.push(envelope);
         if (dropNext) { dropNext = false; return; }
-        if (viaGateway) gateway.publishRemoteBackendEvent(envelope, "owner_one");
-        else viewer.publishRemoteBackendEvent(envelope, "owner_one");
+        const wire = structuredClone(envelope);
+        if (viaGateway) gateway.publishRemoteBackendEvent(wire, "owner_one");
+        else viewer.publishRemoteBackendEvent(wire, "owner_one");
       },
     }));
     gateway.router!.registerConnection(createConnection({
@@ -722,8 +1016,9 @@ describe("DesktopFederationRuntime", () => {
     expect(viewer.rendererWantsRemoteEvent(9, "owner_one", "transcript", delta("one"))).toBe(false);
     owner.forwardLocalBackendEvent(delta("one"));
     owner.forwardLocalBackendEvent(delta("two"));
+    owner.localEventStream.flush();
     expect(resets()).toHaveLength(1);
-    expect(published.at(-1)?.notification).toEqual(delta("two").notification);
+    expect(published.at(-1)?.notification).toEqual(delta("onetwo").notification);
     const detailSelection = { kind: "threads" as const, threads: [{ backend: "codex" as const, threadId: "thread-1" }] };
     // Selecting a different sidebar target keeps the transcript interests and
     // sequence intact, through direct and relayed connections alike.
@@ -739,8 +1034,9 @@ describe("DesktopFederationRuntime", () => {
       expect(resets()).toHaveLength(1);
     }
     owner.forwardLocalBackendEvent(delta("still-continuous"));
+    owner.localEventStream.flush();
     expect(published.at(-1)?.notification).toEqual(delta("still-continuous").notification);
-    expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 3 } } });
+    expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 2 } } });
     const duplicate = frames.at(-1)!;
     const beforeDuplicate = published.length;
     viewer.publishRemoteBackendEvent(duplicate, viaGateway ? "gateway_one" : "owner_one");
@@ -750,6 +1046,7 @@ describe("DesktopFederationRuntime", () => {
       method: "navigation/invalidated", params: { sourceMethod: "thread/started" },
     } });
     owner.forwardLocalBackendEvent(delta("after-gap"));
+    owner.localEventStream.flush();
     expect(resets()).toHaveLength(2);
     expect(invalidate.mock.calls).toEqual([["owner_one"]]);
     expect(navigationListener).toHaveBeenLastCalledWith(resets()[1]);
@@ -758,6 +1055,7 @@ describe("DesktopFederationRuntime", () => {
     expect(invalidate.mock.calls).toEqual([["owner_one"]]);
     expect(published.some((event) => "delta" in event.notification.params && event.notification.params.delta === "after-gap")).toBe(false);
     owner.forwardLocalBackendEvent(delta("recovered"));
+    owner.localEventStream.flush();
     expect(published.at(-1)?.notification).toEqual(delta("recovered").notification);
     expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 1 } } });
     const pricing: AgentEvent = {
@@ -786,11 +1084,27 @@ describe("DesktopFederationRuntime", () => {
     expect(published.at(-1)?.notification).toEqual({ method: "thread/subAgents/updated", params: { threadId: "thread-1" } });
     expect(Buffer.byteLength(JSON.stringify(frames.at(-1)))).toBeLessThan(1000);
     expect(JSON.stringify(frames.at(-1))).not.toContain("History");
+    let steps: AppServerThreadPlanStep[] = [];
+    const sendTask = (step: string) => {
+      const previous = steps;
+      steps = [...previous, { step, status: "pending" }];
+      markPlanSteps(steps, previous, { index: previous.length, remove: 0 });
+      owner.forwardLocalBackendEvent({ backend: "codex", notification: { method: "turn/plan/updated",
+        params: { threadId: "thread-1", turnId: "turn-1", plan: { steps } } } });
+      expect(published.at(-1)?.notification.params).toMatchObject({ plan: { steps } });
+    };
+    sendTask("first");
+    sendTask("second");
+    expect(frames.at(-1)).toMatchObject({ params: { planSplice: { index: 1 }, notification: {
+      params: { plan: { steps: [{ step: "second", status: "pending" }] } },
+    } } });
     // A reconnect needs catch-up even when no later event arrives to reveal
     // a missed request-user-input. Replaying the subscription supplies it.
     if (viaGateway) gateway.replayRelayedEventSubscriptions("owner_one");
     else viewer.registerGatewayConnection(viewerConnection);
     expect(resets()).toHaveLength(3);
+    sendTask("third");
+    expect(frames.at(-1)).toMatchObject({ params: { notification: { params: { plan: { steps } } } } });
     const pending: AgentEvent = {
       backend: "codex", notification: {
         method: "item/tool/requestUserInput", params: { threadId: "thread-1", requestId: "prompt-1", questions: [] },
@@ -846,7 +1160,7 @@ describe("DesktopFederationRuntime", () => {
     const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
       .mockReturnValue({} as never);
     const signals: AbortSignal[] = [];
-    const source = vi.spyOn(navigationQuerySource, "loadLocalNavigationQueryIndex").mockImplementation(({ signal }) => {
+    const source = vi.spyOn(navigationQuerySource, "loadSidebarNavigationQueryIndex").mockImplementation(({ signal }) => {
       signals.push(signal!);
       return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }));
     });
@@ -1229,7 +1543,7 @@ describe("DesktopFederationRuntime", () => {
 
       expect(materialize).toHaveBeenCalledTimes(1);
       expect(parentQuery).toHaveBeenCalledWith({ scope: "remote", instanceId: "parent-peer" }, expect.objectContaining({
-        protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 1,
+        protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 1,
         query: { kind: "exact", identities: [{ backend: "codex", threadId: "parent", ownerInstanceId: "parent-peer" }], includeAncestry: false },
       }), expect.objectContaining({ signal: expect.any(AbortSignal), deadlineAt: expect.any(Number) }));
       expect(threadFromPeer).not.toHaveBeenCalled();
@@ -1326,6 +1640,95 @@ describe("DesktopFederationRuntime", () => {
     }
   });
 
+  it("requires the current gateway's membership and negotiated checkout version for a relayed owner", () => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness;
+    harness.localInstanceId = "viewer";
+    harness.gatewayInstanceId = "gateway";
+    harness.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    harness.router = new FederationRouter({ localInstanceId: "viewer" });
+    harness.router.registerConnection({ ...createConnection({ peerId: "gateway" }), resourceCheckoutProtocol: 2 });
+    const role = vi.spyOn(containment, "localMemberRole").mockReturnValue("full");
+    const announce = (source: string, peer: Partial<FederationPeerSummary>) => {
+      harness.applyPeerDirectory({ id: "directory", kind: "notification", method: "federation.peerDirectoryPage",
+        sourceInstanceId: source, targetInstanceId: "viewer", createdAt: 1, protocolVersion: 1,
+        params: replacementPages([{ id: "owner", role: "client", status: "connected", capabilities: [], ...peer }])[0],
+      }, source);
+    };
+    try {
+      announce("downstream", { resourceCheckoutProtocol: 2 });
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      announce("gateway", {});
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      announce("gateway", { status: "disconnected" });
+      expect(runtime.resourceCheckoutPeers(["owner"]).has("owner")).toBe(false);
+      announce("gateway", { resourceCheckoutProtocol: 2, permissionRole: "full" });
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(true);
+      expect(runtime.resourceCheckoutPeers().get("owner")).toBe("connected");
+      announce("gateway", { status: "disconnected", permissionRole: "full" });
+      expect(runtime.resourceCheckoutPeers(["owner"]).get("owner")).toBe("disconnected");
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      announce("gateway", { resourceCheckoutProtocol: 2, permissionRole: "full" });
+      role.mockReturnValue("contained");
+      expect(runtime.resourceCheckoutPeers().size).toBe(0);
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      role.mockReturnValue("full");
+      announce("gateway", { resourceCheckoutProtocol: 2, permissionRole: "contained" });
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      announce("gateway", { resourceCheckoutProtocol: 2, status: "revoked" });
+      expect(runtime.resourceCheckoutPeers().has("owner")).toBe(false);
+    } finally { role.mockRestore(); }
+  });
+
+  it.each([8, 16, 32])("reuses the checkout enrollment snapshot across idle polls with %i peers", (size) => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness;
+    harness.localInstanceId = "viewer";
+    harness.router = new FederationRouter({ localInstanceId: "viewer" });
+    const getPeer = vi.fn(() => undefined);
+    const listPeers = vi.fn(() => []);
+    harness.store = () => ({ getPeer, listPeers });
+    const role = vi.spyOn(containment, "localMemberRole").mockReturnValue("full");
+    try {
+      for (let i = 0; i < size; i++) {
+        harness.router.registerConnection({ ...createConnection({ peerId: `peer-${i}` }), resourceCheckoutProtocol: 2 });
+      }
+      for (let i = 0; i < 4; i++) expect(runtime.resourceCheckoutPeers().size).toBe(size);
+      expect(getPeer.mock.calls.length + listPeers.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(runtime.resourceCheckoutPeerConnected("peer-0")).toBe(true);
+      expect(getPeer).toHaveBeenCalledWith("peer-0");
+    } finally { role.mockRestore(); }
+  });
+
+  it("drops cached checkout membership when a second connection to the profile revokes a peer", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "checkout-roster-"));
+    const file = path.join(dir, "state.db");
+    const reader = StateDb.open(file);
+    const writer = StateDb.open(file);
+    const initialized = vi.spyOn(appState, "isAppStateInitialized").mockReturnValue(true);
+    const db = vi.spyOn(appState, "getAppStateDb").mockReturnValue(reader);
+    const role = vi.spyOn(containment, "localMemberRole").mockReturnValue("full");
+    try {
+      const runtime = new DesktopFederationRuntime();
+      const harness = runtime as unknown as RuntimeHarness;
+      harness.router = new FederationRouter({ localInstanceId: "viewer" });
+      harness.router.registerConnection({ ...createConnection({ peerId: "owner" }), resourceCheckoutProtocol: 2 });
+      const store = new FederationStore(writer);
+      store.upsertPeer({ peer: { id: "owner", label: "Fixture", role: "client", status: "connected", capabilities: [] }, updatedAt: 1 });
+      expect(runtime.resourceCheckoutPeers().get("owner")).toBe("connected");
+      store.revokePeer("owner", 2);
+      expect(runtime.resourceCheckoutPeers().has("owner")).toBe(false);
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+    } finally {
+      role.mockRestore();
+      db.mockRestore();
+      initialized.mockRestore();
+      writer.close();
+      reader.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("records gateway-advertised peers for client instance health and opening", () => {
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "client_one";
@@ -1393,25 +1796,78 @@ describe("DesktopFederationRuntime", () => {
     ]);
   });
 
+  it.each([8, 16, 32])("checks sidebar delta grants for %i owners without enumerating peers", count => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness;
+    const router = new FederationRouter({ localInstanceId: "viewer" });
+    harness.router = router;
+    const capability = "navigation_page_deltas_v1";
+    const getPeer = vi.fn((id: string) => id.endsWith("-enrolled")
+      ? { label: id, status: "connected" as const, capabilities: [] } : undefined);
+    const visible = vi.spyOn(harness, "visiblePeers").mockReturnValue([]);
+    const listPeers = vi.fn(() => []);
+    const listConnections = vi.spyOn(router, "listConnections");
+    harness.store = () => ({ getPeer, listPeers });
+    for (let i = 0; i < count; i++) {
+      const id = `owner-${i}`;
+      router.registerConnection({ peerId: id, capabilities: [capability], sendEnvelope() {} });
+      for (const suffix of ["-relayed", "-enrolled"]) {
+        harness.remotePeerDirectory.set(id + suffix, { id: id + suffix, capabilities: [capability] });
+      }
+    }
+    const supports = (instanceId: string) => runtime.remoteTargetSupportsCapability({ scope: "remote", instanceId }, capability);
+    for (let i = 0; i < count; i++) expect(supports(`owner-${i}`)).toBe(true);
+    expect(visible).not.toHaveBeenCalled();
+    expect(supports("")).toBe(false);
+    expect(getPeer).not.toHaveBeenCalled();
+    for (let i = 0; i < count; i++) {
+      expect(supports(`owner-${i}-relayed`)).toBe(true);
+      expect(supports(`owner-${i}-enrolled`)).toBe(false);
+    }
+    expect(visible).not.toHaveBeenCalled();
+    expect(getPeer).toHaveBeenCalledTimes(count * 2);
+    expect(listPeers).not.toHaveBeenCalled();
+    expect(listConnections).not.toHaveBeenCalled();
+  });
+
+  it("names the peer in offline and upgrade errors while retaining its routing identity", () => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness & { shortNames: { shortLabelFor: () => string | undefined } };
+    harness.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    vi.spyOn(harness.shortNames, "shortLabelFor").mockReturnValue("Mini");
+    const target = { scope: "remote" as const, instanceId: "pwr_00000000-0000-4000-8000-000000000001" };
+    for (const status of ["disconnected", "connected"]) {
+      harness.remotePeerDirectory.set(target.instanceId, { id: target.instanceId, status, label: "Studio Computer", capabilities: [] });
+      const read = () => runtime.assertRemoteNavigationQueryProtocol(target);
+      expect(read).toThrow(/Mini/);
+      expect(read).not.toThrow(target.instanceId);
+      if (status === "disconnected") expect(read).toThrow(expect.objectContaining({
+        instanceId: target.instanceId, code: "FEDERATION_PEER_UNAVAILABLE",
+      }));
+    }
+  });
+
   it("distinguishes unavailable peers from a connected peer's negotiated navigation protocol", () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
     const target = { scope: "remote" as const, instanceId: "owner" };
-    const visible = vi.spyOn(harness, "visiblePeers").mockReturnValue([]);
+    harness.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
     expect(() => runtime.assertRemoteNavigationQueryProtocol(target)).toThrow(FederationPeerUnavailableError);
-    visible.mockReturnValue([{ id: "owner", status: "disconnected" }]);
+    harness.remotePeerDirectory.set("owner", { status: "disconnected", label: "Owner", capabilities: [] });
     expect(() => runtime.assertRemoteNavigationQueryProtocol(target)).toThrow(FederationPeerUnavailableError);
-    visible.mockReturnValue([{ id: "owner", status: "connected" }]);
-    expect(() => runtime.assertRemoteNavigationQueryProtocol(target)).toThrow(/Upgrade/);
-    visible.mockReturnValue([Object.assign({ id: "owner", status: "connected" }, { navigationQueryProtocol: 2 })]);
+    harness.remotePeerDirectory.set("owner", { status: "connected", label: "Owner", capabilities: [], navigationQueryProtocol: 2 });
     expect(() => runtime.assertRemoteNavigationQueryProtocol(target)).not.toThrow();
+    harness.router = new FederationRouter({ localInstanceId: "viewer" });
+    harness.router.registerConnection({ peerId: "owner", capabilities: [], sendEnvelope() {} });
+    expect(() => runtime.assertRemoteNavigationQueryProtocol(target)).toThrow(/Upgrade/);
   });
 
   it("never sends a viewer's owner-resolved read to a connected owner", async () => {
     const runtime = new DesktopFederationRuntime();
     const harness = runtime as unknown as RuntimeHarness;
     const target = { scope: "remote" as const, instanceId: "owner" };
-    vi.spyOn(harness, "visiblePeers").mockReturnValue([Object.assign({ id: "owner", status: "connected" }, { navigationQueryProtocol: 2 })]);
+    harness.router = new FederationRouter({ localInstanceId: "viewer" });
+    harness.router.registerConnection({ peerId: "owner", capabilities: [], navigationQueryProtocol: 2, sendEnvelope() {} });
     const remoteBackend = vi.spyOn(runtime, "remoteBackend");
     await expect(runtime.remoteNavigationQueryPage(target, { protocol: 2, consumer: "main-sidebar", inventory: "owner",
       query: { kind: "exact", identities: [{ backend: "codex", threadId: "t", ownerInstanceId: "owner" }], resolveFromOwners: true },
@@ -1479,6 +1935,32 @@ describe("DesktopFederationRuntime", () => {
     expect(runtime.visiblePeers().map((peer) => peer.id)).toEqual(peers.map((peer) => peer.id));
   });
 
+  it("publishes one complete health refresh when connected Outpost sessions or roles change in a gateway directory", () => {
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "client_one";
+    runtime.store = () => ({ getPeer: () => undefined, listPeers: () => [] });
+    const snapshots: Array<Array<FederationPeerSummary["permissionRole"]>> = [];
+    runtime.setAgentEventPublisher(event => {
+      if (event.notification.method === "federation/health/changed") {
+        snapshots.push(runtime.visiblePeers().map(peer => peer.permissionRole));
+      }
+    });
+    const directory = (lastConnectedAt: number, permissionRole: "full" | "contained"): FederationProtocolEnvelope => ({
+      id: `directory-${lastConnectedAt}`, kind: "notification", method: "federation.peerDirectoryPage",
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "client_one", createdAt: lastConnectedAt,
+      params: replacementPages(["outpost-one", "outpost-two"].map(id => ({ id, label: id, role: "client", status: "connected",
+        capabilities: ["outpost_host_policy_v1"], lastConnectedAt, permissionRole } satisfies FederationPeerSummary)))[0],
+    });
+    runtime.applyPeerDirectory(directory(100, "full"));
+    expect(snapshots).toEqual([]);
+    for (const [connectedAt, role] of [[200, "full"], [200, "contained"], [200, "full"]] as const) {
+      const count = snapshots.length;
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      runtime.applyPeerDirectory(directory(connectedAt, role));
+      expect(snapshots.slice(count)).toEqual([[role, role]]);
+    }
+  });
+
   it("publishes peer status changes after installing the full directory", () => {
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "client_one";
@@ -1541,6 +2023,9 @@ describe("DesktopFederationRuntime", () => {
       invalidate: (instanceId) => invalidated.push(instanceId),
     };
 
+    const listener = vi.fn();
+    runtime.onPeerStatusChanged(listener);
+
     runtime.publishPeerStatus(
       "owner_one",
       "disconnected",
@@ -1550,6 +2035,7 @@ describe("DesktopFederationRuntime", () => {
     runtime.publishPeerStatus("owner_one", "connected");
 
     expect(invalidated).toEqual(["owner_one", "owner_one"]);
+    expect(listener.mock.calls).toEqual([["owner_one", "disconnected"], ["owner_one", "connected"]]);
   });
 
   it.each(["thread/dependencies/updated", "federation/eventStream/changed"] as const)(
@@ -1594,10 +2080,10 @@ describe("DesktopFederationRuntime", () => {
     expect(manage).toHaveBeenCalledTimes(2);
   });
 
-  it.each([false, true])("keeps peer waits equal to their owner after navigation-only dependency events (gateway=%s)", async (viaGateway) => {
+  function dependencyPeers(viaGateway: boolean) {
     const capabilities: FederationCapability[] = [
       "gateway_relay", "thread_navigation", "navigation_snapshot_deltas", "event_subscriptions",
-      "thread_dependencies_v1", "turn_control",
+      "thread_dependencies_v1", "turn_control", "thread_detail",
     ];
     const viewer = new DesktopFederationRuntime();
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
@@ -1628,6 +2114,57 @@ describe("DesktopFederationRuntime", () => {
       peerId: "viewer_one", capabilities,
       sendEnvelope: (envelope) => harness.publishRemoteBackendEvent(envelope, "gateway_one"),
     }));
+    return { viewer, owner, harness, capabilities };
+  }
+
+  it.each(["direct-unsequenced", "direct-sequenced", "gateway-sequenced"])(
+    "routes only peer turn hints for Continue After over %s", (route) => {
+      const { viewer, owner } = dependencyPeers(route === "gateway-sequenced");
+      const target = { scope: "remote" as const, instanceId: "owner_one" };
+      const thread = { backend: "codex" as const, threadId: "worker" };
+      const watches = new RemoteTurnWatches((subscriptions) => viewer.setEventSubscriptions("continue-after-turns", subscriptions));
+      if (route !== "direct-unsequenced") {
+        viewer.setEventSubscriptions("other-window", [{ sourceInstanceId: target.instanceId,
+          eventClasses: ["transcript"], threadSelection: { kind: "threads", threads: [{ ...thread, threadId: "another" }] } }]);
+      }
+      const wait: ThreadDependency = {
+        id: "wait", backend: "codex", threadId: "consumer", status: "waiting", mode: "all", onFailure: "notify",
+        createdAt: 1, updatedAt: 1, evidence: [],
+        conditions: [{ ...thread, when: "turn_completed", target, turnId: "pinned" }],
+      };
+      watches.restore([wait]);
+      const hints: unknown[] = [];
+      viewer.onRemoteBackendEvent((event) => {
+        const hint = remoteTurnHint(event);
+        if (hint && watches.collect(hint.instanceId, hint.selection)) hints.push(hint);
+      });
+      for (const method of ["turn/completed", "turn/failed", "turn/cancelled"] as const) {
+        for (const threadId of ["another", thread.threadId]) {
+          const common = { threadId, turnId: "pinned" };
+          const notification: AgentEvent["notification"] = method === "turn/completed"
+            ? { method, params: { ...common, turn: { id: "pinned", status: "completed", output: [] } } }
+            : method === "turn/failed"
+              ? { method, params: { ...common, turn: { id: "pinned", status: "failed", error: { message: "Stopped" } } } }
+              : { method, params: { ...common, turn: { id: "pinned", status: "cancelled" } } };
+          owner.forwardLocalBackendEvent({ backend: thread.backend, notification });
+        }
+      }
+      expect(hints).toEqual(Array(3).fill({ instanceId: target.instanceId, selection: thread }));
+      const parent = { ...thread, threadId: "tray" };
+      watches.setAncestors(wait.conditions[0]!, [parent]);
+      watches.flush();
+      hints.length = 0;
+      for (const threadId of ["unrelated", parent.threadId]) {
+        owner.forwardLocalBackendEvent({ backend: parent.backend, notification: {
+          method: "thread/settled/updated", params: { threadId, settledAt: 42 },
+        } });
+      }
+      expect(hints).toEqual([{ instanceId: target.instanceId, selection: { roots: [parent] } }]);
+    },
+  );
+
+  it.each([false, true])("keeps peer waits equal to their owner after navigation-only dependency events (gateway=%s)", async (viaGateway) => {
+    const { viewer, owner, harness, capabilities } = dependencyPeers(viaGateway);
     harness.setEventSubscriptions("sidebar", [{
       sourceInstanceId: "owner_one", eventClasses: ["navigation"], threadSelection: { kind: "all" },
     }]);
@@ -2147,12 +2684,18 @@ describe("DesktopFederationRuntime", () => {
     runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "thread/start/pending", params: {
       phase: "starting", start: { startId: "local-start", backend: "codex", title: "Local start", submittedAt: 1000 },
     } } });
+    runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "factory/reviewCoverage/updated", params: {
+      projectKey: "directory:/example/aster", prKey: "github.com/northwind-labs/aster#10", prNumber: 10,
+    } } });
     runtime.forwardLocalBackendEvent({ backend: "codex", notification: { method: "thread/started", params: {
       threadId: "created-thread",
     } } });
     expect(forwarded.length).toBeGreaterThan(0);
     expect(forwarded).not.toContainEqual(expect.objectContaining({
       params: expect.objectContaining({ notification: expect.objectContaining({ method: "thread/start/pending" }) }),
+    }));
+    expect(forwarded).not.toContainEqual(expect.objectContaining({
+      params: expect.objectContaining({ notification: expect.objectContaining({ method: "factory/reviewCoverage/updated" }) }),
     }));
   });
 
@@ -2234,7 +2777,7 @@ describe("DesktopFederationRuntime", () => {
     expect(sentToTwo.map((envelope) =>
       envelope.kind === "notification" ? envelope.params : undefined
     )).toEqual([
-      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String) } },
+      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String), fileChangeDeltaParts: true, planStepChanges: true } },
       { eventClasses: [] },
     ]);
   });
@@ -2717,16 +3260,27 @@ describe("DesktopFederationRuntime", () => {
         sourceMethod: "thread/prWatches/updated", threadId: "A", automationId: undefined, runId: undefined,
       },
     });
+    // An Auto-fix-only publication still reaches sparse viewers, including
+    // old viewers that use the existing method to refresh selected detail.
+    owner.forwardLocalBackendEvent({ backend: "codex", notification: {
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: "A", ciWatchMarksChanged: false },
+    } } as AgentEvent);
+    expect(ownerFrames).toHaveLength(beforeLarge + 4);
+    expect(published.at(-1)?.notification).toMatchObject({
+      method: "navigation/invalidated", params: {
+        sourceMethod: "thread/prWatches/updated", threadId: "A", ciWatchMarksChanged: false,
+      },
+    });
     owner.forwardLocalBackendEvent({ backend: "codex", notification: {
       method: "turn/completed", params: { threadId: "B", turnId: "completed-turn", turn: { id: "completed-turn", status: "completed", output: [{ type: "text", text: hugeOutput }] } },
     } } as AgentEvent);
-    expect(ownerFrames).toHaveLength(beforeLarge + 5);
+    expect(ownerFrames).toHaveLength(beforeLarge + 6);
     expect(published.at(-1)?.notification).toMatchObject({
       method: "turn/completed", params: { threadId: "B", turnId: "completed-turn", turn: { id: "completed-turn", status: "completed", output: [{ type: "text", text: hugeOutput }] } },
     });
     viewer.setEventSubscriptions("chat", []);
     emit("item/agentMessage/delta", "B");
-    expect(ownerFrames).toHaveLength(beforeLarge + 5);
+    expect(ownerFrames).toHaveLength(beforeLarge + 6);
   });
 
   it("fails closed for missing or malformed per-class selectors", () => {
@@ -3897,6 +4451,12 @@ describe("DesktopFederationRuntime", () => {
     const published: CodexEnvironmentSetupProgressEvent[] = [];
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "gateway_one";
+    const sent: FederationProtocolEnvelope[] = [];
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "gateway_one", remoteInstanceId: "client_one",
+      sendEnvelope: (envelope) => sent.push(envelope) });
+    runtime.rpcByPeer.set("client_one", rpc);
+    const pending = rpc.request({ method: FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      params: { directoryKey: "directory:/repo/app", operationId: "operation-1" }, timeoutMs: null });
     runtime.setEnvironmentSetupProgressPublisher((event) => {
       published.push(event);
     });
@@ -3908,6 +4468,7 @@ describe("DesktopFederationRuntime", () => {
         method: FEDERATION_ENVIRONMENT_SETUP_PROGRESS_METHOD,
         params: {
           directoryKey: "directory:/repo/app",
+          operationId: "operation-1",
           environmentId: "node",
           environmentName: "Node",
           command: "pnpm install",
@@ -3927,6 +4488,7 @@ describe("DesktopFederationRuntime", () => {
     expect(published).toEqual([
       {
         directoryKey: "directory:/repo/app",
+        operationId: "operation-1",
         federationTarget: { scope: "remote", instanceId: "client_one" },
         environmentId: "node",
         environmentName: "Node",
@@ -3936,6 +4498,61 @@ describe("DesktopFederationRuntime", () => {
         at: 2_000,
       },
     ]);
+    rpc.receiveEnvelope({ id: "response", kind: "response", requestId: sent[0]!.id, result: {},
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "client_one",
+      targetInstanceId: "gateway_one", createdAt: 2_001 });
+    void pending;
+  });
+
+  it.each([
+    [FEDERATION_BACKEND_METHODS.forkThread,
+      { backend: "codex", sourceThreadId: "parent", codexEnvironmentSetupProgressKey: "fork:codex:parent:new-worktree" },
+      "fork:codex:parent:new-worktree", undefined],
+    [FEDERATION_BACKEND_METHODS.setCodexThreadEnvironment,
+      { backend: "codex", threadId: "existing" }, "thread:codex:existing", undefined],
+    [FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      { directoryKey: "directory:/repo/app", operationId: "operation-1" }, "directory:/repo/app", "operation-1"],
+    [FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      { directoryKey: "directory:/repo/app", codexEnvironmentSetupProgressKey: "launchpad:operation-2",
+        operationId: "operation-2" }, "launchpad:operation-2", "operation-2"],
+  ] as const)("accepts only in-flight setup progress for %s", (method, request, directoryKey, operationId) => {
+    const published: CodexEnvironmentSetupProgressEvent[] = [];
+    const sent: FederationProtocolEnvelope[] = [];
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "viewer_one";
+    runtime.setEnvironmentSetupProgressPublisher((event) => published.push(event));
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer_one", remoteInstanceId: "outpost",
+      sendEnvelope: (envelope) => sent.push(envelope) });
+    runtime.rpcByPeer.set("outpost", rpc);
+    const progress: CodexEnvironmentSetupProgressEvent = {
+      directoryKey, ...(operationId ? { operationId } : {}), environmentId: "node",
+      environmentName: "Node", command: "pnpm install", phase: "stdout", at: 2_000,
+    };
+    const notification = (event: CodexEnvironmentSetupProgressEvent, targetInstanceId?: string): Extract<FederationProtocolEnvelope, { kind: "notification" }> => ({
+      id: "setup", kind: "notification", method: FEDERATION_ENVIRONMENT_SETUP_PROGRESS_METHOD,
+      params: event, protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "outpost",
+      ...(targetInstanceId ? { targetInstanceId } : {}), createdAt: 2_000,
+    });
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, directoryKey: "other" }, "viewer_one"), "outpost");
+    expect(published).toEqual([]);
+
+    const pending = rpc.request({ method, params: request, timeoutMs: null });
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, directoryKey: "other" }, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, operationId: "other" }, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress({ ...notification(progress, "viewer_one"),
+      params: { ...progress, command: { text: "invalid renderer child" } } }, "outpost");
+    expect(published).toEqual([]);
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    expect(published).toEqual([{ ...progress, federationTarget: { scope: "remote", instanceId: "outpost" } }]);
+
+    rpc.receiveEnvelope({ id: "response", kind: "response", requestId: sent[0]!.id, result: {},
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "outpost",
+      targetInstanceId: "viewer_one", createdAt: 2_001 });
+    void pending;
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    expect(published).toHaveLength(1);
   });
 
   it("relays environment setup progress to the requesting sibling", () => {
@@ -5200,7 +5817,9 @@ describe("federation short names", () => {
         sendEnvelope: (envelope) => toClient.push(envelope),
       });
       const published: AgentEvent[] = [];
+      let labelChanges = 0;
       runtime.setAgentEventPublisher((event) => published.push(event));
+      runtime.onPeerLabelsChanged(() => { labelChanges += 1; });
       const snapshot: FederationProtocolEnvelope = {
         id: "short-names-1",
         kind: "notification",
@@ -5232,6 +5851,7 @@ describe("federation short names", () => {
         .toHaveLength(1);
       expect(published.filter((event) => event.notification.method === "federation/shortNames/changed"))
         .toHaveLength(1);
+      expect(labelChanges).toBe(1);
     } finally {
       db.mockRestore();
       initialized.mockRestore();

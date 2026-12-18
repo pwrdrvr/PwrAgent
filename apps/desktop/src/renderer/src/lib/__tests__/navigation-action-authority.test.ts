@@ -109,3 +109,187 @@ it("rejects changed action collections and releases their demand", async () => {
   });
   expect(releaseNavigationQuery).toHaveBeenCalledWith(getNavigationSelectedDetail.mock.calls[1]?.[1]);
 });
+
+it("fetches only page 1 of workspaceDirectories when primary-scope inline workspaceDirectories overflows to empty", async () => {
+  const releaseNavigationQuery = vi.fn(async () => undefined);
+  const primaryDir = { key: "primary", label: "primary", path: "/repo/primary", gitStatus: { currentBranch: "main", worktreeCreationAvailable: true } };
+  const getNavigationSelectedDetail = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>(async (request) => {
+    if (!request.collection) {
+      return {
+        protocol: 2,
+        ref: request.ref,
+        revision: "owner",
+        readiness: "ready",
+        identity: "present",
+        thread: row,
+        workspaceDirectories: [],
+        workspaceDirectoriesIncomplete: true,
+      };
+    }
+    return {
+      protocol: 2,
+      ref: request.ref,
+      revision: "owner",
+      readiness: "ready",
+      identity: "present",
+      collectionPage: {
+        name: "workspaceDirectories",
+        revision: "ws-rev-1",
+        values: { workspaceDirectories: [primaryDir] },
+        nextCursor: "cursor-page-2",
+        complete: false,
+      },
+    };
+  });
+
+  const detail = await readNavigationActionDetail({
+    thread: row,
+    includeWorkspaceConfiguration: true,
+    workspaceDirectoryScope: "primary",
+    api: { getNavigationSelectedDetail, releaseNavigationQuery },
+  });
+  expect(detail.workspaceDirectories).toEqual([primaryDir]);
+  expect(detail.workspaceDirectoriesIncomplete).toBe(true);
+  expect(getNavigationSelectedDetail).toHaveBeenCalledTimes(2);
+  expect(getNavigationSelectedDetail.mock.calls[1]?.[0]).toMatchObject({
+    collection: { name: "workspaceDirectories", cursor: undefined },
+  });
+  expect(releaseNavigationQuery).toHaveBeenCalledTimes(1);
+});
+
+it("does not page workspaceDirectories under primary scope when primary directory already arrived inline", async () => {
+  const primaryDir = { key: "primary", label: "primary", path: "/repo/primary", gitStatus: { currentBranch: "main" } };
+  const getNavigationSelectedDetail = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>(async (request) => ({
+    protocol: 2,
+    ref: request.ref,
+    revision: "owner",
+    readiness: "ready",
+    identity: "present",
+    thread: row,
+    workspaceDirectories: [primaryDir],
+    workspaceDirectoriesIncomplete: true,
+  }));
+  const detail = await readNavigationActionDetail({
+    thread: row,
+    includeWorkspaceConfiguration: true,
+    workspaceDirectoryScope: "primary",
+    api: { getNavigationSelectedDetail },
+  });
+  expect(detail.workspaceDirectories).toEqual([primaryDir]);
+  expect(detail.workspaceDirectoriesIncomplete).toBe(true);
+  expect(getNavigationSelectedDetail).toHaveBeenCalledTimes(1);
+});
+
+it("restarts full workspaceDirectories paging once on cursor expiry and enforces budgets and consistency", async () => {
+  const releaseNavigationQuery = vi.fn(async () => undefined);
+  const dir1 = { key: "d1", label: "d1", path: "/repo/1", gitStatus: { currentBranch: "main" } };
+  const dir2 = { key: "d2", label: "d2", path: "/repo/2", gitStatus: { currentBranch: "dev" } };
+  let expiredOnce = false;
+  const getNavigationSelectedDetail = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>(async (request) => {
+    if (!request.collection) {
+      return {
+        protocol: 2,
+        ref: request.ref,
+        revision: "owner",
+        readiness: "ready",
+        identity: "present",
+        thread: row,
+        workspaceDirectories: [dir1],
+        workspaceDirectoriesIncomplete: true,
+      };
+    }
+    if (request.collection.cursor === "c1" && !expiredOnce) {
+      expiredOnce = true;
+      throw Object.assign(new Error("Navigation cursor expired."), { code: "navigation_cursor_expired" });
+    }
+    if (!request.collection.cursor) {
+      return {
+        protocol: 2,
+        ref: request.ref,
+        revision: "owner",
+        readiness: "ready",
+        identity: "present",
+        collectionPage: {
+          name: "workspaceDirectories",
+          revision: expiredOnce ? "ws-rev-2" : "ws-rev-1",
+          values: { workspaceDirectories: [dir1] },
+          nextCursor: "c1",
+          complete: false,
+        },
+      };
+    }
+    return {
+      protocol: 2,
+      ref: request.ref,
+      revision: "owner",
+      readiness: "ready",
+      identity: "present",
+      collectionPage: {
+        name: "workspaceDirectories",
+        revision: "ws-rev-2",
+        values: { workspaceDirectories: [dir2] },
+        complete: true,
+      },
+    };
+  });
+
+  const detail = await readNavigationActionDetail({
+    thread: row,
+    includeWorkspaceConfiguration: true,
+    api: { getNavigationSelectedDetail, releaseNavigationQuery },
+  });
+  expect(detail.workspaceDirectories).toEqual([dir1, dir2]);
+  expect(detail.workspaceDirectoriesIncomplete).toBeUndefined();
+  expect(releaseNavigationQuery).toHaveBeenCalledTimes(1);
+
+  // Rejects revision drift mid-pagination.
+  const driftApi = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>(async (request) => {
+    if (!request.collection) {
+      return {
+        protocol: 2, ref: request.ref, revision: "owner", readiness: "ready", identity: "present",
+        thread: row, workspaceDirectories: [dir1], workspaceDirectoriesIncomplete: true,
+      };
+    }
+    return {
+      protocol: 2, ref: request.ref, revision: "owner", readiness: "ready", identity: "present",
+      collectionPage: {
+        name: "workspaceDirectories",
+        revision: request.collection.cursor ? "rev-changed" : "rev-1",
+        values: { workspaceDirectories: [dir1] },
+        nextCursor: request.collection.cursor ? undefined : "c1",
+        complete: Boolean(request.collection.cursor),
+      },
+    };
+  });
+  await expect(readNavigationActionDetail({
+    thread: row,
+    includeWorkspaceConfiguration: true,
+    api: { getNavigationSelectedDetail: driftApi, releaseNavigationQuery },
+  })).rejects.toThrow("Workspace directory collection changed");
+
+  // Rejects >100 page budget.
+  let pageNum = 0;
+  const manyPagesApi = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>(async (request) => {
+    if (!request.collection) {
+      return {
+        protocol: 2, ref: request.ref, revision: "owner", readiness: "ready", identity: "present",
+        thread: row, workspaceDirectories: [], workspaceDirectoriesIncomplete: true,
+      };
+    }
+    return {
+      protocol: 2, ref: request.ref, revision: "owner", readiness: "ready", identity: "present",
+      collectionPage: {
+        name: "workspaceDirectories",
+        revision: "rev-1",
+        values: { workspaceDirectories: [dir1] },
+        nextCursor: `c-${++pageNum}`,
+        complete: false,
+      },
+    };
+  });
+  await expect(readNavigationActionDetail({
+    thread: row,
+    includeWorkspaceConfiguration: true,
+    api: { getNavigationSelectedDetail: manyPagesApi, releaseNavigationQuery },
+  })).rejects.toThrow("page budget");
+});

@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { findLiveProfileRuntimeMarkers, isProcessAlive } from "../src/main/profile";
 import { E2E_ACP_DISCOVERY_ROOT_ENV } from "../src/main/settings/desktop-settings-env";
-import { APP_QUIT_CHANNEL, PROFILES_OPEN_CHANNEL } from "../src/shared/ipc";
+import {
+  APP_QUIT_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+  PROFILES_OPEN_CHANNEL,
+} from "../src/shared/ipc";
 import { expect, test } from "./fixtures/electron-test";
 import {
   graduatedProfileOwnerArg,
@@ -248,7 +252,10 @@ function agentRow(app: GetStartedApp, id: string) {
 }
 
 function checkAgainButton(app: GetStartedApp) {
-  return page(app).locator(".get-started__section-head").getByRole("button");
+  return page(app)
+    .getByRole("region", { name: /^Agents/ })
+    .locator(".get-started__section-head")
+    .getByRole("button");
 }
 
 /** The page checks every agent when it opens; wait for that to finish. */
@@ -276,11 +283,15 @@ function expectProfilesPersisted(app: GetStartedApp, profiles: string[]): void {
 }
 
 async function observeBootstrap(app: GetStartedApp) {
+  const child = app.electronApp.process();
+  let launcherClosed = false;
+  child.once("close", () => { launcherClosed = true; });
   return {
     // On Windows the Playwright child can be a launcher. Capture Electron's
     // own PID before the finish action can dispose its inspector connection.
     pid: await app.electronApp.evaluate(() => process.pid),
-    child: app.electronApp.process(),
+    child,
+    launcherClosed: () => launcherClosed,
   };
 }
 
@@ -299,13 +310,67 @@ async function expectGraduationHandoff(
     { message: `Bootstrap should exit cleanly after handing off to "${profile}"`, timeout },
   ).toEqual({ bootstrapAlive: false, launcherExitCode: 0, launcherSignal: null });
 
+  if (process.platform === "win32") {
+    // The OS closes the launcher pipes only after every writer releases them.
+    // Check before fixture teardown can kill the replacement and hide a leak.
+    await expect.poll(bootstrap.launcherClosed, {
+      message: "Bootstrap launcher pipes should close before sweeping the live replacement",
+    }).toBe(true);
+  }
+
   // The marker belongs to the isolated home. A detached runtime must still
-  // be alive after bootstrap exits, with its own PID and chosen profile.
+  // be alive after the launcher check, with its own PID and chosen profile.
   const markers = findLiveProfileRuntimeMarkers(profile, {
     env: { PWRAGENT_HOME: path.join(app.homeRoot, ".pwragent") },
   });
   expect(markers, `Expected a live replacement for "${profile}" after bootstrap exit`).toHaveLength(1);
   expect(markers[0]?.processId).not.toBe(bootstrap.pid);
+}
+
+async function expectInProcessGraduation(
+  app: GetStartedApp,
+  bootstrap: Awaited<ReturnType<typeof observeBootstrap>>,
+  profile: string,
+): Promise<void> {
+  await expect(page(app)).toBeHidden({ timeout: 20_000 });
+  await expect
+    .poll(
+      async () =>
+        await app.window.evaluate(async () => {
+          const api = Reflect.get(window, "pwragent") as {
+            getBootInfo(): Promise<{ mode: string; decisionKind: string; activeProfileName?: string }>;
+          };
+          return await api.getBootInfo();
+        }),
+      { message: `Window should reload into active profile "${profile}"`, timeout: 20_000 },
+    )
+    .toEqual({
+      mode: "active-profile",
+      decisionKind: "open",
+      activeProfileName: profile,
+    });
+
+  // Same Electron process — no second instance spawned.
+  expect(await app.electronApp.evaluate(() => process.pid)).toBe(bootstrap.pid);
+
+  // Runtime marker belongs to this exact process and stamps rendererReadyAt.
+  await expect
+    .poll(
+      () => {
+        const markers = findLiveProfileRuntimeMarkers(profile, {
+          env: { PWRAGENT_HOME: path.join(app.homeRoot, ".pwragent") },
+        });
+        return markers.map((marker) => ({
+          processId: marker.processId,
+          hasRendererReadyAt: typeof marker.rendererReadyAt === "number",
+        }));
+      },
+      { message: `Expected a live in-process marker for "${profile}"`, timeout: 10_000 },
+    )
+    .toEqual([{ processId: bootstrap.pid, hasRendererReadyAt: true }]);
+
+  // Throwaway `.bootstrap/` directory was cleaned up during graduation.
+  expect(fs.existsSync(path.join(app.homeRoot, ".pwragent", ".bootstrap"))).toBe(false);
 }
 
 /** Confirms the requested profile, then waits for the agents to load. */
@@ -322,6 +387,7 @@ test.describe("Get started", () => {
     // launch keeps it.
     const app = await launchGetStarted({ PWRAGENT_E2E_LARGER_THAN_SCREEN: undefined });
     try {
+      await waitForDiscovery(app);
       await expect(
         page(app).getByRole("heading", { name: "Set up an agent to start." }),
       ).toBeVisible();
@@ -388,18 +454,20 @@ test.describe("Get started", () => {
       await expect(page(app).getByRole("button", { name: /Quit PwrAgent/i })).toBeVisible();
 
       await confirmRequestedProfile(app, "ghost-test");
-      await expect(page(app).getByRole("heading", { name: /to start\.$|are ready\.$/ })).toBeVisible();
       // A separate login is made in the new profile after setup, so an
       // installed Codex is enough to start.
       await expect(agentRow(app, "codex")).toContainText("Sign in after setup, in the new profile", {
         timeout: 20_000,
       });
+      await expect(page(app).getByRole("heading", { name: /(?:is|are) ready\.$/ })).toBeVisible();
       await expect(page(app).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+      await expect(page(app).getByRole("button", { name: "Start without an agent" })).toHaveCount(0);
 
       // Sharing this computer's login puts its sign-in state back in charge.
       await page(app).getByRole("radio", { name: /This computer.s Codex login/ }).click();
       await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
       await expect(page(app).getByRole("button", { name: "Start", exact: true })).toBeDisabled();
+      await expect(page(app).getByRole("button", { name: "Start without an agent" })).toBeVisible();
     } finally {
       await app.close();
     }
@@ -408,6 +476,7 @@ test.describe("Get started", () => {
   test("closing in bootstrap mode asks before creating a profile or quitting", async () => {
     const app = await launchGetStarted();
     try {
+      await waitForDiscovery(app);
       await expect(
         page(app).getByRole("heading", { name: "Set up an agent to start." }),
       ).toBeVisible();
@@ -415,6 +484,8 @@ test.describe("Get started", () => {
       await page(app).getByRole("button", { name: "Close setup" }).click();
       const dialog = app.window.getByRole("dialog", { name: "Skip setup?" });
       await expect(dialog).toBeVisible();
+      await expect(dialog).not.toContainText("~/.codex");
+      await expect(dialog).not.toContainText("--profile");
       await expect(dialog.getByRole("button", { name: "Quit PwrAgent" })).toBeVisible();
       await expect(dialog.getByRole("button", { name: "Back to setup" })).toBeFocused();
       await expect(dialog.getByRole("button", { name: "Continue without an agent" })).toBeVisible();
@@ -429,59 +500,134 @@ test.describe("Get started", () => {
     }
   });
 
-  test("requested-profile bootstrap relaunches that profile after Start without an agent", async () => {
-    test.skip(
-      process.platform === "linux",
-      "Detached Linux handoff requires a sandbox-enabled CI launch.",
-    );
+  test("requested-profile bootstrap graduates in-process after Start without an agent", async () => {
     test.setTimeout(60_000);
-    const app = await launchGetStarted({ PWRAGENT_PROFILE: "test2" }, { graduatedProfile: "test2" });
+    const app = await launchGetStarted({ PWRAGENT_PROFILE: "test2" });
     try {
       await expect(
         page(app).getByRole("heading", { name: /Set up.+test2/i }),
       ).toBeVisible();
       await confirmRequestedProfile(app, "test2");
+      // Start without an agent is hidden while an agent is ready; switch to
+      // this computer's unauthenticated Codex login so no agent is ready.
+      await page(app).getByRole("radio", { name: /This computer.s Codex login/ }).click();
+      await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
 
       const bootstrap = await observeBootstrap(app);
       await page(app).getByRole("button", { name: "Start without an agent" }).click();
 
-      await expectGraduationHandoff(app, bootstrap, "test2", 30_000);
+      await expectInProcessGraduation(app, bootstrap, "test2");
       const profileConfig = fs.readFileSync(
         path.join(app.homeRoot, ".pwragent", "profiles", "test2", "config.toml"),
         "utf8",
       );
       expect(profileConfig).toContain("completed = true");
+      expect(profileConfig).not.toContain('codex_profile_model = "shared"');
+
+      // Post-graduation quit must still tear down the newly bound active profile cleanly.
+      void app.electronApp.evaluate(({ app: electron }) => {
+        electron.quit();
+      }).catch(() => undefined);
+      await expect.poll(
+        () => ({
+          bootstrapAlive: isProcessAlive(bootstrap.pid),
+          launcherExitCode: bootstrap.child.exitCode,
+          launcherSignal: bootstrap.child.signalCode,
+        }),
+        { message: "Graduated process should exit cleanly on app.quit()", timeout: 20_000 },
+      ).toEqual({ bootstrapAlive: false, launcherExitCode: 0, launcherSignal: null });
     } finally {
       await app.close();
     }
   });
 
-  test("Start with a separate Codex login hands off from bootstrap to that profile", async () => {
-    test.skip(
-      process.platform === "linux",
-      "Detached Linux handoff requires a sandbox-enabled CI launch.",
-    );
+  test("Start with a separate Codex login graduates in-process into that profile", async () => {
     test.setTimeout(60_000);
-    const app = await launchGetStarted({ PWRAGENT_PROFILE: "work" }, { graduatedProfile: "work" });
+    const app = await launchGetStarted({ PWRAGENT_PROFILE: "work" });
     try {
-      // The detached process inherits this harness setting from bootstrap.
       expect(
         await app.electronApp.evaluate(() => process.env.PWRAGENT_DEV_DISABLE_SECRET_STORAGE),
       ).toBe("1");
       await confirmRequestedProfile(app, "work");
       const start = page(app).getByRole("button", { name: "Start", exact: true });
       await expect(start).toBeEnabled({ timeout: 20_000 });
+      // Seed a project folder on disk and place an onboarding-projects.json
+      // seed in the profile right before Start triggers in-process graduation,
+      // verifying that graduation imports the seed and removes the handoff file.
+      const seededProject = path.join(app.homeRoot, "seeded-project");
+      fs.mkdirSync(seededProject, { recursive: true });
+      const workProfileDir = path.join(app.homeRoot, ".pwragent", "profiles", "work");
+      fs.mkdirSync(path.join(workProfileDir, "state"), { recursive: true });
+      const seedFile = path.join(workProfileDir, "onboarding-projects.json");
+      fs.writeFileSync(
+        seedFile,
+        JSON.stringify({ version: 1, paths: [seededProject] }, null, 2),
+        "utf8",
+      );
       const bootstrap = await observeBootstrap(app);
       await start.click();
 
-      await expectGraduationHandoff(app, bootstrap, "work", 20_000);
+      await expectInProcessGraduation(app, bootstrap, "work");
       expectProfilesPersisted(app, ["work"]);
+      // Seed file is removed once imported into the graduated profile, and the
+      // project appears under Directories in the live sidebar.
+      expect(fs.existsSync(seedFile)).toBe(false);
+      await app.window.getByRole("tab", { name: "Directories" }).click();
+      await expect(app.window.getByText("seeded-project").first()).toBeVisible({ timeout: 10_000 });
     } finally {
       await app.close();
     }
   });
 
-  test("Start keeps the bootstrap window and the new profile when the replacement never reports ready", async () => {
+  test("opening another profile launches a detached replacement without leaking launcher pipes", async () => {
+    test.skip(
+      process.platform === "linux",
+      "Detached Linux handoff requires a sandbox-enabled CI launch.",
+    );
+    test.setTimeout(60_000);
+    const app = await launchGetStarted({ PWRAGENT_PROFILE: "primary" }, { graduatedProfile: "work" });
+    try {
+      await confirmRequestedProfile(app, "primary");
+      const start = page(app).getByRole("button", { name: "Start", exact: true });
+      await expect(start).toBeEnabled({ timeout: 20_000 });
+      const primary = await observeBootstrap(app);
+      await start.click();
+      await expectInProcessGraduation(app, primary, "primary");
+
+      const aliveResult = await app.window.evaluate(async () => {
+        const api = Reflect.get(window, "pwragent") as {
+          createPwrAgentProfile(req: { profile: string; seedOnboardingCompleted?: boolean }): Promise<unknown>;
+          openPwrAgentProfile(req: { profile: string }): Promise<unknown>;
+          waitForProfileAlive(req: { profile: string; timeoutMs?: number; waitForRendererReady?: boolean }): Promise<{
+            profile: string;
+            alive: boolean;
+            rendererReady?: boolean;
+          }>;
+        };
+        await api.createPwrAgentProfile({ profile: "work", seedOnboardingCompleted: true });
+        await api.openPwrAgentProfile({ profile: "work" });
+        return await api.waitForProfileAlive({
+          profile: "work",
+          timeoutMs: 20_000,
+          waitForRendererReady: true,
+        });
+      });
+      expect(aliveResult.alive).toBe(true);
+      expect(aliveResult.rendererReady).toBe(true);
+
+      // Quit the originating process and verify the detached replacement stays
+      // alive and (on Windows) does not hold the originator's launcher pipes.
+      void app.electronApp.evaluate(({ app: electron }) => {
+        electron.quit();
+      }).catch(() => undefined);
+      await expectGraduationHandoff(app, primary, "work", 30_000);
+      expectProfilesPersisted(app, ["primary", "work"]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("Start keeps the bootstrap window and the new profile when the fallback replacement never reports ready", async () => {
     test.setTimeout(60_000);
     const app = await launchGetStarted({ PWRAGENT_PROFILE: "work" });
     try {
@@ -489,11 +635,15 @@ test.describe("Get started", () => {
       const start = page(app).getByRole("button", { name: "Start", exact: true });
       await expect(start).toBeEnabled({ timeout: 20_000 });
       const bootstrap = await observeBootstrap(app);
-      // Model an accepted launch whose process never publishes a heartbeat.
-      // Leave the real readiness IPC and the page's fallback in place.
-      await app.window.clock.install();
-      const requests = await app.electronApp.evaluateHandle(({ ipcMain }, { open, quit }) => {
+      // Force the cross-process fallback by failing in-process activation, then
+      // model an accepted detached launch whose process never publishes a
+      // heartbeat. Leave the real readiness IPC and the page's fallback in place.
+      const requests = await app.electronApp.evaluateHandle(({ ipcMain }, { activate, open, quit }) => {
         const calls = { profiles: [] as string[], quit: 0 };
+        ipcMain.removeHandler(activate);
+        ipcMain.handle(activate, () => {
+          throw new Error("forced fallback");
+        });
         ipcMain.removeHandler(quit);
         ipcMain.handle(quit, () => { calls.quit += 1; });
         ipcMain.removeHandler(open);
@@ -502,7 +652,11 @@ test.describe("Get started", () => {
           return { opened: true, profile };
         });
         return calls;
-      }, { open: PROFILES_OPEN_CHANNEL, quit: APP_QUIT_CHANNEL });
+      }, {
+        activate: PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+        open: PROFILES_OPEN_CHANNEL,
+        quit: APP_QUIT_CHANNEL,
+      });
       await Promise.all([
         app.window.waitForEvent("console", {
           predicate: (message) =>
@@ -512,9 +666,6 @@ test.describe("Get started", () => {
         start.click(),
       ]);
 
-      // Flush the post-heartbeat grace timer and round-trip through main IPC
-      // before checking that the timeout branch never requested a quit.
-      await app.window.clock.runFor(2_500);
       await app.window.evaluate(() => {
         const api = Reflect.get(window, "pwragent") as { getBootInfo(): Promise<unknown> };
         return api.getBootInfo();
@@ -533,7 +684,14 @@ test.describe("Get started", () => {
     try {
       await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
       await showMoreAgents(app);
+      const antigravityManaged = process.platform === "darwin" && process.arch === "arm64";
       const expected: Array<[string, RegExp]> = [
+        [
+          "antigravity",
+          process.platform === "win32"
+            ? /antigravity\.google\/cli\/install\.ps1/i
+            : /antigravity\.google\/cli\/install\.sh/i,
+        ],
         ["gemini", /@google\/gemini-cli/i],
         [
           "kimi",
@@ -550,7 +708,19 @@ test.describe("Get started", () => {
       for (const [id, command] of expected) {
         const row = agentRow(app, id);
         await expect(row).toContainText("Not installed");
-        await row.getByRole("button", { name: "Install", exact: true }).click();
+        if (id === "grok") {
+          await expect(
+            row.getByRole("button", { name: "Install Grok Build", exact: true }),
+          ).toBeVisible();
+          await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
+        } else if (id === "antigravity" && antigravityManaged) {
+          await expect(
+            row.getByRole("button", { name: "Install Antigravity", exact: true }),
+          ).toBeVisible();
+          await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
+        } else {
+          await row.getByRole("button", { name: "Install", exact: true }).click();
+        }
         await expect(row.getByText(command).first()).toBeVisible();
         await expect(row.getByRole("link", { name: "Official setup guide" })).toBeVisible();
       }

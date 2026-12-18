@@ -1,4 +1,6 @@
+import { createOwnerEventLog } from "./helpers/owner-event-log";
 import { openClaudeOwnerCliReleases, type ClaudeOwnerCliReleases } from "./helpers/claude-owner-cli-releases";
+import { checkOwnerParity, prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
 import { LocalOwnerNavigationTransport } from "../federation/local-owner-navigation-transport";
 import fc from "fast-check";
 import { execFileSync } from "node:child_process";
@@ -10,11 +12,11 @@ import { createServer, type AddressInfo, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { beforeAll, describe, expect, inject, it, vi } from "vitest";
+import { type TestContext, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import type { OwnerFixtures } from "../../test-setup/owner-conformance-fixtures";
 import type { AgentEvent, InterruptTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_INVITE_VERSION, type FederationCapability } from "@pwragent/shared/contracts/federation";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import {
@@ -23,6 +25,7 @@ import {
   registerFederationBackendHandlers,
 } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
+import { encodeFederationInvite } from "../federation/federation-enrollment";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import {
   DesktopFederationRuntime,
@@ -49,7 +52,7 @@ import {
   type OwnerHostName,
   type OwnerStepRecord,
 } from "./helpers/owner-conformance";
-import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon, type OutpostViewer } from "./helpers/outpost-daemon";
+import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon, type OutpostViewer } from "./helpers/vitest-outpost-daemon";
 import { createFederatedThreadMessageHandler } from "../federation/federated-thread-message-service";
 import {
   canonicalDurableSteerRequest,
@@ -109,6 +112,7 @@ type OwnerHost = {
   /** `backend.*` methods this owner answers. */
   methods: Set<string>;
   events: AgentEvent[];
+  waitForEvent: OutpostViewer["waitForEvent"];
   workspace: string;
   providerSteerCount(): number;
   local?: LocalOwnerNavigationTransport;
@@ -140,7 +144,7 @@ async function startDesktopOwner(
   // before any viewer connects. Until then it puts no thread in Inbox.
   await overlayStore.reconcileNavigationSnapshot({ backend: "all", fetchedAt: Date.now(),
     threads: await registry.listThreads({ callerReason: "navigation-snapshot" }), workspaceRoots: [] });
-  const events: AgentEvent[] = [];
+  const eventLog = createOwnerEventLog();
   let durableTurnRequests: DurableTurnRequestService;
   // What the federation runtime sends a viewer subscribed to every thread in
   // these classes; the rest of its fan-out is per-subscriber routing.
@@ -152,7 +156,7 @@ async function startDesktopOwner(
     const invalidation = navigationInvalidationForLocalEvent(event);
     if (invalidation) forward(invalidation);
     if (EVENT_CLASSES.includes(federationEventClassForMethod(event.notification.method))) {
-      events.push(unsequencedFederationEventPayload(projectLocalEventForFederation(event, "desktop-owner")));
+      eventLog.append(unsequencedFederationEventPayload(projectLocalEventForFederation(event, "desktop-owner")));
     }
   };
   const stopEvents = registry.onEvent(forward);
@@ -183,14 +187,15 @@ async function startDesktopOwner(
     dispatch: (request, scope) => backend.startTurn({ ...request, messageOrigin: authenticateMessageOrigin({
       messageOrigin: request.messageOrigin, sourceInstanceId: JSON.parse(scope)[1], resolveSourceInstance: () => undefined,
     }) }),
-    isQueued: async receipt => { await backend.readQueuedTurn(receipt); return true; },
+    isQueued: async receipt => registry.hasQueuedTurn(receipt),
     steer: request => backend.controlActiveTurn!({ ...request, operation: "steer" }),
   });
   registerFederationBackendHandlers({ router, backend, durableTurnRequests });
   rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "desktop-owner", defaultTimeoutMs: 5000,
     sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
   return {
-    name: "desktop", ownerInstanceId: "desktop-owner", client: new FederationRemoteBackendClient(rpc), methods, events, workspace,
+    name: "desktop", ownerInstanceId: "desktop-owner", client: new FederationRemoteBackendClient(rpc), methods, workspace,
+    events: eventLog.events, waitForEvent: eventLog.waitForEvent,
     providerSteerCount: () => OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/steer").length,
     local: new LocalOwnerNavigationTransport(backend), scheduler,
     close: async () => {
@@ -202,11 +207,22 @@ async function startDesktopOwner(
   };
 }
 
+function durableViewer(host: OwnerHost, capabilities: FederationCapability[]): DesktopFederationRuntime {
+  const router = new FederationRouter({ localInstanceId: "viewer" });
+  router.registerConnection({ peerId: host.ownerInstanceId, capabilities, sendEnvelope: () => {} });
+  const runtime = new DesktopFederationRuntime();
+  Object.assign(runtime, {
+    router, remoteBackend: () => host.client,
+    visiblePeers: () => [{ id: host.ownerInstanceId, label: host.name, role: "client", status: "connected", capabilities }],
+  });
+  return runtime;
+}
+
 /** The Outpost daemon on its Codex fixture, enrolled through a real invite. */
 async function startOutpostOwner(
   hostKind: "desktop" | "headless" = "headless",
-  options: Pick<NonNullable<Parameters<typeof startOutpostDaemon>[0]>, "env" | "waitForCodexCommand" | "beforeFailedStartupClose"> = {},
-): Promise<OwnerHost & Pick<OutpostViewer, "waitForEvent">> {
+  options: Pick<NonNullable<Parameters<typeof startOutpostDaemon>[0]>, "env" | "signal" | "waitForCodexCommand" | "beforeFailedStartupClose"> = {},
+): Promise<OwnerHost> {
   const outpost = await startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES, hostKind, ...options });
   outpost.subscribe(EVENT_CLASSES);
   return { name: hostKind === "desktop" ? "desktop" : "outpost", ownerInstanceId: outpost.ownerInstanceId, client: outpost.client, methods: new Set(Object.keys(FEDERATION_BACKEND_METHOD_CAPABILITIES)),
@@ -214,6 +230,18 @@ async function startOutpostOwner(
       .trim().split("\n").map(line => JSON.parse(line)).filter(item => item.method === "turn/steer").length,
     events: outpost.events, workspace: outpost.workspace, waitForEvent: outpost.waitForEvent, close: outpost.close };
 }
+
+function runWithOwnedStartup(
+  { signal, onTestFinished }: Pick<TestContext, "signal" | "onTestFinished">,
+  run: (signal: AbortSignal) => Promise<void>,
+): Promise<void> {
+  const running = Promise.resolve().then(() => run(signal));
+  // Join startup and owner cleanup even if Vitest times out the test body.
+  onTestFinished(async () => { await running.catch(() => undefined); });
+  return running;
+}
+
+const parityOwnerStarters = [startDesktopOwner, startOutpostOwner];
 
 /**
  * Waits until the owner has sent nothing for a while, so each event is
@@ -660,26 +688,35 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     } finally { await host.close(); vi.unstubAllEnvs(); }
   });
 
-  it("both registered owners keep stable explicit retries separate from changed acceptance", async () => {
-    for (const host of [await startDesktopOwner(), await startOutpostOwner()]) {
-      try {
-        const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
-        const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
-        const request = { ...identity, queueEntryId: "same-caller-identity", delivery: "new_turn" as const,
-          input: [{ type: "text" as const, text: "Original acceptance" }] };
-        const accepted = await host.client.startTurn(request);
-        const snapshot = await host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! });
-        const retry = await host.client.startTurn(request);
-        expect(retry.queueEntryId).toBe(accepted.queueEntryId);
-        await expect(host.client.startTurn({ ...request, input: [{ type: "text", text: "Different acceptance" }] })).rejects.toThrow();
-        expect(await host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! })).toEqual(snapshot);
-        expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([accepted.queueEntryId]);
-        expect(await host.client.cancelQueuedTurn({ queueEntryId: accepted.queueEntryId! })).toMatchObject({ cancelled: true });
-        await expect(host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! })).rejects.toThrow();
-        expect(host.providerSteerCount()).toBe(0);
-        await host.client.interruptTurn({ ...identity, turnId: active.turnId! });
-      } finally { await host.close(); }
-    }
+  const explicitRetryTest = it.extend("ownerParity", ({ signal, onTestFinished }) =>
+    prepareOwnerParity({ signal, onTestFinished }, [
+      () => startDesktopOwner(),
+      (startupSignal) => startOutpostOwner("headless", { signal: startupSignal, waitForCodexCommand: true }),
+    ], (run) => withAmbientShellCanary(signal, run)));
+  explicitRetryTest.beforeEach(async ({ ownerParity }) => {
+    // This case waits for cold boot, enrollment and Codex command selection
+    // before its RPC deadline starts.
+    await ownerParity?.ready;
+  });
+
+  explicitRetryTest("both registered owners keep stable explicit retries separate from changed acceptance", async ({ ownerParity }) => {
+    await ownerParity.check(async (host) => {
+      const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
+      const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
+      const request = { ...identity, queueEntryId: "same-caller-identity", delivery: "new_turn" as const,
+        input: [{ type: "text" as const, text: "Original acceptance" }] };
+      const accepted = await host.client.startTurn(request);
+      const snapshot = await host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! });
+      const retry = await host.client.startTurn(request);
+      expect(retry.queueEntryId).toBe(accepted.queueEntryId);
+      await expect(host.client.startTurn({ ...request, input: [{ type: "text", text: "Different acceptance" }] })).rejects.toThrow();
+      expect(await host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! })).toEqual(snapshot);
+      expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([accepted.queueEntryId]);
+      expect(await host.client.cancelQueuedTurn({ queueEntryId: accepted.queueEntryId! })).toMatchObject({ cancelled: true });
+      await expect(host.client.readQueuedTurn({ ...identity, queueEntryId: accepted.queueEntryId! })).rejects.toThrow();
+      expect(host.providerSteerCount()).toBe(0);
+      await host.client.interruptTurn({ ...identity, turnId: active.turnId! });
+    });
   });
 
   it("scheduled stable identities cannot be replaced by an ordinary explicit admission", async () => {
@@ -737,6 +774,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         }
       }
       const results = readFileSync(path.join(desktop.workspace, "hook-results.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      // Every publication reaches the SDK exactly once, including duplicate prompts.
+      expect(results.map(result => result.wake)).toEqual(wakes);
       expect(results.every(result => result.outputs.some((output: { decision?: string }) => output.decision === "block"))).toBe(true);
       expect(readFileSync(path.join(desktop.workspace, "native-inputs.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
       await registry.setThreadLock({ ...ref, locked: false }, { source: "operator" });
@@ -799,9 +838,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       const ref = { backend: "codex" as const, threadId: created.threadId };
       const active = await host.client.startTurn({ ...ref, input: [{ type: "text", text: "slow" }] });
       const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
-      const runtime = Object.assign(new DesktopFederationRuntime(), {
-        connectedPeerTargets: () => [{ target, capabilities: ["turn_control", "durable_turn_requests_v1"] }], remoteBackend: () => host.client,
-      });
+      const runtime = durableViewer(host, ["turn_control", "durable_turn_requests_v1"]);
       const request: SubmitDurableTurnRequest = { clientRequest: { version: 1, id: randomUUID(), createdAt: Date.now(), payloadHash: "" },
         request: { ...ref, input: [{ type: "text", text: "Immutable durable neighbor" }] } };
       request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, request)).digest("hex");
@@ -1492,7 +1529,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
   });
 
   it("the enrolled Outpost retries an unclaimed workspace refusal without replacing its native owner", async ({ signal, onTestFinished }) => {
-    const starting = startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES });
+    // This test's finishing hook joins startup before the daemon's own hook.
+    const starting = startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES, signal });
     let displaced: string | undefined;
     onTestFinished(async () => {
       const host = await starting.catch(() => undefined);
@@ -1570,44 +1608,43 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     await host.client.interruptTurn(active);
   });
 
-  it("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", async () => {
-    const desktop = await startDesktopOwner();
-    let outpost: OwnerHost | undefined;
-    try {
-      outpost = await startOutpostOwner();
-      for (const host of [desktop, outpost]) {
-        const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
-        const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
-        const waiting = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "Invented waiting input" }] });
-        const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
-        const runtime = Object.assign(new DesktopFederationRuntime(), {
-          connectedPeerTargets: () => [{ target, capabilities: ["turn_control", "durable_steer_requests_v1"] }],
-          remoteBackend: () => host.client,
-        });
-        const value = (text: string, id: string = randomUUID()): SubmitDurableSteerRequest => {
-          const request: SubmitDurableSteerRequest = { clientRequest: { version: 1, id, createdAt: Date.now(), payloadHash: "" },
-            request: { backend: "codex", threadId: identity.threadId, expectedTurnId: active.turnId, input: [{ type: "text", text }] } };
-          request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableSteerRequest(host.ownerInstanceId, request)).digest("hex");
-          return request;
-        };
-        const before = host.providerSteerCount!(), request = value("Invented durable interjection");
-        const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableSteerRequest("mobile:device", request, target)));
-        const lookup = { ...identity, id: request.clientRequest.id };
-        const receipt = await runtime.getDurableSteerRequest("mobile:device", lookup, target);
-        expect(receipts.every(result => result.queueEntryId === receipt!.queueEntryId)).toBe(true);
-        expect(receipt, JSON.stringify(receipt)).toMatchObject({ state: "dispatched", operation: "steerTurn", result: {
-          ok: true, requestId: receipt!.queueEntryId, turnId: active.turnId, disposition: "steered",
-        } });
-        expect(host.providerSteerCount!()).toBe(before + 1);
-        expect(await runtime.getDurableSteerRequest("other-device", lookup, target)).toBeNull();
-        await expect(runtime.submitDurableSteerRequest("mobile:device", value("Changed input", request.clientRequest.id), target)).rejects.toThrow();
-        expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([waiting.queueEntryId]);
-        await host.client.cancelQueuedTurn({ queueEntryId: waiting.queueEntryId! });
-        await host.client.interruptTurn(active);
-        expect(await runtime.submitDurableSteerRequest("mobile:device", request, target)).toEqual(receipt);
-        expect(host.providerSteerCount!()).toBe(before + 1);
-      }
-    } finally { await outpost?.close(); await desktop.close(); }
+  const durableSteeringTest = it.extend("steeringOwners", ({ signal, onTestFinished }) =>
+    prepareOwnerParity({ signal, onTestFinished }, [
+      () => startDesktopOwner(),
+      (startupSignal) => startOutpostOwner("headless", { signal: startupSignal, waitForCodexCommand: true }),
+    ]));
+  durableSteeringTest.beforeEach(async ({ steeringOwners }) => { await steeringOwners?.ready; });
+
+  durableSteeringTest("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", async ({ steeringOwners }) => {
+    await steeringOwners.check(async (host) => {
+      const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
+      const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
+      const waiting = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "Invented waiting input" }] });
+      const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
+      const runtime = durableViewer(host, ["turn_control", "durable_steer_requests_v1"]);
+      const value = (text: string, id: string = randomUUID()): SubmitDurableSteerRequest => {
+        const request: SubmitDurableSteerRequest = { clientRequest: { version: 1, id, createdAt: Date.now(), payloadHash: "" },
+          request: { backend: "codex", threadId: identity.threadId, expectedTurnId: active.turnId, input: [{ type: "text", text }] } };
+        request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableSteerRequest(host.ownerInstanceId, request)).digest("hex");
+        return request;
+      };
+      const before = host.providerSteerCount!(), request = value("Invented durable interjection");
+      const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableSteerRequest("mobile:device", request, target)));
+      const lookup = { ...identity, id: request.clientRequest.id };
+      const receipt = await runtime.getDurableSteerRequest("mobile:device", lookup, target);
+      expect(receipts.every(result => result.queueEntryId === receipt!.queueEntryId)).toBe(true);
+      expect(receipt, JSON.stringify(receipt)).toMatchObject({ state: "dispatched", operation: "steerTurn", result: {
+        ok: true, requestId: receipt!.queueEntryId, turnId: active.turnId, disposition: "steered",
+      } });
+      expect(host.providerSteerCount!()).toBe(before + 1);
+      expect(await runtime.getDurableSteerRequest("other-device", lookup, target)).toBeNull();
+      await expect(runtime.submitDurableSteerRequest("mobile:device", value("Changed input", request.clientRequest.id), target)).rejects.toThrow();
+      expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([waiting.queueEntryId]);
+      await host.client.cancelQueuedTurn({ queueEntryId: waiting.queueEntryId! });
+      await host.client.interruptTurn(active);
+      expect(await runtime.submitDurableSteerRequest("mobile:device", request, target)).toEqual(receipt);
+      expect(host.providerSteerCount!()).toBe(before + 1);
+    });
   });
 
   describe("steering grant admission", () => {
@@ -1636,45 +1673,58 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     });
   });
 
-  it("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", async () => {
-    const desktop = await startDesktopOwner();
-    let outpost: OwnerHost | undefined;
-    try {
-      outpost = await startOutpostOwner();
-      for (const host of [desktop, outpost]) {
-        const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
-        const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
-        const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
-        const runtime = Object.assign(new DesktopFederationRuntime(), {
-          connectedPeerTargets: () => [{ target, capabilities: ["turn_control", "durable_turn_requests_v1"] }],
-          remoteBackend: () => host.client,
-        });
-        const submission = (text: string): SubmitDurableTurnRequest => {
-          const value: SubmitDurableTurnRequest = { clientRequest: { version: 1, id: randomUUID(), createdAt: Date.now(), payloadHash: "" }, request: { backend: "codex", threadId: identity.threadId, input: [{ type: "text", text }] } };
-          value.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, value)).digest("hex");
-          return value;
-        };
-        const request = submission("Invented durable queued input");
-        const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableTurnRequest("mobile:device", request, target)));
-        const receipt = receipts[0]!;
-        expect(receipts.every(result => result.queueEntryId === receipt.queueEntryId)).toBe(true);
-        expect(receipt).toMatchObject({ state: "accepted", result: { queueStatus: "queued", queueEntryId: receipt.queueEntryId } });
-        const lookup = { ...identity, id: request.clientRequest.id };
-        expect(await runtime.getDurableTurnRequest("other-device", lookup, target)).toBeNull();
-        expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([receipt.queueEntryId]);
-        await host.client.cancelQueuedTurn({ queueEntryId: receipt.queueEntryId });
-        await vi.waitFor(async () => {
-          expect(await runtime.getDurableTurnRequest("mobile:device", lookup, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
-        });
-        expect(await runtime.submitDurableTurnRequest("mobile:device", request, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
-        const changed = submission("Invented fresh durable input"), replacement = await runtime.submitDurableTurnRequest("mobile:device", changed, target);
+  it("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", async (context) => {
+    await checkOwnerParity(context, parityOwnerStarters, async (host) => {
+      const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
+      const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
+      const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
+      const runtime = durableViewer(host, ["turn_control", "durable_turn_requests_v1"]);
+      const submission = (text: string): SubmitDurableTurnRequest => {
+        const value: SubmitDurableTurnRequest = { clientRequest: { version: 1, id: randomUUID(), createdAt: Date.now(), payloadHash: "" }, request: { backend: "codex", threadId: identity.threadId, input: [{ type: "text", text }] } };
+        value.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, value)).digest("hex");
+        return value;
+      };
+      const request = submission("Invented durable queued input");
+      const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableTurnRequest("mobile:device", request, target)));
+      const receipt = receipts[0]!;
+      expect(receipts.every(result => result.queueEntryId === receipt.queueEntryId)).toBe(true);
+      expect(receipt).toMatchObject({ state: "accepted", result: { queueStatus: "queued", queueEntryId: receipt.queueEntryId } });
+      const lookup = { ...identity, id: request.clientRequest.id };
+      expect(await runtime.getDurableTurnRequest("other-device", lookup, target)).toBeNull();
+      expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([receipt.queueEntryId]);
+      const waitForQueueEntry = (queueEntryId: string, status: "cancelled" | "started" | "terminal") =>
+        host.waitForEvent("thread/turnQueue/updated", ({ backend, notification }) =>
+          backend === identity.backend && notification.method === "thread/turnQueue/updated"
+          && notification.params.threadId === identity.threadId && notification.params.queueEntryId === queueEntryId
+          && notification.params.status === status, context.signal);
+      await host.client.cancelQueuedTurn({ queueEntryId: receipt.queueEntryId });
+      await waitForQueueEntry(receipt.queueEntryId, "cancelled");
+      expect(await runtime.getDurableTurnRequest("mobile:device", lookup, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
+      expect(await runtime.submitDurableTurnRequest("mobile:device", request, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
+
+      const completion = await openCodexGate(context.signal);
+      try {
+        const changed = submission(`hold-completion ${completion.port}`);
+        const replacement = await runtime.submitDurableTurnRequest("mobile:device", changed, target);
         expect(replacement.queueEntryId).not.toBe(receipt.queueEntryId);
+        expect(replacement).toMatchObject({ state: "accepted", result: { queueStatus: "queued" } });
         await host.client.interruptTurn(active);
-        await vi.waitFor(async () => {
-          expect(await runtime.getDurableTurnRequest("mobile:device", { ...identity, id: changed.clientRequest.id }, target)).toMatchObject({ state: "completed", outcome: "completed", result: { queueStatus: "started" } });
-        });
+
+        const readReplacement = () => runtime.getDurableTurnRequest("mobile:device", { ...identity, id: changed.clientRequest.id }, target);
+        const started = await waitForQueueEntry(replacement.queueEntryId, "started");
+        const turn = started.notification.params as { turnId?: string };
+        expect(turn.turnId).toEqual(expect.any(String));
+        await completion.held;
+        expect(await readReplacement(), host.name).toMatchObject({ state: "dispatched", result: { queueStatus: "started", turnId: turn.turnId } });
+
+        await completion.release();
+        const terminal = await waitForQueueEntry(replacement.queueEntryId, "terminal");
+        expect(terminal.notification.params).toMatchObject({ turnId: turn.turnId, terminalStatus: "turn/completed" });
+        expect(await readReplacement(), host.name).toMatchObject({ state: "completed", outcome: "completed", result: { queueStatus: "started", turnId: turn.turnId } });
+      } finally {
+        await completion.close();
       }
-    } finally { await outpost?.close(); await desktop.close(); }
+    });
   });
 
   it("the enrolled Outpost enforces durable feature and nested messaging grants before receipt admission", async () => {
@@ -1871,10 +1921,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
         const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
         const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
-        const runtime = Object.assign(new DesktopFederationRuntime(), {
-          connectedPeerTargets: () => [{ target, capabilities: ["turn_control", "durable_turn_requests_v1", "thread_navigation"] }],
-          remoteBackend: () => host.client,
-        });
+        const runtime = durableViewer(host, ["turn_control", "durable_turn_requests_v1", "thread_navigation"]);
         const request: SubmitDurableTurnRequest = { clientRequest: { version: 1, id: randomUUID(), createdAt: Date.now(), payloadHash: "" },
           request: { backend: "codex", threadId: identity.threadId, input: [{ type: "text", text: "Immutable durable neighbor" }] } };
         request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, request)).digest("hex");
@@ -2714,7 +2761,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
             .trim().split("\n").map((line) => JSON.parse(line));
           const prompts = requests.filter((request) => request.method === "session/prompt");
           expect(prompts).toHaveLength(index + 1);
-          expect(prompts.at(-1)?.params.prompt).toEqual([{ type: "text", text: `Continue ${index}` }]);
+          expect(prompts.at(-1)?.params.prompt).toEqual([
+            ...(index === 0 ? [{ type: "text", text: expect.stringContaining("PwrAgent capabilities. Delegate") }] : []),
+            { type: "text", text: `Continue ${index}` },
+          ]);
           expect(desktop.events.filter((event) => event.notification.method === "turn/failed")).toEqual([]);
           expect(desktop.events.filter((event) => event.notification.method === "turn/completed"
             && event.notification.params.turnId === turn.turnId)).toHaveLength(1);
@@ -2732,12 +2782,12 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
   });
 
-  it("retires protocol-refused desktop submissions through notification rejection before matching Outpost", async () => {
+  it("retires protocol-refused desktop submissions through notification rejection before matching Outpost", (context) => runWithOwnedStartup(context, async (signal) => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
-      outpost = await startOutpostOwner("headless", { waitForCodexCommand: true });
+      outpost = await startOutpostOwner("headless", { signal, waitForCodexCommand: true });
       const hosts = [desktop, outpost];
       const identities = await startConformanceThreads(hosts);
       const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -2783,7 +2833,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await desktop.close();
       vi.unstubAllEnvs();
     }
-  }, 120_000);
+  }), 120_000);
 
   it("interrupts generated live turns through both real owners and preserves provider terminal order", async () => {
     const desktop = await startDesktopOwner();
@@ -2860,11 +2910,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
   }, 120_000);
 
-  it("generated read, model, rename and seen histories agree with the desktop owner oracle", async () => {
-    const desktop = await startOutpostOwner("desktop");
+  it("generated read, model, rename and seen histories agree with the desktop owner oracle", (context) => runWithOwnedStartup(context, async (signal) => {
+    const desktop = await startOutpostOwner("desktop", { signal });
     let outpost: OwnerHost | undefined;
     try {
-      outpost = await startOutpostOwner();
+      outpost = await startOutpostOwner("headless", { signal });
       const hosts = [desktop, outpost];
       const refs = await Promise.all(hosts.map(async host => ({ backend: "codex" as const,
         threadId: (await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto", model: "gpt-5.5", reasoningEffort: "medium" })).threadId })));
@@ -2905,9 +2955,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         expect(excluded.threads, host.name).toEqual([]);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
+  }), 120_000);
 
-  async function openCodexGate() {
+  async function openCodexGate(signal = AbortSignal.timeout(15_000)) {
     const sockets = new Set<Socket>();
     const server = createServer(socket => {
       sockets.add(socket);
@@ -2918,7 +2968,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => resolve());
     });
-    const held = once(server, "connection", { signal: AbortSignal.timeout(15_000) });
+    const held = once(server, "connection", { signal });
     // The daemon may fail before the test can reach this boundary.
     void held.catch(() => {});
     let closing: Promise<void> | undefined;
@@ -2967,6 +3017,44 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await rm(directory, { recursive: true, force: true });
       }
     }
+  });
+
+  it("joins the daemon when startup is aborted during viewer enrollment", async ({ onTestFinished }) => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "pa-conformance-abort-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const gateway = await openCodexGate();
+    let starting: ReturnType<typeof startOutpostDaemon> | undefined;
+    onTestFinished(async () => {
+      await gateway.close();
+      await starting?.then((owner) => owner.close(), () => undefined);
+    });
+    const marker = path.join(directory, "profile-root");
+    const invite = encodeFederationInvite({
+      version: FEDERATION_INVITE_VERSION, token: "fixture-token", gatewayInstanceId: "fixture-gateway",
+      gatewayPublicKeyPem: "", gatewayNoisePublicKey: "", gatewayUrl: `ws://127.0.0.1:${gateway.port}`,
+      expiresAt: Date.now() + 60_000,
+    });
+    await mkdir(path.join(directory, "bin"));
+    await writeFile(path.join(directory, "bin", "pwragent.js"), `
+      if (process.argv[2] === "serve") {
+        require("node:fs").writeFileSync(${JSON.stringify(marker)}, process.env.PWRAGENT_HOME);
+        console.log('{"ready":true}');
+        setInterval(() => {}, 1000);
+      } else {
+        console.log(${JSON.stringify(JSON.stringify({ invite }))});
+      }
+    `);
+    const startup = new AbortController();
+    starting = startOutpostDaemon({ packageRoot: directory, signal: startup.signal });
+    const outcome = starting.catch((error: unknown) => error);
+    const [socket] = await gateway.held;
+    const closed = once(socket, "close");
+    socket.resume();
+    const failure = new Error("Sibling owner could not start");
+    startup.abort(failure);
+    expect(await outcome).toBe(failure);
+    await closed;
+    expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
   });
 
   // Keep each publication order across the real Outpost boundary. The registry

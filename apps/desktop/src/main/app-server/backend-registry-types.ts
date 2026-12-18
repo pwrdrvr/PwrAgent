@@ -1,3 +1,8 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import type { ArchiveDisplayDemand } from "./archive-display-demand";
+import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
+import type { LivePricingLines } from "./live-pricing-lines";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
 import { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
@@ -16,6 +21,7 @@ import {
   type ForgeAgentToolRuleGroup,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ListBackgroundTerminalsResponse } from "@pwragent/shared/contracts/background-terminals";
+import type { ThreadStartupStageChange } from "@pwragent/shared/thread-startup-stages";
 import { type ArchiveCleanupContext } from "./archive-cleanup-queue";
 import type { ProjectHeldWakeupStorage } from "../storage/desktop-runtime-storage";
 import type { RestartContinuationStorage } from "../storage/desktop-runtime-storage";
@@ -42,6 +48,8 @@ import type {
 } from "../storage/desktop-overlay-store";
 import { type McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import {
+  type AppServerApprovalPolicy,
+  type AppServerReasoningSummary,
   type ArchiveThreadRequest,
   type ArchiveThreadCleanupResult,
   type ArchiveThreadResponse,
@@ -53,6 +61,8 @@ import {
   type AppServerThreadActivityEntry,
   type AppServerThreadActivityDetail,
   type AppServerReviewContext,
+  type PinnedBranchReviewVerdict,
+  type AppServerReviewCouldNotRun,
   type AppServerReviewOutput,
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
@@ -64,6 +74,10 @@ import {
   type ThreadExecutionMode,
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  SetThreadSettledRequest,
+  SetThreadSettledResponse,
+} from "@pwragent/shared/contracts/thread-settle";
 import {
   type MarkThreadSeenRequest,
   type MarkThreadSeenResponse,
@@ -73,6 +87,7 @@ import {
   type SetThreadPinResponse,
   type NavigationDirectoryGitStatus,
   type NavigationDirectorySummary,
+  type NavigationThreadSummary,
   type NavigationLaunchpadDefaults,
   type DetachThreadPullRequestRequest,
   type DetachThreadPullRequestResponse,
@@ -91,6 +106,7 @@ import {
   type CodexEnvironmentStartupFailure,
   type ControlActiveTurnResponse,
   type ForkThreadRequest,
+  type ThreadStartupStageId,
   type ListThreadMcpServersResponse,
   type CancelThreadPrAutoDispatchRequest,
   type SendThreadPrAutoDispatchNowRequest,
@@ -124,7 +140,7 @@ import {
 import {
   type PwrAgentThreadOrchestrationResponse,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
-import { type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
+import { type AcpUsageTurnCompletion, type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type HelperModelId, type HelperModelResolution } from "@pwragent/shared/helper-models";
 import {
   type TaskMonitorResponse,
@@ -191,9 +207,21 @@ export type ForgeWriteApprovalNotes = {
 };
 
 export type BackendClient = {
+  /** The bundled skill roots this App Server was given, and whether it registered them. */
+  readSkillExtraRoots?(): { roots: readonly string[]; registered: boolean } | undefined;
   listBackgroundTerminals?(threadId: string): Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?(threadId: string, processId: string): Promise<boolean>;
+  cleanBackgroundTerminals?(threadId: string): Promise<boolean>;
+  approveGuardianDeniedAction?(threadId: string, event: Record<string, unknown>): Promise<boolean>;
+  listHooks?: CodexAppServerClient["listHooks"];
+  batchWriteConfig?: CodexAppServerClient["batchWriteConfig"];
+  readConfigRequirements?: CodexAppServerClient["readConfigRequirements"];
+  consumeRateLimitResetCredit?: CodexAppServerClient["consumeRateLimitResetCredit"];
+  sampleThread?: CodexAppServerClient["sampleThread"];
+  cancelThreadSample?: CodexAppServerClient["cancelThreadSample"];
   exportThreadForHandoff?(threadId: string): Promise<import("@pwragent/shared/contracts/thread-instance-handoff").ThreadHandoffExport>;
+  startDirectorWorker?: CodexAppServerClient["startDirectorWorker"];
+  isDirectorWorker?: CodexAppServerClient["isDirectorWorker"];
   startRealtime?: CodexAppServerClient["startRealtime"];
   stopRealtime?: CodexAppServerClient["stopRealtime"];
   appendRealtimeText?: CodexAppServerClient["appendRealtimeText"];
@@ -202,6 +230,7 @@ export type BackendClient = {
   close(): Promise<void>;
   getInitializeResult(): Promise<InitializeResult>;
   readServerCapabilities?(): Promise<CodexServerCapabilities>;
+  hasPendingFirstTurn?: CodexAppServerClient["hasPendingFirstTurn"];
   readThreadGoal?: CodexAppServerClient["readThreadGoal"];
   setThreadGoal?: CodexAppServerClient["setThreadGoal"];
   clearThreadGoal?: CodexAppServerClient["clearThreadGoal"];
@@ -210,7 +239,9 @@ export type BackendClient = {
   readConfiguredMcpServerNames?(params?: {
     cwd?: string;
   }): Promise<string[]>;
-  invalidateThreadListings?(notification?: AppServerNotification): void;
+  invalidateThreadListings?: CodexAppServerClient["invalidateThreadListings"];
+  shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
+  scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
       archived?: boolean;
@@ -221,6 +252,7 @@ export type BackendClient = {
       maxPages?: number;
       requireComplete?: boolean;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
       deadlineAt?: number;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
@@ -239,6 +271,7 @@ export type BackendClient = {
       limit?: number;
       all?: boolean;
       archived?: boolean;
+      includeInternalSubAgents?: boolean;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
   ): Promise<AppServerThreadSummary[]>;
@@ -261,6 +294,7 @@ export type BackendClient = {
   restoreThread?(params: { threadId: string }): Promise<{ threadId: string }>;
   renameThread?(params: { threadId: string; name: string }): Promise<{ threadId: string }>;
   updateThreadMetadata?(params: {
+    daybreakEnabled?: boolean;
     threadId: string;
     gitInfo?: {
       branch?: string | null;
@@ -279,6 +313,8 @@ export type BackendClient = {
     reasoningEffort?: string;
   }): Promise<HelperModelResolution>;
   generateStructuredObject?(params: {
+    requireExactModel?: boolean;
+    signal?: AbortSignal;
     helper: HelperModelId;
     model?: string;
     reasoningEffort?: string;
@@ -321,6 +357,7 @@ export type BackendClient = {
   ): () => void;
   readThread(params: {
     threadId: string;
+    deferCommandOutput?: boolean;
     includeTurns?: boolean;
     before?: string;
     limit?: number;
@@ -344,12 +381,13 @@ export type BackendClient = {
     cwd?: string;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     defaultModeRequestUserInput?: boolean;
@@ -362,43 +400,56 @@ export type BackendClient = {
   forkThread?(params: {
     skillExclusions?: readonly string[];
     threadId: string;
+    lastTurnId?: string;
+    beforeTurnId?: string;
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    modelProvider?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    deferGoalContinuation?: boolean;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadForkParams["config"];
   }): Promise<{ threadId: string }>;
   readTurnRoot?(params: { threadId: string; turnId: string }): Promise<string | undefined>;
   startTurn(params: {
     threadId: string;
+    clientUserMessageId?: string;
+    onFactoryBuilderConfigReplaced?: () => void;
+    onTerminalResult?: Parameters<CodexAppServerClient["startTurn"]>[0]["onTerminalResult"];
     agentMemoryContext?: string;
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     input: AppServerTurnInputItem[];
     onInputTextPrepared?: (text: string | undefined) => void;
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     defaultModeRequestUserInput?: boolean;
     dynamicTools?: CodexDynamicToolSpec[];
+    requireThreadResume?: boolean;
+    reloadThreadForMcpConfig?: true | "if_supported";
     pwrdrvrTokenMiser?: CodexPwrdrvrTokenMiserActivation | null;
   }): Promise<{
     threadId: string;
     turnId: string;
   }>;
+  startFactoryBuilderTurn?: CodexAppServerClient["startFactoryBuilderTurn"];
   recoverInvalidPersistedResponseMessageIds?(params: {
     failureMessage: string;
     forkLineageThreadIds?: string[];
@@ -420,6 +471,7 @@ export type BackendClient = {
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     dynamicTools?: CodexDynamicToolSpec[];
+    requireThreadResume?: boolean;
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }>;
   listModels?(diagnostics?: {
     callerReason?: string;
@@ -435,9 +487,16 @@ export type BackendClient = {
   unsubscribeIdleThreads?(params: {
     idleMs: number;
     isThreadBusy: (threadId: string) => boolean;
+    threadIds?: readonly string[];
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
-  readAppServerProcessSample?(): Promise<CodexAppServerProcessSample | undefined>;
+  hasAppServerProcess?(): boolean;
+  listModelsIfRunning?: CodexAppServerClient["listModelsIfRunning"];
+  readAppServerExecutable?(): { command: string; version?: string } | undefined;
+  readAppServerProcessSample?(options?: {
+    includeDescendants?: boolean;
+    minUptimeMs?: number;
+  }): Promise<CodexAppServerProcessSample | undefined>;
   getAppServerRecycleStatus?(): CodexAppServerRecycleStatus;
   /**
    * Move new work onto the Codex now selected, draining the old process
@@ -445,6 +504,8 @@ export type BackendClient = {
    * which restart at an idle boundary instead.
    */
   rolloverAppServer?(params: { selection: number }): Promise<CodexAppServerRolloverOutcome>;
+  readAppServerGenerationStatus?(): { current: number };
+  checkAppServerHealth?(settingsOverride?: CodexAppServerRecycleSettings): Promise<void>;
   maybeRecycleIdleAppServer?(params: {
     settings: CodexAppServerRecycleSettings;
     isQuiescent: () => boolean;
@@ -467,6 +528,8 @@ export type BackendClient = {
     reasoningEffort?: string;
     fastMode?: boolean;
   }): Promise<{ threadId: string; turnId: string; itemId?: string }>;
+  readMcpApp?: CodexAppServerClient["readMcpApp"];
+  callMcpAppTool?: CodexAppServerClient["callMcpAppTool"];
   listMcpServers?(params: {
     threadId?: string;
     detail: ListThreadMcpServersResponse["detail"];
@@ -474,7 +537,9 @@ export type BackendClient = {
   reloadMcpConfig?(): Promise<void>;
   startMcpServerOAuthLogin?(params: {
     name: string;
-  }): Promise<{ authorizationUrl: string }>;
+    threadId?: string;
+    environmentId?: string | null;
+  }): Promise<{ authorizationUrl: string; loginId?: string }>;
   removeMcpServer?(params: { name: string }): Promise<void>;
   steerTurn?(params: {
     threadId: string;
@@ -491,7 +556,7 @@ export type BackendClient = {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
@@ -514,6 +579,8 @@ export type PendingThreadStartSource = Pick<AppServerPendingThreadStart,
 
 export type PendingThreadStartReporter = {
   setupProgress: (event: Omit<CodexEnvironmentSetupProgressEvent, "directoryKey">) => void;
+  /** A worktree or provider step; setup steps follow `setupProgress`. */
+  stage: (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => void;
   land(threadId: string, failure?: CodexEnvironmentStartupFailure): Promise<void>;
 };
 
@@ -543,7 +610,21 @@ export type QuitThreadSource = {
 export type LiveCodexToolItem = { turnId: string; itemType: string; turnEnded?: boolean };
 
 export type PendingServerRequest = {
-  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string };
+  /** Owner-created approval. The durable workflow's signal controls withdrawal. */
+  workflow?: true;
+  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
+  /**
+   * A sub-agent raised it on `owner`, and it waits on the thread that owns
+   * that sub-agent. It ends with the sub-agent's turn or when the sub-agent
+   * unloads, not when the owning thread does.
+   */
+  subAgent?: true;
+  /**
+   * The turn that raised it ended while it waited on its own thread. If
+   * that thread turns out to be a worker, the request is withdrawn rather
+   * than moved to the worker's owner.
+   */
+  raisedTurnEnded?: true;
   backend: AppServerBackendKind;
   notification: AppServerPendingRequestNotification;
   resolve: (response: SubmitServerRequestRequest["response"]) => void;
@@ -696,6 +777,8 @@ export type ArchiveCleanupMetadata = {
   archivedThreads: AppServerThreadSummary[];
   thread: AppServerThreadSummary;
   overlaysByThreadKey?: Map<string, ThreadOverlayState | undefined>;
+  /** Overlay evidence already read for the worktree's scoped inventory. */
+  worktreeOverlayFor?: (key: string) => ThreadOverlayState | undefined;
   activeChildren?: AppServerThreadSummary[];
   legacyParentBackends?: Set<AppServerBackendKind>;
   worktreeEvidence?: {
@@ -719,6 +802,8 @@ export type ArchiveCleanupDiscoveryRequest = {
   /** Fresh global membership/overlays, with Git probes limited to this scope. */
   ownershipScope?: string;
   removalAdmission?: ArchiveWorkspaceAdmission;
+  /** A serial container repair needs current archived membership for its owner. */
+  verifyArchivedTarget?: boolean;
   /** Collects each identity row before overlay merging, for the fleet index. */
   fleetRows?: Array<{ backend: AppServerBackendKind; base: AppServerThreadSummary; overlay?: ThreadOverlayState; archived: boolean }>;
   onDiscoveryProgress?: (progress: MaintenanceDiscoveryProgress) => void;
@@ -821,6 +906,7 @@ export type TaskMonitorDelegationRecord = {
   cancellation?: TaskMonitorCancellationState;
   finalizationStarted?: boolean;
   recoveryAttempted?: boolean;
+  terminalFailure?: string;
   recoveredAfter?: "completed" | "failed" | "cancelled";
   staleInterruptAttempted?: boolean;
   /**
@@ -830,6 +916,17 @@ export type TaskMonitorDelegationRecord = {
   awaitingClaudeTaskWake?: boolean;
   startupTimeoutSeconds: number;
   task: string;
+};
+
+/** Local-owner-only review of a verified, committed branch range. */
+export type PinnedManagedBranchReview = {
+  id: string;
+  context: AppServerReviewContext & { baseCommit: string; headCommit: string; baseBranch: string };
+  beforeTurn(): Promise<void>;
+  observe(
+    reviewerThreadId: string, turnId: string,
+    result?: PinnedBranchReviewVerdict | "failed" | "cancelled",
+  ): void;
 };
 
 export type ReviewSubAgentRecord = {
@@ -844,6 +941,7 @@ export type ReviewSubAgentRecord = {
    * thread that may have moved on.
    */
   context?: AppServerReviewContext;
+  pinnedBranchReview?: PinnedManagedBranchReview;
   createdAt: number;
   displayText: string;
   fastMode?: boolean;
@@ -868,18 +966,20 @@ export type ReviewTerminal = {
   method: "turn/completed" | "turn/failed" | "turn/cancelled";
   output?: Extract<AppServerNotification, { method: "turn/completed" }>["params"]["turn"]["output"];
   submittedOutput?: AppServerReviewOutput;
+  /** The reviewer's own report that it could not review. */
+  submittedCouldNotRun?: AppServerReviewCouldNotRun;
   threadId: string;
   turnId: string;
 };
 
 export type AgentAntigravityReviewAccess = {
-  mode: string;
   fullAccess: boolean;
   /** Owner-provided patch for a pinned PR, relative to the review workspace. */
   pinnedPatchFile?: string;
 };
 
 export type PendingReviewStartRecord = {
+  continuation?: string;
   agentRequestKey?: string;
   agentAntigravityAccess?: AgentAntigravityReviewAccess;
   turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -887,6 +987,12 @@ export type PendingReviewStartRecord = {
   backend: AppServerBackendKind;
   threadId: string;
   invokingTurnId: string;
+  /**
+   * True after `invokingTurnId` completed while a turn-boundary handoff,
+   * dispatch suspension, or in-flight start held the thread. Rebinds to the
+   * next started turn or drains once dispatch becomes available.
+   */
+  awaitingTurnBoundary?: true;
   request: StartReviewRequest;
   createdAt: number;
   updatedAt: number;
@@ -1038,6 +1144,7 @@ export type ModelSettings = {
   fallbackReasoningEfforts?: readonly (string | undefined)[];
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   providerSettings?: NavigationLaunchpadDefaults["providerSettings"];
 };
 
@@ -1067,7 +1174,26 @@ export type ThreadListCallerReason =
   | "workspace-handoff"
   | (string & {});
 
+export type RegistryThreadListParams = {
+  archived?: boolean;
+  backend?: AppServerBackendKind;
+  callerReason?: ThreadListCallerReason;
+  enrichDirectories?: boolean;
+  skipPendingDirectoryEnrichment?: boolean;
+  requireComplete?: boolean;
+  filter?: string;
+  forceRefresh?: boolean;
+  limit?: number;
+  maxPages?: number;
+  skipArchivedMetadataRefresh?: boolean;
+  /** A shared index may acquire a display reader after this listing starts. */
+  archiveDisplay?: ArchiveDisplayDemand;
+  /** Use archived metadata already in memory and leave refresh scheduling to display readers. */
+  cacheOnlyArchivedMetadata?: boolean;
+};
+
 export type StartupProviderThreadRefresh = Readonly<{
+  deferredCodexArchiveMetadata?: true;
   backends: readonly AppServerBackendKind[];
   threads: readonly AppServerThreadSummary[];
 }>;
@@ -1079,10 +1205,37 @@ export type McpGatewayConversationConsent = {
   approved: boolean;
 };
 
+export type ArchivedMetadataObservation = {
+  cleanupGeneration: number;
+  scheduledGeneration?: number;
+  /** Recheck admitted displays only if this listing changes its own membership fence. */
+  pendingMembership?: Map<ThreadListCacheState, () => void>;
+};
+
 export type ThreadListCacheState = {
+  /** Scoped cache entries that supplied a stack aggregate with deferred picker choices. */
+  stackChildren?: Map<string, ThreadListCacheState>;
   archived: boolean;
+  forceRefresh?: boolean;
+  requiresSuccessfulCodexRead?: boolean;
+  backend?: AppServerBackendKind;
+  /** An aggregate cache entry forwards display demand to its nested Codex observation. */
+  codexArchiveDisplay?: ArchiveDisplayDemand;
+  /** Startup can publish a successful active read even if worker discovery was incomplete. */
+  deferredArchiveMetadata?: "startup" | "cache-only";
+  waitingForArchiveDisplay?: boolean;
+  /** Settles at the active provider read, ahead of worker and overlay discovery. */
+  archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
+  completeCodexInventory?: boolean;
+  observationSequence?: number;
+  lookupOnly?: boolean;
+  retainedById?: Map<string, AppServerThreadSummary>;
   expiresAt?: number;
   promise?: Promise<AppServerThreadSummary[]>;
+  providerRead?: {
+    observationSequence: number;
+    result: Promise<{ threads: AppServerThreadSummary[]; enriched: boolean }>;
+  };
   threads?: AppServerThreadSummary[];
 };
 
@@ -1100,7 +1253,7 @@ export type ThreadListCacheHit = {
  * needs: how to reach its top-level ancestor, whether that ancestor renders,
  * and how to address it for a pin.
  */
-export type CreatedThreadVisibilityRow = {
+export type CreatedThreadVisibilityRow = Pick<NavigationThreadSummary, "settledAt" | "snoozedUntil"> & {
   backend: AppServerBackendKind;
   /** Absent once the walk reaches a row this directory renders top-level. */
   parentKey?: string;
@@ -1138,13 +1291,22 @@ export type MessagingArchiveCleanupStore = Pick<
   | "findActiveBindingsForBackend"
   | "findActiveBindingsForThread"
   | "revokeBinding"
->;
+> & Partial<Pick<MessagingStoreLike, "deletePendingIntentsForThreads" | "findActiveBindings">>;
 
 export type MessagingArchiveCleaner = {
   requestBindingRevokeAllForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "thread-archive";
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
+  }): Promise<{
+    notifiedCount: number;
+    revokedCount: number;
+  }>;
+  requestBindingRevokeAllForThreads?(params: {
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>;
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
   }): Promise<{
     notifiedCount: number;
     revokedCount: number;
@@ -1227,6 +1389,61 @@ export type AgentThreadActions = {
   setThreadParent?: (
     request: SetThreadParentRequest,
   ) => Promise<SetThreadParentResponse>;
+  /** Settles or unsettles a thread through the owner's own path. */
+  setThreadSettled?: (
+    request: SetThreadSettledRequest,
+  ) => Promise<SetThreadSettledResponse>;
+  /** Batched local settle/unsettle in one SQLite commit. */
+  setThreadsSettled?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+  }) => Promise<Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    settledAt?: number;
+    refusal?: SetThreadSettledResponse["refusal"];
+    changed: boolean;
+    error?: string;
+  }>>;
+  /** Batched local pin/unpin in one SQLite commit. */
+  setThreadsPin?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+    pinned: boolean;
+  }) => Promise<Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    pinnedRank?: string;
+    changed: boolean;
+    error?: string;
+  }>>;
+  /** Batched local seen/unread watermark update in one SQLite commit. */
+  markThreadsSeen?: (request: {
+    threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
+  }) => Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>>;
+  /** Mutates a local thread's emoji reactions through the canonical owner path. */
+  mutateThreadReactions?: (request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    mutation: import("@pwragent/shared/thread-reactions").ThreadReactionMutation;
+    dryRun?: boolean;
+    maxReactions?: number;
+  }) => Promise<
+    | {
+        ok: true;
+        backend: AppServerBackendKind;
+        threadId: string;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  >;
 };
 
 /** The app-level Thread maintenance service, injected so the registry never
@@ -1293,6 +1510,7 @@ export type AcceptedActiveTurnControlRequest = {
 export type CodexRetryableTurnStart = {
   kind: "turn";
   params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     backend: "codex";
     threadId: string;
     input: AppServerTurnInputItem[];
@@ -1300,13 +1518,15 @@ export type CodexRetryableTurnStart = {
     turnInputSource?: TurnInputSource;
     reviewFix?: boolean;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
+    clientUserMessageId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
     agentMessageOrigins?: AppServerThreadMessageOrigin[];
     agentMessages?: ThreadTurnQueueEntry["agentMessages"];
@@ -1330,7 +1550,12 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readUsageActivity"
     | "listRemoteThreadPins"
     | "readProjectCheckoutGroups"
+    | "readProjectPathRedirects"
+    | "migrateProjectDirectoryPath"
+    | "countWorktreeSnapshotsForRepository"
     | "listThreadCompactions"
+    | "readLatestThreadCompactionAt"
+    | "readThreadContextWindow"
     | "recordThreadCompaction"
     | "readTokenMiserGatePricingLines"
     | "readTokenMiserLegacyReplayCounts"
@@ -1340,14 +1565,21 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readThreadUsageActivities"
     | "readThreadUsageActivityForTurn"
     | "readThreadTurnUsageLines"
+    | "readThreadLatestCumulativeUsage"
+    | "readThreadTurnTimings"
+    | "readThreadPricingPage"
+    | "readPricingHistoryRevision"
+    | "readThreadSpendMicros"
     | "readThreadUsageSettings"
     | "markThreadToolInvocationsNoisy"
     | "setThreadSpendAlertPending"
     | "persistThreadToolInvocationBoundary"
+    | "upsertThreadToolInvocations"
     | "upsertThreadSubAgents"
     | "upsertThreadUsageLines"
     | "writeThreadGitWorkingStateCacheEntry"
     | "getVoiceManagerThread"
+    | "clearVoiceManagerThread"
     | "getArchiveCleanupOverlayStates"
     | "readArchiveCleanupChangeToken"
     | "listFinishedMonitorWorkerThreadKeys"
@@ -1392,6 +1624,8 @@ export type PendingLiveThreadUsageLine = {
   backend: AppServerBackendKind;
   line: ThreadUsageLineRecord;
   observationSequence: number;
+  acpCompletion?: AcpUsageTurnCompletion;
+  limitObservation?: UsageLimitObservation;
 };
 
 export type LiveThreadUsageBatch = {
@@ -1407,7 +1641,32 @@ export type LiveCodexNativeSubAgentUsage = Pick<
   ThreadSubAgentSummary,
   "monitorUsage" | "preferredModel" | "preferredReasoningEffort" | "updatedAt"
 > & {
-  lines: ReadonlyMap<string, ThreadUsageLineRecord>;
+  lines: LivePricingLines;
+};
+
+/**
+ * A running managed review or task monitor's latest usage, held in memory
+ * until turn terminal, completion, cancellation, or shutdown so streaming
+ * token updates do not thrash SQLite on every LLM response.
+ */
+export type LiveTaskMonitorUsage = {
+  kind: "review" | "monitor";
+  backend: AppServerBackendKind;
+  /** Backend column stamped on the usage lines (matches SQLite readThreadPricing). */
+  usageLineBackend: AppServerBackendKind;
+  parentBackend: AppServerBackendKind;
+  parentThreadId: string;
+  monitorId: string;
+  monitorThreadId: string;
+  monitorTurnId?: string;
+  lines: LivePricingLines;
+  lineSequences: Map<string, number>;
+  monitorUsage?: TaskMonitorUsageSnapshot;
+  cardDirty: boolean;
+  sequence: number;
+  updatedAt: number;
+  reviewRecord?: ReviewSubAgentRecord;
+  monitorRecord?: TaskMonitorDelegationRecord;
 };
 
 export type LiveThreadUsageEmitWork = {
@@ -1425,6 +1684,7 @@ export type LiveThreadUsageEmitWork = {
 };
 
 export type RecentlyCompletedThreadUsageTurn = {
+  acpPromptSettling?: true;
   completedAt?: number;
   startedAt?: number;
   turnId: string;
@@ -1435,9 +1695,40 @@ export type LiveThreadUsageAggregate = {
   usage: TaskMonitorTokenUsageBreakdown;
 };
 
+export type LiveThreadRequestUsageEntry = {
+  observedAt: number;
+  tokens: TaskMonitorTokenUsageBreakdown;
+};
+
+export type LiveThreadRequestPricingCache = {
+  key: string;
+  valid: boolean;
+  catalogId?: string;
+  currency?: "USD";
+  provider?: string;
+  serviceTier?: string;
+  firstRateId?: string;
+  firstCatalogVersion?: string;
+  apiRateIds?: readonly string[];
+  catalogVersions?: readonly (string | undefined)[];
+  codexCreditsValid?: boolean;
+  codexCreditRateIds?: readonly string[];
+  codexCreditTotalMicros?: number;
+  cacheWriteInputCostMicros?: number;
+  cachedInputCostMicros?: number;
+  outputCostMicros?: number;
+  totalCostMicros?: number;
+  uncachedInputCostMicros?: number;
+};
+
 export type LiveThreadRequestUsage = {
   cumulativeInputTokens: number;
-  requests: Array<{ observedAt: number; tokens: TaskMonitorTokenUsageBreakdown }>;
+  latestRequest: LiveThreadRequestUsageEntry;
+  length: number;
+  previous?: LiveThreadRequestUsage;
+  requestTotal: TaskMonitorTokenUsageBreakdown;
+  pricingCache?: LiveThreadRequestPricingCache;
+  readonly requests: ReadonlyArray<LiveThreadRequestUsageEntry>;
 };
 
 export type RequestComponentsCost = {

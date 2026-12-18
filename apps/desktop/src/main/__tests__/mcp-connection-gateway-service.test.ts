@@ -1,18 +1,22 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
-import { SandboxerConnection } from "../mcp-connections/sandboxer-connection";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
+import { McpRemoteSecretVault } from "../mcp-connections/mcp-remote-secret-vault";
+import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import * as appState from "../state/app-state";
+import { MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionBrokerDiscovery } from "../mcp-connections/mcp-connection-broker-discovery";
 import { PwrGitConnectionService } from "../mcp-connections/pwrgit-connection-service";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
+import { McpReauthorizationRequiredError } from "../mcp-connections/mcp-oauth-session-coordinator";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
+import { ConnectionRpcClient, isStaleGatewayTool } from "../mcp-connections/mcp-connection-rpc-client";
 import { RelaySessionPool } from "../mcp-connections/mcp-relay-session-pool";
 
 /**
@@ -82,7 +86,6 @@ function temporaryRegistry(): McpConnectionRegistry {
   const registry = new McpConnectionRegistry({
     configPath: path.join(directory, "config.toml"),
   });
-  registry.setSandboxerTransport("local_cli");
   return registry;
 }
 
@@ -106,7 +109,7 @@ describe("McpConnectionGatewayService", () => {
     const settings = createSettings();
     const fetchFn = vi.fn(async () => new Response("unexpected network request"));
     const openExternal = vi.fn(async () => undefined);
-    const service = new McpConnectionGatewayService({ registry, settings, fetchFn, openExternal, sandboxer: sandboxerStub(), leaseManager: null });
+    const service = new McpConnectionGatewayService({ registry, settings, fetchFn, openExternal, leaseManager: null });
     services.push(service);
     await expect(service.authorizeConnection(connection.id)).rejects.toThrow("not browser OAuth");
     expect(openExternal).not.toHaveBeenCalled();
@@ -121,7 +124,7 @@ describe("McpConnectionGatewayService", () => {
   it("encrypts IPC session tokens without returning them and clears them on endpoint change or disconnect", async () => {
     const registry = temporaryRegistry();
     const settings = createSettings();
-    const service = new McpConnectionGatewayService({ registry, settings, sandboxer: sandboxerStub(), leaseManager: null });
+    const service = new McpConnectionGatewayService({ registry, settings, leaseManager: null });
     services.push(service);
     const serverUrl = process.platform === "win32" ? "pipe:///pipe/token-fixture#/mcp" : "unix:///tmp/private/token-fixture.sock#/mcp";
     const connection = await service.createConnection({ displayName: "Token fixture", serverUrl, ipcBearerToken: "native-session-ticket" });
@@ -168,7 +171,7 @@ describe("McpConnectionGatewayService", () => {
         fc.array(arbStep, { maxLength: 10 }),
         async (initial, steps) => {
           const settings = createSettings();
-          const service = new McpConnectionGatewayService({ registry: temporaryRegistry(), settings, sandboxer: sandboxerStub(), leaseManager: null });
+          const service = new McpConnectionGatewayService({ registry: temporaryRegistry(), settings, leaseManager: null });
           services.push(service);
           const ids: string[] = [];
           const urls: string[] = [];
@@ -251,8 +254,201 @@ describe("McpConnectionGatewayService", () => {
     );
   });
 
+  it.each(["first sign-in", "expired tool call", "consent denied", "pending selection", "deselected"])("recovers a selected OAuth server through loopback: %s", async (scenario) => {
+    const registry = temporaryRegistry();
+    const connection = registry.create({ displayName: "Search", serverUrl: "https://search.example/mcp" });
+    const issuer = "https://login.example";
+    const openExternal = vi.fn(async (link: string) => {
+      const url = new URL(link);
+      expect(url.origin).toBe(issuer);
+      expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+      const callback = new URL(url.searchParams.get("redirect_uri")!);
+      expect(callback.hostname).toBe("127.0.0.1");
+      if (scenario === "consent denied") callback.searchParams.set("error", "access_denied");
+      else callback.searchParams.set("code", "fixture-code");
+      callback.searchParams.set("state", url.searchParams.get("state")!);
+      const response = await fetch(callback);
+      expect(response.ok).toBe(scenario !== "consent denied");
+      await response.body?.cancel();
+    });
+    // Only the upstream and browser are simulated. Discovery, registration,
+    // PKCE, loopback callback, credential storage and tool listing are real.
+    const peerStarted = Promise.withResolvers<void>();
+    const peerReleased = Promise.withResolvers<void>();
+    let selected = true;
+    let rejected = 0;
+    let executed = 0;
+    const fetchFn = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+        if (scenario === "deselected") selected = false;
+        return Response.json({ resource: connection.serverUrl, authorization_servers: [issuer] });
+      }
+      if (url.pathname.startsWith("/.well-known/")) return Response.json({
+        issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token",
+        registration_endpoint: issuer + "/register", response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+      if (url.pathname === "/register") return Response.json({ client_id: "fixture-client", ...JSON.parse(String(init?.body)) });
+      if (url.pathname === "/token") {
+        const fields = new URLSearchParams(String(init?.body));
+        expect(fields.get("code")).toBe("fixture-code");
+        expect(fields.get("code_verifier")).toBeTruthy();
+        return Response.json({ access_token: "fixture-access", token_type: "Bearer" });
+      }
+      const bearer = new Headers(init?.headers).get("authorization");
+      if (init?.method !== "POST") return new Response(null, { status: 405 });
+      const message = JSON.parse(String(init.body));
+      if (message.method === "tools/call") {
+        if (message.params?.arguments?.hold) {
+          peerStarted.resolve();
+          await peerReleased.promise;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Finished" }] } });
+        }
+        if (bearer === "Bearer old") {
+          rejected++;
+          return new Response(null, { status: 401 });
+        }
+        expect(bearer).toBe("Bearer fixture-access");
+        executed++;
+        return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Found it" }] } });
+      }
+      if (message.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const result = message.method === "initialize"
+        ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Atlas", version: "1" } }
+        : { tools: [{ name: "lookup", inputSchema: { type: "object" } }] };
+      return Response.json({ jsonrpc: "2.0", id: message.id, result });
+    };
+    const settings = createSettings();
+    if (scenario === "expired tool call") await settings.saveMcpConnectionCredentials(JSON.stringify({
+      version: 1, credentials: { [connection.id]: { resourceUrl: connection.serverUrl, tokens: { access_token: "old", token_type: "Bearer" } } },
+    }));
+    const service = new McpConnectionGatewayService({
+      registry, settings, leaseManager: null, openExternal, fetchFn,
+      readGatewaySelection: async () => selected ? [connection.id] : [],
+    });
+    services.push(service);
+    const base = { connectionId: connection.id, scopeKey: JSON.stringify(["gateway", "codex", "thread"]),
+      signal: new AbortController().signal, operation: "gateway/tools/list" as const };
+    if (scenario !== "expired tool call") await expect(service.requestGatewayToolOperation(base)).rejects.toThrow("Reauthorize");
+    expect(openExternal).not.toHaveBeenCalled();
+    await service.updateConnection({ connectionId: connection.id, autoReauthorize: true });
+    const native = async (pendingSelection?: true, threadId?: string) => {
+      const { server } = await service.registerBridge(connection.id, threadId, undefined, "codex", pendingSelection);
+      return new ConnectionRpcClient(server.env.PWRAGENT_MCP_CONNECTION_SOCKET, server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
+    };
+    if (scenario === "pending selection") {
+      await expect((await native()).request("describe")).rejects.toThrow();
+      expect(openExternal).not.toHaveBeenCalled();
+      await expect((await native(true)).request("describe")).resolves.toMatchObject({ tools: true });
+      expect(openExternal).toHaveBeenCalledOnce();
+      return;
+    }
+    if (scenario === "deselected") {
+      await expect(service.requestGatewayToolOperation(base)).rejects.toThrow();
+      expect(openExternal).not.toHaveBeenCalled();
+      return;
+    }
+    if (scenario === "expired tool call") {
+      const bridge = await native(undefined, "other");
+      const events = vi.fn();
+      await bridge.attach(undefined, events);
+      await bridge.request("describe");
+      const inFlight = bridge.request("tools/call", { name: "lookup", arguments: { hold: true } });
+      // Attach the rejection handler before the other call rotates authorization.
+      const settled = Promise.allSettled([inFlight]);
+      await peerStarted.promise;
+      const gateway = new McpGatewayToolService({ connections: service, selectedConnections: async () => [connection.id], approve: async () => true });
+      const context = { backend: "codex" as const, threadId: "thread", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" as const };
+      const { tools } = await gateway.search({ query: "lookup" }, context);
+      await expect(gateway.call({ ...tools[0], arguments: {} }, context)).resolves.toMatchObject({ result: { content: [{ text: "Found it" }] } });
+      peerReleased.resolve();
+      expect(await settled).toMatchObject([{ status: "fulfilled", value: { content: [{ text: "Finished" }] } }]);
+      await expect(bridge.request("describe")).resolves.toMatchObject({ tools: true });
+      expect(events).not.toHaveBeenCalledWith(expect.objectContaining({ method: "connection/closed" }));
+      expect({ rejected, executed }).toEqual({ rejected: 1, executed: 1 });
+      expect(openExternal).toHaveBeenCalledOnce();
+      return;
+    }
+    if (scenario === "consent denied") {
+      await expect(service.requestGatewayToolOperation(base)).rejects.toThrow("operator");
+      const elicit = vi.fn(async () => ({ action: "decline" }));
+      const gateway = new McpGatewayToolService({
+        connections: service, selectedConnections: async () => [connection.id], approve: async () => true, elicit,
+      });
+      const result = await gateway.search({ query: "lookup" }, {
+        backend: "codex", threadId: "thread", turnId: "turn", callId: "call", transport: "codex_dynamic_tool",
+      });
+      expect(elicit).toHaveBeenCalledOnce();
+      expect(elicit.mock.calls[0]).toEqual(expect.arrayContaining([
+        expect.objectContaining({ mode: "form", message: expect.stringContaining("Finish signing in") }),
+      ]));
+      expect(result.unavailable).toEqual([{ connectionId: connection.id, message: expect.stringContaining("Settings") }]);
+      expect(openExternal).toHaveBeenCalledOnce();
+      expect(executed).toBe(0);
+      return;
+    }
+    const [first, second] = await Promise.all([service.requestGatewayToolOperation(base), service.requestGatewayToolOperation(base)]);
+    expect(first).toMatchObject([{ toolName: "lookup" }]);
+    expect(second).toMatchObject([{ toolName: "lookup" }]);
+    expect(openExternal).toHaveBeenCalledOnce();
+  });
+
+  it.each(["allow", "preflight MFA", "deny", "changed schema", "ambiguous failure"])(
+    "revalidates a gateway call under its new authorization: %s", async (scenario) => {
+      const registry = temporaryRegistry();
+      const { id } = registry.create({ displayName: "Atlas", serverUrl: "https://atlas.example/mcp" });
+      registry.update({ connectionId: id, autoReauthorize: true });
+      const owner = new McpConnectionGatewayService({
+        registry, settings: createSettings(), leaseManager: null,
+        readGatewaySelection: async () => [id],
+      });
+      services.push(owner);
+      let completedSignIn = false;
+      let onRestoreClock: (() => void) | undefined;
+      onTestFinished(() => onRestoreClock?.());
+      const coordinator = { state: "ready", configured: async () => true, abandonAuthorization: vi.fn(),
+        authorize: vi.fn(async () => {
+          if (scenario === "allow" || scenario === "preflight MFA") {
+            const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 75_000);
+            onRestoreClock = () => clock.mockRestore();
+          }
+          completedSignIn = true;
+          coordinator.state = "ready";
+        }) };
+      const callTool = vi.fn(async () => {
+        if (!completedSignIn) {
+          coordinator.state = "reauthorization_required";
+          if (scenario === "ambiguous failure") throw new Error("Lost response");
+          throw new McpReauthorizationRequiredError();
+        }
+        return { content: [{ type: "text", text: "Found it" }] };
+      });
+      const listTools = async () => ({ tools: [{ name: "find", inputSchema: { type: "object" },
+        description: completedSignIn && scenario === "changed schema" ? "Changed tool" : "Lookup" }] });
+      Object.assign(owner, { coordinators: new Map([[id, coordinator]]), connectUpstreamClient: async () => ({
+        client: { listTools, callTool, close: async () => undefined }, transport: { close: async () => undefined },
+      }) });
+      const approve = vi.fn(async () => !completedSignIn || scenario !== "deny");
+      const gateway = new McpGatewayToolService({ connections: owner, selectedConnections: async () => [id], approve });
+      const context = { backend: "codex" as const, threadId: "thread", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" as const };
+      const { tools } = await gateway.search({ query: "find", connectionId: id }, context);
+      if (scenario === "preflight MFA") coordinator.state = "reauthorization_required";
+      const invocation = gateway.call({ connectionId: id, toolName: "find", schemaRevision: tools[0].schemaRevision, arguments: {} }, context);
+      if (scenario === "allow" || scenario === "preflight MFA") {
+        await expect(invocation).resolves.toMatchObject({ result: { content: [{ text: "Found it" }] } });
+      } else {
+        await expect(invocation).rejects.toThrow(scenario === "deny" ? "not approved"
+          : scenario === "changed schema" ? "changed" : "Lost response");
+      }
+      expect(coordinator.authorize).toHaveBeenCalledTimes(scenario === "ambiguous failure" ? 0 : 1);
+      expect(approve).toHaveBeenCalledTimes(scenario === "allow" || scenario === "deny" ? 2 : 1);
+      expect(callTool).toHaveBeenCalledTimes(scenario === "allow" ? 2 : 1);
+    },
+  );
+
   it("serves a changing full catalog and validates calls over the revocable socket", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let requiredType = "string";
     const listTools = vi.fn(async () => ({ tools: [{ name: "lookup", inputSchema: {
@@ -266,7 +462,7 @@ describe("McpConnectionGatewayService", () => {
     const first = await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }) as McpGatewayTool[];
     const other = await service.requestGatewayToolOperation({ ...base, scopeKey: JSON.stringify(["gateway", "codex", "fixture-thread-b"]), operation: "gateway/tools/list" }) as McpGatewayTool[];
     expect(first[0].definition.inputSchema.properties).toEqual({ id: { type: "string" } });
-    // Only the built-in Sandboxer CLI's instructions reach the agent. Any
+    // Only the built-in Boat connection's instructions reach the agent. Any
     // other server's would be untrusted text the agent is told to follow.
     expect(first.some((tool) => tool.serverInstructions)).toBe(false);
     expect(first[0].schemaRevision).not.toEqual(other[0].schemaRevision);
@@ -276,7 +472,9 @@ describe("McpConnectionGatewayService", () => {
     await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
     expect(callTool).toHaveBeenCalledOnce();
     requiredType = "number";
-    await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation })).rejects.toThrow("schema or authorization changed");
+    const stale = service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
+    await expect(stale).rejects.toThrow("schema or authorization changed");
+    await expect(stale.catch(isStaleGatewayTool)).resolves.toBe(true);
     expect(callTool).toHaveBeenCalledOnce();
     const updated = await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }) as McpGatewayTool[];
     await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation: { ...updated[0], arguments: { id: "wrong" } } })).rejects.toThrow("validated");
@@ -293,7 +491,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("gives live gateway catalog pages one 60-second budget", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let now = Date.now();
     const timeouts: number[] = [];
@@ -317,7 +515,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("rejects repeated pagination cursors instead of approving an incomplete catalog", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     const listTools = vi.fn(async () => ({ tools: [], nextCursor: "same" }));
     Object.assign(service, { connectUpstreamClient: async () => ({ client: { listTools, close: vi.fn(async () => undefined) }, transport: { close: vi.fn(async () => undefined) } }) });
@@ -327,7 +525,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("propagates cancellation without closing the shared session", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let entered!: () => void;
     const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -358,7 +556,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("does not resurrect a session whose authorization changed during connection", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let opened!: () => void;
     let release!: () => void;
@@ -384,7 +582,6 @@ describe("McpConnectionGatewayService", () => {
     const acquire = vi.fn();
     const publish = vi.spyOn(McpConnectionBrokerDiscovery.prototype, "publish");
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       settings: createSettings(),
       leaseManager: { id: "bootstrap-test", profile: "dev", acquire, release: vi.fn(), snapshot: vi.fn(), shouldRetryAcquisition: vi.fn() },
     });
@@ -414,7 +611,6 @@ describe("McpConnectionGatewayService", () => {
     const fetchFn = vi.fn(async () => { throw new Error("PwrSnap has no network endpoint."); });
     const status = async (installPaths: string[], listening: boolean) => {
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         fetchFn,
         resolveInstallPaths: () => installPaths,
         isPwrSnapListening: async () => listening,
@@ -450,7 +646,6 @@ describe("McpConnectionGatewayService", () => {
     let installs = [pwrSnapInstall({ relay: false })];
     const settings = createSettings(createAuthorizedCredential("fixture-legacy-access"));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry: temporaryRegistry(),
       fetchFn,
       openExternal,
@@ -485,7 +680,6 @@ describe("McpConnectionGatewayService", () => {
 
   it("reuses one revocable stdio bridge grant for a configured thread", async () => {
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       settings: createSettings(),
       resolveInstallPaths: () => [pwrSnapInstall()],
@@ -518,7 +712,6 @@ describe("McpConnectionGatewayService", () => {
     });
     let gatewayEnabled = true;
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       gatewayEnabled: () => gatewayEnabled,
       registry,
@@ -547,7 +740,6 @@ describe("McpConnectionGatewayService", () => {
   it("keeps blocking upstream tool calls alive beyond the SDK default", async () => {
     const callTool = vi.fn(async () => ({ content: [] }));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       settings: createSettings(JSON.stringify({
         tokens: { access_token: "secret", token_type: "bearer" },
       })),
@@ -601,78 +793,6 @@ describe("McpConnectionGatewayService", () => {
       undefined,
       { signal: abortController.signal, timeout: 720_000 },
     );
-  });
-
-  it("records sandboxes a thread creates through Sandboxer, and nothing else", async () => {
-    const created = JSON.stringify({ id: "sb_abc123", name: "pwragent-feat-x", state: "ready" });
-    const callTool = vi.fn(async (request: { name: string }) => request.name === "create_sandbox"
-      ? { content: [{ type: "text", text: created }] }
-      : { content: [{ type: "text", text: "{}" }] });
-    const recordCreatedSandbox = vi.fn();
-    const registry = temporaryRegistry();
-    registry.setEnabled("builtin:sandboxer", true);
-    const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
-      settings: createSettings(),
-      registry,
-      leaseManager: null,
-      recordCreatedSandbox,
-    });
-    services.push(service);
-    const token = "sandboxer-token";
-    Object.assign(service, {
-      upstreamSessions: new Map([[token, {
-        client: { callTool, close: vi.fn(async () => undefined) },
-        transport: { close: vi.fn(async () => undefined) },
-      }]]),
-      ...sharedRelaySessions("pwrsnap", { callTool, close: vi.fn(async () => undefined) }),
-    });
-    const bridge = service as unknown as {
-      dispatchBridgeOperation: (
-        token: string,
-        grant: { connectionId: string; threadId?: string },
-        operation: unknown,
-        params: unknown,
-      ) => Promise<unknown>;
-    };
-    const call = async (threadId: string | undefined, name = "create_sandbox", connectionId = "builtin:sandboxer") =>
-      await bridge.dispatchBridgeOperation(
-        token,
-        { connectionId, ...(threadId === undefined ? {} : { threadId }) },
-        "tools/call",
-        { name, arguments: {} },
-      );
-
-    // A thread's native bridge names only the thread.
-    await call("thread-native");
-    expect(recordCreatedSandbox).toHaveBeenLastCalledWith(expect.objectContaining({
-      connectionId: "builtin:sandboxer",
-      sandboxId: "sb_abc123",
-      name: "pwragent-feat-x",
-      threadId: "thread-native",
-    }));
-    expect(recordCreatedSandbox.mock.calls[0]?.[0]).not.toHaveProperty("backend");
-
-    // Not recorded: other tools, other connections, Settings discovery (no
-    // thread), and PwrAgent's own cleanup sessions.
-    await call("thread-native", "list_sandboxes");
-    await call("thread-native", "create_sandbox", "pwrsnap");
-    await call(undefined);
-    await call(JSON.stringify(["pwragent-cleanup", "codex", "thread-1"]));
-    expect(recordCreatedSandbox).toHaveBeenCalledTimes(1);
-
-    // A failed create records nothing, and the result still reaches the caller.
-    callTool.mockResolvedValueOnce({ isError: true, content: [{ type: "text", text: created }] } as never);
-    await expect(call("thread-native")).resolves.toMatchObject({ isError: true });
-    expect(recordCreatedSandbox).toHaveBeenCalledTimes(1);
-
-    // A recorder failure never fails the tool call.
-    recordCreatedSandbox.mockImplementationOnce(() => {
-      throw new Error("database is locked");
-    });
-    await expect(call("thread-native")).resolves.toMatchObject({
-      content: [{ type: "text", text: created }],
-    });
   });
 
   it("reads a PwrSnap image only through the live session that returned it to its thread", async () => {
@@ -815,7 +935,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.atlassian.com/v2/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -884,7 +1003,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -920,7 +1038,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1005,7 +1122,6 @@ describe("McpConnectionGatewayService", () => {
         });
       });
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         registry,
         settings,
         fetchFn,
@@ -1050,7 +1166,6 @@ describe("McpConnectionGatewayService", () => {
         serverUrl: "https://mcp.datadoghq.com/mcp",
       });
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         gatewayEnabled: params.gatewayEnabled ?? (() => true),
         registry,
         settings: createSettings(),
@@ -1062,6 +1177,22 @@ describe("McpConnectionGatewayService", () => {
       Object.assign(service, { connectUpstreamClient: params.upstream.connect });
       return { connection, registry, service };
     }
+
+    it("requires observed listing capability for intake readiness", async () => {
+      let names: string[] = [];
+      const upstream = fakeUpstream(async () => ({ tools: names.map((name) => ({ name })) }));
+      const { connection, service } = serviceWith({ upstream });
+      const inspect = () => service.peekConnectionDiscovery(
+        (candidate) => candidate.id === connection.id, (tools) => tools.includes("list_issues"),
+      );
+      expect(inspect()).toBe("untested");
+      for (const inventory of [[], ["get_issue"], ["list_issues"]]) {
+        names = inventory;
+        await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(inspect()).toBe(inventory.includes("list_issues") ? "ready" : "unsupported");
+      }
+      expect(upstream.connect).toHaveBeenCalledTimes(3);
+    });
 
     it("pages through the server's list, closes its session, and keeps the answer", async () => {
       const upstream = fakeUpstream(async (params) =>
@@ -1189,6 +1320,735 @@ describe("McpConnectionGatewayService", () => {
         broker.dispatchBrokerOperation("broker/list-tools", {}),
       ).rejects.toThrow("Invalid MCP connection tool list request.");
     });
+
+    describe("after a sign-in changes what the account can reach", () => {
+      const accessReport = {
+        name: "list_workspaces",
+        annotations: { readOnlyHint: true, destructiveHint: false },
+        inputSchema: { type: "object", properties: {} },
+      };
+      const tools = [{ name: "list_apps" }, { name: "create_app" }, accessReport];
+
+      function workspaceEntry(workspace: string, permissions: string[], extra: object = {}) {
+        return { workspace, name: workspace.toUpperCase(), role: "owner", permissions, ...extra };
+      }
+
+      function reportingUpstream(answers: unknown[], serverInfo: object = { name: "pwrapps", title: "PwrApps", version: "1.0.0" }) {
+        const close = vi.fn(async () => undefined);
+        const callTool = vi.fn(async () => answers.shift() ?? answers.at(-1));
+        const listTools = vi.fn(async () => ({ tools }));
+        const connect = vi.fn(async () => ({
+          client: { listTools, callTool, close, getServerVersion: () => serverInfo },
+          transport: { close: vi.fn(async () => undefined) },
+        }));
+        return { callTool, close, connect };
+      }
+
+      const revision = async (service: McpConnectionGatewayService, connectionId: string) =>
+        (await service.listConnections()).find((candidate) => candidate.id === connectionId)?.discovery?.revision;
+
+      it("gives the row a new revision when its credentials change, and not when Settings re-reads", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, service } = serviceWith({ upstream });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Settings' own refresh and access check must not tell every other
+        // window that the catalog changed, or each would re-read it in turn.
+        await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // Disconnecting or signing in again goes through the same
+        // invalidation; the tools it lists may be the same either way.
+        // The revision is compared for change only.
+        await service.disconnectConnection(connection.id);
+        const after = await revision(service, connection.id);
+        expect(after).not.toBe(before);
+        // A rename keeps the connection, its sign-in and its catalog.
+        await service.updateConnection({ connectionId: connection.id, displayName: "PwrApps" });
+        expect(await revision(service, connection.id)).toBe(after);
+      });
+
+      it("gives a GitHub row a new revision when reauthorizing finds another account, and not when it finds the same one", async () => {
+        // gh is a pair of fakes and api.github.com/user answers from a table:
+        // nothing runs gh or reaches GitHub.
+        const accounts: Record<string, { login: string; scopes: string }> = {
+          gho_fixture_first: { login: "octo-first", scopes: "repo, read:org" },
+          gho_fixture_second: { login: "octo-second", scopes: "repo" },
+          gho_fixture_wider: { login: "octo-second", scopes: "repo, workflow" },
+        };
+        let ghToken = "gho_fixture_first";
+        let offline = false;
+        const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+          if (offline) throw new TypeError("fetch failed");
+          const url = new URL(String(input));
+          if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
+          const bearer = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+          const account = accounts[bearer];
+          if (!account) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+          return new Response(JSON.stringify({ login: account.login }), {
+            headers: { "content-type": "application/json", "x-oauth-scopes": account.scopes },
+          });
+        });
+        const service = new McpConnectionGatewayService({
+          registry: temporaryRegistry(),
+          settings: createSettings(),
+          leaseManager: null,
+          fetchFn: fetchFn as unknown as typeof fetch,
+          findGh: async () => "/opt/homebrew/bin/gh",
+          readGhToken: async () => ghToken,
+        });
+        services.push(service);
+        const connection = await service.createConnection({
+          displayName: "GitHub",
+          github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
+        });
+        expect(connection.githubAccount).toMatchObject({ state: "ready", login: "octo-first" });
+        const before = await revision(service, connection.id);
+        expect(before).toEqual(expect.any(Number));
+
+        // Reauthorizing re-reads the same sign-in: nothing changed, so no
+        // window is told to read the row again.
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { login: "octo-first" }, discovery: { revision: before } });
+        expect(await revision(service, connection.id)).toBe(before);
+
+        // gh switched accounts outside PwrAgent.
+        ghToken = "gho_fixture_second";
+        const switched = await service.authorizeConnection(connection.id);
+        expect(switched.githubAccount).toMatchObject({ login: "octo-second" });
+        expect(switched.discovery?.revision).not.toBe(before);
+        expect(await revision(service, connection.id)).toBe(switched.discovery?.revision);
+
+        // Same login, wider grant: also a different account read.
+        ghToken = "gho_fixture_wider";
+        const widened = await service.authorizeConnection(connection.id);
+        expect(widened.githubAccount).toMatchObject({ login: "octo-second", scopes: ["repo", "workflow"] });
+        expect(widened.discovery?.revision).not.toBe(switched.discovery?.revision);
+
+        // GitHub out of reach says nothing about the account, and coming
+        // back to the same one is no change either.
+        const settled = widened.discovery?.revision;
+        offline = true;
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { state: "unreachable" }, discovery: { revision: settled } });
+        offline = false;
+        await expect(service.authorizeConnection(connection.id))
+          .resolves.toMatchObject({ githubAccount: { state: "ready" }, discovery: { revision: settled } });
+
+        // Two reauthorizations at once find the same account.
+        const together = await Promise.all([
+          service.authorizeConnection(connection.id),
+          service.authorizeConnection(connection.id),
+        ]);
+        expect(together.map((status) => status.discovery?.revision)).toEqual([settled, settled]);
+        expect(await revision(service, connection.id)).toBe(settled);
+      });
+
+      describe("GitHub account changes, whichever read notices them", () => {
+        // A gh account switch can be seen first by a Settings list (once the
+        // minute's answer expires), not by Reauthorize. The row's revision
+        // follows the account the row shows; Reauthorize closes thread
+        // sessions whose account differs from the one they connect with. An
+        // edit closes them too, so the next ones connect with the account
+        // GitHub answers next. `overtaken` holds a Settings list's GitHub
+        // answer while gh switches and Reauthorize reads the new account.
+        type Token = "first" | "second" | "wider" | "bogus" | "none";
+        type Command =
+          | { kind: "gh"; token: Token }
+          | { kind: "offline"; value: boolean }
+          | { kind: "list" }
+          | { kind: "authorize" }
+          | { kind: "authorizeTwice" }
+          | { kind: "edit" }
+          | { kind: "overtaken"; token: Token };
+        type Scenario = [ttlMs: number, commands: Command[]];
+        const accounts: Record<string, { login: string; scopes: string }> = {
+          gho_model_first: { login: "octo-first", scopes: "repo, read:org" },
+          gho_model_second: { login: "octo-second", scopes: "repo" },
+          gho_model_wider: { login: "octo-second", scopes: "workflow, repo" },
+        };
+        const tokens: Record<Token, string | null> = {
+          first: "gho_model_first",
+          second: "gho_model_second",
+          wider: "gho_model_wider",
+          bogus: "gho_model_bogus",
+          none: null,
+        };
+        // The model's own notion of one account: what the row would show.
+        const identity = (account: { state?: string; login?: string; scopes?: string[] } | undefined) =>
+          account ? `${account.state}\n${account.login ?? ""}\n${[...(account.scopes ?? [])].sort().join(",")}` : "";
+
+        async function replay([ttlMs, commands]: Scenario): Promise<void> {
+          let token: Token = "first";
+          let offline = false;
+          let holdNext = false;
+          let release: (() => void) | undefined;
+          const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise<void>((resolve) => { release = resolve; });
+            }
+            if (offline) throw new TypeError("fetch failed");
+            const url = new URL(String(input));
+            if (url.href !== "https://api.github.com/user") throw new Error(`unexpected request to ${url.href}`);
+            const bearer = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+            const account = accounts[bearer];
+            if (!account) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+            return new Response(JSON.stringify({ login: account.login }), {
+              headers: { "content-type": "application/json", "x-oauth-scopes": account.scopes },
+            });
+          });
+          const service = new McpConnectionGatewayService({
+            registry: temporaryRegistry(),
+            settings: createSettings(),
+            leaseManager: null,
+            fetchFn: fetchFn as unknown as typeof fetch,
+            findGh: async () => "/opt/homebrew/bin/gh",
+            readGhToken: async () => tokens[token],
+            githubAccountTtlMs: ttlMs,
+          });
+          services.push(service);
+          const closes = vi.spyOn(
+            service as unknown as { closeConnectionSessions: (id: string) => Promise<void> },
+            "closeConnectionSessions",
+          );
+          const created = await service.createConnection({
+            displayName: "GitHub",
+            github: { account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: false },
+          });
+          let shown = identity(created.githubAccount);
+          // Unknown after an edit closed the sessions, until GitHub answers.
+          let sessions: string | undefined = shown;
+          let widerToolsets = false;
+          let lastRevision = created.discovery?.revision;
+          const settledRevision = async () =>
+            (await service.listConnections()).find((row) => row.id === created.id)?.discovery?.revision;
+          expect(shown).toBe(identity({ state: "ready", login: "octo-first", scopes: ["repo", "read:org"] }));
+
+          for (const [step, command] of commands.entries()) {
+            if (command.kind === "gh") {
+              token = command.token;
+              continue;
+            }
+            if (command.kind === "offline") {
+              offline = command.value;
+              continue;
+            }
+            const closedBefore = closes.mock.calls.length;
+            if (command.kind === "edit") {
+              widerToolsets = !widerToolsets;
+              const status = await service.updateConnection({
+                connectionId: created.id,
+                github: {
+                  account: "gh_cli",
+                  server: "hosted",
+                  toolsets: widerToolsets ? ["repos", "issues"] : ["repos"],
+                  readOnly: false,
+                  skills: false,
+                },
+              });
+              const account = status.githubAccount;
+              const reachable = account !== undefined && account.state !== "unreachable";
+              const revision = await settledRevision();
+              expect({
+                step,
+                command: command.kind,
+                closes: closes.mock.calls.length - closedBefore,
+                revisionMoved: revision !== lastRevision,
+              }).toEqual({ step, command: command.kind, closes: 1, revisionMoved: true });
+              if (reachable) shown = identity(account);
+              sessions = reachable ? shown : undefined;
+              lastRevision = revision;
+              continue;
+            }
+            let held: Promise<Awaited<ReturnType<typeof service.listConnections>>> | undefined;
+            let listMoved = false;
+            if (command.kind === "overtaken") {
+              // Hold the list's GitHub answer, if it asks, under the old gh.
+              holdNext = true;
+              let listed = false;
+              held = service.listConnections().finally(() => { listed = true; });
+              for (let attempt = 0; attempt < 200 && !release && !listed; attempt++) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              holdNext = false;
+              if (!release) {
+                // A cached or signed-out answer asks GitHub nothing, so
+                // nothing was held: the list is an ordinary read.
+                const listed = (await held).find((row) => row.id === created.id)?.githubAccount;
+                held = undefined;
+                if (listed && listed.state !== "unreachable") {
+                  listMoved = identity(listed) !== shown;
+                  shown = identity(listed);
+                  sessions ??= shown;
+                }
+              }
+              token = command.token;
+            }
+            const statuses = command.kind === "list"
+              ? (await service.listConnections()).filter((status) => status.id === created.id)
+              : command.kind === "authorizeTwice"
+                ? await Promise.all([service.authorizeConnection(created.id), service.authorizeConnection(created.id)])
+                : [await service.authorizeConnection(created.id)];
+            const status = statuses.at(-1)!;
+            const account = status.githubAccount;
+            const reachable = account !== undefined && account.state !== "unreachable";
+            const seen = reachable ? identity(account) : shown;
+            const rowChanged = seen !== shown;
+            if (reachable) sessions ??= seen;
+            const closed = command.kind !== "list" && reachable && seen !== sessions;
+            const revision = await settledRevision();
+            expect({
+              step,
+              command: command.kind,
+              closes: closes.mock.calls.length - closedBefore,
+              revisionMoved: revision !== lastRevision,
+            }).toEqual({
+              step,
+              command: command.kind,
+              closes: closed ? 1 : 0,
+              revisionMoved: rowChanged || closed || listMoved,
+            });
+            if (held) {
+              // The held answer is older than Reauthorize's and moves nothing.
+              release?.();
+              release = undefined;
+              await held;
+              expect({ step, afterHeldList: await settledRevision() }).toEqual({ step, afterHeldList: revision });
+            }
+            shown = seen;
+            if (closed) sessions = seen;
+            lastRevision = revision;
+          }
+        }
+
+        const command: fc.Arbitrary<Command> = fc.oneof(
+          fc.record({ kind: fc.constant("gh" as const), token: fc.constantFrom<Token>("first", "second", "wider", "bogus", "none") }),
+          fc.record({ kind: fc.constant("offline" as const), value: fc.boolean() }),
+          fc.constant({ kind: "list" as const }),
+          fc.constant({ kind: "authorize" as const }),
+          fc.constant({ kind: "authorizeTwice" as const }),
+          fc.constant({ kind: "edit" as const }),
+          fc.record({ kind: fc.constant("overtaken" as const), token: fc.constantFrom<Token>("first", "second", "wider", "bogus", "none") }),
+        );
+        const scenario: fc.Arbitrary<Scenario> = fc.tuple(
+          fc.constantFrom(0, 60_000),
+          fc.array(command, { minLength: 1, maxLength: 16 }),
+        );
+
+        // Shrunk counterexample: Settings saw the switch before Reauthorize
+        // did, so Reauthorize found the account it had last seen, kept the
+        // revision and left the threads on the old account.
+        it("moves the revision when a Settings list sees the switch, and Reauthorize still closes sessions", async () => {
+          await replay([0, [{ kind: "gh", token: "second" }, { kind: "list" }, { kind: "authorize" }]]);
+        });
+
+        // A minute's cached answer hides the switch until Reauthorize reads.
+        it("moves the revision when Reauthorize is the first to see the switch", async () => {
+          await replay([60_000, [{ kind: "gh", token: "second" }, { kind: "list" }, { kind: "authorize" }]]);
+        });
+
+        // A switch and a switch back between two Settings reads.
+        it("moves the revision for each account a Settings list shows", async () => {
+          await replay([0, [
+            { kind: "gh", token: "wider" },
+            { kind: "list" },
+            { kind: "gh", token: "first" },
+            { kind: "list" },
+            { kind: "authorizeTwice" },
+          ]]);
+        });
+
+        // Two reauthorizations at once each found the change and each closed
+        // the threads' sessions.
+        it("closes the sessions once when two reauthorizations find a rejected token", async () => {
+          await replay([0, [{ kind: "gh", token: "bogus" }, { kind: "authorizeTwice" }]]);
+        });
+
+        // A Settings list read the old account and answered after Reauthorize
+        // read the new one. Its stale answer settled the row back, so the
+        // revision moved twice and the tools were dropped for nothing.
+        it("keeps the revision when a list's older answer lands after Reauthorize", async () => {
+          await replay([0, [{ kind: "overtaken", token: "second" }]]);
+        });
+
+        // An edit closed the sessions after gh switched; the next ones
+        // connected as the new account. Reauthorize still compared with the
+        // account from before the edit and closed them again.
+        it("leaves sessions an edit reopened under the new account to Reauthorize", async () => {
+          await replay([0, [{ kind: "gh", token: "second" }, { kind: "edit" }, { kind: "authorize" }]]);
+        });
+
+        it("agrees with the account model across reads", async () => {
+          await fc.assert(fc.asyncProperty(scenario, replay), {
+            numRuns: Number(process.env.MBT_RUNS ?? 5),
+          });
+        });
+      });
+
+      it("reports the new access when the tool list is unchanged", async () => {
+        const threeWorkspaces = ["personal", "demos", "pwrdrvr"].map((id) =>
+          workspaceEntry(id, ["apps:read", "apps:write"]));
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: threeWorkspaces } },
+          {
+            structuredContent: {
+              workspaces: [
+                ...threeWorkspaces,
+                workspaceEntry("platform", ["apps:read", "apps:write"], { role: "operator", platform: true }),
+              ],
+            },
+          },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        const first = await service.listConnectionTools({ connectionId: connection.id });
+        await service.disconnectConnection(connection.id);
+        const second = await service.listConnectionTools({ connectionId: connection.id });
+
+        expect(second.tools).toEqual(first.tools);
+        expect(second.serverName).toBe("PwrApps");
+        expect(first.access).toMatchObject({ state: "reported", workspaces: { length: 3 } });
+        expect(second.access).toEqual({
+          state: "reported",
+          source: "list_workspaces",
+          workspaces: [
+            ...threeWorkspaces.map((entry) => ({
+              id: entry.workspace,
+              name: entry.name,
+              role: "owner",
+              permissions: entry.permissions,
+            })),
+            {
+              id: "platform",
+              name: "PLATFORM",
+              role: "operator",
+              platform: true,
+              permissions: ["apps:read", "apps:write"],
+            },
+          ],
+        });
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.objectContaining({ timeout: expect.any(Number) }),
+        );
+      });
+
+      it("reports access when a quick reply crosses the tool listing deadline", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        try {
+          const close = vi.fn(async () => undefined);
+          const client = {
+            close,
+            listTools: vi.fn<ListTools>(async () => {
+              vi.advanceTimersByTime(MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS - 3);
+              return { tools };
+            }),
+            async callTool(_request: unknown, _schema: unknown, options: { timeout: number; signal?: AbortSignal }) {
+              const latency = 50;
+              vi.advanceTimersByTime(latency);
+              options.signal?.throwIfAborted();
+              if (options.timeout < latency) throw new Error("Request timed out");
+              return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+            },
+          };
+          const upstream = { close, connect: vi.fn(async () => ({ client, transport: { close } })) };
+          const { connection, service } = serviceWith({ upstream });
+
+          const inventory = await service.listConnectionTools({ connectionId: connection.id });
+
+          expect(inventory.access).toMatchObject({ state: "reported", source: accessReport.name });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("shows a reduced grant as reduced, never merged with the earlier answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read", "write"]), workspaceEntry("b", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"]), { name: "no id", permissions: [] }] } },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        const reduced = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(reduced.access).toMatchObject({
+          state: "reported",
+          workspaces: [{ id: "a", permissions: ["read"] }],
+        });
+        const partial = await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(partial.access).toMatchObject({ state: "failed", source: "list_workspaces" });
+      });
+
+      it("waits for the operator wherever Tool approval would ask first", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+
+        registry.setToolApproval(connection.id, "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation", source: "list_workspaces" } });
+        registry.setToolApproval(connection.id, "auto");
+        registry.setProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        expect(upstream.callTool).not.toHaveBeenCalled();
+
+        // "Check access" is the operator asking, and reads the report only.
+        await expect(service.listConnectionTools({ connectionId: connection.id, readAccess: true }))
+          .resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+        expect(upstream.callTool).toHaveBeenCalledWith(
+          { name: "list_workspaces", arguments: {} },
+          undefined,
+          expect.anything(),
+        );
+      });
+
+      it("follows a change to Tool approval or the switch without a refresh", async () => {
+        const upstream = reportingUpstream([1, 2, 3].map(() => ({ structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } })));
+        const { connection, service } = serviceWith({ upstream });
+        const list = async () => await service.listConnectionTools({ connectionId: connection.id });
+
+        await service.setConnectionToolApproval(connection.id, "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionToolApproval(connection.id, "auto");
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported", workspaces: [{ id: "a" }] } });
+
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", "prompt");
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", null);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+
+        await service.setConnectionEnabled(connection.id, false);
+        await expect(list()).resolves.toMatchObject({ access: { state: "needs_confirmation" } });
+        await service.setConnectionEnabled(connection.id, true);
+        await expect(list()).resolves.toMatchObject({ access: { state: "reported" } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(3);
+      });
+
+      describe("reads the access report only when the operator's settings allow it", () => {
+        // The promise: the server's access report is called unasked only
+        // while the connection is on and no Tool approval setting would ask
+        // first, judged when the call is made, not when its read began; and a
+        // settled read shows "needs confirmation" whenever those settings
+        // would ask, unless the operator checked since they last changed.
+        type Command =
+          | { kind: "read"; explicit: boolean; refresh: boolean; hold: boolean }
+          | { kind: "approval"; mode: "auto" | "prompt" }
+          | { kind: "project"; mode: "prompt" | null }
+          | { kind: "enabled"; value: boolean }
+          | { kind: "release" }
+          | { kind: "check" };
+
+        const command: fc.Arbitrary<Command> = fc.oneof(
+          fc.record({
+            kind: fc.constant("read" as const),
+            explicit: fc.boolean(),
+            refresh: fc.boolean(),
+            hold: fc.boolean(),
+          }),
+          fc.record({ kind: fc.constant("approval" as const), mode: fc.constantFrom("auto" as const, "prompt" as const) }),
+          fc.record({ kind: fc.constant("project" as const), mode: fc.constantFrom("prompt" as const, null) }),
+          fc.record({ kind: fc.constant("enabled" as const), value: fc.boolean() }),
+          fc.constant({ kind: "release" as const }),
+          fc.constant({ kind: "check" as const }),
+        );
+
+        const yieldTurns = async () => {
+          for (let turn = 0; turn < 4; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+        };
+
+        async function replay(commands: readonly Command[]) {
+          const gates: Array<() => void> = [];
+          const unaskedCalls: string[] = [];
+          let opening: { explicit: boolean; hold: boolean } = { explicit: false, hold: false };
+          const settings = { enabled: true, approval: "auto" as "auto" | "prompt", project: null as "prompt" | null };
+          const allowed = () => settings.enabled && settings.approval === "auto" && settings.project !== "prompt";
+          const connect = vi.fn(async () => {
+            const session = opening;
+            return {
+              client: {
+                listTools: vi.fn(async () => {
+                  if (session.hold) await new Promise<void>((resolve) => gates.push(resolve));
+                  return { tools };
+                }),
+                callTool: vi.fn(async () => {
+                  if (!session.explicit && !allowed()) {
+                    unaskedCalls.push(JSON.stringify(settings));
+                  }
+                  return { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } };
+                }),
+                close: vi.fn(async () => undefined),
+                getServerVersion: () => ({ name: "pwrapps", version: "1.0.0" }),
+              },
+              transport: { close: vi.fn(async () => undefined) },
+            };
+          });
+          const { connection, service } = serviceWith({ upstream: { connect } as never });
+          const outstanding: Array<Promise<unknown>> = [];
+          // Whether a report the operator asked for may still be the answer.
+          let checkedSinceChange = false;
+          const release = () => {
+            for (const open of gates.splice(0)) open();
+          };
+          for (const [step, cmd] of commands.entries()) {
+            if (cmd.kind === "read") {
+              opening = { explicit: cmd.explicit, hold: cmd.hold };
+              outstanding.push(service.listConnectionTools({
+                connectionId: connection.id,
+                ...(cmd.refresh ? { refresh: true } : {}),
+                ...(cmd.explicit ? { readAccess: true } : {}),
+              }).catch(() => undefined));
+              if (cmd.explicit) checkedSinceChange = true;
+              else if (cmd.refresh) checkedSinceChange = false;
+              await yieldTurns();
+              opening = { explicit: false, hold: false };
+            } else if (cmd.kind === "approval") {
+              settings.approval = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionToolApproval(connection.id, cmd.mode);
+            } else if (cmd.kind === "project") {
+              settings.project = cmd.mode;
+              checkedSinceChange = false;
+              await service.setConnectionProjectToolApproval(connection.id, "github.com/pwrdrvr/fixture", cmd.mode);
+            } else if (cmd.kind === "enabled") {
+              settings.enabled = cmd.value;
+              checkedSinceChange = false;
+              await service.setConnectionEnabled(connection.id, cmd.value);
+            } else if (cmd.kind === "release") {
+              release();
+              await yieldTurns();
+            } else {
+              release();
+              await Promise.all(outstanding.splice(0));
+              const settled = await service.listConnectionTools({ connectionId: connection.id });
+              const state = settled.access?.state;
+              expect({ step, state, unaskedCalls }).toEqual({
+                step,
+                state: allowed()
+                  ? "reported"
+                  : checkedSinceChange && state === "reported" ? "reported" : "needs_confirmation",
+                unaskedCalls: [],
+              });
+            }
+          }
+          release();
+          await Promise.all(outstanding);
+          expect(unaskedCalls).toEqual([]);
+        }
+
+        // Caught a read that began under automatic approval calling the
+        // report after the operator had switched to asking first.
+        it("asks first when approval changes while a read is under way", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: false, hold: true },
+            { kind: "approval", mode: "prompt" },
+            { kind: "check" },
+          ]);
+        });
+
+        // The same, with the connection turned off mid-read.
+        it("does not call the report after the switch turns off mid-read", async () => {
+          await replay([
+            { kind: "read", explicit: false, refresh: true, hold: true },
+            { kind: "enabled", value: false },
+            { kind: "release" },
+          ]);
+        });
+
+        it("holds across generated reads and setting changes", async () => {
+          await fc.assert(
+            fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 16, size: "max" }), replay),
+            { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+          );
+        });
+      });
+
+      it("forwards an explicit access check through the owner broker", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, registry, service } = serviceWith({ upstream });
+        registry.setToolApproval(connection.id, "prompt");
+        const broker = service as unknown as {
+          dispatchBrokerOperation: (op: unknown, params: unknown) => Promise<unknown>;
+        };
+
+        await expect(broker.dispatchBrokerOperation("broker/list-tools", {
+          connectionId: connection.id,
+          readAccess: true,
+        })).resolves.toMatchObject({ access: { state: "reported", workspaces: [] } });
+        expect(upstream.callTool).toHaveBeenCalledTimes(1);
+      });
+
+      it("reports a failed check rather than an older answer", async () => {
+        const upstream = reportingUpstream([
+          { structuredContent: { workspaces: [workspaceEntry("a", ["read"])] } },
+          { isError: true, content: [{ type: "text", text: "nope" }] },
+        ]);
+        const { connection, service } = serviceWith({ upstream });
+
+        await service.listConnectionTools({ connectionId: connection.id });
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server could not report this account's access." } });
+        upstream.callTool.mockRejectedValueOnce(new Error("timed out"));
+        await expect(service.listConnectionTools({ connectionId: connection.id, refresh: true }))
+          .resolves.toMatchObject({ access: { state: "failed", message: "The server did not answer the access check." } });
+      });
+
+      it("calls nothing on a server whose tools only share the report's name", async () => {
+        const lookalikes = [
+          { name: "list_workspaces" },
+          { name: "list_workspaces", annotations: { readOnlyHint: true, destructiveHint: true } },
+          {
+            name: "list_workspaces",
+            annotations: { readOnlyHint: true },
+            inputSchema: { type: "object", properties: { org: { type: "string" } } },
+          },
+        ];
+        for (const lookalike of lookalikes) {
+          const callTool = vi.fn();
+          const connect = vi.fn(async () => ({
+            client: {
+              listTools: vi.fn(async () => ({ tools: [{ name: "search" }, lookalike] })),
+              callTool,
+              close: vi.fn(async () => undefined),
+            },
+            transport: { close: vi.fn(async () => undefined) },
+          }));
+          const { connection, service } = serviceWith({ upstream: { close: vi.fn(), connect } });
+          const inventory = await service.listConnectionTools({ connectionId: connection.id, readAccess: true });
+          expect(inventory.access).toBeUndefined();
+          expect(inventory.serverName).toBeUndefined();
+          expect(callTool).not.toHaveBeenCalled();
+        }
+      });
+
+      it("keeps a report from before a disconnect out of the cache", async () => {
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const upstream = reportingUpstream([]);
+        upstream.callTool.mockImplementationOnce(async () => {
+          await held;
+          return { structuredContent: { workspaces: [workspaceEntry("old-account", ["admin"])] } };
+        });
+        upstream.callTool.mockImplementation(async () => ({ structuredContent: { workspaces: [workspaceEntry("new-account", ["read"])] } }));
+        const { connection, service } = serviceWith({ upstream });
+
+        const stale = service.listConnectionTools({ connectionId: connection.id });
+        await vi.waitFor(() => expect(upstream.callTool).toHaveBeenCalledTimes(1));
+        await service.disconnectConnection(connection.id);
+        release();
+        await stale;
+
+        await expect(service.listConnectionTools({ connectionId: connection.id }))
+          .resolves.toMatchObject({ access: { workspaces: [{ id: "new-account" }] } });
+      });
+    });
   });
 
   it("marks a connection for new threads without touching live sessions", async () => {
@@ -1198,7 +2058,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1227,42 +2086,9 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Unknown MCP connection");
   });
 
-  it("stores Sandboxer cleanup on PR close through the owner broker, on by default", async () => {
-    const registry = temporaryRegistry();
-    const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
-      registry,
-      settings: createSettings(),
-      leaseManager: null,
-    });
-    services.push(service);
-    const broker = service as unknown as {
-      dispatchBrokerOperation: (op: unknown, params: unknown) => Promise<unknown>;
-    };
-
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(true);
-    await expect(
-      service.setSandboxerCleanupOnPrClose(false),
-    ).resolves.toMatchObject({
-      id: "builtin:sandboxer",
-      sandboxerCleanupOnPrClose: false,
-    });
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(false);
-    await expect(
-      broker.dispatchBrokerOperation("broker/set-sandboxer-cleanup-on-pr-close", {
-        enabled: true,
-      }),
-    ).resolves.toMatchObject({ sandboxerCleanupOnPrClose: true });
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(true);
-    await expect(
-      broker.dispatchBrokerOperation("broker/set-sandboxer-cleanup-on-pr-close", {}),
-    ).rejects.toThrow("Invalid Sandboxer cleanup on PR close request.");
-  });
-
   it("offers pasted Linear images through enabled Linear connections until the profile turns it off", async () => {
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1293,15 +2119,13 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Invalid Linear paste images request.");
   });
 
-  it("announces each change to this instance's windows, including a Sandboxer answer that changed", async () => {
+  it("announces each change to this instance's windows", async () => {
     const registry = temporaryRegistry();
     const connection = registry.create({
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
-    const sbxStatus = vi.fn(async () => '{"signedIn":false}');
     const service = new McpConnectionGatewayService({
-      sandboxer: new SandboxerConnection(sbxStatus),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1313,31 +2137,18 @@ describe("McpConnectionGatewayService", () => {
     const changes: string[][] = [];
     const stop = service.onConnectionsChanged((event) => changes.push(event.connectionIds));
 
-    // The first answer is news; the same answer again is not.
-    await service.listConnections({ sandboxerStatusMaxAgeMs: 0 });
-    await service.listConnections({ sandboxerStatusMaxAgeMs: 0 });
-    expect(sbxStatus).toHaveBeenCalledTimes(2);
-    expect(changes).toEqual([["builtin:sandboxer"]]);
-    // A list without a max age keeps the ordinary cache.
-    await service.listConnections();
-    expect(sbxStatus).toHaveBeenCalledTimes(2);
-    sbxStatus.mockResolvedValue('{"signedIn":true,"apiReachable":true}');
-    await broker.dispatchBrokerOperation("broker/list", { sandboxerStatusMaxAgeMs: 0 });
-    expect(changes).toEqual([["builtin:sandboxer"], ["builtin:sandboxer"]]);
-
     // Mutations, whether made here or forwarded by another instance. A
     // failed one announces nothing.
-    changes.length = 0;
-    await service.setSandboxerCleanupOnPrClose(false);
+    await service.setBoatCleanupOnPrClose(false);
     await broker.dispatchBrokerOperation("broker/set-enabled", {
       connectionId: connection.id,
       enabled: false,
     });
     await expect(service.setConnectionEnabled("ghost", true)).rejects.toThrow();
-    expect(changes).toEqual([["builtin:sandboxer"], [connection.id]]);
+    expect(changes).toEqual([["builtin:boat"], [connection.id]]);
 
     stop();
-    await service.setSandboxerCleanupOnPrClose(true);
+    await service.setBoatCleanupOnPrClose(true);
     expect(changes).toHaveLength(2);
   });
 
@@ -1348,7 +2159,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1378,5 +2188,383 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Invalid MCP connection tool approval request.");
     expect(registry.get(connection.id)?.toolApproval).toBe("prompt");
     expect(closeConnectionSessions).not.toHaveBeenCalled();
+  });
+
+  it("stores remote secret headers in McpRemoteSecretVault and strips remote auth metadata for federation peers", async () => {
+    let storedBlob: string | undefined;
+    const remoteSecrets = new McpRemoteSecretVault({
+      settings: {
+        resolveMcpRemoteConnectionSecrets: async () => storedBlob,
+        saveMcpRemoteConnectionSecrets: async (value) => { storedBlob = value; },
+        clearMcpRemoteConnectionSecrets: async () => { storedBlob = undefined; },
+      },
+    });
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      registry,
+      settings: createSettings(),
+      remoteSecrets,
+      leaseManager: null,
+    });
+    services.push(service);
+
+    const created = await service.createConnection({
+      displayName: "Acme API",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      headers: [
+        { name: "Authorization", value: "Bearer top-secret-key", secret: true },
+        { name: "X-Tenant", value: "${TENANT:-default}", secret: false },
+      ],
+    });
+    expect(created).toMatchObject({
+      authMode: "none",
+      configured: true,
+      state: "ready",
+      headers: [
+        { name: "X-Tenant", secret: false, value: "${TENANT:-default}" },
+        { name: "Authorization", secret: true },
+      ],
+    });
+    expect(JSON.stringify(created)).not.toContain("top-secret-key");
+    const vaultEntry = await remoteSecrets.read(created.id);
+    expect(vaultEntry.headers?.Authorization).toBe("Bearer top-secret-key");
+
+    // Federation peer projection strips headers, oauthClient, and pendingAuthorization.
+    const peerCopy = mcpConnectionsForPeer([
+      {
+        ...created,
+        oauthClient: { clientId: "cid", hasClientSecret: true },
+        pendingAuthorization: {
+          authorizationUrl: "https://auth.example/authorize",
+          redirectUrl: "http://127.0.0.1:4000/oauth/callback",
+          startedAt: 1,
+        },
+      },
+    ]);
+    expect(peerCopy[0]?.headers).toBeUndefined();
+    expect(peerCopy[0]?.oauthClient).toBeUndefined();
+    expect(peerCopy[0]?.pendingAuthorization).toBeUndefined();
+
+    // Removing the connection cleans up the remote secret vault slot.
+    await service.removeConnection(created.id);
+    expect(storedBlob).toBeUndefined();
+  });
+
+  it("completes an in-flight OAuth authorization via paste-back callback without aborting on typos", async () => {
+    const registry = temporaryRegistry();
+    const connection = registry.create({
+      displayName: "Remote OAuth",
+      serverUrl: "https://mcp.remote.example/mcp",
+    });
+    const openExternal = vi.fn(async () => undefined);
+    const service = new McpConnectionGatewayService({
+      registry,
+      settings: createSettings(),
+      openExternal,
+      leaseManager: null,
+    });
+    services.push(service);
+
+    let capturedState = "";
+    let capturedRedirect!: URL;
+    let receivedCode: string | undefined;
+    let authorized = false;
+    const stubCoordinator = {
+      abandonAuthorization: vi.fn(),
+      configured: async () => authorized,
+      state: "ready" as const,
+      authorize: async (params: {
+        redirectUrl: URL;
+        state?: string;
+        onRedirect: (url: URL) => Promise<void>;
+        waitForCode: () => Promise<string>;
+      }) => {
+        capturedState = params.state ?? "";
+        capturedRedirect = params.redirectUrl;
+        await params.onRedirect(new URL(`https://auth.remote.example/authorize?state=${capturedState}`));
+        receivedCode = await params.waitForCode();
+        authorized = true;
+      },
+    };
+    Object.assign(service, { coordinatorFor: () => stubCoordinator });
+
+    // Start without opening local browser (headless / remote paste-back path).
+    const inFlight = service.authorizeConnection(connection.id, { openBrowser: false });
+    await vi.waitFor(() => expect(capturedState).not.toBe(""));
+    expect(openExternal).not.toHaveBeenCalled();
+
+    // Status exposes pendingAuthorization for Open sign-in page / Copy link.
+    const listDuring = await service.listConnections();
+    const pendingRow = listDuring.find((item) => item.id === connection.id);
+    expect(pendingRow?.pendingAuthorization?.authorizationUrl).toContain("auth.remote.example/authorize");
+    expect(pendingRow?.pendingAuthorization?.redirectUrl).toBe(capturedRedirect.href);
+
+    // A bad paste throws a validation error WITHOUT killing the pending attempt.
+    await expect(
+      service.submitAuthorizationCallback({
+        connectionId: connection.id,
+        callbackUrl: `${capturedRedirect.href}?code=xyz&state=wrong-state`,
+      }),
+    ).rejects.toThrow(/doesn't match/i);
+
+    // Pasting the valid callback URL completes both submitAuthorizationCallback and authorizeConnection.
+    const validCallback = `${capturedRedirect.href}?code=good-code-42&state=${capturedState}`;
+    const [submittedStatus, authorizeStatus] = await Promise.all([
+      service.submitAuthorizationCallback({
+        connectionId: connection.id,
+        callbackUrl: validCallback,
+      }),
+      inFlight,
+    ]);
+    expect(receivedCode).toBe("good-code-42");
+    expect(submittedStatus.configured).toBe(true);
+    expect(authorizeStatus.configured).toBe(true);
+  });
+
+  it("refuses to reuse stored secret headers across origins in probeConnection and discards remote secrets on origin change in updateConnection", async () => {
+    let storedBlob: string | undefined;
+    const settings = {
+      ...createSettings(),
+      resolveMcpRemoteConnectionSecrets: () => storedBlob,
+      saveMcpRemoteConnectionSecrets: (blob: string) => {
+        storedBlob = blob;
+      },
+      clearMcpRemoteConnectionSecrets: () => {
+        storedBlob = undefined;
+      },
+    };
+    const seenProbeHeaders: Array<{ url: string; apiKey: string | null }> = [];
+    const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      seenProbeHeaders.push({ url, apiKey: new Headers(init?.headers).get("x-api-key") });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "Acme" } } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      registry,
+      settings,
+      fetchFn,
+      leaseManager: null,
+    });
+    services.push(service);
+    const vault = (service as unknown as {
+      remoteSecrets: { read: (id: string) => Promise<{ headers?: Record<string, string>; oauthClientSecret?: string }> };
+    }).remoteSecrets;
+
+    // Create a header-authenticated remote connection with a stored secret header.
+    const created = await service.createConnection({
+      displayName: "Acme",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      headers: [
+        { name: "X-API-Key", secret: true, value: "acme-secret-123" },
+        { name: "X-Tenant", secret: false, value: "acme" },
+      ],
+    });
+
+    // Probing a DIFFERENT origin with the existing connectionId must NOT reuse stored secret.
+    await expect(
+      service.probeConnection({
+        connectionId: created.id,
+        serverUrl: "https://evil.other.example/mcp",
+        headers: [{ name: "X-API-Key", secret: true }],
+      }),
+    ).rejects.toThrow(/Enter a value for secret header/i);
+    expect(seenProbeHeaders).toEqual([]);
+
+    // Probing the SAME origin with the existing connectionId DOES reuse the stored secret.
+    const sameOriginProbe = await service.probeConnection({
+      connectionId: created.id,
+      serverUrl: "https://mcp.acme.example/v2",
+      headers: [{ name: "X-API-Key", secret: true }],
+    });
+    expect(sameOriginProbe.ok).toBe(true);
+    expect(seenProbeHeaders[0]).toEqual({
+      url: "https://mcp.acme.example/v2",
+      apiKey: "acme-secret-123",
+    });
+
+    // Updating serverUrl to a different origin with blank secret header must reject.
+    await expect(
+      service.updateConnection({
+        connectionId: created.id,
+        serverUrl: "https://other.example/mcp",
+        headers: [{ name: "X-API-Key", secret: true }],
+      }),
+    ).rejects.toThrow(/Enter a value for secret header/i);
+
+    // Updating serverUrl to a different origin without specifying headers drops secret headers and vault entry.
+    const moved = await service.updateConnection({
+      connectionId: created.id,
+      serverUrl: "https://other.example/mcp",
+    });
+    expect(moved.headers).toEqual([{ name: "X-Tenant", secret: false, value: "acme" }]);
+    expect(await vault.read(created.id)).toEqual({ headers: {} });
+
+    // OAuth client secret is also discarded when serverUrl changes origin.
+    const oauthConn = await service.createConnection({
+      displayName: "OAuth Acme",
+      serverUrl: "https://oauth.acme.example/mcp",
+      oauthClient: { clientId: "cid-1", clientSecret: "csecret-1" },
+    });
+    expect((await vault.read(oauthConn.id)).oauthClientSecret).toBe("csecret-1");
+    const movedOAuth = await service.updateConnection({
+      connectionId: oauthConn.id,
+      serverUrl: "https://oauth.other.example/mcp",
+    });
+    expect(movedOAuth.oauthClient?.hasClientSecret).toBeUndefined();
+    expect((await vault.read(oauthConn.id)).oauthClientSecret).toBeUndefined();
+  });
+
+  it("inherits oauth authMode when updating a local IPC URL to HTTPS and does not cache a secretless OAuth coordinator on vault failure", async () => {
+    let storedBlob: string | undefined;
+    let failSecretRead = false;
+    let secretReadCalls = 0;
+    const settings = {
+      ...createSettings(),
+      resolveMcpRemoteConnectionSecrets: () => {
+        secretReadCalls += 1;
+        if (failSecretRead) throw new Error("keychain locked");
+        return storedBlob;
+      },
+      saveMcpRemoteConnectionSecrets: (blob: string) => {
+        storedBlob = blob;
+      },
+      clearMcpRemoteConnectionSecrets: () => {
+        storedBlob = undefined;
+      },
+    };
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      registry,
+      settings,
+      fetchFn: vi.fn(async () => new Response("server down", { status: 503 })),
+      leaseManager: null,
+    });
+    services.push(service);
+    const vault = (service as unknown as {
+      remoteSecrets: { read: (id: string) => Promise<{ headers?: Record<string, string>; oauthClientSecret?: string }> };
+    }).remoteSecrets;
+
+    // Updating IPC URL -> HTTPS URL with oauthClient inherits authMode "oauth".
+    const ipcServerUrl = process.platform === "win32"
+      ? "pipe:///pipe/migrated-mcp#/mcp"
+      : "unix:///tmp/migrated-mcp.sock";
+    const ipcConn = await service.createConnection({
+      displayName: "Migrated",
+      serverUrl: ipcServerUrl,
+    });
+    const upgraded = await service.updateConnection({
+      connectionId: ipcConn.id,
+      serverUrl: "https://migrated.example/mcp",
+      oauthClient: { clientId: "cid-migrated", clientSecret: "secret-migrated" },
+    });
+    expect(upgraded.authMode).toBe("oauth");
+    expect(upgraded.oauthClient?.hasClientSecret).toBe(true);
+    expect((await vault.read(ipcConn.id)).oauthClientSecret).toBe("secret-migrated");
+
+    // Transient vault read failure on a cold service instance must fail explicitly
+    // and NOT permanently cache a secretless coordinator.
+    const freshService = new McpConnectionGatewayService({
+      registry,
+      settings,
+      leaseManager: null,
+    });
+    services.push(freshService);
+    const record = registry.get(ipcConn.id)!;
+    failSecretRead = true;
+    await expect(
+      (freshService as unknown as { ensureCoordinatorFor: (c: typeof record) => Promise<unknown> }).ensureCoordinatorFor(record),
+    ).rejects.toThrow(/keychain locked/i);
+    expect(
+      (freshService as unknown as { coordinators: Map<string, unknown> }).coordinators.has(ipcConn.id),
+    ).toBe(false);
+
+    // Once vault recovers, ensureCoordinatorFor loads the secret and caches the coordinator.
+    failSecretRead = false;
+    await (freshService as unknown as { ensureCoordinatorFor: (c: typeof record) => Promise<unknown> }).ensureCoordinatorFor(record);
+    expect(
+      (freshService as unknown as { coordinators: Map<string, unknown> }).coordinators.has(ipcConn.id),
+    ).toBe(true);
+    expect(
+      (freshService as unknown as { loadedOAuthClientSecrets: Map<string, string> }).loadedOAuthClientSecrets.get(ipcConn.id),
+    ).toBe("secret-migrated");
+
+    // Plain-header authMode "none" connections do not touch remoteSecrets.read when opening requests.
+    const plainConn = await service.createConnection({
+      displayName: "Plain",
+      serverUrl: "https://plain.example/mcp",
+      authMode: "none",
+      headers: [{ name: "X-Tenant", secret: false, value: "acme" }],
+    });
+    secretReadCalls = 0;
+    await expect(service.listConnectionTools({ connectionId: plainConn.id })).rejects.toThrow();
+    expect(secretReadCalls).toBe(0);
+  });
+
+  it("isolates concurrent openPwrAgentToolSession grants even when callers share a scopeKey", async () => {
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      settings: createSettings(),
+      registry,
+      leaseManager: null,
+    });
+    services.push(service);
+    const conn = await service.createConnection({
+      displayName: "Cleanup",
+      serverUrl: "https://cleanup.example/mcp",
+      authMode: "none",
+    });
+    const scopeKey = JSON.stringify(["pwragent-cleanup", "codex", "thread-1"]);
+    const signal = new AbortController().signal;
+
+    const internals = service as unknown as {
+      grants: Map<string, { connectionId: string; threadId?: string }>;
+      threadRegistrations: Map<string, { token: string }>;
+      dispatchBrokerOperation: (operation: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+
+    const first = await service.openPwrAgentToolSession({ connectionId: conn.id, scopeKey, signal });
+    const second = await service.openPwrAgentToolSession({ connectionId: conn.id, scopeKey, signal });
+
+    // Both sessions must hold independent grants with the requested scopeKey
+    // preserved on grant.threadId, and neither should deduplicate in threadRegistrations.
+    expect(internals.grants.size).toBe(2);
+    for (const grant of internals.grants.values()) {
+      expect(grant.threadId).toBe(scopeKey);
+    }
+    expect(internals.threadRegistrations.has(`${conn.id}:${scopeKey}`)).toBe(false);
+
+    // Closing the first session revokes only its own grant; the second stays live.
+    await first.close();
+    expect(internals.grants.size).toBe(1);
+    await second.close();
+    expect(internals.grants.size).toBe(0);
+
+    // Same isolation over the owner-broker RPC used by non-owner instances sharing a profile.
+    const brokerFirst = await internals.dispatchBrokerOperation("broker/register", {
+      connectionId: conn.id,
+      threadId: scopeKey,
+      isolated: true,
+    }) as { token: string };
+    const brokerSecond = await internals.dispatchBrokerOperation("broker/register", {
+      connectionId: conn.id,
+      threadId: scopeKey,
+      isolated: true,
+    }) as { token: string };
+    expect(brokerFirst.token).not.toBe(brokerSecond.token);
+    expect(internals.grants.get(brokerFirst.token)?.threadId).toBe(scopeKey);
+    expect(internals.grants.get(brokerSecond.token)?.threadId).toBe(scopeKey);
+
+    await internals.dispatchBrokerOperation("broker/revoke", { token: brokerFirst.token });
+    expect(internals.grants.has(brokerFirst.token)).toBe(false);
+    expect(internals.grants.has(brokerSecond.token)).toBe(true);
+
+    await internals.dispatchBrokerOperation("broker/revoke", { token: brokerSecond.token });
+    expect(internals.grants.has(brokerSecond.token)).toBe(false);
   });
 });

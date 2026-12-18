@@ -1,5 +1,5 @@
 /**
- * A Settings → Plugins route that names one connection's row, for a control
+ * A Settings → Plugins & MCPs route that names one connection's row, for a control
  * elsewhere in the app that sets that connection up. Kept apart from the
  * pane so the app shell can build one without loading Settings.
  */

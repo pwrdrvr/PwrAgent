@@ -54,7 +54,7 @@ const unlinked: NavigationDirectorySummary = {
 };
 
 describe("ProjectPicker", () => {
-  it("reads 'No selected project' with a dashed trigger when no value is set", () => {
+  it("reads 'Scratch' with a dashed trigger when no value is set", () => {
     render(
       <ProjectPicker
         directories={[dirA]}
@@ -64,7 +64,7 @@ describe("ProjectPicker", () => {
     );
 
     const trigger = screen.getByRole("button", { name: /choose a project/i });
-    expect(trigger).toHaveTextContent("No selected project");
+    expect(trigger).toHaveTextContent("Scratch");
     expect(trigger.className).toContain("is-empty");
   });
 
@@ -102,7 +102,31 @@ describe("ProjectPicker", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveTextContent("PwrSnap");
     expect(rows[1]).toHaveTextContent("PwrAgent");
-    expect(rows[2]).toHaveTextContent("Workspaces");
+    expect(rows[2]).toHaveTextContent("Scratch");
+  });
+
+  it("canonicalizes legacy Workspaces summaries to Scratch in trigger, list, and search", () => {
+    render(
+      <ProjectPicker
+        directories={[dirA, workspace]}
+        value={workspace}
+        onSelect={() => undefined}
+        onPickFromDisk={() => undefined}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Project: Scratch" });
+    expect(trigger).toHaveTextContent("Scratch");
+    fireEvent.click(trigger);
+
+    const search = screen.getByPlaceholderText("Find a directory");
+    fireEvent.change(search, { target: { value: "Scratch" } });
+
+    const list = screen.getByRole("listbox", { name: /tracked directories/i });
+    const rows = within(list).getAllByRole("option");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("Scratch");
+    expect(rows[0]).not.toHaveTextContent("Workspaces");
   });
 
   it("collapses the home directory to ~ in row paths", () => {
@@ -136,6 +160,33 @@ describe("ProjectPicker", () => {
     const rows = within(list).getAllByRole("option");
     expect(rows).toHaveLength(1);
     expect(rows[0]).toHaveTextContent("PwrAgent");
+  });
+
+  it.each([
+    ["listing directories", [dirA, dirB], ""],
+    ["showing no matches", [dirA, dirB], "zzz"],
+  ])("gives the listbox only options and presentational wrappers while %s", (_case, directories, query) => {
+    render(
+      <ProjectPicker
+        directories={directories}
+        onSelect={() => undefined}
+        onPickFromDisk={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
+    if (query) fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: query } });
+    const list = screen.getByRole("listbox", { name: /tracked directories/i });
+    // axe's aria-required-children / -parent and listitem rules: a listbox
+    // owns options, and an <li> between them must not claim to be a list item.
+    for (const child of Array.from(list.children)) {
+      expect(["presentation", "none", "option"]).toContain(child.getAttribute("role"));
+    }
+    for (const option of within(list).queryAllByRole("option")) {
+      for (let node = option.parentElement; node && node !== list; node = node.parentElement) {
+        expect(["presentation", "none"]).toContain(node.getAttribute("role"));
+      }
+    }
   });
 
   it("filters by query against label or path", () => {
@@ -248,7 +299,7 @@ describe("ProjectPicker", () => {
     expect(screen.getByText(/no tracked directories yet/i)).toBeInTheDocument();
   });
 
-  it("renders 'Chat without a directory' only when onSelectNoDirectory is provided", () => {
+  it("renders 'Scratch thread' only when onSelectNoDirectory is provided", () => {
     const { rerender } = render(
       <ProjectPicker
         directories={[dirA]}
@@ -258,7 +309,7 @@ describe("ProjectPicker", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
     expect(
-      screen.queryByRole("button", { name: /chat without a directory/i }),
+      screen.queryByRole("button", { name: /scratch thread/i }),
     ).not.toBeInTheDocument();
 
     rerender(
@@ -270,11 +321,11 @@ describe("ProjectPicker", () => {
       />,
     );
     expect(
-      screen.getByRole("button", { name: /chat without a directory/i }),
+      screen.getByRole("button", { name: /scratch thread/i }),
     ).toBeInTheDocument();
   });
 
-  it("marks 'Chat without a directory' active and invokes onSelectNoDirectory", () => {
+  it("marks 'Scratch thread' active and invokes onSelectNoDirectory", () => {
     const onSelectNoDirectory = vi.fn();
     render(
       <ProjectPicker
@@ -287,7 +338,7 @@ describe("ProjectPicker", () => {
 
     // No value set → the launchpad is directory-less, so the row is active.
     fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
-    const row = screen.getByRole("button", { name: /chat without a directory/i });
+    const row = screen.getByRole("button", { name: /scratch thread/i });
     expect(row).toHaveAttribute("aria-pressed", "true");
     expect(row.className).toContain("is-active");
 
@@ -295,7 +346,7 @@ describe("ProjectPicker", () => {
     expect(onSelectNoDirectory).toHaveBeenCalledOnce();
   });
 
-  it("does not mark 'Chat without a directory' active when a directory is selected", () => {
+  it("does not mark 'Scratch thread' active when a directory is selected", () => {
     render(
       <ProjectPicker
         value={dirA}
@@ -308,7 +359,7 @@ describe("ProjectPicker", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /project: pwragent/i }));
     expect(
-      screen.getByRole("button", { name: /chat without a directory/i }),
+      screen.getByRole("button", { name: /scratch thread/i }),
     ).toHaveAttribute("aria-pressed", "false");
   });
 
@@ -334,5 +385,22 @@ describe("ProjectPicker", () => {
     ).not.toBeInTheDocument();
     // The search field that held focus is gone; focus was left on <body>.
     expect(trigger).toHaveFocus();
+  });
+});
+
+describe("ProjectPicker onOpenChange", () => {
+  // The rail holds itself open on one flag that every portaled menu sets.
+  // A picker that reported false before it ever opened cleared another
+  // menu's hold, and one unmounted while open never released its own.
+  it("reports open and close in pairs, including an unmount while open", () => {
+    const onOpenChange = vi.fn();
+    const view = render(
+      <ProjectPicker directories={[dirA, dirB]} onSelect={() => undefined} onOpenChange={onOpenChange} />,
+    );
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
+    expect(onOpenChange.mock.calls).toEqual([[true]]);
+    view.unmount();
+    expect(onOpenChange.mock.calls).toEqual([[true], [false]]);
   });
 });

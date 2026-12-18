@@ -54,15 +54,25 @@ export type OnboardingProjectSeedResult = {
  */
 export async function importOnboardingProjectSeed(
   profileDir: string,
-  register: (folder: string) => Promise<{ ok: true } | { ok: false; message: string }>,
+  register: (
+    folder: string,
+    options?: { registeredAt?: number },
+  ) => Promise<{ ok: true } | { ok: false; message: string }>,
+  options?: { now?: () => number },
 ): Promise<OnboardingProjectSeedResult | undefined> {
   const file = path.join(profileDir, ONBOARDING_PROJECT_SEED_FILE);
   const paths = readSeedPaths(file);
   if (paths === undefined) return undefined;
+  // Seed paths are ordered newest-first from Get started. Assign strictly
+  // decreasing timestamps so the newest checked project keeps the highest
+  // registeredAt / latestUpdatedAt even within the same millisecond.
+  const baseRegisteredAt = (options?.now ?? Date.now)();
   const result: OnboardingProjectSeedResult = { registered: [], failed: [] };
-  for (const folder of paths) {
+  for (let index = 0; index < paths.length; index += 1) {
+    const folder = paths[index]!;
+    const registeredAt = Math.max(1, baseRegisteredAt - index);
     try {
-      const outcome = await register(folder);
+      const outcome = await register(folder, { registeredAt });
       if (outcome.ok) result.registered.push(folder);
       else result.failed.push({ path: folder, message: outcome.message });
     } catch (error) {

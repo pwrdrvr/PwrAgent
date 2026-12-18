@@ -156,6 +156,7 @@ vi.mock("../federation/federation-runtime", () => ({
       };
     },
     connectedPeerTargets: () => mocks.connectedPeers,
+    peerErrorLabel: () => "Studio",
     celestialIconFor: (instanceId: string) =>
       instanceId === "peer-a" ? ("moon" as const) : undefined,
     onRemotePtyEvent: (
@@ -589,7 +590,7 @@ describe("integrated terminal IPC federation branch", () => {
     // otherwise fall through to the gateway relay as an opaque error).
     await expect(create("x")).rejects.toThrow(/invalid remote terminal/i);
     // Well-formed but not a connected peer.
-    await expect(create("peer-unknown")).rejects.toThrow(/not connected/i);
+    await expect(create("peer-unknown")).rejects.toThrow("Studio is not connected.");
     // Connected, but the owner withheld the capability.
     mocks.connectedPeers = [
       {
@@ -977,6 +978,35 @@ describe("integrated terminal IPC federation branch", () => {
       revealIntegratedTerminal("remote-session", { instanceId: "peer-b" })
         .revealed,
     ).toBe(false);
+  });
+
+  it("reveals a local terminal session only to local windows and never to a remote federation viewer", () => {
+    mocks.localRevealSession.mockReturnValue({ threadKey: "codex:local-thread" });
+    const localWindow = fakeWebContents(41);
+    const federationWindow = fakeWebContents(42);
+    const destroyedLocalWindow = {
+      id: 43,
+      isDestroyed: () => true,
+      once: vi.fn(),
+      send: vi.fn(),
+    } as unknown as WebContents;
+    mocks.federationWindowIds.add(42);
+    mocks.federationTargets.set(42, { scope: "remote", instanceId: "peer-a" });
+    mocks.channelSubscribers = [
+      localWindow as unknown as { id: number; send: (...args: unknown[]) => void },
+      federationWindow as unknown as { id: number; send: (...args: unknown[]) => void },
+      destroyedLocalWindow as unknown as { id: number; send: (...args: unknown[]) => void },
+    ];
+
+    const result = revealIntegratedTerminal("local-session-1");
+
+    expect(result).toEqual({ revealed: true });
+    expect(localWindow.send).toHaveBeenCalledExactlyOnceWith(
+      INTEGRATED_TERMINAL_REVEAL_CHANNEL,
+      { sessionId: "local-session-1", threadKey: "codex:local-thread" },
+    );
+    expect(federationWindow.send).not.toHaveBeenCalled();
+    expect(destroyedLocalWindow.send).not.toHaveBeenCalled();
   });
 
   it("throws for a federation window with no remote target instead of spawning locally", async () => {

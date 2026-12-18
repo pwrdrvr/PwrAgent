@@ -18,7 +18,7 @@ import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled
 import type { MessagingRequestSource } from "./messaging-storage";
 import type { MessagingBindingRecord, MessagingActiveTurnSummary, MessagingDeliveryControl, MessagingDeliveryResult, MessagingInboundEvent, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { planEntryFromUpdate } from "./messaging-artifact-renderer.js";
-import { normalizeReviewOutputRecord } from "../../../shared/review-command.js";
+import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import type { MessagingToolActivity } from "./messaging-tool-activity.js";
 
 export const TYPING_ACTIVITY_REFRESH_MS = 10_000;
@@ -288,7 +288,7 @@ export function planEntryForBackendEvent(
     }
     return [{ step: record.step.trim(), status: record.status }];
   });
-  if (!explanation && steps.length === 0) {
+  if (!explanation && steps.length === 0 && params.plan.steps.length > 0) {
     return undefined;
   }
   return planEntryFromUpdate({
@@ -298,6 +298,28 @@ export function planEntryForBackendEvent(
     steps,
     turnId: params.turnId,
   });
+}
+
+/**
+ * True when the event shows the turn proposing a plan for review: a plan
+ * item (Codex, Claude), an ACP markdown plan, or a tool call the backend
+ * marks as proposing one (Grok's exit_plan_mode). The plan itself is read
+ * from the transcript when the turn ends; a progress checklist is not one.
+ */
+export function proposesPlanForBackendEvent(event: AgentEvent): boolean {
+  const method = event.notification.method;
+  const params = asPlainRecord(event.notification.params);
+  if (method === "turn/plan/updated") {
+    const plan = asPlainRecord(params?.plan);
+    return typeof plan?.explanation === "string"
+      && Boolean(plan.explanation.trim())
+      && Array.isArray(plan.steps)
+      && plan.steps.length === 0;
+  }
+  if (method !== "item/started" && method !== "item/completed") return false;
+  const item = asPlainRecord(params?.item);
+  return item?.proposesPlan === true
+    || (typeof item?.type === "string" && item.type.trim().toLowerCase() === "plan");
 }
 
 export function reviewArtifactForBackendEvent(
@@ -334,21 +356,18 @@ export function reviewArtifactForBackendEvent(
   ) {
     return undefined;
   }
-  const reviewOutput = normalizeStructuredReviewOutput(item as Record<string, unknown>);
-  const review = (typeof item.review === "string" ? item.review.trim() : "") ||
-    (typeof item.text === "string" ? item.text.trim() : "") ||
-    reviewOutput?.overall_explanation.trim() ||
-    "";
-  if (!review) {
+  const text = (typeof item.review === "string" ? item.review.trim() : "") ||
+    (typeof item.text === "string" ? item.text.trim() : "");
+  const fields = reviewFieldsFromItem(item, text);
+  if (!fields.review && !fields.output) {
     return undefined;
   }
   return {
     type: "review",
     id: item.id,
     createdAt,
-    review,
+    ...fields,
     displayText: "Code review completed",
-    ...(reviewOutput ? { output: reviewOutput } : {}),
     ...(typeof params.turnId === "string"
       ? {
           turn: {
@@ -357,18 +376,6 @@ export function reviewArtifactForBackendEvent(
         }
       : {}),
   };
-}
-
-export function normalizeStructuredReviewOutput(
-  item: Record<string, unknown>,
-): AppServerThreadReviewEntry["output"] | undefined {
-  const data = asPlainRecord(item.data);
-  const reviewOutput =
-    asPlainRecord(data?.reviewOutput) ??
-    asPlainRecord(data?.review_output) ??
-    asPlainRecord(item.reviewOutput) ??
-    asPlainRecord(item.review_output);
-  return normalizeReviewOutputRecord(reviewOutput);
 }
 
 export function isPlanStepStatus(value: unknown): value is AppServerThreadPlanEntry["steps"][number]["status"] {

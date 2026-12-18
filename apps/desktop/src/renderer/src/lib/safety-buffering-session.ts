@@ -1,7 +1,7 @@
 /**
  * A turn whose output the provider is holding for a safety review. It is a
  * status, not a transcript row: it shows only while that turn runs and ends
- * when the provider ends the hold, model text starts streaming, or the turn
+ * when the provider ends the hold, model text is released, or the turn
  * ends. A faster-model hint never appears here; it changes nothing.
  */
 export type SafetyBufferingState = {
@@ -46,6 +46,12 @@ export function transitionSafetyBuffering<T extends SessionWithSafetyBuffering>(
       return sameTurn && typeof params.delta === "string" && params.delta !== ""
         ? withoutSafetyBuffering(session)
         : session;
+    case "item/completed": {
+      const item = params.item as { type?: unknown; text?: unknown } | undefined;
+      return sameTurn && item?.type === "agentMessage" && typeof item.text === "string" && item.text !== ""
+        ? withoutSafetyBuffering(session)
+        : session;
+    }
     case "turn/completed":
     case "turn/failed":
     case "turn/cancelled":

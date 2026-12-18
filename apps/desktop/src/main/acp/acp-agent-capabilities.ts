@@ -6,6 +6,16 @@ export type AcpAgentCapabilities = {
   steerTurn: boolean;
 };
 
+/** These runtimes can put the selected MCP schemas directly in every prompt. */
+export function usesManagedAcpConnectionGateway(backend: string): boolean {
+  return (
+    backend === "acp:antigravity"
+    || backend === "acp:gemini"
+    || backend === "acp:kimi"
+    || backend === "acp:opencode"
+  );
+}
+
 const DEFAULT_ACP_AGENT_CAPABILITIES: AcpAgentCapabilities = {
   conversationRewind: false,
   liveWorkspaceHandoff: false,
@@ -36,13 +46,19 @@ const ACP_AGENT_CAPABILITY_CATALOG: Record<string, AcpAgentCapabilities> = {
     conversationRewind: true,
     liveWorkspaceHandoff: false,
     managedReview: true,
-    steerTurn: false,
+    steerTurn: true,
   },
   qwen: {
     conversationRewind: false,
     liveWorkspaceHandoff: false,
     managedReview: false,
     steerTurn: false,
+  },
+  opencode: {
+    conversationRewind: false,
+    liveWorkspaceHandoff: false,
+    managedReview: true,
+    steerTurn: true,
   },
 };
 
@@ -71,8 +87,4 @@ export function isAntigravitySteerableVersion(
     if (diff !== 0) return diff > 0;
   }
   return true;
-}
-
-export function isPwrAgentGrokBuildVersion(version: string | undefined): boolean {
-  return /^\d+\.\d+\.\d+-pwragent\.\d+(?:[.+-].*)?$/.test(version ?? "");
 }

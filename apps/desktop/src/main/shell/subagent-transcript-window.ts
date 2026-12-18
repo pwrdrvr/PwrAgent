@@ -27,6 +27,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -114,7 +115,7 @@ export function showSubAgentTranscriptWindow(
     void window.loadFile(rendererEntry.value, { hash });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
   transcriptWindows.set(windowKey, window);
   window.on("closed", () => {
     if (transcriptWindows.get(windowKey) === window) {

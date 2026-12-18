@@ -1,3 +1,4 @@
+import { carryLiteralSuffix } from "./markdown-literal-suffix";
 import { parsePullRequestUrl } from "../../lib/pull-request-links";
 
 type MdastNode = {
@@ -72,7 +73,7 @@ function replacePullRequestReferences(node: MdastNode): void {
   const nextChildren: MdastNode[] = [];
   for (const child of node.children) {
     if (child.type === "text" && typeof child.value === "string") {
-      nextChildren.push(...splitPullRequestReferences(child.value));
+      nextChildren.push(...splitPullRequestReferences(child, child.value));
       continue;
     }
     replacePullRequestReferences(child);
@@ -105,7 +106,7 @@ function collapseRedundantPullRequestPairs(children: MdastNode[]): MdastNode[] {
     result.push(urlLink);
     const rest = (close?.value ?? "").replace(CLOSE_PARENTHESIS, "");
     if (rest) {
-      result.push({ type: "text", value: rest });
+      result.push(trailingText(close!, rest));
     }
     index += 3;
   }
@@ -145,7 +146,13 @@ function isText(node: MdastNode, pattern: RegExp): boolean {
     && pattern.test(node.value);
 }
 
-function splitPullRequestReferences(value: string): MdastNode[] {
+function trailingText(source: MdastNode, value: string): MdastNode {
+  const text = { type: "text", value };
+  carryLiteralSuffix(source, text, value, value.length);
+  return text;
+}
+
+function splitPullRequestReferences(source: MdastNode, value: string): MdastNode[] {
   const nodes: MdastNode[] = [];
   const pattern = /(^|[^\w#])#([1-9]\d*)\b/g;
   let cursor = 0;
@@ -173,10 +180,10 @@ function splitPullRequestReferences(value: string): MdastNode[] {
   }
 
   if (cursor === 0) {
-    return [{ type: "text", value }];
+    return [trailingText(source, value)];
   }
   if (cursor < value.length) {
-    nodes.push({ type: "text", value: value.slice(cursor) });
+    nodes.push(trailingText(source, value.slice(cursor)));
   }
   return nodes;
 }

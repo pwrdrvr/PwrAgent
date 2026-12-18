@@ -10,16 +10,18 @@ import {
 
 /**
  * Rules from the PR card's merge design (PR Card Merge Actions UX Review):
- * only an open, ready, conflict-free GitHub PR offers a direct merge; a base
- * branch with a queue offers the queue instead unless the PR is in it; the
- * chevron lists only methods the repository allows, in the to-do card's
- * order; the button runs the remembered pick, then the Settings default, and
- * never a method the repository refuses.
+ * only an open, ready, conflict-free GitHub PR or GitLab MR where the viewer
+ * is not known to lack merge permission offers a merge; a base branch with a
+ * queue or merge train offers that instead unless the PR/MR is already in it;
+ * the chevron lists only methods the forge and repository allow, in the to-do
+ * card's order; the button runs the remembered pick, then the Settings
+ * default, and never a method the forge or repository refuses.
  */
 const URLS = {
   github: "https://github.com/pwrdrvr/PwrAgent/pull/4186",
   enterprise: "https://git.example.com/team/app/pull/12",
   gitlab: "https://gitlab.com/group/sub/app/-/merge_requests/7",
+  unknown: "https://github.com/pwrdrvr/PwrAgent/issues/12",
 } as const;
 const QUEUE_STATES: (PrMergeQueueState | undefined)[] = [
   undefined, "not_queued", "queued", "group_checks_running", "merging", "unmergeable", "removed", "merged_by_queue",
@@ -32,6 +34,7 @@ const arbitraryInput = fc.record({
   lifecycleState: fc.constantFrom<PrSummary["lifecycleState"]>(undefined, "open", "merged", "closed"),
   reviewState: fc.constantFrom<PrSummary["reviewState"]>(undefined, "draft", "ready_for_review"),
   mergeState: fc.constantFrom<PrSummary["mergeState"]>(undefined, "mergeable", "conflicting", "unknown"),
+  viewerCanMerge: fc.constantFrom<boolean | undefined>(undefined, true, false),
   queueState: fc.constantFrom(...QUEUE_STATES),
   allowed: fc.option(fc.subarray([...THREAD_TODO_MERGE_METHODS]), { nil: undefined }),
   remembered: fc.option(method, { nil: undefined }),
@@ -39,7 +42,7 @@ const arbitraryInput = fc.record({
 }).map((input) => ({
   ...input,
   pr: {
-    provider: "github.com",
+    provider: input.url === URLS.gitlab ? "gitlab.com" : "github.com",
     number: 4186,
     org: "pwrdrvr",
     repo: "PwrAgent",
@@ -48,23 +51,35 @@ const arbitraryInput = fc.record({
     ...(input.lifecycleState ? { lifecycleState: input.lifecycleState } : {}),
     ...(input.reviewState ? { reviewState: input.reviewState } : {}),
     ...(input.mergeState ? { mergeState: input.mergeState } : {}),
-    ...(input.queueState ? { mergeQueue: { kind: "merge_queue", state: input.queueState } } : {}),
+    ...(input.viewerCanMerge !== undefined ? { viewerCanMerge: input.viewerCanMerge } : {}),
+    ...(input.queueState
+      ? {
+          mergeQueue: {
+            kind: input.url === URLS.gitlab ? "merge_train" as const : "merge_queue" as const,
+            state: input.queueState,
+          },
+        }
+      : {}),
     ...(input.allowed ? { allowedMergeMethods: input.allowed } : {}),
   } satisfies PrSummary,
 }));
 
 describe("resolvePullRequestMergeOffer (property)", () => {
-  it("offers a direct merge only for an open, ready, conflict-free GitHub PR outside a queue", () => {
+  it("offers a direct merge or queue only for an open, ready, conflict-free GitHub PR or GitLab MR with merge permission", () => {
     fc.assert(fc.property(arbitraryInput, (input) => {
       const offer = resolvePullRequestMergeOffer(input);
-      const landable = input.url !== URLS.gitlab
+      const landable = input.url !== URLS.unknown
+        && input.viewerCanMerge !== false
         && (input.lifecycleState ?? "open") === "open"
         && input.reviewState !== "draft"
         && input.mergeState !== "conflicting";
       const queued = input.queueState !== undefined && input.queueState !== "merged_by_queue";
       expect(offer.kind === "merge").toBe(landable && !queued);
       expect(offer.kind === "queue").toBe(landable && queued && !ACTIVE_QUEUE.has(input.queueState!));
-      if (offer.kind === "queue") expect(offer.again).toBe(input.queueState === "removed");
+      if (offer.kind === "queue") {
+        expect(offer.again).toBe(input.queueState === "removed");
+        expect(offer.noun).toBe(input.url === URLS.gitlab ? "merge train" : "merge queue");
+      }
     }));
   });
 
@@ -72,10 +87,14 @@ describe("resolvePullRequestMergeOffer (property)", () => {
     fc.assert(fc.property(arbitraryInput, (input) => {
       const offer = resolvePullRequestMergeOffer(input);
       if (offer.kind !== "merge") return;
+      const forgeAllowed = input.url === URLS.gitlab
+        ? THREAD_TODO_MERGE_METHODS.filter((m) => m !== "rebase")
+        : [...THREAD_TODO_MERGE_METHODS];
+      const expectedMethods = input.allowed?.filter((m) => forgeAllowed.includes(m)) ?? [];
       expect(offer.methods.length).toBeGreaterThan(0);
-      expect(offer.methods).toEqual(THREAD_TODO_MERGE_METHODS.filter((m) => offer.methods.includes(m)));
-      if (input.allowed && input.allowed.length > 0) {
-        expect(offer.methods).toEqual(THREAD_TODO_MERGE_METHODS.filter((m) => input.allowed!.includes(m)));
+      expect(offer.methods).toEqual(forgeAllowed.filter((m) => offer.methods.includes(m)));
+      if (expectedMethods.length > 0) {
+        expect(offer.methods).toEqual(forgeAllowed.filter((m) => expectedMethods.includes(m)));
       }
       expect(offer.methods).toContain(offer.method);
     }));
@@ -105,6 +124,8 @@ describe("pullRequestUrlForge", () => {
     expect(pullRequestUrlForge(URLS.github)).toBe("github");
     expect(pullRequestUrlForge(URLS.enterprise)).toBe("github");
     expect(pullRequestUrlForge(URLS.gitlab)).toBe("gitlab");
+    expect(pullRequestUrlForge("https://gitlab.com/team/app/merge_requests/7")).toBe("gitlab");
+    expect(pullRequestUrlForge("https://gitlab.com/only-one/merge_requests/7")).toBeUndefined();
     expect(pullRequestUrlForge("https://github.com/pwrdrvr/PwrAgent/issues/12")).toBeUndefined();
     expect(pullRequestUrlForge("not a url")).toBeUndefined();
   });

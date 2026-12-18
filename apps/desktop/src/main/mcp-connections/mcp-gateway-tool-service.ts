@@ -1,3 +1,6 @@
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import { McpToolReauthorized } from "./mcp-connection-rpc-client";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import type { CallToolResult, ElicitRequestParams, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpConnectionGatewayService } from "./mcp-connection-gateway-service";
@@ -64,7 +67,7 @@ export type McpGatewayToolServiceOptions = {
    * approving the invocation never answers the server's own form. Absent,
    * forms and links fail closed.
    */
-  elicit?: (request: ElicitRequestParams, invocation: McpGatewayInvocation, context: AgentToolCallContext, signal: AbortSignal) => Promise<unknown>;
+  elicit?: (request: ElicitRequestParams, source: Pick<McpGatewayInvocation, "serverName">, context: AgentToolCallContext, signal: AbortSignal) => Promise<unknown>;
 };
 
 /** Exact schemas are indivisible, so a result that would pass this drops a tool instead. */
@@ -72,7 +75,7 @@ const MAX_SEARCH_RESULT_BYTES = 24_000;
 export const MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH = 500;
 const MAX_INVOCATION_BYTES = 16_000;
 // Leave ample room for the MCP HTTP and broker RPC envelopes (1 MiB each).
-const MAX_ANTIGRAVITY_PAYLOAD_BYTES = 64_000;
+const MAX_ACP_GATEWAY_PAYLOAD_BYTES = 64_000;
 
 /**
  * The connections that fail during a search take at most this much of the
@@ -96,9 +99,9 @@ const MAX_SEARCH_LIMIT = 5;
 type McpGatewayUnavailable = McpGatewaySearchResult["unavailable"][number];
 
 /** What a search says about a tool whose exact schema the result has no room for. */
-function schemaBudgetNotice(tool: McpGatewaySource, antigravity: boolean, includeLargeSchema: boolean): McpGatewayUnavailable {
+function schemaBudgetNotice(tool: McpGatewaySource, gatewayOnly: boolean, includeLargeSchema: boolean): McpGatewayUnavailable {
   const { connectionId, toolName } = tool;
-  if (antigravity && !includeLargeSchema && toolName.length > 0
+  if (gatewayOnly && !includeLargeSchema && toolName.length > 0
     && toolName.length <= MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH && toolName === toolName.trim()) {
     return {
       connectionId, toolName,
@@ -109,7 +112,7 @@ function schemaBudgetNotice(tool: McpGatewaySource, antigravity: boolean, includ
   const characters = Array.from(toolName);
   const longName = characters.length > MAX_NOTICE_PREVIEW_CHARS;
   const name = longName ? `${characters.slice(0, MAX_NOTICE_PREVIEW_CHARS - 1).join("")}…` : toolName;
-  if (antigravity) {
+  if (gatewayOnly) {
     const guidance = includeLargeSchema
       ? "The exact schema cannot be delivered through this gateway."
       : "This tool name cannot be used as an exact search query.";
@@ -191,12 +194,12 @@ export class McpGatewayToolService {
   }
 
   async search(args: McpGatewaySearch, context: AgentToolCallContext): Promise<McpGatewaySearchResult> {
-    const antigravity = context.backend === "acp:antigravity";
+    const gatewayOnly = usesManagedAcpConnectionGateway(context.backend);
     const includeLargeSchema = args.includeLargeSchema === true;
-    if (includeLargeSchema && (!antigravity || !args.connectionId)) {
-      throw new Error("includeLargeSchema requires Antigravity and a connectionId. Set query to the exact tool name.");
+    if (includeLargeSchema && (!gatewayOnly || !args.connectionId)) {
+      throw new Error("includeLargeSchema requires an ACP managed MCP gateway and a connectionId. Set query to the exact tool name.");
     }
-    const resultBudget = includeLargeSchema ? MAX_ANTIGRAVITY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
+    const resultBudget = includeLargeSchema ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
     return await this.run(context, MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS, async (signal, deadlineAt) => {
       const selected = await this.options.selectedConnections(context);
       if (args.connectionId && !selected.includes(args.connectionId)) throw new Error("This connection is not selected for the calling thread.");
@@ -211,6 +214,7 @@ export class McpGatewayToolService {
       const readsContext = this.canReadContext(context);
       /** Connections with at least one tool, before host policy narrows them. */
       const listsTools = new Set<string>();
+      const permittedToolConnections = new Set<string>();
       let candidateBytes = 0;
       const unavailable: McpGatewaySearchResult["unavailable"] = [];
       const resourceTools = context.backend === "codex"
@@ -227,6 +231,7 @@ export class McpGatewayToolService {
             await this.requireSelected(connectionId, context, signal);
             const listed = await this.options.connections.requestGatewayToolOperation({
               connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal, deadlineAt,
+              onSignInRequired: this.signInElicitation(connectionId, context, signal),
               // A skill is a resource, so only a backend with a resource reader asks.
               ...(resourceTools || readsContext ? { skills: true } : {}),
               ...(readsContext ? { contextOnToolListError: true } : {}),
@@ -253,6 +258,7 @@ export class McpGatewayToolService {
                 instructions.set(connectionId, { serverName: tool.serverName, instructions: serverInstructions });
               }
               candidates.push(tool);
+              permittedToolConnections.add(tool.connectionId);
             }
           } catch (error) {
             signal.throwIfAborted();
@@ -282,7 +288,7 @@ export class McpGatewayToolService {
       // They are fitted in selection order, not the order the fan-out
       // finished in, so the same failures keep the same errors each search.
       const picked = ranked.slice(0, includeLargeSchema ? 1 : Math.min(args.limit ?? 3, MAX_SEARCH_LIMIT));
-      const notices = picked.map(({ tool }) => schemaBudgetNotice(tool, antigravity, includeLargeSchema));
+      const notices = picked.map(({ tool }) => schemaBudgetNotice(tool, gatewayOnly, includeLargeSchema));
       const selectionOrder = new Map(ids.map((id, index) => [id, index]));
       unavailable.sort((left, right) => selectionOrder.get(left.connectionId)! - selectionOrder.get(right.connectionId)!);
       const errorBudget = Math.min(MAX_CONNECTION_ERROR_BYTES,
@@ -348,7 +354,7 @@ export class McpGatewayToolService {
         const matchingContext = methods && (toolMatches.has(connectionId)
           || args.connectionId === connectionId || scoreText(`${serverName} ${connectionId}`) > 0);
         if (!matchingSkill && !matchingContext) continue;
-        if (listsTools.has(connectionId) && !candidates.some((tool) => tool.connectionId === connectionId)) continue;
+        if (listsTools.has(connectionId) && !permittedToolConnections.has(connectionId)) continue;
         const servers = [...(result.servers ?? []), serverEntry(connectionId, serverName, identities.get(connectionId), serverNameInAgent, resourceTools, methods)];
         if (Buffer.byteLength(JSON.stringify({ ...result, servers })) > MAX_SEARCH_RESULT_BYTES) continue;
         result.servers = servers;
@@ -401,53 +407,111 @@ export class McpGatewayToolService {
   }
 
   private canReadContext(context: AgentToolCallContext): boolean {
-    return context.backend === "acp:antigravity" && this.options.contextAllowed?.(context) === true;
+    return usesManagedAcpConnectionGateway(context.backend) && this.options.contextAllowed?.(context) === true;
   }
 
   async call(args: McpGatewayCallArgs, context: AgentToolCallContext): Promise<{ source: McpGatewaySource; result: CallToolResult }> {
-    const antigravity = context.backend === "acp:antigravity";
-    const limit = antigravity ? MAX_ANTIGRAVITY_PAYLOAD_BYTES : MAX_INVOCATION_BYTES;
+    const gatewayOnly = usesManagedAcpConnectionGateway(context.backend);
+    const limit = gatewayOnly ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_INVOCATION_BYTES;
     if (Buffer.byteLength(JSON.stringify(args)) > limit) {
-      throw new Error(antigravity
+      if (context.recheckScriptAccess) throw new ScriptToolError("VALIDATION_ERROR");
+      throw new Error(gatewayOnly
         ? `The MCP invocation exceeds the ${limit}-byte gateway size limit. No tool was invoked.`
         : "The MCP invocation exceeds the approval size limit. Use native MCP invocation for larger arguments.");
     }
     // The call's own cap starts after approval, which can take up to one
     // idle timeout, so the outer cap allows for it.
     return await this.run(context, MCP_CONNECTION_TOOL_TIMEOUT_MS, async (signal, _deadlineAt, extend) => {
-      await this.requireSelected(args.connectionId, context, signal);
-      const tools = await this.options.connections.requestGatewayToolOperation({
-        connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal,
-      }) as McpGatewayTool[];
-      const tool = tools.find((entry) => entry.toolName === args.toolName);
-      if (!tool || tool.schemaRevision !== args.schemaRevision) throw new Error("The tool schema or authorization changed. Search again.");
-      if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is not permitted for the calling thread.");
-      await validateGatewayArguments(tool.definition, args.arguments);
-      await this.requireSelected(args.connectionId, context, signal);
-      const source: McpGatewaySource = {
-        connectionId: tool.connectionId, serverName: tool.serverName,
-        toolName: tool.toolName, schemaRevision: tool.schemaRevision,
-      };
-      const invocation = { ...source, arguments: args.arguments };
-      const approval = tool.consentRevision
-        ? await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools), tool.consentRevision)
-        : await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools));
-      if (!approval) throw new Error("The MCP tool invocation was not approved.");
-      await this.requireSelected(args.connectionId, context, signal);
-      if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is no longer permitted for the calling thread.");
-      // The owner lists and validates again, preventing schema/auth changes while
-      // approval was pending from executing a different operation under that grant.
-      const elicit = this.options.elicit;
-      const result = await this.options.connections.requestGatewayToolOperation({
-        connectionId: args.connectionId, scopeKey: this.scopeKey(context),
-        operation: "gateway/tools/call", invocation, signal, onProgress: extend,
-        // The thread's card shows forms and links alike.
-        ...(elicit ? { elicitUrl: true, elicit: async (request: ElicitRequestParams, formSignal: AbortSignal) =>
-          await elicit(request, invocation, context, AbortSignal.any([signal, formSignal])) } : {}),
-      }) as CallToolResult;
-      if (typeof approval === "object") await approval.onInvoked();
-      return { source, result };
+      try {
+        return await this.callWithApproval(args, context, signal, extend, args.schemaRevision);
+      } catch (error) {
+        if (!(error instanceof McpToolReauthorized)) throw error;
+        if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+        return await this.callWithApproval(args, context, signal, extend, error.revision);
+      }
     }, MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS + MCP_CONNECTION_TOOL_TIMEOUT_MS + MCP_DISCOVERY_RESPONSE_GRACE_MS);
+  }
+
+  private async callWithApproval(
+    args: McpGatewayCallArgs,
+    context: AgentToolCallContext,
+    signal: AbortSignal,
+    extend: () => void,
+    revision: string,
+  ): Promise<{ source: McpGatewaySource; result: CallToolResult }> {
+    await this.requireSelected(args.connectionId, context, signal);
+    const tools = await this.options.connections.requestGatewayToolOperation({
+      connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", preparingCall: true, signal,
+      onSignInRequired: this.signInElicitation(args.connectionId, context, signal),
+    }) as McpGatewayTool[];
+    const tool = tools.find((entry) => entry.toolName === args.toolName);
+    // Only an authorized script may present a manifest pin. Approval and the
+    // owner's final catalog check always use the current session revision.
+    if (context.recheckScriptAccess && tool?.scriptSchemaRevision && tool.scriptSchemaRevision === revision) {
+      revision = tool.schemaRevision;
+    }
+    // A script cannot adopt a different identity or revision across sign-in.
+    if (context.recheckScriptAccess && (tool?.connectionId !== args.connectionId
+      || tool.schemaRevision !== revision || tools.filter(t => t.toolName === args.toolName).length !== 1)) {
+      throw new ScriptToolError("CAPABILITY_DENIED");
+    }
+    if (!tool || !revision || (tool.schemaRevision !== revision && tool.priorSchemaRevision !== revision)) {
+      throw new Error("The tool schema or authorization changed. Search again.");
+    }
+    if (this.options.toolAllowed?.(tool, context) === false) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This MCP tool is not permitted for the calling thread.");
+    }
+    try {
+      await validateGatewayArguments(tool.definition, args.arguments);
+    } catch (error) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("VALIDATION_ERROR");
+      throw error;
+    }
+    await this.requireSelected(args.connectionId, context, signal);
+    const source: McpGatewaySource = {
+      connectionId: tool.connectionId, serverName: tool.serverName,
+      toolName: tool.toolName, schemaRevision: tool.schemaRevision,
+    };
+    const invocation = { ...source, arguments: args.arguments };
+    const approval = tool.consentRevision
+      ? await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools), tool.consentRevision)
+      : await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools));
+    if (!approval) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("The MCP tool invocation was not approved.");
+    }
+    await this.requireSelected(args.connectionId, context, signal);
+    await context.recheckScriptAccess?.();
+    if (this.options.toolAllowed?.(tool, context) === false) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This MCP tool is no longer permitted for the calling thread.");
+    }
+    // The owner lists and validates again, preventing schema/auth changes while
+    // approval was pending from executing a different operation under that grant.
+    const elicit = this.options.elicit;
+    const result = await this.options.connections.requestGatewayToolOperation({
+      connectionId: args.connectionId, scopeKey: this.scopeKey(context),
+      operation: "gateway/tools/call", invocation, signal,
+      onProgress: (progress) => {
+        extend();
+        context.reportMcpProgress?.(progress);
+      },
+      // The thread's card shows forms and links alike.
+      ...(elicit ? { elicitUrl: true, elicit: async (request: ElicitRequestParams, formSignal: AbortSignal) =>
+        await elicit(request, invocation, context, AbortSignal.any([signal, formSignal])) } : {}),
+    }) as CallToolResult;
+    if (typeof approval === "object") await approval.onInvoked();
+    return { source, result };
+  }
+
+  /** Discovery may show the owner's sign-in prompt. Upstream forms remain
+   * restricted to an approved tool call by the owner's elicitation router. */
+  private signInElicitation(connectionId: string, context: AgentToolCallContext, signal: AbortSignal) {
+    const elicit = this.options.elicit;
+    if (!elicit) return undefined;
+    return async (request: ElicitRequestParams, formSignal: AbortSignal) =>
+      await elicit(request, { serverName: connectionId }, context, AbortSignal.any([signal, formSignal]));
   }
 
   private scopeKey(context: AgentToolCallContext): string {
@@ -456,7 +520,10 @@ export class McpGatewayToolService {
 
   private async requireSelected(id: string, context: AgentToolCallContext, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (!(await this.options.selectedConnections(context)).includes(id)) throw new Error("This connection is no longer selected for the calling thread.");
+    if (!(await this.options.selectedConnections(context)).includes(id)) {
+      if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+      throw new Error("This connection is no longer selected for the calling thread.");
+    }
     signal.throwIfAborted();
   }
 

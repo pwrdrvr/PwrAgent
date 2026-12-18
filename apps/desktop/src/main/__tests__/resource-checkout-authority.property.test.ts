@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -13,7 +13,7 @@ import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resou
 import { checkoutRootCanHostMachine } from "../resource-checkouts/checkout-runtime";
 import { projectCheckoutDomain } from "../resource-checkouts/checkout-projection";
 import { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
-import type { ExternalBinding } from "../resource-checkouts/checkout-configuration";
+import { readExternalCheckoutBindings, type ExternalBinding } from "../resource-checkouts/checkout-configuration";
 import { readOrCreateFederationMachineId } from "../federation/federation-host-info";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -302,7 +302,7 @@ describe("the persisted resource checkout authority", () => {
       else process.env[SQLITE_WRITE_METRICS_ENV] = old;
     }
   });
-  it("agrees with an EASY-backfill FIFO capacity model across profile writers, replays, expiry and reopen", () => {
+  it("agrees with a bounded-backfill FIFO capacity model across profile writers, replays, expiry and reopen", () => {
     fc.assert(fc.property(fc.integer({ min: 1, max: 6 }), fc.array(fc.record({
       command: fc.constantFrom("request", "release", "expire", "reopen", "cancel", "replay"),
       units: fc.integer({ min: -1, max: 6 }),
@@ -314,7 +314,7 @@ describe("the persisted resource checkout authority", () => {
         let first = harness.open();
         const second = harness.open();
         let modelNow = 1;
-        type Item = { purpose: string; units: number; durationMs: number; deadlineAt?: number; actor: CheckoutActor };
+        type Item = { purpose: string; units: number; durationMs: number; requestedAt: number; deadlineAt?: number; actor: CheckoutActor; backfilled?: true };
         let held: Item[] = [];
         const queue: Item[] = [];
         const requests: Array<{ key: string; who: CheckoutActor; units: number; durationMs: number; receipt: unknown }> = [];
@@ -328,30 +328,32 @@ describe("the persisted resource checkout authority", () => {
             generation++;
           }
           if (capacity <= 1 || queue.length <= 1 || free <= 0) return;
-          const ordered = [...held].sort((a, b) => (a.deadlineAt ?? 0) - (b.deadlineAt ?? 0));
-          let projected = free;
-          let shadowTime: number | undefined;
-          for (const grant of ordered) {
-            projected += grant.units;
-            if (projected >= queue[0].units) {
-              shadowTime = grant.deadlineAt;
-              break;
+          // When the head could start if every hold ended at its deadline.
+          const headStart = (holds: Item[], spare: number) => {
+            if (spare >= queue[0].units) return modelNow;
+            let projected = spare;
+            for (const grant of [...holds].sort((a, b) => (a.deadlineAt ?? 0) - (b.deadlineAt ?? 0))) {
+              projected += grant.units;
+              if (projected >= queue[0].units) return grant.deadlineAt ?? 0;
             }
-          }
+            return undefined;
+          };
+          const shadowTime = headStart(held, free);
           if (shadowTime === undefined) return;
-          let extraAtShadow = free
-            + ordered.filter((grant) => (grant.deadlineAt ?? 0) <= shadowTime).reduce((sum, grant) => sum + grant.units, 0)
-            - queue[0].units;
+          // Backfills together delay the head by at most the wait it would
+          // have left without them, and never past the time it has waited as
+          // long as its own hold.
+          const fifo = held.filter((item) => !item.backfilled);
+          const baseline = headStart(fifo, capacity - fifo.reduce((sum, item) => sum + item.units, 0)) ?? modelNow;
+          const latest = Math.max(shadowTime, baseline, Math.min(2 * baseline - modelNow, queue[0].requestedAt + queue[0].durationMs));
           let i = 1;
           while (i < queue.length && free > 0) {
-            const candidate = queue[i]!;
-            const finishesBeforeHead = modelNow + candidate.durationMs <= shadowTime;
-            const fitsInSpare = candidate.units <= extraAtShadow;
-            if (candidate.units <= free && (finishesBeforeHead || fitsInSpare)) {
+            const candidate = { ...queue[i]!, deadlineAt: modelNow + queue[i]!.durationMs };
+            const start = candidate.units <= free ? headStart([...held, candidate], free - candidate.units) : undefined;
+            if (start !== undefined && start <= latest) {
               queue.splice(i, 1);
               free -= candidate.units;
-              if (!finishesBeforeHead) extraAtShadow -= candidate.units;
-              held.push({ ...candidate, deadlineAt: modelNow + candidate.durationMs });
+              held.push({ ...candidate, backfilled: true });
               generation++;
             } else {
               i++;
@@ -370,7 +372,7 @@ describe("the persisted resource checkout authority", () => {
             const holds = held.some((item) => item.actor === who);
             if (step.units > 0 && step.units <= capacity && !queue.some((item) => item.actor === who)) {
               const before = { held: [...held], queue: [...queue], generation };
-              queue.push({ purpose: key, units: step.units, durationMs: step.durationMs, actor: who });
+              queue.push({ purpose: key, units: step.units, durationMs: step.durationMs, requestedAt: modelNow, actor: who });
               wake();
               const startedAtOnce = held.some((item) => item.purpose === key);
               if (holds && !startedAtOnce) {
@@ -422,7 +424,7 @@ describe("the persisted resource checkout authority", () => {
     }), { numRuns: 8 });
   });
 
-  it("backfills non-delaying waiters behind a large head without ever delaying the head's shadow start time", () => {
+  it("backfills waiters behind a large head, delaying it by at most its remaining wait and never past its own hold", () => {
     fc.assert(fc.property(
       fc.integer({ min: 6, max: 24 }),
       fc.integer({ min: 1, max: 5 }),
@@ -442,6 +444,9 @@ describe("the persisted resource checkout authority", () => {
           const head = authority.perform(other, request("head", { units: headUnits, expectedDurationMs: 2_000 }));
           expect(head.outcome).toBe("queued");
           const shadowTime = 1 + activeDurationMs;
+          // Requests arrive at 1. The head may slip by the wait it has left,
+          // but never past 1 + its own 2s hold.
+          const latestStart = Math.max(shadowTime, Math.min(2 * shadowTime - 1, 1 + 2_000));
 
           for (const [index, entry] of trailing.entries()) {
             const units = Math.min(entry.units, capacity);
@@ -450,9 +455,9 @@ describe("the persisted resource checkout authority", () => {
             expect(state.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);
           }
 
-          // Advance directly to the head's original shadow time: every backfilled
-          // job either finished by then or left enough spare capacity for #1.
-          harness.advance(shadowTime - 1);
+          // Advance directly to the head's latest start: every backfilled job
+          // either finished by then or left enough spare capacity for #1.
+          harness.advance(latestStart - 1);
           const afterShadow = authority.records()[0];
           expect(afterShadow.grants.some((grant) => grant.purpose === "head")).toBe(true);
           expect(afterShadow.grants.reduce((sum, grant) => sum + grant.units, 0)).toBeLessThanOrEqual(capacity);
@@ -606,26 +611,84 @@ describe("the persisted resource checkout authority", () => {
     }
   });
 
+  it("reads a legacy peer list and an owner-only file as the same definition without rewriting either", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "checkout-manifest-"));
+    try {
+      const file = path.join(root, "resource-checkout-authorities.json");
+      const domain = { canonicalKey: resourceId, displayName: "Lab", kindLabel: "Fixture", authorityInstanceId: "owner",
+        authorityMachineId: "host", epoch: 3, capacity: 1, maxHoldMs: 10_000, revision: 1, updatedAt: 1 };
+      const read = (extra: Record<string, unknown>) => {
+        const raw = JSON.stringify({ version: 1, domains: [{ ...domain, ...extra }] });
+        writeFileSync(file, raw);
+        const result = readExternalCheckoutBindings(root);
+        expect(readFileSync(file, "utf8")).toBe(raw);
+        return result;
+      };
+      expect(read({ allowedInstances: ["previous-member"] })).toEqual(read({}));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["subject discovery", "action receipt"])("routes from a confirmed owner without unrelated catalog reads for %s", async (scenario) => {
+    const harness = createHarness();
+    const authority = new DesktopResourceCheckoutService({
+      viewer: { instanceId: "owner", instanceLabel: "Owner", profile: "default", machineId: "host" },
+      bindings: [{ authorityInstanceId: "owner", authorityMachineId: "host",
+        definition: { ...definition, authorityId: `checkout:owner:${resourceId}` } }],
+      checkoutPeers: () => new Map([["viewer", "connected"]]), now: () => 1, warn: () => {},
+      externalStore: openResourceCheckoutStore(path.join(harness.root, "external.db"), "host"),
+      requestPeer: async () => { throw new Error("Unexpected outbound call"); },
+    });
+    const catalogReads: string[] = [];
+    const client = new DesktopResourceCheckoutService({
+      viewer: { instanceId: "viewer", instanceLabel: "Viewer", profile: "dev", machineId: "client" },
+      bindings: [], checkoutPeers: () => new Map([["owner", "connected"]]), now: () => 1, warn: () => {},
+      requestPeer: async <T>(_instance: string, input: unknown) => {
+        const op = input as { operation: string; subject?: unknown };
+        if (op.operation === "catalog") {
+          catalogReads.push(op.subject ? "subject" : "operator");
+          if (scenario === "subject discovery" && !op.subject) throw new Error("Operator read timed out");
+        }
+        return authority.receivePeer("viewer", input) as T;
+      },
+    });
+    try {
+      const worker = client.threadActor("codex", "worker");
+      if (scenario === "subject discovery") {
+        expect((await client.discover(worker)).find(row => row.resource.resourceId === resourceId)?.resource.condition).toBe("available");
+      } else await client.refreshPeers();
+      const receipt = await client.perform(request("hold"), worker);
+      expect(receipt.outcome).toBe("granted");
+      await expect(client.status(worker, resourceId, "hold")).resolves.toMatchObject({ state: "granted" });
+      expect(catalogReads).toEqual([scenario === "subject discovery" ? "subject" : "operator"]);
+      if (scenario === "subject discovery") {
+        const row = (await client.discover(worker)).find(item => item.resource.resourceId === resourceId);
+        expect(row?.resource.actions.release?.allowed).toBe(true);
+        expect(client.read().resources.find(item => item.resourceId === resourceId)?.actions.release?.allowed).toBeFalsy();
+      }
+    } finally { client.close(); authority.close(); harness.close(); }
+  });
+
   it("retains external ownership on partitions, replays a lost receipt, and blocks stale or foreign requests", async () => {
     const harness = createHarness();
     let authority: DesktopResourceCheckoutService | undefined;
     let client: DesktopResourceCheckoutService | undefined;
     try {
       const binding: ExternalBinding = {
-        authorityInstanceId: "owner", authorityMachineId: "host", allowedInstances: ["viewer"],
-        definition,
+        authorityInstanceId: "owner", authorityMachineId: "host",
+        definition: { ...definition, authorityId: `checkout:owner:${resourceId}` },
       };
+      let permitted = true;
       let offline = false;
       let loseResponse = false;
       authority = new DesktopResourceCheckoutService({
         viewer: { instanceId: "owner", instanceLabel: "Owner", profile: "default", machineId: "host" },
-        bindings: [binding], warn: () => {},
+        bindings: [binding], checkoutPeers: () => new Map(permitted ? [["viewer", "connected"]] : []), now: () => 1, warn: () => {},
         externalStore: openResourceCheckoutStore(path.join(harness.root, "external.db"), "host"),
         requestPeer: async () => { throw new Error("Unexpected outbound call"); },
       });
       client = new DesktopResourceCheckoutService({
         viewer: { instanceId: "viewer", instanceLabel: "Viewer", profile: "dev", machineId: "client" },
-        bindings: [binding], warn: () => {},
+        bindings: [], checkoutPeers: () => new Map(permitted ? [["owner", "connected"]] : []), agentToolsEnabled: () => true, now: () => 1, warn: () => {},
         machineStore: openResourceCheckoutStore(path.join(harness.root, "client.db"), "client"),
         requestPeer: async <T>(_instanceId: string, input: unknown): Promise<T> => {
           if (offline) throw new Error("Partitioned");
@@ -635,9 +698,16 @@ describe("the persisted resource checkout authority", () => {
         },
       });
       await client.refreshPeers();
+      expect(client.read().resources.map((item) => item.resourceId)).toContain(resourceId);
       const initialRevision = client.read().revision;
       const worker = client.threadActor("acp:registry.worker", "worker");
       const rival = client.threadActor("codex", "rival");
+      const tool = createResourceCheckoutToolHandler(client);
+      const ctx = { backend: "codex" as const, threadId: "rival", turnId: "turn", callId: "call", transport: "mcp" as const };
+      expect(client.read().agentTools).toBe("enabled");
+      await expect(tool("resource_checkout_discover", {}, ctx)).resolves.toEqual(expect.arrayContaining([
+        expect.objectContaining({ resource: expect.objectContaining({ resourceId, condition: "available" }) }),
+      ]));
       loseResponse = true;
       await expect(client.perform(request("acquire"), worker)).resolves.toMatchObject({ outcome: "unknown" });
       await client.refreshPeers();
@@ -667,6 +737,18 @@ describe("the persisted resource checkout authority", () => {
       }, { backend: "acp:registry.worker", threadId: "worker", turnId: "turn", callId: "call", transport: "mcp" });
       await expect(handoff()).resolves.toEqual({ ok: true });
       expect(handedOff).toEqual(["executor"]);
+      await expect(client.perform(request("second"), rival)).resolves.toMatchObject({ outcome: "queued" });
+      await expect(client.status(rival, resourceId, "second")).resolves.toMatchObject({ state: "queued", position: 1 });
+      permitted = false;
+      expect(client.read().resources.some((item) => item.resourceId === resourceId)).toBe(false);
+      await expect(client.discover(worker)).resolves.toHaveLength(1);
+      await expect(client.status(worker, resourceId, "acquire")).resolves.toBeUndefined();
+      for (const operation of ["catalog", "read", "status", "perform", "lab_execution"]) {
+        expect(() => authority!.receivePeer("viewer", { operation, resourceId, offset: 0, epoch: 3 }))
+          .toThrow("authenticated full Federation member");
+      }
+      permitted = true;
+      await client.refreshPeers();
       const authoritative = authority.read().resources.find((item) => item.resourceId === resourceId);
 
       for (let i = 0; i < 3; i++) {
@@ -685,6 +767,7 @@ describe("the persisted resource checkout authority", () => {
       await expect(client.status(worker, resourceId, "acquire")).resolves.toMatchObject({ state: "granted", generation: 1 });
       await expect(client.perform(change("release", { ...replay, resourceId, epoch: 3 }, "release"), worker))
         .resolves.toMatchObject({ outcome: "accepted" });
+      await expect(client.status(rival, resourceId, "second")).resolves.toMatchObject({ state: "granted" });
       await expect(handoff()).rejects.toThrow(/no longer has an idle grant/);
       expect(handedOff).toEqual(["executor"]);
     } finally {
@@ -1121,6 +1204,145 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
       expect(service.read().resources[0].allocations).toHaveLength(0);
     } finally {
       vi.useRealTimers();
+      await close();
+    }
+  });
+
+  /**
+   * A thread that only needs CPUs should wait for them, however long. Agents
+   * that hit acquire's default five-minute block lost their place in line:
+   * the request was cancelled and they re-requested at the back, in timed
+   * rounds that each cost a turn. The rule, checked over every deadline and
+   * ending: only an explicit waitTimeoutMs or an abort ends the request; a
+   * block that ends without a grant otherwise leaves the request queued and
+   * names the continuation step. A hold too short for a continuation cannot
+   * be handed off, so it ends as if it had a deadline.
+   */
+  it.each((["none", "explicit", "short hold"] as const).flatMap((deadline) =>
+    (["granted", "still queued", "aborted"] as const).map((ending) => ({ deadline, ending })),
+  ))("keeps the queue place unless the caller set a deadline ($deadline deadline, $ending)", async ({ deadline, ending }) => {
+    const { service, close } = openRealService(8);
+    const handle = createResourceCheckoutToolHandler(service);
+    const controller = new AbortController();
+    const subscribed = Promise.withResolvers<void>();
+    const subscribe = service.subscribe.bind(service);
+    vi.spyOn(service, "subscribe").mockImplementation((listener) => {
+      subscribed.resolve();
+      return subscribe(listener);
+    });
+    const key = `acquire-${deadline}-${ending}`;
+    const actor = service.threadActor(caller.backend, caller.threadId);
+    try {
+      // The holder outlasts every simulated block, so only the deadline rule decides.
+      const first = await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 8, expectedDurationMs: 4 * 3_600_000,
+      }, holder) as { releaseAction: unknown };
+      vi.useFakeTimers({ toFake: ["performance"] });
+      const pending = handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 4, idempotencyKey: key,
+        expectedDurationMs: deadline === "short hold" ? 4_999 : 60_000,
+        ...(deadline === "explicit" ? { waitTimeoutMs: 60_000 } : {}),
+      }, { ...caller, signal: controller.signal });
+      void pending.catch(() => undefined);
+      await subscribed.promise;
+      if (ending === "granted") await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+      else if (ending === "aborted") controller.abort(new Error("Caller stopped"));
+      else {
+        vi.advanceTimersByTime(30 * 60_000);
+        // An unrelated request publishes a revision, so the waiter checks its clock now.
+        await handle("resource_checkout_action", { action: {
+          kind: "request", resourceId: service.localMachineResourceId(), idempotencyKey: `bystander-${key}`,
+          purpose: "Bystander", expectedDurationMs: 60_000, units: 1,
+        } }, { ...caller, threadId: "bystander" });
+      }
+
+      if (ending === "aborted") {
+        await expect(pending).rejects.toThrow("Caller stopped");
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
+      } else if (ending === "granted") {
+        expect(await pending).toMatchObject({ outcome: "granted", idempotencyKey: key });
+      } else if (deadline !== "none") {
+        expect(await pending).toMatchObject({ outcome: "timed_out", cancelled: true });
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
+      } else {
+        expect(await pending).toMatchObject({
+          outcome: "queued", idempotencyKey: key, position: 1, queueEntryId: expect.any(String),
+          next: expect.stringContaining("resource_checkout_wait"),
+        });
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "queued", position: 1 });
+        // The kept request is the one granted when capacity frees up.
+        await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "granted" });
+      }
+    } finally {
+      vi.useRealTimers();
+      await close();
+    }
+  });
+
+  /**
+   * Scaling: every blocked acquire re-read its status, a SQLite transaction
+   * that parses the whole pool record, every 500ms whether or not anything
+   * changed. N waiters cost 2N reads a second of a record that grows with N.
+   * Waiters now read on authority revisions, with a slow fallback, so an
+   * idle queue costs at most one read per waiter in this window.
+   */
+  it("reads nothing for idle queued acquires until the authority changes", async () => {
+    const { service, close } = openRealService(8);
+    const handle = createResourceCheckoutToolHandler(service);
+    const controller = new AbortController();
+    const waiters = 3;
+    try {
+      const first = await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 8, expectedDurationMs: 3_600_000,
+      }, holder) as { releaseAction: unknown };
+      const status = vi.spyOn(service, "status");
+      const pending = Array.from({ length: waiters }, (_, index) => handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 1, idempotencyKey: `idle-${index}`,
+      }, { ...caller, threadId: `idle-${index}`, signal: controller.signal }).catch(() => undefined));
+      await expect.poll(() => service.read().resources[0].queue.length).toBe(waiters);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      status.mockClear();
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      expect(status.mock.calls.length).toBeLessThanOrEqual(waiters);
+      // A change still reaches every waiter at once.
+      await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+      expect(await Promise.all(pending)).toEqual(Array.from({ length: waiters }, () => expect.objectContaining({ outcome: "granted" })));
+    } finally {
+      controller.abort();
+      await close();
+    }
+  });
+
+  it("reports a thread's own accepted cancel or release, and nothing else, so its continuation can be withdrawn", async () => {
+    const { service, close } = openRealService(8);
+    const ended = vi.fn(async () => {});
+    const handle = createResourceCheckoutToolHandler(service, undefined, undefined, { ended });
+    const resourceId = service.localMachineResourceId();
+    try {
+      const held = await handle("resource_checkout_acquire", { ...acquireArgs, units: 8 }, holder) as { releaseAction: unknown };
+      const queued = await handle("resource_checkout_action", { action: {
+        kind: "request", resourceId, idempotencyKey: "queued", purpose: "Fixture work", expectedDurationMs: 60_000, units: 4,
+      } }, caller) as { queueEntryId: string };
+      expect(ended).not.toHaveBeenCalled();
+      const cancel = { kind: "cancel_request", resourceId: ` ${resourceId}`, queueEntryId: queued.queueEntryId, idempotencyKey: "cancel" };
+      expect(await handle("resource_checkout_action", { action: cancel }, caller)).toMatchObject({ outcome: "accepted" });
+      expect(ended).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: caller.threadId }), resourceId);
+      // A refused action ended nothing.
+      expect(await handle("resource_checkout_action", { action: { ...cancel, idempotencyKey: "cancel-again" } }, caller))
+        .toMatchObject({ outcome: "rejected" });
+      expect(ended).toHaveBeenCalledOnce();
+      expect(await handle("resource_checkout_action", { action: held.releaseAction }, holder)).toMatchObject({ outcome: "accepted" });
+      expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: holder.threadId }), resourceId);
+      expect(ended).toHaveBeenCalledTimes(2);
+      // Acquire's own cleanup past an explicit deadline ends the request too.
+      await handle("resource_checkout_acquire", { ...acquireArgs, units: 8, expectedDurationMs: 3_600_000 }, holder);
+      expect(await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 4, expectedDurationMs: 60_000, waitTimeoutMs: 20,
+      }, caller)).toMatchObject({ outcome: "timed_out", cancelled: true });
+      expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: caller.threadId }), resourceId);
+      expect(ended).toHaveBeenCalledTimes(3);
+    } finally {
       await close();
     }
   });

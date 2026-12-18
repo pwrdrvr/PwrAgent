@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef, useState } from "react";
-import type { Editor, JSONContent } from "@tiptap/react";
+import { Editor, type JSONContent } from "@tiptap/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ComposerTiptapInput,
@@ -80,6 +80,8 @@ it.each(["", "**Keep this**"])("appends transcript text to draft %j without inte
 function renderTiptapInput(props?: {
   editorDocument?: JSONContent;
   markdownConversion?: boolean;
+  skills?: { name: string; path: string }[];
+  hiddenSkillNames?: string[];
   value?: string;
 }) {
   const onChange = vi.fn();
@@ -93,6 +95,8 @@ function renderTiptapInput(props?: {
         id="reply"
         label="Reply"
         editorDocument={props?.editorDocument}
+        skills={props?.skills}
+        hiddenSkillNames={props?.hiddenSkillNames}
         markdownConversion={props?.markdownConversion ?? true}
         onChange={(nextValue, nextSkillTokens = []) => {
           onChange(nextValue, nextSkillTokens);
@@ -109,6 +113,84 @@ function renderTiptapInput(props?: {
   const result = render(<Wrapper />);
   return { ...result, onChange };
 }
+
+it("pastes repeated skill labels in one edit, including a final label without trailing space", () => {
+  const skills = [{ name: "test-1", path: "/test-1/SKILL.md" }];
+  const { onChange } = renderTiptapInput({ skills, value: "$test-1 stays plain." });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+  act(() => { editor.commands.setTextSelection(editor.state.doc.content.size - 1); });
+  const steps: number[] = [];
+  editor.on("transaction", ({ appendedTransactions }) => {
+    for (const transaction of appendedTransactions) {
+      if (transaction.docChanged) steps.push(transaction.steps.length);
+    }
+  });
+  const text = " $test-1 $test-1 $test-1";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/plain"],
+    getData: (type: string) => type === "text/plain" ? text : "",
+  } });
+  expect(steps).toEqual([1]);
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(3);
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(editor.state.selection.from).toBe(editor.state.doc.content.size - 1);
+  act(() => { editor.commands.undo(); });
+  expect(textbox.textContent).toBe("$test-1 stays plain.");
+  expect(textbox.querySelector("[data-skill-path]")).toBeNull();
+});
+
+it("matches whole skill names across formatting boundaries without turning prefixes into chips", () => {
+  renderTiptapInput({ skills: [{ name: "test-1", path: "/test-1/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const html = "<p><strong>$test-1</strong>0 <em>x</em>$test-1 <strong>$te</strong>st-1.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "$test-10 x$test-1 $test-1." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(1);
+  const { doc } = (textbox as HTMLElement & { editor: Editor }).editor.state;
+  expect(doc.textBetween(0, doc.content.size, "\n", "<chip>")).toBe("$test-10 x$test-1 <chip>.");
+  expect(textbox.querySelector("strong")?.textContent).toBe("$test-1");
+});
+
+it("replaces skill names across pasted paragraphs in one step and preserves the intervening content", () => {
+  renderTiptapInput({ skills: [{ name: "check", path: "/check/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+  let steps = 0;
+  editor.on("transaction", ({ appendedTransactions }) => {
+    for (const transaction of appendedTransactions) steps += transaction.steps.length;
+  });
+  const html = "<p>Try $check</p><blockquote><p><em>then</em> $check</p></blockquote><p>$check.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "Try $check\nthen $check\n$check." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(3);
+  expect(textbox.querySelector("blockquote em")).toHaveTextContent("then");
+  expect(steps).toBe(1);
+  act(() => { editor.commands.undo(); });
+  expect(textbox.textContent).toBe("");
+});
+
+it("leaves code, hidden, ambiguous and inexact pasted labels literal", () => {
+  const skills = ["check", "ce", "ce:preview", "hidden", "release", "release"].map((name, i) => ({
+    name, path: `/${i}/SKILL.md`,
+  }));
+  renderTiptapInput({ skills, hiddenSkillNames: ["hidden"] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const text = "x$check $Check $check-more $unknown $hidden $release $ce:preview, $check.";
+  const html = `<p>${text} <code>$check</code></p><pre><code>$check</code></pre>`;
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? text : "",
+  } });
+  expect([...textbox.querySelectorAll("[data-skill-path]")].map((chip) => chip.textContent))
+    .toEqual(["$ce:preview", "$check"]);
+  expect(textbox.querySelector("p code")?.textContent).toBe("$check");
+  expect(textbox.querySelector("pre")?.textContent).toBe("$check");
+});
 
 it.each(["\u00a0", "\u2003", "\v", "\f"])("keeps non-heading whitespace %j literal when loading and pasting Markdown", async (separator) => {
   const markdown = `#${separator}Title`;
@@ -2112,9 +2194,11 @@ describe("ComposerTiptapInput", () => {
       />,
     );
 
-    await screen.findByRole("textbox", { name: "Reply" });
+    const textbox = await screen.findByRole("textbox", { name: "Reply" });
 
     expect(inputRef.current?.value).toBe("- One\n\n---\n\n- Second List - One");
+    // app.css keys the block-gap exclusion for the block after a rule to this class.
+    expect(textbox.querySelector("hr")).toHaveClass("composer-tiptap-input__hr");
   });
 
   it("keeps hyphen-only bullet items as list text", async () => {
@@ -2633,4 +2717,141 @@ describe("leading command chip", () => {
     );
     expect(container.querySelector("[data-command-chip]")).toBeNull();
   });
+});
+
+// The Composer rebuilds its token array whenever it re-renders with a new
+// skill catalog or profile, which a navigation update from any other thread
+// can bring. The controlled sync compares content signatures, so an equal
+// draft must not re-read and serialize the editor document on each one.
+it("does not re-serialize an unchanged draft when the token array is rebuilt", async () => {
+  const props = {
+    id: "reply",
+    label: "Reply",
+    onChange: vi.fn(),
+    placeholder: "Ask anything",
+    value: "Check the CWD handling",
+  };
+  const view = render(<ComposerTiptapInput {...props} skillTokens={[]} />);
+  await screen.findByRole("textbox", { name: "Reply" });
+  const getJSON = vi.spyOn(Editor.prototype, "getJSON");
+  try {
+    for (let update = 0; update < 10; update++) {
+      view.rerender(<ComposerTiptapInput {...props} skillTokens={[]} />);
+    }
+    expect(getJSON).not.toHaveBeenCalled();
+  } finally {
+    getJSON.mockRestore();
+  }
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
+it("applies dir=\"auto\" to prose paragraphs and headings while keeping code LTR in both composer modes", async () => {
+  const markdownView = render(
+    <ComposerTiptapInput
+      id="reply-md"
+      label="Reply"
+      markdownConversion={true}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"# عنوان\n\nاستخدم `pnpm test` للتحقق.\n\n```ts\nconst x = 1;\n```"}
+    />,
+  );
+  const mdEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(mdEditor.querySelector("h1")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p code")).toHaveAttribute("dir", "ltr");
+  expect(mdEditor.querySelector("pre")).toHaveAttribute("dir", "ltr");
+  markdownView.unmount();
+
+  render(
+    <ComposerTiptapInput
+      id="reply-plain"
+      label="Reply"
+      markdownConversion={false}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"שלום עולם"}
+    />,
+  );
+  const plainEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(plainEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+});
+
+it("emits HTML dir=\"ltr\" on every composer mention chip kind so leading mentions do not hijack RTL paragraphs", async () => {
+  const lines = [
+    "$release نفّذ الإطلاق",
+    "@PwrAgnt راجع المجلد",
+    "@app.css حدّث الأنماط",
+    "@dev-box شغّل الاختبار",
+    "#rtl-thread تابع المحادثة",
+    "#4780 راجع طلب الدمج",
+  ];
+  const value = lines.join("\n\n");
+  const tokenStart = (needle: string) => value.indexOf(needle);
+  const skillTokens: ComposerSkillToken[] = [
+    {
+      id: "tok-skill",
+      index: tokenStart("$release"),
+      name: "release",
+      path: "/Users/example/.agents/skills/release/SKILL.md",
+      description: "Release skill",
+    },
+    {
+      id: "tok-dir",
+      index: tokenStart("@PwrAgnt"),
+      kind: "directory",
+      name: "PwrAgnt",
+      path: "/Users/example/pwrdrvr/PwrAgnt",
+    },
+    {
+      id: "tok-file",
+      index: tokenStart("@app.css"),
+      kind: "file",
+      name: "app.css",
+      path: "/Users/example/pwrdrvr/PwrAgnt/apps/desktop/src/renderer/src/styles/app.css",
+    },
+    {
+      id: "tok-instance",
+      index: tokenStart("@dev-box"),
+      kind: "instance",
+      name: "dev-box",
+      path: "instance:dev-box",
+    },
+    {
+      id: "tok-thread",
+      index: tokenStart("#rtl-thread"),
+      kind: "thread",
+      name: "rtl-thread",
+      path: "pwragent:thread/rtl-thread",
+    },
+    {
+      id: "tok-pr",
+      index: tokenStart("#4780"),
+      kind: "pull-request",
+      name: "#4780",
+      path: "https://github.com/pwrdrvr/PwrAgent/pull/4780",
+    },
+  ];
+
+  render(
+    <ComposerTiptapInput
+      id="reply-mentions-rtl"
+      label="Reply"
+      markdownConversion={true}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={skillTokens}
+      value={value}
+    />,
+  );
+  const editor = await screen.findByRole("textbox", { name: "Reply" });
+  const mentions = Array.from(
+    editor.querySelectorAll<HTMLElement>(".composer-tiptap-input__mention"),
+  );
+  expect(mentions).toHaveLength(6);
+  for (const mention of mentions) {
+    expect(mention).toHaveAttribute("dir", "ltr");
+  }
 });

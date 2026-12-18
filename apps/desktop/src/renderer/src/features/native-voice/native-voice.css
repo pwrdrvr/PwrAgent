@@ -47,6 +47,10 @@
   gap: 8px;
   margin-top: 6px;
 }
+/* Send matches the 28px field it submits. */
+.native-voice__text .button {
+  min-height: 28px;
+}
 /* Its own line under the field, so a long reason never squeezes the input. */
 .native-voice__text-error {
   flex: 0 0 100%;
@@ -261,8 +265,39 @@
 }
 .director-voice-panel__focus {
   flex: none;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Connecting has stalled: say so, with the way out beside it. */
+.director-voice-panel__slow {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.director-voice-panel__slow-text {
+  margin-right: auto;
+}
+.director-voice-panel__slow-action {
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+/* Docked across a narrow window's bottom, above its pinned action bar. Its
+   place is fixed, so the header is not a drag handle. */
+.director-voice-panel--docked .director-voice-panel__head {
+  cursor: default;
+}
+.director-voice-panel--docked .director-voice-panel__head:active {
+  cursor: default;
 }
 .director-voice-panel__request {
   display: flex;
@@ -311,9 +346,12 @@
 .director-voice-panel .native-voice-feed__say--assistant strong {
   color: var(--accent-bright);
 }
+/* The panel floats outside every sized pane, so the field and its error take
+   the voice bar's 12px rather than the browser's 16px. */
 .director-voice-panel .native-voice__text {
   flex: none;
   margin-top: 0;
+  font-size: 12px;
 }
 /* A 14px corner target drawn as two diagonal ticks, the platform's resize
    cue. It is a button so arrow keys can resize without a pointer. */
@@ -431,7 +469,7 @@
   color: var(--accent);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0.13em;
   text-transform: uppercase;
   white-space: nowrap;

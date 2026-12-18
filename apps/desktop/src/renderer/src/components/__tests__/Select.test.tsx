@@ -60,6 +60,20 @@ function activeOption(trigger: HTMLElement): HTMLElement | null {
   return id === null ? null : document.getElementById(id);
 }
 
+describe("Select value tooltip", () => {
+  // Review: a tooltip added for one narrow field appeared on every Select
+  // in the app, repeating labels that were never truncated.
+  it("shows the chosen label as a tooltip only when asked", () => {
+    const { rerender } = render(<Select value="hours" options={OPTIONS} onChange={() => {}} aria-label="Unit" />);
+    const value = () => screen.getByRole("combobox", { name: "Unit" }).querySelector(".select-trigger__value");
+    expect(value()).not.toHaveAttribute("data-tooltip");
+    expect(value()).not.toHaveAttribute("title");
+    rerender(<Select value="hours" options={OPTIONS} onChange={() => {}} aria-label="Unit" valueTooltip />);
+    expect(value()).toHaveAttribute("data-tooltip", "Hours");
+    expect(value()).toHaveClass("tooltip-target");
+  });
+});
+
 describe("Select", () => {
   it("is a collapsed combobox named by its label, showing the chosen label", () => {
     const { trigger } = setup();
@@ -174,6 +188,35 @@ describe("Select", () => {
     expect(activeOption(trigger)).toHaveTextContent("Months");
     key(trigger, "Enter");
     expect(trigger).toHaveTextContent("Months");
+  });
+
+  it("re-renders only the rows a cursor move changes, however long the list", () => {
+    // A font picker lists every installed family: thousands on a designer's
+    // machine. Each arrow press used to re-render every row, so walking k
+    // rows cost rows × k (72ms of script a press at 4,000 rows). A row reads
+    // its option's label when it renders, so label reads count row renders.
+    let labelReads = 0;
+    const options: SelectOption[] = Array.from({ length: 300 }, (_, index) => {
+      const label = `Face ${String(index).padStart(3, "0")}`;
+      return {
+        value: label,
+        get label() {
+          labelReads += 1;
+          return label;
+        },
+      };
+    });
+    render(<Field initial="Face 000" options={options} />);
+    const trigger = screen.getByRole("combobox", { name: "Unit" });
+    key(trigger, "ArrowDown");
+    expect(activeOption(trigger)).toHaveTextContent("Face 000");
+
+    labelReads = 0;
+    const moves = 20;
+    for (let move = 0; move < moves; move += 1) key(trigger, "ArrowDown");
+    expect(activeOption(trigger)).toHaveTextContent("Face 020");
+    // The row leaving the cursor, the row taking it, and the trigger.
+    expect(labelReads / moves).toBeLessThanOrEqual(4);
   });
 
   it("walks the options with the arrows, Home and End, stepping over disabled ones", () => {

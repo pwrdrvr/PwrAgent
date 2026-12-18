@@ -17,21 +17,33 @@ describe("transcript file resolution", () => {
 
   it("stats relative, absolute, spaced and extensionless filenames without reading their contents", async () => {
     await mkdir(path.join(root, "research"));
-    for (const name of ["research/NOTES.md", "hello world.md", "README", "code.ts", "literal%20.md"]) {
+    for (const name of ["research/NOTES.md", "hello world.md", "README", "code.ts", "literal%20.md", ".env.local"]) {
       await writeFile(path.join(root, name), "fixture");
     }
     const absolute = path.join(root, "hello world.md");
     const result = await resolveTranscriptFiles({ references: [
-      "research/NOTES.md:12:3", "research/NOTES.md:12:3", absolute, "README", "code.ts", "literal%20.md", "missing.md", "research", "seek(t)",
+      "research/NOTES.md:12:3", "research/NOTES.md:12:3", absolute, "README", "code.ts#L10-L25", "literal%20.md", ".env.local", "missing.md", "research", "seek(t)",
     ] }, [root]);
     expect(result.files).toEqual([
       { reference: "research/NOTES.md:12:3", path: path.join(root, "research/NOTES.md"), line: 12, column: 3, previewable: true },
       { reference: absolute, path: absolute, previewable: true },
       { reference: "README", path: path.join(root, "README"), previewable: false },
-      { reference: "code.ts", path: path.join(root, "code.ts"), previewable: false },
+      { reference: "code.ts#L10-L25", path: path.join(root, "code.ts"), line: 10, endLine: 25, previewable: true },
       { reference: "literal%20.md", path: path.join(root, "literal%20.md"), previewable: true },
+      { reference: ".env.local", path: path.join(root, ".env.local"), previewable: false },
     ]);
     expect(await resolveTranscriptFiles({ references: ["code.ts"] }, [])).toEqual({ files: [] });
+  });
+
+  it("resolves the `./name` form the renderer sends for a relative link", async () => {
+    // A bare non-ASCII name fails the guess applied to quoted words, so a
+    // link's relative destination always carries a directory.
+    for (const name of ["aéa.rs", "B.rs"]) await writeFile(path.join(root, name), "fixture");
+    const result = await resolveTranscriptFiles({ references: ["./aéa.rs", "./B.rs:12", "aéa.rs"] }, [root]);
+    expect(result.files).toEqual([
+      { reference: "./aéa.rs", path: path.join(root, "aéa.rs"), previewable: true },
+      { reference: "./B.rs:12", path: path.join(root, "B.rs"), line: 12, previewable: true },
+    ]);
   });
 
   it("keeps preview gates on symlink destinations and scopes stat to authorized real directories", async () => {

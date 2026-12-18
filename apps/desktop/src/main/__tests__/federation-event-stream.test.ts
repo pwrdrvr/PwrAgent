@@ -4,7 +4,10 @@ import type {
   ThreadToolAccounting,
   ThreadToolInvocationRecord,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { FederationAccountingStream } from "../federation/federation-event-stream";
+import {
+  FederationAccountingStream,
+  pickFederatedAgentEventFields,
+} from "../federation/federation-event-stream";
 
 function invocation(index: number): ThreadToolInvocationRecord {
   return {
@@ -162,9 +165,98 @@ describe("federation accounting stream", () => {
     const receiver = new FederationAccountingStream();
     const event = accounting([invocation(1)]);
     receiver.decode(sender.encode(event, { epoch: "s", sequence: 1 }));
-    const patch = sender.encode(event, { epoch: "s", sequence: 2 });
-    patch.accountingPatch!.changes = [{ path: ["__proto__", "injected"], value: true }];
-    expect(receiver.decode(patch)).toBeUndefined();
+    for (const badPath of [
+      ["__proto__", "injected"],
+      ["__proto__"],
+      ["prototype"],
+      ["constructor"],
+      [123 as unknown as string],
+      "not-an-array" as unknown as string[],
+    ]) {
+      const patch = sender.encode(event, { epoch: "s", sequence: 2 });
+      patch.accountingPatch = { baseSequence: 1, changes: [{ path: badPath, value: true }] };
+      expect(receiver.decode(patch)).toBeUndefined();
+    }
     expect(Object.hasOwn(Object.prototype, "injected")).toBe(false);
+  });
+
+  it("rejects out-of-bounds or malformed array patches and threadId-spoofing patches", () => {
+    const sender = new FederationAccountingStream();
+    const receiver = new FederationAccountingStream();
+    const event = accounting([invocation(1), invocation(2)]);
+    receiver.decode(sender.encode(event, { epoch: "s", sequence: 1 }));
+    const makePatch = (changes: unknown[]) => ({
+      ...sender.encode(event, { epoch: "s", sequence: 2 }),
+      accountingPatch: { baseSequence: 1, changes } as NonNullable<ReturnType<FederationAccountingStream["encode"]>["accountingPatch"]>,
+    });
+
+    for (const badChange of [
+      { path: ["toolAccounting", "invocations"], start: -1, deleteCount: 0, items: [] },
+      { path: ["toolAccounting", "invocations"], start: 0, deleteCount: -1, items: [] },
+      { path: ["toolAccounting", "invocations"], start: 1, deleteCount: 5, items: [] },
+      { path: ["toolAccounting", "invocations"], start: 0.5, deleteCount: 0, items: [] },
+      { path: ["toolAccounting", "invocations"], start: 0, deleteCount: 0.5, items: [] },
+      { path: ["toolAccounting", "invocations"], start: 0, deleteCount: 0, items: "nope" },
+      { path: ["toolAccounting"], start: 0, deleteCount: 0, items: [] },
+      { path: ["threadId"], value: "thread-other" },
+    ]) {
+      expect(receiver.decode(makePatch([badChange]))).toBeUndefined();
+    }
+  });
+
+  it("evicts oldest baselines on maxEntries and maxBytes limits and rejects mixed plan+accounting frames", () => {
+    const makeThreadEvent = (threadId: string, pad = "x"): AgentEvent => ({
+      backend: "codex",
+      notification: {
+        method: "thread/toolAccounting/updated",
+        params: {
+          threadId,
+          toolAccounting: {
+            alerts: [],
+            summaries: [],
+            invocations: [{ ...invocation(1), threadId, normalizedCommand: pad }],
+          },
+        },
+      },
+    });
+
+    // maxEntries = 2: inserting 3 threads evicts thread-a while retaining thread-b and thread-c.
+    const senderEntries = new FederationAccountingStream(1024 * 1024, 2);
+    const receiverEntries = new FederationAccountingStream(1024 * 1024, 2);
+    receiverEntries.decode(senderEntries.encode(makeThreadEvent("thread-a"), { epoch: "s", sequence: 1 }));
+    receiverEntries.decode(senderEntries.encode(makeThreadEvent("thread-b"), { epoch: "s", sequence: 2 }));
+    receiverEntries.decode(senderEntries.encode(makeThreadEvent("thread-c"), { epoch: "s", sequence: 3 }));
+    // thread-a was evicted from sender's cache, so encoding it sends a full baseline (no patch).
+    expect(senderEntries.encode(makeThreadEvent("thread-a"), { epoch: "s", sequence: 4 }).accountingPatch).toBeUndefined();
+    // thread-c remained cached, so a small update produces a patch that receiver decodes.
+    const patchC = senderEntries.encode(makeThreadEvent("thread-c", "y"), { epoch: "s", sequence: 5 });
+    expect(patchC.accountingPatch).toBeDefined();
+    expect(receiverEntries.decode(patchC)).toEqual(makeThreadEvent("thread-c", "y"));
+
+    // maxBytes eviction: two entries fit individually, combined exceeds cap -> first evicted.
+    const sampleSize = Buffer.byteLength(JSON.stringify(makeThreadEvent("thread-1", "a".repeat(200)).notification.params), "utf8");
+    const senderBytes = new FederationAccountingStream(Math.floor(sampleSize * 1.5), 10);
+    senderBytes.encode(makeThreadEvent("thread-1", "a".repeat(200)), { epoch: "s", sequence: 1 });
+    senderBytes.encode(makeThreadEvent("thread-2", "b".repeat(200)), { epoch: "s", sequence: 2 });
+    // thread-1 had to be evicted to fit thread-2 under maxBytes.
+    expect(senderBytes.encode(makeThreadEvent("thread-1", "a".repeat(200)), { epoch: "s", sequence: 3 }).accountingPatch).toBeUndefined();
+
+    // Mixed plan + accounting or plan without stream must be rejected.
+    const stream = new FederationAccountingStream();
+    const base = makeThreadEvent("thread-p");
+    const encoded = stream.encode(base, { epoch: "s", sequence: 1 });
+    expect(stream.decode({ ...encoded, planRevision: 1, accountingPatch: { baseSequence: 1, changes: [] } })).toBeUndefined();
+    expect(stream.decode({ ...encoded, planSplice: { base: 0, index: 0, remove: 0 }, stream: undefined })).toBeUndefined();
+  });
+
+  it("pickFederatedAgentEventFields omits undefined keys and empty relatedReviewTurnId", () => {
+    const picked = pickFederatedAgentEventFields({
+      relatedReviewTurnId: "",
+      usagePricingAt: undefined,
+      rendererImageParts: [],
+    });
+    expect(Object.hasOwn(picked, "relatedReviewTurnId")).toBe(false);
+    expect(Object.hasOwn(picked, "usagePricingAt")).toBe(false);
+    expect(picked).toEqual({ rendererImageParts: [] });
   });
 });

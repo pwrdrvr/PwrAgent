@@ -1,0 +1,34 @@
+{
+  "chromium.png": {
+    "width": 301,
+    "height": 7
+  },
+  "chromium.jpg": {
+    "width": 301,
+    "height": 7
+  },
+  "chromium-exif-orientation-6.jpg": {
+    "width": 7,
+    "height": 301
+  },
+  "chromium-vp8x-alpha.webp": {
+    "width": 301,
+    "height": 7
+  },
+  "chromium-vp8.webp": {
+    "width": 301,
+    "height": 7
+  },
+  "chromium-vp8l.webp": {
+    "width": 301,
+    "height": 7
+  },
+  "gif87a.gif": {
+    "width": 301,
+    "height": 7
+  },
+  "top-down.bmp": {
+    "width": 31,
+    "height": 7
+  }
+}

@@ -76,6 +76,6 @@
   font-size: 11px;
 }
 
-.profile-decisions__row > .settings-danger-button {
+.profile-decisions__row > .button--danger {
   flex: 0 0 auto;
 }

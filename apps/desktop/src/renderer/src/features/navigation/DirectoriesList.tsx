@@ -4,9 +4,12 @@ import type { NavigationPresentationOrder } from "./navigation-presentation-orde
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
-import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
+import { buildFilteredDirectoryPresentation, buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
+import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
+import { shouldShowUnpinnedDivider } from "./unpinned-divider";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
   memo,
@@ -38,6 +41,7 @@ import {
   moveDirectoryKey,
 } from "@pwragent/shared/directory-pins";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
+import { formatSnoozeWakeTime, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isSubthreadLaunchpadKey } from "@pwragent/shared/contracts/navigation";
 import {
   ChevronDownIcon,
@@ -80,7 +84,7 @@ import {
   type SignalCountTone,
 } from "../../components/SignalCount";
 import {
-  getSubthreadDisclosureCount,
+  hasNativeSubAgents,
   isSubthreadSectionCollapsed,
   NativeSubAgentsDisclosure,
 } from "./NativeSubAgentsDisclosure";
@@ -96,15 +100,22 @@ import {
   useNavigationDirectoryDisclosure,
   type NavigationDirectoryDisclosure,
 } from "../../lib/useNavigationDirectoryDisclosure";
-import { canFoldSubthreads, ordinaryChildCountOf } from "./subthread-trays";
+import {
+  canFoldSubthreads,
+  getSubthreadDisclosureCount,
+  ordinaryChildCountOf,
+  subthreadTrayContent,
+} from "./subthread-trays";
 import { useDirectoryTrays } from "./useDirectoryTrays";
 import {
+  indexStartingSubthreads,
   interleaveStartingSubthreads,
   isSubthreadLaunchpadDraft,
   selectUnlandedStartingThreads,
+  startingThreadIsSelected,
   type PendingSidebarRow,
 } from "./StartingThreadRow";
-import { startingThreadHomeDirectoryKey, withStartingPlaceholderDirectories } from "./starting-thread-home";
+import { indexStartingThreadHomes, withStartingPlaceholderDirectories } from "./starting-thread-home";
 import { PendingThreadRow } from "./SubthreadDraftRow";
 import type { SubthreadLaunchpadDraft } from "../../lib/useThreadNavigation";
 import {
@@ -116,9 +127,19 @@ import {
 } from "./project-index";
 import {
   TOP_DOCK_RESERVE_CHANGE_EVENT,
+  holdThreadDock,
+  releaseThreadDockHold,
   topDockRegionOf,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
+import {
+  isStuckToListBottom,
+  sectionDivider,
+  sectionDividerExpanded,
+  type DirectoryThreadSection,
+} from "./directory-section-dom";
+import { useDisclosurePressAnchor } from "./useDisclosurePressAnchor";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 /**
  * Scroll a project's section to the top of the lens, expanding it first.
@@ -145,6 +166,17 @@ const PROJECT_REVEAL_FLASH_MS = 1200;
 
 type DirectoriesListProps = {
   presentationOrder?: NavigationPresentationOrder;
+  /**
+   * The Directories thread filter, while one is on: every listed project
+   * opens for the view (its saved fold untouched) and draws only the threads
+   * `matches` accepts, each as its own row, with no Unpinned, Snoozed or
+   * Settled section. `openKeys` are the projects the owner says match; absent
+   * (an owner that predates the filter), each project keeps its fold.
+   */
+  threadFilter?: {
+    matches: (thread: NavigationThreadSummary) => boolean;
+    openKeys?: ReadonlySet<string>;
+  };
   /**
    * Threads still starting, and sub-threads still being written. Each
    * renders in the slot its thread will take: under its parent, or in its
@@ -200,7 +232,7 @@ type DirectoriesListProps = {
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onOpenLaunchpad: (
     directory: NavigationDirectorySummary,
@@ -213,7 +245,7 @@ type DirectoriesListProps = {
    */
   onOpenFederationTargetMenu?: (
     directory: NavigationDirectorySummary,
-    position: { x: number; y: number; anchorTop?: number },
+    position: AnchoredMenuRequest,
   ) => void;
   /** Directory key whose federation target menu is currently open, if any. */
   openFederationTargetMenuDirectoryKey?: string;
@@ -236,6 +268,7 @@ type DirectoriesListProps = {
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -267,6 +300,26 @@ type DirectoriesListProps = {
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  /** Folds or opens a project's Settled section. */
+  onSetDirectorySettledCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  /** Opens (or toggles) the "Archive Settled ▸" menu anchored to the Settled section header. */
+  onOpenArchiveSettledMenu?: (
+    directory: NavigationDirectorySummary,
+    position: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ) => void;
+  /** Directory key whose Archive Settled menu is currently open, if any. */
+  openArchiveSettledMenuDirectoryKey?: string;
+  /** Folds or opens a project's Snoozed section. */
+  onSetDirectorySnoozedCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  /** Single renderer snooze wake clock timestamp. */
+  snoozeClockNow?: number;
   /**
    * Opens the directory context menu at the cursor position. Sidebar
    * owns the menu (so it can escape the sidebar's scroll container,
@@ -277,7 +330,7 @@ type DirectoriesListProps = {
    */
   onOpenDirectoryContextMenu?: (
     directory: NavigationDirectorySummary,
-    position: { x: number; y: number; anchorTop?: number },
+    position: AnchoredMenuRequest,
   ) => void;
   /**
    * Whether a placeholder row (a peer's project with no local checkout)
@@ -316,11 +369,11 @@ export function buildLaunchpadSelectionKey(directoryKey: string): string {
 const POST_DRAG_CLICK_SUPPRESS_MS = 150;
 
 /**
- * How long a Directory threads collapse click waits for the owner to render
- * the collapse before its scroll anchor is dropped. A failed or rejected
- * collapse must not move the list on some unrelated later render.
+ * How long opening a section from the bottom of the list waits for the owner
+ * to render it before its scroll is dropped. A failed or rejected change must
+ * not move the list on some unrelated later render.
  */
-const DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS = 2000;
+const OPEN_FROM_BOTTOM_TIMEOUT_MS = 2000;
 
 const EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL: PagedDirectoryPresentation = {
   unpinnedThreads: [],
@@ -331,6 +384,14 @@ const EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL: PagedDirectoryPresentation = {
   directoryPinnedThreads: [],
   directoryThreadsCollapsed: false,
   directoryUnpinnedThreadCount: 0,
+  snoozedThreads: [],
+  selectedSnoozedThreads: [],
+  snoozedCollapsed: true,
+  directorySnoozedThreadCount: 0,
+  settledThreads: [],
+  selectedSettledThreads: [],
+  settledCollapsed: true,
+  directorySettledThreadCount: 0,
 };
 
 /**
@@ -358,7 +419,7 @@ export function isPinnableDirectoryKind(
  * every project the user had ever configured look permanently half-drafted, and
  * the marker survived Cancel because the stamp is persisted.
  */
-function hasPendingLaunchpadState(directory: NavigationDirectorySummary): boolean {
+export function hasPendingLaunchpadState(directory: NavigationDirectorySummary): boolean {
   const launchpad = directory.launchpad;
   if (!launchpad) {
     return false;
@@ -481,11 +542,14 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const directoryPinSlotRef = useRef<HTMLDivElement>(null);
   const [directoryPinSlotOpen, setDirectoryPinSlotOpen] = useState(false);
   useEffect(() => () => directoryDragDisposeRef.current?.(), []);
-  // The Directory threads disclosure is also a thread-pin drop target.
-  // Suppress the click browsers synthesize immediately after a drop so
-  // pinning a thread never also minimizes the section.
+  // The Unpinned disclosure is no thread-pin drop target, stuck or in place:
+  // a pin released over it stays put, and an unpinned card pins, as it does
+  // anywhere (`app.css` keeps it hit-testable during a drag so the rows it
+  // covers cannot take the drop). Its click is still
+  // ignored for a moment after any drop, so the click a browser synthesizes
+  // on release never also minimizes the section.
   const lastDirectoryThreadDropAtRef = useRef(0);
-  // The Directory threads disclosure sticks just under its project's sticky
+  // The Unpinned disclosure sticks just under its project's sticky
   // header, so a long project's divider stays one click away. CSS cannot read
   // a sibling's height, so each header publishes its own on its section as
   // `--directory-row-header-height`; it follows the title size and density
@@ -580,17 +644,30 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   // A sub-thread launchpad's own key names no project; its thread lands
   // under the parent's row.
   // Resolved once per list change: every directory row asks for each one.
-  const startingHomeKeys = useMemo(
-    () => new Map((props.startingThreads ?? []).map((creation) => [
-      creation.selectionKey,
-      startingThreadHomeDirectoryKey(creation, visibleDirectories, windowFederationTarget),
-    ])),
-    [props.startingThreads, visibleDirectories, windowFederationTarget],
-  );
-  const startingThreadHomeKey = useCallback(
-    (creation: PendingSidebarRow): string | undefined => startingHomeKeys.get(creation.selectionKey),
-    [startingHomeKeys],
-  );
+  const startingThreadHomeKey = useMemo(() => indexStartingThreadHomes(visibleDirectories, windowFederationTarget),
+    [visibleDirectories, windowFederationTarget]);
+  const { startingThreadsWithoutProject, startingRootsByProject, unplacedByThread, startsInTray } = useMemo(() => {
+    const waiting: PendingSidebarRow[] = [];
+    const byProject = new Map<string, PendingSidebarRow[]>();
+    const byThread = new Map<string, PendingSidebarRow[]>();
+    const append = (map: Map<string, PendingSidebarRow[]>, key: string, row: PendingSidebarRow) => {
+      const rows = map.get(key);
+      if (rows) rows.push(row);
+      else map.set(key, [row]);
+    };
+    for (const creation of props.startingThreads ?? []) {
+      const home = startingThreadHomeKey(creation);
+      if (home) {
+        append(byProject, home, creation);
+      } else {
+        waiting.push(creation);
+        if (creation.threadKey) append(byThread, creation.threadKey, creation);
+        if (creation.parentThreadKey) append(byThread, creation.parentThreadKey, creation);
+      }
+    }
+    return { startingThreadsWithoutProject: waiting, startingRootsByProject: byProject,
+      unplacedByThread: byThread, startsInTray: indexStartingSubthreads(props.startingThreads ?? []) };
+  }, [props.startingThreads, startingThreadHomeKey]);
   const startingThreadDirectoryKeys = useCallback((creation: PendingSidebarRow): string[] => {
     const parent = creation.parentThreadKey ? threadsByKey.get(creation.parentThreadKey) : undefined;
     if (parent) return parent.checkoutProject ? [parent.checkoutProject.key]
@@ -598,59 +675,84 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const homeKey = startingThreadHomeKey(creation);
     return homeKey ? [homeKey] : [];
   }, [startingThreadHomeKey, threadsByKey]);
-  const unplacedStartingThreads = selectUnlandedStartingThreads(
-    props.startingThreads?.filter((creation) =>
-      !startingThreadHomeKey(creation)
-      && !(creation.parentThreadKey && threadsByKey.has(creation.parentThreadKey))),
-    threadsByKey,
-  );
+  const selectedStartingThread = props.startingThreads?.find((creation) => startingThreadIsSelected(creation, props.selectedItemKey));
+  const selectedStartingDirectoryKeys = useMemo(() => new Set(selectedStartingThread
+    ? startingThreadDirectoryKeys(selectedStartingThread) : []), [selectedStartingThread, startingThreadDirectoryKeys]);
   const projectHeaders = useRef(new Map<string, HTMLButtonElement>());
-  // Collapsing Directory threads from its stuck position removes every row
-  // below it. Left alone, the list would land on later projects with this
-  // one scrolled out of view, so the divider is held where it was on screen,
-  // right under its header. Collapse is applied by the owner, so this waits
-  // for the render that shows it.
-  const directoryThreadsCollapseAnchorRef = useRef<
-    { directoryKey: string; top: number; at: number } | undefined
-  >(undefined);
-  useLayoutEffect(() => {
-    const anchor = directoryThreadsCollapseAnchorRef.current;
-    const list = directoryListRef.current;
-    if (!anchor || !list) return;
-    if (Date.now() - anchor.at > DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS) {
-      directoryThreadsCollapseAnchorRef.current = undefined;
-      return;
-    }
-    const divider = projectHeaders.current.get(anchor.directoryKey)
-      ?.closest(".directory-row")
-      ?.querySelector<HTMLElement>(".directory-row__thread-divider");
-    if (!divider || divider.getAttribute("aria-expanded") !== "false") return;
-    directoryThreadsCollapseAnchorRef.current = undefined;
-    list.scrollTop += divider.getBoundingClientRect().top - anchor.top;
+  const { onClickCapture: recordDisclosurePress, release: releaseDisclosurePress } = useDisclosurePressAnchor({
+    listRef: directoryListRef,
+    projectHeader: (key) => projectHeaders.current.get(key),
   });
-  // Scrolls a project back to the start of its Directory threads: the divider
+  // Scrolls a project back to the start of its Unpinned section: the divider
   // resting right under the stuck project header, the first unpinned row
   // below it. While the divider is stuck its box says where it sticks, not
   // where it sits in the list, so it is measured unstuck for one synchronous
   // layout read (nothing paints in between).
+  //
+  // The target is measured once more where the scroll ends. On the way, the
+  // selected row can scroll out of view, and its dock then arrives at the
+  // top and lowers where the header sticks: a short section would end up
+  // under the header. Only a scroll that ended where it was sent is settled
+  // again, so one the operator took over is left alone.
   const scrollToDirectoryThreads = (divider: HTMLElement): void => {
     const list = directoryListRef.current;
     const header = divider.closest(".directory-row")
       ?.querySelector<HTMLElement>(":scope > .directory-row__header");
     if (!list || !header) return;
-    const position = divider.style.position;
-    divider.style.position = "static";
-    const restingTop = divider.getBoundingClientRect().top;
-    divider.style.position = position;
-    const stuckTop = list.getBoundingClientRect().top
-      + topDockReserve(list)
-      + header.getBoundingClientRect().height;
-    list.scrollTo({ top: list.scrollTop + restingTop - stuckTop, behavior: "smooth" });
+    const target = (): number => {
+      const position = divider.style.position;
+      divider.style.position = "static";
+      const restingTop = divider.getBoundingClientRect().top;
+      divider.style.position = position;
+      const stuckTop = list.getBoundingClientRect().top
+        + topDockReserve(list)
+        + header.getBoundingClientRect().height;
+      return Math.round(list.scrollTop + restingTop - stuckTop);
+    };
+    const top = target();
+    const sent = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
+    // A scroll that goes nowhere ends no scroll; a listener left waiting
+    // would answer some later one.
+    if (Math.abs(sent - list.scrollTop) > 1) {
+      list.addEventListener("scrollend", () => {
+        if (!divider.isConnected || Math.abs(list.scrollTop - sent) > 1) return;
+        const settled = target();
+        if (Math.abs(settled - list.scrollTop) > 1) list.scrollTo({ top: settled, behavior: "smooth" });
+      }, { once: true });
+    }
+    list.scrollTo({ top, behavior: "smooth" });
   };
-  // A pointer press on the Directory threads bar beside its label. Only a
+  // Opening Unpinned from where it sticks to the bottom of the list, below
+  // the project's pinned rows, would add every row out of sight under it.
+  // Once the owner renders the open section, the project scrolls to its
+  // start instead, as a press on the bar beside the label does.
+  const directoryThreadsOpenFromBottomRef = useRef<
+    { directoryKey: string; section: DirectoryThreadSection; at: number } | undefined
+  >(undefined);
+  useLayoutEffect(() => {
+    const request = directoryThreadsOpenFromBottomRef.current;
+    if (!request) return;
+    if (Date.now() - request.at > OPEN_FROM_BOTTOM_TIMEOUT_MS) {
+      directoryThreadsOpenFromBottomRef.current = undefined;
+      return;
+    }
+    const divider = sectionDivider(projectHeaders.current.get(request.directoryKey)
+      ?.closest(".directory-row"), request.section);
+    if (!divider || sectionDividerExpanded(divider) !== "true") return;
+    directoryThreadsOpenFromBottomRef.current = undefined;
+    scrollToDirectoryThreads(divider);
+  });
+  // A pointer press on the Unpinned bar beside its label. Only a
   // real press sets it, so keyboard, assistive-technology, and scripted
   // clicks (whatever their `detail` or target) always toggle.
   const directoryDividerBarPressRef = useRef<EventTarget | undefined>(undefined);
+  // Projects whose Unpinned section this list opened, from its divider or a
+  // reveal. The divider stays while the list lives, even with nothing else
+  // to separate, so focus and scroll stay on it. A ref, not state: the
+  // divider is already drawn while the section is folded, and the owner's
+  // echo of the opened fold is the render that next reads it. State would
+  // add a whole-list commit to every first click.
+  const unpinnedReopenedKeysRef = useRef<Set<string>>(new Set());
   const handledProjectReveal = useRef<ProjectRevealRequest | undefined>(undefined);
   const [flashedProjectKey, setFlashedProjectKey] = useState<string>();
   useEffect(() => {
@@ -698,24 +800,38 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     // growing the tail by what the list is short.
     const tailHeight = tail.offsetHeight;
     const reserve = topDockReserve(list);
+    const listBox = list.getBoundingClientRect();
+    // Where the content ends, in the list's scroll coordinates: it can end
+    // above the viewport's bottom, which `scrollHeight` does not report.
+    const contentHeight = tail.getBoundingClientRect().bottom - listBox.top - list.clientTop + list.scrollTop
+      + (Number.parseFloat(getComputedStyle(list).paddingBottom) || 0);
     const plan = jumpScrollPlan({
       scrollTop: list.scrollTop,
-      blockTop: section.getBoundingClientRect().top - list.getBoundingClientRect().top,
+      blockTop: section.getBoundingClientRect().top - listBox.top,
       scrollHeight: list.scrollHeight,
       clientHeight: list.clientHeight,
       tailHeight,
       topInset: reserve,
+      contentHeight: Math.min(list.scrollHeight, contentHeight),
     });
     if (plan.tailHeight !== tailHeight) tail.style.height = `${plan.tailHeight}px`;
     list.scrollTop = plan.scrollTop;
     jumpLandingRef.current = { key, reserve, lowered, scrollTop: list.scrollTop };
     return true;
   }, []);
+  // Attached to whichever list element is rendered: the list renders an
+  // empty-state paragraph instead while no project has loaded, so the
+  // element can arrive, or be replaced, after the first render.
+  const jumpRelandAttachedRef = useRef<{ list: HTMLElement; detach: () => void } | undefined>(undefined);
   useEffect(() => {
     const list = directoryListRef.current;
+    if (jumpRelandAttachedRef.current?.list === list) return;
+    jumpRelandAttachedRef.current?.detach();
+    jumpRelandAttachedRef.current = undefined;
     const region = list ? topDockRegionOf(list) : null;
     if (!list || !region) return;
     const release = (): void => {
+      if (jumpLandingRef.current) releaseThreadDockHold(region);
       jumpLandingRef.current = undefined;
     };
     const reland = (): void => {
@@ -727,16 +843,33 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         return;
       }
       const next = jumpRelanding(landing, topDockReserve(list));
-      if (next && !landJump(landing.key, next.lowered)) release();
+      if (!next) return;
+      if (!landJump(landing.key, next.lowered)) {
+        release();
+        return;
+      }
+      // Landing under a dock that arrived can bring the open thread's row
+      // out from under the stuck headers by the dock's own measure, which
+      // judges it as if the dock were not there; the dock would leave and
+      // the jump land again above, and back. Hold the dock where the
+      // project landed under it, while the list rests there.
+      if (next.reserve > 0) holdThreadDock(region, list.scrollTop);
     };
     const intents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     region.addEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
     for (const type of intents) list.addEventListener(type, release, { passive: true });
-    return () => {
-      region.removeEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
-      for (const type of intents) list.removeEventListener(type, release);
+    jumpRelandAttachedRef.current = {
+      list,
+      detach: () => {
+        region.removeEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
+        for (const type of intents) list.removeEventListener(type, release);
+      },
     };
-  }, [landJump]);
+  });
+  useEffect(() => () => {
+    jumpRelandAttachedRef.current?.detach();
+    jumpRelandAttachedRef.current = undefined;
+  }, []);
   // A selection made after the jump is the operator moving on: the dock
   // leaving for it must not scroll the list under the row just opened.
   // A layout effect, so it runs before the dock's, which announces that.
@@ -786,6 +919,32 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const revealDirectoryKey = visibleDirectories.find((directory) =>
     props.selectedThreadDirectoryKeys?.includes(directory.key))?.key;
   const setDirectoryThreadsCollapsed = props.onSetDirectoryThreadsCollapsed;
+  const setDirectorySettledCollapsed = props.onSetDirectorySettledCollapsed;
+  const setDirectorySnoozedCollapsed = props.onSetDirectorySnoozedCollapsed;
+  // Settled takes no work, so an open section the user has scrolled away
+  // from folds itself after a while, saved like a click on its divider.
+  const openSettledKeys = useMemo(
+    () => visibleDirectories
+      .filter((directory) => directory.settledCollapsed === false)
+      .map((directory) => directory.key),
+    [visibleDirectories],
+  );
+  useSettledAutoFold({
+    listRef: directoryListRef,
+    openKeys: openSettledKeys,
+    settledSection: (key) => {
+      const divider = sectionDivider(projectHeaders.current.get(key)?.closest(".directory-row"), "settled");
+      if (!divider || sectionDividerExpanded(divider) !== "true") return null;
+      return settledSectionOf(divider);
+    },
+    ...(props.openArchiveSettledMenuDirectoryKey !== undefined
+      ? { engagedKey: props.openArchiveSettledMenuDirectoryKey }
+      : {}),
+    fold: (key) => {
+      const directory = visibleDirectories.find((candidate) => candidate.key === key);
+      if (directory) void setDirectorySettledCollapsed?.(directory, true);
+    },
+  });
   // Rows this lens is still waiting on. A reveal opens the selected row's
   // directory and re-anchors its root range, which puts reads in flight for
   // pages that were never demanded while it was closed. Those pages land in a
@@ -812,7 +971,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       return !pagedNavigation.presentationReady
         || visibleDirectories.some((directory) =>
           Boolean(pagedNavigation.resources.get(`directory:${directory.key}`)?.loading)
-          || Boolean(pagedNavigation.resources.get(`directory-pins:${directory.key}`)?.loading),
+          || Boolean(pagedNavigation.resources.get(`directory-pins:${directory.key}`)?.loading)
+          || Boolean(pagedNavigation.resources.get(`directory-snoozed:${directory.key}`)?.loading)
+          || Boolean(pagedNavigation.resources.get(`directory-settled:${directory.key}`)?.loading),
         );
     },
     [pagedNavigation, visibleDirectories],
@@ -833,8 +994,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         const key = directorySelectionOrder[index];
         const unpinned = resources.get(`directory:${key}`)?.state;
         const pinned = resources.get(`directory-pins:${key}`)?.state;
+        const snoozed = resources.get(`directory-snoozed:${key}`)?.state;
+        const settled = resources.get(`directory-settled:${key}`)?.state;
         if ((unpinned && !unpinned.page && !unpinned.error)
-          || (pinned && !pinned.page && !pinned.error)) return "project-pages";
+          || (pinned && !pinned.page && !pinned.error)
+          || (snoozed && !snoozed.page && !snoozed.error)
+          || (settled && !settled.page && !settled.error)) return "project-pages";
       }
       return undefined;
     },
@@ -880,6 +1045,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // section's normal-flow start.
       const section = header.closest(".directory-row");
       jumpLandingRef.current = undefined;
+      // The operator moved on from any press: it must not follow the dock
+      // this move brings and scroll the project away again.
+      releaseDisclosurePress();
       if (!(request.jump && landJump(request.key, false))) {
         section?.scrollIntoView?.({ block: "start" });
       }
@@ -919,7 +1087,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       onProjectRevealComplete?.();
     });
     return () => cancelAnimationFrame(frame);
-  }, [projectReveal, onProjectRevealComplete, selectedItemKeyForReveal, visibleDirectories, expandedByKey, setExpandedByKey, jumpWait, revealPagesInFlight, landJump]);
+  }, [projectReveal, onProjectRevealComplete, selectedItemKeyForReveal, visibleDirectories, expandedByKey, setExpandedByKey, jumpWait, revealPagesInFlight, landJump, releaseDisclosurePress]);
 
   // Released monotonically: once the rows have been handed a request it is
   // never taken back. ThreadRow re-runs its scroll on EVERY change of the
@@ -1082,6 +1250,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const entries = [
       ...(props.pagedNavigation?.resources.get(`directory-pins:${directory.key}`)?.state.page?.entries ?? []),
       ...(props.pagedNavigation?.resources.get(`directory:${directory.key}`)?.state.page?.entries ?? []),
+      ...(props.pagedNavigation?.resources.get(`directory-settled:${directory.key}`)?.state.page?.entries ?? []),
     ];
     if (entries.some((entry) => entry.placement.kind === "root" && navigationThreadSelectionKey(entry.row.ref) === threadKey)) {
       return true;
@@ -1121,16 +1290,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       previousSelectedItemKeyRef.current = selectedItemKey;
       return;
     }
-    const selectedStartingThread = props.startingThreads?.find(
-      (creation) => creation.selectionKey === selectedItemKey,
-    );
-    const startingDirectoryKeys = selectedStartingThread
-      ? startingThreadDirectoryKeys(selectedStartingThread)
-      : [];
     const matchingDirectory = visibleDirectories.find(
       (directory) =>
         selectedItemKey === buildLaunchpadSelectionKey(directory.key) ||
-        startingDirectoryKeys.includes(directory.key) ||
+        selectedStartingDirectoryKeys.has(directory.key) ||
         props.selectedThreadDirectoryKeys?.includes(directory.key),
     );
     if (!matchingDirectory) {
@@ -1175,7 +1338,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     setExpandedByKey((current) => revealsDirectory(current)
       ? { ...current, [matchingDirectory.key]: true }
       : current);
-  }, [expandedByKey, preserveClickedPosition, previousSelectedItemKeyRef, setExpandedByKey, visibleDirectories, props.selectedItemKey, props.selectedThreadDirectoryKeys, props.startingThreads, startingThreadDirectoryKeys]);
+  }, [expandedByKey, preserveClickedPosition, previousSelectedItemKeyRef, setExpandedByKey, visibleDirectories, props.selectedItemKey, props.selectedThreadDirectoryKeys, selectedStartingDirectoryKeys]);
 
   useEffect(() => {
     const request = revealSelectedThreadRequest ?? 0;
@@ -1195,7 +1358,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // matching directory exists instead of consuming it as a no-op.
       return;
     }
-    const selectedResource = props.pagedNavigation?.resources.get("selected-context");
+    const selectedResource = props.pagedNavigation?.resources.get("selected-viewer-mount")
+      ?? props.pagedNavigation?.resources.get("selected-context");
     const selectedQuery = selectedResource?.state.request.query;
     const selectedPage = selectedResource?.state.page;
     // Selection and directory ranges hydrate independently. Only the exact
@@ -1211,17 +1375,30 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     setExpandedByKey((current) => current[matchingDirectory.key] === true
       ? current
       : { ...current, [matchingDirectory.key]: true });
-    if (rootEntry.row.pinnedRank !== undefined) return;
+    const settled = rootEntry.row.settledAt !== undefined && rootEntry.row.pinnedRank === undefined;
+    const snoozed = !settled && isThreadSnoozed(rootEntry.row, props.snoozeClockNow ?? Date.now());
+    if (!settled && !snoozed && rootEntry.row.pinnedRank !== undefined) return;
 
     // The selected child is rendered with its top-level ancestor. Reveal that
-    // ancestor through the pinned/unpinned disclosure and its owner page.
+    // ancestor through its own section's disclosure and owner page.
     // ThreadRow scrolls the selected child into view after that page arrives.
-    if (matchingDirectory.directoryThreadsCollapsed === true) {
+    if (settled) {
+      if (matchingDirectory.settledCollapsed !== false) {
+        void setDirectorySettledCollapsed?.(matchingDirectory, false);
+      }
+    } else if (snoozed) {
+      if (matchingDirectory.snoozedCollapsed !== false) {
+        void setDirectorySnoozedCollapsed?.(matchingDirectory, false);
+      }
+    } else if (matchingDirectory.directoryThreadsCollapsed === true) {
+      // Opened for the reveal, the section keeps its divider as it would
+      // after a click on it: rows must not move while the row scrolls in.
+      unpinnedReopenedKeysRef.current.add(matchingDirectory.key);
       void setDirectoryThreadsCollapsed?.(matchingDirectory, false);
     }
 
-    // Reveal the exact ancestor at an explicit owner cursor anchor, including off-page pins.
-    const resourceId = `directory:${matchingDirectory.key}`;
+    // Reveal the exact ancestor at an explicit owner cursor anchor.
+    const resourceId = `${settled ? "directory-settled" : snoozed ? "directory-snoozed" : "directory"}:${matchingDirectory.key}`;
     void props.pagedNavigation?.rebaseline(resourceId, { kind: "thread", ref: rootEntry.row.ref });
 
   }, [
@@ -1230,6 +1407,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     revealSelectedThreadRequest,
     selectedItemKeyForReveal,
     props.pagedNavigation,
+    props.snoozeClockNow,
+    setDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed,
     setDirectoryThreadsCollapsed,
     threadsByKey,
     visibleDirectories,
@@ -1301,7 +1481,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
 
   // A starting thread with no loaded project still needs its row: an empty
   // index is exactly when navigation shows this lens for the first thread.
-  if (visibleDirectories.length === 0 && unplacedStartingThreads.length === 0) {
+  if (visibleDirectories.length === 0 && startingThreadsWithoutProject.length === 0) {
     return (
       <>
         <p className="sidebar-empty">{props.emptyLabel ?? "No directory-linked threads."}</p>
@@ -1333,9 +1513,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       x: rect.right,
       y: rect.bottom + 4,
       anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
     });
   };
 
+  const placedStartingThreadKeys = new Set<string>();
   const renderDirectoryRow = (
     directory: NavigationDirectorySummary,
   ): ReactElement => {
@@ -1360,12 +1543,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       props.selectedDirectoryKeys?.has(directory.key),
     );
     const selectedThreadInDirectory = props.selectedThreadDirectoryKeys?.includes(directory.key) ?? false;
-    const selectedStartingThread = Boolean(props.startingThreads?.some((creation) =>
-      creation.selectionKey === props.selectedItemKey
-      && startingThreadDirectoryKeys(creation).includes(directory.key)));
-    const expanded =
-      expandedByKey[directory.key] ??
-      (selectedLaunchpad || selectedThreadInDirectory || selectedStartingThread);
+    const threadFilter = props.threadFilter;
+    const expanded = threadFilter?.openKeys
+      ? threadFilter.openKeys.has(directory.key)
+      : expandedByKey[directory.key] ??
+        (selectedLaunchpad || selectedThreadInDirectory || selectedStartingDirectoryKeys.has(directory.key));
     const { local: activeThreadCount, remote: remoteActiveThreadCount } =
       splitProjectTurnCounts(directory.counts, isFederationViewerWindow());
     const activeThreadLabel = remoteActiveThreadCount > 0
@@ -1376,13 +1558,31 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const pinResource = props.pagedNavigation?.resources.get(pinResourceId);
     const rootResourceId = `directory:${directory.key}`;
     const rootResource = props.pagedNavigation?.resources.get(rootResourceId);
+    const snoozedResourceId = `directory-snoozed:${directory.key}`;
+    const snoozedResource = props.pagedNavigation?.resources.get(snoozedResourceId);
+    const settledResourceId = `directory-settled:${directory.key}`;
+    const settledResource = props.pagedNavigation?.resources.get(settledResourceId);
     const forgeActivityPaused = directory.forgeAutomation?.paused === true;
     // A placeholder's menu holds its peer project's Forge Automation only
     // while that peer can take the change.
     const forgeAutomationMenuAvailable = !directoryUnconfigured
       || props.placeholderOffersDirectoryContextMenu?.(directory) === true;
+    const directoryDisplayLabel = formatDirectoryDisplayLabel(directory) ?? directory.label;
+    // WCAG 2.5.3 (Label in Name): after the label, the name repeats what the
+    // header shows, in the order it shows it, before saying what each part
+    // means. A speech-input user saying "click PwrAgent 2 1" then reaches it.
+    // The comma after the label keeps a count-free project's name unchanged.
+    const directoryShownStatus = [
+      forgeActivityPaused ? "Paused" : undefined,
+      activeThreadCount > 0 ? String(activeThreadCount) : undefined,
+      remoteActiveThreadCount > 0 ? String(remoteActiveThreadCount) : undefined,
+      reviewThreadCount > 0 ? String(reviewThreadCount) : undefined,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(" ");
     const directorySummaryLabel = [
-      directory.label,
+      directoryDisplayLabel,
+      directoryShownStatus || undefined,
       directoryUnconfigured ? "not configured on this instance" : undefined,
       forgeActivityPaused ? "forge activity paused" : undefined,
       activeThreadCount > 0 ? activeThreadLabel : undefined,
@@ -1391,8 +1591,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     ]
       .filter((label): label is string => Boolean(label))
       .join(", ");
-    const expandedThreadModel =
-      expanded ? buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: pagedChildren }) : EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL;
+    const expandedThreadModel = !expanded ? EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL
+      : threadFilter ? buildFilteredDirectoryPresentation({ directory, presentationOrder: props.presentationOrder,
+        resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, matches: threadFilter.matches })
+      : buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: pagedChildren, now: props.snoozeClockNow });
     const { childThreadsByParentKey, ownerChildOrder, ordinaryChildCounts } = expandedThreadModel;
     // One tray per top-level row, holding its whole descendant subtree in
     // depth-first order. The owner keys each child under its *true* parent, so
@@ -1402,6 +1604,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       ...expandedThreadModel.directoryPinnedThreads,
       ...expandedThreadModel.selectedUnpinnedThreads,
       ...expandedThreadModel.unpinnedThreads,
+      ...expandedThreadModel.selectedSnoozedThreads,
+      ...expandedThreadModel.snoozedThreads,
+      ...expandedThreadModel.selectedSettledThreads,
+      ...expandedThreadModel.settledThreads,
     ];
     // A tray row folds its own sub-threads only where it draws a chevron:
     // folding behind a missing control would strand the rows it hides.
@@ -1436,9 +1642,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       const subthreadsCollapsed = isSubthreadSectionCollapsed(parent);
       // A folded tray with no draft cannot render descendants. Keep only its
       // topology until a selection, disclosure or draft actually needs rows.
+      const startingSubthreads = startingSubthreadsByTray.get(parentKey) ?? [];
       const children = subthreadsCollapsed && startingSubthreads.length === 0 ? [] : trays.subtree(parentKey);
       const directChildKeys = trays.directChildKeys(parentKey);
-      const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+      const hasParentNativeSubAgents = hasNativeSubAgents(parent);
       const trayEntries = interleaveStartingSubthreads({
         trayKey: parentKey,
         subtree: children,
@@ -1448,11 +1655,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // A starting child opens its tray: the created thread does the same when
       // it lands, so the row is already where it will be.
       const startsSubthread = trayEntries.length > children.length;
-      if (
-        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
-          || subthreadsCollapsed)
-        && !startsSubthread
-      ) {
+      const content = subthreadTrayContent({
+        ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length, ordinaryChildCounts.get(parentKey)),
+        hasNativeSubAgents: hasParentNativeSubAgents,
+        collapsed: subthreadsCollapsed,
+        startsSubthread,
+      });
+      if (!content.drawn) {
         return null;
       }
       // The child tray is a user-ordered section (subthreadOrder). Its
@@ -1473,14 +1682,15 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         // `role="list"` there fails `aria-required-children` — list owns only
         // listitem. This is the `<li><ul>...</ul></li>` shape.
         <div className="directory-row__threads-slot" role="listitem">
-          <div className="subthread-list subthread-list--compact" role="list" aria-label={`Sub-threads of ${parent.title}`} data-subthread-tray={parentKey}>
+          {/* A folded tray, or one with only sub-agents, holds no thread rows. */}
+          <div className="subthread-list subthread-list--compact" role="list" aria-label={`${content.childRows ? "Sub-threads" : "Sub-agents"} of ${parent.title}`} data-subthread-tray={parentKey}>
             {/* The parent's own workers lead its tray. Trailing them after every
                 child read as the last child's workers and buried them under a
                 long child list. */}
-            {nativeSubAgentCount > 0 ? (
+            {hasParentNativeSubAgents ? (
               <NativeSubAgentsDisclosure compact thread={parent} />
             ) : null}
-            {trayEntries.flatMap((entry) => {
+            {content.childRows ? trayEntries.flatMap((entry) => {
               if (entry.kind === "starting") {
                 return [
                   <PendingThreadRow
@@ -1489,7 +1699,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     entry={entry.creation}
                     locationMode="kind"
                     nestedDepth={entry.depth}
-                    selected={props.selectedItemKey === entry.creation.selectionKey}
+                    selected={startingThreadIsSelected(entry.creation, props.selectedItemKey)}
                     onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
                     onSelect={props.onSelectStartingThread}
                   />,
@@ -1536,6 +1746,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 }
                 thinkingThreadKeys={props.thinkingThreadKeys}
                 agentCommandThreadKeys={props.agentCommandThreadKeys}
+                snoozeClockNow={child.snoozedUntil !== undefined ? props.snoozeClockNow : undefined}
                 thread={child}
                 onPointerDownThread={
                   draggable(childKey) ? pointerDownSubthread : undefined
@@ -1545,6 +1756,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 onDetachPullRequests={props.onDetachPullRequests}
                 onPrefetchPullRequests={props.onPrefetchPullRequests}
                 onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                onPrefetchTranscript={props.onPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   props.onRevealSelectedThreadComplete
                 }
@@ -1556,7 +1768,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               // A child's workers belong to the child, so they render under its
               // own row. They follow it out of this tray when it is unlinked,
               // because the child summary is what carries them.
-              child.codexNativeSubAgents?.length ? (
+              hasNativeSubAgents(child) ? (
                 <NativeSubAgentsDisclosure
                   key={`${directory.key}:${childKey}:subagents`}
                   compact
@@ -1569,8 +1781,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               ...trays.pagesAfter(childKey).flatMap((pageParent) =>
                 renderSubthreadPages(pageParent, props.pagedNavigation)),
               ];
-            })}
-            {renderSubthreadPages(parent, props.pagedNavigation)}
+            }) : null}
+            {content.childRows ? renderSubthreadPages(parent, props.pagedNavigation) : null}
           </div>
         </div>
       );
@@ -1581,7 +1793,21 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       directoryPinnedThreads,
       directoryThreadsCollapsed,
       directoryUnpinnedThreadCount,
+      snoozedThreads,
+      selectedSnoozedThreads,
+      snoozedCollapsed,
+      directorySnoozedThreadCount,
+      nextSnoozeWakeAt,
+      settledThreads,
+      selectedSettledThreads,
+      settledCollapsed,
+      directorySettledThreadCount,
     } = expandedThreadModel;
+    // Snoozed sits between Unpinned and Settled, drawn only while the project
+    // has actively snoozed threads. Settled sits below it. Each pages on its own.
+    const snoozedSectionDrawn = directorySnoozedThreadCount > 0;
+    const settledSectionDrawn = directorySettledThreadCount > 0;
+    const hasLowerSection = snoozedSectionDrawn || settledSectionDrawn;
     // Starting threads, placed where the owner will put each one. A sub-thread
     // lands under its parent wherever that row renders. A top-level thread
     // lands in its project: newest first among the unpinned rows, or before
@@ -1589,25 +1815,37 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     // pins it then so it stays visible), or beside the open transcript when
     // they are collapsed with nothing pinned.
     const renderedThreadKeys = new Set<string>();
-    for (const thread of [...directoryPinnedThreads, ...selectedUnpinnedThreads, ...unpinnedThreads]) {
-      const threadKey = threadSummaryIdentityKey(thread);
-      renderedThreadKeys.add(threadKey);
-      for (const child of trays.subtree(threadKey)) renderedThreadKeys.add(threadSummaryIdentityKey(child));
+    const startingSubthreadsByTray = new Map<string, PendingSidebarRow[]>();
+    const draftParentKeys = new Set<string>();
+    const directoryRoots = startingRootsByProject.get(directory.key);
+    if (props.startingThreads?.length) {
+      const touchThread = (key: string) => {
+        renderedThreadKeys.add(key);
+        for (const creation of unplacedByThread.get(key) ?? []) placedStartingThreadKeys.add(creation.selectionKey);
+      };
+      for (const root of roots) {
+        const key = threadSummaryIdentityKey(root);
+        touchThread(key);
+        for (const child of trays.subtreeKeys(key)) touchThread(child);
+      }
+      // A row folded away under a sub-thread has landed too; it is just closed.
+      for (const key of trays.foldedKeys) {
+        for (const creation of unplacedByThread.get(key) ?? []) placedStartingThreadKeys.add(creation.selectionKey);
+      }
+      for (const root of roots) {
+        const key = threadSummaryIdentityKey(root);
+        const starts = selectUnlandedStartingThreads(startsInTray(key, trays.subtreeKeys(key)),
+          { has: (threadKey) => renderedThreadKeys.has(threadKey) || trays.folded(threadKey) });
+        if (!starts.length) continue;
+        startingSubthreadsByTray.set(key, starts);
+        for (const creation of starts) if (isSubthreadLaunchpadDraft(creation)) draftParentKeys.add(creation.parentThreadKey);
+      }
     }
-    // A row folded away under a sub-thread has landed too; it is just closed.
-    const directoryStartingThreads = selectUnlandedStartingThreads(props.startingThreads,
-      { has: (threadKey) => renderedThreadKeys.has(threadKey) || trays.folded(threadKey) });
-    const startingSubthreads = directoryStartingThreads.filter((creation) =>
-      creation.parentThreadKey && renderedThreadKeys.has(creation.parentThreadKey));
-    const startingRootThreads = directoryStartingThreads.filter((creation) =>
-      startingThreadHomeKey(creation) === directory.key && !startingSubthreads.includes(creation)
-      // A sub-thread of a folded row belongs inside the fold, not at the top.
-      && !(creation.parentThreadKey && trays.folded(creation.parentThreadKey)));
+    const belongsToTray = (key: string) => renderedThreadKeys.has(key) || trays.folded(key);
+    const startingRootThreads = selectUnlandedStartingThreads(directoryRoots, { has: belongsToTray })
+      .filter((creation) => !creation.parentThreadKey || !belongsToTray(creation.parentThreadKey));
     // A sub-thread being written opens its parent's tray and gives the
     // parent its chevron, as the thread will once it lands.
-    const draftParentKeys = new Set(
-      startingSubthreads.filter(isSubthreadLaunchpadDraft).map((draft) => draft.parentThreadKey),
-    );
     const holdsSubthreadDraft = (threadKey: string): boolean =>
       draftParentKeys.size > 0
       && (draftParentKeys.has(threadKey)
@@ -1615,6 +1853,14 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const startingRootSlot = !directoryThreadsCollapsed
       ? "unpinned"
       : (directory.pinnedRootCount ?? 0) > 0 ? "pinned" : "selected";
+    const unpinnedDividerShown = !threadFilter && shouldShowUnpinnedDivider({
+      kind: directory.kind,
+      hasUnpinnedRows: directoryUnpinnedThreadCount > 0
+        || (startingRootSlot === "unpinned" && startingRootThreads.length > 0),
+      pinnedRootCount: directory.pinnedRootCount ?? 0,
+      collapsed: directory.directoryThreadsCollapsed,
+      reopenedFromDivider: unpinnedReopenedKeysRef.current.has(directory.key),
+    });
     const renderStartingRootThreads = (slot: typeof startingRootSlot): ReactElement[] | null =>
       slot === startingRootSlot
         ? startingRootThreads.map((creation) => (
@@ -1623,7 +1869,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               compact
               entry={creation}
               locationMode="kind"
-              selected={props.selectedItemKey === creation.selectionKey}
+              selected={startingThreadIsSelected(creation, props.selectedItemKey)}
               onSelect={props.onSelectStartingThread}
             />
           ))
@@ -1635,6 +1881,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       ...directoryPinnedThreads,
       ...selectedUnpinnedThreads,
       ...(directoryThreadsCollapsed ? [] : unpinnedThreads),
+      ...selectedSnoozedThreads,
+      ...snoozedThreads,
+      ...selectedSettledThreads,
+      ...settledThreads,
     ].flatMap((thread) => {
       const key = threadSummaryIdentityKey(thread);
       return [
@@ -1698,9 +1948,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             subthreadsCollapsed={subthreadsCollapsed}
             thinkingThreadKeys={props.thinkingThreadKeys}
             agentCommandThreadKeys={props.agentCommandThreadKeys}
+            snoozeClockNow={thread.snoozedUntil !== undefined ? props.snoozeClockNow : undefined}
             thread={thread}
             threadPinState="unpinned"
-            retainedForSelection={selectedUnpinnedThreads.includes(thread)}
+            retainedForSelection={selectedUnpinnedThreads.includes(thread) || selectedSnoozedThreads.includes(thread) || selectedSettledThreads.includes(thread)}
             onToggleSubthreads={
               subthreadCount > 0
                 && canFoldSubthreads(thread, canSetSubthreadsCollapsed)
@@ -1713,6 +1964,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             onDetachPullRequests={props.onDetachPullRequests}
             onPrefetchPullRequests={props.onPrefetchPullRequests}
             onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+            onPrefetchTranscript={props.onPrefetchTranscript}
             onRevealSelectedThreadComplete={props.onRevealSelectedThreadComplete}
             onSelectThread={selectThread}
             onSetReaction={props.onSetReaction}
@@ -1723,6 +1975,196 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         </Fragment>
       );
     };
+    // All foldable sections share one divider: the label (caret, name,
+    // count) folds and opens; a pointer press on the bar beside it scrolls to
+    // the section's start. Each sticks under the project header and to the
+    // bottom of the list, Snoozed between Unpinned and Settled.
+    const renderSectionDivider = (section: DirectoryThreadSection): ReactElement => {
+      const settled = section === "settled";
+      const snoozed = section === "snoozed";
+      const collapsed = settled
+        ? settledCollapsed
+        : snoozed
+          ? snoozedCollapsed
+          : directoryThreadsCollapsed;
+      const setCollapsed = settled
+        ? props.onSetDirectorySettledCollapsed
+        : snoozed
+          ? props.onSetDirectorySnoozedCollapsed
+          : props.onSetDirectoryThreadsCollapsed;
+      const openSectionMenu = !settled && !snoozed && props.onOpenDirectoryContextMenu && isPinnableDirectoryKind(directory)
+        ? props.onOpenDirectoryContextMenu : undefined;
+      const sectionLabel = settled ? "Settled" : snoozed ? "Snoozed" : "Unpinned";
+      const sectionCount = settled
+        ? directorySettledThreadCount
+        : snoozed
+          ? directorySnoozedThreadCount
+          : directoryUnpinnedThreadCount;
+      const wakeLabel = snoozed && nextSnoozeWakeAt !== undefined
+        ? formatSnoozeWakeTime(nextSnoozeWakeAt, props.snoozeClockNow ?? Date.now())
+        : undefined;
+      const ariaLabel = wakeLabel
+        ? `${collapsed ? "Show" : "Hide"} ${section} threads for ${directoryDisplayLabel}, next wake ${wakeLabel}`
+        : `${collapsed ? "Show" : "Hide"} ${section} threads for ${directoryDisplayLabel}`;
+      const openArchiveSettledMenu = settled && !directoryUnconfigured ? props.onOpenArchiveSettledMenu : undefined;
+      const handleDividerPointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+        directoryDividerBarPressRef.current =
+          event.button === 0
+          && (event.target as Element).closest(
+            ".directory-row__thread-divider-label",
+          ) === null
+            ? event.currentTarget
+            : undefined;
+      };
+      const handleDividerClick = (event: MouseEvent<HTMLButtonElement>): void => {
+        // `detail` 0 is the keyboard, even after a stray
+        // press that never became a click.
+        const pressedBar = event.detail > 0
+          && directoryDividerBarPressRef.current === event.currentTarget;
+        directoryDividerBarPressRef.current = undefined;
+        if (
+          directoryUnconfigured
+          || Date.now() - lastDirectoryThreadDropAtRef.current <
+            POST_DRAG_CLICK_SUPPRESS_MS
+        ) {
+          return;
+        }
+        const stickyDivider = event.currentTarget.closest<HTMLElement>(".directory-row__thread-divider")
+          ?? event.currentTarget;
+        // The label (chevron, name, count) toggles the
+        // list. A pointer press on the rest of the bar,
+        // the rules either side, scrolls back to the
+        // start of the section: from deep in a
+        // long list that is the other way out.
+        if (pressedBar) {
+          scrollToDirectoryThreads(stickyDivider);
+          return;
+        }
+        directoryThreadsOpenFromBottomRef.current =
+          collapsed && isStuckToListBottom(stickyDivider)
+            ? { directoryKey: directory.key, section, at: Date.now() }
+            : undefined;
+        if (section === "unpinned" && collapsed) {
+          unpinnedReopenedKeysRef.current.add(directory.key);
+        }
+        void setCollapsed?.(directory, !collapsed);
+      };
+      const labelNode = (
+        <span className="directory-row__thread-divider-label">
+          <span
+            aria-hidden="true"
+            className={`directory-row__thread-divider-chevron${
+              collapsed ? "" : " is-open"
+            }`}
+          />
+          <span>{sectionLabel}</span>
+          {/* Open or closed: hiding it while open made
+              the label, and the rules beside it, change
+              width on every toggle. Drawn by CSS from
+              `data-count`: the aria-label names the action,
+              and WCAG 2.5.3 wants every visible text word
+              in it, so a text-node count would have to
+              rename the button. It was never in the name. */}
+          <span
+            aria-hidden="true"
+            className="directory-row__thread-divider-count"
+            data-count={sectionCount}
+          />
+          {wakeLabel ? (
+            <span
+              aria-hidden="true"
+              className="directory-row__thread-divider-wake"
+              data-wake={`· ${wakeLabel}`}
+            />
+          ) : null}
+        </span>
+      );
+      return (
+        <div className="directory-row__threads-slot" data-divider-section={section} role="listitem">
+          <span className="directory-row__thread-divider-origin" aria-hidden="true" />
+          {openArchiveSettledMenu ? (
+            <div
+              className="recents-pinned-divider directory-row__thread-divider directory-row__thread-divider--with-action"
+              data-section={section}
+              data-expanded={String(!collapsed)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                openArchiveSettledMenu(directory, { x: event.clientX, y: event.clientY, anchorTop: rect.top });
+              }}
+            >
+              <button
+                type="button"
+                className="directory-row__thread-divider-toggle"
+                aria-expanded={!collapsed}
+                aria-label={ariaLabel}
+                disabled={directoryUnconfigured || !setCollapsed}
+                onPointerDown={handleDividerPointerDown}
+                onClick={handleDividerClick}
+              >
+                {labelNode}
+              </button>
+              <button
+                type="button"
+                className="directory-row__thread-divider-action"
+                aria-haspopup="menu"
+                aria-expanded={props.openArchiveSettledMenuDirectoryKey === directory.key}
+                aria-label={`Archive Settled in ${directoryDisplayLabel}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  openArchiveSettledMenu(
+                    directory,
+                    {
+                      x: rect.right,
+                      y: rect.bottom + 4,
+                      anchorTop: rect.top,
+                      anchorLeft: rect.left,
+                      anchorRight: rect.right,
+                    },
+                    { toggle: true },
+                  );
+                }}
+              >
+                <span>Archive Settled</span>
+                <span aria-hidden="true" className="directory-row__thread-divider-action-caret">▸</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="recents-pinned-divider directory-row__thread-divider"
+              data-section={section}
+              aria-expanded={!collapsed}
+              aria-label={ariaLabel}
+              disabled={directoryUnconfigured || !setCollapsed}
+              // Unpinned's menu is the project's, which holds Settle Unpinned….
+              onContextMenu={openSectionMenu ? (event) => {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                openSectionMenu(directory, { x: event.clientX, y: event.clientY, anchorTop: rect.top });
+              } : undefined}
+              onPointerDown={handleDividerPointerDown}
+              onClick={handleDividerClick}
+            >
+              {labelNode}
+            </button>
+          )}
+        </div>
+      );
+    };
+    const hasRootResourceControls = Boolean((rootResource?.loading && !rootResource.state.page)
+      || rootResource?.state.rebaselineRequired || rootResource?.state.page?.nextCursor);
+    const rootResourceControls = (
+      <>
+        {rootResource?.loading && !rootResource.state.page ? <p className="sidebar-empty directory-row__empty">Loading threads…</p> : null}
+        {rootResource?.state.rebaselineRequired ? (
+          <SidebarShowMore kind="reload" label="Reload this directory" onClick={() => void props.pagedNavigation?.restart(rootResourceId)} />
+        ) : rootResource?.state.page?.nextCursor ? (
+          <SidebarShowMore busy={Boolean(rootResource.loadingMore)} label="Load more threads" onClick={() => void props.pagedNavigation?.loadMore(rootResourceId)} />
+        ) : null}
+      </>
+    );
 
     return (
       <section
@@ -1865,11 +2307,14 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               ) : null}
               <span className="directory-row__title-wrap">
                 <span className="thread-row__title directory-row__title">
-                  {directory.label}
+                  {directoryDisplayLabel}
                 </span>
               </span>
             </span>
-
+            {/* Whitespace between the visible pieces renders nothing in grid
+                and flex, but keeps them separate words for axe, which joins
+                the header's text nodes as they stand (see the label above). */}
+            {" "}
             <span className="directory-row__summary-meta">
               {forgeActivityPaused ? (
                 <span
@@ -1883,6 +2328,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   Paused
                 </span>
               ) : null}
+              {" "}
               {activeThreadCount > 0 ? (
                 <DirectoryCount
                   activeCount={activeThreadCount}
@@ -1893,6 +2339,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   tooltipText={activeThreadLabel}
                 />
               ) : null}
+              {" "}
               {remoteActiveThreadCount > 0 ? (
                 <DirectoryCount
                   remoteActiveCount={remoteActiveThreadCount}
@@ -1903,6 +2350,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   tooltipText={formatRemoteActiveThreadCount(remoteActiveThreadCount)}
                 />
               ) : null}
+              {" "}
               {reviewThreadCount > 0 ? (
                 <DirectoryCount
                   className="directory-row__review-count"
@@ -1924,7 +2372,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             // says so in it.
             <span className="directory-row__launchpad-cluster">
               <button
-                aria-label={`Start a new thread in ${directory.label} on another machine`}
+                aria-label={`Start a new thread in ${directoryDisplayLabel} on another machine`}
                 aria-haspopup="menu"
                 aria-expanded={
                   props.openFederationTargetMenuDirectoryKey === directory.key
@@ -1945,7 +2393,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               }`}
             >
               <button
-                aria-label={`Open new thread launchpad for ${directory.label}`}
+                aria-label={`Open new thread launchpad for ${directoryDisplayLabel}`}
                 className={`directory-row__launchpad-button${
                   hasPendingLaunchpadState(directory) ? " has-draft" : ""
                 }`}
@@ -1962,7 +2410,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   // own project of the same name (or its Workspaces, from the
                   // Workspaces row), and a machine without that project says
                   // so instead of quietly starting the thread in Workspaces.
-                  aria-label={`Start a new thread in ${directory.label} on another machine`}
+                  aria-label={`Start a new thread in ${directoryDisplayLabel} on another machine`}
                   aria-haspopup="menu"
                   aria-expanded={
                     props.openFederationTargetMenuDirectoryKey === directory.key
@@ -1985,7 +2433,15 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             {expanded ? (
               <div className="directory-row__details">
                 {visibleThreadCount > 0 || startingRootThreads.length > 0 ? (
-                  <div className="sidebar-list sidebar-list--compact directory-row__threads" role="list" aria-label={`Threads in ${directory.label}`}>
+                  <div
+                    className={`sidebar-list sidebar-list--compact directory-row__threads${
+                      snoozedSectionDrawn ? " directory-row__threads--snoozed" : ""
+                    }${
+                      settledSectionDrawn ? " directory-row__threads--settled" : ""
+                    }`}
+                    role="list"
+                    aria-label={`Threads in ${directoryDisplayLabel}`}
+                  >
                     {directoryPinnedThreads.map((thread, pinnedIndex) => {
 	                      const threadKey = threadSummaryIdentityKey(thread);
                           const ordinarySubthreadCount =
@@ -2005,7 +2461,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                                 // target below; see its comment. It grows to
                                 // hold the slot only while a drag is live.
                                 <KeepAtTopSlot
-                                  label={`Keep thread at top of pinned threads for ${directory.label}`}
+                                  label={`Keep thread at top of pinned threads for ${directoryDisplayLabel}`}
                                 />
                               ) : null}
                               {pinnedIndex === startingPinnedIndex ? renderStartingRootThreads("pinned") : null}
@@ -2036,6 +2492,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                               subthreadsCollapsed={subthreadsCollapsed}
 	                          thinkingThreadKeys={props.thinkingThreadKeys}
 	                          agentCommandThreadKeys={props.agentCommandThreadKeys}
+                          snoozeClockNow={thread.snoozedUntil !== undefined ? props.snoozeClockNow : undefined}
                           thread={thread}
                           threadPinState="pinned"
                               onToggleSubthreads={
@@ -2051,6 +2508,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                           onDetachPullRequests={props.onDetachPullRequests}
                           onPrefetchPullRequests={props.onPrefetchPullRequests}
                           onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                          onPrefetchTranscript={props.onPrefetchTranscript}
                           onRevealSelectedThreadComplete={
                             props.onRevealSelectedThreadComplete
                           }
@@ -2080,7 +2538,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                         role="listitem"
                       >
                         <div
-                          aria-label={`Pin thread after pinned threads for ${directory.label}`}
+                          aria-label={`Pin thread after pinned threads for ${directoryDisplayLabel}`}
                           aria-hidden="true"
                           className="directory-row__pin-drop-slot"
                           role="separator"
@@ -2094,107 +2552,76 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       <div role="listitem">
                         {pinResource.loading && !pinResource.state.page ? <p className="sidebar-empty">Loading pinned threads…</p> : null}
                         {(pinResource.state.page?.rangeStart ?? 0) > 0 && !pinResource.state.rebaselineRequired ? (
-                          <SidebarShowMore kind="reload" busy={pinResource.loading} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
+                          <SidebarShowMore kind="reload" busy={Boolean(pinResource.loadingMore)} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
                         ) : null}
                         {pinResource.state.rebaselineRequired ? (
                           <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
                         ) : pinResource.state.page?.nextCursor ? (
-                          <SidebarShowMore busy={pinResource.loading} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinResourceId)} />
+                          <SidebarShowMore busy={Boolean(pinResource.loadingMore)} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinResourceId)} />
                         ) : null}
                       </div>
                     ) : null}
 
                     {renderStartingRootThreads("selected")}
                     {selectedUnpinnedThreads.map(renderUnpinnedRow)}
-                    {(directory.pinnedRootCount ?? 0) > 0 &&
-                    (directoryUnpinnedThreadCount > 0
-                      || (startingRootSlot === "unpinned" && startingRootThreads.length > 0)) ? (
-                      <div className="directory-row__threads-slot" role="listitem">
-                        <span className="directory-row__thread-divider-origin" aria-hidden="true" />
-                        <button
-                          type="button"
-                          className="recents-pinned-divider directory-row__thread-divider"
-                          aria-expanded={!directoryThreadsCollapsed}
-                          aria-label={`${
-                            directoryThreadsCollapsed ? "Show" : "Hide"
-                          } directory threads for ${directory.label}`}
-                          disabled={
-                            directoryUnconfigured
-                            || !props.onSetDirectoryThreadsCollapsed
-                          }
-                          onPointerDown={(event) => {
-                            directoryDividerBarPressRef.current =
-                              event.button === 0
-                              && (event.target as Element).closest(
-                                ".directory-row__thread-divider-label",
-                              ) === null
-                                ? event.currentTarget
-                                : undefined;
-                          }}
-                          onClick={(event) => {
-                            // `detail` 0 is the keyboard, even after a stray
-                            // press that never became a click.
-                            const pressedBar = event.detail > 0
-                              && directoryDividerBarPressRef.current === event.currentTarget;
-                            directoryDividerBarPressRef.current = undefined;
-                            if (
-                              directoryUnconfigured
-                              || Date.now() - lastDirectoryThreadDropAtRef.current <
-                                POST_DRAG_CLICK_SUPPRESS_MS
-                            ) {
-                              return;
-                            }
-                            // The label (chevron, name, count) toggles the
-                            // list. A pointer press on the rest of the bar,
-                            // the rules either side, scrolls back to the
-                            // start of the Directory threads: from deep in a
-                            // long list that is the other way out.
-                            if (pressedBar) {
-                              scrollToDirectoryThreads(event.currentTarget);
-                              return;
-                            }
-                            directoryThreadsCollapseAnchorRef.current = directoryThreadsCollapsed
-                              ? undefined
-                              : {
-                                  directoryKey: directory.key,
-                                  top: event.currentTarget.getBoundingClientRect().top,
-                                  at: Date.now(),
-                                };
-                            void props.onSetDirectoryThreadsCollapsed?.(
-                              directory,
-                              !directoryThreadsCollapsed,
-                            );
-                          }}
-                        >
-                          <span className="directory-row__thread-divider-label">
-                            <span
-                              aria-hidden="true"
-                              className={`directory-row__thread-divider-chevron${
-                                directoryThreadsCollapsed ? "" : " is-open"
-                              }`}
-                            />
-                            <span>Directory threads</span>
-                            {/* Open or closed: hiding it while open made
-                                the label, and the rules beside it, change
-                                width on every toggle. Drawn by CSS from
-                                `data-count`: the aria-label names the action,
-                                and WCAG 2.5.3 wants every visible text word
-                                in it, so a text-node count would have to
-                                rename the button. It was never in the name. */}
-                            <span
-                              aria-hidden="true"
-                              className="directory-row__thread-divider-count"
-                              data-count={directoryUnpinnedThreadCount}
-                            />
-                          </span>
-                        </button>
-                      </div>
-                    ) : null}
+                    {unpinnedDividerShown ? renderSectionDivider("unpinned") : null}
 
                     {renderStartingRootThreads("unpinned")}
+                    {!directoryThreadsCollapsed && rootResource && (rootResource.state.page?.rangeStart ?? 0) > 0 && !rootResource.state.rebaselineRequired ? (
+                      <div className="directory-row__threads-slot" role="listitem">
+                        <SidebarShowMore kind="reload" busy={Boolean(rootResource.loadingMore)} label="Show threads from beginning" onClick={() => void props.pagedNavigation?.restart(rootResourceId)} />
+                      </div>
+                    ) : null}
                     {directoryThreadsCollapsed
                       ? null
                       : unpinnedThreads.map(renderUnpinnedRow)}
+                    {hasLowerSection && hasRootResourceControls ? (
+                      <div className="directory-row__threads-slot" role="listitem">{rootResourceControls}</div>
+                    ) : null}
+                    {snoozedSectionDrawn ? (
+                      <>
+                        {selectedSnoozedThreads.map(renderUnpinnedRow)}
+                        {renderSectionDivider("snoozed")}
+                        {snoozedResource && !snoozedCollapsed && (snoozedResource.state.page?.rangeStart ?? 0) > 0 && !snoozedResource.state.rebaselineRequired ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            <SidebarShowMore kind="reload" busy={Boolean(snoozedResource.loadingMore)} label="Show snoozed threads from beginning" onClick={() => void props.pagedNavigation?.restart(snoozedResourceId)} />
+                          </div>
+                        ) : null}
+                        {snoozedThreads.map(renderUnpinnedRow)}
+                        {snoozedResource && !snoozedCollapsed && (snoozedResource.state.rebaselineRequired
+                          || snoozedResource.state.page?.nextCursor) ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            {snoozedResource.state.rebaselineRequired ? (
+                              <SidebarShowMore kind="reload" label="Reload snoozed threads" onClick={() => void props.pagedNavigation?.restart(snoozedResourceId)} />
+                            ) : (
+                              <SidebarShowMore busy={Boolean(snoozedResource.loadingMore)} label="Load more snoozed threads" onClick={() => void props.pagedNavigation?.loadMore(snoozedResourceId)} />
+                            )}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
+                    {settledSectionDrawn ? (
+                      <>
+                        {renderSectionDivider("settled")}
+                        {selectedSettledThreads.map(renderUnpinnedRow)}
+                        {settledResource && !settledCollapsed && (settledResource.state.page?.rangeStart ?? 0) > 0 && !settledResource.state.rebaselineRequired ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            <SidebarShowMore kind="reload" busy={Boolean(settledResource.loadingMore)} label="Show settled threads from beginning" onClick={() => void props.pagedNavigation?.restart(settledResourceId)} />
+                          </div>
+                        ) : null}
+                        {settledThreads.map(renderUnpinnedRow)}
+                        {settledResource && !settledCollapsed && (settledResource.state.rebaselineRequired
+                          || settledResource.state.page?.nextCursor) ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            {settledResource.state.rebaselineRequired ? (
+                              <SidebarShowMore kind="reload" label="Reload settled threads" onClick={() => void props.pagedNavigation?.restart(settledResourceId)} />
+                            ) : (
+                              <SidebarShowMore busy={Boolean(settledResource.loadingMore)} label="Load more settled threads" onClick={() => void props.pagedNavigation?.loadMore(settledResourceId)} />
+                            )}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
                   </div>
                 ) : (
                   <p className="sidebar-empty directory-row__empty">{directory.counts ? "No threads in this directory yet." : "Loading directory counts…"}</p>
@@ -2205,22 +2632,25 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     line keeps the sidebar-level 12px top margin and no lane
                     inset, so it landed 20px below that sibling and 8px to its
                     left. Both render together while a directory first opens. */}
-                {rootResource?.loading && !rootResource.state.page ? <p className="sidebar-empty directory-row__empty">Loading threads…</p> : null}
-                {rootResource?.state.rebaselineRequired ? (
-                  <SidebarShowMore kind="reload" label="Reload this directory" onClick={() => void props.pagedNavigation?.restart(rootResourceId)} />
-                ) : rootResource?.state.page?.nextCursor ? (
-                  <SidebarShowMore busy={rootResource.loading} label="Load more threads" onClick={() => void props.pagedNavigation?.loadMore(rootResourceId)} />
-                ) : null}
+                {hasLowerSection ? null : rootResourceControls}
               </div>
             ) : null}
           </section>
         );
       };
 
+  const pinnedDirectoryRows = pinnedDirectories.map(renderDirectoryRow);
+  const unpinnedDirectoryRows = unpinnedDirectories.map(renderDirectoryRow);
+  // A row in the detail cache or an unread page is not necessarily in this
+  // list. Keep an unplaced start until a project actually takes it.
+  const unplacedStartingThreads = startingThreadsWithoutProject.filter(
+    (creation) => !placedStartingThreadKeys.has(creation.selectionKey),
+  );
   return (
     <div
       ref={directoryListRef}
       className="directory-list sidebar-list sidebar-list--dense"
+      onClickCapture={recordDisclosurePress}
       onScroll={scheduleJumpTailCheck}
     >
       {unplacedStartingThreads.length > 0 ? (
@@ -2233,7 +2663,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               compact
               entry={creation}
               locationMode="label"
-              selected={props.selectedItemKey === creation.selectionKey}
+              selected={startingThreadIsSelected(creation, props.selectedItemKey)}
               showParent
               onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
               onSelect={props.onSelectStartingThread}
@@ -2247,7 +2677,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
           Pin
         </div>
       ) : null}
-      {pinnedDirectories.map(renderDirectoryRow)}
+      {pinnedDirectoryRows}
       {directoryDragEnabled && pinnedDirectories.length > 0 ? (
         <div
           ref={directoryDividerRef}
@@ -2258,7 +2688,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
           <span>Directories</span>
         </div>
       ) : null}
-      {unpinnedDirectories.map(renderDirectoryRow)}
+      {unpinnedDirectoryRows}
       {props.footer}
       <div ref={jumpTailRef} className="directory-list__jump-tail" aria-hidden="true" />
       {unavailableDirectoryTooltip.tooltipNode}

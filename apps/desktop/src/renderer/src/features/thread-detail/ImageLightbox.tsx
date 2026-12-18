@@ -19,6 +19,7 @@ import {
   type ViewportTooltip,
 } from "../../lib/useViewportTooltip";
 import { TranscriptImage } from "./TranscriptImage";
+import { getCachedTranscriptImageMetadata } from "./transcript-image-layout";
 import { interactiveSvgDocument } from "./interactive-svg-document";
 import { loadImageBlob } from "../../lib/load-image-blob";
 import { useInteractiveSvgPreferences } from "../../lib/interactive-svg-preferences";
@@ -265,6 +266,10 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
   tooltip: ViewportTooltip;
 }) {
   const gestures = useLightboxGestures();
+  const [hasAlpha, setHasAlpha] = useState(
+    () => getCachedTranscriptImageMetadata(src)?.hasAlpha ?? false,
+  );
+  const [svgSource, setSvgSource] = useState<string>();
   const [svgDocument, setSvgDocument] = useState<string>();
   const [svgColorScheme, setSvgColorScheme] = useState<"light" | "dark">("light");
   const [svgActive, setSvgActive] = useState(false);
@@ -305,6 +310,7 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
   useEffect(() => {
     if (!interactiveSvg) return;
     const controller = new AbortController();
+    setSvgSource(undefined);
     setSvgDocument(undefined);
     // Read once per image: a theme change while the frame is open leaves the
     // frame on its old scheme, which still matches the frame element's pin.
@@ -315,9 +321,12 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
         if (blob.type !== "image/svg+xml" || blob.size > 16 * 1024 * 1024) {
           throw new Error("SVG format or size is not supported");
         }
-        const document = interactiveSvgDocument(await blob.text(), colorScheme);
+        const source = await blob.text();
+        const initialAlpha = getCachedTranscriptImageMetadata(src)?.hasAlpha ?? false;
+        const document = interactiveSvgDocument(source, colorScheme, { hasAlpha: initialAlpha });
         if (controller.signal.aborted) return;
         setSvgColorScheme(colorScheme);
+        setSvgSource(document ? source : undefined);
         setSvgDocument(document);
       } catch (error) {
         if (!controller.signal.aborted) console.error("Failed to inspect SVG", error);
@@ -325,6 +334,13 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
     })();
     return () => controller.abort();
   }, [interactiveSvg, src]);
+  // Refresh the inactive SVG document if alpha probing finishes while the
+  // operator is still on the static preview; never reload an active frame.
+  useEffect(() => {
+    if (!svgSource || svgActive) return;
+    const updated = interactiveSvgDocument(svgSource, svgColorScheme, { hasAlpha });
+    if (updated) setSvgDocument(updated);
+  }, [hasAlpha, svgActive, svgColorScheme, svgSource]);
   // Once per image: Preview after an automatic open stays on the preview.
   useEffect(() => {
     if (!svgDocument || !preferences.autoOpen || autoOpened.current) return;
@@ -436,8 +452,12 @@ function LightboxImage({ src, alt, meta, actions, tooltip, interactiveSvg, onClo
           srcDoc={svgDocument} />
       ) : (
         <TranscriptImage className="image-lightbox__image" src={src} alt={alt}
-          data-panning={gestures.panning} data-interact-on-click={interactOnClick} draggable={false} onDragStart={(event) => event.preventDefault()}
-          onLoad={(event) => gestures.onLoad(event.currentTarget)} style={gestures.imageStyle}
+          data-panning={gestures.panning} data-interact-on-click={interactOnClick}
+          data-has-alpha={hasAlpha ? "true" : undefined}
+          draggable={false} onDragStart={(event) => event.preventDefault()}
+          onLoad={(event) => gestures.onLoad(event.currentTarget)}
+          onImageMetadata={(metadata) => setHasAlpha(metadata.hasAlpha)}
+          style={gestures.imageStyle}
           {...gestures.imageHandlers}
           // The hint follows the pointer: the image fills most of the window,
           // so its edge is nowhere near what the operator is looking at. The

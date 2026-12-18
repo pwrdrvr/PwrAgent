@@ -24,6 +24,33 @@ describe("AcpRolloutStore", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it("shares overlapping archive reads and reloads same-size replacements from another store", async () => {
+    const store = new AcpRolloutStore(tempDir);
+    const writer = new AcpRolloutStore(tempDir);
+    const params = { backendId: "acp:antigravity" as const, sessionId: "archive", archivedAt: 1000 };
+    const original = { ...store.readReplay(params), lastUserMessage: "one" };
+    const replacement = { ...original, lastUserMessage: "two" };
+    await writer.writeArchiveReplay({ ...params, replay: original });
+
+    const readFile = vi.spyOn(fs.promises, "readFile");
+    try {
+      expect(await Promise.all([store.readArchiveReplay(params), store.readArchiveReplay(params)]))
+        .toEqual([original, original]);
+      expect(readFile).toHaveBeenCalledTimes(1);
+      await writer.writeArchiveReplay({ ...params, replay: replacement });
+      expect(await store.readArchiveReplay(params)).toEqual(replacement);
+      expect(readFile).toHaveBeenCalledTimes(2);
+      await writer.deleteArchiveReplay(params);
+      expect(await store.readArchiveReplay(params)).toBeUndefined();
+      expect(readFile).toHaveBeenCalledTimes(2);
+      await writer.writeArchiveReplay({ ...params, replay: original });
+      expect(await store.readArchiveReplay(params)).toEqual(original);
+      expect(readFile).toHaveBeenCalledTimes(3);
+    } finally {
+      readFile.mockRestore();
+    }
+  });
+
   it("permanently removes only the selected PwrAgent transcript, including buffered updates", () => {
     const store = new AcpRolloutStore(tempDir);
     for (const sessionId of ["expired", "retained"]) {
@@ -953,11 +980,15 @@ describe("AcpRolloutStore", () => {
     const replay = store.readReplay({ backendId, sessionId: "session-1" });
     expect(
       replay.entries.map((entry) =>
-        entry.type === "message" ? { role: entry.role, phase: entry.phase, text: entry.text } : entry.type,
+        entry.type === "message"
+          ? { role: entry.role, phase: entry.phase, text: entry.text }
+          : entry.type === "reasoning"
+            ? { type: "reasoning", status: entry.status, content: entry.content }
+            : entry.type,
       ),
     ).toEqual([
       { role: "user", phase: undefined, text: "hello" },
-      { role: "assistant", phase: "commentary", text: thought },
+      { type: "reasoning", status: "completed", content: [thought] },
       { role: "assistant", phase: "final", text: `${finalPart1}${finalPart2}` },
     ]);
   });
@@ -1068,5 +1099,130 @@ describe("AcpRolloutStore", () => {
 
     expect(merged.entries.map((entry) => entry.id)).toEqual(["prov-0", "synth-0"]);
     expect(merged.messages.map((message) => message.id)).toEqual(["prov-0", "synth-0"]);
+  });
+
+  it("caches parsed rollout records across repeated reads and invalidates on external edits", () => {
+    const store = new AcpRolloutStore(tempDir);
+    const backendId = "acp:antigravity" as AcpBackendId;
+    const sessionId = "cached-session";
+
+    for (let index = 0; index < 12; index += 1) {
+      store.appendUpdate({
+        backendId,
+        sessionId,
+        receivedAt: 1_000 + index * 10,
+        update: index % 2 === 0
+          ? { sessionUpdate: "user_message_chunk", content: { type: "text", text: `Prompt ${index}` } }
+          : { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply ${index}` } },
+      });
+    }
+    store.flushAll();
+
+    const freshStore = new AcpRolloutStore(tempDir);
+    const readFileSpy = vi.spyOn(fs, "readFileSync");
+    try {
+      const first = freshStore.readReplay({ backendId, sessionId });
+      const second = freshStore.readReplay({ backendId, sessionId });
+      const third = freshStore.readReplay({ backendId, sessionId });
+      expect(readFileSpy).toHaveBeenCalledTimes(1);
+      expect(second.messages).toEqual(first.messages);
+      expect(third.messages).toEqual(first.messages);
+
+      const rolloutPath = path.join(tempDir, "acp_antigravity", sessionId, "rollout.jsonl");
+      fs.appendFileSync(
+        rolloutPath,
+        `${JSON.stringify({
+          type: "update",
+          receivedAt: 5_000,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "External append" },
+          },
+        })}\n`,
+        "utf8",
+      );
+
+      const updated = freshStore.readReplay({ backendId, sessionId });
+      expect(readFileSpy).toHaveBeenCalledTimes(2);
+      expect(updated.messages.at(-1)?.text).toContain("External append");
+    } finally {
+      readFileSpy.mockRestore();
+    }
+  });
+
+  it("does not mask external same-inode appends when this store subsequently writes a record", () => {
+    const store = new AcpRolloutStore(tempDir);
+    const backendId = "acp:antigravity" as AcpBackendId;
+    const sessionId = "concurrent-session";
+
+    store.appendUpdate({
+      backendId,
+      sessionId,
+      receivedAt: 1_000,
+      update: { kind: "pwragent_user_prompt", prompt: "Initial", turnId: "turn-1" },
+    });
+    store.flushAll();
+
+    // Prime the stat-validated record cache.
+    expect(store.readReplay({ backendId, sessionId }).messages.map((m) => m.text)).toEqual([
+      "Initial",
+    ]);
+
+    // Another writer appends in place (same inode) while the cache is warm.
+    const rolloutPath = path.join(tempDir, "acp_antigravity", sessionId, "rollout.jsonl");
+    fs.appendFileSync(
+      rolloutPath,
+      `${JSON.stringify({
+        type: "update",
+        receivedAt: 2_000,
+        update: { kind: "pwragent_user_prompt", prompt: "From other process", turnId: "turn-2" },
+      })}\n`,
+      "utf8",
+    );
+
+    // This store appends a third record; cache must invalidate rather than mask the external write.
+    store.appendUpdate({
+      backendId,
+      sessionId,
+      receivedAt: 3_000,
+      update: { kind: "pwragent_user_prompt", prompt: "After external write", turnId: "turn-3" },
+    });
+    store.flushAll();
+
+    expect(store.readReplay({ backendId, sessionId }).messages.map((m) => m.text)).toEqual([
+      "Initial",
+      "From other process",
+      "After external write",
+    ]);
+  });
+
+  it("recreates the session directory instead of throwing ENOENT if removed externally", () => {
+    const store = new AcpRolloutStore(tempDir);
+    const backendId = "acp:antigravity" as AcpBackendId;
+    const sessionId = "externally-deleted";
+
+    store.appendUpdate({
+      backendId,
+      sessionId,
+      receivedAt: 1_000,
+      update: { kind: "pwragent_user_prompt", prompt: "Before delete", turnId: "turn-1" },
+    });
+    store.flushAll();
+
+    fs.rmSync(path.join(tempDir, "acp_antigravity", sessionId), { recursive: true, force: true });
+
+    expect(() => {
+      store.appendUpdate({
+        backendId,
+        sessionId,
+        receivedAt: 2_000,
+        update: { kind: "pwragent_user_prompt", prompt: "After delete", turnId: "turn-2" },
+      });
+      store.flushAll();
+    }).not.toThrow();
+
+    expect(store.readReplay({ backendId, sessionId }).messages.map((m) => m.text)).toEqual([
+      "After delete",
+    ]);
   });
 });

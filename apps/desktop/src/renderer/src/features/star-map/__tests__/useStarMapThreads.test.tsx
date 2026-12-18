@@ -546,4 +546,38 @@ describe("useStarMapThreads", () => {
     expect(deadlines.every(Number.isFinite)).toBe(true);
     hook.unmount();
   });
+
+  it("sends reactions to peers on initial and continuation reads and exposes attentionReactions in facetsByInstance", async () => {
+    const requests: unknown[] = [];
+    const desktopApi: DesktopApi = {
+      getNavigationQueryPage: vi.fn(async (request) => {
+        requests.push(request.query);
+        if (request.query.kind === "star-map-geometry") return queryPage({ instanceId: "a" });
+        return {
+          ...queryPage({ instanceId: "a", threadId: request.cursor ? "second" : "first", nextCursor: request.cursor ? undefined : "c2" }),
+          facets: {
+            ...countNavigationStarMapFacets([], {}),
+            attentionReactions: [{ emoji: "🔥", count: 3 }],
+          },
+        };
+      }),
+    };
+    const peers = [peer("a", "connected")];
+    const filters = {};
+    const hook = renderHook(
+      ({ reactions }: { reactions?: { include?: string[]; exclude?: string[] } }) =>
+        useStarMapThreads({ desktopApi, peers, enabled: true, filters, reactions }),
+      { initialProps: { reactions: { include: ["🔥"] } as { include?: string[]; exclude?: string[] } | undefined } },
+    );
+    await waitFor(() => expect(hook.result.current.facetsByInstance.get("a")?.attentionReactions)
+      .toEqual([{ emoji: "🔥", count: 3 }]));
+    expect(requests).toContainEqual({ kind: "star-map", filters: {}, reactions: { include: ["🔥"] } });
+    await act(async () => { await hook.result.current.loadMoreInstance("a"); });
+    const starMapRequests = requests.filter((q) => (q as { kind: string }).kind === "star-map");
+    expect(starMapRequests).toHaveLength(2);
+    expect(starMapRequests[1]).toEqual({ kind: "star-map", filters: {}, reactions: { include: ["🔥"] } });
+    hook.rerender({ reactions: { exclude: ["🧊"] } });
+    await waitFor(() => expect(requests).toContainEqual({ kind: "star-map", filters: {}, reactions: { exclude: ["🧊"] } }));
+    hook.unmount();
+  });
 });

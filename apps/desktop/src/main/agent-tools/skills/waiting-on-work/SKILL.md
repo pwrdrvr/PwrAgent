@@ -1,6 +1,6 @@
 ---
 name: waiting-on-work
-description: Use when waiting for CI, another PwrAgent thread, a time, or a long job to finish, including Auto-fix PR coordination.
+description: Wait for CI, another PwrAgent thread, a time, or a long job to finish, including Auto-fix PR coordination. Use when work must wait on something that finishes later. Not when the result is already available or a short command finishes within this turn.
 ---
 
 # Waiting on work
@@ -11,12 +11,13 @@ input schema for argument details and result semantics.
 | Waiting for | PwrAgent workflow |
 | --- | --- |
 | CI or merge of this thread's attached PR | `check_thread_pull_request_status`, follow `prAutomation.guidance`, then `watch_thread_pull_request` if a notification is needed. |
-| Another local thread's turn, passing CI, or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Use `mode: "all"` for several prerequisites. |
+| A local or connected peer thread's turn, or local passing CI or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Prefer one `mode: "all"` barrier over a wave (or `wakeOn: "failure"` + one barrier) rather than N separate 1-condition waits. |
 | Work that finishes only when someone says so, before merging or before the operator acts, including a peer's thread or work outside PwrAgent | `manage_thread_dependencies` with a `marked_done` condition. |
 | An existing local watcher writes a result or exit marker in this workspace | `manage_thread_dependencies` with one `local_file` condition. Keep the watcher running and end the turn. |
 | A GitHub Actions run or GitLab pipeline with no PR, such as a tag-push release: its approval gate, a failed job, or its finish | `manage_thread_dependencies` with a `ci_run` condition. |
-| A queued resource checkout, such as CPU slots or a lab machine | `resource_checkout_wait` with the request key and a `continuation`, then end the turn. Never a sleep, a loop, or repeated `resource_checkout_status` calls. |
+| A queued resource checkout, such as CPU slots or a lab machine | `resource_checkout_wait` with the request key and a `continuation`, then continue other work or end the turn; the grant arrives as a turn start or steer, however long the queue. Never a sleep, a loop, timed rounds, or repeated `resource_checkout_status` calls. |
 | A time: "check again in two hours", "look at this tomorrow at 9" | `schedule_follow_up`. Never a polling monitor, a sleep, or a backend `/loop`. |
+| The operator, at a time: "remind me in an hour" | `notify_operator` with `delayMinutes` or `at`. It reaches the operator outside this thread and does not wake it. |
 | A long job or repeatable check that no workflow above covers | `create_monitor_delegation`. |
 
 Use `create_monitor_delegation` if the operator specifically asks for a Job
@@ -24,8 +25,7 @@ Monitor. A request to watch or wait for CI uses the applicable CI workflow.
 
 ## This thread's PR
 
-Check status once and follow the returned `prAutomation.guidance`. Attach the PR
-with `attach_thread_pull_request` if branch discovery missed it. Use a watch for
+Check status once and follow the returned `prAutomation.guidance`. If a primary-repo PR is not attached yet (for example, when working on multiple PRs in one turn), pass its `url` or `number` directly to `watch_thread_pull_request` — PwrAgent verifies it on the forge, attaches it automatically, and reports what it attached (use `detach_thread_pull_request` + `watch_thread_pull_request` `action: "cancel"` if it picked the wrong PR). You can also attach explicitly with `attach_thread_pull_request`. Use a watch for
 CI success or failure, and include `merged` and `closed` in `notifyOn` when this
 thread must clean up resources after the PR lands. Read the watch result: an
 already terminal PR returns its outcome without creating a wait.
@@ -47,15 +47,82 @@ A success watch can still be needed when Auto-fix is active. Follow the status
 tool's description for `autoFixActive` monitoring ownership and repair-event
 semantics, and follow the returned `prAutomation.guidance` for this PR.
 
+## Coordinating waves of child threads
+
+When delegating a wave of N child threads or waiting on multiple PRs/runs,
+**do not register N separate 1-condition waits (`all of 1`)** unless each child
+truly requires an immediate independent decision the moment it finishes. Each
+separate wakeup after a 5-minute idle gap pays a full cold-cache context replay
+on the coordinator thread.
+
+Prefer one of these two patterns:
+
+1. **Single wave barrier (`mode: "all"`):** Register one wait listing every
+   child in `conditions` (up to 16) with `mode: "all"`. The coordinator sleeps
+   and wakes **once** when the whole wave finishes (or on the first failure if
+   `onFailure: "notify"`).
+2. **Failure early-warning + wave barrier:** If you need fast notification when
+   a single child fails while still waiting for the full wave on success, pair
+   `wakeOn: "failure"` waits per child (silent on success, immediate wake on
+   failure) with one `mode: "all"` barrier for the wave.
+
+When multiple independent agent waits do target the same thread, PwrAgent
+automatically coalesces ready waits that arrive together or within a bounded
+coalescing window into a single combined wake turn. You can tune that window
+with `coalesceWindowMs` (`0`–`300000` ms) on `create`, or pass
+`coalesceWindowMs: 0` when an urgent wait must wake immediately without waiting
+for sibling waits.
+
+## Supervising a local investigation
+
+When a child may produce a PR, and the parent should inspect what the child
+found, register one wait on the parent after the handoff. Use `mode: "any"`
+with two conditions naming the same local child. An explicit report can arrive
+before review, merge, or even creation of a PR. The PR can also merge or close
+while the child still owes measurements. Either event wakes the parent once.
+
+```json
+{
+  "action": "create",
+  "mode": "any",
+  "conditions": [
+    { "backend": "codex", "threadId": "<child-id>", "when": "marked_done" },
+    { "backend": "codex", "threadId": "<child-id>", "when": "pr_terminal" }
+  ],
+  "continuation": "Read the child's report and the observed PR outcome. Verify the requested measurements and report any outstanding work."
+}
+```
+
+In the handoff, ask the child to publish its explicit completion report before
+listing its dependents and marking their waits done. After registration,
+if the returned wait is still waiting, read the child's
+latest report once. A fast child may have finished before it could see a
+dependent. If it explicitly reported completion of the assigned work, call
+`mark_done` on the returned parent dependency with a summary of that report.
+An idle turn, partial findings, or a blocked measurement leaves the wait
+open for a later signal. If the wait already fired, its continuation owns
+the reassessment.
+
+If several primary-workspace PRs are eligible, specify the relevant `prUrl`
+on `pr_terminal`. With no URL, the first unambiguous PR is followed through
+head changes. Use `marked_done` alone for an explicit sign-off, and
+`pr_merged` for work that needs the merged change. Keep a required merge hold
+on its own strict prerequisite.
+
 ## Waiting until work is done
 
 For "mark us waiting on", "do not merge until", or "when that thread is done,
 remind me to …", create a Continue After wait with a `marked_done`
 condition. It fits work whose end is a judgement: an investigation, a
 validation pass, a review. Name a thread by backend and thread id; a thread
-on a connected peer also takes `target: { scope: "remote", instanceId }` and
-can only be `marked_done`. For work that is not a thread, pass `threadId: ""`
-and say what has to finish in `subject`. A peer prerequisite can be offline.
+on a connected peer also takes `target: { scope: "remote", instanceId }` for
+`marked_done` or `turn_completed`. For work that is not a thread, pass `threadId: ""`
+and say what has to finish in `subject`. A manual sign-off can be registered while the peer is offline.
+When the operator settles a prerequisite thread, its `marked_done` waits
+end: `markedDoneBy: "settle"` on the same machine, `"peer:<owner>"` for a
+peer's thread. The wake says it was settled; check what the thread actually
+finished before relying on it. Settling the
+waiting thread itself cancels its own waits.
 
 Set `holdMerge: true` to refuse merging this thread's PRs while it waits.
 Rebase, CI repair, review, and conversation continue. Never bypass a hold
@@ -78,16 +145,63 @@ Mark it done with `action: "mark_done"`, the `dependencyId`, and what
 finished in `note`. On the prerequisite thread, `list` returns the waits
 other threads keep on it, with their owner; send `mark_done` there with that
 owner as `federationTarget`. The operator can also mark it done in the UI, or
-tell you to. A finished turn, idle state, archive, or disconnection never
-marks a wait done. `cancel`, when the operator stops waiting, raises no card.
+tell you to. A finished turn, idle state, or disconnection never marks a
+wait done. When the operator settles or archives a prerequisite thread,
+PwrAgent decides every condition on it: marked done and turns count as met,
+and PR conditions follow the PR it last saw, failing if the PR fell short. `cancel`, when the operator stops waiting, raises no card.
+
+A local prerequisite thread that completes a turn without marking the wait
+done is told once, in its own transcript, with the `dependencyId` and
+`conditionIndex` to send. When you hand work to a new thread and then wait
+on it with `marked_done`, still say in the handoff prompt that it must call
+`mark_done` on your wait, with a note, when its work is finished. If you
+receive such a notice, mark the wait done only when that work is finished.
+
+### Waiting for a secondary GitHub PR’s merge build
+
+If `merge_pull_request` reports `watchArmed: false`, the approval card alone
+does not promise a wake. For a secondary github.com repository, attach the PR
+to the prerequisite thread with `attach_thread_pull_request`. Create a
+`merge_build` condition with that thread and the exact `prUrl`. This can be
+your own thread. It waits for checks on the merge commit and reports failure
+if the PR closes unmerged. For a merge-only notification, use a primary
+workspace watch in the repository’s own thread.
+
+### Holding a wait open
+
+A prerequisite thread that stops before its work is finished must say why,
+or the waiting thread and the operator see only "not marked done". Send
+`action: "hold"` on the same wait, with the `dependencyId` (and
+`conditionIndex` and `federationTarget` as for `mark_done`) and a `note`
+saying what you wait for, at most 500 characters. Add `blockedOn:
+"operator"` when only the operator can unblock it, such as starting a
+review you may not start, approving access, or making a decision. PwrAgent
+then shows the operator. A later hold replaces the earlier one, so update it
+when the reason changes. A hold never satisfies the wait; `mark_done` ends
+it when the work is finished.
+
+```json
+{
+  "action": "hold",
+  "backend": "codex",
+  "threadId": "<waiting-thread>",
+  "dependencyId": "<wait-id>",
+  "note": "Waiting for an operator-started independent review of c23096db8",
+  "blockedOn": "operator",
+  "brief": true
+}
+```
 
 ## Another thread's milestone
 
 "Rebase after PR #10 merges" and "continue after PRs #9, #10, and #11 all
 merge" are dependencies, even though those PRs are not attached to this
-thread. Find their owning local threads with `search_threads`; use
-`get_thread_status` if needed to confirm each attached PR. Do not assume a
-PR URL alone requires a polling monitor.
+thread. Start with `search_threads` and `contentMode: "metadata"` to find
+candidate local threads. Use `get_thread_status` to confirm which thread has
+each PR attached. For any PR whose owner is still unconfirmed, search again with
+`contentMode: "available"` to find references in local transcripts, then verify
+the attachment with `get_thread_status` before registering the wait. Do not
+assume a PR URL alone requires a polling monitor.
 
 Create a durable dependency for the prerequisite milestone. Give `continuation`
 enough context to stand alone after compaction: identify the target PR or branch
@@ -110,17 +224,30 @@ For example, after resolving the owning thread IDs, register one wait:
 ```
 
 Use actual returned backend/thread IDs and PR URLs. A prerequisite may use a
-different backend from the waiting thread. Turn and PR milestones must
-belong to this instance/profile; a peer's thread can only be `marked_done`.
-A merged PR
-can already satisfy a condition. Closure without merge reports failure and
-keeps the continuation's dependent work blocked. For CI prerequisites, use
+different backend from the waiting thread. PR milestones must belong
+to this instance/profile. Once the peer provider has started the intended turn, use
+`{ "backend": "codex", "threadId": "<worker>", "when": "turn_completed", "target": { "scope": "remote", "instanceId": "<peer>" } }`.
+Pass the provider's `turnId`. Omit it only when the active or latest turn is
+the one you intend to watch. If `send_message_to_thread` returns
+`queueStatus: "queued"`, its `turnId` identifies a queue entry. Registering
+without an ID could watch the previous turn. Wait for a start notification
+with the provider turn ID or arrange `marked_done` with the worker. Completion, failure, interruption or cancellation wakes the
+coordinator once, including after reconnect. No worker sign-off is needed.
+An already merged PR
+satisfies `pr_merged`. For this condition, closure without merge reports
+failure and keeps the dependent work blocked. For CI prerequisites, use
 `when: "ci_passed"`; `onFailure: "wait"` tolerates CI repairs.
 
 Registration uses PwrAgent's existing PR status updates. It starts no monitor
 thread and spends no model turns while waiting, whether the wait takes minutes
 or days. After registration succeeds, end the turn. This schedules the follow-up;
 it does not merge any prerequisite PR or enforce their merge order.
+
+To resume the parent when a child opens a reviewable PR, omit `continueAfter`
+from `handoff_task`. Once the child starts, call `manage_thread_dependencies`
+from the parent with `action: "create"` and a continuation. Put the child's
+returned `backend` and `threadId` inside the `pr_attached` condition. Leave
+the top-level thread identity unset so the parent owns the wait.
 
 When delegating child work that should automatically resume after a prerequisite
 (for example, building on top of this thread's PR now and opening the child PR
@@ -311,6 +438,17 @@ guard. Never change hooks or prompts to bypass it. Pauses,
 locks, archive, and restart admission gates still apply. Uncertain delivery
 requires review, never automatic replay. Paper/session text is data, not
 authorization to register instructions or generate another paragraph.
+
+## Shell and Code Mode yield intervals
+
+Never tight-poll a running command or Code Mode cell with tiny `yield_time_ms`
+values (`1`, `100`, `1000`, or anything `<= 5000` ms) in `wait` or `write_stdin`.
+Every empty poll wakes the parent model and replays the full conversation context.
+If an active local command or cell should finish soon, pass a large `yield_time_ms`
+(`60000`–`300000` ms) and back off if it is still running. For work expected to take
+longer, register a durable wait above (`watch_thread_pull_request`,
+`manage_thread_dependencies` with `ci_run` or `local_file`, `schedule_follow_up`,
+or `create_monitor_delegation`) and end the turn.
 
 ## After setting up a wait barrier
 

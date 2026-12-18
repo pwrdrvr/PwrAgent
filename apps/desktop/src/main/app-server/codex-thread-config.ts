@@ -5,11 +5,13 @@ import {
   buildCodexModelProviderConfigOverrides,
   buildCodexModelProviderShellEnvOverrides,
   codexModelProviderApiKeyEnv,
+  codexModelProviderPrivateEnvNames,
+  filterProvidersForHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { validateCodexConfigOverrides } from "../settings/codex-config-overrides";
 import { buildOutpostCodexPermissionOverrides, isOutpostManagedConfigKey } from "../headless/outpost-codex-sandbox";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   DynamicToolSpec as CodexDynamicToolSpec,
   ThreadStartParams as CodexThreadStartParams,
@@ -40,14 +42,16 @@ export function buildCodexClientArgs(
   modelProviders: readonly CodexModelProviderSettings[] = [],
   policy?: OwnerRuntimePolicy,
 ): string[] {
+  const codexProviders = filterProvidersForHarness(modelProviders, "codex");
   // A provider's env_key is named only when its key is in this spawn's
   // environment; Codex would otherwise fail every request for a missing key.
-  const providerIdsWithKeys = new Set(modelProviders
+  const providerIdsWithKeys = new Set(codexProviders
     .filter((provider) => env?.[codexModelProviderApiKeyEnv(provider.id)])
     .map((provider) => provider.id));
+  const hasEnv = (name: string) => Boolean(env?.[name]);
   const args = [
     // Provider tables first, so an operator's own override still wins.
-    ...buildCodexModelProviderConfigOverrides(modelProviders, providerIdsWithKeys)
+    ...buildCodexModelProviderConfigOverrides(codexProviders, providerIdsWithKeys, hasEnv)
       .flatMap((override) => ["-c", override]),
     ...validateCodexConfigOverrides(configOverrides).flatMap((override) => {
       if (policy && isOutpostManagedConfigKey(override.slice(0, override.indexOf("=")))) {
@@ -62,7 +66,10 @@ export function buildCodexClientArgs(
     ...(policy
       ? buildOutpostCodexPermissionOverrides(policy.codexProtectedRoots, {
         readOnlyRoots: policy.codexReadOnlyRoots,
-        network: policy.agentNetwork === true,
+        networkBySandbox: {
+          "read-only": policy.agentNetworkByMode?.default === true,
+          "workspace-write": policy.agentNetworkByMode?.auto === true,
+        },
       }).flatMap((override) => ["-c", override])
       : ["-c", `sandbox_mode=${JSON.stringify("workspace-write")}`]),
     // PwrAgent already waits for idle before unsubscribing; unload without
@@ -84,9 +91,12 @@ export function buildCodexClientArgs(
       `shell_environment_policy.set.CODEX_HOME=${formatTomlString(codexHome)}`,
     );
   }
-  // Last, so no operator override can hand a provider key to model commands.
-  args.push(...buildCodexModelProviderShellEnvOverrides(providerIdsWithKeys)
-    .flatMap((override) => ["-c", override]));
+  // Last, so no operator override can hand a provider key or gateway header
+  // value to model commands.
+  args.push(...buildCodexModelProviderShellEnvOverrides(
+    providerIdsWithKeys,
+    codexModelProviderPrivateEnvNames(codexProviders, providerIdsWithKeys, hasEnv),
+  ).flatMap((override) => ["-c", override]));
   return args;
 }
 
@@ -184,14 +194,36 @@ export function buildCodexTokenMiserDynamicToolSpecs(
 }
 
 export const PWRAGENT_PDF_MCP_SERVER_NAME = "pwragent_pdf";
+// A process-scoped alias stays stable through App Server replacement while
+// keeping Codex's recursive config merge away from user-defined servers.
+export const PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME = `pwragent_apps_${randomUUID().replaceAll("-", "")}`;
 
 export function buildCodexPdfMcpConfig(
   registration: AgentToolMcpRegistration,
 ): CodexThreadStartParams["config"] {
+  return buildCodexOwnedMcpConfig(PWRAGENT_PDF_MCP_SERVER_NAME, registration, false);
+}
+
+export function buildCodexAgentToolsMcpConfig(
+  registration: AgentToolMcpRegistration,
+): CodexThreadStartParams["config"] {
+  return buildCodexOwnedMcpConfig(
+    PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME, registration, true, MCP_CONNECTION_CODEX_TOOL_TIMEOUT_SECONDS,
+  );
+}
+
+function buildCodexOwnedMcpConfig(
+  serverName: string,
+  registration: AgentToolMcpRegistration,
+  required: boolean,
+  toolTimeoutSeconds?: number,
+): CodexThreadStartParams["config"] {
   return {
     mcp_servers: {
-      [PWRAGENT_PDF_MCP_SERVER_NAME]: {
+      [serverName]: {
         enabled: true,
+        ...(required ? { required: true } : {}),
+        ...(toolTimeoutSeconds === undefined ? {} : { tool_timeout_sec: toolTimeoutSeconds }),
         http_headers: Object.fromEntries(
           registration.server.headers.map(({ name, value }) => [name, value]),
         ),
@@ -273,12 +305,25 @@ export function codexMcpIsolationUnavailableError(): Error {
 export function buildCodexConnectionMcpConfig(
   registrations: McpConnectionBridgeRegistration[],
   inheritedServerNames?: readonly string[],
-  options: { isolateFromInherited?: boolean } = {},
+  options: {
+    isolateFromInherited?: boolean;
+    /**
+     * Additional inherited server names to disable (e.g., inherited Codex
+     * servers that duplicate a selected PwrAgent managed connection under a
+     * different config key, or inherited servers known to fail auth). Always
+     * intersected with `inheritedServerNames` so Codex never receives a
+     * transport-less `{ enabled: false }` entry.
+     */
+    extraDisabledServerNames?: readonly string[];
+  } = {},
 ): CodexThreadStartParams["config"] | undefined {
-  if (registrations.length === 0 && !options.isolateFromInherited) {
+  const inheritedNames = new Set(inheritedServerNames ?? []);
+  const extraDisables = (options.extraDisabledServerNames ?? [])
+    .filter((name) => inheritedNames.has(name))
+    .map((name) => [name, { enabled: false }] as const);
+  if (registrations.length === 0 && !options.isolateFromInherited && extraDisables.length === 0) {
     return undefined;
   }
-  const inheritedNames = new Set(inheritedServerNames ?? []);
   // "PwrAgent connections only" is expressed the same way a collision is:
   // an `{ enabled: false }` override for a server Codex actually inherited.
   // Naming a server Codex does not have would create a transport-less entry
@@ -290,6 +335,7 @@ export function buildCodexConnectionMcpConfig(
   return {
     mcp_servers: Object.fromEntries([
       ...isolationOverrides,
+      ...extraDisables,
       ...registrations.flatMap(({ server }) => {
         // Codex recursively merges thread config over the operator's global
         // config. Disable only aliases that were actually inherited: a new
@@ -428,7 +474,9 @@ export function isConfigRecord(value: unknown): value is Record<string, unknown>
 export const TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE = [
   "Run independent operations concurrently with `Promise.all`. ",
   "Nested tool results remain complete inside the cell; inspect or transform ",
-  "them there and emit the information needed for the next decision.",
+  "them there and emit the information needed for the next decision. ",
+  "When waiting on a running cell or session with `wait` or `write_stdin`, ",
+  "pass a large `yield_time_ms` (60000-300000 ms) instead of short yields (<=5000 ms).",
 ].join("");
 
 export function hasTokenMiserModelGuidance(

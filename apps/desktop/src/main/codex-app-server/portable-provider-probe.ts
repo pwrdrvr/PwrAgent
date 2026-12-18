@@ -6,16 +6,67 @@ import {
   buildCodexModelProviderConfigOverrides,
   buildCodexModelProviderShellEnvOverrides,
   codexModelProviderApiKeyEnv,
+  codexModelProviderPrivateEnvNames,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { CodexAppServerClient } from "./desktop-client";
 import { preparePortableProviderRuntime } from "./portable-provider-runtime";
+
+/**
+ * Build Codex `-c` arguments for a single-provider portable discovery probe.
+ * Clears `harnesses` so an explicit Codex probe never strips the target
+ * provider's base table even if the provider is currently pinned to OpenCode.
+ */
+export function buildPortableProviderProbeArgs(
+  provider: CodexModelProviderSettings,
+  apiKey: string | undefined,
+  runtimeOverrides: readonly string[],
+  headerEnv: Readonly<Record<string, string>> = {},
+): string[] {
+  const probeProvider = { ...provider, harnesses: undefined };
+  const hasEnv = (name: string) => Boolean(headerEnv[name]);
+  return [
+    ...buildCodexModelProviderConfigOverrides(
+      [probeProvider],
+      new Set(apiKey ? [provider.id] : []),
+      hasEnv,
+    ),
+    ...buildCodexModelProviderShellEnvOverrides(
+      [provider.id],
+      codexModelProviderPrivateEnvNames([probeProvider], [], hasEnv),
+    ),
+    ...runtimeOverrides,
+  ].flatMap((value) => ["-c", value]);
+}
+
+/**
+ * The probe Codex's whole environment. Header variables go first: an
+ * Environment header may name `HOME` or `CODEX_HOME`, and the probe must
+ * still run in its own throwaway home.
+ */
+export function portableProviderProbeEnv(
+  provider: Pick<CodexModelProviderSettings, "id">,
+  apiKey: string | undefined,
+  home: string,
+  headerEnv: Readonly<Record<string, string>> = {},
+): Record<string, string | undefined> {
+  return {
+    ...headerEnv,
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    TMPDIR: process.env.TMPDIR,
+    CODEX_HOME: home,
+    ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}),
+  };
+}
 
 /** A fresh Codex home; credentials stay in the owning process and transport. */
 export async function verifyPortableProvider(
   provider: CodexModelProviderSettings,
   apiKey: string | undefined,
   command: string,
+  /** Gateway header values (`resolveCodexProviderHeaderEnv`); private to this probe's Codex. */
+  headerEnv: Readonly<Record<string, string>> = {},
 ): Promise<{ requests: number; initialToolBytes?: number; initialRequestBytes?: number }> {
   const home = await mkdtemp(path.join(tmpdir(), "pwragent-portable-check-"));
   const model = provider.models?.[0];
@@ -43,10 +94,8 @@ export async function verifyPortableProvider(
     });
     client = new CodexAppServerClient({
       command, portableDiscovery: true, authenticationRecovery: false,
-      args: [...buildCodexModelProviderConfigOverrides([provider], new Set(apiKey ? [provider.id] : [])),
-        ...buildCodexModelProviderShellEnvOverrides([provider.id]), ...runtime.overrides].flatMap(value => ["-c", value]),
-      env: { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, CODEX_HOME: home,
-        ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}) },
+      args: buildPortableProviderProbeArgs(provider, apiKey, runtime.overrides, headerEnv),
+      env: portableProviderProbeEnv(provider, apiKey, home, headerEnv),
       resolveModelProviderIds: () => new Set([provider.id]),
     });
     let complete!: () => void;

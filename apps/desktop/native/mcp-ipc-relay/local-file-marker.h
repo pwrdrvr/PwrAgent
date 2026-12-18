@@ -54,7 +54,7 @@ static enum marker_status marker_open_root(const wchar_t *root, HANDLE *director
   return status;
 }
 
-static enum marker_status marker_open_relative(HANDLE parent, wchar_t *name, BOOL directory, HANDLE *handle) {
+static enum marker_status marker_open_relative(HANDLE parent, wchar_t *name, BOOL directory, ACCESS_MASK access, HANDLE *handle) {
   size_t length = wcslen(name);
   if (length > USHRT_MAX / sizeof(wchar_t) || wcspbrk(name, L"/:")) return MARKER_UNSAFE;
   USHORT bytes = (USHORT)(length * sizeof(wchar_t));
@@ -64,7 +64,7 @@ static enum marker_status marker_open_relative(HANDLE parent, wchar_t *name, BOO
   };
   IO_STATUS_BLOCK io;
   NTSTATUS status = NtCreateFile(handle,
-    directory ? marker_directory_access : FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    access,
     &attributes, &io, NULL, 0, marker_share, FILE_OPEN,
     FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
     NULL, 0);
@@ -72,7 +72,7 @@ static enum marker_status marker_open_relative(HANDLE parent, wchar_t *name, BOO
 }
 
 static enum marker_status marker_open_directory(HANDLE parent, wchar_t *name, HANDLE *directory) {
-  enum marker_status status = marker_open_relative(parent, name, TRUE, directory);
+  enum marker_status status = marker_open_relative(parent, name, TRUE, marker_directory_access, directory);
   if (status != MARKER_OK) return status;
   status = marker_verify_directory(*directory);
   if (status != MARKER_OK) CloseHandle(*directory);
@@ -81,7 +81,7 @@ static enum marker_status marker_open_directory(HANDLE parent, wchar_t *name, HA
 
 static enum marker_status marker_read_mtime(HANDLE parent, wchar_t *name, double *mtime) {
   HANDLE handle;
-  enum marker_status status = marker_open_relative(parent, name, FALSE, &handle);
+  enum marker_status status = marker_open_relative(parent, name, FALSE, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &handle);
   if (status != MARKER_OK) return status;
   FILE_BASIC_INFO info;
   if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &info, sizeof(info))) status = MARKER_ERROR;
@@ -161,7 +161,7 @@ static enum marker_status marker_walk_directories(marker_directory *parent, mark
   }
 }
 
-static enum marker_status marker_lookup(marker_directory *parent, marker_char *relative, double *mtime) {
+static enum marker_status marker_leaf_parent(marker_directory *parent, marker_char *relative, marker_char **leaf) {
   marker_char *separator = marker_last_separator(relative, MARKER_SEPARATOR);
   if (separator) {
     *separator = 0;
@@ -170,7 +170,15 @@ static enum marker_status marker_lookup(marker_directory *parent, marker_char *r
     if (status != MARKER_OK) return status;
     relative = separator + 1;
   }
-  return marker_safe_component(relative) ? marker_read_mtime(*parent, relative, mtime) : MARKER_UNSAFE;
+  if (!marker_safe_component(relative)) return MARKER_UNSAFE;
+  *leaf = relative;
+  return MARKER_OK;
+}
+
+static enum marker_status marker_lookup(marker_directory *parent, marker_char *relative, double *mtime) {
+  marker_char *leaf;
+  enum marker_status status = marker_leaf_parent(parent, relative, &leaf);
+  return status == MARKER_OK ? marker_read_mtime(*parent, leaf, mtime) : status;
 }
 
 static int marker_report(enum marker_status status, double mtime) {

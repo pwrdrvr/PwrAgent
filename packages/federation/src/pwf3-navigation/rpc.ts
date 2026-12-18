@@ -1,0 +1,189 @@
+import {
+  Pwf3CollectionId as Id, Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
+  type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
+} from "@pwragent/shared/contracts/pwf3";
+import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
+import { failure } from "../pwf3/cbor";
+import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { fields, type Session } from "../pwf3-transport/session";
+import { route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { collectionRule, denied } from "./policy";
+import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
+
+function negotiated(session: Session, request: CollectionRead): CollectionRead {
+  if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
+  return { ...request, known_baseline: undefined };
+}
+
+type Result = Pwf3IpcResult<CollectionResponse>;
+export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: Uint8Array) => void) => Result | Promise<Result>;
+
+export interface CollectionRoute {
+  target: string;
+  path: string[];
+  effectiveScopeMask?: bigint;
+}
+
+export function outgoingRoute(session: Session, route?: CollectionRoute) {
+  if (route) return {
+    destination: route.target, path: route.path,
+    effectiveScopeMask: (route.effectiveScopeMask ?? session.peerReceiveScopes) & session.peerReceiveScopes,
+  };
+}
+
+export function incomingRoute(session: Session, value: DetCbor | undefined, required: bigint) {
+  if (value === undefined) return;
+  const route = decodeValue(routeSchema, value);
+  const effectiveScopeMask = route.effectiveScopeMask & session.receiveScopes & (session.profiles?.get(5) ? 8191n : ~16n);
+  if (route.delegatedCaller !== undefined || (effectiveScopeMask & required) !== required) {
+    throw Object.assign(new Error("Denied route"), { code: E.ERR_SCOPE_DENIED });
+  }
+  return { target: route.destination, path: route.path, effectiveScopeMask };
+}
+
+export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
+
+// The desktop inventory still takes null and flat ThreadKey selectors.
+// Translate at the edge. Every gateway sends the same registered scope.
+function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead) {
+  if (scope === null) {
+    if (id === Id.THREAD_LIST) return tuple("lens", "full", tuple("inventory"));
+    if (id === Id.PROJECT_DIRS) return tuple("roots");
+    if (id === Id.PEER_DIRECTORY) return tuple("visible");
+  } else if (scope instanceof Map && typeof scope.get(1) === "string" && typeof scope.get(2) === "string") {
+    if (id === Id.THREAD_QUEUE) return tuple(scope, "summary");
+    if (id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) return tuple("thread", scope);
+  }
+  return scope;
+}
+
+function inventoryRequest(request: CollectionRead) {
+  const { collection_id: id, scope_params: scope } = request;
+  if (!(scope instanceof Map)) return request;
+  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
+    || (id === Id.THREAD_LIST && scope.get(1) === "lens" && scope.get(2) === "full"
+      && scope.get(3) instanceof Map && record(scope.get(3)).size === 1 && record(scope.get(3)).get(1) === "inventory")) {
+    return { ...request, scope_params: null };
+  }
+  if ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread") {
+    return { ...request, scope_params: scope.get(2)! };
+  }
+  return request;
+}
+
+// LiveCollections attaches the owner replay epoch to native snapshots.
+const nativeReads = new WeakSet<CollectionRead>();
+export function registeredProjection(request: CollectionRead) {
+  if (nativeReads.has(request)) return true;
+  const { collection_id: id, scope_params: scope } = request;
+  if (!(scope instanceof Map)) return false;
+  return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
+    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
+    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
+}
+
+// One client per session. The composition root shares the ID allocator with other RPC clients.
+export class CollectionRpc {
+  private readonly pending = new Map<number, (result: Result) => void>();
+  private closed?: E;
+
+  constructor(private readonly nextId: () => number) {}
+
+  close(code: E = E.ERR_PEER_DISCONNECTED) {
+    if (this.closed !== undefined) return;
+    this.closed = code;
+    for (const finish of this.pending.values()) finish(failure(code));
+  }
+
+  read(session: Session, request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Result> {
+    if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
+    if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
+    if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
+    const id = this.nextId();
+    return new Promise(resolve => {
+      const cancel = () => finish(failure(E.ERR_CANCELLED));
+      const finish = (result: Result) => {
+        this.pending.delete(id);
+        signal.removeEventListener("abort", cancel);
+        resolve(result);
+      };
+      this.pending.set(id, finish);
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        const native = !!route || registeredProjection(request);
+        const read = negotiated(session, request);
+        const params = requestMap(native ? { ...read, scope_params: nativeScope(read) } : read);
+        session.request(id, native ? "collection.read" : "navigation.read", budget, params, signal, outgoingRoute(session, route));
+      } catch {
+        finish(failure(E.ERR_INVALID_REQUEST));
+      }
+    });
+  }
+
+  async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal, read: Read, relay?: RelayRead) {
+    const { streamId, frameType, payload } = frame;
+    if (frame.lane !== 2) return false;
+    if (frameType !== 1) {
+      const finish = this.pending.get(streamId);
+      if (!finish) return false;
+      if (frameType === 3) {
+        const error = decodeWireError(payload);
+        finish(error.ok ? { ok: false, error: error.value } : error);
+      } else {
+        // Canonical one-field RPC_OK map. Decode the embedded response directly.
+        const bytes = payload.subarray(2);
+        const result = frameType === 2 && payload[0] === 0xa1 && payload[1] === 1
+          ? decodeCollectionResponse(bytes) : failure();
+        if (result.ok && (result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
+          && !(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+          finish(failure());
+          return true;
+        }
+        finish(result);
+      }
+      return true;
+    }
+    const envelope = body(payload);
+    const native = envelope.get(1) === "collection.read";
+    if (!native && envelope.get(1) !== "navigation.read") return false;
+    let result: Result;
+    let page: Uint8Array | undefined;
+    let request: CollectionRead | undefined;
+    try {
+      request = negotiated(session, readRequest(envelope.get(3)));
+      if (native) request = inventoryRequest(request);
+      const code = denied(session, request.collection_id, session.receiveScopes);
+      const capture = (bytes: Uint8Array) => { page = bytes; };
+      const params = record(envelope.get(3));
+      const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
+      if (code) result = failure(code);
+      else if (!native && (registeredProjection(request) || envelope.has(5))
+        || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
+      else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
+      else {
+        if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
+        if (native) nativeReads.add(request);
+        const route = incomingRoute(session, envelope.get(5), collectionRule(request.collection_id)![0]);
+        result = !route ? await read(request, signal, capture)
+          : relay ? await relay(route, uint(envelope.get(2)), request, signal, capture)
+          : failure(E.ERR_SCOPE_DENIED);
+      }
+      if (result.ok && "total_hint" in result.value && result.value.total_hint !== undefined
+        && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
+      const revoked = denied(session, request.collection_id, session.receiveScopes);
+      if (revoked) result = failure(revoked);
+    } catch (error) {
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
+      result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
+    }
+    if (!signal.aborted) {
+      session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,
+        payload: !result.ok ? encodeWireError(result.error)
+          : page && result.value.kind === "Page" ? Buffer.concat([Buffer.from([0xa1, 1]), page])
+          : fields(responseMap(result.value)) });
+    }
+    return true;
+  }
+}

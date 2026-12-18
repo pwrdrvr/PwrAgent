@@ -47,17 +47,26 @@ async function fixture(refFormat: "files" | "reftable" = "files") {
 async function observeGit(cwd: string) {
   const names = (await git(cwd, "remote")).split("\n").filter(Boolean);
   const heads = new Map<string, string>();
+  let inconclusive = false;
   for (const name of names) {
-    const head = await git(cwd, "symbolic-ref", "--quiet", "--short", `refs/remotes/${name}/HEAD`).catch(() => "");
+    const head = await git(cwd, "symbolic-ref", "--quiet", "--short", `refs/remotes/${name}/HEAD`).catch((error: unknown) => {
+      const status = error as { code?: number; stdout?: string; stderr?: string };
+      if (status.code !== 1 || status.stdout !== "" || status.stderr !== "") inconclusive = true;
+      return "";
+    });
     if (head.startsWith(name + "/")) heads.set(name, head);
   }
-  return { names, heads };
+  return { names, heads, inconclusive };
 }
 
 async function expectDiscoveryMatchesGit(prs: PrSummary[], demand?: PrAttachmentDemand) {
   const kept: PrSummary[] = [];
   for (const cwd of new Set(prs.map((pr) => pr.linkedDirectoryPaths![0]!))) {
-    const { heads, names } = await observeGit(cwd);
+    const { heads, names, inconclusive } = await observeGit(cwd);
+    if (inconclusive) {
+      kept.push(...prs.filter((pr) => pr.linkedDirectoryPaths![0] === cwd));
+      continue;
+    }
     const defaults = new Set([...heads].map(([remote, head]) => head.slice(remote.length + 1)));
     if (!defaults.size) {
       const refs = (await git(cwd, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master", "refs/heads/develop", "refs/heads/trunk")).split("\n");

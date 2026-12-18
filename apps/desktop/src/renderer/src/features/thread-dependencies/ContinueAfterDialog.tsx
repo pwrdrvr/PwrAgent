@@ -14,6 +14,7 @@ import {
   THREAD_DEPENDENCY_MAX_STEPS,
   THREAD_DEPENDENCY_STEP_MAX_LENGTH,
   THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH,
+  isChildReportOrTerminalPrWait,
   summarizeThreadDependencyCiRun,
   summarizeThreadDependencyMergeBuild,
   threadDependencyConditionName,
@@ -34,6 +35,8 @@ import { ThreadSearchPicker } from "../thread-search/ThreadSearchPicker";
 import {
   ACTIVE_DEPENDENCY_STATUSES,
   conditionName,
+  describeMarkedDoneHold,
+  describeMarkedDonePrerequisite,
   evidenceFor,
   groupDeliveryReviews,
   isRepairWait,
@@ -57,6 +60,7 @@ const CONDITIONS: readonly { value: When; label: string }[] = [
   { value: "pr_attached", label: "Has a reviewable PR" },
   { value: "ci_passed", label: "Passes CI" },
   { value: "pr_merged", label: "Is merged" },
+  { value: "pr_terminal", label: "Its PR merges or closes" },
   { value: "merge_build", label: "Merges and its merge build finishes" },
   { value: "marked_done", label: "Is marked done" },
 ];
@@ -65,6 +69,7 @@ const DEPENDENT_PHRASES: Record<When, string> = {
   pr_attached: "until it has a reviewable PR",
   ci_passed: "until it passes CI",
   pr_merged: "until it is merged",
+  pr_terminal: "until its PR merges or closes",
   marked_done: "until it is marked done",
   compaction_completed: "after its compaction finishes",
   // A CI run and a file marker name no prerequisite thread.
@@ -200,7 +205,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
       if (!available) return;
       const sequence = ++latestRefresh;
       try {
-        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed });
+        const response = await desktopApi!.manageThreadDependencies!({ action: "list", ...addressed, includeActivity: true });
         if (disposed || sequence !== latestRefresh) return;
         setDependencies(response.dependencies);
         setRecoveryProtection(response.recoveryProtection);
@@ -254,7 +259,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
   const waitsOnCi = rows.some((row) => row.when === "ci_passed");
   const waitsForDone = rows.some((row) => row.when === "marked_done");
   const recoversCompaction = rows[0]?.when === "compaction_completed";
-  const holdMerge = holdMergeChoice ?? waitsForDone;
+  const holdMerge = holdMergeChoice ?? (waitsForDone && !isChildReportOrTerminalPrWait({ mode, conditions: rows }));
   const reminds = deliver === "operator";
   const steps = reminds ? parseReminderSteps(continuation) : [];
   const stepsTooLong = steps.length > THREAD_DEPENDENCY_MAX_STEPS
@@ -492,6 +497,17 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
                     ) : (
                       <p className="thread-dependencies__hint">Its PR can be attached later.</p>
                     )}
+                    {row.when === "pr_terminal" && rows.length === 1 ? (
+                      <button
+                        className="context-list__action"
+                        disabled={busy}
+                        type="button"
+                        onClick={() => {
+                          setRows([row, { ...row, key: `${row.key}:done`, when: "marked_done", prUrl: "" }]);
+                          setMode("any");
+                        }}
+                      >Also wake when marked done</button>
+                    ) : null}
                   </div>
                 ))}
                 {rows.length > 1 ? (
@@ -696,7 +712,8 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
                         <span aria-hidden="true" className="thread-dependencies__mark thread-dependencies__mark--waiting" />
                         <span className="thread-dependencies__condition-head">
                           <DependencyThreadLink backend={dependent.backend} instanceId={dependentInstance} threadId={dependent.threadId} onNavigate={onClose} />
-                          {own ? <span className="thread-dependencies__when">{DEPENDENT_PHRASES[own.when]}</span> : null}
+                          {own ? <span className="thread-dependencies__when">{isChildReportOrTerminalPrWait(dependent)
+                            ? "until it is marked done or its PR merges or closes" : DEPENDENT_PHRASES[own.when]}</span> : null}
                         </span>
                         {wait ? (
                           <span className="context-list__actions">
@@ -898,12 +915,22 @@ function DependencyCard(props: {
   const { dependency } = props;
   const status = describeStatus(dependency);
   const met = dependency.conditions.filter((_, index) => evidenceFor(dependency, index)?.state === "satisfied").length;
-  const label = dependency.status === "waiting"
+  // Every prerequisite shows met, yet the wait has not fired: the owner is
+  // confirming them (CI status must be under a minute old) or something
+  // holds the turn. Say so instead of "Waiting".
+  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
+  const allMet = dependency.status === "waiting" && !dependency.repeat && met > 0
+    && (dependency.mode === "all" ? met === dependency.conditions.length : true);
+  const notYet = reminds ? "Not reminded yet" : "Not resumed yet";
+  const label = allMet
+    ? dependency.conditions.length > 1 && dependency.mode === "all" ? `All ${met} met · ${notYet}` : `Met · ${notYet}`
+    : dependency.status === "waiting"
     ? dependency.repeat ? "Waiting for future compaction" : dependency.conditions.length > 1
       ? dependency.mode === "all" ? `Waiting · ${met} of ${dependency.conditions.length} met` : `Waiting for any of ${dependency.conditions.length}`
       : "Waiting"
     : status.label;
-  const reminds = threadDependencyDeliveryTarget(dependency) === "operator";
+  const admission = dependency.admission
+    ?? (allMet ? "Confirming the prerequisites are still current." : undefined);
   const policy = dependency.conditions.some((condition) => condition.when === "ci_passed")
     ? dependency.onFailure === "wait" ? "Waits through CI repairs" : "Reports a CI failure"
     : undefined;
@@ -913,13 +940,21 @@ function DependencyCard(props: {
         <RailStatusChip alert={status.alert} blink={status.blink} tone={status.tone}>{label}</RailStatusChip>
         <span className="thread-dependencies__target">{dependency.conditions[0]?.when === "compaction_completed" ? "Steers current turn" : reminds ? "Reminds you" : "Resumes this thread"}</span>
       </p>
+      {admission && (dependency.status === "waiting" || dependency.status === "ready") ? (
+        <p className="rail-card__meta" role="status">{admission}</p>
+      ) : null}
       <ul className="thread-dependencies__conditions">
         {dependency.conditions.map((condition, index) => {
           const evidence = evidenceFor(dependency, index);
           const state = evidence?.state ?? "waiting";
           // A marked-done prerequisite shows what finished, and a CI run what
           // it reached; others, why they wait.
-          const reason = evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build") ? evidence.reason : undefined;
+          // A local thread not yet marked done shows whether it is still
+          // working, so a stalled wait reads differently from a busy one.
+          const reason = describeMarkedDonePrerequisite(evidence)
+            ?? (evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal") ? evidence.reason : undefined);
+          // The prerequisite's own word on why it is not done yet.
+          const hold = describeMarkedDoneHold(evidence);
           // A waiting CI run carries its owner's latest check, in memory.
           const run = state === "waiting" ? evidence?.ciRun : undefined;
           const build = state === "waiting" ? evidence?.mergeBuild : undefined;
@@ -985,6 +1020,11 @@ function DependencyCard(props: {
               {reason ? (
                 <span className="thread-dependencies__reason">
                   {reason}{evidence?.headSha ? ` · ${evidence.headSha.slice(0, 8)}` : ""}
+                </span>
+              ) : null}
+              {hold ? (
+                <span className={`thread-dependencies__reason thread-dependencies__hold${hold.blockedOnOperator ? " thread-dependencies__hold--operator" : ""}`}>
+                  <span className="thread-dependencies__hold-lead">{`${hold.lead}:`}</span> {hold.note}
                 </span>
               ) : null}
               {run ? <span className="thread-dependencies__reason">{summarizeThreadDependencyCiRun(run)}</span> : null}

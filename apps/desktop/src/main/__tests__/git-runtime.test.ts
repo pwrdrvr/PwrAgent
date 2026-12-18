@@ -1,3 +1,4 @@
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
 } from "../bundled-git";
 import { customGitEnvironment, gitRuntimeEnvironment } from "../git-runtime";
 import { resolveGitExecutable, runGitCommand, streamGitCommand } from "../app-server/git-executable";
+import { addManagedWorktree } from "../app-server/managed-worktree";
 
 afterEach(() => {
   setGitCommandResolver(undefined);
@@ -69,3 +71,57 @@ describe("explicit Git runtime selection", () => {
       .toBe(own);
   });
 });
+
+it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "bounds bundled worktree adds to four workers while letting Git config override it",
+  async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-checkout-workers-")));
+    try {
+      vi.stubEnv("PWRAGENT_HOME", path.join(root, "pwragent"));
+      const repo = path.join(root, "repo");
+      const hooks = path.join(root, "hooks");
+      await mkdir(repo);
+      await mkdir(hooks);
+      const systemConfig = path.join(root, "system");
+      await writeFile(systemConfig, "");
+      const env = {
+        PATH: process.env.PATH,
+        GIT_CONFIG_SYSTEM: systemConfig,
+        GIT_CONFIG_GLOBAL: path.join(root, "global"),
+      };
+      const git = (args: string[]) => runGitCommand(repo, args, { env });
+      await git(["init", "-q"]);
+      await git(["config", "core.hooksPath", hooks]);
+      await writeFile(path.join(hooks, "post-checkout"), [
+        "#!/bin/sh",
+        'git config --get checkout.workers > workers || test "$?" = 1',
+        "",
+      ].join("\n"), { mode: 0o755 });
+      await writeFile(path.join(repo, "tracked"), "checkout contents\n");
+      await git(["add", "tracked"]);
+      await git(["-c", "user.name=PwrAgent Tests", "-c", "user.email=tests@example.invalid", "commit", "-qm", "seed"]);
+
+      // Git's hook runs inside the new worktree and observes the settings the
+      // checkout inherited. A normal command in the same repo sees no default.
+      const getWorkers = ["config", "--get", "checkout.workers"];
+      await expect(git(getWorkers)).rejects.toMatchObject({ code: 1 });
+      const create = async (name: string, run = git) => {
+        const worktreePath = path.join(root, name);
+        await addManagedWorktree({
+          repoRoot: repo, worktreePath, addArgs: ["--detach", worktreePath, "HEAD"], git: run,
+        });
+        expect(await readFile(path.join(worktreePath, "tracked"), "utf8")).toBe("checkout contents\n");
+        return (await readFile(path.join(worktreePath, "workers"), "utf8")).trim();
+      };
+
+      expect(await create("with-default")).toBe("4");
+      expect(await create("custom-git", (args) => runGitCommand(repo, args, {
+        env: { ...env, PWRAGENT_GIT_PATH: bundledGitExecutable() },
+      }))).toBe("");
+      await git(["config", "checkout.workers", "8"]);
+      expect(await create("with-repository-config")).toBe("8");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

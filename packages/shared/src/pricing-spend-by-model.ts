@@ -97,11 +97,32 @@ export function buildPricingSpendByModel(params: {
   lines: readonly PricingSpendUsageLine[];
   resolveModel?: PricingSpendModelResolver;
 }): PricingProviderSpend[] {
-  const groups = new Map<string, MutableProviderSpend>();
-  for (const line of params.lines) {
-    const model = params.resolveModel?.(line) ?? line.model;
+  const projection = new PricingModelSpendProjection();
+  for (const line of params.lines) projection.add(line, params.resolveModel?.(line) ?? line.model);
+  return projection.groups();
+}
+
+export class PricingModelSpendProjection {
+  private readonly providers = new Map<string, MutableProviderSpend>();
+
+  private undo?: Array<() => void>;
+
+  /** Only a recent batch can be rewound. Capture changed buckets and set
+   * insertions without copying all the historical helper identities. */
+  checkpoint(): () => void {
+    const undo: Array<() => void> = [];
+    this.undo = undo;
+    return () => {
+      for (const restore of undo.reverse()) restore();
+      this.undo = undefined;
+    };
+  }
+
+  finishBatch(): void { this.undo = undefined; }
+
+  add(line: PricingSpendUsageLine, model: string | undefined, newest = false): void {
     const groupKey = `${line.provider}:${line.currency}`;
-    let group = groups.get(groupKey);
+    let group = this.providers.get(groupKey);
     if (!group) {
       group = {
         currency: line.currency,
@@ -109,7 +130,8 @@ export function buildPricingSpendByModel(params: {
         models: new Map(),
         provider: line.provider,
       };
-      groups.set(groupKey, group);
+      this.providers.set(groupKey, group);
+      this.undo?.push(() => { this.providers.delete(groupKey); });
     }
     const modelKey = `${groupKey}:${model ?? ""}`;
     let bucket = group.models.get(modelKey);
@@ -127,6 +149,18 @@ export function buildPricingSpendByModel(params: {
         threadUsageLineCount: 0,
       };
       group.models.set(modelKey, bucket);
+      this.undo?.push(() => { group.models.delete(modelKey); });
+    } else if (this.undo) {
+      const target = bucket;
+      const previous = { ...target };
+      this.undo.push(() => { Object.assign(target, previous); });
+    }
+    if (newest) {
+      // The snapshot fold encounters the newest row first. An incremental
+      // fold encounters it last and must keep its label and summary identity.
+      bucket.modelLabel = line.modelLabel;
+      bucket.summary = { ...bucket.summary, threadId: line.parentThreadId ?? line.threadId, backend: line.backend };
+      bucket.threadSummary = { ...bucket.threadSummary, threadId: line.parentThreadId ?? line.threadId, backend: line.backend };
     }
     bucket.summary = addUsageLineToSummary(bucket.summary, line);
     if (line.estimatedUsageGap || line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID) {
@@ -139,7 +173,9 @@ export function buildPricingSpendByModel(params: {
         const ids = line.sourceItemId.startsWith(SYSTEM_HELPER_SOURCE_PREFIX)
           ? bucket.systemHelperIds
           : bucket.subAgentIds;
-        ids.add(line.sourceItemId);
+        const id = line.sourceItemId;
+        if (!ids.has(id)) this.undo?.push(() => { ids.delete(id); });
+        ids.add(id);
       }
     } else {
       bucket.threadSummary = addUsageLineToSummary(bucket.threadSummary, line);
@@ -147,46 +183,48 @@ export function buildPricingSpendByModel(params: {
     }
   }
 
-  return [...groups.values()]
-    .map((group) => {
-      const models = [...group.models.values()]
-        .map((bucket) => {
-          const helperCount = bucket.subAgentIds.size + bucket.systemHelperIds.size;
-          return {
-            hasEstimatedRows: bucket.hasEstimatedRows,
-            key: bucket.key,
-            ...(bucket.model === undefined ? {} : { model: bucket.model }),
-            ...(bucket.modelLabel ? { modelLabel: bucket.modelLabel } : {}),
-            provider: bucket.provider,
-            subAgentCount: bucket.subAgentIds.size,
-            summary: bucket.summary,
-            systemHelperCount: bucket.systemHelperIds.size,
-            // Only worth carrying when something else shares the bucket;
-            // otherwise it is the bucket, and a second identical figure on the
-            // row would read as a second measurement.
-            ...(helperCount > 0 && bucket.threadUsageLineCount > 0
-              ? { threadSummary: bucket.threadSummary }
-              : {}),
-            threadUsageLineCount: bucket.threadUsageLineCount,
-          } satisfies PricingModelSpend;
-        })
-        .sort(compareModelSpend);
-      return {
-        currency: group.currency,
-        key: group.key,
-        models,
-        provider: group.provider,
-        totalCostMicros: models.reduce(
-          (total, bucket) => total + bucket.summary.totalCostMicros,
-          0,
-        ),
-        usageLineCount: models.reduce(
-          (total, bucket) => total + bucket.summary.usageLineCount,
-          0,
-        ),
-      } satisfies PricingProviderSpend;
-    })
-    .sort(compareProviderSpend);
+  groups(adjust?: (key: string, summary: ThreadPricingSummary) => ThreadPricingSummary): PricingProviderSpend[] {
+    return [...this.providers.values()]
+      .map((group) => {
+        const models = [...group.models.values()]
+          .map((bucket) => {
+            const helperCount = bucket.subAgentIds.size + bucket.systemHelperIds.size;
+            return {
+              hasEstimatedRows: bucket.hasEstimatedRows,
+              key: bucket.key,
+              ...(bucket.model === undefined ? {} : { model: bucket.model }),
+              ...(bucket.modelLabel ? { modelLabel: bucket.modelLabel } : {}),
+              provider: bucket.provider,
+              subAgentCount: bucket.subAgentIds.size,
+              summary: adjust?.(bucket.key, bucket.summary) ?? bucket.summary,
+              systemHelperCount: bucket.systemHelperIds.size,
+              // Only worth carrying when something else shares the bucket;
+              // otherwise it is the bucket, and a second identical figure on the
+              // row would read as a second measurement.
+              ...(helperCount > 0 && bucket.threadUsageLineCount > 0
+                ? { threadSummary: bucket.threadSummary }
+                : {}),
+              threadUsageLineCount: bucket.threadUsageLineCount,
+            } satisfies PricingModelSpend;
+          })
+          .sort(compareModelSpend);
+        return {
+          currency: group.currency,
+          key: group.key,
+          models,
+          provider: group.provider,
+          totalCostMicros: models.reduce(
+            (total, bucket) => total + bucket.summary.totalCostMicros,
+            0,
+          ),
+          usageLineCount: models.reduce(
+            (total, bucket) => total + bucket.summary.usageLineCount,
+            0,
+          ),
+        } satisfies PricingProviderSpend;
+      })
+      .sort(compareProviderSpend);
+  }
 }
 
 /**
@@ -231,6 +269,7 @@ export function addUsageLineToSummary(
     backend: summary.backend,
     ...(summary.hasAssumedPricing || (line.priceStatus === "priced" && line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID)
       ? { hasAssumedPricing: true as const } : {}),
+    ...(summary.omittedSubAgentCount ? { omittedSubAgentCount: summary.omittedSubAgentCount } : {}),
     cachedInputTokens: summary.cachedInputTokens + line.cachedInputTokens,
     currency: summary.currency,
     inputTokens: summary.inputTokens + line.inputTokens,

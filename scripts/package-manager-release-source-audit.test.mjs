@@ -41,6 +41,24 @@ function fixture({ sources = files, data = release, override = () => undefined }
 }
 
 describe("published source integrity", () => {
+  it("audits the generated native Intel cask against the exact release asset", () => {
+    const intelName = `PwrAgent-${version}-x64.dmg`;
+    const intelHash = hashes[names[1]];
+    const data = { ...release, assets: release.assets.map((asset) => asset.name === names[1] ? {
+      ...asset, name: intelName, browser_download_url: asset.browser_download_url.replace(names[1], intelName),
+    } : asset) };
+    const sources = renderPackages(data, { ...hashes, [intelName]: intelHash });
+    const cask = sources["Casks/pwragent.rb"];
+    const audit = auditChannels(fixture({ sources, data }));
+    expect(audit.status, JSON.stringify(audit.findings)).toBe("complete");
+    for (const altered of [cask.replace(intelHash, "f".repeat(64)),
+      cask.replace("releases/download/", "releases/latest/download/")]) {
+      const blocked = auditChannels(fixture({ sources: { ...sources, "Casks/pwragent.rb": altered }, data }));
+      expect(blocked.status).toBe("blocked");
+      expect(blocked.findings).toContainEqual(expect.objectContaining({ kind: "drift", asset: intelName }));
+    }
+  });
+
   it("pins source reads to public repository commits and verifies matching current sources without asset requests", () => {
     vi.stubGlobal("fetch", vi.fn(() => { throw new Error("Unexpected asset request"); }));
     const api = fixture();

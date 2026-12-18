@@ -47,6 +47,17 @@ function renderChip(pr: PrSummary, opts: { withStatusPills?: boolean } = {}) {
 }
 
 describe("PrChip", () => {
+  it("splits a repo-prefixed label so the prefix can ellipsize and the number cannot", () => {
+    const pr = basePr({ org: "example-organization-name", repo: "example-repository-with-a-very-long-name", number: 123456 });
+    const { container } = render(<PrChip pr={pr} showRepoPrefix onOpen={vi.fn()} />);
+    const label = container.querySelector(".pr-chip__label")!;
+    expect(label.textContent).toBe("example-organization-name/example-repository-with-a-very-long-name#123456");
+    expect(label.querySelector(".pr-chip__repo")?.textContent)
+      .toBe("example-organization-name/example-repository-with-a-very-long-name");
+    cleanup();
+    expect(renderChip(basePr()).querySelector(".pr-chip__repo")).toBeNull();
+  });
+
   it("is a non-draggable atomic control", () => {
     const chip = renderChip(basePr());
     expect(chip).toHaveAttribute("draggable", "false");
@@ -221,7 +232,9 @@ describe("PrChip", () => {
     // Dot color still reflects checks; draft is a separate affordance.
     expect(chip).toHaveClass("pr-chip--passing");
     expect(chip).toHaveClass("pr-chip--draft");
-    expect(chip.querySelector(".pr-chip__draft-bar")).not.toBeNull();
+    // Draft is the PR's state: the bar centers under the dot and number in
+    // the chip's lead, not across the badges and ✕ beside them.
+    expect(chip.querySelector(".pr-chip__draft-bar")?.parentElement).toHaveClass("pr-chip__lead");
     expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks passing"));
   });
 
@@ -289,8 +302,9 @@ describe("PrChip", () => {
     expect(eye).toHaveAttribute("aria-hidden", "true");
     expect(eye).not.toHaveAttribute("tabindex");
     expect(eye.querySelector("[tabindex], button, [role='button']")).toBeNull();
-    // The eye sits between the number and the detach control.
-    expect(eye.previousElementSibling).toHaveClass("pr-chip__label");
+    // The eye sits between the number (in the chip's lead) and the detach control.
+    expect(eye.previousElementSibling).toHaveClass("pr-chip__lead");
+    expect(eye.previousElementSibling?.querySelector(".pr-chip__label")).not.toBeNull();
 
     // A merge watch and Auto-fix are listed on the card, not drawn on the row.
     rerender(
@@ -483,5 +497,28 @@ describe("PrChip", () => {
     expect(withPills.querySelector(".pr-chip__draft-bar")).toBeNull();
     // The accessible name still reports the full status for screen readers.
     expect(withPills).toHaveAttribute("aria-label", expect.stringContaining("draft · merge conflict"));
+  });
+
+  it("offers Open Artifacts Tab in the context menu for GitHub PRs only", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const githubChip = renderChip(basePr({ number: 5489, url: "https://github.com/pwrdrvr/PwrAgent/pull/5489" }));
+    fireEvent.contextMenu(githubChip);
+    const openArtifacts = screen.getByRole("menuitem", { name: "Open Artifacts Tab" });
+    fireEvent.click(openArtifacts);
+    expect(openSpy).toHaveBeenLastCalledWith(
+      "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+      "_blank",
+      "noopener,noreferrer",
+    );
+
+    cleanup();
+
+    const gitlabChip = renderChip(basePr({
+      provider: "gitlab.com",
+      number: 19,
+      url: "https://gitlab.com/pwrdrvr/PwrAgent/-/merge_requests/19",
+    }));
+    fireEvent.contextMenu(gitlabChip);
+    expect(screen.queryByRole("menuitem", { name: "Open Artifacts Tab" })).toBeNull();
   });
 });

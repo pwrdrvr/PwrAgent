@@ -658,7 +658,7 @@ export async function readCurrentGitBranch(sourcePath: string, signal?: AbortSig
   const head = await probeCurrentGitBranch(sourcePath, signal);
   signal?.throwIfAborted();
   // Git would find no repository either. Skip its launch: on Windows that is
-  // PowerShell plus Git, at thread start and before every turn end.
+  // the Job launcher plus Git, at thread start and before every turn end.
   if (head === NOT_A_GIT_REPOSITORY) return undefined;
   if (head) return head.branch;
   // Git for Windows can hand off to a descendant that still holds the
@@ -666,6 +666,7 @@ export async function readCurrentGitBranch(sourcePath: string, signal?: AbortSig
   const result = await runGitCommand(sourcePath, ["rev-parse", "--abbrev-ref", "HEAD"], {
     ownProcessTree: true,
     signal,
+    purpose: "branch-probe",
   });
   const branch = result.stdout.trim();
   return branch || undefined;

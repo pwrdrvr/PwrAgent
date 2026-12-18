@@ -239,7 +239,7 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("shows active work with an elapsed label without collapsing it", () => {
+  it("anchors active work with an elapsed label at turn start without collapsing it", () => {
     const turn = {
       id: "turn-1",
       status: "in_progress" as const,
@@ -261,13 +261,14 @@ describe("buildTranscriptRenderItems", () => {
     });
 
     expect(items).toEqual([
-      { type: "entry", entry: first },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
-        entries: [activity],
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [first, activity],
         label: "Working for 1m 01s",
       },
     ]);
@@ -296,9 +297,11 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activity],
         label: "Working for 1m 01s",
       },
@@ -346,9 +349,11 @@ describe("buildTranscriptRenderItems", () => {
       { type: "entry", entry: oldFinal },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-2:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activeActivity],
         label: "Working for 1m 01s",
       },
@@ -407,6 +412,48 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it.each([
+    { backend: "acp:opencode", phase: "final" },
+    { backend: "acp:opencode", phase: undefined },
+    { backend: "acp:antigravity", phase: "final" },
+  ] as const)(
+    "keeps the last $backend reply visible across trailing work (phase $phase)",
+    ({ backend, phase }) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const progress = reply("progress", "Checking.", turn, "final");
+      const answer = reply("answer", "Checks passed.", turn, phase);
+      const entries = [progress, tool("read", turn), answer];
+      const visibleReplies = (rows: AppServerThreadEntry[]) =>
+        buildTranscriptRenderItems({ backend, entries: rows })
+          .flatMap(item => item.type === "entry" && item.entry.type === "message" ? [item.entry] : []);
+
+      expect(visibleReplies(entries)).toEqual([answer]);
+      expect(visibleReplies([...entries, tool("late", turn)])).toEqual([answer]);
+    },
+  );
+
+  it.each(["stale turn", "partial", "blank tail"] as const)(
+    "keeps the last readable OpenCode reply when replay has a %s",
+    (shape) => {
+      const turn = completedTurn("turn-1", 233_448);
+      const answer = reply(
+        "answer",
+        "Checks passed.",
+        shape === "stale turn" ? { id: "turn-1", status: "in_progress" } : turn,
+        shape === "partial" ? "partial" : "final",
+      );
+      const entries = [
+        tool("read", turn),
+        answer,
+        tool("late", turn),
+        ...(shape === "blank tail" ? [reply("empty", "  ", turn, "final")] : []),
+      ];
+
+      expect(buildTranscriptRenderItems({ backend: "acp:opencode", entries }))
+        .toContainEqual({ type: "entry", entry: answer });
+    },
+  );
+
   it("folds an ACP turn's mid-turn progress messages even when thoughts carry commentary phase", () => {
     // ACP normalizes thoughts as commentary and every agent_message_chunk as
     // final, so commentary thoughts must not exempt mid-turn progress updates.
@@ -432,11 +479,28 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("folds an interim reply separated from the final answer by only a thought or failed tool", () => {
+  it("groups stale OpenCode tools on both sides of the only completed row", () => {
+    const turn = completedTurn("turn-1", 70_000);
+    const stale = { id: "turn-1", status: "in_progress" as const };
+    const before = tool("before", stale);
+    const answer = reply("answer", "Checks passed.", turn, "final");
+    const after = tool("after", stale);
+
+    expect(buildTranscriptRenderItems({
+      backend: "acp:opencode",
+      entries: [before, answer, after],
+    })).toMatchObject([
+      { type: "workPhaseGroup", entries: [before], label: "Worked for 1m 10s" },
+      { type: "entry", entry: answer },
+      { type: "workPhaseGroup", entries: [after], label: "More work" },
+    ]);
+  });
+
+  it.each(["final", "partial"] as const)("folds progress before a thought or failed tool and a %s answer", (phase) => {
     const turn = completedTurn("turn-1", 70_000);
     const progressBeforeThought = reply("m1", "Checking the result.", turn, "final");
     const thought = commentary("t1", "Reasoning about the next reply.", turn);
-    const afterThought = reply("m2", "Final answer.", turn, "final");
+    const afterThought = reply("m2", "Final answer.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeThought, thought, afterThought],
       backend: "acp:antigravity",
@@ -457,7 +521,7 @@ describe("buildTranscriptRenderItems", () => {
       status: "failed",
       details: [{ id: "call-fail", kind: "command", label: "pnpm test", status: "failed" }],
     };
-    const afterFailure = reply("m4", "Tests failed on line 12.", turn, "final");
+    const afterFailure = reply("m4", "Tests failed on line 12.", turn, phase);
     expect(buildTranscriptRenderItems({
       entries: [progressBeforeFailure, failedCommand, afterFailure],
       backend: "acp:antigravity",
@@ -642,7 +706,7 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("still shows a running Claude turn's replies between tool calls", () => {
+  it("keeps a running Claude turn's replies visible inside one expanded active work group", () => {
     const turn = { id: "turn-1", status: "in_progress" as const, startedAt: 1_000 };
     const first = reply("m1", "Checking the harness.", turn);
     const firstTool = tool("tool-1", turn);
@@ -654,10 +718,15 @@ describe("buildTranscriptRenderItems", () => {
       activeTurnId: "turn-1",
       now: 5_000,
     })).toEqual([
-      { type: "entry", entry: first },
-      { type: "entry", entry: firstTool },
-      { type: "entry", entry: second },
-      { type: "entry", entry: secondTool },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        id: "work:turn-1:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [first, firstTool, second, secondTool],
+        label: "Working · 2 tool updates",
+      },
     ]);
   });
 
@@ -716,7 +785,7 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
-  it("only shows the active elapsed label for bottom-contiguous work", () => {
+  it("anchors the active elapsed group at turn start across interim commentary", () => {
     const turn = {
       id: "turn-1",
       status: "in_progress" as const,
@@ -745,22 +814,81 @@ describe("buildTranscriptRenderItems", () => {
     });
 
     expect(items).toEqual([
-      { type: "entry", entry: firstActivity },
-      { type: "entry", entry: answer },
       {
         type: "workPhaseGroup",
+        active: true,
+        activeLabelSuffix: " · 2 tool updates",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
-        entries: [secondActivity],
-        label: "Working for 1m 01s",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [firstActivity, answer, secondActivity],
+        label: "Working for 1m 01s · 2 tool updates",
+      },
+    ]);
+  });
+
+  it("keeps an active ACP turn's reads and interim replies in one expanded top-anchored group", () => {
+    const turn = {
+      id: "turn-1",
+      status: "in_progress" as const,
+      startedAt: 1_000,
+    };
+    const readA: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-1",
+      summary: "Read factory-ipc.ts",
+      details: [{ id: "d1", kind: "read", label: "Read factory-ipc.ts", path: "/repo/factory-ipc.ts" }],
+      turn,
+    };
+    const readB: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-2",
+      summary: "Read FactoryWindow.tsx",
+      details: [{ id: "d2", kind: "read", label: "Read FactoryWindow.tsx", path: "/repo/FactoryWindow.tsx" }],
+      turn,
+    };
+    const interim = reply("m1", "Examining IPC definitions.", turn, "final");
+    const readC: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-3",
+      summary: "Read package.json",
+      details: [{ id: "d3", kind: "read", label: "Read package.json", path: "/repo/packages/shared/package.json" }],
+      turn,
+    };
+    const readD: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-4",
+      summary: "Read package.json",
+      details: [{ id: "d4", kind: "read", label: "Read package.json", path: "/repo/packages/owner-core/package.json" }],
+      turn,
+    };
+
+    const items = buildTranscriptRenderItems({
+      entries: [readA, readB, interim, readC, readD],
+      backend: "acp:antigravity",
+      activeTurnId: "turn-1",
+      now: 120_000,
+    });
+
+    expect(items).toEqual([
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeLabelSuffix: " · 4 tool updates",
+        activeStartedAt: 1_000,
+        id: "work:turn-1:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [readA, readB, interim, readC, readD],
+        label: "Working for 1m 59s · 4 tool updates",
       },
     ]);
   });
 
   it("keeps the active work group when the turn's total follows it", () => {
     // A turn total always sits at the end of its own turn, including while
-    // the turn is still streaming; the live work above it is still bottom work.
+    // the turn is still streaming; the live work above it stays in one group.
     const turn = {
       id: "turn-1",
       status: "in_progress" as const,
@@ -791,20 +919,21 @@ describe("buildTranscriptRenderItems", () => {
     });
 
     expect(items).toEqual([
-      { type: "entry", entry: first },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
-        entries: [activity],
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [first, activity],
         label: "Working for 1m 01s",
       },
       { type: "entry", entry: usage },
     ]);
   });
 
-  it("does not show an active elapsed label when active work is no longer at the bottom", () => {
+  it("keeps trailing active commentary inside the active group and leaves a streaming final reply below it", () => {
     const turn = {
       id: "turn-1",
       status: "in_progress" as const,
@@ -817,17 +946,225 @@ describe("buildTranscriptRenderItems", () => {
       details: [],
       turn,
     };
-    const answer = commentary("c1", "Interim update.", turn);
+    const interimCommentary = commentary("c1", "Interim update.", turn);
+    const streamingFinal = final("f1", "Streaming final answer.", turn);
 
-    const items = buildTranscriptRenderItems({
-      entries: [activity, answer],
+    expect(buildTranscriptRenderItems({
+      entries: [activity, interimCommentary],
       activeTurnId: "turn-1",
       now: 62_000,
+    })).toEqual([
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeStartedAt: 1_000,
+        id: "work:turn-1:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [activity, interimCommentary],
+        label: "Working for 1m 01s",
+      },
+    ]);
+
+    expect(buildTranscriptRenderItems({
+      entries: [activity, interimCommentary, streamingFinal],
+      activeTurnId: "turn-1",
+      now: 62_000,
+    })).toEqual([
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeStartedAt: 1_000,
+        id: "work:turn-1:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [activity, interimCommentary],
+        label: "Working for 1m 01s",
+      },
+      { type: "entry", entry: streamingFinal },
+    ]);
+  });
+
+  it("regression (PWR-275): matches live and replayed active turns with persisted file edits and commentary", () => {
+    // Shrunk counterexample from the pre-fix live-vs-replay property:
+    // [["fileEdit", "read"], "codex", 62_000] plus a 20m 12s revisit sequence.
+    const startedAt = 1_000;
+    const now = startedAt + (20 * 60 + 12) * 1_000;
+    const turn = { id: "turn-revisit", status: "in_progress" as const, startedAt };
+    const makeEntries = (editId: string, readId: string): AppServerThreadEntry[] => [
+      { type: "message", id: "u-revisit", role: "user", text: "Fix the transcript.", turn },
+      commentary("c-1", "Inspecting transcript grouping.", turn),
+      {
+        type: "activity",
+        id: editId,
+        summary: "Edited 1 file, +4, -2",
+        status: "completed",
+        details: [
+          {
+            id: "d-edit",
+            kind: "write",
+            label: "Update transcript-render-items.ts",
+            path: "/repo/transcript-render-items.ts",
+            fileDiff: { kind: "update", additions: 4, removals: 2, diff: "@@ -1 +1 @@\n-a\n+b\n" },
+          },
+        ],
+        turn,
+      },
+      {
+        type: "reasoning",
+        id: "reason-1",
+        status: "completed",
+        durationMs: 1_500,
+        summary: ["Checking settlement parity."],
+        content: [],
+        turn,
+      },
+      {
+        type: "activity",
+        id: readId,
+        summary: "Read TranscriptList.tsx",
+        status: "completed",
+        details: [{ id: "d-read", kind: "read", label: "Read TranscriptList.tsx", path: "/repo/TranscriptList.tsx" }],
+        turn,
+      },
+    ];
+
+    const liveItems = buildTranscriptRenderItems({
+      entries: makeEntries("live-tools-turn-revisit-1", "live-tools-turn-revisit-2"),
+      backend: "codex",
+      activeTurnId: turn.id,
+      activeTurnStartedAt: startedAt,
+      now,
+    });
+    const replayedItems = buildTranscriptRenderItems({
+      entries: makeEntries("call_edit_1", "call_read_2"),
+      backend: "codex",
+      activeTurnId: turn.id,
+      activeTurnStartedAt: startedAt,
+      now,
+    });
+
+    for (const items of [liveItems, replayedItems]) {
+      expect(items).toHaveLength(2);
+      expect(items[0]).toMatchObject({ type: "entry", entry: { id: "u-revisit" } });
+      expect(items[1]).toMatchObject({
+        type: "workPhaseGroup",
+        id: "work:turn-revisit:active",
+        activeStartedAt: startedAt,
+        activeLabelSuffix: " · 2 tool updates",
+        collapsible: true,
+        defaultExpanded: true,
+        label: "Working for 20m 12s · 2 tool updates",
+      });
+      if (items[1]?.type === "workPhaseGroup") {
+        expect(items[1].entries).toHaveLength(4);
+      }
+    }
+  });
+
+  it("resolves active turn startedAt from later entries when the user entry omits startedAt", () => {
+    const startedAt = 10_000;
+    const now = startedAt + 95_000;
+    const userWithoutStart: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "u-no-start",
+      role: "user",
+      text: "Run checks.",
+      turn: { id: "turn-no-user-start", status: "in_progress" },
+    };
+    const turnWithStart = {
+      id: "turn-no-user-start",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const readA = tool("call_read_a", turnWithStart);
+    const readB = tool("call_read_b", turnWithStart);
+
+    const items = buildTranscriptRenderItems({
+      entries: [userWithoutStart, readA, readB],
+      backend: "codex",
+      activeTurnId: "turn-no-user-start",
+      now,
     });
 
     expect(items).toEqual([
-      { type: "entry", entry: activity },
-      { type: "entry", entry: answer },
+      { type: "entry", entry: userWithoutStart },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeLabelSuffix: " · 2 tool updates",
+        activeStartedAt: startedAt,
+        id: "work:turn-no-user-start:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [readA, readB],
+        label: "Working for 1m 35s · 2 tool updates",
+      },
+    ]);
+  });
+
+  it("does not emit an orphaned More work label under the threshold after a mid-turn steer", () => {
+    const startedAt = 10_000;
+    const turn = {
+      id: "turn-steered-under-60s",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const firstTool = tool("call_1", turn);
+    const midSteer = steer("steer-1", "Also check the other path.", turn);
+    const secondTool = tool("call_2", turn);
+    const thirdTool = tool("call_3", turn);
+
+    const underThreshold = buildTranscriptRenderItems({
+      entries: [firstTool, midSteer, secondTool, thirdTool],
+      backend: "codex",
+      activeTurnId: turn.id,
+      now: startedAt + 10_000,
+    });
+
+    expect(underThreshold).toEqual([
+      { type: "entry", entry: firstTool },
+      { type: "entry", entry: midSteer },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        id: `work:${turn.id}:active:1`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [secondTool, thirdTool],
+        label: "Working · 2 tool updates",
+      },
+    ]);
+
+    // Crossing the 60s threshold promotes the first segment to "Working for ..."
+    // and switches the second segment to "More work" while keeping its id stable.
+    const pastThreshold = buildTranscriptRenderItems({
+      entries: [firstTool, midSteer, secondTool, thirdTool],
+      backend: "codex",
+      activeTurnId: turn.id,
+      now: startedAt + 75_000,
+    });
+    expect(pastThreshold).toEqual([
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeStartedAt: startedAt,
+        id: `work:${turn.id}:active`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [firstTool],
+        label: "Working for 1m 15s",
+      },
+      { type: "entry", entry: midSteer },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        id: `work:${turn.id}:active:1`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [secondTool, thirdTool],
+        label: "More work",
+      },
     ]);
   });
 
@@ -954,6 +1291,7 @@ describe("buildTranscriptRenderItems", () => {
       { type: "entry", entry: startedReview },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         activeVerb: "Reviewing",
         id: "work:turn-review:c1:complete",
@@ -961,6 +1299,90 @@ describe("buildTranscriptRenderItems", () => {
         entries: [first, activity, streaming],
         label: "Reviewing",
       },
+    ]);
+  });
+
+  it("folds a running split-turn review as Reviewing whether outer or inner turn is active", () => {
+    const outerTurn = {
+      id: "turn-review-outer",
+      status: "in_progress" as const,
+      startedAt: 1_000,
+    };
+    const innerTurn = {
+      id: "turn-review-inner",
+      rootTurnId: "turn-review-outer",
+      status: "in_progress" as const,
+    };
+    const startedReview = review("review-start", "Review PR #5081", outerTurn);
+    const activity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "tool-1",
+      summary: "Explored 5 searches · Ran 39 commands",
+      details: [],
+      turn: innerTurn,
+    };
+    const commentaryEntry = commentary("c1", "Inspecting diff.", innerTurn);
+
+    for (const activeTurnId of ["turn-review-outer", "turn-review-inner"]) {
+      const items = buildTranscriptRenderItems({
+        entries: [startedReview, activity, commentaryEntry],
+        activeTurnId,
+        now: 140_000,
+      });
+
+      expect(items, `activeTurnId=${activeTurnId}`).toEqual([
+        { type: "entry", entry: startedReview },
+        {
+          type: "workPhaseGroup",
+          active: true,
+          activeStartedAt: 1_000,
+          activeVerb: "Reviewing",
+          id: "work:turn-review-inner:tool-1:complete",
+          collapsible: true,
+          entries: [activity, commentaryEntry],
+          label: "Reviewing",
+        },
+      ]);
+    }
+  });
+
+  it("labels a completed split-turn review work group as Reviewed and folds replies before the result card", () => {
+    const outerDone = completedTurn("turn-review-outer", 90_000);
+    const innerDone = {
+      ...completedTurn("turn-review-inner", 90_000)!,
+      rootTurnId: "turn-review-outer",
+    };
+    const startedReview = review("review-start", "Review PR #5081", outerDone);
+    const activity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "tool-1",
+      summary: "Ran 39 commands",
+      details: [],
+      turn: innerDone,
+    };
+    const replyBetween: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "m1",
+      role: "assistant",
+      text: "Summarizing findings.",
+      turn: innerDone,
+    };
+    const resultReview = review("review-result", "Findings", outerDone);
+
+    const items = buildTranscriptRenderItems({
+      entries: [startedReview, activity, replyBetween, resultReview],
+    });
+
+    expect(items).toEqual([
+      { type: "entry", entry: startedReview },
+      {
+        type: "workPhaseGroup",
+        id: "work:turn-review-inner:tool-1:complete",
+        collapsible: true,
+        entries: [activity, replyBetween],
+        label: "Reviewed for 1m 30s",
+      },
+      { type: "entry", entry: resultReview },
     ]);
   });
 
@@ -1382,6 +1804,19 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it("groups adjacent commentary on each side of a protocol hook without turn metadata", () => {
+    const before = [commentary("a", "First draft."), commentary("b", "Checking.")];
+    const after = [commentary("c", "Revising."), commentary("d", "Verified.")];
+    const hook: AppServerThreadActivityEntry = {
+      id: "revision", type: "activity", hookPrompt: true, summary: "Hook prompt", details: [],
+    };
+    expect(buildTranscriptRenderItems({ entries: [...before, hook, ...after] })).toMatchObject([
+      { type: "workPhaseGroup", entries: before },
+      { type: "entry", entry: hook },
+      { type: "workPhaseGroup", entries: after },
+    ]);
+  });
+
   it("only collapses consecutive commentary in the fallback path", () => {
     const first = commentary("c1", "First scan.");
     const answer = final("f1", "Interim answer.");
@@ -1628,6 +2063,156 @@ describe("buildTranscriptRenderItems", () => {
 
     expect(group).toMatchObject({ type: "workPhaseGroup", entries: work });
     expect(group).not.toHaveProperty("defaultExpanded");
+  });
+
+  it("treats rich Browser Use activities as completed-turn work in backward classification", () => {
+    const turn = completedTurn("turn-browser-backward", 20_000);
+    const browser: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-browser",
+      summary: "Browsed example.com",
+      status: "completed",
+      turn,
+      details: [
+        {
+          id: "call-1",
+          kind: "command",
+          label: "Inspect page",
+          status: "completed",
+          browserUse: { backend: "iab", browserId: "iab", url: "https://example.com/" },
+        },
+      ],
+    };
+
+    // Case 1: unphased assistant reply before a rich Browser Use card folds as an interim reply.
+    const unphased = reply("r-interim", "Checking the page now.", turn);
+    const answer = reply("r-final", "Verified the heading.", turn);
+    const withInterim = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [unphased, browser, answer],
+    });
+    expect(withInterim).toEqual([
+      expect.objectContaining({ type: "workPhaseGroup", entries: [unphased] }),
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "activity-browser" }) }),
+      { type: "entry", entry: answer },
+    ]);
+
+    // Case 2: a pre-browser live-diff-* activity is not misclassified as a trailing diff.
+    const preDiff: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "live-diff-1",
+      summary: "Edited app.tsx",
+      status: "completed",
+      turn,
+      details: [
+        {
+          id: "diff-1",
+          kind: "write",
+          label: "Updated app.tsx",
+          path: "src/app.tsx",
+          status: "completed",
+          fileDiff: { kind: "update", diff: "@@ -1 +1 @@\n-a\n+b\n", additions: 1, removals: 1 },
+        },
+      ],
+    };
+    const withPreDiff = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [preDiff, browser],
+    });
+    expect(withPreDiff).toEqual([
+      expect.objectContaining({ type: "workPhaseGroup", entries: [preDiff] }),
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "activity-browser" }) }),
+    ]);
+  });
+
+  it("keeps standalone reasoning, denied Guardian reviews, and imageGeneration visible at top level while folding reasoning with tools into one work group", () => {
+    const turn = completedTurn("turn-codex-prd02", 4_000);
+    const reasoningEntry: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "reason-standalone",
+      status: "completed",
+      durationMs: 2_000,
+      summary: ["Checking icon dimensions."],
+      content: [],
+      turn,
+    };
+    const guardianEntry: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "guardian-denied-1",
+      summary: "Auto review: Denied",
+      tone: "warning",
+      status: "failed",
+      details: [
+        {
+          id: "rev-1",
+          kind: "command",
+          label: "Auto review: Denied",
+          status: "failed",
+          guardianReview: {
+            reviewId: "rev-1",
+            threadId: "thread-1",
+            status: "denied",
+            actionSummary: "npm publish",
+          },
+        },
+      ],
+      turn,
+    };
+    const imageEntry: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "image-gen-1",
+      summary: "Generated image",
+      status: "completed",
+      details: [
+        {
+          id: "img-1",
+          kind: "command",
+          label: "Generated image",
+          status: "completed",
+          imageGeneration: {
+            status: "completed",
+            revisedPrompt: "Copper icon",
+            transparentBackground: true,
+          },
+        },
+      ],
+      turn,
+    };
+
+    // Standalone reasoning + denied Guardian + imageGeneration: no empty work group.
+    const standaloneItems = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [
+        { type: "message", id: "u-1", role: "user", text: "Generate an icon", turn },
+        reasoningEntry,
+        guardianEntry,
+        imageEntry,
+        final("a-1", "Done.", turn),
+      ],
+    });
+    expect(standaloneItems.map((item) => item.type)).toEqual([
+      "entry",
+      "entry",
+      "entry",
+      "entry",
+      "entry",
+    ]);
+
+    // Reasoning paired with concrete tool work stays inside one unified work group.
+    const withTools = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [
+        { type: "message", id: "u-2", role: "user", text: "Inspect and edit", turn },
+        reasoningEntry,
+        tool("tool-1", turn),
+        final("a-2", "Done.", turn),
+      ],
+    });
+    expect(withTools).toEqual([
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "u-2" }) }),
+      expect.objectContaining({ type: "workPhaseGroup", entries: [reasoningEntry, expect.objectContaining({ id: "tool-1" })] }),
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "a-2" }) }),
+    ]);
   });
 });
 

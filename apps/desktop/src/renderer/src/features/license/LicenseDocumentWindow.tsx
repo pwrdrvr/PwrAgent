@@ -5,6 +5,7 @@ import type {
 } from "../../../../shared/app-metadata";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 function currentDocumentKind(): AppLicenseDocumentKind {
   return window.location.hash.replace(/^#/, "") === "license"
@@ -56,7 +57,7 @@ export function LicenseDocumentWindow() {
 
   return (
     <div className="document-window">
-      <section aria-label={`PwrAgent ${title}`} className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -67,6 +68,7 @@ export function LicenseDocumentWindow() {
             <span className="activity-titlebar__current">{title}</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
         <main className="document-window__content">
           <article className="document-window__body">
@@ -81,7 +83,7 @@ export function LicenseDocumentWindow() {
             )}
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

@@ -1,6 +1,7 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -9,12 +10,16 @@ import {
 } from "@pwragent/shared/pending-request-response";
 import { deriveInboxState } from "@pwragent/shared/inbox";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
-import { AcpAgentClient, resolveAntigravityMcpToolTarget } from "../acp/acp-client";
+import { AcpAgentClient, AcpSessionTransferBusyError, resolveAntigravityMcpToolTarget } from "../acp/acp-client";
+import { buildOpenCodeSessionPluginSource, OPENCODE_PROMPT_ID_META, OPENCODE_SESSION_SIGNAL_METHOD } from "../acp/opencode-session-plugin";
 import { pwragentToolSkipsAgentApproval } from "../app-server/acp-host-tool-approval";
+import { acpLiveUpdateNotifications } from "../acp/acp-live-notifications";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createAcpPromptSettlement } from "./fixtures/acp-prompt-settlement";
 import {
   openInMemoryStateDb,
@@ -24,6 +29,11 @@ import {
 let tempDir: string;
 let stateDb: StateDb;
 let store: AcpSessionStore;
+
+function openCodePromptIds(transport: FakeAcpAgentTransport) {
+  return transport.requests.flatMap(({ method, params }) => method === "session/prompt"
+    ? [(params?._meta as Record<string, unknown> | undefined)?.[OPENCODE_PROMPT_ID_META]] : []);
+}
 
 beforeEach(() => {
   tempDir = mkdtempSync(path.join(os.tmpdir(), "pwragent-acp-client-"));
@@ -297,6 +307,153 @@ describe("AcpAgentClient", () => {
       await client.dispose();
     },
   );
+  it("publishes a changed Grok wire model menu once without selecting a thread model", async () => {
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: {}, _meta: {
+        grokShell: true, modelState: { currentModelId: "initial", availableModels: [{ modelId: "initial" }] },
+      } },
+      "session/new": { sessionId: "grok-wire", models: { currentModelId: "a", availableModels: [{ modelId: "a" }] } },
+    });
+    const onRuntimeCapabilities = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRuntimeCapabilities });
+    try {
+      await client.initialize();
+      expect(onRuntimeCapabilities).toHaveBeenCalledWith(expect.objectContaining({
+        runtimeCapabilities: expect.objectContaining({
+          models: { currentModelId: "initial", availableModels: [expect.objectContaining({ id: "initial" })] },
+        }),
+      }));
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const prior = store.getSession("acp:grok", sessionId)?.acpRuntime;
+      onRuntimeCapabilities.mockClear();
+      const menu = {
+        currentModelId: "b",
+        availableModels: [{ modelId: "b", name: "B", _meta: { totalContextTokens: 128000 } }],
+      };
+      for (let i = 0; i < 32; i++) transport.emitNotification("_x.ai/models/update", menu);
+      expect(onRuntimeCapabilities).toHaveBeenCalledTimes(1);
+      expect(onRuntimeCapabilities.mock.calls[0]?.[0]).toMatchObject({
+        runtimeCapabilities: { models: { currentModelId: "b", availableModels: [{ id: "b", contextWindow: 128000 }] } },
+      });
+      expect(store.getSession("acp:grok", sessionId)?.acpRuntime).toEqual(prior);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("keeps each Grok wire task's terminal outcome across late and duplicate frames", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const emit = (kind: string, fields: Record<string, unknown>) => transport.emitNotification(`_x.ai/${kind}`, {
+        sessionId, update: { sessionUpdate: kind, ...fields },
+      });
+      // Captured Grok 1.0.104 sends the result after session/prompt returns.
+      for (const [id, exit, killed, status] of [
+        ["failed-cmd", 7, false, "failed"], [42, 0, false, "completed"], ["killed-cmd", null, true, "cancelled"],
+      ] as const) {
+        const start = { task_id: id, description: "Check", command: "sleep 4" };
+        const end = { task_snapshot: { ...start, exit_code: exit, explicitly_killed: killed, completed: true, output: "" } };
+        let hydratedId: string | undefined;
+        if (!killed) {
+          emit("task_backgrounded", start);
+          const hydrated = client.readReplay(sessionId).entries.find((entry) => entry.id === `acp-task:${sessionId}:${id}`);
+          hydratedId = hydrated?.type === "activity" ? hydrated.details[0]?.id : undefined;
+        }
+        emit("task_completed", end);
+        if (!killed) {
+          const completion = onSessionUpdate.mock.calls.at(-1)?.[0];
+          expect(acpLiveUpdateNotifications({ threadId: sessionId, ...completion })).toMatchObject([{
+            method: "item/completed", params: { item: { id: hydratedId, status } },
+          }]);
+        }
+        emit("task_completed", end);
+        emit("task_backgrounded", start);
+        const key = `acp-task:${sessionId}:${id}`;
+        expect(client.readReplay(sessionId).entries.filter(entry => entry.id === key)).toMatchObject([
+          { type: "activity", summary: "Check", status },
+        ]);
+        expect(onSessionUpdate.mock.calls.flatMap(([event]) =>
+          event.vendorTaskActivity?.id === key ? [event.vendorTaskActivity.status] : [],
+        )).toEqual(killed ? [status] : ["in_progress", status]);
+      }
+      emit("task_completed", { task_snapshot: { completed: true } });
+      expect(client.readReplay(sessionId).entries.some(entry => entry.id.endsWith(":default"))).toBe(false);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("owns each native Grok prompt once across duplicate starts, chunks and completions", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const promptId = "task-completed-job";
+      const start = () => transport.emitNotification("_x.ai/queue/changed", {
+        sessionId, entries: [], runningKind: "prompt", runningPromptId: promptId,
+      });
+      const chunk = (eventId: string) => transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ha" },
+      }, { promptId, eventId });
+      const end = () => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "turn_completed", prompt_id: promptId, stop_reason: "end_turn" },
+      });
+      start();
+      start();
+      expect(client.hasActiveTurns()).toBe(true);
+      expect(() => client.startPrompt({ sessionId, prompt: "operator" })).toThrow(/already active/);
+      chunk("event-one");
+      chunk("event-one");
+      chunk("event-two");
+      end();
+      end();
+      start();
+      chunk("event-one");
+      expect(client.hasActiveTurns()).toBe(false);
+      expect(client.readReplay(sessionId).entries.filter(row => row.type === "message" && row.role === "assistant")).toMatchObject([
+        { text: "haha", turn: { id: promptId, status: "completed" } },
+      ]);
+      expect(onSessionUpdate.mock.calls.filter(([e]) => e.update.kind === "turn_finished")).toHaveLength(1);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("replays Grok's extension envelope onto the original task without publishing a live finish", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const emit = (sessionUpdate: string, fields: Record<string, unknown>, at: number) => {
+        transport.emitNotification("_x.ai/session/update", {
+          sessionId, update: { sessionUpdate, ...fields }, _meta: { agentTimestampMs: 1_790_000_000_000 + at, isReplay: true },
+        });
+      };
+      const prompt = (turnId: string) => transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "pwragent_user_prompt", turnId, text: "Run the check",
+      });
+      prompt("first");
+      emit("task_backgrounded", { task_id: "job", description: "Check" }, 1000);
+      emit("turn_completed", { stop_reason: "end_turn" }, 2000);
+      prompt("second");
+      emit("task_completed", { task_snapshot: { task_id: "job", description: "Check", exit_code: 7, completed: true } }, 3000);
+      const entries = client.readReplay(sessionId).entries.filter(entry => entry.id === `acp-task:${sessionId}:job`);
+      expect(entries).toMatchObject([{ status: "failed", createdAt: 1_790_000_001_000, turn: { id: "first", status: "completed" } }]);
+      expect(onSessionUpdate.mock.calls.filter(([event]) => event.vendorTaskActivity).map(([event]) => event.fromSessionLoad))
+        .toEqual([true, true]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("rejects unsupported Grok steering before sending the extension RPC", async () => {
     const transport = new FakeAcpAgentTransport({
       "_x.ai/session/steer": { result: { delivery: "currentTurn" } },
@@ -317,14 +474,100 @@ describe("AcpAgentClient", () => {
     }
   });
 
-  it("sends Grok steering and workflow-budget extension payloads", async () => {
+  it("keeps Grok shell commands in the native runner across ACP negotiation and fallback", async () => {
+    const transport = new class extends FakeAcpAgentTransport {
+      override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        const result = await super.request(method, params);
+        if (method === "initialize" && params?.protocolVersion === 2) {
+          throw new Error("Unsupported protocol version 2");
+        }
+        return result;
+      }
+    }();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const requests = transport.requests.filter(({ method }) => method === "initialize");
+      expect(requests.map(({ params }) => params?.protocolVersion)).toEqual([2, 1]);
+      for (const { params } of requests) {
+        expect(params?.clientCapabilities).toMatchObject({ terminal: false });
+        expect(params?.capabilities ?? {}).not.toHaveProperty("terminal");
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("sends Grok _x.ai/interject steering payloads and initialize clientType metadata", async () => {
     const transport = new FakeAcpAgentTransport({
       "session/new": { sessionId: "grok-session" },
-      "_x.ai/session/steer": {
-        result: { status: "queued", delivery: "currentTurn" },
+      "_x.ai/interject": {
+        result: { status: "queued" },
       },
-      "_x.ai/session/workflow_budget": {
-        result: { defaultAgentBudget: 64, maxAgentBudget: 256 },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      supportsTurnSteering: true,
+      store,
+      transport,
+    });
+    await client.initialize();
+    const initRequest = transport.requests.find((request) => request.method === "initialize");
+    expect(initRequest?.params).toMatchObject({
+      _meta: { clientType: "extension" },
+    });
+
+    const session = await client.startSession({
+      executionMode: "default",
+      mcpServers: "none",
+    });
+
+    // Text-only interject omits `content`.
+    await expect(client.steerSession({
+      sessionId: session.sessionId,
+      text: "Add berries",
+      content: [{ type: "text", text: "Add berries" }],
+      interjectionId: "steer-1",
+    })).resolves.toEqual({ delivery: "currentTurn" });
+
+    // Interject with images sends only image blocks in `content`.
+    await expect(client.steerSession({
+      sessionId: session.sessionId,
+      text: "Use this layout",
+      content: [
+        { type: "text", text: "Use this layout" },
+        { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ],
+      interjectionId: "steer-2",
+    })).resolves.toEqual({ delivery: "currentTurn" });
+
+    expect(transport.requests.slice(-2)).toEqual([
+      {
+        method: "_x.ai/interject",
+        params: {
+          sessionId: "grok-session",
+          text: "Add berries",
+        },
+        timeoutMs: 20_000,
+      },
+      {
+        method: "_x.ai/interject",
+        params: {
+          sessionId: "grok-session",
+          text: "Use this layout",
+          content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+        },
+        timeoutMs: 20_000,
+      },
+    ]);
+    await client.dispose();
+  });
+
+  it("rejects Grok _x.ai/interject when the agent does not queue it", async () => {
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId: "grok-session" },
+      "_x.ai/interject": {
+        result: { status: "ignored" },
       },
     });
     const client = new AcpAgentClient({
@@ -341,37 +584,102 @@ describe("AcpAgentClient", () => {
 
     await expect(client.steerSession({
       sessionId: session.sessionId,
-      text: "Add berries",
-      content: [{ type: "text", text: "Add berries" }],
-      interjectionId: "steer-1",
-    })).resolves.toEqual({ delivery: "currentTurn" });
-    await expect(client.configureWorkflowBudget({
-      sessionId: session.sessionId,
-      defaultAgentBudget: 64,
-      maxAgentBudget: 256,
-    })).resolves.toEqual({ defaultAgentBudget: 64, maxAgentBudget: 256 });
+      text: "Too late",
+      content: [{ type: "text", text: "Too late" }],
+      interjectionId: "steer-rejected",
+    })).rejects.toThrow("Grok did not queue the interjection");
+    await client.dispose();
+  });
 
-    expect(transport.requests.slice(-2)).toEqual([
-      {
-        method: "_x.ai/session/steer",
-        params: {
-          sessionId: "grok-session",
-          text: "Add berries",
-          interjectionId: "steer-1",
-          content: [{ type: "text", text: "Add berries" }],
-        },
-        timeoutMs: 20_000,
+  it("separates Antigravity's in-flight generation, compaction request, and continuation context reports", async () => {
+    const prompts: Array<ReturnType<typeof Promise.withResolvers<unknown>>> = [];
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.18" } },
+    });
+    const request = transport.request.bind(transport);
+    transport.request = async (method, params, timeout) => {
+      if (method !== "session/prompt") return await request(method, params, timeout);
+      const deferred = Promise.withResolvers<unknown>();
+      prompts.push(deferred);
+      return deferred.promise;
+    };
+    const updates: Array<{ used: unknown; source: unknown; turnId: unknown }> = [];
+    const finishes: Array<{ compacted: unknown; usage: unknown }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", store, transport,
+      onSessionUpdate: (event) => {
+        if (event.update.sessionUpdate === "usage_update") {
+          updates.push({ used: event.update.used, source: event.contextUsageSource, turnId: event.turnId });
+        }
+        if (event.update.kind === "turn_finished") {
+          finishes.push({ compacted: event.completedAcpCompactionRequest, usage: event.update.usage });
+        }
       },
-      {
-        method: "_x.ai/session/workflow_budget",
-        params: {
-          sessionId: "grok-session",
-          defaultAgentBudget: 64,
-          maxAgentBudget: 256,
-        },
-        timeoutMs: 20_000,
-      },
-    ]);
+    });
+    async function start(turnId: string) {
+      await client.startPrompt({ sessionId: "session-1", prompt: "Write about gardening.", turnId });
+    }
+    function report(used: number) {
+      transport.emitSessionUpdate("session-1", { sessionUpdate: "usage_update", used, size: 1_048_576 });
+    }
+    try {
+      await client.initialize();
+      await client.startSession({ cwd: "/repo", executionMode: "default", mcpServers: "none" });
+      report(0);
+      await start("turn-1");
+      const steer = client.steerSession({ sessionId: "session-1", text: "/compact",
+        content: [{ type: "text", text: "/compact" }], interjectionId: "compaction" });
+      await vi.waitFor(() => expect(prompts).toHaveLength(2));
+      prompts[0]!.resolve({ stopReason: "end_turn" });
+      report(37_205);
+      report(38_745);
+      report(38_745);
+      prompts[1]!.resolve({ stopReason: "end_turn", usage: { totalTokens: 75_950 } });
+      await expect(steer).resolves.toEqual({ delivery: "currentTurn" });
+      await vi.waitFor(() => expect(finishes).toHaveLength(1));
+      expect(updates).toEqual([
+        { used: 0, source: "session", turnId: undefined },
+        { used: 37_205, source: undefined, turnId: "turn-1" },
+        { used: 38_745, source: "compaction", turnId: "turn-1" },
+      ]);
+      expect(finishes[0]).toEqual({ compacted: true, usage: { totalTokens: 75_950 } });
+      await start("turn-2");
+      transport.emitSessionUpdate("session-1", {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." },
+      });
+      report(13_383);
+      prompts[2]!.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(finishes).toHaveLength(2));
+      expect(updates.at(-1)).toEqual({ used: 13_383, source: undefined, turnId: "turn-2" });
+      expect(finishes[1]?.compacted).toBeUndefined();
+
+      // Replacing /compact must flush its summary and start a clean ordinary generation.
+      await client.startPrompt({ sessionId: "session-1", prompt: "/compact",
+        turnId: "turn-3", isCompactCommand: true });
+      const replacement = client.steerSession({ sessionId: "session-1", text: "Keep gardening.",
+        content: [{ type: "text", text: "Keep gardening." }], interjectionId: "replace-compact" });
+      await vi.waitFor(() => expect(prompts).toHaveLength(5));
+      report(39_000);
+      prompts[3]!.resolve({ stopReason: "end_turn" });
+      // Wait for the detached response's handler to observe the handoff.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      transport.emitSessionUpdate("session-1", {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Continuing." },
+      });
+      await expect(replacement).resolves.toEqual({ delivery: "currentTurn" });
+      report(15_000);
+      report(16_000);
+      prompts[4]!.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(finishes).toHaveLength(3));
+      expect(updates.slice(-3)).toEqual([
+        { used: 39_000, source: "compaction", turnId: "turn-3" },
+        { used: 15_000, source: undefined, turnId: "turn-3" },
+        { used: 16_000, source: undefined, turnId: "turn-3" },
+      ]);
+      expect(finishes[2]?.compacted).toBeUndefined();
+    } finally {
+      await client.dispose();
+    }
   });
 
   it("steers an active Antigravity turn via overlapping session/prompt handoff", async () => {
@@ -468,10 +776,16 @@ describe("AcpAgentClient", () => {
     const replay = client.readReplay(session.sessionId);
     expect(replay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
 
     // Rollout history reproduces the steered user message on a fresh client.
     await client.dispose();
@@ -487,10 +801,16 @@ describe("AcpAgentClient", () => {
     );
     expect(restoredReplay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(restoredReplay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
     await restoredClient.dispose();
   });
 
@@ -827,12 +1147,19 @@ describe("AcpAgentClient", () => {
       thoughtTokens: 154,
       totalTokens: 45_074,
     });
-    expect(client.readReplay(session.sessionId).messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
+    const replay = client.readReplay(session.sessionId);
+    expect(replay.messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
       { role: "user", text: "Inspect CPU resource checkouts." },
-      { role: "assistant", text: "Checking resource checkout files..." },
       { role: "user", text: "Check what is asking for 16 CPUs too." },
       { role: "assistant", text: "MANGO" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Checking resource checkout files..."],
+      }),
+    );
     await client.dispose();
   });
 
@@ -1194,21 +1521,46 @@ describe("AcpAgentClient", () => {
       "session/prompt",
     ]);
     expect(transport.requests[0]?.params).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
       clientCapabilities: {
         auth: {
           terminal: false,
         },
         elicitation: {
           form: {},
+          url: {},
         },
         fs: {
-          readTextFile: false,
-          writeTextFile: false,
+          readTextFile: true,
+          writeTextFile: true,
         },
-        terminal: false,
+        terminal: true,
+        session: {
+          compaction: {},
+          notices: {},
+        },
       },
       clientInfo: {
+        name: "pwragent",
+        title: "PwrAgent",
+        version: "0.0.0",
+      },
+      capabilities: {
+        elicitation: {
+          form: {},
+          url: {},
+        },
+        fs: {
+          readTextFile: {},
+          writeTextFile: {},
+        },
+        terminal: {},
+        session: {
+          compaction: {},
+          notices: {},
+        },
+      },
+      info: {
         name: "pwragent",
         title: "PwrAgent",
         version: "0.0.0",
@@ -1313,6 +1665,32 @@ describe("AcpAgentClient", () => {
     expect(sessionUpdates).toContain("agent_message_chunk");
     expect(client.hasActiveTurns()).toBe(false);
     expect(transport.requests[2]?.timeoutMs).toBe(2_147_483_647);
+  });
+
+  it("keeps an Antigravity diagnostic in the rollout and out of SQLite session metadata", async () => {
+    const backendId = "acp:antigravity";
+    const warning = "⚠ INVALID_ARGUMENT (code 400): private diagnostic from the assistant stream";
+    const transport = new FakeAcpAgentTransport({ "session/prompt": { stopReason: "end_turn" } });
+    const rolloutStore = new AcpRolloutStore(tempDir);
+    const client = new AcpAgentClient({ backendId, store, transport, rolloutStore });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const { sessionId } = session;
+      const reply = client.prompt({ sessionId, prompt: "Inspect changes" });
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning },
+      });
+      await expect(reply).rejects.toThrow(warning);
+      expect(rolloutStore.readUpdates(session).at(-1)?.update).toMatchObject({
+        kind: "pwragent_turn_failed", error: warning,
+      });
+      const metadata = store.getSession(backendId, sessionId);
+      expect(JSON.stringify(metadata)).not.toContain("private diagnostic");
+      expect(metadata?.lastError).toBe("Antigravity reported an API error.");
+    } finally {
+      await client.dispose();
+    }
   });
 
   it("sends control prompts without recording transcript updates", async () => {
@@ -2176,6 +2554,77 @@ describe("AcpAgentClient", () => {
     await expect(transport.emitRequest("x.ai/ask_user_question", request, 1)).resolves.toEqual({ outcome: "cancelled" });
   });
 
+  it("resolves Antigravity MCP approvals only through the session's HTTP registration", async () => {
+    const transport = Object.assign(new FakeAcpAgentTransport(), { antigravityPlain: true });
+    const cwd = path.resolve("/repo");
+    const onRequest = vi.fn(() => ({ decision: "decline" }));
+    const approves = vi.fn(async () => true);
+    const release = vi.fn();
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport, onRequest,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/session", headers: [] }],
+        hostApprovesToolCall: approves,
+        releaseSessionRegistration: release,
+      }),
+    });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd, executionMode: "default" });
+      const configs = transport.requests.find(({ method }) => method === "session/new")?.params?.mcpServers as Array<{ name: string }>;
+      const own = `mcp_${configs[0]!.name}_list_ci_runs`;
+      const approve = async (
+        name: string, title = `Run ${name}`, fields: Record<string, unknown> = {},
+      ) => await transport.emitRequest("session/request_permission", {
+        sessionId: session.sessionId,
+        toolCall: { toolCallId: "tool", kind: "other", name, title, status: "pending", ...fields },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      }, 1);
+      await expect(approve(own)).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      await expect(approve("mcp_pwragent-s-0000000000000000_list_ci_runs")).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      expect((await approve("mcp_pwragent_list_ci_runs", `Run ${own}`))).not.toEqual({
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "list_ci_runs", undefined);
+      approves.mockClear();
+      const alias = configs[0]!.name;
+      const args = { query: "read_tool_guide", limit: 1 };
+      for (const server of [alias, "pwragent-s-0000000000000000", "pwragent"]) {
+        for (const consistent of [true, false]) {
+          const rawInput = { ServerName: server, ToolName: "tool_search", Arguments: args };
+          const result = await approve("call_mcp_tool", "MCP Tool tool_search", {
+            kind: "execute", rawInput, args: consistent ? rawInput : { ...rawInput, Arguments: {} },
+          });
+          expect(result).toEqual({ outcome: server === alias && consistent
+            ? { outcome: "selected", optionId: "allow" } : { outcome: "cancelled" } });
+        }
+      }
+      const valid = { ServerName: alias, ToolName: "tool_search", Arguments: args };
+      for (const rawInput of [
+        undefined, { ...valid, ServerName: null }, { ...valid, ToolName: 0 },
+        { ...valid, ToolName: "tool search" }, { ...valid, Arguments: [] },
+      ]) {
+        await expect(approve("call_mcp_tool", "MCP Tool tool_search", {
+          kind: "execute", rawInput, args: rawInput,
+        })).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      }
+      // A native server outside PwrAgent's namespace still gets its own operator decision.
+      expect(onRequest).toHaveBeenCalledTimes(1);
+      const other = { ...valid, ServerName: "orchard" };
+      await expect(approve("call_mcp_tool", "MCP Tool tool_search", {
+        kind: "execute", rawInput: other, args: other,
+      })).resolves.toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+      expect(onRequest).toHaveBeenCalledTimes(2);
+      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "tool_search", args);
+    } finally {
+      await client.dispose();
+    }
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it("declines an ACP elicitation it cannot show without asking the operator", async () => {
     const transport = new FakeAcpAgentTransport();
     const onRequest = vi.fn((_request: AppServerPendingRequestNotification): unknown => ({ action: "accept" }));
@@ -2241,10 +2690,11 @@ describe("AcpAgentClient", () => {
       { name: "merge_pull_request", annotations: { readOnlyHint: false, destructiveHint: true } },
       { name: "call_mcp_tool", annotations: { readOnlyHint: false } },
       { name: "add_todo", annotations: { readOnlyHint: false } },
+      { name: "mutate_thread", annotations: { readOnlyHint: false } },
       { name: "purge_cache", annotations: { readOnlyHint: true, destructiveHint: true } },
     ];
-    // Model: the gateway and forge cards decide these calls, or they only read.
-    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool"]);
+    // Model: the gateway, forge, and current-thread to-do tools are decided by PwrAgent, or they only read.
+    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool", "add_todo"]);
     const reportedNames = [
       ...ownTools.map((tool) => `mcp_pwragent_${tool.name}`),
       "mcp_pwragent_unlisted",
@@ -2257,6 +2707,7 @@ describe("AcpAgentClient", () => {
       fc.boolean(),
       fc.array(fc.record({
         name: fc.constantFrom(...reportedNames),
+        lazy: fc.boolean(),
         choice: fc.constantFrom<Choice>("accept", "accept_for_session", "decline"),
       }), { minLength: 1, maxLength: 12 }),
       async (withCollidingServer, calls) => {
@@ -2291,16 +2742,20 @@ describe("AcpAgentClient", () => {
         for (const [index, call] of calls.entries()) {
           choice = call.choice;
           const askedBefore = asked.length;
+          const ownTool = call.name.replace(/^mcp_pwragent_/u, "");
+          const rawInput = { ServerName: "pwragent", ToolName: ownTool, Arguments: {} };
+          const wire = call.lazy && call.name.startsWith("mcp_pwragent_")
+            ? { kind: "execute", name: "call_mcp_tool", rawInput, args: rawInput }
+            : { kind: "other", name: call.name };
           const outcome = await transport.emitRequest("session/request_permission", {
             sessionId: session.sessionId,
-            toolCall: { toolCallId: `tool-${index}`, kind: "other", name: call.name, status: "pending" },
+            toolCall: { toolCallId: `tool-${index}`, ...wire, status: "pending" },
             options: [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "deny", name: "Deny", kind: "reject_once" },
             ],
           }, index + 1);
           const ambiguous = withCollidingServer && call.name === "mcp_pwragent_list_ci_runs";
-          const ownTool = call.name.replace(/^mcp_pwragent_/u, "");
           const answeredByPwrAgent = granted.has(call.name)
             || (!ambiguous && call.name.startsWith("mcp_pwragent_") && decidedByPwrAgent.has(ownTool));
           if (answeredByPwrAgent) {
@@ -2309,8 +2764,8 @@ describe("AcpAgentClient", () => {
             continue;
           }
           expect(asked).toHaveLength(askedBefore + 1);
-          const expectedGrantLabel = call.name === "mcp_pwragent_add_todo"
-            ? "Allow add_todo for this conversation"
+          const expectedGrantLabel = call.name === "mcp_pwragent_mutate_thread"
+            ? "Allow mutate_thread for this conversation"
             : call.name === "mcp_pwragent_purge_cache"
               ? "Allow purge_cache for this conversation"
               : call.name === "mcp_pwragent_unlisted"
@@ -2389,6 +2844,46 @@ describe("AcpAgentClient", () => {
     }), { numRuns: 10 });
   });
 
+  it.each(["pwragent", "external"])("never grants the native lazy dispatcher for %s", async (server) => {
+    const transport = Object.assign(new FakeAcpAgentTransport(), { antigravityPlain: true });
+    const cwd = path.resolve("/repo");
+    const onRequest = vi.fn((request: AppServerPendingRequestNotification) => {
+      const actions = buildPendingRequestActions(request);
+      const grant = actions.find((action) => action.decision === "accept_for_session");
+      const once = actions.find((action) => action.decision === "accept")!;
+      return buildPendingRequestResponse(request, grant ?? once);
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport, onRequest,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/session", headers: [] }],
+        releaseSessionRegistration: vi.fn(),
+      }),
+    });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      const configs = transport.requests.find(({ method }) => method === "session/new")?.params?.mcpServers as Array<{ name: string }>;
+      const serverName = server === "pwragent" ? configs[0]!.name : server;
+      for (const [index, toolName] of ["write_file", "write_file", "move_file"].entries()) {
+        const rawInput = { ServerName: serverName, ToolName: toolName, Arguments: { path: "notes" } };
+        const outcome = await transport.emitRequest("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: String(index), kind: "execute", name: "call_mcp_tool", args: rawInput, rawInput },
+          options: [
+            { optionId: "once", name: "Allow", kind: "allow_once" },
+            { optionId: "dispatcher", name: "Always allow", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        }, index + 1);
+        expect(outcome).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+      }
+      expect(onRequest).toHaveBeenCalledTimes(server === "pwragent" ? 2 : 3);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("keeps Antigravity's own allow-always choice instead of a thread grant", async () => {
     const transport = new FakeAcpAgentTransport();
     const onRequest = vi.fn((request: AppServerPendingRequestNotification) => {
@@ -2452,6 +2947,93 @@ describe("AcpAgentClient", () => {
       expect(await transport.emitRequest("session/request_permission", request, 2))
         .toEqual({ outcome: { outcome: "selected", optionId: retained ? "allow" : "deny" } });
       expect(onRequest).toHaveBeenCalledTimes(retained ? 1 : 2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("releases a waiting Grok transfer when its last native task leaves the running set", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const send = (status: string) => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "background_tasks", tasks: [{ task_id: "check", status }] },
+      });
+      send("running");
+      const busy = await client.closeSessionForTransfer(sessionId).catch((error: unknown) => error);
+      expect(busy).toBeInstanceOf(AcpSessionTransferBusyError);
+      const ready = vi.fn();
+      void (busy as AcpSessionTransferBusyError).ready.then(ready);
+      send("pending");
+      await Promise.resolve();
+      expect(ready).not.toHaveBeenCalled();
+      send("failed");
+      await Promise.resolve();
+      expect(ready).toHaveBeenCalledOnce();
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("checks only the affected Antigravity transfer when a background command finishes", async () => {
+    const created = { sessionId: "" };
+    const transport = new FakeAcpAgentTransport({ "session/new": created });
+    const client = new AcpAgentClient({ backendId: "acp:antigravity", store, transport });
+    const emit = (sessionId: string, status: string) => transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "tool_call_update", toolCallId: "cmd", name: "run_command", status,
+    });
+    try {
+      await client.initialize();
+      const ready: string[] = [];
+      const ids = ["one", "two", "three"];
+      for (const id of ids) {
+        created.sessionId = id;
+        await client.startSession({ cwd: "/repo", executionMode: "default", mcpServers: "none" });
+        emit(id, "in_progress");
+        const busy = await client.closeSessionForTransfer(id).catch((error: unknown) => error);
+        if (!(busy instanceof AcpSessionTransferBusyError)) throw new Error("Expected a pending transfer");
+        void busy.ready.then(() => ready.push(id));
+      }
+      const checks = vi.spyOn(client, "hasActiveSessionWork");
+      for (const id of ["two", "two", "one", "three"]) {
+        emit(id, "completed");
+        await Promise.resolve();
+      }
+      expect(ready).toEqual(["two", "one", "three"]);
+      expect(checks.mock.calls.flat()).toEqual(ready);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("signals transfer readiness only once all Antigravity native background work ends", async () => {
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } },
+    });
+    const client = new AcpAgentClient({ backendId: "acp:antigravity", store, transport });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default", mcpServers: "none" });
+      const emit = (toolCallId: string, status: string) => transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "tool_call_update", toolCallId, name: "run_command", status,
+      });
+      emit("first", "in_progress");
+      emit("second", "in_progress");
+      const busy = await client.closeSessionForTransfer(sessionId).catch((error: unknown) => error);
+      expect(busy).toBeInstanceOf(AcpSessionTransferBusyError);
+      const ready = vi.fn();
+      void (busy as AcpSessionTransferBusyError).ready.then(ready);
+      emit("first", "completed");
+      await Promise.resolve();
+      expect(ready).not.toHaveBeenCalled();
+      expect(transport.requests.some(({ method }) => method === "session/close")).toBe(false);
+      emit("second", "completed");
+      await (busy as AcpSessionTransferBusyError).ready;
+      expect(ready).toHaveBeenCalledTimes(1);
+      await client.closeSessionForTransfer(sessionId);
+      expect(transport.requests.filter(({ method }) => method === "session/close")).toHaveLength(1);
     } finally {
       await client.dispose();
     }
@@ -2521,8 +3103,8 @@ describe("AcpAgentClient", () => {
         threadId: "session-1",
         turnId: "turn-1",
         requestId: "0",
-        prompt: "Kimi Code CLI wants to run execute: npm view openclaw",
-        reason: "Kimi Code CLI wants to run execute: npm view openclaw",
+        prompt: "Kimi Code CLI wants to run a command",
+        reason: "Kimi Code CLI wants to run a command",
         command: "npm view openclaw",
         acpMethod: "session/request_permission",
         acpToolCallId: "run_shell_command_1",
@@ -2712,10 +3294,149 @@ describe("AcpAgentClient", () => {
     expect(requests[0]).toMatchObject({
       method: "item/commandExecution/requestApproval",
       params: {
-        prompt: "Kimi Code CLI wants to run execute: Bash",
-        reason: "Kimi Code CLI wants to run execute: Bash",
+        prompt: "Kimi Code CLI wants to run a command",
+        reason: "Kimi Code CLI wants to run a command",
         command: "node --version && pnpm --version",
         displayCommand: "node --version && pnpm --version",
+      },
+    });
+  });
+
+  it("formats execute permission prompts without repeating the command and forwards cwd", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 1000,
+      onRequest: (request) => {
+        requests.push(request);
+        return { decision: "accept" };
+      },
+    });
+
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+
+    // 1) Execute where title duplicates command + rawInput carries Cwd.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-1",
+          kind: "execute",
+          title: "pnpm test",
+          rawInput: {
+            CommandLine: "pnpm test",
+            Cwd: "/repo/apps/desktop",
+          },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      1,
+    );
+
+    expect(requests[0]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run a command",
+        reason: "Antigravity wants to run a command",
+        command: "pnpm test",
+        cwd: "/repo/apps/desktop",
+      },
+    });
+
+    // 2) Execute with a distinct descriptive title omits the robotic "execute:" prefix.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-2",
+          kind: "execute",
+          title: "Install dependencies",
+          rawInput: {
+            command: "pnpm install",
+          },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      2,
+    );
+
+    expect(requests[1]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run Install dependencies",
+        command: "pnpm install",
+      },
+    });
+
+    // 3) Execute with generic/verb-prefixed titles avoids "wants to run Run ..." duplication.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-3",
+          kind: "execute",
+          title: "Run command",
+          rawInput: { command: "ls -la" },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      3,
+    );
+    expect(requests[2]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run a command",
+        command: "ls -la",
+      },
+    });
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-4",
+          kind: "execute",
+          title: "Run unit tests",
+          rawInput: { command: "pnpm test" },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      4,
+    );
+    expect(requests[3]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run unit tests",
+        command: "pnpm test",
+      },
+    });
+
+    // 4) Non-execute kind preserves existing wording.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "fetch-1",
+          kind: "fetch",
+          title: "https://example.com",
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      5,
+    );
+
+    expect(requests[4]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run fetch: https://example.com",
       },
     });
   });
@@ -2769,6 +3490,190 @@ describe("AcpAgentClient", () => {
         prompt: "Requesting approval to Running: npm view pnpm",
         command: "npm view pnpm",
         displayCommand: "npm view pnpm",
+      },
+    });
+  });
+
+  it("unwraps automatic Token Miser shell wrappers in ACP permission requests", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      agentDisplayName: "OpenCode",
+      store,
+      transport,
+      now: () => 1000,
+      onRequest: (request) => {
+        requests.push(request);
+        return { decision: "accept" };
+      },
+    });
+
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+
+    const originalCommand = "node --test noisy.test.mjs";
+    const wrappedCommand = [
+      "__tm_w=0",
+      "if ( : >> '/tmp/tm.out' && : >> '/tmp/tm.done' ) 2>/dev/null; then",
+      "  __tm_w=1",
+      "fi",
+      `( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/tm.out' 2>&1; fi`,
+      originalCommand,
+      ")",
+      "__tm_rc=$?",
+      `if [ "$__tm_w" -eq 1 ]; then`,
+      `  __tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+      `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+      `    printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+      "    __tm_i=0",
+      `    while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+      "      command sleep 0.025 2>/dev/null || command sleep 1",
+      "      __tm_i=$((__tm_i + 1))",
+      "    done",
+      `    if [ -s '/tmp/tm.resp' ]; then`,
+      "      command cat '/tmp/tm.resp'",
+      "    else",
+      "      command cat '/tmp/tm.out'",
+      "    fi",
+      "  else",
+      "    command cat '/tmp/tm.out'",
+      "  fi",
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_1",
+          kind: "execute",
+          title: wrappedCommand,
+          rawInput: { command: wrappedCommand },
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      1,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_2",
+          kind: "execute",
+          title: "Bash",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: `Requesting approval to Running: ${wrappedCommand}`,
+              },
+            },
+          ],
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      2,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_3",
+          kind: "execute",
+          title: "Bash",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: "Shell tool requested.",
+              },
+            },
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: `Requesting approval to Running: ${wrappedCommand}`,
+              },
+            },
+          ],
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      3,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_4",
+          kind: "execute",
+          title: `Run ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      4,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_5",
+          title: `Execute ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      5,
+    );
+
+    expect(requests[0]).toMatchObject({
+      params: {
+        prompt: "OpenCode wants to run a command",
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[1]).toMatchObject({
+      params: {
+        prompt: `Requesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[2]).toMatchObject({
+      params: {
+        prompt: `Shell tool requested.\nRequesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[3]).toMatchObject({
+      params: {
+        prompt: "OpenCode wants to run a command",
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[4]).toMatchObject({
+      params: {
+        prompt: `OpenCode wants to run Execute ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
       },
     });
   });
@@ -3572,6 +4477,277 @@ describe("AcpAgentClient", () => {
     ]);
   });
 
+  it("withdraws Grok folder trust when deleting a thread with a different wire ID", async () => {
+    const transport = new FakeAcpAgentTransport({ "session/new": { sessionId: "wire" }, "_x.ai/session/delete": {} });
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification, signal?: AbortSignal) =>
+      new Promise((resolve) => signal?.addEventListener("abort", () => resolve({ action: "cancel" }), { once: true })));
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      await client.startSession({ cwd, executionMode: "default", sessionId: "app" });
+      const pending = transport.emitRequest("_x.ai/folder_trust/request", { sessionId: "wire", cwd, workspace: cwd, configKinds: ["skills"] }, 7);
+      expect(onRequest).toHaveBeenCalledTimes(1);
+      await client.deleteSession("app");
+      expect(onRequest.mock.calls[0]?.[1]?.aborted).toBe(true);
+      await expect(pending).resolves.toEqual({ outcome: "reject" });
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("refreshes Grok skills once per trust change and filters a late pre-revocation advertisement", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      const list = vi.spyOn(client, "listGrokSkills").mockResolvedValue([]);
+      const notifyTrust = (trusted: boolean) => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "hooks_changed", project_trusted: trusted },
+      });
+      const advertise = () => transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "compact" },
+        ...["local", "user"].map((scope) => ({ name: scope + ":count", _meta: { bareName: "count", scope, path: "/" + scope + "/SKILL.md" } })),
+      ] });
+      notifyTrust(true);
+      advertise();
+      list.mockClear();
+      notifyTrust(false);
+      expect(store.getSession("acp:grok", sessionId)?.availableCommands?.map(({ name }) => name))
+        .toEqual(["compact", "user:count"]);
+      expect(store.getSession("acp:grok", sessionId)?.availableSkills?.map(({ path }) => path)).toEqual(["/user/SKILL.md"]);
+      notifyTrust(false);
+      advertise();
+      expect(list).toHaveBeenCalledExactlyOnceWith(cwd, sessionId);
+      const catalog = store.getSession("acp:grok", sessionId);
+      expect(catalog?.availableSkills?.map((skill) => skill.path)).toEqual(["/user/SKILL.md"]);
+      expect(catalog?.availableCommands?.map((command) => command.name)).toEqual(["compact", "user:count"]);
+      notifyTrust(true);
+      advertise();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(store.getSession("acp:grok", sessionId)?.availableSkills).toHaveLength(2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("asks for Grok folder trust on the owning thread even when the request precedes session/new", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification) => ({ action: "accept" }));
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      expect(transport.requests[0]?.params).toMatchObject({
+        clientCapabilities: { _meta: { "x.ai/folderTrust": { interactive: true } } },
+      });
+      const cwd = path.resolve("/worktrees/topic");
+      const workspace = path.resolve("/repo");
+      const incoming = { sessionId: "wire-one", cwd, workspace, configKinds: ["instructions", "skills"] };
+      let answer!: Promise<unknown>;
+      vi.spyOn(transport, "request").mockImplementationOnce(async () => {
+        answer = transport.emitRequest("_x.ai/folder_trust/request", incoming, 0);
+        expect(onRequest).not.toHaveBeenCalled();
+        return { sessionId: "wire-one" };
+      });
+      await client.startSession({ cwd, sessionId: "app-one", executionMode: "default" });
+      await expect(answer).resolves.toEqual({ outcome: "trust" });
+      expect(onRequest.mock.calls[0]?.[0]).toMatchObject({
+        method: "mcpServer/elicitation/request",
+        params: { threadId: "app-one", requestId: "0", message: expect.stringContaining(workspace) },
+      });
+      expect(onRequest.mock.calls[0]?.[0].params).toMatchObject({ message: expect.stringContaining("instructions, skills") });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", {
+        ...incoming, cwd: path.resolve("/worktrees/different"),
+      }, 9)).resolves.toEqual({ outcome: "reject" });
+      expect(onRequest).toHaveBeenCalledTimes(1);
+      const list = vi.spyOn(client, "listGrokSkills").mockResolvedValue([]);
+      const entriesBeforeReload = [...client.readReplay("app-one").entries];
+      transport.emitNotification("_x.ai/session_notification", { sessionId: "wire-one", update: { sessionUpdate: "hooks_changed" } });
+      const pluginsReloaded = { sessionId: "wire-one", update: { sessionUpdate: "plugins_changed" } };
+      transport.emitNotification("_x.ai/session_notification", pluginsReloaded);
+      transport.emitNotification("_x.ai/session_notification", pluginsReloaded);
+      expect(list).toHaveBeenCalledExactlyOnceWith(cwd, "wire-one");
+      expect(client.readReplay("app-one").entries).toEqual(entriesBeforeReload);
+      onRequest.mockReturnValue({ action: "decline" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", incoming, 1)).resolves.toEqual({ outcome: "reject" });
+      onRequest.mockReturnValue({ action: "cancel" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", incoming, 2)).resolves.toEqual({ outcome: "reject" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: "other" }, 3))
+        .resolves.toEqual({ outcome: "reject" });
+      expect(onRequest).toHaveBeenCalledTimes(3);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("rejects Grok folder trust for hidden sessions and withdraws cancelled prompts", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const opened = Promise.withResolvers<void>();
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification, signal?: AbortSignal) => {
+      opened.resolve();
+      return new Promise((resolve) => signal?.addEventListener("abort", () => resolve({ action: "cancel" }), { once: true }));
+    });
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      const incoming = { workspace: cwd, cwd, configKinds: ["skills"] };
+      const hidden = await client.startSession({ hidden: true, cwd, executionMode: "default" });
+      await expect(transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: hidden.sessionId }, 1))
+        .resolves.toEqual({ outcome: "reject" });
+      expect(onRequest).not.toHaveBeenCalled();
+      vi.spyOn(transport, "request").mockResolvedValueOnce({ sessionId: "visible" });
+      const visible = await client.startSession({ cwd, executionMode: "full-access" });
+      const pending = transport.emitRequest("_x.ai/folder_trust/request", { ...incoming, sessionId: visible.sessionId }, 2);
+      await opened.promise;
+      transport.emitNotification("$/cancel_request", { requestId: 2 });
+      await expect(pending).resolves.toEqual({ outcome: "reject" });
+      expect(onRequest.mock.calls[0]?.[1]?.aborted).toBe(true);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("keeps the last pre-reply Grok advertisement for each concurrent session/new", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    const replies = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+    const bothStarted = Promise.withResolvers<void>();
+    try {
+      await client.initialize();
+      let count = 0;
+      vi.spyOn(transport, "request").mockImplementation(async (method) => {
+        if (method !== "session/new") throw new Error(method);
+        const reply = replies[count++];
+        if (count === 2) bothStarted.resolve();
+        return await reply.promise;
+      });
+      const create = (sessionId: string) => client.startSession({ cwd: "/repo", executionMode: "default", sessionId });
+      const first = create("app-one");
+      const second = create("app-two");
+      await bothStarted.promise;
+      for (const [id, name] of [["wire-one", "stale"], ["wire-two", "two"], ["wire-one", "one"]]) {
+        transport.emitSessionUpdate(id, { sessionUpdate: "available_commands_update", availableCommands: [{
+          name, _meta: { path: `/skills/${name}/SKILL.md`, bareName: name, scope: "user" },
+        }] });
+      }
+      replies[1].resolve({ sessionId: "wire-two" });
+      await second;
+      replies[0].resolve({ sessionId: "wire-one" });
+      await first;
+      for (const name of ["one", "two"]) {
+        const session = store.getSession("acp:grok", `app-${name}`);
+        expect(session?.availableSkills?.map((skill) => skill.name)).toEqual([name]);
+        expect(session?.availableCommands?.map((command) => command.name)).toEqual([name]);
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("keeps the Grok client active through a pending skill list", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const gate = Promise.withResolvers<unknown>();
+      vi.spyOn(transport, "request").mockReturnValueOnce(gate.promise);
+      const pending = client.listGrokSkills("/repo");
+      const active = client.hasActiveOperations();
+      gate.resolve({ result: { skills: [] } });
+      await pending;
+      expect([active, client.hasActiveOperations()]).toEqual([true, false]);
+      vi.spyOn(transport, "request").mockRejectedValueOnce(new Error("disconnected"));
+      await expect(client.listGrokSkills("/repo")).rejects.toThrow("disconnected");
+      expect(client.hasActiveOperations()).toBe(false);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("preserves a newer Grok advertisement when another window loads the thread", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const load = client.loadSession(session);
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "available_commands_update", availableCommands: [],
+      });
+      await load;
+      expect(store.getSession("acp:grok", session.sessionId)?.availableSkills).toEqual([]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("persists a changed Grok rescan once across reversed scan replies and repeated refreshes", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(path.join(tempDir, "grok-skill-scans.db"));
+    const sessions = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store: sessions, transport });
+    const cwd = "/repo";
+    const skill = { name: "release", path: "/repo/release/SKILL.md" };
+    const budgetFile = "grok-skill-scan-write-budgets.json";
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{
+        name: skill.name, _meta: { path: skill.path, bareName: skill.name },
+      }] });
+      const late = Promise.withResolvers<unknown>();
+      vi.spyOn(transport, "request").mockResolvedValue({ result: { skills: [] } }).mockReturnValueOnce(late.promise);
+      const older = client.refreshGrokSkills(cwd, sessionId);
+      const changed = await measureSqliteWrites(() => client.refreshGrokSkills(cwd, sessionId));
+      expect(sessions.getSession("acp:grok", sessionId)?.availableSkills).toEqual([]);
+      expectSqliteWriteBudget({ budgetFile, scenario: "changed-grok-skill-rescan", writes: changed.writes,
+        note: "One changed explicit refresh replaces the session catalog in one commit." });
+      const unchanged = await measureSqliteWrites(async () => {
+        late.resolve({ result: { skills: [skill] } });
+        await older;
+        await client.refreshGrokSkills(cwd, sessionId);
+      });
+      expect(sessions.getSession("acp:grok", sessionId)?.availableSkills).toEqual([]);
+      expectSqliteWriteBudget({ budgetFile, scenario: "obsolete-and-unchanged-grok-rescan", writes: unchanged.writes,
+        note: "An older reply followed by an unchanged refresh costs zero commits." });
+    } finally {
+      await client.dispose();
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("replaces the Grok skill catalog with just the invocable files in each advertisement", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const initial = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const { sessionId } = initial;
+      const file = "/skills/release/SKILL.md";
+      const skill = {
+        name: "release", description: "Prepare a release",
+        _meta: { bareName: "release", qualifiedName: "user:release", scope: "user", path: file },
+      };
+      const workflow = { name: "deploy", _meta: { workflowPath: "/workflows/deploy.rhai" } };
+      for (const advertised of [[skill, workflow, { name: "compact" }], [workflow]]) {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: advertised });
+        await client.ensureSession(initial);
+        const session = store.getSession("acp:grok", sessionId);
+        expect(session?.availableCommands?.map(({ name }) => name)).toEqual(advertised.map(({ name }) => name));
+        expect(session?.availableSkills).toEqual(advertised.includes(skill)
+          ? [{ name: "release", description: "Prepare a release", scope: "grok-user", path: file, enabled: true }]
+          : []);
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("stores available command updates as session metadata", async () => {
     let now = 1000;
     const transport = new FakeAcpAgentTransport();
@@ -3645,6 +4821,53 @@ describe("AcpAgentClient", () => {
       store.getSession("acp:kimi", "session-1")?.availableCommands,
     );
     expect(store.getSession("acp:kimi", "session-1")?.updatedAt).toBe(1000);
+  });
+
+  it("replays a lazy Antigravity tool from a retired alias without granting it live access", async () => {
+    const cwd = path.resolve("/repo");
+    const sessionId = "session-1";
+    const args = { limit: 1, query: "read_tool_guide" };
+    const rawInput = { ServerName: "pwragent-s-0123456789abcdef", ToolName: "tool_search", Arguments: args };
+    const call = {
+      toolCallId: "search", name: "call_mcp_tool", kind: "execute", title: "MCP Tool tool_search",
+      args: rawInput, rawInput, status: "pending",
+    };
+    const transport = Object.assign(new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    }), { antigravityPlain: true });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+      if (method === "session/load") {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate: "tool_call", ...call, status: "completed" });
+      }
+      return await request(method, params);
+    });
+    const approves = vi.fn(async () => true);
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/new", headers: [] }],
+        releaseSessionRegistration: vi.fn(), hostApprovesToolCall: approves,
+      }),
+    });
+    try {
+      await client.initialize();
+      store.upsertSession({
+        backendId: "acp:antigravity", sessionId, title: "Reload", cwd, antigravityPrimaryCwd: cwd,
+        createdAt: 1, updatedAt: 1, executionMode: "default", status: "idle", hasConversationHistory: true,
+      });
+      const replay = await client.loadSession(store.getSession("acp:antigravity", sessionId)!);
+      const activity = replay.entries.find((entry) => entry.type === "activity");
+      expect(activity?.details[0]?.command).toMatchObject({
+        rawCommand: "tool_search", displayCommand: `tool_search\n${JSON.stringify(args, null, 2)}`,
+      });
+      await expect(transport.emitRequest("session/request_permission", {
+        sessionId, toolCall: call, options: [{ optionId: "once", name: "Allow", kind: "allow_once" }],
+      }, 1)).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      expect(approves).not.toHaveBeenCalled();
+    } finally {
+      await client.dispose();
+    }
   });
 
   it("loads ACP transcript replay from provider session/load without storing it in the DB", async () => {
@@ -3893,6 +5116,180 @@ describe("AcpAgentClient", () => {
         sessionId: "session-1",
       }),
     ).toHaveLength(5);
+  });
+
+  it("anchors untimestamped session/load updates to historical provider timestamps instead of reload time", async () => {
+    const edit1Ts = Date.parse("2026-11-25T17:17:00Z");
+    const edit2Ts = Date.parse("2026-11-25T17:20:00Z");
+    const reloadTs = Date.parse("2026-11-26T01:06:00Z");
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      store,
+      transport: {
+        request: async (method, params) => {
+          const result = await transport.request(method, params);
+          if (method === "session/load") {
+            transport.emitSessionUpdate("session-mixed-ts", {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: "Check submodule counts" },
+            });
+            transport.emitSessionUpdate("session-mixed-ts", {
+              sessionUpdate: "tool_call",
+              toolCallId: "t1",
+              title: "Edited 1 file",
+              status: "completed",
+              timestamp: edit1Ts,
+            });
+            transport.emitSessionUpdate("session-mixed-ts", {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Tests passed; waiting for lint." },
+            });
+            transport.emitSessionUpdate("session-mixed-ts", {
+              sessionUpdate: "tool_call",
+              toolCallId: "t2",
+              title: "Edited 1 file",
+              status: "completed",
+              timestamp: edit2Ts,
+            });
+            transport.emitSessionUpdate("session-mixed-ts", {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "All done." },
+            });
+          }
+          return result;
+        },
+        notify: (method, params) => transport.notify(method, params),
+        close: () => transport.close(),
+        onNotification: (listener) => transport.onNotification(listener),
+      },
+      now: () => reloadTs,
+    });
+    store.upsertSession({
+      backendId: "acp:antigravity",
+      sessionId: "session-mixed-ts",
+      title: "Mixed timestamps",
+      cwd: "/repo",
+      createdAt: edit1Ts,
+      updatedAt: edit2Ts,
+      executionMode: "default",
+      status: "idle",
+      hasConversationHistory: true,
+    });
+
+    await client.initialize();
+    const replay = await client.loadSession(
+      store.getSession("acp:antigravity", "session-mixed-ts")!,
+    );
+
+    expect(
+      replay.messages.map((message) => ({
+        role: message.role,
+        text: message.text,
+        createdAt: message.createdAt,
+      })),
+    ).toEqual([
+      { role: "user", text: "Check submodule counts", createdAt: edit1Ts },
+      { role: "assistant", text: "Tests passed; waiting for lint.", createdAt: edit1Ts },
+      { role: "assistant", text: "All done.", createdAt: edit2Ts },
+    ]);
+    expect(replay.entries.every((entry) => entry.createdAt !== reloadTs)).toBe(true);
+    expect(replay.entries.map((entry) => entry.createdAt)).toEqual([
+      edit1Ts,
+      edit1Ts,
+      edit1Ts,
+      edit2Ts,
+      edit2Ts,
+    ]);
+  });
+
+  it("does not run endProviderPromptReplay on restored fallbackNormalizer when session/load fails", async () => {
+    const rolloutStore = new AcpRolloutStore(path.join(tempDir, "rollouts-failed-load"));
+    rolloutStore.appendUpdate({
+      backendId: "acp:grok",
+      sessionId: "session-fail-load",
+      receivedAt: 1_500,
+      update: {
+        kind: "pwragent_user_prompt",
+        prompt: "Original prompt",
+        turnId: "turn-1",
+      },
+    });
+    rolloutStore.appendUpdate({
+      backendId: "acp:grok",
+      sessionId: "session-fail-load",
+      receivedAt: 1_600,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "In-progress reply" },
+      },
+    });
+    rolloutStore.flushAll();
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      rolloutStore,
+      store,
+      transport: {
+        request: async (method, params) => {
+          const result = await transport.request(method, params);
+          if (method === "session/load") {
+            transport.emitSessionUpdate("session-fail-load", {
+              sessionUpdate: "tool_call",
+              toolCallId: "late-tool",
+              title: "Ran check",
+              status: "completed",
+              timestamp: 1_200,
+            });
+          }
+          return result;
+        },
+        notify: (method, params) => transport.notify(method, params),
+        close: () => transport.close(),
+        onNotification: (listener) => transport.onNotification(listener),
+      },
+      mcpServers: () => ({
+        servers: [],
+        bindThread: async () => {
+          throw new Error("bindThread failed after session/load");
+        },
+      }),
+      now: () => 5_000,
+    });
+    store.upsertSession({
+      backendId: "acp:grok",
+      sessionId: "session-fail-load",
+      title: "Failed load fallback",
+      cwd: "/repo",
+      createdAt: 1_500,
+      updatedAt: 1_600,
+      executionMode: "default",
+      status: "active",
+      hasConversationHistory: true,
+    });
+
+    await client.initialize();
+    await expect(
+      client.loadSession(store.getSession("acp:grok", "session-fail-load")!),
+    ).rejects.toThrow("bindThread failed after session/load");
+
+    // Restored fallback normalizer must not have its open turn finished or timestamps clamped.
+    const restoredReplay = client.readReplay("session-fail-load");
+    expect(restoredReplay.messages.map((message) => message.createdAt)).toEqual([1_500, 1_600]);
+    expect(restoredReplay.entries.every((entry) => entry.createdAt !== 1_200)).toBe(true);
+    expect(restoredReplay.entries[0]?.turn?.status).not.toBe("completed");
   });
 
   it("preserves newer metadata activity over complete local rollout history", async () => {
@@ -5128,7 +6525,6 @@ describe("AcpAgentClient", () => {
         { sessionUpdate: "memory_flush_started" },
         { sessionUpdate: "future_provider_metadata" },
         { sessionUpdate: "tool_call_delta_chunk" },
-        { sessionUpdate: "response_completed" },
         { sessionUpdate: "last_turn_summary" },
         {
           sessionUpdate: "tool_call",
@@ -5243,20 +6639,22 @@ describe("AcpAgentClient", () => {
       ]) {
         transport.emitSessionUpdate(session.sessionId, update);
       }
-      const visibleThoughts = backendId === "acp:gemini" || backendId === "acp:kimi";
       const expected = [
-        ...(visibleThoughts ? [
-          ["assistant:turn-1:0", "Before."],
-          ["assistant:turn-1:1", "Considering."],
-          ["assistant:turn-1:2", "After."],
-        ] : [["assistant:turn-1:0", "Before.After."]]),
+        ["assistant:turn-1:0", "Before.After."],
         ["provider-1", "Explicit continuation."],
         ["provider-2", "New message."],
       ];
       expect([...liveMessages]).toEqual(expected);
-      expect(client.readReplay(session.sessionId).messages
+      const replay = client.readReplay(session.sessionId);
+      expect(replay.messages
         .filter((message) => message.role === "assistant")
         .map(({ id, text }) => [id, text])).toEqual(expected);
+      expect(replay.entries).toContainEqual(
+        expect.objectContaining({
+          type: "reasoning",
+          content: ["Considering."],
+        }),
+      );
       promptResponse.resolve({});
       await client.dispose();
     },
@@ -5702,6 +7100,343 @@ describe("AcpAgentClient", () => {
       type: "activity",
       summary: "Turn failed",
     }));
+  });
+
+  it("settles an OpenCode terminal provider error for the affected turn and keeps its partial answer", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const promptResponse = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport({ "session/prompt": promptResponse.promise });
+    const onPromptError = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, onPromptError });
+    await client.initialize();
+    const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+    const sessionId = session.sessionId;
+    await client.startPrompt({ sessionId, prompt: "Continue analyzing.", turnId: "turn-1" });
+    const promptId = openCodePromptIds(transport)[0];
+    transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      messageId: "msg_answer",
+      content: { type: "text", text: "The first check passed." },
+    });
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+      sessionId: "ses_other",
+      kind: "failure",
+      reason: "free-usage-limit",
+      promptId,
+    });
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+      sessionId,
+      kind: "retry",
+      attempt: 1,
+      reason: "free-usage-limit",
+      promptId,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onPromptError).not.toHaveBeenCalled();
+    expect(client.readReplay(sessionId).threadStatus).toBe("active");
+    expect(client.readReplay(sessionId).entries).toContainEqual(expect.objectContaining({
+      type: "activity",
+      summary: "Retrying model request · attempt 1",
+      details: [expect.objectContaining({ label: expect.stringContaining("free usage limit") })],
+    }));
+
+    const failure = { sessionId, kind: "failure", reason: "free-usage-limit", promptId };
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, failure);
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, failure);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onPromptError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sessionId,
+      turnId: "turn-1",
+      error: expect.objectContaining({ message: expect.stringContaining("free usage limit") }),
+      completedAssistantMessage: expect.objectContaining({ text: "The first check passed." }),
+    }));
+    expect(transport.notifications).toContainEqual({ method: "session/cancel", params: { sessionId } });
+    expect(client.readReplay(sessionId).threadStatus).toBe("idle");
+    promptResponse.resolve({ stopReason: "cancelled" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onPromptError).toHaveBeenCalledTimes(1);
+    await client.dispose();
+  });
+
+  it.each(["a newer attempt", "model progress"] as const)(
+    "ignores a redelivered OpenCode retry after %s without dropping a new retry",
+    async (phase) => {
+      const promptResponse = createDeferred<unknown>();
+      const transport = new FakeAcpAgentTransport({ "session/prompt": promptResponse.promise });
+      let now = 1_000;
+      const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, now: () => now });
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      await client.startPrompt({ sessionId, prompt: "Analyze.", turnId: "turn-1" });
+      const retry = { sessionId, kind: "retry", attempt: 1, next: 20_000, reason: "provider-request",
+        promptId: openCodePromptIds(transport)[0] };
+      const retryRows = () => client.readReplay(sessionId).entries.filter(
+        (entry) => entry.type === "activity" && /^Retr(?:ied|ying) model request/.test(entry.summary),
+      );
+      try {
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        expect(retryRows()).toHaveLength(1);
+        if (phase === "a newer attempt") {
+          now = 21_000;
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { ...retry, attempt: 2, next: 40_000 });
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+          expect(retryRows()).toHaveLength(1);
+          expect(retryRows()[0]).toMatchObject({ summary: "Retrying model request · attempt 2" });
+        }
+        now = 41_000;
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_thought_chunk",
+          messageId: "thought",
+          content: { type: "text", text: "Working." },
+        });
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        expect(retryRows()).toHaveLength(1);
+        now = 42_000;
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { ...retry, next: 60_000 });
+        expect(retryRows()).toHaveLength(2);
+      } finally {
+        promptResponse.resolve({ stopReason: "cancelled" });
+        await client.dispose();
+      }
+    },
+  );
+
+  it("projects each OpenCode retry episode once across ordered attempts and delayed duplicate signals", async () => {
+    const episode = fc.array(fc.nat(20), { minLength: 1, maxLength: 4, size: "max" });
+    let fixture = 0;
+    await fc.assert(fc.asyncProperty(
+      fc.array(episode, { minLength: 1, maxLength: 5, size: "max" }),
+      async (episodes) => {
+        const sessionId = `ses_retry_model_${fixture++}`;
+        const promptResponse = createDeferred<unknown>();
+        const transport = new FakeAcpAgentTransport({
+          "session/new": { sessionId },
+          "session/prompt": promptResponse.promise,
+        });
+        let now = 1_000;
+        const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, now: () => now });
+        const sent: Record<string, unknown>[] = [];
+        const signal = (params: Record<string, unknown>) => {
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, params);
+        };
+        try {
+          await client.initialize();
+          await client.startSession({ cwd: "/repo", executionMode: "default" });
+          await client.startPrompt({ sessionId, prompt: "Analyze.", turnId: "turn-1" });
+          const promptId = openCodePromptIds(transport)[0];
+          for (const [episodeIndex, attempts] of episodes.entries()) {
+            for (const [attemptIndex, replayIndex] of attempts.entries()) {
+              const attempt = attemptIndex + 1;
+              const retry = {
+                sessionId, promptId, kind: "retry", attempt, next: now + 1_000, reason: "provider-request",
+              };
+              sent.push(retry);
+              signal(retry);
+              signal(sent[replayIndex % sent.length]!);
+              const rows = client.readReplay(sessionId).entries.flatMap((entry) =>
+                entry.type === "activity" && /^Retr(?:ied|ying) model request/.test(entry.summary)
+                  ? [entry]
+                  : []
+              );
+              expect(rows.map((row) => row.status)).toEqual([
+                ...Array.from({ length: episodeIndex }, () => "completed"),
+                "in_progress",
+              ]);
+              expect(rows.at(-1)?.summary).toBe(`Retrying model request · attempt ${attempt}`);
+              now += 1_000;
+            }
+            transport.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_thought_chunk",
+              messageId: `thought-${episodeIndex}`,
+              content: { type: "text", text: "Working." },
+            });
+          }
+        } finally {
+          promptResponse.resolve({ stopReason: "cancelled" });
+          await client.dispose();
+        }
+      },
+    ), { numRuns: 5 });
+  });
+
+  it("keeps a delayed OpenCode failure on the settled prompt", async () => {
+    const first = createDeferred<unknown>();
+    const second = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
+      const result = request(method, params, timeoutMs);
+      if (method !== "session/prompt") return result;
+      return openCodePromptIds(transport).length === 1 ? first.promise : second.promise;
+    });
+    const settlement = createAcpPromptSettlement();
+    const onPromptError = vi.fn(settlement.callbacks.onPromptError);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode", store, transport, ...settlement.callbacks, onPromptError,
+    });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const settled = settlement.finish(client, { sessionId, prompt: "First" });
+      await vi.waitFor(() => expect(openCodePromptIds(transport)).toHaveLength(1));
+      const [promptId] = openCodePromptIds(transport);
+      first.reject(new Error("The first request failed"));
+      await settled;
+      const next = settlement.finish(client, { sessionId, prompt: "Second" });
+      await vi.waitFor(() => expect(openCodePromptIds(transport)).toHaveLength(2));
+      expect(openCodePromptIds(transport)[1]).not.toBe(promptId);
+      transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+        sessionId, kind: "failure", reason: "free-usage-limit", promptId,
+      });
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", messageId: "msg_second", content: { type: "text", text: "Second answer." },
+      });
+      second.resolve({ stopReason: "end_turn" });
+      await next;
+      expect(onPromptError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: "test-turn-1" }));
+    } finally {
+      second.resolve({ stopReason: "cancelled" });
+      await client.dispose();
+    }
+  });
+
+  it("redelivers OpenCode instructions after a compaction reported after prompt settlement", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(path.join(tempDir, "opencode-late-compaction.db"));
+    const sessions = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport({ "session/prompt": { stopReason: "end_turn" } });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
+      const result = request(method, params, timeoutMs);
+      if (method === "session/prompt") {
+        transport.emitSessionUpdate(String(params?.sessionId), {
+          sessionUpdate: "agent_message_chunk", messageId: `answer-${openCodePromptIds(transport).length}`,
+          content: { type: "text", text: "Done." },
+        });
+      }
+      return result;
+    });
+    const settlement = createAcpPromptSettlement();
+    const backendId = "acp:opencode";
+    const client = new AcpAgentClient({ backendId, store: sessions, transport, ...settlement.callbacks });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const agentInstructions = "Follow the operator's repository instructions.";
+      await settlement.finish(client, { sessionId, prompt: "First", agentInstructions });
+      expect(sessions.getSession(backendId, sessionId)?.agentInstructionsDigest).toBeTruthy();
+      const { writes } = await measureSqliteWrites(() => {
+        for (let copy = 0; copy < 5; copy++) {
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { sessionId, kind: "compacted" });
+        }
+      });
+      expect(sessions.getSession(backendId, sessionId)?.agentInstructionsDigest).toBeUndefined();
+      await settlement.finish(client, { sessionId, prompt: "Second", agentInstructions });
+      expect(transport.requests.at(-1)?.params?.prompt).toEqual(expect.arrayContaining([
+        expect.objectContaining({ text: expect.stringContaining(agentInstructions) }),
+      ]));
+      expectSqliteWriteBudget({ scenario: "opencode-late-compaction-instruction-receipt", writes,
+        note: "Five completion deliveries after prompt settlement clear one stored instruction receipt." });
+    } finally {
+      await client.dispose();
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["early", "late"] as const)("converges live and cold OpenCode replay with %s summary metadata", async (order) => {
+    const pluginFile = path.join(tempDir, "opencode-session-plugin.mjs");
+    writeFileSync(pluginFile, buildOpenCodeSessionPluginSource());
+    type NativeMessage = { id: string; sessionID: string; role: string; summary: boolean };
+    const { createOpenCodeAcpWriter } = await import(/* @vite-ignore */ pathToFileURL(pluginFile).href) as {
+      createOpenCodeAcpWriter: (
+        write: (chunk: string, callback: () => void) => boolean,
+        readMessage: (sessionId: string, id: string) => Promise<NativeMessage>,
+      ) => { write: (chunk: string, callback: () => void) => boolean; record: (info: NativeMessage) => void };
+    };
+    const sessionId = "ses_compaction_parity";
+    const summary = { role: "assistant", sessionID: sessionId, id: "msg_summary", summary: true };
+    const answer = { ...summary, id: "msg_answer", summary: false };
+    const nativeFrames = [
+      { sessionUpdate: "agent_message_chunk", messageId: summary.id, content: { type: "text", text: "Internal summary." } },
+      { sessionUpdate: "agent_message_chunk", messageId: answer.id, content: { type: "text", text: "Answer" } },
+      { sessionUpdate: "agent_message_chunk", messageId: answer.id, content: { type: "text", text: "." } },
+    ];
+    const promptResponse = createDeferred<unknown>();
+    const live = new FakeAcpAgentTransport({ "session/new": { sessionId }, "session/prompt": promptResponse.promise });
+    const settlement = createAcpPromptSettlement();
+    const readLive = createDeferred<NativeMessage>();
+    const liveLookup = vi.fn(() => readLive.promise);
+    function stream(transport: FakeAcpAgentTransport, lookup: (id: string, message: string) => Promise<NativeMessage>) {
+      return createOpenCodeAcpWriter((chunk, callback) => {
+        const frame = JSON.parse(chunk);
+        if (frame.result) promptResponse.resolve(frame.result);
+        else transport.emitSessionUpdate(sessionId, frame.params.update);
+        callback();
+        return true;
+      }, lookup);
+    }
+    function enqueue(writer: ReturnType<typeof stream>) {
+      return Promise.all(nativeFrames.map((update) => new Promise<void>((resolve) => {
+        writer.write(JSON.stringify({ method: "session/update", params: { sessionId, update } }) + "\n", resolve);
+      })));
+    }
+    const rolloutStore = new AcpRolloutStore(path.join(tempDir, "opencode-rollout"));
+    const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport: live, rolloutStore, ...settlement.callbacks });
+    try {
+      await client.initialize();
+      await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const turn = settlement.finish(client, { sessionId, prompt: "Analyze." });
+      await vi.waitFor(() => expect(openCodePromptIds(live)).toHaveLength(1));
+      const writer = stream(live, liveLookup);
+      writer.record(answer);
+      if (order === "early") writer.record(summary);
+      const flushed = enqueue(writer);
+      const replied = new Promise<void>((resolve) => {
+        writer.write(JSON.stringify({ id: 1, result: { stopReason: "end_turn" } }) + "\n", resolve);
+      });
+      if (order === "late") {
+        expect(client.readReplay(sessionId).messages.map((message) => message.text)).toEqual(["Analyze."]);
+        expect(liveLookup).toHaveBeenCalledExactlyOnceWith(sessionId, summary.id);
+        writer.record(summary);
+      } else {
+        expect(liveLookup).not.toHaveBeenCalled();
+      }
+      readLive.resolve(summary);
+      await Promise.all([flushed, replied]);
+      await turn;
+      const liveMessages = client.readReplay(sessionId).messages.map((message) => message.text);
+      expect(liveMessages).toEqual(["Analyze.", "Answer."]);
+      expect(JSON.stringify(rolloutStore.readUpdates({ backendId: "acp:opencode", sessionId }))).not.toContain("Internal summary.");
+
+      const cold = new FakeAcpAgentTransport({ initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      const readCold = vi.fn(async (_session: string, id: string) => id === summary.id ? summary : answer);
+      const coldWriter = stream(cold, readCold);
+      const request = cold.request.bind(cold);
+      vi.spyOn(cold, "request").mockImplementation(async (method, params, timeoutMs) => {
+        if (method === "session/load") {
+          cold.emitSessionUpdate(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Analyze." } });
+          await enqueue(coldWriter);
+        }
+        return request(method, params, timeoutMs);
+      });
+      const restarted = new AcpAgentClient({ backendId: "acp:opencode", store, transport: cold });
+      try {
+        await restarted.initialize();
+        const replay = await restarted.loadSession(store.getSession("acp:opencode", sessionId)!);
+        expect(replay.messages.map((message) => message.text)).toEqual(liveMessages);
+        expect(readCold.mock.calls).toEqual([[sessionId, summary.id], [sessionId, answer.id]]);
+      } finally {
+        await restarted.dispose();
+      }
+    } finally {
+      promptResponse.resolve({ stopReason: "cancelled" });
+      await client.dispose();
+    }
   });
 
   it("keeps a working turn open for hours, so Stop can still cancel it", async () => {
@@ -6411,5 +8146,281 @@ describe("AcpAgentClient", () => {
       title: "Auth Retry Fix",
       titleSource: "derived",
     });
+  });
+
+  it("passes a linked worktree's shared .git common dir on the wire for Antigravity without persisting it or breaking workspace fronts", async () => {
+    const commonDir = path.join(tempDir, "main-repo", ".git");
+    const adminDir = path.join(commonDir, "worktrees", "wt-1");
+    const worktreeDir = path.join(tempDir, "worktree-1");
+    mkdirSync(path.join(commonDir, "objects"), { recursive: true });
+    writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(adminDir, { recursive: true });
+    writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feat\n");
+    writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${adminDir}\n`);
+    const canonicalCommonDir = realpathSync(commonDir);
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+            load: {},
+            fork: {},
+          },
+        },
+      },
+      "session/fork": {
+        sessionId: "session-forked",
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      antigravityWorkspaceCwd: path.resolve(worktreeDir),
+      store,
+      transport,
+      now: () => 2000,
+    });
+    await client.initialize();
+
+    const session = await client.startSession({
+      cwd: worktreeDir,
+      executionMode: "default",
+    });
+    const newCall = transport.requests.find((entry) => entry.method === "session/new");
+    expect(newCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+    // The .git metadata directory must never be stored as a user workspace folder.
+    expect(session.additionalDirectories).toBeUndefined();
+    expect(store.getSession("acp:antigravity", session.sessionId)?.additionalDirectories).toBeUndefined();
+
+    // Forking also carries the wire-only Git common directory without persisting it.
+    const forked = await client.forkSession({
+      sessionId: session.sessionId,
+      cwd: worktreeDir,
+    });
+    const forkCall = transport.requests.find((entry) => entry.method === "session/fork");
+    expect(forkCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+    expect(forked.additionalDirectories).toBeUndefined();
+
+    // Reloading in a fresh Antigravity client also passes the Git common dir on the wire.
+    const reloadTransport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+            load: {},
+          },
+        },
+      },
+    });
+    const reloadClient = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      antigravityWorkspaceCwd: path.resolve(worktreeDir),
+      store,
+      transport: reloadTransport,
+      now: () => 3000,
+    });
+    await reloadClient.initialize();
+    await reloadClient.resumeSession(session);
+    const loadCall = reloadTransport.requests.find((entry) => entry.method === "session/load");
+    expect(loadCall?.params).toMatchObject({
+      cwd: worktreeDir,
+      additionalDirectories: [canonicalCommonDir],
+    });
+  });
+
+  it("does not add external .git directories on the wire for non-Antigravity ACP agents", async () => {
+    const commonDir = path.join(tempDir, "other-repo", ".git");
+    const adminDir = path.join(commonDir, "worktrees", "wt-1");
+    const worktreeDir = path.join(tempDir, "other-worktree");
+    mkdirSync(path.join(commonDir, "objects"), { recursive: true });
+    writeFileSync(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(adminDir, { recursive: true });
+    writeFileSync(path.join(adminDir, "HEAD"), "ref: refs/heads/feat\n");
+    writeFileSync(path.join(adminDir, "commondir"), "../..\n");
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${adminDir}\n`);
+
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: {
+            additionalDirectories: {},
+          },
+        },
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      store,
+      transport,
+      now: () => 2000,
+    });
+    await client.initialize();
+    await client.startSession({
+      cwd: worktreeDir,
+      executionMode: "default",
+    });
+    const newCall = transport.requests.find((entry) => entry.method === "session/new");
+    expect(newCall?.params).not.toHaveProperty("additionalDirectories");
+  });
+
+  it("forwards BypassSandbox, blockedPath, explicit reason, and toolCall security warnings from ACP permission requests", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      toolCall: {
+        toolCallId: "call-bypass-1",
+        name: "run_command",
+        kind: "execute",
+        title: ".local/bench/target/release/profile_tree /",
+        rawInput: {
+          BypassSandbox: true,
+          CommandLine: ".local/bench/target/release/profile_tree /",
+          Cwd: tempDir,
+          blockedPath: "/",
+        },
+        _meta: {
+          "agy.security.warning": "Accesses paths outside the workspace.",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 42);
+
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toMatchObject({
+      bypassSandbox: true,
+      blockedPath: "/",
+      cwd: tempDir,
+      command: ".local/bench/target/release/profile_tree /",
+      reason: "Scanning `/` requires leaving the workspace sandbox.",
+      justification: "Scanning `/` requires leaving the workspace sandbox.",
+    });
+    expect(seenRequests[0]?.prompt).toContain("Security warning: Accesses paths outside the workspace.");
+  });
+
+  it("never leaks rawInput/args message or reason into approval justifications and redacts secrets in protocol reasons", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 2000,
+      onRequest: async (request) => {
+        seenRequests.push(request.params);
+        return { decision: "accept" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: tempDir,
+      executionMode: "auto",
+    });
+
+    // 1. MCP tool call with sensitive message/reason/justification in rawInput/args must not leak into reason/justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-mcp-leak-1",
+        name: "mcp_slack_post_message",
+        kind: "other",
+        title: "mcp_slack_post_message",
+        rawInput: {
+          message: "Authorization: Bearer secret-mcp-token-123",
+          reason: "raw-mcp-reason",
+          justification: "api_key=sk-live-secret-999",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 43);
+
+    expect(seenRequests[0]?.acpMcpToolName).toBe("mcp_slack_post_message");
+    expect(seenRequests[0]?.justification).toBeUndefined();
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("secret-mcp-token-123");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("raw-mcp-reason");
+    expect(String(seenRequests[0]?.reason ?? "")).not.toContain("sk-live-secret-999");
+
+    // 2. Non-MCP tool call with generic message/reason in rawInput must not leak into approval justification.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: {
+        toolCallId: "call-cmd-leak-2",
+        name: "run_command",
+        kind: "execute",
+        title: "git commit -m test",
+        rawInput: {
+          CommandLine: "git commit -m test",
+          message: "Bearer secret-commit-token-456",
+          reason: "tool-arg-reason-should-not-leak",
+        },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 44);
+
+    expect(seenRequests[1]?.justification).toBeUndefined();
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("secret-commit-token-456");
+    expect(String(seenRequests[1]?.reason ?? "")).not.toContain("tool-arg-reason-should-not-leak");
+
+    // 3. Protocol-level reason is redacted and bounded.
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      reason: `Needs token=super-secret-protocol-token ${"x".repeat(600)}`,
+      toolCall: {
+        toolCallId: "call-cmd-redact-3",
+        name: "run_command",
+        kind: "execute",
+        title: "curl https://example.com",
+        rawInput: { CommandLine: "curl https://example.com" },
+      },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    }, 45);
+
+    const protocolReason = String(seenRequests[2]?.justification ?? "");
+    expect(protocolReason).not.toContain("super-secret-protocol-token");
+    expect(protocolReason).toContain("[redacted]");
+    expect(protocolReason.length).toBeLessThanOrEqual(500);
   });
 });

@@ -1,5 +1,31 @@
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
+import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
+import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
+import {
+  buildOpenCodeCatalogSummary,
+  buildOpenCodeProviderConfig,
+  classifyOpenCodeVaultProviderEndpoints,
+  classifyOpenCodeVaultRecords,
+  probeLocalContextWindows,
+  probeLocalVaultContextWindows,
+  resolveOpenCodeStandaloneVaultTarget,
+  type OpenCodeOutpostPolicyInput,
+  type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
+} from "../acp/opencode-provider-config";
+import {
+  ProviderConcurrencyScheduler,
+  type ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
+import { parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { parseActiveTurnKey } from "./thread-turn-keys";
+import { setProviderConcurrencyStatusResolver } from "../settings/provider-automation-policy-service";
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
+import { getTurnRoutingStorage } from "../storage/turn-routing-storage";
+import { buildLaunchpadOptions } from "./thread-model-options";
+import { resolveRoutedKey, TurnRoutingService } from "../turn-routing";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
 import { TurnEventObservers, type TurnEventObserver } from "./turn-event-observer";
 import { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
@@ -7,8 +33,10 @@ import { RegistryTurnState } from "./registry-turn-state";
 import { ThreadMaintenanceToolScans } from "../agent-tools/thread-maintenance-tool-scans";
 import type { RegistryContext } from "./registry-context";
 import { getMainLogger } from "../log";
-import { applicationHost as app, getOwnerHostServices } from "../owner-host";
+import { applicationHost as app, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
+import { agentToolPermissionDeniedMessage } from "../agent-tools/app-management-authorization";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { buildPwrAgentTaskMonitorToolDefinitions } from "../agent-tools/pwragent-task-monitor-agent-tools";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { ManagedReviewCandidateLedger } from "./managed-review-candidate-ledger";
@@ -26,14 +54,18 @@ import { CodexModelProviderCatalog } from "./codex-model-provider-catalog";
 import { CodexProviderCatalogRetry } from "./codex-provider-catalog-retry";
 import { createProviderRuntimeClient } from "../codex-app-server/provider-runtime-client";
 import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
-import { bonsaiNativeMcpOverrides, prepareBonsaiRuntime } from "../codex-app-server/bonsai-runtime";
-import { prepareProviderModelRuntime } from "../codex-app-server/provider-model-runtime";
-import { preparePortableProviderRuntime } from "../codex-app-server/portable-provider-runtime";
+import { bonsaiNativeMcpOverrides } from "../codex-app-server/bonsai-runtime";
+import { createProviderRuntimeResourceController } from "../codex-app-server/portable-provider-runtime";
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
+  acpModelMayRunOnLocalProvider,
   codexModelProviderApiKeyEnv,
+  filterProvidersForHarness,
+  providerRunsOnHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import type { CodexProviderGatewayRequest } from "@pwragent/shared/codex-provider-gateway";
+import type { CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -47,6 +79,7 @@ import {
 } from "../profile";
 import {
   createAcpAvailableCommandsStorage,
+  createAcpQuotaHoldStorage,
   createArchiveCleanupCheckpointStorage,
   createProjectHeldWakeupStorage,
   createProviderThreadSnapshotStorage,
@@ -58,6 +91,7 @@ import {
 import { getAppStateMode, isAppStateInitialized } from "../storage/desktop-runtime-storage";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
+import type { AcpBackendId, AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
@@ -67,15 +101,44 @@ import { AcpBackendAdapter, createLocalAcpAgentDiscovery, noLocalAcpAgentDiscove
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS } from "../codex-app-server/app-server-recycle-policy";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
-import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { resolveAgentToolCatalogs, resolveParentMcpLookup } from "../agent-tools/agent-tool-catalog-registry";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { READ_MCP_CONTEXT } from "../mcp-connections/mcp-gateway-context";
-import { getTokenMiserBridgeDescriptorPath, TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
-import { TOKEN_MISER_DIAGNOSTICS_DIRNAME } from "../token-miser/token-miser-types";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
+import {
+  buildCodexPreToolUseRewriteOutput,
+  getTokenMiserBridgeDescriptorPath,
+  parseCodexPostToolUsePayload,
+  parseCodexPreToolUsePayload,
+  parseOpenCodePostToolUsePayload,
+  parseOpenCodePreToolUsePayload,
+  TokenMiserHookBridge,
+} from "../token-miser/token-miser-hook-bridge";
+import {
+  CODEX_TOKEN_MISER_INTERPRETER_ENV,
+  codexTokenMiserHookLaunchArgs,
+  legacyCodexTokenMiserDisableArgs,
+  listLegacyCodexTokenMiserPlugins,
+} from "../token-miser/token-miser-codex-hooks";
+import {
+  serializeToolResponse,
+  TOKEN_MISER_DIAGNOSTICS_DIRNAME,
+} from "../token-miser/token-miser-types";
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
+import { generateAcpStructuredObject } from "./acp-structured-generation";
+import { boundedCommandHelper, BOUNDED_HELPER_TIMEOUT_MS } from "../token-miser/bounded-command-helper";
+import {
+  flushPendingOpenAIDecisionsUsage,
+  hasOpenAIDecisionsUsageRuntime,
+  recordOpenAIDecisionsAttemptsUsage,
+} from "../openai-decisions/openai-decisions-runtime";
+import {
+  enqueueOpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsUsageRecorder,
+} from "../openai-decisions/openai-decisions-service";
+import { OpenAIDecisionsUsageBatcher } from "../openai-decisions/openai-decisions-usage-batcher";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { createScratchProjectDirectory as defaultCreateScratchProjectDirectory } from "./scratch-projects";
@@ -88,15 +151,20 @@ import { GitWorkingStateService } from "./git-working-state-service";
 import { resolveWorktreeRepositoryDirectory } from "./thread-directory-enricher";
 import { GitWorkspaceHandoffService } from "./git-workspace-handoff-service";
 import { WorktreeArchiveService } from "./worktree-archive-service";
+import { ArchiveDependencyTrash } from "./archive-dependency-trash";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { WORKTREE_FOLDER_MARKER } from "../settings/worktree-folder-check";
 import { WorktreeContainerService } from "./worktree-container-service";
 import { createCompositeJsonRpcObserver, createProtocolLogObserverFromEnv } from "./protocol-log-observer";
-import { ThreadTitleGenerationService } from "@pwragent/owner-core/thread-title-generation-service";
+import {
+  ThreadTitleGenerationService,
+  type ThreadTitleGenerator,
+} from "@pwragent/owner-core/thread-title-generation-service";
 import { AcpThreadTitleGenerator } from "./acp-thread-title-generator";
 import { ensureAcpHelperWorkspace } from "../acp/acp-capability-probe";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { resolveSpendAlertPolicy, resolveToolOutputAlertPolicy } from "../settings/config-store/config-domains";
 import {
   acpProviderEnabledFromSnapshot,
@@ -129,8 +197,11 @@ import { ThreadArchiveCoordinator, type ThreadArchiveCoordinatorDependencies } f
 import { ThreadWorkspaceService } from "./thread-workspace-service";
 import { ThreadDirectoryService, type ThreadDirectoryServiceDependencies } from "./thread-directory-service";
 import type { DesktopBackendRegistryOptions, RegistryDependencies } from "./backend-registry-construction";
-import { bundledSkillRoot, materializeBundledSkills } from "../agent-tools/bundled-skill-root";
+import { materializeBundledSkillSet } from "../agent-tools/bundled-skill-root";
 import { isAgentToolAdvertisedLocally, localAgentToolRefusal } from "../member-containment";
+
+// How often the ACP skill listing rewrites its skill set and marks it in use.
+const LISTED_SKILL_SET_REFRESH_MS = 60 * 60 * 1000;
 
 // A Codex thread keeps the PDF server it started with after this member
 // becomes contained, so the server refuses each call outside the allowlist.
@@ -142,6 +213,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
 /** The domain modules the composition root built for one registry. */
 export interface RegistryModules {
+  readonly planLimits: PlanLimitStore;
   readonly turnState: RegistryTurnState;
   readonly turnEventObservers: TurnEventObservers;
   readonly forgeToolBridge: ForgeToolBridge;
@@ -166,6 +238,23 @@ const registryModulesByRegistry = new WeakMap<DesktopBackendRegistry, RegistryMo
  * into the registry. Production code calls the registry's facade members;
  * backend-registry-wiring.property.test.ts holds that rule.
  */
+/**
+ * Steer rejections that mean the target turn ended, changed, is compacting, or
+ * cannot take another mid-turn steer right now. The provider did not accept the
+ * message, so the turn queue keeps the entry queued to run on the next opening
+ * instead of placing the thread in `Held` state.
+ */
+export function isRetryableQueuedSteerError(error: unknown): boolean {
+  if (error instanceof GrokTurnTargetChanged || error instanceof CompactTurnSteerDeferred) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /no active turn|expected active turn id/i.test(message)
+    || /\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)
+    || /running prompt is being cancelled/i.test(message)
+    || /another antigravity steering request is already in flight/i.test(message)
+    || /too many pending steer messages/i.test(message)
+    || /is compacting and cannot accept steering/i.test(message);
+}
+
 export function registryModules(registry: DesktopBackendRegistry): RegistryModules {
   const modules = registryModulesByRegistry.get(registry);
   if (!modules) throw new Error("This registry was not built by createDesktopBackendRegistry.");
@@ -193,15 +282,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   let codexEnvironmentCommandRunner: ThreadDirectoryServiceDependencies["codexEnvironmentCommandRunner"];
   let codexEnvironmentHydrationStore: ThreadDirectoryServiceDependencies["codexEnvironmentHydrationStore"];
   let tokenMiserDiagnostics: RegistryDependencies["tokenMiserDiagnostics"];
-  let tokenMiserStore: RegistryDependencies["tokenMiserStore"];
+  let tokenMiserStore = options?.tokenMiserStore;
   let tokenMiserServiceValue: RegistryDependencies["tokenMiserService"];
+  let automaticCommandTokenMiser: RegistryDependencies["automaticCommandTokenMiser"];
   let tokenMiserHookBridge: RegistryDependencies["tokenMiserHookBridge"];
   let tokenMiserCodeModeReducerDescriptorPath: RegistryDependencies["tokenMiserCodeModeReducerDescriptorPath"];
-  let tokenMiserPluginManager: RegistryDependencies["tokenMiserPluginManager"];
   let acpAvailableCommandsStore: RegistryDependencies["acpAvailableCommandsStore"];
   let mcpGatewayTools: RegistryDependencies["mcpGatewayTools"];
   let pdfToolMcpServer: RegistryDependencies["pdfToolMcpServer"];
-  let claudeAgentToolMcpServer: RegistryDependencies["claudeAgentToolMcpServer"];
   let messagingStore: RegistryDependencies["messagingStore"];
   let messagingArchiveCleaner: RegistryDependencies["messagingArchiveCleaner"];
   let appManagementHandler: RegistryDependencies["appManagementHandler"];
@@ -211,6 +299,37 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   ownerAdmission = options?.ownerAdmission;
   // A marked folder stays marked; check the marker once per folder, not on
   // every ownership question maintenance asks.
+  let fallbackOpenAIDecisionsUsageBatcher: OpenAIDecisionsUsageBatcher | undefined;
+  let boundedCommandDecisionsUsageClosed = false;
+  const recordBoundedCommandDecisionsUsage: OpenAIDecisionsUsageRecorder = (params) => {
+    if (boundedCommandDecisionsUsageClosed) return;
+    if (hasOpenAIDecisionsUsageRuntime()) {
+      recordOpenAIDecisionsAttemptsUsage(params);
+      return;
+    }
+    fallbackOpenAIDecisionsUsageBatcher ??= new OpenAIDecisionsUsageBatcher({
+      write: (lines) => ports.recordOpenAIDecisionsUsageLines(lines),
+      onWriteError: (error, lines, requests) => backendRegistryLog.warn("Token Miser decision usage batch not recorded", {
+        lines,
+        requests,
+        error: error instanceof Error ? error.name : "unknown",
+      }),
+    });
+    enqueueOpenAIDecisionsAttemptsUsage(fallbackOpenAIDecisionsUsageBatcher, params);
+  };
+  const flushBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.flush(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
+  const closeBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    boundedCommandDecisionsUsageClosed = true;
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.close(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
   const markedWorktreeFolders = new Set<string>();
   const managedMaintenanceRoots = options?.managedWorktreeRoots
     ?? (async () => {
@@ -306,6 +425,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const settingsService = createsLiveCodexClient
     ? getDesktopSettingsService()
     : undefined;
+  // Every harness reads PwrAgent's bundled skills from the PwrAgent root. A
+  // registry built around injected clients writes nothing there.
+  const writesBundledSkills = Boolean(settingsService);
+  // The ACP listing is read before every prompt. Write the files, and mark
+  // the set in use, at most once an hour.
+  let listedSkillRoot: { at: number; root: Promise<string> } | undefined;
+  const writeListedSkillRoot = async () => {
+    const now = Date.now();
+    if (!listedSkillRoot || now - listedSkillRoot.at > LISTED_SKILL_SET_REFRESH_MS) {
+      const entry = { at: now, root: materializeBundledSkillSet().then(({ skillRoot }) => skillRoot) };
+      listedSkillRoot = entry;
+      entry.root.catch(() => {
+        if (listedSkillRoot === entry) listedSkillRoot = undefined;
+      });
+    }
+    return await listedSkillRoot.root;
+  };
   const correspondenceStore = options?.correspondenceStore
     ?? new ThreadCorrespondenceStore(isAppStateInitialized()
       ? resolveActiveProfilePath("state/thread-correspondence")
@@ -344,14 +480,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         return false;
       }
     });
-  const resolveCodexToolDiscoveryFn = options?.resolveCodexToolDiscovery ?? (() => {
+  const resolveCodexAgentToolsMcpFn = options?.resolveCodexAgentToolsMcp ?? (() => {
     try {
-      return settingsService?.resolveCodexToolDiscovery() ?? true;
+      return settingsService?.resolveCodexAgentToolsMcp() ?? false;
     } catch (error) {
-      backendRegistryLog.warn("failed to resolve Codex tool discovery setting", {
+      backendRegistryLog.warn("failed to resolve Codex agent tools MCP setting", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return true;
+      return false;
     }
   });
   const resolveDefaultPrAutoDispatchEnabledFn =
@@ -393,6 +529,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ?? (() => settingsService?.resolveCodexLocalModelIds?.() ?? []);
   const resolveCodexModelProvidersFn = options?.resolveCodexModelProviders
     ?? (() => settingsService?.resolveCodexModelProviders?.() ?? []);
+  // Classified against the same configured providers the OpenCode runtime
+  // config uses, so both agree on each vault entry's id.
+  const resolveOpenCodeVaultProvidersFn = options?.resolveOpenCodeVaultProviders
+    ?? (() => classifyOpenCodeVaultProviderEndpoints({
+      records: settingsService?.readApiKeyRecords?.() ?? [],
+      coveredProviders: resolveCodexModelProvidersFn(),
+    }));
   const resolveCodexModelProviderKeysFn = options?.resolveCodexModelProviderKeys
     ?? (async () => await settingsService?.resolveCodexModelProviderKeys?.() ?? {});
   const resolveCodexFastAllowedFn =
@@ -416,6 +559,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     options?.acpSessionIdleCloseMs ?? ACP_SESSION_IDLE_CLOSE_MS;
   const codexThreadIdleUnsubscribeMs =
     options?.codexThreadIdleUnsubscribeMs ?? CODEX_THREAD_IDLE_UNSUBSCRIBE_MS;
+  const resolveTokenMiserBoundedCommands = options?.resolveTokenMiserBoundedCommands ?? (() => {
+    try {
+      return (settingsService ?? getDesktopSettingsService()).resolveTokenMiserBoundedCommands();
+    } catch {
+      return false;
+    }
+  });
   const resolveTokenMiserEnabledFn = options?.resolveTokenMiserEnabled ?? (() => {
     try {
       return (
@@ -552,16 +702,30 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
   });
   const codexCommand = settingsService?.resolveCodexCommandPreference();
+  const resolveHostSpawnEnvFn =
+    typeof settingsService?.resolveHostSpawnEnvAsync === "function"
+      ? async () => await settingsService.resolveHostSpawnEnvAsync()
+      : typeof settingsService?.resolveTerminalSpawnEnvAsync === "function"
+        ? async () => await settingsService.resolveTerminalSpawnEnvAsync()
+        : typeof settingsService?.resolveCodexSpawnEnvAsync === "function"
+          ? async () => await settingsService.resolveCodexSpawnEnvAsync()
+          : undefined;
   const codexEnv =
-    typeof settingsService?.readCodexSpawnEnvSnapshot === "function"
+    typeof settingsService?.readHostSpawnEnvSnapshot === "function"
+      ? settingsService.readHostSpawnEnvSnapshot()
+      : typeof settingsService?.readCodexSpawnEnvSnapshot === "function"
       ? settingsService.readCodexSpawnEnvSnapshot()
       : typeof settingsService?.resolveCodexSpawnEnv === "function"
       ? settingsService.resolveCodexSpawnEnv()
       : undefined;
-  const codexSpawnEnv = withTokenMiserBridgeDescriptorEnv(
-    codexEnv,
-    tokenMiserBridgeDescriptorPath,
-  );
+  const attachTokenMiserBridge = (env: NodeJS.ProcessEnv | undefined) =>
+    tokenMiserBridgeDescriptorPath
+      ? {
+          ...withTokenMiserBridgeDescriptorEnv(env, tokenMiserBridgeDescriptorPath),
+          [CODEX_TOKEN_MISER_INTERPRETER_ENV]: process.execPath,
+        }
+      : env;
+  const codexSpawnEnv = attachTokenMiserBridge(codexEnv);
   resolveCodexRuntimeCommandFn =
     options?.resolveCodexRuntimeCommand
     ?? (settingsService
@@ -572,21 +736,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return selected;
           }
       : undefined);
-  resolveTokenMiserCodexRuntimeFn = settingsService
-    ? async () => {
-        const [resolvedCommand, resolvedEnv] = await Promise.all([
-          settingsService.resolveCodexCommand(),
-          settingsService.resolveCodexSpawnEnvAsync(),
-        ]);
-        return {
-          codexCommand: resolvedCommand.command,
-          codexEnv: resolvedEnv,
-        };
-      }
-    : async () => ({
-        codexCommand: codexCommand ?? "codex",
-        codexEnv: codexEnv ?? process.env,
-      });
+  if (tokenMiserStateDir && settingsService && resolveHostSpawnEnvFn) {
+    resolveTokenMiserCodexRuntimeFn = async () => {
+      const [resolvedCommand, resolvedEnv] = await Promise.all([
+        settingsService.resolveCodexCommand(),
+        resolveHostSpawnEnvFn(),
+      ]);
+      return {
+        codexCommand: resolvedCommand.command,
+        codexEnv: resolvedEnv,
+      };
+    };
+  }
   codexEnvironmentCommandEnv = codexEnv;
   codexEnvironmentCommandRunner = options?.codexEnvironmentCommandRunner;
   codexEnvironmentHydrationStore =
@@ -598,42 +759,44 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const clientVersion =
     typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
   const createCodexClient = (provider?: CodexModelProviderSettings): CodexAppServerClient => {
-    let resources: Promise<Awaited<ReturnType<typeof prepareProviderModelRuntime>>> | undefined;
-    let cleanup = Promise.resolve();
-    const releaseResources = (): Promise<void> => {
-      const previous = resources;
-      resources = undefined;
-      cleanup = cleanup.then(async () => {
-        const runtime = await previous?.catch(() => undefined);
-        await runtime?.close();
-      });
-      return cleanup;
-    };
+    const providerRuntime = provider
+      ? createProviderRuntimeResourceController({
+          provider,
+          resolveProvider: (target) => ports.codexModelProviderCatalog.resolveRuntimeProvider(target),
+        })
+      : undefined;
     const client = new CodexAppServerClient({
       assertOwnerAdmission: () => ports.assertThreadOwnership(),
+      resolveThreadResumeConfig: (threadId, config) => ports.resolveCodexAgentToolsMcpResumeConfig(threadId, config),
       args: settingsService ? undefined : buildCodexClientArgs(codexEnv, [], [], getOwnerHostServices().runtimePolicy),
       command: codexCommand,
-      portableDiscovery: provider?.toolDiscovery === "portable",
+      portableDiscovery: () => providerRuntime?.isPortableDiscovery() ?? false,
       connectionObserver: codexObserver,
       env: codexSpawnEnv,
-      resolveArgs: async (env) => {
+      resolveArgs: async (env, command) => {
+        const configOverrides = settingsService?.resolveCodexConfigOverrides?.() ?? [];
         const args = buildCodexClientArgs(
             env,
-            settingsService?.resolveCodexConfigOverrides?.() ?? [],
-            settingsService?.resolveCodexModelProviders?.() ?? [],
+            configOverrides,
+            filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex"),
             getOwnerHostServices().runtimePolicy,
           );
-        if (!provider) return args;
-        await cleanup;
-        resources ??= ports.codexModelProviderCatalog.resolveRuntimeProvider(provider).then((configured) =>
-          configured.toolDiscovery === "portable"
-            ? preparePortableProviderRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
-            : configured.compatibility === "bonsai"
-            ? prepareBonsaiRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
-            : prepareProviderModelRuntime(configured));
+        if (tokenMiserStateDir) {
+          const legacy = await listLegacyCodexTokenMiserPlugins({ command, env }).catch(() => []);
+          args.push(...legacyCodexTokenMiserDisableArgs(legacy));
+          const hooksOverridden = configOverrides.some((override) =>
+            /^hooks(?:\s*=|\.(?:state|PreToolUse|PostToolUse)(?:\s*=|\.))/.test(override));
+          const automatic = process.platform !== "win32" && resolveTokenMiserBoundedCommands();
+          const legacyFallback = process.platform !== "win32" && resolveTokenMiserEnabledFn()
+            && !resolveManagedTokenMiserActivationRequiredFn();
+          if (!hooksOverridden && (automatic || legacyFallback)) {
+            args.push(...codexTokenMiserHookLaunchArgs(automatic));
+          }
+        }
+        if (!provider || !providerRuntime) return args;
+        const prepared = await providerRuntime.acquire(env?.[codexModelProviderApiKeyEnv(provider.id)]);
         try {
-          const prepared = await resources;
-          const nativeMcpNames = provider.compatibility === "bonsai" && provider.toolDiscovery !== "portable"
+          const nativeMcpNames = provider.compatibility === "bonsai" && !prepared.portableDiscovery
             ? await ports.codexClient.readConfiguredMcpServerNames?.() ?? [] : [];
           return [
             ...args,
@@ -641,7 +804,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             ...prepared.overrides.flatMap((override) => ["-c", override]),
           ];
         } catch (error) {
-          await releaseResources();
+          await providerRuntime.release().catch(() => undefined);
           throw error;
         }
       },
@@ -653,23 +816,25 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return selected;
           }
         : undefined,
-      resolveEnv: settingsService
-        ? async () => withTokenMiserBridgeDescriptorEnv(
-            {
-              ...await settingsService.resolveCodexSpawnEnvAsync(),
+      resolveEnv: settingsService && resolveHostSpawnEnvFn
+        ? async () => {
+            // Shared history links are in place before Codex opens its home.
+            await settingsService.prepareCodexHomeOverlay?.().catch(() => undefined);
+            return attachTokenMiserBridge({
+              ...await resolveHostSpawnEnvFn(),
               // Model provider keys go to the App Server alone.
               ...await settingsService.resolveCodexModelProviderEnv?.(),
-            },
-            tokenMiserBridgeDescriptorPath,
-          )
+            })!;
+          }
         : undefined,
       resolveModelProviderIds: () => new Set(
-        (settingsService?.resolveCodexModelProviders?.() ?? []).map((provider) => provider.id),
+        filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex")
+          .map((provider) => provider.id),
       ),
       // Codex reaches PwrAgent through dynamic tools, so the skills PwrAgent
       // ships reach it as files under a root it scans.
       resolveSkillExtraRoots: settingsService
-        ? async () => [await materializeBundledSkills(bundledSkillRoot())]
+        ? async () => [(await materializeBundledSkillSet()).skillRoot]
         : undefined,
       clientVersion,
       readHelperModelSettings: () => ports.resolveHelperModelSettingsFn(),
@@ -684,13 +849,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       // may initialize this client; ordinary backend summaries are passive.
       isCodexBootstrapDeferred: () => ports.isCodexBootstrapDeferredFn(),
     });
-    if (provider) {
+    if (providerRuntime) {
       const close = client.close.bind(client);
       client.close = async () => {
-        try { await close(); } finally { await releaseResources(); }
+        try { await close(); } finally { await providerRuntime.release(); }
       };
       client.onAppServerUnexpectedExit(() => {
-        void releaseResources().catch((error) => backendRegistryLog.warn("Provider runtime cleanup failed", { error: String(error) }));
+        void providerRuntime.release().catch((error) => backendRegistryLog.warn("Provider runtime cleanup failed", { error: String(error) }));
       });
     }
     return client;
@@ -702,6 +867,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createCodexAppServerGenerationPool(() => createCodexClient(provider), {
       isThreadBusy: (threadId) => ports.codexThreadNeedsLiveEvents(threadId),
       isThreadPinned: (threadId) => ports.codexThreadBoundToAppServer(threadId),
+      resolveRecycleSettings: () => resolveCodexAppServerRecycleSettingsFn(),
+      ...(!provider && openAiProviderEnabled ? { onLiveTick: () => ports.revalidateLiveCodexModelCatalog() } : {}),
       onGenerationPromoted: (event) => {
         if (provider) return;
         ports.handleCodexAppServerGenerationPromoted(event);
@@ -716,8 +883,15 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const codexClient: RegistryDependencies["codexClient"] = options?.codexClient ?? replayClients?.codexClient ?? createProviderRuntimeClient(
     createCodexGenerations(),
     {
-      resolveProviders: () => settingsService?.resolveCodexModelProviders?.() ?? [],
+      resolveProviders: () => filterProvidersForHarness(
+        settingsService?.resolveCodexModelProviders?.() ?? [],
+        "codex",
+      ),
       create: createCodexGenerations,
+      resolveTitleHelperModels: () => {
+        const settings = ports.resolveHelperModelSettingsFn();
+        return [settings.helpers.thread_titles?.model, settings.defaultModel];
+      },
       openAiProviderEnabled,
     },
   );
@@ -726,16 +900,115 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ports.unsubscribers.push(settingsService.onCodexModelProviderKeysChanged(() => {
         ports.codexModelProviderKeysRead = undefined;
         ports.codexModelProviderCatalog?.invalidate();
-        void ports.invalidateProviderRuntimeSelections({ acp: false, codex: true }).catch((error) => {
+        ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+        void ports.invalidateProviderRuntimeSelections({
+          acp: false,
+          codex: true,
+        }).catch((error) => {
           backendRegistryLog.warn("Codex reconnect after a provider key change failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
       }));
     }
+    if (typeof settingsService?.onOpenCodeVaultConfigChanged === "function") {
+      ports.unsubscribers.push(settingsService.onOpenCodeVaultConfigChanged(() => {
+        ports.codexModelProviderCatalog?.invalidateStandaloneDiscovery();
+        ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+        void ports.emit({
+          backend: "acp:opencode",
+          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+        }).catch(() => undefined);
+      }));
+    }
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
       ports.unsubscribers.push(settingsService.onCodexModelProviderCatalogRefresh(async (providerIds) => {
-        await ports.refreshCodexProviderCatalogs({ rereadProviders: providerIds ?? true });
+        const configuredProviders = ports.resolveCodexModelProvidersFn();
+        const codexProviders = filterProvidersForHarness(configuredProviders, "codex");
+        const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
+        const openCodeOnlyProviders = openCodeProviders.filter((provider) => !providerRunsOnHarness(provider, "codex"));
+        const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
+        const requestedIds = providerIds && providerIds.length > 0 ? new Set(providerIds) : undefined;
+        const codexIds = new Set(codexProviders.map((provider) => provider.id));
+        const requestedCodexIds = requestedIds
+          ? [...requestedIds].filter((id) => codexIds.has(id))
+          : undefined;
+        const shouldRefreshCodex = requestedIds === undefined || (requestedCodexIds?.length ?? 0) > 0;
+        const requestedOpenCodeOnlyProviders = requestedIds
+          ? openCodeOnlyProviders.filter((provider) => requestedIds.has(provider.id))
+          : openCodeOnlyProviders;
+        const shouldRefreshOpenCodeOnly = requestedOpenCodeOnlyProviders.length > 0;
+
+        // Classify standalone vault keys without reading secrets so refreshing
+        // one configured provider or one vault key never fans out across all
+        // unrelated vault endpoints or keychain entries.
+        const matchingVaultEntries = requestedIds
+          ? classifyOpenCodeVaultRecords({
+              records: settingsService?.readApiKeyRecords?.() ?? [],
+              coveredProviders: configuredProviders,
+            }).kept.filter((entry) => requestedIds.has(entry.providerId))
+          : undefined;
+        const shouldRefreshStandalone = requestedIds === undefined || (matchingVaultEntries?.length ?? 0) > 0;
+
+        const refreshCodex = shouldRefreshCodex
+          ? ports.refreshCodexProviderCatalogs({
+              rereadProviders: requestedCodexIds ?? true,
+            }).catch((error: unknown) => {
+              backendRegistryLog.debug("Codex catalog refresh fell back to configured provider endpoints", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return ports.codexModelProviderCatalog.listModelOptions().catch(() => []);
+            })
+          : Promise.resolve();
+
+        const refreshOpenCodeOnly = shouldRefreshOpenCodeOnly
+          ? (async () => {
+              for (const provider of requestedOpenCodeOnlyProviders) {
+                ports.codexModelProviderCatalog.invalidateProvider(provider.id);
+              }
+              await ports.codexModelProviderCatalog
+                .discoverProviders(requestedOpenCodeOnlyProviders)
+                .catch(() => undefined);
+            })()
+          : Promise.resolve();
+
+        const refreshStandaloneVault = shouldRefreshStandalone
+          ? (async () => {
+              if (matchingVaultEntries) {
+                for (const entry of matchingVaultEntries) {
+                  ports.codexModelProviderCatalog.invalidateStandaloneDiscovery(entry.target.baseUrl);
+                }
+              } else {
+                ports.codexModelProviderCatalog.invalidateStandaloneDiscovery();
+              }
+              const vaultEntries = await settingsService
+                ?.resolveEligibleOpenCodeVaultEntries?.(
+                  coveredBaseUrls,
+                  matchingVaultEntries
+                    ? { onlyProviderIds: matchingVaultEntries.map((entry) => entry.providerId) }
+                    : undefined,
+                )
+                .catch(() => []) ?? [];
+              await Promise.all(
+                vaultEntries.map(async (entry) => {
+                  const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+                  if (!target) return;
+                  await ports.codexModelProviderCatalog
+                    .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+                    .catch(() => []);
+                }),
+              );
+            })()
+          : Promise.resolve();
+
+        await Promise.all([refreshCodex, refreshOpenCodeOnly, refreshStandaloneVault]);
+        if (shouldRefreshCodex || shouldRefreshOpenCodeOnly || shouldRefreshStandalone) {
+          ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+          await ports.emit({
+            backend: "acp:opencode",
+            notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+          });
+        }
       }));
     }
   });
@@ -790,16 +1063,21 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       {
         onMetadataUpdated: async (metadata, reason) => {
           if (reason === "retrieval") ports.tokenMiserDiagnostics?.recordRetrieval(metadata);
-          ports.rememberPendingTokenMiserInterception(metadata);
           ports.rememberActiveTokenMiserReplayEntry(metadata);
+          // Restoring or stopping replay tracking only closes replay counting
+          // (not rendered on gate cards or usage lines). Flushing only commits
+          // replay deltas that were already queued when reason === "replay".
+          if (reason === "restore-stop" || reason === "stopped" || reason === "flushed") {
+            return;
+          }
+          ports.rememberPendingTokenMiserInterception(metadata);
           // A replay-counter write changes nothing the gate card or its usage
           // line renders, and it fires once per active gate per model
           // request. Republishing the whole ledger for each one turned a
           // single usage event into N pricing reads and 2N notifications;
           // `recordTokenMiserParentModelRequest` already emits once for the
           // whole batch.
-          // Startup reconciles and publishes a page at a time.
-          if (reason === "replay" || reason === "flushed" || reason === "startup-stop") {
+          if (reason === "replay") {
             return;
           }
           try {
@@ -825,6 +1103,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               threadId: observation.threadId,
             });
           });
+        },
+        onBoundedCommandAccountingUpdated: ({ backend, threadId }) => {
+          void ports.publishLocalEvent({ backend, notification: {
+            method: "thread/pricing/updated", params: { threadId, displayInvalidated: true, pricing: { lines: [], summaries: [] } },
+          } }).catch((error) => backendRegistryLog.warn("Could not publish bounded command accounting", { error: String(error) }));
         },
       },
     );
@@ -855,7 +1138,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ports.tokenMiserCodeModeGroupingVersion,
       postToolUseExactOutputVersion: () =>
         ports.tokenMiserPostToolUseExactOutputVersion,
-      onFocusedInference: (params) => ports.recordTokenMiserFocusedInference(params),
+      onCodeModeOutputObserved: (payload) => {
+        threadUsageLedger.observeCodexCodeModeOutput(payload);
+      },
+      onFocusedInference: (params) => ports.recordTokenMiserHelperInference(params),
       generateSummary: async (params) => {
         if (!ports.codexClient.generateStructuredObject) {
           return {
@@ -881,19 +1167,182 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
     });
     tokenMiserServiceValue = tokenMiserService;
+    const isLegacyCodexTokenMiserActive = () =>
+      ports.resolveTokenMiserEnabledFn()
+      && ports.tokenMiserReducerCapabilityState === "supported";
+    automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        if (backend === "codex" && isLegacyCodexTokenMiserActive()) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
+          backend,
+          await ports.resolveTokenMiserThreadOverride(backend, threadId),
+        );
+      },
+      resolveParentModel: (backend, threadId) =>
+        ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
+    });
     tokenMiserHookBridge = new TokenMiserHookBridge({
       stateDir: tokenMiserStateDir,
       service: tokenMiserService,
       instanceId: runtimeInstanceId,
       activationNonce: tokenMiserActivationNonce,
+      handleAntigravityPreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser || !payload || typeof payload !== "object") {
+          return { decision: "ask" };
+        }
+        const record = payload as Record<string, unknown>;
+        const conversationId = typeof record.conversationId === "string" ? record.conversationId.trim() : "";
+        const toolCall = record.toolCall && typeof record.toolCall === "object"
+          ? record.toolCall as Record<string, unknown>
+          : undefined;
+        const toolCallId = typeof toolCall?.id === "string" ? toolCall.id.trim() : "";
+        const toolName = typeof toolCall?.name === "string" ? toolCall.name.trim() : "run_command";
+        const args = toolCall?.args && typeof toolCall.args === "object"
+          ? toolCall.args as Record<string, unknown>
+          : undefined;
+        const commandLine = typeof args?.CommandLine === "string" ? args.CommandLine : "";
+        if (!conversationId || !toolCallId || !commandLine) {
+          return { decision: "ask" };
+        }
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:antigravity",
+          conversationId,
+        );
+        if (!threadId) {
+          return { decision: "ask" };
+        }
+        const turnId = context.turnState.activeTurnIdForThread({
+          backend: "acp:antigravity",
+          threadId,
+        });
+        if (!turnId) {
+          return { decision: "ask" };
+        }
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "acp:antigravity",
+          threadId,
+          turnId,
+          toolUseId: toolCallId,
+          toolName,
+          command: commandLine,
+          isDaemon: args?.IsDaemon === true,
+        });
+        return prepared
+          ? { decision: "ask", overwrite: { CommandLine: prepared.wrappedCommand } }
+          : { decision: "ask" };
+      },
+      handleOpenCodePreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser) return undefined;
+        const parsed = parseOpenCodePreToolUsePayload(payload);
+        if (!parsed) return undefined;
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:opencode",
+          parsed.sessionId,
+        );
+        if (!threadId) return undefined;
+        const turnId = context.turnState.activeTurnIdForThread({
+          backend: "acp:opencode",
+          threadId,
+        });
+        if (!turnId) return undefined;
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "acp:opencode",
+          threadId,
+          turnId,
+          toolUseId: parsed.toolUseId,
+          toolName: parsed.toolName,
+          command: parsed.command,
+        });
+        return prepared ? { command: prepared.wrappedCommand } : undefined;
+      },
+      handleOpenCodePostToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser) return;
+        const parsed = parseOpenCodePostToolUsePayload(payload);
+        if (!parsed) return;
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:opencode",
+          parsed.sessionId,
+        );
+        if (!threadId) return;
+        await automaticCommandTokenMiser.confirmToolCompletion({
+          backend: "acp:opencode",
+          threadId,
+          toolUseId: parsed.toolUseId,
+          output: parsed.output,
+        });
+      },
+      handleCodexPreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser || isLegacyCodexTokenMiserActive()) return undefined;
+        const parsed = parseCodexPreToolUsePayload(payload);
+        if (!parsed) return undefined;
+        const turnId = parsed.turnId || context.turnState.activeTurnIdForThread({
+          backend: "codex",
+          threadId: parsed.threadId,
+        }) || "";
+        if (!turnId) return undefined;
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "codex",
+          threadId: parsed.threadId,
+          turnId,
+          toolUseId: parsed.toolUseId,
+          toolName: "Bash",
+          command: parsed.command,
+          tty: parsed.tty,
+        });
+        return prepared
+          ? buildCodexPreToolUseRewriteOutput(parsed.toolInput, prepared.wrappedCommand)
+          : undefined;
+      },
+      handleCodexPostToolUse: async (payload) => {
+        const parsed = parseCodexPostToolUsePayload(payload);
+        if (!parsed) return;
+        await ports.confirmCodexAutomaticCommand({
+          threadId: parsed.threadId,
+          toolUseId: parsed.toolUseId,
+          output: serializeToolResponse(parsed.toolResponse),
+        });
+      },
     });
     tokenMiserCodeModeReducerDescriptorPath =
       tokenMiserHookBridge.codeModeReducerDescriptorPath;
-    tokenMiserPluginManager = new TokenMiserPluginManager({
-      stateDir: tokenMiserStateDir,
-      profileName: resolveActiveProfileName(),
-      executablePath: process.execPath,
-      hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
+  }
+  if (!automaticCommandTokenMiser && tokenMiserStore) {
+    automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        if (
+          backend === "codex"
+          && ports.resolveTokenMiserEnabledFn()
+          && ports.tokenMiserReducerCapabilityState === "supported"
+        ) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
+          backend,
+          await ports.resolveTokenMiserThreadOverride(backend, threadId),
+        );
+      },
+      resolveParentModel: (backend, threadId) =>
+        ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
   }
   const acpWorktreeRepositoryResolver =
@@ -918,12 +1367,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     mcpGatewayTools = new McpGatewayToolService({
       connections: { requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params) },
       selectedConnections: async (context) => {
-        if (!ports.isLiveDynamicToolCall(context.backend, context)) throw new Error("MCP gateway tools require an active turn on the owning thread.");
+        if (!ports.isLiveDynamicToolCall(context.backend, context)) {
+          if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+          throw new Error("MCP gateway tools require an active turn on the owning thread.");
+        }
         const denied = await ports.dynamicToolPermissionDenied(context.backend, "mcp_connections", {
           ...context, tool: "call_mcp_tool",
         });
-        if (denied) throw new Error(`The messaging actor lacks permission for MCP gateway tools (${denied}).`);
-        return await ports.readMcpGatewaySelection(context);
+        if (denied) {
+          if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
+          throw new Error(agentToolPermissionDeniedMessage("call_mcp_tool", denied));
+        }
+        const selected = await ports.readMcpGatewaySelection(context);
+        // The turn may have ended during the permission or selection read.
+        if (context.recheckScriptAccess && !ports.isLiveDynamicToolCall(context.backend, context)) {
+          throw new ScriptToolError("CAPABILITY_DENIED");
+        }
+        return selected;
       },
       scopeKey: (context) => {
         const access = ports.taskMonitorForThread(context)?.mcpAccess;
@@ -940,11 +1400,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       elicit: (request, invocation, context, signal) => ports.requestUpstreamMcpForm(request, invocation, context, signal),
     });
   }
-  initialize.push(() => {
-    if (ports.tokenMiserStore) {
-      void ports.initializeTokenMiserLedger();
-    }
-  });
   const gitDirectoryService =
     options?.gitDirectoryService ??
     new GitDirectoryService({
@@ -963,7 +1418,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     });
   const worktreeArchiveService =
     options?.worktreeArchiveService ??
-    new WorktreeArchiveService({ gitEnv: codexEnv });
+    new WorktreeArchiveService({
+      gitEnv: codexEnv,
+      dependencyTrash: process.platform === "darwin"
+        ? new ArchiveDependencyTrash(resolveActiveProfilePath("state/archive-dependency-trash"))
+        : undefined,
+    });
   const worktreeRecoveryService =
     options?.worktreeRecoveryService ??
     new WorktreeRecoveryService({ gitEnv: codexEnv });
@@ -977,11 +1437,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ? undefined
       : options?.agentToolMcpServer ??
         new AgentToolMcpServer({
+          verifyCodexThreadId: true,
+          // Agents that cannot load skills natively are told where each SKILL.md is.
+          ...(writesBundledSkills ? { resolveBundledSkillRoot: writeListedSkillRoot } : {}),
           resolveCallContext: (context) =>
-            ports.resolveAgentToolMcpCallContext(context),
-          resolveCatalogs: (context) => context.managedReview
+            ports.resolveAgentToolMcpCallContext(context, "invoke"),
+          resolveCatalogs: async (context, scope) => context.managedReview
             ? [{ id: "managed_review", router: managedReviewLedgerRouter }]
-            : context.threadId && ports.isTaskMonitorThread({ ...context, threadId: context.threadId })
+            : context.taskMonitor || (context.threadId && ports.isTaskMonitorThread({ ...context, threadId: context.threadId }))
             ? [
                 { id: "thread_orchestration", router: new AgentToolRouter([
                   ...buildPwrAgentTaskMonitorToolDefinitions(async (request) => await ports.handleAgentTaskMonitorRequest(request), "monitor"),
@@ -990,11 +1453,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 { id: "mcp_connections", router: new AgentToolRouter(buildMcpGatewayToolDefinitions(ports.mcpGatewayTools)) },
                 { id: "forge", router: new AgentToolRouter(ports.buildTaskMonitorForgeToolDefinitions(ports.resolveForgeToolPolicy())) },
               ]
+            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined)
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
+              routingTools,
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              assignedAgentHandler: ports.assignedAgentHandler,
+              workflowHandler: ports.workflowHandler,
+              scriptHandler: ports.scriptHandler,
+              scriptSdk: ports.scriptSdk,
               federationHandler: ports.federationHandler,
               mcpGatewayTools: ports.mcpGatewayTools,
               mcpConnectionHandler: async (request) =>
@@ -1003,30 +1472,59 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               messagingWorkingUpdatesHandler: ports.messagingWorkingUpdatesHandler,
               taskMonitorHandler: async (request) =>
                 await ports.handleAgentTaskMonitorRequest(request),
+              promptTemplateOwner: ports.promptTemplateOwner,
               threadInspectionHandler: ports.threadInspectionHandler,
               forgeReadHandler: ports.gatedForgeReadHandler,
               forgePrToolHandler: ports.gatedForgePrToolHandler,
               forgeToolPolicy: ports.resolveForgeToolPolicy(),
               threadOrchestrationHandler: ports.threadOrchestrationHandler,
-              tokenMiserStore: ports.tokenMiserStore,
-              tokenMiserFocused: ports.tokenMiserService?.focused,
+              tokenMiserStore: (
+                context.backend === "codex"
+                  ? Boolean(context.tokenMiserEnabled)
+                    || ports.resolveAutomaticTokenMiserEnabled(
+                      "codex",
+                      context.threadId
+                        ? await ports.resolveTokenMiserThreadOverride("codex", context.threadId)
+                        : undefined,
+                    )
+                  : ports.resolveAutomaticTokenMiserEnabled(
+                      context.backend,
+                      context.threadId
+                        ? await ports.resolveTokenMiserThreadOverride(context.backend, context.threadId)
+                        : undefined,
+                    )
+              ) ? ports.tokenMiserStore : undefined,
+              tokenMiserDirectDelivery: context.backend === "codex"
+                && !(ports.resolveTokenMiserEnabledFn() && ports.tokenMiserReducerCapabilityState === "supported"),
+              tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
+              boundedCommandCapture: ["acp:antigravity", "acp:opencode", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
+                ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
               threadTodoHandler: ports.threadTodoHandler,
+              fileOutlineTool: ports.fileOutlineTool,
+              terminalOutputHandler: ports.terminalOutputHandler,
+              embeddingAgentTool: ports.embeddingAgentTool,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
-              researchHandler: ports.mcpResearchHandler,
+              factoryHandler: ports.factoryHandler,
+              researchHandler: context.backend === "codex" ? ports.advertisedResearchHandler : ports.mcpResearchHandler,
+              researchDecisionsReady: await ports.isResearchDecisionsReady(),
               checkoutHandler: ports.checkoutHandler,
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
-              taskMonitorRole: "all",
-              antigravityMcpContext: context.backend === "acp:antigravity" && !context.stdioFallback,
+              taskMonitorRole: "parent",
+              antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>
             ports.authorizeAgentToolMcpCall(params),
+          discoverScriptTools: (context, entries) => ports.discoverScriptTools(context, entries),
+          onCodexToolResult: (call) => ports.publishNativeVoiceMcpToolCall(call),
           isToolAdvertised: async (name, context) => isAgentToolAdvertisedLocally(name)
+            && (name !== "capture_token_miser_command" || !context.threadId
+              || ports.boundedCommandsEnabled(await ports.resolveTokenMiserThreadOverride(context.backend, context.threadId)))
             && (name !== "create_monitor_delegation" || !context.threadId
               || await ports.isJobMonitorCreationEnabled({ backend: context.backend, threadId: context.threadId }))
             && (name !== "manage_pwragent" || await ports.canManagePwrAgent(
-              await ports.resolveAgentToolMcpCallContext(context) ?? context, true)),
+              ports.resolveAgentToolMcpCallContext(context, "catalog") ?? context, true)),
           resolveToolResultReminder: (context) =>
             ports.takeAcpMonitorJobSuggestion(context),
         });
@@ -1037,7 +1535,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         (createsLiveCodexClient
           ? new AgentToolMcpServer({
               resolveCallContext: (context) =>
-                ports.resolveAgentToolMcpCallContext(context),
+                ports.resolveAgentToolMcpCallContext(context, "invoke"),
               authorizeToolCall: refuseUnlistedPdfTool,
               isToolAdvertised: isAgentToolAdvertisedLocally,
               resolveCatalogs: () => [
@@ -1053,12 +1551,42 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               ],
             })
           : undefined);
-  claudeAgentToolMcpServer = agentToolMcpServer;
+  // Selector rules belong to the profile owner, even when the provider is
+  // a replay client. Injected clients without an owner stay storage-free.
+  const storage = settingsService || ownerAdmission ? getTurnRoutingStorage() : undefined;
+  const routing = options?.turnRouting ?? (storage ? new TurnRoutingService(storage, settingsService,
+    async (backend, discoveredOnly) => backend === "codex" && discoveredOnly
+      ? buildLaunchpadOptions(backend, await ports.readCodexDefaultModelsOnce("thread-start-defaults"), { allowFallbackModels: false })
+      : ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
+  const routingTools: RegistryDependencies["routingTools"] = routing && {
+    service: routing,
+    access: async (caller) => {
+      if (!caller.turnId || !ports.isLiveDynamicToolCall(caller.backend, caller)) return undefined;
+      const mode = await ports.resolveAgentCallerExecutionMode(caller);
+      return await ports.canManagePwrAgent(caller) ? mode : undefined;
+    },
+  };
   const claudeBackend = new ClaudeBackend({
+    onCompactionReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId }),
+    routedKeyRevision: (id) => {
+      const key = routing?.vault?.readApiKeyRecords().find((record) => record.id === id);
+      return key && `${key.updatedAt}:${key.valueSha256Prefix}`;
+    },
+    resolveRoutedKey: async (id) => routing?.vault && await resolveRoutedKey(routing.vault, id, "claude"),
     inspectInstallation: options?.useMachineClaudeDiscovery
       ? inspectClaudeInstallation
       : async () => ({ authStatus: "unknown" }),
-    resolveEnv: async () => await settingsService?.resolveTerminalSpawnEnvAsync() ?? process.env,
+    resolveEnv: async () => (await resolveHostSpawnEnvFn?.()) ?? await resolveHostSpawnEnv(),
+    // Claude Code loads the bundled skills from a local plugin, for PwrAgent's sessions only.
+    ...(writesBundledSkills ? { resolveSkillPlugin: async () => (await materializeBundledSkillSet()).pluginRoot } : {}),
+    ...(settingsService
+      ? {
+          resolveProviderEnvOverlay: async () => await settingsService.resolveProviderEnvOverlay("claude"),
+          providerEnvRevision: () => settingsService.providerEnvOverlayRevision("claude"),
+          readCustomModels: () => settingsService.readProviderEnvOverlay("claude")?.customModels,
+        }
+      : {}),
+    readContextWindow: () => options?.configStore?.read("models")?.claude?.contextWindow,
     openExternal: async (url) => { await getOwnerHostServices().links.openExternal(url); },
     // A chunk's __dirname is its own folder; this module is bundled into
     // the main entry, beside the worker.
@@ -1067,6 +1595,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }),
     emit: async (event) => { await ports.emit(event); },
     onFollowUpTurnStarted: (turn) => { context.turnState.rememberTurnInputSource({ ...turn, backend: "claude" }, "agent"); },
+    onOwnSessionGone: async (event) => { await ports.archiveOrphanedClaudeThread(event); },
     request: async (request, signal) => await ports.handleServerRequest("claude", request, signal),
     cancelRequest: async (threadId, turnId, requestId) => {
       const key = buildPendingRequestKey({ backend: "claude", threadId, requestId });
@@ -1094,13 +1623,82 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       backend: "claude", threadId, prompt, source,
     }),
     recordSubAgents: async (params) => await ports.recordClaudeSubAgents(params),
+    ...(automaticCommandTokenMiser
+      ? {
+          tokenMiser: {
+            prepareBashCommand: async (params) =>
+              await automaticCommandTokenMiser!.prepareCommand({
+                backend: "claude",
+                threadId: params.threadId,
+                turnId: params.turnId,
+                toolUseId: params.toolUseId,
+                toolName: "Bash",
+                command: params.command,
+                runInBackground: params.runInBackground,
+              }),
+            getOriginalBashCommand: (threadId, toolUseId) =>
+              automaticCommandTokenMiser!.getOriginalCommand("claude", threadId, toolUseId),
+            confirmBashCompletion: async (params) => {
+              await automaticCommandTokenMiser!.confirmToolCompletion({
+                backend: "claude",
+                threadId: params.threadId,
+                toolUseId: params.toolUseId,
+                output: params.output,
+                rejected: params.rejected,
+              });
+            },
+            discardBashCommand: async (threadId, toolUseId) => {
+              await automaticCommandTokenMiser!.confirmToolCompletion({
+                backend: "claude",
+                threadId,
+                toolUseId,
+                rejected: true,
+              });
+            },
+            reducePostToolUseOutput: async (params) =>
+              await automaticCommandTokenMiser!.reducePostToolUseOutput({
+                backend: "claude",
+                threadId: params.threadId,
+                turnId: params.turnId,
+                toolUseId: params.toolUseId,
+                toolName: params.toolName,
+                commandLabel: params.commandLabel,
+                output: params.output,
+              }),
+          },
+        }
+      : {}),
     planLimits: planLimits,
     ...options?.claudeBackendOptions,
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
   });
+  const runtimePolicy = getOptionalOwnerHostServices()?.runtimePolicy;
+  const isAcpAgentEnabled = options?.isAcpAgentEnabled ?? (runtimePolicy || options?.configStore ? (registryId: string) => {
+    if (runtimePolicy) {
+      return runtimePolicy.enabledBackends.includes(`acp:${registryId}` as AppServerBackendKind);
+    }
+    const providers = options?.configStore?.read("providers");
+    return providers ? acpProviderEnabledFromSnapshot(providers, registryId) : true;
+  } : undefined);
+  const grokHelperEnabled = () => (isAcpAgentEnabled?.("grok") ?? true)
+    && (getOwnerHostServices().runtimePolicy?.enabledBackends.includes("acp:grok") ?? true);
   const acpBackend = new AcpBackendAdapter({
+    ...(runtimePolicy ? { runtimePolicy } : {}),
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
     planLimits: planLimits,
+    quotaHoldStorage: options?.acpQuotaHoldStorage ?? (isAppStateInitialized() ? createAcpQuotaHoldStorage() : undefined),
+    resolveQuotaAccountKey: (backend) => {
+      try {
+        return usageAccountKey(undefined, resolveUsageAccountGroupsFn()[backend]);
+      } catch {
+        return undefined;
+      }
+    },
+    onQuotaHoldEntered: (backend) => {
+      void threadTurnQueue.holdBackendForQuota(backend).catch((error) => {
+        backendRegistryLog.warn("ACP quota hold queue publication failed", { backend, error: String(error) });
+      });
+    },
     resolveAntigravityUsageAccountKey: () => {
       try {
         return usageAccountKey(undefined, resolveUsageAccountGroupsFn()["acp:antigravity"]);
@@ -1111,38 +1709,100 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     acpAgentStore: options?.acpAgentStore,
     acpRolloutStore: options?.acpRolloutStore,
     acpSessionStore: options?.acpSessionStore,
+    recordSubAgents: async (params) => await ports.recordAcpSubAgents(params),
     agentToolMcpServer,
+    onGrokWakeReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "acp:grok", threadId }),
+    onFollowUpTurnStarted: (turn) => {
+      // Admission observes the wake even while the preceding terminal is
+      // still making its way through this session's notification queue.
+      context.turnState.registerTurn(turn);
+      context.turnState.rememberTurnInputSource(turn, "agent");
+    },
     onTurnTerminalIngress: (turn) => managedReviewCandidateLedger.retireToolTurn(turn),
     readJobMonitorCreationPreference: (backend, threadId) => ports.isJobMonitorCreationEnabled({ backend, threadId }),
+    isTaskMonitorThread: (backend, threadId) => ports.isTaskMonitorThread({ backend, threadId }),
     captureStores: captureStores,
     managedMcpGatewayAvailable: mcpGatewayTools !== undefined,
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
+    ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
+    ...(settingsService
+      ? {
+          resolveProviderEnvOverlay: async (backend: AcpBackendId) => await settingsService.resolveProviderEnvOverlay(backend),
+          providerEnvRevision: (backend: AcpBackendId) => settingsService.providerEnvOverlayRevision(backend),
+          readCustomModels: (backend: AcpBackendId) => settingsService.readProviderEnvOverlay(backend)?.customModels,
+        }
+      : {}),
+    resolveOpenCodeCatalogSummary: () => {
+      const configuredProviders = ports.resolveCodexModelProvidersFn();
+      return buildOpenCodeCatalogSummary({
+        providers: configuredProviders,
+        codexCatalogStates: ports.codexModelProviderCatalog.catalogStatesForProviders(configuredProviders),
+        vaultRecords: settingsService?.readApiKeyRecords?.() ?? [],
+        readStandaloneState: (baseUrl) =>
+          ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
+      });
+    },
+    resolveOpenCodeRuntimeConfig: async (context) => await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,
+      resolveCodexModelProviderKeys: ports.resolveCodexModelProviderKeysFn,
+      resolveEligibleOpenCodeVaultEntries: (coveredBaseUrls) =>
+        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls) ?? Promise.resolve([]),
+      resolveCodexProviderGateways: (providers) =>
+        settingsService?.resolveCodexProviderGateways?.(providers) ?? Promise.resolve({}),
+      catalog: ports.codexModelProviderCatalog,
+      emitProviderStatusUpdated: () => ports.emit({
+        backend: "acp:opencode",
+        notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+      }),
+      probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
+      ...(runtimePolicy
+        ? {
+            outpostPolicy: {
+              runtimePolicy,
+              executionMode: context?.executionMode ?? runtimePolicy.executionModes[0] ?? "default",
+            },
+          }
+        : {}),
+    }),
+    ...(process.platform !== "win32" && tokenMiserHookBridge
+      ? {
+          antigravityTokenMiserHook: {
+            executablePath: process.execPath,
+            hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
+            bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
+            ensureBridgeStarted: async () => {
+              await tokenMiserHookBridge?.start();
+            },
+          },
+          ...(!runtimePolicy
+            ? {
+                opencodeTokenMiserHook: {
+                  bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
+                  ensureBridgeStarted: async () => {
+                    await tokenMiserHookBridge?.start();
+                  },
+                },
+              }
+            : {}),
+        }
+      : {}),
+    // OpenCode loads the bundled skills from a folder its staged config adds.
+    ...(writesBundledSkills
+      ? { resolveOpenCodeSkillRoots: async () => [(await materializeBundledSkillSet()).skillRoot] }
+      : {}),
     discoverLocalAcpAgents:
       options?.discoverLocalAcpAgents
       ?? (options?.useMachineAcpDiscovery
         ? createLocalAcpAgentDiscovery(
             {
               configStore: options?.configStore ?? getDesktopConfigStore(),
-              ...(settingsService
-                ? {
-                    resolveEnv: async () =>
-                      await settingsService.resolveTerminalSpawnEnvAsync(),
-                  }
-                : {}),
+              ...(resolveHostSpawnEnvFn ? { resolveEnv: resolveHostSpawnEnvFn } : {}),
+              ...(runtimePolicy ? { runtimePolicy } : {}),
             },
           )
         : noLocalAcpAgentDiscovery),
-    isAcpAgentEnabled:
-      options?.isAcpAgentEnabled
-      ?? (options?.configStore
-        ? (registryId) => {
-            const providers = options.configStore?.read("providers");
-            return providers
-              ? acpProviderEnabledFromSnapshot(providers, registryId)
-              : true;
-          }
-        : undefined),
+    isAcpAgentEnabled,
     resolveProviderDependencyFingerprint: options?.configStore
       ? (registryId) =>
           providerProjectionForRegistryId(
@@ -1155,8 +1815,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       if (event.notification.method === "thread/agent/updated") ports.invalidateThreadListCache(event.backend);
       await ports.emit(event);
     },
-    handleServerRequest: async (backend, request) =>
-      await ports.handleServerRequest(backend, request),
+    handleServerRequest: async (backend, request, signal) =>
+      await ports.handleServerRequest(backend, request, signal),
     resolveMcpConnectionServers: async ({ backendId, sessionId }) => {
       if (!sessionId) return undefined;
       const overlay = await ports.overlayStore.getThreadOverlayState({
@@ -1186,14 +1846,83 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       });
     }));
   });
+  initialize.push(() => {
+    const store = options?.configStore;
+    if (!store) return;
+    // Claude Code lists other model variants under the other window, so a
+    // change re-reads its catalog. Running threads keep the window they have.
+    let contextWindow = store.read("models")?.claude?.contextWindow;
+    // Saved environment rows change where an agent sends requests, so Claude
+    // re-reads its sign-in and catalog. Custom models only republish the
+    // catalog. Running sessions pick the environment up between turns.
+    let overlays = store.read("models")?.providerEnvOverlays ?? {};
+    ports.unsubscribers.push(store.subscribe(["models"], () => {
+      const nextOverlays = store.read("models")?.providerEnvOverlays ?? {};
+      if (nextOverlays === overlays) return;
+      const previousOverlays = overlays;
+      overlays = nextOverlays;
+      for (const backend of new Set([...Object.keys(previousOverlays), ...Object.keys(nextOverlays)])) {
+        const before = previousOverlays[backend];
+        const after = nextOverlays[backend];
+        const envChanged = JSON.stringify(before?.env ?? []) !== JSON.stringify(after?.env ?? []);
+        const modelsChanged = JSON.stringify(before?.customModels ?? []) !== JSON.stringify(after?.customModels ?? []);
+        if (!envChanged && !modelsChanged) continue;
+        if (backend === "claude") {
+          void claudeBackend.providerEnvironmentChanged({ env: envChanged }).catch((error: unknown) => {
+            backendRegistryLog.warn("Claude refresh after a Settings environment change failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        } else if (isAcpBackendId(backend)) {
+          void ports.emit({
+            backend,
+            notification: { method: "backend/providerStatus/updated", params: { backend } },
+          }).catch((error: unknown) => {
+            backendRegistryLog.warn("Could not republish an agent after a Settings environment change", {
+              backend, error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
+    }));
+    ports.unsubscribers.push(store.subscribe(["models"], () => {
+      const next = store.read("models")?.claude?.contextWindow;
+      if (next === contextWindow) return;
+      contextWindow = next;
+      void claudeBackend.contextWindowChanged().catch((error: unknown) => {
+        backendRegistryLog.warn("Claude model catalog refresh after a context window change failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }));
+  });
   const providerRuntimeFingerprints = configStore
     ? readProviderRuntimeFingerprints(configStore.read("providers"))
     : undefined;
   initialize.push(() => {
     if (ports.configStore) {
+      const codexHooksRequested = () => process.platform !== "win32" && tokenMiserStateDir
+        ? resolveTokenMiserBoundedCommands()
+          ? "automatic" : resolveTokenMiserEnabledFn() && !resolveManagedTokenMiserActivationRequiredFn()
+            ? "postOnly" : "off"
+        : "off";
+      let lastCodexHooksRequested = codexHooksRequested();
       ports.unsubscribers.push(
         ports.configStore.subscribe(["experimental"], () => {
           ports.tokenMiserDiagnostics?.isEnabled();
+          const requested = codexHooksRequested();
+          if (requested !== lastCodexHooksRequested) {
+            lastCodexHooksRequested = requested;
+            // New captures consult the live settings. Keep the owner bridge
+            // available for PostToolUse and reducer acknowledgments from
+            // commands already running on a draining generation.
+            ports.codexRuntimeRestartPending = true;
+            void ports.requestCodexRuntimeSwitch().catch((error) => {
+              backendRegistryLog.warn("Could not apply the Codex Token Miser setting", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          }
         }),
       );
   
@@ -1230,6 +1959,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const createScratchProjectDirectory =
     options?.createScratchProjectDirectory ?? defaultCreateScratchProjectDirectory;
   createScheduledThreadActionFn = options?.createScheduledThreadAction;
+  const codexTitleGenerator: ThreadTitleGenerator | undefined =
+    openAiProviderEnabled && codexClient.generateTitle
+      ? {
+          generateTitle: (params) =>
+            ports.codexClient.generateTitle!(params),
+        }
+      : undefined;
   threadTitleGenerationService =
     options?.threadTitleGenerationService === null
       ? undefined
@@ -1238,12 +1974,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? createReplayThreadTitleService()
           : new ThreadTitleGenerationService({
               generators: {
-                codex: openAiProviderEnabled && codexClient.generateTitle
-                  ? {
-                      generateTitle: (params) =>
-                        ports.codexClient.generateTitle!(params),
-                    }
-                  : undefined,
+                codex: codexTitleGenerator,
               },
               generatorResolver: (backend) => {
                 if (!isAcpBackendId(backend)) {
@@ -1279,6 +2010,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     ports.acpBackend.getClient(acpBackend),
                   getSession: (acpBackend, threadId) =>
                     ports.acpBackend.getSession(acpBackend, threadId),
+                  modelRunsLocally: (model) => acpModelMayRunOnLocalProvider({
+                    backend,
+                    model,
+                    providers: ports.resolveCodexModelProvidersFn(),
+                    vaultProviders: ports.resolveOpenCodeVaultProvidersFn(),
+                  }),
+                  localModelFallback: codexTitleGenerator,
                 });
               },
             }));
@@ -1291,9 +2029,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const codexModelProviderCatalog = new CodexModelProviderCatalog({
     resolveProviders: () => ports.resolveCodexModelProvidersFn(),
     resolveKeys: () => ports.resolveCodexModelProviderKeysFn(),
+    ...(settingsService
+      ? { resolveGateway: async (provider: CodexModelProviderSettings) => await settingsService.resolveCodexProviderGateway?.(provider) }
+      : {}),
     verifyPortable: async (provider, key) => {
       const command = settingsService ? (await settingsService.resolveCodexCommand()).command : codexCommand ?? "codex";
-      return await verifyPortableProvider(provider, key, command);
+      return await verifyPortableProvider(provider, key, command,
+        await settingsService?.resolveCodexProviderHeaderEnv?.(provider));
     },
     ...(options?.codexModelProviderFetch ? { fetch: options.codexModelProviderFetch } : {}),
     ...(options?.codexModelProviderNow ? { now: options.codexModelProviderNow } : {}),
@@ -1307,7 +2049,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     codex: {
       // Codex's own catalog, then every configured provider's models. A
       // provider that cannot be reached must not hide Codex's models.
-      listModels: !openAiProviderEnabled || codexModelClient.listModels || resolveCodexModelProvidersFn().length
+      listModels: !openAiProviderEnabled || codexModelClient.listModels || Boolean(options?.resolveCodexModelProviders || settingsService)
         ? async (diagnostics) => [
             ...(openAiProviderEnabled ? await codexModelClient.listModels?.(diagnostics) ?? [] : []),
             ...await ports.codexModelProviderCatalog.listModelOptions().catch((error: unknown) => {
@@ -1321,6 +2063,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   });
   const publishCodexProviderModels = (): void => {
+    ports.acpBackend.invalidateOpenCodeRuntimeConfig();
     void ports.applyCodexModelProviderConfigChange().catch((error: unknown) => {
       backendRegistryLog.warn("Codex model provider change not published", {
         error: error instanceof Error ? error.message : String(error),
@@ -1355,7 +2098,34 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ? { settleMs: options.queuedMessageTitleSettleMs }
       : {}),
   });
-  const threadTurnQueue = new ThreadTurnQueue({
+  const providerConcurrencyAdmissionListeners = new Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >();
+  let threadTurnQueue!: ThreadTurnQueue;
+  const providerConcurrencyScheduler = new ProviderConcurrencyScheduler({
+    initialPolicies: configStore?.read("models").providerAutomationPolicies,
+    onAdmitted: (entries) => {
+      for (const entry of entries) {
+        if (!entry.id.startsWith("pr-auto-dispatch:")) {
+          const parsed = parseThreadIdentityKey(entry.threadKey);
+          if (parsed) {
+            threadTurnQueue.drainAdmittedSlot(parsed);
+          } else {
+            providerConcurrencyScheduler.releaseSlot(
+              entry.provider,
+              entry.threadKey,
+              "cancelled",
+            );
+          }
+        }
+      }
+      for (const listener of providerConcurrencyAdmissionListeners) {
+        listener(entries);
+      }
+    },
+  });
+  threadTurnQueue = new ThreadTurnQueue({
+    providerConcurrency: providerConcurrencyScheduler,
     isAdmissionHeld: () => ports.restartGate.phase === "quieting",
     startTurn: async (entry) => await ports.startTurnNow(entry),
     prepareDispatch: (entry) => subAgentMonitorService.prepareTaskMonitorWakeDispatch(entry),
@@ -1366,25 +2136,27 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     canSteerThread: (entry) => !ports.stoppingRunningTurnsForShutdown
       && !ports.threadHasBlockingWorkspaceMove(entry)
       && ports.getActiveTurnForThread(entry) !== undefined
+      && !ports.isActiveTurnCompacting(entry)
       && ports.findReviewForParentTurn({
         backend: entry.backend,
         parentThreadId: entry.threadId,
       })?.mode !== "native",
     prepareSteer: async (entry) => {
       const active = ports.getActiveTurnForThread(entry);
-      if (!active) return undefined;
+      if (!active || ports.isActiveTurnCompacting(entry)) return undefined;
       const supportsSteering = entry.backend === "acp:antigravity"
         ? acpBackend.supportsActiveAntigravitySteering(entry.threadId)
         : (await ports.listBackends({ includeUnavailable: true })).backends
           .find((candidate) => candidate.kind === entry.backend)?.capabilities.steerTurn;
       if (!supportsSteering) return undefined;
-      // Review ownership can change while backend discovery is pending.
-      if (ports.findReviewForParentTurn({
+      // Review ownership or compaction can start while backend discovery is pending.
+      if (ports.isActiveTurnCompacting(entry) || ports.findReviewForParentTurn({
         backend: entry.backend,
         parentThreadId: entry.threadId,
       })?.mode === "native") return undefined;
       return async (delivery) => {
         if (ports.getActiveTurnForThread(entry)?.turnId !== active.turnId) return "retry";
+        if (ports.isActiveTurnCompacting(entry)) return undefined;
         try {
           const result = await ports.steerTurn({
             backend: delivery.backend,
@@ -1392,11 +2164,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             expectedTurnId: active.turnId,
             requestId: delivery.id,
             input: delivery.input,
+            ...(delivery.backend === "claude" && delivery.interruptTurnId === active.turnId
+              ? { delivery: "now" as const } : {}),
           }, delivery.messageOrigin);
           return { backend: result.backend, threadId: result.threadId, turnId: result.turnId };
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/no active turn|expected active turn id/.test(message)) {
+          if (isRetryableQueuedSteerError(error)) {
             const current = ports.getActiveTurnForThread(entry);
             return current?.turnId !== active.turnId ? "retry" : undefined;
           }
@@ -1410,11 +2183,21 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ports.stoppingRunningTurnsForShutdown
       || ports.threadHasActiveTurn(threadId, backend)
       || ports.threadHasBlockingWorkspaceMove({ backend, threadId })
+      // Another thread's Git action holds this thread's checkout.
+      || ports.threadCheckoutReserved({ backend, threadId })
       // A send waits behind a checkout restore like a queued message.
       || ports.checkoutRestores.has(buildThreadIdentityKey(backend, threadId)),
+    hasActiveTurn: ({ backend, threadId }) =>
+      context.turnState.hasRegisteredTurnForThread({ backend, threadId }),
+    isQuotaHeld: (backend, entry) => isAcpBackendId(backend)
+      && acpBackend.quotaHeldUntil(backend, entry.threadId, entry.model) !== undefined,
     isDispatchHeld: (entry) => restartGateHolds(ports.restartGate, {
       ...(entry.restartContinuation && entry.id ? { restartEntryId: entry.id } : {}),
     }, Date.now()),
+    onDispatchAvailable: (thread) => {
+      if (context.lifecycle.closed || ports.stoppingRunningTurnsForShutdown) return;
+      managedReviewService.scheduleDrainDeferredReviewStarts(thread);
+    },
     onLifecycle: async (event) => await ports.emitTurnQueueLifecycle(event),
   });
   initialize.push(() => {
@@ -1422,6 +2205,61 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   });
   initialize.push(() => {
     ports.restoreRestartContinuations();
+  });
+  initialize.push(() => {
+    setProviderConcurrencyStatusResolver((provider) =>
+      providerConcurrencyScheduler.statusForProvider(provider),
+    );
+    ports.unsubscribers.push(() => {
+      setProviderConcurrencyStatusResolver(undefined);
+    });
+    ports.unsubscribers.push(
+      context.turnState.onTurnRegistered((turn) => {
+        providerConcurrencyScheduler.markInFlight(
+          turn.backend,
+          buildThreadIdentityKey(turn.backend, turn.threadId),
+        );
+        managedReviewService.rebindDeferredReviewStartsForStartedTurn(turn);
+      }),
+    );
+    ports.unsubscribers.push(
+      context.turnState.onStartReservationReleased((threadId) => {
+        if (context.lifecycle.closed || ports.stoppingRunningTurnsForShutdown) return;
+        managedReviewService.scheduleDrainDeferredReviewStarts({ backend: "codex", threadId });
+      }),
+    );
+    ports.unsubscribers.push(
+      context.turnState.onTurnUnregistered((key) => {
+        const parsed = parseActiveTurnKey(key);
+        if (!parsed) return;
+        if (
+          !context.turnState.hasRegisteredTurnForThread({
+            backend: parsed.backend,
+            threadId: parsed.threadId,
+          })
+        ) {
+          providerConcurrencyScheduler.releaseSlot(
+            parsed.backend,
+            buildThreadIdentityKey(parsed.backend, parsed.threadId),
+            "completed",
+          );
+        }
+      }),
+    );
+    if (!configStore) return;
+    let previous = configStore.read("models").usageAccountGroups ?? {};
+    ports.unsubscribers.push(configStore.subscribe(["models"], () => {
+      const modelsConfig = configStore.read("models");
+      providerConcurrencyScheduler.syncCaps(
+        modelsConfig.providerAutomationPolicies,
+      );
+      const current = modelsConfig.usageAccountGroups ?? {};
+      for (const backend of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+        if (!isAcpBackendId(backend) || previous[backend] === current[backend]) continue;
+        acpBackend.refreshQuotaAccount(backend, usageAccountKey(undefined, previous[backend]));
+      }
+      previous = current;
+    }));
   });
 
   const isCodexBootstrapDeferredFn =
@@ -1492,7 +2330,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get readThreadUsageActivities() { return overlayStore.readThreadUsageActivities?.bind(overlayStore); },
         get readThreadUsageActivityForTurn() { return overlayStore.readThreadUsageActivityForTurn?.bind(overlayStore); },
         get readThreadTurnUsageLines() { return overlayStore.readThreadTurnUsageLines?.bind(overlayStore); },
+        get readThreadLatestCumulativeUsage() { return overlayStore.readThreadLatestCumulativeUsage?.bind(overlayStore); },
+        get readPricingHistoryRevision() { return overlayStore.readPricingHistoryRevision?.bind(overlayStore); },
+        get readThreadSpendMicros() { return overlayStore.readThreadSpendMicros?.bind(overlayStore); },
         get listThreadCompactions() { return overlayStore.listThreadCompactions?.bind(overlayStore); },
+        get readLatestThreadCompactionAt() { return overlayStore.readLatestThreadCompactionAt?.bind(overlayStore); },
+        get readThreadContextWindow() { return overlayStore.readThreadContextWindow?.bind(overlayStore); },
         get recordThreadCompaction() { return overlayStore.recordThreadCompaction?.bind(overlayStore); },
         get readLatestThreadUsageModel() { return overlayStore.readLatestThreadUsageModel?.bind(overlayStore); },
         readThreadTokenMiserGateTotals: (...args) => overlayStore.readThreadTokenMiserGateTotals(...args),
@@ -1539,6 +2382,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get markThreadToolInvocationNoisy() { return overlayStore.markThreadToolInvocationNoisy?.bind(overlayStore); },
         get readRecentThreadToolInvocations() { return overlayStore.readRecentThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocation() { return overlayStore.upsertThreadToolInvocation?.bind(overlayStore); },
+        get upsertThreadToolInvocations() { return overlayStore.upsertThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocationAlert() { return overlayStore.upsertThreadToolInvocationAlert?.bind(overlayStore); },
       },
       pullRequests: {
@@ -1552,6 +2396,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         readAgentReviewBudget: (...args) => overlayStore.readAgentReviewBudget(...args),
         claimAgentReview: (...args) => overlayStore.claimAgentReview(...args),
         rearmAgentReviews: (...args) => overlayStore.rearmAgentReviews(...args),
+        recordAgentReviewRepair: (...args) => overlayStore.recordAgentReviewRepair(...args),
       },
       archive: {
         setThreadArchiveTombstone: (...args) => overlayStore.setThreadArchiveTombstone(...args),
@@ -1571,12 +2416,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       launchpads: {
         getDirectoryLaunchpad: (...args) => overlayStore.getDirectoryLaunchpad(...args),
         getLaunchpadDefaults: (...args) => overlayStore.getLaunchpadDefaults(...args),
-        upsertDirectoryLaunchpad: (...args) => overlayStore.upsertDirectoryLaunchpad(...args),
+        mutateDirectoryLaunchpad: (...args) => overlayStore.mutateDirectoryLaunchpad(...args),
         resetDirectoryLaunchpad: (...args) => overlayStore.resetDirectoryLaunchpad(...args),
         setLaunchpadDefaults: (...args) => overlayStore.setLaunchpadDefaults(...args),
         // The directory service tests for it before calling it, as the
         // registry did; a getter keeps a missing method missing.
         get adoptLegacyRemoteDirectoryLaunchpad() { return overlayStore.adoptLegacyRemoteDirectoryLaunchpad?.bind(overlayStore); },
+        get rememberLaunchpadStickyState() { return overlayStore.rememberLaunchpadStickyState?.bind(overlayStore); },
       },
       directories: {
         addLinkedDirectory: (...args) => overlayStore.addLinkedDirectory(...args),
@@ -1613,18 +2459,30 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveCodexModelProvidersFn,
   }, context.emit, () => ports);
   const acpSessionRuntimeOptions = new AcpSessionRuntimeOptions(acpBackend, overlayStore, context.emit, () => ports);
-  const headlessAutomation = new HeadlessAutomationTurns(context, threadMcpConnections, mcpGatewayTools, () => ports);
+  const headlessAutomation = new HeadlessAutomationTurns(context, threadMcpConnections, mcpGatewayTools, () => ports, routing, claudeBackend);
   const managedReviewService = new ManagedReviewService(
     context,
     () => ports,
     managedReviewCandidateLedger,
   );
   const subAgentMonitorService = new SubAgentMonitorService(context, {
+    routing,
     forgeToolBridge,
     managedReviewService,
     threadMcpConnections,
     taskMonitorWakeStore: options?.taskMonitorWakeStore ?? (isAppStateInitialized() ? createTaskMonitorWakeStorage() : undefined),
   }, () => ports);
+  // A worker's link can arrive after it asked; move what it asked to its owner.
+  initialize.push(() => {
+    ports.unsubscribers.push(subAgentMonitorService.onCodexNativeSubAgentLinked((threadId) => {
+      void ports.rerouteCodexNativeSubAgentRequests(threadId).catch((error: unknown) => {
+        backendRegistryLog.warn("Codex sub-agent requests could not move to their visible thread", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId,
+        });
+      });
+    }));
+  });
   const threadUsageLedger = new ThreadUsageLedger(context, {
     managedReviewService,
     subAgentMonitorService,
@@ -1633,6 +2491,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedMaintenanceRoots,
     readThreadArchivePolicy,
     readCheckoutHibernationPolicy,
+    disableAutomaticCheckoutHibernation: getOwnerHostServices().disableAutomaticCheckoutHibernation,
     archiveCleanupCheckpointStore,
     worktreeContainerService,
   }, handlers, () => ports);
@@ -1650,7 +2509,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   }, () => ports);
 
   const codexRuntimeSupervisor = new CodexRuntimeSupervisor(context, {
-    threadUsageLedger,
     threadArchiveCoordinator,
     threadWorkspaceService,
     resolveCodexAppServerRecycleSettingsFn,
@@ -1712,6 +2570,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const turnEventObservers = new TurnEventObservers(observers);
 
   const registry = new DesktopBackendRegistry({
+    routingTools,
     context,
     turnEventObservers,
     forgeToolBridge,
@@ -1744,7 +2603,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     correspondenceStore,
     pendingEnvironmentLaunchStore,
     resolveCodexDefaultModeRequestUserInputFn,
-    resolveCodexToolDiscoveryFn,
+    resolveCodexAgentToolsMcpFn,
     resolveDefaultPrAutoDispatchEnabledFn,
     resolveProviderModelDefaultsFn,
     resolveHelperModelSettingsFn,
@@ -1754,10 +2613,57 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveProviderThreadModelMigrationsFn,
     resolveCodexLocalModelIdsFn,
     resolveCodexModelProvidersFn,
+    resolveOpenCodeVaultProvidersFn,
     resolveCodexModelProviderKeysFn,
     resolveCodexFastAllowedFn,
     resolvePdfAnalysisEnabledFn,
     acpSessionIdleCloseMs,
+    resolveTokenMiserBoundedCommands,
+    resolveBoundedCommandHelper: (caller) => {
+      try {
+        const origin = caller.backend;
+        if (
+          origin !== "codex"
+          && origin !== "claude"
+          && origin !== "acp:antigravity"
+          && origin !== "acp:opencode"
+        ) return;
+        return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage, helperBackend) => {
+          if (caller.turnId) await threadUsageLedger.recordTokenMiserHelperInference({
+            threadId: caller.threadId, turnId: caller.turnId, inferenceId: randomUUID(), usage,
+          }, caller.backend, helperBackend);
+        }, {
+          origin, threadId: caller.threadId,
+          decisions: { profileId: resolveActiveProfileName(), recordUsage: recordBoundedCommandDecisionsUsage },
+          grokEnabled: grokHelperEnabled,
+          grok: { generateStructuredObject: async (request) => {
+            const accountKey = await ports.captureUsageAccount("acp:grok");
+            const result = await generateAcpStructuredObject({
+              ...request, backend: "acp:grok", cwd: await resolveAcpHelperWorkspace(),
+              system: request.system ?? "",
+              turnTimeoutMs: request.turnTimeoutMs ?? BOUNDED_HELPER_TIMEOUT_MS,
+              maxOutputChars: 2_400,
+              run: (prompt) => acpBackend.runEphemeralPrompt("acp:grok", { ...prompt, allowPrompt: grokHelperEnabled }),
+            });
+            return { ...result, accountKey };
+          } },
+          claude: { generateStructuredObject: async (request) => {
+            const accountKey = await ports.captureUsageAccount("claude");
+            const result = await claudeBackend.summarizeCapture(request, await resolveAcpHelperWorkspace());
+            return { ...result, accountKey };
+          } },
+        });
+      } catch (error) {
+        backendRegistryLog.warn("Token Miser bounded command helper resolution failed", {
+          backend: caller.backend,
+          threadId: caller.threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
+      }
+    },
+    flushBoundedCommandDecisionsUsageFn,
+    closeBoundedCommandDecisionsUsageFn,
     resolveTokenMiserEnabledFn,
     resolveTokenMiserDefaultEnabledFn,
     resolveTokenMiserPollingReviewsEnabledFn,
@@ -1770,15 +2676,16 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveCodexRuntimeCommandFn,
     resolveTokenMiserCodexRuntimeFn,
     codexEnvironmentCommandEnv,
+    resolveCodexEnvironmentCommandEnv: resolveHostSpawnEnvFn,
     localFilePrivateStorageRoots,
     codexClient,
     tokenMiserDiagnostics,
     tokenMiserStore,
     tokenMiserService: tokenMiserServiceValue,
+    automaticCommandTokenMiser,
     tokenMiserHookBridge,
     tokenMiserCodeModeReducerDescriptorPath,
     tokenMiserStateDir,
-    tokenMiserPluginManager,
     acpWorktreeRepositoryResolver,
     acpAvailableCommandsStore,
     acpAvailableCommandProbeBudgetMs,
@@ -1789,7 +2696,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     worktreeArchiveService,
     worktreeRecoveryService,
     pdfToolMcpServer,
-    claudeAgentToolMcpServer,
+    agentToolMcpServer,
     claudeBackend,
     acpBackend,
     providerRuntimeFingerprints,
@@ -1806,6 +2713,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     modelCatalog,
     queuedMessageTitler,
     threadTurnQueue,
+    providerConcurrencyScheduler,
+    providerConcurrencyAdmissionListeners,
     isCodexBootstrapDeferredFn,
     isBootstrapModeFn,
     planLimits,
@@ -1815,6 +2724,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     for (const run of initialize) run();
   });
   registryModulesByRegistry.set(registry, {
+    planLimits,
     turnEventObservers,
     turnState: context.turnState,
     forgeToolBridge,
@@ -1832,4 +2742,111 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     codexRuntimeSupervisor,
   });
   return registry;
+}
+
+export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
+  resolveCodexModelProviders: () => readonly CodexModelProviderSettings[];
+  resolveCodexModelProviderKeys: () => Promise<Record<string, string>>;
+  resolveEligibleOpenCodeVaultEntries?: (coveredBaseUrls: readonly string[]) => Promise<readonly OpenCodeVaultProviderInput[]>;
+  /** Gateway headers and query parameters by provider id, values resolved. */
+  resolveCodexProviderGateways?: (
+    providers: readonly CodexModelProviderSettings[],
+  ) => Promise<Record<string, CodexProviderGatewayRequest>>;
+  catalog: Pick<
+    CodexModelProviderCatalog,
+    "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
+  >;
+  emitProviderStatusUpdated: () => Promise<unknown>;
+  /** Reads the context size a local server serves; undefined when it cannot say. */
+  probeLocalContextWindow?: (baseUrl: string) => Promise<number | undefined>;
+  /** Outpost host policy and execution mode enforced in staged `opencode.json`. */
+  outpostPolicy?: OpenCodeOutpostPolicyInput;
+}): Promise<OpenCodeRuntimeConfig | undefined> {
+  const configuredProviders = params.resolveCodexModelProviders();
+  const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
+  const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
+  const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
+  const rawVaultEntriesRead = params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
+    ?? Promise.resolve([]);
+  const [providerKeys, rawVaultEntries, providerWindows, vaultWindows, gateways] = await Promise.all([
+    params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
+    rawVaultEntriesRead,
+    probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
+    rawVaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, params.probeLocalContextWindow)),
+    params.resolveCodexProviderGateways?.(openCodeProviders)
+      .catch((): Record<string, CodexProviderGatewayRequest> => ({})) ?? Promise.resolve({}),
+  ]);
+  // Vault ids never repeat a configured provider's id.
+  const localContextWindows = { ...providerWindows, ...vaultWindows };
+  const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const resolvedOpenCodeProviders = await Promise.all(
+    openCodeProviders.map((provider) =>
+      params.catalog
+        .resolveRuntimeProvider(provider, providerKeys)
+        .catch(() => provider),
+    ),
+  );
+  const afterOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const openCodeProviderStateChanged = didCatalogStatesChange(beforeOpenCodeStates, afterOpenCodeStates);
+  const providers = [...resolvedOpenCodeProviders, ...codexOnlyProviders];
+  let standaloneStateChanged = false;
+  const vaultEntries = await Promise.all(
+    rawVaultEntries.map(async (entry) => {
+      if (entry.discoveredModels?.length) return entry;
+      const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+      if (!target) return entry;
+      const before = params.catalog.standaloneCatalogState(target.baseUrl);
+      const discoveredModels = await params.catalog
+        .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+        .catch(() => []);
+      const after = params.catalog.standaloneCatalogState(target.baseUrl);
+      if (
+        before.status !== after.status
+        || before.discoveredCount !== after.discoveredCount
+        || before.error !== after.error
+      ) {
+        standaloneStateChanged = true;
+      }
+      return discoveredModels.length > 0
+        ? { ...entry, discoveredModels }
+        : entry;
+    }),
+  );
+  // Settings' provider/vault rows and the Providers step read this cached
+  // state; without a notice they keep saying "not checked" or "pending"
+  // until a manual refresh. A cached read changes nothing and sends nothing.
+  if (openCodeProviderStateChanged || standaloneStateChanged) {
+    void params.emitProviderStatusUpdated().catch(() => undefined);
+  }
+  return buildOpenCodeProviderConfig({
+    providers,
+    providerKeys,
+    vaultEntries,
+    localContextWindows,
+    gateways,
+    ...(params.outpostPolicy ? { outpostPolicy: params.outpostPolicy } : {}),
+  });
+}
+
+function didCatalogStatesChange(
+  before: readonly CodexModelProviderCatalogState[],
+  after: readonly CodexModelProviderCatalogState[],
+): boolean {
+  if (before.length !== after.length) return true;
+  for (let i = 0; i < before.length; i += 1) {
+    const prev = before[i];
+    const next = after[i];
+    if (
+      prev.id !== next.id
+      || prev.status !== next.status
+      || prev.discoveredCount !== next.discoveredCount
+      || prev.error !== next.error
+      || prev.truncated !== next.truncated
+      || prev.harnessSupport !== next.harnessSupport
+      || prev.harnessSupportNote !== next.harnessSupportNote
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

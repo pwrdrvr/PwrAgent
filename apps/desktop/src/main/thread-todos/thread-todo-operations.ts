@@ -1,10 +1,16 @@
+import type { ViewerStartRequest } from "./thread-todo-service";
+import { localMemberRole } from "../member-containment";
+import { getOwnerHostServices } from "../owner-host";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  ThreadTodo,
   ThreadTodoModelSettings,
   ListThreadTodoProjectsResponse,
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -27,7 +33,7 @@ import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { acpNativeAccessLevel } from "@pwragent/shared/acp-permission-mode";
 import { threadExecutionModeRank } from "@pwragent/shared/thread-todo-access";
-import { buildThreadIdentityKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   parseThreadTodoItemTexts,
   parseThreadTodoMessageTarget,
@@ -48,23 +54,45 @@ import {
   setThreadTodoProject,
 } from "../thread-todos/thread-todo-runtime";
 import { listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
+import { hydrateThreadTodosProjectIdentity } from "../thread-todos/thread-todo-projects";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { getReviewAutoFixArming, readReviewAutoFixStatus } from "../thread-reviews/review-auto-fix";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-owners";
+import { listThreadTodosForAvailableOwners, type TodoOwnerRef } from "../thread-todos/thread-todo-owners";
+
+const SCOPED_MANAGED_OWNER_LIMIT = 32;
 
 /**
- * This owner's threads, as the cached provider listing has them. The same
- * listing backs the sidebar, so this is usually a cache hit: no navigation
- * index, overlay projection, PR, Git or messaging work for a card filter.
+ * To-dos need complete owner membership and titles. Share the sidebar's
+ * provider listing without waiting for another caller's checkout scan.
  */
 export async function listLocalTodoOwnerThreads() {
-  return await getDesktopBackendRegistry().listThreads({
+  const registry = getDesktopBackendRegistry();
+  const request = {
     callerReason: "thread-todo-owners",
-    // The sidebar index lists with directories, so this shares its cache entry.
-    enrichDirectories: true,
-  });
+    enrichDirectories: false,
+    skipPendingDirectoryEnrichment: true,
+  };
+  const threads = await registry.listThreads(request);
+  if (!registry.isIncompleteThreadList(threads)) return threads;
+  // Retry without replacing the sidebar's saved rows. Only a complete
+  // provider inventory can update eligibility.
+  return await registry.listThreads({ ...request, requireComplete: true });
+}
+
+/** Targeted single-owner lookup; avoids scanning the entire profile inventory. */
+export async function resolveLocalTodoOwnerThread(owner: TodoOwnerRef) {
+  const registry = getDesktopBackendRegistry();
+  if (typeof registry.resolveLocalTodoOwner === "function") {
+    return await registry.resolveLocalTodoOwner(owner);
+  }
+  if (typeof registry.resolveThread === "function") {
+    return await registry.resolveThread(owner);
+  }
+  return (await listLocalTodoOwnerThreads()).find(
+    (thread) => thread.source === owner.backend && thread.id === owner.threadId,
+  );
 }
 
 /** Private managed sub-agent threads; their cards never reach the queue. */
@@ -73,13 +101,6 @@ export function readManagedTodoThreadKeys(keys?: readonly string[]): ReadonlySet
   return keys === undefined
     ? store.readManagedSubAgentThreadKeys()
     : store.readManagedSubAgentThreadKeysForOwners(keys);
-}
-
-async function listLocalTodoOwners() {
-  const threads = await listLocalTodoOwnerThreads();
-  const managed = readManagedTodoThreadKeys();
-  return managed.size === 0 ? threads
-    : threads.filter((thread) => !managed.has(buildThreadIdentityKey(thread.source, thread.id)));
 }
 
 /**
@@ -157,8 +178,28 @@ export const localThreadTodoOperations = {
         mergeMethods: todos.mergeMethodPreferences(),
       };
     }
+    const singleThreadScoped = Boolean(request.backend && request.threadId);
+    const available = await listThreadTodosForAvailableOwners(raw, {
+      loadOwners: listLocalTodoOwnerThreads,
+      ...(singleThreadScoped
+        ? { resolveOwner: resolveLocalTodoOwnerThread, maxPointLookups: 1 }
+        : {}),
+      readManagedKeys: readManagedTodoThreadKeys,
+      maxScopedManagedKeys: SCOPED_MANAGED_OWNER_LIMIT,
+    });
+    const withDefaults = await todos.withDispatchDefaults(available);
+    const needsRepositoryHydration = withDefaults.some((todo) =>
+      (todo.sourceProject && !todo.sourceProject.repositoryKey)
+      || (todo.targetProject && !todo.targetProject.repositoryKey),
+    );
+    const hydrated = needsRepositoryHydration
+      ? hydrateThreadTodosProjectIdentity(
+          withDefaults,
+          await listThreadTodoProjectCandidates().catch(() => []),
+        )
+      : withDefaults;
     return {
-      todos: await todos.withDispatchDefaults(await listThreadTodosForAvailableOwners(raw, listLocalTodoOwners)),
+      todos: hydrated,
       mergeMethods: todos.mergeMethodPreferences(),
     };
   },
@@ -186,13 +227,75 @@ export const localThreadTodoOperations = {
           }),
     };
   },
+  resolveTodosBatch: (request: ResolveThreadTodoBatchRequest): ResolveThreadTodoBatchResponse => {
+    const rawItems = Array.isArray(request.items) ? request.items : [];
+    const regularItems: Array<{
+      id: string;
+      status: "done" | "dismissed";
+      resolution?: "handled_elsewhere" | "sent_here";
+      allowOpenItems?: boolean;
+    }> = [];
+    const resolvedReviews: ThreadTodoMutationResponse["todo"][] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+
+    for (const item of rawItems) {
+      if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+      if (item.status !== "done" && item.status !== "dismissed") {
+        failed.push({ id: item.id, error: `Invalid batch status: ${String(item.status)}` });
+        continue;
+      }
+      if (item.id.startsWith("review:")) {
+        try {
+          resolvedReviews.push(
+            threadReviewTodo(getThreadReviewService().update(reviewResolveRequest(
+              item.id.slice("review:".length),
+              item.status === "done" ? "handled" : item.status,
+            ), "user")),
+          );
+        } catch (error) {
+          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+        }
+        continue;
+      }
+      regularItems.push({
+        id: item.id,
+        status: item.status,
+        ...(isThreadTodoResolution(item.resolution) ? { resolution: item.resolution } : {}),
+        ...(item.allowOpenItems === true ? { allowOpenItems: true } : {}),
+      });
+    }
+
+    const batchResult = regularItems.length > 0
+      ? getThreadTodoService().resolveBatch(regularItems)
+      : { todos: [], failed: [] };
+    const allFailed = [...failed, ...batchResult.failed];
+    return {
+      todos: [...resolvedReviews, ...batchResult.todos],
+      ...(allFailed.length > 0 ? { failed: allFailed } : {}),
+    };
+  },
+  viewerStart: async (request: ViewerStartRequest): Promise<{ todo: ThreadTodo; token?: string }> => {
+    if (!getOwnerHostServices().runtimePolicy || localMemberRole() !== "contained") {
+      throw new Error("Only contained Outpost proposals start through the viewer.");
+    }
+    const service = getThreadTodoService();
+    return request.phase === "claim"
+      ? service.claimViewerStart(request, listThreadTodoProjectCandidates)
+      : service.completeViewerStart(request);
+  },
   runAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> => {
+    if (request.cyberAccessProgram !== undefined
+      && (request.cyberAccessProgram !== "daybreakBlue" && request.cyberAccessProgram !== "daybreakRed"
+        || request.modelSettings?.backend !== "codex" || !request.modelSettings.model)) {
+      throw new Error("Choose an OpenAI model and an available Daybreak program.");
+    }
     const messageTarget = request.messageTarget === undefined ? undefined : parseThreadTodoMessageTarget(request.messageTarget);
     if (request.messageTarget !== undefined && !messageTarget) throw new Error("Choose a valid destination thread.");
     return {
       todo: await getThreadTodoService().runAction(request.id, {
+        ...(typeof request.seenPrompt === "string" ? { seenPrompt: request.seenPrompt } : {}),
         ...(request.startNewThread === true ? { startNewThread: true } : {}),
         ...(messageTarget ? { messageTarget } : {}),
         ...(isThreadTodoMergeMethod(request.mergeMethod)
@@ -212,6 +315,7 @@ export const localThreadTodoOperations = {
         ...(typeof request.environment === "string" && request.environment.trim()
           ? { environment: request.environment.trim() }
           : {}),
+        ...(request.cyberAccessProgram ? { cyberAccessProgram: request.cyberAccessProgram } : {}),
         ...(isCodexSpeed(request.speed) ? { speed: request.speed } : {}),
         ...(isThreadTodoSeenExecutionMode(request.seenExecutionMode)
           ? { seenExecutionMode: request.seenExecutionMode }

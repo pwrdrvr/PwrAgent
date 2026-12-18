@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { codexAsyncQuestionItemId, type CodexAsyncQuestion } from "@pwragent/shared/codex-async-questions";
 import {
   asyncQuestionDraftAnswer,
@@ -7,6 +7,12 @@ import {
   type AsyncQuestionDraft,
 } from "./async-question-drafts";
 import { resizeFreeformTextarea } from "./PendingQuestionnaire";
+import { isAnswerSubmitKey } from "./freeform-answer-keys";
+
+export const ViewerQuestionDrafts = createContext<{
+  scope: string;
+  values: Map<string, AsyncQuestionDraft[]>;
+} | undefined>(undefined);
 
 type AsyncQuestionCardProps = {
   messageId: string;
@@ -30,9 +36,12 @@ type AsyncQuestionCardProps = {
  * recommendation, preselected as Codex's own clients do.
  */
 export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
-  const [drafts, setDrafts] = useState<AsyncQuestionDraft[]>(() =>
-    initialAsyncQuestionDrafts(props.questions)
-  );
+  const viewer = useContext(ViewerQuestionDrafts);
+  const draftKey = JSON.stringify([viewer?.scope, props.messageId, props.questions]);
+  const [localDrafts, setDrafts] = useState(() => initialAsyncQuestionDrafts(props.questions));
+  const drafts = viewer
+    ? viewer.values.get(draftKey) ?? initialAsyncQuestionDrafts(props.questions)
+    : localDrafts;
   const [sending, setSending] = useState(false);
 
   const answers = props.questions.map((_, index) =>
@@ -43,6 +52,9 @@ export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
   const openIndexes = props.questions.flatMap((_, index) =>
     answers[index] === undefined ? [index] : []
   );
+  useEffect(() => {
+    if (openIndexes.length === 0) viewer?.values.delete(draftKey);
+  }, [draftKey, openIndexes.length, viewer]);
   const readyIndexes = openIndexes.filter((index) => asyncQuestionDraftAnswer(drafts[index]));
   const answering = Boolean(props.onAnswer) && !props.dismissed && openIndexes.length > 0;
   const status = openIndexes.length === 0
@@ -57,11 +69,9 @@ export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
       : undefined;
 
   const updateDraft = (index: number, update: Partial<AsyncQuestionDraft>): void => {
-    setDrafts((current) =>
-      current.map((draft, draftIndex) =>
-        draftIndex === index ? { ...draft, ...update } : draft
-      )
-    );
+    const next = drafts.map((draft, i) => i === index ? { ...draft, ...update } : draft);
+    viewer?.values.set(draftKey, next);
+    setDrafts(next);
   };
 
   const submit = async (): Promise<void> => {
@@ -82,7 +92,10 @@ export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
       // The host records accepted answers and passes them back as
       // `sentAnswers`, since a queued reply reaches the transcript only
       // after the turn ends.
-      await props.onAnswer(text);
+      if (await props.onAnswer(text) && readyIndexes.length === openIndexes.length
+        && viewer?.values.get(draftKey) === drafts) {
+        viewer.values.delete(draftKey);
+      }
     } finally {
       setSending(false);
     }
@@ -112,6 +125,9 @@ export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
           question={question}
           renderTitle={props.renderTitle}
           onDraftChange={(update) => updateDraft(index, update)}
+          onSubmit={() => {
+            if (readyIndexes.length > 0) void submit();
+          }}
         />
       ))}
       {answering ? (
@@ -161,6 +177,7 @@ function AsyncQuestionItem(props: {
   question: CodexAsyncQuestion;
   renderTitle: (title: string) => ReactNode;
   onDraftChange: (update: Partial<AsyncQuestionDraft>) => void;
+  onSubmit: () => void;
 }) {
   const titleId = useId();
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
@@ -232,6 +249,13 @@ function AsyncQuestionItem(props: {
               onChange={(event) => {
                 resizeFreeformTextarea(event.currentTarget);
                 props.onDraftChange({ text: event.target.value });
+              }}
+              onKeyDown={(event) => {
+                if (!isAnswerSubmitKey(event)) return;
+                // Enter answers, as it sends from the composer; Shift+Enter
+                // keeps the newline.
+                event.preventDefault();
+                props.onSubmit();
               }}
             />
           </label>

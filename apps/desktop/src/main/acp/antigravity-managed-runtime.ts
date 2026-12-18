@@ -6,6 +6,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ManagedRuntimeProgressReporter } from "../managed-runtime-progress";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { readAcpClientInfo } from "./acp-client-info.js";
 import { extract } from "tar";
 import { getMainLogger } from "../log.js";
 import {
@@ -232,11 +233,19 @@ async function* fetchBody(
   byteLimit: number,
   signal: AbortSignal,
   fetchRelease: typeof globalThis.fetch,
+  onContentLength?: (bytes: number) => void,
 ): AsyncGenerator<Buffer> {
   const response = await fetchRelease(url, { redirect: "error", signal });
-  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > byteLimit) {
+  const contentLength = Number(response.headers.get("content-length"));
+  if (!response.ok || !response.body || contentLength > byteLimit) {
     await response.body?.cancel();
     throw new Error(`Antigravity release download failed or exceeded its size limit (HTTP ${response.status}).`);
+  }
+  const encoding = response.headers.get("content-encoding");
+  // Fetch may decode the response, so an encoded length may differ from the streamed bytes.
+  if (Number.isSafeInteger(contentLength) && contentLength > 0
+    && (encoding === null || encoding.toLowerCase() === "identity")) {
+    onContentLength?.(contentLength);
   }
   const body = Readable.fromWeb(response.body as unknown as NodeReadableStream<Uint8Array>, { signal });
   let bytesRead = 0;
@@ -256,11 +265,14 @@ async function downloadArchive(
 ): Promise<void> {
   const hash = createHash("sha512");
   const reportBytes = progress?.downloading(release.version);
-  const source = fetchBody(release.url, MAX_RUNTIME_BYTES, signal, fetchRelease);
+  let totalBytes: number | undefined;
+  const source = fetchBody(release.url, MAX_RUNTIME_BYTES, signal, fetchRelease, (contentLength) => {
+    totalBytes = contentLength;
+  });
   await pipeline(source, async function* (chunks) {
     for await (const chunk of chunks) {
       hash.update(chunk);
-      reportBytes?.(chunk.length);
+      reportBytes?.(chunk.length, totalBytes);
       yield chunk;
     }
   }, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal });
@@ -330,6 +342,7 @@ async function verifyRuntime(
   try {
     const result = await transport.request("initialize", {
       protocolVersion: 1,
+      clientInfo: readAcpClientInfo(),
       clientCapabilities: {},
     }) as { protocolVersion?: unknown; agentInfo?: { name?: unknown; version?: unknown } } | null;
     if (result?.protocolVersion !== 1

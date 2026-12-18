@@ -152,6 +152,14 @@ describe("Cloudflare Access sign-in", () => {
     expect((await h.oauth.status(ENDPOINT))?.state).toBe("signed-in");
   });
 
+  it("stages a pairing grant after PKCE without replacing the profile session", async () => {
+    const h = harness();
+    const stage = vi.fn();
+    await h.oauth.signIn(ENDPOINT, { stage });
+    expect(stage).toHaveBeenCalledWith(expect.objectContaining({ endpoint: ENDPOINT, accessToken: "oauth:access-2" }));
+    expect(h.stored()).toBeUndefined();
+  });
+
   it("refuses a mismatched state and keeps the previous grant", async () => {
     const previous: CloudflareAccessSession = { version: 1, endpoint: ENDPOINT, clientId: "old", redirectUri: "http://127.0.0.1:1/callback", refreshToken: "kept", signedInAt: 1 };
     const h = harness({
@@ -178,6 +186,21 @@ describe("Cloudflare Access sign-in", () => {
     await expect(h.oauth.signIn(ENDPOINT)).rejects.toThrow("outside Cloudflare Access");
     expect(h.openExternal).not.toHaveBeenCalled();
     expect(access.calls.some((call) => call.method === "POST")).toBe(false);
+  });
+
+  it("cancels a pending discovery fetch without falling back to another URL", async () => {
+    const stop = new AbortController();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const oauth = new CloudflareAccessOAuth({
+      load: async () => undefined, save: async () => undefined, openExternal: async () => undefined,
+      fetch: async (_, init) => {
+        signals.push(init?.signal);
+        stop.abort();
+        throw stop.signal.reason;
+      },
+    });
+    await expect(oauth.probe(ENDPOINT, stop.signal)).rejects.toBe(stop.signal.reason);
+    expect(signals.map(signal => signal?.aborted)).toEqual([true]);
   });
 
   it("says a name that does not resolve yet, rather than blaming Managed OAuth", async () => {

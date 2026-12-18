@@ -1,4 +1,4 @@
-import { measureSqliteWrites } from "../state/sqlite-write-metrics";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -22,6 +22,8 @@ import {
   PR_AUTO_DISPATCH_LEASE_MS,
   PrAutoDispatchCoordinator,
   buildPrRepositoryKey,
+  buildPrAutoDispatchEvent,
+  type MergeConflictDispatch,
   pullRequestMatchesRepositoryKey,
 } from "../pr-status/pr-auto-dispatch";
 import {
@@ -82,6 +84,7 @@ afterEach(() => {
     removeTempStateDbDir(tempDir);
   }
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 function pr(overrides: Partial<PrSummary> = {}): PrSummary {
@@ -108,13 +111,20 @@ function createHarness(options: {
   budget?: Partial<PrAutoDispatchBudgetConfig>;
   targetStore?: SqliteOverlayStore;
   busy?: boolean;
+  workflow?: (input: MergeConflictDispatch) => Promise<string | null>;
+  workflowEnabled?: () => boolean;
+  ciWorkflow?: ConstructorParameters<typeof PrAutoDispatchCoordinator>[0]["ciWorkflow"];
   gate?: boolean;
+  isThreadEligible?: () => boolean;
+  isThreadEligibleNow?: () => boolean;
+  isCurrentWinner?: () => boolean;
   currentPr?: PrSummary;
   pauseGateWhenBudgetPaused?: boolean;
   onPendingChanged?: (pending: ThreadPrAutoDispatchPending | null) => void;
   stackHold?: () => string | undefined;
   allowsEventKind?: (kind: ThreadPrAutoDispatchEventKind) => boolean;
   handsOff?: (pr: PrSummary) => string | undefined;
+  beforeAdmission?: () => void;
 } = {}) {
   let busy = options.busy ?? false;
   let gate = options.gate ?? true;
@@ -128,13 +138,26 @@ function createHarness(options: {
   const pendingUpdates: Array<ThreadPrAutoDispatchPending | null> = [];
   const budgetStatuses: PrAutoDispatchBudgetStatus[] = [];
   const onActivity = vi.fn();
-  const submitTurnIfIdle = vi.fn(async (_request: {
+  const submitTurnIfIdle = vi.fn(async (request: {
     input: AppServerTurnInputItem[];
-  }) => busy
-    ? { status: "busy" as const }
-    : { status: "started" as const, turnId: "turn-auto-1" });
+    canAdmit?: () => Promise<boolean>;
+  }) => {
+    if (busy) return { status: "busy" as const };
+    options.beforeAdmission?.();
+    if (await request.canAdmit?.() === false) return { status: "busy" as const };
+    return { status: "started" as const, turnId: "turn-auto-1" };
+  });
   const coordinator = new PrAutoDispatchCoordinator({
     store: options.targetStore ?? store,
+    ciWorkflow: options.ciWorkflow,
+    ...(options.workflow ? {
+      mergeConflictWorkflow: {
+        enabled: options.workflowEnabled ?? (() => true),
+        directory: async () => "/repo",
+        isIdle: () => !busy,
+        run: options.workflow,
+      },
+    } : {}),
     onActivity,
     ...(options.stackHold ? { stackHold: options.stackHold } : {}),
     registry: { submitTurnIfIdle },
@@ -145,6 +168,9 @@ function createHarness(options: {
     },
     isPrAttached: () => true,
     isBackgroundPollingEnabled: () => gate,
+    isThreadEligible: options.isThreadEligible,
+    isThreadEligibleNow: options.isThreadEligibleNow,
+    isCurrentWinner: options.isCurrentWinner,
     ...(options.allowsEventKind
       ? { allowsEventKind: (_identity, kind) => options.allowsEventKind!(kind) }
       : {}),
@@ -202,6 +228,68 @@ it("keeps an upper-layer failure from spending an attempt when its parent become
   });
 });
 
+it("leaves an already pending repair dormant while the thread is filed away", async () => {
+  let eligible = true;
+  const harness = createHarness({ isThreadEligible: () => eligible });
+  await observe(harness.coordinator, pr());
+  eligible = false;
+  await runCountdown();
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  await harness.coordinator.resume(true);
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  eligible = true;
+  await harness.coordinator.resume(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledOnce();
+  harness.coordinator.close();
+});
+
+it("rechecks the elected thread before a parked repair can submit", async () => {
+  let winner = true;
+  const harness = createHarness({ isCurrentWinner: () => winner });
+  try {
+    await observe(harness.coordinator, pr());
+    winner = false;
+    await runCountdown();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  } finally {
+    harness.coordinator.close();
+  }
+});
+
+it("blocks a repair when committed placement changes before final turn admission", async () => {
+  let filedAway = false;
+  const harness = createHarness({ isThreadEligible: () => true,
+    isThreadEligibleNow: () => !filedAway, beforeAdmission: () => { filedAway = true; } });
+  try {
+    await observe(harness.coordinator, pr());
+    await runCountdown();
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledOnce();
+    await expect(harness.submitTurnIfIdle.mock.results[0]?.value).resolves.toEqual({ status: "busy" });
+    expect(await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "thread-1" })).toBeDefined();
+  } finally {
+    harness.coordinator.close();
+  }
+});
+
+it("skips the scheduling stack check if Settle commits after election", async () => {
+  let active = true;
+  const stackHold = vi.fn<() => string | undefined>();
+  const harness = createHarness({ isThreadEligibleNow: () => active, stackHold });
+  const resolve = store.resolveThreadPrAutoDispatchIncident.bind(store);
+  vi.spyOn(store, "resolveThreadPrAutoDispatchIncident").mockImplementationOnce(async (params) => {
+    await resolve(params);
+    active = false;
+  });
+  try {
+    expect(await observe(harness.coordinator)).toEqual([]);
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(await store.listPendingThreadPrAutoDispatches()).toEqual([]);
+  } finally {
+    harness.coordinator.close();
+  }
+});
+
 it("records duplicate held incidents without SQLite writes, then reads the current head", async () => {
   let held = true;
   const harness = createHarness({ stackHold: () => held ? "Held by #1104: needs restack" : undefined });
@@ -218,6 +306,113 @@ it("records duplicate held incidents without SQLite writes, then reads the curre
   await observe(harness.coordinator, passing);
   await runCountdown();
   expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+});
+
+it("skips stack work when a completed fingerprint is redelivered after restart", async () => {
+  const dbPath = await useFileStateDb();
+  const stackHold = vi.fn<() => string | undefined>().mockReturnValue(undefined);
+  const beforeRestart = createHarness({ stackHold });
+  expect(await observe(beforeRestart.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  await runCountdown();
+  expect(beforeRestart.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+  beforeRestart.coordinator.close();
+
+  const reopenedDb = StateDb.open(dbPath);
+  extraDbs.push(reopenedDb);
+  const afterRestart = createHarness({ stackHold, targetStore: new SqliteOverlayStore(reopenedDb) });
+  stackHold.mockClear().mockReturnValue("Held by a new stack operation");
+  expect(await observe(afterRestart.coordinator)).toMatchObject([{ status: "duplicate" }]);
+  expect(await afterRestart.coordinator.handleStatusSnapshot({
+    pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
+    backgroundPollingEnabled: true, operatorInitiated: true,
+  })).toMatchObject([{ status: "duplicate" }]);
+  expect(stackHold).not.toHaveBeenCalled();
+  await runCountdown();
+  expect(afterRestart.submitTurnIfIdle).not.toHaveBeenCalled();
+  await afterRestart.coordinator.resetForOperator({ backend: "codex", threadId: "thread-1" });
+  expect(await observe(afterRestart.coordinator)).toMatchObject([{ status: "stack-held" }]);
+  expect(stackHold).toHaveBeenCalledTimes(1);
+});
+
+it("reads the stack at claim and queue admission and refunds a hold that arrives between them", async () => {
+  let held = false;
+  const stackHold = vi.fn(() => held ? "Held by a new stack operation" : undefined);
+  const harness = createHarness({
+    stackHold,
+    beforeAdmission: () => { held = true; },
+  });
+  expect(await observe(harness.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  stackHold.mockClear();
+  await runCountdown();
+  expect(stackHold.mock.results.map(({ value }) => value)).toEqual([undefined, "Held by a new stack operation"]);
+  const identity = { backend: "codex", threadId: "thread-1" } as const;
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(pr()),
+  })).toBe(0);
+  expect(await store.getThreadPrAutoDispatchPending(identity)).toBeDefined();
+  expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({
+    message: "Held by a new stack operation",
+  }));
+});
+
+it("rejects a changed PR head while the queue admission reads the stack", async () => {
+  let duringAdmission = false;
+  let changedHead: (() => void) | undefined;
+  const harness = createHarness({
+    beforeAdmission: () => { duringAdmission = true; },
+    stackHold: () => {
+      if (duringAdmission) changedHead?.();
+      return undefined;
+    },
+  });
+  changedHead = () => harness.setCurrentPr(pr({ headSha: "b".repeat(40) }));
+  expect(await observe(harness.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  await runCountdown();
+  expect(harness.onActivity).not.toHaveBeenCalledWith(expect.objectContaining({
+    message: expect.stringContaining("Repair started"),
+  }));
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    backend: "codex", threadId: "thread-1", prKey: buildPullRequestStatusKey(pr()),
+  })).toBe(0);
+});
+
+it.each([
+  { field: "branch", change: { baseRefName: "new-parent" } },
+  { field: "tip", change: { baseSha: "c".repeat(40) } },
+])("refunds a change to the PR base $field during admission and checks it on retry", async ({ change }) => {
+  const original = pr({ baseRefName: "old-parent", baseSha: "b".repeat(40) });
+  const retargeted = { ...original, ...change };
+  let readingAdmission = false;
+  let replaceObservation: (() => void) | undefined;
+  let newParentHeld = true;
+  const harness = createHarness({
+    currentPr: original,
+    beforeAdmission: () => { readingAdmission = true; },
+    stackHold: () => {
+      if (readingAdmission && replaceObservation) {
+        replaceObservation();
+        replaceObservation = undefined;
+        return undefined;
+      }
+      return readingAdmission && newParentHeld ? "Held by the new parent" : undefined;
+    },
+  });
+  replaceObservation = () => harness.setCurrentPr(retargeted);
+  const identity = { backend: "codex", threadId: "thread-1" } as const;
+  const [scheduled] = await observe(harness.coordinator, original);
+  expect(scheduled?.status).toBe("scheduled");
+  const request = { ...identity, fingerprint: scheduled!.fingerprint! };
+  await harness.coordinator.sendPendingNow(request);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(0);
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+  newParentHeld = false;
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(1);
 });
 
 async function observe(
@@ -693,31 +888,62 @@ describe("PrAutoDispatchCoordinator", () => {
     })).toBeDefined();
   });
 
-  it("lets the operator cancel and does not recreate the same fingerprint", async () => {
-    const harness = createHarness();
-    await observe(harness.coordinator);
-    const pending = await store.getThreadPrAutoDispatchPending({
-      backend: "codex",
-      threadId: "thread-1",
-    });
-
-    expect(await harness.coordinator.cancelPending({
-      backend: "codex",
-      threadId: "thread-1",
-      fingerprint: pending!.pending.fingerprint,
+  it("spends zero stack reads or SQLite writes on cancelled background redelivery after restart", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const dbPath = await useFileStateDb();
+    const beforeRestart = createHarness();
+    const [scheduled] = await observe(beforeRestart.coordinator);
+    expect(scheduled?.status).toBe("scheduled");
+    const identity = { backend: "codex", threadId: "thread-1" } as const;
+    expect(await beforeRestart.coordinator.cancelPending({
+      ...identity, fingerprint: scheduled!.fingerprint!,
     })).toBe(true);
-    expect((await observe(harness.coordinator))[0]?.status).toBe("duplicate");
-    await runCountdown();
-    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    beforeRestart.coordinator.close();
 
-    const reenabled = await harness.coordinator.handleStatusSnapshot({
-      pr: pr(),
-      threadKeys: ["codex:thread-1"],
-      observedAt: clock,
-      backgroundPollingEnabled: true,
-      operatorInitiated: true,
+    const reopenedDb = StateDb.open(dbPath);
+    extraDbs.push(reopenedDb);
+    const reopenedStore = new SqliteOverlayStore(reopenedDb);
+    const scheduleClaim = vi.spyOn(reopenedStore, "scheduleThreadPrAutoDispatch");
+    const beginClaim = vi.spyOn(reopenedStore, "beginThreadPrAutoDispatch");
+    const stackHold = vi.fn<() => string | undefined>().mockReturnValue(undefined);
+    const harness = createHarness({ stackHold, targetStore: reopenedStore });
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let poll = 0; poll < 10; poll++) {
+        expect(await observe(harness.coordinator)).toMatchObject([{ status: "duplicate" }]);
+      }
+      await runCountdown();
     });
-    expect(reenabled[0]?.status).toBe("scheduled");
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(scheduleClaim).not.toHaveBeenCalled();
+    expect(beginClaim).not.toHaveBeenCalled();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(await reopenedStore.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
+    expectSqliteWriteBudget({ scenario: "cancelled-pr-auto-fix-redelivery", writes,
+      note: "Ten background observations of a cancelled fingerprint after owner restart commit no writes. 0 MB/day." });
+
+    const operatorCheck = () => harness.coordinator.handleStatusSnapshot({
+      pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
+      backgroundPollingEnabled: true, operatorInitiated: true,
+    });
+    stackHold.mockReturnValue("Held by a new stack operation");
+    expect(await operatorCheck()).toMatchObject([{ status: "stack-held" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+    expect(scheduleClaim).not.toHaveBeenCalled();
+
+    stackHold.mockClear().mockReturnValue(undefined);
+    expect(await operatorCheck()).toMatchObject([{ status: "scheduled" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+    expect(scheduleClaim).toHaveBeenCalledTimes(1);
+
+    stackHold.mockClear();
+    expect(await observe(harness.coordinator)).toMatchObject([{ status: "pending" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+
+    stackHold.mockClear();
+    await runCountdown();
+    expect(stackHold).toHaveBeenCalledTimes(2);
+    expect(beginClaim).toHaveBeenCalledTimes(1);
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
   });
 
   it("treats toggling back on as an explicit retry with a fresh attempt budget", async () => {
@@ -927,18 +1153,36 @@ describe("PrAutoDispatchCoordinator", () => {
     })).toBe(1);
   });
 
-  it("allows an explicit check to retry a rejected submission on the same PR head", async () => {
-    const harness = createHarness();
+  it("skips stack work for a rejected fingerprint until an explicit retry or a changed head", async () => {
+    const stackHold = vi.fn<() => string | undefined>();
+    const harness = createHarness({ stackHold });
     harness.submitTurnIfIdle.mockRejectedValueOnce(new Error("Backend disconnected before turn start"));
     await observe(harness.coordinator);
     await runCountdown();
-    // Background polls must not loop on a persistent submission error.
+    stackHold.mockClear();
+    const schedule = vi.spyOn(store, "scheduleThreadPrAutoDispatch");
+    // The durable failure already decides the background outcome. The same
+    // PR-wide fingerprint must also be a duplicate after election moves.
+    await store.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "alternate", enabled: true });
     expect((await observe(harness.coordinator))[0]?.status).toBe("duplicate");
+    expect(await harness.coordinator.handleStatusSnapshot({
+      pr: pr(), threadKeys: ["codex:alternate"], observedAt: clock,
+      backgroundPollingEnabled: true,
+    })).toMatchObject([{ status: "duplicate" }]);
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveBeenCalled();
 
-    expect((await harness.coordinator.handleStatusSnapshot({
+    const operatorCheck = () => harness.coordinator.handleStatusSnapshot({
       pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
       backgroundPollingEnabled: true, operatorInitiated: true,
-    }))[0]?.status).toBe("scheduled");
+    });
+    stackHold.mockReturnValue("New stack operation");
+    expect(await operatorCheck()).toMatchObject([{ status: "stack-held" }]);
+    expect(await observe(harness.coordinator, pr({ headSha: "d".repeat(40) })))
+      .toMatchObject([{ status: "stack-held" }]);
+    expect(schedule).not.toHaveBeenCalled();
+    stackHold.mockReturnValue(undefined);
+    expect(await operatorCheck()).toMatchObject([{ status: "scheduled" }]);
     await runCountdown();
     expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(2);
     expect(harness.submitTurnIfIdle).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1595,24 +1839,29 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
   });
 
-  it("cancels, rather than parks, a repair whose PR turns hands-off at turn admission", async () => {
+  it.each([
+    { stage: "after reservation", read: 3, queueCalls: 0 },
+    { stage: "during queue preparation", read: 4, queueCalls: 1 },
+  ])("cancels a repair whose PR turns hands-off $stage", async ({ read, queueCalls }) => {
     const unlabeled = upstream([]);
     // Unlabeled at scheduling and at dispatch; labeled by admission.
     let reads = 0;
     const harness = createHarness({
       currentPr: unlabeled,
-      handsOff: () => (++reads >= 3 ? "hands-off, labeled takeover:in-progress" : undefined),
+      handsOff: () => (++reads >= read ? "hands-off, labeled takeover:in-progress" : undefined),
     });
     expect((await observe(harness.coordinator, unlabeled))[0]?.status).toBe("scheduled");
     await runCountdown();
 
-    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
-    expect(harness.pendingUpdates.at(-1)).toBeNull();
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(queueCalls);
+    expect(harness.pendingUpdates).toEqual([expect.objectContaining({ prNumber: unlabeled.number }), null]);
     expect(await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "thread-1" }))
       .toBeUndefined();
     expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({
       message: "Cancelled: hands-off, labeled takeover:in-progress",
     }));
+    expect(harness.onActivity.mock.calls.flatMap(([event]) => event.budget === "repair" ? [event.delta] : []))
+      .toEqual([-1, 1]);
   });
 
   it("leaves every PR into a repository alone with a repository rule, labels read or not", async () => {
@@ -1623,5 +1872,240 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     const unread = pr({ org: "pingdotgg", repo: "t3code", url: "https://github.com/pingdotgg/t3code/pull/1105" });
     harness.setCurrentPr(unread);
     expect((await observe(harness.coordinator, unread))[0]?.status).toBe("hands-off");
+  });
+});
+
+describe("merge conflict workflow", () => {
+  const conflict = pr({
+    mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40),
+  });
+
+  it("identifies conflicts by PR, head, exact base ref and base tip irrespective of CI", () => {
+    const event = (overrides: Partial<PrSummary>) => buildPrAutoDispatchEvent({ ...conflict, ...overrides }, undefined, true);
+    const original = event({});
+    expect(original?.eventKinds).toEqual(["merge-conflict"]);
+    for (const observation of [
+      { checkState: "passing" as const }, { checksStillRunning: true }, { org: "PwrDrvr" },
+      { headSha: "A".repeat(40) }, { baseSha: "B".repeat(40) }, { baseRefName: "refs/heads/main" },
+    ]) expect(event(observation)).toEqual(original);
+    for (const change of [
+      { baseRefName: "Main" }, { headSha: "c".repeat(40) }, { baseSha: "d".repeat(40) },
+      { number: 1106, url: "https://github.com/pwrdrvr/PwrAgent/pull/1106" },
+    ]) expect(event(change)?.fingerprint).not.toBe(original?.fingerprint);
+  });
+
+  it("runs once across polls and restarts, stays silent, and accepts new base tips", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const dbPath = await useFileStateDb();
+    const workflow = vi.fn(async () => "Resolved aaaaaaa → eeeeeee");
+    const first = createHarness({ currentPr: conflict, workflow });
+    await Promise.all([observe(first.coordinator, conflict), observe(first.coordinator, conflict)]);
+    const { writes } = await measureSqliteWrites(runCountdown);
+    expect(writes.commits).toBeGreaterThan(0);
+    expect(workflow).toHaveBeenCalledTimes(1);
+    expect(first.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(first.onActivity).toHaveBeenCalledWith(expect.objectContaining({ message: "Resolved aaaaaaa → eeeeeee", tone: "ok" }));
+    expectSqliteWriteBudget({
+      scenario: "merge-conflict-dispatch",
+      writes,
+      note: "Begin, reserve, claim workflow and finish one repair, excluding workflow internals.",
+    });
+    first.coordinator.close();
+    stateDb.close();
+    stateDb = StateDb.open(dbPath);
+    store = new SqliteOverlayStore(stateDb);
+    const next = createHarness({ currentPr: conflict, workflow });
+    await next.coordinator.resetForOperator({ backend: "codex", threadId: "thread-1" });
+    expect(await observe(next.coordinator, conflict)).toMatchObject([{ status: "duplicate" }]);
+    for (const tip of ["c", "d", "e"]) {
+      const changed = { ...conflict, baseSha: tip.repeat(40) };
+      next.setCurrentPr(changed);
+      await observe(next.coordinator, changed);
+      await runCountdown();
+    }
+    expect(workflow).toHaveBeenCalledTimes(4);
+    expect(next.submitTurnIfIdle).not.toHaveBeenCalled();
+    next.coordinator.close();
+  });
+
+  it("fences expired workers and escalates recovered claims without replaying the rebase", async () => {
+    const admissions: boolean[] = [];
+    const workflow = vi.fn(async ({ canAdmit }: MergeConflictDispatch) => {
+      admissions.push(await canAdmit());
+      clock += PR_AUTO_DISPATCH_LEASE_MS + 1;
+      admissions.push(await canAdmit());
+      await store.recoverOrphanedThreadPrAutoDispatches({
+        budgetConfig: first.budgetConfig, now: clock, scheduledAt: clock + PR_AUTO_DISPATCH_DELAY_MS,
+      });
+      admissions.push(await canAdmit());
+      return "stale worker";
+    });
+    const first = createHarness({ currentPr: conflict, workflow });
+    await observe(first.coordinator, conflict);
+    await runCountdown();
+    first.coordinator.close();
+    const peer = createHarness({ currentPr: conflict, workflow });
+    await peer.coordinator.resume();
+    await runCountdown();
+    peer.coordinator.close();
+    expect.soft(admissions).toEqual([true, false, false]);
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(first.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(peer.submitTurnIfIdle.mock.calls[0]?.[0].input[0]).toMatchObject({
+      text: expect.stringContaining("outcome is unknown"),
+    });
+  });
+
+  it("settles cancellation without a replacement repair or another workflow", async () => {
+    const workflow = vi.fn(async () => null);
+    const harness = createHarness({ currentPr: conflict, workflow });
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("cancelled") }));
+    harness.coordinator.close();
+  });
+
+  it("retries only escalation after a busy owner, preserving the failure", async () => {
+    const workflow = vi.fn(async () => { throw new Error("lowRisk, judge uncertain, checks failed"); });
+    const harness = createHarness({ currentPr: conflict, workflow, busy: true });
+    await observe(harness.coordinator, conflict);
+    await runCountdown();
+    harness.setBusy(false);
+    await runCountdown();
+    expect(workflow).toHaveBeenCalledTimes(1);
+    expect(harness.submitTurnIfIdle.mock.calls[1]?.[0].input[0]).toMatchObject({
+      text: expect.stringContaining("lowRisk, judge uncertain, checks failed"),
+    });
+    harness.coordinator.close();
+  });
+});
+
+it("serializes competing workflow branches across connections and protects lease ownership", async () => {
+  const dbPath = await useFileStateDb();
+  const db = StateDb.open(dbPath);
+  extraDbs.push(db);
+  const peer = new SqliteOverlayStore(db);
+  await peer.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "thread-2", enabled: true });
+  const first = { backend: "codex", threadId: "thread-1", fingerprint: "older", ownerId: "one", workspace: "repo/topic" } as const;
+  const next = { ...first, threadId: "thread-2", fingerprint: "newer", ownerId: "two" };
+  await createReadyBudgetClaim({ ...first, prKey: "repo#1", targetStore: store });
+  await createReadyBudgetClaim({ ...next, prKey: "repo#1", targetStore: peer });
+  expect(await peer.claimMergeConflictWorkflow({ ...first, ownerId: "two" })).toBe(false);
+  expect(await Promise.all([
+    store.claimMergeConflictWorkflow(first), peer.claimMergeConflictWorkflow(next),
+  ])).toEqual([true, false]);
+  const budgetConfig = { capacity: 2, refillPerMinute: 1, pauseWhenEmpty: true };
+  await store.finishThreadPrAutoDispatch({ ...first, status: "dispatched", budgetConfig, now: clock });
+  expect(await peer.claimMergeConflictWorkflow(next)).toBe(true);
+  const now = clock + PR_AUTO_DISPATCH_LEASE_MS + 1;
+  await store.recoverOrphanedThreadPrAutoDispatches({ budgetConfig, now, scheduledAt: now });
+  const recovered = await store.beginThreadPrAutoDispatch({
+    ...next, maxAttempts: 2, now, leaseExpiresAt: now + PR_AUTO_DISPATCH_LEASE_MS,
+  });
+  expect(recovered).toMatchObject({ status: "ready", record: { conflictWorkspace: next.workspace } });
+  expect(await store.claimMergeConflictWorkflow(next)).toBe(false);
+});
+
+it("does not dispatch stale CI or a workflow when the winning project blocks conflicts", async () => {
+  const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  const workflow = vi.fn(async () => "resolved");
+  const harness = createHarness({ currentPr, workflow, allowsEventKind: (kind) => kind === "ci-failure" });
+  expect(await observe(harness.coordinator, currentPr)).toMatchObject([{ status: "project-off" }]);
+  await runCountdown();
+  expect(workflow).not.toHaveBeenCalled();
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  harness.coordinator.close();
+});
+
+it("supersedes scheduled CI with a conflict and rechecks winner and hands-off before push", async () => {
+  const currentPr = pr({ headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  let winner = true;
+  let handsOff = false;
+  const results: boolean[] = [];
+  const workflow = vi.fn(async ({ canAdmit }: MergeConflictDispatch) => {
+    results.push(await canAdmit());
+    winner = false;
+    results.push(await canAdmit());
+    winner = true;
+    handsOff = true;
+    results.push(await canAdmit());
+    return "skipped";
+  });
+  const harness = createHarness({
+    currentPr, workflow, isCurrentWinner: () => winner, handsOff: () => handsOff ? "maintenance" : undefined,
+  });
+  await observe(harness.coordinator, currentPr);
+  const conflicting = { ...currentPr, mergeState: "conflicting" as const };
+  harness.setCurrentPr(conflicting);
+  await observe(harness.coordinator, conflicting);
+  await runCountdown();
+  expect(results).toEqual([true, false, false]);
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  harness.coordinator.close();
+});
+
+describe("Forge CI workflow admission", () => {
+  it("consumes a bound failure once without sending the PR owner a repair turn", async () => {
+    const calls: string[] = [];
+    const harness = createHarness({
+      ciWorkflow: (owner, value) => async canAdmit => {
+        if (!await canAdmit()) return;
+        calls.push(owner.threadId + "/" + value.headSha);
+        return "CI workflow started";
+      },
+    });
+    try {
+      for (const head of ["a", "a", "c"]) {
+        const value = pr({ headSha: head.repeat(40) });
+        harness.setCurrentPr(value);
+        await observe(harness.coordinator, value);
+        await runCountdown();
+      }
+      expect(calls).toEqual(["thread-1/" + "a".repeat(40), "thread-1/" + "c".repeat(40)]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("rechecks ownership across asynchronous authorization", async () => {
+    let winner = true;
+    const decisions: boolean[] = [];
+    const harness = createHarness({
+      isCurrentWinner: () => winner,
+      ciWorkflow: () => async canAdmit => {
+        winner = false;
+        decisions.push(await canAdmit());
+        return undefined;
+      },
+    });
+    try {
+      await observe(harness.coordinator);
+      await runCountdown();
+      expect(decisions).toEqual([false]);
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
+  });
+
+  it("never schedules stale CI ahead of conflicting Git state", async () => {
+    const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+    const workflow = vi.fn(async () => "Resolved");
+    const ciWorkflow = vi.fn(() => async () => "CI workflow started");
+    const harness = createHarness({ currentPr, workflow, ciWorkflow });
+    try {
+      await observe(harness.coordinator, currentPr);
+      await runCountdown();
+      expect(workflow).toHaveBeenCalledOnce();
+      expect(ciWorkflow).not.toHaveBeenCalled();
+      expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    } finally {
+      harness.coordinator.close();
+    }
   });
 });

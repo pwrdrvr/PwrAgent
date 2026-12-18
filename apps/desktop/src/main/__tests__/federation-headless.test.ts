@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { FEDERATION_OPERATOR_QUESTION_METHODS } from "../federation/federation-operator-questions";
 import { FEDERATION_THREAD_TODO_METHODS } from "../federation/federation-thread-todos";
-import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon } from "./helpers/outpost-daemon";
+import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon } from "./helpers/vitest-outpost-daemon";
 
 describe.skipIf(process.platform === "win32")("desktop client against the standalone outpost", () => {
   it.each(["direct", "symlink"] as const)("uses the current navigation, composer, transcript and project contracts (%s workspace)", async (workspaceKind) => {
@@ -87,10 +87,10 @@ describe.skipIf(process.platform === "win32")("desktop client against the standa
     }
   }, 20000);
 
-  // An Outpost is a federation member like a desktop: its execution modes ask
-  // for approval, and an operator on any viewer answers.
+  // An Outpost configured to ask forwards approval requests to paired viewers.
   it("asks a viewer to approve an Outpost escalation, and the turn continues once approved", async () => {
-    const outpost = await startOutpostDaemon({ capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "pending_request_control"] });
+    const outpost = await startOutpostDaemon({ capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "pending_request_control"],
+      env: { PWRAGENT_OUTPOST_APPROVALS: "ask" } });
     const { client, rpc, workspace } = outpost;
     try {
       const { threadId } = await client.startThread({ backend: "codex", cwd: workspace, executionMode: "auto" });

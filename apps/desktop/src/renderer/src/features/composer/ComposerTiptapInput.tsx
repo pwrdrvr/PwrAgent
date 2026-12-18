@@ -18,7 +18,15 @@ import { recordRendererUpdate, RendererUpdateEvent } from "../../lib/renderer-up
 import Mention from "@tiptap/extension-mention";
 import StarterKit from "@tiptap/starter-kit";
 import { closeHistory } from "prosemirror-history";
-import { Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
+import {
+  NodeSelection,
+  Plugin,
+  PluginKey,
+  Selection,
+  TextSelection,
+  type EditorState,
+  type Transaction,
+} from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import {
   EditorContent,
@@ -29,7 +37,7 @@ import {
   type JSONContent,
 } from "@tiptap/react";
 import { parseThreadUrl, type ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
-import { readSkillOrigin } from "@pwragent/shared/skill-origin";
+import { findSharedSkillNames, isSharedSkillName, readSkillOrigin } from "@pwragent/shared/skill-origin";
 import {
   type AppServerSkillOrigin,
   type AppServerSkillSummary,
@@ -38,7 +46,7 @@ import {
   parseBacktickFenceLine,
   repairNestedLanguageFences,
 } from "../../lib/markdown-fences";
-import { buildSkillTooltip, findSkillTrigger, skillLabelMatcher } from "../../lib/skill-mentions";
+import { buildSkillTooltip, findSkillTrigger, indexMentionSkills, skillLabelMatcher } from "../../lib/skill-mentions";
 import {
   buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
@@ -57,7 +65,7 @@ import {
 import { parsePullRequestUrl } from "../../lib/pull-request-links";
 import { resolveThreadIdText, useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { composerThreadLabel, findComposerThreadReferences, resolveComposerThreadHref, useComposerThreadReference } from "./composer-thread-references";
-import { createComposerThreadToken } from "./composer-mention-tokens";
+import { createComposerSkillToken, createComposerThreadToken } from "./composer-mention-tokens";
 import { useComposerPullRequestHover } from "./useComposerPullRequestHover";
 import { tildifyPath } from "../../lib/tildify-path";
 import { getDesktopApi } from "../../lib/desktop-api";
@@ -122,6 +130,15 @@ type ComposerTiptapInputProps = {
     anchor: HTMLElement,
   ) => void;
   onSkillChipPointerLeave?: () => void;
+  /**
+   * The pointer entered an `@directory` chip; the host anchors its folder
+   * card to the chip, as it does the skill card.
+   */
+  onDirectoryChipPointerEnter?: (
+    reference: { path: string; label: string },
+    anchor: HTMLElement,
+  ) => void;
+  onDirectoryChipPointerLeave?: () => void;
   placeholder: string;
   resolveThreadLink?: (link: ThreadLinkRef) => ThreadChipMenuLink | undefined;
   selectionRequest?: {
@@ -129,6 +146,10 @@ type ComposerTiptapInputProps = {
     index: number;
   };
   skillTokens: ComposerSkillToken[];
+  skills?: readonly AppServerSkillSummary[];
+  skillPasteScope?: string;
+  hydratePastedLinks?: (text: string) => { draft: string; skillTokens: ComposerSkillToken[] };
+  onEnsureSkillsLoaded?: () => void | Promise<void>;
   hiddenSkillNames?: readonly string[];
   value: string;
 };
@@ -236,7 +257,8 @@ const SkillMention = Mention.extend({
       return [
         "span",
         {
-          class: "chip thread-chip composer-tiptap-input__mention",
+          class: `chip thread-chip composer-tiptap-input__mention${path ? " tooltip-target" : ""}`,
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": "thread",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -300,6 +322,7 @@ const SkillMention = Mention.extend({
             "composer-pr-chip",
             "composer-tiptap-input__mention",
           ].join(" "),
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": "pull-request",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -309,10 +332,17 @@ const SkillMention = Mention.extend({
           ...(path ? { "data-skill-path": path } : {}),
           ...(node.attrs.description ? { "data-skill-description": node.attrs.description } : {}),
           tabindex: "0",
+          role: "group",
           "aria-label": `Pull request ${label}`,
         },
         ["span", { class: "pr-chip__dot", "aria-hidden": "true" }],
-        ["span", { class: "pr-chip__label" }, label],
+        // The `org/repo` prefix and the number as separate runs, so the
+        // draft bar can sit under the number rather than the repo name.
+        pr
+          ? ["span", { class: "pr-chip__label" },
+            `${pr.org}/${pr.repo}`,
+            ["span", { class: "pr-chip__number" }, `#${pr.number}`]]
+          : ["span", { class: "pr-chip__label" }, label],
         // Same affordance the sidebar chip renders under a draft PR. Without
         // it `pr-chip--draft` only lifts the label and the chip reads as
         // misaligned rather than as a draft.
@@ -329,7 +359,8 @@ const SkillMention = Mention.extend({
       const fullLabel =
         typeof node.attrs.description === "string" ? node.attrs.description : "";
       return ["span", {
-        class: "chip chip--instance composer-tiptap-input__mention",
+        class: "chip chip--instance composer-tiptap-input__mention tooltip-target",
+        dir: "ltr",
         "data-type": "mention",
         "data-mention-kind": "instance",
         "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -358,9 +389,13 @@ const SkillMention = Mention.extend({
       return [
         "span",
         {
+          // A folder chip's tooltip is the host's enterable folder card
+          // (`onDirectoryChipPointerEnter`), so only a file chip opts into
+          // the plain data-tooltip layer.
           class: isFile
-            ? "chip file-chip composer-tiptap-input__mention"
+            ? `chip file-chip composer-tiptap-input__mention${tooltip ? " tooltip-target" : ""}`
             : "chip directory-chip composer-tiptap-input__mention",
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": isFile ? "file" : "directory",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -380,6 +415,7 @@ const SkillMention = Mention.extend({
       "span",
       {
         class: "chip skill-chip composer-tiptap-input__mention",
+        dir: "ltr",
         "data-type": "mention",
         "data-composer-skill-token-id": String(node.attrs.id ?? ""),
         "data-id": String(node.attrs.id ?? ""),
@@ -438,7 +474,19 @@ const SkillMention = Mention.extend({
 // The composer offers only the marks it can send. Markdown has no underline,
 // so an Underline mark would show formatting the reply silently drops.
 const MarkdownStarterKit = StarterKit.configure({
+  // The class lets the block-gap rule in app.css skip the block after a rule
+  // with a class-keyed sibling selector (see `.composer-tiptap-input__editor`).
+  code: { HTMLAttributes: { dir: "ltr" } },
+  codeBlock: {
+    HTMLAttributes: { dir: "ltr" },
+    exitOnArrowDown: false,
+    exitOnArrowUp: false,
+  },
+  heading: { HTMLAttributes: { dir: "auto" } },
+  horizontalRule: { HTMLAttributes: { class: "composer-tiptap-input__hr" } },
   link: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
+  trailingNode: false,
   underline: false,
   undoRedo: {
     depth: 500,
@@ -449,12 +497,15 @@ const MarkdownStarterKit = StarterKit.configure({
 const PlainTextStarterKit = StarterKit.configure({
   blockquote: false,
   bulletList: false,
+  code: { HTMLAttributes: { dir: "ltr" } },
   codeBlock: false,
   heading: false,
   horizontalRule: false,
   link: false,
   listItem: false,
   orderedList: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
+  trailingNode: false,
   underline: false,
   undoRedo: {
     depth: 500,
@@ -1588,12 +1639,11 @@ function getMarkdownDraftOffsetAtTextOffset(
 }
 
 function getTextOffsetAtMarkdownDraftOffset(
-  node: ProseMirrorNode,
+  parts: ReturnType<typeof getMarkdownTextSerialization>,
   draftOffset: number,
 ): number {
-  const parts = getMarkdownTextSerialization(node);
   if (!parts.usesDelimiters) {
-    return Math.max(0, Math.min(node.text?.length ?? 0, draftOffset));
+    return Math.max(0, Math.min(parts.serialized.length, draftOffset));
   }
 
   if (draftOffset <= parts.leading.length) {
@@ -1818,7 +1868,24 @@ function readTiptapContent(
 }
 
 function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
-  if (editor.state.selection.$from.parent.type.name === "codeBlock") {
+  const { selection, schema } = editor.state;
+  if (selection.$from.parent.type.name === "codeBlock") {
+    const { $from, empty } = selection;
+    const isAtEnd = empty && $from.parentOffset === $from.parent.content.size;
+    // Mirror Tiptap's triple-Enter code-block exit on Shift+Enter, since bare
+    // Enter submits the composer.
+    if (isAtEnd && $from.parent.textContent.endsWith("\n\n")) {
+      const paragraph = schema.nodes.paragraph?.createAndFill();
+      if (paragraph) {
+        const afterPos = $from.after();
+        const tr = editor.state.tr.delete($from.pos - 2, $from.pos);
+        const mappedAfter = tr.mapping.map(afterPos);
+        tr.insert(mappedAfter, paragraph);
+        tr.setSelection(TextSelection.create(tr.doc, mappedAfter + 1)).scrollIntoView();
+        editor.view.dispatch(tr);
+        return true;
+      }
+    }
     return editor.commands.newlineInCode();
   }
 
@@ -1829,6 +1896,10 @@ function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
       () => commands.liftEmptyBlock(),
       () => commands.splitBlock({ keepMarks: false }),
     ]);
+  }
+
+  if (selection instanceof NodeSelection && isSelectionAtDocumentEnd(editor.state)) {
+    return insertParagraphAfterTrailingBlock(editor);
   }
 
   return editor.commands.first(({ commands }) => [
@@ -1895,19 +1966,61 @@ function insertPlainSpaceAtTextblockEnd(editor: TiptapEditor): boolean {
   return true;
 }
 
-function insertParagraphBeforeInitialCodeBlock(editor: TiptapEditor): boolean {
-  const { selection, schema } = editor.state;
-  if (!selection.empty) {
+function isSelectionAtDocumentStart(state: EditorState): boolean {
+  const { selection } = state;
+  if (selection instanceof NodeSelection) {
+    if (!selection.node.isBlock) {
+      return false;
+    }
+  } else if (!selection.empty) {
     return false;
   }
+  const { $from } = selection;
+  if ($from.pos === 0) {
+    return true;
+  }
+  if ($from.parentOffset !== 0) {
+    return false;
+  }
+  for (let depth = $from.depth; depth >= 1; depth -= 1) {
+    if ($from.index(depth - 1) !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  const currentPos = selection.$from;
-  if (
-    currentPos.depth !== 1 ||
-    currentPos.parent.type.name !== "codeBlock" ||
-    currentPos.parentOffset !== 0 ||
-    currentPos.before(currentPos.depth) !== 0
-  ) {
+function isSelectionAtDocumentEnd(state: EditorState): boolean {
+  const { doc, selection } = state;
+  if (selection instanceof NodeSelection) {
+    if (!selection.node.isBlock) {
+      return false;
+    }
+  } else if (!selection.empty) {
+    return false;
+  }
+  const { $to } = selection;
+  if ($to.pos === doc.content.size) {
+    return true;
+  }
+  if ($to.parentOffset !== $to.parent.content.size) {
+    return false;
+  }
+  for (let depth = $to.depth; depth >= 1; depth -= 1) {
+    if ($to.index(depth - 1) !== $to.node(depth - 1).childCount - 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function insertParagraphBeforeInitialBlock(editor: TiptapEditor): boolean {
+  const { doc, schema } = editor.state;
+  const firstChild = doc.firstChild;
+  if (!firstChild || firstChild.type.name === "paragraph") {
+    return false;
+  }
+  if (!isSelectionAtDocumentStart(editor.state)) {
     return false;
   }
 
@@ -1917,8 +2030,30 @@ function insertParagraphBeforeInitialCodeBlock(editor: TiptapEditor): boolean {
   }
 
   const transaction = editor.state.tr.insert(0, paragraph);
+  transaction.setSelection(TextSelection.create(transaction.doc, 1)).scrollIntoView();
   editor.view.dispatch(transaction);
-  editor.commands.setTextSelection(1);
+  return true;
+}
+
+function insertParagraphAfterTrailingBlock(editor: TiptapEditor): boolean {
+  const { doc, schema } = editor.state;
+  const lastChild = doc.lastChild;
+  if (!lastChild || lastChild.type.name === "paragraph") {
+    return false;
+  }
+  if (!isSelectionAtDocumentEnd(editor.state)) {
+    return false;
+  }
+
+  const paragraph = schema.nodes.paragraph?.createAndFill();
+  if (!paragraph) {
+    return false;
+  }
+
+  const endPos = doc.content.size;
+  const transaction = editor.state.tr.insert(endPos, paragraph);
+  transaction.setSelection(TextSelection.create(transaction.doc, endPos + 1)).scrollIntoView();
+  editor.view.dispatch(transaction);
   return true;
 }
 
@@ -2384,6 +2519,7 @@ export function getPositionAtDocumentDraftIndex(
   let index = 0;
   let position = doc.content.size;
   let found = false;
+  let allowZero = false;
 
   doc.descendants((node, pos, parent, childIndex) => {
     if (found) {
@@ -2438,6 +2574,14 @@ export function getPositionAtDocumentDraftIndex(
         return false;
       }
       if (mode === "markdown" && node.type.name === "horizontalRule") {
+        if (draftIndex <= index) {
+          position = pos;
+          if (pos === 0) {
+            allowZero = true;
+          }
+          found = true;
+          return false;
+        }
         if (draftIndex <= index + 3) {
           position = pos + node.nodeSize;
           found = true;
@@ -2468,12 +2612,11 @@ export function getPositionAtDocumentDraftIndex(
 
     if (node.isText) {
       const textLength = node.text?.length ?? 0;
-      const totalLength = mode === "markdown"
-        ? getMarkdownTextSerialization(node).serialized.length
-        : textLength;
+      const parts = mode === "markdown" ? getMarkdownTextSerialization(node) : undefined;
+      const totalLength = parts?.serialized.length ?? textLength;
       if (draftIndex <= index + totalLength) {
-        const textIndex = mode === "markdown"
-          ? getTextOffsetAtMarkdownDraftOffset(node, draftIndex - index)
+        const textIndex = parts
+          ? getTextOffsetAtMarkdownDraftOffset(parts, draftIndex - index)
           : draftIndex - index;
         position = pos + Math.max(0, Math.min(textLength, textIndex));
         found = true;
@@ -2505,7 +2648,7 @@ export function getPositionAtDocumentDraftIndex(
     return true;
   });
 
-  return Math.max(1, position);
+  return allowZero ? position : Math.max(1, position);
 }
 
 function getPositionAtDraftIndex(
@@ -2514,6 +2657,17 @@ function getPositionAtDraftIndex(
   mode: TiptapReadMode,
 ): number {
   return getPositionAtDocumentDraftIndex(editor.state.doc, draftIndex, mode);
+}
+
+/** A draft range as editor positions; a collapsed range is a caret. */
+function getDraftRangePositions(
+  editor: NonNullable<ReturnType<typeof useEditor>>,
+  start: number,
+  end: number,
+  mode: TiptapReadMode,
+): number | { from: number; to: number } {
+  const from = getPositionAtDraftIndex(editor, start, mode);
+  return end === start ? from : { from, to: getPositionAtDraftIndex(editor, end, mode) };
 }
 
 function getSkillSummary(attrs: Record<string, unknown>): AppServerSkillSummary {
@@ -2619,6 +2773,22 @@ function getContentSignature(params: {
 
 function closeEditorHistory(editor: TiptapEditor): void {
   editor.view.dispatch(closeHistory(editor.state.tr));
+}
+
+function setEditorSelectionAtDraftRange(
+  editor: TiptapEditor,
+  start: number,
+  end: number,
+  readMode: TiptapReadMode,
+): void {
+  if (start === 0 && end === 0) {
+    const startSelection = Selection.atStart(editor.state.doc);
+    editor.view.dispatch(
+      editor.state.tr.setSelection(startSelection).setMeta("addToHistory", false),
+    );
+    return;
+  }
+  editor.commands.setTextSelection(getDraftRangePositions(editor, start, end, readMode));
 }
 
 function getSelectionDraftRange(
@@ -2969,6 +3139,38 @@ function insertMentionTokenAtSelection(params: {
   );
 }
 
+type ReferenceReplacement = { from: number; to: number; token: ComposerSkillToken };
+
+function hydratedLinkRanges(value: string, draft: string, tokens: ComposerSkillToken[]): ReferenceReplacement[] | undefined {
+  const replacements: ReferenceReplacement[] = [];
+  let removedLength = 0;
+  let cursor = 0;
+  let nextValue = "";
+  for (const token of [...tokens].sort((a, b) => a.index - b.index)) {
+    const start = token.index + removedLength;
+    const match = /^\[((?:\\.|[^\]\\\r\n])*)\]\(([^)\r\n]+)\)/.exec(
+      value.slice(start),
+    );
+    if (!match || start < cursor) {
+      return undefined;
+    }
+    nextValue += value.slice(cursor, start);
+    cursor = start + match[0].length;
+    removedLength += match[0].length;
+    replacements.push({
+      from: start,
+      to: cursor,
+      token,
+    });
+  }
+  nextValue += value.slice(cursor);
+  if (nextValue !== draft) {
+    return undefined;
+  }
+
+  return replacements;
+}
+
 function applyExternalReferenceHydration(params: {
   current: TiptapReadState;
   editor: TiptapEditor;
@@ -2986,37 +3188,16 @@ function applyExternalReferenceHydration(params: {
   // replaces them with zero-width tokens. Apply just those replacements to the
   // live document; rebuilding from the token-bearing plain draft loses every
   // mark, code block, list, and blockquote around the pasted links.
-  const replacements: { from: number; to: number; token: ComposerSkillToken }[] = [];
-  let removedLength = 0;
-  let cursor = 0;
-  let nextValue = "";
-  for (const token of [...params.nextSkillTokens].sort((a, b) => a.index - b.index)) {
-    const start = token.index + removedLength;
-    const match = /^\[((?:\\.|[^\]\\\r\n])*)\]\(([^)\r\n]+)\)/.exec(
-      params.current.value.slice(start),
-    );
-    if (!match || start < cursor) {
-      return false;
-    }
-    nextValue += params.current.value.slice(cursor, start);
-    cursor = start + match[0].length;
-    removedLength += match[0].length;
-    replacements.push({
-      from: getPositionAtDraftIndex(params.editor, start, params.readMode),
-      to: getPositionAtDraftIndex(params.editor, cursor, params.readMode),
-      token,
-    });
-  }
-  nextValue += params.current.value.slice(cursor);
-  if (nextValue !== params.nextValue) {
-    return false;
-  }
+  const replacements = hydratedLinkRanges(params.current.value, params.nextValue, params.nextSkillTokens);
+  if (!replacements) return false;
 
   const transaction = params.editor.state.tr;
   for (const { from, to, token } of replacements.reverse()) {
-    transaction.replaceWith(from, to, params.editor.schema.nodes.mention.create(
-      getSkillMentionAttrs(token),
-    ));
+    transaction.replaceWith(
+      getPositionAtDraftIndex(params.editor, from, params.readMode),
+      getPositionAtDraftIndex(params.editor, to, params.readMode),
+      params.editor.schema.nodes.mention.create(getSkillMentionAttrs(token)),
+    );
   }
   const next = readTiptapMarkdownContent(params.editor, transaction.doc);
   if (getContentSignature(next) !== getContentSignature({
@@ -3172,7 +3353,9 @@ function acceptInlineCompletion(
   return true;
 }
 
-function pastedThreadReferenceRange(transactions: readonly Transaction[]): { from: number; to: number } | undefined {
+type PasteRange = { from: number; to: number };
+
+function pastedReferenceRange(transactions: readonly Transaction[]): PasteRange | undefined {
   let from = Infinity;
   let to = -Infinity;
   for (const transaction of transactions) {
@@ -3190,56 +3373,190 @@ function pastedThreadReferenceRange(transactions: readonly Transaction[]): { fro
   return from < to ? { from, to } : undefined;
 }
 
-function replacePastedThreadReferences(
+/** Return true when the paste needs a catalog lookup before it can be resolved. */
+function replacePastedSkills(
   transaction: Transaction,
-  range: { from: number; to: number },
-  links: NonNullable<ReturnType<typeof useThreadLinks>>,
+  range: PasteRange,
+  { skills, hiddenSkillNames }: Pick<ComposerTiptapInputProps, "skills" | "hiddenSkillNames">,
+): boolean {
+  let matcher: RegExp | undefined;
+  let needsCatalog = false;
+  const hidden = new Set(hiddenSkillNames);
+  const matches: ReferenceReplacement[] = [];
+  transaction.doc.nodesBetween(range.from, range.to, (block, position) => {
+    if (block.type.spec.code || needsCatalog) return false;
+    if (!block.isTextblock) return;
+
+    // Formatting can split a single word across nodes. Keep one character
+    // on either side of the paste to check boundaries inside existing prose.
+    const start = Math.max(0, range.from - position - 2);
+    const end = Math.min(block.content.size, range.to - position);
+    const base = position + 1 + start;
+    let text = "";
+    block.nodesBetween(start, end, (node, offset) => {
+      const from = Math.max(0, start - offset);
+      const to = Math.min(node.nodeSize, end - offset);
+      if (node.type.name === "hardBreak") text += "\n";
+      else if (node.isText && !node.marks.some((mark) => mark.type.spec.code)) text += node.text!.slice(from, to);
+      else text += "\uFFFC".repeat(to - from);
+      return false;
+    });
+    if (!/(?:^|\s)\$\S/.test(text)) return false;
+    if (!skills?.length) {
+      needsCatalog = true;
+      return false;
+    }
+
+    const { byName } = indexMentionSkills(skills);
+    // Prefer the whole name when a shorter one ends at punctuation, e.g. ce:preview.
+    matcher ??= skillLabelMatcher([...byName.keys()].sort((a, b) => b.length - a.length));
+    const shared = findSharedSkillNames(skills);
+    for (const match of text.matchAll(matcher)) {
+      const from = base + match.index + match[1]!.length;
+      const to = from + match[2]!.length;
+      if (from < range.from || to > range.to) continue;
+      const name = match[2]!.slice(1);
+      const skill = byName.get(name);
+      if (!skill?.path || hidden.has(name) || isSharedSkillName(shared, name)) continue;
+      matches.push({ from, to, token: createComposerSkillToken(skill, 0) });
+    }
+    return false;
+  });
+  if (matches.length) applyPastedReferences(transaction, matches);
+  return needsCatalog;
+}
+
+// ProseMirror copies the path to the root on every replacement. Rebuild the
+// affected branches once and replace just the span from first to last label.
+function applyPastedReferences(transaction: Transaction, matches: ReferenceReplacement[]): void {
+  const { doc, selection } = transaction;
+  let index = 0;
+  const rebuild = (parent: ProseMirrorNode, start: number): ProseMirrorNode => {
+    const children: ProseMirrorNode[] = [];
+    parent.forEach((node, offset) => {
+      const position = start + offset;
+      const end = position + node.nodeSize;
+      let match = matches[index];
+      if (!match || end <= match.from) {
+        children.push(node);
+        return;
+      }
+      if (!node.isText) {
+        children.push(rebuild(node, position + 1));
+        return;
+      }
+      // Only the first piece of a label split across marks emits the chip.
+      let cursor = position;
+      while (match && match.from < end) {
+        if (cursor < match.from) children.push(node.cut(cursor - position, match.from - position));
+        if (match.from >= position) {
+          const marks = node.marks.filter((mark) => !mark.type.spec.code);
+          children.push(doc.type.schema.nodes.mention.create(getSkillMentionAttrs(match.token), null, marks));
+        }
+        cursor = match.to;
+        if (cursor > end) break;
+        match = matches[++index];
+      }
+      if (cursor < end) children.push(node.cut(cursor - position));
+    });
+    return parent.type.create(parent.attrs, children, parent.marks);
+  };
+
+  const from = matches[0]!.from;
+  const to = matches[matches.length - 1]!.to;
+  const updated = rebuild(doc, 0);
+  const removed = doc.content.size - updated.content.size;
+  transaction.replace(from, to, updated.slice(from, to - removed));
+
+  // While a catalog was loading the operator may have moved the caret or
+  // selected text between labels. Map each endpoint through the labels only.
+  if (selection instanceof TextSelection && selection.from < to && selection.to > from) {
+    const map = (pos: number) => {
+      let delta = 0;
+      for (const match of matches) {
+        if (pos <= match.from) break;
+        if (pos < match.to) return match.from - delta + 1;
+        delta += match.to - match.from - 1;
+      }
+      return pos - delta;
+    };
+    transaction.setSelection(TextSelection.create(transaction.doc, map(selection.anchor), map(selection.head)));
+  }
+}
+
+function replacePastedLinks(
+  transaction: Transaction,
+  range: PasteRange,
+  links: ReturnType<typeof useThreadLinks>,
+  hydrate: ComposerTiptapInputProps["hydratePastedLinks"],
 ): void {
   const { doc } = transaction;
+  const matches: ReferenceReplacement[] = [];
   doc.nodesBetween(range.from, range.to, (block, position) => {
     if (block.type.spec.code) return false;
     if (!block.isTextblock) return;
 
     let text = "";
-    let parts: { node: ProseMirrorNode; start: number; end: number; position: number }[] = [];
+    let parts: {
+      serialization?: ReturnType<typeof getMarkdownTextSerialization>;
+      start: number;
+      end: number;
+      position: number;
+    }[] = [];
+    let partIndex = 0;
     const positionAt = (offset: number): number => {
-      const part = parts.find(({ end }) => offset <= end)!;
+      while (parts[partIndex]!.end < offset) partIndex += 1;
+      const part = parts[partIndex]!;
       const local = offset - part.start;
-      return part.position + (part.node.isText
-        ? getTextOffsetAtMarkdownDraftOffset(part.node, local)
+      return part.position + (part.serialization
+        ? getTextOffsetAtMarkdownDraftOffset(part.serialization, local)
         : local);
     };
     const replace = () => {
       // A link can span multiple inline nodes, for example when its label
       // contains a code span. Parse their Markdown together before replacing
       // anything. Existing chips split runs, so a paste cannot swallow one.
-      for (const reference of findComposerThreadReferences(text, links)) {
-        const from = positionAt(reference.start);
-        const to = positionAt(reference.end);
-        if (from < range.from || to > range.to) continue;
-        const token = createComposerThreadToken(reference.link, 0, reference.fallbackLabel, reference.ref);
-        const marks = doc.resolve(from).marksAcross(doc.resolve(to))?.filter((mark) => !mark.type.spec.code);
-        transaction.replaceWith(transaction.mapping.map(from), transaction.mapping.map(to),
-          doc.type.schema.nodes.mention.create(getSkillMentionAttrs(token), null, marks));
+      const references = findComposerThreadReferences(text, links).map((reference) => ({
+        from: reference.start,
+        to: reference.end,
+        token: createComposerThreadToken(reference.link, 0, reference.fallbackLabel, reference.ref),
+      }));
+      if (hydrate && text.includes("](")) {
+        const { draft, skillTokens } = hydrate(text);
+        const explicit = hydratedLinkRanges(text, draft, skillTokens);
+        for (const reference of explicit ?? []) {
+          if (reference.token.kind !== "thread") references.push(reference);
+        }
+        references.sort((a, b) => a.from - b.from);
       }
+      let previousEnd = 0;
+      for (const reference of references) {
+        if (reference.from < previousEnd) continue;
+        const from = positionAt(reference.from);
+        const to = positionAt(reference.to);
+        previousEnd = reference.to;
+        if (from < range.from || to > range.to) continue;
+        matches.push({ from, to, token: reference.token });
+      }
+      partIndex = 0;
       text = "";
       parts = [];
     };
     block.forEach((node, offset) => {
-      const markdown = node.isText
-        ? getMarkdownTextSerialization(node).serialized
-        : node.type.name === "hardBreak" ? "\n" : undefined;
+      const serialization = node.isText ? getMarkdownTextSerialization(node) : undefined;
+      const markdown = serialization?.serialized ?? (node.type.name === "hardBreak" ? "\n" : undefined);
       if (markdown === undefined) {
         replace();
         return;
       }
       const start = text.length;
       text += markdown;
-      parts.push({ node, start, end: text.length, position: position + 1 + offset });
+      parts.push({ serialization, start, end: text.length, position: position + 1 + offset });
     });
     replace();
     return false;
   });
+  if (matches.length) applyPastedReferences(transaction, matches);
 }
 
 function ComposerThreadChipTitle(props: { editor: TiptapEditor; path: string; link: ResolvedThreadLink; destination: ThreadLinkRef }) {
@@ -3291,12 +3608,20 @@ export const ComposerTiptapInput = forwardRef<
     });
   }, [threadLinks, threadPaths]);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const pendingSkillPaste = useRef<{
+    doc: ProseMirrorNode;
+    range: PasteRange;
+    scope?: string;
+    requested: boolean;
+  } | undefined>(undefined);
   const [threadContextMenu, setThreadContextMenu] =
     useState<ComposerThreadContextMenuState>();
   const selectionIndexRef = useRef(props.value.length);
   const referenceSelectionKeyRef = useRef("");
   const pendingExternalSignatureRef = useRef<string | undefined>(undefined);
   const pendingSelectionIndexRef = useRef<number | undefined>(undefined);
+  // The far end of a pending selection: a saved prompt selects its first {{field}}.
+  const pendingSelectionEndRef = useRef<number | undefined>(undefined);
   const appliedSelectionRequestIdRef = useRef<string | undefined>(undefined);
   const deletedSingleSkillRef = useRef<DeletedSingleSkillState | undefined>(
     undefined,
@@ -3306,6 +3631,7 @@ export const ComposerTiptapInput = forwardRef<
   const applyingControlledHistoryRef = useRef(false);
   const controlledChangeInProgressRef = useRef(false);
   const imeComposingKeyRef = useRef(false);
+  const handledCaptureKeyEventsRef = useRef(new WeakSet<Event>());
   const readMode: TiptapReadMode = props.markdownConversion ? "markdown" : "text";
   const propsSignature = getContentSignature({
     value: props.value,
@@ -3318,16 +3644,32 @@ export const ComposerTiptapInput = forwardRef<
       IgnoreUnderlineShortcut,
       SkillMention,
       Extension.create({
-        name: "composerThreadReferencePaste",
+        name: "composerReferencePaste",
+        // Observe the final paste and the position maps from all inline
+        // Markdown rules before resolving labels or saving a pending draft.
+        priority: 1,
         addProseMirrorPlugins() {
           return [new Plugin({
             appendTransaction(transactions, _oldState, state) {
               const links = threadLinksRef.current;
-              if (!links || !transactions.some((transaction) => transaction.getMeta("paste"))) return null;
-              const range = pastedThreadReferenceRange(transactions);
+              if (!transactions.some((transaction) => transaction.getMeta("paste"))) return null;
+              const range = pastedReferenceRange(transactions);
               if (!range) return null;
               const transaction = state.tr;
-              replacePastedThreadReferences(transaction, range, links);
+              const current = propsRef.current;
+              // Explicit links take precedence. Map through them before saving
+              // a pending paste so the cold catalog sees the same chips.
+              if (links || current.hydratePastedLinks) {
+                replacePastedLinks(transaction, range, links, current.hydratePastedLinks);
+              }
+              if (current.skills) {
+                const mapped = { from: transaction.mapping.map(range.from), to: transaction.mapping.map(range.to) };
+                if (replacePastedSkills(transaction, mapped, current)) {
+                  pendingSkillPaste.current = {
+                    doc: transaction.doc, range: mapped, scope: current.skillPasteScope, requested: false,
+                  };
+                }
+              }
               return transaction.docChanged ? transaction : null;
             },
           })];
@@ -3488,9 +3830,7 @@ export const ComposerTiptapInput = forwardRef<
     appliedSelectionRequestIdRef.current = request.id;
     selectionIndexRef.current = request.index;
     currentEditor.commands.focus();
-    currentEditor.commands.setTextSelection(
-      getPositionAtDraftIndex(currentEditor, request.index, readMode),
-    );
+    setEditorSelectionAtDraftRange(currentEditor, request.index, request.index, readMode);
   };
   const runUndoOrRedo = useCallback((
     currentEditor: TiptapEditor,
@@ -3738,17 +4078,29 @@ export const ComposerTiptapInput = forwardRef<
 
           if (
             propsRef.current.markdownConversion &&
-            (event.key === "ArrowLeft" || event.key === "ArrowUp") &&
+            event.key === "ArrowLeft" &&
             !event.metaKey &&
             !event.ctrlKey &&
             !event.altKey &&
             !event.shiftKey
           ) {
+            propsRef.current.onKeyDown?.(event as unknown as KeyboardEvent<HTMLDivElement>);
+            if (event.defaultPrevented) {
+              return true;
+            }
             const currentEditor = editorRef.current;
-            if (currentEditor && insertParagraphBeforeInitialCodeBlock(currentEditor)) {
+            if (currentEditor && insertParagraphBeforeInitialBlock(currentEditor)) {
               event.preventDefault();
               return true;
             }
+            return false;
+          }
+
+          if (
+            (event.key === "ArrowUp" || event.key === "ArrowDown")
+            && handledCaptureKeyEventsRef.current.has(event)
+          ) {
+            return false;
           }
 
           if (
@@ -3914,6 +4266,67 @@ export const ComposerTiptapInput = forwardRef<
   editorRef.current = editor;
 
   useEffect(() => {
+    const pending = pendingSkillPaste.current;
+    if (!editor || !pending) return;
+    // A late catalog must never rewrite a subsequent edit or another workspace.
+    if (editor.state.doc !== pending.doc || props.skillPasteScope !== pending.scope) {
+      pendingSkillPaste.current = undefined;
+      return;
+    }
+    if (!props.skills?.length) {
+      if (!pending.requested) {
+        pending.requested = true;
+        void props.onEnsureSkillsLoaded?.();
+      }
+      return;
+    }
+    pendingSkillPaste.current = undefined;
+    const transaction = editor.state.tr;
+    replacePastedSkills(transaction, pending.range, props);
+    if (transaction.docChanged) editor.view.dispatch(transaction.setMeta("addToHistory", false));
+  }, [editor, props]);
+
+  // A new editor opens on a draft the operator is coming back to, and the
+  // next keystroke continues it. ProseMirror starts a document's selection at
+  // its start, so handing focus to a fresh editor (a row click, a ⌘K jump)
+  // put the caret before the draft's first word. The caret moves to the end
+  // when such a handoff first focuses an editor, not when it mounts: the
+  // autocomplete triggers read the caret, so a draft ending in `$skill` or
+  // with a `#` on its last line would otherwise open its menu, and start a
+  // thread search, on an editor nobody is typing in. Only an untouched
+  // selection moves: a click or Tab places the caret itself, a selection set
+  // before the first focus stands, and a kept editor keeps its caret.
+  const settledCaretEditorsRef = useRef(new WeakSet<TiptapEditor>());
+  // A layout effect declared ahead of the controlled sync and selection
+  // requests below, so a selection they set on mount is already recorded.
+  useLayoutEffect(() => {
+    if (!editor) return;
+    const settled = settledCaretEditorsRef.current;
+    if (editor.isFocused) settled.add(editor);
+    const settle = (): void => {
+      settled.add(editor);
+    };
+    const settleOnSelection = ({ transaction }: { transaction: Transaction }): void => {
+      if (transaction.selectionSet) settled.add(editor);
+    };
+    editor.on("focus", settle);
+    editor.on("transaction", settleOnSelection);
+    return () => {
+      editor.off("focus", settle);
+      editor.off("transaction", settleOnSelection);
+    };
+  }, [editor]);
+  const placeCaretForFirstFocus = (target: TiptapEditor): void => {
+    const settled = settledCaretEditorsRef.current;
+    if (settled.has(target) || target.isDestroyed) return;
+    settled.add(target);
+    const { state } = target;
+    const end = Selection.atEnd(state.doc);
+    if (state.selection.eq(end)) return;
+    target.view.dispatch(state.tr.setSelection(end).setMeta("addToHistory", false));
+  };
+
+  useEffect(() => {
     if (!editor) return;
     return getDesktopApi()?.onPasteWithoutFormattingRequested?.((text) => {
       if (!editor.view.dom.contains(document.activeElement)) return false;
@@ -4041,12 +4454,10 @@ export const ComposerTiptapInput = forwardRef<
     });
     Object.defineProperty(editorDom, "setSelectionRange", {
       configurable: true,
-      value: (start: number) => {
+      value: (start: number, end = start) => {
         selectionIndexRef.current = start;
         try {
-          editor.commands.setTextSelection(
-            getPositionAtDraftIndex(editor, start, readMode),
-          );
+          setEditorSelectionAtDraftRange(editor, start, end, readMode);
         } catch {
           // jsdom does not implement the layout APIs ProseMirror uses when
           // scrolling selections; the stored selection index is enough there.
@@ -4062,7 +4473,12 @@ export const ComposerTiptapInput = forwardRef<
     };
   }, [editor, readMode]);
 
-  useEffect(() => {
+  // A layout effect, so the editor shows the controlled value in the same
+  // commit as the rest of the composer. A send that awaits reference
+  // inspection clears the draft outside the key press; as a passive effect
+  // this sync then ran after a paint, and that frame drew the sent text, now
+  // under the empty draft's placeholder, without the references row.
+  useLayoutEffect(() => {
     if (!editor) {
       return;
     }
@@ -4163,20 +4579,24 @@ export const ComposerTiptapInput = forwardRef<
 
     if (pendingSelectionIndexRef.current !== undefined) {
       const nextSelectionIndex = pendingSelectionIndexRef.current;
+      const nextSelectionEnd = pendingSelectionEndRef.current ?? nextSelectionIndex;
       pendingSelectionIndexRef.current = undefined;
+      pendingSelectionEndRef.current = undefined;
       selectionIndexRef.current = nextSelectionIndex;
-      editor.commands.setTextSelection(
-        getPositionAtDraftIndex(editor, nextSelectionIndex, readMode),
-      );
+      setEditorSelectionAtDraftRange(editor, nextSelectionIndex, nextSelectionEnd, readMode);
     } else {
       applySelectionRequest(editor, props.selectionRequest);
     }
+    // `propsSignature` stands for `props.value` and `props.skillTokens`: it
+    // holds every field this sync compares. The token array itself is
+    // rebuilt whenever the Composer re-renders with a new skill catalog or
+    // profile (a navigation update), and keying on that identity re-read and
+    // serialized the whole document before each such paint.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     editor,
     editorDocument,
     props.selectionRequest,
-    props.skillTokens,
-    props.value,
     propsSignature,
     readMode,
   ]);
@@ -4193,14 +4613,18 @@ export const ComposerTiptapInput = forwardRef<
     appliedSelectionRequestIdRef.current = props.selectionRequest.id;
     selectionIndexRef.current = props.selectionRequest.index;
     editor.commands.focus();
-    editor.commands.setTextSelection(
-      getPositionAtDraftIndex(editor, props.selectionRequest.index, readMode),
+    setEditorSelectionAtDraftRange(
+      editor,
+      props.selectionRequest.index,
+      props.selectionRequest.index,
+      readMode,
     );
   }, [editor, props.selectionRequest, readMode]);
 
-  // `$skill` chips are Tiptap DOM, so their hover is delegated from the editor
-  // root instead of wired per chip. `pointerover` and `pointerout` bubble; a
-  // move between one chip's own children is neither an enter nor a leave.
+  // `$skill` and `@directory` chips are Tiptap DOM, so their hover is
+  // delegated from the editor root instead of wired per chip. `pointerover`
+  // and `pointerout` bubble; a move between one chip's own children is
+  // neither an enter nor a leave.
   useEffect(() => {
     if (!editor) {
       return;
@@ -4210,6 +4634,30 @@ export const ComposerTiptapInput = forwardRef<
       target instanceof Element
         ? target.closest<HTMLElement>(".skill-chip.composer-tiptap-input__mention")
         : null;
+    const directoryChipAt = (target: EventTarget | null): HTMLElement | null =>
+      target instanceof Element
+        ? target.closest<HTMLElement>(".directory-chip.composer-tiptap-input__mention")
+        : null;
+    const onDirectoryPointerOver = (event: PointerEvent): void => {
+      const chip = directoryChipAt(event.target);
+      const path = chip?.getAttribute("data-skill-path");
+      if (!chip || !path || chip === directoryChipAt(event.relatedTarget)) {
+        return;
+      }
+      propsRef.current.onDirectoryChipPointerEnter?.(
+        { path, label: chip.getAttribute("data-skill-name") || path },
+        chip,
+      );
+    };
+    const onDirectoryPointerOut = (event: PointerEvent): void => {
+      const chip = directoryChipAt(event.target);
+      if (!chip || chip === directoryChipAt(event.relatedTarget)) {
+        return;
+      }
+      propsRef.current.onDirectoryChipPointerLeave?.();
+    };
+    root.addEventListener("pointerover", onDirectoryPointerOver);
+    root.addEventListener("pointerout", onDirectoryPointerOut);
     const onPointerOver = (event: PointerEvent): void => {
       const chip = skillChipAt(event.target);
       const name = chip?.getAttribute("data-skill-name");
@@ -4239,6 +4687,8 @@ export const ComposerTiptapInput = forwardRef<
     root.addEventListener("pointerover", onPointerOver);
     root.addEventListener("pointerout", onPointerOut);
     return () => {
+      root.removeEventListener("pointerover", onDirectoryPointerOver);
+      root.removeEventListener("pointerout", onDirectoryPointerOut);
       root.removeEventListener("pointerover", onPointerOver);
       root.removeEventListener("pointerout", onPointerOut);
     };
@@ -4326,6 +4776,44 @@ export const ComposerTiptapInput = forwardRef<
       if (appended && options?.focusEnd) editor.commands.focus("end");
       return appended;
     },
+    appendQuote: (quote) => {
+      if (!editor?.isEditable || propsRef.current.readOnly || !quote.trim()) return false;
+      // Markdown drafts get a real quote block; a plain-text draft keeps the
+      // `> ` markers as text, a blank line before them as in Markdown.
+      const quoteContent: JSONContent[] = readMode === "markdown"
+        ? buildMarkdownTiptapContent(quote).content ?? []
+        : [{ type: "paragraph", content: splitTextContent(quote) }];
+      const wasEmpty = editor.isEmpty;
+      const { doc } = editor.state;
+      const lastBlock = doc.lastChild;
+      const endsBlank = lastBlock?.type.name === "paragraph" && lastBlock.content.size === 0;
+      // A Markdown draft that already ends in an empty line (the one an
+      // earlier quote left for the caret) takes the quote above that line: a
+      // blank paragraph there would read as extra blank lines between quotes.
+      const aboveTrailingLine = readMode === "markdown" && endsBlank && !wasEmpty;
+      const content: JSONContent[] = [
+        ...(readMode === "text" && !wasEmpty && !endsBlank ? [{ type: "paragraph" }] : []),
+        ...quoteContent,
+        // The caret goes below the quote, so typing never extends it.
+        ...(aboveTrailingLine ? [] : [{ type: "paragraph" }]),
+      ];
+      const insertAt = aboveTrailingLine && lastBlock
+        ? doc.content.size - lastBlock.nodeSize
+        : doc.content.size;
+      const appended = wasEmpty
+        ? editor.commands.setContent({ type: "doc", content })
+        : editor.commands.insertContentAt(insertAt, content, {
+          updateSelection: false,
+        });
+      if (!appended) return false;
+      // Synchronously, so a click that quoted hands the keyboard straight
+      // to the line under the quote; the focus command waits a frame.
+      editor.view.dispatch(
+        editor.state.tr.setSelection(Selection.atEnd(editor.state.doc)).scrollIntoView(),
+      );
+      editor.view.focus();
+      return true;
+    },
     deleteSelection: () => {
       if (propsRef.current.readOnly) return;
       editor?.commands.deleteSelection();
@@ -4337,6 +4825,7 @@ export const ComposerTiptapInput = forwardRef<
       ) {
         pendingExternalSignatureRef.current = propsSignature;
       }
+      if (editor) placeCaretForFirstFocus(editor);
       if (options?.synchronous) {
         // A committed-editor handoff must check ownership and apply focus in
         // one turn. Tiptap's command queues focus for the next animation frame.
@@ -4352,6 +4841,11 @@ export const ComposerTiptapInput = forwardRef<
         return false;
       }
       return insertMentionTokenAtSelection({ editor, readMode, token });
+    },
+    get isSelectionAtStart() {
+      return editor
+        ? isSelectionAtDocumentStart(editor.state)
+        : selectionIndexRef.current === 0;
     },
     replaceEmojiTrigger: (emoji) => {
       if (editor?.isEditable && !propsRef.current.readOnly) {
@@ -4381,7 +4875,7 @@ export const ComposerTiptapInput = forwardRef<
     get value() {
       return editor ? readTiptapContent(editor, readMode).value : props.value;
     },
-    setSelectionRange: (start: number) => {
+    setSelectionRange: (start: number, end = start) => {
       if (!editor) {
         return;
       }
@@ -4389,11 +4883,12 @@ export const ComposerTiptapInput = forwardRef<
       if (getContentSignature(current) !== propsSignature) {
         pendingExternalSignatureRef.current = propsSignature;
         pendingSelectionIndexRef.current = start;
+        pendingSelectionEndRef.current = end;
         selectionIndexRef.current = start;
         return;
       }
       selectionIndexRef.current = start;
-      editor.commands.setTextSelection(getPositionAtDraftIndex(editor, start, readMode));
+      setEditorSelectionAtDraftRange(editor, start, end, readMode);
     },
   }));
 
@@ -4465,22 +4960,32 @@ export const ComposerTiptapInput = forwardRef<
           }
         }
         if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-          if (
-            props.markdownConversion &&
-            event.key === "ArrowUp" &&
-            !event.metaKey &&
-            !event.ctrlKey &&
-            !event.altKey &&
-            !event.shiftKey &&
-            insertParagraphBeforeInitialCodeBlock(editor)
-          ) {
-            event.preventDefault();
-            event.stopPropagation();
-            return;
+          if (event.nativeEvent) {
+            handledCaptureKeyEventsRef.current.add(event.nativeEvent);
           }
+          // Let Composer handle autocomplete and active prior-prompt recovery
+          // cycling BEFORE block-boundary escapes so ArrowUp/ArrowDown on a
+          // recalled prompt starting with a block keeps cycling history.
           propsRef.current.onKeyDown?.(event as unknown as KeyboardEvent<HTMLDivElement>);
           if (event.defaultPrevented) {
             event.stopPropagation();
+            return;
+          }
+          if (
+            props.markdownConversion &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            !event.shiftKey
+          ) {
+            const escaped = event.key === "ArrowUp"
+              ? insertParagraphBeforeInitialBlock(editor)
+              : insertParagraphAfterTrailingBlock(editor);
+            if (escaped) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
           }
           return;
         }

@@ -9,6 +9,12 @@ loopback gateway listener published through Cloudflare Tunnel. Direct
 localhost/LAN WebSocket URLs use the same PwrAgent enrollment and peer
 authentication.
 
+[PwrAgent Connect for iPhone](../apps/ios/README.md) reuses the owner's
+Cloudflare Access gateway with Managed OAuth. Scan a QR code, sign in on
+the phone and approve the device on the computer for reading or reading and
+sending. Only local threads are available. This PWF3-only route leaves ad hoc
+Federation, desktop invites and the peer roster unchanged.
+
 ## Security Boundaries
 
 Federation uses two independent admission layers:
@@ -383,8 +389,8 @@ not verified measurements.
 In-thread agents get a `federation` tool catalog (`list_federation_instances`,
 `list_instance_projects`, `create_instance_thread`,
 `search_federation_threads`, `list_attention_threads`, `push_instance_file`) that composes the same capability-gated RPCs the
-UI uses; agent-originated cross-instance control is authorized exactly like
-operator-originated control, with enrollment as the trust boundary. Instances
+UI uses. Thread placement also checks the calling agent's access ceiling and
+the original messaging actor's grants when applicable. Instances
 describe themselves to peers with the Settings → Federation "Instance name"
 and "Purpose notes" fields, so agents can route work by what each machine is
 for. Operators can steer routing and thread-startup defaults with
@@ -403,6 +409,22 @@ pass `backend` and `model` to `create_instance_thread` without guessing. If
 the instance cannot list its backends, the projects still return and
 `backendsError` says why.
 
+Use `create_instance_thread` from the requesting thread with the exact instance
+and project keys. A project default above the calling thread's access ceiling
+requires an operator launch, even when the agent omits `executionMode`. If
+placement is refused, report the requested destination and settings in the
+requesting conversation. Only Director can raise a machine-pinned approval
+card. Director cards recheck the chosen instance and project at dispatch.
+
+Messaging placement requires `federation.remote_control` with the applicable
+inspection or thread creation grant. Full Access creation also checks the
+original messaging actor's Full Access permission and warning policy. A peer
+must allow messaging routing to receive delegated input carrying that actor's
+provenance. Providers without retained-source support can authorize placement
+from a live local messaging turn. The child starts as an agent turn with no
+inbound messaging event or transferable actor. If the original messaging owner
+is unavailable or cannot confirm placement authorization, the launch is refused.
+
 `create_instance_thread` and `handoff_task` accept an `environment`: an id or
 name from the project's `.codex/environments/*.toml`, or `none`. The owning
 instance resolves it against its own copy of the project, as
@@ -415,12 +437,13 @@ project on the same instance inherits the caller's environment. Otherwise a
 cross-project `handoff_task` child has none. Each result has an `environment` field that
 names the environment and its setup outcome, including a failed setup.
 
-A thread an agent creates appears where the operator asked for it. The owner
-keeps, in memory, the authenticated sender of each peer's start or steer, per
-turn; a queued input joins the turn its queue entry starts. When a turn calls
-`create_instance_thread` or `handoff_task`, the owner asks each of those
-viewers to mount the new thread with `mountRemoteChild`, unless the thread
-lives on that viewer or the viewer already mounted it as its grouping root.
+A remote viewer's composer sends starts and steers to the thread's owner,
+including when a third instance owns a thread mounted in the displayed inventory. These requests opt out of mounting launches
+in the sending machine's main window. Both peers must support the opt-out.
+For other federated starts and steers the owner remembers the authenticated
+sender per turn, including input admitted from the queue. An ungrouped
+launch can be mounted on those senders. A grouped launch stays with its
+parent owner, including when the parent needs a mount for a cross-owner child.
 Input sent from another instance's thread counts as that instance's input.
 Turns started on the owner itself, by its operator, an automation or
 messaging, mount nothing elsewhere. The mount is best effort and never fails
@@ -482,8 +505,9 @@ the newer fields. Set `includeRemote: false` on these tools or
 
 `search_threads` also includes metadata matches from connected Federation
 instances by default, while preserving its richer local transcript, semantic,
-Agent, model, and directory filters as local-only capabilities. Pass
-`instanceId` to search one connected instance, or `includeRemote: false` for a
+Agent, model, and directory filters as local-only capabilities. Set
+`contentMode: "metadata"` for title or routing lookups to skip local transcript
+reads. Pass `instanceId` to search one connected instance, or `includeRemote: false` for a
 strictly local search. Supported backend, project, archive, and update-time
 filters run on each instance before the global page limit; merged local and
 remote pages report the combined total and whether more matches were truncated.

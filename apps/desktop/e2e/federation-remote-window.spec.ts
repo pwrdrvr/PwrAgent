@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, test, type Page } from "./fixtures/electron-test";
+import { expectTerminalText } from "./fixtures/terminal-text";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ThreadPrAutoDispatchPending,
@@ -16,6 +17,8 @@ import { applyDesktopSettingsPatch } from "../src/main/settings/desktop-config";
 import { SqliteOverlayStore } from "../src/main/state/overlay-store-sqlite";
 import { StateDb } from "../src/main/state/state-db";
 import { launchElectronApp, rightClickThreadRow } from "./fixtures/electron-app";
+import { accessTrigger, allowFullAccess } from "./fixtures/access-picker";
+import { chooseComposerOption, expectComposerOption } from "./fixtures/composer-row";
 import { tolerateTransientRpcFailure } from "./fixtures/transient-rpc-poll";
 import {
   buildFakeAgentConfigToml,
@@ -470,7 +473,10 @@ test.describe("federation remote window", () => {
       const page = viewer.window;
       const selectPeer = async () => {
         await page.getByRole("region", { name: "Thread browser" }).getByRole("button", { name: "Peer sub-agent parent", exact: true }).click();
-        await page.getByRole("tab", { name: "Sub-agents", exact: true }).click();
+        // Sub-agents are in Details › Jobs.
+        await page.getByRole("tab", { name: /^Details/ }).click();
+        await page.getByRole("tablist", { name: "Details", exact: true })
+          .getByRole("tab", { name: /^Jobs/ }).click();
       };
       await selectPeer();
       await expect(page.getByText("Historical worker 0", { exact: true })).toBeVisible();
@@ -581,6 +587,9 @@ test.describe("federation remote window", () => {
       app = await launchElectronApp({
         fixturePath: fixture.fixturePath,
         secretStorage: "memory",
+        // Both pending repairs are seeded by the replay. Keep live GitHub
+        // status polling and the runner's authentication out of this test.
+        env: { PWRAGENT_GH_ENABLED: "false" },
         preLaunchHook: async (homeRoot) => {
           const statePath = path.join(
             homeRoot,
@@ -632,6 +641,7 @@ test.describe("federation remote window", () => {
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "Federation", exact: true })
         .click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await gateway.waitForConnection(30_000);
@@ -789,6 +799,7 @@ test.describe("federation remote window", () => {
 
       const localRow = window.getByRole("button", {
         name: "Local control thread",
+        exact: true,
       });
       await expect(localRow).toBeVisible({ timeout: 30_000 });
       await localRow.click();
@@ -799,6 +810,7 @@ test.describe("federation remote window", () => {
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "Federation", exact: true })
         .click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await gateway.waitForConnection(30_000);
@@ -843,16 +855,20 @@ test.describe("federation remote window", () => {
 
       const remoteRow = window.getByRole("button", {
         name: "Remote reconnect thread",
+        exact: true,
       });
       await expect(remoteRow).toBeVisible({ timeout: 30_000 });
 
       await gateway.stop();
       await remoteRow.click();
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toBeVisible({ timeout: 30_000 });
+      await expect(
+        window.locator(".federation-disconnected-banner"),
+      ).toHaveCount(0);
       // Peer readiness suspends hydration before IPC, so the expected outage
-      // state is the reconnecting banner without a raw handler exception.
+      // state is the composer's reconnecting notice without a raw handler exception.
       await expect(window.locator(".transcript-error")).toHaveCount(0);
 
       await localRow.click();
@@ -861,7 +877,7 @@ test.describe("federation remote window", () => {
       await gateway.restart();
       await gateway.waitForNextConnection(90_000);
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toHaveCount(0, { timeout: 60_000 });
 
       await remoteRow.click();
@@ -1004,6 +1020,7 @@ test.describe("federation remote window", () => {
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "Federation", exact: true })
         .click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await expect(
@@ -1152,9 +1169,7 @@ test.describe("federation remote window", () => {
         "echo PWRAGENT_REMOTE_QUIT_BLOCKER_READY; sleep 120",
       );
       await window.keyboard.press("Enter");
-      await expect(
-        window.locator(".integrated-terminal .xterm-rows"),
-      ).toContainText("PWRAGENT_REMOTE_QUIT_BLOCKER_READY", {
+      await expectTerminalText(window, "PWRAGENT_REMOTE_QUIT_BLOCKER_READY", {
         timeout: 30_000,
       });
       // The marker only proves `echo` finished. The owner derives the state
@@ -1282,9 +1297,7 @@ test.describe("federation remote window", () => {
 
       await remote.keyboard.type(`echo viewer-sees-${markerToken}`);
       await remote.keyboard.press("Enter");
-      await expect(
-        remote.locator(".integrated-terminal .xterm-rows"),
-      ).toContainText(`viewer-sees-${markerToken}`, { timeout: 30_000 });
+      await expectTerminalText(remote, `viewer-sees-${markerToken}`, { timeout: 30_000 });
 
       // Closing the pane releases the remote session (the owner reaps it
       // after its grace period).
@@ -1420,7 +1433,7 @@ test.describe("federation remote window", () => {
       // OpenAI and choosing a Codex environment must preserve that environment
       // through remote materialization, including the review-command path.
       await remote
-        .getByRole("button", { name: "EnvironmentRepo, 1 thread to review" })
+        .getByRole("button", { name: "EnvironmentRepo, 1, 1 thread to review" })
         .click();
       const remoteKimiParent = remote.getByRole("button", {
         name: "Remote Kimi parent",
@@ -1446,15 +1459,8 @@ test.describe("federation remote window", () => {
       await remote.keyboard.press("Escape");
       await expect(childProvider).toContainText("OpenAI");
 
-      const childTools = remote.getByLabel("Composer tools");
-      const childEnvironment = childTools.getByRole("button", {
-        name: /^Environment(?::|$)/,
-        exact: true,
-      });
-      await expect(childEnvironment).toBeVisible();
-      await childEnvironment.click();
-      await remote.getByRole("option", { name: "PwrAgent", exact: true }).click();
-      await expect(childEnvironment).toContainText("PwrAgent");
+      await chooseComposerOption(remote, /^Environment(?::|$)/, "PwrAgent");
+      await expectComposerOption(remote, /^Environment(?::|$)/, "PwrAgent");
 
       await childPrompt.fill("/review");
       await remote.getByRole("button", { name: "Start sub-thread" }).click();
@@ -1505,20 +1511,20 @@ test.describe("federation remote window", () => {
       // operator can inspect, copy, and revise text while reconnecting.
       await gateway.stop();
       await expect(
-        remote.locator(".federation-disconnected-banner"),
+        remote.locator(".composer__queued--unavailable"),
       ).toBeVisible({ timeout: 30_000 });
-      await expect(remote.locator(".app-main")).toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
         remote.locator(".federation-disconnected-banner"),
+      ).toHaveCount(0);
+      await expect(
+        remote.locator(".composer__queued--unavailable"),
+      ).toContainText("Gateway is unreachable");
+      await expect(
+        window.locator(".composer__queued--unavailable"),
       ).toContainText("Gateway is unreachable");
       await expect(
         window.locator(".federation-disconnected-banner"),
-      ).toContainText("Gateway is unreachable");
-      await expect(window.locator(".app-main")).toHaveClass(
-        /app-main--federation-disconnected/,
-      );
+      ).toHaveCount(0);
       await expect(
         remote.locator(".composer-tiptap-input__editor"),
       ).toHaveAttribute("contenteditable", "true", { timeout: 15_000 });
@@ -1531,21 +1537,15 @@ test.describe("federation remote window", () => {
 
       // Recovery: the same identity returns on the same port; the client
       // reconnects on its own backoff and the window heals without a
-      // reload — banner gone, remote threads back.
+      // reload — notice gone, remote threads back.
       await gateway.restart();
       await gateway.waitForNextConnection(90_000);
       await expect(
-        remote.locator(".federation-disconnected-banner"),
+        remote.locator(".composer__queued--unavailable"),
       ).toHaveCount(0, { timeout: 60_000 });
-      await expect(remote.locator(".app-main")).not.toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toHaveCount(0);
-      await expect(window.locator(".app-main")).not.toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
         remote.locator(".thread-row__title", {
           hasText: "Remote gateway thread one",
@@ -1577,6 +1577,7 @@ test.describe("federation remote window", () => {
       const { electronApp, window } = app;
       await window.getByRole("button", { name: "Open settings" }).click();
       await window.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Federation", exact: true }).click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await gateway.waitForConnection(30_000);
@@ -1711,6 +1712,7 @@ test.describe("federation remote window", () => {
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "Federation", exact: true })
         .click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await gateway.waitForConnection(30_000);
@@ -1834,6 +1836,7 @@ test.describe("federation remote window", () => {
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "Federation", exact: true })
         .click();
+      await window.getByText("Full invites", { exact: true }).click();
       await window.getByLabel("Import invite").fill(gateway.invite);
       await window.getByRole("button", { name: "Import invite" }).click();
       await gateway.waitForConnection(30_000);
@@ -2640,24 +2643,25 @@ test.describe("federation remote window", () => {
       await expect(childProvider).toContainText("OpenAI");
       await expect(childProvider).toHaveAttribute("data-model", "gpt-5.5");
 
-      const childAccessMode = childSettings.getByLabel(/^Access mode(?::|$)/);
+      // Where the runner's Codex is too old for a listed model (Windows CI),
+      // its update notice covers the start of the launchpad's controls row,
+      // where the Access shield sits. Dismiss it whenever it shows.
+      await remote.addLocatorHandler(
+        remote.locator(".app-notice-toast[data-notice-id^='codex-version:']"),
+        async (notice) => {
+          await notice.getByRole("button", { name: "Dismiss notice", exact: true }).click();
+        },
+      );
+
+      const childAccessMode = accessTrigger(childSettings);
       if (await childAccessMode.getAttribute("data-value") !== "full-access") {
-        await childAccessMode.click();
-        await remote.getByRole("option", { name: "Full Access" }).click();
-        await remote
-          .getByRole("dialog", { name: "Enable Full Access?" })
-          .getByRole("button", { name: "I Understand and Accept the Risks" })
-          .click();
+        await allowFullAccess(childSettings);
+        await remote.keyboard.press("Escape");
       }
       await expect(childAccessMode).toHaveAttribute("data-value", "full-access");
 
-      const childEnvironment = remote
-        .getByLabel("Composer tools")
-        .getByRole("button", { name: /^Environment(?::|$)/, exact: true });
-      await expect(childEnvironment).toBeVisible();
-      await childEnvironment.click();
-      await remote.getByRole("option", { name: "PwrAgent", exact: true }).click();
-      await expect(childEnvironment).toContainText("PwrAgent");
+      await chooseComposerOption(remote, /^Environment(?::|$)/, "PwrAgent");
+      await expectComposerOption(remote, /^Environment(?::|$)/, "PwrAgent");
 
       await remote.getByRole("textbox", { name: "New thread" }).fill("/review");
       await remote.getByRole("button", { name: "Start sub-thread" }).click();

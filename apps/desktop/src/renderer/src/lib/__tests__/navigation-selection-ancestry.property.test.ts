@@ -7,6 +7,9 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { navigationQueryFixture } from "../../test/navigation-query-fixture";
+import { buildPagedDirectoryPresentation } from "../../features/navigation/paged-directory-presentation";
+import { createSubthreadTrays } from "../../features/navigation/subthread-trays";
+import { threadSummaryIdentityKey } from "../federated-thread-events";
 import { createNavigationPageState } from "../navigation-query-state";
 import { NavigationWindowQueries, type NavigationWindowResource } from "../navigation-window-queries";
 import { projectDisclosedNavigationParents, visibleDisclosedNavigationParents } from "../navigation-window-demand";
@@ -32,7 +35,7 @@ const resource = (id: string, req: NavigationQueryRequest, page?: NavigationQuer
 // the pending selected query must never acquire the borrowed page as its reply.
 it("models owner outcomes, scope and identity changes during selection turnover", () => {
   fc.assert(fc.property(fc.integer({ min: 1, max: 24 }), fc.array(fc.record({
-    outcome: fc.constantFrom("pending", "present", "qualified", "legacy", "provider-moved", "absent", "error", "reparented"),
+    outcome: fc.constantFrom("pending", "busy", "present", "qualified", "legacy", "provider-moved", "absent", "error", "reparented"),
     cachedOwner: fc.boolean(), scopeMatches: fc.boolean(), sameOwner: fc.boolean(), admitted: fc.boolean(), viewerReady: fc.boolean(),
   }), { minLength: 8, maxLength: 20 }), (count, observations) => {
     const population = [thread("parent"), ...Array.from({ length: count }, (_, i) => thread(`child-${i}`, "parent"))];
@@ -49,7 +52,7 @@ it("models owner outcomes, scope and identity changes during selection turnover"
         if (!observation.admitted) children.entries = children.entries.filter(({ row }) => row.id !== selection.threadId);
         const scopedRequest = { ...childrenRequest, query: { ...childrenRequest.query, directoryKey: observation.scopeMatches ? directory.key : "other" } } as NavigationQueryRequest;
         const ownerRequest = { ...childRequest, inventory: "owner" as const, federationTarget: { scope: "remote" as const, instanceId: selection.ownerInstanceId! } };
-        const ownerPage = observation.outcome === "pending" || observation.outcome === "error" ? undefined
+        const ownerPage = observation.outcome === "pending" || observation.outcome === "busy" || observation.outcome === "error" ? undefined
           : navigationQueryFixture(ownerRequest, { directories: [directory], threads: observation.outcome === "absent" ? []
             : observation.outcome === "legacy" || observation.outcome === "provider-moved" ? population.map((row) => row.id === selection.threadId
               ? { ...row, parentThreadBackend: observation.outcome === "legacy" ? undefined : "claude" as const } : row)
@@ -59,13 +62,13 @@ it("models owner outcomes, scope and identity changes during selection turnover"
           : resource("selected-viewer-mount", exact("parent"), prior);
         const resources = new Map([
           [viewer.id, viewer],
-          ["selected-context", { ...resource("selected-context", ownerRequest, ownerPage, observation.outcome === "error" ? "Denied" : undefined),
+          ["selected-context", { ...resource("selected-context", ownerRequest, ownerPage, observation.outcome === "error" ? "Denied" : observation.outcome === "busy" ? "[navigation_busy]" : undefined),
             restoredFromCache: Boolean(ownerPage) && observation.cachedOwner }],
           ["children", resource("children", scopedRequest, children)],
         ]);
         const actual = controller.selectionAncestry(selection, undefined, { resources });
         const bridgeAllowed = observation.scopeMatches && observation.sameOwner && observation.admitted
-          && ((Boolean(ownerPage) && observation.cachedOwner) || observation.outcome === "pending" || observation.outcome === "present" || observation.outcome === "qualified" || observation.outcome === "legacy");
+          && ((Boolean(ownerPage) && observation.cachedOwner) || observation.outcome === "pending" || observation.outcome === "busy" || observation.outcome === "present" || observation.outcome === "qualified" || observation.outcome === "legacy");
         expect(actual).toBe(observation.viewerReady ? childPage : bridgeAllowed ? prior : undefined);
         expect(resources.get("selected-context")?.state.page).toBe(ownerPage);
         expect(resources.get("selected-viewer-mount")?.state.page).toBe(observation.viewerReady ? childPage : prior);
@@ -97,6 +100,123 @@ it("does not present another owner's current exact page after the window target 
   const controller = new NavigationWindowQueries({});
   try { expect(controller.selectionAncestry(ref("child"), { scope: "remote", instanceId: "other" }, { resources })).toBeUndefined(); }
   finally { controller.dispose(); }
+});
+
+it.each([false, true])("keeps the clicked child's tray while its first exact read is busy (mounted: %s)", async (mounted) => {
+  const identity = (id: string) => mounted ? ref(id) : { backend: "codex" as const, threadId: id };
+  const selection = (id: string) => request({ kind: "exact", identities: [identity(id)], includeAncestry: true, ancestryScope: "directory" });
+  const population = [{ ...thread("parent"), subthreadOrder: ["sibling", "child"] }, thread("sibling", "parent"), thread("child", "parent")]
+    .map((row) => mounted ? row : { ...row, federation: undefined });
+  const childRequest = request({ kind: "children", parent: identity("parent"), directoryKey: directory.key });
+  const resourceId = mounted ? "selected-viewer-mount" : "selected-context";
+  let outcome: "present" | "busy" | "absent" = "present";
+  const controller = new NavigationWindowQueries({ getNavigationQueryPage: async (req) => {
+    if (req.query.kind === "exact" && outcome === "busy") throw new Error("[navigation_busy] Navigation demand budget is occupied.");
+    const page = navigationQueryFixture(req, { directories: [directory], threads: outcome === "absent" ? [] : population });
+    // The pinned parent is beyond the loaded pin range. The accepted
+    // ancestry and the already displayed child tray establish its placement.
+    return req.query.kind === "directory" ? { ...page, entries: [], complete: false, nextCursor: "more-pins" } : page;
+  } });
+  const pinRequest = request({ kind: "directory", roots: "pinned", directoryKey: directory.key });
+  const demand = (id: string) => new Map([[resourceId, selection(id)], ["children", childRequest], [`directory-pins:${directory.key}`, pinRequest]]);
+  const displayed = () => {
+    const snapshot = controller.getSnapshot();
+    const model = buildPagedDirectoryPresentation({
+      directory, resources: snapshot.resources, threadsByKey: new Map(population.map((row) => [threadSummaryIdentityKey(row), row])),
+      selectionAncestry: controller.selectionAncestry(identity("child"), undefined, snapshot) ?? null,
+    });
+    const trays = createSubthreadTrays(model.childThreadsByParentKey, model.directoryPinnedThreads, model.ownerChildOrder);
+    return model.directoryPinnedThreads.flatMap((row) => trays.subtree(threadSummaryIdentityKey(row)).map((child) => child.id));
+  };
+  try {
+    controller.setDemand(demand("parent"));
+    await controller.refresh();
+    outcome = "busy";
+    controller.setDemand(demand("child"));
+    expect(displayed()).toEqual(["sibling", "child"]);
+    await controller.refresh();
+    expect(displayed()).toEqual(["sibling", "child"]);
+    outcome = "present";
+    controller.invalidate();
+    await controller.refresh();
+    expect(displayed()).toEqual(["sibling", "child"]);
+    outcome = "absent";
+    controller.invalidate();
+    await controller.refresh();
+    expect(displayed()).toEqual([]);
+  } finally { controller.dispose(); }
+});
+
+it("keeps an admitted off-page pin through a busy exact refresh at turn start", async () => {
+  const selected = ref("child");
+  const population = [thread("parent"), thread("child", "parent")];
+  const registry = { directories: [directory], threads: population };
+  const demand = new Map([["selected-viewer-mount", exact(selected.threadId)]]);
+  let outcome: "present" | "busy" | "denied" | "absent" = "present";
+  const controller = new NavigationWindowQueries({
+    getNavigationQueryPage: async (request) => {
+      if (outcome === "busy") throw new Error("[navigation_busy] Navigation read cancelled or its deadline expired.");
+      if (outcome === "denied") throw new Error("Permission denied.");
+      return navigationQueryFixture(request, outcome === "absent" ? { ...registry, threads: [] } : registry);
+    },
+  });
+  const refresh = async (next: typeof outcome) => {
+    outcome = next;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+  };
+  const presented = () => controller.selectionAncestry(selected, undefined, controller.getSnapshot());
+  try {
+    controller.setDemand(demand);
+    await controller.refresh();
+    const accepted = presented();
+    expect(accepted?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("parent");
+    await refresh("busy");
+    expect(presented()).toBe(accepted);
+    await refresh("denied");
+    expect(presented()).toBeUndefined();
+    await refresh("busy");
+    expect(presented()).toBeUndefined();
+    await refresh("absent");
+    expect(presented()?.entries).toEqual([]);
+  } finally { controller.dispose(); }
+});
+
+it.each([false, true])("withdraws a busy exact page after the trays confirm reparenting (former tray first: %s)", async (formerFirst) => {
+  const selected = ref("child");
+  const former = request({ kind: "children", parent: ref("former"), directoryKey: directory.key });
+  const next = request({ kind: "children", parent: ref("next"), directoryKey: directory.key });
+  const demands = new Map<string, NavigationQueryRequest>([
+    ["selected-viewer-mount", exact("child")],
+    ...formerFirst ? [["former", former], ["next", next]] as const : [["next", next], ["former", former]] as const,
+  ]);
+  let parent = "former";
+  let busy = false;
+  const controller = new NavigationWindowQueries({
+    getNavigationQueryPage: async (query) => {
+      if (busy && query.query.kind === "exact") throw new Error("[navigation_busy] Deadline expired.");
+      return navigationQueryFixture(query, { directories: [directory], threads: [thread("former"), thread("next"), thread("child", parent)] });
+    },
+  });
+  const presented = () => controller.selectionAncestry(selected, undefined, controller.getSnapshot());
+  try {
+    controller.setDemand(demands);
+    await controller.refresh();
+    expect(presented()?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("former");
+    parent = "next";
+    busy = true;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+    expect(controller.getSnapshot().resources.get("former")?.state.page?.entries).toEqual([]);
+    expect(controller.getSnapshot().resources.get("next")?.state.page?.entries.map(({ row }) => row.id)).toEqual(["child"]);
+    expect(presented()).toBeUndefined();
+    controller.setDemand(new Map([["selected-viewer-mount", exact("child")]]));
+    expect(presented()).toBeUndefined();
+    busy = false;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+    expect(presented()?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("next");
+  } finally { controller.dispose(); }
 });
 
 it.each([6, 12].flatMap((count) => [false, true].map((cachedEmpty) => ({ count, cachedEmpty }))))(

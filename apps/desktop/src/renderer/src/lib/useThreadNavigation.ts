@@ -1,16 +1,51 @@
-import { formatArchiveCleanupNotice, formatArchiveCleanupProgress, type ArchiveThreadNotice } from "./archive-cleanup-notice";
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import {
+  archiveSkippedBusyText,
+  threadArchiveRefusalText,
+  threadSettleRefusal,
+  threadSettleRefusalText,
+  type SetThreadSettledResponse,
+  type SettleDirectoryUnpinnedCandidate,
+  type SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import {
+  isThreadWoken,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
+import { useSnoozeWakeClock } from "../features/navigation/snooze-wake-clock";
+import {
+  archiveCleanupCoveredByUndo,
+  archiveCleanupJobKey,
+  assignArchiveCleanupSlots,
+  formatArchiveCleanupNotice,
+  formatArchiveCleanupProgress,
+  type ArchiveCleanupSlots,
+  type ArchiveThreadNotice,
+} from "./archive-cleanup-notice";
 import { newThreadModelSettingsRecent } from "./model-settings-recents";
 import { useLockedArchiveWorktreeNotice } from "./useLockedArchiveWorktreeNotice";
 import { lockChangedBeforeHandoffNotice } from "./locked-worktree-notice";
-import { BackgroundArchiveCleanupReport, BACKGROUND_CLEANUP_REPORT_INTERVAL_MS } from "./background-archive-cleanup-report";
+import {
+  BackgroundArchiveCleanupReport,
+  BACKGROUND_CLEANUP_REPORT_INTERVAL_MS,
+  BACKGROUND_CLEANUP_SUMMARY_ID,
+} from "./background-archive-cleanup-report";
+import { ArchiveActionSummary } from "./archive-action-summary";
+import { ArchiveBatchRoutes } from "./archive-batch-routes";
 import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thread";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
-import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
-import { materializeObservableLaunchpad, LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
+import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
+import type { NavigationAttentionScope, NavigationReactionFilter, NavigationThreadFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
+import {
+  formatDirectoryDisplayLabel,
+  SCRATCH_WORKSPACE_LABEL,
+} from "./scratch-workspace-labels";
 import { readNavigationQueryRange } from "./read-navigation-query-range";
+import { NavigationContextWindows } from "./navigation-context-windows";
 import { applyCheckoutHibernationUpdate } from "./navigation-thread-event";
 import { readBridgedNavigationResumeState } from "./navigation-resume-state";
 import { findPeerCounterpartDirectory, type ProjectIdentity } from "./federation-project-match";
@@ -19,27 +54,43 @@ import { useBoundedNavigationWindow } from "./useBoundedNavigationWindow";
 import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navigation-archive-group";
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
-import { isLensCollectionId, projectDisclosedNavigationParents } from "./navigation-window-demand";
-import type { ComposerDraftStore } from "../features/composer/useComposerDraftStore";
+import {
+  isLensCollectionId,
+  lensFiltersByReaction,
+  projectDisclosedNavigationParents,
+  type ReactionFilterLens,
+} from "./navigation-window-demand";
+import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
   buildLaunchpadComposerScopeKey,
   buildStartingLaunchpadComposerScopeKey,
 } from "../features/composer/launchpad-composer-scope";
+import type { NavigationQueryPage, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { loadedThreadRows, loadedDirectoryRows, indexLoadedThreadRows, indexLoadedDirectoryRows, type NavigationLoadedRows, type NavigationPresentedThread, type NavigationDirectoryView as NavigationDirectorySummary } from "./navigation-loaded-rows";
+import {
+  NavigationOptimisticOverlay,
+  buildNavigationThreadOverlayKey,
+  patchLoadedThreadFields,
+  type NavigationThreadFieldPatch,
+} from "./navigation-optimistic-overlay";
 import { readNavigationUnlinkPlan } from "./navigation-unlink-plan";
 import { readNavigationActionDetail, readNavigationActionThread } from "./navigation-action-authority";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "./launchpad-setup-progress";
 import {
   applyPendingThreadStartReport,
+  expireUncollectedStarts,
+  pendingThreadStartAwaitingSince,
   isPendingThreadStartSelectionKey,
   pendingThreadStartSelectionKey,
   pendingThreadStartOpenTarget,
   pendingThreadStartRows,
   retirePendingThreadStart,
+  settledStartingThreadKeys,
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../features/navigation/pending-thread-starts";
+import { indexStartingThreadHomes } from "../features/navigation/starting-thread-home";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AppServerBackendKind,
@@ -93,6 +144,7 @@ import type {
 import {
   AGENT_PERSONA_INSTRUCTIONS_LINE_GUIDANCE,
   applyNavigationLaunchpadProviderSettingsPatch,
+  applyLaunchpadDraftSettingsPatch,
   applyNavigationLaunchpadProviderExecutionModeDefaults,
   applyNavigationLaunchpadProviderModelDefaults,
   changedProviderExecutionModeDefaultBackends,
@@ -118,10 +170,19 @@ import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import type { DesktopApi } from "./desktop-api";
 import { useNavigationDirectoryDisclosure, type NavigationDirectoryDisclosure } from "./useNavigationDirectoryDisclosure";
+import { type ComposerConfigurationPreview, useComposerConfigurationPreview } from "./useComposerConfigurationPreview";
+import { navigationDiagnosticTrigger } from "../../../shared/navigation-diagnostic-cause";
 import { useNavigationSelectedDetail } from "./useNavigationSelectedDetail";
 import {
+  observeNavigationLoadedRowStaleReads,
+  pickNavigationChangedPageTrigger,
+} from "./navigation-stale-read-tripwire";
+import { observeNavigationLoadedRowWiggles } from "./navigation-wiggle-tripwire";
+import {
   navigationIdentityFromThreadKey,
+  navigationIdentityKey,
   navigationPageErrorKind,
+  navigationPagePredates,
   navigationSelectionAuthorizesComposer,
   navigationThreadSelectionKey,
 } from "./navigation-query-state";
@@ -152,28 +213,161 @@ import {
   pickSubthreadWorktreeBase,
   type SubthreadMachine,
   type SubthreadWorktreeBase,
+  type ThreadForkTurnTarget,
   type ThreadWorkspaceMode,
 } from "./subthread-launchpads";
 
 export type BrowseMode = NavigationBrowseMode;
+/** The one emoji selection a window holds, with the lens it narrows. */
+type ReactionSelection = { lens: ReactionFilterLens; filter: NavigationReactionFilter };
 export type { ThreadWorkspaceMode } from "./subthread-launchpads";
 
 export type ArchiveThreadOptions = {
   includeSubthreads?: boolean;
+  /**
+   * Archive targets one by one in array order (used for pre-expanded
+   * descendant-first Archive Settled batches so children finish archiving
+   * before their settled parent while still coalescing into one refresh).
+   */
+  sequential?: boolean;
+  /**
+   * Prerequisite thread identity keys per dependent thread identity key.
+   * In `sequential` mode, if a prerequisite fails to archive (or is itself
+   * skipped), the dependent thread is skipped so a settled parent is never
+   * archived while a surviving descendant would be ungrouped back to Unpinned.
+   */
+  prerequisiteKeysByThreadKey?: ReadonlyMap<string, readonly string[]>;
   /**
    * The thread to open when the open thread is archived: the sidebar passes
    * the row after it as the operator sees the list. Without it, selection
    * falls back to the first loaded thread.
    */
   nextSelectionKey?: string;
+  /**
+   * A bulk archive's own report. Each thread's archive error, cleanup
+   * result and later cleanup completion go here instead of the archive
+   * notice and error channels, so a batch of hundreds never shows, hides
+   * and replaces a toast per thread. A thread archived outside the batch
+   * still reports as before.
+   */
+  reporter?: ArchiveBatchReporter;
 };
+
+/** A thread as a bulk archive names it. A sub-thread read for its tray can
+ * come without a title. */
+export type ArchiveBatchThread = Pick<NavigationThreadSummary, "id" | "source" | "federation"> & {
+  title?: string;
+  federationTarget?: FederationTarget;
+};
+
+/** What a bulk archive hears about each of its threads. */
+export type ArchiveBatchReporter = {
+  /** The owner accepted the archive. `cleanupPending` means the result
+   * comes later through `cleanupCompleted`. */
+  archived: (
+    thread: ArchiveBatchThread,
+    result: { key: string; cleanup: ArchiveThreadCleanupResult[]; cleanupPending: boolean },
+  ) => void;
+  /** A pending cleanup finished. `error` means it failed outright. `thread`
+   * names it as the completion did, which can be before `archived`. */
+  cleanupCompleted: (
+    key: string,
+    completion: { cleanup: ArchiveThreadCleanupResult[]; error?: string; thread: ArchiveBatchThread },
+  ) => void;
+  /** The thread was not archived. */
+  failed: (thread: ArchiveBatchThread, message: string) => void;
+  /** A pending cleanup's result will not come through `cleanupCompleted`:
+   * its route was dropped, or the batch heard nothing for the idle timeout
+   * after archiving finished. It can come before `archived`. */
+  cleanupAbandoned?: (key: string) => void;
+  /** Read before each sequential archive; true leaves the rest unarchived. */
+  stopRequested?: () => boolean;
+};
+
+function buildSequentialArchivePrerequisites(
+  threads: readonly NavigationThreadSummary[],
+  explicit?: ReadonlyMap<string, readonly string[]>,
+): Map<string, Set<string>> {
+  const byKey = new Map(threads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const prerequisites = new Map<string, Set<string>>();
+  const add = (dependentKey: string, prerequisiteKey: string): void => {
+    if (dependentKey === prerequisiteKey) return;
+    let set = prerequisites.get(dependentKey);
+    if (!set) {
+      set = new Set();
+      prerequisites.set(dependentKey, set);
+    }
+    set.add(prerequisiteKey);
+  };
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const parentKey = resolveThreadParentKey(thread, byKey);
+    if (parentKey) add(parentKey, key);
+  }
+  if (explicit) {
+    for (const [dependentKey, prereqKeys] of explicit) {
+      for (const prereqKey of prereqKeys) add(dependentKey, prereqKey);
+    }
+  }
+  return prerequisites;
+}
+
+/**
+ * Archives `threads` sequentially in array order, skipping any thread whose
+ * prerequisite descendant failed to archive or was skipped.
+ */
+export async function runSequentialArchiveBatch(
+  threads: readonly NavigationThreadSummary[],
+  explicitPrerequisites: ReadonlyMap<string, readonly string[]> | undefined,
+  archiveOne: (thread: NavigationThreadSummary) => Promise<ArchivedThreadRef[] | void>,
+): Promise<{ archived: ArchivedThreadRef[]; archivedCount: number }> {
+  const prerequisites = buildSequentialArchivePrerequisites(threads, explicitPrerequisites);
+  const failedOrSkipped = new Set<string>();
+  const archived: ArchivedThreadRef[] = [];
+  let archivedCount = 0;
+
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const required = prerequisites.get(key);
+    let blocked = false;
+    if (required) {
+      for (const prerequisiteKey of required) {
+        if (failedOrSkipped.has(prerequisiteKey)) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (blocked) {
+      failedOrSkipped.add(key);
+      continue;
+    }
+    const result = await archiveOne(thread);
+    if (result) {
+      if (result.length > 0) {
+        archived.push(...result);
+        archivedCount += result.length;
+      } else {
+        failedOrSkipped.add(key);
+      }
+    } else {
+      archivedCount += 1;
+    }
+  }
+
+  return { archived, archivedCount };
+}
 
 /** A thread `archiveThread` archived, for an Undo that restores it. */
 export type ArchivedThreadRef = {
   backend: NavigationThreadSummary["source"];
   threadId: string;
-  /** Owned by a peer: this window cannot restore it. */
   remote: boolean;
+  federationTarget?: FederationTarget;
+  archivedAt?: number;
+  viewerMount?: RemoteThreadPin;
+  /** Retry the viewer mount alone once the owning instance has restored. */
+  ownerRestore?: RestoreThreadResponse;
 };
 
 export type PendingForkEnvironmentSetup = {
@@ -193,7 +387,7 @@ export type CreatingThreadState = {
 };
 
 const ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY = "workspace:new-thread";
-const ROOT_NEW_THREAD_WORKSPACE_LABEL = "Workspaces";
+const ROOT_NEW_THREAD_WORKSPACE_LABEL = SCRATCH_WORKSPACE_LABEL;
 
 /** An owner's directory-less launchpad row, synthesized when it lists none. */
 function pickOwnerWorkspaceDirectory(
@@ -282,7 +476,6 @@ type NavigationRefreshOptions = {
   includeDirectoryIndex?: boolean;
   invalidatedOnly?: boolean;
   owners?: FederationTarget[];
-  forceRefresh?: boolean;
 };
 
 function mergeNavigationRefreshOwners(left: FederationTarget[] | undefined, right: FederationTarget[] | undefined): FederationTarget[] | undefined {
@@ -689,7 +882,7 @@ function resolveCreateThreadTargetDirectory(args: {
         return {
           directoryKey: threadDirectory.key,
           directoryKind: threadDirectory.kind,
-          directoryLabel: threadDirectory.label,
+          directoryLabel: formatDirectoryDisplayLabel(threadDirectory) ?? threadDirectory.label,
           directoryPath: threadDirectory.path,
           gitStatus: threadDirectory.gitStatus,
         };
@@ -701,7 +894,7 @@ function resolveCreateThreadTargetDirectory(args: {
   return {
     directoryKey: workspaceDirectory?.key ?? ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
     directoryKind: "workspace",
-    directoryLabel: workspaceDirectory?.label ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
+    directoryLabel: formatDirectoryDisplayLabel(workspaceDirectory) ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
     directoryPath: workspaceDirectory?.path,
     gitStatus: workspaceDirectory?.gitStatus,
   };
@@ -1073,10 +1266,13 @@ function threadSummariesEqual(
     left.queuedExecutionModeAt === right.queuedExecutionModeAt &&
     JSON.stringify(left.queuedTurns ?? []) ===
       JSON.stringify(right.queuedTurns ?? []) &&
+    left.contextWindow?.totalTokens === right.contextWindow?.totalTokens &&
+    left.contextWindow?.modelContextWindow === right.contextWindow?.modelContextWindow &&
     left.model === right.model &&
     left.reasoningEffort === right.reasoningEffort &&
     left.serviceTier === right.serviceTier &&
     left.fastMode === right.fastMode &&
+    left.cyberAccessProgram === right.cyberAccessProgram &&
     left.tokenMiserEnabled === right.tokenMiserEnabled &&
     left.prAutoDispatchEnabled === right.prAutoDispatchEnabled &&
     JSON.stringify(left.prAutoDispatchPending ?? null) ===
@@ -1089,6 +1285,15 @@ function threadSummariesEqual(
     JSON.stringify(left.workspaceHandoff ?? {}) ===
       JSON.stringify(right.workspaceHandoff ?? {}) &&
     left.pinnedRank === right.pinnedRank &&
+    left.settledAt === right.settledAt &&
+    left.snoozedUntil === right.snoozedUntil &&
+    left.snoozedAt === right.snoozedAt &&
+    left.lastTurnFailedAt === right.lastTurnFailedAt &&
+    left.hasOpenQuestion === right.hasOpenQuestion &&
+    left.queueHeld === right.queueHeld &&
+    left.dependencyWaiting === right.dependencyWaiting &&
+    left.dependencyReview === right.dependencyReview &&
+    left.dependencyBlocked === right.dependencyBlocked &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
@@ -1367,6 +1572,52 @@ function updateThreadCheckoutHibernationInLoadedRows(
   return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
 }
 
+export type PendingThreadReactionMutation = {
+  id: number;
+  emoji: string;
+  present: boolean;
+};
+
+type PendingThreadReactionQueue = {
+  pending: PendingThreadReactionMutation[];
+  tail: Promise<void> | undefined;
+};
+
+export function applyThreadReactionToggle(
+  reactions: readonly string[],
+  emoji: string,
+  present: boolean,
+): string[] {
+  return present
+    ? [...reactions.filter((existing) => existing !== emoji), emoji]
+    : reactions.filter((existing) => existing !== emoji);
+}
+
+export function applyPendingThreadReactions(
+  serverReactions: readonly string[],
+  pending: readonly Pick<PendingThreadReactionMutation, "emoji" | "present">[],
+): string[] {
+  let next = [...serverReactions];
+  for (const mutation of pending) {
+    next = applyThreadReactionToggle(next, mutation.emoji, mutation.present);
+  }
+  return next;
+}
+
+function buildThreadReactionMutationKey(
+  backend: AppServerBackendKind,
+  threadId: string,
+  federationTarget?: FederationTarget,
+): string {
+  return federationTarget && isRemoteFederationTarget(federationTarget)
+    ? federatedThreadIdentityKey({
+        backend,
+        target: federationTarget,
+        threadId,
+      })
+    : buildThreadIdentityKey(backend, threadId);
+}
+
 function updateThreadReactionsInLoadedRows(
   snapshot: NavigationLoadedRows | undefined,
   params: {
@@ -1403,6 +1654,57 @@ function updateThreadReactionsInLoadedRows(
     }
     changed = true;
     return { ...thread, reactions: params.reactions };
+  });
+
+  if (!changed) {
+    return snapshot;
+  }
+
+  return { ...snapshot, threadRows: indexLoadedThreadRows(threads) };
+}
+
+function toggleThreadReactionInLoadedRows(
+  snapshot: NavigationLoadedRows | undefined,
+  params: {
+    backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
+    threadId: string;
+    emoji: string;
+    present: boolean;
+  },
+): NavigationLoadedRows | undefined {
+  if (!snapshot) {
+    return snapshot;
+  }
+
+  const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
+  let changed = false;
+  const threads = loadedThreadRows(snapshot).map((thread) => {
+    if (buildThreadIdentityKey(thread.source, thread.id) !== threadKey) {
+      return thread;
+    }
+    if (
+      !federationTargetsEqual(
+        thread.federation?.ref.target,
+        params.federationTarget,
+      )
+    ) {
+      return thread;
+    }
+    const current = thread.reactions ?? [];
+    const nextReactions = applyThreadReactionToggle(
+      current,
+      params.emoji,
+      params.present,
+    );
+    if (
+      current.length === nextReactions.length
+      && current.every((emoji, index) => emoji === nextReactions[index])
+    ) {
+      return thread;
+    }
+    changed = true;
+    return { ...thread, reactions: nextReactions };
   });
 
   if (!changed) {
@@ -1877,7 +2179,9 @@ function markThreadsSeenInLoadedRows(
       return thread;
     }
 
-    if (!thread.inbox.inInbox && thread.inbox.lastSeenUpdatedAt === seenUpdatedAt) {
+    const now = Date.now();
+    const woke = isThreadWoken(thread, now);
+    if (!thread.inbox.inInbox && !woke && thread.inbox.lastSeenUpdatedAt === seenUpdatedAt) {
       return thread;
     }
 
@@ -1888,7 +2192,7 @@ function markThreadsSeenInLoadedRows(
         ...thread.inbox,
         inInbox: false,
         reason: undefined,
-        lastSeenAt: Date.now(),
+        lastSeenAt: Math.max(now, thread.snoozedUntil ?? 0),
         lastSeenUpdatedAt: seenUpdatedAt,
       },
     };
@@ -2104,6 +2408,16 @@ function applyThreadRewindUpdate(
   return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
 }
 
+function loadedThreadIdentityKeys(backend: AppServerBackendKind, threadId: string, federationTarget?: FederationTarget) {
+  // Local rows can have either an ordinary identity or an explicit local target.
+  return federationTarget?.scope === "remote"
+    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
+    : [
+        buildThreadIdentityKey(backend, threadId),
+        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
+      ];
+}
+
 function applyThreadStatusUpdate(
   snapshot: NavigationLoadedRows | undefined,
   params: {
@@ -2113,35 +2427,15 @@ function applyThreadStatusUpdate(
     threadStatus: AppServerThreadStatus;
   }
 ): NavigationLoadedRows | undefined {
-  if (!snapshot) {
-    return snapshot;
+  if (!snapshot) return snapshot;
+  let threadRows: Map<string, NavigationPresentedThread> | undefined;
+  for (const key of loadedThreadIdentityKeys(params.backend, params.threadId, params.federationTarget)) {
+    const row = snapshot.threadRows.get(key);
+    if (!row || row.threadStatus === params.threadStatus) continue;
+    threadRows ??= new Map(snapshot.threadRows);
+    threadRows.set(key, { ...row, threadStatus: params.threadStatus });
   }
-
-  let changed = false;
-  const threads = loadedThreadRows(snapshot).map((thread) => {
-    if (thread.source !== params.backend || thread.id !== params.threadId) {
-      return thread;
-    }
-    if (
-      !federationTargetsEqual(
-        thread.federation?.ref.target,
-        params.federationTarget,
-      )
-    ) {
-      return thread;
-    }
-    if (thread.threadStatus === params.threadStatus) {
-      return thread;
-    }
-
-    changed = true;
-    return {
-      ...thread,
-      threadStatus: params.threadStatus,
-    };
-  });
-
-  return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
+  return threadRows ? { ...snapshot, threadRows } : snapshot;
 }
 
 function applyThreadPullRequestsUpdate(
@@ -2177,7 +2471,9 @@ function applyThreadPullRequestsUpdate(
       return thread;
     }
 
-    if (!thread.prsTruncated && prSummariesEqual(thread.prs, params.prs)) {
+    // An omitted preview has no attachment evidence. Keep an explicit empty
+    // list from the owner so references can distinguish a detach from a gap.
+    if (thread.prs !== undefined && !thread.prsTruncated && prSummariesEqual(thread.prs, params.prs)) {
       return thread;
     }
 
@@ -2305,6 +2601,7 @@ function applyThreadModelSettingsUpdate(
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
   }
 ): NavigationLoadedRows | undefined {
   if (!snapshot) {
@@ -2328,6 +2625,7 @@ function applyThreadModelSettingsUpdate(
         : {}),
       ...("serviceTier" in params ? { serviceTier: params.serviceTier } : {}),
       ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+      ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
     };
   });
 
@@ -2460,27 +2758,16 @@ function applyThreadCodexEnvironmentUpdate(
     return snapshot;
   }
 
-  let changed = false;
-  const threads = loadedThreadRows(snapshot).map((thread) => {
-    if (thread.source !== params.backend
-      || thread.id !== params.threadId
-      || !federationTargetsEqual(thread.federation?.ref.target, params.federationTarget)) {
-      return thread;
-    }
-
-    changed = true;
-    return {
-      ...thread,
-      codexEnvironmentRuntime: params.codexEnvironmentRuntime,
-    };
-  });
-
-  return changed
-    ? {
-        ...snapshot,
-        threadRows: indexLoadedThreadRows(threads),
-      }
-    : snapshot;
+  const { backend, federationTarget, threadId, codexEnvironmentRuntime } = params;
+  let threadRows: Map<string, NavigationPresentedThread> | undefined;
+  for (const key of loadedThreadIdentityKeys(backend, threadId, federationTarget)) {
+    const row = snapshot.threadRows.get(key);
+    if (!row || row.codexEnvironmentRuntime === codexEnvironmentRuntime
+      || row.source !== backend || row.id !== threadId || !federationTargetsEqual(row.federation?.ref.target, federationTarget)) continue;
+    threadRows ??= new Map(snapshot.threadRows);
+    threadRows.set(key, { ...row, codexEnvironmentRuntime });
+  }
+  return threadRows ? { ...snapshot, threadRows } : snapshot;
 }
 
 function applyThreadExecutionModeUpdate(
@@ -2673,6 +2960,7 @@ function mergeLaunchpadUpdateResponse(
   }
 
   const merged: NavigationLaunchpadDraft = { ...next };
+  merged.pendingModelPreference = current.pendingModelPreference;
   const backendChanged = "backend" in patch;
   const environmentChanged = "codexEnvironmentId" in patch;
   const preserveSetting = <Key extends keyof NavigationLaunchpadDraft>(
@@ -2701,6 +2989,7 @@ function mergeLaunchpadUpdateResponse(
   preserveSetting("reasoningEffort");
   preserveSetting("serviceTier");
   preserveSetting("fastMode");
+  preserveSetting("cyberAccessProgram");
   preserveSetting("workMode");
   preserveSetting("branchName");
   preserveSetting("federationTarget");
@@ -2826,6 +3115,7 @@ function buildOptimisticThreadFromLaunchpad(params: {
     reasoningEffort: params.launchpad.reasoningEffort,
     serviceTier: params.launchpad.serviceTier,
     fastMode: params.launchpad.fastMode,
+    cyberAccessProgram: params.launchpad.cyberAccessProgram,
     tokenMiserEnabled: params.launchpad.tokenMiserEnabled,
     ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
     ...(params.launchpad.agent
@@ -3015,12 +3305,16 @@ export type PendingLaunchpadCreation = {
   submittedAt: number;
   target?: FederationTarget;
   startup?: LaunchpadCreationStatus;
+  /** This machine's clock minus the owner's, measured when `startup` arrived. */
+  ownerClockOffsetMs?: number;
   cancelling?: boolean;
   cancelError?: string;
   connectionLost?: boolean;
   onCancel?: () => void;
   federatedSession?: FederatedLaunchpadSession;
   setupProgress?: LaunchpadEnvironmentSetupProgress;
+  /** An owner-reported start's steps. A launchpad's own are in `startup`. */
+  stages?: ThreadStartupStage[];
   selectionKey: string;
   directoryKey: string;
   directoryLabel: string;
@@ -3044,6 +3338,13 @@ export type PendingLaunchpadCreation = {
    * creation's slot as soon as it renders there.
    */
   threadKey?: string;
+  /** Startup finished, and the row is holding its place until a collection admits it. */
+  awaitingCollection?: boolean;
+  /**
+   * When this window's launch finished, on its monotonic clock. The row
+   * holds its place at most `LANDED_START_COLLECTION_GRACE_MS` after it.
+   */
+  landedAt?: number;
   /** Status-only until an owner start has a view or an openable thread. */
   selectable?: boolean;
   title: string;
@@ -3152,6 +3453,8 @@ export function useThreadNavigation(
   setPinnedGroupCollapsed: (collapsed: boolean) => void;
   /** The owner index has settled on zero threads, so every thread lens would be empty. */
   threadLensesEmpty: boolean;
+  /** Total threads reported by the owner index once loaded. */
+  totalThreadCount?: number;
   directoryDisclosure: NavigationDirectoryDisclosure;
   /** Identity key of the card to highlight as the open composer's source. */
   composerSourceThreadKey?: string;
@@ -3171,6 +3474,7 @@ export function useThreadNavigation(
   forkThread: (
     parent: NavigationThreadSummary,
     mode: ThreadWorkspaceMode,
+    target?: ThreadForkTurnTarget,
   ) => Promise<boolean>;
   creatingThread?: CreatingThreadState;
   directories: NavigationDirectorySummary[];
@@ -3180,7 +3484,10 @@ export function useThreadNavigation(
   inboxThreads: NavigationThreadSummary[];
   recentThreads: NavigationThreadSummary[];
   launchpadError?: string;
+  clearLaunchpadError: () => void;
   pendingLaunchpadCreations: PendingLaunchpadCreation[];
+  /** Launchpad rows waiting on setup or on a collection to publish their threads. */
+  sidebarLaunchpadCreations: PendingLaunchpadCreation[];
   /** This owner's in-flight starts, shown as sidebar rows. */
   pendingThreadStartRows: PendingLaunchpadCreation[];
   selectedPendingThreadStartFailure?: CodexEnvironmentStartupFailure;
@@ -3199,6 +3506,13 @@ export function useThreadNavigation(
   archiveThreadNotice?: ArchiveThreadNotice;
   dismissArchiveThreadNotice: () => void;
   archiveCleanupProgressNotice?: AppNoticeToastNotice;
+  /** The owner's cleanup queue as the progress notice draws it: counts, and
+   * each running job in the row it keeps. A bulk archive's own view draws it
+   * in place of that notice. */
+  archiveCleanupProgress?: { progress: ArchiveCleanupProgress; slots: ArchiveCleanupSlots };
+  /** The threads the visible Undo card announces as archived. A lone cleanup
+   * of one of them shows no progress card while that card names it. */
+  setArchiveUndoShownKeys: (keys: readonly string[]) => void;
   archiveCleanupSummaryNotice?: AppNoticeToastNotice;
   dismissArchiveCleanupSummaryNotice: () => void;
   dismissArchiveCleanupProgressNotice: () => void;
@@ -3229,7 +3543,7 @@ export function useThreadNavigation(
   openDirectoryLaunchpad: (
     directory: NavigationDirectorySummary,
     preferredBackend?: AppServerBackendKind
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Open a project launchpad addressed to a remote federation instance. */
   openFederatedDirectoryLaunchpad: (
     target: FederationRemoteTarget,
@@ -3253,6 +3567,7 @@ export function useThreadNavigation(
     localDirectory: ProjectIdentity,
     targetLabel?: string,
   ) => Promise<void>;
+  openRegisteredFederatedProject: (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => Promise<void>;
   /**
    * The branch a sub-thread's new worktree would start from on `instanceId`
    * (undefined is this machine); undefined when it has no such project.
@@ -3333,10 +3648,15 @@ export function useThreadNavigation(
   /** Select an existing launchpad without creating or resetting its draft. */
   selectDirectoryLaunchpad: (directoryKey: string) => void;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedItemKey?: string;
   selectedLaunchpad?: NavigationLaunchpadDraft;
   selectedThread?: NavigationThreadSummary;
   selectedThreadConfigurationReady: boolean;
+  composerConfigurationPreview?: ComposerConfigurationPreview;
+  /** The current selection has an authorized owner configuration. */
+  selectedThreadDetailReady: boolean;
   selectedWorkspaceHandoffPending: boolean;
   selectedThreadConfigurationError?: string;
   /** The owner reports the selected thread archived: history only, no composer. */
@@ -3353,6 +3673,7 @@ export function useThreadNavigation(
     },
   ) => Promise<void>;
   setThreadExecutionModeError?: string;
+  clearSetThreadExecutionModeError: () => void;
   cancelThreadExecutionModeQueue: (
     thread: NavigationThreadSummary
   ) => Promise<void>;
@@ -3369,7 +3690,7 @@ export function useThreadNavigation(
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -3388,17 +3709,26 @@ export function useThreadNavigation(
     fingerprint: string,
   ) => Promise<void>;
   setThreadModelSettingsError?: string;
+  clearSetThreadModelSettingsError: () => void;
   updatingThreadExecutionMode?: ThreadExecutionMode;
   updateDirectoryLaunchpad: (
     directoryKey: string,
     patch: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
-    options?: { stickySettingsChanged?: boolean; owner?: FederationTarget }
+    options?: { stickySettingsChanged?: boolean; explicitModelSelection?: boolean; owner?: FederationTarget }
   ) => Promise<void>;
   setBrowseMode: (browseMode: BrowseMode) => void;
   /** The kind of member Attention is narrowed to; undefined lists the whole queue. */
   attentionScope?: NavigationAttentionScope;
   /** Opens Attention narrowed to `scope`, or the whole queue when undefined. */
   setAttentionScope: (scope: NavigationAttentionScope | undefined) => void;
+  /** The shown lens's emoji selection, from its card; undefined on Directories. */
+  reactionFilter?: NavigationReactionFilter;
+  /** Opens `lens` narrowed by `filter`, or clears the selection when undefined. */
+  setReactionFilter: (lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined) => void;
+  /** The Directories lens's thread filter, while Directories is shown. */
+  directoryFilter?: NavigationThreadFilter;
+  /** Opens Directories filtered by `filter`, or shows every project when undefined. */
+  setDirectoryFilter: (filter: NavigationThreadFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
   markThreadUnread: (thread: NavigationThreadSummary) => Promise<void>;
@@ -3418,8 +3748,8 @@ export function useThreadNavigation(
   restoreArchivedThreads: (
     threads: readonly ArchivedThreadRef[],
     reopenKey?: string,
-    /** rethrow: hand the failure back instead of the shared archive error. */
-    options?: { rethrow?: boolean },
+    /** Report failures to the calling surface when it owns retry. */
+    options?: { rethrow?: boolean; onFailure?: (thread: ArchivedThreadRef, error: unknown) => void },
   ) => Promise<RestoreThreadResponse[]>;
   archiveWorktree: (
     thread: NavigationThreadSummary,
@@ -3510,6 +3840,43 @@ export function useThreadNavigation(
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  /** Fold or open a project's Settled section; absent means folded. */
+  setDirectorySettledCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  /** Fold or open a project's Snoozed section; absent means folded. */
+  setDirectorySnoozedCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
+  /**
+   * Settle or Unsettle a thread on its owner. Settling a peer thread from
+   * the main window also drops this viewer's pin of it. An owner's refusal
+   * is shown as a notice and resolved. `keepError` leaves the last notice
+   * up, for each request after a selection's first.
+   */
+  setThreadSettled?: (
+    thread: NavigationThreadSummary,
+    settled: boolean,
+    options?: { keepError?: boolean },
+  ) => Promise<SetThreadSettledResponse | undefined>;
+  /**
+   * Snooze or unsnooze a thread on its owner. Passing `null` clears the snooze.
+   * Snooze keeps the thread's pin and restores its pinned slot on wake.
+   */
+  setThreadSnooze?: (
+    thread: NavigationThreadSummary,
+    snoozedUntil: number | null,
+    options?: { keepError?: boolean },
+  ) => Promise<SetThreadSnoozeResponse | undefined>;
+  /** Current timestamp maintained by the single renderer snooze wake clock. */
+  snoozeClockNow?: number;
+  /** Settle Unpinned…: without `threads`, the owner's candidates; with them, settles exactly those. */
+  settleDirectoryUnpinned?: (
+    directory: Pick<NavigationDirectorySummary, "key">,
+    threads?: SettleDirectoryUnpinnedCandidate[],
+  ) => Promise<SettleDirectoryUnpinnedResponse>;
   /**
    * The owner's Forge Automation for a local project, applied on the
    * response. Rejects with the owner's message; a failure is also raised as
@@ -3528,6 +3895,7 @@ export function useThreadNavigation(
     resolutions: ResolveProjectHeldWakeupsRequest["resolutions"],
   ) => Promise<ResolveProjectHeldWakeupsResponse>;
   loadedRows?: NavigationLoadedRows;
+  contextWindows: NavigationContextWindows;
   pagedNavigation: ReturnType<typeof useBoundedNavigationWindow>;
   /**
    * Paged resources whose landed page `threads` and `directories` do not
@@ -3554,7 +3922,7 @@ export function useThreadNavigation(
       return next;
     });
   }, [setLoadedRowsByQuery]);
-  const { setUnpinnedExpandedByKey } = directoryDisclosure;
+  const { setUnpinnedExpandedByKey, setSettledExpandedByKey, setSnoozedExpandedByKey } = directoryDisclosure;
   const markThreadSeen = desktopApi?.markThreadSeen;
   const forkThreadRequest = desktopApi?.forkThread;
   const archiveThreadRequest = desktopApi?.archiveThread;
@@ -3588,6 +3956,18 @@ export function useThreadNavigation(
   // operator did not ask to hide.
   const [attentionScope, setAttentionScopeState] = useRecoverableState<NavigationAttentionScope | undefined>(
     "navigation.attentionScope", undefined);
+  // The emoji selection, from a lens card's chips. Window-local and never
+  // persisted for the same reason, and like the scope it is cleared by
+  // choosing a lens. One selection, for one lens: it carries that lens, so a
+  // list still showing the previous lens mid-switch never takes it.
+  const [reactionSelection, setReactionSelection] = useRecoverableState<ReactionSelection | undefined>(
+    "navigation.reactionSelection", undefined);
+  const reactionFilterFor = (lens: BrowseMode): NavigationReactionFilter | undefined =>
+    reactionSelection?.lens === lens ? reactionSelection.filter : undefined;
+  // Directories' card filter: a state kind and emoji, window-local and never
+  // persisted like Attention's scope, and cleared by choosing a lens.
+  const [directoryFilterState, setDirectoryFilterState] = useRecoverableState<NavigationThreadFilter | undefined>(
+    "navigation.directoryFilter", undefined);
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
@@ -3614,6 +3994,8 @@ export function useThreadNavigation(
   const [localLaunchpads, setLocalLaunchpads] = useRecoverableState<
     Record<string, NavigationLaunchpadDraft>
   >("navigation.launchpads", {});
+  const localLaunchpadsRef = useRef(localLaunchpads);
+  localLaunchpadsRef.current = localLaunchpads;
   // Sub-thread launchpads the operator detached from their parent. Their
   // `subthread:` key still spells the parent, so materialization must not
   // fall back to reading the parent from it.
@@ -3665,10 +4047,27 @@ export function useThreadNavigation(
   // is now published to the notice stack instead of rendered inline. See
   // `onThreadActionError`.
   const [createThreadError, setCreateThreadError] = useState<string>();
-  const [launchpadError, setLaunchpadError] = useState<string>();
+  const displaySelectionKeyRef = useRef<string | undefined>(undefined);
+  const [launchpadErrorState, setLaunchpadErrorState] = useState<{
+    selectionKey: string | undefined;
+    message: string;
+  }>();
+  const setLaunchpadError = useCallback((message?: string, selectionKey?: string): void => {
+    setLaunchpadErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: selectionKey ?? displaySelectionKeyRef.current, message },
+    );
+  }, []);
   const pendingLaunchpadCreationsRef = useRef(new Map<string, PendingLaunchpadCreation>());
   const [pendingLaunchpadCreations, setPendingLaunchpadCreations] =
     useState<PendingLaunchpadCreation[]>([]);
+  const [landingLaunchpadRows, setLandingLaunchpadRows] = useState<PendingLaunchpadCreation[]>([]);
+  // A completed launch keeps its place among overlapping starts while the
+  // list catches up, regardless of the order the owners answered.
+  const sidebarLaunchpadCreations = useMemo(() => [...pendingLaunchpadCreations, ...landingLaunchpadRows]
+    .sort((left, right) => left.submittedAt - right.submittedAt || left.operationId.localeCompare(right.operationId)),
+  [landingLaunchpadRows, pendingLaunchpadCreations]);
   // Starts the owner reports while it prepares their workspaces (to-do cards).
   const [pendingThreadStarts, setPendingThreadStarts] = useState<readonly PendingThreadStart[]>([]);
   const retiredPendingThreadStartIdsRef = useRef(new Set<string>());
@@ -3702,10 +4101,59 @@ export function useThreadNavigation(
   const [archiveThreadNotice, setArchiveThreadNotice] = useState<ArchiveThreadNotice>();
   const {
     present: presentArchiveCleanup,
+    collect: collectLockedWorktrees,
+    showCollected: showCollectedLockedArchiveWorktrees,
     reset: resetLockedArchiveWorktrees,
   } = useLockedArchiveWorktreeNotice({ desktopApi, setNotice: setArchiveThreadNotice });
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
-  const [archiveCleanupProgressNotice, setArchiveCleanupProgressNotice] = useState<AppNoticeToastNotice>();
+  // A bulk archive's reporter for each of its threads whose cleanup has not
+  // completed, by the same key as the cleanup contexts. Its completion goes
+  // to the reporter, never to a notice. A route given up on tells its
+  // reporter, so the batch still settles and reports.
+  const [archiveBatchReporters] = useState(() => new ArchiveBatchRoutes<ArchiveBatchReporter>());
+  useEffect(() => () => archiveBatchReporters.dispose(), [archiveBatchReporters]);
+  // Progress keeps its rows across updates: a job stays in its slot until it
+  // ends, so a card that runs for minutes never reshuffles or resizes.
+  // `ownerKeys` names each running job by its thread identity key, in the
+  // order of `progress.active`.
+  const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
+    progress: ArchiveCleanupProgress;
+    slots: ArchiveCleanupSlots;
+    ownerKeys: readonly string[];
+  }>();
+  const [archiveUndoShownKeys, setArchiveUndoShownKeysState] = useState<ReadonlySet<string>>(() => new Set());
+  const setArchiveUndoShownKeys = useCallback((keys: readonly string[]) => {
+    setArchiveUndoShownKeysState((current) =>
+      current.size === new Set(keys).size && keys.every((key) => current.has(key)) ? current : new Set(keys));
+  }, []);
+  // Threads this window is archiving whose archive has not returned yet. The
+  // owner reports cleanup progress as soon as it queues the job, but the
+  // caller offers the Undo card only after the archive (and its refresh)
+  // returns; until then the coming card stands for the cleanup.
+  const [archivesAwaitingUndo, setArchivesAwaitingUndo] = useState<ReadonlySet<string>>(() => new Set());
+  // One choice for the session: a later batch opens the way the last was left.
+  const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
+  const toggleArchiveCleanupProgressMinimized = useCallback(() => {
+    setArchiveCleanupProgressMinimized((minimized) => !minimized);
+  }, []);
+  const archiveCleanupProgressNotice = useMemo(() => {
+    if (!archiveCleanupProgress) return undefined;
+    const undoKeys = archivesAwaitingUndo.size
+      ? new Set([...archiveUndoShownKeys, ...archivesAwaitingUndo])
+      : archiveUndoShownKeys;
+    if (archiveCleanupCoveredByUndo(archiveCleanupProgress.progress, archiveCleanupProgress.ownerKeys, undoKeys)) return undefined;
+    return formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+      slots: archiveCleanupProgress.slots,
+      minimized: archiveCleanupProgressMinimized,
+      onToggleMinimized: toggleArchiveCleanupProgressMinimized,
+    });
+  }, [
+    archiveCleanupProgress,
+    archiveCleanupProgressMinimized,
+    archiveUndoShownKeys,
+    archivesAwaitingUndo,
+    toggleArchiveCleanupProgressMinimized,
+  ]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -3777,16 +4225,38 @@ export function useThreadNavigation(
   }, []);
   const [updatingThreadExecutionMode, setUpdatingThreadExecutionMode] =
     useState<ThreadExecutionMode>();
-  const [setThreadExecutionModeError, setSetThreadExecutionModeError] =
-    useState<string>();
-  const [setThreadModelSettingsError, setSetThreadModelSettingsError] =
-    useState<string>();
+  const [setThreadExecutionModeErrorState, setSetThreadExecutionModeErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setSetThreadExecutionModeError = useCallback((message?: string): void => {
+    setSetThreadExecutionModeErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
+  const [setThreadModelSettingsErrorState, setSetThreadModelSettingsErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setSetThreadModelSettingsError = useCallback((message?: string): void => {
+    setSetThreadModelSettingsErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
   // Project-directory picker (issue #223). `pickAndRegisterDirectory`
   // bridges the OS dialog → register flow; while it's in flight we
   // disable the picker's "Add directory…" row, and any validation
   // failure surfaces inline via `pickDirectoryError`. Both reset on the
   // next attempt rather than persisting between renders.
-  const [pickDirectoryError, setPickDirectoryError] = useState<string>();
+  const [pickDirectoryErrorState, setPickDirectoryErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setPickDirectoryError = useCallback((message?: string): void => {
+    setPickDirectoryErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const [state, setState] = useState<NavigationState>({
     loading: enabled,
@@ -3841,7 +4311,6 @@ export function useThreadNavigation(
   const retainedUnreadThreadRef = useRef<NavigationThreadSummary | undefined>(undefined);
   const selectedItemKeyRef = useRef<string | undefined>(undefined);
   const manuallySelectedThreadKeysRef = useRecoverableRef("navigation.manualSelections", () => new Set<string>());
-  const submittedSeenUpdatedAtByThreadKeyRef = useRecoverableRef("navigation.submittedSeenUpdates", () => new Map<string, number | undefined>());
   const refreshInFlightRef = useRef(false);
   const refreshCompletionRef = useRef<Promise<void> | undefined>(undefined);
   const archiveRefreshBatchesRef = useRef(0);
@@ -3850,7 +4319,6 @@ export function useThreadNavigation(
   const actionAbortControllerRef = useRef(new AbortController());
   const queuedRefreshRef = useRef<
     | {
-        forceRefresh?: boolean;
         forcePreferredSelection?: boolean;
         preferredOptimisticThread?: NavigationThreadSummary;
         preferredSelectionKey?: string;
@@ -3863,6 +4331,9 @@ export function useThreadNavigation(
     | undefined
   >(undefined);
   const suppressedArchivedThreadKeysRef = useRef<Set<string>>(new Set());
+  const rowMutationMetaRef = useRef<
+    WeakMap<NavigationLoadedRows, { trigger?: string; restoredFromCache: boolean }>
+  >(new WeakMap());
   const archivedThreadKeysRef = useRecoverableRef("navigation.archivedThreadKeys", () => new Set<string>());
   const [archivedThreadKeys, setArchivedThreadKeys] = useState<ReadonlySet<string>>(archivedThreadKeysRef.current);
   const updateArchivedThreadKey = useCallback((key: string, archived: boolean): void => {
@@ -3885,6 +4356,7 @@ export function useThreadNavigation(
     removedDirectoryKeysRef.current = next;
   }, []);
   const scheduledRefreshTaskRef = useRef<(() => void) | undefined>(undefined);
+  const scheduledRefreshRef = useRef<NavigationRefreshOptions | undefined>(undefined);
   const scheduleNavigationRefresh = options.scheduleNavigationRefresh ?? scheduleNavigationRefreshTask;
   const remotePeerDisconnectedRef = useRef(false);
   const lastNavigationActivityAtRef = useRef(Date.now());
@@ -3901,6 +4373,10 @@ export function useThreadNavigation(
   const threadNameObservationsRef = useRef(
     new Map<string, ThreadNameObservation>(),
   );
+  const pendingThreadReactionsRef = useRef(
+    new Map<string, PendingThreadReactionQueue>(),
+  );
+  const nextReactionMutationIdRef = useRef(1);
   const setNavigationBrowseModeRequestRef = useRef(setNavigationBrowseModeRequest);
   const stateRef = useRef(state);
 
@@ -3929,10 +4405,12 @@ export function useThreadNavigation(
     const normalized = normalizeBrowseMode(nextBrowseMode);
     setBrowseMode(normalized);
     setAttentionScopeState(undefined);
+    setReactionSelection(undefined);
+    setDirectoryFilterState(undefined);
     void setNavigationBrowseModeRequestRef.current?.({
       browseMode: normalized,
     }).catch(() => undefined);
-  }, [setAttentionScopeState, setBrowseMode]);
+  }, [setAttentionScopeState, setBrowseMode, setDirectoryFilterState, setReactionSelection]);
 
   // Already on Attention, only the scope moves: the lens is persisted
   // (a state.db meta write), and re-sending the same lens on every pick
@@ -3941,6 +4419,21 @@ export function useThreadNavigation(
     if (browseMode !== "attention") updateBrowseMode("attention");
     setAttentionScopeState(scope);
   }, [browseMode, setAttentionScopeState, updateBrowseMode]);
+
+  // A chip on a lens card works from any lens, like Attention's scope rows:
+  // it opens that card's lens with the selection. The lens switch clears any
+  // previous selection first, so the new one lands on a clean lens.
+  const selectReactionFilter = useCallback((lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined): void => {
+    if (browseMode !== lens) updateBrowseMode(lens);
+    setReactionSelection(filter ? { lens, filter } : undefined);
+  }, [browseMode, setReactionSelection, updateBrowseMode]);
+
+  // Like a scope row, the Directories card works from any lens: it opens
+  // Directories with the filter.
+  const selectDirectoryFilter = useCallback((filter: NavigationThreadFilter | undefined): void => {
+    if (browseMode !== "directories") updateBrowseMode("directories");
+    setDirectoryFilterState(normalizeNavigationThreadFilter(filter));
+  }, [browseMode, setDirectoryFilterState, updateBrowseMode]);
 
   // One write per change: a reveal that finds the group already open, or a
   // repeated toggle to the same value, must not commit.
@@ -3953,6 +4446,14 @@ export function useThreadNavigation(
     void setPinnedGroupCollapsedRequest?.({ collapsed }).catch(() => undefined);
   }, [setPinnedGroupCollapsedRequest, setPinnedGroupCollapsedState]);
 
+  // Set below, once `markThreadsSeen` exists. Leaving a thread commits its
+  // read through the same path as an explicit Mark Read.
+  const markThreadsSeenRef = useRef<(threads: NavigationThreadSummary[]) => Promise<void>>(async () => undefined);
+  // The operator has left the thread they were reading: write its read
+  // watermark now. The watermark is the newest revision this window showed
+  // while it was foreground and visible, so activity that landed while the
+  // window was away stays unread. Until this runs, the owner still has the
+  // thread unread, so every count and filter keeps the thread being read.
   const releaseRetainedUnreadThread = useCallback((nextSelectionKey?: string): void => {
     const retainedThread = retainedUnreadThreadRef.current;
     if (!retainedThread) {
@@ -3964,24 +4465,35 @@ export function useThreadNavigation(
       return;
     }
 
-    setState((current) => ({
-      ...current,
-      rows: markThreadSeenInLoadedRows(current.rows, {
-        backend: retainedThread.source,
-        federationTarget: retainedThread.federation?.ref.target,
-        threadId: retainedThread.id,
-        seenUpdatedAt: retainedThread.updatedAt,
-      }),
-    }));
+    retainedUnreadThreadRef.current = undefined;
     setRetainedUnreadThread(undefined);
+    // The retained revision can be old. If another window, peer, or messaging
+    // surface already read the thread, the owner holds a newer watermark, and a
+    // single-thread write sets it exactly: writing ours would move it back.
+    // That holds even when later activity made the thread unread again, so
+    // compare watermarks rather than trusting the unread flag alone.
+    const latestThread = stateRef.current.rows?.threadRows.get(retainedThreadKey);
+    if (latestThread && !isThreadWoken(latestThread, Date.now())) {
+      const ownerSeenUpdatedAt = latestThread.inbox.lastSeenUpdatedAt;
+      if (
+        !latestThread.inbox.inInbox
+        || (ownerSeenUpdatedAt !== undefined
+          && retainedThread.updatedAt !== undefined
+          && ownerSeenUpdatedAt >= retainedThread.updatedAt)
+      ) {
+        return;
+      }
+    }
+    void markThreadsSeenRef.current([retainedThread]);
   }, []);
 
   const attentionViewId = useId();
   const selectedIdentity = useMemo(() => selectedItemKey && !isPendingThreadStartSelectionKey(selectedItemKey)
     ? navigationIdentityFromThreadKey(selectedItemKey, rendererFederationTarget)
     : undefined, [selectedItemKey, rendererFederationTarget]);
+  const composerPreviews = useMemo(() => desktopApi ? new Map<string, ComposerConfigurationPreview>() : undefined, [desktopApi]);
   const selectedDetail = useNavigationSelectedDetail({
-    collections: ["codexNativeSubAgents", "permissionTransitionLog", "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog", "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder"],
+    collections: ["environmentActionRuns", "codexNativeSubAgents", "permissionTransitionLog", "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog", "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder"],
     desktopApi, enabled: enabled && viewVisible,
     ref: selectedIdentity,
     federationTarget: selectedIdentity?.ownerInstanceId
@@ -4007,6 +4519,15 @@ export function useThreadNavigation(
     () => pendingThreadStartRows(pendingThreadStarts, localFederationInstanceId),
     [localFederationInstanceId, pendingThreadStarts],
   );
+  const startingAttentionRefs = useMemo(() => {
+    if (browseMode !== "attention") return undefined;
+    const keys = new Set<string>();
+    for (const row of [...sidebarLaunchpadCreations, ...pendingThreadStartRowList]) {
+      if (row.awaitingCollection && row.threadKey && row.threadKey !== selectedItemKey) keys.add(row.threadKey);
+    }
+    if (!keys.size) return undefined;
+    return [...keys].flatMap((key) => navigationIdentityFromThreadKey(key, rendererFederationTarget) ?? []);
+  }, [browseMode, pendingThreadStartRowList, rendererFederationTarget, selectedItemKey, sidebarLaunchpadCreations]);
   const draftVersion = useSyncExternalStore(
     useCallback((listener: () => void) => draftStore?.subscribeDraftPresence(listener) ?? (() => undefined), [draftStore]),
     useCallback(() => draftStore?.getDraftPresenceVersion() ?? 0, [draftStore]),
@@ -4034,12 +4555,38 @@ export function useThreadNavigation(
     loadedRowsByQuery, onLoadMore: rememberLoadedRows, onRangeReset: forgetLoadedRows,
     browseMode, target: rendererFederationTarget, attentionView,
     attentionScope: browseMode === "attention" ? attentionScope : undefined,
+    reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilterFor(browseMode) : undefined,
+    directoryFilter: browseMode === "directories" ? directoryFilterState : undefined,
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
+    settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
+    snoozedExpandedByKey: directoryDisclosure.snoozedExpandedByKey,
     selectedRef: selectedIdentity, selectedDirectoryKeys, removedDirectoryKeys, disclosedParents,
-    draftRefs,
+    draftRefs, startingAttentionRefs,
   });
-  const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation } = boundedNavigation;
+  const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation, snapshotReadSequences: boundedReadSequences } = boundedNavigation;
+  const snapshotReadSequences = useCallback(() => boundedReadSequences?.() ?? new Map(), [boundedReadSequences]);
+  const snoozeWakeTimestamps = useMemo(() => {
+    const timestamps: number[] = [];
+    for (const directory of boundedNavigation.directories) {
+      if (directory.nextSnoozeWakeAt !== undefined) timestamps.push(directory.nextSnoozeWakeAt);
+    }
+    if (state.rows) {
+      for (const thread of state.rows.threadRows.values()) {
+        if (thread.snoozedUntil !== undefined && thread.settledAt === undefined) {
+          timestamps.push(thread.snoozedUntil);
+        }
+      }
+    }
+    return timestamps;
+  }, [boundedNavigation.directories, state.rows]);
+  const handleSnoozeWake = useCallback(() => {
+    invalidateNavigation();
+  }, [invalidateNavigation]);
+  const snoozeClockNow = useSnoozeWakeClock({
+    wakeTimestamps: snoozeWakeTimestamps,
+    onWake: handleSnoozeWake,
+  });
   // With no threads every thread lens is empty, and an empty saved lens reads
   // as "your threads are gone". Show Directories instead, without saving it:
   // a provider that briefly lists nothing must not move the operator off
@@ -4054,10 +4601,16 @@ export function useThreadNavigation(
     : undefined, [coverageState, failedProviders]);
   const threadLensesEmpty = ownerIndexPage?.counts.total === 0 && ownerIndexPage.coverage.state !== "checking";
   const shownBrowseMode: BrowseMode = threadLensesEmpty ? "directories" : browseMode;
-  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, unknown>());
+  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, NavigationQueryPage>());
   // Each resource's read when a command or event last patched a directory
   // row. A page from a read that began no later predates that patch.
   const directoryPatchReadsRef = useRef(new Map<string, ReadonlyMap<string, { request: unknown; sequence: number }>>());
+  // Causal sequence-watermark fence for optimistic and canonical thread field
+  // patches. Replaces ad-hoc reaction patch maps and covers pin, parent,
+  // subthreadsCollapsed, settled, snooze, and seen mutations across all resources.
+  const optimisticOverlayRef = useRef<NavigationOptimisticOverlay | undefined>(undefined);
+  optimisticOverlayRef.current ??= new NavigationOptimisticOverlay();
+  const optimisticOverlayOwnerRef = useRef<string | undefined>(undefined);
   // A read started after an optimistic patch can still precede the owner's
   // write. Keep that field until every in-flight pin command has answered.
   const pendingDirectoryPinsRef = useRef(new Map<string, number>());
@@ -4072,25 +4625,33 @@ export function useThreadNavigation(
     const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
     if (!rows.some((row) => resolveThreadParentKey(row, byKey) === key)) return false;
     const parentKey = resolveThreadParentKey(thread, byKey);
+    const liveReads = snapshotReadSequences();
     const resource = [...navigationResourcesRef.current.values()].find(({ state }) =>
       state.request.query.kind === "children"
       && navigationThreadSelectionKey(state.request.query.parent) === parentKey);
     if (!resource) return false;
+    const liveEntry = liveReads.get(resource.id);
     // Keep this row as the tray's bridge until its owning child page can
     // publish the replacement rows together. An eager removal loses the
     // grandchildren even after their durable relationships have been fixed.
     deferredArchiveRemovalsRef.current.set(key, { resourceId: resource.id,
-      request: resource.state.request, sequence: resource.state.pendingSequence });
+      request: liveEntry?.request ?? resource.state.request,
+      sequence: liveEntry?.sequence ?? resource.state.pendingSequence });
     return true;
-  }, []);
+  }, [snapshotReadSequences]);
   const noteDirectoryPatch = useCallback((directoryKeys: Iterable<string>): void => {
-    const reads = new Map([...navigationResourcesRef.current].map(([id, resource]) =>
-      [id, { request: resource.state.request, sequence: resource.state.pendingSequence }]));
+    const reads = snapshotReadSequences();
     for (const key of directoryKeys) directoryPatchReadsRef.current.set(key, reads);
-  }, []);
+  }, [snapshotReadSequences]);
+  const [contextWindows] = useState(() => new NavigationContextWindows());
   const acceptedDefaultsRef = useRef<unknown>(undefined);
   const acceptedDraftHydrationRef = useRef<number | undefined>(undefined);
   useLayoutEffect(() => {
+    const currentOverlayOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
+    if (optimisticOverlayOwnerRef.current !== currentOverlayOwner) {
+      optimisticOverlayOwnerRef.current = currentOverlayOwner;
+      optimisticOverlayRef.current?.clear();
+    }
     const pages = new Map([...boundedNavigation.resources].flatMap(([id, resource]) => resource.state.page ? [[id, resource.state.page] as const] : []));
     const changed = pages.size !== acceptedPages.size
       || [...pages].some(([id, page]) => acceptedPages.get(id) !== page)
@@ -4106,12 +4667,29 @@ export function useThreadNavigation(
     const loading = enabled && primary.some((resource) => !resource.state.page && !resource.state.error);
     if (changed && pages.size) {
       const changedPages = [...pages].filter(([id, page]) => acceptedPages.get(id) !== page);
+      const changedPagesTrigger = pickNavigationChangedPageTrigger(
+        changedPages.map(([id]) => id),
+        boundedNavigation.resources,
+      );
+      const changedPagesAllRestoredFromCache = changedPages.length > 0
+        && changedPages.every(
+          ([id]) => boundedNavigation.resources.get(id)?.restoredFromCache === true,
+        );
+      for (const [id, page] of changedPages) {
+        const resource = boundedNavigation.resources.get(id);
+        // A cursor extends the same immutable owner observation. Its retained
+        // prefix cannot confirm a live fill received after that observation.
+        if (resource && !resource.restoredFromCache && !resource.extendedFromCursor && !resource.state.stale) {
+          contextWindows.observePage(page);
+        }
+      }
       for (const [key, pending] of deferredArchiveRemovalsRef.current) {
         const resource = boundedNavigation.resources.get(pending.resourceId);
         const page = resource?.state.page;
         if (!resource || !page || resource.state.stale || page.coverage.state !== "complete"
           || acceptedPages.get(pending.resourceId) === page
-          || (resource.state.request === pending.request && resource.state.pendingSequence <= pending.sequence)
+          || (resource.state.request === pending.request
+            && (resource.state.acceptedSequence ?? resource.state.pendingSequence) <= pending.sequence)
           || page.entries.some(({ row }) => threadSummaryIdentityKey(row) === key)) continue;
         suppressedArchivedThreadKeysRef.current.add(key);
         deferredArchiveRemovalsRef.current.delete(key);
@@ -4119,19 +4697,58 @@ export function useThreadNavigation(
       // Keep the eligible descriptor itself: a fresh index and an older
       // selection page can land together. Eligibility of the index must not
       // admit the selection page's pre-command pin or disclosure fields.
+      const directoryIndexPage = pages.get("directory-index");
       const changedDirectoryFields = new Map(changedPages.flatMap(([id, page]) => {
         const state = boundedNavigation.resources.get(id)?.state;
         if (!state || state.stale || !federationTargetsEqual(state.request.federationTarget, rendererFederationTarget)) return [];
+        if (directoryIndexPage && navigationPagePredates(page, directoryIndexPage)) return [];
         return [...page.directories ?? [], ...page.selectionDirectory ? [page.selectionDirectory] : []]
           .filter((directory) => {
             const patched = directoryPatchReadsRef.current.get(directory.key)?.get(id);
-            return !patched || patched.request !== state.request || state.pendingSequence > patched.sequence;
+            return !patched || patched.request !== state.request
+              || (state.acceptedSequence ?? state.pendingSequence) > patched.sequence;
           })
           .map((directory) => [directory.key, directory] as const);
       }));
       const pendingDirectoryPins = new Set(pendingDirectoryPinsRef.current.keys());
-      const retainedKeys = new Set([...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
-        .flatMap((page) => page.entries.map(({ row }) => threadSummaryIdentityKey(row))));
+      // A late exact, lens or tray reply can still be current for its own
+      // query. Keep its membership but do not use older shared row metadata.
+      const observations = new Map<string, NavigationQueryPage>();
+      const projectChildCounts = new Map<string, { page: NavigationQueryPage; count: number }>();
+      for (const [id, page] of pages) {
+        if (page.observation === undefined || page.coverage.state !== "complete") continue;
+        const request = boundedNavigation.resources.get(id)?.state.request;
+        const prefix = request?.federationTarget?.scope === "remote" ? "owner:" : "local:";
+        const query = request?.query;
+        const projectScope = browseMode === "directories" && (query?.kind === "directory"
+          || (query?.kind === "children" && query.directoryKey !== undefined));
+        for (const { row } of page.entries) {
+          const key = prefix + threadSummaryIdentityKey(row);
+          const previous = observations.get(key);
+          if (!previous || navigationPagePredates(previous, page)) observations.set(key, page);
+          if (!projectScope) continue;
+          const scoped = projectChildCounts.get(key);
+          if (!scoped || navigationPagePredates(scoped.page, page)) projectChildCounts.set(key, { page, count: row.ordinaryChildCount });
+        }
+      }
+      const retainedKeys = new Set([
+        ...[...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
+          .flatMap((page) => page.entries.map(({ row }) => threadSummaryIdentityKey(row))),
+        // An active exact selection read that has not delivered its first page
+        // yet (for example right after a lens switch) must not let an unrelated
+        // collection refresh drop the selected row for one frame before the
+        // exact page lands and restores it.
+        ...[...boundedNavigation.resources.values()]
+          .filter((resource) => !resource.state.page && !resource.state.error && resource.state.request.query.kind === "exact")
+          .flatMap((resource) => resource.state.request.query.kind === "exact"
+            ? resource.state.request.query.identities.map((ref) => navigationThreadSelectionKey(ref)) : []),
+      ]);
+      const hasLoadingCollection = resources.some((resource) =>
+        (!resource.state.page || resource.restoredFromCache)
+        && !resource.state.error
+        && (resource.state.request.query.kind === "lens"
+          || resource.state.request.query.kind === "directory"
+          || resource.state.request.query.kind === "children"));
       // Acceptance must publish even when reconciliation retains every row
       // and the loading flags are unchanged after a batched refresh.
       setAcceptedPages(pages);
@@ -4150,10 +4767,36 @@ export function useThreadNavigation(
       for (const key of directoryPatchReadsRef.current.keys()) {
         if (!directoryRows.has(key)) directoryPatchReadsRef.current.delete(key);
       }
+      const changedResourceIdSet = new Set(changedPages.map(([id]) => id));
+      const acceptedResourceIdSet = new Set(pages.keys());
+      const applyOptimisticOverlay = optimisticOverlayRef.current?.captureFoldApplier(
+        boundedNavigation.resources,
+        changedResourceIdSet,
+      );
+      optimisticOverlayRef.current?.reconcileAcceptedResources(
+        boundedNavigation.resources,
+        changedResourceIdSet,
+        acceptedResourceIdSet,
+      );
+      const retainedMoveFencedKeys = optimisticOverlayRef.current?.retainedMoveFencedKeys();
       setState((current) => {
+        const previousOwner = current.rows?.federationTarget?.scope === "remote" ? current.rows.federationTarget.instanceId : undefined;
+        const currentOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
+        const sameOwner = previousOwner === currentOwner;
         // Unchanged resource pages must not roll back canonical row events or
-        // resurrect tombstones when another resource finishes loading.
-        const threadRows = new Map([...current.rows?.threadRows ?? []].filter(([key]) => retainedKeys.has(key)));
+        // resurrect tombstones when another resource finishes loading. While a
+        // newly demanded collection on the same owner has not delivered its
+        // first page yet, defer pruning so shared rows never drop for a frame
+        // before that collection lands and restores them.
+        const threadRows = new Map(
+          [...current.rows?.threadRows ?? []].filter(
+            ([key]) =>
+              !suppressedArchivedThreadKeysRef.current.has(key)
+              && ((sameOwner && hasLoadingCollection)
+                || retainedKeys.has(key)
+                || Boolean(retainedMoveFencedKeys?.has(key))),
+          ),
+        );
         // Local query resources own viewer pin ranks. Remote exact context
         // supplies thread metadata but cannot import the owner's pin order.
         const orderedPages = [...changedPages].sort(([left], [right]) =>
@@ -4169,10 +4812,17 @@ export function useThreadNavigation(
             ...(resource.state.request.query.kind === "exact"
               ? resource.state.request.query.identities.map((ref) => navigationThreadSelectionKey(ref)) : []),
           ]));
-        for (const [id, page] of orderedPages) for (const { row, placement, siblingOrder } of page.entries) {
+        const heldEntries = new Map(orderedPages.flatMap(([id, page]) => page.coverage.state === "degraded"
+          ? [[id, new Set(acceptedPages.get(id)?.entries)] as const] : []));
+        for (const [id, page] of orderedPages) for (const entry of page.entries) {
+          const { row, placement, siblingOrder } = entry;
           const key = threadSummaryIdentityKey(row);
           const ownerPage = boundedNavigation.resources.get(id)?.state.request.federationTarget?.scope === "remote";
           const previous = threadRows.get(key);
+          if (previous && heldEntries.get(id)?.has(entry)) continue;
+          const observationKey = (ownerPage ? "owner:" : "local:") + key;
+          const latest = observations.get(observationKey);
+          if (latest && navigationPagePredates(page, latest)) continue;
           // Restoring a selection or lens reuses its cached range while a
           // fresh read runs. That range supplies membership, not newer row
           // metadata: it must not roll a live PR chip back to an old status.
@@ -4185,6 +4835,13 @@ export function useThreadNavigation(
                 viewerChildCount: row.viewerChildCount,
                 ordinaryChildCount: (previous.ownerOrdinaryChildCount ?? 0) + (row.viewerChildCount ?? 0) } : row
             : row;
+          const scoped = projectChildCounts.get(observationKey);
+          if (scoped && page.ownerEpoch === scoped.page.ownerEpoch && page.observation === scoped.page.observation
+            && boundedNavigation.resources.get(id)?.state.request.query.kind === "exact"
+            && (!row.ref.ownerInstanceId || currentOwner)) {
+            // Exact rows can count children outside the disclosed project.
+            presentedRow = { ...presentedRow, ordinaryChildCount: scoped.count };
+          }
           // Exact batches turn over when selection or loaded membership
           // changes. Their last accepted sibling positions are row metadata:
           // retain them with the admitted row, not with the transport lease.
@@ -4207,14 +4864,15 @@ export function useThreadNavigation(
               presentedRow = { ...presentedRow, title: observedName.threadName, titleSource: observedName.titleSource };
             }
           }
+          if (applyOptimisticOverlay) {
+            presentedRow = applyOptimisticOverlay(key, presentedRow, id);
+          }
           if (!suppressedArchivedThreadKeysRef.current.has(key)) threadRows.set(key, presentedRow);
         }
         for (const key of suppressedArchivedThreadKeysRef.current) threadRows.delete(key);
         const nextDirectoryRows = new Map(directoryRows);
         const selectedDirectoryKey = getLaunchpadSelectionDirectoryKey(selectedItemKeyRef.current);
-        const previousOwner = current.rows?.federationTarget?.scope === "remote" ? current.rows.federationTarget.instanceId : undefined;
-        const currentOwner = rendererFederationTarget?.scope === "remote" ? rendererFederationTarget.instanceId : undefined;
-        if (selectedDirectoryKey && previousOwner === currentOwner && !removedDirectoryKeysRef.current.has(selectedDirectoryKey)) {
+        if (selectedDirectoryKey && sameOwner && !removedDirectoryKeysRef.current.has(selectedDirectoryKey)) {
           const previous = current.rows?.directoryRows.get(selectedDirectoryKey);
           const descriptor = nextDirectoryRows.get(selectedDirectoryKey);
           if (previous) nextDirectoryRows.set(selectedDirectoryKey, descriptor
@@ -4246,13 +4904,47 @@ export function useThreadNavigation(
         const startupSelectionSettled = primary.length > 0 && primary.every((resource) => pages.get(resource.id)?.coverage.state === "complete");
         if (current.rows === reconciled && current.loading === loading && current.refreshing === refreshing
           && current.error === error && current.startupSelectionSettled === startupSelectionSettled) return current;
+        if (reconciled !== current.rows) {
+          rowMutationMetaRef.current.set(reconciled, {
+            trigger: changedPagesTrigger,
+            restoredFromCache: changedPagesAllRestoredFromCache,
+          });
+        }
         return { loading, refreshing, error, rows: reconciled, startupSelectionSettled };
       });
     } else {
+      if (optimisticOverlayRef.current?.hasActiveFences()) {
+        const acceptedResourceIdSet = new Set(pages.keys());
+        optimisticOverlayRef.current.reconcileAcceptedResources(
+          boundedNavigation.resources,
+          new Set(),
+          acceptedResourceIdSet,
+        );
+      }
       setState((current) => current.loading === loading && current.refreshing === refreshing && current.error === error
         ? current : { ...current, loading, refreshing, error });
     }
-  }, [acceptedPages, boundedNavigation.resources, boundedNavigation.selectionAncestry, boundedNavigation.directories, boundedNavigation.admissionError, boundedNavigation.connectionError, launchpadConfiguration.value, rendererFederationTarget, enabled, browseMode, draftStore, getLaunchpadSelectionDirectoryKey]);
+  }, [acceptedPages, contextWindows, boundedNavigation.resources, boundedNavigation.selectionAncestry, boundedNavigation.directories, boundedNavigation.admissionError, boundedNavigation.connectionError, launchpadConfiguration.value, rendererFederationTarget, enabled, browseMode, draftStore, getLaunchpadSelectionDirectoryKey]);
+  // Observe wiggle and stale-read transitions on committed renders only (never
+  // inside the setState updater, which React StrictMode invokes twice) and
+  // include owner-switch frames so pending drops reset across owner boundaries.
+  const previousWiggleRowsRef = useRef<NavigationLoadedRows | undefined>(undefined);
+  useEffect(() => {
+    const nextRows = state.rows;
+    if (!nextRows) {
+      previousWiggleRowsRef.current = undefined;
+      return;
+    }
+    const previousRows = previousWiggleRowsRef.current;
+    if (previousRows === nextRows) return;
+    previousWiggleRowsRef.current = nextRows;
+    const meta = rowMutationMetaRef.current.get(nextRows);
+    observeNavigationLoadedRowWiggles(previousRows, nextRows, meta?.trigger, browseMode);
+    observeNavigationLoadedRowStaleReads(previousRows, nextRows, {
+      restoredFromCache: meta?.restoredFromCache ?? false,
+      trigger: meta?.trigger,
+    });
+  }, [state.rows, browseMode]);
   // The effect above folds a landed page into the rows, so a render in which
   // a page lands still shows the rows from before it. In that render the page
   // is not stale, yet nothing built from the rows reflects it. A selection's
@@ -4262,6 +4954,73 @@ export function useThreadNavigation(
     .filter(([id, resource]) => resource.state.page && acceptedPages.get(id) !== resource.state.page)
     .map(([id]) => id), [boundedNavigation.resources, acceptedPages]);
 
+  useLayoutEffect(() => {
+    const ownerKeys = new Map<string, string>();
+    const parentKeysByThreadKey = new Map<string, string>();
+    const directoryKeysByThreadKey = new Map<string, string>();
+    const resolveDirectoryHome = indexStartingThreadHomes(boundedNavigation.directories, rendererFederationTarget);
+    for (const row of pendingThreadStartRowList) {
+      if (row.awaitingCollection && row.threadKey) {
+        ownerKeys.set(row.operationId, row.threadKey);
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
+      }
+    }
+    for (const row of landingLaunchpadRows) {
+      if (row.threadKey) {
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
+      }
+    }
+    if (!ownerKeys.size && !landingLaunchpadRows.length) return;
+    const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
+    const admitted = settledStartingThreadKeys(keys, {
+      browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
+      resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
+      parentKeysByThreadKey, directoryKeysByThreadKey, localInstanceId: localFederationInstanceId,
+    });
+    if (admitted.size === 0) return;
+    const retired = retiredPendingThreadStartIdsRef.current;
+    for (const [startId, key] of ownerKeys) if (admitted.has(key)) retired.add(startId);
+    if (ownerKeys.size) {
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landingLaunchpadRows.length) {
+      setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
+    }
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.directories, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStartRowList, rendererFederationTarget, shownBrowseMode, state.rows?.threadRows]);
+
+  // A landed start whose thread never reaches this view (it lands in a
+  // collapsed section, Settled, or under a filter) is never admitted above.
+  // Once its owner is done, stop holding its slot after a bounded grace so
+  // the row cannot stay Starting indefinitely.
+  const [collectionGraceTick, setCollectionGraceTick] = useState(0);
+  useEffect(() => {
+    if (!pendingThreadStarts.length && !landingLaunchpadRows.length) return;
+    const now = performance.now();
+    const starts = expireUncollectedStarts(pendingThreadStarts, pendingThreadStartAwaitingSince, now);
+    const landings = expireUncollectedStarts(landingLaunchpadRows, (row) => row.landedAt, now);
+    if (starts.expired.length) {
+      const retired = retiredPendingThreadStartIdsRef.current;
+      for (const { start } of starts.expired) retired.add(start.startId);
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landings.expired.length) {
+      const expired = new Set(landings.expired);
+      setLandingLaunchpadRows((current) => current.filter((row) => !expired.has(row)));
+    }
+    const deadlines = [starts.nextDeadline, landings.nextDeadline].filter((deadline) => deadline !== undefined);
+    if (!deadlines.length) return;
+    const timer = setTimeout(() => setCollectionGraceTick((tick) => tick + 1), Math.max(0, Math.min(...deadlines) - now));
+    return () => clearTimeout(timer);
+  }, [collectionGraceTick, landingLaunchpadRows, pendingThreadStarts]);
+
+  useLayoutEffect(() => {
+    if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
+  }, [contextWindows, pagesAwaitingRows, state.refreshing, state.rows?.threadRows]);
+
   const performRefresh = useCallback(async (
     preferredSelectionKey?: string, preferredOptimisticThread?: NavigationThreadSummary, forcePreferredSelection = false,
     options?: NavigationRefreshOptions,
@@ -4269,7 +5028,7 @@ export function useThreadNavigation(
     if (preferredOptimisticThread) setOptimisticThread(preferredOptimisticThread);
     if (preferredSelectionKey) setSelectedItemKey((current) => forcePreferredSelection || !current ? preferredSelectionKey : current);
     await refreshBoundedNavigation(options?.owners, options?.invalidatedOnly === true, options?.diagnosticCause,
-      options?.diagnosticTrigger, options?.includeDirectoryIndex);
+      options?.diagnosticTrigger, options?.includeDirectoryIndex, true);
   }, [refreshBoundedNavigation, setSelectedItemKey]);
 
   const refresh = useCallback(
@@ -4283,7 +5042,6 @@ export function useThreadNavigation(
         diagnosticCause: options?.diagnosticCause,
         diagnosticTrigger: options?.diagnosticTrigger,
         includeDirectoryIndex: options?.includeDirectoryIndex,
-        forceRefresh: options?.forceRefresh === true,
         forcePreferredSelection,
         preferredOptimisticThread,
         preferredSelectionKey,
@@ -4321,7 +5079,6 @@ export function useThreadNavigation(
               diagnosticCause: nextRequest.diagnosticCause,
               diagnosticTrigger: nextRequest.diagnosticTrigger,
               includeDirectoryIndex: nextRequest.includeDirectoryIndex,
-              forceRefresh: nextRequest.forceRefresh,
               owners: nextRequest.owners,
               invalidatedOnly: nextRequest.invalidatedOnly,
             }
@@ -4378,24 +5135,15 @@ export function useThreadNavigation(
   );
 
   const scheduleRefresh = useCallback(
-    (
-      preferredSelectionKey?: string,
-      preferredOptimisticThread?: NavigationThreadSummary,
-      forcePreferredSelection = false,
-      options?: NavigationRefreshOptions
-    ): void => {
+    (options?: NavigationRefreshOptions): void => {
       const owners = options?.owners ?? [readRendererFederationTarget() ?? { scope: "local" }];
-      queuedRefreshRef.current = {
-        diagnosticCause: options?.diagnosticCause ?? queuedRefreshRef.current?.diagnosticCause,
-        diagnosticTrigger: options?.diagnosticTrigger ?? queuedRefreshRef.current?.diagnosticTrigger,
-        includeDirectoryIndex: options?.includeDirectoryIndex || queuedRefreshRef.current?.includeDirectoryIndex,
-        invalidatedOnly: options?.invalidatedOnly === true && (!queuedRefreshRef.current || queuedRefreshRef.current.invalidatedOnly === true),
-        owners: queuedRefreshRef.current ? mergeNavigationRefreshOwners(queuedRefreshRef.current.owners, owners) : owners,
-        forceRefresh:
-          options?.forceRefresh === true || queuedRefreshRef.current?.forceRefresh === true,
-        forcePreferredSelection,
-        preferredOptimisticThread,
-        preferredSelectionKey,
+      const scheduled = scheduledRefreshRef.current;
+      scheduledRefreshRef.current = {
+        diagnosticCause: options?.diagnosticCause ?? scheduled?.diagnosticCause,
+        diagnosticTrigger: options?.diagnosticTrigger ?? scheduled?.diagnosticTrigger,
+        includeDirectoryIndex: options?.includeDirectoryIndex || scheduled?.includeDirectoryIndex,
+        invalidatedOnly: options?.invalidatedOnly === true && (!scheduled || scheduled.invalidatedOnly === true),
+        owners: scheduled ? mergeNavigationRefreshOwners(scheduled.owners, owners) : owners,
       };
 
       if (scheduledRefreshTaskRef.current !== undefined) {
@@ -4404,28 +5152,15 @@ export function useThreadNavigation(
 
       scheduledRefreshTaskRef.current = scheduleNavigationRefresh(() => {
         scheduledRefreshTaskRef.current = undefined;
-        const nextRequest = queuedRefreshRef.current;
-        queuedRefreshRef.current = undefined;
-        if (!nextRequest) {
-          return;
-        }
-
-        void refresh(
-          nextRequest.preferredSelectionKey,
-          nextRequest.preferredOptimisticThread,
-          nextRequest.forcePreferredSelection,
-          {
-            diagnosticCause: nextRequest.diagnosticCause,
-            diagnosticTrigger: nextRequest.diagnosticTrigger,
-            includeDirectoryIndex: nextRequest.includeDirectoryIndex,
-            forceRefresh: nextRequest.forceRefresh,
-            owners: nextRequest.owners,
-            invalidatedOnly: nextRequest.invalidatedOnly,
-          }
-        );
+        const nextRequest = scheduledRefreshRef.current;
+        scheduledRefreshRef.current = undefined;
+        // The page controller already joins queued and in-flight reads.
+        // Scheduled observations don't need the mutation receipt queue.
+        if (nextRequest) void refreshBoundedNavigation(nextRequest.owners, nextRequest.invalidatedOnly,
+          nextRequest.diagnosticCause, nextRequest.diagnosticTrigger, nextRequest.includeDirectoryIndex);
       });
     },
-    [refresh, scheduleNavigationRefresh]
+    [refreshBoundedNavigation, scheduleNavigationRefresh]
   );
 
   const markNavigationActivity = useCallback(
@@ -4446,9 +5181,7 @@ export function useThreadNavigation(
         return;
       }
 
-      scheduleRefresh(undefined, undefined, false, {
-        forceRefresh: true,
-      });
+      scheduleRefresh();
     },
     [
       desktopApi?.getNavigationQueryPage,
@@ -4461,6 +5194,8 @@ export function useThreadNavigation(
     return () => {
       if (scheduledRefreshTaskRef.current !== undefined) {
         scheduledRefreshTaskRef.current();
+        scheduledRefreshTaskRef.current = undefined;
+        scheduledRefreshRef.current = undefined;
       }
     };
   }, []);
@@ -4525,9 +5260,7 @@ export function useThreadNavigation(
         return;
       }
 
-      scheduleRefresh(undefined, undefined, false, {
-        forceRefresh: true, diagnosticCause: "timer",
-      });
+      scheduleRefresh({ diagnosticCause: "timer" });
     }, NAVIGATION_BACKGROUND_REFRESH_INTERVAL_MS);
 
     return () => {
@@ -4561,12 +5294,26 @@ export function useThreadNavigation(
       return;
     }
 
+    const applyNavigationState = setState;
     return desktopApi.onAgentEvent((event) => {
+      const eventTrigger = navigationDiagnosticTrigger(event);
+      const setState: typeof applyNavigationState = (update) => {
+        applyNavigationState((current) => {
+          const next = typeof update === "function" ? update(current) : update;
+          if (next !== current && next.rows && next.rows !== current.rows) {
+            rowMutationMetaRef.current.set(next.rows, {
+              trigger: eventTrigger,
+              restoredFromCache: false,
+            });
+          }
+          return next;
+        });
+      };
       const windowTarget = readRendererFederationTarget();
       const method = event.notification.method as string;
       const owners: FederationTarget[] = [event.federationTarget ?? { scope: "local" }];
       if (event.federationTarget?.scope === "remote" && windowTarget?.scope !== "remote") owners.push({ scope: "local" });
-      const scheduleEventRefresh: typeof scheduleRefresh = (selection, optimistic, forceSelection, options) => {
+      const scheduleEventRefresh = () => {
         if (archiveRefreshBatchesRef.current > 0
           && (method === "thread/archived" || method === "navigation/remoteThreadPins/changed")) {
           // Archive replies and their notifications are one sidebar action.
@@ -4575,7 +5322,7 @@ export function useThreadNavigation(
           for (const owner of owners) archiveEventRefreshOwnersRef.current.set(JSON.stringify(owner), owner);
           return;
         }
-        scheduleRefresh(selection, optimistic, forceSelection, { ...options, owners,
+        scheduleRefresh({ owners,
           invalidatedOnly: navigationQueryEventRequiresRefresh(method, event.notification.params) });
       };
       if (federationTargetsEqual(event.federationTarget, windowTarget) && navigationQueryEventRequiresRefresh(method, event.notification.params)) {
@@ -4586,6 +5333,15 @@ export function useThreadNavigation(
         if (method !== "navigation/threadGitWorkingState/updated" && method !== "navigation/directoryGitStatus/updated") {
           scheduleEventRefresh();
         }
+      }
+      if (event.notification.method === "thread/contextWindow/updated" || event.notification.method === "thread/tokenUsage/updated") {
+        if (windowTarget && !federationTargetsEqual(event.federationTarget, windowTarget)) return;
+        const notification = event.notification;
+        const key = event.federationTarget?.scope === "remote"
+          ? agentEventThreadIdentityKey(event, notification.params.threadId)
+          : buildThreadIdentityKey(event.backend, notification.params.threadId);
+        contextWindows.observe(key, event.backend, notification, stateRef.current.rows?.threadRows.get(key)?.contextWindow);
+        return;
       }
       if (method === "thread/start/pending") {
         // This machine's starts, drawn only in a window listing this machine.
@@ -4610,21 +5366,40 @@ export function useThreadNavigation(
             return;
           }
         }
-        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired));
+        const receivedAt = performance.now();
+        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired, receivedAt));
         if (report.phase !== "ended") return;
-        // The thread's row replaces the starting row once a read brings it
-        // in; until then the starting row holds the slot, so nothing blinks.
-        const retire = () => {
-          retiredPendingThreadStartIdsRef.current.add(startId);
-          setPendingThreadStarts((current) => retirePendingThreadStart(current, startId));
-        };
         void refresh(undefined, undefined, false, {
           invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "event/thread-start-ended",
-        }).finally(retire);
+        }).catch((error: unknown) => console.warn("Refreshing a newly started thread failed.", error));
         return;
       }
       if (method === "navigation/thread/seen" && federationTargetsEqual(event.federationTarget, windowTarget)) {
         const params = event.notification.params as { threadId: string; seenUpdatedAt?: number };
+        const threadKey = buildNavigationThreadOverlayKey({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId: params.threadId,
+        });
+        const existingThread = stateRef.current.rows?.threadRows.get(threadKey);
+        const marksUnread = Boolean(
+          optimisticOverlayRef.current?.hasUnreadSeenFence(threadKey, params.seenUpdatedAt)
+          || (params.seenUpdatedAt !== undefined
+            && existingThread?.updatedAt !== undefined
+            && existingThread.updatedAt > params.seenUpdatedAt),
+        );
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadKey,
+          marksUnread
+            ? { field: "seen", inInbox: true, seenUpdatedAt: params.seenUpdatedAt }
+            : {
+                field: "seen",
+                inInbox: false,
+                seenUpdatedAt: params.seenUpdatedAt,
+                lastSeenAt: Math.max(Date.now(), existingThread?.snoozedUntil ?? 0),
+              },
+          snapshotReadSequences(),
+        );
         setState((current) => {
           const rows = markThreadSeenInLoadedRows(current.rows, {
             backend: event.backend, federationTarget: event.federationTarget, ...params,
@@ -4682,7 +5457,9 @@ export function useThreadNavigation(
           || method === "thread/parent/set"
           || method === "thread/parent/cleared"
           || method === "thread/subthreadOrder/updated"
-          || method === "thread/subthreadsCollapsed/updated");
+          || method === "thread/subthreadsCollapsed/updated"
+          || method === "thread/settled/updated"
+          || method === "thread/snooze/updated");
       if (remoteThreadStatePassthrough && navigationQueryEventRequiresRefresh(method, event.notification.params)) {
         // Viewer pages also contain mounted remote identities. A peer event
         // invalidates their in-flight baseline before its canonical patch lands.
@@ -4712,7 +5489,7 @@ export function useThreadNavigation(
           // revision did not move would answer `unchanged` and keep it.
           // Invalidating first makes every page read in full.
           invalidateNavigation(owners, event);
-          scheduleRefresh(undefined, undefined, false, { owners, invalidatedOnly: true });
+          scheduleRefresh({ owners, invalidatedOnly: true });
           return;
         }
         setState((current) => ({
@@ -4769,7 +5546,7 @@ export function useThreadNavigation(
           loading: false,
           refreshing: false,
           error: params.unavailableReason ??
-            `Federation peer ${params.instanceId} is ${params.status}.`,
+            `${readRendererFederationLabel() ?? "The remote peer"} is ${params.status}.`,
         }));
         return;
       }
@@ -4877,13 +5654,34 @@ export function useThreadNavigation(
           threadId: string;
           reactions: string[];
         };
+        const mutationKey = buildThreadReactionMutationKey(
+          event.backend,
+          threadId,
+          event.federationTarget,
+        );
+        const pendingReactions =
+          pendingThreadReactionsRef.current.get(mutationKey)?.pending;
+        const effectiveReactions =
+          pendingReactions && pendingReactions.length > 0
+            ? applyPendingThreadReactions(reactions, pendingReactions)
+            : reactions;
+        const threadKey = buildNavigationThreadOverlayKey({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId,
+        });
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadKey,
+          { field: "reactions", reactions: effectiveReactions },
+          snapshotReadSequences(),
+        );
         setState((current) => ({
           ...current,
           rows: updateThreadReactionsInLoadedRows(current.rows, {
             backend: event.backend,
             federationTarget: event.federationTarget,
             threadId,
-            reactions,
+            reactions: effectiveReactions,
           }),
         }));
         return;
@@ -5022,7 +5820,34 @@ export function useThreadNavigation(
 
       if (method === "archiveCleanup/progress") {
         const progress = event.notification.params as ArchiveCleanupProgress;
-        if (dismissedArchiveCleanupBatch.current !== progress.batchId) setArchiveCleanupProgressNotice(formatArchiveCleanupProgress(progress));
+        // A cleanup still running or queued is not lost, however long it
+        // takes, even behind another archive's cleanups.
+        if (progress.active.length > 0 || progress.queued > 0) archiveBatchReporters.touchAll();
+        if (dismissedArchiveCleanupBatch.current === progress.batchId) return;
+        if (progress.active.length === 0 && progress.queued === 0) {
+          setArchiveCleanupProgress(undefined);
+          return;
+        }
+        // The owner publishes progress as "codex" for every backend; the job
+        // carries the archived thread's own.
+        const jobKey = (job: ArchiveCleanupProgress["active"][number]) =>
+          agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+        // The owner names each thread from its cache; this window's archive
+        // context and loaded rows cover a thread the owner had not cached.
+        const active = progress.active.map((job) => {
+          if (job.threadTitle) return job;
+          const key = jobKey(job);
+          const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
+            ?? stateRef.current.rows?.threadRows.get(key)?.title;
+          // An error context titles an untitled thread with its id.
+          return threadTitle && threadTitle !== job.threadId ? { ...job, threadTitle } : job;
+        });
+        setArchiveCleanupProgress((current) => ({
+          progress: { ...progress, active },
+          slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
+            active.map(archiveCleanupJobKey)),
+          ownerKeys: active.map(jobKey),
+        }));
         return;
       }
 
@@ -5033,6 +5858,22 @@ export function useThreadNavigation(
         };
         const background = completion.reporting === "background";
         const completedKey = agentEventThreadIdentityKey(event, completion.threadId);
+        // One completion answers every batch waiting on this cleanup.
+        const batchReporters = background ? [] : archiveBatchReporters.take(completedKey);
+        if (batchReporters.length > 0) {
+          const title = completion.threadTitle ?? archiveCleanupContexts.current.get(completedKey)?.threadLink?.title;
+          archiveCleanupContexts.current.delete(completedKey);
+          for (const batchReporter of batchReporters) {
+            batchReporter.cleanupCompleted(completedKey, {
+              cleanup: completion.cleanup,
+              ...(completion.error ? { error: completion.error } : {}),
+              thread: { id: completion.threadId, source: event.backend,
+                ...(title && title !== completion.threadId ? { title } : {}),
+                ...(event.federationTarget ? { federationTarget: event.federationTarget } : {}) },
+            });
+          }
+          return;
+        }
         const completedThread = stateRef.current.rows?.threadRows.get(completedKey)
           ?? { id: completion.threadId, source: event.backend };
         const context = archiveCleanupContexts.current.get(completedKey)
@@ -5045,7 +5886,9 @@ export function useThreadNavigation(
           // Stable identity also keeps the report out of transient toast history.
           backgroundCleanupReportTimer.current = window.setTimeout(() => {
             backgroundCleanupReportTimer.current = undefined;
-            setArchiveCleanupSummaryNotice(backgroundCleanupReport.notice());
+            // Nothing to report keeps a bulk archive's summary on screen.
+            const notice = backgroundCleanupReport.notice();
+            if (notice) setArchiveCleanupSummaryNotice(notice);
           }, BACKGROUND_CLEANUP_REPORT_INTERVAL_MS);
         }
         if (!background && completion.error) setArchiveThreadError({ message: completion.error, ...context,
@@ -5072,6 +5915,7 @@ export function useThreadNavigation(
           threadId: string;
         };
         const threadKey = agentEventThreadIdentityKey(event, threadId);
+        contextWindows.forget(threadKey);
         updateArchivedThreadKey(threadKey, true);
         const row = stateRef.current.rows?.threadRows.get(threadKey);
         const deferRemoval = row && deferNestedArchiveRemoval(row);
@@ -5212,17 +6056,26 @@ export function useThreadNavigation(
           threadId: string;
           codexEnvironmentRuntime?: NavigationThreadSummary["codexEnvironmentRuntime"];
         };
-        setState((current) => ({
-          ...current,
-          rows: applyThreadCodexEnvironmentUpdate(current.rows, {
+        if (composerPreviews?.size) {
+          const key = navigationIdentityKey({ backend: event.backend, threadId,
+            ownerInstanceId: event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined });
+          const preview = composerPreviews.get(key);
+          if (preview && preview.codexEnvironmentRuntime !== codexEnvironmentRuntime) {
+            composerPreviews.set(key, { ...preview, codexEnvironmentRuntime });
+          }
+        }
+        setState((current) => {
+          const rows = applyThreadCodexEnvironmentUpdate(current.rows, {
             backend: event.backend,
             federationTarget: event.federationTarget,
             threadId,
             codexEnvironmentRuntime,
-          }),
-        }));
+          });
+          return rows === current.rows ? current : { ...current, rows };
+        });
         setOptimisticThread((current) =>
-          current && agentEventMatchesThread(event, current, threadId)
+          current && current.codexEnvironmentRuntime !== codexEnvironmentRuntime
+            && agentEventMatchesThread(event, current, threadId)
             ? { ...current, codexEnvironmentRuntime }
             : current
         );
@@ -5236,6 +6089,7 @@ export function useThreadNavigation(
           reasoningEffort?: string;
           serviceTier?: string;
           fastMode?: boolean;
+          cyberAccessProgram?: CyberAccessProgram | null;
         };
         const modelSettingsPatch = {
           ...("model" in params ? { model: params.model } : {}),
@@ -5246,6 +6100,7 @@ export function useThreadNavigation(
             ? { serviceTier: params.serviceTier }
             : {}),
           ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+          ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram ?? undefined } : {}),
         };
         setState((current) => ({
           ...current,
@@ -5409,15 +6264,22 @@ export function useThreadNavigation(
           threadId: string;
           pinnedRank: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            pinnedRank,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "pin", pinnedRank },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              pinnedRank,
+            }),
+          }));
+        }
         return;
       }
 
@@ -5425,15 +6287,22 @@ export function useThreadNavigation(
         const { threadId } = event.notification.params as {
           threadId: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            pinnedRank: undefined,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "pin", pinnedRank: undefined },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              pinnedRank: undefined,
+            }),
+          }));
+        }
         return;
       }
 
@@ -5441,12 +6310,21 @@ export function useThreadNavigation(
         const { pinnedRanks } = event.notification.params as {
           pinnedRanks: Record<string, string>;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadPinsInLoadedRows(current.rows, {
-            pinnedRanksByThreadKey: pinnedRanks,
-          }),
-        }));
+        const reads = snapshotReadSequences();
+        const admittedRanks: Record<string, string> = {};
+        for (const [key, pinnedRank] of Object.entries(pinnedRanks)) {
+          if (optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, reads) ?? true) {
+            admittedRanks[key] = pinnedRank;
+          }
+        }
+        if (Object.keys(admittedRanks).length > 0) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadPinsInLoadedRows(current.rows, {
+              pinnedRanksByThreadKey: admittedRanks,
+            }),
+          }));
+        }
         return;
       }
 
@@ -5462,17 +6340,24 @@ export function useThreadNavigation(
           parentThreadBackend?: AppServerBackendKind;
           parentThreadInstanceId?: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            parentThreadId,
-            parentThreadBackend,
-            parentThreadInstanceId,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "parent", parentThreadId, parentThreadBackend, parentThreadInstanceId },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              parentThreadId,
+              parentThreadBackend,
+              parentThreadInstanceId,
+            }),
+          }));
+        }
         scheduleEventRefresh();
         return;
       }
@@ -5481,16 +6366,23 @@ export function useThreadNavigation(
         const { threadId } = event.notification.params as {
           threadId: string;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: event.backend,
-            federationTarget: event.federationTarget,
-            threadId,
-            parentThreadId: undefined,
-            parentThreadBackend: undefined,
-          }),
-        }));
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId }),
+          { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              threadId,
+              parentThreadId: undefined,
+              parentThreadBackend: undefined,
+            }),
+          }));
+        }
         scheduleEventRefresh();
         return;
       }
@@ -5507,15 +6399,90 @@ export function useThreadNavigation(
           parentThreadId: string;
           collapsed: boolean;
         };
-        setState((current) => ({
-          ...current,
-          rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+        const admitted = optimisticOverlayRef.current?.recordEventPatch(
+          buildNavigationThreadOverlayKey({ backend: event.backend, federationTarget: event.federationTarget, threadId: parentThreadId }),
+          { field: "subthreadsCollapsed", collapsed },
+          snapshotReadSequences(),
+        ) ?? true;
+        if (admitted) {
+          setState((current) => ({
+            ...current,
+            rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+              backend: event.backend,
+              federationTarget: event.federationTarget,
+              parentThreadId,
+              collapsed,
+            }),
+          }));
+        }
+        return;
+      }
+
+      if (method === "thread/settled/updated") {
+        const params = event.notification.params as {
+          threadId: string;
+          settledAt?: number;
+          threadIds?: string[];
+        };
+        const ids = params.threadIds?.length ? params.threadIds : [params.threadId];
+        const reads = snapshotReadSequences();
+        const patchesByKey = new Map<string, NavigationThreadFieldPatch[]>();
+        for (const id of ids) {
+          const threadKey = buildNavigationThreadOverlayKey({
             backend: event.backend,
             federationTarget: event.federationTarget,
-            parentThreadId,
-            collapsed,
-          }),
-        }));
+            threadId: id,
+          });
+          const patches: NavigationThreadFieldPatch[] = [{ field: "settled", settledAt: params.settledAt }];
+          if (params.settledAt !== undefined) {
+            patches.push(
+              { field: "pin", pinnedRank: undefined },
+              { field: "snooze", snoozedUntil: undefined, snoozedAt: undefined },
+            );
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          patchesByKey.set(threadKey, patches);
+        }
+        setState((current) => {
+          const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+          return rows === current.rows ? current : { ...current, rows };
+        });
+        return;
+      }
+
+      if (method === "thread/snooze/updated") {
+        const params = event.notification.params as {
+          threadId: string;
+          snoozedUntil?: number;
+          snoozedAt?: number;
+          threadIds?: string[];
+        };
+        const ids = params.threadIds?.length ? params.threadIds : [params.threadId];
+        const reads = snapshotReadSequences();
+        const patchesByKey = new Map<string, NavigationThreadFieldPatch[]>();
+        for (const id of ids) {
+          const threadKey = buildNavigationThreadOverlayKey({
+            backend: event.backend,
+            federationTarget: event.federationTarget,
+            threadId: id,
+          });
+          const patches: NavigationThreadFieldPatch[] = [
+            { field: "snooze", snoozedUntil: params.snoozedUntil, snoozedAt: params.snoozedAt },
+          ];
+          if (params.snoozedUntil !== undefined) {
+            patches.push({ field: "settled", settledAt: undefined });
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          patchesByKey.set(threadKey, patches);
+        }
+        setState((current) => {
+          const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+          return rows === current.rows ? current : { ...current, rows };
+        });
         return;
       }
 
@@ -5619,11 +6586,6 @@ export function useThreadNavigation(
         return;
       }
 
-      if (method === "thread/started") {
-        scheduleEventRefresh();
-        return;
-      }
-
       if (
         method === "turn/completed" ||
         method === "turn/failed" ||
@@ -5641,11 +6603,15 @@ export function useThreadNavigation(
     state.rows,
     invalidateNavigation,
     deferNestedArchiveRemoval,
+    composerPreviews,
+    contextWindows,
     updateArchivedThreadKey,
     noteDirectoryPatch,
+    snapshotReadSequences,
     setSelectedItemKey,
     backgroundCleanupReport,
     presentArchiveCleanup,
+    archiveBatchReporters,
   ]);
 
   // Subscribe before reading. Live reports may overtake the IPC reply, so
@@ -5655,8 +6621,9 @@ export function useThreadNavigation(
     let active = true;
     void desktopApi.listPendingThreadStarts().then((reports) => {
       if (!active) return;
+      const receivedAt = performance.now();
       setPendingThreadStarts((current) => reports.reduce(
-        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current),
+        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current, receivedAt),
         current,
       ));
     }).catch((error: unknown) => {
@@ -5676,17 +6643,15 @@ export function useThreadNavigation(
     }
     return desktopApi.onMessagingBindingsChanged(() => {
       markNavigationActivity({ refreshOnIdleResume: false });
-      scheduleRefresh();
+      const owners: FederationTarget[] = [readRendererFederationTarget() ?? { scope: "local" }];
+      invalidateNavigation(owners);
+      scheduleRefresh({ owners, invalidatedOnly: true });
     });
-  }, [desktopApi, enabled, markNavigationActivity, scheduleRefresh]);
+  }, [desktopApi, enabled, invalidateNavigation, markNavigationActivity, scheduleRefresh]);
 
   const threads = useMemo(() => {
-    const retainedKey = browseMode !== "attention" && retainedUnreadThread ? threadSummaryIdentityKey(retainedUnreadThread) : undefined;
-    const currentThreads = loadedThreadRows(state.rows).map((row) => {
-      const thread = restorePendingEnvironmentFailure(row, pendingEnvironmentFailures[threadSummaryIdentityKey(row)]);
-      return threadSummaryIdentityKey(thread) === retainedKey
-        ? { ...thread, inbox: { ...thread.inbox, inInbox: true } } : thread;
-    });
+    const currentThreads = loadedThreadRows(state.rows).map((row) =>
+      restorePendingEnvironmentFailure(row, pendingEnvironmentFailures[threadSummaryIdentityKey(row)]));
     if (!optimisticThread) {
       return currentThreads;
     }
@@ -5705,7 +6670,7 @@ export function useThreadNavigation(
     }
 
     return [optimisticThread, ...currentThreads];
-  }, [optimisticThread, pendingEnvironmentFailures, state.rows, browseMode, retainedUnreadThread]);
+  }, [optimisticThread, pendingEnvironmentFailures, state.rows]);
 
   const directories = useMemo(
     () => {
@@ -5720,7 +6685,15 @@ export function useThreadNavigation(
           }),
         ownerDirectories.map((directory) => {
           const expanded = directoryDisclosure.unpinnedExpandedByKey[directory.key];
-          return expanded === undefined ? directory : { ...directory, directoryThreadsCollapsed: !expanded };
+          const settledExpanded = directoryDisclosure.settledExpandedByKey?.[directory.key];
+          const snoozedExpanded = directoryDisclosure.snoozedExpandedByKey?.[directory.key];
+          if (expanded === undefined && settledExpanded === undefined && snoozedExpanded === undefined) return directory;
+          return {
+            ...directory,
+            ...(expanded === undefined ? {} : { directoryThreadsCollapsed: !expanded }),
+            ...(settledExpanded === undefined ? {} : { settledCollapsed: !settledExpanded }),
+            ...(snoozedExpanded === undefined ? {} : { snoozedCollapsed: !snoozedExpanded }),
+          };
         }),
       );
 
@@ -5744,6 +6717,8 @@ export function useThreadNavigation(
       state.rows,
       rendererFederationTarget,
       directoryDisclosure.unpinnedExpandedByKey,
+      directoryDisclosure.settledExpandedByKey,
+      directoryDisclosure.snoozedExpandedByKey,
     ]
   );
 
@@ -5826,6 +6801,40 @@ export function useThreadNavigation(
     initialSelectionEstablishedRef,
   ]);
   const displaySelectionKey = selectedItemKey ?? initialFallbackSelectionKey;
+  displaySelectionKeyRef.current = displaySelectionKey;
+  const launchpadError =
+    launchpadErrorState && launchpadErrorState.selectionKey === displaySelectionKey
+      ? launchpadErrorState.message
+      : undefined;
+  const setThreadExecutionModeError =
+    setThreadExecutionModeErrorState
+    && setThreadExecutionModeErrorState.selectionKey === displaySelectionKey
+      ? setThreadExecutionModeErrorState.message
+      : undefined;
+  const setThreadModelSettingsError =
+    setThreadModelSettingsErrorState
+    && setThreadModelSettingsErrorState.selectionKey === displaySelectionKey
+      ? setThreadModelSettingsErrorState.message
+      : undefined;
+  const pickDirectoryError =
+    pickDirectoryErrorState
+    && pickDirectoryErrorState.selectionKey === displaySelectionKey
+      ? pickDirectoryErrorState.message
+      : undefined;
+  useEffect(() => {
+    setLaunchpadErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setSetThreadExecutionModeErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setSetThreadModelSettingsErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setPickDirectoryErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+  }, [displaySelectionKey]);
   useEffect(() => {
     if (selectedItemKey) {
       initialSelectionEstablishedRef.current = true;
@@ -5989,8 +6998,10 @@ export function useThreadNavigation(
       setPendingWorkspaceHandoff(undefined);
     }
   }, [pendingWorkspaceHandoff, selectedThreadKey, selectedWorkspaceHandoffPending]);
+  const composerConfigurationPreview = useComposerConfigurationPreview(composerPreviews, selectedDetail.identityKey, selectedDetail.state, selectedRow);
+  const selectedThreadDetailReady = navigationSelectionAuthorizesComposer(selectedDetail.state);
   const selectedThreadConfigurationReady =
-    navigationSelectionAuthorizesComposer(selectedDetail.state)
+    selectedThreadDetailReady
     && !selectedWorkspaceHandoffPending;
   const selectedThread = useMemo(() => {
     const authoritativeThread = selectedDetail.state?.detail?.thread;
@@ -6177,31 +7188,29 @@ export function useThreadNavigation(
   }, [releaseRetainedUnreadThread, retainedUnreadThread, selectedItemKey]);
 
   // Sidebar unread state can advance independently of selected detail when an
-  // unrelated thread event refreshes the population. Mark the row's revision
-  // seen; the detail snapshot remains authoritative for thread configuration.
+  // unrelated thread event refreshes the population. Track the row's revision;
+  // the detail snapshot remains authoritative for thread configuration.
   const selectedThreadForSeen = selectedRow ?? selectedThread;
 
+  // A thread the operator just created here (a fork, or a launchpad send)
+  // starts read: like a reply, writing it was the operator's own act. Its
+  // first row revision is written once it lands. Opening an existing thread
+  // never uses this path (see the retention effect below).
   useEffect(() => {
-    const submitMarkThreadSeen = markThreadSeen;
-
     if (
       !pendingSeenThreadKey ||
       !selectedThreadForSeen ||
       pendingSeenThreadKey !== threadSummaryIdentityKey(selectedThreadForSeen) ||
-      !submitMarkThreadSeen
+      !markThreadSeen
     ) {
       return;
     }
 
-    const markThreadSeenRequest = submitMarkThreadSeen;
+    const markThreadSeenRequest = markThreadSeen;
     const threadToMarkSeen = selectedThreadForSeen;
 
     async function markSeen(): Promise<void> {
       const threadKey = threadSummaryIdentityKey(threadToMarkSeen);
-      submittedSeenUpdatedAtByThreadKeyRef.current.set(
-        threadKey,
-        threadToMarkSeen.updatedAt
-      );
 
       try {
         await markThreadSeenRequest({
@@ -6213,26 +7222,19 @@ export function useThreadNavigation(
           seenUpdatedAt: threadToMarkSeen.updatedAt,
         });
         if (mountedRef.current) {
-          const retainedThread = retainedUnreadThreadRef.current;
-          if (
-            !retainedThread ||
-            threadSummaryIdentityKey(retainedThread) !== threadKey
-          ) {
-            setState((current) => ({
-              ...current,
-              rows: markThreadSeenInLoadedRows(current.rows, {
-                backend: threadToMarkSeen.source,
-                federationTarget: threadToMarkSeen.federation?.ref.target,
-                threadId: threadToMarkSeen.id,
-                seenUpdatedAt: threadToMarkSeen.updatedAt,
-              }),
-            }));
-          }
+          setState((current) => ({
+            ...current,
+            rows: markThreadSeenInLoadedRows(current.rows, {
+              backend: threadToMarkSeen.source,
+              federationTarget: threadToMarkSeen.federation?.ref.target,
+              threadId: threadToMarkSeen.id,
+              seenUpdatedAt: threadToMarkSeen.updatedAt,
+            }),
+          }));
         }
       } catch {
-        // A selected remote thread can become unreachable between the
-        // navigation snapshot and this write. Keep its unread state intact;
-        // selecting it again will submit a fresh attempt.
+        // A remote owner can become unreachable before the new row lands.
+        // The thread then stays unread like any other.
       } finally {
         if (mountedRef.current) {
           setPendingSeenThreadKey((current) =>
@@ -6243,7 +7245,7 @@ export function useThreadNavigation(
     }
 
     void markSeen();
-  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen, submittedSeenUpdatedAtByThreadKeyRef]);
+  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen]);
 
   const refreshThreadDirectoryGitStatuses = useCallback(
     (threadKey: string): void => {
@@ -6263,54 +7265,48 @@ export function useThreadNavigation(
     [desktopApi, rendererFederationTarget],
   );
 
+  // Reading a thread never changes it while the operator is still on it, in
+  // any lens: the owner keeps it unread, so it keeps its cookie, its counts,
+  // and its place in Attention and in a filtered list. This effect only
+  // records the newest unread revision shown here while the window is
+  // foreground and the thread view visible; leaving the thread writes that
+  // revision (`releaseRetainedUnreadThread`). Replying and Mark Read still
+  // write at once (`markThreadsSeen`).
   useEffect(() => {
     if (
       !selectedThreadForSeen ||
-      selectedThreadForSeen.inbox.reason !== "updated-since-seen" ||
       !viewForeground ||
       !threadViewVisible ||
-      // The Attention lens is a work queue: opening something to look at it
-      // must not silently empty the queue. Only a reply clears unread there
-      // (see `markThreadsSeen`, called from the composer on a sent turn).
-      browseMode === "attention"
+      (!selectedThreadForSeen.inbox.inInbox
+        && !isThreadWoken(selectedThreadForSeen, snoozeClockNow))
     ) {
       return;
     }
 
     const threadKey = threadSummaryIdentityKey(selectedThreadForSeen);
+    // An automatic selection (launch restore, the fallback after an archive)
+    // was never opened by the operator, so leaving it reads nothing.
     if (!manuallySelectedThreadKeysRef.current.has(threadKey)) {
       return;
     }
-    const retainedThreadKey = retainedUnreadThread
-      ? threadSummaryIdentityKey(retainedUnreadThread)
-      : undefined;
-
-    if (
-      retainedThreadKey === threadKey &&
-      retainedUnreadThread?.updatedAt !== selectedThreadForSeen.updatedAt
-    ) {
-      setRetainedUnreadThread(selectedThreadForSeen);
-    }
-
-    if (
-      pendingSeenThreadKey === threadKey ||
-      selectedThreadForSeen.inbox.lastSeenUpdatedAt === selectedThreadForSeen.updatedAt ||
-      submittedSeenUpdatedAtByThreadKeyRef.current.get(threadKey) ===
-        selectedThreadForSeen.updatedAt
-    ) {
+    if (selectedItemKeyRef.current !== threadKey) {
       return;
     }
 
-    setPendingSeenThreadKey(threadKey);
+    setRetainedUnreadThread((current) =>
+      current
+        && threadSummaryIdentityKey(current) === threadKey
+        && current.updatedAt === selectedThreadForSeen.updatedAt
+        && current.snoozedUntil === selectedThreadForSeen.snoozedUntil
+        ? current
+        : selectedThreadForSeen
+    );
   }, [
-    browseMode,
-    pendingSeenThreadKey,
-    retainedUnreadThread,
     selectedThreadForSeen,
+    snoozeClockNow,
     threadViewVisible,
     viewForeground,
     manuallySelectedThreadKeysRef,
-    submittedSeenUpdatedAtByThreadKeyRef,
   ]);
 
   const selectThread = useCallback((thread: NavigationThreadSummary): void => {
@@ -6324,30 +7320,19 @@ export function useThreadNavigation(
     setSetThreadExecutionModeError(undefined);
     setSetThreadModelSettingsError(undefined);
     setSelectedItemKey(threadKey);
-    // Focusing a thread from the Attention work queue must not empty the
-    // queue — only a reply does. Every other lens marks seen on focus.
-    //
-    // `retainedUnreadThread` is skipped along with it, and deliberately: it
-    // holds the cookie visible on a thread that HAS been marked seen and then
-    // clears it on the way out (`releaseRetainedUnreadThread`). With nothing
-    // marked seen here, retaining would do no work on arrival and would clear
-    // the thread on departure — the exact behavior this lens exists to avoid.
-    //
-    // Scoped to these two statements rather than an early return, so that
-    // anything added to the end of this function later still runs in every
-    // lens.
-    if (browseMode !== "attention") {
-      setPendingSeenThreadKey(threadKey);
-      if (thread.inbox.inInbox && thread.inbox.reason === "updated-since-seen") {
-        setRetainedUnreadThread(thread);
-      }
+    // The operator opened it, so this window is showing it: leaving will read
+    // the revision they opened. The retention effect advances that revision
+    // only while the window stays foreground and the thread view visible.
+    if (thread.inbox.inInbox || isThreadWoken(thread, snoozeClockNow)) {
+      retainedUnreadThreadRef.current = thread;
+      setRetainedUnreadThread(thread);
     }
   }, [
-    browseMode,
     refreshThreadDirectoryGitStatuses,
     releaseRetainedUnreadThread,
     manuallySelectedThreadKeysRef,
     setSelectedItemKey,
+    snoozeClockNow,
   ]);
 
   const markThreadsSeen = useCallback(
@@ -6358,7 +7343,7 @@ export function useThreadNavigation(
 
       const unreadThreadsByKey = new Map<string, NavigationThreadSummary>();
       for (const thread of candidateThreads) {
-        if (!thread.inbox.inInbox) {
+        if (!thread.inbox.inInbox && !isThreadWoken(thread, snoozeClockNow)) {
           continue;
         }
         unreadThreadsByKey.set(
@@ -6369,13 +7354,6 @@ export function useThreadNavigation(
       const unreadThreads = [...unreadThreadsByKey.values()];
       if (unreadThreads.length === 0) {
         return;
-      }
-
-      for (const thread of unreadThreads) {
-        submittedSeenUpdatedAtByThreadKeyRef.current.set(
-          threadSummaryIdentityKey(thread),
-          thread.updatedAt,
-        );
       }
 
       const results = await Promise.allSettled(
@@ -6409,6 +7387,20 @@ export function useThreadNavigation(
         threadId: thread.id,
         seenUpdatedAt: thread.updatedAt,
       }));
+      const seenReads = snapshotReadSequences();
+      const seenAt = Date.now();
+      for (const thread of markedThreads) {
+        optimisticOverlayRef.current?.recordEventPatch(
+          threadSummaryIdentityKey(thread),
+          {
+            field: "seen",
+            inInbox: false,
+            seenUpdatedAt: thread.updatedAt,
+            lastSeenAt: Math.max(seenAt, thread.snoozedUntil ?? 0),
+          },
+          seenReads,
+        );
+      }
       setState((current) => ({
         ...current,
         rows: markThreadsSeenInLoadedRows(current.rows, seenThreads),
@@ -6428,8 +7420,10 @@ export function useThreadNavigation(
         current && markedThreadKeys.has(current) ? undefined : current,
       );
     },
-    [markThreadSeen, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, snapshotReadSequences, snoozeClockNow],
   );
+
+  markThreadsSeenRef.current = markThreadsSeen;
 
   const markThreadUnread = useCallback(
     async (thread: NavigationThreadSummary): Promise<void> => {
@@ -6439,6 +7433,20 @@ export function useThreadNavigation(
 
       const threadKey = threadSummaryIdentityKey(thread);
       const seenUpdatedAt = Math.max(0, thread.updatedAt - 1);
+      // Stop holding the thread before the write: leaving it while this
+      // request is in flight must not send a read that lands after it.
+      manuallySelectedThreadKeysRef.current.delete(threadKey);
+      if (
+        retainedUnreadThreadRef.current
+        && threadSummaryIdentityKey(retainedUnreadThreadRef.current) === threadKey
+      ) {
+        retainedUnreadThreadRef.current = undefined;
+      }
+      setRetainedUnreadThread((current) =>
+        current && threadSummaryIdentityKey(current) === threadKey
+          ? undefined
+          : current,
+      );
       await markThreadSeen({
         backend: thread.source,
         ...(thread.federation?.ref.target
@@ -6451,15 +7459,13 @@ export function useThreadNavigation(
         return;
       }
 
-      manuallySelectedThreadKeysRef.current.delete(threadKey);
-      submittedSeenUpdatedAtByThreadKeyRef.current.delete(threadKey);
       setPendingSeenThreadKey((current) =>
         current === threadKey ? undefined : current,
       );
-      setRetainedUnreadThread((current) =>
-        current && threadSummaryIdentityKey(current) === threadKey
-          ? undefined
-          : current,
+      optimisticOverlayRef.current?.recordEventPatch(
+        threadKey,
+        { field: "seen", inInbox: true, seenUpdatedAt },
+        snapshotReadSequences(),
       );
       setState((current) => ({
         ...current,
@@ -6471,7 +7477,7 @@ export function useThreadNavigation(
         }),
       }));
     },
-    [markThreadSeen, manuallySelectedThreadKeysRef, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, manuallySelectedThreadKeysRef, snapshotReadSequences],
   );
 
   const showThread = useCallback(
@@ -6538,10 +7544,18 @@ export function useThreadNavigation(
       return;
     }
     const creation = pendingLaunchpadCreationsRef.current.get(selectionKey);
-    if (!creation) return;
+    if (!creation) {
+      const landed = landingLaunchpadRows.find((row) => row.selectionKey === selectionKey)?.threadKey;
+      const ref = landed ? navigationIdentityFromThreadKey(landed, rendererFederationTarget) : undefined;
+      if (ref) void showThread({
+        backend: ref.backend, threadId: ref.threadId,
+        federationTarget: ref.ownerInstanceId ? { scope: "remote", instanceId: ref.ownerInstanceId } : undefined,
+      }).catch((error: unknown) => console.warn("Opening a newly created thread failed.", error));
+      return;
+    }
     if (creation.federatedSession) setFederatedLaunchpad(creation.federatedSession);
     setSelectedItemKey(creation.selectionKey);
-  }, [pendingThreadStartRowList, setFederatedLaunchpad, setSelectedItemKey]);
+  }, [landingLaunchpadRows, pendingThreadStartRowList, rendererFederationTarget, setFederatedLaunchpad, setSelectedItemKey, showThread]);
 
   const createThread = useCallback(
     async (
@@ -6771,6 +7785,7 @@ export function useThreadNavigation(
       target: readRendererFederationTarget(),
       signal: actionAbortControllerRef.current.signal,
       includeWorkspaceConfiguration: true,
+      workspaceDirectoryScope: "primary",
     });
     const primary = getThreadPrimaryDirectory(detail.thread);
     const status = detail.workspaceDirectories?.find(
@@ -7052,6 +8067,7 @@ export function useThreadNavigation(
         };
         if (desktopApi.updateDirectoryLaunchpad) {
           const updated = await desktopApi.updateDirectoryLaunchpad({
+            federationTarget,
             directoryKey,
             patch,
           });
@@ -7129,6 +8145,7 @@ export function useThreadNavigation(
     async (
       parent: NavigationThreadSummary,
       mode: ThreadWorkspaceMode,
+      target?: ThreadForkTurnTarget,
     ): Promise<boolean> => {
       if (!forkThreadRequest) {
         setCreateThreadError("Desktop bridge is missing forkThread().");
@@ -7184,6 +8201,8 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
+          ...(target?.lastTurnId ? { lastTurnId: target.lastTurnId } : {}),
           ...(pendingForkEnvironmentSetup
             ? {
                 codexEnvironmentSetupProgressKey:
@@ -7216,6 +8235,7 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
           gitBranch:
             response.gitBranch ??
             (response.workMode === "worktree"
@@ -7332,7 +8352,6 @@ export function useThreadNavigation(
           directoryPath: directory.path,
           ...(directory.gitStatus ? { gitStatus: directory.gitStatus } : {}),
           currentBranch: directory.gitStatus?.currentBranch,
-          preferredBackend: directory.launchpad?.backend,
         });
         if (federatedLaunchpadOpenRevisionRef.current !== openRevision) {
           return;
@@ -7462,10 +8481,33 @@ export function useThreadNavigation(
           localDirectory.kind === "workspace"
             ? pickOwnerWorkspaceDirectory(ownerDirectories)
             : findPeerCounterpartDirectory(localDirectory, ownerDirectories),
-        `${targetLabel ?? target.instanceId} has no project named ${localDirectory.label}.`,
+        `${targetLabel ?? "The remote peer"} has no project named ${localDirectory.label}.`,
       );
     },
     [openFederatedLaunchpadFromOwnerIndex],
+  );
+
+  const openRegisteredFederatedProject = useCallback(
+    async (target: FederationRemoteTarget, project: import("@pwragent/shared/contracts/remote-projects").RegisteredRemoteProject) => {
+      const revision = ++federatedLaunchpadOpenRevisionRef.current;
+      await openFederatedDirectoryLaunchpad(target, {
+        key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath,
+        kind: "directory",
+      }, undefined, revision);
+      if (federatedLaunchpadOpenRevisionRef.current !== revision || !desktopApi?.getNavigationQueryPage) return;
+      const read = federatedDirectoryIndexes.begin(target.instanceId);
+      void readOwnerDirectoryIndex(target, `workspace-launchpad:${attentionViewId}:${revision}`,
+        () => federatedLaunchpadOpenRevisionRef.current !== revision).then((directories) => {
+        if (federatedLaunchpadOpenRevisionRef.current !== revision) return;
+        federatedDirectoryIndexes.record(read, directories);
+        setFederatedLaunchpad((current) => current && federationTargetsEqual(current.target, target)
+          && current.directory.key === project.directoryKey ? {
+            ...current,
+            directories: upsertLaunchpadDirectory(directories, current.launchpad),
+          } : current);
+      }).catch(() => { /* The registered project is already open. */ });
+    },
+    [attentionViewId, desktopApi, federatedDirectoryIndexes, openFederatedDirectoryLaunchpad, readOwnerDirectoryIndex, setFederatedLaunchpad],
   );
 
   const federatedTargetHasProject = useCallback(
@@ -7543,7 +8585,7 @@ export function useThreadNavigation(
         );
         if (!cached) {
           setLaunchpadError(
-            `${options.targetLabel ?? target.instanceId} is offline. Try again when it reconnects.`,
+            `${options.targetLabel ?? "The remote peer"} is offline. Try again when it reconnects.`,
           );
           return;
         }
@@ -7571,12 +8613,13 @@ export function useThreadNavigation(
     async (
       directory: NavigationDirectorySummary,
       preferredBackend?: AppServerBackendKind
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       if (!desktopApi?.ensureDirectoryLaunchpad) {
         setLaunchpadError("Desktop bridge is missing ensureDirectoryLaunchpad().");
-        return;
+        return false;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       setCreateThreadError(undefined);
       setArchiveThreadError(undefined);
@@ -7615,11 +8658,15 @@ export function useThreadNavigation(
           ),
         }));
         setSelectedItemKey(buildLaunchpadSelectionKey(directory.key));
+        return true;
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
+        return false;
       }
     },
-    [desktopApi, rendererFederationTarget, setLocalLaunchpads, setSelectedItemKey]
+    [desktopApi, rendererFederationTarget, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, setSetThreadExecutionModeError, setSetThreadModelSettingsError]
   );
 
   // Switch the composer to the directory-less "workspace" launchpad. Backs the
@@ -7633,11 +8680,16 @@ export function useThreadNavigation(
         (directory) => directory.kind === "workspace"
       );
       await openDirectoryLaunchpad(
-        workspaceDirectory ?? {
-          key: ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
-          kind: "workspace",
-          label: ROOT_NEW_THREAD_WORKSPACE_LABEL,
-        },
+        workspaceDirectory
+          ? {
+              ...workspaceDirectory,
+              label: formatDirectoryDisplayLabel(workspaceDirectory) ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
+            }
+          : {
+              key: ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
+              kind: "workspace",
+              label: ROOT_NEW_THREAD_WORKSPACE_LABEL,
+            },
         preferredBackend
       );
     },
@@ -7671,7 +8723,9 @@ export function useThreadNavigation(
         }
         return {
           directoryKey: directory.key,
-          open: () => openDirectoryLaunchpad(directory),
+          open: async () => {
+            await openDirectoryLaunchpad(directory);
+          },
         };
       }
       if (!desktopApi?.getNavigationQueryPage) {
@@ -7695,7 +8749,7 @@ export function useThreadNavigation(
           ? pickOwnerWorkspaceDirectory(ownerDirectories)
           : findPeerCounterpartDirectory(project, ownerDirectories);
         if (!directory) {
-          throw new Error(`${targetLabel ?? instanceId} has no project named ${project.label}.`);
+          throw new Error(`${targetLabel ?? "The remote peer"} has no project named ${project.label}.`);
         }
         return {
           directoryKey: directory.key,
@@ -7913,6 +8967,7 @@ export function useThreadNavigation(
       return;
     }
 
+    const selectionAtStart = displaySelectionKeyRef.current;
     setPickDirectoryError(undefined);
     setPickingDirectory(true);
     try {
@@ -7927,14 +8982,18 @@ export function useThreadNavigation(
         preferredBackend: selectedThread.source,
       });
       if (!result.ok) {
-        setPickDirectoryError(result.message);
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setPickDirectoryError(result.message);
+        }
         return;
       }
       await refresh(buildThreadIdentityKey(selectedThread.source, selectedThread.id));
     } catch (error) {
-      setPickDirectoryError(
-        error instanceof Error ? error.message : String(error),
-      );
+      if (displaySelectionKeyRef.current === selectionAtStart) {
+        setPickDirectoryError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     } finally {
       setPickingDirectory(false);
     }
@@ -8006,9 +9065,10 @@ export function useThreadNavigation(
   const updateDirectoryLaunchpad = useCallback(
     async (
       directoryKey: string,
-      patch: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
+      changes: Parameters<NonNullable<DesktopApi["updateDirectoryLaunchpad"]>>[0]["patch"],
       options?: {
         stickySettingsChanged?: boolean;
+        explicitModelSelection?: boolean;
         /**
          * Whose draft this is. A pinned peer's draft and this window's own
          * draft can share a directory key, so the key alone picks whichever
@@ -8022,13 +9082,16 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
-      const owner = options?.owner;
+      const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
+      const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a
       // remote window, where main fills the owner in.
       const ownsWindowDraft = owner !== undefined && (
         owner.scope === "local"
         || federationTargetsEqual(owner, rendererFederationTarget)
+        || Boolean(draftOwner && federationTargetsEqual(owner, draftOwner))
       );
       const federatedSelection =
         activeFederatedLaunchpad
@@ -8037,6 +9100,20 @@ export function useThreadNavigation(
         && (!owner || federationTargetsEqual(owner, activeFederatedLaunchpad.target))
           ? activeFederatedLaunchpad
           : undefined;
+      // Carry the same edit identity in optimistic state and the eventual owner write,
+      // sourcing `syncedOwnerSettingsKey` only from the matching target's draft.
+      const syncedOwnerSettingsKey = federatedSelection
+        ? federatedSelection.launchpad.syncedOwnerSettingsKey
+        : ownsWindowDraft || !owner
+          ? localLaunchpadsRef.current[directoryKey]?.syncedOwnerSettingsKey
+          : undefined;
+      const patch = {
+        ...(syncedOwnerSettingsKey !== undefined && !("syncedOwnerSettingsKey" in changes)
+          ? { syncedOwnerSettingsKey }
+          : {}),
+        ...changes,
+        draftEditId: crypto.randomUUID(),
+      };
       if (owner?.scope === "remote" && !ownsWindowDraft && !federatedSelection) {
         // A peer's draft this window no longer shows: save it, change nothing
         // on screen.
@@ -8046,9 +9123,10 @@ export function useThreadNavigation(
             directoryKey,
             patch,
             stickySettingsChanged: options?.stickySettingsChanged,
+            explicitModelSelection: options?.explicitModelSelection,
           });
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          console.warn("Failed to save off-screen peer launchpad draft:", error);
         }
         return;
       }
@@ -8058,15 +9136,16 @@ export function useThreadNavigation(
       const revision =
         (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) ?? 0) + 1;
       launchpadUpdateRevisionRef.current.set(launchpadUpdateKey, revision);
+      const draftTarget = federatedSelection?.target ?? owner ?? rendererFederationTarget;
+      const rememberModelSettings = options?.explicitModelSelection && draftTarget?.scope === "remote";
+      const applyDraftPatch = (launchpad: NavigationLaunchpadDraft) =>
+        applyLaunchpadDraftSettingsPatch(launchpad, patch, rememberModelSettings);
 
       if (federatedSelection) {
         const applyFederatedPatch = (
           launchpad: NavigationLaunchpadDraft,
         ): NavigationLaunchpadDraft => ({
-          ...applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDraft>(
-            launchpad,
-            patch,
-          ),
+          ...applyDraftPatch(launchpad),
           directoryKey,
           federationTarget: federatedSelection.target,
           updatedAt: Date.now(),
@@ -8088,6 +9167,7 @@ export function useThreadNavigation(
             directoryKey,
             patch,
             stickySettingsChanged: options?.stickySettingsChanged,
+            explicitModelSelection: options?.explicitModelSelection,
           });
           if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
             return;
@@ -8116,7 +9196,9 @@ export function useThreadNavigation(
           if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
             return;
           }
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
         }
         return;
       }
@@ -8135,10 +9217,7 @@ export function useThreadNavigation(
           rows: applyLaunchpadUpdate(
             currentResponse,
             {
-              ...applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDraft>(
-                currentLaunchpad,
-                patch,
-              ),
+              ...applyDraftPatch(currentLaunchpad),
               directoryKey,
               updatedAt: Date.now(),
             },
@@ -8154,10 +9233,7 @@ export function useThreadNavigation(
         return {
           ...current,
           [directoryKey]: {
-            ...applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDraft>(
-              currentLaunchpad,
-              patch,
-            ),
+            ...applyDraftPatch(currentLaunchpad),
             directoryKey,
             updatedAt: Date.now(),
           },
@@ -8166,10 +9242,7 @@ export function useThreadNavigation(
       const pendingPickedLaunchpad = pendingPickedLaunchpadRef.current.get(directoryKey);
       if (pendingPickedLaunchpad) {
         pendingPickedLaunchpadRef.current.set(directoryKey, {
-          ...applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDraft>(
-            pendingPickedLaunchpad,
-            patch,
-          ),
+          ...applyDraftPatch(pendingPickedLaunchpad),
           directoryKey,
           updatedAt: Date.now(),
         });
@@ -8177,9 +9250,11 @@ export function useThreadNavigation(
 
       try {
         const response = await desktopApi.updateDirectoryLaunchpad({
+          ...(draftTarget?.scope === "remote" ? { federationTarget: draftTarget } : {}),
           directoryKey,
           patch,
           stickySettingsChanged: options?.stickySettingsChanged,
+          explicitModelSelection: options?.explicitModelSelection,
         });
         if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
           return;
@@ -8193,8 +9268,7 @@ export function useThreadNavigation(
                   response.launchpad,
                   patch,
                   {
-                    preserveOwnerCodexEnvironmentMetadata:
-                      isRendererFederationWindow,
+                    preserveOwnerCodexEnvironmentMetadata: draftTarget?.scope === "remote",
                   },
                 ),
               }
@@ -8211,8 +9285,7 @@ export function useThreadNavigation(
               response.launchpad,
               patch,
               {
-                preserveOwnerCodexEnvironmentMetadata:
-                  isRendererFederationWindow,
+                preserveOwnerCodexEnvironmentMetadata: draftTarget?.scope === "remote",
               },
             ),
             response.defaults
@@ -8228,8 +9301,7 @@ export function useThreadNavigation(
               response.launchpad,
               patch,
               {
-                preserveOwnerCodexEnvironmentMetadata:
-                  isRendererFederationWindow,
+                preserveOwnerCodexEnvironmentMetadata: draftTarget?.scope === "remote",
               },
             ),
           );
@@ -8238,10 +9310,12 @@ export function useThreadNavigation(
         if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
           return;
         }
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
-    [activeFederatedLaunchpad, desktopApi, isRendererFederationWindow, rendererFederationTarget, setFederatedLaunchpad, setLocalLaunchpads]
+    [activeFederatedLaunchpad, desktopApi, rendererFederationTarget, setFederatedLaunchpad, setLaunchpadError, setLocalLaunchpads]
   );
 
   const resetDirectoryLaunchpad = useCallback(
@@ -8251,6 +9325,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
 
       try {
@@ -8307,7 +9382,9 @@ export function useThreadNavigation(
             : current
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [
@@ -8318,6 +9395,7 @@ export function useThreadNavigation(
       state.rows,
       threads,
       setFederatedLaunchpad,
+      setLaunchpadError,
       setLocalLaunchpads,
       setSelectedItemKey,
     ]
@@ -8325,10 +9403,14 @@ export function useThreadNavigation(
 
   const markDirectoriesSeen = useCallback(async (directoryKeys: string[]): Promise<void> => {
     onThreadActionErrorRef.current?.({ kind: "mark-directory-read", message: undefined });
+    const displayed = stateRef.current.rows?.directoryRows;
     try {
       if (!desktopApi?.markNavigationDirectorySeen) throw new Error("Upgrade this instance to mark directory membership read on its owner.");
       for (const directoryKey of new Set(directoryKeys)) {
-        await desktopApi.markNavigationDirectorySeen({ directoryKey, federationTarget: readRendererFederationTarget() });
+        const displayedMembershipRevision = displayed?.get(directoryKey)?.ownerMembershipRevision;
+        await desktopApi.markNavigationDirectorySeen({ directoryKey, federationTarget: readRendererFederationTarget(),
+          ...(displayedMembershipRevision !== undefined ? { displayedMembershipRevision } : {}),
+        });
       }
       await refresh();
     } catch (error) {
@@ -8339,15 +9421,21 @@ export function useThreadNavigation(
   const archiveDirectories = useCallback(async (directoryKeys: string[]): Promise<void> => {
     setArchiveThreadError(undefined);
     setArchiveThreadNotice(undefined);
+    const displayed = stateRef.current.rows?.directoryRows;
     const failures: string[] = [];
     for (const directoryKey of new Set(directoryKeys)) {
       try {
         if (!desktopApi?.removeNavigationDirectory) throw new Error("Upgrade this instance to archive projects through owner navigation.");
+        const displayedMembershipRevision = displayed?.get(directoryKey)?.ownerMembershipRevision;
         const response = await desktopApi.removeNavigationDirectory({
           directoryKey, archiveThreads: true, federationTarget: readRendererFederationTarget(),
+          ...(displayedMembershipRevision !== undefined ? { displayedMembershipRevision } : {}),
         });
         const notice = formatArchiveCleanupNotice(response.cleanup ?? []);
         if (notice) setArchiveThreadNotice(notice);
+        if (response.skippedBusy) {
+          failures.push(`${directoryKey.replace(/^directory:/, "")}: ${archiveSkippedBusyText(response.skippedBusy)}`);
+        }
         if (!directoryKey.startsWith("directory:") || response.registrationRetained) continue;
         updateRemovedDirectoryKey(directoryKey, true);
         setLocalLaunchpads((current) => {
@@ -8385,6 +9473,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       try {
         await desktopApi.removeNavigationDirectory({
@@ -8419,11 +9508,13 @@ export function useThreadNavigation(
           current === buildLaunchpadSelectionKey(directoryKey) ? undefined : current,
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
         await refresh();
       }
     },
-    [desktopApi, directories, refresh, invalidateNavigation, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
+    [desktopApi, directories, refresh, invalidateNavigation, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
   );
 
   const materializeDirectoryLaunchpad = useCallback(
@@ -8441,10 +9532,12 @@ export function useThreadNavigation(
       ) => void,
     ): Promise<void> => {
       if (!desktopApi?.materializeDirectoryLaunchpad) {
-        setLaunchpadError("Desktop bridge is missing materializeDirectoryLaunchpad().");
-        return;
+        const message = "Desktop bridge is missing materializeDirectoryLaunchpad().";
+        setLaunchpadError(message);
+        throw new Error(message);
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       let selectionKeyAtMaterializationStart = selectedItemKeyRef.current;
       const federatedSelection =
         activeFederatedLaunchpad
@@ -8454,10 +9547,15 @@ export function useThreadNavigation(
       const directory = federatedSelection?.directory
         ?? directories.find((candidate) => candidate.key === directoryKey);
       let launchpad = federatedSelection?.launchpad ?? directory?.launchpad;
-      let initialConfiguration: Awaited<ReturnType<NonNullable<DesktopApi["getNavigationLaunchpadConfig"]>>> | undefined;
+      const target = federatedSelection?.target ?? launchpad?.federationTarget ?? rendererFederationTarget;
+      let initialConfiguration = launchpadConfiguration.ready
+        && launchpadConfiguration.value?.directoryKey === directoryKey
+        && federationTargetsEqual(rendererFederationTarget, target)
+        ? launchpadConfiguration.value
+        : undefined;
       if (!launchpad && directory?.launchpadPresent && desktopApi.getNavigationLaunchpadConfig) {
         try {
-          initialConfiguration = await desktopApi.getNavigationLaunchpadConfig({ protocol: 2, directoryKey,
+          initialConfiguration ??= await desktopApi.getNavigationLaunchpadConfig({ protocol: 2, directoryKey,
             federationTarget: federatedSelection?.target ?? rendererFederationTarget });
           if (initialConfiguration.protocol !== 2 || initialConfiguration.unchanged
             || initialConfiguration.directoryKey !== directoryKey || !initialConfiguration.defaults) {
@@ -8470,13 +9568,16 @@ export function useThreadNavigation(
           if (initialConfiguration.launchpad) launchpad = { ...initialConfiguration.launchpad,
             prompt: saved?.draft ?? "", imageAttachments: saved?.imageAttachments, fileAttachments: saved?.fileAttachments };
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
           throw error;
         }
       }
       if (!launchpad) {
-        setLaunchpadError(`No launchpad found for ${directoryKey}.`);
-        return;
+        const message = `No launchpad found for ${directoryKey}.`;
+        setLaunchpadError(message);
+        throw new Error(message);
       }
 
       setLaunchpadError(undefined);
@@ -8616,6 +9717,10 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.observedAt !== undefined ? { ownerClockOffsetMs: Date.now() - startup.observedAt } : {}),
+              ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
+                startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
+              ) } : {}),
               setupProgress: startup.setupProgress
                 ? applyLaunchpadEnvironmentSetupProgress(current.setupProgress, startup.setupProgress)
                 : current.setupProgress,
@@ -8649,7 +9754,20 @@ export function useThreadNavigation(
           } });
         } catch (error) {
           if (!(error instanceof LaunchpadStartupCancelledError)) {
-            setLaunchpadError(error instanceof Error ? error.message : String(error));
+            const targetSelectionKey =
+              releasesLaunchpad && selectedItemKeyRef.current === launchpadSelectionKey
+                ? editableSelectionKey
+                : displaySelectionKeyRef.current;
+            if (
+              selectedItemKeyRef.current === launchpadSelectionKey
+              || selectedItemKeyRef.current === editableSelectionKey
+              || selectedItemKeyRef.current === undefined
+            ) {
+              setLaunchpadError(
+                error instanceof Error ? error.message : String(error),
+                targetSelectionKey,
+              );
+            }
           }
           throw error;
         }
@@ -8767,6 +9885,7 @@ export function useThreadNavigation(
           pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
             ...landing,
             threadKey: nextThreadKey,
+            awaitingCollection: true,
           });
           setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         }
@@ -8788,18 +9907,16 @@ export function useThreadNavigation(
         );
         if (shouldSelectMaterializedThread) {
           selectedItemKeyRef.current = nextThreadKey;
+          displaySelectionKeyRef.current = nextThreadKey;
           setSelectedItemKey(nextThreadKey);
-          setPendingSeenThreadKey(nextThreadKey);
+          if (response.turnId && !response.turnStartFailure) setPendingSeenThreadKey(nextThreadKey);
         }
         let localDraftResetFailure: string | undefined;
         let remotePinFailure: string | undefined;
         if (federationTarget && desktopApi.resetDirectoryLaunchpad) {
           try {
-            // Remote launchpads are composed and persisted on the viewer, then
-            // sent in full to the owning instance for materialization. The owner
-            // clears its overlay row as part of that operation, but it cannot
-            // clear the viewer's local copy. Clear its submitted input after
-            // success while retaining the project's environment selection.
+            // The viewer owns this draft. Clear its submitted input after the
+            // owner creates the thread, retaining the project's environment.
             await desktopApi.resetDirectoryLaunchpad({
               federationTarget,
               directoryKey,
@@ -8859,18 +9976,26 @@ export function useThreadNavigation(
           );
         }
         const skillProfileFailure = response.codexSkillProfilePersistenceFailure;
+        const postMaterializationError =
+          skillProfileFailure
+            ? undefined
+            : response.turnStartFailure
+              ? response.turnStartFailure.message
+              : response.autoPinFailure
+                ? response.autoPinFailure.message
+                : remotePinFailure
+                  ? `Thread started, but its remote pin could not be saved: ${remotePinFailure}`
+                  : localDraftResetFailure
+                    ? `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`
+                    : undefined;
         if (skillProfileFailure) {
           publishThreadActionError("save-skill-profile", skillProfileFailure.message);
-        } else if (response.turnStartFailure) {
-          setLaunchpadError(response.turnStartFailure.message);
-        } else if (response.autoPinFailure) {
-          setLaunchpadError(response.autoPinFailure.message);
-        } else if (remotePinFailure) {
-          setLaunchpadError(`Thread started, but its remote pin could not be saved: ${remotePinFailure}`);
-        } else if (localDraftResetFailure) {
-          setLaunchpadError(
-            `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`,
-          );
+        } else if (
+          postMaterializationError !== undefined
+          && shouldSelectMaterializedThread
+          && displaySelectionKeyRef.current === nextThreadKey
+        ) {
+          setLaunchpadError(postMaterializationError, nextThreadKey);
         }
         // Link composer `@`-referenced directories to the just-created
         // thread before the refresh below so the snapshot comes back with
@@ -8921,13 +10046,22 @@ export function useThreadNavigation(
             { invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "action/materialize-launchpad" },
           );
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (shouldSelectMaterializedThread && displaySelectionKeyRef.current === nextThreadKey) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error), nextThreadKey);
+          }
         }
-        if (skillProfileFailure) {
-          // The thread exists, but the composer still owns its unsent draft.
-          throw new LaunchpadSkillProfilePersistenceError(skillProfileFailure.message);
+        const firstTurnFailure = skillProfileFailure ?? response.turnStartFailure;
+        if (firstTurnFailure) {
+          // Keep the created thread selected and return the unsent draft to its composer.
+          throw new LaunchpadFirstTurnError(firstTurnFailure.message,
+            buildThreadComposerScopeKey(response.backend, response.threadId, federationTarget));
         }
       } finally {
+        const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
+        if (materialized && landing?.threadKey) {
+          const landedAt = performance.now();
+          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined, landedAt }]);
+        }
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         if (releasesLaunchpad && !materialized) {
@@ -8949,7 +10083,7 @@ export function useThreadNavigation(
         }
       }
     },
-    [draftStore, rendererFederationTarget,
+    [draftStore, rendererFederationTarget, launchpadConfiguration.ready, launchpadConfiguration.value,
       refreshNavigation,
       activeFederatedLaunchpad,
       localFederationInstanceId,
@@ -9114,6 +10248,76 @@ export function useThreadNavigation(
     setSelectedItemKey,
   ]);
 
+  /**
+   * The reporter for an archive of several threads that brought none of its
+   * own. A thread's cleanup result is counted instead of raising, clearing
+   * and replacing a notice per thread, which strobed while a bulk archive's
+   * cleanups finished. `finish` ends archiving; the counts show once every
+   * cleanup the action started has reported.
+   */
+  const startArchiveActionSummary = useCallback(() => {
+    setArchiveThreadError(undefined);
+    setArchiveThreadNotice(undefined);
+    resetLockedArchiveWorktrees();
+    const summary = new ArchiveActionSummary((ref) =>
+      resolveBackgroundCleanupThread(ref, loadedThreadRows(stateRef.current.rows), readRendererFederationTarget()));
+    const notArchived: Array<{ message: string; context: ThreadActionErrorContext }> = [];
+    // This action's own, so another archive's reset cannot drop them before
+    // the action offers Unlock and Remove.
+    const locked: Array<Parameters<typeof collectLockedWorktrees>> = [];
+    const describe = (thread: ArchiveBatchThread, cleanup: readonly ArchiveThreadCleanupResult[]) => {
+      const federationTarget = thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget();
+      const isLocked = (item: ArchiveThreadCleanupResult) => Boolean(item.kept) && !item.removedWorktree;
+      if (cleanup.some(isLocked)) {
+        locked.push([cleanup, { backend: thread.source, threadId: thread.id,
+          ...(thread.title ? { threadTitle: thread.title } : {}), ...(federationTarget ? { federationTarget } : {}) }]);
+      }
+      // The locked-worktree notice reports those; the summary would repeat them.
+      return { backend: thread.source, threadId: thread.id, cleanup: cleanup.filter((item) => !isLocked(item)),
+        ...(thread.title ? { threadTitle: thread.title } : {}),
+        context: threadActionErrorContext(thread, federationTarget) };
+    };
+    const report = (): void => {
+      if (!summary.settled) return;
+      const notice = summary.takeNotice();
+      if (!notice && !locked.length) return;
+      if (notice) setArchiveCleanupSummaryNotice(notice);
+      for (const [cleanup, owner] of locked.splice(0)) collectLockedWorktrees(cleanup, owner);
+      showCollectedLockedArchiveWorktrees();
+    };
+    const reporter: ArchiveBatchReporter = {
+      archived: (thread, result) => {
+        summary.archived(result.key, { ...describe(thread, result.cleanup), cleanupPending: result.cleanupPending });
+        report();
+      },
+      cleanupCompleted: (key, completion) => {
+        summary.cleanupCompleted(key, { ...describe(completion.thread, completion.cleanup),
+          ...(completion.error ? { error: completion.error } : {}) });
+        report();
+      },
+      failed: (thread, message) => {
+        notArchived.push({ message, context: threadActionErrorContext(thread,
+          thread.federationTarget ?? thread.federation?.ref.target ?? readRendererFederationTarget()) });
+      },
+      cleanupAbandoned: (key) => {
+        summary.cleanupAbandoned(key);
+        report();
+      },
+    };
+    const finish = (): void => {
+      summary.finishArchiving();
+      const [first] = notArchived;
+      if (notArchived.length === 1 && first) setArchiveThreadError({ message: first.message, ...first.context });
+      else if (first) {
+        // The notice links the first thread that was not archived.
+        setArchiveThreadError({ ...first.context, message: [`${notArchived.length} threads were not archived.`,
+          ...notArchived.map(({ message, context }) => `${context.threadLink?.title ?? "Thread"}: ${message}`)].join("\n") });
+      }
+      report();
+    };
+    return { reporter, finish };
+  }, [collectLockedWorktrees, resetLockedArchiveWorktrees, showCollectedLockedArchiveWorktrees]);
+
   const archiveThread = useCallback(
     async (
       thread: NavigationThreadSummary,
@@ -9122,6 +10326,16 @@ export function useThreadNavigation(
     ): Promise<ArchivedThreadRef[]> => {
       if (!archiveThreadRequest) {
         setArchiveThreadError({ message: "Desktop bridge is missing archiveThread().",
+          ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
+        return [];
+      }
+      // A working thread stays, and the notice says why; the owner checks
+      // again, since this row can lag its work.
+      let reporter = options?.reporter;
+      const refusal = threadSettleRefusal(thread);
+      if (refusal) {
+        if (reporter) reporter.failed(thread, threadArchiveRefusalText(refusal));
+        else setArchiveThreadError({ message: threadArchiveRefusalText(refusal),
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
@@ -9135,7 +10349,8 @@ export function useThreadNavigation(
         if (options?.includeSubthreads && optionsConfirmArchiveGroup
           && !await optionsConfirmArchiveGroup(targetThreads)) return [];
       } catch (error) {
-        setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
+        if (reporter) reporter.failed(thread, error instanceof Error ? error.message : String(error));
+        else setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
@@ -9144,6 +10359,9 @@ export function useThreadNavigation(
           threadSummaryIdentityKey(target)
         )
       );
+      // A thread archived with its sub-threads reports like any bulk archive.
+      const actionSummary = !reporter && targetThreads.length > 1 ? startArchiveActionSummary() : undefined;
+      if (actionSummary) reporter = actionSummary.reporter;
       const deferRemoval = !options?.includeSubthreads && deferNestedArchiveRemoval(thread);
       // Discovery and the operator's confirmation can take minutes. Choose the
       // fallback selection from the rows and launch on screen now.
@@ -9151,14 +10369,35 @@ export function useThreadNavigation(
         ? threadSummaryIdentityKey(optimisticThreadRef.current)
         : undefined;
       const rowsAtRemoval = stateRef.current.rows;
+      const ungroupedChildTokens: Array<{ childKey: string; token: number | undefined }> = [];
+      if (!options?.includeSubthreads && !deferRemoval && rowsAtRemoval) {
+        const rows = loadedThreadRows(rowsAtRemoval);
+        const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
+        const reads = snapshotReadSequences();
+        for (const row of rows) {
+          if (resolveThreadParentKey(row, byKey) !== threadKey) continue;
+          const childKey = threadSummaryIdentityKey(row);
+          if (targetThreadKeys.has(childKey)) continue;
+          const token = optimisticOverlayRef.current?.beginOptimistic(
+            childKey,
+            { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+            reads,
+          );
+          ungroupedChildTokens.push({ childKey, token });
+        }
+      }
 
       for (const targetKey of targetThreadKeys) {
         updateArchivedThreadKey(targetKey, true);
         if (!deferRemoval) suppressedArchivedThreadKeysRef.current.add(targetKey);
       }
-      setArchiveThreadError(undefined);
-      setArchiveThreadNotice(undefined);
-      resetLockedArchiveWorktrees();
+      // A batch leaves the notices alone: clearing them per thread is what
+      // made a bulk archive flash.
+      if (!reporter) {
+        setArchiveThreadError(undefined);
+        setArchiveThreadNotice(undefined);
+        resetLockedArchiveWorktrees();
+      }
       setCreateThreadError(undefined);
       setLaunchpadError(undefined);
       setSetThreadExecutionModeError(undefined);
@@ -9221,6 +10460,7 @@ export function useThreadNavigation(
       const refreshOptions = { owners: [...refreshOwners.values()] };
       let archiveTarget: NavigationArchiveMember | undefined;
       const failures: Array<{ target: NavigationArchiveMember; error: unknown }> = [];
+      const awaitingUndoKeys: string[] = [];
       try {
         const archiveMember = async (target: NavigationArchiveMember): Promise<void> => {
           const federationTarget = target.federationTarget ?? target.federation?.ref.target
@@ -9228,8 +10468,12 @@ export function useThreadNavigation(
           const cleanupContextKey = federationTarget?.scope === "remote"
             ? federatedThreadIdentityKey({ backend: target.source, threadId: target.id, target: federationTarget })
             : buildThreadIdentityKey(target.source, target.id);
+          awaitingUndoKeys.push(cleanupContextKey);
+          setArchivesAwaitingUndo((current) => new Set(current).add(cleanupContextKey));
           const context = threadActionErrorContext(target, federationTarget);
           archiveCleanupContexts.current.set(cleanupContextKey, context);
+          // Lives until the completion, or the batch's idle timeout, ends it.
+          if (reporter) archiveBatchReporters.bind(cleanupContextKey, reporter);
           // Optional display metadata must stay bounded if a peer never sends
           // its completion. The event still carries its authoritative id.
           if (archiveCleanupContexts.current.size > 1024) archiveCleanupContexts.current.delete(archiveCleanupContexts.current.keys().next().value!);
@@ -9244,23 +10488,43 @@ export function useThreadNavigation(
               // The operator selected identities, not parent relationships.
               // Group changes after confirmation cannot invalidate that list.
               ...(federationTarget ? { federationTarget } : {}),
+              ...(target.federation?.ref && federationTarget?.scope === "remote" ? { captureViewerMount: true } : {}),
             });
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
             throw error;
           }
-          if (!response.cleanupPending) archiveCleanupContexts.current.delete(cleanupContextKey);
-          presentArchiveCleanup(response.cleanup, context, {
-            backend: target.source, threadId: target.id, threadTitle: target.title, federationTarget,
-          });
+          // The owner holds a working thread back; nothing was archived.
+          if (response.refusal) {
+            archiveCleanupContexts.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
+            throw new Error(threadArchiveRefusalText(response.refusal));
+          }
+          if (!response.cleanupPending) {
+            archiveCleanupContexts.current.delete(cleanupContextKey);
+            if (reporter) archiveBatchReporters.release(cleanupContextKey, reporter);
+          }
+          if (reporter) {
+            reporter.archived(target, {
+              key: cleanupContextKey, cleanup: response.cleanup, cleanupPending: response.cleanupPending === true,
+            });
+          } else {
+            presentArchiveCleanup(response.cleanup, context, {
+              backend: target.source, threadId: target.id, threadTitle: target.title, federationTarget,
+            });
+          }
           archivedKeys.add(threadSummaryIdentityKey(target));
           archived.push({
             backend: target.source,
             threadId: target.id,
             remote: federationTarget?.scope === "remote" || Boolean(target.federation),
+            ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+            ...(response.archivedAt !== undefined ? { archivedAt: response.archivedAt } : {}),
+            ...(response.viewerMount ? { viewerMount: response.viewerMount } : {}),
           });
-          if (target.federation?.ref && removeRemoteThreadPinRequest) {
+          if (response.viewerMount === undefined && target.federation?.ref && removeRemoteThreadPinRequest) {
             // Archiving succeeds on the owner, but viewer-owned remote pins
             // are deliberately local state. Remove that cached mount too or
             // the next refresh resurrects the archived row from its snapshot.
@@ -9283,8 +10547,36 @@ export function useThreadNavigation(
           throw failures.length === 1 ? error : new Error(`${failures.length} archive operations failed. ${error instanceof Error ? error.message : String(error)}`);
         }
         archiveTarget = undefined;
+        if (ungroupedChildTokens.length > 0) {
+          const settledReads = snapshotReadSequences();
+          for (const { childKey, token } of ungroupedChildTokens) {
+            optimisticOverlayRef.current?.settleOptimistic(
+              childKey,
+              { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+              settledReads,
+              token,
+            );
+          }
+        }
         await refreshAfterArchive(undefined, undefined, false, refreshOptions);
       } catch (error) {
+        if (ungroupedChildTokens.length > 0) {
+          if (archivedKeys.has(threadKey)) {
+            const settledReads = snapshotReadSequences();
+            for (const { childKey, token } of ungroupedChildTokens) {
+              optimisticOverlayRef.current?.settleOptimistic(
+                childKey,
+                { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+                settledReads,
+                token,
+              );
+            }
+          } else {
+            for (const { childKey, token } of ungroupedChildTokens) {
+              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent", token);
+            }
+          }
+        }
         for (const targetKey of targetThreadKeys) {
           if (!archivedKeys.has(targetKey)) {
             updateArchivedThreadKey(targetKey, false);
@@ -9292,9 +10584,32 @@ export function useThreadNavigation(
             deferredArchiveRemovalsRef.current.delete(targetKey);
           }
         }
-        setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
-          ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
+        if (reporter) {
+          // A failure after every archive went through (a refresh) is not a
+          // thread the batch failed to archive.
+          const failed = failures.length ? failures : archivedKeys.has(threadKey) ? [] : [{ target: archiveTarget ?? thread, error }];
+          for (const { target, error: failure } of failed) {
+            reporter.failed(target, failure instanceof Error ? failure.message : String(failure));
+          }
+          if (actionSummary && failed.length === 0) setArchiveThreadError(error instanceof Error ? error.message : String(error));
+        } else {
+          setArchiveThreadError({ message: error instanceof Error ? error.message : String(error),
+            ...(archiveTarget ? threadActionErrorContext(archiveTarget, archiveTarget.federationTarget ?? archiveTarget.federation?.ref.target ?? readRendererFederationTarget()) : {}) });
+        }
         await refreshAfterArchive(archivedKeys.has(threadKey) ? undefined : threadKey, undefined, !archivedKeys.has(threadKey), refreshOptions);
+      } finally {
+        if (actionSummary) {
+          actionSummary.finish();
+          archiveBatchReporters.watch(actionSummary.reporter);
+        }
+        // The caller offers the Undo card right after this returns.
+        if (awaitingUndoKeys.length) {
+          setArchivesAwaitingUndo((current) => {
+            const next = new Set(current);
+            for (const key of awaitingUndoKeys) next.delete(key);
+            return next;
+          });
+        }
       }
       return archived;
     },
@@ -9309,6 +10624,9 @@ export function useThreadNavigation(
       removeRemoteThreadPinRequest,
       resetLockedArchiveWorktrees,
       setSelectedItemKey,
+      snapshotReadSequences,
+      startArchiveActionSummary,
+      archiveBatchReporters,
     ]
   );
 
@@ -9328,10 +10646,27 @@ export function useThreadNavigation(
         : requestOptions;
     };
     archiveRefreshBatchesRef.current++;
+    // Several threads report once for the action, never a notice apiece.
+    const actionSummary = !options?.reporter && threads.length > 1 ? startArchiveActionSummary() : undefined;
+    const memberOptions = actionSummary ? { ...options, reporter: actionSummary.reporter } : options;
     let results: ArchivedThreadRef[][];
     try {
-      results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+      if (memberOptions?.sequential) {
+        const batch = await runSequentialArchiveBatch(
+          threads,
+          memberOptions.prerequisiteKeysByThreadKey,
+          // Stop leaves the rest unarchived; a skip also skips its dependents.
+          (thread) => memberOptions.reporter?.stopRequested?.() ? Promise.resolve([]) : archiveThread(thread, memberOptions, collectRefresh),
+        );
+        results = [batch.archived];
+      } else {
+        results = await Promise.all(threads.map((thread) => archiveThread(thread, memberOptions, collectRefresh)));
+      }
     } finally {
+      actionSummary?.finish();
+      // Archiving is over for this batch; a cleanup it never hears about
+      // must not hold its report open forever.
+      if (memberOptions?.reporter) archiveBatchReporters.watch(memberOptions.reporter);
       archiveRefreshBatchesRef.current--;
       const eventOwners = [...archiveEventRefreshOwnersRef.current.values()];
       archiveEventRefreshOwnersRef.current.clear();
@@ -9349,17 +10684,17 @@ export function useThreadNavigation(
       }
     }
     return results.flat();
-  }, [archiveThread, refresh, setSelectedItemKey]);
+  }, [archiveBatchReporters, archiveThread, refresh, setSelectedItemKey, startArchiveActionSummary]);
 
   /**
-   * Undo an archive: restore each thread this window owns (its worktrees come
-   * back with it), show its row again, and reopen `reopenKey`.
+   * Restore every member, even if one fails. Reopen the prior selection only
+   * after its own restore succeeds.
    */
   const restoreArchivedThreads = useCallback(
     async (
       threads: readonly ArchivedThreadRef[],
       reopenKey?: string,
-      options?: { rethrow?: boolean },
+      options?: { rethrow?: boolean; onFailure?: (thread: ArchivedThreadRef, error: unknown) => void },
     ): Promise<RestoreThreadResponse[]> => {
       const restoreThreadRequest = desktopApi?.restoreThread;
       if (!restoreThreadRequest) {
@@ -9369,25 +10704,47 @@ export function useThreadNavigation(
       }
       setArchiveThreadError(undefined);
       const responses: RestoreThreadResponse[] = [];
-      try {
-        for (const thread of threads) {
-          if (thread.remote) continue;
-          responses.push(await restoreThreadRequest({ backend: thread.backend, threadId: thread.threadId }));
-          updateArchivedThreadKey(buildThreadIdentityKey(thread.backend, thread.threadId), false);
+      let restoredSelection: string | undefined;
+      const failures: unknown[] = [];
+      for (const thread of threads) {
+        const { backend, threadId, federationTarget } = thread;
+        if (thread.remote && federationTarget?.scope !== "remote") continue;
+        const key = federationTarget?.scope === "remote"
+          ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+          : buildThreadIdentityKey(backend, threadId);
+        let ownerRestore = thread.ownerRestore;
+        try {
+          ownerRestore ??= await restoreThreadRequest({
+            backend, threadId, ...(federationTarget ? { federationTarget } : {}),
+            ...(thread.archivedAt !== undefined ? { expectedArchivedAt: thread.archivedAt } : {}),
+          });
+          if (thread.viewerMount) {
+            if (!desktopApi?.addRemoteThreadPin) throw new Error("The desktop bridge cannot restore the archived viewer mount.");
+            await desktopApi.addRemoteThreadPin({ ref: thread.viewerMount.ref, restoreArchivedMount: thread.viewerMount });
+          }
+          responses.push(ownerRestore);
+          updateArchivedThreadKey(key, false);
           // The `thread/unarchived` event lifts this too; a backend that
           // does not send one would otherwise keep the row hidden.
-          suppressedArchivedThreadKeysRef.current.delete(
-            buildThreadIdentityKey(thread.backend, thread.threadId),
-          );
-          deferredArchiveRemovalsRef.current.delete(buildThreadIdentityKey(thread.backend, thread.threadId));
+          suppressedArchivedThreadKeysRef.current.delete(key);
+          deferredArchiveRemovalsRef.current.delete(key);
+          if (key === reopenKey) restoredSelection = key;
+        } catch (error) {
+          failures.push(error);
+          options?.onFailure?.(ownerRestore ? { ...thread, ownerRestore } : thread, error);
         }
-        await refresh(reopenKey, undefined, reopenKey !== undefined);
+      }
+      try {
+        await refresh(restoredSelection, undefined, restoredSelection !== undefined);
       } catch (error) {
-        // A caller that shows the failure itself (the archived card) gets it
-        // back instead of the shared archive error.
-        if (!options?.rethrow) setArchiveThreadError(error instanceof Error ? error.message : String(error));
-        await refresh();
-        if (options?.rethrow) throw error;
+        setArchiveThreadError(error instanceof Error ? error.message : String(error));
+      }
+      if (failures.length && options?.rethrow) throw failures[0];
+      if (failures.length && !options?.onFailure) {
+        const first = failures[0];
+        setArchiveThreadError(failures.length === 1
+          ? (first instanceof Error ? first.message : String(first))
+          : `Could not restore ${failures.length} threads.`);
       }
       return responses;
     },
@@ -9650,6 +11007,9 @@ export function useThreadNavigation(
   const reorderDirectoryPinsRequest = desktopApi?.reorderDirectoryPins;
   const setDirectoryThreadsCollapsedRequest =
     desktopApi?.setDirectoryThreadsCollapsed;
+  const setThreadSettledRequest = desktopApi?.setThreadSettled;
+  const settleDirectoryUnpinnedRequest = desktopApi?.settleDirectoryUnpinned;
+  const setThreadSnoozeRequest = desktopApi?.setThreadSnooze;
   const setProjectForgeAutomationRequest =
     desktopApi?.setProjectForgeAutomation;
   const listProjectHeldWakeupsRequest = desktopApi?.listProjectHeldWakeups;
@@ -9665,47 +11025,116 @@ export function useThreadNavigation(
         return;
       }
 
-      // Optimistic update so the chip appears/disappears instantly.
-      const currentReactions = thread.reactions ?? [];
-      const optimisticReactions = present
-        ? [...currentReactions.filter((existing) => existing !== emoji), emoji]
-        : currentReactions.filter((existing) => existing !== emoji);
+      const federationTarget = thread.federation?.ref.target
+        ?? readRendererFederationTarget();
+      const mutationKey = buildThreadReactionMutationKey(
+        thread.source,
+        thread.id,
+        federationTarget,
+      );
+      const threadKey = buildNavigationThreadOverlayKey({
+        backend: thread.source,
+        federationTarget,
+        threadId: thread.id,
+      });
+      const mutationId = nextReactionMutationIdRef.current++;
+      let queue = pendingThreadReactionsRef.current.get(mutationKey);
+      if (!queue) {
+        queue = { pending: [], tail: undefined };
+        pendingThreadReactionsRef.current.set(mutationKey, queue);
+      }
+      queue.pending.push({ id: mutationId, emoji, present });
+      const baseReactions = optimisticOverlayRef.current?.getInFlightReactions(threadKey)
+        ?? stateRef.current.rows?.threadRows.get(threadKey)?.reactions
+        ?? thread.reactions
+        ?? [];
+      const optimisticReactions = applyPendingThreadReactions(baseReactions, [{ emoji, present }]);
+      const reactionToken = optimisticOverlayRef.current?.beginOptimistic(
+        threadKey,
+        { field: "reactions", reactions: optimisticReactions },
+        snapshotReadSequences(),
+      );
+
+      // Optimistic update computed from live loaded rows so rapid multi-select
+      // toggles compose cleanly even within the same render tick.
       setState((current) => ({
         ...current,
-        rows: updateThreadReactionsInLoadedRows(current.rows, {
+        rows: toggleThreadReactionInLoadedRows(current.rows, {
           backend: thread.source,
-          federationTarget: thread.federation?.ref.target ??
-            readRendererFederationTarget(),
-          threadId: thread.id,
-          reactions: optimisticReactions,
-        }),
-      }));
-
-      try {
-        const result = await setThreadReactionRequest({
-          backend: thread.source,
-          federationTarget: thread.federation?.ref.target ??
-            readRendererFederationTarget(),
+          federationTarget,
           threadId: thread.id,
           emoji,
           present,
-        });
-        // Reconcile with the authoritative server response (handles races).
-        setState((current) => ({
-          ...current,
-          rows: updateThreadReactionsInLoadedRows(current.rows, {
+        }),
+      }));
+
+      const removePending = (): readonly PendingThreadReactionMutation[] => {
+        const currentQueue = pendingThreadReactionsRef.current.get(mutationKey);
+        if (!currentQueue) {
+          return [];
+        }
+        const index = currentQueue.pending.findIndex(
+          (item) => item.id === mutationId,
+        );
+        if (index >= 0) {
+          currentQueue.pending.splice(index, 1);
+        }
+        if (currentQueue.pending.length === 0) {
+          pendingThreadReactionsRef.current.delete(mutationKey);
+          return [];
+        }
+        return [...currentQueue.pending];
+      };
+
+      const run = async (): Promise<void> => {
+        try {
+          const result = await setThreadReactionRequest({
             backend: thread.source,
-            federationTarget: thread.federation?.ref.target ??
-              readRendererFederationTarget(),
+            federationTarget,
             threadId: thread.id,
-            reactions: result.reactions,
-          }),
-        }));
-      } catch {
-        // On failure, fall back to the next snapshot poll.
-      }
+            emoji,
+            present,
+          });
+          const remaining = removePending();
+          if (!mountedRef.current) {
+            return;
+          }
+          // Reconcile with the authoritative server response while preserving
+          // any newer toggles still queued behind this mutation.
+          const reconciled = remaining.length > 0
+            ? applyPendingThreadReactions(result.reactions, remaining)
+            : result.reactions;
+          optimisticOverlayRef.current?.settleOptimistic(
+            threadKey,
+            { field: "reactions", reactions: reconciled },
+            snapshotReadSequences(),
+            reactionToken,
+          );
+          setState((current) => ({
+            ...current,
+            rows: updateThreadReactionsInLoadedRows(current.rows, {
+              backend: thread.source,
+              federationTarget,
+              threadId: thread.id,
+              reactions: reconciled,
+            }),
+          }));
+        } catch {
+          removePending();
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions", reactionToken);
+          // On failure, fall back to the next snapshot poll.
+        }
+      };
+
+      const prevTail = queue.tail;
+      const task = prevTail ? prevTail.then(run, run) : run();
+      queue.tail = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      await task;
     },
-    [setThreadReactionRequest],
+    [setThreadReactionRequest, snapshotReadSequences],
   );
 
   const setThreadLock = useCallback(
@@ -9796,6 +11225,14 @@ export function useThreadNavigation(
           }),
         }));
       };
+      const optimisticUnpin = !pinned;
+      const pinToken = optimisticUnpin
+        ? optimisticOverlayRef.current?.beginOptimistic(
+            threadKey,
+            { field: "pin", pinnedRank: undefined },
+            snapshotReadSequences(),
+          )
+        : undefined;
       applyPinRank(pinned ? thread.pinnedRank : undefined);
 
       try {
@@ -9815,7 +11252,19 @@ export function useThreadNavigation(
             pinned,
           });
           invalidateNavigation();
-          applyPinRank(result.pinnedRank);
+          const isLatest = optimisticUnpin
+            ? (optimisticOverlayRef.current?.settleOptimistic(
+                threadKey,
+                { field: "pin", pinnedRank: result.pinnedRank },
+                snapshotReadSequences(),
+                pinToken,
+              ) ?? true)
+            : (optimisticOverlayRef.current?.recordEventPatch(
+                threadKey,
+                { field: "pin", pinnedRank: result.pinnedRank },
+                snapshotReadSequences(),
+              ) ?? true);
+          if (isLatest) applyPinRank(result.pinnedRank);
           return;
         }
         const result = await setThreadPinRequest({
@@ -9825,8 +11274,23 @@ export function useThreadNavigation(
           pinned,
         });
         invalidateNavigation();
-        applyPinRank(result.pinnedRank);
+        const isLatest = optimisticUnpin
+          ? (optimisticOverlayRef.current?.settleOptimistic(
+              threadKey,
+              { field: "pin", pinnedRank: result.pinnedRank },
+              snapshotReadSequences(),
+              pinToken,
+            ) ?? true)
+          : (optimisticOverlayRef.current?.recordEventPatch(
+              threadKey,
+              { field: "pin", pinnedRank: result.pinnedRank },
+              snapshotReadSequences(),
+            ) ?? true);
+        if (isLatest) applyPinRank(result.pinnedRank);
       } catch (error) {
+        if (optimisticUnpin) {
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin", pinToken);
+        }
         // Never cleared at the start of a pin: the sidebar pins a selection
         // one call per thread, and a later success must not hide an earlier
         // failure. A new failure replaces it; the operator dismisses it.
@@ -9840,6 +11304,7 @@ export function useThreadNavigation(
       setRemoteThreadLocalPinRequest,
       setThreadPinRequest,
       invalidateNavigation,
+      snapshotReadSequences,
     ],
   );
 
@@ -9862,6 +11327,10 @@ export function useThreadNavigation(
           move,
         });
         invalidateNavigation();
+        const reads = snapshotReadSequences();
+        for (const [key, pinnedRank] of Object.entries(result.pinnedRanks)) {
+          optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, reads);
+        }
         setState((current) => ({
           ...current,
           rows: updateThreadPinsInLoadedRows(current.rows, {
@@ -9873,7 +11342,7 @@ export function useThreadNavigation(
         await refresh();
       }
     },
-    [refresh, publishThreadActionError, reorderThreadPinsRequest, invalidateNavigation],
+    [refresh, publishThreadActionError, reorderThreadPinsRequest, invalidateNavigation, snapshotReadSequences],
   );
 
   const setThreadParent = useCallback(
@@ -9888,6 +11357,7 @@ export function useThreadNavigation(
       }
       const federationTarget = thread.federation?.ref.target
         ?? readRendererFederationTarget();
+      const threadKey = threadSummaryIdentityKey(thread);
 
       let parentThreadInstanceId: string | undefined;
       if (
@@ -9906,6 +11376,11 @@ export function useThreadNavigation(
         }
       }
 
+      const parentToken = optimisticOverlayRef.current?.beginOptimistic(
+        threadKey,
+        { field: "parent", parentThreadId, parentThreadBackend, parentThreadInstanceId },
+        snapshotReadSequences(),
+      );
       setState((current) => ({
         ...current,
         rows: updateThreadParentInLoadedRows(current.rows, {
@@ -9927,19 +11402,34 @@ export function useThreadNavigation(
           parentThreadBackend,
           ...(parentThreadInstanceId ? { parentThreadInstanceId } : {}),
         });
-        setState((current) => ({
-          ...current,
-          rows: updateThreadParentInLoadedRows(current.rows, {
-            backend: result.backend,
-            federationTarget,
-            threadId: result.threadId,
+        invalidateNavigation();
+        const isLatest = optimisticOverlayRef.current?.settleOptimistic(
+          threadKey,
+          {
+            field: "parent",
             parentThreadId: result.parentThreadId,
             parentThreadBackend: result.parentThreadBackend,
             parentThreadInstanceId: result.parentThreadInstanceId,
-          }),
-        }));
+          },
+          snapshotReadSequences(),
+          parentToken,
+        ) ?? true;
+        if (isLatest) {
+          setState((current) => ({
+            ...current,
+            rows: updateThreadParentInLoadedRows(current.rows, {
+              backend: result.backend,
+              federationTarget,
+              threadId: result.threadId,
+              parentThreadId: result.parentThreadId,
+              parentThreadBackend: result.parentThreadBackend,
+              parentThreadInstanceId: result.parentThreadInstanceId,
+            }),
+          }));
+        }
         return true;
       } catch (error) {
+        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent", parentToken);
         // Not cleared at the start: the sidebar's fallback unlinks a
         // selection one call per thread, like a bulk pin.
         publishThreadActionError(
@@ -9950,7 +11440,7 @@ export function useThreadNavigation(
         return false;
       }
     },
-    [desktopApi, refresh, publishThreadActionError, setThreadParentRequest],
+    [desktopApi, invalidateNavigation, refresh, publishThreadActionError, setThreadParentRequest, snapshotReadSequences],
   );
 
   const unlinkThreads = useCallback(
@@ -9975,6 +11465,11 @@ export function useThreadNavigation(
           await setThreadParentRequest({ backend: thread.source, threadId: thread.id,
             federationTarget: target, expectedParent });
           invalidateNavigation();
+          optimisticOverlayRef.current?.recordEventPatch(
+            threadSummaryIdentityKey(thread),
+            { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+            snapshotReadSequences(),
+          );
           setState((current) => ({ ...current, rows: updateThreadParentInLoadedRows(current.rows, {
             backend: thread.source, threadId: thread.id, federationTarget: target,
           }) }));
@@ -9990,6 +11485,10 @@ export function useThreadNavigation(
           const result = await reorderThreadPinsRequest!({ federationTarget: windowTarget ?? { scope: "local" },
             move: { key: threadSummaryIdentityKey(thread), anchorKey: pinBefore, placement: "before" } });
           invalidateNavigation();
+          const pinReads = snapshotReadSequences();
+          for (const [key, pinnedRank] of Object.entries(result.pinnedRanks)) {
+            optimisticOverlayRef.current?.recordEventPatch(key, { field: "pin", pinnedRank }, pinReads);
+          }
           setState((current) => ({ ...current, rows: updateThreadPinsInLoadedRows(current.rows, {
             pinnedRanksByThreadKey: result.pinnedRanks,
           }) }));
@@ -10000,7 +11499,7 @@ export function useThreadNavigation(
       await refresh();
     },
     [desktopApi, refresh, invalidateNavigation, publishThreadActionError, reorderThreadPinsRequest,
-      setThreadParentRequest, setThreadPinRequest, setRemoteThreadLocalPinRequest],
+      setThreadParentRequest, setThreadPinRequest, setRemoteThreadLocalPinRequest, snapshotReadSequences],
   );
 
   const updateSubthreadOrder = useCallback(
@@ -10047,7 +11546,13 @@ export function useThreadNavigation(
       }
       const federationTarget = parent.federation?.ref.target
         ?? readRendererFederationTarget();
+      const parentKey = threadSummaryIdentityKey(parent);
 
+      const collapsedToken = optimisticOverlayRef.current?.beginOptimistic(
+        parentKey,
+        { field: "subthreadsCollapsed", collapsed },
+        snapshotReadSequences(),
+      );
       setState((current) => ({
         ...current,
         rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
@@ -10066,21 +11571,30 @@ export function useThreadNavigation(
           parentThreadId: parent.id,
           collapsed,
         });
-        setState((current) => ({
-          ...current,
-          rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
-            backend: result.backend,
-            federationTarget,
-            parentThreadId: result.parentThreadId,
-            collapsed: result.collapsed,
-          }),
-        }));
+        const isLatest = optimisticOverlayRef.current?.settleOptimistic(
+          parentKey,
+          { field: "subthreadsCollapsed", collapsed: result.collapsed },
+          snapshotReadSequences(),
+          collapsedToken,
+        ) ?? true;
+        if (isLatest) {
+          setState((current) => ({
+            ...current,
+            rows: updateSubthreadsCollapsedInLoadedRows(current.rows, {
+              backend: result.backend,
+              federationTarget,
+              parentThreadId: result.parentThreadId,
+              collapsed: result.collapsed,
+            }),
+          }));
+        }
       } catch (error) {
+        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed", collapsedToken);
         publishThreadActionError("save-collapsed", error);
         await refresh(threadSummaryIdentityKey(parent));
       }
     },
-    [refresh, publishThreadActionError, setSubthreadsCollapsedRequest],
+    [refresh, publishThreadActionError, setSubthreadsCollapsedRequest, snapshotReadSequences],
   );
 
   const setThreadAgent = useCallback(
@@ -10256,6 +11770,190 @@ export function useThreadNavigation(
     [publishThreadActionError, setDirectoryThreadsCollapsedRequest, setUnpinnedExpandedByKey, noteDirectoryPatch],
   );
 
+  // The Settled fold: window-local first, so the section's pages follow the
+  // click, then saved with the project as Unpinned's is.
+  const setDirectorySettledCollapsed = useCallback(
+    async (directory: NavigationDirectorySummary, collapsed: boolean): Promise<void> => {
+      setSettledExpandedByKey?.((current) => ({ ...current, [directory.key]: !collapsed }));
+      if (!setDirectoryThreadsCollapsedRequest) return;
+      const federationTarget = readRendererFederationTarget();
+      publishThreadActionError("save-collapsed");
+      try {
+        await setDirectoryThreadsCollapsedRequest({
+          directoryKey: directory.key,
+          collapsed,
+          section: "settled",
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+      } catch (error) {
+        publishThreadActionError("save-collapsed", error);
+      }
+    },
+    [publishThreadActionError, setDirectoryThreadsCollapsedRequest, setSettledExpandedByKey],
+  );
+
+  // The Snoozed fold: window-local first, so the section's pages follow the
+  // click, then saved per viewer (absent means folded).
+  const setDirectorySnoozedCollapsed = useCallback(
+    async (directory: NavigationDirectorySummary, collapsed: boolean): Promise<void> => {
+      setSnoozedExpandedByKey?.((current) => ({ ...current, [directory.key]: !collapsed }));
+      if (!setDirectoryThreadsCollapsedRequest) return;
+      const federationTarget = readRendererFederationTarget();
+      publishThreadActionError("save-collapsed");
+      try {
+        await setDirectoryThreadsCollapsedRequest({
+          directoryKey: directory.key,
+          collapsed,
+          section: "snoozed",
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+      } catch (error) {
+        publishThreadActionError("save-collapsed", error);
+      }
+    },
+    [publishThreadActionError, setDirectoryThreadsCollapsedRequest, setSnoozedExpandedByKey],
+  );
+
+  const setThreadSettled = useCallback(
+    async (
+      thread: NavigationThreadSummary,
+      settled: boolean,
+      options?: { keepError?: boolean },
+    ): Promise<SetThreadSettledResponse | undefined> => {
+      if (!setThreadSettledRequest) return undefined;
+      const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
+      const captureViewerMount = settled && !readRendererFederationTarget() && Boolean(thread.federation);
+      if (!options?.keepError) publishThreadActionError("settle-thread");
+      try {
+        const response = await setThreadSettledRequest({
+          backend: thread.source,
+          threadId: thread.id,
+          settled,
+          ...(settled && thread.updatedAt !== undefined ? { seenUpdatedAt: thread.updatedAt } : {}),
+          ...(federationTarget ? { federationTarget } : {}),
+          ...(captureViewerMount ? { captureViewerMount: true } : {}),
+        });
+        // The owner checks the whole tray, which this window may not have
+        // loaded, so a refusal the menu could not foresee still says why.
+        if (response.refusal) {
+          publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
+        } else if (captureViewerMount && response.settledAt !== undefined
+          && response.viewerMount === undefined && thread.federation?.ref && removeRemoteThreadPinRequest) {
+          // Settle retires remote mounts like archive does. Remove the local
+          // mount if the bridge did not already capture and remove it.
+          try {
+            await removeRemoteThreadPinRequest({ ref: thread.federation.ref });
+          } catch (error) {
+            publishThreadActionError("settle-thread", error);
+          }
+        }
+        invalidateNavigation();
+        if (!response.refusal) {
+          const threadKey = threadSummaryIdentityKey(thread);
+          const reads = snapshotReadSequences();
+          const patches: NavigationThreadFieldPatch[] = [{ field: "settled", settledAt: response.settledAt }];
+          if (response.settledAt !== undefined) {
+            patches.push(
+              { field: "pin", pinnedRank: undefined },
+              { field: "snooze", snoozedUntil: undefined, snoozedAt: undefined },
+              {
+                field: "seen",
+                inInbox: false,
+                seenUpdatedAt: thread.updatedAt,
+                lastSeenAt: Math.max(Date.now(), thread.snoozedUntil ?? 0),
+              },
+            );
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          const patchesByKey = new Map([[threadKey, patches]]);
+          setState((current) => {
+            const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+            return rows === current.rows ? current : { ...current, rows };
+          });
+        }
+        return response;
+      } catch (error) {
+        publishThreadActionError("settle-thread", error);
+        return undefined;
+      }
+    },
+    [invalidateNavigation, publishThreadActionError, removeRemoteThreadPinRequest, setThreadSettledRequest, snapshotReadSequences],
+  );
+
+  const setThreadSnooze = useCallback(
+    async (
+      thread: NavigationThreadSummary,
+      snoozedUntil: number | null,
+      options?: { keepError?: boolean },
+    ): Promise<SetThreadSnoozeResponse | undefined> => {
+      if (!setThreadSnoozeRequest) return undefined;
+      const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
+      if (!options?.keepError) publishThreadActionError("snooze-thread");
+      try {
+        const response = await setThreadSnoozeRequest({
+          backend: thread.source,
+          threadId: thread.id,
+          snoozedUntil,
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+        if (response.refusal) {
+          const message = response.refusal === "in-past"
+            ? "Choose a wake time in the future."
+            : "This thread cannot be snoozed.";
+          publishThreadActionError("snooze-thread", new Error(message));
+        }
+        invalidateNavigation();
+        if (!response.refusal) {
+          const threadKey = threadSummaryIdentityKey(thread);
+          const reads = snapshotReadSequences();
+          const patches: NavigationThreadFieldPatch[] = [
+            { field: "snooze", snoozedUntil: response.snoozedUntil, snoozedAt: response.snoozedAt },
+          ];
+          if (response.snoozedUntil !== undefined) {
+            patches.push({ field: "settled", settledAt: undefined });
+          }
+          for (const patch of patches) {
+            optimisticOverlayRef.current?.recordEventPatch(threadKey, patch, reads);
+          }
+          const patchesByKey = new Map([[threadKey, patches]]);
+          setState((current) => {
+            const rows = patchLoadedThreadFields(current.rows, patchesByKey);
+            return rows === current.rows ? current : { ...current, rows };
+          });
+        }
+        return response;
+      } catch (error) {
+        publishThreadActionError("snooze-thread", error);
+        return undefined;
+      }
+    },
+    [invalidateNavigation, publishThreadActionError, setThreadSnoozeRequest, snapshotReadSequences],
+  );
+
+  const settleDirectoryUnpinned = useCallback(
+    async (
+      directory: Pick<NavigationDirectorySummary, "key">,
+      threads?: SettleDirectoryUnpinnedCandidate[],
+    ): Promise<SettleDirectoryUnpinnedResponse> => {
+      if (!settleDirectoryUnpinnedRequest) throw new Error("Settle is unavailable in this window.");
+      const federationTarget = readRendererFederationTarget();
+      const response = await settleDirectoryUnpinnedRequest({
+        directoryKey: directory.key,
+        ...(threads ? { threads: threads.map((thread) => ({
+          backend: thread.backend,
+          threadId: thread.threadId,
+          ...(thread.updatedAt !== undefined ? { seenUpdatedAt: thread.updatedAt } : {}),
+        })) } : {}),
+        ...(federationTarget ? { federationTarget } : {}),
+      });
+      if (threads) invalidateNavigation();
+      return response;
+    },
+    [invalidateNavigation, settleDirectoryUnpinnedRequest],
+  );
+
   // Owner-scoped: a peer window's request names that peer, and so does a
   // placeholder row standing for one peer's project; main sends it there.
   // Not optimistic: a pause changes what the owner polls and dispatches, so
@@ -10345,6 +12043,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setUpdatingThreadExecutionMode(executionMode);
       setSetThreadExecutionModeError(undefined);
       // No optimistic flip of `executionMode` here. Two cases:
@@ -10379,13 +12078,15 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        }
         await refresh(threadSummaryIdentityKey(thread));
       } finally {
         setUpdatingThreadExecutionMode(undefined);
       }
     },
-    [desktopApi, refresh, setThreadExecutionMode]
+    [desktopApi, refresh, setSetThreadExecutionModeError, setThreadExecutionMode]
   );
 
   const cancelThreadExecutionModeQueue = useCallback(
@@ -10396,6 +12097,7 @@ export function useThreadNavigation(
         );
         return;
       }
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadExecutionModeError(undefined);
       try {
         await cancelThreadExecutionModeQueueRequest({
@@ -10406,13 +12108,15 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [cancelThreadExecutionModeQueueRequest, refresh]
+    [cancelThreadExecutionModeQueueRequest, refresh, setSetThreadExecutionModeError]
   );
 
   const updateThreadModelSettings = useCallback(
@@ -10421,7 +12125,7 @@ export function useThreadNavigation(
       patch: Partial<
         Pick<
           NavigationThreadSummary,
-          "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+          "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
         >
       >
     ): Promise<void> => {
@@ -10432,17 +12136,22 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       try {
         thread = await readNavigationActionThread({ api: desktopApi, thread: thread, target: readRendererFederationTarget() });
       } catch (error) {
-        setSetThreadModelSettingsError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(error instanceof Error ? error.message : String(error));
+        }
         return;
       }
 
+      const resetCyberAccess = thread.source === "codex" && "cyberAccessProgram" in patch
+        && patch.cyberAccessProgram === undefined;
       const nextSettings = {
         ...("model" in patch
           ? { model: patch.model }
-          : thread.model
+          : thread.model && !resetCyberAccess
             ? { model: thread.model }
             : {}),
         ...("reasoningEffort" in patch
@@ -10451,6 +12160,9 @@ export function useThreadNavigation(
         ...("serviceTier" in patch ? { serviceTier: patch.serviceTier } : {}),
         ...(thread.source === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
+          : {}),
+        ...(thread.source === "codex" && "cyberAccessProgram" in patch
+          ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       };
 
@@ -10477,16 +12189,19 @@ export function useThreadNavigation(
             readRendererFederationTarget(),
           threadId: thread.id,
           ...nextSettings,
+          ...(resetCyberAccess ? { resetCyberAccess: true } : {}),
         });
       } catch (error) {
-        setSetThreadModelSettingsError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
     [
-      desktopApi,refresh, setThreadModelSettings]
+      desktopApi, refresh, setSetThreadModelSettingsError, setThreadModelSettings]
   );
 
   const updateThreadPrAutoDispatch = useCallback(
@@ -10501,6 +12216,7 @@ export function useThreadNavigation(
         );
         return;
       }
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadModelSettingsError(undefined);
       if (prKey !== undefined) {
         // One PR's switch rewrites the thread's attachment list; the owner's
@@ -10515,9 +12231,11 @@ export function useThreadNavigation(
             prKey,
           });
         } catch (error) {
-          setSetThreadModelSettingsError(
-            error instanceof Error ? error.message : String(error),
-          );
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setSetThreadModelSettingsError(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
         }
         return;
       }
@@ -10548,13 +12266,15 @@ export function useThreadNavigation(
           enabled,
         });
       } catch (error) {
-        setSetThreadModelSettingsError(
-          error instanceof Error ? error.message : String(error),
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [refresh, setThreadPrAutoDispatchRequest],
+    [refresh, setSetThreadModelSettingsError, setThreadPrAutoDispatchRequest],
   );
 
   const cancelPendingThreadPrAutoDispatch = useCallback(
@@ -10611,11 +12331,14 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadExecutionModeError(undefined);
       try {
         thread = await readNavigationActionThread({ api: desktopApi, thread, target: readRendererFederationTarget(), signal: actionAbortControllerRef.current.signal });
       } catch (error) {
-        setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        }
         return;
       }
       const nextAcpRuntime: NavigationThreadSummary["acpRuntime"] = {
@@ -10658,14 +12381,28 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [desktopApi, refresh, setAcpSessionRuntimeOption]
+    [desktopApi, refresh, setAcpSessionRuntimeOption, setSetThreadExecutionModeError]
   );
+
+  const clearLaunchpadError = useCallback((): void => {
+    setLaunchpadError(undefined);
+  }, [setLaunchpadError]);
+
+  const clearSetThreadExecutionModeError = useCallback((): void => {
+    setSetThreadExecutionModeError(undefined);
+  }, [setSetThreadExecutionModeError]);
+
+  const clearSetThreadModelSettingsError = useCallback((): void => {
+    setSetThreadModelSettingsError(undefined);
+  }, [setSetThreadModelSettingsError]);
 
   const dismissArchiveThreadNotice = useCallback((): void => {
     resetLockedArchiveWorktrees();
@@ -10673,25 +12410,33 @@ export function useThreadNavigation(
   }, [resetLockedArchiveWorktrees]);
 
   const dismissArchiveCleanupProgressNotice = useCallback((): void => {
-    if (archiveCleanupProgressNotice) dismissedArchiveCleanupBatch.current = archiveCleanupProgressNotice.id.slice("archive-cleanup:".length);
-    setArchiveCleanupProgressNotice(undefined);
-  }, [archiveCleanupProgressNotice]);
+    if (archiveCleanupProgress) dismissedArchiveCleanupBatch.current = archiveCleanupProgress.progress.batchId;
+    setArchiveCleanupProgress(undefined);
+  }, [archiveCleanupProgress]);
 
   const dismissArchiveCleanupSummaryNotice = useCallback((): void => {
-    backgroundCleanupReport.dismiss();
-    window.clearTimeout(backgroundCleanupReportTimer.current);
-    backgroundCleanupReportTimer.current = undefined;
+    // Dismissing a bulk archive's summary leaves background reports on.
+    if (archiveCleanupSummaryNotice?.id === BACKGROUND_CLEANUP_SUMMARY_ID) {
+      backgroundCleanupReport.dismiss();
+      window.clearTimeout(backgroundCleanupReportTimer.current);
+      backgroundCleanupReportTimer.current = undefined;
+    }
     setArchiveCleanupSummaryNotice(undefined);
-  }, [backgroundCleanupReport]);
+  }, [archiveCleanupSummaryNotice, backgroundCleanupReport]);
 
   return {
     browseMode: shownBrowseMode,
     attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
     setAttentionScope: selectAttentionScope,
+    reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilterFor(shownBrowseMode) : undefined,
+    setReactionFilter: selectReactionFilter,
+    directoryFilter: shownBrowseMode === "directories" ? directoryFilterState : undefined,
+    setDirectoryFilter: selectDirectoryFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,
     threadLensesEmpty,
+    totalThreadCount: ownerIndexPage?.counts.total,
     directoryDisclosure,
     composerSourceThreadKey,
     createThread,
@@ -10707,7 +12452,9 @@ export function useThreadNavigation(
     inboxThreads,
     recentThreads,
     launchpadError,
+    clearLaunchpadError,
     pendingLaunchpadCreations,
+    sidebarLaunchpadCreations,
     pendingThreadStartRows: pendingThreadStartRowList,
     selectedPendingThreadStartFailure: selectedThreadKey ? pendingThreadStartFailures.get(selectedThreadKey) : undefined,
     dismissPendingThreadStartFailure,
@@ -10718,7 +12465,9 @@ export function useThreadNavigation(
     archivedThreadKeys,
     archiveThreadNotice,
     dismissArchiveThreadNotice,
+    setArchiveUndoShownKeys,
     archiveCleanupProgressNotice,
+    archiveCleanupProgress,
     archiveCleanupSummaryNotice,
     dismissArchiveCleanupSummaryNotice,
     dismissArchiveCleanupProgressNotice,
@@ -10737,6 +12486,7 @@ export function useThreadNavigation(
     openWorkspaceLaunchpad,
     openFederatedWorkspaceLaunchpad,
     openFederatedProjectLaunchpad,
+    openRegisteredFederatedProject,
     federatedTargetHasProject,
     findFederatedCounterpartDirectory,
     readSubthreadWorktreeBase,
@@ -10758,10 +12508,13 @@ export function useThreadNavigation(
     selectDirectoryLaunchpad,
     selectPendingLaunchpad,
     selectedDirectory,
+    selectedWorkspaceDirectories: selectedDetail.state?.detail?.workspaceDirectories,
     selectedItemKey: displaySelectionKey,
     selectedLaunchpad,
     selectedThread,
     selectedThreadConfigurationReady,
+    selectedThreadDetailReady,
+    composerConfigurationPreview,
     selectedWorkspaceHandoffPending,
     // An archived thread keeps its history; the archived card stands in for
     // its composer, so archival is not reported as an error.
@@ -10776,12 +12529,14 @@ export function useThreadNavigation(
     setThreadExecutionMode: updateThreadExecutionMode,
     setAcpSessionRuntimeOption: updateAcpSessionRuntimeOption,
     setThreadExecutionModeError,
+    clearSetThreadExecutionModeError,
     cancelThreadExecutionModeQueue,
     setThreadModelSettings: updateThreadModelSettings,
     setThreadPrAutoDispatch: updateThreadPrAutoDispatch,
     cancelThreadPrAutoDispatch: cancelPendingThreadPrAutoDispatch,
     sendThreadPrAutoDispatchNow: sendPendingThreadPrAutoDispatchNow,
     setThreadModelSettingsError,
+    clearSetThreadModelSettingsError,
     updatingThreadExecutionMode,
     updateDirectoryLaunchpad,
     setBrowseMode: updateBrowseMode,
@@ -10811,10 +12566,17 @@ export function useThreadNavigation(
     setDirectoryPin,
     reorderDirectoryPins,
     setDirectoryThreadsCollapsed,
+    setDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed,
+    setThreadSettled,
+    setThreadSnooze,
+    snoozeClockNow,
+    settleDirectoryUnpinned,
     setProjectForgeAutomation,
     listProjectHeldWakeups,
     resolveProjectHeldWakeups,
     loadedRows: state.rows,
+    contextWindows,
     pagedNavigation: boundedNavigation,
     pagesAwaitingRows,
     selectedLaunchpadConfigurationReady: Boolean(activeFederatedLaunchpad) || launchpadConfiguration.ready,

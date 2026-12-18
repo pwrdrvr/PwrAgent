@@ -1,7 +1,7 @@
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { canRetryAfterShutdown, collectedE2eFilesMatch, groupUnitRetries, planE2eRetry, planUnitRetry, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { collectedE2eFilesMatch, describeUnfinishedUnitRun, groupUnitRetries, planE2eRetry, planUnitRetry, shutdownRetryRefusal, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, unresolvedUnitTests } from "./retry-failures.mjs";
 
 const directory = path.resolve(".local/ci/retry");
 const read = (name) => JSON.parse(readFileSync(path.join(directory, name), "utf8"));
@@ -10,21 +10,70 @@ const summary = (line) => {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
 };
 const budget = 20;
+const closedShutdownCircuit = { schemaVersion: 1, consecutiveAbnormalCloses: 0, open: false, forceKilledInStreak: false };
 const plannedE2eFiles = () => {
   const list = process.env.E2E_TEST_LIST;
   return list ? readFileSync(list, "utf8").trimEnd().split("\n") : undefined;
 };
 
 function retryUnits() {
+  if (!existsSync(path.join(directory, "unit-first.json"))) {
+    throw new Error("The first unit run wrote no report; it failed or stopped before Vitest started running tests (see the Test step log)");
+  }
   const first = read("unit-first.json");
+  const unfinished = describeUnfinishedUnitRun(first);
+  if (unfinished) {
+    summary("### Unit retry unavailable: the first run did not finish");
+    for (const line of unfinished) summary(line);
+    process.exitCode = 1;
+    return;
+  }
   const plan = planUnitRetry(first, budget);
   summary(`### Unit retry: ${plan.tests.length} initially failed test(s), budget ${budget}`);
   for (const test of plan.tests) {
     summary(`- ${test.project}: ${test.file} — ${test.name}`);
   }
-  let passed = true;
+  finishLane(runGroups(groupUnitRetries(plan, first)));
+}
+
+// Only the shard can transfer failures. Standalone retries and the final
+// gate must fail if even one selected test is still red.
+function finishLane(failed) {
+  const lane = process.argv[3];
+  if (!lane) {
+    if (failed.length) throw new Error("Unit tests still failing");
+    return;
+  }
+  const tests = failed.map(({ id, name, project, file }) => ({
+    id, name, project, file: path.relative(process.cwd(), file).replaceAll("\\", "/"),
+  }));
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(path.join(directory, `${lane}.json`), JSON.stringify({ lane, tests }));
+  if (tests.length) summary(`Delegated ${tests.length} unresolved test(s) to the unit retry job.`);
+}
+
+function replayUnits() {
+  const tests = JSON.parse(readFileSync(process.env.UNIT_REPLAY_FILE, "utf8"));
+  if (!tests.length) throw new Error("No tests selected for replay");
+  // Keep name filters local to one file, even across different shards.
+  const groups = new Map();
+  for (const test of tests) {
+    const file = path.resolve(test.file).replaceAll("\\", "/");
+    const key = JSON.stringify([test.project, file]);
+    if (!groups.has(key)) groups.set(key, { project: test.project, files: [file], tests: [] });
+    groups.get(key).tests.push({ ...test, file });
+    summary(`- ${test.project}: ${test.file} — ${test.name}`);
+  }
+  mkdirSync(directory, { recursive: true });
+  const failed = runGroups(groups.values());
+  if (failed.length) throw new Error(`${failed.length} test(s) still failing. Rerun this job to replay the selected tests.`);
+  summary(`All ${tests.length} unresolved tests passed on the fresh runner.`);
+}
+
+function runGroups(groups) {
+  const failed = [];
   let index = 0;
-  for (const { project, files, tests } of groupUnitRetries(plan, first)) {
+  for (const { project, files, tests } of groups) {
     const pattern = unitRetryNamePattern(tests);
     const report = path.join(directory, `unit-retry-${index++}.json`);
     rmSync(report, { force: true });
@@ -33,16 +82,10 @@ function retryUnits() {
       `--project=${project}`, ...files, "--testNamePattern", pattern,
       "--reporter=default", "--reporter=./scripts/ci/vitest-ci-reporter.mjs",
     ], { stdio: "inherit", env: { ...process.env, PWRAGENT_CI_TEST_REPORT: report } });
-    let valid = false;
-    try {
-      valid = result.status === 0 && verifyUnitRetry({ tests }, JSON.parse(readFileSync(report, "utf8")));
-    } catch {
-      // A missing report or crashed process cannot clear the original failure.
-    }
-    if (!valid) passed = false;
+    failed.push(...unresolvedUnitTests({ tests }, JSON.parse(readFileSync(report, "utf8")), result.status));
   }
-  summary(passed ? "All selected unit tests passed on retry." : "Unit retry failed or did not run the selected tests.");
-  if (!passed) process.exitCode = 1;
+  if (!failed.length) summary("All selected unit tests passed on retry.");
+  return failed;
 }
 
 function prepareE2e() {
@@ -50,12 +93,20 @@ function prepareE2e() {
   const files = plannedE2eFiles();
   if (files && !collectedE2eFilesMatch(first, files)) throw new Error("The E2E slice did not collect every planned file");
   const plan = planE2eRetry(first, read("e2e-last.json"), budget);
-  const circuit = path.resolve("apps/desktop/test-results/electron-shutdown-circuit.json");
-  if (process.env.PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER === "1" && existsSync(circuit)
-    && !canRetryAfterShutdown(JSON.parse(readFileSync(circuit, "utf8")))) {
-    throw new Error("Electron shutdown was abnormal; the circuit must not be reset for a retry");
+  let circuitLine;
+  if (process.env.PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER === "1") {
+    const circuit = path.resolve("apps/desktop/test-results/electron-shutdown-circuit.json");
+    // The fixture writes the file at the first recorded close; none means no close.
+    const state = existsSync(circuit) ? JSON.parse(readFileSync(circuit, "utf8")) : closedShutdownCircuit;
+    const refusal = shutdownRetryRefusal(state);
+    if (refusal) throw new Error(`Electron shutdown circuit: ${refusal}`);
+    // Playwright clears test-results/ at startup; global setup restores this
+    // through PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE so the retry continues the circuit.
+    writeFileSync(path.join(directory, "e2e-shutdown-circuit-seed.json"), `${JSON.stringify(state)}\n`);
+    circuitLine = `The retry continues the Electron shutdown circuit at ${state.consecutiveAbnormalCloses} consecutive abnormal close(s).`;
   }
   summary(`### E2E retry: ${plan.tests.length} initially failed test(s), budget ${budget}`);
+  if (circuitLine) summary(circuitLine);
   for (const test of plan.tests) summary(`- ${test.name}`);
   // Playwright clears these locations at startup. Preserve the first attempt.
   for (const name of ["test-results", "playwright-report"]) {
@@ -75,9 +126,11 @@ try {
   mkdirSync(directory, { recursive: true });
   switch (process.argv[2]) {
     case "unit": retryUnits(); break;
+    case "unit-replay": replayUnits(); break;
     case "unit-verify": {
       const report = read("unit-first.json");
       if (!verifyInitialUnitRun(report)) throw new Error("The unit slice did not complete successfully");
+      finishLane([]);
       const tests = report.suites.flatMap((suite) => suite.tests);
       const passed = tests.filter((test) => test.state === "passed").length;
       summary(`Unit slice completed: ${tests.length} discovered, ${passed} passed, ${tests.length - passed} skipped.`);

@@ -31,6 +31,8 @@ export type AgentFollowUpToolService = {
     scheduledFor: number;
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+    reviewFix?: boolean;
+    invokingTurnId?: string;
   }): Promise<ScheduledThreadAction>;
   list(request: FollowUpThread): { actions: ScheduledThreadAction[] };
 };
@@ -43,7 +45,7 @@ export function buildAgentFollowUpToolHandler(
   service: AgentFollowUpToolService,
   now: () => number = Date.now,
 ): AgentFollowUpToolHandler {
-  return async (args, thread, provenance): Promise<PwrAgentThreadInspectionResponse> => {
+  return async (args, thread, provenance, options): Promise<PwrAgentThreadInspectionResponse> => {
     const allowed = new Set(["action", "delayMinutes", "at", "prompt", "followUpId"]);
     if (!args || typeof args !== "object" || Object.keys(args).some((key) => !allowed.has(key))) {
       return failure("invalid_arguments", "schedule_follow_up takes action, delayMinutes, at, prompt and followUpId only. It always acts on the calling thread.");
@@ -87,6 +89,8 @@ export function buildAgentFollowUpToolHandler(
           scheduledFor,
           prompt: typeof args.prompt === "string" ? args.prompt : "",
           provenance,
+          ...(options?.reviewFix ? { reviewFix: true } : {}),
+          ...(options?.invokingTurnId ? { invokingTurnId: options.invokingTurnId } : {}),
         });
         return status({ followUp: summarize(action) });
       }
@@ -127,7 +131,8 @@ function summarize(action: ScheduledThreadAction): AgentFollowUpSummary {
     status: action.status,
     scheduledFor: new Date(action.scheduledFor).toISOString(),
     setBy: action.origin === "agent" ? "agent" : action.origin === "messaging" ? "messaging" : "operator",
-    cancellable: action.origin === "agent"
+    // A notice is cancelled with notify_operator, not as a follow-up.
+    cancellable: action.origin === "agent" && action.kind !== "notification"
       && (action.status === "scheduled" || action.status === "held" || action.status === "queued"),
     prompt: text.length > PROMPT_PREVIEW_MAX_CHARS ? `${text.slice(0, PROMPT_PREVIEW_MAX_CHARS - 1).trimEnd()}…` : text,
   };

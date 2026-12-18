@@ -9,6 +9,7 @@ import { isThreadRepositoryPr, primaryRepositoryKey } from "./thread-pr-reposito
 export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefined): PrBranchDrift | undefined {
   const working = thread?.gitWorkingState;
   const baseBranch = working?.baseBranch;
+  const baseRepository = working?.baseRepository?.trim().toLowerCase() || undefined;
   const behind = working?.baseBehindCommitCount;
   const ahead = working?.baseAheadCommitCount;
   const upstreamBranch = working?.upstreamBranch;
@@ -18,7 +19,10 @@ export function useThreadPrBranchDrift(thread: NavigationThreadSummary | undefin
     prs: thread.prs ?? [],
     branch: thread.observedGitBranch?.trim() || thread.gitBranch,
     baseBranch,
-    isThreadRepository: (pr) => isThreadRepositoryPr(repository, pr),
+    // When Git identified the measured base remote's canonical repository,
+    // match against it directly (even if primaryRepositoryKey is absent) so
+    // non-origin base drift never leaks onto unrelated or origin-only PRs.
+    isThreadRepository: (candidate) => isThreadRepositoryPr(baseRepository ?? repository, candidate),
   });
   const prKey = pr ? buildPullRequestStatusKey(pr) : undefined;
 

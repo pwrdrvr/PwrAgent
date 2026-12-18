@@ -2,6 +2,18 @@ import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federati
 import type { ResearchChange } from "@pwragent/shared/research";
 import type { DesktopApi } from "./desktop-api";
 
+/** Tags a remote-scoped cover reader with its owner so cover caches stay per-instance. */
+const coverReaderOwnerKeys = new WeakMap<
+  NonNullable<DesktopApi["renderTranscriptPdfCover"]>,
+  string
+>();
+
+export function coverReaderOwnerKey(
+  reader: DesktopApi["renderTranscriptPdfCover"],
+): string | undefined {
+  return reader ? coverReaderOwnerKeys.get(reader) : undefined;
+}
+
 export function scopeDesktopApiToFederationTarget(
   desktopApi: DesktopApi | undefined,
   federationTarget: FederationRemoteTarget | undefined,
@@ -15,6 +27,19 @@ export function scopeDesktopApiToFederationTarget(
   const openApplication = desktopApi.openApplication;
   const resolveTranscriptFiles = desktopApi.resolveTranscriptFiles;
   const readMarkdownFile = desktopApi.readMarkdownFile;
+  const renderTranscriptPdfCover = desktopApi.renderTranscriptPdfCover;
+  const scopedRenderTranscriptPdfCover = renderTranscriptPdfCover
+    ? async (request: Parameters<typeof renderTranscriptPdfCover>[0]) =>
+        await renderTranscriptPdfCover({ ...request, federationTarget })
+    : undefined;
+  if (scopedRenderTranscriptPdfCover) {
+    coverReaderOwnerKeys.set(
+      scopedRenderTranscriptPdfCover,
+      `remote:${federationTarget.instanceId}`,
+    );
+  }
+  const readTranscriptAudio = desktopApi.readTranscriptAudio;
+  const readTranscriptPdf = desktopApi.readTranscriptPdf;
   const readUsageActivity = desktopApi.readUsageActivity;
   const openMarkdownFileViewer = desktopApi.openMarkdownFileViewer;
   const refreshDirectoryGitStatuses = desktopApi.refreshDirectoryGitStatuses;
@@ -46,6 +71,18 @@ export function scopeDesktopApiToFederationTarget(
 
   return {
     ...desktopApi,
+    getNavigationQueryPage: desktopApi.getNavigationQueryPage
+      ? (request, consumer) => desktopApi.getNavigationQueryPage!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
+    getNavigationSelectedDetail: desktopApi.getNavigationSelectedDetail
+      ? (request, consumer) => desktopApi.getNavigationSelectedDetail!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
+    getNavigationQueueProjection: desktopApi.getNavigationQueueProjection
+      ? (request, consumer) => desktopApi.getNavigationQueueProjection!(
+          { ...request, federationTarget: request.federationTarget ?? federationTarget }, consumer)
+      : undefined,
     setThreadAgent: setThreadAgent
       ? async (request) => await setThreadAgent({ ...request, federationTarget })
       : undefined,
@@ -109,8 +146,6 @@ export function scopeDesktopApiToFederationTarget(
     connectPwrGit: undefined,
     openPwrGit: undefined,
     openPwrGitDownload: undefined,
-    // The dashboard link signs in with the viewer's own CLI login.
-    openSandboxerLink: undefined,
     // A Boat key is stored on the machine whose threads use it.
     connectBoat: undefined,
     startBoatSignIn: undefined,
@@ -133,6 +168,17 @@ export function scopeDesktopApiToFederationTarget(
     revealPath: undefined,
     resolveTranscriptFiles: resolveTranscriptFiles
       ? async (request) => await resolveTranscriptFiles({ ...request, federationTarget })
+      : undefined,
+    // A peer thread's retained PDF lives on its owner: render the cover and
+    // read the viewer's bytes there, and never hand its owner-local path to
+    // this machine's default app.
+    renderTranscriptPdfCover: scopedRenderTranscriptPdfCover,
+    openTranscriptPdf: undefined,
+    readTranscriptAudio: readTranscriptAudio
+      ? async (request) => await readTranscriptAudio({ ...request, federationTarget })
+      : undefined,
+    readTranscriptPdf: readTranscriptPdf
+      ? async (request) => await readTranscriptPdf({ ...request, federationTarget })
       : undefined,
     readMarkdownFile: readMarkdownFile
       ? async (request) => await readMarkdownFile({ ...request, federationTarget })

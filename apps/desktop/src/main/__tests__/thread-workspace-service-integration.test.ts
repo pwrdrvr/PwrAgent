@@ -4,6 +4,7 @@ import {
   createAgentOverlay,
   createDeferred,
   git,
+  mockArchiveWorktreePresence,
   pathExists,
   createOverlayStoreMock,
   MockBackendClient,
@@ -14,8 +15,11 @@ import {
   createKimiAcpRegistry,
   callRegistryMcpTool,
   answerAcpSessionCancel,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import type { ListInstanceProjectsResult } from "@pwragent/shared/contracts/federation-tools";
+import { registryModules } from "../app-server/backend-registry-wiring";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { launchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import {
@@ -59,8 +63,10 @@ import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage } from "@anthropic-ai/claude-agent-sdk";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { AgentToolMcpServerLike } from "../agent-tools/agent-tool-mcp-server";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
+import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { createResearchAgentHandler } from "../research/research-runtime";
 import { ResearchService } from "@pwragent/owner-core/research-service";
@@ -186,28 +192,52 @@ describe("DesktopBackendRegistry", () => {
   });
 
   describe("research handoff admission", () => {
-    it("research catalogs follow the live experiment and discovery gates", async () => {
+    it.each([false, true])("requires a recorded Research tool, MCP, or negotiated Codex refresh (%s)", async (refresh) => {
+      const codexClient = new MockBackendClient({
+        serverCapabilities: refresh
+          ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+          : {},
+      });
+      const overlayStore = createOverlayStoreMock();
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+      onTestFinished(() => registry.close());
       let enabled = false;
-      let discovery = true;
-      const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(), resolveCodexToolDiscovery: () => discovery });
+      registry.setResearchHandler(async () => ({}), undefined, () => enabled);
+      const { threadId } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      enabled = true;
+      expect(await registry.canStartCodexResearch(threadId)).toBe(refresh);
+      expect(await registry.canStartCodexResearch("unrecorded-catalog")).toBe(refresh);
+
+      const { threadId: researchThread } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId: researchThread }))
+        ?.codexCapabilityToolNames).toContain("research_start");
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(true);
+
+      await overlayStore.setThreadExecutionMode({ backend: "codex", threadId: "mcp", executionMode: "default", codexAgentToolsMcp: true });
+      expect(await registry.canStartCodexResearch("mcp")).toBe(true);
+      enabled = false;
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(false);
+    });
+
+    it("defers Research tools while its experiment is enabled", async () => {
+      let enabled = false;
+      const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock() });
       onTestFinished(() => registry.close());
       registry.setResearchHandler(async () => ({}), undefined, () => enabled);
       const catalog = registry as unknown as { buildCodexParentDynamicTools: (tokenMiser: boolean) => Promise<DynamicToolSpec[]> };
-      for (const [feature, discover] of [[false, true], [true, true], [true, false], [false, true]]) {
-        enabled = feature; discovery = discover;
+      for (const feature of [false, true, false]) {
+        enabled = feature;
         const tools = (await catalog.buildCodexParentDynamicTools(false)).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
-        expect(tools).toHaveLength(feature && discover ? 5 : 0);
+        expect(tools).toHaveLength(feature ? 5 : 0);
         expect(tools.every((tool) => tool.deferLoading === true)).toBe(true);
       }
     });
 
-    it("offers and accepts research on every backend; Codex Tool Discovery gates only Codex's own catalog", async () => {
-      // Every combination of the two settings, through the real MCP server an ACP or Claude thread uses.
-      for (const [enabled, discovery] of [[false, false], [false, true], [true, false], [true, true]] as const) {
+    it("offers and accepts research on local backends while enabled", async () => {
+      for (const enabled of [false, true]) {
         const backend = "acp:kimi" as const;
         const threadId = "kimi-session-1";
         const { registry } = createKimiAcpRegistry({
-          resolveCodexToolDiscovery: () => discovery,
           startPrompt: vi.fn((params) => ({ sessionId: params.sessionId, turnId: params.turnId! })),
         });
         const summaries = vi.fn(() => []);
@@ -220,21 +250,27 @@ describe("DesktopBackendRegistry", () => {
         try {
           const catalog = registry as unknown as { buildCodexParentDynamicTools: (tokenMiser: boolean) => Promise<DynamicToolSpec[]> };
           const codexTools = (await catalog.buildCodexParentDynamicTools(false)).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
-          expect(codexTools).toHaveLength(enabled && discovery ? 5 : 0);
+          expect(codexTools).toHaveLength(enabled ? 5 : 0);
 
           await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
           const turn = await registry.startTurn({ backend, threadId, input: [{ type: "text", text: "Coordinate research" }] }, "federation");
           // An ACP turn keeps its `pending:<session>:<time>` ID for its whole life.
           expect(turn.turnId).toMatch(/^pending:kimi-session-1:/);
-          const server = (registry as unknown as { claudeAgentToolMcpServer: AgentToolMcpServerLike }).claudeAgentToolMcpServer;
+          const server = registry["agentToolMcpServer"]!;
           const registration = await server.registerClient({ backend, threadId });
           await client.connect(new StreamableHTTPClientTransport(new URL(registration.server.url), {
             requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
           }));
           const source = await client.callTool({ name: "get_current_turn_input_source", arguments: {} });
           expect(source.structuredContent).toEqual({ source: "federation" });
-          const listed = (await client.listTools()).tools.map(({ name }) => name).filter((name) => name.startsWith("research_"));
-          expect(listed).toHaveLength(enabled ? 5 : 0);
+          expect((await client.listTools()).tools.filter(({ name }) => name.startsWith("research_"))).toEqual([]);
+          const research = await client.callTool({
+            name: "tool_search",
+            arguments: { query: "research_start research_read research_update research_search research_assign" },
+          });
+          const { tools } = research.structuredContent as { tools: Array<{ name: string }> };
+          expect(tools.map(({ name }) => name).filter((name) => name.startsWith("research_")).sort())
+            .toEqual(codexTools.map(({ name }) => name).sort());
           expect(registry.researchContextIsLive({ backend, threadId, turnId: turn.turnId, callId: "live", transport: "mcp" })).toBe(enabled);
           expect(registry.researchContextIsLive({ backend, threadId, turnId: "ended-turn", callId: "stale", transport: "mcp" })).toBe(false);
           // Claude reaches the same MCP server; its turns carry opaque IDs.
@@ -247,7 +283,9 @@ describe("DesktopBackendRegistry", () => {
           } } } as AgentEvent);
           expect(registry.researchContextIsLive({ backend: "claude", threadId: "claude-coordinator", turnId: "claude-turn", callId: "ended", transport: "mcp" })).toBe(false);
           if (enabled) {
-            const result = await client.callTool({ name: "research_read", arguments: {} });
+            const result = await client.callTool({
+              name: "call_pwragent_tool", arguments: { toolName: "research_read", arguments: {} },
+            });
             expect(result.isError).not.toBe(true);
             expect(summaries).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ backend, threadId, turnId: turn.turnId }));
           }
@@ -361,7 +399,7 @@ describe("DesktopBackendRegistry", () => {
         expect(registry.researchContextIsLive({ ...coordinator, turnId: parentTurn.turnId, callId: "start", transport: "mcp" })).toBe(true);
         atProviderPrompt.mockClear();
 
-        const server = (registry as unknown as { claudeAgentToolMcpServer: AgentToolMcpServerLike }).claudeAgentToolMcpServer;
+        const server = registry["agentToolMcpServer"]!;
         const registration = await server.registerClient(coordinator);
         await client.connect(new StreamableHTTPClientTransport(new URL(registration.server.url), {
           requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
@@ -437,6 +475,57 @@ describe("DesktopBackendRegistry", () => {
     const researchHandoff = () => ({ operation: "handoff_task" as const,
       context: { backend: "codex" as const, threadId: "research-parent", turnId: "research-parent-turn", callId: "research-start:a1" },
       args: { task: "Explore event ordering", title: "Events", workspaceMode: "none" as const, messagingAttachment: "none" as const },
+    });
+
+    it("preserves refusal codes on an MCP send that fails before dispatch returns", async () => {
+      const threadId = "child";
+      const turnId = "child-turn";
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["thread/list", "turn/start"] },
+        threads: [{ id: threadId, title: "Child", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 }],
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient, overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": createAgentOverlay() } }),
+        threadTitleGenerationService: null,
+      });
+      onTestFinished(() => registry.close());
+      vi.spyOn(codexClient, "startTurn").mockImplementation(async () => {
+        await registry.publishLocalEvent({ backend: "codex", notification: {
+          method: "turn/failed", params: { threadId, turnId, turn: {
+            id: turnId, status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" },
+          } },
+        } });
+        return { threadId, turnId };
+      });
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "agent-thread", turnId: "caller", turn: { id: "caller" } },
+      } });
+      const response = await callRegistryMcpTool({
+        registry, backend: "codex", threadId: "agent-thread", turnId: "caller", tool: "send_message_to_thread",
+        args: { backend: "codex", threadId, prompt: "Check status" },
+      });
+      expect(response.structuredContent).toMatchObject({ threadId, turnId, turnError: {
+        turnId, category: "refusal", errorCode: "cyberPolicy", message: "Request refused",
+      } });
+    });
+
+    it("preserves refusal codes and accepted child identity on a terminal start response", async () => {
+      const { registry, codexClient } = await readyResearchRegistry();
+      const turnId = "fast-refusal";
+      vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+        const { threadId } = params;
+        const { onTerminalResult } = params as Parameters<import("../app-server/backend-registry-types").BackendClient["startTurn"]>[0];
+        onTerminalResult?.({ threadId, turn: {
+          id: turnId, status: "failed", error: { message: "Request refused", codexErrorInfo: "cyberPolicy" },
+        } });
+        return { threadId, turnId };
+      });
+      const result = await registry.handoffResearchWorker(researchHandoff(), () => {});
+      expect(result).toMatchObject({ ok: true, data: {
+        threadId: "research-worker", turnId,
+        turnError: { turnId, message: "Request refused", errorCode: "cyberPolicy", category: "refusal" },
+      } });
+      expect(registry.getActiveTurnForThread({ backend: "codex", threadId: "research-worker" })).toBeUndefined();
     });
 
     it("binds a research handoff before the provider admits its first model turn", async () => {
@@ -544,6 +633,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("resumes Codex turns in the current handoff worktree cwd", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/thread-1/app"]);
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
     });
@@ -889,6 +979,48 @@ describe("DesktopBackendRegistry", () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it("rejects same-backend rules that override explicit handoff options before creating a child", async () => {
+    const db = openInMemoryStateDb();
+    const store = new TurnRoutingStore(db);
+    const models = ["first", "second"].map((id) => ({
+      id, supportsReasoning: true, reasoningEfforts: ["low", "high"], supportsFast: true, serviceTiers: ["priority", "flex", "fast"],
+    }));
+    const turnRouting = new TurnRoutingService(store, undefined, async () => ({ models }), () => true);
+    const codexClient = new MockBackendClient({ models, threads: [
+      { id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 },
+    ] });
+    const registry = createDesktopBackendRegistry({ codexClient, turnRouting, overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null, createScratchProjectDirectory: async () => "/fixture/child" });
+    try {
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
+      } });
+      for (const set of [{ model: "second" }, { reasoningEffort: "low" }, { serviceTier: "flex" }]) {
+        store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" }, set }));
+        const result = await callRegistryMcpTool({
+          registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+          callId: JSON.stringify(set), args: { task: "Inspect", model: "first", workspaceMode: "none",
+            modelOptions: { reasoningEffort: "high", serviceTier: "priority" } },
+        });
+        expect(result).toMatchObject({ isError: true, structuredContent: {
+          code: "invalid_arguments", message: expect.stringContaining("modelOptions"),
+        } });
+        expect(codexClient.lastStartThreadParams).toBeUndefined();
+      }
+      store.upsert(parseTurnRoutingRule({ id: "override", match: { backend: "codex", callerKind: "handoff" },
+        set: { serviceTier: "priority" } }));
+      const equivalent = await callRegistryMcpTool({
+        registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
+        callId: "fast-alias", args: { task: "Summarize", model: "first", workspaceMode: "none",
+          modelOptions: { serviceTier: "fast", fastMode: true } },
+      });
+      expect(equivalent).toMatchObject({ structuredContent: { inheritedSettings: { serviceTier: "priority", fastMode: true } } });
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
   it.each([false, true])("normalizes inherited handoff settings for a new model with reasoning=%s", async (supportsReasoning) => {
     const codexClient = new MockBackendClient({
       models: [
@@ -907,7 +1039,7 @@ describe("DesktopBackendRegistry", () => {
       await registry.publishLocalEvent({ backend: "codex", notification: {
         method: "turn/started", params: { threadId: "parent", turnId: "parent-turn", turn: { id: "parent-turn" } },
       } });
-      const handoff = (settings: { reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
+      const handoff = (settings: { modelOptions?: Record<string, string | boolean>; reasoningEffort?: string; fastMode?: boolean; serviceTier?: string }) => callRegistryMcpTool({
         registry, backend: "codex", threadId: "parent", turnId: "parent-turn", tool: "handoff_task",
         callId: `model-settings:${JSON.stringify(settings)}`,
         args: { task: "Inspect the fixture", model: "child-model", workspaceMode: "none", ...settings },
@@ -918,7 +1050,12 @@ describe("DesktopBackendRegistry", () => {
         } });
         expect(codexClient.lastStartThreadParams).toBeUndefined();
       }
-      const child = await handoff({});
+      const rejected = await handoff({ modelOptions: { reasoningEffort: "high" } });
+      expect(rejected).toMatchObject({ isError: true, structuredContent: {
+        code: "invalid_arguments", message: expect.stringContaining("reasoningEffort"),
+      } });
+      expect(codexClient.lastStartThreadParams).toBeUndefined();
+      const child = await handoff(supportsReasoning ? { modelOptions: { reasoningEffort: "low" } } : {});
       expect(child).toMatchObject({ structuredContent: { inheritedSettings: { model: "child-model" } } });
       expect(codexClient.lastStartThreadParams).toMatchObject({
         model: "child-model", reasoningEffort: supportsReasoning ? "low" : undefined,
@@ -931,6 +1068,63 @@ describe("DesktopBackendRegistry", () => {
     } finally {
       await registry.close();
     }
+  });
+
+  it.each(["model list", "config option"])("starts the first OpenCode prompt on the provider returned by discovery via %s", async (source) => {
+    const backend = "acp:opencode" as AcpBackendId;
+    const models = ["first/summary", "second/summary"].map((id) => ({ id, label: "Summary" }));
+    const installedAgent = {
+      ...createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered", checkedAt: 1000,
+        models: { currentModelId: models[0]!.id, availableModels: models },
+        ...(source === "config option" ? { configOptions: [{
+          id: "engine", category: "model", label: "Model", type: "select" as const, currentValue: models[0]!.id,
+          values: models.map(({ id, label }) => ({ value: id, label })),
+        }] } : {}),
+      }),
+      registryId: "opencode", name: "OpenCode",
+    };
+    const codexClient = new MockBackendClient({
+      threads: [{ id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 }],
+    });
+    const { registry, acpClient, sessions } = createKimiAcpRegistry({ installedAgent, codexClient, sessionId: "child" });
+    onTestFinished(() => registry.close());
+    const settings = vi.spyOn(await import("../settings/desktop-settings-singleton"), "getDesktopSettingsService")
+      .mockReturnValue({ readFederationConfig: () => ({ instanceLabel: "Local" }) } as never);
+    onTestFinished(() => { settings.mockRestore(); });
+    const discover = createFederationAgentToolsHandler({
+      runtime: () => ({
+        health: async () => ({ instanceId: "pwr_local", peers: [] }),
+        localBackend: () => ({
+          listBackends: registry.listBackends.bind(registry),
+          getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [] }),
+        }),
+      }) as never,
+      collectHostInfo: async () => { throw new Error("No host info"); },
+    });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
+    } });
+    const context = { backend: "codex" as const, threadId: "parent", turnId: "turn", callId: "list" };
+    const result = await discover({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local" } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const catalog = (result.data as ListInstanceProjectsResult).backends?.find((entry) => entry.backend === backend);
+    const selected = catalog?.modelOptions?.find((model) => model.providerId === "second" && model.label === "Summary");
+    expect(selected?.id).toBe(models[1]!.id);
+    const response = await callRegistryMcpTool({
+      registry, ...context, callId: "handoff", tool: "handoff_task",
+      args: { task: "Summarize the changelog.", backend: catalog?.backend, model: selected?.id, workspaceMode: "none" },
+    });
+    expect(response.structuredContent).toMatchObject({ inheritedSettings: { backend, model: models[1]!.id } });
+    const expected = source === "model list"
+      ? { currentModelId: models[1]!.id }
+      : { configValues: { engine: models[1]!.id } };
+    expect(acpClient.startSession).toHaveBeenCalledWith(expect.objectContaining({
+      acpRuntime: expect.objectContaining(expected),
+    }));
+    expect(sessions.find((session) => session.sessionId === "child")?.acpRuntime).toMatchObject(expected);
+    expect(acpClient.startPrompt).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "child" }));
   });
 
   it("rejects a Grok model on an inherited Codex backend and accepts an explicit Grok backend", async () => {
@@ -1155,7 +1349,7 @@ describe("DesktopBackendRegistry", () => {
 
     if (expectedMode === undefined) {
       expect(response).toMatchObject({ success: false });
-      expect(JSON.stringify(response)).toContain("Auto access is supported only by Codex.");
+      expect(JSON.stringify(response)).toContain("Auto access is supported only by Codex and Grok Build.");
       expect(acpClient.startSession).not.toHaveBeenCalled();
       await registry.close();
       return;
@@ -2952,6 +3146,7 @@ script = "printf setup"
   });
 
   it("reports running workspace moves as in-progress quit work", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/app-feature-handoff"]);
     const handoffDeferred = createDeferred<{
       backend: "codex";
       threadId: string;
@@ -3213,6 +3408,7 @@ script = "printf setup"
   });
 
   it("runs queued same-thread workspace moves after the invoking turn ends", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/app-feature-handoff"]);
     const thread: AppServerThreadSummary = {
       id: "ordinary-thread",
       title: "Parent Thread",
@@ -3640,6 +3836,7 @@ script = "printf setup"
   });
 
   it("starts the workspace move continuation before queued same-thread turns", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/app-feature-handoff"]);
     const thread: AppServerThreadSummary = {
       id: "ordinary-thread",
       title: "Parent Thread",
@@ -4062,6 +4259,7 @@ script = "printf setup"
   });
 
   it("retains queued turns when success continuation cannot start", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/app-feature-handoff"]);
     const thread: AppServerThreadSummary = {
       id: "ordinary-thread",
       title: "Parent Thread",
@@ -5455,7 +5653,7 @@ script = "printf setup"
     }
   });
 
-  it("persists a confirmed Default Access handoff cwd as a trusted directory", async () => {
+  it.each(["approve", "cancel"] as const)("persists a Default Access handoff cwd only after approval (%s)", async (decision) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-handoff-cwd-trust-"));
     const parentPath = path.join(root, "parent-project");
     const repoPath = path.join(root, "trusted-project");
@@ -5510,6 +5708,7 @@ script = "printf setup"
         overlayStore,
         threadTitleGenerationService: null,
       });
+      onTestFinished(() => registry.close());
       const events: AgentEvent[] = [];
       const unsubscribe = registry.onEvent((event) => {
         events.push(event);
@@ -5526,23 +5725,19 @@ script = "printf setup"
         },
       });
 
-      const responsePromise = codexClient.emitRequest({
-        method: "item/tool/call",
-        params: {
-          threadId: "ordinary-thread",
-          turnId: "turn-1",
-          callId: "call-1",
-          requestId: "call-1",
-          namespace: "pwragent",
-          tool: "handoff_task",
-          arguments: {
-            task: "Investigate the trusted project.",
-            title: "Trusted project handoff",
-            workspaceMode: "project_local",
-            cwd: repoPath,
-          },
+      const controller = new AbortController();
+      const identity = { backend: "codex" as const, threadId: "ordinary-thread" };
+      const responsePromise = registry.handoffResearchWorker({
+        operation: "handoff_task",
+        context: { ...identity, turnId: "turn-1", callId: "call-1" },
+        signal: controller.signal,
+        args: {
+          task: "Investigate the trusted project.",
+          title: "Trusted project handoff",
+          workspaceMode: "project_local",
+          cwd: repoPath,
         },
-      } as AppServerPendingRequestNotification);
+      }, () => undefined);
 
       await vi.waitFor(() => {
         expect(
@@ -5559,6 +5754,20 @@ script = "printf setup"
           >;
         } => event.notification.method === "item/tool/requestUserInput",
       )!.notification;
+      const realRepoPath = expectedDir(await realpath(repoPath));
+      if (decision === "cancel") {
+        controller.abort();
+        await expect(responsePromise).resolves.toMatchObject({ ok: false, error: { code: "forbidden" } });
+        expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+        expect(codexClient.lastStartThreadParams).toBeUndefined();
+        await expect(overlayStore.getDirectoryLaunchpad({ directoryKey: `directory:${realRepoPath}` })).resolves.toBeUndefined();
+        await vi.waitFor(() => expect(events.map(({ notification }) => notification)).toContainEqual({
+          method: "serverRequest/resolved",
+          params: { threadId: identity.threadId, turnId: "turn-1", requestId: inputRequest.params.requestId },
+        }));
+        unsubscribe();
+        return;
+      }
       await registry.submitServerRequest({
         backend: "codex",
         threadId: "ordinary-thread",
@@ -5575,8 +5784,7 @@ script = "printf setup"
 
       const response = await responsePromise;
 
-      expect(response).toMatchObject({ success: true });
-      const realRepoPath = expectedDir(await realpath(repoPath));
+      expect(response).toMatchObject({ ok: true });
       expect(codexClient.lastStartThreadParams?.cwd).toBe(realRepoPath);
       await expect(
         overlayStore.getDirectoryLaunchpad({
@@ -6229,6 +6437,7 @@ script = "printf setup"
 
   it.each(["local", "worktree"] as const)("moves a scratch Codex conversation to another project and starts its next turn there: %s", async (workMode) => {
     const targetPath = workMode === "local" ? "/projects/demo" : "/worktrees/demo";
+    await mockArchiveWorktreePresence([targetPath]);
     const thread: AppServerThreadSummary = {
       id: "thread-1", title: "Research", titleSource: "explicit", source: "codex",
       projectKey: "/scratch/research", linkedDirectories: [], updatedAt: 2,
@@ -7705,6 +7914,29 @@ describe("DesktopBackendRegistry workspace recovery", () => {
       expect(codexClient.lastUpdateThreadMetadataParams).toEqual({
         threadId: "thread-1", gitInfo: { branch: "HEAD" },
       });
+    } finally {
+      await registry.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])("moves to the main checkout while keeping an obstructing file (ancestor: %s)", async (ancestor) => {
+    const { root, repo, worktree } = await mainCheckout();
+    const file = ancestor ? path.dirname(worktree) : worktree;
+    const archive = vi.fn();
+    const { registry, codexClient } = registryFor(worktreeThread(repo, worktree), {
+      recovery: { releaseMissingWorktree: vi.fn(async () => true) },
+      archive: { archive },
+    });
+    try {
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, "keep");
+      await expect(registry.moveThreadToMainCheckout({
+        backend: "codex", threadId: "thread-1", worktreePath: worktree,
+      })).resolves.toMatchObject({ repositoryPath: repo });
+      expect(archive).not.toHaveBeenCalled();
+      expect(codexClient.lastUpdateThreadWorkspaceParams).toEqual({ threadId: "thread-1", cwd: repo });
+      expect(await readFile(file, "utf8")).toBe("keep");
     } finally {
       await registry.close();
       await rm(root, { recursive: true, force: true });

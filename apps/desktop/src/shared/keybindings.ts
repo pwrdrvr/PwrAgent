@@ -21,11 +21,19 @@ export type KeybindingActionId =
   | "threads.new"
   | "threads.rename"
   | "threads.archive"
+  | "threads.settle"
+  | "threads.subthread_same_worktree"
+  | "threads.subthread_new_worktree"
+  | "threads.fork_same_worktree"
+  | "threads.fork_new_worktree"
+  | "threads.unlink_from_parent"
   | "threads.toggle_pin"
   | "threads.toggle_keep_at_top"
   | "threads.toggle_unread"
   | "threads.lock"
   | "threads.copy_link"
+  | "threads.send_to_machine"
+  | "threads.move_work_to_machine"
   | "threads.move_up"
   | "threads.move_down"
   | "navigation.jump_to_thread"
@@ -33,6 +41,8 @@ export type KeybindingActionId =
   | "navigation.find"
   | "navigation.back"
   | "navigation.forward"
+  | "navigation.previous_turn"
+  | "navigation.next_turn"
   | "navigation.toggle_attention"
   | "navigation.lens_attention"
   | "navigation.lens_drafts"
@@ -41,7 +51,9 @@ export type KeybindingActionId =
   | "navigation.lens_directories"
   | "layout.toggle_sidebar"
   | "layout.toggle_context_rail"
-  | "layout.toggle_project_index";
+  | "layout.toggle_project_index"
+  | "layout.toggle_terminal"
+  | "layout.maximize_terminal";
 
 /**
  * Where an action's chord is listened for.
@@ -113,6 +125,54 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     },
   },
   {
+    id: "threads.settle",
+    group: "threads",
+    label: "Settle Thread",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.subthread_same_worktree",
+    group: "threads",
+    label: "Sub-thread in Same Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.subthread_new_worktree",
+    group: "threads",
+    label: "Sub-thread in New Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.fork_same_worktree",
+    group: "threads",
+    label: "Fork into Same Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.fork_new_worktree",
+    group: "threads",
+    label: "Fork into New Worktree",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.unlink_from_parent",
+    group: "threads",
+    label: "Unlink from Parent",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
     id: "threads.toggle_pin",
     group: "threads",
     label: "Pin / Unpin",
@@ -150,6 +210,22 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     group: "threads",
     label: "Copy Thread Link",
     scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.send_to_machine",
+    group: "threads",
+    label: "Send Thread to Another Machine…",
+    scope: "thread",
+    firesInTextFields: true,
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: "threads.move_work_to_machine",
+    group: "threads",
+    label: "Move Work to Another Machine…",
+    scope: "global",
     firesInTextFields: true,
     defaults: { mac: [], other: [] },
   },
@@ -211,6 +287,24 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: true,
     defaults: { mac: ["CmdOrCtrl+]", "Alt+Right"], other: ["CmdOrCtrl+]", "Alt+Right"] },
+  },
+  {
+    id: "navigation.previous_turn",
+    group: "navigation",
+    label: "Previous Turn",
+    scopeLabel: "In the open thread's transcript",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Alt+Up"], other: ["CmdOrCtrl+Alt+Up"] },
+  },
+  {
+    id: "navigation.next_turn",
+    group: "navigation",
+    label: "Next Turn",
+    scopeLabel: "In the open thread's transcript",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Alt+Down"], other: ["CmdOrCtrl+Alt+Down"] },
   },
   {
     id: "navigation.toggle_attention",
@@ -284,6 +378,27 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: false,
     defaults: { mac: ["CmdOrCtrl+Shift+B"], other: ["CmdOrCtrl+Shift+B"] },
+  },
+  // VS Code's keys: ⌘J toggles its panel and ⌃` its terminal on macOS;
+  // Ctrl+` and Ctrl+J elsewhere. bb and t3code also use ⌘J. Both fire from
+  // inside the terminal, which passes them up instead of to the shell.
+  {
+    id: "layout.toggle_terminal",
+    group: "layout",
+    label: "Toggle Terminal",
+    scopeLabel: "For the open thread",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+J", "Ctrl+`"], other: ["Ctrl+`", "Ctrl+J"] },
+  },
+  {
+    id: "layout.maximize_terminal",
+    group: "layout",
+    label: "Maximize Terminal",
+    scopeLabel: "For the open thread; opens the terminal if it is closed",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Shift+J"], other: ["Ctrl+Shift+J"] },
   },
 ];
 

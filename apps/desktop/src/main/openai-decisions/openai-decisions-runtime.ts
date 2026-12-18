@@ -17,11 +17,18 @@ import { resolveActiveProfileName, resolvePwragentRoot } from "../profile";
 import type { OpenAIDecisionRegistryStorage } from "../storage/openai-decision-store";
 import { createOpenAIDecisionStorage } from "../storage/desktop-runtime-storage";
 import type { DecisionFileAccess } from "./decision-io-files";
-import { OpenAIDecisionsService, type OpenAIDecisionsServiceOptions } from "./openai-decisions-service";
+import {
+  OpenAIDecisionsService,
+  type OpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsServiceOptions,
+  type OpenAIDecisionsUsageRecorder,
+} from "./openai-decisions-service";
 
 const openAIDecisionsLog = getMainLogger("pwragent:openai-decisions");
 
 let flushPendingUsage: (() => Promise<void>) | undefined;
+let flushUsageOnly: (() => Promise<void>) | undefined;
+let recordExternalUsage: OpenAIDecisionsUsageRecorder | undefined;
 
 /**
  * What the thread's Decisions tab and Settings → AI Providers → Decisions
@@ -36,6 +43,12 @@ export type OpenAIDecisionsRail = Pick<
   | "railResultsFile"
   | "profileDecisions"
   | "deleteProfileDecision"
+  | "cancelThreadBatches"
+  | "hasActiveBackgroundBatch"
+  | "researchRunDecisionsSnapshot"
+  | "researchRunBatchPage"
+  | "researchRunBatchAction"
+  | "researchRunResultsFile"
 >;
 
 let rail: OpenAIDecisionsRail | undefined;
@@ -55,12 +68,42 @@ export async function flushOpenAIDecisionsUsage(): Promise<void> {
 }
 
 /**
+ * Writes pending batched decision usage now without closing the batcher.
+ * Useful in unit and write-budget tests that run multiple batched phases.
+ */
+export async function flushPendingOpenAIDecisionsUsage(): Promise<void> {
+  await flushUsageOnly?.();
+}
+
+/** Whether this owner's shared OpenAI Decisions usage batcher is installed. */
+export function hasOpenAIDecisionsUsageRuntime(): boolean {
+  return recordExternalUsage !== undefined;
+}
+
+/**
+ * Records OpenAI Decisions HTTP usage from internal host callers (such as
+ * Factory or Token Miser command gates) through this owner's shared usage
+ * batcher when initialized.
+ */
+export function recordOpenAIDecisionsAttemptsUsage(params: OpenAIDecisionsAttemptsUsage): void {
+  recordExternalUsage?.(params);
+}
+
+export function disposeOpenAIDecisionsRuntime(): void {
+  flushPendingUsage = undefined;
+  flushUsageOnly = undefined;
+  recordExternalUsage = undefined;
+  rail = undefined;
+}
+
+/**
  * Builds the decisions tool handler for this owner. The key is read from the
  * settings secret store on each invoke, inside the service, after local
  * validation; nothing here holds it.
  */
 export function createOpenAIDecisionsAgentToolsHandler(params: {
   settings: DecisionSettingsReader;
+  routing?: import("../turn-routing").TurnRoutingService;
   recordUsageLines: (lines: ThreadUsageLineRecord[]) => Promise<void>;
   /** Tells the calling thread's windows a batch moved. */
   announceBatch?: OpenAIDecisionsServiceOptions["announceBatch"];
@@ -70,7 +113,13 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
   resolveThreadRoots?: (caller: { backend: AppServerBackendKind; threadId: string }) => Promise<readonly string[]>;
   /** Private storage roots that `inputsFile` and `outputFile` may never touch. */
   privateStorageRoots?: () => readonly string[];
-}): PwrAgentOpenAIDecisionsHandler {
+  /** Research runs a thread belongs to, for research_run-scoped decisions and batch visibility. */
+  resolveCallerResearchRuns?: OpenAIDecisionsServiceOptions["resolveCallerResearchRuns"];
+  /** Research run participant lookup when the caller is a member. */
+  resolveResearchRunContext?: OpenAIDecisionsServiceOptions["resolveResearchRunContext"];
+  /** Called when a background batch settles; `woken` is false when no wake-up turn was delivered. */
+  onBackgroundBatchSettled?: OpenAIDecisionsServiceOptions["onBackgroundBatchSettled"];
+}): PwrAgentOpenAIDecisionsHandler & Pick<OpenAIDecisionsService, "invokeFactoryAssessment"> {
   // Opened on first tool call, so installing the handler never touches the
   // profile database during boot.
   let store: OpenAIDecisionRegistryStorage | undefined;
@@ -84,13 +133,34 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
       getActive: (decisionId) => lazyStore().getActive(decisionId),
       findActiveByName: (name, caller) => lazyStore().findActiveByName(name, caller),
       listVisible: (caller) => lazyStore().listVisible(caller),
+      listActiveForResearchRun: (researchRunId) => lazyStore().listActiveForResearchRun?.(researchRunId) ?? [],
       listActiveProfile: () => lazyStore().listActiveProfile(),
       hasDeletedName: (name, caller) => lazyStore().hasDeletedName(name, caller),
     },
     readApiKey: async () => await params.settings.resolveOpenAIDecisionsApiKey(),
-    readAccountSettings: () => {
-      const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings();
+    readApiKeyWithSource: async (caller) => {
+      const routed = await params.routing?.decisionKey(caller.threadId);
+      if (routed) return routed;
+      if (params.settings.resolveOpenAIDecisionsApiKeyWithSource) {
+        const resolved = await params.settings.resolveOpenAIDecisionsApiKeyWithSource();
+        return {
+          ...(resolved.value ? { value: resolved.value } : {}),
+          ...(resolved.source === "vault" && resolved.apiKeyId ? { apiKeyId: resolved.apiKeyId } : {}),
+        };
+      }
+      const value = await params.settings.resolveOpenAIDecisionsApiKey();
+      return value ? { value } : {};
+    },
+    readAccountSettings: (apiKeyId) => {
+      const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings(apiKeyId);
       return { ...(organizationId ? { organizationId } : {}), ...(projectId ? { projectId } : {}) };
+    },
+    onCredentialRejected: ({ apiKeyId, status, detail }) => {
+      if (!apiKeyId || !params.settings.recordApiKeyAuthError) return;
+      params.settings.recordApiKeyAuthError(apiKeyId, {
+        message: detail || `Provider rejected this API key${status ? ` (HTTP ${status})` : ""}.`,
+        ...(status ? { statusCode: status } : {}),
+      });
     },
     readSystemOneTarget: async (provider) => await readSystemOneTarget(params.settings, provider),
     readProviderModel: (provider) => {
@@ -103,6 +173,9 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     recordUsageLines: params.recordUsageLines,
     ...(params.announceBatch ? { announceBatch: params.announceBatch } : {}),
     ...(params.wakeThread ? { wakeThread: params.wakeThread } : {}),
+    ...(params.resolveCallerResearchRuns ? { resolveCallerResearchRuns: params.resolveCallerResearchRuns } : {}),
+    ...(params.resolveResearchRunContext ? { resolveResearchRunContext: params.resolveResearchRunContext } : {}),
+    ...(params.onBackgroundBatchSettled ? { onBackgroundBatchSettled: params.onBackgroundBatchSettled } : {}),
     // Each batch's answers as JSONL in its thread's storage, removed with the thread.
     batchResultsDirectory: (caller) => threadDecisionBatchDirectory({
       backend: caller.backend as AppServerBackendKind,
@@ -135,6 +208,8 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     },
   });
   flushPendingUsage = async () => await service.close();
+  flushUsageOnly = async () => await service.flushUsage();
+  recordExternalUsage = (usageParams) => service.recordAttemptsUsage(usageParams);
   rail = {
     railSnapshot: async (caller) => await service.railSnapshot(caller),
     railActiveBatches: (caller) => service.railActiveBatches(caller),
@@ -143,11 +218,18 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     railResultsFile: async (caller, batchId) => await service.railResultsFile(caller, batchId),
     profileDecisions: () => service.profileDecisions(),
     deleteProfileDecision: (decisionId) => service.deleteProfileDecision(decisionId),
+    cancelThreadBatches: async (caller, reason, options) => await service.cancelThreadBatches(caller, reason, options),
+    hasActiveBackgroundBatch: (caller, researchRunId) => service.hasActiveBackgroundBatch(caller, researchRunId),
+    researchRunDecisionsSnapshot: async (ctx, readiness) => await service.researchRunDecisionsSnapshot(ctx, readiness),
+    researchRunBatchPage: async (ctx, params) => await service.researchRunBatchPage(ctx, params),
+    researchRunBatchAction: async (ctx, batchId, action) => await service.researchRunBatchAction(ctx, batchId, action),
+    researchRunResultsFile: async (ctx, batchId) => await service.researchRunResultsFile(ctx, batchId),
   };
   return {
     register: (caller, args) => service.register(caller, args),
     list: (caller, args) => service.list(caller, args),
     invoke: async (caller, args, signal, onProgress) => await service.invoke(caller, args, signal, onProgress),
+    invokeFactoryAssessment: (caller, authority, input, signal) => service.invokeFactoryAssessment(caller, authority, input, signal),
     update: (caller, args) => service.update(caller, args),
     delete: (caller, args) => service.delete(caller, args),
     batchResults: async (caller, args) => await service.batchResults(caller, args),

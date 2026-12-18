@@ -1,3 +1,4 @@
+import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FederationTarget, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import type {
@@ -13,9 +14,11 @@ import {
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import type { DesktopApi } from "./desktop-api";
 import { applyNavigationThreadEvent } from "./navigation-thread-event";
+import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import {
   applyNavigationSelectedDetail,
+  hydrateSelectedCollections,
   navigationIdentitiesEqual,
   navigationIdentityKey,
   selectNavigationIdentity,
@@ -33,6 +36,26 @@ async function collectionRevision(ref: NavigationIdentity, name: NavigationDetai
   return btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
+// Published collection arrays are immutable. Count each array once, including
+// streamed replacements, without retaining it after the selection is released.
+const collectionBytes = new WeakMap<unknown[], number>();
+const encoder = new TextEncoder();
+
+function retainedCollectionBytes(values: NavigationDetailCollections, name: NavigationDetailCollectionName, nextBytes: number): number {
+  // Object braces, quoted ASCII key, colon, and the replacement array.
+  let total = 2 + name.length + 3 + nextBytes;
+  for (const [key, rows] of Object.entries(values)) {
+    if (key === name || !rows) continue;
+    let bytes = collectionBytes.get(rows);
+    if (bytes === undefined) {
+      bytes = encoder.encode(JSON.stringify(rows)).byteLength;
+      collectionBytes.set(rows, bytes);
+    }
+    total += 1 + key.length + 3 + bytes;
+  }
+  return total;
+}
+
 /** A row can select a thread; only this exact read can authorize its composer. */
 export function useNavigationSelectedDetail(params: {
   desktopApi?: DesktopApi;
@@ -41,6 +64,7 @@ export function useNavigationSelectedDetail(params: {
   enabled?: boolean;
   collections?: readonly NavigationDetailCollectionName[];
 }): {
+  identityKey?: string;
   state?: NavigationSelectionState;
   refresh: () => Promise<void>;
 } {
@@ -63,13 +87,14 @@ export function useNavigationSelectedDetail(params: {
   const canonicalRef = useRef<{ identity: string; detail: NavigationSelectedDetailResponse } | undefined>(undefined);
   const pullRequestKeysRef = useRef(new Set<string>());
   const sequenceRef = useRef(0);
+  const inFlightRef = useRef<{ identity: string; promise: Promise<void>; dirty: boolean } | undefined>(undefined);
   const consumerRef = useRef<string | undefined>(undefined);
   if (!consumerRef.current) consumerRef.current = `selected-detail:${++nextDetailConsumer}`;
   const connectionRef = useRef<{ owner: string; status: string } | undefined>(undefined);
   const collectionsRef = useRef<{ identity?: string; values: NavigationDetailCollections; revisions: Map<NavigationDetailCollectionName, string> }>({ values: {}, revisions: new Map() });
   const collectionConsumersRef = useRef(new Set<string>());
   const collectionPagesRef = useRef(new Map<NavigationDetailCollectionName, {
-    revision: string; values: unknown[]; cursor?: string; complete: boolean; pending?: Promise<void>;
+    revision: string; values: unknown[]; bytes: number; cursor?: string; complete: boolean; pending?: Promise<void>;
   }>());
   const [state, setState] = useState<NavigationSelectionState>();
   const refresh = useCallback(async () => {
@@ -78,6 +103,11 @@ export function useNavigationSelectedDetail(params: {
     if (!selectedRef || currentParams.enabled === false) return;
     const owner = currentParams.federationTarget?.scope === "remote" ? currentParams.federationTarget.instanceId : selectedRef.ownerInstanceId;
     if (owner && connectionRef.current?.owner === owner && connectionRef.current.status !== "connected") return;
+    const canonicalIdentity = JSON.stringify([selectedRef, currentParams.federationTarget]);
+    if (inFlightRef.current?.identity === canonicalIdentity) {
+      inFlightRef.current.dirty = true;
+      return inFlightRef.current.promise;
+    }
     const sequence = ++sequenceRef.current;
     const started = {
       ...selectNavigationIdentity(currentRef.current, selectedRef),
@@ -85,120 +115,169 @@ export function useNavigationSelectedDetail(params: {
     };
     currentRef.current = started;
     setState(started);
-    try {
-      if (!desktopApi?.getNavigationSelectedDetail) {
-        throw new Error("Desktop bridge is missing selected-thread detail support. Upgrade this instance.");
-      }
-      const canonicalIdentity = JSON.stringify([selectedRef, currentParams.federationTarget]);
-      const canonical = canonicalRef.current?.identity === canonicalIdentity ? canonicalRef.current.detail : undefined;
-      const detail = await desktopApi.getNavigationSelectedDetail({
-        protocol: 2,
-        ref: selectedRef,
-        federationTarget: currentParams.federationTarget,
-        includeWorkspaceConfiguration: true,
-        knownRevision: canonical?.revision,
-      }, consumerRef.current);
-      if (sequenceRef.current !== sequence) return;
-      const next = applyNavigationSelectedDetail({
-        state: detail.unchanged && canonical ? { ...started, detail: canonical, stale: false } : started,
-        sequence,
-        detail,
-      });
-      if (next.detail) canonicalRef.current = { identity: canonicalIdentity, detail: next.detail };
-      const collectionIdentity = JSON.stringify([selectedRef, currentParams.federationTarget]);
-      if (collectionsRef.current.identity !== collectionIdentity) {
-        collectionsRef.current = { identity: collectionIdentity, values: {}, revisions: new Map() };
-        collectionPagesRef.current.clear();
-      }
-      if (next.detail?.thread) next.detail = { ...next.detail, thread: { ...next.detail.thread, ...collectionsRef.current.values } };
-      pullRequestKeysRef.current = new Set(next.detail?.thread?.prs?.map(buildPullRequestStatusKey));
-      currentRef.current = next;
-      setState(next);
-      // Configuration is usable now. Historical collections have a separate
-      // lease/readiness and may finish after the operator starts composing.
-      if (detail.collections?.length && next.detail?.thread) {
-        const pendingManifests = detail.collections.filter((manifest) =>
-          (!currentParams.collections || currentParams.collections.includes(manifest.name))
-          && collectionsRef.current.revisions.get(manifest.name) !== manifest.revision);
-        if (pendingManifests.length === 0) {
-          if (currentRef.current?.collectionReadiness !== "ready" || currentRef.current.collectionError !== undefined) {
-            currentRef.current = { ...currentRef.current!, collectionReadiness: "ready", collectionError: undefined };
+    inFlightRef.current = undefined;
+    let completed = false;
+    const inflight: { identity: string; promise: Promise<void>; dirty: boolean } = {
+      identity: canonicalIdentity,
+      promise: undefined as unknown as Promise<void>,
+      dirty: false,
+    };
+    const run = (async () => {
+      try {
+        if (!desktopApi?.getNavigationSelectedDetail) {
+          throw new Error("Desktop bridge is missing selected-thread detail support. Upgrade this instance.");
+        }
+        const canonical = canonicalRef.current?.identity === canonicalIdentity ? canonicalRef.current.detail : undefined;
+        const detail = await desktopApi.getNavigationSelectedDetail({
+          protocol: 2,
+          ref: selectedRef,
+          federationTarget: currentParams.federationTarget,
+          includeWorkspaceConfiguration: true,
+          workspaceDirectoryScope: "primary",
+          knownRevision: canonical?.revision,
+        }, consumerRef.current);
+        if (sequenceRef.current !== sequence) return;
+        const next = applyNavigationSelectedDetail({
+          state: detail.unchanged && canonical ? { ...started, detail: canonical, stale: false } : started,
+          sequence,
+          detail,
+        });
+        if (next.detail) canonicalRef.current = { identity: canonicalIdentity, detail: next.detail };
+        const collectionIdentity = JSON.stringify([selectedRef, currentParams.federationTarget]);
+        if (collectionsRef.current.identity !== collectionIdentity) {
+          collectionsRef.current = { identity: collectionIdentity, values: {}, revisions: new Map() };
+          collectionPagesRef.current.clear();
+        }
+        // Never restore stale run status or output over fresh composer controls.
+        const runsRevision = detail.collections?.find(({ name }) => name === "environmentActionRuns")?.revision;
+        if (!runsRevision || collectionsRef.current.revisions.get("environmentActionRuns") !== runsRevision) {
+          const runs = collectionsRef.current.values.environmentActionRuns;
+          const matches = runsRevision && runs && !collectionsRef.current.revisions.has("environmentActionRuns")
+            && await collectionRevision(detail.ref, "environmentActionRuns", runs) === runsRevision;
+          if (sequenceRef.current !== sequence) return;
+          if (matches) {
+            collectionsRef.current.revisions.set("environmentActionRuns", runsRevision);
+          } else {
+            delete collectionsRef.current.values.environmentActionRuns;
+            collectionsRef.current.revisions.delete("environmentActionRuns");
+          }
+        }
+        if (next.detail?.thread) next.detail = { ...next.detail, thread: hydrateSelectedCollections(next.detail.thread, collectionsRef.current.values) };
+        pullRequestKeysRef.current = new Set(next.detail?.thread?.prs?.map(buildPullRequestStatusKey));
+        currentRef.current = next;
+        setState(next);
+        // Configuration is usable now. Historical collections have a separate
+        // lease/readiness and may finish after the operator starts composing.
+        if (detail.collections?.length && next.detail?.thread) {
+          const pendingManifests = detail.collections.filter((manifest) =>
+            (!currentParams.collections || currentParams.collections.includes(manifest.name))
+            && collectionsRef.current.revisions.get(manifest.name) !== manifest.revision);
+          if (pendingManifests.length === 0) {
+            if (currentRef.current?.collectionReadiness !== "ready" || currentRef.current.collectionError !== undefined) {
+              currentRef.current = { ...currentRef.current!, collectionReadiness: "ready", collectionError: undefined };
+              setState(currentRef.current);
+            }
+            return;
+          }
+          const token = `${consumerRef.current}:collections:${sequence}`;
+          collectionConsumersRef.current.add(token);
+          const publish = (patch: Partial<NavigationSelectionState>) => {
+            if (sequenceRef.current !== sequence || !currentRef.current) return;
+            currentRef.current = { ...currentRef.current, ...patch };
             setState(currentRef.current);
-          }
-          return;
-        }
-        const token = `${consumerRef.current}:collections:${sequence}`;
-        collectionConsumersRef.current.add(token);
-        const publish = (patch: Partial<NavigationSelectionState>) => {
-          if (sequenceRef.current !== sequence || !currentRef.current) return;
-          currentRef.current = { ...currentRef.current, ...patch };
-          setState(currentRef.current);
-        };
-        publish({ collectionReadiness: "loading", collectionError: undefined });
-        try {
-          for (const manifest of pendingManifests) {
-            const cached = collectionsRef.current.values[manifest.name];
-            if (cached && await collectionRevision(detail.ref, manifest.name, cached) === manifest.revision) {
+          };
+          publish({ collectionReadiness: "loading", collectionError: undefined });
+          try {
+            let firstError: string | undefined;
+            for (const manifest of pendingManifests) {
               if (sequenceRef.current !== sequence) return;
-              collectionsRef.current.revisions.set(manifest.name, manifest.revision);
-              continue;
-            }
-            if (sequenceRef.current !== sequence) return;
-            let pages = collectionPagesRef.current.get(manifest.name);
-            if (!pages || pages.revision !== manifest.revision) {
-              pages = { revision: manifest.revision, values: [], complete: !manifest.count };
-              collectionPagesRef.current.set(manifest.name, pages);
-            }
-            const retainedPages = pages;
-            while (!retainedPages.complete) {
-              // Collection revisions, not configuration invalidations, own
-              // these pages. Share in-flight work and retain completed pages.
-              if (!retainedPages.pending) {
-                const cursor = retainedPages.cursor;
-                retainedPages.pending = desktopApi.getNavigationSelectedDetail({ protocol: 2, ref: selectedRef,
-                  federationTarget: currentParams.federationTarget, collection: { name: manifest.name, cursor } }, token).then((response) => {
-                  const page = response.collectionPage;
-                  if (!page || page.name !== manifest.name || page.revision !== manifest.revision
-                    || page.complete === Boolean(page.nextCursor) || (cursor && cursor === page.nextCursor)) {
-                    throw new Error("Selected history collection changed while loading. Refresh this thread to reload its history metadata.");
+              try {
+                const cached = collectionsRef.current.values[manifest.name];
+                if (cached && await collectionRevision(detail.ref, manifest.name, cached) === manifest.revision) {
+                  if (sequenceRef.current !== sequence) return;
+                  collectionsRef.current.revisions.set(manifest.name, manifest.revision);
+                  continue;
+                }
+                if (sequenceRef.current !== sequence) return;
+                let pages = collectionPagesRef.current.get(manifest.name);
+                if (!pages || pages.revision !== manifest.revision) {
+                  pages = { revision: manifest.revision, values: [], bytes: 2, complete: !manifest.count };
+                  collectionPagesRef.current.set(manifest.name, pages);
+                }
+                const retainedPages = pages;
+                while (!retainedPages.complete) {
+                  // Collection revisions, not configuration invalidations, own
+                  // these pages. Share in-flight work and retain completed pages.
+                  if (!retainedPages.pending) {
+                    const cursor = retainedPages.cursor;
+                    retainedPages.pending = desktopApi.getNavigationSelectedDetail({ protocol: 2, ref: selectedRef,
+                      federationTarget: currentParams.federationTarget, collection: { name: manifest.name, cursor } }, token).then((response) => {
+                      const page = response.collectionPage;
+                      if (!page || page.name !== manifest.name || page.revision !== manifest.revision
+                        || page.complete === Boolean(page.nextCursor) || (cursor && cursor === page.nextCursor)) {
+                        throw new Error("Selected history collection changed while loading. Refresh this thread to reload its history metadata.");
+                      }
+                      const batch = page.values[manifest.name] ?? [];
+                      const added = batch.length ? encoder.encode(JSON.stringify(batch)).byteLength - 2 : 0;
+                      const bytes = retainedPages.bytes + added + (batch.length && retainedPages.values.length ? 1 : 0);
+                      if (retainedCollectionBytes(collectionsRef.current.values, manifest.name, bytes) > 8 * 1024 * 1024) {
+                        throw new Error("Selected history metadata exceeds its retained budget.");
+                      }
+                      for (const row of batch) retainedPages.values.push(row);
+                      retainedPages.bytes = bytes;
+                      retainedPages.cursor = page.nextCursor;
+                      retainedPages.complete = page.complete;
+                    }).finally(() => { retainedPages.pending = undefined; });
                   }
-                  const values = [...retainedPages.values, ...(page.values[manifest.name] ?? [])];
-                  if (new TextEncoder().encode(JSON.stringify({ ...collectionsRef.current.values, [manifest.name]: values })).byteLength > 8 * 1024 * 1024) {
-                    throw new Error("Selected history metadata exceeds its retained budget.");
-                  }
-                  retainedPages.values = values;
-                  retainedPages.cursor = page.nextCursor;
-                  retainedPages.complete = page.complete;
-                }).finally(() => { retainedPages.pending = undefined; });
+                  await retainedPages.pending;
+                  if (sequenceRef.current !== sequence) return;
+                }
+                if (sequenceRef.current !== sequence) return;
+                collectionBytes.set(retainedPages.values, retainedPages.bytes);
+                collectionsRef.current.values = { ...collectionsRef.current.values, [manifest.name]: retainedPages.values };
+                collectionsRef.current.revisions.set(manifest.name, manifest.revision);
+                collectionPagesRef.current.delete(manifest.name);
+                const current = currentRef.current!;
+                publish({ detail: { ...current.detail!, thread: hydrateSelectedCollections(current.detail!.thread!, collectionsRef.current.values) } });
+              } catch (error) {
+                firstError ??= error instanceof Error ? error.message : String(error);
               }
-              await retainedPages.pending;
-              if (sequenceRef.current !== sequence) return;
             }
-            if (sequenceRef.current !== sequence) return;
-            collectionsRef.current.values = { ...collectionsRef.current.values, [manifest.name]: retainedPages.values };
-            collectionsRef.current.revisions.set(manifest.name, manifest.revision);
-            collectionPagesRef.current.delete(manifest.name);
-            const current = currentRef.current!;
-            publish({ detail: { ...current.detail!, thread: { ...current.detail!.thread!, ...collectionsRef.current.values } } });
+            publish(firstError === undefined ? { collectionReadiness: "ready" }
+              : { collectionReadiness: "failed", collectionError: firstError });
+          } finally {
+            collectionConsumersRef.current.delete(token);
+            void desktopApi.releaseNavigationQuery?.(token).catch(() => undefined);
           }
-          publish({ collectionReadiness: "ready" });
-        } catch (error) {
-          publish({ collectionReadiness: "failed", collectionError: error instanceof Error ? error.message : String(error) });
-        } finally {
-          collectionConsumersRef.current.delete(token);
-          void desktopApi.releaseNavigationQuery?.(token).catch(() => undefined);
+        }
+      } catch (error) {
+        if (sequenceRef.current !== sequence) return;
+        const next: NavigationSelectionState = {
+          ...started,
+          readiness: "failed",
+          error: error instanceof Error ? error.message : String(error),
+        };
+        currentRef.current = next;
+        setState(next);
+      } finally {
+        completed = true;
+        if (inFlightRef.current === inflight) {
+          inFlightRef.current = undefined;
+          const latest = paramsRef.current;
+          const latestIdentity = latest.ref
+            ? JSON.stringify([latest.ref, latest.federationTarget])
+            : undefined;
+          if (inflight.dirty && latest.enabled !== false && latestIdentity === canonicalIdentity) {
+            void refresh();
+          }
         }
       }
-    } catch (error) {
-      if (sequenceRef.current !== sequence) return;
-      const next: NavigationSelectionState = {
-        ...started,
-        readiness: "failed",
-        error: error instanceof Error ? error.message : String(error),
-      };
-      currentRef.current = next;
-      setState(next);
+    })();
+    inflight.promise = run;
+    if (!completed) {
+      inFlightRef.current = inflight;
     }
+    return run;
   }, [desktopApi]);
 
   useEffect(() => {
@@ -219,6 +298,7 @@ export function useNavigationSelectedDetail(params: {
     }
     return () => {
       sequenceRef.current += 1;
+      inFlightRef.current = undefined;
       void desktopApi?.releaseNavigationQuery?.(consumerRef.current!).catch(() => {});
       for (const token of collectionConsumersRef.current) void desktopApi?.releaseNavigationQuery?.(token).catch(() => undefined);
       collectionConsumersRef.current.clear();
@@ -257,6 +337,12 @@ export function useNavigationSelectedDetail(params: {
         return;
       }
       if (!selected || eventOwner !== selectedOwner) return;
+      const sidebarEnrichment = notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+        || (notification.method === "navigation/invalidated" && notification.params.sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD);
+      if (sidebarEnrichment) {
+        const changed = readNavigationSidebarEnrichmentRows(notification.params.sidebarEnrichmentRows);
+        if (changed && !changed.some((row) => row.backend === selected.backend && row.threadId === selected.threadId)) return;
+      }
       if (notification.method === "pullRequest/status/updated"
         && (typeof notification.params.prKey !== "string" || !pullRequestKeysRef.current.has(notification.params.prKey))) return;
       const currentThread = currentRef.current?.detail?.thread;
@@ -295,6 +381,13 @@ export function useNavigationSelectedDetail(params: {
       // the configuration read overlays its older cache and briefly erases
       // live accounting while replacement history pages are still loading.
       if (patchedThread && currentThread) {
+        if (notification.method === "thread/codexEnvironment/updated"
+          && patchedThread !== currentThread
+          && (!paramsRef.current.collections || paramsRef.current.collections.includes("environmentActionRuns"))) {
+          collectionsRef.current.values.environmentActionRuns = readCodexEnvironmentActionRuns(patchedThread.codexEnvironmentRuntime);
+          collectionsRef.current.revisions.delete("environmentActionRuns");
+          collectionPagesRef.current.delete("environmentActionRuns");
+        }
         for (const name of NAVIGATION_DETAIL_COLLECTION_NAMES) {
           if (patchedThread[name] === currentThread[name]) continue;
           collectionsRef.current.values = { ...collectionsRef.current.values, [name]: patchedThread[name] };
@@ -330,5 +423,5 @@ export function useNavigationSelectedDetail(params: {
   }, [desktopApi, identityKey, refresh, targetKey]);
   // A render for a new owner must never expose the previous owner's ready configuration.
   const visibleState = state && ref && navigationIdentitiesEqual(state.ref, ref) ? state : undefined;
-  return { state: visibleState, refresh };
+  return { identityKey, state: visibleState, refresh };
 }

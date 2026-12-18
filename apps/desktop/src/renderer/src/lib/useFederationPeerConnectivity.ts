@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import type {
-  FederationConnectionState,
-  FederationRemoteTarget,
+import {
+  FEDERATION_HEALTH_CHANGED_METHOD,
+  type FederationConnectionState,
+  type FederationRemoteTarget,
 } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "./desktop-api";
 
@@ -47,45 +48,69 @@ export function useFederationPeerConnectivity(params: {
     }
     setState({ instanceId, ready: false });
     let cancelled = false;
-    void desktopApi
-      ?.readFederationHealth?.({})
-      .then((response) => {
-        if (cancelled) return;
-        const peer = response.health.peers.find(
-          (candidate) => candidate.id === instanceId,
-        );
-        if (peer) {
-          // Functional update: a peerStatus event that raced the health
-          // read is newer — do not clobber it with the snapshot.
-          setState((current) =>
-            current.instanceId === instanceId && current.status === undefined
-              ? {
+    let eventGeneration = 0;
+    const readHealthSnapshot = (isInitialSeed: boolean) => {
+      const readGeneration = ++eventGeneration;
+      void desktopApi
+        ?.readFederationHealth?.({})
+        .then((response) => {
+          if (cancelled || readGeneration !== eventGeneration) return;
+          const peer = response.health.peers.find(
+            (candidate) => candidate.id === instanceId,
+          );
+          if (peer) {
+            setState((current) =>
+              current.instanceId === instanceId
+                ? {
+                    instanceId,
+                    ready: true,
+                    status: peer.status,
+                    unavailableReason: peer.unavailableReason,
+                  }
+                : current,
+            );
+          } else {
+            setState((current) => {
+              if (current.instanceId !== instanceId) return current;
+              if (isInitialSeed) {
+                return current.status === undefined
+                  ? { instanceId, ready: true }
+                  : current;
+              }
+              if (
+                response.health.enabled
+                && current.unavailableReason === "Federation runtime stopped."
+              ) {
+                return {
                   instanceId,
                   ready: true,
-                  status: peer.status,
-                  unavailableReason: peer.unavailableReason,
-                }
-              : current,
-          );
-        } else {
+                  status: current.status,
+                };
+              }
+              return current;
+            });
+          }
+        })
+        .catch(() => {
+          if (cancelled || !isInitialSeed) return;
+          // A failed seed is not evidence that the peer is disconnected. Let
+          // remote reads proceed; a later status event remains authoritative.
           setState((current) =>
-            current.instanceId === instanceId && current.status === undefined
-              ? { instanceId, ready: true }
+            current.instanceId === instanceId && !current.ready
+              ? { healthSeedFailed: true, instanceId, ready: true }
               : current,
           );
-        }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        // A failed seed is not evidence that the peer is disconnected. Let
-        // remote reads proceed; a later status event remains authoritative.
-        setState((current) =>
-          current.instanceId === instanceId && !current.ready
-            ? { healthSeedFailed: true, instanceId, ready: true }
-            : current,
-        );
-      });
+        });
+    };
+    readHealthSnapshot(true);
     const unsubscribe = desktopApi?.onAgentEvent?.((event) => {
+      if (
+        !event.federationTarget
+        && event.notification.method === FEDERATION_HEALTH_CHANGED_METHOD
+      ) {
+        readHealthSnapshot(false);
+        return;
+      }
       if (event.notification.method !== "federation/peerStatus/changed") {
         return;
       }
@@ -95,6 +120,7 @@ export function useFederationPeerConnectivity(params: {
         unavailableReason?: string;
       };
       if (status.instanceId !== instanceId) return;
+      eventGeneration += 1;
       setState({
         instanceId,
         ready: true,

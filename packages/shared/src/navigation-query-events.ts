@@ -1,3 +1,6 @@
+import { isAppServerBackendKind, type NavigationDirectoryGitRevisions, type NavigationIdentity } from "./contracts/navigation";
+import { readDirectoryGitRevisions } from "./navigation-metadata-dependencies";
+
 /**
  * An owner's directory identity set (key, kind, label, path, origin and
  * availability) changed, or a viewer just subscribed to the `directory_set`
@@ -6,9 +9,46 @@
  * `directory_set` subscribers. It carries no rows.
  */
 export const NAVIGATION_DIRECTORY_SET_CHANGED_METHOD = "navigation/directorySet/changed";
+export const NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD = "navigation/sidebarEnrichment/updated";
+
+export const NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS = 32;
+
+/** An omitted or invalid scope requires a refresh of every row-bearing page. */
+export function readNavigationSidebarEnrichmentRows(value: unknown): readonly NavigationIdentity[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return undefined;
+  const rows: NavigationIdentity[] = [];
+  for (const row of value) {
+    if (!row || typeof row.backend !== "string" || row.backend.length > 128 || !isAppServerBackendKind(row.backend)
+      || typeof row.threadId !== "string" || !row.threadId || row.threadId.length > 128 || row.ownerInstanceId !== undefined) return undefined;
+    rows.push({ backend: row.backend, threadId: row.threadId });
+  }
+  return rows;
+}
+
+// A known thread's point summary may have changed without a membership change.
+export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummary/updated";
+// The owner has already published the new observation. Viewers still need to refetch.
+export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
+
+/** Maximum length of an identity carried by a compact navigation invalidation. */
+export const NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH = 1_024;
 
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS = 100;
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_BYTES = 16 * 1024;
+
+/** Never use a partial reconciliation to exclude a page. Charge keys to the
+ * ordinary directory scope budget and allow one fixed-size revision pair per key. */
+export function readReconciledDirectoryGit(value: unknown): ReadonlyMap<string, NavigationDirectoryGitRevisions> | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return undefined;
+  const changes = new Map<string, NavigationDirectoryGitRevisions>();
+  for (const change of value) {
+    const revisions = readDirectoryGitRevisions(change?.revisions);
+    if (!revisions || typeof change.key !== "string" || !change.key
+      || change.key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH || changes.has(change.key)) return undefined;
+    changes.set(change.key, revisions);
+  }
+  return readNavigationDirectoryScope({ version: 1, directoryKeys: [...changes.keys()] }) ? changes : undefined;
+}
 
 /** Validate once per event, before a viewer uses an owner's exclusion proof. */
 export function readNavigationDirectoryScope(value: unknown): readonly string[] | undefined {
@@ -18,7 +58,7 @@ export function readNavigationDirectoryScope(value: unknown): readonly string[] 
     || scope.directoryKeys.length > NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return undefined;
   let characters = 0;
   for (const key of scope.directoryKeys) {
-    if (typeof key !== "string" || !key || key.length > 1_024) return undefined;
+    if (typeof key !== "string" || !key || key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH) return undefined;
     characters += key.length;
   }
   if (characters > NAVIGATION_DIRECTORY_SCOPE_MAX_BYTES) return undefined;
@@ -39,32 +79,45 @@ const ROW_CHANGE_METHODS = new Set([
   "navigation/thread/seen", "thread/name/updated", "thread/rewound", "thread/stackHold/updated",
   "thread/pullRequests/updated", "pullRequest/status/updated", "thread/reactions/updated", "thread/lock/updated",
   "thread/checkoutHibernation/updated",
-  "thread/pin/added", "thread/pin/removed", "thread/pin/reordered",
+  "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/settled/updated", "thread/snooze/updated",
   "thread/agent/updated", "thread/parent/set", "thread/parent/cleared", "thread/turnQueue/updated",
+  // A row's Waiting mark (`dependencyWaiting`) follows its registrations.
+  "thread/dependencies/updated",
   "thread/subthreadOrder/updated", "thread/subthreadsCollapsed/updated", "thread/subAgents/updated",
   "thread/backgroundTasks/updated", "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
   "thread/executionMode/queueCleared", "thread/prAutoDispatch/updated", "thread/prAutoDispatch/pendingUpdated",
   "thread/prWatches/updated",
   "thread/automations/updated", "automation/run/updated",
   "directory/pin/added", "directory/pin/removed", "directory/pin/reordered", "directory/threadsCollapsed/updated",
+  "directory/settledCollapsed/updated",
+  "directory/snoozedCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/providerThreads/refreshed", "navigation/remoteThreadPins/changed",
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "navigation/directory/seen", "navigation/directory/removed", "navigation/directoryGitStatus/updated",
   "navigation/threadGitWorkingState/updated", "navigation/threadDirectories/updated",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled",
-  "serverRequest/resolved", "item/tool/requestUserInput",
+  "serverRequest/resolved", "mcpServer/elicitation/request", "mcpServer/elicitation/complete", "item/tool/requestUserInput",
 ]);
 
 /** Streamed text, token accounting and tool deltas do not refresh collection queries. */
 export function navigationQueryEventRequiresRefresh(method: string, params?: unknown): boolean {
+  if ((method === "thread/prWatches/updated" || method === "navigation/invalidated") && params && typeof params === "object") {
+    const { ciWatchMarksChanged, sourceMethod, threadId } = params as { ciWatchMarksChanged?: unknown; sourceMethod?: unknown; threadId?: unknown };
+    if (ciWatchMarksChanged === false && typeof threadId === "string" && threadId
+      && (method === "thread/prWatches/updated" || sourceMethod === "thread/prWatches/updated")) return false;
+  }
   if (method === "federation/eventStream/changed" && params && typeof params === "object"
     && "navigationContinuous" in params && params.navigationContinuous === true) return false;
-  if (method === "thread/subAgents/updated" && params && typeof params === "object"
+  if ((method === "thread/subAgents/updated" || method === "thread/started") && params && typeof params === "object"
     && "navigationChanged" in params && params.navigationChanged === false) return false;
+  if (method === "thread/operatorRequests/changed") {
+    return Boolean(params && typeof params === "object" && (params as { reason?: unknown }).reason === "questions");
+  }
   return ROW_CHANGE_METHODS.has(method) || method.endsWith("/requestApproval");
 }
 
-function normalizedNavigationPullRequestKey(value: string): string | undefined {
+export function normalizedNavigationPullRequestKey(value: string): string | undefined {
   const match = /^([^/#]+)\/([^/#]+(?:\/[^/#]+)+)#(\d+)$/.exec(value.trim().toLowerCase());
   if (!match) return undefined;
   const [, provider, repository, number] = match;
@@ -85,9 +138,13 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // archive, reparenting, provider refreshes and unknown future events retain
 // discovery coverage even when the new child's identity is not subscribed yet.
 const THREAD_ROW_ONLY_METHODS = new Set([
-  "thread/dependencies/updated", "thread/scheduledAction/updated",
-  "thread/status/changed", "thread/name/updated", "navigation/thread/seen",
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
+  "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
+  "thread/status/changed", "thread/name/updated", "thread/rewound", "navigation/thread/seen",
   "thread/pullRequests/updated", "pullRequest/status/updated", "thread/reactions/updated", "thread/lock/updated", "thread/agent/updated",
+  "thread/acpRuntime/updated", "thread/automations/updated",
+  "thread/codexEnvironment/updated", "thread/codexInvalidIdRecovery/updated",
   "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
   "thread/executionMode/queueCleared", "thread/prAutoDispatch/updated", "thread/prAutoDispatch/pendingUpdated",
   "thread/turnQueue/updated", "thread/turnQueue/reordered",

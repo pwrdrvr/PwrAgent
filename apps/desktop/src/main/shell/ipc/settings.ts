@@ -1,4 +1,7 @@
+import { isForgeKind } from "@pwragent/shared/forge-product";
 import { discoverGithubEnterpriseAccounts } from "../../pr-status/github-enterprise-auth";
+import { getForgeHostRegistry } from "../../pr-status/forge-host-registry";
+import { clearGitHubRemoteCache } from "../../pr-status/git-remote";
 import { addAbortListener } from "node:events";
 import { codexAuthState } from "../../codex-auth-state";
 import { claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable } from "../../claude/claude-executable";
@@ -16,12 +19,12 @@ import {
   codexConfigHomesFromProfiles,
   scanCodexModelProviderImports,
 } from "../../settings/codex-model-provider-import";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { openExternal } from "../open-external";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type {
   AcpAgentPreference,
   AcpAgentSettingsEntry,
-  AcpManagedBuildStatus,
   AcknowledgeAcpAgentUpdateRequest,
   AcknowledgeAcpAgentUpdateResponse,
   ListAcpAgentSettingsRequest,
@@ -43,7 +46,6 @@ import type {
   DesktopMessagingContactLookupRequest,
   DesktopMessagingContactLookupResponse,
   DesktopMessagingSettingsProjection,
-  DesktopProviderModelDefaults,
   DesktopSettingsConfigPatch,
   DesktopSettingsSecretName,
   DesktopSettingsSecretWriteResponse,
@@ -65,6 +67,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -89,6 +99,7 @@ import type {
 import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   isMessagingRuntimeSecret,
+  isValidatedDiscoveryCandidate,
   resolveDesktopLogsViewerPreferences,
 } from "@pwragent/shared/contracts/settings";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
@@ -106,6 +117,12 @@ import {
   PROVIDER_CATALOG_REFRESH_START_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -125,17 +142,22 @@ import {
   SETTINGS_PICK_GIT_COMMAND_CHANNEL,
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
+  SETTINGS_MANAGED_EMBEDDINGS_CHANNEL,
   SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
   SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL,
+  SETTINGS_RECEIVING_FOLDER_CHANNEL,
+  SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL,
   SETTINGS_READ_MESSAGING_CHANNEL,
   SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL,
   SETTINGS_REPLACE_SECRET_CHANNEL,
   SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL,
   SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+  SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
   SETTINGS_TEST_CREDENTIALS_CHANNEL,
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
@@ -145,6 +167,7 @@ import {
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
 import { readManagedRuntimeProgress } from "../../managed-runtime-progress";
 import type { DesktopSettingsService } from "../../settings/desktop-settings-service";
+import type { ResolvedProviderEnvOverlay } from "../../settings/provider-env-overlay-resolver";
 import { checkDecisionProvider, listDecisionModels } from "../../decision/decision-provider-check";
 import type { DecisionModelListing, DecisionProviderId } from "@pwragent/shared/decision-models";
 import {
@@ -154,11 +177,8 @@ import {
 import {
   acpProviderCommandOverrideFromSnapshot,
   acpProviderEnabledFromSnapshot,
-  managedGrokBuildChannelFromSnapshot,
-  managedGrokBuildsEnabledFromSnapshot,
   providerProjectionForRegistryId,
 } from "../../settings/config-store/provider-runtime-config";
-import type { ConfigDomainMap } from "../../settings/config-store/config-domains";
 import {
   getDesktopBackendRegistry,
 } from "../../app-server/backend-registry";
@@ -199,7 +219,17 @@ import { discoverLocalAcpAgentRecords } from "../../acp/acp-instance-discovery";
 import { resolveE2eAcpDiscoveryOptions } from "../../acp/acp-e2e-discovery";
 import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/acp-local-strategies";
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
-import { grokUpdateChecksDisabled } from "../../acp/grok-cli-update";
+import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
+import { registerGrokSetupIpc } from "./grok-setup";
+import { registerOpenCodeSetupIpc } from "./opencode-setup";
+import type { OpenCodeRuntimeConfig } from "../../acp/opencode-provider-config";
+import { isFederationWindowWebContents } from "../federation-window-registry";
+import {
+  grokUpdateChecksDisabled,
+  isPwrAgentOwnedGrokRuntime,
+  preserveGrokUpdateAcknowledgement,
+} from "../../acp/grok-cli-update";
+import { externalGrokTarget } from "../../acp/grok-cli-user-update";
 import {
   ensureAcpRuntimeDiscoveryWorkspace,
   probeAcpRuntimeCapabilities,
@@ -208,15 +238,6 @@ import { retainedManagedAntigravityCatalog, shouldReprobeAcpCapabilities } from 
 import { acpDiscoveryActionRequiredMessage } from "../../acp/acp-discovery-error";
 import { acpAgentLaunchIdentity } from "../../acp/acp-launch-descriptor";
 import { describeDistributionSource } from "../../acp/acp-install-provenance";
-import { isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
-import {
-  MANAGED_GROK_REPOSITORY,
-  readManagedGrokInstallSummary,
-} from "../../acp/grok-managed-runtime";
-import {
-  isPwrAgentSuppliedGrokCommand,
-  managedGrokTagForCommand,
-} from "../../acp/grok-build-channel";
 import { selectAcpDistributionForCurrentPlatform } from "../../acp/acp-platform-distribution";
 import { AcpRegistryService } from "../../acp/acp-registry-service";
 import type {
@@ -238,15 +259,63 @@ import { isBootstrapProfile } from "../../profile-service";
 
 const settingsIpcLog = getMainLogger("pwragent:settings");
 const ACP_UPDATE_SNOOZE_MS = 24 * 60 * 60_000;
-// Codex profile login now runs through @pwrdrvr/codex-discovery's
-// CodexLoginManager (extracted from this file's inline flow). PwrAgnt owns the
-// instance so the Electron seam — `shell.openExternal` — is injected and the
-// in-flight login children are killed on dispose (mirrors the old
-// `activeCodexLoginProcesses` map).
-const codexLoginManager = new CodexLoginManager({
-  openExternal: (url: string) => shell.openExternal(url),
-  logger: getMainLogger("pwragent:codex-login"),
-});
+// Codex profile login runs through @pwrdrvr/codex-discovery's
+// CodexLoginManager. Track one active generation/manager per profile so:
+// - cancelling one profile stops only that profile (even while resolving the
+//   Codex command before spawn),
+// - a stale pre-cancel start cannot spawn or clobber a newer retry, and
+// - finished or failed logins do not retain managers across profiles.
+type ActiveCodexLogin = {
+  generation: number;
+  manager?: CodexLoginManager;
+};
+const activeCodexLogins = new Map<string, ActiveCodexLogin>();
+let nextCodexLoginGeneration = 0;
+
+function beginCodexProfileLogin(profile: string): number {
+  const previous = activeCodexLogins.get(profile);
+  previous?.manager?.dispose();
+  const generation = ++nextCodexLoginGeneration;
+  activeCodexLogins.set(profile, { generation });
+  return generation;
+}
+
+function isCurrentCodexLogin(profile: string, generation: number): boolean {
+  return activeCodexLogins.get(profile)?.generation === generation;
+}
+
+function attachCodexLoginManager(profile: string, generation: number): CodexLoginManager | undefined {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return undefined;
+  const manager = new CodexLoginManager({
+    openExternal: (url: string) => openExternal(url),
+    logger: getMainLogger("pwragent:codex-login"),
+  });
+  entry.manager = manager;
+  return manager;
+}
+
+function finishCodexProfileLogin(profile: string, generation: number): void {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return;
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
+}
+
+function cancelCodexProfileLogin(profile: string): { cancelled: boolean } {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry) return { cancelled: false };
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
+  return { cancelled: true };
+}
+
+function disposeAllCodexLoginManagers(): void {
+  for (const entry of activeCodexLogins.values()) {
+    entry.manager?.dispose();
+  }
+  activeCodexLogins.clear();
+}
 
 function getService(service?: DesktopSettingsService): DesktopSettingsService {
   return service ?? getDesktopSettingsService();
@@ -260,6 +329,15 @@ function invalidateAcpRefreshCacheAfterWrite(
   }
   if (patch.acpAgents?.antigravity !== undefined) {
     antigravityDiscoveryRevision += 1;
+    if (patch.acpAgents.antigravity.cliPath !== undefined) {
+      getAntigravityBillingDetector().invalidate();
+    }
+  }
+  if (patch.acpAgents?.grok !== undefined) {
+    grokDiscoveryRevision += 1;
+  }
+  if (patch.acpAgents?.opencode !== undefined) {
+    opencodeDiscoveryRevision += 1;
   }
   // A config write only invalidates normalized provider state. It is never
   // authority to launch discovery or rebuild a provider harness; the Settings
@@ -283,7 +361,20 @@ type InFlightAcpRefresh = {
   registryIds: ReadonlySet<string>;
   promise: Promise<ListAcpAgentSettingsResponse>;
   antigravityRevision: number;
+  grokRevision: number;
+  opencodeRevision: number;
+  /** The agents' Settings environment rows when the pass started; see `acpEnvironmentKey`. */
+  environmentKey: string;
 };
+
+/**
+ * Every agent's environment row revision (no values). A refresh that started
+ * under other rows probed other endpoints, so it is neither joined nor reused.
+ */
+function acpEnvironmentKey(service: DesktopSettingsService | undefined): string {
+  if (!service) return "";
+  return JSON.stringify(LOCAL_ACP_REGISTRY_IDS.map((registryId) => service.providerEnvOverlayRevision(`acp:${registryId}`) ?? null));
+}
 
 // One per key of the settings contract's `acpAgents`, which Settings and
 // guided setup also key by: an agent added there, or only here, fails
@@ -292,6 +383,7 @@ const LOCAL_ACP_AGENTS: Record<keyof DesktopSettingsSnapshot["acpAgents"], true>
   gemini: true,
   grok: true,
   kimi: true,
+  opencode: true,
   qwen: true,
   antigravity: true,
 };
@@ -300,7 +392,11 @@ const LOCAL_ACP_REGISTRY_IDS = Object.keys(LOCAL_ACP_AGENTS) as Array<
 >;
 const inFlightAcpRefreshes = new Set<InFlightAcpRefresh>();
 let antigravityDiscoveryRevision = 0;
+let grokDiscoveryRevision = 0;
+let opencodeDiscoveryRevision = 0;
 let disposeAntigravitySetup: (() => void) | undefined;
+let disposeGrokSetup: (() => void) | undefined;
+let disposeOpenCodeSetup: (() => void) | undefined;
 const recentAcpRefreshes = new Set<
   InFlightAcpRefresh & {
     completedAt: number;
@@ -371,6 +467,8 @@ async function refreshAntigravitySetup(
   const records = await listInstalledAndLocalAcpAgents(store, {
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
     refreshLocal: true,
     registryIds,
     probeCapabilities,
@@ -386,6 +484,57 @@ async function refreshAntigravitySetup(
     });
   }
   return records.find((record) => record.registryId === "antigravity" && record.installStatus === "installed")?.launchDescriptor;
+}
+
+async function refreshGrokSetup(
+  settingsService: DesktopSettingsService,
+  probeCapabilities: boolean,
+): Promise<void> {
+  grokDiscoveryRevision += 1;
+  const registryIds = ["grok"];
+  invalidateRecentAcpRefreshes(new Set(registryIds));
+  const registry = getDesktopBackendRegistry();
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+  const store = new AcpAgentService();
+  const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => undefined);
+  await listInstalledAndLocalAcpAgents(store, {
+    permit: issueProviderDiscoveryPermit("settings-user-action"),
+    readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
+    refreshLocal: true,
+    registryIds,
+    probeCapabilities,
+    force: probeCapabilities,
+    env,
+  });
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+}
+
+async function refreshOpenCodeSetup(
+  settingsService: DesktopSettingsService,
+  probeCapabilities: boolean,
+): Promise<void> {
+  opencodeDiscoveryRevision += 1;
+  const registryIds = ["opencode"];
+  invalidateRecentAcpRefreshes(new Set(registryIds));
+  const registry = getDesktopBackendRegistry();
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+  const store = new AcpAgentService();
+  const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => undefined);
+  await listInstalledAndLocalAcpAgents(store, {
+    permit: issueProviderDiscoveryPermit("settings-user-action"),
+    readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
+    resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
+    refreshLocal: true,
+    registryIds,
+    probeCapabilities,
+    force: probeCapabilities,
+    env,
+  });
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
 }
 
 function permitAcpDiscoveryRequest(
@@ -418,9 +567,15 @@ async function listAcpAgentSettings(
   const probeCapabilities = request.probeCapabilities !== false;
   const registryIds = acpRefreshRegistryIds(request);
   const antigravityRevision = antigravityDiscoveryRevision;
+  const grokRevision = grokDiscoveryRevision;
+  const opencodeRevision = opencodeDiscoveryRevision;
+  const environmentKey = acpEnvironmentKey(getService(service));
   const compatible = [...inFlightAcpRefreshes].filter(
     (active) => active.probeCapabilities === probeCapabilities
-      && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision),
+      && active.environmentKey === environmentKey
+      && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision)
+      && (!active.registryIds.has("grok") || active.grokRevision === grokRevision)
+      && (!active.registryIds.has("opencode") || active.opencodeRevision === opencodeRevision),
   );
   const superset = compatible.find((active) =>
     setContainsAll(active.registryIds, registryIds),
@@ -443,6 +598,7 @@ async function listAcpAgentSettings(
     const recentMatch = [...recentAcpRefreshes].find(
       (recent) =>
         recent.probeCapabilities === probeCapabilities
+        && recent.environmentKey === environmentKey
         && setContainsAll(recent.registryIds, registryIds)
         && setContainsAll(registryIds, recent.registryIds),
     );
@@ -485,6 +641,9 @@ async function listAcpAgentSettings(
     registryIds,
     promise: run,
     antigravityRevision,
+    grokRevision,
+    opencodeRevision,
+    environmentKey,
   };
   inFlightAcpRefreshes.add(active);
   // A cancelled pass skips the probes it has not finished. Nothing may join
@@ -496,7 +655,9 @@ async function listAcpAgentSettings(
   try {
     const response = await run;
     if (!progress?.signal.aborted
-      && (!registryIds.has("antigravity") || antigravityRevision === antigravityDiscoveryRevision)) {
+      && (!registryIds.has("antigravity") || antigravityRevision === antigravityDiscoveryRevision)
+      && (!registryIds.has("grok") || grokRevision === grokDiscoveryRevision)
+      && (!registryIds.has("opencode") || opencodeRevision === opencodeDiscoveryRevision)) {
       recentAcpRefreshes.add({
         ...active,
         completedAt: Date.now(),
@@ -562,6 +723,9 @@ async function listAcpAgentSettingsImpl(
   const installed = await listInstalledAndLocalAcpAgents(store, {
     ...(permit ? { permit } : {}),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
+    resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: request.refresh === true,
     ...(request.force === true ? { force: true } : {}),
     ...(request.probeCapabilities === false
@@ -638,108 +802,11 @@ async function listAcpAgentSettingsImpl(
   for (const entry of orderedEntries) {
     entry.enabled = acpProviderEnabledFromSnapshot(providers, entry.registryId);
   }
-  await decorateManagedGrokBuild(orderedEntries, providers);
 
   return {
     fetchedAt: snapshot?.fetchedAt ?? Date.now(),
     entries: orderedEntries,
     ...(error ? { error } : {}),
-  };
-}
-
-/**
- * Label each Grok executable with the channel that publishes it, and attach
- * the managed channel's own state.
- *
- * Two products answer to the word "Grok" on this pane: xAI's CLI, which the
- * operator updates from x.ai/build, and the `-pwragent` builds PwrAgent
- * downloads, verifies and installs itself. They carry different version
- * strings and different release pages, so a surface that cannot tell them
- * apart ends up describing one in the other's terms.
- *
- * Everything reported here was already written to disk by the last release
- * check, so this adds no network call and starts no download — the pane can
- * name the installed tag and say when it was checked without one.
- */
-async function decorateManagedGrokBuild(
-  entries: AcpAgentSettingsEntry[],
-  providers: ConfigDomainMap["providers"],
-): Promise<void> {
-  const index = entries.findIndex((entry) => entry.registryId === "grok");
-  if (index === -1) {
-    return;
-  }
-  const entry = entries[index];
-  // Provenance is labeled whether or not the channel is enabled: the copy
-  // inside the app bundle is a PwrAgent build even with managed downloads off,
-  // and so is a managed version an operator pinned before turning them off.
-  const instances = entry.instances?.map((instance) => {
-    const tag = managedGrokTagForCommand(instance.command);
-    if (tag === undefined && !isPwrAgentSuppliedGrokCommand(instance.command)) {
-      return instance;
-    }
-    return {
-      ...instance,
-      pwrAgentBuild: true,
-      ...(tag !== undefined ? { pwrAgentBuildTag: tag } : {}),
-    };
-  });
-
-  if (
-    !managedGrokBuildsEnabledFromSnapshot(
-      providers,
-      process.env,
-      app?.isPackaged === true,
-    )
-  ) {
-    if (instances) {
-      entries[index] = { ...entry, instances };
-    }
-    return;
-  }
-
-  const summary = await readManagedGrokInstallSummary();
-  const activeTag = managedGrokTagForCommand(entry.activeCommand);
-  // `pinnedBehind` is what the pane and the durable notice cite as the *cause*
-  // ("a manual path pins X"), so verify that cause rather than inferring it
-  // from a tag mismatch. The managed root is machine-wide: a sibling instance
-  // or profile can install a newer tag while this instance's durable record
-  // still names the older one, and a mismatch alone would then accuse an
-  // override that does not exist.
-  const pinnedBy = acpProviderCommandOverrideFromSnapshot(providers, "grok");
-  const managedBuild: AcpManagedBuildStatus = {
-    repository: MANAGED_GROK_REPOSITORY,
-    channel: managedGrokBuildChannelFromSnapshot(providers),
-    ...(summary
-      ? {
-          installedTag: summary.tag,
-          checkedAt: summary.checkedAt,
-          installedAt: summary.installedAt,
-          // Both tracks as the last check resolved them. A check that fell
-          // back to the Atom feed knows one track only, so a missing tag here
-          // means "not observed", never "no such release".
-          ...(summary.latestTag ? { latestTag: summary.latestTag } : {}),
-          ...(summary.prereleaseTag
-            ? { prereleaseTag: summary.prereleaseTag }
-            : {}),
-        }
-      : {}),
-    ...(activeTag !== undefined ? { activeTag } : {}),
-    // Only a managed build can be *behind* this channel. A vendor install is
-    // on a different channel entirely, and calling it "behind" a `-pwragent`
-    // tag is exactly the cross-channel comparison this work exists to remove.
-    ...(summary
-      && activeTag !== undefined
-      && activeTag !== summary.tag
-      && pinnedBy !== undefined
-      && pinnedBy === entry.activeCommand
-      ? { pinnedBehind: true }
-      : {}),
-  };
-  entries[index] = {
-    ...entry,
-    ...(instances ? { instances } : {}),
-    managedBuild,
   };
 }
 
@@ -770,7 +837,7 @@ function placeholderAcpAgentSettingsEntry(
     authStatus: "not-required",
     verificationStatus: "unverified-allowed",
     ...(strategy.id === "antigravity"
-      ? { unavailableReason: "Install Antigravity CLI 1.5 or later, enable Antigravity CLI if it is off, then click Refresh under Re-probe." }
+      ? { unavailableReason: "Install Antigravity CLI 1.5 or later, enable Antigravity CLI if it is off, then click Check again in Setup." }
       : {}),
     instances: [],
   };
@@ -793,6 +860,10 @@ type AcpProbeOutcome = {
 async function probeInstalledAcpAgent(
   record: AcpInstalledAgentRecord,
   options: {
+    baseEnv?: NodeJS.ProcessEnv;
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
+    readProviderEnvRevision?: (backend: string) => string | undefined;
     cwd: string;
     probeTimeoutMs?: number;
     report: (
@@ -817,6 +888,16 @@ async function probeInstalledAcpAgent(
       options.cwd,
       options.probeTimeoutMs,
       {
+        ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+        ...(options.resolveOpenCodeRuntimeConfig
+          ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+          : {}),
+        // The agent's Settings environment rows, so the probe reaches the
+        // endpoint and account its turns use.
+        ...(options.resolveProviderEnvOverlay
+          ? { resolveProviderEnvOverlay: () => options.resolveProviderEnvOverlay!(record.backendId) }
+          : {}),
+        providerEnvRevision: options.readProviderEnvRevision?.(record.backendId),
         ...(options.signal ? { signal: options.signal } : {}),
         onStage: (stage) =>
           options.report(registryId, { status: "running", detail: stage }),
@@ -842,6 +923,10 @@ async function listInstalledAndLocalAcpAgents(
   options?: {
     permit?: ProviderDiscoveryPermit;
     readProviders?: DesktopSettingsService["readProvidersConfig"];
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
+    /** Revision of an agent's environment rows; a change makes its cached capabilities stale. */
+    readProviderEnvRevision?: (backend: string) => string | undefined;
     refreshLocal?: boolean;
     force?: boolean;
     probeCapabilities?: boolean;
@@ -851,12 +936,26 @@ async function listInstalledAndLocalAcpAgents(
   },
 ): Promise<AcpInstalledAgentRecord[]> {
   const antigravityRevision = antigravityDiscoveryRevision;
+  const grokRevision = grokDiscoveryRevision;
+  const opencodeRevision = opencodeDiscoveryRevision;
   const readProviders = options?.readProviders ?? (() => getDesktopSettingsService().readProvidersConfig());
   const superseded = (record: AcpInstalledAgentRecord) => {
-    if (record.registryId !== "antigravity") return false;
-    if (antigravityRevision !== antigravityDiscoveryRevision) return true;
-    const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
-    return record.configDependencyFingerprint !== fingerprint;
+    if (record.registryId === "antigravity") {
+      if (antigravityRevision !== antigravityDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    if (record.registryId === "grok") {
+      if (grokRevision !== grokDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    if (record.registryId === "opencode") {
+      if (opencodeRevision !== opencodeDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    return false;
   };
   const installed = store.listInstalledAgents();
   let discovered: AcpInstalledAgentRecord[] = [];
@@ -904,25 +1003,12 @@ async function listInstalledAndLocalAcpAgents(
       const fixtureDiscovery = resolveE2eAcpDiscoveryOptions(app?.isPackaged);
       discovered = (await discoverLocalAcpAgentRecords({
         enabledRegistryIds: discoveryRegistryIds,
+        useManagedGrok: true,
         useManagedAntigravity: true,
+        useManagedOpenCode: true,
         antigravitySelectionConfigPath: isBootstrapProfile()
           ? resolveBootstrapProfilePath("config.toml")
           : resolveActiveProfilePath("config.toml"),
-        managedGrok: {
-          channel: managedGrokBuildChannelFromSnapshot(providers),
-          enabled:
-            managedGrokBuildsEnabledFromSnapshot(
-              providers,
-              options?.env ?? process.env,
-              app?.isPackaged === true,
-            ),
-          checkMode: options.force
-            ? "force"
-            : app?.isPackaged === true
-              ? "ttl"
-              : "once-per-process",
-          requirePlatformSignature: app?.isPackaged === true,
-        },
         ...(Object.keys(preferences).length > 0 ? { preferences } : {}),
         ...(fixtureDiscovery ?? (options?.env ? { env: options.env } : {})),
       })).map((record) => {
@@ -969,7 +1055,10 @@ async function listInstalledAndLocalAcpAgents(
           && current.version !== record.version;
         const runtimeChanged = runtimeVersionChanged
           || (current !== undefined
-            && (record.registryId === "gemini" || record.registryId === "antigravity")
+            && (record.registryId === "gemini"
+              || record.registryId === "antigravity"
+              || record.registryId === "grok"
+              || record.registryId === "opencode")
             && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record));
         const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
         const nextRecord = {
@@ -984,6 +1073,9 @@ async function listInstalledAndLocalAcpAgents(
           lastDiscoveredAt: runtimeChanged
             ? undefined
             : current?.lastDiscoveredAt,
+          providerEnvRevision: runtimeChanged
+            ? undefined
+            : current?.providerEnvRevision,
           lastDiscoveryError: runtimeChanged
             ? undefined
             : current?.lastDiscoveryError,
@@ -1006,6 +1098,7 @@ async function listInstalledAndLocalAcpAgents(
         if (
           shouldReprobeAcpCapabilities(runtimeChanged ? undefined : current, record.version, now, {
             ...(options?.force === true ? { force: true } : {}),
+            providerEnvRevision: options.readProviderEnvRevision?.(record.backendId),
           })
         ) {
           toProbe.push(nextRecord);
@@ -1027,6 +1120,16 @@ async function listInstalledAndLocalAcpAgents(
           superseded(record)
             ? { record, update: { status: "cancelled" as const } }
             : probeInstalledAcpAgent(record, {
+              ...(options.env ? { baseEnv: options.env } : {}),
+              ...(options.resolveOpenCodeRuntimeConfig
+                ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+                : {}),
+              ...(options.resolveProviderEnvOverlay
+                ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
+                : {}),
+              ...(options.readProviderEnvRevision
+                ? { readProviderEnvRevision: options.readProviderEnvRevision }
+                : {}),
               cwd: discoveryCwd,
               report,
               ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
@@ -1465,16 +1568,23 @@ async function applyLatestMessagingRuntimeConfig(
   );
 }
 
+function readMessagingRuntimeState() {
+  return {
+    lease: getRuntimeMessagingLeaseCoordinator().snapshot(),
+    enabled: getDesktopMessagingRuntime().isEnabled(),
+  };
+}
+
 function resolveRuntimeMessagingState(
   messaging: DesktopSettingsSnapshot["messaging"],
   runtime: DesktopSettingsSnapshot["runtime"]["messaging"],
+  { lease: leaseSnapshot, enabled }: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot["runtime"]["messaging"] {
-  const leaseSnapshot = getRuntimeMessagingLeaseCoordinator().snapshot();
   const leaseOverrideActive = leaseSnapshot.disabledReasonKind === "lease_held";
   const overrideActive =
     runtime.overrideActive === true || leaseOverrideActive;
   const runtimeEnabled = overrideActive
-    ? getDesktopMessagingRuntime().isEnabled()
+    ? enabled
     : messaging.enabled.value;
   const disabledReason =
     leaseSnapshot.disabledReason ?? runtime.disabledReason;
@@ -1507,8 +1617,27 @@ function codeSignatureInspector(): CodeSignatureInspector {
   return inspector;
 }
 
+function selectedCodexSelectionFromSnapshot(
+  snapshot: DesktopSettingsSnapshot,
+): { command?: string; version?: string } {
+  const discovery = snapshot.models.codex.discovery;
+  const selected = discovery.candidates.find((candidate) =>
+    (discovery.selectedCommand
+      ? candidate.command === discovery.selectedCommand
+      : candidate.selected)
+    && isValidatedDiscoveryCandidate(candidate),
+  );
+  return selected
+    ? {
+        command: selected.command,
+        ...(selected.version ? { version: selected.version } : {}),
+      }
+    : {};
+}
+
 function applyRuntimeMessagingSnapshot(
   snapshot: DesktopSettingsSnapshot,
+  runtimeState: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopSettingsSnapshot {
   return {
     ...snapshot,
@@ -1517,6 +1646,7 @@ function applyRuntimeMessagingSnapshot(
       messaging: resolveRuntimeMessagingState(
         snapshot.messaging,
         snapshot.runtime.messaging,
+        runtimeState,
       ),
     },
   };
@@ -1524,12 +1654,14 @@ function applyRuntimeMessagingSnapshot(
 
 function applyRuntimeMessagingProjection(
   projection: DesktopMessagingSettingsProjection,
+  runtimeState: ReturnType<typeof readMessagingRuntimeState>,
 ): DesktopMessagingSettingsProjection {
   return {
     ...projection,
     runtime: resolveRuntimeMessagingState(
       projection.messaging,
       projection.runtime,
+      runtimeState,
     ),
   };
 }
@@ -1783,7 +1915,9 @@ function createProviderCatalogRefresh(
       for (const webContents of subscribersForChannel(
         PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL,
       )) {
-        webContents.send(PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL, state);
+        if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+          webContents.send(PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL, state);
+        }
       }
     },
     listAcpProviders: () => {
@@ -1859,21 +1993,112 @@ function createProviderCatalogRefresh(
   });
 }
 
+const pendingSettingsWrites = new Set<Promise<unknown>>();
+
+async function trackSettingsWrite<T>(write: Promise<T>): Promise<T> {
+  pendingSettingsWrites.add(write);
+  try {
+    return await write;
+  } finally {
+    pendingSettingsWrites.delete(write);
+  }
+}
+
 export function registerSettingsIpcHandlers(
-  service?: DesktopSettingsService,
+  injectedService?: DesktopSettingsService,
   options?: {
-    onConfigPatchWritten?: (
-      patch: DesktopSettingsConfigPatch,
-      previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>,
-    ) => void | Promise<void>;
+    isOwnerRunning?: () => boolean;
+    testEmbeddings?: () => Promise<SettingsCredentialTestResult>;
+    managedEmbeddings?: ReturnType<typeof import("../../embeddings/managed-embedding-owner").createManagedEmbeddingOwner>;
+    onConfigPatchWritten?: (patch: DesktopSettingsConfigPatch) => void | Promise<void>;
   },
 ): void {
+  const isOwnerRunning = options?.isOwnerRunning ?? (() => true);
+  const service = getService(injectedService);
+  const messagingStateForReply = (atAdmission: ReturnType<typeof readMessagingRuntimeState>) =>
+    isOwnerRunning() ? readMessagingRuntimeState() : atAdmission;
   registerReceivingFolderIpc();
-  registerWorktreeFolderIpc(() => getService(service).resolveWorktreeFolder());
+  registerWorktreeFolderIpc(() => service.resolveWorktreeFolder());
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = registerAntigravitySetupIpc({
-    refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(getService(service), probeCapabilities, installedCommand),
+    refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(service, probeCapabilities, installedCommand),
+    resolveProviderEnvOverlay: () => service.resolveCheckProviderEnvOverlay("acp:antigravity"),
+    readBillingStatus: () => {
+      const record = new AcpAgentService().getInstalledAgent("acp:antigravity");
+      return getAntigravityBillingDetector().getStatus({
+        capabilities: record?.runtimeCapabilities,
+        commandIdentity: record?.launchDescriptor?.command ?? record?.activeCommand,
+        canRefresh: Boolean(record?.launchDescriptor),
+      });
+    },
+    refreshBillingStatus: async (signal) => {
+      const store = new AcpAgentService();
+      let record = store.getInstalledAgent("acp:antigravity");
+      let launch = record?.launchDescriptor;
+      if (!launch) {
+        launch = await refreshAntigravitySetup(service, false).catch(() => undefined);
+        record = store.getInstalledAgent("acp:antigravity");
+      }
+      const shellEnv = await service.resolveTerminalSpawnEnvAsync().catch(() => process.env);
+      // A vault key row such as GEMINI_API_KEY bills Antigravity's turns to
+      // that key, so the billing check sees the rows too.
+      const overlay = await service.resolveCheckProviderEnvOverlay("acp:antigravity").catch(() => undefined);
+      const env = overlay ? overlay.applyTo(shellEnv) : shellEnv;
+      return await getAntigravityBillingDetector().refresh({
+        launch,
+        env,
+        commandIdentity: launch?.command ?? record?.activeCommand,
+        signal,
+        force: true,
+        assertOwnerAdmission: () => getDesktopBackendRegistry().assertOwnerAdmission(),
+      });
+    },
+    onSignInCompleted: async (verifiedCommand) => {
+      getAntigravityBillingDetector().recordOAuthSignIn({
+        commandIdentity: verifiedCommand,
+      });
+    },
+    onVerifiedSignIn: () => getDesktopBackendRegistry().confirmAntigravitySignIn(),
     // The same predicate that keeps the Grok vendor check out of E2E captures.
+    updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
+  });
+  disposeGrokSetup?.();
+  disposeGrokSetup = registerGrokSetupIpc({
+    refresh: (probeCapabilities) => refreshGrokSetup(service, probeCapabilities),
+    updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
+    externalUpdate: {
+      readTarget: () => externalGrokTarget(new AcpAgentService().getInstalledAgent("acp:grok")),
+      resolveEnv: async () => await service.resolveTerminalSpawnEnvAsync()
+        .catch(() => process.env),
+      record: (target, result) => {
+        const store = new AcpAgentService();
+        const current = externalGrokTarget(store.getInstalledAgent("acp:grok"));
+        // Discovery may have moved Grok to another command meanwhile; that
+        // command's status is not this run's.
+        if (!current || current.command !== target.command) return;
+        store.upsertInstalledAgent({
+          ...current.record,
+          version: result.version,
+          update: preserveGrokUpdateAcknowledgement(current.record.update, result.update),
+          updateCommand: target.command,
+        });
+      },
+      // The event the ACP adapter raises after its own update check; every
+      // window's Grok notice re-reads on it.
+      notifyUpdated: () => {
+        void getDesktopBackendRegistry().publishLocalEvent({
+          backend: "acp:grok",
+          notification: {
+            method: "backend/acpUpdateStatus/updated",
+            params: { backend: "acp:grok" },
+          },
+        }).catch(() => undefined);
+      },
+    },
+  });
+  disposeOpenCodeSetup?.();
+  disposeOpenCodeSetup = registerOpenCodeSetupIpc({
+    refresh: (probeCapabilities) => refreshOpenCodeSetup(service, probeCapabilities),
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
   });
   recentAcpRefreshes.clear();
@@ -1881,10 +2106,14 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     ACP_AGENTS_LIST_CHANNEL,
     async (
-      _event,
+      event,
       request?: ListAcpAgentSettingsRequest,
-    ): Promise<ListAcpAgentSettingsResponse> =>
-      await listAcpAgentSettings(request, service),
+    ): Promise<ListAcpAgentSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { fetchedAt: 0, entries: [] };
+      }
+      return await listAcpAgentSettings(request, service);
+    },
   );
 
   providerCatalogRefresh?.dispose();
@@ -1893,15 +2122,25 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_START_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_START_CHANNEL,
-    async (): Promise<ProviderCatalogRefreshState> => catalogRefresh.start(),
+    async (event): Promise<ProviderCatalogRefreshState> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's provider catalog.",
+        );
+      }
+      return catalogRefresh.start();
+    },
   );
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
     async (
-      _event,
+      event,
       request: CancelProviderCatalogRefreshRequest,
     ): Promise<ReadProviderCatalogRefreshResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {};
+      }
       const state = catalogRefresh.cancel(request.runId);
       return state ? { state } : {};
     },
@@ -1909,7 +2148,10 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_READ_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_READ_CHANNEL,
-    async (): Promise<ReadProviderCatalogRefreshResponse> => {
+    async (event): Promise<ReadProviderCatalogRefreshResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {};
+      }
       const state = catalogRefresh.read();
       return state ? { state } : {};
     },
@@ -1919,9 +2161,12 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
     async (
-      _event,
+      event,
       request: AcknowledgeAcpAgentUpdateRequest,
     ): Promise<AcknowledgeAcpAgentUpdateResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { applied: false };
+      }
       const store = new AcpAgentService();
       const record = isAcpBackendId(request.backendId)
         ? store.getInstalledAgent(request.backendId)
@@ -1953,18 +2198,40 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL);
   ipcMain.handle(
     MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
-    (): ManagedRuntimeProgress[] => readManagedRuntimeProgress(),
+    (event): ManagedRuntimeProgress[] =>
+      isFederationWindowWebContents(event?.sender)
+        ? []
+        : readManagedRuntimeProgress(),
   );
 
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.handle(TOKEN_MISER_READ_USAGE_CHANNEL, async () =>
-    await getService(service).readTokenMiserUsage(),
+    await service.readTokenMiserUsage(),
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
   ipcMain.handle(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL, async () =>
-    await discoverGithubEnterpriseAccounts(getService(service).resolveGhCommandPreference()),
+    await discoverGithubEnterpriseAccounts(service.resolveGhCommandPreference()),
   );
+
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
+    async (_event, request?: { provider?: unknown; recheck?: unknown }) => {
+      const provider = isForgeKind(request?.provider) ? request.provider : "github";
+      return await getForgeHostRegistry().discover(provider, { force: request?.recheck === true });
+    },
+  );
+
+  ipcMain.removeHandler(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL);
+  ipcMain.handle(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL, (event, action: unknown) => {
+    const managed = options?.managedEmbeddings;
+    if (!managed || !isOwnerRunning() || isFederationWindowWebContents(event.sender)) return null;
+    if (action === "enable") managed.enable();
+    else if (action === "cancel") managed.cancel();
+    else if (action !== "status") throw new Error("Unknown local embedding setup action.");
+    return managed.status();
+  });
 
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.handle(
@@ -1976,8 +2243,11 @@ export function registerSettingsIpcHandlers(
       await timeStartupProfileOperation({
         type: "ipc-main:readSettings",
         operation: async () => {
+          // Reading settings can outlive its window and the owner that admitted it.
+          const runtimeState = readMessagingRuntimeState();
           const snapshot = applyRuntimeMessagingSnapshot(
-            await getService(service).readSettingsProjection(),
+            await service.readSettingsProjection(),
+            messagingStateForReply(runtimeState),
           );
           return { snapshot };
         },
@@ -2017,11 +2287,15 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_MESSAGING_CHANNEL,
-    async (): Promise<ReadDesktopMessagingSettingsResponse> => ({
-      snapshot: applyRuntimeMessagingProjection(
-        await getService(service).readMessagingProjection(),
-      ),
-    }),
+    async (): Promise<ReadDesktopMessagingSettingsResponse> => {
+      const runtimeState = readMessagingRuntimeState();
+      return {
+        snapshot: applyRuntimeMessagingProjection(
+          await service.readMessagingProjection(),
+          messagingStateForReply(runtimeState),
+        ),
+      };
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL);
@@ -2029,7 +2303,7 @@ export function registerSettingsIpcHandlers(
     SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL,
     (): ReadDesktopFullAccessPolicyResponse => ({
       fullAccessRiskWarningDismissed:
-        getService(service).readFullAccessRiskWarningDismissed(),
+        service.readFullAccessRiskWarningDismissed(),
     }),
   );
 
@@ -2037,22 +2311,22 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     SETTINGS_WRITE_CONFIG_CHANNEL,
     async (
-      _event,
+      event,
       request: WriteDesktopSettingsConfigRequest,
     ): Promise<DesktopSettingsWriteResponse> => {
-      const activeService = getService(service);
       if (request.patch.messaging?.telegram?.connections !== undefined) {
         throw new Error("Use Telegram connection setup to change these settings.");
       }
+      if (request.patch.models?.embeddings?.managedLocal === true && (
+        !options?.managedEmbeddings || !isOwnerRunning() || isFederationWindowWebContents(event?.sender)
+        || service.readModelsConfig().embeddings?.managedLocal !== true
+      )) throw new Error("Use local embedding setup to activate the managed model.");
       // A downloaded Git is chosen only through the managed-Git action,
       // which verifies the release first.
       if (request.patch.applications?.git) {
         delete request.patch.applications.git.managed;
         delete request.patch.applications.git.managedPrevious;
       }
-      const previousProviderDefaults = request.patch.models?.providerDefaults !== undefined
-        ? activeService.resolveProviderModelDefaults()
-        : undefined;
       const discoveryPermit = (
         request.patch.models?.codex?.path !== undefined
         || request.patch.models?.codex?.managedBuilds !== undefined
@@ -2061,24 +2335,28 @@ export function registerSettingsIpcHandlers(
       )
         ? issueProviderDiscoveryPermit("settings-user-action")
         : undefined;
-      const update = await activeService.writeConfigPatchTargeted(
-        request.patch,
-        discoveryPermit,
-      );
-      if (previousProviderDefaults) {
-        await options?.onConfigPatchWritten?.(request.patch, previousProviderDefaults);
-      } else {
+      const runtimeState = readMessagingRuntimeState();
+      const update = await trackSettingsWrite(service.writeConfigPatchTargeted(request.patch, discoveryPermit));
+      if (isOwnerRunning()) {
         await options?.onConfigPatchWritten?.(request.patch);
       }
-      invalidateAcpRefreshCacheAfterWrite(request.patch);
-      if (service && messagingPatchTouchesRuntime(request.patch)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
+      const messagingChanged = messagingPatchTouchesRuntime(request.patch);
+      if (isOwnerRunning()) {
+        invalidateAcpRefreshCacheAfterWrite(request.patch);
+        if (
+          request.patch.applications?.gh?.hostSelection !== undefined
+          || request.patch.applications?.gh?.allowedHosts !== undefined
+          || request.patch.applications?.glab?.hostSelection !== undefined
+          || request.patch.applications?.glab?.allowedHosts !== undefined
+        ) {
+          clearGitHubRemoteCache();
+        }
+        if (injectedService && messagingChanged) await applyLatestMessagingRuntimeConfig(service);
       }
+      const snapshot = await service.readSettingsProjection();
       return {
         update,
-        snapshot: applyRuntimeMessagingSnapshot(
-          await activeService.readSettingsProjection(),
-        ),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
       };
     },
   );
@@ -2090,13 +2368,9 @@ export function registerSettingsIpcHandlers(
       _event,
       request: ReplaceDesktopSettingsSecretRequest,
     ): Promise<DesktopSettingsSecretWriteResponse> => {
-      const activeService = getService(service);
-      const state = await activeService.replaceSecret(
-        request.secret,
-        request.value,
-      );
-      if (messagingSecretTouchesRuntime(request.secret)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
+      const state = await trackSettingsWrite(service.replaceSecret(request.secret, request.value));
+      if (isOwnerRunning() && messagingSecretTouchesRuntime(request.secret)) {
+        await applyLatestMessagingRuntimeConfig(service);
       }
       return { secret: request.secret, state };
     },
@@ -2109,13 +2383,54 @@ export function registerSettingsIpcHandlers(
       _event,
       request: ClearDesktopSettingsSecretRequest,
     ): Promise<DesktopSettingsSecretWriteResponse> => {
-      const activeService = getService(service);
-      const state = await activeService.clearSecret(request.secret);
-      if (messagingSecretTouchesRuntime(request.secret)) {
-        await applyLatestMessagingRuntimeConfig(activeService);
+      const state = await trackSettingsWrite(service.clearSecret(request.secret));
+      if (isOwnerRunning() && messagingSecretTouchesRuntime(request.secret)) {
+        await applyLatestMessagingRuntimeConfig(service);
       }
       return { secret: request.secret, state };
     },
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_CREATE_CHANNEL,
+    async (_event, request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await service.createApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_UPDATE_CHANNEL,
+    async (_event, request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await service.updateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_ROTATE_CHANNEL,
+    async (_event, request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await service.rotateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_DELETE_CHANNEL,
+    async (_event, request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await service.deleteApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+    async (_event, request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await service.promoteLegacyApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_TEST_CHANNEL,
+    async (_event, request: TestApiKeyRequest): Promise<TestApiKeyResponse> =>
+      await service.testApiKey(request),
   );
 
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
@@ -2125,8 +2440,7 @@ export function registerSettingsIpcHandlers(
       _event,
       request: SetCodexModelProviderApiKeyRequest,
     ): Promise<SetCodexModelProviderApiKeyResponse> => {
-      const activeService = getService(service);
-      await activeService.setCodexModelProviderApiKey(request.providerId, request.apiKey);
+      await service.setCodexModelProviderApiKey(request.providerId, request.apiKey);
       return { providerId: request.providerId, hasApiKey: Boolean(request.apiKey?.trim()) };
     },
   );
@@ -2138,23 +2452,33 @@ export function registerSettingsIpcHandlers(
       _event,
       request: TestCodexModelProviderRequest,
     ): Promise<CodexModelProviderTestResult> => {
-      const activeService = getService(service);
       // Validate the draft exactly as a save would, so a test cannot reach a
       // URL that Settings would refuse to store.
       const [provider] = validateCodexModelProviders([request.provider]);
       // A stored key goes only to the URL it was saved with. A draft that
-      // points somewhere else must bring its own key.
-      const saved = activeService.resolveCodexModelProviders()
+      // points somewhere else must bring its own key or select an eligible named key.
+      const saved = service.resolveCodexModelProviders()
         .find((entry) => entry.id === provider.id);
+      const namedKeyId = request.apiKeyId ?? provider.apiKeyId;
+      const fromNamedKey = namedKeyId
+        ? await service.resolveNamedApiKeyById(
+            namedKeyId,
+            "codex_model_provider",
+            provider.baseUrl,
+          )
+        : undefined;
       const apiKey = request.apiKey?.trim()
-        || (request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
-          ? (await activeService.resolveCodexModelProviderKeys())[provider.id]
+        || fromNamedKey
+        || (!namedKeyId && !saved?.apiKeyId && request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
+          ? (await service.resolveCodexModelProviderKeys())[provider.id]
           : undefined);
       return await new CodexModelProviderCatalog({
         resolveProviders: () => [provider],
         resolveKeys: async () => (apiKey ? { [provider.id]: apiKey } : {}),
+        resolveGateway: async (draft) => await service.resolveCodexProviderGateway(draft),
         verifyPortable: async (draft, key) => await verifyPortableProvider(draft, key,
-          await resolveCodexCommandForProfileWorkflow(activeService)),
+          await resolveCodexCommandForProfileWorkflow(service),
+          await service.resolveCodexProviderHeaderEnv(draft)),
       }).test(provider, apiKey);
     },
   );
@@ -2165,50 +2489,79 @@ export function registerSettingsIpcHandlers(
     // Reads the named saved providers' `GET /models` again (every provider's
     // without names), with each one's saved key, and publishes the result to
     // every window's model menus.
-    async (_event, request?: { providerIds?: unknown }): Promise<void> => {
+    async (event, request?: { providerIds?: unknown }): Promise<void> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's Codex model providers.",
+        );
+      }
       const providerIds = Array.isArray(request?.providerIds)
         ? request.providerIds.filter((id): id is string => typeof id === "string")
         : undefined;
-      await getService(service).refreshCodexModelProviderCatalogs(providerIds);
+      await service.refreshCodexModelProviderCatalogs(providerIds);
     },
   );
 
   ipcMain.removeHandler(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL);
   ipcMain.handle(
     SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL,
-    async (): Promise<CodexModelProviderImportScan> =>
-      // Main picks the Codex homes. The request names no path, so a
-      // renderer cannot use this to read an arbitrary file.
-      await scanCodexModelProviderImports(
-        codexConfigHomesFromProfiles(getService(service).readCodexProfiles()),
-      ),
+    async (event): Promise<CodexModelProviderImportScan> =>
+      isFederationWindowWebContents(event?.sender)
+        ? { candidates: [], skipped: [] }
+        // Main picks the Codex homes. The request names no path, so a
+        // renderer cannot use this to read an arbitrary file.
+        : await scanCodexModelProviderImports(
+          codexConfigHomesFromProfiles(service.readCodexProfiles()),
+        ),
   );
 
   ipcMain.removeHandler(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
-    async () => await getService(service).readManagedCodexTrackTags(),
+    async (event) =>
+      isFederationWindowWebContents(event?.sender)
+        ? undefined
+        : await service.readManagedCodexTrackTags(),
   );
 
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
   ipcMain.handle(
     SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL,
     async (
-      _event,
+      event,
       request: RefreshDesktopCodexDiscoveryRequest,
     ): Promise<ReadDesktopSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh or install this machine's Codex.",
+        );
+      }
       if (!request?.discoveryIntent) {
         throw new Error(
           "Codex discovery requires a Settings or setup user-action intent.",
         );
       }
-      return {
-        snapshot: applyRuntimeMessagingSnapshot(
-          await getService(service).refreshCodexDiscovery(
-            issueProviderDiscoveryPermit(request.discoveryIntent),
-          ),
-        ),
-      };
+      const before = service.readSelectedCodexSelection?.();
+      const runtimeState = readMessagingRuntimeState();
+      const snapshot = await service.refreshCodexDiscovery(
+        issueProviderDiscoveryPermit(request.discoveryIntent),
+        { installOpenAiCodex: request.installOpenAiCodex === true },
+      );
+      const after = selectedCodexSelectionFromSnapshot(snapshot);
+      const discoveryErroredWithoutSelection =
+        Boolean(snapshot.models.codex.discovery.error)
+        && after.command === undefined;
+      const selectionChanged =
+        !discoveryErroredWithoutSelection
+        && (before?.command !== after.command
+          || before?.version !== after.version);
+      if (selectionChanged && isOwnerRunning()) {
+        await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
+          acp: false,
+          codex: true,
+        });
+      }
+      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)) };
     },
   );
 
@@ -2237,22 +2590,57 @@ export function registerSettingsIpcHandlers(
         );
       }
       const codexHome = resolveRequiredCodexProfileHome(profile);
-      const command = await resolveCodexCommandForProfileWorkflow(
-        getService(service),
-      );
+      const generation = beginCodexProfileLogin(profile);
       try {
-        const login = await codexLoginManager.startProfileLogin({
+        const command = await resolveCodexCommandForProfileWorkflow(
+          service,
+        );
+        const manager = attachCodexLoginManager(profile, generation);
+        if (!manager) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        const login = await manager.startProfileLogin({
           codexHome,
           command,
           profile,
         });
+        if (!isCurrentCodexLogin(profile, generation)) {
+          manager.dispose();
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        if (!login.started) {
+          finishCodexProfileLogin(profile, generation);
+        }
         if (login.authenticated && (codexAuthState.isBlocked(codexHome)
           || pendingCodexProviderRecovery.has(codexHome.replace(/\\/g, "/")))) {
-          const status = await checkCodexProfileAuthStatus(getService(service), { profile });
+          const status = await checkCodexProfileAuthStatus(service, { profile });
           return { ...login, authenticated: status.authenticated, detail: status.detail };
         }
         return login;
       } catch (error) {
+        const wasCurrent = isCurrentCodexLogin(profile, generation);
+        finishCodexProfileLogin(profile, generation);
+        if (!wasCurrent) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
         // The codex-discovery CodexLoginManager rejects when `codex login`
         // exits without emitting a login link (e.g. it printed "Not logged
         // in"). The renderer catches this rejection to surface the failure
@@ -2269,14 +2657,38 @@ export function registerSettingsIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+    (
+      _event,
+      request: { profile: string },
+    ): { profile: string; cancelled: boolean } => {
+      const rawProfile = typeof request?.profile === "string" ? request.profile : "";
+      const profile = rawProfile.trim() === "" ? "" : normalizeProfileName(rawProfile);
+      if (rawProfile.trim() !== "" && !profile) {
+        throw new Error(
+          `Codex profile name "${rawProfile}" must contain at least one letter or number.`,
+        );
+      }
+      const { cancelled } = cancelCodexProfileLogin(profile);
+      return { profile, cancelled };
+    },
+  );
+
   ipcMain.removeHandler(SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL);
   ipcMain.handle(
     SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
     async (
       _event,
       request: CheckDesktopCodexAuthProfileStatusRequest,
-    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> =>
-      await checkCodexProfileAuthStatus(getService(service), request),
+    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> => {
+      const status = await checkCodexProfileAuthStatus(service, request);
+      if (status.authenticated) {
+        cancelCodexProfileLogin(status.profile);
+      }
+      return status;
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);
@@ -2293,7 +2705,7 @@ export function registerSettingsIpcHandlers(
         return await recentProjectDiscoveryRuns.run(
           owner,
           request.part ?? "all",
-          async (signal) => await discoverRecentProjectsForOnboarding(getService(service), request, signal),
+          async (signal) => await discoverRecentProjectsForOnboarding(service, request, signal),
         );
       } finally {
         event.sender.removeListener("destroyed", cancel);
@@ -2439,20 +2851,31 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL);
   ipcMain.handle(
     SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
-    async (): Promise<ReadDesktopSettingsResponse> => ({
-      snapshot: applyRuntimeMessagingSnapshot(
-        await getService(service).refreshGitDiscovery(),
-      ),
-    }),
+    async (event): Promise<ReadDesktopSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's Git discovery.",
+        );
+      }
+      const runtimeState = readMessagingRuntimeState();
+      const snapshot = await service.refreshGitDiscovery();
+      return { snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)) };
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_MANAGED_GIT_ACTION_CHANNEL);
   ipcMain.handle(
     SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
-    async (_event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
-      const { snapshot, error } = await getService(service).managedGitAction(request);
+    async (event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot update or manage this machine's Git.",
+        );
+      }
+      const runtimeState = readMessagingRuntimeState();
+      const { snapshot, error } = await service.managedGitAction(request);
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
         ...(error ? { error } : {}),
       };
     },
@@ -2478,8 +2901,19 @@ export function registerSettingsIpcHandlers(
       _event,
       request: SettingsCredentialTestRequest,
     ): Promise<SettingsCredentialTestResult> => {
+      if (request.kind === "embeddings"
+        && (!request.configurationId || request.configurationId !== service.readEmbeddingConfigurationId())) {
+        return {
+          kind: request.kind,
+          status: "failed",
+          configurationId: request.configurationId,
+          testedAt: Date.now(),
+          durationMs: 0,
+          errorMessage: "Embedding settings changed. Open the current settings and try again.",
+        };
+      }
       const tester = getCredentialTester(service);
-      return await tester.test(request.kind);
+      return await tester.test(request.kind, isOwnerRunning() ? options?.testEmbeddings : undefined);
     },
   );
 
@@ -2489,7 +2923,7 @@ export function registerSettingsIpcHandlers(
       import("../../messaging/line-rich-menu-setup"),
       import("@pwragent/messaging-provider-line/rich-menu.png?asset"),
     ]);
-    return await runLineRichMenuSetup(getService(service).resolveLineChannelAccessTokenSync(), request, imagePath);
+    return await runLineRichMenuSetup(service.resolveLineChannelAccessTokenSync(), request, imagePath);
   });
 
   ipcMain.removeHandler(SETTINGS_LIST_DECISION_MODELS_CHANNEL);
@@ -2500,10 +2934,9 @@ export function registerSettingsIpcHandlers(
         ? request.provider
         : undefined;
       if (!provider) return { ok: false, detail: "Unknown decision provider." };
-      const settings = getService(service);
       return await listDecisionModels(provider, {
-        settings: settings.resolveDecisionModelSettings(),
-        apiKey: await settings.resolveDecisionApiKey(provider),
+        settings: service.resolveDecisionModelSettings(),
+        apiKey: await service.resolveDecisionApiKey(provider),
       });
     },
   );
@@ -2516,7 +2949,9 @@ export function registerSettingsIpcHandlers(
       request: { kind: SettingsCredentialTestKind },
     ): Promise<SettingsCredentialTestResult | undefined> => {
       const tester = getCredentialTester(service);
-      return tester.lastResult(request.kind) ?? startupCredentialResult(request.kind);
+      const result = tester.lastResult(request.kind) ?? startupCredentialResult(request.kind);
+      if (request.kind === "embeddings" && result?.configurationId !== service.readEmbeddingConfigurationId()) return undefined;
+      return result;
     },
   );
 
@@ -2546,7 +2981,7 @@ export function registerSettingsIpcHandlers(
         if (!isSafeExternalOpenUrl(url)) {
           throw new Error("Refused to open an unsafe Slack app URL.");
         }
-        await shell.openExternal(url);
+        await openExternal(url);
         opened = true;
       }
       return {
@@ -2565,12 +3000,12 @@ export function registerSettingsIpcHandlers(
       const slackProvider = await import("@pwragent/messaging-provider-slack");
       // The token stays in main; only the app ID it carries reaches the URL.
       const target = slackProvider.buildSlackAppSettingsUrl(
-        getService(service).resolveSlackAppTokenSync(),
+        service.resolveSlackAppTokenSync(),
       );
       if (!isSafeExternalOpenUrl(target.url)) {
         throw new Error("Refused to open an unsafe Slack app URL.");
       }
-      await shell.openExternal(target.url);
+      await openExternal(target.url);
       return target;
     },
   );
@@ -2578,18 +3013,17 @@ export function registerSettingsIpcHandlers(
   ipcMain.handle(
     SETTINGS_OPEN_SLACK_APP_MESSAGES_CHANNEL,
     async (): Promise<OpenSlackAppMessagesResponse> => {
-      const settings = getService(service);
       const slackProvider = await import("@pwragent/messaging-provider-slack");
       // Tokens stay in main; only the IDs they lead to reach the URL.
       const appId = slackProvider.slackAppIdFromAppToken(
-        settings.resolveSlackAppTokenSync(),
+        service.resolveSlackAppTokenSync(),
       );
       if (!appId) {
         throw new Error(
           "Save the App-Level Token first. PwrAgent reads your app's ID from it.",
         );
       }
-      const botToken = settings.resolveSlackBotTokenSync();
+      const botToken = service.resolveSlackBotTokenSync();
       const teamId = botToken
         ? await slackProvider.readSlackTeamId(botToken)
         : undefined;
@@ -2598,7 +3032,7 @@ export function registerSettingsIpcHandlers(
       const appLink = slackProvider.buildSlackAppDeepLink({ appId, teamId });
       if (appLink && isSlackAppDeepLink(appLink) && hasProtocolHandler(appLink)) {
         try {
-          await shell.openExternal(appLink);
+          await openExternal(appLink);
           return { url: appLink, workspaceKnown: true, desktopApp: true };
         } catch (error) {
           settingsIpcLog.warn("slack desktop app link failed; opening the browser", {
@@ -2610,7 +3044,7 @@ export function registerSettingsIpcHandlers(
       if (!isSafeExternalOpenUrl(url)) {
         throw new Error("Refused to open an unsafe Slack URL.");
       }
-      await shell.openExternal(url);
+      await openExternal(url);
       return {
         url,
         workspaceKnown: new URL(url).searchParams.has("team"),
@@ -2627,7 +3061,7 @@ export function registerSettingsIpcHandlers(
       request: ListDiscordThreadPermissionChannelsRequest,
     ): Promise<ListDiscordThreadPermissionChannelsResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2646,7 +3080,7 @@ export function registerSettingsIpcHandlers(
       request: InspectDiscordThreadPermissionsRequest,
     ): Promise<InspectDiscordThreadPermissionsResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2666,7 +3100,7 @@ export function registerSettingsIpcHandlers(
       request: OpenDiscordThreadPermissionRequest = {},
     ): Promise<OpenDiscordThreadPermissionResponse> => {
       const config = await loadDesktopMessagingConfigFromSettings(
-        getService(service),
+        service,
         process.env,
       );
       const discordProvider = await import("@pwragent/messaging-provider-discord");
@@ -2684,7 +3118,7 @@ export function registerSettingsIpcHandlers(
         if (!isSafeExternalOpenUrl(url)) {
           throw new Error("Refused to open an unsafe Discord permission URL.");
         }
-        await shell.openExternal(url);
+        await openExternal(url);
         opened = true;
       }
       return { opened, url };
@@ -2698,7 +3132,7 @@ export function registerSettingsIpcHandlers(
       _event,
       request: DesktopMessagingContactLookupRequest,
     ): Promise<DesktopMessagingContactLookupResponse> =>
-      await resolveMessagingContact(getService(service), request),
+      await resolveMessagingContact(service, request),
   );
 
   ipcMain.removeHandler(ONBOARDING_COMPLETE_CODEX_BOOTSTRAP_CHANNEL);
@@ -2708,24 +3142,22 @@ export function registerSettingsIpcHandlers(
       _event,
       request?: CompleteOnboardingCodexBootstrapRequest,
     ): Promise<CompleteOnboardingCodexBootstrapResponse> => {
-      const activeService = getService(service);
+      const runtimeState = readMessagingRuntimeState();
       // Persist the wizard signal idempotently. The patch writer
       // skips the file write entirely when both values already match
       // what's on disk.
-      await activeService.writeConfigPatchTargeted({
+      await trackSettingsWrite(service.writeConfigPatchTargeted({
         onboarding: {
           completed: true,
           completedSource: "wizard",
         },
-      });
-      const snapshot = await activeService.readSettingsProjection();
-      await options?.onConfigPatchWritten?.(
-        {
-          onboarding: { completed: true, completedSource: "wizard" },
-        },
-      );
+      }));
+      const snapshot = await service.readSettingsProjection();
+      if (isOwnerRunning()) {
+        await options?.onConfigPatchWritten?.({ onboarding: { completed: true, completedSource: "wizard" } });
+      }
 
-      const shouldConnect = request?.connect !== false;
+      const shouldConnect = request?.connect !== false && isOwnerRunning();
       if (shouldConnect) {
         // Same one-time discovery the startup path would have done. This is
         // an explicit setup action, so it may initialize Codex after the
@@ -2735,6 +3167,7 @@ export function registerSettingsIpcHandlers(
         void registry
           .listThreads({ callerReason: "onboarding-bootstrap" })
           .then(async () => {
+            if (!isOwnerRunning()) return;
             await registry.listBackends(
               { includeUnavailable: true, refreshModels: true },
               permit,
@@ -2751,17 +3184,21 @@ export function registerSettingsIpcHandlers(
       }
 
       return {
-        snapshot: applyRuntimeMessagingSnapshot(snapshot),
+        snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)),
         connectInitiated: shouldConnect,
       };
     },
   );
 }
 
-export function disposeSettingsIpcHandlers(): void {
+export async function disposeSettingsIpcHandlers(): Promise<void> {
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = undefined;
-  codexLoginManager.dispose();
+  disposeGrokSetup?.();
+  disposeGrokSetup = undefined;
+  disposeOpenCodeSetup?.();
+  disposeOpenCodeSetup = undefined;
+  disposeAllCodexLoginManagers();
   pendingCodexProviderRecovery.clear();
   recentAcpRefreshes.clear();
   providerCatalogRefresh?.dispose();
@@ -2773,6 +3210,8 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL);
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_MANAGED_EMBEDDINGS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);
@@ -2780,6 +3219,12 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_WRITE_CONFIG_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REPLACE_SECRET_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CLEAR_SECRET_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_MODEL_PROVIDER_CATALOGS_CHANNEL);
@@ -2788,6 +3233,7 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CREATE_CODEX_AUTH_PROFILE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_PICK_GLAB_COMMAND_CHANNEL);
@@ -2807,5 +3253,11 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_OPEN_DISCORD_THREAD_PERMISSION_CHANNEL);
   ipcMain.removeHandler(SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL);
   ipcMain.removeHandler(ONBOARDING_COMPLETE_CODEX_BOOTSTRAP_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_RECEIVING_FOLDER_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL);
+  ipcMain.removeHandler(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_MANAGED_GIT_ACTION_CHANNEL);
   disposeCredentialTester();
+  // Graduation waits here before closing the admitting profile's stores.
+  await Promise.allSettled(pendingSettingsWrites);
 }

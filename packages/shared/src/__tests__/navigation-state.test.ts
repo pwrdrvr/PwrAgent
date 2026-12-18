@@ -72,7 +72,7 @@ describe("serializeNavigationSnapshotForHash", () => {
 });
 
 describe("materializeNavigationThreads", () => {
-  it("refreshes navigation for queued, failed, and cancelled promotion without granting authority", () => {
+  it("refreshes navigation for queued, failed, retried, and cancelled promotion without granting authority", () => {
     const thread = appServerThread();
     const overlay: ThreadOverlayState = {
       backend: "codex", threadId: thread.id, executionMode: "default", extraLinkedDirectories: [],
@@ -80,6 +80,7 @@ describe("materializeNavigationThreads", () => {
     const changes: Array<ThreadOverlayState["queuedAgentChange"]> = [
       { agent: { name: "Fixture manager", instructions: "Fixture instructions" }, requestedAt: 1 },
       { agent: { name: "Fixture manager" }, requestedAt: 1, error: "Fixture refresh failed" },
+      { agent: { name: "Fixture manager" }, requestedAt: 2, error: "Fixture refresh failed" },
       undefined,
     ];
     const hashes = changes.map((change) => {
@@ -88,11 +89,13 @@ describe("materializeNavigationThreads", () => {
         previousKnownThreadKeys: [], threads: [thread],
       });
       expect(threads[0]?.agent).toBeUndefined();
-      expect(threads[0]?.agentChange).toEqual(change ? { enabled: true, ...(change.error ? { error: change.error } : {}) } : undefined);
+      expect(threads[0]?.agentChange).toEqual(change
+        ? { enabled: true, requestedAt: change.requestedAt, ...(change.error ? { error: change.error } : {}) }
+        : undefined);
       expect(JSON.stringify(threads[0]?.agentChange) ?? "").not.toContain("Fixture instructions");
       return serializeNavigationSnapshotForHash({ backend: "codex", threads });
     });
-    expect(new Set(hashes).size).toBe(3);
+    expect(new Set(hashes).size).toBe(changes.length);
   });
 
   it("projects the persisted Token Miser override onto navigation", () => {

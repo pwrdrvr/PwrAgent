@@ -1,16 +1,24 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
+import { inlineCodeLinkUrl } from "../markdown-url-policy";
+import { serializeTableElementToMarkdown } from "../selection-clipboard";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 
+// The inline styles every copied table cell carries, so a paste into Gmail,
+// Google Docs, or Word keeps its borders in any theme.
+const CELL = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+const HEADER = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
+
 const FEATURE_REQUEST = [
-  "**Sandboxer feature request**",
+  "**Sandbox feature request**",
   "",
-  "We want agents to drive Sandboxer only through MCP: no `sbx` install, no CLI calls.",
+  "We want agents to drive sandboxes only through MCP: no local CLI install, no shell calls.",
   "",
-  "1. **Hosted MCP endpoint.** Streamable HTTP at `https://mcp.sandboxer.com/`:",
+  "1. **Hosted MCP endpoint.** Streamable HTTP at `https://mcp.example.com/`:",
   "   - OAuth sign-in on first use.",
-  "   - Keep `sbx mcp` for people who want it local.",
+  "   - Keep local MCP for people who want it local.",
   "2. **Full lifecycle tools in the MCP, so nothing needs the CLI:**",
   "   - `delete_sandbox` (most important for us);",
   "   - `extend_sandbox` (change the TTL);",
@@ -71,7 +79,7 @@ function copy(container: HTMLElement) {
 describe("copying a transcript selection", () => {
   it("copies a whole rendered message back to its Markdown", () => {
     const { container } = render(<ThreadMarkdown text={FEATURE_REQUEST} />);
-    select(container, "Sandboxer feature request", "Items 1 and 2 matter most.");
+    select(container, "Sandbox feature request", "Items 1 and 2 matter most.");
 
     const { html, notPrevented, text } = copy(container);
 
@@ -82,6 +90,41 @@ describe("copying a transcript selection", () => {
     // Copy buttons and other controls do not reach the clipboard.
     expect(html).not.toContain("button");
     expect(html).not.toContain("class=");
+  });
+
+  it("copies a code-span URL as code and a labelled code link as a link", () => {
+    const markdown = [
+      "Issue: `https://linear.app/example-org/issue/ACME-42/slug`",
+      "",
+      // Uneven padding survives parsing; the link's href is trimmed.
+      "Docs: ` https://example.com/docs`",
+      "",
+      "Read [`the docs`](https://example.com/docs) first.",
+    ].join("\n");
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+    select(container, "Issue:", "first.");
+
+    expect(copy(container).text).toBe(markdown);
+  });
+
+  it("copies any linked code-span URL back to the code span it was written as", () => {
+    const linkedUrl = fc
+      .webUrl({ validSchemes: ["https"], withQueryParameters: true, withFragments: true })
+      .filter((url) => inlineCodeLinkUrl(url) === url);
+    fc.assert(
+      fc.property(linkedUrl, (url) => {
+        const markdown = `Start \`${url}\` end.`;
+        const { container, unmount } = render(<ThreadMarkdown text={markdown} />);
+        try {
+          expect([...container.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([url]);
+          select(container, "Start", "end.");
+          expect(copy(container).text).toBe(markdown);
+        } finally {
+          unmount();
+        }
+      }),
+      { numRuns: 5 },
+    );
   });
 
   it("keeps each item's number when the selection starts mid-list", () => {
@@ -123,13 +166,13 @@ describe("copying a transcript selection", () => {
     select(container, "We want agents", "Hosted MCP endpoint.", { endOffset: 0 });
 
     expect(copy(container).text).toBe(
-      "We want agents to drive Sandboxer only through MCP: no `sbx` install, no CLI calls.",
+      "We want agents to drive sandboxes only through MCP: no local CLI install, no shell calls.",
     );
   });
 
   it("leaves a selection inside one text node to the browser", () => {
     const { container } = render(<ThreadMarkdown text={FEATURE_REQUEST} />);
-    select(container, "drive Sandboxer", "only through");
+    select(container, "drive sandboxes", "only through");
 
     const { notPrevented, text } = copy(container);
 
@@ -248,23 +291,24 @@ describe("copying a transcript selection", () => {
 
     const parsed = document.createElement("div");
     parsed.innerHTML = html!;
-    const headerAligns = Array.from(parsed.querySelectorAll("thead th")).map(
+    expect(parsed.querySelector("table")?.getAttribute("style")).toBe("border-collapse:collapse");
+    const headerStyles = Array.from(parsed.querySelectorAll("thead th")).map(
       (cell) => cell.getAttribute("style"),
     );
-    const bodyAligns = Array.from(parsed.querySelectorAll("tbody tr:first-child td")).map(
+    const bodyStyles = Array.from(parsed.querySelectorAll("tbody tr:first-child td")).map(
       (cell) => cell.getAttribute("style"),
     );
-    expect(headerAligns).toEqual([
-      null,
-      "text-align: left",
-      "text-align: center",
-      "text-align: right",
+    expect(headerStyles).toEqual([
+      `${CELL};${HEADER}`,
+      `${CELL};${HEADER};text-align:left`,
+      `${CELL};${HEADER};text-align:center`,
+      `${CELL};${HEADER};text-align:right`,
     ]);
-    expect(bodyAligns).toEqual([
-      null,
-      "text-align: left",
-      "text-align: center",
-      "text-align: right",
+    expect(bodyStyles).toEqual([
+      CELL,
+      `${CELL};text-align:left`,
+      `${CELL};text-align:center`,
+      `${CELL};text-align:right`,
     ]);
   });
 
@@ -294,10 +338,10 @@ describe("copying a transcript selection", () => {
         cell.getAttribute("style"),
       ),
     ).toEqual([
-      "text-align: right",
-      "text-align: center",
-      "text-align: left",
-      null,
+      `${CELL};text-align:right`,
+      `${CELL};text-align:center`,
+      `${CELL};text-align:left`,
+      CELL,
     ]);
   });
 
@@ -362,5 +406,55 @@ describe("copying a transcript selection", () => {
       ),
       { numRuns: 5 },
     );
+  });
+
+  it("serializes a rendered formula table back to Markdown with TeX source and no formula controls", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| :---: | --- |",
+      String.raw`| $x^2$ | Area $\pi r^2$ |`,
+    ].join("\n");
+    const { container } = render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(container.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    expect(container.querySelector("td button")).toBeTruthy();
+
+    expect(serializeTableElementToMarkdown(container.querySelector("table")!)).toBe(markdown);
+  });
+
+  it("copies a selection across formula cells as TeX source", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| --- | --- |",
+      String.raw`| $x^2$ | $\pi r^2$ area |`,
+    ].join("\n");
+    const { container } = render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(container.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    select(container, "Formula", "area");
+
+    expect(copy(container).text).toBe(markdown);
+  });
+
+  it("keeps empty rows when serializing a rendered table back to Markdown", () => {
+    const markdown = [
+      "| A | B |",
+      "| --- | ---: |",
+      "|  |  |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(serializeTableElementToMarkdown(container.querySelector("table")!)).toBe(markdown);
   });
 });

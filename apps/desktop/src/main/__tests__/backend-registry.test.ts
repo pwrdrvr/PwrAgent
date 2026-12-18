@@ -1,6 +1,7 @@
 import {
   jeepStickerPageFixture,
   desktopNotificationServiceMock,
+  mainLoggerMock,
   requestShowThreadMock,
   pwragentDynamicTools,
   expectPwragentDynamicTools,
@@ -18,6 +19,8 @@ import {
   createMessagingArchiveCleanupStoreMock,
   createMessagingArchiveCleanerMock,
   createAcpAgentStoreMock,
+  createAcpAvailableCommandsStoreMock,
+  toTestRepositoryPath,
   createAcpSessionStoreMock,
   createKimiAgentRecord,
   type AcpRewindSession,
@@ -29,8 +32,11 @@ import {
   emitStartedTurn,
   discoverCodexBackendForTest,
   rememberCollapsedDirectoryWithPinnedThread,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
+import { registryModules } from "../app-server/backend-registry-wiring";
+import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -51,6 +57,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -111,8 +118,13 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import { type CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { loadSidebarNavigationQueryIndex, readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "../app-server/navigation-query-source";
+import { appendViewerNavigationPins, loadViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { AcpSessionStore } from "../storage/acp-session-store";
+import { AcpAvailableCommandsStore } from "../storage/acp-available-commands-store";
+import { readFederatedAcpSkills } from "../federation/federation-file-pull";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
@@ -153,6 +165,108 @@ describe("DesktopBackendRegistry", () => {
       await closing;
       expect(close).toHaveBeenCalledOnce();
     }
+  });
+
+  it("ends a quiet restart wait when its Codex turn reports completion", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      const threadId = "quiet-restart-thread";
+      const turn = await registry.startTurn({
+        backend: "codex", threadId, input: [{ type: "text", text: "Finish the task" }], executionMode: "auto",
+      });
+      await client.emit({
+        method: "turn/started", params: { threadId, turn: { id: turn.turnId, status: "inProgress", items: [] } },
+      });
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([turn]);
+      const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+      await client.emit({
+        method: "turn/completed", params: {
+          threadId, turnId: turn.turnId, turn: { id: turn.turnId, status: "completed", output: [] },
+        },
+      });
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    { first: "older", waitBeforeCompletion: true },
+    { first: "newer", waitBeforeCompletion: true },
+    { first: "older", waitBeforeCompletion: false },
+    { first: "newer", waitBeforeCompletion: false },
+  ])("waits for both Codex turns when $first completes first (already waiting=$waitBeforeCompletion)", async ({
+    first, waitBeforeCompletion,
+  }) => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const threadId = "quiet-restart-thread";
+    const finish = (turnId: string) => client.emit({
+      method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    });
+    try {
+      const live = new Set(["older", "newer"]);
+      for (const turnId of live) {
+        await client.emit({
+          method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } },
+        });
+      }
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([{ backend: "codex", threadId, turnId: "older" }]);
+
+      const ended = vi.fn();
+      const wait = () => {
+        const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+        void quiet.then(ended);
+        return quiet;
+      };
+      let quiet = waitBeforeCompletion ? wait() : undefined;
+      await finish(first);
+      live.delete(first);
+      quiet ??= wait();
+      await Promise.resolve();
+      // A thread gets one continuation, but every registered turn must finish.
+      expect(ended).toHaveBeenCalledTimes(live.size === 0 ? 1 : 0);
+      for (const turnId of live) await finish(turnId);
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("keeps local MCP endpoints open through Codex client close (failure=%s)", async (failure) => {
+    const client = new MockBackendClient({ threads: [] });
+    const agentMcp = createPdfMcpServerMock();
+    const pdfMcp = createPdfMcpServerMock();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const duringClose = vi.fn();
+    vi.spyOn(client, "close").mockImplementation(async () => {
+      entered.resolve();
+      await finish.promise;
+      duringClose(agentMcp.close.mock.calls.length, pdfMcp.close.mock.calls.length);
+      if (failure) throw new Error("fixture Codex close failure");
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: agentMcp.server, pdfToolMcpServer: pdfMcp.server,
+    });
+    const closing = registry.close();
+    await entered.promise;
+    // A graceful client closes its HTTP sessions as part of closing.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    finish.resolve();
+    if (failure) await expect(closing).rejects.toThrow("Desktop backend registry close failed: codex");
+    else await closing;
+    expect(duringClose).toHaveBeenCalledWith(0, 0);
+    expect(agentMcp.close).toHaveBeenCalledOnce();
+    expect(pdfMcp.close).toHaveBeenCalledOnce();
   });
 
   it("refuses generated thread/turn admissions before host preparation when another profile owner holds the lease", async () => {
@@ -706,7 +820,8 @@ describe("DesktopBackendRegistry", () => {
       registerPendingThreadMessageContext: () => Promise<string | undefined>;
       threadHasActiveTurn: (threadId: string, backend: AppServerBackendKind) => boolean;
       emit: (event: AgentEvent) => Promise<void>;
-      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary) => AppServerThreadSummary;
+      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary, sequence: number) => AppServerThreadSummary;
+      reserveCodexThreadStatusObservationSequence: () => number;
     };
     // Inject a host-port rejection during context preparation. Ordinary
     // attachment helpers retain their existing best-effort I/O handling.
@@ -716,7 +831,8 @@ describe("DesktopBackendRegistry", () => {
           method: "thread/status/changed", params: { threadId, status: { type: "idle" } },
         } });
         // A navigation read can project the still-reserved start as active.
-        internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit", linkedDirectories: [], updatedAt: 1, threadStatus: "idle" });
+        internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit",
+          linkedDirectories: [], updatedAt: 1, threadStatus: "idle" }, internal.reserveCodexThreadStatusObservationSequence());
         if (discovery === "provider-active") await internal.emit({ backend: "codex", notification: {
           method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } },
         } });
@@ -770,13 +886,15 @@ describe("DesktopBackendRegistry", () => {
     const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null });
     const internal = registry as unknown as {
       emit: (event: AgentEvent, sequence?: number) => Promise<void>;
-      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary) => AppServerThreadSummary;
+      reconcileCodexThreadListStatus: (thread: AppServerThreadSummary, sequence: number) => AppServerThreadSummary;
+      reserveCodexThreadStatusObservationSequence: () => number;
       threadHasActiveTurn: (threadId: string, backend: AppServerBackendKind) => boolean;
       registerPendingThreadMessageContext: () => Promise<string | undefined>;
       forgetPendingThreadMessageContext: (id: string | undefined) => void;
     };
     const emit = internal.emit.bind(registry);
-    const project = () => internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit", linkedDirectories: [], updatedAt: 1, threadStatus: "idle" });
+    const project = () => internal.reconcileCodexThreadListStatus({ id: threadId, source: "codex", title: "Fixture", titleSource: "explicit",
+      linkedDirectories: [], updatedAt: 1, threadStatus: "idle" }, internal.reserveCodexThreadStatusObservationSequence());
     const forgotten = vi.spyOn(internal, "forgetPendingThreadMessageContext");
     vi.spyOn(internal, "registerPendingThreadMessageContext").mockResolvedValueOnce("submission-context");
     vi.spyOn(internal, "emit").mockImplementation(async (event, sequence) => {
@@ -1083,13 +1201,52 @@ describe("DesktopBackendRegistry", () => {
     });
   }
 
+  it("publishes settled Codex MCP calls to the voice action stream", async () => {
+    const codexClient = voiceClient();
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(),
+      resolveCodexAgentToolsMcp: () => true, threadTitleGenerationService: null });
+    const mcp = new McpClient({ name: "voice-fixture", version: "1.0.0" });
+    try {
+      const { threadId } = await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });
+      const { turnId } = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Read the input source." }] }, "desktop");
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId, turnId, turn: { id: turnId } },
+      } });
+      const voice = await registry.acquireNativeVoiceBackend(threadId);
+      const observe = vi.fn();
+      const unsubscribe = voice.onToolCall!(observe);
+      try {
+        const { server } = await registry["agentToolMcpServer"]!.registerClient({ backend: "codex", threadId });
+        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+          requestInit: { headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) },
+        }));
+        const tool = "get_current_turn_input_source";
+        const denied = await mcp.callTool({ name: tool, arguments: {}, _meta: { threadId: "different-thread" } });
+        expect(denied).toMatchObject({ isError: true });
+        expect(observe).not.toHaveBeenCalled();
+        const result = await mcp.callTool({ name: tool, arguments: {}, _meta: { threadId } });
+        expect(result).toMatchObject({ structuredContent: { source: "desktop" } });
+        expect(observe).toHaveBeenCalledExactlyOnceWith({ threadId, tool, namespace: "pwragent", arguments: {},
+          response: { success: true, contentItems: [{ type: "inputText", text: expect.stringContaining('"desktop"') }] },
+        });
+      } finally {
+        unsubscribe();
+        voice.release();
+        await emitCompletedTurn(registry, "codex", threadId, turnId);
+      }
+    } finally {
+      await mcp.close();
+      await registry.close();
+    }
+  });
+
   it("preserves the coding start reservation when voice joins during preparation", async () => {
     const codexClient = voiceClient();
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null });
     const preparing = createDeferred<void>();
     const ready = createDeferred<string | undefined>();
-    const internals = registry as unknown as { resolveThreadEnvironmentCwd: () => Promise<string | undefined> };
-    vi.spyOn(internals, "resolveThreadEnvironmentCwd").mockImplementationOnce(async () => {
+    const internals = registry as unknown as { resolveCodexTurnCwd: () => Promise<string | undefined> };
+    vi.spyOn(internals, "resolveCodexTurnCwd").mockImplementationOnce(async () => {
       preparing.resolve();
       return await ready.promise;
     });
@@ -1113,7 +1270,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("admits a newly created stock 0.160 director with its generic discovery catalog", async () => {
+  it("admits a newly created stock 0.160 thread with its generic discovery catalog", async () => {
     const codexClient = voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} });
     const onEvent = vi.spyOn(codexClient, "onRealtimeEvent");
     const onDisconnect = vi.spyOn(codexClient, "onRealtimeDisconnect");
@@ -1124,7 +1281,7 @@ describe("DesktopBackendRegistry", () => {
     });
     const client = Object.assign(codexClient, { prepareFreshNativeVoiceThread: prepare });
     const overlayStore = { ...createOverlayStoreMock(), getVoiceManagerThread: () => ({ backend: "codex", threadId: "thread-1" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true, threadTitleGenerationService: null });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, threadTitleGenerationService: null });
     try {
       const started = await registry.startThread({ backend: "codex", cwd: "/sample/voice-manager", tokenMiserEnabled: false });
       const voice = await registry.acquireNativeVoiceBackend(started.threadId);
@@ -1154,7 +1311,6 @@ describe("DesktopBackendRegistry", () => {
           backend, threadId, executionMode: "default", extraLinkedDirectories: [], jobMonitorCreationEnabled: false,
         }),
       },
-      resolveCodexToolDiscovery: () => false,
       threadTitleGenerationService: null,
     });
     try {
@@ -1174,7 +1330,7 @@ describe("DesktopBackendRegistry", () => {
     const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
     try {
       await expect(registry.acquireNativeVoiceBackend("persisted-manager")).rejects.toThrow("Select a supported PwrAgent managed Codex runtime");
-      await expect(registry.acquireNativeVoiceBackend("changed-catalog")).rejects.toThrow("Restarting the app or recreating the Voice manager does not add tool-refresh support");
+      await expect(registry.acquireNativeVoiceBackend("changed-catalog")).rejects.toThrow("Restarting the app does not add tool-refresh support");
       expect(client.refreshThreadTools).not.toHaveBeenCalled();
       await emitStartedTurn(registry, "codex", "persisted-manager", "sample-active-turn");
       const voice = await registry.acquireNativeVoiceBackend("persisted-manager");
@@ -1183,83 +1339,81 @@ describe("DesktopBackendRegistry", () => {
     } finally { await registry.close(); }
   });
 
-  it("restores the remembered stock director after restart with current settings and no catalog replacement", async () => {
-    const threadId = "persisted-director";
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => {});
-    const client = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
+  it("keeps a Director worker private and retires the saved manager identity only when idle", async () => {
+    const legacy = { backend: "codex", threadId: "renamed-legacy" };
+    const threadId = "private-director";
+    let status: AppServerThreadSummary["threadStatus"] = "active";
+    let saved: typeof legacy | undefined = legacy;
+    const clearVoiceManagerThread = vi.fn(() => { saved = undefined; });
+    const retire = vi.fn(async () => {});
+    let receive!: Parameters<CodexAppServerClient["startDirectorWorker"]>[1];
+    const startDirectorWorker = vi.fn(async (
+      _settings: Parameters<CodexAppServerClient["startDirectorWorker"]>[0],
+      handlers: Parameters<CodexAppServerClient["startDirectorWorker"]>[1],
+    ) => {
+      receive = handlers;
+      return {
+        threadId, retire,
+        start: async () => {}, stop: async () => {}, text: async () => {},
+        onEvent: () => () => {}, onDisconnect: () => () => {},
+      };
     });
-    const overlayStore = { ...createOverlayStoreMock({ overlays: {
-      [`codex:${threadId}`]: { backend: "codex", threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", executionMode: "full-access", extraLinkedDirectories: [] },
-    } }), getVoiceManagerThread: () => ({ backend: "codex", threadId }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true });
-    try {
-      const voice = await registry.acquireNativeVoiceBackend(threadId);
-      expect(resume).toHaveBeenCalledWith(expect.objectContaining({
-        threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", approvalPolicy: "never", sandbox: "danger-full-access",
-      }));
-      expect(resume.mock.calls[0]).toHaveLength(1);
-      expect(resume.mock.calls[0][0]).not.toHaveProperty("dynamicTools");
-      expect(client.refreshThreadTools).not.toHaveBeenCalled();
-      expect(client.startTurnCalls).toHaveLength(0);
-      expect(client.startRealtime).not.toHaveBeenCalled();
-      voice.release();
-      await emitStartedTurn(registry, "codex", threadId, "sample-active-turn");
-      const active = await registry.acquireNativeVoiceBackend(threadId);
-      expect(resume).toHaveBeenCalledOnce();
-      const searched = await client.emitRequest({ method: "item/tool/call", params: {
-        threadId, turnId: "sample-active-turn", callId: "restored-search", requestId: "restored-search",
-        namespace: "pwragent", tool: "tool_search", arguments: { query: "get_thread_status", limit: 1 },
-      } } as AppServerPendingRequestNotification) as { success: boolean; contentItems: Array<{ text: string }> };
-      expect(searched.success).toBe(true);
-      expect(JSON.parse(searched.contentItems[0].text).tools[0]).toMatchObject({ name: "get_thread_status", inputSchema: { type: "object" } });
-      active.release();
-    } finally { await registry.close(); }
-  });
-
-  it("keeps ordinary idle threads and custom director environments behind verified refresh", async () => {
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => {});
-    const client = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
-    });
-    const runtime: CodexThreadEnvironmentRuntime = {
-      environmentId: "sample-env", environmentName: "Sample environment", executionTarget: "local",
-      cwd: "/sample/voice-manager", shellEnvironment: { SAMPLE_TOOLCHAIN: "changed" },
-    };
-    const overlayStore = { ...createOverlayStoreMock({ overlays: {
-      "codex:persisted-director": { backend: "codex", threadId: "persisted-director", codexEnvironmentRuntime: runtime, extraLinkedDirectories: [] },
-    } }), getVoiceManagerThread: () => ({ backend: "codex", threadId: "persisted-director" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
-    try {
-      for (const threadId of ["ordinary-thread", "persisted-director"]) {
-        await expect(registry.acquireNativeVoiceBackend(threadId)).rejects.toThrow("Select a supported PwrAgent managed Codex runtime");
-      }
-      expect(resume).not.toHaveBeenCalled();
-    } finally { await registry.close(); }
-  });
-
-  it("prefers negotiated director refresh when available and propagates stock restoration failures", async () => {
-    const resume = vi.fn(async (_params: Parameters<CodexAppServerClient["resumeNativeVoiceThread"]>[0]) => { throw new Error("Sample restoration rejected"); });
     const client = Object.assign(voiceClient(), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
+      startDirectorWorker,
+      readThreadSummary: async (id: string): Promise<AppServerThreadSummary> => ({
+        source: "codex", id, threadStatus: status, title: "Legacy history", titleSource: "explicit", linkedDirectories: [],
+      }),
     });
-    const overlayStore = { ...createOverlayStoreMock(), getVoiceManagerThread: () => ({ backend: "codex", threadId: "persisted-director" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: {
+      ...createOverlayStoreMock(),
+      getVoiceManagerThread: () => saved,
+      clearVoiceManagerThread,
+    } });
+    const events = vi.fn();
+    registry.onEvent(events);
     try {
-      const voice = await registry.acquireNativeVoiceBackend("persisted-director");
-      expect(client.refreshThreadTools).toHaveBeenCalledOnce();
-      expect(resume).not.toHaveBeenCalled();
-      voice.release();
+      const first = await registry.acquireDirectorVoiceBackend(vi.fn());
+      expect(clearVoiceManagerThread).not.toHaveBeenCalled();
+      expect(startDirectorWorker).toHaveBeenCalledWith(expect.objectContaining({
+        approvalPolicy: "on-request", sandbox: "workspace-write",
+        developerInstructions: expect.stringContaining("read_operator_focus"),
+      }), expect.anything());
+      const eagerTools = pwragentDynamicTools(startDirectorWorker.mock.calls[0]?.[0].dynamicTools)
+        .filter((tool) => !tool.deferLoading)
+        .map((tool) => tool.name)
+        .sort();
+      expect(eagerTools).toEqual([...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH].sort());
+      expect(registry.canDirectorOpenThread({ backend: "codex", threadId: legacy.threadId, turnId: "legacy-turn" })).toBe(false);
+      const active = { backend: "codex" as const, threadId, turnId: "director-turn" };
+      await expect(registry.readThread(active)).rejects.toThrow("Director voice workers");
+      await expect(registry.startTurn({ ...active, input: [{ type: "text", text: "generic send" }] })).rejects.toThrow("Director voice workers");
+      await expect(registry.interruptTurn(active)).rejects.toThrow("Director voice workers");
+      receive.notify({ method: "turn/started", params: { threadId, turn: { id: active.turnId } } });
+      expect(registry.canDirectorOpenThread(active)).toBe(true);
+      expect(registry.canDirectorOpenThread({ ...active, turnId: "stale" })).toBe(false);
+      const request = {
+        method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId: active.turnId, requestId: "approval", command: "pwd" },
+      };
+      const pending = receive.request(request);
+      expect(registry.getPendingRequestForThread(active)).toBeUndefined();
+      expect(events).not.toHaveBeenCalled();
+      const response = { decision: "decline" };
+      await expect(registry.submitServerRequest({ ...active, requestId: "approval", response })).rejects.toThrow("Director voice workers");
+      first.respond({ sessionId: "voice", requestId: "approval", response });
+      await expect(pending).resolves.toEqual(response);
+      receive.notify({ method: "turn/completed", params: { threadId, turnId: active.turnId, turn: { id: active.turnId, status: "completed", output: [] } } });
+      expect(registry.canDirectorOpenThread(active)).toBe(false);
+      await first.retire();
+      first.release();
+
+      status = "idle";
+      const second = await registry.acquireDirectorVoiceBackend(vi.fn());
+      expect(clearVoiceManagerThread).toHaveBeenCalledExactlyOnceWith(legacy);
+      await second.retire();
+      second.release();
+      expect(client.startTurnCalls).toHaveLength(0);
     } finally { await registry.close(); }
-    const stock = Object.assign(voiceClient({ initializeResult: { userAgent: "codex/0.160.0" }, serverCapabilities: {} }), {
-      prepareFreshNativeVoiceThread: vi.fn(async () => false), resumeNativeVoiceThread: resume,
-    });
-    const stockRegistry = createDesktopBackendRegistry({ codexClient: stock, overlayStore });
-    try {
-      await expect(stockRegistry.acquireNativeVoiceBackend("persisted-director")).rejects.toThrow("Sample restoration rejected");
-      expect(stock.startRealtime).not.toHaveBeenCalled();
-      expect(stock.refreshThreadTools).not.toHaveBeenCalled();
-    } finally { await stockRegistry.close(); }
   });
 
   it("uses negotiated refresh when fresh voice proof no longer matches", async () => {
@@ -1651,6 +1805,96 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.generateStructuredObject).toHaveBeenCalledOnce();
   });
 
+  it.skipIf(process.platform === "win32")("returns capture text without allocating a managed delivery on stock Codex", async () => {
+    const codexClient = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => false, resolveTokenMiserBoundedCommands: () => true });
+    onTestFinished(() => registry.close());
+    const store = new TokenMiserStore("stock-capture-receipts");
+    Object.assign(registry, { tokenMiserStore: store });
+    const mark = vi.spyOn(store, "prepareOwnerTextDelivery");
+    const capture = (registry as unknown as { boundedCommandCapture: { inspect: () => Promise<string> } }).boundedCommandCapture;
+    vi.spyOn(capture, "inspect").mockResolvedValue("git diff exited 0");
+    registryModules(registry).turnState.registerTurn("codex:fixture:turn");
+    const result = await codexClient.emitRequest({ method: "item/tool/call", params: {
+      threadId: "fixture", turnId: "turn", callId: "summary", requestId: "summary",
+      namespace: "pwragent", tool: "capture_token_miser_command", arguments: { objectId: "o1" },
+    } } as AppServerPendingRequestNotification);
+    expect(result).toMatchObject({ success: true, contentItems: [{ type: "inputText", text: "git diff exited 0" }] });
+    expect(mark).not.toHaveBeenCalled();
+    for (const backend of ["codex", "claude", "acp:antigravity", "acp:opencode"] as const) {
+      expect(registry.readBackendComposerSettings(backend).tokenMiser?.enabled).toBe(true);
+    }
+  });
+
+  it("exposes opencode-provider defaults and tokenMiser summary in readBackendComposerSettings for acp:opencode", () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
+      resolveProviderModelDefaults: () => ({
+        "acp:opencode": { model: "opencode/big-pickle", reasoningEffortsByModel: {} },
+        "opencode-provider:refuseless": { model: "refuseless/deepseek-v4.1-flash-fast", reasoningEffortsByModel: {} },
+        "codex-provider:mathos": { model: "@mathos/mathos-1", reasoningEffortsByModel: {} },
+      }),
+    });
+    onTestFinished(() => registry.close());
+    const summary = registry.readBackendComposerSettings("acp:opencode");
+    expect(summary.modelProviderDefaults).toEqual({
+      "acp:opencode": { model: "opencode/big-pickle", reasoningEffortsByModel: {} },
+      "opencode-provider:refuseless": { model: "refuseless/deepseek-v4.1-flash-fast", reasoningEffortsByModel: {} },
+    });
+    if (process.platform !== "win32") {
+      expect(summary.tokenMiser?.enabled).toBe(true);
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each(["approval deadline", "turn completion"] as const)("withdraws a pending Codex capture approval at %s", async (boundary) => {
+    const codexClient = Object.assign(new MockBackendClient({ threads: [] }), {
+      listBackgroundTerminals: async () => ({ supported: true, terminals: [] }),
+      terminateBackgroundTerminal: async () => true,
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserBoundedCommands: () => true });
+    onTestFinished(() => registry.close());
+    const target = { backend: "codex" as const, threadId: "fixture", turnId: "turn" };
+    await registry.setThreadTokenMiser({ ...target, enabled: true });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    const deadline = new AbortController();
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+      ms === 30_000 ? deadline.signal : nativeTimeout(ms));
+    try {
+      registryModules(registry).turnState.registerTurn("codex:fixture:turn");
+      const result = codexClient.emitRequest({ method: "item/tool/call", params: {
+        ...target, callId: "capture", requestId: "capture", namespace: "pwragent",
+        tool: "capture_token_miser_command", arguments: { command: "git diff" },
+      } });
+      const request = await vi.waitFor(() => {
+        const pending = registry.getPendingRequestForThread(target);
+        expect(pending?.method).toBe("mcpServer/elicitation/request");
+        return pending!;
+      });
+      if (boundary === "approval deadline") deadline.abort();
+      else await emitCompletedTurn(registry, target.backend, target.threadId, target.turnId);
+      await vi.waitFor(() => {
+        expect(registry.getPendingRequestForThread(target)).toBeUndefined();
+        expect(events.some(({ notification }) => notification.method === "serverRequest/resolved"
+          && notification.params.requestId === request.params.requestId)).toBe(true);
+      });
+      await expect(result).resolves.toMatchObject({ success: false, contentItems: [expect.objectContaining({
+        text: expect.stringContaining(boundary === "approval deadline" ? "Approval timed out" : "cancelled"),
+      })] });
+      await expect(registry.submitServerRequest({ ...target, requestId: request.params.requestId,
+        response: { action: "accept", content: null, _meta: null } })).rejects.toThrow("No pending server request");
+      expect(timeout.mock.calls.some(([ms]) => ms <= 35_000)).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("publishes owner Token Miser settings and persists overrides through the registry", async () => {
     const overlayStore = createOverlayStoreMock();
     let enabled = true;
@@ -1840,6 +2084,23 @@ describe("DesktopBackendRegistry", () => {
     } finally {
       await registry.close();
     }
+  });
+
+  it.skipIf(process.platform === "win32")("advertises bounded shell capture on stock Codex only when the profile and thread allow it", async () => {
+    const codexClient = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => false, resolveTokenMiserBoundedCommands: () => true,
+    });
+    try {
+      for (const enabled of [true, false]) {
+        await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd, tokenMiserEnabled: enabled });
+        const names = pwragentDynamicTools(codexClient.lastStartThreadParams?.dynamicTools).map((tool) => tool.name);
+        expect(names.includes("capture_token_miser_command")).toBe(enabled);
+        expect(names).not.toContain("read_token_miser_output");
+        expect(codexClient.lastStartThreadParams?.config).toBeUndefined();
+      }
+    } finally { await registry.close(); }
   });
 
   it("keeps Token Miser available for per-thread opt-in when its default is off", async () => {
@@ -2210,14 +2471,14 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const startBridge = vi.fn(async () => undefined);
     const closeBridge = vi.fn(async () => undefined);
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
     });
     const internals = registry as unknown as {
       prepareTokenMiserRuntime: () => Promise<void>;
@@ -2226,20 +2487,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: startBridge,
       close: closeBridge,
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2248,8 +2501,6 @@ describe("DesktopBackendRegistry", () => {
 
       expect(startBridge).toHaveBeenCalledOnce();
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }
@@ -2287,12 +2538,12 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
       resolveManagedTokenMiserActivationRequired: () => true,
     });
     const internals = registry as unknown as {
@@ -2303,20 +2554,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: vi.fn(async () => undefined),
       close: vi.fn(async () => undefined),
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2327,8 +2570,6 @@ describe("DesktopBackendRegistry", () => {
         "Running Codex runtime lacks the complete Token Miser activation and deferred-completion capability contract.",
       );
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }
@@ -3127,6 +3368,256 @@ describe("DesktopBackendRegistry", () => {
           threadId: materialized.threadId,
         }))?.tokenMiserEnabled,
       ).toBe(false);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("measures repeated Grok advertisements through the repository cache", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const temp = createTempStateDb("pwragent-grok-commands-");
+    const db = StateDb.open(temp.dbPath);
+    const cache = new AcpAvailableCommandsStore(db);
+    const backend = "acp:grok" as const;
+    const cwd = temp.tempDir;
+    const transport = new FakeAcpAgentTransport({ "session/new": { sessionId: "catalog" } });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok" }]),
+      acpSessionStore: new AcpSessionStore(db), acpAvailableCommandsStore: cache,
+      acpWorktreeRepositoryResolver: async () => ({ id: "repo", path: cwd, label: "Repo", kind: "local" }),
+      createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      const advertise = () => transport.emitSessionUpdate("catalog", { sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "release", _meta: { path: path.join(cwd, "SKILL.md"), bareName: "release", scope: "local" } }],
+      });
+      advertise();
+      await vi.waitFor(() => expect(cache.get(backend, cwd)?.commands).toHaveLength(1));
+      const repeated = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 4; i++) advertise();
+        // The injected directory resolver and notification callbacks use only microtasks.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      });
+      expectSqliteWriteBudget({ budgetFile: "grok-skill-scan-write-budgets.json", scenario: "repeated-grok-skill-advertisements",
+        writes: repeated.writes, note: "Redelivering an unchanged native catalog costs zero commits." });
+      const revocation = await measureSqliteWrites(async () => {
+        transport.emitNotification("_x.ai/session_notification", {
+          sessionId: "catalog", update: { sessionUpdate: "hooks_changed", project_trusted: false },
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      });
+      expect(cache.get(backend, cwd)?.commands).toEqual([]);
+      expect((await registry.listSkills({ backend, threadId: "catalog" })).data[0]).toMatchObject({ skills: [], commands: [] });
+      expectSqliteWriteBudget({ budgetFile: "grok-skill-scan-write-budgets.json", scenario: "revoked-grok-workspace",
+        writes: revocation.writes, note: "Revocation removes the stored session catalog and its cached repository commands." });
+    } finally {
+      await registry.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("limits peer Grok files and commands to the owner's launchpad or thread directories", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-grok-peer-"));
+    const cwd = path.join(root, "project");
+    const personal = path.join(root, "personal");
+    await Promise.all([mkdir(cwd), mkdir(personal)]);
+    const inside = path.join(cwd, "SKILL.md");
+    const outside = path.join(personal, "SKILL.md");
+    await Promise.all([writeFile(inside, "# Project"), writeFile(outside, "# Personal")]);
+    const backend = "acp:grok" as const;
+    const list = { result: { skills: [
+      { name: "inside", path: inside }, { name: "personal", path: outside },
+    ] } };
+    const transport = new FakeAcpAgentTransport({ "_x.ai/skills/list": list, "session/new": { sessionId: "catalog" } });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]), createAcpTransport: () => transport,
+    });
+    try {
+      const permissions = { filePull: false, filePullOutsideThreadDirectories: false };
+      const options = {
+        permissions: () => permissions,
+        resolveThread: (backend: Parameters<typeof registry.resolveThread>[0]["backend"], threadId: string) =>
+          registry.resolveThread({ backend, threadId }),
+        listLaunchpads: async () => [{ directoryPath: cwd, registeredAt: 1 }],
+        listSkills: (params: Parameters<typeof registry.listSkills>[0]) => registry.listSkills(params),
+      };
+      const request = { backend, cwd, catalog: "skills" as const, refresh: true };
+      expect((await readFederatedAcpSkills(request, options)).data).toEqual([]);
+      permissions.filePull = true;
+      expect((await readFederatedAcpSkills({ ...request, cwd: path.dirname(cwd) }, options)).data).toEqual([]);
+      expect(transport.requests).toHaveLength(0);
+      const catalog = await readFederatedAcpSkills(request, options);
+      expect(catalog.data.flatMap(({ skills }) => skills.map(({ name }) => name))).toEqual(["inside"]);
+      expect(transport.requests.filter(({ method }) => method === "_x.ai/skills/list").map(({ params }) => params?.cwd)).toEqual([cwd]);
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      transport.emitSessionUpdate("catalog", { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "compact" },
+        ...list.result.skills.map((skill) => ({ name: `run-${skill.name}`, description: skill.name,
+          _meta: { bareName: skill.name, path: skill.path } })),
+      ] });
+      const thread = await readFederatedAcpSkills({ backend, threadId: "catalog", cwd: personal }, options);
+      expect(thread.data[0]?.skills.map(({ name }) => name)).toEqual(["inside"]);
+      expect(thread.data[0]?.commands?.map(({ name }) => name)).toEqual(["compact", "run-inside"]);
+    } finally {
+      await registry.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("lists Grok launchpad skills before the first message and replaces them on Refresh", async () => {
+    const backend = "acp:grok" as const;
+    const cwd = toTestRepositoryPath("/worktrees/topic");
+    const commands = [{ name: "compact" }];
+    const skill = { name: "release", path: "/skills/release/SKILL.md", scope: "user" };
+    const transport = new FakeAcpAgentTransport();
+    const rpc = transport.request.bind(transport);
+    let skills = [skill];
+    const calls = vi.spyOn(transport, "request").mockImplementation(async (method, params) =>
+      method === "_x.ai/skills/list" ? { result: { skills } } : await rpc(method, params));
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAvailableCommandsStore: createAcpAvailableCommandsStoreMock([{ backendId: backend, repositoryPath: cwd, commands, observedAt: 1 }]),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+    });
+    try {
+      const draft = { backend, cwd, catalog: "skills" as const };
+      expect((await registry.listSkills(draft)).data[0]?.skills).toEqual([{ ...skill, scope: "grok-user", enabled: true }]);
+      skills = [];
+      expect((await registry.listSkills({ ...draft, refresh: true })).data[0]?.skills).toEqual([]);
+      expect((await registry.listSkills({ backend, cwd })).data[0]).toMatchObject({ commands, skills: [] });
+      expect((await registry.listSkills({ backend, cwd, catalog: "commands" })).data[0]?.commands).toEqual(commands);
+      expect(calls.mock.calls.filter(([method]) => method === "_x.ai/skills/list").map(([, params]) => params))
+        .toEqual(Array(3).fill({ cwd, refresh: true }));
+      expect(calls.mock.calls.some(([method]) => method === "session/new")).toBe(false);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses Grok's session advertisement for picker reads and its exact workspace for a rescan", async () => {
+    const backend = "acp:grok" as const;
+    const threadId = "grok-catalog";
+    const cwd = path.resolve("/worktrees/topic");
+    const file = path.join(cwd, ".grok", "skills", "release", "SKILL.md");
+    const skill = { name: "release", path: file, scope: "repo" };
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId: threadId },
+      "_x.ai/skills/list": { result: { skills: [
+        { ...skill, enabled: true, user_invocable: true },
+        { ...skill, name: "model-only", user_invocable: false },
+        { ...skill, name: "disabled", enabled: false },
+      ] } },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    try {
+      await registry.startThread({ backend, cwd, executionMode: "default" });
+      const request = { backend, threadId, cwd: "/sibling-worktree", catalog: "skills" as const };
+      // Also covers stored sessions created before PwrAgent retained skill metadata.
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
+      const advertised = { ...skill, name: "user-release" };
+      transport.emitSessionUpdate(threadId, {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "user-release", _meta: {
+          bareName: advertised.name, qualifiedName: "repo:user-release", path: file, scope: skill.scope,
+        } }, { name: "compact" }],
+      });
+      const entry = (await registry.listSkills({ ...request, catalog: undefined })).data[0];
+      expect(entry?.skills).toEqual([{ ...advertised, enabled: true }]);
+      expect(entry?.commands?.map(({ name }) => name)).toEqual(["user-release", "compact"]);
+      expect((await registry.listSkills({ ...request, refresh: true })).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
+      const listings = transport.requests.filter(({ method }) => method === "_x.ai/skills/list");
+      expect(listings.map(({ params }) => params)).toEqual([
+        { cwd, sessionId: threadId, refresh: true },
+        { cwd, sessionId: threadId, refresh: true },
+      ]);
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([{ ...skill, enabled: true }]);
+      vi.spyOn(transport, "request").mockRejectedValueOnce(new Error("Grok catalog unavailable"));
+      expect((await registry.listSkills({ ...request, catalog: undefined, refresh: true })).data[0]).toMatchObject({
+        skills: [{ ...skill, enabled: true }],
+        commands: [{ name: "user-release" }, { name: "compact" }],
+        errors: ["Grok catalog unavailable"],
+      });
+      const started = Promise.withResolvers<void>();
+      const late = Promise.withResolvers<unknown>();
+      vi.spyOn(transport, "request").mockImplementationOnce(async () => {
+        started.resolve();
+        return await late.promise;
+      });
+      const slow = registry.listSkills({ ...request, refresh: true });
+      await started.promise;
+      transport.emitSessionUpdate(threadId, { sessionUpdate: "available_commands_update", availableCommands: [] });
+      late.resolve({ result: { skills: [skill] } });
+      expect((await slow).data[0]?.skills).toEqual([]);
+      expect((await registry.listSkills(request)).data[0]?.skills).toEqual([]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("serves Grok's pre-reply advertisement on the first picker read without a rescan", async () => {
+    const backend = "acp:grok" as const;
+    const transport = new FakeAcpAgentTransport();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+      if (method === "session/new") {
+        for (const name of ["old", "release"]) {
+          transport.emitSessionUpdate("session-1", { sessionUpdate: "available_commands_update", availableCommands: [{
+            name, _meta: { bareName: name, path: `/skills/${name}/SKILL.md`, scope: "user" },
+          }] });
+        }
+      }
+      return await request(method, params);
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]), createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: path.resolve("/repo") });
+      expect((await registry.listSkills({ backend, threadId })).data[0]).toMatchObject({
+        skills: [{ name: "release", path: "/skills/release/SKILL.md" }], commands: [{ name: "release" }],
+      });
+      expect(transport.requests.filter(({ method }) => method === "_x.ai/skills/list")).toEqual([]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses cached slash commands alongside Grok's empty session skill replacement", async () => {
+    const backend = "acp:grok" as const;
+    const cwd = toTestRepositoryPath("/repo");
+    const session: AcpSessionMetadata = {
+      backendId: backend, cwd, sessionId: "one", title: "Grok", executionMode: "default",
+      status: "idle", createdAt: 1, updatedAt: 1, availableCommands: [], availableSkills: [],
+    };
+    const commands = [{ name: "compact" }];
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpSessionStore: createAcpSessionStoreMock([session]),
+      acpAvailableCommandsStore: createAcpAvailableCommandsStoreMock([{ backendId: backend, repositoryPath: cwd, commands, observedAt: 1 }]),
+    });
+    try {
+      const request = { backend, threadId: session.sessionId };
+      expect((await registry.listSkills({ ...request, catalog: "commands" })).data[0]?.commands).toEqual(commands);
+      expect((await registry.listSkills(request)).data[0]).toMatchObject({ commands, skills: [] });
     } finally {
       await registry.close();
     }
@@ -5200,7 +5691,7 @@ describe("DesktopBackendRegistry", () => {
     { name: "all remaining roots are pinned", unpinnedThreadIds: [], pinned: true },
     { name: "the new root is already indexed", unpinnedThreadIds: ["thread-1"], pinned: true },
     { name: "an older unpinned root remains", unpinnedThreadIds: ["older-unpinned"], pinned: false },
-  ])("places a new thread when $name and Directory threads is open", async ({ unpinnedThreadIds, pinned }) => {
+  ])("places a new thread when $name and Unpinned is open", async ({ unpinnedThreadIds, pinned }) => {
     const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-all-pinned-project"));
     const directoryKey = `directory:${directoryPath}`;
     const overlayStore = createOverlayStoreMock();
@@ -5227,6 +5718,127 @@ describe("DesktopBackendRegistry", () => {
       expect(response).not.toHaveProperty("pinnedRank");
     }
     await registry.close();
+  });
+
+  it.each([
+    { scenario: "startup checking", checking: true },
+    { scenario: "startup ready" },
+    { scenario: "another native root", anotherRoot: true },
+    { scenario: "a mounted peer root without a local rank", peerRoot: true },
+    { scenario: "a mounted peer root with a local rank", peerRoot: true, peerRank: "2048" },
+    { scenario: "a mounted peer supplies the only pin", peerRoot: true, peerRank: "1024", noLocalPins: true },
+    { scenario: "overlapping starts", concurrent: true, checking: true },
+    { scenario: "no project pins during startup checking", noLocalPins: true, checking: true },
+    { scenario: "coverage times out", timeout: true, checking: true },
+  ])("places a launchpad root with $scenario", async ({ checking, anotherRoot, peerRoot, peerRank, concurrent, noLocalPins, timeout }) => {
+    const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-startup-all-pinned"));
+    const directoryKey = `directory:${directoryPath}`;
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const store = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore").mockReturnValue(overlayStore);
+    const keptRank = String(-(2 ** 40));
+    if (!noLocalPins) {
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "kept", pinnedRank: keptRank });
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "existing", pinnedRank: "1024" });
+    }
+    const threads = ["kept", "existing"].map((id) => ({
+      id, title: id, titleSource: "explicit" as const, source: "codex" as const, updatedAt: 1000,
+      linkedDirectories: [{ id: directoryKey, kind: "local" as const, label: "Project", path: directoryPath }],
+    }));
+    if (noLocalPins) {
+      // A pin elsewhere does not justify a project inventory wait.
+      const pathElsewhere = expectedDir(path.join(os.tmpdir(), "pwragent-startup-other-project"));
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "elsewhere", pinnedRank: keptRank });
+      overlayStore.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled" }], settled: true, at: 1000 });
+      threads.splice(0, threads.length, { ...threads[0]!, id: "settled" }, {
+        ...threads[0]!, id: "elsewhere", linkedDirectories: [{
+          id: `directory:${pathElsewhere}`, kind: "local", label: "Elsewhere", path: pathElsewhere,
+        }],
+      });
+    }
+    const peerRef = buildFederatedThreadRef({ backend: "codex", threadId: "peer-root", instanceId: "peer" });
+    const peer: NavigationThreadSummary = {
+      ...threads[0]!, id: peerRef.threadId, inbox: { inInbox: false }, pinnedRank: "8192",
+      linkedDirectories: [{ id: directoryKey, kind: "local", label: "Project", path: directoryPath }],
+      federation: { ref: peerRef, instanceLabel: "Peer" },
+    };
+    if (peerRoot) {
+      await overlayStore.addRemoteThreadPin({ ref: peerRef, instanceLabel: "Peer", summary: peer, pinnedVia: "child" });
+      if (peerRank) await overlayStore.setRemoteThreadLocalPin({ ref: peerRef, pinnedRank: peerRank });
+    }
+    const readViewer = async () => {
+      const pins = await loadViewerNavigationPins(overlayStore, {
+        resolvePinnedThreads: async (mounted) => ({ threads: mounted.length ? [peer] : [], archived: [], refreshed: [] }),
+      }, { reconcileMounts: false });
+      return (index: Awaited<ReturnType<typeof loadSidebarNavigationQueryIndex>>) => pins.length ? appendViewerNavigationPins(index, pins) : index;
+    };
+    const viewerPins = { source: {}, prepare: readViewer, appendsPins: true as const };
+    const client = new MockBackendClient({ threads });
+    if (concurrent) {
+      let starts = 0;
+      vi.spyOn(client, "startThread").mockImplementation(async () => {
+        const threadId = `new-${++starts}`;
+        threads.push({ ...threads[0]!, id: threadId, title: threadId });
+        return { threadId };
+      });
+    }
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
+    registry.markStartupProviderRefreshPending();
+    const remember = vi.spyOn(registry, "rememberNavigationVisibilityIndex");
+    const reading = Promise.withResolvers<void>();
+    let reads = 0;
+    registry.setCreationNavigationReader((signal) => {
+      if (++reads === (concurrent ? 2 : 1)) reading.resolve();
+      if (timeout) return Promise.reject(new DOMException("Inventory timed out", "TimeoutError"));
+      return readCreationNavigationIndex(registry, signal, viewerPins);
+    }, (signal) => readPublishedCreationNavigationIndex(registry, signal, viewerPins));
+    try {
+      const sidebar = await loadSidebarNavigationQueryIndex({ registry, callerReason: "renderer-navigation-query", viewerPins });
+      expect(sidebar.coverage?.state).toBe("checking");
+      const project = sidebar.directories.find(({ key }) => key === directoryKey);
+      expect(project).toBeDefined();
+      expect(sidebar.threads.filter(({ federation, id, pinnedRank }) =>
+        !federation && pinnedRank && project?.threadKeys.includes(buildThreadIdentityKey("codex", id)))
+        .map(({ pinnedRank }) => pinnedRank).sort()).toEqual(noLocalPins ? [] : [keptRank, "1024"]);
+      if (peerRoot) {
+        expect(project?.threadKeys).toContain(federatedThreadIdentityKey(peerRef));
+        expect(sidebar.threads.find(({ id }) => id === peerRef.threadId)?.pinnedRank).toBe(peerRank);
+      }
+      expect(remember).not.toHaveBeenCalled();
+
+      const allowProjection = Promise.withResolvers<void>();
+      const readGitStatus = overlayStore.readDirectoryGitStatusCache.bind(overlayStore);
+      vi.spyOn(overlayStore, "readDirectoryGitStatusCache").mockImplementation(async () => {
+        await allowProjection.promise;
+        return readGitStatus();
+      });
+      if (anotherRoot) threads.push({ ...threads[0]!, id: "unpinned", title: "Unpinned root" });
+      if (!checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      const start = () => registry.startThread({ backend: "codex", cwd: directoryPath, directoryKey });
+      const starting = Promise.all(concurrent ? [start(), start()] : [start()]);
+      let first: "reading" | "started";
+      try {
+        first = await Promise.race([reading.promise.then(() => "reading" as const), starting.then(() => "started" as const)]);
+      } finally {
+        allowProjection.resolve();
+        if (checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      }
+      const responses = await starting;
+
+      // Only a project with a known pin needs an inventory before placement.
+      const noPins = noLocalPins && !peerRank;
+      expect(first).toBe(noPins ? "started" : "reading");
+      expect(responses.every(({ autoPinFailure }) => autoPinFailure === undefined)).toBe(true);
+      const ranks = anotherRoot || (peerRoot && !peerRank) || noPins || timeout ? [undefined] : concurrent ? ["-1024", "0"] : ["0"];
+      expect(responses.map(({ pinnedRank }) => pinnedRank).sort()).toEqual(ranks);
+      const overlays = await overlayStore.getThreadOverlayStates({ backend: "codex", threadIds: ["kept", "existing", ...responses.map(({ threadId }) => threadId)] });
+      expect([overlays.kept?.pinnedRank, overlays.existing?.pinnedRank]).toEqual(noLocalPins ? [undefined, undefined] : [keptRank, "1024"]);
+      expect(responses.map(({ threadId }) => overlays[threadId]?.pinnedRank).sort()).toEqual(ranks);
+    } finally {
+      await registry.close();
+      store.mockRestore();
+      db.close();
+    }
   });
 
   it("bounds SQLite writes when creating a thread in an all-pinned project", async () => {
@@ -6010,12 +6622,12 @@ describe("DesktopBackendRegistry", () => {
         event.notification.method === "thread/pin/added"
         || event.notification.method === "thread/subthreadsCollapsed/updated"),
     ).toEqual([]);
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: "codex",
-        threadId: "thread-remote-parent",
-      }),
-    ).resolves.toBeUndefined();
+    const remoteParentOverlay = await overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId: "thread-remote-parent",
+    });
+    expect(remoteParentOverlay?.pinnedRank).toBeUndefined();
+    expect(remoteParentOverlay?.subthreadsCollapsed).toBeUndefined();
     await expect(
       overlayStore.getThreadOverlayState({
         backend: "codex",
@@ -6026,7 +6638,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("auto-pins a new child whose parent this directory does not render", async () => {
+  it.each([true, false])("auto-pins a new child whose parent this directory does not render (saved fold: %s)", async (collapsed) => {
     const directoryPath = expectedDir(
       path.join(os.tmpdir(), "pwragent-auto-pin-foreign-parent-project"),
     );
@@ -6076,6 +6688,7 @@ describe("DesktopBackendRegistry", () => {
       directoryKey,
       directoryPath,
       registry,
+      collapsed,
     });
     const events: AgentEvent[] = [];
     registry.onEvent((event) => {
@@ -6278,6 +6891,87 @@ describe("DesktopBackendRegistry", () => {
 
     unsubscribe();
     await registry.close();
+  });
+
+  it("matches a managed reviewer URL completion at the child and resolves the parent card", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+    });
+    registryModules(registry).turnState.activateReview({
+      backend: "claude", parentBackend: "codex", parentThreadId: "parent", reviewThreadId: "child",
+      createdAt: 1, displayText: "Review", mode: "managed", task: "Review", turnId: "review-turn",
+    });
+    const owner = registry as unknown as {
+      handleServerRequest(backend: "claude", request: AppServerPendingRequestNotification): Promise<unknown>;
+      emit(event: AgentEvent): Promise<void>;
+    };
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    try {
+      const answer = owner.handleServerRequest("claude", { method: "mcpServer/elicitation/request", params: {
+        threadId: "child", turnId: "review-turn", requestId: "r1", mode: "url", message: "Sign in",
+        serverName: "files", elicitationId: "link", url: "https://example.test/",
+      } });
+      // Keep a failed assertion from leaving the registry's cleanup rejection unobserved.
+      void answer.catch(() => {});
+      await waitForCondition(() => events.some(({ notification }) => notification.method === "mcpServer/elicitation/request"
+        && notification.params.threadId === "parent"));
+      await owner.emit({ backend: "codex", notification: { method: "mcpServer/elicitation/complete",
+        params: { threadId: "parent", serverName: "files", elicitationId: "link" } } });
+      expect(events.some(({ notification }) => notification.method === "serverRequest/resolved")).toBe(false);
+      const card = events.find(({ notification }) => notification.method === "mcpServer/elicitation/request");
+      expect(card?.notification.params).not.toHaveProperty("elicitationId");
+      await owner.emit({ backend: "claude", notification: { method: "mcpServer/elicitation/complete",
+        params: { threadId: "child", serverName: "files", elicitationId: "link" } } });
+      expect(events).toContainEqual({ backend: "codex", notification: { method: "serverRequest/resolved",
+        params: { threadId: "parent", turnId: "review-turn", requestId: "r1" } } });
+      await expect(answer).resolves.toEqual({ action: "accept" });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("resolves only the URL request owned by the completing Claude MCP server", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+    });
+    const owner = registry as unknown as {
+      handleServerRequest(backend: "claude", request: AppServerPendingRequestNotification): Promise<unknown>;
+      emit(event: AgentEvent): Promise<void>;
+    };
+    const requests: string[] = [];
+    const resolved: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "mcpServer/elicitation/request") requests.push(notification.params.requestId);
+      if (notification.method === "serverRequest/resolved") resolved.push(notification.params.requestId);
+    });
+    const ask = (serverName: string) => owner.handleServerRequest("claude", {
+      method: "mcpServer/elicitation/request", params: {
+        threadId: "thread", requestId: serverName, mode: "url", message: "Sign in",
+        serverName, elicitationId: "shared", url: "https://example.test/",
+      },
+    });
+    const complete = (serverName: string) => owner.emit({
+      backend: "claude", notification: {
+        method: "mcpServer/elicitation/complete", params: { threadId: "thread", serverName, elicitationId: "shared" },
+      },
+    });
+    try {
+      const alpha = ask("alpha");
+      void alpha.catch(() => {});
+      await waitForCondition(() => requests.length === 1);
+      const beta = ask("beta");
+      await waitForCondition(() => requests.length === 2);
+      await complete("beta");
+      await expect(beta).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta"]);
+      expect(requests).toEqual(["alpha", "beta", "alpha"]);
+      await complete("alpha");
+      await expect(alpha).resolves.toEqual({ action: "accept" });
+      expect(resolved).toEqual(["beta", "alpha"]);
+    } finally {
+      await registry.close();
+    }
   });
 
   it("does not auto-approve ACP permission requests when runtime mode is Default", async () => {
@@ -7201,7 +7895,7 @@ describe("DesktopBackendRegistry", () => {
       mcpConnectionIds: [PWRSNAP_MCP_CONNECTION_ID],
     });
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex", true);
     expect(bindThread).toHaveBeenCalledWith("thread-1");
     const mcpServers = (
       codexClient.lastStartThreadParams!.config as {
@@ -7629,6 +8323,12 @@ describe("DesktopBackendRegistry", () => {
       backend: "codex",
       threadId,
       turnId: "turn-failed-before-response",
+      turnError: {
+        turnId: "turn-failed-before-response",
+        category: "error",
+        message: expect.stringContaining("invalid_id_prefix"),
+        occurredAt: expect.any(Number),
+      },
     });
     await waitForCondition(() => codexClient.startTurnCallCount === 2);
 
@@ -8497,8 +9197,8 @@ describe("DesktopBackendRegistry", () => {
 
     expect(codexClient.listModelsCallCount).toBe(2);
     expect(response.backends[0]?.launchpadOptions?.models?.[0]).toMatchObject({
-      id: "gpt-6-astra",
-      label: "GPT-6-Astra",
+      id: "gpt-6.2-astra",
+      label: "GPT-6.2-Astra",
     });
     expect(codexClient.lastStartThreadParams?.model).toBe("gpt-5.4");
 
@@ -8581,6 +9281,161 @@ describe("DesktopBackendRegistry", () => {
     });
 
     await registry.close();
+  });
+
+  it.each(["daybreakBlue", "standard"] as const)("resets stored %s when Codex no longer advertises access programs", async (program) => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "sol" }, { id: "terra" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "lost-catalog" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: program });
+      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Blocked" }] })).rejects.toThrow(/Cyber/);
+      const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
+      const updates: unknown[] = [];
+      registry.onEvent(({ notification }) => {
+        if (notification.method === "thread/modelSettings/updated") updates.push(notification.params);
+      });
+      await registry.setThreadModelSettings({ ...identity, resetCyberAccess: true });
+      if (program === "daybreakBlue") {
+        expect(metadata).toHaveBeenCalledExactlyOnceWith({ threadId: identity.threadId, daybreakEnabled: false });
+      } else expect(metadata).not.toHaveBeenCalled();
+      expect(updates).toContainEqual(expect.objectContaining({ threadId: identity.threadId, cyberAccessProgram: null }));
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBeUndefined();
+      // A pending thread can still carry the original launch settings when
+      // the first provider snapshot arrives after the operator's reset.
+      await overlayStore.reconcileNavigationSnapshot({
+        backend: "codex",
+        fetchedAt: Date.now(),
+        threads: [{
+          source: "codex", id: identity.threadId, title: "Pending", titleSource: "fallback",
+          linkedDirectories: [], model: "sol", cyberAccessProgram: program,
+        }],
+      });
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBeUndefined();
+      await registry.setThreadModelSettings({ ...identity, model: "terra" });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Recovered" }] });
+      expect(codexClient.lastStartTurnParams?.model).toBe("terra");
+      expect(codexClient.lastStartTurnParams).not.toHaveProperty("cyberAccessProgram");
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it("can remove a stale program after a downgrade without changing the saved model or effort", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "different" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "downgrade" };
+    const preferences = { model: "sol", reasoningEffort: "high" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, ...preferences, cyberAccessProgram: "daybreakBlue" });
+      vi.spyOn(codexClient, "updateThreadMetadata").mockRejectedValueOnce(new Error("Method not found"));
+      await registry.setThreadModelSettings({ ...identity, resetCyberAccess: true });
+      const saved = await overlayStore.getThreadOverlayState(identity);
+      expect(saved).toMatchObject(preferences);
+      expect(saved?.cyberAccessProgram).toBeUndefined();
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it("does not let an older turn acknowledgement overwrite a manual model and Cyber change", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [
+      { id: "astra", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+      { id: "sol", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+    ] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "delayed-ack" };
+    const manual = { model: "sol", cyberAccessProgram: "daybreakBlue" as const };
+    try {
+      await registry.setThreadModelSettings({ ...identity, model: "astra", cyberAccessProgram: "standard" });
+      vi.spyOn(codexClient, "startTurn").mockImplementationOnce(async ({ threadId }) => {
+        await registry.setThreadModelSettings({ ...identity, ...manual });
+        return { threadId, turnId: "first" };
+      });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Start" }] });
+      expect(await overlayStore.getThreadOverlayState(identity)).toMatchObject(manual);
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it.each(["standard", "daybreakBlue", "daybreakRed", undefined] as const)("saves only explicit Cyber metadata on the new fork (%s)", async (cyberAccessProgram) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/fork"] },
+      models: [{ id: "sol", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue", "daybreakRed"] } }],
+    });
+    const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    try {
+      const fork = await registry.forkThread({
+        backend: "codex", sourceThreadId: "parent", model: "sol", cyberAccessProgram,
+      });
+      expect(fork.threadId).not.toBe("parent");
+      if (cyberAccessProgram === undefined) expect(metadata).not.toHaveBeenCalled();
+      else expect(metadata).toHaveBeenCalledExactlyOnceWith({
+        threadId: fork.threadId, daybreakEnabled: cyberAccessProgram !== "standard",
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["daybreakBlue", "daybreakRed"] as const)("keeps %s on its thread until explicitly disabled", async (program) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [
+        { id: "gpt-6-sol", current: true, availableAccessPrograms: { cyber: ["standard", program], daybreakAvailability: "available" } },
+        { id: "gpt-6.2-sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "unavailableForModel" } },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "thread-daybreak" };
+    try {
+      const directoryKey = "directory:/repo-a";
+      await registry.ensureDirectoryLaunchpad({ directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a" });
+      const updated = await registry.updateDirectoryLaunchpad({
+        directoryKey, patch: { model: "gpt-6-sol", cyberAccessProgram: program, prompt: "Start", workMode: "local" },
+        stickySettingsChanged: true,
+      });
+      expect(updated.launchpad.cyberAccessProgram).toBe(program);
+      expect(updated.defaults.cyberAccessProgram).toBeUndefined();
+      await registry.materializeDirectoryLaunchpad({
+        directoryKey, launchpad: updated.launchpad,
+      });
+      expect(codexClient.lastStartThreadParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      const next = await registry.ensureDirectoryLaunchpad({
+        directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a",
+      });
+      expect(next.launchpad.cyberAccessProgram).toBeUndefined();
+      expect(next.launchpad.providerSettings?.codex?.cyberAccessProgram).toBeUndefined();
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: true });
+      await expect(registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol" })).rejects.toThrow(/Cyber/);
+      await expect(registry.startTurn({
+        ...identity, model: "gpt-6.2-sol", input: [{ type: "text", text: "Incompatible override" }],
+      })).rejects.toThrow(/Cyber/);
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      await codexClient.emit({ method: "turn/completed", params: {
+        threadId: identity.threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] },
+      } });
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: false });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+    } finally {
+      await registry.close();
+    }
   });
 
   it.each([true, false])("retains Ultrafast through sticky launchpads and turns only when advertised (%s)", async (available) => {
@@ -8921,6 +9776,41 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("does not log a worktree prepared by the launchpad as a local start", async () => {
+    const directoryPath = "/repo/app";
+    const directoryKey = `directory:${directoryPath}`;
+    const worktreePath = "/repo/app/.worktrees/child/app";
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}),
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: {
+        prepareLaunchpadWorkspace: vi.fn(async () => ({
+          cwd: worktreePath, repositoryPath: directoryPath, workMode: "worktree",
+        })),
+        recordCodexWorktreeOwnerThread: vi.fn(async () => {}),
+      } as never,
+    });
+    mainLoggerMock.info.mockClear();
+    try {
+      const created = await registry.materializeDirectoryLaunchpad({
+        directoryKey,
+        launchpad: {
+          directoryKey, directoryKind: "directory", directoryLabel: "app", directoryPath,
+          backend: "codex", executionMode: "default", prompt: "", workMode: "worktree",
+          createdAt: 1_000, updatedAt: 2_000,
+        },
+      });
+      expect(created.linkedDirectory).toMatchObject({
+        kind: "worktree", worktreePath: expectedDir(worktreePath),
+      });
+      const startLog = mainLoggerMock.info.mock.calls.find(([message]) => message === "startThread");
+      expect(startLog?.[1]).toMatchObject({ cwd: worktreePath });
+      expect(startLog?.[1]).not.toHaveProperty("resolvedWorkMode");
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("cancels a pending startup when close requests shutdown", async () => {
     const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(),
       threadTitleGenerationService: null, pdfToolMcpServer: null });
@@ -9088,6 +9978,154 @@ describe("DesktopBackendRegistry", () => {
     expect(await overlayStore.getThreadOverlayState({ backend: "codex", threadId: "thread-fork" }))
       .toMatchObject({ parentThreadId: "thread-parent" });
     await registry.close();
+  });
+
+  it("persists inherited extraLinkedDirectories on the forked ACP thread overlay", async () => {
+    const primaryDir = expectedDir("/fixture/acp-primary");
+    const extraDir = expectedDir("/fixture/acp-extra");
+    const overlayStore = createOverlayStoreMock();
+    const { registry, acpBackendId } = createKimiAcpRegistry({
+      overlayStore,
+      sessionId: "acp-parent",
+    });
+    await overlayStore.addLinkedDirectory({
+      backend: acpBackendId,
+      threadId: "acp-parent",
+      directory: { id: "dir-extra", kind: "local", label: "acp-extra", path: extraDir },
+    });
+    await overlayStore.addLinkedDirectory({
+      backend: acpBackendId,
+      threadId: "acp-parent",
+      directory: { id: "dir-primary-dup", kind: "local", label: "acp-primary", path: primaryDir },
+    });
+    const forkSession = vi.fn(async (params: {
+      backend: AcpBackendId;
+      sourceThreadId: string;
+      cwd?: string;
+      additionalDirectories?: string[];
+    }) => ({
+      backendId: params.backend,
+      sessionId: "acp-forked",
+      title: "Forked ACP",
+      cwd: params.cwd,
+      ...(params.additionalDirectories?.length
+        ? { additionalDirectories: [...params.additionalDirectories] }
+        : {}),
+      createdAt: 2000,
+      updatedAt: 2000,
+      executionMode: "default" as const,
+      status: "idle" as const,
+    }));
+    (
+      registry as unknown as {
+        acpBackend: { forkSession: typeof forkSession };
+      }
+    ).acpBackend.forkSession = forkSession;
+
+    const response = await registry.forkThread({
+      backend: acpBackendId,
+      sourceThreadId: "acp-parent",
+      directoryKind: "directory",
+      directoryPath: primaryDir,
+      workMode: "local",
+    });
+
+    expect(response.threadId).toBe("acp-forked");
+    expect(forkSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backend: acpBackendId,
+        sourceThreadId: "acp-parent",
+        cwd: primaryDir,
+        additionalDirectories: [extraDir],
+      }),
+    );
+    const forkedOverlay = await overlayStore.getThreadOverlayState({
+      backend: acpBackendId,
+      threadId: "acp-forked",
+    });
+    expect(forkedOverlay?.extraLinkedDirectories.map((dir) => dir.path)).toEqual([
+      primaryDir,
+      extraDir,
+    ]);
+    await registry.close();
+  });
+
+  it.each([
+    { boundary: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: "turn-3" } },
+  ])("refuses an ACP fork with a turn boundary instead of forking the tip ($boundary)", async ({ boundary }) => {
+    const { registry, acpBackendId } = createKimiAcpRegistry({
+      overlayStore: createOverlayStoreMock(),
+      sessionId: "acp-parent",
+    });
+    const forkSession = vi.fn();
+    (registry as unknown as { acpBackend: { forkSession: typeof forkSession } }).acpBackend.forkSession = forkSession;
+
+    await expect(registry.forkThread({
+      backend: acpBackendId,
+      sourceThreadId: "acp-parent",
+      directoryKind: "directory",
+      directoryPath: expectedDir("/fixture/acp-primary"),
+      workMode: "local",
+      ...boundary,
+    })).rejects.toThrow("can fork only from its latest reply");
+    expect(forkSession).not.toHaveBeenCalled();
+    await registry.close();
+  });
+
+  it("refuses a turn boundary an older Codex cannot honour before preparing a workspace", async () => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const prepareLaunchpadWorkspace = vi.fn(async () => ({ cwd: "/repo/.worktrees/fork", workMode: "worktree" as const }));
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: { prepareLaunchpadWorkspace } as never,
+    });
+    // The summary a Codex App Server before 0.144 is described by.
+    (registry as unknown as { codexBackendSummary: unknown }).codexBackendSummary = {
+      capabilities: { forkThread: true, threadForkFromTurn: { scope: "latest-turn" } },
+    };
+    try {
+      await expect(registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "directory",
+        directoryPath: "/repo", workMode: "worktree", lastTurnId: "turn-2",
+      })).rejects.toThrow("cannot fork from an earlier turn");
+      expect(prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+      expect(codexClient.lastForkThreadParams).toBeUndefined();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    { boundary: { lastTurnId: "turn-2" }, expected: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: " turn-3 " }, expected: { beforeTurnId: "turn-3" } },
+  ])("forwards a fork's turn boundary to Codex and Claude ($boundary)", async ({ boundary, expected }) => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: null,
+      pdfToolMcpServer: null,
+      createScratchProjectDirectory: vi.fn(async () => "/tmp/fork-from-turn"),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" as const }),
+      },
+    });
+    const claudeFork = vi.fn(async () => ({ threadId: "claude-fork" }));
+    (registry as unknown as { claudeBackend: { forkThread: typeof claudeFork } }).claudeBackend.forkThread = claudeFork;
+    try {
+      await registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(codexClient.lastForkThreadParams).toMatchObject({ threadId: "thread-parent", ...expected });
+      await registry.forkThread({
+        backend: "claude", sourceThreadId: "claude-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(claudeFork).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "claude-parent", ...expected }));
+    } finally {
+      await registry.close();
+    }
   });
 
   it("forks a Claude thread through the shared workspace path", async () => {
@@ -9693,7 +10731,8 @@ describe("DesktopBackendRegistry", () => {
   it("ignores legacy launchpad environment actions until the thread exists", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-env-action-failure-"));
     const repoPath = path.join(root, "repo");
-    const worktreePath = path.join(root, "missing-worktree");
+    const worktreePath = path.join(root, "worktree");
+    await mkdir(worktreePath);
     await mkdir(path.join(repoPath, ".codex", "environments"), { recursive: true });
     await writeFile(
       path.join(repoPath, ".codex", "environments", "environment.toml"),
@@ -11199,6 +12238,97 @@ command = "pnpm dev"
     await registry.close();
   });
 
+  it.each(["response", "notification"] as const)("settles a terminal start once with %s first", async (first) => {
+    const threadId = "early-failure";
+    const turnId = "failed-turn";
+    const turn = { id: turnId, status: "failed" as const, error: { message: "Refused", codexErrorInfo: "cyberPolicy" } };
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const failures: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "turn/failed") failures.push(notification.params.turnId ?? "missing");
+    });
+    const notify = () => codexClient.emit({ method: "turn/failed", params: { threadId, turnId, turn } });
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => {
+      if (first === "notification") await notify();
+      const request = params as Parameters<import("../app-server/backend-registry-types").BackendClient["startTurn"]>[0];
+      request.onTerminalResult?.({ threadId, turn });
+      return { threadId, turnId };
+    });
+    const result = await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Start" }] });
+    expect(result.turnError?.category).toBe("refusal");
+    const state = registryModules(registry).turnState;
+    expect.soft(state.hasRetry(threadId)).toBe(false);
+    expect.soft(state.hasStartReservation(threadId)).toBe(false);
+    expect.soft(registry.getActiveTurnForThread(result)).toBeUndefined();
+    if (first === "response") await notify();
+    expect(failures).toEqual([turnId]);
+  });
+
+  it("keeps rejected placeholder errors scoped to one admission", async () => {
+    const threadId = "placeholder";
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    vi.spyOn(codexClient, "startTurn").mockRejectedValueOnce(new Error("first rejected"))
+      .mockResolvedValueOnce({ threadId, turnId: `pending:${threadId}` });
+    const start = () => registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Start" }] });
+    await expect(start()).rejects.toThrow("first rejected");
+    expect((await start()).turnError).toBeUndefined();
+  });
+
+  it.each([
+    { display: true, replayMessage: "", savedCode: "cyberPolicy" },
+    { display: false, replayMessage: "Provider refused", savedCode: "cyberPolicy" },
+    { display: false, replayMessage: "", savedCode: undefined },
+  ])("combines failure fields on display=$display with replay '$replayMessage' and saved code $savedCode",
+    async ({ display, replayMessage, savedCode }) => {
+      const turnId = "refused";
+      const error = threadTurnError(turnId, {
+        message: replayMessage, codexErrorInfo: savedCode ? undefined : "cyberPolicy",
+      }, 1000);
+      const codexClient = new MockBackendClient({ replay: {
+        entries: [turnFailureEntry(error)], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+      } });
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock({ overlays: {
+        "codex:child": { backend: "codex", threadId: "child", extraLinkedDirectories: [], turnFailureLog: [
+          { id: "log", turnId, occurredAt: 1000, error: "Saved refusal", codexErrorInfo: savedCode },
+        ] },
+      } }) });
+      onTestFinished(() => registry.close());
+      const result = await registry.readThread({ backend: "codex", threadId: "child",
+        ...(display ? { display: { resource: "transcript" as const } } : {}),
+      });
+      const message = replayMessage || "Saved refusal";
+      expect(result.replay.entries).toMatchObject([{ turn: { error: {
+        turnId, message, category: "refusal", codexErrorInfo: "cyberPolicy", errorCode: "cyberPolicy",
+      } }, details: [{ label: message }] }]);
+    });
+
+  it("pages overlay-only failures exactly once including between provider pages", async () => {
+    const page = (time: number): AppServerThreadReplay => ({
+      messages: [], entries: [{ type: "message", role: "user", text: "hello", id: String(time), createdAt: time }],
+      pagination: { supportsPagination: true, hasPreviousPage: time > 10, ...(time > 10 ? { previousCursor: "older" } : {}) },
+    });
+    const codexClient = new MockBackendClient({ readThreadReplays: [page(30), page(10)] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock({ overlays: {
+      "codex:child": { backend: "codex", threadId: "child", extraLinkedDirectories: [],
+        turnFailureLog: [5, 20, 35].map((occurredAt) => ({
+          id: String(occurredAt), turnId: String(occurredAt), occurredAt, error: "Failed before first item",
+        })),
+      },
+    } }) });
+    onTestFinished(() => registry.close());
+    const read = async (before?: string) => (await registry.readThread({ backend: "codex", threadId: "child", before })).replay;
+    const recent = await read();
+    const older = await read(recent.pagination.previousCursor);
+    expect(codexClient.readThreadCalls.at(-1)?.before).toBe("older");
+    expect([...older.entries, ...recent.entries].map((entry) => entry.id)).toEqual([
+      "turn-failed:5", "10", "turn-failed:20", "30", "turn-failed:35",
+    ]);
+  });
+
   it("clears Codex start reservations after startTurn fails", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
@@ -11889,7 +13019,10 @@ command = "pnpm dev"
     });
     expect(steerSession).toHaveBeenCalledWith({
       sessionId: "grok-session-1",
+      expectedTurnId: pendingTurnId,
       text: "Add blueberries",
+      prompt: "Add blueberries",
+      parts: [{ type: "text", text: "Add blueberries" }],
       content: [{ type: "text", text: "Add blueberries" }],
       interjectionId: "grok-steer-1",
     });
@@ -11958,6 +13091,202 @@ command = "pnpm dev"
     await registry.close();
   });
 
+  type PermissionArrival = "waiting" | "during cancel" | "before terminal" | "after terminal";
+
+  async function replayAntigravityStop(orderedArrivals: readonly PermissionArrival[], options: {
+    startSuccessor?: boolean;
+    stopAtStart?: boolean;
+    holdImages?: boolean;
+    holdCancelWrite?: boolean;
+    permissionQuestion?: boolean;
+  } = {}) {
+    const backend = "acp:antigravity";
+    const providerSessionId = "agy-stop-permission";
+    let prompt = Promise.withResolvers<unknown>();
+    let prompting = Promise.withResolvers<void>();
+    const providerTerminal = Promise.withResolvers<void>();
+    const earlyStop = Promise.withResolvers<unknown>();
+    const cancelWriteStarted = Promise.withResolvers<void>();
+    const cancelWrite = Promise.withResolvers<void>();
+    const imageWork = Promise.withResolvers<AgentEvent>();
+    const wire: string[] = [];
+    let cardPublished = Promise.withResolvers<void>();
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { version: "1.5.15" }, agentCapabilities: { loadSession: true } },
+      "session/new": { sessionId: providerSessionId },
+    });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method !== "session/prompt") return await request(method, params, timeout);
+      wire.push(method);
+      prompting.resolve();
+      return await prompt.promise;
+    });
+    const permission = (id: number) => {
+      const response = transport.emitRequest("session/request_permission", {
+        ...(options.permissionQuestion ? { session_id: providerSessionId } : { sessionId: providerSessionId }),
+        toolCall: { toolCallId: options.permissionQuestion ? `interaction_${id}` : `command-${id}`, title: "List files", kind: "execute" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }, id);
+      void response.catch(() => undefined);
+      return response;
+    };
+    const replies: Promise<unknown>[] = [];
+    const arrive = (at: PermissionArrival) => {
+      for (const [index, arrival] of orderedArrivals.entries()) {
+        if (arrival === at) replies.push(permission(index + 1));
+      }
+    };
+    const notify = transport.notify.bind(transport);
+    vi.spyOn(transport, "notify").mockImplementation(async (method, params) => {
+      if (method === "session/cancel") {
+        wire.push(method);
+        arrive("during cancel");
+        cancelWriteStarted.resolve();
+        if (options.holdCancelWrite) await cancelWrite.promise;
+      }
+      await notify(method, params);
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...createKimiAgentRecord(backend), registryId: "antigravity", name: "Antigravity", version: "1.5.15",
+      }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+      const notice = event.notification;
+      if (options.stopAtStart && notice.method === "turn/started") {
+        const { threadId, turnId } = notice.params;
+        if (!turnId) throw new Error("Missing started turn identity");
+        earlyStop.resolve(registry.interruptTurn({ backend, threadId, turnId }));
+      }
+      if (notice.method === "item/commandExecution/requestApproval") cardPublished.resolve();
+      if (notice.method === "turn/cancelled" && !notice.params.acpPromptSettling) providerTerminal.resolve();
+    });
+    let finishImages: (() => void) | undefined;
+    const materialize = options.holdImages
+      ? vi.spyOn(transcriptImageProtocol, "materializeTranscriptImageEventForRenderer").mockReturnValueOnce(imageWork.promise)
+      : undefined;
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const identity = { backend, threadId } as const;
+      const { turnId } = await registry.startTurn({ ...identity, input: [{ type: "text", text: "List files" }] });
+      await prompting.promise;
+      if (materialize) {
+        desktopNotificationServiceMock.notifyApproval.mockClear();
+        const imageEvent: AgentEvent = { backend, notification: {
+          method: "item/completed", params: { threadId, turnId,
+            item: { type: "imageView", id: "held-image", path: "/tmp/screenshot.png" } },
+        } };
+        finishImages = () => imageWork.resolve(imageEvent);
+        const imagePublished = registry.publishLocalEvent(imageEvent);
+        void imagePublished.catch(() => undefined);
+        await waitForCondition(() => materialize.mock.calls.length === 1);
+      }
+      arrive("waiting");
+      if (options.holdImages) {
+        await waitForCondition(() => Boolean(registry.getPendingRequestForThread(identity)));
+      } else if (orderedArrivals.includes("waiting")) {
+        await cardPublished.promise;
+      }
+      if (options.stopAtStart) {
+        await earlyStop.promise;
+        expect(wire).toEqual(["session/prompt", "session/cancel"]);
+      } else {
+        const stopping = registry.interruptTurn({ ...identity, turnId });
+        void stopping.catch(() => undefined);
+        if (options.holdCancelWrite) {
+          await cancelWriteStarted.promise;
+          expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "active" });
+          cancelWrite.resolve();
+        }
+        if (options.holdImages) {
+          await waitForCondition(() => events.some(({ notification }) => notification.method === "serverRequest/resolved"));
+          expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+          finishImages?.();
+        }
+        await stopping;
+      }
+      arrive("before terminal");
+      // Let the request publish or settle before sampling the owner. In the
+      // waiting cases, the prompt stays open until the permission is answered.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "idle" });
+      prompt.resolve({ stopReason: "cancelled" });
+      await providerTerminal.promise;
+      arrive("after terminal");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      expect(events.filter(({ notification }) => notification.method === "item/commandExecution/requestApproval"
+        || notification.method === "item/tool/requestUserInput"))
+        .toHaveLength(options.holdImages ? 0 : orderedArrivals.filter((arrival) => arrival === "waiting").length);
+      if (options.holdImages) expect(desktopNotificationServiceMock.notifyApproval).not.toHaveBeenCalled();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(registry.getActiveTurnForThread(identity)).toBeUndefined();
+
+      if (options.startSuccessor) {
+        prompt = Promise.withResolvers();
+        prompting = Promise.withResolvers();
+        cardPublished = Promise.withResolvers();
+        const successor = await registry.startTurn({ ...identity, input: [{ type: "text", text: "Try again" }] });
+        await prompting.promise;
+        await expect(registry.interruptTurn({ ...identity, turnId })).rejects.toThrow(/expected turn/);
+        expect(registry.getActiveTurnForThread(identity)?.turnId).toBe(successor.turnId);
+        const answer = permission(1);
+        await cardPublished.promise;
+        expect(registry.getPendingRequestForThread(identity)?.params.turnId).toBe(successor.turnId);
+        await registry.submitServerRequest({ ...identity, turnId: successor.turnId, requestId: "1", response: { decision: "accept" } });
+        await expect(answer).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      }
+    } finally {
+      finishImages?.();
+      cancelWrite.resolve();
+      prompt.resolve({ stopReason: "cancelled" });
+      await registry.close();
+      materialize?.mockRestore();
+    }
+  }
+
+  it.each(["waiting", "during cancel", "after terminal"] as const)("cancels Antigravity permission %s without leaving an approval card", async (when) => {
+    await replayAntigravityStop([when]);
+  });
+
+  it("keeps Antigravity idle while cancellation settles and accepts a fresh approval on the next turn", async () => {
+    await replayAntigravityStop(["before terminal"], { startSuccessor: true });
+  });
+
+  it("delivers Stop when the first Antigravity start notification is observed", async () => {
+    await replayAntigravityStop(["during cancel"], { stopAtStart: true });
+  });
+
+  it("suppresses withdrawn ACP approvals behind transcript image work", async () => {
+    await replayAntigravityStop(["waiting"], { holdImages: true });
+  });
+
+  it("cancels Antigravity questionnaires sent with the snake-case session ID", async () => {
+    await replayAntigravityStop(["during cancel"], { permissionQuestion: true });
+  });
+
+  it("keeps Antigravity active until the Stop write completes", async () => {
+    await replayAntigravityStop([], { holdCancelWrite: true });
+  });
+
+  it("models Antigravity permissions arriving before, during, and after Stop", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.constantFrom<PermissionArrival>("waiting", "during cancel", "before terminal", "after terminal"), { maxLength: 6 }),
+      fc.boolean(),
+      (arrivals, startSuccessor) => replayAntigravityStop(arrivals, { startSuccessor }),
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+
   it("steers an active Antigravity turn and passes prompt and parts for live user-message publication", async () => {
     const backend = "acp:antigravity" as AcpBackendId;
     const sessions: AcpSessionMetadata[] = [
@@ -12005,11 +13334,13 @@ command = "pnpm dev"
     });
     expect(steerSession).toHaveBeenCalledWith({
       sessionId: "agy-session-1",
+      expectedTurnId: pendingTurnId,
       text: "Reply ONLY with PINEAPPLE",
       prompt: "Reply ONLY with PINEAPPLE",
       parts: [{ type: "text", text: "Reply ONLY with PINEAPPLE" }],
       content: [{ type: "text", text: "Reply ONLY with PINEAPPLE" }],
       interjectionId: "agy-steer-1",
+      rejectIfCompacting: true,
     });
 
     await registry.close();
@@ -12382,60 +13713,6 @@ command = "pnpm dev"
       mode: "conversation-and-files",
     })).rejects.toThrow("cannot restore files");
     expect(rewindSession).not.toHaveBeenCalled();
-
-    await registry.close();
-  });
-
-  it("serializes Grok workflow-budget changes with ACP prompt starts", async () => {
-    const backend = "acp:grok" as const;
-    const sessions: AcpSessionMetadata[] = [{
-      backendId: backend,
-      sessionId: "grok-session-budget-lock",
-      title: "Breakfast poem",
-      createdAt: 1000,
-      updatedAt: 2000,
-      executionMode: "default",
-      status: "idle",
-    }];
-    const budgetDeferred = createDeferred<{
-      defaultAgentBudget: number;
-      maxAgentBudget: number;
-    }>();
-    const installedAgent = {
-      ...createKimiAgentRecord(backend),
-      registryId: "grok",
-      name: "Grok Build",
-    };
-    const configureWorkflowBudget = vi.fn(
-      async () => await budgetDeferred.promise,
-    );
-    const { registry, startPrompt } = createKimiAcpRegistry({
-      acpBackendId: backend,
-      installedAgent,
-      sessions,
-      configureWorkflowBudget,
-    });
-
-    const configure = registry.configureGrokWorkflowBudget({
-      backend,
-      threadId: "grok-session-budget-lock",
-      defaultAgentBudget: 4,
-      maxAgentBudget: 8,
-    });
-    await waitForCondition(() => configureWorkflowBudget.mock.calls.length === 1);
-    const start = registry.startTurn({
-      backend,
-      threadId: "grok-session-budget-lock",
-      input: [{ type: "text", text: "Write another poem" }],
-    });
-    await flushAsync();
-    expect(startPrompt).not.toHaveBeenCalled();
-
-    budgetDeferred.resolve({ defaultAgentBudget: 4, maxAgentBudget: 8 });
-    await expect(configure).resolves.toMatchObject({
-      policy: { defaultAgentBudget: 4, maxAgentBudget: 8 },
-    });
-    await expect(start).resolves.toMatchObject({ turnId: "turn-1" });
 
     await registry.close();
   });
@@ -12883,6 +14160,21 @@ command = "pnpm dev"
     }
   });
 
+  it("refuses an unisolated bounded start before it reaches the normal provider or queue", async () => {
+    const client = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null });
+    try {
+      const worker = { backend: "codex" as const, threadId: "idle-target" };
+      await expect(registry.submitTurn({
+        ...worker, input: [{ type: "text", text: "Approved outcome" }],
+        boundedStart: { before: Date.now() + 60_000, worktreePath: "/factory/worktree", repository: "asterlabs/synthetic" },
+      })).rejects.toMatchObject({ code: "request_start_refused" });
+      expect(registry.getQueuedTurnsSnapshot()[buildThreadIdentityKey(worker.backend, worker.threadId)] ?? []).toEqual([]);
+      expect(client.lastStartTurnParams).toBeUndefined();
+    } finally {
+      await registry.close();
+    }
+  });
   it("admits the next submission before a starting provider responds", async () => {
     const providerEntered = createDeferred<void>();
     const providerRelease = createDeferred<void>();
@@ -13880,6 +15172,216 @@ command = "pnpm dev"
       await registry.close();
     },
   );
+
+  it("keeps answer screenshots as thread-owned files and names them in that question's answers", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-answer-images-"));
+    const sourcePath = path.join(root, "screen.png");
+    // A 1x1 PNG.
+    await writeFile(sourcePath, Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    ));
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+    });
+    const request = {
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread-answer-images",
+        turnId: "turn-1",
+        itemId: "input-1",
+        requestId: "input-1",
+        questions: [
+          { id: "scope", header: "", question: "Which mode?", isOther: true, options: [{ label: "Auto", description: "" }] },
+          { id: "choice", header: "", question: "Keep it?", isOther: false, options: [{ label: "Yes", description: "" }] },
+        ],
+      },
+    } as AppServerPendingRequestNotification;
+
+    try {
+      const responsePromise = codexClient.emitRequest(request);
+      await waitForCondition(() => events.length === 1);
+      const answer = {
+        backend: "codex" as const,
+        threadId: "thread-answer-images",
+        turnId: "turn-1",
+        requestId: "input-1",
+        response: { answers: { scope: { answers: ["Look at this"] }, choice: { answers: ["Yes"] } } },
+      };
+
+      // A screenshot on a choice-only question fails, keeps no copy, and the
+      // card stays answerable. Different bytes, so a kept copy would sit in
+      // its own content-addressed folder.
+      const refusedPath = path.join(root, "refused.png");
+      await writeFile(refusedPath, Buffer.concat([await readFile(sourcePath), Buffer.from([0])]));
+      await expect(registry.submitServerRequest({
+        ...answer,
+        answerImages: [{ questionId: "choice", image: { type: "localImage", name: "refused.png", path: refusedPath } }],
+      })).rejects.toThrow(/Other answer/);
+      expect(registry.getPendingRequestForThread({ backend: "codex", threadId: "thread-answer-images" })?.params.requestId)
+        .toBe("input-1");
+
+      await registry.submitServerRequest({
+        ...answer,
+        answerImages: [{ questionId: "scope", image: { type: "localImage", name: "screen.png", path: sourcePath } }],
+      });
+      const resolved = await responsePromise as { answers: Record<string, { answers: string[] }> };
+      expect(resolved.answers.choice).toEqual({ answers: ["Yes"] });
+      expect(resolved.answers.scope?.answers).toEqual([
+        "Look at this",
+        expect.stringMatching(/^Attached screenshot \(open the file to view it\):\n.+\.png$/u),
+      ]);
+      const ownedPath = resolved.answers.scope!.answers[1]!.split("\n")[1]!;
+      expect(path.isAbsolute(ownedPath)).toBe(true);
+      expect(ownedPath).not.toBe(sourcePath);
+      expect(ownedPath).toContain(path.join("state", "thread-assets"));
+      await expect(readFile(ownedPath)).resolves.toEqual(await readFile(sourcePath));
+      // Only the accepted screenshot's folder exists under the thread's assets.
+      expect(await readdir(path.dirname(path.dirname(ownedPath)))).toEqual([
+        path.basename(path.dirname(ownedPath)),
+      ]);
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it.each([
+    { scenario: "an exclusive choice has a screenshot", values: ["Red"], imageQuestion: "color", error: /Submit the screenshots as an Other answer/ },
+    { scenario: "a mixed answer has no screenshots", values: ["Red", "More detail"], imageQuestion: undefined, error: /Choose an option or submit an Other answer/ },
+    { scenario: "a mixed answer has a screenshot on a different question", values: ["Red", "More detail"], imageQuestion: "note", error: /Choose an option or submit an Other answer/ },
+  ])("keeps an ACP form pending when $scenario", async ({ values, imageQuestion, error }) => {
+    const backend = "acp:kimi";
+    const threadId = "acp-exclusive-other";
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      "session/new": { sessionId: threadId },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([createKimiAgentRecord(backend)]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-answer-images-"));
+    const sourcePath = path.join(root, "sample.png");
+    try {
+      await writeFile(sourcePath, Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+      ));
+      await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const identity = { backend, threadId } as const;
+      const providerReply = transport.emitRequest("elicitation/create", {
+        sessionId: threadId,
+        mode: "form",
+        message: "Which color?",
+        _meta: { "cognition.ai/allowOther": true },
+        requestedSchema: {
+          type: "object",
+          required: ["note"],
+          properties: {
+            color: { type: "string", oneOf: [{ const: "red", title: "Red" }] },
+            note: { type: "string", title: "Any notes?" },
+          },
+        },
+      }, 42);
+      void providerReply.catch(() => undefined);
+      await waitForCondition(() => registry.getPendingRequestForThread(identity) !== undefined);
+      const submission = { ...identity, requestId: "42" };
+      const image = { type: "localImage" as const, name: "sample.png", path: sourcePath };
+      await expect(registry.submitServerRequest({
+        ...submission,
+        response: { answers: { color: { answers: values } } },
+        ...(imageQuestion ? { answerImages: [{ questionId: imageQuestion, image }] } : {}),
+      })).rejects.toThrow(error);
+      expect(registry.getPendingRequestForThread(identity)?.params.requestId).toBe("42");
+
+      await registry.submitServerRequest({
+        ...submission,
+        response: { answers: { color: { answers: ["Red"], kind: "text" }, note: { answers: ["Ready"] } } },
+        answerImages: [{ questionId: "color", image }],
+      });
+      const reply = await providerReply as { action: string; content: { color: string; note: string } };
+      expect(reply.action).toBe("accept");
+      expect(reply.content.note).toBe("Ready");
+      const [typed, heading, ownedPath] = reply.content.color.split("\n");
+      expect(typed).toBe("Red");
+      expect(heading).toBe("Attached screenshot (open the file to view it):");
+      expect(ownedPath).toContain(path.join("state", "thread-assets"));
+      await expect(readFile(ownedPath!)).resolves.toEqual(await readFile(sourcePath));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("answers a questionnaire once when two answers with screenshots arrive together", async () => {
+    // Two surfaces (a second window, a messaging reply) can answer the same
+    // card. Keeping the screenshots awaits file copies, so both used to pass
+    // the pending check, both were accepted, and the loser's copy was kept.
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-answer-race-"));
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const firstPath = path.join(root, "first.png");
+    const secondPath = path.join(root, "second.png");
+    await writeFile(firstPath, png);
+    await writeFile(secondPath, Buffer.concat([png, Buffer.from([0])]));
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+    });
+    try {
+      const responsePromise = codexClient.emitRequest({
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "thread-answer-race",
+          turnId: "turn-1",
+          itemId: "input-1",
+          requestId: "input-1",
+          questions: [{ id: "scope", header: "", question: "Which mode?", isOther: true, options: null }],
+        },
+      } as AppServerPendingRequestNotification);
+      await waitForCondition(() => events.length === 1);
+      const answer = (text: string, imagePath: string) => registry.submitServerRequest({
+        backend: "codex",
+        threadId: "thread-answer-race",
+        turnId: "turn-1",
+        requestId: "input-1",
+        response: { answers: { scope: { answers: [text] } } },
+        answerImages: [{ questionId: "scope", image: { type: "localImage", name: path.basename(imagePath), path: imagePath } }],
+      });
+
+      const outcomes = await Promise.allSettled([answer("First", firstPath), answer("Second", secondPath)]);
+
+      expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["fulfilled", "rejected"]);
+      const resolved = await responsePromise as { answers: Record<string, { answers: string[] }> };
+      const winner = outcomes[0]!.status === "fulfilled" ? "First" : "Second";
+      expect(resolved.answers.scope?.answers[0]).toBe(winner);
+      expect(events.filter((event) => event.notification.method === "serverRequest/resolved")).toHaveLength(1);
+      // Only the accepted answer's screenshot is kept for the thread.
+      const ownedPath = resolved.answers.scope!.answers[1]!.split("\n")[1]!;
+      expect(await readdir(path.dirname(path.dirname(ownedPath)))).toHaveLength(1);
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 
   it("persists completed questionnaire answers with secret values redacted", async () => {
     const codexClient = new MockBackendClient({
@@ -15321,7 +16823,7 @@ command = "pnpm dev"
       .map((tool) => tool.name)).toEqual([
         "inject_progress", "complete_monitoring", "search_mcp_tools", "call_mcp_tool",
         "get_forge_status", "list_ci_runs", "get_ci_run", "get_ci_job", "read_ci_job_log", "get_commit_checks", "list_ci_artifacts", "download_ci_artifact",
-        "list_stacks", "plan_stack_operation", "get_pull_request", "list_pull_requests", "list_pull_request_files", "get_pull_request_diff", "list_pull_request_reviews", "list_pull_request_review_threads", "get_issue", "list_issue_comments", "search_issues",
+        "list_stacks", "plan_stack_operation", "get_pull_request", "list_pull_requests", "list_pull_request_files", "get_pull_request_diff", "list_pull_request_reviews", "list_pull_request_review_threads", "list_pull_request_artifacts", "get_pull_request_artifact", "get_issue", "list_issue_comments", "search_issues",
       ]);
     expect(codexClient.startTurnCallCount).toBe(1);
     expect(codexClient.lastStartTurnParams).toMatchObject({

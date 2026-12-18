@@ -1,5 +1,9 @@
+import { outerSocketAgent } from "./outer-socket-agent";
+import { createConnectRoute, federationSocketPath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
+import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
+  FederationPeerRole,
   FederationReceiverPermissions,
 } from "@pwragent/shared/contracts/federation";
 import { federationTrafficCaptureUntil, recordFederationTraffic } from "./observability";
@@ -20,6 +24,7 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import { getMainLogger } from "./observability";
 import {
+  FEDERATION_CAPABILITIES,
   FEDERATION_PROTOCOL_VERSION,
   FEDERATION_TRANSPORT_VERSION,
   filterKnownFederationCapabilities,
@@ -41,6 +46,23 @@ import {
   type NoiseKeyPair,
   type NoiseTransport,
 } from "./federation-noise";
+import {
+  FederationOutboundQueue,
+  type FederationEnvelopeSendCallbacks,
+} from "./federation-outbound-queue";
+export {
+  FederationOutboundQueue,
+  type FederationEnvelopeSendCallbacks,
+  type FederationEnvelopeSendResult,
+  type FederationOutboundQueueSocket,
+} from "./federation-outbound-queue";
+import {
+  PAIRING_CLOSED_HEADER,
+  PAIRING_CLOSED_HEADER_VALUE,
+  PAIRING_MAX_BODY_BYTES,
+  type FederationPairingSessions,
+  type PairingHttpResponse,
+} from "./federation-pairing";
 import {
   decodeFederationFramePayload,
   encodeFederationFramePayload,
@@ -276,6 +298,7 @@ type FederationSocketAuthMessage = {
   /** Wire-format negotiation, not an additional permission. */
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
+  resourceCheckoutProtocol?: 2;
   kind: "auth";
   mode: "enroll" | "reconnect";
   gatewayInstanceId: FederationInstanceId;
@@ -308,6 +331,7 @@ type FederationSocketChallengeMessage = {
 type FederationSocketAcceptedMessage = {
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
+  resourceCheckoutProtocol?: 2;
   kind: "auth.accepted";
   gatewayInstanceId: FederationInstanceId;
   sessionId: FederationSessionId;
@@ -336,18 +360,25 @@ type FederationSocketMessage =
   | FederationSocketEnvelopeMessage;
 
 export type FederationGatewayConnection = {
+  streamBarrier?: boolean;
+  pwf3ThreadFiles?: () => boolean;
   remoteAddress?: string;
   localAddress?: string;
   via?: FederationConnectionVia;
   reportedClientAddress?: string;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
+  resourceCheckoutProtocol?: 2;
   peerId: FederationInstanceId;
   sessionId: FederationSessionId;
   capabilities: FederationCapability[];
   /** Local session metadata, never part of the signed acceptance message. */
   relaySupported?: boolean;
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -358,6 +389,7 @@ export type FederationGatewayConnection = {
 };
 
 export type FederationGatewayWebSocketServerOptions = {
+  pwf3?: () => ReturnType<typeof createRoutes>;
   instanceLabel?: (id: string) => string | undefined;
   gatewayInstanceId: FederationInstanceId;
   gatewayPrivateKeyPem: string;
@@ -373,6 +405,16 @@ export type FederationGatewayWebSocketServerOptions = {
   /** Operational switch for Cloudflare ingress, independent of local federation. */
   cloudflareEnabled?: () => boolean;
   /**
+   * Cryptographic verifier for `cf-access-jwt-assertion` headers on
+   * Cloudflare-proxied pairing and PWF3 upgrades. When unset or returning
+   * false (invalid) or undefined (verifier unavailable), pairing returns 404 so plain
+   * Cloudflare Tunnels without verified Access JWTs never expose pairing.
+   */
+  verifyCloudflareAccessAssertion?: (params: {
+    token: string;
+    request: http.IncomingMessage;
+  }) => Promise<boolean | undefined> | boolean | undefined;
+  /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
    * unset, the transport runs in plaintext "tunnel" mode (confidentiality is
@@ -387,6 +429,17 @@ export type FederationGatewayWebSocketServerOptions = {
   maxDecodedFrameBytes?: number;
   /** Deadline for a connected socket to finish Noise + identity auth. */
   authTimeoutMs?: number;
+  /** Optional in-memory short-code pairing coordinator served over HTTP. */
+  pairingSessions?: FederationPairingSessions;
+  /** Called once a peer finishes Noise IK enrollment with a one-time invite token. */
+  onEnrollmentCompleted?: (info: {
+    inviteToken: string;
+    peerId: FederationInstanceId;
+    label: string;
+    permissionRole: FederationPeerRole;
+    remoteAddress?: string;
+    via?: FederationConnectionVia;
+  }) => void;
   onConnection?: (connection: FederationGatewayConnection) => void;
   onDisconnect?: (connection: FederationGatewayConnection) => void;
   /**
@@ -419,6 +472,116 @@ export type FederationGatewayWebSocketServerOptions = {
 };
 
 const WILDCARD_HOSTS = new Set(["", "0.0.0.0", "::", "[::]"]);
+
+type PairingHttpAction = "hello" | "start" | "claim";
+
+const PAIRING_BASE_PATHS = new Set([
+  "/pwragent-pair",
+  "/pwragent-federation/pair",
+  "/pair",
+]);
+
+export function matchPairingHttpRoute(
+  rawUrl: string | undefined,
+): PairingHttpAction | undefined {
+  if (!rawUrl) return undefined;
+  let pathname: string;
+  try {
+    pathname = new URL(rawUrl, "http://localhost").pathname;
+  } catch {
+    return undefined;
+  }
+  const normalized = pathname.length > 1 && pathname.endsWith("/")
+    ? pathname.slice(0, -1)
+    : pathname;
+  if (PAIRING_BASE_PATHS.has(normalized)) return "hello";
+  for (const base of PAIRING_BASE_PATHS) {
+    if (normalized === `${base}/start`) return "start";
+    if (normalized === `${base}/claim`) return "claim";
+  }
+  return undefined;
+}
+
+function hasCloudflareIngressHeaders(request: http.IncomingMessage): boolean {
+  return (
+    typeof request.headers["cf-ray"] === "string"
+    || typeof request.headers["cf-access-jwt-assertion"] === "string"
+    || typeof request.headers["cf-connecting-ip"] === "string"
+  );
+}
+
+function writePairingHttpResponse(
+  response: http.ServerResponse,
+  result: PairingHttpResponse,
+  options?: { closeSocketAfterWrite?: boolean },
+): void {
+  const headers: Record<string, string> = {
+    "Cache-Control": "no-store",
+    ...(options?.closeSocketAfterWrite ? { Connection: "close" } : {}),
+    ...(result.headers ?? {}),
+  };
+  const finishSocket = options?.closeSocketAfterWrite
+    ? () => {
+        response.socket?.destroy();
+      }
+    : undefined;
+  if (result.body !== undefined) {
+    const encoded = JSON.stringify(result.body);
+    headers["Content-Type"] = "application/json; charset=utf-8";
+    headers["Content-Length"] = String(Buffer.byteLength(encoded, "utf8"));
+    response.writeHead(result.status, headers);
+    response.end(encoded, finishSocket);
+    return;
+  }
+  response.writeHead(result.status, headers);
+  response.end(finishSocket);
+}
+
+function readPairingJsonBody(
+  request: http.IncomingMessage,
+): Promise<{ ok: true; body: unknown } | { ok: false; status: number }> {
+  return new Promise((resolve) => {
+    const contentType = request.headers["content-type"];
+    if (
+      typeof contentType === "string"
+      && !contentType.toLowerCase().includes("application/json")
+    ) {
+      resolve({ ok: false, status: 415 });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (outcome: { ok: true; body: unknown } | { ok: false; status: number }) => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+    request.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > PAIRING_MAX_BODY_BYTES) {
+        // Stop buffering without destroying the underlying socket so the HTTP
+        // 413 response can flush cleanly before closing the connection.
+        request.pause();
+        finish({ ok: false, status: 413 });
+        return;
+      }
+      chunks.push(buf);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        finish({ ok: true, body: JSON.parse(text) });
+      } catch {
+        finish({ ok: false, status: 400 });
+      }
+    });
+    request.on("error", () => finish({ ok: false, status: 400 }));
+  });
+}
 
 function isLoopbackAddress(address: string | undefined): boolean {
   return Boolean(address && (address === "::1" || /^(?:::ffff:)?127\./.test(address)));
@@ -453,6 +616,29 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
+  private readonly cloudflareCarriers = new Set<Duplex>();
+  private cloudflareEpoch = 0;
+  private pwf3?: ReturnType<typeof createRoutes>;
+  private phone?: ReturnType<typeof createConnectRoute>;
+
+  attachPhone(hostname: string, options: ConnectHostOptions) {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    if (!verify || !this.httpServer || this.stopping || this.phone || this.options.cloudflareEnabled?.() === false) {
+      throw new Error("Protected gateway unavailable");
+    }
+    const route = createConnectRoute(options, {
+      hostname,
+      verify: async (request, token) => isLoopbackAddress(request.socket.remoteAddress)
+        && await verify({ token, request }) === true && this.phone === route && !this.cloudflareDisabled(request)
+        && this.options.cloudflareEnabled?.() !== false,
+    });
+    this.phone = route;
+    options.signal.addEventListener("abort", () => {
+      if (this.phone === route) this.phone = undefined;
+    }, { once: true });
+    return () => this.phone === route;
+  }
+
   private httpServer?: http.Server;
   private wsServer?: WebSocketServer;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -462,12 +648,18 @@ export class FederationGatewayWebSocketServer {
     FederationInstanceId,
     FederationGatewayConnection
   >();
+  private pairingSessions?: FederationPairingSessions;
 
   /** Recent eviction timestamps per peer id, for duplicate-id detection. */
   private readonly replacementsByPeerId = new Map<FederationInstanceId, number[]>();
 
   constructor(private readonly options: FederationGatewayWebSocketServerOptions) {
     this.sessions = options.sessions ?? new FederationSessionRegistry();
+    this.pairingSessions = options.pairingSessions;
+  }
+
+  setPairingSessions(sessions: FederationPairingSessions | undefined): void {
+    this.pairingSessions = sessions;
   }
 
   async start(): Promise<{ url: string; port: number }> {
@@ -477,10 +669,24 @@ export class FederationGatewayWebSocketServer {
       return { url: `ws://${this.options.host}:${port}`, port };
     }
     this.stopping = false;
+    this.pwf3 = this.options.pwf3?.();
     this.httpServer = http.createServer((request, response) => {
       if (this.cloudflareDisabled(request)) {
         response.writeHead(403, { "Cache-Control": "no-store" });
         response.end();
+        return;
+      }
+      if (request.headers["x-pwragent-device"] !== undefined) {
+        response.writeHead(404).end();
+        return;
+      }
+      if (this.pwf3 && request.url?.startsWith("/v3/fed/pair/")) {
+        void this.handleCarrierPairing(request, response);
+        return;
+      }
+      const pairingAction = matchPairingHttpRoute(request.url);
+      if (pairingAction) {
+        void this.handlePairingHttpRequest(request, response, pairingAction);
         return;
       }
       const proof = this.securityProbes.observe(request);
@@ -499,13 +705,37 @@ export class FederationGatewayWebSocketServer {
       perMessageDeflate: false,
     });
     this.httpServer.on("upgrade", (request, socket, head) => {
+      // These HTTP responses bypass ws. Release the socket after the write
+      // flushes, even when the remote end remains open.
+      const closeAfterFlush = () => socket.destroy();
       if (this.cloudflareDisabled(request)) {
-        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
-      const proof = this.securityProbes.observe(request);
+      // Activation runs before the phone handler is attached. Record the
+      // same route decision a live device would get, even for a probe.
+      const device = request.headers["x-pwragent-device"];
+      const deviceUpgrade = device === "1" && request.url === federationSocketPath && request.method === "GET";
+      const proof = this.securityProbes.observe(request, deviceUpgrade);
       if (proof) {
-        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`);
+        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
+        return;
+      }
+      // Access also authenticates desktop peers. This header selects a trust
+      // store only. Never retry a device handshake against desktop pins.
+      if (device !== undefined) {
+        if (deviceUpgrade && this.phone) {
+          this.phone.upgrade(request, socket, head);
+        } else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        return;
+      }
+      if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
+        .some(value => value.trim() === "pwragent-fed.v3")) {
+        if (request.url !== federationSocketPath || request.method !== "GET" || !this.pwf3) {
+          socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        } else if (hasCloudflareIngressHeaders(request)) {
+          void this.upgradeCloudflareCarrier(request, socket, head);
+        } else this.pwf3.upgrade(request, socket, head);
         return;
       }
       this.wsServer?.handleUpgrade(request, socket, head, (client) => {
@@ -571,15 +801,33 @@ export class FederationGatewayWebSocketServer {
     const httpServer = this.httpServer;
     this.wsServer = undefined;
     this.httpServer = undefined;
+    this.phone?.close();
+    this.phone = undefined;
+    this.closeCloudflareCarriers();
+    this.pwf3?.stop();
+    this.pwf3 = undefined;
     this.connections.clear();
+    const httpClosed = httpServer && new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+      // Also close incomplete HTTP requests. Upgraded sockets belong to ws.
+      httpServer.closeAllConnections();
+    });
     for (const client of wsServer?.clients ?? []) {
       client.close(1001, "Instance shutting down");
     }
-    if (wsServer) {
-      await new Promise<void>((resolve) => wsServer.close(() => resolve()));
-    }
-    if (httpServer) {
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    // A sleeping peer cannot acknowledge the close frame. Give responsive
+    // peers a short handshake window, then release the remaining sockets.
+    const deadline = wsServer?.clients.size ? setTimeout(() => {
+      log.warn("terminating federation sockets still closing", { count: wsServer.clients.size });
+      for (const client of wsServer.clients) client.terminate();
+    }, 250) : undefined;
+    try {
+      await Promise.all([
+        httpClosed,
+        wsServer && new Promise<void>((resolve) => wsServer.close(() => resolve())),
+      ]);
+    } finally {
+      clearTimeout(deadline);
     }
   }
 
@@ -590,7 +838,135 @@ export class FederationGatewayWebSocketServer {
       && (typeof request.headers["cf-ray"] === "string" || typeof request.headers["cf-connecting-ip"] === "string");
   }
 
+  private async verifyIngress(request: http.IncomingMessage): Promise<boolean | undefined> {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    const assertion = request.headers["cf-access-jwt-assertion"];
+    const token = typeof assertion === "string" ? assertion.trim() : "";
+    if (!isLoopbackAddress(request.socket.remoteAddress) || this.options.cloudflareEnabled?.() === false) return false;
+    if (!verify) return undefined;
+    if (!token) return false;
+    const epoch = this.cloudflareEpoch;
+    try {
+      const verified = await verify({ token, request });
+      if (epoch !== this.cloudflareEpoch || this.options.cloudflareEnabled?.() === false) return false;
+      return verified === undefined ? undefined : verified === true;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async handleCarrierPairing(request: http.IncomingMessage, response: http.ServerResponse) {
+    const routes = this.pwf3;
+    if (hasCloudflareIngressHeaders(request) && !await this.verifyIngress(request)) {
+      if (!response.destroyed) writePairingHttpResponse(response, { status: 404 });
+      return;
+    }
+    if (!response.destroyed && routes === this.pwf3) await routes?.handle(request, response);
+  }
+
+  private async upgradeCloudflareCarrier(request: http.IncomingMessage, socket: Duplex, head: Buffer) {
+    // Include pending upgrades so disabling the tunnel also cancels a slow verifier.
+    this.cloudflareCarriers.add(socket);
+    socket.once("close", () => this.cloudflareCarriers.delete(socket));
+    socket.once("error", () => socket.destroy());
+    const verified = await this.verifyIngress(request);
+    if (socket.destroyed) return;
+    if (verified !== true || !this.pwf3) {
+      const refusal = verified === undefined
+        ? "503 Service Unavailable\r\nX-PwrAgent-Error: cloudflare-verifier-unavailable"
+        : "403 Forbidden";
+      socket.end(`HTTP/1.1 ${refusal}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n`, () => socket.destroy());
+      return;
+    }
+    this.pwf3.upgrade(request, socket, head);
+  }
+
+  private closeCloudflareCarriers() {
+    this.cloudflareEpoch++;
+    for (const socket of this.cloudflareCarriers) socket.destroy();
+    this.cloudflareCarriers.clear();
+  }
+
+  private async handlePairingHttpRequest(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    action: PairingHttpAction,
+  ): Promise<void> {
+    const cloudflareIngress = hasCloudflareIngressHeaders(request);
+    if (cloudflareIngress) {
+      const verified = await this.verifyIngress(request);
+      if (response.writableEnded || response.destroyed) return;
+      if (!verified) {
+        writePairingHttpResponse(response, { status: 404 });
+        return;
+      }
+    }
+    const method = (request.method ?? "GET").toUpperCase();
+    const coordinator = this.pairingSessions;
+    if (action === "hello") {
+      if (method !== "GET") {
+        writePairingHttpResponse(response, {
+          status: 405,
+          headers: { Allow: "GET" },
+        });
+        return;
+      }
+      if (!coordinator) {
+        writePairingHttpResponse(response, {
+          status: 404,
+          headers: { [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE },
+        });
+        return;
+      }
+      writePairingHttpResponse(response, coordinator.handleHello());
+      return;
+    }
+    if (method !== "POST") {
+      writePairingHttpResponse(response, {
+        status: 405,
+        headers: { Allow: "POST" },
+      });
+      return;
+    }
+    if (!coordinator) {
+      writePairingHttpResponse(response, {
+        status: 410,
+        headers: { [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE },
+        body: { error: "closed" },
+      });
+      return;
+    }
+    const parsed = await readPairingJsonBody(request);
+    if (response.writableEnded || response.destroyed) return;
+    if (!parsed.ok) {
+      writePairingHttpResponse(
+        response,
+        {
+          status: parsed.status,
+          body: { error: parsed.status === 413 ? "body-too-large" : "invalid-request" },
+        },
+        { closeSocketAfterWrite: parsed.status === 413 },
+      );
+      return;
+    }
+    const reportedClient = cloudflareIngress
+      ? request.headers["cf-connecting-ip"]
+      : undefined;
+    const remoteAddress =
+      typeof reportedClient === "string" && net.isIP(reportedClient.trim())
+        ? reportedClient.trim()
+        : request.socket.remoteAddress;
+    const result = action === "start"
+      ? coordinator.handleStart({ body: parsed.body, remoteAddress })
+      : await coordinator.handleClaim({ body: parsed.body, remoteAddress });
+    if (response.writableEnded || response.destroyed) return;
+    writePairingHttpResponse(response, result);
+  }
+
   closeCloudflareConnections(): void {
+    this.closeCloudflareCarriers();
+    this.phone?.close();
+    this.phone = undefined;
     for (const connection of this.connections.values()) {
       if (connection.via === "cloudflare-tunnel") (connection.terminate ?? connection.close)();
     }
@@ -759,7 +1135,16 @@ export class FederationGatewayWebSocketServer {
       socket.close();
       return;
     }
-    const decision = this.authenticate(message, channelBinding);
+    // Keep the signed advertisement intact. Limit the grant for this
+    // connection only, so direct routes remain independently upgradeable.
+    let supported = this.options.supportedCapabilities ?? FEDERATION_CAPABILITIES;
+    if (hasCloudflareIngressHeaders(request) && supported.includes("pwf3_ready_v1")
+      && Array.isArray(message.capabilities) && message.capabilities.includes("pwf3_ready_v1")) {
+      const verified = await this.verifyIngress(request);
+      if (socket.readyState !== WebSocket.OPEN || this.stopping) return;
+      if (verified !== true) supported = supported.filter(name => name !== "pwf3_ready_v1");
+    }
+    const decision = this.authenticate(message, channelBinding, supported);
     if (!decision.accepted) {
       this.options.store.appendAudit({
         peerId: isFederationInstanceId(message.peerInstanceId)
@@ -816,22 +1201,9 @@ export class FederationGatewayWebSocketServer {
         : typeof request.headers["tailscale-user-login"] === "string" ? "tailscale-serve" as const
           : undefined
       : undefined;
-    const connection: FederationGatewayConnection = {
-      remoteAddress: socketAddress(request.socket.remoteAddress, request.socket.remotePort),
-      localAddress: socketAddress(request.socket.localAddress, request.socket.localPort),
-      ...(tunnelled ? {
-        via: "cloudflare-tunnel" as const,
-        reportedClientAddress: typeof reportedClient === "string" && net.isIP(reportedClient) ? reportedClient : undefined,
-      } : tailscaleVia ? { via: tailscaleVia } : {}),
-      peerDirectoryPaging: message.peerDirectoryPaging === true,
-      navigationQueryProtocol:
-        message.navigationQueryProtocol === 2 ? 2 : undefined,
-      peerId: decision.peer.id,
-      sessionId,
-      capabilities: decision.capabilities,
-      relaySupported: message.capabilities.includes("gateway_relay")
-        && (!this.options.supportedCapabilities || this.options.supportedCapabilities.includes("gateway_relay")),
-      sendEnvelope: (envelope) => {
+    const outboundQueue = new FederationOutboundQueue(
+      socket,
+      (envelope) => {
         const byteCount = sendFrame(
           socket,
           { kind: "envelope", envelope },
@@ -855,6 +1227,29 @@ export class FederationGatewayWebSocketServer {
           });
         }
       },
+      () => waitForFederationSendCapacity(socket, 0),
+    );
+    socket.once("close", () => {
+      outboundQueue.dispose(new Error("Federation connection closed while sending."));
+    });
+    const connection: FederationGatewayConnection = {
+      remoteAddress: socketAddress(request.socket.remoteAddress, request.socket.remotePort),
+      localAddress: socketAddress(request.socket.localAddress, request.socket.localPort),
+      ...(tunnelled ? {
+        via: "cloudflare-tunnel" as const,
+        reportedClientAddress: typeof reportedClient === "string" && net.isIP(reportedClient) ? reportedClient : undefined,
+      } : tailscaleVia ? { via: tailscaleVia } : {}),
+      peerDirectoryPaging: message.peerDirectoryPaging === true,
+      navigationQueryProtocol:
+        message.navigationQueryProtocol === 2 ? 2 : undefined,
+      resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
+      peerId: decision.peer.id,
+      sessionId,
+      capabilities: decision.capabilities,
+      relaySupported: message.capabilities.includes("gateway_relay")
+        && (!this.options.supportedCapabilities || this.options.supportedCapabilities.includes("gateway_relay")),
+      sendEnvelope: (envelope, callbacks) => { outboundQueue.send(envelope, callbacks); },
+      cancelEnvelope: (envelopeId) => outboundQueue.cancel(envelopeId),
       sendEnvelopeWithBackpressure: async (envelope) => {
         const byteCount = await sendFrameWithBackpressure(
           socket,
@@ -942,6 +1337,7 @@ export class FederationGatewayWebSocketServer {
         peerDirectoryPaging: message.peerDirectoryPaging === true,
         navigationQueryProtocol:
           message.navigationQueryProtocol === 2 ? 2 : undefined,
+        resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
         gatewayInstanceId: this.options.gatewayInstanceId,
         sessionId,
         protocolVersion: FEDERATION_PROTOCOL_VERSION,
@@ -968,6 +1364,18 @@ export class FederationGatewayWebSocketServer {
       this.sessions.heartbeat(sessionId, Date.now());
     };
     this.options.onConnection?.(connection);
+    if (message.mode === "enroll" && message.inviteToken) {
+      const enrolledInfo = {
+        inviteToken: message.inviteToken,
+        peerId: decision.peer.id,
+        label: decision.peer.label,
+        permissionRole: decision.peer.permissionRole ?? ("full" as const),
+        remoteAddress: connection.remoteAddress,
+        via: connection.via,
+      };
+      this.pairingSessions?.notifyEnrollmentCompleted(enrolledInfo);
+      this.options.onEnrollmentCompleted?.(enrolledInfo);
+    }
     socket.once("close", () => {
       this.sessions.closeSession({
         sessionId,
@@ -1030,7 +1438,11 @@ export class FederationGatewayWebSocketServer {
     }
   }
 
-  private authenticate(message: FederationSocketAuthMessage, channelBinding: string) {
+  private authenticate(
+    message: FederationSocketAuthMessage,
+    channelBinding: string,
+    supportedCapabilities: readonly FederationCapability[],
+  ) {
     if (message.gatewayInstanceId !== this.options.gatewayInstanceId) {
       return {
         accepted: false as const,
@@ -1046,7 +1458,7 @@ export class FederationGatewayWebSocketServer {
       }
       return completeFederationEnrollment({
         store: this.options.store,
-        supportedCapabilities: this.options.supportedCapabilities,
+        supportedCapabilities,
         gatewayInstanceId: this.options.gatewayInstanceId,
         inviteToken: message.inviteToken,
         now: Date.now(),
@@ -1070,7 +1482,7 @@ export class FederationGatewayWebSocketServer {
     }
     return authenticateFederationReconnect({
       store: this.options.store,
-      supportedCapabilities: this.options.supportedCapabilities,
+      supportedCapabilities,
       gatewayInstanceId: this.options.gatewayInstanceId,
       peerInstanceId: message.peerInstanceId,
       protocolVersion: message.protocolVersion,
@@ -1089,13 +1501,20 @@ export class FederationGatewayWebSocketServer {
 }
 
 export type FederationClientWebSocketClient = {
+  streamBarrier?: boolean;
+  pwf3ThreadFiles?: () => boolean;
   /** Start delivery after the caller installs its authenticated connection. Idempotent. */
   startReceiving: () => void;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
+  resourceCheckoutProtocol?: 2;
   sessionId: FederationSessionId;
   capabilities: FederationCapability[];
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -1332,6 +1751,7 @@ async function establishFederationClient(
   const authMessage: FederationSocketAuthMessage = {
     peerDirectoryPaging: true,
     navigationQueryProtocol: 2,
+    resourceCheckoutProtocol: 2,
     kind: "auth",
     mode: params.mode,
     gatewayInstanceId: params.gatewayInstanceId,
@@ -1402,6 +1822,7 @@ async function establishFederationClient(
   // from a network blip in every log and health surface. (An error is
   // usually followed by a close; the ended flag keeps onClose single-
   // fire, with the error path reporting no close info.)
+  let outboundQueue: FederationOutboundQueue | undefined;
   let transportEnded = false;
   const onSocketClose = (code: number, reason: Buffer) => {
     notifyTransportEnded({ code, reason: reason.toString("utf8") });
@@ -1410,6 +1831,7 @@ async function establishFederationClient(
   function notifyTransportEnded(info?: { code: number; reason: string }): void {
     if (transportEnded) return;
     transportEnded = true;
+    outboundQueue?.dispose(new Error("Federation connection closed while sending."));
     socket.off("close", onSocketClose);
     socket.off("error", onSocketError);
     params.onClose?.(info);
@@ -1469,17 +1891,9 @@ async function establishFederationClient(
   }
   if (!params.deferReceiving) startReceiving();
 
-  return {
-    startReceiving,
-    sessionId: accepted.sessionId,
-    peerDirectoryPaging: accepted.peerDirectoryPaging === true,
-    navigationQueryProtocol:
-      accepted.navigationQueryProtocol === 2 ? 2 : undefined,
-    // The signature above covered the raw list; narrow to capabilities
-    // THIS build understands only after it verified, so a newer gateway
-    // granting a capability we predate is ignored, not fatal.
-    capabilities: acceptedCapabilities,
-    sendEnvelope: (envelope) => {
+  outboundQueue = new FederationOutboundQueue(
+    socket,
+    (envelope) => {
       const byteCount = sendFrame(
         socket,
         { kind: "envelope", envelope },
@@ -1494,6 +1908,22 @@ async function establishFederationClient(
         });
       }
     },
+    () => waitForFederationSendCapacity(socket, 0),
+  );
+  const clientOutboundQueue = outboundQueue;
+  return {
+    startReceiving,
+    sessionId: accepted.sessionId,
+    peerDirectoryPaging: accepted.peerDirectoryPaging === true,
+    navigationQueryProtocol:
+      accepted.navigationQueryProtocol === 2 ? 2 : undefined,
+    resourceCheckoutProtocol: accepted.resourceCheckoutProtocol === 2 ? 2 : undefined,
+    // The signature above covered the raw list; narrow to capabilities
+    // THIS build understands only after it verified, so a newer gateway
+    // granting a capability we predate is ignored, not fatal.
+    capabilities: acceptedCapabilities,
+    sendEnvelope: (envelope, callbacks) => { clientOutboundQueue.send(envelope, callbacks); },
+    cancelEnvelope: (envelopeId) => clientOutboundQueue.cancel(envelopeId),
     sendEnvelopeWithBackpressure: async (envelope) => {
       const byteCount = await sendFrameWithBackpressure(
         socket,
@@ -1557,16 +1987,6 @@ class FederationFrameReader {
       this.pending = { resolve, reject };
     });
   }
-}
-
-// One-shot http.Agent that hands the WebSocket upgrade an externally created
-// stream (e.g. an SSH stdio forward) instead of dialing TCP itself.
-function outerSocketAgent(createSocket: () => Duplex): http.Agent {
-  const agent = new http.Agent({ keepAlive: false });
-  (
-    agent as http.Agent & { createConnection: () => Duplex }
-  ).createConnection = () => createSocket();
-  return agent;
 }
 
 function rawDataToBuffer(raw: WebSocket.RawData): Buffer {
@@ -1706,13 +2126,16 @@ export async function scheduleFederationBlob<T>(socket: object, send: () => Prom
 type FederationRawSocket = {
   once(event: "drain" | "close", listener: () => void): unknown;
   off(event: "drain" | "close", listener: () => void): unknown;
+  writableNeedDrain?: boolean;
 };
 
 /**
- * Wait until the WebSocket buffer is below the high-water mark. Past that mark
- * ws has written to a full TCP socket, so the socket emits `drain` as it
- * empties; wait for that rather than polling. A socket without one (a test
- * double) is polled.
+ * Wait until the WebSocket buffer is at or below the high-water mark. When the
+ * underlying socket has `writableNeedDrain !== false`, ws wrote to a full TCP
+ * socket that will emit `drain` as it empties; wait for that rather than
+ * polling. When buffered bytes sit below Node's `writableHighWaterMark`
+ * (`writableNeedDrain === false`, where `drain` will never fire) or `_socket`
+ * is absent (a test double), poll instead.
  */
 export async function waitForFederationSendCapacity(
   socket: Pick<WebSocket, "bufferedAmount" | "readyState"> & { _socket?: FederationRawSocket | null },
@@ -1723,7 +2146,7 @@ export async function waitForFederationSendCapacity(
     && socket.bufferedAmount > highWaterBytes
   ) {
     const raw = socket._socket;
-    if (raw) {
+    if (raw && raw.writableNeedDrain !== false) {
       await drainOf(raw);
       continue;
     }
@@ -1927,8 +2350,7 @@ function decodeFederationBlobSocketPayload(
   }
 }
 
-/** @internal Narrow wire-codec seam for protocol conformance tests. */
-export const federationTransportCodecForTest = {
+export const federationEnvelopeCodec = {
   encodeEnvelope(envelope: FederationProtocolEnvelope): Buffer {
     return encodeFederationSocketPayload({ kind: "envelope", envelope });
   },
@@ -1937,6 +2359,8 @@ export const federationTransportCodecForTest = {
     return decoded?.kind === "envelope" ? decoded.envelope : undefined;
   },
 };
+
+export const federationTransportCodecForTest = federationEnvelopeCodec;
 
 class FederationFrameAuthenticationError extends Error {
   constructor() {

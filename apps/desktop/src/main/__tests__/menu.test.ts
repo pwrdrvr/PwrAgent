@@ -58,6 +58,7 @@ function buildTemplate(
       openSettings: vi.fn(),
       openSource: vi.fn(),
       openThreadMaintenance: vi.fn(),
+      openMoveWork: vi.fn(),
       openThreadSearch: vi.fn(),
       openWebsite: vi.fn(),
       pasteWithoutFormatting: vi.fn(),
@@ -69,6 +70,7 @@ function buildTemplate(
       showLogsWindow: vi.fn(),
       showThirdPartyNoticesWindow: vi.fn(),
       showUsageActivityWindow: vi.fn(),
+      showFactoryWindow: vi.fn(),
       ...options?.actions,
     },
   });
@@ -92,6 +94,7 @@ function profile(
       source: "default",
     },
     default: false,
+    lastUsed: new Date().toISOString(),
     name,
     profileDir: `/profiles/${name}`,
     showInMenu: true,
@@ -159,9 +162,16 @@ describe("buildApplicationMenuTemplate", () => {
     expect(allItems(buildTemplate(false, { isMac })).some((item) => item.label === "Resources")).toBe(false);
     const showResourcesWindow = vi.fn();
     const template = buildTemplate(false, { isMac, actions: { showResourcesWindow } });
-    expect(flatten(submenuItems(template, "View")).slice(0, 4)).toEqual(["Search Threads", "Automations", "Resources", "---"]);
+    expect(flatten(submenuItems(template, "View")).slice(0, 5)).toEqual(["Search Threads", "Automations", "Resources", "Factory", "---"]);
     click(allItems(template), "Resources");
     expect(showResourcesWindow).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("opens Factory from View (macOS: %s)", (isMac) => {
+    const showFactoryWindow = vi.fn();
+    const template = buildTemplate(false, { isMac, actions: { showFactoryWindow } });
+    click(submenuItems(template, "View"), "Factory");
+    expect(showFactoryWindow).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])("offers one literal paste command on CmdOrCtrl+Shift+V (macOS: %s)", (isMac) => {
@@ -173,6 +183,15 @@ describe("buildApplicationMenuTemplate", () => {
     expect(items.some((item) => item.role === "pasteAndMatchStyle")).toBe(false);
     click(items, "Paste Without Formatting");
     expect(pasteWithoutFormatting).toHaveBeenCalledOnce();
+  });
+
+  it("offers thread action Undo alongside native editing Undo", () => {
+    const undoThreadAction = vi.fn();
+    const edit = submenuItems(buildTemplate(false, { actions: { undoThreadAction } }), "role:editMenu");
+    expect(edit.some(({ role }) => role === "undo")).toBe(true);
+    expect(edit.find(({ label }) => label === "Undo Thread Action")?.accelerator).toBe("CmdOrCtrl+Alt+Z");
+    click(edit, "Undo Thread Action");
+    expect(undoThreadAction).toHaveBeenCalledOnce();
   });
 
   // The PwrSuite menu standard (v1). PwrGit and PwrSnap pin the same order
@@ -226,6 +245,7 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(submenuItems(template, "View"))).toEqual([
         "Search Threads",
         "Automations",
+        "Factory",
         "---",
         "Reload Window",
         "---",
@@ -274,6 +294,7 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(submenuItems(template, "View"))).toEqual([
         "Search Threads",
         "Automations",
+        "Factory",
         "---",
         "Reload Window",
         "---",
@@ -322,7 +343,7 @@ describe("buildApplicationMenuTemplate", () => {
     (isMac) => {
       const view = flatten(submenuItems(buildTemplate(true, { isMac }), "View"));
 
-      expect(view.slice(3, 7)).toEqual([
+      expect(view.slice(4, 8)).toEqual([
         "Reload Window",
         "role:forceReload",
         "role:toggleDevTools",
@@ -402,6 +423,7 @@ describe("buildApplicationMenuTemplate", () => {
       showAbout: vi.fn(),
       showLogsWindow: vi.fn(),
       showUsageActivityWindow: vi.fn(),
+      showFactoryWindow: vi.fn(),
     };
     // No window titled "Logs", or the Window menu's row for it answers first.
     const items = allItems(
@@ -419,6 +441,7 @@ describe("buildApplicationMenuTemplate", () => {
     click(items, "Search Threads");
     click(items, "Thread Maintenance…");
     click(items, "Automations");
+    click(items, "Factory");
     click(items, "PwrAgent Documentation");
     click(items, "Replay Onboarding…");
     click(items, "Report an Issue…");
@@ -616,6 +639,16 @@ describe("buildApplicationMenuTemplate", () => {
       expect(items.some((item) => item.label === "Remote Instances")).toBe(false);
     });
 
+    it("offers Move Work to Another Machine with the connected peers", () => {
+      const openMoveWork = vi.fn();
+      const items = submenuItems(
+        buildTemplate(false, { federationPeers: peers(1), actions: { openMoveWork } }),
+        "Profiles",
+      );
+      (items.find((item) => item.label === "Move Work to Another Machine…")?.click as (() => void) | undefined)?.();
+      expect(openMoveWork).toHaveBeenCalledOnce();
+    });
+
     it("keeps the File menu free of federation entries", () => {
       const items = submenuItems(
         buildTemplate(false, { federationPeers: peers(1) }),
@@ -650,6 +683,7 @@ describe("buildApplicationMenuTemplate", () => {
         "Remote Instances",
         "Studio-Mac-1 / default",
         "Studio-Mac-2 / default",
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",
@@ -772,17 +806,18 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(items)).toEqual([
         "Remote Instances",
         "Studio-Mac-1 / default",
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",
       ]);
     });
 
-    it("collapses past five peers into a Remote Instances submenu", () => {
+    it("keeps six or more connected peers inline instead of collapsing into a Remote Instances submenu", () => {
       const openFederationWindow = vi.fn();
       const items = submenuItems(
         buildTemplate(false, {
-          federationPeers: peers(6),
+          federationPeers: peers(10),
           openFederationWindow,
         }),
         "Profiles",
@@ -794,6 +829,10 @@ describe("buildApplicationMenuTemplate", () => {
         "work",
         "---",
         "Remote Instances",
+        ...peers(10)
+          .map((entry) => entry.label)
+          .sort((left, right) => left.localeCompare(right)),
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",
@@ -801,17 +840,100 @@ describe("buildApplicationMenuTemplate", () => {
       const remoteInstances = items.find(
         (item) => item.label === "Remote Instances",
       );
-      expect(remoteInstances?.enabled).toBeUndefined();
-      const peerItems = Array.isArray(remoteInstances?.submenu)
-        ? remoteInstances.submenu
-        : [];
-      expect(peerItems.map((item) => item.label)).toEqual(
-        peers(6).map((entry) => entry.label),
-      );
+      expect(remoteInstances?.enabled).toBe(false);
+      expect(remoteInstances?.submenu).toBeUndefined();
 
-      (peerItems.at(-1)?.click as (() => void) | undefined)?.();
+      click(items, peer(10).label);
 
-      expect(openFederationWindow).toHaveBeenCalledWith(peer(6));
+      expect(openFederationWindow).toHaveBeenCalledWith(peer(10));
+    });
+
+    it("moves profiles not opened within 14 days into Other Profiles without taking shortcuts", () => {
+      const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+      const dayMs = 24 * 60 * 60 * 1000;
+      const openProfile = vi.fn();
+      const template = buildApplicationMenuTemplate({
+        appName: "PwrAgent",
+        developerMode: false,
+        isMac: true,
+        federationPeers: [],
+        now,
+        profiles: [
+          profile("default", {
+            active: true,
+            default: true,
+            lastUsed: new Date(now - 30 * dayMs).toISOString(),
+          }),
+          profile("stale", {
+            lastUsed: new Date(now - 15 * dayMs).toISOString(),
+          }),
+          profile("running_old", {
+            running: true,
+            lastUsed: new Date(now - 45 * dayMs).toISOString(),
+          }),
+          profile("recent", {
+            lastUsed: new Date(now - 2 * dayMs).toISOString(),
+          }),
+          profile("never", { lastUsed: undefined }),
+          profile("hidden", {
+            showInMenu: false,
+            lastUsed: new Date(now - 30 * dayMs).toISOString(),
+          }),
+        ],
+        windows: [],
+        actions: {
+          checkForUpdates: vi.fn(),
+          copyLocalDiagnosticsInfo: vi.fn(),
+          focusWindow: vi.fn(),
+          openAutomations: vi.fn(),
+          openDocumentation: vi.fn(),
+          openFederationWindow: vi.fn(),
+          openIssueReporter: vi.fn(),
+          openNewProfile: vi.fn(),
+          openNewThread: vi.fn(),
+          openProfile,
+          openProfilesSettings: vi.fn(),
+          openSecurityReporter: vi.fn(),
+          openSettings: vi.fn(),
+          openSource: vi.fn(),
+          openThreadMaintenance: vi.fn(),
+          openMoveWork: vi.fn(),
+          openThreadSearch: vi.fn(),
+          openWebsite: vi.fn(),
+          pasteWithoutFormatting: vi.fn(),
+          quit: vi.fn(),
+          replayOnboarding: vi.fn(),
+          showAbout: vi.fn(),
+          showChangelogWindow: vi.fn(),
+          showLicenseWindow: vi.fn(),
+          showLogsWindow: vi.fn(),
+          showThirdPartyNoticesWindow: vi.fn(),
+          showUsageActivityWindow: vi.fn(),
+          showFactoryWindow: vi.fn(),
+        },
+      });
+      const items = submenuItems(template, "Profiles");
+
+      expect(flatten(items)).toEqual([
+        "default",
+        "running_old",
+        "recent",
+        "Other Profiles",
+        "---",
+        "New Profile…",
+        "Manage Profiles…",
+      ]);
+      expect(items.slice(0, 3).map((item) => item.accelerator)).toEqual([
+        "CmdOrCtrl+1",
+        "CmdOrCtrl+2",
+        "CmdOrCtrl+3",
+      ]);
+      const other = items.find((item) => item.label === "Other Profiles");
+      const otherSubmenu = Array.isArray(other?.submenu) ? other.submenu : [];
+      expect(otherSubmenu.map((item) => item.label)).toEqual(["stale", "never"]);
+      expect(otherSubmenu.every((item) => item.accelerator === undefined)).toBe(true);
+      click(otherSubmenu, "stale");
+      expect(openProfile).toHaveBeenCalledWith("stale");
     });
   });
 });

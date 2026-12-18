@@ -126,12 +126,16 @@ export type PwrAgentCodexAppServerStatus = {
   childProcessCount?: number;
   /** Reported where the OS lists descriptors cheaply (Linux). */
   openFdCount?: number;
+  /** Resident set size of the app server process itself, in bytes. */
+  ownRssBytes?: number;
   recycle: {
     enabled: boolean;
     idleMinutes: number;
     maxUptimeHours: number;
     maxChildProcesses: number;
     maxOpenFds: number;
+    maxOwnRssMb: number;
+    turnSilentTimeoutSeconds: number;
     recycleCount: number;
     lastRecycle?: {
       atIso: string;
@@ -140,6 +144,7 @@ export type PwrAgentCodexAppServerStatus = {
       idleMs: number;
       childProcessCount?: number;
       openFdCount?: number;
+      ownRssBytes?: number;
       orphansReaped?: number;
     };
     lastCheck?: { atIso: string; outcome: string; blocker?: string };

@@ -1,7 +1,15 @@
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { renderSubthreadPages } from "../SubthreadPagination";
+import { navigationIdentityKey } from "../../../lib/navigation-query-state";
+import { readEvacuationUi, resetEvacuationUi } from "../../federation/evacuation-ui-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
+  NavigationAttentionScope,
+  NavigationQueryPage,
   NavigationQueryRequest,
+  NavigationReactionFacet,
+  NavigationReactionFilter,
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
@@ -19,12 +27,14 @@ import {
 } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { THREAD_SETTLE_FEDERATION_CAPABILITY } from "@pwragent/shared/contracts/thread-settle";
 import {
   DEFAULT_PROJECT_FORGE_AUTOMATION,
   type ProjectForgeAutomation,
   type ProjectHeldWakeup,
 } from "@pwragent/shared/project-forge-automation";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { type DesktopPwrAgentProfileSummary } from "@pwragent/shared/contracts/settings";
 import { type FederationCapability } from "@pwragent/shared/contracts/federation";
 import {
@@ -35,14 +45,20 @@ import {
 import { type ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { FederationThreadTarget } from "../../chrome/federation-thread-targets";
 import { findPeerCounterpartDirectory, type ProjectIdentity } from "../../../lib/federation-project-match";
+import { resetSubAgentActivityStore } from "../../../lib/sub-agent-activity";
 import type {
   CheckFederationTargetProject,
   FederationProjectDirectory,
 } from "../../chrome/useFederationProjectStates";
 import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
+import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
+import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
+import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
+import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
-import { TOP_DOCK_CLASS, TOP_DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
+import { ThreadMetaChips } from "../ThreadMetaChips";
+import { TOP_DOCK_CLASS, DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
 import { ThreadMaintenanceLauncherContext } from "../../maintenance/thread-maintenance-launcher";
@@ -58,6 +74,7 @@ import {
 } from "../../forge-automation/thread-hands-off";
 import type { Editor } from "@tiptap/react";
 import { ComposerTiptapInput } from "../../composer/ComposerTiptapInput";
+import { ThreadFindBar } from "../../thread-detail/ThreadFindBar";
 import {
   documentTabStops,
   pressEscape,
@@ -767,7 +784,7 @@ describe("Sidebar", () => {
 
       expect(
         screen.getByRole("button", {
-          name: "Show directory threads for PwrAgent",
+          name: "Show unpinned threads for PwrAgent",
         }),
       ).toBeInTheDocument();
       expect(
@@ -927,16 +944,30 @@ describe("Sidebar", () => {
     expect(screen.getByRole("tab", { name: "Attention, 1 active thread, 0 threads to review" })).toBeInTheDocument();
   });
 
+  it("hides child pagers when a typed disconnection has opaque copy", () => {
+    const parent = { source: "codex", id: "parent" } as NavigationThreadSummary;
+    const id = "children:" + navigationIdentityKey({ backend: parent.source, threadId: parent.id });
+    const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } };
+    const state = { ...createNavigationPageState(request), error: "Opaque", errorCode: WireErrorCode.ERR_PEER_DISCONNECTED };
+    const resources = new Map([[id, { id, loading: false, state }]]);
+    const paged = { presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
+      invalidate: vi.fn(), refresh: vi.fn(), loadMore: vi.fn(), rebaseline: vi.fn(), restart: vi.fn(), setVisibleAnchor: vi.fn() };
+    expect(renderSubthreadPages(parent, paged)).toHaveLength(0);
+    expect(renderSubthreadPages(parent, { ...paged, resources: new Map([[id, { id, loading: false,
+      state: { ...state, errorCode: WireErrorCode.ERR_OVERLOADED_BUSY } }]]) })).toHaveLength(1);
+  });
+
   it("leaves an offline peer out of the Drafts lens and reports read failures only as toasts", () => {
     const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } };
     const page = { ...navigationQueryFixture(request, { directories, threads: [] }), nextCursor: "next" };
-    const resource = (id: string, error: string) => ({ id, loading: false,
-      state: { ...createNavigationPageState(request), page, stale: true, error } });
+    const resource = (id: string, error: string, errorCode?: WireErrorCode) => ({ id, loading: false,
+      state: { ...createNavigationPageState(request), page, stale: true, error, errorCode } });
     render(<Sidebar backends={backends} browseMode="drafts" directories={directories}
       threads={[]} inboxThreads={[]} loading={false} creatingThread={undefined}
       selectedItemKey={undefined} onBrowseModeChange={() => undefined}
       onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} onSelectThread={() => undefined}
       pagedNavigation={{ presentationReady: true, resources: new Map([
+        ["drafts:opaque", resource("drafts:opaque", "Opaque", WireErrorCode.ERR_PEER_OFFLINE)],
         ["drafts:peer-offline", resource("drafts:peer-offline", "Federation peer peer-offline is not connected.")],
         ["drafts:peer-broken", resource("drafts:peer-broken", "Navigation owner exploded.")],
       ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
@@ -1058,7 +1089,7 @@ describe("Sidebar", () => {
     expect(onCreateThread).toHaveBeenCalledTimes(1);
   });
 
-  it("describes each thread lens with a custom tooltip and preserves selection", async () => {
+  it("opens each thread lens's card under the switch and preserves selection", async () => {
     stubMacPlatform();
     const onBrowseModeChange = vi.fn();
 
@@ -1082,22 +1113,36 @@ describe("Sidebar", () => {
     const updatedTab = screen.getByRole("tab", { name: "Updated" });
     expect(updatedTab).toHaveAttribute("aria-keyshortcuts", "Meta+Alt+3");
     fireEvent.mouseEnter(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (⌥⌘3)"
-    );
-    fireEvent.mouseLeave(updatedTab);
+    // The same card as Attention's: the name, what the lens lists, and the
+    // way to it. No line of text over the pickers.
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard).toHaveClass("attention-card", "lens-card");
+    expect(updatedCard.querySelector(".attention-card__eyebrow")).toHaveTextContent("Updated");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedTab).toHaveAttribute("aria-describedby", updatedCard.id);
+    fireEvent.click(within(updatedCard).getByRole("button", { name: "Show Updated (⌥⌘3)" }));
+    expect(onBrowseModeChange).toHaveBeenLastCalledWith("inbox");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 
     const createdTab = screen.getByRole("tab", { name: "Created" });
     fireEvent.focus(createdTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Created — all threads, newest created first  (⌥⌘4)"
-    );
+    const createdCard = await screen.findByRole("tooltip");
+    expect(createdCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, newest created first");
+    expect(createdCard.querySelector(".attention-card__footer")).toHaveTextContent("Show Created (⌥⌘4)");
 
-    // Selecting a lens still works and the tooltip dismisses on click.
+    // Selecting a lens still works and the card dismisses on click.
     fireEvent.click(createdTab);
     expect(onBrowseModeChange).toHaveBeenCalledWith("recents");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Directories has the card with its description and no Emoji section.
+    fireEvent.focus(screen.getByRole("tab", { name: "Directories" }));
+    const directoriesCard = await screen.findByRole("tooltip");
+    expect(directoriesCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("Threads grouped by linked Git directory");
+    expect(within(directoriesCard).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
   });
 
   it("disables the thread lenses, but keeps them explainable, when there are no threads", async () => {
@@ -1135,15 +1180,17 @@ describe("Sidebar", () => {
     expect(directoriesTab).not.toHaveAttribute("aria-disabled");
     expect(directoriesTab).toHaveAttribute("aria-selected", "true");
 
+    // Each card keeps its description and says why the lens is off, where
+    // its way to the lens would be.
     const updatedTab = within(tablist).getByRole("tab", { name: "Updated" });
     fireEvent.focus(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (Ctrl+Alt+3)\nNo threads yet"
-    );
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedCard.querySelector(".attention-card__footer")).toHaveTextContent("No threads yet");
+    expect(within(updatedCard).queryByRole("button")).toBeNull();
     fireEvent.blur(updatedTab);
 
-    // Attention hovers a card, not a line of text, so it carries the reason
-    // as the card's footer.
     const attentionTab = within(tablist).getByRole("tab", { name: /^Attention/ });
     fireEvent.focus(attentionTab);
     expect((await screen.findByRole("tooltip")).querySelector(".attention-card__footer"))
@@ -1179,7 +1226,7 @@ describe("Sidebar", () => {
     it("offers Start Chat and Add Project Folder under the empty state", () => {
       const { onCreateThreadWithoutDirectory, onAddProjectDirectory } = renderStartActions();
 
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       const addFolder = screen.getByRole("button", { name: "Add Project Folder" });
       expect(
         screen.getByText("No threads yet.").compareDocumentPosition(startChat)
@@ -1204,7 +1251,7 @@ describe("Sidebar", () => {
       });
 
       const row = screen.getByRole("button", { name: /^Cross-project cleanup/ });
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       expect(row.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(startChat.closest(".sidebar-start-actions")).not.toHaveClass("sidebar-start-actions--lead");
       // In the scrolling lane, so it scrolls with the rows, but not in the
@@ -1219,14 +1266,14 @@ describe("Sidebar", () => {
     it("stays out of the way until a provider can start a chat", () => {
       renderStartActions({ backends: backends.map((backend) => ({ ...backend, available: false })) });
 
-      expect(screen.queryByRole("button", { name: "Start Chat" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New scratch thread" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Add Project Folder" })).not.toBeInTheDocument();
     });
 
     it("waits for the list to load", () => {
       renderStartActions({ loading: true });
 
-      expect(screen.queryByRole("button", { name: "Start Chat" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New scratch thread" })).not.toBeInTheDocument();
     });
 
     it("holds each action while it is already in flight", () => {
@@ -1235,7 +1282,7 @@ describe("Sidebar", () => {
         creatingThread: { backend: "codex", executionMode: "default" },
       });
 
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       const addFolder = screen.getByRole("button", { name: "Adding Project Folder…" });
       for (const button of [startChat, addFolder]) {
         expect(button).toHaveAttribute("aria-disabled", "true");
@@ -1281,7 +1328,7 @@ describe("Sidebar", () => {
     await screen.findByRole("menuitem", { name: "New chat in PwrAgnt" });
 
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "New chat without a directory" })
+      screen.getByRole("menuitem", { name: "New scratch thread" })
     );
     expect(onCreateThreadWithoutDirectory).toHaveBeenCalledTimes(1);
     expect(onCreateThread).not.toHaveBeenCalled();
@@ -1723,6 +1770,17 @@ describe("Sidebar", () => {
     expect(onSetThreadParent).toHaveBeenCalledWith(child, "other", "codex", true);
   });
 
+  it("keeps a peer's promoted unread child when a local same-ID parent is settled", () => {
+    const child: NavigationThreadSummary = { ...sharedThread, id: "peer-child", title: "Peer review",
+      parentThreadId: sharedThread.id, federation: { instanceLabel: "Peer", peerStatus: "connected",
+        ref: { backend: "codex", threadId: "peer-child", target: { scope: "remote", instanceId: "peer" } } } };
+    const localParent = { ...sharedThread, settledAt: 10 };
+    render(<Sidebar backends={backends} browseMode="attention" directories={directories}
+      inboxThreads={[child]} threads={[child, localParent]} loading={false} onSelectThread={() => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    expect(screen.getByRole("button", { name: "Peer review" })).toBeInTheDocument();
+  });
+
   it("does not expose sub-thread disclosure controls for an older remote peer", () => {
     const remoteParent: NavigationThreadSummary = {
       ...sharedThread,
@@ -2097,6 +2155,236 @@ describe("Sidebar", () => {
     delete (window as Window & { pwragent?: unknown }).pwragent;
   });
 
+  it("shows what a working Claude sub-agent is doing, muted under its name, while it works", () => {
+    resetSubAgentActivityStore();
+    let deliver: ((event: AgentEvent) => void) | undefined;
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: {
+        openSubAgentTranscriptWindow: vi.fn(async () => ({ opened: true })),
+        onAgentEvent: (callback: (event: AgentEvent) => void) => {
+          deliver = callback;
+          return () => undefined;
+        },
+      },
+    });
+    const publish = (activities: { monitorId: string; activity: string }[], cleared?: string[]) => act(() => {
+      deliver?.({ backend: "claude", notification: {
+        method: "thread/subAgentActivity/updated",
+        params: { threadId: "thread-claude-parent", activities, ...(cleared ? { cleared } : {}) },
+      } });
+    });
+    const parentThread: NavigationThreadSummary = {
+      ...sharedThread,
+      source: "claude",
+      id: "thread-claude-parent",
+      title: "Audit the router",
+      codexNativeSubAgents: [
+        { threadId: "claude-native:agent-1", title: "Cluster: rules & matching", threadStatus: "active" },
+        { threadId: "claude-native:agent-2", title: "Cluster: browser launch", threadStatus: "idle" },
+      ],
+    };
+    const { container } = render(
+      <Sidebar
+        backends={backends}
+        browseMode="inbox"
+        directories={directories}
+        inboxThreads={[parentThread]}
+        loading={false}
+        selectedItemKey="claude:thread-claude-parent"
+        threads={[parentThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Expand 2 Claude sub-agents for Audit the router" }));
+    expect(container.querySelector(".native-subagents__agent-activity")).toBeNull();
+
+    publish([
+      { monitorId: "claude-native:agent-1", activity: "Reading /Users/operator/repo/src/router/rules.ts" },
+      // A row that is not working shows no line, even one still published.
+      { monitorId: "claude-native:agent-2", activity: "Running npm test" },
+    ]);
+    const working = screen.getByRole("button", { name: "Open transcript for Cluster: rules & matching" });
+    expect(working).toHaveAccessibleDescription("Reading /Users/operator/repo/src/router/rules.ts");
+    // A line naming a path keeps its end whole, and its middle can give way.
+    expect(working.querySelector(".sub-agent-activity__tail")?.textContent).toBe("rc/router/rules.ts");
+    const idle = screen.getByRole("button", { name: "Open transcript for Cluster: browser launch" });
+    expect(idle).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByText("Running npm test")).not.toBeInTheDocument();
+
+    // A cleared line is the sub-agent doing nothing now.
+    publish([], ["claude-native:agent-1", "claude-native:agent-2"]);
+    expect(container.querySelector(".native-subagents__agent-activity")).toBeNull();
+    expect(working).not.toHaveAttribute("aria-describedby");
+
+    resetSubAgentActivityStore();
+    delete (window as Window & { pwragent?: unknown }).pwragent;
+  });
+
+  it("shows a working Codex worker's line, published under its card id", () => {
+    resetSubAgentActivityStore();
+    let deliver: ((event: AgentEvent) => void) | undefined;
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: {
+        openSubAgentTranscriptWindow: vi.fn(async () => ({ opened: true })),
+        onAgentEvent: (callback: (event: AgentEvent) => void) => {
+          deliver = callback;
+          return () => undefined;
+        },
+      },
+    });
+    // A Codex row names the worker thread; its card is `codex-native:<thread>`.
+    const parentThread: NavigationThreadSummary = {
+      ...sharedThread,
+      source: "codex",
+      id: "thread-codex-parent",
+      title: "Inspect the folder",
+      codexNativeSubAgents: [{ threadId: "worker-inspect", title: "folder_inspector", agentNickname: "folder_inspector", threadStatus: "active" }],
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="inbox"
+        directories={directories}
+        inboxThreads={[parentThread]}
+        loading={false}
+        selectedItemKey="codex:thread-codex-parent"
+        threads={[parentThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Expand 1 native Codex sub-agents for Inspect the folder" }));
+    act(() => {
+      deliver?.({ backend: "codex", notification: { method: "thread/subAgentActivity/updated",
+        params: { threadId: "thread-codex-parent", activities: [{ monitorId: "codex-native:worker-inspect", activity: "Reading notes.txt" }] } } });
+    });
+    expect(screen.getByRole("button", { name: "Open transcript for folder_inspector" }))
+      .toHaveAccessibleDescription("Reading notes.txt");
+
+    resetSubAgentActivityStore();
+    delete (window as Window & { pwragent?: unknown }).pwragent;
+  });
+
+  it("shows a nested Antigravity Sub-agents disclosure under a child thread from navigation counts alone", async () => {
+    const parentThread: NavigationThreadSummary = {
+      ...sharedThread,
+      source: "acp:antigravity",
+      id: "thread-ag-parent",
+      title: "Audit transcript & UX",
+    };
+    const childThread = {
+      ...sharedThread,
+      source: "acp:antigravity" as const,
+      id: "thread-ag-child",
+      title: "Audit: Transcript UX & Activity Cards",
+      parentThreadId: "thread-ag-parent",
+      parentThreadBackend: "acp:antigravity" as const,
+      // Paged navigation rows omit `codexNativeSubAgents` until the disclosure
+      // expands and lazy-loads detail, carrying only count + presence.
+      nativeSubAgentGroupPresent: true,
+      nativeSubAgentCount: 2,
+      codexNativeSubAgents: undefined,
+    };
+    const getNavigationSelectedDetail = vi.fn(async () => ({
+      protocol: 2 as const,
+      revision: "rev-ag-1",
+      ref: {
+        backend: "acp:antigravity" as const,
+        threadId: "thread-ag-child",
+      },
+      thread: {
+        ...childThread,
+        codexNativeSubAgents: [
+          {
+            threadId: "acp-native:call_1",
+            title: "PwrAgent Transcript Auditor",
+            agentNickname: "PwrAgent Transcript Auditor",
+            agentRole: "research",
+            threadStatus: "active" as const,
+          },
+          {
+            threadId: "acp-native:call_2",
+            title: "t3code Transcript Auditor",
+            agentNickname: "t3code Transcript Auditor",
+            agentRole: "research",
+            threadStatus: "idle" as const,
+          },
+        ],
+      },
+    }));
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: { getNavigationSelectedDetail },
+    });
+    try {
+      const directory: NavigationDirectorySummary = {
+        ...directories[0]!,
+        threadKeys: [
+          "acp:antigravity:thread-ag-parent",
+          "acp:antigravity:thread-ag-child",
+        ],
+      };
+      const { rerender } = render(
+        <Sidebar
+          backends={backends}
+          browseMode="inbox"
+          directories={[directory]}
+          inboxThreads={[parentThread, childThread]}
+          loading={false}
+          selectedItemKey="acp:antigravity:thread-ag-child"
+          threads={[parentThread, childThread]}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+        />,
+      );
+
+      const toggle = screen.getByRole("button", {
+        name: "Expand 2 Antigravity sub-agents for Audit: Transcript UX & Activity Cards",
+      });
+      fireEvent.click(toggle);
+
+      const workerList = await screen.findByRole("list", {
+        name: "Antigravity sub-agents for Audit: Transcript UX & Activity Cards",
+      });
+      expect(within(workerList).getAllByRole("listitem")).toHaveLength(2);
+      expect(within(workerList).getByText("PwrAgent Transcript Auditor")).toBeInTheDocument();
+      expect(within(workerList).getByText("t3code Transcript Auditor")).toBeInTheDocument();
+      expect(within(workerList).getAllByText("research")).toHaveLength(2);
+      expect(within(workerList).queryByRole("button")).not.toBeInTheDocument();
+
+      // Also verify the Directories lens renders the same nested disclosure on child rows.
+      rerender(
+        <Sidebar
+          backends={backends}
+          browseMode="directories"
+          directories={[directory]}
+          inboxThreads={[parentThread, childThread]}
+          loading={false}
+          selectedItemKey="acp:antigravity:thread-ag-child"
+          threads={[parentThread, childThread]}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+        />,
+      );
+      expect(screen.getByRole("button", {
+        name: "Expand 2 Antigravity sub-agents for Audit: Transcript UX & Activity Cards",
+      })).toBeInTheDocument();
+    } finally {
+      delete (window as Window & { pwragent?: unknown }).pwragent;
+    }
+  });
+
   it("keeps native Codex workers out of directory thread rows", () => {
     const parentThread: NavigationThreadSummary = {
       ...sharedThread,
@@ -2236,7 +2524,7 @@ describe("Sidebar", () => {
     ]);
   });
 
-  it("hides every sub-agent group while the parent's tray is collapsed", () => {
+  it("keeps the parent's sub-agent group while its child threads are folded", () => {
     const collapsedParent: NavigationThreadSummary = {
       ...nativeParentThread,
       subthreadsCollapsed: true,
@@ -2257,10 +2545,12 @@ describe("Sidebar", () => {
       />,
     );
 
-    // A child's group hangs off the child row, so it goes away with the row.
-    // Collapsing must not become a way to reach sub-agents without children.
-    expect(container.querySelector(".subthread-list")).toBeNull();
-    expect(container.querySelectorAll(".native-subagents")).toHaveLength(0);
+    // The fold hides child threads only. The parent's Sub-agents line has its
+    // own disclosure, so folding is not a second way to hide it. A child's
+    // group hangs off the child row, so it goes away with the row.
+    expect(subthreadTrayItems(container)).toEqual([
+      `sub-agents:${threadSummaryIdentityKey(collapsedParent)}`,
+    ]);
     expect(
       screen.queryByRole("button", { name: "Review the rollout" }),
     ).not.toBeInTheDocument();
@@ -2964,7 +3254,7 @@ describe("Sidebar", () => {
     );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" });
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
     expect(row).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(row);
     expect(onCreateSubthread).not.toHaveBeenCalled();
@@ -3004,7 +3294,7 @@ describe("Sidebar", () => {
     );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" });
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
     expect(row).toHaveAttribute("aria-disabled", "true");
     // Only the row's click waits on the check, so the arrows still stop on it.
     for (let step = 0; step < 20 && document.activeElement !== row; step += 1) {
@@ -3136,13 +3426,156 @@ describe("Sidebar", () => {
       />,
     );
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    expect(screen.queryByRole("menuitem", { name: /New Worktree/ })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" })).toBeDisabled();
+    expect(screen.queryByRole("menuitem", { name: /New Workspace/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" })).toBeDisabled();
     await act(async () => { resolveAvailability(available); });
     expect(screen.getByRole("menuitem", {
       name: available ? "Sub-thread in New Worktree" : "Sub-thread in New Workspace",
     })).toBeEnabled();
     expect(readThreadWorktreeAvailability).toHaveBeenCalledWith(localThread);
+  });
+
+  it("keeps Sub-thread in New Worktree label and holds worktree flyout checks while availability is pending", async () => {
+    let resolveAvailability!: (availability: { available: boolean; thread: NavigationThreadSummary }) => void;
+    const readThreadWorktreeAvailability = vi.fn(
+      () => new Promise<{ available: boolean; thread: NavigationThreadSummary }>((resolve) => {
+        resolveAvailability = resolve;
+      }),
+    );
+    const readSubthreadWorktreeBase = vi.fn(async () => ({
+      available: true as const,
+      baseBranch: "main",
+    }));
+    const onCreateSubthread = vi.fn(async () => undefined);
+    const worktreeThread: NavigationThreadSummary = {
+      ...localThread,
+      id: "thread-worktree-menu",
+      title: "Worktree kebab label check",
+      linkedDirectories: [
+        {
+          id: "worktree-pwragent",
+          label: "PwrAgnt",
+          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+          worktreePath: "/Users/fixture-user/.pwragent/worktrees/abc/PwrAgnt",
+          kind: "worktree",
+        },
+      ],
+    };
+    const remoteWorktreeThread: NavigationThreadSummary = {
+      ...worktreeThread,
+      id: "thread-remote-worktree-menu",
+      title: "Remote worktree kebab label check",
+      federation: {
+        ref: {
+          backend: "codex",
+          target: { scope: "remote", instanceId: "studio-work" },
+          threadId: "thread-remote-worktree-menu",
+        },
+        instanceLabel: "Studio Mac / work",
+        peerStatus: "connected",
+        capabilities: ["environment_actions", "launchpad_metadata", "thread_navigation", "turn_control"],
+      },
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="inbox"
+        directories={directories}
+        inboxThreads={[worktreeThread, remoteWorktreeThread]}
+        loading={false}
+        threads={[worktreeThread, remoteWorktreeThread]}
+        localMachineLabel="Harbor Mac"
+        newThreadFederationTargets={[
+          { availability: "available", instanceId: "studio-work", label: "Studio Mac / work" },
+        ]}
+        readThreadWorktreeAvailability={readThreadWorktreeAvailability}
+        readSubthreadWorktreeBase={readSubthreadWorktreeBase}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onCreateSubthread={onCreateSubthread}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+
+    // Local worktree parent: label stays "New Worktree", flyout defers peer checks
+    // and disables the parent row until owner worktree availability resolves.
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Worktree kebab label check" }));
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in Same Worktree" })).toBeEnabled();
+    expect(screen.queryByRole("menuitem", { name: /New Workspace/ })).toBeNull();
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+
+    fireEvent.mouseEnter(row.parentElement!);
+    const flyout = screen.getByRole("menu", { name: "New worktree on" });
+    expect(readSubthreadWorktreeBase).not.toHaveBeenCalled();
+    const pendingMachines = within(flyout).getAllByRole("menuitem");
+    expect(pendingMachines.map((item) => item.textContent)).toEqual([
+      "Harbor MacChecking…",
+      "Studio Mac / workChecking…",
+    ]);
+    expect(pendingMachines[0]).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(pendingMachines[0]!);
+    expect(onCreateSubthread).not.toHaveBeenCalled();
+
+    await act(async () => { resolveAvailability({ available: true, thread: worktreeThread }); });
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" }))
+      .not.toHaveAttribute("aria-disabled", "true");
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledTimes(1);
+    const resolvedMachines = within(flyout).getAllByRole("menuitem");
+    expect(resolvedMachines.map((item) => item.textContent)).toEqual([
+      "Harbor Macfrom codex/thread-centric-uiParent",
+      "Studio Mac / workfrom main",
+    ]);
+    expect(resolvedMachines[0]).not.toHaveAttribute("aria-disabled", "true");
+    await act(async () => { fireEvent.click(resolvedMachines[0]!); });
+    expect(onCreateSubthread).toHaveBeenLastCalledWith(
+      worktreeThread,
+      "new-worktree",
+      { baseBranch: "codex/thread-centric-ui" },
+    );
+
+    // Remote worktree parent: parent machine row also waits on the owner check,
+    // and peer lookup waits for the owner's thread detail (primaryGitRepository).
+    readSubthreadWorktreeBase.mockClear();
+    onCreateSubthread.mockClear();
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Remote worktree kebab label check" }));
+    const remoteRow = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
+    expect(remoteRow).toHaveAttribute("aria-disabled", "true");
+
+    fireEvent.mouseEnter(remoteRow.parentElement!);
+    const remoteFlyout = screen.getByRole("menu", { name: "New worktree on" });
+    expect(readSubthreadWorktreeBase).not.toHaveBeenCalled();
+    const pendingRemoteMachines = within(remoteFlyout).getAllByRole("menuitem");
+    expect(pendingRemoteMachines.map((item) => item.textContent)).toEqual([
+      "Studio Mac / workChecking…",
+      "Harbor MacChecking…",
+    ]);
+    expect(pendingRemoteMachines[0]).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(pendingRemoteMachines[0]!);
+    expect(onCreateSubthread).not.toHaveBeenCalled();
+
+    const repositoryKey = "github.com/fixture/project";
+    await act(async () => {
+      resolveAvailability({
+        available: true,
+        thread: { ...remoteWorktreeThread, primaryGitRepository: repositoryKey },
+      });
+    });
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledTimes(1);
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ repositoryKey }),
+      "codex/thread-centric-ui",
+    );
+    const resolvedRemoteMachines = within(remoteFlyout).getAllByRole("menuitem");
+    expect(resolvedRemoteMachines[0]).not.toHaveAttribute("aria-disabled", "true");
+    await act(async () => { fireEvent.click(resolvedRemoteMachines[0]!); });
+    expect(onCreateSubthread).toHaveBeenLastCalledWith(
+      remoteWorktreeThread,
+      "new-worktree",
+      { instanceId: "studio-work", baseBranch: "codex/thread-centric-ui" },
+    );
   });
 
   it.each([undefined, { currentBranch: "main", worktreeCreationAvailable: false }])(
@@ -3358,6 +3791,7 @@ describe("Sidebar", () => {
 
   it("refreshes profile quotas on hover and focus and updates the open tooltip", async () => {
     const onRefreshRateLimits = vi.fn();
+    const onRequestAntigravityQuota = vi.fn();
     const props = {
       activeProfile: "work",
       backends,
@@ -3371,12 +3805,15 @@ describe("Sidebar", () => {
       onOpenLaunchpad: async () => undefined,
       onSelectThread: () => undefined,
       onRefreshRateLimits,
+      onRequestAntigravityQuota,
     };
     const { rerender } = render(<Sidebar {...props} />);
     const button = screen.getByRole("button", { name: /^Open PwrAgent profile menu: / });
     expect(button).toHaveAccessibleName(`Open PwrAgent profile menu: ${button.textContent}`);
+    expect(onRequestAntigravityQuota).not.toHaveBeenCalled();
     fireEvent.mouseEnter(button);
     expect(onRefreshRateLimits).toHaveBeenCalledTimes(1);
+    expect(onRequestAntigravityQuota).toHaveBeenCalledOnce();
     await screen.findByRole("tooltip");
     rerender(<Sidebar {...props} backends={[{
       ...backends[0]!,
@@ -3387,6 +3824,7 @@ describe("Sidebar", () => {
     fireEvent.mouseLeave(button);
     fireEvent.focus(button);
     expect(onRefreshRateLimits).toHaveBeenCalledTimes(2);
+    expect(onRequestAntigravityQuota).toHaveBeenCalledOnce();
   });
 
   it("shows the active PwrAgent and Codex profiles with account tooltip details", async () => {
@@ -3803,7 +4241,7 @@ describe("Sidebar", () => {
     );
 
     const summary = screen.getByRole("button", {
-      name: /^grok-build, not configured on this instance/,
+      name: /^grok-build, 1, not configured on this instance/,
     });
     expect(summary).toHaveClass("directory-row__summary--unconfigured");
     expect(screen.queryByRole("button", {
@@ -4058,6 +4496,66 @@ describe("Sidebar", () => {
     );
   });
 
+  // WCAG 2.5.3 (Label in Name), checked as axe's `label-content-name-mismatch`
+  // checks it: the header's text nodes joined with nothing between them, split
+  // into words, must appear in its name in order (punctuation is not a word).
+  // The header once read "PwrAgentPaused211" to axe against the name
+  // "PwrAgent, forge activity paused, 2 active threads on this machine, ...".
+  it.each([
+    { paused: false, busy: false },
+    { paused: true, busy: false },
+    { paused: false, busy: true },
+    { paused: true, busy: true },
+  ])("names a directory header with its visible text first (%o)", ({ paused, busy }) => {
+    const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(" ").filter(Boolean);
+    const thread = (id: string, extra: Partial<NavigationThreadSummary>): NavigationThreadSummary => ({
+      ...sharedThread, id, title: id, inbox: { inInbox: false }, threadStatus: "idle", ...extra,
+    });
+    const threads = busy
+      ? [
+        thread("local-a", { threadStatus: "active" }),
+        thread("local-b", { threadStatus: "active" }),
+        thread("peer", { threadStatus: "active", federation: { instanceLabel: "Studio", ref: {
+          backend: "codex", threadId: "peer", target: { scope: "remote", instanceId: "peer-1" },
+        } } }),
+        thread("unread", { inbox: { inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: sharedThread.updatedAt - 1 } }),
+      ]
+      : [thread("quiet", {})];
+    const directory: NavigationDirectorySummary = {
+      ...directories[0]!,
+      threadKeys: threads.map(threadSummaryIdentityKey),
+      ...(paused ? { forgeAutomation: { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true, pausedAt: 1_000 } } : {}),
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="directories"
+        directories={[directory]}
+        inboxThreads={threads}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={undefined}
+        threads={threads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    const header = document.querySelector<HTMLElement>(".directory-row__summary")!;
+    // The cases draw what they claim to, or the oracle checks nothing.
+    expect(header.querySelector(".directory-row__paused") !== null).toBe(paused);
+    expect(header.querySelectorAll(".signal-count")).toHaveLength(busy ? 3 : 0);
+
+    const walker = document.createTreeWalker(header, NodeFilter.SHOW_TEXT);
+    let shown = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) shown += node.nodeValue ?? "";
+    const label = header.getAttribute("aria-label") ?? "";
+    expect(words(label).slice(0, words(shown).length), label).toEqual(words(shown));
+    // A count-free project keeps its bare name, which specs anchor on.
+    if (!paused && !busy) expect(label).toBe(directories[0]!.label);
+  });
+
   it.each([false, true])("matches directory local/remote scanners to Attention (local activity: %s)", async (localActive) => {
     const remote: NavigationThreadSummary = { ...sharedThread, id: "remote", title: "Remote work", threadStatus: "active",
       inbox: { inInbox: false }, federation: { instanceLabel: "Studio", ref: {
@@ -4128,10 +4626,11 @@ describe("Sidebar", () => {
       }),
     );
 
-    const approvalChip = within(threadRow).getByTitle("Waiting for approval");
+    const approvalChip = within(threadRow).getByLabelText("Waiting for approval");
     expect(approvalChip).toHaveTextContent("Waiting for approval");
     expect(approvalChip).not.toHaveTextContent("!");
-    expect(approvalChip).toHaveAttribute("title", "Waiting for approval");
+    // The label says it all; a native title only repeated it over the card.
+    expect(approvalChip).not.toHaveAttribute("title");
   });
 
   it("shows an input-needed chip for threads waiting on user input", () => {
@@ -4160,10 +4659,11 @@ describe("Sidebar", () => {
       }),
     );
 
-    const inputChip = within(threadRow).getByTitle("Input needed");
+    const inputChip = within(threadRow).getByLabelText("Input needed");
     expect(inputChip).toHaveTextContent("Input needed");
     expect(inputChip).not.toHaveTextContent("Approve");
-    expect(inputChip).toHaveAttribute("title", "Input needed");
+    // The label says it all; a native title only repeated it over the card.
+    expect(inputChip).not.toHaveAttribute("title");
   });
 
   describe.each(["local", "remote"] as const)("%s new-thread unread counts", (owner) => {
@@ -4203,7 +4703,7 @@ describe("Sidebar", () => {
         })).toBeInTheDocument();
         if (browseMode === "directories") {
           fireEvent.click(screen.getByRole("button", {
-            name: "PwrAgent, 1 thread to review",
+            name: "PwrAgent, 1, 1 thread to review",
           }));
         }
         const row = threadCard(screen.getByRole("button", { name: thread.title }));
@@ -4449,7 +4949,7 @@ describe("Sidebar", () => {
       expect(review).toHaveAttribute("data-zero", "true");
     });
 
-    it("re-pins the scanner to the shared animation epoch when the count leaves zero", () => {
+    it("re-pins the scanner to the shared animation epoch when the count leaves zero", async () => {
       // Every thinking scanner in the app is pinned to one document-timeline
       // origin on mount (ThinkingScanner.tsx, PR #1187) so no two sweeping
       // bars are ever visibly out of phase. The zero state must therefore be
@@ -4491,6 +4991,7 @@ describe("Sidebar", () => {
         });
 
         const view = render(<Sidebar {...sidebarProps([idle])} />);
+        await Promise.resolve();
 
         const zeroTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(
@@ -4501,6 +5002,7 @@ describe("Sidebar", () => {
 
         // 0 -> 1: the scanner must MOUNT here, which is what runs the sync ref.
         view.rerender(<Sidebar {...sidebarProps([busy])} />);
+        await Promise.resolve();
 
         const liveTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(liveTab.querySelector(".thinking-scanner")).not.toBeNull();
@@ -4872,6 +5374,9 @@ describe("Sidebar", () => {
         );
         const tab = screen.getByRole("tab", { name: /^Attention,/ });
         fireEvent.mouseEnter(tab);
+        // The first card waits out the lens cards' open delay.
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        act(() => vi.advanceTimersByTime(LENS_CARD_HOVER_DELAY_MS));
         const card = screen.getByRole("tooltip");
         // The gap under the tab is part of the card, so the pointer never
         // crosses the project index or thread rows (both card triggers) on
@@ -4927,7 +5432,7 @@ describe("Sidebar", () => {
       expect(within(browseSection).getByText(unreadThread.title)).toBeInTheDocument();
       expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
 
-      fireEvent.mouseEnter(tab);
+      fireEvent.focus(tab);
       const card = screen.getByRole("tooltip");
       expect(within(card).getByRole("button", { name: /To review/ })).toHaveAttribute("aria-current", "true");
       expect(within(card).getByRole("button", { name: /In progress/ })).not.toHaveAttribute("aria-current");
@@ -4941,6 +5446,187 @@ describe("Sidebar", () => {
       onAttentionScopeChange.mockClear();
       fireEvent.click(showAll);
       expect(onAttentionScopeChange).toHaveBeenCalledWith(undefined);
+    });
+
+    it("shows approval, input, question, and failed filters only in the menu when non-zero", () => {
+      const onAttentionScopeChange = vi.fn();
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: allThreads });
+      const withConditionalCounts = {
+        ...baseIndexPage,
+        counts: { ...baseIndexPage.counts, approval: 2, question: 1, failed: 3 },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention" },
+      };
+      const lensPage = navigationQueryFixture(lensRequest, { directories, threads: allThreads });
+      const pagedNav = (indexPage: typeof baseIndexPage) => ({
+        presentationReady: true,
+        resources: new Map([
+          ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: indexPage, stale: false } }],
+          ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPage, stale: false } }],
+        ]),
+        directories: [],
+        selectedDirectoryKeys: undefined,
+        connected: true,
+        invalidate: () => undefined,
+        refresh: async () => undefined,
+        loadMore: async () => undefined,
+        rebaseline: async () => undefined,
+        restart: async () => undefined,
+        setVisibleAnchor: () => undefined,
+      });
+      const { rerender } = render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(baseIndexPage)}
+        />,
+      );
+
+      const tab = screen.getByRole("tab", {
+        name: "Attention, 1 active thread, 1 thread to review",
+      });
+      fireEvent.focus(tab);
+      const emptyCard = screen.getByRole("tooltip");
+      expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Input needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Question")).toBeNull();
+      expect(within(emptyCard).queryByText("Failed")).toBeNull();
+
+      rerender(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(withConditionalCounts)}
+        />,
+      );
+
+      // The tab itself keeps only its in-progress + to-review indicators.
+      expect(tab.textContent).toBe("11");
+      const card = screen.getByRole("tooltip");
+      expect(within(card).getByRole("button", { name: /Approval needed\s*2/ })).toBeInTheDocument();
+      expect(within(card).queryByText("Input needed")).toBeNull();
+      expect(within(card).getByRole("button", { name: /Question\s*1/ })).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: /Failed\s*3/ })).toBeInTheDocument();
+
+      fireEvent.click(within(card).getByRole("button", { name: /Approval needed\s*2/ }));
+      expect(onAttentionScopeChange).toHaveBeenCalledWith("approval");
+    });
+
+    it("keeps idle read threads with pending input or snooze breakthrough in narrowed review list", () => {
+      const now = 10_000;
+      const idlePendingInputThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-pending-input",
+        title: "Idle read thread needing input",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+      };
+      const snoozedQuestionThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-snoozed-question",
+        title: "Snoozed thread with open question",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+        snoozedAt: 5_000,
+        snoozedUntil: now + 60_000,
+        hasOpenQuestion: true,
+      };
+      const reviewThreads = [activeThread, idlePendingInputThread, snoozedQuestionThread];
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention", attention: "review" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: reviewThreads });
+      const inboxEntriesPage = navigationQueryFixture(
+        { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } },
+        { directories, threads: [idlePendingInputThread, snoozedQuestionThread] },
+      );
+      const baseLensPage = navigationQueryFixture(lensRequest, { directories, threads: reviewThreads });
+      const lensPageWithEntrySignals = {
+        ...baseLensPage,
+        counts: { ...baseLensPage.counts, review: 2 },
+        entries: inboxEntriesPage.entries.map((entry) =>
+          entry.row.ref.threadId === idlePendingInputThread.id
+            ? { ...entry, row: { ...entry.row, needsInput: true } }
+            : entry),
+      };
+
+      render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          attentionScope="review"
+          snoozeClockNow={now}
+          directories={directories}
+          inboxThreads={reviewThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={reviewThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{
+            presentationReady: true,
+            resources: new Map([
+              ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: { ...baseIndexPage, counts: { ...baseIndexPage.counts, review: 2 } }, stale: false } }],
+              ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPageWithEntrySignals, stale: false } }],
+            ]),
+            directories: [],
+            selectedDirectoryKeys: undefined,
+            connected: true,
+            invalidate: () => undefined,
+            refresh: async () => undefined,
+            loadMore: async () => undefined,
+            rebaseline: async () => undefined,
+            restart: async () => undefined,
+            setVisibleAnchor: () => undefined,
+          }}
+        />,
+      );
+
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(idlePendingInputThread.title)).toBeInTheDocument();
+      expect(within(browseSection).getByText(snoozedQuestionThread.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
     });
 
     it("re-applies the scope to a page from an owner that predates it", () => {
@@ -5105,6 +5791,361 @@ describe("Sidebar", () => {
     });
   });
 
+  describe("Emoji filter", () => {
+    const eyes = { ...updatedSinceSeenThread, id: "thread-eyes", title: "Eyes thread", reactions: ["👀"] };
+    const fire = { ...sharedThread, id: "thread-fire", title: "Fire thread", threadStatus: "active" as const,
+      inbox: { inInbox: false }, reactions: ["🔥"] };
+    const plain = { ...updatedSinceSeenThread, id: "thread-plain", title: "Plain thread" };
+    const tagged = [eyes, fire, plain];
+    type FilterLens = "attention" | "drafts" | "inbox" | "recents";
+    // An owner that predates the filter ignores `reactions` and answers with
+    // the whole lens and no counts, which is what the fixture does.
+    type FilteredProps = {
+      browseMode?: FilterLens | "directories";
+      threads?: NavigationThreadSummary[];
+      filter?: NavigationReactionFilter;
+      onChange?: (lens: FilterLens, filter: NavigationReactionFilter | undefined) => void;
+      onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
+      attentionReactionFacets?: NavigationReactionFacet[];
+      lensReactionFacets?: NavigationReactionFacet[];
+      truncatedIds?: string[];
+      /** Threads holding an unsent draft: read as Drafts' rows, on its lens or off it. */
+      draftIds?: string[];
+    };
+    // Every call reads fresh pages, as each owner read does.
+    const filteredSidebar = (props: FilteredProps) => {
+      const browseMode = props.browseMode ?? "attention";
+      const threads = props.threads ?? tagged;
+      const population = { directories, threads };
+      const resources = new Map<string, NavigationWindowResource>();
+      const add = (id: string, query: NavigationQueryRequest["query"], extra: Partial<NavigationQueryPage> = {}) => {
+        const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query };
+        const page = navigationQueryFixture(request, population);
+        resources.set(id, { id, loading: false, state: { ...createNavigationPageState(request), stale: false, page: {
+          ...page, ...extra,
+          entries: page.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
+            ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry),
+        } } });
+      };
+      add("directory-index", { kind: "directory-index" }, {
+        ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}),
+        ...(props.lensReactionFacets ? { lensReactionFacets: props.lensReactionFacets } : {}),
+      });
+      if (browseMode === "attention") add("lens", { kind: "lens", lens: "attention" });
+      if (browseMode === "inbox" || browseMode === "recents") {
+        add(PINNED_GROUP_RESOURCE_ID, { kind: "lens", lens: browseMode, roots: "pinned" });
+        add("lens", { kind: "lens", lens: browseMode, roots: "unpinned" });
+      }
+      const draftIds = props.draftIds ?? [];
+      if (draftIds.length) {
+        add(browseMode === "drafts" ? "drafts:0" : `${DRAFT_REACTIONS_RESOURCE_PREFIX}0`, { kind: "exact",
+          identities: draftIds.map((threadId) => ({ backend: "codex" as const, threadId })), includeAncestry: true, settled: "exclude" });
+      }
+      return (
+        <Sidebar
+          backends={backends}
+          browseMode={browseMode}
+          directories={directories}
+          draftThreadKeys={Object.fromEntries(draftIds.map((id) => [`codex:${id}`, true]))}
+          inboxThreads={threads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={threads}
+          reactionFilter={props.filter}
+          onReactionFilterChange={props.onChange ?? (() => undefined)}
+          onAttentionScopeChange={props.onAttentionScopeChange ?? (() => undefined)}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{ presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
+            invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
+            rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
+        />
+      );
+    };
+    const renderFiltered = (props: FilteredProps) => render(filteredSidebar(props));
+    // Focus opens a lens card at once; the pointer waits out its delay
+    // (`lens-card-hover.test.tsx`).
+    const openCard = (tab: RegExp = /^Attention,/) => {
+      fireEvent.focus(screen.getByRole("tab", { name: tab }));
+      return screen.getByRole("tooltip");
+    };
+    const emojiSection = (card: HTMLElement) => within(card).getByRole("group", { name: "Filter by emoji" });
+    const chipIn = (container: HTMLElement, emoji: string) => within(container)
+      .getByRole("button", { name: new RegExp(`^${emoji}:`) });
+    const chipFaces = (card: HTMLElement) => within(emojiSection(card)).getAllByRole("button")
+      .map((button) => button.textContent);
+    const browseSection = () => screen.getByRole("region", { name: "Thread browser" });
+    const shownTitles = (threads: readonly { title: string }[]) => threads
+      .filter((thread) => within(browseSection()).queryByText(thread.title) !== null).map((thread) => thread.title);
+
+    it("offers the emoji on the Attention card and nowhere else while nothing is selected", () => {
+      renderFiltered({});
+      // No strip in the list: the filter lives on the card.
+      expect(screen.queryByTestId("emoji-filter")).toBeNull();
+      const card = emojiSection(openCard());
+      expect(chipIn(card, "👀")).toHaveAccessibleName("👀: 1 thread, not filtered. Click to show only these.");
+      expect(chipIn(card, "🔥")).toHaveAttribute("tabindex", "-1");
+    });
+
+    it("cycles a chip on the card, adds includes with OR, keeps the card open, and clears", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["👀"] }, onChange });
+      const card = openCard();
+      fireEvent.click(chipIn(card, "🔥"));
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["👀", "🔥"] });
+      // A chip press keeps focus on the tab, and the card stays up.
+      expect(fireEvent.mouseDown(chipIn(card, "👀"))).toBe(false);
+      fireEvent.click(chipIn(card, "👀"));
+      expect(onChange).toHaveBeenLastCalledWith("attention", { exclude: ["👀"] });
+      expect(screen.getByRole("tooltip")).toBe(card);
+      fireEvent.click(within(card).getByRole("button", { name: "Clear" }));
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
+    });
+
+    it("lists only the selection, re-applied to an older owner's page, with the line over the list", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["👀"] }, onChange });
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
+      expect(screen.getByRole("tab", { name: /^Attention,/ })).toHaveAccessibleName(/filtered by emoji$/);
+      // The line over the list is the keyboard's way to the filter.
+      const line = screen.getByRole("group", { name: "Emoji filter" });
+      expect(chipIn(line, "👀")).toHaveAccessibleName("👀: 1 thread, showing only these. Click to hide these instead.");
+      expect(chipIn(line, "👀")).not.toHaveAttribute("tabindex");
+      expect(within(line).queryByRole("button", { name: /^🔥:/ })).toBeNull();
+      fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
+    });
+
+    it("shows the owner's counts on the card from any lens, and Show All Attention drops the selection", () => {
+      const onChange = vi.fn();
+      const onAttentionScopeChange = vi.fn();
+      renderFiltered({ browseMode: "inbox", attentionReactionFacets: [{ emoji: "🔥", count: 9 }, { emoji: "👀", count: 4 }],
+        onChange, onAttentionScopeChange });
+      const card = openCard();
+      expect(chipFaces(card)).toEqual(["🔥9", "👀4"]);
+      fireEvent.click(chipIn(card, "🔥"));
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["🔥"] });
+      cleanup();
+      renderFiltered({ filter: { include: ["🔥"] }, onChange, onAttentionScopeChange });
+      fireEvent.click(within(openCard()).getByRole("button", { name: /Show All Attention/ }));
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
+      expect(onAttentionScopeChange).toHaveBeenLastCalledWith(undefined);
+    });
+
+    it("keeps a chip for a selected emoji no thread carries, and offers Clear when nothing matches", () => {
+      const onChange = vi.fn();
+      renderFiltered({ filter: { include: ["🧊"] }, onChange });
+      expect(chipIn(screen.getByRole("group", { name: "Emoji filter" }), "🧊")).toHaveTextContent("🧊0");
+      expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      const clears = within(browseSection()).getAllByRole("button", { name: "Clear" });
+      fireEvent.click(clears.at(-1)!);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
+    });
+
+    it("keeps a row the owner matched when its reaction list was cut short", () => {
+      // The owner saw all of this thread's emoji; the row carries only the
+      // first ones, so the viewer cannot overrule the owner on it.
+      renderFiltered({ filter: { include: ["🧊"] }, truncatedIds: [eyes.id] });
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
+    });
+
+    // The promise, whatever the older owner's page holds: every lens member
+    // the chips admit is drawn, and nothing else is drawn except the subtree
+    // of an admitted thread, which its tray carries as context (as the tray's
+    // own unfiltered children read does on a current owner). A sub-thread
+    // whose parent the viewer filters away must still be drawn: filed under
+    // that parent's tray it would never render. Updated draws its Pinned group
+    // and its list; Drafts' members are its drafts, so a thread without one
+    // is never admitted. Rendered, so few runs; widen locally.
+    it("draws every admitted thread, and others only inside an admitted thread's tray", () => {
+      const EMOJI = ["👀", "🔥"] as const;
+      const node = fc.record({
+        reactions: fc.uniqueArray(fc.constantFrom(...EMOJI), { maxLength: 2 }),
+        parent: fc.option(fc.nat({ max: 3 }), { nil: undefined }),
+        pinned: fc.boolean(),
+        draft: fc.boolean(),
+      });
+      const selection = fc.constantFrom<NavigationReactionFilter>({ include: ["👀"] }, { exclude: ["👀"] }, { include: ["👀", "🔥"] });
+      const lens = fc.constantFrom<FilterLens>("attention", "inbox", "drafts");
+      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, lens, (nodes, filter, browseMode) => {
+        cleanup();
+        const threads = nodes.map((spec, index) => ({
+          ...updatedSinceSeenThread, id: `thread-m${index}`, title: `Model thread ${index}`,
+          ...(spec.reactions.length ? { reactions: spec.reactions } : {}),
+          ...(browseMode === "inbox" && spec.pinned ? { pinnedRank: `r${index}` } : {}),
+          ...(spec.parent !== undefined && spec.parent < index
+            ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
+        }));
+        const drafted = new Set(threads.filter((_, index) => nodes[index]!.draft).map((thread) => thread.id));
+        renderFiltered({ browseMode, threads, filter, draftIds: browseMode === "drafts" ? [...drafted] : undefined });
+        const admits = (thread: (typeof threads)[number]) => {
+          const carried: readonly string[] = thread.reactions ?? [];
+          return (browseMode !== "drafts" || drafted.has(thread.id))
+            && !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
+            && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        };
+        const shown = new Set(threads.filter((thread) => within(browseSection()).queryByText(thread.title) !== null)
+          .map((thread) => thread.id));
+        const byId = new Map(threads.map((thread) => [thread.id, thread]));
+        const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
+          const parent = "parentThreadId" in thread ? byId.get(thread.parentThreadId as string) : undefined;
+          return Boolean(parent && (admits(parent) || admittedAncestor(parent)));
+        };
+        expect({
+          browseMode,
+          hidden: threads.filter((thread) => admits(thread) && !shown.has(thread.id)).map((thread) => thread.id),
+          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread) && !admittedAncestor(thread))
+            .map((thread) => thread.id),
+        }).toEqual({ browseMode, hidden: [], stray: [] });
+      }), { numRuns: 5 });
+    });
+
+    it("draws a sub-thread whose parent the viewer's filter hides", () => {
+      // Shrunk counterexample: with "hide 👀", an older owner's page files the
+      // emoji-less child under its 👀 parent; once the viewer dropped the
+      // parent, the child had no tray to render in and vanished.
+      const parent = { ...updatedSinceSeenThread, id: "thread-p", title: "Tagged parent", reactions: ["👀"] };
+      const child = { ...updatedSinceSeenThread, id: "thread-c", title: "Untagged child",
+        parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      renderFiltered({ threads: [parent, child, plain], filter: { exclude: ["👀"] } });
+      expect(shownTitles([parent, child, plain])).toEqual([child.title, plain.title]);
+    });
+
+    it("adds no emoji section to the card while no Attention thread has an emoji", () => {
+      renderFiltered({ threads: [plain] });
+      expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
+    });
+
+    // Each owner read hands the sidebar new page objects, though most change
+    // nothing a card shows. An open card is rebuilt and pushed into its
+    // portal only when its own content moves.
+    it.each(["Attention", "Drafts", "Updated", "Created", "Directories"])(
+      "pushes nothing into the open %s card while equal pages arrive", (name) => {
+        const threads = [...tagged, { ...plain, id: "thread-drafted", title: "Drafted", reactions: ["🧊"] }];
+        const props: FilteredProps = { browseMode: "inbox", threads, draftIds: ["thread-drafted"],
+          attentionReactionFacets: [{ emoji: "🔥", count: 1 }], lensReactionFacets: [{ emoji: "👀", count: 1 }] };
+        const { rerender } = render(filteredSidebar(props));
+        openCard(new RegExp(`^${name}`));
+        const before = snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]!;
+        for (let read = 0; read < 10; read++) {
+          rerender(filteredSidebar({ ...props, attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+            lensReactionFacets: [{ emoji: "👀", count: 1 }] }));
+        }
+        expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(0);
+        // A count that moves is pushed once.
+        if (name === "Updated" || name === "Created") {
+          rerender(filteredSidebar({ ...props, lensReactionFacets: [{ emoji: "👀", count: 2 }] }));
+          expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(1);
+        }
+      },
+    );
+
+    describe("Updated and Created", () => {
+      it("offer the owner's shared counts on both cards, from any lens", () => {
+        renderFiltered({ attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+          lensReactionFacets: [{ emoji: "👀", count: 7 }, { emoji: "🔥", count: 3 }] });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀7", "🔥3"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀7", "🔥3"]);
+        // Attention's card keeps its own counts.
+        expect(chipFaces(openCard())).toEqual(["🔥1"]);
+      });
+
+      it("count the loaded list when the owner sends no counts", () => {
+        renderFiltered({ browseMode: "inbox" });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀1", "🔥1"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀1", "🔥1"]);
+      });
+
+      it("open their own lens from a chip on another lens, leaving the card up", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", filter: { include: ["👀"] }, onChange,
+          lensReactionFacets: [{ emoji: "👀", count: 1 }, { emoji: "🔥", count: 1 }] });
+        // The selection is Updated's: Created's card shows it on no chip.
+        const created = openCard(/^Created/);
+        expect(chipIn(created, "👀")).toHaveAttribute("data-emoji-filter-state", "neutral");
+        expect(within(created).queryByRole("button", { name: "Clear" })).toBeNull();
+        fireEvent.click(chipIn(created, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(created);
+        // On its own card, the chips cycle the selection in place.
+        const updated = openCard(/^Updated/);
+        expect(chipIn(updated, "👀")).toHaveAttribute("data-emoji-filter-state", "include");
+        fireEvent.click(chipIn(updated, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { exclude: ["👀"] });
+        fireEvent.click(chipIn(updated, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { include: ["👀", "🔥"] });
+      });
+
+      it("filter the Pinned group and the list, with the line over the list", () => {
+        const onChange = vi.fn();
+        const pinnedEyes = { ...eyes, id: "thread-pin-eyes", title: "Pinned eyes", pinnedRank: "a" };
+        const pinnedPlain = { ...plain, id: "thread-pin-plain", title: "Pinned plain", pinnedRank: "b" };
+        const threads = [pinnedEyes, pinnedPlain, ...tagged];
+        renderFiltered({ browseMode: "recents", threads, filter: { include: ["👀"] }, onChange });
+        expect(shownTitles(threads)).toEqual([pinnedEyes.title, eyes.title]);
+        expect(screen.getByRole("tab", { name: /^Created/ })).toHaveAccessibleName("Created, filtered by emoji");
+        const line = screen.getByRole("group", { name: "Emoji filter" });
+        expect(chipIn(line, "👀")).toHaveTextContent("👀2");
+        fireEvent.click(chipIn(line, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { exclude: ["👀"] });
+        fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
+        expect(onChange).toHaveBeenLastCalledWith("recents", undefined);
+        cleanup();
+        renderFiltered({ browseMode: "recents", threads, filter: { exclude: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([pinnedPlain.title, fire.title, plain.title]);
+      });
+    });
+
+    describe("Drafts", () => {
+      // A drafted sub-thread under a parent with no draft of its own: the
+      // Drafts lens draws the parent for context.
+      const parent = { ...sharedThread, id: "thread-draft-parent", title: "Context parent", inbox: { inInbox: false },
+        reactions: ["👀"] };
+      const drafted = { ...sharedThread, id: "thread-draft-child", title: "Drafted child", inbox: { inInbox: false },
+        reactions: ["🔥"], parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      const draftedPlain = { ...plain, id: "thread-draft-plain", title: "Drafted plain", inbox: { inInbox: false } };
+      const threads = [parent, drafted, draftedPlain, eyes];
+      const draftIds = [drafted.id, draftedPlain.id];
+
+      it("count the drafted threads and their emoji on the card, from any lens", () => {
+        renderFiltered({ browseMode: "inbox", threads, draftIds });
+        const card = openCard(/^Drafts/);
+        expect(card.querySelector(".attention-card__caption"))
+          .toHaveTextContent("Threads with a reply you started and never sent");
+        expect(within(card).getByText("Threads with unsent drafts").closest(".attention-card__row"))
+          .toHaveTextContent("Threads with unsent drafts2");
+        // Only drafts count: not the parent drawn for context, nor any other thread.
+        expect(chipFaces(card)).toEqual(["🔥1"]);
+      });
+
+      it("open Drafts from a chip on its card", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", threads, draftIds, onChange });
+        const card = openCard(/^Drafts/);
+        fireEvent.click(chipIn(card, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("drafts", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(card);
+      });
+
+      it("list only the drafts the selection admits, each as its own row", () => {
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([drafted.title]);
+        expect(screen.getByRole("group", { name: "Emoji filter" })).toBeInTheDocument();
+        cleanup();
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { exclude: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([draftedPlain.title]);
+        cleanup();
+        // The parent's emoji is no draft's, so it matches nothing here.
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([]);
+        expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      });
+    });
+  });
+
   describe("Drafts lens", () => {
     const draftThread = {
       ...sharedThread,
@@ -5146,6 +6187,15 @@ describe("Sidebar", () => {
           onSelectThread={() => undefined}
         />,
       );
+
+    it("explains where a filed unsent draft can be resumed", () => {
+      render(<Sidebar backends={backends} browseMode="drafts" directories={directories} draftThreadKeys={draftThreadKeys}
+        inboxThreads={[]} threads={[{ ...draftThread, settledAt: 1 }]} loading={false}
+        onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined} onSelectThread={() => undefined} />);
+      expect(screen.getByRole("tab", { name: "Drafts, 1 thread with an unsent draft" })).toBeInTheDocument();
+      expect(screen.getByText(/under Settled in its project to resume its draft/)).toBeInTheDocument();
+    });
 
     it("lists only threads holding unsent composer text", () => {
       renderDrafts();
@@ -5201,13 +6251,13 @@ describe("Sidebar", () => {
       expect(onBrowseModeChange).toHaveBeenCalledWith("drafts");
     });
 
-    it("explains the lens in its tooltip, including the count", async () => {
+    it("explains the lens in its card, including the count", async () => {
       renderDrafts();
 
       fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Drafts,/ }));
       expect((await screen.findByRole("tooltip")).textContent).toBe(
-        "Drafts — threads with a reply you started and never sent  (Ctrl+Alt+2)"
-          + "\n1 thread with an unsent draft",
+        "DraftsThreads with a reply you started and never sent"
+          + "Threads with unsent drafts1Show Drafts  (Ctrl+Alt+2)",
       );
     });
 
@@ -5430,7 +6480,84 @@ describe("Sidebar", () => {
     expect(onArchiveThread).toHaveBeenCalledWith(sharedThread);
   });
 
-  it("asks for composer focus only after a real mouse press on the row", () => {
+  it("requests composer focus on Escape from the open thread row", async () => {
+    const onRequestComposerFocus = vi.fn();
+    const onSelectThread = vi.fn();
+    const otherThread = { ...sharedThread, id: "thread-2", title: "Other thread" };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[sharedThread, otherThread]}
+        loading={false}
+        selectedItemKey="codex:thread-1"
+        threads={[sharedThread, otherThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onRequestComposerFocus={onRequestComposerFocus}
+        onSelectThread={onSelectThread}
+      />,
+    );
+    const otherRow = screen.getByRole("button", { name: otherThread.title });
+    otherRow.focus();
+    fireEvent.keyDown(otherRow, { key: "Escape" });
+
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    openRow.focus();
+    fireEvent.keyDown(openRow, { key: "Escape", shiftKey: true });
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    await waitFor(() => expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow));
+    expect(onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("dismisses Find before Escape can hand off the open row's focus", () => {
+    const onRequestComposerFocus = vi.fn();
+    function SidebarWithFind() {
+      const transcriptRef = useRef<HTMLDivElement>(null);
+      const [findOpen, setFindOpen] = useState(true);
+      return (
+        <>
+          <Sidebar
+            backends={backends}
+            browseMode="recents"
+            directories={directories}
+            inboxThreads={[sharedThread]}
+            loading={false}
+            selectedItemKey="codex:thread-1"
+            threads={[sharedThread]}
+            onBrowseModeChange={() => undefined}
+            onCreateThread={async () => undefined}
+            onOpenLaunchpad={async () => undefined}
+            onRequestComposerFocus={onRequestComposerFocus}
+            onSelectThread={() => undefined}
+          />
+          <div ref={transcriptRef} />
+          {findOpen && <ThreadFindBar containerRef={transcriptRef} onClose={() => setFindOpen(false)} />}
+        </>
+      );
+    }
+    render(<SidebarWithFind />);
+    const find = screen.getByRole("search", { name: "Find in thread" });
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(find).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow);
+  });
+
+  it("asks for composer focus on selection only after a real mouse press on the row", () => {
     const onSelectThread = vi.fn();
     render(
       <Sidebar
@@ -5676,6 +6803,100 @@ describe("Sidebar", () => {
     expect(onArchiveThread.mock.calls).toEqual([[target], [added]]);
   });
 
+  it("settles a selection beside its Archive, a tray once, and skips a working thread", async () => {
+    // A selection offered Archive and Unlink but no Settle.
+    const [parent, child, root, busy] = ["Parent", "Child", "Root", "Busy"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title, updatedAt: sharedThread.updatedAt - index,
+      inbox: { inInbox: false },
+    })) as [NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary];
+    const threads = [parent, { ...child, parentThreadId: parent.id }, root, { ...busy, threadStatus: "active" as const }];
+    const refused = new Set<string>();
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary, _settled: boolean, _options?: { keepError?: boolean },
+    ) => ({ backend: thread.source, threadId: thread.id,
+      ...(refused.has(thread.id) ? { refusal: "subthread-working" as const } : { settledAt: 5 }) }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    for (const title of ["Parent", "Child", "Root", "Busy"]) fireEvent.click(row(title), { metaKey: true });
+    fireEvent.contextMenu(row("Root"));
+    const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
+    const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
+    // The child goes with its parent's tray and counts toward the label; the
+    // working thread stays out of both Settle and Archive.
+    expect(shape).toContainEqual(["Settle 3 Threads", "Archive 3 Threads"]);
+    expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
+    expect(within(menu).getByRole("menuitem", { name: "Settle 3 Threads. Skips 1 thread working" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
+    // Only the first request clears the last settle notice, so a refusal of
+    // the parent stays shown while the rest settle.
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled, options]) => [thread.id, settled, options]))
+      .toEqual([[parent.id, true, undefined], [root.id, true, { keepError: true }]]);
+
+    // The owner checks sub-threads this window has not loaded. Refused, the
+    // parent's tray stays out, so the child it held back settles on its own.
+    onSetThreadSettled.mockClear();
+    refused.add(parent.id);
+    fireEvent.contextMenu(row("Root"));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread]) => thread.id)).toEqual([parent.id, child.id, root.id]);
+  });
+
+  it("counts selected sub-threads in the bulk Unsettle label while unsettling only the settled parent", async () => {
+    const parent: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-parent",
+      title: "Settled Parent",
+      updatedAt: sharedThread.updatedAt,
+      settledAt: 1_000,
+      subthreadsCollapsed: false,
+      inbox: { inInbox: false },
+    };
+    const child: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-child",
+      title: "Tray Child",
+      updatedAt: sharedThread.updatedAt - 1,
+      parentThreadId: parent.id,
+      settledAt: parent.settledAt,
+      inbox: { inInbox: false },
+    };
+    const threads = [parent, child];
+    const project: NavigationDirectorySummary = { ...directories[0]!,
+      threadKeys: threads.map((row) => `${row.source}:${row.id}`), settledCollapsed: false };
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary,
+      _settled: boolean,
+    ) => ({
+      backend: thread.source,
+      threadId: thread.id,
+    }));
+    render(<Sidebar backends={backends} browseMode="directories"
+      directories={[project]}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.click(screen.getByRole("button", { name: "PwrAgent" }));
+    fireEvent.click(row("Settled Parent"), { metaKey: true });
+    fireEvent.click(row("Tray Child"), { metaKey: true });
+    fireEvent.contextMenu(row("Tray Child"));
+    const menu = screen.getByRole("menu", { name: "Actions for 2 threads selected" });
+    expect(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [thread.id, settled]))
+      .toEqual([[parent.id, false]]);
+  });
+
   it("limits each batch action to its compatible thread subset", async () => {
     const onSetThreadParent = vi.fn(async () => undefined);
     const onSetThreadPin = vi.fn(async () => undefined);
@@ -5901,6 +7122,28 @@ describe("Sidebar", () => {
     expect(onArchiveDirectories).toHaveBeenCalledWith(projects.map((project) => project.key));
   });
 
+  it("sets Archive apart from Mark Read in a menu for several projects", () => {
+    // Archive's separator waited for a path or forge section, which a menu
+    // for several projects has neither of: it ran into Mark Read.
+    const projects = [0, 1].map((index) => ({ ...directories[0]!,
+      key: `directory:/project-${index}`, label: `Project ${index}`, path: `/project-${index}`, threadKeys: [],
+    }));
+    render(<Sidebar backends={backends} browseMode="directories" directories={projects}
+      inboxThreads={[]} threads={[]} loading={false} onArchiveDirectories={async () => undefined}
+      onMarkDirectoriesSeen={async () => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+      onOpenLaunchpad={async () => undefined}
+      onSelectThread={() => undefined} />);
+    const first = screen.getByRole("button", { name: "Project 0" });
+    const last = screen.getByRole("button", { name: "Project 1" });
+    fireEvent.click(first, { metaKey: true });
+    fireEvent.click(last, { shiftKey: true });
+    fireEvent.contextMenu(last);
+    const shape = [...screen.getByRole("menu").children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.textContent).join(", "));
+    expect(shape).toEqual(["Mark Read", "|", "Archive Threads and Remove Projects"]);
+  });
+
   it("offers Clean Up Project for one local project and opens maintenance scoped to its path", () => {
     const openThreadMaintenance = vi.fn();
     const projects = [0, 1].map((index) => ({ ...directories[0]!,
@@ -6041,10 +7284,10 @@ describe("Sidebar", () => {
       return summary;
     };
     const firstSummary = getDirectorySummary(
-      "Directory first, 2 threads to review",
+      "Directory first, 2, 2 threads to review",
     );
     const middleSummary = getDirectorySummary(
-      "Directory middle, 2 threads to review",
+      "Directory middle, 2, 2 threads to review",
     );
     const lastSummary = getDirectorySummary("Directory last");
 
@@ -6129,16 +7372,119 @@ describe("Sidebar", () => {
     const sections = [...menu.children].filter((child) =>
       child.classList.contains("thread-context-menu__section"),
     );
-    expect(sections).toHaveLength(4);
+    expect(sections).toHaveLength(5);
     expect(sections[0]).toHaveTextContent("Pinned");
-    expect(sections[1]).toHaveTextContent("Sub-thread in Same Worktree");
-    expect(sections[1]).toHaveTextContent("Fork into New Worktree");
-    expect(sections[2]).toHaveTextContent("Move Up");
-    expect(sections[2]).toHaveTextContent("Archive Thread");
-    expect(sections[3]).toHaveTextContent("Copy Thread Link");
+    // Archive puts a finished thread away, as Settle does, so it leads the
+    // actions below the pin items instead of closing the management ones.
+    expect(sections[1]).toHaveTextContent("Archive Thread");
+    expect(sections[2]).toHaveTextContent("Sub-thread in Same Worktree");
+    expect(sections[2]).toHaveTextContent("Fork into New Worktree");
+    expect(sections[3]).toHaveTextContent("Move Up");
+    expect(sections[3]).not.toHaveTextContent("Archive Thread");
+    expect(sections[4]).toHaveTextContent("Copy Thread Link");
     expect(
       menu.querySelectorAll(".thread-context-menu__separator"),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
+  });
+
+  it("holds Archive back from a busy thread in its menu, its shortcut and a selection, as Settle does", async () => {
+    // Oracle: a thread is busy while a turn runs, a sub-agent or background
+    // task works, or a send waits in its queue. Each flag alone, then all.
+    const queued = [{ queueEntryId: "q1", origin: "manual" as const, displayText: "hi", createdAt: 1, position: 0 }];
+    const work: Array<[string, Partial<NavigationThreadSummary>]> = [
+      ["Idle", {}],
+      ["Turn", { threadStatus: "active" }],
+      ["SubAgent", { hasActiveSubAgent: true }],
+      ["Background", { hasBackgroundTasks: true }],
+      ["Queued", { queuedTurns: queued }],
+      ["Everything", { threadStatus: "active", hasActiveSubAgent: true, hasBackgroundTasks: true, queuedTurns: queued }],
+    ];
+    const busy = (state: Partial<NavigationThreadSummary>): boolean =>
+      state.threadStatus === "active"
+      || state.hasActiveSubAgent === true
+      || state.hasBackgroundTasks === true
+      || (state.queuedTurns?.length ?? 0) > 0;
+    // Each root stands alone; each parent is idle and holds one child in that state.
+    const roots: NavigationThreadSummary[] = work.map(([name, state], index) => ({
+      ...sharedThread, id: `root-${index}`, title: `Root ${name}`, updatedAt: sharedThread.updatedAt - index, ...state,
+    }));
+    const parents: NavigationThreadSummary[] = work.map(([name], index) => ({
+      ...sharedThread, id: `parent-${index}`, title: `Parent ${name}`, updatedAt: sharedThread.updatedAt - 100 - 2 * index,
+    }));
+    const children: NavigationThreadSummary[] = work.map(([name, state], index) => ({
+      ...sharedThread, id: `child-${index}`, title: `Child ${name}`, parentThreadId: `parent-${index}`,
+      updatedAt: sharedThread.updatedAt - 101 - 2 * index, ...state,
+    }));
+    const onArchiveThread = vi.fn(async (_thread: NavigationThreadSummary, _options?: unknown) => undefined);
+    // The list pages after 14 rows, so the roots and the groups render apart.
+    const renderThreads = (threads: NavigationThreadSummary[]) => render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={threads}
+        loading={false}
+        threads={threads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onArchiveThread={onArchiveThread}
+      />,
+    );
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    const menuItem = (label: string) => within(screen.getByRole("menu")).getAllByRole("menuitem")
+      .find((item) => item.querySelector("span")?.textContent === label)!;
+    const archivedIds = () => onArchiveThread.mock.calls.map(([thread]) => thread.id);
+    const chooseFromMenu = async (title: string, label: string, expectBusy: boolean) => {
+      onArchiveThread.mockClear();
+      fireEvent.contextMenu(row(title));
+      const item = menuItem(label);
+      expect({ title, label, disabled: item.getAttribute("aria-disabled") === "true" })
+        .toEqual({ title, label, disabled: expectBusy });
+      await act(async () => { fireEvent.click(item); });
+      if (screen.queryByRole("menu")) fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    };
+
+    const rootsView = renderThreads(roots);
+    for (const [index, [, state]] of work.entries()) {
+      await chooseFromMenu(roots[index]!.title, "Archive Thread", busy(state));
+      expect(archivedIds()).toEqual(busy(state) ? [] : [roots[index]!.id]);
+    }
+    for (const index of work.keys()) {
+      onArchiveThread.mockClear();
+      const target = row(roots[index]!.title);
+      target.focus();
+      await act(async () => {
+        target.dispatchEvent(new KeyboardEvent("keydown", {
+          bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", ctrlKey: true, shiftKey: true,
+        }));
+      });
+      // A busy thread alone still goes to the archive, whose refusal tells
+      // the operator why nothing happened; the shortcut is never silent.
+      expect({ title: roots[index]!.title, archived: archivedIds() })
+        .toEqual({ title: roots[index]!.title, archived: [roots[index]!.id] });
+    }
+
+    onArchiveThread.mockClear();
+    for (const root of roots) fireEvent.click(row(root.title), { metaKey: true });
+    fireEvent.contextMenu(row(roots[0]!.title));
+    const idleRoots = roots.filter((_root, index) => !busy(work[index]![1]));
+    const bulkLabel = `Archive ${idleRoots.length} Thread${idleRoots.length === 1 ? "" : "s"}`;
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: bulkLabel }));
+    });
+    expect(archivedIds().sort()).toEqual(idleRoots.map((root) => root.id).sort());
+    rootsView.unmount();
+
+    renderThreads([...parents, ...children]);
+    for (const [index, [, state]] of work.entries()) {
+      // Archiving only the parent leaves the child working where it is.
+      await chooseFromMenu(parents[index]!.title, "Archive Thread Only", false);
+      expect(archivedIds()).toEqual([parents[index]!.id]);
+      await chooseFromMenu(parents[index]!.title, "Archive Thread + Sub-Threads", busy(state));
+      expect(archivedIds()).toEqual(busy(state) ? [] : [parents[index]!.id]);
+    }
   });
 
   it("splits parent archive actions between ungrouping children and archiving the group", async () => {
@@ -6333,7 +7679,7 @@ describe("Sidebar", () => {
       expect.stringContaining("Cross-project cleanup"),
       expect.stringContaining("Updated thread"),
     ]);
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(
       within(
         rows[1]!.closest(".thread-row-shell") as HTMLElement,
@@ -6627,7 +7973,7 @@ describe("Sidebar", () => {
 
     const directoryThreads = screen
       .getByRole("button", {
-        name: "Hide directory threads for PwrAgent",
+        name: "Hide unpinned threads for PwrAgent",
       })
       .closest(".directory-row__threads") as HTMLElement;
     expect(
@@ -6692,7 +8038,7 @@ describe("Sidebar", () => {
     const { rerender } = render(renderSidebar(false));
 
     const hideDirectoryThreads = screen.getByRole("button", {
-      name: "Hide directory threads for PwrAgent",
+      name: "Hide unpinned threads for PwrAgent",
     });
     const expandedDividerLabel = hideDirectoryThreads.querySelector(
       ".directory-row__thread-divider-label",
@@ -6702,7 +8048,7 @@ describe("Sidebar", () => {
       "is-open",
     );
     expect(expandedDividerLabel?.children[1]).toHaveTextContent(
-      "Directory threads",
+      "Unpinned",
     );
 
     await clickElement(hideDirectoryThreads);
@@ -6716,7 +8062,7 @@ describe("Sidebar", () => {
     expect(screen.getByText("Updated thread")).toBeInTheDocument();
     expect(screen.queryByText("Cross-project cleanup")).not.toBeInTheDocument();
     const showDirectoryThreads = screen.getByRole("button", {
-      name: "Show directory threads for PwrAgent",
+      name: "Show unpinned threads for PwrAgent",
     });
     expect(showDirectoryThreads).toHaveAttribute("aria-expanded", "false");
     expect(
@@ -6730,7 +8076,7 @@ describe("Sidebar", () => {
     );
     expect(collapsedDividerLabel?.firstElementChild).not.toHaveClass("is-open");
     expect(collapsedDividerLabel?.children[1]).toHaveTextContent(
-      "Directory threads",
+      "Unpinned",
     );
   });
 
@@ -6772,17 +8118,18 @@ describe("Sidebar", () => {
       },
     });
     const divider = screen.getByRole("button", {
-      name: "Hide directory threads for PwrAgent",
+      name: "Hide unpinned threads for PwrAgent",
     });
     const rectAt = (top: number) => ({
       x: 0, y: top, top, bottom: top + 24, left: 0, right: 300, width: 300, height: 24,
       toJSON: () => ({}),
     }) as DOMRect;
     // Stuck under the header when clicked; back in its place after the
-    // collapse, 400px further up, since the rows below it are gone.
+    // collapse, 400px further up, since the rows below it are gone. Where it
+    // rests follows the scroll, as layout does.
     vi.spyOn(divider, "getBoundingClientRect")
       .mockReturnValueOnce(rectAt(26))
-      .mockReturnValue(rectAt(-374));
+      .mockImplementation(() => rectAt(-374 + 900 - scrollTop));
 
     await clickElement(divider);
     // The owner has not applied the collapse yet: nothing moves.
@@ -6791,7 +8138,7 @@ describe("Sidebar", () => {
     rerender(renderSidebar(true));
 
     expect(screen.getByRole("button", {
-      name: "Show directory threads for PwrAgent",
+      name: "Show unpinned threads for PwrAgent",
     })).toBe(divider);
     expect(scrollTop).toBe(500);
     // One correction per click: later renders leave the list alone.
@@ -6799,11 +8146,88 @@ describe("Sidebar", () => {
     expect(scrollTop).toBe(500);
   });
 
-  it("keeps the Directory threads count open or closed, and scrolls to the start of the threads from the bar", async () => {
+  it.each([
+    { name: "stuck to the bottom below pins", stuck: true, pinned: true },
+    { name: "in its place below pins", stuck: false, pinned: true },
+    { name: "stuck to the bottom without pins", stuck: true, pinned: false },
+    { name: "in its place without pins", stuck: false, pinned: false },
+  ])("opens Unpinned from the divider $name", async ({ stuck, pinned }) => {
+    // A project with hundreds of pins keeps its Unpinned divider stuck to
+    // the bottom of the list while the pins run past. Opening it there
+    // added every row out of sight below the divider, so the project
+    // scrolls to the start of the section once the owner renders it open.
+    // Opened in its place, the rows appear right under it: nothing moves.
+    const selectedThread = { ...updatedSinceSeenThread, ...(pinned ? { pinnedRank: "1024" } : {}) };
+    const directory = {
+      ...directories[0],
+      threadKeys: ["codex:thread-1", "codex:thread-updated"],
+    };
+    const renderSidebar = (directoryThreadsCollapsed: boolean) => (
+      <Sidebar
+        backends={backends}
+        browseMode="directories"
+        directories={[{ ...directory, directoryThreadsCollapsed }]}
+        inboxThreads={[sharedThread]}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey="codex:thread-updated"
+        threads={[sharedThread, selectedThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onSetDirectoryThreadsCollapsed={async () => undefined}
+      />
+    );
+    const { container, rerender } = render(renderSidebar(true));
+    const list = container.querySelector<HTMLElement>(".directory-list")!;
+    const section = container.querySelector<HTMLElement>(".directory-row")!;
+    const header = section.querySelector<HTMLElement>(".directory-row__header")!;
+    const scrollTo = vi.fn();
+    list.scrollTo = scrollTo as typeof list.scrollTo;
+    Object.defineProperty(list, "scrollTop", { configurable: true, value: 900 });
+    const rectAt = (top: number, height: number) => ({
+      x: 0, y: top, top, bottom: top + height, left: 0, right: 300, width: 300, height,
+      toJSON: () => ({}),
+    }) as DOMRect;
+    // The lane runs from y=80 to 480 with the project's header stuck at its
+    // top. The divider's place in the flow is 2400px down, below its pins;
+    // stuck, it is drawn at the lane's bottom, 456.
+    const restingTop = stuck ? 2400 : 300;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(rectAt(80, 400));
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rectAt(80, 24));
+    const divider = screen.getByRole("button", { name: "Show unpinned threads for PwrAgent" });
+    const origin = divider.previousElementSibling!;
+    vi.spyOn(origin, "getBoundingClientRect").mockReturnValue(rectAt(restingTop, 0));
+    vi.spyOn(divider, "getBoundingClientRect").mockImplementation(() =>
+      divider.style.position === "static" || !stuck ? rectAt(restingTop, 24) : rectAt(456, 24));
+
+    act(() => divider.focus());
+    expect(divider).toHaveFocus();
+    await clickElement(divider);
+    // The owner has not opened it yet: nothing moves.
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    rerender(renderSidebar(false));
+    expect(screen.getByRole("button", { name: "Hide unpinned threads for PwrAgent" })).toBe(divider);
+    expect(divider).toHaveFocus();
+    if (stuck) {
+      // The divider rests right under the header: 900 + 2400 - (80 + 24).
+      expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 3196, behavior: "smooth" });
+      expect(divider.style.position).toBe("");
+    } else {
+      expect(scrollTo).not.toHaveBeenCalled();
+    }
+    // One scroll per click: later renders leave the list alone.
+    rerender(renderSidebar(false));
+    expect(scrollTo).toHaveBeenCalledTimes(stuck ? 1 : 0);
+  });
+
+  it("keeps the Unpinned count open or closed, and scrolls to the start of the threads from the bar", async () => {
     // The count showed only while closed, so the label and the rules beside
     // it changed width on every toggle. And from deep in a long list the bar
-    // beside the label is the way back to the start of the Directory
-    // threads (not the project's top, above its pins); the label (and
+    // beside the label is the way back to the start of the Unpinned
+    // section (not the project's top, above its pins); the label (and
     // the keyboard) still toggles.
     const onSetDirectoryThreadsCollapsed = vi.fn(async () => undefined);
     const pinnedThread = { ...updatedSinceSeenThread, pinnedRank: "1024" };
@@ -6831,9 +8255,9 @@ describe("Sidebar", () => {
     const { container, rerender } = render(renderSidebar(false));
     const countOf = (name: string) => screen.getByRole("button", { name })
       .querySelector(".directory-row__thread-divider-count")?.getAttribute("data-count");
-    expect(countOf("Hide directory threads for PwrAgent")).toBe("1");
+    expect(countOf("Hide unpinned threads for PwrAgent")).toBe("1");
     rerender(renderSidebar(true));
-    expect(countOf("Show directory threads for PwrAgent")).toBe("1");
+    expect(countOf("Show unpinned threads for PwrAgent")).toBe("1");
     rerender(renderSidebar(false));
 
     const list = container.querySelector<HTMLElement>(".directory-list")!;
@@ -6852,7 +8276,7 @@ describe("Sidebar", () => {
     vi.spyOn(list, "getBoundingClientRect").mockReturnValue(rectAt(80, 400));
     vi.spyOn(section, "getBoundingClientRect").mockReturnValue(rectAt(-620, 2000));
     vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rectAt(80, 24));
-    const divider = screen.getByRole("button", { name: "Hide directory threads for PwrAgent" });
+    const divider = screen.getByRole("button", { name: "Hide unpinned threads for PwrAgent" });
     vi.spyOn(divider, "getBoundingClientRect").mockImplementation(() =>
       divider.style.position === "static" ? rectAt(-500, 24) : rectAt(104, 24));
 
@@ -6987,7 +8411,7 @@ describe("Sidebar", () => {
     const rows = lane!.querySelector('[role="list"]');
     expect(rows).not.toBeNull();
     expect(rows!.nextElementSibling).toBe(loadMore);
-    const startChat = screen.getByRole("button", { name: "Start Chat" });
+    const startChat = screen.getByRole("button", { name: "New scratch thread" });
     expect(lane!.contains(startChat)).toBe(true);
     expect(
       loadMore.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -7008,7 +8432,7 @@ describe("Sidebar", () => {
         rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }} />);
     const loadMore = screen.getByRole("button", { name: "Load more directories" });
     expect(loadMore.closest(".sidebar-list--dense")).not.toBeNull();
-    const startChat = screen.getByRole("button", { name: "Start Chat" });
+    const startChat = screen.getByRole("button", { name: "New scratch thread" });
     expect(
       loadMore.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -7138,7 +8562,7 @@ describe("Sidebar", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", {
-        name: "Hide directory threads for PwrAgent",
+        name: "Hide unpinned threads for PwrAgent",
       }),
     ).not.toBeInTheDocument();
   });
@@ -7177,7 +8601,7 @@ describe("Sidebar", () => {
     );
 
     const directoryThreads = screen.getByRole("button", {
-      name: "Hide directory threads for PwrAgent",
+      name: "Hide unpinned threads for PwrAgent",
     });
     const unpinnedRow = screen
       .getByRole("button", { name: /Cross-project cleanup/i })
@@ -7897,6 +9321,7 @@ describe("Sidebar", () => {
 
   it("keeps an escaped directory pin drag canceled through release", async () => {
     const onReorderThreadPins = vi.fn(async () => undefined);
+    const onRequestComposerFocus = vi.fn();
 
     render(
       <Sidebar
@@ -7912,13 +9337,13 @@ describe("Sidebar", () => {
         onCreateThread={async () => undefined}
         onOpenLaunchpad={async () => undefined}
         onReorderThreadPins={onReorderThreadPins}
+        onRequestComposerFocus={onRequestComposerFocus}
         onSelectThread={() => undefined}
       />,
     );
 
-    const row = screen
-      .getByRole("button", { name: /Cross-project cleanup/i })
-      .closest(".thread-row-shell");
+    const openRow = screen.getByRole("button", { name: /Cross-project cleanup/i });
+    const row = openRow.closest(".thread-row-shell");
     vi.spyOn(row!, "getBoundingClientRect").mockReturnValue({
       bottom: 200,
       height: 100,
@@ -7939,12 +9364,17 @@ describe("Sidebar", () => {
       expect(appendTarget).toHaveClass("is-drop-target-before");
     });
 
-    fireEvent.keyDown(window, { key: "Escape" });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
     expect(
       screen.queryByRole("separator", {
         name: "Pin thread after pinned threads for PwrAgent",
       }),
     ).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
     releaseThreadPinPointer({ x: 50, y: 90 });
     expect(onReorderThreadPins).not.toHaveBeenCalled();
   });
@@ -8075,7 +9505,7 @@ describe("Sidebar", () => {
     expect(
       screen.queryByRole("separator", { name: /Unpinned threads/ }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     for (const title of [/Cross-project cleanup/i, /Updated thread/i]) {
       const shell = screen
         .getByRole("button", { name: title })
@@ -8144,7 +9574,7 @@ describe("Sidebar", () => {
     fireEvent.click(projectBSummary!);
     fireEvent.drop(
       screen.getByRole("button", {
-        name: "Hide directory threads for ProjectB",
+        name: "Hide unpinned threads for ProjectB",
       }),
       { dataTransfer: createDataTransfer("codex:thread-1") },
     );
@@ -8174,10 +9604,10 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
 
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
     expect(within(menu).getAllByRole("menuitem").map(menuItemLabel)).toEqual([
-      "Rename Thread",
       "Archive Thread",
+      "Rename Thread",
       "Copy Thread Link",
       "Copy Thread ID",
       "Copy Worktree Path",
@@ -8298,13 +9728,105 @@ describe("Sidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
     const menu = screen.getByRole("menu");
-    const items = within(menu).getAllByRole("menuitem").map(menuItemLabel);
-    // Beside Archive: a Move ends in one.
-    expect(items.indexOf("Send to Another Machine…")).toBe(items.indexOf("Archive Thread") - 1);
+    // It closes the thread's own management items; Archive sits above with
+    // Settle, where the actions that put a thread away live.
+    const send = within(menu).getByRole("menuitem", { name: "Send to Another Machine…" });
+    expect(send.parentElement!.lastElementChild).toBe(send);
+    expect(send.parentElement).not.toContainElement(within(menu).getByRole("menuitem", { name: "Archive Thread" }));
     await clickElement(screen.getByRole("menuitem", { name: "Send to Another Machine…" }));
 
     expect(onSendThreadToMachine).toHaveBeenCalledWith(sharedThread);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("sends a selection to Move Work to Another Machine with exactly those threads", async () => {
+    resetEvacuationUi();
+    const threads = ["Open", "Menu target", "Added"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title,
+    }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={threadSummaryIdentityKey(threads[0]!)}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.contextMenu(row("Menu target"));
+    pressEscape();
+    fireEvent.click(row("Added"), { metaKey: true });
+    fireEvent.contextMenu(row("Added"));
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
+    await clickElement(screen.getByRole("menuitem", { name: "Send 2 Threads to Another Machine…" }));
+    expect(readEvacuationUi()).toMatchObject({
+      view: "dialog",
+      request: { threadKeys: [threadSummaryIdentityKey(threads[1]!), threadSummaryIdentityKey(threads[2]!)] },
+    });
+    resetEvacuationUi();
+  });
+
+  it("leaves the selection item out when any selected thread cannot go", () => {
+    const owned = { ...sharedThread, id: "thread-a", title: "Owned" };
+    const moved: NavigationThreadSummary = {
+      ...sharedThread, id: "thread-b", title: "Already moved",
+      lock: { lockedAt: 1, source: "handoff", continuation: {
+        instanceId: "peer-studio", backend: "codex", threadId: "t9", handoffId: "h1", movedAt: 1,
+      } },
+    };
+    const threads = [owned, moved];
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "Owned" }), { metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /^Already moved/ }), { metaKey: true });
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Owned" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /to Another Machine/ })).toBeNull();
+  });
+
+  it("offers Send to Another Machine on any backend, but not for a thread that already moved", () => {
+    const claudeThread: NavigationThreadSummary = { ...sharedThread, source: "claude", title: "Claude thread" };
+    const movedThread: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-moved",
+      title: "Moved thread",
+      lock: {
+        lockedAt: 1,
+        source: "handoff",
+        continuation: {
+          instanceId: "peer-studio",
+          backend: "claude",
+          threadId: "thread-9",
+          handoffId: "handoff-1",
+          instanceLabel: "Studio",
+          movedAt: 1,
+        },
+      },
+    };
+    const sidebar = (thread: NavigationThreadSummary) => (
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[thread]}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={`${thread.source}:${thread.id}`}
+        threads={[thread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onSendThreadToMachine={() => undefined}
+      />
+    );
+    const { rerender } = render(sidebar(claudeThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Claude thread" }));
+    expect(screen.getByRole("menuitem", { name: "Send to Another Machine…" })).toBeInTheDocument();
+    pressEscape();
+
+    rerender(sidebar(movedThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Moved thread/ }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
   });
 
   it("omits Send to Another Machine without a receiver or for a peer's thread", () => {
@@ -8369,7 +9891,7 @@ describe("Sidebar", () => {
     const onContinueAfter = vi.fn();
     render(
       <ThreadDependencyIndicatorsContext.Provider value={{
-        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false }]]),
+        byThreadKey: new Map([[threadSummaryIdentityKey(sharedThread), { count: 2, label: "2 waiting", alert: false, tooltip: "", mergeHeld: false, card: { after: true, lead: "Producer", more: 1 } }]]),
       }}>
         <Sidebar
           backends={backends}
@@ -8798,7 +10320,7 @@ describe("Sidebar", () => {
         />,
       );
       if (browseMode === "directories") {
-        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1 thread to review" }));
+        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1, 1 thread to review" }));
       }
       const row = screen.getByRole("button", { name: sharedThread.title });
       const card = row.closest(".thread-row")!;
@@ -9274,28 +10796,22 @@ describe("Sidebar", () => {
     const directoryChip = screen.getByRole("button", {
       name: "Copy path for worktree PwrAgent",
     });
+    // The row's card shows the folder and copies its path; the chip only copies.
     fireEvent.mouseEnter(directoryChip);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "/Users/fixture-user/.codex/worktrees/0f38/PwrAgent\nClick to copy to clipboard"
-    );
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     fireEvent.mouseLeave(directoryChip);
 
     await clickElement(directoryChip);
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
     });
+    // The branch shows its name; the row's card carries its Git state.
     fireEvent.focus(branchChip);
-    await waitFor(() => {
-      expect(
-        screen
-          .getAllByRole("tooltip")
-          .some(
-            (tooltip) =>
-              tooltip.textContent ===
-              "codex/thread-centric-ui\nClick to copy to clipboard"
-          )
-      ).toBe(true);
-    });
+    expect(
+      screen
+        .queryAllByRole("tooltip")
+        .some((tooltip) => tooltip.textContent?.includes("codex/thread-centric-ui"))
+    ).toBe(false);
     fireEvent.blur(branchChip);
     await clickElement(branchChip);
 
@@ -9309,7 +10825,7 @@ describe("Sidebar", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows base branch and behind-base metadata in the branch tooltip", async () => {
+  it("shows base branch, behind-base and branch diff metadata in the Star Map branch tooltip", async () => {
     const threadWithBase = {
       ...sharedThread,
       gitWorkingState: {
@@ -9324,25 +10840,14 @@ describe("Sidebar", () => {
         baseBehindCommitCount: 2,
         baseAheadCommitCount: 5,
         isBehindBase: true,
+        baseDiffFiles: 8,
+        baseDiffAdditions: 1204,
+        baseDiffDeletions: 37,
       },
     };
 
-    render(
-      <Sidebar
-        backends={backends}
-        browseMode="recents"
-        directories={directories}
-        inboxThreads={[threadWithBase]}
-        loading={false}
-        creatingThread={undefined}
-        selectedItemKey="codex:thread-1"
-        threads={[threadWithBase]}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-      />
-    );
+    // No row card on the Star Map, so its branch chip keeps the tooltip.
+    render(<ThreadMetaChips thread={threadWithBase} />);
 
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
@@ -9358,6 +10863,7 @@ describe("Sidebar", () => {
           "Base tip: 222222222222",
           "Behind base: 2 commits",
           "Ahead of base: 5 commits",
+          `Changes: +${(1204).toLocaleString()} -37 in 8 files`,
           "Click to copy to clipboard",
         ].join("\n"),
       );
@@ -10038,7 +11544,7 @@ describe("Sidebar directory pinning", () => {
       onRemoveDirectory: vi.fn(),
     });
 
-    fireEvent.contextMenu(getDirectorySummary(/Workspace/i));
+    fireEvent.contextMenu(getDirectorySummary(/Scratch/i));
 
     expect(
       await screen.findByRole("menuitem", { name: "Pin Directory" }),
@@ -10256,7 +11762,7 @@ describe("Sidebar directory pinning", () => {
     layoutDirectoryHeaders([[/ProjectA/i, 40], [/ProjectB/i, 70]]);
     const region = document.querySelector<HTMLElement>(".sidebar__scroll-region")!;
     region.classList.add(TOP_DOCK_CLASS);
-    region.style.setProperty(TOP_DOCK_RESERVE_PROPERTY, `${reserve}px`);
+    region.style.setProperty(DOCK_RESERVE_PROPERTY, `${reserve}px`);
 
     startThreadPinPointerDrag(directoryHeader(/ProjectB/i), { x: 50, y: 80 });
     moveThreadPinPointer({ x: 50, y: 12 });
@@ -10638,6 +12144,49 @@ describe("Sidebar directory pinning", () => {
       })).toBeInTheDocument();
     });
 
+    // The card closes as the menu opens. Anchored to the card's row, the
+    // menu floated where the card had been, under nothing; anchored to a
+    // header scrolled out of the lane, it was clamped to the window's edge.
+    const openOtherMachinesAt = async (machinesTop: number): Promise<{ left: string; top: string }> => {
+      renderSidebar([projectADirectory], {
+        newThreadFederationTargets: peers,
+        onCreateThreadOnFederationTarget: async () => undefined,
+        threads: [peerThread("t-build", "build", 100), peerThread("t-air", "laptop", 300)],
+      });
+      const card = await openCard(getDirectorySummary(/ProjectA/i));
+      const more = within(card).getByText("Other machines…");
+      const machines = ".directory-row__launchpad-cluster [aria-haspopup='menu']";
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.matches(machines)) return new DOMRect(300, machinesTop, 24, 24);
+        if (this.matches(".project-card__target--more")) return new DOMRect(700, 500, 200, 28);
+        if (this.matches(".sidebar__scroll-region")) return new DOMRect(0, 0, 320, 700);
+        return new DOMRect(0, 0, 0, 0);
+      });
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+        return (this.matches(machines) ? [new DOMRect(300, machinesTop, 24, 24)] : []) as unknown as DOMRectList;
+      });
+      try {
+        fireEvent.click(more);
+        const menu = await screen.findByRole("menu", { name: "Start a new thread in ProjectA on another machine" });
+        await waitFor(() => expect(menu.style.visibility).not.toBe("hidden"));
+        expect(document.querySelector(machines)).toHaveAttribute("aria-expanded", "true");
+        return { left: menu.style.left, top: menu.style.top };
+      } finally {
+        vi.restoreAllMocks();
+      }
+    };
+
+    it("opens Other machines… under the header's own machine button, not where the card was", async () => {
+      expect(await openOtherMachinesAt(40)).toEqual({ left: "324px", top: "68px" });
+    });
+
+    it("opens Other machines… under the card when its header is scrolled out of the lane", async () => {
+      // A header scrolled away is still laid out, so it has client rects.
+      // The card's button (right edge 900) is clamped inside the window.
+      expect(await openOtherMachinesAt(-200))
+        .toEqual({ left: `${Math.min(900, window.innerWidth - 168 - 8)}px`, top: "532px" });
+    });
+
     it("does not open on a brief pass over the header", () => {
       vi.useFakeTimers();
       try {
@@ -10667,6 +12216,27 @@ describe("Sidebar directory pinning", () => {
       renderSidebar([projectADirectory, projectBDirectory], { projectIndex: true });
       const card = await openCard(screen.getByRole("button", { name: "Jump to ProjectB" }));
       expect(within(card).getByText(projectBDirectory.path!)).toBeInTheDocument();
+    });
+
+    it("renders Scratch consistently across the project index lane, directory header, and hover card even for legacy Workspaces rows", async () => {
+      const legacyWorkspaceDirectory: NavigationDirectorySummary = {
+        key: "workspace:/Users/dev/.pwragent/projects",
+        kind: "workspace",
+        label: "Workspaces",
+        path: "/Users/dev/.pwragent/projects",
+        threadKeys: [],
+        needsAttentionCount: 0,
+      };
+      renderSidebar([projectADirectory, legacyWorkspaceDirectory], { projectIndex: true });
+      const laneButton = screen.getByRole("button", { name: "Jump to Scratch" });
+      expect(laneButton).toHaveTextContent("Scratch");
+      expect(screen.queryByRole("button", { name: "Jump to Workspaces" })).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Open new thread launchpad for Scratch" }),
+      ).toBeInTheDocument();
+      const card = await openCard(laneButton);
+      expect(within(card).getByText("Scratch")).toBeInTheDocument();
+      expect(within(card).queryByText("Workspaces")).not.toBeInTheDocument();
     });
 
     it("opens a lane name's card beside the lane, and a header's beside the sidebar", () => {
@@ -10715,9 +12285,13 @@ describe("Sidebar directory pinning", () => {
                 expect(laneCard).toHaveTextContent("ProjectB");
                 expect(laneCard?.style.left).toBe(`${laneWidth + TOOLTIP_GAP}px`);
 
-                // The bridge swaps to the header's card at once.
+                // The bridge swaps to the header's card once the pointer rests there.
                 fireEvent.mouseLeave(laneName);
                 fireEvent.mouseEnter(getDirectorySummary(/ProjectA/i));
+                expect(document.querySelector<HTMLElement>(".project-card")).toHaveTextContent("ProjectB");
+                act(() => {
+                  vi.advanceTimersByTime(HOVER_CARD_SWAP_REST_MS);
+                });
                 const headerCard = document.querySelector<HTMLElement>(".project-card");
                 expect(headerCard).toHaveTextContent("ProjectA");
                 expect(headerCard?.style.left).toBe(`${sidebarRight + TOOLTIP_GAP}px`);
@@ -10912,7 +12486,7 @@ describe("Sidebar directory pinning", () => {
       onReorderDirectoryPins: async () => undefined,
     });
 
-    const workspaceSummary = getDirectorySummary(/Workspace/i);
+    const workspaceSummary = getDirectorySummary(/Scratch/i);
     fireEvent.contextMenu(workspaceSummary);
 
     const pinItem = await screen.findByRole("menuitem", {
@@ -11367,7 +12941,7 @@ describe("Sidebar directory pinning", () => {
         onSetDirectoryPin: async () => undefined,
         onSetProjectForgeAutomation: vi.fn(async () => undefined),
       });
-      fireEvent.contextMenu(getDirectorySummary(/Workspace/i));
+      fireEvent.contextMenu(getDirectorySummary(/Scratch/i));
       expect(await screen.findByRole("menuitem", { name: "Pin Directory" })).toBeInTheDocument();
       expect(screen.queryByRole("menuitemcheckbox", { name: "Pause Forge Activity" })).not.toBeInTheDocument();
       expect(screen.getByRole("menu")).not.toHaveClass("thread-context-menu--check-column");
@@ -11422,7 +12996,7 @@ describe("Sidebar directory pinning", () => {
       renderSidebar([{ ...projectBDirectory, forgeAutomation: PAUSED }], {
         onSetDirectoryPin: async () => undefined,
       });
-      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
     });
 
     describe("on a placeholder for a peer's project", () => {
@@ -11445,7 +13019,7 @@ describe("Sidebar directory pinning", () => {
         renderSidebar([placeholder], { onSetDirectoryPin: async () => undefined });
         const header = getDirectorySummary(/ProjectC/i);
         expect(header).toHaveAccessibleName(
-          "ProjectC, not configured on this instance, forge activity paused",
+          "ProjectC, Paused, not configured on this instance, forge activity paused",
         );
         // No menu to point at while the peer cannot take a change.
         expect(header.querySelector(".directory-row__paused"))
@@ -11535,7 +13109,7 @@ describe("Sidebar directory pinning", () => {
         onListProjectHeldWakeups,
       });
       const header = getDirectorySummary(/ProjectB/i);
-      expect(header).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(header).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
       const pill = header.querySelector(".directory-row__paused");
       expect(pill).toHaveTextContent("Paused");
       expect(pill).toHaveAttribute("data-tooltip", "Forge activity paused. Right-click for Forge Automation.");
@@ -11904,7 +13478,8 @@ describe("Sidebar menus from the keyboard", () => {
   const openThreadActions = (
     actions = screen.getByRole("button", { name: "Open thread actions" }),
   ): HTMLElement => {
-    actions.focus();
+    // A row card a Tab opened closes as focus leaves its row.
+    act(() => actions.focus());
     act(() => actions.click());
     return actions;
   };
@@ -12409,7 +13984,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
   try {
     const { rerender } = render(view({ browseMode: "inbox", threadJumpOpen: true }));
     const composer = screen.getByRole("textbox", { name: "New thread message" });
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: "PwrAgent" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onOpenLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }));
@@ -12430,7 +14005,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
     // the normal-flow section must remain the scroll target on repeated jumps.
     for (const project of [props.directories[1]!, props.directories[0]!]) {
       rerender(view({ threadJumpOpen: true }));
-      const search = screen.getByRole("textbox", { name: "Jump to thread or project" });
+      const search = screen.getByRole("combobox", { name: "Jump to thread or project" });
       fireEvent.change(search, { target: { value: project.label } });
       fireEvent.keyDown(search, { key: "Enter" });
       scrollIntoView.mockClear();
@@ -12489,6 +14064,298 @@ describe("Sidebar thread shortcuts", () => {
       target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
     });
   };
+
+  it.each([
+    ["threads.settle", "settle", true],
+    ["threads.subthread_same_worktree", "subthread", "same-worktree"],
+    ["threads.subthread_new_worktree", "subthread", "new-worktree"],
+    ["threads.fork_same_worktree", "fork", "same-worktree"],
+    ["threads.fork_new_worktree", "fork", "new-worktree"],
+    ["threads.unlink_from_parent", "unlink", undefined],
+  ] as const)("dispatches %s after a binding is set", async (action, handler, argument) => {
+    const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+    const handlers = {
+      settle: vi.fn(async () => undefined),
+      subthread: vi.fn(async () => undefined),
+      fork: vi.fn(async () => undefined),
+      unlink: vi.fn(async () => undefined),
+    };
+    const thread = action === "threads.unlink_from_parent"
+      ? { ...sharedThread, parentThreadId: secondThread.id }
+      : sharedThread;
+    const readThreadWorktreeAvailability = vi.fn(async () => ({ available: true, thread }));
+    renderShortcutSidebar({
+      backends: [{ ...backends[0]!, capabilities: { ...backends[0]!.capabilities, forkThread: true } }],
+      threads: [thread, secondThread],
+      inboxThreads: [thread, secondThread],
+      readThreadWorktreeAvailability,
+      onSetThreadSettled: handlers.settle,
+      onCreateSubthread: handlers.subthread,
+      onForkThread: handlers.fork,
+      onSetThreadParent: handlers.unlink,
+    });
+    const chord = { key: "F8", code: "F8" };
+    await pressAndSettle(document.body, chord);
+    expect(handlers[handler]).not.toHaveBeenCalled();
+
+    try {
+      act(() => _resetKeybindingsStoreForTests({
+        overrides: { [action]: ["F8"] },
+        filePath: "/tmp/keybindings.toml",
+      }));
+      if (argument === "new-worktree") {
+        readThreadWorktreeAvailability.mockResolvedValueOnce({ available: false, thread });
+        await pressAndSettle(document.body, chord);
+        expect(handlers[handler]).not.toHaveBeenCalled();
+      }
+      await pressAndSettle(document.body, chord);
+      expect(handlers[handler]).toHaveBeenCalledExactlyOnceWith(thread, argument);
+    } finally {
+      act(() => _resetKeybindingsStoreForTests());
+    }
+  });
+
+  it("shows each new thread action's chord on its context-menu row", async () => {
+    const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+    const thread = { ...sharedThread, parentThreadId: secondThread.id };
+    const rows = [
+      ["threads.settle", "F5", /^Settle$/],
+      ["threads.subthread_same_worktree", "F6", /^Sub-thread in (Same Worktree|This Directory)$/],
+      ["threads.subthread_new_worktree", "F7", /^Sub-thread in New Worktree$/],
+      ["threads.fork_same_worktree", "F8", /^Fork (into Same Worktree|in This Directory)$/],
+      ["threads.fork_new_worktree", "F9", /^Fork into New Worktree$/],
+      ["threads.unlink_from_parent", "F10", /^Unlink from Parent$/],
+    ] as const;
+    try {
+      act(() => _resetKeybindingsStoreForTests({
+        overrides: Object.fromEntries(rows.map(([action, key]) => [action, [key]])),
+        filePath: "/tmp/keybindings.toml",
+      }));
+      renderShortcutSidebar({
+        backends: [{ ...backends[0]!, capabilities: { ...backends[0]!.capabilities, forkThread: true } }],
+        threads: [thread, secondThread],
+        inboxThreads: [thread, secondThread],
+        readThreadWorktreeAvailability: async () => ({ available: true, thread }),
+        onSetThreadSettled: async () => undefined,
+        onCreateSubthread: async () => undefined,
+        onForkThread: async () => undefined,
+        onSetThreadParent: async () => undefined,
+      });
+      const row = screen.getByRole("button", { name: new RegExp(sharedThread.title) })
+        .closest(".thread-row-shell") as HTMLElement;
+      fireEvent.click(row.querySelector(".thread-row__overflow-button") as HTMLButtonElement);
+      await screen.findAllByRole("menuitem", { name: /New Worktree/ });
+      await waitFor(() => {
+        expect(screen.getAllByRole("menuitem", { name: /New Worktree/ })
+          .every((item) => !(item as HTMLButtonElement).disabled)).toBe(true);
+      });
+      for (const [, key, label] of rows) {
+        const item = screen.getAllByRole("menuitem").find((candidate) => label.test(menuItemLabel(candidate)));
+        expect(item, String(label)).toBeDefined();
+        expect(item).toHaveAttribute("aria-keyshortcuts", key);
+        expect(item!.querySelector(".thread-context-menu__shortcut")).toHaveTextContent(key);
+      }
+    } finally {
+      act(() => _resetKeybindingsStoreForTests());
+    }
+  });
+
+  // Differential model: a bound shortcut does exactly what the thread's own
+  // context-menu row would do, and nothing when the menu offers no such row.
+  // Scope: the main window (no federation window), one thread at a time.
+  describe("thread action shortcuts agree with the context menu", () => {
+    const CHORDS = [
+      ["threads.settle", "F5"],
+      ["threads.subthread_same_worktree", "F6"],
+      ["threads.subthread_new_worktree", "F7"],
+      ["threads.fork_same_worktree", "F8"],
+      ["threads.fork_new_worktree", "F9"],
+      ["threads.unlink_from_parent", "F10"],
+    ] as const;
+    type Action = (typeof CHORDS)[number][0];
+    // What a menu row's click does, keyed by the label it shows.
+    const MENU_ROWS: Record<string, [Action, string | boolean]> = {
+      "Settle": ["threads.settle", true],
+      "Sub-thread in Same Worktree": ["threads.subthread_same_worktree", "same-worktree"],
+      "Sub-thread in This Directory": ["threads.subthread_same_worktree", "local"],
+      "Sub-thread in New Worktree": ["threads.subthread_new_worktree", "new-worktree"],
+      "Fork into Same Worktree": ["threads.fork_same_worktree", "same-worktree"],
+      "Fork in This Directory": ["threads.fork_same_worktree", "local"],
+      "Fork into New Worktree": ["threads.fork_new_worktree", "new-worktree"],
+      "Unlink from Parent": ["threads.unlink_from_parent", "unlinked"],
+    };
+    const ROUTED_CAPABILITIES = [
+      "environment_actions",
+      "launchpad_metadata",
+      "thread_navigation",
+      "turn_control",
+      THREAD_SETTLE_FEDERATION_CAPABILITY,
+    ] as const;
+
+    type Scenario = {
+      source: "codex" | "claude";
+      forkCapable: boolean;
+      directory: "worktree" | "local" | "local-no-path" | "none";
+      child: boolean;
+      settle: "open" | "settled" | "settled-pinned" | "parent-settled";
+      busy: boolean;
+      federation?: { connected: boolean; capabilities: string[] };
+      handlers: { settle: boolean; subthread: boolean; fork: boolean; unlink: boolean };
+      worktree: "available" | "unavailable" | "rejects";
+    };
+    const scenario: fc.Arbitrary<Scenario> = fc.record({
+      source: fc.constantFrom("codex" as const, "claude" as const),
+      forkCapable: fc.boolean(),
+      directory: fc.constantFrom("worktree" as const, "local" as const, "local-no-path" as const, "none" as const),
+      child: fc.boolean(),
+      settle: fc.constantFrom("open" as const, "settled" as const, "settled-pinned" as const, "parent-settled" as const),
+      busy: fc.boolean(),
+      federation: fc.option(fc.record({
+        connected: fc.boolean(),
+        capabilities: fc.subarray([...ROUTED_CAPABILITIES]),
+      }), { nil: undefined }),
+      handlers: fc.record({ settle: fc.boolean(), subthread: fc.boolean(), fork: fc.boolean(), unlink: fc.boolean() }),
+      worktree: fc.constantFrom("available" as const, "unavailable" as const, "rejects" as const),
+    });
+
+    const linkedDirectories = (directory: Scenario["directory"]): NavigationThreadSummary["linkedDirectories"] => {
+      switch (directory) {
+        case "worktree":
+          return sharedThread.linkedDirectories;
+        case "local":
+          return [{ id: "dir-local", label: "PwrAgent", path: "/Users/fixture-user/pwrdrvr/PwrAgent", kind: "local" }];
+        case "local-no-path":
+          return [{ id: "dir-local", label: "PwrAgent", path: "", kind: "local" }];
+        case "none":
+          return [];
+      }
+    };
+
+    async function replay(input: Scenario): Promise<void> {
+      const { _resetKeybindingsStoreForTests } = await import("../../../lib/keybindings-store");
+      const parent: NavigationThreadSummary = {
+        ...secondThread,
+        subthreadsCollapsed: false,
+        ...(input.child && input.settle === "parent-settled" ? { settledAt: 10 } : {}),
+      };
+      const thread: NavigationThreadSummary = {
+        ...sharedThread,
+        source: input.source,
+        linkedDirectories: linkedDirectories(input.directory),
+        ...(input.child ? { parentThreadId: parent.id } : {}),
+        ...(input.settle === "settled" || input.settle === "settled-pinned" ? { settledAt: 10 } : {}),
+        ...(input.settle === "settled-pinned" && !input.child ? { pinnedRank: "a0" } : {}),
+        ...(input.busy ? { threadStatus: "active" as const } : {}),
+        ...(input.federation
+          ? {
+              federation: {
+                instanceLabel: "Peer",
+                peerStatus: input.federation.connected ? "connected" as const : "disconnected" as const,
+                capabilities: input.federation.capabilities as FederationCapability[],
+                ref: { backend: "codex" as const, threadId: sharedThread.id, target: { scope: "remote" as const, instanceId: "peer" } },
+              },
+            }
+          : {}),
+      };
+      const calls: Array<[Action | "settle" | "subthread" | "fork" | "unlink", unknown]> = [];
+      const record = (kind: "settle" | "subthread" | "fork" | "unlink") =>
+        vi.fn(async (_thread: NavigationThreadSummary, argument?: unknown): Promise<undefined> => {
+          calls.push([kind, kind === "unlink" ? "unlinked" : argument]);
+          return undefined;
+        });
+      try {
+        act(() => _resetKeybindingsStoreForTests({
+          overrides: Object.fromEntries(CHORDS.map(([action, key]) => [action, [key]])),
+          filePath: "/tmp/keybindings.toml",
+        }));
+        // Directories, with the project and its Settled tray open, so a
+        // settled thread still has a row to open the menu from. A peer's
+        // thread joins no local project, so it is read from Recents.
+        const project: NavigationDirectorySummary = {
+          ...directories[0]!,
+          threadKeys: [thread, parent].map(threadSummaryIdentityKey),
+          settledCollapsed: false,
+        };
+        renderShortcutSidebar({
+          browseMode: input.federation ? "recents" : "directories",
+          directories: [project],
+          backends: backends.map((backend) => ({
+            ...backend,
+            capabilities: { ...backend.capabilities, forkThread: input.forkCapable },
+          })),
+          threads: [thread, parent],
+          inboxThreads: [thread, parent],
+          selectedItemKey: threadSummaryIdentityKey(thread),
+          readThreadWorktreeAvailability: async () => {
+            if (input.worktree === "rejects") throw new Error("owner unreachable");
+            return { available: input.worktree === "available", thread };
+          },
+          ...(input.handlers.settle ? { onSetThreadSettled: record("settle") } : {}),
+          ...(input.handlers.subthread ? { onCreateSubthread: record("subthread") } : {}),
+          ...(input.handlers.fork ? { onForkThread: record("fork") } : {}),
+          ...(input.handlers.unlink ? { onSetThreadParent: record("unlink") } : {}),
+        });
+        // The open thread's project starts expanded.
+        const button = screen.queryByRole("button", { name: new RegExp(sharedThread.title) });
+        // A peer's settled thread has no row in Recents.
+        fc.pre(button !== null);
+        fireEvent.click(button!.closest(".thread-row-shell")!.querySelector(".thread-row__overflow-button")!);
+        const menu = await screen.findByRole("menu");
+        // The New Worktree rows wait on the owner's worktree check.
+        await waitFor(() => {
+          expect(within(menu).queryAllByRole("menuitem", { name: /New (Worktree|Workspace)/ })
+            .filter((item) => (item as HTMLButtonElement).disabled)).toEqual([]);
+        });
+        const offered: Partial<Record<Action, string | boolean>> = {};
+        for (const item of within(menu).getAllByRole("menuitem")) {
+          const row = MENU_ROWS[menuItemLabel(item)];
+          if (row && item.getAttribute("aria-disabled") !== "true" && !(item as HTMLButtonElement).disabled) {
+            offered[row[0]] = row[1];
+          }
+        }
+        await act(async () => {
+          fireEvent.keyDown(menu, { key: "Escape" });
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+        const pressed: Partial<Record<Action, unknown>> = {};
+        for (const [action, key] of CHORDS) {
+          calls.length = 0;
+          await pressAndSettle(document.body, { key, code: key });
+          if (calls.length > 0) pressed[action] = calls.length === 1 ? calls[0]![1] : calls;
+        }
+        expect({ scenario: input, pressed }).toEqual({ scenario: input, pressed: offered });
+      } finally {
+        cleanup();
+        act(() => _resetKeybindingsStoreForTests());
+      }
+    }
+
+    const plain: Scenario = {
+      source: "codex",
+      forkCapable: false,
+      directory: "worktree",
+      child: false,
+      settle: "open",
+      busy: false,
+      handlers: { settle: true, subthread: true, fork: false, unlink: false },
+      worktree: "available",
+    };
+    // Each case below failed against one broken variant of the shortcut's own
+    // gate (the parts the menu does not share).
+    it("leaves a working thread unsettled, as the menu refuses it", () =>
+      replay({ ...plain, busy: true }));
+    it("leaves a thread in a settled parent's tray alone", () =>
+      replay({ ...plain, child: true, settle: "parent-settled" }));
+    it("does not settle a thread that is already settled", () =>
+      replay({ ...plain, settle: "settled" }));
+    it("makes no new worktree when the owner says it cannot", () =>
+      replay({ ...plain, worktree: "unavailable" }));
+
+    it("for generated thread states", async () => {
+      await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: 5 });
+    });
+  });
 
   it("renames the open thread in its row from the Rename shortcut", () => {
     const onRenameThread = vi.fn(async () => undefined);
@@ -12912,7 +14779,7 @@ describe("⌘K jump keeps the lens", () => {
 
   const jumpTo = (query: string): void => {
     fireEvent.click(screen.getByRole("button", { name: "Open jump" }));
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: query } });
     fireEvent.keyDown(input, { key: "Enter" });
   };

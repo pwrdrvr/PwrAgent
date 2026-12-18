@@ -14,6 +14,8 @@ import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import { PathWrappingText } from "../../lib/path-wrapping-text";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -161,6 +163,7 @@ export function MessagingStatusBar(props: {
   const summary = !messagingOn && disabledReason
     ? disabledReason
     : buildStatusSummary(displayStatuses, messagingOn, activePlatforms.length);
+  const controllerText = messagingOn ? "Msg" : "Off";
   const controllerLabel = displayStatuses
     .map(
       (status) =>
@@ -250,18 +253,23 @@ export function MessagingStatusBar(props: {
       dismissImmediately();
       setPinned(false);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      dismissImmediately();
-      setPinned(false);
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [dismissImmediately, open]);
+  // Escape closes the popover. A layer, so inside the Settings sheet it takes
+  // the key while it holds focus, and a hover-open popover still closes on an
+  // Escape that nothing else claims.
+  useDismissableLayer({
+    open,
+    surfaceRef: rootRef,
+    dismissOnExternalFocus: true,
+    onDismiss: () => {
+      dismissImmediately();
+      setPinned(false);
+    },
+  });
 
   const handleToggleMessaging = async (): Promise<void> => {
     if (!desktopApi?.setMessagingEnabled) {
@@ -358,7 +366,7 @@ export function MessagingStatusBar(props: {
         }${hasDegradation ? " has-warning" : ""}`}
         aria-controls={open ? popoverId : undefined}
         aria-expanded={open}
-        aria-label={`${controllerLabel}. ${summary}. Click to ${
+        aria-label={`${controllerText}. ${controllerLabel}. ${summary}. Click to ${
           pinned ? "close" : "pin"
         } messaging status.`}
         onClick={() => {
@@ -373,7 +381,7 @@ export function MessagingStatusBar(props: {
         }}
       >
         <span className="messaging-status-controller__label">
-          {messagingOn ? "Msg" : "Off"}
+          {controllerText}
         </span>
         <span className="messaging-status-controller__platforms">
           {displayStatuses.map((status) => (
@@ -600,11 +608,13 @@ function PlatformStatusRow(props: {
         <div className="messaging-status-popover__row-title">
           {formatMessagingPlatformName(status.platform)}
         </div>
-        <div className="messaging-status-popover__row-sub">{subline}</div>
+        <div className="messaging-status-popover__row-sub">
+          <PathWrappingText text={subline} />
+        </div>
         {labelLines.length > 1 ? (
           <div className="messaging-status-popover__details">
             {labelLines.slice(1).map((line) => (
-              <span key={line}>{line}</span>
+              <span key={line}><PathWrappingText text={line} /></span>
             ))}
           </div>
         ) : null}

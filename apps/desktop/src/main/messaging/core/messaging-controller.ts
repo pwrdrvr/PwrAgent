@@ -4,6 +4,7 @@ import type { MessagingDeliveryRecord, MessagingReplyReceipt, MessagingReplyRece
 import { OPEN_REPLY_RECEIPT_PREFIX, claimReplyReceipt, decideOpenReplyReceipt, isAcceptedDeliveryOutcome, releaseReplyReceipt } from "./messaging-reply-receipts";
 import { MessagingAssistantStreams } from "./messaging-assistant-streams";
 import { MessagingPendingRequestWorkflow } from "./messaging-pending-request-workflow";
+import { MessagingPlanReviewWorkflow } from "./messaging-plan-review-workflow";
 import type { MessagingPendingRequestHost } from "./messaging-pending-request-context";
 import { MessagingAgentTools } from "./messaging-agent-tools";
 import type { MessagingAgentToolHost } from "./messaging-agent-tool-context";
@@ -13,6 +14,11 @@ import { MessagingNewThreadWorkflow } from "./messaging-new-thread-workflow";
 import type { MessagingNewThreadHost } from "./messaging-new-thread-context";
 import { MessagingReviewWorkflow } from "./messaging-review-workflow";
 import type { MessagingReviewHost } from "./messaging-review-context";
+import {
+  MessagingTodoWorkflow,
+  type MessagingTodoChildAttachmentResult,
+  type MessagingTodoWorkflowHost,
+} from "./messaging-todo-workflow";
 import { MessagingQueueRecoveries, type MessagingQueuedTurnEntry } from "./messaging-queue-recoveries";
 import { MessagingTurns } from "./messaging-turn-state";
 import { MessagingAccessControl } from "./messaging-access-control";
@@ -31,6 +37,14 @@ import { createMessagingTurnCancellation, asPlainRecord, assistantItemIdForBacke
 import { automatedWorkStartedLabel, automationRunFailureNotice, incomingWorkText } from "./messaging-thread-notifications";
 import { MessagingBrowseWorkflow } from "./messaging-browse-workflow";
 import { rememberBoundedMap } from "../../bounded-map";
+import {
+  DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES,
+  effectiveAutoCompactionRules,
+  measureContextWindowBudget,
+  sameAutoCompactionRules,
+  type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
+} from "@pwragent/shared/auto-compaction";
 import { transitionQueueNotice, type QueueNoticeState, type QueueNoticeEvent } from "@pwragent/owner-core/queue-notice-lifecycle";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -40,6 +54,10 @@ import {
   describeProviderResponseBlock,
 } from "@pwragent/shared/provider-response-block";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type {
+  ThreadTodosChangedEvent,
+  ThreadTodoStartedThread,
+} from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
   AppServerBackendKind,
@@ -96,6 +114,7 @@ import { type MessagingAttachmentPolicy } from "./messaging-attachment-processor
 import { MessagingOriginalAttachmentStore, type OriginalAttachmentConsumer } from "./messaging-original-attachment-store.js";
 import { PdfAttachmentStore } from "../../pdf/pdf-attachment-store.js";
 import { MessagingTurnAdmission, threadKeyForBinding } from "./messaging-turn-admission.js";
+import { buildSourceEventKey } from "../../automations/automation-trigger-matcher";
 import { renderAutomationDecisionForMessaging, renderAutomationOutputForMessaging } from "../../automations/automation-output-decision.js";
 import { registerAutomationSourceMessageDeliveryHandler, registerAutomationTargetMessageDeliveryHandler } from "../../automations/automation-action-executor.js";
 import { MessagingBindingService } from "./messaging-binding-service";
@@ -131,6 +150,7 @@ type AutomationTurnMessagingContext = {
 
 export type MessagingControllerOptions = {
   appUpdateControls?: () => MessagingAppUpdateControls | undefined;
+  resolveAutoCompactionRules?: () => readonly DesktopAutoCompactionRule[];
   requestStore?: MessagingRequestStore;
   sourceInstanceId?: string;
   adapter: MessagingAdapter;
@@ -141,6 +161,9 @@ export type MessagingControllerOptions = {
    * implicitly Admin (exactly as before RBAC shipped).
    */
   rbacPolicy?: MessagingRbacPolicyProvider;
+  workflowInboundHandler?: (
+    event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean,
+  ) => Promise<void> | undefined;
   automationInboundHandler?: (
     event: Extract<MessagingInboundEvent, { kind: "media" | "text" }>,
   ) => Promise<boolean>;
@@ -291,7 +314,13 @@ export class MessagingController {
   private readonly queuedTurnActions = new Set<Promise<void>>();
   private readonly interactionMapper: MessagingInteractionMapper;
   private readonly turns: MessagingTurns;
-  private readonly contextUsageSummariesByThreadKey = new Map<string, string>();
+  private readonly contextUsageSummariesByThreadKey = new Map<
+    string,
+    ThreadContextUsageCacheEntry
+  >();
+  private cachedSavedAutoCompactionRules?: readonly DesktopAutoCompactionRule[];
+  private cachedEffectiveAutoCompactionRules: readonly EffectiveAutoCompactionRule[] =
+    DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
   private readonly typingActivityLastSignaledAt = new Map<string, number>();
   private readonly preparingTurnActivity = new Map<string, {
     attempts: Set<symbol>;
@@ -366,6 +395,8 @@ export class MessagingController {
   private newThreadHostPorts?: MessagingNewThreadHost;
   private readonly reviewWorkflow: MessagingReviewWorkflow;
   private reviewHostPorts?: MessagingReviewHost;
+  private readonly todoWorkflow: MessagingTodoWorkflow;
+  private todoHostPorts?: MessagingTodoWorkflowHost;
 
   private readonly agentToolWorkflow: MessagingAgentTools;
   private agentToolHostPorts?: MessagingAgentToolHost;
@@ -373,6 +404,7 @@ export class MessagingController {
   private monitorHostPorts?: MessagingMonitorHost;
 
   private readonly pendingRequests: MessagingPendingRequestWorkflow;
+  private readonly planReviews: MessagingPlanReviewWorkflow;
   private pendingRequestHostPorts?: MessagingPendingRequestHost;
 
   constructor(private readonly options: MessagingControllerOptions) {
@@ -408,6 +440,14 @@ export class MessagingController {
       now: () => this.now(),
       get logger() { return readLogger(); },
       host: () => this.reviewHost(),
+    });
+    this.todoWorkflow = new MessagingTodoWorkflow({
+      get store() { return readStore(); },
+      get backend() { return readBackend(); },
+      get capabilityProfile() { return readCapabilityProfile(); },
+      now: () => this.now(),
+      get logger() { return readLogger(); },
+      host: () => this.todoHost(),
     });
     this.commandHandlers = new MessagingCommandHandlers({
       get store() { return readStore(); },
@@ -446,6 +486,21 @@ export class MessagingController {
       now: () => this.now(),
       get logger() { return readLogger(); },
       host: () => this.pendingRequestHost(),
+    });
+    this.planReviews = new MessagingPlanReviewWorkflow({
+      get store() { return readStore(); },
+      get backend() { return readBackend(); },
+      now: () => this.now(),
+      get logger() { return readLogger(); },
+      host: () => ({
+        deliver: (...args) => this.deliver(...args),
+        deliverArtifactForBinding: (...args) => this.outboundDelivery.deliverArtifactForBinding(...args),
+        storePendingIntent: (...args) => this.storePendingIntent(...args),
+        newIntentId: (...args) => this.newIntentId(...args),
+        requirePermission: (...args) => this.accessControl.requirePermission(...args),
+        requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
+        startPreparedInput: (...args) => this.inboundTurns.startPreparedInput(...args),
+      }),
     });
     const readAgentToolConfig = () => this.options;
     const readPrivateResponses = () => this.privateResponses;
@@ -713,6 +768,21 @@ export class MessagingController {
       }
     }
 
+    if (event.kind === "text" && this.options.workflowInboundHandler && !event.observedOnly && !event.actor.isBot) {
+      const { channel, connectionId, conversation } = event.channel;
+      const permitted = () => {
+        const current = this.accessControl.resolveActorPermissions(event);
+        return !this.disposed && this.isChannelInScope(event.channel) && !!current?.permissions.has("message.reply")
+          && current.permissions.has("tools.thread_orchestration");
+      };
+      // A passive tap only. No adapter replies or changes to ordinary routing.
+      if (permitted()) {
+        void this.options.workflowInboundHandler({
+          platform: channel, connectionId, conversationId: conversation.id, actorId: event.actor.platformUserId,
+          id: event.id, sourceKey: buildSourceEventKey(event), text: event.text,
+        }, permitted)?.catch(() => this.logger.debug?.("workflow message not admitted"));
+      }
+    }
     if (event.kind === "media") {
       await this.inboundTurns.handleMedia(event);
       return;
@@ -899,13 +969,16 @@ export class MessagingController {
       get interactionMapper() { return readController().interactionMapper; },
       get callbackHandlers() { return readController().callbackHandlers; },
       presentSkillsBrowser: (...args) => this.presentSkillsBrowser(...args),
+      presentUnavailableModelPicker: (...args) => this.threadSettings.presentUnavailableModelPicker(...args),
       handleReviewTextAnswer: (...args) => this.reviewWorkflow.handleReviewTextAnswer(...args),
       handleQuestionnaireTextAnswer: (...args) => this.pendingRequests.handleQuestionnaireTextAnswer(...args),
+      handlePlanReviewTextAnswer: (...args) => this.planReviews.handleTextAnswer(...args),
       deliver: (...args) => this.deliver(...args),
       newIntentId: (...args) => this.newIntentId(...args),
       cycleToolUpdateMode: (...args) => this.threadSettings.cycleToolUpdateMode(...args),
       cycleStreamingResponseMode: (...args) => this.threadSettings.cycleStreamingResponseMode(...args),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
+      requireFullAccessReply: (...args) => this.accessControl.requireFullAccessReply(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       get bindingService() { return readController().bindingService; },
       defaultAgentRouteBinding: (...args) => this.defaultAgentRouteBinding(...args),
@@ -1046,12 +1119,99 @@ export class MessagingController {
     };
   }
 
+  private todoHost(): MessagingTodoWorkflowHost {
+    return this.todoHostPorts ??= {
+      filterBindingsForChannel: (...args) => this.filterBindingsForChannel(...args),
+      deliver: (...args) => this.deliver(...args),
+      storePendingIntent: (...args) => this.storePendingIntent(...args),
+      newIntentId: (...args) => this.newIntentId(...args),
+      getBackendSummary: (...args) => this.getBackendSummary(...args),
+      requirePermission: (...args) => this.accessControl.requirePermission(...args),
+      actorHasPermission: (...args) => this.accessControl.actorHasPermission(...args),
+      requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
+      requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
+      rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
+      resolveFullAccessControls: (...args) => this.accessControl.resolveFullAccessControls(...args),
+      resolveFullAccessWarning: (...args) => this.accessControl.resolveFullAccessWarning(...args),
+      deliverFullAccessPolicyError: (...args) => this.accessControl.deliverFullAccessPolicyError(...args),
+      recordFullAccessPolicyViolation: (...args) => this.accessControl.recordFullAccessPolicyViolation(...args),
+      presentReviewPicker: (...args) => this.reviewWorkflow.presentReviewPicker(...args),
+      attachStartedThreadToChildConversation: (...args) => this.attachStartedThreadToChildConversation(...args),
+      desktopActivityLog: (...args) => this.desktopActivityLog(...args),
+    };
+  }
+
+  private async attachStartedThreadToChildConversation(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundEvent;
+    startedThread: ThreadTodoStartedThread;
+    title: string;
+    localInstanceId?: string;
+  }): Promise<MessagingTodoChildAttachmentResult> {
+    const turnId = `todo-dispatch:${this.now()}`;
+    const liveOrigin: ActiveAgentMessagingOrigin = {
+      binding: params.binding,
+      event: params.event,
+    };
+    const ownerRemoteInstanceId =
+      params.binding.federatedThread?.target.scope === "remote"
+        ? params.binding.federatedThread.target.instanceId
+        : undefined;
+    const resolvedInstanceId = params.startedThread.instanceId ?? ownerRemoteInstanceId;
+    const attachInstanceId =
+      resolvedInstanceId
+      && params.localInstanceId
+      && resolvedInstanceId === params.localInstanceId
+        ? undefined
+        : resolvedInstanceId;
+    const response = await this.agentToolWorkflow.attachThreadHereFromAgentMessagingOrigin(
+      {
+        operation: "attach_thread_here",
+        context: {
+          backend: params.binding.backend,
+          threadId: params.binding.threadId,
+          turnId,
+        },
+        args: {
+          backend: params.startedThread.backend,
+          threadId: params.startedThread.threadId,
+          ...(attachInstanceId
+            ? { instanceId: attachInstanceId }
+            : {}),
+          placement: "new_child",
+          targetKind: "thread",
+          title: params.title,
+        },
+      },
+      liveOrigin,
+    );
+    if (
+      response.ok
+      && "outcome" in response.data
+      && response.data.outcome === "created_and_attached"
+    ) {
+      const conversation = response.data.createdConversation ?? response.data.conversation;
+      return {
+        attached: true,
+        conversationId: conversation.id,
+        conversationKind: conversation.kind,
+        conversationTitle: conversation.title,
+      };
+    }
+    return {
+      attached: false,
+      ...(!response.ok ? { reason: response.error.message } : {}),
+    };
+  }
+
   private commandHost(): MessagingCommandHost {
     return this.commandHostPorts ??= {
+      readSavedPromptProject: (binding) => this.readSavedPromptProject(binding),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       handleStatusCallback: (...args) => this.callbackHandlers.handleStatusCallback(...args),
       presentStatus: (...args) => this.presentStatus(...args),
+      presentTodos: (...args) => this.todoWorkflow.presentTodosCommand(...args),
       detachBinding: (...args) => this.bindingService.detachBinding(...args),
       presentResumeBrowser: (...args) => this.browse.presentResumeBrowser(...args),
       presentAgentBrowser: (...args) => this.browse.presentAgentBrowser(...args),
@@ -1102,6 +1262,8 @@ export class MessagingController {
       get streamingResponsesDefault() { return readController().streamingResponsesDefault; },
       requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
       desktopActivityLog: (...args) => this.desktopActivityLog(...args),
+      readOpenTodoCount: (...args) => this.todoWorkflow.readOpenTodoCount(...args),
+      retireBindingTodo: (...args) => this.todoWorkflow.retireBindingTodo(...args),
     };
   }
 
@@ -1125,6 +1287,7 @@ export class MessagingController {
       retireApprovalIntent: (...args) => this.pendingRequests.retireApprovalIntent(...args),
       resumeBindingForPendingIntent: (...args) => this.pendingRequests.resumeBindingForPendingIntent(...args),
       handleQuestionnaireAction: (...args) => this.pendingRequests.handleQuestionnaireAction(...args),
+      handlePlanReviewAction: (...args) => this.planReviews.handleAction(...args),
       handleReviewAction: (...args) => this.reviewWorkflow.handleReviewAction(...args),
       get turnAdmission() { return readController().turnAdmission; },
       isDisposed: () => this.disposed,
@@ -1186,6 +1349,9 @@ export class MessagingController {
       presentHandoffBranchPicker: (...args) => this.handoff.presentHandoffBranchPicker(...args),
       executeHandoff: (...args) => this.handoff.executeHandoff(...args),
       presentModelPicker: (...args) => this.threadSettings.presentModelPicker(...args),
+      presentUnavailableModelPicker: (...args) => this.threadSettings.presentUnavailableModelPicker(...args),
+      applyUnavailableModelSelection: (...args) => this.threadSettings.applyUnavailableModelSelection(...args),
+      cancelUnavailableModelRecovery: (...args) => this.threadSettings.cancelUnavailableModelRecovery(...args),
       presentReasoningPicker: (...args) => this.threadSettings.presentReasoningPicker(...args),
       presentStatusAcpRuntimeModePicker: (...args) => this.threadSettings.presentStatusAcpRuntimeModePicker(...args),
       setBindingModel: (...args) => this.threadSettings.setBindingModel(...args),
@@ -1215,6 +1381,8 @@ export class MessagingController {
       deliverNewThreadPromptFailure: (...args) => this.inboundTurns.deliverNewThreadPromptFailure(...args),
       applyNewThreadAcpRuntimeMode: (...args) => this.newThreadWorkflow.applyNewThreadAcpRuntimeMode(...args),
       applyBindingAcpRuntimeMode: (...args) => this.threadSettings.applyBindingAcpRuntimeMode(...args),
+      handleTodoCallback: (...args) => this.todoWorkflow.handleTodoCallback(...args),
+      presentTodos: (...args) => this.todoWorkflow.presentTodosCommand(...args),
       recordFullAccessPolicyViolation: (...args) => this.accessControl.recordFullAccessPolicyViolation(...args),
       queueAuditKey: (...args) => this.queueAuditKey(...args),
       get pendingQueueAuditMessages() { return readController().pendingQueueAuditMessages; },
@@ -1241,6 +1409,7 @@ export class MessagingController {
       reconcileQueuedAgentMessagingOrigin: (...args) => this.reconcileQueuedAgentMessagingOrigin(...args),
       rememberContextUsageSummary: (...args) => this.rememberContextUsageSummary(...args),
       handleBackendRequestResolved: (...args) => this.pendingRequests.handleBackendRequestResolved(...args),
+      handleBackendGuardianReview: (...args) => this.pendingRequests.handleBackendGuardianReview(...args),
       handleExecutionModeQueued: (...args) => this.handleExecutionModeQueued(...args),
       refreshStatusSurfacesForThread: (...args) => this.bindingService.refreshStatusSurfacesForThread(...args),
       handleExecutionModeQueueCleared: (...args) => this.handleExecutionModeQueueCleared(...args),
@@ -1289,6 +1458,9 @@ export class MessagingController {
       deliverTurnFailureMessage: (...args) => this.deliverTurnFailureMessage(...args),
       deliverResponseBlockedNotice: (...args) => this.deliverResponseBlockedNotice(...args),
       deliverArtifactForBinding: (...args) => this.outboundDelivery.deliverArtifactForBinding(...args),
+      readPendingPlan: (...args) => this.planReviews.readPendingPlan(...args),
+      presentPlanReview: (...args) => this.planReviews.present(...args),
+      closePlanReviews: (...args) => this.planReviews.closeForThread(...args),
       renderAutomaticBindingStatus: (...args) => this.bindingService.renderAutomaticBindingStatus(...args),
       threadContextWithNameFromEvent: (...args) => this.bindingService.threadContextWithNameFromEvent(...args),
       signalTurnActivity: (...args) => this.signalTurnActivity(...args),
@@ -1296,11 +1468,17 @@ export class MessagingController {
       completePrivateReplyContinuation: (...args) => this.completePrivateReplyContinuation(...args),
       forgetAutomationTurn: (...args) => this.forgetAutomationTurn(...args),
       forgetAgentMessagingOrigin: (...args) => this.forgetAgentMessagingOrigin(...args),
+      handleThreadTodosChanged: (...args) => this.handleThreadTodosChanged(...args),
     };
   }
 
   handleBackendEvent(event: AgentEvent): Promise<void> {
     return this.backendEventRouter.handleBackendEvent(event);
+  }
+
+  async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
+    if (this.disposed) return;
+    await this.todoWorkflow.handleThreadTodosChanged(event);
   }
 
   deliverAppUpdateNotice(
@@ -3121,11 +3299,15 @@ export class MessagingController {
     if (typeof params.threadId !== "string") {
       return;
     }
-    const summary = contextUsageSummaryFromValue(params.tokenUsage);
-    if (!summary) {
+    const incoming = extractContextUsageParts(
+      event.notification.method === "thread/contextWindow/updated"
+        ? event.notification.params
+        : params.tokenUsage,
+    );
+    if (!incoming) {
       return;
     }
-    this.contextUsageSummariesByThreadKey.set(
+    const threadKey =
       event.federationTarget?.scope === "remote"
         ? federatedThreadIdentityKey(
             buildFederatedThreadRef({
@@ -3134,17 +3316,69 @@ export class MessagingController {
               threadId: params.threadId,
             }),
           )
-        : buildThreadIdentityKey(event.backend, params.threadId),
-      summary,
+        : buildThreadIdentityKey(event.backend, params.threadId);
+    const previous = this.contextUsageSummariesByThreadKey.get(threadKey);
+    const merged: ThreadContextUsageCacheEntry = incoming.explicitSummary
+      ? { explicitSummary: incoming.explicitSummary }
+      : {
+          contextWindow: incoming.contextWindow ?? previous?.contextWindow,
+          contextWindowLabel:
+            incoming.contextWindow
+              ? undefined
+              : incoming.contextWindowLabel ?? previous?.contextWindowLabel,
+          tokenUsageLabel:
+            incoming.tokenUsageLabel ?? previous?.tokenUsageLabel,
+          costLabel: incoming.costLabel ?? previous?.costLabel,
+        };
+    if (this.contextUsageSummariesByThreadKey.has(threadKey)) {
+      // Refresh recency so active bound threads are not evicted by bursts of
+      // unrelated local or federated thread updates.
+      this.contextUsageSummariesByThreadKey.delete(threadKey);
+    }
+    rememberBoundedMap(
+      this.contextUsageSummariesByThreadKey,
+      threadKey,
+      merged,
+      MAX_CONTEXT_USAGE_SUMMARY_THREADS,
     );
+  }
+
+  private resolveEffectiveAutoCompactionRules(): readonly EffectiveAutoCompactionRule[] {
+    const saved = this.options.resolveAutoCompactionRules?.();
+    if (!saved || saved.length === 0) {
+      this.cachedSavedAutoCompactionRules = saved;
+      this.cachedEffectiveAutoCompactionRules = DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+      return DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+    }
+    if (
+      saved === this.cachedSavedAutoCompactionRules
+      || sameAutoCompactionRules(saved, this.cachedSavedAutoCompactionRules)
+    ) {
+      this.cachedSavedAutoCompactionRules = saved;
+      return this.cachedEffectiveAutoCompactionRules;
+    }
+    this.cachedSavedAutoCompactionRules = saved;
+    this.cachedEffectiveAutoCompactionRules = effectiveAutoCompactionRules(saved);
+    return this.cachedEffectiveAutoCompactionRules;
   }
 
   private contextUsageSummaryForBinding(
     binding: MessagingBindingRecord,
+    model?: string,
   ): string | undefined {
-    return this.contextUsageSummariesByThreadKey.get(
+    const cached = this.contextUsageSummariesByThreadKey.get(
       this.threadKeyForBinding(binding),
     );
+    if (!cached) {
+      return undefined;
+    }
+    const ownedElsewhere = federationTargetForBinding(binding)?.scope === "remote";
+    return formatContextUsageSummary(cached, {
+      effectiveRules: this.resolveEffectiveAutoCompactionRules(),
+      backend: binding.backend,
+      model: model ?? binding.preferences?.model,
+      ownedElsewhere,
+    });
   }
 
   private async deliverInvalidStatusSelection(
@@ -4738,6 +4972,10 @@ export class MessagingController {
     );
   }
 
+  discoverTools(...args: Parameters<MessagingAccessControl["discoverTools"]>) {
+    return this.accessControl.discoverTools(...args);
+  }
+
   async authorizeRetainedTool(
     context: PwrAgentMessagingRequest["context"],
     check: Parameters<MessagingController["checkDynamicToolPermission"]>[0],
@@ -4768,10 +5006,76 @@ export class MessagingController {
       const target = { scope: "remote" as const, instanceId: request.ref.ownerInstanceId };
       detail.thread = { ...detail.thread, federation: { ref: { backend: request.ref.backend, threadId: request.ref.threadId, target }, instanceLabel: target.instanceId } };
     }
-    return { kind: "thread" as const, thread: detail.thread, workspaceDirectories: detail.workspaceDirectories };
+    let workspaceDirectories = detail.workspaceDirectories;
+    const needsAllPagedWorkspaces = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope !== "primary"
+      && detail.workspaceDirectoriesIncomplete,
+    );
+    const needsPrimaryWorkspacePage = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope === "primary"
+      && detail.workspaceDirectoriesIncomplete
+      && (detail.workspaceDirectories?.length ?? 0) === 0,
+    );
+    if (needsAllPagedWorkspaces || needsPrimaryWorkspacePage) {
+      for (let restart = 0; restart < 2; restart += 1) {
+        let cursor: string | undefined;
+        let revision: string | undefined;
+        let pages = 0;
+        let bytes = 0;
+        const seen = new Set<string>();
+        const collected: NonNullable<typeof workspaceDirectories> = [];
+        try {
+          do {
+            if (++pages > 100) throw new Error("Workspace directory collection exceeds its page budget.");
+            const response = await this.options.backend.getNavigationSelectedDetail({
+              protocol: 2,
+              ref: request.ref,
+              federationTarget: request.federationTarget,
+              collection: { name: "workspaceDirectories", cursor },
+            });
+            const page = response.collectionPage;
+            if (response.protocol !== 2 || response.readiness !== "ready" || response.identity !== "present"
+              || response.ref.backend !== request.ref.backend || response.ref.threadId !== request.ref.threadId
+              || response.ref.ownerInstanceId !== request.ref.ownerInstanceId
+              || !page || page.name !== "workspaceDirectories"
+              || (revision !== undefined && page.revision !== revision)
+              || page.complete === Boolean(page.nextCursor)
+              || (page.nextCursor && seen.has(page.nextCursor))) {
+              throw new Error("The owning instance did not provide matching ready workspace directories.");
+            }
+            revision = page.revision;
+            const batch = page.values.workspaceDirectories ?? [];
+            bytes += Buffer.byteLength(JSON.stringify(batch), "utf8");
+            if (bytes > 8 * 1024 * 1024) throw new Error("Workspace directory collection exceeds its retained budget.");
+            collected.push(...batch);
+            if (needsPrimaryWorkspacePage) break;
+            cursor = page.nextCursor;
+            if (cursor) seen.add(cursor);
+          } while (cursor);
+          workspaceDirectories = collected;
+          break;
+        } catch (error) {
+          const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+          const message = error instanceof Error ? error.message : String(error);
+          if (restart === 0 && (code === "navigation_cursor_expired" || message.includes("navigation_cursor_expired"))) continue;
+          throw error;
+        }
+      }
+    }
+    return { kind: "thread" as const, thread: detail.thread, workspaceDirectories };
   }
   private async readExactNavigationThread(request: Omit<NavigationSelectedDetailRequest, "protocol">): Promise<NavigationThreadSummary | undefined> {
     return (await this.readExactNavigationContext(request)).thread;
+  }
+
+  private async readSavedPromptProject(binding: MessagingBindingRecord): Promise<string | undefined> {
+    const target = federationTargetForBinding(binding);
+    const context = await this.readExactNavigationContext({ ref: { backend: binding.backend, threadId: binding.threadId,
+      ...(target?.scope === "remote" ? { ownerInstanceId: target.instanceId } : {}) },
+      federationTarget: target });
+    return context.thread?.linkedDirectories[0]?.path || undefined;
   }
 
   private async readBoundWorkspaceContext(binding: MessagingBindingRecord): Promise<MessagingThreadContext> {
@@ -4896,45 +5200,169 @@ export class MessagingController {
 
 export { isMessagingInteractivePendingRequest };
 
-function contextUsageSummaryFromValue(value: unknown): string | undefined {
-  const explicitSummary = findStringField(value, "summary");
-  if (explicitSummary) {
-    return explicitSummary;
-  }
+export const MAX_CONTEXT_USAGE_SUMMARY_THREADS = 512;
 
-  const usage = findTokenUsageRecord(value);
-  if (!usage) {
+type ThreadContextUsageCacheEntry = {
+  explicitSummary?: string;
+  contextWindow?: { usedTokens: number; modelContextWindow: number };
+  contextWindowLabel?: string;
+  tokenUsageLabel?: string;
+  costLabel?: string;
+};
+
+export function formatMessagingContextWindowLabel(params: {
+  usedTokens: number;
+  reportedContextWindow: number;
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[];
+  backend?: string;
+  model?: string;
+  ownedElsewhere?: boolean;
+}): string | undefined {
+  if (
+    !Number.isFinite(params.usedTokens)
+    || params.usedTokens < 0
+    || !Number.isFinite(params.reportedContextWindow)
+    || params.reportedContextWindow <= 0
+  ) {
     return undefined;
   }
+  const measured = measureContextWindowBudget({
+    usedTokens: params.usedTokens,
+    reportedContextWindow: params.reportedContextWindow,
+    effectiveRules: params.effectiveRules,
+    savedRules: params.savedRules,
+    backend: params.backend,
+    model: params.model,
+    ownedElsewhere: params.ownedElsewhere,
+  });
+  return `Context: ${formatContextUsageNumber(measured.usedTokens)} / ${formatContextUsageNumber(measured.effectiveContextWindow)} (${Math.round(measured.usedPercent)}%)`;
+}
 
-  const cachedInputTokens = Math.max(
-    0,
-    readNumberField(usage, "cachedInputTokens", "cached_input_tokens") ?? 0,
-  );
-  const inputTokens = Math.max(
-    0,
-    readNumberField(usage, "inputTokens", "input_tokens") ?? 0,
-  );
-  const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
-  const outputTokens = Math.max(
-    0,
-    readNumberField(usage, "outputTokens", "output_tokens") ?? 0,
-  );
-  const reasoningOutputTokens = Math.max(
-    0,
-    readNumberField(usage, "reasoningOutputTokens", "reasoning_output_tokens") ?? 0,
-  );
-  const outputLabel = reasoningOutputTokens > 0
-    ? `${formatContextUsageNumber(outputTokens)} out (${formatContextUsageNumber(
-        reasoningOutputTokens,
-      )} reasoning)`
-    : `${formatContextUsageNumber(outputTokens)} out`;
+function extractContextUsageParts(
+  value: unknown,
+): ThreadContextUsageCacheEntry | undefined {
+  const explicitSummary = findStringField(value, "summary");
+  if (explicitSummary) {
+    return { explicitSummary };
+  }
 
-  return [
-    `Latest request usage: ${formatContextUsageNumber(uncachedInputTokens)} uncached in`,
-    `${formatContextUsageNumber(cachedInputTokens)} cached`,
-    outputLabel,
-  ].join(" · ");
+  const costLabel = formatReportedUsageCost(value);
+  const root = asPlainRecord(value);
+  const usedTokens = root ? readNumberField(root, "usedTokens", "used_tokens") : undefined;
+  const modelContextWindow = root
+    ? readNumberField(root, "modelContextWindow", "model_context_window")
+    : undefined;
+  const contextWindow =
+    usedTokens !== undefined
+    && usedTokens >= 0
+    && modelContextWindow !== undefined
+    && modelContextWindow > 0
+      ? { usedTokens, modelContextWindow }
+      : undefined;
+
+  const usage = findTokenUsageRecord(value);
+  let tokenUsageLabel: string | undefined;
+  if (usage) {
+    const cachedInputTokens = Math.max(
+      0,
+      readNumberField(usage, "cachedInputTokens", "cached_input_tokens") ?? 0,
+    );
+    const inputTokens = Math.max(
+      0,
+      readNumberField(usage, "inputTokens", "input_tokens") ?? 0,
+    );
+    const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+    const outputTokens = Math.max(
+      0,
+      readNumberField(usage, "outputTokens", "output_tokens") ?? 0,
+    );
+    const reasoningOutputTokens = Math.max(
+      0,
+      readNumberField(usage, "reasoningOutputTokens", "reasoning_output_tokens") ?? 0,
+    );
+    const outputLabel = reasoningOutputTokens > 0
+      ? `${formatContextUsageNumber(outputTokens)} out (${formatContextUsageNumber(
+          reasoningOutputTokens,
+        )} reasoning)`
+      : `${formatContextUsageNumber(outputTokens)} out`;
+    tokenUsageLabel = [
+      `Latest request usage: ${formatContextUsageNumber(uncachedInputTokens)} uncached in`,
+      `${formatContextUsageNumber(cachedInputTokens)} cached`,
+      outputLabel,
+    ].join(" · ");
+  }
+
+  if (!contextWindow && !tokenUsageLabel && !costLabel) {
+    return undefined;
+  }
+  return {
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(tokenUsageLabel ? { tokenUsageLabel } : {}),
+    ...(costLabel ? { costLabel } : {}),
+  };
+}
+
+function formatContextUsageSummary(
+  entry: ThreadContextUsageCacheEntry,
+  budgetContext?: {
+    effectiveRules?: readonly EffectiveAutoCompactionRule[];
+    savedRules?: readonly DesktopAutoCompactionRule[];
+    backend?: string;
+    model?: string;
+    ownedElsewhere?: boolean;
+  },
+): string | undefined {
+  if (entry.explicitSummary) {
+    return entry.explicitSummary;
+  }
+  const contextWindowLabel = entry.contextWindow
+    ? formatMessagingContextWindowLabel({
+        usedTokens: entry.contextWindow.usedTokens,
+        reportedContextWindow: entry.contextWindow.modelContextWindow,
+        ...budgetContext,
+      })
+    : entry.contextWindowLabel;
+  const segments = [
+    ...(contextWindowLabel ? [contextWindowLabel] : []),
+    ...(entry.tokenUsageLabel ? [entry.tokenUsageLabel] : []),
+    ...(entry.costLabel ? [entry.costLabel] : []),
+  ];
+  if (segments.length === 0) {
+    return undefined;
+  }
+  if (!contextWindowLabel && !entry.tokenUsageLabel && entry.costLabel) {
+    return `Session cost: ${entry.costLabel}`;
+  }
+  return segments.join(" · ");
+}
+
+export function contextUsageSummaryFromValue(value: unknown): string | undefined {
+  const parts = extractContextUsageParts(value);
+  return parts ? formatContextUsageSummary(parts) : undefined;
+}
+
+function formatReportedUsageCost(value: unknown): string | undefined {
+  const root = asPlainRecord(value);
+  const cost = asPlainRecord(root?.cost);
+  if (!cost) {
+    return undefined;
+  }
+  const amount = readNumberField(cost, "amount");
+  const currency = typeof cost.currency === "string" ? cost.currency.trim() : "";
+  if (amount === undefined || amount < 0 || !currency) {
+    return undefined;
+  }
+  const formattedAmount =
+    amount >= 0.1
+      ? amount.toFixed(2)
+      : (() => {
+          const precise = amount.toFixed(3);
+          return precise.endsWith("0") ? amount.toFixed(2) : precise;
+        })();
+  return currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${currency}`;
 }
 
 function findTokenUsageRecord(value: unknown): Record<string, unknown> | undefined {

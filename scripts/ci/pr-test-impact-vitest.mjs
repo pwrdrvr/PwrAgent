@@ -3,9 +3,11 @@ import { isBuiltin } from "node:module";
 import path from "node:path";
 import ts from "typescript";
 import { createVitest } from "vitest/node";
-import { namesFile, testSidePath } from "./pr-test-impact.mjs";
+import { namesFile, scalingAuditDirectory, testSidePath, unownedScalingAuditInputs } from "./pr-test-impact.mjs";
 
 const codeFile = /\.[cm]?[jt]sx?$/;
+const rendererStylesheet = /^apps\/desktop\/src\/renderer\/src\/styles\/[^/]+\.css$/;
+const readsFile = /\breadFile(?:Sync)?\b/;
 // A test that lists directories can read a file that no module imports.
 const enumeratesFiles = /readdirSync|readdir\(|opendir|globSync|fast-glob|tinyglobby|\bglob\(|ls-files/;
 // A loader whose specifier is computed can load a file that it only names
@@ -16,6 +18,7 @@ const computedLoader = /\bimport\s*\(\s*(?:[^"'`\s)]|`[^`]*\$\{)|\brequire\s*\(\
 const bundlesSource = /(?:\bfrom\s*|\bimport\(\s*|\brequire\(\s*)["'](?:esbuild|vite|electron-vite|rollup|rolldown)["']/;
 const loadsSource = /\bnew Worker\(|["'`]tsx["'`/]|--experimental-(?:strip|transform)-types/;
 const e2eDirectory = "apps/desktop/e2e/";
+const rendererLayoutDirectory = "apps/desktop/renderer-layout/";
 const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
 function hasOpaqueImport(source) {
@@ -137,12 +140,12 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
     const loadGraph = async () => {
       if (graph) return graph;
       const baseline = await related([".local/ci/nonexistent-impact-graph-control"]);
-      if (baseline.length) {
-        return graph = { full: { mode: "full", reason: "Vitest graph has unrelated transform or resolution errors", tests: baseline.length } };
-      }
       const environments = [...new Set(ctx.projects.flatMap((project) => Object.values(project.vite.environments)))];
       const unresolved = await findUnresolvedStaticImport(environments);
       if (unresolved) return graph = { full: { mode: "full", reason: "unresolved static import in Vitest graph", ...unresolved } };
+      if (baseline.length) {
+        return graph = { full: { mode: "full", reason: "Vitest graph has unrelated transform or resolution errors", tests: baseline.length } };
+      }
 
       const edges = new Map();
       for (const environment of environments) {
@@ -171,7 +174,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       return graph = { edges, text, importers: reverse(edges) };
     };
 
-    const select = async (changes) => {
+    const select = async (changes, diff) => {
       // A file that two projects collect would need a selection per project.
       if (!specs.length || new Set(specs.map(fileOf)).size !== specs.length) {
         return { mode: "full", reason: "missing or ambiguous Vitest test inventory" };
@@ -188,10 +191,10 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       const specFiles = new Map(specs.map((spec) => [fileOf(spec), spec]));
       const specsAmong = (files) => [...files].filter((file) => specFiles.has(file));
       // Files that name a changed file in a string.
-      const literalOwners = (file, loadersOnly = false) => {
+      const literalOwners = (file, sourceFilter) => {
         const named = namesFile(file);
         return [...edges.keys()].filter((candidate) => candidate !== file && named(text(candidate))
-          && (!loadersOnly || computedLoader.test(text(candidate))));
+          && (!sourceFilter || sourceFilter.test(text(candidate))));
       };
 
       const selected = new Map();
@@ -205,6 +208,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         selected.set(key, entry);
       };
       const ignored = [];
+      let optInAuditFiles;
 
       // Vitest decides relevance: it knows mocks, setup files, snapshots and
       // configuration. The local graph only attributes and narrows its answer.
@@ -236,7 +240,10 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
           const owners = reached.filter((spec) => affected.has(spec));
           if (!owners.length) return { mode: "full", reason: "no Vitest graph owner for changed source", file };
           owners.forEach((spec) => add(spec, { file, reason: spec === file ? "edited test" : "Vitest related source" }));
-          if (codeFile.test(file)) reference(literalOwners(file, true));
+          // A stylesheet can have an import owner and still be read from
+          // disk by contracts that Vitest cannot link to it.
+          if (rendererStylesheet.test(file)) reference(literalOwners(file, readsFile));
+          else if (codeFile.test(file)) reference(literalOwners(file, computedLoader));
           continue;
         }
         if (isTypeOnly(root, file)) {
@@ -246,14 +253,20 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         const owners = literalOwners(file);
         if (owners.length) reference(owners);
         else if (file.startsWith(e2eDirectory)) ignored.push({ file, reason: "Playwright-only input" });
-        else return { mode: "full", reason: "no unit owner for changed input", file };
+        else if (file.startsWith(rendererLayoutDirectory)) ignored.push({ file, reason: "Renderer layout Playwright input" });
+        else if (file.startsWith(scalingAuditDirectory) && (optInAuditFiles ??= unownedScalingAuditInputs(root, diff)).includes(file)) {
+          ignored.push({ file, reason: "verified opt-in scaling audit input" });
+        } else {
+          return { mode: "full", reason: "no unit owner for changed input", file };
+        }
       }
       // Vitest also selects through setup files, snapshots and environments.
       for (const file of affected) {
         if (!explained.has(file)) add(file, { reason: "Vitest related input" });
       }
       const product = changes.some(({ status, file }) => !testSidePath.test(file) && !specFiles.has(file)
-        && !file.startsWith(e2eDirectory) && (status === "D" || !isTypeOnly(root, file)));
+        && !file.startsWith(e2eDirectory) && !file.startsWith(rendererLayoutDirectory)
+        && (status === "D" || !isTypeOnly(root, file)));
       for (const file of edges.keys()) {
         const testSide = testSidePath.test(file) || specFiles.has(file);
         const content = testSide || product ? text(file) : "";
@@ -275,9 +288,31 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       if (loaded.full) return false;
       const specFiles = new Set(specs.map(fileOf));
       return [...dependents(loaded.importers, file)].every((dependent) => testSidePath.test(dependent)
-        || specFiles.has(dependent) || dependent.startsWith(e2eDirectory));
+        || specFiles.has(dependent) || dependent.startsWith(e2eDirectory)
+        || dependent.startsWith(rendererLayoutDirectory));
     };
+    select.allSpecs = () => specs
+      .map((spec) => ({ project: spec.project.name, file: fileOf(spec) }))
+      .sort((a, b) => keyOfEntry(a).localeCompare(keyOfEntry(b), "en"));
     return await callback(select);
+  } finally {
+    await ctx.close();
+  }
+}
+
+export async function listVitestSpecs(root, config = "vitest.linux-ci.mts") {
+  const ctx = await createVitest("test", {
+    root,
+    config: path.resolve(root, config),
+    watch: false,
+    run: true,
+  });
+  try {
+    const relative = (file) => path.relative(root, file).split(path.sep).join("/");
+    const specs = await ctx.globTestSpecifications();
+    return specs
+      .map((spec) => ({ project: spec.project.name, file: relative(spec.moduleId) }))
+      .sort((a, b) => keyOfEntry(a).localeCompare(keyOfEntry(b), "en"));
   } finally {
     await ctx.close();
   }

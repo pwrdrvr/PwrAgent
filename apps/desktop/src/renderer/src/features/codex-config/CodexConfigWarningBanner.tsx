@@ -221,7 +221,7 @@ export function CodexConfigWarningBanner(props: {
   const suppressionSaving = savingWarningId === notice.id;
 
   return (
-    <aside className="codex-config-warning-banner" role="alert">
+    <div className="codex-config-warning-banner" role="alert">
       <div className="codex-config-warning-banner__content">
         <p className="codex-config-warning-banner__eyebrow">Codex config warning</p>
         <p className="codex-config-warning-banner__message">{notice.summary}</p>
@@ -273,6 +273,6 @@ export function CodexConfigWarningBanner(props: {
           Dismiss
         </button>
       </div>
-    </aside>
+    </div>
   );
 }

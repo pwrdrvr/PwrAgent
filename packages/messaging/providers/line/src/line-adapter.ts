@@ -1,6 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Readable } from "node:stream";
 import { messagingApi } from "@line/bot-sdk";
 import type {
   MessagingPrivateConversationResolveResult,
@@ -27,6 +26,7 @@ import type {
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
 import {
+  readAttachmentResponse,
   captureMessagingInboundReceipt,
   extractMessagingPairingToken,
   MESSAGING_CALLBACK_HANDLE_TTL_MS,
@@ -72,6 +72,7 @@ const LINE_MONTHLY_QUOTA_MESSAGE = "monthly limit";
 // LINE's API rate limits and monthly quota belong to the LINE channel (the
 // bot), not to one chat. Every delivery scope shares this bucket.
 export const LINE_RATE_LIMIT_BUCKET_ID = "line:bot";
+const LINE_DOWNLOAD_LIMIT_BYTES = 200 * 1024 * 1024;
 const LINE_WEBHOOK_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
 
 export type LineProviderLogger = {
@@ -88,7 +89,7 @@ export type LineBotInfo = {
 };
 
 export type LineApi = {
-  downloadMessageContent(messageId: string): Promise<Uint8Array>;
+  downloadMessageContent(messageId: string, maxBytes?: number, signal?: AbortSignal): Promise<Uint8Array>;
   getBotInfo(): Promise<LineBotInfo>;
   pushMessage(params: { messages: LineMessage[]; to: string }): Promise<LineSendResult>;
   showLoadingAnimation?(
@@ -209,7 +210,7 @@ export class LineAdapter implements LineProviderAdapter {
     },
     inboundAttachments: {
       maxAttachmentCount: 1,
-      maxDownloadBytes: 200 * 1024 * 1024,
+      maxDownloadBytes: LINE_DOWNLOAD_LIMIT_BYTES,
       supportsDownload: true,
     },
     outboundAttachments: {
@@ -568,7 +569,7 @@ export class LineAdapter implements LineProviderAdapter {
     ) {
       throw new Error("LINE attachment exceeds the configured download limit");
     }
-    const data = await this.api.downloadMessageContent(messageId);
+    const data = await this.api.downloadMessageContent(messageId, maxBytes, request.signal);
     if (maxBytes !== undefined && data.byteLength > maxBytes) {
       throw new Error("LINE attachment exceeds the configured download limit");
     }
@@ -1359,7 +1360,6 @@ function isHeaderReader(value: unknown): value is MessagingHttpHeaderReader {
 
 export function createLineApi(channelAccessToken: string): LineApi {
   const client = new messagingApi.MessagingApiClient({ channelAccessToken });
-  const blobClient = new messagingApi.MessagingApiBlobClient({ channelAccessToken });
   return {
     async getBotInfo() {
       return await client.getBotInfo();
@@ -1370,9 +1370,16 @@ export function createLineApi(channelAccessToken: string): LineApi {
     async showLoadingAnimation(params) {
       return await client.showLoadingAnimation(params);
     },
-    async downloadMessageContent(messageId) {
-      const content = await blobClient.getMessageContent(messageId);
-      return await readableToUint8Array(content);
+    async downloadMessageContent(messageId, maxBytes = LINE_DOWNLOAD_LIMIT_BYTES, signal) {
+      // The SDK's Node stream wrapper does not forward cancellation to fetch.
+      const response = await fetch(
+        `https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`,
+        { headers: { Authorization: `Bearer ${channelAccessToken}` }, signal },
+      );
+      return readAttachmentResponse(response, maxBytes, {
+        http: `LINE attachment download failed: HTTP ${response.status}`,
+        limit: "LINE attachment exceeds the configured download limit",
+      });
     },
   };
 }
@@ -1463,7 +1470,7 @@ function titleForLineActionBubble(
     case "review":
       return intent.title;
     case "status":
-      return "Thread status";
+      return intent.id.startsWith("todo-") ? "Thread to-dos" : "Thread status";
     case "questionnaire": {
       const question = intent.questions[intent.currentIndex] ?? intent.questions[0];
       return question?.header || question?.question || "PwrAgent";
@@ -1558,29 +1565,6 @@ async function readRequestBody(
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);
-}
-
-async function readableToUint8Array(input: unknown): Promise<Uint8Array> {
-  const chunks: Buffer[] = [];
-  if (input instanceof Readable) {
-    for await (const chunk of input) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return new Uint8Array(Buffer.concat(chunks));
-  }
-  if (input instanceof ArrayBuffer) {
-    return new Uint8Array(input);
-  }
-  if (input instanceof Uint8Array) {
-    return input;
-  }
-  if (input && typeof input === "object" && Symbol.asyncIterator in input) {
-    for await (const chunk of input as AsyncIterable<Uint8Array>) {
-      chunks.push(Buffer.from(chunk));
-    }
-    return new Uint8Array(Buffer.concat(chunks));
-  }
-  throw new Error("unsupported LINE content stream");
 }
 
 function safeEqual(left: string, right: string): boolean {

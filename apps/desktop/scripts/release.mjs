@@ -19,7 +19,7 @@ import { verifyBundledGit } from "./verify-bundled-git.mjs";
  *                       package/sign an already prepared release-stage without
  *                       reinstalling dependencies or rerunning tests. Defaults
  *                       to macOS; combine with --win for Windows NSIS.
- *       --mac-arch=arm64: use an isolated Apple Silicon stage (default: universal)
+ *       --mac-arch=x64|arm64: use an isolated native macOS stage (default: universal)
  *       --linux       : build/package Linux DEB, RPM, pacman and
  *                       tar.gz artifacts for the current native
  *                       architecture (or PWRAGENT_LINUX_ARCH=x64|arm64)
@@ -59,6 +59,7 @@ import {
 import { handoffPreloadedCodesignIdentity } from "./release-signing-environment.mjs";
 import { packageMacDryrun } from "./macos-dryrun-signing.mjs";
 import { createDesktopDebugArtifact } from "./desktop-debug-artifacts.mjs";
+import { pruneReleaseStage } from "./prune-release-stage.mjs";
 // The checksum manifest is written here and parsed by the signing job when it
 // cuts the stable aliases; one module owns both halves of that format.
 import { writeWindowsChecksums } from "./windows-release-artifacts.mjs";
@@ -76,11 +77,13 @@ const repoRoot = resolve(desktopRoot, "..", "..");
 let codesignKeychainCleanup = null;
 const MAC_CANVAS_BINDINGS = [
   {
+    arch: "arm64",
     binding: "skia.darwin-arm64.node",
     lipoArch: "arm64",
     packageName: "canvas-darwin-arm64",
   },
   {
+    arch: "x64",
     binding: "skia.darwin-x64.node",
     lipoArch: "x86_64",
     packageName: "canvas-darwin-x64",
@@ -95,14 +98,15 @@ const signStageOnly = args.includes("--sign-stage-only");
 const linux = args.includes("--linux");
 const win = args.includes("--win");
 const macArch = args.find((arg) => arg.startsWith("--mac-arch="))?.split("=")[1] ?? "universal";
-if (!["universal", "arm64"].includes(macArch) || ((linux || win) && macArch !== "universal")) {
-  throw new Error("--mac-arch must be universal or arm64 and is only valid for macOS");
+if (!["universal", "x64", "arm64"].includes(macArch) || ((linux || win) && macArch !== "universal")) {
+  throw new Error("--mac-arch must be universal, x64 or arm64 and is only valid for macOS");
 }
-const stageDir = join(desktopRoot, macArch === "arm64" ? "release-stage-arm64" : "release-stage");
+const stageDir = join(desktopRoot, macArch === "universal" ? "release-stage" : `release-stage-${macArch}`);
+const macTargetArchitectures = macArch === "universal" ? ["x64", "arm64"] : [macArch];
 const macCanvasBindings = MAC_CANVAS_BINDINGS.filter(
-  ({ lipoArch }) => macArch === "universal" || lipoArch === "arm64",
+  ({ arch }) => macTargetArchitectures.includes(arch),
 );
-const macSlices = macArch === "universal" ? ["x86_64", "arm64"] : ["arm64"];
+const macSlices = macCanvasBindings.map(({ lipoArch }) => lipoArch);
 
 function verifyMacSlices(file, allowUniversal = false) {
   const actual = runQuiet("lipo", ["-archs", file]).trim().split(/\s+/).sort();
@@ -373,8 +377,36 @@ function patchStageDependencyManifests() {
   // Version-agnostic on purpose: this used to hardcode
   // `@larksuiteoapi+node-sdk@<version>`, which silently skipped the patch
   // every time the SDK bumped (the dir no longer existed), reintroducing the
-  // "Production dependency axios not found" packaging failure. Glob the SDK
-  // dir and align its axios range to whatever pnpm actually deployed.
+  // "Production dependency axios not found" packaging failure. Patch both the
+  // hoisted manifest and any .pnpm store copy if present.
+  const patchManifest = (manifestPath, label, desiredAxiosRange) => {
+    if (!existsSync(manifestPath)) {
+      return;
+    }
+    const packageJson = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const currentRange = packageJson.dependencies?.axios;
+    if (!currentRange || currentRange === desiredAxiosRange) {
+      return;
+    }
+    packageJson.dependencies.axios = desiredAxiosRange;
+    writeFileSync(manifestPath, `${JSON.stringify(packageJson, null, 2)}\n`);
+    console.log(
+      `  patched ${label} axios range ${currentRange} -> ${desiredAxiosRange} for release-stage dependency collection`,
+    );
+  };
+
+  const hoistedAxiosManifest = join(stageDir, "node_modules", "axios", "package.json");
+  if (existsSync(hoistedAxiosManifest)) {
+    const deployedAxios = JSON.parse(readFileSync(hoistedAxiosManifest, "utf8")).version;
+    if (deployedAxios) {
+      patchManifest(
+        join(stageDir, "node_modules", "@larksuiteoapi", "node-sdk", "package.json"),
+        "@larksuiteoapi/node-sdk",
+        `^${deployedAxios}`,
+      );
+    }
+  }
+
   const pnpmDir = join(stageDir, "node_modules", ".pnpm");
   if (!existsSync(pnpmDir)) {
     return;
@@ -387,26 +419,10 @@ function patchStageDependencyManifests() {
   }
   const desiredAxiosRange = `^${deployedAxios}`;
   for (const sdkDir of entries.filter((name) => /^@larksuiteoapi\+node-sdk@/.test(name))) {
-    const manifestPath = join(
-      pnpmDir,
+    patchManifest(
+      join(pnpmDir, sdkDir, "node_modules", "@larksuiteoapi", "node-sdk", "package.json"),
       sdkDir,
-      "node_modules",
-      "@larksuiteoapi",
-      "node-sdk",
-      "package.json",
-    );
-    if (!existsSync(manifestPath)) {
-      continue;
-    }
-    const packageJson = JSON.parse(readFileSync(manifestPath, "utf8"));
-    const currentRange = packageJson.dependencies?.axios;
-    if (!currentRange || currentRange === desiredAxiosRange) {
-      continue;
-    }
-    packageJson.dependencies.axios = desiredAxiosRange;
-    writeFileSync(manifestPath, `${JSON.stringify(packageJson, null, 2)}\n`);
-    console.log(
-      `  patched ${sdkDir} axios range ${currentRange} -> ${desiredAxiosRange} for release-stage dependency collection`,
+      desiredAxiosRange,
     );
   }
 }
@@ -438,19 +454,19 @@ function verifyMacCanvasBindingsInStage() {
       binding,
     );
     if (!existsSync(bindingPath)) {
-      throw new Error(
-        `pnpm deploy omitted @napi-rs/${packageName} from the universal macOS release stage. `
-          + "Keep both Darwin bindings as explicit optional dependencies and deploy for both CPU architectures.",
-      );
+      throw new Error(`pnpm deploy omitted @napi-rs/${packageName} from the ${macArch} macOS release stage`);
     }
   }
-  if (macArch === "arm64") {
-    const unwanted = join(stageDir, "node_modules", "@napi-rs", "canvas-darwin-x64");
-    if (existsSync(unwanted)) {
-      throw new Error("arm64 release stage unexpectedly contains Intel canvas");
-    }
-  }
+  verifyMacCanvasExclusions(join(stageDir, "node_modules"));
   console.log(`  verified ${macArch} canvas native bindings in release-stage`);
+}
+
+function verifyMacCanvasExclusions(nodeModules) {
+  for (const { arch, packageName } of MAC_CANVAS_BINDINGS) {
+    if (!macTargetArchitectures.includes(arch) && existsSync(join(nodeModules, "@napi-rs", packageName))) {
+      throw new Error(`${macArch} release unexpectedly contains @napi-rs/${packageName}`);
+    }
+  }
 }
 
 function stageDesktopVersion() {
@@ -484,26 +500,6 @@ function configureStageGithubReleaseType() {
   console.log(`  configured GitHub releaseType=${releaseType} for ${version}`);
 }
 
-function assertRequiredGrokBundle() {
-  if (process.env.PWRAGENT_REQUIRE_GROK_BUNDLE !== "1") {
-    return;
-  }
-  const executable = process.platform === "win32" ? "grok.exe" : "grok";
-  const bundledExecutable = join(
-    stageDir,
-    "build",
-    "bundled-agents",
-    "grok",
-    executable,
-  );
-  if (!existsSync(bundledExecutable)) {
-    throw new Error(
-      `PWRAGENT_REQUIRE_GROK_BUNDLE=1 but the staged executable is missing at ${bundledExecutable}`,
-    );
-  }
-  console.log(`  verified bundled Grok runtime: ${bundledExecutable}`);
-}
-
 function ripgrepBundlePlatform() {
   if (win) return "windows-x86_64";
   if (linux) {
@@ -511,7 +507,7 @@ function ripgrepBundlePlatform() {
       ? "linux-aarch64"
       : "linux-x86_64";
   }
-  return macArch === "arm64" ? "macos-arm64" : "macos-universal";
+  return macArch === "x64" ? "macos-x86_64" : `macos-${macArch}`;
 }
 
 function assertRequiredRipgrepBundle() {
@@ -557,69 +553,17 @@ function windowsPowerShellCommand() {
   return "powershell.exe";
 }
 
-function verifyPackagedGrok(resourcesDirectory) {
-  const executable = process.platform === "win32" ? "grok.exe" : "grok";
-  const bundledExecutable = join(
-    resourcesDirectory,
-    "agents",
-    "grok",
-    executable,
-  );
-  if (!existsSync(bundledExecutable)) {
-    if (process.env.PWRAGENT_REQUIRE_GROK_BUNDLE === "1") {
-      throw new Error(
-        `Packaged Grok runtime is missing at ${bundledExecutable}`,
-      );
-    }
-    return undefined;
-  }
-  runChecked(bundledExecutable, ["--version"], {
-    cwd: dirname(bundledExecutable),
-    env: { GROK_INSTALLER: "pwragent", NO_COLOR: "1" },
-  });
-  if (process.platform === "darwin") {
-    const codesignArgs = [
-      "--verify",
-      "--strict",
-      "--verbose=2",
-    ];
-    if (!dryrun) {
-      codesignArgs.push(
-        "--test-requirement",
-        '=anchor apple generic and certificate leaf[subject.OU] = "T44CNHC4UH"',
-      );
-    }
-    codesignArgs.push(bundledExecutable);
-    runChecked("codesign", codesignArgs);
-  } else if (process.platform === "win32" && requireSigning) {
-    runChecked(
-      windowsPowerShellCommand(),
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        [
-          ...WINDOWS_SIGNATURE_PRELUDE,
-          "$signature = Get-AuthenticodeSignature -LiteralPath $env:PWRAGENT_VERIFY_EXECUTABLE",
-          "if ($signature.Status -ne 'Valid') { throw \"Bundled Grok Authenticode signature is $($signature.Status): $($signature.StatusMessage)\" }",
-          "if ($signature.SignerCertificate.Subject -notmatch '(^|,\\s*)CN=PwrDrvr LLC(,|$)') { throw \"Bundled Grok signer is not PwrDrvr LLC: $($signature.SignerCertificate.Subject)\" }",
-        ].join("; "),
-      ],
-      { env: { PWRAGENT_VERIFY_EXECUTABLE: bundledExecutable } },
-    );
-  }
-  return bundledExecutable;
-}
-
 function verifyPackagedRipgrep(resourcesDirectory) {
   const executable = process.platform === "win32" ? "rg.exe" : "rg";
   const bundledExecutable = join(resourcesDirectory, "tools", executable);
   if (!existsSync(bundledExecutable)) {
     throw new Error(`Packaged ripgrep is missing at ${bundledExecutable}`);
   }
-  runChecked(bundledExecutable, ["--version"], {
-    cwd: dirname(bundledExecutable),
-  });
+  if (process.platform !== "darwin" || macTargetArchitectures.includes(process.arch)) {
+    runChecked(bundledExecutable, ["--version"], {
+      cwd: dirname(bundledExecutable),
+    });
+  }
   if (process.platform === "darwin") {
     const codesignArgs = [
       "--verify",
@@ -826,6 +770,12 @@ if (!signStageOnly) {
       ["--filter", "@pwragent/desktop", "build:native:dock"],
       { cwd: repoRoot, env: { PWRAGENT_MAC_ARCH: macArch } },
     );
+    step("native Apple speech transcriber build");
+    runChecked(
+      "pnpm",
+      ["--filter", "@pwragent/desktop", "build:native:speech"],
+      { cwd: repoRoot, env: { PWRAGENT_MAC_ARCH: macArch } },
+    );
   }
 
   // 3. Materialize the release stage. Windows must include electron-builder in
@@ -836,22 +786,22 @@ if (!signStageOnly) {
   // boundary.
   const deployArgs = [
     ...(!linux && !win
-      ? [...(macArch === "universal" ? ["--cpu=x64"] : []), "--cpu=arm64", "--os=darwin"]
+      ? [...macTargetArchitectures.map((arch) => `--cpu=${arch}`), "--os=darwin"]
       : []),
     "deploy",
     "--filter",
     "@pwragent/desktop",
     "--legacy",
+    // Desktop deploys omit root-only patched tools such as dependency-cruiser.
+    // Scope unused-patch tolerance to this deploy; workspace installs stay strict.
+    "--config.allowUnusedPatches=true",
+    "--config.node-linker=hoisted",
   ];
-  if (win) {
-    deployArgs.push("--config.node-linker=hoisted");
-  } else {
-    // Production deploys intentionally omit patched dev tools such as
-    // Playwright. Keep unused-patch validation enabled for workspace installs.
-    deployArgs.push("--prod", "--config.allowUnusedPatches=true");
+  if (!win) {
+    deployArgs.push("--prod");
   }
   deployArgs.push(stageDir);
-  step(`pnpm ${win ? "deploy (hoisted)" : "deploy --prod"} -> release-stage`);
+  step(`pnpm ${win ? "deploy (hoisted)" : "deploy --prod (hoisted)"} -> release-stage`);
   if (existsSync(stageDir)) {
     rmSync(stageDir, { recursive: true, force: true });
   }
@@ -877,7 +827,12 @@ if (!signStageOnly) {
     }
     // Cross-platform copy (works on the Windows packaging runner too); target
     // is removed first so cpSync mirrors the source dir without nesting.
-    cpSync(join(desktopRoot, dir), target, { recursive: true });
+    // Sourcemaps are already retained in the debug artifact and excluded by
+    // electron-builder.yml (`!**/*.map`), so omit them from the stage.
+    cpSync(join(desktopRoot, dir), target, {
+      recursive: true,
+      filter: dir === "out" ? (src) => !src.endsWith(".map") : undefined,
+    });
   }
   copyFileSync(
     join(desktopRoot, "electron-builder.yml"),
@@ -888,7 +843,7 @@ if (!signStageOnly) {
   for (const file of ["LICENSE", "THIRD_PARTY_LICENSES", "CHANGELOG.md"]) {
     copyFileSync(join(repoRoot, file), join(stageDir, file));
   }
-  assertRequiredGrokBundle();
+  pruneReleaseStage({ stageDir, desktopRoot, removeDugiteGit: true });
   assertRequiredRipgrepBundle();
 
   if (prepareOnly) {
@@ -900,7 +855,6 @@ if (!signStageOnly) {
   if (!existsSync(stageDir)) {
     throw new Error(`release-stage is missing at ${stageDir}`);
   }
-  assertRequiredGrokBundle();
   assertRequiredRipgrepBundle();
 }
 
@@ -946,6 +900,10 @@ if (win) {
     }
   }
   builderArgs.push("--mac", "dmg", "zip", `--${macArch}`);
+  if (macArch === "x64") {
+    // The builder omits the default architecture from macOS output paths.
+    builderArgs.push("--config.mac.defaultArch=arm64");
+  }
   if (dryrun) {
     // Use ad-hoc signing (identity=-) instead of no signing (identity=null).
     // electron-builder modifies the Electron binary to set fuses, which
@@ -996,9 +954,6 @@ if (win) {
   step("verify packaged ripgrep");
   verifyPackagedRipgrep(join(builtApp, "resources"));
 
-  step("verify packaged Grok runtime");
-  verifyPackagedGrok(join(builtApp, "resources"));
-
   step("verify packaged asar contents");
   runChecked(
     "node",
@@ -1028,9 +983,6 @@ if (linux) {
 
   step("verify packaged ripgrep");
   verifyPackagedRipgrep(join(builtApp, "resources"));
-
-  step("verify packaged Grok runtime");
-  verifyPackagedGrok(join(builtApp, "resources"));
 
   step("verify packaged asar contents");
   runChecked("node", [join(desktopRoot, "scripts", "verify-asar-contents.mjs"), builtApp]);
@@ -1076,6 +1028,12 @@ const dockTilePluginExecutable = join(
   "MacOS",
   "PwrAgentDockTilePlugin",
 );
+const speechTranscriberExecutable = join(
+  builtApp,
+  "Contents",
+  "Resources",
+  "PwrAgentSpeechTranscriber",
+);
 
 step("verify packaged Git and LFS");
 verifyBundledGit(join(builtApp, "Contents", "Resources"));
@@ -1083,6 +1041,7 @@ verifyBundledGit(join(builtApp, "Contents", "Resources"));
 step(`verify ${macArch} binary slices`);
 verifyMacSlices(join(builtApp, "Contents", "MacOS", "PwrAgent"));
 verifyMacSlices(dockTilePluginExecutable);
+verifyMacSlices(speechTranscriberExecutable);
 runChecked("plutil", [
   "-lint",
   join(dockTilePlugin, "Contents", "Info.plist"),
@@ -1092,6 +1051,12 @@ runChecked("codesign", [
   "--strict",
   "--verbose=2",
   dockTilePlugin,
+]);
+runChecked("codesign", [
+  "--verify",
+  "--strict",
+  "--verbose=2",
+  speechTranscriberExecutable,
 ]);
 // beforePack stages each architecture's Node-API prebuilds at these paths, and
 // @electron/universal lipo-merges them.
@@ -1122,28 +1087,20 @@ for (const { binding, lipoArch, packageName } of macCanvasBindings) {
   ]);
 }
 
-const bundledGrokExecutable = verifyPackagedGrok(
-  join(builtApp, "Contents", "Resources"),
-);
-if (bundledGrokExecutable) {
-  // Until the pinned Grok release supplies arm64, its verified universal
-  // runtime remains a compatible fallback inside the Apple Silicon app.
-  verifyMacSlices(bundledGrokExecutable, macArch === "arm64");
-}
-
 const bundledRipgrepExecutable = verifyPackagedRipgrep(
   join(builtApp, "Contents", "Resources"),
 );
 verifyMacSlices(bundledRipgrepExecutable);
-if (macArch === "arm64" && existsSync(join(
+verifyMacCanvasExclusions(join(
   builtApp, "Contents", "Resources", "app.asar.unpacked", "node_modules",
-  "@napi-rs", "canvas-darwin-x64",
-))) {
-  throw new Error("Apple Silicon app contains Intel canvas");
-}
+));
 
 step("verify packaged asar contents");
-runChecked("node", [join(desktopRoot, "scripts", "verify-asar-contents.mjs"), builtApp]);
+runChecked("node", [
+  join(desktopRoot, "scripts", "verify-asar-contents.mjs"),
+  builtApp,
+  macArch === "universal" ? process.arch : macArch,
+]);
 
 step("verify macOS update channel file");
 console.log(`  channel file: ${requireUpdateChannelFile(dist, MAC_UPDATE_CHANNEL_FILE)}`);

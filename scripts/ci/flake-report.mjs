@@ -9,11 +9,11 @@ export function expectedSlices(samples = 1) {
       for (let sample = 1; sample <= count; sample++) slices.push({ kind, platform, lane, sample });
     }
   };
-  add("unit", "linux", 4);
-  add("unit", "macos", 4);
+  add("unit", "linux", 6);
+  add("unit", "macos", 6);
   add("unit", "windows-main", 4);
   add("unit", "windows-renderer", 2);
-  add("e2e", "linux", 4);
+  add("e2e", "linux", 6);
   add("e2e", "linux-a11y", 2);
   add("e2e", "macos", 5);
   add("e2e", "windows", 4, samples);
@@ -26,6 +26,19 @@ function relativeFile(file, workspace) {
   const root = workspace?.replaceAll("\\", "/").replace(/\/$/, "");
   return root && normalized.toLowerCase().startsWith(`${root.toLowerCase()}/`)
     ? normalized.slice(root.length + 1) : normalized;
+}
+
+function e2eFileStats(tests) {
+  const stats = new Map();
+  for (const { file, durationMs, outcome } of tests) {
+    if (typeof file !== "string" || !Number.isFinite(durationMs) || durationMs < 0) return undefined;
+    const entry = stats.get(file) ?? { file, tests: 0, skipped: 0, durationMs: 0 };
+    entry.tests++;
+    if (outcome === "skipped") entry.skipped++;
+    else entry.durationMs += durationMs;
+    stats.set(file, entry);
+  }
+  return [...stats.values()];
 }
 
 export function createSlice({ kind, platform, lane, sample = 1, workspace, first, retries, jobStatus, firstOutcome, retryOutcome }) {
@@ -46,14 +59,17 @@ export function createSlice({ kind, platform, lane, sample = 1, workspace, first
       if (state === (kind === "unit" ? "passed" : "expected")) retry = "recovered";
       else if (state === (kind === "unit" ? "failed" : "unexpected")) retry = "failed";
     }
-    return { id: test.id, name: test.name, ...(kind === "unit" ? { project: test.project, file: test.file } : {}), retry };
+    return { id: test.id, name: test.name, retry,
+      ...(kind === "unit" ? { project: test.project, file: test.file } : {}),
+      ...(kind === "e2e" && platform === "linux" ? { file: test.file } : {}) };
   });
+  const files = kind === "e2e" && platform === "linux" && first ? e2eFileStats(firstTests) : undefined;
   return {
     ...slice, key: keyOf(slice), jobStatus, firstOutcome, retryOutcome,
     first: { available: !!first, complete: first?.complete === true, status: first?.reason ?? first?.status ?? null,
       tests: first ? firstTests.length : null, errors: first ? (kind === "unit" ? first.unhandledErrors + (first.suites ?? []).reduce((n, suite) => n + (suite.errors ?? 0), 0) : first.errors) : null,
       ...(kind === "unit" && first?.completion ? { completion: first.completion } : {}) },
-    failures,
+    failures, ...(files ? { files } : {}),
   };
 }
 
@@ -72,7 +88,7 @@ export function parseNotRun(value) {
 export function aggregateSlices({ slices, samples = 1, notRun = [], lanes = {}, runId, attempt, sha, headSha, warnings = [] }) {
   const inventory = expectedSlices(samples);
   const skipped = new Set(notRun);
-  for (const pair of ["unit-macos", "e2e-macos", "e2e-windows"]) {
+  for (const pair of ["unit-macos", "unit-windows-main", "unit-windows-renderer", "e2e-macos", "e2e-windows"]) {
     if (lanes[pair]?.length === 0) skipped.add(pair);
   }
   const byKey = new Map();

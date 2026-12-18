@@ -4,8 +4,10 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   NavigationQueryPage,
   NavigationQueryRequest,
+  NavigationReactionFilter,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { countNavigationStarMapFacets } from "@pwragent/shared/navigation-star-map-filters";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { useLocalStarMapThreads } from "../useLocalStarMapThreads";
@@ -70,4 +72,76 @@ it("does not refresh metadata for streamed token updates", async () => {
     }
   });
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("retains last complete facets and counts while reactionFilter reloads in flight", async () => {
+  let resolveReload!: (next: NavigationQueryPage) => void;
+  let starMapReads = 0;
+  const initialFacets = {
+    ...countNavigationStarMapFacets([], {}),
+    active: 2,
+    unread: 1,
+    attentionReactions: [{ emoji: "🔥", count: 2 }, { emoji: "👀", count: 1 }],
+  };
+  const updatedFacets = {
+    ...countNavigationStarMapFacets([], {}),
+    active: 1,
+    unread: 0,
+    attentionReactions: [{ emoji: "🔥", count: 2 }, { emoji: "👀", count: 1 }],
+  };
+  const read = vi.fn(async (request: NavigationQueryRequest) => {
+    if (request.query.kind !== "star-map") return page(request);
+    starMapReads += 1;
+    if (starMapReads === 1) {
+      return {
+        ...page(request, ["a", "b"]),
+        counts: { total: 2, active: 2, unread: 1, review: 1 },
+        facets: initialFacets,
+      };
+    }
+    return await new Promise<NavigationQueryPage>((resolve) => {
+      resolveReload = resolve;
+    });
+  });
+  const api = { getNavigationQueryPage: read } as unknown as DesktopApi;
+  const filters = {};
+  const demandedIdentities: [] = [];
+  const hook = renderHook(
+    ({ reactions }: { reactions?: NavigationReactionFilter }) =>
+      useLocalStarMapThreads({ desktopApi: api, enabled: true, filters, reactions, demandedIdentities }),
+    { initialProps: { reactions: undefined as NavigationReactionFilter | undefined } },
+  );
+  await waitFor(() => expect(hook.result.current.facets).toEqual(initialFacets));
+  expect(hook.result.current.counts?.active).toBe(2);
+
+  // Trigger a reactionFilter reload whose IPC promise stays pending.
+  hook.rerender({ reactions: { include: ["🔥"] } });
+  await waitFor(() => expect(starMapReads).toBe(2));
+  expect(hook.result.current.facets).toEqual(initialFacets);
+  expect(hook.result.current.counts?.active).toBe(2);
+
+  // Once the replacement page resolves, facets update cleanly.
+  await act(async () => {
+    resolveReload({
+      ...page({ protocol: 2, consumer: "star-map", query: { kind: "star-map", filters, reactions: { include: ["🔥"] } } }, ["a"]),
+      counts: { total: 2, active: 1, unread: 0, review: 0 },
+      facets: updatedFacets,
+    });
+  });
+  await waitFor(() => expect(hook.result.current.facets).toEqual(updatedFacets));
+  expect(hook.result.current.counts?.active).toBe(1);
+
+  // A live non-complete (`checking`) page clears retained facets honestly.
+  hook.rerender({ reactions: { exclude: ["🔥"] } });
+  await waitFor(() => expect(starMapReads).toBe(3));
+  await act(async () => {
+    resolveReload({
+      ...page({ protocol: 2, consumer: "star-map", query: { kind: "star-map", filters, reactions: { exclude: ["🔥"] } } }, []),
+      coverage: { state: "checking" },
+      facets: updatedFacets,
+    });
+  });
+  await waitFor(() => expect(hook.result.current.facets).toBeUndefined());
+  expect(hook.result.current.counts).toBeUndefined();
+  hook.unmount();
 });

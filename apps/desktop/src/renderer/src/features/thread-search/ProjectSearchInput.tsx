@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { NavigationDirectoryRow } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { FolderIcon, SearchIcon } from "../../icons";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 
@@ -25,9 +26,9 @@ export function projectMentionAtCursor(value: string, cursor: number) {
 export function insertProjectMention(
   value: string,
   mention: NonNullable<ReturnType<typeof projectMentionAtCursor>>,
-  directory: { label: string; path?: string },
+  directory: { kind?: string; label: string; path?: string },
 ): { value: string; cursor: number } {
-  const label = directory.label || directory.path!;
+  const label = formatDirectoryDisplayLabel(directory) ?? (directory.label || directory.path!);
   const name = /[\s"@]/.test(label) ? `"${label.replaceAll('"', "")}"` : label;
   const insertion = `${mention.prefix}${name} `;
   return {
@@ -151,7 +152,7 @@ export function ProjectSearchInput(props: {
                 className={`composer__autocomplete-option${index === selected ? " is-active" : ""}`}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => choose(directory)}>
-                <span className="composer__autocomplete-title"><FolderIcon size={13} aria-hidden /><span>{directory.label}</span></span>
+                <span className="composer__autocomplete-title"><FolderIcon size={13} aria-hidden /><span>{formatDirectoryDisplayLabel(directory) ?? directory.label}</span></span>
                 <span className="composer__autocomplete-meta">{tildifyPath(directory.path!)}</span>
               </button>
             ))}

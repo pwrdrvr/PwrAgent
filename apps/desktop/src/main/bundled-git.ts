@@ -3,12 +3,16 @@ import path from "node:path";
 import dugite from "dugite";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { access } from "node:fs/promises";
@@ -65,6 +69,7 @@ export function bundledGitEnvironment(
     platform?: NodeJS.Platform;
     /** A downloaded PwrDrvr Git release's payload, in place of the bundle. */
     root?: string;
+    worktreeAdd?: boolean;
   } = {},
 ): NodeJS.ProcessEnv {
   const platform = options.platform ?? process.platform;
@@ -124,6 +129,7 @@ export function bundledGitEnvironment(
       // The macOS and Linux bundle is the custom runtime; Windows keeps
       // Dugite's MinGit, which has no checkout.reflink.
       reflink: platform !== "win32",
+      parallelWorktreeCheckout: options.worktreeAdd === true && (platform === "darwin" || platform === "linux"),
     })
     : undefined;
   if (systemConfig) env.GIT_CONFIG_SYSTEM = systemConfig;
@@ -155,7 +161,8 @@ export function isPwrAgentGitPath(value: string): boolean {
 /** Whether `value` is `directory` itself or something beneath it. */
 export function isInsideDirectory(directory: string, value: string): boolean {
   const relative = path.relative(directory, value);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === ""
+    || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 /** PATH under whichever casing the host uses. Windows environments vary. */
@@ -205,6 +212,8 @@ export function operatorSearchPath(
     home?: string;
     installDirectories?: readonly string[];
     platform?: NodeJS.Platform;
+    /** Entries that can be on PATH without a shell, such as ones PwrAgent added. */
+    fromNoShell?: (entry: string) => boolean;
   } = {},
 ): string {
   const entries = searchPath.split(path.delimiter).filter((entry) => entry.length > 0);
@@ -213,14 +222,30 @@ export function operatorSearchPath(
   if ((options.platform ?? process.platform) === "win32") return searchPath;
   // Anything launchd does not supply came from a shell, which has already
   // searched what the operator installed, in their own order.
-  if (entries.some((entry) => !LAUNCHD_PATH.includes(entry))) return searchPath;
+  if (entries.some((entry) => !LAUNCHD_PATH.includes(entry) && !options.fromNoShell?.(entry))) {
+    return searchPath;
+  }
   const home = options.home?.trim() || os.homedir();
   const installed = (options.installDirectories ?? INSTALL_DIRECTORIES)
     .map((entry) => (path.isAbsolute(entry) ? entry : path.join(home, entry)));
   return [...new Set([...installed, ...entries])].join(path.delimiter);
 }
 
-const installedLfsBySearch = new Map<string, string | undefined>();
+/**
+ * The git-lfs each search PATH found. A miss is never kept: the warning it
+ * raises asks the operator to install Git LFS, and Settings' Re-check has to
+ * see that they did. A search is a few stats, and runs once per repository.
+ */
+const installedLfsBySearch = new Map<string, string>();
+
+/**
+ * A Git installation's helper directory, where PwrAgent's Git environment puts
+ * the keychain helper it borrows. An operator can carry one too, so it is
+ * still searched; it only says nothing about whether a shell built the PATH.
+ */
+function isGitHelperDirectory(entry: string): boolean {
+  return path.basename(entry) === "git-core" && path.basename(path.dirname(entry)) === "libexec";
+}
 
 /**
  * The operator's own git-lfs, found by following their PATH exactly as the
@@ -230,11 +255,21 @@ const installedLfsBySearch = new Map<string, string | undefined>();
  * only inside the processes PwrAgent launches, so finding git-lfs there says
  * nothing about whether the
  * operator's own shell can push a repository the bundle set Git LFS up in.
+ *
+ * Whether a shell built the PATH is judged without the entries PwrAgent's own
+ * Git environment adds: the bundle ahead of what it inherited and the
+ * borrowed keychain helper's `libexec/git-core` after it. Built from
+ * launchd's PATH after a relaunch, that environment otherwise looks like a
+ * shell's, and the install directories `operatorSearchPath` restores are
+ * never searched.
  */
 export function installedGitLfs(env: NodeJS.ProcessEnv): string | undefined {
-  const searchPath = operatorSearchPath(searchPathOf(env), { home: env.HOME });
+  const searchPath = operatorSearchPath(searchPathOf(env), {
+    home: env.HOME,
+    fromNoShell: (entry) => isPwrAgentGitPath(entry) || isGitHelperDirectory(entry),
+  });
   const cached = installedLfsBySearch.get(searchPath);
-  if (cached ? existsSync(cached) : installedLfsBySearch.has(searchPath)) return cached;
+  if (cached && existsSync(cached)) return cached;
   const executable = process.platform === "win32" ? "git-lfs.exe" : "git-lfs";
   let found: string | undefined;
   for (const entry of searchPath.split(path.delimiter)) {
@@ -244,6 +279,10 @@ export function installedGitLfs(env: NodeJS.ProcessEnv): string | undefined {
       found = candidate;
       break;
     }
+  }
+  if (!found) {
+    installedLfsBySearch.delete(searchPath);
+    return undefined;
   }
   if (installedLfsBySearch.size > 32) installedLfsBySearch.clear();
   installedLfsBySearch.set(searchPath, found);
@@ -369,18 +408,50 @@ function isBundledGitSystemConfig(bundleRoot: string, file: string): boolean {
     && existsSync(path.join(gitDirectory, "libexec", "git-core"));
 }
 
+const MAX_CACHED_SYSTEM_CONFIG_FILES = 16;
+const systemConfigIncludes = new Map<string, { identity: string; ours: boolean; included: string | undefined | null }>();
+
+function systemConfigIdentity(file: string | number): string | undefined {
+  try {
+    const stat = typeof file === "number" ? fstatSync(file, { bigint: true }) : statSync(file, { bigint: true });
+    if (stat.isFile()) return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  } catch { /* Retry missing or unreadable files on the next lookup. */ }
+  return undefined;
+}
+
 /**
  * For a config a Pwr app generated, the system config it includes, or
  * undefined when it includes none. Null for any other file.
  */
 function generatedConfigInclude(file: string): string | undefined | null {
   const ours = isInsideDirectory(path.resolve(bundledGitConfigDirectory()), file);
-  let content: string;
+  // Many checkouts share this runtime input. Recheck each file in the include
+  // chain without rereading its contents while the same file is still present.
+  const cached = systemConfigIncludes.get(file);
+  if (cached && cached.ours === ours && systemConfigIdentity(file) === cached.identity) return cached.included;
   try {
-    content = readFileSync(file, "utf8");
+    const fd = openSync(file, "r");
+    try {
+      // Stamp the opened file so the answer stays tied to the bytes read if a
+      // symlink or directory is replaced while the read is in flight.
+      const identity = systemConfigIdentity(fd);
+      const included = parseGeneratedConfigInclude(file, readFileSync(fd, "utf8"), ours);
+      if (identity && systemConfigIdentity(fd) === identity) {
+        if (!cached && systemConfigIncludes.size >= MAX_CACHED_SYSTEM_CONFIG_FILES) {
+          systemConfigIncludes.delete(systemConfigIncludes.keys().next().value!);
+        }
+        systemConfigIncludes.set(file, { identity, ours, included });
+      }
+      return included;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return ours ? undefined : null;
   }
+}
+
+function parseGeneratedConfigInclude(file: string, content: string, ours: boolean): string | undefined | null {
   if (!ours && !PWR_GENERATED_CONFIG.test(content)) return null;
   const include = content.lastIndexOf("[include]");
   if (include < 0) return undefined;
@@ -401,6 +472,7 @@ function generatedConfigInclude(file: string): string | undefined | null {
  * - On macOS and Linux, `checkout.reflink`, which the custom runtime reads to
  *   share file contents between checkouts. The app enables it here; the
  *   runtime itself sets no default.
+ * - For managed worktree adds on macOS and Linux, four checkout workers.
  *
  * System scope, like the installed Git's, so global and repository config
  * still override every default: `lfs install --skip-smudge` keeps pointers,
@@ -415,9 +487,9 @@ function generatedConfigInclude(file: string): string | undefined | null {
  */
 function bundledSystemConfig(
   bundleConfig: string,
-  defaults: { keychainHelper?: string; reflink: boolean },
+  defaults: { keychainHelper?: string; reflink: boolean; parallelWorktreeCheckout: boolean },
 ): string | undefined {
-  const { keychainHelper, reflink } = defaults;
+  const { keychainHelper, reflink, parallelWorktreeCheckout } = defaults;
   const content = [
     `${GENERATED_CONFIG_MARKER} defaults for its bundled Git, then the system`,
     "# config it would otherwise read. PwrAgent rewrites this file, so edit your",
@@ -436,6 +508,8 @@ function bundledSystemConfig(
       ]
       : []),
     ...(reflink ? ["[checkout]", "\treflink = true"] : []),
+    // Every reflink worker loads the full donor index.
+    ...(parallelWorktreeCheckout ? ["[checkout]", "\tworkers = 4"] : []),
     "[include]",
     `\tpath = ${quoteConfigValue(bundleConfig)}`,
     "",

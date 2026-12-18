@@ -9,10 +9,20 @@ import { CommandDiscoveryLifetime } from "./command-discovery-lifetime";
 const execFile = promisify(execFileCallback);
 // Runtime forge clients also call these helpers without a Settings owner.
 // Own admitted probes here so every caller participates in application quit.
-const sharedProbeLifetime = new CommandDiscoveryLifetime();
+let sharedProbeLifetime = new CommandDiscoveryLifetime();
+
+export function runSharedCommandDiscovery<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  const lifetime = sharedProbeLifetime;
+  return lifetime.run(() => operation(lifetime.signal), undefined);
+}
 
 export function closeSharedCommandDiscovery(): Promise<void> {
   return sharedProbeLifetime.close();
+}
+
+export async function resetSharedCommandDiscovery(): Promise<void> {
+  await sharedProbeLifetime.close();
+  sharedProbeLifetime = new CommandDiscoveryLifetime();
 }
 
 export type CommandDiscoveryCandidate<Source extends string> = {
@@ -242,12 +252,12 @@ export function buildCommandDiscoveryCandidate<Source extends string>(
   candidate: CommandDiscoveryInput<Source>,
   options: CommandCandidateOptions<Source>,
 ): Promise<CommandDiscoveryCandidate<Source> | undefined> {
-  return sharedProbeLifetime.run(() => probeCommandDiscoveryCandidate(candidate, {
+  return runSharedCommandDiscovery((signal) => probeCommandDiscoveryCandidate(candidate, {
     ...options,
     signal: options.signal
-      ? AbortSignal.any([options.signal, sharedProbeLifetime.signal])
-      : sharedProbeLifetime.signal,
-  }), undefined);
+      ? AbortSignal.any([options.signal, signal])
+      : signal,
+  }));
 }
 
 async function probeCommandDiscoveryCandidate<Source extends string>(

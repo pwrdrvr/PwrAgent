@@ -1,6 +1,16 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import type { AppServerToolRequestUserInputNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { acpElicitationUserInput, grokAskUserQuestionInput } from "../acp/acp-user-input";
+import { appendQuestionnaireAnswerImages } from "../app-server/questionnaire-answer-images";
+import {
+  addQuestionnaireImages,
+  answerQuestionnaireOption,
+  answerQuestionnaireOptionAndAdvance,
+  buildQuestionnaireResponse,
+  createQuestionnaireState,
+  removeQuestionnaireImage,
+} from "../../renderer/src/features/thread-detail/questionnaire";
 
 type Option = { const: string; title: string };
 type Field =
@@ -38,6 +48,133 @@ function schemaFor(fields: Field[]): Record<string, unknown> {
 }
 
 describe("acpElicitationUserInput", () => {
+  it.each(["exclusive", "separate Other field"] as const)(
+    "agrees with the owner when choosing an option after pasting a screenshot (%s)",
+    (mode) => {
+      const input = acpElicitationUserInput({
+        mode: "form",
+        _meta: { "cognition.ai/allowOther": true },
+        requestedSchema: schemaFor([
+          {
+            kind: "choice", key: "color", title: "Which color?", options: [{ const: "red", title: "Red" }],
+            ...(mode === "separate Other field" ? { other: "_other" } : {}),
+          },
+          { kind: "text", key: "note", title: "Any notes?" },
+        ]),
+      })!;
+      const request: AppServerToolRequestUserInputNotification = {
+        method: "item/tool/requestUserInput",
+        params: { threadId: "thread-1", requestId: "input-1", questions: input.questions },
+      };
+      const initial = createQuestionnaireState(request)!;
+      const image = { id: "screen", name: "screen.png", mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" };
+      const paths = [{ questionId: "color", path: "/screens/example.png" }];
+      const withImage = addQuestionnaireImages(initial, "color", [image]);
+      const attempted = buildQuestionnaireResponse(answerQuestionnaireOption(initial, "A"));
+      const ownerContent = () => input.content(appendQuestionnaireAnswerImages(request, attempted, paths).answers);
+      const clicked = answerQuestionnaireOptionAndAdvance(withImage, "A");
+
+      // The card advances on an option click only when the owner can send both the choice and screenshot.
+      if (mode === "exclusive") {
+        expect(ownerContent).toThrow(/Submit the screenshots as an Other answer/);
+        expect(clicked).toBe(withImage);
+        const other = appendQuestionnaireAnswerImages(request, buildQuestionnaireResponse(clicked), paths);
+        expect(input.content(other.answers).color).toContain(paths[0]!.path);
+        const removed = answerQuestionnaireOptionAndAdvance(removeQuestionnaireImage(clicked, image.id), "A");
+        expect(removed.currentIndex).toBe(1);
+        expect(input.content(buildQuestionnaireResponse(removed).answers).color).toBe("red");
+      } else {
+        expect(clicked.currentIndex).toBe(1);
+        expect(buildQuestionnaireResponse(clicked)).toEqual(attempted);
+        expect(ownerContent()).toMatchObject({ color: "red", color_other: expect.stringContaining(paths[0]!.path) });
+      }
+    },
+  );
+
+  it("refuses a selected option plus a screenshot when Other shares the same form field", () => {
+    const input = acpElicitationUserInput({
+      mode: "form",
+      _meta: { "cognition.ai/allowOther": true },
+      requestedSchema: schemaFor([
+        { kind: "choice", key: "color", title: "Which color?", options: [{ const: "red", title: "Red" }] },
+      ]),
+    })!;
+    expect(() => input.content({
+      color: { answers: ["Red", "Attached screenshot (open the file to view it):\n/screens/red.png"] },
+    })).toThrow(/Other answer/);
+    expect(input.content({ color: { answers: ["Red"] } })).toEqual({ color: "red" });
+    expect(input.content({ color: { answers: ["Red"], kind: "text" } })).toEqual({ color: "Red" });
+  });
+
+  it("keeps a screenshot as Other even when an option label matches the generated entry", () => {
+    const path = "/screens/red.png";
+    const input = acpElicitationUserInput({
+      mode: "form",
+      _meta: { "cognition.ai/allowOther": true },
+      requestedSchema: schemaFor([{
+        kind: "choice", key: "color", title: "Which color?",
+        options: [{ const: "red", title: `Attached screenshot (open the file to view it):\n${path}` }],
+      }]),
+    })!;
+    const response = appendQuestionnaireAnswerImages({
+      method: "item/tool/requestUserInput",
+      params: { threadId: "thread-1", requestId: "input-1", questions: input.questions },
+    }, { answers: {} }, [{ questionId: "color", path }]);
+    expect((input.content(response.answers).color as string).split("\n")).toContain(path);
+  });
+
+  it("delivers every attached screenshot in the form response or refuses the submission (oracle)", () => {
+    const options = [{ const: "red", title: "Red" }, { const: "blue", title: "Blue" }];
+    const fields: Field[] = [
+      { kind: "choice", key: "single", title: "Which color?", options },
+      { kind: "choice", key: "split", title: "Which palette?", options, other: "_other" },
+      { kind: "multi", key: "multi", title: "Which colors?", options, other: "__other" },
+      { kind: "multi", key: "locked", title: "Which swatches?", options },
+      { kind: "text", key: "note", title: "What changed?" },
+    ];
+    const input = acpElicitationUserInput({
+      mode: "form",
+      _meta: { "cognition.ai/allowOther": true },
+      requestedSchema: schemaFor(fields),
+    })!;
+    const request: AppServerToolRequestUserInputNotification = {
+      method: "item/tool/requestUserInput",
+      params: { threadId: "thread-1", requestId: "input-1", questions: input.questions },
+    };
+
+    fc.assert(fc.property(
+      fc.constantFrom("none", "option", "literal-other"),
+      fc.uniqueArray(fc.stringMatching(/^\/screens\/[a-z]{1,8}\.png$/), { minLength: 1, maxLength: 10 }),
+      (answer, paths) => {
+        const pickOption = answer === "option";
+        for (const field of fields) {
+          const literalOther = answer === "literal-other" && field.key === "single";
+          const values = (field.kind !== "text" && pickOption) || literalOther ? ["Red"] : [];
+          const response = {
+            answers: { [field.key]: { answers: values, ...(literalOther ? { kind: "text" } : {}) } },
+          };
+          const images = paths.map((path) => ({ questionId: field.key, path }));
+          const append = () => appendQuestionnaireAnswerImages(request, response, images);
+          if (field.key === "locked" || (field.key === "single" && pickOption)) {
+            // The owner must refuse here, before it consumes the pending request.
+            expect(append).toThrow(/Other answer/);
+            continue;
+          }
+          const content = input.content(append().answers);
+          const other = field.kind === "text" ? undefined : field.other;
+          const target = other ? `${field.key}${other}` : field.key;
+          for (const path of paths) {
+            expect((content[target] as string).split("\n")).toContain(path);
+          }
+          if (literalOther) expect(content[target]).toMatch(/^Red\n/);
+          if (pickOption && other) {
+            expect(content[field.key]).toEqual(field.kind === "multi" ? ["red"] : "red");
+          }
+        }
+      },
+    ));
+  });
+
   it("asks each choice as one question and maps the answers back to the form (oracle)", () => {
     fc.assert(fc.property(
       formArb,

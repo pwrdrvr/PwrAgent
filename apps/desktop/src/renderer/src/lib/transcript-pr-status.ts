@@ -7,6 +7,8 @@ import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useLivePullRequest, usePullRequestLinks } from "./pull-request-links";
 import { type DesktopApi, useDesktopApi } from "./desktop-api";
 
+type TranscriptPullRequestView = { pr?: PrSummary; notPullRequest: boolean };
+
 /** One publisher per renderer, shared by every transcript and Star Map card. */
 export class TranscriptPrStatusStore {
   private readonly entries = new Map<string, {
@@ -15,6 +17,8 @@ export class TranscriptPrStatusStore {
     visibleCount: number;
     pr?: PrSummary;
     fetchedAt: number;
+    /** Replaced whenever the PR or its kind changes, so React can compare it. */
+    view?: TranscriptPullRequestView;
   }>();
   private readonly dirtyKeys = new Set<string>();
   private subscriberCount = 0;
@@ -24,14 +28,17 @@ export class TranscriptPrStatusStore {
   constructor(private readonly api: DesktopApi) {}
 
   getSnapshot(key: string): PrSummary | undefined {
-    return this.entries.get(key)?.pr;
+    return this.entries.get(key)?.view?.pr;
   }
 
-  subscribe(pr: PrSummary, visible: boolean, listener: () => void): () => void {
-    const key = buildPullRequestStatusKey(pr);
+  getView(key: string): TranscriptPullRequestView | undefined {
+    return this.entries.get(key)?.view;
+  }
+
+  subscribe(key: string, url: string, visible: boolean, listener: () => void): () => void {
     let entry = this.entries.get(key);
     if (!entry) {
-      entry = { url: pr.url, subscribers: new Map(), visibleCount: 0, fetchedAt: 0 };
+      entry = { url, subscribers: new Map(), visibleCount: 0, fetchedAt: 0 };
       this.entries.set(key, entry);
     }
     const wasVisible = entry.visibleCount > 0;
@@ -50,11 +57,18 @@ export class TranscriptPrStatusStore {
     };
   }
 
-  private receive({ statuses }: TranscriptPullRequestStatuses): void {
+  private receive({ statuses, notPullRequests }: TranscriptPullRequestStatuses): void {
+    for (const key of notPullRequests ?? []) {
+      const entry = this.entries.get(key);
+      if (!entry || entry.view?.notPullRequest) continue;
+      entry.view = { ...entry.view, notPullRequest: true };
+      for (const listener of entry.subscribers.keys()) listener();
+    }
     for (const { pr, fetchedAt } of statuses) {
       const entry = this.entries.get(buildPullRequestStatusKey(pr));
       if (!entry || entry.fetchedAt >= fetchedAt) continue;
-      entry.pr = pr;
+      // A status proves a PR, whatever an earlier guess said.
+      entry.view = { pr, notPullRequest: false };
       entry.fetchedAt = fetchedAt;
       for (const listener of entry.subscribers.keys()) listener();
     }
@@ -99,9 +113,24 @@ export function useTranscriptPullRequest(
   pr: PrSummary,
   interest: { seen: boolean; visible: boolean },
 ): PrSummary {
+  return useTranscriptPullRequestState(pr, interest).pr;
+}
+
+/**
+ * The PR's live status, and whether main found that its number is not a PR
+ * at all (on GitHub, an issue or a stack, whose numbers share one sequence).
+ */
+export function useTranscriptPullRequestState(
+  pr: PrSummary,
+  interest: { seen: boolean; visible: boolean },
+): { pr: PrSummary; notPullRequest: boolean } {
   const fallback = useLivePullRequest(pr);
   const links = usePullRequestLinks();
-  const preferNavigationSnapshot = Boolean(links?.hasPeerStatusAuthority(pr));
+  const subscribeToNavigation = useCallback((listener: () => void) => links?.subscribe(pr, listener) ?? (() => {}), [links, pr]);
+  const readPeerAuthority = useCallback(() => links?.hasPeerStatusAuthority(pr) ?? false, [links, pr]);
+  // A retained shorthand can display the same snapshot after peer authority
+  // disappears. Track authority independently so local polling still resumes.
+  const preferNavigationSnapshot = useSyncExternalStore(subscribeToNavigation, readPeerAuthority, () => false);
   const api = useDesktopApi();
   const store = useMemo(() => {
     if (!api?.setTranscriptPullRequests || !api.onTranscriptPullRequestStatuses) return undefined;
@@ -112,17 +141,21 @@ export function useTranscriptPullRequest(
     }
     return existing;
   }, [api]);
-  const key = buildPullRequestStatusKey(fallback);
+  const key = buildPullRequestStatusKey(pr);
+  const { url } = pr;
   const subscribe = useCallback((listener: () => void) => {
     if (!interest.seen || !store || preferNavigationSnapshot) return () => {};
-    return store.subscribe(fallback, interest.visible, listener);
-  }, [fallback, interest.seen, interest.visible, preferNavigationSnapshot, store]);
-  const getSnapshot = useCallback(() => store?.getSnapshot(key), [key, store]);
-  const live = useSyncExternalStore(subscribe, getSnapshot, () => undefined);
+    return store.subscribe(key, url, interest.visible, listener);
+  }, [key, url, interest.seen, interest.visible, preferNavigationSnapshot, store]);
+  const getSnapshot = useCallback(() => store?.getView(key), [key, store]);
+  const view = useSyncExternalStore(subscribe, getSnapshot, () => undefined);
+  const live = view?.pr;
+  const liveWithAuthoredUrl = useMemo(() => live && live.url !== url ? { ...live, url } : live, [live, url]);
   // Peer-owned observations win in every window, including pinned threads in
   // the main window. A local primary attachment is selected by the metadata
   // store instead; transcript-only gaps still use the on-demand cache.
-  return useMemo(() => live && !preferNavigationSnapshot
-    ? { ...live, url: fallback.url }
-    : fallback, [live, fallback, preferNavigationSnapshot]);
+  const resolved = !preferNavigationSnapshot && liveWithAuthoredUrl ? liveWithAuthoredUrl : fallback;
+  // A PR a thread has attached is a PR, whatever a link's number suggested.
+  const notPullRequest = view?.notPullRequest === true && fallback === pr && !preferNavigationSnapshot;
+  return useMemo(() => ({ pr: resolved, notPullRequest }), [resolved, notPullRequest]);
 }

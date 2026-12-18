@@ -13,6 +13,7 @@ import { useDesktopApi } from "../../lib/desktop-api";
 import { THREAD_HISTORY_PAGE_LIMIT } from "../../lib/thread-history-limits";
 import { TranscriptList } from "./TranscriptList";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 const LIVE_TRANSCRIPT_REFRESH_MS = 2_000;
 
@@ -178,7 +179,7 @@ export function SubAgentTranscriptWindow() {
 
   return (
     <div className="subagent-transcript-window">
-      <section aria-label="Sub-agent transcript" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb" aria-label="Sub-agents > Transcript">
@@ -187,6 +188,7 @@ export function SubAgentTranscriptWindow() {
             <span className="activity-titlebar__current">Transcript</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="subagent-transcript-window__content">
@@ -215,6 +217,7 @@ export function SubAgentTranscriptWindow() {
           </header>
 
           <TranscriptList
+            inspectionOnly
             desktopApi={desktopApi}
             entries={entries}
             error={state.error}
@@ -235,7 +238,7 @@ export function SubAgentTranscriptWindow() {
             onLoadOlder={loadOlder}
           />
         </main>
-      </section>
+      </div>
     </div>
   );
 }

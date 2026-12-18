@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -13,6 +13,7 @@ import {
   finalizeElectronFixtureTeardown,
   memoizeElectronClose,
   recordElectronShutdownCircuit,
+  resetElectronShutdownCircuit,
   SLOW_ELECTRON_CLOSE_THRESHOLD_MS,
   waitForBootstrapClose,
   type ElectronShutdownCircuitState,
@@ -23,6 +24,7 @@ const CLOSED_STATE: ElectronShutdownCircuitState = {
   schemaVersion: 1,
   consecutiveAbnormalCloses: 0,
   open: false,
+  forceKilledInStreak: false,
 };
 
 describe("Electron shutdown policy", () => {
@@ -79,6 +81,7 @@ describe("Electron shutdown policy", () => {
       schemaVersion: 1,
       consecutiveAbnormalCloses: 1,
       open: false,
+      forceKilledInStreak: false,
     });
     expect(advanceElectronShutdownCircuit(oneSlow, "healthy")).toEqual(
       CLOSED_STATE,
@@ -88,8 +91,57 @@ describe("Electron shutdown policy", () => {
       schemaVersion: 1,
       consecutiveAbnormalCloses: 2,
       open: true,
+      forceKilledInStreak: true,
     });
     expect(advanceElectronShutdownCircuit(open, "healthy")).toBe(open);
+  });
+
+  it("continues a seeded circuit after Playwright clears test-results", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "shutdown-circuit-"));
+    const seedFile = path.join(root, "seed.json");
+    const stateFile = path.join(root, "test-results", "state.json");
+    try {
+      writeFileSync(seedFile, JSON.stringify(
+        advanceElectronShutdownCircuit(CLOSED_STATE, "slow"),
+      ));
+      resetElectronShutdownCircuit(stateFile, seedFile);
+      expect(recordElectronShutdownCircuit({
+        classification: "slow",
+        enabled: true,
+        stateFile,
+      }).tripped).toBe(true);
+
+      // Without a seed the run starts closed, as a local run always does.
+      resetElectronShutdownCircuit(stateFile);
+      expect(existsSync(stateFile)).toBe(false);
+
+      // A missing or open seed fails setup instead of starting over.
+      expect(() => resetElectronShutdownCircuit(
+        stateFile,
+        path.join(root, "missing.json"),
+      )).toThrow(/closed circuit state/);
+      writeFileSync(seedFile, JSON.stringify({
+        ...CLOSED_STATE,
+        consecutiveAbnormalCloses: 2,
+        open: true,
+      }));
+      expect(() => resetElectronShutdownCircuit(stateFile, seedFile))
+        .toThrow(/closed circuit state/);
+
+      // Seeds the retry gate refuses are refused here too.
+      for (const refused of [
+        advanceElectronShutdownCircuit(CLOSED_STATE, "force-killed"),
+        { ...CLOSED_STATE, consecutiveAbnormalCloses: 2 },
+      ]) {
+        writeFileSync(seedFile, JSON.stringify(refused));
+        expect(() => resetElectronShutdownCircuit(stateFile, seedFile))
+          .toThrow(/closed circuit state/);
+      }
+      expect(() => resetElectronShutdownCircuit(undefined, seedFile))
+        .toThrow(/needs PWRAGENT_E2E_SHUTDOWN_CIRCUIT_STATE_FILE/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("persists the open circuit across Playwright worker replacement", () => {
@@ -134,6 +186,7 @@ describe("Electron shutdown policy", () => {
   it("force-kills only after the bounded graceful close and then waits for reaping", async () => {
     const order: string[] = [];
     let now = 100;
+    let launcherExited = false;
     const closePromise = Promise.resolve();
 
     const result = await executeElectronClose({
@@ -151,8 +204,13 @@ describe("Electron shutdown policy", () => {
         now = 6_100;
         return "timeout";
       },
+      observeLauncherExit: () => {
+        order.push("observe-launcher-exit");
+        return launcherExited;
+      },
       forceKillTree: async () => {
         order.push("force-kill-tree");
+        launcherExited = true;
       },
       waitForPostKillClose: async () => {
         order.push("wait-post-kill-close");
@@ -165,23 +223,26 @@ describe("Electron shutdown policy", () => {
       "request-quit",
       "start-close",
       "wait-graceful",
+      "observe-launcher-exit",
       "force-kill-tree",
       "wait-post-kill-close",
     ]);
     expect(result).toMatchObject({
       elapsedMs: 6_050,
       forced: true,
+      launcherExitObservedBeforeForce: false,
       forceExitOutcome: "exited",
     });
   });
 
-  it("keeps the owning close abnormal when launcher exit leaves pipes open", async () => {
+  it("keeps the owning close abnormal when the launcher exits before close completes", async () => {
     let forceKillCalls = 0;
     const result = await executeElectronClose({
       now: () => 0,
       requestQuit: async () => undefined,
       startClose: () => new Promise<void>(() => undefined),
       waitForGracefulClose: async () => "timeout",
+      observeLauncherExit: () => true,
       forceKillTree: async () => {
         forceKillCalls += 1;
       },
@@ -193,6 +254,7 @@ describe("Electron shutdown policy", () => {
       forced: true,
       gracefulCloseOutcome: "timeout",
       forceExitOutcome: "timed-out",
+      launcherExitObservedBeforeForce: true,
     });
   });
 
@@ -218,11 +280,13 @@ describe("Electron shutdown policy", () => {
         forceExitOutcome: "exited",
         forced: true,
         gracefulCloseOutcome: "timeout",
+        launcherExitObservedBeforeForce: true,
         quitRequestOutcome: "rejected",
       },
       launchId: "launch-3",
     });
 
+    expect(summary.launcherExitObservedBeforeForce).toBe(true);
     expect(summary.phases).toEqual({
       rendererWindow: { durationMs: 8, outcome: "completed" },
       integratedTerminal: { durationMs: 2_000, outcome: "timed-out" },
@@ -255,9 +319,16 @@ describe("Electron shutdown policy", () => {
     ]);
   });
 
-  it("reports a single incomplete close on its owning test after cleanup", async () => {
+  it.each([
+    [false, "The launcher had not reported process exit before forced cleanup."],
+    [true, "The launcher had reported process exit before forced cleanup."],
+    [undefined, "The launcher exit state before forced cleanup was unavailable."],
+  ])("reports the launcher exit observation (%s) on the owning test after cleanup", async (
+    launcherExitObservedBeforeForce,
+    expectedObservation,
+  ) => {
     const order: string[] = [];
-    const summary = trippedSummary();
+    const summary = { ...trippedSummary(), launcherExitObservedBeforeForce };
     summary.circuit.tripped = false;
     await expect(finalizeElectronFixtureTeardown({
       closeApplication: async () => summary,
@@ -267,7 +338,7 @@ describe("Electron shutdown policy", () => {
       removeHomeRoot: async () => {
         order.push("remove-home-root");
       },
-    })).rejects.toThrow("launcher pipe");
+    })).rejects.toThrow(`Electron close timed out. ${expectedObservation}`);
     expect(order).toEqual(["profile-process-cleanup", "remove-home-root"]);
   });
 });

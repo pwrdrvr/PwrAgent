@@ -1,6 +1,17 @@
+import { useAccessReset } from "./CyberAccess";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
+import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
-import { CodexSkillProfileControl } from "./CodexSkillProfileControl";
+import {
+  formatProviderConcurrencyWaitLabel,
+  type ProviderConcurrencyWaitState,
+} from "@pwragent/shared/provider-automation-policy";
 import { useComposerWorkspaceHandoffState } from "./useComposerWorkspaceHandoffState";
+import {
+  ComposerTerminalToggle,
+  type ComposerTerminalToggleProps,
+} from "./ComposerTerminalToggle";
 import { useComposerSendPreparation } from "./useComposerSendPreparation";
 import { useComposerScheduleMenu } from "./useComposerScheduleMenu";
 import {
@@ -11,22 +22,35 @@ import {
 } from "@pwragent/shared/codex-speed";
 import {
   buildProviderPickerEntries,
-  codexModelProviderCatalogNote,
+  modelProviderCatalogNote,
+  openCodeProviderIdOfModel,
   parseProviderPickerValue,
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-menu";
+import {
+  UNAVAILABLE_MODEL_SWITCH_COST_NOTE,
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
 import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
 } from "@pwragent/shared/contracts/navigation";
 import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
-import { ModelDropdown } from "./ModelDropdown";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
+import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
-import { newThreadRecents, type NewThreadRecent } from "../../lib/model-settings-recents";
-import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
+import {
+  newThreadRecentMatchesLaunchpad,
+  newThreadRecents,
+  type NewThreadRecent,
+} from "../../lib/model-settings-recents";
+import { FAST_MODE_OFF, MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import { NativeVoiceBar, isNativeVoiceApi, threadVoiceTarget } from "../native-voice/NativeVoice";
@@ -46,6 +70,7 @@ import {
   EXPLICIT_REVIEW_PULL_REQUEST_URL,
   describeAttachedPullRequestLocalSync,
   findCheckedOutPullRequest,
+  indexReviewWorkspacePullRequests,
   normalizePullRequestUrl,
   orderPullRequestSet,
   PULL_REQUEST_SET_MAX,
@@ -53,8 +78,10 @@ import {
   pullRequestSetLabel,
   reviewThreadForWorkspace,
   reviewWorkspacePullRequests,
+  type ReviewWorkspacePullRequestIndex,
 } from "../../../../shared/pull-request-review";
 import { hydrateComposerDraft } from "./composer-draft-hydration";
+import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
 import { resolveComposerThreadDestinations } from "./composer-thread-references";
 import { contextWindowMoonFace } from "./context-window-moon";
 import {
@@ -62,7 +89,7 @@ import {
   autoCompactionStatusLine,
   type ContextWindowBudget,
 } from "./context-window-budget";
-import { useAutoCompactionRules, useContextMoonStyle } from "../../lib/context-moon-preferences";
+import { useContextMoonStyle, useEffectiveAutoCompactionRules } from "../../lib/context-moon-preferences";
 import { isAutoCompactionActive, type ThreadAutoCompactionStatus } from "../../lib/thread-session-transitions";
 import {
   getShortTermRateLimitResetAt,
@@ -73,15 +100,11 @@ import {
 import { useLaunchpadComposerFocusHandoff } from "./useLaunchpadComposerFocusHandoff";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
-  describeProjectAutoFixOverride,
-  findThreadProjectDirectory,
-} from "../forge-automation/forge-automation-view";
-import {
   beginLaunchpadComposition,
   getLaunchpadComposerDestination,
-  notifyLaunchpadAttachmentHandoff,
+  notifyLaunchpadDraftHandoff,
   resolveLaunchpadComposerScope,
-  subscribeLaunchpadAttachmentHandoffs,
+  subscribeLaunchpadDraftHandoffs,
 } from "./launchpad-composer-handoff";
 import {
   buildLaunchpadComposerScopeKey,
@@ -92,12 +115,13 @@ import {
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
-  QueuedThreadReferencePreview,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "./QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "./queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -119,15 +143,21 @@ import {
   useQueuedRowReorder,
 } from "./useQueuedRowReorder";
 import { notificationIncludesDraftContent, restoreQueuedMessage } from "./queued-message-content";
+import { PLAN_NOT_APPLIED_TO_STEER, planModeForSend, withPlanMode } from "./composer-plan-mode";
+import { PLAN_MODE_BACKENDS } from "@pwragent/shared/plan-review-replies";
 import {
   Fragment,
   memo,
   type ReactNode,
   type ClipboardEvent,
+  type Dispatch,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Ref,
+  type RefObject,
+  type SetStateAction,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -143,6 +173,7 @@ import type {
   AppServerReviewTarget,
   AppServerSkillSummary,
   AppServerThreadImagePart,
+  AppServerThreadEntry,
   AppServerTurnInputItem,
   CodexEnvironmentActionRun,
   CodexThreadEnvironmentRuntime,
@@ -159,9 +190,9 @@ import type {
   ReviewRunMode,
   SteerTurnDelivery,
 } from "@pwragent/shared/contracts/agent";
+import { antigravityModelPool, quotaDeadlineForPool, readAcpSelectedModel } from "@pwragent/shared/acp-quota";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
-  CodexEnvironmentOption,
   NavigationGitCommitSummary,
   NavigationLaunchpadDraft,
   NavigationLaunchpadFileAttachment,
@@ -175,23 +206,42 @@ import type {
   DesktopChatReplyComposer,
   DesktopProviderModelDefaults,
 } from "@pwragent/shared/contracts/settings";
-import { DEFAULT_WATCH_MERGE_BUILDS } from "@pwragent/shared/contracts/settings";
-import { projectWatchesMergeBuilds } from "@pwragent/shared/project-forge-automation";
-import { describeAutoFixCoverage } from "./auto-fix-coverage";
+import { deriveThreadAutoFix } from "./thread-auto-fix";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
+import {
+  ComposerMenuCascade,
+  ComposerMenuOwnerContext,
+  isInsideComposerSubmenu,
+} from "./ComposerMenuCascade";
+import {
+  ComposerRunMenuItems,
+  ComposerRunSplit,
+  type ComposerRunSplitProps,
+} from "./ComposerRunSplit";
+import { ComposerWhere, ComposerWhereSection } from "./ComposerWhere";
+import { LaunchpadWorkspaceBar } from "./LaunchpadWorkspaceBar";
 import type { ScheduledThreadAction, ScheduledThreadReviewPayload } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { buildThreadIdentityKey, isSubthreadLaunchpadKey } from "@pwragent/shared/contracts/navigation";
+import { isSubthreadLaunchpadKey } from "@pwragent/shared/contracts/navigation";
 import {
   buildReviewBranchOptions,
   findPreferredReviewWorkspaceCwd,
   findPrimaryReviewWorkspaceCwd,
 } from "@pwragent/shared/review-branches";
-import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
-import { normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
+import {
+  formatThreadWorkspaceLabel,
+  formatWorkspaceHandoffDirection,
+  getPrimaryWorkspaceRepository,
+  getThreadWorkspace,
+  isThreadWorkspaceHandoffEligible,
+  primaryWorkspacePullRequests,
+  type ThreadWorkspace,
+  type WorkspaceHandoffAvailability,
+  type WorkspaceHandoffRequest,
+} from "./thread-workspace";
 import {
   parseCodexAsyncQuestionReply,
   summarizeCodexAsyncQuestionReply,
@@ -202,25 +252,29 @@ import {
 } from "@pwragent/shared/codex-environment-action-runs";
 import { usageLimitProviderForBackend } from "@pwragent/shared/contracts/usage-activity";
 import {
+  AlertCircleIcon,
+  ArrowUpIcon,
   BranchIcon,
   CheckIcon,
   ChevronUpIcon,
   CloseIcon,
   FileCodeIcon,
   FolderIcon,
+  FolderPlusIcon,
   HistoryIcon,
   MoreVerticalIcon,
   PauseIcon,
   PencilIcon,
   PlanIcon,
   PlayIcon,
-  MicIcon,
   PlusIcon,
   PullRequestIcon,
+  StopIcon,
   SearchIcon,
   SubthreadIcon,
   ThreadIcon,
   TrashIcon,
+  WorktreeIcon,
   CelestialIcon,
 } from "../../icons";
 import { AppIcon } from "../../components/AppIcon";
@@ -233,9 +287,10 @@ import { ImageLightbox } from "../thread-detail/ImageLightbox";
 import { openImageGallery } from "../thread-detail/ImageGalleryLayer";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { formatBackendLabel } from "../../lib/backend-label";
+import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
@@ -253,7 +308,6 @@ import {
 import { threadJobMonitorControl } from "../../lib/job-monitor-control";
 import {
   formatExecutionModeLabel,
-  describeExecutionModeForBackend,
   getProviderAccessControl,
 } from "../../lib/execution-mode";
 import {
@@ -271,8 +325,6 @@ import {
 import { isSameWorktreeSubthreadLaunchpad } from "../../lib/subthread-launchpads";
 import {
   buildDirectoryReferenceInsertText,
-  buildDirectoryReferenceMarkdown,
-  buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
   fileLabelFromPath,
   findDirectoryReferenceTrigger,
@@ -280,13 +332,13 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
-  buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
-  hashReferenceAnchorKey,
-  hashReferenceThreadIdentity,
+  isHashReferencePeerSearchOption,
+  isHashReferenceQueryCold,
+  retireHashReferenceQuery,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -303,15 +355,24 @@ import {
   useThreadLinks,
 } from "../../lib/thread-links";
 import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
-import {
-  FEDERATED_THREAD_SEARCH_LIMIT,
-  useFederatedThreadSearch,
-} from "../../lib/useFederatedThreadSearch";
+import { useComposerThreadSearch } from "./useComposerThreadSearch";
 import { useExecutionModeSelection } from "../../lib/useExecutionModeSelection";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { isComposerTierFolded, type ComposerFoldTier } from "./composer-control-fold";
+import { useComposerRowFold } from "./useComposerRowFold";
+import {
+  CodexSkillProfileControl,
+  codexSkillProfileOptions,
+  describeCodexSkillProfileSnapshot,
+} from "./CodexSkillProfileControl";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { AgentPresetDialog } from "./AgentPresetDialog";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  useViewportTooltip,
+} from "../../lib/useViewportTooltip";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useCloseOnOutsidePointer } from "../thread-todos/TodoFactMenu";
 import {
   findSkillTrigger,
   hydrateSkillLabelsWithMarkdown,
@@ -342,6 +403,7 @@ import {
   createComposerThreadToken,
   filterSkillAutocompleteCandidates,
   getComposerSkillTokensSignature,
+  resolveComposerDirectoryTokens,
   resolveThreadSummaryReference,
   serializeDraftWithSkillTokens,
 } from "./composer-mention-tokens";
@@ -357,9 +419,19 @@ import {
 import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
-import { resolveComposerAutocompleteProjection } from "./composer-autocomplete-projection";
+import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
+import {
+  clearScopedErrorSlot,
+  createEmptyScopedErrorSlot,
+  pruneScopedErrorSlot,
+  readScopedErrorSlot,
+  setScopedErrorSlot,
+  type ScopedErrorSlot,
+} from "./composer-error-state";
 import {
   ComposerGoalConfirmation,
   ComposerGoalStrip,
@@ -367,10 +439,6 @@ import {
   parseGoalCommand,
   useComposerGoal,
 } from "./ComposerGoal";
-import {
-  ComposerTerminalToggle,
-  type ComposerTerminalToggleProps,
-} from "./ComposerTerminalToggle";
 import { EnvironmentSetupRow, type EnvironmentSetupRowModel } from "./EnvironmentSetupRow";
 import { LinkedTurnFailureMessage } from "../notifications/LinkedTurnFailureMessage";
 import { turnFailureAcknowledgements, turnFailureScopeKey } from "../notifications/turn-failure-acknowledgements";
@@ -379,6 +447,7 @@ import {
   findSlashCommandTrigger,
   isComposerCompactDraft,
   isComposerCompactSuggestion,
+  normalizeSlashCommandName,
 } from "./composer-slash-commands";
 import {
   forkCommandCompletion,
@@ -390,10 +459,10 @@ import {
   backendDrawsCommandChips,
   describeLeadingCommand,
 } from "./composer-command-chip";
-import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
+import type { ThreadForkTurnTarget, ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
+import { ComposerPeekBar } from "./ComposerPeekBar";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
-import { ProjectPicker } from "./ProjectPicker";
 import {
   LaunchpadMachineChip,
   type LaunchpadMachineControl,
@@ -405,6 +474,10 @@ import {
 import { providerPickerDropdownOptions } from "./provider-picker-options";
 import { ReferencePicker, type ReferencePickerFile } from "./ReferencePicker";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
+import { isDirectoryMissing } from "./DirectoryReferenceCard";
+import { useComposerProjectFolders } from "./useComposerProjectFolders";
+import { directoryLabelHints } from "../../lib/directory-label-hints";
+import type { MoveProjectTarget } from "../navigation/MoveProjectDialog";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 import {
   canPushToRemoteTarget,
@@ -424,6 +497,13 @@ import {
   formatDurationMs,
   formatRunningDurationMs,
 } from "../thread-detail/EnvActionRunsView";
+import {
+  deriveEnvironmentChoice,
+  deriveThreadEnvironmentModel,
+  resolveEnvironmentActionId,
+  type EnvironmentSelection,
+} from "../thread-detail/context-panels/details-model";
+import { useEnvironmentSelection } from "../thread-detail/context-panels/environment-selection-store";
 import { ActiveSubAgentsStrip } from "../thread-detail/ActiveSubAgentsStrip";
 import { ActiveDecisionBatchesStrip } from "../thread-detail/ActiveDecisionBatchesStrip";
 import { ActiveAutomationRunsStrip } from "../automations/ActiveAutomationRunsStrip";
@@ -432,6 +512,7 @@ import {
   createQueuedTurnId,
   getNextReleasableQueuedTurn,
   hasComposerDraftContent,
+  reconcileComposerTokenMiserSend,
   useComposerDraftStore,
   type ComposerDraftSnapshot,
   type ComposerDraftStore,
@@ -446,12 +527,37 @@ import {
   useQueueSteerTooltip,
 } from "./steer-shortcut";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
+import {
+  BranchPicker,
+  buildLaunchpadBranchPickerOptions,
+  formatBranchRelativeTime,
+  normalizeSelectableLaunchpadBranch,
+  type LaunchpadBranchOption,
+} from "./BranchPicker";
 import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
+import { appendFileReferenceMarkdown, buildComposerPromptRecall } from "./composer-prompt-recall";
+import { snapshotFromDraftRecord } from "./useDurableComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
+import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
-import { useComposerDictation } from "./useComposerDictation";
-import { ComposerDictationFeedback } from "./ComposerDictationFeedback";
-import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
+import { NO_SPEECH_NOTICE, useComposerDictation } from "./useComposerDictation";
+import { useComposerQuoteTarget } from "./composer-quote-targets";
+import {
+  composerSavePromptProject,
+  slashCommandMatchesText,
+  type SlashCommandSuggestion,
+} from "./slash-command-suggestions";
+import { SavePromptHost, TranscriptSavePromptContext } from "../saved-prompts/SavePrompt";
+import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
+import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
+import { useSlashPickerSources } from "./useSlashPickerSources";
+import { firstPromptField } from "./prompt-fields";
+import {
+  ComposerDictationButton,
+  ComposerDictationFeedback,
+  describeComposerDictationControl,
+} from "./ComposerDictationFeedback";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 
 function isEditingOutsideComposer(): boolean {
   const focused = document.activeElement;
@@ -460,9 +566,13 @@ function isEditingOutsideComposer(): boolean {
     && !focused.closest("form.composer");
 }
 
+export type { ComposerReviewSetup } from "./useReviewCardStart";
+
 export type ComposerProps = {
+  readTranscriptEntries?: () => readonly AppServerThreadEntry[];
   codexSkillProfiles?: readonly CodexSkillProfile[];
   onOpenCodexSkillProfiles?: () => void;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
@@ -479,6 +589,8 @@ export type ComposerProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backends?: BackendSummary[];
   applications?: DesktopApplicationsSnapshot;
+  /** Shows and hides this thread's integrated terminal panel. */
+  integratedTerminal?: ComposerTerminalToggleProps;
   codexFastAllowed?: boolean;
   backgroundPrPollingEnabled?: boolean;
   prAutoDispatchAllowed?: boolean;
@@ -488,12 +600,24 @@ export type ComposerProps = {
   desktopApi?: DesktopApi;
   composerCovered?: boolean;
   dictationAvailable?: boolean;
+  dictationProvider?: ActiveDictationProvider;
   /**
    * Surface a transient app-level toast (image attachment limit reached,
    * pasted image rejected on a non-vision model). Plumbed up to the shared
    * AppNoticeToast stack in App.tsx.
    */
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  /**
+   * Opens Move or Relink Project for a project whose folder is referenced
+   * here: from a missing folder's card, and from the new-thread notice that
+   * the launchpad's folder is gone.
+   */
+  onMoveProject?: (
+    directory: MoveProjectTarget,
+    returnFocus?: HTMLElement | null,
+  ) => void;
+  /** Show in Finder (or the platform's file manager) for a referenced folder. */
+  onRevealPath?: (path: string, label: string) => void;
   onProviderSelected?: (
     backend: NavigationLaunchpadDraft["backend"],
   ) => BackendSummary | undefined | Promise<BackendSummary | undefined>;
@@ -508,6 +632,9 @@ export type ComposerProps = {
   /** Threads searchable from the inline `#` reference picker. */
   threads?: NavigationThreadSummary[];
   disabled?: boolean;
+  /** A preview supplies labels for the disabled controls until the owner confirms this selection. */
+  threadConfigurationReady?: boolean;
+  threadConfigurationPreview?: ComposerConfigurationPreview;
   autoCompaction?: ThreadAutoCompactionStatus;
   contextWindow?: ThreadContextWindowState;
   composerImplementation?: DesktopChatReplyComposer;
@@ -528,6 +655,11 @@ export type ComposerProps = {
     busyBehavior?: "queue";
     /** True when submitted from a review card's Auto-fix / Fix control. */
     reviewFix?: boolean;
+    /**
+     * Plan mode for the turn this reply starts, as a plan card's Request
+     * changes asks for. Dropped on a backend without Plan mode.
+     */
+    collaborationMode?: AppServerCollaborationModeRequest;
   };
   onReplySubmissionSettled?: (id: number, accepted: boolean) => void;
   /**
@@ -553,9 +685,11 @@ export type ComposerProps = {
   onReviewRequestHandled?: (id: number) => void;
   /**
    * The to-do card whose review the open panel is setting up, or undefined
-   * once the panel closes or belongs to no card.
+   * once the panel closes or belongs to no card. `start` is present while the
+   * panel's Start review is enabled and on screen, so the card can start it
+   * from the spot its own Start review was.
    */
-  onReviewSetupTodoChange?: (todoId: string | undefined) => void;
+  onReviewSetupChange?: (setup: ComposerReviewSetup | undefined) => void;
   /** An immediately submitted review started. The owner settles scheduled reviews. */
   onReviewStarted?: (threadKey: string, requestId?: number) => void;
   /**
@@ -580,11 +714,10 @@ export type ComposerProps = {
   /** Retire the restore request so a later composer mount cannot replay it. */
   onDraftRestoreHandled?: (id: number) => void;
   /**
-   * Focus the input once this composer shows the named thread and can take
-   * input. Sent for a mouse click on the thread's sidebar row only; each id
-   * focuses once.
+   * Move focus from the request's origin to the matching Reply editor once
+   * per id. Sidebar Escape can focus an editable draft while sending is disabled.
    */
-  focusRequest?: { threadKey: string; id: number; origin: HTMLElement };
+  focusRequest?: { threadKey: string; id: number; origin: HTMLElement; trigger?: "sidebar-escape" };
   onFocusRequestHandled?: (id: number) => void;
   /**
    * Appends text to the named thread's draft, on a new line when the draft
@@ -598,13 +731,14 @@ export type ComposerProps = {
   /** Which machine the launchpad starts its thread on, and how to move it. */
   launchpadMachine?: LaunchpadMachineControl;
   /**
-   * Where the machine chip renders instead of the settings row. ThreadView
-   * puts it in the title rail, where the thread header names the machine
-   * after creation, so starting a thread neither moves the chip nor changes
-   * the composer's height. `null` while that slot is mounting.
+   * Title-rail slot for the launchpad machine chip. When provided as an
+   * element, the chip portals beside the backend chip where ThreadHeader
+   * names the machine afterwards; `null` waits for that slot to attach;
+   * `undefined` falls back to the Where panel.
    */
-  launchpadMachineChipHost?: HTMLElement | null;
+  launchpadMachineChipHost?: HTMLSpanElement | null;
   launchpadError?: string;
+  onClearLaunchpadError?: () => void;
   launchpadConfigurationError?: string;
   onReloadLaunchpadConfiguration?: () => Promise<void>;
   launchpadMaterializing?: boolean;
@@ -613,7 +747,9 @@ export type ComposerProps = {
    * directory's editable `launchpad:<directoryKey>` scope.
    */
   launchpadComposerScopeKey?: string;
+  unavailableLabel?: string;
   unavailableReason?: string;
+  unavailableTone?: "danger" | "warning";
   onActiveTurnIdChange?: (turnId?: string) => void;
   fullAccessRiskWarningDismissed?: boolean;
   skillCatalogTargetKey?: string;
@@ -670,6 +806,7 @@ export type ComposerProps = {
   onForkThread?: (
     thread: NavigationThreadSummary,
     mode: ThreadWorkspaceMode,
+    target?: ThreadForkTurnTarget,
   ) => Promise<boolean>;
   onCreateSubthread?: (
     thread: NavigationThreadSummary,
@@ -681,6 +818,7 @@ export type ComposerProps = {
   /** Settings -> General -> Reviews: whether a new review panel opens with Auto-fix on. */
   reviewAutoFixDefault?: boolean;
   /** Token Miser experiment availability gate. */
+  tokenMiserCaptureEnabled?: boolean;
   tokenMiserEnabled?: boolean;
   /** Inherited Token Miser state when a thread has no explicit override. */
   tokenMiserDefaultEnabled?: boolean;
@@ -700,6 +838,7 @@ export type ComposerProps = {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "acpRuntime"
         | "tokenMiserEnabled"
         | "workMode"
@@ -720,6 +859,7 @@ export type ComposerProps = {
     >,
     options?: {
       stickySettingsChanged?: boolean;
+      explicitModelSelection?: boolean;
       /** Whose draft this is, when the caller knows (see useThreadNavigation). */
       owner?: FederationTarget;
     }
@@ -761,6 +901,9 @@ export type ComposerProps = {
     { label: string; path: string } | undefined
   >;
   onClearPickDirectoryError?: () => void;
+  onClearExecutionModeError?: () => void;
+  onClearThreadModelSettingsError?: () => void;
+  onClearSkillError?: () => void;
   onShowMcpInventory?: (detail: CodexMcpInventoryDetail) => void;
   /** `/lock [note]`: locks this thread. Rejects with the error to show. */
   onLockThread?: (note: string) => Promise<void>;
@@ -776,7 +919,6 @@ export type ComposerProps = {
   providerCommands?: ThreadProviderCommand[];
   skills: AppServerSkillSummary[];
   thread?: NavigationThreadSummary;
-  integratedTerminal?: ComposerTerminalToggleProps;
   workspaceActionsBlocked?: boolean;
   /** Opens Settings → Environments on this workspace. Omitted, or for a
    *  thread whose environment runs on another machine, the Environment menu
@@ -802,6 +944,16 @@ export type ComposerProps = {
   onHandoffThreadWorkspace?: (
     request: Omit<HandoffThreadWorkspaceRequest, "backend" | "threadId">
   ) => Promise<void>;
+  /**
+   * Opens the handoff dialog from outside the composer: the Details tab's
+   * folder menu asks here, so both use one dialog and one set of checks.
+   */
+  workspaceHandoffRequest?: WorkspaceHandoffRequest;
+  /**
+   * Which handoffs the composer would open now, so a control outside it
+   * offers only those; undefined once the composer is gone.
+   */
+  onWorkspaceHandoffAvailabilityChange?: (availability: WorkspaceHandoffAvailability | undefined) => void;
   /** Handoff to Local that leaves the main checkout on its own branch. */
   onMoveThreadToMainCheckout?: (
     worktreePath: string,
@@ -812,7 +964,7 @@ export type ComposerProps = {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -950,25 +1102,6 @@ const MAX_COMPOSER_IMAGE_ATTACHMENTS = 5;
 const MAX_COMPOSER_FILE_ATTACHMENTS = 20;
 
 
-function resolveSelectedCodexEnvironmentActionId(params: {
-  environment?: CodexEnvironmentOption;
-  actionId?: string;
-  actionIdByEnvironmentId?: Record<string, string>;
-}): string | undefined {
-  const { environment } = params;
-  if (!environment) {
-    return undefined;
-  }
-  if (environment.actions.some((action) => action.id === params.actionId)) {
-    return params.actionId;
-  }
-  const mappedActionId = params.actionIdByEnvironmentId?.[environment.id];
-  if (environment.actions.some((action) => action.id === mappedActionId)) {
-    return mappedActionId;
-  }
-  return environment.actions[0]?.id;
-}
-
 type QueuedTurnDraft = {
   id: string;
   waitingForScheduledActionId?: string;
@@ -976,6 +1109,7 @@ type QueuedTurnDraft = {
   steerDelivery?: "sending" | "accepted";
   backendQueuePending?: boolean;
   queueEntryId?: string;
+  model?: string;
   /** See `ComposerQueuedTurnSnapshot.pendingMove`. */
   pendingMove?: { beforeQueueEntryId?: string; requestId?: number };
   scheduledActionId?: string;
@@ -985,15 +1119,19 @@ type QueuedTurnDraft = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  concurrencyWait?: ProviderConcurrencyWaitState;
   paused?: boolean;
   pauseRevision?: number;
   title?: string;
   reviewFix?: boolean;
   input?: AppServerTurnInputItem[];
+  /** Plan mode captured when the message was queued, sent on release. */
+  collaborationMode?: AppServerCollaborationModeRequest;
   imageAttachments: ComposerImageAttachment[];
   fileAttachments: ComposerFileAttachment[];
   scheduledSendAt?: number;
   reviewCommand?: {
+    reviewer?: ModelSettingsRecent;
     cwd?: string;
     displayText: string;
     runMode?: ReviewRunMode;
@@ -1049,17 +1187,6 @@ type ModelOption = NonNullable<
   NonNullable<BackendSummary["launchpadOptions"]>["models"]
 >[number];
 
-type SlashCommandSuggestion = {
-  aliases?: string[];
-  argumentHint?: string;
-  description: string;
-  id: string;
-  insertText: string;
-  label: string;
-  skill?: AppServerSkillSummary;
-  source: "provider" | "pwragent";
-  sourceLabel: string;
-};
 
 type ReviewTargetChoice = AppServerReviewTarget["type"];
 
@@ -1114,9 +1241,6 @@ type ReviewWorkspaceOption = {
   path: string;
 };
 
-
-/** Backends whose turns take Plan: Codex's collaboration mode, Claude's plan permission mode. */
-const PLAN_MODE_BACKENDS: ReadonlySet<string> = new Set(["codex", "claude"]);
 
 const SCHEDULED_SEND_OPTIONS = [
   { label: "Send in 15m", delayMs: 15 * 60_000 },
@@ -1212,36 +1336,21 @@ function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
   backends: BackendSummary[] = [],
 ): SlashCommandSuggestion {
-  const commandName = command.name.startsWith("/")
-    ? command.name.slice(1)
-    : command.name;
+  const commandName = normalizeSlashCommandName(command.name);
   const sourceLabel = command.backend === "codex" && commandName === "goal"
     ? "Codex"
     : command.backend ? formatBackendLabel(command.backend, backends) : "Provider";
   return {
-    id: `provider:${command.backend ?? "unknown"}:${commandName}`,
+    id: `provider:${command.backend ?? "unknown"}:${command.name}`,
     label: `/${commandName}`,
     insertText: `/${commandName}`,
     description: command.description ?? "Provider command",
-    aliases: command.aliases,
+    aliases: command.aliases?.map(normalizeSlashCommandName),
     skill: command.skill,
     ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
     source: "provider",
     sourceLabel,
   };
-}
-
-function slashCommandMatchesText(
-  command: SlashCommandSuggestion,
-  text: string,
-): boolean {
-  const normalizedText = text.toLowerCase();
-  return (
-    command.label.toLowerCase() === normalizedText ||
-    (command.aliases ?? []).some(
-      (alias) => `/${alias}`.toLowerCase() === normalizedText,
-    )
-  );
 }
 
 const REVIEW_TARGET_OPTIONS: Array<{
@@ -1376,7 +1485,7 @@ function resolveReviewerSelection(params: {
     ? params.override.model
     : fallbackSummary ? undefined : params.threadModel;
   const model =
-    models.find((candidate) => candidate.id === requestedModel)
+    findModelOption(models, requestedModel)
     ?? getDefaultModelOption(summary);
   const requestedReasoning = params.override
     ? params.override.reasoningEffort
@@ -1388,20 +1497,6 @@ function resolveReviewerSelection(params: {
     reasoningEffort: getReasoningEffortValue(summary, model, requestedReasoning),
     summary,
   };
-}
-
-/** Compact "Codex · gpt-5.6-sol · high" label for a remembered combination. */
-function formatReviewerRecentLabel(
-  recent: ModelSettingsRecent,
-  backends?: BackendSummary[],
-): string {
-  return [
-    formatBackendLabel(recent.backend, backends),
-    recent.model,
-    recent.reasoningEffort,
-  ]
-    .filter((part): part is string => Boolean(part))
-    .join(" · ");
 }
 
 function buildReviewBranchPickerOptions(params: {
@@ -1495,6 +1590,7 @@ function reviewPullRequestsFor(params: {
   cwd?: string;
   directory?: NavigationDirectorySummary;
   thread?: NavigationThreadSummary;
+  index?: ReviewWorkspacePullRequestIndex;
 }): {
   candidates: PrSummary[];
   checkedOut?: PrSummary;
@@ -1924,23 +2020,6 @@ type ThreadEnvActionStartingKey = {
   threadId: string;
 };
 
-/**
- * An environment selection in flight on one thread. `environmentId` is the
- * target (undefined clears the environment), which the chip shows until the
- * recorded runtime catches up: setup runs before main records the selection.
- * `applied` marks a call that resolved. A federated thread's runtime event
- * rides the peer's notification stream, which is not ordered against the RPC
- * response, so the target stays on the chip, no longer busy, until the
- * runtime moves off `previousEnvironmentId`.
- */
-type ThreadEnvSelecting = {
-  applied?: boolean;
-  backend: NavigationThreadSummary["source"];
-  environmentId?: string;
-  previousEnvironmentId?: string;
-  threadId: string;
-};
-
 function sameThreadEnvActionStartingKey(
   left: ThreadEnvActionStartingKey | undefined,
   right: ThreadEnvActionStartingKey | undefined,
@@ -2076,29 +2155,6 @@ function reviewSubmissionKey(command: {
  * populations ($ skills, / commands, @ directories) keep the leading-run
  * highlight so the emphasis always sits on what was typed.
  */
-/**
- * Append path-only file references to outgoing text as one
- * `[@label](~/path)` line per file, separated from the typed draft by a
- * blank line. A files-only message is just the reference block.
- */
-function appendFileReferenceMarkdown(
-  text: string,
-  fileRefs: ComposerFileAttachment[],
-): string {
-  if (fileRefs.length === 0) {
-    return text;
-  }
-  const referenceBlock = fileRefs.filter((fileRef) => !fileRef.originalInput)
-    .map((fileRef) =>
-      buildDirectoryReferenceMarkdown({
-        label: fileRef.label,
-        path: fileRef.path,
-      }),
-    )
-    .join("\n");
-  return referenceBlock ? (text ? `${text}\n\n${referenceBlock}` : referenceBlock) : text;
-}
-
 /**
  * Paths carried by an explicit Composer reference. We intentionally do not
  * scan arbitrary text for filesystem-looking values: a tray attachment or an
@@ -2243,6 +2299,8 @@ const CODEX_MCP_CONFIG_TOOLTIP =
 const CLAUDE_MCP_CONFIG_TOOLTIP =
   "List the MCP servers Claude Code loads from its own settings, "
   + ".mcp.json and plugins.";
+const MONITOR_JOB_SUGGESTIONS_TOOLTIP =
+  "Suggest a monitor job once per turn when repeated polling is detected.";
 
 function ComposerThreadOptionsMenu(props: {
   agentThread: boolean;
@@ -2256,6 +2314,8 @@ function ComposerThreadOptionsMenu(props: {
   mcpConnectionCount?: number;
   onAgentThreadChange?: (agentThread: boolean) => void;
   onAgentPresets?: () => void;
+  /** The draft as canonical Markdown, offered to Save draft as prompt. */
+  draftText?: string;
   onShowMcpInventory?: () => void;
   /** Whose own MCP config the inventory row opens. */
   mcpInventoryAgent?: "codex" | "claude";
@@ -2275,25 +2335,42 @@ function ComposerThreadOptionsMenu(props: {
   tokenMiser?: boolean;
   tokenMiserOverridden?: boolean;
   onTokenMiserChange?: (enabled: boolean | null) => void;
+  /**
+   * The trigger, when the composer anchors a folded control's popover to it.
+   */
+  triggerRef?: RefObject<HTMLButtonElement | null>;
+  /**
+   * Items for the controls the row has folded into ⋮, drawn above the
+   * thread options. `close` shuts the menu before an item acts.
+   */
+  renderFoldedItems?: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const savePrompt = useContext(TranscriptSavePromptContext);
   const [requestedJobMonitorCreation, setRequestedJobMonitorCreation] = useState<boolean>();
   const [failedJobMonitorCreation, setFailedJobMonitorCreation] = useState<boolean>();
   const [jobMonitorEnabledDuringTurn, setJobMonitorEnabledDuringTurn] = useState<string>();
   const menuId = useId();
   const menuRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const ownTriggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = props.triggerRef ?? ownTriggerRef;
   const pointerOpenedMenu = useRef(false);
+  const foldedItems = open ? props.renderFoldedItems?.(() => setOpen(false)) : undefined;
   useMenuNavigation({ open, menuRef, triggerRef, onClose: () => setOpen(false), includeAriaDisabled: true });
   useEffect(() => {
     if (!open) return;
     const dismissOutside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) setOpen(false);
+      if (
+        !menuRef.current?.contains(target)
+        && !triggerRef.current?.contains(target)
+        // A submenu is a portal outside the menu's element.
+        && !isInsideComposerSubmenu(event.target, menuId)
+      ) setOpen(false);
     };
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
-  }, [open]);
+  }, [menuId, open, triggerRef]);
   const getTooltipHorizontalBounds = useCallback((target: HTMLElement) => {
     const composerSetup = target.closest<HTMLElement>(".composer__setup");
     if (!composerSetup) {
@@ -2312,6 +2389,12 @@ function ComposerThreadOptionsMenu(props: {
     className: "viewport-tooltip",
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row's tooltip sits beside the whole menu, level with the row. Above or
+  // below the row it covered the neighbouring rows the pointer was heading for.
+  const getMenuTooltipAnchorRect = useCallback((target: HTMLElement) => {
+    const menu = target.closest<HTMLElement>(".composer-thread-options__menu") ?? target;
+    return menu.getBoundingClientRect();
+  }, []);
   const {
     tooltipId: menuTooltipId,
     show: showMenuTooltip,
@@ -2321,14 +2404,41 @@ function ComposerThreadOptionsMenu(props: {
     tooltipNode: menuTooltipNode,
   } = useViewportTooltip({
     className: "viewport-tooltip",
+    placement: "beside",
+    getAnchorRect: getMenuTooltipAnchorRect,
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row that keyboard focus reaches below or above the menu's scrolled
+  // view is scrolled into it after the focus event, and a tooltip shown from
+  // that event read the scroll as its anchor leaving and hid. Showing on the
+  // next frame lets that scroll land first: scroll events are dispatched
+  // before animation frame callbacks, and the row is measured where it ended.
+  const focusTooltipFrame = useRef<number | null>(null);
+  const cancelFocusTooltip = useCallback(() => {
+    if (focusTooltipFrame.current !== null) {
+      window.cancelAnimationFrame(focusTooltipFrame.current);
+      focusTooltipFrame.current = null;
+    }
+  }, []);
+  useEffect(() => cancelFocusTooltip, [cancelFocusTooltip]);
+  const showMenuTooltipOnFocus = useCallback((target: HTMLElement, content: ReactNode) => {
+    cancelFocusTooltip();
+    focusTooltipFrame.current = window.requestAnimationFrame(() => {
+      focusTooltipFrame.current = null;
+      if (target.isConnected && target.contains(document.activeElement)) {
+        showMenuTooltip(target, content);
+      }
+    });
+  }, [cancelFocusTooltip, showMenuTooltip]);
   const agentThreadChangeDisabled =
     props.disabled || props.settingsSaving ||
     !props.onAgentThreadChange;
   const agentThreadTooltip = props.existingCodexThread
     ? `${AGENT_THREAD_CAPABILITIES} ${CODEX_AGENT_THREAD_CHANGE_NOTE}`
     : AGENT_THREAD_CAPABILITIES;
+  const mcpInventoryTooltip = props.mcpInventoryAgent === "claude"
+    ? CLAUDE_MCP_CONFIG_TOOLTIP
+    : CODEX_MCP_CONFIG_TOOLTIP;
   const tokenMiserTooltip =
     "Summarize large tool results with a helper model before they "
     + "enter this thread's context. Saves context and replay cost; "
@@ -2380,6 +2490,11 @@ function ComposerThreadOptionsMenu(props: {
       setRequestedJobMonitorCreation(undefined);
     }
   };
+  const threadOptionsAriaLabel = props.mcpConnectionCount
+    ? `Thread options, ${props.mcpConnectionCount} PwrAgent ${
+        props.mcpConnectionCount === 1 ? "connection" : "connections"
+      }`
+    : "Thread options";
   const threadOptionsTooltip = (props.mcpConnectionCount
     ? `Thread options — ${props.mcpConnectionCount} PwrAgent ${
         props.mcpConnectionCount === 1 ? "connection" : "connections"
@@ -2394,7 +2509,7 @@ function ComposerThreadOptionsMenu(props: {
         aria-describedby={tooltipVisible ? tooltipId : undefined}
         aria-expanded={open}
         aria-haspopup="menu"
-        aria-label="Thread options"
+        aria-label={threadOptionsAriaLabel}
         className={`composer__toggle${
           props.agentThread ? " is-active" : ""
         }`}
@@ -2428,7 +2543,7 @@ function ComposerThreadOptionsMenu(props: {
       {open ? (
         <div
           aria-label="Thread options"
-          className={`composer-dropdown__menu composer-thread-options__menu${
+          className={`composer-dropdown__menu composer-dropdown__menu--dense composer-thread-options__menu${
             props.onJobMonitorCreationChange ? " composer-thread-options__menu--job-monitors" : ""
           }`}
           id={menuId}
@@ -2445,7 +2560,7 @@ function ComposerThreadOptionsMenu(props: {
                 pointerOpenedMenu.current = false;
                 return;
               }
-              showMenuTooltip(event.currentTarget, agentThreadTooltip);
+              showMenuTooltipOnFocus(event.currentTarget, agentThreadTooltip);
             }}
             onMouseEnter={(event) => {
               showMenuTooltipAfterDelay(event.currentTarget, agentThreadTooltip);
@@ -2480,6 +2595,12 @@ function ComposerThreadOptionsMenu(props: {
               Start from preset…
             </button>
           ) : null}
+          {savePrompt && props.draftText?.trim() ? (
+            <button className="composer-dropdown__option" role="menuitem" type="button"
+              onClick={() => { hideMenuTooltip(); setOpen(false); savePrompt(props.draftText!); }}>
+              Save draft as prompt…
+            </button>
+          ) : null}
           {props.onJobMonitorCreationChange ? (
             <>
               <button
@@ -2492,7 +2613,7 @@ function ComposerThreadOptionsMenu(props: {
                 role="menuitemcheckbox"
                 type="button"
                 onClick={() => { hideMenuTooltip(); void changeJobMonitorCreation(); }}
-                onFocus={(event) => showMenuTooltip(event.currentTarget, jobMonitorTooltip)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, jobMonitorTooltip)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, jobMonitorTooltip)}
                 onMouseLeave={hideMenuTooltip}
@@ -2531,11 +2652,17 @@ function ComposerThreadOptionsMenu(props: {
                 aria-label="Monitor job suggestions"
                 aria-checked={!monitorCreationOff && (props.monitorJobSuggestions ?? true)}
                 aria-disabled={monitorSuggestionsDisabled || undefined}
-                aria-describedby={monitorCreationOff ? `${menuId}-monitor-suggestions-description` : undefined}
+                aria-describedby={[
+                  ...(monitorCreationOff ? [`${menuId}-monitor-suggestions-description`] : []),
+                  ...(menuTooltipVisible ? [menuTooltipId] : []),
+                ].join(" ") || undefined}
                 className="composer-dropdown__option composer-thread-options__option"
                 role="menuitemcheckbox"
                 type="button"
-                title="Suggest a monitor job once per turn when repeated polling is detected."
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onBlur={hideMenuTooltip}
+                onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onMouseLeave={hideMenuTooltip}
                 onClick={() => {
                   if (!monitorSuggestionsDisabled) props.onMonitorJobSuggestionsChange?.(!(props.monitorJobSuggestions ?? true));
                 }}
@@ -2569,7 +2696,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-thread-options__item"
                 onBlur={hideMenuTooltip}
                 onFocus={(event) => {
-                  showMenuTooltip(event.currentTarget, tokenMiserTooltip);
+                  showMenuTooltipOnFocus(event.currentTarget, tokenMiserTooltip);
                 }}
                 onMouseEnter={(event) => {
                   showMenuTooltipAfterDelay(
@@ -2642,6 +2769,8 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpAccess?.();
               }}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MCP_ACCESS_TOOLTIP)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, MCP_ACCESS_TOOLTIP);
               }}
@@ -2670,13 +2799,10 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpInventory?.();
               }}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, mcpInventoryTooltip)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
-                showMenuTooltipAfterDelay(
-                  event.currentTarget,
-                  props.mcpInventoryAgent === "claude"
-                    ? CLAUDE_MCP_CONFIG_TOOLTIP
-                    : CODEX_MCP_CONFIG_TOOLTIP,
-                );
+                showMenuTooltipAfterDelay(event.currentTarget, mcpInventoryTooltip);
               }}
               onMouseLeave={hideMenuTooltip}
             >
@@ -2686,6 +2812,17 @@ function ComposerThreadOptionsMenu(props: {
               </span>
             </button>
           ) : null}
+          {/* The menu opens above ⋮. Its own switches stay at the top, out of
+              the way, and the controls folded out of the row sit nearest the
+              trigger, the ones used most last. */}
+          {foldedItems ? (
+            <>
+              <div className="composer-dropdown__separator" role="separator" />
+              <ComposerMenuOwnerContext.Provider value={menuId}>
+                {foldedItems}
+              </ComposerMenuOwnerContext.Provider>
+            </>
+          ) : null}
         </div>
       ) : null}
       {tooltipNode}
@@ -2694,312 +2831,74 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
-type LaunchpadBranchOption = {
-  name: string;
-  /** Last commit time on the branch tip, in unix seconds. */
-  lastCommitAt?: number;
-  /** Checked out by another worktree. */
-  inUse?: boolean;
-  /** The repository's currently checked-out branch. */
-  current?: boolean;
-  /** The repository's default branch (origin/HEAD, or main/master/...). */
-  isDefault?: boolean;
-  /**
-   * Display text for rows whose `name` is a sentinel rather than a branch
-   * (the handoff dialog's `"HEAD"` → "Detached HEAD"). Falls back to `name`.
-   */
-  label?: string;
-  /**
-   * Hold the row above the recency-ordered list no matter what is selected.
-   * A sentinel row has no commit date, so recency ordering would drop it in
-   * an arbitrary spot once the operator picks a real branch.
-   */
-  pinned?: boolean;
-};
-
 /**
- * Searchable branch picker for the worktree launchpad. Replaces the plain
- * dropdown with a filterable list that shows each branch's recency ("2m ago")
- * and whether it is the current branch or already in use by a worktree.
- *
- * Preserves the dropdown's a11y contract — trigger labelled "Base branch" with
- * `value`/`data-value`, a `composer-dropdown--branch` wrapper, and a
- * `role="listbox"` of `role="option"` rows — so existing tests and e2e specs
- * keep targeting it the same way.
+ * Places a portalled review branch/commit menu directly above its input in
+ * viewport coordinates so `.composer__review-body`'s `overflow-y: auto` never
+ * clips the menu while the panel shrinks in tight panes.
  */
-function BranchPicker(props: {
-  ariaLabel: string;
-  className?: string;
-  disabled?: boolean;
-  id?: string;
-  onChange: (value: string) => void;
-  options: LaunchpadBranchOption[];
-  projectLabel?: string;
-  value: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const listboxId = useId();
-  const inputRef = useRef<HTMLInputElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+function useReviewPickerPortalPlacement(params: {
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  maxWidth: number;
+  maxHeight: number;
+}): { left: number; bottom: number; width: number; maxHeight: number } | undefined {
+  const { open, anchorRef, maxWidth, maxHeight } = params;
+  const [placement, setPlacement] = useState<{
+    left: number;
+    bottom: number;
+    width: number;
+    maxHeight: number;
+  }>();
+  const place = useCallback(() => {
+    const rect = anchorRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const width = Math.max(120, Math.min(maxWidth, viewportW - 32));
+    const left = Math.max(16, Math.min(rect.left, viewportW - width - 16));
+    const roomAbove = Math.floor(rect.top - portalViewportTop() - 16);
+    const bottom = Math.max(16, Math.round(viewportH - rect.top + 8));
+    const cappedHeight = Math.max(140, Math.min(maxHeight, roomAbove));
+    setPlacement((current) =>
+      current
+      && current.left === left
+      && current.bottom === bottom
+      && current.width === width
+      && current.maxHeight === cappedHeight
+        ? current
+        : { left, bottom, width, maxHeight: cappedHeight },
+    );
+  }, [anchorRef, maxHeight, maxWidth]);
 
-  const normalizedQuery = query.trim().toLowerCase();
-  // Pin the anchor branches — caller-pinned sentinels, the one you'll branch
-  // off (selected), the repo default, and the checked-out branch — to the top,
-  // deduped in that priority order. Everything else follows in recency order.
-  // When the three anchors are the same branch (the common case) this is a
-  // single pinned row.
-  const { pinnedOptions, restOptions } = useMemo(() => {
-    const byName = new Map(props.options.map((option) => [option.name, option]));
-    const pinnedNames = new Set<string>();
-    const pinned: LaunchpadBranchOption[] = [];
-    const addPin = (option?: LaunchpadBranchOption): void => {
-      if (option && !pinnedNames.has(option.name)) {
-        pinnedNames.add(option.name);
-        pinned.push(option);
-      }
-    };
-    for (const option of props.options) {
-      if (option.pinned) {
-        addPin(option);
-      }
-    }
-    addPin(byName.get(props.value));
-    addPin(props.options.find((option) => option.isDefault));
-    addPin(props.options.find((option) => option.current));
-    const rest = props.options.filter((option) => !pinnedNames.has(option.name));
-    return { pinnedOptions: pinned, restOptions: rest };
-  }, [props.options, props.value]);
-
-  const matchesQuery = (option: LaunchpadBranchOption): boolean =>
-    !normalizedQuery
-    || option.name.toLowerCase().includes(normalizedQuery)
-    || Boolean(option.label?.toLowerCase().includes(normalizedQuery));
-  const visiblePinned = pinnedOptions.filter(matchesQuery);
-  const visibleRest = restOptions.filter(matchesQuery);
-  const flatVisible = [...visiblePinned, ...visibleRest];
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
-      setQuery("");
+      setPlacement(undefined);
       return;
     }
-    setActiveIndex(0);
-    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
+    place();
+    const observer = typeof ResizeObserver === "undefined"
+      ? undefined
+      : new ResizeObserver(place);
+    if (anchorRef.current) observer?.observe(anchorRef.current);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [anchorRef, open, place]);
 
-  // The popover is anchored to the trigger, which sits near the right edge of
-  // the composer toolbar. In the launchpad, keep it inside the settings row so
-  // it cannot extend beneath the thread sidebar; dialog uses fall back to the
-  // viewport gutters. Runs before paint so there's no visible jump, and
-  // re-clamps on resize while open.
-  const menuStyle = useComposerPopoverClamp(open, menuRef);
-
-  const nowMs = Date.now();
-  const selectedOption =
-    props.options.find((option) => option.name === props.value) ??
-    props.options[0];
-
-  const commit = (name: string): void => {
-    setOpen(false);
-    setQuery("");
-    if (name !== props.value) {
-      props.onChange(name);
-    }
-  };
-
-  const handleInputKeyDown = (
-    event: ReactKeyboardEvent<HTMLInputElement>,
-  ): void => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setActiveIndex((current) =>
-        flatVisible.length === 0
-          ? 0
-          : Math.min(flatVisible.length - 1, current + 1),
-      );
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActiveIndex((current) => Math.max(0, current - 1));
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      const option = flatVisible[activeIndex];
-      if (option) {
-        commit(option.name);
-      }
-    }
-  };
-
-  const renderOption = (
-    option: LaunchpadBranchOption,
-    flatIndex: number,
-  ): ReactNode => {
-    const isSelected = option.name === props.value;
-    const relativeTime = formatBranchRelativeTime(option.lastCommitAt, nowMs);
-    return (
-      <button
-        aria-label={option.label ?? option.name}
-        aria-selected={isSelected}
-        className={[
-          "branch-picker__option",
-          flatIndex === activeIndex ? "is-active" : "",
-          isSelected ? "is-selected" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
-        key={option.name}
-        role="option"
-        type="button"
-        onClick={() => commit(option.name)}
-        onMouseEnter={() => setActiveIndex(flatIndex)}
-      >
-        <span aria-hidden="true" className="branch-picker__option-check">
-          {isSelected ? "✓" : ""}
-        </span>
-        <span aria-hidden="true" className="branch-picker__option-icon">
-          <BranchIcon size={12} />
-        </span>
-        <span className="branch-picker__option-name">
-          {option.label ?? option.name}
-        </span>
-        {option.current ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--current"
-          >
-            Current
-          </span>
-        ) : null}
-        {option.isDefault ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--default"
-          >
-            Default
-          </span>
-        ) : null}
-        {option.inUse ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--in-use"
-          >
-            In use
-          </span>
-        ) : null}
-        {relativeTime ? (
-          <span aria-hidden="true" className="branch-picker__option-time">
-            {relativeTime}
-          </span>
-        ) : null}
-      </button>
-    );
-  };
-
-  return (
-    <div
-      className={[
-        "composer-dropdown composer-dropdown--compact composer-dropdown--branch branch-picker",
-        open ? "composer-dropdown--open" : "",
-        props.className ?? "",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-      ref={ref}
-    >
-      <button
-        aria-controls={open ? listboxId : undefined}
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-label={`${props.ariaLabel}: ${selectedOption?.label ?? selectedOption?.name ?? props.value}`}
-        className="composer-dropdown__button"
-        data-value={props.value}
-        disabled={props.disabled || props.options.length === 0}
-        id={props.id}
-        type="button"
-        value={props.value}
-        onClick={() => setOpen((current) => !current)}
-      >
-        <span aria-hidden="true" className="composer-dropdown__icon">
-          <BranchIcon size={13} />
-        </span>
-        <span className="composer-dropdown__label">
-          {selectedOption?.label ?? selectedOption?.name ?? props.value}
-        </span>
-        <span aria-hidden="true" className="composer-dropdown__chevron">
-          ⌄
-        </span>
-      </button>
-      {open ? (
-        <div
-          className="branch-picker__menu"
-          ref={menuRef}
-          style={menuStyle}
-        >
-          <div className="branch-picker__search">
-            <span aria-hidden="true" className="branch-picker__search-icon">
-              <SearchIcon size={13} />
-            </span>
-            <input
-              aria-label="Find a branch"
-              className="branch-picker__search-input"
-              placeholder="Find a branch"
-              ref={inputRef}
-              type="text"
-              value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setActiveIndex(0);
-              }}
-              onKeyDown={handleInputKeyDown}
-            />
-          </div>
-          {props.projectLabel ? (
-            <div aria-hidden="true" className="branch-picker__eyebrow">
-              Branch off from <span>{props.projectLabel}</span>
-            </div>
-          ) : null}
-          <div
-            // Not bare `ariaLabel` — that name belongs to the trigger, and
-            // duplicating it makes every by-name query ambiguous while the
-            // menu is open. Mirrors ReviewBranchPicker.
-            aria-label={`${props.ariaLabel} options`}
-            className="branch-picker__list"
-            id={listboxId}
-            role="listbox"
-          >
-            {flatVisible.length === 0 ? (
-              <p className="branch-picker__empty">No branches match your filter.</p>
-            ) : (
-              <>
-                {visiblePinned.map((option, index) =>
-                  renderOption(option, index),
-                )}
-                {visiblePinned.length > 0 && visibleRest.length > 0 ? (
-                  <div
-                    aria-hidden="true"
-                    className="branch-picker__divider"
-                    role="presentation"
-                  />
-                ) : null}
-                {visibleRest.map((option, index) =>
-                  renderOption(option, visiblePinned.length + index),
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
+  return placement;
 }
 
-function ReviewBranchPicker(props: {
+export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -3008,7 +2907,30 @@ function ReviewBranchPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 420,
+  });
   const nowMs = Date.now();
   const query = filterText.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -3096,36 +3018,14 @@ function ReviewBranchPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
-  return (
-    <div className="review-branch-picker" ref={ref}>
-      <input
-        aria-activedescendant={activeOptionId}
-        aria-autocomplete="list"
-        aria-controls={shouldShowMenu ? listboxId : undefined}
-        aria-expanded={shouldShowMenu}
-        aria-haspopup="listbox"
-        aria-label={props.ariaLabel}
-        className="composer__review-input"
-        id={inputId}
-        role="combobox"
-        value={props.value}
-        onChange={(event) => {
-          props.onChange(event.target.value);
-          setFilterText(event.target.value);
-          setOpen(true);
-        }}
-        onClick={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onFocus={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onKeyDown={handleKeyDown}
-      />
-      {shouldShowMenu ? (
-        <div className="branch-picker__menu review-branch-picker__menu">
+  const menuNode = shouldShowMenu ? (
+    <div
+      className={`branch-picker__menu review-branch-picker__menu${
+        portal ? " review-branch-picker__menu--portal" : ""
+      }`}
+      ref={menuRef}
+      style={portal ? portalPlacement : undefined}
+    >
           <div className="branch-picker__search">
             <span aria-hidden="true" className="branch-picker__search-icon">
               <SearchIcon size={13} />
@@ -3222,7 +3122,39 @@ function ReviewBranchPicker(props: {
             )}
           </div>
         </div>
-      ) : null}
+  ) : null;
+
+  return (
+    <div className="review-branch-picker" ref={ref}>
+      <input
+        aria-activedescendant={activeOptionId}
+        aria-autocomplete="list"
+        aria-controls={shouldShowMenu ? listboxId : undefined}
+        aria-expanded={shouldShowMenu}
+        aria-haspopup="listbox"
+        aria-label={props.ariaLabel}
+        className="composer__review-input"
+        id={inputId}
+        role="combobox"
+        value={props.value}
+        onChange={(event) => {
+          props.onChange(event.target.value);
+          setFilterText(event.target.value);
+          setOpen(true);
+        }}
+        onClick={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onFocus={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onKeyDown={handleKeyDown}
+      />
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -3231,6 +3163,9 @@ function ReviewCommitPicker(props: {
   inputRef?: Ref<HTMLInputElement>;
   onChange: (value: string) => void;
   options: NavigationGitCommitSummary[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -3238,7 +3173,30 @@ function ReviewCommitPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 360,
+  });
   const nowMs = Date.now();
   const query = props.value.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -3332,6 +3290,63 @@ function ReviewCommitPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
+  const menuNode = shouldShowMenu ? (
+    <div
+      aria-label="Recent commits"
+      className={`review-commit-picker__menu${
+        portal ? " review-commit-picker__menu--portal" : ""
+      }`}
+      id={listboxId}
+      ref={menuRef}
+      role="listbox"
+      style={portal ? portalPlacement : undefined}
+    >
+      {visibleOptions.map((option, index) => {
+        const relativeTime = formatBranchRelativeTime(
+          option.committedAt,
+          nowMs,
+        );
+        return (
+          <button
+            aria-label={`${option.shortSha} ${option.subject}`}
+            aria-selected={option.sha === props.value.trim()}
+            className={[
+              "review-commit-picker__option",
+              index === activeIndex ? "is-active" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            id={`${listboxId}-option-${index}`}
+            key={option.sha}
+            ref={(element) => {
+              optionRefs.current[index] = element;
+            }}
+            role="option"
+            tabIndex={-1}
+            type="button"
+            onClick={() => commit(option)}
+            onMouseEnter={() => setActiveIndex(index)}
+          >
+            <span className="review-commit-picker__sha">
+              {option.shortSha}
+            </span>
+            <span className="review-commit-picker__subject">
+              {option.subject || "Untitled commit"}
+            </span>
+            {relativeTime ? (
+              <span
+                aria-hidden="true"
+                className="review-commit-picker__time"
+              >
+                {relativeTime}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <div className="review-commit-picker" ref={ref}>
       <label htmlFor={inputId}>Commit SHA</label>
@@ -3360,58 +3375,9 @@ function ReviewCommitPicker(props: {
         }}
         onKeyDown={handleKeyDown}
       />
-      {shouldShowMenu ? (
-        <div
-          aria-label="Recent commits"
-          className="review-commit-picker__menu"
-          id={listboxId}
-          role="listbox"
-        >
-          {visibleOptions.map((option, index) => {
-            const relativeTime = formatBranchRelativeTime(
-              option.committedAt,
-              nowMs,
-            );
-            return (
-              <button
-                aria-label={`${option.shortSha} ${option.subject}`}
-                aria-selected={option.sha === props.value.trim()}
-                className={[
-                  "review-commit-picker__option",
-                  index === activeIndex ? "is-active" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                id={`${listboxId}-option-${index}`}
-                key={option.sha}
-                ref={(element) => {
-                  optionRefs.current[index] = element;
-                }}
-                role="option"
-                tabIndex={-1}
-                type="button"
-                onClick={() => commit(option)}
-                onMouseEnter={() => setActiveIndex(index)}
-              >
-                <span className="review-commit-picker__sha">
-                  {option.shortSha}
-                </span>
-                <span className="review-commit-picker__subject">
-                  {option.subject || "Untitled commit"}
-                </span>
-                {relativeTime ? (
-                  <span
-                    aria-hidden="true"
-                    className="review-commit-picker__time"
-                  >
-                    {relativeTime}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -3452,12 +3418,139 @@ function ComposerApplicationButton(props: {
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   const view = useComposerController(props);
-  return <ComposerView render={view} />;
+  // Save draft as prompt (thread options) opens its dialog through this host.
+  return (
+    <SavePromptHost desktopApi={props.desktopApi} project={composerSavePromptProject(props)}>
+      <ComposerView render={view} />
+    </SavePromptHost>
+  );
 });
 
+function useScopedComposerError<Meta = undefined>(scopeKey: string) {
+  const [slot, setSlot] = useState<ScopedErrorSlot<Meta>>(createEmptyScopedErrorSlot);
+  const liveScopeKeyRef = useRef(scopeKey);
+  liveScopeKeyRef.current = scopeKey;
+
+  useEffect(() => {
+    setSlot((current) => pruneScopedErrorSlot(current, scopeKey));
+  }, [scopeKey]);
+
+  const setError = useCallback(
+    (message?: string, meta?: Meta) => {
+      if (liveScopeKeyRef.current !== scopeKey) return;
+      setSlot((current) => setScopedErrorSlot(current, scopeKey, message, meta));
+    },
+    [scopeKey],
+  );
+
+  const clearError = useCallback(() => {
+    setSlot((current) => clearScopedErrorSlot(current, scopeKey));
+  }, [scopeKey]);
+
+  return {
+    active: readScopedErrorSlot(slot, scopeKey),
+    setError,
+    clearError,
+  };
+}
+
+function useComposerAutocompleteEffects({
+  skillQuery, slashQuery, directoryQuery, directoryKey, threadId,
+  rawHashReferenceQuery, federatedHashSearchSettled, localHashSearchSettled, hashOptionCount,
+  draft, autocompleteKey, dismissedAutocompleteKey, setActiveSkillIndex, setSelectedSlashId,
+  setActiveDirectoryRefIndex, setColdHashAnchors, setDismissedAutocompleteKey,
+}: {
+  skillQuery: string | undefined;
+  slashQuery: string | undefined;
+  directoryQuery: string | undefined;
+  directoryKey: string | undefined;
+  threadId: string | undefined;
+  rawHashReferenceQuery: string | undefined;
+  federatedHashSearchSettled: boolean;
+  localHashSearchSettled: boolean;
+  hashOptionCount: number;
+  draft: string;
+  autocompleteKey: string | undefined;
+  dismissedAutocompleteKey: string | undefined;
+  setActiveSkillIndex: Dispatch<SetStateAction<number>>;
+  setSelectedSlashId: Dispatch<SetStateAction<string | undefined>>;
+  setActiveDirectoryRefIndex: Dispatch<SetStateAction<number>>;
+  setColdHashAnchors: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setDismissedAutocompleteKey: Dispatch<SetStateAction<string | undefined>>;
+}): void {
+  useEffect(() => {
+    setActiveSkillIndex(0);
+  }, [skillQuery, directoryKey, threadId, setActiveSkillIndex]);
+
+  useEffect(() => {
+    setSelectedSlashId(undefined);
+  }, [slashQuery, directoryKey, threadId, setSelectedSlashId]);
+
+  useEffect(() => {
+    setActiveDirectoryRefIndex(0);
+  }, [directoryQuery, directoryKey, threadId, setActiveDirectoryRefIndex]);
+
+  // Retire a `#` that has run long with nothing to show. Matching is
+  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
+  // past the threshold is terminal for this anchor, not a lull — every
+  // longer query is a subset of one that already matched nothing.
+  useEffect(() => {
+    if (
+      rawHashReferenceQuery === undefined
+      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
+      // A slow peer must not retire a live anchor: "empty" only counts
+      // once the federated search has answered for this exact query,
+      // otherwise the anchor dies a beat before the remote rows land.
+      || !federatedHashSearchSettled
+      || !localHashSearchSettled
+      || hashOptionCount > 0
+    ) {
+      return;
+    }
+
+    setColdHashAnchors((current) =>
+      retireHashReferenceQuery(current, rawHashReferenceQuery),
+    );
+  }, [
+    federatedHashSearchSettled,
+    localHashSearchSettled,
+    hashOptionCount,
+    rawHashReferenceQuery,
+    setColdHashAnchors,
+  ]);
+
+  // Cold anchors belong to one composing session. Forget them when the
+  // draft empties (sent or cleared) or the composer switches threads, so
+  // a run that matched nothing an hour ago cannot suppress a `#` against
+  // a thread list that has moved on since.
+  useEffect(() => {
+    if (draft.trim().length > 0) {
+      return;
+    }
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [draft, setColdHashAnchors]);
+
+  useEffect(() => {
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [directoryKey, threadId, setColdHashAnchors]);
+
+  useEffect(() => {
+    if (!dismissedAutocompleteKey) {
+      return;
+    }
+
+    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
+      setDismissedAutocompleteKey(undefined);
+    }
+  }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
+}
+
 function useComposerController(props: ComposerProps) {
+  const configurationReadOnly = Boolean(props.thread) && props.threadConfigurationReady === false;
+  const preview = configurationReadOnly ? props.threadConfigurationPreview : undefined;
+  const controlRuntime = props.thread?.codexEnvironmentRuntime ?? preview?.codexEnvironmentRuntime;
+  const controlSkillProfile = props.thread?.codexSkillProfile ?? preview?.codexSkillProfile;
   const [agentPresetScope, setAgentPresetScope] = useState<string>();
-  const [jobMonitorCreationError, setJobMonitorCreationError] = useState<{ scopeKey?: string; message: string }>();
   // These unconditional local hooks keep the original controller lifetime
   // and hook order. Their snapshots belong to this render; JSX runs after
   // the controller returns.
@@ -3472,6 +3565,7 @@ function useComposerController(props: ComposerProps) {
     recentFileAuthorityKeyRef,
     inputRef,
     focusComposerInput,
+    setComposerFormElement,
     inputWrapRef,
     autocompleteListRef,
     activeTurnIdRef,
@@ -3526,7 +3620,6 @@ function useComposerController(props: ComposerProps) {
     setEditorDocument,
     workspaceMenuOpen,
     setWorkspaceMenuOpen,
-    workspaceMenuRef,
     scheduleMenuOpen,
     setScheduleMenuOpen,
     scheduleMenuRef,
@@ -3534,6 +3627,10 @@ function useComposerController(props: ComposerProps) {
     scheduleMenuTriggerRef,
     addReferenceMenuOpen,
     setAddReferenceMenuOpen,
+    composerRowFold,
+    threadOptionsTriggerRef,
+    prMenuOpenRequest,
+    setPrMenuOpenRequest,
     setRecentFileReferenceState,
     recentFileReferences,
     scheduleTick,
@@ -3551,6 +3648,8 @@ function useComposerController(props: ComposerProps) {
     setWorktreeHandoffStrategy,
     leaveLocalBranch,
     setLeaveLocalBranch,
+    leaveSourceBranch,
+    setLeaveSourceBranch,
     newLocalBranch,
     setNewLocalBranch,
     pickedFreshBaseRef,
@@ -3594,21 +3693,29 @@ function useComposerController(props: ComposerProps) {
     sendErrorState,
     sendError,
     setSendError,
+    clearSendError,
     setForkingScopeKey,
     forking,
     forkSubmissionInFlightRef,
-    agentThreadError,
+    agentThreadErrorState,
     setAgentThreadError,
+    clearAgentThreadError,
+    jobMonitorCreationErrorState,
+    setJobMonitorCreationError,
+    clearJobMonitorCreationError,
     environmentError,
     setEnvironmentError,
+    clearEnvironmentError,
     environmentSetupRetrying,
     setEnvironmentSetupRetrying,
     threadEnvSelecting,
-    setThreadEnvSelecting,
+    threadEnvFailure,
+    threadEnvSelections,
     agentThreadSaving,
     setAgentThreadSaving,
-    applicationOpenError,
+    applicationOpenErrorState,
     setApplicationOpenError,
+    clearApplicationOpenError,
     threadEnvActionStarting,
     imageAttachments,
     setImageAttachments,
@@ -3627,6 +3734,7 @@ function useComposerController(props: ComposerProps) {
     setExpandedStripItemKey,
     planModeEnabled,
     setPlanModeEnabled,
+    setPlanModeForScope,
     skillTokens,
     setSkillTokens,
     referenceInspectionCacheRef,
@@ -3641,12 +3749,10 @@ function useComposerController(props: ComposerProps) {
     setComposerSelectionRequest,
     activeSkillIndex,
     setActiveSkillIndex,
-    activeSlashIndex,
-    setActiveSlashIndex,
+    selectedSlashId,
+    setSelectedSlashId,
     activeDirectoryRefIndex,
     setActiveDirectoryRefIndex,
-    activeHashReferenceIndex,
-    setActiveHashReferenceIndex,
     dismissedAutocompleteKey,
     setDismissedAutocompleteKey,
     clearThreadEnvActionStarting,
@@ -3680,11 +3786,6 @@ function useComposerController(props: ComposerProps) {
     reviewConfigRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [reviewPanelArrival]);
   const reviewSetupTodoId = reviewConfig?.reviewTodo?.id;
-  const onReviewSetupTodoChange = props.onReviewSetupTodoChange;
-  useEffect(() => {
-    onReviewSetupTodoChange?.(reviewSetupTodoId);
-  }, [onReviewSetupTodoChange, reviewSetupTodoId]);
-  useEffect(() => () => onReviewSetupTodoChange?.(undefined), [onReviewSetupTodoChange]);
 
   function useComposerSessionState() {
     const nativeVoiceApi = isNativeVoiceApi(props.desktopApi) ? props.desktopApi : undefined;
@@ -3706,10 +3807,17 @@ function useComposerController(props: ComposerProps) {
     // A queued thumbnail's lightbox can close after its row has gone (the
     // message was sent); focus then comes back to the input.
     const focusComposerInput = (): void => inputRef.current?.focus();
+    // A control that removes itself while focused (a review target that
+    // starts the review, Start review, Remove on an attachment) hands the
+    // keyboard back to the input instead of dropping it on <body>.
+    const [composerFormElement, setComposerFormElement] = useState<HTMLFormElement | null>(null);
+    useComposerFocusRetention(composerFormElement, focusComposerInput);
     const inputWrapRef = useRef<HTMLDivElement>(null);
     const autocompleteListRef = useRef<HTMLDivElement>(null);
     const activeTurnIdRef = useRef<string | undefined>(props.activeTurnId);
-    const confirmedActiveTurnIdRef = useRef<string | undefined>(undefined);
+    const confirmedActiveTurnIdRef = useRef<string | undefined>(
+      props.activeTurnConfirmed ? props.activeTurnId : undefined,
+    );
     const terminalTurnKeysRef = useRef(new Set<string>());
     // Queued rows with an owner-side Edit or Delete in flight. A second click
     // would cancel an entry the first already took and report it as no longer
@@ -3845,10 +3953,6 @@ function useComposerController(props: ComposerProps) {
       latestDraftSnapshotRef.current.snapshot.editorDocument
     );
     const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
-    const workspaceMenuRef = useDismissableMenu<HTMLDivElement>(
-      workspaceMenuOpen,
-      () => setWorkspaceMenuOpen(false),
-    );
     const {
       scheduleMenuOpen,
       setScheduleMenuOpen,
@@ -3857,6 +3961,11 @@ function useComposerController(props: ComposerProps) {
       scheduleMenuTriggerRef,
     } = useComposerScheduleMenu();
     const [addReferenceMenuOpen, setAddReferenceMenuOpen] = useState(false);
+    // Which control tiers the row has folded into ⋮; see `useComposerRowFold`.
+    const composerRowFold = useComposerRowFold();
+    // Folded controls whose popovers open from ⋮ anchor to its trigger.
+    const threadOptionsTriggerRef = useRef<HTMLButtonElement>(null);
+    const [prMenuOpenRequest, setPrMenuOpenRequest] = useState(0);
     // Recently referenced files for the reference picker's Files tab —
     // loaded lazily from the main process each time the picker opens.
     const [recentFileReferenceState, setRecentFileReferenceState] = useState<{
@@ -3889,6 +3998,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -3942,33 +4053,56 @@ function useComposerController(props: ComposerProps) {
     const [activeTurnId, setActiveTurnId] = useState<string | undefined>(
       props.activeTurnId
     );
-    // Each report is a new occurrence even when the text repeats, so a rail row
-    // the operator dismissed shows again when a synchronous validation failure
-    // ("Choose a project to review.") fires twice: React would otherwise bail
-    // out of `undefined` -> same string inside one handler and never re-render.
-    const [sendErrorState, setSendErrorState] = useState<{
-      message?: string;
-      occurrence: number;
-    }>({ occurrence: 0 });
-    const sendError = sendErrorState.message;
-    const setSendError = useCallback((message?: string) => {
-      setSendErrorState((current) => ({ message, occurrence: current.occurrence + 1 }));
-    }, []);
+    // Each composer-local error is bound to the scope key where its action
+    // started, increments its occurrence on every report (so repeated sync
+    // failures reappear after dismissal), ignores late async rejections after
+    // switching scopes, and clears immediately when dismissed or pruned.
+    const {
+      active: sendErrorState,
+      setError: setSendError,
+      clearError: clearSendError,
+    } = useScopedComposerError(composerScopeKey);
+    const sendError = sendErrorState?.message;
     const [forkingScopeKey, setForkingScopeKey] = useState<string>();
     const forking = forkingScopeKey === composerScopeKey;
     const forkSubmissionInFlightRef = useRef(false);
-    const [agentThreadError, setAgentThreadError] = useState<string>();
-    // `selectedEnvironmentId` marks a failed environment selection, so the
-    // setup row can claim the one failure it already reports.
-    const [environmentError, setEnvironmentError] = useState<{
-      message: string;
-      selectedEnvironmentId?: string;
-    }>();
+    const {
+      active: agentThreadErrorState,
+      setError: setAgentThreadError,
+      clearError: clearAgentThreadError,
+    } = useScopedComposerError(composerScopeKey);
+    const {
+      active: jobMonitorCreationErrorState,
+      setError: setJobMonitorCreationError,
+      clearError: clearJobMonitorCreationError,
+    } = useScopedComposerError(composerScopeKey);
+    // A Run command's failure. A failed environment choice is the thread's
+    // (`threadEnvFailure`), shared with Details › Thread › Environment.
+    const {
+      active: environmentError,
+      setError: setEnvironmentErrorSlot,
+      clearError: clearEnvironmentError,
+    } = useScopedComposerError(composerScopeKey);
+    const setEnvironmentError = useCallback(
+      (next?: { message: string }) => {
+        setEnvironmentErrorSlot(next?.message);
+      },
+      [setEnvironmentErrorSlot],
+    );
     const [environmentSetupRetrying, setEnvironmentSetupRetrying] = useState(false);
-    const [threadEnvSelecting, setThreadEnvSelecting] =
-      useState<ThreadEnvSelecting>();
+    // Shared with Details › Thread › Environment, which can make the same
+    // choice; the hook drops it once the thread's runtime catches up.
+    const {
+      selection: threadEnvSelecting,
+      failure: threadEnvFailure,
+      store: threadEnvSelections,
+    } = useEnvironmentSelection(props.thread);
     const [agentThreadSaving, setAgentThreadSaving] = useState(false);
-    const [applicationOpenError, setApplicationOpenError] = useState<string>();
+    const {
+      active: applicationOpenErrorState,
+      setError: setApplicationOpenError,
+      clearError: clearApplicationOpenError,
+    } = useScopedComposerError(composerScopeKey);
     const [threadEnvActionStarting, setThreadEnvActionStartingState] =
       useState<ThreadEnvActionStartingKey>();
     const threadEnvActionStartingRef =
@@ -4058,7 +4192,20 @@ function useComposerController(props: ComposerProps) {
     // paging walks the same thumbnails the operator sees.
     // Escape-to-close is owned by `ImageLightbox` itself.
     const [expandedStripItemKey, setExpandedStripItemKey] = useState<string>();
-    const [planModeEnabled, setPlanModeEnabled] = useState(false);
+    // Plan is on per scope (see `withPlanMode`). A send that finishes after a
+    // move to another thread changes only its own scope's Plan.
+    const [planModeScopes, setPlanModeScopes] = useState<ReadonlySet<string>>(() => new Set());
+    const planModeEnabled = planModeScopes.has(composerScopeKey);
+    const setPlanModeEnabled = useCallback((next: SetStateAction<boolean>) => {
+      setPlanModeScopes((scopes) => withPlanMode(
+        scopes,
+        composerScopeKey,
+        typeof next === "function" ? next(scopes.has(composerScopeKey)) : next,
+      ));
+    }, [composerScopeKey]);
+    const setPlanModeForScope = useCallback((scopeKey: string, on: boolean) => {
+      setPlanModeScopes((scopes) => withPlanMode(scopes, scopeKey, on));
+    }, []);
     const [skillTokens, setSkillTokens] = useState<ComposerSkillToken[]>(
       latestDraftSnapshotRef.current.snapshot.skillTokens
     );
@@ -4081,36 +4228,11 @@ function useComposerController(props: ComposerProps) {
       index: number;
     }>();
     const [activeSkillIndex, setActiveSkillIndex] = useState(0);
-    const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+    const [selectedSlashId, setSelectedSlashId] = useState<string>();
     const [activeDirectoryRefIndex, setActiveDirectoryRefIndex] = useState(0);
-    const [activeHashReferenceIndex, setActiveHashReferenceIndex] = useState(0);
     const [dismissedAutocompleteKey, setDismissedAutocompleteKey] = useState<string>();
 
-    // A settled marker is dropped, so a later runtime change (another window
-    // returning the thread to its old environment) is not read as this
-    // selection still catching up.
     useEffect(() => {
-      if (!threadEnvSelecting?.applied) {
-        return;
-      }
-      const runtimeEnvironmentId =
-        props.thread?.source === threadEnvSelecting.backend
-        && props.thread.id === threadEnvSelecting.threadId
-          ? props.thread.codexEnvironmentRuntime?.environmentId
-          : undefined;
-      if (
-        runtimeEnvironmentId === threadEnvSelecting.environmentId
-        || runtimeEnvironmentId !== threadEnvSelecting.previousEnvironmentId
-      ) {
-        setThreadEnvSelecting((current) =>
-          current === threadEnvSelecting ? undefined : current,
-        );
-      }
-    }, [props.thread, threadEnvSelecting]);
-
-    useEffect(() => {
-      setAgentThreadError(undefined);
-      setEnvironmentError(undefined);
       setEnvironmentSetupRetrying(false);
       setAgentThreadSaving(false);
     }, [composerScopeKey]);
@@ -4194,6 +4316,14 @@ function useComposerController(props: ComposerProps) {
     const reviewerAuthorityKeyRef = useRef("local");
     const isLaunchpad = Boolean(props.launchpad && props.directory);
     const launchpad = props.launchpad;
+    // The transcript's Quote button adds to this draft once the editor
+    // shows its thread.
+    useComposerQuoteTarget(
+      props.thread && editorScope.scopeKey === composerScopeKey
+        ? threadSummaryIdentityKey(props.thread)
+        : undefined,
+      inputRef,
+    );
     return {
       nativeVoiceApi,
       nativeVoiceThreadId,
@@ -4205,6 +4335,7 @@ function useComposerController(props: ComposerProps) {
       recentFileAuthorityKeyRef,
       inputRef,
       focusComposerInput,
+      setComposerFormElement,
       inputWrapRef,
       autocompleteListRef,
       activeTurnIdRef,
@@ -4259,7 +4390,6 @@ function useComposerController(props: ComposerProps) {
       setEditorDocument,
       workspaceMenuOpen,
       setWorkspaceMenuOpen,
-      workspaceMenuRef,
       scheduleMenuOpen,
       setScheduleMenuOpen,
       scheduleMenuRef,
@@ -4267,6 +4397,10 @@ function useComposerController(props: ComposerProps) {
       scheduleMenuTriggerRef,
       addReferenceMenuOpen,
       setAddReferenceMenuOpen,
+      composerRowFold,
+      threadOptionsTriggerRef,
+      prMenuOpenRequest,
+      setPrMenuOpenRequest,
       setRecentFileReferenceState,
       recentFileReferences,
       scheduleTick,
@@ -4284,6 +4418,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -4327,21 +4463,29 @@ function useComposerController(props: ComposerProps) {
       sendErrorState,
       sendError,
       setSendError,
+      clearSendError,
       setForkingScopeKey,
       forking,
       forkSubmissionInFlightRef,
-      agentThreadError,
+      agentThreadErrorState,
       setAgentThreadError,
+      clearAgentThreadError,
+      jobMonitorCreationErrorState,
+      setJobMonitorCreationError,
+      clearJobMonitorCreationError,
       environmentError,
       setEnvironmentError,
+      clearEnvironmentError,
       environmentSetupRetrying,
       setEnvironmentSetupRetrying,
       threadEnvSelecting,
-      setThreadEnvSelecting,
+      threadEnvFailure,
+      threadEnvSelections,
       agentThreadSaving,
       setAgentThreadSaving,
-      applicationOpenError,
+      applicationOpenErrorState,
       setApplicationOpenError,
+      clearApplicationOpenError,
       threadEnvActionStarting,
       imageAttachments,
       setImageAttachments,
@@ -4360,6 +4504,7 @@ function useComposerController(props: ComposerProps) {
       setExpandedStripItemKey,
       planModeEnabled,
       setPlanModeEnabled,
+      setPlanModeForScope,
       skillTokens,
       setSkillTokens,
       referenceInspectionCacheRef,
@@ -4374,12 +4519,10 @@ function useComposerController(props: ComposerProps) {
       setComposerSelectionRequest,
       activeSkillIndex,
       setActiveSkillIndex,
-      activeSlashIndex,
-      setActiveSlashIndex,
+      selectedSlashId,
+      setSelectedSlashId,
       activeDirectoryRefIndex,
       setActiveDirectoryRefIndex,
-      activeHashReferenceIndex,
-      setActiveHashReferenceIndex,
       dismissedAutocompleteKey,
       setDismissedAutocompleteKey,
       clearThreadEnvActionStarting,
@@ -4399,13 +4542,12 @@ function useComposerController(props: ComposerProps) {
     };
   }
 
-  const backend = useMemo(
-    () =>
-      props.backends?.find((candidate) =>
-        candidate.kind === (props.launchpad?.backend ?? props.thread?.source)
-      ),
-    [props.backends, props.launchpad?.backend, props.thread?.source]
+  const backendsByKind = useMemo(
+    () => new Map(props.backends?.map(summary => [summary.kind, summary])),
+    [props.backends],
   );
+  const backendKind = props.launchpad?.backend ?? props.thread?.source;
+  const backend = backendKind && backendsByKind.get(backendKind);
   const supportsReview =
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
@@ -4458,6 +4600,8 @@ function useComposerController(props: ComposerProps) {
     () => serializeDraftWithSkillTokens(draft, skillTokens),
     [draft, skillTokens]
   );
+  // Claude maps Plan to its own read-only plan permission mode.
+  const supportsPlanMode = PLAN_MODE_BACKENDS.has(props.launchpad?.backend ?? props.thread?.source ?? "");
   const codexGoalCommands = (props.launchpad?.backend ?? props.thread?.source) === "codex";
   const localGoalThreadId = codexGoalCommands && filesystemFederationTarget?.scope !== "remote"
     ? props.thread?.id
@@ -4849,11 +4993,11 @@ function useComposerController(props: ComposerProps) {
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued): QueuedReorderRow => ({
       id: queued.id,
-      title: queued.title ?? formatDraftPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, scheduleNow, ownerCanMoveQueuedTurns),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns],
+    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -4989,9 +5133,8 @@ function useComposerController(props: ComposerProps) {
   const updateVisibleDraft = (
     nextDraft: string,
     nextSkillTokens?: ComposerSkillToken[],
-    options?: { preserveRecoveryCycle?: boolean },
   ): void => {
-    if (!recoveringDraftRef.current && !options?.preserveRecoveryCycle) {
+    if (!recoveringDraftRef.current) {
       recoveryCycleRef.current = undefined;
     }
     deletedSkillTokenHistoryRef.current = [];
@@ -5019,7 +5162,8 @@ function useComposerController(props: ComposerProps) {
 
     // Shared with the store's draft-presence tracking, so "the composer is
     // empty" and "this thread has no draft" can never diverge.
-    if (!hasComposerDraftContent(state)) {
+    const current = reconcileComposerTokenMiserSend(draftStore.get(scopeKey), state);
+    if (!hasComposerDraftContent(current)) {
       const previous = latestDraftSnapshotRef.current;
       if (
         previous.scopeKey === scopeKey &&
@@ -5055,14 +5199,18 @@ function useComposerController(props: ComposerProps) {
     // that gate opens instead of consuming its id and rejecting it silently.
     if (props.disabled) return;
     appliedReplySubmissionId.current = submission.id;
-    void submitReplyText(submission.text, submission.busyBehavior, submission.reviewFix)
+    void submitReplyText(
+      submission.text,
+      submission.busyBehavior,
+      submission.reviewFix,
+      submission.collaborationMode,
+    )
       .catch(() => false)
       .then((accepted) => props.onReplySubmissionSettled?.(submission.id, accepted));
     // submitReplyText is recreated each render; the id guard sends once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.replySubmission, props.disabled, props.thread?.id, props.thread?.source, composerRequestOwner]);
-  // A mouse click on a sidebar row. The request can arrive before this
-  // composer shows the clicked thread, or while it is still disabled, so it
+  // A request can arrive before the selected thread's editor is ready, so it
   // waits for readiness and the editor's scope transition to commit. It yields
   // when focus has moved on from the row, so a slow load never pulls the
   // operator out of a field they went to since.
@@ -5074,7 +5222,8 @@ function useComposerController(props: ComposerProps) {
       || handledFocusRequestIdRef.current === request.id
       || !props.thread
       || threadSummaryIdentityKey(props.thread) !== request.threadKey
-      || props.disabled
+      // Escape targets the editor. It can accept draft edits while sending is disabled.
+      || (props.disabled && request.trigger !== "sidebar-escape")
       || editorScope.scopeKey !== composerScopeKey
       || !inputRef.current
     ) {
@@ -5237,12 +5386,17 @@ function useComposerController(props: ComposerProps) {
   const recordComposerDraftHistory = (
     scopeKey: string,
     state: ComposerDraftSnapshot,
-    status: "unsent" | "sent" | "abandoned",
+    status: "sent" | "abandoned",
+    sentText?: string,
   ): void => {
     if (!isDraftStoreScope(scopeKey)) {
       return;
     }
-    draftStore.recordHistory?.(scopeKey, state, status);
+    if (sentText === undefined) {
+      draftStore.recordHistory?.(scopeKey, state, status);
+    } else {
+      draftStore.recordHistory?.(scopeKey, state, status, sentText);
+    }
   };
   /**
    * Discard the draft for `scopeKey` without destroying it: park whatever the
@@ -5261,9 +5415,7 @@ function useComposerController(props: ComposerProps) {
     const latest = latestDraftSnapshotRef.current;
     if (
       latest.scopeKey === scopeKey
-      && (latest.snapshot.draft.trim()
-        || latest.snapshot.skillTokens.length > 0
-        || latest.snapshot.imageAttachments.length > 0)
+      && hasComposerDraftSnapshotContent(latest.snapshot)
     ) {
       recordComposerDraftHistory(scopeKey, latest.snapshot, "abandoned");
     }
@@ -5371,7 +5523,7 @@ function useComposerController(props: ComposerProps) {
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
     if (hasNewLiveComposerContentSinceSubmittedClear(snapshot)) {
-      recordComposerDraftHistory(composerScopeKey, snapshot, "unsent");
+      recordComposerDraftHistory(composerScopeKey, snapshot, "abandoned");
       return false;
     }
 
@@ -5403,6 +5555,23 @@ function useComposerController(props: ComposerProps) {
     saveComposerDraftSnapshot(scopeKey, snapshot);
     return true;
   };
+  const restoreFailedLaunchpadDraft = (error: unknown, source: string, snapshot: ComposerDraftSnapshot): void => {
+    if (error instanceof LaunchpadFirstTurnError) {
+      // The submitting editor may have unmounted. Recover into the created
+      // thread and let its current editor pick up a newly restored draft.
+      const target = error.composerScopeKey;
+      if (hasComposerDraftContent(draftStore.get(target))) {
+        draftStore.pushDraft(target, snapshot);
+      } else {
+        draftStore.set(target, snapshot);
+        notifyLaunchpadDraftHandoff(draftStore, target);
+      }
+    } else if (draftStore.hasDraftContent(source)) {
+      draftStore.pushDraft(source, snapshot);
+    } else {
+      restoreSubmittedComposerDraftInScope(source, snapshot);
+    }
+  };
   const clearRecoveredComposerDraft = (): void => {
     recoveryCycleRef.current = undefined;
     recoveringDraftRef.current = true;
@@ -5432,6 +5601,7 @@ function useComposerController(props: ComposerProps) {
   const isRecoveryLookupCurrent = (
     request: RecoveryLookupRequest,
   ): boolean =>
+    composerMountedRef.current &&
     recoveryLookupSequenceRef.current === request.lookupId &&
     recoveryEligibilityVersionRef.current === request.version &&
     activeComposerScopeKeyRef.current === request.scopeKey &&
@@ -5442,58 +5612,35 @@ function useComposerController(props: ComposerProps) {
   ): Promise<
     NonNullable<typeof recoveryCycleRef.current> | undefined
   > => {
-    if (!draftStore.listRecoveryCandidates) {
-      return undefined;
-    }
-
     let cycle = recoveryCycleRef.current;
     if (!cycle || cycle.scopeKey !== composerScopeKey) {
-      let response = await draftStore
-        .listRecoveryCandidates({
-          backend: props.thread?.source,
-          directoryKey: props.launchpad?.directoryKey ?? props.directory?.key,
-          includeSent: true,
-          limit: 20,
-          scopeKey: composerScopeKey,
-          threadId: props.thread?.id,
-        })
+      const historyLimit = 20;
+      const directoryKey = props.launchpad?.directoryKey;
+      const launchpadDirectoryKey = composerScopeKey === `launchpad:${directoryKey}` ? directoryKey : undefined;
+      const response = await draftStore.listRecoveryCandidates?.({
+        includeSent: true,
+        includeUnsent: false,
+        ...(launchpadDirectoryKey ? { directoryKey: launchpadDirectoryKey, includeLiveDraftAliases: true } : {}),
+        limit: historyLimit,
+        scopeKey: composerScopeKey,
+      })
         .catch((error) => {
           console.warn("Failed to list composer draft recovery candidates", error);
           return [];
         });
-      if (response.length === 0) {
-        response = await draftStore
-          .listRecoveryCandidates({
-            includeSent: true,
-            limit: 20,
-          })
-          .catch((error) => {
-            console.warn(
-              "Failed to list global composer draft recovery candidates",
-              error,
-            );
-            return [];
-          });
-      }
       if (request && !isRecoveryLookupCurrent(request)) {
         return undefined;
       }
-      const candidates = response
-        .map((candidate) => ({
-          draft: candidate.text,
-          editorDocument: candidate.editorDocument as JSONContent | undefined,
-          imageAttachments: candidate.imageAttachments,
-          fileAttachments: candidate.fileAttachments,
-          skillTokens: candidate.skillTokens as ComposerSkillToken[],
-        }))
-        .filter(
-          (candidate) =>
-            candidate.draft.trim() ||
-            candidate.skillTokens.length > 0 ||
-            candidate.imageAttachments.length > 0 ||
-            (candidate.fileAttachments?.length ?? 0) > 0,
-        );
-      const uniqueCandidates = dedupeComposerDraftSnapshots(candidates);
+      const liveAlias = response?.find((candidate) => candidate.status === "unsent"
+        && candidate.journalId === undefined && candidate.scopeKey !== composerScopeKey);
+      if (launchpadDirectoryKey && liveAlias) {
+        applyRecoveredComposerDraft(snapshotFromDraftRecord(liveAlias, true));
+        return undefined;
+      }
+      const uniqueCandidates = dedupeComposerDraftSnapshots(buildComposerPromptRecall(
+        response ?? [], props.readTranscriptEntries?.() ?? [], composerScopeKey,
+        composerRequestOwner === undefined, historyLimit,
+      )).slice(0, historyLimit);
       if (uniqueCandidates.length === 0) {
         return;
       }
@@ -5525,7 +5672,8 @@ function useComposerController(props: ComposerProps) {
     }
 
     const activeIndex = cycle.activeIndex ?? -1;
-    const nextIndex = Math.min(activeIndex + 1, cycle.candidates.length - 1);
+    const nextIndex = activeIndex + 1;
+    if (nextIndex >= cycle.candidates.length) return;
     const candidate = cycle.candidates[nextIndex];
     recoveryCycleRef.current = {
       ...cycle,
@@ -5934,6 +6082,16 @@ function useComposerController(props: ComposerProps) {
     turnFailureAcknowledgements.reportQueueFailure(failureScope, message);
     setSendError(message);
   };
+  const reportedQueueRepliesRef = useRef(new Set<string>());
+  const reportAcceptedReply = useCallback((thread: NavigationThreadSummary, queueEntryId?: string): void => {
+    if (queueEntryId) {
+      const reported = reportedQueueRepliesRef.current;
+      if (reported.has(queueEntryId)) return;
+      reported.add(queueEntryId);
+      if (reported.size > 128) reported.delete(reported.values().next().value!);
+    }
+    props.onUserRepliedToThread?.(thread);
+  }, [props.onUserRepliedToThread]);
   const releaseHeldQueuedTurn = async (
     queued: QueuedTurnDraft,
     scopeKey = composerScopeKey,
@@ -5965,7 +6123,7 @@ function useComposerController(props: ComposerProps) {
           }
         }
         if (props.thread) {
-          props.onUserRepliedToThread?.(props.thread);
+          reportAcceptedReply(props.thread, queued.queueEntryId);
         }
         if (!response.turnId || !terminalTurnKeysRef.current.has(`${composerScopeKey}:${response.turnId}`)) {
           props.onPendingStatusChange?.("Thinking");
@@ -6153,7 +6311,7 @@ function useComposerController(props: ComposerProps) {
   };
   const updateActiveTurnId = (
     nextTurnId?: string,
-    options?: { review?: boolean },
+    options?: { confirmed?: boolean; review?: boolean },
   ): boolean => {
     if (nextTurnId && terminalTurnKeysRef.current.has(`${composerScopeKey}:${nextTurnId}`)) {
       return false;
@@ -6163,7 +6321,11 @@ function useComposerController(props: ComposerProps) {
     } else if (!nextTurnId || activeReviewTurnIdRef.current !== nextTurnId) {
       activeReviewTurnIdRef.current = undefined;
     }
-    if (!nextTurnId || confirmedActiveTurnIdRef.current !== nextTurnId) {
+    if (!nextTurnId) {
+      confirmedActiveTurnIdRef.current = undefined;
+    } else if (options?.confirmed) {
+      confirmedActiveTurnIdRef.current = nextTurnId;
+    } else if (confirmedActiveTurnIdRef.current !== nextTurnId) {
       confirmedActiveTurnIdRef.current = undefined;
     }
     activeTurnIdRef.current = nextTurnId;
@@ -6194,20 +6356,29 @@ function useComposerController(props: ComposerProps) {
   const rawHashReferenceTrigger = referenceTriggers
     ? referenceTriggers["#"]
     : findHashReferenceTrigger(draft, selectionStart);
+  const hashReferenceDismissal = useHashReferenceDismissal(
+    rawHashReferenceTrigger,
+    `${props.launchpad?.directoryKey}:${props.thread?.id}`,
+  );
   const rawHashReferenceQuery = rawHashReferenceTrigger?.query;
   const hashReferenceTrigger =
     rawHashReferenceTrigger
-    && !coldHashAnchors.has(hashReferenceAnchorKey(rawHashReferenceTrigger.query))
+    && !isHashReferenceQueryCold(coldHashAnchors, rawHashReferenceTrigger.query)
+    && !hashReferenceDismissal.dismissed
       ? rawHashReferenceTrigger
       : undefined;
+  const mentionNavigation = useComposerMentionSources({
+    desktopApi: props.desktopApi,
+    federationTarget: filesystemFederationTarget,
+  });
   const {
     available: federatedHashSearchAvailable,
     loading: federatedHashSearchLoading,
     results: federatedHashSearchResults,
     settledQuery: federatedHashSearchSettledQuery,
-  } = useFederatedThreadSearch({
+  } = useComposerThreadSearch({
     query: hashReferenceTrigger?.query ?? "",
-    limit: FEDERATED_THREAD_SEARCH_LIMIT,
+    viewerSearch: mentionNavigation.viewerSearch,
     search: props.desktopApi?.jumpSearchRemoteThreads,
   });
   // Have the peers answered about *this* query? `loading` is set inside
@@ -6219,11 +6390,7 @@ function useComposerController(props: ComposerProps) {
     !federatedHashSearchAvailable
     || (!federatedHashSearchLoading
       && federatedHashSearchSettledQuery === (rawHashReferenceQuery ?? "").trim());
-  const mentionNavigation = useComposerMentionSources({
-    desktopApi: props.desktopApi,
-    federationTarget: filesystemFederationTarget,
-  });
-  const mentionNavigationQuery = directoryRefTrigger?.query ?? rawHashReferenceQuery;
+  const mentionNavigationQuery = directoryRefTrigger?.query ?? hashReferenceTrigger?.query;
   const ensureMentionNavigation = mentionNavigation.ensureLoaded;
   const releaseMentionNavigation = mentionNavigation.release;
   useEffect(() => {
@@ -6271,6 +6438,9 @@ function useComposerController(props: ComposerProps) {
       : undefined,
     skills: props.skills,
   });
+  // The folder card and the launchpad's folder notice. A peer's folders are
+  // paths on that machine: no file manager here, and no move from here.
+  const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
   const slashCommandSuggestions = useMemo(() => {
     const commands =
       props.providerCommands?.filter((command) =>
@@ -6299,22 +6469,17 @@ function useComposerController(props: ComposerProps) {
     supportsForkCommand,
     supportsSubthreadCommand,
   ]);
-  const filteredSlashCommands = useMemo(() => {
-    if (!slashTrigger) {
-      return [];
-    }
-
-    const typed = `/${slashTrigger.query}`.toLowerCase();
-    const query = slashTrigger.query.toLowerCase();
-    return slashCommandSuggestions.filter((command) => {
-      const aliases = command.aliases ?? [];
-      return (
-        command.label.toLowerCase().startsWith(typed) ||
-        aliases.some((alias) => `/${alias}`.toLowerCase().startsWith(typed)) ||
-        command.description.toLowerCase().includes(query)
-      );
-    });
-  }, [slashCommandSuggestions, slashTrigger?.query]);
+  const slashPicker = useSlashPickerSources(
+    slashCommandSuggestions,
+    slashTrigger?.query,
+    selectedSlashId,
+    props,
+    filesystemFederationTarget?.scope === "remote",
+    draft,
+  );
+  const filteredSlashCommands = slashPicker.options;
+  const selectedSlashIndex = slashPicker.selectedIndex;
+  const activeSlashIndex = slashPicker.activeIndex;
   const filteredDirectoryRefs = useMemo(() => {
     if (!directoryRefTrigger) {
       return [];
@@ -6327,44 +6492,49 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
-  const filteredHashReferenceOptions = useMemo(() => {
-    if (!hashReferenceTrigger) {
-      return [];
-    }
-    return buildHashReferenceOptions({
-      currentThread: props.thread,
-      currentThreadKey: props.thread
-        ? hashReferenceThreadIdentity(props.thread)
-        : undefined,
-      localThreads: mentionNavigation.threads,
-      localOwnerMatched: mentionNavigation.settledQuery === hashReferenceTrigger.query.trim().toLowerCase(),
-      query: hashReferenceTrigger.query,
-      remoteThreads: federatedHashSearchResults,
-      remoteOwnerMatched: federatedHashSearchSettledQuery === hashReferenceTrigger.query.trim(),
-    });
-  }, [
-    federatedHashSearchResults,
-    federatedHashSearchSettledQuery,
-    hashReferenceTrigger,
-    props.thread,
-    mentionNavigation.threads,
-    mentionNavigation.settledQuery,
-  ]);
-  const hashReferenceCount = filteredHashReferenceOptions.length;
+  const directoryRefHints = useMemo(
+    () => directoryLabelHints(filteredDirectoryRefs.flatMap((directory) =>
+      directory.kind === "instance"
+        ? []
+        : [{
+          key: directory.key,
+          label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+          path: directory.path,
+        }])),
+    [filteredDirectoryRefs],
+  );
+  const {
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    numericOrder: hashNumericOrder,
+    options: filteredHashReferenceOptions,
+    setNumericOrder: setHashNumericOrder,
+  } = useComposerHashReferences({
+    currentThread: props.thread,
+    loadedThreads: props.threads,
+    localThreads: mentionNavigation.threads,
+    localSettledQuery: mentionNavigation.settledQuery,
+    query: hashReferenceTrigger?.query,
+    remoteThreads: federatedHashSearchResults,
+    remoteSettledQuery: federatedHashSearchSettledQuery,
+  });
   const {
     activeAutocompleteIndex,
     activeAutocompleteOptionId,
+    activeHashReferenceIndex,
     autocompleteKey,
     autocompleteKind,
     autocompleteLength,
     autocompleteListboxId,
+    clearHashReferenceSelection,
+    hashReferenceOptionKeys,
     hasAutocompleteOptions,
-  } = resolveComposerAutocompleteProjection({
+    selectHashReferenceOption,
+  } = useComposerAutocomplete({
     activeDirectoryRefIndex,
     activeEmojiIndex: emojiAutocomplete.activeIndex,
-    activeHashReferenceIndex,
     activeSkillIndex,
     activeSlashIndex,
+    composerScopeKey,
     directoryRefCount: filteredDirectoryRefs.length,
     directoryRefListboxId,
     directoryRefTrigger,
@@ -6374,8 +6544,9 @@ function useComposerController(props: ComposerProps) {
     emojiTrigger: emojiAutocomplete.trigger,
     federatedHashSearchLoading,
     filteredSkillCount: filteredSkills.length,
-    hashReferenceCount,
     hashReferenceListboxId,
+    hashReferenceNumericOrder: hashNumericOrder,
+    hashReferenceOptions: filteredHashReferenceOptions,
     hashReferenceTrigger,
     hasEnsureSkillsLoaded: Boolean(props.onEnsureSkillsLoaded),
     matchingSkillCount: matchingSkills.length,
@@ -6383,6 +6554,7 @@ function useComposerController(props: ComposerProps) {
     skillListboxId,
     skillTrigger: trigger,
     slashCount: filteredSlashCommands.length,
+    slashAvailableCount: slashPicker.availableCount,
     slashListboxId,
     slashTrigger,
   });
@@ -6405,32 +6577,7 @@ function useComposerController(props: ComposerProps) {
       ]),
     ].filter((path): path is string => Boolean(path));
     const excluded = new Set(excludePaths.map(normalizeDirectoryReferencePath));
-    const seenPaths = new Set<string>();
-    const fromTokens: NavigationDirectorySummary[] = [];
-    for (const token of tokens ?? []) {
-      // Only directory-kind tokens are attachable directories. File-kind
-      // tokens are excluded here — a file chip's containing repo still
-      // links through `listReferencedDirectories` below.
-      if (token.kind !== "directory" || !token.path) {
-        continue;
-      }
-      const path = normalizeDirectoryReferencePath(token.path);
-      if (!path || seenPaths.has(path) || excluded.has(path)) {
-        continue;
-      }
-      seenPaths.add(path);
-      const tracked = (props.directories ?? []).find(
-        (directory) => directory.path && normalizeDirectoryReferencePath(directory.path) === path,
-      );
-      fromTokens.push(
-        tracked ?? {
-          key: `directory-reference:${path}`,
-          kind: "directory",
-          label: token.name,
-          path: token.path,
-        },
-      );
-    }
+    const fromTokens = resolveComposerDirectoryTokens(tokens, props.directories ?? [], excluded);
     // Mention queries and the loaded navigation page can contain different
     // directories. Resolve against the authoritative chip targets as well so
     // a tracked ancestor cannot replace a project absent from that page.
@@ -6502,6 +6649,7 @@ function useComposerController(props: ComposerProps) {
   // Directory rows describe this window's instance. A pinned peer thread's
   // checkouts live on the peer, so local rows cannot stand in for them.
   const reviewThreadFederationTarget = props.thread?.federation?.ref.target;
+  const reviewPrIndex = useMemo(() => indexReviewWorkspacePullRequests(props.thread), [props.thread]);
   const reviewDirectoriesShareThreadAuthority =
     reviewThreadFederationTarget?.scope === "remote"
       ? rendererFederationTarget?.scope === "remote"
@@ -6529,6 +6677,7 @@ function useComposerController(props: ComposerProps) {
           workspaceCwd: workspace.cwd,
         }),
         thread: props.thread,
+        index: reviewPrIndex,
       })) {
         coveredPullRequestUrls.add(pr.url);
       }
@@ -6546,6 +6695,7 @@ function useComposerController(props: ComposerProps) {
     props.directories,
     props.directory,
     props.thread,
+    reviewPrIndex,
     reviewDirectoriesShareThreadAuthority,
   ]);
   const reviewWorkspaceSelectionRequired = reviewWorkspaceOptions.length > 1;
@@ -6555,12 +6705,14 @@ function useComposerController(props: ComposerProps) {
         cwd: reviewConfig?.workspaceCwd ?? reviewWorkspaceOptions[0]?.cwd,
         directory: reviewDirectory,
         thread: props.thread,
+        index: reviewPrIndex,
       }),
     [
       reviewConfig?.workspaceCwd,
       reviewDirectory,
       reviewWorkspaceOptions,
       props.thread,
+      reviewPrIndex,
     ],
   );
   // PR selection spans the thread's attached repositories. Keep the matching
@@ -6575,7 +6727,7 @@ function useComposerController(props: ComposerProps) {
         workspaceCwd: workspace.cwd,
       });
       for (const pr of reviewPullRequestsFor({
-        cwd: workspace.cwd, directory, thread: props.thread,
+        cwd: workspace.cwd, directory, thread: props.thread, index: reviewPrIndex,
       }).candidates) {
         const option = options.get(pr.url);
         if (option) {
@@ -6586,7 +6738,7 @@ function useComposerController(props: ComposerProps) {
       }
     }
     return [...options.values()];
-  }, [reviewWorkspaceOptions, props.directories, props.directory, props.thread]);
+  }, [reviewWorkspaceOptions, props.directories, props.directory, props.thread, reviewPrIndex]);
   // The list follows the chosen project. Before one is chosen it spans every
   // project, and choosing a PR chooses its project.
   const reviewPullRequestOptionsForWorkspace = (
@@ -6783,10 +6935,10 @@ function useComposerController(props: ComposerProps) {
     sendAfterDictationRef.current = undefined;
     dictation.cancel();
   };
-  const dictationLabel = dictation.phase === "idle" ? "Dictate with OpenAI"
-    : dictation.phase === "connecting" ? "Cancel dictation"
-      : dictation.phase === "listening" ? "Stop dictation"
-        : "Finishing dictation";
+  const { label: dictationLabel, tooltip: dictationTooltip } = describeComposerDictationControl(
+    dictation.phase,
+    props.dictationProvider,
+  );
 
   useEffect(() => {
     if (!isReviewComposerOpen) {
@@ -6846,11 +6998,13 @@ function useComposerController(props: ComposerProps) {
     reviewConfig?.target,
   ]);
 
-  useEffect(() => subscribeLaunchpadAttachmentHandoffs(draftStore, (scopeKey) => {
+  useLayoutEffect(() => subscribeLaunchpadDraftHandoffs(draftStore, (scopeKey) => {
     if (activeComposerScopeKeyRef.current !== scopeKey) return;
     const saved = draftStore.get(scopeKey);
     if (!saved) return;
     latestDraftSnapshotRef.current = { scopeKey, snapshot: saved };
+    setRewoundPromptScope(saved.rewoundPrompt ? scopeKey : undefined);
+    rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
     setDraft(saved.draft);
     setEditorDocument(saved.editorDocument);
     setSkillTokens(saved.skillTokens);
@@ -6884,7 +7038,7 @@ function useComposerController(props: ComposerProps) {
   useEffect(() => {
     return () => {
       const latest = latestDraftSnapshotRef.current;
-      if (hasReviewPlaceholderRef.current) {
+      if (hasReviewPlaceholderRef.current && draftStore.get(latest.scopeKey)?.tokenMiserSend?.kind !== "review") {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
@@ -6954,7 +7108,7 @@ function useComposerController(props: ComposerProps) {
       }
       saveComposerDraftSnapshot(composerScopeKey, previousSnapshot);
       persistLaunchpadDraftSnapshot(composerScopeKey, previousSnapshot);
-    } else if (hasReviewPlaceholder) {
+    } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
       flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
@@ -7073,75 +7227,27 @@ function useComposerController(props: ComposerProps) {
     rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
   }, [composerScopeKey, draftStore, draftStoreHydrationVersion]);
 
-  useEffect(() => {
-    setActiveSkillIndex(0);
-  }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveSlashIndex(0);
-  }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveDirectoryRefIndex(0);
-  }, [directoryRefTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveHashReferenceIndex(0);
-  }, [hashReferenceTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  // Retire a `#` that has run long with nothing to show. Matching is
-  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
-  // past the threshold is terminal for this anchor, not a lull — every
-  // longer query is a subset of one that already matched nothing.
-  useEffect(() => {
-    if (
-      rawHashReferenceQuery === undefined
-      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
-      // A slow peer must not retire a live anchor: "empty" only counts
-      // once the federated search has answered for this exact query,
-      // otherwise the anchor dies a beat before the remote rows land.
-      || !federatedHashSearchSettled
-      || !localHashSearchSettled
-      || filteredHashReferenceOptions.length > 0
-    ) {
-      return;
-    }
-
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
-    setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
-    );
-  }, [
+  useComposerAutocompleteEffects({
+    skillQuery: trigger?.query,
+    slashQuery: slashTrigger?.query,
+    directoryQuery: directoryRefTrigger?.query,
+    directoryKey: props.launchpad?.directoryKey,
+    threadId: props.thread?.id,
+    // Only a live `#` can go cold. A dismissed one has no rows because
+    // Escape hid them, not because its query matched nothing.
+    rawHashReferenceQuery: hashReferenceTrigger && rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
-    filteredHashReferenceOptions.length,
-    rawHashReferenceQuery,
-  ]);
-
-  // Cold anchors belong to one composing session. Forget them when the
-  // draft empties (sent or cleared) or the composer switches threads, so
-  // a run that matched nothing an hour ago cannot suppress a `#` against
-  // a thread list that has moved on since.
-  useEffect(() => {
-    if (draft.trim().length > 0) {
-      return;
-    }
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [draft]);
-
-  useEffect(() => {
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    if (!dismissedAutocompleteKey) {
-      return;
-    }
-
-    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
-      setDismissedAutocompleteKey(undefined);
-    }
-  }, [autocompleteKey, dismissedAutocompleteKey]);
+    hashOptionCount: filteredHashReferenceOptions.length,
+    draft,
+    autocompleteKey,
+    dismissedAutocompleteKey,
+    setActiveSkillIndex,
+    setSelectedSlashId,
+    setActiveDirectoryRefIndex,
+    setColdHashAnchors,
+    setDismissedAutocompleteKey,
+  });
 
   useEffect(() => {
     deletedSkillTokenHistoryRef.current = [];
@@ -7309,7 +7415,9 @@ function useComposerController(props: ComposerProps) {
   }, [composerScopeKey]);
 
   useEffect(() => {
-    updateActiveTurnId(props.activeTurnId);
+    updateActiveTurnId(props.activeTurnId, {
+      confirmed: Boolean(props.activeTurnId && props.activeTurnConfirmed),
+    });
 
     if (!props.activeTurnId) {
       updateSending(false);
@@ -7317,7 +7425,7 @@ function useComposerController(props: ComposerProps) {
       setSteering(false);
       steeringRequestIdRef.current = undefined;
     }
-  }, [props.activeTurnId]);
+  }, [composerScopeKey, props.activeTurnConfirmed, props.activeTurnId]);
 
   useEffect(() => {
     if (!props.desktopApi?.onAgentEvent || !props.thread) {
@@ -7357,10 +7465,13 @@ function useComposerController(props: ComposerProps) {
         event.notification.params !== null
           ? (event.notification.params as {
               displayText?: unknown;
+              model?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
+              origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
+              concurrencyWait?: unknown;
               paused?: unknown;
               pauseRevision?: unknown;
               position?: unknown;
@@ -7402,6 +7513,16 @@ function useComposerController(props: ComposerProps) {
           && typeof turnQueueRecord.errorMessage === "string"
             ? turnQueueRecord.errorMessage
             : undefined;
+        const model = typeof turnQueueRecord.model === "string" ? turnQueueRecord.model : undefined;
+        const rawConcurrencyWait = turnQueueRecord.concurrencyWait;
+        const concurrencyWait: ProviderConcurrencyWaitState | undefined =
+          rawConcurrencyWait
+          && typeof rawConcurrencyWait === "object"
+          && typeof (rawConcurrencyWait as { provider?: unknown }).provider === "string"
+          && typeof (rawConcurrencyWait as { inFlightCount?: unknown }).inFlightCount === "number"
+          && typeof (rawConcurrencyWait as { effectiveCap?: unknown }).effectiveCap === "number"
+            ? (rawConcurrencyWait as ProviderConcurrencyWaitState)
+            : undefined;
         const title =
           typeof turnQueueRecord.title === "string" && turnQueueRecord.title
             ? turnQueueRecord.title
@@ -7431,8 +7552,10 @@ function useComposerController(props: ComposerProps) {
                     : turnQueueRecord.inputUpdated === true
                       ? { title: undefined }
                       : {}),
+                  model,
                   manualReleaseRequired,
                   holdReason,
+                  concurrencyWait,
                 }, ownerPause)
               : queued
           );
@@ -7443,8 +7566,10 @@ function useComposerController(props: ComposerProps) {
               ...(typeof turnQueueRecord.queueEntryCreatedAt === "number"
                 ? { queueEntryCreatedAt: turnQueueRecord.queueEntryCreatedAt }
                 : {}),
+              model,
               manualReleaseRequired,
               holdReason,
+              ...(concurrencyWait ? { concurrencyWait } : {}),
               ...(title ? { title } : {}),
               text:
                 typeof turnQueueRecord.displayText === "string"
@@ -7511,6 +7636,9 @@ function useComposerController(props: ComposerProps) {
                 candidate.queueEntryId === turnQueueRecord.queueEntryId,
             );
           if (queued) {
+            if (turnQueueRecord.status === "started" && turnQueueRecord.origin === "manual") {
+              reportAcceptedReply(thread, turnQueueRecord.queueEntryId);
+            }
             removeQueuedTurnInScope(queueScopeKey, queued);
           }
         }
@@ -7711,6 +7839,7 @@ function useComposerController(props: ComposerProps) {
     props.thread,
     pendingSteer,
     queuedTurn,
+    reportAcceptedReply,
   ]);
 
   useEffect(() => {
@@ -7755,6 +7884,25 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
+  const { confirmSend: confirmTokenMiserSend, sendHeld: tokenMiserSendHeld, card: tokenMiserConsentCard } =
+    useTokenMiserComposerConsent(
+      props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, draftStore, isLiveComposerScope,
+      (send, release) => {
+        if (props.disabled || props.composerCovered || shouldQueueThreadSubmit()
+            || props.launchpadMaterializing || sendingRef.current
+            || turnPayloadPreparationInFlightRef.current || sendPreparationRef.current) {
+          setSendError("Wait for the current work to finish before sending this draft.");
+          return;
+        }
+        if (!release()) return;
+        if (send.kind === "review") {
+          void submitReviewCommand(send.command, { tokenMiserDecisionMade: true });
+        } else {
+          void submitTurnRef.current("default", { tokenMiserDecisionMade: true });
+        }
+      },
+    );
+
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
     displayText: string;
@@ -7766,7 +7914,9 @@ function useComposerController(props: ComposerProps) {
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
+    tokenMiserDecisionMade?: boolean;
   }): Promise<void> => {
+    if (!options?.queued && !options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     const submissionKey = reviewSubmissionKey(reviewCommand);
     if (
       sendingRef.current &&
@@ -7816,6 +7966,41 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
+    // Claude Code reviews its own thread, so it names no reviewer.
+    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
+    const reviewerResolved = Boolean(reviewCommand.reviewer || options?.tokenMiserDecisionMade);
+    const pickedReviewer = claudeCodeReview
+      ? undefined
+      : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
+    // A thread whose provider cannot review sends the row's default reviewer;
+    // omitting it would ask the thread's own provider to review.
+    const submittedReviewer =
+      pickedReviewer
+      ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
+        ? { backend: reviewerSelection.backend }
+        : undefined);
+    // Queued and held reviewers carry resolved values; only the live panel
+    // needs its chips resolved against the picked provider's catalog.
+    const submittedModel = reviewerResolved
+      ? reviewCommand.reviewer?.model
+      : reviewerSelection.model?.id;
+    const submittedReasoningEffort = reviewerResolved
+      ? reviewCommand.reviewer?.reasoningEffort
+      : reviewerSelection.reasoningEffort;
+    const hookDecision = options?.queued || options?.tokenMiserDecisionMade
+      ? undefined : confirmTokenMiserSend({
+        kind: "review",
+        command: {
+          ...reviewCommand,
+          reviewer: submittedReviewer ? {
+            ...submittedReviewer,
+            model: submittedModel,
+            reasoningEffort: submittedReasoningEffort,
+          } : undefined,
+        },
+      });
+    if (hookDecision && !await hookDecision) return;
+
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
     inFlightReviewSubmissionRef.current = submission;
     const clearReviewSubmission = () => {
@@ -7853,15 +8038,11 @@ function useComposerController(props: ComposerProps) {
         );
         setReviewConfig(undefined);
       } catch (error) {
-        if (!draftStore.get(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         restoreQueuedTurnIfClaimed(options?.queued, options?.queueClaimed);
         releaseQueuedTurnScopeLockIfClaimed(options?.queued, options?.queueClaimed);
-        if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+        if (!(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -7888,30 +8069,6 @@ function useComposerController(props: ComposerProps) {
     const submittedSnapshot = latestDraftSnapshotRef.current.snapshot;
     const submittedReviewRequestId = reviewConfig?.reviewRequestId ?? props.reviewRequest?.id;
     const submittedReviewConfig = reviewConfig;
-    // A released queued review carries its own reviewer: the panel is long
-    // closed by then, so reviewConfig is empty and would silently downgrade the
-    // review to the thread's provider. Otherwise take the live panel state,
-    // captured before it clears below.
-    // Claude Code reviews its own thread, so it names no reviewer.
-    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
-    const pickedReviewer = claudeCodeReview
-      ? undefined
-      : reviewCommand.reviewer ?? reviewConfig?.reviewer;
-    // A thread whose provider cannot review sends the row's default reviewer;
-    // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
-      pickedReviewer
-      ?? (reviewerSelection.fallback && reviewerSelection.backend
-        ? { backend: reviewerSelection.backend }
-        : undefined);
-    // A queued reviewer already carries resolved values; only the live panel
-    // needs its chips resolved against the picked provider's catalog.
-    const submittedModel = reviewCommand.reviewer
-      ? reviewCommand.reviewer.model
-      : reviewerSelection.model?.id;
-    const submittedReasoningEffort = reviewCommand.reviewer
-      ? reviewCommand.reviewer.reasoningEffort
-      : reviewerSelection.reasoningEffort;
     if (!options?.queued) {
       resetComposerDraftAndState(submittedScopeKey);
       setReviewConfig(undefined);
@@ -8322,7 +8479,7 @@ function useComposerController(props: ComposerProps) {
     updateVisibleDraft("/review");
     setDismissedAutocompleteKey(autocompleteKey);
     setActiveSkillIndex(0);
-    setActiveSlashIndex(0);
+    setSelectedSlashId(undefined);
     setSendError(undefined);
   };
 
@@ -8674,13 +8831,17 @@ function useComposerController(props: ComposerProps) {
       resolvedInspection: ComposerReferenceInspection,
       resolvedText: string,
     ): ComposerTurnPayload => {
-      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) => !hiddenSkills.has(name));
+      // Explicit chips already carry their path. A remaining bare label must
+      // never silently choose one of several projects at Send.
+      const sharedNames = findSharedSkillNames(props.skills);
+      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) =>
+        !hiddenSkills.has(name) && !isSharedSkillName(sharedNames, name));
       // File-reference pills ride the outgoing text as `[@label](~/path)`
       // markdown appended after the typed draft — part of BOTH the display
       // text and the text input item, so the agent and the transcript see
       // the same message.
       const displayText = appendFileReferenceMarkdown(
-        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills),
+        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills, { preserveCode: true }),
         fileRefs,
       );
       const imageParts = attachments.map((attachment, index) => ({
@@ -8879,15 +9040,11 @@ function useComposerController(props: ComposerProps) {
       return false;
     }
 
-    const collaborationMode =
-      !queued && planModeEnabled && supportsPlanMode
-        ? ({
-            mode: "plan",
-            settings: {
-              developerInstructions: null,
-            },
-          } satisfies AppServerCollaborationModeRequest)
-        : undefined;
+    // A released queue entry carries the mode it was queued with; a fresh
+    // send takes the toggle's.
+    const collaborationMode = queued
+      ? queued.collaborationMode
+      : planModeForSend("turn", planModeEnabled && supportsPlanMode).collaborationMode;
 
     let optimisticMessageId: string | undefined;
     if (!backendQueueSubmission) {
@@ -8903,9 +9060,11 @@ function useComposerController(props: ComposerProps) {
     }
     if (!queued && !backendQueueSubmission) {
       resetComposerDraftAndState(composerScopeKey);
-      if (collaborationMode) {
-        setPlanModeEnabled(false);
-      }
+    }
+    // Plan is used up once this send leaves, whether it starts a turn now or
+    // waits in the owner's queue; a failed send turns it back on below.
+    if (!queued && collaborationMode) {
+      setPlanModeEnabled(false);
     }
 
     try {
@@ -8932,7 +9091,7 @@ function useComposerController(props: ComposerProps) {
       // the await would clear the thread out of the Attention work queue even
       // when the send threw — a message that never left, on a lens whose whole
       // purpose is to not lose work silently.
-      props.onUserRepliedToThread?.(props.thread);
+      if (response.queueStatus !== "queued") reportAcceptedReply(props.thread, response.queueEntryId);
       if (response.queueStatus === "queued") {
         if (optimisticMessageId) {
           props.removeOptimisticMessage?.(optimisticMessageId);
@@ -8949,6 +9108,7 @@ function useComposerController(props: ComposerProps) {
             (current) => ({
               ...current,
               backendQueuePending: false,
+              model: selectedModelOption?.id,
               input: payload.input,
               queueEntryId,
               ...(typeof response.queueEntryCreatedAt === "number"
@@ -8956,9 +9116,6 @@ function useComposerController(props: ComposerProps) {
                 : {}),
             }),
           );
-          if (submittedScopeIsVisible()) {
-            updateSending(false);
-          }
         } else {
           enqueueQueuedTurn({
             ...(queued ?? {
@@ -8968,9 +9125,11 @@ function useComposerController(props: ComposerProps) {
               fileAttachments,
             }),
             input: payload.input,
+            model: selectedModelOption?.id,
             queueEntryId,
           });
         }
+        if (submittedScopeIsVisible()) updateSending(false);
       } else {
         if (backendQueueSubmission) {
           removeQueuedTurnInScope(
@@ -9034,6 +9193,7 @@ function useComposerController(props: ComposerProps) {
           composerScopeKey,
           submittedSnapshot,
           "sent",
+          payload.displayText,
         );
       }
       return true;
@@ -9252,6 +9412,10 @@ function useComposerController(props: ComposerProps) {
     }
 
     queueCurrentDraftInFlightRef.current = true;
+    const plan = planModeForSend(
+      props.thread ? "scheduled" : "local-queue",
+      planModeEnabled && supportsPlanMode,
+    );
     const complete = async (payload: ComposerTurnPayload): Promise<void> => {
       try {
         if (payload.input.length === 0) {
@@ -9278,6 +9442,9 @@ function useComposerController(props: ComposerProps) {
               input: payload.input,
               executionMode: props.thread.executionMode,
               model: selectedModelOption?.id,
+              ...(plan.collaborationMode
+                ? { collaborationMode: plan.collaborationMode }
+                : {}),
               reasoningEffort: supportsReasoning
                 ? selectedReasoningEffort
                 : undefined,
@@ -9298,7 +9465,11 @@ function useComposerController(props: ComposerProps) {
             upsertScheduledProjectionInScope(composerScopeKey, {
               id: `scheduled-projection:${response.action.id}`,
               scheduledActionId: response.action.id,
+              model: response.action.turn?.model,
               input: payload.input,
+              ...(plan.collaborationMode
+                ? { collaborationMode: plan.collaborationMode }
+                : {}),
               text: canonicalDraft,
               imageAttachments,
               fileAttachments,
@@ -9318,15 +9489,21 @@ function useComposerController(props: ComposerProps) {
           enqueueQueuedTurn({
             id: createQueuedTurnId(),
             input: payload.input,
+            ...(plan.collaborationMode
+              ? { collaborationMode: plan.collaborationMode }
+              : {}),
             text: canonicalDraft,
             imageAttachments,
             fileAttachments,
           });
         }
+        if (plan.clearPlan) {
+          setPlanModeEnabled(false);
+        }
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(composerScopeKey);
         clearComposerDraft();
@@ -9392,7 +9569,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
       }
       resetComposerDraftAndState(composerScopeKey);
@@ -9482,6 +9659,7 @@ function useComposerController(props: ComposerProps) {
         upsertScheduledProjectionInScope(submittedScopeKey, {
           id: `scheduled-projection:${response.action.id}`,
           scheduledActionId: response.action.id,
+          model: response.action.review?.model,
           ...(submittedReviewConfig?.reviewTodo
             ? { reviewTodoId: submittedReviewConfig.reviewTodo.id }
             : {}),
@@ -9497,7 +9675,14 @@ function useComposerController(props: ComposerProps) {
           ...(response.action.status === "queued" && response.action.queueEntryId
             ? { queueEntryId: response.action.queueEntryId }
             : {}),
-          reviewCommand,
+          reviewCommand: {
+            ...reviewCommand,
+            ...(response.action.review?.reviewBackend ? { reviewer: {
+              backend: response.action.review.reviewBackend,
+              model: response.action.review.model,
+              reasoningEffort: response.action.review.reasoningEffort,
+            } } : {}),
+          },
         });
       }
     };
@@ -9507,7 +9692,7 @@ function useComposerController(props: ComposerProps) {
           recordComposerDraftHistory(
             submittedScopeKey,
             submittedSnapshot,
-            "unsent",
+            "abandoned",
           );
         }
         return true as const;
@@ -9554,15 +9739,10 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
-    const collaborationMode =
-      !reviewTarget && planModeEnabled && supportsPlanMode
-        ? ({
-            mode: "plan",
-            settings: {
-              developerInstructions: null,
-            },
-          } satisfies AppServerCollaborationModeRequest)
-        : undefined;
+    // A review is not a message, so Plan waits for the next one.
+    const collaborationMode = reviewTarget
+      ? undefined
+      : planModeForSend("scheduled", planModeEnabled && supportsPlanMode).collaborationMode;
     const submittedScopeKey = composerScopeKey;
     const submittedSnapshot = beginLaunchpadSubmission(submittedScopeKey);
     setSendError(undefined);
@@ -9610,12 +9790,8 @@ function useComposerController(props: ComposerProps) {
         setPlanModeEnabled(false);
       }
     } catch (error) {
-      if (!draftStore.get(submittedScopeKey)) {
-        restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-      } else {
-        draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-      }
-      if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+      restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
+      if (!(error instanceof LaunchpadFirstTurnError)) {
         setSendError(error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -9790,6 +9966,9 @@ function useComposerController(props: ComposerProps) {
             input: payload.input,
             executionMode: props.thread.executionMode,
             model: selectedModelOption?.id,
+            ...(pending.collaborationMode
+              ? { collaborationMode: pending.collaborationMode }
+              : {}),
             reasoningEffort: supportsReasoning
               ? selectedReasoningEffort
               : undefined,
@@ -9808,7 +9987,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           expectedScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(expectedScopeKey);
         clearComposerDraft();
@@ -9820,7 +9999,8 @@ function useComposerController(props: ComposerProps) {
       // Steering is a reply too, and like the send path this only counts once
       // the backend has taken it — a throw below must leave the thread in the
       // Attention queue.
-      if (response.disposition !== "held") {
+      if (response.disposition === "steered" || response.disposition === "started"
+        || (response.disposition === "queued" && !response.queueEntryId)) {
         props.onUserRepliedToThread?.(props.thread);
       }
       if (response.disposition === "queued") {
@@ -9861,6 +10041,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -9893,6 +10074,7 @@ function useComposerController(props: ComposerProps) {
             ? `scheduled-projection:${response.scheduledAction.id}`
             : `backend-queued:${response.queueEntryId ?? pending.id}`,
           scheduledActionId: response.scheduledAction?.id,
+          model: response.scheduledAction?.turn?.model,
           queueEntryId: response.queueEntryId,
           manualReleaseRequired: true,
           holdReason:
@@ -9969,6 +10151,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -10093,9 +10276,12 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
+    const plan = planModeForSend("steer", planModeEnabled && supportsPlanMode);
     const pending = {
       id: createQueuedTurnId(),
       text: canonicalDraft,
+      // For the new turn the owner starts if the running one has ended.
+      ...(plan.collaborationMode ? { collaborationMode: plan.collaborationMode } : {}),
       imageAttachments,
       fileAttachments,
     };
@@ -10110,6 +10296,12 @@ function useComposerController(props: ComposerProps) {
     );
     const continueSteering = (accepted?: PendingSteerDraft): void => {
       if (accepted) {
+        if (plan.clearPlan) {
+          setPlanModeEnabled(false);
+        }
+        if (plan.notApplied) {
+          showComposerNotice({ title: "Plan mode", message: PLAN_NOT_APPLIED_TO_STEER });
+        }
         void submitPendingSteer(
           accepted,
           expectedTurnId,
@@ -10154,6 +10346,9 @@ function useComposerController(props: ComposerProps) {
           turn: {
             input: queued.input,
             executionMode: thread.executionMode,
+            ...(queued.collaborationMode
+              ? { collaborationMode: queued.collaborationMode }
+              : {}),
           },
         });
         const action = response.action;
@@ -10162,7 +10357,11 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(scopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: queued.input,
+            ...(queued.collaborationMode
+              ? { collaborationMode: queued.collaborationMode }
+              : {}),
             text: queued.text,
             imageAttachments: queued.imageAttachments,
             fileAttachments: queued.fileAttachments,
@@ -10247,6 +10446,7 @@ function useComposerController(props: ComposerProps) {
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     if (
       !props.thread
@@ -10264,6 +10464,9 @@ function useComposerController(props: ComposerProps) {
       id: createQueuedTurnId(),
       text,
       ...(reviewFix ? { reviewFix: true } : {}),
+      // The reply carries its own mode; the composer's Plan toggle stays as
+      // the operator left it.
+      ...(collaborationMode && supportsPlanMode ? { collaborationMode } : {}),
       imageAttachments: [],
       fileAttachments: [],
       input,
@@ -10311,8 +10514,10 @@ function useComposerController(props: ComposerProps) {
 
   const submitTurn = async (
     mode: "default" | "steer" | "interrupt" = "default",
-    options?: { restoreComposerFocus?: boolean },
+    options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
+    if (cyberBlocksSubmit) return;
+    if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
     const submitsCommand = (inputRef.current?.value ?? draft).trimStart().startsWith("/");
@@ -10393,10 +10598,12 @@ function useComposerController(props: ComposerProps) {
       const destination = getLaunchpadComposerDestination(draftStore, scopeKey);
       const snapshot = latestDraftSnapshotRef.current.snapshot;
       const text = canonicalDraft;
+      const plan = planModeForSend("local-queue", planModeEnabled && supportsPlanMode);
       const queued: QueuedTurnDraft = {
         id: createQueuedTurnId(),
         text,
         backendQueuePending: true,
+        ...(plan.collaborationMode ? { collaborationMode: plan.collaborationMode } : {}),
         imageAttachments: snapshot.imageAttachments,
         fileAttachments: snapshot.fileAttachments ?? [],
       };
@@ -10404,6 +10611,9 @@ function useComposerController(props: ComposerProps) {
       // launchpad can become a thread. The destination follows that handoff.
       enqueueQueuedTurnInScope(scopeKey, queued);
       resetComposerDraftAndState(scopeKey);
+      if (plan.clearPlan) {
+        setPlanModeEnabled(false);
+      }
       try {
         const payload = await buildTurnPayload(text, imageAttachments, fileAttachments, skillTokens);
         updateQueuedTurnInScope(destination.scopeKey, queued, (current) => ({
@@ -10526,6 +10736,8 @@ function useComposerController(props: ComposerProps) {
             updateSending(true);
           }
           const queueEntryId = createQueuedTurnId();
+          // Remembered so editing the queued message turns Plan back on.
+          const projectedPlan = planModeForSend("turn", planModeEnabled && supportsPlanMode);
           const backendQueueProjection: QueuedTurnDraft = {
             id: queueEntryId,
             backendQueuePending: true,
@@ -10534,6 +10746,9 @@ function useComposerController(props: ComposerProps) {
             imageAttachments,
             fileAttachments,
             input: payload.input,
+            ...(projectedPlan.collaborationMode
+              ? { collaborationMode: projectedPlan.collaborationMode }
+              : {}),
           };
           enqueueQueuedTurnInScope(
             submittedScopeKey,
@@ -10595,6 +10810,10 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
+    if (props.disabled || !hasLiveComposerContent()) return;
+    const hookDecision = options?.tokenMiserDecisionMade ? undefined : confirmTokenMiserSend({ kind: "turn" });
+    if (hookDecision && !await hookDecision) return;
+
     // Unarmed schedule ("send now" on an edited scheduled message) — clear the
     // pending time so the toggle doesn't reappear after the immediate send.
     setScheduledDraftSendAt(undefined);
@@ -10631,14 +10850,7 @@ function useComposerController(props: ComposerProps) {
     } else {
       payload = payloadOrPromise;
     }
-    const collaborationMode = planModeEnabled && supportsPlanMode
-      ? ({
-          mode: "plan",
-          settings: {
-            developerInstructions: null,
-          },
-        } satisfies AppServerCollaborationModeRequest)
-      : undefined;
+    const collaborationMode = planModeForSend("turn", planModeEnabled && supportsPlanMode).collaborationMode;
 
     if (payload.input.length === 0 || props.disabled) {
       if (submittedLaunchpad) {
@@ -10679,18 +10891,11 @@ function useComposerController(props: ComposerProps) {
           setPlanModeEnabled(false);
         }
       } catch (error) {
-        // Never overwrite a follow-up typed while creation was in flight.
-        // The composer may be showing the starting thread's own scope when
-        // this fails; the restore still belongs to the directory's draft.
-        if (!draftStore.hasDraftContent(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         if (!launchpadMaterializingRef.current
           && !(error instanceof LaunchpadStartupCancelledError)
-          && !(error instanceof LaunchpadSkillProfilePersistenceError)) {
+          && !(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -10824,8 +11029,66 @@ function useComposerController(props: ComposerProps) {
     });
   };
 
+  /**
+   * Put a saved prompt's or recent message's canonical text where the
+   * typed `/query` was. Text after the
+   * query stays, chips included. The prompt's own chips come back through
+   * the same hydration a restored draft uses, so a `$skill` saved in one
+   * worktree finds the same skill in another by name. Nothing is sent.
+   */
+  const applySavedPrompt = (body: string, hasFields: boolean): void => {
+    if (!inputRef.current) return;
+    const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
+    const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
+    const trigger = findSlashCommandTrigger(draft, selectionStart);
+    if (!trigger) return;
+    const afterStart = Math.max(trigger.end, selectionEnd);
+    const after = draft.slice(afterStart);
+    const canonicalAfter = serializeDraftWithSkillTokens(
+      after,
+      skillTokens
+        .filter((token) => token.index >= afterStart)
+        .map((token) => ({ ...token, index: token.index - afterStart })),
+    );
+    const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
+    const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
+    const caret = hydrated.draft.length - after.length;
+    // A saved prompt's first {{field}} is selected, so typing fills it in.
+    // A recent message is what was sent; its braces are text.
+    const field = hasFields ? firstPromptField(hydrated.draft, 0, caret) : undefined;
+    slashPicker.fields.picked(field !== undefined);
+    pendingProgrammaticComposerChangeRef.current = {
+      expectedDraft: hydrated.draft,
+      expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
+      staleDraft: draft,
+      staleSkillTokensSignature: getComposerSkillTokensSignature(skillTokens),
+    };
+    // A prompt that itself starts with a command (`/code-review …`) would
+    // reopen the picker around the inserted text.
+    const lingeringTrigger = findSlashCommandTrigger(hydrated.draft, caret);
+    flushSync(() => {
+      setComposerDraftFromCanonical(canonicalNext);
+      setSelectedSlashId(undefined);
+      setDismissedAutocompleteKey(
+        lingeringTrigger
+          ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
+          : undefined,
+      );
+    });
+    requestAnimationFrame(() => {
+      if (inputRef.current?.value !== hydrated.draft) return;
+      inputRef.current.focus();
+      inputRef.current.setSelectionRange(field?.start ?? caret, field?.end ?? caret);
+    });
+  };
+
   const applySlashCommand = (command: SlashCommandSuggestion): void => {
     if (!inputRef.current) {
+      return;
+    }
+
+    if (command.promptBody !== undefined) {
+      applySavedPrompt(command.promptBody, command.savedPrompt !== undefined);
       return;
     }
 
@@ -10886,7 +11149,7 @@ function useComposerController(props: ComposerProps) {
     flushSync(() => {
       setSkillTokens(nextSkillTokens);
       setDraft(nextDraft);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setDismissedAutocompleteKey(
         lingeringTrigger
           ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
@@ -10917,7 +11180,7 @@ function useComposerController(props: ComposerProps) {
     createToken: (index: number) => ComposerSkillToken,
   ): void => {
     inputRef.current?.replaceReference("#", [createToken(0)]);
-    setActiveHashReferenceIndex(0);
+    clearHashReferenceSelection();
   };
 
   const applyEmojiShortcode = (emoji: string): void => {
@@ -11506,7 +11769,7 @@ function useComposerController(props: ComposerProps) {
         };
         saveComposerDraftSnapshot(targetScopeKey, nextSnapshot);
         persistLaunchpadDraftSnapshot(targetScopeKey, nextSnapshot);
-        notifyLaunchpadAttachmentHandoff(draftStore, targetScopeKey);
+        notifyLaunchpadDraftHandoff(draftStore, targetScopeKey);
         return;
       }
 
@@ -11588,6 +11851,7 @@ function useComposerController(props: ComposerProps) {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "workMode"
         | "acpRuntime"
         | "branchName"
@@ -11603,6 +11867,7 @@ function useComposerController(props: ComposerProps) {
        * the prompt moves focus out of the panel, which closes it.
        */
       keepFocus?: boolean;
+      explicitModelSelection?: boolean;
     },
   ): void => {
     if (!props.launchpad || !props.onUpdateLaunchpad) {
@@ -11622,6 +11887,8 @@ function useComposerController(props: ComposerProps) {
       },
       {
         stickySettingsChanged: true,
+        ...(options?.explicitModelSelection ? { explicitModelSelection: true } : {}),
+        ...(filesystemFederationTarget ? { owner: filesystemFederationTarget } : {}),
       },
     );
     if (options?.keepFocus) return;
@@ -11702,7 +11969,7 @@ function useComposerController(props: ComposerProps) {
       await setJobMonitorCreation(enabled);
       await props.onRefreshNavigation?.().catch(() => undefined);
     } catch (error) {
-      setJobMonitorCreationError({ scopeKey: composerScopeKey, message: error instanceof Error ? error.message : String(error) });
+      setJobMonitorCreationError(error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
       setAgentThreadSaving(false);
@@ -11791,15 +12058,11 @@ function useComposerController(props: ComposerProps) {
         const configuredDefaults = filesystemFederationTarget?.scope === "remote"
           ? refreshedBackend.modelDefaults
           : props.providerModelDefaults?.[backend];
-        const configuredModelOption = refreshedModels.find(
-          (model) => model.id === configuredDefaults?.model,
-        );
+        const configuredModelOption = findModelOption(refreshedModels, configuredDefaults?.model);
         const nextModelOption =
           (shouldAdoptRefreshedDefault
             ? configuredModelOption
-            : refreshedModels.find(
-                (model) => model.id === latestLaunchpad.model,
-              )) ??
+            : findModelOption(refreshedModels, latestLaunchpad.model)) ??
           getDefaultModelOption(refreshedBackend);
         if (!nextModelOption) {
           return;
@@ -11837,6 +12100,7 @@ function useComposerController(props: ComposerProps) {
           },
           {
             stickySettingsChanged: true,
+            ...(filesystemFederationTarget ? { owner: filesystemFederationTarget } : {}),
           },
         );
       },
@@ -11854,21 +12118,28 @@ function useComposerController(props: ComposerProps) {
     filesystemFederationTarget?.scope,
   ]);
 
-  const runThreadCodexEnvironmentAction = async (): Promise<void> => {
+  // Runs the selected command (the row's ▶), or the one a ⋮ command row's ▶
+  // names, without making it the selection.
+  const runThreadCodexEnvironmentAction = async (
+    chosenAction: (typeof threadCodexEnvironmentActions)[number] | undefined = selectedThreadCodexAction,
+  ): Promise<void> => {
     if (
+      configurationReadOnly ||
       !props.thread ||
       !props.desktopApi?.runCodexEnvironmentAction ||
-      !selectedThreadCodexAction ||
-      !currentThreadEnvActionStartingKey
+      !chosenAction
     ) {
       return;
     }
 
     const thread = props.thread;
-    const action = selectedThreadCodexAction;
-    const startingKey = currentThreadEnvActionStartingKey;
+    const action = chosenAction;
+    const startingKey = { actionId: action.id, backend: thread.source, threadId: thread.id };
     const cwd = workspaceOpenPath;
     setEnvironmentError(undefined);
+    // Running a command moves on from the thread's failed choice, here and
+    // in Details.
+    threadEnvSelections.dismiss(thread);
     props.onPendingStatusChange?.(`Starting ${action.name}`);
     showThreadEnvActionStarting(startingKey);
     const startedAt = Date.now();
@@ -11902,20 +12173,21 @@ function useComposerController(props: ComposerProps) {
     actionId?: string,
   ): Promise<void> => {
     if (
+      configurationReadOnly ||
       !props.thread ||
       !props.desktopApi?.setCodexThreadEnvironment
     ) {
       return;
     }
 
-    const selecting: ThreadEnvSelecting = {
+    const selecting: EnvironmentSelection = {
       backend: props.thread.source,
       environmentId,
       previousEnvironmentId: props.thread.codexEnvironmentRuntime?.environmentId,
       threadId: props.thread.id,
     };
     setEnvironmentError(undefined);
-    setThreadEnvSelecting(selecting);
+    threadEnvSelections.choose(selecting);
     props.onPendingStatusChange?.(
       environmentId ? "Selecting environment" : "Clearing environment",
     );
@@ -11929,17 +12201,14 @@ function useComposerController(props: ComposerProps) {
         actionId,
       });
       // Only this call's own marker: a later selection owns the chip now.
-      setThreadEnvSelecting((current) =>
-        current === selecting ? { ...selecting, applied: true } : current,
-      );
+      threadEnvSelections.apply(selecting);
     } catch (error) {
-      setThreadEnvSelecting((current) =>
-        current === selecting ? undefined : current,
+      // Kept with the thread: Details reports it too, and so does this
+      // composer when the choice was made there.
+      threadEnvSelections.fail(
+        selecting,
+        error instanceof Error ? error.message : String(error),
       );
-      setEnvironmentError({
-        message: error instanceof Error ? error.message : String(error),
-        selectedEnvironmentId: environmentId,
-      });
     } finally {
       props.onPendingStatusChange?.(undefined);
     }
@@ -11963,9 +12232,10 @@ function useComposerController(props: ComposerProps) {
             option: pendingOption,
             currentAcpRuntime: props.launchpad.acpRuntime,
           }),
+          { keepFocus: true },
         );
       } else if (props.launchpad.executionMode !== executionMode) {
-        handleLaunchpadPatch({ executionMode });
+        handleLaunchpadPatch({ executionMode }, { keepFocus: true });
       }
       return;
     }
@@ -11992,7 +12262,12 @@ function useComposerController(props: ComposerProps) {
   // surface that can escalate a thread honors it; `App` owns this
   // window's settings snapshot, so the composer hands the preference and
   // its write down rather than letting the gate read them again.
-  const { fullAccessRiskDialog, requestExecutionModeSelection } =
+  const {
+    confirmExecutionModeSelection,
+    fullAccessRiskDialog,
+    requestExecutionModeSelection,
+    requiresConfirmation: requiresExecutionModeConfirmation,
+  } =
     useExecutionModeSelection({
       applyExecutionMode: applyExecutionModeSelection,
       currentExecutionMode:
@@ -12008,7 +12283,7 @@ function useComposerController(props: ComposerProps) {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ): void => {
@@ -12018,6 +12293,11 @@ function useComposerController(props: ComposerProps) {
 
     setSendError(undefined);
     void props.onSetThreadModelSettings(patch);
+  };
+  const resetCyberAccess = () => {
+    const patch = { cyberAccessProgram: undefined };
+    if (props.launchpad) handleLaunchpadPatch(patch, { keepFocus: true });
+    else handleThreadModelSettingsPatch(patch);
   };
   const {
     tokenMiserEnabled,
@@ -12037,6 +12317,7 @@ function useComposerController(props: ComposerProps) {
     profileReasoningEffort,
     launchpadDiffersFromProfileDefaults,
     supportsFast,
+    fastModeOff,
     speedOptions,
     selectedSpeed,
     selectedServiceTier,
@@ -12062,13 +12343,14 @@ function useComposerController(props: ComposerProps) {
     activeReviewerRecentIndex,
     patchReviewer,
     workspaceLabel,
-    supportsPlanMode,
     supportsSteering,
     supportsInterruptSteer,
     launchpadSubmitting,
     subthreadParentTitle,
     scheduledSendOptions,
     sendButtonDisabled,
+    cyberBlocked,
+    cyberBlocksSubmit,
     scheduleButtonDisabled,
     scheduleAffordanceVisible,
     scheduleToggleVisible,
@@ -12090,23 +12372,15 @@ function useComposerController(props: ComposerProps) {
     launchpadBranchPickerOptions,
     launchpadCodexEnvironmentOptions,
     selectedCodexEnvironment,
-    threadCodexEnvironmentOptions,
+    threadEnvironment,
     threadCodexEnvironmentActions,
     threadCodexEnvironmentPickerOptions,
     selectedThreadCodexAction,
-    currentThreadEnvActionStartingKey,
-    currentThreadEnvActionStarting,
     threadEnvironmentBusy,
     threadEnvironmentValue,
     threadWorkspace,
     showPrAutoDispatchToggle,
-    prAutoDispatchProjectOverride,
-    prAutoDispatchIdleTooltip,
-    prAutoDispatchTooltip,
-    prAutoDispatchProjectMuted,
-    prAutoDispatchProjectAutomation,
-    prMergeBuildWatchDefault,
-    prAutoDispatchIdle,
+    threadAutoFix,
     environmentMenuAction,
     workspaceOpenPath,
     editorApplication,
@@ -12129,11 +12403,11 @@ function useComposerController(props: ComposerProps) {
     openWorkspaceApplication,
     handoffDisabled,
     handoffWorktreeLock,
+    leaveSourceBranchOptions,
     dismissAutocomplete,
     handleAutocompleteKeyDown,
     composerDisabled,
     launchpadMachine,
-    renderLaunchpadMachineChip,
     composerPlaceholder,
     handleComposerChange,
     handleComposerClick,
@@ -12152,13 +12426,63 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
+  useComposerAccessReset();
+
+  function useComposerAccessReset() {
+    useAccessReset(
+      props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
+      selectedModelOption,
+      (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
+        ? currentSettings?.cyberAccessProgram : undefined,
+      props.launchpad || props.onSetThreadModelSettings ? resetCyberAccess : undefined,
+    );
+  }
+
+  // Choosing an environment keeps the command chosen for it before, as
+  // Details › Thread › Environment does.
+  const selectThreadEnvironment = (value: string): Promise<void> => {
+    const environment = threadEnvironment.options.find((candidate) => candidate.id === value);
+    return setThreadCodexEnvironment(
+      value || undefined,
+      resolveEnvironmentActionId(
+        environment,
+        undefined,
+        props.thread?.codexEnvironmentRuntime?.selectedActionIdByEnvironmentId,
+      ),
+    );
+  };
+
+  const { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef } = useComposerReviewStart();
+
+  function useComposerReviewStart() {
+    const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
+      || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
+      || reviewSubmissionUnavailable;
+    const reviewStartLabel = reviewPullRequestsTogether
+      ? "Start combined review"
+      : reviewPullRequestBatch
+        ? `Start ${selectedReviewPullRequests.length} reviews`
+        : "Start review";
+    const reviewStartButtonRef = useReviewCardStart({
+      todoId: reviewSetupTodoId,
+      label: reviewStartLabel,
+      unavailable: reviewStartDisabled || Boolean(futureScheduledDraftSendAt),
+      start: () => {
+        void submitConfiguredReviewComposer();
+      },
+      onReviewSetupChange: props.onReviewSetupChange,
+    });
+    return { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef };
+  }
 
   function useComposerPresentation() {
     // Remote controls use the owner's feature gate/default, never the viewer's.
     // Older owners omit this metadata, so the override control stays hidden.
+    const miserBackend = props.launchpad?.backend ?? props.thread?.source;
     const tokenMiserEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.enabled
-      : props.tokenMiserEnabled;
+      : (miserBackend === "codex" && props.tokenMiserEnabled)
+        || (props.tokenMiserCaptureEnabled && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(miserBackend ?? ""));
     const tokenMiserDefaultEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.defaultEnabled
       : props.tokenMiserDefaultEnabled;
@@ -12171,8 +12495,13 @@ function useComposerController(props: ComposerProps) {
     const activeProviderKey = props.launchpad
       ? navigationLaunchpadProviderKey(props.launchpad)
       : backend?.kind;
-    const modelOptions = backend?.kind === "codex" && props.launchpad
-      ? buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models ?? []
+    const modelOptions = (backend?.kind === "codex" || backend?.kind === "acp:opencode") && props.launchpad
+      ? (
+          buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models
+          ?? (backend.kind === "acp:opencode" && activeProviderKey === "acp:opencode"
+            ? backend.launchpadOptions?.models ?? []
+            : [])
+        )
       : backend?.launchpadOptions?.models ?? [];
     const modelBackend = backend ? {
       ...backend, launchpadOptions: { ...backend.launchpadOptions, models: modelOptions },
@@ -12194,7 +12523,7 @@ function useComposerController(props: ComposerProps) {
       ? `This thread runs on ${threadProviderLabel}. To use another provider, hand it off to a new thread.`
       : undefined;
     const selectedModelOption: BackendModelOption | undefined =
-      modelOptions.find((option) => option.id === currentSettings?.model) ??
+      findModelOption(modelOptions, currentSettings?.model) ??
       (currentSettings?.model
         ? { id: currentSettings.model, label: currentSettings.model }
         : getDefaultModelOption(modelBackend));
@@ -12224,7 +12553,7 @@ function useComposerController(props: ComposerProps) {
         : props.providerModelDefaults?.[activeProviderKey ?? backend.kind]
       : undefined;
     const profileModelOption =
-      modelOptions.find((option) => option.id === profileModelDefaults?.model)
+      findModelOption(modelOptions, profileModelDefaults?.model)
       ?? getDefaultModelOption(modelBackend);
     const profileReasoningOptions = getReasoningEffortsForModel(
       backend,
@@ -12247,24 +12576,15 @@ function useComposerController(props: ComposerProps) {
           && props.launchpad?.reasoningEffort !== profileReasoningEffort
         )
       );
-    const supportsFast =
-      backend?.kind === "codex"
-      && (filesystemFederationTarget?.scope === "remote"
-        ? backend?.codexFastAllowed !== false
-        : props.codexFastAllowed !== false)
-        ? selectedModelOption?.supportsFast ??
-          backend.launchpadOptions?.supportsFastMode ??
-          false
-        : false;
-    const speedOptions = backend?.kind === "codex"
-      ? codexSpeedOptions(
-          selectedModelOption,
-          filesystemFederationTarget?.scope === "remote"
-            ? backend.codexFastAllowed !== false
-            : props.codexFastAllowed !== false,
-          supportsFast,
-        )
+    const fastAllowed = filesystemFederationTarget?.scope === "remote"
+      ? backend?.codexFastAllowed !== false
+      : props.codexFastAllowed !== false;
+    const fastTiers = backend?.kind === "codex"
+      ? codexSpeedOptions(selectedModelOption, true, backend.launchpadOptions?.supportsFastMode)
       : [];
+    const fastModeOff = !fastAllowed && fastTiers.length > 1;
+    const speedOptions = fastModeOff ? FAST_MODE_OFF.options : fastTiers;
+    const supportsFast = speedOptions.includes("fast");
     const selectedSpeed = selectedCodexSpeed(currentSettings ?? {});
     const selectedServiceTier =
       currentSettings?.serviceTier ?? backend?.launchpadOptions?.serviceTiers?.[0];
@@ -12285,19 +12605,27 @@ function useComposerController(props: ComposerProps) {
       [providerOptions],
     );
     // A new chat's Model menu offers the chosen provider's models only.
-    const launchpadModelScope = props.launchpad && backend?.kind === "codex"
+    const launchpadModelScope = props.launchpad
+      && (backend?.kind === "codex" || backend?.kind === "acp:opencode")
       ? { model: selectedModelOption?.id ?? props.launchpad.model }
       : undefined;
     const scopedCodexProviderId = backend?.kind === "codex"
       ? codexProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
       : undefined;
+    const scopedOpenCodeProviderId = backend?.kind === "acp:opencode"
+      ? openCodeProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
+      : undefined;
     const modelMenuFootnote = [
       threadModelMenuFootnote,
       scopedCodexProviderId
-        ? codexModelProviderCatalogNote(
+        ? modelProviderCatalogNote(
             backend?.codexModelProviders?.find((state) => state.id === scopedCodexProviderId),
           )
-        : undefined,
+        : scopedOpenCodeProviderId
+          ? modelProviderCatalogNote(
+              backend?.openCodeModelProviders?.find((state) => state.id === scopedOpenCodeProviderId),
+            )
+          : undefined,
     ].filter(Boolean).join(" ") || undefined;
     // Backends we can hand a review to. `reviewRunner` doubles as the feature
     // probe for reviewer overrides: an instance that predates them never sets
@@ -12390,29 +12718,55 @@ function useComposerController(props: ComposerProps) {
     // A remembered combination is only offered while it still resolves against
     // the owner's current catalog. Recents are disposable, so a dead row is
     // noise rather than a preference worth preserving.
-    const resolvableReviewerRecents = reviewerRecents.filter((recent) => {
-      const summary = reviewerBackendOptions.find(
-        (candidate) => candidate.kind === recent.backend,
-      );
-      if (!summary) {
-        return false;
+    const resolvableReviewerRecents = (() => {
+      const seen = new Set<string>();
+      const rows: ModelSettingsRecent[] = [];
+      for (const recent of reviewerRecents) {
+        const summary = reviewerBackendOptions.find(
+          (candidate) => candidate.kind === recent.backend,
+        );
+        if (!summary) {
+          continue;
+        }
+        const resolvedModel = recent.model
+          ? findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model)
+          : undefined;
+        if (recent.model && !resolvedModel) {
+          continue;
+        }
+        const key = JSON.stringify([
+          recent.backend,
+          resolvedModel?.id ?? recent.model ?? "",
+          recent.reasoningEffort ?? "",
+        ]);
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        rows.push(recent);
       }
-      return (
-        !recent.model
-        || (summary.launchpadOptions?.models ?? []).some(
-          (model) => model.id === recent.model,
-        )
-      );
-    });
-    // Identity is the list position, not the rendered label: the store dedupes
-    // on a wider tuple than the label shows, so two distinct entries can format
-    // identically.
-    const activeReviewerRecentIndex = resolvableReviewerRecents.findIndex(
-      (recent) =>
-        recent.backend === reviewConfig?.reviewer?.backend
-        && recent.model === reviewConfig?.reviewer?.model
-        && recent.reasoningEffort === reviewConfig?.reviewer?.reasoningEffort,
-    );
+      return rows;
+    })();
+    // Match by resolved model id so a bare Claude id and its Default-window
+    // variant stay highlighted after deduplication.
+    const activeReviewer = reviewConfig?.reviewer;
+    const activeReviewerBackend = activeReviewer
+      ? reviewerBackendOptions.find((candidate) => candidate.kind === activeReviewer.backend)
+      : undefined;
+    const activeReviewerModels = activeReviewerBackend?.launchpadOptions?.models ?? [];
+    const activeReviewerModelId = activeReviewer?.model
+      ? (findOfferedModelOption(activeReviewerModels, activeReviewer.model)?.id ?? activeReviewer.model)
+      : "";
+    const activeReviewerRecentIndex = activeReviewer
+      ? resolvableReviewerRecents.findIndex((recent) => {
+          if (recent.backend !== activeReviewer.backend) return false;
+          const recentModelId = recent.model
+            ? (findOfferedModelOption(activeReviewerModels, recent.model)?.id ?? recent.model)
+            : "";
+          return recentModelId === activeReviewerModelId
+            && (recent.reasoningEffort ?? "") === (activeReviewer.reasoningEffort ?? "");
+        })
+      : -1;
 
     const patchReviewer = (
       build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,
@@ -12429,8 +12783,6 @@ function useComposerController(props: ComposerProps) {
       setSendError(undefined);
     };
     const workspaceLabel = formatThreadWorkspaceLabel(props.thread);
-    // Claude maps Plan to its own read-only plan permission mode.
-    const supportsPlanMode = PLAN_MODE_BACKENDS.has(props.launchpad?.backend ?? props.thread?.source ?? "");
     const supportsSteering =
       Boolean(backend?.capabilities.steerTurn) &&
       selectedModelOption?.supportsSteering !== false;
@@ -12502,7 +12854,18 @@ function useComposerController(props: ComposerProps) {
         label: option.label,
       })),
     ];
+    const cyberBlocked = (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && (
+      isRetiredDaybreakAlias(currentSettings?.model)
+      || (currentSettings?.cyberAccessProgram !== undefined
+        && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
+    );
+    // Only recognized commands that dispatch no chat turn can bypass admission.
+    // Unknown slash-prefixed text still goes to the model.
+    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || mcpInventoryDetail
+      || forkCommand || draftOpensCodeReviewPanel || (parsedReviewCommand && isBareReviewCommand);
+    const cyberBlocksSubmit = cyberBlocked && !commandWithoutTurn;
     const sendBlocked =
+      cyberBlocksSubmit ||
       forking ||
       preparingSend ||
       preparingImages ||
@@ -12522,7 +12885,7 @@ function useComposerController(props: ComposerProps) {
       (nothingToSend && dictation.phase !== "listening" && dictation.phase !== "finishing");
     // A scheduled send would leave without the transcript.
     const scheduleButtonDisabled =
-      sendBlocked ||
+      cyberBlocked || sendBlocked ||
       nothingToSend ||
       dictation.phase !== "idle" ||
       launchpadSubmitting ||
@@ -12611,7 +12974,7 @@ function useComposerController(props: ComposerProps) {
     // sibling, so the button is where it gets named.
     const submitButtonSteerHint =
       submitButtonLabel === "Queue" && Boolean(activeTurnId) && supportsSteering;
-    const submitTooltip = useQueueSteerTooltip(submitButtonSteerHint);
+    const submitTooltip = useQueueSteerTooltip(submitButtonSteerHint, submitButtonLabel);
     // Mid-turn the send menu also names how this message can meet the running
     // turn. Steer stays listed where the provider or model cannot do it,
     // dimmed with the reason, so the menu explains the gap. Interrupt is
@@ -12662,186 +13025,59 @@ function useComposerController(props: ComposerProps) {
           : [],
       [props.launchpad, props.directory],
     );
-    const launchpadBranchStatusError =
-      props.launchpad?.directoryKind === "directory" &&
-      !isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey) &&
-      props.directory?.gitStatus?.syncState === "status-unavailable"
-        ? props.directory.gitStatus.statusUnavailableReason ??
-          "Git did not return branch information."
-        : undefined;
-    const launchpadBranchStatusDirectoryKey = props.launchpad?.directoryKey;
-    const launchpadBranchStatusDirectoryLabel = props.launchpad?.directoryLabel;
-    const showLaunchpadBranchStatusNotice = props.onShowNotice;
-    useEffect(() => {
-      if (
-        !launchpadBranchStatusError ||
-        !launchpadBranchStatusDirectoryKey ||
-        !launchpadBranchStatusDirectoryLabel ||
-        !showLaunchpadBranchStatusNotice
-      ) {
-        return;
-      }
-
-      showLaunchpadBranchStatusNotice({
-        autoDismiss: false,
-        id: `launchpad-branches-unavailable:${launchpadBranchStatusDirectoryKey}:${launchpadBranchStatusError}`,
-        title: "Branches unavailable",
-        message: `PwrAgent couldn't load branches for ${launchpadBranchStatusDirectoryLabel}.`,
-        detail: launchpadBranchStatusError,
-        tone: "warning",
-      });
-    }, [
-      launchpadBranchStatusError,
-      launchpadBranchStatusDirectoryKey,
-      launchpadBranchStatusDirectoryLabel,
-      showLaunchpadBranchStatusNotice,
-    ]);
     const launchpadCodexEnvironmentOptions =
       props.launchpad?.codexEnvironmentOptions ?? [];
     const selectedCodexEnvironment = launchpadCodexEnvironmentOptions.find(
       (environment) => environment.id === props.launchpad?.codexEnvironmentId,
     );
-    const threadCodexEnvironmentOptions =
-      props.thread?.codexEnvironmentOptions ?? [];
-    const selectedThreadCodexEnvironmentOption = threadCodexEnvironmentOptions.find(
-      (environment) =>
-        environment.id === props.thread?.codexEnvironmentRuntime?.environmentId,
-    );
-    const runtimeThreadCodexEnvironmentActions =
-      props.thread?.codexEnvironmentRuntime?.actions ?? [];
-    const threadCodexEnvironmentActions =
-      runtimeThreadCodexEnvironmentActions.length > 0
-        ? runtimeThreadCodexEnvironmentActions
-        : selectedThreadCodexEnvironmentOption?.actions ?? [];
-    const selectedThreadCodexEnvironmentForAction =
-      selectedThreadCodexEnvironmentOption ??
-      (props.thread?.codexEnvironmentRuntime?.environmentId
-        ? {
-            id: props.thread.codexEnvironmentRuntime.environmentId,
-            name: props.thread.codexEnvironmentRuntime.environmentName
-              ?? props.thread.codexEnvironmentRuntime.environmentId,
-            sourcePath: props.thread.codexEnvironmentRuntime.sourcePath ?? "",
-            actions: threadCodexEnvironmentActions,
-          }
-        : undefined);
     // The picker lists the environments discovered in the thread's workspace,
-    // plus the one its runtime has selected when that one is not among them.
-    // A deleted worktree, or a checkout without `.codex/environments/`, reports
-    // no options while the runtime keeps its environment and commands; without
-    // this the Run chip stayed and nothing said which environment it ran.
-    const threadCodexEnvironmentPickerOptions =
-      selectedThreadCodexEnvironmentForAction && !selectedThreadCodexEnvironmentOption
-        ? [...threadCodexEnvironmentOptions, selectedThreadCodexEnvironmentForAction]
-        : threadCodexEnvironmentOptions;
-    const selectedThreadCodexActionId = resolveSelectedCodexEnvironmentActionId({
-      environment: selectedThreadCodexEnvironmentForAction,
-      actionId:
-        props.thread?.codexEnvironmentRuntime?.environmentId
-          ? props.thread.codexEnvironmentRuntime.selectedActionIdByEnvironmentId?.[
-              props.thread.codexEnvironmentRuntime.environmentId
-            ]
-          : undefined,
-      actionIdByEnvironmentId:
-        props.thread?.codexEnvironmentRuntime?.selectedActionIdByEnvironmentId,
+    // plus the one its runtime has selected when that one is not among them:
+    // a deleted worktree, or a checkout without `.codex/environments/`,
+    // reports no options while the runtime keeps its environment and
+    // commands. Details › Thread › Environment reads this same model.
+    const threadEnvironment = deriveThreadEnvironmentModel({
+      codexEnvironmentOptions:
+        props.thread?.codexEnvironmentOptions ?? preview?.codexEnvironmentOptions,
+      codexEnvironmentRuntime: controlRuntime,
     });
-    const selectedThreadCodexAction =
-      threadCodexEnvironmentActions.find(
-        (action) => action.id === selectedThreadCodexActionId,
-      ) ?? threadCodexEnvironmentActions[0];
-    const currentThreadEnvActionStartingKey =
-      props.thread && selectedThreadCodexAction
-        ? {
-            actionId: selectedThreadCodexAction.id,
-            backend: props.thread.source,
-            threadId: props.thread.id,
-          }
-        : undefined;
-    const currentThreadEnvActionStarting = sameThreadEnvActionStartingKey(
-      threadEnvActionStarting,
-      currentThreadEnvActionStartingKey,
-    );
+    const threadCodexEnvironmentPickerOptions = threadEnvironment.options;
+    const threadCodexEnvironmentActions = threadEnvironment.actions;
+    const selectedThreadCodexAction = threadEnvironment.selectedAction;
     // The Environment chip is busy while a selection is in flight here, and
     // while any setup run streams for this thread. Main records the runtime
     // only after setup exits, so without this the chip keeps reading the old
     // value (often "No environment") and stays clickable beside a running
     // setup row. The stream also covers a run this composer did not start,
     // such as setup still finishing for a thread whose launch just created it.
-    const threadRuntimeEnvironmentId =
-      props.thread?.codexEnvironmentRuntime?.environmentId;
-    const threadEnvSelectingSettled =
-      threadEnvSelecting?.applied === true
-      && (
-        threadRuntimeEnvironmentId === threadEnvSelecting.environmentId
-        || threadRuntimeEnvironmentId !== threadEnvSelecting.previousEnvironmentId
-      );
-    const currentThreadEnvSelecting =
-      props.thread
-      && threadEnvSelecting?.backend === props.thread.source
-      && threadEnvSelecting.threadId === props.thread.id
-      && !threadEnvSelectingSettled
-        ? threadEnvSelecting
-        : undefined;
-    const runningThreadEnvSetup =
-      props.thread
-      && props.environmentSetup?.phase === "setup"
-      && props.environmentSetup.status === "running"
-        ? props.environmentSetup
-        : undefined;
-    const threadEnvironmentBusy = Boolean(
-      (currentThreadEnvSelecting && !currentThreadEnvSelecting.applied)
-      || runningThreadEnvSetup,
-    );
-    const threadEnvironmentValue = currentThreadEnvSelecting
-      ? currentThreadEnvSelecting.environmentId ?? ""
-      : runningThreadEnvSetup?.environmentId
-        ?? props.thread?.codexEnvironmentRuntime?.environmentId
-        ?? "";
+    const threadEnvironmentChoice = props.thread
+      ? deriveEnvironmentChoice({
+          thread: props.thread,
+          selection: threadEnvSelecting,
+          runtimeEnvironmentId: props.thread.codexEnvironmentRuntime?.environmentId,
+          currentEnvironmentId: controlRuntime?.environmentId,
+          runningSetup:
+            props.environmentSetup?.phase === "setup"
+            && props.environmentSetup.status === "running"
+              ? props.environmentSetup
+              : undefined,
+        })
+      : undefined;
+    const threadEnvironmentBusy = threadEnvironmentChoice?.busy ?? false;
+    const threadEnvironmentValue = threadEnvironmentChoice?.environmentId ?? "";
     const threadWorkspace = props.thread ? getThreadWorkspace(props.thread) : undefined;
     const showPrAutoDispatchToggle = Boolean(
-      props.thread && getPrimaryWorkspaceRepository(props.thread),
+      props.thread && (getPrimaryWorkspaceRepository(props.thread) || preview?.primaryGitRepository),
     );
-    const hasAttachedPullRequest = props.thread
-      ? hasPrimaryWorkspacePullRequest(props.thread)
-      : false;
-    // A project's Forge Automation can only narrow Auto-fix. It mutes the
-    // control and explains itself; the thread's own value is left alone. A
-    // peer's thread is governed by its owner's projects, which this window
-    // does not hold, so a local project of the same path must not claim it.
-    const prAutoDispatchProject = props.thread && showPrAutoDispatchToggle && !props.thread.federation
-      ? findThreadProjectDirectory(props.thread, props.directories)
+    // The same Auto-fix control as the PR row in Details › Thread.
+    const threadAutoFix = props.thread && showPrAutoDispatchToggle
+      ? deriveThreadAutoFix(props.thread, {
+          backgroundPrPollingEnabled,
+          prAutoDispatchAllowed,
+          watchMergeBuildsDefault: props.watchMergeBuildsDefault,
+          directories: props.directories,
+          onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
+        })
       : undefined;
-    const prAutoDispatchProjectOverride = prAutoDispatchProject
-      ? describeProjectAutoFixOverride(prAutoDispatchProject.forgeAutomation, prAutoDispatchProject.label)
-      : undefined;
-    // On, but every PR it could repair has merged or closed.
-    const prAutoDispatchIdleTooltip = props.thread?.prAutoDispatchEnabled
-      ? describeEndedPullRequestAutoFix(props.thread)
-      : undefined;
-    const prAutoDispatchTooltip = !backgroundPrPollingEnabled
-      ? "Auto-fix PR paused — turn on background PR polling in Settings"
-      : !prAutoDispatchAllowed
-        ? "Auto-fix PR disabled globally — allow it in Git settings"
-        : prAutoDispatchProjectOverride?.muted
-          ? prAutoDispatchProjectOverride.tooltip
-          : prAutoDispatchIdleTooltip
-            ? prAutoDispatchIdleTooltip
-            : prAutoDispatchProjectOverride
-              ? prAutoDispatchProjectOverride.tooltip
-              : hasAttachedPullRequest
-            ? "Auto-fix PR — starts a repair turn when a new push fails CI or hits a merge conflict. To hear about a pass or a re-run, ask the agent to watch CI."
-            : "Auto-fix PR — starts when a PR for this workspace is linked";
-    // Watch Merge Build's default: the project's Forge Automation beats the
-    // Git setting either way.
-    const prMergeBuildWatchDefault = projectWatchesMergeBuilds(
-      prAutoDispatchProject?.forgeAutomation,
-      props.watchMergeBuildsDefault ?? DEFAULT_WATCH_MERGE_BUILDS,
-    );
-    const prAutoDispatchProjectMuted = Boolean(
-      prAutoDispatchAvailable && prAutoDispatchProjectOverride?.muted,
-    );
-    const prAutoDispatchIdle = Boolean(
-      prAutoDispatchAvailable && !prAutoDispatchProjectMuted && prAutoDispatchIdleTooltip,
-    );
     // Environments are edited on the machine that runs them, so a peer's
     // thread or a remote execution workspace gets no editor here.
     const environmentEditPath =
@@ -12952,11 +13188,30 @@ function useComposerController(props: ComposerProps) {
       && !sourceWorktreeIsExternal
       && (handoffDialog === "worktree-to-local"
         || (fromWorktreeToNew && localHandoffStrategy !== "fresh-from-base")));
+    // Every handoff out of a worktree reads it, so one created outside
+    // PwrAgent still offers the branches it was on; only archiving shows a lock.
+    const handoffLeavesWorktree = threadWorkspace?.mode === "worktree"
+      && (handoffDialog === "worktree-to-local" || fromWorktreeToNew);
     const handoffWorktreeLock = useHandoffWorktreeLock({
       desktopApi: props.desktopApi,
       thread: props.thread,
-      worktreePath: handoffArchivesSource ? threadWorkspace?.sourcePath : undefined,
+      worktreePath: handoffLeavesWorktree ? threadWorkspace?.sourcePath : undefined,
+      archives: handoffArchivesSource,
     });
+    // Only while its picker shows: every directory refresh would otherwise
+    // walk the whole branch list in every mounted composer.
+    const showsLeaveSourcePicker = fromWorktreeToNew && localHandoffStrategy === "move-branch";
+    const leaveSourceBranchOptions = useMemo(
+      () =>
+        showsLeaveSourcePicker
+          ? buildLeaveSourceWorktreeBranchPickerOptions({
+            currentBranch: sourceBranch,
+            directory: props.directory,
+            recentBranches: handoffWorktreeLock.recentBranches,
+          })
+          : [],
+      [showsLeaveSourcePicker, sourceBranch, props.directory, handoffWorktreeLock.recentBranches],
+    );
     const openHandoffDialog = (
       direction: HandoffThreadWorkspaceRequest["direction"]
     ): void => {
@@ -12973,11 +13228,35 @@ function useComposerController(props: ComposerProps) {
       if (direction === "local-to-worktree" || direction === "worktree-to-worktree") {
         setLocalHandoffStrategy("detached-changes");
         setLeaveLocalBranch(branchOptions[0] ?? "");
+        setLeaveSourceBranch("HEAD");
         setNewLocalBranch(buildHandoffBranchSuggestion(sourceBranch));
         setFreshBaseRef("");
         setFreshBranchName("");
       }
     };
+    // A request answers once, and only while the menu it came from would
+    // have offered it; a stale or refused one opens nothing.
+    const handledHandoffRequestRef = useRef(props.workspaceHandoffRequest?.id);
+    const workspaceHandoffRequest = props.workspaceHandoffRequest;
+    const handoffRequestAllowed = workspaceHandoffRequest?.direction === "to-project"
+      ? canMoveThreadProject
+      : canHandoffThreadWorkspace;
+    useEffect(() => {
+      if (!workspaceHandoffRequest
+        || handledHandoffRequestRef.current === workspaceHandoffRequest.id) return;
+      handledHandoffRequestRef.current = workspaceHandoffRequest.id;
+      if (handoffRequestAllowed) openHandoffDialog(workspaceHandoffRequest.direction);
+      // openHandoffDialog is rebuilt every render; the request id gates this.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [workspaceHandoffRequest, handoffRequestAllowed]);
+    const onWorkspaceHandoffAvailabilityChange = props.onWorkspaceHandoffAvailabilityChange;
+    useEffect(() => {
+      onWorkspaceHandoffAvailabilityChange?.({
+        project: canMoveThreadProject,
+        workspace: canHandoffThreadWorkspace,
+      });
+    }, [canHandoffThreadWorkspace, canMoveThreadProject, onWorkspaceHandoffAvailabilityChange]);
+    useEffect(() => () => onWorkspaceHandoffAvailabilityChange?.(undefined), [onWorkspaceHandoffAvailabilityChange]);
     const handoffDialogRef = useModalDialog({
       open: Boolean(handoffDialog && threadWorkspace),
       onClose: () => {
@@ -13020,6 +13299,9 @@ function useComposerController(props: ComposerProps) {
           sourceBranch,
           ...(handoffDialog === "local-to-worktree" && handoffStrategy === "move-branch"
             ? { leaveLocalBranch: leaveLocalBranch || undefined }
+            : {}),
+          ...(fromWorktreeToNew && handoffStrategy === "move-branch"
+            ? { leaveSourceBranch: leaveSourceBranch || "HEAD" }
             : {}),
           ...(toNewWorktree && handoffStrategy === "new-branch"
             ? { newBranchName: (freshFromBase ? freshBranchName.trim() : newLocalBranch) || undefined }
@@ -13088,7 +13370,26 @@ function useComposerController(props: ComposerProps) {
       (toNewWorktree &&
         localHandoffStrategy === "fresh-from-base" && !freshBaseRef.trim());
 
-    const commitActiveAutocomplete = (): void => {
+    const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
+      // A saved prompt only fills the draft, whatever its name: one called
+      // `compact` must not compact the thread, which is matched by name.
+      if (command.promptBody !== undefined) return undefined;
+      if (runOpensReviewPanel(command)) {
+        return enterReviewComposer;
+      }
+      if (isComposerCompactSuggestion(command, compactCommand)) {
+        return submitCompactThread;
+      }
+      if (command.id === "codex-mcp") {
+        return () => showMcpInventory("toolsAndAuthOnly");
+      }
+      if (command.id === "codex-mcp-verbose") {
+        return () => showMcpInventory("full");
+      }
+      return undefined;
+    };
+
+    const commitActiveAutocomplete = (key: string): void => {
       if (autocompleteKind === "skills") {
         const active = filteredSkills[activeSkillIndex] ?? filteredSkills[0];
         if (active) applySkill(active);
@@ -13133,62 +13434,20 @@ function useComposerController(props: ComposerProps) {
         return;
       }
 
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      const exactSlashCommand = currentSlashText
-        ? filteredSlashCommands.find((command) =>
-            slashCommandMatchesText(command, currentSlashText)
-          )
-        : undefined;
-      applySlashCommand(
-        exactSlashCommand ??
-          filteredSlashCommands[activeSlashIndex] ??
-          filteredSlashCommands[0]!
-      );
-    };
-
-    const runSlashCommand = (command: SlashCommandSuggestion): boolean => {
-      if (runOpensReviewPanel(command)) {
-        enterReviewComposer();
-        return true;
+      const command = filteredSlashCommands[activeSlashIndex];
+      if (!command) return;
+      const action = key === "Enter" ? immediateSlashAction(command) : undefined;
+      if (action) {
+        // A description-only hit is visible for discovery. Bare "/" and any
+        // name or alias prefix, or an explicit choice in this listbox, run it.
+        const typedNamePrefix = slashTrigger
+          && slashCommandMatchesText(command, `/${slashTrigger.query.toLowerCase()}`, "prefix");
+        if (selectedSlashIndex >= 0 || typedNamePrefix) {
+          void action();
+        }
+        return;
       }
-
-      if (isComposerCompactSuggestion(command, compactCommand)) {
-        void submitCompactThread();
-        return true;
-      }
-
-      if (command.id === "codex-mcp") {
-        showMcpInventory("toolsAndAuthOnly");
-        return true;
-      }
-
-      if (command.id === "codex-mcp-verbose") {
-        showMcpInventory("full");
-        return true;
-      }
-
-      return false;
-    };
-
-    const getActiveSlashCommand = (): SlashCommandSuggestion | undefined => {
-      if (autocompleteKind !== "slash") {
-        return undefined;
-      }
-
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      return (
-        (currentSlashText
-          ? filteredSlashCommands.find((candidate) =>
-              slashCommandMatchesText(candidate, currentSlashText)
-            )
-          : undefined) ??
-        filteredSlashCommands[activeSlashIndex] ??
-        filteredSlashCommands[0]
-      );
+      applySlashCommand(command);
     };
 
     const restoreDeletedSkillToken = (
@@ -13218,20 +13477,34 @@ function useComposerController(props: ComposerProps) {
       return true;
     };
 
+    const dismissableHashReferenceStart = autocompleteKind === "hash-references"
+      ? hashReferenceTrigger?.start
+      : undefined;
+    const dismissHashReferenceAt = hashReferenceDismissal.dismiss;
     const dismissAutocomplete = useCallback((restoreFocus = false): void => {
       if (!autocompleteKey) {
         return;
       }
-      setDismissedAutocompleteKey(autocompleteKey);
+      if (dismissableHashReferenceStart !== undefined) {
+        dismissHashReferenceAt(dismissableHashReferenceStart);
+      } else {
+        setDismissedAutocompleteKey(autocompleteKey);
+      }
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
-      setActiveHashReferenceIndex(0);
+      clearHashReferenceSelection();
       emojiAutocomplete.setActiveIndex(0);
       if (restoreFocus) {
         requestAnimationFrame(() => inputRef.current?.focus());
       }
-    }, [autocompleteKey, emojiAutocomplete.setActiveIndex]);
+    }, [
+      autocompleteKey,
+      clearHashReferenceSelection,
+      dismissHashReferenceAt,
+      dismissableHashReferenceStart,
+      emojiAutocomplete.setActiveIndex,
+    ]);
 
     const handleAutocompleteKeyDown = (
       event: ReactKeyboardEvent<HTMLElement>,
@@ -13268,9 +13541,9 @@ function useComposerController(props: ComposerProps) {
         } else if (autocompleteKind === "emoji") {
           emojiAutocomplete.setActiveIndex(updater);
         } else if (autocompleteKind === "hash-references") {
-          setActiveHashReferenceIndex(updater);
+          selectHashReferenceOption(updater(activeHashReferenceIndex));
         } else {
-          setActiveSlashIndex(updater);
+          setSelectedSlashId(filteredSlashCommands[updater(activeSlashIndex)]?.id);
         }
       };
 
@@ -13330,17 +13603,7 @@ function useComposerController(props: ComposerProps) {
           return;
         }
         event.preventDefault();
-        const slashCommand =
-          event.key === "Enter" && autocompleteKind === "slash"
-            ? getActiveSlashCommand()
-            : undefined;
-        if (
-          slashCommand &&
-          runSlashCommand(slashCommand)
-        ) {
-          return;
-        }
-        commitActiveAutocomplete();
+        commitActiveAutocomplete(event.key);
       }
     };
 
@@ -13366,9 +13629,6 @@ function useComposerController(props: ComposerProps) {
     // durable text and attachments while federation reconnects.
     const composerDisabled = false;
     const launchpadMachine = props.launchpadMachine;
-    const launchpadMachineChipHost = props.launchpadMachineChipHost;
-    const renderLaunchpadMachineChip = (chip: ReactNode): ReactNode =>
-      launchpadMachineChipHost ? createPortal(chip, launchpadMachineChipHost) : chip;
     const launchpadRemoteMachineLabel = launchpadMachine?.currentInstanceId
       ? launchpadMachine.targets.find(
         (target) => target.instanceId === launchpadMachine.currentInstanceId,
@@ -13430,21 +13690,7 @@ function useComposerController(props: ComposerProps) {
             })()
           : undefined;
       const storedSkillTokens = nextSkillTokens ?? skillTokens;
-      const preserveRecoveryCycle =
-        !recoveringDraftRef.current &&
-        recoveryCycleRef.current?.candidates.some(
-          (candidate) =>
-            getComposerDraftSnapshotSignature(candidate) ===
-            getComposerDraftSnapshotSignature({
-              draft: nextDraft,
-              editorDocument: metadata?.editorDocument,
-              imageAttachments,
-              fileAttachments,
-              skillTokens: storedSkillTokens,
-            }),
-        ) === true;
-
-      updateVisibleDraft(nextDraft, nextSkillTokens, { preserveRecoveryCycle });
+      updateVisibleDraft(nextDraft, nextSkillTokens);
       setEditorDocument(metadata?.editorDocument);
       saveComposerDraftSnapshot(composerScopeKey, {
         draft: nextDraft,
@@ -13464,7 +13710,7 @@ function useComposerController(props: ComposerProps) {
     };
     const handleComposerClick = (): void => {
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
       emojiAutocomplete.setActiveIndex(0);
     };
@@ -13479,6 +13725,30 @@ function useComposerController(props: ComposerProps) {
       ) {
         return;
       }
+
+      // The `/` picker's arrows switch tabs before anything else reads them,
+      // and an empty tab keeps Enter from sending the bare `/`.
+      if (autocompleteKind === "slash") {
+        const action = slashPickerKeyAction({
+          event,
+          query: slashTrigger?.query ?? "",
+          atEnd: (inputRef.current?.selectionEnd ?? draft.length)
+            >= (inputRef.current?.value ?? draft).length,
+          tab: slashPicker.tab,
+          tabHasOptions: hasAutocompleteOptions,
+        });
+        if (action) {
+          event.preventDefault();
+          if (action.type === "switch") {
+            slashPicker.setChosenTab(action.tab);
+            setSelectedSlashId(undefined);
+          }
+          return;
+        }
+      }
+
+      // A picked prompt's {{fields}}: Tab and Shift+Tab move between them.
+      if (!autocompleteKind && inputRef.current && slashPicker.fields.claimKey(event, inputRef.current)) return;
 
       // An open autocomplete keeps Enter and Escape for its own options.
       if (
@@ -13505,8 +13775,9 @@ function useComposerController(props: ComposerProps) {
           fileAttachments.length > 0;
         const recoveryCycle = recoveryCycleRef.current;
         const liveSelectionAtStart =
-          (inputRef.current?.selectionStart ?? 0) === 0 &&
-          (inputRef.current?.selectionEnd ?? 0) === 0;
+          inputRef.current?.isSelectionAtStart
+          ?? ((inputRef.current?.selectionStart ?? 0) === 0
+            && (inputRef.current?.selectionEnd ?? 0) === 0);
         const canCycleActiveRecovery =
           recoveryCycle?.scopeKey === composerScopeKey && liveSelectionAtStart;
         if (recoveryCycle && !canCycleActiveRecovery) {
@@ -13614,8 +13885,22 @@ function useComposerController(props: ComposerProps) {
 
     const composerErrorEntries: readonly ComposerErrorEntry[] = [
       ...(goalControls.error ? [goalControls.error] : []),
-      { id: "skills", label: "Couldn't load skills", message: props.skillError },
-      { id: "launchpad", label: "Couldn't start thread", message: props.launchpadError },
+      {
+        id: "skills",
+        label: "Couldn't load skills",
+        message: props.skillError,
+        onDismiss: props.onClearSkillError,
+      },
+      {
+        id: "launchpad",
+        label: parseUnavailableModelError(props.launchpadError) ? "Model unavailable" : "Couldn't start thread",
+        message: formatComposerUnavailableModelError(
+          props.launchpadError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          false,
+        ),
+        onDismiss: props.onClearLaunchpadError,
+      },
       {
         id: "launchpad-configuration",
         label: "Couldn't load thread settings",
@@ -13628,12 +13913,35 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "action",
-        label: "Action failed",
-        message: sendError,
-        occurrence: sendErrorState.occurrence,
+        label: parseUnavailableModelError(sendError) ? "Model unavailable" : "Action failed",
+        message: formatComposerUnavailableModelError(
+          sendError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
+        occurrence: sendErrorState?.occurrence,
+        onDismiss: clearSendError,
+      },
+      {
+        // The no-speech notice is not a failure; the dictation feedback
+        // row shows it and it leaves on its own.
+        id: "dictation",
+        label: "Dictation failed",
+        message: dictation.error === NO_SPEECH_NOTICE ? undefined : dictation.error,
+        onDismiss: dictation.dismissError,
       },
       {
         id: "environment",
+        label: "Environment error",
+        message: environmentError?.message,
+        occurrence: environmentError?.occurrence,
+        onDismiss: clearEnvironmentError,
+      },
+      {
+        // The thread's failed environment choice, from this composer or
+        // Details › Thread › Environment. Its own entry, so a Run command's
+        // failure neither hides it nor dismisses it.
+        id: "environment-selection",
         label: "Environment error",
         // A failed setup command rejects `setCodexThreadEnvironment`, and the
         // setup row already shows that failure with its full output: one
@@ -13644,15 +13952,30 @@ function useComposerController(props: ComposerProps) {
         // is the only report and stays.
         message:
           environmentSetup?.status === "failed"
-          && environmentError?.selectedEnvironmentId !== undefined
-          && environmentError.selectedEnvironmentId === environmentSetup.environmentId
+          && threadEnvFailure?.environmentId !== undefined
+          && threadEnvFailure.environmentId === environmentSetup.environmentId
             ? undefined
-            : environmentError?.message,
+            : threadEnvFailure?.message,
+        occurrence: threadEnvFailure?.occurrence,
+        onDismiss: () => {
+          if (props.thread && threadEnvFailure) {
+            threadEnvSelections.dismiss(props.thread, threadEnvFailure);
+          }
+        },
       },
-      { id: "agent-thread", label: "Couldn't change agent", message: agentThreadError },
       {
-        id: "job-monitor-creation", label: "Couldn't change Job Monitors",
-        message: jobMonitorCreationError?.scopeKey === composerScopeKey ? jobMonitorCreationError?.message : undefined,
+        id: "agent-thread",
+        label: "Couldn't change agent",
+        message: agentThreadErrorState?.message,
+        occurrence: agentThreadErrorState?.occurrence,
+        onDismiss: clearAgentThreadError,
+      },
+      {
+        id: "job-monitor-creation",
+        label: "Couldn't change Job Monitors",
+        message: jobMonitorCreationErrorState?.message,
+        occurrence: jobMonitorCreationErrorState?.occurrence,
+        onDismiss: clearJobMonitorCreationError,
       },
       {
         id: "agent-change",
@@ -13660,11 +13983,37 @@ function useComposerController(props: ComposerProps) {
         message: props.thread?.agentChange?.error
           ? formatAgentChangeStatus(props.thread.agentChange)
           : undefined,
+        occurrence: props.thread?.agentChange?.requestedAt,
       },
-      { id: "open-application", label: "Couldn't open application", message: applicationOpenError },
-      { id: "execution-mode", label: "Couldn't change access", message: props.setExecutionModeError },
-      { id: "model-settings", label: "Couldn't change model settings", message: props.threadModelSettingsError },
-      { id: "add-directory", label: "Couldn't add directory", message: props.pickDirectoryError },
+      {
+        id: "open-application",
+        label: "Couldn't open application",
+        message: applicationOpenErrorState?.message,
+        occurrence: applicationOpenErrorState?.occurrence,
+        onDismiss: clearApplicationOpenError,
+      },
+      {
+        id: "execution-mode",
+        label: "Couldn't change access",
+        message: props.setExecutionModeError,
+        onDismiss: props.onClearExecutionModeError,
+      },
+      {
+        id: "model-settings",
+        label: parseUnavailableModelError(props.threadModelSettingsError) ? "Model unavailable" : "Couldn't change model settings",
+        message: formatComposerUnavailableModelError(
+          props.threadModelSettingsError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
+        onDismiss: props.onClearThreadModelSettingsError,
+      },
+      {
+        id: "add-directory",
+        label: "Couldn't add directory",
+        message: props.pickDirectoryError,
+        onDismiss: props.onClearPickDirectoryError,
+      },
     ];
     return {
       tokenMiserEnabled,
@@ -13684,6 +14033,7 @@ function useComposerController(props: ComposerProps) {
       profileReasoningEffort,
       launchpadDiffersFromProfileDefaults,
       supportsFast,
+      fastModeOff,
       speedOptions,
       selectedSpeed,
       selectedServiceTier,
@@ -13709,13 +14059,14 @@ function useComposerController(props: ComposerProps) {
       activeReviewerRecentIndex,
       patchReviewer,
       workspaceLabel,
-      supportsPlanMode,
       supportsSteering,
       supportsInterruptSteer,
       launchpadSubmitting,
       subthreadParentTitle,
       scheduledSendOptions,
       sendButtonDisabled,
+      cyberBlocked,
+      cyberBlocksSubmit,
       scheduleButtonDisabled,
       scheduleAffordanceVisible,
       scheduleToggleVisible,
@@ -13737,23 +14088,15 @@ function useComposerController(props: ComposerProps) {
       launchpadBranchPickerOptions,
       launchpadCodexEnvironmentOptions,
       selectedCodexEnvironment,
-      threadCodexEnvironmentOptions,
+      threadEnvironment,
       threadCodexEnvironmentActions,
       threadCodexEnvironmentPickerOptions,
       selectedThreadCodexAction,
-      currentThreadEnvActionStartingKey,
-      currentThreadEnvActionStarting,
       threadEnvironmentBusy,
       threadEnvironmentValue,
       threadWorkspace,
       showPrAutoDispatchToggle,
-      prAutoDispatchProjectOverride,
-      prAutoDispatchIdleTooltip,
-      prAutoDispatchTooltip,
-      prAutoDispatchProjectMuted,
-      prAutoDispatchProjectAutomation: prAutoDispatchProject?.forgeAutomation,
-      prMergeBuildWatchDefault,
-      prAutoDispatchIdle,
+      threadAutoFix,
       environmentMenuAction,
       workspaceOpenPath,
       editorApplication,
@@ -13776,11 +14119,11 @@ function useComposerController(props: ComposerProps) {
       openWorkspaceApplication,
       handoffDisabled,
       handoffWorktreeLock,
+      leaveSourceBranchOptions,
       dismissAutocomplete,
       handleAutocompleteKeyDown,
       composerDisabled,
       launchpadMachine,
-      renderLaunchpadMachineChip,
       composerPlaceholder,
       handleComposerChange,
       handleComposerClick,
@@ -13807,6 +14150,9 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
+    const sessionModel = readAcpSelectedModel(props.thread?.acpRuntime);
+    const quotaLabels = new Map<number, string>();
+    const alias = isRetiredDaybreakAlias(currentSettings?.model);
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -13814,6 +14160,47 @@ function useComposerController(props: ComposerProps) {
       <ThreadHandoffComposerBand
         threadKey={props.thread ? threadSummaryIdentityKey(props.thread) : undefined}
       />
+      <ComposerUnavailableRow
+        backendUnavailable={Boolean(
+          props.disabled && backend?.available === false && !backend.discoveryPending,
+        )}
+        launchpad={Boolean(props.launchpad)}
+        unavailableLabel={props.unavailableLabel}
+        unavailableReason={props.unavailableReason}
+        unavailableTone={props.unavailableTone}
+      />
+      {alias ? (
+        <div className="composer__queued composer__queued--unavailable" role="alert">
+          <span>This model has retired.</span>
+          <button className="composer__secondary-action" type="button" onClick={(event) => {
+            event.currentTarget.closest(".composer")?.querySelector<HTMLButtonElement>("#composer-model")?.click();
+          }}>Choose model</button>
+        </div>
+      ) : cyberBlocked ? (
+        !backend?.launchpadOptions?.models ? <span role="status">Loading models…</span> : (
+          <div className="composer__queued composer__queued--unavailable" role="status">
+            <span>Couldn’t confirm saved model settings.</span>
+            {props.launchpad || props.onSetThreadModelSettings ? (
+              <button className="composer__secondary-action" type="button" onClick={resetCyberAccess}>
+                Use default settings
+              </button>
+            ) : null}
+          </div>
+        )
+      ) : <ComposerUnavailableModelRow
+        model={
+          props.thread
+          && !props.launchpad
+          && currentSettings?.model
+          && modelOptions.length > 0
+          && !findModelOption(modelOptions, currentSettings.model)
+            ? currentSettings.model
+            : undefined
+        }
+        providerLabel={
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined
+        }
+      />}
       {/* Topmost in the band after that: ambient agent work the operator did not just
           launch. Env action rows sit below it, nearer the input, because they
           carry the Stop the operator is most likely to reach for. */}
@@ -13850,7 +14237,9 @@ function useComposerController(props: ComposerProps) {
       )}
 
       <ComposerErrorRail
+        scopeKey={composerScopeKey}
         failureScope={failureScope}
+        dismissalRegistry={draftStore.errorDismissals}
         desktopApi={props.desktopApi}
         entries={composerErrorEntries}
       />
@@ -13883,6 +14272,7 @@ function useComposerController(props: ComposerProps) {
       {pendingSteer ? (
         <div
           className="composer__queued composer__queued--steer"
+          role="group"
           aria-label="Pending steer message"
         >
           <div className="composer__queued-copy">
@@ -13896,7 +14286,7 @@ function useComposerController(props: ComposerProps) {
                     : "Pending steer"}
             </span>
             <span className="composer__queued-text">
-              <QueuedThreadReferencePreview text={formatDraftPreview(pendingSteer)} />
+              <QueuedMessagePreview text={formatDraftPreview(pendingSteer)} />
             </span>
           </div>
           <QueuedImageAttachments
@@ -13942,6 +14332,7 @@ function useComposerController(props: ComposerProps) {
       {queuedPermissionLabel ? (
         <div
           className="composer__queued composer__queued--permissions"
+          role="group"
           aria-label="Queued permissions change"
         >
           <div className="composer__queued-copy">
@@ -13967,9 +14358,19 @@ function useComposerController(props: ComposerProps) {
         </div>
       ) : null}
 
+      <ComposerQueuedAgentRow
+        agentChange={props.thread?.agentChange}
+        canCancel={Boolean(props.desktopApi?.setThreadAgent)}
+        cancelling={agentThreadSaving}
+        onCancel={() => {
+          void changeAgentThread(Boolean(props.thread?.agent));
+        }}
+      />
+
       {prAutoDispatchPending ? (
         <div
           className="composer__queued composer__queued--scheduled"
+          role="group"
           aria-label="Scheduled PR auto-fix"
         >
           <div className="composer__queued-copy">
@@ -14035,10 +14436,26 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
+        const reviewer = queued.reviewCommand?.reviewer;
+        const quotaBackend = reviewer && reviewer.backend !== backend?.kind
+          ? backendsByKind.get(reviewer.backend)
+          : backend;
+        const quotaModel = queued.model ?? reviewer?.model ?? (quotaBackend === backend ? sessionModel : undefined);
+        const deadline = quotaBackend && quotaDeadlineForPool(quotaBackend, antigravityModelPool(quotaModel));
+        const heldForQuota = deadline !== undefined && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired);
+        if (heldForQuota && !quotaLabels.has(deadline)) {
+          quotaLabels.set(deadline, `Held · try again at ${new Date(deadline).toLocaleString([], {
+            month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+          })}`);
+        }
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
         );
+        const concurrencyWaitLabel = queued.concurrencyWait
+          ? formatProviderConcurrencyWaitLabel(queued.concurrencyWait)
+          : undefined;
         const queuedLabel = queued.steerDelivery === "sending"
           ? "Steering…"
           : queued.steerDelivery === "accepted"
@@ -14047,10 +14464,14 @@ function useComposerController(props: ComposerProps) {
           ? "Waiting for scheduled first message"
           : queued.steerWhenReady
           ? "Steer when ready"
+          : heldForQuota
+          ? quotaLabels.get(deadline)
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason
           ? "Held"
+          : concurrencyWaitLabel
+          ? concurrencyWaitLabel
           : queued.errorMessage
           ? "Failed to send"
           : scheduledSendAt
@@ -14060,7 +14481,11 @@ function useComposerController(props: ComposerProps) {
           : undefined;
         const failed = Boolean(queued.errorMessage || queued.manualReleaseRequired);
         const movable = queuedReorder.canMove(queued.id);
-        const queuedTitle = queued.title ?? formatDraftPreview(queued);
+        const queuedRawPreview = formatDraftPreview(queued);
+        const queuedTitle =
+          queuedReorderRows[index]?.title
+          ?? queued.title
+          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview, threadLinks);
 
         return (
           <div
@@ -14070,9 +14495,10 @@ function useComposerController(props: ComposerProps) {
               scheduledSendAt ? "composer__queued--scheduled" : "",
               failed ? "composer__queued--failed" : "",
               queued.paused ? "composer__queued--paused" : "",
+              concurrencyWaitLabel ? "composer__queued--waiting-slot" : "",
               queuedLabel === "Waiting for checkout" ? "composer__queued--waiting-checkout" : "",
               // Rows waiting on an answer keep their actions on screen.
-              failed || scheduledSendAt || queued.paused
+              failed || scheduledSendAt || queued.paused || concurrencyWaitLabel
                 ? "composer__queued--pinned-actions"
                 : "",
               queuedBandHasMovableRow ? "composer__queued--reorderable" : "",
@@ -14083,6 +14509,7 @@ function useComposerController(props: ComposerProps) {
             data-queued-reorder-id={queued.id}
             onKeyDown={(event) => queuedReorder.onKeyDown(event, queued.id)}
             onPointerDown={(event) => queuedReorder.onPointerDown(event, queued.id)}
+            role="group"
             aria-label={
               queued.paused && queued.holdReason
                 ? index === 0
@@ -14092,7 +14519,7 @@ function useComposerController(props: ComposerProps) {
                 ? index === 0
                   ? "Paused queued message"
                   : `Paused queued message ${index + 1}`
-                : queued.manualReleaseRequired
+                : queued.manualReleaseRequired || heldForQuota
                 ? index === 0
                   ? "Held queued message"
                   : `Held queued message ${index + 1}`
@@ -14169,6 +14596,7 @@ function useComposerController(props: ComposerProps) {
                   disabled={
                     props.disabled
                     || sending
+                    || heldForQuota
                     || (Boolean(activeTurnId) && Boolean(queued.scheduledActionId))
                     || (!queued.queueEntryId && !queued.scheduledActionId)
                   }
@@ -14178,6 +14606,17 @@ function useComposerController(props: ComposerProps) {
                   }}
                 >
                   Retry
+                </button>
+              ) : queued.concurrencyWait?.canStartNow && queued.queueEntryId ? (
+                <button
+                  className="composer__secondary-action"
+                  disabled={props.disabled || sending || Boolean(activeTurnId)}
+                  type="button"
+                  onClick={() => {
+                    void releaseHeldQueuedTurn(queued, queuedScopeKey);
+                  }}
+                >
+                  Start now
                 </button>
               ) : queued.scheduledActionId && scheduledSendAt ? (
                 <button
@@ -14235,6 +14674,11 @@ function useComposerController(props: ComposerProps) {
                   const editQueuedTurn = (editable = queued): void => {
                     acknowledgeQueuedFailure(queued);
                     removeQueuedTurnInScope(queuedScopeKey, queued);
+                    // A Plan message comes back with Plan on, so sending it
+                    // again keeps its mode.
+                    if (editable.collaborationMode && supportsPlanMode) {
+                      setPlanModeForScope(queuedScopeKey, true);
+                    }
                     if (activeComposerScopeKeyRef.current !== queuedScopeKey) {
                       const currentDraft = draftStore.get(queuedScopeKey);
                       if (
@@ -14344,7 +14788,7 @@ function useComposerController(props: ComposerProps) {
                   queued.title ? "" : "composer__queued-text--raw",
                 ].filter(Boolean).join(" ")}
               >
-                {queued.title ?? <QueuedThreadReferencePreview text={queuedTitle} />}
+                {queued.title ?? <QueuedMessagePreview text={queuedRawPreview} />}
               </span>
             </QueuedMessageInspector>
           </div>
@@ -14353,10 +14797,22 @@ function useComposerController(props: ComposerProps) {
 
       <ComposerDictationFeedback
         phase={dictation.phase}
+        provider={dictation.provider ?? props.dictationProvider}
         text={dictation.text}
         error={dictation.error}
         onLevel={dictation.onLevel}
+        held={dictation.held === undefined ? undefined : {
+          text: dictation.held,
+          // The input is read-only for the same states, and the review form
+          // replaces it.
+          canAddToDraft: !preparingSend && !forking && !isReviewComposerOpen,
+          onAddToDraft: dictation.addToDraft,
+          onDiscard: dictation.discardTranscript,
+          desktopApi: props.desktopApi,
+        }}
       />
+
+      {tokenMiserConsentCard}
 
       {/* Last in the band, nearest the input it describes. Hidden once the
           launchpad is submitted: the starting thread is no longer a draft
@@ -14384,6 +14840,7 @@ function useComposerController(props: ComposerProps) {
       hasVisibleAttachments ? (
         <div
           className="composer__attachments"
+          role="group"
           aria-label={
             visibleFileAttachments.length > 0 || pdfPreviewReferences.length > 0
               ? "Attachments"
@@ -14442,7 +14899,7 @@ function useComposerController(props: ComposerProps) {
               previewState?.status === "error" ? "Retry preview" : "Preview";
             return (
               <div
-                className="composer__attachment composer__attachment--pdf"
+                className="composer__attachment"
                 key={reference.path}
               >
                 <div className="composer__attachment-thumb">
@@ -14545,6 +15002,9 @@ function useComposerController(props: ComposerProps) {
               <FileCodeIcon size={13} aria-hidden="true" />
               <span className="composer__file-attachment-label">
                 {attachment.label}
+                {(props.launchpad?.backend ?? props.thread?.source) === "codex" && codexAudioAttachmentLabel(
+                  attachment.label, attachment.originalInput?.mimeType, selectedModelOption?.supportsAudio,
+                )}
               </span>
               <button
                 aria-label={`Remove ${attachment.label}`}
@@ -14697,22 +15157,18 @@ function useComposerController(props: ComposerProps) {
   }
 
   function renderComposerReviewConfig(): ReactNode {
+    const selectedReviewTargetOption =
+      reviewTargetOptions[selectedReviewOptionIndex] ?? reviewTargetOptions[0];
     return (
       <fieldset
         ref={reviewConfigRef}
-        className={[
-          "composer__review-config",
-          reviewConfig?.reviewTodo ? "composer__review-config--from-todo" : "",
-          // Two names for one animation, so each arrival restarts it.
-          reviewConfig?.reviewTodo && reviewPanelArrival > 0
-            ? `is-arriving-${reviewPanelArrival % 2 === 0 ? "even" : "odd"}`
-            : "",
-        ].filter(Boolean).join(" ")}
+        className="composer__review-config"
         aria-label="Review target"
         onKeyDown={handleReviewConfigKeyDown}
       >
         <legend>Review target</legend>
-        {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
+        <div className="composer__review-body">
+          {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
           <p className="composer__review-origin">
             <span className="composer__review-origin-label">From to-do</span>
             <span className="composer__review-origin-title">{reviewConfig.reviewTodoTitle}</span>
@@ -14785,6 +15241,7 @@ function useComposerController(props: ComposerProps) {
               type="button"
               data-review-target={option.target}
               aria-pressed={reviewConfig?.target === option.target}
+              data-composer-focus-home={reviewConfig?.target === option.target ? "" : undefined}
               className={`composer__review-option${reviewConfig?.target === option.target ? " is-active" : ""}`}
               tabIndex={reviewConfig?.target === option.target ? 0 : -1}
               onClick={() => {
@@ -14800,6 +15257,11 @@ function useComposerController(props: ComposerProps) {
             </button>
           ))}
         </div>
+        {selectedReviewTargetOption ? (
+          <p aria-hidden="true" className="composer__review-option-summary">
+            {selectedReviewTargetOption.description}
+          </p>
+        ) : null}
 
         {reviewPullRequestState.unavailableReason ? (
           <p className="composer__review-note">
@@ -14882,6 +15344,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewBranchPicker
               ariaLabel="Base branch"
               options={reviewBranchPickerOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.branch}
               onChange={(branch) => {
                 setReviewConfig((current) => ({
@@ -14905,6 +15369,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewCommitPicker
               inputRef={reviewCommitInputRef}
               options={reviewCommitOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.commit}
               onChange={(commit) => {
                 setReviewConfig((current) => ({
@@ -14944,116 +15410,14 @@ function useComposerController(props: ComposerProps) {
             />
           </label>
         ) : null}
+        </div>
 
         {props.thread ? (
           <div className="composer__review-field composer__review-reviewer">
             <span>Reviewer</span>
             <div className="composer__review-reviewer-chips">
               {reviewerOverridesSupported && !claudeCodeReviewMode ? (
-                <>
-                  <ComposerDropdown
-                    ariaLabel="Review provider"
-                    id="composer-review-provider"
-                    options={reviewerBackendOptions.map((candidate) => ({
-                      label: formatBackendLabel(candidate.kind, props.backends),
-                      value: candidate.kind,
-                    }))}
-                    value={reviewerSelection.backend ?? ""}
-                    onChange={(value) => {
-                      patchReviewer(() => ({
-                        backend: value as AppServerBackendKind,
-                      }));
-                    }}
-                  />
-                  {reviewerModelOptions.length > 0 ? (
-                    <ModelDropdown
-                      ariaLabel="Review model"
-                      id="composer-review-model"
-                      kind={reviewerSelection.backend}
-                      models={reviewerModelOptions}
-                      value={reviewerSelection.model?.id ?? ""}
-                      onChange={(value) => {
-                        patchReviewer((current) => {
-                          const backend =
-                            current?.backend ?? reviewerSelection.backend;
-                          return backend ? { backend, model: value } : current;
-                        });
-                      }}
-                    />
-                  ) : null}
-                  {reviewerReasoningOptions.length > 0 ? (
-                    <ComposerDropdown
-                      ariaLabel="Review reasoning"
-                      id="composer-review-reasoning"
-                      options={reviewerReasoningOptions.map((effort) => ({
-                        label: effort,
-                        value: effort,
-                      }))}
-                      value={reviewerSelection.reasoningEffort ?? ""}
-                      onChange={(value) => {
-                        patchReviewer((current) => {
-                          const backend =
-                            current?.backend ?? reviewerSelection.backend;
-                          if (!backend) {
-                            return current;
-                          }
-                          return {
-                            backend,
-                            ...(reviewerSelection.model?.id
-                              ? { model: reviewerSelection.model.id }
-                              : {}),
-                            reasoningEffort: value,
-                          };
-                        });
-                      }}
-                    />
-                  ) : null}
-                  {resolvableReviewerRecents.length > 0 ? (
-                    <ComposerDropdown
-                      ariaLabel="Recent reviewer settings"
-                      id="composer-review-recents"
-                      options={[
-                        // Sentinel so the trigger reads "Recent" until a
-                        // remembered combination is actually applied; the
-                        // dropdown falls back to the first option whenever the
-                        // value matches nothing.
-                        { label: "Recent", value: "" },
-                        ...resolvableReviewerRecents.map((recent, index) => ({
-                          label: formatReviewerRecentLabel(
-                            recent,
-                            props.backends,
-                          ),
-                          value: String(index),
-                        })),
-                      ]}
-                      tooltip="Reuse a recent reviewer"
-                      value={
-                        activeReviewerRecentIndex >= 0
-                          ? String(activeReviewerRecentIndex)
-                          : ""
-                      }
-                      onChange={(value) => {
-                        const picked = resolvableReviewerRecents[Number(value)];
-                        if (picked) {
-                          patchReviewer(() => picked);
-                        }
-                      }}
-                    />
-                  ) : null}
-                  {reviewerOverridden ? (
-                    <button
-                      type="button"
-                      aria-label="Reset reviewer to thread settings"
-                      className="composer__toggle tooltip-target"
-                      data-tooltip="Reset the reviewer to this thread's provider, model, and reasoning"
-                      onClick={() => {
-                        patchReviewer(() => undefined);
-                      }}
-                    >
-                      ↺
-                    </button>
-                  ) : null}
-                </>
+                <ModelSettingsPicker {...buildReviewerModelSettingsPicker()} />
               ) : null}
               {claudeCodeReviewMode ? (
                 <ClaudeCodeReviewEffort
@@ -15094,36 +15458,31 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
-          <button
-            type="button"
-            className="composer__secondary-action"
-            onClick={exitReviewComposer}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="composer__primary-action"
-            disabled={
-              !buildConfiguredReviewCommand(reviewConfig) ||
-              (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd) ||
-              reviewSubmissionUnavailable
-            }
-            onClick={() => {
-              void submitConfiguredReviewComposer();
-            }}
-          >
-            {futureScheduledDraftSendAt
-              ? `Send in ${formatScheduledSendCountdown(
-                  futureScheduledDraftSendAt,
-                  scheduleNow,
-                )}`
-              : reviewPullRequestsTogether
-                ? "Start combined review"
-                : reviewPullRequestBatch
-                  ? `Start ${selectedReviewPullRequests.length} reviews`
-                  : "Start review"}
-          </button>
+          <div className="composer__review-action-buttons">
+            <button
+              type="button"
+              className="composer__secondary-action"
+              onClick={exitReviewComposer}
+            >
+              Cancel
+            </button>
+            <button
+              ref={reviewStartButtonRef}
+              type="button"
+              className="composer__primary-action"
+              disabled={reviewStartDisabled}
+              onClick={() => {
+                void submitConfiguredReviewComposer();
+              }}
+            >
+              {futureScheduledDraftSendAt
+                ? `Send in ${formatScheduledSendCountdown(
+                    futureScheduledDraftSendAt,
+                    scheduleNow,
+                  )}`
+                : reviewStartLabel}
+            </button>
+          </div>
         </div>
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
@@ -15165,7 +15524,9 @@ function useComposerController(props: ComposerProps) {
             <p className="composer__skill-picker-empty" role="status">
               {props.skillLoading ? "Loading skills…" : hiddenMatchingSkills.length
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
-                : "No matching skills."}
+                : props.launchpad?.backend === "acp:grok"
+                  ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
+                  : "No matching skills."}
             </p>
           ) : null}
           <div
@@ -15238,67 +15599,81 @@ function useComposerController(props: ComposerProps) {
         </div>
       ) : autocompleteKind === "slash" ? (
         <div
-          className={`composer__autocomplete composer__autocomplete--${autocompleteLayout.placement}`}
+          className={`composer__autocomplete composer__autocomplete--slash composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Commands"
-          id={slashListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
-          {filteredSlashCommands.map((command, index) => (
-            <button
-              key={command.id}
-              id={`${slashListboxId}-option-${index}`}
-              ref={(node) => {
-                autocompleteOptionRefs.current[index] = node;
-              }}
-              aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
-              aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
-              aria-selected={index === activeSlashIndex}
-              className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
-              role="option"
-              tabIndex={index === activeSlashIndex ? 0 : -1}
-              type="button"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                applySlashCommand(command);
-              }}
-              onClick={() => {
-                applySlashCommand(command);
-              }}
-              onFocus={() => {
-                setActiveSlashIndex(index);
-              }}
-              onKeyDown={handleAutocompleteKeyDown}
-            >
-              <span className="composer__autocomplete-title">
-                <HighlightedAutocompleteLabel
-                  label={command.label}
-                  query={slashTrigger ? `/${slashTrigger.query}` : "/"}
-                />
-                {command.argumentHint ? (
-                  <span className="composer__autocomplete-argument-hint">
-                    {command.argumentHint}
-                  </span>
-                ) : null}
-                {command.skill?.origin ? (
-                  <SkillOriginChip
-                    origin={command.skill.origin}
-                    {...skillOriginCard.chipHandlers(command.skill)}
+          <SlashPickerTabs
+            activeTab={slashPicker.tab}
+            counts={slashPicker.counts}
+            listboxId={slashListboxId}
+            onChoose={(tab) => {
+              slashPicker.setChosenTab(tab);
+              setSelectedSlashId(undefined);
+            }}
+          />
+          {filteredSlashCommands.length === 0 ? <SlashPickerEmptyTab tab={slashPicker.tab} /> : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label={SLASH_PICKER_LISTBOX_LABELS[slashPicker.tab]}
+            id={slashListboxId}
+          >
+            {filteredSlashCommands.map((command, index) => (
+              <button
+                key={command.id}
+                id={`${slashListboxId}-option-${index}`}
+                ref={(node) => {
+                  autocompleteOptionRefs.current[index] = node;
+                }}
+                aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
+                aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
+                aria-selected={index === activeSlashIndex}
+                className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
+                role="option"
+                tabIndex={index === activeSlashIndex ? 0 : -1}
+                type="button"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  applySlashCommand(command);
+                }}
+                onClick={() => {
+                  applySlashCommand(command);
+                }}
+                onFocus={() => {
+                  setSelectedSlashId(command.id);
+                }}
+                onKeyDown={handleAutocompleteKeyDown}
+              >
+                <span className="composer__autocomplete-title">
+                  <HighlightedAutocompleteLabel
+                    label={command.label}
+                    query={slashTrigger ? `/${slashTrigger.query}` : "/"}
                   />
-                ) : (
-                  <span
-                    className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
-                  >
-                    {command.sourceLabel}
-                  </span>
-                )}
-              </span>
-              <span className="composer__autocomplete-meta">
-                {command.description}
-              </span>
-            </button>
-          ))}
+                  {command.argumentHint ? (
+                    <span className="composer__autocomplete-argument-hint">
+                      {command.argumentHint}
+                    </span>
+                  ) : null}
+                  {command.skill?.origin ? (
+                    <SkillOriginChip
+                      origin={command.skill.origin}
+                      {...skillOriginCard.chipHandlers(command.skill)}
+                    />
+                  ) : (
+                    <span
+                      className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
+                    >
+                      {command.sourceLabel}
+                    </span>
+                  )}
+                </span>
+                <span className="composer__autocomplete-meta">
+                  {command.description}
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : autocompleteKind === "directories" ? (
         <div
@@ -15347,9 +15722,17 @@ function useComposerController(props: ComposerProps) {
                   <HighlightedAutocompleteLabel
                     label={directory.kind === "instance"
                       ? directory.shortLabel ?? directory.label
-                      : directory.label}
+                      : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
+                  {directory.kind !== "instance" && directoryRefHints.has(directory.key) ? (
+                    <>
+                      {" "}
+                      <span className="directory-label-hint">
+                        {directoryRefHints.get(directory.key)}
+                      </span>
+                    </>
+                  ) : null}
                 </span>
                 <span className="composer__autocomplete-meta">
                   {directory.kind === "instance"
@@ -15431,15 +15814,26 @@ function useComposerController(props: ComposerProps) {
         <div
           className={`composer__autocomplete composer__autocomplete--hash-references composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Threads and pull requests"
-          id={hashReferenceListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
+          {hasSeenHashPullRequests ? (
+            <HashReferencePickerHeader
+              numericOrder={hashNumericOrder}
+              onChangeNumericOrder={setHashNumericOrder}
+              onDismiss={() => dismissAutocomplete(true)}
+            />
+          ) : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label="Threads and pull requests"
+            id={hashReferenceListboxId}
+          >
           {filteredHashReferenceOptions.map((option, index) => {
+            const key = hashReferenceOptionKeys[index];
             const showRemoteDivider =
-              option.remote
-              && !filteredHashReferenceOptions[index - 1]?.remote;
+              isHashReferencePeerSearchOption(option)
+              && !isHashReferencePeerSearchOption(filteredHashReferenceOptions[index - 1]);
             if (option.kind === "thread") {
               const thread = option.thread;
               const threadLabel = formatHashReferenceThreadLabel(thread);
@@ -15448,9 +15842,6 @@ function useComposerController(props: ComposerProps) {
                 thread,
                 hashReferenceTrigger?.query ?? "",
               );
-              const key = thread.federation
-                ? federatedThreadIdentityKey(thread.federation.ref)
-                : buildThreadIdentityKey(thread.source, thread.id);
               return (
                 <Fragment key={key}>
                   {showRemoteDivider ? (
@@ -15490,7 +15881,7 @@ function useComposerController(props: ComposerProps) {
                       );
                     }}
                     onFocus={() => {
-                      setActiveHashReferenceIndex(index);
+                      selectHashReferenceOption(index);
                     }}
                     onKeyDown={handleAutocompleteKeyDown}
                   >
@@ -15530,7 +15921,7 @@ function useComposerController(props: ComposerProps) {
 
             const pullRequest = option.pullRequest;
             return (
-              <Fragment key={pullRequest.url}>
+              <Fragment key={key}>
                 {showRemoteDivider ? (
                   <div
                     aria-hidden="true"
@@ -15563,7 +15954,7 @@ function useComposerController(props: ComposerProps) {
                     );
                   }}
                   onFocus={() => {
-                    setActiveHashReferenceIndex(index);
+                    selectHashReferenceOption(index);
                   }}
                   onKeyDown={handleAutocompleteKeyDown}
                 >
@@ -15592,9 +15983,153 @@ function useComposerController(props: ComposerProps) {
               Searching other instances…
             </div>
           ) : null}
+          </div>
         </div>
       ) : null
     );
+  }
+
+  /**
+   * The review composer's reviewer: the same model pill as the composer, with
+   * a provider rail of the backends that can run a review and the recent
+   * reviewers behind its Recent tab. Its picks only patch the review config;
+   * the thread's own settings stay as they are.
+   */
+  function buildReviewerModelSettingsPicker(): ModelSettingsPickerProps {
+    const reviewerBackend = reviewerSelection.backend;
+    const modelOf = (
+      summary: BackendSummary | undefined,
+      id: string | undefined,
+    ): ModelOption | undefined =>
+      findModelOption(summary?.launchpadOptions?.models ?? [], id);
+    const { stops, hasModelDefault } = splitEffortChoices(reviewerReasoningOptions);
+    // Each Codex model provider is its own rail entry, as on a new thread,
+    // so the checked entry is the provider the pill names.
+    const reviewerProviderEntries = buildProviderPickerEntries(reviewerBackendOptions);
+    const reviewerProviderChoices = providerPickerDropdownOptions(reviewerProviderEntries, props.backends);
+    const threadSummary = props.backends?.find(
+      (candidate) => candidate.kind === props.thread?.source,
+    );
+    // A thread whose provider cannot review falls back to another provider's
+    // defaults, so "this thread's settings" would name the wrong thing.
+    const threadReviews = !threadSummary || threadSummary.capabilities.startReview === true;
+    return {
+      id: "composer-review-model-settings",
+      ariaLabel: "Reviewer model",
+      testId: "composer-review-model-settings",
+      // The rim says the reviewer differs from what Reset puts back.
+      changed: reviewerOverridden,
+      provider: {
+        label: reviewerBackend
+          ? formatOwnerProviderLabel(reviewerBackend, reviewerSelection.model?.id, props.backends)
+          : "Reviewer",
+        showInPill: true,
+        choices: {
+          options: reviewerProviderChoices.options,
+          unavailable: reviewerProviderChoices.otherOptions,
+          unavailableLabel: reviewerProviderChoices.otherLabel,
+          value: reviewerBackend
+            ? providerPickerValue(reviewerBackend, reviewerSelection.model?.id)
+            : "",
+          onChange: (value) => {
+            const entry = reviewerProviderEntries.find((candidate) => candidate.value === value);
+            if (!entry) return;
+            // A Codex or OpenCode entry names its provider through the model id,
+            // so moving between entries picks that provider's model.
+            const model = entry.backend === "codex" || entry.backend === "acp:opencode"
+              ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
+              : undefined;
+            patchReviewer(() => ({ backend: entry.backend, ...(model ? { model } : {}) }));
+          },
+        },
+      },
+      model: {
+        value: reviewerSelection.model?.id ?? "",
+        label: reviewerSelection.model?.label ?? reviewerSelection.model?.id ?? "Default model",
+        kind: reviewerBackend,
+        models: reviewerModelOptions,
+        // The rail picks the Codex or OpenCode model provider, so the list
+        // offers only that provider's models, as the composer's pill does.
+        ...(reviewerBackend === "codex" || reviewerBackend === "acp:opencode"
+          ? { thread: { model: reviewerSelection.model?.id } }
+          : {}),
+        emptyOptions: [{ value: "", label: "Default model" }],
+        disabled: reviewerModelOptions.length === 0,
+        onChange: (value) => {
+          patchReviewer((current) => {
+            const backend = current?.backend ?? reviewerBackend;
+            return backend ? { backend, model: value } : current;
+          });
+        },
+      },
+      ...(stops.length > 0 || hasModelDefault ? {
+        effort: {
+          stops,
+          value: reviewerSelection.reasoningEffort,
+          ...(hasModelDefault ? { defaultOption: { value: MODEL_DEFAULT_EFFORT, label: "Default" } } : {}),
+          onChange: (reasoningEffort: string) => {
+            patchReviewer((current) => {
+              const backend = current?.backend ?? reviewerBackend;
+              if (!backend) {
+                return current;
+              }
+              return {
+                backend,
+                ...(reviewerSelection.model?.id
+                  ? { model: reviewerSelection.model.id }
+                  : {}),
+                reasoningEffort,
+              };
+            });
+          },
+        },
+      } : {}),
+      // The row stays while the reviewer already matches, so the panel keeps
+      // its height as the operator moves between providers.
+      reset: {
+        label: threadReviews ? "Use this thread's settings" : "Use the default reviewer",
+        currentLabel: threadReviews ? "Using this thread's settings" : "Using the default reviewer",
+        current: !reviewerOverridden,
+        onSelect: () => {
+          patchReviewer(() => undefined);
+        },
+      },
+      ...(resolvableReviewerRecents.length > 0 ? {
+        recents: {
+          content: (close: () => void) => (
+            <ModelSettingsQuickList
+              label="Recent reviewers"
+              sections={[{
+                heading: { title: "Recent", detail: "reviews" },
+                rows: resolvableReviewerRecents.map((recent, index) => {
+                  const summary = reviewerBackendOptions.find(
+                    (candidate) => candidate.kind === recent.backend,
+                  );
+                  const model = modelOf(summary, recent.model) ?? getDefaultModelOption(summary);
+                  const efforts = getReasoningEffortsForModel(summary, model);
+                  return {
+                    // Identity is the list position, not the label: the store
+                    // dedupes on a wider tuple than the row shows.
+                    key: `reviewer-recent-${index}`,
+                    provider: formatOwnerProviderLabel(recent.backend, recent.model, props.backends),
+                    model: model?.label ?? recent.model ?? "Default model",
+                    ...(recent.reasoningEffort ? {
+                      effort: recent.reasoningEffort,
+                      effortStops: splitEffortChoices(efforts).stops,
+                    } : {}),
+                    selected: index === activeReviewerRecentIndex,
+                    onPick: () => {
+                      patchReviewer(() => recent);
+                      close();
+                    },
+                  };
+                }),
+              }]}
+            />
+          ),
+        },
+      } : {}),
+    };
   }
 
   /**
@@ -15644,15 +16179,16 @@ function useComposerController(props: ComposerProps) {
         ? nextSummary?.modelProviderDefaults?.[value] ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined)
         : props.providerModelDefaults?.[value] ?? nextSummary?.modelProviderDefaults?.[value]
           ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined);
-      // A Codex entry, OpenAI's own or a model provider's, offers
-      // only that provider's models, so its model is chosen there.
-      const ownerModels = nextBackend === "codex"
+      // A Codex or OpenCode entry offers only that provider's models, so its
+      // model is chosen there.
+      const isScopedProvider = nextBackend === "codex" || nextBackend === "acp:opencode";
+      const ownerModels = isScopedProvider
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
-      const ownerModel = ownerModels.find((candidate) => candidate.id === remembered?.model)
-        ?? ownerModels.find((candidate) => candidate.id === configuredDefaults?.model)
-        ?? (nextBackend === "codex"
+      const ownerModel = findModelOption(ownerModels, remembered?.model)
+        ?? findModelOption(ownerModels, configuredDefaults?.model)
+        ?? (isScopedProvider
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
           : defaultOption);
       const ownerEffort = ownerModel
@@ -15668,11 +16204,10 @@ function useComposerController(props: ComposerProps) {
             ?? configuredDefaults?.executionMode
             ?? resolveDefaultLaunchpadExecutionMode(value),
         } : {}),
-        // A local Codex choice names its provider through the model
-        // id, so moving between Codex entries sets the model. The
-        // remembered effort, Fast mode and tier still restore as
-        // they do for any other provider switch.
-        ...(nextBackend === "codex" || filesystemFederationTarget?.scope === "remote" ? {
+        // A Codex or OpenCode choice names its provider through the model
+        // id, so moving between entries sets the model. The remembered effort,
+        // Fast mode and tier still restore as they do for any other provider.
+        ...(isScopedProvider || filesystemFederationTarget?.scope === "remote" ? {
           model: ownerModel?.id,
           reasoningEffort: ownerModel?.supportsReasoning
             ? getReasoningEffortValue(nextSummary, ownerModel, ownerEffort)
@@ -15689,8 +16224,8 @@ function useComposerController(props: ComposerProps) {
       const patch = providerChangePatch(value);
       if (patch) handleLaunchpadPatch(patch, { keepFocus: true });
     };
-    const onModelChange = (value: string): void => {
-      const model = value;
+    const onModelChange = (model: string, program?: CyberAccessProgram): void => {
+      const programPatch = program ? { cyberAccessProgram: program } : {};
       const nextModelOption = backend.launchpadOptions?.models?.find(
         (option) => option.id === model
       );
@@ -15707,6 +16242,7 @@ function useComposerController(props: ComposerProps) {
         handleLaunchpadPatch({
           model,
           ...(nextSupportsFast ? {} : { fastMode: undefined }),
+          ...programPatch,
           ...(filesystemFederationTarget?.scope === "remote" ? {
             reasoningEffort: nextSupportsReasoning
               ? getReasoningEffortValue(backend, nextModelOption,
@@ -15718,13 +16254,14 @@ function useComposerController(props: ComposerProps) {
               ? props.launchpad.serviceTier
               : undefined,
           } : {}),
-        }, { keepFocus: true });
+        }, { keepFocus: true, explicitModelSelection: true });
         return;
       }
       if (nextSupportsReasoning) {
         handleThreadModelSettingsPatch({
           model,
           ...(nextSupportsFast ? {} : { fastMode: undefined }),
+          ...programPatch,
         });
         return;
       }
@@ -15732,6 +16269,7 @@ function useComposerController(props: ComposerProps) {
         model,
         reasoningEffort: undefined,
         ...(nextSupportsFast ? {} : { fastMode: undefined }),
+        ...programPatch,
       };
       handleThreadModelSettingsPatch(patch);
     };
@@ -15747,15 +16285,22 @@ function useComposerController(props: ComposerProps) {
     const { stops, hasModelDefault } = splitEffortChoices(efforts);
     const fastOnly = supportsFast && !speedOptions.includes("ultrafast");
     const applySettings = (
-      patch: Partial<Pick<NavigationThreadSummary, "reasoningEffort" | "serviceTier" | "fastMode">>,
+      patch: Partial<Pick<NavigationThreadSummary, "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram">>,
     ): void => {
       if (props.launchpad) {
-        handleLaunchpadPatch(patch, { keepFocus: true });
+        handleLaunchpadPatch(patch, { keepFocus: true, explicitModelSelection: "reasoningEffort" in patch });
         return;
       }
       handleThreadModelSettingsPatch(patch);
     };
-    const modelLabel = selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
+    const selectedModelUnavailable = Boolean(
+      selectedModelOption
+      && modelOptions.length > 0
+      && !findModelOption(modelOptions, selectedModelOption.id),
+    );
+    const modelLabel = isRetiredDaybreakAlias(selectedModelOption?.id) ? "Retired model" : selectedModelUnavailable
+      ? `${selectedModelOption?.label ?? selectedModelOption?.id} (unavailable)`
+      : selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
     // A new thread can start on any provider, so it is offered the whole
     // settings recent threads started with, one click each.
     const recentRows = providerChoices && props.launchpad
@@ -15763,12 +16308,19 @@ function useComposerController(props: ComposerProps) {
           composer: newThreadRecentLists.composer,
           todoDispatch: newThreadRecentLists.todoDispatch,
           backends: props.backends ?? [],
+          ...(filesystemFederationTarget?.scope === "remote"
+            ? {}
+            : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
-    const pickRecent = (row: NewThreadRecent): void => {
+    const pickRecent = (row: NewThreadRecent, showUndo: () => void, close: () => void): void => {
       const value = providerPickerValue(row.recent.backend, row.recent.model);
       const codex = row.recent.backend === "codex";
       const base = value === providerValue ? {} : providerChangePatch(value) ?? {};
+      const program = value === providerValue ? currentSettings?.cyberAccessProgram : undefined;
+      const keepAccess = isDaybreak(program) && modelCyberPrograms(row.model).includes(program);
+      if (isDaybreak(program) && !keepAccess) showUndo();
+      else close();
       // The row names its model, so an agent's catalog refresh keeps it
       // rather than adopting that agent's default.
       if (row.recent.model) pendingProviderSelectionKeyRef.current = undefined;
@@ -15778,16 +16330,21 @@ function useComposerController(props: ComposerProps) {
         backend: row.recent.backend,
         ...(codex ? { codexModelProviderId: parseProviderPickerValue(value).codexModelProviderId } : {}),
         model: row.recent.model,
+        ...(codex ? { cyberAccessProgram: keepAccess ? program : undefined } : {}),
         reasoningEffort: row.recent.reasoningEffort,
         ...(codex ? codexSpeedSettings(row.speed) : {}),
-      }, { keepFocus: true });
+      }, { keepFocus: true, explicitModelSelection: true });
     };
     // A row is the launchpad's own values, unset ones included.
     const recentSelected = (row: NewThreadRecent): boolean =>
-      providerPickerValue(row.recent.backend, row.recent.model) === providerValue
-      && (row.recent.model ?? "") === (props.launchpad?.model ?? "")
-      && (row.recent.reasoningEffort ?? "") === (props.launchpad?.reasoningEffort ?? "")
-      && row.speed === (backend.kind === "codex" ? selectedSpeed : "standard");
+      newThreadRecentMatchesLaunchpad({
+        row,
+        launchpad: props.launchpad,
+        providerValue,
+        backendKind: backend.kind,
+        modelOptions,
+        speedOptions,
+      });
     return {
       provider: {
         label: providerLabel,
@@ -15809,13 +16366,29 @@ function useComposerController(props: ComposerProps) {
         kind: backend.kind,
         models: modelOptions,
         thread: props.launchpad ? launchpadModelScope : props.thread,
-        leadingOptions: selectedModelOption && !modelOptions.some((option) => option.id === selectedModelOption.id)
-          ? [{ value: selectedModelOption.id, label: selectedModelOption.id, disabled: true,
-              description: "This model is absent from this provider's catalog. Choose an available model." }]
+        leadingOptions: selectedModelUnavailable && selectedModelOption && !isRetiredDaybreakAlias(selectedModelOption.id)
+          ? [{
+              value: selectedModelOption.id,
+              label: selectedModelOption.id,
+              disabled: true,
+              description: props.launchpad
+                ? "This model is absent from this provider's catalog. Choose an available model."
+                : `Not available in this provider's catalog. ${UNAVAILABLE_MODEL_SWITCH_COST_NOTE}`,
+            }]
           : [],
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: !hasModels,
         onChange: onModelChange,
+        ...(backend.kind === "codex" && !codexProviderIdOfModel(selectedModelOption?.id) ? {
+          cyber: {
+            program: currentSettings?.cyberAccessProgram,
+            onReset: resetCyberAccess,
+            onSelect: (program: CyberAccessProgram, model?: string) => {
+              if (model && model !== selectedModelOption?.id) onModelChange(model, program);
+              else applySettings({ cyberAccessProgram: program });
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault ? {
         effort: {
@@ -15825,7 +16398,7 @@ function useComposerController(props: ComposerProps) {
           onChange: (reasoningEffort: string) => applySettings({ reasoningEffort }),
         },
       } : {}),
-      ...(speedOptions.includes("ultrafast") ? {
+      ...(fastModeOff ? { speed: FAST_MODE_OFF } : speedOptions.includes("ultrafast") ? {
         speed: {
           options: speedOptions,
           value: selectedSpeed,
@@ -15834,8 +16407,18 @@ function useComposerController(props: ComposerProps) {
       } : fastOnly ? {
         speed: {
           options: ["standard", "fast"] as CodexSpeed[],
-          value: currentSettings?.fastMode ? "fast" as const : "standard" as const,
-          onChange: (speed: CodexSpeed) => applySettings({ fastMode: speed === "fast" }),
+          value: selectedSpeed === "fast" ? "fast" as const : "standard" as const,
+          onChange: (speed: CodexSpeed) => applySettings(
+            speed === "fast"
+              ? { fastMode: true }
+              : {
+                  fastMode: false,
+                  ...(currentSettings?.serviceTier === "fast"
+                    || currentSettings?.serviceTier === "priority"
+                    ? { serviceTier: undefined }
+                    : {}),
+                },
+          ),
         },
       } : {}),
       // The row stays while the draft matches the default, stating so, so the
@@ -15844,13 +16427,14 @@ function useComposerController(props: ComposerProps) {
         reset: {
           label: "Use AI Providers default",
           currentLabel: "Using AI Providers default",
-          current: !launchpadDiffersFromProfileDefaults,
+          current: !launchpadDiffersFromProfileDefaults && !isDaybreak(currentSettings?.cyberAccessProgram),
           detail: [
             profileModelOption.label ?? profileModelOption.id,
             profileReasoningOptions.length > 0 ? profileReasoningEffort : undefined,
           ].filter(Boolean).join(" · "),
           onSelect: () => handleLaunchpadPatch({
             model: profileModelOption.id,
+            cyberAccessProgram: undefined,
             reasoningEffort:
               profileReasoningOptions.length > 0
                 ? profileReasoningEffort
@@ -15862,7 +16446,7 @@ function useComposerController(props: ComposerProps) {
       ...(recentRows.length > 0 ? {
         recents: {
           startOpen: true,
-          content: (close: () => void) => (
+          content: (close: () => void, showUndo: () => void) => (
             <ModelSettingsQuickList
               label="Recent settings"
               sections={[{
@@ -15881,10 +16465,7 @@ function useComposerController(props: ComposerProps) {
                     } : {}),
                     speed: row.speed,
                     selected: recentSelected(row),
-                    onPick: () => {
-                      pickRecent(row);
-                      close();
-                    },
+                    onPick: () => pickRecent(row, showUndo, close),
                   };
                 }),
               }]}
@@ -15898,47 +16479,612 @@ function useComposerController(props: ComposerProps) {
     };
   }
 
+  /**
+   * A control that folds into ⋮ with `tier` when the row runs out of room
+   * (`useComposerRowFold`). A folded control stays mounted, out of the flow
+   * and inert, so the row can still measure it. `live` keeps a folded
+   * control's own popover usable while ⋮ has opened it.
+   */
+  function renderFoldSlot(
+    tier: ComposerFoldTier | undefined,
+    control: ReactNode,
+    live = false,
+  ): ReactNode {
+    if (tier !== undefined && !composerTierShown(tier)) return null;
+    const folded = tier !== undefined
+      && isComposerTierFolded(tier, composerRowFold.foldedTierCount);
+    return (
+      <span
+        aria-hidden={folded && !live ? true : undefined}
+        className={`composer__fold-slot${folded ? " is-folded" : ""}${folded && live ? " is-live" : ""}`}
+        data-composer-fold={tier}
+        inert={folded && !live}
+      >
+        {configurationReadOnly && (tier === "details" || tier === "run") ? (
+          <fieldset className="composer__pending-controls" disabled>{control}</fieldset>
+        ) : control}
+      </span>
+    );
+  }
+
+  function composerTierFolded(tier: ComposerFoldTier): boolean {
+    return composerTierShown(tier)
+      && isComposerTierFolded(tier, composerRowFold.foldedTierCount);
+  }
+
+  /** A cold selection has no configuration to display. A warm selection can show its preview. */
+  function composerTierShown(tier: ComposerFoldTier): boolean {
+    const configurationPending = configurationReadOnly && !preview;
+    return !configurationPending || (tier !== "details" && tier !== "run");
+  }
+
+  /** The `skillProfile` row of the control row, read by the row and by ⋮. */
+  function composerSkillProfileProps() {
+    return {
+      profiles: props.codexSkillProfiles,
+      selected: launchpadSkillProfile,
+      selectionId: props.launchpad?.codexSkillProfileId,
+      snapshot: controlSkillProfile,
+      disabled: launchpadSubmitting || composerDisabled,
+      onChange: props.launchpad
+        ? (id: string | null) => handleLaunchpadPatch({ codexSkillProfileId: id })
+        : undefined,
+      onEdit: filesystemFederationTarget?.scope !== "remote" ? props.onOpenCodexSkillProfiles : undefined,
+    };
+  }
+
+  /**
+   * ⋮ rows for the controls the row has folded, in fold order. Each one does
+   * what its control does, so nothing is out of reach on a narrow pane.
+   */
+  function renderFoldedComposerItems(close: () => void): ReactNode {
+    // Plain actions come first, then each titled choice (Environment,
+    // Skill profile...) as its own group between separators, so an
+    // action never reads as one of the choices above it.
+    const actions: ReactNode[] = [];
+    const groups: ReactNode[][] = [];
+    let runRows: ReactNode[] | undefined;
+    const label = (text: string) => (
+      <div className="composer-thread-options__section" key={`label:${text}`} role="presentation">
+        {text}
+      </div>
+    );
+    // A switch (`checked` given) reads as a checkbox item, like ⋮'s others.
+    const action = (key: string, text: string, onSelect: () => void, disabled = false, checked?: boolean) => (
+      <button
+        aria-checked={checked}
+        className="composer-dropdown__option"
+        disabled={disabled}
+        key={key}
+        role={checked === undefined ? "menuitem" : "menuitemcheckbox"}
+        type="button"
+        onClick={() => {
+          close();
+          onSelect();
+        }}
+      >
+        <span aria-hidden="true" className="composer-dropdown__check" />
+        {text}
+      </button>
+    );
+    const configurationAction = (key: string, text: string, onSelect: () => void, disabled = false) =>
+      action(key, text, onSelect, configurationReadOnly || disabled);
+    const choices = (
+      key: string,
+      title: string,
+      options: readonly { label: string; value: string; disabled?: boolean }[],
+      value: string,
+      onSelect: (value: string) => void,
+      disabled = false,
+    ) => [
+      label(title),
+      ...options.map((option) => (
+        <button
+          aria-checked={option.value === value}
+          className="composer-dropdown__option"
+          disabled={configurationReadOnly || disabled || option.disabled}
+          key={`${key}:${option.value}`}
+          role="menuitemradio"
+          type="button"
+          onClick={() => {
+            close();
+            if (option.value !== value) onSelect(option.value);
+          }}
+        >
+          <span aria-hidden="true" className="composer-dropdown__check">
+            {option.value === value ? "✓" : ""}
+          </span>
+          {option.label}
+        </button>
+      )),
+    ];
+
+    if (composerTierFolded("details")) {
+      if (props.thread && props.onPickAndAttachDirectoryToThread && !(workspaceLabel && threadWorkspace)) {
+        // The row's control explains in a tooltip why a remote thread can't
+        // add one; a menu row has no tooltip, so it says so itself.
+        actions.push(configurationAction("add-directory", filesystemFederationTarget
+          ? "Add directory… (local instance only)"
+          : "Add directory…", () => {
+          props.onClearPickDirectoryError?.();
+          props.onPickAndAttachDirectoryToThread?.();
+        }, props.pickingDirectory || Boolean(filesystemFederationTarget)));
+      }
+      if (props.thread && showPrAutoDispatchToggle) {
+        actions.push(configurationAction("pr-automation", "Pull request automation…",
+          () => setPrMenuOpenRequest((current) => current + 1)));
+      }
+      if ((props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length) {
+        groups.push(choices(
+          "service-tier",
+          "Service tier",
+          backend.launchpadOptions.serviceTiers.map((tier) => ({ label: tier, value: tier })),
+          selectedServiceTier ?? "",
+          (serviceTier) => {
+            if (props.launchpad) handleLaunchpadPatch({ serviceTier });
+            else handleThreadModelSettingsPatch({ serviceTier });
+          },
+          launchpadSubmitting,
+        ));
+      }
+      if (controlSkillProfile || props.launchpad?.backend === "codex") {
+        const skillProfile = composerSkillProfileProps();
+        if (skillProfile.snapshot) {
+          const { label: snapshotLabel } = describeCodexSkillProfileSnapshot(skillProfile.snapshot, skillProfile.profiles);
+          groups.push([label(`Skill profile · ${snapshotLabel}`)]);
+        } else {
+          const skillChoices = codexSkillProfileOptions(skillProfile);
+          if (skillChoices) {
+            const skillGroup = choices(
+              "skill-profile",
+              "Skill profile",
+              skillChoices.options,
+              skillProfile.selectionId ?? "",
+              (value) => skillProfile.onChange?.(value || null),
+              skillProfile.disabled,
+            );
+            if (skillProfile.onEdit) {
+              skillGroup.push(configurationAction("skill-profile-edit", "Edit skill profiles…", skillProfile.onEdit));
+            }
+            groups.push(skillGroup);
+          }
+        }
+      }
+      if (workspaceOpenPath && editorApplication) {
+        actions.push(configurationAction("editor", `Open in ${editorApplication.name}`,
+          () => void openWorkspaceApplication(editorApplication)));
+      }
+      if (workspaceOpenPath && terminalApplication) {
+        actions.push(configurationAction("terminal-app", `Open in ${terminalApplication.name}`,
+          () => void openWorkspaceApplication(terminalApplication)));
+      }
+      if (localPresetLaunchpadForRow()?.agent) {
+        const presetLaunchpad = localPresetLaunchpadForRow()!;
+        actions.push(configurationAction("agent-preset", `Agent · ${presetLaunchpad.agent!.name}…`,
+          () => setAgentPresetScope(presetLaunchpad.directoryKey), launchpadSubmitting));
+      }
+    }
+    if (supportsPlanMode && !planModeEnabled && composerTierFolded("details")) {
+      actions.push(action("plan", "Plan mode", () => setPlanModeEnabled(true), sending, false));
+    }
+    // The Run split folds whole and keeps its shape: its ▶ becomes a row that
+    // runs the selected command, and its dropdown a submenu. Listing every
+    // environment and command inline made ⋮ taller than the window.
+    const runSplit = composerTierFolded("run") ? composerRunSplitProps() : undefined;
+    if (runSplit) {
+      // A thread whose configuration is still loading shows a preview: it
+      // can be read, not changed.
+      const folded: ComposerRunSplitProps = configurationReadOnly
+        ? { ...runSplit, environmentDisabled: true, runDisabled: true, editAction: undefined }
+        : runSplit;
+      const selectedCommand = folded.commands.find((command) => command.id === folded.selectedCommandId);
+      const environmentName = folded.environments.find((environment) => environment.id === folded.environmentId)?.name
+        ?? "No environment";
+      runRows = [
+        ...(selectedCommand ? [
+          <button
+            aria-busy={selectedCommand.starting || undefined}
+            className="composer-dropdown__option"
+            disabled={folded.runDisabled || folded.busy || selectedCommand.starting}
+            key="run"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              close();
+              folded.onRun();
+            }}
+          >
+            <span aria-hidden="true" className="composer-dropdown__check">
+              {selectedCommand.starting ? (
+                <PendingSpinner
+                  pairing="standalone"
+                  standaloneReason="The folded Run row swaps its play glyph for a bare ring; its label still names the command."
+                />
+              ) : (
+                <PlayIcon size={11} aria-hidden="true" />
+              )}
+            </span>
+            {`Run ${selectedCommand.name}`}
+          </button>,
+        ] : []),
+        <ComposerMenuCascade
+          // The commands, used most, are its last rows: they open beside ⋮'s row.
+          align="end"
+          closeMenu={close}
+          // As the split's menu button: the environment being replaced owns
+          // these commands, and a second switch must wait for this one.
+          disabled={folded.busy}
+          key="environment"
+          leading={<span aria-hidden="true" className="composer-dropdown__check" />}
+          label={(
+            <>
+              Environment{" "}
+              <span className="composer-thread-options__note">· {environmentName}</span>
+            </>
+          )}
+          menuLabel="Environment and commands"
+        >
+          {(closeAll) => <ComposerRunMenuItems {...folded} close={closeAll} />}
+        </ComposerMenuCascade>,
+      ];
+    }
+    if (composerTierFolded("dictation") && dictationApi && dictation.phase === "idle" && !preparingSend) {
+      actions.push(action("dictation", dictationLabel, toggleDictation, launchpadSubmitting || forking));
+    }
+    if (composerTierFolded("attach") && composerHasReferencePicker()) {
+      actions.push(action("attach", "Add reference…", () => {
+        setAddReferenceMenuOpen(true);
+        void refreshRecentFileReferences();
+      }, launchpadSubmitting));
+    }
+    // Nearest ⋮ last: the choices, then the actions, then the Run split.
+    const blocks = [
+      ...groups,
+      ...(actions.length > 0 ? [actions] : []),
+      ...(runRows ? [runRows] : []),
+    ];
+    return blocks.length > 0
+      ? blocks.flatMap((block, index) => index === 0 ? block : [
+          <div className="composer-dropdown__separator" key={`separator:${index}`} role="separator" />,
+          ...block,
+        ])
+      : undefined;
+  }
+
+  /**
+   * The Run split's props, or undefined when the thread has no environment to
+   * show. The split renders them in the row; folded under ⋮, the same props
+   * become a run row and a submenu.
+   */
+  function composerRunSplitProps(): ComposerRunSplitProps | undefined {
+    if (props.launchpad || (threadCodexEnvironmentPickerOptions.length === 0 && !controlRuntime)) {
+      return undefined;
+    }
+    return {
+      busy: threadEnvironmentBusy,
+      commands: controlRuntime && props.thread
+        ? threadCodexEnvironmentActions.map((environmentAction) => ({
+            id: environmentAction.id,
+            name: environmentAction.name,
+            starting: sameThreadEnvActionStartingKey(threadEnvActionStarting, {
+              actionId: environmentAction.id,
+              backend: props.thread!.source,
+              threadId: props.thread!.id,
+            }),
+          }))
+        : [],
+      editAction: environmentMenuAction,
+      environmentDisabled: !props.desktopApi?.setCodexThreadEnvironment,
+      environmentId: threadEnvironmentValue,
+      environments: threadCodexEnvironmentPickerOptions.map((environment) => ({
+        id: environment.id,
+        name: environment.name,
+        // Main re-reads the workspace to select one, so an
+        // environment it cannot find is listed but not chosen.
+        unavailableReason: threadEnvironment.missingIds.has(environment.id)
+          ? "Not found in this workspace"
+          : undefined,
+      })),
+      runDisabled: !props.desktopApi?.runCodexEnvironmentAction,
+      selectedCommandId: selectedThreadCodexAction?.id,
+      onRun: (command) => {
+        void runThreadCodexEnvironmentAction(command
+          ? threadCodexEnvironmentActions.find((candidate) => candidate.id === command.id)
+          : undefined);
+      },
+      onSelectCommand: (commandId) => {
+        void setThreadCodexEnvironment(
+          props.thread?.codexEnvironmentRuntime?.environmentId,
+          commandId,
+        );
+      },
+      onSelectEnvironment: (value) => { void selectThreadEnvironment(value); },
+    };
+  }
+
+  function composerHasReferencePicker(): boolean {
+    return Boolean(props.onPickDirectoryForReference || props.desktopApi?.pickFileFromDisk);
+  }
+
+  function localPresetLaunchpadForRow() {
+    return props.desktopApi?.manageAgentPresets && props.onUpdateLaunchpad
+      && filesystemFederationTarget?.scope !== "remote" ? props.launchpad : undefined;
+  }
+
+  function renderLaunchpadMachineChip(): ReactNode {
+    if (!props.launchpad || !launchpadMachine) return null;
+    return (
+      <LaunchpadMachineChip
+        control={launchpadMachine}
+        disabled={launchpadSubmitting}
+        menuPlacement="below"
+        onRetarget={(instanceId) => {
+          void (async () => {
+            const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
+            const plan = await launchpadMachine.planRetarget?.(instanceId);
+            // The peer read can take a while. A draft only follows the
+            // operator if they are still on the launchpad it came from.
+            if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
+              return;
+            }
+            // The draft moves to the picked machine's launchpad.
+            prepareDraftRetarget(
+              plan.directoryKey,
+              instanceId ? { scope: "remote", instanceId } : undefined,
+            );
+            await plan.open();
+          })();
+        }}
+      />
+    );
+  }
+
+  function renderLaunchpadWorkspaceBar(): ReactNode {
+    if (!props.launchpad) return null;
+    const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
+    return (
+      <LaunchpadWorkspaceBar
+        launchpad={props.launchpad}
+        directory={props.directory}
+        directories={props.directories ?? []}
+        disabled={launchpadSubmitting || preparingSend}
+        canUpdateLaunchpad={Boolean(props.onUpdateLaunchpad)}
+        isSameWorktreeSubthread={isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey)}
+        workspaceValue={launchpadWorkspaceValue}
+        workspaceOptions={launchpadWorkspaceOptions}
+        worktreeUnavailableReason={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+            ? props.directory.gitStatus.worktreeCreationUnavailableReason
+            : undefined
+        }
+        onRefreshWorktreeAvailability={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+          && props.desktopApi?.refreshDirectoryGitStatuses
+            ? () => {
+                void props.desktopApi?.refreshDirectoryGitStatuses?.({
+                  directoryKeys: [props.launchpad!.directoryKey],
+                  federationTarget: filesystemFederationTarget,
+                  force: true,
+                });
+              }
+            : undefined
+        }
+        onChangeWorkMode={(workMode) => {
+          handleLaunchpadPatch({ workMode });
+        }}
+        branchValue={
+          normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
+          normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
+          props.directory?.gitStatus?.defaultBranch ??
+          ""
+        }
+        branchOptions={launchpadBranchPickerOptions}
+        onChangeBranch={(branchName) => {
+          handleLaunchpadPatch({ branchName });
+        }}
+        environmentOptions={launchpadCodexEnvironmentOptions}
+        environmentBusy={
+          props.environmentSetup?.phase === "setup"
+          && props.environmentSetup.status === "running"
+        }
+        environmentMenuAction={environmentMenuAction}
+        onChangeEnvironment={(value) => {
+          const environment = launchpadCodexEnvironmentOptions.find(
+            (candidate) => candidate.id === value,
+          );
+          handleLaunchpadPatch({
+            codexEnvironmentId: environment?.id,
+            codexEnvironmentExecutionTarget: environment
+              ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
+              : undefined,
+            codexEnvironmentActionId: undefined,
+          });
+        }}
+        hasProjectPicker={hasProjectPicker}
+        nativePickingDisabled={Boolean(filesystemFederationTarget)}
+        pickDirectoryError={props.pickDirectoryError}
+        pickingDirectory={props.pickingDirectory}
+        onSelectDirectory={(directory) => {
+          props.onClearPickDirectoryError?.();
+          prepareDraftRetarget(
+            directory.key,
+            props.launchpad?.federationTarget,
+          );
+          props.onSelectDirectoryFromPicker?.(directory);
+        }}
+        onSelectNoDirectory={
+          props.onSelectNoDirectoryFromPicker
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onSelectNoDirectoryFromPicker?.();
+              }
+            : undefined
+        }
+        onPickDirectoryFromDisk={
+          props.onPickAndRegisterDirectory
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onPickAndRegisterDirectory?.();
+              }
+            : undefined
+        }
+        machineChip={
+          launchpadMachine && props.launchpadMachineChipHost === undefined
+            ? renderLaunchpadMachineChip()
+            : undefined
+        }
+      />
+    );
+  }
+
+  /**
+   * Where an existing thread runs, as one icon: its directories, Add
+   * directory, and the handoffs that change its checkout. A thread with no
+   * directory yet shows only Add directory.
+   */
+  function renderThreadWhere(): ReactNode {
+    if (props.launchpad || !props.thread) return null;
+    const thread = props.thread;
+    const canAddDirectory = Boolean(props.onPickAndAttachDirectoryToThread);
+    const addDirectoryDisabled = props.pickingDirectory || Boolean(filesystemFederationTarget);
+    const addDirectory = () => {
+      setWorkspaceMenuOpen(false);
+      props.onClearPickDirectoryError?.();
+      props.onPickAndAttachDirectoryToThread?.();
+    };
+    if (!workspaceLabel || !threadWorkspace) {
+      if (!canAddDirectory) return null;
+      const tooltip = filesystemFederationTarget
+        ? REMOTE_NATIVE_PICKER_TOOLTIP
+        : props.pickingDirectory ? "Adding directory…" : "Add directory";
+      return renderFoldSlot("details", (
+        <button
+          aria-busy={props.pickingDirectory || undefined}
+          aria-label="Add directory"
+          className="composer__toggle composer__attach-directory-button tooltip-target"
+          data-tooltip={tooltip}
+          disabled={addDirectoryDisabled}
+          type="button"
+          onClick={addDirectory}
+        >
+          <FolderPlusIcon size={14} aria-hidden="true" />
+        </button>
+      ));
+    }
+    const directories = thread.linkedDirectories;
+    const primary = directories.find((directory) => directory.kind === threadWorkspace.mode)
+      ?? directories[0];
+    const primaryName = primary?.label || threadWorkspace.repositoryPath;
+    const checkout = threadWorkspace.mode === "worktree" ? "worktree" : "local checkout";
+    const others = directories.length - 1;
+    const label = `Where: ${primaryName}, ${checkout}${primary?.gitBranch ? ` on ${primary.gitBranch}` : ""}${
+      others > 0 ? `, and ${others} more ${others === 1 ? "directory" : "directories"}` : ""
+    }`;
+    const handoffs: { direction: HandoffThreadWorkspaceRequest["direction"]; disabled: boolean }[] = [
+      ...(threadWorkspace.mode === "worktree"
+        ? [{ direction: "worktree-to-worktree" as const, disabled: !canHandoffThreadWorkspace }]
+        : []),
+      {
+        direction: threadWorkspace.mode === "worktree" ? "worktree-to-local" : "local-to-worktree",
+        disabled: !canHandoffThreadWorkspace,
+      },
+      { direction: "to-project", disabled: !canMoveThreadProject },
+    ];
+    return (
+      <ComposerWhere
+        directoryCount={directories.length}
+        label={label}
+        mode={threadWorkspace.mode}
+        open={workspaceMenuOpen}
+        panelLabel="Where this thread runs"
+        onOpenChange={setWorkspaceMenuOpen}
+      >
+        <ComposerWhereSection label={directories.length > 1 ? "Directories" : "Directory"}>
+          <ul className="composer-where__directories">
+            {(directories.length > 0
+              ? directories.map((directory) => ({
+                  id: directory.id,
+                  name: directory.label,
+                  path: directory.worktreePath ?? directory.path,
+                  branch: directory.gitBranch,
+                  kind: directory.kind,
+                }))
+              : [{
+                  id: threadWorkspace.sourcePath,
+                  name: threadWorkspace.sourcePath,
+                  path: threadWorkspace.sourcePath,
+                  branch: undefined,
+                  kind: "local" as const,
+                }]
+            ).map((directory) => (
+              <li className="composer-where__directory" key={directory.id}>
+                {directory.kind === "worktree"
+                  ? <WorktreeIcon aria-hidden="true" className="composer-where__directory-icon is-worktree" size={13} />
+                  : <FolderIcon aria-hidden="true" className="composer-where__directory-icon" size={13} />}
+                <span className="composer-where__directory-text">
+                  <span className="composer-where__directory-name">{directory.name}</span>
+                  <span className="composer-where__directory-path" title={directory.path}>
+                    {directory.path}
+                    {directory.branch ? ` · ${directory.branch}` : ""}
+                  </span>
+                </span>
+                <span className="composer-where__directory-kind">
+                  {directory.kind === "worktree" ? "worktree" : "local"}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {canAddDirectory ? (
+            <button
+              className="composer-where__action"
+              disabled={addDirectoryDisabled}
+              type="button"
+              onClick={addDirectory}
+            >
+              <FolderPlusIcon size={13} aria-hidden="true" />
+              {props.pickingDirectory
+                ? "Adding directory…"
+                : filesystemFederationTarget
+                  ? "Add directory… (local instance only)"
+                  : "Add directory…"}
+            </button>
+          ) : null}
+        </ComposerWhereSection>
+        <ComposerWhereSection label="Primary workspace">
+          {handoffs.map((handoff) => (
+            <button
+              className="composer-where__action"
+              disabled={handoff.disabled}
+              key={handoff.direction}
+              type="button"
+              onClick={() => openHandoffDialog(handoff.direction)}
+            >
+              {formatWorkspaceHandoffDirection(handoff.direction)}
+            </button>
+          ))}
+        </ComposerWhereSection>
+      </ComposerWhere>
+    );
+  }
+
   function renderComposerToolbar(): ReactNode {
     const modelSettingsPicker = buildComposerModelSettingsPicker();
-    const localPresetLaunchpad = props.desktopApi?.manageAgentPresets && props.onUpdateLaunchpad
-      && filesystemFederationTarget?.scope !== "remote" ? props.launchpad : undefined;
+    const localPresetLaunchpad = localPresetLaunchpadForRow();
+    const skillProfile = composerSkillProfileProps();
+    const attachFolded = composerTierFolded("attach");
+    // Dictation that is listening never folds: its button is how it ends.
+    const dictationTier: ComposerFoldTier | undefined = dictation.phase === "idle" ? "dictation" : undefined;
     return (
       props.launchpad || props.thread ? (
         <fieldset
           className="composer__pending-controls"
           disabled={preparingSend}
         >
-          {props.launchpad && launchpadMachine && props.launchpadMachineChipHost !== null ? (
-            renderLaunchpadMachineChip(
-              <LaunchpadMachineChip
-                control={launchpadMachine}
-                disabled={launchpadSubmitting}
-                menuPlacement={props.launchpadMachineChipHost ? "below" : undefined}
-                onRetarget={(instanceId) => {
-                  void (async () => {
-                    const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
-                    const plan = await launchpadMachine.planRetarget?.(instanceId);
-                    // The peer read can take a while. A draft only follows the
-                    // operator if they are still on the launchpad it came from.
-                    if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
-                      return;
-                    }
-                    // The draft moves to the picked machine's launchpad.
-                    prepareDraftRetarget(
-                      plan.directoryKey,
-                      instanceId ? { scope: "remote", instanceId } : undefined,
-                    );
-                    await plan.open();
-                  })();
-                }}
-              />,
-            )
-          ) : null}
           {props.thread && !props.launchpad && !backend?.launchpadOptions?.models?.length ? (
             // A thread's pill never names its provider, and without a model
             // list the pill (if any) holds only effort, so the provider
             // stays as a plain fact.
-            <span className="composer__fixed-value" aria-label="Provider">
+            <span className="composer__fixed-value">
               {formatOwnerProviderLabel(props.thread.source, props.thread.model, props.backends)}
             </span>
           ) : null}
@@ -15949,10 +17095,9 @@ function useComposerController(props: ComposerProps) {
               && (providerAccessControl.kind === "acp"
                 ? Boolean(props.onSetAcpRuntimeOption)
                 : Boolean(props.onSetExecutionMode)))) ? (
-            <ComposerDropdown
-              ariaLabel={providerAccessControl.ariaLabel}
-              compact
-              tone={providerAccessControl.selectedOption?.tone}
+            <AccessPicker
+              backend={backend?.kind}
+              control={providerAccessControl}
               disabled={
                 launchpadSubmitting
                 || Boolean(props.updatingExecutionMode)
@@ -15961,27 +17106,15 @@ function useComposerController(props: ComposerProps) {
                     ? !props.onSetAcpRuntimeOption
                     : !props.onSetExecutionMode))
               }
-              value={providerAccessControl.value}
-              options={providerAccessControl.options.map((option) => ({
-                label: option.label,
-                value: option.value,
-                disabled: !option.available,
-                tooltip:
-                  option.kind === "execution"
-                    ? option.unavailableReason
-                      ?? (backend?.kind === "codex" || backend?.kind === "claude"
-                        ? describeExecutionModeForBackend(backend.kind, option.executionMode)
-                        : undefined)
-                    : undefined,
-              }))}
-              onChange={(value) => {
-                const option = providerAccessControl.options.find(
-                  (candidate) => candidate.value === value,
-                );
-                if (!option) return;
+              needsConfirmation={(option) =>
+                option.requiresFullAccessConfirmation
+                && requiresExecutionModeConfirmation(option.executionMode)}
+              scope={props.launchpad ? "new thread" : "this thread"}
+              onCommit={(option, confirmed) => {
                 if (option.requiresFullAccessConfirmation) {
                   pendingAccessOptionRef.current = option;
-                  requestExecutionModeSelection(option.executionMode);
+                  if (confirmed) confirmExecutionModeSelection(option.executionMode);
+                  else requestExecutionModeSelection(option.executionMode);
                   return;
                 }
                 if (props.launchpad) {
@@ -15990,6 +17123,7 @@ function useComposerController(props: ComposerProps) {
                       option,
                       currentAcpRuntime: props.launchpad.acpRuntime,
                     }),
+                    { keepFocus: true },
                   );
                   return;
                 }
@@ -16007,226 +17141,6 @@ function useComposerController(props: ComposerProps) {
             />
           ) : null}
 
-          {props.launchpad &&
-          (props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory) ? (
-            // Project picker (issue #223). Only render in the launchpad
-            // surface. Existing threads move through the workspace menu.
-            // The current directory shows as the trigger
-            // value when the launchpad is anchored to an actual
-            // directory; the synthesized "workspace:new-thread"
-            // launchpad reads as "No selected project" instead.
-            <ProjectPicker
-              value={
-                props.directory && props.directory.kind === "directory"
-                  ? props.directory
-                  : undefined
-              }
-              directories={props.directories ?? []}
-              disabled={launchpadSubmitting}
-              nativePickingDisabled={Boolean(filesystemFederationTarget)}
-              pickError={props.pickDirectoryError}
-              picking={props.pickingDirectory}
-              onSelect={(directory) => {
-                props.onClearPickDirectoryError?.();
-                prepareDraftRetarget(
-                  directory.key,
-                  props.launchpad?.federationTarget,
-                );
-                props.onSelectDirectoryFromPicker?.(directory);
-              }}
-              onSelectNoDirectory={
-                props.onSelectNoDirectoryFromPicker
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onSelectNoDirectoryFromPicker?.();
-                    }
-                  : undefined
-              }
-              onPickFromDisk={
-                props.onPickAndRegisterDirectory
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onPickAndRegisterDirectory?.();
-                    }
-                  : undefined
-              }
-            />
-          ) : null}
-
-          {props.thread && props.onPickAndAttachDirectoryToThread ? (
-            <>
-              <button
-                className="composer__action-button composer__attach-directory-button"
-                data-tooltip={
-                  filesystemFederationTarget
-                    ? REMOTE_NATIVE_PICKER_TOOLTIP
-                    : undefined
-                }
-                disabled={
-                  props.pickingDirectory || Boolean(filesystemFederationTarget)
-                }
-                title={
-                  filesystemFederationTarget
-                    ? REMOTE_NATIVE_PICKER_TOOLTIP
-                    : undefined
-                }
-                type="button"
-                onClick={() => {
-                  props.onClearPickDirectoryError?.();
-                  props.onPickAndAttachDirectoryToThread?.();
-                }}
-              >
-                <FolderIcon size={14} aria-hidden="true" />
-                <span>{props.pickingDirectory ? "Adding" : "Add directory"}</span>
-              </button>
-            </>
-          ) : null}
-
-          {referencedDirectories.map((directory) => (
-            <span
-              key={directory.key}
-              className="composer__directory-reference tooltip-target"
-              data-tooltip={buildDirectoryReferenceTooltip(directory.path ?? "")}
-            >
-              <FolderIcon size={13} aria-hidden="true" />
-              <span className="composer__directory-reference-label">
-                {directory.label}
-              </span>
-            </span>
-          ))}
-
-          {props.launchpad ? (
-            <ComposerDropdown
-              ariaLabel="Workspace mode"
-              compact
-              disabled={
-                launchpadSubmitting ||
-                !props.onUpdateLaunchpad ||
-                launchpadWorkspaceOptions.length <= 1
-              }
-              value={launchpadWorkspaceValue}
-              options={launchpadWorkspaceOptions.map((option) => ({
-                label: option.label,
-                value: option.value,
-              }))}
-              tooltip={
-                props.directory?.gitStatus?.worktreeCreationAvailable === false
-                  ? props.directory.gitStatus.worktreeCreationUnavailableReason
-                  : undefined
-              }
-              onPointerEnter={
-                props.directory?.gitStatus?.worktreeCreationAvailable === false
-                && props.desktopApi?.refreshDirectoryGitStatuses
-                  ? () => {
-                      void props.desktopApi?.refreshDirectoryGitStatuses?.({
-                        directoryKeys: [props.launchpad!.directoryKey],
-                        federationTarget: filesystemFederationTarget,
-                        force: true,
-                      });
-                    }
-                  : undefined
-              }
-              onChange={(value) => {
-                handleLaunchpadPatch({
-                  workMode: value as NavigationLaunchpadDraft["workMode"],
-                });
-              }}
-            />
-          ) : workspaceLabel && threadWorkspace ? (
-            <div
-              className={`composer-dropdown composer-dropdown--compact${
-                workspaceMenuOpen ? " composer-dropdown--open" : ""
-              }`}
-              ref={workspaceMenuRef}
-            >
-              <button
-                aria-expanded={workspaceMenuOpen}
-                aria-haspopup="menu"
-                aria-label={`Workspace mode: ${workspaceLabel}`}
-                className="composer-dropdown__button"
-                disabled={!canMoveThreadProject}
-                type="button"
-                value={threadWorkspace.mode}
-                onClick={() => setWorkspaceMenuOpen((open) => !open)}
-              >
-                <span className="composer-dropdown__label">{workspaceLabel}</span>
-              </button>
-              {workspaceMenuOpen ? (
-                <div className="composer-dropdown__menu" role="menu">
-                  <button className="composer-dropdown__option" disabled type="button">
-                    <span aria-hidden="true" className="composer-dropdown__check">
-                      ✓
-                    </span>
-                    {workspaceLabel}
-                  </button>
-                  <div className="composer-dropdown__separator" role="separator" />
-                  {threadWorkspace.mode === "worktree" ? (
-                    <button
-                      className="composer-dropdown__option"
-                      disabled={!canHandoffThreadWorkspace}
-                      role="menuitem"
-                      type="button"
-                      onClick={() => openHandoffDialog("worktree-to-worktree")}
-                    >
-                      <span aria-hidden="true" className="composer-dropdown__check" />
-                      Handoff to New Worktree
-                    </button>
-                  ) : null}
-                  <button
-                    className="composer-dropdown__option"
-                    disabled={!canHandoffThreadWorkspace}
-                    role="menuitem"
-                    type="button"
-                    onClick={() => {
-                      setWorkspaceMenuOpen(false);
-                      openHandoffDialog(
-                        threadWorkspace.mode === "worktree"
-                          ? "worktree-to-local"
-                          : "local-to-worktree"
-                      );
-                    }}
-                  >
-                    <span aria-hidden="true" className="composer-dropdown__check" />
-                    {threadWorkspace.mode === "worktree"
-                      ? "Handoff to Local"
-                      : "Handoff to New Worktree"}
-                  </button>
-                  <button
-                    className="composer-dropdown__option"
-                    disabled={!canMoveThreadProject}
-                    role="menuitem"
-                    type="button"
-                    onClick={() => openHandoffDialog("to-project")}
-                  >
-                    <span aria-hidden="true" className="composer-dropdown__check" />
-                    Move to Project
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {props.launchpad &&
-          launchpadWorkspaceValue === "worktree" &&
-          launchpadBranchPickerOptions.length > 0 ? (
-            <BranchPicker
-              ariaLabel="Base branch"
-              id="launchpad-branch"
-              disabled={launchpadSubmitting}
-              projectLabel={props.directory?.label}
-              value={
-                normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
-                normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
-                props.directory?.gitStatus?.defaultBranch ??
-                ""
-              }
-              options={launchpadBranchPickerOptions}
-              onChange={(value) => {
-                handleLaunchpadPatch({ branchName: value || undefined });
-              }}
-            />
-          ) : null}
-
           {modelSettingsPicker ? (
             <ModelSettingsPicker
               id="composer-model"
@@ -16237,41 +17151,42 @@ function useComposerController(props: ComposerProps) {
             />
           ) : null}
 
-          {(props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length ? (
-            <ComposerDropdown
-              id="composer-service-tier"
-              ariaLabel="Service tier"
-              disabled={launchpadSubmitting}
-              value={selectedServiceTier ?? ""}
-              options={backend.launchpadOptions.serviceTiers.map((tier) => ({
-                label: tier,
-                value: tier,
-              }))}
-              onChange={(value) => {
-                const serviceTier = value;
-                if (props.launchpad) {
-                  handleLaunchpadPatch({ serviceTier });
-                  return;
-                }
-                handleThreadModelSettingsPatch({ serviceTier });
-              }}
-            />
-          ) : null}
+          {props.launchpadMachineChipHost
+            ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
+            : null}
 
+          {(props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length
+            ? renderFoldSlot("details", (
+              <ComposerDropdown
+                id="composer-service-tier"
+                ariaLabel="Service tier"
+                disabled={launchpadSubmitting}
+                value={selectedServiceTier ?? ""}
+                options={backend.launchpadOptions.serviceTiers.map((tier) => ({
+                  label: tier,
+                  value: tier,
+                }))}
+                onChange={(value) => {
+                  const serviceTier = value;
+                  if (props.launchpad) {
+                    handleLaunchpadPatch({ serviceTier });
+                    return;
+                  }
+                  handleThreadModelSettingsPatch({ serviceTier });
+                }}
+              />
+            ))
+            : null}
 
-          {threadSkillProfile || props.launchpad?.backend === "codex" ? (
-            <CodexSkillProfileControl
-              profiles={props.codexSkillProfiles}
-              selected={launchpadSkillProfile}
-              selectionId={props.launchpad?.codexSkillProfileId}
-              snapshot={threadSkillProfile}
-              disabled={launchpadSubmitting || composerDisabled}
-              onChange={props.launchpad ? (id) => handleLaunchpadPatch({ codexSkillProfileId: id }) : undefined}
-              onEdit={filesystemFederationTarget?.scope !== "remote" ? props.onOpenCodexSkillProfiles : undefined}
-            />
-          ) : null}
+          {renderThreadWhere()}
 
-          {supportsPlanMode ? (
+          {controlSkillProfile || props.launchpad?.backend === "codex"
+            ? renderFoldSlot("details", <CodexSkillProfileControl {...skillProfile} />)
+            : null}
+
+          {/* Plan folds with the Details controls while it is off. Once on,
+              it stays in the row, so the next send's mode is never hidden. */}
+          {supportsPlanMode ? renderFoldSlot(planModeEnabled ? undefined : "details", (
             <button
               type="button"
               className={`composer__toggle tooltip-target${
@@ -16285,46 +17200,29 @@ function useComposerController(props: ComposerProps) {
             >
               <PlanIcon size={15} aria-hidden="true" />
             </button>
-          ) : null}
+          )) : null}
 
-          {props.thread && showPrAutoDispatchToggle ? (
+          {props.thread && threadAutoFix ? renderFoldSlot("details", (
             <ComposerPrMenu
               thread={props.thread}
               desktopApi={props.desktopApi}
-              watchMergeBuildsDefault={prMergeBuildWatchDefault}
+              watchMergeBuildsDefault={threadAutoFix.watchMergeBuildsDefault}
               primaryPrs={primaryWorkspacePullRequests(props.thread)}
-              className={`composer__toggle${
-                props.thread.prAutoDispatchEnabled ? " is-active" : ""
-              }${prAutoDispatchProjectMuted ? " is-project-overridden" : ""}${
-                prAutoDispatchIdle ? " is-idle" : ""
-              }`}
-              // The lit button keeps the thread's own Auto-fix value; this
-              // says what the project, or an ended PR, does to it, which the
-              // tooltip only shows on hover.
-              ariaDescription={!prAutoDispatchAvailable
-                ? undefined
-                : prAutoDispatchIdle
-                  ? prAutoDispatchIdleTooltip
-                  : prAutoDispatchProjectOverride?.tooltip}
-              tooltip={prAutoDispatchTooltip}
-              autoFix={{
-                checked: Boolean(props.thread.prAutoDispatchEnabled),
-                available: prAutoDispatchAvailable,
-                unavailableDetail: !backgroundPrPollingEnabled ? "PR polling is off" : "Not allowed in Git settings",
-                onToggle: (enabled) => { void props.onSetThreadPrAutoDispatch?.(enabled); },
-                coverage: describeAutoFixCoverage(props.thread, prAutoDispatchProjectAutomation),
-                // A peer that predates one PR's switch would toggle the thread.
-                onTogglePr: props.onSetThreadPrAutoDispatch
-                  && (!props.thread.federation
-                    || props.thread.federation.capabilities?.includes("thread_pull_request_auto_fix_v1") === true)
-                  ? (prKey, enabled) => { void props.onSetThreadPrAutoDispatch?.(enabled, prKey); }
-                  : undefined,
-              }}
+              anchorRef={threadOptionsTriggerRef}
+              openRequest={prMenuOpenRequest}
+              className={`composer__toggle${threadAutoFix.stateClassName}`}
+              ariaDescription={threadAutoFix.ariaDescription}
+              tooltip={threadAutoFix.tooltip}
+              autoFix={threadAutoFix.toggle}
             />
-          ) : null}
+          )) : null}
 
-          {props.onPickDirectoryForReference ||
-          props.desktopApi?.pickFileFromDisk ? (
+          {localPresetLaunchpad?.agent ? renderFoldSlot("details", (
+            <button className="button button--ghost composer-agent-preset-chip" disabled={launchpadSubmitting} type="button"
+              onClick={() => setAgentPresetScope(localPresetLaunchpad.directoryKey)}>Agent · {localPresetLaunchpad.agent.name}</button>
+          )) : null}
+
+          {composerHasReferencePicker() ? renderFoldSlot("attach", (
             <ReferencePicker
               open={addReferenceMenuOpen}
               onClose={() => setAddReferenceMenuOpen(false)}
@@ -16397,11 +17295,16 @@ function useComposerController(props: ComposerProps) {
                 <PlusIcon size={15} aria-hidden="true" />
               </button>
             </ReferencePicker>
-          ) : null}
+          ), attachFolded && addReferenceMenuOpen) : null}
 
-          {dictationApi && (!preparingSend || dictation.phase === "idle") ? renderDictationButton() : null}
+          {dictationApi && (!preparingSend || dictation.phase === "idle")
+            ? renderFoldSlot(dictationTier, renderDictationButton())
+            : null}
           <ComposerThreadOptionsMenu
             key={composerScopeKey}
+            triggerRef={threadOptionsTriggerRef}
+            renderFoldedItems={renderFoldedComposerItems}
+            draftText={canonicalDraft}
             agentThread={props.thread?.agentChange && !props.thread.agentChange.error
               ? props.thread.agentChange.enabled
               : Boolean(props.launchpad?.agent ?? props.thread?.agent)}
@@ -16457,9 +17360,8 @@ function useComposerController(props: ComposerProps) {
                 }
               : {})}
             {...(tokenMiserEnabled === true
-              && ((props.launchpad?.backend === "codex" && props.onUpdateLaunchpad)
-                || (props.thread?.source === "codex"
-                  && props.desktopApi?.setThreadTokenMiser))
+              && ((props.launchpad && props.onUpdateLaunchpad)
+                || (props.thread && props.desktopApi?.setThreadTokenMiser))
               ? {
                   tokenMiser: props.launchpad?.tokenMiserEnabled
                     ?? props.thread?.tokenMiserEnabled
@@ -16476,10 +17378,6 @@ function useComposerController(props: ComposerProps) {
             mcpConnectionCount={props.mcpConnectionCount}
             onShowMcpAccess={props.onShowMcpAccess}
           />
-          {localPresetLaunchpad?.agent ? (
-            <button className="button button--ghost composer-agent-preset-chip" disabled={launchpadSubmitting} type="button"
-              onClick={() => setAgentPresetScope(localPresetLaunchpad.directoryKey)}>Agent · {localPresetLaunchpad.agent.name}</button>
-          ) : null}
           {localPresetLaunchpad && props.desktopApi && agentPresetScope === localPresetLaunchpad.directoryKey ? (
             <AgentPresetDialog key={agentPresetScope} launchpad={localPresetLaunchpad} desktopApi={props.desktopApi}
               onClose={() => setAgentPresetScope(undefined)} onApply={async (values, agentPresetId) => {
@@ -16497,34 +17395,86 @@ function useComposerController(props: ComposerProps) {
     );
   }
 
+  /**
+   * Folders the draft @-mentions. They belong to the message, so they sit
+   * above the control row rather than in it.
+   */
+  function renderComposerDirectoryReferences(): ReactNode {
+    if (referencedDirectories.length === 0) return null;
+    // Two references with one name read apart by their parent folders.
+    const hints = directoryLabelHints(referencedDirectories.map((directory) => ({
+      key: directory.key,
+      label: directory.label,
+      path: directory.path,
+    })));
+    return (
+      <div className="composer__directory-references" role="group" aria-label="Referenced folders">
+        {referencedDirectories.map((directory) => {
+          const path = directory.path ?? "";
+          const hint = hints.get(directory.key);
+          const missing = isDirectoryMissing(directory);
+          const target = { path, label: directory.label, directory, ...(hint ? { hint } : {}) };
+          return (
+            <button
+              key={directory.key}
+              aria-describedby={directoryReferenceCard.describedBy(path)}
+              aria-expanded={directoryReferenceCard.isOpenFor(path)}
+              aria-label={`${directory.label}${hint ? ` ${hint}` : ""}${missing ? ", folder missing" : ""}`}
+              className="composer__directory-reference"
+              data-missing={missing ? "" : undefined}
+              type="button"
+              onClick={(event) => directoryReferenceCard.toggleFromPress(target, event.currentTarget)}
+              onPointerEnter={(event) => directoryReferenceCard.hoverAnchor(target, event.currentTarget)}
+              onPointerLeave={directoryReferenceCard.leaveAnchor}
+            >
+              {missing
+                ? <AlertCircleIcon size={13} aria-hidden="true" />
+                : <FolderIcon size={13} aria-hidden="true" />}
+              <span className="composer__directory-reference-label">
+                {directory.label}
+              </span>
+              {hint ? (
+                <>
+                  {" "}
+                  <span className="composer__directory-reference-hint">{hint}</span>
+                </>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
   function renderDictationButton(): ReactNode {
     return (
-      <button
-        type="button"
-        className={`composer__toggle tooltip-target${dictation.phase === "idle" ? "" : " is-active"}`}
-        aria-label={dictationLabel}
-        data-tooltip={dictation.phase === "idle" ? `Dictate with OpenAI · ${DICTATION_PRICE}` : dictationLabel}
+      <ComposerDictationButton
+        phase={dictation.phase}
+        label={dictationLabel}
+        tooltip={dictationTooltip}
         disabled={dictation.phase === "finishing"
           || (dictation.phase === "idle" && (launchpadSubmitting || forking))}
         onClick={toggleDictation}
-      >
-        <MicIcon size={15} aria-hidden="true" />
-      </button>
+      />
     );
   }
 
   function renderComposerFooter(): ReactNode {
     const hasSetup = Boolean(props.launchpad || props.thread);
+    const runSplit = composerRunSplitProps();
+    // A new thread's environment is in its Where panel, not this group.
     const hasApplicationActions = Boolean(
-      launchpadCodexEnvironmentOptions.length > 0
-      || threadCodexEnvironmentOptions.length > 0
-      || props.thread?.codexEnvironmentRuntime
+      runSplit
       || (workspaceOpenPath && (editorApplication || terminalApplication))
-      || (props.thread && !props.launchpad && props.integratedTerminal),
+      || props.integratedTerminal,
     );
     return (
       <div
         className={hasSetup ? "composer__setup" : "composer__footer"}
+        data-folded-tiers={hasSetup ? composerRowFold.foldedTierCount : undefined}
+        data-overflowing={hasSetup && composerRowFold.overflows ? "" : undefined}
+        ref={hasSetup ? composerRowFold.rowRef : undefined}
+        role={hasSetup ? "group" : undefined}
         aria-label={
           props.launchpad
             ? "New thread settings"
@@ -16535,170 +17485,34 @@ function useComposerController(props: ComposerProps) {
       >
         {renderComposerToolbar()}
         {hasApplicationActions ? (
-          <div className="composer__application-actions" aria-label="Composer tools">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools" data-composer-row-group="">
             <fieldset
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
             >
-            {props.launchpad && launchpadCodexEnvironmentOptions.length > 0 ? (
-              <ComposerDropdown
-                ariaLabel="Environment"
-                busy={
-                  props.environmentSetup?.phase === "setup"
-                  && props.environmentSetup.status === "running"
-                }
-                compact
-                dense
-                disabled={launchpadSubmitting}
-                menuAction={environmentMenuAction}
-                icon={FileCodeIcon}
-                value={props.launchpad.codexEnvironmentId ?? ""}
-                options={[
-                  { label: "No environment", value: "" },
-                  ...launchpadCodexEnvironmentOptions.map((environment) => ({
-                    label: environment.name,
-                    value: environment.id,
-                  })),
-                ]}
-                onChange={(value) => {
-                  const environment = launchpadCodexEnvironmentOptions.find(
-                    (candidate) => candidate.id === value,
-                  );
-                  handleLaunchpadPatch({
-                    codexEnvironmentId: environment?.id,
-                    codexEnvironmentExecutionTarget: environment
-                      ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
-                      : undefined,
-                    codexEnvironmentActionId: undefined,
-                  });
-                }}
+            {workspaceOpenPath && editorApplication ? renderFoldSlot("details", (
+              <ComposerApplicationButton
+                application={editorApplication}
+                label={editorApplication.name}
+                onOpen={openWorkspaceApplication}
               />
-            ) : null}
-
-            {!props.launchpad && threadCodexEnvironmentPickerOptions.length > 0 ? (
-              <ComposerDropdown
-                ariaLabel="Environment"
-                busy={threadEnvironmentBusy}
-                compact
-                dense
-                disabled={!props.desktopApi?.setCodexThreadEnvironment}
-                menuAction={environmentMenuAction}
-                icon={FileCodeIcon}
-                value={threadEnvironmentValue}
-                options={[
-                  { label: "No environment", value: "" },
-                  ...threadCodexEnvironmentPickerOptions.map((environment) =>
-                    threadCodexEnvironmentOptions.includes(environment)
-                      ? { label: environment.name, value: environment.id }
-                      : {
-                          // Main re-reads the workspace to select one, so an
-                          // environment it cannot find stays on the chip only.
-                          description: "Not found in this workspace",
-                          disabled: true,
-                          label: environment.name,
-                          value: environment.id,
-                        },
-                  ),
-                ]}
-                onChange={(value) => {
-                  const environment = threadCodexEnvironmentPickerOptions.find(
-                    (candidate) => candidate.id === value,
-                  );
-                  const actionId = resolveSelectedCodexEnvironmentActionId({
-                    environment,
-                    actionIdByEnvironmentId:
-                      props.thread?.codexEnvironmentRuntime
-                        ?.selectedActionIdByEnvironmentId,
-                  });
-                  void setThreadCodexEnvironment(value || undefined, actionId);
-                }}
+            )) : null}
+            {workspaceOpenPath && terminalApplication ? renderFoldSlot("details", (
+              <ComposerApplicationButton
+                application={terminalApplication}
+                label={terminalApplication.name}
+                onOpen={openWorkspaceApplication}
               />
-            ) : null}
-
-            {props.thread?.codexEnvironmentRuntime ? (
-              // Split chip (issue #240 follow-up): the left segment runs the
-              // selected command (orange CTA hover); the right segment is the
-              // command picker. Click left to run, right to choose.
-              <div className="composer__run-split">
-                <button
-                  aria-busy={currentThreadEnvActionStarting || undefined}
-                  aria-label="Run"
-                  className="composer__run-split-play tooltip-target"
-                  data-tooltip={
-                    selectedThreadCodexAction
-                      ? `Run ${selectedThreadCodexAction.name}`
-                      : "Run command"
-                  }
-                  disabled={
-                    currentThreadEnvActionStarting ||
-                    threadEnvironmentBusy ||
-                    !selectedThreadCodexAction ||
-                    !props.desktopApi?.runCodexEnvironmentAction
-                  }
-                  type="button"
-                  onClick={() => {
-                    void runThreadCodexEnvironmentAction();
-                  }}
-                >
-                  {currentThreadEnvActionStarting ? (
-                    <PendingSpinner
-                      pairing="standalone"
-                      standaloneReason="The Run button swaps its play glyph for a bare ring; its only text is the aria-label."
-                    />
-                  ) : (
-                    <PlayIcon size={13} aria-hidden="true" />
-                  )}
-                </button>
-                <ComposerDropdown
-                  ariaLabel="Environment command"
-                  compact
-                  disabled={
-                    threadEnvironmentBusy ||
-                    threadCodexEnvironmentActions.length === 0 ||
-                    !props.desktopApi?.runCodexEnvironmentAction
-                  }
-                  value={selectedThreadCodexAction?.id ?? ""}
-                  options={
-                    threadCodexEnvironmentActions.length > 0
-                      ? threadCodexEnvironmentActions.map((action) => ({
-                          label: action.name,
-                          value: action.id,
-                        }))
-                      : [{ label: "No commands", value: "" }]
-                  }
-                  onChange={(value) => {
-                    void setThreadCodexEnvironment(
-                      props.thread?.codexEnvironmentRuntime?.environmentId,
-                      value || undefined,
-                    );
-                  }}
-                />
-              </div>
-            ) : null}
-
+            )) : null}
             </fieldset>
-            {/* Panel visibility stays interactive through send preparation. */}
-            {props.thread && !props.launchpad && props.integratedTerminal ? (
+            {props.integratedTerminal ? (
               <ComposerTerminalToggle {...props.integratedTerminal} />
             ) : null}
             <fieldset
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
             >
-            {workspaceOpenPath && editorApplication ? (
-              <ComposerApplicationButton
-                application={editorApplication}
-                label={editorApplication.name}
-                onOpen={openWorkspaceApplication}
-              />
-            ) : null}
-            {workspaceOpenPath && terminalApplication ? (
-              <ComposerApplicationButton
-                application={terminalApplication}
-                label={terminalApplication.name}
-                onOpen={openWorkspaceApplication}
-              />
-            ) : null}
+            {runSplit ? renderFoldSlot("run", <ComposerRunSplit {...runSplit} />) : null}
             </fieldset>
           </div>
         ) : null}
@@ -16712,7 +17526,7 @@ function useComposerController(props: ComposerProps) {
           <ContextWindowMoon
             autoCompaction={props.autoCompaction}
             contextWindow={props.contextWindow}
-            model={selectedModelOption?.id ?? currentSettings?.model}
+            model={selectedModelOption?.id ?? currentSettings?.model ?? props.thread?.model}
             thread={props.thread}
             onOpenUsage={props.desktopApi?.openUsageActivity
               ? () => void props.desktopApi?.openUsageActivity?.({
@@ -16733,15 +17547,25 @@ function useComposerController(props: ComposerProps) {
           ) : null}
           {activeTurnId ? (
             <button
-              className="button button--ghost"
+              aria-busy={interrupting || undefined}
+              aria-label={interrupting ? "Stopping" : "Stop"}
+              className="composer__stop-button tooltip-target"
               data-testid="composer-stop-turn"
+              data-tooltip={interrupting ? "Stopping…" : "Stop"}
               disabled={preparingSend || props.disabled || interrupting}
               type="button"
               onClick={() => {
                 void stopTurn();
               }}
             >
-              {interrupting ? "Stopping…" : "Stop"}
+              {interrupting ? (
+                <PendingSpinner
+                  pairing="standalone"
+                  standaloneReason="The Stop button swaps its square for a bare ring; its only text is the aria-label."
+                />
+              ) : (
+                <StopIcon size={12} aria-hidden="true" />
+              )}
             </button>
           ) : null}
           {props.launchpadMaterializing && props.onCancelLaunchpadStartup ? (
@@ -16853,6 +17677,7 @@ function useComposerController(props: ComposerProps) {
                   </span>
                 </button>
               ) : null}
+              {/* Icon-only: the label is its accessible name and tooltip. */}
               <button
                 {...submitTooltip.buttonProps}
                 className="button composer__send-submit-button"
@@ -16861,8 +17686,10 @@ function useComposerController(props: ComposerProps) {
               >
                 {preparingSend ? (
                   <PendingSpinner pairing="paired" size="sm" />
-                ) : null}
-                {submitButtonLabel}
+                ) : (
+                  <ArrowUpIcon aria-hidden="true" size={14} />
+                )}
+                <span className="composer__send-label">{submitButtonLabel}</span>
               </button>
               {submitTooltip.tooltipNode}
             </div>
@@ -17217,6 +18044,19 @@ function useComposerController(props: ComposerProps) {
                       </label>
                     </>
                   ) : null}
+                  {fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                    <div className="workspace-handoff-dialog__field">
+                      <span aria-hidden="true">If another thread still uses this worktree, leave it on</span>
+                      <BranchPicker
+                        ariaLabel="If another thread still uses this worktree, leave it on"
+                        className="branch-picker--dialog"
+                        disabled={handoffSubmitting}
+                        options={leaveSourceBranchOptions}
+                        value={leaveSourceBranch}
+                        onChange={setLeaveSourceBranch}
+                      />
+                    </div>
+                  ) : null}
                   {handoffDialog === "local-to-worktree" && localHandoffStrategy === "move-branch" ? (
                     <div className="workspace-handoff-dialog__field">
                       <span aria-hidden="true">Leave current checkout on</span>
@@ -17291,6 +18131,10 @@ function useComposerController(props: ComposerProps) {
                         : "The current worktree stays on disk with its branch and its uncommitted changes."}
                   </p>
                 </>
+              ) : fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                <p className="workspace-handoff-dialog__note">
+                  The current worktree is archived with a checkpoint. If another thread still uses it, it stays on disk on the branch chosen above, and that thread keeps working there.
+                </p>
               ) : fromWorktreeToNew ? (
                 <p className="workspace-handoff-dialog__note">
                   The current worktree is archived with a checkpoint. Its branch stays where it is.
@@ -17370,10 +18214,11 @@ function useComposerController(props: ComposerProps) {
           onDismiss: environmentSetup.onDismiss
             ? () => {
                 if (
-                  environmentError?.selectedEnvironmentId
-                  === environmentSetup.environmentId
+                  props.thread
+                  && threadEnvFailure
+                  && threadEnvFailure.environmentId === environmentSetup.environmentId
                 ) {
-                  setEnvironmentError(undefined);
+                  threadEnvSelections.dismiss(props.thread, threadEnvFailure);
                 }
                 environmentSetup.onDismiss?.();
               }
@@ -17397,9 +18242,11 @@ function useComposerController(props: ComposerProps) {
   }
 
   function renderComposerView(): ReactNode {
+    const reviewFromTodo = isReviewComposerOpen && Boolean(reviewConfig?.reviewTodo);
     return (
       <>
         <form
+          ref={setComposerFormElement}
           className="composer"
           aria-busy={preparingSend}
           data-composer-implementation="tiptap-wysiwyg-markdown-chips"
@@ -17449,6 +18296,15 @@ function useComposerController(props: ComposerProps) {
             Preparing image attachments…
           </p>
         ) : null}
+        {/* The draft stays on screen and selectable, so this line and the
+            `is-readonly` fill are what tell a sighted operator why a click
+            gets no caret. It sits with the other pre-send status lines,
+            above the box, not inside it. */}
+        {preparingSend ? (
+          <p className="composer__meta" role="status">
+            Preparing to send…
+          </p>
+        ) : null}
         {renderComposerAttachments()}
 
         {uploadingRemoteFileCount > 0 ? (
@@ -17485,6 +18341,31 @@ function useComposerController(props: ComposerProps) {
           </p>
         ) : null}
 
+        {draftHiddenSkills.length ? (
+          <p className="composer__meta" role="status">
+            {draftHiddenSkills.length === 1
+              ? `$${draftHiddenSkills[0]} is hidden`
+              : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
+            {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
+          </p>
+        ) : null}
+
+        </fieldset>
+        {/* One box: the input, the folders the draft mentions, and the
+            control row. The review panel stands in for the input, so a
+            to-do card's accent edge and arrival belong to the box. */}
+        <div
+          className={[
+            "composer__box",
+            reviewFromTodo ? "composer__box--review-from-todo" : "",
+            // Two names for one animation, so each arrival restarts it.
+            reviewFromTodo && reviewPanelArrival > 0
+              ? `is-arriving-${reviewPanelArrival % 2 === 0 ? "even" : "odd"}`
+              : "",
+          ].filter(Boolean).join(" ")}
+        >
+        {renderLaunchpadWorkspaceBar()}
+        <fieldset className="composer__pending-controls" disabled={preparingSend}>
         <div className="composer__input-wrap" ref={inputWrapRef}>
           {isReviewComposerOpen ? (
             renderComposerReviewConfig()
@@ -17510,6 +18391,10 @@ function useComposerController(props: ComposerProps) {
               }}
               selectionRequest={composerSelectionRequest}
               editorDocument={editorDocument}
+              skills={props.skills}
+              skillPasteScope={skillPickerScope}
+              hydratePastedLinks={(text) => hydrateComposerDraft(text, props.skills, threadLinks, pullRequestLinks)}
+              onEnsureSkillsLoaded={skillPickerLoadKey ? undefined : props.onEnsureSkillsLoaded}
               skillTokens={displaySkillTokens}
               hiddenSkillNames={hiddenSkillNames}
               value={draft}
@@ -17522,68 +18407,41 @@ function useComposerController(props: ComposerProps) {
               onKeyDown={handleTiptapComposerKeyDown}
               onSkillChipPointerEnter={skillOriginCard.hoverAnchor}
               onSkillChipPointerLeave={skillOriginCard.leaveAnchor}
+              onDirectoryChipPointerEnter={directoryReferenceCard.hoverAnchor}
+              onDirectoryChipPointerLeave={directoryReferenceCard.leaveAnchor}
             />
           )}
           {/* One card for the picker's origin chips and the draft's `$skill`
             chips. It portals to the body, so where it sits here only decides
             that it outlives the picker. */}
           {skillOriginCard.cardNode}
-          {draftHiddenSkills.length ? (
-            <p className="composer__meta" role="status">
-              {draftHiddenSkills.length === 1
-                ? `$${draftHiddenSkills[0]} is hidden`
-                : `$${draftHiddenSkills[0]} and ${draftHiddenSkills.length - 1} more are hidden`}
-              {" "}on this thread by the {profileName} profile. Codex won't load {draftHiddenSkills.length === 1 ? "it" : "them"}. The text is sent as written.
-            </p>
-          ) : null}
-
-          {/* The draft is deliberately still on screen and still selectable, so
-            the only thing distinguishing it from a live input is this line and
-            the `is-readonly` fill behind it. `aria-readonly` covers assistive
-            tech; nothing else covered a sighted operator, who would otherwise
-            click in, get no caret, and lose the keystrokes silently. */}
-          {preparingSend ? (
-            <p className="composer__meta composer__held-notice" role="status">
-              Message held while checks run. Select and copy still work.
-            </p>
-          ) : null}
+          {directoryReferenceCard.cardNode}
 
           {renderComposerAutocomplete()}
         </div>
-
+        </fieldset>
+        {/* Outside the fieldset, which must keep the input wrap as its only
+            child: in Chromium, the row arriving there in the same frame as
+            an `@` pick left the input with no box. See `.composer__input-wrap`
+            in app.css. The row holds no controls to disable. */}
+        {isReviewComposerOpen ? null : (
+          <ComposerPeekBar
+            inputWrapRef={inputWrapRef}
+            attachmentCount={
+              imageAttachments.length
+              + visibleFileAttachments.length
+              + pdfPreviewReferences.length
+              + remoteFileUploads.uploads.length
+            }
+            onExpand={() => inputRef.current?.focus()}
+          />
+        )}
+        {renderComposerDirectoryReferences()}
+        {renderComposerFooter()}
+        </div>
+        <fieldset className="composer__pending-controls" disabled={preparingSend}>
         {renderComposerWorkspaceHandoff()}
         </fieldset>
-        {renderComposerFooter()}
-
-        {props.unavailableReason ? (
-         <p className="composer__meta composer__meta--error">
-           {props.unavailableReason}
-         </p>
-        ) : null}
-        {props.thread?.agentChange && !props.thread.agentChange.error ? (
-          <p className="composer__meta" role="status">
-            {formatAgentChangeStatus(props.thread.agentChange)}
-          </p>
-        ) : null}
-        {!props.skillError && props.skillLoading ? (
-          <p className="composer__meta">Loading skills…</p>
-        ) : null}
-        {props.updatingExecutionMode ? (
-          <p className="composer__meta">
-            Switching to {formatExecutionModeLabel(props.updatingExecutionMode)}…
-          </p>
-        ) : null}
-        {props.disabled && backend?.available === false && !backend.discoveryPending ? (
-          <p className="composer__meta">
-            {props.launchpad
-              ? "This backend is unavailable right now. Your draft stays here until send is available again."
-              : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable."}
-          </p>
-        ) : !props.pendingRequestActive && props.pendingUserInputActive ? (
-          <p className="composer__meta">
-            Waiting for input before this turn can continue.
-          </p>
-        ) : null}
         </form>
         {fullAccessRiskDialog}
         {renderComposerImageLightbox()}
@@ -17612,6 +18470,162 @@ function formatQueuedPermissionLabel(
 
 function ComposerView({ render }: { render: () => ReactNode }) {
   return render();
+}
+
+/**
+ * Band row explaining why sending is currently blocked (backend unavailable,
+ * auth required, or offline remote machine) without pushing `.composer__box`
+ * upward from below.
+ */
+function ComposerUnavailableRow({
+  backendUnavailable,
+  launchpad,
+  unavailableLabel,
+  unavailableReason,
+  unavailableTone = "danger",
+}: {
+  backendUnavailable: boolean;
+  launchpad: boolean;
+  unavailableLabel?: string;
+  unavailableReason: string | undefined;
+  unavailableTone?: "danger" | "warning";
+}): ReactNode {
+  if (!unavailableReason && !backendUnavailable) return null;
+  const label = unavailableLabel ?? (backendUnavailable ? "Backend unavailable" : "Unavailable");
+  const showBackendDraftingNote = backendUnavailable && !unavailableLabel;
+  const draftingNote = unavailableReason
+    ? launchpad
+      ? "Your draft stays here until send is available again."
+      : "You can keep drafting, but send is unavailable."
+    : launchpad
+      ? "This backend is unavailable right now. Your draft stays here until send is available again."
+      : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable.";
+  const toneClass = unavailableTone === "warning"
+    ? "composer__queued--warning"
+    : unavailableReason
+      ? "composer__queued--failed"
+      : "";
+
+  return (
+    <div
+      className={[
+        "composer__queued",
+        "composer__queued--unavailable",
+        toneClass,
+      ].filter(Boolean).join(" ")}
+      role={unavailableTone === "warning" ? "status" : "group"}
+      aria-label={label}
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">{label}</span>
+        {unavailableReason ? (
+          <span className="composer__queued-text composer__queued-text--wrap">
+            {unavailableReason}
+          </span>
+        ) : null}
+        {showBackendDraftingNote ? (
+          <span
+            className={
+              unavailableReason
+                ? "composer__queued-note"
+                : "composer__queued-text composer__queued-text--wrap"
+            }
+          >
+            {draftingNote}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function formatComposerUnavailableModelError(
+  message: string | undefined,
+  providerLabel: string | undefined,
+  hasContext: boolean,
+): string | undefined {
+  const parsed = parseUnavailableModelError(message);
+  if (!parsed) return message;
+  return formatUnavailableModelRecoveryPrompt({
+    model: parsed.model,
+    providerLabel: providerLabel ?? parsed.backend ?? "this provider",
+    hasContext,
+  });
+}
+
+function ComposerUnavailableModelRow({
+  model,
+  providerLabel,
+}: {
+  model: string | undefined;
+  providerLabel: string | undefined;
+}): ReactNode {
+  if (!model) return null;
+  const provider = providerLabel ?? "this provider";
+  return (
+    <div
+      className="composer__queued composer__queued--unavailable composer__queued--failed"
+      role="group"
+      aria-label="Model unavailable"
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">Model unavailable</span>
+        <span className="composer__queued-text composer__queued-text--wrap">
+          {`Model "${model}" is not available for ${provider}. Choose a new model below to continue.`}
+        </span>
+        <span className="composer__queued-note">
+          {UNAVAILABLE_MODEL_SWITCH_COST_NOTE}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Band row for an Agent promotion/removal queued behind an active turn,
+ * paired with `Permissions queued` above `.composer__box`.
+ */
+function ComposerQueuedAgentRow({
+  agentChange,
+  canCancel,
+  cancelling,
+  onCancel,
+}: {
+  agentChange: NavigationThreadSummary["agentChange"];
+  canCancel: boolean;
+  cancelling: boolean;
+  onCancel: () => void;
+}): ReactNode {
+  if (!agentChange || agentChange.error) return null;
+  return (
+    <div
+      className="composer__queued composer__queued--permissions"
+      role="group"
+      aria-label="Queued Agent change"
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">Agent queued</span>
+        <span
+          className="composer__queued-text composer__queued-text--wrap"
+          role="status"
+        >
+          {formatAgentChangeStatus(agentChange)}
+        </span>
+      </div>
+      {canCancel ? (
+        <div className="composer__queued-actions">
+          <button
+            className="composer__secondary-action"
+            disabled={cancelling}
+            type="button"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -17884,15 +18898,15 @@ function ContextWindowMoon({
   // The card's copy depends on availability, not the callback identity.
   const opensUsage = Boolean(onOpenUsage);
   const moonStyle = useContextMoonStyle();
-  const savedRules = useAutoCompactionRules();
+  const effectiveRules = useEffectiveAutoCompactionRules();
   const backend = thread?.source;
-  const ownedElsewhere = Boolean(thread?.federation?.ref);
+  const ownedElsewhere = Boolean(thread?.federation?.ref || readRendererFederationTarget());
   // A rule's budget, when one matches, is the window the moon measures.
   const measured = useMemo(
     () => reportedContextWindow
-      ? applyContextWindowBudget({ contextWindow: reportedContextWindow, savedRules, backend, model, ownedElsewhere })
+      ? applyContextWindowBudget({ contextWindow: reportedContextWindow, effectiveRules, backend, model, ownedElsewhere })
       : undefined,
-    [backend, model, ownedElsewhere, reportedContextWindow, savedRules],
+    [backend, effectiveRules, model, ownedElsewhere, reportedContextWindow],
   );
   const awaitingContextUsage = autoCompaction?.phase === "verifying";
   const contextWindow = awaitingContextUsage ? undefined : measured?.contextWindow;
@@ -18124,13 +19138,15 @@ function ContextWindowUsageCard({
           ) : null}
         </div>
       ) : null}
-      {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+      {typeof contextWindow.cumulativeTotalTokens === "number" || contextWindow.cost ? (
         <div className="context-usage-card__section">
           <span className="context-usage-card__section-title">Session total</span>
-          <ContextUsageRow
-            label="Tokens"
-            value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
-          />
+          {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+            <ContextUsageRow
+              label="Tokens"
+              value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
+            />
+          ) : null}
           {typeof contextWindow.cumulativeCachedInputTokens === "number" ? (
             <ContextUsageCacheMeter
               cachedTokens={contextWindow.cumulativeCachedInputTokens}
@@ -18149,6 +19165,12 @@ function ContextWindowUsageCard({
               value={formatCompactNumber(contextWindow.cumulativeReasoningOutputTokens)}
             />
           ) : null}
+          {contextWindow.cost ? (
+            <ContextUsageRow
+              label="Cost"
+              value={formatContextUsageCost(contextWindow.cost)}
+            />
+          ) : null}
         </div>
       ) : null}
       {opensUsage ? (
@@ -18158,6 +19180,19 @@ function ContextWindowUsageCard({
       ) : null}
     </>
   );
+}
+
+function formatContextUsageCost(cost: { amount: number; currency: string }): string {
+  const formattedAmount =
+    cost.amount >= 0.1
+      ? cost.amount.toFixed(2)
+      : (() => {
+          const precise = cost.amount.toFixed(3);
+          return precise.endsWith("0") ? cost.amount.toFixed(2) : precise;
+        })();
+  return cost.currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${cost.currency}`;
 }
 
 function ContextUsageRow({ label, value }: { label: string; value: string }) {
@@ -18370,67 +19405,6 @@ function buildLaunchpadWorkspaceOptions(
   return options;
 }
 
-function normalizeSelectableLaunchpadBranch(branch?: string): string | undefined {
-  const value = branch?.trim();
-  if (!value || value.toUpperCase() === "HEAD") {
-    return undefined;
-  }
-  return value;
-}
-
-/**
- * Builds the recency-ordered, metadata-enriched branch list for the worktree
- * launchpad picker. Git branches (already sorted most-recently-touched first)
- * come first, then the selected/current/default branches as fallbacks so the
- * picker still functions before directory git status has loaded.
- */
-function buildLaunchpadBranchPickerOptions(
-  selectedBranch: string | undefined,
-  directory?: NavigationDirectorySummary,
-): LaunchpadBranchOption[] {
-  const details =
-    directory?.gitStatus?.baseBranchDetails ??
-    directory?.gitStatus?.branchDetails ??
-    [];
-  const detailByName = new Map(details.map((detail) => [detail.name, detail]));
-  const currentBranch = normalizeSelectableLaunchpadBranch(
-    directory?.gitStatus?.currentBranch,
-  );
-  const defaultBranch = normalizeSelectableLaunchpadBranch(
-    directory?.gitStatus?.defaultBranch,
-  );
-  const ordered: LaunchpadBranchOption[] = [];
-  const seen = new Set<string>();
-  const push = (candidate?: string): void => {
-    const name = normalizeSelectableLaunchpadBranch(candidate);
-    if (!name || seen.has(name)) {
-      return;
-    }
-    seen.add(name);
-    const detail = detailByName.get(name);
-    ordered.push({
-      name,
-      lastCommitAt: detail?.lastCommitAt,
-      inUse: detail?.inUse,
-      current: currentBranch ? name === currentBranch : false,
-      isDefault: defaultBranch ? name === defaultBranch : false,
-    });
-  };
-  // Recency-ordered branches: prefer the enriched details, fall back to the
-  // plain name list when details are unavailable (older snapshots, fixtures).
-  const orderedNames =
-    details.length > 0
-      ? details.map((detail) => detail.name)
-      : (directory?.gitStatus?.baseBranches ?? directory?.gitStatus?.branches ?? []);
-  for (const name of orderedNames) {
-    push(name);
-  }
-  push(selectedBranch);
-  push(directory?.gitStatus?.currentBranch);
-  push(directory?.gitStatus?.defaultBranch);
-  return ordered;
-}
-
 /**
  * The fresh-worktree base the handoff dialog selects first: the remote copy of
  * the default branch when it is listed, since it is usually the newest.
@@ -18448,76 +19422,6 @@ function pickFreshHandoffBaseRef(
 }
 
 /**
- * Formats a branch tip's last-commit time as a compact "touched ago" label
- * ("just now", "2m ago", "yesterday", "3w ago"). Returns undefined when the
- * timestamp is missing so the picker can omit the column.
- */
-function formatBranchRelativeTime(
-  lastCommitAt: number | undefined,
-  nowMs: number,
-): string | undefined {
-  if (!lastCommitAt || !Number.isFinite(lastCommitAt)) {
-    return undefined;
-  }
-  const deltaSeconds = Math.round((nowMs - lastCommitAt * 1000) / 1000);
-  if (deltaSeconds < 45) {
-    return "just now";
-  }
-  const minutes = Math.round(deltaSeconds / 60);
-  if (minutes < 60) {
-    return `${minutes}m ago`;
-  }
-  const hours = Math.round(deltaSeconds / 3600);
-  if (hours < 24) {
-    return `${hours}h ago`;
-  }
-  const days = Math.round(deltaSeconds / 86400);
-  if (days === 1) {
-    return "yesterday";
-  }
-  if (days < 7) {
-    return `${days}d ago`;
-  }
-  if (days < 30) {
-    return `${Math.round(days / 7)}w ago`;
-  }
-  const months = Math.round(days / 30);
-  if (months < 12) {
-    return `${months}mo ago`;
-  }
-  return `${Math.round(days / 365)}y ago`;
-}
-
-function formatThreadWorkspaceLabel(thread?: NavigationThreadSummary): string | undefined {
-  if (!thread) {
-    return undefined;
-  }
-
-  if (thread.linkedDirectories.some((directory) => directory.kind === "worktree")) {
-    return "Worktree";
-  }
-
-  if (
-    thread.linkedDirectories.some((directory) => directory.kind === "local") ||
-    thread.projectKey
-  ) {
-    return "Local";
-  }
-
-  return undefined;
-}
-
-type ThreadWorkspace = {
-  mode: "local" | "worktree";
-  /** True only when the path is known to be a git local/worktree relationship. */
-  gitBacked: boolean;
-  /** Repository/local checkout path. In Worktree mode this is not the command CWD. */
-  repositoryPath: string;
-  /** Current workspace path for opening apps and running thread-scoped commands. */
-  sourcePath: string;
-};
-
-/**
  * Single renderer source of truth for workspace-opening commands in the
  * thread composer. VS Code, terminal, and environment Run must all use this
  * value so Worktree threads launch from worktreePath and Local threads launch
@@ -18533,109 +19437,6 @@ function getComposerWorkspaceOpenPath(params: {
   }
 
   return params.threadWorkspace?.sourcePath ?? params.directory?.path;
-}
-
-function getThreadWorkspace(thread: NavigationThreadSummary): ThreadWorkspace | undefined {
-  const worktreeDirectory = thread.linkedDirectories.find(
-    (directory) => directory.kind === "worktree"
-  );
-  if (worktreeDirectory) {
-    return {
-      mode: "worktree",
-      gitBacked: true,
-      repositoryPath: worktreeDirectory.path,
-      sourcePath: worktreeDirectory.worktreePath ?? worktreeDirectory.path,
-    };
-  }
-
-  const localDirectory = thread.linkedDirectories.find(
-    (directory) => directory.kind === "local"
-  );
-  if (localDirectory) {
-    return {
-      mode: "local",
-      gitBacked: true,
-      repositoryPath: localDirectory.path,
-      sourcePath: localDirectory.path,
-    };
-  }
-
-  if (thread.projectKey) {
-    return {
-      mode: "local",
-      gitBacked: false,
-      repositoryPath: thread.projectKey,
-      sourcePath: thread.projectKey,
-    };
-  }
-
-  return undefined;
-}
-
-function hasPrimaryWorkspacePullRequest(
-  thread: NavigationThreadSummary,
-): boolean {
-  return primaryWorkspacePullRequests(thread).length > 0;
-}
-
-function primaryWorkspacePullRequests(
-  thread: NavigationThreadSummary,
-): NonNullable<NavigationThreadSummary["prs"]> {
-  const primaryRepository = getPrimaryWorkspaceRepository(thread);
-  if (!primaryRepository) return [];
-  return (thread.prs ?? []).filter((pr) =>
-    normalizeGitOriginUrl(`${pr.provider}/${pr.org}/${pr.repo}`)
-      === primaryRepository,
-  );
-}
-
-/**
- * What an Auto-fix chip says when every PR on the primary workspace has
- * merged or closed: it stays on, with nothing to repair. Undefined while any
- * of them is open, or when none is attached.
- */
-function describeEndedPullRequestAutoFix(
-  thread: NavigationThreadSummary,
-): string | undefined {
-  const prs = primaryWorkspacePullRequests(thread);
-  if (prs.length === 0) return undefined;
-  let latest: { number: number; state: "merged" | "closed" } | undefined;
-  for (const pr of prs) {
-    const state = resolveLifecycleState(pr);
-    if (state !== "merged" && state !== "closed") return undefined;
-    if (!latest || pr.number > latest.number) latest = { number: pr.number, state };
-  }
-  return latest
-    ? `Auto-fix PR is on, but #${latest.number} ${latest.state}. It starts again when an open PR is linked.`
-    : undefined;
-}
-
-function getPrimaryWorkspaceRepository(
-  thread: NavigationThreadSummary,
-): string | undefined {
-  return (
-    normalizeGitOriginUrl(thread.primaryGitRepository)
-    ?? normalizeGitOriginUrl(thread.gitOriginUrl)
-  );
-}
-
-function isThreadWorkspaceHandoffEligible(params: {
-  sourceBranch?: string;
-  threadWorkspace?: ThreadWorkspace;
-}): boolean {
-  if (!params.threadWorkspace) {
-    return false;
-  }
-
-  if (!params.threadWorkspace.gitBacked) {
-    return false;
-  }
-
-  if (params.threadWorkspace.mode === "worktree") {
-    return true;
-  }
-
-  return Boolean(params.sourceBranch?.trim());
 }
 
 function buildHandoffBranchSuggestion(sourceBranch: string | undefined): string {
@@ -18672,6 +19473,28 @@ function getLeaveLocalBranchOptions(params: {
     : candidates;
 
   return ["HEAD", ...new Set(ordered)];
+}
+
+/**
+ * Options for "leave old worktree on" when the current branch moves out of a
+ * worktree another thread still uses: Detached HEAD first (the default), then
+ * the branches that worktree was on before, then every other free branch.
+ */
+function buildLeaveSourceWorktreeBranchPickerOptions(params: {
+  currentBranch?: string;
+  directory?: NavigationDirectorySummary;
+  recentBranches?: string[];
+}): LaunchpadBranchOption[] {
+  const [detached, ...rest] = buildLeaveLocalBranchPickerOptions(params);
+  const byName = new Map(rest.map((option) => [option.name, option]));
+  const recent = (params.recentBranches ?? [])
+    .filter((name) => name && name !== "HEAD" && name !== params.currentBranch?.trim());
+  const recentNames = new Set(recent);
+  return [
+    ...(detached ? [detached] : []),
+    ...recent.map((name) => ({ ...(byName.get(name) ?? { name }), pinned: true, previous: true })),
+    ...rest.filter((option) => !recentNames.has(option.name)),
+  ];
 }
 
 /**

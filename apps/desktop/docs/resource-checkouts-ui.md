@@ -28,8 +28,12 @@ work.
 
 ## Entry points and gating
 
-The local profile menu exposes Resources once the owner serves
-`openResourceCheckoutsWindow`. The popout reads through these optional
+**View → Resources** appears once the owner serves resource checkouts; a
+waiting thread's context rail, the Continue After dialog, and a transcript
+checkout chip can open it on a specific resource through
+`openResourceCheckoutsWindow({ resourceId })`. The transcript shares one catalog read across checkout chips and refreshes
+while a popover is open. The recorded allocation and request identity come
+from the saved continuation. The popout reads through these optional
 `DesktopApi` methods (`lib/desktop-api.ts`):
 
 ```ts
@@ -39,8 +43,7 @@ performResourceCheckoutAction?: (request: ResourceCheckoutActionRequest) => Prom
 ```
 
 `createDesktopResourceCheckoutsSource` returns `null` when any of them is
-missing. The profile menu places **Resources** under Usage Activity. It
-opens or focuses one native utility window without covering the thread
+missing. The menu row opens or focuses one native utility window without covering the thread
 window. A stored view from the earlier in-window explorer opens the thread
 view. Clicking a holder opens that thread in the primary window.
 
@@ -48,9 +51,10 @@ The popout shows the local instance's catalog, including external resources
 it can see over Federation. Remote viewer windows have no checkout UI.
 The popout shares the local owner's existing service and monitor.
 
-The Resources window stays available when Settings → Experimental →
-Federation resources is off, but this profile's agents then have no checkout
-tools. The snapshot's `agentTools` reports that setting, and the screen shows
+The Resources window stays available when Settings → Federation →
+Resource checkouts is off. Agents with outstanding checkouts can still check
+status, release holds, and cancel queued requests. The snapshot's
+`agentTools` reports that setting, and the screen shows
 an **Agent checkouts off** strip while it is `disabled`, so an idle pool is
 not mistaken for no demand. The service reads the setting on every
 observation and includes it in the revision fingerprint, so a toggle reaches
@@ -117,7 +121,19 @@ simulated results.
 
 The inspector's **Last 30 minutes** chart stacks held units under waiting
 units, one bar per 30 seconds, against a dashed capacity line. An exclusive
-resource counts one unit per allocation and per queue entry.
+resource counts one unit per allocation and per queue entry. On this
+machine's CPU pool a line shows the whole machine's busy CPUs, so capacity
+that is held but idle stands out.
+
+- **Busy CPUs.** `MachineLoadHistory` (`src/main/resource-checkouts/checkout-usage-report.ts`)
+  samples `os.cpus()` counters on the same poll, in memory only. `read()`
+  averages them into `usage.busy`, one value per 30-second bucket aligned
+  to multiples of `RESOURCE_USAGE_BUCKET_MS`, the same buckets the bars
+  use, and leaves out buckets without samples. The line breaks there. Like
+  the rest of `usage`, it is attached after the fingerprint, and other
+  resources and peers never carry it. Because it moves without a revision,
+  the screen reads the snapshot again on each 30-second tick, and
+  `acceptSnapshot` takes a same-revision snapshot observed later.
 
 - **Memory only.** The checkout store keeps current grants and queues, not
   history, and the chart adds no SQLite reads or writes.
@@ -154,6 +170,15 @@ resource counts one unit per allocation and per queue entry.
   bucket's busiest moment, by held plus waiting then by held, so a bar's
   two segments come from the same instant. The heading's peaks are each
   series' own maximum over every observed moment, not the bars' maxima.
+- **The current bar is live.** The bar holding now is still filling, so
+  while reads are answered it shows the value in force now, marked `live`,
+  and moves as revisions arrive; the readout calls it **Now** and agrees
+  with the holder and queue beside it. An earlier, busier moment in the
+  same 30 seconds must not stand in for now: a grant that moves units from
+  waiting to held lowers the total, and the busiest-moment rule kept
+  showing the pre-grant holder. When reads stopped inside the current
+  bucket, the bar keeps its busiest observed moment and the readout says
+  **Last seen**.
   `__tests__/resource-usage.property.test.ts` and
   `src/main/__tests__/resource-checkout-usage-history.property.test.ts`
   hold these rules.

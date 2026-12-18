@@ -6,7 +6,40 @@ import type {
 import {
   isRepairableDependencyFailure,
   threadDependencyConditionName,
+  threadDependencyNeedsDeliveryReview,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { formatTranscriptTime } from "../../lib/transcript-time";
+
+/**
+ * A waiting `marked_done` prerequisite thread's line, from the activity its
+ * owner reads for the list: "Idle since 10:41 PM · not marked done", and
+ * when PwrAgent told that thread about the wait. A peer's thread has no
+ * activity here and shows only when it was told. Undefined otherwise (a
+ * subject, or a peer's thread not yet told), where the stored reason stands.
+ */
+export function describeMarkedDonePrerequisite(evidence: ThreadDependencyEvidence | undefined, now = Date.now()): string | undefined {
+  if (evidence?.state !== "waiting" || evidence.condition.when !== "marked_done") return undefined;
+  const activity = evidence.prerequisiteActivity;
+  if (!activity) return evidence.notifiedAt !== undefined ? `Not marked done · told at ${formatTranscriptTime(evidence.notifiedAt, now)}` : undefined;
+  const state = activity.working ? "Working"
+    : activity.lastTurnEndedAt !== undefined ? `Idle since ${formatTranscriptTime(activity.lastTurnEndedAt, now)}` : "Idle";
+  const told = evidence.notifiedAt !== undefined ? ` · told at ${formatTranscriptTime(evidence.notifiedAt, now)}` : "";
+  return `${state} · not marked done${told}`;
+}
+
+/**
+ * Why a waiting `marked_done` prerequisite is not done yet, as its thread
+ * recorded it: "Waiting on you since 10:46 AM" when only the operator can
+ * unblock it, "Held since 10:46 AM" otherwise. Undefined without a hold.
+ */
+export function describeMarkedDoneHold(evidence: ThreadDependencyEvidence | undefined, now = Date.now()):
+  { lead: string; note: string; blockedOnOperator: boolean } | undefined {
+  const hold = evidence?.state === "waiting" && evidence.condition.when === "marked_done" ? evidence.hold : undefined;
+  if (!hold) return undefined;
+  const blockedOnOperator = hold.blockedOn === "operator";
+  const since = formatTranscriptTime(hold.heldAt, now);
+  return { lead: blockedOnOperator ? `Waiting on you since ${since}` : `Held since ${since}`, note: hold.note, blockedOnOperator };
+}
 
 export const ACTIVE_DEPENDENCY_STATUSES = new Set<ThreadDependency["status"]>(["waiting", "ready", "dispatching"]);
 
@@ -24,7 +57,7 @@ export function evidenceFor(dependency: ThreadDependency, index: number): Thread
 
 /** An admitted continuation whose delivery cannot be confirmed; only the operator can retire it. */
 export const needsDeliveryReview = (dependency: ThreadDependency): boolean =>
-  dependency.status === "dispatching" && Boolean(dependency.error);
+  threadDependencyNeedsDeliveryReview(dependency);
 
 /** Uncertain deliveries that share one exact error, which is how the operator reviews them. */
 export type DeliveryReviewGroup = {

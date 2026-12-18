@@ -21,11 +21,13 @@ describe("MESSAGING_COMMAND_CATALOG", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
   });

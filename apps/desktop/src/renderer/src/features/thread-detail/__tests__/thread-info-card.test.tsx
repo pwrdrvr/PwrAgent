@@ -15,12 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { ThreadChip } from "../ThreadChip";
+import { ThreadInfoCard } from "../ThreadInfoCard";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 import {
   clearThreadInfoCostCache,
   readThreadInfoCost,
   threadInfoCost,
   threadInfoFacts,
   threadInfoOwner,
+  threadInfoRowFacts,
 } from "../thread-info";
 
 const THREAD_ID = "7f3c91d2-4b8e-7a10-9c5d-2e6f0a1b3c48";
@@ -128,6 +131,9 @@ describe("thread info helpers", () => {
       member({ self: true, totalCostMicros: 1_000_000 }),
       member({ threadId: "c", totalCostMicros: 2_000_000, unpricedUsageLineCount: 1 }),
     ]))).toEqual({ state: "ready", ownMicros: 1_000_000, totalMicros: 3_000_000, subThreadCount: 1, partial: true });
+    expect(threadInfoCost(family([
+      member({ backend: "acp:antigravity", self: true, totalCostMicros: 1_367_000, omittedSubAgentCount: 1 }),
+    ]))).toEqual({ state: "ready", ownMicros: 1_367_000, totalMicros: 1_367_000, subThreadCount: 0, partial: true });
     expect(threadInfoCost(family([member({ self: true, unavailable: true })]))).toEqual({ state: "unavailable" });
   });
 
@@ -262,29 +268,91 @@ describe("thread chip hover card", () => {
     expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({ backend: "codex", threadId: THREAD_ID });
   });
 
+  it("shows the project first under the title", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrSuiteLab-wt",
+      linkedDirectories: [
+        { id: "docs", label: "docs.pwragent.ai", path: "/repos/docs", kind: "local" },
+        { id: "lab", label: "PwrSuiteLab", path: "/repos/PwrSuiteLab", worktreePath: "/repos/PwrSuiteLab-wt", kind: "worktree" },
+      ],
+    })]);
+    const card = await openCard();
+
+    const title = card.querySelector(".pr-status-card__title");
+    expect(title?.nextElementSibling).toHaveClass("thread-info-card__project");
+    expect(title?.nextElementSibling).toHaveTextContent(/^PwrSuiteLab \+ docs\.pwragent\.ai$/);
+  });
+
+  it("counts the folders past the first attached one", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrAgnt",
+      linkedDirectories: ["PwrAgnt", "docs.pwragent.ai", "PwrSnap", "PwrGit"].map((label) => (
+        { id: label, label, path: `/repos/${label}`, kind: "local" as const })),
+    })]);
+    const card = await openCard();
+
+    expect(card.querySelector(".thread-info-card__project"))
+      .toHaveTextContent(/^PwrAgnt \+ docs\.pwragent\.ai, 2 more$/);
+  });
+
+  it("marks a capped folder list on both cards", () => {
+    // The owner sends at most 16 folders. A 17-folder thread arrives with 16
+    // and the cut flag; neither card may present 16 as the total.
+    const labels = Array.from({ length: 16 }, (_, index) => `repo-${index}`);
+    const thread = {
+      ...summary({
+        projectKey: "/repos/repo-0",
+        linkedDirectories: labels.map((label) => ({ id: label, label, path: `/repos/${label}`, kind: "local" as const })),
+      }),
+      linkedDirectoriesTruncated: true,
+    } as NavigationThreadSummary;
+    const info = { facts: threadInfoFacts(thread), factsState: "ready" as const, cost: { state: "idle" as const } };
+    const link = { backend: "codex" as const, threadId: THREAD_ID, title: "" };
+
+    const chip = render(<ThreadInfoCard info={info} label="Chip" link={link} />);
+    expect(chip.container.querySelector(".thread-info-card__project"))
+      .toHaveTextContent(/^repo-0 \+ repo-1, 14\+ more$/);
+    chip.unmount();
+
+    const row = threadInfoRowFacts(thread, { backendLabel: "Codex", machine: { label: "M5 Max", local: true } });
+    const rowCard = render(<ThreadInfoCard info={info} label="Row" link={link} row={row} />);
+    const folder = rowCard.container.querySelector("[data-fact='folder']");
+    expect(folder).toHaveTextContent(/16\+ folders/);
+    expect(folder?.getAttribute("data-tooltip")?.split("\n").at(-1)).toBe("More folders not listed");
+  });
+
   it("reads a peer thread the window has not loaded from its owner", async () => {
-    api.getNavigationQueryPage.mockResolvedValueOnce({ entries: [{ row: {
+    const ownerPage = { entries: [{ row: {
       ref: { backend: "codex", threadId: THREAD_ID, ownerInstanceId: "lab" },
       id: THREAD_ID, source: "codex", title: "Archived worktree cleanup flake", titleSource: "generated",
       threadStatus: "active", model: "gpt-6.1-sol", reasoningEffort: "high", executionMode: "default",
       linkedDirectories: [], inbox: { unread: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
-    } as unknown as NavigationRow }] } as unknown as NavigationQueryPage);
+    } as unknown as NavigationRow }] } as unknown as NavigationQueryPage;
+    let finishPassive!: (page: NavigationQueryPage) => void;
+    const passivePage = new Promise<NavigationQueryPage>((resolve) => { finishPassive = resolve; });
+    api.getNavigationQueryPage.mockImplementation(({ readReason }) =>
+      readReason === "demand" ? Promise.resolve(ownerPage) : passivePage);
     api.readThreadFamilyPricing.mockResolvedValueOnce(family([member({ self: true, totalCostMicros: 840_000 })]));
     renderChip({ instanceId: "lab", instanceLabel: "lab-mini / default" }, []);
-    const card = await openCard();
+    try {
+      const card = await openCard();
 
-    expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({
-      inventory: "owner", federationTarget: { scope: "remote", instanceId: "lab" },
-      query: { kind: "exact", identities: [{ backend: "codex", threadId: THREAD_ID }] },
-    }));
-    expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({
-      backend: "codex", threadId: THREAD_ID, federationTarget: { scope: "remote", instanceId: "lab" },
-    });
-    expect(card).toHaveTextContent("lab-mini / default");
-    expect(card).toHaveTextContent("Running");
-    expect(card).toHaveTextContent("Default Access");
-    expect(card).toHaveTextContent("$0.84");
-    expect(card).toHaveTextContent("this thread");
+      expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({
+        consumer: "exact-link", readReason: "demand",
+        inventory: "owner", federationTarget: { scope: "remote", instanceId: "lab" },
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: THREAD_ID }] },
+      }));
+      expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({
+        backend: "codex", threadId: THREAD_ID, federationTarget: { scope: "remote", instanceId: "lab" },
+      });
+      expect(card).toHaveTextContent("lab-mini / default");
+      expect(card).toHaveTextContent("Running");
+      expect(card).toHaveTextContent("Default Access");
+      expect(card).toHaveTextContent("$0.84");
+      expect(card).toHaveTextContent("this thread");
+    } finally {
+      await act(async () => finishPassive(ownerPage));
+    }
   });
 
   it("shows a local archived thread that is absent from the active inventory", async () => {
@@ -312,12 +380,13 @@ describe("thread chip hover card", () => {
   });
 
   it("does not call a thread missing when the read fails", async () => {
-    api.getNavigationQueryPage.mockRejectedValueOnce(new Error("offline"));
+    api.getNavigationQueryPage.mockRejectedValue(new Error("offline"));
     renderChip({}, []);
     const card = await openCard();
 
     expect(card).not.toHaveTextContent("not found");
     expect(card).toHaveTextContent("Provider");
+    expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({ readReason: "demand" }));
   });
 
   it("leaves archive coverage failures unknown and retries the next hover", async () => {
@@ -344,5 +413,229 @@ describe("thread chip hover card", () => {
 
     expect(screen.queryByRole("tooltip")).toBeNull();
     expect(api.readThreadFamilyPricing).not.toHaveBeenCalled();
+  });
+});
+
+describe("ThreadInfoCard row accessibility invariants", () => {
+  it("preserves WCAG 2.5.3 Label in Name across default, folder-copied, branch-copied, and reset states", () => {
+    vi.useFakeTimers();
+    try {
+      const onCopyFolder = vi.fn();
+      const onCopyBranch = vi.fn();
+      const { container } = render(
+        <ThreadInfoCard
+          link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+          label="Thread title"
+          info={{
+            facts: threadInfoFacts(summary()),
+            factsState: "ready",
+            cost: { state: "idle" },
+          }}
+          row={{
+            backendLabel: "Codex",
+            folders: [
+              { label: "PwrAgnt", path: "/worktrees/a/PwrAgnt", kind: "worktree" },
+              { label: "docs", path: "/src/docs", kind: "local" },
+            ],
+            machine: { label: "This machine", local: true },
+            branch: { name: "feat/sidebar-card", kind: "worktree" },
+            todos: { count: 2, noun: "to-do", lead: "Verify copy state", unread: 1 },
+          }}
+          onCopyFolder={onCopyFolder}
+          onCopyBranch={onCopyBranch}
+          onShowTodos={vi.fn()}
+        />,
+      );
+
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const folderButton = container.querySelector<HTMLButtonElement>("button[data-fact='folder']")!;
+      fireEvent.click(folderButton);
+      expect(onCopyFolder).toHaveBeenCalledTimes(1);
+      expect(folderButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const branchButton = container.querySelector<HTMLButtonElement>("button[data-fact='branch']")!;
+      fireEvent.click(branchButton);
+      expect(onCopyBranch).toHaveBeenCalledTimes(1);
+      expect(branchButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      act(() => {
+        vi.advanceTimersByTime(1200);
+      });
+      expect(branchButton).not.toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("ThreadInfoCard messaging and hidden values", () => {
+  const topic = {
+    bindingId: "binding-tg-1",
+    platform: "telegram",
+    conversationKind: "topic",
+    conversationTitle: "Git worktree sharing — research",
+    parentTitle: "PwrAgent M5 Group",
+  } as const;
+  const channel = {
+    bindingId: "binding-sl-1",
+    platform: "slack",
+    conversationKind: "channel",
+    conversationTitle: "release-train",
+  } as const;
+
+  function renderRowCard(pointedFact?: Parameters<typeof ThreadInfoCard>[0]["pointedFact"]) {
+    const thread = summary({ messagingBindings: [topic, channel] });
+    const row = threadInfoRowFacts(thread, {
+      backendLabel: "Codex",
+      machine: { label: "M5 Max", local: true },
+    });
+    return render(
+      <ThreadInfoCard
+        link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+        label="Thread title"
+        info={{ facts: threadInfoFacts(thread), factsState: "ready", cost: { state: "idle" } }}
+        row={{
+          ...row,
+          folders: [
+            { label: "PwrAgnt", path: "/Users/me/.pwragent/worktrees/mxg8z412/PwrAgnt", kind: "worktree" },
+            { label: "docs", path: "/Users/me/src/docs", kind: "local" },
+          ],
+        }}
+        pointedFact={pointedFact}
+        onCopyFolder={vi.fn()}
+      />,
+    );
+  }
+
+  it("lists each binding in full, with its labelled details as the row's tooltip", () => {
+    const { container } = renderRowCard();
+    const rows = container.querySelectorAll<HTMLElement>("[data-fact^='messaging:']");
+    expect([...rows].map((row) => row.dataset.fact)).toEqual([
+      "messaging:binding-tg-1",
+      "messaging:binding-sl-1",
+    ]);
+    // Nothing elided: the chip's "Git worktree shari…" is the whole name here.
+    expect(rows[0]).toHaveTextContent("PwrAgent M5 Group / Git worktree sharing — research topic");
+    expect(rows[0]).toHaveAttribute(
+      "data-tooltip",
+      "Telegram\nType: SuperGroup topic\nSuperGroup: PwrAgent M5 Group\nTopic: Git worktree sharing — research",
+    );
+    expect(rows[0]).toHaveClass("tooltip-target");
+    expect(rows[0]).not.toHaveAttribute("data-tooltip-if-clipped");
+    expect(rows[1]).toHaveTextContent("#release-train channel");
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+  });
+
+  it("marks the binding row its pointed-at chip answers for, and only that one", () => {
+    const { container } = renderRowCard("messaging:binding-sl-1");
+    expect(container.querySelector("[data-fact='messaging:binding-sl-1']"))
+      .toHaveClass("thread-info-card__fact--pointed");
+    expect(container.querySelector("[data-fact='messaging:binding-tg-1']"))
+      .not.toHaveClass("thread-info-card__fact--pointed");
+  });
+
+  it("shows the folder paths the card never prints, and repeats clipped values only when clipped", () => {
+    const { container } = renderRowCard();
+    const folder = container.querySelector<HTMLElement>("[data-fact='folder']")!;
+    expect(folder).toHaveAttribute(
+      "data-tooltip",
+      "/Users/me/.pwragent/worktrees/mxg8z412/PwrAgnt\n/Users/me/src/docs",
+    );
+    expect(folder).not.toHaveAttribute("data-tooltip-if-clipped");
+    const branch = container.querySelector<HTMLElement>("[data-fact='branch']")!;
+    expect(branch).toHaveAttribute("data-tooltip", "fix/archived-worktree-reaudit");
+    expect(branch).toHaveAttribute("data-tooltip-if-clipped");
+    expect(branch.querySelector("[data-tooltip-clip]")).toHaveTextContent("fix/archived-worktree-reaudit");
+    const title = container.querySelector<HTMLElement>(".pr-status-card__title")!;
+    expect(title).toHaveAttribute("data-tooltip-if-clipped");
+    expect(title).toHaveAttribute("data-tooltip-clip");
+  });
+});
+
+describe("ThreadInfoCard row marks", () => {
+  function renderMarks(
+    extra: Partial<Parameters<typeof threadInfoRowFacts>[1]> & {
+      continueAfter?: NonNullable<Parameters<typeof ThreadInfoCard>[0]["row"]>["continueAfter"];
+      woke?: boolean;
+    },
+    onManageContinueAfter = vi.fn(),
+  ) {
+    const { continueAfter, woke, ...options } = extra;
+    const thread = summary({
+      lock: {
+        lockedAt: 0,
+        source: "handoff",
+        note: "Audit fixes first",
+        continuation: { instanceId: "peer", backend: "codex", threadId: "t2", handoffId: "h", instanceLabel: "Lab Mac", movedAt: 0 },
+      },
+    });
+    const row = threadInfoRowFacts(thread, {
+      backendLabel: "Codex",
+      machine: { label: "M5 Max", local: true },
+      ...options,
+    });
+    const view = render(
+      <ThreadInfoCard
+        link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+        label="Thread title"
+        info={{ facts: threadInfoFacts(thread), factsState: "ready", cost: { state: "idle" } }}
+        row={{ ...row, ...(continueAfter ? { continueAfter } : {}), ...(woke ? { woke } : {}) }}
+        onManageContinueAfter={onManageContinueAfter}
+      />,
+    );
+    return { ...view, onManageContinueAfter };
+  }
+
+  it("says what Continue After waits on, keeps the full list as its tooltip, and opens the dialog", () => {
+    const { container, onManageContinueAfter } = renderMarks({
+      continueAfter: {
+        after: true,
+        lead: "Fix telemetry advisor",
+        more: 2,
+        status: "0 of 3",
+        alert: false,
+        details: "Continue after all of:\n○ Fix telemetry advisor finishes its turn",
+      },
+    });
+    const row = container.querySelector<HTMLButtonElement>("button[data-fact='continueAfter']")!;
+    expect(row).toHaveTextContent("After Fix telemetry advisor +2 0 of 3");
+    expect(row).toHaveAccessibleName("After Fix telemetry advisor +2, 0 of 3. Manage Continue After");
+    // The card never prints the prerequisites, so the tooltip always shows.
+    expect(row).toHaveAttribute("data-tooltip", "Continue after all of:\n○ Fix telemetry advisor finishes its turn");
+    expect(row).not.toHaveAttribute("data-tooltip-if-clipped");
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+    fireEvent.click(row);
+    expect(onManageContinueAfter).toHaveBeenCalledTimes(1);
+  });
+
+  it("flags a delivery to review in the Continue After row", () => {
+    const { container } = renderMarks({
+      continueAfter: { after: false, lead: "Delivery needs review", more: 0, status: "Check delivery", alert: true, details: "1 delivery needs review." },
+    });
+    const row = container.querySelector<HTMLElement>("[data-fact='continueAfter']")!;
+    expect(row).toHaveTextContent("Delivery needs review Check delivery");
+    expect(row.querySelector(".thread-info-card__fact-meta--unread")).toHaveTextContent("Check delivery");
+  });
+
+  it.each([
+    ["held", "Message held: open the thread to retry or delete it"],
+    ["scheduled", "Message scheduled to send"],
+    ["queued", "Message queued to send"],
+  ] as const)("says what the %s message is waiting for", (queue, text) => {
+    const { container } = renderMarks({ queue });
+    expect(container.querySelector("[data-fact='queue']")).toHaveTextContent(text);
+  });
+
+  it("shows the draft, the wake, the lock note, the move and a running command", () => {
+    const { container } = renderMarks({ draft: true, commandRunning: true, woke: true });
+    expect(container.querySelector("[data-fact='draft']")).toHaveTextContent("Unsent text in the composer");
+    expect(container.querySelector("[data-fact='woke']")).toHaveTextContent("Woke from snooze");
+    expect(container.querySelector("[data-fact='lock']")).toHaveTextContent("Audit fixes first locked");
+    expect(container.querySelector("[data-fact='moved']")).toHaveTextContent("Moved to Lab Mac");
+    expect(container.querySelector(".thread-info-card__eyebrow-text")).toHaveTextContent("command running");
   });
 });

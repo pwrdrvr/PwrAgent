@@ -6,8 +6,7 @@ import { createRequire } from "node:module";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Use the prepared builder's YAML dependency, including in the signing job
-// where dependency installation is forbidden.
+// Use the same YAML parser that electron-builder uses for update metadata.
 const require = createRequire(import.meta.url);
 const builderRequire = createRequire(require.resolve("electron-builder/package.json"));
 const libraryRequire = createRequire(builderRequire.resolve("app-builder-lib/package.json"));
@@ -56,46 +55,46 @@ function readTarget(directory, arch) {
   return info;
 }
 
-export function assembleMacRelease(universalDir, arm64Dir) {
-  const universal = readTarget(universalDir, "universal");
+export function assembleMacRelease(x64Dir, arm64Dir) {
+  const x64 = readTarget(x64Dir, "x64");
   const arm64 = readTarget(arm64Dir, "arm64");
-  if (universal.version !== arm64.version) throw new Error("macOS target versions differ");
-  const version = universal.version;
+  if (x64.version !== arm64.version) throw new Error("macOS target versions differ");
+  const version = x64.version;
   const armZip = arm64.files[0].url;
   for (const name of [armZip, `${armZip}.blockmap`, `PwrAgent-${version}-arm64.dmg`]) {
-    copyFileSync(join(arm64Dir, name), join(universalDir, name));
+    copyFileSync(join(arm64Dir, name), join(x64Dir, name));
   }
   const aliases = [
-    [`PwrAgent-${version}-universal.dmg`, "PwrAgent.dmg"],
+    [`PwrAgent-${version}-x64.dmg`, "PwrAgent.dmg"],
     [`PwrAgent-${version}-arm64.dmg`, "PwrAgent-arm64.dmg"],
   ];
   for (const [source, alias] of aliases) {
-    copyFileSync(join(universalDir, source), join(universalDir, alias));
+    copyFileSync(join(x64Dir, source), join(x64Dir, alias));
   }
-  // Preserve the universal legacy path/hash for older clients. Modern
-  // MacUpdater selects arm64 by URL on Apple Silicon, including Rosetta.
+  // Intel uses the x64 entry, and MacUpdater prefers arm64 on Apple Silicon,
+  // including under Rosetta. Keep the top-level fallback aligned with x64.
   const merged = {
-    ...universal,
-    files: [universal.files[0], arm64.files[0]],
-    path: universal.files[0].url,
-    sha512: universal.files[0].sha512,
+    ...x64,
+    files: [x64.files[0], arm64.files[0]],
+    path: x64.files[0].url,
+    sha512: x64.files[0].sha512,
     minimumSystemVersion: MINIMUM_MACOS_KERNEL_VERSION,
   };
-  writeFileSync(join(universalDir, "latest-mac.yml"), yaml.dump(merged));
+  writeFileSync(join(x64Dir, "latest-mac.yml"), yaml.dump(merged));
   const names = [
     "latest-mac.yml",
     ...merged.files.flatMap(({ url }) => [url, `${url}.blockmap`]),
     ...aliases.flat(),
   ];
-  writeFileSync(join(universalDir, "PwrAgent-macos-SHA256SUMS"), names.map(
-    (name) => `${digest(join(universalDir, name), "sha256", "hex")}  ${name}\n`,
+  writeFileSync(join(x64Dir, "PwrAgent-macos-SHA256SUMS"), names.map(
+    (name) => `${digest(join(x64Dir, name), "sha256", "hex")}  ${name}\n`,
   ).join(""));
   return merged;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [universalDir, arm64Dir] = process.argv.slice(2);
-  if (!universalDir || !arm64Dir) throw new Error("Usage: assemble-mac-release.mjs <universal-dist> <arm64-dist>");
-  assembleMacRelease(universalDir, arm64Dir);
-  console.log("Verified and assembled universal + arm64 macOS release payload");
+  const [x64Dir, arm64Dir] = process.argv.slice(2);
+  if (!x64Dir || !arm64Dir) throw new Error("Usage: assemble-mac-release.mjs <x64-dist> <arm64-dist>");
+  assembleMacRelease(x64Dir, arm64Dir);
+  console.log("Verified and assembled x64 + arm64 macOS release payload");
 }

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -90,5 +90,64 @@ describe("readLocalHeadPastPrHead", () => {
       .resolves.toBeUndefined();
     await expect(readLocalHeadPastPrHead({ directories: [repo], cachedHeadSha: "not-a-sha" }))
       .resolves.toBeUndefined();
+  });
+
+  it("recognizes a renamed local branch pushed directly to the PR remote ref", async () => {
+    const { repo, git, pushed } = await repoWithTwoCommits();
+    // Mirror working on a Dependabot PR from a local branch named `codex/pr-777`.
+    await git("checkout", "-q", "-b", "codex/pr-777", pushed);
+    await writeFile(path.join(repo, "file.txt"), "three\n");
+    await git("commit", "-am", "three");
+    const renamedHead = await git("rev-parse", "HEAD");
+    // Before pushing to the PR's remote ref, it must not count as pushed.
+    await expect(readLocalHeadPastPrHead({
+      directories: [repo], cachedHeadSha: pushed, headRefName: "feature",
+    })).resolves.toBeUndefined();
+    await git("push", "-q", "origin", "HEAD:refs/heads/feature");
+    await expect(readLocalHeadPastPrHead({
+      directories: [repo], cachedHeadSha: pushed, headRefName: "feature",
+    })).resolves.toBe(renamedHead);
+  });
+
+  it("recognizes a rebased force-push even when cachedHeadSha is no longer an ancestor", async () => {
+    const { repo, git, pushed } = await repoWithTwoCommits();
+    // Create an unrelated base commit on main, rebase onto it, and force-push.
+    await git("checkout", "-q", "-b", "codex/pr-777", pushed);
+    await writeFile(path.join(repo, "file.txt"), "rebased\n");
+    await git("commit", "--amend", "-m", "one (rebased)");
+    const rebasedHead = await git("rev-parse", "HEAD");
+    // Unpushed amended commit must not trigger.
+    await expect(readLocalHeadPastPrHead({
+      directories: [repo], cachedHeadSha: pushed, headRefName: "feature",
+    })).resolves.toBeUndefined();
+    await git("push", "-q", "--force", "origin", "HEAD:refs/heads/feature");
+    await expect(readLocalHeadPastPrHead({
+      directories: [repo], cachedHeadSha: pushed, headRefName: "feature",
+    })).resolves.toBe(rebasedHead);
+    // An unknown cachedHeadSha is still rejected even when remote tip matches HEAD.
+    await expect(readLocalHeadPastPrHead({
+      directories: [repo], cachedHeadSha: "a".repeat(40), headRefName: "feature",
+    })).resolves.toBeUndefined();
+  });
+
+  it("handles slashed PR branch names with many remote branches and multi-directory checkouts", async () => {
+    const { repo, git, pushed } = await repoWithTwoCommits();
+    const { repo: otherRepo } = await repoWithTwoCommits();
+    // Create 40 unrelated remote-tracking refs plus a slashed Dependabot branch.
+    const slashedBranch = "dependabot/npm_and_yarn/fontsource/geist-sans-5.3.1";
+    const updates = Array.from({ length: 40 }, (_, i) => `create refs/remotes/origin/unrelated-${i} ${pushed}`).join("\n");
+    execFileSync("git", ["-C", repo, "update-ref", "--stdin"], { input: `${updates}\n` });
+    await git("checkout", "-q", "-b", "codex/pr-777", pushed);
+    await writeFile(path.join(repo, "file.txt"), "slashed-rebased\n");
+    await git("commit", "--amend", "-m", "slashed rebased");
+    const rebasedHead = await git("rev-parse", "HEAD");
+    await git("push", "-q", "--force", "origin", `HEAD:refs/heads/${slashedBranch}`);
+
+    // An unrelated directory earlier in the list must not hide the PR directory.
+    await expect(readLocalHeadPastPrHead({
+      directories: [otherRepo, repo],
+      cachedHeadSha: pushed,
+      headRefName: slashedBranch,
+    })).resolves.toBe(rebasedHead);
   });
 });

@@ -19,8 +19,17 @@ export function shortSubAgentThreadId(threadId: string): string {
   return threadId.length > 8 ? threadId.slice(0, 8) : threadId;
 }
 
+/** A Codex native worker's card; the id after it is the worker's thread id. */
+export const CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX = "codex-native:";
+
+/** A Codex Guardian auto-approval review sub-agent; counted under system helpers. */
+export const CODEX_GUARDIAN_SUBAGENT_MONITOR_ID_PREFIX = "system:codex-guardian:";
+
+/** A Codex-spawned native code-review sub-agent thread not started via PwrAgent review/start. */
+export const CODEX_REVIEW_SUBAGENT_MONITOR_ID_PREFIX = "review:codex:";
+
 export function isCodexNativeSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitorId">): boolean {
-  return subAgent.monitorId.startsWith("codex-native:");
+  return subAgent.monitorId.startsWith(CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX);
 }
 
 /** A sub-agent Claude Code runs with its Agent tool; the id after it is the task id. */
@@ -28,6 +37,38 @@ export const CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX = "claude-native:";
 
 export function isClaudeNativeSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitorId">): boolean {
   return subAgent.monitorId.startsWith(CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX);
+}
+
+/** A sub-agent an ACP provider runs natively (Antigravity `invoke_subagent`, Grok `subagent_*`). */
+export const ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX = "acp-native:";
+
+export function isAcpNativeSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitorId">): boolean {
+  return subAgent.monitorId.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX);
+}
+
+function acpNativeSubAgentProviderLabel(backend?: string): string {
+  if (backend === "acp:antigravity") {
+    return "Antigravity";
+  }
+  if (backend === "acp:grok") {
+    return "Grok";
+  }
+  if (backend === "acp:gemini") {
+    return "Gemini";
+  }
+  if (backend === "acp:kimi") {
+    return "Kimi";
+  }
+  if (backend === "acp:qwen") {
+    return "Qwen";
+  }
+  if (backend?.startsWith("acp:")) {
+    const id = backend.slice("acp:".length).trim();
+    if (id) {
+      return id;
+    }
+  }
+  return "ACP agent";
 }
 
 const CLAUDE_SUBAGENT_TRANSCRIPT_THREAD_ID_PREFIX = "claude-subagent:";
@@ -68,7 +109,11 @@ export function parseClaudeSubAgentTranscriptThreadId(
 
 /** A worker the agent harness itself started, rather than PwrAgent. */
 export function isHarnessSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitorId">): boolean {
-  return isCodexNativeSubAgent(subAgent) || isClaudeNativeSubAgent(subAgent);
+  return (
+    isCodexNativeSubAgent(subAgent)
+    || isClaudeNativeSubAgent(subAgent)
+    || isAcpNativeSubAgent(subAgent)
+  );
 }
 
 /**
@@ -78,6 +123,9 @@ export function isHarnessSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitor
 export function hasStoppableSubAgentRun(
   subAgent: Pick<ThreadSubAgentSummary, "monitorId" | "monitorThreadId" | "monitorTurnId">,
 ): boolean {
+  if (isAcpNativeSubAgent(subAgent)) {
+    return false;
+  }
   return (Boolean(subAgent.monitorThreadId) && Boolean(subAgent.monitorTurnId))
     || isClaudeNativeSubAgent(subAgent);
 }
@@ -153,6 +201,12 @@ export function subAgentOriginLabel(
   if (isCodexNativeSubAgent(subAgent)) {
     return "Codex";
   }
+  if (isClaudeNativeSubAgent(subAgent)) {
+    return "Claude";
+  }
+  if (isAcpNativeSubAgent(subAgent)) {
+    return acpNativeSubAgentProviderLabel(subAgent.backend);
+  }
   if (subAgent.monitorId.startsWith("review:")) {
     return "PwrAgent code review";
   }
@@ -182,6 +236,12 @@ export function subAgentUsageLabel(subAgent: ThreadSubAgentSummary): string {
   if (isCodexNativeSubAgent(subAgent)) {
     return "Codex";
   }
+  if (isClaudeNativeSubAgent(subAgent)) {
+    return "Claude";
+  }
+  if (isAcpNativeSubAgent(subAgent)) {
+    return acpNativeSubAgentProviderLabel(subAgent.backend);
+  }
   if (subAgent.monitorId.startsWith("review:")) {
     return "Review";
   }
@@ -189,7 +249,7 @@ export function subAgentUsageLabel(subAgent: ThreadSubAgentSummary): string {
 }
 
 export function subAgentPricingUsageTitle(
-  subAgent: Pick<ThreadSubAgentSummary, "monitorId">,
+  subAgent: Pick<ThreadSubAgentSummary, "monitorId" | "backend">,
 ): string {
   if (isSystemTitleHelperSubAgent(subAgent)) {
     return "Thread naming";
@@ -205,6 +265,12 @@ export function subAgentPricingUsageTitle(
   }
   if (isCodexNativeSubAgent(subAgent)) {
     return "Codex sub-agent usage";
+  }
+  if (isClaudeNativeSubAgent(subAgent)) {
+    return "Claude sub-agent usage";
+  }
+  if (isAcpNativeSubAgent(subAgent)) {
+    return `${acpNativeSubAgentProviderLabel(subAgent.backend)} sub-agent usage`;
   }
   if (subAgent.monitorId.startsWith("review:")) {
     return "Review usage";

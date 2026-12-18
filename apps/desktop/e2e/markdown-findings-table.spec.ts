@@ -102,6 +102,7 @@ test("renders a wide assistant markdown findings table without crushing the colu
     expect(proseHandle).not.toBeNull();
     const dimensions = await tableScroll.evaluate((node, prose) => {
       const tableNode = node.querySelector("table");
+      const contentNode = node.closest(".transcript-list__content");
       const headerKinds = Array.from(node.querySelectorAll("thead th")).map((th) =>
         th.getAttribute("data-col-kind")
       );
@@ -111,6 +112,7 @@ test("renders a wide assistant markdown findings table without crushing the colu
       return {
         clientWidth: node.clientWidth,
         scrollWidth: node.scrollWidth,
+        contentWidth: contentNode?.getBoundingClientRect().width ?? 0,
         assistantWidth: node.closest(".transcript-message")?.getBoundingClientRect().width ?? 0,
         tableWidth: tableNode?.getBoundingClientRect().width ?? 0,
         fileCellWidth: fileCell?.getBoundingClientRect().width ?? 0,
@@ -121,22 +123,13 @@ test("renders a wide assistant markdown findings table without crushing the colu
       };
     }, proseHandle);
 
-    // The breakout is the feature: a wide table escapes the column every
-    // other assistant message sits in. Measured against that column rather
-    // than a pixel constant, because the constant encoded one runner's window
-    // size — 880 passed on macOS and reported 566 on the 1024px-wide Windows
-    // runner, where the breakout was working exactly as designed.
-    //
-    // 1.15 is below the narrowest ratio the stylesheet can produce and above
-    // 1. A plain message is `min(100%, 760px)` capped at `max-width: 84%`; a
-    // wide one is the full 100%. So the ratio is 1/0.84 = 1.19 on any
-    // container under 904px and grows from there as 760px stops binding.
-    // A handle resolved before the evaluate can be detached by a re-render,
-    // and a detached node's rect is all zeros — which would turn the ratio
-    // below into `assistantWidth > 0` and pass against the very layout this
-    // spec exists to reject.
-    expect(dimensions.proseWidth).toBeGreaterThan(0);
-    expect(dimensions.assistantWidth).toBeGreaterThan(dimensions.proseWidth * 1.15);
+    // Assistant replies (both prose and wide-table cards) span 100% of the
+    // centered transcript content column (`--chat-column-max`). Check that
+    // both fill the column cleanly without shrinking below the content width
+    // (a detached handle would report 0).
+    expect(dimensions.contentWidth).toBeGreaterThan(0);
+    expect(dimensions.proseWidth).toBeGreaterThanOrEqual(dimensions.contentWidth - 2);
+    expect(dimensions.assistantWidth).toBeGreaterThanOrEqual(dimensions.contentWidth - 2);
     // Content-aware profile for the canonical review-findings header
     expect(dimensions.headerKinds).toEqual(["tag", "tag", "label", "prose", "prose"]);
     // File column is profiled as `label` and should host the full filename
@@ -210,19 +203,137 @@ test("renders a wide assistant markdown findings table without crushing the colu
     await expect(harnessTableMessage.locator(".transcript-message__rule")).toBeVisible();
     await expect(harnessTableMessage.locator("table")).toContainText("Grok Build");
 
+    // The split-off table's toolbar Copy copies the table; the heading above
+    // it stays with the message's Copy.
+    await expect(
+      harnessTableMessage.getByRole("button", { name: "Copy table block" }),
+    ).toHaveCount(0);
+    // The toolbar floats over the heading and ignores the pointer until the
+    // table is hovered, as a person reaching for it would.
+    await harnessTableMessage.locator(".thread-markdown__table-frame").hover();
     await harnessTableMessage
-      .getByRole("button", { name: "Copy table block" })
+      .getByRole("button", { name: "Copy table", exact: true })
       .click();
     await expect
       .poll(async () => await app.getClipboardSnapshot())
-      .toMatchObject({ text: harnessTableBlock });
+      .toMatchObject({ text: harnessTableBlock.slice(harnessTableBlock.indexOf("| Harness")) });
 
-    await harnessProseMessage
+    // The message's Copy sits under its last segment, after the split-off
+    // table, and still copies the whole message.
+    await expect(harnessProseMessage.getByRole("button", { name: "Copy message" })).toHaveCount(0);
+    await transcript
+      .locator(".transcript-message--assistant")
+      .filter({ hasText: "Implementation note" })
+      .first()
       .getByRole("button", { name: "Copy message" })
       .click();
     await expect
       .poll(async () => await app.getClipboardSnapshot())
       .toMatchObject({ text: harnessMessage });
+
+    // Sticky headers + auto-pinned bold row-title column + popout table viewer
+    const gatewayCard = transcript
+      .locator(".transcript-message--table-wide")
+      .filter({ hasText: "Gateway Comparison Matrix" })
+      .first();
+    // The toolbar sits above the table, so it lives in the frame, not the wrap.
+    const gatewayFrame = gatewayCard.locator(".thread-markdown__table-frame");
+    await expect(gatewayCard).toBeVisible();
+    await expect(gatewayCard.locator("table.thread-markdown__table")).toHaveAttribute(
+      "data-pin-first-col",
+      "auto",
+    );
+
+    // Scroll the transcript so the table header moves 160px above the viewport top
+    // while rows remain visible, and scroll horizontally right to exercise column 0 pinning.
+    const stickyMetrics = await app.window.evaluate(async () => {
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items");
+      const wrap = Array.from(document.querySelectorAll<HTMLElement>(".transcript-message--table-wide"))
+        .find((el) => el.textContent?.includes("Gateway Comparison Matrix"))
+        ?.querySelector<HTMLElement>(".thread-markdown__table-wrap");
+      const tableScroll = wrap?.querySelector<HTMLElement>(".thread-markdown__table-scroll");
+      const table = tableScroll?.querySelector<HTMLTableElement>("table");
+      if (!scroller || !wrap || !tableScroll || !table) {
+        return null;
+      }
+
+      const scrollerRect = scroller.getBoundingClientRect();
+      const tableRectBefore = table.getBoundingClientRect();
+      scroller.scrollTop += tableRectBefore.top - scrollerRect.top + 160;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      const maxScrollLeft = Math.max(0, tableScroll.scrollWidth - tableScroll.clientWidth);
+      if (maxScrollLeft > 40) {
+        tableScroll.scrollLeft = Math.min(260, maxScrollLeft);
+        tableScroll.dispatchEvent(new Event("scroll"));
+      }
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      const firstTh = table.querySelector<HTMLElement>("thead th:first-child");
+      const secondTh = table.querySelector<HTMLElement>("thead th:nth-child(2)");
+      const scrollerTopNow = scroller.getBoundingClientRect().top;
+      const scrollLeftEdge = tableScroll.getBoundingClientRect().left;
+      const firstThRect = firstTh?.getBoundingClientRect();
+      const secondThRect = secondTh?.getBoundingClientRect();
+
+      return {
+        stickyActive: wrap.getAttribute("data-sticky-header"),
+        stickyY: wrap.style.getPropertyValue("--table-sticky-y"),
+        pinnedActive: wrap.getAttribute("data-pinned-col-active"),
+        pinnedScrolled: wrap.getAttribute("data-pinned-col-scrolled"),
+        canScrollX: maxScrollLeft > 40,
+        firstThTopDelta: firstThRect ? Math.abs(firstThRect.top - scrollerTopNow) : 999,
+        firstThLeftDelta: firstThRect ? Math.abs(firstThRect.left - scrollLeftEdge) : 999,
+        secondThTopDelta: secondThRect ? Math.abs(secondThRect.top - scrollerTopNow) : 999,
+      };
+    });
+
+    expect(stickyMetrics).not.toBeNull();
+    expect(stickyMetrics?.stickyActive).toBe("true");
+    expect(stickyMetrics?.firstThTopDelta).toBeLessThan(8);
+    expect(stickyMetrics?.secondThTopDelta).toBeLessThan(8);
+    if (stickyMetrics?.canScrollX) {
+      expect(stickyMetrics.pinnedActive).toBe("true");
+      expect(stickyMetrics.pinnedScrolled).toBe("true");
+      expect(stickyMetrics.firstThLeftDelta).toBeLessThan(6);
+    }
+
+    // A table after a heading reserves no toolbar row: the shown toolbar
+    // floats above the table's top edge, never over its header row.
+    await gatewayFrame.hover();
+    await expect(gatewayFrame.locator(".thread-markdown__table-actions")).toHaveCSS("opacity", "1");
+    const toolbarGeometry = await gatewayFrame.evaluate((frame) => {
+      const actions = frame.querySelector(".thread-markdown__table-actions");
+      const wrap = frame.querySelector(".thread-markdown__table-wrap");
+      if (!actions || !wrap) {
+        return null;
+      }
+
+      return {
+        actionsBottom: actions.getBoundingClientRect().bottom,
+        frameTop: frame.getBoundingClientRect().top,
+        wrapTop: wrap.getBoundingClientRect().top,
+      };
+    });
+    expect(toolbarGeometry).not.toBeNull();
+    expect(Math.abs((toolbarGeometry?.wrapTop ?? 0) - (toolbarGeometry?.frameTop ?? 999))).toBeLessThan(1);
+    expect(toolbarGeometry?.actionsBottom).toBeLessThanOrEqual((toolbarGeometry?.wrapTop ?? 0) + 1);
+
+    // Open the popout table document viewer modal, filter rows, and close with Escape.
+    await gatewayFrame.getByRole("button", { name: "Open table viewer" }).click();
+    const viewerDialog = app.window.getByRole("dialog", {
+      name: "Table viewer: Gateway Comparison Matrix",
+    });
+    await expect(viewerDialog).toBeVisible();
+    await expect(viewerDialog.getByText("5 cols · 12 rows")).toBeVisible();
+
+    await viewerDialog
+      .getByRole("textbox", { name: "Filter table rows" })
+      .fill("keychain");
+    await expect(viewerDialog.getByText("5 cols · 1 / 12 rows")).toBeVisible();
+
+    await app.window.keyboard.press("Escape");
+    await expect(viewerDialog).toBeHidden();
   } finally {
     await app.close();
   }

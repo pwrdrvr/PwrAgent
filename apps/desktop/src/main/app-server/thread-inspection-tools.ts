@@ -1,13 +1,21 @@
+import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
+import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
+import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
+import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import {
   DEFAULT_THREAD_INSPECTION_RECENT_LIMIT,
   DEFAULT_THREAD_INSPECTION_SEARCH_LIMIT,
+  MAX_BULK_THREAD_MUTATION_TARGETS,
   MAX_THREAD_INSPECTION_SEARCH_LIMIT,
+  type BulkThreadMutationTargetResult,
   type GetThreadStatusToolArgs,
+  type ManageThreadReactionsToolArgs,
   type MutateThreadParentV1Request,
   type MutateThreadToolArgs,
+  type MutateThreadsToolArgs,
   type PendingThreadApprovalSummary,
   type PendingThreadHandoffSummary,
   type PendingThreadWorkspaceMoveSummary,
@@ -24,6 +32,7 @@ import {
   type SetThreadLockResponse,
   type ThreadLock,
   type ThreadLockSource,
+  type ThreadOverlayState,
 } from "@pwragent/shared/contracts/navigation";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -39,7 +48,6 @@ import {
   type AppServerBackendKind,
   type AppServerPendingRequestNotification,
   type AppServerReadThreadResponse,
-  type AppServerThreadStatus,
   type AppServerThreadSummary,
   type AppServerToolRequestUserInputResponse,
   type ArchiveThreadRequest,
@@ -60,9 +68,13 @@ import {
 } from "@pwragent/shared/contracts/agent";
 import { type ThreadMaintenanceRules } from "@pwragent/shared/thread-maintenance";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { messagingSourceDenialMessage } from "../agent-tools/app-management-authorization";
 import type {
   PwrAgentFederatedThreadInspectionResult,
   PwrAgentFederatedThreadMutationHandler,
+  PwrAgentFederatedThreadMutationResult,
+  PwrAgentFederatedThreadReactionsHandler,
+  PwrAgentFederatedThreadReactionsResult,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import {
   planThreadMaintenanceApply,
@@ -119,10 +131,21 @@ import {
   truncateThreadInspectionText,
 } from "./thread-inspection-summaries";
 import { buildPendingRequestKey } from "./thread-turn-keys";
-import {
-  toThreadReadEvaluationPricing,
-  toThreadReadEvaluationTokenMiser,
-} from "./thread-usage-math";
+import { toThreadReadEvaluation } from "./thread-usage-math";
+
+function inspectionError(read: AppServerReadThreadResponse, maxChars = 4096): ThreadTurnError | undefined {
+  const replay = latestReplayError(read.replay);
+  const saved = read.lastError;
+  // Prefer the reconciled record for the same turn. A compact provider
+  // snapshot can still name an older turn after a live failure was saved.
+  const error = saved && replay && saved.turnId !== replay.turnId
+    && saved.occurredAt !== undefined && replay.occurredAt !== undefined && saved.occurredAt > replay.occurredAt
+    ? saved : replay ?? saved;
+  if (!error || typeof error.message !== "string" || typeof error.turnId !== "string") return undefined;
+  return threadTurnError(error.turnId, {
+    ...error, message: error.message.length <= maxChars ? error.message : truncateThreadInspectionText(error.message, maxChars),
+  }, error.occurredAt);
+}
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -130,6 +153,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 /** The inspection bindings the composition root supplies at construction. */
 export type ThreadInspectionToolsHandlers = Pick<RegistryHandlers,
   | "federatedThreadMutationHandler"
+  | "federatedThreadReactionsHandler"
   | "threadMaintenanceToolHandler"
 >;
 
@@ -146,17 +170,22 @@ export interface ThreadInspectionToolsDependencies {
  * imports the registry.
  */
 export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
-  "dynamicToolPermissionDenied" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
+  "dynamicToolPermissionDenied" | "isReviewFixTurn" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
   | "readThread" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "threadHasActiveTurn"
   | "archiveThread"
 > {
   readonly pendingServerRequests: Map<string, PendingServerRequest>;
   readonly agentThreadActions: RegistryHandlers["agentThreadActions"];
+  threadSettleBusy?(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "running" | "queued" | undefined;
   readonly federationHandler: RegistryHandlers["federationHandler"];
   readonly federatedThreadInspectionHandler: RegistryHandlers["federatedThreadInspectionHandler"];
   readonly threadDependencyToolHandler: RegistryHandlers["threadDependencyToolHandler"];
   readonly agentFollowUpToolHandler: RegistryHandlers["agentFollowUpToolHandler"];
+  readonly agentNotificationToolHandler: RegistryHandlers["agentNotificationToolHandler"];
   /** A managed Research worker, which works to its run's deadline and no later. */
   isResearchWorker(thread: { backend: AppServerBackendKind; threadId: string }): boolean;
   readonly threadPrAutoDispatchHandler: RegistryHandlers["threadPrAutoDispatchHandler"];
@@ -172,6 +201,16 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
     origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
     options?: { resumeQueue?: boolean },
   ): Promise<SetThreadLockResponse>;
+  setThreadsLock?(
+    request: {
+      threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+      locked: boolean;
+      note?: string;
+    },
+    origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
+    options?: { resumeQueue?: boolean },
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>>;
+  withArchiveCleanupBatch?<T>(work: () => Promise<T>): Promise<T>;
   writeThreadLock(
     identity: { backend: AppServerBackendKind; threadId: string },
     lock: ThreadLock | undefined,
@@ -200,7 +239,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
  * resolves this instance's own id itself.
  */
 const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"]> = new Set([
-  "search_threads", "get_thread_status", "read_thread", "mutate_thread",
+  "search_threads", "get_thread_status", "read_thread", "manage_thread_reactions", "mutate_thread",
 ]);
 
 /**
@@ -224,6 +263,7 @@ export class ThreadInspectionTools {
     this.host = host;
     this.forgeToolBridge = dependencies.forgeToolBridge;
     this.federatedThreadMutationHandler = handlers.federatedThreadMutationHandler;
+    this.federatedThreadReactionsHandler = handlers.federatedThreadReactionsHandler;
     this.threadMaintenanceToolHandler = handlers.threadMaintenanceToolHandler;
     this.threadMaintenanceToolScans = dependencies.threadMaintenanceToolScans;
     this.threadInspectionSearchService = dependencies.threadInspectionSearchService;
@@ -231,6 +271,9 @@ export class ThreadInspectionTools {
 
   private federatedThreadMutationHandler:
     | PwrAgentFederatedThreadMutationHandler
+    | undefined;
+  private federatedThreadReactionsHandler:
+    | PwrAgentFederatedThreadReactionsHandler
     | undefined;
   private threadMaintenanceToolHandler: ThreadMaintenanceToolHandler | undefined;
   private threadMaintenanceToolScans: ThreadMaintenanceToolScans | undefined;
@@ -242,6 +285,13 @@ export class ThreadInspectionTools {
     handler: PwrAgentFederatedThreadMutationHandler | null | undefined,
   ): void {
     this.federatedThreadMutationHandler = handler ?? undefined;
+  }
+
+  // Federation needs the registry before it can supply routed owner bindings.
+  setFederatedThreadReactionsHandler(
+    handler: PwrAgentFederatedThreadReactionsHandler | null | undefined,
+  ): void {
+    this.federatedThreadReactionsHandler = handler ?? undefined;
   }
 
   // The app-server service needs the registry before it can supply this owner binding.
@@ -413,7 +463,7 @@ export class ThreadInspectionTools {
           ...(request.args.semanticMode
             ? { semanticMode: request.args.semanticMode }
             : {}),
-        });
+        }, undefined, { caller: "search_threads", callId: request.context.callId });
         const enriched = await this.enrichThreadSearchResults(response.results);
         const filtered =
           request.args.agentOnly === true
@@ -511,6 +561,14 @@ export class ThreadInspectionTools {
       });
     }
 
+    if (request.operation === "detach_thread_pull_request") {
+      return await this.forgeToolBridge.handleDetachThreadPullRequestInspectionRequest({
+        ...request.args,
+        backend: request.args.backend ?? request.context.backend,
+        threadId: request.args.threadId ?? request.context.threadId,
+      });
+    }
+
     if (request.operation === "check_thread_pull_request_status") {
       if (!this.forgeToolBridge.pullRequestStatusTool) {
         return {
@@ -582,10 +640,29 @@ export class ThreadInspectionTools {
       }
       // The thread is the caller's. Arguments cannot name another thread,
       // an actor or a role; the turn's stored origin supplies the contact.
-      return await host.agentFollowUpToolHandler(
+      const provenance = await host.readCausalMessagingContext(request.context);
+      const targetThread = { backend: request.context.backend, threadId: request.context.threadId };
+      const reviewFix = host.isReviewFixTurn(request.context);
+      const invokingTurnId = request.context.turnId?.trim() || undefined;
+      return reviewFix || invokingTurnId
+        ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, {
+            ...(reviewFix ? { reviewFix: true } : {}),
+            ...(invokingTurnId ? { invokingTurnId } : {}),
+          })
+        : await host.agentFollowUpToolHandler(request.args, targetThread, provenance);
+    }
+
+    if (request.operation === "notify_operator") {
+      const host = this.host();
+      if (!host.agentNotificationToolHandler) return threadInspectionFailure("unsupported_operation", "Operator notices are not available.");
+      // A worker reports to its coordinating thread, which decides what
+      // reaches the operator.
+      if (host.isResearchWorker(request.context)) {
+        return threadInspectionFailure("forbidden", "Research workers cannot notify the operator. Post a finding and let the coordinating thread decide.");
+      }
+      return await host.agentNotificationToolHandler(
         request.args,
         { backend: request.context.backend, threadId: request.context.threadId },
-        await host.readCausalMessagingContext(request.context),
       );
     }
 
@@ -631,8 +708,22 @@ export class ThreadInspectionTools {
       }, request.context);
     }
 
+    if (request.operation === "manage_thread_reactions") {
+      return await this.handleManageThreadReactionsRequest(
+        request.args,
+        request.context,
+      );
+    }
+
     if (request.operation === "mutate_thread") {
       return await this.handleMutateThreadInspectionRequest(
+        request.args,
+        request.context,
+      );
+    }
+
+    if (request.operation === "mutate_threads") {
+      return await this.handleMutateThreadsInspectionRequest(
         request.args,
         request.context,
       );
@@ -1018,17 +1109,17 @@ export class ThreadInspectionTools {
         const [summary] =
           await this.enrichThreadInspectionSummaries(candidateThreads);
         if (summary) {
-          const status = await this.host().readThread({
+          const read = await this.host().readThread({
             backend: args.backend,
             includeTurns: false,
             limit: 0,
             threadId,
-          })
-            .then(
-              (response) =>
-                response.threadStatus ?? response.replay.threadStatus,
-            )
-            .catch((): AppServerThreadStatus | undefined => undefined);
+          }).catch(() => undefined);
+          const status = read?.threadStatus ?? read?.replay.threadStatus;
+          const failure = !read ? latestRecordedFailure((await this.context.stores.threads.getThreadOverlayState({
+            backend: args.backend, threadId,
+          }))?.turnFailureLog) : undefined;
+          const lastError = read ? inspectionError(read) : failure ? recordedTurnError(failure) : undefined;
           const queueKey = buildThreadIdentityKey(args.backend, threadId);
           const queued = this.host().getQueuedExecutionModesSnapshot()[queueKey];
           const pendingHandoffs = this.host().getPendingThreadHandoffsForInspection({
@@ -1048,6 +1139,17 @@ export class ThreadInspectionTools {
               },
               context,
             );
+          const pendingMessages = this.host().threadTurnQueue.pendingAgentMessages(
+            { backend: args.backend, threadId },
+            { backend: context.backend, threadId: context.threadId },
+          ).map(({ entry, ...receipt }) => ({
+            ...receipt,
+            queueEntryId: entry.id,
+            createdAt: entry.createdAt,
+            promptPreview: truncateThreadInspectionText(
+              entry.input.flatMap(item => item.type === "text" ? [item.text] : []).join("\n"), 240,
+            ),
+          }));
           const pendingApprovals = this.pendingApprovalsForInspection(
             args.backend,
             threadId,
@@ -1060,8 +1162,10 @@ export class ThreadInspectionTools {
                 ...summary,
                 archived,
                 status,
+                ...(lastError ? { lastError } : {}),
                 queuedExecutionMode: queued?.mode,
                 queuedExecutionModeAt: queued?.queuedAt,
+                pendingMessages,
                 ...(prAutomation ? { prAutomation } : {}),
                 ...(pendingApprovals.length
                   ? { pendingApprovals, pendingApprovalGuidance: PENDING_APPROVAL_GUIDANCE }
@@ -1090,6 +1194,7 @@ export class ThreadInspectionTools {
           includeTurns: false,
         });
         if (remote) {
+          const lastError = inspectionError(remote.read);
           const summary = remote.summary
             ? toThreadInspectionSummaryFromNavigation(remote.summary)
             : toThreadInspectionSummary(remote.thread, undefined, undefined);
@@ -1107,6 +1212,7 @@ export class ThreadInspectionTools {
                   instanceId: remote.instanceId,
                   title: summary.title,
                 }),
+                ...(lastError ? { lastError } : {}),
                 status:
                   remote.read.threadStatus
                   ?? remote.read.replay.threadStatus,
@@ -1129,6 +1235,198 @@ export class ThreadInspectionTools {
         includeRemote ? " locally or on a connected Federation peer" : " locally"
       }.`,
     );
+  }
+
+  private async handleManageThreadReactionsRequest(
+    rawArgs: ManageThreadReactionsToolArgs,
+    context: PwrAgentThreadInspectionRequest["context"],
+  ): Promise<PwrAgentThreadInspectionResponse> {
+    const parsed = parseManageThreadReactionsToolArgs(rawArgs, {
+      backend: context.backend,
+      threadId: context.threadId,
+    });
+    if (!parsed.ok) {
+      return threadInspectionFailure("invalid_arguments", parsed.message);
+    }
+    const {
+      action,
+      backend,
+      threadId,
+      targetsCaller,
+      instanceId,
+      includeRemote,
+      dryRun,
+      mutation,
+    } = parsed.value;
+
+    let localError: unknown;
+    let localOverlay: ThreadOverlayState | undefined;
+    let handleLocally = false;
+
+    if (!instanceId) {
+      if (targetsCaller) {
+        handleLocally = true;
+      } else {
+        // Check the indexed local overlay table first (O(1)) so targeting
+        // existing local threads never scans full active/archived listings.
+        localOverlay = await this.context.stores.threads.getThreadOverlayState({
+          backend,
+          threadId,
+        });
+        if (localOverlay) {
+          handleLocally = true;
+        } else {
+          try {
+            handleLocally = await this.hasLocalThread({ backend, threadId });
+          } catch (error) {
+            localError = error;
+          }
+        }
+      }
+    }
+
+    if (handleLocally) {
+      if (!mutation) {
+        const overlay = localOverlay ?? await this.context.stores.threads.getThreadOverlayState({
+          backend,
+          threadId,
+        });
+        return {
+          ok: true,
+          data: {
+            threadReactions: {
+              action: "get",
+              backend,
+              threadId,
+              reactions: [...(overlay?.reactions ?? [])],
+              changed: false,
+              dryRun: false,
+            },
+          },
+        };
+      }
+      const mutateThreadReactions = this.host().agentThreadActions?.mutateThreadReactions;
+      if (!mutateThreadReactions) {
+        return threadInspectionFailure(
+          "unsupported_operation",
+          "Thread reaction mutations are not available in this PwrAgent host.",
+        );
+      }
+      const result = await mutateThreadReactions({
+        backend,
+        threadId,
+        mutation,
+        dryRun,
+        maxReactions: MAX_THREAD_REACTIONS,
+      });
+      if (!result.ok) {
+        return threadInspectionFailure("invalid_arguments", result.message);
+      }
+      return {
+        ok: true,
+        data: {
+          threadReactions: {
+            action,
+            backend,
+            threadId,
+            reactions: result.reactions,
+            previousReactions: result.previousReactions,
+            changed: result.changed,
+            dryRun,
+            ...(result.added.length ? { added: result.added } : {}),
+            ...(result.removed.length ? { removed: result.removed } : {}),
+          },
+        },
+      };
+    }
+
+    let remoteResult: PwrAgentFederatedThreadReactionsResult | undefined;
+    if (includeRemote && this.federatedThreadReactionsHandler) {
+      // An omitted instanceId can still resolve to a connected peer. Recheck
+      // remote-control scope against the trusted invoking turn before touching
+      // any peer.
+      const denied = await this.host().dynamicToolPermissionDenied(
+        context.backend,
+        "thread_inspection",
+        {
+          threadId: context.threadId,
+          turnId: context.turnId,
+          tool: "manage_thread_reactions",
+          arguments: { ...rawArgs, includeRemote: true },
+        },
+      );
+      if (denied) {
+        return threadInspectionFailure(
+          "forbidden",
+          messagingSourceDenialMessage(denied) ?? `Missing permission: ${denied}.`,
+        );
+      }
+      try {
+        remoteResult = await this.federatedThreadReactionsHandler({
+          backend,
+          threadId,
+          ...(instanceId ? { instanceId } : {}),
+          ...(mutation ? { mutation } : {}),
+          dryRun,
+        });
+      } catch (error) {
+        return federatedThreadInspectionFailure(error);
+      }
+    }
+
+    if (remoteResult) {
+      return {
+        ok: true,
+        data: {
+          threadReactions: {
+            action,
+            backend,
+            threadId,
+            instanceId: remoteResult.instanceId,
+            instanceLabel: remoteResult.instanceLabel,
+            reactions: remoteResult.reactions,
+            ...(remoteResult.previousReactions !== undefined
+              ? { previousReactions: remoteResult.previousReactions }
+              : {}),
+            changed: remoteResult.changed,
+            dryRun,
+            ...(remoteResult.added?.length ? { added: remoteResult.added } : {}),
+            ...(remoteResult.removed?.length ? { removed: remoteResult.removed } : {}),
+          },
+        },
+      };
+    }
+
+    if (localError) {
+      return federatedThreadInspectionFailure(localError);
+    }
+
+    return threadInspectionFailure(
+      "not_found",
+      `Thread ${backend}:${threadId} was not found${
+        includeRemote ? " locally or on a connected Federation peer" : " locally"
+      }.`,
+    );
+  }
+
+  private async hasLocalThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<boolean> {
+    const activeThreads = await this.host().listThreads({
+      backend: params.backend,
+      archived: false,
+      callerReason: "agent-thread-inspection",
+    });
+    if (activeThreads.some((thread) => thread.id === params.threadId)) {
+      return true;
+    }
+    const archivedThreads = await this.host().listThreads({
+      backend: params.backend,
+      archived: true,
+      callerReason: "agent-thread-inspection:archived",
+    });
+    return archivedThreads.some((thread) => thread.id === params.threadId);
   }
 
   async readThreadInspectionSummaryForMutation(params: {
@@ -1365,7 +1663,7 @@ export class ThreadInspectionTools {
       projectPath = args.projectPath.trim();
     }
 
-    for (const field of ["archive", "pinned", "unread", "locked"] as const) {
+    for (const field of ["archive", "pinned", "unread", "locked", "settled"] as const) {
       if (Object.hasOwn(args, field) && typeof args[field] !== "boolean") {
         return threadInspectionFailure(
           "invalid_arguments",
@@ -1376,8 +1674,22 @@ export class ThreadInspectionTools {
       }
     }
     const archive = args.archive;
+    if (Object.hasOwn(args, "waitForCleanup") && typeof args.waitForCleanup !== "boolean") {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "waitForCleanup must be a boolean when provided.",
+      );
+    }
+    if (args.waitForCleanup !== undefined && archive !== true) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "waitForCleanup is only valid when archive is true.",
+      );
+    }
+    const backgroundCleanup = archive === true && args.waitForCleanup !== true;
     const pinned = args.pinned;
     const unread = args.unread;
+    const settled = args.settled;
     const lockNoteProvided = Object.hasOwn(args, "lockNote");
     if (lockNoteProvided && typeof args.lockNote !== "string") {
       return threadInspectionFailure(
@@ -1513,6 +1825,13 @@ export class ThreadInspectionTools {
         to: lockNote,
       });
     }
+    if (settled !== undefined) {
+      changes.push({
+        field: "settled",
+        status: dryRun ? "would_apply" : "applied",
+        to: settled,
+      });
+    }
     if (parentChange) {
       changes.push({
         field: "parent",
@@ -1529,7 +1848,7 @@ export class ThreadInspectionTools {
         error: {
           code: "invalid_arguments",
           message:
-            "At least one mutation field is required: title, model, serviceTier, reasoningEffort, fastMode, executionMode, projectPath, archive, pinned, unread, locked, lockNote, parentThreadId, or detachFromParent.",
+            "At least one mutation field is required: title, model, serviceTier, reasoningEffort, fastMode, executionMode, projectPath, archive, pinned, unread, locked, lockNote, settled, parentThreadId, or detachFromParent.",
         },
       };
     }
@@ -1577,9 +1896,7 @@ export class ThreadInspectionTools {
         })
       : undefined;
     const mutateLocally = Boolean(localSummary || localOverlay);
-    let remoteOwner:
-      | { instanceId: string; instanceLabel: string }
-      | undefined;
+    let remoteOwner: PwrAgentFederatedThreadMutationResult | undefined;
     if (!mutateLocally && includeRemote && this.federatedThreadMutationHandler) {
       if (parentChange && context) {
         // An omitted instanceId can still resolve to a peer. Recheck scope
@@ -1590,7 +1907,7 @@ export class ThreadInspectionTools {
           tool: "mutate_thread",
           arguments: { ...args, includeRemote: true },
         });
-        if (denied) return threadInspectionFailure("forbidden", `Missing permission: ${denied}.`);
+        if (denied) return threadInspectionFailure("forbidden", messagingSourceDenialMessage(denied) ?? `Missing permission: ${denied}.`);
       }
       try {
         remoteOwner = await this.federatedThreadMutationHandler({
@@ -1602,10 +1919,12 @@ export class ThreadInspectionTools {
           ...(executionMode !== undefined ? { executionMode } : {}),
           ...(projectPath !== undefined ? { projectPath } : {}),
           ...(archive !== undefined ? { archive } : {}),
+          ...(backgroundCleanup ? { backgroundCleanup: true } : {}),
           ...(pinned !== undefined ? { pinned } : {}),
           ...(unread !== undefined ? { unread } : {}),
           ...(locked !== undefined ? { locked } : {}),
           ...(lockNote !== undefined ? { lockNote } : {}),
+          ...(settled !== undefined ? { settled } : {}),
           ...(parentThreadId !== undefined ? { parentThreadId, parentBackend } : {}),
           ...(detachFromParent ? { detachFromParent: true } : {}),
           dryRun,
@@ -1670,6 +1989,24 @@ export class ThreadInspectionTools {
           "Pinning and read state are not available in this process.",
         );
       }
+      if (settled !== undefined) {
+        if (!this.host().agentThreadActions?.setThreadSettled) {
+          return threadInspectionFailure(
+            "unsupported_operation",
+            "Thread settlement is not available in this PwrAgent host.",
+          );
+        }
+        if (settled === true) {
+          const settleBusy = this.host().threadSettleBusy?.({ backend: args.backend, threadId })
+            ?? (this.host().threadHasActiveTurn(threadId, args.backend) ? "running" : undefined);
+          if (settleBusy) {
+            return threadInspectionFailure(
+              "invalid_arguments",
+              `Could not settle thread ${args.backend}:${threadId} (${settleBusy}).`,
+            );
+          }
+        }
+      }
       if (parentChange) {
         const refusal = await this.checkThreadParentChange({
           backend: args.backend,
@@ -1683,7 +2020,8 @@ export class ThreadInspectionTools {
       }
     }
 
-    let keptWorktrees: WorktreeLockedKept[] = [];
+    let keptWorktrees: WorktreeLockedKept[] = remoteOwner?.keptWorktrees ?? [];
+    let cleanupPending = remoteOwner?.cleanupPending === true;
     if (mutateLocally && archive !== undefined && !dryRun) {
       try {
         if (archive) {
@@ -1692,7 +2030,20 @@ export class ThreadInspectionTools {
               await this.host().archiveThread(request));
           // An agent never sends an unlock approval: someone else's lock
           // keeps the worktree, and the result says so.
-          const archived = await archiveThread({ backend: args.backend, threadId });
+          const archived = await archiveThread({
+            backend: args.backend,
+            threadId,
+            ...(backgroundCleanup ? { backgroundCleanup: true } : {}),
+          });
+          // The owner checks again under the thread's lock: work can start
+          // after the check above.
+          if (archived?.refusal) {
+            return threadInspectionFailure(
+              "forbidden",
+              `${threadLabel} was not archived: ${threadArchiveRefusalText(archived.refusal)}.`,
+            );
+          }
+          cleanupPending = archived?.cleanupPending === true;
           keptWorktrees = (archived?.cleanup ?? []).flatMap((item) => item.kept ? [item.kept] : []);
         } else {
           await this.host().restoreThread({ backend: args.backend, threadId });
@@ -1760,6 +2111,23 @@ export class ThreadInspectionTools {
       await this.host().threadTurnQueue.releaseHold({ backend: args.backend, threadId }, isThreadLockRefusal);
     }
 
+    // Apply settlement before title/model/mode/pin/read/lock mutations so a
+    // runtime settle refusal (for example a working subthread) does not leave
+    // earlier mutations partially applied.
+    if (mutateLocally && settled !== undefined && !dryRun) {
+      const settleResult = await this.host().agentThreadActions!.setThreadSettled!({
+        backend: args.backend,
+        threadId,
+        settled,
+      });
+      if (settleResult.refusal) {
+        return threadInspectionFailure(
+          "invalid_arguments",
+          `Could not settle thread ${args.backend}:${threadId} (${settleResult.refusal}).`,
+        );
+      }
+    }
+
     if (mutateLocally && title !== undefined && !dryRun) {
       await this.host().renameThread({
         backend: args.backend,
@@ -1811,21 +2179,1053 @@ export class ThreadInspectionTools {
       }, { source: "agent_tool" });
     }
 
+    const notes = [
+      ...keptWorktrees.map((kept) => `${kept.lockReason
+        ? `The worktree was kept because Git has it locked: ${kept.lockReason}`
+        : "The worktree was kept because Git has it locked"}. The operator can unlock and remove it from the archive notice in PwrAgent: ${kept.worktreePath}`),
+      ...(cleanupPending
+        ? ["Worktree cleanup is running asynchronously in the background queue. Restoring the thread before cleanup finishes cancels pending removal."]
+        : []),
+    ];
+
     return {
       ok: true,
       data: {
         mutation: {
           backend: args.backend,
           threadId,
-          ...(remoteOwner ?? {}),
+          ...(remoteOwner ? { instanceId: remoteOwner.instanceId, instanceLabel: remoteOwner.instanceLabel } : {}),
           dryRun,
           changes,
-          ...(keptWorktrees.length ? {
-            keptWorktrees,
-            notes: keptWorktrees.map((kept) => `${kept.lockReason
+          ...(cleanupPending ? { cleanupPending: true } : {}),
+          ...(keptWorktrees.length ? { keptWorktrees } : {}),
+          ...(notes.length ? { notes } : {}),
+        },
+      },
+    };
+  }
+
+  private async handleMutateThreadsInspectionRequest(
+    args: MutateThreadsToolArgs,
+    context?: PwrAgentThreadInspectionRequest["context"],
+  ): Promise<PwrAgentThreadInspectionResponse> {
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      return threadInspectionFailure("invalid_arguments", "Arguments must be an object.");
+    }
+    const allowedKeys: Record<keyof MutateThreadsToolArgs, true> = {
+      targets: true,
+      includeRemote: true,
+      archive: true,
+      waitForCleanup: true,
+      settled: true,
+      unread: true,
+      pinned: true,
+      locked: true,
+      lockNote: true,
+      dryRun: true,
+    };
+    const unsupportedKey = Object.keys(args).find((key) => !Object.hasOwn(allowedKeys, key));
+    if (unsupportedKey) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        `Unsupported bulk mutation field "${unsupportedKey}". mutate_threads supports targets, includeRemote, archive, waitForCleanup, settled, unread, pinned, locked, lockNote, and dryRun.`,
+      );
+    }
+    if (!Array.isArray(args.targets) || args.targets.length === 0) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "targets must be a non-empty array of thread targets.",
+      );
+    }
+    if (args.targets.length > MAX_BULK_THREAD_MUTATION_TARGETS) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        `targets cannot exceed ${MAX_BULK_THREAD_MUTATION_TARGETS} items per call (received ${args.targets.length}).`,
+      );
+    }
+    if (Object.hasOwn(args, "includeRemote") && typeof args.includeRemote !== "boolean") {
+      return threadInspectionFailure("invalid_arguments", "includeRemote must be a boolean when provided.");
+    }
+    if (Object.hasOwn(args, "dryRun") && typeof args.dryRun !== "boolean") {
+      return threadInspectionFailure("invalid_arguments", "dryRun must be a boolean when provided.");
+    }
+    const includeRemote = args.includeRemote !== false;
+    const dryRun = args.dryRun === true;
+
+    for (const field of ["archive", "settled", "unread", "pinned", "locked"] as const) {
+      if (Object.hasOwn(args, field) && typeof args[field] !== "boolean") {
+        return threadInspectionFailure(
+          "invalid_arguments",
+          field === "archive"
+            ? "archive must be true to archive threads or false to restore them."
+            : `${field} must be a boolean when provided.`,
+        );
+      }
+    }
+    const archive = args.archive;
+    if (Object.hasOwn(args, "waitForCleanup") && typeof args.waitForCleanup !== "boolean") {
+      return threadInspectionFailure("invalid_arguments", "waitForCleanup must be a boolean when provided.");
+    }
+    if (args.waitForCleanup !== undefined && archive !== true) {
+      return threadInspectionFailure("invalid_arguments", "waitForCleanup is only valid when archive is true.");
+    }
+    const backgroundCleanup = archive === true && args.waitForCleanup !== true;
+    const settled = args.settled;
+    const unread = args.unread;
+    const pinned = args.pinned;
+    const lockNoteProvided = Object.hasOwn(args, "lockNote");
+    if (lockNoteProvided && typeof args.lockNote !== "string") {
+      return threadInspectionFailure("invalid_arguments", "lockNote must be a string when provided.");
+    }
+    if (lockNoteProvided && args.locked === false) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "lockNote cannot be combined with locked false. Unlocking drops the note.",
+      );
+    }
+    const lockNote = lockNoteProvided ? normalizeThreadLockNote(args.lockNote) ?? "" : undefined;
+    const locked = args.locked ?? (lockNoteProvided ? true : undefined);
+
+    const changes: ThreadMutationAppliedChange[] = [];
+    if (archive !== undefined) {
+      changes.push({ field: "archive", status: dryRun ? "would_apply" : "applied", to: archive });
+    }
+    if (pinned !== undefined) {
+      changes.push({ field: "pinned", status: dryRun ? "would_apply" : "applied", to: pinned });
+    }
+    if (unread !== undefined) {
+      changes.push({ field: "unread", status: dryRun ? "would_apply" : "applied", to: unread });
+    }
+    if (locked !== undefined) {
+      changes.push({ field: "locked", status: dryRun ? "would_apply" : "applied", to: locked });
+    }
+    if (lockNote !== undefined) {
+      changes.push({ field: "lock_note", status: dryRun ? "would_apply" : "applied", to: lockNote });
+    }
+    if (settled !== undefined) {
+      changes.push({ field: "settled", status: dryRun ? "would_apply" : "applied", to: settled });
+    }
+    if (changes.length === 0) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "At least one mutation field is required: archive, settled, unread, pinned, locked, or lockNote.",
+      );
+    }
+    if (archive !== undefined && changes.length > 1) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "archive cannot be combined with other changes. Archive or restore threads in a call of their own.",
+      );
+    }
+    if (settled === true && pinned === true) {
+      return threadInspectionFailure(
+        "invalid_arguments",
+        "settled true and pinned true cannot be combined: pinning a thread un-settles it.",
+      );
+    }
+
+    type NormalizedTarget = {
+      index: number;
+      backend: AppServerBackendKind;
+      threadId: string;
+      instanceId?: FederationInstanceId;
+      explicitInstanceId: boolean;
+      includeRemote: boolean;
+    };
+
+    const results: Array<BulkThreadMutationTargetResult | undefined> = new Array(args.targets.length);
+    const seenKeys = new Set<string>();
+    const validTargets: NormalizedTarget[] = [];
+
+    for (let index = 0; index < args.targets.length; index += 1) {
+      const raw = args.targets[index] as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        results[index] = {
+          backend: "",
+          threadId: "",
+          status: "failed",
+          code: "invalid_arguments",
+          reason: "Target must be an object with backend and threadId.",
+        };
+        continue;
+      }
+      const record = raw as Record<string, unknown>;
+      const rawBackend = typeof record.backend === "string" ? record.backend : "";
+      const rawThreadId = typeof record.threadId === "string" ? record.threadId.trim() : "";
+      const rawInstanceId = typeof record.instanceId === "string" ? record.instanceId.trim() : undefined;
+      if (!isAppServerBackendKind(rawBackend)) {
+        results[index] = {
+          backend: rawBackend,
+          threadId: rawThreadId,
+          ...(rawInstanceId ? { instanceId: rawInstanceId } : {}),
+          status: "failed",
+          code: "invalid_arguments",
+          reason: "backend must be a known PwrAgent backend.",
+        };
+        continue;
+      }
+      if (!rawThreadId) {
+        results[index] = {
+          backend: rawBackend,
+          threadId: "",
+          ...(rawInstanceId ? { instanceId: rawInstanceId } : {}),
+          status: "failed",
+          code: "invalid_arguments",
+          reason: "threadId is required.",
+        };
+        continue;
+      }
+      if (Object.hasOwn(record, "instanceId")) {
+        if (typeof record.instanceId !== "string" || !rawInstanceId) {
+          results[index] = {
+            backend: rawBackend,
+            threadId: rawThreadId,
+            status: "failed",
+            code: "invalid_arguments",
+            reason: "instanceId must be a non-empty string when provided.",
+          };
+          continue;
+        }
+        if (!includeRemote) {
+          results[index] = {
+            backend: rawBackend,
+            threadId: rawThreadId,
+            instanceId: rawInstanceId,
+            status: "failed",
+            code: "invalid_arguments",
+            reason: "instanceId cannot be used when includeRemote is false.",
+          };
+          continue;
+        }
+      }
+      let resolvedInstanceId = rawInstanceId;
+      let targetIncludeRemote = includeRemote;
+      if (rawInstanceId && this.host().ownerRelativeInstanceId?.(rawInstanceId) === undefined) {
+        resolvedInstanceId = undefined;
+        targetIncludeRemote = false;
+      }
+      const dedupKey = `${resolvedInstanceId ?? "local"}:${rawBackend}:${rawThreadId}`;
+      if (seenKeys.has(dedupKey)) {
+        results[index] = {
+          backend: rawBackend,
+          threadId: rawThreadId,
+          ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+          status: "skipped",
+          code: "duplicate_target",
+          reason: "Duplicate target in this bulk request.",
+        };
+        continue;
+      }
+      seenKeys.add(dedupKey);
+      if (
+        archive === true
+        && context
+        && !resolvedInstanceId
+        && rawBackend === context.backend
+        && rawThreadId === context.threadId
+      ) {
+        results[index] = {
+          backend: rawBackend,
+          threadId: rawThreadId,
+          status: "failed",
+          code: "forbidden",
+          reason: "mutate_threads cannot archive the thread running this turn.",
+        };
+        continue;
+      }
+      validTargets.push({
+        index,
+        backend: rawBackend,
+        threadId: rawThreadId,
+        ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+        explicitInstanceId: Boolean(resolvedInstanceId),
+        includeRemote: targetIncludeRemote,
+      });
+    }
+
+    // Load local active/archived listings and overlays once per distinct backend
+    // instead of N separate listings.
+    const localCandidatesByBackend = new Map<AppServerBackendKind, NormalizedTarget[]>();
+    for (const target of validTargets) {
+      if (target.instanceId) continue;
+      const list = localCandidatesByBackend.get(target.backend) ?? [];
+      list.push(target);
+      localCandidatesByBackend.set(target.backend, list);
+    }
+
+    type LocalLookup = {
+      activeById: Map<string, AppServerThreadSummary>;
+      archivedById: Map<string, AppServerThreadSummary>;
+      overlaysById: Record<string, ThreadOverlayState | undefined>;
+      error?: unknown;
+    };
+    const localLookups = new Map<AppServerBackendKind, LocalLookup>();
+    for (const [backend, targets] of localCandidatesByBackend) {
+      const lookup: LocalLookup = {
+        activeById: new Map(),
+        archivedById: new Map(),
+        overlaysById: {},
+      };
+      try {
+        const activeThreads = await this.host().listThreads({
+          backend,
+          archived: false,
+          callerReason: "agent-thread-inspection",
+          ...(unread !== undefined ? { forceRefresh: true } : {}),
+        });
+        for (const thread of activeThreads) lookup.activeById.set(thread.id, thread);
+        const missingFromActive = targets.some((target) => !lookup.activeById.has(target.threadId));
+        if (missingFromActive) {
+          const archivedThreads = await this.host().listThreads({
+            backend,
+            archived: true,
+            callerReason: "agent-thread-inspection:archived",
+          });
+          for (const thread of archivedThreads) lookup.archivedById.set(thread.id, thread);
+        }
+      } catch (error) {
+        lookup.error = error;
+      }
+      const threadIds = targets.map((target) => target.threadId);
+      if (this.context.stores.threads.getThreadOverlayStates) {
+        lookup.overlaysById = await this.context.stores.threads.getThreadOverlayStates({ backend, threadIds });
+      } else {
+        for (const threadId of threadIds) {
+          lookup.overlaysById[threadId] = await this.context.stores.threads.getThreadOverlayState({ backend, threadId });
+        }
+      }
+      localLookups.set(backend, lookup);
+    }
+
+    type ResolvedLocalTarget = NormalizedTarget & {
+      summary?: AppServerThreadSummary;
+      archived?: boolean;
+      overlay?: ThreadOverlayState;
+    };
+
+    const localTargets: ResolvedLocalTarget[] = [];
+    const remoteTargets: NormalizedTarget[] = [];
+
+    for (const target of validTargets) {
+      if (target.instanceId) {
+        if (this.federatedThreadMutationHandler) {
+          remoteTargets.push(target);
+        } else {
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            instanceId: target.instanceId,
+            status: "failed",
+            code: "not_found",
+            reason: `Thread ${target.backend}:${target.threadId} was not found on the selected peer.`,
+          };
+        }
+        continue;
+      }
+      const lookup = localLookups.get(target.backend)!;
+      const activeSummary = lookup.activeById.get(target.threadId);
+      const archivedSummary = activeSummary ? undefined : lookup.archivedById.get(target.threadId);
+      const summary = activeSummary ?? archivedSummary;
+      const archived = activeSummary ? false : archivedSummary ? true : undefined;
+      const overlay = lookup.overlaysById[target.threadId];
+      if (summary || overlay) {
+        localTargets.push({ ...target, summary, archived, overlay });
+        continue;
+      }
+      if (target.includeRemote && this.federatedThreadMutationHandler) {
+        remoteTargets.push(target);
+        continue;
+      }
+      if (lookup.error) {
+        const failure = federatedThreadInspectionFailure(lookup.error);
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "failed",
+          code: failure.ok ? "internal_error" : failure.error.code,
+          reason: failure.ok ? "Failed to read local threads." : failure.error.message,
+        };
+        continue;
+      }
+      results[target.index] = {
+        backend: target.backend,
+        threadId: target.threadId,
+        status: "failed",
+        code: "not_found",
+        reason: `Thread ${target.backend}:${target.threadId} was not found${
+          target.includeRemote ? " locally or on a connected Federation peer" : " locally"
+        }.`,
+      };
+    }
+
+    // Pre-flight validation & idempotent skip detection for local targets.
+    const host = this.host();
+    const preflightNow = Date.now();
+    const UNCHANGED_SEEN_REFRESH_MS = 5 * 60_000;
+    const lockOnly = changes.every((change) => change.field === "locked" || change.field === "lock_note");
+    const alreadyInStateReason = (threadLabel: string): string => {
+      if (settled !== undefined && changes.length === 1) {
+        return settled ? `${threadLabel} is already settled.` : `${threadLabel} is not settled.`;
+      }
+      if (pinned !== undefined && changes.length === 1) {
+        return pinned ? `${threadLabel} is already pinned.` : `${threadLabel} is not pinned.`;
+      }
+      if (unread !== undefined && changes.length === 1) {
+        return unread ? `${threadLabel} is already unread.` : `${threadLabel} is already read.`;
+      }
+      if (locked !== undefined && lockOnly) {
+        return locked ? `${threadLabel} is already locked.` : `${threadLabel} is already unlocked.`;
+      }
+      return `${threadLabel} is already in the requested state.`;
+    };
+    const readyLocalTargets: ResolvedLocalTarget[] = [];
+    for (const target of localTargets) {
+      const threadLabel = `Thread ${target.backend}:${target.threadId}`;
+      if (archive === true && target.archived === true) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "skipped",
+          code: "already_in_state",
+          reason: `${threadLabel} is already archived.`,
+        };
+        continue;
+      }
+      if (archive === false && target.archived === false) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "skipped",
+          code: "already_in_state",
+          reason: `${threadLabel} is not archived.`,
+        };
+        continue;
+      }
+      if (archive === true && host.threadHasActiveTurn(target.threadId, target.backend)) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "failed",
+          code: "forbidden",
+          reason: `${threadLabel} has a turn running. Stop it with stop_thread before archiving it.`,
+        };
+        continue;
+      }
+      if (unread === true && target.summary?.updatedAt === undefined) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "failed",
+          code: "invalid_arguments",
+          reason: `${threadLabel} has no update time to mark unread against.`,
+        };
+        continue;
+      }
+      if ((pinned !== undefined || unread !== undefined) && !host.agentThreadActions) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "failed",
+          code: "internal_error",
+          reason: "Pinning and read state are not available in this process.",
+        };
+        continue;
+      }
+      if (settled !== undefined) {
+        if (!host.agentThreadActions?.setThreadsSettled && !host.agentThreadActions?.setThreadSettled) {
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            status: "failed",
+            code: "unsupported_operation",
+            reason: "Thread settlement is not available in this PwrAgent host.",
+          };
+          continue;
+        }
+        if (settled === true) {
+          const settleBusy = host.threadSettleBusy?.({ backend: target.backend, threadId: target.threadId })
+            ?? (host.threadHasActiveTurn(target.threadId, target.backend) ? "running" : undefined);
+          if (settleBusy) {
+            results[target.index] = {
+              backend: target.backend,
+              threadId: target.threadId,
+              status: "failed",
+              code: "invalid_arguments",
+              reason: `Could not settle thread ${target.backend}:${target.threadId} (${settleBusy}).`,
+            };
+            continue;
+          }
+        }
+      }
+
+      // Idempotency skip detection for single- and multi-field non-archive requests
+      // (keeps dryRun and live execution aligned and avoids needless commits).
+      if (archive === undefined) {
+        const settledAlreadyInState = settled === undefined
+          || (settled ? target.overlay?.settledAt !== undefined : target.overlay?.settledAt === undefined);
+        const pinnedAlreadyInState = pinned === undefined
+          || Boolean(target.overlay?.pinnedRank) === pinned;
+        const unreadAlreadyInState = unread === undefined
+          || (() => {
+            if (!target.overlay) return false;
+            const watermark = threadSeenWatermark(target.summary?.updatedAt, unread);
+            const expectedSeenUpdatedAt = watermark.seenUpdatedAt ?? target.overlay.lastSeenUpdatedAt;
+            return target.overlay.lastSeenUpdatedAt === expectedSeenUpdatedAt
+              && target.overlay.lastSeenAt !== undefined
+              && preflightNow - target.overlay.lastSeenAt < UNCHANGED_SEEN_REFRESH_MS
+              && !(target.overlay.snoozedUntil !== undefined
+                && preflightNow >= target.overlay.snoozedUntil
+                && target.overlay.lastSeenAt < target.overlay.snoozedUntil);
+          })();
+        const currentLock = target.overlay?.lock;
+        const lockedAlreadyInState = locked === undefined
+          || (locked
+            ? Boolean(currentLock) && (lockNote === undefined || (currentLock?.note ?? "") === lockNote)
+            : !currentLock);
+        if (settledAlreadyInState && pinnedAlreadyInState && unreadAlreadyInState && lockedAlreadyInState) {
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            status: "skipped",
+            code: "already_in_state",
+            reason: alreadyInStateReason(threadLabel),
+          };
+          continue;
+        }
+      }
+
+      if (dryRun) {
+        results[target.index] = {
+          backend: target.backend,
+          threadId: target.threadId,
+          status: "applied",
+          changes,
+        };
+        continue;
+      }
+      readyLocalTargets.push(target);
+    }
+
+    // Execute local mutations when not dryRun.
+    if (!dryRun && readyLocalTargets.length > 0) {
+      if (archive !== undefined) {
+        if (archive) {
+          const archiveThread = host.agentThreadActions?.archiveThread
+            ?? (async (request: ArchiveThreadRequest) => await host.archiveThread(request));
+          const runArchives = async () => {
+            for (const target of readyLocalTargets) {
+              const threadLabel = `Thread ${target.backend}:${target.threadId}`;
+              try {
+                const archived = await archiveThread({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  ...(backgroundCleanup ? { backgroundCleanup: true } : {}),
+                });
+                if (archived?.refusal) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "forbidden",
+                    reason: `${threadLabel} was not archived: ${threadArchiveRefusalText(archived.refusal)}.`,
+                  };
+                  continue;
+                }
+                const cleanupPending = archived?.cleanupPending === true;
+                const keptWorktrees = (archived?.cleanup ?? []).flatMap((item) => item.kept ? [item.kept] : []);
+                const notes = [
+                  ...keptWorktrees.map((kept) => `${kept.lockReason
+                    ? `The worktree was kept because Git has it locked: ${kept.lockReason}`
+                    : "The worktree was kept because Git has it locked"}. The operator can unlock and remove it from the archive notice in PwrAgent: ${kept.worktreePath}`),
+                  ...(cleanupPending
+                    ? ["Worktree cleanup is running asynchronously in the background queue. Restoring the thread before cleanup finishes cancels pending removal."]
+                    : []),
+                ];
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "applied",
+                  changes,
+                  ...(cleanupPending ? { cleanupPending: true } : {}),
+                  ...(keptWorktrees.length ? { keptWorktrees } : {}),
+                  ...(notes.length ? { notes } : {}),
+                };
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          };
+          if (host.withArchiveCleanupBatch) {
+            await host.withArchiveCleanupBatch(runArchives);
+          } else {
+            await runArchives();
+          }
+        } else {
+          for (const target of readyLocalTargets) {
+            try {
+              await host.restoreThread({ backend: target.backend, threadId: target.threadId });
+              results[target.index] = {
+                backend: target.backend,
+                threadId: target.threadId,
+                status: "applied",
+                changes,
+              };
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              results[target.index] = {
+                backend: target.backend,
+                threadId: target.threadId,
+                status: "failed",
+                code: failure.ok ? "internal_error" : failure.error.code,
+                reason: failure.ok ? String(error) : failure.error.message,
+              };
+            }
+          }
+        }
+      } else {
+        // Non-archive local mutations: batch SQLite commits per field in the same
+        // order as mutate_thread and federated-thread-mutation-service (unlock ->
+        // settled -> pinned -> unread -> lock).
+        let activeTargets = [...readyLocalTargets];
+        const changedIndices = new Set<number>();
+
+        const applyLockStage = async (lockValue: boolean): Promise<void> => {
+          if (activeTargets.length === 0) return;
+          const nextActive: ResolvedLocalTarget[] = [];
+          if (host.setThreadsLock) {
+            try {
+              const outcomes = await host.setThreadsLock(
+                {
+                  threads: activeTargets.map((target) => ({ backend: target.backend, threadId: target.threadId })),
+                  locked: lockValue,
+                  ...(lockValue && lockNote !== undefined ? { note: lockNote } : {}),
+                },
+                { source: "agent_tool" },
+              );
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
+                nextActive.push(target);
+              }
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              for (const target of activeTargets) {
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          } else {
+            for (const target of activeTargets) {
+              try {
+                await host.setThreadLock(
+                  {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    locked: lockValue,
+                    ...(lockValue && lockNote !== undefined ? { note: lockNote } : {}),
+                  },
+                  { source: "agent_tool" },
+                );
+                changedIndices.add(target.index);
+                nextActive.push(target);
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          }
+          activeTargets = nextActive;
+        };
+
+        if (locked === false) {
+          await applyLockStage(false);
+        }
+
+        if (settled !== undefined && activeTargets.length > 0) {
+          const nextActive: ResolvedLocalTarget[] = [];
+          if (host.agentThreadActions?.setThreadsSettled) {
+            try {
+              const outcomes = await host.agentThreadActions.setThreadsSettled({
+                threads: activeTargets.map((target) => ({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  ...(target.summary?.updatedAt !== undefined ? { seenUpdatedAt: target.summary.updatedAt } : {}),
+                })),
+                settled,
+              });
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome?.refusal) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "invalid_arguments",
+                    reason: `Could not settle thread ${target.backend}:${target.threadId} (${outcome.refusal}).`,
+                  };
+                  continue;
+                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
+                nextActive.push(target);
+              }
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              for (const target of activeTargets) {
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          } else {
+            for (const target of activeTargets) {
+              try {
+                const settleResult = await host.agentThreadActions!.setThreadSettled!({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  settled,
+                });
+                if (settleResult.refusal) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "invalid_arguments",
+                    reason: `Could not settle thread ${target.backend}:${target.threadId} (${settleResult.refusal}).`,
+                  };
+                  continue;
+                }
+                changedIndices.add(target.index);
+                nextActive.push(target);
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          }
+          activeTargets = nextActive;
+        }
+
+        if (pinned !== undefined && activeTargets.length > 0) {
+          const nextActive: ResolvedLocalTarget[] = [];
+          if (host.agentThreadActions?.setThreadsPin) {
+            try {
+              const outcomes = await host.agentThreadActions.setThreadsPin({
+                threads: activeTargets.map((target) => ({ backend: target.backend, threadId: target.threadId })),
+                pinned,
+              });
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
+                nextActive.push(target);
+              }
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              for (const target of activeTargets) {
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          } else {
+            for (const target of activeTargets) {
+              try {
+                await host.agentThreadActions!.setThreadPin({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  pinned,
+                });
+                changedIndices.add(target.index);
+                nextActive.push(target);
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          }
+          activeTargets = nextActive;
+        }
+
+        if (unread !== undefined && activeTargets.length > 0) {
+          const nextActive: ResolvedLocalTarget[] = [];
+          if (host.agentThreadActions?.markThreadsSeen) {
+            try {
+              const outcomes = await host.agentThreadActions.markThreadsSeen({
+                threads: activeTargets.map((target) => ({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  ...threadSeenWatermark(target.summary?.updatedAt, unread),
+                })),
+              });
+              for (let i = 0; i < activeTargets.length; i += 1) {
+                const target = activeTargets[i]!;
+                const outcome = outcomes[i];
+                if (outcome?.error) {
+                  results[target.index] = {
+                    backend: target.backend,
+                    threadId: target.threadId,
+                    status: "failed",
+                    code: "internal_error",
+                    reason: outcome.error,
+                  };
+                  continue;
+                }
+                if (outcome?.changed !== false) changedIndices.add(target.index);
+                nextActive.push(target);
+              }
+            } catch (error) {
+              const failure = federatedThreadInspectionFailure(error);
+              for (const target of activeTargets) {
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          } else {
+            for (const target of activeTargets) {
+              try {
+                await host.agentThreadActions!.markThreadSeen({
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  ...threadSeenWatermark(target.summary?.updatedAt, unread),
+                });
+                changedIndices.add(target.index);
+                nextActive.push(target);
+              } catch (error) {
+                const failure = federatedThreadInspectionFailure(error);
+                results[target.index] = {
+                  backend: target.backend,
+                  threadId: target.threadId,
+                  status: "failed",
+                  code: failure.ok ? "internal_error" : failure.error.code,
+                  reason: failure.ok ? String(error) : failure.error.message,
+                };
+              }
+            }
+          }
+          activeTargets = nextActive;
+        }
+
+        if (locked === true) {
+          await applyLockStage(true);
+        }
+
+        for (const target of activeTargets) {
+          if (!changedIndices.has(target.index)) {
+            const threadLabel = `Thread ${target.backend}:${target.threadId}`;
+            results[target.index] = {
+              backend: target.backend,
+              threadId: target.threadId,
+              status: "skipped",
+              code: "already_in_state",
+              reason: alreadyInStateReason(threadLabel),
+            };
+            continue;
+          }
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            status: "applied",
+            changes,
+          };
+        }
+      }
+    }
+
+    // Execute remote targets independently so partial peer failures never abort
+    // local or sibling peer targets.
+    if (remoteTargets.length > 0 && this.federatedThreadMutationHandler) {
+      let implicitRemoteDenied: string | null | undefined;
+      if (context && remoteTargets.some((target) => !target.explicitInstanceId)) {
+        implicitRemoteDenied = await host.dynamicToolPermissionDenied(context.backend, "thread_inspection", {
+          threadId: context.threadId,
+          turnId: context.turnId,
+          tool: "mutate_threads",
+          arguments: { ...args, includeRemote: true },
+        });
+      }
+      for (const target of remoteTargets) {
+        if (!target.explicitInstanceId && implicitRemoteDenied) {
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            status: "failed",
+            code: "forbidden",
+            reason: messagingSourceDenialMessage(implicitRemoteDenied) ?? `Missing permission: ${implicitRemoteDenied}.`,
+          };
+          continue;
+        }
+        try {
+          const remoteOwner = await this.federatedThreadMutationHandler({
+            backend: target.backend,
+            threadId: target.threadId,
+            ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+            ...(archive !== undefined ? { archive } : {}),
+            ...(backgroundCleanup ? { backgroundCleanup: true } : {}),
+            ...(pinned !== undefined ? { pinned } : {}),
+            ...(unread !== undefined ? { unread } : {}),
+            ...(locked !== undefined ? { locked } : {}),
+            ...(lockNote !== undefined ? { lockNote } : {}),
+            ...(settled !== undefined ? { settled } : {}),
+            dryRun,
+          });
+          if (!remoteOwner) {
+            results[target.index] = {
+              backend: target.backend,
+              threadId: target.threadId,
+              ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+              status: "failed",
+              code: "not_found",
+              reason: `Thread ${target.backend}:${target.threadId} was not found locally or on a connected Federation peer.`,
+            };
+            continue;
+          }
+          const cleanupPending = remoteOwner.cleanupPending === true;
+          const keptWorktrees = remoteOwner.keptWorktrees ?? [];
+          const notes = [
+            ...keptWorktrees.map((kept) => `${kept.lockReason
               ? `The worktree was kept because Git has it locked: ${kept.lockReason}`
               : "The worktree was kept because Git has it locked"}. The operator can unlock and remove it from the archive notice in PwrAgent: ${kept.worktreePath}`),
-          } : {}),
+            ...(cleanupPending
+              ? ["Worktree cleanup is running asynchronously in the background queue. Restoring the thread before cleanup finishes cancels pending removal."]
+              : []),
+          ];
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            instanceId: remoteOwner.instanceId,
+            instanceLabel: remoteOwner.instanceLabel,
+            status: "applied",
+            changes,
+            ...(cleanupPending ? { cleanupPending: true } : {}),
+            ...(keptWorktrees.length ? { keptWorktrees } : {}),
+            ...(notes.length ? { notes } : {}),
+          };
+        } catch (error) {
+          const failure = federatedThreadInspectionFailure(error);
+          const code = failure.ok ? "internal_error" : failure.error.code;
+          const message = failure.ok ? String(error) : failure.error.message;
+          const alreadyArchivedOrNotArchived = archive !== undefined
+            && code === "invalid_arguments"
+            && (message.endsWith("is already archived.") || message.endsWith("is not archived."));
+          results[target.index] = {
+            backend: target.backend,
+            threadId: target.threadId,
+            ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+            status: alreadyArchivedOrNotArchived ? "skipped" : "failed",
+            code: alreadyArchivedOrNotArchived ? "already_in_state" : code,
+            reason: message,
+          };
+        }
+      }
+    }
+
+    const finalized: BulkThreadMutationTargetResult[] = results.map((entry, index) => entry ?? {
+      backend: String((args.targets[index] as { backend?: unknown } | undefined)?.backend ?? ""),
+      threadId: String((args.targets[index] as { threadId?: unknown } | undefined)?.threadId ?? ""),
+      status: "failed",
+      code: "internal_error",
+      reason: "Bulk mutation target produced no outcome.",
+    });
+
+    let applied = 0;
+    let skipped = 0;
+    let failed = 0;
+    let cleanupPendingCount = 0;
+    for (const entry of finalized) {
+      if (entry.status === "applied") applied += 1;
+      else if (entry.status === "skipped") skipped += 1;
+      else failed += 1;
+      if (entry.cleanupPending) cleanupPendingCount += 1;
+    }
+
+    return {
+      ok: true,
+      data: {
+        bulkMutation: {
+          dryRun,
+          summary: {
+            total: finalized.length,
+            applied,
+            skipped,
+            failed,
+            cleanupPending: cleanupPendingCount,
+          },
+          results: finalized,
         },
       },
     };
@@ -1878,6 +3278,7 @@ export class ThreadInspectionTools {
       DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS,
       MAX_THREAD_INSPECTION_READ_ENTRY_CHARS,
     );
+    const includeAccounting = args.includeEvaluation === true;
 
     let response: AppServerReadThreadResponse | undefined;
     let remote: PwrAgentFederatedThreadInspectionResult | undefined;
@@ -1888,6 +3289,7 @@ export class ThreadInspectionTools {
           backend: args.backend,
           threadId,
           includeTurns: true,
+          includeAccounting,
           ...(before ? { before } : {}),
           limit,
         });
@@ -1905,6 +3307,7 @@ export class ThreadInspectionTools {
           ...(before ? { before } : {}),
           limit,
           includeTurns: true,
+          includeAccounting,
         });
         response = remote?.read;
       } catch (error) {
@@ -1931,6 +3334,7 @@ export class ThreadInspectionTools {
     try {
       const replay = response.replay;
       const status = response.threadStatus ?? replay.threadStatus;
+      const lastError = inspectionError(response, maxCharsPerEntry);
       const title = remote?.summary?.title ?? remote?.thread.title;
       const threadLinkRef = {
         backend: args.backend,
@@ -1961,6 +3365,7 @@ export class ThreadInspectionTools {
             limit,
             ...(before ? { before } : {}),
             maxCharsPerEntry,
+            ...(lastError ? { lastError } : {}),
             ...(args.includeEntries === false
               ? {}
               : {
@@ -2020,33 +3425,8 @@ export class ThreadInspectionTools {
               : status
                 ? { status }
                 : {}),
-            ...(args.includeEvaluation
-              ? {
-                  evaluation: {
-                    ...(response.tokenMiserEnabled !== undefined
-                      ? {
-                          tokenMiserEnabled: response.tokenMiserEnabled,
-                        }
-                      : {}),
-                    ...(response.tokenMiserOverride !== undefined
-                      ? { tokenMiserOverride: response.tokenMiserOverride }
-                      : {}),
-                    ...(response.pricing
-                      ? {
-                          pricing: toThreadReadEvaluationPricing(
-                            response.pricing,
-                          ),
-                        }
-                      : {}),
-                    ...(response.toolAccounting?.tokenMiser
-                      ? {
-                          tokenMiser: toThreadReadEvaluationTokenMiser(
-                            response.toolAccounting.tokenMiser,
-                          ),
-                        }
-                      : {}),
-                  },
-                }
+            ...(includeAccounting
+              ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
               : {}),
           },
         },

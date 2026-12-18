@@ -1,5 +1,5 @@
 import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "./contracts/backend";
-import { modelMenuEntryProviderId } from "./model-menu";
+import { findModelOption, modelMenuEntryProviderId } from "./model-menu";
 
 /**
  * Which model and reasoning effort a thread starts on when nothing names one,
@@ -57,7 +57,7 @@ export function modelOptionFor(
 ): BackendModelOption | undefined {
   const models = options?.models ?? [];
   for (const candidate of candidates) {
-    const model = candidate === undefined ? undefined : models.find((entry) => entry.id === candidate);
+    const model = findModelOption(models, candidate);
     if (model) return model;
   }
   return defaultModelOption(backend, options);
@@ -71,7 +71,7 @@ export function reasoningEffortsForModel(
   return model?.reasoningEfforts ?? options?.reasoningEfforts ?? [];
 }
 
-/** The effort a thread starts at when it names none: the model's default, else Medium, else the first offered. */
+/** The effort a thread starts at when it names none: the model's default, else Medium, else the first fixed effort. */
 export function defaultReasoningEffort(
   options: BackendLaunchpadOptions | undefined,
   model: BackendModelOption | undefined,
@@ -80,7 +80,8 @@ export function defaultReasoningEffort(
   if (model?.defaultReasoningEffort && efforts.includes(model.defaultReasoningEffort)) {
     return model.defaultReasoningEffort;
   }
-  return efforts.includes(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT : efforts[0];
+  return efforts.includes(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT
+    : efforts.find((effort) => effort !== "persistent");
 }
 
 /** The first candidate the model offers, else its default effort. */

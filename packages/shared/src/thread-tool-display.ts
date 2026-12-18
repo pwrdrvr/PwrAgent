@@ -1,5 +1,13 @@
 import type { ThreadToolAccounting } from "./contracts/normalized-app-server";
 
+/** The owner keeps these standalone results inline so the viewer can build the card on replay. */
+export function inlineThreadToolKind(rawCommand: string | undefined): "thread" | "watch" | undefined {
+  const name = rawCommand?.trim() ?? "";
+  if (/(?:^|[/.]|__)(?:read_thread|send_message_to_thread|steer_thread)$/i.test(name)) return "thread";
+  if (/(?:^|[/.]|__)watch_thread_pull_request$/i.test(name)) return "watch";
+  return undefined;
+}
+
 export type ToolAccountingTotals = {
   errorLines: number;
   estimatedOutputTokens: number;

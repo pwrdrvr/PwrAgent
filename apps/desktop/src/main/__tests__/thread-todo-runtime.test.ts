@@ -26,6 +26,7 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import {
   createThreadTodoRunners,
   raiseThreadTodoPlan,
+  resolveDirectorTodoProject,
   setThreadTodoProject,
   type ThreadTodoRunnerRegistry,
 } from "../thread-todos/thread-todo-runtime";
@@ -148,6 +149,23 @@ describe("thread to-do Start thread", () => {
       model: "gpt-6.1-sol",
       reasoningEffort: "high",
     }));
+  });
+
+  it("applies the approved program to creation and the first turn and refuses a stale catalog", async () => {
+    const { registry, runners } = fakeRegistry(FULL_ACCESS_SOL);
+    const model = FULL_ACCESS_SOL.model!;
+    const request = { sourceBackend: "codex", sourceThreadId: "source", crossProject: false, todo: CARD,
+      action: { type: "start_thread", prompt: "Go" }, modelSettings: { backend: "codex", model },
+      cyberAccessProgram: "daybreakBlue" } as const;
+    await expect(runners.startThread(request)).rejects.toThrow("no longer offers");
+    expect(registry.startThread).not.toHaveBeenCalled();
+    registry.readBackendModelOptions.mockResolvedValue({ models: [{ id: model,
+      availableAccessPrograms: { cyber: ["daybreakBlue"], daybreakAvailability: "available" },
+    }] } as never);
+    await runners.startThread(request);
+    for (const call of [registry.startThread, registry.startTurn]) {
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({ model, cyberAccessProgram: "daybreakBlue" }));
+    }
   });
 
   it("lets the card's own settings win over the source thread's", async () => {
@@ -431,13 +449,15 @@ describe("thread to-do project menu", () => {
     expect(fake.todos.update).not.toHaveBeenCalled();
   });
 
-  it("never moves a merge, review or hands-off rule card, and moves every other card", async () => {
+  it("never moves a merge, review, hands-off rule or Waiting on you card, and moves every other card", async () => {
     // Oracle: a merge runs gh pr merge in the card's project, a review starts
-    // on the card's own thread, and a hands-off rule goes to that thread's
-    // project, so a pick must not change where any of them runs. Every other
-    // action, and a reminder with none, takes the pick.
+    // on the card's own thread, a hands-off rule goes to that thread's
+    // project, and Mark done marks that thread's own wait, so a pick must not
+    // change where any of them runs. Every other action, and a reminder with
+    // none, takes the pick.
     const runsInOwnProject = (type: ThreadTodoActionType | undefined) =>
-      type === "merge_pull_request" || type === "start_review" || type === "add_forge_hands_off_rule";
+      type === "merge_pull_request" || type === "start_review" || type === "add_forge_hands_off_rule"
+      || type === "mark_dependency_done";
     const actionFor = (type: ThreadTodoActionType): ThreadTodoAction => {
       switch (type) {
         case "merge_pull_request": return { type, pullRequest: "42" };
@@ -445,6 +465,7 @@ describe("thread to-do project menu", () => {
         case "start_thread": return { type, prompt: "Build it" };
         case "send_message": return { type, prompt: "Ship it", target: { backend: "codex", threadId: "other" } };
         case "add_forge_hands_off_rule": return { type, repository: "upstream/canvas", label: "takeover:*" };
+        case "mark_dependency_done": return { type, dependencyId: "wait-1", conditionIndex: 0 };
       }
     };
     await fc.assert(fc.asyncProperty(
@@ -462,6 +483,8 @@ describe("thread to-do project menu", () => {
         if (runsInOwnProject(type)) {
           await expect(picked).rejects.toThrow(type === "add_forge_hands_off_rule"
             ? "A hands-off rule card adds the rule to its own thread's project."
+            : type === "mark_dependency_done"
+            ? "A Waiting on you card marks its own thread's wait done."
             : "A review or merge card runs in its own thread's project.");
           expect(fake.todos.update).not.toHaveBeenCalled();
         } else {
@@ -879,7 +902,9 @@ describe("operator dispatch choices", () => {
         : { ok: true as const, data: {
             backend: "codex", threadId: "peer-thread", isLocal: false, instanceId: "win", instanceLabel: "win-lab",
           } });
+    const federationWithOrigin = vi.fn(() => federation as unknown as PwrAgentFederationHandler);
     const runners = createThreadTodoRunners({
+      federationWithOrigin,
       registry: registry as unknown as ThreadTodoRunnerRegistry, federation: federation as never,
     });
     await runners.startThreadOnInstance!({
@@ -890,8 +915,11 @@ describe("operator dispatch choices", () => {
         ...(selection === "proposal" ? { backend: "codex" as const, model: "gpt-6.1-sol", reasoningEffort: "high" } : {}),
       },
       ...(selection === "pick" ? { modelSettings: { backend: "codex" as const, model: "gpt-6.1-sol", reasoningEffort: "high" } } : {}),
+      cyberAccessProgram: selection === "pick" ? "daybreakBlue" : undefined,
       speed: "fast", workMode: "local", environment: "windows-ci",
     });
+    expect(federationWithOrigin).toHaveBeenCalledWith(expect.objectContaining({ kind: "agent" }),
+      selection === "pick" ? "daybreakBlue" : undefined);
     const created = federation.mock.calls
       .map(([request]) => request as { operation: string; args: Record<string, unknown> })
       .find((request) => request.operation === "create_instance_thread");
@@ -1198,7 +1226,7 @@ describe("thread to-do dispatch provenance", () => {
       threadId: "source-thread",
       todo: CARD,
     });
-    expect(federationWithOrigin).toHaveBeenCalledWith(TODO_ORIGIN);
+    expect(federationWithOrigin).toHaveBeenCalledWith(TODO_ORIGIN, undefined);
     // The project listing has no prompt to label.
     expect(operations(federation)).toEqual(["list_instance_projects"]);
     expect(operations(originFederation)).toEqual(["create_instance_thread"]);
@@ -1230,4 +1258,225 @@ describe("thread to-do dispatch provenance", () => {
 
     expect(sendThreadTodoMessage).toHaveBeenCalledWith(request);
   });
+});
+
+describe("thread to-do peer start access resolution", () => {
+  const modeEntries = (...available: Array<"default" | "auto" | "full-access">) =>
+    (["default", "auto", "full-access"] as const).map((mode) => ({ mode, label: mode, available: available.includes(mode) }));
+
+  function setupPeerAccess(params: {
+    sourceMode: "default" | "auto" | "full-access";
+    remoteSource?: boolean;
+    cardMode?: "default" | "auto" | "full-access";
+    peerBackend?: "codex" | "claude";
+    peerModes?: Array<"default" | "auto" | "full-access">;
+  }) {
+    const peerBackend = params.peerBackend ?? "claude";
+    const peerLabel = peerBackend === "codex" ? "OpenAI" : "Claude";
+    const { registry } = fakeRegistry({
+      model: "gpt-6.1-sol",
+      reasoningEffort: "high",
+      executionMode: params.sourceMode,
+    });
+    const federation = vi.fn<PwrAgentFederationHandler>(async (request) =>
+      request.operation === "list_instance_projects"
+        ? {
+            ok: true,
+            data: {
+              instanceId: "peer",
+              instanceLabel: "M5 Max",
+              isLocal: false,
+              complete: true,
+              projects: [{ key: "peer-repo", label: "repo", path: "/peer/repo", kind: "directory", hasLaunchpad: true, backend: peerBackend }],
+              ...(params.peerModes
+                ? {
+                    backends: [{
+                      backend: peerBackend,
+                      label: peerLabel,
+                      models: [peerBackend === "codex" ? "gpt-6.1-sol" : "opus"],
+                      executionModes: modeEntries(...params.peerModes),
+                    }],
+                  }
+                : {}),
+            } as ListInstanceProjectsResult,
+          }
+        : {
+            ok: true,
+            data: {
+              backend: peerBackend,
+              threadId: "peer-thread",
+              isLocal: false,
+              instanceId: "peer",
+              instanceLabel: "M5 Max",
+            } as CreateInstanceThreadResult,
+          });
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      federation,
+    });
+    const run = () => runners.startThreadOnInstance!({
+      instanceId: "peer",
+      sourceBackend: "codex",
+      sourceThreadId: "source-thread",
+      ...(params.remoteSource ? { remoteSource: true, sourceExecutionMode: params.sourceMode } : {}),
+      project: { key: "local-repo", label: "repo", path: "/local/repo" },
+      crossProject: false,
+      todo: CARD,
+      modelSettings: { backend: peerBackend, model: peerBackend === "codex" ? "gpt-6.1-sol" : "opus" },
+      action: {
+        type: "start_thread",
+        prompt: "Go",
+        ...(params.cardMode ? { executionMode: params.cardMode } : {}),
+      },
+    });
+    const createdArgs = () => federation.mock.calls
+      .map(([request]) => request)
+      .find((request) => request.operation === "create_instance_thread")?.args;
+    return { run, createdArgs };
+  }
+
+  it.each(["auto", "full-access"] as const)("resolves inherited %s identically through the viewer", async (sourceMode) => {
+    const direct = setupPeerAccess({ sourceMode, peerModes: ["default", sourceMode] });
+    const viewer = setupPeerAccess({ sourceMode, peerModes: ["default", sourceMode], remoteSource: true });
+    await direct.run();
+    await viewer.run();
+    expect(viewer.createdArgs()).toEqual(direct.createdArgs());
+    expect(viewer.createdArgs()).toMatchObject({ executionMode: sourceMode });
+  });
+
+  it("lowers an inherited mode that the peer provider lacks to Default Access, matching the card", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "auto", peerModes: ["default", "full-access"] });
+    await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(createdArgs()).toMatchObject({ executionMode: "default" });
+  });
+
+  it("checks the peer catalog for same-provider inherited access instead of bypassing it", async () => {
+    const lowered = setupPeerAccess({ sourceMode: "full-access", peerBackend: "codex", peerModes: ["default", "auto"] });
+    await expect(lowered.run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(lowered.createdArgs()).toMatchObject({ executionMode: "default" });
+
+    const refused = setupPeerAccess({ sourceMode: "full-access", peerBackend: "codex", peerModes: [] });
+    await expect(refused.run()).rejects.toThrow("OpenAI has no access mode it can start with now, not even Default Access.");
+    expect(refused.createdArgs()).toBeUndefined();
+  });
+
+  it("refuses a card mode that the peer provider does not offer", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "default", cardMode: "full-access", peerModes: ["default", "auto"] });
+    await expect(run()).rejects.toThrow("Claude does not offer Full Access. Choose one of its modes.");
+    expect(createdArgs()).toBeUndefined();
+  });
+
+  it("passes through the card mode when an older peer omits executionModes", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "default", cardMode: "full-access" });
+    await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(createdArgs()).toMatchObject({ executionMode: "full-access" });
+  });
+});
+
+it("resolves Director proposals with a point lookup on the exact instance", async () => {
+  const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
+  const first = { key: "directory:/other", label: "Shared name", path: "/other", kind: "directory" as const, hasLaunchpad: false };
+  const project = { ...first, key: "directory:/requested", path: "/requested" };
+  const federation = vi.fn<PwrAgentFederationHandler>()
+    .mockResolvedValueOnce({ ok: true, data: { ...destination, projects: [project], complete: true } });
+  const context = { backend: "codex" as const, threadId: "private-director", turnId: "active" };
+  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).resolves.toMatchObject({
+    project: { key: project.key, label: project.label, path: project.path }, destination,
+  });
+  expect(federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    args: { projectKey: project.key, instanceId: "studio" },
+  }));
+  federation.mockResolvedValueOnce({
+    ok: true, data: { ...destination, instanceId: "different-machine", projects: [project], complete: true },
+  });
+  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
+});
+
+async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false, unexpectedlyLocal = false) {
+  const registry = {
+    readThreadHandoffSettings: vi.fn(async () => FULL_ACCESS_SOL),
+    buildThreadTodoMessageOrigin: buildThreadTodoMessageOrigin(),
+  };
+  const project = { key: "requested", label: "Repo", path: "/requested" };
+  const listProjects = vi.fn(async () => []);
+  const federation = vi.fn<PwrAgentFederationHandler>(async (request) => {
+    if (request.operation === "list_instance_projects") {
+      const { projectKey, cursor } = request.args as { projectKey?: string; cursor?: string };
+      const page = Number(cursor ?? 1);
+      const directory = { ...project, kind: "directory" as const, hasLaunchpad: true };
+      const keyed = projectKey !== undefined;
+      return {
+        ok: true, data: {
+          instanceId: wrongInstance ? "wrong" : "win", instanceLabel: "Studio", isLocal: unexpectedlyLocal,
+          complete: keyed || page === pages, ...(!keyed && page < pages ? { nextCursor: String(page + 1) } : {}),
+          projects: keyed ? (projectKey === project.key && targetPage <= pages ? [directory] : []) : [
+            { key: `other-${page}`, label: "Repo", path: "/other", kind: "directory" as const, hasLaunchpad: true },
+            ...(page === targetPage ? [directory] : []),
+          ],
+        },
+      };
+    }
+    return { ok: true, data: {
+      backend: "codex", threadId: "created", isLocal: false, instanceId: "win", instanceLabel: "Studio",
+      executionMode: "full-access", workMode: "local", groupingMode: "none", message: "Started",
+    } };
+  });
+  const origin = vi.fn(() => federation);
+  const runners = createThreadTodoRunners({
+    registry: registry as unknown as ThreadTodoRunnerRegistry,
+    federation,
+    federationWithOrigin: origin,
+    listProjects,
+  });
+  const running = runners.startThreadOnInstance!({
+    instanceId: "win", sourceBackend: "codex", sourceThreadId: "director-todo:opaque", project, crossProject: true,
+    todo: CARD,
+    action: { type: "start_thread", prompt: "Preserved spoken task", executionMode: "full-access",
+      directorDestination: { instanceId: "win", instanceLabel: "Studio", isLocal: false },
+    },
+  });
+  if (targetPage > pages || wrongInstance || unexpectedlyLocal) {
+    await expect(running).rejects.toThrow("The named project is unavailable on that machine.");
+    expect(origin).not.toHaveBeenCalled();
+  } else {
+    await running;
+    expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD }, undefined);
+    expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
+      operation: "create_instance_thread",
+      args: expect.objectContaining({
+        instanceId: "win", projectKey: project.key, input: "Preserved spoken task", executionMode: "full-access", groupingMode: "none",
+      }),
+    }));
+  }
+  expect(registry.readThreadHandoffSettings).not.toHaveBeenCalled();
+  expect(registry.buildThreadTodoMessageOrigin).not.toHaveBeenCalled();
+  return {
+    peerPages: federation.mock.calls.filter(([request]) => request.operation === "list_instance_projects").length,
+    localListings: listProjects.mock.calls.length,
+  };
+}
+
+it("dispatches a Director card with one peer lookup and no local inventory reads", async () => {
+  const work = [];
+  for (const pages of [16, 32, 64]) work.push(await dispatchDirectorCard(pages, 2));
+  expect(work).toEqual(Array.from({ length: 3 }, () => ({ peerPages: 1, localListings: 0 })));
+});
+
+it("refuses a Director project returned by the wrong instance", async () => {
+  expect(await dispatchDirectorCard(2, 1, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("does not dispatch a peer proposal to the local owner even if it reports the same ID and project", async () => {
+  expect(await dispatchDirectorCard(2, 1, false, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("uses one lookup regardless of where the requested Director project sits in the peer inventory", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 24 }), fc.integer({ min: 1, max: 25 }),
+    async (pages, targetPage) => {
+      expect(await dispatchDirectorCard(pages, targetPage)).toEqual({
+        peerPages: 1, localListings: 0,
+      });
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });

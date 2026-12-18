@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { readAcpClientInfo } from "../apps/desktop/src/main/acp/acp-client-info.ts";
 import { readJsonRpcLines } from "../apps/desktop/scripts/json-rpc-lines.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -100,11 +101,7 @@ async function main() {
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
     },
-    clientInfo: {
-      name: "kimi-acp-chatty-repro",
-      title: "Kimi ACP Chatty Repro",
-      version: "0.0.0",
-    },
+    clientInfo: readAcpClientInfo(),
   });
 
   const session = await request("session/new", {

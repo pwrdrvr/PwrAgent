@@ -21,12 +21,14 @@ import { getDesktopAutomationService } from "../automations/desktop-automation-s
 import { runQuietRestart } from "./quiet-restart";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { getIntegratedTerminalQuitSnapshot } from "./ipc/integrated-terminal";
+import { isThreadEvacuationRunning } from "./ipc/federation-thread-evacuation";
 import { getMainLogger } from "../log";
 import {
   byQuitTerminal,
   type IntegratedTerminalQuitThread,
 } from "../terminal/integrated-terminal-service";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { requestOpenEvacuation } from "./window-open-evacuation";
 import {
   focusActiveQuitConfirmationDialog,
   showQuitConfirmationDialog,
@@ -54,8 +56,12 @@ export type QuitRequestSource =
 
 export type RequestQuitOptions = {
   performQuit?: () => void;
-  /** Authorize an update after confirmation, before committing shutdown. */
-  beforeQuit?: () => boolean;
+  /**
+   * Authorize an update after confirmation, before committing shutdown. A
+   * promise keeps the quit decision open, without blocking the main process,
+   * until it settles; a boolean decides without yielding.
+   */
+  beforeQuit?: () => boolean | Promise<boolean>;
   source: QuitRequestSource;
   /** Use bounded checkpoint-and-continue after the normal quit decision. */
   quietRestart?: boolean;
@@ -73,6 +79,7 @@ export type QuitBlockerSnapshot = {
   actionRunCount: number;
   automationRunCount?: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items: QuitBlockerItem[];
 };
 
@@ -85,9 +92,11 @@ export type QuitManagerDependencies = {
     terminalSessionCount: number;
     actionRunCount?: number;
     archiveCleanupCount?: number;
+    evacuationRunning?: boolean;
     items?: QuitBlockerItem[];
     refresh?: () => Promise<QuitConfirmationDialogSnapshot>;
     quietRestart?: () => Promise<boolean>;
+    moveWork?: () => void;
   }) => Promise<QuitConfirmationDialogResult>;
   /**
    * Raise the confirmation prompt that is already open. Returns false when
@@ -109,6 +118,12 @@ export type QuitManagerDependencies = {
    */
   quietForRestart?: () => Promise<void>;
   resumeAfterCancelledQuietRestart?: () => void;
+  /**
+   * Move Work to Another Machine: returns an opener when a federation peer
+   * can take this machine's threads, read when the dialog opens. Choosing
+   * it cancels the quit and opens that dialog set to quit when done.
+   */
+  moveWorkOpener?: () => (() => void) | undefined;
   /** Hold new automation launches until quitting proceeds or the prompt closes. */
   quiesceAutomationDispatch?: () => () => Promise<void> | void;
   /**
@@ -141,7 +156,7 @@ export function createQuitManager(
   let quitAllowed = false;
   let committedPerformQuit: (() => void) | undefined;
   let immediateDecisionInProgress = false;
-  let pendingBeforeQuit: (() => boolean) | undefined;
+  let pendingBeforeQuit: (() => boolean | Promise<boolean>) | undefined;
   let pendingPerformQuit: (() => void) | undefined;
   let promptPromise: Promise<boolean> | undefined;
   let activePromptId = 0;
@@ -176,16 +191,39 @@ export function createQuitManager(
       return await promptPromise;
     }
 
-    const immediateQuit = (): boolean => {
+    const commitImmediateQuit = (): true => {
+      committedPerformQuit = options.performQuit ?? dependencies.performQuit;
+      quitAllowed = true;
+      committedPerformQuit();
+      return true;
+    };
+    const immediateQuit = (): boolean | Promise<boolean> => {
       immediateDecisionInProgress = true;
+      let decidedSynchronously = true;
       try {
-        if (options.beforeQuit && !options.beforeQuit()) return false;
-        committedPerformQuit = options.performQuit ?? dependencies.performQuit;
-        quitAllowed = true;
-        committedPerformQuit();
-        return true;
+        const authorized = options.beforeQuit?.() ?? true;
+        if (typeof authorized === "boolean") return authorized && commitImmediateQuit();
+        // An asynchronous authorization (a Linux package install) keeps this
+        // decision open: other requests are refused until it settles.
+        decidedSynchronously = false;
+        return authorized.then(
+          (ok) => {
+            immediateDecisionInProgress = false;
+            if (!ok) return false;
+            // The app stayed usable while the package installed, so work may
+            // have started since the idle check. Decide again, without
+            // repeating the install: idle still commits without yielding,
+            // and new work gets the ordinary confirmation.
+            dependencies.log.info?.("rechecking quit after asynchronous authorization", { source: options.source });
+            return requestQuit({ ...options, beforeQuit: undefined });
+          },
+          (error: unknown) => {
+            immediateDecisionInProgress = false;
+            throw error;
+          },
+        );
       } finally {
-        immediateDecisionInProgress = false;
+        if (decidedSynchronously) immediateDecisionInProgress = false;
       }
     };
 
@@ -200,15 +238,22 @@ export function createQuitManager(
           releaseIdleUpdateAdmission = holdIdleUpdateAdmission();
           if (!releaseIdleUpdateAdmission || dependencies.getQuitBlockers().count > 0) return false;
         }
-        if (options.beforeQuit && !options.beforeQuit()) return false;
+        if (options.beforeQuit) {
+          // A boolean answer decides without yielding; only an install awaits.
+          const authorized = options.beforeQuit();
+          if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
+        }
         if (options.quietRestart) {
           await dependencies.quietForRestart?.();
           quietPrepared = true;
         }
         // The idle path checks authorization, holds admission and commits
         // without yielding between the blocker snapshot and native handoff.
-        if (!holdIdleUpdateAdmission && options.authorizeAgent
-          && (!await options.authorizeAgent() || (options.beforeQuit && !options.beforeQuit()))) return false;
+        if (!holdIdleUpdateAdmission && options.authorizeAgent) {
+          if (!await options.authorizeAgent()) return false;
+          const authorized = options.beforeQuit?.() ?? true;
+          if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
+        }
         dependencies.commitShutdown?.();
         committedPerformQuit = pendingPerformQuit;
         quitAllowed = true;
@@ -259,6 +304,7 @@ export function createQuitManager(
           count: snapshot.count,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           automationRunCount: snapshot.automationRunCount ?? 0,
           source: options.source,
           terminalSessionCount: snapshot.terminalSessionCount,
@@ -270,10 +316,12 @@ export function createQuitManager(
       return immediateQuit();
     }
 
-    dependencies.log.warn?.("quit requested with active work", {
+    dependencies.log.warn?.(snapshot.count ? "quit requested with active work" : "quit requested with connected federation peers", {
+      federationPeerCount,
       count: snapshot.count,
       actionRunCount: snapshot.actionRunCount,
       ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+      ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
       automationRunCount: snapshot.automationRunCount ?? 0,
       source: options.source,
       terminalSessionCount: snapshot.terminalSessionCount,
@@ -304,6 +352,7 @@ export function createQuitManager(
             )
           : snapshot.items;
       let resolution: QuitConfirmationDialogResult;
+      let recheckAfterAuthorization = false;
       // An update's authorization runs before the quiet restart stops any
       // work, so a refusal leaves everything running and the prompt open.
       let beforeQuitAuthorized = false;
@@ -313,7 +362,8 @@ export function createQuitManager(
         ? (): Promise<boolean> => quietPromise ??= (async (): Promise<boolean> => {
             // Publish ownership before any host callback can re-enter quit.
             await Promise.resolve();
-            if (pendingBeforeQuit && !pendingBeforeQuit()) return false;
+            const authorized = pendingBeforeQuit?.() ?? true;
+            if (!(typeof authorized === "boolean" ? authorized : await authorized)) return false;
             beforeQuitAuthorized = true;
             try {
               await quietForRestart();
@@ -326,6 +376,7 @@ export function createQuitManager(
             return true;
           })()
         : undefined;
+      const moveWork = (snapshot.threadIds.length > 0 || snapshot.evacuationRunning) ? dependencies.moveWorkOpener?.() : undefined;
       try {
         resolution = await (dependencies.confirm ?? showQuitConfirmationDialog)({
           countdownSeconds: QUIT_CONFIRMATION_COUNTDOWN_SECONDS,
@@ -336,6 +387,7 @@ export function createQuitManager(
           terminalSessionCount: snapshot.terminalSessionCount,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           items,
           refresh: async () =>
             await buildQuitConfirmationSnapshot(
@@ -344,6 +396,7 @@ export function createQuitManager(
               dependencies.log,
             ),
           ...(quietRestart ? { quietRestart } : {}),
+          ...(moveWork ? { moveWork } : {}),
         });
         // Quit Now is the operator's explicit override of the quiet default.
         if (resolution === "countdown-expired" && options.quietRestart && quietRestart) {
@@ -351,11 +404,21 @@ export function createQuitManager(
         }
         if (
           resolution !== "manual-cancel"
+          && resolution !== "move-work"
           && !beforeQuitAuthorized
           && pendingBeforeQuit
-          && !pendingBeforeQuit()
         ) {
-          resolution = "manual-cancel";
+          const authorized = pendingBeforeQuit();
+          if (typeof authorized === "boolean") {
+            if (!authorized) resolution = "manual-cancel";
+          } else if (!await authorized) {
+            resolution = "manual-cancel";
+          } else if (workStartedSince(snapshot, dependencies.getQuitBlockers())) {
+            // The operator confirmed ending the work shown, and the app
+            // stayed usable while the package installed. Work that started
+            // since then was never shown, so it gets its own confirmation.
+            recheckAfterAuthorization = true;
+          }
         }
       } catch (error) {
         dependencies.cancelShutdown?.();
@@ -369,6 +432,7 @@ export function createQuitManager(
         count: snapshot.count,
         actionRunCount: snapshot.actionRunCount,
         ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+        ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
         automationRunCount: snapshot.automationRunCount ?? 0,
         resolution,
         source: options.source,
@@ -376,7 +440,7 @@ export function createQuitManager(
         terminalThreadKeys: snapshot.terminalThreadKeys,
         threadIds: snapshot.threadIds,
       });
-      if (resolution === "manual-cancel") {
+      if (resolution === "manual-cancel" || resolution === "move-work" || recheckAfterAuthorization) {
         dependencies.cancelShutdown?.();
         pendingPerformQuit = undefined;
         pendingBeforeQuit = undefined;
@@ -384,8 +448,16 @@ export function createQuitManager(
         // backend submissions resume so a new quit request can open a visible
         // confirmation instead of joining work nobody can see.
         clearPrompt();
+        if (!recheckAfterAuthorization) {
+          resumeAutomationDispatchAfterPrompt(resumeAutomationDispatch);
+          return false;
+        }
+        // Decide again without repeating the install. The new decision
+        // quiesces dispatch before this one resumes it, and pauses nest.
+        dependencies.log.info?.("rechecking quit after work started during authorization", { source: options.source });
+        const decided = requestQuit({ ...options, beforeQuit: undefined });
         resumeAutomationDispatchAfterPrompt(resumeAutomationDispatch);
-        return false;
+        return await decided;
       }
       dependencies.commitShutdown?.();
       committedPerformQuit = pendingPerformQuit ?? dependencies.performQuit;
@@ -413,6 +485,19 @@ export function createQuitManager(
   };
 }
 
+/** Whether `current` holds work that the confirmed snapshot did not show. */
+export function workStartedSince(confirmed: QuitBlockerSnapshot, current: QuitBlockerSnapshot): boolean {
+  const shownThreads = new Set(confirmed.threadIds);
+  const shownTerminals = new Set(confirmed.terminalThreadKeys);
+  return current.threadIds.some((threadId) => !shownThreads.has(threadId))
+    || current.terminalThreadKeys.some((key) => !shownTerminals.has(key))
+    || current.terminalSessionCount > confirmed.terminalSessionCount
+    || current.actionRunCount > confirmed.actionRunCount
+    || (current.automationRunCount ?? 0) > (confirmed.automationRunCount ?? 0)
+    || (current.archiveCleanupCount ?? 0) > (confirmed.archiveCleanupCount ?? 0)
+    || (current.evacuationRunning === true && confirmed.evacuationRunning !== true);
+}
+
 export async function buildQuitConfirmationSnapshot(
   snapshot: QuitBlockerSnapshot,
   resolveThreadTitles: QuitManagerDependencies["resolveThreadTitles"],
@@ -428,6 +513,7 @@ export async function buildQuitConfirmationSnapshot(
     terminalSessionCount: snapshot.terminalSessionCount,
     actionRunCount: snapshot.actionRunCount,
     ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+    ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
     items,
   };
 }
@@ -452,6 +538,7 @@ export function buildQuitBlockerSnapshot(params: {
   };
   actionRuns?: DetachedCommandSummary[];
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
 }): QuitBlockerSnapshot {
   const threadIds = [...params.inProgressThreads.threadIds].sort();
   const terminalThreads = [...params.terminalSessions.threads].sort(
@@ -521,12 +608,14 @@ export function buildQuitBlockerSnapshot(params: {
       + automationRuns.length
       + params.terminalSessions.count
       + actionRuns.length
-      + (params.archiveCleanupCount ?? 0),
+      + (params.archiveCleanupCount ?? 0)
+      + (params.evacuationRunning ? 1 : 0),
     terminalSessionCount: params.terminalSessions.count,
     terminalThreadKeys,
     threadIds,
     actionRunCount: actionRuns.length,
     ...(params.archiveCleanupCount ? { archiveCleanupCount: params.archiveCleanupCount } : {}),
+    ...(params.evacuationRunning ? { evacuationRunning: true } : {}),
     automationRunCount: automationRuns.length,
     items,
   };
@@ -760,6 +849,7 @@ export function getCurrentQuitBlockers(options?: { includeIdleTerminals?: boolea
     terminalSessions: getIntegratedTerminalQuitSnapshot({ includeIdle: options?.includeIdleTerminals }),
     actionRuns: listRunningDetachedCommands(),
     archiveCleanupCount: getDesktopBackendRegistry().getArchiveCleanupCountForQuit(),
+    evacuationRunning: isThreadEvacuationRunning(),
   });
 }
 
@@ -812,6 +902,12 @@ export const appQuitManager = createQuitManager({
     });
   },
   resumeAfterCancelledQuietRestart: () => getDesktopBackendRegistry().cancelQuietRestart(true),
+  moveWorkOpener: () => getDesktopFederationRuntime().connectedPeerTargets()
+    .some((peer) => peer.capabilities.includes("thread_handoff_continuation_v1"))
+    ? () => {
+        requestOpenEvacuation({ quitWhenDone: true });
+      }
+    : undefined,
   // Map/store reads only, no peer round trip. Names remembered from peer
   // snapshots keep remote blockers readable without delaying shutdown.
   resolveThreadTitles: resolveCurrentQuitBlockerTitles,

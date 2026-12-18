@@ -12,9 +12,12 @@ const SEGMENT_GAP = 0.8;
 
 /**
  * Held and waiting units over the last 30 minutes, one stacked bar per
- * 30 seconds, against the resource's capacity. Pointing at a bar reads it
- * out below the chart; the readout otherwise shows the current bar. Ages
- * are measured from `chart.now`, on the same clock as the bars.
+ * 30 seconds, against the resource's capacity. On this machine's CPU pool a
+ * line shows the whole machine's busy CPUs, so held but idle capacity
+ * stands out. The current bar is live: it shows the state in force now and
+ * moves as the data changes. Pointing at a bar reads it out below the
+ * chart; the readout otherwise shows the current bar. Ages are measured
+ * from `chart.now`, on the same clock as the bars.
  */
 export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string }): ReactElement {
   const { chart } = props;
@@ -27,6 +30,7 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
   const firstObserved = chart.bars.findIndex((bar) => bar.observed);
   const lastObserved = chart.bars.findLastIndex((bar) => bar.observed);
   const shown = chart.bars[pointed ?? count - 1];
+  const busyPath = busyLine(chart.bars, (units) => height - scale(units));
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     if (box.width <= 0) return;
@@ -34,7 +38,12 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
     setPointed(Math.min(count - 1, Math.max(0, index)));
   };
   return (
-    <figure aria-label={`Held and waiting ${props.unitLabel}s over the last 30 minutes`} className="resources-usage">
+    <figure
+      aria-label={chart.peakBusy === undefined
+        ? `Held and waiting ${props.unitLabel}s over the last 30 minutes`
+        : `Held and waiting ${props.unitLabel}s and busy CPUs over the last 30 minutes`}
+      className="resources-usage"
+    >
       <svg
         aria-hidden="true"
         className="resources-usage__plot"
@@ -77,6 +86,9 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
             y={height}
           />
         ))}
+        {busyPath ? (
+          <path className="resources-usage__busy" d={busyPath} data-testid="resources-usage-busy" vectorEffect="non-scaling-stroke" />
+        ) : null}
         <line
           className="resources-usage__capacity"
           vectorEffect="non-scaling-stroke"
@@ -92,7 +104,7 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
       </div>
       <figcaption className="resources-usage__readout" data-testid="resources-usage-readout">
         <span className="resources-usage__when resources-mono">
-          {pointed === undefined || pointed === count - 1 ? "Now" : ago(shown.endAt, chart.now)}
+          {readoutWhen(shown, pointed === undefined || pointed === count - 1, chart.now)}
         </span>
         {shown.observed ? (
           <>
@@ -112,6 +124,12 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
         ) : (
           <span className="resources-usage__key">Not recorded</span>
         )}
+        {shown.busyCpus === undefined ? null : (
+          <span className="resources-usage__key">
+            <span aria-hidden="true" className="resources-usage__swatch resources-usage__swatch--busy" />
+            {shown.busyCpus} busy
+          </span>
+        )}
       </figcaption>
       {chart.observedSince === undefined ? null : (
         <p className="resources-note">
@@ -120,6 +138,37 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
       )}
     </figure>
   );
+}
+
+/**
+ * The busy-CPU line through each sampled bar's centre, broken where a
+ * bucket has no samples.
+ */
+function busyLine(bars: readonly UsageBar[], y: (units: number) => number): string | undefined {
+  let path = "";
+  let drawing = false;
+  for (const [index, bar] of bars.entries()) {
+    if (bar.busyCpus === undefined) {
+      drawing = false;
+      continue;
+    }
+    const x = index * BAR_PITCH + BAR_PITCH / 2;
+    // A run starts with a zero-length segment, so a lone bucket still draws
+    // as a dot under the round line cap.
+    path += drawing ? `L${x} ${y(bar.busyCpus)}` : `M${x} ${y(bar.busyCpus)}h0`;
+    drawing = true;
+  }
+  return path || undefined;
+}
+
+/**
+ * The readout's time label. The current bar is "Now" only while it is
+ * live; when reads stopped inside it, it shows the busiest moment last
+ * seen, not the state now.
+ */
+function readoutWhen(bar: UsageBar, current: boolean, now: number): string {
+  if (!current) return ago(bar.endAt, now);
+  return bar.live || !bar.observed ? "Now" : "Last seen";
 }
 
 /** "just now" under a minute, else "4m ago". */

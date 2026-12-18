@@ -80,8 +80,10 @@ export function useQueuedTurnProjection(params: {
           return snapshot
             ? withOwnerPause({
                 ...entry,
+                model: snapshot.model,
                 manualReleaseRequired: snapshot.manualReleaseRequired,
                 holdReason: snapshot.holdReason,
+                concurrencyWait: snapshot.concurrencyWait,
                 title: snapshot.title ?? entry.title,
               }, snapshot)
             : entry;
@@ -92,8 +94,10 @@ export function useQueuedTurnProjection(params: {
           id: `backend-queued:${entry.queueEntryId}`,
           queueEntryId: entry.queueEntryId,
           queueEntryCreatedAt: entry.createdAt,
+          model: entry.model,
           manualReleaseRequired: entry.manualReleaseRequired,
           holdReason: entry.holdReason,
+          ...(entry.concurrencyWait ? { concurrencyWait: entry.concurrencyWait } : {}),
           ...(entry.paused ? { paused: true } : {}),
           ...(entry.pauseRevision ? { pauseRevision: entry.pauseRevision } : {}),
           ...(entry.title ? { title: entry.title } : {}),
@@ -126,8 +130,12 @@ export function useQueuedTurnProjection(params: {
           })();
       const queueStateChanged = next.some((entry, index) =>
         entry.id !== current[index]?.id
+        || entry.model !== current[index]?.model
         || entry.manualReleaseRequired !== current[index]?.manualReleaseRequired
         || entry.holdReason !== current[index]?.holdReason
+        || entry.concurrencyWait?.inFlightCount !== current[index]?.concurrencyWait?.inFlightCount
+        || entry.concurrencyWait?.effectiveCap !== current[index]?.concurrencyWait?.effectiveCap
+        || entry.concurrencyWait?.position !== current[index]?.concurrencyWait?.position
         || entry.paused !== current[index]?.paused
         || entry.pauseRevision !== current[index]?.pauseRevision
         || entry.title !== current[index]?.title

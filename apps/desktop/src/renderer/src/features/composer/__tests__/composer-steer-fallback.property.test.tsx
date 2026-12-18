@@ -110,7 +110,11 @@ describe("steer fallback projection", () => {
   // including when the queued snapshot itself was captured before that start.
   it("keeps every already-started fallback out of the queue across response orderings", async () => {
     await fc.assert(fc.asyncProperty(
-      fc.string({ maxLength: 20 }).map((text) => `Follow up: ${text}`),
+      // Text that opens no composer list: an open list keeps Enter for its own
+      // options by design, so `:+` (an emoji shortcode) or `@`, `/`, `#`, `$`
+      // would accept a suggestion instead of steering. Shrunk from "Follow up: :+".
+      fc.string({ unit: fc.constantFrom(..."abcdefghijklmnopqrstuvwxyzABCXYZ0123456789 .,!?'-()"), maxLength: 20 })
+        .map((text) => `Follow up: ${text}`),
       fc.constantFrom(
         { receiptStarted: true, observedStart: false },
         { receiptStarted: true, observedStart: true },

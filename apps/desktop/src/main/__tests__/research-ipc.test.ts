@@ -3,7 +3,7 @@ import { RESEARCH_PREPARE_CHANNEL } from "../../shared/ipc";
 
 const control = vi.hoisted(() => ({
   enabled: false,
-  discovery: true,
+  canStartCodexResearch: vi.fn(async (_threadId: string) => true),
   prepare: vi.fn(() => ({ intentId: "operator-request" })),
   handlers: new Map<string, (event: { sender: unknown }, request: unknown) => unknown>(),
 }));
@@ -17,13 +17,44 @@ vi.mock("../shell/window-channels", () => ({
   isLocalResearchWebContents: () => true,
   isMainWindowWebContents: () => true,
 }));
-vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: () => ({ resolveResearchEnabled: () => control.enabled, resolveCodexToolDiscovery: () => control.discovery }) }));
+vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: () => ({ resolveResearchEnabled: () => control.enabled }) }));
 vi.mock("../research/research-runtime", () => ({ getResearchService: () => ({ prepare: control.prepare }) }));
-vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: vi.fn() }));
+vi.mock("../app-server/backend-registry", () => ({
+  getDesktopBackendRegistry: () => ({ canStartCodexResearch: control.canStartCodexResearch }),
+}));
 
 import { registerResearchIpcHandlers, disposeResearchIpcHandlers } from "../shell/ipc/research-ipc";
 
-afterEach(() => { disposeResearchIpcHandlers(); control.enabled = false; control.discovery = true; control.prepare.mockClear(); });
+afterEach(() => {
+  disposeResearchIpcHandlers();
+  control.enabled = false;
+  control.canStartCodexResearch.mockReset();
+  control.prepare.mockClear();
+});
+
+it("rejects a frozen Codex catalog without creating a pending Research request", async () => {
+  registerResearchIpcHandlers();
+  control.enabled = true;
+  control.canStartCodexResearch.mockResolvedValueOnce(false);
+  const handler = control.handlers.get(RESEARCH_PREPARE_CHANNEL)!;
+
+  await expect(handler({ sender: {} }, { backend: "codex", threadId: "frozen" })).rejects.toThrow("Start a new Codex thread");
+  expect(control.canStartCodexResearch).toHaveBeenCalledExactlyOnceWith("frozen");
+  expect(control.prepare).not.toHaveBeenCalled();
+});
+
+it("rechecks Research enablement after waiting for the Codex catalog", async () => {
+  registerResearchIpcHandlers();
+  control.enabled = true;
+  control.canStartCodexResearch.mockImplementationOnce(async () => {
+    control.enabled = false;
+    return true;
+  });
+  const handler = control.handlers.get(RESEARCH_PREPARE_CHANNEL)!;
+
+  await expect(handler({ sender: {} }, { backend: "codex", threadId: "parent" })).rejects.toThrow("Research runs are disabled");
+  expect(control.prepare).not.toHaveBeenCalled();
+});
 
 it("a stale renderer IPC handler consults the live default-off research gate before accessing research", async () => {
   registerResearchIpcHandlers();
@@ -50,20 +81,5 @@ it("the research window accepts a local thread of every backend and refuses anyt
     control.prepare.mockClear();
     await expect(Promise.resolve(handler({ sender: {} }, { backend, threadId: "parent" }))).rejects.toThrow("Choose a local thread");
     expect(control.prepare).not.toHaveBeenCalled();
-  }
-});
-
-it("a Codex thread cannot prepare a run its coordinator would never be offered research_start for", async () => {
-  registerResearchIpcHandlers();
-  const handler = control.handlers.get(RESEARCH_PREPARE_CHANNEL)!;
-  control.enabled = true;
-  for (const discovery of [true, false]) {
-    control.discovery = discovery;
-    for (const backend of ["codex", "claude", "acp:kimi"]) {
-      control.prepare.mockClear();
-      const call = () => Promise.resolve(handler({ sender: {} }, { backend, threadId: "parent" }));
-      if (backend === "codex" && !discovery) { await expect(call()).rejects.toThrow("Codex Tool Discovery"); expect(control.prepare).not.toHaveBeenCalled(); }
-      else { expect(await call()).toEqual({ intentId: "operator-request" }); expect(control.prepare).toHaveBeenCalledOnce(); }
-    }
   }
 });

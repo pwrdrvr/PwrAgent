@@ -1,9 +1,10 @@
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import fc from "fast-check";
 import legacyOwnerBoot from "./fixtures/legacy-owner-boot.json";
 import { recordOwnerCalls, recordCall, assertOwnerHooksBeforeWork } from "./helpers/owner-startup-recording";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { resolve } from "node:path";
 import { EventEmitter } from "node:events";
@@ -40,6 +41,7 @@ const startAppServerOwnerNavigationMock = vi.fn(async () => undefined);
 const pruneOperatorRequestsMock = vi.fn();
 const disposeAppServerIpcHandlersMock = vi.fn();
 const closeDesktopSettingsCommandDiscoveryMock = vi.fn<() => Promise<void>>();
+const preparePrPollingShutdownMock = vi.fn();
 const registerAgentIpcHandlersMock = vi.fn();
 const disposeAgentIpcHandlersMock = vi.fn();
 const registerScheduledActionIpcHandlersMock = vi.fn();
@@ -60,6 +62,7 @@ const disposeAppIconDragIpcHandlersMock = vi.fn();
 const registerAppUpdateIpcHandlersMock = vi.fn();
 const disposeAppUpdateIpcHandlersMock = vi.fn();
 const initAutoUpdaterMock = vi.fn();
+const rebindAutoUpdaterConfigStoreSubscriptionMock = vi.fn();
 const checkForAppUpdatesNowMock = vi.fn();
 const showAppLogWindowMock = vi.fn();
 const showChangelogWindowMock = vi.fn();
@@ -76,6 +79,7 @@ const registerComposerDraftIpcHandlersMock = vi.fn();
 const disposeComposerDraftIpcHandlersMock = vi.fn();
 const registerFederationIpcHandlersMock = vi.fn();
 const disposeFederationIpcHandlersMock = vi.fn();
+const disposeThreadTodoIpcHandlersMock = vi.fn();
 const registerStarMapIpcHandlersMock = vi.fn();
 const disposeStarMapIpcHandlersMock = vi.fn();
 const registerPreloadLogIpcHandlersMock = vi.fn();
@@ -129,6 +133,7 @@ const messagingRuntimeStartMock = vi.fn<() => Promise<void>>();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
+const drainRemoteProjectClonesMock = vi.fn<() => Promise<void>>();
 const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   target: { scope: "remote"; instanceId: string };
   label: string;
@@ -139,8 +144,10 @@ const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
     | "thread_navigation"
   >;
 }>);
-const federationPeerStatusChangedMock = vi.fn(() => () => {});
-const federationShortNamesChangedMock = vi.fn(() => () => {});
+const federationPeerStatusChangedMock = vi.fn(
+  (_listener?: (instanceId: string, status: string) => void) => () => {},
+);
+const federationPeerLabelsChangedMock = vi.fn(() => () => {});
 const rendererEventSubscriptions = new Map<number, Array<{
   sourceInstanceId: string;
   eventClasses: string[];
@@ -187,12 +194,14 @@ const setMessagingAgentToolServiceMock = vi.fn();
 const setMessagingWorkingUpdatesSettingsMock = vi.fn();
 const setPwrAgentAppManagementHandlerMock = vi.fn();
 const setPwrAgentStarMapHandlerMock = vi.fn();
+const setPwrAgentFactoryHandlerMock = vi.fn();
 const setPwrAgentOpenAIDecisionsHandlerMock = vi.fn();
 const setPwrAgentFederationHandlerMock = vi.fn();
 const setStarMapIntakeFederationHandlerFactoryMock = vi.fn();
 const setFederatedThreadMessageHandlerMock = vi.fn();
 const setFederatedThreadInspectionHandlerMock = vi.fn();
 const setFederatedThreadMutationHandlerMock = vi.fn();
+const setFederatedThreadReactionsHandlerMock = vi.fn();
 const setFederatedThreadControlHandlerMock = vi.fn();
 const setAgentThreadActionsMock = vi.fn();
 const appServerArchiveThreadMock = vi.fn();
@@ -204,6 +213,7 @@ const refreshProvidersAtStartupMock = vi.fn<() => Promise<void>>(
   async () => undefined,
 );
 const startThreadArchiveSweeperMock = vi.fn();
+const scheduleTokenMiserLegacyCleanupMock = vi.fn();
 const startupBackgroundMocks = {
   startCodexIdleThreadUnsubscriber: vi.fn(),
   startCodexAppServerRecycler: vi.fn(),
@@ -275,6 +285,8 @@ const getDesktopSettingsServiceMock = vi.fn(() => ({
   refreshStartupDiscovery: refreshStartupDiscoveryMock,
   resolveCodexCommand: resolveCodexCommandMock,
   resolveMcpGatewayEnabled: resolveMcpGatewayEnabledMock,
+  readModelsConfig: vi.fn(() => ({})),
+  onOutpostModelProxySecretsChanged: vi.fn(() => () => undefined),
 }));
 const profileFocusRequestWatcherStopMock = vi.fn();
 const resolveActiveProfileNameMock = vi.fn(() => "default");
@@ -372,6 +384,7 @@ vi.mock("../shell/window", () => ({
   isFederationWindowWebContents: vi.fn(() => false),
   listRearmableHotCpuProfiles: listRearmableHotCpuProfilesMock,
   rearmHotCpuProfile: rearmHotCpuProfileMock,
+  rebindWindowConfigStoreSubscriptions: vi.fn(),
   stopWindowDiagnostics: stopWindowDiagnosticsMock,
   syncHotCpuProfilersFromSettings: vi.fn(),
 }));
@@ -396,6 +409,7 @@ vi.mock("../shell/window-frame-sync", () => ({
 }));
 
 vi.mock("../shell/window-open-settings", () => ({
+  registerSettingsWindowOpener: vi.fn(),
   requestOpenSettings: requestOpenSettingsMock,
 }));
 
@@ -444,6 +458,7 @@ vi.mock("../shell/permission-policy", () => ({
 
 vi.mock("../shell/ipc/thread-todos-ipc", () => ({
   registerThreadTodoIpcHandlers: vi.fn(),
+  disposeThreadTodoIpcHandlers: disposeThreadTodoIpcHandlersMock,
 }));
 
 vi.mock("../shell/ipc/thread-pull-request-merge-ipc", () => ({
@@ -470,6 +485,10 @@ vi.mock("../resource-checkouts/checkout-runtime", () => {
     disposeResourceCheckouts: vi.fn(async () => {}),
   };
 });
+
+vi.mock("../shell/ipc/agent-notifications-ipc", () => ({
+  registerAgentNotificationIpcHandlers: vi.fn(),
+}));
 
 vi.mock("../shell/ipc/scheduled-actions-ipc", () => ({
   registerScheduledActionIpcHandlers: registerScheduledActionIpcHandlersMock,
@@ -512,6 +531,7 @@ vi.mock("../shell/auto-updater", () => ({
   registerAppUpdateIpcHandlers: registerAppUpdateIpcHandlersMock,
   disposeAppUpdateIpcHandlers: disposeAppUpdateIpcHandlersMock,
   initAutoUpdater: initAutoUpdaterMock,
+  rebindAutoUpdaterConfigStoreSubscription: rebindAutoUpdaterConfigStoreSubscriptionMock,
   subscribeAppUpdateNotices: () => () => {},
   readMessagingInstallTarget: () => undefined,
 }));
@@ -587,6 +607,8 @@ vi.mock("../shell/ipc/profiles", () => ({
   registerProfilesIpcHandlers: registerProfilesIpcHandlersMock,
   disposeProfilesIpcHandlers: disposeProfilesIpcHandlersMock,
   listDesktopPwrAgentProfiles: listDesktopPwrAgentProfilesMock,
+  listDesktopPwrAgentProfilesForMenu: () =>
+    listDesktopPwrAgentProfilesMock().profiles,
   openDesktopPwrAgentProfile: openDesktopPwrAgentProfileMock,
 }));
 
@@ -603,6 +625,11 @@ vi.mock("../shell/ipc/boot-info", () => ({
 vi.mock("../shell/ipc/quit-blockers", () => ({
   registerQuitBlockerIpcHandlers: registerQuitBlockerIpcHandlersMock,
   disposeQuitBlockerIpcHandlers: disposeQuitBlockerIpcHandlersMock,
+}));
+
+vi.mock("../shell/ipc/codex-user-update", () => ({
+  registerCodexUserUpdateIpc: vi.fn(),
+  disposeCodexUserUpdateIpc: vi.fn(),
 }));
 
 vi.mock("../shell/ipc/restart-gate", () => ({
@@ -632,6 +659,10 @@ vi.mock("../shell/ipc/keybindings", () => ({
   onKeybindingsChanged: vi.fn(() => () => undefined),
 }));
 
+vi.mock("../shell/ipc/saved-prompts-ipc", () => ({
+  registerSavedPromptsIpcHandlers: vi.fn(),
+}));
+
 vi.mock("../shell/ipc/window-pointer", () => ({
   registerWindowPointerIpcHandlers: registerWindowPointerIpcHandlersMock,
   disposeWindowPointerIpcHandlers: disposeWindowPointerIpcHandlersMock,
@@ -641,6 +672,7 @@ vi.mock("../log", () => ({
   getMainLogFilePath: vi.fn(() => "/tmp/profile-dev.main.log"),
   initializeMainLogger: initializeMainLoggerMock,
   resolveMainLogProfileName: resolveMainLogProfileNameMock,
+  switchMainLogProfile: vi.fn(),
   getMainLogger: vi.fn(() => ({
     info: mainLogInfoMock,
     warn: mainLogWarnMock,
@@ -666,12 +698,19 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     onRemoteBackendEvent: vi.fn(() => () => {}),
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
+    setFactoryPeerHandler: vi.fn(),
+    prepareFactoryLocalIdentity: vi.fn().mockResolvedValue(undefined),
+    localFederationInstanceId: () => "pwr_local",
+    factoryLocalIdentity: () => ({ instanceId: "pwr_local", machineId: "mach_local" }),
+    setRemoteProjectService: vi.fn(),
+    abortRemoteProjectClones: vi.fn(),
+    drainRemoteProjectClones: drainRemoteProjectClonesMock,
     shutdown: { exiting: federationShutdownExitingMock },
     hydrateLiveThreadMessageOrigin: (event: AgentEvent) => event,
     restart: federationRuntimeRestartMock,
     connectedPeerTargets: connectedPeerTargetsMock,
     onPeerStatusChanged: federationPeerStatusChangedMock,
-    onShortNamesChanged: federationShortNamesChangedMock,
+    onPeerLabelsChanged: federationPeerLabelsChangedMock,
     setRemoteWindowEventSubscription: setRemoteWindowEventSubscriptionMock,
     clearRendererEventSubscriptions: clearRendererEventSubscriptionsMock,
     rendererWantsRemoteEvent: rendererWantsRemoteEventMock,
@@ -680,22 +719,27 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
 }; return { ...mocked, initializeDesktopFederationRuntime: mocked.getDesktopFederationRuntime, getExistingDesktopFederationRuntime: mocked.getDesktopFederationRuntime }; });
 
 vi.mock("../runtime-messaging-lease", () => { const mocked = {
+  disposeRuntimeMessagingLeaseCoordinator: vi.fn(),
   getRuntimeMessagingLeaseCoordinator: getRuntimeMessagingLeaseCoordinatorMock,
   getExistingRuntimeMessagingLeaseCoordinator:
     getExistingRuntimeMessagingLeaseCoordinatorMock,
 }; return { ...mocked, initializeRuntimeMessagingLeaseCoordinator: mocked.getRuntimeMessagingLeaseCoordinator }; });
 
 vi.mock("../runtime-federation-lease", () => { const mocked = {
+  disposeRuntimeFederationLeaseCoordinator: vi.fn(),
   getRuntimeFederationLeaseCoordinator: getRuntimeFederationLeaseCoordinatorMock,
   getExistingRuntimeFederationLeaseCoordinator:
     getExistingRuntimeFederationLeaseCoordinatorMock,
 }; return { ...mocked, initializeRuntimeFederationLeaseCoordinator: mocked.getRuntimeFederationLeaseCoordinator }; });
 
+const getAppStateModeMock = vi.fn<() => "active-profile" | "bootstrap" | null>(() => "active-profile");
 vi.mock("../state/app-state", () => ({
   initializeAppState: initializeAppStateMock,
   hadExistingAppStateDatabase: vi.fn(() => true),
   getAppStateDb: vi.fn(() => ({ raw: { prepare: () => ({ all: () => [] }) }, getMeta: () => undefined })),
+  getAppStateMode: () => getAppStateModeMock(),
   disposeAppState: disposeAppStateMock,
+  markProfileRendererReady: vi.fn(),
   stopProfileRuntimeHeartbeatRefresh: stopProfileRuntimeHeartbeatRefreshMock,
   isAppStateInitialized: isAppStateInitializedMock,
   getAppOverlayStore: vi.fn(() => ({
@@ -737,6 +781,7 @@ vi.mock("../settings/desktop-settings-singleton", () => { const mocked = {
         : { settings: { developerMode: resolveDeveloperModeMock() } },
     ),
     subscribe: vi.fn(() => () => undefined),
+    subscribeCodexModelProviders: vi.fn(() => () => undefined),
   })),
   getDesktopSettingsService: getDesktopSettingsServiceMock,
 }; return { ...mocked, initializeDesktopSettingsService: mocked.getDesktopSettingsService }; });
@@ -745,7 +790,12 @@ vi.mock("../profile", () => ({
   resolvePwragentRoot: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root")),
   PWRAGENT_PROFILE_AUTO_CREATE_ENV: "PWRAGENT_PROFILE_AUTO_CREATE",
   buildDockProfileSnapshot: buildDockProfileSnapshotMock,
+  findLiveProfileRuntimeMarkers: vi.fn(() => []),
+  requestProfileInstanceFocus: vi.fn(() => false),
+  resolveActiveProfileDir: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", "default")),
   resolveActiveProfileName: resolveActiveProfileNameMock,
+  resolveProfileDir: vi.fn((name: string) => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", name)),
+  setActiveProfileNameForBootstrapGraduation: vi.fn((name: string) => name),
   getProcessRuntimeIdentity: () => ({ instanceId: "runtime-v2-startup-fixture", startedAt: 1 }),
   isProfileRuntimeIdentityLive: vi.fn(() => false),
   startProfileFocusRequestWatcher: startProfileFocusRequestWatcherMock,
@@ -761,6 +811,7 @@ const runtimeMessagingLeaseCoordinatorMock = {
 };
 
 const runtimeFederationLeaseCoordinatorMock = {
+  snapshot: () => ({ leaseHeld: false }),
   shutdownSync: federationLeaseShutdownSyncMock,
   stopRecovery: vi.fn(),
 };
@@ -772,6 +823,8 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     stopRunningTurnsForShutdown: vi.fn(async () => undefined),
   })),
   getDesktopBackendRegistry: vi.fn(() => ({
+    setCreationNavigationReader: vi.fn(),
+    setFactoryPoolPathLookup: vi.fn(),
     setForgeReadHandlers: vi.fn(),
     setForgePrToolHandler: vi.fn(),
     setForgeToolPolicyResolver: vi.fn(),
@@ -779,9 +832,13 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setForgeProjectLabelResolver: vi.fn(),
     setThreadPullRequestStatusToolHandler: vi.fn(),
     setThreadPullRequestCanonicalizer: vi.fn(),
+    setStackThreadActivityReader: vi.fn(),
     setPullRequestReferenceResolver: vi.fn(),
     setThreadPrimaryGitRepositoryReader: vi.fn(),
     setThreadAutoCompactionReader: vi.fn(),
+    setThreadTurnRecoveryReader: vi.fn(),
+    setThreadTurnRecoveryController: vi.fn(),
+    setThreadTurnRecoveryOperatorActivityHook: vi.fn(),
     setThreadProjectRepositoryResolver: vi.fn(),
     setLocalPullRequestAuthorityResolver: vi.fn(),
     setThreadMaintenanceToolHandler: vi.fn(),
@@ -803,14 +860,18 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     onEvent: vi.fn(() => () => {}),
     synchronizeProviderRuntimeSelections: synchronizeProviderRuntimeSelectionsMock,
     listThreads: listThreadsMock,
+    markStartupProviderRefreshPending: vi.fn(),
     refreshProvidersAtStartup: refreshProvidersAtStartupMock,
+    scheduleTokenMiserLegacyCleanup: scheduleTokenMiserLegacyCleanupMock,
     setMessagingAgentToolService: setMessagingAgentToolServiceMock,
+    setEmbeddingAgentTool: vi.fn(),
     setMessagingWorkingUpdatesSettings: setMessagingWorkingUpdatesSettingsMock,
     setPwrAgentAppManagementHandler: setPwrAgentAppManagementHandlerMock,
     getAppManagementRuntimeId: vi.fn(() => "fixture-runtime"),
     canManagePwrAgent: vi.fn(async () => false),
     prepareAgentRestartVerification: vi.fn(async () => () => {}),
     setPwrAgentStarMapHandler: setPwrAgentStarMapHandlerMock,
+    setPwrAgentFactoryHandler: setPwrAgentFactoryHandlerMock,
     setPwrAgentThreadTodoHandler: vi.fn(),
     listPendingServerRequests: vi.fn(() => []),
     setPwrAgentOpenAIDecisionsHandler: setPwrAgentOpenAIDecisionsHandlerMock,
@@ -823,6 +884,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setFederatedThreadInspectionHandler:
       setFederatedThreadInspectionHandlerMock,
     setFederatedThreadMutationHandler: setFederatedThreadMutationHandlerMock,
+    setFederatedThreadReactionsHandler: setFederatedThreadReactionsHandlerMock,
     setFederatedThreadControlHandler: setFederatedThreadControlHandlerMock,
     setAgentThreadActions: setAgentThreadActionsMock,
     setMessagingArchiveCleaner: setMessagingArchiveCleanerMock,
@@ -844,6 +906,7 @@ vi.mock("../mcp-connections/mcp-connection-gateway-service", () => { const mocke
     start: startMcpConnectionGatewayServiceMock,
     close: closeMcpConnectionGatewayServiceMock,
   })),
+  disposeMcpConnectionGatewayService: vi.fn(async () => undefined),
 }; return { ...mocked, initializeMcpConnectionGatewayService: mocked.getMcpConnectionGatewayService, getExistingMcpConnectionGatewayService: mocked.getMcpConnectionGatewayService }; });
 
 vi.mock("../shell/ipc/messaging-rbac", () => ({
@@ -860,7 +923,7 @@ async function flushMicrotasks(): Promise<void> {
   }
 }
 
-describe("bootstrapApp", () => {
+describe("bootstrapApp", async () => {
   it.each(["active-profile", "bootstrap"] as const)("the production main entry installs its host before owner access (%s)", async (mode) => {
     if (mode === "bootstrap") resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
     const host = await import("../owner-host");
@@ -919,11 +982,9 @@ describe("bootstrapApp", () => {
     const pendingWakes = await import("../app-server/navigation-detail-service");
     const advisorySpy = vi.spyOn(advisory, "setBundledGitLfsAdvisory");
     const projectorSpy = vi.spyOn(pendingWakes, "setNavigationDetailPendingWakesProjector");
-    const signature = await import("../acp/grok-managed-runtime");
     const progress = await import("../managed-runtime-progress");
     const preview = await import("../messaging/inbound-preview-bus");
     const federation = await import("../federation/federation-runtime");
-    const signatureSpy = vi.spyOn(signature, "setManagedGrokSignatureRejectionReporter");
     const progressSpy = vi.spyOn(progress, "subscribeManagedRuntimeProgress");
     const previewSpy = vi.spyOn(preview, "setInboundPreviewSink");
     startupProfilerInstance.start.mockResolvedValue();
@@ -949,10 +1010,9 @@ describe("bootstrapApp", () => {
     const records = [
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
-      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe$/),
+      ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
-      ...recordCall("setManagedGrokSignatureRejectionReporter", signatureSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
       ...recordCall("setFederationMessagingPlatformStatusReader", federation.setFederationMessagingPlatformStatusReader),
       ...recordCall("setInboundPreviewSink", previewSpy),
@@ -968,23 +1028,39 @@ describe("bootstrapApp", () => {
       ...recordCall("threads.prewarm", listThreadsMock),
       ...recordCall("providers.refresh", refreshProvidersAtStartupMock),
     ];
-    const uiOnlySubscribers = new Set(legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")));
+    const uiOnlySubscribers = new Set([
+      ...legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")),
+      "federation.onPeerLabelsChanged",
+    ]);
     const events = records.sort((a, b) => a.order - b.order).map((record) => record.name).filter((name) => !uiOnlySubscribers.has(name));
     const legacy = legacyOwnerBoot.events.map((name) => name.replace(/getDesktopBackendRegistry\(\)/g, "registry")
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
     const isHandler = (name: string) => /^(registry|federation)\.set/.test(name)
-      || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector", "setManagedGrokSignatureRejectionReporter",
+      || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector",
         "setFederationMessagingPlatformStatusReader", "setInboundPreviewSink"].includes(name);
     const legacyHandlers = legacy.filter(isHandler);
     // Include the owner handlers added after the boot recording.
     const coreHandlers = legacyHandlers.flatMap((name) => {
+      if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
-      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setResearchHandler"];
+      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
+      if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
     });
-    const handlers = [...coreHandlers, "registry.setThreadAutoCompactionReader", "registry.setPwrAgentThreadTodoHandler"];
-    expect(events.filter(isHandler)).toEqual(handlers);
+    const handlers = [
+      "registry.setEmbeddingAgentTool",
+      "registry.setCreationNavigationReader",
+      "federation.setRemoteProjectService",
+      ...coreHandlers,
+      "registry.setThreadAutoCompactionReader",
+      "registry.setThreadTurnRecoveryReader",
+      "registry.setThreadTurnRecoveryController",
+      "registry.setThreadTurnRecoveryOperatorActivityHook",
+      "registry.setPwrAgentThreadTodoHandler",
+    ];
+    expect(events.filter(isHandler)).toEqual([...handlers, "registry.setFactoryPoolPathLookup"]);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
     expect(events.filter((name) => coreSubscriber.test(name)))
@@ -1000,30 +1076,67 @@ describe("bootstrapApp", () => {
     };
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
-    // Research observes its experiment gate in addition to the existing config owners.
-    expect(events.filter((name) => name.startsWith("config."))).toEqual(["config.subscribe", "config.subscribe", "config.subscribe"]);
-    expect(events.filter((name) => name.startsWith("federation.on"))).toEqual(["federation.onRemoteBackendEvent"]);
-    expect(events.filter((name) => name.startsWith("registry.on"))).toEqual([
-      "registry.onCodexAppServerRestartStatusChanged", "registry.onThreadArchiveSweepStatusChanged",
+    expect(events.filter((name) => name.startsWith("config."))).toEqual([
+      ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
+      "config.subscribe",
+      "config.subscribe",
+      "config.subscribeCodexModelProviders",
+      "config.subscribe",
     ]);
-    assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe"], ["maintenance.start"]);
-    // Both owners observe mount membership before navigation and intake start.
+    expect(events.filter((name) => name.startsWith("federation.on"))).toEqual([
+      "federation.onRemoteBackendEvent",
+      "federation.onRemoteBackendEvent",
+    ]);
+    expect(events.filter((name) => name.startsWith("registry.on"))).toEqual([
+      "registry.onEvent",
+      "registry.onCodexAppServerRestartStatusChanged",
+      "registry.onThreadArchiveSweepStatusChanged",
+    ]);
+    expect(events.filter((name) => name === "factoryWorktreePool.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, ["registry.setFactoryPoolPathLookup"], ["factoryWorktreePool.subscribe"]);
+    assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe", "factoryAutopilot.subscribe"], ["maintenance.start"]);
+    // Both owners observe Factory Autopilot turn/queue lifecycle and mount membership before navigation and intake start.
+    expect(events.filter((name) => name === "factoryAutopilot.subscribe")).toHaveLength(1);
     expect(events.filter((name) => name === "operatorRequestMounts.subscribe")).toHaveLength(1);
     assertOwnerHooksBeforeWork(events, [
-      ...handlers, "research.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
+      ...handlers, "research.subscribe", "factoryAutopilot.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
       "operatorRequestMounts.subscribe",
     ], ["navigation.start", "scheduled.start", "automations.start", "gateway.start", "federation.start", "messaging.start"]);
-    // Auto-compaction dispatches through the registry, so it observes only once every handler is bound.
+    // Auto-compaction and turn-recovery dispatch through the registry, so they observe only once every handler is bound.
     expect(events.filter((name) => name === "autoCompaction.subscribe")).toHaveLength(1);
-    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe"]);
+    expect(events.filter((name) => name === "turnRecovery.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe", "turnRecovery.subscribe"]);
     // The unmodified boot recording exposes the ordering defect this extraction fixes.
     expect(() => assertOwnerHooksBeforeWork(legacy, legacyHandlers, ["federation.restart"]))
       .toThrow(/setMessagingArchiveCleaner/);
     advisorySpy.mockRestore();
     projectorSpy.mockRestore();
-    signatureSpy.mockRestore();
     progressSpy.mockRestore();
     previewSpy.mockRestore();
+  });
+
+  it("does not read Factory lease state when federation startup resolves after shutdown", async () => {
+    let finishFederation!: () => void;
+    const runningFederation = new Promise<void>((resolve) => { finishFederation = resolve; });
+    federationRuntimeRestartMock.mockReturnValueOnce(runningFederation);
+    const { getRuntimeLeaseManager } = await import("../runtime-lease-manager");
+    let restoreSnapshot: (() => void) | undefined;
+    try {
+      await import("../index");
+      await flushMicrotasks();
+      expect(federationRuntimeRestartMock).toHaveBeenCalledOnce();
+      const snapshot = vi.spyOn(getRuntimeLeaseManager(), "snapshot");
+      restoreSnapshot = () => { snapshot.mockRestore(); };
+      const { prepareOwnerShutdown } = await import("../owner-services");
+      prepareOwnerShutdown();
+      snapshot.mockClear();
+      finishFederation();
+      await flushMicrotasks();
+      expect(snapshot).not.toHaveBeenCalled();
+    } finally {
+      finishFederation();
+      restoreSnapshot?.();
+    }
   });
 
   it("never starts intake after shutdown wins an unfinished owner boot", async () => {
@@ -1103,6 +1216,9 @@ describe("bootstrapApp", () => {
     registerAppUpdateIpcHandlersMock.mockReset();
     disposeAppUpdateIpcHandlersMock.mockReset();
     initAutoUpdaterMock.mockReset();
+    rebindAutoUpdaterConfigStoreSubscriptionMock.mockReset();
+    getAppStateModeMock.mockReset();
+    getAppStateModeMock.mockReturnValue("active-profile");
     checkForAppUpdatesNowMock.mockReset();
     showAppLogWindowMock.mockReset();
     registerAutomationIpcHandlersMock.mockReset();
@@ -1118,6 +1234,7 @@ describe("bootstrapApp", () => {
     disposeComposerDraftIpcHandlersMock.mockReset();
     registerFederationIpcHandlersMock.mockReset();
     disposeFederationIpcHandlersMock.mockReset();
+    disposeThreadTodoIpcHandlersMock.mockReset();
     registerStarMapIpcHandlersMock.mockReset();
     disposeStarMapIpcHandlersMock.mockReset();
     registerPreloadLogIpcHandlersMock.mockReset();
@@ -1149,7 +1266,7 @@ describe("bootstrapApp", () => {
       ],
     });
     openDesktopPwrAgentProfileMock.mockReset();
-    openDesktopPwrAgentProfileMock.mockReturnValue({
+    openDesktopPwrAgentProfileMock.mockResolvedValue({
       opened: false,
       profile: "default",
       reason: "active",
@@ -1197,11 +1314,12 @@ describe("bootstrapApp", () => {
     federationRuntimeRestartMock.mockResolvedValue();
     federationShutdownExitingMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockReset();
+    drainRemoteProjectClonesMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockResolvedValue();
     connectedPeerTargetsMock.mockReset();
     connectedPeerTargetsMock.mockReturnValue([]);
     federationPeerStatusChangedMock.mockClear();
-    federationShortNamesChangedMock.mockClear();
+    federationPeerLabelsChangedMock.mockClear();
     rendererEventSubscriptions.clear();
     setRemoteWindowEventSubscriptionMock.mockClear();
     clearRendererEventSubscriptionsMock.mockClear();
@@ -1232,12 +1350,14 @@ describe("bootstrapApp", () => {
     setMessagingWorkingUpdatesSettingsMock.mockReset();
     setPwrAgentAppManagementHandlerMock.mockReset();
     setPwrAgentStarMapHandlerMock.mockReset();
+    setPwrAgentFactoryHandlerMock.mockReset();
     setPwrAgentOpenAIDecisionsHandlerMock.mockReset();
     setPwrAgentFederationHandlerMock.mockReset();
     setStarMapIntakeFederationHandlerFactoryMock.mockReset();
     setFederatedThreadMessageHandlerMock.mockReset();
     setFederatedThreadInspectionHandlerMock.mockReset();
     setFederatedThreadMutationHandlerMock.mockReset();
+    setFederatedThreadReactionsHandlerMock.mockReset();
     setFederatedThreadControlHandlerMock.mockReset();
     setAgentThreadActionsMock.mockReset();
     appServerArchiveThreadMock.mockReset();
@@ -1251,6 +1371,7 @@ describe("bootstrapApp", () => {
     refreshProvidersAtStartupMock.mockResolvedValue(undefined);
     for (const mock of Object.values(startupBackgroundMocks)) mock.mockClear();
     startThreadArchiveSweeperMock.mockReset();
+    scheduleTokenMiserLegacyCleanupMock.mockReset();
     resolveCodexCommandMock.mockReset();
     resolveCodexCommandMock.mockResolvedValue({ command: "/cached/codex", source: "config" });
     refreshStartupDiscoveryMock.mockReset();
@@ -1343,20 +1464,16 @@ describe("bootstrapApp", () => {
     vi.unstubAllGlobals();
   }
 
-  // The first import of the entry module transforms and loads its real
-  // graph: about 220 source files, most through the @pwragent/shared barrel,
-  // plus native addons. Every import after `vi.resetModules()` reuses that
-  // work. With a cold transform cache under CPU pressure, the first load took
-  // up to 5 s and was billed to whichever test ran first. Pay it here, as setup.
-  beforeAll(async () => {
-    resetBootstrapHarness();
-    try {
-      await import("../shell/index");
-      await flushMicrotasks();
-    } finally {
-      restoreBootstrapHarness();
-    }
-  });
+  // Await the cold Vite module graph during collection, before Vitest starts
+  // timing hooks or tests. Per-test resets retain the transforms but evaluate
+  // the entry again with each test's startup mocks.
+  resetBootstrapHarness();
+  try {
+    await import("../shell/index");
+    await flushMicrotasks();
+  } finally {
+    restoreBootstrapHarness();
+  }
 
   beforeEach(resetBootstrapHarness);
 
@@ -1439,6 +1556,9 @@ describe("bootstrapApp", () => {
 
   it("exits for a Linux secret-store relaunch before initializing app state", async () => {
     vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    const successor = Object.assign(new childProcess.ChildProcess(), { pid: 1001, unref: vi.fn() });
+    const spawn = vi.spyOn(childProcess, "spawn").mockReturnValue(successor);
+    onTestFinished(() => { spawn.mockRestore(); });
     const pwragentRoot = resolve("another-linux-secret-store");
     vi.stubEnv("PWRAGENT_HOME", pwragentRoot);
     isEncryptionAvailableMock.mockReturnValue(false);
@@ -1458,11 +1578,46 @@ describe("bootstrapApp", () => {
       encryptionAvailable: false,
       backend: "basic_text",
     }));
-    expect(relaunchMock).toHaveBeenCalledWith({ args: ["--password-store=gnome-libsecret"] });
+    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledExactlyOnceWith("/bin/sh",
+      ["-c", expect.any(String), "pwragent-relaunch", process.execPath, "--password-store=gnome-libsecret"],
+      { detached: true, stdio: ["pipe", "ignore", "ignore"] });
     expect(exitMock).toHaveBeenCalledWith(0);
     expect(StartupCpuProfilerMock).not.toHaveBeenCalled();
     expect(initializeAppStateMock).not.toHaveBeenCalled();
     expect(createMainWindowMock).not.toHaveBeenCalled();
+  });
+
+  // Chromium's GTK UI sets NO_AT_BRIDGE=1 in this process after the main
+  // script runs and before ready. Every process PwrAgent starts after ready
+  // (agent CLIs, terminals, the secret-store probe, relaunches) inherits
+  // process.env, so ready must give back the operator's value first.
+  it.each([
+    ["unset", undefined],
+    ["1", "1"],
+    ["0", "0"],
+  ] as const)("gives children the operator's NO_AT_BRIDGE (%s) once ready", async (_label, operatorValue) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+    vi.stubEnv("PWRAGENT_HOME", resolve("no-at-bridge-startup"));
+    vi.stubEnv("NO_AT_BRIDGE", operatorValue);
+    let markReady!: () => void;
+    whenReadyMock.mockReturnValue(new Promise<void>((resolveReady) => {
+      markReady = resolveReady;
+    }));
+    let seenByFirstSpawner: string | undefined = "not called";
+    relaunchForLinuxSecretStoreMock.mockImplementation((options) => {
+      seenByFirstSpawner = options.env.NO_AT_BRIDGE;
+      return false;
+    });
+
+    await import("../shell/index");
+    // GtkUi::Initialize, between the main script and ready.
+    process.env.NO_AT_BRIDGE = "1";
+    markReady();
+    await flushMicrotasks();
+
+    expect(process.env.NO_AT_BRIDGE).toBe(operatorValue);
+    expect(seenByFirstSpawner).toBe(operatorValue);
   });
 
   it("starts discovery before retention and waits only for Codex readiness", async () => {
@@ -1500,16 +1655,19 @@ describe("bootstrapApp", () => {
   it("continues startup after the storage job, including when its window closes", async () => {
     let finish!: () => void;
     runStartupStorageMaintenanceMock.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
-    await import("../shell/index");
+    await import("../index");
     await flushMicrotasks();
     expect(runStartupStorageMaintenanceMock).toHaveBeenCalledWith(expect.objectContaining({
       existingDatabase: true, onboardingCompleted: true,
     }));
+    expect(registerSettingsIpcHandlersMock).not.toHaveBeenCalled();
     expect(createMainWindowMock).not.toHaveBeenCalled();
     appEventHandlers.get("window-all-closed")?.();
     expect(requestQuitMock).not.toHaveBeenCalled();
     finish();
     await flushMicrotasks();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledOnce();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledBefore(createMainWindowMock);
     expect(createMainWindowMock).toHaveBeenCalledOnce();
   });
 
@@ -1795,20 +1953,40 @@ describe("bootstrapApp", () => {
     });
   });
 
-  it("wires the Linux window chrome bridges during bootstrap", async () => {
+  it("wires the Linux window chrome bridges before startOwnerServices during bootstrap", async () => {
     // Both are mocked above so they never reach `ipcMain` / `app.on`, which
     // means nothing else in this file would notice either call going away.
     // Drop `installWindowFrameSync(app)` and every Linux window boots with no
     // maximize state: the caption glyph freezes on the restored icon and the
-    // painted window hairline stays on over a maximized window.
+    // painted window hairline stays on over a maximized window. Moving either
+    // call after `startOwnerServices` breaks Linux caption controls and frame
+    // sync on startup auxiliary windows such as Storage Maintenance.
+    const { app } = await import("electron");
+    let controlsWiredBeforeMaintenance = false;
+    let frameSyncWiredBeforeMaintenance = false;
+    runStartupStorageMaintenanceMock.mockImplementationOnce(async () => {
+      controlsWiredBeforeMaintenance =
+        wireWindowControlsBridgeMock.mock.calls.length === 1;
+      frameSyncWiredBeforeMaintenance =
+        installWindowFrameSyncMock.mock.calls.some(([target]) => target === app);
+    });
     startupProfilerInstance.start.mockResolvedValue();
 
     await import("../shell/index");
     await flushMicrotasks();
 
-    const { app } = await import("electron");
     expect(wireWindowControlsBridgeMock).toHaveBeenCalledTimes(1);
     expect(installWindowFrameSyncMock).toHaveBeenCalledWith(app);
+    expect(initializeAppStateMock).toHaveBeenCalled();
+    expect(runStartupStorageMaintenanceMock).toHaveBeenCalledTimes(1);
+    expect(controlsWiredBeforeMaintenance).toBe(true);
+    expect(frameSyncWiredBeforeMaintenance).toBe(true);
+    const ownerInitOrder = initializeAppStateMock.mock.invocationCallOrder[0];
+    const maintenanceOrder = runStartupStorageMaintenanceMock.mock.invocationCallOrder[0];
+    expect(wireWindowControlsBridgeMock.mock.invocationCallOrder[0]).toBeLessThan(ownerInitOrder);
+    expect(installWindowFrameSyncMock.mock.invocationCallOrder[0]).toBeLessThan(ownerInitOrder);
+    expect(wireWindowControlsBridgeMock.mock.invocationCallOrder[0]).toBeLessThan(maintenanceOrder);
+    expect(installWindowFrameSyncMock.mock.invocationCallOrder[0]).toBeLessThan(maintenanceOrder);
   });
 
   it.each(["oom", "crashed", "killed", "abnormal-exit", "launch-failed", "integrity-failure", "memory-eviction", "clean-exit"])(
@@ -2015,6 +2193,7 @@ describe("bootstrapApp", () => {
 
     expect(createMainWindowMock).toHaveBeenCalledTimes(2);
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(appFocusMock).toHaveBeenCalledWith({ steal: true });
@@ -2061,10 +2240,10 @@ describe("bootstrapApp", () => {
     await flushMicrotasks();
     const { registerWindowChannels, WINDOW_KIND_MAIN } = await import("../shell/window-channels");
     const { WINDOW_OPEN_SETTINGS_CHANNEL } = await import("../../shared/ipc");
-    const windows = [0, 1].map(() => {
+    const windows = [0, 1].map((id) => {
       const window = Object.assign(new EventEmitter(), {
         visible: true,
-        webContents: { isDestroyed: () => false },
+        webContents: Object.assign(new EventEmitter(), { id, isDestroyed: () => false }),
         getChildWindows: () => [],
         isDestroyed: () => false,
         isVisible: () => window.visible,
@@ -2244,11 +2423,13 @@ describe("bootstrapApp", () => {
       skipArchivedMetadataRefresh: true,
     });
     expect(refreshProvidersAtStartupMock).not.toHaveBeenCalled();
+    expect(scheduleTokenMiserLegacyCleanupMock).toHaveBeenCalledOnce();
 
     finishDiscovery?.();
     await flushMicrotasks();
 
     expect(refreshProvidersAtStartupMock).toHaveBeenCalledOnce();
+    expect(scheduleTokenMiserLegacyCleanupMock).toHaveBeenCalledOnce();
     expect(refreshProvidersAtStartupMock).toHaveBeenCalledWith(
       expect.objectContaining({ intent: "startup" }),
     );
@@ -2291,6 +2472,7 @@ describe("bootstrapApp", () => {
     expect(refreshProvidersAtStartupMock).toHaveBeenCalledTimes(admitted);
     expect(startThreadArchiveSweeperMock).not.toHaveBeenCalled();
     for (const mock of Object.values(startupBackgroundMocks)) expect(mock).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(disposeAppServerIpcHandlersMock).toHaveBeenCalledOnce());
   });
 
   it.each([
@@ -2389,7 +2571,7 @@ describe("bootstrapApp", () => {
 
     await item("PwrAgent Documentation").click?.();
     expect(shellOpenExternalMock).toHaveBeenCalledWith(
-      "https://docs.pwragent.ai",
+      "https://pwragent.ai/docs/",
     );
 
     await item("Report an Issue…").click?.();
@@ -2410,6 +2592,202 @@ describe("bootstrapApp", () => {
     expect(
       items.find((menuItem) => menuItem.label === ["Visit", "Website"].join(" ")),
     ).toBeUndefined();
+  });
+
+  it("focuses the primary local window before checking for updates when a remote viewer window is focused", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const electron = await import("electron");
+    const { isFederationWindowWebContents } = await import("../shell/window");
+    const {
+      _resetWindowChannelsForTests,
+      registerWindowChannels,
+      WINDOW_KIND_MAIN,
+    } = await import("../shell/window-channels");
+    const { WINDOW_SHOW_THREAD_CHANNEL } = await import("../../shared/ipc");
+
+    type TemplateItem = {
+      label?: string;
+      click?: () => void | Promise<void>;
+      submenu?: TemplateItem[];
+    };
+    const template = buildFromTemplateMock.mock.calls[0]?.[0] as
+      | TemplateItem[]
+      | undefined;
+    const flat = (items: TemplateItem[]): TemplateItem[] =>
+      items.flatMap((entry) => [entry, ...flat(entry.submenu ?? [])]);
+    const checkForUpdatesItem = flat(template ?? []).find(
+      (menuItem) => menuItem.label === "Check for Updates…",
+    );
+    if (!checkForUpdatesItem) {
+      throw new Error("Menu item not found: Check for Updates…");
+    }
+
+    const events: string[] = [];
+    const localWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => true,
+      restore: vi.fn(() => events.push("restore")),
+      show: vi.fn(() => events.push("show")),
+      focus: vi.fn(() => events.push("focus")),
+      webContents: { id: 401, isDestroyed: () => false },
+    });
+    const remoteWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      webContents: { id: 402, isDestroyed: () => false },
+    });
+
+    const previousWindows = getAllWindowsMock.getMockImplementation();
+    const focusedMock = vi.mocked(electron.BrowserWindow.getFocusedWindow);
+    const previousFocused = focusedMock.getMockImplementation();
+    const federationMock = vi.mocked(isFederationWindowWebContents);
+    const previousFederation = federationMock.getMockImplementation();
+
+    try {
+      registerWindowChannels(
+        localWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+      );
+      registerWindowChannels(
+        remoteWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+        { scope: "remote", instanceId: "pwr_m2_max" },
+      );
+      getAllWindowsMock.mockReturnValue([localWindow, remoteWindow]);
+      focusedMock.mockReturnValue(remoteWindow as unknown as Electron.BrowserWindow);
+      federationMock.mockImplementation(
+        (contents) => contents === remoteWindow.webContents,
+      );
+      checkForAppUpdatesNowMock.mockImplementation((trigger: string) => {
+        events.push(`check:${trigger}`);
+      });
+
+      checkForUpdatesItem.click?.();
+
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+      expect(checkForAppUpdatesNowMock).toHaveBeenCalledWith("menu");
+      expect(remoteWindow.show).not.toHaveBeenCalled();
+      expect(remoteWindow.focus).not.toHaveBeenCalled();
+    } finally {
+      _resetWindowChannelsForTests();
+      if (previousWindows) {
+        getAllWindowsMock.mockImplementation(previousWindows);
+      } else {
+        getAllWindowsMock.mockReset();
+      }
+      if (previousFocused) {
+        focusedMock.mockImplementation(previousFocused);
+      } else {
+        focusedMock.mockReset();
+      }
+      if (previousFederation) {
+        federationMock.mockImplementation(previousFederation);
+      } else {
+        federationMock.mockReturnValue(false);
+      }
+    }
+  });
+
+  it("focuses the primary local main window before checking for updates when an auxiliary window is focused or no window is focused", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const electron = await import("electron");
+    const {
+      _resetWindowChannelsForTests,
+      registerWindowChannels,
+      WINDOW_KIND_FACTORY,
+      WINDOW_KIND_MAIN,
+    } = await import("../shell/window-channels");
+    const { WINDOW_SHOW_THREAD_CHANNEL } = await import("../../shared/ipc");
+
+    type TemplateItem = {
+      label?: string;
+      click?: () => void | Promise<void>;
+      submenu?: TemplateItem[];
+    };
+    const template = buildFromTemplateMock.mock.calls[0]?.[0] as
+      | TemplateItem[]
+      | undefined;
+    const flat = (items: TemplateItem[]): TemplateItem[] =>
+      items.flatMap((entry) => [entry, ...flat(entry.submenu ?? [])]);
+    const checkForUpdatesItem = flat(template ?? []).find(
+      (menuItem) => menuItem.label === "Check for Updates…",
+    );
+    if (!checkForUpdatesItem) {
+      throw new Error("Menu item not found: Check for Updates…");
+    }
+
+    const events: string[] = [];
+    const localWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => true,
+      restore: vi.fn(() => events.push("restore")),
+      show: vi.fn(() => events.push("show")),
+      focus: vi.fn(() => events.push("focus")),
+      webContents: { id: 411, isDestroyed: () => false },
+    });
+    const factoryWindow = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      webContents: { id: 412, isDestroyed: () => false },
+    });
+
+    const previousWindows = getAllWindowsMock.getMockImplementation();
+    const focusedMock = vi.mocked(electron.BrowserWindow.getFocusedWindow);
+    const previousFocused = focusedMock.getMockImplementation();
+
+    try {
+      registerWindowChannels(
+        localWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_MAIN,
+        [WINDOW_SHOW_THREAD_CHANNEL],
+      );
+      registerWindowChannels(
+        factoryWindow as unknown as Electron.BrowserWindow,
+        WINDOW_KIND_FACTORY,
+        [],
+      );
+      getAllWindowsMock.mockReturnValue([localWindow, factoryWindow]);
+      checkForAppUpdatesNowMock.mockImplementation((trigger: string) => {
+        events.push(`check:${trigger}`);
+      });
+
+      focusedMock.mockReturnValue(factoryWindow as unknown as Electron.BrowserWindow);
+      checkForUpdatesItem.click?.();
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+
+      events.length = 0;
+      focusedMock.mockReturnValue(null);
+      checkForUpdatesItem.click?.();
+      expect(events).toEqual(["restore", "show", "focus", "check:menu"]);
+    } finally {
+      _resetWindowChannelsForTests();
+      if (previousWindows) {
+        getAllWindowsMock.mockImplementation(previousWindows);
+      } else {
+        getAllWindowsMock.mockReset();
+      }
+      if (previousFocused) {
+        focusedMock.mockImplementation(previousFocused);
+      } else {
+        focusedMock.mockReset();
+      }
+    }
   });
 
   it("wires the Profiles menu to profile opening and profile settings", async () => {
@@ -2450,6 +2828,7 @@ describe("bootstrapApp", () => {
             source: "directory",
           },
           default: false,
+          lastUsed: new Date().toISOString(),
           name: "work",
           profileDir: "/profiles/work",
           showInMenu: true,
@@ -2485,6 +2864,70 @@ describe("bootstrapApp", () => {
 
     item("New Profile…")?.click?.();
     expect(requestOpenSettingsMock).toHaveBeenLastCalledWith("profiles", "new");
+  });
+
+  it("coalesces burst federation peer status notifications into one menu rebuild and one connectedPeerTargets read", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+    let statusListener: ((instanceId: string, status: string) => void) | undefined;
+    federationPeerStatusChangedMock.mockImplementation(
+      (listener?: (instanceId: string, status: string) => void) => {
+        statusListener = listener;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+    );
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    expect(statusListener).toBeDefined();
+    setApplicationMenuMock.mockClear();
+    connectedPeerTargetsMock.mockClear();
+    connectedPeerTargetsMock.mockReturnValue(
+      Array.from({ length: 12 }, (_, index) => ({
+        target: { scope: "remote" as const, instanceId: `peer_${index}` },
+        label: `Machine ${index}`,
+        capabilities: ["remote_window" as const],
+      })),
+    );
+
+    // Simulate a single peer-directory replacement transitioning 12 peers synchronously.
+    for (let index = 0; index < 12; index += 1) {
+      statusListener?.(`peer_${index}`, "connected");
+    }
+    await flushMicrotasks();
+
+    expect(setApplicationMenuMock).toHaveBeenCalledTimes(1);
+    expect(connectedPeerTargetsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a pending federation menu-refresh microtask when shutdown disposes main-process resources", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+    let statusListener: ((instanceId: string, status: string) => void) | undefined;
+    federationPeerStatusChangedMock.mockImplementation(
+      (listener?: (instanceId: string, status: string) => void) => {
+        statusListener = listener;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+    );
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    expect(statusListener).toBeDefined();
+    setApplicationMenuMock.mockClear();
+    connectedPeerTargetsMock.mockClear();
+
+    // Queue a coalesced refresh right before shutdown tears down resources.
+    statusListener?.("peer_1", "disconnected");
+    appEventHandlers.get("will-quit")?.();
+    await flushMicrotasks();
+
+    expect(setApplicationMenuMock).not.toHaveBeenCalled();
+    expect(connectedPeerTargetsMock).not.toHaveBeenCalled();
   });
 
   it("logs startup thread list prewarm failures without blocking startup", async () => {
@@ -2638,15 +3081,21 @@ describe("bootstrapApp", () => {
     // The renderer's initial navigation snapshot is pull-based. A later
     // owner event must still cross the subscription gate into this window.
     broadcastAgentEvent(liveEvent);
+    const { flushRendererAgentEvents } = await import("../shell/renderer-agent-event-delivery");
+    flushRendererAgentEvents(remoteWindow.webContents as never);
 
     expect(remoteWindowSend).toHaveBeenCalledWith(
       AGENT_EVENT_CHANNEL,
       liveEvent,
     );
 
+    broadcastAgentEvent(liveEvent);
+    remoteWindowSend.mockClear();
     for (const handler of remoteWindowHandlers.get("closed") ?? []) {
       handler();
     }
+    flushRendererAgentEvents(remoteWindow.webContents as never);
+    expect(remoteWindowSend).not.toHaveBeenCalled();
     expect(clearRendererEventSubscriptionsMock).toHaveBeenCalledWith(
       remoteWindow.webContents.id,
       "remote-window",
@@ -2696,6 +3145,7 @@ describe("bootstrapApp", () => {
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
   });
@@ -2950,6 +3400,10 @@ describe("bootstrapApp", () => {
     );
     expect(disposeDesktopMessagingRuntimeMock).toHaveBeenCalledTimes(1);
     expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
+    expect(disposeThreadTodoIpcHandlersMock).toHaveBeenCalledOnce();
+    expect(disposeThreadTodoIpcHandlersMock.mock.invocationCallOrder[0]).toBeLessThan(
+      disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
+    );
     expect(closeMcpConnectionGatewayServiceMock).toHaveBeenCalledTimes(1);
     expect(disposeAppStateMock).toHaveBeenCalledTimes(1);
     expect(quitMock).toHaveBeenCalledTimes(1);
@@ -2962,7 +3416,7 @@ describe("bootstrapApp", () => {
     expect(closeMcpConnectionGatewayServiceMock).toHaveBeenCalledTimes(1);
   });
 
-  it("closes discovery admission immediately and awaits its drain before quit", async () => {
+  it("fences PR polling before closing discovery admission and awaits the drain before quit", async () => {
     let finishDiscovery!: () => void;
     closeDesktopSettingsCommandDiscoveryMock.mockReturnValue(new Promise<void>((resolve) => {
       finishDiscovery = resolve;
@@ -2976,6 +3430,10 @@ describe("bootstrapApp", () => {
     // The first call closes admission synchronously; the resource phase
     // subsequently awaits the same drain after the other owners settle.
     expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock.mock.invocationCallOrder[0]).toBeLessThan(
+      closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0],
+    );
     await vi.waitFor(() => expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledTimes(2));
     expect(closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0]).toBeLessThan(
       stopWindowDiagnosticsMock.mock.invocationCallOrder[0],
@@ -3116,6 +3574,7 @@ describe("bootstrapApp", () => {
     await flushMicrotasks();
 
     await vi.waitFor(() => expect(disposeDesktopMessagingRuntimeMock).toHaveBeenCalledOnce());
+    expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledOnce();
     expect(disposeAppServerIpcHandlersMock).not.toHaveBeenCalled();
     expect(quitMock).not.toHaveBeenCalled();
 
@@ -3307,7 +3766,9 @@ describe("bootstrapApp", () => {
     // Open decision → today's flow. No bootstrap cleanup needed
     // mid-boot (the previous-boot's bootstrap dir, if any, gets
     // wiped only on `open` decisions — see comment in index.ts).
-    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile", expect.any(Function), {
+      recordsRendererReady: true,
+    });
     expect(cleanupBootstrapProfileMock).toHaveBeenCalledTimes(1);
   });
 
@@ -3331,7 +3792,9 @@ describe("bootstrapApp", () => {
     // Bootstrap mode runs the wizard against the .bootstrap/ dir.
     // No cleanup at boot — we ARE the bootstrap session that will
     // own that dir; cleanup happens at graduation in Task E.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
     expect(runStartupStorageMaintenanceMock).not.toHaveBeenCalled();
     expect(cleanupBootstrapProfileMock).not.toHaveBeenCalled();
     if (process.platform === "darwin") {
@@ -3379,7 +3842,9 @@ describe("bootstrapApp", () => {
     // profile dir: pre-#524 silently materialized one. Now we drop
     // into bootstrap mode so the wizard can ask "set up ghost,
     // or exit?" before committing anything to disk.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
   });
 
   it("does not register runtime identity IPC in production", async () => {
@@ -3563,6 +4028,26 @@ describe("bootstrapApp", () => {
     expect(disposeAppStateMock).toHaveBeenCalledTimes(1);
   });
 
+  it("quits within the shutdown deadline when remote clone publication stalls", async () => {
+    vi.useFakeTimers();
+    const publication = Promise.withResolvers<void>();
+    startupProfilerInstance.start.mockResolvedValue();
+    drainRemoteProjectClonesMock.mockReturnValue(publication.promise);
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    processEventHandlers.get("SIGTERM")?.("SIGTERM");
+    try {
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(drainRemoteProjectClonesMock).toHaveBeenCalledTimes(1);
+      expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
+      expect(quitMock).toHaveBeenCalledTimes(1);
+    } finally {
+      publication.resolve();
+      await flushMicrotasks();
+    }
+  });
+
   it("releases the federation lease from will-quit when the federation shutdown phase rejects", async () => {
     startupProfilerInstance.start.mockResolvedValue();
     disposeDesktopFederationRuntimeMock.mockRejectedValue(new Error("boom"));
@@ -3640,6 +4125,115 @@ describe("bootstrapApp", () => {
       startupCpuProfiler: startupProfilerInstance,
     });
   });
+
+  it("deduplicates concurrent bootstrap graduation calls even while app-state mode is cleared during teardown and rebinds auto-updater config store", async () => {
+    resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
+    startupProfilerInstance.start.mockResolvedValue();
+    let currentMode: "bootstrap" | "active-profile" | null = null;
+    getAppStateModeMock.mockImplementation(() => currentMode);
+    initializeAppStateMock.mockImplementation((mode?: "bootstrap" | "active-profile") => {
+      currentMode = mode ?? "active-profile";
+      return { autoVacuum: null };
+    });
+    disposeAppStateMock.mockImplementation(() => {
+      currentMode = null;
+    });
+
+    let releaseTeardown!: () => void;
+    const teardownGate = new Promise<void>((resolve) => {
+      releaseTeardown = resolve;
+    });
+    disposeDesktopFederationRuntimeMock.mockImplementationOnce(async () => {
+      // Simulate the window where disposeAppState() cleared mode to null
+      // before startOwnerServices("active-profile") runs.
+      currentMode = null;
+      await teardownGate;
+    });
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const activate = registerProfilesIpcHandlersMock.mock.calls[0]?.[0]?.activateGraduatedBootstrapProfile as
+      | ((request: { profile: string }) => Promise<{ profile: string; status: string }>)
+      | undefined;
+    expect(activate).toBeTypeOf("function");
+
+    const settingsLifetime = (index: number) =>
+      (registerSettingsIpcHandlersMock.mock.calls[index][1] as { isOwnerRunning: () => boolean }).isOwnerRunning;
+    const bootstrapRunning = settingsLifetime(0);
+    expect(bootstrapRunning()).toBe(true);
+    const settingsWrites = Promise.withResolvers<void>();
+    disposeSettingsIpcHandlersMock.mockReturnValueOnce(settingsWrites.promise);
+    const first = activate!({ profile: "default" });
+    await Promise.resolve();
+    expect(bootstrapRunning()).toBe(true);
+    expect(disposeSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
+    settingsWrites.resolve();
+    await vi.waitFor(() => expect(currentMode).toBeNull());
+    expect(bootstrapRunning()).toBe(false);
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
+    // Second concurrent call arrives while bootstrap teardown is still in flight
+    // and isBootstrapProfile() returns false.
+    const second = activate!({ profile: "default" });
+
+    releaseTeardown();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toEqual({ profile: "default", status: "activated" });
+    expect(secondResult).toEqual({ profile: "default", status: "activated" });
+    expect(bootstrapRunning()).toBe(false);
+    expect(settingsLifetime(1)()).toBe(true);
+    expect(rebindAutoUpdaterConfigStoreSubscriptionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts in-process bootstrap graduation and serializes shutdown when quit begins mid-teardown", async () => {
+    resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
+    startupProfilerInstance.start.mockResolvedValue();
+    let currentMode: "bootstrap" | "active-profile" | null = null;
+    getAppStateModeMock.mockImplementation(() => currentMode);
+    initializeAppStateMock.mockImplementation((mode?: "bootstrap" | "active-profile") => {
+      currentMode = mode ?? "active-profile";
+      return { autoVacuum: null };
+    });
+    disposeAppStateMock.mockImplementation(() => {
+      currentMode = null;
+    });
+
+    let releaseTeardown!: () => void;
+    const teardownGate = new Promise<void>((resolve) => {
+      releaseTeardown = resolve;
+    });
+    disposeDesktopFederationRuntimeMock.mockImplementationOnce(async () => {
+      await teardownGate;
+    });
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const activate = registerProfilesIpcHandlersMock.mock.calls[0]?.[0]?.activateGraduatedBootstrapProfile as
+      | ((request: { profile: string }) => Promise<{ profile: string; status: string }>)
+      | undefined;
+    expect(activate).toBeTypeOf("function");
+
+    const graduation = activate!({ profile: "default" });
+    await flushMicrotasks();
+
+    // Application quit starts while bootstrap teardown is in flight.
+    appEventHandlers.get("before-quit")?.({ preventDefault: vi.fn() });
+    await flushMicrotasks();
+    // Shutdown must not finish before the in-flight graduation settles.
+    expect(quitMock).not.toHaveBeenCalled();
+
+    releaseTeardown();
+    await expect(graduation).rejects.toThrow(/shutting down/i);
+    await vi.waitFor(() => expect(quitMock).toHaveBeenCalledTimes(1));
+
+    // Active-profile state must never have been initialized after quit began.
+    expect(initializeAppStateMock).toHaveBeenCalledTimes(1);
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
+    expect(rebindAutoUpdaterConfigStoreSubscriptionMock).not.toHaveBeenCalled();
+  });
 });
 
 vi.mock("../settings/config-store/desktop-config-store-singleton", async () => {
@@ -3652,9 +4246,13 @@ vi.mock("../settings/config-store/desktop-config-store-singleton", async () => {
 });
 
 vi.mock("../runtime-lease-manager", () => {
-  const manager = { markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn() };
+  const manager = {
+    markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn(),
+    snapshot: vi.fn(() => ({ instanceId: "fixture-runtime", leaseHeld: true })),
+  };
   return {
     initializeRuntimeLeaseManager: () => { leaseManagerState.constructed = true; return manager; },
+    disposeRuntimeLeaseManager: () => { leaseManagerState.constructed = false; },
     getRuntimeLeaseManager: () => {
       if (!leaseManagerState.constructed) throw new Error("Owner lease manager accessed before startOwnerServices().");
       return manager;
@@ -3666,12 +4264,22 @@ vi.mock("../runtime-lease-manager", () => {
 vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
+    onPrStatusTransition: vi.fn(() => () => undefined),
+    setOnboardingProjectSeedPromise: vi.fn(),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
+    setThreadDependencyWaitRegisteredHook: vi.fn(),
+    preparePrPollingShutdown: preparePrPollingShutdownMock,
     close: vi.fn(async () => {}),
   };
-  return { appServerService: service, initializeDesktopAppServerService: () => service, startAppServerOwnerNavigation: startAppServerOwnerNavigationMock };
+  return {
+    appServerService: service,
+    disposeDesktopAppServerService: vi.fn(),
+    getDesktopAppServerService: () => service,
+    initializeDesktopAppServerService: () => service,
+    startAppServerOwnerNavigation: startAppServerOwnerNavigationMock,
+  };
 });
 
 vi.mock("../automations/desktop-automation-service", () => ({

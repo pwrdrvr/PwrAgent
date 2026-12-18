@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchResponse, ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
 import {
@@ -51,10 +52,12 @@ describe("parsePrNumberQuery", () => {
     expect(parsePrNumberQuery("  #779  ")).toBe(779);
   });
 
-  it("rejects anything that isn't a bare PR number", () => {
+  it("rejects anything that isn't a canonical bare PR number", () => {
     expect(parsePrNumberQuery("fix 779")).toBeNull();
     expect(parsePrNumberQuery("messaging")).toBeNull();
     expect(parsePrNumberQuery("#0")).toBeNull();
+    expect(parsePrNumberQuery("#042")).toBeNull();
+    expect(parsePrNumberQuery("042")).toBeNull();
     expect(parsePrNumberQuery("")).toBeNull();
     expect(parsePrNumberQuery("12345678")).toBeNull();
   });
@@ -85,8 +88,20 @@ describe("mergePrNumberMatches", () => {
     expect(mergePrNumberMatches(base, "hello", [t])).toBe(base);
   });
 
-  it("does not duplicate a thread already present in the backend results", () => {
+  it("deduplicates and promotes a PR-matched thread already present in backend results", () => {
     const t = thread({ id: "a", source: "codex", prs: [pr(779)] });
+    const filler: ThreadSearchResult = {
+      backend: "codex",
+      threadId: "filler",
+      identityKey: "codex:filler",
+      title: "Mentions 779 in body",
+      linkedDirectories: [],
+      source: "codex",
+      score: 10,
+      confidence: "high",
+      matchReasons: [{ kind: "provider_content_match" }],
+      snippets: [],
+    };
     const existing: ThreadSearchResult = {
       backend: "codex",
       threadId: "a",
@@ -99,9 +114,44 @@ describe("mergePrNumberMatches", () => {
       matchReasons: [{ kind: "summary_match" }],
       snippets: [],
     };
-    const merged = mergePrNumberMatches(response([existing]), "779", [t]);
-    expect(merged.results).toHaveLength(1);
-    expect(merged.results[0]).toBe(existing);
+    const merged = mergePrNumberMatches(response([filler, existing]), "779", [t]);
+    expect(merged.results.map((result) => result.threadId)).toEqual(["a", "filler"]);
+    expect(merged.results[0]?.confidence).toBe("high");
+    expect(merged.results[0]?.matchReasons.map((reason) => reason.kind)).toEqual([
+      "pr_number_match",
+      "summary_match",
+    ]);
+  });
+
+  it("preserves federation metadata and federated identityKey for synthesized remote PR results", () => {
+    const ref = buildFederatedThreadRef({
+      backend: "codex",
+      instanceId: "peer-studio",
+      threadId: "shared-id",
+    });
+    const local = thread({ id: "shared-id", source: "codex", title: "Local PR 779", prs: [pr(779)] });
+    const remote = thread({
+      id: "shared-id",
+      source: "codex",
+      title: "Remote PR 779",
+      prs: [pr(779)],
+      federation: {
+        ref,
+        instanceLabel: "Studio Mac",
+        peerStatus: "connected",
+        capabilities: [],
+      },
+    });
+    const merged = mergePrNumberMatches(response(), "#779", [local, remote]);
+    expect(merged.results).toHaveLength(2);
+    expect(merged.results[0]?.identityKey).toBe("codex:shared-id");
+    expect(merged.results[0]?.federation).toBeUndefined();
+    expect(merged.results[1]?.identityKey).toBe(federatedThreadIdentityKey(ref));
+    expect(merged.results[1]?.federation).toEqual({
+      ref,
+      instanceLabel: "Studio Mac",
+      peerStatus: "connected",
+    });
   });
 });
 

@@ -82,6 +82,7 @@ import {
   SegmentedField,
   SettingsContextStrip,
   SettingsField,
+  SettingsGroupLabel,
   SettingsIndexRow,
   SettingsPanelHead,
   SettingsSection,
@@ -119,6 +120,7 @@ import {
   MessagingRoutesSettings,
   usePlatformDefaultAgent,
 } from "./MessagingRoutesSettings";
+import { MESSAGING_SETTINGS_PLATFORMS, type MessagingSettingsFocus } from "./settings-nav";
 import {
   RESPONSE_MODE_OPTIONS,
   optionalListSourceBadge,
@@ -127,26 +129,7 @@ import {
   sourceBadge,
 } from "./settings-fields";
 
-/** The six platforms that have a focused Settings screen. */
-export type MessagingSettingsFocus =
-  | "telegram"
-  | "discord"
-  | "mattermost"
-  | "slack"
-  | "feishu"
-  | "line";
-
-/** Settings-order list of the focused-screen platforms. The nav and
- *  the hub index both derive from this, and labels come from
- *  `formatMessagingPlatformName`, so the surfaces can never drift. */
-export const MESSAGING_SETTINGS_PLATFORMS: readonly MessagingSettingsFocus[] = [
-  "telegram",
-  "discord",
-  "mattermost",
-  "slack",
-  "feishu",
-  "line",
-];
+export { MESSAGING_SETTINGS_PLATFORMS, type MessagingSettingsFocus };
 
 export function MessagingSettings(props: {
   desktopApi?: DesktopApi;
@@ -854,6 +837,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Pings getMe on the Telegram Bot API."
             control={
@@ -1004,6 +988,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the bot token and discovers its application identity via the Discord API."
             control={
@@ -1202,6 +1187,7 @@ export function MessagingSettings(props: {
             }}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the bot token via /api/v4/users/me on your Mattermost server."
             control={
@@ -1886,6 +1872,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates App ID and App Secret with the tenant token and app self-info APIs."
             control={
@@ -1908,7 +1895,7 @@ export function MessagingSettings(props: {
           <SegmentedField
             disabled={props.saving}
             label="Event subscription"
-            sub="Persistent connection is the default. After App ID and App Secret are configured, go online in Lark Developer to verify and enable Event Configuration and Callback Configuration."
+            sub="Persistent connection is the default. Before selecting Webhook, set a Verification Token or Encryption Key below. After setting App ID and App Secret, go online in Lark Developer to enable Event Configuration and Callback Configuration."
             options={FEISHU_INBOUND_MODE_OPTIONS}
             source={sourceBadge(feishu.inboundMode)}
             value={feishu.inboundMode.value}
@@ -1974,7 +1961,7 @@ export function MessagingSettings(props: {
           <SecretField
             disabled={props.saving || !feishu.verificationToken.writable}
             label="Verification Token"
-            sub="Stored in the system keychain. Used to verify event callbacks."
+            sub="Required for webhooks without an Encryption Key. If set, the token must match every callback."
             secret="feishuVerificationToken"
             state={feishu.verificationToken}
             onClearSecret={props.onClearSecret}
@@ -1983,7 +1970,7 @@ export function MessagingSettings(props: {
           <SecretField
             disabled={props.saving || !feishu.encryptKey.writable}
             label="Encryption Key"
-            sub="Recommended. Stored in the system keychain. Used to decrypt encrypted persistent and webhook event payloads."
+            sub="Recommended. Decrypts events in both modes and verifies webhook signatures."
             secret="feishuEncryptKey"
             state={feishu.encryptKey}
             onClearSecret={props.onClearSecret}
@@ -2159,6 +2146,7 @@ export function MessagingSettings(props: {
             onReplaceSecret={props.onReplaceSecret}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub="Validates the channel access token with LINE getBotInfo."
             control={
@@ -2487,6 +2475,7 @@ function DiscordThreadPermissionsField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label="Thread replies"
       sub="Create a public Discord thread from a selected message, then attach the PwrAgent thread to it."
       help="Checks PwrAgent’s suggested permissions, including category and channel overrides. The authorization request does not request Administrator or Manage Threads."
@@ -2620,10 +2609,8 @@ function DiscordThreadPermissionsField(props: {
               >
                 {checkedPermissions.map((permission) => (
                   <li
-                    className={`discord-permission-result__item ${
-                      permission.granted
-                        ? "discord-permission-result__item--granted"
-                        : "discord-permission-result__item--missing"
+                    className={`discord-permission-result__item${
+                      permission.granted ? "" : " discord-permission-result__item--missing"
                     }`}
                     key={permission.id}
                   >
@@ -2818,11 +2805,6 @@ function chipKindForBotToken(
   return "default";
 }
 
-/** Uppercase labeled divider that groups related fields within a section. */
-function SettingsGroupLabel(props: { children: ReactNode }) {
-  return <div className="settings-group-label">{props.children}</div>;
-}
-
 function ToolUpdateBindingResetActions(props: {
   applying: boolean;
   disabled: boolean;
@@ -2914,6 +2896,7 @@ function TextField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -2949,6 +2932,7 @@ function NumberField(props: {
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -2982,7 +2966,7 @@ function NumberField(props: {
             onChange={(event) => setValue(event.currentTarget.value)}
           />
           {props.suffix ? (
-            <span className="settings-source">{props.suffix}</span>
+            <span className="settings-number__unit">{props.suffix}</span>
           ) : null}
         </span>
       }
@@ -3126,6 +3110,7 @@ function TelegramConnections(props: {
   return (
     <>
       <SettingsField
+        layout="stacked"
         label="Telegram connections"
         sub="Use a separate bot for a different audience."
         error={error}
@@ -3159,11 +3144,12 @@ function TelegramConnections(props: {
           event.preventDefault();
           void saveDraft();
         }}>
-          <SettingsField label="Connection name" control={
+          <SettingsField layout="trailing" label="Connection name" control={
             <input aria-label="Connection name" className="settings-input" maxLength={100} required value={displayName}
               onChange={(event) => setDisplayName(event.currentTarget.value)} />
           } />
           <SettingsField
+            layout="trailing"
             label={current ? "Replacement bot token" : "Bot token"}
             sub={current ? "Optional. Use a new token for the same bot."
               : "Create a bot with BotFather. Give it a unique username ending in bot, then paste its token."}
@@ -3173,7 +3159,7 @@ function TelegramConnections(props: {
             }
           />
           {current && <ToggleField label="Enabled" checked={enabled} onChange={async (value) => setEnabled(value)} disabled={busy} />}
-          <SettingsField label="Connection settings" control={(
+          <SettingsField layout="stacked" label="Connection settings" control={(
             <div className="settings-pairing__controls">
               <button className="button button--primary" type="submit" disabled={busy || props.disabled || !displayName.trim() || (!current && !token.trim())}>
                 {busy ? "Saving…" : !current || token.trim() ? "Verify and save" : "Save"}
@@ -3409,6 +3395,7 @@ function PairingTokenField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label="Pairing"
       sub={props.hideDescription ? undefined : props.connectionId
         ? "Approve people as Power Users on this connection. Pair a group to allow its conversation."
@@ -3618,6 +3605,7 @@ function TelegramPairingGrantField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label="Paired access"
       sub="Users and groups approved through pairing for this Telegram bot."
       error={error ?? current?.error}
@@ -4050,6 +4038,7 @@ function AuthorizedListField(props: {
 
   return (
     <SettingsField
+      layout="stacked"
       label={props.label}
       sub={props.sub}
       help={props.help}

@@ -1,6 +1,7 @@
 import { IterableQueueMapperSimple } from "@shutterstock/p-map-iterable";
+import { THREAD_MAINTENANCE_RUN_CONCURRENCY } from "@pwragent/shared/thread-maintenance";
 
-export const MAINTENANCE_CONCURRENCY = 4;
+export const MAINTENANCE_CONCURRENCY = THREAD_MAINTENANCE_RUN_CONCURRENCY;
 
 /** Bound accepted work and drain every started task before returning. */
 export async function runMaintenanceItems<T>(items: readonly T[], work: (item: T, index: number) => Promise<void>): Promise<void> {

@@ -1,6 +1,7 @@
 import { buildAgentMemoryContext } from "@pwragent/shared/contracts/agent-memory";
 import { describe, expect, it } from "vitest";
 import {
+  acpReplayPromptTextDigest,
   AcpSessionReplayNormalizer,
   inferAcpReplayTurns,
   readAcpTopicTitle,
@@ -589,12 +590,14 @@ describe("AcpSessionReplayNormalizer", () => {
       },
     });
 
-    expect(replay.messages).toEqual([
+    expect(replay.messages).toEqual([]);
+    expect(replay.entries).toEqual([
       expect.objectContaining({
-        role: "assistant",
-        text:
+        type: "reasoning",
+        content: [
           "I found the thread creation path.\n\n" +
-          "**Refining Button Logic**\nI am checking the disabled state.",
+            "**Refining Button Logic**\nI am checking the disabled state.",
+        ],
       }),
     ]);
   });
@@ -709,6 +712,20 @@ describe("AcpSessionReplayNormalizer", () => {
     expect(finishedReplay.entries.map((entry) => entry.id)).not.toContain(
       "agent-waiting:pending:session-1",
     );
+  });
+
+  it("preserves a terminal RPC failure on live and restored turns", () => {
+    const failure = { turnId: "failed-rpc", error: "Provider unavailable", errorCode: -32000, httpStatusCode: 503 };
+    const params = { sessionId: "session", receivedAt: 1234 };
+    const live = new AcpSessionReplayNormalizer().recordTurnFailed({ ...params, ...failure });
+    const restored = new AcpSessionReplayNormalizer().apply({
+      ...params, update: { kind: "pwragent_turn_failed", ...failure },
+    });
+    for (const replay of [live, restored]) {
+      expect(replay.entries.at(-1)?.turn).toMatchObject({ status: "failed", error: {
+        category: "error", message: failure.error, turnId: failure.turnId, errorCode: -32000, httpStatusCode: 503,
+      } });
+    }
   });
 
   it("replaces waiting activity with the provider failure", () => {
@@ -2037,7 +2054,7 @@ describe("AcpSessionReplayNormalizer", () => {
     ]);
   });
 
-  it("ignores transient Grok interaction updates without splitting text", () => {
+  it("ignores transient Grok interaction updates without splitting text, while splitting on response_completed", () => {
     const normalizer = new AcpSessionReplayNormalizer();
 
     normalizer.apply({
@@ -2049,7 +2066,6 @@ describe("AcpSessionReplayNormalizer", () => {
       "tool_call_delta_chunk",
       "pending_interaction",
       "interaction_resolved",
-      "response_completed",
     ]) {
       normalizer.apply({
         sessionId: "session-1",
@@ -2057,17 +2073,32 @@ describe("AcpSessionReplayNormalizer", () => {
         update: { sessionUpdate },
       });
     }
-    const replay = normalizer.apply({
+    normalizer.apply({
       sessionId: "session-1",
       receivedAt: 1002,
-      update: { sessionUpdate: "agent_message_chunk", content: "after" },
+      update: { sessionUpdate: "agent_message_chunk", content: "after." },
+    });
+    normalizer.apply({
+      sessionId: "session-1",
+      receivedAt: 1003,
+      update: { sessionUpdate: "response_completed" },
+    });
+    const replay = normalizer.apply({
+      sessionId: "session-1",
+      receivedAt: 1004,
+      update: { sessionUpdate: "agent_message_chunk", content: "Second response." },
     });
 
     expect(replay.entries).toEqual([
       expect.objectContaining({
         type: "message",
         role: "assistant",
-        text: "Before after",
+        text: "Before after.",
+      }),
+      expect.objectContaining({
+        type: "message",
+        role: "assistant",
+        text: "Second response.",
       }),
     ]);
   });
@@ -2602,6 +2633,130 @@ describe("AcpSessionReplayNormalizer", () => {
         }),
       ]);
     });
+
+    it("formats Antigravity invoke_subagent tool calls with the role and type instead of 'Run invoke_subagent'", () => {
+      const normalizer = startTurn();
+      apply(normalizer, 1002, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_7559445546344402176",
+        name: "invoke_subagent",
+        status: "in_progress",
+        kind: "other",
+        title: "Run invoke_subagent",
+        args: {
+          Role: "PwrAgent Transcript Auditor",
+          TypeName: "research",
+          Prompt: "Audit transcript UX",
+        },
+        rawInput: {
+          Role: "PwrAgent Transcript Auditor",
+          TypeName: "research",
+          Prompt: "Audit transcript UX",
+        },
+      });
+      apply(normalizer, 1003, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_7559445546344402176",
+        name: "invoke_subagent",
+        status: "completed",
+        kind: "other",
+        title: "Run invoke_subagent",
+        args: {
+          Role: "PwrAgent Transcript Auditor",
+          TypeName: "research",
+          Prompt: "Audit transcript UX",
+        },
+      });
+
+      expect(activities(normalizer)).toEqual([
+        expect.objectContaining({
+          summary: "Sub-agent: PwrAgent Transcript Auditor",
+          status: "completed",
+          details: [
+            expect.objectContaining({
+              label: "Sub-agent: PwrAgent Transcript Auditor (research)",
+              command: expect.objectContaining({
+                rawCommand: "invoke_subagent",
+                displayCommand: "Audit transcript UX",
+              }),
+            }),
+          ],
+        }),
+      ]);
+    });
+
+    it("updates invoke_subagent replay labels on repeated and sparse failed or cancelled tool_call_update frames", () => {
+      const normalizer = startTurn();
+      apply(normalizer, 1002, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_sparse_fail",
+        name: "invoke_subagent",
+        status: "in_progress",
+        title: "Run invoke_subagent",
+        args: {
+          Role: "Parser Auditor",
+          TypeName: "research",
+          Prompt: "Audit parser",
+        },
+      });
+      // Sparse failure omits name, title, and args.
+      apply(normalizer, 1003, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_sparse_fail",
+        status: "failed",
+      });
+
+      apply(normalizer, 1004, {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_full_cancel",
+        name: "invoke_subagent",
+        status: "in_progress",
+        title: "Run invoke_subagent",
+        args: {
+          Role: "Layout Auditor",
+          TypeName: "research",
+          Prompt: "Audit layout",
+        },
+      });
+      // Repeated-args cancellation.
+      apply(normalizer, 1005, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_full_cancel",
+        name: "invoke_subagent",
+        status: "cancelled",
+        title: "Run invoke_subagent",
+        args: {
+          Role: "Layout Auditor",
+          TypeName: "research",
+          Prompt: "Audit layout",
+        },
+      });
+
+      expect(activities(normalizer)).toEqual([
+        expect.objectContaining({
+          id: "call_sparse_fail",
+          summary: "Sub-agent failed: Parser Auditor",
+          status: "failed",
+          details: [
+            expect.objectContaining({
+              label: "Sub-agent failed: Parser Auditor (research)",
+              status: "failed",
+            }),
+          ],
+        }),
+        expect.objectContaining({
+          id: "call_full_cancel",
+          summary: "Sub-agent cancelled: Layout Auditor",
+          status: "cancelled",
+          details: [
+            expect.objectContaining({
+              label: "Sub-agent cancelled: Layout Auditor (research)",
+              status: "cancelled",
+            }),
+          ],
+        }),
+      ]);
+    });
   });
 
   it("updates known tool progress without splitting a streaming assistant message", () => {
@@ -2773,7 +2928,7 @@ describe("AcpSessionReplayNormalizer", () => {
     ).toBe(false);
   });
 
-  it("records thought chunks as assistant response messages", () => {
+  it("records thought chunks as reasoning entries without polluting assistant prose messages", () => {
     const normalizer = new AcpSessionReplayNormalizer();
 
     const replay = normalizer.apply({
@@ -2787,13 +2942,14 @@ describe("AcpSessionReplayNormalizer", () => {
 
     expect(replay.entries).toEqual([
       expect.objectContaining({
-        type: "message",
-        id: "assistant:session-1:0",
-        role: "assistant",
-        text: "Inspecting project files.",
+        type: "reasoning",
+        id: "reasoning:session-1:0",
+        status: "in_progress",
+        content: ["Inspecting project files."],
       }),
     ]);
-    expect(replay.lastAssistantMessage).toBe("Inspecting project files.");
+    expect(replay.messages).toEqual([]);
+    expect(replay.lastAssistantMessage).toBeUndefined();
   });
 
   it("can hide thought chunks when the backend also sends user-visible messages", () => {
@@ -3056,8 +3212,9 @@ describe("AcpSessionReplayNormalizer", () => {
         },
       }),
       expect.objectContaining({
-        type: "message",
-        phase: "commentary",
+        type: "reasoning",
+        status: "completed",
+        content: ["I will search first."],
         turn: expect.objectContaining({
           id: "turn-1",
           status: "completed",
@@ -3115,13 +3272,17 @@ describe("AcpSessionReplayNormalizer", () => {
 
     expect(
       replay.entries.map((entry) =>
-        entry.type === "message" ? `${entry.id}:${entry.text}` : entry.type
+        entry.type === "message"
+          ? `${entry.id}:${entry.text}`
+          : entry.type === "reasoning"
+            ? `${entry.id}:${entry.content.join("")}`
+            : entry.type
       ),
     ).toEqual([
       "user:turn-1:does it build?",
-      "assistant:turn-1:0:I will inspect package scripts.",
+      "reasoning:turn-1:0:I will inspect package scripts.",
       "activity",
-      "assistant:turn-1:1:The build script is available.",
+      "reasoning:turn-1:1:The build script is available.",
     ]);
   });
 
@@ -3205,5 +3366,174 @@ describe("AcpSessionReplayNormalizer", () => {
         readAcpTopicTitle(grokReviewSession.liveOnlyUpdates.sessionInfoUpdate),
       ).toBe("Summarize path normalization review findings");
     });
+  });
+
+  it("keeps unmatched provider prompt replay lookups linear in recorded prompt count", () => {
+    const measurePromptReads = (promptCount: number): number => {
+      const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+      const rawPrompts = Array.from({ length: promptCount }, (_v, index) => ({
+        receivedAt: 1_000 + index * 100,
+        textDigest: acpReplayPromptTextDigest(`recorded-${index}`),
+        turnId: `turn-${index}`,
+      }));
+      let arrayReads = 0;
+      const proxiedPrompts = new Proxy(rawPrompts, {
+        get(target, property, receiver) {
+          if (typeof property === "string" && /^\d+$/.test(property)) {
+            arrayReads += 1;
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      normalizer.beginProviderPromptReplay(proxiedPrompts);
+      for (let index = 0; index < promptCount; index += 1) {
+        normalizer.apply({
+          sessionId: "session-1",
+          receivedAt: 9_000_000 + index,
+          update: {
+            sessionUpdate: "user_message_chunk",
+            content: { type: "text", text: `unmatched-${index}` },
+          },
+        });
+      }
+      return arrayReads;
+    };
+
+    const smallReads = measurePromptReads(40);
+    const largeReads = measurePromptReads(120);
+    // An O(P^2) linear scan over recorded prompts grows 9x for 3x prompts.
+    expect(largeReads).toBeLessThanOrEqual(smallReads * 4);
+  });
+
+  it("clamps reload-time message timestamps behind subsequent historical tool timestamps", () => {
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    const edit1Ts = Date.parse("2026-11-25T17:17:00Z");
+    const edit2Ts = Date.parse("2026-11-25T17:18:00Z");
+    const edit3Ts = Date.parse("2026-11-25T17:20:00Z");
+    const reloadTs = Date.parse("2026-11-26T01:06:00Z");
+
+    normalizer.apply({
+      sessionId: "b50135af",
+      receivedAt: reloadTs,
+      update: {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Check submodule counts" },
+      },
+    });
+    normalizer.apply({
+      sessionId: "b50135af",
+      receivedAt: reloadTs,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "t1",
+        title: "Edited 1 file",
+        status: "completed",
+        timestamp: edit1Ts,
+      },
+    });
+    normalizer.apply({
+      sessionId: "b50135af",
+      receivedAt: reloadTs,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "t2",
+        title: "Edited 3 files",
+        status: "completed",
+        timestamp: edit2Ts,
+      },
+    });
+    normalizer.apply({
+      sessionId: "b50135af",
+      receivedAt: reloadTs,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Tests passed; waiting for lint." },
+      },
+    });
+    normalizer.apply({
+      sessionId: "b50135af",
+      receivedAt: reloadTs,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "t3",
+        title: "Edited 1 file",
+        status: "completed",
+        timestamp: edit3Ts,
+      },
+    });
+
+    const replay = inferAcpReplayTurns(normalizer.replay());
+    expect(replay.entries.map((entry) => entry.createdAt)).toEqual([
+      edit1Ts,
+      edit1Ts,
+      edit2Ts,
+      edit3Ts,
+      edit3Ts,
+    ]);
+    expect(replay.messages.map((message) => message.createdAt)).toEqual([
+      edit1Ts,
+      edit3Ts,
+    ]);
+    expect(replay.entries[0]?.turn?.durationMs).toBe(edit3Ts - edit1Ts);
+  });
+
+  it("clamps entry.turn.startedAt and currentTurnStartedAt per turn rather than to Turn 1", () => {
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+
+    // Turn 1: historical timestamps 1_000..1_050.
+    normalizer.recordUserPrompt({
+      sessionId: "sess-multi",
+      prompt: "First turn",
+      turnId: "turn-1",
+      receivedAt: 1_000,
+    });
+    normalizer.apply({
+      sessionId: "sess-multi",
+      receivedAt: 1_050,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "First reply" },
+      },
+    });
+    normalizer.recordTurnFinished("turn-1", 1_050);
+
+    // Turn 2: prompt recorded at skewed/reload time 9_000, followed by historical tools at 2_000..2_050.
+    normalizer.recordUserPrompt({
+      sessionId: "sess-multi",
+      prompt: "Second turn",
+      turnId: "turn-2",
+      receivedAt: 9_000,
+    });
+    normalizer.apply({
+      sessionId: "sess-multi",
+      receivedAt: 2_000,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "t2-tool-1",
+        title: "Edited 1 file",
+        status: "completed",
+        timestamp: 2_000,
+      },
+    });
+    normalizer.apply({
+      sessionId: "sess-multi",
+      receivedAt: 2_050,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Second reply" },
+      },
+    });
+
+    normalizer.endProviderPromptReplay(2_050);
+    const replay = normalizer.replay();
+    const turn2Entries = replay.entries.filter((entry) => entry.turn?.id === "turn-2");
+    expect(turn2Entries).toHaveLength(3);
+    expect(turn2Entries.map((entry) => entry.createdAt)).toEqual([2_000, 2_000, 2_050]);
+    for (const entry of turn2Entries) {
+      // Must clamp to Turn 2's earliest timestamp (2_000), not Turn 1's (1_000) or skewed 9_000.
+      expect(entry.turn?.startedAt).toBe(2_000);
+      expect(entry.turn?.completedAt).toBe(2_050);
+      expect(entry.turn?.durationMs).toBe(50);
+    }
   });
 });

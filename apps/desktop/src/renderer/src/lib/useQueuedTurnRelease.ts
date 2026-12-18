@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/model-defaults";
 import type { ComposerThreadOwner } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   getNextReleasableQueuedTurn,
   type ComposerDraftStore,
@@ -379,9 +380,7 @@ export function useQueuedTurnRelease(params: {
       }
 
       const selectedModelOption =
-        backend.launchpadOptions?.models?.find(
-          (option) => option.id === releaseThread.model,
-        ) ??
+        findModelOption(backend.launchpadOptions?.models ?? [], releaseThread.model) ??
         getDefaultModelOption(backend);
       const supportsReasoning =
         selectedModelOption?.supportsReasoning ??
@@ -394,7 +393,7 @@ export function useQueuedTurnRelease(params: {
           : false;
 
       try {
-        await startTurn({
+        const response = await startTurn({
           backend: releaseThread.source,
           // Route to the owning instance — an unstamped submit lands in
           // the viewer's own registry, which has no such thread, and the
@@ -419,7 +418,7 @@ export function useQueuedTurnRelease(params: {
               ? Boolean(releaseThread.fastMode)
               : undefined,
         });
-        releaseState.onUserRepliedToThread?.(releaseThread);
+        if (response.queueStatus !== "queued") releaseState.onUserRepliedToThread?.(releaseThread);
       } catch (error) {
         restoreQueuedTurn(
           releaseState.composerDraftStore,

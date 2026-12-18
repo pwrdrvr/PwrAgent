@@ -85,7 +85,7 @@ export class PrStatusWatchCoordinator {
        * (Forge Automation). A refused claim is released without spending an
        * attempt, so the watch still fires once the project allows it.
        */
-      stackHold?: (pr: PrSummary) => Promise<string | undefined>;
+      stackHold?: (pr: PrSummary, watch?: ThreadPullRequestWatchSummary) => Promise<string | undefined>;
       currentPr?: (key: string) => PrSummary | undefined;
       canStartChecksWake?: (thread: PrStatusWatchThreadRef) => boolean;
       allowsWatchDispatch?: (watch: ThreadPullRequestWatchSummary) => boolean;
@@ -141,7 +141,11 @@ export class PrStatusWatchCoordinator {
       now: observedAt,
     });
     await this.notifyWatchesChanged(advanced.threads);
-    if (!outcome || await this.options.stackHold?.(pr)) return dispatched;
+    if (!outcome) return dispatched;
+    // A concluded PR can be polled without anyone waiting for this outcome.
+    // Check after head moves and notifications, before observing live Git.
+    if (this.options.stackHold && (!await this.options.store.hasActiveChecksWatch({ prKey, headSha, outcome })
+      || await this.options.stackHold(pr))) return dispatched;
 
     const now = this.now();
     const failedCheckUrl = outcome === "failure" ? pr.failedCheckUrl : undefined;
@@ -275,10 +279,16 @@ export class PrStatusWatchCoordinator {
     return claims.length;
   }
 
-  private async queueRemovalHeld(prKey: string, pr: PrSummary): Promise<boolean> {
+  private async queueRemovalHeld(prKey: string, pr: PrSummary, revalidateWake = false): Promise<boolean> {
     const fresh = this.options.currentPr?.(prKey) ?? pr;
     if (fresh.mergeQueue?.removedAt !== pr.mergeQueue?.removedAt || terminalWakeOutcomeOf(fresh) !== "dequeued") return true;
-    if (fresh.headSha === pr.headSha && !await this.options.stackHold?.(fresh)) return false;
+    if (fresh.headSha === pr.headSha && !await this.options.stackHold?.(fresh)) {
+      if (!revalidateWake) return false;
+      const latest = this.options.currentPr?.(prKey) ?? pr;
+      if (terminalWakeOutcomeOf(latest) === "dequeued" && latest.headSha === pr.headSha
+        && latest.mergeQueue?.removedAt === pr.mergeQueue?.removedAt
+        && latest.mergeQueue?.removedReason === pr.mergeQueue?.removedReason) return false;
+    }
     this.heldQueueRemovals.set(prKey, pr.mergeQueue!.removedAt!);
     if (this.heldQueueRemovals.size > 1024) this.heldQueueRemovals.delete(this.heldQueueRemovals.keys().next().value!);
     return true;
@@ -386,12 +396,15 @@ export class PrStatusWatchCoordinator {
               : {}),
             headSha: details?.headSha ?? pr.headSha ?? claim.watch.headSha,
             outcome,
+            ...(outcome === "dequeued" && pr.mergeQueue?.removedReason === "merge_conflict"
+              ? { eventKinds: ["merge-conflict"] }
+              : {}),
           },
           ...watchCausalContext(claim.watch),
         },
       };
       const submission = outcome === "dequeued"
-        ? await this.options.registry.submitTurnIfIdle({ ...request, canAdmit: async () => !await this.queueRemovalHeld(claim.watch.prKey, pr) })
+        ? await this.options.registry.submitTurnIfIdle({ ...request, canAdmit: async () => !await this.queueRemovalHeld(claim.watch.prKey, pr, true) })
         : await this.options.registry.submitTurnIfIdle({ ...request, joinRunningTurn: true });
       if (submission.status === "busy") {
         await release(false);
@@ -424,11 +437,15 @@ export class PrStatusWatchCoordinator {
       await this.releaseClaim(claim, false);
       return;
     }
-    if (await this.options.stackHold?.(pr)) {
+    if (await this.options.stackHold?.(pr, claim.watch)) {
       await this.releaseClaim(claim, false);
       return;
     }
     const failedCheckUrl = outcome === "failure" ? pr.failedCheckUrl : undefined;
+    const mergeConflict = checksWatchReportsMergeConflict(pr, outcome);
+    const matchesWake = (current: PrSummary) => current.headSha === pr.headSha
+      && getPrStatusWatchOutcome(current) === outcome
+      && checksWatchReportsMergeConflict(current, outcome) === mergeConflict;
     const finish = async () => {
       const threads = await this.options.store.finishThreadPrStatusWatch({
         watchId: claim.watch.watchId,
@@ -461,8 +478,8 @@ export class PrStatusWatchCoordinator {
         origin: "automation",
         canAdmit: async () => {
           const fresh = this.options.currentPr?.(claim.watch.prKey) ?? pr;
-          return fresh.headSha === pr.headSha && getPrStatusWatchOutcome(fresh) === outcome
-            && !await this.options.stackHold?.(fresh);
+          return matchesWake(fresh) && !await this.options.stackHold?.(fresh, claim.watch)
+            && matchesWake(this.options.currentPr?.(claim.watch.prKey) ?? pr);
         },
         messageOrigin: {
           kind: "pwragent",
@@ -475,6 +492,7 @@ export class PrStatusWatchCoordinator {
               : {}),
             headSha: claim.watch.headSha,
             outcome,
+            ...(mergeConflict ? { eventKinds: ["merge-conflict"] } : {}),
           },
           ...watchCausalContext(claim.watch),
         },
@@ -564,6 +582,10 @@ export function getPrStatusWatchOutcome(
   return undefined;
 }
 
+function checksWatchReportsMergeConflict(pr: PrSummary, outcome: PrStatusWatchOutcome): boolean {
+  return outcome === "failure" && pr.lifecycleState !== "closed" && pr.mergeState === "conflicting";
+}
+
 /** The wake a merge watch sends when the merge queue removes its PR. */
 export function buildPrQueueRemovalWatchPrompt(params: {
   pr: PrSummary;
@@ -608,7 +630,7 @@ export function buildPrTerminalWatchPrompt(params: {
     "",
     (extraLines.length > 0
       ? "PwrAgent has already acted on the sandboxes listed above: do not stop or delete them yourself, and report any it could not clean up. Release anything else this thread created only for this PR, unless the operator asked to keep it. "
-      : "Release what this thread created only for this PR, such as a Sandboxer sandbox used to test it, unless the operator asked to keep it. ")
+      : "Release what this thread created only for this PR, such as a Boat sandbox used to test it, unless the operator asked to keep it. ")
       + (merged
         ? "Report the merge, and continue only if the operator's prior request asked for follow-up after it lands."
         : "Report the close, and do not reopen or recreate the PR unless the operator asked for that.")

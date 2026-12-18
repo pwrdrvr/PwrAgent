@@ -85,7 +85,9 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
 
   async function refresh(key: string, caller: DirectoryEnrichmentCaller): Promise<ThreadDirectoryEnrichment> {
     let observationErrors = 0;
-    const before = await observe(key).catch(() => {
+    // The checkout on disk cannot validate the repository selected by Git's
+    // environment. Its unchanged HEAD is not evidence for reusing a branch.
+    const before = hasGitDiscoveryOverrides() ? undefined : await observe(key).catch(() => {
       observationErrors += 1;
       return undefined;
     });
@@ -99,6 +101,7 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
       caller,
       reason: !before ? "observation-unavailable"
         : sameRelationship && cached.observation.head === before.head ? "cache-hit"
+        : before.missingWorktreeRepository ? "missing-worktree-admin"
         : !before.repository ? "unversioned"
         : !cached ? "cold"
         : sameRelationship ? "head-changed" : "relationship-changed",
@@ -110,7 +113,10 @@ export function createThreadDirectoryEnricher(options: { now?: () => number } = 
     cache.delete(key);
     let value: ThreadDirectoryEnrichment;
     if (before && !before.repository) {
-      value = { linkedDirectories: [buildFallbackLinkedDirectory(key)] };
+      const directory = before.missingWorktreeRepository
+        ? buildCheckoutLinkedDirectory(before.missingWorktreeRepository, before.checkoutRoot)
+        : buildFallbackLinkedDirectory(key);
+      value = { linkedDirectories: [directory] };
     } else if (sameRelationship) {
       const branch = await runGit(key, ["rev-parse", "--abbrev-ref", "HEAD"], context)
         .catch(() => undefined);

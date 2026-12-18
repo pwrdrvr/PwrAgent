@@ -872,6 +872,8 @@ describe("DesktopBackendRegistry", () => {
       },
     });
 
+    // A review never asks the operator for more access: the child's command
+    // approval is declined without reaching the parent thread.
     const approvalResponse = codexClient.emitRequest({
       method: "item/commandExecution/requestApproval",
       params: {
@@ -882,29 +884,10 @@ describe("DesktopBackendRegistry", () => {
         command: "git diff origin/main...HEAD",
       },
     } as AppServerPendingRequestNotification);
-    await waitForCondition(() => events.some((event) =>
+    await expect(approvalResponse).resolves.toEqual({ decision: "decline" });
+    expect(events.some((event) =>
       event.notification.method === "item/commandExecution/requestApproval"
-    ));
-    expect(events.find((event) =>
-      event.notification.method === "item/commandExecution/requestApproval"
-    )).toMatchObject({
-      backend: acpBackendId,
-      notification: {
-        params: {
-          threadId: parentThreadId,
-          turnId: response.turnId,
-          requestId: "review-approval",
-        },
-      },
-    });
-    await registry.submitServerRequest({
-      backend: acpBackendId,
-      threadId: parentThreadId,
-      turnId: response.turnId,
-      requestId: "review-approval",
-      response: { decision: "accept" },
-    });
-    await expect(approvalResponse).resolves.toEqual({ decision: "accept" });
+    )).toBe(false);
 
     await codexClient.emit({
       method: "thread/tokenUsage/updated",
@@ -3883,7 +3866,11 @@ describe("DesktopBackendRegistry", () => {
     if (status === "completed") {
       expect(events.filter((event) => isCompletedItemType(event, "exitedReviewMode"))).toEqual([
         expect.objectContaining({ notification: expect.objectContaining({
-          params: expect.objectContaining({ item: expect.objectContaining({ review: "Early reviewer output." }) }),
+          // Prose without a verdict is a review that could not run.
+          params: expect.objectContaining({ item: expect.objectContaining({
+            review: "Review could not run: Early reviewer output.",
+            data: expect.objectContaining({ couldNotRun: { reason: "no_verdict", explanation: "Early reviewer output." } }),
+          }) }),
         }) }),
       ]);
     } else {

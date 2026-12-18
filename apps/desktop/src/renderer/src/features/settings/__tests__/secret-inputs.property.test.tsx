@@ -2,14 +2,12 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DesktopCodexModelProvider } from "@pwragent/shared/codex-model-providers";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type {
   DesktopSettingsSecretState,
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { CodexModelProvidersSettings } from "../CodexModelProvidersSettings";
 import {
   GithubConnectionFields,
   emptyGithubConnectionDraft,
@@ -97,39 +95,6 @@ describe("every secret input states its stored value the same way", () => {
     );
   });
 
-  it("a Codex model provider's API key", () => {
-    fc.assert(
-      fc.property(fc.boolean(), arbDraft, (stored, draft) => {
-        cleanup();
-        const provider: DesktopCodexModelProvider = {
-          id: "fixture",
-          name: "Fixture",
-          baseUrl: "https://fixture.example/v1",
-          hasApiKey: stored,
-        };
-        render(
-          <CodexModelProvidersSettings
-            desktopApi={{} as DesktopApi}
-            providers={[provider]}
-            saving={false}
-            onRefresh={async () => undefined}
-            onRefreshCatalogs={async () => undefined}
-            onSave={async () => true}
-          />,
-        );
-        fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-        const input = screen.getByLabelText("API key");
-        if (draft) fireEvent.change(input, { target: { value: draft } });
-        expectSecretRow(input, {
-          stored,
-          draft: Boolean(draft),
-          removeName: "Remove saved API key",
-        });
-      }),
-      { numRuns: 8 },
-    );
-  });
-
   it("a GitHub connection's personal access token", () => {
     fc.assert(
       fc.property(fc.boolean(), arbDraft, (stored, draft) => {
@@ -195,6 +160,8 @@ describe("every secret input states its stored value the same way", () => {
           );
         });
         const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+        // A working row keeps Edit in its drawer.
+        fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
         await act(async () => {
           fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
         });
@@ -350,6 +317,8 @@ describe("a local IPC connection's session bearer token", () => {
       );
     });
     const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+    // A working row keeps Edit in its drawer.
+    fireEvent.click(article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     await act(async () => {
       fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
     });
@@ -419,7 +388,7 @@ describe("a removal question", () => {
   });
 });
 
-/** Settings → Plugins with one local IPC connection, owned by this window. */
+/** Settings → Plugins & MCPs with one local IPC connection, owned by this window. */
 function ipcConnectionApi(stored: boolean): DesktopApi {
   const connection: McpConnectionStatus = {
     id: "native-app",
@@ -444,7 +413,7 @@ function ipcConnectionApi(stored: boolean): DesktopApi {
   } as unknown as DesktopApi;
 }
 
-/** The parts of the snapshot Settings → Plugins reads, gateway on. */
+/** The parts of the snapshot Settings → Plugins & MCPs reads, gateway on. */
 function pluginsSnapshot(): DesktopSettingsSnapshot {
   return {
     general: { mcpGatewayEnabled: { value: true, source: "default" } },

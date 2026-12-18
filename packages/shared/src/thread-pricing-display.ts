@@ -4,11 +4,65 @@ import type { ThreadCompactionRecord, ThreadTokenMiserAccounting, ThreadTokenMis
 import { estimateOpenAiCodexCreditUsage, estimateTokenUsageCost } from "./token-usage-pricing";
 import { estimateHistoricalThreadUsageGapLines } from "./thread-pricing-projection";
 import { addUsageLineToSummary, buildPricingSpendByModel, emptyPricingSummary } from "./pricing-spend-by-model";
-import { buildTokenMiserSavingsSummary, type TokenMiserGateAccountingTotals } from "./token-miser-savings-summary";
+import { buildTokenMiserSavingsSummary, type TokenMiserGateAccountingTotals, type TokenMiserSavingsSummary } from "./token-miser-savings-summary";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
+import { isAcpNativeSubAgent } from "./subagent-kind";
 
 function isTerminalSubAgent(subAgent: ThreadSubAgentSummary): boolean {
   return ["success", "failure", "cancelled"].includes(subAgent.status) || subAgent.completedAt !== undefined || subAgent.outcome !== undefined || subAgent.completionSource !== undefined;
+}
+
+function countFallbackOmittedAntigravitySubAgents(
+  subAgents: readonly ThreadSubAgentSummary[] | undefined,
+  lines: readonly PricingUsageLine[],
+): number {
+  if (!subAgents?.length) {
+    return 0;
+  }
+  const reportedIds = new Set<string>();
+  for (const line of lines) {
+    if (line.status !== "superseded" && line.sourceItemId) {
+      reportedIds.add(line.sourceItemId);
+    }
+  }
+  let omitted = 0;
+  for (const agent of subAgents) {
+    if (
+      isAcpNativeSubAgent(agent)
+      && (!agent.backend || agent.backend === "acp:antigravity")
+      && !reportedIds.has(agent.monitorId)
+    ) {
+      omitted += 1;
+    }
+  }
+  return omitted;
+}
+
+function withOmittedAntigravitySubAgentCount(
+  summary: ThreadPricingSummary | undefined,
+  omittedSubAgentCount: number,
+  subAgents: readonly ThreadSubAgentSummary[] | undefined,
+  lines: readonly PricingUsageLine[],
+): { summary: ThreadPricingSummary | undefined; omittedSubAgentCount: number } {
+  const fromSummary = summary?.omittedSubAgentCount ?? 0;
+  const known = Math.max(fromSummary, omittedSubAgentCount);
+  if (known > 0) {
+    return {
+      summary: summary ? { ...summary, omittedSubAgentCount: known } : undefined,
+      omittedSubAgentCount: known,
+    };
+  }
+  if (summary && summary.backend !== "acp:antigravity") {
+    return { summary, omittedSubAgentCount: 0 };
+  }
+  if (!summary && !subAgents?.some((agent) => isAcpNativeSubAgent(agent) && agent.backend === "acp:antigravity")) {
+    return { summary, omittedSubAgentCount: 0 };
+  }
+  const fallback = countFallbackOmittedAntigravitySubAgents(subAgents, lines);
+  return {
+    summary: summary && fallback > 0 ? { ...summary, omittedSubAgentCount: fallback } : summary,
+    omittedSubAgentCount: fallback,
+  };
 }
 
 export type PricingUsageLine = ThreadUsageLineRecord & {
@@ -55,6 +109,23 @@ export function partitionPricingGateCards(
   return { primary, small: priced.filter((line) => !primaryIds.has(line.usageLineId)), unpricedCount: gates.length - priced.length };
 }
 
+function decisionCounts(rows: readonly (PricingDecision | undefined)[]) {
+  let helperDecisionCount = 0;
+  let policyDecisionCount = 0;
+  let helperPassThroughCount = 0;
+  let policyPassThroughCount = 0;
+  for (const row of rows) {
+    if (row?.decisionSource === "policy") {
+      policyDecisionCount++;
+      if (row.disposition === "passed_through") policyPassThroughCount++;
+    } else {
+      helperDecisionCount++;
+      if (row?.disposition === "passed_through") helperPassThroughCount++;
+    }
+  }
+  return { helperDecisionCount, policyDecisionCount, helperPassThroughCount, policyPassThroughCount };
+}
+
 /** All folded-group figures are computed on the owner, independent of loaded gate pages. */
 export function buildPricingGateGroupDisplay(params: {
   gates: readonly PricingUsageLine[];
@@ -72,10 +143,7 @@ export function buildPricingGateGroupDisplay(params: {
     gateCostMicros: gates.reduce((sum, line) => sum + line.totalCostMicros, 0),
     hasDecisions: decisions !== undefined,
     count: decisions?.length ?? gates.length,
-    helperDecisionCount: decisionRows.filter((decision) => decision?.decisionSource !== "policy").length,
-    policyDecisionCount: decisionRows.filter((decision) => decision?.decisionSource === "policy").length,
-    helperPassThroughCount: decisionRows.filter((decision) => decision?.disposition === "passed_through" && decision.decisionSource !== "policy").length,
-    policyPassThroughCount: decisionRows.filter((decision) => decision?.disposition === "passed_through" && decision.decisionSource === "policy").length,
+    ...decisionCounts(decisionRows),
   };
 }
 
@@ -176,39 +244,16 @@ export function partitionTokenMiserGateLines(
   return { displayLines, gateLinesByTurn, orphanGroupsByAnchor };
 }
 
-export function tokenMiserDecisionsForTurn(
-  accounting: ThreadTokenMiserAccounting | undefined,
-  turnId: string | undefined,
-): ThreadTokenMiserInterceptionAccounting[] | undefined {
-  if (!accounting?.interceptions || !turnId) {
-    return undefined;
+function indexTokenMiserGateDecisions(accounting: ThreadTokenMiserAccounting | undefined) {
+  const byTurn = new Map<string, ThreadTokenMiserInterceptionAccounting[]>();
+  for (const decision of accounting?.interceptions ?? []) {
+    if (decision.boundedCapture) continue;
+    const { turnId } = decision;
+    const decisions = byTurn.get(turnId);
+    if (decisions) decisions.push(decision);
+    else byTurn.set(turnId, [decision]);
   }
-  const decisions = accounting.interceptions.filter((decision) =>
-    decision.turnId === turnId
-  );
-  return decisions.length > 0 ? decisions : undefined;
-}
-
-export function tokenMiserDecisionsForGateLines(params: {
-  accounting?: ThreadTokenMiserAccounting;
-  gates: readonly PricingUsageLine[];
-  subAgentsById: Map<string, ThreadSubAgentSummary>;
-}): ThreadTokenMiserInterceptionAccounting[] | undefined {
-  if (!params.accounting?.interceptions) {
-    return undefined;
-  }
-  const turnIds = new Set(
-    params.gates.flatMap((gate) => {
-      const turnId = gate.sourceItemId
-        ? params.subAgentsById.get(gate.sourceItemId)?.parentTurnId
-        : undefined;
-      return turnId ? [turnId] : [];
-    }),
-  );
-  const decisions = params.accounting.interceptions.filter((decision) =>
-    turnIds.has(decision.turnId)
-  );
-  return decisions.length > 0 ? decisions : undefined;
+  return byTurn;
 }
 
 export const COMPACTION_TURN_KEY_PREFIX = "turn:";
@@ -407,28 +452,44 @@ export function aggregateSummaries(
     return undefined;
   }
   if (rest.some((summary) => summary.currency !== first.currency)) {
-    return first;
+    const omittedSubAgentCount = summaries.reduce(
+      (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+      0,
+    );
+    return omittedSubAgentCount > (first.omittedSubAgentCount ?? 0)
+      ? { ...first, omittedSubAgentCount }
+      : first;
   }
   return rest.reduce<ThreadPricingSummary>(
-    (acc, summary) => ({
-      ...acc,
-      cachedInputTokens: acc.cachedInputTokens + summary.cachedInputTokens,
-      inputTokens: acc.inputTokens + summary.inputTokens,
-      outputTokens: acc.outputTokens + summary.outputTokens,
-      pricedUsageLineCount:
-        acc.pricedUsageLineCount + summary.pricedUsageLineCount,
-      provider: summaries.length === 1 ? acc.provider : "multiple",
-      reasoningOutputTokens:
-        acc.reasoningOutputTokens + summary.reasoningOutputTokens,
-      totalCostMicros: acc.totalCostMicros + summary.totalCostMicros,
-      totalTokens: acc.totalTokens + summary.totalTokens,
-      uncachedInputTokens:
-        acc.uncachedInputTokens + summary.uncachedInputTokens,
-      unpricedUsageLineCount:
-        acc.unpricedUsageLineCount + summary.unpricedUsageLineCount,
-      updatedAt: Math.max(acc.updatedAt, summary.updatedAt),
-      usageLineCount: acc.usageLineCount + summary.usageLineCount,
-    }),
+    (acc, summary) => {
+      const omittedSubAgentCount = Math.max(
+        acc.omittedSubAgentCount ?? 0,
+        summary.omittedSubAgentCount ?? 0,
+      );
+      return {
+        ...acc,
+        ...(acc.hasAssumedPricing || summary.hasAssumedPricing
+          ? { hasAssumedPricing: true as const }
+          : {}),
+        ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
+        cachedInputTokens: acc.cachedInputTokens + summary.cachedInputTokens,
+        inputTokens: acc.inputTokens + summary.inputTokens,
+        outputTokens: acc.outputTokens + summary.outputTokens,
+        pricedUsageLineCount:
+          acc.pricedUsageLineCount + summary.pricedUsageLineCount,
+        provider: summaries.length === 1 ? acc.provider : "multiple",
+        reasoningOutputTokens:
+          acc.reasoningOutputTokens + summary.reasoningOutputTokens,
+        totalCostMicros: acc.totalCostMicros + summary.totalCostMicros,
+        totalTokens: acc.totalTokens + summary.totalTokens,
+        uncachedInputTokens:
+          acc.uncachedInputTokens + summary.uncachedInputTokens,
+        unpricedUsageLineCount:
+          acc.unpricedUsageLineCount + summary.unpricedUsageLineCount,
+        updatedAt: Math.max(acc.updatedAt, summary.updatedAt),
+        usageLineCount: acc.usageLineCount + summary.usageLineCount,
+      };
+    },
     { ...first },
   );
 }
@@ -448,35 +509,39 @@ export function buildPricingRunningTotals(lines: PricingUsageLine[]): {
 } {
   const sortedLines = [...lines].sort(compareUsageLinesAscending);
   const byLineId = new Map<string, PricingRunningLineTotals>();
-  let hasEstimatedRows = false;
-  let hasAssumedPricing = false;
-  let runningCostMicros = 0;
-  let runningCreditMicros = 0;
-  for (const line of sortedLines) {
-    const estimate = estimateCodexCreditsForLine(line);
-    if (isEstimatedUsageGap(line) || line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID) {
-      hasEstimatedRows = true;
-    }
-    if (line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID) hasAssumedPricing = true;
-    if (line.priceStatus === "priced") {
-      runningCostMicros += Math.max(0, line.totalCostMicros);
-    }
-    if (estimate) {
-      runningCreditMicros += estimate.totalCreditMicros;
-    }
-    byLineId.set(line.usageLineId, {
-      ...(estimate ? { creditMicros: estimate.totalCreditMicros } : {}),
-      ...(hasEstimatedRows ? { runningHasEstimate: true } : {}),
-      runningCostMicros,
-      ...(runningCreditMicros > 0 ? { runningCreditMicros } : {}),
-    });
+  const totals = new PricingRunningTotals();
+  for (const line of sortedLines) byLineId.set(line.usageLineId, totals.add(line));
+  return { byLineId, ...totals.summary() };
+}
+
+export class PricingRunningTotals {
+  private hasEstimatedRows = false;
+  private hasAssumedPricing = false;
+  private cost = 0;
+  private credits = 0;
+
+  copy(): PricingRunningTotals {
+    return Object.assign(new PricingRunningTotals(), this);
   }
-  return {
-    byLineId,
-    hasEstimatedRows,
-    ...(hasAssumedPricing ? { hasAssumedPricing: true as const } : {}),
-    totalCreditMicros: runningCreditMicros,
-  };
+
+  add(line: PricingUsageLine): PricingRunningLineTotals {
+    const estimate = estimateCodexCreditsForLine(line);
+    this.hasAssumedPricing ||= line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID;
+    this.hasEstimatedRows ||= this.hasAssumedPricing || isEstimatedUsageGap(line);
+    if (line.priceStatus === "priced") this.cost += Math.max(0, line.totalCostMicros);
+    this.credits += estimate?.totalCreditMicros ?? 0;
+    return {
+      ...(estimate ? { creditMicros: estimate.totalCreditMicros } : {}),
+      ...(this.hasEstimatedRows ? { runningHasEstimate: true } : {}),
+      runningCostMicros: this.cost,
+      ...(this.credits > 0 ? { runningCreditMicros: this.credits } : {}),
+    };
+  }
+
+  summary() {
+    return { hasEstimatedRows: this.hasEstimatedRows, totalCreditMicros: this.credits,
+      ...(this.hasAssumedPricing ? { hasAssumedPricing: true as const } : {}) };
+  }
 }
 
 export function estimateCodexCreditsForLine(line: PricingUsageLine):
@@ -508,6 +573,21 @@ export function estimateCodexCreditsForLine(line: PricingUsageLine):
   return estimate ? { totalCreditMicros: estimate.totalCreditMicros } : undefined;
 }
 
+export type PricingHistoryPage = {
+  revision: string;
+  savings?: { summary?: TokenMiserSavingsSummary };
+  cards?: ThreadSubAgentSummary[];
+  groups?: Map<string, { decisions?: PricingDecision[]; orphan: boolean; parentTurnId?: string; summary: PricingGateGroupDisplay; gates: PricingUsageLine[] }>;
+  lines: PricingUsageLine[];
+  compactions: ThreadCompactionRecord[];
+  lineTotals: Map<string, PricingRunningLineTotals>;
+  totals: ReturnType<PricingRunningTotals["summary"]>;
+  spendByModel: ReturnType<typeof buildPricingSpendByModel>;
+  summary?: ThreadPricingSummary;
+  omittedSubAgentCount?: number;
+  totalRows: number;
+};
+
 /**
  * Owner-prepared rail data. Totals include history outside this page.
  *
@@ -517,7 +597,8 @@ export function estimateCodexCreditsForLine(line: PricingUsageLine):
  * `tokenMiserGateTotals` for the whole thread with them.
  */
 export function buildThreadPricingDisplay(params: {
-  pricing?: { compactions?: ThreadCompactionRecord[]; lines: ThreadUsageLineRecord[]; summaries: ThreadPricingSummary[]; snapshot?: ThreadPricingSnapshot };
+  historyPage?: PricingHistoryPage;
+  pricing?: { compactions?: ThreadCompactionRecord[]; lines: ThreadUsageLineRecord[]; omittedSubAgentCount?: number; summaries: ThreadPricingSummary[]; snapshot?: ThreadPricingSnapshot };
   subAgents?: ThreadSubAgentSummary[];
   tokenMiserGateTotals?: TokenMiserGateAccountingTotals;
   tokenMiserAccounting?: ThreadTokenMiserAccounting;
@@ -530,64 +611,100 @@ export function buildThreadPricingDisplay(params: {
   gateSelection?: PricingGateSelection;
 }) {
   const summaries = params.pricing?.summaries ?? [];
-  const allDisplayLines = buildPricingDisplayLines(params.pricing?.lines ?? []);
-  const subAgentsById = new Map((params.subAgents ?? []).map((agent) => [agent.monitorId, agent]));
-  const { displayLines, gateLinesByTurn, orphanGroupsByAnchor } = partitionTokenMiserGateLines(allDisplayLines, subAgentsById);
-  const summary = buildPricingDisplaySummary(summaries, allDisplayLines);
-  const totals = buildPricingRunningTotals(allDisplayLines);
-  const compactionsByRow = groupCompactionsByRow(params.pricing?.compactions ?? []);
+  const page = params.historyPage;
+  const allDisplayLines = page?.lines ?? buildPricingDisplayLines(params.pricing?.lines ?? []);
+  const subAgentsById = new Map((page?.cards ?? params.subAgents ?? []).map((agent) => [agent.monitorId, agent]));
+  const partition = page ? undefined : partitionTokenMiserGateLines(allDisplayLines, subAgentsById);
+  const displayLines = partition?.displayLines ?? allDisplayLines;
+  const resolvedSummary = page
+    ? {
+        summary: page.summary,
+        omittedSubAgentCount: Math.max(page.omittedSubAgentCount ?? 0, page.summary?.omittedSubAgentCount ?? 0),
+      }
+    : withOmittedAntigravitySubAgentCount(
+        buildPricingDisplaySummary(summaries, allDisplayLines),
+        params.pricing?.omittedSubAgentCount ?? 0,
+        params.subAgents,
+        allDisplayLines,
+      );
+  const { summary, omittedSubAgentCount } = resolvedSummary;
+  const totals = page ? { ...page.totals, byLineId: page.lineTotals } : buildPricingRunningTotals(allDisplayLines);
+  const compactionsByRow = groupCompactionsByRow(page?.compactions ?? params.pricing?.compactions ?? []);
   const claimedCompactionTurns = new Set<string>();
-  const gatesForLine = (line: PricingUsageLine) => orphanGroupsByAnchor.get(line.usageLineId)
-    ?? (line.scope !== "monitor" && line.turnId ? gateLinesByTurn.get(line.turnId) ?? [] : []);
+  const gatesForLine = (line: PricingUsageLine) => partition?.orphanGroupsByAnchor.get(line.usageLineId)
+    ?? (line.scope !== "monitor" && line.turnId ? partition?.gateLinesByTurn.get(line.turnId) ?? [] : []);
+  let gateDecisions: ReturnType<typeof indexTokenMiserGateDecisions> | undefined;
   const buildRow = (line: PricingUsageLine, nested = false): PricingUsageRowData => {
-    const orphanGroup = nested ? undefined : orphanGroupsByAnchor.get(line.usageLineId);
-    const gates = nested ? [] : gatesForLine(line);
+    const orphanGroup = nested ? undefined : partition?.orphanGroupsByAnchor.get(line.usageLineId);
+    const prepared = nested ? undefined : page?.groups?.get(line.usageLineId);
+    const gates = nested ? [] : prepared?.gates ?? gatesForLine(line);
     const isActive = isActiveUsageLine({ activeTurnId: params.activeTurnId, line, subAgentsById });
-    const decisions = gates.length === 0 ? undefined : orphanGroup
-      ? tokenMiserDecisionsForGateLines({ accounting: params.tokenMiserAccounting, gates, subAgentsById })
-      : tokenMiserDecisionsForTurn(params.tokenMiserAccounting, line.turnId);
+    let decisions: readonly PricingDecision[] | undefined;
+    let gateSummary = prepared?.summary;
+    if (prepared && page?.savings) {
+      decisions = prepared.decisions;
+    } else if (prepared || gates.length) {
+      let turnId = prepared?.parentTurnId ?? line.turnId;
+      if (orphanGroup) {
+        // Orphan gates share a parent or have no known parent at all.
+        turnId = undefined;
+        for (const gate of orphanGroup) {
+          const parent = gate.sourceItemId && subAgentsById.get(gate.sourceItemId)?.parentTurnId;
+          if (parent) {
+            turnId = parent;
+            break;
+          }
+        }
+      }
+      if (turnId) decisions = (gateDecisions ??= indexTokenMiserGateDecisions(params.tokenMiserAccounting)).get(turnId);
+      if (!prepared) gateSummary = buildPricingGateGroupDisplay({ gates, subAgentsById, decisions });
+      else if (decisions) gateSummary = { ...prepared.summary, ...decisionCounts(decisions), count: decisions.length, hasDecisions: true };
+    }
     return {
-      line, nested, orphan: Boolean(orphanGroup), isActive,
+      line, nested, orphan: prepared?.orphan ?? Boolean(orphanGroup), isActive,
       lineTotals: totals.byLineId.get(line.usageLineId),
       rowCompactions: selectRowCompactions(compactionsByRow, line, claimedCompactionTurns),
       subAgent: pricingSubAgent(line.scope === "monitor" && line.sourceItemId ? subAgentsById.get(line.sourceItemId) : undefined),
       turnFailure: !isActive && line.scope === "turn" ? params.turnFailures?.find((failure) => failure.turnId === line.turnId) : undefined,
       threadReasoningEffort: isActive && line.scope !== "monitor" ? params.threadReasoningEffort : undefined,
       decisions: params.deferGates ? undefined : decisions?.map(({ decisionSource, disposition }) => ({ decisionSource, disposition })),
-      ...(gates.length ? { gateSummary: buildPricingGateGroupDisplay({ gates, subAgentsById, decisions }) } : {}),
-      ...(params.deferGates && gates.length ? { gatesDeferred: true as const } : {}),
+      ...(gateSummary ? { gateSummary } : {}),
+      ...(params.deferGates && gateSummary ? { gatesDeferred: true as const } : {}),
       gates: params.deferGates ? [] : gates.map((gate) => buildRow(gate, true)),
     };
   };
   // Orphan groups without savings accounting render no card. Exclude them
   // before counting/slicing pages so hidden gates cannot crowd out turn rows.
   // The full ledger above still supplies every charge to summaries and totals.
-  let pageLines = displayLines.filter((line) => {
-    const orphanGates = orphanGroupsByAnchor.get(line.usageLineId);
+  let pageLines = page?.lines ?? displayLines.filter((line) => {
+    const orphanGates = partition?.orphanGroupsByAnchor.get(line.usageLineId);
     return !orphanGates || orphanGates.some((gate) =>
       gate.sourceItemId && subAgentsById.get(gate.sourceItemId)?.tokenMiserAccounting !== undefined,
     );
   });
-  if (params.gateSelection) {
+  if (params.gateSelection && !page) {
     const anchor = displayLines.find((line) => line.usageLineId === params.gateSelection!.usageLineId);
     // A live owner can remove an orphan anchor after its parent usage arrives.
     // An empty page lets the next parent refresh replace that obsolete group.
     const groups = partitionPricingGateCards(anchor ? gatesForLine(anchor) : [], subAgentsById);
     pageLines = groups[params.gateSelection.filter];
   }
-  const offset = params.offset ?? 0;
+  const offset = page ? 0 : params.offset ?? 0;
   // Earlier rows still claim their compactions when reading a later page.
   for (const line of pageLines.slice(0, offset)) selectRowCompactions(compactionsByRow, line, claimedCompactionTurns);
+  const nativeUsageUsdMicros = params.pricing?.snapshot?.nativeUsageUsdMicros;
   return {
     summary,
+    ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     fallbackEstimate: !summary && allDisplayLines.length === 0 && params.pricing?.snapshot
       ? buildThreadPricingSnapshotEstimate(params.pricing.snapshot)
       : undefined,
-    spendByModel: buildPricingSpendByModel({
+    spendByModel: page?.spendByModel ?? buildPricingSpendByModel({
       lines: allDisplayLines,
       resolveModel: (line) => resolveUsageLineModel(line, line.scope === "monitor" && line.sourceItemId ? subAgentsById.get(line.sourceItemId) : undefined),
     }),
-    tokenMiserSummary: buildTokenMiserSavingsSummary({
+    tokenMiserSummary: page?.savings ? page.savings.summary : buildTokenMiserSavingsSummary({
       accounting: params.tokenMiserAccounting,
       ...(params.tokenMiserGateTotals
         ? { gateTotals: params.tokenMiserGateTotals }
@@ -599,7 +716,7 @@ export function buildThreadPricingDisplay(params: {
       ...(totals.hasAssumedPricing ? { hasAssumedPricing: true as const } : {}),
     },
     rows: pageLines.slice(offset, params.limit === undefined ? undefined : offset + params.limit).map((line) => buildRow(line, params.gateSelection !== undefined)),
-    totalRows: pageLines.length,
+    totalRows: page?.totalRows ?? pageLines.length,
   };
 }
 

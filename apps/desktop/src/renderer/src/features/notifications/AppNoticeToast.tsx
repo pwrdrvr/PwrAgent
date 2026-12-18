@@ -1,26 +1,89 @@
-import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
+import {
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ChevronUpIcon,
   CloseIcon,
   CopyIcon,
 } from "../../icons";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { copyTextAsCodeBlock } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
-import type { ResolvedThreadLink } from "../../lib/thread-links";
+import { useFederationErrorText } from "../../lib/federation-display-label";
+import { useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { statusPulseRef } from "../../lib/status-pulse";
-import { ThreadChip } from "../thread-detail/ThreadChip";
+import { PullRequestLinkChip } from "../pr-status/PullRequestLinkChip";
+import { ThreadChip, threadChipLabel } from "../thread-detail/ThreadChip";
 import { TodoSplitButton, type TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
 import type { ToastCategory } from "../../../../shared/operator-alert-history";
 import { reportToastHistory } from "./toast-history";
 
 const AUTO_DISMISS_MS = 9_000;
 
+/**
+ * A fixed-shape line shows its full text in a tooltip only when the ellipsis
+ * cut it, and a fixed-shape text block only when its height cut lines off.
+ * This runs before the document-level tooltip layer sees the same
+ * `pointerover`, so the layer reads the attribute this sets. The widths are
+ * unrounded: `scrollWidth` and `clientWidth` round to whole pixels, and a
+ * line cut by less than one still draws its ellipsis.
+ */
+function nameCutText(event: PointerEvent<HTMLElement>): void {
+  const line = event.currentTarget;
+  const text = line.ownerDocument.createRange();
+  text.selectNodeContents(line);
+  if (text.getBoundingClientRect().width > line.getBoundingClientRect().width
+    || line.scrollHeight > line.clientHeight) {
+    line.setAttribute("data-tooltip", line.textContent ?? "");
+  } else {
+    line.removeAttribute("data-tooltip");
+  }
+}
+
+export type AppNoticeToastNavigation = {
+  /** Names the pager for assistive technology. */
+  label?: string;
+  current: number;
+  total: number;
+  dismissAll?: {
+    label: string;
+    actionLabel?: string;
+    onDismiss: () => void;
+  };
+  onPrevious?: () => void;
+  onNext?: () => void;
+};
+
 export type AppNoticeToastNotice = {
+  /** Thread-level fallback this detail explains, including the owning instance. */
+  backendErrorScope?: string;
   actions?: readonly {
     label: string;
     onClick: () => void;
     tone?: "primary" | "secondary";
+    /**
+     * Keeps the button in its place while its action cannot run, as Approve
+     * does while an approval is sent. The notice's status says why.
+     */
+    disabled?: boolean;
+    /**
+     * Every label this button's place shows, as Cancel replaces Review on
+     * GitHub while Approve asks. The button keeps the widest one's width, so
+     * the buttons after it do not move or wrap when the label changes. A
+     * split pill (`menu`) sizes to its current label.
+     */
+    labels?: readonly string[];
     /**
      * Makes the button a split pill, as the composer's Send: the label runs
      * `onClick` and the chevron offers these.
@@ -32,6 +95,19 @@ export type AppNoticeToastNotice = {
     };
   }[];
   autoDismiss?: boolean;
+  /** The countdown's length; 9 seconds when unset. */
+  autoDismissMs?: number;
+  /**
+   * Runs when the countdown ends, in place of the stack's dismissal. A
+   * producer that shares one card between several items uses it to move the
+   * card to the next one.
+   */
+  onExpire?: () => void;
+  /**
+   * A producer-owned pager, for one card that stands in for several items.
+   * The durable stack passes its own pager to the card instead.
+   */
+  navigation?: AppNoticeToastNavigation;
   /** Select this durable notice when it first enters the stack. */
   revealOnArrival?: boolean;
   /** Retain only the highest-priority durable notice in this logical slot. */
@@ -49,7 +125,7 @@ export type AppNoticeToastNotice = {
      * Dismisses the whole group in one call, including members the stack
      * is not showing. Without it the stack dismisses each shown member.
      */
-    onDismissAll?: () => void;
+    onDismissAll?: (visibleMembers: readonly AppNoticeToastNotice[]) => void;
   };
   id: string;
   historyCategory?: ToastCategory;
@@ -76,7 +152,31 @@ export type AppNoticeToastNotice = {
    * mono. `detail` stays prose: the card cannot tell a path from a sentence.
    */
   facts?: readonly { label: string; value: string }[];
+  /**
+   * Holds the card at one size while the stack pages through notices of one
+   * kind. The card takes the stack's full width, the text is one line (the
+   * status when there is one, else the message), and the facts keep room for
+   * `factRows` rows. Every line is single and ellipsized, so the card is the
+   * same height for each notice and each state it passes through.
+   *
+   * With `texts`, the text wraps instead, and holds the height of the
+   * longest of them: list every message and status the notice can move
+   * between, so none of its steps resizes it. A text longer than all of
+   * them, such as a refusal from elsewhere, is cut at the last whole line
+   * and shown in full in a tooltip.
+   */
+  fixedShape?: { factRows: number; texts?: readonly string[] };
+  /**
+   * The thread the notice is about, as a chip that opens it. `detail` is the
+   * chip's label until the thread's own title loads, so it is not shown too.
+   */
   threadLink?: ResolvedThreadLink;
+  /** The pull request the notice is about, as a chip beside the thread's. */
+  pullRequest?: PrSummary;
+  /**
+   * Replaces the copied text. Without it a copy carries the notice's text
+   * and the thread's and pull request's names and links.
+   */
   copyText?: string;
   tone?: "neutral" | "warning" | "success" | "error";
   status?: {
@@ -85,6 +185,15 @@ export type AppNoticeToastNotice = {
   };
   /** At most one auto-dismissing notice is retained for a producer slot. */
   transientSlot?: string;
+  /**
+   * Lets a long-running notice fold to its title row and `body`. Minimized,
+   * `title` replaces the notice's title and the text rows are hidden.
+   */
+  minimize?: {
+    minimized: boolean;
+    onToggle: () => void;
+    title: string;
+  };
 };
 
 function recordMenuActions(
@@ -102,17 +211,7 @@ export function AppNoticeToast(props: {
   children?: ReactNode;
   historyQueued?: boolean;
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
-  navigation?: {
-    current: number;
-    total: number;
-    dismissAll?: {
-      label: string;
-      actionLabel?: string;
-      onDismiss: () => void;
-    };
-    onPrevious?: () => void;
-    onNext?: () => void;
-  };
+  navigation?: AppNoticeToastNavigation;
   notice?: AppNoticeToastNotice;
   noticeRef?: Ref<HTMLElement>;
   onDismiss: () => void;
@@ -121,53 +220,108 @@ export function AppNoticeToast(props: {
   onSuppressSkillQuestionsWarning?: () => Promise<boolean>;
   onSuppressCodexWarning?: (id: string) => Promise<boolean>;
 }) {
-  const [paused, setPaused] = useState(false);
-  // The checkbox records a choice; closing the toast applies it.
+  const threadLinks = useThreadLinks();
+  const errorText = useFederationErrorText();
+  const [hovered, setHovered] = useState(false);
+  const [keyboardFocused, setKeyboardFocused] = useState(false);
+  const pointerInitiated = useRef(false);
+  // Closing or expiring the toast applies the current checkbox choice.
   const [suppressOnDismiss, setSuppressOnDismiss] = useState(false);
   const [suppressionSaving, setSuppressionSaving] = useState(false);
   const [suppressionError, setSuppressionError] = useState(false);
+  const pendingSuppression = useRef<Promise<boolean> | undefined>(undefined);
   const timeoutRef = useRef<number | undefined>(undefined);
   // What the bar has left to drain. A pause stops the timer and freezes the
-  // bar's animation, so a resume must continue from here, not from 9s.
-  const remainingRef = useRef(AUTO_DISMISS_MS);
-  const onDismissRef = useRef(props.onDismiss);
-  const noticeRef = useRef(props.notice);
-  noticeRef.current = props.notice;
+  // bar's animation, so a resume must continue from here, not from the start.
+  const autoDismissMs = props.notice?.autoDismissMs ?? AUTO_DISMISS_MS;
+  const remainingRef = useRef(autoDismissMs);
+  const expireNoticeRef = useRef(props.onDismiss);
+  const cardRef = useRef<HTMLElement | null>(null);
+  const noticeRef = props.noticeRef;
+  const setCardRef = useCallback((element: HTMLElement | null) => {
+    cardRef.current = element;
+    if (typeof noticeRef === "function") noticeRef(element);
+    else if (noticeRef) noticeRef.current = element;
+  }, [noticeRef]);
+  const historyNoticeRef = useRef(props.notice);
+  historyNoticeRef.current = props.notice;
   const noticeId = props.notice?.id;
   const historyCategory = props.notice?.historyCategory;
   const noticePresent = props.notice !== undefined;
   const autoDismiss = props.notice?.autoDismiss !== false;
   // Every reason the timer is stopped also holds the bar where it is.
-  const countdownHeld = paused || suppressOnDismiss || suppressionSaving;
+  const countdownHeld = hovered || keyboardFocused || suppressionSaving || suppressionError;
+  const warningSuppressionId = props.notice?.warningSuppressionId;
+  const skillQuestionsWarning = props.notice?.skillQuestionsWarning;
+  // Stream warnings can replace each other in the same thread/turn slot.
+  const countdownKey = JSON.stringify([noticeId, warningSuppressionId, skillQuestionsWarning, autoDismissMs]);
+  const onSuppressCodexWarning = props.onSuppressCodexWarning;
+  const suppressWarning = skillQuestionsWarning
+    ? props.onSuppressSkillQuestionsWarning
+    : warningSuppressionId && onSuppressCodexWarning
+      ? () => onSuppressCodexWarning(warningSuppressionId)
+      : undefined;
+  const closeNotice = (dismiss: () => void): void => {
+    if (pendingSuppression.current) return;
+    if (!suppressOnDismiss || !suppressWarning) {
+      dismiss();
+      return;
+    }
+    setSuppressionSaving(true);
+    setSuppressionError(false);
+    const save = suppressWarning();
+    pendingSuppression.current = save;
+    const finish = (saved: boolean): void => {
+      if (pendingSuppression.current === save) {
+        pendingSuppression.current = undefined;
+        setSuppressionSaving(false);
+        setSuppressionError(!saved);
+      }
+      if (saved) dismiss();
+    };
+    void save.then(finish, () => finish(false));
+  };
+
+  // Read the latest checkbox choice and callbacks without restarting the countdown.
+  useEffect(() => {
+    expireNoticeRef.current = () => closeNotice(() => {
+      if (props.notice) reportToastHistory(props.notice, "expired");
+      (props.notice?.onExpire ?? props.onDismiss)();
+    });
+  });
 
   useEffect(() => {
-    if (!props.historyQueued && noticeRef.current) {
-      reportToastHistory(noticeRef.current, "displayed", true);
+    if (!props.historyQueued && historyNoticeRef.current) {
+      reportToastHistory(historyNoticeRef.current, "displayed", true);
     }
   }, [autoDismiss, historyCategory, noticeId, props.historyQueued]);
 
   useEffect(() => {
-    onDismissRef.current = props.onDismiss;
-  }, [props.onDismiss]);
+    // A new card can appear under a stationary pointer.
+    const card = cardRef.current;
+    setHovered(card?.matches(":hover") ?? false);
+    setKeyboardFocused(card?.querySelector(":focus-visible") != null);
+  }, [noticePresent]);
 
   useEffect(() => {
     if (timeoutRef.current) {
       window.clearTimeout(timeoutRef.current);
       timeoutRef.current = undefined;
     }
-    remainingRef.current = AUTO_DISMISS_MS;
-    setPaused(false);
+    remainingRef.current = autoDismissMs;
+    const card = cardRef.current;
+    // A replacement can remove the focused control without a blur event.
+    if (!card?.contains(card.ownerDocument.activeElement)) setKeyboardFocused(false);
+    pendingSuppression.current = undefined;
     setSuppressOnDismiss(false);
     setSuppressionSaving(false);
     setSuppressionError(false);
-  }, [props.notice?.id]);
+  }, [autoDismissMs, countdownKey]);
 
   useEffect(() => {
-    // A checked "Don't show again" waits for the operator to close the toast;
-    // the timer must neither drop that choice nor apply it unasked.
     if (!noticePresent || !autoDismiss) {
       // The bar unmounts, so a later countdown starts over with a fresh bar.
-      remainingRef.current = AUTO_DISMISS_MS;
+      remainingRef.current = autoDismissMs;
       return;
     }
     if (countdownHeld) {
@@ -177,11 +331,8 @@ export function AppNoticeToast(props: {
     const startedAt = Date.now();
     timeoutRef.current = window.setTimeout(() => {
       timeoutRef.current = undefined;
-      const notice = noticeRef.current;
-      if (notice && notice.id === noticeId) {
-        reportToastHistory(notice, "expired");
-      }
-      onDismissRef.current();
+      remainingRef.current = 0;
+      expireNoticeRef.current();
     }, remainingRef.current);
 
     return () => {
@@ -194,28 +345,50 @@ export function AppNoticeToast(props: {
         remainingRef.current - (Date.now() - startedAt),
       );
     };
-  }, [autoDismiss, countdownHeld, noticeId, noticePresent]);
+  }, [autoDismiss, autoDismissMs, countdownHeld, countdownKey, noticePresent]);
 
   if (!props.notice) {
     return null;
   }
 
-  const copyValue =
-    props.notice.copyText ??
-    [
-      props.notice.title,
-      props.notice.status?.label,
-      props.notice.message,
-      props.notice.detail,
-      ...(props.notice.facts ?? []).map(
+  const navigation = props.navigation ?? props.notice.navigation;
+  const notice = props.notice;
+  const threadLink = notice.threadLink;
+  const openThread = props.onOpenThread;
+  const threadChip = threadLink && openThread ? { link: threadLink, onOpen: openThread } : undefined;
+  const pullRequest = notice.pullRequest;
+  // Read when copied: the thread chip may have loaded the thread's title
+  // since the notice arrived.
+  const copyValue = (): string => {
+    if (notice.copyText !== undefined) return notice.copyText;
+    const liveThread = threadLink ? threadLinks?.getSnapshot(threadLink) ?? threadLink : undefined;
+    const links = [
+      ...(liveThread ? [
+        `Thread: ${threadChipLabel(liveThread, notice.detail)}`,
+        `Thread URL: ${buildThreadUrl(liveThread)}`,
+      ] : []),
+      ...(pullRequest ? [
+        `PR: ${pullRequest.org}/${pullRequest.repo}#${pullRequest.number}${pullRequest.title ? ` ${pullRequest.title}` : ""}`,
+        `PR URL: ${pullRequest.url}`,
+      ] : []),
+    ];
+    const text = [
+      notice.title,
+      notice.status?.label,
+      notice.message,
+      // With a thread, `detail` is its chip's label, which the links name.
+      liveThread ? undefined : notice.detail,
+      ...(notice.facts ?? []).map(
         (fact) => `${fact.label}: ${fact.value}`,
       ),
     ]
       .filter(Boolean)
       .join("\n");
+    return links.length > 0 ? `${text}\n\n${links.join("\n")}` : text;
+  };
   const customActions = props.notice.actions ?? [];
   const hasFooterActions = customActions.length > 0
-    || props.navigation?.dismissAll !== undefined;
+    || navigation?.dismissAll !== undefined;
   // One dot carries the state: a status when the notice reports one, the
   // tone otherwise. The card itself stays neutral.
   const pulsing = props.notice.status?.state === "progress";
@@ -232,9 +405,14 @@ export function AppNoticeToast(props: {
             : props.notice.tone === "error"
               ? "error"
               : "neutral";
+  const display = props.notice.tone === "error" || props.notice.tone === "warning" || props.notice.status?.state === "error"
+    ? errorText : (value: string) => value;
+  const message = props.notice.messageContent ?? display(props.notice.message);
+  const statusLabel = props.notice.status && display(props.notice.status.label);
   const facts = props.notice.facts ?? [];
-  const dismissAllText = props.navigation?.dismissAll?.actionLabel ?? "Dismiss all";
-  const notice = props.notice;
+  const fixedShape = props.notice.fixedShape;
+  const minimized = props.notice.minimize?.minimized === true;
+  const dismissAllText = navigation?.dismissAll?.actionLabel ?? "Dismiss all";
   const dismissNotice = () => {
     reportToastHistory(notice, "dismissed");
     (notice.onDismiss ?? props.onDismiss)();
@@ -243,39 +421,13 @@ export function AppNoticeToast(props: {
     reportToastHistory(notice, "action-invoked");
     action();
   };
-  const onOpenThread = props.onOpenThread;
-  const { warningSuppressionId } = props.notice;
-  const onSuppressCodexWarning = props.onSuppressCodexWarning;
-  const suppressWarning = props.notice.skillQuestionsWarning
-    ? props.onSuppressSkillQuestionsWarning
-    : warningSuppressionId && onSuppressCodexWarning
-      ? () => onSuppressCodexWarning(warningSuppressionId)
-      : undefined;
-  const closeNotice = (): void => {
-    if (!suppressOnDismiss || !suppressWarning) {
-      dismissNotice();
-      return;
-    }
-    setSuppressionSaving(true);
-    setSuppressionError(false);
-    void suppressWarning().then(
-      (saved) => {
-        setSuppressionSaving(false);
-        if (saved) dismissNotice();
-        else setSuppressionError(true);
-      },
-      () => {
-        setSuppressionSaving(false);
-        setSuppressionError(true);
-      },
-    );
-  };
 
   return (
-    <aside
-      ref={props.noticeRef}
+    <div
+      ref={setCardRef}
       className="app-notice-toast"
-      data-navigable={props.navigation ? "true" : undefined}
+      data-navigable={navigation ? "true" : undefined}
+      data-fixed-shape={fixedShape ? "true" : undefined}
       // The stack holds several notices at once — a durable backend warning
       // sits here for the whole run on a machine with no agent installed — so
       // a spec that wants one of them needs to say which. See "E2E Locator
@@ -284,12 +436,23 @@ export function AppNoticeToast(props: {
       data-tone={props.notice.tone ?? "neutral"}
       role="status"
       aria-live="polite"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      // Clicking the checkbox can leave it focused after the pointer exits.
+      // Only keyboard focus holds the countdown independently of hover.
+      onPointerDownCapture={() => {
+        pointerInitiated.current = true;
+        setKeyboardFocused(false);
+      }}
+      onFocus={(event) => setKeyboardFocused(!pointerInitiated.current || event.target.matches(":focus-visible"))}
+      onKeyDownCapture={() => {
+        pointerInitiated.current = false;
+        setKeyboardFocused(true);
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          setPaused(false);
+          pointerInitiated.current = false;
+          setKeyboardFocused(false);
           props.onFocusLeave?.();
         }
       }}
@@ -300,15 +463,29 @@ export function AppNoticeToast(props: {
           aria-hidden="true"
           ref={pulsing ? statusPulseRef : undefined}
         />
-        <p className="app-notice-toast__title">{props.notice.title}</p>
+        <p className="app-notice-toast__title">{minimized ? props.notice.minimize?.title : display(props.notice.title)}</p>
         <div className="app-notice-toast__actions">
+          {props.notice.minimize ? (
+            <button
+              className="app-notice-toast__icon-button"
+              type="button"
+              aria-expanded={!minimized}
+              aria-label={minimized ? "Expand notice" : "Minimize notice"}
+              title={minimized ? "Expand notice" : "Minimize notice"}
+              onClick={props.notice.minimize.onToggle}
+            >
+              {minimized
+                ? <ChevronUpIcon size={13} aria-hidden="true" />
+                : <ChevronDownIcon size={13} aria-hidden="true" />}
+            </button>
+          ) : null}
           <button
             className="app-notice-toast__icon-button"
             type="button"
             aria-label="Copy notice"
             title="Copy notice"
             onClick={() => {
-              void copyTextAsCodeBlock(copyValue, props.desktopApi);
+              void copyTextAsCodeBlock(copyValue(), props.desktopApi);
             }}
           >
             <CopyIcon size={13} aria-hidden="true" />
@@ -319,46 +496,90 @@ export function AppNoticeToast(props: {
             aria-label={props.notice.dismissLabel ?? "Dismiss notice"}
             title={props.notice.dismissLabel ?? "Dismiss notice"}
             disabled={suppressionSaving}
-            onClick={closeNotice}
+            onClick={() => closeNotice(dismissNotice)}
           >
             <CloseIcon size={13} aria-hidden="true" />
           </button>
         </div>
       </div>
-      <div className="app-notice-toast__content">
-        {props.notice.status ? (
+      {minimized ? null : <div className="app-notice-toast__content">
+        {fixedShape?.texts ? null : fixedShape ? (
+          // One line, whichever the notice is reporting: a status replaces
+          // the message rather than adding a row above it.
           <p
-            className="app-notice-toast__status"
-            data-state={props.notice.status.state}
+            className="app-notice-toast__message tooltip-target"
+            data-state={props.notice.status?.state}
+            onPointerOver={nameCutText}
           >
-            {props.notice.status.label}
+            {statusLabel ?? message}
           </p>
+        ) : (
+          <>
+            {props.notice.status ? (
+              <p
+                className="app-notice-toast__status"
+                data-state={props.notice.status.state}
+              >
+                {statusLabel}
+              </p>
+            ) : null}
+            <p className="app-notice-toast__message">{message}</p>
+          </>
+        )}
+        {!threadChip && props.notice.detail ? (
+          <p className="app-notice-toast__detail">{display(props.notice.detail)}</p>
         ) : null}
-        <p className="app-notice-toast__message">{props.notice.messageContent ?? props.notice.message}</p>
-        {props.notice.threadLink && onOpenThread ? (
+        {threadChip || pullRequest ? (
           <div className="app-notice-toast__thread-link">
-            <ThreadChip
-              contextMenuClassName="app-notice-toast__thread-menu"
-              fallbackLabel={props.notice.detail}
-              link={props.notice.threadLink}
-              onOpen={(link) => {
-                reportToastHistory(notice, "action-invoked");
-                onOpenThread(link);
-              }}
-            />
+            {threadChip ? (
+              <ThreadChip
+                contextMenuClassName="app-notice-toast__thread-menu"
+                fallbackLabel={props.notice.detail}
+                link={threadChip.link}
+                onOpen={(link) => {
+                  reportToastHistory(notice, "action-invoked");
+                  threadChip.onOpen(link);
+                }}
+              />
+            ) : null}
+            {pullRequest ? <PullRequestLinkChip pr={pullRequest} /> : null}
           </div>
-        ) : props.notice.detail ? (
-          <p className="app-notice-toast__detail">{props.notice.detail}</p>
         ) : null}
-        {facts.length > 0 ? (
-          <dl className="app-notice-toast__facts">
+        {facts.length > 0 || fixedShape ? (
+          <dl
+            className="app-notice-toast__facts"
+            style={fixedShape
+              ? { "--app-notice-fact-rows": fixedShape.factRows } as CSSProperties
+              : undefined}
+          >
             {facts.map((fact) => (
               <div key={fact.label} className="app-notice-toast__fact">
                 <dt>{fact.label}</dt>
-                <dd>{fact.value}</dd>
+                {fixedShape
+                  ? <dd className="tooltip-target" onPointerOver={nameCutText}>{display(fact.value)}</dd>
+                  : <dd>{display(fact.value)}</dd>}
               </div>
             ))}
           </dl>
+        ) : null}
+        {fixedShape?.texts ? (
+          // Below the facts, the text sits beside the buttons it describes,
+          // and the room a shorter text leaves falls above the footer.
+          // Invisible copies of each text the notice can show hold the block
+          // at the tallest one's height. Their text is generated content, so
+          // it is neither read aloud nor found by a text search.
+          <div className="app-notice-toast__text-slot">
+            {[...new Set(fixedShape.texts)].map((text) => (
+              <span key={text} className="app-notice-toast__text-sizer" aria-hidden="true" data-text={text} />
+            ))}
+            <p
+              className="app-notice-toast__message tooltip-target"
+              data-state={props.notice.status?.state}
+              onPointerOver={nameCutText}
+            >
+              {statusLabel ?? message}
+            </p>
+          </div>
         ) : null}
         {suppressWarning ? (
           <>
@@ -381,35 +602,35 @@ export function AppNoticeToast(props: {
             ) : null}
           </>
         ) : null}
-      </div>
+      </div>}
       {props.notice.body || props.children ? (
         <div className="app-notice-toast__body">{props.notice.body}{props.children}</div>
       ) : null}
-      {props.navigation || customActions.length > 0 ? (
+      {navigation || customActions.length > 0 ? (
         <div className="app-notice-toast__footer">
-          {props.navigation ? (
+          {navigation ? (
             <nav
               className="app-notice-toast__navigation"
-              aria-label="Durable notices"
+              aria-label={navigation.label ?? "Durable notices"}
             >
               <button
                 className="app-notice-toast__icon-button"
                 type="button"
                 aria-label="Previous notice"
-                disabled={!props.navigation.onPrevious}
-                onClick={props.navigation.onPrevious}
+                disabled={!navigation.onPrevious}
+                onClick={navigation.onPrevious}
               >
                 <ChevronLeftIcon size={13} aria-hidden="true" />
               </button>
               <span className="app-notice-toast__position">
-                {props.navigation.current} of {props.navigation.total}
+                {navigation.current} of {navigation.total}
               </span>
               <button
                 className="app-notice-toast__icon-button"
                 type="button"
                 aria-label="Next notice"
-                disabled={!props.navigation.onNext}
-                onClick={props.navigation.onNext}
+                disabled={!navigation.onNext}
+                onClick={navigation.onNext}
               >
                 <ChevronRightIcon size={13} aria-hidden="true" />
               </button>
@@ -426,6 +647,7 @@ export function AppNoticeToast(props: {
                   label={action.label}
                   menuLabel={action.menu.label}
                   entries={recordMenuActions(action.menu.entries, recordAction)}
+                  disabled={action.disabled}
                   onClick={recordAction(action.onClick)}
                 />
               ) : (
@@ -433,18 +655,26 @@ export function AppNoticeToast(props: {
                   key={`${noticeId}:${action.label}`}
                   className={`button button--${action.tone ?? "secondary"} app-notice-toast__button`}
                   type="button"
+                  disabled={action.disabled}
                   onClick={recordAction(action.onClick)}
                 >
-                  {action.label}
+                  {action.labels ? (
+                    <span className="app-notice-toast__label-slot">
+                      {[...new Set(action.labels)].map((label) => (
+                        <span key={label} className="app-notice-toast__label-sizer" aria-hidden="true" data-text={label} />
+                      ))}
+                      <span>{action.label}</span>
+                    </span>
+                  ) : action.label}
                 </button>
               ))}
-              {props.navigation?.dismissAll ? (
+              {navigation?.dismissAll ? (
                 <button
                   className="button app-notice-toast__button app-notice-toast__dismiss-all"
                   type="button"
-                  aria-label={`${dismissAllText} ${props.navigation.dismissAll.label}`}
-                  title={`${dismissAllText} ${props.navigation.dismissAll.label}`}
-                  onClick={props.navigation.dismissAll.onDismiss}
+                  aria-label={`${dismissAllText} ${navigation.dismissAll.label}`}
+                  title={`${dismissAllText} ${navigation.dismissAll.label}`}
+                  onClick={navigation.dismissAll.onDismiss}
                 >
                   {dismissAllText}
                 </button>
@@ -455,13 +685,16 @@ export function AppNoticeToast(props: {
       ) : null}
       {autoDismiss ? (
         <span
-          // A new notice in this slot drains a new bar.
-          key={noticeId}
+          // A new notice in this slot, or a new countdown length, drains a new bar.
+          key={countdownKey}
           className="app-notice-toast__timer"
           aria-hidden="true"
           data-paused={countdownHeld ? "true" : undefined}
+          style={autoDismissMs === AUTO_DISMISS_MS
+            ? undefined
+            : { animationDuration: `${autoDismissMs}ms` }}
         />
       ) : null}
-    </aside>
+    </div>
   );
 }

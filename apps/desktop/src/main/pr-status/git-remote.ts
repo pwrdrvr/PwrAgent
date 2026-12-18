@@ -1,10 +1,11 @@
-import { FORGE_PRODUCTS, forgeKindForRemoteHost, type ForgeKind } from "@pwragent/shared/forge-product";
+import { FORGE_PRODUCTS, type ForgeKind } from "@pwragent/shared/forge-product";
 import { isWindowsFilesystemPath } from "@pwragent/shared/path-display";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { GitReadCache } from "../git-info/read-cache";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { parseGitRemoteConfiguration, type GitRemote, type GitRemoteConfiguration } from "./git-remote-config";
 import { canReadSingleBranchOrigin } from "./pr-config-observation";
 import { PR_METADATA_PRIORITY, runPrMetadataGit, runPrMetadataProcess, SharedPrMetadataRead, type PrMetadataDemand } from "./pr-metadata-process";
@@ -45,6 +46,42 @@ export type GitHubRepoRef = {
 export function parseGitHubRemote(remoteUrl: string): GitHubRepoRef | undefined {
   const repo = parseForgeRemote(remoteUrl);
   return repo && !repo.owner.includes("/") ? repo : undefined;
+}
+
+/** Memoize OpenSSH host expansions for the lifetime of one fleet scan or batch.
+ * A later scan starts a fresh resolver so OpenSSH Include/Match rules are re-evaluated. */
+export function createScopedSshResolver(
+  resolve: SshResolver = defaultResolveSshHostname,
+): SshResolver {
+  const cache = new Map<string, Promise<string | undefined>>();
+  return (host, demand) => {
+    let pending = cache.get(host);
+    if (!pending) {
+      pending = resolveSshHostInFlight(host, resolve, demand ?? {});
+      cache.set(host, pending);
+    }
+    return pending;
+  };
+}
+
+/** Resolve a selected fetch URL without joining an older discovery sample. */
+export async function resolveGitHubFetchUrl(
+  url: string, resolve: SshResolver = defaultResolveSshHostname,
+): Promise<GitHubRepoRef | undefined> {
+  const repo = parseGitHubRemote(url);
+  return repo ? await resolveForgeRemoteUrl(url, resolve) : undefined;
+}
+
+/** Resolve the effective SSH hostname for a single forge remote URL. */
+export async function resolveForgeRemoteUrl(
+  url: string, resolve: SshResolver = defaultResolveSshHostname,
+): Promise<GitHubRepoRef | undefined> {
+  const repo = parseForgeRemote(url);
+  const host = readSshHost(url);
+  if (!repo || !host) return repo;
+  if (!/^[\w][\w.-]*$/.test(host)) return undefined;
+  const hostname = await resolveSshHostInFlight(host, resolve, {});
+  return hostname ? { ...repo, host: hostname.toLowerCase() } : undefined;
 }
 
 export function parseForgeRemote(remoteUrl: string): GitHubRepoRef | undefined {
@@ -187,17 +224,44 @@ export async function resolveGitHubRepoForDirectory(
   return observation.value.find((remote) => remote.name === "origin")?.repo;
 }
 
-/** Resolve a GitHub.com action target from one current sample of the checkout. */
+/** Read only the effective origin URL. Admission has no use for secondary remotes or cached inventory. */
+export async function readCurrentGitHubOrigin(cwd: string): Promise<GitHubRepoRef | undefined> {
+  const demand = { priority: () => PR_METADATA_PRIORITY.selected };
+  const response = await runPrMetadataGit(cwd, ["remote", "get-url", "--", "origin"], {
+    purpose: "pr-remotes", env: buildPwrAgentChildProcessEnv(process.env), timeout: GIT_REMOTE_TIMEOUT_MS, maxBuffer: 16 * 1024,
+  }, demand).catch(() => undefined);
+  if (!response) return;
+  const url = response.stdout.trim();
+  const repo = parseGitHubRemote(url);
+  if (!repo) return;
+  const sshHost = readSshHost(url);
+  const host = sshHost ? (await resolveSshHostInFlight(sshHost, defaultResolveSshHostname, demand))?.toLowerCase() : repo.host;
+  if (!host) return;
+  const resolvedHost = sshHost && host === "ssh.github.com" ? "github.com" : host;
+  const registry = getForgeHostRegistry();
+  if (registry.resolveHostKind(resolvedHost) === "github" && registry.isHostEnabled("github", resolvedHost)) {
+    return { ...repo, host: resolvedHost };
+  }
+}
+
+/** Resolve a GitHub action target from one current sample of the checkout. */
 export async function resolveGitHubRepoForCheckoutAction(cwd: string): Promise<GitHubRepoRef | undefined> {
   // Sample independently of discovery, which may already have read the old URLs.
   const { observation } = await loadParsedGitRemotes(cwd, { fresh: true }, {
     priority: () => PR_METADATA_PRIORITY.selected,
   });
+  const registry = getForgeHostRegistry();
   const origin = observation.value.find((remote) => remote.name === "origin")?.repo;
-  if (origin?.host === "github.com" && !origin.owner.includes("/")) return origin;
+  if (
+    origin
+    && registry.resolveHostKind(origin.host) === "github"
+    && registry.isHostEnabled("github", origin.host)
+    && !origin.owner.includes("/")
+  ) {
+    return origin;
+  }
 
-  const repos = collectForgeRepositories(observation.value, "github")
-    .filter((repo) => repo.host === "github.com");
+  const repos = collectForgeRepositories(observation.value, "github");
   return repos.length === 1 ? repos[0] : undefined;
 }
 
@@ -399,16 +463,44 @@ function sameRemoteUrls(left: GitRemote[], right: GitRemote[]): boolean {
 }
 
 function collectForgeRepositories(remotes: ParsedGitRemote[], kind?: ForgeKind): GitHubRepoRef[] {
+  const registry = getForgeHostRegistry();
   const repos = new Map<string, GitHubRepoRef>();
   for (const { repo } of remotes) {
     if (!repo) continue;
-    const matched = forgeKindForRemoteHost(repo.host);
+    const matched = registry.resolveHostKind(repo.host);
     if (!matched || (kind !== undefined && matched !== kind)) continue;
+    if (!registry.isHostEnabled(matched, repo.host)) continue;
     if (!FORGE_PRODUCTS[matched].nestedNamespaces && repo.owner.includes("/")) continue;
     const key = `${repo.host}/${repo.owner}/${repo.repo}`.toLowerCase();
     if (!repos.has(key)) repos.set(key, repo);
   }
   return [...repos.values()];
+}
+
+export type NamedForgeRemote = { name: string; provider: ForgeKind; repo: GitHubRepoRef };
+
+/**
+ * Each fetch remote that names an enabled forge repository, in Git's order,
+ * with its remote name kept so callers can tell `origin` from `upstream`.
+ * SSH aliases are already expanded to the forge host.
+ */
+export async function readNamedForgeRemotesForDirectory(
+  cwd: string,
+  options: ResolveGitHubRepoOptions = {},
+): Promise<NamedForgeRemote[]> {
+  const registry = getForgeHostRegistry();
+  const observation = await readParsedGitRemotes(cwd, options);
+  return observation.value.flatMap(({ name, url, repo: parsed }) => {
+    if (!parsed) return [];
+    // GitHub's SSH-over-443 endpoint names the same repositories as github.com.
+    const repo = parsed.host === "ssh.github.com" && readSshHost(url)
+      ? { ...parsed, host: "github.com" }
+      : parsed;
+    const provider = registry.resolveHostKind(repo.host);
+    if (!provider || !registry.isHostEnabled(provider, repo.host)) return [];
+    if (!FORGE_PRODUCTS[provider].nestedNamespaces && repo.owner.includes("/")) return [];
+    return [{ name, provider, repo }];
+  });
 }
 
 /** Unclassified hosts require explicit product evidence from the caller. */
@@ -427,17 +519,23 @@ export function parseGitFetchRemotes(output: string): GitRemote[] {
 }
 
 export function readGitHubFetchRemotes(remotes: GitRemote[]): Array<{ name: string; repo: GitHubRepoRef }> {
+  const registry = getForgeHostRegistry();
   return remotes.flatMap(({ name, url }) => {
     const repo = parseGitHubRemote(url);
     if (!repo) return [];
-    if (repo.host === "github.com") return [{ name, repo }];
+    if (registry.resolveHostKind(repo.host) === "github" && registry.isHostEnabled("github", repo.host)) {
+      return [{ name, repo }];
+    }
     const host = readSshHost(url);
-    if (!host || !/^[\w][\w.-]*$/.test(host) || forgeKindForRemoteHost(repo.host)) return [];
+    if (!host || !/^[\w][\w.-]*$/.test(host) || registry.resolveHostKind(repo.host)) return [];
     const hostname = repo.host === "ssh.github.com" ? repo.host
       : fetchRemoteSshHosts.readInBackground(host, () => resolveSshHostInFlight(host, defaultResolveSshHostname, {}))
         ?.toLowerCase();
-    return hostname === "github.com" || hostname === "ssh.github.com"
-      ? [{ name, repo: { ...repo, host: "github.com" } }] : [];
+    if (!hostname) return [];
+    const resolvedHost = hostname === "ssh.github.com" ? "github.com" : hostname;
+    return registry.resolveHostKind(resolvedHost) === "github" && registry.isHostEnabled("github", resolvedHost)
+      ? [{ name, repo: { ...repo, host: resolvedHost } }]
+      : [];
   });
 }
 

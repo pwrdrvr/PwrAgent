@@ -132,8 +132,9 @@ vi.mock("../shell/primary-main-window", () => ({
   primaryMainWindowWebContents: vi.fn(() => undefined),
 }));
 
+const dialogInfo = vi.hoisted(() => vi.fn());
 vi.mock("../log", () => ({
-  getMainLogger: () => ({ info: vi.fn(), warn: vi.fn() }),
+  getMainLogger: () => ({ info: dialogInfo, warn: vi.fn() }),
 }));
 
 vi.mock("../shell/ipc/integrated-terminal", () => ({
@@ -169,6 +170,18 @@ import {
   showQuitConfirmationDialog,
   type QuitBlockerItem,
 } from "../shell/quit-confirmation-dialog";
+
+it("settles the decision and releases the dialog when timing diagnostics throw", async () => {
+  const pending = showQuitConfirmationDialog({
+    countdownSeconds: 10, inProgressThreadCount: 1, terminalSessionCount: 0,
+  });
+  const window = dialogWindows.at(-1)!;
+  dialogInfo.mockImplementationOnce(() => { throw new Error("log unavailable"); });
+  sendDialogAction(window, "manual-confirm");
+  await expect(pending).resolves.toBe("manual-confirm");
+  expect(window.closed).toBe(1);
+  expect(focusActiveQuitConfirmationDialog()).toBe(false);
+});
 
 it("announces the actual scaled deadline and reports countdown pauses", async () => {
   vi.useFakeTimers();

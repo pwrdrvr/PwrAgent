@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from "react";
+import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import {
   formatFederationPeerDisplayLabel,
   formatFederationPeerShortDisplayLabel,
@@ -14,7 +15,7 @@ export function federationLocalDisplayLabel(health: FederationHealthStatus | und
   });
 }
 
-type FederationInstanceNames = { label: string; fullLabel: string };
+type FederationInstanceNames = { label: string; fullLabel: string; icon?: CelestialIconId };
 
 const FederationDisplayLabels = createContext<
   ReadonlyMap<string, FederationInstanceNames> | undefined
@@ -32,11 +33,19 @@ export function FederationDisplayLabelsProvider(props: {
     const health = props.health;
     if (!health) return undefined;
     const local = health.localLabel
-      ? { label: health.localLabel, profileName: health.localProfileName, shortLabel: health.localShortLabel }
+      ? {
+          label: health.localLabel,
+          profileName: health.localProfileName,
+          shortLabel: health.localShortLabel,
+          celestialIcon: health.localCelestialIcon,
+        }
       : undefined;
-    const names = (peer: Parameters<typeof formatFederationPeerShortDisplayLabel>[0]): FederationInstanceNames => ({
+    const names = (peer: Parameters<typeof formatFederationPeerShortDisplayLabel>[0] & {
+      celestialIcon?: CelestialIconId;
+    }): FederationInstanceNames => ({
       label: formatFederationPeerShortDisplayLabel(peer),
       fullLabel: formatFederationPeerDisplayLabel(peer),
+      icon: peer.celestialIcon,
     });
     return new Map([
       ...(local && health.instanceId ? [[health.instanceId, names(local)] as const] : []),
@@ -69,4 +78,17 @@ export function useFederationInstanceNameLookup(): (
       labels?.get(instanceId) ?? { label: fallback, fullLabel: fallback },
     [labels],
   );
+}
+
+/** Older peers and nested failures can still send routing IDs in plain
+ * text. Resolve them at display time, preserving the original for Copy. */
+export function useFederationErrorText() {
+  const lookup = useFederationInstanceNameLookup();
+  return useCallback((message: string) => message.replace(
+    /\bpwr_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/gi,
+    (id) => {
+      const name = lookup(id, "Unknown peer").label;
+      return name === id ? "Unknown peer" : name;
+    },
+  ), [lookup]);
 }

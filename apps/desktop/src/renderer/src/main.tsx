@@ -2,6 +2,7 @@ import React, { Suspense, lazy, type ReactElement } from "react";
 import ReactDOM from "react-dom/client";
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -12,7 +13,11 @@ import { RendererErrorBoundary } from "./features/diagnostics/RendererErrorBound
 import { DataTooltipLayer } from "./lib/DataTooltipLayer";
 import { ImageGalleryLayer } from "./features/thread-detail/ImageGalleryLayer";
 import { RendererRecoveryStateProvider } from "./lib/RendererRecoveryState";
-import { applyAppearanceAttributes, resolveTheme } from "./lib/appearance";
+import {
+  applyAppearanceAttributes,
+  applyFontAttributes,
+  resolveTheme,
+} from "./lib/appearance";
 import { installDevPerformancePruning } from "./lib/dev-performance-pruning";
 import { installGlobalRendererErrorHandlers } from "./lib/renderer-error-reporting";
 import { mountRendererRoot } from "./lib/renderer-root";
@@ -51,6 +56,7 @@ const desktopApi = (
           sidebarTextSize: DesktopTextSize;
           transcriptTextSize: DesktopTextSize;
           calmMotion?: boolean;
+          fonts?: DesktopAppearanceFonts;
         }) => void,
       ) => () => void;
       onWindowFullscreen?: (
@@ -71,12 +77,13 @@ if (desktopApi?.platform) {
   document.documentElement.dataset.platform = desktopApi.platform;
 }
 
-// Linux gives a frameless window no edge of its own to be told apart from
-// whatever sits behind it, so app.css paints one — and has to know when the
+// No platform gives our dark windows an edge that survives one window over
+// another — Linux draws none, and the Windows and macOS outlines vanish against
+// our near-black surfaces — so app.css paints one, and has to know when the
 // window is maximized and there is no edge left to draw. Every window kind
-// starts this, the same way every one of them stamps the platform above: the
-// auxiliary windows paint no strip of ours but get the same hairline.
-// No-ops off Linux.
+// starts this, the same way every one of them stamps the platform above: both
+// the main shell and the auxiliary windows share the hairline and Linux
+// maximize-glyph sync.
 startWindowFrameSync(desktopApi?.platform);
 const unsubscribeAppearance = desktopApi?.onAppearanceChanged?.(
   (appearance) => {
@@ -89,6 +96,9 @@ const unsubscribeAppearance = desktopApi?.onAppearanceChanged?.(
       appearance.transcriptTextSize,
       appearance.calmMotion === true,
     );
+    if (appearance.fonts) {
+      applyFontAttributes(appearance.fonts);
+    }
   },
 );
 
@@ -181,6 +191,9 @@ const AutomationRunWindow = lazy(async () => ({
 const ResourcesWindow = lazy(async () => ({
   default: (await import("./features/resources/ResourcesWindow")).ResourcesWindow,
 }));
+const FactoryWindow = lazy(async () => ({
+  default: (await import("./features/factory/FactoryWindow")).FactoryWindow,
+}));
 const StarMapWindow = lazy(async () => ({
   default: (await import("./features/star-map/StarMapWindow")).StarMapWindow,
 }));
@@ -263,6 +276,10 @@ const routes: Array<{
   {
     match: (hash) => hash === "resources" || hash.startsWith("resources/"),
     render: () => <ResourcesWindow />,
+  },
+  {
+    match: (hash) => hash === "factory",
+    render: () => <FactoryWindow />,
   },
   ...(ResourcesPreviewWindow
     ? [{

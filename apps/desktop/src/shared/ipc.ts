@@ -11,6 +11,12 @@ export const THREAD_SEARCH_PROGRESS_CHANNEL = "thread-search:progress";
 export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
+export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
+export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
+export const FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:reconcile-outpost-model-proxies";
+export const FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL = "federation:set-outpost-model-proxy-placeholder";
+export const FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL = "federation:trigger-outpost-update";
+export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";
 export const FEDERATION_GET_DIAGNOSTICS_CHANNEL = "federation:get-diagnostics";
@@ -23,6 +29,9 @@ export const FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL =
   "federation:handoff-thread-cancel";
 export const FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL =
   "federation:handoff-thread-retry-now";
+/** Stops the source turn a send waits on, and sends a transcript digest instead. */
+export const FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL =
+  "federation:handoff-thread-stop-wait";
 export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
   "federation:handoff-thread-progress";
 /**
@@ -30,6 +39,14 @@ export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
  * it, so the window can tell a cancel from a failure without reading prose.
  */
 export const THREAD_HANDOFF_CANCELLED_MESSAGE = "thread_handoff_cancelled";
+export const FEDERATION_EVACUATION_START_CHANNEL = "federation:evacuation-start";
+export const FEDERATION_EVACUATION_CANCEL_CHANNEL = "federation:evacuation-cancel";
+export const FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL = "federation:evacuation-retry-failed";
+export const FEDERATION_EVACUATION_SNAPSHOT_CHANNEL = "federation:evacuation-snapshot";
+/** Main → this machine's windows: a Move Work to Another Machine run changed. */
+export const FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL = "federation:evacuation-updated";
+/** Main → one main window: open Move Work to Another Machine (the quit dialog, the app menu). */
+export const WINDOW_OPEN_EVACUATION_CHANNEL = "window:open-evacuation";
 export const FEDERATION_PUSH_COMPOSER_FILE_CHANNEL =
   "federation:push-composer-file";
 export const FEDERATION_CANCEL_COMPOSER_FILE_PUSH_CHANNEL =
@@ -43,6 +60,23 @@ export const FEDERATION_TAILSCALE_STATUS_CHANNEL = "federation:tailscale-status"
 export const FEDERATION_CLOUDFLARE_SETUP_CHANNEL = "federation:cloudflare-setup";
 export const FEDERATION_TAILSCALE_CONFIGURE_CHANNEL =
   "federation:tailscale-configure";
+export const FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL =
+  "federation:tailscale-open-link";
+export const FEDERATION_PAIRING_START_CHANNEL = "federation:pairing-start";
+export const FEDERATION_PAIRING_UPDATE_CHANNEL = "federation:pairing-update";
+export const FEDERATION_PAIRING_CANCEL_CHANNEL = "federation:pairing-cancel";
+export const FEDERATION_PAIRING_READ_CHANNEL = "federation:pairing-read";
+export const FEDERATION_PAIRING_EVENT_CHANNEL = "federation:pairing-event";
+export const FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL =
+  "federation:pairing-list-candidates";
+export const FEDERATION_PAIRING_CLAIM_CHANNEL = "federation:pairing-claim";
+export const FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL =
+  "federation:pairing-claim-progress";
+export const FEDERATION_PAIRING_DEEP_LINK_CHANNEL =
+  "federation:pairing-deep-link";
+export const FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL =
+  "federation:pairing-consume-deep-link";
+export const FEDERATION_CHECK_ROUTES_CHANNEL = "federation:check-routes";
 export const FEDERATION_SET_CELESTIAL_ICON_CHANNEL =
   "federation:set-celestial-icon";
 export const FEDERATION_SET_SHORT_NAME_CHANNEL =
@@ -159,12 +193,13 @@ export const THREAD_MAINTENANCE_RUN_CHANGED_EVENT_CHANNEL =
 export const WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL = "window:open-thread-maintenance";
 export const GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL =
   "app-server:github-pr-saml-enforcement";
-export const MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL =
-  "acp:managed-grok-signature-rejected";
 export const MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL =
   "managed-runtime:progress-event";
 export const MANAGED_RUNTIME_PROGRESS_READ_CHANNEL =
   "managed-runtime:progress-read";
+export const CODEX_USER_UPDATE_READ_CHANNEL = "codex-user-update:read";
+export const CODEX_USER_UPDATE_START_CHANNEL = "codex-user-update:start";
+export const CODEX_USER_UPDATE_EVENT_CHANNEL = "codex-user-update:state-event";
 export const GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL =
   "app-server:github-pr-authentication-failure";
 export const GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL =
@@ -199,6 +234,8 @@ export const THREAD_MIGRATION_RETRY_CHANNEL = "thread-migration:retry";
 export const BACKEND_LIST_CHANNEL = "backend:list";
 export const ACP_AGENTS_LIST_CHANNEL = "acp-agents:list";
 export const ANTIGRAVITY_SETUP_CHANNEL = "antigravity:setup";
+export const GROK_SETUP_CHANNEL = "grok:setup";
+export const OPENCODE_SETUP_CHANNEL = "opencode:setup";
 export const ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL =
   "acp-agents:acknowledge-update";
 export const PROVIDER_CATALOG_REFRESH_START_CHANNEL =
@@ -217,12 +254,15 @@ export const AGENT_SUBMIT_THREAD_REPLY_CHANNEL = "agent:submit-thread-reply";
 export const AGENT_READ_QUEUED_TURN_CHANNEL = "agent:read-queued-turn";
 export const AGENT_CANCEL_QUEUED_TURN_CHANNEL = "agent:cancel-queued-turn";
 export const AGENT_RELEASE_QUEUED_TURN_CHANNEL = "agent:release-queued-turn";
+export const AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL = "agent:control-thread-turn-recovery";
 export const AGENT_MOVE_QUEUED_TURN_CHANNEL = "agent:move-queued-turn";
 export const AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL = "agent:set-queued-turn-paused";
 export const SCHEDULED_ACTIONS_LIST_CHANNEL = "scheduled-actions:list";
 export const SCHEDULED_ACTIONS_CREATE_CHANNEL = "scheduled-actions:create";
 export const SCHEDULED_ACTIONS_UPDATE_CHANNEL = "scheduled-actions:update";
 export const SCHEDULED_ACTIONS_CANCEL_CHANNEL = "scheduled-actions:cancel";
+export const AGENT_NOTIFICATIONS_MANAGE_CHANNEL = "agent-notifications:manage";
+export const AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL = "agent-notifications:changed";
 export const SCHEDULED_ACTIONS_SEND_NOW_CHANNEL = "scheduled-actions:send-now";
 export const THREAD_TODOS_LIST_CHANNEL = "thread-todos:list";
 export const THREAD_REVIEWS_LIST_CHANNEL = "thread-reviews:list";
@@ -250,6 +290,11 @@ export const RESEARCH_WINDOW_SELECT_EVENT_CHANNEL = "research:window-select";
 export const RESEARCH_WITHDRAW_CHANNEL = "research:withdraw";
 export const RESEARCH_EVENTS_CHANNEL = "research:events";
 export const RESEARCH_CHANGES_CHANNEL = "research:changes";
+export const RESEARCH_DECISIONS_STATUS_CHANNEL = "research:decisions-status";
+export const RESEARCH_DECISIONS_CHANNEL = "research:decisions";
+export const RESEARCH_DECISION_BATCH_CHANNEL = "research:decision-batch";
+export const RESEARCH_DECISION_BATCH_ACTION_CHANNEL = "research:decision-batch-action";
+export const RESEARCH_DECISION_OPEN_RESULTS_CHANNEL = "research:decision-open-results";
 export const DECISIONS_RAIL_SNAPSHOT_CHANNEL = "decisions-rail:snapshot";
 /** The strip above the composer: a thread's running and error-stopped batches, from memory. */
 export const DECISIONS_RAIL_ACTIVE_CHANNEL = "decisions-rail:active";
@@ -264,6 +309,7 @@ export const THREAD_REVIEWS_READ_AUTO_FIX_CHANNEL = "thread-reviews:read-auto-fi
 /** Don't auto-fix: turns Auto-fix off for one running review. */
 export const THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL = "thread-reviews:disarm-auto-fix";
 export const THREAD_TODOS_RESOLVE_CHANNEL = "thread-todos:resolve";
+export const THREAD_TODOS_RESOLVE_BATCH_CHANNEL = "thread-todos:resolve-batch";
 export const THREAD_TODOS_RUN_ACTION_CHANNEL = "thread-todos:run-action";
 export const THREAD_TODOS_LIST_PROJECTS_CHANNEL = "thread-todos:list-projects";
 export const THREAD_TODOS_SET_PROJECT_CHANNEL = "thread-todos:set-project";
@@ -302,27 +348,31 @@ export const OPERATOR_REQUESTS_CHANGED_EVENT_CHANNEL = "operator-requests:change
 export const AGENT_START_REVIEW_CHANNEL = "agent:start-review";
 export const AGENT_COMPACT_THREAD_CHANNEL = "agent:compact-thread";
 export const AGENT_CONTROL_THREAD_GOAL_CHANNEL = "agent:control-thread-goal";
+export const AGENT_READ_MCP_APP_CHANNEL = "agent:read-mcp-app";
+export const AGENT_CALL_MCP_APP_TOOL_CHANNEL = "agent:call-mcp-app-tool";
 export const AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL =
   "agent:list-thread-mcp-servers";
 export const AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL =
   "agent:reload-codex-mcp-config";
 export const CODEX_MCP_SERVERS_LIST_CHANNEL = "codex-mcp-servers:list";
 export const CODEX_MCP_SERVERS_RELOAD_CHANNEL = "codex-mcp-servers:reload";
+export const CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL = "codex-mcp-server:thread-sign-in";
 export const CODEX_MCP_SERVER_LOGIN_CHANNEL = "codex-mcp-server:login";
 export const CODEX_MCP_SERVER_REMOVE_CHANNEL = "codex-mcp-server:remove";
 export const AGENT_INTERRUPT_TURN_CHANNEL = "agent:interrupt-turn";
+export const AGENT_STOP_THREAD_CHANNEL = "agent:stop-thread";
 export const AGENT_STOP_SUB_AGENT_CHANNEL = "agent:stop-sub-agent";
 export const AGENT_DISMISS_FAILED_SUB_AGENTS_CHANNEL = "agent:dismiss-failed-sub-agents";
 export const AGENT_STEER_TURN_CHANNEL = "agent:steer-turn";
 export const AGENT_REWIND_THREAD_CHANNEL = "agent:rewind-thread";
 export const AGENT_PREVIEW_THREAD_REWIND_CHANNEL = "agent:preview-thread-rewind";
 export const AGENT_UNDO_THREAD_REWIND_CHANNEL = "agent:undo-thread-rewind";
+export const AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL = "agent:is-claude-resume-session-missing";
 export const AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL =
   "agent:continue-claude-thread-in-new-session";
 export const AGENT_SIGN_IN_CLAUDE_CHANNEL = "agent:sign-in-claude";
+export const AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL = "agent:cancel-claude-sign-in";
 export const AGENT_CLAUDE_GATEWAY_CHANNEL = "agent:claude-gateway";
-export const AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL =
-  "agent:configure-grok-workflow-budget";
 export const AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL = "agent:set-thread-execution-mode";
 export const AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL =
   "agent:queue-thread-execution-mode";
@@ -355,6 +405,10 @@ export const AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:run-codex-environment-action";
 export const AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL = "agent:list-background-terminals";
 export const AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL = "agent:terminate-background-terminal";
+export const AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL = "agent:approve-guardian-denied-action";
+export const AGENT_LIST_CODEX_HOOKS_CHANNEL = "agent:list-codex-hooks";
+export const AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:read-token-miser-hook-consent";
+export const AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:decide-token-miser-hook-consent";
 export const AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:stop-codex-environment-action";
 export const AGENT_SET_CODEX_THREAD_ENVIRONMENT_CHANNEL =
@@ -371,6 +425,7 @@ export const AGENT_SUBMIT_SERVER_REQUEST_CHANNEL = "agent:submit-server-request"
 export const AGENT_TRUST_CODEX_PROJECT_CHANNEL = "agent:trust-codex-project";
 export const AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL =
   "agent:latest-codex-config-warning";
+export const AGENT_PLAN_STREAM_CHANNEL = "agent:planStream";
 export const AGENT_EVENT_CHANNEL = "agent:event";
 export const MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL =
   "mcp-connection:pwrsnap-status";
@@ -388,8 +443,6 @@ export const MCP_CONNECTION_PWRGIT_OPEN_CHANNEL =
   "mcp-connection:pwrgit-open";
 export const MCP_CONNECTION_PWRGIT_DOWNLOAD_CHANNEL =
   "mcp-connection:pwrgit-download";
-export const MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL =
-  "mcp-connection:sandboxer-open";
 export const PWRSUITE_INSTALLER_READ_CHANNEL = "pwrsuite-installer:read";
 export const PWRSUITE_INSTALLER_START_CHANNEL = "pwrsuite-installer:start";
 export const PWRSUITE_INSTALLER_CANCEL_CHANNEL = "pwrsuite-installer:cancel";
@@ -400,15 +453,24 @@ export const MCP_CONNECTION_LIST_CHANNEL = "mcp-connection:list";
 export const MCP_CONNECTIONS_CHANGED_EVENT_CHANNEL = "mcp-connections:changed";
 export const MCP_CONNECTION_CREATE_CHANNEL = "mcp-connection:create";
 export const MCP_CONNECTION_AUTHORIZE_CHANNEL = "mcp-connection:authorize";
+export const MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL =
+  "mcp-connection:submit-authorize-callback";
 export const MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL =
   "mcp-connection:cancel-authorize";
 export const MCP_CONNECTION_DISCONNECT_CHANNEL = "mcp-connection:disconnect";
 export const MCP_CONNECTION_REMOVE_CHANNEL = "mcp-connection:remove";
 export const MCP_CONNECTION_UPDATE_CHANNEL = "mcp-connection:update";
 export const MCP_CONNECTION_PROBE_CHANNEL = "mcp-connection:probe";
+export const MCP_CONNECTION_RESOLVE_ICONS_CHANNEL = "mcp-connection:resolve-icons";
 export const MCP_CONNECTION_TEST_STDIO_CHANNEL = "mcp-connection:test-stdio";
 export const MCP_CONNECTION_GITHUB_INSPECT_CHANNEL = "mcp-connection:github-inspect";
 export const MCP_CONNECTION_GITHUB_TEST_CHANNEL = "mcp-connection:github-test";
+export const MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL =
+  "mcp-connection:scan-agent-imports";
+export const MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL =
+  "mcp-connection:copy-agent-import";
+export const MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL =
+  "mcp-connection:copy-agent-imports-batch";
 export const MCP_CONNECTION_SET_ENABLED_CHANNEL =
   "mcp-connection:set-enabled";
 export const MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL =
@@ -417,10 +479,6 @@ export const MCP_CONNECTION_SET_TOOL_APPROVAL_CHANNEL =
   "mcp-connection:set-tool-approval";
 export const MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL =
   "mcp-connection:set-project-tool-approval";
-export const MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL =
-  "mcp-connection:set-sandboxer-transport";
-export const MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL =
-  "mcp-connection:set-sandboxer-cleanup-on-pr-close";
 export const MCP_CONNECTION_BOAT_CONNECT_CHANNEL = "mcp-connection:boat-connect";
 export const MCP_CONNECTION_BOAT_OPEN_CHANNEL = "mcp-connection:boat-open";
 export const MCP_CONNECTION_BOAT_SIGN_IN_CHANNEL = "mcp-connection:boat-sign-in";
@@ -448,6 +506,7 @@ export const MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL =
 export const OWNER_REQUEST_CHANNEL = "owner:request";
 export const NAVIGATION_SNAPSHOT_CHANNEL = "navigation:get-snapshot";
 export const NAVIGATION_QUERY_RELEASE_CHANNEL = "navigation:release-query";
+export const NAVIGATION_PROJECT_PROOF_CHANNEL = "navigation:project-proof";
 export const NAVIGATION_SET_BROWSE_MODE_CHANNEL =
   "navigation:set-browse-mode";
 export const NAVIGATION_SET_RESUME_STATE_CHANNEL = "navigation:set-resume-state";
@@ -473,6 +532,13 @@ export const NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL =
   "navigation:acknowledge-thread-environment-failure";
 export const NAVIGATION_SET_THREAD_PIN_CHANNEL =
   "navigation:set-thread-pin";
+export const NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL = "navigation:undo-thread-placement";
+export const NAVIGATION_SET_THREAD_SETTLED_CHANNEL =
+  "navigation:set-thread-settled";
+export const NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL =
+  "navigation:settle-directory-unpinned";
+export const NAVIGATION_SET_THREAD_SNOOZE_CHANNEL =
+  "navigation:set-thread-snooze";
 export const AGENT_MEMORY_CHANNEL = "agent-memory:access";
 export const AGENT_PRESETS_CHANNEL = "agent-presets:manage";
 export const NAVIGATION_SET_THREAD_AGENT_CHANNEL =
@@ -514,6 +580,10 @@ export const NAVIGATION_SET_DIRECTORY_PIN_CHANNEL =
   "navigation:set-directory-pin";
 export const NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL =
   "navigation:set-project-checkout-group";
+export const NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL =
+  "navigation:preflight-move-project";
+export const NAVIGATION_MOVE_PROJECT_CHANNEL =
+  "navigation:move-project";
 export const NAVIGATION_REORDER_DIRECTORY_PINS_CHANNEL =
   "navigation:reorder-directory-pins";
 export const NAVIGATION_SET_DIRECTORY_THREADS_COLLAPSED_CHANNEL =
@@ -536,6 +606,8 @@ export const NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL =
   "navigation:set-pr-polling-focus";
 export const TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL = "transcript:set-pull-requests";
 export const TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL = "transcript:pull-request-statuses";
+export const TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL = "transcript:set-forge-references";
+export const TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL = "transcript:forge-reference-statuses";
 export const NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL =
   "navigation:probe-pr-polling-after-reconnect";
 export const NAVIGATION_DETACH_THREAD_PR_CHANNEL =
@@ -564,6 +636,11 @@ export const NAVIGATION_READ_WORKTREE_IMAGE_CHANNEL =
   "navigation:read-worktree-image";
 export const WORKTREE_REFLINK_CAPABILITIES_CHANNEL = "worktree-reflink:capabilities";
 export const WORKTREE_REFLINK_RUN_CHANNEL = "worktree-reflink:run";
+export const PROJECT_FORGE_LINKS_READ_CHANNEL = "project-forge-links:read";
+export const THREAD_GIT_SWITCH_BRANCH_CHANNEL = "thread-git:switch-branch";
+export const THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL = "thread-git:read-commit-push-plan";
+export const THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL = "thread-git:draft-commit-message";
+export const THREAD_GIT_COMMIT_AND_PUSH_CHANNEL = "thread-git:commit-and-push";
 export const MESSAGING_GET_PLATFORM_STATUSES_CHANNEL =
   "messaging:get-platform-statuses";
 export const MESSAGING_PLATFORM_STATUS_EVENT_CHANNEL =
@@ -795,6 +872,16 @@ export const NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL =
   "navigation:inspect-pdf-reference-paths";
 export const NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL =
   "navigation:render-composer-pdf-preview";
+/** Cover image for a PDF the owner retained when it was sent in a turn. */
+export const NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL = "navigation:read-transcript-audio";
+export const NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL =
+  "navigation:render-transcript-pdf-cover";
+/** Open a retained sent PDF in the default app; never an arbitrary path. */
+export const NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL =
+  "navigation:open-transcript-pdf";
+/** Bytes of a PDF the owner retained when it was sent, for the Files window. */
+export const NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL =
+  "navigation:read-transcript-pdf";
 /**
  * Recently referenced files for the reference picker's Files tab —
  * `list` reads the persisted most-recent-first list; `record` is a
@@ -820,6 +907,7 @@ export const COMPOSER_DRAFT_CLEAR_CHANNEL = "composer-draft:clear";
 export const COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL =
   "composer-draft:list-candidates";
 export const COMPOSER_DRAFT_LIST_LATEST_CHANNEL = "composer-draft:list-latest";
+export const COMPOSER_DRAFT_LIST_SENT_CHANNEL = "composer-draft:list-sent";
 export const RENDERER_ERROR_REPORT_CHANNEL = "renderer:error-report";
 export const IMAGE_UPLOAD_FALLBACK_CHANNEL = "image-upload:fallback";
 export const TRANSCRIPT_IMAGE_READ_CHANNEL = "transcript-image:read";
@@ -873,6 +961,7 @@ export const WINDOW_OPEN_NEW_THREAD_CHANNEL = "window:open-new-thread";
  * Automations. The renderer's `App` shell switches `mainView` to the named
  * screen. Like Settings, both are in-renderer screens, so main can only ask.
  */
+export const WINDOW_UNDO_THREAD_ACTION_CHANNEL = "window:undo-thread-action";
 export const WINDOW_OPEN_MAIN_VIEW_CHANNEL = "window:open-main-view";
 /** The screens `WINDOW_OPEN_MAIN_VIEW_CHANNEL` can open. */
 export type WindowOpenMainViewRequest = "automations" | "search";
@@ -912,6 +1001,7 @@ export const LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL =
 export const LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL =
   "launchpad-access-notice:dismiss";
 export const SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL = "settings:discover-github-enterprise";
+export const SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL = "settings:discover-forge-hosts";
 export const SETTINGS_READ_CHANNEL = "settings:read";
 export const TOKEN_MISER_READ_USAGE_CHANNEL = "token-miser:read-usage";
 export const SETTINGS_READ_BOOTSTRAP_CHANNEL = "settings:read-bootstrap";
@@ -921,8 +1011,15 @@ export const MESSAGING_SAVE_TELEGRAM_CONNECTION_CHANNEL = "messaging:save-telegr
 export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
   "settings:read-full-access-policy";
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
+export const SETTINGS_MANAGED_EMBEDDINGS_CHANNEL = "settings:managed-embeddings";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
+export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
+export const SETTINGS_API_KEY_UPDATE_CHANNEL = "settings:api-key-update";
+export const SETTINGS_API_KEY_ROTATE_CHANNEL = "settings:api-key-rotate";
+export const SETTINGS_API_KEY_DELETE_CHANNEL = "settings:api-key-delete";
+export const SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL = "settings:api-key-promote-legacy";
+export const SETTINGS_API_KEY_TEST_CHANNEL = "settings:api-key-test";
 export const SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL =
   "settings:set-codex-model-provider-key";
 export const SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL =
@@ -939,6 +1036,8 @@ export const SETTINGS_CREATE_CODEX_AUTH_PROFILE_CHANNEL =
   "settings:create-codex-auth-profile";
 export const SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL =
   "settings:start-codex-auth-profile-login";
+export const SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL =
+  "settings:cancel-codex-auth-profile-login";
 export const SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL =
   "settings:check-codex-auth-profile-status";
 export const SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL =
@@ -959,11 +1058,15 @@ export const SETTINGS_INSPECT_CODE_SIGNATURES_CHANNEL =
   "settings:inspect-code-signatures";
 export const ONBOARDING_COMPLETE_CODEX_BOOTSTRAP_CHANNEL =
   "onboarding:complete-codex-bootstrap";
+export const APPLICATION_WORKSPACE_EXISTS_CHANNEL = "applications:workspace-exists";
 export const APPLICATIONS_READ_CHANNEL = "applications:read";
 export const APPLICATION_OPEN_CHANNEL = "application:open";
 export const PATH_OPEN_CHANNEL = "path:open";
 export const PATH_REVEAL_CHANNEL = "path:reveal";
+export const MARKDOWN_COPY_REVEAL_CHANNEL = "markdown-file:reveal-copy";
+export const MARKDOWN_COPY_SAVE_CHANNEL = "markdown-file:save-copy";
 export const MARKDOWN_FILE_READ_CHANNEL = "markdown-file:read";
+export const PLAN_SAVE_TO_WORKSPACE_CHANNEL = "plan:save-to-workspace";
 export const HTML_PREVIEW_ASSETS_READ_CHANNEL = "html-preview:assets:read";
 export const TRANSCRIPT_FILES_RESOLVE_CHANNEL = "transcript-files:resolve";
 export const MARKDOWN_FILE_VIEWER_OPEN_CHANNEL = "markdown-file-viewer:open";
@@ -1055,6 +1158,17 @@ export const APP_UPDATE_INSTALL_CHANNEL = "app:install-update";
 export const APP_UPDATE_RELEASES_READ_CHANNEL = "app:read-update-releases";
 export const APP_UPDATE_CANCEL_DOWNLOAD_CHANNEL =
   "app:cancel-update-download";
+/** Renderer → main: stop waiting for the system package manager before a
+ *  Linux update install asks for a password. */
+export const APP_UPDATE_CANCEL_INSTALL_CHANNEL = "app:cancel-update-install";
+/** Main → renderer push: `AppUpdateInstallProgress | null` while a Linux
+ *  package install runs after Restart. */
+export const APP_UPDATE_INSTALL_PROGRESS_EVENT_CHANNEL =
+  "app:update-install-progress-event";
+/** Renderer → main: the install progress now, for a window that mounts
+ *  after the install started. */
+export const APP_UPDATE_INSTALL_PROGRESS_READ_CHANNEL =
+  "app:read-update-install-progress";
 export const PROFILES_LIST_CHANNEL = "profiles:list";
 export const PROFILES_OPEN_CHANNEL = "profiles:open";
 export const PROFILES_CREATE_CHANNEL = "profiles:create";
@@ -1065,6 +1179,8 @@ export const PROFILES_REORDER_CHANNEL = "profiles:reorder";
 export const PROFILES_SET_MENU_VISIBILITY_CHANNEL = "profiles:set-menu-visibility";
 export const PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL =
   "profiles:graduate-bootstrap-config";
+export const PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL =
+  "profiles:activate-graduated-bootstrap";
 export const APP_GET_BOOT_INFO_CHANNEL = "app:get-boot-info";
 export const APP_QUIT_CHANNEL = "app:quit";
 export const QUIT_BLOCKERS_READ_CHANNEL = "quit-blockers:read";
@@ -1090,7 +1206,38 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
+export const WORKFLOW_CHANNEL = "app-server:workflow";
+export const DREAMING_CHANNEL = "usage-activity:dreaming";
+export const DREAMING_SCHEDULE_CHANNEL = "usage-activity:dreamingSchedule";
+export const AUTOMATION_SAVINGS_CHANNEL = "usage-activity:automationSavings";
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
+export const FACTORY_MERGE_PR_CHANNEL = "factory:mergeFactoryPullRequest";
+export const FACTORY_LIST_SNOOZES_CHANNEL = "factory:list-snoozes";
+export const FACTORY_SNOOZE_PR_CHANNEL = "factory:snooze-pr";
+export const FACTORY_UNSNOOZE_PR_CHANNEL = "factory:unsnooze-pr";
+export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
+export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
+export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
+export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
+export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
+/**
+ * Factory window → main: open a Settings section in the main window. A tracker
+ * request connects that tracker and holds Factory's place; a destination
+ * request (Director voice) opens its section with no way back.
+ */
+export const FACTORY_OPEN_SETTINGS_CHANNEL = "factory:openSettings";
+/** Main window → main: the Factory place the Settings "Back to Factory" bar returns to, if any. */
+export const FACTORY_READ_SETTINGS_RETURN_CHANNEL = "factory:readSettingsReturn";
+/** Main window → main: return to Factory (`true`) or forget the way back (`false`). */
+export const FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL = "factory:completeSettingsReturn";
+/** Factory window → main: the place to restore after a Settings detour, exactly once. */
+export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestore";
+/** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
+export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
+export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
+export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
+export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
+export const FACTORY_UI_COMMAND_RESULT_CHANNEL = "factory:uiCommandResult";
 
 /** Stored pricing totals for a thread and every sub-thread under it. */
 export const THREAD_FAMILY_PRICING_READ_CHANNEL = "pricing:readThreadFamilyPricing";
@@ -1111,6 +1258,15 @@ export const KEYBINDINGS_READ_CHANNEL = "keybindings:read";
 export const KEYBINDINGS_WRITE_CHANNEL = "keybindings:write";
 export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 
+// Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
+// operator's prompts for a project plus the project's `.agents/prompts`;
+// `save` writes one of the operator's own.
+export const FACTORY_PROMPT_CHANNEL = "factory:prompt";
+export const FACTORY_ROUTING_CHANNEL = "factory:routing";
+export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
+export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
+export const SAVED_PROMPTS_DELETE_CHANNEL = "saved-prompts:delete";
+
 export const INTEGRATED_TERMINAL_RENAME_CHANNEL = "integrated-terminal:rename";
 
 export const NAVIGATION_CONTINUE_THREAD_ENVIRONMENT_STARTUP_CHANNEL =
@@ -1119,3 +1275,20 @@ export const NAVIGATION_CONTINUE_THREAD_ENVIRONMENT_STARTUP_CHANNEL =
 export const THREAD_PULL_REQUEST_READ_MERGE_CHANNEL = "thread-pull-request:read-merge";
 /** Merges one of a local thread's attached PRs from its PR card. */
 export const THREAD_PULL_REQUEST_MERGE_CHANNEL = "thread-pull-request:merge";
+
+export const FACTORY_LANDING_CHANNEL = "factory:landing";
+export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
+export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
+export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
+export const FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL = "factory:linear-scope-options";
+export const FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL = "factory:atlassian-scope-options";
+export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
+export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
+export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
+export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThreadContinuation";
+export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
+export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
+export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
+export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";
+export const FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL = "factory:setPeerAutopilotMode";
+export const FACTORY_SET_REFINERY_HOST_CHANNEL = "factory:setRefineryHost";

@@ -35,7 +35,8 @@ test("Settings offers a staged rendering capture without Developer Mode", async 
     await start.click();
     await expect(pane.getByRole("button", { name: "Cancel Rendering Capture", exact: true })).toBeVisible();
     await expect(start).toBeDisabled();
-    await nav.getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     await expect(nav).toBeHidden();
     // This notice arrives only after the real 5s staging + 10s native capture
     // finishes, without reopening Settings or DevTools during the sample.
@@ -82,7 +83,8 @@ test("Troubleshooting persists the Chromium trace opt-in independently of Start 
     await toggle.click();
     await expect(toggle).toBeChecked();
     await expect(pane.getByText("Not armed", { exact: true })).toBeVisible();
-    await nav.getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     await page.getByRole("button", { name: "Open settings", exact: true }).click();
     await nav.getByRole("button", { name: "Troubleshooting", exact: true }).click();
     await expect(toggle).toBeChecked();

@@ -1,18 +1,30 @@
 import { addAbortListener } from "node:events";
 import { mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { resolveActiveProfileDir, resolveBootstrapProfileDir } from "../profile";
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { resolveActiveProfileDir, resolveActiveProfileName, resolveBootstrapProfileDir } from "../profile";
 import { getAppStateMode } from "../storage/desktop-runtime-storage";
 import { withAntigravityModelCatalog } from "./acp-capability-freshness.js";
 import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
 import { acpAgentLaunchIdentity } from "./acp-launch-descriptor.js";
+import { getAntigravityBillingDetector } from "./antigravity-billing-singleton.js";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
+import type { OpenCodeRuntimeConfig } from "./opencode-provider-config.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
 import { discoverAcpRuntimeCapabilities, type AcpRuntimeDiscoveryResult } from "./acp-runtime-discovery.js";
 
 export type AcpRuntimeCapabilityProbeOptions = {
   /** Cancel this request. A shared probe stays alive for its other callers. */
   signal?: AbortSignal;
   onStage?: (stage: string) => void;
+  baseEnv?: NodeJS.ProcessEnv;
+  resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  enforceOpenCodeRuntimeConfig?: boolean;
+  resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
+  /** Revision of the rows `resolveProviderEnvOverlay` applies, stamped on a successful probe's record. */
+  providerEnvRevision?: string;
 };
 
 type RuntimeDiscoveryOptions = Parameters<typeof discoverAcpRuntimeCapabilities>[1];
@@ -36,20 +48,23 @@ async function untilProbeAborted<T>(result: Promise<T>, signal?: AbortSignal): P
 async function discoverManagedAntigravityCapabilities(
   record: AcpInstalledAgentRecord,
   options: RuntimeDiscoveryOptions,
+  providerEnvRevision?: string,
 ): Promise<AcpRuntimeDiscoveryResult> {
   options.signal?.throwIfAborted();
   // The discovery workspace scopes this to the profile. A replacement
-  // binary or provider configuration gets an independent probe.
+  // binary, provider configuration or set of environment rows gets an
+  // independent probe.
   const key = JSON.stringify([
     options.cwd,
     record.version,
     record.configDependencyFingerprint,
     acpAgentLaunchIdentity(record),
+    providerEnvRevision ?? null,
   ]);
   let active = managedAntigravityProbes.get(key);
   if (active?.controller.signal.aborted) {
     await untilProbeAborted(active.result.catch(() => undefined), options.signal);
-    return await discoverManagedAntigravityCapabilities(record, options);
+    return await discoverManagedAntigravityCapabilities(record, options, providerEnvRevision);
   }
   if (!active) {
     const controller = new AbortController();
@@ -113,15 +128,35 @@ export async function probeAcpRuntimeCapabilities(
   try {
     const discoveryOptions = {
       cwd,
+      ...(options?.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      ...(options?.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
+      ...(options?.resolveOpenCodeRuntimeConfig
+        ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
+      ...(options?.enforceOpenCodeRuntimeConfig
+        ? { enforceOpenCodeRuntimeConfig: true }
+        : {}),
+      ...(options?.resolveProviderEnvOverlay
+        ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
+        : {}),
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onStage ? { onStage: options.onStage } : {}),
     };
-    const discover = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
-      ? discoverManagedAntigravityCapabilities : discoverAcpRuntimeCapabilities;
-    const result = await discover(record, discoveryOptions);
+    const antigravityBillingRevision = record.registryId === "antigravity"
+      ? getAntigravityBillingDetector().getSessionRevision()
+      : undefined;
+    const result = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
+      ? await discoverManagedAntigravityCapabilities(record, discoveryOptions, options?.providerEnvRevision)
+      : await discoverAcpRuntimeCapabilities(record, discoveryOptions);
     options?.signal?.throwIfAborted();
     let capabilities = result.runtimeCapabilities;
+    if (capabilities && record.registryId === "antigravity") {
+      getAntigravityBillingDetector().observeAcpCapabilities(capabilities, {
+        commandIdentity: record.launchDescriptor?.command ?? record.activeCommand,
+        expectedSessionRevision: antigravityBillingRevision,
+      });
+    }
     if (capabilities && record.registryId === "antigravity" && record.runtimeCapabilities?.status === "stale") {
       // A sparse response can describe the protocol without answering the
       // model question. Keep the carried catalog until a model list arrives.
@@ -146,6 +181,9 @@ export async function probeAcpRuntimeCapabilities(
                 ? { lastDiscoveryError: undefined }
                 : {}),
             }),
+        // The rows this probe ran with. A failed probe keeps the old stamp,
+        // so the next refresh tries again.
+        providerEnvRevision: options?.providerEnvRevision,
         updatedAt: Math.max(record.updatedAt, now),
       },
     };
@@ -182,6 +220,18 @@ export async function ensureAcpHelperWorkspace(): Promise<string> {
 }
 
 async function ensureProfileStateDirectory(name: string): Promise<string> {
+  if (getOptionalOwnerHostServices()?.runtimePolicy) {
+    // Outpost policy denies ACP access to `$PWRAGENT_HOME/profiles/**`; keep
+    // capability-discovery and helper working directories outside that tree.
+    const directory = path.join(
+      os.tmpdir(),
+      "pwragent-outpost-acp",
+      resolveActiveProfileName(),
+      name,
+    );
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    return directory;
+  }
   const directory = path.join(
     getAppStateMode() === "bootstrap"
       ? resolveBootstrapProfileDir()

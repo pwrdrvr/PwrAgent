@@ -2,6 +2,7 @@ import type { FederationRemoteTarget } from "./federation";
 import type {
   AppServerBackendKind,
   AppServerReviewContext,
+  AppServerReviewCouldNotRun,
   AppServerReviewFinding,
   AppServerReviewPullRequest,
 } from "./normalized-app-server";
@@ -11,6 +12,18 @@ import type { ThreadTodo, ThreadTodoProject } from "./thread-todos";
 export const PWRAGENT_THREAD_REVIEW_OPERATION_NAMES = [
   "record_review", "list_reviews", "update_review_item", "update_review",
 ] as const;
+
+/**
+ * A review is a work-queue record, not a transcript copy: it keeps enough of
+ * each finding to show the card and hand the work to an agent after the
+ * transcript has scrolled away. These caps hold that copy to excerpts. See
+ * "Tracked review findings" in docs/thread-history-persistence.md.
+ */
+export const THREAD_REVIEW_TEXT_LIMITS = { title: 300, summary: 1_000, body: 4_000 } as const;
+
+export function reviewTextExcerpt(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
 
 export type ThreadReviewStatus = "open" | "handled" | "dismissed";
 /**
@@ -52,6 +65,8 @@ export type ThreadReviewItem = {
   priority?: number;
   category?: AppServerReviewFinding["category"];
   codeLocation?: AppServerReviewFinding["code_location"];
+  /** Original provider position when a partial import skipped damaged rows. */
+  sourceIndex?: number;
   status: ThreadReviewItemStatus;
   createdAt: number;
   updatedAt: number;
@@ -68,6 +83,11 @@ export type ThreadReview = ThreadReviewIdentity & {
   title: string;
   summary?: string;
   context?: AppServerReviewContext;
+  /**
+   * Set when the reviewer could not review. Such a record has no findings,
+   * stays open until run again or dismissed, and never covers a commit.
+   */
+  couldNotRun?: AppServerReviewCouldNotRun;
   status: ThreadReviewStatus;
   items: ThreadReviewItem[];
   createdAt: number;
@@ -88,7 +108,7 @@ export type ThreadReview = ThreadReviewIdentity & {
   fixedThroughAt?: number;
 };
 
-export type RecordThreadReviewInput = Pick<ThreadReview, "sourceKey" | "sourceUrl" | "title" | "summary" | "context"> & {
+export type RecordThreadReviewInput = Pick<ThreadReview, "sourceKey" | "sourceUrl" | "title" | "summary" | "context" | "couldNotRun"> & {
   items: Array<Pick<ThreadReviewItem, "title" | "body" | "priority" | "category" | "codeLocation">>;
   /** Only a structured review with no findings is automatically handled. */
   clean?: boolean;
@@ -113,10 +133,13 @@ export type ListThreadReviewsRequest = Partial<ThreadReviewIdentity> & {
 
 /**
  * What a landed review's Auto-fix turn is doing, as its owner sees it.
- * `failed` carries the reason the send could not start.
+ * A `queued` run carries `hold` while the owner holds the send for a reason
+ * other than a running turn, such as a lower PR stack layer; without it, the
+ * run waits for the current turn to end. `failed` carries the reason the
+ * send could not start.
  */
 export type ReviewAutoFixRun =
-  | { phase: "queued"; at: number }
+  | { phase: "queued"; at: number; hold?: string }
   | { phase: "running"; at: number }
   | { phase: "finished"; at: number }
   | { phase: "failed"; at: number; reason: string };
@@ -170,7 +193,11 @@ export function reviewContextPullRequests(
  * the reviewed pull request or branch names it when the context recorded one;
  * deriving it here leaves existing records as they are.
  */
-export function threadReviewDisplayTitle(review: Pick<ThreadReview, "title" | "context">): string {
+export function threadReviewDisplayTitle(review: Pick<ThreadReview, "title" | "context" | "couldNotRun">): string {
+  if (review.couldNotRun) {
+    const reviewed = threadReviewDisplayTitle({ title: "Code review", context: review.context });
+    return reviewed === "Code review" ? "Review could not run" : `${reviewed} could not run`;
+  }
   // An agent's own title for a recorded review says more than either.
   if (review.title !== "Code review") return review.title;
   const pullRequests = reviewContextPullRequests(review.context);
@@ -193,9 +220,11 @@ export function threadReviewTodo(review: ThreadReview): ThreadTodo {
     kind: "review",
     status: review.status === "handled" ? "done" : review.status,
     title: threadReviewDisplayTitle(review),
-    detail: review.status === "open"
-      ? `${remaining} open ${remaining === 1 ? "finding" : "findings"}${review.summary ? ` · ${review.summary}` : ""}`
-      : review.resolution?.note,
+    detail: review.status !== "open"
+      ? review.resolution?.note
+      : review.couldNotRun
+        ? review.couldNotRun.explanation
+        : `${remaining} open ${remaining === 1 ? "finding" : "findings"}${review.summary ? ` · ${review.summary}` : ""}`,
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.status === "open" ? {} : { resolvedAt: review.updatedAt }),

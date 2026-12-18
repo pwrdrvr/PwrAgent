@@ -13,6 +13,7 @@ import type { ProviderThreadSnapshotStorage } from "@pwragent/owner-core/provide
 import type { RetainedOwnerThreadStorage } from "@pwragent/owner-core/retained-owner-thread-storage";
 import { RetainedOwnerThreadStore } from "./retained-owner-thread-store";
 import { resolveActiveProfilePath } from "../profile";
+import type { AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
 import type { ScheduledThreadActionStorage } from "@pwragent/owner-core/scheduled-thread-action-storage";
 import { getAppStateDb, getAppRuntimeInstanceStore, getAppStateMode, getBootDecision, isAppStateInitialized, getAppScheduledThreadActionStore as getScheduledThreadActionStore } from "../state/app-state";
@@ -36,8 +37,8 @@ export type { StoredProjectHeldWakeup } from "../state/project-held-wakeup-store
 export type { StoredRestartContinuation } from "../state/restart-continuation-store";
 export type { MessagingStoreLike } from "../messaging/core/messaging-storage";
 export type ArchiveCleanupCheckpointStorage = Pick<ArchiveCleanupCheckpointStore, "save" | "recover">;
-export type ProjectHeldWakeupStorage = Pick<ProjectHeldWakeupStore, "save" | "update" | "remove" | "claimOrphaned">;
-export type RestartContinuationStorage = Pick<RestartContinuationStore, "saveAll" | "remove" | "claimOrphaned">;
+export type ProjectHeldWakeupStorage = Pick<ProjectHeldWakeupStore, "save" | "update" | "remove" | "claimOrphaned" | "inboxInputs">;
+export type RestartContinuationStorage = Pick<RestartContinuationStore, "saveAll" | "replaceQueued" | "remove" | "claimOrphaned" | "inboxInputs">;
 export type ThreadDependencyStorage = Pick<ThreadDependencyStore, keyof ThreadDependencyStore>;
 export { ThreadDependencyRegistrationRefusedError } from "@pwragent/sqlite-storage/thread-dependency-store";
 export type TaskMonitorWakeStorage = Pick<TaskMonitorWakeStore, keyof TaskMonitorWakeStore>;
@@ -57,6 +58,17 @@ export function createProjectHeldWakeupStorage(): ProjectHeldWakeupStorage {
 export function createRestartContinuationStorage(): RestartContinuationStorage {
   return new RestartContinuationStore(getAppStateDb().raw);
 }
+
+export function createAcpQuotaHoldStorage(db = getAppStateDb()): AcpQuotaHoldStorage {
+  const key = "acp_quota_holds_v1";
+  return {
+    read: () => db.getMeta(key),
+    update: (update) => db.raw.transaction(() => {
+      const next = update(db.getMeta(key));
+      if (next !== undefined) db.setMeta(key, next);
+    }).immediate(),
+  };
+}
 export function createThreadDependencyStorage(): ThreadDependencyStorage {
   return new ThreadDependencyStore(getAppStateDb().raw);
 }
@@ -70,8 +82,7 @@ export function createProviderThreadSnapshotStorage(): ProviderThreadSnapshotSto
   return new ProviderThreadSnapshotStore(getAppStateDb());
 }
 export function createRetainedOwnerThreadStorage(): RetainedOwnerThreadStorage {
-  const store = new RetainedOwnerThreadStore(getAppStateDb(), resolveActiveProfilePath("state/headless"));
-  return { list: () => store.list(), confirmNativeThreads: ids => store.confirmNativeThreads(ids) };
+  return new RetainedOwnerThreadStore(getAppStateDb(), resolveActiveProfilePath("state/headless"));
 }
 export function createCodexEnvironmentHydrationStorage() {
   return new CodexEnvironmentHydrationStore(getAppStateDb());

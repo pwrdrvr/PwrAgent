@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSync } from "oxc-parser";
 
+const require = createRequire(import.meta.url);
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 
 export const HEAVY_FIXTURE_MAX_NUM_RUNS = 5;
@@ -139,6 +140,15 @@ const DYNAMIC_BINDING = Object.freeze({ kind: "dynamic" });
 
 function toPosixPath(value) {
   return value.replaceAll("\\", "/");
+}
+
+export function isPropertyBudgetTestPath(relPath) {
+  const [root, ...parts] = relPath.split("/");
+  return TEST_SCAN_ROOTS.some(({ dir, pattern }) =>
+    dir === root
+    && pattern.test(parts.at(-1) ?? "")
+    && !parts.slice(0, -1).some((part) => SKIP_DIRECTORIES.has(part)),
+  );
 }
 
 export function listTestFiles(directory = REPO_ROOT) {
@@ -379,6 +389,8 @@ export function analyzePropertyBudgetSource(
     return { heavyFixtures: [], violations: [] };
   }
 
+  // Unrelated commits can skip the staged check before loading the native parser.
+  const { parseSync } = require("oxc-parser");
   const parsed = parseSync(filename, source);
   const { program, comments } = parsed;
 
@@ -1168,7 +1180,7 @@ function formatViolationDetail(violation) {
   return `line ${violation.line}: numRuns: ${violation.numRuns} exceeds ${HIGH_NUM_RUNS_COMMENT_THRESHOLD} without an adjacent comment explaining which bug needs it`;
 }
 
-function formatEvaluationFailure(evaluation) {
+export function formatEvaluationFailure(evaluation) {
   const lines = [];
   if (evaluation.schemaErrors.length > 0) {
     lines.push(`Invalid property budget baseline (${BASELINE_REL_PATH}):`);

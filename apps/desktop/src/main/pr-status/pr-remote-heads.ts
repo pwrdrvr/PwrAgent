@@ -16,12 +16,12 @@ type QueuedRemoteHead = {
   env: NodeJS.ProcessEnv;
   preference: string | undefined;
   managedGit: string | undefined;
-  pending: SharedPrMetadataRead<string | undefined>;
+  pending: SharedPrMetadataRead<string | null | undefined>;
 };
 const queuedRemoteHeads = new Map<string, Set<QueuedRemoteHead>>();
 
 /** Share a fallback probe only until admission, before it can observe Git state. */
-export async function readGitRemoteHead(cwd: string, remote: string, demand?: PrMetadataDemand): Promise<string | undefined> {
+export async function readGitRemoteHead(cwd: string, remote: string, demand?: PrMetadataDemand): Promise<string | null | undefined> {
   demand?.signal?.throwIfAborted();
   const env = buildPwrAgentChildProcessEnv(process.env);
   const probe = async (currentDemand?: PrMetadataDemand, onAdmitted?: () => void) => {
@@ -29,9 +29,12 @@ export async function readGitRemoteHead(cwd: string, remote: string, demand?: Pr
       const { stdout } = await runPrMetadataGit(cwd, [
         "symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`,
       ], { purpose: "pr-discovery", env, maxBuffer: 64 * 1024, timeout: 2_000 }, currentDemand, onAdmitted);
-      return stdout.trim();
-    } catch {
+      return stdout.trim() || null;
+    } catch (error) {
       currentDemand?.signal?.throwIfAborted();
+      const result = error as { code?: number; stdout?: string; stderr?: string; killed?: boolean };
+      // Quiet symbolic-ref returns 1 for an absent or nonsymbolic ref.
+      if (result?.code === 1 && !result.killed && result.stdout === "" && result.stderr === "") return null;
       return undefined;
     }
   };
@@ -166,6 +169,37 @@ function safeRemoteName(remote: string): boolean {
 
 type CheckoutLocation = { directory: string; gitDir: string; commonDir: string; gitDirLink?: string };
 
+async function readGitDirLink(file: string, info: BigIntStats, files: RefFiles): Promise<string | undefined> {
+  return /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await files.text(file, info))?.[1];
+}
+
+/** Group candidates cheaply. The pointer alone supplies no checkout authority. */
+export async function readLinkedPrCheckoutHint(cwd: string, demand: PrMetadataDemand) {
+  return await runPrMetadataFileProbe(async (signal) => {
+    const files = new RefFiles(signal);
+    const dotGit = path.join(cwd, ".git");
+    const info = await files.status(dotGit);
+    if (!info?.isFile()) return undefined;
+    const gitDir = await readGitDirLink(dotGit, info, files);
+    if (!gitDir || !path.isAbsolute(gitDir) || path.normalize(gitDir) !== gitDir) return undefined;
+    const worktrees = path.dirname(gitDir);
+    if (path.basename(worktrees) !== "worktrees") return undefined;
+    const commonDir = path.dirname(worktrees);
+    // A private config can prevent this candidate from seeding the group.
+    // A sibling still gets a fresh checkout proof if a seed is available.
+    const canSeed = !await files.status(path.join(gitDir, "config.worktree"));
+    return { commonDir, canSeed };
+  }, demand);
+}
+
+export async function observePrGitExecutable(executable: string, demand: PrMetadataDemand) {
+  return await runPrMetadataFileProbe(async (signal) => {
+    const files = new RefFiles(signal);
+    if (!(await files.status(executable))?.isFile()) return undefined;
+    return (reader: PrMetadataDemand) => runPrMetadataFileProbe((currentSignal) => files.unchanged(currentSignal), reader);
+  }, demand);
+}
+
 async function locateRefs(cwd: string, files: RefFiles): Promise<CheckoutLocation | undefined> {
   const directory = await files.directory(cwd);
   const dotGit = path.join(directory, ".git");
@@ -173,7 +207,7 @@ async function locateRefs(cwd: string, files: RefFiles): Promise<CheckoutLocatio
   if (!dotGitInfo) return undefined;
   if (dotGitInfo.isDirectory()) return { directory, gitDir: dotGit, commonDir: dotGit };
   if (!dotGitInfo.isFile()) return undefined;
-  const gitDirLink = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await files.text(dotGit, dotGitInfo))?.[1];
+  const gitDirLink = await readGitDirLink(dotGit, dotGitInfo, files);
   if (!gitDirLink) return undefined;
   const gitDir = await files.directory(path.resolve(directory, gitDirLink));
   const commonDir = path.resolve(gitDir, "../..");

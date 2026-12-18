@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import type { ComposerThreadOwner } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationQueueProjection } from "@pwragent/shared/contracts/navigation";
 import type { ComposerQueuedTurnSnapshot } from "../../features/composer/useComposerDraftStore";
@@ -49,6 +50,25 @@ describe("independent complete FIFO projection", () => {
     expect(read.mock.calls.length).toBeLessThan(NAVIGATION_QUEUE_MAX_PAGES);
   });
 
+  it("admits a remote queue page whose owner content fills the 252 KiB budget before ownerInstanceId stamping", async () => {
+    const ownerBase: NavigationQueueProjection = {
+      protocol: 2,
+      ref: { backend: "codex", threadId: "thread" },
+      revision: "queue-revision",
+      readiness: "ready",
+      complete: true,
+      entries: [{ queueEntryId: "full", createdAt: 1, displayText: "", origin: "manual", position: 0 }],
+    };
+    const pad = NAVIGATION_QUERY_MAX_RESULT_BYTES - new TextEncoder().encode(JSON.stringify(ownerBase)).byteLength;
+    const stamped = projection({
+      entries: [{ ...ownerBase.entries[0]!, displayText: "q".repeat(pad) }],
+    });
+    expect(new TextEncoder().encode(JSON.stringify(stamped)).byteLength).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    const result = await readCompleteNavigationQueue({ owner, read: async () => stamped, isCancelled: () => false });
+    expect(result.entries).toHaveLength(1);
+    expect(result.entries[0]!.queueEntryId).toBe("full");
+  });
+
   it("rejects duplicate entries across pages and another owner's unchanged baseline", async () => {
     const entries = [{ queueEntryId: "same", createdAt: 1, displayText: "reply", origin: "manual" as const, position: 0 }];
     const read = vi.fn().mockResolvedValueOnce(projection({ complete: false, nextCursor: "next", entries }))
@@ -57,6 +77,15 @@ describe("independent complete FIFO projection", () => {
     await expect(readCompleteNavigationQueue({ owner, read: async () => projection({ unchanged: true }),
       previous: projection({ ref: { backend: "codex", threadId: "thread", ownerInstanceId: "other" } }),
       isCancelled: () => false })).rejects.toThrow("no complete matching baseline");
+  });
+
+  it("hydrates the owner’s model override into a remote queued turn", () => {
+    const ref = { ...owner, backend: "acp:antigravity" as const };
+    const entries = [{ queueEntryId: "reply", createdAt: 1, displayText: "Reply", origin: "manual" as const,
+      position: 0, model: "gemini-pro", manualReleaseRequired: true }];
+    expect(reconcileCompleteNavigationQueue({ owner: ref, current: [], atReadStart: [],
+      projection: projection({ ref: { ...projection().ref, backend: ref.backend }, entries }),
+    })).toMatchObject([{ threadOwner: ref, model: "gemini-pro", manualReleaseRequired: true }]);
   });
 
   it("never prunes from an incomplete FIFO or a concurrent acknowledgement", () => {

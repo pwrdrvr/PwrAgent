@@ -3,11 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import * as git from "../app-server/git-executable";
+import { GitDirectoryService } from "../app-server/git-directory-service";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { filterStoredDiscoveredPullRequests } from "../pr-status/pr-detection";
-import { PR_METADATA_PRIORITY } from "../pr-status/pr-metadata-process";
+import { PR_METADATA_PRIORITY, runPrMetadataGit } from "../pr-status/pr-metadata-process";
 import {
   clearGitHubRemoteCache,
   parseForgeRemote,
@@ -41,6 +43,41 @@ describe("PR metadata launch budgets", () => {
     provider: "github.com", org: "fixture", repo: "project", number: 1,
     state: "merged", headRefName: "feature",
     url: "https://github.com/fixture/project/pull/1", linkedDirectoryPaths: [cwd],
+  });
+
+  it("keeps startup reads queued at capacity and admits a selected PR read ahead of them", async () => {
+    await git.runGitCommand(root, ["init", "-b", "main"]);
+    gitLaunchCircuitBreaker.reset();
+    onTestFinished(() => gitLaunchCircuitBreaker.reset());
+    for (let index = 0; index < 399; index++) {
+      gitLaunchCircuitBreaker.admit({ cwd: root, args: ["status"] });
+    }
+    const abort = new AbortController();
+    const launches = spyOnLaunches();
+    const stored = runPrMetadataGit(root, ["remote"], { purpose: "pr-remotes" }, { signal: abort.signal });
+    const storedOutcome = stored.catch((error: unknown) => error);
+    const directoryService = new GitDirectoryService();
+    let directoryFinished = false;
+    const directory = directoryService.readDirectoryStatus({ path: root }).finally(() => { directoryFinished = true; });
+    const directoryOutcome = directory.catch((error: unknown) => error);
+    const selected = runPrMetadataGit(root, ["remote"], { purpose: "pr-remotes" },
+      { priority: () => PR_METADATA_PRIORITY.selected });
+
+    try {
+      await expect(selected).resolves.toMatchObject({ stdout: "" });
+      expect(launches).toHaveBeenCalledTimes(1);
+      expect(gitLaunchCircuitBreaker.status().totalTrips).toBe(0);
+      expect(directoryFinished).toBe(false);
+      abort.abort(new Error("superseded startup reader"));
+      expect(await storedOutcome).toBe(abort.signal.reason);
+      directoryService.closeStatusReads();
+      expect(await directoryOutcome).toMatchObject({ name: "AbortError" });
+      expect(launches).toHaveBeenCalledTimes(1);
+    } finally {
+      abort.abort();
+      directoryService.closeStatusReads();
+      await directoryOutcome;
+    }
   });
 
   it.each(["missing", "plain", "local-only"])("does not repeat default-branch launches for %s directories", async (kind) => {
@@ -96,6 +133,32 @@ describe("PR metadata launch budgets", () => {
     expect(runner).toHaveBeenCalledTimes(3);
     expect(launches).toHaveBeenCalledTimes(3);
     expect(runner.mock.calls.filter(([, args]) => args[0] === "for-each-ref")).toHaveLength(1);
+  });
+
+  it("keeps stored attachments and retries when Git cannot tell which branch is the default", async () => {
+    await git.runGitCommand(root, ["init", "-b", "main"]);
+    await git.runGitCommand(root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "commit", "--allow-empty", "-m", "seed"]);
+    await git.runGitCommand(root, ["remote", "add", "origin", "https://github.com/fixture/project.git"]);
+    await git.runGitCommand(root, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"]);
+    const run = git.runGitCommand;
+    let failed = false;
+    using runner = vi.spyOn(git, "runGitCommand").mockImplementation(async (cwd, args, options, schedule) => {
+      if (args[0] === "symbolic-ref" && !failed) {
+        failed = true;
+        throw Object.assign(new Error("remote HEAD read timed out"), { code: "ETIMEDOUT", killed: true });
+      }
+      return await run(cwd, args, options, schedule);
+    });
+    const localMain = { ...attachment(root), headRefName: "main" };
+    const remoteDefault = { ...attachment(root), number: 2, headRefName: "release" };
+    const prs = [localMain, remoteDefault];
+    const first = await filterStoredDiscoveredPullRequests(prs);
+    const second = await filterStoredDiscoveredPullRequests(prs);
+    expect(first).toEqual(prs);
+    expect(second).toEqual([localMain]);
+    expect(runner.mock.calls.filter(([, args]) => args[0] === "symbolic-ref")).toHaveLength(2);
+    expect(runner.mock.calls.some(([, args]) => args[0] === "for-each-ref")).toBe(false);
   });
 
   it.each([132, 264])("matches the call and concurrency model for three consumers of %i checkout identities", async (size) => {

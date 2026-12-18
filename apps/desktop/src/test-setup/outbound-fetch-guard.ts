@@ -1,12 +1,10 @@
 // Fails any test that makes a real outbound HTTP request.
 //
 // The suites reach several live network paths with no test-mode gate of their
-// own: `ensureManagedGrokRuntime` asks the GitHub releases API what to install
-// and then downloads a ~353 MB Grok runtime, `acp-registry-service` and
+// own: `installManagedGrokRuntime` and `checkLatestGrokRelease` query npm for
+// `@xai-official/grok` releases, `acp-registry-service` and
 // `mcp-connection-gateway-service` call their own endpoints, and `auto-updater`
-// polls GitHub for releases. Only `managedGrok.enabled` gates the first, and
-// two live callers pass it: `resolveManagedGrokCommand` in ACP discovery and
-// the `refreshLocal` branch of the settings IPC.
+// polls GitHub for releases.
 //
 // The spawn guard already catches the *probe* that follows an install, so the
 // end state before this guard was a full download into the developer's home
@@ -43,8 +41,7 @@
 // through to the real `fetch`:
 //   - Managed Grok runtime: pass `options.fetch`, as
 //     `grok-managed-runtime.test.ts` does — or, for a test that only wants
-//     discovery, leave `managedGrok.enabled` off or inject
-//     `resolveManagedGrokCommand`.
+//     discovery, leave `useManagedGrok` off or inject `readManagedGrok`.
 //   - Anything else: inject the module's own fetch seam, or `vi.mock` it.
 // A test that legitimately drives a fake HTTP layer replaces `globalThis.fetch`
 // for its own duration, as `auto-updater.test.ts` does; this file reinstalls

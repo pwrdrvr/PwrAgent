@@ -5,9 +5,10 @@ namespaced with `ci:` when they start, skip, or narrow CI work.
 
 | Label | Workflow | Effect |
 |---|---|---|
-| `ci:full` | `ci.yml` | Runs every unit test and Desktop E2E spec on a PR, where the test plan would otherwise select the affected ones, and adds the macOS unit tests, macOS Desktop E2E and Windows Desktop E2E. Without it, PRs skip those jobs unless they change a platform-specific path and the required `Desktop E2E` check accepts the skipped macOS lanes; verified `main` pushes can narrow those suites and releases and the daily run exercise the full matrices. The classifier reads labels live, so after adding the label use **Re-run all jobs** or push. **Re-run failed jobs** does not rerun the succeeded classifier, so it does not pick the label up. See [cross-platform jobs on PRs](#cross-platform-jobs-on-prs). |
-| `ci:a11y` | `ci.yml` | Runs the accessibility audit (`apps/desktop/e2e/a11y.spec.ts`) on a PR, in the `Linux Desktop a11y` job's two lanes. Without it, a PR skips that job unless `ci:full` is present, the PR changes `a11y.spec.ts`, a narrowed test plan selects the spec, or a platform-specific path runs the cross-platform jobs. It runs on release pushes, the daily run, and when the `main` plan selects it or requires full E2E. Like `ci:full`, the classifier reads it live, so after adding it use **Re-run all jobs** or push. See [accessibility audit on PRs](#accessibility-audit-on-prs). |
-| `ci:windows-e2e` | `ci.yml` | Runs all four `Windows Desktop E2E` lanes on a PR without enabling macOS unit/E2E (`ci:full`) or the three-sample native diagnostic capture (`ci:windows-shutdown-diagnostics`). Without it, a PR runs one narrowed Windows Desktop E2E lane automatically when the test plan narrows E2E to affected specs (for example a spec-only edit), and skips full Windows Desktop E2E on product-code PRs unless `ci:full`, a platform-specific path, or `ci:windows-shutdown-diagnostics` is present. The classifier reads it live, so after adding it use **Re-run all jobs** or push. |
+| `ci:full` | `ci.yml` | Runs every unit test and Desktop E2E spec on a PR, where the test plan would otherwise select the affected ones, and runs the full macOS unit tests, macOS Desktop E2E, Windows renderer+packages, and Windows Desktop E2E matrices. Without it, PRs run native-scoped macOS or Windows lanes only when a platform-specific path changes and the required `Desktop E2E` check accepts skipped macOS lanes; verified `main` pushes run native-scoped macOS/Windows suites for affected changes, while releases and the daily run exercise the full matrices. The classifier reads labels live, so after adding the label use **Re-run all jobs** or push. **Re-run failed jobs** does not rerun the succeeded classifier, so it does not pick the label up. See [cross-platform jobs on PRs](#cross-platform-jobs-on-prs). |
+| `ci:a11y` | `ci.yml` | Runs the accessibility audit (`apps/desktop/e2e/a11y.spec.ts`) on a PR, in the `Linux Desktop a11y` job's two lanes. Without it, a PR skips that job unless `ci:full` is present, the PR changes `a11y.spec.ts`, or a narrowed test plan selects the spec. It runs on release pushes, the daily run, and `main` pushes touching renderer UI, `a11y.spec.ts`, or `pnpm-lock.yaml`. Like `ci:full`, the classifier reads it live, so after adding it use **Re-run all jobs** or push. See [accessibility audit on PRs](#accessibility-audit-on-prs). |
+| `ci:windows-e2e` | `ci.yml` | Runs all four `Windows Desktop E2E` lanes on a PR without enabling macOS unit/E2E (`ci:full`) or the three-sample native diagnostic capture (`ci:windows-shutdown-diagnostics`). Without it, a PR runs one native-scoped Windows Desktop E2E lane when a Windows-specific path changes or when the test plan narrows E2E to affected specs, and skips full Windows Desktop E2E on ordinary product PRs unless `ci:full` or `ci:windows-shutdown-diagnostics` is present. The classifier reads it live, so after adding it use **Re-run all jobs** or push. |
+| `ci:scaling-audit` | `scaling-audit.yml` | Compares pinned PR base and head on Linux. Adding the label starts the audit. Opening, reopening and pushing the labeled PR also run it. Runs navigation/SQLite, completion/Stop, held Auto-fix, Pricing with stored monitors and Token Miser metadata/live gates, ordinary turns before opening Pricing, Federation, stream/reopen counters, 1/10/20 interleaved tool-output and assistant streams, and 37 matched properties × 25 cases per revision. Reports increases in deterministic work and uploads JSON and a job summary. Historical sweeps, auxiliary probes and native paint are local controls. [Replay instructions](../../.agents/skills/pwragent-profile-scaling/SKILL.md). |
 | `ci:benchmark-checks` | `check-performance.yml` | Compares base and PR syntax lint, typed lint and typecheck on one GitHub-hosted `macos-26` runner. Records three paired samples, runner/hardware identity and system load. Adding this label starts the benchmark. |
 | `ci:build-preview` | `preview-build.yml` | Builds an ad-hoc signed, unnotarized macOS preview DMG and uploads it as a workflow artifact. Use for PRs that change release packaging, installer assets, or desktop distribution behavior. |
 | `ci:windows-package` | `ci.yml` | Builds the unsigned Windows NSIS installer (`release.mjs --win`) and uploads it as a workflow artifact. Off by default — the normal Windows CI job is build + test only. Adding the label alone does not start CI; add it before opening the PR, rerun CI, or push a commit after adding it. The release workflow (`release.yml`) builds the Windows installer automatically on version tags. |
@@ -83,3 +84,113 @@ run attempt has its own artifact: a partial job rerun may leave other slices
 missing in that attempt. Compact per-slice artifacts are retained for seven
 days, and the consolidated artifact for 30 days. Existing detailed retry and
 Playwright artifacts remain available for diagnosis.
+
+The detailed unit retry JSON includes the first error for each failed test,
+with a message capped at 1 KiB, a diff excerpt capped at 4 KiB, and the first
+stack location when available. The unit step logs those details for the first
+20 failures as Vitest reports them, so they are visible if the step times out
+before Vitest can print its final summary or write the report.
+
+### macOS E2E retry and the shutdown circuit
+
+macOS Desktop E2E lanes run an Electron shutdown circuit: one abnormal close
+(a close of 4 s or more, or one the harness had to force-kill) is tolerated,
+and a second consecutive one stops the lane. The in-lane retry continues that
+circuit rather than starting a new one. `run-retry-failures.mjs e2e-prepare`
+writes the first attempt's `electron-shutdown-circuit.json` to
+`.local/ci/retry/e2e-shutdown-circuit-seed.json`, and the retry step passes it
+as `PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE`. Global setup restores it after
+Playwright clears `test-results/`, so one more abnormal close in the retry
+trips the circuit. A missing or open seed fails the retry's setup.
+
+The retry is refused when the circuit is open, or when the current run of
+abnormal closes includes a force-kill. A slow close finished its graceful
+shutdown; a force-kill means Electron ignored it until its process tree was
+killed, which can leave the runner unfit for another launch. A healthy close
+ends the run, so an earlier force-kill followed by a healthy close does not
+block the retry.
+
+## Model request impact
+
+The Linux Lint job measures outbound model request bodies for Codex, Claude,
+and Antigravity. It starts the pinned agent runtimes through PwrAgent's
+normal thread and turn entry points. Local fake model endpoints answer the
+first turn and a follow-up with synthetic responses. No provider login or
+real credential is needed. The artifact contains only byte and call counts.
+
+The job summary also reports how many bytes from two generated 20 KiB
+`AGENTS.md` files reach the first conversation request. The thread starts
+in the child of a temporary Git project. Each rule has a unique label so
+the test detects truncation and duplicate delivery. A separate Claude case
+adds `CLAUDE.md` symlinks at both levels. The empty-workspace and 240-tool
+budgets run separately from this fixture.
+
+The check budgets each provider's total request body bytes, number of
+model calls, primary request body, input and history, instructions, and tools.
+The primary request is the largest request for the conversation turn. Instruction
+bytes cover system fields and system or developer messages. Instructions
+embedded in a user message count toward input and history. The totals include
+auxiliary model calls, including PwrAgent's title helper and Antigravity's
+native title generation.
+
+The same job configures three fake MCP connections with 80 tools each. It
+measures the first turn and follow-up with the catalog configured. It checks
+that fixture schemas stay out of both turns on Codex, Claude, and Antigravity.
+Antigravity uses the managed gateway through its stdio bridge. Codex also runs
+this case with Kimi K3 registered as a custom Responses provider using the
+portable Code Mode adapter and a loopback endpoint. The test checks the model,
+route, and bootstrap schemas received by the endpoint.
+
+Scripted model replies drive discovery and one approved MCP call through each
+harness, including the Kimi K3 configuration. The Antigravity gateway case also
+checks schema validation and an approval denial. The
+tests compare the invocation arguments at the model endpoint and stdio fixture
+and confirm the matching results reach the model. Separate ceilings cover the
+total turn, the largest conversation request, peak tool definition bytes,
+continuation bytes, and number of model calls. Peak tool definition bytes
+include schema-bearing discovery results. Continuations are model requests after
+tool results and exclude title generation.
+
+The job uploads `model-request-results-attempt-N` for the default case,
+`model-request-mcp-results-attempt-N` for the large catalog and tool-use cases,
+`model-request-five-turn-results-attempt-N` for the eight-route table, and
+`federation-hydration-results-attempt-N` for the federated transcript hydration
+budgets (`apps/desktop/src/main/__tests__/federation-transcript-hydration-budget.test.ts`,
+measuring decoded and gzip wire sizes across every supported ACP provider,
+Codex, and Claude for initial reads and revisits).
+Completed MCP cases and budget violations remain visible when another case
+fails. The trusted publisher on `main` updates one numeric report per PR,
+including stacked PRs. Runs without a GitHub PR association must identify the
+tested base before the publisher writes a comment. The report uses the first
+parent of the tested merge as its baseline
+when a successful `main` run has that measurement. Otherwise it uses a recent
+successful `main` push. The report identifies missing cases and historical
+measurements. Conversation totals and ceilings include continuations. A
+collapsed section shows bytes and calls from native and PwrAgent title
+generation. Total-byte and call deltas require matching title accounting.
+Catalog deltas span Antigravity routes. Scripted tool-use deltas require the
+same route in both runs. Docs-only PRs that skip Lint have no measurements.
+
+For a local run, set `PWRAGENT_MODEL_BENCH_CODEX` and `PWRAGENT_MODEL_BENCH_AGY`
+to the pinned executables in the OS temp directory. Use the full Codex npm
+installation so the executable can find its sibling `codex-code-mode-host`.
+Then run `pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts --maxWorkers=2`.
+The benchmark uses the workspace's pinned Claude SDK binary. Set
+`PWRAGENT_MODEL_BENCH_RESULT` or `PWRAGENT_MODEL_BENCH_MCP_RESULT` to output files
+to export the respective numeric results.
+
+To check Codex with a retired `codex_tool_discovery = false` value, run the
+benchmark with `-t 'legacy discovery off'`. The CI Codex pin verifies the frozen
+catalog boundary. Set `PWRAGENT_MODEL_BENCH_REFRESH_CODEX` to a PwrAgent Codex
+build that advertises `dynamicToolsResumeField` to verify replacement on
+resume. Both run native and portable Code Mode. Set
+`PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
+the startup and follow-up byte counts as JSON lines.
+
+Set `PWRAGENT_MODEL_BENCH_COMPARISON` to a new local file to also capture a
+fresh turn and follow-up through PwrAgent and a fresh turn directly from each
+CLI. Both paths use the same binary, model, first prompt, and synthetic starting
+directory with fresh agent homes and no custom Agent instructions. Both Codex
+runs use workspace-write with the noninteractive approval policy. The comparison
+file includes the synthetic JSON request bodies and is written locally with
+restricted permissions.

@@ -102,16 +102,16 @@ function forwardPath(points: readonly Point2D[], segments: readonly CubicSegment
 function activeLinePath(
   points: readonly Point2D[],
   segments: readonly CubicSegment[],
-  values: readonly number[],
+  stroked: readonly boolean[],
 ): string {
   if (points.length === 0) return "";
   if (points.length === 1) {
-    return values[0] > 0 ? `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}` : "";
+    return stroked[0] ? `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}` : "";
   }
   const parts: string[] = [];
   let penOpen = false;
   for (let i = 0; i < segments.length; i += 1) {
-    if (values[i] > 0 || values[i + 1] > 0) {
+    if (stroked[i] || stroked[i + 1]) {
       if (!penOpen) {
         parts.push(`M ${points[i].x.toFixed(2)} ${points[i].y.toFixed(2)}`);
         penOpen = true;
@@ -132,6 +132,7 @@ function stackedBandPolygon(
   upper: readonly Point2D[],
   lower: readonly Point2D[],
   values: readonly number[],
+  stroked: readonly boolean[],
 ): { line: string; area: string } {
   if (upper.length === 0 || values.every((value) => value <= 0)) return { line: "", area: "" };
   const upperSegs = monotoneSegments(upper);
@@ -141,7 +142,7 @@ function stackedBandPolygon(
     const bot = lower[0];
     const w = 14;
     return {
-      line: `M ${(top.x - w).toFixed(2)} ${top.y.toFixed(2)} L ${(top.x + w).toFixed(2)} ${top.y.toFixed(2)}`,
+      line: !stroked[0] ? "" : `M ${(top.x - w).toFixed(2)} ${top.y.toFixed(2)} L ${(top.x + w).toFixed(2)} ${top.y.toFixed(2)}`,
       area: `M ${(top.x - w).toFixed(2)} ${top.y.toFixed(2)} L ${(top.x + w).toFixed(2)} ${top.y.toFixed(2)} L ${(bot.x + w).toFixed(2)} ${bot.y.toFixed(2)} L ${(bot.x - w).toFixed(2)} ${bot.y.toFixed(2)} Z`,
     };
   }
@@ -154,7 +155,7 @@ function stackedBandPolygon(
       `C ${seg.cp2.x.toFixed(2)} ${seg.cp2.y.toFixed(2)}, ${seg.cp1.x.toFixed(2)} ${seg.cp1.y.toFixed(2)}, ${start.x.toFixed(2)} ${start.y.toFixed(2)}`,
     );
   }
-  return { line: activeLinePath(upper, upperSegs, values), area: `${upperPath} ${reverseLower.join(" ")} Z` };
+  return { line: activeLinePath(upper, upperSegs, stroked), area: `${upperPath} ${reverseLower.join(" ")} Z` };
 }
 
 function axisTicks(trend: readonly OverviewTrendPoint[]): Array<{ index: number; text: string; edge?: "start" | "end" }> {
@@ -245,7 +246,7 @@ export function UsageOverviewBand({
     return stackedBands.map((band) => {
       const upper = band.upper.map((value, index) => ({ x: xFor(index), y: yFor(value) }));
       const lower = band.lower.map((value, index) => ({ x: xFor(index), y: yFor(value) }));
-      const { line, area } = stackedBandPolygon(upper, lower, band.values);
+      const { line, area } = stackedBandPolygon(upper, lower, band.values, band.stroked);
       return { band, upper, lower, line, area };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps

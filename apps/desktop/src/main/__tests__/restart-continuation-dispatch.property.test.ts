@@ -86,6 +86,9 @@ function createMemoryRestartContinuationStore(
     initial.map((entry) => [entry.id, { owner: "instance-a", entry }]),
   );
   return {
+    *inboxInputs() {
+      for (const { entry } of rows.values()) yield entry;
+    },
     saveAll(instanceId, continuations) {
       const saved: StoredRestartContinuation[] = [];
       for (const entry of continuations) {
@@ -94,6 +97,11 @@ function createMemoryRestartContinuationStore(
         if (entry.kind === undefined) saved.push(entry);
       }
       return saved;
+    },
+    replaceQueued(instanceId, oldId, entry) {
+      if (rows.get(oldId)?.owner !== instanceId) throw new Error("Checkpoint owner changed");
+      rows.delete(oldId);
+      rows.set(entry.id, { owner: instanceId, entry });
     },
     remove(entryId) {
       rows.delete(entryId);

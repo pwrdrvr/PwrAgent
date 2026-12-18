@@ -17,6 +17,7 @@ import { findRemoteScript, isRendererHtmlEntry } from "./packaged-html-rules.mjs
 const args = process.argv.slice(2);
 const appPath = args[0]
   ?? resolve("release-stage/dist/mac-universal/PwrAgent.app");
+const targetArch = args[1] ?? process.arch;
 
 function resolveAsarPath(path) {
   const directAsarPath = resolve(path);
@@ -58,11 +59,11 @@ const listing = normalizeAsarListing(
 const missingRuntimeFiles = missingPackagedRuntimeFiles(
   listing,
   process.platform,
-  process.arch,
+  targetArch,
 );
 for (const runtimeFile of requiredPackagedRuntimeFiles(
   process.platform,
-  process.arch,
+  targetArch,
 )) {
   if (
     !runtimeFile.unpacked

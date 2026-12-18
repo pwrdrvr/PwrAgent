@@ -76,6 +76,19 @@ export function positionWindowForSourceDisplay(
   window.setPosition(position.x, position.y, false);
 }
 
+/** The window a new window was opened from: the named one, else the focused one. */
+export function sourceWindowForPlacement(
+  source: WindowPlacementSource = {},
+): BrowserWindow | undefined {
+  const sourceWindow =
+    source.sourceWindow && !source.sourceWindow.isDestroyed()
+      ? source.sourceWindow
+      : source.sourceWindowId !== undefined
+        ? BrowserWindow.fromId(source.sourceWindowId)
+        : BrowserWindow.getFocusedWindow();
+  return sourceWindow && !sourceWindow.isDestroyed() ? sourceWindow : undefined;
+}
+
 export function displayForPlacementSource(
   source: WindowPlacementSource = {},
 ): Electron.Display {
@@ -83,14 +96,8 @@ export function displayForPlacementSource(
     return screen.getDisplayMatching(source.sourceBounds);
   }
 
-  const sourceWindow =
-    source.sourceWindow && !source.sourceWindow.isDestroyed()
-      ? source.sourceWindow
-      : source.sourceWindowId !== undefined
-        ? BrowserWindow.fromId(source.sourceWindowId)
-        : BrowserWindow.getFocusedWindow();
-
-  if (sourceWindow && !sourceWindow.isDestroyed()) {
+  const sourceWindow = sourceWindowForPlacement(source);
+  if (sourceWindow) {
     return screen.getDisplayMatching(sourceWindow.getBounds());
   }
 

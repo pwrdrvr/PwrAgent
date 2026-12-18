@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { appStyleRules, parseStyleRules } from "./css-style-rules";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(testDir, "../app.css");
@@ -149,6 +150,31 @@ let appCssRules: CssRule[] | undefined;
 function collectAppCssRules(): CssRule[] {
   appCssRules ??= collectRules(css);
   return appCssRules;
+}
+
+const APP_CSS_SHEET = "styles/app.css";
+
+/** Every renderer stylesheet, `app.css` and the feature sheets beside their
+ *  components, each tagged with its `/`-separated path from the renderer
+ *  source root on every platform. `app.css` reuses the copy read above. */
+const rendererStylesheets: { sheet: string; source: string }[] = readdirSync(
+  path.resolve(testDir, "../.."),
+  { recursive: true, withFileTypes: true },
+)
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+  .map((entry) => {
+    const file = path.join(entry.parentPath, entry.name);
+    const sheet = path.relative(path.resolve(testDir, "../.."), file).split(path.sep).join("/");
+    return { sheet, source: sheet === APP_CSS_SHEET ? css : readFileSync(file, "utf8") };
+  });
+
+/** `collectRules` over every renderer stylesheet, each rule tagged with its sheet. */
+function collectRendererCssRules(): (CssRule & { sheet: string })[] {
+  return rendererStylesheets.flatMap(({ sheet, source }) =>
+    sheet === APP_CSS_SHEET
+      ? collectAppCssRules().map((rule) => ({ ...rule, sheet }))
+      : collectRules(source).map((rule) => ({ ...rule, sheet })),
+  );
 }
 
 /**
@@ -399,7 +425,7 @@ describe("Tangerine Terminal theme contract", () => {
       /min-height:\s*24px;/,
     );
 
-    // The Directories lane's "Directory threads" disclosure is an 11px
+    // The Directories lane's "Unpinned" disclosure is an 11px
     // uppercase label, which left the button 13px tall — under the floor,
     // with 23px of safe clickable space between the rows above and below it.
     // Pinned because the CSS comment says "do not trade this back for
@@ -608,7 +634,7 @@ describe("Tangerine Terminal theme contract", () => {
     expect(extractRuleBody(css, ".directory-row__header")).toMatch(/\btop:\s*0;/);
   });
 
-  it("sticks the Directory threads divider under its project header", () => {
+  it("sticks the Unpinned divider under its project header", () => {
     // With a long project open, the disclosure that closes it scrolled away
     // with the first rows and was lost among 150 others. It sticks at the
     // header's measured height, opaque and as wide as the header so rows
@@ -628,6 +654,143 @@ describe("Tangerine Terminal theme contract", () => {
       Number(/\bz-index:\s*(\d+);/.exec(extractRuleBody(css, rule))?.[1]);
     expect(zIndex(".directory-row__thread-divider")).toBeLessThan(zIndex(".directory-row__header"));
     expect(zIndex(".directory-row__thread-divider")).toBeGreaterThan(zIndex(".thread-row__subthread-toggle"));
+    // A target row partly under the stuck divider or the header keeps its
+    // insertion line and nest ring there: the bands paint over them.
+    for (const indicator of [
+      ".thread-row-shell.is-drop-target-before::before,\n.thread-row-shell.is-drop-target-after::after",
+      ".thread-row-shell.is-drop-target-inside::after",
+    ]) {
+      expect(zIndex(indicator)).toBeLessThan(zIndex(".directory-row__thread-divider"));
+    }
+  });
+
+  it("sticks the Unpinned divider to the lane's bottom edge while the pins run past", () => {
+    // In a project with 100+ pins the Unpinned section, open or closed,
+    // was hundreds of rows down. The divider also sticks to the bottom.
+    // A sticky box stops short of the scroller's end pad, which left a
+    // strip of pins showing under the rail, so the inset cancels the pad
+    // the lane itself declares.
+    const list = extractRuleBody(css, ".directory-list");
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    expect(list).toMatch(/--directory-list-end-pad:\s*16px;/);
+    expect(list).toMatch(/\bpadding-bottom:\s*var\(--directory-list-end-pad\);/);
+    // The selected thread's bottom dock lifts it by its reserve; at rest the
+    // lift is 0 and the inset cancels the pad.
+    expect(divider).toMatch(
+      /\bbottom:\s*calc\(var\(--selected-thread-dock-lift, 0px\) - var\(--directory-list-end-pad, 0px\)\);/,
+    );
+    // Keyboard focus scrolled to the bottom edge must clear the stuck
+    // divider: a headless Tab walk through 60 pins left 4 focused rows
+    // partly behind it without this. The selected thread's bottom dock adds
+    // its lift: the dividers rise by it and the card fills the strip below.
+    const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    expect(list).toMatch(new RegExp(
+      `\\bscroll-padding-bottom:\\s*calc\\(${dividerHeight}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+    ));
+  });
+
+  it("keys every sibling combinator to a class, id, or attribute", () => {
+    // Chromium indexes `+` and `~` rules by the left compound's class, id,
+    // or attribute. A left side with none (`* + *`, `li + li`,
+    // `strong + span`) goes into one universal set, which Chromium applies
+    // to every insertion anywhere in the app: each sibling after the new
+    // node is restyled, with its matching descendants. A thread inserted at
+    // the top of a 425-row Unpinned list restyled 8,648 elements this way
+    // (2,648 at 125 rows), and as many again on removal; with every such
+    // rule rewritten it restyles 26 at any size. `:where(:not(:first-child))`
+    // keeps a rule's specificity and needs no sibling combinator. A
+    // subsequent-sibling rule onto `*` costs the same for the rows after
+    // its left element, so none is allowed either.
+    // Splits at `split` characters outside parentheses, attribute brackets,
+    // and quotes, so `:is(a, b)`, `[aria-label~="x"]`, and `[title="a + b"]`
+    // stay whole.
+    const splitTopLevel = (text: string, split: (char: string) => boolean): string[] => {
+      const parts: string[] = [];
+      let depth = 0;
+      let quote: string | undefined;
+      let current = "";
+      for (const char of text) {
+        if (quote) {
+          if (char === quote) quote = undefined;
+        } else if (char === "\"" || char === "'") quote = char;
+        else if (char === "(" || char === "[") depth += 1;
+        else if (char === ")" || char === "]") depth -= 1;
+        else if (depth === 0 && split(char)) {
+          if (current.trim()) parts.push(current.trim());
+          if (!/[\s,]/.test(char)) parts.push(char);
+          current = "";
+          continue;
+        }
+        current += char;
+      }
+      if (current.trim()) parts.push(current.trim());
+      return parts;
+    };
+    // A compound's own keys, outside any functional pseudo-class argument.
+    const isKeyed = (compound: string): boolean =>
+      /[.#[]/.test(compound.replace(/:[\w-]+\((?:[^()]|\([^()]*\))*\)/g, "").replace(/::?[\w-]+/g, ""));
+    // Every stylesheet the renderer ships of its own: app.css and the math
+    // styles loaded with KaTeX.
+    const mathCss = readFileSync(path.resolve(testDir, "../markdown-math.css"), "utf8");
+    const offenders = [...appStyleRules, ...parseStyleRules(mathCss)]
+      .flatMap((rule) => splitTopLevel(rule.selectors.join(", "), (char) => char === ","))
+      .filter((selector) => {
+        // Combinators at the top level only: `:has(+ x)` and `:is(a + b)` are not split.
+        const tokens = splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char));
+        return tokens.some((token, index) => (token === "+" || token === "~")
+          && (!isKeyed(tokens[index - 1] ?? "") || (token === "~" && tokens[index + 1] === "*")));
+      });
+    // The tokenizer still finds an unkeyed pair through attribute values and nesting.
+    expect(["li + li", "[title=\"a + b\"] li + li", "a[aria-label~=\"x\"] ~ *", ".x + *"].map((selector) =>
+      splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char))))
+      .toEqual([["li", "+", "li"], ["[title=\"a + b\"]", "li", "+", "li"], ["a[aria-label~=\"x\"]", "~", "*"], [".x", "+", "*"]]);
+    expect(offenders).toEqual([]);
+  });
+
+  it("stacks Unpinned flush on Settled at the lane's bottom edge", () => {
+    // Oracle: both bands stuck to the bottom form one opaque run from the
+    // lane's edge up. A stuck box keeps none of its flow margin, so an
+    // Unpinned inset that also counted Settled's margin-top opened a 4px
+    // strip between the bands where pinned rows showed through. A headless
+    // Chromium sweep of the real sidebar found it at every scroll position
+    // that sticks both, and found focus scrolling a row behind the pair.
+    // The selected thread's bottom dock lifts every bottom-stuck band by its
+    // reserve (58px is the default card plus plate). The stack must stay
+    // flush, ending that far above the edge, with the dock or without it.
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    for (const lift of [0, 58]) {
+      const vars: Record<string, number> = {
+        "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
+          .exec(extractRuleBody(css, ".directory-list"))?.[1]),
+        "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
+        "--selected-thread-dock-lift": lift,
+      };
+      // Resolves `calc()` over px literals and the custom properties above.
+      const px = (value: string): number => {
+        const expression = value
+          .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
+            expect(vars[name], name).toEqual(expect.any(Number));
+            return String(vars[name]);
+          })
+          .replace(/calc\(/g, "(")
+          .replace(/px/g, "");
+        expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
+        return Number(new Function(`return (${expression});`)());
+      };
+      const insetOf = (selector: string) => px(/(?<!-)bottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+      // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
+      const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
+      const unpinnedBottom = vars["--directory-list-end-pad"]!
+        + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
+      expect({ settledBottom, unpinnedBottom }, `lift ${lift}`)
+        .toEqual({ settledBottom: lift, unpinnedBottom: settledBottom + height });
+    }
+    // Focus scrolling clears the pair, not one band, and the dock's lift.
+    expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
+      .toMatch(new RegExp(
+        `\\bscroll-padding-bottom:\\s*calc\\(${height * 2}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+      ));
   });
 
   it("does not leave unresolved theme token references in app.css", () => {
@@ -646,10 +809,13 @@ describe("Tangerine Terminal theme contract", () => {
       "sidebar-lane-inset",
       "sidebar-masthead-pull",
       // Directory divider geometry. Its sticky inset comes from the project
-      // row. The thread list shares its gap and margin with the flow marker.
+      // row. The thread list shares its gap and margins with the flow marker.
       "directory-row-header-height",
       "directory-thread-row-gap",
       "directory-thread-divider-margin",
+      "directory-thread-divider-margin-bottom",
+      // The Directories lane's end pad — defined on `.directory-list`.
+      "directory-list-end-pad",
       // Pane resize seams — defined on the two resize handles, not `:root`.
       // How far the 11px hit band reaches over the scrolling neighbour's
       // edge; both seams read it so their geometry cannot drift apart.
@@ -666,6 +832,10 @@ describe("Tangerine Terminal theme contract", () => {
       // Live run strip row height — defined on `.live-strip`, not `:root`.
       // The four-row scroll cap is derived from it, so the two cannot drift.
       "live-strip-row-h",
+      // Thought panel line height — defined on the reasoning live box and
+      // body, not `:root`. The live box's four-line cap is derived from it,
+      // so the two cannot drift. Layout, not theme.
+      "transcript-reasoning-line-height",
       // Transcript pinned headers and fitted command panes — defined on
       // `.transcript-list__items` and the command card's panes, not `:root`.
       // The step each open disclosure level adds to the pinned stack, and
@@ -675,6 +845,10 @@ describe("Tangerine Terminal theme contract", () => {
       // Toast stack inset — defined on `.app-toast-stack`, not `:root`. Both
       // of its edges and `useToastStackPlacement` read it. Layout, not theme.
       "app-toast-stack-edge",
+      // A fixed-shape notice's fact row count — set inline on its facts list
+      // from `fixedShape.factRows`, so the card keeps room for every row its
+      // kind can show. Layout, not theme.
+      "app-notice-fact-rows",
       // Automations table sticky stack — defined on `.automations-table`, not
       // `:root`. Column-header height, and the measured row height its run
       // lines offset themselves by; both are layout, not theme.
@@ -730,6 +904,13 @@ describe("Tangerine Terminal theme contract", () => {
       // `.composer-tiptap-input` as a CSS string and drawn by the last
       // paragraph's ::after. Content, not theme.
       "composer-inline-hint",
+      // The operator's installed fonts (Settings → General → Appearance), set
+      // inline on <html> as quoted CSS strings by the pre-paint bootstrap
+      // and `applyFontAttributes`, and read only under the
+      // `data-interface-font` / `data-editor-font` markers. Content, not
+      // theme.
+      "interface-font-family",
+      "editor-font-family",
       // The file preview's horizontal inset, defined on `.file-preview` and
       // set per surface (the dialog and the Files window pad differently).
       // The notice, the line gutter and the table all read it. Geometry, not
@@ -748,6 +929,23 @@ describe("Tangerine Terminal theme contract", () => {
       // nested chevron read it, so the indent and the chevron cannot drift
       // apart. Geometry, not theme.
       "thread-row-inline-start",
+      // Ordered-list marker gutter, set on `ol.transcript-message__list` from
+      // the list's start and item count so 2- and 3-digit markers do not clip.
+      // Geometry, not theme.
+      "list-gutter",
+      // The PDF viewer's page and text-run geometry. pdf.js sets these inline
+      // on the viewer, each page, and each text run as it lays them out, and
+      // `.pdf-preview` gives each its pdf.js default. Geometry, not theme.
+      "scale-factor",
+      "user-unit",
+      "total-scale-factor",
+      "viewer-container-height",
+      "min-font-size",
+      "min-font-size-inv",
+      "text-scale-factor",
+      "font-height",
+      "rotate",
+      "scale-x",
     ]);
     const tokenReferences = [...css.matchAll(/var\(--([a-z0-9-]+)\)/g)].map(
       ([, token]) => token
@@ -857,9 +1055,48 @@ describe("Tangerine Terminal theme contract", () => {
       expect(frame).toContain("border: 1px solid var(--border-subtle);");
       expect(frame).not.toContain("--danger");
     }
+
+    // Seven dialogs share these action rules. The (0,1,1) tone rule once
+    // outranked `.button--danger`, so Detach drew neutral; it may size every
+    // button but must exempt the danger action from its tone.
+    const actionButton = extractRuleBody(css, ".pr-detach-warning-dialog__actions button");
+    expect(actionButton).not.toMatch(/(^|\s)(border|border-color|background|background-color|color)\s*:/);
     expect(
-      extractRuleBody(css, ".pr-detach-warning-dialog__actions .button--danger"),
-    ).toContain("border-color: var(--danger-border);");
+      extractRuleBody(css, ".pr-detach-warning-dialog__actions button:where(:not(.button--danger))"),
+    ).toContain("border-color: var(--border-subtle);");
+  });
+
+  it("tones every destructive button through one unscoped .button--danger", () => {
+    // `.button--danger` was once selected only under the detach-PR dialog, so
+    // the Delete profile and Delete key confirms that also carried it drew as
+    // plain buttons. Five other classes each restated the tone their own way.
+    const rules = rendererStylesheets.flatMap(({ sheet, source }) =>
+      parseStyleRules(source).map((rule) => ({ ...rule, sheet })),
+    );
+
+    const base = rules.filter((rule) => rule.selectors.includes(".button--danger"));
+    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([[APP_CSS_SHEET, []]]);
+    expect(base[0]?.body).toContain("border-color: var(--danger-border);");
+    expect(base[0]?.body).toContain("color: var(--danger-text);");
+
+    // Any other rule that selects the modifier may size or place it, never
+    // retone it. A `:not(.button--danger)` exemption does not select it.
+    const retones = rules
+      .filter((rule) => rule.selectors.some((selector) => {
+        const selects = selector.replace(/:not\([^)]*\)/g, "");
+        return /\.button--danger\b/.test(selects) && !selects.startsWith(".button--danger:");
+      }))
+      .filter((rule) => !rule.selectors.includes(".button--danger"))
+      .filter((rule) => /(^|\s|;)(border|border-color|background|background-color|color)\s*:/.test(rule.body))
+      .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`);
+    expect(retones).toEqual([]);
+
+    const retired = /\.(settings-danger-button|resources-button--danger|research-button--danger|env-button--danger|composer__action-button--danger)\b/;
+    expect(
+      rules
+        .filter((rule) => rule.selectors.some((selector) => retired.test(selector)))
+        .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`),
+    ).toEqual([]);
   });
 
   it("keeps the Codex config warning card neutral with a readable amber eyebrow", () => {
@@ -882,7 +1119,9 @@ describe("Tangerine Terminal theme contract", () => {
     // amber tint turned the Codex config warning into a beige panel in
     // blue-light (#2620). The accent tokens follow each theme's own hue and
     // stay allowed; the update banner frames itself in them on purpose.
-    const rules = collectAppCssRules();
+    // Feature stylesheets count too: the API key banners tinted their frames
+    // in api-keys-settings.css, which an app.css-only sweep never read.
+    const rules = collectRendererCssRules();
     const frames: string[][] = [];
     for (const rule of rules) {
       const fixed = /(?:^|[;{\s])position:\s*fixed\b/.test(rule.body);
@@ -917,7 +1156,7 @@ describe("Tangerine Terminal theme contract", () => {
       }
       for (const [, property, value] of rule.body.matchAll(frameDeclaration)) {
         if (statusTone.test(value)) {
-          offenders.push(`app.css:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
+          offenders.push(`${rule.sheet}:${rule.line} ${rule.selector} { ${property}: ${value.trim()} }`);
         }
       }
     }
@@ -970,7 +1209,7 @@ describe("Tangerine Terminal theme contract", () => {
     for (const selector of [
       ".settings-archive-banner",
       ".settings-plugin-notice",
-      ".federation-disconnected-banner",
+      ".thread-peer-offline-notice",
       ".settings-inline-notice",
       ".rbac-callout",
       ".sidebar-error,\n.transcript-error",
@@ -985,7 +1224,7 @@ describe("Tangerine Terminal theme contract", () => {
     }
     const settled = extractRuleBody(
       css,
-      ".managed-progress--ok,\n.managed-progress--error,\n.managed-progress--notice",
+      ".progress-strip--ok,\n.progress-strip--error,\n.progress-strip--notice",
     );
     expect(settled).toContain("border-color: var(--border-subtle);");
     expect(settled).toContain("background: var(--bg-panel-elevated);");
@@ -1009,8 +1248,10 @@ describe("Tangerine Terminal theme contract", () => {
       .toContain("color: var(--status-warning-text);");
     expect(extractRuleBody(css, ".rbac-callout.is-danger .rbac-callout__icon"))
       .toContain("color: var(--danger-text);");
-    expect(extractRuleBody(css, ".federation-disconnected-banner__dot"))
+    expect(extractRuleBody(css, ".thread-peer-offline-notice__dot"))
       .toContain("background: var(--status-warning);");
+    expect(extractRuleBody(css, ".composer__queued--unavailable.composer__queued--warning .composer__queued-label"))
+      .toContain("color: var(--status-warning-text);");
   });
 
   it("sizes a notice to its content and scrolls only the text", () => {
@@ -1086,12 +1327,12 @@ describe("Tangerine Terminal theme contract", () => {
     expect(providerSelectRule).toContain("border-radius: 999px;");
     expect(providerSelectRule).toContain("background-color: var(--bg-input);");
     expect(providerSelectRule).toContain("font-size: 13px;");
-    expect(providerSelectRule).toContain("font-weight: 500;");
+    expect(providerSelectRule).toContain("font-weight: var(--font-weight-medium);");
     expect(composerSelectRule).toContain("min-height: 26px;");
     expect(composerSelectRule).toContain("border-radius: 999px;");
     expect(composerSelectRule).toContain("background: var(--bg-input);");
     expect(composerSelectRule).toContain("font-size: 13px;");
-    expect(composerSelectRule).toContain("font-weight: 500;");
+    expect(composerSelectRule).toContain("font-weight: var(--font-weight-medium);");
   });
 
   it("keeps messaging indicators ahead of thread header title overflow", () => {
@@ -1320,9 +1561,11 @@ describe("Tangerine Terminal theme contract", () => {
     // is computed once on `.thread-view`, sidebar-aware (not a bare `vw`) so a
     // wide rail can't starve the chat on a narrow window. The panel renders at
     // it and the chat column reserves it (+ the 48px spine) — same value, so
-    // the panel can never render wider than its reserved gutter.
+    // the panel can never render wider than its reserved gutter. A right-docked
+    // thread terminal caps it further (`--thread-terminal-rail-cap`, written by
+    // `useThreadTerminalDock`), so the chat keeps its 400px with both beside it.
     expect(css).toMatch(
-      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\)\s*\);/
+      /--context-rail-effective:\s*min\(\s*var\(--context-rail-width, 380px\),\s*max\(240px, calc\(100vw - var\(--sidebar-reserve, 408px\) - 448px\)\),\s*var\(--thread-terminal-rail-cap, 100vw\)\s*\);/
     );
     expect(css).toContain(
       "padding-right: calc(var(--context-rail-effective, 380px) + 48px);"
@@ -1485,8 +1728,15 @@ describe("Tangerine Terminal theme contract", () => {
     );
     const pickerReactionRule = extractRuleBody(css, ".reaction-picker__option");
 
+    // The picker is a popover, so it follows the interface text size
+    // (Settings → General → Appearance) while the row chip follows the sidebar's.
+    // The offset is 0px on the bare :root, so at the default both draw the
+    // emoji at 16px.
     expect(threadReactionRule).toContain("font-size: 16px;");
-    expect(pickerReactionRule).toContain("font-size: 16px;");
+    expect(pickerReactionRule).toContain(
+      "font-size: calc(16px + var(--menu-text-offset));",
+    );
+    expect(tokens["menu-text-offset"]).toBe("0px");
     expect(threadReactionRule).toContain("font-variant-emoji: emoji;");
     expect(pickerReactionRule).toContain("font-variant-emoji: emoji;");
   });
@@ -1599,10 +1849,11 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("does not pull an unpinned first directory thread under the sticky header", () => {
     // An empty pinned lane still renders its zero-height append target before
-    // the first unpinned row. Its ordinary -2px margins cancel the 2px flex
-    // gaps on both sides, but at :first-child there is no leading gap. Letting
-    // that start margin survive reduced the row's 4px nominal clearance to
-    // 2px, so the z-index 5 header covered the focus ring's 4px outside reach.
+    // the first unpinned row. Its ordinary -2px start margin cancels one of
+    // the two 2px flex gaps around it, but at :first-child there is no
+    // leading gap. A negative start margin there reduced the row's 4px nominal
+    // clearance to 2px, so the z-index 5 header covered the focus ring's 4px
+    // outside reach; the first child cancels its following gap instead.
     const rowRing = extractRuleBody(
       css,
       ".thread-row:has(.thread-row__open:focus)",
@@ -1629,8 +1880,8 @@ describe("Tangerine Terminal theme contract", () => {
     expect(ringWidth).toBeGreaterThan(0);
     expect(ringOffset).toBeGreaterThanOrEqual(0);
     expect(detailsTopPadding).toBeGreaterThanOrEqual(ringWidth + ringOffset);
-    expect(pinDropBoundary).toContain("margin-block: -2px;");
-    expect(leadingPinDropBoundary).toContain("margin-block-start: 0;");
+    expect(pinDropBoundary).toContain("margin-block: -2px 0;");
+    expect(leadingPinDropBoundary).toContain("margin-block: 0 -2px;");
   });
 
   // The three focusable controls in the Star Map "View" popover: the chip that
@@ -1682,26 +1933,38 @@ describe("Tangerine Terminal theme contract", () => {
 
     const loneRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(loneRule).toContain("opacity: 0;");
     expect(loneRule).toContain(`min-width: ${buttonWidth}px;`);
 
     const splitRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(splitRule).toContain(`min-width: ${buttonWidth + targetsWidth}px;`);
 
     // extractRuleBody reads only the selector line before `{`, which is the
-    // keyboard half. Pin the mouse half to the same rules.
+    // open-menu arm. Pin the mouse and keyboard arms to the same rules.
     expect(css).toContain(
       ".directory-row__header--with-launchpad:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
     );
     expect(css).toContain(
       ".directory-row__header--with-launchpad.directory-row__header--split:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
+    );
+  });
+
+  it("keeps a project header's machine button shown while its menu is open", () => {
+    // Other machines… on a project card hangs its menu from this button as
+    // the card closes. Shown only on hover or keyboard focus, the button
+    // faded once the pointer left the header, and the menu hung under
+    // nothing, as the row kebab's menu did before its open arm.
+    expect(css).toMatch(
+      /\.directory-row__header:hover \.directory-row__launchpad-cluster,\s*\.directory-row__launchpad-cluster:has\(:focus-visible\),\s*\.directory-row__launchpad-cluster:has\(\[aria-expanded="true"\]\),[^{]*\{\s*opacity:\s*1;\s*\}/,
     );
   });
 
@@ -2082,7 +2345,12 @@ describe("Tangerine Terminal theme contract", () => {
     expect(directoryOptionRule).toContain(
       "grid-template-columns: minmax(0, 160px) minmax(0, 1fr);",
     );
-    expect(directoryOptionRule).toContain("min-height: 38px;");
+    // 38px at the default interface text size; the row grows with the
+    // menu axis so larger text still fits.
+    expect(directoryOptionRule).toContain(
+      "min-height: calc(38px + var(--menu-row-offset));",
+    );
+    expect(tokens["menu-row-offset"]).toBe("0px");
     expect(directoryMetaRule).toContain("text-align: right;");
     expect(directoryMetaRule).toContain("white-space: nowrap;");
   });
@@ -2112,8 +2380,19 @@ describe("Tangerine Terminal theme contract", () => {
     // collapsed. Both halves are locked: dropping the fixed one lets the
     // editor grow past the design cap on a tall display, and dropping the
     // `vh` one brings the short-window overflow back.
+    //
+    // The editor text size is an operator axis (Settings → General →
+    // Fonts), so the floor is derived from it: one line rounded DOWN, plus
+    // the padding, plus the border. Rounding down is what keeps it at or
+    // under the natural line at every notch; at the 14px default it is the
+    // 48px above.
     const tiptapRule = extractRuleBody(css, ".composer-tiptap-input");
-    expect(tiptapRule).toMatch(/min-height:\s*48px;/);
+    const floor = (extra: number) => new RegExp(
+      "min-height:\\s*calc\\(round\\(down,\\s*var\\(--editor-text-size\\)\\s*\\*\\s*1\\.6,"
+        + `\\s*1px\\)\\s*\\+\\s*${extra}px\\);`,
+    );
+    expect(tiptapRule).toMatch(floor(26));
+    expect(tiptapRule).toMatch(/line-height:\s*1\.6;/);
     expect(tiptapRule).toMatch(/max-height:\s*min\(280px,\s*34vh\);/);
     expect(tiptapRule).toMatch(/overflow-y:\s*auto;/);
 
@@ -2121,7 +2400,21 @@ describe("Tangerine Terminal theme contract", () => {
     // (-2 for the 1px border on each side of the wrapper) so the
     // editor visually fills the wrapper at the empty-state floor.
     const editorRule = extractRuleBody(css, ".composer-tiptap-input__editor");
-    expect(editorRule).toMatch(/min-height:\s*46px;/);
+    expect(editorRule).toMatch(floor(24));
+
+    const sizes = [...css.matchAll(/--editor-text-size:\s*([0-9.]+)px;/g)].map(
+      ([, size]) => Number(size),
+    );
+    // The :root default first, then the four notches.
+    expect(sizes).toHaveLength(5);
+    expect(sizes[0]).toBe(14);
+    expect(Math.floor(sizes[0]! * 1.6) + 26).toBe(48);
+    expect(Math.floor(sizes[0]! * 1.6) + 24).toBe(46);
+    for (const size of sizes) {
+      expect(Math.floor(size * 1.6) + 26, `${size}px floor`).toBeLessThanOrEqual(
+        size * 1.6 + 26,
+      );
+    }
 
     // The dead `<textarea>` variant (`.composer__input`) used to be
     // pinned here too, on the theory that it shared the floor. It had
@@ -2254,7 +2547,7 @@ describe("Tangerine Terminal theme contract", () => {
     for (const fragment of [
       "color: var(--text-muted);",
       "font-size: 12px;",
-      "font-weight: 500;",
+      "font-weight: var(--font-weight-medium);",
       "gap: 6px;",
     ]) {
       expect(settingsBreadcrumb).toContain(fragment);
@@ -2309,6 +2602,31 @@ describe("Tangerine Terminal theme contract", () => {
     expect(css).toMatch(
       /:root\[data-platform="win32"\]\s*\.activity-titlebar\s*\{[\s\S]*?padding-left:\s*14px;[\s\S]*?padding-right:\s*var\(--win-caption-w[\s\S]*?\}/,
     );
+    // On Linux the aux windows are frameless too, painting WindowControls as
+    // flex children at the right edge — 10px right inset and --bg-sidebar fill
+    // matching the main window's `.app-titlebar`.
+    expect(css).toMatch(
+      /:root\[data-platform="linux"\]\s*\.activity-titlebar\s*\{[\s\S]*?padding-left:\s*14px;[\s\S]*?padding-right:\s*10px;[\s\S]*?background:\s*var\(--bg-sidebar\);[\s\S]*?\}/,
+    );
+    // Caption controls must never squish when a narrow auxiliary window has a
+    // long breadcrumb.
+    expect(extractRuleBody(css, ".app-titlebar__controls")).toContain(
+      "flex: 0 0 auto;",
+    );
+    // Star Map renders `.activity-titlebar` on both strip platforms, so hide
+    // its duplicate in-sky BrandLockup there.
+    expect(css).toMatch(
+      new RegExp(
+        `${STRIP_PLATFORMS}\\s*\\.star-map__chrome\\s+\\.brand-lockup\\s*\\{[\\s\\S]*?display:\\s*none;[\\s\\S]*?\\}`,
+      ),
+    );
+    // Storage Maintenance must not style every descendant `<button>` broadly
+    // or it overrides `.app-titlebar__control` in the frameless Linux strip.
+    const storageCss = readFileSync(
+      path.resolve(testDir, "../../features/storage-maintenance/storage-maintenance.css"),
+      "utf8",
+    );
+    expect(storageCss).not.toMatch(/\.storage-maintenance\s+button\s*\{/);
     // The main sidebar masthead drops the stoplight gutter on every non-macOS
     // platform: there are no stoplights to clear. On the strip platforms it is
     // hidden outright (its wordmark + action buttons moved into the custom
@@ -2395,7 +2713,7 @@ describe("Tangerine Terminal theme contract", () => {
       expect(directoriesDivider).toContain(fragment);
     }
 
-    // The Directory threads disclosure reuses the divider primitive.
+    // The Unpinned disclosure reuses the divider primitive.
     // A late `font:` shorthand would reset the inherited 11px divider
     // size to the sidebar row size, making this label visibly oversized.
     const directoryThreadsDivider = extractRuleBody(
@@ -2438,6 +2756,23 @@ describe("Tangerine Terminal theme contract", () => {
     const inlineCodeRule = extractRuleBody(css, ".transcript-message__code");
     expect(inlineCodeRule).toContain("overflow-wrap: anywhere;");
     expect(inlineCodeRule).toContain("max-width: 100%;");
+    expect(inlineCodeRule).toContain("direction: ltr;");
+    expect(inlineCodeRule).toContain("unicode-bidi: isolate;");
+
+    const codeblockRule = extractRuleBody(css, ".transcript-codeblock");
+    expect(codeblockRule).toContain("direction: ltr;");
+    expect(codeblockRule).toContain("unicode-bidi: isolate;");
+
+    const diffRule = extractRuleBody(css, ".transcript-diff");
+    expect(diffRule).toContain("direction: ltr;");
+    expect(diffRule).toContain("unicode-bidi: isolate;");
+
+    const diffPathRule = extractRuleBody(css, ".transcript-diff__path");
+    expect(diffPathRule).toContain("direction: ltr;");
+    expect(diffPathRule).toContain("unicode-bidi: isolate;");
+
+    const intralineRule = extractRuleBody(css, ".transcript-diff__intraline");
+    expect(intralineRule).toContain("padding: 0;");
   });
 
   it("overlays the inline code copy affordance on hover and keyboard focus", () => {
@@ -2447,6 +2782,9 @@ describe("Tangerine Terminal theme contract", () => {
     );
     expect(inlineCodeWrapperRule).toContain("position: relative;");
     expect(inlineCodeWrapperRule).toContain("max-width: 100%;");
+    expect(inlineCodeWrapperRule).toContain("isolation: isolate;");
+    expect(inlineCodeWrapperRule).toContain("direction: ltr;");
+    expect(inlineCodeWrapperRule).toContain("unicode-bidi: isolate;");
     expect(inlineCodeWrapperRule).toContain("vertical-align: baseline;");
 
     const inlineCopyRule = extractRuleBody(css, ".transcript-copy-button--inline");
@@ -2457,21 +2795,35 @@ describe("Tangerine Terminal theme contract", () => {
       /\.transcript-message__inline-code \.transcript-message__code\s*\{/,
     );
 
+    const inlineIconRule = extractRuleBody(
+      css,
+      ".transcript-copy-button--inline::before",
+    );
+    expect(inlineIconRule).toContain("inset-inline-end: 6px;");
+
     const inlineOverlayRule = extractRuleBody(
       css,
       ".transcript-copy-button--inline::after",
     );
+    expect(inlineOverlayRule).toContain("inset-inline-end: 0;");
     expect(inlineOverlayRule).toContain("border: 1px solid var(--border-subtle);");
     expect(inlineOverlayRule).toContain(
       "background: color-mix(in srgb, var(--bg-panel-elevated) 92%, transparent);",
     );
 
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:focus-visible,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)\s*\{[\s\S]*?outline:\s*none;[\s\S]*?\}/,
     );
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
     );
+    expect(css).toMatch(
+      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+    );
+
+    const assistantRule = extractRuleBody(css, ".transcript-message--assistant");
+    expect(assistantRule).toContain("width: 100%;");
+    expect(assistantRule).toContain("max-width: 100%;");
   });
 
   it("wraps fenced code blocks the same way the composer does", () => {
@@ -2519,6 +2871,63 @@ describe("Tangerine Terminal theme contract", () => {
 
     const listRule = extractRuleBody(css, ".transcript-message__list");
     expect(listRule).toContain("overflow-wrap: anywhere;");
+  });
+
+  it("styles GFM task lists, footnotes, and dynamic ordered-list gutters with theme tokens and logical properties", () => {
+    const listRule = extractRuleBody(css, ".transcript-message__list");
+    expect(listRule).toContain("padding-inline-start: var(--list-gutter);");
+    expect(listRule).not.toContain("padding-left:");
+
+    const orderedListRule = extractRuleBody(css, "ol.transcript-message__list");
+    expect(orderedListRule).toContain("--list-gutter: 20px;");
+    expect(orderedListRule).toContain("padding-inline-start: var(--list-gutter);");
+    expect(orderedListRule).not.toContain("padding-left:");
+    expect(extractRuleBody(css, "ol.transcript-message__list > li::marker"))
+      .toContain("font-variant-numeric: tabular-nums;");
+
+    expect(extractRuleBody(css, ".thread-markdown .task-list-item"))
+      .toContain("list-style-type: none;");
+    const unorderedTaskListRule = extractRuleBody(
+      css,
+      ".thread-markdown ul.transcript-message__list.contains-task-list",
+    );
+    expect(unorderedTaskListRule).toContain("padding-inline-start: 22px;");
+    expect(unorderedTaskListRule).not.toContain("padding-left:");
+    const orderedTaskListRule = extractRuleBody(
+      css,
+      ".thread-markdown ol.transcript-message__list.contains-task-list",
+    );
+    expect(orderedTaskListRule).toContain("--list-gutter: 22px;");
+    expect(orderedTaskListRule).not.toContain("padding-left:");
+    expect(orderedTaskListRule).not.toContain("padding-inline-start:");
+    const taskCheckboxRule = extractRuleBody(
+      css,
+      '.thread-markdown .task-list-item > input[type="checkbox"],\n.thread-markdown .task-list-item > p:first-child > input[type="checkbox"]',
+    );
+    expect(taskCheckboxRule).toContain("margin-inline-start: -22px;");
+    expect(taskCheckboxRule).toContain("margin-inline-end: 4px;");
+    const taskChecked = extractRuleBody(
+      css,
+      '.thread-markdown .task-list-item > input[type="checkbox"]:checked,\n.thread-markdown .task-list-item > p:first-child > input[type="checkbox"]:checked',
+    );
+    expect(taskChecked).toContain("background: var(--accent-fill);");
+    const taskCheckmark = extractRuleBody(
+      css,
+      '.thread-markdown .task-list-item > input[type="checkbox"]:checked::after,\n.thread-markdown .task-list-item > p:first-child > input[type="checkbox"]:checked::after',
+    );
+    expect(taskCheckmark).toContain("var(--button-text)");
+
+    const footnotesSection = extractRuleBody(css, ".thread-markdown section[data-footnotes]");
+    expect(footnotesSection).toContain("border-top: 1px solid var(--border-subtle);");
+    expect(footnotesSection).toContain("color: var(--text-secondary);");
+    expect(extractRuleBody(css, ".thread-markdown section[data-footnotes] > .sr-only"))
+      .toContain("overflow: hidden;");
+    expect(extractRuleBody(css, ".thread-markdown a[data-footnote-ref]"))
+      .toContain("font-variant-numeric: tabular-nums;");
+    const footnoteBackref = extractRuleBody(css, ".thread-markdown a[data-footnote-backref]");
+    expect(footnoteBackref).toContain("color: var(--text-muted);");
+    expect(footnoteBackref).toContain("margin-inline-start: 4px;");
+    expect(footnoteBackref).not.toContain("margin-left:");
   });
 
   it("wraps long markdown table headers, label cells, and unbroken cell text without cell-to-cell overflow", () => {
@@ -2643,6 +3052,169 @@ describe("Tangerine Terminal theme contract", () => {
       ".thread-markdown__table-scroll :where(:focus-visible)",
     );
     expect(innerFocusRule).toContain("scroll-margin-inline:");
+
+    expect(tableRule).toContain("border-collapse: separate;");
+    expect(tableRule).toContain("border-spacing: 0;");
+
+    const stickyWrapRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-wrap[data-sticky-header=\"true\"]",
+    );
+    expect(stickyWrapRule).toContain("z-index: 3;");
+
+    const ancestorStickyThRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-wrap[data-sticky-mode=\"scroll-ancestor\"]\n  .thread-markdown__thead\n  .thread-markdown__th",
+    );
+    expect(ancestorStickyThRule).toContain("transform: translateY(var(--table-sticky-y, 0px));");
+
+    expect(css).toContain("@keyframes thread-markdown-table-sticky-y");
+    expect(css).toContain("@supports (animation-timeline: view())");
+    expect(css).toContain("view-timeline-name: --table-sticky-y;");
+    expect(css).toContain("animation-timeline: --table-sticky-y;");
+    expect(css).toContain("exit-crossing var(--table-sticky-start-offset, 0px)");
+
+    const nativeStickyThRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-wrap--native-sticky\n  .thread-markdown__thead\n  .thread-markdown__th",
+    );
+    expect(nativeStickyThRule).toContain("position: sticky;");
+    expect(nativeStickyThRule).toContain("top: 0;");
+
+    const pinnedColRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"]\n  .thread-markdown__th:first-child,\n.thread-markdown__table-wrap[data-pinned-col-active=\"true\"]\n  .thread-markdown__td:first-child",
+    );
+    expect(pinnedColRule).toContain("position: sticky;");
+    expect(pinnedColRule).toContain("inset-inline-start: 0;");
+    expect(pinnedColRule).not.toContain("left: 0;");
+
+    // Internal stacking ladder inside `.thread-markdown__table-wrap` (isolated):
+    // active inline code (1) < scroll fades (2) < pinned td (3) < sticky th (4)
+    // < pinned th corner (5), and image buttons isolate their own overlays.
+    const zIndexOf = (body: string) => Number(body.match(/z-index:\s*(\d+);/)?.[1]);
+    const ruleBodiesFor = (selector: string) => {
+      const normalized = selector.replace(/\s+/g, " ").trim();
+      return appStyleRules
+        .filter((rule) =>
+          rule.atRules.length === 0
+          && rule.selectors.some((item) => item.replace(/\s+/g, " ").trim() === normalized),
+        )
+        .map((rule) => rule.body)
+        .join("\n");
+    };
+    const activeInlineCopyRule = ruleBodiesFor(".transcript-copy-button--inline:hover");
+    const pinnedTdRule = ruleBodiesFor(
+      ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"] .thread-markdown__td:first-child",
+    );
+    const pinnedThRule = ruleBodiesFor(
+      ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"] .thread-markdown__th:first-child",
+    );
+    const activeInlineZ = zIndexOf(activeInlineCopyRule);
+    const fadeZ = zIndexOf(fadeSharedRule);
+    const pinnedTdZ = zIndexOf(pinnedTdRule);
+    const ancestorStickyThZ = zIndexOf(ancestorStickyThRule);
+    const nativeStickyThZ = zIndexOf(nativeStickyThRule);
+    const pinnedThZ = zIndexOf(pinnedThRule);
+    expect(activeInlineZ).toBeGreaterThan(0);
+    expect(fadeZ).toBeGreaterThan(activeInlineZ);
+    expect(pinnedTdZ).toBeGreaterThan(fadeZ);
+    expect(ancestorStickyThZ).toBeGreaterThan(pinnedTdZ);
+    expect(nativeStickyThZ).toBeGreaterThan(pinnedTdZ);
+    expect(pinnedThZ).toBeGreaterThan(ancestorStickyThZ);
+    expect(pinnedThZ).toBeGreaterThan(nativeStickyThZ);
+
+    const imageButtonRule = extractRuleBody(
+      css,
+      ".transcript-message__image-button,\n.transcript-activity__image-button",
+    );
+    expect(imageButtonRule).toContain("isolation: isolate;");
+
+    const todosBodyRule = extractRuleBody(css, ".thread-todos-panel__body");
+    expect(todosBodyRule).toContain("isolation: isolate;");
+    const todosThreadTitleRule = extractRuleBody(css, ".thread-todos-panel__thread-title");
+    const todosGroupTitleRule = extractRuleBody(css, ".thread-todos-panel__group-title");
+    expect(zIndexOf(todosThreadTitleRule)).toBeGreaterThan(zIndexOf(stickyWrapRule));
+    expect(zIndexOf(todosGroupTitleRule)).toBeGreaterThan(zIndexOf(todosThreadTitleRule));
+
+    const commandPaneRule = extractRuleBody(
+      css,
+      ".transcript-command__block,\n.transcript-command__output",
+    );
+    expect(commandPaneRule).toContain("isolation: isolate;");
+    const commandFadeRule = extractRuleBody(
+      css,
+      ".transcript-command__block::before,\n.transcript-command__block::after,\n.transcript-command__output::before,\n.transcript-command__output::after",
+    );
+    expect(zIndexOf(commandFadeRule)).toBeGreaterThan(activeInlineZ);
+
+    const cellLogicalRule = extractRuleBody(css, ".thread-markdown__th,\n.thread-markdown__td");
+    expect(cellLogicalRule).toContain("text-align: start;");
+    expect(cellLogicalRule).not.toContain("text-align: left;");
+
+    // The toolbar is a row above the table at its inline end, never a layer
+    // over the header row.
+    const tableActionsRule = extractRuleBody(css, ".thread-markdown__table-actions");
+    expect(tableActionsRule).toContain("justify-content: flex-end;");
+    expect(tableActionsRule).not.toContain("position: absolute;");
+    expect(tableActionsRule).not.toContain("right:");
+
+    // After other prose, the toolbar floats above the table's top edge
+    // instead of reserving a row, so the gap before a table matches the gap
+    // between paragraphs. It must stay outside the table (bottom: 100%),
+    // opaque, and inert while hidden so it never blocks the prose under it.
+    // A table that opens its container keeps the in-flow row, and so does a
+    // table after only a quote's Copy button (the quote's scroll box clips a
+    // floated toolbar) or after a rule (too short to float over). Dropping an
+    // exclusion changes this selector, so the lookup below fails.
+    const overlayFrameSelector = ":is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *)";
+    const overlayRuleBody = (selector: string) => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start).toBeGreaterThan(-1);
+      expect(css.slice(css.lastIndexOf("@media", start), start)).toMatch(/^@media \(hover: hover\) \{/);
+      return css.slice(start, css.indexOf("\n  }", start));
+    };
+    // The frame anchors bottom: 100%; without it the toolbar lands on a
+    // distant positioned ancestor.
+    expect(overlayRuleBody(overlayFrameSelector)).toContain("position: relative;");
+    const overlayRule = overlayRuleBody(`${overlayFrameSelector} > .thread-markdown__table-actions`);
+    expect(overlayRule).toContain("position: absolute;");
+    expect(overlayRule).toContain("bottom: 100%;");
+    expect(overlayRule).toContain("inset-inline-end: 0;");
+    expect(overlayRule).toContain("background: var(--bg-panel-elevated);");
+    expect(overlayRule).toContain("pointer-events: none;");
+    expect(overlayRule).not.toMatch(/\n\s*top:/);
+    // Under the pinned transcript headers (z-index 4 and up).
+    expect(overlayRule).toContain("z-index: 3;");
+
+    const pinActionVisibleRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"])\n  .thread-markdown__table-action--pin",
+    );
+    expect(pinActionVisibleRule).toContain("display: inline-flex;");
+
+    const emptyActionBarRule = extractRuleBody(
+      css,
+      ".thread-markdown__table-frame:not(:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"]))\n  > .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy))",
+    );
+    expect(emptyActionBarRule).toContain("display: none;");
+
+    const tableViewerRule = extractRuleBody(css, ".table-viewer-modal__content");
+    expect(tableViewerRule).toContain("width:");
+    expect(tableViewerRule).toContain("height:");
+
+    // The viewer's table scrolls inside the dialog only while every box from
+    // the markdown column down to the scroll box is a shrinkable flex item.
+    // The frame sits between the column and the wrap, so it must fill too;
+    // otherwise it grows to the table's height and the body clips the rows.
+    const viewerFillRule = extractRuleBody(
+      css,
+      ".table-viewer-modal__markdown > .thread-markdown__table-frame,\n.table-viewer-modal__markdown .thread-markdown__table-wrap--native-sticky",
+    );
+    expect(viewerFillRule).toContain("display: flex;");
+    expect(viewerFillRule).toContain("flex: 1 1 auto;");
+    expect(viewerFillRule).toContain("flex-direction: column;");
+    expect(viewerFillRule).toContain("min-height: 0;");
   });
 
   it("bounds long transcript code and quote blocks with their own vertical scroll", () => {
@@ -2656,6 +3228,45 @@ describe("Tangerine Terminal theme contract", () => {
     expect(quoteRule).toContain("overflow-y: auto;");
     expect(quoteRule).toContain("overflow-x: hidden;");
     expect(quoteRule).toContain("scrollbar-gutter: stable;");
+    expect(quoteRule).toContain("border-inline-start: 2px solid var(--border-strong);");
+    expect(quoteRule).toContain("padding-inline: 14px 38px;");
+    expect(quoteRule).toContain("border-start-start-radius: 0;");
+    expect(quoteRule).toContain("border-start-end-radius: 6px;");
+    expect(quoteRule).not.toContain("border-left:");
+
+    const quoteCopyRule = extractRuleBody(
+      css,
+      ".transcript-message__blockquote .transcript-copy-button--section",
+    );
+    expect(quoteCopyRule).toContain("inset-inline-end: 0;");
+    expect(quoteCopyRule).not.toContain("right:");
+
+    const composerQuoteRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor blockquote",
+    );
+    expect(composerQuoteRule).toContain("border-inline-start: 2px solid var(--border-strong);");
+    expect(composerQuoteRule).toContain("padding-inline-start: 10px;");
+
+    const composerListRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor ul,\n.composer-tiptap-input__editor ol",
+    );
+    expect(composerListRule).toContain("padding-inline-start: 20px;");
+
+    const composerCodeRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor :not(pre) > code",
+    );
+    expect(composerCodeRule).toContain("direction: ltr;");
+    expect(composerCodeRule).toContain("unicode-bidi: isolate;");
+
+    const composerPreRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor pre",
+    );
+    expect(composerPreRule).toContain("direction: ltr;");
+    expect(composerPreRule).toContain("unicode-bidi: isolate;");
 
     const focusRule = extractRuleBody(
       css,
@@ -2695,14 +3306,16 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("keeps the directory pin boundary neutral in both densities", () => {
     // Both densities share one 2px list gap since the 2026-08 inter-card
-    // spacing pass, so a single boundary compensation pairs with it — the
-    // boundary stays layout-neutral as long as these two values match.
+    // spacing pass. The zero-height boundary sits between two gaps where
+    // without it there would be one, so it cancels exactly one: the boundary
+    // stays layout-neutral as long as the two values match. Cancelling both
+    // put the row after it flush against the row before it.
     expect(
       extractRuleBody(css, ".sidebar-list,\n.directory-groups"),
     ).toContain("gap: 2px;");
     expect(
       extractRuleBody(css, ".directory-row__pin-drop-boundary"),
-    ).toContain("margin-block: -2px;");
+    ).toContain("margin-block: -2px 0;");
   });
 
   it("aligns the sidebar masthead and lanes to one shared inset system", () => {
@@ -2805,14 +3418,25 @@ describe("Tangerine Terminal theme contract", () => {
   });
 
   it("scrolls the Settings nav's section list without letting the reserved gutter move the rows", () => {
-    // Regression guard. `.settings-nav` clips (that is what keeps the
-    // bleed below from escaping the column), so the section list needs a
-    // scroll container of its own or its tail is simply unreachable at
-    // the 640px minimum window height. The nav must KEEP clipping — the
-    // fix is the inner lane, not `overflow: auto` on the nav, which would
-    // scroll the brand out from under the stoplights.
+    // Regression guard. `.settings-nav` clips without becoming a scroll
+    // container (`overflow: clip` + explicit `min-width: 0; min-height: 0;`
+    // keeps the bleed below inside the column while preventing `scrollIntoView`
+    // from shifting the nav sideways under wide fallback/custom fonts), so the
+    // section list needs a scroll container of its own or its tail is simply
+    // unreachable at the 640px minimum window height. The nav must KEEP
+    // clipping — the fix is the inner lane, not `overflow: auto` on the nav,
+    // which would scroll the brand out from under the stoplights.
     const nav = extractRuleBody(css, ".settings-nav");
-    expect(nav).toContain("overflow: hidden;");
+    expect(nav).toContain("overflow: clip;");
+    expect(nav).not.toContain("overflow: hidden;");
+    expect(nav).toContain("min-width: 0;");
+    expect(nav).toContain("min-height: 0;");
+
+    for (const selector of [".settings-screen", ".settings-main"]) {
+      const frame = extractRuleBody(css, selector);
+      expect(frame).toContain("overflow: clip;");
+      expect(frame).not.toContain("overflow: hidden;");
+    }
 
     const lane = extractRuleBody(css, ".settings-nav__sections");
     expect(lane).toContain("overflow-y: auto;");
@@ -3086,12 +3710,15 @@ describe("color theme contract", () => {
     const alias = value.match(/^var\(--([a-z0-9-]+)\)$/)?.[1];
     if (alias) return paint(theme, theme[alias], background);
     const overlay = value.match(
-      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, transparent\)$/,
+      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, (?<target>transparent|var\(--[a-z0-9-]+\)|#[0-9a-f]{6})\)$/,
     )?.groups;
     if (overlay) {
+      const targetColor = overlay.target === "transparent"
+        ? background
+        : paint(theme, overlay.target, background);
       return composite(
-        paint(theme, overlay.base, background),
-        background,
+        paint(theme, overlay.base, targetColor),
+        targetColor,
         Number(overlay.pct) / 100,
       );
     }
@@ -3543,6 +4170,21 @@ describe("color theme contract", () => {
     }
   });
 
+  it("keeps each accent ramp step visible", () => {
+    // Hover and pressed states swap --accent for --accent-strong (the
+    // incident explorer's token bars). Retuning --accent alone in Latte left
+    // the pair 1.007:1 apart, so the swap drew nothing. The tightest designed
+    // step is Phosphor's 1.030:1.
+    const RAMP_STEP_FLOOR = 1.025;
+    for (const [name, theme] of Object.entries(themes)) {
+      const color = (token: string): string => paint(theme, theme[token], "#000000");
+      expect(contrastRatio(color("accent"), color("accent-strong")), `${name}: accent to strong`)
+        .toBeGreaterThanOrEqual(RAMP_STEP_FLOOR);
+      expect(contrastRatio(color("accent-strong"), color("accent-bright")), `${name}: strong to bright`)
+        .toBeGreaterThanOrEqual(RAMP_STEP_FLOOR);
+    }
+  });
+
   it("keeps borrowed palettes on their upstream colors unless AA moves them", () => {
     // Each token starts from Catppuccin's own color. One that clears its
     // floor there keeps it; one that fails moves by lightness only, so it
@@ -3659,13 +4301,30 @@ describe("color theme contract", () => {
     // Thread rows hover in the sidebar and the panel, and secondary buttons
     // and cards sit raised on the panel. A hover or raised token equal to
     // the surface under it draws nothing, which is how both Solarized
-    // themes first shipped.
-    for (const [name, theme] of Object.entries(themes)) {
+    // themes first shipped. A hover one step off the surface draws nothing
+    // either: Catppuccin Latte's thread rows hovered at 1.02:1 in the
+    // sidebar, and Tangerine light's at 1.036:1. Every other theme's hover
+    // steps at least 1.048:1.
+    const HOVER_STEP_FLOOR = 1.04;
+    const root = extractRootTokens(css);
+    const hovered = {
+      "tangerine-dark": root,
+      "tangerine-light": {
+        ...root,
+        ...extractTokensForSelector(css, ':root[data-theme="light"]'),
+      },
+      ...themes,
+    };
+    for (const [name, theme] of Object.entries(hovered)) {
       const surface = (token: string): string => paint(theme, theme[token], "#000000");
-      expect(surface("bg-panel-hover"), `${name}: hover on the panel`)
-        .not.toBe(surface("bg-panel"));
-      expect(surface("bg-panel-hover"), `${name}: hover in the sidebar`)
-        .not.toBe(surface("bg-sidebar"));
+      expect(
+        contrastRatio(surface("bg-panel-hover"), surface("bg-panel")),
+        `${name}: hover on the panel`,
+      ).toBeGreaterThanOrEqual(HOVER_STEP_FLOOR);
+      expect(
+        contrastRatio(surface("bg-panel-hover"), surface("bg-sidebar")),
+        `${name}: hover in the sidebar`,
+      ).toBeGreaterThanOrEqual(HOVER_STEP_FLOOR);
       expect(surface("bg-panel-elevated"), `${name}: raised on the panel`)
         .not.toBe(surface("bg-panel"));
     }
@@ -3769,5 +4428,82 @@ describe("color theme contract", () => {
       "terminal-ansi-red": "#dc322f",
       "terminal-ansi-blue": "#268bd2",
     });
+  });
+
+  it("keeps diff rows, intraline marks, codeblock focus rings, and diff toggles accessible across all themes", () => {
+    const root = extractRootTokens(css);
+    const allThemes = {
+      "tangerine-dark": root,
+      "tangerine-light": {
+        ...root,
+        ...extractTokensForSelector(css, ':root[data-theme="light"]'),
+      },
+      ...themes,
+    };
+
+    const readBackground = (selector: string): string => {
+      const rule = extractRuleBody(css, selector);
+      const match = rule.match(/background:\s*([^;]+);/);
+      expect(match?.[1], `background in ${selector}`).toBeDefined();
+      return match![1].trim();
+    };
+
+    const rowAddedBgExpr = readBackground(
+      ".transcript-diff__row--added,\n.transcript-diff__split-cell--added",
+    );
+    const rowRemovedBgExpr = readBackground(
+      ".transcript-diff__row--removed,\n.transcript-diff__split-cell--removed",
+    );
+    const intralineAddedBgExpr = readBackground(".transcript-diff__intraline--added");
+    const intralineRemovedBgExpr = readBackground(".transcript-diff__intraline--removed");
+
+    const fgTokens = [
+      "text-primary",
+      "text-secondary",
+      "text-muted",
+      "syntax-foreground",
+      "syntax-token-comment",
+      "syntax-token-keyword",
+      "syntax-token-string",
+      "syntax-token-function",
+      "syntax-token-constant",
+      "syntax-token-parameter",
+      "syntax-token-string-expression",
+      "syntax-token-punctuation",
+      "syntax-token-link",
+      "success-text",
+      "danger-text",
+    ];
+
+    for (const [themeName, theme] of Object.entries(allThemes)) {
+      const panel = paint(theme, theme["bg-panel"], "#000000");
+      const surfaces: Array<[string, string]> = [
+        ["row-added", paint(theme, rowAddedBgExpr, panel)],
+        ["row-removed", paint(theme, rowRemovedBgExpr, panel)],
+        ["intraline-added", paint(theme, intralineAddedBgExpr, paint(theme, rowAddedBgExpr, panel))],
+        ["intraline-removed", paint(theme, intralineRemovedBgExpr, paint(theme, rowRemovedBgExpr, panel))],
+      ];
+      for (const [surfaceName, bg] of surfaces) {
+        for (const fgToken of fgTokens) {
+          const fg = paint(theme, `var(--${fgToken})`, bg);
+          expect(
+            contrastRatio(fg, bg),
+            `${themeName}: ${fgToken} on ${surfaceName}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+
+    // Code block pre focus ring stays inside the overflow:hidden frame.
+    expect(extractRuleBody(css, ".transcript-codeblock .transcript-message__pre:focus-visible"))
+      .toContain("outline-offset: -2px;");
+
+    // Code block header chrome is non-selectable during cross-message native copies.
+    expect(extractRuleBody(css, ".transcript-codeblock__header"))
+      .toContain("user-select: none;");
+
+    // Diff Unified/Split toggles meet the 24px WCAG 2.2 target-size floor.
+    expect(extractRuleBody(css, ".transcript-diff__mode-button"))
+      .toMatch(/min-height:\s*24px;/);
   });
 });

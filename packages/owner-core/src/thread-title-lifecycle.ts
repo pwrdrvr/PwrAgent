@@ -161,9 +161,10 @@ export class ThreadTitleLifecycle {
           }
         }
         params.onPlaceholderSettled();
-        // Claude's adapter requests its own native title. Keep the local prompt
-        // placeholder eligible for session_info_update, without another model call.
-        if (params.backend === "acp:claude") {
+        // Claude and Antigravity publish their own titles via session_info_update.
+        // Leave the prompt placeholder eligible for that update without opening
+        // a second coding session just to name the first.
+        if (params.backend === "acp:claude" || params.backend === "acp:antigravity") {
           return;
         }
       } else {

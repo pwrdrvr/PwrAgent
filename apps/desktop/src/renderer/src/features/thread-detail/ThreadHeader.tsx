@@ -1,3 +1,4 @@
+import { DaybreakIndicator } from "../DaybreakIndicator";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -9,7 +10,6 @@ import { paintsAppTitleBar } from "../../lib/window-chrome";
 import { useThreadLinkHoverSource } from "../../lib/thread-links";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { HistoryIcon } from "../../icons/HistoryIcon";
-import { SubAgentsIcon } from "../../icons/SubAgentsIcon";
 import { FederationStatusControl } from "../federation-activity/FederationStatusControl";
 import { PanelToggleButtons } from "../chrome/PanelToggleButtons";
 import {
@@ -59,8 +59,9 @@ type ThreadHeaderProps = {
   project?: ThreadHeaderProject;
   thread: NavigationThreadSummary;
   /**
-   * The machine the thread runs on, shown wherever the launchpad showed its
-   * machine chip, so starting a thread leaves the machine where it was.
+   * The thread's machine, displayed as a fixed chip in the header.
+   * The launchpad's machine chip appears in the Machine section of the
+   * composer's Where panel.
    */
   machine?: MachineChipValue;
   backends?: BackendSummary[];
@@ -99,10 +100,6 @@ type ThreadHeaderProps = {
    */
   history?: HistoryNavControls;
   rewind?: {
-    disabledReason?: string;
-    onOpen: () => void;
-  };
-  workflowBudget?: {
     disabledReason?: string;
     onOpen: () => void;
   };
@@ -161,7 +158,6 @@ export function ThreadHeader(props: ThreadHeaderProps) {
     threadId: props.thread.id,
   });
   const rewindTooltip = useViewportTooltip({ className: "viewport-tooltip" });
-  const workflowBudgetTooltip = useViewportTooltip({ className: "viewport-tooltip" });
 
   return (
     <header className="thread-header">
@@ -238,6 +234,13 @@ export function ThreadHeader(props: ThreadHeaderProps) {
                 )}
               </h2>
             </div>
+            <DaybreakIndicator
+              program={props.thread.cyberAccessProgram}
+              model={props.thread.model}
+              models={props.thread.source === "codex" ? props.backends?.find(
+                (backend) => backend.kind === "codex" && backend.available,
+              )?.launchpadOptions?.models : undefined}
+            />
             {props.machine ? (
               <span className="thread-header__machine">
                 <FixedMachineChip machine={props.machine} />
@@ -263,7 +266,7 @@ export function ThreadHeader(props: ThreadHeaderProps) {
             ) : null}
             {props.thread.automationSummary?.totalCount ? (
               <span
-                className="thread-row__chip thread-row__chip--automation"
+                className="thread-row__chip"
                 title={formatThreadAutomationTitle(props.thread)}
               >
                 {formatThreadAutomationChip(props.thread)}
@@ -305,41 +308,6 @@ export function ThreadHeader(props: ThreadHeaderProps) {
             </button>
           ) : null}
           {rewindTooltip.tooltipNode}
-          {props.workflowBudget ? (
-            <button
-              aria-disabled={props.workflowBudget.disabledReason ? true : undefined}
-              aria-label={
-                props.workflowBudget.disabledReason ?? "Configure Grok workflow budgets"
-              }
-              className={`thread-header__rewind-toggle${
-                props.workflowBudget.disabledReason ? " is-disabled" : ""
-              }`}
-              type="button"
-              onBlur={workflowBudgetTooltip.hide}
-              onClick={() => {
-                workflowBudgetTooltip.hide();
-                if (!props.workflowBudget?.disabledReason) {
-                  props.workflowBudget?.onOpen();
-                }
-              }}
-              onFocus={(event) =>
-                workflowBudgetTooltip.show(
-                  event.currentTarget,
-                  props.workflowBudget?.disabledReason ?? "Configure workflow budgets",
-                )
-              }
-              onMouseEnter={(event) =>
-                workflowBudgetTooltip.show(
-                  event.currentTarget,
-                  props.workflowBudget?.disabledReason ?? "Configure workflow budgets",
-                )
-              }
-              onMouseLeave={workflowBudgetTooltip.hide}
-            >
-              <SubAgentsIcon size={14} />
-            </button>
-          ) : null}
-          {workflowBudgetTooltip.tooltipNode}
           {props.layout && !hasAppTitleBar ? (
             <PanelToggleButtons
               sidebarOpen={props.layout.sidebarOpen}

@@ -18,7 +18,7 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createSubthreadTrays } from "../../renderer/src/features/navigation/subthread-trays";
 import { changesOperatorQueueMounts } from "../operator-requests/operator-request-mount-change";
 
-const providerRegistry = vi.hoisted(() => ({ archiveThread: vi.fn(), publishLocalEvent: vi.fn(async () => {}), listThreadSearchCandidates: vi.fn() }));
+const providerRegistry = vi.hoisted(() => ({ archiveThread: vi.fn(), threadArchiveBusy: vi.fn(() => undefined), publishLocalEvent: vi.fn(async () => {}), listThreadSearchCandidates: vi.fn() }));
 vi.mock("../app-server/backend-registry", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../app-server/backend-registry")>()),
   getDesktopBackendRegistry: () => providerRegistry,
@@ -224,7 +224,7 @@ describe("Federation nested archive placement", () => {
       backend: "codex", threadId: "leaf", archivedAt: 1000, cleanup: [],
     });
     const { writes } = await measureSqliteWrites(() => runtime.localBackend().archiveThread({ backend: "codex", threadId: "leaf" }));
-    expect(archive).toHaveBeenCalledWith({ backend: "codex", threadId: "leaf" });
+    expect(archive).toHaveBeenCalledWith({ backend: "codex", threadId: "leaf", refuseBusy: true });
     expect(runtime.remoteNavigationQueryPage).not.toHaveBeenCalled();
     expect(remoteUpdate).not.toHaveBeenCalled();
     expectSqliteWriteBudget({ scenario: "federation-archive-leaf-preparation", writes,

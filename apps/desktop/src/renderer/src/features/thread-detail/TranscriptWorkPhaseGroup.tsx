@@ -1,3 +1,4 @@
+import { TranscriptDisclosureEntry } from "./transcript-disclosure-state";
 import { memo, useEffect, useId, useMemo, useState } from "react";
 import type {
   AppServerBackendKind,
@@ -15,12 +16,15 @@ import type { ThreadLinkSource } from "../../lib/thread-links";
 import { TranscriptActivity, TranscriptActivityRun } from "./TranscriptActivity";
 import { TranscriptImageTile, TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
+import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { formatElapsedMs } from "./transcript-render-items";
 import { collectThreadImageGallery } from "./thread-image-gallery";
 import { buildWorkPhaseDisplayItems } from "./work-phase-display-items";
 
 type TranscriptWorkPhaseGroupProps = {
+  active?: boolean;
+  activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
   applications?: DesktopApplicationsSnapshot;
@@ -29,10 +33,11 @@ type TranscriptWorkPhaseGroupProps = {
   desktopApi?: Pick<
     DesktopApi,
     "copyText" | "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile" | "readThread"
-  >;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   entries: AppServerThreadEntry[];
   expanded: boolean;
   expandedActivityIds?: ReadonlySet<string>;
+  expandedReasoningIds?: ReadonlySet<string>;
   fileViewerContext?: MarkdownFileViewerContext;
   label: string;
   parentThreadId?: string;
@@ -42,6 +47,7 @@ type TranscriptWorkPhaseGroupProps = {
   threadLinkSource?: ThreadLinkSource;
   toggleKey?: string;
   onActivityExpandedChange?: (activityId: string, expanded: boolean) => void;
+  onReasoningExpandedChange?: (entryId: string, expanded: boolean) => void;
   onOpenImage?: (image: AppServerThreadImagePart) => void;
   onToggle: (toggleKey?: string) => void;
 };
@@ -63,6 +69,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
   return (
     <div
       className="transcript-work-phase-group"
+      data-active={props.active || typeof props.activeStartedAt === "number" ? "true" : undefined}
       data-expanded={props.collapsible && props.expanded ? "true" : undefined}
     >
       {props.collapsible ? (
@@ -83,6 +90,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
             <span className="transcript-work-phase-group__chevron" aria-hidden="true" />
             <span>
               <TranscriptWorkPhaseGroupLabel
+                activeLabelSuffix={props.activeLabelSuffix}
                 activeStartedAt={props.activeStartedAt}
                 activeVerb={props.activeVerb}
                 label={props.label}
@@ -93,6 +101,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
       ) : (
         <div className="transcript-work-phase-group__label">
           <TranscriptWorkPhaseGroupLabel
+            activeLabelSuffix={props.activeLabelSuffix}
             activeStartedAt={props.activeStartedAt}
             activeVerb={props.activeVerb}
             label={props.label}
@@ -113,21 +122,25 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
               threadLinkSource={props.threadLinkSource}
             />
           ) : (
-            renderEntry({
-              applications: props.applications,
-              directoryPaths: props.directoryPaths,
-              desktopApi: props.desktopApi,
-              entry: item.entry,
-              expandedActivityIds: props.expandedActivityIds,
-              fileViewerContext: props.fileViewerContext,
-              onActivityExpandedChange: props.onActivityExpandedChange,
-              onOpenImage: props.onOpenImage,
-              parentThreadId: props.parentThreadId ?? "",
-              parentThreadBackend: props.parentThreadBackend,
-              skills: props.skills,
-              subAgents: props.subAgents,
-              threadLinkSource: props.threadLinkSource,
-            })
+            <TranscriptDisclosureEntry.Provider key={item.entry.id} value={item.entry.id}>
+              {renderEntry({
+                applications: props.applications,
+                directoryPaths: props.directoryPaths,
+                desktopApi: props.desktopApi,
+                entry: item.entry,
+                expandedActivityIds: props.expandedActivityIds,
+                expandedReasoningIds: props.expandedReasoningIds,
+                fileViewerContext: props.fileViewerContext,
+                onActivityExpandedChange: props.onActivityExpandedChange,
+                onReasoningExpandedChange: props.onReasoningExpandedChange,
+                onOpenImage: props.onOpenImage,
+                parentThreadId: props.parentThreadId ?? "",
+                parentThreadBackend: props.parentThreadBackend,
+                skills: props.skills,
+                subAgents: props.subAgents,
+                threadLinkSource: props.threadLinkSource,
+              })}
+            </TranscriptDisclosureEntry.Provider>
           ))}
         </div>
       ) : images.length > 0 ? (
@@ -138,6 +151,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
               desktopApi={props.desktopApi}
               imagePart={image}
               imageNumber={index + 1}
+              layoutMode="strip"
               onOpenImage={props.onOpenImage}
             />
           ))}
@@ -150,6 +164,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
 TranscriptWorkPhaseGroup.displayName = "TranscriptWorkPhaseGroup";
 
 function TranscriptWorkPhaseGroupLabel(props: {
+  activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
   label: string;
@@ -174,7 +189,7 @@ function TranscriptWorkPhaseGroupLabel(props: {
     return props.label;
   }
 
-  return `${props.activeVerb ?? "Working"} for ${formatElapsedMs(now - props.activeStartedAt)}`;
+  return `${props.activeVerb ?? "Working"} for ${formatElapsedMs(now - props.activeStartedAt)}${props.activeLabelSuffix ?? ""}`;
 }
 
 function renderEntry(params: {
@@ -183,11 +198,13 @@ function renderEntry(params: {
   desktopApi?: Pick<
     DesktopApi,
     "copyText" | "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile" | "readThread"
-  >;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   entry: AppServerThreadEntry;
   expandedActivityIds?: ReadonlySet<string>;
+  expandedReasoningIds?: ReadonlySet<string>;
   fileViewerContext?: MarkdownFileViewerContext;
   onActivityExpandedChange?: (activityId: string, expanded: boolean) => void;
+  onReasoningExpandedChange?: (entryId: string, expanded: boolean) => void;
   parentThreadId: string;
   parentThreadBackend?: AppServerBackendKind;
   skills: AppServerSkillSummary[];
@@ -215,8 +232,23 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       entry={entry}
       fileViewerContext={params.fileViewerContext}
+      threadLinkSource={params.threadLinkSource}
+    />
+  ) : entry.type === "reasoning" ? (
+    <TranscriptReasoning
+      key={entry.id}
+      applications={params.applications}
+      desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
+      entry={entry}
+      expanded={(params.expandedReasoningIds ?? params.expandedActivityIds)?.has(entry.id)}
+      fileViewerContext={params.fileViewerContext}
+      instanceId={params.threadLinkSource?.instanceId}
+      onExpandedChange={params.onReasoningExpandedChange ?? params.onActivityExpandedChange}
+      skills={params.skills}
       threadLinkSource={params.threadLinkSource}
     />
   ) : entry.type === "review" ? (
@@ -236,6 +268,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       fileViewerContext={params.fileViewerContext}
       message={entry}
       parentThreadId={params.parentThreadId}

@@ -1,5 +1,6 @@
 import path from "node:path";
 import electronLog from "electron-log/node.js";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { appendAppLogEntry } from "./app-logs";
 import type { ProfileBootDecision } from "./profile";
 
@@ -10,7 +11,7 @@ let debugCollectionEnabled = false;
 // the observed busy-profile rate of roughly 1 MiB per 44 minutes.
 export const MAIN_LOG_MAX_SIZE_BYTES = 4 * 1024 * 1024;
 const MAX_COMPACT_STRING_LENGTH = 320;
-const MAX_COMPACT_FIELDS = 24;
+const MAX_COMPACT_FIELDS = 40;
 const MAX_COMPACT_DEPTH = 2;
 
 type ElectronLogHook = (typeof electronLog.hooks)[number];
@@ -197,6 +198,15 @@ export function resolveMainLogFileNameForProfile(profileName: string): string {
   return `profile-${profileName}.main.log`;
 }
 
+export function switchMainLogProfile(profileName: string): void {
+  if (!initialized || !electronLog.transports?.file) {
+    return;
+  }
+  electronLog.transports.file.fileName = resolveMainLogFileNameForProfile(
+    profileName,
+  );
+}
+
 export function getMainLogFilePath(): string | undefined {
   try {
     return electronLog.transports?.file?.getFile().path;
@@ -249,7 +259,31 @@ function formatLogTextPart(value: unknown): string {
   return JSON.stringify(value) ?? String(value);
 }
 
+/**
+ * Every log line passes through here, so this is where URL credentials (a
+ * proxy password from Settings → Network & Proxy, a token in a git remote)
+ * are hidden for the file, the console and the Logs window alike.
+ */
 export function compactStructuredLogData(data: unknown[]): unknown[] {
+  return compactStructuredLogDataUnredacted(data).map(redactLogValue);
+}
+
+function redactLogValue(value: unknown): unknown {
+  if (typeof value === "string") return redactUrlCredentials(value);
+  if (value === null || typeof value !== "object") return value;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    // A cycle or a throwing toJSON: electron-log formats it its own way.
+    return value;
+  }
+  if (serialized === undefined) return value;
+  const redacted = redactUrlCredentials(serialized);
+  return redacted === serialized ? value : redacted;
+}
+
+function compactStructuredLogDataUnredacted(data: unknown[]): unknown[] {
   data = data.map((value) => normalizeLogErrors(value));
   if (data.length < 2 || typeof data[0] !== "string") {
     return data;

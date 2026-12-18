@@ -172,22 +172,101 @@ The reply text is not used: it is prose that can change between releases.
 
 ## Agents whose workspace holds the instructions
 
-The Star Map and Voice managers own their working directory and keep their
-persona there in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `QWEN.md`. Their
+The Star Map manager and legacy Voice manager own their working directory
+and keep their persona there in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `QWEN.md`. Their
 `agent` metadata carries `instructionsDelivery: "workspace-file"`, and
 `providerDeliveredAgentInstructions` returns nothing for it. Each backend
 therefore delivers a manager's persona once, from the file. See
 [star-map-manager.md](star-map-manager.md#how-the-manager-gets-its-instructions).
 
+The private Director voice worker receives `developerInstructions` once on
+its ephemeral Codex `thread/start`.
+
 Only an Agent that owns its working directory may use a workspace file. An
 Agent working in a repository never has files written into that repository.
+
+## PwrAgent capability orientation
+
+Ordinary threads receive short guidance for delegation, Job Monitors, source
+outlines and forge work according to their PwrAgent catalog. The forge hint
+names available entry points (`get_pull_request`, `create_pull_request` and
+`get_forge_status`) before an agent decides whether to run a shell command.
+Search loads schemas on demand. The existing `read_tool_guide` tool serves
+the detailed workflow, including where ordinary local Git commands fit.
+The orientation ends with the bundled skill index: one line where the harness
+loads PwrAgent's skills natively, a compact listing where it cannot. Before
+changing bundled skills or how a harness receives them, read
+[bundled-agent-skills.md](bundled-agent-skills.md).
+
+Keep prompt discovery separate from access. `CAPABILITY_PROMPT_TOOLS` tracks
+names for Codex and the narrow MCP lookup. `ORIENTED_PWRAGENT_TOOLS` also
+controls the scoped stdio bridge. Adding forge tools there would broaden its
+catalog. MCP instructions provide the forge hint when orientation is absent.
+The preference applies to supported operations and never overrides a denial.
+
+To evaluate adoption, compare fresh threads on the same model and settings
+before and after a change. Use disposable fixtures for PR reads, creation,
+edits, checks, review comments and stack inspection. Record the first tool
+chosen, successful completion, searches, shell fallbacks and prompt size.
+Count a search as discovery only. Check that a disabled tool stays hidden
+and that an ordinary local diff still works. Test direct and deferred routes
+separately. The catalog and ranking tests alone cannot measure agent choices.
+
+| Route | Delivery | Discovery and invocation |
+|---|---|---|
+| Codex native and Codex with a third-party model | Keyed application context on `turn/start`, independent of developer instructions | Native `tool_search` and the returned tool. When using Code Mode, call `tools.tool_search` inside `exec` and invoke the selected callable. |
+| Codex portable Code Mode, including Kimi K3 | Same application context through the portable Responses adapter | Use `tools.tool_search` inside the bridged `exec`, then invoke the selected callable. |
+| Claude Agent SDK | Appended ahead of any Agent persona in the `claude_code` preset | Claude `ToolSearch` loads the named PwrAgent MCP tool when deferred. |
+| Antigravity with negotiated system append | `session/new._meta.antigravity.systemPrompt.append` | Use the PwrAgent MCP `tool_search` and `call_pwragent_tool` over the registered HTTP or stdio route. |
+| Gemini CLI, Grok, Kimi Code, Qwen Code and other ACP agents | Marked first-prompt block, also used for existing Antigravity sessions and agents without the extension | Use the same PwrAgent MCP search and call tools. Registered HTTP catalogs can offer direct calls when the discovery pair is unavailable. |
+
+Antigravity retains the system append when the same process reopens an
+idle session. Disabling monitor creation alone leaves its conditional advice
+valid. A new client cannot rely on the stored system receipt. After restart
+or a change to outline availability, the first eligible prompt carries
+current guidance and records a prompt receipt. The live catalog governs
+availability. When enabled, `file_outline` is listed directly over Antigravity HTTP
+and requests per-tool eager loading for Claude without a server startup wait. Search hides disabled Job Monitor
+creation, and a call based on an earlier result is rejected. The stdio
+bridge exposes only its scoped catalog. A Job Monitor's own session exposes
+its progress and completion calls through that bridge.
+
+Codex registers the discovery catalog at thread creation and replaces it on
+resume when the runtime advertises `dynamicToolsResumeField`. Older runtimes
+keep their creation-time catalog, including any declarations it loaded
+eagerly. Messaging-bound Codex threads with tool refresh intentionally load
+`handoff_task` and the three Federation placement tools eagerly as part of
+their messaging working set. When a saved messaging Agent has no recorded
+native search tool and Codex cannot refresh its declarations, a messaging
+turn uses a thread-bound owner MCP registration for the placement tools. The
+registration does not require a selected MCP connection or change the
+thread's saved transport. When the owner enables Federation resources and
+a frozen native catalog lacks checkout tools, the same turn context points
+to the scoped checkout MCP registration. The Voice manager has its own eager
+working set.
+
+The ACP fallback skips provider slash commands. A successful prompt records
+the guidance and persona receipts in the existing terminal write. Live
+compaction resets the prompt receipt, so the first eligible subsequent prompt
+restores the hint.
+The system-append receipt survives that reset.
+
+Antigravity starts its pooled ACP process in a private temporary directory.
+The thread's workspace travels with `session/new` and `session/load`, where
+the harness discovers project instructions and skills. The personal sign-in
+probe uses the private directory already allocated for that sign-in attempt.
+
+Antigravity, Gemini CLI, Kimi Code, and OpenCode discover PwrAgent-managed MCP
+connections through `search_mcp_tools` and invoke the selected connection
+tool through `call_mcp_tool`. The gateway checks the current selection,
+schema and approval on each call. It also exposes declared connection
+resources through `read_mcp_context`.
 
 ## Writes
 
 Delivery adds no SQLite write per turn. The Codex resolver reads the overlay.
-The ACP client writes the session row once per delivered block: on the first
-prompt of an agent session and on the first prompt after an edit, and clears
-it once per detected compaction (budget
+The ACP client records successful prompt delivery in the turn's idle write
+and clears the prompt receipts once per detected live compaction (budget
 `acp-compaction-instruction-redelivery`). The context fill is kept in memory. A manager thread created before
 `instructionsDelivery` existed gets the marker in one write the next time it is
 opened.

@@ -5,6 +5,7 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
   ProjectCheckoutGroup,
+  ProjectPathRedirect,
 } from "./contracts/navigation.js";
 import type { LinkedDirectorySummary } from "./contracts/normalized-app-server.js";
 import {
@@ -105,6 +106,20 @@ export function normalizeGitOriginUrl(value?: string): string | undefined {
   return normalized || undefined;
 }
 
+export const SCRATCH_WORKSPACE_LABEL = "Scratch";
+
+export function formatDirectoryDisplayLabel(
+  directory: { kind?: string; label?: string } | undefined,
+): string | undefined {
+  if (!directory) {
+    return undefined;
+  }
+  if (directory.kind === "workspace") {
+    return SCRATCH_WORKSPACE_LABEL;
+  }
+  return directory.label;
+}
+
 function isInternalDirectoryLabel(value?: string): boolean {
   return Boolean(value?.startsWith("directory:") || value?.startsWith("workspace:"));
 }
@@ -114,13 +129,13 @@ function displayDirectoryLabel(params: {
   label?: string;
   path?: string;
 }): string {
+  if (params.kind === "workspace") {
+    return SCRATCH_WORKSPACE_LABEL;
+  }
+
   const label = params.label?.trim();
   if (label && !isInternalDirectoryLabel(label)) {
     return label;
-  }
-
-  if (params.kind === "workspace") {
-    return "Workspaces";
   }
 
   return pathBaseName(params.path) || label || "Directory";
@@ -200,10 +215,10 @@ export function isCodexChatsDirectory(directory: Pick<LinkedDirectorySummary, "p
 
 /**
  * Classify a linked directory into the row the Directories lens would file
- * it under: scratch checkouts collapse into one "Workspaces" pseudo-
+ * it under: scratch checkouts collapse into one "Scratch" pseudo-
  * directory, Codex chat dirs into "Codex Chats", worktrees onto their repo
  * root. Exported so the Star Map groups threads by the same brain — twenty
- * scratch chats must read as one Workspaces cloud, not twenty hash-named
+ * scratch chats must read as one Scratch cloud, not twenty hash-named
  * bodies.
  */
 export function classifyDirectory(
@@ -221,7 +236,7 @@ export function classifyDirectory(
     return {
       key: `workspace:${scratchProjectsRoot}`,
       kind: "workspace",
-      label: "Workspaces",
+      label: SCRATCH_WORKSPACE_LABEL,
       path: scratchProjectsRoot,
     };
   }
@@ -280,7 +295,7 @@ export function classifyDirectory(
   };
 }
 
-function classifyDirectoryInProfile(
+export function classifyDirectoryInProfile(
   directory: LinkedDirectorySummary,
   workspaceRoots: readonly string[] | undefined,
 ): DirectoryDescriptor {
@@ -294,6 +309,7 @@ function classifyDirectoryInProfile(
 function collectStablePathByLabel(
   threads: NavigationThreadSummary[],
   workspaceRoots: readonly string[] | undefined,
+  redirectMap: ReadonlyMap<string, string>,
 ): Map<string, string | undefined> {
   const pathsByLabel = new Map<string, Set<string>>();
 
@@ -306,10 +322,25 @@ function collectStablePathByLabel(
       if (isToolManagedWorktreePath(descriptor.path)) {
         continue;
       }
-
-      const paths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
-      paths.add(descriptor.path);
-      pathsByLabel.set(descriptor.label, paths);
+      const effectivePath =
+        redirectMap.size > 0
+          ? redirectMap.get(redirectPathIdentity(descriptor.path)) ?? descriptor.path
+          : descriptor.path;
+      const effectiveLabel = effectivePath !== descriptor.path
+        ? displayDirectoryLabel({
+            kind: "directory",
+            label: pathBaseName(effectivePath),
+            path: effectivePath,
+          })
+        : descriptor.label;
+      const paths = pathsByLabel.get(effectiveLabel) ?? new Set<string>();
+      paths.add(effectivePath);
+      pathsByLabel.set(effectiveLabel, paths);
+      if (effectiveLabel !== descriptor.label) {
+        const legacyPaths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
+        legacyPaths.add(effectivePath);
+        pathsByLabel.set(descriptor.label, legacyPaths);
+      }
     }
   }
 
@@ -321,8 +352,22 @@ function collectStablePathByLabel(
   );
 }
 
+// A registered project can be a standalone checkout inside a managed tree.
+// Test the parent path so registering the managed root itself still
+// groups it with its primary repository.
+export function isRegisteredWorktreeSubdirectory(
+  path: string | undefined,
+  launchpad: DirectoryLaunchpadOverlayState | undefined,
+): boolean {
+  if (!path || launchpad?.registeredAt == null || launchpad.directoryKind !== "directory") return false;
+  const canonical = canonicalizeNavigationPath(path);
+  const end = canonical.lastIndexOf("/");
+  return end > 0 && isToolManagedWorktreePath(canonical.slice(0, end));
+}
+
 function collectManagedWorktreeDescriptorByOrigin(
   threads: NavigationThreadSummary[],
+  launchpads?: Record<string, DirectoryLaunchpadOverlayState | undefined>,
 ): Map<string, DirectoryDescriptor> {
   const descriptorsByOrigin = new Map<string, DirectoryDescriptor>();
 
@@ -337,6 +382,7 @@ function collectManagedWorktreeDescriptorByOrigin(
       if (!descriptor.path || !isToolManagedWorktreePath(descriptor.path)) {
         continue;
       }
+      if (isRegisteredWorktreeSubdirectory(descriptor.path, launchpads?.[descriptor.key])) continue;
       descriptorsByOrigin.set(origin, descriptor);
       break;
     }
@@ -605,10 +651,78 @@ export function applyNavigationDirectoryOverlay(summary: NavigationDirectorySumm
   if (!overlay || (summary.kind !== "directory" && summary.kind !== "workspace")) return;
   if (overlay.pinnedRank) summary.pinnedRank = overlay.pinnedRank;
   if (overlay.directoryThreadsCollapsed !== undefined) summary.directoryThreadsCollapsed = overlay.directoryThreadsCollapsed;
+  if (overlay.settledCollapsed !== undefined) summary.settledCollapsed = overlay.settledCollapsed;
+  if (overlay.snoozedCollapsed !== undefined) summary.snoozedCollapsed = overlay.snoozedCollapsed;
   if (overlay.forgeAutomation && summary.kind === "directory") {
     const automation = resolveProjectForgeAutomation(overlay.forgeAutomation);
     if (!isDefaultProjectForgeAutomation(automation)) summary.forgeAutomation = automation;
   }
+}
+
+function redirectPathIdentity(value: string): string {
+  const canonical = canonicalizeNavigationPath(value);
+  return navigationPathIdentity(canonical, /^[A-Za-z]:\//.test(canonical));
+}
+
+/**
+ * Build a flattened, cycle-safe lookup map from moved/relinked source paths to
+ * their final canonical destination paths. Keyed by `redirectPathIdentity` so
+ * Windows drive paths match case-insensitively and separator spellings match.
+ */
+export function buildProjectPathRedirectMap(
+  redirects?: readonly ProjectPathRedirect[],
+): Map<string, string> {
+  const direct = new Map<string, string>();
+  for (const redirect of redirects ?? []) {
+    const from = canonicalizeNavigationPath(redirect.fromPath?.trim() ?? "");
+    const to = canonicalizeNavigationPath(redirect.toPath?.trim() ?? "");
+    if (!from || !to) continue;
+    const fromId = redirectPathIdentity(from);
+    const toId = redirectPathIdentity(to);
+    if (fromId === toId) {
+      direct.delete(fromId);
+      continue;
+    }
+    direct.set(fromId, to);
+  }
+  const flattened = new Map<string, string>();
+  for (const [fromId, firstTarget] of direct) {
+    let current = firstTarget;
+    const visited = new Set<string>([fromId]);
+    let hitCycle = false;
+    while (true) {
+      const currentId = redirectPathIdentity(current);
+      if (visited.has(currentId)) {
+        hitCycle = true;
+        break;
+      }
+      visited.add(currentId);
+      const next = direct.get(currentId);
+      if (!next) break;
+      current = next;
+    }
+    if (!hitCycle && redirectPathIdentity(current) !== fromId) {
+      flattened.set(fromId, current);
+    }
+  }
+  return flattened;
+}
+
+/**
+ * Resolve a checkout path through recorded project-move redirects, returning
+ * the final canonical path when redirected or the canonical input otherwise.
+ */
+export function resolveProjectPathRedirect(
+  inputPath: string,
+  redirects?: readonly ProjectPathRedirect[] | ReadonlyMap<string, string>,
+): string {
+  const canonical = canonicalizeNavigationPath(inputPath);
+  if (!canonical || !redirects) return canonical;
+  const map: ReadonlyMap<string, string> = redirects instanceof Map
+    ? redirects
+    : buildProjectPathRedirectMap(redirects as readonly ProjectPathRedirect[]);
+  if (!map.size) return canonical;
+  return map.get(redirectPathIdentity(canonical)) ?? canonical;
 }
 
 export function buildDirectorySummaries(params: {
@@ -628,11 +742,13 @@ export function buildDirectorySummaries(params: {
   directoryOverlayByKey?: Record<string, DirectoryOverlayState | undefined>;
   workspaceRoots?: string[];
   checkoutGroups?: readonly ProjectCheckoutGroup[];
+  pathRedirects?: readonly ProjectPathRedirect[];
 }): NavigationDirectorySummary[] {
   const summaries = new Map<string, NavigationDirectorySummary>();
-  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots);
+  const redirectMap = buildProjectPathRedirectMap(params.pathRedirects);
+  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots, redirectMap);
   const managedWorktreeDescriptorByOrigin =
-    collectManagedWorktreeDescriptorByOrigin(params.threads);
+    collectManagedWorktreeDescriptorByOrigin(params.threads, params.launchpadsByKey);
   const allowedWorkspaceRoots = workspaceRootSet(params.workspaceRoots);
 
   for (const thread of params.threads) {
@@ -667,10 +783,26 @@ export function buildDirectorySummaries(params: {
         descriptor.path && isToolManagedWorktreePath(descriptor.path) && origin
           ? managedWorktreeDescriptorByOrigin.get(origin)
           : undefined;
-      const normalizedDescriptor = normalizeDirectoryDescriptor(descriptor, {
-        managedWorktreeOriginDescriptor,
-        stablePath,
-      });
+      const registration = params.launchpadsByKey?.[descriptor.key];
+      const baseNormalizedDescriptor = registration && isRegisteredWorktreeSubdirectory(descriptor.path, registration)
+        ? { ...descriptor, label: displayDirectoryLabel({ ...descriptor, label: registration.directoryLabel }) }
+        : normalizeDirectoryDescriptor(descriptor, { managedWorktreeOriginDescriptor, stablePath });
+      const redirectedPath =
+        baseNormalizedDescriptor.kind === "directory" && baseNormalizedDescriptor.path && redirectMap.size > 0
+          ? redirectMap.get(redirectPathIdentity(baseNormalizedDescriptor.path))
+          : undefined;
+      const normalizedDescriptor = redirectedPath
+        ? {
+            ...baseNormalizedDescriptor,
+            key: `directory:${redirectedPath}`,
+            label: displayDirectoryLabel({
+              kind: "directory",
+              label: pathBaseName(redirectedPath),
+              path: redirectedPath,
+            }),
+            path: redirectedPath,
+          }
+        : baseNormalizedDescriptor;
       if (!isAllowedWorkspaceRoot(normalizedDescriptor, allowedWorkspaceRoots)) {
         continue;
       }
@@ -717,6 +849,14 @@ export function buildDirectorySummaries(params: {
       continue;
     }
     const launchpadPath = launchpad.directoryPath ?? pathFromDirectoryKey(directoryKey);
+    if (
+      launchpad.directoryKind === "directory"
+      && launchpadPath
+      && redirectMap.size > 0
+      && redirectMap.has(redirectPathIdentity(launchpadPath))
+    ) {
+      continue;
+    }
     const launchpadLabel = displayDirectoryLabel({
       kind: launchpad.directoryKind,
       label: launchpad.directoryLabel,

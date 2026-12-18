@@ -98,6 +98,20 @@ export class DurableConfigSnapshotStore implements DesktopConfigSnapshotStorage 
     return deepFreeze(providers);
   }
 
+  updateProvider(
+    provider: ProviderId,
+    update: (current: ProviderProjection) => ProviderProjection | undefined,
+  ): ProviderProjection | undefined {
+    // Reserve the write before reading so another process cannot publish a
+    // different discovery result between the read and the targeted update.
+    return this.stateDb.raw.transaction(() => {
+      const current = this.readProviders()[provider];
+      const next = current && update(current);
+      if (next) this.writeProvider(next);
+      return next;
+    }).immediate();
+  }
+
   writeProvider(projection: ProviderProjection): void {
     const validatedAt = projection.lastKnownGood?.validatedAt;
     if (validatedAt === undefined) {
@@ -149,6 +163,8 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
     || !isRecord(parsed.integratedTerminal)
     || !isRecord(parsed.imageUploads)
     || (parsed.research !== undefined && !isRecord(parsed.research))
+    || (parsed.factory !== undefined && !isRecord(parsed.factory))
+    || (parsed.network !== undefined && !isRecord(parsed.network))
     || !isRecord(parsed.general.appearance)
     || !isRecord(parsed.general.settings)
     || typeof parsed.onboarding.completed !== "boolean"
@@ -166,8 +182,16 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
       return undefined;
     }
   }
-  // Schema-v1 snapshots written before Harness settings have no research domain.
-  return deepFreeze({ ...parsed, providers, research: parsed.research ?? {} } as ConfigDomainMap);
+  // Schema-v1 snapshots written before Harness settings have no research
+  // domain, those written before Settings → Factory no factory domain, and
+  // those written before Settings → Network & Proxy no network domain.
+  return deepFreeze({
+    ...parsed,
+    providers,
+    research: parsed.research ?? {},
+    factory: parsed.factory ?? {},
+    network: parsed.network ?? {},
+  } as ConfigDomainMap);
 }
 
 function parseProviderProjection(payload: string): ProviderProjection | undefined {

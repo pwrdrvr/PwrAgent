@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/hot-cpu-rules";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { Select } from "../../components/Select";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { SegmentedControl, SettingsField } from "./SettingsLayout";
 import { sourceBadge } from "./settings-fields";
 
@@ -63,11 +64,20 @@ function RuleThreshold(props: {
       if (submitted.current === edit) submitted.current = undefined;
     }
   };
+  // Escape restores the saved threshold. A layer, so the Settings sheet does
+  // not take the key and close around the field.
+  const inputRef = useRef<HTMLInputElement>(null);
+  useDismissableLayer({
+    open: draft !== undefined,
+    surfaceRef: inputRef,
+    onDismiss: () => setDraft(undefined),
+  });
   return (
     <>
       <label className="settings-cpu-rules__threshold tooltip-target" data-tooltip={CPU_HELP}>
         <span>at least</span>
         <input
+          ref={inputRef}
           aria-label={`${props.label} CPU threshold`}
           aria-invalid={invalid && !props.disabled ? true : undefined}
           aria-errormessage={invalid && !props.disabled ? id : undefined}
@@ -81,10 +91,7 @@ function RuleThreshold(props: {
           onChange={(event) => setDraft(event.currentTarget.value)}
           onBlur={() => { void commit(); }}
           onKeyDown={(event) => {
-            if (event.key === "Escape" && draft !== undefined) {
-              event.preventDefault();
-              setDraft(undefined);
-            } else if (event.key === "Enter") {
+            if (event.key === "Enter") {
               event.preventDefault();
               void commit();
             } else if (event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
@@ -231,6 +238,7 @@ export function HotCpuCaptureRulesField(props: {
   const slowburn = displayed.slowburn;
   return (
     <SettingsField
+      layout="stacked"
       label="Capture rules"
       labelId={`${id}-label`}
       sub="Start a capture when any checked rule matches."

@@ -1,14 +1,16 @@
 import type { FederationCapability, FederationTarget } from "./federation";
 import { isAppServerBackendKind } from "./navigation";
-import type { AppServerBackendKind } from "./normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadTurnMetadata } from "./normalized-app-server";
 
 export const THREAD_DEPENDENCIES_CHANNEL = "thread:dependencies";
 /**
  * `marked_done` is a judgement, not a milestone PwrAgent observes: it ends
- * only when the prerequisite thread, the operator, or an agent marks it done.
+ * only when the prerequisite thread, the operator, or an agent marks it done,
+ * or when the operator settles the prerequisite thread (its owner then marks
+ * a peer's wait done as `peer:<owner>`).
  */
 export const THREAD_DEPENDENCY_CONDITIONS = [
-  "turn_completed", "pr_attached", "ci_passed", "pr_merged", "marked_done", "compaction_completed", "ci_run", "local_file", "resource_checkout",
+  "turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "marked_done", "compaction_completed", "ci_run", "local_file", "resource_checkout",
   "merge_build",
 ] as const;
 
@@ -31,7 +33,14 @@ export type ThreadDependencyMergeBuildObservation = {
   /** `cancelled` when nothing failed but a check was cancelled, as a newer push to the branch does. */
   conclusion?: "success" | "failure" | "cancelled";
   checks?: { total: number; passed: number; failed: number; cancelled: number; running: number; queued: number; skipped: number };
-  failedChecks?: { name: string; url: string }[];
+  failedChecks?: {
+    name: string;
+    url: string;
+    /** GitHub Actions check suite used to resolve a run when the job URL omits it. */
+    githubCheckSuiteId?: number;
+    /** Run identity and optional metadata from the forge. */
+    workflowRun?: { url: string; name?: string; event?: string };
+  }[];
   /**
    * Set once a newer push to the target branch cancelled the merge build:
    * the checks above are then the build of this later commit on the branch,
@@ -192,12 +201,52 @@ export const THREAD_DEPENDENCIES_FEDERATION_CAPABILITY = "thread_dependencies_v1
 /** Advertised by owners that keep a peer create's messaging contact. */
 export const THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY = "thread_dependency_provenance_v1" satisfies FederationCapability;
 
+/**
+ * Advertised by owners that take `record_notice` from the owner of a
+ * `marked_done` prerequisite thread, so that owner tells its thread about
+ * the wait once and never again, and `check_notices` from the owner of a
+ * wait naming one of their threads, so a thread that already finished its
+ * turn is told without waiting for another.
+ */
+export const THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY = "thread_dependency_notices_v1" satisfies FederationCapability;
+
+/**
+ * Advertised by owners that take `hold`: a `marked_done` prerequisite's
+ * thread records on the wait why it is not done yet. A viewer refuses a
+ * hold toward an owner without it, which would reject the action.
+ */
+export const THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY = "thread_dependency_holds_v1" satisfies FederationCapability;
+
 /** Reminder steps one registration may carry, and the length of each. */
 export const THREAD_DEPENDENCY_MAX_STEPS = 12;
 export const THREAD_DEPENDENCY_STEP_MAX_LENGTH = 200;
 /** "Something else": a prerequisite that is not a thread. */
 export const THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH = 200;
 export const THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH = 2000;
+/** A hold's reason is one line in Continue After and a card title. */
+export const THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH = 500;
+/** Who a held `marked_done` prerequisite is waiting on, when it names one. */
+export const THREAD_DEPENDENCY_HOLD_BLOCKERS = ["operator"] as const;
+export type ThreadDependencyHoldBlocker = (typeof THREAD_DEPENDENCY_HOLD_BLOCKERS)[number];
+
+/**
+ * Why a `marked_done` prerequisite is not done yet, in its thread's words.
+ * A hold never satisfies the wait: it only says what the prerequisite is
+ * waiting for. A later hold replaces it; marking done or settling ends it.
+ */
+export type ThreadDependencyHold = {
+  note: string;
+  /** `operator`: only the human can unblock it, so the operator is shown. */
+  blockedOn?: ThreadDependencyHoldBlocker;
+  /** Who recorded it: "operator", "agent:…" or "peer:…". */
+  heldBy: string;
+  /** Epoch ms. */
+  heldAt: number;
+};
+/** Default bounded debounce when a consumer has multiple active agent waits. */
+export const DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS = 15_000;
+/** Maximum allowed per-registration coalescing window (5 minutes). */
+export const MAX_DEPENDENCY_COALESCE_WINDOW_MS = 5 * 60_000;
 export const COMPACTION_RECOVERY_COOLDOWN_MS = 5 * 60_000;
 export const COMPACTION_RECOVERY_WINDOW_MS = 30 * 60_000;
 export const COMPACTION_RECOVERY_MAX_ATTEMPTS = 3;
@@ -217,6 +266,7 @@ export const THREAD_DEPENDENCY_CONDITION_PHRASES: Readonly<Record<(typeof THREAD
   pr_attached: "has a reviewable PR",
   ci_passed: "passes CI",
   pr_merged: "is merged",
+  pr_terminal: "has a PR that merged or closed",
   marked_done: "is marked done",
   compaction_completed: "finishes compaction",
   ci_run: "reaches an approval gate, has a failed job, or finishes",
@@ -263,7 +313,7 @@ export type ThreadDependencyCondition = {
   subject?: string;
   /**
    * The prerequisite thread's machine when it is not the waiting thread's
-   * owner. Only `marked_done` can be watched across machines.
+   * owner. Supports `turn_completed` and `marked_done`.
    */
   target?: Extract<FederationTarget, { scope: "remote" }>;
   /** `ci_run` only, with an empty `threadId`: the run and what wakes the wait. */
@@ -293,15 +343,36 @@ export function isThreadDependencyLocalThreadCondition(condition: Pick<ThreadDep
   return condition.subject === undefined && condition.target === undefined && condition.ciRun === undefined && condition.localFile === undefined && condition.resourceCheckout === undefined;
 }
 
+/** A `marked_done` prerequisite thread's activity, read by its owner. */
+export type ThreadDependencyPrerequisiteActivity = {
+  working: boolean;
+  /** Epoch ms when its latest finished turn ended, when the harness reports it. */
+  lastTurnEndedAt?: number;
+};
+
 export type ThreadDependencyEvidence = {
+  turnError?: AppServerThreadTurnMetadata["error"];
   condition: ThreadDependencyCondition;
   state: "waiting" | "satisfied" | "failed";
   reason: string;
   prUrl?: string;
   headSha?: string;
   observedAt: number;
-  /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…"). */
+  /** `marked_done` only: who marked it done ("operator", "agent:…", "peer:…", or "settle"). */
   markedDoneBy?: string;
+  /**
+   * `marked_done` on a local thread only: when PwrAgent told that thread,
+   * once, that this wait names it and only `mark_done` satisfies it.
+   */
+  notifiedAt?: number;
+  /** `marked_done` only, while it waits: why it is not done yet. */
+  hold?: ThreadDependencyHold;
+  /**
+   * `marked_done` on a local thread only, while it waits: whether the
+   * prerequisite thread is working, and when its last turn ended. The owner
+   * adds it to `list` responses in memory; it is never stored.
+   */
+  prerequisiteActivity?: ThreadDependencyPrerequisiteActivity;
   /**
    * `ci_run` only. Saved when the wait fires. While it waits, the owner adds
    * its latest check to list responses in memory; that copy is never stored.
@@ -339,6 +410,12 @@ export type ThreadDependency = {
    * wait quietly as delivered, with no turn. Absent: both outcomes wake it.
    */
   wakeOn?: "failure";
+  /**
+   * Optional bounded coalescing window (ms) when other active agent waits
+   * target this same thread. `0` flushes immediately without waiting for
+   * siblings; absent uses the coordinator's default window.
+   */
+  coalesceWindowMs?: number;
   /** Armed by PwrAgent when it saw the PR merge, not by a person or an agent. */
   automatic?: boolean;
   status: "waiting" | "ready" | "dispatching" | "delivered" | "cancelled" | "dismissed";
@@ -350,6 +427,12 @@ export type ThreadDependency = {
   /** The to-do card an operator delivery raised. */
   todoId?: string;
   error?: string;
+  /**
+   * Why the owner has not started a waiting or ready wait's turn yet, such
+   * as rechecking CI or a busy thread. The owner adds it to list responses
+   * from memory; it is never stored.
+   */
+  admission?: string;
   dispatchOwnerPid?: number;
   /**
    * A cancelled wait replaced by this newer registration of the same plan on
@@ -381,6 +464,15 @@ export const REPAIRABLE_THREAD_DEPENDENCY_FAILURES: readonly string[] = ["CI fai
  * True when `onFailure: "wait"` keeps this failed registration waiting:
  * every failed prerequisite is a CI failure or conflict a repair can clear.
  */
+/**
+ * An admitted continuation whose delivery cannot be confirmed: only the
+ * operator can retire it. Rows mark it (`dependencyReview`), the thread is
+ * an Attention member, and the dependency chip turns to its alert tone.
+ */
+export function threadDependencyNeedsDeliveryReview(dependency: Pick<ThreadDependency, "status" | "error">): boolean {
+  return dependency.status === "dispatching" && Boolean(dependency.error);
+}
+
 export function isRepairableDependencyFailure(dependency: Pick<ThreadDependency, "onFailure" | "evidence">): boolean {
   return dependency.onFailure === "wait"
     && dependency.evidence
@@ -394,7 +486,11 @@ export type ManageThreadDependenciesRequest = {
    * status. It is a desktop-window read only, never an agent tool action.
    * `rearm_compaction` is also desktop-only and requires the local operator.
    */
-  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction";
+  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "hold" | "rearm_compaction" | "record_notice" | "check_notices" | "read_turn";
+  /** Federation-only read_turn. Omit to ask for the active or latest turn. */
+  turnId?: string;
+  /** Prior pins needed to compare rolling registrations in provider order. */
+  compareTurnIds?: string[];
   backend?: AppServerBackendKind;
   threadId?: string;
   /** The waiting thread's owner, when it is not this window's machine. */
@@ -415,24 +511,66 @@ export type ManageThreadDependenciesRequest = {
   holdMerge?: boolean;
   /** Only a failure wakes the thread; a success ends the wait quietly. */
   wakeOn?: "failure";
+  /**
+   * Optional bounded coalescing window in milliseconds (0..300000) when other
+   * active agent waits target this same thread. `0` disables debounce.
+   */
+  coalesceWindowMs?: number;
   dependencyId?: string;
   /**
    * `dismiss` from the desktop's reviewed cleanup: several uncertain
    * deliveries on this thread, retired together in one transaction.
    */
   dependencyIds?: string[];
-  /** `mark_done`: which `marked_done` prerequisite; the first open one when omitted. */
+  /** `mark_done`, `hold`: which `marked_done` prerequisite; the first open one when omitted. */
   conditionIndex?: number;
-  /** `mark_done`: what finished. Optional; the card says "Marked done" without it. */
+  /**
+   * `mark_done`: what finished. Optional; the card says "Marked done" without it.
+   * `hold`: why the prerequisite is not done yet. Required.
+   */
   note?: string;
+  /** `hold`: who must act before it can be done; `operator` shows the operator. */
+  blockedOn?: ThreadDependencyHoldBlocker;
   /**
    * `list`: a pull request this thread would merge. The response then
    * carries `mergeHolds`, the waits the owner would refuse that merge for.
    */
   pullRequest?: string;
+  /**
+   * `list` from Continue After: each unmet `marked_done` prerequisite on the
+   * owner carries its thread's activity. The owner reads those threads only
+   * when asked, so agents and other lists cost no thread reads.
+   */
+  includeActivity?: boolean;
+  /**
+   * `list`: include historical delivered, cancelled, and dismissed registrations
+   * (without continuation text for agent callers). Agent calls default to false
+   * (active waits only); desktop UI calls default to true.
+   */
+  includeHistory?: boolean;
+  /** `list`: cap the number of returned dependencies (1–100). */
+  limit?: number;
+  /**
+   * `mark_done`, `create`, `cancel`, `dismiss`: answer with only the affected
+   * registration, without its continuation text, other registrations, or
+   * dependents. `list`: omit continuation text from active waits and dependents.
+   * A peer's `read_turn` asks for just the pinned turn during reconciliation.
+   */
+  brief?: boolean;
+};
+
+/** Provider order for supersession, with no transcript or attachment data. */
+export type DependencyTurnSnapshot = {
+  activeTurnId?: string;
+  turns: Pick<AppServerThreadTurnMetadata, "id" | "status" | "error">[];
+  ended?: "settled" | "archived";
+  /** Owner-local ancestors whose settlement also ends this prerequisite. */
+  ancestors?: { backend: AppServerBackendKind; threadId: string }[];
 };
 
 export type ManageThreadDependenciesResponse = {
+  /** Federation-only reply to read_turn. */
+  turnSnapshot?: DependencyTurnSnapshot;
   dependencies: ThreadDependency[];
   recoveryProtection?: CompactionRecoveryProtection;
   /** Active registrations on other threads that wait on this thread. */
@@ -447,6 +585,42 @@ export type ManageThreadDependenciesResponse = {
    */
   mergeHolds?: ThreadDependency[];
 };
+
+/** One parent's reassessment on a report or the same local child's PR ending. */
+export function isChildReportOrTerminalPrWait({ mode, conditions }: Pick<ThreadDependency, "mode" | "conditions">): boolean {
+  if (mode !== "any" || conditions.length !== 2) return false;
+  const report = conditions.find((condition) => condition.when === "marked_done");
+  const pr = conditions.find((condition) => condition.when === "pr_terminal");
+  return Boolean(report && pr && !report.target && !pr.target && report.subject === undefined
+    && report.backend === pr.backend && report.threadId === pr.threadId);
+}
+
+/**
+ * A waiting wait's open `marked_done` prerequisites whose latest hold says
+ * only the operator can unblock them, by condition index. The owner raises
+ * a Waiting on you card for each, and marks the thread's row
+ * `dependencyBlocked` while there is one.
+ */
+export function threadDependencyOperatorHeldIndexes(
+  dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
+): number[] {
+  if (dependency.status !== "waiting") return [];
+  // Most waits hold on no one; the sidebar runs this for every active wait.
+  const held = dependency.evidence.filter((entry) => entry.state === "waiting"
+    && entry.condition.when === "marked_done" && entry.hold?.blockedOn === "operator");
+  if (!held.length) return [];
+  // As evidenceFor does, the first entry for a condition wins.
+  const byCondition = new Map<string, ThreadDependencyEvidence>();
+  for (const entry of dependency.evidence) {
+    const key = JSON.stringify(entry.condition);
+    if (!byCondition.has(key)) byCondition.set(key, entry);
+  }
+  return dependency.conditions.flatMap((condition, index) => {
+    if (condition.when !== "marked_done") return [];
+    const evidence = byCondition.get(JSON.stringify(condition));
+    return evidence?.state === "waiting" && evidence.hold?.blockedOn === "operator" ? [index] : [];
+  });
+}
 
 /** The first `marked_done` prerequisite still open, or the requested one. */
 export function threadDependencyMarkDoneIndex(dependency: Pick<ThreadDependency, "conditions" | "evidence">, requested?: number): number | undefined {
@@ -468,6 +642,7 @@ export const INITIAL_THREAD_DEPENDENCY_CONDITIONS = [
   "pr_attached",
   "ci_passed",
   "pr_merged",
+  "pr_terminal",
   "merge_build",
   "marked_done",
   "ci_run",
@@ -509,6 +684,7 @@ export type InitialThreadContinueAfter = {
   steps?: string[];
   holdMerge?: boolean;
   wakeOn?: "failure";
+  coalesceWindowMs?: number;
 };
 
 /** One resolved prerequisite condition on an initial Continue After registration. */
@@ -532,6 +708,7 @@ const INITIAL_CONTINUE_AFTER_KEYS = new Set([
   "steps",
   "holdMerge",
   "wakeOn",
+  "coalesceWindowMs",
 ]);
 
 const INITIAL_CONTINUE_AFTER_CONDITION_KEYS = new Set([
@@ -653,6 +830,24 @@ export function parseInitialThreadContinueAfter(
   if (value.wakeOn === "failure" && value.deliver === "operator") {
     return { ok: false, message: `${field}.wakeOn: "failure" cannot be used with deliver: "operator".` };
   }
+  let coalesceWindowMs: number | undefined;
+  if (value.coalesceWindowMs !== undefined) {
+    if (
+      typeof value.coalesceWindowMs !== "number"
+      || !Number.isInteger(value.coalesceWindowMs)
+      || value.coalesceWindowMs < 0
+      || value.coalesceWindowMs > MAX_DEPENDENCY_COALESCE_WINDOW_MS
+    ) {
+      return {
+        ok: false,
+        message: `${field}.coalesceWindowMs must be an integer from 0 to ${MAX_DEPENDENCY_COALESCE_WINDOW_MS}.`,
+      };
+    }
+    if (value.deliver === "operator") {
+      return { ok: false, message: `${field}.coalesceWindowMs cannot be used with deliver: "operator".` };
+    }
+    coalesceWindowMs = value.coalesceWindowMs;
+  }
   let steps: string[] | undefined;
   if (value.steps !== undefined) {
     if (value.deliver !== "operator") {
@@ -698,6 +893,7 @@ export function parseInitialThreadContinueAfter(
       ...(steps && steps.length > 0 ? { steps } : {}),
       ...(value.holdMerge ? { holdMerge: true } : {}),
       ...(value.wakeOn === "failure" ? { wakeOn: "failure" as const } : {}),
+      ...(coalesceWindowMs !== undefined ? { coalesceWindowMs } : {}),
     },
   };
 }
@@ -843,8 +1039,8 @@ function parseInitialCondition(
     ) {
       return { ok: false, message: `${field}.target must be { scope: "remote", instanceId }.` };
     }
-    if (when !== "marked_done") {
-      return { ok: false, message: `${field} targeting another machine can only use when: "marked_done".` };
+    if (when !== "marked_done" && when !== "turn_completed") {
+      return { ok: false, message: `${field} targeting another machine requires "turn_completed" or "marked_done".` };
     }
     if (!hasBackend || !hasThreadId) {
       return { ok: false, message: `${field} targeting another machine must provide explicit backend and threadId.` };

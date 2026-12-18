@@ -70,12 +70,14 @@ test("transcript preserves temporal order across live activity and hydration", a
     // Its one-call activities are rows of the group, with no header to open.
     await transcript.getByRole("button", { name: /Worked for 1m 10s/ }).click();
 
-    await expect(transcript.getByText("Read useThreadSessionState.ts")).toBeVisible();
+    await expect(
+      transcript.getByText("Read apps/desktop/src/renderer/src/lib/useThreadSessionState.ts")
+    ).toBeVisible();
     await expect(transcript.getByText("Searched thread-detail")).toBeVisible();
     transcriptText = await transcript.innerText();
     assertOrdered(transcriptText, [
       "The code already logs explicit turn completion.",
-      "Read useThreadSessionState.ts",
+      "Read apps/desktop/src/renderer/src/lib/useThreadSessionState.ts",
       "I am going to close that gap in renderBindingStatus.",
       "Searched thread-detail",
       "I added the controller hook that reconciles navigation state.",

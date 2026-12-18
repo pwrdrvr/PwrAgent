@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { effectiveQueueOrder, type ResourceCheckoutActionRequest, type ResourceCheckoutActionResult } from "@pwragent/shared/contracts/resource-checkouts";
 import type {
   CheckoutActor, CheckoutDefinition, CheckoutDomainRecord, CheckoutGrant,
@@ -8,6 +9,18 @@ export const MIN_CHECKOUT_CONTINUATION_HOLD_MS = 5_000;
 export const MAX_CHECKOUT_RENEWALS = 1;
 const MAX_QUEUE_LENGTH = 100;
 export const MAX_CHECKOUT_HOLD_MS = 4 * 60 * 60 * 1_000;
+export const FACTORY_CPU_HOLD_MS = 30 * 60_000;
+
+export type FactoryCpuRequest = {
+  action: "reserve" | "status" | "release";
+  resourceId: string;
+  requestId: string;
+};
+
+export type FactoryCpuStatus = Omit<FactoryCpuRequest, "action"> & (
+  | { state: "granted"; allocationId: string; generation: number; deadlineAt: number }
+  | { state: "ended" }
+);
 
 export type CheckoutToken = {
   resourceId: string;
@@ -33,6 +46,13 @@ export class CheckoutDefinitionConflictError extends Error {
   }
 }
 
+export class CheckoutRevisionConflictError extends Error {
+  constructor(revision: number) {
+    super(`Definition revision ${revision} is already stored. Save changes with a higher revision.`);
+    this.name = "CheckoutRevisionConflictError";
+  }
+}
+
 type OwnershipAction = Extract<ResourceCheckoutActionRequest, { kind: "resolve_ownership" }>;
 
 function executionOwner(grant: CheckoutGrant): CheckoutActor {
@@ -47,36 +67,42 @@ export function rejectCheckout(reason: Failure["reason"], message: string): Fail
 }
 
 /**
- * Earliest time `grants` will free enough capacity for `needed` units, plus
- * spare capacity remaining at that time beyond `needed`.
+ * Earliest time `grants` free enough capacity for `needed` units, counting
+ * each grant's units back at its deadline.
  */
-function headReservationWindow(
-  grants: readonly CheckoutGrant[],
+function headStartTime(
+  grants: readonly Pick<CheckoutGrant, "units" | "deadlineAt">[],
   available: number,
   needed: number,
-): { shadowTime: number; extraAtShadow: number } | undefined {
+): number | undefined {
   const ordered = [...grants].sort((a, b) => a.deadlineAt - b.deadlineAt);
   let projected = available;
-  let shadowTime: number | undefined;
   for (const grant of ordered) {
     projected += grant.units;
-    if (projected >= needed) {
-      shadowTime = grant.deadlineAt;
-      break;
-    }
+    if (projected >= needed) return grant.deadlineAt;
   }
-  if (shadowTime === undefined) return undefined;
-  const totalAtShadow = available
-    + ordered
-      .filter((grant) => grant.deadlineAt <= shadowTime)
-      .reduce((sum, grant) => sum + grant.units, 0);
-  return { shadowTime, extraAtShadow: totalAtShadow - needed };
+  return undefined;
+}
+
+/**
+ * The latest the head may be made to start by backfilling, from `baseline`,
+ * when it would start if nothing had been backfilled. Backfills together may
+ * delay the head by no more than the wait it has left at that baseline,
+ * which is a request that spends at least half its hold beside the holders
+ * the head waits for. They may never push the head past the time it has
+ * waited as long as its own hold. Past that, only requests that cannot delay
+ * it start early.
+ */
+export function latestBackfilledHeadStart(
+  baseline: number, now: number, head: Pick<CheckoutWaiter, "requestedAt" | "durationMs">,
+): number {
+  return Math.max(baseline, Math.min(baseline + (baseline - now), head.requestedAt + head.durationMs));
 }
 
 /**
  * Start what the resource's queue order allows. Both orders start requests
  * from the head while they fit. `backfill` then starts later requests that
- * fit now and cannot delay the head (EASY backfilling).
+ * fit now and start the head no later than `latestBackfilledHeadStart`.
  */
 export function promoteQueue(record: CheckoutDomainRecord, now: number): void {
   const { definition, queue, grants } = record;
@@ -90,33 +116,42 @@ export function promoteQueue(record: CheckoutDomainRecord, now: number): void {
       deadlineAt: now + next.durationMs, state: "granted",
     });
   }
-  // EASY backfilling: when the head request waits for capacity on a counted
-  // resource, allow later waiters that fit now AND cannot delay the head's
-  // guaranteed shadow start time (either they finish by `shadowTime` or fit
-  // within spare slots at `shadowTime`). Renewals are refused while any waiter
-  // is queued, so backfilled grants cannot extend past `shadowTime`.
+  // Bounded backfilling: when the head waits for capacity on a counted
+  // resource, a later waiter that fits now starts if the head, counting every
+  // grant back at its deadline, still starts by the bound. Managed holds
+  // return capacity only after verified cleanup, so they never count. Renewals
+  // are refused while anyone waits, so a backfilled grant ends at its deadline.
   if (effectiveQueueOrder(definition) !== "backfill") return;
   if (!definition.counted || queue.length <= 1 || available <= 0) return;
-  const reservation = headReservationWindow(grants.filter((grant) => !grant.job), available, queue[0]!.units);
-  if (!reservation) return;
-  const { shadowTime } = reservation;
-  let extraAtShadow = reservation.extraAtShadow;
+  const head = queue[0]!;
+  const advisory: Pick<CheckoutGrant, "units" | "deadlineAt">[] = grants.filter((grant) => !grant.job);
+  const shadowTime = headStartTime(advisory, available, head.units);
+  if (shadowTime === undefined) return;
+  // Measure the bound from the head's start without any backfill. Measured
+  // from its current start, requests admitted one after another could each
+  // push it further: 4 minutes left became 8, then 16, then 20.
+  const fifo = grants.filter((grant) => !grant.backfilled);
+  const fifoFree = definition.capacity - fifo.reduce((sum, grant) => sum + grant.units, 0);
+  const baseline = fifoFree >= head.units ? now : headStartTime(fifo.filter((grant) => !grant.job), fifoFree, head.units);
+  const latestStart = Math.max(shadowTime, baseline === undefined ? shadowTime : latestBackfilledHeadStart(baseline, now, head));
   let index = 1;
   while (index < queue.length && available > 0) {
     const candidate = queue[index]!;
-    const finishesBeforeHead = now + candidate.durationMs <= shadowTime;
-    const fitsInSpareAtShadow = candidate.units <= extraAtShadow;
-    if (candidate.units <= available && (finishesBeforeHead || fitsInSpareAtShadow)) {
-      queue.splice(index, 1);
-      available -= candidate.units;
-      if (!finishesBeforeHead) extraAtShadow -= candidate.units;
-      grants.push({
-        ...candidate, generation: ++record.generation, grantedAt: now, renewals: 0,
-        deadlineAt: now + candidate.durationMs, state: "granted", backfilled: true,
-      });
-    } else {
+    const deadlineAt = now + candidate.durationMs;
+    const start = candidate.units <= available
+      ? headStartTime([...advisory, { units: candidate.units, deadlineAt }], available - candidate.units, head.units)
+      : undefined;
+    if (start === undefined || start > latestStart) {
       index++;
+      continue;
     }
+    queue.splice(index, 1);
+    available -= candidate.units;
+    advisory.push({ units: candidate.units, deadlineAt });
+    grants.push({
+      ...candidate, generation: ++record.generation, grantedAt: now, renewals: 0,
+      deadlineAt, state: "granted", backfilled: true,
+    });
   }
 }
 
@@ -268,7 +303,7 @@ function applyCheckout(
 export class ResourceCheckoutAuthority {
   constructor(private readonly store: CheckoutStore, private readonly now: () => number, private readonly newId: () => string) {}
 
-  ensure(definition: CheckoutDefinition, options?: { machineCpuPool: true }): void {
+  ensure(definition: CheckoutDefinition, options?: { machineCpuPool?: true; livePublication?: true }): void {
     this.store.change((tx) => {
       const record = tx.read(definition.resourceId);
       if (!record) {
@@ -295,6 +330,12 @@ export class ResourceCheckoutAuthority {
       }
       if (saved.capacity !== definition.capacity) {
         throw new CheckoutDefinitionConflictError();
+      }
+      // Check against durable state inside the same transaction as the write.
+      // Reapplying a revision is safe only if it is the same definition.
+      if (options?.livePublication && definition.revision <= saved.revision
+        && !isDeepStrictEqual(saved, definition)) {
+        throw new CheckoutRevisionConflictError(saved.revision);
       }
       if (definition.revision > saved.revision) {
         record.definition = definition;
@@ -332,13 +373,13 @@ export class ResourceCheckoutAuthority {
 
   records(resourceId?: string): CheckoutDomainRecord[] {
     const now = this.now();
-    const matches = (record: CheckoutDomainRecord) => resourceId === undefined || record.definition.resourceId === resourceId;
-    const existing = this.store.readAll().filter(matches);
+    const one = (record: CheckoutDomainRecord | undefined) => record ? [record] : [];
+    const existing = resourceId === undefined ? this.store.readAll() : one(this.store.read(resourceId));
     if (!existing.some(({ grants }) => grants.some((grant) => grant.state !== "recovery_required" && grant.deadlineAt <= now))) {
       return existing;
     }
     return this.store.change((tx) => {
-      const records = tx.list().filter(matches);
+      const records = resourceId === undefined ? tx.list() : one(tx.read(resourceId));
       for (const record of records) {
         if (reconcile(record, this.now())) tx.save(record);
       }
@@ -391,6 +432,63 @@ export class ResourceCheckoutAuthority {
       }
       tx.recordReceipt(actor.key, action.idempotencyKey, { result, fingerprint, resourceId: resourceId! });
       return result;
+    });
+  }
+
+  /**
+   * Factory shares the physical pool under its authenticated gateway's own
+   * namespace. Reserve immediately or record a refusal; never leave a waiter
+   * behind a lost reply. Release also closes a key that has yet to arrive.
+   */
+  factoryCpu(gatewayInstanceId: string, { action, resourceId, requestId }: FactoryCpuRequest): FactoryCpuStatus | null {
+    const actor: CheckoutActor = {
+      key: JSON.stringify({ factoryGateway: gatewayInstanceId }),
+      holder: { kind: "automation", label: `Factory · ${gatewayInstanceId}` },
+      manage: false,
+    };
+    const base = { resourceId, requestId };
+    const ended = { ...base, state: "ended" as const };
+    return this.store.change((tx) => {
+      const record = tx.read(resourceId);
+      if (record?.definition.scope !== "machine" || !record.definition.counted
+          || record.definition.publication !== "published") throw new Error("Factory machine capacity is unavailable.");
+      const previous = tx.receipt(actor.key, requestId);
+      if (!previous && action === "status") return null;
+      const now = this.now();
+      let changed = reconcile(record, now);
+      if (previous) {
+        if (previous.resourceId !== resourceId || previous.fingerprint !== "factory-cpu-v1") {
+          throw new Error("Factory reservation identity changed.");
+        }
+        const saved = previous.result;
+        const grant = saved.outcome === "granted"
+          ? record.grants.find((entry) => entry.id === saved.allocationId && entry.actor.key === actor.key) : undefined;
+        if (grant && (grant.state !== "granted" || grant.job)) throw new Error("Factory capacity needs authority recovery.");
+        if (grant && action === "release") {
+          record.grants.splice(record.grants.indexOf(grant), 1);
+          wake(record, now);
+          changed = true;
+        }
+        if (changed) tx.save(record);
+        return grant && action !== "release" ? {
+          ...base, state: "granted", allocationId: grant.id, generation: grant.generation, deadlineAt: grant.deadlineAt,
+        } : ended;
+      }
+      const canReserve = action === "reserve" && record.queue.length === 0
+        && !record.grants.some((grant) => grant.actor.key === actor.key || grant.state === "recovery_required")
+        && record.grants.reduce((units, grant) => units + grant.units, 0) < record.definition.capacity;
+      const result = canReserve ? applyCheckout(record, actor, {
+        kind: "request", resourceId, idempotencyKey: requestId, purpose: "Factory admission",
+        units: 1, expectedDurationMs: FACTORY_CPU_HOLD_MS,
+      }, now, this.newId) : rejectCheckout("not_applicable", "Factory reservation is closed or capacity is unavailable.");
+      if (result.outcome !== "granted" && result.outcome !== "rejected") {
+        throw new Error("Factory CPU cannot queue or transfer a reservation.");
+      }
+      if (changed || result.outcome === "granted") tx.save(record);
+      tx.recordReceipt(actor.key, requestId, { resourceId, fingerprint: "factory-cpu-v1", result });
+      return result.outcome === "granted" ? {
+        ...base, state: "granted", allocationId: result.allocationId, generation: result.generation, deadlineAt: now + FACTORY_CPU_HOLD_MS,
+      } : ended;
     });
   }
 
@@ -447,7 +545,7 @@ export class ResourceCheckoutAuthority {
     action: Extract<ResourceCheckoutActionRequest, { kind: "delegate_execution" }>,
     executor: CheckoutActor,
   ): boolean {
-    const record = this.store.readAll().find(({ definition }) => definition.resourceId === action.resourceId);
+    const record = this.store.read(action.resourceId);
     return record?.definition.epoch === action.authorityEpoch && record.grants.some((grant) =>
       grant.id === action.allocationId && grant.generation === action.generation
       && grant.actor.key === actor.key && grant.executor?.key === executor.key
@@ -455,7 +553,7 @@ export class ResourceCheckoutAuthority {
   }
 
   executionDeadline(actor: CheckoutActor, token: CheckoutToken): number | undefined {
-    const record = this.store.readAll().find(({ definition }) => definition.resourceId === token.resourceId);
+    const record = this.store.read(token.resourceId);
     if (record?.definition.epoch !== token.epoch) return undefined;
     return record.grants.find((grant) => grant.id === token.allocationId && grant.generation === token.generation
       && grant.state === "granted" && grant.deadlineAt > this.now() && executionOwner(grant).key === actor.key)?.deadlineAt;

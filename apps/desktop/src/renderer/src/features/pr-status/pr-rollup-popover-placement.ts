@@ -32,3 +32,39 @@ export function placeRollupPopover(input: {
     : chip.bottom + POPOVER_GAP;
   return { top, left, maxHeight };
 }
+
+/**
+ * Place the list beside the sidebar region its chip is in, as the sidebar's
+ * thread and PR cards open: past the region's right edge, else its left,
+ * level with the chip. Undefined when neither side has room, so the caller
+ * falls back to `placeRollupPopover`.
+ *
+ * Beside the region, the list covers none of the rows: the pointer reaches it
+ * across the chip's own row, and the thread card, which opens in the same
+ * place, never shows with it.
+ */
+export function placeRollupPopoverBeside(input: {
+  /** The region's box: the sidebar, or the project index lane. */
+  region: { left: number; right: number };
+  chip: { top: number };
+  width: number;
+  /** The popover's full content height, before any cap. */
+  contentHeight: number;
+  gap: number;
+  /** `top` is where portalled layers may start (below a custom title bar). */
+  viewport: { top: number; width: number; height: number };
+}): { top: number; left: number; maxHeight: number } | undefined {
+  const { region, chip, width, gap, viewport } = input;
+  const minTop = viewport.top + VIEWPORT_MARGIN;
+  const maxBottom = viewport.height - VIEWPORT_MARGIN;
+  const fits = (left: number): boolean =>
+    left >= VIEWPORT_MARGIN && left + width <= viewport.width - VIEWPORT_MARGIN;
+  const right = region.right + gap;
+  const leftSide = region.left - gap - width;
+  const left = fits(right) ? right : fits(leftSide) ? leftSide : undefined;
+  if (left === undefined) return undefined;
+  const maxHeight = Math.max(0, Math.min(POPOVER_MAX_HEIGHT, maxBottom - minTop));
+  const height = Math.min(input.contentHeight, maxHeight);
+  const top = Math.max(minTop, Math.min(chip.top, maxBottom - height));
+  return { top, left, maxHeight };
+}

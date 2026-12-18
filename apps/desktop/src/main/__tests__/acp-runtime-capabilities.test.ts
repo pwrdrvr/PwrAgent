@@ -8,6 +8,18 @@ import {
 } from "../acp/acp-runtime-capabilities";
 
 describe("ACP runtime capabilities", () => {
+  it("honors an explicit empty Grok handshake menu while retaining a prior menu on missing data", () => {
+    const initialize = normalizeAcpRuntimeCapabilities({
+      now: 1, source: "initialize", value: { models: { availableModels: [{ modelId: "old" }] } },
+    });
+    for (const modelState of [undefined, {}, { availableModels: [{}] }, { availableModels: [] }]) {
+      const result = normalizeAcpRuntimeCapabilities({
+        now: 2, source: "initialize", initialize, value: { _meta: { grokShell: true, modelState } },
+      });
+      expect(result?.models?.availableModels.map(({ id }) => id)).toEqual(modelState?.availableModels?.length === 0 ? [] : ["old"]);
+    }
+  });
+
   it("reads Kimi session history replay metadata from ACP session capabilities", () => {
     const capabilities = normalizeAcpRuntimeCapabilities({
       now: 1000,

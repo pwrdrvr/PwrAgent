@@ -18,12 +18,17 @@ import type {
  * as provider-owned is not, so keep this list wide rather than tight.
  */
 const OVERLAY_OWNED_ENTRY_ID_PREFIXES = [
+  // Supplemental receipts keep this ID even when frame compaction removes their origin.
+  "correspondence:",
   // Renderer-minted turn totals persisted through `persistThreadUsageActivity`.
   "live-turn-usage-",
   // Per-request usage synthesized while normalizing a Codex rollout item.
   "live-token-usage-",
   // Managed review rows, which live in a hidden child session's overlay.
   "managed-review:",
+  // Synthesized mid-review start rows for inline native reviews whose outer
+  // turn is omitted by the provider until review exit.
+  "native-review:",
   // Setup activity rebuilt from the overlay's Codex environment runtime.
   "codex-environment-setup-",
   // Sender-side delivery receipts have no provider item id.
@@ -74,9 +79,12 @@ export function usageActivityScope(
  */
 export function isOverlayOwnedTranscriptEntry(
   entry: AppServerThreadEntry,
+  backend?: string,
 ): boolean {
   return (
-    OVERLAY_OWNED_ENTRY_ID_PREFIXES.some((prefix) => entry.id.startsWith(prefix))
+    // Claude failure activities come from the owner log. ACP pages its own.
+    (backend === "claude" && entry.id.startsWith("turn-failed:"))
+    || OVERLAY_OWNED_ENTRY_ID_PREFIXES.some((prefix) => entry.id.startsWith(prefix))
     || isUsageActivityEntry(entry)
     || (entry.type === "message" && entry.origin?.systemReason === "thread-correspondence")
   );

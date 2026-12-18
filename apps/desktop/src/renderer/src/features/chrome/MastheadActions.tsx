@@ -4,7 +4,7 @@ import { SearchIcon, SettingsIcon } from "../../icons";
 import { AutomationsButton } from "./AutomationsButton";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { FederationThreadTarget } from "./federation-thread-targets";
-import { NewThreadButton } from "./NewThreadButton";
+import { NewThreadButton, type RemoteProjectMenuActions } from "./NewThreadButton";
 
 /**
  * The window-level action buttons (Search / Automations / Settings / New
@@ -16,6 +16,8 @@ import { NewThreadButton } from "./NewThreadButton";
 export type MastheadActionsProps = {
   /** Director voice's mic, first in the actions. It subscribes to voice itself. */
   voiceControl?: ReactNode;
+  /** The agent notices bell; it renders nothing while there is none. */
+  notificationsControl?: ReactNode;
   addingProjectDirectory?: boolean;
   automationsActive?: boolean;
   /** Shown paused when another instance on the profile runs automations. */
@@ -26,6 +28,7 @@ export type MastheadActionsProps = {
   /** Directory the default New Thread action resolves to (flyout label). */
   newThreadDirectoryLabel?: string;
   newThreadFederationTargets?: readonly FederationThreadTarget[];
+  remoteProjectActions?: RemoteProjectMenuActions;
   onAddProjectDirectory?: () => void | Promise<void>;
   onOpenAutomations?: () => void;
   onOpenSettings?: () => void;
@@ -58,6 +61,7 @@ export function MastheadActions(props: MastheadActionsProps): ReactElement {
           <SearchIcon size={16} strokeWidth={1.5} aria-hidden="true" />
         </button>
       ) : null}
+      {isFederationWindow ? null : props.notificationsControl}
       {isFederationWindow ? null : (
         <AutomationsButton
           active={props.automationsActive}
@@ -85,6 +89,7 @@ export function MastheadActions(props: MastheadActionsProps): ReactElement {
         onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
         onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
         remoteTargets={props.newThreadFederationTargets}
+        remoteProjectActions={props.remoteProjectActions}
       />
     </div>
   );

@@ -195,10 +195,11 @@ export class PlanLimitStore {
    * not report keeps the one held. Returns whether anything changed.
    */
   setAccount(provider: string, reported: { account?: string; plan?: string }): boolean {
-    const entry = this.entry(provider);
-    const account = reported.account ?? entry.account;
-    const plan = reported.plan ?? entry.plan;
-    if (entry.account === account && entry.plan === plan) return false;
+    const existing = this.entries.get(provider);
+    const account = reported.account ?? existing?.account;
+    const plan = reported.plan ?? existing?.plan;
+    if (existing?.account === account && existing?.plan === plan) return false;
+    const entry = existing ?? this.entry(provider);
     const accountChanged = entry.account !== undefined && entry.account !== account;
     const planChanged = entry.plan !== undefined && entry.plan !== plan;
     entry.account = account;
@@ -333,6 +334,7 @@ export class PlanLimitStore {
       const held = entry.held.filter(({ limit }) => limit.resetAt === undefined || limit.resetAt > now);
       if (held.length === entry.held.length) continue;
       entry.held = held;
+      if (held.length === 0) entry.observedAt = undefined;
       entry.live = undefined;
       expired.push(provider);
     }

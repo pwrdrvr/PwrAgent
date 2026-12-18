@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { CodexSpeed } from "../codex-speed";
 import type { ProjectRepositoryIdentity } from "../federation-project-match";
 import type { FederationRemoteTarget, FederationTarget } from "./federation";
@@ -258,6 +259,14 @@ export function resolveThreadTodoModelSettings(params: {
   return { settings: params.thread, source: "thread" };
 }
 
+export type DirectorTodoDestination = {
+  instanceId: string;
+  instanceLabel: string;
+  isLocal: boolean;
+};
+
+export const DIRECTOR_TODO_OWNER_PREFIX = "director-todo:";
+
 export type ThreadTodoAction =
   | {
       type: "start_review";
@@ -276,6 +285,25 @@ export type ThreadTodoAction =
       type: "merge_pull_request";
       /** A PR number or URL, as `gh pr merge` accepts it. */
       pullRequest: string;
+      /** Exact head commit SHA checked by the requesting agent; refuses if the head moved. */
+      expectedHeadSha?: string;
+      /** Optional custom merge/squash commit title proposed by the agent. */
+      commitTitle?: string;
+      /** Optional custom merge/squash commit message body proposed by the agent. */
+      commitMessage?: string;
+    }
+  | {
+      /**
+       * Raised by PwrAgent, never by an agent, when a `marked_done`
+       * prerequisite holds this card's thread's wait on the operator
+       * (`blockedOn: "operator"`). Running it marks that prerequisite done
+       * as the operator, which the wait's owner checks is still open.
+       */
+      type: "mark_dependency_done";
+      /** The wait, on the card's own thread. */
+      dependencyId: string;
+      /** Its held `marked_done` prerequisite. */
+      conditionIndex: number;
     }
   | {
       /**
@@ -305,6 +333,8 @@ export type ThreadTodoAction =
        * holds its level. An agent's change of `executionMode` clears it.
        */
       nativeAccessMode?: ThreadTodoNativeAccessMode;
+      /** Recorded by the owner for Director access proposals. */
+      directorDestination?: DirectorTodoDestination;
       workMode?: ThreadTodoWorkMode;
       /**
        * Sibling of the raising thread, sub-thread of it, or a new top-level
@@ -358,6 +388,14 @@ export type ThreadTodoProject = {
   key: string;
   label: string;
   path: string;
+  /**
+   * Normalized canonical repository identity (`provider/org/repo`, e.g.
+   * `github.com/pwrdrvr/pwragent`) derived from cached checkout Git remote
+   * metadata without spawning per-card git subprocesses.
+   */
+  repositoryKey?: string;
+  /** Normalized configured fetch remotes, including fork and upstream. */
+  repositoryKeys?: readonly string[];
 };
 
 export type ThreadTodoStartedThread = {
@@ -382,6 +420,7 @@ export const THREAD_TODO_ACTION_TYPES = [
   "start_thread",
   "send_message",
   "add_forge_hands_off_rule",
+  "mark_dependency_done",
 ] as const satisfies readonly ThreadTodoActionType[];
 
 /**
@@ -459,6 +498,8 @@ export function threadTodoCiDeploymentReviewRequest(
 
 export type ThreadTodo = {
   id: string;
+  /** Project-owned card. Use its project for navigation. */
+  ownerKind?: "project";
   /** A projected tracked review, whose status is owned by review tracking. */
   reviewId?: string;
   /** Present only on a viewer projection; state remains on the owner. */
@@ -466,6 +507,8 @@ export type ThreadTodo = {
   mergeMethod?: ThreadTodoMergeMethod;
   /** Read-time projection from the owner, delivered with the card. */
   dispatchDefaults?: {
+    /** The owner cannot call another instance. The operator's viewer must do the start. */
+    startThroughViewer?: true;
     thread: ThreadTodoModelSettings;
     lastDispatch?: ThreadTodoModelSettings;
     /** The raising thread's speed, which a same-provider start inherits. */
@@ -711,6 +754,12 @@ export type ListThreadTodosRequest = {
   status?: ThreadTodoStatus | "all";
   backend?: AppServerBackendKind;
   threadId?: ThreadIdentifier;
+  /**
+   * When true on a local viewer request without a thread filter, collect open
+   * cards from all connected Federation peers in addition to local cards and
+   * report disconnected enrolled peers in `unavailableInstances`.
+   */
+  includeConnectedPeers?: boolean;
 };
 
 /** An expected gap in the To-dos view, rather than a failed operator action. */
@@ -791,6 +840,24 @@ export type ResolveThreadTodoRequest = {
   allowOpenItems?: boolean;
 };
 
+export type ResolveThreadTodoBatchItem = {
+  id: string;
+  status: Exclude<ThreadTodoStatus, "open">;
+  resolution?: ThreadTodoResolution;
+  allowOpenItems?: boolean;
+};
+
+/** Resolve multiple open cards at once. Local cards commit in one SQLite transaction. */
+export type ResolveThreadTodoBatchRequest = {
+  federationTarget?: FederationRemoteTarget;
+  items: ResolveThreadTodoBatchItem[];
+};
+
+export type ResolveThreadTodoBatchResponse = {
+  todos: ThreadTodo[];
+  failed?: Array<{ id: string; error: string }>;
+};
+
 /** The operator ticks or unticks one step. One commit. */
 export type SetThreadTodoItemCheckedRequest = {
   federationTarget?: FederationRemoteTarget;
@@ -824,6 +891,12 @@ export function isThreadTodoResolution(value: unknown): value is ThreadTodoResol
 }
 
 export type RunThreadTodoActionRequest = {
+  /** Exact proposal reviewed in a remote window or mounted thread. */
+  seenPrompt?: string;
+  /** Source mode shown when a viewer starts a proposal with inherited access. */
+  seenSourceExecutionMode?: ThreadExecutionMode;
+  /** A remote card's owner requires the viewer to execute cross-instance starts. */
+  startThroughViewer?: true;
   federationTarget?: FederationRemoteTarget;
   id: string;
   /** Start a new thread from a handoff proposed for an existing thread. */
@@ -867,6 +940,10 @@ export type RunThreadTodoActionRequest = {
    * raising thread's on a same-provider start on the card's owner.
    */
   speed?: CodexSpeed;
+  /** Explicit operator choice for this start only. */
+  cyberAccessProgram?: Exclude<CyberAccessProgram, "standard">;
+  /** Viewer-local snapshot used to apply the native terminal receipt. */
+  reviewedCard?: ThreadTodo;
   /**
    * Run although some steps are unchecked. A run that succeeds marks the
    * card done, so it follows the same rule as resolving it.
@@ -949,6 +1026,8 @@ export type ListThreadTodoDispatchEnvironmentsRequest = {
   /** Explicit `local` reads the gateway even in a remote viewer window. */
   federationTarget?: FederationTarget;
   id?: string;
+  /** Exact directory key on the named machine for a fixed Director destination. */
+  projectKey?: string;
   /**
    * The card's project, asked of another machine. Its repository identity,
    * from the card's owner, finds a copy filed under another name: PwrAgnt
@@ -1062,7 +1141,12 @@ export type ThreadTodoFeedDelta = {
 };
 
 /** An identity-less notification refreshes the whole list after owner discovery. */
-export type ThreadTodosChangedEvent = { at: number; federationTarget?: FederationRemoteTarget } & ({
+export type ThreadTodosChangedEvent = {
+  at: number;
+  federationTarget?: FederationRemoteTarget;
+  /** Refresh desktop viewers without posting a navigator to a messaging binding. */
+  viewerOnly?: true;
+} & ({
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
 } | { backend?: undefined; threadId?: undefined });
@@ -1082,7 +1166,10 @@ export function threadTodoProjectIsChoosable(
     && todo.kind !== "merge"
     && todo.action?.type !== "merge_pull_request"
     // The rule belongs to the raising thread's project.
-    && todo.action?.type !== "add_forge_hands_off_rule";
+    && todo.action?.type !== "add_forge_hands_off_rule"
+    // The wait belongs to the card's own thread.
+    && todo.action?.type !== "mark_dependency_done"
+    && !(todo.action?.type === "start_thread" && todo.action.directorDestination);
 }
 
 export function threadTodoKindForAction(

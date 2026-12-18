@@ -111,15 +111,12 @@ async function runModel(initialMode: ThreadExecutionMode, steps: Step[]): Promis
         });
         continue;
       }
-      // The sender replaces its whole contribution to the first entry that
-      // holds one of its messages, as the owner's replacement does.
+      // Entries are individual until dispatch. Replace one pending message.
       const entry = queue.getQueuedEntries(THREAD).find(candidate =>
-        candidate.agentMessages?.some(message => message.origin?.sourceThread?.threadId === sender));
+        candidate.messageOrigin?.sourceThread?.threadId === sender);
       if (!entry) continue;
-      const replacedTexts = entry.agentMessages!
-        .filter(message => message.origin?.sourceThread?.threadId === sender)
-        .map(message => textOf(message.input));
-      const replaced = waiting.get(replacedTexts[0]!)!;
+      const replacedText = textOf(entry.input);
+      const replaced = waiting.get(replacedText)!;
       // A replacement is submitted again, under the override it keeps.
       if (!withinCeiling({ override: replaced.override, approved: next.approved }, mode)) continue;
       const text = `message-${sequence++}`;
@@ -136,7 +133,7 @@ async function runModel(initialMode: ThreadExecutionMode, steps: Step[]): Promis
         continue;
       }
       expect(result).toBeDefined();
-      for (const replacedText of replacedTexts) waiting.delete(replacedText);
+      waiting.delete(replacedText);
       waiting.set(text, { ...replaced, modeAtSubmission: mode });
     }
 

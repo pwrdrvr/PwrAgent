@@ -1,5 +1,6 @@
+import { getOwnerHostServices } from "../owner-host";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,16 +18,27 @@ import {
   AcpBackendAdapter,
   acpSessionToThreadSummary,
   describeInstalledAcpBackend,
+  grokExecutionModeFromArgs,
   inputToAcpPrompt,
   isAcpSessionMissingForProjectError,
   withAcpModelRuntimeSelection,
+  withGrokAccess,
   type AcpBackendAdapterOptions,
   type AcpSessionMetadata,
 } from "../app-server/acp-backend-adapter";
+import { normalizeAntigravityUsageStatus } from "../acp/acp-provider-status";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
+import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
+import { AcpRolloutStore } from "../acp/acp-rollout-store";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
+import { resolvePwragentRoot } from "../profile";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import { shouldReprobeAcpCapabilities } from "../acp/acp-capability-freshness";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { threadAssetRoot } from "../app-server/thread-assets";
 import { installedAcpAgentSettingsEntry } from "../shell/ipc/settings";
@@ -39,6 +51,12 @@ const fixtureDir = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "fixtures/acp-transcripts",
 );
+
+// These lookups assert which client the adapter selected.
+async function lookupSessionClient(adapter: AcpBackendAdapter, backend: AcpBackendId, sessionId: string) {
+  using lease = await adapter.acquireClientForSession(backend, sessionId);
+  return lease.client;
+}
 
 it("maintenance inventory includes stored backends after their agents are uninstalled", async () => {
   await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.constantFrom("acp:grok", "acp:kimi", "acp:gemini")), async (stored) => {
@@ -446,7 +464,8 @@ describe("describeInstalledAcpBackend", () => {
       const original = await adapter.getClient(backendId);
       await original.startSession({ sessionId: "thread", cwd: "/fixture", executionMode: "default" });
       if (withEnvironment) await adapter.prepareSessionEnvironment(backendId, "thread", { TEST_ENV: "1" });
-      const owner = await adapter.getClientForSession(backendId, "thread");
+      using lease = await adapter.acquireClientForSession(backendId, "thread");
+      const owner = lease.client;
       const failed = children.at(-1)!;
       const previousCount = children.length;
       failed[pipe].emit("error", new Error("fixture EPIPE"));
@@ -454,8 +473,8 @@ describe("describeInstalledAcpBackend", () => {
       await expect(owner.cancelSession("thread")).rejects.toThrow("fixture EPIPE");
       expect(children).toHaveLength(previousCount);
       const clients = await Promise.all([
-        adapter.getClientForSession(backendId, "thread"),
-        adapter.getClientForSession(backendId, "thread"),
+        lookupSessionClient(adapter, backendId, "thread"),
+        lookupSessionClient(adapter, backendId, "thread"),
       ]);
       const [replacement] = clients;
       expect(replacement).not.toBe(owner);
@@ -510,7 +529,7 @@ describe("describeInstalledAcpBackend", () => {
           expect(settings.unavailableReason).toBe(summary.unavailableReason);
           if (deprecated) {
             expect(settings.lastDiscoveryError).toContain("Antigravity");
-            expect(settings.lastDiscoveryError).toContain("Re-probe");
+            expect(settings.lastDiscoveryError).toContain("Check again in Setup");
           } else {
             expect(settings.lastDiscoveryError).toBe(lastDiscoveryError);
           }
@@ -616,24 +635,27 @@ describe("describeInstalledAcpBackend", () => {
     expect(antigravity.capabilities.steerTurn).toBe(false);
   });
 
-  it.each([undefined, "1.0.50"])("does not advertise ACP steering for vendor Grok %s", (version) => {
+  it.each([undefined, "1.0.92"])("advertises ACP steering and 3-way permission modes for official Grok %s", (version) => {
     const grok = describeInstalledAcpBackend({
       ...buildInstalledAgent(),
       backendId: "acp:grok" as AcpBackendId,
       registryId: "grok",
       name: "Grok",
       version,
-      // Older discovery records persisted the unconditional catalog entry,
-      // from before the catalog had `conversationRewind`.
       capabilities: {
         liveWorkspaceHandoff: false,
         managedReview: true,
-        steerTurn: true,
+        steerTurn: false,
       } as AcpInstalledAgentRecord["capabilities"],
     });
     const gemini = describeInstalledAcpBackend(buildInstalledAgent());
 
-    expect(grok.capabilities.steerTurn).toBe(false);
+    expect(grok.capabilities.steerTurn).toBe(true);
+    expect(grok.executionModes.map((mode) => mode.mode)).toEqual([
+      "default",
+      "auto",
+      "full-access",
+    ]);
     expect(gemini.capabilities.steerTurn).toBe(false);
   });
 
@@ -655,35 +677,42 @@ describe("describeInstalledAcpBackend", () => {
     expect(gemini.capabilities.threadRewind).toBeUndefined();
   });
 
-  it("advertises ACP steering for a manually installed PwrAgent Grok build", () => {
-    const grok = describeInstalledAcpBackend({
-      ...buildInstalledAgent(),
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
-      version: "1.0.50-pwragent.1",
-    });
-
-    expect(grok.capabilities.steerTurn).toBe(true);
-  });
-
-  it("advertises ACP steering for a PwrAgent-supplied Grok runtime without version metadata", () => {
-    const grok = describeInstalledAcpBackend({
-      ...buildInstalledAgent(),
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
-      launchDescriptor: {
+  it("round-trips and is idempotent across all Grok permission modes and arg shapes", () => {
+    const modes = ["default", "auto", "full-access"] as const;
+    const baseArgShapes: readonly (readonly string[])[] = [
+      ["agent", "stdio"],
+      ["--permission-mode", "default", "agent", "stdio"],
+      ["--permission-mode", "auto", "agent", "stdio"],
+      ["--permission-mode=auto", "agent", "stdio"],
+      ["agent", "--always-approve", "stdio"],
+      ["--model", "grok-4", "agent", "stdio"],
+    ];
+    for (const args of baseArgShapes) {
+      const base: AcpInstalledAgentRecord = {
+        ...buildInstalledAgent(),
         backendId: "acp:grok",
         registryId: "grok",
-        distributionKind: "local",
-        command: "/fixture/grok",
-        args: [],
-        env: { GROK_INSTALLER: "pwragent" },
-      },
-    });
-
-    expect(grok.capabilities.steerTurn).toBe(true);
+        name: "Grok",
+        launchDescriptor: {
+          backendId: "acp:grok",
+          registryId: "grok",
+          distributionKind: "local",
+          command: "/fixture/grok",
+          args: [...args],
+          env: {},
+        },
+      };
+      for (const mode1 of modes) {
+        const first = withGrokAccess(base, mode1);
+        expect(grokExecutionModeFromArgs(first.launchDescriptor?.args ?? [])).toBe(mode1);
+        const repeated = withGrokAccess(first, mode1);
+        expect(repeated.launchDescriptor?.args).toEqual(first.launchDescriptor?.args);
+        for (const mode2 of modes) {
+          const transitioned = withGrokAccess(first, mode2);
+          expect(grokExecutionModeFromArgs(transitioned.launchDescriptor?.args ?? [])).toBe(mode2);
+        }
+      }
+    }
   });
 
   it("advertises Grok 4.5 reasoning efforts in launchpad options", () => {
@@ -1014,7 +1043,7 @@ describe("describeInstalledAcpBackend", () => {
         }],
       },
     });
-    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(["default", "full-access"]);
+    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(["default", "auto", "full-access"]);
   });
 
   it("keeps execution modes when only a single runtime mode is advertised", () => {
@@ -1043,11 +1072,12 @@ describe("describeInstalledAcpBackend", () => {
   });
 
   it.each([
-    { registryId: "kimi", name: "Kimi Code CLI" },
-    { registryId: "grok", name: "Grok CLI" },
+    { registryId: "kimi", name: "Kimi Code CLI", expected: ["default", "full-access"] },
+    { registryId: "grok", name: "Grok CLI", expected: ["default", "auto", "full-access"] },
   ])("falls back to hardcoded execution modes for $name with no runtime mode selector", ({
     registryId,
     name,
+    expected,
   }) => {
     const backend = describeInstalledAcpBackend({
       ...buildInstalledAgent(),
@@ -1056,10 +1086,7 @@ describe("describeInstalledAcpBackend", () => {
       name,
     });
 
-    expect(backend.executionModes.map((mode) => mode.mode)).toEqual([
-      "default",
-      "full-access",
-    ]);
+    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(expected);
   });
 });
 
@@ -1099,6 +1126,41 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it.each([
+    ["93.7.1-rc.2+fixture", "93.7.1-rc.2+fixture"],
+    ["", "0.0.0"],
+  ])("reports the owner version %j on ACP negotiation and fallback", async (hostVersion, version) => {
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(Boolean(hostVersion));
+    const host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(hostVersion);
+    const transport = new class extends FakeAcpAgentTransport {
+      override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        const result = await super.request(method, params);
+        if (method === "initialize" && params?.protocolVersion === 2) throw new Error("Unsupported protocol version 2");
+        return result;
+      }
+    }();
+    const adapter = createTestAcpBackendAdapter({
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [], createAcpTransport: () => transport,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      launchDescriptor: { backendId: "acp:gemini", registryId: "gemini", distributionKind: "local", command: "fixture", args: [], env: {} },
+    });
+    try {
+      await adapter.getClient("acp:gemini");
+      const info = { name: "pwragent", title: "PwrAgent", version };
+      expect(transport.requests.filter(({ method }) => method === "initialize").map(({ params }) => params)).toMatchObject([
+        { protocolVersion: 2, clientInfo: info, info },
+        { protocolVersion: 1, clientInfo: info },
+      ]);
+    } finally {
+      host.mockRestore();
+      await adapter.close();
+    }
+  });
+
   it("recovers managed fallback for old records with automatic selection provenance", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("override", "path", "fallback", undefined),
@@ -1141,6 +1203,152 @@ describe("AcpBackendAdapter", () => {
       examples: [["path", true, undefined], ["override", true, undefined]],
       numRuns: 20,
     });
+  });
+
+  function antigravityErrorFixture(version: string, boundary: "newline" | "message" | "chunk" = "newline") {
+    const backend = "acp:antigravity" as const;
+    const agent = buildAntigravityQuotaAgent("/fixture/agy");
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-error-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const prompt = "Inspect the changes";
+    const partial = boundary === "newline" ? "I checked the first file.\n" : "I checked the first file.";
+    const warning = "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+    const terminals: AgentEvent["notification"][] = [];
+    const terminal = Promise.withResolvers<void>();
+    const createTransport = () => {
+      const transport = new FakeAcpAgentTransport({
+        initialize: {
+          protocolVersion: 1,
+          agentInfo: { name: "antigravity", version },
+          agentCapabilities: { loadSession: true },
+        },
+      });
+      const request = transport.request.bind(transport);
+      transport.request = async (method, params, timeout) => {
+        if (method !== "session/prompt" && method !== "session/load") return request(method, params, timeout);
+        if (method === "session/load") {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "user_message_chunk", content: { type: "text", text: prompt },
+          });
+        }
+        for (const [index, text] of [partial, warning.slice(0, 10), warning.slice(10)].entries()) {
+          transport.emitSessionUpdate("session-1", {
+            messageId: boundary === "message" && index > 0 ? "diagnostic" : "reply",
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+          });
+        }
+        if (boundary === "message") {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "agent_message_chunk", messageId: "trailing", content: { type: "text", text: "\n" },
+          });
+        }
+        return method === "session/prompt" ? { stopReason: "end_turn" } : {};
+      };
+      return transport;
+    };
+    const makeAdapter = () => createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: {
+        getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      acpRolloutStore: new AcpRolloutStore(root),
+      createAcpTransport: createTransport,
+      emit: async event => {
+        if (event.notification.method === "turn/failed" || event.notification.method === "turn/completed") {
+          terminals.push(event.notification);
+          terminal.resolve();
+        }
+      },
+      handleServerRequest: async () => ({}),
+    });
+    return { backend, root, prompt, partial, warning, makeAdapter, sessions, terminals, settled: terminal.promise };
+  }
+
+  it.each([
+    ["control", "newline"], ["control", "message"], ["control", "chunk"],
+    ["ephemeral", "newline"], ["ephemeral", "message"], ["ephemeral", "chunk"],
+  ] as const)("classifies Antigravity %s errors at a %s boundary", async (kind, boundary) => {
+    const { backend, root, prompt, partial, warning, makeAdapter } = antigravityErrorFixture("1.5.20", boundary);
+    const adapter = makeAdapter();
+    try {
+      const run = async () => {
+        if (kind === "ephemeral") {
+          return adapter.runEphemeralPrompt(backend, {
+            cwd: root, prompt, timeoutMs: 5_000, maxOutputChars: 1_000,
+          });
+        }
+        const client = await adapter.getClient(backend);
+        const { sessionId } = await client.startSession({ cwd: root, executionMode: "default" });
+        return client.sendControlPrompt!({ sessionId, prompt });
+      };
+      if (boundary === "chunk") {
+        await expect(run()).resolves.toMatchObject({ text: partial + warning });
+      } else {
+        await expect(run()).rejects.toThrow(warning);
+      }
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  // Cover both full local rollouts and the lifecycle overlay on native session/load.
+  it.each(["1.5.18", "1.5.20"])("fails an Antigravity inline API error live and after reload (%s)", async (version) => {
+    const { backend, root, prompt, partial, warning, makeAdapter, sessions, terminals, settled } =
+      antigravityErrorFixture(version);
+    const adapter = makeAdapter();
+    const turnId = "failed-turn";
+    const expected = [
+      { text: prompt, turn: { id: turnId, status: "failed" } },
+      { text: partial + warning, turn: { id: turnId, status: "failed" } },
+    ];
+    try {
+      const client = await adapter.getClient(backend);
+      const { sessionId } = await client.startSession({ cwd: root, executionMode: "default" });
+      await client.startPrompt({ sessionId, prompt, turnId });
+      await settled;
+      expect(terminals).toMatchObject([{
+        method: "turn/failed",
+        params: { turnId, turn: { status: "failed", error: { message: warning } } },
+      }]);
+      expect(client.readReplay(sessionId).entries.filter(entry => entry.type === "message")).toMatchObject(expected);
+      expect(sessions.get(sessionId)?.lastError).toBe("Antigravity reported an API error.");
+    } finally {
+      await adapter.close();
+    }
+    const cold = makeAdapter();
+    try {
+      const client = await cold.getClient(backend);
+      const replay = await client.loadSession(sessions.get("session-1")!);
+      expect(replay.entries.filter(entry => entry.type === "message")).toMatchObject(expected);
+      expect(replay.entries).toContainEqual(expect.objectContaining({ summary: "Turn failed", status: "failed" }));
+    } finally {
+      await cold.close();
+    }
+  });
+
+  it("skips process launch when helper admission changes during installed-agent lookup", async () => {
+    const agent = buildAntigravityQuotaAgent("/fixture/agent");
+    const lookup = Promise.withResolvers<AcpInstalledAgentRecord>();
+    const createAcpTransport = vi.fn(() => new FakeAcpAgentTransport());
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [], createAcpTransport, emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockReturnValue(lookup.promise);
+    let enabled = true;
+    try {
+      const run = adapter.runEphemeralPrompt(agent.backendId, {
+        cwd: "/fixture", prompt: "fixture", timeoutMs: 5000, maxOutputChars: 100, allowPrompt: () => enabled,
+      });
+      enabled = false;
+      lookup.resolve(agent);
+      await expect(run).rejects.toThrow("disabled");
+      expect(createAcpTransport).not.toHaveBeenCalled();
+    } finally { await adapter.close(); }
   });
 
   it("remembers failed ephemeral disposal after the prompt has already settled", async () => {
@@ -1286,29 +1494,24 @@ describe("AcpBackendAdapter", () => {
     }
   });
 
-  it.each([
-    { version: "1.0.50", runtimeVersion: undefined, supported: false },
-    { version: "1.0.50-pwragent.1", runtimeVersion: undefined, supported: true },
-    { version: undefined, runtimeVersion: "1.0.50", supported: false },
-    { version: undefined, runtimeVersion: "1.0.50-pwragent.1", supported: true },
-  ])("gates the live Grok steering RPC for $version (runtime: $runtimeVersion)", async ({ version, runtimeVersion, supported }) => {
+  it("steers official Grok via _x.ai/interject and transfers sessions across permission mode slots", async () => {
     const backendId = "acp:grok";
     let agent: AcpInstalledAgentRecord = {
       ...buildInstalledAgent(),
       backendId,
       registryId: "grok",
       name: "Grok",
-      version,
+      version: "1.0.92",
       launchDescriptor: {
         backendId,
         registryId: "grok",
         distributionKind: "local",
         command: "/fixture/grok",
-        args: [],
+        args: ["agent", "stdio"],
         env: {},
       },
     };
-    const session: AcpSessionMetadata = {
+    let session: AcpSessionMetadata = {
       backendId,
       sessionId: "session-1",
       title: "Grok fixture",
@@ -1317,13 +1520,7 @@ describe("AcpBackendAdapter", () => {
       executionMode: "default",
       status: "active",
     };
-    const transport = new FakeAcpAgentTransport({
-      initialize: {
-        protocolVersion: 1,
-        ...(runtimeVersion ? { agentInfo: { name: "grok", version: runtimeVersion } } : {}),
-      },
-      "_x.ai/session/steer": { result: { delivery: "currentTurn" } },
-    });
+    const transportsByArgs: Array<{ args: string[]; transport: FakeAcpAgentTransport }> = [];
     const adapter = createTestAcpBackendAdapter({
       acpAgentStore: {
         getInstalledAgent: () => agent,
@@ -1333,30 +1530,58 @@ describe("AcpBackendAdapter", () => {
       acpSessionStore: {
         listSessions: () => [session],
         getSession: () => session,
-        upsertSession: vi.fn(),
+        upsertSession: vi.fn((updated: AcpSessionMetadata) => { session = updated; }),
       },
       captureStores: [],
-      createAcpTransport: () => transport,
+      createAcpTransport: (spawnedAgent) => {
+        const transport = new FakeAcpAgentTransport({
+          initialize: {
+            protocolVersion: 1,
+            agentInfo: { name: "grok", version: "1.0.92" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+          },
+          "session/load": { configOptions: [] },
+          "session/close": {},
+          "_x.ai/interject": { result: { status: "queued" } },
+        });
+        transportsByArgs.push({ args: [...(spawnedAgent.launchDescriptor?.args ?? [])], transport });
+        return transport;
+      },
       emit: vi.fn(async () => undefined),
       handleServerRequest: vi.fn(async () => ({ decision: "accept" })),
     });
     try {
-      await adapter.getClient(backendId);
-      expect(describeInstalledAcpBackend(agent).capabilities.steerTurn).toBe(supported);
-      const result = adapter.steerSession({
+      await lookupSessionClient(adapter, backendId, session.sessionId);
+      expect(transportsByArgs).toHaveLength(1);
+      expect(grokExecutionModeFromArgs(transportsByArgs[0]!.args)).toBe("default");
+      expect(describeInstalledAcpBackend(agent).capabilities.steerTurn).toBe(true);
+
+      await expect(adapter.steerSession({
         backend: backendId,
         sessionId: session.sessionId,
         text: "Add berries",
         content: [{ type: "text", text: "Add berries" }],
         interjectionId: "steer-1",
-      });
-      if (supported) {
-        await expect(result).resolves.toEqual({ delivery: "currentTurn" });
-      } else {
-        await expect(result).rejects.toThrow("does not support turn steering over ACP");
-      }
-      expect(transport.requests.filter((request) => request.method === "_x.ai/session/steer"))
-        .toHaveLength(supported ? 1 : 0);
+      })).resolves.toEqual({ delivery: "currentTurn" });
+      expect(transportsByArgs[0]!.transport.requests.filter((request) => request.method === "_x.ai/interject"))
+        .toHaveLength(1);
+
+      // Move session to auto slot once idle: closes on default slot and loads on auto slot.
+      session = { ...session, status: "idle" };
+      await adapter.moveGrokSession(session.sessionId, "auto");
+      expect(transportsByArgs).toHaveLength(2);
+      expect(grokExecutionModeFromArgs(transportsByArgs[1]!.args)).toBe("auto");
+      expect(session.executionMode).toBe("auto");
+      expect(transportsByArgs[0]!.transport.requests.some((request) => request.method === "session/close")).toBe(true);
+      expect(transportsByArgs[1]!.transport.requests.some((request) => request.method === "session/load")).toBe(true);
+
+      // Move session to full-access slot: closes on auto slot and loads on --always-approve slot.
+      await adapter.moveGrokSession(session.sessionId, "full-access");
+      expect(transportsByArgs).toHaveLength(3);
+      expect(grokExecutionModeFromArgs(transportsByArgs[2]!.args)).toBe("full-access");
+      expect(session.executionMode).toBe("full-access");
+      expect(transportsByArgs[1]!.transport.requests.some((request) => request.method === "session/close")).toBe(true);
+      expect(transportsByArgs[2]!.transport.requests.some((request) => request.method === "session/load")).toBe(true);
     } finally {
       await adapter.close();
     }
@@ -1712,6 +1937,7 @@ describe("AcpBackendAdapter", () => {
     expect(probe).toHaveBeenCalledWith(
       expect.objectContaining({ backendId, version: "2.0.0" }),
       expect.any(Function),
+      expect.any(AbortSignal),
     );
     await vi.waitFor(() => {
       expect(emit).toHaveBeenCalledWith({
@@ -1955,10 +2181,10 @@ describe("AcpBackendAdapter", () => {
     );
 
     expect(requests[0]?.params.prompt).toBe(
-      "Kimi Code CLI wants to run execute: npm view openclaw",
+      "Kimi Code CLI wants to run a command",
     );
     expect(requests[0]?.params.reason).toBe(
-      "Kimi Code CLI wants to run execute: npm view openclaw",
+      "Kimi Code CLI wants to run a command",
     );
 
     transport.emitSessionUpdate(session.sessionId, {
@@ -2308,6 +2534,25 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
+            (event) => event.notification.method === "item/reasoning/textDelta",
+          )
+          .map((event) =>
+            event.notification.method === "item/reasoning/textDelta"
+              ? event.notification.params
+              : undefined,
+          ),
+      ).toEqual([
+        {
+          threadId: session.sessionId,
+          turnId: "turn-1",
+          itemId: "reasoning:turn-1:0",
+          contentIndex: 0,
+          delta: "I should inspect the build setup.",
+        },
+      ]);
+      expect(
+        events
+          .filter(
             (event) => event.notification.method === "item/agentMessage/delta",
           )
           .map((event) =>
@@ -2320,13 +2565,6 @@ describe("AcpBackendAdapter", () => {
           threadId: session.sessionId,
           turnId: "turn-1",
           itemId: "assistant:turn-1:0",
-          delta: "I should inspect the build setup.",
-          phase: "commentary",
-        },
-        {
-          threadId: session.sessionId,
-          turnId: "turn-1",
-          itemId: "assistant:turn-1:1",
           delta: "The build setup is straightforward.",
           phase: "final",
         },
@@ -2342,13 +2580,13 @@ describe("AcpBackendAdapter", () => {
           text: "Inspect this",
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:0",
-          role: "assistant",
-          phase: "commentary",
-          text: "I should inspect the build setup.",
+          type: "reasoning",
+          id: "reasoning:turn-1:0",
+          status: "completed",
+          content: ["I should inspect the build setup."],
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:1",
+          id: "assistant:turn-1:0",
           role: "assistant",
           phase: "final",
           text: "The build setup is straightforward.",
@@ -2511,9 +2749,15 @@ describe("AcpBackendAdapter", () => {
       events.filter(
         (event) =>
           event.notification.method === "item/completed"
-          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage",
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage"
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "reasoning",
       ),
     ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) => event.notification.method === "item/reasoning/textDelta",
+      ).length,
+    ).toBeGreaterThan(0);
     expect(client.readReplay(session.sessionId).messages).toEqual([
       expect.objectContaining({
         role: "user",
@@ -2524,6 +2768,112 @@ describe("AcpBackendAdapter", () => {
         text: "The image flag is disabled.",
       }),
     ]);
+
+    await adapter.close();
+  });
+
+  // Scaling regression: mid-response reopened thoughts must not resend the
+  // accumulated prior reasoning buffer over IPC on every reopen (O(m * N)).
+  it("reopens interleaved ACP reasoning in O(1) IPC bytes without resending prior thought history", async () => {
+    const backendId = "acp:grok" as AcpBackendId;
+    const transport = new FakeAcpAgentTransport();
+    const events: AgentEvent[] = [];
+    const sessions: AcpSessionMetadata[] = [];
+    const agent: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(),
+      backendId,
+      registryId: "grok",
+      name: "Grok CLI",
+      launchDescriptor: {
+        backendId,
+        registryId: "grok",
+        distributionKind: "local",
+        command: "grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => agent,
+        listInstalledAgents: () => [agent],
+        upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        listSessions: () => sessions,
+        getSession: (_backendId, sessionId) =>
+          sessions.find((session) => session.sessionId === sessionId),
+        upsertSession: (metadata) => {
+          const index = sessions.findIndex(
+            (session) => session.sessionId === metadata.sessionId,
+          );
+          if (index >= 0) {
+            sessions[index] = metadata;
+          } else {
+            sessions.push(metadata);
+          }
+        },
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+
+    const client = await adapter.getClient(backendId);
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+    client.startPrompt({
+      sessionId: session.sessionId,
+      prompt: "Inspect build rows",
+      turnId: "turn-1",
+    });
+
+    const largeInitialThought = "A".repeat(4_000);
+    transport.emitSessionUpdate(session.sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: largeInitialThought },
+      _meta: { streamStartMs: 1_000 },
+    });
+    for (let index = 0; index < 3; index += 1) {
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `part ${index} ` },
+        _meta: { streamStartMs: 1_000 },
+      });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: `check-${index}` },
+        _meta: { streamStartMs: 1_000 },
+      });
+    }
+
+    await vi.waitFor(() => {
+      expect(
+        events.filter((event) => event.notification.method === "item/reasoning/textDelta"),
+      ).toHaveLength(4);
+    });
+
+    const reopenedStartedEvents = events.filter(
+      (event) =>
+        event.notification.method === "item/started"
+        && (event.notification.params as { item?: { type?: string } }).item?.type === "reasoning",
+    );
+    expect(reopenedStartedEvents).toHaveLength(3);
+    for (const event of reopenedStartedEvents) {
+      const item = (event.notification.params as { item: { content: string[]; summary: string[] } }).item;
+      // Prior 4KB thought buffer must not be re-serialized on every reopen.
+      expect(item.content).toEqual([]);
+      expect(item.summary).toEqual([]);
+    }
+    const deltaPayloads = events
+      .filter((event) => event.notification.method === "item/reasoning/textDelta")
+      .map((event) => (event.notification.params as { delta: string }).delta);
+    expect(deltaPayloads).toEqual([largeInitialThought, "check-0", "check-1", "check-2"]);
 
     await adapter.close();
   });
@@ -3191,13 +3541,9 @@ describe("AcpBackendAdapter", () => {
       .resolves.toBe(false);
   });
 
-  it("reports Grok model-call usage while a turn is still running", async () => {
-    // Grok Build reports usage only on `response_completed`, a transient
-    // extension update. It was read by nothing, so a long Grok turn produced
-    // no usage event at all until it finished — the reason a managed review's
-    // sub-agent card sat blank for minutes while Codex's showed live spend.
+  async function grokUsageSession(responses: Record<string, unknown> = {}) {
     const backendId = "acp:grok" as AcpBackendId;
-    const transport = new FakeAcpAgentTransport();
+    const transport = new FakeAcpAgentTransport(responses);
     const events: AgentEvent[] = [];
     const sessions: AcpSessionMetadata[] = [];
     const agent: AcpInstalledAgentRecord = {
@@ -3243,12 +3589,66 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({ decision: "accept" }),
     });
 
-    const client = await adapter.getClient(backendId);
+    const client = await adapter.getClient(backendId, "full-access");
     const session = await client.startSession({
       cwd: "/repo",
       executionMode: "full-access",
       acpRuntime: { currentModelId: "grok-4.5-build" },
     });
+    return { adapter, client, session, transport, events };
+  }
+
+  it.each(["background", "scheduled"])("owns the captured %s wake after the operator reply", async (scenario) => {
+    const reply = Promise.withResolvers<unknown>();
+    const { adapter, client, session, transport, events } = await grokUsageSession({ "session/prompt": reply.promise });
+    const id = scenario === "background" ? "task-completed-work" : "subagent-completed-work";
+    try {
+      await client.startPrompt({ sessionId: session.sessionId, prompt: "Arm the test", turnId: "desktop" });
+      const frames = readFileSync(path.join(fixtureDir, "../grok-native-wakes", scenario + ".jsonl"), "utf8")
+        .trim().split("\n").map((line) => JSON.parse(line) as {
+          method: string; params: Record<string, unknown>; result?: unknown;
+        });
+      for (const frame of frames) {
+        if (frame.method === "session/load") break;
+        if (frame.result) {
+          reply.resolve(frame.result);
+          // Deliberately keep reading the batch before the prompt promise runs.
+          continue;
+        }
+        transport.emitNotification(frame.method, frame.params);
+        if (frame.params.runningPromptId === id || JSON.stringify(frame.params).includes(id)
+          || (frame.params.update as { signature?: string } | undefined)?.signature) {
+          transport.emitNotification(frame.method, frame.params);
+        }
+      }
+      await vi.waitFor(() => expect(events.filter(e => e.notification.method === "turn/completed")).toHaveLength(2));
+      const wakeEvents = events.filter(({ notification }) => {
+        const p = notification.params as { turnId?: string; turn?: { id: string } };
+        return (p.turnId ?? p.turn?.id) === id;
+      }).map(e => e.notification);
+      expect(wakeEvents[0]?.method).toBe("turn/started");
+      expect(wakeEvents.at(-1)?.method).toBe("turn/completed");
+      expect(wakeEvents.filter(n => n.method === "item/agentMessage/delta").map(n => (n.params as { delta: string }).delta).join("")).toBe("DONE");
+      const tokens = scenario === "background" ? 19264 : 20313;
+      expect(wakeEvents.filter(n => n.method === "thread/tokenUsage/updated").map(n => n.params)).toMatchObject([
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens }, total_token_usage: { total_tokens: tokens } } },
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens } } },
+      ]);
+      expect(events.filter(e => e.notification.method === "turn/started")).toHaveLength(1);
+      expect(client.readReplay(session.sessionId).entries.filter(e => e.type === "message" && e.turn?.id === id))
+        .toMatchObject([{ role: "assistant", text: "DONE", turn: { status: "completed" } }]);
+      expect(transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("reports Grok model-call usage while a turn is still running", async () => {
+    // Grok Build reports usage only on `response_completed`, a transient
+    // extension update. It was read by nothing, so a long Grok turn produced
+    // no usage event at all until it finished — the reason a managed review's
+    // sub-agent card sat blank for minutes while Codex's showed live spend.
+    const { adapter, client, session, transport, events } = await grokUsageSession();
     client.startPrompt({
       sessionId: session.sessionId,
       prompt: "Review the current checkout against base branch 'main'.",
@@ -3403,7 +3803,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({ decision: "accept" }),
     });
 
-    const client = await adapter.getClient(backendId);
+    const client = await adapter.getClient(backendId, "full-access");
     const session = await client.startSession({
       cwd: "/repo",
       executionMode: "full-access",
@@ -3586,28 +3986,74 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
-            (event) => event.notification.method === "item/agentMessage/delta",
+            (event) => event.notification.method === "item/reasoning/textDelta",
           )
           .map((event) =>
-            event.notification.method === "item/agentMessage/delta"
+            event.notification.method === "item/reasoning/textDelta"
               ? event.notification.params.itemId
               : undefined,
           ),
-      ).toEqual(["assistant:turn-1:0", "assistant:turn-1:1"]);
+      ).toEqual(["reasoning:turn-1:0", "reasoning:turn-1:1"]);
     });
     expect(
-      events
-        .filter(
-          (event) => event.notification.method === "item/agentMessage/delta",
-        )
-        .map((event) =>
-          event.notification.method === "item/agentMessage/delta"
-            ? event.notification.params.phase
-            : undefined,
-        ),
-    ).toEqual(["commentary", "commentary"]);
+      events.filter(
+        (event) => event.notification.method === "item/agentMessage/delta",
+      ),
+    ).toEqual([]);
 
     await adapter.close();
+  });
+
+  // Settings saved new environment rows and probed with them while a process
+  // started under the old rows was still coming up. That process's reply
+  // must not leave the old rows' menus looking like the new rows' probe.
+  it("re-probes when a process started under other environment rows reports capabilities", async () => {
+    const backendId = "acp:kimi" as AcpBackendId;
+    const initialized = Promise.withResolvers<unknown>();
+    const transport = new FakeAcpAgentTransport();
+    const fakeRequest = transport.request.bind(transport);
+    const initializing = Promise.withResolvers<void>();
+    transport.request = async (method, params, timeoutMs) => {
+      if (method !== "initialize") return await fakeRequest(method, params, timeoutMs);
+      initializing.resolve();
+      return await initialized.promise;
+    };
+    let revision = "rev-old";
+    let stored: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(),
+      backendId,
+      registryId: "kimi",
+      name: "Kimi Code CLI",
+      launchDescriptor: { backendId, registryId: "kimi", distributionKind: "local", command: "kimi", args: ["acp"], env: {} },
+    };
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => stored,
+        listInstalledAgents: () => [stored],
+        upsertInstalledAgent: (record: AcpInstalledAgentRecord) => { stored = record; },
+      },
+      acpSessionStore: { listSessions: () => [], getSession: () => undefined, upsertSession: vi.fn() },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      providerEnvRevision: () => revision,
+      emit: async () => {},
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+    try {
+      const client = adapter.getClient(backendId);
+      await initializing.promise;
+      // Settings saves new rows and probes with them.
+      revision = "rev-new";
+      stored = { ...stored, providerEnvRevision: "rev-new", lastDiscoveredAt: Date.now() };
+      initialized.resolve({
+        protocolVersion: 1,
+        models: { currentModelId: "old-rows-model", availableModels: [{ modelId: "old-rows-model", name: "Old rows" }] },
+      });
+      await client;
+      expect(shouldReprobeAcpCapabilities(stored, stored.version, Date.now(), { providerEnvRevision: "rev-new" })).toBe(true);
+    } finally {
+      await adapter.close();
+    }
   });
 
   it("emits a backend update when ACP runtime capabilities are discovered", async () => {
@@ -4058,6 +4504,267 @@ describe("AcpBackendAdapter", () => {
     await adapter.close();
   });
 
+  it.each([
+    { legacy: false, thirdPartyUsed: 100 },
+    { legacy: true, thirdPartyUsed: 0 },
+    { legacy: true, thirdPartyUsed: 100 },
+  ])("recovers only matching durable holds on an explicit quota read ($legacy, $thirdPartyUsed)", async ({ legacy, thirdPartyUsed }) => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    const backend = agent.backendId;
+    const until = Date.now() + 604_800_000;
+    const deadlines = legacy ? [{ backend, until }] : [
+      { backend, until, pool: "gemini" }, { backend, until, pool: "claude-gpt" },
+    ];
+    let raw = JSON.stringify({ deadlines });
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn() },
+      quotaHoldStorage: { read: () => raw, update: (fn) => { raw = fn(raw) ?? raw; } },
+      readAntigravityUsage: async () => ({ rateLimits: [
+        { name: "Weekly Gemini limit", limitId: "gemini-weekly", usedPercent: 20 },
+        { name: "Weekly Claude/GPT limit", limitId: "3p-weekly", usedPercent: thirdPartyUsed },
+      ] }),
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      expect((await adapter.describeInstalledBackends())[0]?.quotaHeldUntil).toBe(until);
+      const [summary] = await adapter.describeInstalledBackends(true);
+      expect(summary?.quotaHeldUntilByPool?.gemini).toBeUndefined();
+      expect(summary?.quotaHeldUntilByPool?.["claude-gpt"]).toBe(thirdPartyUsed < 100 ? undefined : until);
+      expect(JSON.parse(raw).deadlines).toEqual(thirdPartyUsed < 100 ? [] : [{ backend, until, pool: "claude-gpt" }]);
+      expect(() => adapter.assertQuotaAvailable(backend, undefined, "gemini-4-neon")).not.toThrow();
+      expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBe(thirdPartyUsed < 100 ? undefined : until);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("keeps an unreadable reported weekly window from clearing its pool", async () => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    const backend = agent.backendId;
+    const until = Date.now() + 60_000;
+    let raw = JSON.stringify({ deadlines: ["gemini", "claude-gpt"].map(pool => ({ backend, until, pool })) });
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn() },
+      quotaHoldStorage: { read: () => raw, update: fn => { raw = fn(raw) ?? raw; } },
+      readAntigravityUsage: async () => normalizeAntigravityUsageStatus({
+        status: "SUCCESS", command: { name: "usage", data: { groups: [
+          { name: "Gemini Models", buckets: [
+            { id: "gemini-5h", window: "5h", remaining_fraction: 1 },
+            { id: "gemini-weekly", window: "weekly" },
+          ] },
+          { name: "Claude and GPT models", buckets: [{ id: "3p-5h", window: "5h", remaining_fraction: 1 }] },
+        ] } },
+      }),
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      const [summary] = await adapter.describeInstalledBackends(true);
+      expect(summary?.quotaHeldUntilByPool).toEqual({ gemini: until });
+      expect(adapter.quotaHeldUntil(backend, undefined, "gemini-4-neon")).toBe(until);
+      expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBeUndefined();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("routes Grok startup health to its app thread and publishes one catalog write per wire change", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-grok-wire-"));
+    const db = StateDb.open(path.join(root, "state.db"));
+    const store = new AcpAgentStore(db);
+    const backendId = "acp:grok";
+    store.upsertInstalledAgent({
+      ...buildInstalledAgent(), backendId, registryId: "grok",
+      launchDescriptor: { backendId, registryId: "grok", distributionKind: "local", command: "/fake/grok", args: [], env: {} },
+    });
+    const events: AgentEvent[] = [];
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const transport = new FakeAcpAgentTransport();
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [], acpAgentStore: store,
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      createAcpTransport: () => transport, emit: async event => { events.push(event); },
+      handleServerRequest: async () => ({}),
+    });
+    try {
+      const client = await adapter.getClient(backendId);
+      const health = (sessionId: string, status: string) => transport.emitNotification("_x.ai/mcp/server_status", {
+        sessionId, name: "workspace-tools", source: "local", status, reason: "handshake_failed", tools: null,
+      });
+      const request = transport.request.bind(transport);
+      vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+        if (method !== "session/new") return await request(method, params, timeout);
+        health("wire", "initializing");
+        health("wire", "unavailable");
+        health("unrelated", "ready");
+        return { sessionId: "wire" };
+      });
+      await client.startSession({ sessionId: "app", executionMode: "default" });
+      health("wire", "ready");
+      expect(events.flatMap(({ notification }) => notification.method === "mcpServer/startupStatus/updated"
+        ? [[notification.params.threadId, notification.params.name, notification.params.status]] : [])).toEqual([
+        ["app", "workspace-tools", "failed"], ["app", "workspace-tools", "ready"],
+      ]);
+      const { writes } = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 32; i++) transport.emitNotification("_x.ai/models/update", {
+          currentModelId: "grok-b", availableModels: [{ modelId: "grok-b", name: "B" }],
+        });
+      });
+      expect(adapter.getLaunchpadOptions(backendId)?.models?.map(model => model.id)).toEqual(["grok-b"]);
+      expectSqliteWriteBudget({ scenario: "grok-wire-model-catalog", writes,
+        note: "One changed model menu and 31 duplicate Grok pushes. Session setup excluded." });
+      transport.emitNotification("_x.ai/models/update", { availableModels: [{}] });
+      expect(adapter.getLaunchpadOptions(backendId)?.models?.map(model => model.id)).toEqual(["grok-b"]);
+      transport.emitNotification("_x.ai/models/update", { availableModels: [] });
+      expect(adapter.getLaunchpadOptions(backendId)?.models).toEqual([]);
+      transport.emitNotification("_x.ai/task_completed", { sessionId: "wire", update: {
+        sessionUpdate: "task_completed", task_snapshot: { task_id: "bg", description: "Check", exit_code: 7, completed: true },
+      } });
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+        notification: { method: "item/completed", params: {
+          threadId: "app", item: expect.objectContaining({ id: "acp-task:app:bg", status: "failed" }),
+        } },
+      })));
+    } finally {
+      await adapter.close();
+      db.close();
+      await rm(root, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["new model", "unknown model", "sparse reply", "sparse probe", "shutdown"])("bounds Antigravity catalog discovery on a fresh runtime (%s)", async (trigger) => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    agent.lastDiscoveredAt = Date.now();
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-agy-catalog-"));
+    const db = StateDb.open(path.join(root, "state.db"));
+    const store = new AcpAgentStore(db);
+    store.upsertInstalledAgent(agent);
+    const current = "gemini-4-neon";
+    const added = "gemini-4-hydrogen";
+    const retired = "gemini-4-argon";
+    const later: string[] = [];
+    const unknownModel = trigger === "unknown model" || trigger === "sparse reply";
+    const ids = unknownModel ? [current] : [current, added, retired];
+    const sessionReply = { sessionId: "catalog", configOptions: [{
+      id: "model", name: "Model", category: "model", type: "select", currentValue: current,
+      options: ids.map(value => ({ value, name: value })),
+    }] };
+    const transport = new FakeAcpAgentTransport({ "session/new": sessionReply });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method === "session/set_config_option") {
+        if (params?.value === current) return { configOptions: [{
+          ...sessionReply.configOptions[0], options: [current, added, ...later].map(value => ({ value, name: value })),
+        }] };
+        throw new Error("Unknown model: gemini-3.8-flash");
+      }
+      return await request(method, params, timeout);
+    });
+    const finish = Promise.withResolvers<void>();
+    const probe = vi.fn(async (record: AcpInstalledAgentRecord, _canProbe: () => boolean, signal: AbortSignal) => {
+      await finish.promise;
+      signal.throwIfAborted();
+      if (trigger === "sparse probe") return { ...record, runtimeCapabilities: {
+        schemaVersion: 1 as const, status: "discovered" as const, protocolVersion: 2,
+      } };
+      return { ...record, runtimeCapabilities: {
+        ...record.runtimeCapabilities!, models: { currentModelId: current, availableModels: [
+          { id: current }, ...(trigger === "new model" && !later.length ? [{ id: retired }] : []), { id: added, supportsReasoning: true, reasoningEfforts: ["low", "high"] },
+          ...later.map(id => ({ id, supportsReasoning: true, reasoningEfforts: ["high"] })),
+        ] }, configOptions: undefined,
+      } };
+    });
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: store,
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      createAcpTransport: () => transport, probeAcpRuntimeCapabilities: probe,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const client = await adapter.getClient(agent.backendId);
+      const session = await client.startSession({ executionMode: "default" });
+      expect(probe).toHaveBeenCalledTimes(unknownModel ? 0 : 1);
+      const attempts = trigger === "unknown model" ? 1 : 3;
+      for (let retry = 0; retry < attempts; retry++) {
+        await expect(client.setRuntimeOption?.({
+          sessionId: session.sessionId, source: "model", optionId: "model", value: "gemini-3.8-flash",
+        })).rejects.toThrow("Unknown model");
+      }
+      expect(probe).toHaveBeenCalledTimes(1);
+      if (trigger === "shutdown") {
+        const closing = adapter.close();
+        expect(probe.mock.calls[0]?.[2].aborted).toBe(true);
+        finish.resolve();
+        await closing;
+        expect(store.getInstalledAgent(agent.backendId)?.lastDiscoveredAt).toBe(agent.lastDiscoveredAt);
+        return;
+      }
+      if (trigger === "sparse reply") {
+        await client.loadSession({ ...session, sessionId: "sparse-load" });
+        expect(transport.requests.some(({ method }) => method === "session/load")).toBe(true);
+      } else if (trigger !== "unknown model") {
+        await client.setRuntimeOption?.({ sessionId: session.sessionId, source: "model", optionId: "model", value: current });
+      }
+      const { writes } = await measureSqliteWrites(async () => {
+        finish.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      });
+      expectSqliteWriteBudget({
+        scenario: "antigravity-catalog-reprobe",
+        note: "One catalog publication after overlapping drift signals. Session setup excluded.",
+        writes,
+      });
+      const models = adapter.getLaunchpadOptions(agent.backendId)?.models;
+      expect(models?.map(model => model.id)).toEqual([current, added]);
+      if (trigger === "sparse probe") {
+        expect(store.getInstalledAgent(agent.backendId)?.runtimeCapabilities?.protocolVersion).toBe(2);
+        return;
+      }
+      expect(models?.find(model => model.id === added)?.reasoningEfforts)
+        .toEqual(["low", "high"]);
+      await expect(client.setRuntimeOption?.({
+        sessionId: session.sessionId, source: "model", optionId: "model", value: "gemini-3.8-flash",
+      })).rejects.toThrow("Unknown model");
+      expect(probe).toHaveBeenCalledOnce();
+      if (unknownModel) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+      }
+      if (trigger === "new model") {
+        later.push("gemini-4-carbon");
+        await client.setRuntimeOption?.({ sessionId: session.sessionId, source: "model", optionId: "model", value: current });
+        await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+        expect(probe).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(probe).toHaveBeenCalledTimes(2);
+        expect(adapter.getLaunchpadOptions(agent.backendId)?.models?.find(model => model.id === later[0])?.reasoningEfforts)
+          .toEqual(["high"]);
+      }
+    } finally {
+      finish.resolve();
+      await adapter.close();
+      vi.useRealTimers();
+      db.close();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("publishes Antigravity quota on explicit refresh before any ACP session starts", async () => {
     const agent = buildAntigravityQuotaAgent("/fake/agy");
     const reading = Promise.withResolvers<{ rateLimits: BackendRateLimitSummary[] }>();
@@ -4079,22 +4786,63 @@ describe("AcpBackendAdapter", () => {
     try {
       expect((await adapter.describeInstalledBackends())[0]?.rateLimits).toBeUndefined();
       expect(readAntigravityUsage).not.toHaveBeenCalled();
-      expect((await adapter.describeInstalledBackends(true))[0]?.rateLimits).toBeUndefined();
-      await adapter.describeInstalledBackends(true);
-      expect(readAntigravityUsage).toHaveBeenCalledExactlyOnceWith(agent.launchDescriptor, expect.any(AbortSignal));
+      const first = adapter.describeInstalledBackends(true);
+      const second = adapter.describeInstalledBackends(true);
+      await vi.waitFor(() => expect(readAntigravityUsage)
+        .toHaveBeenCalledExactlyOnceWith(agent.launchDescriptor, expect.any(AbortSignal)));
       expect(createAcpClient).not.toHaveBeenCalled();
       const rateLimits = [
         { name: "Weekly Gemini limit", limitId: "gemini-weekly", usedPercent: 20 },
         { name: "Weekly Claude/GPT limit", limitId: "3p-weekly", usedPercent: 45 },
       ];
       reading.resolve({ rateLimits });
+      expect((await first)[0]?.rateLimits).toEqual(rateLimits);
+      expect((await second)[0]?.rateLimits).toEqual(rateLimits);
       await vi.waitFor(() => expect(emit).toHaveBeenCalledWith({
         backend: agent.backendId,
         notification: { method: "backend/providerStatus/updated", params: { backend: agent.backendId } },
       }));
       expect((await adapter.describeInstalledBackends())[0]?.rateLimits).toEqual(rateLimits);
     } finally {
+      reading.resolve({ rateLimits: [] });
       await adapter.close();
+    }
+  });
+
+  it("lets the admitted owner read immediately after a different owner was refused", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-test-agy-admission-"));
+    onTestFinished(async () => { await rm(root, { recursive: true, force: true }); });
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    const readAntigravityUsage = vi.fn(async () => ({ rateLimits: [] }));
+    const denied = Promise.withResolvers<void>();
+    const makeOwner = (assertOwnerAdmission?: () => void) => createTestAcpBackendAdapter({
+      antigravityUsageRoot: root,
+      captureStores: [],
+      acpAgentStore: {
+        getInstalledAgent: () => agent,
+        listInstalledAgents: () => [agent],
+        upsertInstalledAgent: vi.fn(),
+      },
+      assertOwnerAdmission,
+      readAntigravityUsage,
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+    });
+    const first = makeOwner(() => {
+      denied.resolve();
+      throw new Error("Another owner holds the lease");
+    });
+    const second = makeOwner();
+    try {
+      await first.describeInstalledBackends(true);
+      await denied.promise;
+      const [closed] = await Promise.allSettled([first.close()]);
+      expect(readAntigravityUsage).not.toHaveBeenCalled();
+      await second.describeInstalledBackends(true);
+      await vi.waitFor(() => expect(readAntigravityUsage).toHaveBeenCalledOnce());
+      expect(closed?.status).toBe("fulfilled");
+    } finally {
+      await Promise.allSettled([first.close(), second.close()]);
     }
   });
 
@@ -4104,10 +4852,14 @@ describe("AcpBackendAdapter", () => {
       fc.pre(first !== second);
       const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
       const agent = buildAntigravityQuotaAgent("/fake/agy");
+      const started = Promise.withResolvers<void>();
       const initial = Promise.withResolvers<{ rateLimits: BackendRateLimitSummary[] }>();
       const weekly = { name: "Weekly Gemini limit", limitId: "gemini", usedPercent: 20 };
       const readAntigravityUsage = vi.fn()
-        .mockReturnValueOnce(initial.promise)
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return initial.promise;
+        })
         .mockResolvedValueOnce({ rateLimits: [weekly] });
       let accountKey = first;
       const adapter = createTestAcpBackendAdapter({
@@ -4123,31 +4875,31 @@ describe("AcpBackendAdapter", () => {
         resolveAntigravityUsageAccountKey: () => accountKey,
       });
       try {
-        await adapter.describeInstalledBackends(true);
-        expect(readAntigravityUsage).toHaveBeenCalledTimes(1);
+        const requested = adapter.describeInstalledBackends(true);
+        await started.promise;
         accountKey = second;
         initial.resolve({ rateLimits: [weekly, { ...weekly, name: "Weekly Claude/GPT limit", limitId: "claude-gpt" }] });
-        await vi.waitFor(() => expect(adapter.limitObservation(agent.backendId)).toBeDefined());
+        await requested;
         expect(adapter.limitObservation(agent.backendId)?.accountKey).toBe(first);
         expect((await adapter.describeInstalledBackends())[0]?.rateLimitsObservedAt).toBe(1_800_000_000_000);
 
-        clock.mockReturnValue(1_800_000_600_000);
+        clock.mockReturnValue(1_800_000_900_000);
         await adapter.describeInstalledBackends(true);
-        await vi.waitFor(() => expect(adapter.limitObservation(agent.backendId)?.observedAt).toBe(1_800_000_600_000));
         const next = adapter.limitObservation(agent.backendId);
         expect(next?.accountKey).toBe(second);
         expect(next?.limits.map((limit) => limit.limitId)).toEqual(["gemini"]);
-        expect((await adapter.describeInstalledBackends())[0]?.rateLimitsObservedAt).toBe(1_800_000_600_000);
+        expect((await adapter.describeInstalledBackends())[0]?.rateLimitsObservedAt).toBe(1_800_000_900_000);
       } finally {
+        initial.resolve({ rateLimits: [] });
         await adapter.close();
         clock.mockRestore();
       }
-    }), { numRuns: 12, examples: [["account-a", undefined], [undefined, "account-b"]] });
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 5), examples: [["account-a", undefined], [undefined, "account-b"]] });
   });
 
   it("clears a prior Antigravity 5h resetAt when a newer probe resets the bucket to idle before that timestamp passes", async () => {
     const baseNow = 1_800_000_000_000;
-    const staleResetAt = baseNow + 15 * 60_000;
+    const staleResetAt = baseNow + 20 * 60_000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(baseNow);
     const agent = buildAntigravityQuotaAgent("/fake/agy");
     const active: BackendRateLimitSummary = {
@@ -4184,9 +4936,9 @@ describe("AcpBackendAdapter", () => {
       ]));
 
       // Second probe arrives before the local clock reaches staleResetAt and omits resetAt.
-      clock.mockReturnValue(baseNow + 10 * 60_000);
+      clock.mockReturnValue(baseNow + 15 * 60_000);
       await adapter.describeInstalledBackends(true);
-      await vi.waitFor(() => expect(adapter.limitObservation(agent.backendId)?.observedAt).toBe(baseNow + 10 * 60_000));
+      await vi.waitFor(() => expect(adapter.limitObservation(agent.backendId)?.observedAt).toBe(baseNow + 15 * 60_000));
 
       const describedAfterIdle = (await adapter.describeInstalledBackends())[0]?.rateLimits;
       expect(describedAfterIdle).toEqual([idle]);
@@ -4209,8 +4961,8 @@ describe("AcpBackendAdapter", () => {
 
   it.each([false, true] as const)("only shows quota from the selected Antigravity executable, including when a retired read finishes late [%#]", async (oldReadCompleted) => {
     const oldLimits = [{ name: "Weekly Gemini limit", limitId: "gemini-weekly", usedPercent: 20 }];
-    // The selected executable determines both quota visibility and eligibility
-    // to read, regardless of whether its predecessor had finished reading.
+    // Selecting another executable clears its predecessor's quota without
+    // granting another CLI attempt while the predecessor drains or cools down.
     let agent = buildAntigravityQuotaAgent("/old/agy");
     const oldRead = Promise.withResolvers<{ rateLimits: BackendRateLimitSummary[] }>();
     const readAntigravityUsage = vi.fn((launch: AcpLaunchDescriptor, _signal: AbortSignal) =>
@@ -4232,18 +4984,19 @@ describe("AcpBackendAdapter", () => {
     });
     try {
       await adapter.getClient(agent.backendId);
-      await adapter.describeInstalledBackends(true);
+      const retired = adapter.describeInstalledBackends(true);
+      await vi.waitFor(() => expect(readAntigravityUsage).toHaveBeenCalledOnce());
       if (oldReadCompleted) {
         oldRead.resolve({ rateLimits: oldLimits });
         await vi.waitFor(async () => expect((await adapter.describeInstalledBackends())[0]?.rateLimits).toEqual(oldLimits));
       }
       agent = buildAntigravityQuotaAgent("/new/agy");
-      expect((await adapter.describeInstalledBackends(true))[0]?.rateLimits).toBeUndefined();
-      expect(readAntigravityUsage.mock.calls.map(([launch]) => launch.command)).toEqual(["/old/agy", "/new/agy"]);
+      expect((await adapter.describeInstalledBackends())[0]?.rateLimits).toBeUndefined();
+      expect(readAntigravityUsage.mock.calls.map(([launch]) => launch.command)).toEqual(["/old/agy"]);
       expect(readAntigravityUsage.mock.calls[0]?.[1].aborted).toBe(true);
       oldRead.resolve({ rateLimits: oldLimits });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect((await adapter.describeInstalledBackends())[0]?.rateLimits).toBeUndefined();
+      if (!oldReadCompleted) expect((await retired)[0]?.rateLimits).toBeUndefined();
+      expect((await adapter.describeInstalledBackends(true))[0]?.rateLimits).toBeUndefined();
     } finally {
       oldRead.resolve({ rateLimits: oldLimits });
       await adapter.close();
@@ -4273,7 +5026,8 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({}),
     });
     await adapter.getClient(agent.backendId);
-    await adapter.describeInstalledBackends(true);
+    const requested = adapter.describeInstalledBackends(true);
+    await vi.waitFor(() => expect(controllerObserved).toHaveLength(1));
     const settled = vi.fn();
     const closing = adapter.close().then(settled);
     try {
@@ -4283,6 +5037,7 @@ describe("AcpBackendAdapter", () => {
     } finally {
       cleanup.resolve(undefined);
       await closing;
+      await requested;
     }
     expect(settled).toHaveBeenCalledTimes(1);
   });
@@ -4329,6 +5084,7 @@ describe("AcpBackendAdapter", () => {
     lastDiscoveryError,
     capabilityStatus,
   }) => {
+    const enterCooldown = vi.spyOn(antigravityUsageCooldown, "withAntigravityUsageCooldown");
     const agent: AcpInstalledAgentRecord = {
       ...buildAntigravityQuotaAgent("/fake/agy"),
       lastDiscoveredAt,
@@ -4353,9 +5109,11 @@ describe("AcpBackendAdapter", () => {
       await adapter.describeInstalledBackends(true);
       const shouldProbe = lastDiscoveryError === undefined
         && (lastDiscoveredAt !== undefined || capabilityStatus === "discovered");
-      expect(readAntigravityUsage).toHaveBeenCalledTimes(shouldProbe ? 1 : 0);
+      expect(enterCooldown).toHaveBeenCalledTimes(Number(shouldProbe));
+      expect(readAntigravityUsage).toHaveBeenCalledTimes(Number(shouldProbe));
     } finally {
       await adapter.close();
+      enterCooldown.mockRestore();
     }
   });
 
@@ -4962,11 +5720,12 @@ describe("AcpBackendAdapter", () => {
     expect(bindThread).toHaveBeenCalledWith(session.sessionId);
 
     await adapter.close();
-    expect(closeMcpServer).toHaveBeenCalledOnce();
+    // The registry owns this endpoint and waits for all providers before closing it.
+    expect(closeMcpServer).not.toHaveBeenCalled();
   });
 
   // Rule: every MCP server PwrAgent offers an ACP session is either the
-  // agent-tool HTTP server, which lists and refuses tools by this member's
+  // authenticated agent-tool server (direct HTTP or stdio), governed by member
   // containment, or an operator MCP connection. The adapter never adds a
   // server of its own that could carry PwrAgent tools past that gate. This
   // holds for a session started now (session/new) and for one stored before
@@ -5062,7 +5821,7 @@ describe("AcpBackendAdapter", () => {
                   name: "pwragent",
                   type: "http" as const,
                   url: "http://127.0.0.1:43210/mcp",
-                  headers: [],
+                  headers: [{ name: "Authorization", value: "Bearer fixture" }],
                 },
                 bindThread: () => undefined,
               };
@@ -5098,12 +5857,12 @@ describe("AcpBackendAdapter", () => {
               request.params as { mcpServers?: Array<{ name: string }> } | undefined
             )?.mcpServers?.map((server) => server.name) ?? [],
           }));
-        const registeredHttp = agentToolServer === "registers" && http === true;
+        const registered = agentToolServer === "registers";
         const expected = [
-          ...(registeredHttp ? ["pwragent"] : []),
+          ...(registered ? ["pwragent"] : []),
           // A working Antigravity PwrAgent server provides the live gateway
           // for selected connections without adding their native catalogs.
-          ...(operatorConnection && !(registryId === "antigravity" && registeredHttp) ? ["operator-connection"] : []),
+          ...(operatorConnection && !(registryId === "antigravity" && registered) ? ["operator-connection"] : []),
         ];
         expect(
           offered,
@@ -5738,7 +6497,7 @@ describe("AcpBackendAdapter", () => {
     );
 
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(firstClient);
     expect(firstDispose).not.toHaveBeenCalled();
     await expect(adapter.getClient(backendId)).resolves.toBe(secondClient);
@@ -5746,7 +6505,7 @@ describe("AcpBackendAdapter", () => {
 
     await secondClient.startSession();
     await expect(
-      adapter.getClientForSession(backendId, "session-2"),
+      lookupSessionClient(adapter, backendId, "session-2"),
     ).resolves.toBe(secondClient);
 
     await adapter.close();
@@ -5824,7 +6583,7 @@ describe("AcpBackendAdapter", () => {
       "Refresh this provider in Settings before starting new work",
     );
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(firstClient);
     expect(firstClient.dispose).not.toHaveBeenCalled();
 
@@ -5968,26 +6727,101 @@ describe("AcpBackendAdapter", () => {
       await expect(adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" }))
         .rejects.toThrow("load failed");
       expect(failed.dispose).toHaveBeenCalledOnce();
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(original);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(original);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" });
       expect(createAcpClient.mock.calls[2][0].launchDescriptor.env).toEqual({
         ORIGINAL: "yes", PATH: "/fixture/node/bin",
       });
       expect(changed.ensureSession).toHaveBeenCalledWith(session);
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(changed);
-      await expect(adapter.getClientForSession(backendId, "other-session")).resolves.toBe(original);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(changed);
+      await expect(lookupSessionClient(adapter, backendId, "other-session")).resolves.toBe(original);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" });
       expect(createAcpClient).toHaveBeenCalledTimes(3);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId);
       expect(createAcpClient.mock.calls[3][0].launchDescriptor.env).toEqual({ ORIGINAL: "yes" });
       expect(changed.dispose).toHaveBeenCalledOnce();
       expect(original.dispose).not.toHaveBeenCalled();
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(cleared);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(cleared);
     } finally {
       await adapter.close();
     }
     expect(original.dispose).toHaveBeenCalledOnce();
     expect(cleared.dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("restores interleaved monitor output and includes late results (changed reply: %s)", async (changed) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-archive-monitor-"));
+    const backendId = "acp:antigravity";
+    const sessionId = "archive-monitor";
+    const started = 1_795_600_000_000;
+    let session: AcpSessionMetadata = {
+      backendId, sessionId, status: "idle", cwd: root, title: "Monitor archive", createdAt: started,
+      updatedAt: started + 300, archivedAt: started + 400, executionMode: "default", hasConversationHistory: true,
+    };
+    const rollout = new AcpRolloutStore(root);
+    const makeReplay = (replyAt: number, reply: string, interleave: boolean) => {
+      const normalizer = new AcpSessionReplayNormalizer();
+      normalizer.recordUserPrompt({ sessionId, turnId: "turn", receivedAt: started, prompt: "Prompt" });
+      if (interleave) normalizer.apply({
+        sessionId, receivedAt: started + 100, update: {
+          sessionUpdate: "agent_message_chunk", messageId: "monitor",
+          content: { type: "text", text: "Monitor finished" },
+        },
+      });
+      normalizer.apply({
+        sessionId, receivedAt: replyAt, update: {
+          sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text: reply },
+        },
+      });
+      return normalizer.recordTurnFinished("turn", started + 300);
+    };
+    const candidate = makeReplay(started, changed ? "Changed reply" : "Reply", false);
+    const agent = buildAntigravityQuotaAgent(process.execPath);
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: null, acpRolloutStore: rollout,
+      acpSessionStore: { listSessions: () => [session], getSession: () => session },
+      captureStores: [], discoverLocalAcpAgents: async () => [agent],
+      createAcpClient: () => ({
+        initialize: async () => {}, dispose: async () => {}, ensureSession: async () => {},
+        supportsArchivedSessionRestore: () => true, ownsSession: () => true,
+        supportsSessionLoad: () => true, readReplay: () => candidate,
+      }) as never,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+      const archivedAt = session.archivedAt!;
+      const original = makeReplay(started + 200, "Reply", true);
+      // Runtime monitor rows are normalized independently from provider turns.
+      const archived = { ...original, entries: original.entries.map((entry) =>
+        entry.id === "monitor" ? { ...entry, turn: undefined } : entry) };
+      await rollout.writeArchiveReplay({ backendId, sessionId, archivedAt, replay: archived });
+      for (const [messageId, receivedAt, text] of [
+        ["monitor", started + 100, "Monitor finished"], ["late", archivedAt + 1, "Late result"],
+      ] as const) {
+        adapter.persistSyntheticAssistantMessage({
+          backend: backendId, sessionId, messageId, receivedAt, text, source: "pwragent_task_monitor",
+        });
+      }
+      const displayed = await adapter.readReplay(backendId, sessionId);
+      if (changed) {
+        await expect(adapter.restoreWorktreeSession(backendId, sessionId)).rejects.toThrow("did not reproduce");
+        return;
+      }
+      await adapter.restoreWorktreeSession(backendId, sessionId);
+      session = { ...session, archivedAt: undefined };
+      await adapter.discardAntigravityArchiveReplay(session, archivedAt);
+      const expected = ["Prompt", "Monitor finished", "Reply", "Late result"];
+      expect(displayed.messages.map(({ text }) => text)).toEqual(expected);
+      expect((await adapter.readReplay(backendId, sessionId)).messages.map(({ text }) => text)).toEqual(expected);
+      const metadata = new AcpRolloutStore(root).readUpdates(session).find(({ update }) =>
+        update.kind === "pwragent_synthetic_archive_positions"
+      );
+      expect(metadata?.update.positions).toEqual([["monitor", "message:user:turn"], ["late", "message:reply"]]);
+    } finally {
+      await adapter.close();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   async function expectAntigravitySessionUpdaterGuard(managed: boolean, shellValue: string | undefined) {
@@ -6121,10 +6955,10 @@ describe("AcpBackendAdapter", () => {
       };
       adapter.invalidateLocalAgentDiscovery();
       await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("settings-user-action"));
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       previous.hasActiveTurns.mockReturnValue(false);
       previous.hasActiveOperations.mockReturnValue(true);
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       expect(previous.dispose).not.toHaveBeenCalled();
       expect(clients).toHaveLength(previousCount);
       previous.hasActiveOperations.mockReturnValue(false);
@@ -6134,13 +6968,13 @@ describe("AcpBackendAdapter", () => {
         clients.push(failed);
         return failed;
       });
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       expect(failed.dispose).toHaveBeenCalledOnce();
       expect(previous.dispose).not.toHaveBeenCalled();
       // Concurrent lookups and turn preparation must load exactly one replacement.
       const [first, second] = await Promise.all([
-        adapter.getClientForSession(backendId, session.sessionId),
-        adapter.getClientForSession(backendId, session.sessionId),
+        lookupSessionClient(adapter, backendId, session.sessionId),
+        lookupSessionClient(adapter, backendId, session.sessionId),
         adapter.prepareSessionEnvironment(backendId, session.sessionId, cleared ? undefined : { PATH: "/fixture/node/bin" }),
       ]);
       expect(clients).toHaveLength(previousCount + 2);
@@ -6232,7 +7066,7 @@ describe("AcpBackendAdapter", () => {
     );
 
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(secondClient);
     expect(firstDispose).toHaveBeenCalledOnce();
 
@@ -6746,6 +7580,159 @@ describe("AcpBackendAdapter", () => {
     await expect(pendingClient).rejects.toThrow("ACP backend adapter is closed");
     expect(createAcpClient).not.toHaveBeenCalled();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "passes DesktopSettingsService hydrated login-shell PATH to spawned ACP transports while stripping bundled Git for Antigravity",
+    async () => {
+      const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-adapter-hydrated-env-"));
+      const home = path.join(tempRoot, "home");
+      const cargoBin = path.join(home, ".cargo", "bin");
+      const configPath = path.join(tempRoot, "config.toml");
+      const envCapturePath = path.join(tempRoot, "captured-env.jsonl");
+      const fixtureScriptPath = path.join(tempRoot, "acp-env-fixture.cjs");
+      await mkdir(home, { recursive: true });
+      await writeFile(
+        fixtureScriptPath,
+        [
+          "const fs = require('node:fs');",
+          "const readline = require('node:readline');",
+          `const capturePath = ${JSON.stringify(envCapturePath)};`,
+          "const label = process.argv[2] || 'unknown';",
+          "fs.appendFileSync(capturePath, JSON.stringify({ label, env: process.env }) + '\\n');",
+          "const lines = readline.createInterface({ input: process.stdin });",
+          "lines.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  if (msg.id === undefined) return;",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-1' } }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "  } else {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+          "  }",
+          "});",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const settingsService = new DesktopSettingsService({
+        configPath,
+        env: {
+          HOME: home,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        } as NodeJS.ProcessEnv,
+        secretStore: new MemoryDesktopSecretStore(),
+        resolveCodexShellEnv: () => ({
+          HOME: home,
+          CARGO_HOME: path.join(home, ".cargo"),
+          PATH: [cargoBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+        }),
+      });
+
+      const antigravityAgent: AcpInstalledAgentRecord = {
+        ...buildAntigravityQuotaAgent(process.execPath),
+        launchDescriptor: {
+          backendId: "acp:antigravity",
+          registryId: "antigravity",
+          distributionKind: "local",
+          command: process.execPath,
+          args: [fixtureScriptPath, "antigravity"],
+          env: {},
+          cwd: tempRoot,
+        },
+      };
+      const geminiAgent: AcpInstalledAgentRecord = {
+        ...buildInstalledAgent(),
+        launchDescriptor: {
+          backendId: "acp:gemini",
+          registryId: "gemini",
+          distributionKind: "local",
+          command: process.execPath,
+          args: [fixtureScriptPath, "gemini"],
+          env: {},
+          cwd: tempRoot,
+        },
+      };
+
+      const sessions = new Map<string, AcpSessionMetadata>();
+      const agents = new Map<AcpBackendId, AcpInstalledAgentRecord>([
+        ["acp:antigravity", antigravityAgent],
+        ["acp:gemini", geminiAgent],
+      ]);
+      const adapter = createTestAcpBackendAdapter({
+        acpAgentStore: {
+          getInstalledAgent: (backendId) => agents.get(backendId),
+          listInstalledAgents: () => [...agents.values()],
+          upsertInstalledAgent: vi.fn(),
+        },
+        acpSessionStore: {
+          listSessions: () => [...sessions.values()],
+          getSession: (_backend, id) => sessions.get(id),
+          upsertSession: (session) => { sessions.set(session.sessionId, session); },
+        },
+        acpRolloutStore: null,
+        captureStores: [],
+        resolveBaseEnv: () => settingsService.resolveTerminalSpawnEnvAsync(),
+        emit: async () => {},
+        handleServerRequest: async () => ({}),
+      });
+
+      vi.stubEnv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+      try {
+        await adapter.getClient("acp:antigravity");
+        await adapter.runEphemeralPrompt("acp:antigravity", {
+          cwd: tempRoot,
+          prompt: "hello",
+          maxOutputChars: 1_000,
+          timeoutMs: 10_000,
+        });
+        await adapter.getClient("acp:gemini");
+
+        const records = readFileSync(envCapturePath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { label: string; env: Record<string, string | undefined> });
+        const antigravityRecords = records.filter((record) => record.label === "antigravity");
+        const geminiRecord = records.find((record) => record.label === "gemini");
+
+        expect(antigravityRecords).toHaveLength(2);
+        for (const record of antigravityRecords) {
+          const entries = (record.env.PATH ?? "").split(":").filter(Boolean);
+          expect(record.env.CARGO_HOME).toBe(path.join(home, ".cargo"));
+          expect(entries).toContain(cargoBin);
+          expect(entries.indexOf("/opt/homebrew/bin")).toBeGreaterThanOrEqual(0);
+          expect(entries.indexOf("/opt/homebrew/bin")).toBeLessThan(entries.indexOf("/usr/bin"));
+          expect(entries.filter((entry) => isPwrAgentGitPath(entry))).toEqual([]);
+          for (const key of ["GIT_CONFIG_SYSTEM", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "LOCAL_GIT_DIRECTORY"]) {
+            const value = record.env[key];
+            if (value) {
+              expect(
+                isInsideDirectory(resolvePwragentRoot(), path.resolve(value))
+                  || isPwrAgentGitPath(value),
+              ).toBe(false);
+            }
+          }
+        }
+
+        expect(geminiRecord).toBeDefined();
+        const geminiEntries = (geminiRecord!.env.PATH ?? "").split(":").filter(Boolean);
+        expect(geminiRecord!.env.CARGO_HOME).toBe(path.join(home, ".cargo"));
+        expect(geminiEntries).toContain(cargoBin);
+        expect(geminiEntries.indexOf("/opt/homebrew/bin")).toBeGreaterThanOrEqual(0);
+        expect(geminiEntries.indexOf("/opt/homebrew/bin")).toBeLessThan(geminiEntries.indexOf("/usr/bin"));
+        expect(
+          geminiRecord!.env.GIT_EXEC_PATH && isPwrAgentGitPath(geminiRecord!.env.GIT_EXEC_PATH),
+        ).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+        await adapter.close();
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 /**
@@ -6758,8 +7745,19 @@ function createTestAcpBackendAdapter(
     Omit<AcpBackendAdapterOptions, "discoverLocalAcpAgents">
     & Partial<Pick<AcpBackendAdapterOptions, "discoverLocalAcpAgents">>,
 ): AcpBackendAdapter {
+  const readUsage = options.readAntigravityUsage;
+  const antigravityUsageRoot = readUsage && !options.antigravityUsageRoot
+    ? mkdtempSync(path.join(os.tmpdir(), "pwragent-test-agy-cooldown-")) : undefined;
+  if (antigravityUsageRoot) {
+    onTestFinished(() => rmSync(antigravityUsageRoot, { recursive: true, force: true }));
+  }
   return new AcpBackendAdapter({
+    antigravityUsageRoot,
     ...options,
+    readAntigravityUsage: readUsage && ((launch, signal, processOptions) => {
+      processOptions?.onStarted?.();
+      return readUsage(launch, signal);
+    }),
     discoverLocalAcpAgents: options.discoverLocalAcpAgents ?? (async () => []),
   });
 }

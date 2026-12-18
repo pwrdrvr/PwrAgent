@@ -343,4 +343,81 @@ describe("registry facades and ports", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(flush).toHaveBeenCalledTimes(1);
   });
+
+  // Pinned counterexample: when two seeded subpaths resolve to the same repo
+  // root with decreasing registeredAt (1000 then 999), re-ensuring the empty
+  // launchpad must keep updatedAt monotonic rather than moving it backwards.
+  it("keeps existing empty launchpad updatedAt monotonic when re-registered with an older registeredAt", async () => {
+    const registry = registryFixture();
+    try {
+      const first = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/demo",
+        directoryKind: "directory",
+        directoryLabel: "demo",
+        directoryPath: "/repos/demo",
+        registeredAt: 10_000,
+      });
+      const second = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/demo",
+        directoryKind: "directory",
+        directoryLabel: "demo",
+        directoryPath: "/repos/demo",
+        registeredAt: 9_999,
+      });
+      expect(second.launchpad.registeredAt).toBe(10_000);
+      expect(second.launchpad.updatedAt).toBeGreaterThanOrEqual(first.launchpad.updatedAt);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  // Pinned counterexample: an existing non-empty launchpad without registeredAt
+  // updated during descending-timestamp batch seeding must keep updatedAt bound
+  // by Math.max(existing.updatedAt, request.registeredAt) rather than Date.now().
+  it("preserves monotonic registeredAt ordering when updating an existing non-empty launchpad", async () => {
+    const registry = registryFixture();
+    let clock = 50_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+      });
+      await registry.updateDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        patch: { prompt: "Unfinished note" },
+      });
+
+      // Simulate wall-clock advancing past the newest seeded project (100_000)
+      // while registering an older checked project (99_999).
+      const newestSeedTs = 100_000;
+      const olderSeedTs = 99_999;
+      clock = 200_000;
+      const updated = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+        registeredAt: olderSeedTs,
+      });
+      expect(updated.launchpad.registeredAt).toBe(olderSeedTs);
+      expect(updated.launchpad.updatedAt).toBe(olderSeedTs);
+      expect(updated.launchpad.updatedAt).toBeLessThan(newestSeedTs);
+
+      // Re-ensuring with an even older timestamp never moves updatedAt backwards.
+      const reensured = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+        registeredAt: olderSeedTs - 5,
+      });
+      expect(reensured.launchpad.updatedAt).toBe(olderSeedTs);
+    } finally {
+      nowSpy.mockRestore();
+      await registry.close();
+    }
+  });
 });

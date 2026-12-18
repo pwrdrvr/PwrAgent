@@ -21,9 +21,11 @@ export type CloudflareProbeRequest = {
   endpoint: string;
   id: string;
   upgrade: boolean;
+  device?: boolean;
   credentials?: CloudflareProbeCredentials;
   cookie?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 };
 
 export async function requestCloudflareProbe(input: CloudflareProbeRequest): Promise<CloudflareProbeResponse> {
@@ -36,6 +38,7 @@ export async function requestCloudflareProbe(input: CloudflareProbeRequest): Pro
     const serviceToken = input.credentials && "accessClientId" in input.credentials ? input.credentials : undefined;
     const request = https.request(url, {
       method: "GET",
+      signal: input.signal,
       agent: false, // No TLS session/cookie reuse between positive and negative probes.
       cert: certificate?.certificate,
       key: certificate?.privateKey,
@@ -48,6 +51,7 @@ export async function requestCloudflareProbe(input: CloudflareProbeRequest): Pro
         } : {}),
         ...(input.cookie ? { Cookie: input.cookie } : {}),
         ...(input.upgrade ? {
+          ...(input.device ? { "X-PwrAgent-Device": "1" } : {}),
           Connection: "Upgrade",
           Upgrade: "websocket",
           "Sec-WebSocket-Version": "13",
@@ -79,7 +83,7 @@ export async function requestCloudflareProbe(input: CloudflareProbeRequest): Pro
     request.on("error", (error) => {
       clearTimeout(deadline);
       if (isUnresolvedHost(error)) {
-        reject(new Error(`${unresolvedHostMessage(url.hostname)} This is not a security pass.`));
+        reject(new Error(`${unresolvedHostMessage(url.hostname)} This is not a security pass.`, { cause: error }));
         return;
       }
       const code = (error as { code?: unknown }).code;
@@ -109,14 +113,28 @@ export function refusedAtEdge(response: CloudflareProbeResponse, gate: Cloudflar
   catch { return false; }
 }
 
+// A connector that has not come online yet can return e.g. 502 or 530.
+// An observed probe or a response with an origin proof is never a startup miss.
+function unavailable(response: CloudflareProbeResponse, observed: boolean) {
+  return !observed && !response.proof && (response.status === 408 || response.status === 429
+    || (response.status >= 500 && response.status < 600));
+}
+
 export async function validateCloudflareBoundary(options: {
   endpoint: string;
   credentials: CloudflareProbeCredentials;
   probes: CloudflareOriginProbes;
+  device?: boolean;
   gate?: CloudflareGate;
   request?: typeof requestCloudflareProbe;
+  signal?: AbortSignal;
 }): Promise<CloudflareSecurityCheck[]> {
-  const request = options.request ?? requestCloudflareProbe;
+  const request = async (input: CloudflareProbeRequest) => {
+    options.signal?.throwIfAborted();
+    const response = await (options.request ?? requestCloudflareProbe)({ ...input, device: options.device, signal: options.signal });
+    options.signal?.throwIfAborted();
+    return response;
+  };
   const checks: CloudflareSecurityCheck[] = [];
   // Name the credential the endpoint actually uses. A result reading "without
   // certificate" on a service-token endpoint would describe a test that never ran.
@@ -132,12 +150,17 @@ export async function validateCloudflareBoundary(options: {
     const negative = options.probes.arm();
     try {
       const accepted = await request({ endpoint: options.endpoint, id: positive.id, upgrade, credentials: options.credentials });
-      const controlPassed = accepted.status === 204 && accepted.proof === positive.proof && positive.observed();
-      checks.push({ label: `${label} with ${noun}`, passed: controlPassed,
+      const controlPassed = accepted.status === 204 && accepted.proof === positive.proof && positive.observed()
+        && (!options.device || !upgrade || positive.deviceUpgrade());
+      const transient = unavailable(accepted, positive.observed());
+      checks.push({ id: upgrade ? "wss-auth" : "https-auth", label: `${label} with ${noun}`, passed: controlPassed,
+        ...(transient && { transient: true }),
         detail: controlPassed ? "Reached this gateway; private response proof matched." : "Could not prove that the credentialed request reached this gateway." });
       const rejected = await request({ endpoint: options.endpoint, id: negative.id, upgrade });
-      const passed = controlPassed && refusedAtEdge(rejected, options.gate) && !negative.observed();
-      checks.push({ label: `${label} without ${missing}`, passed,
+      const blocked = refusedAtEdge(rejected, options.gate) && !negative.observed();
+      const passed = controlPassed && blocked;
+      checks.push({ id: upgrade ? "wss-anon" : "https-anon", label: `${label} without ${missing}`, passed,
+        ...((unavailable(rejected, negative.observed()) || (transient && blocked)) && { transient: true }),
         detail: negative.observed()
           ? `FAILED: the request without a ${missing} reached the gateway.`
           : passed ? `Cloudflare returned ${rejected.status}; this gateway did not receive the probe.`

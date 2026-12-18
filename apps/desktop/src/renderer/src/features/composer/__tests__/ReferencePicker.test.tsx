@@ -448,6 +448,27 @@ describe("ReferencePicker", () => {
     });
   });
 
+  it("canonicalizes legacy Workspaces summaries to Scratch in display and search", () => {
+    const legacyWorkspace: NavigationDirectorySummary = {
+      key: "workspace:/Users/me/.pwragent/projects",
+      kind: "workspace",
+      label: "Workspaces",
+      path: "/Users/me/.pwragent/projects",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      latestUpdatedAt: 3_000,
+    };
+    renderPicker({ directories: [dirA, legacyWorkspace] });
+
+    const search = screen.getByPlaceholderText("Find a directory");
+    fireEvent.change(search, { target: { value: "Scratch" } });
+
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent("Scratch");
+    expect(options[0]).not.toHaveTextContent("Workspaces");
+  });
+
   it("renders nothing but the trigger child when closed", () => {
     renderPicker({
       open: false,

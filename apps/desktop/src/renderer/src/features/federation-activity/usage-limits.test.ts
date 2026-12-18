@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
-import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesStart, sinceResetSeries } from "./usage-limits";
+import {
+  buildLimitAccounts, fiveHourSeries, limitLabel, limitSeriesFor, projectLimit, seriesStart, sinceResetSeries, type LimitAccount,
+} from "./usage-limits";
 
 const HOUR = 3_600_000;
 const studio = { owner: "Studio", target: { scope: "local" as const } };
@@ -17,6 +19,49 @@ describe("usage limit history", () => {
     expect(series.windowStart).toBe(t0);
     expect(series.pacePerHour).toBeCloseTo(3);
     expect(projectLimit(series)).toEqual({ kind: "full", at: t0 + 3 * HOUR + 91 / 3 * HOUR });
+  });
+
+  it("waits for comparable readings when the allowance changes inside a weekly window", () => {
+    const before = { ...weekly(t0 + HOUR, 1), planType: "pro" };
+    const legacy = { ...weekly(t0 + 1.5 * HOUR, 1), planType: undefined };
+    const upgraded = { ...weekly(t0 + 2 * HOUR, 1), planType: "promax" };
+    const current = { ...weekly(t0 + 3 * HOUR, 2), planType: "promax" };
+    const [justUpgraded] = buildLimitAccounts([{ ...studio, history: [before, legacy], current: upgraded }]);
+    expect(projectLimit(sinceResetSeries(justUpgraded)!)).toBeUndefined();
+
+    const history = [before, legacy, upgraded];
+    const [unconfirmed] = buildLimitAccounts([{ ...studio, history, current: { ...current, planType: undefined } }]);
+    expect(projectLimit(sinceResetSeries(unconfirmed)!)).toBeUndefined();
+
+    const [account] = buildLimitAccounts([{ ...studio, history, current }]);
+    const series = sinceResetSeries(account)!;
+    expect(series.windowStart).toBe(t0);
+    expect(series.resets).toEqual([]);
+    expect(series.pacePerHour).toBe(1);
+
+    const reset = t0 + 7 * 24 * HOUR;
+    const renewed = { ...weekly(reset + 2 * HOUR, 3, reset + 7 * 24 * HOUR), planType: "promax" };
+    const [afterReset] = buildLimitAccounts([{ ...studio, history: [...history, current], current: renewed }]);
+    expect(sinceResetSeries(afterReset)!.pacePerHour).toBe(1.5);
+  });
+
+  it("labels a federated usage account with the latest reported plan", () => {
+    const before = { ...weekly(t0 + HOUR, 1), planType: "pro" };
+    const upgraded = { ...weekly(t0 + 2 * HOUR, 1), planType: "promax" };
+    const anonymous = { ...weekly(t0 + 3 * HOUR, 2), planType: undefined };
+    const [account] = buildLimitAccounts([{ ...studio, history: [before, upgraded], current: anonymous }]);
+    expect(account.planType).toBe("promax");
+  });
+
+  it.each([-48, 48])("uses a fresh weekly window on the new plan when its deadline moves by %i hours", (hours) => {
+    const resetAt = t0 + 7 * 24 * HOUR;
+    const before = { ...weekly(t0 - 2 * 60_000, 66, resetAt - hours * HOUR), planType: "pro" };
+    const current = { ...weekly(t0 + 2.5 * HOUR, 3, resetAt), planType: "promax" };
+    const [account] = buildLimitAccounts([{ ...studio, history: [before], current }]);
+    const series = sinceResetSeries(account)!;
+    expect(series.latest.resetAt).toBe(resetAt);
+    expect(series.windowStart).toBe(t0);
+    expect(series.pacePerHour).toBeCloseTo(1.2);
   });
 
   it("treats an unexplained drop as a reset and measures pace from the post-reset reading", () => {
@@ -422,3 +467,42 @@ describe("usage limit history", () => {
     expect(seriesStart(idleSelected)).toBeUndefined();
   });
 });
+
+describe("series lookup work", () => {
+  /** An account with `count` pooled limits whose series reads are counted. */
+  function countedAccount(count: number) {
+    const limits = Array.from({ length: count }, (_, index) => ({
+      name: `${index % 2 ? "5h" : "Weekly"} Pool${Math.floor(index / 2)} limit`, limitId: `pool${index}`,
+      usedPercent: 10, windowMinutes: index % 2 ? 300 : 10_080, resetAt: t0 + 24 * HOUR,
+    }));
+    const [built] = buildLimitAccounts([{ ...studio, current: { observedAt: t0, provider: "google", limits } }]);
+    let reads = 0;
+    const account: LimitAccount = {
+      ...built!,
+      series: new Proxy(built!.series, {
+        get(target, property, receiver) {
+          if (typeof property === "string" && /^\d+$/.test(property)) reads += 1;
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+    };
+    return { limits, account, reads: () => reads };
+  }
+
+  // Found by the scaling audit: each limit row scanned the account's series
+  // for its own series and again for the "since reset" one, so one render of
+  // the AI providers panel was quadratic in a provider's limits, and the
+  // pace read's filter (each series, against each current limit) cubic.
+  it("reads an account's series a bounded number of times however many rows ask", () => {
+    const { limits, account, reads } = countedAccount(32);
+    for (const limit of limits) {
+      expect(limitSeriesFor(account, limit)?.limitId).toBe(limit.limitId);
+      sinceResetSeries(account);
+    }
+    // The pace read's filter: every series against every current limit.
+    for (const series of [...account.series]) limits.some((limit) => limitSeriesFor(account, limit) === series);
+    // One pass to index, a few to choose the "since reset" series, one to copy.
+    expect(reads()).toBeLessThanOrEqual(6 * limits.length);
+  });
+});
+

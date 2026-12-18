@@ -1,3 +1,6 @@
+import { getOwnerHostServices } from "../owner-host";
+import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { buildPwrAgentThreadTodoToolRouter } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
@@ -140,6 +143,33 @@ it.each([
   }
 });
 
+it("exposes only caller card tools over the contained OpenCode MCP connection", async () => {
+  const host = getOwnerHostServices();
+  const original = host.runtimePolicy;
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => [{ id: "thread_todos", router: buildPwrAgentThreadTodoToolRouter(undefined) }],
+    resolveCallContext: () => ({ backend: "acp:opencode", threadId: "bound", turnId: "turn" }),
+    authorizeToolCall: ({ tool }) => localAgentToolRefusal(tool),
+    isToolAdvertised: isAgentToolAdvertisedLocally,
+  });
+  try {
+    host.runtimePolicy = { ...createOutpostRuntimePolicy({}), memberRole: "contained" };
+    const { server: config } = await server.registerClient({ backend: "acp:opencode", threadId: "bound" });
+    const agent = await connectAndList(config.url, Object.fromEntries(config.headers.map(({ name, value }) => [name, value])));
+    try {
+      expect(agent.tools).toEqual(["add_todo", "list_todos", "resolve_todo", "update_todo"]);
+      const catalog = await agent.client.listTools();
+      expect(JSON.stringify(catalog.tools.find(({ name }) => name === "add_todo")?.inputSchema))
+        .not.toMatch(/instanceId|send_message|merge_pull_request/);
+    } finally {
+      await agent.client.close();
+    }
+  } finally {
+    host.runtimePolicy = original;
+    await server.close();
+  }
+});
+
 it("refuses a cached Antigravity dispatcher once the owner contains the member", async () => {
   const server = agentToolServer([]);
   try {
@@ -193,12 +223,25 @@ it("uses the ACP owner's saved catalog and denies cached monitor calls through t
     const turn = { backend, threadId, turnId: "running-turn" } as const;
     turnState.registerTurn(turn);
     const original = transport.sessions.get(threadId)!;
-    expect(original.tools).toContain("create_monitor_delegation");
+    expect(original.tools).toContain("tool_search");
+    expect(original.tools).not.toContain("create_monitor_delegation");
+    const searchMonitor = () => original.client.callTool({
+      name: "tool_search", arguments: { query: "create_monitor_delegation", limit: 1 },
+    });
+    await expect(searchMonitor()).resolves.toMatchObject({
+      structuredContent: { tools: [expect.objectContaining({ name: "create_monitor_delegation" })] },
+    });
     const toggle = (enabled: boolean) => registry.setThreadJobMonitorCreation({ backend, threadId, enabled });
+    // Older sessions may still issue direct calls from their cached schema.
     const staleCall = () => original.client.callTool({
       name: "create_monitor_delegation", arguments: { task: "Watch the fixture build." },
     });
     await toggle(false);
+    const disabledSearch = await searchMonitor();
+    expect(disabledSearch).toMatchObject({ structuredContent: { tools: expect.any(Array) } });
+    expect(disabledSearch.structuredContent).not.toMatchObject({
+      tools: expect.arrayContaining([expect.objectContaining({ name: "create_monitor_delegation" })]),
+    });
     await expect(staleCall()).resolves.toMatchObject({ isError: true,
       content: [expect.objectContaining({ text: expect.stringContaining("Job Monitors are off") })] });
     await toggle(true);

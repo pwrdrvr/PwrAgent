@@ -14,6 +14,7 @@ import {
   deleteProfile,
   ensureBootstrapProfileDir,
   ensureNamedProfileExists,
+  findLiveProfileRuntimeMarkers,
   isProfileRuntimeIdentityLive,
   readProfileArg,
   readProfilesRegistry,
@@ -25,6 +26,7 @@ import {
   resolveDefaultProfileName,
   resolveDockProfileSnapshotPath,
   resolveProfileBootDecision,
+  setActiveProfileNameForBootstrapGraduation,
   setDefaultProfileName,
   startProfileFocusRequestWatcher,
   startProfileRuntimeHeartbeat,
@@ -374,6 +376,38 @@ describe("PwrAgent profiles", () => {
     }
   });
 
+  it("checks one identity-aware lease holder without reading sibling heartbeat files", () => {
+    const { env } = createRoot();
+    const identity = { instanceId: "runtime-v2-holder", processId: process.pid, startedAt: 1_000 };
+    const markers = [identity.instanceId, "runtime-v2-sibling"].map(instanceId =>
+      startProfileRuntimeHeartbeat("scratch", { env, ...identity, instanceId, now: () => 2_000 }));
+    const read = vi.spyOn(fs, "readFileSync");
+    const list = vi.spyOn(fs, "readdirSync");
+    try {
+      expect(isProfileRuntimeIdentityLive("scratch", identity, { env, now: 2_000 })).toBe(true);
+      expect(read.mock.calls.map(([file]) => file)).toEqual([markers[0].markerPath]);
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      list.mockRestore();
+      for (const marker of markers) marker.stop();
+    }
+  });
+
+  it("waits for a heartbeat rename before treating its process as a live profile", () => {
+    const { env } = createRoot();
+    const heartbeat = startProfileRuntimeHeartbeat("scratch", { env, now: () => 2_000 });
+    const pending = heartbeat.markerPath + "." + process.pid + ".tmp";
+    try {
+      fs.renameSync(heartbeat.markerPath, pending);
+      expect(findLiveProfileRuntimeMarkers("scratch", { env, now: 2_000 })).toEqual([]);
+      fs.renameSync(pending, heartbeat.markerPath);
+      expect(findLiveProfileRuntimeMarkers("scratch", { env, now: 2_000 })).toHaveLength(1);
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
   it("bounds legacy PID matching by the runtime marker lifetime", () => {
     const { env } = createRoot();
     ensureNamedProfileExists("scratch", { env });
@@ -616,6 +650,7 @@ describe("PwrAgent profiles", () => {
         "acp_agents.gemini": false,
         "acp_agents.grok": false,
         "acp_agents.kimi": false,
+        "acp_agents.opencode": false,
         "acp_agents.qwen": false,
       });
       expect(fs.existsSync(path.join(root, ".bootstrap", "state"))).toBe(true);
@@ -720,4 +755,67 @@ describe("PwrAgent profiles", () => {
       heartbeat.stop();
     }
   });
+
+  it("updates the cached active profile name during in-process bootstrap graduation", () => {
+    const { env, root } = createRoot();
+    ensureNamedProfileExists("work", { env });
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "");
+
+    expect(resolveActiveProfileName()).toBe("default");
+    expect(setActiveProfileNameForBootstrapGraduation("Work")).toBe("work");
+    expect(resolveActiveProfileName()).toBe("work");
+    expect(process.env[PWRAGENT_PROFILE_ENV]).toBe("work");
+  });
+
+  it("stamps rendererReadyAt on the profile runtime marker when markRendererReady is called", () => {
+    const { env } = createRoot();
+    ensureNamedProfileExists("ready-check", { env });
+    let now = 1_000_000;
+    const heartbeat = startProfileRuntimeHeartbeat("ready-check", {
+      env,
+      intervalMs: 60_000,
+      now: () => now,
+      processId: process.pid,
+    });
+    try {
+      const before = findLiveProfileRuntimeMarkers("ready-check", { env, now });
+      expect(before).toHaveLength(1);
+      expect(before[0]?.rendererReadyAt).toBeUndefined();
+
+      now += 250;
+      heartbeat.markRendererReady();
+
+      const after = findLiveProfileRuntimeMarkers("ready-check", { env, now });
+      expect(after).toHaveLength(1);
+      expect(after[0]?.rendererReadyAt).toBe(1_000_250);
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
+  it.each([
+    { recordsRendererReady: true, expected: true },
+    { recordsRendererReady: false, expected: undefined },
+    { recordsRendererReady: undefined, expected: undefined },
+  ])(
+    "round-trips recordsRendererReady=$recordsRendererReady through the runtime marker",
+    ({ recordsRendererReady, expected }) => {
+      const { env } = createRoot();
+      ensureNamedProfileExists("records-check", { env });
+      const heartbeat = startProfileRuntimeHeartbeat("records-check", {
+        env,
+        intervalMs: 60_000,
+        processId: process.pid,
+        recordsRendererReady,
+      });
+      try {
+        const markers = findLiveProfileRuntimeMarkers("records-check", { env });
+        expect(markers).toHaveLength(1);
+        expect(markers[0]?.recordsRendererReady).toBe(expected);
+      } finally {
+        heartbeat.stop();
+      }
+    },
+  );
 });

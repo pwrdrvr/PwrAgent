@@ -123,6 +123,12 @@ export function ResourcesScreen(props: {
 }): ReactElement {
   const { view, snapshotClock, pending, settled, perform, refresh, dismissSettled } = useResourceCheckouts(props.source);
   const tick = useNow(30_000);
+  // Usage moves without a revision (this machine's busy CPUs above all), so
+  // read the snapshot again on each tick after the first.
+  const firstTick = useRef(tick.monotonic);
+  useEffect(() => {
+    if (tick.monotonic !== firstTick.current) void refresh();
+  }, [tick.monotonic, refresh]);
   const now = tick.wall;
   // The tick on the snapshot's clock, which stamped the usage points.
   const chartNow = snapshotClock ? snapshotNow(snapshotClock, tick.monotonic) : now;
@@ -133,8 +139,7 @@ export function ResourcesScreen(props: {
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const focus = props.focus;
-  // A focus request selects its resource once it is in a snapshot, and only
-  // once, so the operator can move away from it afterwards.
+  // Apply each focus request once, even if the checkout has since disappeared.
   const [appliedFocus, setAppliedFocus] = useState<ResourceFocusRequest>();
   const listPaneRef = useRef<HTMLDivElement>(null);
 
@@ -171,7 +176,7 @@ export function ResourcesScreen(props: {
   // Compared by value: a parent may pass an equal request as a new object.
   const focusPending = Boolean(focus
     && (focus.nonce !== appliedFocus?.nonce || focus.resourceId !== appliedFocus.resourceId)
-    && presented.some((item) => item.resource.resourceId === focus.resourceId));
+    && snapshot);
   useEffect(() => {
     if (!focus || !focusPending) return;
     setAppliedFocus(focus);
@@ -180,16 +185,25 @@ export function ResourcesScreen(props: {
     setQuery("");
     setSelectedId(focus.resourceId);
   }, [focus, focusPending]);
-  useEffect(() => {
-    if (!appliedFocus) return;
-    const row = [...listPaneRef.current?.querySelectorAll<HTMLElement>("[data-resource-id]") ?? []]
-      .find((element) => element.dataset.resourceId === appliedFocus.resourceId);
-    row?.scrollIntoView?.({ block: "nearest" });
-  }, [appliedFocus]);
   // Only a visible row can be inspected: once a filter, scope or search hides
   // the selection, the inspector follows the first row still shown.
-  const selected = ordered.find((item) => item.resource.resourceId === selectedId)
+  const missingFocus = selectedId && appliedFocus?.resourceId === selectedId
+    && !presented.some((item) => item.resource.resourceId === selectedId) ? selectedId : undefined;
+  const selected = missingFocus ? undefined : ordered.find((item) => item.resource.resourceId === selectedId)
     ?? ordered[0];
+
+  const scrollTarget = selectedId === appliedFocus?.resourceId && selected?.resource.resourceId === selectedId
+    ? appliedFocus : undefined;
+  const scrolledFocus = useRef<ResourceFocusRequest>(undefined);
+  useEffect(() => {
+    if (!scrollTarget || scrolledFocus.current === scrollTarget) return;
+    const row = [...listPaneRef.current?.querySelectorAll<HTMLElement>("[data-resource-id]") ?? []]
+      .find((element) => element.dataset.resourceId === scrollTarget.resourceId);
+    if (row) {
+      row.scrollIntoView?.({ block: "nearest" });
+      scrolledFocus.current = scrollTarget;
+    }
+  }, [scrollTarget]);
 
   // Dialogs show their own failures, so only success reaches the screen.
   const submit = useCallback(
@@ -320,7 +334,7 @@ export function ResourcesScreen(props: {
             <span className="resources-agent-tools-banner__label">Agent checkouts off</span>
             <span>
               Agents on the {snapshot.viewer.profile} profile can't find or reserve resources.
-              {" "}Turn on Federation resources in Settings › Experimental.
+              {" "}Turn them on in Settings › Federation › Resource checkouts.
               {operatorCanRequest ? " You can still request a checkout yourself." : null}
             </span>
           </div>
@@ -372,6 +386,7 @@ export function ResourcesScreen(props: {
             <ResourceInspector
               busyKind={pending.find(({ request }) => "resourceId" in request && request.resourceId === selected?.resource.resourceId)?.request.kind}
               item={selected}
+              missingResourceId={missingFocus}
               now={now}
               snapshotNow={chartNow}
               onIntent={onIntent}

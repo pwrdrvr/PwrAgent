@@ -117,17 +117,50 @@ The trusted calling context supplies backend and thread identity. An agent
 cannot inspect or mutate another thread's review by passing its id. Reusing a
 source key returns the existing record and never reopens settled findings.
 
-The `start_review` tool admits one review request per turn and refuses calls
-made from a review-fix turn (automatic Auto-fix or a review card's Auto-fix /
-Fix controls). A matching retry returns the pending review. Across turns, the
+The `start_review` tool admits one review request per turn. It refuses calls
+from a merge-conflict repair or a turn fixing review findings. A review-fix
+turn can start from Auto-fix or Fix, or become a repair when the agent records
+a finding as addressed during another turn, such as a CI watch wake. A new
+transition to addressed cancels an agent review already queued by that turn.
+The `update_review_item` result includes `cancelledReview` with its pending
+ID and reason. A review the operator queues separately still runs. PR review
+readiness can still offer the operator a review for a materially changed patch.
+
+When the operator requests another step after review, pass that instruction
+as `continuation` on `start_review` and end the turn. For example, use
+`afterReview: "auto-fix"` with `continuation: "Make a PR"`. The owner queues
+a separate automation turn on the same thread after a successful review
+with a result. When Auto-fix dispatches findings, the owner waits for that
+specific fix turn to complete successfully. Finding dispositions can
+still include declined or deferred items. With `wait`, findings remain for
+the operator and the continuation follows the review itself. Failed or
+cancelled turns stop the chain. Like Auto-fix, the handoff lives in the
+running owner and does not survive a restart. No timer is needed.
+
+A repair turn also locks further non-operator `start_review` calls durably in
+the thread's admission record (`lockedAfterRepair`), so a later scheduled
+follow-up, dependency notice, CI watch wake, or owner restart cannot start
+another review loop until a genuine non-review-fix operator turn rearms the
+thread. Agent follow-ups scheduled with `schedule_follow_up` during a
+review-fix turn also inherit `reviewFix: true` on their persisted turn payload.
+In addition, non-operator `start_review` calls are refused without writes when
+recorded thread reviews already cover the requested commit or pull request
+head, either as a reviewed `headCommit` or as a handled review's
+`fixedThroughCommit`.
+
+A matching retry returns the pending review. Across turns, the
 owner refuses another agent review of the same full commit or captured PR diff,
 and admits at most three agent requests on a thread between genuine
 non-review-fix operator turns. New commits, CI wakes, review-fix turns and call
 IDs do not reset the limit. The owner records the claim before scheduling it,
 so a restart cannot replay that admission. Even a failed start counts as an
 attempt. A new non-review-fix turn started by the operator clears used attempts
-durably, independent of wall-clock ordering. The operator can also start an
-individual review directly.
+and any repair lock durably, independent of wall-clock ordering. If that turn
+later addresses a finding, settling the finding restores the previous budget
+and re-applies the repair lock in the same transaction. Recording a repair lock
+when a declared review-fix turn starts costs one commit (~8 KB WAL, about
+0.82 MB/day at 100 repairs/day); repeated repair turns while already locked
+write nothing. The operator can also start an individual review directly.
 
 ## Import and the queue
 
@@ -170,8 +203,19 @@ calling `record_review` with its source key explicitly enrolls it again,
 preserving its finding ids and outcomes. No historical finding is declared
 fixed or declined by this correction.
 
-Structured reviews with no findings are handled immediately. Unstructured
-output that cannot be parsed remains open for explicit inspection and handling.
+A valid structured report with an empty findings array is handled immediately.
+When JSON parsing or finding validation fails, PwrAgent reads individually
+delimited findings from the original text and validates each one. A **Partial
+review** lists the verified findings for action and keeps the overall verdict
+inconclusive. If only a location is damaged, the transcript preserves the
+finding's title and body with **Invalid line location**. If a string or item
+boundary becomes ambiguous, recovery stops there. A report with no recoverable
+evidence shows **Review failed** and creates no queue card.
+On replay, the full artifact can repair an untouched empty automatic card from
+an older build. The repair takes one commit (about 8 KB of WAL in the measured
+example, or 0.82 MB for 100 repairs in a day). Subsequent reads reuse the
+recovered finding IDs without writing.
+Plain-text reviews remain available for inspection and handling.
 Archiving a thread dismisses its open reviews with a recorded system reason.
 
 The renderer's `ThreadTodosPanel` accepts a `ThreadTodoFilter` through its
@@ -361,7 +405,9 @@ the owner's memory, so a viewer never infers them.
   setting and later reviews keep their own choice.
 - **Run.** The review card shows a line under its head for the fix turn:
   **Auto-fixing** while the turn runs, **Auto-fix queued** while it waits
-  behind a running turn, and **Auto-fix left N open** when the turn ends
+  behind a running turn, **Auto-fix waiting** with the owner's reason while
+  a stack hold, such as a lower PR layer, keeps the send back, and
+  **Auto-fix left N open** when the turn ends
   with findings still open. A cancelled fix turn shows nothing. When the
   send fails or the queue refuses the turn, the line says **Auto-fix could
   not start** with the reason. The failure goes away once an agent or the

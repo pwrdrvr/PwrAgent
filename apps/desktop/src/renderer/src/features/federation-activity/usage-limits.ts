@@ -18,6 +18,12 @@ export type LimitPoint = {
   expires?: boolean;
 };
 
+type LimitSample = LimitPoint & { planType?: string; unconfirmedPlan?: true };
+type OwnedLimitObservation = UsageLimitObservation & { owner: string };
+type LimitCandidate = { observation: OwnedLimitObservation; reading: UsageLimitReading; point: LimitSample };
+type LimitHistory = { reading: UsageLimitReading; points: LimitSample[]; maxResetAt?: number;
+  planType?: string; changedPlan?: true };
+
 /** The ledger provider a reading describes; older owners reported OpenAI's (Codex) only. */
 export const limitProvider = (observation: Pick<UsageLimitObservation, "provider">) => observation.provider ?? "openai";
 
@@ -39,7 +45,7 @@ export type LimitSeries = {
   latest: LimitPoint;
   /** When the current window began, from the newest reset evidence. */
   windowStart?: number;
-  /** Average percent per hour since `windowStart`; usage is zero at a reset. */
+  /** Average percentage points per hour using the current window and allowance. */
   pacePerHour?: number;
 };
 
@@ -93,25 +99,35 @@ function minPaceSpan(windowMinutes: number | undefined): number {
   return Math.max(MIN_PACE_SPAN, Math.min(MIN_LONG_WINDOW_PACE_SPAN, (windowMinutes * 60_000) / 10));
 }
 
-/**
- * Deterministic total order for two observations of the same series stamped
- * with the same `observedAt` (e.g. two federated owners relaying at once):
- * prefer the later window, then the higher usage within the same window.
- */
-function preferSimultaneousPoint(current: LimitPoint, candidate: LimitPoint, toleranceMs: number): boolean {
-  if (current.resetAt !== undefined && candidate.resetAt !== undefined) {
-    if (candidate.resetAt > current.resetAt + toleranceMs) return true;
-    if (current.resetAt > candidate.resetAt + toleranceMs) return false;
-  } else if (candidate.resetAt !== undefined) {
-    return true;
-  } else if (current.resetAt !== undefined) {
-    return false;
-  }
+/** Prefer greater usage for simultaneous observations within the same window. */
+function preferSimultaneousPoint(current: LimitSample, candidate: LimitSample): boolean {
   if (candidate.usedPercent !== current.usedPercent) return candidate.usedPercent > current.usedPercent;
   const candidateHasCounts = candidate.used !== undefined && candidate.limit !== undefined;
   const currentHasCounts = current.used !== undefined && current.limit !== undefined;
   if (candidateHasCounts !== currentHasCounts) return candidateHasCounts;
-  return (candidate.resetAt ?? 0) > (current.resetAt ?? 0);
+  if (candidate.resetAt !== current.resetAt) return (candidate.resetAt ?? 0) > (current.resetAt ?? 0);
+  return (candidate.planType ?? "") < (current.planType ?? "");
+}
+
+function selectTimestampReading(provider: string, windowMinutes: number | undefined, group: LimitCandidate[]): LimitCandidate {
+  if (group.length === 1) return group[0];
+  const labelled = group.filter(({ point }) => point.planType !== undefined);
+  const eligible = labelled.length ? labelled : group;
+  let latestDeadline = -Infinity;
+  let shortestWindow = Infinity;
+  for (const { reading, point } of eligible) {
+    latestDeadline = Math.max(latestDeadline, point.resetAt ?? -Infinity);
+    shortestWindow = Math.min(shortestWindow, reading.windowMinutes ?? Infinity);
+  }
+  const tolerance = resetWindowToleranceMs(provider, windowMinutes ?? (shortestWindow < Infinity ? shortestWindow : undefined));
+  let best: LimitCandidate | undefined;
+  for (const candidate of eligible) {
+    // Anchor jitter tolerance to the newest deadline. Comparing deadlines
+    // pairwise can make the winner depend on a third relay's position.
+    if ((candidate.point.resetAt ?? -Infinity) < latestDeadline - tolerance) continue;
+    if (!best || preferSimultaneousPoint(best.point, candidate.point)) best = candidate;
+  }
+  return best!;
 }
 
 function isScheduledReset(
@@ -130,10 +146,25 @@ function isScheduledReset(
 const seriesKey = (limit: UsageLimitReading) =>
   JSON.stringify([limit.windowKey ?? "", limit.limitId ?? "", limit.windowKey ? "" : limit.name]);
 
+/**
+ * Each account's series by key, built on first lookup. Every limit row looks
+ * its series up, and the pace read filters series by the current limits, so
+ * a scan per lookup made one render quadratic in the account's limits. An
+ * account's `series` array is never mutated after it is built.
+ */
+const seriesByKey = new WeakMap<readonly LimitSeries[], ReadonlyMap<string, LimitSeries>>();
+
 /** The recorded series for one current limit reading, if the account has one. */
 export function limitSeriesFor(account: LimitAccount | undefined, limit: UsageLimitReading): LimitSeries | undefined {
-  const key = seriesKey(limit);
-  return account?.series.find((series) => series.key === key);
+  if (!account) return undefined;
+  let index = seriesByKey.get(account.series);
+  if (!index) {
+    const built = new Map<string, LimitSeries>();
+    // The first series with a key wins, as a scan would find it.
+    for (const series of account.series) if (!built.has(series.key)) built.set(series.key, series);
+    seriesByKey.set(account.series, index = built);
+  }
+  return index.get(seriesKey(limit));
 }
 
 /**
@@ -141,8 +172,8 @@ export function limitSeriesFor(account: LimitAccount | undefined, limit: UsageLi
  * accounts. Readings without an account key stay with their own owner.
  */
 export function buildLimitAccounts(sources: LimitSource[]): LimitAccount[] {
-  const accounts = new Map<string, { provider: string; accountKey?: string; planType?: string; owners: Map<string, string>;
-    observations: Array<UsageLimitObservation & { owner: string }> }>();
+  const accounts = new Map<string, { provider: string; accountKey?: string; owners: Map<string, string>;
+    observations: OwnedLimitObservation[] }>();
   for (const source of sources) {
     const ownerKey = federationTargetKey(source.target);
     const current = source.current === undefined ? [] : Array.isArray(source.current) ? source.current : [source.current];
@@ -154,56 +185,78 @@ export function buildLimitAccounts(sources: LimitSource[]): LimitAccount[] {
       let account = accounts.get(key);
       if (!account) accounts.set(key, account = { provider, accountKey: observation.accountKey, owners: new Map(), observations: [] });
       account.owners.set(ownerKey, source.owner);
-      account.planType ??= observation.planType;
       account.observations.push({ ...observation, owner: source.owner });
     }
   }
   return [...accounts.entries()].map(([key, account]) => {
     const observations = account.observations.sort((a, b) => a.observedAt - b.observedAt);
-    const newest = observations.at(-1)!;
-    const byLimit = new Map<string, { reading: UsageLimitReading; points: LimitPoint[]; maxResetAt?: number }>();
+    const byLimit = new Map<string, LimitHistory>();
+    const candidates = new Map<string, LimitCandidate[]>();
+    let newest: OwnedLimitObservation | undefined;
+    let planType: string | undefined;
     let credits: LimitAccount["credits"];
-    for (const observation of observations) {
-      for (const limit of observation.limits) {
-        if (limit.windowKey === "credits") {
-          credits = { hasCredits: limit.hasCredits, unlimited: limit.unlimited };
-          continue;
-        }
-        if (limit.usedPercent === undefined) continue;
-        const id = seriesKey(limit);
-        let entry = byLimit.get(id);
-        if (!entry) byLimit.set(id, entry = { reading: limit, points: [] });
-        const toleranceMs = resetWindowToleranceMs(account.provider, limit.windowMinutes ?? entry.reading.windowMinutes);
-        const point: LimitPoint = {
-          at: observation.observedAt, usedPercent: limit.usedPercent, used: limit.used, limit: limit.limit,
-          resetAt: limit.resetAt, ...limit.expires ? { expires: true } : {},
-        };
-        // Ignore stale relays from a window already superseded by a later resetAt.
-        if (point.resetAt !== undefined && entry.maxResetAt !== undefined
-          && point.resetAt < entry.maxResetAt - toleranceMs) {
-          continue;
-        }
-        const last = entry.points.at(-1);
-        // Several owners can relay the same account reading at the same timestamp.
-        if (last && last.at === point.at) {
-          if (preferSimultaneousPoint(last, point, toleranceMs)) {
-            entry.points[entry.points.length - 1] = point;
-            entry.reading = limit;
+    for (let index = 0; index < observations.length;) {
+      const observedAt = observations[index].observedAt;
+      do {
+        const observation = observations[index++];
+        const reportedPlan = observation.planType || undefined;
+        for (const limit of observation.limits) {
+          if (limit.windowKey === "credits") {
+            credits = { hasCredits: limit.hasCredits, unlimited: limit.unlimited };
+            continue;
           }
-        } else {
-          entry.points.push(point);
-          entry.reading = limit;
+          if (limit.usedPercent === undefined) continue;
+          const id = seriesKey(limit);
+          const entry = byLimit.get(id);
+          const tolerance = resetWindowToleranceMs(account.provider, limit.windowMinutes ?? entry?.reading.windowMinutes);
+          const changedPlan = reportedPlan !== undefined && entry?.planType !== undefined && reportedPlan !== entry.planType;
+          const priorDeadline = entry?.maxResetAt;
+          const deadline = limit.resetAt;
+          // A plan can move the reset earlier, but a superseded deadline
+          // that already passed cannot describe the current allowance.
+          if (deadline !== undefined && priorDeadline !== undefined && deadline < priorDeadline
+            && (deadline <= observedAt || (!changedPlan && deadline < priorDeadline - tolerance))) continue;
+          const point: LimitSample = {
+            at: observedAt, usedPercent: limit.usedPercent, used: limit.used, limit: limit.limit,
+            resetAt: deadline, ...limit.expires ? { expires: true } : {},
+            ...reportedPlan ? { planType: reportedPlan } : {},
+            ...entry?.changedPlan && !reportedPlan ? { unconfirmedPlan: true } : {},
+          };
+          const candidate = { observation, reading: limit, point };
+          const group = candidates.get(id);
+          if (group) group.push(candidate);
+          else candidates.set(id, [candidate]);
         }
-        const accepted = entry.points.at(-1)!;
-        if (accepted.resetAt !== undefined
-          && (entry.maxResetAt === undefined || accepted.resetAt > entry.maxResetAt)) {
-          entry.maxResetAt = accepted.resetAt;
+      } while (observations[index]?.observedAt === observedAt);
+
+      // Commit one reading per bucket after all peers at this timestamp
+      // have been compared against the preceding bucket state.
+      for (const [id, group] of candidates) {
+        let entry = byLimit.get(id);
+        const { observation, reading, point } = selectTimestampReading(account.provider, entry?.reading.windowMinutes, group);
+        if (!entry) byLimit.set(id, entry = { reading, points: [] });
+        entry.points.push(point);
+        // Keep unlabelled observations after a plan change for the chart,
+        // without letting them set the active plan or reset schedule.
+        if (point.unconfirmedPlan) continue;
+        const changedPlan = point.planType !== undefined && entry.planType !== undefined && point.planType !== entry.planType;
+        entry.reading = reading;
+        entry.planType = point.planType ?? entry.planType;
+        if (changedPlan) entry.changedPlan = true;
+        if (changedPlan || (point.resetAt !== undefined
+          && (entry.maxResetAt === undefined || point.resetAt > entry.maxResetAt))) {
+          entry.maxResetAt = point.resetAt;
         }
+        newest = observation;
+        planType = point.planType ?? planType;
       }
+      candidates.clear();
     }
+    newest ??= observations.at(-1)!;
+    if (byLimit.size === 0) planType = observations.findLast((observation) => observation.planType)?.planType;
     const series = [...byLimit.entries()].map(([id, { reading, points }]) => describeSeries(account.provider, id, reading, points))
       .sort(compareSeriesOrder);
-    return { key, provider: account.provider, accountKey: account.accountKey, planType: account.planType,
+    return { key, provider: account.provider, accountKey: account.accountKey, planType,
       owners: [...new Set(account.owners.values())], ownerKeys: [...account.owners.keys()], observedAt: newest.observedAt,
       observedBy: newest.owner, series, credits };
   }).sort((a, b) => b.observedAt - a.observedAt);
@@ -252,32 +305,39 @@ type ResetDetail = LimitReset & {
   observedUsedPercent: number;
 };
 
-function describeSeries(provider: string, key: string, reading: UsageLimitReading, points: LimitPoint[]): LimitSeries {
+function describeSeries(provider: string, key: string, reading: UsageLimitReading, points: LimitSample[]): LimitSeries {
   const windowMs = reading.windowMinutes ? reading.windowMinutes * 60_000 : undefined;
   const windowToleranceMs = resetWindowToleranceMs(provider, reading.windowMinutes);
   const resetDetails: ResetDetail[] = [];
+  let previous = points[0];
+  let lastPlan = previous.planType;
+  let planBaseline: LimitPoint | undefined;
   for (let index = 1; index < points.length; index += 1) {
-    const before = points[index - 1];
     const after = points[index];
-    const dropped = limitUsageDropped(before.usedPercent, after.usedPercent);
+    if (after.unconfirmedPlan) continue;
+    const changedPlan = after.planType !== undefined && lastPlan !== undefined && after.planType !== lastPlan;
+    const before = previous;
+    previous = after;
+    lastPlan = after.planType ?? lastPlan;
+    const dropped = !changedPlan && limitUsageDropped(before.usedPercent, after.usedPercent);
     const elapsed = before.resetAt !== undefined && before.resetAt <= after.at;
-    const deadlineAdvanced = before.resetAt !== undefined && after.resetAt !== undefined
-      && after.resetAt > before.resetAt + windowToleranceMs;
-    // A window whose deadline advanced still reset even if usage was low before
-    // the reset or filled back up past its old level.
-    if (!dropped && !deadlineAdvanced) {
-      continue;
-    }
+    const deadlineChanged = before.resetAt !== undefined && after.resetAt !== undefined
+      && (after.resetAt > before.resetAt + windowToleranceMs
+        || (changedPlan && after.resetAt < before.resetAt - windowToleranceMs));
     // A moved schedule says when the new window began, even if the old
     // deadline has now passed. That obsolete deadline can fall inside the
     // current window; treating it as the reset would charge all current usage
     // to the time since that deadline instead of the whole current window.
     const movedSchedule = after.resetAt !== undefined && windowMs !== undefined
-      && (before.resetAt === undefined || deadlineAdvanced);
+      && (before.resetAt === undefined || deadlineChanged);
     const began = movedSchedule ? after.resetAt! - windowMs! : undefined;
     const beganInGap = began !== undefined && began > before.at && began <= after.at;
+    // Percentages on opposite sides of a plan change can have different allowances.
+    // Use the first reading on the new plan unless its schedule shows a fresh window.
+    if (changedPlan) planBaseline = beganInGap ? undefined : after;
+    if (!dropped && !deadlineChanged && !(changedPlan && beganInGap)) continue;
     const beganFuture = began !== undefined && began > after.at;
-    const elapsedIntoNewWindow = elapsed && (after.resetAt === undefined || deadlineAdvanced);
+    const elapsedIntoNewWindow = elapsed && (after.resetAt === undefined || deadlineChanged);
     const at = beganInGap ? began
       : elapsedIntoNewWindow && !beganFuture ? before.resetAt! : after.at;
     const zeroAtStart = beganInGap || (elapsedIntoNewWindow && !beganFuture);
@@ -296,7 +356,7 @@ function describeSeries(provider: string, key: string, reading: UsageLimitReadin
     });
   }
   const resets: LimitReset[] = resetDetails.map(({ at, kind, after, before }) => ({ at, kind, after, before }));
-  const latest = points.at(-1)!;
+  const latest = previous;
   const lastReset = resetDetails.at(-1);
   // The provider's schedule says when this window began; a later reset we saw
   // happen wins, since usage restarts at any reset. A mid-window reset/credit
@@ -322,22 +382,15 @@ function describeSeries(provider: string, key: string, reading: UsageLimitReadin
   }
   const minSpan = minPaceSpan(reading.windowMinutes);
   let pacePerHour: number | undefined;
-  if (windowStart !== undefined) {
-    const span = latest.at - windowStart;
-    const deltaUsed = Math.max(0, latest.usedPercent - baselineUsed);
+  // A later quota reset gives us a new baseline within the same plan.
+  const planFloor = planBaseline && (resetStart === undefined || resetStart <= planBaseline.at) ? planBaseline : undefined;
+  const first = planFloor ?? (windowStart === undefined ? points[0] : undefined);
+  const paceStart = first?.at ?? windowStart;
+  if (paceStart !== undefined) {
+    const span = latest.at - paceStart;
+    const deltaUsed = Math.max(0, latest.usedPercent - (first?.usedPercent ?? baselineUsed));
     if (span >= minSpan && deltaUsed >= MIN_PACE_USAGE_PERCENT) {
       pacePerHour = deltaUsed / (span / HOUR);
-    }
-  } else {
-    // No known start (no window length and no observed reset): fall back to
-    // the slope across this window's readings.
-    const first = points[0];
-    if (first) {
-      const span = latest.at - first.at;
-      const deltaUsed = Math.max(0, latest.usedPercent - first.usedPercent);
-      if (span >= minSpan && deltaUsed >= MIN_PACE_USAGE_PERCENT) {
-        pacePerHour = deltaUsed / (span / HOUR);
-      }
     }
   }
   return { key, name: reading.name, limitId: reading.limitId, windowKey: reading.windowKey, windowMinutes: reading.windowMinutes,
@@ -345,9 +398,18 @@ function describeSeries(provider: string, key: string, reading: UsageLimitReadin
     latest, windowStart, pacePerHour };
 }
 
+/** Each account's "since reset" series, chosen once: every limit row asks. */
+const sinceResetByAccount = new WeakMap<readonly LimitSeries[], { series: LimitSeries | undefined }>();
+
 /** The limit a "since reset" window follows: the longest one the account has. */
 export function sinceResetSeries(account: LimitAccount | undefined): LimitSeries | undefined {
   if (!account) return undefined;
+  let chosen = sinceResetByAccount.get(account.series);
+  if (!chosen) sinceResetByAccount.set(account.series, chosen = { series: chooseSinceResetSeries(account) });
+  return chosen.series;
+}
+
+function chooseSinceResetSeries(account: LimitAccount): LimitSeries | undefined {
   return account.series.find((series) => series.windowKey === "individual")
     ?? account.series.find((series) => series.windowKey === "secondary")
     ?? account.series.find((series) => series.limitId === CLAUDE_WEEKLY_LIMIT_ID)

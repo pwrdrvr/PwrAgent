@@ -199,4 +199,36 @@ describe("ThreadView launchpad connections dock", () => {
       within(group).queryByRole("button", { name: "Move to sidebar" }),
     ).not.toBeInTheDocument();
   });
+
+  it("honors launchpadConnectionsDefaultTab when the dock resolves after mount", async () => {
+    const view = renderLaunchpad({
+      launchpadConnectionsDock: "pending",
+      onLaunchpadConnectionsDockChange: vi.fn(),
+    });
+    expect(screen.queryByRole("tab", { name: "Connections" })).not.toBeInTheDocument();
+
+    view.rerender(launchpadView({
+      launchpadConnectionsDock: "sidebar",
+      launchpadConnectionsDefaultTab: "providers",
+      onLaunchpadConnectionsDockChange: vi.fn(),
+    }));
+    expect(screen.getByRole("tab", { name: "AI provider info" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: "Connections" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+
+    // Explicit user click still overrides the default tab.
+    fireEvent.click(screen.getByRole("tab", { name: "Connections" }));
+    expect(screen.getByRole("tab", { name: "Connections" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      await screen.findByRole("button", { name: "Update PwrSnap" }),
+    ).toBeInTheDocument();
+  });
 });

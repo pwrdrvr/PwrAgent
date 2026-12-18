@@ -5,6 +5,7 @@ import {
   waitForCondition,
   createOverlayStoreMock,
   MockBackendClient,
+  mockArchiveWorktreePresence,
   createAcpAgentStoreMock,
   createAcpSessionStoreMock,
   createKimiAgentRecord,
@@ -12,8 +13,8 @@ import {
   answerAcpSessionCancel,
   emitCompletedTurn,
   discoverCodexBackendForTest,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import fc from "fast-check";
 import type { ClaudeBackend } from "../claude/claude-backend";
 import {
@@ -39,8 +40,43 @@ import { buildCodexFastModeMismatchNotificationParams, getCodexFastModeMismatchW
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import * as desktopOverlayStore from "../storage/desktop-overlay-store";
+import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
 
 describe("DesktopBackendRegistry", () => {
+  it("keeps an explicit Claude downgrade authoritative over its remembered Full Access listing", async () => {
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore,
+      claudeBackendOptions: { inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }) },
+    });
+    const claude = registry["claudeBackend"];
+    let applied: ThreadExecutionMode = "full-access";
+    vi.spyOn(claude, "executionMode").mockImplementation(async () => applied);
+    vi.spyOn(claude, "setExecutionMode").mockImplementation(async (_id, mode) => { applied = mode; });
+    vi.spyOn(claude, "listThreads").mockResolvedValue([{
+      id: "fixture-claude", source: "claude", title: "Fixture", titleSource: "explicit", linkedDirectories: [], executionMode: "full-access",
+    }]);
+    const read = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore")
+      .mockReturnValue(overlayStore as unknown as ReturnType<typeof desktopOverlayStore.getDesktopOverlayStore>);
+    const identity = { backend: "claude" as const, threadId: "fixture-claude" };
+    try {
+      await registry.listThreads({ backend: "claude" });
+      for (const mode of ["default", "full-access", "default"] as const) {
+        await registry.setThreadExecutionMode({ ...identity, executionMode: mode });
+        // Mode updates invalidate the list cache, but the independently retained
+        // summary is still the old listing. It cannot overrule the user's pick.
+        expect(registry.getCachedThreadSummary(identity)?.executionMode).toBe("full-access");
+        expect((await overlayStore.getThreadOverlayState(identity))?.executionMode).toBe(mode);
+        const admission = await new DesktopMessagingBackendBridge(registry).getThreadAdmissionState(identity);
+        expect(admission.thread?.executionMode).toBe(mode);
+      }
+    } finally {
+      read.mockRestore();
+      await registry.close();
+    }
+  });
+
   it.each([false, true])("only attaches a skill profile after its snapshot is saved (write fails: %s)", async (writeFails) => {
     const profile = { id: "deploy", name: "Deploy", hiddenSkills: ["publish"] };
     const snapshot = { profileId: profile.id, profileName: profile.name, hiddenSkills: profile.hiddenSkills };
@@ -408,6 +444,7 @@ describe("DesktopBackendRegistry", () => {
     const sessionId = "kimi-session-1";
 
     function createThinkingRegistry(params: {
+      catalogDefault?: string;
       recorded: { model: string; thinking: string };
       offersThoughtLevel?: (sessionId: string, level: string) => boolean;
     }) {
@@ -425,7 +462,7 @@ describe("DesktopBackendRegistry", () => {
               label: "Model",
               type: "select",
               category: "model",
-              currentValue: params.recorded.model,
+              currentValue: params.catalogDefault ?? params.recorded.model,
               values: [{ value: k27 }, { value: k3 }],
             },
             {
@@ -443,7 +480,7 @@ describe("DesktopBackendRegistry", () => {
             },
           ],
           models: {
-            currentModelId: params.recorded.model,
+            currentModelId: params.catalogDefault ?? params.recorded.model,
             availableModels: [
               { id: k27, label: "K2.7 Coding", supportsReasoning: false },
               {
@@ -468,8 +505,9 @@ describe("DesktopBackendRegistry", () => {
             executionMode: "default",
             status: "idle",
             acpRuntime: {
+              currentModelId: params.recorded.model,
               configValues: {
-                model: params.recorded.model,
+                ...(params.catalogDefault ? {} : { model: params.recorded.model }),
                 thinking: params.recorded.thinking,
               },
               reasoningEffort: params.recorded.thinking,
@@ -479,6 +517,24 @@ describe("DesktopBackendRegistry", () => {
         ],
       });
     }
+
+    it("keeps the active ACP session model on an effort-only edit without an overlay", async () => {
+      const { acpBackendId, acpClient, registry } = createThinkingRegistry({
+        catalogDefault: k27,
+        recorded: { model: k3, thinking: "high" },
+      });
+      try {
+        const applied = await registry.setThreadModelSettings({
+          backend: acpBackendId, threadId: sessionId, reasoningEffort: "max",
+        });
+        expect(applied).toMatchObject({ model: k3, reasoningEffort: "max" });
+        expect(acpClient.setRuntimeOption).toHaveBeenCalledExactlyOnceWith({
+          sessionId, source: "model", optionId: "model", value: k3, reasoningEffort: "max",
+        });
+      } finally {
+        await registry.close();
+      }
+    });
 
     async function runTurns(
       registry: DesktopBackendRegistry,
@@ -713,10 +769,11 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it.each(["kimi", "grok"])("uses the native %s permission selector without legacy slash commands", async (registryId) => {
+  it("uses the native kimi permission selector without legacy slash commands", async () => {
+    const registryId = "kimi";
     const sessions: AcpSessionMetadata[] = [];
     const acpBackendId = `acp:${registryId}` as AcpBackendId;
-    const optionId = registryId === "grok" ? "permission_mode" : "approval-mode";
+    const optionId = "approval-mode";
     const sendControlPrompt = vi.fn(async () => ({ text: "" }));
     const acpClient = {
       initialize: vi.fn(async () => undefined),
@@ -749,7 +806,7 @@ describe("DesktopBackendRegistry", () => {
       setRuntimeOption: vi.fn(
         async (): Promise<BackendAcpSessionRuntimeState> => ({
           configValues: { [optionId]: "yolo" },
-          currentModeId: registryId === "grok" ? "default" : "yolo",
+          currentModeId: "yolo",
           updatedAt: 2000,
         }),
       ),
@@ -856,7 +913,7 @@ describe("DesktopBackendRegistry", () => {
 
     acpClient.setRuntimeOption.mockResolvedValueOnce({
       configValues: { [optionId]: "auto" },
-      currentModeId: registryId === "grok" ? "default" : "auto",
+      currentModeId: "auto",
       updatedAt: 3000,
     });
     await registry.setAcpSessionRuntimeOption({
@@ -867,7 +924,7 @@ describe("DesktopBackendRegistry", () => {
       value: "auto",
     });
     expect(sendControlPrompt).not.toHaveBeenCalled();
-    expect(sessions[0]?.acpRuntime?.currentModeId).toBe(registryId === "grok" ? "default" : "auto");
+    expect(sessions[0]?.acpRuntime?.currentModeId).toBe("auto");
     expect(sessions[0]?.acpRuntime?.configValues?.[optionId]).toBe("auto");
     await expect(
       overlayStore.getThreadOverlayState({
@@ -962,13 +1019,13 @@ describe("DesktopBackendRegistry", () => {
   it.each([
     { sessionPermission: "auto", recorded: "default" },
     { sessionPermission: "yolo", recorded: "full-access" },
-  ] as const)("records $recorded when a Grok Full Access start applies $sessionPermission", async ({ sessionPermission, recorded }) => {
-    const backend = "acp:grok" as AcpBackendId;
+  ] as const)("records $recorded when a Kimi Full Access start applies $sessionPermission", async ({ sessionPermission, recorded }) => {
+    const backend = "acp:kimi" as AcpBackendId;
     const runtimeCapabilities: BackendAcpRuntimeCapabilities = {
       schemaVersion: 1,
       status: "discovered",
       configOptions: [{
-        id: "permission_mode",
+        id: "approval-mode",
         label: "Permissions",
         category: "mode",
         type: "select",
@@ -984,11 +1041,7 @@ describe("DesktopBackendRegistry", () => {
     const { registry, acpClient } = createKimiAcpRegistry({
       acpBackendId: backend,
       sessions,
-      installedAgent: {
-        ...createKimiAgentRecord(backend, runtimeCapabilities),
-        registryId: "grok",
-        name: "Grok",
-      },
+      installedAgent: createKimiAgentRecord(backend, runtimeCapabilities),
     });
     // The client records the permission the session applied: `auto` when
     // the new session's own reply lists no `yolo`.
@@ -996,7 +1049,7 @@ describe("DesktopBackendRegistry", () => {
       const session = sessions.find((candidate) => candidate.sessionId === params.sessionId)!;
       session.acpRuntime = {
         ...session.acpRuntime,
-        configValues: { ...session.acpRuntime?.configValues, permission_mode: sessionPermission },
+        configValues: { ...session.acpRuntime?.configValues, "approval-mode": sessionPermission },
         updatedAt: 1001,
       };
       return session.acpRuntime;
@@ -1005,28 +1058,27 @@ describe("DesktopBackendRegistry", () => {
       backend,
       cwd: "/repo/project",
       executionMode: "full-access",
-      acpRuntime: { configValues: { permission_mode: "yolo" }, updatedAt: 1000 },
+      acpRuntime: { configValues: { "approval-mode": "yolo" }, updatedAt: 1000 },
     });
     expect(response.executionMode).toBe(recorded);
     expect(sessions[0]?.executionMode).toBe(recorded);
     await registry.close();
   });
 
-  it.each([false, true])("runs Grok slash permission controls with planning modes advertised=%s", async (planningModes) => {
-    // Regression test for the Grok-ACP Full Access bug: creating a Grok
-    // thread with executionMode="full-access" must persist that mode to
-    // session metadata AND surface it via listThreads, so the chip and
-    // composer dropdown both read "Full Access" right after thread
-    // creation. The slash command itself is fire-and-forget — Grok
-    // returns no text confirmation, unlike Kimi's /yolo — so we trust a
-    // clean resolve from sendControlPrompt.
+  it.each([false, true])("runs Grok multi-slot permission controls with planning modes advertised=%s", async (planningModes) => {
+    // Creating a Grok thread with executionMode="full-access" launches the
+    // dedicated --always-approve slot, persists "full-access" to session
+    // metadata, surfaces it via listThreads, and switches back to "default"
+    // via session/close + session/load without legacy slash control prompts.
     const sessions: AcpSessionMetadata[] = [];
     const acpBackendId = "acp:grok" as AcpBackendId;
-    const sendControlPrompt = vi
-      .fn(async () => ({ text: "" }));
-    const acpClient = {
+    const sendControlPrompt = vi.fn(async () => ({ text: "" }));
+    const createdSlots: Array<{ args: string[]; mode?: string }> = [];
+    const makeSlotClient = (slotMode: "default" | "auto" | "full-access") => ({
       initialize: vi.fn(async () => undefined),
       dispose: vi.fn(),
+      supportsSessionLoad: () => true,
+      closeSessionForTransfer: vi.fn(async () => undefined),
       startSession: vi.fn(async (params: {
         cwd?: string;
         executionMode: "default" | "auto" | "full-access";
@@ -1038,11 +1090,7 @@ describe("DesktopBackendRegistry", () => {
           cwd: params.cwd,
           createdAt: 1000,
           updatedAt: 1000,
-          // Slash-controlled backends start the agent in "default" and
-          // immediately flip via the slash command — so the seed mode
-          // here is whatever startAcpSession passes, NOT the
-          // user-requested target.
-          executionMode: params.executionMode,
+          executionMode: slotMode,
           ...(planningModes ? { acpRuntime: { currentModeId: "plan", updatedAt: 1000 } } : {}),
           status: "idle",
         };
@@ -1056,12 +1104,18 @@ describe("DesktopBackendRegistry", () => {
       })),
       sendControlPrompt,
       ensureSession: vi.fn(async () => undefined),
-      loadSession: vi.fn(async (): Promise<AppServerThreadReplay> => ({
-        entries: [],
-        messages: [],
-        pagination: { supportsPagination: false, hasPreviousPage: false },
-        threadStatus: "idle",
-      })),
+      loadSession: vi.fn(async (metadata: AcpSessionMetadata): Promise<AppServerThreadReplay> => {
+        const existing = sessions.find((candidate) => candidate.sessionId === metadata.sessionId);
+        if (existing) {
+          existing.executionMode = slotMode;
+        }
+        return {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+          threadStatus: "idle",
+        };
+      }),
       refreshSession: vi.fn(async () => undefined),
       cancelSession: vi.fn(),
       readReplay: vi.fn((): AppServerThreadReplay => ({
@@ -1070,7 +1124,7 @@ describe("DesktopBackendRegistry", () => {
         pagination: { supportsPagination: false, hasPreviousPage: false },
         threadStatus: "idle",
       })),
-    };
+    });
     const overlayStore = createOverlayStoreMock();
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ threads: [] }),
@@ -1080,7 +1134,7 @@ describe("DesktopBackendRegistry", () => {
           backendId: acpBackendId,
           registryId: "grok",
           name: "Grok",
-          version: "0.2.3",
+          version: "1.0.92",
           ...(planningModes ? {
             runtimeCapabilities: {
               schemaVersion: 1 as const,
@@ -1110,7 +1164,16 @@ describe("DesktopBackendRegistry", () => {
         },
       ]),
       acpSessionStore: createAcpSessionStoreMock(sessions),
-      createAcpClient: () => acpClient,
+      createAcpClient: (agent) => {
+        const args = [...(agent.launchDescriptor?.args ?? [])];
+        const mode = args.includes("--always-approve")
+          ? "full-access"
+          : args.includes("auto")
+            ? "auto"
+            : "default";
+        createdSlots.push({ args, mode });
+        return makeSlotClient(mode);
+      },
     });
 
     const backends = await registry.listBackends({ includeUnavailable: true });
@@ -1118,6 +1181,7 @@ describe("DesktopBackendRegistry", () => {
       .toMatchObject({
         executionModes: [
           { mode: "default", available: true },
+          { mode: "auto", available: true },
           { mode: "full-access", available: true },
         ],
       });
@@ -1133,24 +1197,15 @@ describe("DesktopBackendRegistry", () => {
       executionMode: "full-access",
     });
 
-    expect(sendControlPrompt).toHaveBeenCalledWith({
-      sessionId: "grok-session-1",
-      prompt: "/always-approve on",
+    expect(sendControlPrompt).not.toHaveBeenCalled();
+    expect(createdSlots).toContainEqual({
+      args: ["agent", "--always-approve", "stdio"],
+      mode: "full-access",
     });
     expect(sessions[0]?.executionMode).toBe("full-access");
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: acpBackendId,
-        threadId: "grok-session-1",
-      }),
-    ).resolves.toMatchObject({
-      executionMode: "full-access",
-    });
 
-    // This is the assertion the user-reported bug fails on: listThreads
-    // must surface the just-applied "full-access" mode so the renderer
-    // chip + composer dropdown both reflect the user's choice the moment
-    // the thread opens.
+    // listThreads must surface the just-applied "full-access" mode so the
+    // renderer chip + composer dropdown both reflect the user's choice.
     const threads = await registry.listThreads({ backend: acpBackendId });
     const thread = threads.find(
       (candidate) => candidate.id === "grok-session-1",
@@ -1167,10 +1222,6 @@ describe("DesktopBackendRegistry", () => {
         value: "default",
       });
       expect(sessions[0]?.executionMode).toBe("full-access");
-      await expect(overlayStore.getThreadOverlayState({
-        backend: acpBackendId,
-        threadId: "grok-session-1",
-      })).resolves.toMatchObject({ executionMode: "full-access" });
     }
 
     const permissionEvents: AgentEvent[] = [];
@@ -1200,7 +1251,6 @@ describe("DesktopBackendRegistry", () => {
     ).resolves.toEqual({ decision: "approve" });
     expect(permissionEvents).toEqual([]);
 
-    sendControlPrompt.mockClear();
     await expect(
       registry.setThreadExecutionMode({
         backend: acpBackendId,
@@ -1212,9 +1262,10 @@ describe("DesktopBackendRegistry", () => {
       threadId: "grok-session-1",
       executionMode: "default",
     });
-    expect(sendControlPrompt).toHaveBeenCalledWith({
-      sessionId: "grok-session-1",
-      prompt: "/always-approve off",
+    expect(sendControlPrompt).not.toHaveBeenCalled();
+    expect(createdSlots).toContainEqual({
+      args: ["--permission-mode", "default", "agent", "stdio"],
+      mode: "default",
     });
     expect(sessions[0]?.executionMode).toBe("default");
     await expect(
@@ -2287,6 +2338,37 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("an effort-only mutation keeps an external Codex thread on its actual model", async () => {
+    const model = "gpt-6.3-astra";
+    const other = "gpt-6.1-terra";
+    const thread = { backend: "codex" as const, threadId: "external" };
+    const overlayStore = createOverlayStoreMock();
+    const codexClient = new MockBackendClient({
+      models: [
+        { id: other, current: true, reasoningEfforts: ["medium"], supportsReasoning: true },
+        { id: model, reasoningEfforts: ["high", "persistent"], supportsReasoning: true },
+      ],
+    });
+    const read = vi.fn(async () => ({ model, reasoningEffort: "high" }));
+    Object.assign(codexClient, { readThreadModelSettings: read });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    try {
+      await expect(registry.setThreadModelSettings({ ...thread, reasoningEffort: "persistent" }))
+        .resolves.toMatchObject({ model, reasoningEffort: "persistent" });
+      await expect(registry.setThreadModelSettings({ ...thread, model: other }))
+        .resolves.toMatchObject({ model: other, reasoningEffort: "medium" });
+      await expect(registry.setThreadModelSettings({ ...thread, model }))
+        .resolves.toMatchObject({ model, reasoningEffort: "persistent" });
+      await expect(registry.setThreadModelSettings({ ...thread, reasoningEffort: "high" }))
+        .resolves.toMatchObject({ model, reasoningEffort: "high" });
+      expect(read).toHaveBeenCalledOnce();
+      expect((await overlayStore.getThreadOverlayState(thread))?.reasoningEffortsByModel)
+        .toMatchObject({ [model]: "high", [other]: "medium" });
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("restores thread reasoning when switching back to a model", async () => {
     const overlayStore = createOverlayStoreMock();
     const registry = createDesktopBackendRegistry({
@@ -2641,6 +2723,66 @@ describe("DesktopBackendRegistry", () => {
     ), { numRuns: 25 });
   });
 
+  it("keeps a Blue thread usable when an automatic migration only offers Standard", async () => {
+    const thread = { backend: "codex" as const, threadId: "blue" };
+    const choice = { model: "source", cyberAccessProgram: "daybreakBlue" as const };
+    const overlayStore = createOverlayStoreMock({
+      overlays: { "codex:blue": { ...thread, ...choice, extraLinkedDirectories: [] } },
+    });
+    const codexClient = new MockBackendClient({
+      threads: [{
+        id: thread.threadId, source: "codex", title: "Blue", titleSource: "explicit",
+        linkedDirectories: [], createdAt: 1, model: choice.model,
+      }],
+      models: [
+        { id: "source", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+        { id: "target", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore,
+      resolveProviderThreadModelMigrations: () => ({
+        codex: { revision: "move", model: "target", createdAt: 5 },
+      }),
+    });
+    try {
+      await registry.startTurn({ ...thread, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject(choice);
+      const saved = await overlayStore.getThreadOverlayState(thread);
+      expect(saved).toMatchObject(choice);
+      expect(saved?.modelMigrationRevision).toBeUndefined();
+      await expect(registry.applyThreadModelMigration({ ...thread, threadCreatedAt: 1 }))
+        .resolves.toMatchObject({ status: "unavailable" });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses one catalog snapshot to check and save a migration even if the next refresh loses its target", async () => {
+    const thread = { backend: "codex" as const, threadId: "catalog" };
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore,
+      resolveProviderThreadModelMigrations: () => ({
+        codex: { revision: "move", model: "target", createdAt: 5 },
+      }),
+    });
+    const catalog = vi.spyOn(registry["modelCatalog"], "readModels")
+      .mockResolvedValue([{ id: "fallback", current: true }])
+      .mockResolvedValueOnce([{ id: "target" }])
+      .mockResolvedValueOnce([{ id: "target" }]);
+    try {
+      const result = await registry.applyThreadModelMigration({ ...thread, threadCreatedAt: 1, threadModel: "source" });
+      expect(result).toMatchObject({ status: "applied", model: "target" });
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({
+        model: "target", modelMigrationRevision: "move",
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("applies each provider thread migration once and lets a later revision supersede it", async () => {
     const overlayStore = createOverlayStoreMock();
     let migrations: Record<string, DesktopProviderThreadModelMigration> = {
@@ -2959,6 +3101,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("uses submitted launchpad Fast mode instead of stale persisted launchpad settings", async () => {
+    await mockArchiveWorktreePresence(["/repo/app/.worktrees/thread-1/app"]);
     const overlayStore = createOverlayStoreMock();
     await overlayStore.upsertDirectoryLaunchpad({
       directoryKey: "directory:/repo/app",
@@ -3313,6 +3456,130 @@ describe("DesktopBackendRegistry", () => {
       observedFastMode: true,
       observedServiceTier: "priority",
     });
+  });
+
+  it.each([
+    { later: { reasoningEffort: "high" }, expected: { model: "astra", reasoningEffort: "high" } },
+    { later: { serviceTier: "priority" }, expected: { model: "astra", reasoningEffort: "persistent" } },
+    { later: { model: "other" }, expected: { model: "other", reasoningEffort: "persistent" } },
+  ])("preserves independent Codex fields when an overlay read overlaps $later", async ({ later, expected }) => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "astra";
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const read = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const updates: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.notification.method === "thread/modelSettings/updated") updates.push(event);
+    });
+    const observe = (patch: { model?: string; reasoningEffort?: string; serviceTier?: string }) => codexClient.emit({
+      method: "thread/codexSettings/observed",
+      params: { threadId: thread.threadId, ...patch },
+    });
+    try {
+      vi.spyOn(overlayStore, "getThreadOverlayState").mockImplementationOnce(async () => {
+        read.resolve();
+        await release.promise;
+        return undefined;
+      });
+      const late = observe({ model, reasoningEffort: "persistent" });
+      await Promise.race([read.promise, late]);
+      const newer = observe(later);
+      await flushAsync();
+      release.resolve();
+      await Promise.all([late, newer]);
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject(expected);
+      expect(updates.at(-1)?.notification.params).toMatchObject(expected);
+    } finally {
+      release.resolve();
+      unsubscribe();
+      await registry.close();
+    }
+  });
+
+  it.each(["speed", "observation"] as const)("preserves both speed and Persistent when the %s read stalls", async (first) => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "gpt-6.3-astra";
+    const codexClient = new MockBackendClient({
+      threads: [],
+      models: [{ id: model, supportsFast: true, supportsReasoning: true, reasoningEfforts: ["high", "persistent"] }],
+    });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:astra": {
+          ...thread, model, reasoningEffort: "high", fastMode: false, executionMode: "default", extraLinkedDirectories: [],
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const updates: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.notification.method === "thread/modelSettings/updated") updates.push(event);
+    });
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const read = overlayStore.getThreadOverlayState;
+    vi.spyOn(overlayStore, "getThreadOverlayState").mockImplementationOnce(async (identity) => {
+      const snapshot = await read(identity);
+      entered.resolve();
+      await release.promise;
+      return snapshot;
+    });
+    const speed = () => registry.setThreadModelSettings({ ...thread, fastMode: true });
+    const observe = () => codexClient.emit({
+      method: "thread/codexSettings/observed",
+      params: { threadId: thread.threadId, reasoningEffort: "persistent" },
+    });
+    try {
+      const stalled = first === "speed" ? speed() : observe();
+      await entered.promise;
+      const other = first === "speed" ? observe() : speed();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      await Promise.all([stalled, other]);
+      const expected = { model, reasoningEffort: "persistent", fastMode: true };
+      expect(await read(thread)).toMatchObject(expected);
+      expect(updates.at(-1)?.notification.params).toMatchObject(expected);
+    } finally {
+      release.resolve();
+      unsubscribe();
+      await registry.close();
+    }
+  });
+
+  it("persists an applied fixed effort once when Codex downgrades Persistent and repeats the observation", async () => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "gpt-6.3-astra";
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:astra": {
+          ...thread, model, reasoningEffort: "persistent", executionMode: "default", extraLinkedDirectories: [],
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const persist = vi.spyOn(overlayStore, "setThreadModelSettings");
+    const events: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.notification.method === "thread/modelSettings/updated") events.push(event);
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        await codexClient.emit({
+          method: "thread/codexSettings/observed",
+          params: { threadId: thread.threadId, model, reasoningEffort: "high" },
+        });
+      }
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({ model, reasoningEffort: "high" });
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      await registry.close();
+    }
   });
 
   it("persists observed Codex model settings for later thread snapshots", async () => {

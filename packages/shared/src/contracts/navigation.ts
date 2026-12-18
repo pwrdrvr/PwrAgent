@@ -1,6 +1,9 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { ForgeCli } from "../forge-product";
+import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
 import type { ProjectForgeAutomation } from "../project-forge-automation";
+import type { ProviderConcurrencyWaitState } from "../provider-automation-policy";
 import type { AppServerTurnInputItem } from "./normalized-app-server";
 import type {
   AcpBackendId,
@@ -99,6 +102,8 @@ export const AGENT_PERSONA_INSTRUCTIONS_LINE_GUIDANCE = 200;
 export type ThreadAgentChangeStatus = {
   enabled: boolean;
   error?: string;
+  /** Owner request time, used to distinguish repeated failures with identical text. */
+  requestedAt?: number;
 };
 
 /**
@@ -218,6 +223,54 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
   jobMonitorCreationEnabled?: boolean;
   /** User-curated position in the pinned section. Lower ranks sort first. */
   pinnedRank?: string;
+  /**
+   * When the owner's operator settled this root thread: filed away in its
+   * project's Settled section until it is unsettled or a turn starts on it.
+   * Owner-held, like the pin, and never set together with one. Absent from
+   * an owner that predates Settle.
+   */
+  settledAt?: number;
+  /**
+   * Epoch ms until which this thread is hidden in its project's Snoozed
+   * section. Waking requires no write: the thread is awake once
+   * `now >= snoozedUntil`. Keeps `pinnedRank` and restores its pinned slot
+   * when it wakes.
+   */
+  snoozedUntil?: number;
+  /** Epoch ms when the operator snoozed this thread. */
+  snoozedAt?: number;
+  /** Latest recorded `turn/failed` timestamp on this thread, for snooze Attention breakthrough. */
+  lastTurnFailedAt?: number;
+  /** Whether the thread has an open operator question (async or interactive). */
+  hasOpenQuestion?: boolean;
+  /**
+   * The owner's turn queue holds a message for this thread that waits on the
+   * operator (`isNavigationQueuedTurnHeld`): it never sends until they retry
+   * or delete it. Set by the owner on navigation rows; absent from owners
+   * that predate it. A held thread is an Attention member, like an approval.
+   */
+  queueHeld?: true;
+  /**
+   * The thread has an active Continue After registration on its owner: it
+   * resumes itself once its prerequisites are met. Set by the owner on
+   * navigation rows; absent from owners that predate it.
+   */
+  dependencyWaiting?: true;
+  /**
+   * An active Continue After delivery for this thread cannot be confirmed
+   * (`threadDependencyNeedsDeliveryReview`): only the operator can retire it.
+   * Set by the owner on navigation rows; absent from owners that predate it.
+   * Like a held message, it makes the thread an Attention member.
+   */
+  dependencyReview?: true;
+  /**
+   * An active Continue After wait on this thread has a `marked_done`
+   * prerequisite whose thread holds it on the operator (`blockedOn:
+   * "operator"`): nothing moves until the operator acts or marks it done.
+   * Set by the owner on navigation rows; absent from owners that predate
+   * it. Like a held message, it makes the thread an Attention member.
+   */
+  dependencyBlocked?: true;
   /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
@@ -384,6 +437,8 @@ export type ThreadQueuedTurnSummary = {
   /** Registry queue entry id — matches thread/turnQueue/updated events. */
   queueEntryId: string;
   origin: "manual" | "automation" | "messaging" | "scheduled";
+  /** Explicit dispatch override. Otherwise the owner uses the current session model. */
+  model?: string;
   /** First text item of the queued input, truncated for display. */
   displayText: string;
   createdAt: number;
@@ -399,6 +454,11 @@ export type ThreadQueuedTurnSummary = {
    */
   pauseRevision?: number;
   /**
+   * Live provider concurrency wait state when this queued turn is held for a
+   * per-provider in-flight slot. Never persisted to SQLite.
+   */
+  concurrencyWait?: ProviderConcurrencyWaitState;
+  /**
    * Generated display title for a message too long to show as typed. Absent
    * until the helper answers, and from owners that predate it; show
    * `displayText` then.
@@ -411,6 +471,8 @@ export type ThreadQueuedTurnSummary = {
  * must not populate it by building a navigation-wide snapshot.
  */
 export type ThreadAdmissionState = {
+  /** Fresh receiving-owner proof that this worker is eligible for restricted Factory admission. */
+  factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   activeTurn?: {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
@@ -491,6 +553,7 @@ export type ThreadSubAgentSummary = {
   ownerRegistrySessionId?: string;
   backend?: AppServerBackendKind;
   agentName?: string;
+  agentRole?: string;
   preferredModel?: string;
   preferredReasoningEffort?: string;
   preferredFastMode?: boolean;
@@ -697,6 +760,15 @@ export type PrSummary = {
    * before it existed: treat absence as "not known", never as "none".
    */
   allowedMergeMethods?: PrMergeMethod[];
+  /**
+   * Whether the authenticated forge account has permission to merge this
+   * pull/merge request, read with the status poll (GitHub
+   * `baseRepository.viewerPermission` in WRITE/MAINTAIN/ADMIN; GitLab
+   * `user.can_merge` / `userPermissions.canMerge`). Absent from older builds,
+   * peers, cached rows before it existed, or when the forge omits it: treat
+   * absence as "not known", never as "cannot merge".
+   */
+  viewerCanMerge?: boolean;
   /**
    * The PR's layer in one of GitHub's own stacks, read with the status poll.
    * GitHub keeps a layer in its stack after the layers below it merge and it
@@ -905,15 +977,191 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  *   offers the split only while peer work is running.
  * - `review`: unread and idle. An unread thread that is still running
  *   counts as in progress, not as to review, here as in the counts.
+ * - `approval`: waiting on an approval (command, file change, review, or
+ *   empty-form MCP confirmation). Shown in the card only when non-zero.
+ * - `input`: waiting on structured input (questionnaires or MCP form/URL
+ *   elicitations). Shown in the card only when non-zero.
+ * - `question`: has an open async operator question. Shown in the card only
+ *   when non-zero.
+ * - `failed`: has an unread turn failure. Shown in the card only when
+ *   non-zero.
+ * - `held`: a queued message waits on the operator (`queueHeld`). Held
+ *   threads are Attention members even once read. Shown in the card only
+ *   when non-zero.
+ * - `delivery`: a Continue After delivery needs the operator's review
+ *   (`dependencyReview`). Like `held`, such threads are Attention members
+ *   even once read. Shown in the card only when non-zero.
+ * - `blocked`: a Continue After prerequisite is held on the operator
+ *   (`dependencyBlocked`). Like `held`, such threads are Attention members
+ *   even once read. Shown in the card only when non-zero.
+ * - `waiting`: has an active Continue After registration
+ *   (`dependencyWaiting`). Waiting adds no thread to Attention; on Attention
+ *   it narrows to members that also wait. Shown in the card only when
+ *   non-zero.
+ *
+ * The Directories lens filters by the same kinds (`NavigationThreadFilter`)
+ * over every thread outside Settled, without the Attention membership test.
  */
-export type NavigationAttentionScope = "active" | "active-local" | "active-remote" | "review";
+export type NavigationAttentionScope =
+  | "active"
+  | "active-local"
+  | "active-remote"
+  | "review"
+  | "approval"
+  | "input"
+  | "question"
+  | "failed"
+  | "held"
+  | "delivery"
+  | "blocked"
+  | "waiting";
 
 export const NAVIGATION_ATTENTION_SCOPES = [
   "active",
   "active-local",
   "active-remote",
   "review",
+  "approval",
+  "input",
+  "question",
+  "failed",
+  "held",
+  "delivery",
+  "blocked",
+  "waiting",
 ] as const satisfies readonly NavigationAttentionScope[];
+
+/**
+ * The Directories lens's thread filter: one state kind and an emoji
+ * selection, ANDed. Each project lists only its matching threads outside
+ * Settled, and a project with none is left out. Window-local view state:
+ * never persisted, never federated as a preference.
+ */
+export type NavigationThreadFilter = {
+  state?: NavigationAttentionScope;
+  reactions?: NavigationReactionFilter;
+};
+
+/**
+ * The sidebar's emoji filter over a lens. With nothing listed every thread
+ * passes. `include` shows only threads carrying at least one of its emoji
+ * (OR), and `exclude` hides a thread carrying any of its emoji, winning over
+ * `include`. An emoji is listed at most once across both. Window-local view
+ * state: never persisted, never federated as a preference. Rules and
+ * normalization live in `navigation-reaction-filter.ts`.
+ */
+export type NavigationReactionFilter = {
+  include?: string[];
+  exclude?: string[];
+};
+
+/** How many lens threads carry `emoji`, counted without the emoji filter. */
+export type NavigationReactionFacet = {
+  emoji: string;
+  count: number;
+};
+
+/** At most this many emoji across `include` and `exclude`. */
+export const NAVIGATION_REACTION_FILTER_MAX_EMOJI = 32;
+/** One emoji, including skin tone and ZWJ sequences, fits in this many UTF-16 units. */
+export const NAVIGATION_REACTION_MAX_LENGTH = 32;
+/** A lens page reports at most this many facets, most-used first. */
+export const NAVIGATION_REACTION_FACET_LIMIT = 64;
+
+/**
+ * Classifies a pending server request into the two grouped Attention wait
+ * buckets: `"approval"` (command/file/review/MCP empty-form approvals) or
+ * `"input"` (questionnaires and MCP form/URL elicitations). Matches
+ * `operator-waits.ts` so counts and sidebar chips agree.
+ */
+export function classifyPendingServerRequestAttentionKind(
+  request: AppServerPendingRequestNotification,
+): "approval" | "input" {
+  if (request.method === "item/tool/requestUserInput") {
+    return "input";
+  }
+  if (request.method === "mcpServer/elicitation/request") {
+    const mode = typeof request.params.mode === "string"
+      ? request.params.mode.trim().toLowerCase()
+      : "";
+    if (mode === "url") {
+      return "input";
+    }
+    const serverName = typeof request.params.serverName === "string"
+      ? request.params.serverName.trim()
+      : "";
+    const meta = request.params._meta && typeof request.params._meta === "object"
+      && !Array.isArray(request.params._meta)
+      ? (request.params._meta as Record<string, unknown>)
+      : undefined;
+    const isComputerUsePrompt =
+      serverName === "cua_repl" && meta?.connector_id === "computer-use";
+    if (request.params.requestedSchema === undefined && isComputerUsePrompt) {
+      return "approval";
+    }
+    const schema = request.params.requestedSchema
+      && typeof request.params.requestedSchema === "object"
+      && !Array.isArray(request.params.requestedSchema)
+      ? (request.params.requestedSchema as Record<string, unknown>)
+      : undefined;
+    if (schema?.type === "object") {
+      const properties = schema.properties
+        && typeof schema.properties === "object"
+        && !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, unknown>)
+        : {};
+      if (Object.keys(properties).length === 0) {
+        return "approval";
+      }
+    }
+    return "input";
+  }
+  return "approval";
+}
+
+/**
+ * Whether a queued turn waits on the operator: held for retry
+ * (`manualReleaseRequired`), or paused by its owner with a reason (such as a
+ * wake held while its project's forge activity is paused). A turn the
+ * operator paused without a reason, or one waiting for a provider slot, is
+ * not held: it sends once they resume it or the slot frees.
+ */
+export function isNavigationQueuedTurnHeld(
+  turn: Pick<ThreadQueuedTurnSummary, "manualReleaseRequired" | "paused" | "holdReason">,
+): boolean {
+  return turn.manualReleaseRequired === true || (turn.paused === true && Boolean(turn.holdReason));
+}
+
+/**
+ * The thread waits on the operator outside a turn: a held message, a
+ * Continue After delivery to review, or a prerequisite held on the operator.
+ * Any makes it an Attention member, even once read and through Snooze, as
+ * an approval does.
+ */
+export function navigationThreadWaitsOnOperator(
+  thread: Pick<NavigationThreadSummary, "queueHeld" | "dependencyReview" | "dependencyBlocked">
+    & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
+): boolean {
+  return thread.dependencyReview === true || thread.dependencyBlocked === true || navigationThreadQueueHeld(thread);
+}
+
+/** The row's own mark, or a full snapshot's queue, says a message is held. */
+export function navigationThreadQueueHeld(
+  thread: Pick<NavigationThreadSummary, "queueHeld"> & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
+): boolean {
+  return thread.queueHeld === true || (thread.queuedTurns?.some(isNavigationQueuedTurnHeld) ?? false);
+}
+
+/** Whether a thread has a recorded turn failure newer than its last-seen mark. */
+export function navigationThreadHasUnreadTurnFailure(
+  thread: Pick<NavigationThreadSummary, "lastTurnFailedAt" | "turnFailureLog" | "inbox">,
+): boolean {
+  const latestFailureAt = thread.lastTurnFailedAt
+    ?? thread.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+  return latestFailureAt !== undefined
+    && latestFailureAt > 0
+    && latestFailureAt > (thread.inbox.lastSeenAt ?? 0);
+}
 
 /** A live turn, a running sub-agent, or background tasks that outlived the turn. */
 export function isNavigationThreadRunning(
@@ -932,10 +1180,75 @@ export function isNavigationThreadRunning(
  * card showed beside the row that narrowed it.
  */
 export function navigationThreadInAttentionScope(
-  thread: Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation">,
+  thread: Pick<
+    NavigationThreadSummary,
+    "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation"
+    | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
+    | "queueHeld" | "dependencyWaiting" | "dependencyReview" | "dependencyBlocked"
+  > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   scope: NavigationAttentionScope,
+  options?: {
+    now?: number;
+    needsInput?: boolean;
+    hasApproval?: boolean;
+    hasInputRequest?: boolean;
+    hasOpenQuestion?: boolean;
+  },
 ): boolean {
   const running = isNavigationThreadRunning(thread);
+  const hasApproval = options?.hasApproval === true;
+  const hasInputRequest = options?.hasInputRequest === true;
+  const hasOpenQuestion = options?.hasOpenQuestion === true || thread.hasOpenQuestion === true;
+  const held = navigationThreadQueueHeld(thread);
+  const delivery = thread.dependencyReview === true;
+  const blocked = thread.dependencyBlocked === true;
+  const waiting = thread.dependencyWaiting === true;
+  const snoozed = options?.now !== undefined
+    && thread.snoozedUntil !== undefined
+    && Number.isFinite(thread.snoozedUntil)
+    && options.now < thread.snoozedUntil
+    && thread.settledAt === undefined;
+  if (snoozed) {
+    const latestFailureAt = thread.lastTurnFailedAt
+      ?? thread.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+    const failedBreakthrough = latestFailureAt !== undefined && latestFailureAt > 0
+      && latestFailureAt >= (thread.snoozedAt ?? 0) && latestFailureAt > (thread.inbox.lastSeenAt ?? 0);
+    const breaksThrough = options?.needsInput === true
+      || hasApproval
+      || hasInputRequest
+      || hasOpenQuestion
+      || held
+      || delivery
+      || blocked
+      || failedBreakthrough;
+    if (!breaksThrough) return false;
+    switch (scope) {
+      case "active":
+        return running;
+      case "active-local":
+        return running && thread.federation?.ref.target.scope !== "remote";
+      case "active-remote":
+        return running && thread.federation?.ref.target.scope === "remote";
+      case "review":
+        return !running;
+      case "approval":
+        return hasApproval;
+      case "input":
+        return hasInputRequest;
+      case "question":
+        return hasOpenQuestion;
+      case "failed":
+        return failedBreakthrough;
+      case "held":
+        return held;
+      case "delivery":
+        return delivery;
+      case "blocked":
+        return blocked;
+      case "waiting":
+        return waiting;
+    }
+  }
   switch (scope) {
     case "active":
       return running;
@@ -944,7 +1257,23 @@ export function navigationThreadInAttentionScope(
     case "active-remote":
       return running && thread.federation?.ref.target.scope === "remote";
     case "review":
-      return thread.inbox.inInbox && !running;
+      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held || delivery || blocked);
+    case "approval":
+      return hasApproval;
+    case "input":
+      return hasInputRequest;
+    case "question":
+      return hasOpenQuestion;
+    case "failed":
+      return navigationThreadHasUnreadTurnFailure(thread);
+    case "held":
+      return held;
+    case "delivery":
+      return delivery;
+    case "blocked":
+      return blocked;
+    case "waiting":
+      return waiting;
   }
 }
 
@@ -996,6 +1325,7 @@ export type NavigationLaunchpadDefaults = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   providerSettings?: Partial<Record<string, NavigationLaunchpadProviderSettings>>;
 };
@@ -1015,6 +1345,7 @@ export type NavigationLaunchpadProviderSettings = {
   reasoningEffortsByModel?: Record<string, string>;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   /** @deprecated Read only to migrate legacy provider-specific environment choices. */
   codexEnvironmentId?: string;
@@ -1032,6 +1363,7 @@ const NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS = [
   "reasoningEffortsByModel",
   "serviceTier",
   "fastMode",
+  "cyberAccessProgram",
   "acpRuntime",
 ] as const satisfies readonly (keyof NavigationLaunchpadProviderSettings)[];
 
@@ -1051,14 +1383,15 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
       backend, settings ? extractNavigationLaunchpadProviderSettings(settings) : settings,
     ]),
   );
-  // Older snapshots kept every Codex endpoint in the codex bucket. Split
-  // its per-model memory and move the selected settings to their provider.
-  const legacy = providerSettings.codex;
-  if (legacy) {
-    const selectedKey = providerPickerValue("codex", legacy.model);
+  // Older snapshots kept every Codex or OpenCode endpoint in the backend-wide
+  // bucket. Split per-model memory and move selected settings to their provider.
+  for (const multiProviderBackend of ["codex", "acp:opencode"] as const) {
+    const legacy = providerSettings[multiProviderBackend];
+    if (!legacy) continue;
+    const selectedKey = providerPickerValue(multiProviderBackend, legacy.model);
     const memories = new Map<string, Record<string, string>>();
     for (const [model, effort] of Object.entries(legacy.reasoningEffortsByModel ?? {})) {
-      const key = providerPickerValue("codex", model);
+      const key = providerPickerValue(multiProviderBackend, model);
       const memory = memories.get(key) ?? {};
       memory[model] = effort;
       memories.set(key, memory);
@@ -1066,11 +1399,11 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
     const selected = memories.size > 0
       ? { ...legacy, reasoningEffortsByModel: memories.get(selectedKey) }
       : legacy;
-    if (selectedKey !== "codex") {
-      delete providerSettings.codex;
+    if (selectedKey !== multiProviderBackend) {
+      delete providerSettings[multiProviderBackend];
       providerSettings[selectedKey] = { ...selected, ...providerSettings[selectedKey] };
     } else {
-      providerSettings.codex = selected;
+      providerSettings[multiProviderBackend] = selected;
     }
     for (const [key, memory] of memories) {
       providerSettings[key] = {
@@ -1238,6 +1571,7 @@ function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDef
     reasoningEffort: undefined,
     serviceTier: undefined,
     fastMode: undefined,
+    cyberAccessProgram: undefined,
     acpRuntime: undefined,
   };
 }
@@ -1266,6 +1600,7 @@ export function projectNavigationLaunchpadProviderSettings<
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.serviceTier,
     fastMode: settings.fastMode,
+    cyberAccessProgram: settings.cyberAccessProgram,
     acpRuntime: settings.acpRuntime,
   };
 }
@@ -1282,7 +1617,11 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
     : patch.model ? codexProviderIdOfModel(patch.model)
     : backend === launchpad.backend ? launchpad.codexModelProviderId ?? codexProviderIdOfModel(launchpad.model)
     : undefined;
-  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId });
+  const openCodeModel = backend !== "acp:opencode" ? undefined
+    : "model" in patch ? patch.model
+    : backend === launchpad.backend ? launchpad.model
+    : undefined;
+  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId, model: openCodeModel });
   const switched = providerKey !== navigationLaunchpadProviderKey(launchpad);
 
   if (hasNavigationLaunchpadProviderSettingPatch(patch)) {
@@ -1313,6 +1652,29 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
   return projectNavigationLaunchpadProviderSettings(base as T);
 }
 
+/** Carry an explicit model choice from a viewer's draft to the instance that runs it. */
+export function applyLaunchpadDraftSettingsPatch(
+  draft: NavigationLaunchpadDraft,
+  patch: Partial<NavigationLaunchpadDraft>,
+  rememberModelSettings?: boolean,
+): NavigationLaunchpadDraft {
+  const next = applyNavigationLaunchpadProviderSettingsPatch(draft, patch);
+  if ("model" in patch || "reasoningEffort" in patch) {
+    return {
+      ...next,
+      pendingModelPreference: rememberModelSettings ? {
+        provider: navigationLaunchpadProviderKey(next),
+        model: next.model,
+        reasoningEffort: next.reasoningEffort,
+      } : undefined,
+    };
+  }
+  if (navigationLaunchpadProviderKey(next) !== navigationLaunchpadProviderKey(draft)) {
+    return { ...next, pendingModelPreference: undefined };
+  }
+  return next;
+}
+
 /**
  * Apply a defaults patch whose provider settings belong to `provider`. They
  * are filed under that provider while the defaults keep their own, unless
@@ -1322,19 +1684,37 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
 export function applyNavigationLaunchpadDefaultsPatch<
   T extends NavigationLaunchpadDefaults,
 >(defaults: T, patch: Partial<T>, provider: string): T {
-  if (patch.backend !== undefined || provider === navigationLaunchpadProviderKey(defaults)) {
-    return applyNavigationLaunchpadProviderSettingsPatch(defaults, patch);
+  const normalizedDefaults = normalizeNavigationLaunchpadProviders(defaults);
+  const originalKey = navigationLaunchpadProviderKey(normalizedDefaults);
+  if (patch.backend !== undefined || provider === originalKey) {
+    return applyNavigationLaunchpadProviderSettingsPatch(normalizedDefaults, patch);
   }
-  const picked = parseProviderPickerValue(provider);
-  const filed = applyNavigationLaunchpadProviderSettingsPatch(defaults, {
-    ...patch,
-    backend: picked.backend,
-    codexModelProviderId: picked.codexModelProviderId,
+  const providerSettings = seedNavigationLaunchpadProviderSettings(normalizedDefaults);
+  if (hasNavigationLaunchpadProviderSettingPatch(patch)) {
+    const providerPatch = extractNavigationLaunchpadProviderSettings(patch);
+    const currentProviderSettings = providerSettings[provider] ?? {};
+    const normalizedProviderPatch = applyNavigationLaunchpadModelReasoningMemory(
+      currentProviderSettings,
+      providerPatch,
+    );
+    providerSettings[provider] = mergeNavigationLaunchpadProviderSettings(
+      currentProviderSettings,
+      normalizedProviderPatch,
+    );
+    if (isEmptyNavigationLaunchpadProviderSettings(providerSettings[provider])) {
+      delete providerSettings[provider];
+    }
+  }
+  const nonProviderPatch: Partial<T> = { ...patch };
+  for (const key of NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS) {
+    delete (nonProviderPatch as Record<string, unknown>)[key];
+  }
+  delete nonProviderPatch.providerSettings;
+  return projectNavigationLaunchpadProviderSettings({
+    ...normalizedDefaults,
+    ...nonProviderPatch,
+    providerSettings,
   });
-  return applyNavigationLaunchpadProviderSettingsPatch(filed, {
-    backend: defaults.backend,
-    codexModelProviderId: defaults.codexModelProviderId ?? codexProviderIdOfModel(defaults.model),
-  } as Partial<T>);
 }
 
 export function changedProviderModelDefaultBackends(
@@ -1470,6 +1850,8 @@ export function forgetLegacyDefaultLaunchpadExecutionModes<
 }
 
 export type NavigationLaunchpadDraft = NavigationLaunchpadDefaults & {
+  /** Identifies the edit across an optimistic submission and its asynchronous owner save. */
+  draftEditId?: string;
   directoryKey: string;
   directoryKind: DirectorySummaryKind;
   directoryLabel: string;
@@ -1517,6 +1899,15 @@ export type NavigationLaunchpadDraft = NavigationLaunchpadDefaults & {
   /** A removed directory may retain its draft for recovery without advertising a project. */
   hiddenFromDirectoryList?: true;
   settingsTouchedAt?: number;
+  /**
+   * Viewer-local fingerprint of the owning instance's sticky launchpad settings
+   * when this peer draft last synced from it. Lets a viewer with no unsent text
+   * refresh when the owner's sticky state moves forward, without comparing wall
+   * clocks across machines.
+   */
+  syncedOwnerSettingsKey?: string;
+  /** The viewer explicitly picked a model or effort to remember after an accepted peer launch. */
+  pendingModelPreference?: { provider: string; model?: string; reasoningEffort?: string };
   /** Explicit messaging `/new` override for this project. */
   messagingToolUpdateMode?: MessagingToolUpdateMode;
   /**
@@ -1650,6 +2041,8 @@ export type NavigationDirectoryGitStatus = {
     | "diverged"
     | "untracked"
     | "status-unavailable";
+  /** True when the local directory path no longer exists on disk. */
+  directoryMissing?: boolean;
   statusUnavailableReason?: string;
 };
 
@@ -1657,6 +2050,86 @@ export type ProjectCheckoutGroup = {
   preferredPath: string;
   paths: string[];
   repositoryKey?: string;
+};
+
+export type ProjectPathRedirect = {
+  /** Canonical previous project checkout path that was moved or relinked. */
+  fromPath: string;
+  /** Canonical destination project checkout path. */
+  toPath: string;
+  /** Epoch ms when the move or relink was recorded. */
+  movedAt: number;
+  /** Normalized repository identity when known. */
+  repositoryKey?: string;
+};
+
+export type MoveProjectBlockerCode =
+  | "active-turn"
+  | "running-environment"
+  | "locked-thread"
+  | "source-is-worktree"
+  | "source-missing-for-move"
+  | "target-exists-for-move"
+  | "target-missing-for-relink"
+  | "target-inside-source"
+  | "same-path"
+  | "target-not-git-repo";
+
+export type MoveProjectBlocker = {
+  code: MoveProjectBlockerCode;
+  message: string;
+  threadId?: string;
+  threadTitle?: string;
+};
+
+export type MoveProjectSuggestedTarget = {
+  path: string;
+  label: string;
+  repositoryKey?: string;
+};
+
+export type MoveProjectPreflightRequest = {
+  sourcePath: string;
+  targetPath?: string;
+  mode?: "move" | "relink";
+};
+
+export type MoveProjectPreflightResponse = {
+  sourcePath: string;
+  sourceExists: boolean;
+  sourceIsGitRepo: boolean;
+  sourceIsWorktree: boolean;
+  repositoryKey?: string;
+  suggestedTargets: MoveProjectSuggestedTarget[];
+  activeMainCheckoutThreadCount: number;
+  worktreeThreadCount: number;
+  settledThreadCount: number;
+  archivedOrHibernatedSnapshotCount: number;
+  linkedWorktreePaths: string[];
+  blockers: MoveProjectBlocker[];
+  canProceed: boolean;
+};
+
+export type MoveProjectRequest = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+};
+
+export type MoveProjectResponse = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+  movedOnDisk: boolean;
+  repairedWorktreePaths: string[];
+  movedMainCheckoutThreads: number;
+  skippedThreads: Array<{
+    threadId: string;
+    title?: string;
+    reason: string;
+  }>;
+  updatedSnapshots: number;
+  warnings: string[];
 };
 
 export type SetProjectCheckoutGroupRequest = {
@@ -1714,9 +2187,13 @@ export type NavigationDirectorySummary = {
   pinnedRank?: string;
   /**
    * Sticky per-directory preference for hiding the unpinned
-   * "Directory threads" section while keeping pinned threads visible.
+   * "Unpinned" section while keeping pinned threads visible.
    */
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * The owner's Forge Automation for this project. Absent means the
    * defaults. A peer window's rows carry what the peer stored, and so does a
@@ -2355,6 +2832,7 @@ export type NavigationSnapshotTransportResponse =
 export const NAVIGATION_QUERY_PROTOCOL_VERSION = 2 as const;
 export const NAVIGATION_QUERY_MAX_PAGE_ROWS = 100;
 /** 256 KiB application message minus the reserved 4 KiB outer envelope. */
+export const NAVIGATION_INDEX_MAX_INPUT_BYTES = 32 * 1024 * 1024;
 export const NAVIGATION_QUERY_MAX_RESULT_BYTES = 252 * 1024;
 
 export type NavigationQueryConsumerClass =
@@ -2386,6 +2864,29 @@ export type NavigationCounts = {
   unread: number;
   /** Unread and idle. Active and review are exclusive in sidebar counts. */
   review: number;
+  /** Attention threads waiting on an approval (including MCP approval). Omitted when zero. */
+  approval?: number;
+  /** Attention threads waiting on structured input (questionnaires or MCP input). Omitted when zero. */
+  input?: number;
+  /** Attention threads with an open async operator question. Omitted when zero. */
+  question?: number;
+  /** Attention threads with an unread turn failure. Omitted when zero. */
+  failed?: number;
+  /** Attention threads holding a message that waits on the operator. Omitted when zero. */
+  held?: number;
+  /** Attention threads with a Continue After delivery to review. Omitted when zero. */
+  delivery?: number;
+  /** Attention threads with a Continue After prerequisite held on the operator. Omitted when zero. */
+  blocked?: number;
+  /** Attention threads with an active Continue After registration. Omitted when zero. */
+  waiting?: number;
+  /**
+   * The Directories lens card's counts: for each state kind, the ordinary
+   * threads outside Settled that match it (`navigationThreadMatchesState`),
+   * without the Attention membership test. Zero kinds are omitted. Set only
+   * on the directory index; absent from older owners.
+   */
+  threadStates?: Partial<Record<NavigationAttentionScope, number>>;
   /**
    * Distinct providers among the counted threads, sorted. Set only on the
    * directory index and the whole-map Star Map page, which count every
@@ -2433,6 +2934,7 @@ export type NavigationRowAgent = {
  * durable protocol identity; consumers must use it for owner-routed reads.
  */
 export type NavigationRow = {
+  contextWindow?: NavigationThreadSummary["contextWindow"];
   /** Read compatibility for owners that still include full stacks on rows. */
   stacks?: NavigationThreadSummary["stacks"];
   stackMemberships?: NavigationThreadSummary["stackMemberships"];
@@ -2466,12 +2968,42 @@ export type NavigationRow = {
   primaryGitRepository?: string;
   federation?: NavigationRowFederation;
   pinnedRank?: string;
+  /** Epoch ms when the operator settled this thread; absent when active. */
+  settledAt?: number;
+  /** Epoch ms until which this thread is hidden in Snoozed. */
+  snoozedUntil?: number;
+  /** Epoch ms when the operator snoozed this thread. */
+  snoozedAt?: number;
+  /** Latest recorded `turn/failed` timestamp on this thread. */
+  lastTurnFailedAt?: number;
+  /** Whether the thread has an open operator question. */
+  hasOpenQuestion?: boolean;
+  /** A queued message waits on the operator. Absent from older owners. */
+  queueHeld?: true;
+  /** An active Continue After registration. Absent from older owners. */
+  dependencyWaiting?: true;
+  /** A Continue After delivery needs the operator's review. Absent from older owners. */
+  dependencyReview?: true;
+  /** A Continue After prerequisite is held on the operator. Absent from older owners. */
+  dependencyBlocked?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;
   ordinaryChildCount: number;
   /** Viewer inventory only: children whose owner differs from this mounted parent. */
   viewerChildCount?: number;
+  /**
+   * Of `ordinaryChildCount`, the children settled apart from this row's tray
+   * and drawn in the project's Settled section. Sent on the project's Pins
+   * page and on Directories queries that split out Settled.
+   */
+  settledChildCount?: number;
+  /**
+   * Of `ordinaryChildCount`, the children snoozed apart from this row's tray
+   * and drawn in the project's Snoozed section. Sent only on a Directories
+   * query that splits out Snoozed.
+   */
+  snoozedChildCount?: number;
   nativeSubAgentGroupPresent: boolean;
   nativeSubAgentCount?: number;
   subthreadsCollapsed?: boolean;
@@ -2494,6 +3026,7 @@ export type NavigationRow = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   workspaceHandoff?: {
     available: boolean;
     unavailableReason?: string;
@@ -2524,6 +3057,11 @@ export type NavigationRow = {
 export type NavigationDirectoryRow = {
   key: string;
   kind: DirectorySummaryKind;
+  /**
+   * Under a `directory-index` thread filter: how many of this project's
+   * threads match it. Absent without a filter and from older owners.
+   */
+  threadFilterMatchCount?: number;
   label: string;
   path?: string;
   checkoutPaths?: string[];
@@ -2545,15 +3083,50 @@ export type NavigationDirectoryRow = {
   repositoryKeys?: string[];
   localAvailability?: "unconfigured";
   counts: NavigationCounts;
+  /** Revision of the local members displayed by this owner, excluding mounted peer rows. */
+  ownerMembershipRevision?: string;
   pinnedRootCount: number;
   unpinnedRootCount: number;
   /** Ordinary threads under unpinned directory roots, including all descendants.
    * Absent on older serving instances; independent of pagination/disclosure.
    */
   unpinnedThreadCount?: number;
+  /**
+   * Rows at the top of the Settled section: each settled root, and each
+   * sub-thread settled while its parent is not. Absent, or zero, draws no
+   * Settled section. An owner that predates Settle never sends it, and its
+   * viewers list every unpinned root together.
+   */
+  settledRootCount?: number;
+  /** Ordinary threads in the Settled section, including all descendants. */
+  settledThreadCount?: number;
+  /** Settled roots: the part of `unpinnedRootCount` that Settled holds. */
+  settledUnpinnedRootCount?: number;
+  /** The part of `unpinnedThreadCount` that Settled holds. */
+  settledUnpinnedThreadCount?: number;
+  /**
+   * Rows at the top of the Snoozed section: each actively snoozed root (pinned
+   * or unpinned) and each sub-thread snoozed while its parent is not. Absent
+   * or zero draws no Snoozed section.
+   */
+  snoozedRootCount?: number;
+  /** Ordinary threads in the Snoozed section, including all descendants. */
+  snoozedThreadCount?: number;
+  /** Actively snoozed pinned roots: the part of `pinnedRootCount` that Snoozed holds. */
+  snoozedPinnedRootCount?: number;
+  /** Actively snoozed unpinned roots: the part of `unpinnedRootCount` that Snoozed holds. */
+  snoozedUnpinnedRootCount?: number;
+  /** The part of `unpinnedThreadCount` that Snoozed holds. */
+  snoozedUnpinnedThreadCount?: number;
+  /** Earliest future wake time (`snoozedUntil`) among actively snoozed threads in this project. */
+  nextSnoozeWakeAt?: number;
   latestUpdatedAt?: number;
   pinnedRank?: string;
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * The owner's Forge Automation. Absent means defaults. A placeholder row
    * carries it only with a `peerProject`, as that peer stored it.
@@ -2572,6 +3145,7 @@ export type NavigationDirectoryRow = {
     ahead?: number;
     behind?: number;
     syncState?: NavigationDirectoryGitStatus["syncState"];
+    directoryMissing?: boolean;
     statusUnavailableReason?: string;
     worktreeCreationAvailable?: boolean;
     worktreeCreationUnavailableReason?: string;
@@ -2587,6 +3161,11 @@ export type NavigationStarMapFacetCounts = {
   matches: Record<NavigationStarMapFilterKey, number>;
   active: number;
   unread: number;
+  /**
+   * Emoji carried by the map's Attention population, counted before the
+   * emoji filter so a click never changes a count. Most-used first.
+   */
+  attentionReactions?: NavigationReactionFacet[];
 };
 
 export type NavigationModelInventoryRow = {
@@ -2618,6 +3197,13 @@ export type NavigationQuery =
       keys?: string[];
       /** Exact owner paths for a path-only link; never a fuzzy path match. */
       paths?: string[];
+      /**
+       * The Directories lens's thread filter: list only projects with a
+       * matching thread outside Settled, each with `threadFilterMatchCount`.
+       * Counts stay unfiltered. An older owner ignores the field and lists
+       * every project, without match counts.
+       */
+      threadFilter?: NavigationThreadFilter;
     }
   | {
       kind: "lens";
@@ -2639,19 +3225,62 @@ export type NavigationQuery =
        * ignores the field and answers with the whole queue.
        */
       attention?: NavigationAttentionScope;
+      /**
+       * Narrow the lens by emoji. The sidebar sends it on Attention, Updated
+       * and Created (both the Pinned group and the list), from those lens
+       * cards' emoji chips; the owner filters before paging. An older owner
+       * ignores the field; the viewer then filters the page itself, as it
+       * does for `attention`.
+       */
+      reactions?: NavigationReactionFilter;
     }
   | {
       kind: "directory";
       directoryKey: string;
       roots?: "all" | "pinned" | "unpinned";
+      /**
+       * Split threads by Settle: `exclude` lists the ones outside Settled
+       * (Pinned, Unpinned, or a pinless project's flat list) and `only` the
+       * Settled section. A settled thread's subtree goes with it, and a
+       * sub-thread settled while its parent is not is listed as a root of
+       * Settled. Absent lists every thread where it would be without Settle,
+       * which is what a viewer that predates Settle asks for. An owner that
+       * predates Settle ignores the field and has no settled threads to split.
+       */
+      settled?: "exclude" | "only";
+      /**
+       * Split threads by Snooze: `exclude` leaves out actively snoozed threads
+       * (and their trays) and `only` lists the Snoozed section. A snoozed
+       * thread keeps its pin and restores its pinned slot when it wakes.
+       */
+      snoozed?: "exclude" | "only";
       /** Parent rows whose children are explicitly disclosed by the viewer. */
       disclosedParentThreadKeys?: string[];
+      /**
+       * The Directories lens's thread filter: list only the project's
+       * matching threads outside Settled and Snoozed (Snooze breakthroughs
+       * still match), each as its own row with no tray, split by `roots`
+       * on its own pin. An older owner ignores the field; the viewer then
+       * filters the page itself.
+       */
+      threadFilter?: NavigationThreadFilter;
     }
   | {
       kind: "children";
       parent: NavigationIdentity;
       /** Directories only: both parent and children must belong to this serving inventory's project. */
       directoryKey?: string;
+      /**
+       * With `directoryKey`: leave out each child settled while this parent
+       * is not, since the Settled section draws it. Without a directory, exclude
+       * every child in a settled tray. Absent lists every child.
+       */
+      settled?: "exclude";
+      /**
+       * With `directoryKey`: leave out each child snoozed while this parent
+       * is not, since the Snoozed section draws it. Absent lists every child.
+       */
+      snoozed?: "exclude";
     }
   | {
       kind: "group-members";
@@ -2663,6 +3292,8 @@ export type NavigationQuery =
       kind: "exact";
       identities: NavigationIdentity[];
       includeAncestry?: boolean;
+      /** Exclude filed trays when resolving sidebar drafts. */
+      settled?: "exclude";
       /** Single-thread selection in Directories stops ancestry at that thread's home project. */
       ancestryScope?: "directory";
       /**
@@ -2683,6 +3314,13 @@ export type NavigationQuery =
       /** Primary project geometry key; scopes card continuation to this project. */
       projectKey?: string;
       filters: NavigationStarMapFilterSelection;
+      /**
+       * Narrow the map by emoji, ANDed with the existing facets. The Star Map
+       * sends it from the Attention chip's hover card; the owner filters before
+       * paging. An older owner ignores the field; the viewer then filters the
+       * page itself.
+       */
+      reactions?: NavigationReactionFilter;
     }
   | {
       kind: "star-map-geometry";
@@ -2697,7 +3335,7 @@ export type NavigationQueryRequest = {
   /** Viewer inventory includes this machine's mounts; it is never served over Federation. Defaults to owner. */
   inventory?: "owner" | "viewer";
   consumer: NavigationQueryConsumerClass;
-  /** Bounded diagnostic attribution; never part of query identity. */
+  /** Bounded attribution. Exact-link demand gets interactive admission and pins skip the archive planning wait. */
   readReason?: "demand" | "refresh" | "continuation" | "rebaseline" | "pins";
   /** Opaque counters and fixed vocabulary only; ignored by semantic query identity. */
   diagnostic?: {
@@ -2730,12 +3368,29 @@ export type NavigationQueryRequest = {
   deadlineAt?: number;
   /** Unchanged is legal only for a complete baseline of this exact query. */
   completeBaselineRevision?: string;
+  /** Local window transport only. Empty requests a full baseline. Echo its token when accepting a delta. */
+  windowPageBase?: string;
+  /** Local IPC only. Opt into a proof dictionary for this window lifetime. */
+  windowProjectProofView?: string;
   /** Conditional acknowledgment of exactly the retained range, never a complete baseline. */
   retainedRange?: { revision: string; ownerEpoch: string; start: number; count: number };
 };
 
+/** Transcript chips and their hover cards need thread facts, without sidebar enrichment. */
+export function isThreadLinkNavigationQuery(request: {
+  query: NavigationQuery;
+  consumer?: NavigationQueryConsumerClass;
+}): boolean {
+  return request.consumer === "exact-link" && request.query.kind === "exact";
+}
+
 export type NavigationQueryPlacement =
-  | { kind: "root" }
+  | {
+      kind: "root";
+      /** Directory exact read for a root with a native parent. Nearest first,
+       * before filing splits the tray. Empty when the parent is outside this project. */
+      directoryAncestors?: NavigationIdentity[];
+    }
   | { kind: "child"; parent: NavigationIdentity };
 
 export type NavigationQueryEntry = {
@@ -2755,6 +3410,8 @@ export type NavigationQueryPage = {
   generation: string;
   ownerEpoch: string;
   countsRevision: string;
+  /** Serving process's input observation, comparable only within ownerEpoch. */
+  observation?: number;
   coverage: NavigationQueryCoverage;
   counts: NavigationCounts;
   /** Exact item count for the queried collection, distinct from thread facet counts. */
@@ -2765,12 +3422,34 @@ export type NavigationQueryPage = {
   /** Complete projection dependencies, before pagination. Omitted when
    * coverage or the bounded metadata budget cannot establish an exclusion. */
   metadataDependencies?: NavigationMetadataDependencies;
+  /** Complete row/count dependencies for a partial `children` page, independent
+   * of project-wide `selectionDirectory` count dependencies. */
+  childRowDependencies?: NavigationMetadataDependencies;
+  /** Local IPC only. On a reference, the remainder belongs to this page. */
+  windowProjectProof?: { token: string; remainder?: Omit<NavigationMetadataDependencies, "threadKeys"> };
   /** Peer owners of rows and parents in the complete viewer inventory.
    * A local mount publication or an uncertain baseline withdraws this proof. */
   viewerRowOwners?: readonly string[];
   directoryGitProof?: NavigationDirectoryGitProof;
   facets?: NavigationStarMapFacetCounts;
+  /**
+   * Main-sidebar `directory-index` pages: the emoji Attention's members
+   * carry, for the Attention card's chips. Counted over the whole queue,
+   * before any scope or emoji filter, so a click never changes a count; the
+   * page is always read, so the card has them from any lens. Most-used first.
+   */
+  attentionReactionFacets?: NavigationReactionFacet[];
+  /**
+   * Main-sidebar `directory-index` pages: the emoji Updated's threads carry,
+   * which are Created's too (every ordinary thread outside Settled), for those
+   * two lens cards' chips. Counted before any emoji filter, like
+   * `attentionReactionFacets`. Most-used first.
+   */
+  lensReactionFacets?: NavigationReactionFacet[];
   entries: NavigationQueryEntry[];
+  /** Local window transport, expanded before applying owner paging semantics.
+   * Negative slots consume the next changed entry. Others copy a baseline slot. */
+  windowPagePatch?: { token: string; ownerContentBytes?: number; base?: string; slots?: number[]; directories?: true; orderKeys?: Record<number, string> };
   /** Offset of this page in its immutable owner generation. Omitted means zero. */
   rangeStart?: number;
   directories?: NavigationDirectoryRow[];
@@ -2787,6 +3466,21 @@ export type NavigationQueryPage = {
   remoteOwner?: NavigationRemoteOwner;
 };
 
+/** With navigation_page_deltas_v1, offer an empty string for a fresh bounded page or echo the
+ * token of the raw owner page this viewer still holds. Window and revision proofs are separate. */
+export type FederationNavigationPageRequest = NavigationQueryRequest & { ownerPageBase?: string };
+/** No base means a full page. With a base, keep its collection order unless a slot or length
+ * changes. A base with no edits acknowledges every retained row. The page shell is always fresh. */
+export type FederationNavigationPagePatch = {
+  token: string;
+  base?: string;
+  /** Unspecified slots retain the same position. -1 consumes the next changed payload. */
+  slots?: Record<number, number>;
+  length?: number;
+  orderKeys?: Record<number, string>;
+};
+export type FederationNavigationPageResult = NavigationQueryPage & { ownerPagePatch?: FederationNavigationPagePatch };
+
 /** One owner's facts for a whole page, as its viewer knows them. */
 export type NavigationRemoteOwner = {
   instanceId: FederationInstanceId;
@@ -2796,6 +3490,10 @@ export type NavigationRemoteOwner = {
   celestialIcon?: CelestialIconId;
   /** This viewer's disclosure for the page's directories, by directory key. */
   directoryThreadsCollapsed?: Record<string, boolean>;
+  /** This viewer's Settled fold for the page's directories, by directory key. */
+  settledCollapsed?: Record<string, boolean>;
+  /** This viewer's Snoozed fold for the page's directories, by directory key. */
+  snoozedCollapsed?: Record<string, boolean>;
   /**
    * UTF-8 bytes of the owner's content as it arrived, recorded when rows are
    * filled in. Its presence marks a page whose rows are already filled in.
@@ -2806,7 +3504,7 @@ export type NavigationRemoteOwner = {
 export type NavigationMetadataDependencies = {
   version: 1;
   /** JSON tuples [ownerInstanceId or null, backend, threadId]. */
-  threadKeys: string[];
+  threadKeys: readonly string[];
   /** Viewer-local raw attachment keys. Owner proofs only certify an empty set. */
   prKeys: string[];
   prKeysComplete?: true;
@@ -2816,6 +3514,7 @@ export type NavigationMetadataDependencies = {
 
 /** Selected launchpad configuration excludes unsent text, attachments and environment output. */
 export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
+  | "draftEditId"
   | "backend"
   | "codexModelProviderId"
   | "codexSkillProfileId"
@@ -2825,6 +3524,7 @@ export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
   | "reasoningEffort"
   | "serviceTier"
   | "fastMode"
+  | "cyberAccessProgram"
   | "acpRuntime"
   | "providerSettings"
   | "directoryKey"
@@ -2873,7 +3573,14 @@ export function redactLaunchpadAgentDraft<T extends Pick<NavigationLaunchpadDraf
 
 /** Only the viewer that composed an unsent draft may recover its input. */
 export function projectFederatedLaunchpad(draft: NavigationLaunchpadDraft): NavigationLaunchpadDraft {
-  const { editorDocument: _editor, imageAttachments: _images, fileAttachments: _files, ...configuration } = redactLaunchpadAgentDraft(draft);
+  const {
+    editorDocument: _editor,
+    imageAttachments: _images,
+    fileAttachments: _files,
+    syncedOwnerSettingsKey: _syncedOwnerSettingsKey,
+    pendingModelPreference: _pendingModelPreference,
+    ...configuration
+  } = redactLaunchpadAgentDraft(draft);
   return { ...configuration, prompt: "" };
 }
 
@@ -2894,7 +3601,11 @@ export type NavigationLaunchpadConfigResponse = {
   unchanged?: boolean;
 };
 
+export type NavigationWorkspaceDirectory = Pick<NavigationDirectorySummary, "key" | "label" | "path" | "gitStatus">;
+
 export type NavigationSelectedDetailRequest = {
+  /** Federation viewers advertise that they can load retained action logs separately. */
+  supportsPagedEnvironmentActionRuns?: boolean;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   /** Explicit hover-card demand. Reads only bounded, read-only display facts. */
   lookup?: "thread-link";
@@ -2902,11 +3613,13 @@ export type NavigationSelectedDetailRequest = {
   probeWorkingStates?: boolean;
   /** Explicit review/handoff demand for only this thread's linked workspaces. */
   includeWorkspaceConfiguration?: boolean;
+  /** Narrow inline workspace probes to the primary directory when callers do not inspect every repo. */
+  workspaceDirectoryScope?: "primary" | "all";
   ref: NavigationIdentity;
   federationTarget?: FederationTarget;
   knownRevision?: string;
   /** Collections have independent paging and never gate composer configuration. */
-  collection?: { name: NavigationDetailCollectionName | "prs" | "stackLayers"; cursor?: string };
+  collection?: { name: NavigationDetailCollectionName | "prs" | "stackLayers" | "workspaceDirectories"; cursor?: string };
 };
 
 export const NAVIGATION_DETAIL_COLLECTION_NAMES = [
@@ -2914,8 +3627,11 @@ export const NAVIGATION_DETAIL_COLLECTION_NAMES = [
   "messagingBindingTransitionLog", "turnFailureLog", "questionnaireActivityLog", "rewindLog",
   "launchedThreadLog", "worktreeSnapshots", "retainedBranchDriftPairs", "subthreadOrder",
 ] as const;
-export type NavigationDetailCollectionName = typeof NAVIGATION_DETAIL_COLLECTION_NAMES[number];
-export type NavigationDetailCollections = Pick<NavigationThreadSummary, NavigationDetailCollectionName>;
+type ThreadCollectionName = typeof NAVIGATION_DETAIL_COLLECTION_NAMES[number];
+export type NavigationDetailCollectionName = ThreadCollectionName | "environmentActionRuns";
+export type NavigationDetailCollections = Pick<NavigationThreadSummary, ThreadCollectionName> & {
+  environmentActionRuns?: CodexThreadEnvironmentRuntime["actionRuns"];
+};
 
 export type NavigationSelectedDetailResponse = {
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
@@ -2929,15 +3645,18 @@ export type NavigationSelectedDetailResponse = {
   thread?: NavigationThreadSummary;
   collections?: Array<{ name: NavigationDetailCollectionName; revision: string; count: number }>;
   collectionPage?: {
-    name: NavigationDetailCollectionName | "prs" | "stackLayers";
+    name: NavigationDetailCollectionName | "prs" | "stackLayers" | "workspaceDirectories";
     revision: string;
     values: NavigationDetailCollections & Pick<NavigationThreadSummary, "prs"> & {
       stackLayers?: import("../stacks/stack-status").SelectedStackLayer[];
+      workspaceDirectories?: NavigationWorkspaceDirectory[];
     };
     complete: boolean;
     nextCursor?: string;
   };
-  workspaceDirectories?: Array<Pick<NavigationDirectorySummary, "key" | "label" | "path" | "gitStatus">>;
+  workspaceDirectories?: NavigationWorkspaceDirectory[];
+  /** Inline `workspaceDirectories` omitted additional linked directories; page the `workspaceDirectories` collection for the full list. */
+  workspaceDirectoriesIncomplete?: true;
   unchanged?: boolean;
 };
 
@@ -3022,8 +3741,29 @@ export type SetThreadReactionResponse = {
   reactions: string[];
 };
 
-/** Who set a thread lock. `messaging` is a contact on a bound chat's status card. */
-export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging";
+/**
+ * Who set a thread lock. `messaging` is a contact on a bound chat's status card.
+ * `handoff` is a Move to another machine: the lock carries a `continuation`.
+ */
+export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging" | "handoff";
+
+/**
+ * Where a moved thread's work continues. Kept on the source's lock so opening
+ * the thread later, settled or not, links to the thread that took it over.
+ */
+export type ThreadLockContinuation = {
+  /** The machine the thread moved to. */
+  instanceId: FederationInstanceId;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  handoffId: string;
+  /** The machine's label when the thread moved, for when it is offline. */
+  instanceLabel?: string;
+  /** The title when the thread moved. A live link shows the current one. */
+  title?: string;
+  /** Epoch milliseconds. */
+  movedAt: number;
+};
 
 /**
  * A lock parks a thread: every path that starts or steers a turn refuses it
@@ -3041,6 +3781,8 @@ export type ThreadLock = {
   source: ThreadLockSource;
   /** For `source: "peer"`: the instance that locked it. */
   sourceInstanceId?: FederationInstanceId;
+  /** For `source: "handoff"`: the thread that took the work over. */
+  continuation?: ThreadLockContinuation;
 };
 
 export type SetThreadLockRequest = {
@@ -3157,6 +3899,8 @@ export type SetRemoteThreadLocalPinRequest = {
   ref: FederatedThreadRef;
   /** Rank within the viewer's pinned section. Null/undefined removes it. */
   pinnedRank?: string | null;
+  /** Compare the viewer's current rank before applying a delayed action. */
+  expectedPinnedRank?: string | null;
   /** Owner appends a new pin after its complete order; false removes it. */
   pinned?: boolean;
 };
@@ -3164,6 +3908,8 @@ export type SetRemoteThreadLocalPinRequest = {
 export type SetRemoteThreadLocalPinResponse = {
   ref: FederatedThreadRef;
   pinnedRank?: string;
+  /** Whether the compare-and-set changed the pin, when an expected rank was supplied. */
+  applied?: boolean;
 };
 
 export type AddRemoteThreadPinRequest = {
@@ -3172,6 +3918,8 @@ export type AddRemoteThreadPinRequest = {
    *  can render before the next peer fetch. */
   summary?: NavigationThreadSummary;
   instanceLabel?: string;
+  /** Restore this archived viewer mount only when the row is still absent. */
+  restoreArchivedMount?: RemoteThreadPin;
 };
 
 export type AddRemoteThreadPinResponse = {
@@ -3205,6 +3953,8 @@ export type RemoveRemoteThreadPinResponse = {
 
 /** ⌘K federated jump search: query connected peers' navigation summaries. */
 export type FederationJumpSearchRequest = {
+  /** Desktop-only. Search all eligible peers except the primary mentions page owner. */
+  mentions?: { primaryInstanceId?: FederationInstanceId };
   query: string;
   /** Max remote rows returned. Clamped to 1..50; default 8. */
   limit?: number;
@@ -3434,6 +4184,8 @@ export type ReorderDirectoryPinsResponse = {
 export type SetDirectoryThreadsCollapsedRequest = {
   directoryKey: string;
   collapsed: boolean;
+  /** The section to fold. Absent is Unpinned, the only section an older main process knows. */
+  section?: "settled" | "snoozed";
   /**
    * Remote-viewer disclosures are viewer-owned display state. The target
    * namespaces the local preference; it is never routed to the owner.
@@ -3444,6 +4196,7 @@ export type SetDirectoryThreadsCollapsedRequest = {
 export type SetDirectoryThreadsCollapsedResponse = {
   directoryKey: string;
   collapsed: boolean;
+  section?: "settled" | "snoozed";
 };
 
 /**
@@ -3467,6 +4220,12 @@ export type SetTranscriptPullRequestsRequest = {
 
 export type TranscriptPullRequestStatuses = {
   statuses: { pr: PrSummary; fetchedAt: number }[];
+  /**
+   * Status keys of subscribed PR links whose number the forge says is not a
+   * pull request (on GitHub, an issue or a stack). The chip resolves them as
+   * forge references instead, and nothing polls them as PRs again.
+   */
+  notPullRequests?: string[];
 };
 
 export type RefreshThreadPullRequestsRequest = {
@@ -3694,9 +4453,14 @@ export type RefreshThreadPullRequestsResponse = {
   refreshStarted?: boolean;
   /**
    * Present when main intentionally skipped the refresh because the attached
-   * remote instance is disconnected or does not support this operation.
+   * remote instance is disconnected/unsupported, the thread no longer exists,
+   * or the owner has no PR refresh context for the thread.
    */
-  skippedReason?: "remote_refresh_unsupported" | "remote_peer_unavailable";
+  skippedReason?:
+    | "remote_refresh_unsupported"
+    | "remote_peer_unavailable"
+    | "thread_not_found"
+    | "no_refresh_context";
   /** GitHub CLI availability; use providerAvailable for provider-neutral callers. */
   ghAvailable: boolean;
   /**
@@ -3762,6 +4526,10 @@ export type DirectoryOverlayState = {
   pinnedRank?: string;
   /** Hide unpinned directory threads while leaving pinned threads visible. */
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * Per-project Forge Automation. Absent means the defaults. Owner-scoped:
    * only the instance that owns the project's threads stores or enforces it.
@@ -3785,6 +4553,12 @@ export type ThreadOverlayState = {
   /** Clone-qualified stack roots for which this thread is the lead. */
   stackLead?: string[];
   codexSkillProfile?: CodexThreadSkillProfile;
+  /** Tool transport selected when this Codex thread was created. */
+  codexAgentToolsMcp?: true;
+  /** Names needed for capability guidance and Research admission in the initial Codex dynamic catalog. */
+  codexCapabilityToolNames?: string[];
+  /** Older capability lists omitted checkout tools even when Codex received them. */
+  codexCheckoutToolsRecorded?: true;
   /** Absent follows the profile default. */
   monitorJobSuggestionsEnabled?: boolean;
   jobMonitorCreationEnabled?: boolean;
@@ -3829,6 +4603,7 @@ export type ThreadOverlayState = {
   modelSettingsManuallyUpdatedAt?: number;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   /** MCP connections supplied to this thread's harness. */
   mcpConnectionIds?: string[];
   /**
@@ -3860,6 +4635,9 @@ export type ThreadOverlayState = {
   lastSeenUpdatedAt?: number;
   dismissedAt?: number;
   snoozedUntil?: number;
+  snoozedAt?: number;
+  /** Compact read-only projection of latest `turnFailureLog` timestamp; not persisted directly. */
+  lastTurnFailedAt?: number;
   /**
    * Records a local archive tombstone when Codex reports that the thread's
    * rollout is already missing. Codex can continue returning stale metadata
@@ -3924,6 +4702,10 @@ export type ThreadOverlayState = {
   threadSpendAlertPending?: ThreadSpendAlert;
   /** User-curated position in the pinned section. Undefined means unpinned. */
   pinnedRank?: string;
+  /** Owner-local revision of the last pin, settle, or snooze change. */
+  placementRevision?: string;
+  /** Settled by the operator; cleared by Unsettle, a pin, archive, or any turn start. */
+  settledAt?: number;
   /**
    * UI-only parent relationship. This does not grant the child agent
    * access to the parent transcript or state.
@@ -4209,7 +4991,8 @@ export type ThreadCodexInvalidIdRecovery = {
  * `readThread` reconciliation and app restart — Codex does not persist a
  * failure marker in its own transcript, so we keep our own.
  */
-export type ThreadTurnFailure = {
+export type ThreadTurnFailure = Pick<import("../turn-error").ThreadTurnError,
+  "errorCode" | "codexErrorInfo" | "httpStatusCode"> & {
   /** Stable id, used as a React key + dedupe handle. */
   id: string;
   /**
@@ -4310,17 +5093,21 @@ export type RemoveNavigationDirectoryRequest = {
   directoryKey: string;
   /** Archive owner-resolved members first, then recheck that the directory is empty. */
   archiveThreads?: boolean;
+  displayedMembershipRevision?: string;
   federationTarget?: FederationTarget;
 };
 export type RemoveNavigationDirectoryResponse = {
   directoryKey: string;
   cleanup?: ArchiveThreadCleanupResult[];
   registrationRetained?: true;
+  /** Archive Threads left these threads, and the project, because they were working. */
+  skippedBusy?: number;
 };
 
 /** Resolve complete directory membership on its owner; never accept a renderer row allowlist. */
 export type MarkNavigationDirectorySeenRequest = {
   directoryKey: string;
+  displayedMembershipRevision?: string;
   federationTarget?: FederationTarget;
 };
 export type MarkNavigationDirectorySeenResponse = { directoryKey: string; changedCount: number };

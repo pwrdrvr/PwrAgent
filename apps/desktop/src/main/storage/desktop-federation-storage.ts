@@ -13,6 +13,7 @@ const fields = {
   gatewayLastEndpoint: "federation_gateway_last_endpoint",
   pendingInviteToken: "federation_pending_invite_token",
   gatewayEnrolledAt: "federation_gateway_enrolled_at",
+  gatewayPwf3Migration: "federation_gateway_pwf3_migration",
   // The role the upstream gateway assigns this member, as JSON
   // `{ gatewayInstanceId, role }`; empty when it has not said.
   gatewayAssignedRole: "federation_gateway_assigned_role",
@@ -24,6 +25,9 @@ const fields = {
 /** Only federation-owned settings are available here, with each original write
  * left independent. Pairing and reset do not acquire a new transaction. */
 export const desktopFederationState = {
+  externalChangeVersion(): number {
+    return new FederationStore(getAppStateDb()).externalChangeVersion();
+  },
   read(field: keyof typeof fields): string | undefined {
     return getAppStateDb().getMeta(fields[field]);
   },
@@ -32,6 +36,14 @@ export const desktopFederationState = {
   },
   write(field: keyof typeof fields, value: string): void {
     getAppStateDb().setMeta(fields[field], value);
+  },
+  peerSupportsPwf3CheckoutV2(id: string, pinnedKey: string): boolean {
+    return getAppStateDb().getMeta(`federation_pwf3_checkout_v2:${id}`) === pinnedKey;
+  },
+  rememberPeerPwf3Checkout(id: string, pinnedKey: string | undefined): void {
+    const db = getAppStateDb();
+    const field = `federation_pwf3_checkout_v2:${id}`;
+    if ((db.getMeta(field) || "") !== (pinnedKey ?? "")) db.setMeta(field, pinnedKey ?? "");
   },
 };
 

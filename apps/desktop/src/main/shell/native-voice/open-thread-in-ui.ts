@@ -6,7 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/star-map-tools";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { requestShowThread } from "../window-show-thread";
-import { currentOperatorFocusWebContents, observeOperatorFocus } from "./operator-focus-registry";
+import { currentLocalMainOperatorFocusWebContents, observeOperatorFocus } from "./operator-focus-registry";
 
 type OpenThreadResponse = PwrAgentStarMapResponse<"open_thread">;
 
@@ -22,7 +22,7 @@ export function createOpenThreadInUi(deps: OpenThreadInUiDeps): (args: OpenThrea
   return async (args) => {
     const webContents = deps.window
       ? deps.window()
-      : currentOperatorFocusWebContents() ?? primaryMainWindowWebContents();
+      : currentLocalMainOperatorFocusWebContents() ?? primaryMainWindowWebContents();
     if (!webContents || webContents.isDestroyed()) {
       return { ok: false, error: { code: "ui_not_available", message: "No local PwrAgent main window is available to open the thread." } };
     }

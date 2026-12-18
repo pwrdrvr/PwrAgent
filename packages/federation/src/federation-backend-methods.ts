@@ -6,6 +6,11 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 // methods, never assign a different capability.
 export const FEDERATION_BACKEND_METHODS = {
   getNavigationQueryPage: "backend.getNavigationQueryPage",
+  listRemoteProjectRoots: "backend.listRemoteProjectRoots",
+  browseRemoteProjectFolders: "backend.browseRemoteProjectFolders",
+  registerRemoteProjectFolder: "backend.registerRemoteProjectFolder",
+  cloneRemoteProjectRepository: "backend.cloneRemoteProjectRepository",
+  cancelRemoteProjectClone: "backend.cancelRemoteProjectClone",
   removeNavigationDirectory: "backend.removeNavigationDirectory",
   archiveNavigationDirectory: "backend.archiveNavigationDirectory",
   markNavigationDirectorySeen: "backend.markNavigationDirectorySeen",
@@ -34,7 +39,13 @@ export const FEDERATION_BACKEND_METHODS = {
   analyzeUsageActivity: "backend.analyzeUsageActivity",
   inspectTokenMiserOutput: "backend.inspectTokenMiserOutput",
   analyzeThreadToolHistory: "backend.analyzeThreadToolHistory",
+  readTranscriptAudio: "backend.readTranscriptAudio",
   readTranscriptImage: "backend.readTranscriptImage",
+  // Separate so an owner that predates covers answers method_not_found and
+  // the viewer keeps the plain file chip.
+  renderTranscriptPdfCover: "backend.renderTranscriptPdfCover",
+  // Separate so an owner that predates PDF viewing answers method_not_found.
+  readTranscriptPdf: "backend.readTranscriptPdf",
   listSkills: "backend.listSkills",
   supportsMessagingPdfTools: "backend.supportsMessagingPdfTools",
   listBackends: "backend.listBackends",
@@ -48,6 +59,11 @@ export const FEDERATION_BACKEND_METHODS = {
   manageThreadMergeHolds: "backend.manageThreadMergeHolds",
   manageThreadDependencies: "backend.manageThreadDependencies",
   setThreadPin: "backend.setThreadPin",
+  /** Owners advertising `thread_settle_snooze`. */
+  setThreadSettledV1: "backend.setThreadSettledV1",
+  settleDirectoryUnpinnedV1: "backend.settleDirectoryUnpinnedV1",
+  setThreadSnoozeV1: "backend.setThreadSnoozeV1",
+  undoThreadPlacementV1: "backend.undoThreadPlacementV1",
   reorderThreadPins: "backend.reorderThreadPins",
   setDirectoryPin: "backend.setDirectoryPin",
   reorderDirectoryPins: "backend.reorderDirectoryPins",
@@ -71,6 +87,7 @@ export const FEDERATION_BACKEND_METHODS = {
   resolveProjectHeldWakeups: "backend.resolveProjectHeldWakeups",
   archiveThread: "backend.archiveThread",
   restoreThread: "backend.restoreThread",
+  undoArchiveThreadV1: "backend.undoArchiveThreadV1",
   startThread: "backend.startThread",
   forkThread: "backend.forkThread",
   startTurn: "backend.startTurn",
@@ -82,6 +99,7 @@ export const FEDERATION_BACKEND_METHODS = {
   readQueuedTurn: "backend.readQueuedTurn",
   cancelQueuedTurn: "backend.cancelQueuedTurn",
   releaseQueuedTurn: "backend.releaseQueuedTurn",
+  controlThreadTurnRecovery: "backend.controlThreadTurnRecovery",
   moveQueuedTurn: "backend.moveQueuedTurn",
   setQueuedTurnPaused: "backend.setQueuedTurnPaused",
   startReview: "backend.startReview",
@@ -108,6 +126,8 @@ export const FEDERATION_BACKEND_METHODS = {
   readThreadMcpConnections: "backend.readThreadMcpConnections",
   setThreadMcpConnections: "backend.setThreadMcpConnections",
   describeThreadMcpConnections: "backend.describeThreadMcpConnections",
+  readMcpApp: "backend.readMcpApp",
+  callMcpAppTool: "backend.callMcpAppTool",
   listThreadMcpServers: "backend.listThreadMcpServers",
   reloadCodexMcpConfig: "backend.reloadCodexMcpConfig",
   controlActiveTurn: "backend.controlActiveTurn",
@@ -129,7 +149,13 @@ export const FEDERATION_BACKEND_METHODS = {
   checkThreadBranchDrift: "backend.checkThreadBranchDrift",
   updateThreadExpectedBranch: "backend.updateThreadExpectedBranch",
   retainThreadBranchDrift: "backend.retainThreadBranchDrift",
+  // Owners advertising `thread_git_actions_v1`: Details › Folders & git.
+  switchThreadBranch: "backend.switchThreadBranch",
+  readThreadCommitPushPlan: "backend.readThreadCommitPushPlan",
+  draftThreadCommitMessage: "backend.draftThreadCommitMessage",
+  commitAndPushThread: "backend.commitAndPushThread",
   submitServerRequest: "backend.submitServerRequest",
+  approveGuardianDeniedAction: "backend.approveGuardianDeniedAction",
   runCodexEnvironmentAction: "backend.runCodexEnvironmentAction",
   stopCodexEnvironmentAction: "backend.stopCodexEnvironmentAction",
   listBackgroundTerminals: "backend.listBackgroundTerminals",
@@ -158,6 +184,7 @@ export const FEDERATION_BACKEND_METHODS = {
   readThreadWorktreeLock: "backend.readThreadWorktreeLock",
   removeLockedThreadWorktrees: "backend.removeLockedThreadWorktrees",
   renameThread: "backend.renameThread",
+  applicationWorkspaceExists: "backend.applicationWorkspaceExists",
   readApplications: "backend.readApplications",
   openApplication: "backend.openApplication",
   readMessagingPlatformStatuses: "backend.readMessagingPlatformStatuses",
@@ -167,6 +194,18 @@ export const FEDERATION_BACKEND_METHODS = {
   setCelestialIcon: "backend.setCelestialIcon",
   setFederationShortName: "backend.setFederationShortName",
   starMapIntake: "backend.starMapIntake",
+  // Owners advertising `factory_federation_v1`: Federated Factory reads & step execution.
+  readFactoryPeerLocalItems: "backend.readFactoryPeerLocalItems",
+  readFactoryPeerPrStates: "backend.readFactoryPeerPrStates",
+  advanceFactoryLocalStep: "backend.advanceFactoryLocalStep",
+  openFactoryLocalPullRequest: "backend.openFactoryLocalPullRequest",
+  controlFactoryThreadContinuation: "backend.controlFactoryThreadContinuation",
+  // Owners advertising `factory_federation_v2`: remote-only repo discovery,
+  // cross-machine Semi-auto policy control, and singleton Refinery fencing.
+  listFactoryPeerProjects: "backend.listFactoryPeerProjects",
+  readFactoryPeerPolicies: "backend.readFactoryPeerPolicies",
+  setFactoryPeerAutopilotMode: "backend.setFactoryPeerAutopilotMode",
+  syncFactoryRefineryAssignment: "backend.syncFactoryRefineryAssignment",
 } as const;
 
 export type FederationBackendMethod =
@@ -177,6 +216,11 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   FederationCapability
 > = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "remote_project_management_v1",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "remote_project_management_v1",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "turn_control",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "thread_navigation",
@@ -206,7 +250,10 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.analyzeUsageActivity]: "turn_control",
   [FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.readTranscriptAudio]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.readTranscriptImage]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.readTranscriptPdf]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.listSkills]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools]: "messaging_route",
   [FEDERATION_BACKEND_METHODS.listBackends]: "thread_detail",
@@ -222,6 +269,11 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.setThreadCheckoutHibernation]: "turn_control",
   [FEDERATION_BACKEND_METHODS.manageThreadMergeHolds]: "turn_control",
   [FEDERATION_BACKEND_METHODS.setThreadPin]: "thread_navigation",
+  // Settle files a thread away and marks it read, as Mark Read and Unpin do.
+  [FEDERATION_BACKEND_METHODS.setThreadSettledV1]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.setThreadSnoozeV1]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.undoThreadPlacementV1]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.reorderThreadPins]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.setDirectoryPin]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.reorderDirectoryPins]: "thread_navigation",
@@ -253,6 +305,7 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.resolveProjectHeldWakeups]: "turn_control",
   [FEDERATION_BACKEND_METHODS.archiveThread]: "turn_control",
   [FEDERATION_BACKEND_METHODS.restoreThread]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.undoArchiveThreadV1]: "turn_control",
   [FEDERATION_BACKEND_METHODS.startThread]: "turn_control",
   [FEDERATION_BACKEND_METHODS.forkThread]: "turn_control",
   [FEDERATION_BACKEND_METHODS.startTurn]: "turn_control",
@@ -264,6 +317,7 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.readQueuedTurn]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.cancelQueuedTurn]: "turn_control",
   [FEDERATION_BACKEND_METHODS.releaseQueuedTurn]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery]: "turn_control",
   [FEDERATION_BACKEND_METHODS.moveQueuedTurn]: "turn_control",
   [FEDERATION_BACKEND_METHODS.setQueuedTurnPaused]: "turn_control",
   [FEDERATION_BACKEND_METHODS.startReview]: "turn_control",
@@ -287,6 +341,8 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.readThreadMcpConnections]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.setThreadMcpConnections]: "turn_control",
   [FEDERATION_BACKEND_METHODS.describeThreadMcpConnections]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.readMcpApp]: "thread_detail",
+  [FEDERATION_BACKEND_METHODS.callMcpAppTool]: "turn_control",
   [FEDERATION_BACKEND_METHODS.listThreadMcpServers]: "thread_detail",
   [FEDERATION_BACKEND_METHODS.reloadCodexMcpConfig]: "turn_control",
   [FEDERATION_BACKEND_METHODS.controlActiveTurn]: "turn_control",
@@ -308,7 +364,19 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.checkThreadBranchDrift]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch]: "turn_control",
   [FEDERATION_BACKEND_METHODS.retainThreadBranchDrift]: "turn_control",
+  // A branch switch rewrites the thread's expected branch, as
+  // updateThreadExpectedBranch does. Commit & push writes and pushes the
+  // owner's checkout: no stricter grant exists to give it, because
+  // turn_control already lets a peer run an agent turn there that commits
+  // and pushes, and it is the grant mergeThreadPullRequestV1 rides. The plan
+  // and the drafted message exist only to feed that push, and the draft
+  // spends the owner's helper model.
+  [FEDERATION_BACKEND_METHODS.switchThreadBranch]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.draftThreadCommitMessage]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.commitAndPushThread]: "turn_control",
   [FEDERATION_BACKEND_METHODS.submitServerRequest]: "pending_request_control",
+  [FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction]: "pending_request_control",
   [FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction]: "environment_actions",
   [FEDERATION_BACKEND_METHODS.stopCodexEnvironmentAction]: "environment_actions",
   [FEDERATION_BACKEND_METHODS.listBackgroundTerminals]: "thread_detail",
@@ -338,6 +406,7 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Unlocks and removes a worktree on the owner's disk: as strict as a handoff.
   [FEDERATION_BACKEND_METHODS.removeLockedThreadWorktrees]: "turn_control",
   [FEDERATION_BACKEND_METHODS.renameThread]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.applicationWorkspaceExists]: "remote_window",
   [FEDERATION_BACKEND_METHODS.readApplications]: "remote_window",
   [FEDERATION_BACKEND_METHODS.openApplication]: "remote_window",
   // Read-only peer messaging health for the remote window's MSG chip.
@@ -363,12 +432,30 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Intake creates a thread and starts its first turn on the owning
   // instance — the same trust the materialize-launchpad path carries.
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "environment_actions",
+  // Federated Factory projections are read-only summaries scoped by canonical repository key.
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "thread_navigation",
+  // Advancing a pre-PR step, opening a PR, or dispatching post-merge continuation runs turns and Git/GitHub actions on the owner.
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "turn_control",
+  // Peer repo discovery and Autopilot/Refinery policy inspection are read-only navigation metadata.
+  [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "thread_navigation",
+  // Toggling a peer's Semi-auto mode or syncing a Refinery host assignment authorizes automated turns/merges.
+  [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "turn_control",
 };
 
 // Explicit deny decisions are exhaustive over the owner contract. Adding a new
 // owner method requires a security decision here, even though unknowns fail closed.
 export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.getNavigationQueryPage]: "deny",
+  [FEDERATION_BACKEND_METHODS.listRemoteProjectRoots]: "deny",
+  [FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders]: "deny",
+  [FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder]: "deny",
+  [FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository]: "deny",
+  [FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone]: "deny",
   [FEDERATION_BACKEND_METHODS.removeNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.archiveNavigationDirectory]: "deny",
   [FEDERATION_BACKEND_METHODS.markNavigationDirectorySeen]: "deny",
@@ -395,7 +482,10 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.analyzeUsageActivity]: "deny",
   [FEDERATION_BACKEND_METHODS.inspectTokenMiserOutput]: "deny",
   [FEDERATION_BACKEND_METHODS.analyzeThreadToolHistory]: "deny",
+  [FEDERATION_BACKEND_METHODS.readTranscriptAudio]: "deny",
   [FEDERATION_BACKEND_METHODS.readTranscriptImage]: "deny",
+  [FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover]: "deny",
+  [FEDERATION_BACKEND_METHODS.readTranscriptPdf]: "deny",
   [FEDERATION_BACKEND_METHODS.listSkills]: "deny",
   [FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools]: "deny",
   [FEDERATION_BACKEND_METHODS.listBackends]: "deny",
@@ -408,6 +498,10 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.manageThreadMergeHolds]: "deny",
   [FEDERATION_BACKEND_METHODS.manageThreadDependencies]: "deny",
   [FEDERATION_BACKEND_METHODS.setThreadPin]: "deny",
+  [FEDERATION_BACKEND_METHODS.setThreadSettledV1]: "deny",
+  [FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1]: "deny",
+  [FEDERATION_BACKEND_METHODS.setThreadSnoozeV1]: "deny",
+  [FEDERATION_BACKEND_METHODS.undoThreadPlacementV1]: "deny",
   [FEDERATION_BACKEND_METHODS.reorderThreadPins]: "deny",
   [FEDERATION_BACKEND_METHODS.setDirectoryPin]: "deny",
   [FEDERATION_BACKEND_METHODS.reorderDirectoryPins]: "deny",
@@ -429,6 +523,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.resolveProjectHeldWakeups]: "deny",
   [FEDERATION_BACKEND_METHODS.archiveThread]: "deny",
   [FEDERATION_BACKEND_METHODS.restoreThread]: "deny",
+  [FEDERATION_BACKEND_METHODS.undoArchiveThreadV1]: "deny",
   [FEDERATION_BACKEND_METHODS.startThread]: "deny",
   [FEDERATION_BACKEND_METHODS.forkThread]: "deny",
   [FEDERATION_BACKEND_METHODS.startTurn]: "deny",
@@ -440,6 +535,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readQueuedTurn]: "deny",
   [FEDERATION_BACKEND_METHODS.cancelQueuedTurn]: "deny",
   [FEDERATION_BACKEND_METHODS.releaseQueuedTurn]: "deny",
+  [FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery]: "deny",
   [FEDERATION_BACKEND_METHODS.moveQueuedTurn]: "deny",
   [FEDERATION_BACKEND_METHODS.setQueuedTurnPaused]: "deny",
   [FEDERATION_BACKEND_METHODS.startReview]: "deny",
@@ -463,6 +559,8 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readThreadMcpConnections]: "deny",
   [FEDERATION_BACKEND_METHODS.setThreadMcpConnections]: "deny",
   [FEDERATION_BACKEND_METHODS.describeThreadMcpConnections]: "deny",
+  [FEDERATION_BACKEND_METHODS.readMcpApp]: "deny",
+  [FEDERATION_BACKEND_METHODS.callMcpAppTool]: "deny",
   [FEDERATION_BACKEND_METHODS.listThreadMcpServers]: "deny",
   [FEDERATION_BACKEND_METHODS.reloadCodexMcpConfig]: "deny",
   [FEDERATION_BACKEND_METHODS.controlActiveTurn]: "deny",
@@ -484,7 +582,12 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.checkThreadBranchDrift]: "deny",
   [FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch]: "deny",
   [FEDERATION_BACKEND_METHODS.retainThreadBranchDrift]: "deny",
+  [FEDERATION_BACKEND_METHODS.switchThreadBranch]: "deny",
+  [FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan]: "deny",
+  [FEDERATION_BACKEND_METHODS.draftThreadCommitMessage]: "deny",
+  [FEDERATION_BACKEND_METHODS.commitAndPushThread]: "deny",
   [FEDERATION_BACKEND_METHODS.submitServerRequest]: "deny",
+  [FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction]: "deny",
   [FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction]: "deny",
   [FEDERATION_BACKEND_METHODS.stopCodexEnvironmentAction]: "deny",
   [FEDERATION_BACKEND_METHODS.listBackgroundTerminals]: "deny",
@@ -511,6 +614,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readThreadWorktreeLock]: "deny",
   [FEDERATION_BACKEND_METHODS.removeLockedThreadWorktrees]: "deny",
   [FEDERATION_BACKEND_METHODS.renameThread]: "deny",
+  [FEDERATION_BACKEND_METHODS.applicationWorkspaceExists]: "deny",
   [FEDERATION_BACKEND_METHODS.readApplications]: "deny",
   [FEDERATION_BACKEND_METHODS.openApplication]: "deny",
   [FEDERATION_BACKEND_METHODS.readMessagingPlatformStatuses]: "deny",
@@ -520,6 +624,15 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.setCelestialIcon]: "deny",
   [FEDERATION_BACKEND_METHODS.setFederationShortName]: "deny",
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "deny",
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "deny",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "deny",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "deny",
+  [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "deny",
+  [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "deny",
+  [FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]: "deny",
 } satisfies Record<(typeof FEDERATION_BACKEND_METHODS)[keyof typeof FEDERATION_BACKEND_METHODS], "deny" | "allow">;
 
 export const FEDERATION_PEER_ROLE_METHOD = "federation.peerRole.v1";
@@ -537,6 +650,15 @@ export const FEDERATION_PEER_ROLE_CHANGED_METHOD = "federation.peerRole.changed.
  * The reply is the role the peer now assigns.
  */
 export const FEDERATION_MEMBER_ROLE_DECLARE_METHOD = "federation.memberRole.declare.v1";
+/**
+ * A gateway asks a directly connected peer to verify reachability of the
+ * gateway's own configured route URLs using an armed `X-PwrAgent-Security-Probe`
+ * challenge. The peer strictly constrains target origins to its known gateway
+ * endpoints (never loopback or arbitrary hosts) and returns only the status and
+ * echoed `X-PwrAgent-Probe-Proof` header so the gateway can verify off-host
+ * reachability cryptographically.
+ */
+export const FEDERATION_PROBE_ROUTE_METHOD = "federation.probeRoute.v1";
 
 // Replies and subscription events are envelopes, not new owner requests.
 export function containedFederationMethodAllowed(method: string): boolean {

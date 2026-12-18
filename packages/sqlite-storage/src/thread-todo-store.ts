@@ -1,3 +1,4 @@
+import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ThreadTodo,
@@ -394,6 +395,9 @@ function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {
     threadId: row.thread_id,
     ...(row.todo_key ? { key: row.todo_key } : {}),
     ...(row.dependency_id ? { dependencyId: row.dependency_id } : {}),
+    ...((row.dependency_id?.startsWith("factory-notice:") && row.thread_id === sourceProject?.key && !action)
+      || (row.thread_id.startsWith(DIRECTOR_TODO_OWNER_PREFIX) && action?.type === "start_thread" && action.directorDestination)
+      ? { ownerKind: "project" as const } : {}),
     kind: row.kind,
     status: isThreadTodoStatus(row.status) ? row.status : "open",
     title: row.title,
@@ -412,10 +416,33 @@ function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {
   };
 }
 
+function normalizedRepositoryKey(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizedRepositoryKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const normalized = normalizedRepositoryKey(entry);
+    if (normalized) seen.add(normalized);
+  }
+  return seen.size > 0 ? [...seen] : undefined;
+}
+
 function projectJson(project: ThreadTodoProject | undefined): string | null {
-  return project
-    ? JSON.stringify({ key: project.key, label: project.label, path: project.path })
-    : null;
+  if (!project) return null;
+  const repositoryKey = normalizedRepositoryKey(project.repositoryKey);
+  const repositoryKeys = normalizedRepositoryKeys(project.repositoryKeys);
+  return JSON.stringify({
+    key: project.key,
+    label: project.label,
+    path: project.path,
+    ...(repositoryKey ? { repositoryKey } : {}),
+    ...(repositoryKeys ? { repositoryKeys } : {}),
+  });
 }
 
 function itemsJson(items: ThreadTodoItem[] | undefined): string | null {
@@ -448,12 +475,23 @@ function parseItems(value: string | null): ThreadTodoItem[] {
 
 function parseProject(value: string | null): ThreadTodoProject | undefined {
   const project = parseJson<Partial<ThreadTodoProject>>(value);
-  return project
-    && typeof project.key === "string"
-    && typeof project.label === "string"
-    && typeof project.path === "string"
-    ? { key: project.key, label: project.label, path: project.path }
-    : undefined;
+  if (
+    !project
+    || typeof project.key !== "string"
+    || typeof project.label !== "string"
+    || typeof project.path !== "string"
+  ) {
+    return undefined;
+  }
+  const repositoryKey = normalizedRepositoryKey(project.repositoryKey);
+  const repositoryKeys = normalizedRepositoryKeys(project.repositoryKeys);
+  return {
+    key: project.key,
+    label: project.label,
+    path: project.path,
+    ...(repositoryKey ? { repositoryKey } : {}),
+    ...(repositoryKeys ? { repositoryKeys } : {}),
+  };
 }
 
 function parseJson<T>(value: string | null): T | undefined {

@@ -15,6 +15,88 @@ Tunnel presence is independent of peer identity and running work. Federation
 does not replicate its owner-local transcript onto the gateway for recovery
 after loss of the outpost disk.
 
+## PwrAgent Connect
+
+[Connect for iPhone](../apps/ios/README.md) uses `/v3/fed/ws` on
+the owner's existing Federation gateway after testing Access enforcement.
+The phone signs in with Managed OAuth before opening its WebSocket. The
+gateway independently verifies the Access JWT on every upgrade. The signed
+app pins the computer from a QR code. The owner approves the phone's
+signed key on a matching code. Only the endpoints
+hold PWF3 traffic keys. An approved phone can list local threads and read
+pages. A separate grant enables durable text replies and receipt lookups.
+No request can be forwarded to another owner. This path needs no hosted
+account directory. The [workerd experiment](../packages/federation/relay/README.md)
+tests a separate, read-only alternative.
+
+### Cloudflare account authorization
+
+Gateway setup uses the [Cloudflare API authorization code flow](https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/)
+with S256 PKCE. A distributor registers a desktop client with token
+authentication method `none`, redirect `http://127.0.0.1:47839/callback` and the
+seven required scopes below. Set `PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID` to its
+public client ID when building the desktop. No client secret belongs in
+the build. Private registrations serve members of the registering account.
+Distribution to other accounts requires Cloudflare's public visibility
+and verified client domain. Confirm the exact loopback redirect and scopes
+in an isolated registration before enabling the button in distribution.
+
+| Scope | Use |
+| --- | --- |
+| `zone.read` | Discover active domains and verify the selected account |
+| `dns.write` | Check for conflicts and publish the proxied CNAME |
+| `zone-access.read` | Reject competing zone applications |
+| `argotunnel.write` | Create and configure the tunnel |
+| `access.write` | Create the whole-host application and two policies |
+| `access-org.read` | Obtain the issuer for assertion verification |
+| `access-service-token.write` | Mint the gateway validator |
+
+Cloudflare labels both the account and zone permissions “Access: Apps and
+Policies”. Select **Read** on the zone and **Edit** on the account. Verify
+the IDs on the registered client. Selecting both on the zone registers
+`zone-access.write` and Cloudflare rejects the requested `access.write`
+with `invalid_scope` before displaying consent.
+
+Check Cloudflare's [catalog mirror](https://github.com/cloudflare/mcp/blob/82d1414046dd7f934a91b75dd0dfd3eb797a3456/src/auth/derived-oauth-scopes.json)
+against the [authenticated catalog](https://developers.cloudflare.com/api/iam/oauth-scopes/methods/list/)
+when registering. The main process owns state, verifier and bearer. Setup
+requests no offline access. Disconnect drops the in-memory authorization.
+A build without a registration uses an [account token template](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/).
+Group IDs distinguish zone and account Access permissions. The template uses
+the combined Access organization, identity provider and group read permission.
+Account token creation requires API Token Provisioning or Super Administrator.
+Both routes discover zones with the same read-only requests. The preview
+cannot prove write permissions. Provisioning repeats conflict checks, audits
+the live Access application before DNS and records partial work for resume.
+
+The first DNS publication saves a two-minute deadline with the DNS record ID.
+During that window the connector can start, but startup, status refreshes,
+validation and iPhone sign-in discovery must not resolve the new hostname.
+The OS can cache an early negative answer even after the upstream resolver
+has the new address. Settings shows the
+remaining time and runs admission checks at the deadline while authorized.
+Resuming a setup with an existing DNS record never restarts the wait.
+The administration grant never goes to a phone or into the gateway record.
+
+### Desktop pairing through Connect
+
+An active sign-in gateway can issue a five-minute, single-use CPace v2
+code with contained access. The invitation inside the exchange carries the
+gateway identity and Noise pins and only the gateway’s public WSS origin.
+The listener and advertised routes for other peers stay unchanged.
+
+The joining desktop confirms the hostname and signs in to that host’s
+Cloudflare Access application with Managed OAuth. Its main process stages
+the grant for that window and sends the bearer only to the confirmed HTTPS
+pairing route, without following redirects. It checks the decrypted
+invitation against the same origin before saving the grant and installing
+the client configuration. The subsequent authenticated WSS enrollment
+consumes the invitation. Claiming the code alone does not establish a peer.
+
+The gateway needs no Cloudflare administration grant to issue the code.
+Service-token and mTLS gateways still export encrypted setup files for
+their per-client credentials. Older sign-in files remain importable.
+
 ## Trust Model
 
 - Cloudflare Tunnel is a reachability and edge-filtering layer. It can restrict
@@ -74,6 +156,18 @@ its maintained state, then runs Git or `gh` locally. Scheduled operations
 require the dedicated `scheduled_actions` capability rather than inheriting
 broad turn control. Capability checks remain attached to every method, so an
 older or restricted peer fails closed instead of silently executing locally.
+
+Remote project management uses `remote_project_management_v1` and requires an
+owner-side grant for the authenticated viewer. Set
+`remote_project_manager_ids = ["<viewer instance ID>"]` in the owner's
+`[federation]` profile table. Desktop owners also set
+`remote_project_roots = ["/absolute/canonical/projects"]`. Outposts use the
+workspace passed to `serve --workspace`. Roots default to empty on desktop and
+the grant defaults to empty on every host. The owner runs HTTPS clones with
+its bundled Git and its own Git credential helpers. It stages each clone in a
+private directory and reserves the destination without replacing an existing
+folder. The remote checkout leaves Git LFS content as pointers. Fetch large
+files on the owner when needed. Contained callers cannot use these methods.
 
 Transcript images stay behind the renderer-safe `pwragent-image://` protocol.
 For a remote thread, the viewer rewrites owner-local image URLs to identify the

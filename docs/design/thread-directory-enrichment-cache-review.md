@@ -133,7 +133,7 @@ provider pagination and live Git working-state probes are unchanged.
 
 ## Budgets and regression evidence
 
-Checked-in counts live in `__tests__/fixtures/git-subprocess-budgets.json`.
+Checked-in counts now live in `apps/desktop/src/main/__tests__/fixtures/process-fanout-budgets.json` (migrated from the legacy `__tests__/fixtures/git-subprocess-budgets.json`).
 
 | Scenario | Before | After |
 |---|---:|---:|

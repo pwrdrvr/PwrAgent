@@ -85,7 +85,7 @@ export function SubthreadDraftRow(props: {
   return (
     <div
       ref={shellRef}
-      className={`thread-row-shell thread-row-shell--draft${
+      className={`thread-row-shell${
         nested ? " thread-row-shell--nested" : ""
       }`}
       data-subthread-draft={draft.selectionKey}

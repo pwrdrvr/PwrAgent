@@ -1,4 +1,7 @@
-import type { ThreadExecutionMode } from "./contracts/normalized-app-server";
+import type {
+  AppServerApprovalPolicy,
+  ThreadExecutionMode,
+} from "./contracts/normalized-app-server";
 
 /**
  * Every execution mode, least access first. Escalation checks compare modes
@@ -48,10 +51,13 @@ const DEFAULT_ACCESS_SANDBOXES: readonly string[] = ["read-only", "workspace-wri
  * less access.
  */
 export function threadExecutionModeForRawPermissions(params: {
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
 }): ThreadExecutionMode {
-  const approvalPolicy = params.approvalPolicy?.trim();
+  if (params.approvalPolicy !== undefined && typeof params.approvalPolicy !== "string") {
+    return "full-access";
+  }
+  const approvalPolicy = typeof params.approvalPolicy === "string" ? params.approvalPolicy.trim() : undefined;
   const sandbox = params.sandbox?.trim();
   if (approvalPolicy && !DEFAULT_ACCESS_APPROVAL_POLICIES.includes(approvalPolicy)) {
     return "full-access";

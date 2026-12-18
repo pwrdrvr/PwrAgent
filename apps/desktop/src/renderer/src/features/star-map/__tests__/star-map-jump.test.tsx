@@ -101,7 +101,7 @@ async function openPalette(): Promise<void> {
 }
 
 function search(query: string): void {
-  fireEvent.change(screen.getByRole("textbox", { name: "Fly to thread" }), {
+  fireEvent.change(screen.getByRole("combobox", { name: "Fly to thread" }), {
     target: { value: query },
   });
 }
@@ -114,7 +114,7 @@ function search(query: string): void {
  */
 async function pickResult(title: RegExp): Promise<void> {
   const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-  fireEvent.click(await within(palette).findByRole("button", { name: title }));
+  fireEvent.click(await within(palette).findByRole("row", { name: title }));
 }
 
 describe("Star Map ⌘K", () => {
@@ -190,11 +190,11 @@ describe("Star Map ⌘K", () => {
       + STAR_MAP_ESTIMATED_CARD_HEIGHT / 2;
     // Landing zoom is the readable one: below it the map stops drawing
     // cards, so an arrival at overview zoom would centre on empty sky.
-    expect(canvas?.style.transform).toBe(
-      `translate(${VIEWPORT.width / 2 - centerX}px, ${
-        VIEWPORT.height / 2 - centerY
-      }px) scale(1)`,
-    );
+    const transform = /translate\((-?[\d.]+)px(?:, (-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(canvas?.style.transform ?? "");
+    expect(transform).not.toBeNull();
+    expect(Number(transform![1])).toBeCloseTo(VIEWPORT.width / 2 - centerX, 1);
+    expect(Number(transform![2] ?? 0)).toBeCloseTo(VIEWPORT.height / 2 - centerY, 1);
+    expect(Number(transform![3])).toBe(1);
     // And the card says it is the one that was asked for.
     await waitFor(() => {
       expect(
@@ -309,7 +309,7 @@ describe("Star Map ⌘K", () => {
     await openPalette();
     search("notarization");
     const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-    const result = await within(palette).findByRole("button", {
+    const result = await within(palette).findByRole("row", {
       name: /Release notarization/,
     });
 

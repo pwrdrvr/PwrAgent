@@ -1,5 +1,19 @@
-import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown, releaseOwnerFederationLeaseSync } from "../owner-services";
+import { probeEmbeddings } from "../embeddings/embedding-probe";
+import {
+  disposeOwnerServices,
+  disposeOwnerServicesForBootstrapGraduation,
+  disposeOwnerServicesSync,
+  prepareOwnerShutdown,
+  releaseOwnerFederationLeaseSync,
+  startOwnerServices,
+  type OwnerServices,
+} from "../owner-services";
+import type {
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
+} from "@pwragent/shared/contracts/settings";
 
+import { disposeCodexUserUpdateIpc, registerCodexUserUpdateIpc } from "./ipc/codex-user-update";
 import { createDesktopOwnerHostServices } from "./owner-host-services";
 import { nativeVoiceBusy, nativeVoiceMediaRules, registerNativeVoiceIpcHandlers } from "./ipc/native-voice";
 import { registerAudioTranscriptionIpc } from "./ipc/audio-transcription";
@@ -11,6 +25,8 @@ import {
   relaunchForLinuxSecretStore,
 } from "./linux-password-store";
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell } from "electron";
+import { openExternal, openPath } from "./open-external";
+import { restoreStartupEnvironmentAfterToolkit } from "./startup-environment";
 import { performance } from "node:perf_hooks";
 
 
@@ -32,7 +48,8 @@ import {
   disposeScheduledActionIpcHandlers,
   registerScheduledActionIpcHandlers,
 } from "./ipc/scheduled-actions-ipc";
-import { registerThreadTodoIpcHandlers } from "./ipc/thread-todos-ipc";
+import { registerAgentNotificationIpcHandlers } from "./ipc/agent-notifications-ipc";
+import { disposeThreadTodoIpcHandlers, registerThreadTodoIpcHandlers } from "./ipc/thread-todos-ipc";
 import { registerThreadPullRequestMergeIpcHandlers } from "./ipc/thread-pull-request-merge-ipc";
 import { registerCodexEnvironmentEditorIpcHandlers } from "./ipc/codex-environment-editor-ipc";
 import { registerResourceCheckoutIpcHandlers } from "./ipc/resource-checkout-ipc";
@@ -53,11 +70,13 @@ import {
   initAutoUpdater,
   PWRAGENT_DEV_FAKE_UPDATE_ENV,
   PWRAGENT_DEV_FAKE_UPDATE_STEP_MS_ENV,
+  rebindAutoUpdaterConfigStoreSubscription,
   registerAppUpdateIpcHandlers,
 } from "./auto-updater";
 import { showAppLogWindow } from "./app-log-window";
 import { showChangelogWindow } from "./changelog-window";
 import { showUsageActivityWindow } from "./usage-activity-window";
+import { showFactoryWindow } from "./factory-window";
 import { showResourcesWindow } from "./resources-window";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import {
@@ -68,7 +87,12 @@ import {
   PWRAGENT_DOCUMENTATION_URL,
   PWRAGENT_HOMEPAGE_URL,
 } from "../../shared/app-metadata";
-import { WINDOW_OPEN_SETTINGS_CHANNEL } from "../../shared/ipc";
+import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from "../../shared/ipc";
+import {
+  extractFederationPairingDeepLinkFromArgv,
+  handleFederationPairingDeepLinkUrl,
+  registerFederationPairingDeepLinkWindowOpener,
+} from "./federation-pairing-deep-link";
 import {
   disposeApplicationIpcHandlers,
   registerApplicationIpcHandlers,
@@ -142,7 +166,7 @@ import {
 } from "./ipc/restart-gate";
 import {
   disposeProfilesIpcHandlers,
-  listDesktopPwrAgentProfiles,
+  listDesktopPwrAgentProfilesForMenu,
   openDesktopPwrAgentProfile,
   registerProfilesIpcHandlers,
 } from "./ipc/profiles";
@@ -166,6 +190,7 @@ import {
   onKeybindingsChanged,
   registerKeybindingsIpcHandlers,
 } from "./ipc/keybindings";
+import { registerSavedPromptsIpcHandlers } from "./ipc/saved-prompts-ipc";
 import {
   disposeWindowPointerIpcHandlers,
   registerWindowPointerIpcHandlers,
@@ -175,6 +200,7 @@ import {
   getMainLogger,
   initializeMainLogger,
   resolveMainLogProfileName,
+  switchMainLogProfile,
 } from "../log";
 import { StartupCpuProfiler } from "./diagnostics/startup-cpu-profiler";
 import { isRenderingDiagnosticsWindow, stopRenderingDiagnostics } from "./diagnostics/rendering-capture";
@@ -185,10 +211,10 @@ import { recordStartupProfileEvent } from "../diagnostics/startup-profile-events
 
 
 
-import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
+import { getDesktopConfigStore, getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { E2E_ACP_DISCOVERY_ROOT_ENV } from "../settings/desktop-settings-env";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
-import { disposeAppState, recordBootDecision } from "../storage/desktop-state-lifecycle";
+import { disposeAppState, markProfileRendererReady, recordBootDecision } from "../storage/desktop-state-lifecycle";
 import type { AutoVacuumConversion } from "../storage/desktop-state-lifecycle";
 import {
   createMainWindow,
@@ -196,13 +222,16 @@ import {
   isFederationWindowWebContents,
   listRearmableHotCpuProfiles,
   rearmHotCpuProfile,
+  rebindWindowConfigStoreSubscriptions,
   stopWindowDiagnostics,
 } from "./window";
-import { subscribersForChannel } from "./window-channels";
+import { primaryMainWindowWebContents } from "./primary-main-window";
+import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-channels";
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
-import { requestOpenSettings } from "./window-open-settings";
+import { requestOpenEvacuation } from "./window-open-evacuation";
+import { registerSettingsWindowOpener, requestOpenSettings } from "./window-open-settings";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { requestReplayOnboarding } from "./window-replay-onboarding";
 import { requestCopyLocalDiagnosticsInfo } from "./window-copy-local-diagnostics-info";
@@ -222,8 +251,10 @@ import {
   type QuitRequestSource,
 } from "./quit-manager";
 import { retryQuitAfterDispatch } from "./quit-retry";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { watchSystemShutdown } from "./system-shutdown";
 import {
+  createCachedFederatedImageResolver,
   installTranscriptImageProtocol,
   registerTranscriptImageProtocolScheme,
 } from "./transcript-image-protocol";
@@ -235,17 +266,21 @@ import {
   assertUnreachableProfileBootDecision,
   buildDockProfileSnapshot,
   cleanupBootstrapProfile,
+  findLiveProfileRuntimeMarkers,
   PWRAGENT_PROFILE_AUTO_CREATE_ENV,
+  requestProfileInstanceFocus,
   resolveActiveProfileDir,
   resolveActiveProfileName,
   resolveProfileBootDecision,
+  resolveProfileDir,
   resolvePwragentRoot,
+  setActiveProfileNameForBootstrapGraduation,
   startProfileFocusRequestWatcher,
   writeDockProfileSnapshot,
   type ProfileBootDecision,
   type ProfileFocusRequestWatcher,
 } from "../profile";
-import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { isBootstrapProfile } from "../profile-service";
 import { importOnboardingProjectSeed } from "../onboarding/onboarding-project-seed";
 import {
   isSecretStorageDisabledByEnv,
@@ -322,8 +357,13 @@ let integratedTerminalShutdownPromise: Promise<void> | undefined;
 let rendererWindowShutdownPromise: Promise<void> | undefined;
 let finalQuitPromise: Promise<void> | undefined;
 let quitInProgress = false;
+let bootstrapGraduationInProgress = false;
+let bootstrapGraduationTargetProfile: string | undefined;
+let bootstrapGraduationPromise: Promise<ActivateGraduatedBootstrapProfileResponse> | undefined;
 let startupWindowCreated = false;
 let profileFocusRequestWatcher: ProfileFocusRequestWatcher | null = null;
+let unsubscribeFederationPeerStatus: (() => void) | undefined;
+let unsubscribeFederationPeerLabels: (() => void) | undefined;
 let startupCpuProfilerForNewWindows: StartupCpuProfiler | undefined;
 
 // --- Boot failure surfacing -------------------------------------------------
@@ -338,6 +378,7 @@ let lastBootError: unknown;
 
 function markMainWindowBooted(): void {
   mainWindowEverShown = true;
+  markProfileRendererReady();
 }
 
 function formatBootError(error: unknown): string {
@@ -393,7 +434,7 @@ function surfaceBootFailure(reason: string, error?: unknown): void {
     });
   }
   if (logFilePath && choice === 0) {
-    void shell.openPath(logFilePath);
+    void openPath(logFilePath);
   } else if (logFilePath && choice === 1) {
     shell.showItemInFolder(logFilePath);
   } else {
@@ -486,6 +527,7 @@ function disposeMainProcessResourcesSync(options?: {
   mainProcessResourcesDisposed = true;
   profileFocusRequestWatcher?.stop();
   profileFocusRequestWatcher = null;
+  disposeFederationMenuRefreshHandlers();
   startupCpuProfilerForNewWindows = undefined;
   disposeAgentIpcHandlers();
   disposeScheduledActionIpcHandlers();
@@ -498,6 +540,7 @@ function disposeMainProcessResourcesSync(options?: {
   disposeComposerDraftIpcHandlers();
   disposeDiagnosticsIpcHandlers();
   disposeRendererErrorIpcHandlers();
+  disposeThreadTodoIpcHandlers();
   disposeFederationIpcHandlers();
   disposeStarMapIpcHandlers();
   disposeImageNormalizationIpcHandlers();
@@ -510,7 +553,8 @@ function disposeMainProcessResourcesSync(options?: {
   disposeQuitBlockerIpcHandlers();
   disposeRestartGateIpcHandlers();
   disposeProfilesIpcHandlers();
-  disposeSettingsIpcHandlers();
+  void disposeSettingsIpcHandlers();
+  disposeCodexUserUpdateIpc();
   disposeKeybindingsIpcHandlers();
   disposeAppIconDragIpcHandlers();
   disposeWindowPointerIpcHandlers();
@@ -652,6 +696,12 @@ async function disposeMainProcessResources(source: string): Promise<void> {
     childProcessDiagnostics.snapshot("shutdown-started");
     try {
       await flushDiagnostics(source);
+      // Wait for any in-flight bootstrap graduation to abort or finish before
+      // closing windows and disposing owner services, so graduation cannot
+      // spin up active-profile state after mainProcessResourcesDisposed is set.
+      if (bootstrapGraduationPromise) {
+        await bootstrapGraduationPromise.catch(() => undefined);
+      }
       // Electron emits before-quit while renderer windows are still live. Close
       // them first so in-flight renderer work cannot cross the boundary where
       // IPC handlers and their backing stores are disposed.
@@ -863,11 +913,13 @@ function focusPwrAgentWindows(): void {
   );
   if (windows.length === 0) {
     quitAppOnMainWindowClose(
-      createMainWindow(
-        startupCpuProfilerForNewWindows
+      createMainWindow({
+        // Any main window that shows stamps the profile runtime's readiness.
+        onShown: markMainWindowBooted,
+        ...(startupCpuProfilerForNewWindows
           ? { startupCpuProfiler: startupCpuProfilerForNewWindows }
-          : undefined,
-      ),
+          : {}),
+      }),
     );
     app.focus({ steal: true });
     return;
@@ -893,14 +945,24 @@ function installProfileFocusRequestWatcher(): void {
   profileFocusRequestWatcher = startProfileFocusRequestWatcher(
     resolveActiveProfileName(),
     {
-      onFocus: focusPwrAgentWindows,
+      onFocus: (request) => {
+        focusPwrAgentWindows();
+        if (request?.deepLinkUrl) {
+          handleFederationPairingDeepLinkUrl(request.deepLinkUrl);
+        }
+      },
     },
   );
 }
 
 function openProfileFromMenu(profile: string): Promise<void> {
-  return Promise.resolve(openDesktopPwrAgentProfile({ profile }))
-    .then(() => undefined)
+  return openDesktopPwrAgentProfile({ profile })
+    .then(() => undefined, (error: unknown) => {
+      mainLog.warn("failed to open profile from menu", {
+        profile,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    })
     .finally(refreshProfileMenus);
 }
 
@@ -910,7 +972,7 @@ function installDockMenu(): void {
   const materializedProfiles = new Set(
     snapshot.profiles.map((profile) => profile.name),
   );
-  const profiles = listDesktopPwrAgentProfiles().profiles
+  const profiles = listDesktopPwrAgentProfilesForMenu()
     .filter((profile) => materializedProfiles.has(profile.name));
   // Refresh this on every macOS run so an upgraded installation gets a Dock
   // menu even when its existing profiles registry did not otherwise change.
@@ -933,12 +995,21 @@ function refreshProfileMenus(): void {
   installDockMenu();
 }
 
-function installApplicationMenu(): void {
+type ConnectedPeerTargets = ReturnType<
+  ReturnType<typeof getDesktopFederationRuntime>["connectedPeerTargets"]
+>;
+
+let federationMenuRefreshGeneration = 0;
+let federationMenuRefreshPending = false;
+
+function installApplicationMenu(options?: {
+  connectedPeers?: ConnectedPeerTargets;
+}): void {
   const resourceCheckouts = getResourceCheckoutService();
   const developerMode =
     getDesktopConfigStore().read("general").settings.developerMode
     ?? !app.isPackaged;
-  const profiles = listDesktopPwrAgentProfiles().profiles;
+  const profiles = listDesktopPwrAgentProfilesForMenu();
   // The Profiles check marks the focused window's profile. A remote
   // instance's window runs a profile that is not one of these rows.
   const focusedWindow = BrowserWindow.getFocusedWindow();
@@ -958,8 +1029,10 @@ function installApplicationMenu(): void {
   // torn-down app state in tests) just render the menu without peers.
   let federationPeers: ApplicationMenuFederationPeer[];
   try {
-    federationPeers = getDesktopFederationRuntime()
-      .connectedPeerTargets()
+    const connectedPeers =
+      options?.connectedPeers
+      ?? getDesktopFederationRuntime().connectedPeerTargets();
+    federationPeers = connectedPeers
       .filter((peer) => peer.capabilities.includes("remote_window"))
       .map((peer) => ({
         instanceId: peer.target.instanceId,
@@ -980,6 +1053,25 @@ function installApplicationMenu(): void {
     windows,
     actions: {
       checkForUpdates: () => {
+        const focused = BrowserWindow.getFocusedWindow();
+        const focusedIsLocalMain = Boolean(
+          focused
+          && !focused.isDestroyed()
+          && isLocalMainWindowWebContents(focused.webContents),
+        );
+        if (!focusedIsLocalMain) {
+          const localWebContents = primaryMainWindowWebContents();
+          const localWindow = localWebContents
+            ? BrowserWindow.fromWebContents(localWebContents)
+            : undefined;
+          if (localWindow && !localWindow.isDestroyed()) {
+            if (localWindow.isMinimized()) {
+              localWindow.restore();
+            }
+            localWindow.show();
+            localWindow.focus();
+          }
+        }
         void checkForAppUpdatesNow("menu");
       },
       copyLocalDiagnosticsInfo: requestCopyLocalDiagnosticsInfo,
@@ -999,7 +1091,7 @@ function installApplicationMenu(): void {
         requestOpenMainView("automations");
       },
       openDocumentation: async () => {
-        await shell.openExternal(PWRAGENT_DOCUMENTATION_URL);
+        await openExternal(PWRAGENT_DOCUMENTATION_URL);
       },
       openFederationWindow: (peer) => {
         const connectedPeer = getDesktopFederationRuntime()
@@ -1012,7 +1104,7 @@ function installApplicationMenu(): void {
         createFederationWindow({ peer: connectedPeer });
       },
       openIssueReporter: async () => {
-        await shell.openExternal(PWRAGENT_ISSUE_REPORTER_URL);
+        await openExternal(PWRAGENT_ISSUE_REPORTER_URL);
       },
       openNewProfile: () => {
         requestOpenSettings("profiles", PROFILES_SETTINGS_CREATE_SUBSECTION);
@@ -1027,24 +1119,30 @@ function installApplicationMenu(): void {
         requestOpenSettings("profiles");
       },
       openSecurityReporter: async () => {
-        await shell.openExternal(PWRAGENT_SECURITY_REPORTER_URL);
+        await openExternal(PWRAGENT_SECURITY_REPORTER_URL);
       },
       openSettings: () => {
         requestOpenSettings();
       },
       openSource: async () => {
-        await shell.openExternal(PWRAGENT_SOURCE_URL);
+        await openExternal(PWRAGENT_SOURCE_URL);
       },
       openThreadMaintenance: () => {
         requestOpenThreadMaintenance();
+      },
+      openMoveWork: () => {
+        requestOpenEvacuation();
       },
       openThreadSearch: () => {
         requestOpenMainView("search");
       },
       openWebsite: async () => {
-        await shell.openExternal(PWRAGENT_HOMEPAGE_URL);
+        await openExternal(PWRAGENT_HOMEPAGE_URL);
       },
       pasteWithoutFormatting: requestPasteWithoutFormatting,
+      undoThreadAction: () => {
+        BrowserWindow.getFocusedWindow()?.webContents.send(WINDOW_UNDO_THREAD_ACTION_CHANNEL);
+      },
       quit: () => {
         void requestQuit({ source: "menu" });
       },
@@ -1063,6 +1161,9 @@ function installApplicationMenu(): void {
       showUsageActivityWindow: () => {
         showUsageActivityWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
       },
+      showFactoryWindow: () => {
+        showFactoryWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
+      },
       ...(resourceCheckouts ? {
         showResourcesWindow: () => {
           showResourcesWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
@@ -1075,6 +1176,50 @@ function installApplicationMenu(): void {
   Menu.setApplicationMenu(applicationMenu);
   applicationMenuOffersResources = Boolean(resourceCheckouts);
   reapplyAuxiliaryWindowMenuBars();
+}
+
+function disposeFederationMenuRefreshHandlers(): void {
+  unsubscribeFederationPeerStatus?.();
+  unsubscribeFederationPeerStatus = undefined;
+  unsubscribeFederationPeerLabels?.();
+  unsubscribeFederationPeerLabels = undefined;
+  federationMenuRefreshGeneration += 1;
+  federationMenuRefreshPending = false;
+}
+
+function installFederationMenuRefreshHandlers(): void {
+  disposeFederationMenuRefreshHandlers();
+  const generation = federationMenuRefreshGeneration;
+  // Profiles → Remote Instances and remote window titles both draw peer
+  // labels, which change with connectivity (a reconnect, or a sibling
+  // profile that adds a "/ <profile>" suffix), advertised directory labels,
+  // and short names. Coalesce burst transitions from one directory update or
+  // disconnect into a single menu and title rebuild.
+  const scheduleRefreshPeerLabels = (): void => {
+    if (federationMenuRefreshPending || mainProcessResourcesDisposed) return;
+    federationMenuRefreshPending = true;
+    queueMicrotask(() => {
+      if (
+        generation !== federationMenuRefreshGeneration
+        || mainProcessResourcesDisposed
+      ) {
+        return;
+      }
+      federationMenuRefreshPending = false;
+      let connectedPeers: ConnectedPeerTargets;
+      try {
+        connectedPeers = getDesktopFederationRuntime().connectedPeerTargets();
+      } catch {
+        connectedPeers = [];
+      }
+      refreshFederationWindowTitles(connectedPeers);
+      installApplicationMenu({ connectedPeers });
+    });
+  };
+  unsubscribeFederationPeerStatus =
+    getDesktopFederationRuntime().onPeerStatusChanged(scheduleRefreshPeerLabels);
+  unsubscribeFederationPeerLabels =
+    getDesktopFederationRuntime().onPeerLabelsChanged(scheduleRefreshPeerLabels);
 }
 
 function installWindowMenuRefreshHandlers(): void {
@@ -1127,17 +1272,7 @@ function installWindowMenuRefreshHandlers(): void {
   app.on("did-become-active", () => {
     activationWindowRestorer.becomeActive();
   });
-  // Profiles → Remote Instances and remote window titles both draw peer
-  // labels, which change with connectivity (a reconnect, or a sibling
-  // profile that adds a "/ <profile>" suffix) and with short names.
-  const refreshPeerLabels = (): void => {
-    refreshFederationWindowTitles(
-      getDesktopFederationRuntime().connectedPeerTargets(),
-    );
-    installApplicationMenu();
-  };
-  getDesktopFederationRuntime().onPeerStatusChanged(refreshPeerLabels);
-  getDesktopFederationRuntime().onShortNamesChanged(refreshPeerLabels);
+  installFederationMenuRefreshHandlers();
 }
 
 /**
@@ -1216,6 +1351,240 @@ function reportAutoVacuumConversion(
   });
 }
 
+function ownerServiceShutdownOptions() {
+  return {
+    closeTerminal: async () => {
+      await (integratedTerminalShutdownPromise ??= Promise.resolve(
+        disposeIntegratedTerminalIpcHandlers(),
+      ));
+    },
+    closeMessagingStatus: disposeMessagingStatusIpcHandlers,
+    closeAppServerIpc: disposeAppServerIpcHandlers,
+    observer: {
+      phaseStarted: (phase: string) => {
+        if (bootstrapGraduationInProgress) return;
+        const diagnosticPhase = toE2eShutdownPhase(phase);
+        if (diagnosticPhase) {
+          e2eShutdownDiagnostics.beginPhase(diagnosticPhase);
+        }
+      },
+      phaseFinished: (outcome: {
+        name: string;
+        outcome: Exclude<E2eShutdownPhase, "overall" | "renderer-window"> extends never
+          ? never
+          : "completed" | "failed" | "timed-out" | "skipped";
+        durationMs: number;
+      }) => {
+        if (bootstrapGraduationInProgress) return;
+        const diagnosticPhase = toE2eShutdownPhase(outcome.name);
+        if (diagnosticPhase) {
+          e2eShutdownDiagnostics.finishPhase(
+            diagnosticPhase,
+            outcome.outcome,
+            outcome.durationMs,
+          );
+        }
+      },
+    },
+  };
+}
+
+async function importSeededOnboardingProjects(ownerServices: OwnerServices): Promise<void> {
+  try {
+    const result = await ownerServices.service.withDirectoryRegistrationBatch(async (register) =>
+      await importOnboardingProjectSeed(
+        resolveActiveProfileDir(),
+        async (folder, options) => await register({
+          path: folder,
+          ...(options?.registeredAt !== undefined ? { registeredAt: options.registeredAt } : {}),
+        }),
+      ),
+    );
+    if (!result) return;
+    mainLog.info("Registered Get started projects", {
+      registered: result.registered.length,
+      failed: result.failed.length,
+    });
+    for (const failure of result.failed) {
+      mainLog.warn("Get started project could not be registered", failure);
+    }
+  } catch (error: unknown) {
+    mainLog.warn("Get started projects could not be read", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
+  registerAppServerIpcHandlers(
+    ownerServices.factoryAdmission,
+    ownerServices.factoryLanding,
+    ownerServices.factoryAutopilot
+      ? (request) => ownerServices.factoryAutopilot!.command(request)
+      : false,
+    ownerServices.factoryDeliveryLoop
+      ? (request) => ownerServices.factoryDeliveryLoop!.command(request)
+      : false,
+    ownerServices.factoryDeliveryLoop
+      ? (teamKey) => ownerServices.factoryDeliveryLoop!.readLinearScopeOptions(teamKey)
+      : false,
+    ownerServices.factoryDeliveryLoop
+      ? (site) => ownerServices.factoryDeliveryLoop!.readAtlassianScopeOptions(site)
+      : false,
+  );
+  registerAgentIpcHandlers();
+  registerThreadTodoIpcHandlers(ownerServices.queues.events);
+  registerOperatorRequestIpcHandlers(ownerServices.queues);
+  registerResourceCheckoutIpcHandlers(ownerServices.resourceCheckouts);
+  if (ownerServices.resourceCheckouts && !applicationMenuOffersResources) {
+    installApplicationMenu();
+  }
+  registerFederationIpcHandlers();
+  registerIntegratedTerminalIpcHandlers();
+  registerMcpConnectionIpcHandlers();
+  registerSettingsIpcHandlers(undefined, {
+    isOwnerRunning: ownerServices.isRunning,
+    testEmbeddings: () => probeEmbeddings(ownerServices.embeddings, ownerServices.settings.readEmbeddingConfigurationId()),
+    managedEmbeddings: ownerServices.managedEmbeddings,
+    onConfigPatchWritten: async (patch) => {
+      await ownerServices.onConfigPatchWritten(patch);
+      if (!ownerServices.isRunning()) return;
+      if (
+        patch.general?.developerMode !== undefined ||
+        patch.general?.hotCpuProfilingEnabled !== undefined ||
+        patch.general?.hotCpuProfilingStartDelayMs !== undefined ||
+        patch.general?.hotCpuProfilingCaptureRules !== undefined ||
+        patch.general?.hotCpuProfilingTriggerMode !== undefined ||
+        patch.general?.hotCpuProfilingSlowburnThresholdPercent !== undefined ||
+        patch.general?.hotCpuProfilingCaptureHeapSnapshot !== undefined ||
+        patch.general?.hotCpuProfilingHeapSnapshotLimit !== undefined
+      ) {
+        installApplicationMenu();
+      }
+    },
+  });
+  registerMessagingStatusIpcHandlers();
+  registerAgentNotificationIpcHandlers();
+}
+
+function reloadLocalWindowsForGraduatedProfile(
+  sender?: Electron.WebContents,
+): void {
+  const targets = new Set<Electron.WebContents>();
+  for (const webContents of subscribersForChannel(WINDOW_OPEN_SETTINGS_CHANNEL)) {
+    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+      targets.add(webContents);
+    }
+  }
+  if (sender && !sender.isDestroyed() && !isFederationWindowWebContents(sender)) {
+    targets.add(sender);
+  }
+  if (targets.size === 0) {
+    markProfileRendererReady();
+    return;
+  }
+  setImmediate(() => {
+    let reloaded = false;
+    for (const webContents of targets) {
+      if (webContents.isDestroyed()) continue;
+      webContents.once("did-finish-load", () => {
+        markProfileRendererReady();
+      });
+      webContents.reload();
+      reloaded = true;
+    }
+    if (!reloaded) {
+      markProfileRendererReady();
+    }
+  });
+}
+
+async function activateGraduatedBootstrapProfile(
+  request: ActivateGraduatedBootstrapProfileRequest,
+  sender?: Electron.WebContents,
+): Promise<ActivateGraduatedBootstrapProfileResponse> {
+  const { profile } = request;
+  // Deduplicate in-flight graduation BEFORE checking `isBootstrapProfile()`:
+  // `disposeOwnerServicesForBootstrapGraduation()` clears app-state mode to
+  // `null` mid-transition, so a concurrent call arriving during that window
+  // must join the in-flight graduation rather than seeing `not-bootstrap-mode`.
+  if (bootstrapGraduationPromise) {
+    if (bootstrapGraduationTargetProfile === profile) {
+      return await bootstrapGraduationPromise;
+    }
+    await bootstrapGraduationPromise.catch(() => undefined);
+  }
+  if (quitInProgress || mainProcessShutdownPromise) {
+    throw new Error("Cannot finish setup while PwrAgent is shutting down.");
+  }
+  if (!isBootstrapProfile()) {
+    return { profile, status: "not-bootstrap-mode" };
+  }
+  if (findLiveProfileRuntimeMarkers(profile).length > 0) {
+    requestProfileInstanceFocus(profile);
+    return { profile, status: "focused-existing" };
+  }
+  bootstrapGraduationTargetProfile = profile;
+  bootstrapGraduationPromise = (async (): Promise<ActivateGraduatedBootstrapProfileResponse> => {
+    bootstrapGraduationInProgress = true;
+    mainLog.info("graduating bootstrap profile in-process", { profile });
+    try {
+      await disposeSettingsIpcHandlers();
+      disposeFederationMenuRefreshHandlers();
+      await disposeOwnerServicesForBootstrapGraduation();
+      integratedTerminalShutdownPromise = undefined;
+      if (quitInProgress || mainProcessShutdownPromise) {
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
+      cleanupBootstrapProfile();
+      setActiveProfileNameForBootstrapGraduation(profile);
+      recordBootDecision({
+        kind: "open",
+        profileName: profile,
+        profileDir: resolveProfileDir(profile),
+        source: "registry",
+      });
+      switchMainLogProfile(profile);
+      const ownerServices = await startOwnerServices(
+        createDesktopOwnerHostServices(),
+        {
+          bootMode: "active-profile",
+          startedAt: mainProcessStartedAt,
+          recordsRendererReady: true,
+          onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
+          shutdown: ownerServiceShutdownOptions(),
+        },
+      );
+      if (quitInProgress || mainProcessShutdownPromise) {
+        await disposeOwnerServicesForBootstrapGraduation().catch(() => undefined);
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
+      installProfileFocusRequestWatcher();
+      wireOwnerBoundIpcHandlers(ownerServices);
+      installFederationMenuRefreshHandlers();
+      rebindWindowConfigStoreSubscriptions();
+      rebindAutoUpdaterConfigStoreSubscription();
+      refreshProfileMenus();
+      const onboardingProjectSeedPromise = importSeededOnboardingProjects(ownerServices);
+      ownerServices.service.setOnboardingProjectSeedPromise(onboardingProjectSeedPromise);
+      await onboardingProjectSeedPromise;
+      if (quitInProgress || mainProcessShutdownPromise) {
+        await disposeOwnerServicesForBootstrapGraduation().catch(() => undefined);
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
+      ownerServices.prewarm(issueProviderDiscoveryPermit("startup"));
+      reloadLocalWindowsForGraduatedProfile(sender);
+      mainLog.info("graduated bootstrap profile in-process", { profile });
+      return { profile, status: "activated" };
+    } finally {
+      bootstrapGraduationInProgress = false;
+      bootstrapGraduationTargetProfile = undefined;
+      bootstrapGraduationPromise = undefined;
+    }
+  })();
+  return await bootstrapGraduationPromise;
+}
+
 export function bootstrapApp(): void {
   setUpdateInstallPreparationHandler(prepareForUpdateInstallShutdown);
   rejectDevOnlyEnvVarsInProduction();
@@ -1227,6 +1596,39 @@ export function bootstrapApp(): void {
   });
   installProcessShutdownHandlers();
   installBootErrorHandlers();
+
+  // Register custom-protocol deep-link listener early (macOS delivers cold
+  // `open-url` events before `whenReady`). Invalid or non-pairing URLs are
+  // ignored; valid `pwragent://pair?...` links only prefill the Join dialog.
+  app.on("open-url", (event, url) => {
+    if (handleFederationPairingDeepLinkUrl(url)) {
+      event.preventDefault();
+    }
+  });
+  // On Windows/Linux, protocol launches pass the URI via `process.argv`. If an
+  // instance of this profile is already live, hand the link off through
+  // PwrAgent's profile focus-request watcher instead of spawning a duplicate
+  // process; otherwise queue it for this process's main window on mount.
+  const initialDeepLink = extractFederationPairingDeepLinkFromArgv(process.argv);
+  if (initialDeepLink) {
+    if (
+      bootDecision.kind === "open"
+      && requestProfileInstanceFocus(bootDecision.profileName, {
+        deepLinkUrl: initialDeepLink,
+      })
+    ) {
+      app.exit(0);
+      return;
+    }
+    handleFederationPairingDeepLinkUrl(initialDeepLink);
+  }
+  if (app.isPackaged && process.env.PWRAGENT_E2E !== "1") {
+    try {
+      app.setAsDefaultProtocolClient("pwragent");
+    } catch {
+      // Non-fatal if the OS declines protocol registration.
+    }
+  }
   // Chromium reads --password-store in PostCreateMainMessageLoop, after this
   // function returns. An env override or a store remembered from an earlier
   // launch has to be appended here, still during the initial module evaluation.
@@ -1253,6 +1655,9 @@ export function bootstrapApp(): void {
   }
 
   app.whenReady().then(async () => {
+    // Before anything here starts a process: Chromium set NO_AT_BRIDGE
+    // while starting GTK, and children would inherit it.
+    restoreStartupEnvironmentAfterToolkit();
     watchSystemShutdown(() => {
       beginQuitInProgress("system-shutdown");
       // Like a process signal, OS shutdown cannot wait for the interactive
@@ -1267,9 +1672,7 @@ export function bootstrapApp(): void {
       selectedStore: rememberedLinuxPasswordStore,
       encryptionAvailable: safeStorage.isEncryptionAvailable(),
       backend: safeStorage.getSelectedStorageBackend?.() ?? null,
-      relaunch: (args) => {
-        app.relaunch({ args });
-      },
+      relaunch: relaunchDesktop,
       exit: (code) => {
         app.exit(code);
       },
@@ -1352,33 +1755,19 @@ export function bootstrapApp(): void {
         bootMode,
       },
     });
+    // Linux: back the caption buttons the renderer paints, and tell every
+    // window's renderer when the window manager maximizes it. Wire these
+    // before `startOwnerServices` so startup auxiliary windows (such as
+    // Storage Maintenance) already have working window controls and frame
+    // sync when they open.
+    wireWindowControlsBridge();
+    installWindowFrameSync(app);
     const ownerServices = await startOwnerServices(createDesktopOwnerHostServices(), {
       bootMode,
       startedAt: mainProcessStartedAt,
+      recordsRendererReady: true,
       onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
-      shutdown: {
-        closeTerminal: async () => { await (integratedTerminalShutdownPromise ??= Promise.resolve(disposeIntegratedTerminalIpcHandlers())); },
-        closeMessagingStatus: disposeMessagingStatusIpcHandlers,
-        closeAppServerIpc: disposeAppServerIpcHandlers,
-          observer: {
-    phaseStarted: (phase) => {
-      const diagnosticPhase = toE2eShutdownPhase(phase);
-      if (diagnosticPhase) {
-        e2eShutdownDiagnostics.beginPhase(diagnosticPhase);
-      }
-    },
-    phaseFinished: (outcome) => {
-      const diagnosticPhase = toE2eShutdownPhase(outcome.name);
-      if (diagnosticPhase) {
-        e2eShutdownDiagnostics.finishPhase(
-          diagnosticPhase,
-          outcome.outcome,
-          outcome.durationMs,
-        );
-      }
-    },
-  },
-      },
+      shutdown: ownerServiceShutdownOptions(),
     });
     // Skip the focus-request watcher in bootstrap mode. The watcher
     // mkdirs `<root>/profiles/<active>/state/focus-requests/` to
@@ -1398,53 +1787,41 @@ export function bootstrapApp(): void {
     installWindowMenuRefreshHandlers();
     // keybindings.toml is shared by every profile: a save from any window,
     // in this process or another, re-labels this process's menu.
+    registerSavedPromptsIpcHandlers();
     registerKeybindingsIpcHandlers();
     onKeybindingsChanged(() => {
       installApplicationMenu();
     });
-    // Linux: back the caption buttons the renderer paints, and tell every
-    // window's renderer when the window manager maximizes it.
-    wireWindowControlsBridge();
-    installWindowFrameSync(app);
-    registerAppServerIpcHandlers();
+    wireOwnerBoundIpcHandlers(ownerServices);
     if (bootMode === "active-profile") {
       // Projects checked on Get started, handed over by the bootstrap
       // profile. Registered once, like adding each folder by hand. Every
       // step, even resolving the profile folder, runs inside the promise:
-      // this optional import must never stop the first window.
-      void Promise.resolve().then(async () => await importOnboardingProjectSeed(
-        resolveActiveProfileDir(),
-        async (folder) => await getDesktopAppServerService().registerDirectoryFromDisk({ path: folder }),
-      )).then((result) => {
-        if (!result) return;
-        mainLog.info("Registered Get started projects", {
-          registered: result.registered.length,
-          failed: result.failed.length,
-        });
-        for (const failure of result.failed) {
-          mainLog.warn("Get started project could not be registered", failure);
-        }
-      }, (error: unknown) => {
-        mainLog.warn("Get started projects could not be read", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+      // this optional import must never stop the first window. Local
+      // navigation queries await this promise so startup lands directly in
+      // the newest checked project instead of racing the background import.
+      const onboardingProjectSeedPromise = Promise.resolve().then(
+        async () => await importSeededOnboardingProjects(ownerServices),
+      );
+      ownerServices.service.setOnboardingProjectSeedPromise(onboardingProjectSeedPromise);
     }
     registerNativeVoiceIpcHandlers();
     registerAudioTranscriptionIpc(nativeVoiceBusy);
-    registerAgentIpcHandlers();
     registerScheduledActionIpcHandlers();
-    registerThreadTodoIpcHandlers(ownerServices.queues.events);
     registerThreadPullRequestMergeIpcHandlers();
     registerCodexEnvironmentEditorIpcHandlers();
-    registerOperatorRequestIpcHandlers(ownerServices.queues);
-    registerResourceCheckoutIpcHandlers(ownerServices.resourceCheckouts);
-    // A menu built before the owner services started lacks View → Resources.
-    if (ownerServices.resourceCheckouts && !applicationMenuOffersResources) installApplicationMenu();
     registerApplicationIpcHandlers();
     registerAutomationIpcHandlers();
     registerAppMetadataIpcHandlers();
-    registerClipboardIpcHandlers();
+    const resolveFederatedTranscriptImage = createCachedFederatedImageResolver(
+      async ({ instanceId, url }) =>
+        await getDesktopFederationRuntime()
+          .remoteBackend({ scope: "remote", instanceId })
+          .readTranscriptImage({ url }),
+    );
+    registerClipboardIpcHandlers({
+      resolveFederatedImage: resolveFederatedTranscriptImage,
+    });
     registerAppUpdateIpcHandlers({
       requestQuit: async (performQuit, beforeQuit) =>
         await requestQuit({ performQuit, beforeQuit, source: "update-install" }),
@@ -1452,19 +1829,16 @@ export function bootstrapApp(): void {
     registerAppUpdateNoticeIpcHandlers();
     registerComposerDraftIpcHandlers();
     registerDiagnosticsIpcHandlers(rearmHotCpuProfile, listRearmableHotCpuProfiles);
-    registerFederationIpcHandlers();
     registerStarMapIpcHandlers();
     registerImageNormalizationIpcHandlers();
-    registerIntegratedTerminalIpcHandlers();
-    registerMcpConnectionIpcHandlers();
     installTranscriptImageProtocol({
-      resolveFederatedImage: async ({ instanceId, url }) =>
-        await getDesktopFederationRuntime()
-          .remoteBackend({ scope: "remote", instanceId })
-          .readTranscriptImage({ url }),
+      resolveFederatedImage: resolveFederatedTranscriptImage,
     });
     registerPreloadLogIpcHandlers();
-    registerProfilesIpcHandlers({ onProfilesChanged: refreshProfileMenus });
+    registerProfilesIpcHandlers({
+      onProfilesChanged: refreshProfileMenus,
+      activateGraduatedBootstrapProfile,
+    });
     registerRendererErrorIpcHandlers();
     registerBootInfoIpcHandlers({
       requestQuit: async () => {
@@ -1474,33 +1848,18 @@ export function bootstrapApp(): void {
     registerQuitBlockerIpcHandlers();
     registerRestartGateIpcHandlers();
     registerAppIconDragIpcHandlers();
-    registerSettingsIpcHandlers(undefined, {
-      onConfigPatchWritten: async (patch, previousProviderDefaults) => {
-        await ownerServices.onConfigPatchWritten(patch, previousProviderDefaults);
-        if (
-          patch.general?.developerMode !== undefined ||
-          patch.general?.hotCpuProfilingEnabled !== undefined ||
-          patch.general?.hotCpuProfilingStartDelayMs !== undefined ||
-          patch.general?.hotCpuProfilingCaptureRules !== undefined ||
-          patch.general?.hotCpuProfilingTriggerMode !== undefined ||
-          patch.general?.hotCpuProfilingSlowburnThresholdPercent !== undefined ||
-          patch.general?.hotCpuProfilingCaptureHeapSnapshot !== undefined ||
-          patch.general?.hotCpuProfilingHeapSnapshotLimit !== undefined
-        ) {
-          installApplicationMenu();
-        }
-      },
+    registerCodexUserUpdateIpc({
+      refreshTargetVersion: async (command) =>
+        await getDesktopSettingsService().refreshCodexUpdateVersion(
+          command,
+          issueProviderDiscoveryPermit("settings-user-action"),
+        ),
     });
     registerWindowPointerIpcHandlers();
     registerLaunchpadAccessNoticeIpcHandlers();
     if (isDevelopment) {
       registerRuntimeIdentityIpcHandlers();
     }
-    // Register status IPC after the runtime is constructed so the
-    // initial subscriber attaches before the renderer asks for the
-    // current snapshot. When messaging is disabled the runtime singleton
-    // still exists (default config); status returns []  / never emits.
-    registerMessagingStatusIpcHandlers();
     registerMessagingRbacIpcHandlers();
     recordStartupProfileEvent({ type: "main-window-create:start" });
     const mainWindow = createMainWindow({
@@ -1509,6 +1868,22 @@ export function bootstrapApp(): void {
     });
     quitAppOnMainWindowClose(mainWindow);
     startupWindowCreated = true;
+    registerFederationPairingDeepLinkWindowOpener(() => {
+      if (isWindowCreationBlocked()) return;
+      const win = createMainWindow({ onShown: markMainWindowBooted });
+      quitAppOnMainWindowClose(win);
+    });
+    // Settings requested from Factory (tracker Connect, Director voice) with
+    // no local main window open: open one, as the Dock's activate does, and
+    // show Settings once its renderer is ready.
+    registerSettingsWindowOpener((initialSettings) => {
+      if (isWindowCreationBlocked()) return;
+      quitAppOnMainWindowClose(createMainWindow({
+        onShown: markMainWindowBooted,
+        initialSettings,
+        startupCpuProfiler,
+      }));
+    });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });
     ownerServices.prewarm(issueProviderDiscoveryPermit("startup"));
@@ -1526,6 +1901,7 @@ export function bootstrapApp(): void {
       if (BrowserWindow.getAllWindows().length === 0) {
         quitAppOnMainWindowClose(
           createMainWindow({
+            onShown: markMainWindowBooted,
             startupCpuProfiler,
           }),
         );

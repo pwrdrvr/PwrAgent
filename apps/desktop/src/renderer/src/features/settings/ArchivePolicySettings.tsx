@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
+  DEVELOPMENT_HIBERNATION_SKIP_REASON,
   normalizeThreadArchivePolicy,
   type DesktopThreadArchivePolicy,
   type DesktopThreadArchiveSweepStatus,
@@ -31,9 +32,10 @@ function describeKept(kept: Record<string, number> | undefined): string {
  * worktrees. The sweep never archives a thread, so there is no threads line. */
 export function archiveSweepSummaryLines(status: DesktopThreadArchiveSweepStatus): string[] {
   const lines: string[] = [];
-  // A pass that is off says nothing here; its switch is beside this row.
   const hibernation = status.hibernation;
-  if (hibernation && !hibernation.skipped && hibernation.checked > 0) {
+  if (hibernation?.skipped === DEVELOPMENT_HIBERNATION_SKIP_REASON) {
+    lines.push(`${hibernation.skipped}. Use Sweep now to check idle checkouts when hibernation is enabled.`);
+  } else if (hibernation && !hibernation.skipped && hibernation.checked > 0) {
     lines.push([
       `Hibernated ${hibernation.hibernated} idle ${hibernation.hibernated === 1 ? "checkout" : "checkouts"}.`,
       describeKept(hibernation.kept),
@@ -98,20 +100,20 @@ export function ArchivePolicySettings(props: {
           active={policy.mode === "age"} disabled={disabled} onSelect={(mode) => { void save({ mode }); }} />
       </div>
       {policy.mode === "count"
-        ? <SettingsField label="Eligible threads per project" sub={`Keep ${policy.keepPerProject} eligible threads in every project, plus all of its pinned, Agent, active, and other protected threads.`}
+        ? <SettingsField layout="trailing" label="Eligible threads per project" sub={`Keep ${policy.keepPerProject} eligible threads in every project, plus all of its pinned, Agent, active, and other protected threads.`}
           control={number("keepPerProject", "Eligible threads per project")} />
-        : <SettingsField label="Days untouched" sub="Viewing or restoring a thread counts as activity."
+        : <SettingsField layout="trailing" label="Days untouched" sub="Viewing or restoring a thread counts as activity."
           control={number("inactivityDays", "Days untouched")} />}
       {openThreadMaintenance ? (
-        <SettingsField label="Review idle threads" sub="Shows which threads are idle and why each is kept. Nothing is archived until you choose Archive."
+        <SettingsField layout="trailing" label="Review idle threads" sub="Shows which threads are idle and why each is kept. Nothing is archived until you choose Archive."
           control={<button className="button button--ghost settings-section-controls__button" type="button"
             onClick={() => openThreadMaintenance()}>Thread Maintenance…</button>} />
       ) : null}
-      <SettingsField label="Permanently delete expired archives" sub="Delete expired conversations and their retained recovery snapshots. This cannot be undone."
+      <SettingsField layout="trailing" label="Permanently delete expired archives" sub="Delete expired conversations and their retained recovery snapshots. This cannot be undone."
         control={<SettingsSwitch label="Permanently delete expired archives" checked={policy.retentionDays > 0}
           disabled={disabled} onChange={(enabled) => { void save({ retentionDays: enabled ? 30 : 0 }); }} />} />
       {policy.retentionDays > 0
-        ? <SettingsField label="Keep archives for days" sub="Measured from archival."
+        ? <SettingsField layout="trailing" label="Keep archives for days" sub="Measured from archival."
           control={number("retentionDays", "Keep archives for days")} />
         : <p className="settings-panel__hint">Archived threads and their recovery snapshots are kept until you choose an automatic deletion period.</p>}
       {policy.retentionDays > 0 ? <p className="settings-panel__hint">Protected or restored threads do not expire. Existing archives without a recorded archive date start their retention period when first discovered. For ACP providers, deletion removes PwrAgent’s stored conversation; the provider may retain its own history.</p> : null}
@@ -152,8 +154,7 @@ function useThreadArchiveSweepStatus(api: DesktopApi | undefined, onChanged?: ()
   return { status, error, setError, receive };
 }
 
-/** Settings → Worktrees → Last sweep. The hourly sweep hibernates idle
- * checkouts and cleans up after archived threads; it never archives one. */
+/** Settings → Worktrees → Last sweep. */
 export function ArchiveSweepField(props: { desktopApi?: DesktopApi }) {
   const api = props.desktopApi;
   const { status, error: requestError, setError: setRequestError, receive } = useThreadArchiveSweepStatus(api);
@@ -184,8 +185,8 @@ export function ArchiveSweepField(props: { desktopApi?: DesktopApi }) {
     : [];
   const unlisted = finished ? Math.max(0, status.failed - failures.length) : 0;
   return (
-    <SettingsField label="Last sweep"
-      sub="Sweeps run hourly. They hibernate idle checkouts and clean up after archived threads. They never archive a thread. Thread Maintenance… lists idle threads to archive."
+    <SettingsField layout="stacked" label="Last sweep"
+      sub="Hourly sweeps clean up after archived threads. They never archive a thread. Thread Maintenance… lists idle threads to archive."
       control={
         <div className="settings-archive-sweep">
           <div className="settings-archive-sweep__line">

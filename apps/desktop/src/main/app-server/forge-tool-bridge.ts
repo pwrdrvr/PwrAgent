@@ -2,7 +2,7 @@ import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts, RegistryHostQueryResult } from "./registry-host-ports";
 import type { PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import type { PrAttachmentDemand } from "../pr-status/pr-detection";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import {
   DEFAULT_FORGE_AGENT_TOOL_POLICY,
@@ -35,9 +35,11 @@ import {
   type ForgeApprovalRememberOptionId,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import {
+  buildPullRequestStatusKey,
   isAcpBackendId,
   isAppServerBackendKind,
   normalizePullRequestProvider,
+  resolvePullRequestIdentity,
   type DetachThreadPullRequestRequest,
   type DetachThreadPullRequestResponse,
   type NavigationSnapshot,
@@ -57,10 +59,14 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type AttachThreadPullRequestToolArgs,
+  type DetachThreadPullRequestToolArgs,
   type PwrAgentThreadInspectionResponse,
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
-import { type ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
+import {
+  THREAD_TODO_DETAIL_MAX_LENGTH,
+  type ThreadTodoMergeMethod,
+} from "@pwragent/shared/contracts/thread-todos";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { ForgeReadHandler } from "../agent-tools/pwragent-forge-agent-tools";
 import {
@@ -128,6 +134,116 @@ import { buildActiveTurnKey, buildPendingRequestKey } from "./thread-turn-keys";
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
+const FORGE_MERGE_TODO_KEY_MAX_LENGTH = 80;
+const MAX_TRACKED_ABORTED_APPROVAL_TURNS = 256;
+const MAX_ABORTED_APPROVALS_PER_TURN = 16;
+
+/** Stable, bounded to-do key per (repository, PR number) so retries update one Merge card. */
+function buildForgeMergeTodoKey(repository: ForgeRepository | undefined, number: number): string {
+  const raw = `forge-merge:${repository ? repositoryKey(repository) : "repo"}#${number}`;
+  if (raw.length <= FORGE_MERGE_TODO_KEY_MAX_LENGTH) return raw;
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `forge-merge:${digest}#${number}`;
+}
+
+/** Bounds durable merge card detail to the to-do detail limit while keeping commit text visible. */
+function clipForgeMergeTodoDetail(detail: string): string {
+  if (detail.length <= THREAD_TODO_DETAIL_MAX_LENGTH) return detail;
+  const suffix = `… (${detail.length} chars)`;
+  return `${detail.slice(0, Math.max(0, THREAD_TODO_DETAIL_MAX_LENGTH - suffix.length)).trimEnd()}${suffix}`;
+}
+
+/** Whether a terminal turn notification ended on its own (not stopped by the operator). */
+export function isTurnEndedWithoutOperator(notification: { method: string; params?: unknown }): boolean {
+  if (notification.method === "turn/failed") return true;
+  if (notification.method !== "turn/completed") return false;
+  const status = readRecord(readRecord(notification.params)?.turn)?.status;
+  return status === "completed" || status === "failed";
+}
+
+/** Deduplicates withdrawn forge approval notifications by `requestId`, preserving first-seen order. */
+export function mergeUniqueForgeApprovals(
+  primary: readonly AppServerPendingRequestNotification[],
+  secondary: readonly AppServerPendingRequestNotification[],
+): AppServerPendingRequestNotification[] {
+  const seen = new Set<string>();
+  const merged: AppServerPendingRequestNotification[] = [];
+  for (const request of [...primary, ...secondary]) {
+    const id = String(request.params.requestId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push(request);
+  }
+  return merged;
+}
+
+/**
+ * Tracks forge write approvals whose MCP tool call aborted or timed out
+ * mid-turn while still waiting on the operator, until the turn reaches a
+ * terminal state. Handles `pending:<threadId>` -> real `turnId` promotion,
+ * deduplicates by `requestId`, and bounds retained turn keys.
+ */
+export class AbortedForgeApprovalTracker {
+  private readonly byTurn = new Map<string, AppServerPendingRequestNotification[]>();
+
+  private turnKey(backend: AppServerBackendKind, threadId: string, turnId: string): string {
+    return `${backend}\u0000${threadId}\u0000${turnId}`;
+  }
+
+  get trackedTurnCount(): number {
+    return this.byTurn.size;
+  }
+
+  record(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string,
+    notification: AppServerPendingRequestNotification,
+  ): void {
+    const key = this.turnKey(backend, threadId, turnId);
+    const existing = this.byTurn.get(key) ?? [];
+    const requestId = String(notification.params.requestId);
+    if (!existing.some((item) => String(item.params.requestId) === requestId)
+      && existing.length < MAX_ABORTED_APPROVALS_PER_TURN) {
+      existing.push(notification);
+    }
+    if (!this.byTurn.has(key)) {
+      this.byTurn.set(key, existing);
+    }
+    while (this.byTurn.size > MAX_TRACKED_ABORTED_APPROVAL_TURNS) {
+      const oldest = this.byTurn.keys().next().value;
+      if (oldest === undefined) break;
+      this.byTurn.delete(oldest);
+    }
+  }
+
+  consume(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string | undefined,
+  ): AppServerPendingRequestNotification[] {
+    if (turnId) {
+      const exactKey = this.turnKey(backend, threadId, turnId);
+      const exact = this.byTurn.get(exactKey) ?? [];
+      this.byTurn.delete(exactKey);
+      const pendingTurnId = buildPendingTurnId(threadId);
+      if (turnId === pendingTurnId) return exact;
+      const pendingKey = this.turnKey(backend, threadId, pendingTurnId);
+      const promoted = this.byTurn.get(pendingKey) ?? [];
+      this.byTurn.delete(pendingKey);
+      return mergeUniqueForgeApprovals(promoted, exact);
+    }
+    const prefix = `${backend}\u0000${threadId}\u0000`;
+    let collected: AppServerPendingRequestNotification[] = [];
+    for (const [key, list] of this.byTurn) {
+      if (key.startsWith(prefix)) {
+        collected = mergeUniqueForgeApprovals(collected, list);
+        this.byTurn.delete(key);
+      }
+    }
+    return collected;
+  }
+}
 
 /** The forge and PR bindings the composition root supplies at construction. */
 export type ForgeToolBridgeHandlers = Pick<RegistryHandlers,
@@ -209,12 +325,24 @@ export class ForgeToolBridge {
       if (event.notification.method !== "turn/completed"
         && event.notification.method !== "turn/failed"
         && event.notification.method !== "turn/cancelled") return;
-      if (withdrawnForgeApprovals?.length) {
+      const params = readRecord(event.notification.params);
+      const turnId = typeof params?.turnId === "string"
+        ? params.turnId
+        : typeof readRecord(params?.turn)?.id === "string"
+          ? String(readRecord(params?.turn)?.id)
+          : undefined;
+      const aborted = this.abortedForgeApprovals.consume(event.backend, event.notification.params.threadId, turnId);
+      const endedWithoutOperator = isTurnEndedWithoutOperator(event.notification);
+      const allWithdrawn = mergeUniqueForgeApprovals(
+        withdrawnForgeApprovals ?? [],
+        endedWithoutOperator ? aborted : [],
+      );
+      if (allWithdrawn.length > 0) {
         // Off the terminal path: the card is a notice, not turn state.
         void this.raiseWithdrawnForgeApprovalTodo(
           event.backend,
           event.notification.params.threadId,
-          withdrawnForgeApprovals,
+          allWithdrawn,
         );
       }
     } };
@@ -236,6 +364,13 @@ export class ForgeToolBridge {
   private forgeProjectLabelResolver?: (repository: string) => Promise<string | undefined>;
   /** Conversation grants for forge writes, keyed by thread, then tool and repository. Memory only. */
   private readonly forgeToolSessionApprovals = new Map<string, Map<string, string>>();
+  /**
+   * Forge approvals whose MCP tool call aborted or timed out mid-turn while
+   * still waiting on the operator. Flushed to a durable to-do card when the
+   * turn ends without operator cancellation, so a 60-minute timeout never
+   * silently erases the request.
+   */
+  private readonly abortedForgeApprovals = new AbortedForgeApprovalTracker();
 
   /**
    * `preflight` names the repository on an approval card, fills in what the
@@ -291,27 +426,45 @@ export class ForgeToolBridge {
     return await this.forgeReadHandler(operation, args, context);
   };
 
-  readonly gatedForgePrToolHandler: ForgePrToolHandler = async (operation, args, context) => {
+  readonly gatedForgePrToolHandler = async (
+    operation: ForgePrToolOperation,
+    args: ForgePrToolArgs,
+    context: AgentToolCallContext,
+    onApprovalDelivered?: () => void,
+  ): Promise<unknown> => {
     const group = forgePrToolGroup(operation, args);
     context = this.resolveTaskMonitorForgeContext(context, group === "read");
     this.assertForgeToolAllowed(group, operation);
     let target = args;
     let notes: ForgeWriteApprovalNotes | undefined;
     if (group !== "read") {
+      this.assertForgeWriteTurn(operation, context);
       // Settle the call before asking: an approved call that then fails on its
       // arguments makes the agent retry and the operator approve it twice.
       const prepared = this.forgePrToolPreflight ? await this.forgePrToolPreflight(operation, args, context) : undefined;
       const repository = prepared?.repository ?? args.repository;
       let settled = prepared?.args ?? args;
-      const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository, prepared?.mergeMethods, prepared?.mergeQueue);
-      notes = approval.notes;
-      // The operator's pick from the merge menu replaces the settled method.
-      if (approval.mergeMethod) settled = { ...settled, method: approval.mergeMethod };
+      if (operation === "merge_pull_request") {
+        const asyncRequest = await this.maybeRequestAsyncPullRequestMerge(
+          settled, context, repository, prepared?.mergeQueue,
+        );
+        if (asyncRequest.requested) return asyncRequest.result;
+        notes = asyncRequest.notes;
+      } else {
+        const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository,
+          prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered);
+        notes = approval.notes;
+        // The operator's pick from the merge menu replaces the settled method.
+        if (approval.mergeMethod) settled = { ...settled, method: approval.mergeMethod };
+      }
       // Act exactly where the card said, even if the thread's remotes or branch change while it waits.
       target = repository ? { ...settled, repository } : settled;
     }
     if (!this.forgePrToolHandler) throw new ForgeReadError("unavailable", "Forge tools are unavailable on this instance.");
     const result = withForgeApprovalNotes(await this.forgePrToolHandler(operation, target, context), notes);
+    if (operation === "merge_pull_request" && args.notifyOnMerge === true) {
+      return await this.attachOptionalMergeWatch(result, target, context, target.repository);
+    }
     if (operation === "plan_stack_operation" && result && typeof result === "object") {
       const repository = (await this.forgePrToolPreflight?.(operation, args, context))?.repository ?? args.repository;
       const identity = await this.resolveForgeAgentIdentity(context);
@@ -348,7 +501,7 @@ export class ForgeToolBridge {
    * model that cannot be read is unknown, so rules naming a model do not
    * apply, while agent and provider rules still do.
    */
-  private async resolveForgeAgentIdentity(context: AgentToolCallContext): Promise<ForgeAgentIdentity> {
+  private async resolveForgeAgentIdentity(context: Pick<AgentToolCallContext, "backend" | "threadId">): Promise<ForgeAgentIdentity> {
     const { backend, threadId } = context;
     let codexModelProvider: string | undefined;
     let codexModelProviderKnown = false;
@@ -400,6 +553,27 @@ export class ForgeToolBridge {
     };
   }
 
+  /** The local operator's confirmation supplies consent for Ask and Auto. Settings still bind. */
+  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+    return () => {
+      const access = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), "pull_requests", repository, identity);
+      if (access.level === "off") {
+        throw new ForgeReadError("tools_disabled", "Settings → Git → Agent forge tools does not permit opening a pull request for this project and implementation thread.");
+      }
+    };
+  }
+
+  async prepareFactoryStandingForgePolicy(threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge"): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+    return () => {
+      const { level } = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
+      if (level !== "allow") {
+        throw new ForgeReadError("approval_required", `Settings → Git → Agent forge tools requires an operator for ${FORGE_AGENT_TOOL_GROUP_LABELS[group]} (${level}).`);
+      }
+    };
+  }
+
   /** `ruleRepositoryProjectLabel` for a forge call's repository. */
   private async forgeProjectLabel(repository: ForgeRepository | undefined): Promise<string | undefined> {
     if (!repository) return undefined;
@@ -442,14 +616,14 @@ export class ForgeToolBridge {
     repository?: ForgeRepository,
     mergeMethods?: ForgePrToolPreflightResult["mergeMethods"],
     mergeQueue?: ForgePrToolPreflightResult["mergeQueue"],
+    onApprovalDelivered?: () => void,
   ): Promise<{ notes?: ForgeWriteApprovalNotes; mergeMethod?: ThreadTodoMergeMethod }> {
-    if (this.isForgePlanTurn(context)) {
-      throw new ForgeReadError("plan_mode", claudePlanTurnRefusal(operation));
-    }
+    this.assertForgeWriteTurn(operation, context);
     const identity = await this.resolveForgeAgentIdentity(context);
     const resolution = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
     const access = resolution.level;
     const stackInterrupt = operation === "manage_stack_operation" && args.action === "interrupt";
+    const forceApprovalInAuto = operation === "delete_pull_request_artifact";
     const rule = resolution.source === "project_rule" ? resolution.rule : undefined;
     // What the agent reads names the repository; what the operator reads
     // names the project, as the sidebar and Settings do.
@@ -493,7 +667,7 @@ export class ForgeToolBridge {
       pwragent_approval_kind: "mcp_tool_call",
       ...(sessionGrant ? { persist: ["session"] } : {}),
       ...(repository ? { connector_name: `${repository.owner}/${repository.repo}` } : {}),
-      ...(group === "approve_merge" || group === "stack_publish" ? { riskLevel: "high" } : {}),
+      ...(group === "approve_merge" || group === "stack_publish" || operation === "delete_pull_request_artifact" ? { riskLevel: "high" } : {}),
       // `subtitle` is set below, once the call is known to need a card.
       tool_params_display: forgeToolParamsDisplay(args),
     };
@@ -512,7 +686,7 @@ export class ForgeToolBridge {
       },
     };
     const automation = this.host().findHeadlessAutomationTurnForRequest(context.backend, notification);
-    if (!stackInterrupt && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
+    if (!stackInterrupt && !forceApprovalInAuto && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
       signal.throwIfAborted();
       backendRegistryLog.info("running Auto forge write without an approval card", {
         backend: context.backend,
@@ -544,11 +718,13 @@ export class ForgeToolBridge {
     if (sessionGrant && this.forgeToolSessionApprovals.get(sessionKey)?.get(grantTarget) === grantKey) return {};
     const cardWording = { ...wording, projectLabel: await this.forgeProjectLabel(repository) };
     signal.throwIfAborted();
-    meta.subtitle = rule
-      ? `${forgeAgentToolRuleSentence(rule, group, access, cardWording)}${grantNote}`
-      : resolution.source === "unreadable_rule"
-        ? `${forgeAgentToolUnreadableRuleSentence(resolution.repository, group, cardWording)}${grantNote}`
-        : `${label} is set to ${levelName} in Settings → Git → Agent forge tools.${grantNote}`;
+    meta.subtitle = forceApprovalInAuto && access === "auto"
+      ? `Deleting a pull request artifact permanently removes all its versions, so Auto still asks.${grantNote}`
+      : rule
+        ? `${forgeAgentToolRuleSentence(rule, group, access, cardWording)}${grantNote}`
+        : resolution.source === "unreadable_rule"
+          ? `${forgeAgentToolUnreadableRuleSentence(resolution.repository, group, cardWording)}${grantNote}`
+          : `${label} is set to ${levelName} in Settings → Git → Agent forge tools.${grantNote}`;
     // "Always allow" choices for this card. Only offered options can be
     // chosen, and only for this request.
     const ruleRepository = repository ? normalizeForgeRuleRepository(repository) : undefined;
@@ -585,6 +761,13 @@ export class ForgeToolBridge {
       mergeMethod?: ThreadTodoMergeMethod;
     } | false;
     const approved = await new Promise<Approval>((resolve, reject) => {
+      let notifiedDelivery = false;
+      let settledByResponse = false;
+      const confirmDelivery = (): void => {
+        if (notifiedDelivery) return;
+        notifiedDelivery = true;
+        onApprovalDelivered?.();
+      };
       const finish = (value: Approval, error?: unknown): void => {
         signal.removeEventListener("abort", aborted);
         this.host().pendingServerRequests.delete(key);
@@ -592,15 +775,22 @@ export class ForgeToolBridge {
         else resolve(value);
       };
       const aborted = (): void => {
+        const wasPending = this.host().pendingServerRequests.has(key);
         finish(false, signal.reason);
         void this.context.emit({ backend: context.backend, notification: {
           method: "serverRequest/resolved", params: { threadId: context.threadId, turnId: context.turnId, requestId },
         } }).catch(() => undefined);
+        if (wasPending && !settledByResponse) {
+          this.recordAbortedForgeApproval(context.backend, context.threadId, context.turnId, notification);
+        }
       };
       this.host().pendingServerRequests.set(key, {
         backend: context.backend, notification,
         resolve: (response) => {
           if (signal.aborted) { aborted(); return; }
+          settledByResponse = true;
+          // A response can arrive before dispatch to all subscribers finishes.
+          confirmDelivery();
           const accepted = Boolean(response && "action" in response && response.action === "accept");
           if (!accepted) { finish(false); return; }
           const responseMeta = response && "_meta" in response ? readRecord(response._meta) : undefined;
@@ -624,7 +814,9 @@ export class ForgeToolBridge {
       });
       signal.addEventListener("abort", aborted, { once: true });
       if (signal.aborted) { aborted(); return; }
-      void this.context.emit({ backend: context.backend, notification }).catch((error) => finish(false, error));
+      void this.context.emit({ backend: context.backend, notification }).then(() => {
+        if (this.host().pendingServerRequests.has(key)) confirmDelivery();
+      }, (error) => finish(false, error));
     });
     if (!approved) throw new ForgeReadError("declined", `The operator declined ${operation}. Do not retry it or use the gh or glab CLI instead; ask what they want changed.`);
     if (approved.grant === "session") {
@@ -651,6 +843,257 @@ export class ForgeToolBridge {
         }),
       },
     };
+  }
+
+  /**
+   * Policy check for `merge_pull_request`. When policy allows immediate
+   * execution (`allow`, or `auto` in Full Access), returns `{ requested: false }`
+   * so the merge runs synchronously. Whenever operator approval is required,
+   * raises a durable Merge to-do card and returns immediately instead of
+   * blocking the turn on a synchronous elicitation that would vanish on timeout.
+   */
+  private async maybeRequestAsyncPullRequestMerge(
+    args: ForgePrToolArgs,
+    context: AgentToolCallContext,
+    repository?: ForgeRepository,
+    mergeQueue?: ForgePrToolPreflightResult["mergeQueue"],
+  ): Promise<
+    | { requested: false; notes?: ForgeWriteApprovalNotes }
+    | { requested: true; result: Record<string, unknown> }
+  > {
+    this.assertForgeWriteTurn("merge_pull_request", context);
+    const group: ForgeAgentToolGroup = "approve_merge";
+    const identity = await this.resolveForgeAgentIdentity(context);
+    const resolution = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
+    const access = resolution.level;
+    const rule = resolution.source === "project_rule" ? resolution.rule : undefined;
+    const wording = {
+      ...(repository ? { projectLabel: `${repository.owner}/${repository.repo}` } : {}),
+      names: this.forgeAgentRuleNames(),
+    };
+    if (access === "off") {
+      if (rule) {
+        throw new ForgeReadError("tools_disabled", `${forgeAgentToolRuleOffMessage(rule, group, wording)} Do not work around it with the gh or glab CLI.`);
+      }
+      this.assertForgeToolAllowed(group, "merge_pull_request");
+      throw new ForgeReadError("tools_disabled", `${FORGE_AGENT_TOOL_GROUP_LABELS[group]} is Off in Settings → Git → Agent forge tools, so merge_pull_request is unavailable.`);
+    }
+    if (access === "allow") {
+      if (!rule) return { requested: false };
+      const description = forgeAgentToolRuleDescription(rule, wording);
+      backendRegistryLog.info("running forge write allowed by a project rule", {
+        backend: context.backend,
+        threadId: context.threadId,
+        turnId: context.turnId,
+        operation: "merge_pull_request",
+        rule: description,
+      });
+      return { requested: false, notes: { approval: { source: FORGE_AGENT_RULE_APPROVAL_SOURCE, rule: description } } };
+    }
+    const signal = context.signal ?? new AbortController().signal;
+    signal.throwIfAborted();
+    const label = FORGE_AGENT_TOOL_GROUP_LABELS[group];
+    const levelName = access === "auto" ? "Auto" : "Ask";
+    const probeNotification: AppServerPendingRequestNotification = {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: context.threadId,
+        turnId: context.turnId ?? "",
+        requestId: `${FORGE_TOOL_REQUEST_ID_PREFIX}probe`,
+        serverName: repository?.provider === "gitlab" ? "GitLab" : "GitHub",
+        mode: "form",
+        message: "",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    };
+    const automation = this.host().findHeadlessAutomationTurnForRequest(context.backend, probeNotification);
+    if (access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
+      signal.throwIfAborted();
+      backendRegistryLog.info("running Auto forge write without an approval card", {
+        backend: context.backend,
+        threadId: context.threadId,
+        turnId: context.turnId,
+        operation: "merge_pull_request",
+        ...(rule ? { rule: forgeAgentToolRuleDescription(rule, wording) } : {}),
+      });
+      return { requested: false };
+    }
+    if (automation) {
+      throw new ForgeReadError("approval_required", rule
+        ? `${forgeAgentToolRuleSentence(rule, group, access, wording)} An automation cannot answer an approval. The operator can set the rule to Allow in Settings → Git → Agent forge tools.`
+        : resolution.source === "unreadable_rule"
+          ? `${forgeAgentToolUnreadableRuleSentence(resolution.repository, group, wording)} An automation cannot answer an approval.`
+          : `${label} is set to ${levelName} in Settings → Git → Agent forge tools, and an automation cannot answer an approval. The operator can set it to Allow.`);
+    }
+    const todos = this.host().threadTodoHandler;
+    if (!todos) {
+      throw new ForgeReadError("unavailable", "Requesting operator merge approval requires PwrAgent to-dos on this instance.");
+    }
+    const number = args.number!;
+    const gitlab = repository?.provider === "gitlab";
+    const prRef = `${gitlab ? "!" : "#"}${number}`;
+    const prUrl = repository
+      ? gitlab
+        ? `https://${repository.host}/${repository.owner}/${repository.repo}/-/merge_requests/${number}`
+        : `https://${repository.host}/${repository.owner}/${repository.repo}/pull/${number}`
+      : String(number);
+    const todoKey = buildForgeMergeTodoKey(repository, number);
+    const queueNoun = mergeQueue
+      ? (mergeQueue.kind === "merge_train" ? "merge train" : "merge queue")
+      : undefined;
+    const title = queueNoun
+      ? `Add ${prRef} to ${queueNoun}`
+      : `Merge ${prRef}`;
+    const repoLabel = repository ? `${repository.owner}/${repository.repo}` : undefined;
+    const shortSha = args.expectedHeadSha ? args.expectedHeadSha.slice(0, 7) : undefined;
+    const notifyOnMerge = args.notifyOnMerge === true;
+    const detailParts = [
+      repoLabel ? `Requested for ${repoLabel} ${prRef}${shortSha ? ` at ${shortSha}` : ""}.` : `Requested for ${prRef}${shortSha ? ` at ${shortSha}` : ""}.`,
+      queueNoun
+        ? `Target${mergeQueue?.baseRef ? ` (${mergeQueue.baseRef})` : ""} uses a ${queueNoun}; merging enqueues the PR.`
+        : args.method ? `Suggested method: ${args.method}.` : undefined,
+      notifyOnMerge ? "This thread will wake when the PR merges or closes." : undefined,
+      args.commitTitle ? `Commit title: ${args.commitTitle}` : undefined,
+      args.commitMessage !== undefined
+        ? `Commit message: ${args.commitMessage.length === 0 ? "(empty)" : args.commitMessage}`
+        : undefined,
+    ].filter((part): part is string => Boolean(part));
+    const detail = clipForgeMergeTodoDetail(detailParts.join(" "));
+    const raised = await todos.add(
+      {
+        backend: context.backend,
+        threadId: context.threadId,
+        ...(context.turnId ? { turnId: context.turnId } : {}),
+        bypassMergeOfferGate: true,
+      },
+      {
+        key: todoKey,
+        title,
+        detail,
+        action: {
+          type: "merge_pull_request",
+          pullRequest: prUrl,
+          ...(args.expectedHeadSha ? { expectedHeadSha: args.expectedHeadSha } : {}),
+          ...(args.commitTitle ? { commitTitle: args.commitTitle } : {}),
+          ...(args.commitMessage !== undefined ? { commitMessage: args.commitMessage } : {}),
+        },
+      },
+    );
+    let watchArmed = false;
+    let watchId: string | undefined;
+    let watchError: string | undefined;
+    if (notifyOnMerge) {
+      const watch = await this.armOptionalMergeWatch(context, prUrl);
+      watchArmed = watch.watchArmed;
+      watchId = watch.watchId;
+      watchError = watch.watchError;
+    }
+    backendRegistryLog.info("raised durable merge to-do instead of blocking approval", {
+      backend: context.backend,
+      threadId: context.threadId,
+      turnId: context.turnId,
+      number,
+      todoId: raised.todo.id,
+      notifyOnMerge,
+      watchArmed,
+    });
+    return {
+      requested: true,
+      result: {
+        status: "approval_requested",
+        merged: false,
+        queued: false,
+        number,
+        url: prUrl,
+        ...(repository ? { repository } : {}),
+        ...(args.expectedHeadSha ? { expectedHeadSha: args.expectedHeadSha } : {}),
+        ...(mergeQueue ? { mergeQueue } : args.method ? { method: args.method } : {}),
+        todoId: raised.todo.id,
+        todoKey,
+        notifyOnMerge,
+        watchArmed,
+        ...(watchId ? { watchId } : {}),
+        ...(watchError ? { watchError } : {}),
+        nextStep: notifyOnMerge && watchArmed
+          ? "A durable Merge card was raised for the operator and a PR merge watch is armed. Finish any unrelated work and end your turn; PwrAgent will wake this thread when the PR merges or closes. Do not poll or retry merge_pull_request."
+          : notifyOnMerge
+            ? "A durable Merge card was raised for the operator, but arming the PR merge watch did not succeed (see watchError). No merge notification is guaranteed. For a secondary github.com PR, use attach_thread_pull_request and manage_thread_dependencies with merge_build and the exact prUrl to resume after merge checks. Do not poll or retry merge_pull_request."
+            : "A durable Merge card was raised for the operator. Finish any unrelated work and end your turn; this thread will not be woken when it merges (pass notifyOnMerge: true or arm watch_thread_pull_request if you have post-merge follow-up work). Do not poll or retry merge_pull_request.",
+      },
+    };
+  }
+
+  /** Arms a durable `merged` + `closed` PR watch when `notifyOnMerge: true` was requested. */
+  private async armOptionalMergeWatch(
+    context: AgentToolCallContext,
+    prUrl: string,
+  ): Promise<{ watchArmed: boolean; watchId?: string; watchError?: string }> {
+    if (!this.threadPullRequestWatchToolHandler) {
+      return { watchArmed: false, watchError: "PR merge watches are unavailable on this instance." };
+    }
+    try {
+      const response = await this.threadPullRequestWatchToolHandler({
+        backend: context.backend,
+        threadId: context.threadId,
+        action: "watch",
+        url: prUrl,
+        notifyOn: ["merged", "closed"],
+      });
+      if (!response.ok) {
+        return { watchArmed: false, watchError: response.error?.message ?? "Could not arm PR merge watch." };
+      }
+      const watch = readRecord(readRecord(response.data)?.pullRequestWatch);
+      const armed = watch?.armed === true;
+      const watchId = typeof watch?.watchId === "string" ? watch.watchId : undefined;
+      const message = typeof watch?.message === "string" ? watch.message : undefined;
+      return {
+        watchArmed: armed,
+        ...(watchId ? { watchId } : {}),
+        ...(!armed && message ? { watchError: message } : {}),
+      };
+    } catch (error) {
+      return { watchArmed: false, watchError: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** When an immediately-allowed merge enters a queue/train and `notifyOnMerge: true`, arm the merge watch. */
+  private async attachOptionalMergeWatch(
+    result: unknown,
+    args: ForgePrToolArgs,
+    context: AgentToolCallContext,
+    repository?: ForgeRepository,
+  ): Promise<unknown> {
+    const record = readRecord(result);
+    if (!record || record.merged === true) return result;
+    if (record.queued !== true && record.autoMergeEnabled !== true && record.pending !== true) return result;
+    const prUrl = typeof record.url === "string"
+      ? record.url
+      : repository && args.number
+        ? (repository.provider === "gitlab"
+          ? `https://${repository.host}/${repository.owner}/${repository.repo}/-/merge_requests/${args.number}`
+          : `https://${repository.host}/${repository.owner}/${repository.repo}/pull/${args.number}`)
+        : undefined;
+    if (!prUrl) return result;
+    const watch = await this.armOptionalMergeWatch(context, prUrl);
+    return {
+      ...record,
+      notifyOnMerge: true,
+      watchArmed: watch.watchArmed,
+      ...(watch.watchId ? { watchId: watch.watchId } : {}),
+      ...(watch.watchError ? { watchError: watch.watchError } : {}),
+    };
+  }
+
+  private recordAbortedForgeApproval(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string | undefined,
+    notification: AppServerPendingRequestNotification,
+  ): void {
+    // Turnless approvals (background `publish_stack_layer`) have no agent turn
+    // and cannot be retried by replying to the thread.
+    if (!turnId) return;
+    this.abortedForgeApprovals.record(backend, threadId, turnId, notification);
   }
 
   /**
@@ -982,6 +1425,12 @@ export class ForgeToolBridge {
     return { ...context, backend: monitor.parentBackend, threadId: monitor.parentThreadId, turnId: monitor.parentTurnId };
   }
 
+  private assertForgeWriteTurn(operation: ForgePrToolOperation, context: AgentToolCallContext): void {
+    if (this.isForgePlanTurn(context)) {
+      throw new ForgeReadError("plan_mode", claudePlanTurnRefusal(operation));
+    }
+  }
+
   /** The live turn's plan mode is independent of its saved approval mode. */
   private isForgePlanTurn(context: AgentToolCallContext): boolean {
     if (context.backend === "claude") return this.context.providers.claude.livePermissionMode(context.threadId) === "plan";
@@ -1030,7 +1479,7 @@ export class ForgeToolBridge {
 
   async handleAttachThreadPullRequestInspectionRequest(
     args: AttachThreadPullRequestToolArgs,
-    options: { forgeUrl?: boolean } = {},
+    options: { forgeUrl?: boolean; prepareDispatch?: () => Promise<void>; assertCurrent?: () => void } = {},
   ): Promise<PwrAgentThreadInspectionResponse> {
     if (!args.backend || !isAppServerBackendKind(args.backend)) {
       return {
@@ -1093,6 +1542,8 @@ export class ForgeToolBridge {
       url: ref.url,
     };
 
+    if (options.prepareDispatch) await options.prepareDispatch();
+    options.assertCurrent?.();
     const overlay = await this.context.stores.pullRequests.addThreadPullRequestReference({
       backend: args.backend,
       threadId,
@@ -1120,6 +1571,180 @@ export class ForgeToolBridge {
           threadId,
           pr,
           prs,
+        },
+      },
+    };
+  }
+
+  async handleDetachThreadPullRequestInspectionRequest(
+    args: DetachThreadPullRequestToolArgs,
+  ): Promise<PwrAgentThreadInspectionResponse> {
+    if (!args.backend || !isAppServerBackendKind(args.backend)) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "backend must be a known PwrAgent backend.",
+        },
+      };
+    }
+    const threadId = args.threadId?.trim();
+    if (!threadId) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "threadId is required.",
+        },
+      };
+    }
+    if (!this.threadPullRequestDetachHandler) {
+      return {
+        ok: false,
+        error: {
+          code: "unsupported_operation",
+          message: "Pull-request detach service is not available yet.",
+        },
+      };
+    }
+    const summary = await this.host().readThreadInspectionSummaryForMutation({
+      backend: args.backend,
+      threadId,
+    });
+    if (!summary) {
+      return {
+        ok: false,
+        error: {
+          code: "not_found",
+          message: `Thread ${args.backend}:${threadId} was not found.`,
+        },
+      };
+    }
+
+    const attachedPullRequests = summary.pullRequests ?? [];
+    const explicitNumber = normalizePositivePullRequestNumber(args.number);
+    const explicitProvider = args.provider?.trim()
+      ? normalizePullRequestProvider(args.provider)
+      : undefined;
+    const explicitOrg = args.org?.trim();
+    const explicitRepo = args.repo?.trim();
+    const hasUrl = Boolean(args.url?.trim());
+    const canonicalHost = (provider: string) => {
+      const normalized = normalizePullRequestProvider(provider);
+      return normalized === "github" ? "github.com" : normalized;
+    };
+    const attachedMatches = !hasUrl && explicitNumber !== undefined
+      ? attachedPullRequests.filter((candidate) => {
+          const identity = resolvePullRequestIdentity(candidate);
+          if (identity.number !== explicitNumber) return false;
+          if (explicitProvider && canonicalHost(identity.provider) !== canonicalHost(explicitProvider)) {
+            return false;
+          }
+          if (explicitOrg && identity.org.toLowerCase() !== explicitOrg.toLowerCase()) {
+            return false;
+          }
+          if (explicitRepo && identity.repo.toLowerCase() !== explicitRepo.toLowerCase()) {
+            return false;
+          }
+          return true;
+        })
+      : [];
+    if (attachedMatches.length > 1) {
+      const labels = attachedMatches
+        .map((candidate) => {
+          const identity = resolvePullRequestIdentity(candidate);
+          return `${identity.provider}/${identity.org}/${identity.repo}#${identity.number}`;
+        })
+        .join(", ");
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: `Multiple attached pull requests match #${explicitNumber} (${labels}). Pass url or provider/org/repo to disambiguate.`,
+        },
+      };
+    }
+
+    let pr: PrSummary;
+    if (attachedMatches.length === 1) {
+      pr = attachedMatches[0]!;
+    } else if (!hasUrl && (explicitOrg || explicitRepo) && !explicitProvider) {
+      // Do not fall through to `resolvePullRequestReferenceForThread`, which
+      // ignores org/repo without provider and would silently detach an
+      // inferred repository's PR instead.
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "No attached pull request matches the supplied org/repo and number. Pass url or provider/org/repo to detach an unattached pull request.",
+        },
+      };
+    } else {
+      const resolved = await this.resolvePullRequestReferenceForThread(args, summary);
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_arguments",
+            message: resolved.message,
+          },
+        };
+      }
+      const matchAttached = (ref: PullRequestReferenceIdentity): PrSummary | undefined => {
+        const refKey = buildPullRequestStatusKey({
+          provider: ref.provider,
+          org: ref.org,
+          repo: ref.repo,
+          number: ref.number,
+          url: ref.url,
+        });
+        return attachedPullRequests.find((candidate) =>
+          buildPullRequestStatusKey(candidate) === refKey
+        );
+      };
+      // Check attached PRs first so detaching an already-attached PR by url or
+      // org/repo spends zero forge API calls; only ask the forge on a miss
+      // (for example, a repository rename stored under its canonical name).
+      const directMatch = matchAttached(resolved.ref);
+      if (directMatch) {
+        pr = directMatch;
+      } else {
+        const ref = resolved.forgeResolved
+          ? resolved.ref
+          : await this.resolveForgePullRequestReference(resolved.ref, summary);
+        const refProvider = normalizePullRequestProvider(ref.provider);
+        pr = matchAttached(ref) ?? {
+          provider: refProvider,
+          org: ref.org,
+          repo: ref.repo,
+          number: ref.number,
+          state: "pending",
+          checkState: "pending",
+          lifecycleState: "open",
+          reviewState: "ready_for_review",
+          mergeState: "unknown",
+          url: ref.url,
+        };
+      }
+    }
+
+    const detached = await this.detachThreadPullRequest({
+      backend: args.backend,
+      threadId,
+      pr,
+    });
+    const prs = this.threadPullRequestCanonicalizer
+      ? await this.threadPullRequestCanonicalizer(detached.prs)
+      : detached.prs;
+    return {
+      ok: true,
+      data: {
+        pullRequestDetach: {
+          backend: args.backend,
+          threadId,
+          pr,
+          prs,
+          detachedPrKeys: detached.detachedPrKeys,
         },
       },
     };
@@ -1386,15 +2011,17 @@ export class ForgeToolBridge {
   async canonicalizeNavigationThreadPullRequests(
     threads: NavigationSnapshot["threads"],
     demand?: PrMetadataDemand,
-    verifyAttachments = true,
+    verifyAttachments: boolean | ((thread: NavigationSnapshot["threads"][number]) => boolean) = true,
   ): Promise<NavigationSnapshot["threads"]> {
     threads = this.withNavigationPrimaryGitRepositories(threads);
     const canonicalizer = this.threadPullRequestCanonicalizer;
     if (!canonicalizer) return threads;
     try {
-      return await Promise.all(threads.map(async (thread) => !thread.prs?.length ? thread : {
-        ...thread, prs: await (demand || !verifyAttachments
-          ? canonicalizer(thread.prs, demand, verifyAttachments) : canonicalizer(thread.prs)),
+      return await Promise.all(threads.map(async (thread) => {
+        if (!thread.prs?.length) return thread;
+        const verify = typeof verifyAttachments === "function" ? verifyAttachments(thread) : verifyAttachments;
+        return { ...thread, prs: await (demand || !verify
+          ? canonicalizer(thread.prs, demand, verify) : canonicalizer(thread.prs)) };
       }));
     } catch (error) {
       demand?.signal?.throwIfAborted();
@@ -1418,6 +2045,7 @@ export class ForgeToolBridge {
       return await (verifyAttachments ? canonicalizer(prs, demand) : canonicalizer(prs, demand, false));
     } catch (error) {
       demand?.signal?.throwIfAborted();
+      demand?.onInconclusive?.();
       this.logNavigationPrProjectionFailure(error);
       return prs;
     }

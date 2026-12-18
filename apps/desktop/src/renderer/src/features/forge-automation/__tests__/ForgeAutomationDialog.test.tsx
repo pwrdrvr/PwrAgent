@@ -48,6 +48,22 @@ function save() {
 }
 
 describe("ForgeAutomationDialog", () => {
+  it("keeps the operator in Forge Automation while project changes are unsaved", () => {
+    const onOpenWorkflows = vi.fn();
+    renderDialog({ onOpenWorkflows });
+    const shortcut = screen.getByRole("button", { name: "Open workflows" });
+    const toggle = screen.getByRole("checkbox", { name: "Merge conflicts" });
+    expect(shortcut).toBeEnabled();
+    fireEvent.click(toggle);
+    expect(shortcut).toBeDisabled();
+    expect(screen.getByText("Save or undo changes before opening workflows.")).toBeVisible();
+    fireEvent.click(shortcut);
+    expect(onOpenWorkflows).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    fireEvent.click(shortcut);
+    expect(onOpenWorkflows).toHaveBeenCalledOnce();
+  });
+
   it("opens Active on a project with no stored setting, every kind on", () => {
     const { dialog } = renderDialog();
     expect(dialog).toHaveAccessibleDescription(
@@ -57,15 +73,18 @@ describe("ForgeAutomationDialog", () => {
     const activity = within(dialog).getByRole("radiogroup", { name: "Forge activity" });
     expect(within(activity).getByRole("radio", { name: "Active" })).toHaveAttribute("aria-checked", "true");
     expect(within(activity).getByRole("radio", { name: "Paused" })).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByRole("group", { name: "Start turns automatically for" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Handle automatically" })).toBeInTheDocument();
     for (const name of ["Merge conflicts", "Failing CI", "PR watches"]) {
       expect(screen.getByRole("checkbox", { name })).toBeChecked();
     }
+    expect(screen.getByRole("checkbox", { name: "Failing CI" })).toHaveAccessibleDescription(
+      /enabled workflow.*Without a match, the thread handles the repair/,
+    );
     expect(screen.getByRole("checkbox", { name: "Merge conflicts" })).toHaveAccessibleDescription(
-      "Auto-fix rebases a PR that can no longer merge.",
+      /enabled workflow.*successful rebase.*thread.*fails or no workflow applies/,
     );
     expect(screen.getByText(
-      "These only turn things off for this project. A thread whose own Auto-fix is off stays off.",
+      /Auto-fix PR must also be on in Git Settings and on the thread/,
     )).toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "Refuse messages from other threads" })).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();

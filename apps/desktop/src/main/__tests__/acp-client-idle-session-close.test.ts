@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { buildPwrAgentCapabilityOrientation } from "../agent-tools/pwragent-capability-orientation";
 import { AcpAgentClient } from "../acp/acp-client";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
@@ -175,6 +176,45 @@ it("reloads exactly when a verified session's advertised Job Monitor preference 
   }), { numRuns: 8, examples: [[[false, true, true, false]]] });
 });
 
+it("reuses conditional system guidance after idle close but delivers newly enabled outlines", async () => {
+  const tools = new Set(["handoff_task", "create_monitor_delegation", "read_tool_guide"]);
+  const transport = new GrokLikeTransport({
+    initialize: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        ...GROK_INITIALIZE.agentCapabilities,
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    },
+    "session/new": { sessionId: "agy" },
+  });
+  const client = new AcpAgentClient({
+    backendId: "acp:antigravity", store, transport, now: () => clock,
+    mcpServers: () => ({
+      servers: [],
+      readCapabilityOrientation: async () => buildPwrAgentCapabilityOrientation(name => tools.has(name), "acp"),
+    }),
+  });
+  const reopen = async () => {
+    clock += IDLE_MS + 1;
+    expect(await client.closeIdleSessions({ idleMs: IDLE_MS })).toEqual(["agy"]);
+    await finishPrompt(client, "agy", "next");
+    return JSON.stringify(transport.requests.findLast(r => r.method === "session/prompt")?.params);
+  };
+  try {
+    await client.initialize();
+    await client.startSession({ cwd: "/repo", executionMode: "default" });
+    await finishPrompt(client, "agy", "first");
+    expect(JSON.stringify(transport.requests.find(r => r.method === "session/new"))).toContain("create_monitor_delegation");
+    tools.delete("create_monitor_delegation");
+    expect(await reopen()).not.toContain("PwrAgent capabilities.");
+    tools.add("file_outline");
+    expect(await reopen()).toContain("file_outline");
+  } finally {
+    await client.dispose();
+  }
+});
+
 it("keeps an Antigravity thread grant across a reload only while the session's MCP server names are unchanged", async () => {
   const serverSets = [["pwragent", "tracker"], ["tracker", "pwragent"], ["pwragent", "tracker", "tracker_list"], ["pwragent", "other"]];
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...serverSets), { minLength: 1, maxLength: 4 }), async (reloads) => {
@@ -346,6 +386,32 @@ it("cancels a send waiting for catalog refresh without cancelling the provider s
 });
 
 describe("AcpAgentClient idle session close", () => {
+  it("releases a targeted idle session after an unrelated session starts", async () => {
+    const { client, transport } = await createClient();
+    await client.startSession({ cwd: "/repo", executionMode: "default" });
+    const siblingStarted = Promise.withResolvers<void>();
+    const finishSiblingStart = Promise.withResolvers<void>();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+      if (method !== "session/new") return await request(method, params, timeoutMs);
+      siblingStarted.resolve();
+      await finishSiblingStart.promise;
+      return { sessionId: "sibling" };
+    });
+    const sibling = client.startSession({ cwd: "/sibling", executionMode: "default" });
+    await siblingStarted.promise;
+    const release = client.closeIdleSessions({ idleMs: 0, sessionId: "grok-session" });
+    try {
+      expect(transport.methods()).not.toContain("session/close");
+    } finally {
+      finishSiblingStart.resolve();
+      await sibling;
+    }
+    await expect(release).resolves.toEqual(["grok-session"]);
+    expect(transport.requests.filter(({ method }) => method === "session/close").map(({ params }) => params?.sessionId))
+      .toEqual(["grok-session"]);
+  });
+
   it("closes a session idle past the grace period, once", async () => {
     const { client, transport } = await createClient();
     await client.startSession({ cwd: "/repo", executionMode: "default" });

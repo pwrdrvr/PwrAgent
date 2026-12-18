@@ -25,6 +25,22 @@ afterEach(() => {
 });
 
 describe("ComposerDraftRecoveryStore", () => {
+  it("restores a held send from the latest draft without reviving it from history", () => {
+    const draft = buildDraft({
+      text: "/review main",
+      tokenMiserSend: {
+        kind: "review",
+        command: { displayText: "/review main", target: { type: "baseBranch", branch: "main" } },
+      },
+    });
+    store.save({ draft, recordHistory: true });
+    expect(store.listLatest()[0]?.tokenMiserSend).toEqual(draft.tokenMiserSend);
+    store.clear(draft.scopeKey);
+    expect(store.listLatest()).toEqual([]);
+    expect(store.listCandidates({ scopeKey: draft.scopeKey })).toMatchObject([{ text: draft.text }]);
+    expect(store.listCandidates({ scopeKey: draft.scopeKey })[0]?.tokenMiserSend).toBeUndefined();
+  });
+
   it("imports viewer-local legacy launchpad drafts once without overwriting recovery history", async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     stateDb.close();
@@ -179,6 +195,24 @@ describe("ComposerDraftRecoveryStore", () => {
     ).toEqual([]);
   });
 
+  it("lists only sent messages, newest first, within the limit, and writes nothing", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    stateDb.close();
+    const fixture = createTempStateDb("pwragent-composer-sent-");
+    tempDir = fixture.tempDir;
+    stateDb = StateDb.open(fixture.dbPath);
+    store = new ComposerDraftRecoveryStore(stateDb);
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:a", status: "sent", text: "Older send", updatedAt: 10 }));
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:b", status: "sent", text: "Newer send", updatedAt: 30 }));
+    store.recordHistory(buildDraft({ scopeKey: "thread:codex:c", status: "abandoned", text: "An abandoned draft long enough to journal", updatedAt: 40 }));
+    store.save({ draft: buildDraft({ scopeKey: "thread:codex:d", text: "Unsent", updatedAt: 50 }) });
+
+    const listed = await measureSqliteWrites(() => store.listSent());
+    expect(listed.writes.commits).toBe(0);
+    expect(listed.result.map((draft) => draft.text)).toEqual(["Newer send", "Older send"]);
+    expect(store.listSent({ limit: 1 }).map((draft) => draft.text)).toEqual(["Newer send"]);
+  });
+
   it("does not return same-id thread drafts from a different backend", () => {
     store.recordHistory(
       buildDraft({
@@ -250,13 +284,13 @@ describe("ComposerDraftRecoveryStore", () => {
     ]);
   });
 
-  it("replaces the last unsubmitted prefix draft with the longer version", () => {
+  it("keeps two explicitly parked drafts when one is a prefix of the other", () => {
     store.recordHistory(
       buildDraft({
         contentHash: "short",
         status: "abandoned",
         text: "the quick fox",
-        updatedAt: 10,
+        updatedAt: NOW_FOR_COLLAPSE,
       }),
     );
     store.recordHistory(
@@ -264,20 +298,31 @@ describe("ComposerDraftRecoveryStore", () => {
         contentHash: "long",
         status: "abandoned",
         text: "the quick fox jumped over the lazy dog",
-        updatedAt: 20,
+        updatedAt: NOW_FOR_COLLAPSE + 10,
       }),
     );
 
-    expect(
-      store.listCandidates({
-        scopeKey: "thread:codex:thread-1",
-      }),
-    ).toEqual([
-      expect.objectContaining({
-        contentHash: "long",
-        text: "the quick fox jumped over the lazy dog",
-      }),
-    ]);
+    const list = () => store.listCandidates({ scopeKey: "thread:codex:thread-1", includeUnsent: false })
+      .map((draft) => draft.contentHash);
+    expect(list()).toEqual(["long", "short"]);
+    stateDb.cleanupExpired(NOW_FOR_COLLAPSE + 10);
+    expect(list()).toEqual(["long", "short"]);
+  });
+
+  it("applies the recall limit after excluding legacy autosave fragments", () => {
+    store.recordHistory(buildDraft({
+      status: "sent", text: "how about now", contentHash: "sent", updatedAt: 1,
+    }));
+    for (let index = 2; index <= 6; index += 1) {
+      store.save({ draft: buildDraft({
+        text: `Revision ${index}`, contentHash: `revision-${index}`, updatedAt: index,
+      }), recordHistory: true });
+    }
+
+    expect(store.listCandidates({
+      scopeKey: "thread:codex:thread-1", includeSent: true, includeUnsent: false, limit: 1,
+    }).map((draft) => draft.text)).toEqual(["how about now"]);
+    expect(store.listLatest().map((draft) => draft.text)).toEqual(["Revision 6"]);
   });
 
   it("keeps sent history even when a longer unsent prompt starts with it", () => {

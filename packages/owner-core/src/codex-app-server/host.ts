@@ -74,9 +74,13 @@ export type CodexClientHost = {
   buildShellEnvironment: (env: NodeJS.ProcessEnv, bundledToolsDirectory?: string) => NodeJS.ProcessEnv;
   buildSandboxPolicy?: (sandbox?: string, cwd?: string) => SandboxPolicy | undefined;
   enrichThreadDirectory: (projectKey?: string, caller?: DirectoryEnrichmentCaller) => Promise<ThreadDirectoryEnrichment>;
-  sampleAppServerProcessTree: (process: CodexAppServerProcessInfo) => Promise<{
+  sampleAppServerProcessTree: (
+    process: CodexAppServerProcessInfo,
+    options?: { includeDescendants?: boolean },
+  ) => Promise<{
     childProcessCount?: number;
     openFdCount?: number;
+    ownRssBytes?: number;
   }>;
   /** Only desktop supplies its narrowly authorized repair at its original path. */
   invalidResponseMessageIdRecovery?: {

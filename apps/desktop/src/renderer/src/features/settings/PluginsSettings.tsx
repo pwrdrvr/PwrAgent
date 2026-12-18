@@ -1,3 +1,4 @@
+import { CodexMcpLoginAttempt } from "@pwragent/shared/codex-mcp-login-attempt";
 import {
   useCallback,
   useEffect,
@@ -10,27 +11,34 @@ import {
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type {
+  AgentMcpImportCandidate,
   McpConnectionSetupState,
   McpConnectionStatus,
   McpConnectionToolApproval,
-  SandboxerTransport,
-  ProbeMcpConnectionResponse,
   PwrSnapConnectionStatus,
   PwrGitConnectionStatus,
   TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
-import type {
-  InspectGithubMcpSetupResponse,
-  TestGithubMcpConnectionResponse,
+import {
+  GITHUB_MCP_LOCAL_PROGRAM,
+  GITHUB_MCP_PUBLIC_HOST,
+  deriveGithubSuggestedState,
+  githubMcpDeployment,
+  githubMcpDeploymentLabel,
+  githubMcpHost,
+  githubMcpHostedUrl,
+  githubMcpLocalArgs,
+  type InspectGithubMcpSetupResponse,
+  type TestGithubMcpConnectionResponse,
 } from "@pwragent/shared/github-mcp";
 import { describeMcpAuthStatus, describeMcpConnectionAuth } from "@pwragent/shared/mcp-auth-status";
 import {
   formatMcpCommandLine,
   describeGithubMcpConnection,
-  mcpConnectionIdsForNewThread,
   resolveMcpConnectionSetup,
   summarizeMcpConnectionReadiness,
 } from "@pwragent/shared/contracts/mcp-connections";
+import { atlassianMcpConnectionUsesV1Endpoint } from "@pwragent/shared/atlassian-mcp";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isSuggestedMcpConnection, orderManagedMcpConnections } from "@pwragent/shared/mcp-connection-order";
 import { McpInventoryLine } from "../../components/McpInventoryLine";
@@ -42,25 +50,45 @@ import {
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
-  SegmentedControl,
-  SettingsField,
   SettingsPanelHead,
   SettingsPendingIndicator,
   SettingsSection,
   SettingsSectionStack,
+  useFocusSettingsSection,
 } from "./SettingsLayout";
 import {
   LocalCommandFields,
   LocalCommandTestResult,
-  LocalCommandWhereItRuns,
-  emptyLocalCommandDraft,
-  localCommandDraftFromCommandLine,
+  localCommandDraftFromImportPreview,
   localCommandDraftFromLaunch,
   localCommandDraftReady,
   localCommandLaunchInput,
-  localCommandTestAllowsAddAnyway,
   type LocalCommandDraft,
 } from "./LocalCommandConnectionForm";
+import { AgentMcpImportView } from "./AgentMcpImportView";
+import { AtlassianEndpointNotice } from "./AtlassianEndpointNotice";
+import {
+  McpAddServerCard,
+  connectionsAtAddress,
+  indexRemoteConnectionsByAddress,
+  suggestDistinctConnectionName,
+  type McpAddPrefill,
+  type McpAddRequest,
+} from "./McpAddServerCard";
+import { McpConnectionAccessLine } from "./McpConnectionAccessLine";
+import { suggestDiscoveredConnectionRename } from "./mcp-connection-rename";
+import { McpServerIconBadge } from "./McpServerIconBadge";
+import { McpSignInPanel } from "./McpSignInPanel";
+import {
+  RemoteConnectionFields,
+  hasFlaggedRemoteHeaders,
+  hasUnfilledSecretHeaders,
+  remoteConnectionDraftFromImportPreview,
+  remoteConnectionDraftFromRecord,
+  remoteHeadersInput,
+  remoteOAuthClientInput,
+  type RemoteConnectionDraft,
+} from "./RemoteConnectionFields";
 import {
   countMcpServerHealth,
   describeManagedMcpConnectionTools,
@@ -72,37 +100,51 @@ import {
 } from "./mcp-server-health";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { BoatPolicyControls, BoatSetupDetail } from "./BoatConnectionSetup";
-import {
-  SandboxerCompactRow,
-  SandboxerDrawerDetail,
-  SandboxerSetupAction,
-  SandboxerSetupDetail,
-  sandboxerCannotStart,
-  sandboxerNeedsSetup,
-} from "./SandboxerConnectionSetup";
 import { CompactMcpConnectionRow } from "./CompactMcpConnectionRow";
 import { GitHubIcon } from "../../icons";
 import pwrGitIcon from "../../assets/pwrgit/pwrgit-app-icon.png";
 import pwrSnapIcon from "../../assets/pwrsnap/pwrsnap-app-icon.png";
-import sandboxerMark from "../../assets/sandboxer/sandboxer-mark.svg";
+import { McpGatewayStatus } from "./McpGatewayStatus";
+import { McpGatewayConnections } from "./McpGatewayConnections";
 import { McpProjectToolApprovals } from "./McpProjectToolApprovals";
 import {
   GithubCompactRow,
   GithubConnectionFields,
   GithubConnectionTestResult,
+  GithubEnterpriseAddRow,
+  GithubEnterpriseHostField,
   emptyGithubConnectionDraft,
   githubConnectionDraftFromSettings,
   githubConnectionDraftReady,
   githubConnectionInput,
   type GithubConnectionDraft,
+  type GithubSetupPrefill,
 } from "./GithubConnectionForm";
+import {
+  readCachedGithubEnterpriseHosts,
+  writeCachedGithubEnterpriseHosts,
+} from "./github-enterprise-discovery-cache";
 import { SettingsSwitch } from "./SettingsSwitch";
+import {
+  REVEAL_HIGHLIGHT_MS,
+  scrollUnderPinnedHeader,
+  useSettingsRevealNames,
+} from "./settings-reveal";
 import { FormSecretInput } from "./FormSecretInput";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
 import { sourceBadge } from "./settings-fields";
 import { shortenCodexHome } from "./shorten-codex-home";
 import { getHomeDir } from "../../lib/tildify-path";
+import { PLUGINS_CODEX_MCP_SECTION_ID, PLUGINS_MCP_GATEWAY_SECTION_ID } from "./settings-nav";
 
+
+function mcpConnectionIconRequestKey(connection: McpConnectionStatus): string | undefined {
+  if (connection.kind === "remote") return `remote:${connection.serverUrl}`;
+  if (connection.kind === "stdio" && connection.stdio?.command) {
+    return `stdio:${connection.stdio.command}\0${connection.stdio.args.join("\0")}`;
+  }
+  return undefined;
+}
 
 type ActionNotice = {
   kind: "error" | "info" | "success" | "working";
@@ -129,7 +171,6 @@ type ConnectionPendingAction = {
     | "probe"
     | "linearPasteImages"
     | "remove"
-    | "sandboxerCleanup"
     | "testLocal"
     | "toolApproval"
     | "update";
@@ -137,17 +178,10 @@ type ConnectionPendingAction = {
 };
 
 /**
- * What the custom-server form adds: a URL PwrAgent signs in to, or a program
- * it runs. GitHub is not one of these. It is a known server with its own
- * entry in the plugin store, beside PwrSnap and PwrGit.
- */
-type ConnectionAddKind = "remote" | "local";
-
-/**
  * Which page of the plugin store is open: the catalog of known servers,
- * GitHub's or Sandboxer's setup, or the custom-server form.
+ * GitHub's setup, or read-only agent CLI import.
  */
-type PluginStoreView = "catalog" | "github" | "sandboxer" | "custom";
+type PluginStoreView = "catalog" | "github" | "github-enterprise" | "import";
 
 /** One line on what each PwrSuite app gives an agent, for its suggestion and tile. */
 const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
@@ -159,11 +193,12 @@ const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
 const STORE_TILE_TEXT = {
   github: {
     by: "GitHub's MCP server",
-    description: "Issues, repositories, discussions and workflow skills. Signs in with your GitHub CLI or a token. Add one per account.",
+    description: "Issues, repositories, discussions and workflow skills on github.com. Signs in with your GitHub CLI or a token. Add one per account.",
   },
-  sandboxer: {
-    by: "Paid service",
-    description: "Cloud Linux machines for your agent. Sign in to Sandboxer in your browser, or use its CLI.",
+  githubEnterprise: {
+    by: "GitHub's MCP server",
+    description: "The same server for your company's GitHub: an Enterprise Server or a GHE.com tenant. Signs in with gh for that host, or a token from it.",
+    searchKeywords: "enterprise ghe ghes server tenant data residency",
   },
   custom: {
     by: "Any MCP server",
@@ -171,23 +206,34 @@ const STORE_TILE_TEXT = {
   },
 } as const;
 
-/** How long a row the store pointed at keeps its highlight. */
-const REVEAL_HIGHLIGHT_MS = 2_400;
-/** Space left between a revealed row and its section's pinned header. */
-const REVEAL_SCROLL_GAP_PX = 12;
-
-/**
- * Scroll a revealed row to the top of the pane, below its section's pinned
- * header, so its whole drawer reads down from there. `nearest` stopped as
- * soon as the row's bottom edge entered view.
- */
-function scrollRowToTop(row: HTMLElement) {
-  const header = row.closest(".settings-panel")
-    ?.querySelector<HTMLElement>(":scope > .settings-section__header-button");
-  row.style.scrollMarginTop = `${(header?.getBoundingClientRect().height ?? 0) + REVEAL_SCROLL_GAP_PX}px`;
-  row.scrollIntoView?.({ block: "start" });
+function suggestGithubConnectionName(
+  host: string,
+  enterprise: boolean,
+  existingNames: readonly string[],
+): string {
+  if (!enterprise) return "GitHub";
+  if (!host.trim()) return "GitHub \u00b7 your host";
+  const base = `GitHub \u00b7 ${host.trim()}`;
+  const lower = new Set(existingNames.map((entry) => entry.trim().toLowerCase()));
+  if (!lower.has(base.toLowerCase())) return base;
+  let suffix = 2;
+  while (lower.has(`${base} (${suffix})`.toLowerCase())) suffix += 1;
+  return `${base} (${suffix})`;
 }
 
+function githubRowCommandLine(
+  github: NonNullable<McpConnectionStatus["github"]>,
+): string {
+  const rawCmd = github.command?.trim() || GITHUB_MCP_LOCAL_PROGRAM;
+  const baseCmd = rawCmd.split(/[\\/]/).pop()?.toLowerCase();
+  const displayCmd = baseCmd === GITHUB_MCP_LOCAL_PROGRAM || baseCmd === `${GITHUB_MCP_LOCAL_PROGRAM}.exe`
+    ? GITHUB_MCP_LOCAL_PROGRAM
+    : rawCmd;
+  return formatMcpCommandLine({
+    command: displayCmd,
+    args: githubMcpLocalArgs(github),
+  });
+}
 // What each mode does, said the way the gateway decides it. `auto` is
 // Codex's own rule, so the first line is the one a Codex user already knows.
 const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
@@ -198,6 +244,8 @@ const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
 
 /** An in-place edit of a stored connection's name and endpoint. */
 type ConnectionEditDraft = {
+  originalAutoReauthorize?: boolean;
+  autoReauthorize?: boolean;
   connectionId: string;
   displayName: string;
   serverUrl: string;
@@ -222,6 +270,12 @@ type ConnectionEditDraft = {
     draft: LocalCommandDraft;
     /** Threads running it now; saving a changed launch restarts them. */
     runningIn: number;
+  };
+  /** Present for a remote HTTP server (headers and optional custom OAuth client). */
+  remote?: {
+    draft: RemoteConnectionDraft;
+    hadOAuthClient: boolean;
+    authMode: "oauth" | "none";
   };
 };
 
@@ -250,12 +304,7 @@ function withKeyedMessage(
   return rest;
 }
 
-/**
- * The pane's two sections, by the ids the Settings nav deep-links to. Shared
- * so the nav child and the section it scrolls to cannot drift apart.
- */
-export const PLUGINS_MCP_GATEWAY_SECTION_ID = "managed-mcp-connections";
-export const PLUGINS_CODEX_MCP_SECTION_ID = "mcp-servers";
+export { PLUGINS_CODEX_MCP_SECTION_ID, PLUGINS_MCP_GATEWAY_SECTION_ID };
 
 const LOGIN_STARTUP_WAIT_MS = 5_000;
 const OAUTH_LOGIN_WAIT_MS = 120_000;
@@ -302,9 +351,9 @@ export function PluginsSettings(props: {
 }) {
   const [servers, setServers] = useState<CodexMcpServerSummary[]>([]);
   const [connections, setConnections] = useState<McpConnectionStatus[]>([]);
-  /** The profile's Linear paste setting; `undefined` when the owner omits it. */
-  const [linearPasteImages, setLinearPasteImagesValue] = useState<boolean>();
   const [connectionsLoading, setConnectionsLoading] = useState(true);
+  /** A read has answered. A failed first read is not an empty list. */
+  const [connectionsRead, setConnectionsRead] = useState(false);
   const [connectionPending, setConnectionPendingState] =
     useState<ConnectionPendingAction>();
   /**
@@ -368,19 +417,14 @@ export function PluginsSettings(props: {
   // re-reads its tools when this moves.
   const [signIns, setSignIns] = useState<Record<string, number>>({});
   const [connectionNotice, setConnectionNotice] = useState<ActionNotice>();
-  const [connectionName, setConnectionName] = useState("");
-  const [connectionUrl, setConnectionUrl] = useState("");
-  const [ipcBearerToken, setIpcBearerToken] = useState("");
-  const [probe, setProbe] = useState<ProbeMcpConnectionResponse>();
-  const [connectionAddKind, setConnectionAddKind] =
-    useState<ConnectionAddKind>("remote");
-  const [localDraft, setLocalDraft] = useState<LocalCommandDraft>(
-    emptyLocalCommandDraft,
-  );
-  /** The last Test of `localDraft`, cleared by any edit to it. */
-  const [localTest, setLocalTest] = useState<TestMcpStdioConnectionResponse>();
+  const [connectionEditOAuthExpanded, setConnectionEditOAuthExpanded] = useState(false);
+  /** Opens the Add server card, optionally filled in by another surface. */
+  const [addServerRequest, setAddServerRequest] = useState<McpAddRequest>({ seq: 0 });
   /** The plugin store dialog and its page, or undefined while it is closed. */
   const [storeView, setStoreView] = useState<PluginStoreView>();
+  useEffect(() => {
+    if (props.focusSectionId === "import") setStoreView("import");
+  }, [props.focusSectionId]);
   const storeTitleId = useId();
   /** A row to scroll to and focus once the store has closed. */
   const [revealConnectionId, setRevealConnectionId] = useState<string>();
@@ -388,21 +432,37 @@ export function PluginsSettings(props: {
   const [highlightConnectionId, setHighlightConnectionId] = useState<string>();
   const [storeQuery, setStoreQuery] = useState("");
   const connectionListRef = useRef<HTMLDivElement>(null);
-  const githubSetupOpen = storeView === "github";
+  const githubPublicOpen = storeView === "github";
+  const githubEnterpriseOpen = storeView === "github-enterprise";
+  const githubSetupOpen = githubPublicOpen || githubEnterpriseOpen;
   const [githubName, setGithubName] = useState("");
+  const githubAutoFilledNameRef = useRef<string | undefined>(undefined);
+  const [githubImportedTokenDropped, setGithubImportedTokenDropped] = useState(false);
   const githubSetupNameRef = useRef<HTMLInputElement>(null);
+  const githubHostInputRef = useRef<HTMLInputElement>(null);
+  const githubTestButtonRef = useRef<HTMLButtonElement>(null);
   /**
    * Counts requests to bring the GitHub form into view. The controls that ask
    * (a tile, the suggestion's Set up, the probe's Set up GitHub) unmount as
-   * they do, so focus moves to the form's Name field instead of the page,
-   * also when the form was already open.
+   * they do, so focus moves to the form's Name/Host/Test control instead of
+   * the page, also when the form was already open.
    */
-  const [githubSetupFocusRequest, setGithubSetupFocusRequest] = useState(0);
+  const [githubSetupFocusRequest, setGithubSetupFocusRequest] = useState<{
+    seq: number;
+    target: "name" | "host" | "test";
+  }>({ seq: 0, target: "name" });
   const [githubDraft, setGithubDraft] = useState<GithubConnectionDraft>(emptyGithubConnectionDraft);
+  /** Whether the Enterprise view still needs its initial default host choice from discovery. */
+  const githubEnterpriseNeedsDefaultHostRef = useRef(false);
+  /** Monotonic sequence for in-flight inspect calls so stale host replies are ignored. */
+  const githubInspectSeqRef = useRef(0);
   /** The last Test of `githubDraft`, cleared by any edit to it. */
   const [githubTest, setGithubTest] = useState<TestGithubMcpConnectionResponse>();
   const [githubInspect, setGithubInspect] = useState<InspectGithubMcpSetupResponse>();
   const [githubInspecting, setGithubInspecting] = useState(false);
+  const [cachedEnterpriseHosts, setCachedEnterpriseHosts] = useState<readonly string[] | undefined>(
+    () => readCachedGithubEnterpriseHosts(),
+  );
   const [githubEditTest, setGithubEditTest] = useState<TestGithubMcpConnectionResponse>();
   const [connectionEditTest, setConnectionEditTest] =
     useState<TestMcpStdioConnectionResponse>();
@@ -438,6 +498,7 @@ export function PluginsSettings(props: {
   const codexSignInsRef = useRef(new Map<string, {
     attempt: number;
     phase: CodexSignInPhase;
+    providerAttempt?: CodexMcpLoginAttempt;
     timer?: number;
   }>());
   const codexSignInAttemptRef = useRef(0);
@@ -453,7 +514,7 @@ export function PluginsSettings(props: {
    * Codex logins started for each server that have not reported back yet,
    * counting any the operator has since called off.
    *
-   * `mcpServer/oauthLogin/completed` names the server and nothing else. There
+   * Older Codex versions identify completions only by server name. There
    * is no cancel request either, so a called-off login keeps running until
    * Codex times it out -- and its failure is indistinguishable from the retry
    * the row is waiting on. Only the count can tell them apart.
@@ -484,8 +545,7 @@ export function PluginsSettings(props: {
     open: connectionEdit !== undefined,
     onClose: () => {
       if (!connectionPending) {
-        setConnectionEdit(undefined);
-        setConnectionEditTest(undefined);
+        closeConnectionEdit();
       }
     },
   });
@@ -655,6 +715,10 @@ export function PluginsSettings(props: {
               : []),
           ].join(" · ");
 
+  // Reads can overlap and answer in any order. An answer is shown only when
+  // no read that started after it has been shown already, so a slow read
+  // cannot put back a revision or account a newer one replaced.
+  const connectionReadsRef = useRef({ started: 0, shown: 0 });
   // `background` is a re-read nobody asked for. Its failure must not replace
   // the notice an action just set; the next read reports a lasting problem.
   const loadConnections = useCallback(async (options: { background?: boolean } = {}) => {
@@ -670,10 +734,14 @@ export function PluginsSettings(props: {
     // on a refresh swapped the whole list for "Loading connections..." after
     // every action, which remounted each row -- closing its drawer and, now
     // that sign-ins run side by side, restarting another row's wait.
+    const read = ++connectionReadsRef.current.started;
     try {
       const response = await props.desktopApi.listMcpConnections();
-      setConnections(response.connections);
-      setLinearPasteImagesValue(response.linearPasteImages);
+      if (read > connectionReadsRef.current.shown) {
+        connectionReadsRef.current.shown = read;
+        setConnections(response.connections);
+      }
+      setConnectionsRead(true);
       return true;
     } catch (error) {
       if (options.background) return false;
@@ -692,15 +760,70 @@ export function PluginsSettings(props: {
     void loadConnections();
   }, [loadConnections, loadServers]);
 
-  // A connection an agent added, or a Sandboxer answer that changed, shows
+  // Resolve favicons and owning desktop app icons for managed connections on
+  // demand (never during headless status listing), once per server target in
+  // this session.
+  const iconRequestedKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const resolveIcons = props.desktopApi?.resolveMcpConnectionIcons;
+    if (!resolveIcons) return;
+    const pendingIds: string[] = [];
+    for (const connection of connections) {
+      const targetKey = mcpConnectionIconRequestKey(connection);
+      const requestKey = targetKey ? `${connection.id}\0${targetKey}` : undefined;
+      if (
+        requestKey
+        && !connection.iconDataUrl
+        && !iconRequestedKeysRef.current.has(requestKey)
+      ) {
+        iconRequestedKeysRef.current.add(requestKey);
+        pendingIds.push(connection.id);
+      }
+    }
+    if (pendingIds.length === 0) return;
+    let active = true;
+    void resolveIcons({ connectionIds: pendingIds }).then((result) => {
+      if (!active || !result?.icons) return;
+      const icons = result.icons;
+      if (Object.keys(icons).length === 0) return;
+      setConnections((current) => current.map((item) =>
+        icons[item.id] && !item.iconDataUrl
+          ? { ...item, iconDataUrl: icons[item.id] }
+          : item));
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [connections, props.desktopApi]);
+
+  // A connection an agent added, or a status answer that changed, shows
   // without a manual refresh. This pane's own actions reload already; the
-  // extra read is answered from main's caches.
-  useEffect(
-    () => props.desktopApi?.onMcpConnectionsChanged?.(
-      () => void loadConnections({ background: true }),
-    ),
-    [loadConnections, props.desktopApi],
-  );
+  // extra read is answered from main's caches. Each read lists every
+  // connection, so a burst of changes (one per GitHub row whose account
+  // arrives, say) shares reads: a change heard during a read asks for one
+  // more after it, which also sees whatever changed while the first ran.
+  useEffect(() => {
+    const subscribe = props.desktopApi?.onMcpConnectionsChanged;
+    if (!subscribe) return;
+    let reading = false;
+    let again = false;
+    const reread = async (): Promise<void> => {
+      reading = true;
+      try {
+        do {
+          again = false;
+          await loadConnections({ background: true });
+        } while (again);
+      } finally {
+        reading = false;
+      }
+    };
+    return subscribe(() => {
+      if (reading) {
+        again = true;
+        return;
+      }
+      void reread();
+    });
+  }, [loadConnections, props.desktopApi]);
 
   // Asked when the edit dialog opens for a local IPC connection, again each
   // time it reopens (a save may have replaced or removed the token), and
@@ -873,29 +996,27 @@ export function PluginsSettings(props: {
         ? params.serverName
         : undefined;
     if (!name) return;
-    // Every report closes one login Codex was running for this server,
+    // Thread-scoped logins complete on their thread, independently of this profile row.
+    if (typeof params.threadId === "string") return;
+    // Every profile report closes one login Codex was running for this server,
     // whether or not a row is still waiting on it.
     const outstanding = releaseCount(codexLoginsOutstandingRef.current, name);
     const entry = codexSignInsRef.current.get(name);
     if (entry?.phase !== "browser") return;
-    // Codex saved the credentials, whichever login it was.
-    if (params.success === true) {
-      void finishLogin(name, entry.attempt);
-      return;
-    }
-    // A login the operator called off started before the one the row waits
-    // on, and Codex gives each the same timeout, so while an older one is
-    // outstanding a failure is taken to be its. Getting that wrong keeps the
-    // row waiting a little longer; the other way round ended a live sign-in
-    // and blamed it for a failure it never had.
-    if (outstanding > 1) return;
-    endCodexSignIn(name);
-    setCodexSignInError(
-      name,
-      typeof params.error === "string"
-        ? `Sign-in failed: ${params.error}`
-        : "Sign-in did not complete.",
-    );
+    const id = typeof params.loginId === "string" ? params.loginId : undefined;
+    entry.providerAttempt?.onCompletion(id, () => {
+      if (codexSignInsRef.current.get(name) !== entry) return;
+      if (params.success === true) {
+        void finishLogin(name, entry.attempt);
+        return;
+      }
+      // Older profile-only servers report just a name. Their older timeout
+      // must not dismiss the retry while two attempts remain outstanding.
+      if (!id && outstanding > 1) return;
+      endCodexSignIn(name);
+      setCodexSignInError(name, typeof params.error === "string"
+        ? `Sign-in failed: ${params.error}` : "Sign-in did not complete.");
+    });
   }), [
     endCodexSignIn,
     finishLogin,
@@ -951,7 +1072,8 @@ export function PluginsSettings(props: {
       endCodexSignIn(name);
       setCodexSignInError(name, "Sign-in timed out. You can try again.");
     }, OAUTH_LOGIN_WAIT_MS);
-    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer });
+    const providerAttempt = new CodexMcpLoginAttempt();
+    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer, providerAttempt });
     publishCodexSignIns();
     setCodexSignInError(name);
     // Counted before the request, so a called-off login that reports while
@@ -963,8 +1085,9 @@ export function PluginsSettings(props: {
         codexHome,
         name,
       });
+      providerAttempt.bind(result.loginId);
       // Called off before the link arrived: there is nothing to open.
-      if (!isCurrent()) return;
+      if (!isCurrent() || codexSignInsRef.current.get(name)?.phase !== "browser") return;
       window.open(result.authorizationUrl, "_blank", "noopener,noreferrer");
     } catch (error) {
       // No login started, so none will report.
@@ -1125,201 +1248,199 @@ export function PluginsSettings(props: {
   };
 
   /**
-   * Check the endpoint before a record exists for it.
-   *
-   * `create` persists first and authorizes second, so a typo, a stdio
-   * command line, or a bearer-token server each produced a saved row and a
-   * raw OAuth error. Probing first means nothing is written until the screen
-   * can say what it found.
+   * Read the GitHub CLI sign-in for `host`, discovered enterprise hosts, and
+   * look for github-mcp-server. Runs when the GitHub option opens, when the
+   * chosen host changes, and on Check again; nothing is saved.
    */
-  const checkConnection = async () => {
-    if (connectionPending || !props.desktopApi?.probeMcpConnection) return;
-    setConnectionPending({ kind: "probe" });
-    setConnectionNotice(undefined);
-    try {
-      const result = await props.desktopApi.probeMcpConnection({
-        serverUrl: connectionUrl,
-      });
-      setProbe(result);
-      if (result.ok && !connectionName.trim() && result.serverName) {
-        setConnectionName(result.serverName);
-      }
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setConnectionPending(undefined);
-    }
-  };
-
-  const createConnection = async () => {
-    if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    if (!probe?.ok) {
-      await checkConnection();
-      return;
-    }
-    setConnectionPending({ kind: "create" });
-    setConnectionNotice({
-      kind: "working",
-      text: `Adding ${connectionName.trim() || "MCP connection"}...`,
-    });
-    try {
-      const response = await props.desktopApi.createMcpConnection({
-        displayName: connectionName,
-        // The probe resolves discovery redirects, so store what it reached
-        // rather than what was typed.
-        serverUrl: probe.serverUrl,
-        ...(isMcpIpcUrl(probe.serverUrl) && ipcBearerToken ? { ipcBearerToken } : {}),
-      });
-      setConnectionName("");
-      setConnectionUrl("");
-      setIpcBearerToken("");
-      setProbe(undefined);
-      await loadConnections();
-      // The sign-in that follows is carried by the new row, so the store
-      // closes onto it.
-      revealConnection(response.connection.id);
-      setConnectionPending(undefined);
-      // The new row carries the sign-in from here, so "Adding..." is done.
-      setConnectionNotice(undefined);
-      if (response.connection.authMode === "oauth") await authorizeConnection(response.connection, true);
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-      setConnectionPending(undefined);
-    }
-  };
-
-  /**
-   * Start the local command once, read its tools, and stop it. Nothing is
-   * saved, so a wrong path or a server that exits says so before a row
-   * exists for it.
-   */
-  const testLocalConnection = async () => {
-    if (connectionPending || !props.desktopApi?.testMcpStdioConnection) return;
-    setConnectionPending({ kind: "testLocal" });
-    setConnectionNotice(undefined);
-    try {
-      const result = await props.desktopApi.testMcpStdioConnection({
-        stdio: localCommandLaunchInput(localDraft),
-      });
-      setLocalTest(result);
-      if (result.ok && !connectionName.trim() && result.serverName) {
-        setConnectionName(result.serverName);
-      }
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setConnectionPending(undefined);
-    }
-  };
-
-  const createLocalConnection = async () => {
-    if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    const name = connectionName.trim();
-    setConnectionPending({ kind: "create" });
-    setConnectionNotice({ kind: "working", text: `Adding ${name}...` });
-    try {
-      const response = await props.desktopApi.createMcpConnection({
-        displayName: name,
-        stdio: localCommandLaunchInput(localDraft),
-      });
-      setConnectionName("");
-      setLocalDraft(emptyLocalCommandDraft());
-      setLocalTest(undefined);
-      await loadConnections();
-      revealConnection(response.connection.id);
-      setConnectionNotice({
-        kind: "success",
-        text: `${name} was added. Offer it to threads, or turn it on in a thread's MCP panel.`,
-      });
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setConnectionPending(undefined);
-    }
-  };
-
-  /**
-   * Read the GitHub CLI sign-in and look for github-mcp-server. Runs when the
-   * GitHub option opens and on Check again; nothing is saved.
-   */
-  const inspectGithub = useCallback(async () => {
+  const inspectGithub = useCallback(async (options: {
+    host?: string;
+    command?: string;
+    discoverOnly?: boolean;
+    refreshDiscovery?: boolean;
+  } = {}) => {
     const inspect = props.desktopApi?.inspectGithubMcpSetup;
     if (!inspect) return;
+    const seq = ++githubInspectSeqRef.current;
     setGithubInspecting(true);
     try {
-      setGithubInspect(await inspect());
+      const request = {
+        ...(options.host ? { host: options.host } : {}),
+        ...(options.command?.trim() ? { command: options.command.trim() } : {}),
+        ...(options.discoverOnly ? { discoverOnly: true } : {}),
+        ...(options.refreshDiscovery ? { refreshDiscovery: true } : {}),
+      };
+      const result = await (Object.keys(request).length > 0 ? inspect(request) : inspect());
+      if (seq !== githubInspectSeqRef.current) return;
+      setGithubInspect(result);
+      if (result.discovery === "ready" && result.enterpriseHosts) {
+        const hosts = result.enterpriseHosts.map((entry) => entry.host);
+        writeCachedGithubEnterpriseHosts(hosts);
+        setCachedEnterpriseHosts(hosts);
+      }
     } catch (error) {
+      if (seq !== githubInspectSeqRef.current) return;
       setConnectionNotice({
         kind: "error",
         text: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      setGithubInspecting(false);
+      if (seq === githubInspectSeqRef.current) setGithubInspecting(false);
     }
   }, [props.desktopApi]);
 
-  // Inspected once, when a GitHub form first opens. Check again re-reads;
-  // an edit to the form must not run gh again.
+  const activeGithubInspectHost = connectionEdit?.github
+    ? githubMcpHost({ host: connectionEdit.github.draft.host })
+    : githubEnterpriseOpen
+      ? (githubDraft.host.trim() || undefined)
+      : githubPublicOpen
+        ? GITHUB_MCP_PUBLIC_HOST
+        : undefined;
+  const activeGithubInspectCommand = connectionEdit?.github
+    ? connectionEdit.github.draft.command
+    : githubSetupOpen
+      ? githubDraft.command
+      : "";
   const showGithubForm = githubSetupOpen || Boolean(connectionEdit?.github);
-  const githubInspectedRef = useRef(false);
+  const lastInspectedKeyRef = useRef<string | undefined>(undefined);
+  const githubEnterpriseDiscoveredRef = useRef(false);
   useEffect(() => {
-    if (!showGithubForm || githubInspectedRef.current) return;
-    githubInspectedRef.current = true;
-    void inspectGithub();
-  }, [inspectGithub, showGithubForm]);
-
-  /**
-   * The Sandboxer suggestion's Connect: switch to the hosted service and
-   * start its browser sign-in, as the full row's Connect Sandboxer does.
-   */
-  const connectSandboxerHosted = async (connection: McpConnectionStatus) => {
-    const change = props.desktopApi?.setSandboxerTransport;
-    if (!change || connectionPending) return;
-    try {
-      await change({ transport: "hosted" });
-      await loadConnections();
-      void authorizeConnection(connection);
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
+    if (!showGithubForm) {
+      lastInspectedKeyRef.current = undefined;
+      githubEnterpriseDiscoveredRef.current = false;
+      return;
     }
-  };
+    const discoverOnly = githubEnterpriseOpen && !activeGithubInspectHost;
+    if (discoverOnly && githubEnterpriseDiscoveredRef.current) {
+      lastInspectedKeyRef.current = undefined;
+      return;
+    }
+    const key = discoverOnly
+      ? "github-enterprise\u0000discover"
+      : `${storeView ?? "edit"}\u0000${activeGithubInspectHost ?? ""}`;
+    if (lastInspectedKeyRef.current === key) return;
+    lastInspectedKeyRef.current = key;
+    if (discoverOnly) githubEnterpriseDiscoveredRef.current = true;
+    void inspectGithub({
+      ...(activeGithubInspectHost ? { host: activeGithubInspectHost } : {}),
+      ...(activeGithubInspectCommand.trim() ? { command: activeGithubInspectCommand } : {}),
+      ...(discoverOnly ? { discoverOnly: true } : {}),
+    });
+  }, [activeGithubInspectCommand, activeGithubInspectHost, githubEnterpriseOpen, inspectGithub, showGithubForm, storeView]);
 
-  /** Open the plugin store at GitHub's setup form. */
-  const openGithubSetup = (name = "") => {
-    setGithubSetupFocusRequest((current) => current + 1);
+  // Once enterprise discovery resolves on a fresh Enterprise view with no
+  // prefilled host, pick the first discovered host that has no connection yet;
+  // otherwise keep "Another host" and focus its input.
+  useEffect(() => {
+    if (!githubEnterpriseOpen || !githubEnterpriseNeedsDefaultHostRef.current) return;
+    if (githubInspecting || !githubInspect) return;
+    githubEnterpriseNeedsDefaultHostRef.current = false;
+    const discovered = githubInspect.enterpriseHosts ?? [];
+    if (discovered.length === 0) {
+      window.setTimeout(() => githubHostInputRef.current?.focus(), 0);
+      return;
+    }
+    const addedHosts = new Set(
+      connections
+        .filter((connection) => connection.kind === "github")
+        .map((connection) => githubMcpHost(connection.github)),
+    );
+    const firstUnadded = discovered.find((entry) => !addedHosts.has(entry.host));
+    if (firstUnadded) {
+      setGithubDraft((current) => {
+        if (current.host || current.hostInput.trim()) return current;
+        return emptyGithubConnectionDraft({
+          host: firstUnadded.host,
+          hostChoice: firstUnadded.host,
+        });
+      });
+    } else {
+      setGithubDraft((current) => ({ ...current, hostChoice: "__another__" }));
+      window.setTimeout(() => githubHostInputRef.current?.focus(), 0);
+    }
+  }, [connections, githubEnterpriseOpen, githubInspect, githubInspecting]);
+
+  /** Open the plugin store at GitHub's or GitHub Enterprise's setup form. */
+  const openGithubSetup = (prefill: GithubSetupPrefill | string = {}) => {
+    const options: GithubSetupPrefill = typeof prefill === "string"
+      ? { name: prefill }
+      : prefill;
+    const isEnterprise = Boolean(
+      options.enterprise
+      || (options.host && options.host !== GITHUB_MCP_PUBLIC_HOST),
+    );
+    const targetView: PluginStoreView = isEnterprise ? "github-enterprise" : "github";
+    const name = options.name ?? "";
+    const focusTarget: "name" | "host" | "test" = isEnterprise
+      ? options.host
+        ? (name.trim() ? "test" : "name")
+        : "host"
+      : (name.trim() && options.host ? "test" : "name");
+    setGithubSetupFocusRequest((current) => ({ seq: current.seq + 1, target: focusTarget }));
     setConnectionNotice(undefined);
-    if (githubSetupOpen) {
-      // Already open: keep what was entered, and only fill an empty name.
+    if (storeView === targetView && !options.host) {
+      // Already open on this view: keep what was entered, and only fill an empty name.
       if (name && !githubName.trim()) setGithubName(name);
       return;
     }
     setGithubName(name);
-    setGithubDraft(emptyGithubConnectionDraft());
+    githubAutoFilledNameRef.current = undefined;
+    setGithubImportedTokenDropped(Boolean(options.importedTokenDropped));
+    githubEnterpriseNeedsDefaultHostRef.current = isEnterprise && !options.host;
+    setGithubDraft(emptyGithubConnectionDraft({
+      host: isEnterprise ? (options.host ?? "") : GITHUB_MCP_PUBLIC_HOST,
+      hostInput: isEnterprise && options.host ? options.host : "",
+      hostChoice: isEnterprise ? (options.host ? "__another__" : "__another__") : GITHUB_MCP_PUBLIC_HOST,
+      ...(options.server ? { server: options.server } : {}),
+      ...(options.command ? { command: options.command } : {}),
+    }));
     setGithubTest(undefined);
-    setStoreView("github");
-    // The operator may have run `gh auth login` since the last look.
-    if (githubInspectedRef.current) void inspectGithub();
+    lastInspectedKeyRef.current = undefined;
+    githubEnterpriseDiscoveredRef.current = false;
+    setGithubInspect(undefined);
+    setStoreView(targetView);
   };
 
   const resetGithubSetup = () => {
     setGithubName("");
+    githubAutoFilledNameRef.current = undefined;
+    setGithubImportedTokenDropped(false);
+    githubEnterpriseNeedsDefaultHostRef.current = false;
     setGithubDraft(emptyGithubConnectionDraft());
     setGithubTest(undefined);
+  };
+
+  /** Open the Add server card, filled in when another surface hands it a server. */
+  const openAddServer = (prefill?: McpAddPrefill) => {
+    setConnectionNotice(undefined);
+    setAddServerRequest((current) => ({ seq: current.seq + 1, ...(prefill ? { prefill } : {}) }));
+  };
+
+  /** The card made a connection: show its row and start its sign-in there. */
+  const handleServerAdded = async (connection: McpConnectionStatus) => {
+    await loadConnections();
+    revealConnection(connection.id);
+    if (connection.authMode === "oauth") await authorizeConnection(connection);
+  };
+
+  const handleServersAdded = async (added: McpConnectionStatus[]) => {
+    await loadConnections();
+    if (added.length === 1) revealConnection(added[0]!.id);
+  };
+
+  /** A remote row's Add another account: same address, a new name, no secrets copied. */
+  const addAnotherAccount = (connection: McpConnectionStatus) => {
+    const record = remoteConnectionDraftFromRecord(connection);
+    openAddServer({
+      kind: "remote",
+      serverUrl: connection.serverUrl,
+      name: suggestDistinctConnectionName(connection.displayName, connectionsAtAddress(connections, connection.serverUrl)),
+      selectName: true,
+      remoteDraft: {
+        ...record,
+        headers: record.headers.map((entry) => entry.secret ? { ...entry, value: "", stored: false } : entry),
+        oauthClient: { ...record.oauthClient, clientSecret: "", storedSecret: false },
+      },
+    });
   };
 
   const openPluginStore = (view: PluginStoreView = "catalog") => {
@@ -1346,19 +1467,23 @@ export function PluginsSettings(props: {
   };
 
   useEffect(() => {
-    if (!githubSetupFocusRequest) return;
-    const field = githubSetupNameRef.current;
+    if (!githubSetupFocusRequest.seq) return;
+    const field = githubSetupFocusRequest.target === "host"
+      ? (githubHostInputRef.current ?? githubSetupNameRef.current)
+      : githubSetupFocusRequest.target === "test"
+        ? (githubTestButtonRef.current ?? githubSetupNameRef.current)
+        : githubSetupNameRef.current;
     field?.focus();
     field?.scrollIntoView?.({ block: "nearest" });
   }, [githubSetupFocusRequest]);
 
   // Moving between store pages unmounts the control that was pressed, so
   // focus goes to the new page's first control. GitHub's form has its own
-  // request above, which lands on its Name field.
+  // request above, which lands on its Host, Name, or Test control.
   useEffect(() => {
-    if (storeView === undefined || storeView === "github") return;
+    if (storeView === undefined || storeView === "github" || storeView === "github-enterprise") return;
     pluginStoreDialogRef.current
-      ?.querySelector<HTMLElement>(".plugin-store__body button:not(:disabled), .plugin-store__body input")
+      ?.querySelector<HTMLElement>(".plugin-store__body textarea, .plugin-store__body button:not(:disabled), .plugin-store__body input")
       ?.focus();
   }, [pluginStoreDialogRef, storeView]);
 
@@ -1381,7 +1506,7 @@ export function PluginsSettings(props: {
     setRevealConnectionId(undefined);
     if (!row) return;
     setHighlightConnectionId(revealConnectionId);
-    scrollRowToTop(row);
+    scrollUnderPinnedHeader(row);
     // The row's own next step when it marks one, else its first control.
     (row.querySelector<HTMLElement>("[data-reveal-focus]:not(:disabled)")
       ?? row.querySelector<HTMLElement>("button"))?.focus();
@@ -1404,19 +1529,35 @@ export function PluginsSettings(props: {
     const { row } = pending;
     if (!row.isConnected || !row.contains(document.activeElement)) return;
     if (row.closest(".settings-content")?.scrollTop !== pending.scrollTop) return;
-    scrollRowToTop(row);
+    scrollUnderPinnedHeader(row);
   }, [loading]);
 
-  // Sandboxer's store page closes onto its row once it works, as adding
-  // GitHub or a custom server does.
-  const sandboxerConfiguredId = connections.find(
-    (connection) => connection.kind === "sandboxer" && connection.configured,
-  )?.id;
+  /*
+   * Suggested rows the operator started setting up in this pane. Set up, a
+   * row leaves Suggested for its place in Installed, which is usually far
+   * above; the form the operator was looking at vanished and the pane stayed
+   * put, so nothing on screen said where it went. When a followed row lands,
+   * the pane reveals it there. A row that sets itself up in the background
+   * (PwrSnap launching) is not followed, so it never pulls the pane away.
+   */
+  const followedSetUpsRef = useRef(new Set<string>());
+  const followSetUp = useCallback((connectionId: string) => {
+    followedSetUpsRef.current.add(connectionId);
+    // A setup that failed lets go, so the row does not pull the pane away
+    // when it is set up some other way much later.
+    return () => {
+      followedSetUpsRef.current.delete(connectionId);
+    };
+  }, []);
   useEffect(() => {
-    if (storeView !== "sandboxer" || !sandboxerConfiguredId) return;
-    setStoreView(undefined);
-    setRevealConnectionId(sandboxerConfiguredId);
-  }, [sandboxerConfiguredId, storeView]);
+    const followed = followedSetUpsRef.current;
+    if (followed.size === 0) return;
+    const landed = connections.find((connection) =>
+      followed.has(connection.id) && !isSuggestedMcpConnection(connection));
+    if (!landed) return;
+    followed.delete(landed.id);
+    setRevealConnectionId(landed.id);
+  }, [connections]);
 
   // A route that names a row is honored once the list has loaded, and once
   // per route: a later reload must not pull focus back to it.
@@ -1441,6 +1582,10 @@ export function PluginsSettings(props: {
   /** Sign in, read the tools and skills, and disconnect. Saves nothing. */
   const testGithubConnection = async () => {
     if (connectionPending || !props.desktopApi?.testGithubMcpConnection) return;
+    if (githubEnterpriseOpen && !githubDraft.host.trim()) {
+      setGithubTest({ ok: false, problem: "invalid", message: "Choose a host." });
+      return;
+    }
     setConnectionPending({ kind: "testLocal" });
     setConnectionNotice(undefined);
     try {
@@ -1448,7 +1593,15 @@ export function PluginsSettings(props: {
         github: githubConnectionInput(githubDraft),
       });
       setGithubTest(result);
-      if (!githubName.trim()) setGithubName("GitHub");
+      if (result.ok && !githubName.trim()) {
+        const suggested = suggestGithubConnectionName(
+          githubDraft.host,
+          githubEnterpriseOpen,
+          connections.map((connection) => connection.displayName),
+        );
+        githubAutoFilledNameRef.current = suggested;
+        setGithubName(suggested);
+      }
     } catch (error) {
       setConnectionNotice({
         kind: "error",
@@ -1461,7 +1614,15 @@ export function PluginsSettings(props: {
 
   const createGithubConnection = async () => {
     if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    const name = githubName.trim() || "GitHub";
+    if (githubEnterpriseOpen && !githubDraft.host.trim()) {
+      setGithubTest({ ok: false, problem: "invalid", message: "Choose a host." });
+      return;
+    }
+    const name = githubName.trim() || suggestGithubConnectionName(
+      githubDraft.host,
+      githubEnterpriseOpen,
+      connections.map((connection) => connection.displayName),
+    );
     setConnectionPending({ kind: "create" });
     setConnectionNotice({ kind: "working", text: `Adding ${name}...` });
     try {
@@ -1475,7 +1636,7 @@ export function PluginsSettings(props: {
       revealConnection(response.connection.id);
       setConnectionNotice({
         kind: "success",
-        text: `${name} was added. Offer it to threads, or turn it on in a thread's MCP panel.`,
+        text: `${name} was added. New threads start with it on.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1539,6 +1700,31 @@ export function PluginsSettings(props: {
     setConnectionEdit(undefined);
     setConnectionEditTest(undefined);
     setGithubEditTest(undefined);
+    githubInspectSeqRef.current += 1;
+    lastInspectedKeyRef.current = undefined;
+    setGithubInspect(undefined);
+    setGithubInspecting(false);
+  };
+
+  /**
+   * Take the name a connection's server gave itself. Only the name changes:
+   * the id, credentials, thread selections and the name agents see stay.
+   */
+  const renameConnection = async (connection: McpConnectionStatus, displayName: string) => {
+    if (connectionPending || !props.desktopApi?.updateMcpConnection) return;
+    setConnectionPending({ kind: "update", connectionId: connection.id });
+    try {
+      await props.desktopApi.updateMcpConnection({ connectionId: connection.id, displayName });
+      await loadConnections();
+      setConnectionNotice({ kind: "success", text: `${connection.displayName} is now ${displayName}.` });
+    } catch (error) {
+      setConnectionNotice({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setConnectionPending(undefined);
+    }
   };
 
   const saveConnectionEdit = async () => {
@@ -1564,6 +1750,21 @@ export function PluginsSettings(props: {
             connectionId: draft.connectionId,
             displayName: draft.displayName,
             serverUrl: draft.serverUrl,
+            ...(draft.autoReauthorize !== draft.originalAutoReauthorize ? { autoReauthorize: draft.autoReauthorize } : {}),
+            ...(draft.remote && !isMcpIpcUrl(draft.serverUrl)
+              ? {
+                  headers: remoteHeadersInput(draft.remote.draft.headers),
+                  ...(draft.remote.authMode === "oauth"
+                    ? (() => {
+                        const oauthClient = remoteOAuthClientInput(
+                          draft.remote.draft.oauthClient,
+                          draft.remote.hadOAuthClient,
+                        );
+                        return oauthClient !== undefined ? { oauthClient } : {};
+                      })()
+                    : {}),
+                }
+              : {}),
             // Blank keeps the stored token, as the line under the box says;
             // only an explicit Remove ("") or a real token changes it. Main
             // trims, so spaces alone would otherwise delete it.
@@ -1638,10 +1839,10 @@ export function PluginsSettings(props: {
       setConnectionNotice({
         kind: "success",
         text: enabled
-          ? `${connection.displayName} is available to threads again.`
+          ? `${connection.displayName} is enabled.`
           // Turning a connection off closes its live bridges, so say that
           // rather than letting a running thread look unaffected.
-          : `${connection.displayName} was turned off. Threads already using it lose it on their next turn.`,
+          : `${connection.displayName} is disabled. Threads already using it lose it on their next turn.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1677,39 +1878,8 @@ export function PluginsSettings(props: {
         // exists already does not suddenly gain a server, and one that is
         // about to be started does not lose one the operator picked.
         text: selectForNewThreads
-          ? `New threads start with ${connection.displayName} selected. Existing threads are unchanged.`
-          : `New threads start without ${connection.displayName}. Existing threads are unchanged.`,
-      });
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setConnectionPending(undefined);
-    }
-  };
-
-  const setSandboxerCleanupOnPrClose = async (
-    connection: McpConnectionStatus,
-    enabled: boolean,
-  ) => {
-    if (
-      connectionPending
-      || !props.desktopApi?.setSandboxerCleanupOnPrClose
-    ) return;
-    setConnectionPending({
-      kind: "sandboxerCleanup",
-      connectionId: connection.id,
-    });
-    try {
-      await props.desktopApi.setSandboxerCleanupOnPrClose({ enabled });
-      await loadConnections();
-      setConnectionNotice({
-        kind: "success",
-        text: enabled
-          ? "PwrAgent stops or deletes a thread's sandboxes once all of its PRs merge or close."
-          : "PwrAgent leaves sandboxes running when a thread's PRs merge or close.",
+          ? `New threads start with ${connection.displayName} on. Existing threads keep their own choice.`
+          : `New threads start with ${connection.displayName} off. Existing threads keep their own choice.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1864,18 +2034,22 @@ export function PluginsSettings(props: {
         ? `Waiting for ${pendingAction.name}.`
         : undefined;
 
+  // Built once per list so each row's rename suggestion looks up its address
+  // instead of parsing every connection's.
+  const connectionsByAddress = useMemo(() => indexRemoteConnectionsByAddress(connections), [connections]);
   const renderConnectionRow = (
     connection: McpConnectionStatus,
-    options: { sandboxerSetupOpen?: boolean } = {},
+    options: { onSetUpStarted?: () => () => void } = {},
   ) => (
     <ManagedMcpConnectionRow
       key={connection.id}
+      {...(options.onSetUpStarted ? { onSetUpStarted: options.onSetUpStarted } : {})}
       highlighted={highlightConnectionId === connection.id}
-      sandboxerSetupInitiallyOpen={options.sandboxerSetupOpen === true}
       authorizationError={authorizationErrors[connection.id]}
       authorizing={authorizing.has(connection.id)}
       busy={connectionPending?.connectionId === connection.id}
       connection={connection}
+      connectionsByAddress={connectionsByAddress}
       desktopApi={props.desktopApi}
       disabled={Boolean(connectionPending)}
       gatewayEnabled={gatewayEnabled}
@@ -1914,21 +2088,55 @@ export function PluginsSettings(props: {
               )
           : undefined
       }
-      onSandboxerCleanupOnPrCloseChange={
-        connection.kind === "sandboxer"
-        && props.desktopApi?.setSandboxerCleanupOnPrClose
-          ? (enabled) =>
-              void setSandboxerCleanupOnPrClose(connection, enabled)
+      onLinearPasteImagesChange={
+        connection.linearPasteImages !== undefined
+        && props.desktopApi?.setLinearPasteImages
+          ? (enabled) => void setLinearPasteImages(enabled)
           : undefined
       }
       onChanged={loadConnections}
+      onRename={
+        props.desktopApi?.updateMcpConnection
+          ? (displayName) => void renameConnection(connection, displayName)
+          : undefined
+      }
       onDisconnect={() => void disconnectConnection(connection)}
-      onEdit={() =>
+      onAddAnotherAccount={
+        connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl) && props.desktopApi?.createMcpConnection
+          ? () => addAnotherAccount(connection)
+          : undefined
+      }
+      onEdit={() => {
+        const isRemoteHttp = connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl);
+        const initialRemoteDraft = isRemoteHttp
+          ? remoteConnectionDraftFromRecord(connection)
+          : undefined;
+        setConnectionEditOAuthExpanded(Boolean(connection.oauthClient));
+        if (connection.github) {
+          githubInspectSeqRef.current += 1;
+          lastInspectedKeyRef.current = undefined;
+          setGithubInspect(undefined);
+          setGithubInspecting(true);
+          setGithubEditTest(undefined);
+        }
         setConnectionEdit({
           connectionId: connection.id,
           displayName: connection.displayName,
           serverUrl: connection.serverUrl,
           originalServerUrl: connection.serverUrl,
+          ...(connection.kind === "remote" && connection.authMode === "oauth" ? {
+            autoReauthorize: connection.autoReauthorize === true,
+            originalAutoReauthorize: connection.autoReauthorize === true,
+          } : {}),
+          ...(initialRemoteDraft
+            ? {
+                remote: {
+                  draft: initialRemoteDraft,
+                  hadOAuthClient: Boolean(connection.oauthClient),
+                  authMode: connection.authMode === "none" ? "none" : "oauth",
+                },
+              }
+            : {}),
           ...(connection.stdio
             ? {
                 local: {
@@ -1945,25 +2153,68 @@ export function PluginsSettings(props: {
                 },
               }
             : {}),
-        })
-      }
+        });
+      }}
       onNotice={setConnectionNotice}
       onRemove={() => setConnectionRemoveCandidate(connection)}
     />
   );
 
+  const openCustomFromImportCandidate = (candidate: AgentMcpImportCandidate) => {
+    setConnectionNotice(undefined);
+    closePluginStore();
+    if (candidate.kind === "remote") {
+      const nextRemote = remoteConnectionDraftFromImportPreview(candidate);
+      const firstEmptySecret = nextRemote.headers.find((entry) => entry.secret && !entry.value);
+      openAddServer({
+        kind: "remote",
+        serverUrl: candidate.serverUrl ?? "",
+        name: candidate.suggestedName,
+        remoteDraft: nextRemote,
+        ...(firstEmptySecret ? { focusHeaderKey: firstEmptySecret.key } : {}),
+      });
+    } else {
+      openAddServer({
+        kind: "local",
+        name: candidate.suggestedName,
+        localDraft: localCommandDraftFromImportPreview(candidate),
+      });
+    }
+  };
+
+  const agentImportAvailable = Boolean(props.desktopApi?.scanAgentMcpConfigs);
+
   const githubAvailable = Boolean(props.desktopApi?.testGithubMcpConnection);
   const githubConnections = connections.filter((connection) => connection.kind === "github");
+  const githubSuggested = deriveGithubSuggestedState({
+    githubAvailable,
+    connections,
+    discoveredEnterpriseHosts: cachedEnterpriseHosts,
+  });
+  const publicGithubConnections = githubConnections.filter(
+    (connection) => githubMcpHost(connection.github) === GITHUB_MCP_PUBLIC_HOST,
+  );
+  const enterpriseGithubConnections = githubConnections.filter(
+    (connection) => githubMcpHost(connection.github) !== GITHUB_MCP_PUBLIC_HOST,
+  );
+  const githubConnectionsByHost = new Map<string, string[]>();
+  for (const connection of githubConnections) {
+    const host = githubMcpHost(connection.github);
+    const list = githubConnectionsByHost.get(host) ?? [];
+    list.push(connection.displayName);
+    githubConnectionsByHost.set(host, list);
+  }
   const connectionOrder = orderManagedMcpConnections(connections);
   const installedConnections = connectionOrder.filter(
     (connection) => !isSuggestedMcpConnection(connection),
   );
   const suggestedConnections = connectionOrder.filter(isSuggestedMcpConnection);
-  /** GitHub is suggested until one exists, while this window can set one up. */
-  const suggestGithub = githubAvailable && githubConnections.length === 0;
+  const suggestGithub = githubSuggested.suggestPublicGithub;
+  const showEnterpriseAddRow = githubSuggested.showEnterpriseAddRow;
+  const hasRealSuggestions = suggestedConnections.length > 0 || suggestGithub;
+  const hasSuggestedBlock = hasRealSuggestions || showEnterpriseAddRow;
   const pwrSuiteConnection = (kind: "pwrsnap" | "pwrgit") =>
     connections.find((connection) => connection.kind === kind);
-  const sandboxerConnection = connections.find((connection) => connection.kind === "sandboxer");
   // Search matches every word of the query against a tile's name and text.
   const storeQueryTerms = storeQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const storeMatches = (...fields: string[]) => {
@@ -1979,26 +2230,46 @@ export function PluginsSettings(props: {
     });
   const storeGithub = githubAvailable
     && storeMatches("GitHub", STORE_TILE_TEXT.github.by, STORE_TILE_TEXT.github.description);
-  const storeSandboxer = sandboxerConnection
-    && storeMatches("Sandboxer", STORE_TILE_TEXT.sandboxer.by, STORE_TILE_TEXT.sandboxer.description)
-    ? sandboxerConnection
-    : undefined;
+  const storeGithubEnterprise = githubAvailable
+    && storeMatches(
+      "GitHub Enterprise",
+      STORE_TILE_TEXT.githubEnterprise.by,
+      STORE_TILE_TEXT.githubEnterprise.description,
+      STORE_TILE_TEXT.githubEnterprise.searchKeywords,
+      ...githubSuggested.addedEnterpriseHosts,
+      ...githubSuggested.unaddedDiscoveredHosts,
+    );
   const storeTiles = {
     pwrSuite: storePwrSuite,
     github: storeGithub,
-    sandboxer: storeSandboxer,
-    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeSandboxer,
+    githubEnterprise: storeGithubEnterprise,
+    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeGithubEnterprise,
   };
 
   /*
    * GitHub's setup opens in the plugin store, not as a third type in the
    * custom-server form: that form is for servers PwrAgent does not know. A
    * second account or a narrower token opens the same form, which first
-   * names the GitHub connections that already exist.
+   * names the GitHub connections that already exist for that host.
    */
+  const activeSetupHost = githubEnterpriseOpen
+    ? githubDraft.host.trim()
+    : GITHUB_MCP_PUBLIC_HOST;
+  const matchingHostConnections = activeSetupHost
+    ? githubConnections.filter((connection) => githubMcpHost(connection.github) === activeSetupHost)
+    : [];
+  const githubNamePlaceholder = suggestGithubConnectionName(
+    activeSetupHost,
+    githubEnterpriseOpen,
+    connections.map((connection) => connection.displayName),
+  );
   const githubSetupForm = (
     <form
-      aria-label={githubConnections.length ? "New GitHub connection" : "Set up GitHub"}
+      aria-label={
+        githubEnterpriseOpen
+          ? (enterpriseGithubConnections.length ? "New GitHub Enterprise connection" : "Set up GitHub Enterprise")
+          : (publicGithubConnections.length ? "New GitHub connection" : "Set up GitHub")
+      }
       className="plugin-store__form"
       onSubmit={(event) => {
         event.preventDefault();
@@ -2006,11 +2277,13 @@ export function PluginsSettings(props: {
         else void testGithubConnection();
       }}
     >
-      {githubConnections.length ? (
+      {matchingHostConnections.length ? (
         <div className="plugin-store__existing">
-          <span className="plugin-store__existing-label">Already added</span>
+          <span className="plugin-store__existing-label">
+            {githubEnterpriseOpen ? `Already added for ${activeSetupHost}` : "Already added"}
+          </span>
           <ul className="plugin-store__existing-list">
-            {githubConnections.map((connection) => (
+            {matchingHostConnections.map((connection) => (
               <li key={connection.id}>
                 <b>{connection.displayName}</b> {describeGithubMcpConnection(connection)}
               </li>
@@ -2022,10 +2295,68 @@ export function PluginsSettings(props: {
         </div>
       ) : null}
       <p className="settings-mcp-create__constraint">
-        GitHub&rsquo;s MCP server, signed in with the account your GitHub CLI uses or a
-        token you paste. Test signs in, lists the tools and skills, and disconnects.
+        {githubEnterpriseOpen ? (
+          <>
+            GitHub&rsquo;s MCP server for your company&rsquo;s GitHub: an Enterprise Server or a
+            GHE.com tenant. Test signs in to that host, lists the tools and skills, and
+            disconnects.
+          </>
+        ) : (
+          <>
+            GitHub&rsquo;s MCP server, signed in with the account your GitHub CLI uses or a
+            token you paste. Test signs in, lists the tools and skills, and disconnects. On
+            GitHub Enterprise?
+            <button
+              className="button button--ghost settings-github__lede-action"
+              disabled={Boolean(connectionPending)}
+              type="button"
+              onClick={() => openGithubSetup({
+                enterprise: true,
+                ...(githubName.trim() && githubName.trim() !== "GitHub" ? { name: githubName.trim() } : {}),
+              })}
+            >
+              Set up an enterprise host
+            </button>
+          </>
+        )}
       </p>
-      <div className="settings-mcp-local">
+      <div className="settings-mcp-local settings-github">
+        {githubEnterpriseOpen ? (
+          <GithubEnterpriseHostField
+            disabled={Boolean(connectionPending)}
+            discoveredHosts={githubInspect?.enterpriseHosts ?? []}
+            discovery={githubInspect?.discovery}
+            draft={githubDraft}
+            existingByHost={githubConnectionsByHost}
+            hostInputRef={githubHostInputRef}
+            onChange={(next) => {
+              const hostChanged = next.host !== githubDraft.host;
+              setGithubDraft(next);
+              setGithubTest(undefined);
+              if (hostChanged) {
+                if (githubAutoFilledNameRef.current && githubName === githubAutoFilledNameRef.current) {
+                  githubAutoFilledNameRef.current = undefined;
+                  setGithubName("");
+                }
+                lastInspectedKeyRef.current = undefined;
+                setGithubInspect((current) => current ? {
+                  ...current,
+                  cli: undefined,
+                } : current);
+                if (next.host.trim()) {
+                  setGithubInspecting(true);
+                } else {
+                  githubInspectSeqRef.current += 1;
+                  setGithubInspecting(false);
+                }
+              }
+            }}
+            onSwitchToPublicGithub={() => openGithubSetup({
+              enterprise: false,
+              ...(githubName.trim() ? { name: githubName.trim() } : {}),
+            })}
+          />
+        ) : null}
         <label className="settings-mcp-local__field">
           <span className="settings-mcp-local__label">Name</span>
           <span className="settings-mcp-local__control">
@@ -2033,33 +2364,57 @@ export function PluginsSettings(props: {
               ref={githubSetupNameRef}
               className="settings-input"
               disabled={Boolean(connectionPending)}
-              placeholder="GitHub"
+              placeholder={githubNamePlaceholder}
               value={githubName}
-              onChange={(event) => setGithubName(event.target.value)}
+              onChange={(event) => {
+                githubAutoFilledNameRef.current = undefined;
+                setGithubName(event.target.value);
+              }}
             />
           </span>
         </label>
       </div>
-      <GithubConnectionFields
-        commit="add the connection"
-        cliUsedBy={githubConnections
-          .filter((connection) => connection.github?.account === "gh_cli")
-          .map((connection) => connection.displayName)}
-        disabled={Boolean(connectionPending)}
-        draft={githubDraft}
-        inspect={githubInspect}
-        inspecting={githubInspecting}
-        test={githubTest}
-        onChange={(next) => {
-          setGithubDraft(next);
-          // A test describes one setup, as a probe does one URL.
-          // Only the toolset disclosure changes nothing tested.
-          if (next.showAllToolsets === githubDraft.showAllToolsets) setGithubTest(undefined);
-        }}
-        onRecheck={() => void inspectGithub()}
-      />
+      {githubEnterpriseOpen && !activeSetupHost ? (
+        <p className="settings-mcp-local__hint">
+          Choose a host to see the account and server options.
+        </p>
+      ) : (
+        <GithubConnectionFields
+          commit="add the connection"
+          cliUsedBy={matchingHostConnections
+            .filter((connection) => connection.github?.account === "gh_cli")
+            .map((connection) => connection.displayName)}
+          desktopApi={props.desktopApi}
+          disabled={Boolean(connectionPending)}
+          draft={githubDraft}
+          importedTokenDropped={githubImportedTokenDropped}
+          inspect={githubInspect}
+          inspecting={githubInspecting}
+          test={githubTest}
+          onChange={(next) => {
+            setGithubDraft(next);
+            // A test describes one setup, as a probe does one URL.
+            // Only the toolset or command disclosure changes nothing tested.
+            if (
+              next.showAllToolsets === githubDraft.showAllToolsets
+              && next.showCustomCommand === githubDraft.showCustomCommand
+            ) {
+              setGithubTest(undefined);
+            }
+          }}
+          onRecheck={() => void inspectGithub({
+            ...(activeSetupHost ? { host: activeSetupHost } : {}),
+            ...(githubDraft.command.trim() ? { command: githubDraft.command } : {}),
+            refreshDiscovery: true,
+          })}
+        />
+      )}
       {githubTest ? (
-        <GithubConnectionTestResult result={githubTest} skillsRequested={githubDraft.skills} />
+        <GithubConnectionTestResult
+          host={activeSetupHost || undefined}
+          result={githubTest}
+          skillsRequested={githubDraft.skills}
+        />
       ) : null}
       <div className="settings-mcp-local__actions">
         {githubTest?.ok ? (
@@ -2073,10 +2428,11 @@ export function PluginsSettings(props: {
           </button>
         ) : null}
         <button
+          ref={githubTestButtonRef}
           className="button button--secondary"
           disabled={
             Boolean(connectionPending)
-            || !githubConnectionDraftReady(githubDraft)
+            || !githubConnectionDraftReady(githubDraft, { requireHost: githubEnterpriseOpen })
           }
           type="submit"
         >
@@ -2092,6 +2448,27 @@ export function PluginsSettings(props: {
     </form>
   );
 
+  // The page's one Add server composer: on the Installed list, or in the
+  // welcome panel's paste tile while nothing is set up.
+  const addServerCard = props.desktopApi ? (
+    <McpAddServerCard
+      busy={Boolean(connectionPending)}
+      connections={connections}
+      desktopApi={props.desktopApi}
+      githubAvailable={githubAvailable}
+      request={addServerRequest}
+      onAdded={handleServerAdded}
+      onBatchAdded={handleServersAdded}
+      onOpenGithub={(prefill) => openGithubSetup(prefill)}
+      onShowConnection={(connectionId) => {
+        setRevealConnectionId(connectionId);
+      }}
+    />
+  ) : null;
+  // Only after a read answered: a failed read leaves `connections` empty too,
+  // and the welcome would tell someone with connections that none are set up.
+  const showWelcome = connectionsRead && installedConnections.length === 0;
+
   return (
     <SettingsSectionStack
       paneId="plugins"
@@ -2099,10 +2476,11 @@ export function PluginsSettings(props: {
       focusSectionId={props.focusSectionId}
     >
       <SettingsPanelHead
-        eyebrow="Plugins"
+        eyebrow="Plugins & MCPs"
         title="MCP connections"
-        help="PwrAgent-managed connections are held here and shared with every Codex and ACP thread you choose. Codex-managed servers are configured inside Codex itself; PwrAgent only reports those."
+        help="Add a server once, then choose which threads can use it. PwrAgent holds the sign-in, so tokens never land in an agent's config."
         action={
+          <>
           <button
             className="button button--secondary"
             disabled={loading || actionsDisabled}
@@ -2115,6 +2493,8 @@ export function PluginsSettings(props: {
           >
             Reload config
           </button>
+          <AddServerHeadButton disabled={!props.desktopApi} onOpen={() => openAddServer()} />
+          </>
         }
       />
 
@@ -2122,60 +2502,18 @@ export function PluginsSettings(props: {
         eyebrow="PwrAgent gateway"
         title="PwrAgent-managed connections"
         sectionId={PLUGINS_MCP_GATEWAY_SECTION_ID}
-        description="PwrAgent keeps OAuth credentials encrypted in this profile, refreshes them centrally, and gives selected threads a local proxy instead of copying tokens into each agent process."
+        description="Servers PwrAgent signs in to and shares with the Codex and ACP threads you choose."
         chip={readinessChip}
         chipKind={readiness.ready === 0 && readiness.total > 0 ? "warn" : "default"}
       >
-        <div className="settings-fields">
-          <SettingsField
-            label="Managed MCP gateway"
-            sub="Off means no thread can reach a managed connection, whatever each thread has selected. Credentials stay stored, so turning the gateway back on restores every selection."
-            source={sourceBadge(gatewaySetting)}
-            control={
-              <SettingsSwitch
-                checked={gatewayEnabled}
-                disabled={props.saving}
-                label="Managed MCP gateway"
-                onChange={(next) => {
-                  void props.onMcpGatewayEnabledChange(next);
-                }}
-              />
-            }
-          />
-          {/*
-            * Profile-wide and independent of any connection: a paste made
-            * within five minutes of the copy needs none. Only this machine's
-            * own list reports it; a peer's window does not offer it.
-            */}
-          {linearPasteImages !== undefined && props.desktopApi?.setLinearPasteImages ? (
-            <SettingsField
-              label="Attach pasted Linear images"
-              sub={
-                // Older links need a signed-in Linear connection offered to
-                // threads, behind a gateway that is on.
-                gatewayEnabled
-                && connections.some(
-                  (connection) =>
-                    connection.linearPasteImages !== undefined
-                    && connection.enabled
-                    && connection.configured,
-                )
-                  ? "When you paste an issue or description from Linear, its images are attached to the message. Links older than five minutes are downloaded through your Linear connection."
-                  : "When you paste an issue or description from Linear, its images are attached while their links are fresh, for five minutes after the copy. Connect Linear below and offer it to threads to attach older ones."
-              }
-              control={
-                <SettingsSwitch
-                  checked={linearPasteImages}
-                  disabled={Boolean(connectionPending)}
-                  label="Attach images in text pasted from Linear"
-                  onChange={(next) => {
-                    void setLinearPasteImages(next);
-                  }}
-                />
-              }
-            />
-          ) : null}
-        </div>
+        <McpGatewayStatus
+          enabled={gatewayEnabled}
+          saving={props.saving}
+          source={sourceBadge(gatewaySetting)}
+          onChange={(next) => {
+            void props.onMcpGatewayEnabledChange(next);
+          }}
+        />
         <div ref={connectionListRef} className="settings-mcp-manage">
           {connectionNotice ? (
             <div
@@ -2188,47 +2526,70 @@ export function PluginsSettings(props: {
           {/*
             * What is set up, then what PwrAgent knows how to set up.
             *
-            * Adding anything starts from the plugin store at the top. The
+            * Adding a server starts from the Add server card under the bar;
+            * the catalog and the CLI import hand their picks to it. The
             * known servers that are not set up yet stay listed below the
             * inventory as one-line suggestions with their next step, and
             * move up once they work.
+            *
+            * With nothing set up there is no inventory to head: a welcome
+            * panel offers paste, import and the catalog as tiles instead,
+            * and the Add server card is the paste tile's field.
             */}
-          <div className="settings-mcp-bar">
-            <h3 className="settings-mcp-bar__title">Installed</h3>
-            {connectionsLoading ? null : (
-              <span className="settings-mcp-bar__count">
-                {installedConnections.length === 1
-                  ? "1 connection"
-                  : `${installedConnections.length} connections`}
-              </span>
+          <McpGatewayConnections
+            composer={addServerCard}
+            desktopApi={props.desktopApi}
+            disabled={Boolean(connectionPending)}
+            inventory={connectionsLoading ? (
+              <p className="settings-empty">Loading connections...</p>
+            ) : (
+              <div className="settings-mcp-list">
+                {installedConnections.map((connection) => renderConnectionRow(connection))}
+              </div>
             )}
-            <button
-              className="button button--secondary settings-mcp-bar__action"
-              disabled={Boolean(connectionPending)}
-              type="button"
-              onClick={() => openPluginStore()}
-            >
-              Plugin store
-            </button>
-          </div>
-          {connectionsLoading ? (
-            <p className="settings-empty">Loading connections...</p>
-          ) : installedConnections.length ? (
-            <div className="settings-mcp-list">
-              {installedConnections.map((connection) => renderConnectionRow(connection))}
-            </div>
-          ) : (
-            <p className="settings-empty">
-              {suggestedConnections.length || suggestGithub
-                ? "No connections set up yet. Set up a suggestion below, or open the plugin store to add your own server."
-                : "No connections set up yet. Open the plugin store to add one."}
-            </p>
-          )}
-          {!connectionsLoading && (suggestedConnections.length || suggestGithub) ? (
+            inventoryBar={
+              <div className="settings-mcp-bar">
+                <h3 className="settings-mcp-bar__title">Installed</h3>
+                {connectionsLoading ? null : (
+                  <span className="settings-mcp-bar__count">
+                    {installedConnections.length === 1
+                      ? "1 connection"
+                      : `${installedConnections.length} connections`}
+                  </span>
+                )}
+                <div className="settings-mcp-bar__actions">
+                  {agentImportAvailable ? (
+                    <button
+                      className="button button--ghost"
+                      disabled={Boolean(connectionPending)}
+                      type="button"
+                      onClick={() => openPluginStore("import")}
+                    >
+                      Import from Agent CLIs
+                    </button>
+                  ) : null}
+                  <button
+                    className="button button--secondary settings-mcp-bar__action"
+                    disabled={Boolean(connectionPending)}
+                    type="button"
+                    onClick={() => openPluginStore()}
+                  >
+                    Browse catalog
+                  </button>
+                </div>
+              </div>
+            }
+            welcome={showWelcome}
+            onBrowseCatalog={() => openPluginStore()}
+            onImport={() => openPluginStore("import")}
+          />
+          {!connectionsLoading && hasSuggestedBlock ? (
             <>
               <div className="settings-mcp-bar">
                 <h3 className="settings-mcp-bar__title">Suggested</h3>
-                <span className="settings-mcp-bar__count">not set up yet</span>
+                {hasRealSuggestions ? (
+                  <span className="settings-mcp-bar__count">not set up yet</span>
+                ) : null}
               </div>
               <div className="settings-mcp-list">
                 {suggestedConnections
@@ -2250,25 +2611,19 @@ export function PluginsSettings(props: {
                     onSetUp={() => openGithubSetup()}
                   />
                 ) : null}
+                {showEnterpriseAddRow ? (
+                  <GithubEnterpriseAddRow
+                    addedEnterpriseHosts={githubSuggested.addedEnterpriseHosts}
+                    disabled={Boolean(connectionPending)}
+                    unaddedDiscoveredHosts={githubSuggested.unaddedDiscoveredHosts}
+                    onAdd={() => openGithubSetup({ enterprise: true })}
+                  />
+                ) : null}
                 {suggestedConnections
                   .filter((connection) => connection.kind !== "pwrsnap" && connection.kind !== "pwrgit")
-                  .map((connection) => connection.kind === "sandboxer" ? (
-                    <SuggestedSandboxerRow
-                      key={connection.id}
-                      authorizationError={authorizationErrors[connection.id]}
-                      authorizing={authorizing.has(connection.id)}
-                      connection={connection}
-                      desktopApi={props.desktopApi}
-                      disabled={Boolean(connectionPending)}
-                      setupHeadline={resolveMcpConnectionSetup({ connection, gatewayEnabled }).headline}
-                      onCancelAuthorization={() => void cancelAuthorization(connection)}
-                      onConnect={props.desktopApi?.setSandboxerTransport
-                        ? () => void connectSandboxerHosted(connection)
-                        : undefined}
-                      onNotice={setConnectionNotice}
-                      onSetUp={() => openPluginStore("sandboxer")}
-                    />
-                  ) : renderConnectionRow(connection))}
+                  .map((connection) => renderConnectionRow(connection, {
+                    onSetUpStarted: () => followSetUp(connection.id),
+                  }))}
               </div>
             </>
           ) : null}
@@ -2279,6 +2634,8 @@ export function PluginsSettings(props: {
         eyebrow="Codex only"
         title="Codex-managed servers"
         sectionId={PLUGINS_CODEX_MCP_SECTION_ID}
+        searchKeywords={["Codex MCPs"]}
+        searchRequires="codex"
         description="Codex reads these from its own configuration file and holds their credentials itself; PwrAgent reports them but cannot offer them to an ACP thread. Sign-in replaces expired OAuth credentials. Remove deletes only this server's configuration from the selected Codex profile."
         chip={
           loading
@@ -2413,7 +2770,7 @@ export function PluginsSettings(props: {
             ref={removeDialogRef}
             aria-labelledby="remove-mcp-server-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="remove-mcp-server-heading">Remove MCP server?</h2>
@@ -2431,7 +2788,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={actionsDisabled}
                 type="button"
                 onClick={() => void removeServer()}
@@ -2466,9 +2823,11 @@ export function PluginsSettings(props: {
               <h2 id={storeTitleId}>
                 {storeView === "github"
                   ? "GitHub"
-                  : storeView === "sandboxer"
-                    ? "Sandboxer"
-                    : storeView === "custom" ? "Custom server" : "Plugin store"}
+                  : storeView === "github-enterprise"
+                    ? "GitHub Enterprise"
+                    : storeView === "import"
+                      ? "Import from Agent CLIs"
+                      : "Plugin store"}
               </h2>
               <button
                 className="button button--ghost plugin-store__close"
@@ -2488,246 +2847,38 @@ export function PluginsSettings(props: {
                   <span>{connectionNotice.text}</span>
                 </div>
               ) : null}
-              {storeView === "github" ? githubSetupForm : storeView === "sandboxer" ? (
-                sandboxerConnection ? (
-                  <div className="settings-mcp-list">
-                    {renderConnectionRow(sandboxerConnection, { sandboxerSetupOpen: true })}
-                  </div>
-                ) : null
-              ) : storeView === "custom" ? (
-              <form
-                aria-labelledby={storeTitleId}
-                className="settings-mcp-create"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (connectionAddKind === "local") {
-                    if (localTest?.ok) void createLocalConnection();
-                    else void testLocalConnection();
-                    return;
-                  }
-                  void createConnection();
-                }}
-              >
-                <SegmentedControl<ConnectionAddKind>
+              {githubSetupOpen ? githubSetupForm : storeView === "import" ? (
+                <AgentMcpImportView
+                  desktopApi={props.desktopApi}
                   disabled={Boolean(connectionPending)}
-                  label="Server type"
-                  options={[
-                    { label: "Server URL", meta: "HTTP over network or local IPC", value: "remote" },
-                    { label: "Local command", meta: "Runs on this computer", value: "local" },
-                  ]}
-                  value={connectionAddKind}
-                  onChange={(kind) => {
-                    setConnectionAddKind(kind);
-                    setConnectionNotice(undefined);
+                  onCopied={async (copied, authorize) => {
+                    const list = Array.isArray(copied) ? copied : [copied];
+                    await loadConnections();
+                    if (authorize && list.length === 1 && list[0]!.authMode === "oauth") {
+                      revealConnection(list[0]!.id);
+                      await authorizeConnection(list[0]!);
+                      return;
+                    }
+                    if (list.length === 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list[0]!.displayName} was copied into PwrAgent.`,
+                      });
+                    } else if (list.length > 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list.length} MCP servers were copied into PwrAgent.`,
+                      });
+                    }
                   }}
+                  onOpenBlankCustom={() => {
+                    closePluginStore();
+                    openAddServer();
+                  }}
+                  onOpenCustom={openCustomFromImportCandidate}
+                  onOpenGithub={(prefill) => openGithubSetup(prefill)}
+                  onShowExisting={revealConnection}
                 />
-                {connectionAddKind === "remote" ? (
-                  <>
-                    {/*
-                      * The constraint belongs above the fields: a remote server
-                      * that wants a bearer token cannot be added here, and saying
-                      * so first is cheaper than a discovery failure afterwards.
-                      */}
-                    <p className="settings-mcp-create__constraint">
-                      Network servers sign in with OAuth. For local unix:// and pipe://
-                      HTTP servers, approve access in the server app and paste its session token if required.
-                    </p>
-                    <div className="settings-mcp-create__fields">
-                      <label>
-                        <span>Name</span>
-                        <input
-                          className="settings-input"
-                          disabled={Boolean(connectionPending)}
-                          placeholder="Datadog"
-                          value={connectionName}
-                          onChange={(event) => setConnectionName(event.target.value)}
-                        />
-                      </label>
-                      <label>
-                        <span>MCP server URL</span>
-                        <input
-                          className="settings-input"
-                          disabled={Boolean(connectionPending)}
-                          inputMode="url"
-                          placeholder="https://mcp.example.com/mcp"
-                          value={connectionUrl}
-                          onChange={(event) => {
-                            setConnectionUrl(event.target.value);
-                            setIpcBearerToken("");
-                            // A probe describes one URL. Keeping a stale verdict
-                            // beside an edited field would offer to save
-                            // something that was never checked.
-                            setProbe(undefined);
-                          }}
-                        />
-                      </label>
-                      <button
-                        className="button button--secondary"
-                        disabled={
-                          Boolean(connectionPending)
-                          || !connectionUrl.trim()
-                          || (probe?.ok === true && !connectionName.trim())
-                          || (probe?.ok === true && probe.needsIpcBearer === true && !ipcBearerToken.trim())
-                        }
-                        type="submit"
-                      >
-                        {connectionPending?.kind === "probe"
-                          ? "Checking..."
-                          : connectionPending?.kind === "create"
-                            ? "Adding..."
-                            : probe?.ok
-                              ? probe.authMode === "none" ? "Add connection" : "Add and authorize"
-                              : "Check"}
-                      </button>
-                    </div>
-                    {isMcpIpcUrl(connectionUrl) ? (
-                      <label>
-                        <span>Session bearer token (optional)</span>
-                        <FormSecretInput
-                          disabled={Boolean(connectionPending)}
-                          label="Session bearer token (optional)"
-                          value={ipcBearerToken}
-                          view={describeFormSecret(
-                            // A connection being added has nothing stored yet.
-                            secretStoreState(false),
-                            { dirty: ipcBearerToken.trim().length > 0 },
-                            "add the connection",
-                          )}
-                          onChange={setIpcBearerToken}
-                        />
-                      </label>
-                    ) : null}
-                    {probe ? (
-                      <p
-                        className={`settings-mcp-probe settings-mcp-probe--${
-                          probe.ok ? "ok" : "err"
-                        }`}
-                        role={probe.ok ? "status" : "alert"}
-                      >
-                        {probe.ok
-                          ? probe.needsIpcBearer
-                            ? "The same-user HTTP endpoint requires a bearer token. Approve a session in the server app and paste its token above. No authenticated session has been opened."
-                            : `Found ${probe.serverName ?? "an MCP server"} at ${probe.serverUrl}. ${probe.authMode === "none" ? "Access is approved in the local server app" : "It signs in with OAuth"}${
-                              probe.toolCount === undefined
-                                ? ""
-                                : ` and offers ${probe.toolCount} tools`
-                            }. Nothing is saved yet.`
-                          // The probe's own sentence is written for an agent and
-                          // points it here; this screen offers the conversion.
-                          : probe.problem === "looks_like_stdio"
-                            ? "That looks like a command, not a URL. PwrAgent can run it as a local command."
-                            : probe.problem === "github_server"
-                              ? "This is GitHub's MCP server. PwrAgent has it built in: set it up with your GitHub sign-in."
-                              : probe.message}
-                      </p>
-                    ) : null}
-                    {probe && !probe.ok && probe.problem === "looks_like_stdio" ? (
-                      <div className="settings-mcp-create__convert">
-                        <button
-                          className="button button--secondary"
-                          disabled={Boolean(connectionPending)}
-                          type="button"
-                          onClick={() => {
-                            const converted = localCommandDraftFromCommandLine(connectionUrl);
-                            if (!converted) return;
-                            setLocalDraft(converted);
-                            setLocalTest(undefined);
-                            setConnectionUrl("");
-                            setProbe(undefined);
-                            setConnectionAddKind("local");
-                          }}
-                        >
-                          Use as local command
-                        </button>
-                      </div>
-                    ) : null}
-                    {probe && !probe.ok && probe.problem === "github_server" && githubAvailable ? (
-                      <div className="settings-mcp-create__convert">
-                        <button
-                          className="button button--secondary"
-                          disabled={Boolean(connectionPending)}
-                          type="button"
-                          onClick={() => {
-                            // Turns the store to GitHub's page with the name
-                            // typed here; this form goes back to empty.
-                            openGithubSetup(connectionName.trim());
-                            setConnectionName("");
-                            setConnectionUrl("");
-                            setProbe(undefined);
-                          }}
-                        >
-                          Set up GitHub
-                        </button>
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <p className="settings-mcp-create__constraint">
-                      A program PwrAgent starts and talks to over its input and
-                      output, such as <code>npx</code>, <code>uvx</code>, or a
-                      server you built.
-                    </p>
-                    <div className="settings-mcp-local">
-                      <label className="settings-mcp-local__field">
-                        <span className="settings-mcp-local__label">Name</span>
-                        <span className="settings-mcp-local__control">
-                          <input
-                            className="settings-input"
-                            disabled={Boolean(connectionPending)}
-                            placeholder="Project files"
-                            value={connectionName}
-                            onChange={(event) => setConnectionName(event.target.value)}
-                          />
-                        </span>
-                      </label>
-                    </div>
-                    <LocalCommandFields
-                      commit="add the connection"
-                      desktopApi={props.desktopApi}
-                      disabled={Boolean(connectionPending)}
-                      draft={localDraft}
-                      resolvedCommand={localTest?.ok ? localTest.command : undefined}
-                      onChange={(next) => {
-                        setLocalDraft(next);
-                        // A test describes one launch, as a probe does one URL.
-                        setLocalTest(undefined);
-                      }}
-                    />
-                    <LocalCommandWhereItRuns />
-                    {localTest ? <LocalCommandTestResult result={localTest} /> : null}
-                    <div className="settings-mcp-local__actions">
-                      {localCommandTestAllowsAddAnyway(localTest) ? (
-                        <button
-                          className="button button--ghost"
-                          disabled={Boolean(connectionPending) || !connectionName.trim()}
-                          type="button"
-                          onClick={() => void createLocalConnection()}
-                        >
-                          Add anyway
-                        </button>
-                      ) : null}
-                      <button
-                        className="button button--secondary"
-                        disabled={
-                          Boolean(connectionPending)
-                          || !localCommandDraftReady(localDraft)
-                          || (localTest?.ok === true && !connectionName.trim())
-                        }
-                        type="submit"
-                      >
-                        {connectionPending?.kind === "testLocal"
-                          ? "Testing..."
-                          : connectionPending?.kind === "create"
-                            ? "Adding..."
-                            : localTest?.ok
-                              ? "Add"
-                              : "Test"}
-                      </button>
-                    </div>
-                  </>
-                )}
-              </form>
               ) : (
                 <>
                   <input
@@ -2756,7 +2907,7 @@ export function PluginsSettings(props: {
                       </div>
                     </>
                   ) : null}
-                  {storeTiles.github || storeTiles.sandboxer ? (
+                  {storeTiles.github || storeTiles.githubEnterprise ? (
                     <>
                       <h3 className="plugin-store__group">Services</h3>
                       <div className="plugin-store__grid">
@@ -2766,63 +2917,49 @@ export function PluginsSettings(props: {
                             description={STORE_TILE_TEXT.github.description}
                             icon={<GitHubIcon aria-hidden="true" className="plugin-store__tile-icon" size={28} />}
                             name="GitHub"
-                            status={githubConnections.length ? (
+                            status={publicGithubConnections.length ? (
                               <span className={`settings-pathrow__chip${chipToneClass("ok")}`}>
-                                {githubConnections.length} added
+                                {publicGithubConnections.length} added
                               </span>
                             ) : null}
                           >
                             <button
-                              aria-label={githubConnections.length ? "Add another GitHub connection" : "Add GitHub"}
+                              aria-label={publicGithubConnections.length ? "Add another GitHub connection" : "Add GitHub"}
                               className="button button--secondary"
                               disabled={Boolean(connectionPending)}
                               type="button"
                               onClick={() => openGithubSetup()}
                             >
-                              {githubConnections.length ? "Add another" : "Add"}
+                              {publicGithubConnections.length ? "Add another" : "Add"}
                             </button>
                           </PluginStoreTile>
                         ) : null}
-                        {storeTiles.sandboxer ? (
+                        {storeTiles.githubEnterprise ? (
                           <PluginStoreTile
-                            by={STORE_TILE_TEXT.sandboxer.by}
-                            description={STORE_TILE_TEXT.sandboxer.description}
-                            icon={(
-                              <img
-                                alt=""
-                                aria-hidden="true"
-                                className="plugin-store__tile-icon"
-                                height={28}
-                                src={sandboxerMark}
-                                width={28}
-                              />
-                            )}
-                            name="Sandboxer"
-                            status={storeTiles.sandboxer.configured ? (
-                              <span className={`settings-pathrow__chip${chipToneClass("ok")}`}>Connected</span>
+                            by={STORE_TILE_TEXT.githubEnterprise.by}
+                            description={STORE_TILE_TEXT.githubEnterprise.description}
+                            icon={<GitHubIcon aria-hidden="true" className="plugin-store__tile-icon" size={28} />}
+                            name="GitHub Enterprise"
+                            status={githubSuggested.addedEnterpriseHosts.length ? (
+                              <span
+                                className={`settings-pathrow__chip${chipToneClass("ok")}`}
+                                title={githubSuggested.addedEnterpriseHosts.join(", ")}
+                              >
+                                {githubSuggested.addedEnterpriseHosts.length === 1
+                                  ? githubSuggested.addedEnterpriseHosts[0]
+                                  : `${githubSuggested.addedEnterpriseHosts.length} hosts`}
+                              </span>
                             ) : null}
                           >
-                            {storeTiles.sandboxer.configured ? (
-                              <button
-                                aria-label="Show Sandboxer"
-                                className="button button--secondary"
-                                disabled={Boolean(connectionPending)}
-                                type="button"
-                                onClick={() => revealConnection(storeTiles.sandboxer!.id)}
-                              >
-                                Show
-                              </button>
-                            ) : (
-                              <button
-                                aria-label="Set up Sandboxer"
-                                className="button button--secondary"
-                                disabled={Boolean(connectionPending)}
-                                type="button"
-                                onClick={() => setStoreView("sandboxer")}
-                              >
-                                Set up
-                              </button>
-                            )}
+                            <button
+                              aria-label="Add GitHub Enterprise"
+                              className="button button--secondary"
+                              disabled={Boolean(connectionPending)}
+                              type="button"
+                              onClick={() => openGithubSetup({ enterprise: true })}
+                            >
+                              Add&hellip;
+                            </button>
                           </PluginStoreTile>
                         ) : null}
                       </div>
@@ -2830,7 +2967,18 @@ export function PluginsSettings(props: {
                   ) : null}
                   {storeTiles.none ? (
                     <p className="plugin-store__no-match" role="status">
-                      No plugin matches &ldquo;{storeQuery.trim()}&rdquo;. Add it as a custom server.
+                      No plugin matches &ldquo;{storeQuery.trim()}&rdquo;.{" "}
+                      <button
+                        className="settings-mcp-add__status-action"
+                        type="button"
+                        onClick={() => {
+                          const query = storeQuery.trim();
+                          closePluginStore();
+                          openAddServer(query ? { kind: "text", text: query } : undefined);
+                        }}
+                      >
+                        Add it as a custom server
+                      </button>
                     </p>
                   ) : null}
                   <h3 className="plugin-store__group">Anything else</h3>
@@ -2840,11 +2988,24 @@ export function PluginsSettings(props: {
                     description={STORE_TILE_TEXT.custom.description}
                     name="Custom server"
                   >
+                    {agentImportAvailable ? (
+                      <button
+                        className="button button--ghost"
+                        disabled={Boolean(connectionPending)}
+                        type="button"
+                        onClick={() => setStoreView("import")}
+                      >
+                        Import from CLIs
+                      </button>
+                    ) : null}
                     <button
                       className="button button--secondary"
                       disabled={Boolean(connectionPending)}
                       type="button"
-                      onClick={() => setStoreView("custom")}
+                      onClick={() => {
+                        closePluginStore();
+                        openAddServer();
+                      }}
                     >
                       Add server
                     </button>
@@ -2863,7 +3024,7 @@ export function PluginsSettings(props: {
             aria-labelledby="edit-managed-mcp-heading"
             aria-modal="true"
             className={`settings-confirm-dialog${
-              connectionEdit.local || connectionEdit.github ? " settings-confirm-dialog--local-command" : ""
+              connectionEdit.local || connectionEdit.github || connectionEdit.remote ? " settings-confirm-dialog--local-command" : ""
             }`}
             role="dialog"
             onSubmit={(event) => {
@@ -2905,6 +3066,20 @@ export function PluginsSettings(props: {
                   />
                 </label>
               )}
+              {connectionEdit.autoReauthorize !== undefined && !editDraftRepointsServer(connectionEdit) ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    label="Automatic browser sign-in"
+                    checked={connectionEdit.autoReauthorize}
+                    disabled={Boolean(connectionPending)}
+                    onChange={(autoReauthorize) => setConnectionEdit({ ...connectionEdit, autoReauthorize })}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">Automatic browser sign-in</span>
+                    <span className="settings-mcp-row__policy-hint">Open the browser when a thread needs to sign in to this server.</span>
+                  </span>
+                </div>
+              ) : null}
               {!connectionEdit.local && !connectionEdit.github && isMcpIpcUrl(connectionEdit.serverUrl) ? (
                 <label>
                   <span>Session bearer token</span>
@@ -2936,41 +3111,74 @@ export function PluginsSettings(props: {
                 </label>
               ) : null}
             </div>
-            {connectionEdit.github ? (
-              <>
-                <GithubConnectionFields
-                  disabled={Boolean(connectionPending)}
-                  draft={connectionEdit.github.draft}
-                  inspect={githubInspect}
-                  inspecting={githubInspecting}
-                  test={githubEditTest}
-                  onChange={(next) => {
-                    const previous = connectionEdit.github!.draft;
-                    setConnectionEdit({
-                      ...connectionEdit,
-                      github: { ...connectionEdit.github!, draft: next },
-                    });
-                    if (next.showAllToolsets === previous.showAllToolsets) setGithubEditTest(undefined);
-                  }}
-                  onRecheck={() => void inspectGithub()}
-                />
-                {githubEditTest ? (
-                  <GithubConnectionTestResult
-                    result={githubEditTest}
-                    skillsRequested={connectionEdit.github.draft.skills}
+            {connectionEdit.github ? (() => {
+              const editHost = githubMcpHost({ host: connectionEdit.github.draft.host });
+              const editDeployLabel = githubMcpDeploymentLabel(githubMcpDeployment(editHost));
+              return (
+                <>
+                  <div className="settings-mcp-local settings-github">
+                    <div className="settings-mcp-local__field">
+                      <span className="settings-mcp-local__label">Host</span>
+                      <div className="settings-mcp-local__control">
+                        <div className="settings-github-fixedhost">
+                          <code>{editHost}</code>
+                          {editDeployLabel ? (
+                            <span className="settings-pill settings-pill--neutral">{editDeployLabel}</span>
+                          ) : null}
+                        </div>
+                        <span className="settings-mcp-local__hint">
+                          A connection keeps its host. To use another, add a new connection.
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <GithubConnectionFields
+                    desktopApi={props.desktopApi}
+                    disabled={Boolean(connectionPending)}
+                    draft={connectionEdit.github.draft}
+                    inspect={githubInspect}
+                    inspecting={githubInspecting}
+                    test={githubEditTest}
+                    onChange={(next) => {
+                      const previous = connectionEdit.github!.draft;
+                      setConnectionEdit({
+                        ...connectionEdit,
+                        github: { ...connectionEdit.github!, draft: next },
+                      });
+                      if (
+                        next.showAllToolsets === previous.showAllToolsets
+                        && next.showCustomCommand === previous.showCustomCommand
+                      ) {
+                        setGithubEditTest(undefined);
+                      }
+                    }}
+                    onRecheck={() => void inspectGithub({
+                      host: editHost,
+                      ...(connectionEdit.github?.draft.command.trim()
+                        ? { command: connectionEdit.github.draft.command }
+                        : {}),
+                      refreshDiscovery: true,
+                    })}
                   />
-                ) : null}
-                {connectionEdit.github.runningIn > 0 ? (
-                  <p>
-                    Saving a change stops the{" "}
-                    {connectionEdit.github.runningIn === 1
-                      ? "session"
-                      : `${connectionEdit.github.runningIn} sessions`}{" "}
-                    using it now. Threads reconnect with the change when they next use it.
-                  </p>
-                ) : null}
-              </>
-            ) : null}
+                  {githubEditTest ? (
+                    <GithubConnectionTestResult
+                      host={editHost}
+                      result={githubEditTest}
+                      skillsRequested={connectionEdit.github.draft.skills}
+                    />
+                  ) : null}
+                  {connectionEdit.github.runningIn > 0 ? (
+                    <p>
+                      Saving a change stops the{" "}
+                      {connectionEdit.github.runningIn === 1
+                        ? "session"
+                        : `${connectionEdit.github.runningIn} sessions`}{" "}
+                      using it now. Threads reconnect with the change when they next use it.
+                    </p>
+                  ) : null}
+                </>
+              );
+            })() : null}
             {connectionEdit.local ? (
               <>
                 <LocalCommandFields
@@ -3001,6 +3209,21 @@ export function PluginsSettings(props: {
                   </p>
                 ) : null}
               </>
+            ) : null}
+            {connectionEdit.remote && !isMcpIpcUrl(connectionEdit.serverUrl) ? (
+              <RemoteConnectionFields
+                allowRemoveClientSecret
+                desktopApi={props.desktopApi}
+                disabled={Boolean(connectionPending)}
+                draft={connectionEdit.remote.draft}
+                oauthExpanded={connectionEditOAuthExpanded}
+                showOAuthClient={connectionEdit.remote.authMode === "oauth"}
+                onChange={(next) => setConnectionEdit({
+                  ...connectionEdit,
+                  remote: { ...connectionEdit.remote!, draft: next },
+                })}
+                onToggleOAuthExpanded={() => setConnectionEditOAuthExpanded((open) => !open)}
+              />
             ) : null}
             {editDraftRepointsServer(connectionEdit) ? (
               <p>
@@ -3052,7 +3275,15 @@ export function PluginsSettings(props: {
                     ? !githubConnectionDraftReady(connectionEdit.github.draft)
                     : connectionEdit.local
                     ? !localCommandDraftReady(connectionEdit.local.draft)
-                    : !connectionEdit.serverUrl.trim())
+                    : !connectionEdit.serverUrl.trim()
+                      || Boolean(
+                        connectionEdit.remote
+                        && !isMcpIpcUrl(connectionEdit.serverUrl)
+                        && (
+                          hasFlaggedRemoteHeaders(connectionEdit.remote.draft.headers)
+                          || hasUnfilledSecretHeaders(connectionEdit.remote.draft.headers)
+                        ),
+                      ))
                 }
                 type="submit"
               >
@@ -3069,7 +3300,7 @@ export function PluginsSettings(props: {
             ref={connectionRemoveDialogRef}
             aria-labelledby="remove-managed-mcp-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="remove-managed-mcp-heading">Remove connection?</h2>
@@ -3088,7 +3319,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-profile-row__button--danger"
+                className="button button--danger"
                 disabled={Boolean(connectionPending)}
                 type="button"
                 onClick={() => void removeConnection()}
@@ -3217,6 +3448,8 @@ function useManagedConnectionTools(params: {
   inventory: ManagedMcpToolInventory | undefined;
   test: () => void;
   testResult?: ManagedConnectionTestResult;
+  /** Re-read, calling the server's access report even if approval would ask. */
+  checkAccess: () => void;
 } {
   const { connectionId, identity, listable, signIns, onFailure, autoRead = true } = params;
   const list = params.desktopApi?.listMcpConnectionTools;
@@ -3231,7 +3464,7 @@ function useManagedConnectionTools(params: {
   // read after a sign-in skips that cache; later re-reads use it again.
   const readSignIns = useRef(signIns);
 
-  const read = useCallback(async (refresh: boolean, testing = false): Promise<void> => {
+  const read = useCallback(async (refresh: boolean, testing = false, readAccess = false): Promise<void> => {
     if (!list) return;
     const sequence = latestRead.current + 1;
     latestRead.current = sequence;
@@ -3242,6 +3475,7 @@ function useManagedConnectionTools(params: {
       const response = await list({
         connectionId,
         ...(refresh ? { refresh: true } : {}),
+        ...(readAccess ? { readAccess: true } : {}),
       });
       if (latestRead.current !== sequence) return;
       setInventory({
@@ -3249,6 +3483,8 @@ function useManagedConnectionTools(params: {
         tools: response.tools,
         ...(response.skillCount ? { skillCount: response.skillCount } : {}),
         fetchedAt: response.fetchedAt,
+        ...(response.serverName ? { serverName: response.serverName } : {}),
+        ...(response.access ? { access: response.access } : {}),
       });
       if (testing) setTestResult({ status: "passed", elapsedMs: performance.now() - startedAt, toolCount: response.tools.length });
     } catch (cause) {
@@ -3283,6 +3519,9 @@ function useManagedConnectionTools(params: {
     test: () => {
       void read(true, true);
     },
+    checkAccess: () => {
+      void read(true, false, true);
+    },
   };
 }
 
@@ -3296,6 +3535,28 @@ function useManagedConnectionTools(params: {
  * come from the helpers the Codex row uses -- and keeps what only a managed
  * connection has: the setup remedy, its actions, and the two switches.
  */
+/**
+ * The page's one accent action. It opens the gateway section when it is
+ * folded, then hands off to the Add server card, which scrolls itself into
+ * view and takes focus.
+ */
+function AddServerHeadButton(props: { disabled: boolean; onOpen: () => void }) {
+  const focusSection = useFocusSettingsSection();
+  return (
+    <button
+      className="button button--primary"
+      disabled={props.disabled}
+      type="button"
+      onClick={() => {
+        focusSection?.(PLUGINS_MCP_GATEWAY_SECTION_ID);
+        props.onOpen();
+      }}
+    >
+      <span aria-hidden="true">+</span> Add server
+    </button>
+  );
+}
+
 function ManagedMcpConnectionRow(props: {
   /** Why this connection's last sign-in failed, until it is tried again. */
   authorizationError?: string;
@@ -3303,11 +3564,21 @@ function ManagedMcpConnectionRow(props: {
   authorizing: boolean;
   busy: boolean;
   connection: McpConnectionStatus;
+  /** Every remote connection by address, so a suggested name stays distinct there. */
+  connectionsByAddress: ReadonlyMap<string, readonly McpConnectionStatus[]>;
   desktopApi?: DesktopApi;
   disabled: boolean;
   gatewayEnabled: boolean;
   /** Completed sign-ins for this connection in this pane. */
   signIns: number;
+  /** Rename only, keeping the connection's id, credentials and selections. */
+  onRename?: (displayName: string) => void;
+  /**
+   * A Suggested row only: the operator started setting it up here, so the
+   * pane follows the row when it moves up into Installed. Returns the undo
+   * for a setup that failed.
+   */
+  onSetUpStarted?: () => () => void;
   onAuthorize: () => void;
   onCancelAuthorization: () => void;
   onAvailabilityChange?: (enabled: boolean) => void;
@@ -3318,15 +3589,18 @@ function ManagedMcpConnectionRow(props: {
     toolApproval: McpConnectionToolApproval | null,
     projectLabel: string,
   ) => Promise<boolean>;
-  /** Sandboxer only. */
-  onSandboxerCleanupOnPrCloseChange?: (enabled: boolean) => void;
-  /** Sandboxer only: open its setup at once, as the plugin store's page does. */
-  sandboxerSetupInitiallyOpen?: boolean;
+  /**
+   * Linear only. One profile-wide setting, offered on each Linear
+   * connection's row rather than for the whole page.
+   */
+  onLinearPasteImagesChange?: (enabled: boolean) => void;
   /** Outlined for a moment after the plugin store pointed at it. */
   highlighted?: boolean;
   onChanged: () => void;
   onDisconnect: () => void;
   onEdit: () => void;
+  /** Remote HTTP rows: open the Add server card at this address under a new name. */
+  onAddAnotherAccount?: () => void;
   onNotice: (notice: ActionNotice) => void;
   onRemove: () => void;
 }) {
@@ -3335,14 +3609,8 @@ function ManagedMcpConnectionRow(props: {
   const toolApprovalLabelId = useId();
   const toolApprovalHintId = useId();
   const [expanded, setExpanded] = useState(false);
-  const [sandboxerSetupOpen, setSandboxerSetupOpen] = useState(
-    props.sandboxerSetupInitiallyOpen === true,
-  );
   const toolApproval = connection.toolApproval ?? "auto";
-  const sandboxer = connection.kind === "sandboxer";
-  const localSandboxer = sandboxer && connection.authMode === "local_cli";
   const boat = connection.kind === "boat";
-  const [transportBusy, setTransportBusy] = useState(false);
   const stdio = connection.kind === "stdio";
   const github = connection.kind === "github";
   const ipc = isMcpIpcUrl(connection.serverUrl);
@@ -3361,21 +3629,65 @@ function ManagedMcpConnectionRow(props: {
     gatewayEnabled: props.gatewayEnabled,
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
-  const listable = setup.state === "ready" || setup.state === "parked";
-  const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
+  // Search can name a switch that lives in the closed drawer. Open the row so
+  // the switch mounts and reveals itself. Boat's switches sit in the policy
+  // block, which a connection without credentials withholds, so their names
+  // open the drawer only when the block will be there.
+  const drawerSearchLabels = [
+    ...(props.onLinearPasteImagesChange ? ["Attach images in text pasted from Linear"] : []),
+    ...(setup.offersAvailabilitySwitch && props.onAvailabilityChange
+      ? [
+        ...(connection.kind === "boat"
+          ? ["Keep my credentials out of Boat sandboxes", "Clean up Boat sandboxes when PRs close"]
+          : []),
+      ]
+      : []),
+  ];
+  const searchOpensDrawer = useSettingsRevealNames(drawerSearchLabels);
+  useEffect(() => {
+    if (searchOpensDrawer) setExpanded(true);
+  }, [searchOpensDrawer]);
+  const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
+    && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
+  // The owner moves `discovery.revision` whenever what this connection
+  // reaches may have changed -- a sign-in or reauthorization from any window
+  // or agent, a disconnect, a new address -- even when the tool names and
+  // count stay the same. A remote row that hears it needs no sign-in count;
+  // local apps and older owners still rely on it.
+  const catalogRevision = connection.discovery?.revision;
+  const followsRevision = connection.kind === "remote" && catalogRevision !== undefined;
+  // Whether the owner reads the access report unasked follows the switch and
+  // Tool approval; it drops an old report when they change, so read again.
+  const accessSettings = [
+    connection.enabled,
+    connection.toolApproval ?? "auto",
+    ...(connection.projectToolApprovals ?? []).map((entry) => `${entry.repository}=${entry.toolApproval}`),
+  ].join("\n");
+  const {
+    inventory: fetchedInventory,
+    test: testConnection,
+    testResult,
+    checkAccess,
+  } = useManagedConnectionTools({
     connectionId: connection.id,
     desktopApi: props.desktopApi,
     // IPC token edits keep the URL and configured state, but update the
     // connection revision. Retire old tests and in-flight reads on save.
-    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}`,
+    identity: `${connection.serverUrl}\n${connection.configured}${ipc ? `\n${connection.updatedAt}` : ""}${catalogRevision === undefined ? "" : `\n${catalogRevision}`}\n${accessSettings}`,
     listable,
     // Opening a session can consume a ticket approved in the native app.
     // Only an explicit test or a selected thread may do that for IPC.
     autoRead: !ipc,
-    signIns: props.signIns,
+    signIns: followsRevision ? 0 : props.signIns,
     onFailure: refreshStatus,
   });
   const inventory = reconcileManagedMcpInventory(fetchedInventory, connection.discovery);
+  const discoveredServerName = inventory?.status === "loaded" ? inventory.serverName : undefined;
+  const renameSuggestion = suggestDiscoveredConnectionRename(
+    connection,
+    discoveredServerName,
+    props.connectionsByAddress,
+  );
   const health = readManagedMcpConnectionHealth(setup, inventory);
   const auth = describeMcpConnectionAuth(connection);
   // An app that is missing or not running has nothing to sign in to yet: its
@@ -3383,8 +3695,9 @@ function ManagedMcpConnectionRow(props: {
   // point at the wrong one. Credentials held from before still say something.
   // A local command has no sign-in; its chip only ever reports a secret
   // that encrypted storage could not hand back.
+  const githubSetupProblem = github ? connection.githubSetupProblem : undefined;
   const showAuthChip = stdio || ipc || github
-    ? !connection.configured
+    ? !connection.configured && !githubSetupProblem
     : connection.configured
       || (setup.state !== "app_not_installed" && setup.state !== "app_not_running");
   const runningIn = stdio || github ? connection.localProcesses ?? 0 : 0;
@@ -3401,67 +3714,148 @@ function ManagedMcpConnectionRow(props: {
     ? lastFailure.output
     : undefined;
   const couldNotStart = localProcess && listable && inventory?.status === "failed";
-  const selectedForNewThreads =
-    connection.enabled && connection.selectForNewThreads === true;
-  // Whether seeding would take it today, asked of the same predicate the
-  // seeding uses, so the hint cannot promise a thread something it skips.
-  const seedable =
-    mcpConnectionIdsForNewThread([{ ...connection, selectForNewThreads: true }])
-      .length > 0;
   // A sign-in in flight holds this row only. Its switches wait for it, since
   // it replaces the credentials they describe; every other row stays live.
-  const disabled = props.disabled || props.authorizing || transportBusy;
-  // Setup happens in a terminal, so the operator comes back to this window
-  // when it is done. Checking again then saves a trip to Refresh status. Only
-  // while setup is unfinished: a refresh retires the connection's sessions.
-  const sandboxerSetupPending = localSandboxer && sandboxerNeedsSetup(connection);
-  const refreshSandboxerRef = useRef(props.onAuthorize);
-  refreshSandboxerRef.current = props.onAuthorize;
-  const authorizing = props.authorizing;
-  const changeSandboxerTransport = async (transport: SandboxerTransport, connect = false) => {
-    const change = props.desktopApi?.setSandboxerTransport;
-    if (!change || transportBusy) return;
-    setTransportBusy(true);
-    setSandboxerSetupOpen(true);
-    try {
-      await change({ transport });
-      props.onChanged();
-      if (connect) props.onAuthorize();
-    } catch (cause) {
-      props.onNotice({ kind: "error", text: cause instanceof Error ? cause.message : String(cause) });
-    } finally {
-      setTransportBusy(false);
-    }
-  };
-  const connectHosted = props.desktopApi?.setSandboxerTransport
-    ? () => void changeSandboxerTransport("hosted", true)
-    : undefined;
-  useEffect(() => {
-    if (!sandboxerSetupPending || authorizing) return;
-    const refresh = () => refreshSandboxerRef.current();
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [authorizing, sandboxerSetupPending]);
-  if (
-    localSandboxer
-    && connection.sandboxerCliState === "cli_missing"
-    && !sandboxerSetupOpen
-  ) {
-    return (
-      <SandboxerCompactRow
-        connectionId={connection.id}
-        desktopApi={props.desktopApi}
-        onNotice={props.onNotice}
+  const disabled = props.disabled || props.authorizing;
+  /*
+   * Profile-wide, so every Linear row shows the same value. A paste within
+   * five minutes of the copy needs no connection, so this stays on when no
+   * Linear connection is installed to show it, and it is offered even on a
+   * signed-out row: that row withholds the rest of its policy, but pastes
+   * still attach images. Older links are read through a signed-in
+   * connection offered to threads, behind a gateway that is on; the hint
+   * names whichever of those is missing.
+   */
+  const linearPasteImagesItem = props.onLinearPasteImagesChange ? (
+    <div className="settings-mcp-row__policy-item">
+      <SettingsSwitch
+        // Absent reads as on: an older owner answers without it.
+        checked={connection.linearPasteImages !== false}
         disabled={disabled}
-        onConnect={connectHosted}
-        onSetUp={() => setSandboxerSetupOpen(true)}
+        label="Attach images in text pasted from Linear"
+        searchKeywords={["paste images", "Linear images"]}
+        searchRequires="linear-connection"
+        onChange={props.onLinearPasteImagesChange}
       />
-    );
-  }
+      <span className="settings-mcp-row__policy-text">
+        <span className="settings-mcp-row__policy-label">
+          Attach pasted images
+        </span>
+        <span className="settings-mcp-row__policy-hint">
+          {!connection.configured
+            ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Sign in to Linear to attach older ones."
+            : !props.gatewayEnabled
+              ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Turn on the managed MCP gateway to attach older ones."
+              : !connection.enabled
+                ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Enable this connection to attach older ones."
+                : "Pasting an issue or description from Linear attaches its images. Links older than five minutes download through this connection."}
+        </span>
+      </span>
+    </div>
+  ) : null;
+  /*
+   * A row that works shows only Test connection and Offer. Its sign-in,
+   * Disconnect, Edit and Remove wait in the drawer: five buttons on every
+   * healthy row made the list read as a control panel. A row that needs one
+   * of them (no credentials, a lapsed sign-in, a command that will not
+   * start, a server whose tool list failed) keeps them on the row, where the
+   * remedy is the next step.
+   */
+  const manageOnRow = !connection.configured
+    || couldNotStart
+    || health === "failed"
+    // `connecting` covers a background token refresh: a working row must not
+    // gain and lose four buttons while one runs.
+    || !(setup.state === "ready"
+      || setup.state === "parked"
+      || setup.state === "gateway_off"
+      || setup.state === "connecting");
+  const authorizeButton = stdio || ipc || github || boat || connection.authMode === "none" ? null : (
+    <button
+      className="button button--secondary"
+      disabled={props.disabled}
+      title={
+        connection.configured
+          ? `Sign in to ${connection.displayName} again and replace the credentials PwrAgent holds. Use this when it stops working or you want a different account.`
+          : `Sign in to ${connection.displayName} in your browser. PwrAgent stores the credentials encrypted in this profile.`
+      }
+      type="button"
+      onClick={props.onAuthorize}
+    >
+      {props.busy
+        ? "Working..."
+        : connection.configured ? "Reauthorize" : "Authorize"}
+    </button>
+  );
+  /*
+   * Disconnect and Remove differ only in whether the row survives, and
+   * nothing on screen said so -- two destructive-looking buttons side
+   * by side with no way to tell which one you wanted.
+   */
+  const disconnectButton = connection.configured
+    && (ipc || connection.authMode !== "none") ? (
+    <button
+      className="button button--ghost"
+      disabled={props.disabled}
+      title={ipc ? `Clear the saved IPC session token for ${connection.displayName}, close its sessions and stop offering it to threads. The server app owns revocation of its approval.`
+        : `Discard the credentials PwrAgent holds for ${connection.displayName} and close its open sessions. The connection stays in this list, so you can authorize it again without retyping its URL.`}
+      type="button"
+      onClick={props.onDisconnect}
+    >
+      Disconnect
+    </button>
+  ) : null;
+  const editAndRemoveButtons = connection.kind === "remote" || stdio || github ? (
+    <>
+      {/*
+        * A connection's URL is not a write-once field. `create`
+        * persists before authorization is attempted, so without Edit a
+        * single mistyped character left a dead row whose only exit was
+        * Remove and retype.
+        */}
+      <button
+        // A command that will not start is fixed here, so the
+        // way out is drawn as the next step, not a quiet option.
+        className={`button ${couldNotStart || !connection.configured
+          ? "button--secondary"
+          : "button--ghost"}`}
+        disabled={props.disabled}
+        title={github
+          ? `Rename ${connection.displayName}, or change its account, server, toolsets or skills. Threads using it reconnect with the change.`
+          : stdio
+          ? `Rename ${connection.displayName}, or change its command, arguments, folder or environment. Threads running it restart with the change.`
+          : `Rename ${connection.displayName} or point it at a different URL. A changed URL discards the stored credentials, because they were issued by the old server.`}
+        type="button"
+        onClick={props.onEdit}
+      >
+        Edit
+      </button>
+      <button
+        className="button button--ghost settings-mcp-row__remove"
+        disabled={props.disabled}
+        title={github
+          ? `Delete ${connection.displayName} from PwrAgent entirely -- the row and any stored token. Your GitHub CLI sign-in is not touched.`
+          : stdio
+          ? `Delete ${connection.displayName} from PwrAgent entirely -- the row, its command, and its stored secrets. Threads running it stop it.`
+          : `Delete ${connection.displayName} from PwrAgent entirely -- the row, its URL, and its credentials. Threads that selected it lose access to it.`}
+        type="button"
+        onClick={props.onRemove}
+      >
+        Remove
+      </button>
+    </>
+  ) : null;
   const toolsMeta = describeManagedMcpConnectionTools(setup, inventory);
+  const builtinBadgeIcon = connection.kind === "github"
+    ? <GitHubIcon aria-hidden="true" size={16} />
+    : connection.kind === "pwrsnap"
+      ? <img alt="" aria-hidden="true" src={pwrSnapIcon} />
+      : connection.kind === "pwrgit"
+        ? <img alt="" aria-hidden="true" src={pwrGitIcon} />
+        : undefined;
   return (
     <article
-      className={`settings-mcp-row settings-mcp-row--managed${props.highlighted ? " settings-mcp-row--revealed" : ""}`}
+      className={`settings-mcp-row settings-mcp-row--managed settings-mcp-row--icons${props.highlighted ? " settings-mcp-row--revealed" : ""}`}
       data-connection-id={connection.id}
       data-health={health}
     >
@@ -3473,52 +3867,71 @@ function ManagedMcpConnectionRow(props: {
           type="button"
           onClick={() => setExpanded((current) => !current)}
         >
-          <span aria-hidden="true" className="settings-mcp-row__health" />
+          <McpServerIconBadge
+            builtinIcon={builtinBadgeIcon}
+            displayName={connection.displayName}
+            iconDataUrl={connection.iconDataUrl}
+            showPip
+          />
           <span aria-hidden="true" className="settings-mcp-row__chevron" />
           <span className="settings-mcp-row__name">
             {connection.displayName}
           </span>
           <span className="settings-mcp-row__meta">
-            {sandboxer
-              ? listable ? `remote Linux compute \u00b7 ${toolsMeta}` : "remote Linux compute"
-              : stdio
-                ? listable ? `local command \u00b7 ${toolsMeta}` : "local command"
-                : github
-                  ? `${connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}${listable ? ` \u00b7 ${toolsMeta}` : ""}`
-                  : toolsMeta}
+            {stdio
+              ? listable ? `local command \u00b7 ${toolsMeta}` : "local command"
+              : github
+                ? (() => {
+                  const host = githubMcpHost(connection.github);
+                  const nameHasHost = connection.displayName
+                    .toLowerCase()
+                    .includes(host.toLowerCase());
+                  return (
+                    <>
+                      {!nameHasHost ? <><code>{host}</code>{" \u00b7 "}</> : null}
+                      {connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}
+                      {listable ? ` \u00b7 ${toolsMeta}` : ""}
+                    </>
+                  );
+                })()
+                : toolsMeta}
           </span>
         </button>
-        <div className="settings-mcp-row__chips">
-          {AVAILABILITY_CHIP_STATES.has(setup.state)
-            || (sandboxer && sandboxerCannotStart(connection)) ? (
-            <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
-              {setup.headline}
-            </span>
-          ) : null}
-          {couldNotStart ? (
-            <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
-              Could not start
-            </span>
-          ) : runningIn > 0 ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass("ok")}`}
-              title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
-            >
-              Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
-            </span>
-          ) : null}
-          {showAuthChip ? (
-            <span
-              className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
-              title={auth.description}
-            >
-              {auth.label}
-            </span>
-          ) : null}
-        </div>
-        <div className="settings-mcp-row__actions">
-          {/* Nothing to test until the CLI is signed in to a usable account. */}
-          {sandboxer && !listable ? null : (
+        {/*
+          * Chips, actions and Offer move to their own line together when the
+          * row is too narrow for them beside the name. Kept in one row they
+          * squeezed the name (the row's disclosure) to nothing.
+          */}
+        <div className="settings-mcp-row__controls">
+          <div className="settings-mcp-row__chips">
+            {AVAILABILITY_CHIP_STATES.has(setup.state)
+              || Boolean(githubSetupProblem) ? (
+              <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
+                {setup.headline}
+              </span>
+            ) : null}
+            {couldNotStart ? (
+              <span className={`settings-pathrow__chip${chipToneClass("err")}`}>
+                Could not start
+              </span>
+            ) : runningIn > 0 ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass("ok")}`}
+                title={`${connection.displayName} has ${runningIn} live thread ${runningIn === 1 ? "session" : "sessions"} on this computer. Native MCP and tool search use separate sessions. Settings tests are excluded; a particular thread may still need reconnecting.`}
+              >
+                Running · {runningIn === 1 ? "1 session" : `${runningIn} sessions`}
+              </span>
+            ) : null}
+            {showAuthChip ? (
+              <span
+                className={`settings-pathrow__chip${chipToneClass(auth.tone)}`}
+                title={auth.description}
+              >
+                {auth.label}
+              </span>
+            ) : null}
+          </div>
+          <div className="settings-mcp-row__actions">
             <button
               className="button button--secondary"
               disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
@@ -3531,134 +3944,105 @@ function ManagedMcpConnectionRow(props: {
             >
               {testResult?.status === "testing" ? "Testing..." : "Test connection"}
             </button>
-          )}
-          {/*
-            * The wait stands where the Authorize the operator clicked was,
-            * with its way out beside it. It used to be a disabled "Working..."
-            * here and a Stop waiting at the top of the card, which on a long
-            * list was a screen away from the row it stopped.
-            */}
-          {props.authorizing && !localSandboxer ? (
-            <SignInWait
-              name={connection.displayName}
-              title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
-              onCancel={props.onCancelAuthorization}
-            />
-          ) : (
-            <>
-              {localSandboxer ? (
-                <>
-                  {!connection.configured && connectHosted ? (
-                    <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
-                      Connect Sandboxer
-                    </button>
-                  ) : null}
-                  <SandboxerSetupAction
-                    connection={connection}
+            {/*
+              * The wait stands where the Authorize the operator clicked was,
+              * with its way out beside it. It used to be a disabled "Working..."
+              * here and a Stop waiting at the top of the card, which on a long
+              * list was a screen away from the row it stopped.
+              */}
+            {props.authorizing ? (
+              <SignInWait
+                name={connection.displayName}
+                title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
+                onCancel={props.onCancelAuthorization}
+              />
+            ) : (
+              <>
+                {app ? (
+                  <LocalConnectionActions
+                    app={app}
+                    busy={props.busy}
+                    configured={connection.configured}
                     desktopApi={props.desktopApi}
-                    disabled={disabled}
+                    disabled={props.disabled}
+                    status={localStatus}
+                    onChanged={refreshStatus}
                     onNotice={props.onNotice}
                   />
-                  <button
-                    className="button button--secondary"
-                    disabled={disabled}
-                    type="button"
-                    onClick={props.onAuthorize}
-                  >
-                    {props.authorizing ? "Checking status..." : "Refresh status"}
-                  </button>
-                </>
-              ) : app ? (
-                <LocalConnectionActions
-                  app={app}
-                  busy={props.busy}
-                  configured={connection.configured}
-                  desktopApi={props.desktopApi}
-                  disabled={props.disabled}
-                  status={localStatus}
-                  onChanged={refreshStatus}
-                  onNotice={props.onNotice}
+                ) : manageOnRow ? authorizeButton : null}
+                {manageOnRow ? disconnectButton : null}
+                {manageOnRow ? editAndRemoveButtons : null}
+              </>
+            )}
+          </div>
+          {/*
+            * Both thread switches stay on the row. Enabled is the kill switch:
+            * off, no thread can reach the connection. In new threads is
+            * whether a thread not started yet begins with it on. They are
+            * separate so a kill switch keeps the default it would restore, and
+            * a sensitive server can be usable but off until a thread asks for
+            * it. In new threads waited in the drawer once, and a server just
+            * added there sat off in every new thread with nothing on the row
+            * to say so.
+            *
+            * Withheld until PwrAgent holds credentials, like the rest of the
+            * policy: a switch claiming a connection is on while it cannot serve
+            * a single tool was the defect `resolveMcpConnectionSetup` exists to
+            * prevent.
+            */}
+          {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
+            <div className="settings-mcp-row__offer">
+              <span className="settings-mcp-row__offer-item">
+                <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                  Enabled
+                </span>
+                <SettingsSwitch
+                  checked={connection.enabled}
+                  // The gateway strip above already states the reason every
+                  // connection is off, and the row's own state line repeats it, so
+                  // this reads as a consequence rather than a dead control.
+                  disabled={disabled || !props.gatewayEnabled}
+                  label={`Enable ${connection.displayName}`}
+                  // A connection just set up but still off: this is its next step.
+                  revealFocus={!connection.enabled}
+                  onChange={props.onAvailabilityChange}
                 />
-              ) : stdio || ipc || github || boat ? null : (
-                <button
-                  className="button button--secondary"
-                  disabled={props.disabled}
-                  title={
-                    connection.configured
-                      ? `Sign in to ${connection.displayName} again and replace the credentials PwrAgent holds. Use this when it stops working or you want a different account.`
-                      : `Sign in to ${connection.displayName} in your browser. PwrAgent stores the credentials encrypted in this profile.`
-                  }
-                  type="button"
-                  onClick={props.onAuthorize}
-                >
-                  {props.busy
-                    ? "Working..."
-                    : connection.configured ? "Reauthorize" : sandboxer ? "Connect Sandboxer" : "Authorize"}
-                </button>
-              )}
-              {/*
-                * Disconnect and Remove differ only in whether the row survives, and
-                * nothing on screen said so -- two destructive-looking buttons side
-                * by side with no way to tell which one you wanted.
-                */}
-              {connection.configured
-                && (ipc || (connection.authMode !== "local_cli"
-                  && connection.authMode !== "none")) ? (
-                <button
-                  className="button button--ghost"
-                  disabled={props.disabled}
-                  title={ipc ? `Clear the saved IPC session token for ${connection.displayName}, close its sessions and stop offering it to threads. The server app owns revocation of its approval.`
-                    : `Discard the credentials PwrAgent holds for ${connection.displayName} and close its open sessions. The connection stays in this list, so you can authorize it again without retyping its URL.`}
-                  type="button"
-                  onClick={props.onDisconnect}
-                >
-                  Disconnect
-                </button>
+              </span>
+              {props.onSelectForNewThreadsChange ? (
+                <span className="settings-mcp-row__offer-item">
+                  <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                    In new threads
+                  </span>
+                  <SettingsSwitch
+                    // The stored choice, even while the connection is disabled:
+                    // it is what enabling it again brings back, so it shows,
+                    // dimmed, rather than reading off and then coming back on.
+                    checked={connection.selectForNewThreads === true}
+                    disabled={
+                      disabled
+                      || !props.gatewayEnabled
+                      || !connection.enabled
+                    }
+                    label={`Turn ${connection.displayName} on in new threads`}
+                    onChange={props.onSelectForNewThreadsChange}
+                  />
+                </span>
               ) : null}
-              {connection.kind === "remote" || stdio || github ? (
-                <>
-                  {/*
-                    * A connection's URL is not a write-once field. `create`
-                    * persists before authorization is attempted, so without Edit a
-                    * single mistyped character left a dead row whose only exit was
-                    * Remove and retype.
-                    */}
-                  <button
-                    // A command that will not start is fixed here, so the
-                    // way out is drawn as the next step, not a quiet option.
-                    className={`button ${couldNotStart || !connection.configured
-                      ? "button--secondary"
-                      : "button--ghost"}`}
-                    disabled={props.disabled}
-                    title={github
-                      ? `Rename ${connection.displayName}, or change its account, server, toolsets or skills. Threads using it reconnect with the change.`
-                      : stdio
-                      ? `Rename ${connection.displayName}, or change its command, arguments, folder or environment. Threads running it restart with the change.`
-                      : `Rename ${connection.displayName} or point it at a different URL. A changed URL discards the stored credentials, because they were issued by the old server.`}
-                    type="button"
-                    onClick={props.onEdit}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    className="button button--ghost settings-mcp-row__remove"
-                    disabled={props.disabled}
-                    title={github
-                      ? `Delete ${connection.displayName} from PwrAgent entirely -- the row and any stored token. Your GitHub CLI sign-in is not touched.`
-                      : stdio
-                      ? `Delete ${connection.displayName} from PwrAgent entirely -- the row, its command, and its stored secrets. Threads running it stop it.`
-                      : `Delete ${connection.displayName} from PwrAgent entirely -- the row, its URL, and its credentials. Threads that selected it lose access to it.`}
-                    type="button"
-                    onClick={props.onRemove}
-                  >
-                    Remove
-                  </button>
-                </>
-              ) : null}
-            </>
-          )}
+            </div>
+          ) : null}
         </div>
       </div>
+      {props.authorizing ? (
+        <McpSignInPanel
+          connectionId={connection.id}
+          desktopApi={props.desktopApi}
+          displayName={connection.displayName}
+          pendingAuthorization={connection.pendingAuthorization}
+          onSubmitted={async () => {
+            await props.onChanged?.();
+          }}
+        />
+      ) : null}
       <div className="settings-mcp-row__detail">
         {/*
           * The endpoint is the one thing in this row an operator has to hand
@@ -3667,15 +4051,7 @@ function ManagedMcpConnectionRow(props: {
           * selectable text in a row full of buttons, which in practice means
           * a drag that catches the row instead.
           */}
-        {sandboxer ? (
-          // The launched command moves to the drawer: nobody pastes it.
-          <SandboxerSetupDetail
-            connection={connection}
-            desktopApi={props.desktopApi}
-            detail={setup.detail}
-            onNotice={props.onNotice}
-          />
-        ) : boat ? (
+        {boat ? (
           // The key field stands where another row shows its URL.
           <BoatSetupDetail
             connection={connection}
@@ -3684,6 +4060,7 @@ function ManagedMcpConnectionRow(props: {
             disabled={disabled}
             onChanged={props.onChanged}
             onNotice={props.onNotice}
+            {...(props.onSetUpStarted ? { onSetUpStarted: props.onSetUpStarted } : {})}
           />
         ) : (
           <>
@@ -3694,28 +4071,95 @@ function ManagedMcpConnectionRow(props: {
                 label={`${connection.displayName} command`}
                 value={formatMcpCommandLine(connection.stdio)}
               />
-            ) : connection.kind === "pwrsnap" || connection.kind === "pwrgit" || github ? null : (
+            ) : github && connection.github ? (() => {
+              const host = githubMcpHost(connection.github);
+              const hostedUrl = githubMcpHostedUrl(host);
+              if (connection.github.server === "local") {
+                return (
+                  <SettingsCopyValue
+                    compact
+                    desktopApi={props.desktopApi}
+                    label={`${connection.displayName} command`}
+                    value={githubRowCommandLine(connection.github)}
+                  />
+                );
+              }
+              return hostedUrl ? (
+                <SettingsCopyValue
+                  compact
+                  desktopApi={props.desktopApi}
+                  label={`${connection.displayName} MCP URL`}
+                  value={hostedUrl}
+                />
+              ) : null;
+            })() : connection.kind === "pwrsnap" || connection.kind === "pwrgit" ? null : (
               // PwrSnap and PwrGit have no URL: PwrAgent starts the relay
               // inside the app's own install.
-              <SettingsCopyValue
-                compact
-                desktopApi={props.desktopApi}
-                label={`${connection.displayName} MCP URL`}
-                value={connection.serverUrl}
-              />
+              <div className="settings-mcp-row__address">
+                <SettingsCopyValue
+                  compact
+                  desktopApi={props.desktopApi}
+                  label={`${connection.displayName} MCP URL`}
+                  value={connection.serverUrl}
+                />
+                {/* Beside the address it reuses: a second connection here signs in on its own. */}
+                {props.onAddAnotherAccount ? (
+                  <button
+                    className="button button--ghost settings-mcp-row__another"
+                    disabled={props.disabled}
+                    title={`Add a second connection to ${connection.serverUrl} that signs in with another account or other credentials.`}
+                    type="button"
+                    onClick={props.onAddAnotherAccount}
+                  >
+                    Add another account
+                  </button>
+                ) : null}
+              </div>
             )}
             {/*
               * While it waits, the remedy line would still be telling the operator
               * to authorize -- the thing they just did. It says where the sign-in
               * actually is instead.
               */}
-            <p className="settings-mcp-row__state">
-              {props.authorizing
-                ? `Finish signing in to ${connection.displayName} in your browser.`
-                : setup.detail}
-            </p>
+            {github && (githubSetupProblem || (!connection.configured && connection.github?.account === "gh_cli" && (connection.githubAccount?.state === "signed_out" || connection.githubAccount?.state === "rejected"))) ? (() => {
+              const host = githubMcpHost(connection.github);
+              const signedOutError = !githubSetupProblem && connection.githubAccount?.state === "signed_out"
+                ? `gh isn't signed in to ${host}. Sign in in a terminal, then test again.`
+                : setup.detail;
+              const loginCmd = host === GITHUB_MCP_PUBLIC_HOST
+                ? "gh auth login"
+                : `gh auth login --hostname ${host}`;
+              return (
+                <>
+                  <p className="settings-mcp-row__error" role="alert">
+                    {signedOutError}
+                  </p>
+                  {!githubSetupProblem ? (
+                    <SettingsCopyValue
+                      compact
+                      desktopApi={props.desktopApi}
+                      label={`sign-in command for ${host}`}
+                      value={loginCmd}
+                    />
+                  ) : null}
+                </>
+              );
+            })() : (
+              <p className="settings-mcp-row__state">
+                {props.authorizing
+                  ? `Finish signing in to ${connection.displayName} in your browser.`
+                  : setup.detail}
+              </p>
+            )}
           </>
         )}
+        {atlassianMcpConnectionUsesV1Endpoint(connection) ? (
+          <AtlassianEndpointNotice
+            desktopApi={props.desktopApi}
+            disabled={props.disabled}
+            {...(editAndRemoveButtons ? { onEdit: props.onEdit } : {})}
+          />
+        ) : null}
         {props.authorizationError ? (
           <p
             className="settings-mcp-row__error settings-mcp-row__error--sign-in"
@@ -3747,13 +4191,102 @@ function ManagedMcpConnectionRow(props: {
       </div>
       {expanded ? (
         <div className="settings-mcp-row__drawer" id={drawerId}>
+          {/*
+            * The rest of the connection's policy, opened with the row. Enabled
+            * and In new threads stay on the row itself. Eight servers with
+            * every control showing made a list eight screens tall.
+            *
+            * Withheld until PwrAgent holds credentials -- a switch claiming a
+            * connection is on while it cannot serve a single tool was the defect
+            * `resolveMcpConnectionSetup` exists to prevent.
+            */}
+          {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
+            <div className="settings-mcp-row__policy">
+              {linearPasteImagesItem}
+              {boat ? (
+                <BoatPolicyControls
+                  connection={connection}
+                  desktopApi={props.desktopApi}
+                  disabled={disabled}
+                  onChanged={props.onChanged}
+                  onNotice={props.onNotice}
+                />
+              ) : null}
+              {/*
+                * A choice of three, not a switch: each mode is a different
+                * question about every tool, and its line under the field says
+                * which. Not tied to Offer: the mode can be set before the
+                * connection is offered, and nothing reads it until it is.
+                */}
+              {props.onToolApprovalChange ? (
+                <div className="settings-mcp-row__policy-item settings-mcp-row__policy-item--choice">
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label" id={toolApprovalLabelId}>
+                      Tool approval
+                    </span>
+                    <Select
+                      aria-describedby={toolApprovalHintId}
+                      aria-labelledby={toolApprovalLabelId}
+                      className="settings-select settings-select--chip"
+                      disabled={disabled || !props.gatewayEnabled}
+                      options={TOOL_APPROVAL_OPTIONS}
+                      value={toolApproval}
+                      onChange={props.onToolApprovalChange}
+                    />
+                    <span className="settings-mcp-row__policy-hint" id={toolApprovalHintId}>
+                      {boat && toolApproval === "approve"
+                        ? `Selecting ${connection.displayName} in a conversation allows its sandbox tools, including commands and file writes. Creating or resuming starts billing.`
+                        : TOOL_APPROVAL_OPTIONS.find((option) => option.value === toolApproval)?.description}
+                      {" "}Full Access threads never ask.
+                    </span>
+                    {props.onProjectToolApprovalChange ? (
+                      <McpProjectToolApprovals
+                        connectionName={connection.displayName}
+                        desktopApi={props.desktopApi}
+                        disabled={disabled || !props.gatewayEnabled}
+                        entries={connection.projectToolApprovals ?? []}
+                        options={TOOL_APPROVAL_OPTIONS}
+                        onChange={props.onProjectToolApprovalChange}
+                      />
+                    ) : null}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : linearPasteImagesItem ? (
+            <div className="settings-mcp-row__policy">{linearPasteImagesItem}</div>
+          ) : null}
+          {renameSuggestion && props.onRename ? (
+            <p className="settings-mcp-row__rename">
+              <span className="settings-mcp-row__policy-hint">
+                {`This server calls itself ${discoveredServerName}. Renaming keeps its sign-in and thread selections.`}
+              </span>
+              <button
+                className="button button--secondary"
+                disabled={disabled}
+                type="button"
+                onClick={() => props.onRename?.(renameSuggestion)}
+              >
+                {`Rename to ${renameSuggestion}`}
+              </button>
+            </p>
+          ) : null}
           {inventory?.status === "loaded" ? (
-            <McpInventoryLine
-              className="settings-mcp-row__tools"
-              label="Tools"
-              previewLimit={TOOL_PREVIEW_LIMIT}
-              values={inventory.tools}
-            />
+            <>
+              <McpInventoryLine
+                className="settings-mcp-row__tools"
+                label="Tools"
+                previewLimit={TOOL_PREVIEW_LIMIT}
+                values={inventory.tools}
+              />
+              {inventory.access ? (
+                <McpConnectionAccessLine
+                  access={inventory.access}
+                  disabled={disabled || !props.gatewayEnabled}
+                  onCheck={checkAccess}
+                />
+              ) : null}
+            </>
           ) : (
             <p className="settings-mcp-row__drawer-note">
               {!listable
@@ -3765,161 +4298,12 @@ function ManagedMcpConnectionRow(props: {
                     : "Reading tools..."}
             </p>
           )}
-          {sandboxer ? (
-            <SandboxerDrawerDetail
-              hosted={!localSandboxer}
-              desktopApi={props.desktopApi}
-              onNotice={props.onNotice}
-            />
-          ) : null}
-        </div>
-      ) : null}
-      {sandboxer && props.desktopApi?.setSandboxerTransport ? (
-        <label className="settings-mcp-row__state">
-          Connection method
-          <Select
-            aria-label="Sandboxer connection method"
-            className="settings-select settings-select--chip"
-            disabled={disabled}
-            value={localSandboxer ? "local_cli" : "hosted"}
-            options={[
-              { value: "hosted", label: "Hosted · browser sign-in" },
-              { value: "local_cli", label: "Local CLI · existing login or API key" },
-            ]}
-            onChange={(value) => void changeSandboxerTransport(value as SandboxerTransport)}
-          />
-        </label>
-      ) : null}
-      {/*
-        * The two switches answer different questions, and side by side with
-        * one-word labels they read as a pair of the same thing. Offer decides
-        * whether a thread may use the connection at all; the second decides
-        * whether a thread that does not exist yet starts with it chosen. Each
-        * says so under its name, and the second follows the first: a
-        * connection no thread may use cannot be pre-selected on one.
-        *
-        * Withheld until PwrAgent holds credentials -- a switch claiming a
-        * connection is on while it cannot serve a single tool was the defect
-        * `resolveMcpConnectionSetup` exists to prevent.
-        */}
-      {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
-        <div className="settings-mcp-row__policy">
-          <div className="settings-mcp-row__policy-item">
-            <SettingsSwitch
-              checked={connection.enabled}
-              // The gateway switch above already states the reason every
-              // connection is off, and the row's own state line repeats it, so
-              // this reads as a consequence rather than a dead control.
-              disabled={disabled || !props.gatewayEnabled}
-              label={`Offer ${connection.displayName} to threads`}
-              onChange={props.onAvailabilityChange}
-            />
-            <span className="settings-mcp-row__policy-text">
-              <span className="settings-mcp-row__policy-label">
-                Offer to threads
-              </span>
-              <span className="settings-mcp-row__policy-hint">
-                Any thread can choose it under MCP access.
-              </span>
-            </span>
-          </div>
-          {props.onSelectForNewThreadsChange ? (
-            <div className="settings-mcp-row__policy-item">
-              <SettingsSwitch
-                // Shown as what a new thread will actually get. A parked
-                // connection keeps the stored preference -- offering it again
-                // brings the default back -- but it is not seeded, so an `On`
-                // here would be a promise the next thread breaks.
-                checked={selectedForNewThreads}
-                disabled={
-                  disabled
-                  || !props.gatewayEnabled
-                  || !connection.enabled
-                }
-                label={`Select ${connection.displayName} for new threads`}
-                onChange={props.onSelectForNewThreadsChange}
-              />
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label">
-                  Select for new threads
-                </span>
-                <span className="settings-mcp-row__policy-hint">
-                  {!connection.enabled
-                    ? "Offer it to threads first."
-                    : seedable
-                      ? "New threads start with it selected. Existing threads keep theirs."
-                      : "New threads skip it until it is signed in again."}
-                </span>
-              </span>
-            </div>
-          ) : null}
-          {sandboxer && props.onSandboxerCleanupOnPrCloseChange ? (
-            <div className="settings-mcp-row__policy-item">
-              <SettingsSwitch
-                // Absent reads as on: an older owner answers without it.
-                checked={connection.sandboxerCleanupOnPrClose !== false}
-                disabled={disabled}
-                label="Clean up Sandboxer sandboxes when PRs close"
-                onChange={props.onSandboxerCleanupOnPrCloseChange}
-              />
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label">
-                  Clean up when PRs close
-                </span>
-                <span className="settings-mcp-row__policy-hint">
-                  Delete each sandbox a thread created once all of its PRs
-                  merge or close. Without a delete tool, PwrAgent stops it.
-                </span>
-              </span>
-            </div>
-          ) : null}
-          {boat ? (
-            <BoatPolicyControls
-              connection={connection}
-              desktopApi={props.desktopApi}
-              disabled={disabled}
-              onChanged={props.onChanged}
-              onNotice={props.onNotice}
-            />
-          ) : null}
-          {/*
-            * A choice of three, not a switch: each mode is a different
-            * question about every tool, and its line under the field says
-            * which. Not tied to Offer: the mode can be set before the
-            * connection is offered, and nothing reads it until it is.
-            */}
-          {props.onToolApprovalChange ? (
-            <div className="settings-mcp-row__policy-item settings-mcp-row__policy-item--choice">
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label" id={toolApprovalLabelId}>
-                  Tool approval
-                </span>
-                <Select
-                  aria-describedby={toolApprovalHintId}
-                  aria-labelledby={toolApprovalLabelId}
-                  className="settings-select settings-select--chip"
-                  disabled={disabled || !props.gatewayEnabled}
-                  options={TOOL_APPROVAL_OPTIONS}
-                  value={toolApproval}
-                  onChange={props.onToolApprovalChange}
-                />
-                <span className="settings-mcp-row__policy-hint" id={toolApprovalHintId}>
-                  {(sandboxer || boat) && toolApproval === "approve"
-                    ? `Selecting ${connection.displayName} in a conversation allows its sandbox tools, including commands and file writes. Creating or resuming starts billing.`
-                    : TOOL_APPROVAL_OPTIONS.find((option) => option.value === toolApproval)?.description}
-                  {" "}Full Access threads never ask.
-                </span>
-                {props.onProjectToolApprovalChange ? (
-                  <McpProjectToolApprovals
-                    connectionName={connection.displayName}
-                    desktopApi={props.desktopApi}
-                    disabled={disabled || !props.gatewayEnabled}
-                    entries={connection.projectToolApprovals ?? []}
-                    options={TOOL_APPROVAL_OPTIONS}
-                    onChange={props.onProjectToolApprovalChange}
-                  />
-                ) : null}
-              </span>
+          {!manageOnRow && !props.authorizing
+            && ((!app && authorizeButton) || disconnectButton || editAndRemoveButtons) ? (
+            <div className="settings-mcp-row__manage">
+              {!app ? authorizeButton : null}
+              {disconnectButton}
+              {editAndRemoveButtons}
             </div>
           ) : null}
         </div>
@@ -3951,6 +4335,9 @@ function SuggestedPwrSuiteRow(props: {
   const app = props.connection.kind === "pwrgit" ? "PwrGit" : "PwrSnap";
   const { status, refresh } = useLocalConnectionStatus(app, props.desktopApi);
   const onChanged = props.onChanged;
+  // Not followed into Installed: a Suggested PwrSuite row offers only Get
+  // and Update, which open a download page. The app lands minutes later,
+  // and following it then would pull the pane from whatever is open.
   const refreshStatus = useCallback(() => {
     void refresh();
     onChanged();
@@ -3972,59 +4359,6 @@ function SuggestedPwrSuiteRow(props: {
         onNotice={props.onNotice}
       />
     </CompactMcpConnectionRow>
-  );
-}
-
-/**
- * Sandboxer before it is signed in: one line with Connect (the hosted
- * service, in the browser) and Set up, which opens its full setup in the
- * plugin store. While a sign-in waits, the line holds the wait instead.
- */
-function SuggestedSandboxerRow(props: {
-  authorizationError?: string;
-  authorizing: boolean;
-  connection: McpConnectionStatus;
-  /** Where setup stands, in the row's own words (`resolveMcpConnectionSetup`). */
-  setupHeadline: string;
-  desktopApi?: DesktopApi;
-  disabled: boolean;
-  onCancelAuthorization: () => void;
-  onConnect?: () => void;
-  onNotice: (notice: ActionNotice) => void;
-  onSetUp: () => void;
-}) {
-  if (props.authorizing) {
-    return (
-      <CompactMcpConnectionRow
-        connectionId={props.connection.id}
-        meta="Finish signing in to Sandboxer in your browser."
-        name={props.connection.displayName}
-      >
-        <SignInWait
-          name={props.connection.displayName}
-          title="Stop waiting for Sandboxer. The sign-in page already open in your browser stops working; start again for a fresh one."
-          onCancel={props.onCancelAuthorization}
-        />
-      </CompactMcpConnectionRow>
-    );
-  }
-  // Part way through the Local CLI path, the line says where it stands and
-  // leaves Connect (which would switch to the hosted service) to the full
-  // setup, where the choice between the two is on screen.
-  const localCliInProgress = props.connection.authMode === "local_cli"
-    && props.connection.sandboxerCliState !== "cli_missing";
-  return (
-    <SandboxerCompactRow
-      connectionId={props.connection.id}
-      desktopApi={props.desktopApi}
-      disabled={props.disabled}
-      {...(props.authorizationError ? { error: `Sign-in failed: ${props.authorizationError}` } : {})}
-      {...(localCliInProgress
-        ? { meta: `Local CLI \u00b7 ${props.setupHeadline}` }
-        : props.onConnect ? { onConnect: props.onConnect } : {})}
-      onNotice={props.onNotice}
-      onSetUp={props.onSetUp}
-    />
   );
 }
 
@@ -4316,7 +4650,13 @@ function McpServerRow(props: {
   const openMenu = (event: { currentTarget: HTMLButtonElement }) => {
     const rect = event.currentTarget.getBoundingClientRect();
     menuInvokerRef.current = event.currentTarget;
-    setMenuPosition({ x: rect.left, y: rect.bottom + 4, anchorTop: rect.top });
+    setMenuPosition({
+      x: rect.left,
+      y: rect.bottom + 4,
+      anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+    });
   };
 
   return (

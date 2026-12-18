@@ -27,6 +27,22 @@ const started: ThreadHandoffTransferEvent = {
   choice: { targetInstanceId: "pwr_studio", operation: "copy" },
 };
 
+const startedContinuation: ThreadHandoffTransferEvent = {
+  type: "started",
+  at: 0,
+  handoffId: HANDOFF,
+  sourceThreadId: "thread-1",
+  threadKey: "claude:thread-1",
+  title: "Release v0.17",
+  targetLabel: "studio-mac / default",
+  agentLabel: "Claude",
+  choice: {
+    targetInstanceId: "pwr_studio",
+    operation: "move",
+    continuation: { backend: "claude", summaryMode: "agent" },
+  },
+};
+
 // Main can deliver anything: late events from an earlier step, a byte count
 // below one already shown, a report for another handoff or thread, and
 // reports after the call settled. The generator covers all of them.
@@ -34,6 +50,9 @@ const progressArb: fc.Arbitrary<ThreadHandoffProgress> = fc.record({
   handoffId: fc.constantFrom(HANDOFF, HANDOFF, HANDOFF, OTHER),
   sourceThreadId: fc.constantFrom("thread-1", "thread-1", "thread-2"),
   phase: fc.constantFrom(...THREAD_HANDOFF_PHASE_ORDER),
+  summarize: fc.option(fc.constantFrom("wrap_up" as const, "wait" as const, "agent" as const, "digest" as const), {
+    nil: undefined,
+  }),
   bytesCommitted: fc.option(fc.integer({ min: 0, max: TOTAL }), { nil: undefined }),
   bytesSent: fc.option(fc.integer({ min: 0, max: TOTAL }), { nil: undefined }),
   bytesTotal: fc.option(fc.constant(TOTAL), { nil: undefined }),
@@ -79,8 +98,10 @@ const eventArb: fc.Arbitrary<(at: number) => ThreadHandoffTransferEvent> = fc.on
 describe("thread handoff transfer", () => {
   it("only moves forward, whatever order main reports in", () => {
     fc.assert(
-      fc.property(fc.array(eventArb, { maxLength: 60 }), (events) => {
-        let state: ThreadHandoffTransfers = reduceThreadHandoffTransfers({}, started);
+      fc.property(fc.array(eventArb, { maxLength: 60 }), fc.boolean(), (events, continuation) => {
+        // A continuation starts at its summary; the legacy fork at packaging.
+        let state: ThreadHandoffTransfers = reduceThreadHandoffTransfers({}, continuation ? startedContinuation : started);
+        expect(state[HANDOFF]!.phase).toBe(continuation ? "summarize" : "package");
         let at = 0;
         for (const make of events) {
           at += 100;
@@ -97,6 +118,8 @@ describe("thread handoff transfer", () => {
           }
           expect(THREAD_HANDOFF_PHASE_ORDER.indexOf(after.phase))
             .toBeGreaterThanOrEqual(THREAD_HANDOFF_PHASE_ORDER.indexOf(before.phase));
+          // The summary's state describes only the summarize step.
+          if (after.summarize !== undefined) expect(after.phase).toBe("summarize");
           // Once the receiver may be creating the thread, Cancel stays off.
           if (!before.cancelable) expect(after.cancelable).toBe(false);
           // A settled handoff keeps its outcome; only where it is drawn changes.
@@ -128,8 +151,34 @@ describe("thread handoff transfer", () => {
           expect(Object.keys(state)).toEqual([HANDOFF]);
         }
       }),
-      { numRuns: 500 },
     );
+  });
+
+  // Counterexample shape: summarize, then a late summarize report after the
+  // lock began. The lock is the last step; nothing takes it back.
+  it("keeps a continuation Move at its lock when a late summary report arrives", () => {
+    let state = reduceThreadHandoffTransfers({}, startedContinuation);
+    const report = (phase: ThreadHandoffProgress["phase"], extra: Partial<ThreadHandoffProgress> = {}) => {
+      state = reduceThreadHandoffTransfers(state, {
+        type: "progress",
+        at: 0,
+        progress: {
+          handoffId: HANDOFF,
+          sourceThreadId: "thread-1",
+          phase,
+          link: "connected",
+          cancelable: false,
+          transport: "resumable",
+          ...extra,
+        },
+      });
+    };
+    report("summarize", { summarize: "wrap_up" });
+    expect(state[HANDOFF]!.summarize).toBe("wrap_up");
+    report("lock");
+    report("summarize", { summarize: "agent" });
+    expect(state[HANDOFF]!.phase).toBe("lock");
+    expect(state[HANDOFF]!.summarize).toBeUndefined();
   });
 
   // The property above draws byte counts at random, so they mostly fall and

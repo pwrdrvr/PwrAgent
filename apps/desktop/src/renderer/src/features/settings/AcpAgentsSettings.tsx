@@ -1,34 +1,40 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import type { AcpAgentSettingsEntry, AcpManagedBuildStatus } from "@pwragent/shared/contracts/backend";
+import type {
+  AcpAgentSettingsEntry,
+  OpenCodeModelProviderCatalogState,
+} from "@pwragent/shared/contracts/backend";
 import type {
   DesktopSettingsSnapshot,
   DesktopSettingsValue,
-  DesktopUpdateChannel,
 } from "@pwragent/shared/contracts/settings";
+import type {
+  DesktopProviderAutomationStatus,
+  ProviderAutomationGlobalDefaultMode,
+  ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { managedGrokReleaseUrl } from "../../lib/grok-build-channel";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import {
-  SegmentedField,
+  ProviderAutomationPolicySettings,
+  type ProviderAutomationPolicyExtensionRenderer,
+} from "./ProviderAutomationPolicySettings";
+import {
   SettingsField,
   SettingsSection,
   ToggleField,
 } from "./SettingsLayout";
-import {
-  ManagedRuntimeProgressStrip,
-  useManagedRuntimeProgress,
-} from "./ManagedRuntimeProgress";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { AntigravitySetup } from "./AntigravitySetup";
-import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
+import { GrokSetup } from "./GrokSetup";
+import { OpenCodeSetup } from "./OpenCodeSetup";
 import {
-  acpRelativeTime,
-  acpStatusLabel,
-  grokSignInCommand,
-  grokSignInRequired,
-  MANAGED_BUILD_TRACK_SUB,
-  managedBuildTrackOptions,
-} from "./acp-agent-copy";
+  acpManualPathFieldId,
+  acpPathsFieldId,
+  AcpSetupChecklist,
+} from "./HarnessSetupPanels";
+import { acpSetupStatus } from "./harness-setup-status";
+import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
+import { acpSignInRequired } from "./acp-agent-copy";
 import {
   acpAgentEnabledInSnapshot,
   displayOrderedAcpEntries,
@@ -59,25 +65,6 @@ function cliPathSnapshotFor(
   return agents?.[registryId]?.cliPath;
 }
 
-function managedGrokBuildsSnapshot(
-  snapshot: DesktopSettingsSnapshot | undefined,
-): boolean {
-  return snapshot?.acpAgents.grok?.managedBuilds !== false;
-}
-
-/**
- * The track the config holds, not the one the last discovery reported.
- *
- * The two differ for as long as a switch takes to rescan — a forced release
- * check that can download a build — and permanently if that rescan fails. The
- * control has to follow the write it made, the way the sibling toggle does.
- */
-function managedGrokBuildChannelSnapshot(
-  snapshot: DesktopSettingsSnapshot | undefined,
-): DesktopUpdateChannel | undefined {
-  return snapshot?.acpAgents.grok?.managedBuildChannel;
-}
-
 /**
  * Renders each discovered ACP agent (Gemini / Grok / Kimi / Qwen) as its own
  * `SettingsSection`, styled identically to the Codex section (SettingsField
@@ -98,12 +85,24 @@ export function AcpAgentsSettings(props: {
   onCliPathChange?: (registryId: string, cliPath: string) => Promise<boolean>;
   /** Persist a per-agent enabled flag (off = hidden from the model picker). */
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
-  /** Persist whether PwrAgent downloads and prefers its Grok fork build. */
-  onManagedGrokBuildsChange?: (enabled: boolean) => Promise<boolean>;
-  /** Persist which grok-build track the managed runtime follows. */
-  onManagedGrokBuildChannelChange?: (
-    channel: DesktopUpdateChannel,
+  /** Persist the per-provider automated invocation policy table. */
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
   ) => Promise<boolean>;
+  /** Optional provider-specific automation policy extension slot. */
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
+  /** OpenCode-only: catalog state for Setup's Providers step. */
+  openCodeProviders?: readonly OpenCodeModelProviderCatalogState[];
+  openCodeTokenMiserEnabled?: boolean;
+  openCodeModelCount?: number;
+  onAddOpenCodeProvider?: () => void;
+  onAddOpenCodeApiKey?: () => void;
+  onReplaceOpenCodeKey?: (provider: OpenCodeModelProviderCatalogState) => void;
+  /** Called alongside `Check again` on OpenCode to also refresh provider model catalogs. */
+  onRefreshOpenCodeProviders?: () => Promise<void>;
+  /** The focused screen's other sections, shown between the Setup
+   *  checklist and the agent's runtime details. Only with `only`. */
+  children?: ReactNode;
 }) {
   const [entries, setEntries] = useState<AcpAgentSettingsEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -151,8 +150,8 @@ export function AcpAgentsSettings(props: {
   }
 
   // Run the initial cache read exactly once. Mounting or focusing a provider
-  // must never probe or launch it; the row's Refresh/Save actions own that
-  // provider-scoped discovery budget. The ref only collapses StrictMode's
+  // must never probe or launch it; Setup's Check again and the row's Save own
+  // that provider-scoped discovery budget. The ref only collapses StrictMode's
   // double-invoked mount effect.
   const didInitialLoad = useRef(false);
   useEffect(() => {
@@ -171,9 +170,57 @@ export function AcpAgentsSettings(props: {
   const visibleEntries = props.only
     ? entries.filter((entry) => entry.registryId === props.only)
     : displayOrderedAcpEntries(entries);
+  const focused = props.only ? visibleEntries[0] : undefined;
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string>();
+  const checkFocused = async (): Promise<void> => {
+    setChecking(true);
+    setCheckError(undefined);
+    try {
+      const [ok] = await Promise.all([
+        refresh(true, true),
+        props.only === "opencode" && props.onRefreshOpenCodeProviders
+          ? props.onRefreshOpenCodeProviders().catch(() => undefined)
+          : Promise.resolve(),
+      ]);
+      if (!ok) {
+        setCheckError("PwrAgent couldn't check this agent. Try again.");
+      }
+    } finally {
+      setChecking(false);
+    }
+  };
 
   return (
     <>
+      {props.only && (focused || !loading) ? (
+        <AcpSetupChecklist
+          entry={focused}
+          registryId={props.only}
+          name={focused?.name ?? props.only}
+          enabled={acpAgentEnabledInSnapshot(props.snapshot, props.only)}
+          desktopApi={props.desktopApi}
+          busy={props.saving === true || props.catalogRefreshing === true}
+          checking={checking || refreshing}
+          checkError={checkError}
+          openCodeProviders={props.openCodeProviders}
+          openCodeTokenMiserEnabled={props.openCodeTokenMiserEnabled}
+          openCodeModelCount={props.openCodeModelCount}
+          onAddOpenCodeProvider={props.onAddOpenCodeProvider}
+          onAddOpenCodeApiKey={props.onAddOpenCodeApiKey}
+          onReplaceOpenCodeKey={props.onReplaceOpenCodeKey}
+          onCheck={() => void checkFocused()}
+          onEnable={props.onEnabledChange
+            ? async () => {
+                const registryId = props.only;
+                if (!registryId) return;
+                await props.onEnabledChange?.(registryId, true);
+                await checkFocused();
+              }
+            : undefined}
+        />
+      ) : null}
+      {props.only ? props.children : null}
       {visibleEntries.map((entry) => (
         <Fragment key={entry.backendId}>
           {entry.registryId === "kimi"
@@ -188,10 +235,7 @@ export function AcpAgentsSettings(props: {
             desktopApi={props.desktopApi}
             cliPathSnapshot={cliPathSnapshotFor(props.snapshot, entry.registryId)}
             enabled={acpAgentEnabledInSnapshot(props.snapshot, entry.registryId)}
-            managedGrokBuilds={managedGrokBuildsSnapshot(props.snapshot)}
-            managedGrokBuildChannel={
-              managedGrokBuildChannelSnapshot(props.snapshot)
-            }
+            underSetup={Boolean(props.only)}
             saving={props.saving}
             refreshing={refreshing || loading || props.catalogRefreshing}
             onCliPathChange={
@@ -217,11 +261,17 @@ export function AcpAgentsSettings(props: {
                 : undefined
             }
             onEnabledChange={props.onEnabledChange}
-            onManagedGrokBuildsChange={props.onManagedGrokBuildsChange}
-            onManagedGrokBuildChannelChange={
-              props.onManagedGrokBuildChannelChange
+            providerAutomationGlobalDefault={
+              props.snapshot?.models?.providerAutomationDefault?.value
             }
-            onRefresh={() => refresh(true, true)}
+            providerAutomationPolicies={
+              props.snapshot?.models?.providerAutomationPolicies ?? {}
+            }
+            providerAutomationStatus={
+              props.snapshot?.models?.providerAutomationStatus?.[entry.backendId]
+            }
+            onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+            renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
             onSetupChanged={() => {
               void refresh(false);
               window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
@@ -271,6 +321,7 @@ function LegacyKimiCompatibilityCard(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="stacked"
           label="Provider collision"
           sub={
             hasCurrentKimiCode
@@ -305,8 +356,9 @@ function LegacyKimiCompatibilityCard(props: {
         />
         {!hasCurrentKimiCode ? (
           <SettingsField
+            layout="stacked"
             label="Install Kimi Code"
-            sub="Install the current TypeScript-based CLI, then click Refresh in the Kimi Code section. PwrAgent also checks the official ~/.kimi-code/bin location automatically."
+            sub="Install the current TypeScript-based CLI, then select Check again in Setup. PwrAgent also checks the official ~/.kimi-code/bin location automatically."
             control={
               <div className="settings-fields">
                 <SettingsCopyValue
@@ -342,9 +394,8 @@ function AcpAgentSection(props: {
   cliPathSnapshot: DesktopSettingsValue<string> | undefined;
   desktopApi?: DesktopApi;
   enabled: boolean;
-  managedGrokBuilds: boolean;
-  /** Track the config holds, which the control follows. */
-  managedGrokBuildChannel?: DesktopUpdateChannel;
+  /** Setup sits above this section and states the agent's status. */
+  underSetup?: boolean;
   saving?: boolean;
   refreshing?: boolean;
   onCliPathChange?: (
@@ -352,30 +403,43 @@ function AcpAgentSection(props: {
     cliPath: string,
   ) => Promise<AcpCliPathUpdateResult>;
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
-  onManagedGrokBuildsChange?: (enabled: boolean) => Promise<boolean>;
-  onManagedGrokBuildChannelChange?: (
-    channel: DesktopUpdateChannel,
+  providerAutomationGlobalDefault?: ProviderAutomationGlobalDefaultMode;
+  providerAutomationPolicies?: ProviderAutomationPolicyTable;
+  providerAutomationStatus?: DesktopProviderAutomationStatus;
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
   ) => Promise<boolean>;
-  onRefresh: () => Promise<boolean>;
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSetupChanged: () => void;
 }) {
   const { entry, enabled } = props;
   const hasAntigravitySetup = entry.registryId === "antigravity" && Boolean(props.desktopApi?.antigravitySetup);
-  const Setup = hasAntigravitySetup ? AntigravitySetup : UnmanagedAcpSetup;
-  const managedBuild = entry.managedBuild;
+  const hasGrokSetup = entry.registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
+  const hasOpenCodeSetup = entry.registryId === "opencode" && Boolean(props.desktopApi?.opencodeSetup);
   const instances = entry.instances ?? [];
   const rejectedInstances = entry.rejectedInstances ?? [];
   const savedPath = props.cliPathSnapshot?.value ?? "";
   const [draft, setDraft] = useState(savedPath);
   const [pathUpdating, setPathUpdating] = useState(false);
   const [pathActionError, setPathActionError] = useState<string | undefined>();
+  // A saved path that could not be verified; any later check of this agent,
+  // such as Setup's Check again, supersedes it.
+  const [pathUnverified, setPathUnverified] = useState(false);
+  useEffect(() => {
+    if (props.refreshing) setPathUnverified(false);
+  }, [props.refreshing]);
   useEffect(() => {
     setDraft(savedPath);
   }, [savedPath]);
 
   const detail =
     entry.lastDiscoveryError ?? entry.lastError ?? entry.unavailableReason;
-  const signInRequired = grokSignInRequired(entry);
+  const signInRequired = acpSignInRequired(entry);
+  // Setup above states some diagnostics word for word; this section does not
+  // repeat those under Detected paths, and keeps every other one.
+  const shownBySetup = new Set(props.underSetup
+    ? acpSetupStatus(entry, { enabled }).steps.flatMap((step) => step.detail ?? [])
+    : []);
   const accountActionRequired = entry.installed && Boolean(entry.unavailableReason);
   const normalizedSavedPath = savedPath.trim();
   const envForced = props.cliPathSnapshot?.source === "env";
@@ -390,7 +454,7 @@ function AcpAgentSection(props: {
   const overrideHelp = normalizedSavedPath === ""
     ? undefined
     : !enabled
-      ? "Enable this provider, then click Refresh to verify the saved path before use."
+      ? "Turn this agent on in Setup to verify the saved path before use."
       : checkingPath
         ? "Checking this path and provider capabilities…"
         : overrideActive
@@ -398,16 +462,6 @@ function AcpAgentSection(props: {
             ? ` · v${activeOverrideInstance.version}`
             : ""}.`
           : undefined;
-  // A manual path that resolves to a PwrAgent-managed version directory turns
-  // an auto-updating channel into a permanent pin: newer verified builds keep
-  // downloading and never run. Nothing else on the pane says so, and clicking
-  // "Use" on a managed row is enough to end up here.
-  const pinnedManagedBuild =
-    entry.registryId === "grok"
-    && overrideActive
-    && entry.managedBuild?.pinnedBehind === true
-      ? entry.managedBuild
-      : undefined;
   const inactiveOverrideError =
     enabled
     && normalizedSavedPath !== ""
@@ -424,6 +478,7 @@ function AcpAgentSection(props: {
     }
     setDraft(nextPath);
     setPathActionError(undefined);
+    setPathUnverified(false);
     setPathUpdating(true);
     try {
       const result = await props.onCliPathChange(entry.registryId, nextPath);
@@ -431,9 +486,7 @@ function AcpAgentSection(props: {
         setDraft(savedPath);
         setPathActionError("PwrAgent couldn't save this path.");
       } else if (result.verification === "failed") {
-        setPathActionError(
-          "Path was saved, but PwrAgent couldn't verify it. Click Refresh to try again.",
-        );
+        setPathUnverified(true);
       }
     } catch (error) {
       setDraft(savedPath);
@@ -443,32 +496,20 @@ function AcpAgentSection(props: {
     }
   }
 
-  async function refreshPathStatus(): Promise<void> {
-    setPathActionError(undefined);
-    const refreshed = await props.onRefresh();
-    if (!refreshed && normalizedSavedPath !== "") {
-      setPathActionError(
-        "PwrAgent couldn't verify the saved path. Click Refresh to try again.",
-      );
-    }
-  }
+  const pathUnverifiedError = pathUnverified
+    ? "Path was saved, but PwrAgent couldn't verify it. Select Check again in Setup to try again."
+    : undefined;
 
   const pathControlsDisabled =
     props.saving || pathUpdating || props.refreshing || envForced;
 
   return (
+    // The Setup section above carries this agent's status; this one holds
+    // the controls that change it.
     <SettingsSection
-      eyebrow="Models"
+      eyebrow="Runtime"
       title={entry.name}
       sectionId={`acp-${entry.registryId}`}
-      chip={enabled ? acpStatusLabel(entry) : "Disabled"}
-      chipKind={
-        enabled
-          ? (signInRequired || (entry.installed && entry.unavailableReason)
-              ? "warn"
-              : entry.installed ? "ok" : "muted")
-          : "muted"
-      }
     >
       <div className="settings-fields">
         {props.onEnabledChange ? (
@@ -487,137 +528,39 @@ function AcpAgentSection(props: {
           />
         ) : null}
 
-        {enabled && signInRequired ? (
-          <SettingsField
-            label="Authentication"
-            sub="Run this in your terminal to sign in to Grok, then check sign-in."
-            error="Grok requires sign-in before PwrAgent can discover models or start new threads."
-            control={
-              <div className="settings-fields">
-                <SettingsCopyValue
-                  value={grokSignInCommand(
-                    entry.activeCommand ?? "grok",
-                    /Windows/i.test(window.navigator.userAgent),
-                  )}
-                  desktopApi={props.desktopApi}
-                  label="Grok sign-in command"
-                />
-                <div className="settings-inline-actions">
-                  <button
-                    className="button button--secondary"
-                    disabled={props.saving || props.refreshing || pathUpdating}
-                    type="button"
-                    onClick={() => void props.onRefresh()}
-                  >
-                    {props.refreshing ? "Checking sign-in…" : "Check sign-in"}
-                  </button>
-                </div>
-                {detail ? (
-                  <details>
-                    <summary>Technical details</summary>
-                    <p className="settings-empty">{detail}</p>
-                  </details>
-                ) : null}
-              </div>
-            }
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            variant="field"
+            backendId={entry.backendId}
+            providerLabel={entry.name}
+            globalDefault={props.providerAutomationGlobalDefault}
+            policies={props.providerAutomationPolicies ?? {}}
+            status={props.providerAutomationStatus}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
           />
         ) : null}
 
-        {entry.registryId === "grok" && props.onManagedGrokBuildsChange ? (
-          <ToggleField
-            checked={props.managedGrokBuilds}
-            disabled={props.saving || pathUpdating || props.refreshing || !enabled}
-            label="PwrAgent build"
-            switchQualifier="Grok"
-            // The row holds pending across the config write AND the agent
-            // rescan chained below, so "Saving…" would name only the first
-            // and shortest part of the wait.
-            pendingLabel="Saving and rescanning…"
-            source={entry.managedBuild?.repository}
-            sub="PwrAgent downloads, verifies and installs Grok builds from pwrdrvr/grok-build. New threads use the newest verified build. Packaged macOS and Windows apps require platform signing; manual paths still win."
-            actions={
-              props.managedGrokBuilds && entry.managedBuild ? (
-                <ManagedGrokBuildProgress
-                  desktopApi={props.desktopApi}
-                  onInstalled={() => void props.onRefresh()}
-                  onRetry={() => void refreshPathStatus()}
-                >
-                  <ManagedBuildStatus
-                    managedBuild={entry.managedBuild}
-                    // Deliberately not `pathControlsDisabled`: that folds in
-                    // `envForced`, which says the CLI *path* comes from the
-                    // environment. A release check has nothing to do with which
-                    // path is in effect, so an env override must not disable it.
-                    busy={props.saving === true || pathUpdating}
-                    refreshing={props.refreshing === true}
-                    onCheckForUpdates={() => void refreshPathStatus()}
-                    onUseNewestBuild={
-                      // Clearing the config override cannot dislodge an
-                      // environment one, so the button is absent rather than
-                      // disabled when it could not do what it says.
-                      props.onCliPathChange && !envForced
-                        ? () => {
-                            void commitPath("");
-                          }
-                        : undefined
-                    }
-                  />
-                </ManagedGrokBuildProgress>
-              ) : null
-            }
-            onChange={(next) => {
-              // The refresh is awaited rather than floated, so the row stays
-              // pending until the agent list actually reflects the change.
-              return props.onManagedGrokBuildsChange?.(next).then((saved) => {
-                if (saved) {
-                  return props.onRefresh();
-                }
-              }) ?? Promise.resolve();
-            }}
-          />
-        ) : null}
-
-        {entry.registryId === "grok"
-          && managedBuild
-          && props.managedGrokBuilds
-          && props.onManagedGrokBuildChannelChange ? (
-          <SegmentedField
-            label="Build track"
-            sub={MANAGED_BUILD_TRACK_SUB}
-            disabled={
-              props.saving || pathUpdating || props.refreshing || !enabled
-            }
-            options={managedBuildTrackOptions(managedBuild)}
-            // Same wait as the toggle: the config write, then the rescan that
-            // installs and activates the track's build.
-            pendingLabel="Saving and rescanning…"
-            value={props.managedGrokBuildChannel ?? managedBuild.channel}
-            onChange={(channel) => {
-              return (
-                props.onManagedGrokBuildChannelChange?.(channel).then(
-                  (saved) => {
-                    if (saved) {
-                      return props.onRefresh();
-                    }
-                  },
-                ) ?? Promise.resolve()
-              );
-            }}
-          />
-        ) : null}
-
-        <Setup desktopApi={props.desktopApi} entry={entry} onChanged={props.onSetupChanged}>
-          <SettingsField
+        {(() => {
+          const detectedPathsField = (
+            <SettingsField
+              layout="stacked"
           label="Detected paths"
+          fieldId={acpPathsFieldId(entry.registryId)}
           sub={
             enabled
               ? accountActionRequired
                 ? "Binaries detected on this machine. Click Use to change the selected path."
                 : "Binaries detected on this machine. The active one runs new threads — click Use to pick another."
-              : "Previously detected binaries. Enable this provider and Refresh before launching new threads."
+              : "Previously detected binaries. Turn this agent on in Setup to check them again."
           }
           source={`${instances.length + rejectedInstances.length} found`}
-          error={signInRequired || (hasAntigravitySetup && (!entry.installed || entry.unavailableReason)) ? undefined : detail}
+          error={(props.underSetup && signInRequired)
+            || (hasAntigravitySetup && (!entry.installed || entry.unavailableReason))
+            || (detail !== undefined && shownBySetup.has(detail))
+            ? undefined
+            : detail}
           control={
             <div className="settings-paths" aria-label={`${entry.name} installs`}>
               {instances.length === 0 && rejectedInstances.length === 0 ? (
@@ -627,31 +570,7 @@ function AcpAgentSection(props: {
                   {instances.map((instance) => {
                     const active =
                       enabled && instance.command === entry.activeCommand;
-                    const newestManagedBuild =
-                      instance.pwrAgentBuildTag !== undefined
-                      && instance.pwrAgentBuildTag
-                        === entry.managedBuild?.installedTag;
-                    // Explicit keys: this array is spliced between renders
-                    // (the channel chip appears once discovery labels the
-                    // instance), and SettingsPathRow's `tone-index` fallback
-                    // only holds for a stable array.
-                    const chips: SettingsPathRowChip[] = [];
-                    // Which product this binary is, before which version it
-                    // is: "v1.0.5" next to "v1.0.4-pwragent.2" reads as one
-                    // release behind until you know they are different builds
-                    // from different publishers.
-                    if (entry.registryId === "grok") {
-                      chips.push(
-                        instance.pwrAgentBuild
-                          ? {
-                              key: "channel",
-                              label: "PwrAgent build",
-                              tone: newestManagedBuild ? "ok" : "muted",
-                            }
-                          : { key: "channel", label: "xAI build", tone: "muted" },
-                      );
-                    }
-                    chips.push(
+                    const chips: SettingsPathRowChip[] = [
                       {
                         key: "source",
                         label: instance.source === "override" ? "override" : "path",
@@ -664,7 +583,7 @@ function AcpAgentSection(props: {
                           : "version unknown",
                         tone: "muted",
                       },
-                    );
+                    ];
                     if (!active) {
                       chips.push({
                         key: "availability",
@@ -719,12 +638,49 @@ function AcpAgentSection(props: {
               )}
             </div>
           }
-          />
-        </Setup>
+            />
+          );
+          if (hasAntigravitySetup) {
+            return (
+              <AntigravitySetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+              >
+                {detectedPathsField}
+              </AntigravitySetup>
+            );
+          }
+          if (hasGrokSetup) {
+            return (
+              <GrokSetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+              >
+                {detectedPathsField}
+              </GrokSetup>
+            );
+          }
+          if (hasOpenCodeSetup) {
+            return (
+              <OpenCodeSetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+              >
+                {detectedPathsField}
+              </OpenCodeSetup>
+            );
+          }
+          return <UnmanagedAcpSetup>{detectedPathsField}</UnmanagedAcpSetup>;
+        })()}
 
         {props.onCliPathChange ? (
           <SettingsField
+            layout="stacked"
             label="Manual path"
+            fieldId={acpManualPathFieldId(entry.registryId)}
             sub={
               envForced
                 ? "This path is controlled by an environment override set before PwrAgent launched."
@@ -732,30 +688,24 @@ function AcpAgentSection(props: {
                   ? accountActionRequired
                     ? "Enter an absolute path. Save checks it immediately and updates the selected binary."
                     : "Enter an absolute path. Save checks it immediately and updates the binary used by new threads."
-                  : "Save an absolute path now. Enable this provider, then Refresh to verify it before use."
+                  : "Save an absolute path now. Turning this agent on in Setup verifies it before use."
             }
             source={
               envForced
                 ? "env override"
-                : pinnedManagedBuild
-                  ? "pinning a PwrAgent build"
-                  : overrideActive
-                    ? accountActionRequired ? "selected override" : "active override"
-                    : normalizedSavedPath
-                      ? "saved override"
-                      : undefined
+                : overrideActive
+                  ? accountActionRequired ? "selected override" : "active override"
+                  : normalizedSavedPath
+                    ? "saved override"
+                    : undefined
             }
-            help={
-              pinnedManagedBuild
-                ? `This path pins one PwrAgent build. ${pinnedManagedBuild.installedTag} is already downloaded and verified but will never run. Clear it to follow the newest build again.`
-                : overrideHelp
-            }
-            error={pathActionError ?? inactiveOverrideError}
+            help={overrideHelp}
+            error={pathActionError ?? pathUnverifiedError ?? inactiveOverrideError}
             control={
               <div className="settings-secret">
                 <input
                   aria-label={`${entry.name} manual path`}
-                  aria-invalid={Boolean(pathActionError ?? inactiveOverrideError)}
+                  aria-invalid={Boolean(pathActionError ?? pathUnverifiedError ?? inactiveOverrideError)}
                   className="settings-input"
                   disabled={pathControlsDisabled}
                   placeholder="Manual path — e.g. /Users/you/.local/bin/agent"
@@ -787,159 +737,8 @@ function AcpAgentSection(props: {
           />
         ) : null}
 
-        <SettingsField
-          label="Re-probe"
-          sub={
-            entry.registryId === "grok" && entry.managedBuild
-              ? "Re-run discovery for enabled agents (versions, installs, capabilities). Release checks have their own control above."
-              : "Re-run discovery for enabled agents (versions, installs, capabilities)."
-          }
-          control={
-            <div className="settings-inline-actions">
-              <button
-                className="button button--secondary"
-                disabled={props.refreshing || pathUpdating}
-                type="button"
-                onClick={() => void refreshPathStatus()}
-              >
-                {props.refreshing ? "Discovering…" : "Refresh"}
-              </button>
-            </div>
-          }
-        />
       </div>
     </SettingsSection>
-  );
-}
-
-/**
- * The PwrAgent build channel, reported as a channel rather than as a switch.
- *
- * Four facts in the order an operator asks for them: which tag is in use,
- * what the last check installed, when PwrAgent last checked, and what to press.
- * There is deliberately no "install" verb in the common case — on this channel
- * PwrAgent has already downloaded, verified and installed the newest build, so
- * asking the operator to install it would be asking for work already done. The
- * one state that needs a person is a manual path pinning an older build, which
- * never resolves on its own.
- */
-/**
- * While a managed Grok download runs, its progress strip stands in for the
- * status line and its buttons, so two readouts never fight. The status line
- * comes back once the strip settles.
- */
-function ManagedGrokBuildProgress(props: {
-  children: ReactNode;
-  desktopApi?: DesktopApi;
-  onInstalled: () => void;
-  onRetry: () => void;
-}) {
-  const progress = useManagedRuntimeProgress(props.desktopApi, "grok");
-  const installedAt = progress?.phase === "ready" ? progress.updatedAt : undefined;
-  // Read through a ref: the caller's callback is a fresh closure every render,
-  // and an effect keyed on it would refresh, re-render, and refresh again.
-  const onInstalledRef = useRef(props.onInstalled);
-  onInstalledRef.current = props.onInstalled;
-  useEffect(() => {
-    // A background check finished an install; the snapshot behind the status
-    // line still names the old build.
-    if (installedAt !== undefined) onInstalledRef.current();
-  }, [installedAt]);
-  return progress ? (
-    <ManagedRuntimeProgressStrip progress={progress} onRetry={props.onRetry} />
-  ) : (
-    <>{props.children}</>
-  );
-}
-
-function ManagedBuildStatus(props: {
-  busy: boolean;
-  managedBuild: AcpManagedBuildStatus;
-  refreshing: boolean;
-  onCheckForUpdates: () => void;
-  onUseNewestBuild?: () => void;
-}) {
-  const { managedBuild } = props;
-  const pinned = managedBuild.pinnedBehind === true;
-  const checkedAt = managedBuild.checkedAt;
-  // The machine-wide install record can be rewritten by another instance or
-  // track while this instance still selects a different runtime. Lead with
-  // that active tag, as the provider panel and detected path do, and keep the
-  // last check's install separate. A mismatch alone does not imply a pin.
-  const inUse = managedBuild.activeTag !== undefined;
-  const displayTag = managedBuild.activeTag ?? managedBuild.installedTag;
-  const installedTag = managedBuild.installedTag;
-  const state = inUse
-    ? [
-        "in use",
-        ...(pinned ? ["manual path override"] : []),
-        ...(installedTag
-          ? [installedTag === managedBuild.activeTag
-              ? "installed and verified"
-              : `last check installed ${installedTag}`]
-          : []),
-      ].join(" · ")
-    : "installed and verified · not in use, another Grok install is active";
-  return (
-    <div className="acp-build">
-      <p className="acp-build__line">
-        {displayTag ? (
-          <>
-            <span
-              className={`status-dot${inUse && !pinned ? " status-dot--ok" : " status-dot--warning"}`}
-              aria-hidden="true"
-            />
-            <span className="acp-build__tag">{displayTag}</span>
-            <span className="acp-build__state">
-              {state}
-              {checkedAt !== undefined
-                ? ` · checked ${acpRelativeTime(checkedAt)}`
-                : ""}
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="status-dot" aria-hidden="true" />
-            <span className="acp-build__state">
-              No verified build downloaded yet.
-            </span>
-          </>
-        )}
-      </p>
-      <div className="settings-inline-actions">
-        {pinned && props.onUseNewestBuild ? (
-          <button
-            className="button button--primary"
-            disabled={props.busy}
-            type="button"
-            onClick={props.onUseNewestBuild}
-          >
-            Use newest build
-          </button>
-        ) : null}
-        <button
-          className="button button--secondary"
-          disabled={props.busy}
-          type="button"
-          onClick={props.onCheckForUpdates}
-        >
-          {props.refreshing ? "Checking…" : "Check for updates"}
-        </button>
-        {displayTag ? (
-          <a
-            className="button button--ghost"
-            href={managedGrokReleaseUrl(
-              managedBuild.repository,
-              displayTag,
-            )}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Release notes
-          </a>
-        ) : null}
-      </div>
-    </div>
   );
 }
 

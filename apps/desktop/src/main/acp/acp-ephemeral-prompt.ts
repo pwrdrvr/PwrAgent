@@ -1,4 +1,9 @@
+import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
+import { readAcpClientInfo } from "./acp-client-info.js";
+import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
+import { AcpQuotaRpcError } from "./acp-quota-holds.js";
 
 /**
  * One prompt against an ACP agent on a transport the caller owns and closes:
@@ -14,6 +19,8 @@ import type { AcpJsonRpcTransport } from "./acp-client.js";
  * mode, so the caller's `sessionMeta` has to remove the tools themselves.
  */
 export type AcpEphemeralPromptRequest = {
+  signal?: AbortSignal;
+  allowPrompt?: (model?: string) => boolean;
   /** A directory the operator does not work in; agents key history by cwd. */
   cwd: string;
   prompt: string;
@@ -36,6 +43,7 @@ export type AcpEphemeralPromptRequest = {
 
 export type AcpEphemeralPromptResult = {
   text: string;
+  tokenUsage?: AcpTokenUsage;
   /** The model that answered, as the agent reported it. */
   model?: string;
   /** Requests the agent made of the client, all refused. */
@@ -64,8 +72,9 @@ const CLEANUP_REQUEST_TIMEOUT_MS = 5_000;
 
 export async function runAcpEphemeralPrompt(
   transport: AcpJsonRpcTransport,
-  request: AcpEphemeralPromptRequest,
+  request: AcpEphemeralPromptRequest & { backend: AcpBackendId },
 ): Promise<AcpEphemeralPromptResult> {
+  if (request.signal?.aborted) throw new AcpEphemeralPromptError("stopped", "The helper was cancelled.");
   if (!transport.onRequest) {
     // Without a request handler the agent's permission requests would go
     // unanswered by us, and the transport decides what that means.
@@ -77,8 +86,10 @@ export async function runAcpEphemeralPrompt(
   let sessionId: string | undefined;
   let closeSupported = false;
   let refusedRequests = 0;
+  let tokenUsage: AcpTokenUsage | undefined;
+  let usageModel: string | undefined;
   let collecting = false;
-  let text = "";
+  const reply = new AcpAssistantReply();
   // Set once the race is lost, so a late `session/new` goes no further.
   let abandoned = false;
   let sessionSettled: () => void = () => undefined;
@@ -89,6 +100,8 @@ export async function runAcpEphemeralPrompt(
   const failed = new Promise<never>((_resolve, reject) => {
     fail = reject;
   });
+  const abort = () => fail(new AcpEphemeralPromptError("stopped", "The helper was cancelled."));
+  request.signal?.addEventListener("abort", abort, { once: true });
   const unsubscribeRequest = transport.onRequest((method) => {
     refusedRequests += 1;
     if (method === "session/request_permission") {
@@ -102,6 +115,11 @@ export async function runAcpEphemeralPrompt(
       return;
     }
     const update = asRecord(params.update);
+    const envelope = update && readAcpUsageEnvelope(update);
+    if (envelope) {
+      tokenUsage = foldAcpTurnUsage(tokenUsage, envelope);
+      usageModel = envelope.model ?? usageModel;
+    }
     if (update?.sessionUpdate !== "agent_message_chunk") {
       return;
     }
@@ -109,8 +127,8 @@ export async function runAcpEphemeralPrompt(
     if (content?.type !== "text" || typeof content.text !== "string") {
       return;
     }
-    text += content.text;
-    if (text.length > request.maxOutputChars) {
+    reply.appendHelperChunk(update, content.text);
+    if (reply.text.length > request.maxOutputChars) {
       fail(new AcpEphemeralPromptError(
         "output_limit",
         `The answer passed ${request.maxOutputChars.toLocaleString("en-US")} characters.`,
@@ -133,7 +151,7 @@ export async function runAcpEphemeralPrompt(
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: "pwragent", title: "PwrAgent", version: "0.0.0" },
+      clientInfo: readAcpClientInfo(),
     }));
     closeSupported = asRecord(asRecord(asRecord(initialized?.agentCapabilities)
       ?.sessionCapabilities)?.close) !== undefined;
@@ -192,6 +210,9 @@ export async function runAcpEphemeralPrompt(
     if (abandoned) {
       throw new AcpEphemeralPromptError("protocol", "The run ended before the prompt.");
     }
+    if (request.allowPrompt?.(model) === false) {
+      throw new AcpEphemeralPromptError("stopped", "The helper provider was disabled.");
+    }
     collecting = true;
     const prompted = asRecord(await transport.request(
       "session/prompt",
@@ -206,9 +227,12 @@ export async function runAcpEphemeralPrompt(
         `The agent stopped the turn (${typeof stopReason === "string" ? stopReason : "no reason"}).`,
       );
     }
-    const reportedModel = asRecord(prompted?._meta)?.modelId;
+    const error = acpAssistantTextError(request.backend, reply.finalMessage);
+    if (error) throw error;
+    const reportedModel = asRecord(prompted?._meta)?.modelId ?? usageModel;
     return {
-      text: text.trim(),
+      text: reply.text.trim(),
+      ...(tokenUsage ? { tokenUsage } : {}),
       ...(typeof reportedModel === "string" && reportedModel
         ? { model: reportedModel }
         : model ? { model } : {}),
@@ -231,17 +255,18 @@ export async function runAcpEphemeralPrompt(
     if (
       sessionId
       && error instanceof AcpEphemeralPromptError
-      && (error.failure === "timeout" || error.failure === "output_limit")
+      && (error.failure === "timeout" || error.failure === "output_limit" || error.failure === "stopped")
     ) {
       await bounded(transport.notify?.("session/cancel", { sessionId }));
     }
-    throw error instanceof AcpEphemeralPromptError
-      ? error
-      : new AcpEphemeralPromptError(
-          "protocol",
-          error instanceof Error ? error.message : String(error),
-        );
+    if (
+      error instanceof AcpEphemeralPromptError
+      || error instanceof AcpQuotaRpcError
+      || error instanceof AcpAssistantTextError
+    ) throw error;
+    throw new AcpEphemeralPromptError("protocol", error instanceof Error ? error.message : String(error));
   } finally {
+    request.signal?.removeEventListener("abort", abort);
     clearTimeout(timer);
     collecting = false;
     unsubscribeNotification();

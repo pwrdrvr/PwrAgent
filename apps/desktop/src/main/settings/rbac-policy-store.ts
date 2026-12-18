@@ -455,7 +455,7 @@ function retireLegacyJsonPolicy(options?: RbacPolicyStoreOptions): void {
 // ---------------------------------------------------------------------------
 
 function sanitizeRole(value: unknown): RbacRoleDefinition | null {
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (typeof record.id !== "string" || record.id.length === 0) return null;
   if (typeof record.name !== "string") return null;
@@ -492,9 +492,9 @@ const BUCKET_KINDS: readonly RbacBucketKind[] = [
 ];
 
 function sanitizeSubject(value: unknown): RbacSubject | null {
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  if (typeof record.platform !== "string") return null;
+  if (typeof record.platform !== "string" || record.platform.length === 0) return null;
   const platform = record.platform as RbacSubject["platform"];
   if (record.kind === "actor") {
     if (typeof record.actorId !== "string" || record.actorId.length === 0) {
@@ -517,7 +517,7 @@ function sanitizeSubject(value: unknown): RbacSubject | null {
 }
 
 function sanitizeAttachment(value: unknown): RbacAttachment | null {
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const subject = sanitizeSubject(record.subject);
   if (!subject) return null;

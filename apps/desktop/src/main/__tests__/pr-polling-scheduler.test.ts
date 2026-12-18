@@ -188,6 +188,20 @@ describe("PrPollingScheduler", () => {
     expect(polledNumbers(h.fetched).sort()).toEqual([1, 2, 3]);
   });
 
+  it("carries persisted watch authority with an asynchronous target list", async () => {
+    const watched = { ...target(2, []), durableWatch: true as const };
+    const applyResults = vi.fn(async () => []);
+    const h = harness({ listTargets: async () => [target(1), watched], applyResults });
+    await h.scheduler.tick();
+    expect(polledNumbers(h.fetched)).toEqual([1, 2]);
+    expect(applyResults).toHaveBeenCalledWith(
+      [expect.objectContaining({ number: 1 }), expect.objectContaining({ number: 2 })],
+      h.now, undefined, new Set([watched.prKey]),
+    );
+    expect(assignTier({ target: { ...watched, threadKeys: ["codex:active"] },
+      focusedThreadKeys: new Set(), lastChangedAt: 0, lastInteractionAt: 0, now: 2 * ICEBOX_AFTER_MS })).toBe("cold");
+  });
+
   it("batches disparate repos into a single request", async () => {
     const targets = [
       { ...target(1), pr: pr({ number: 1, url: "https://github.com/a/one/pull/1" }) },
@@ -518,6 +532,53 @@ describe("PrPollingScheduler", () => {
 
     resolveFetch?.();
     await first;
+  });
+
+  it("reads PRs named by refreshNow together, ahead of their cadence, once", async () => {
+    // Continue After needs several PRs' CI status from one moment. Their
+    // regular cadences can leave every read minutes apart.
+    const h = harness({ listTargets: () => [target(1), target(2), target(3)] });
+    await h.scheduler.tick();
+    h.fetched.length = 0;
+    h.advance(30_000);
+
+    await h.scheduler.refreshNow([target(1).prKey, target(3).prKey]);
+    expect(h.fetched).toEqual([[expect.objectContaining({ number: 1 }), expect.objectContaining({ number: 3 })]]);
+
+    // The request is spent: the next pass keeps the normal cadence.
+    h.fetched.length = 0;
+    await h.scheduler.tick();
+    expect(h.fetched).toEqual([]);
+  });
+
+  it("keeps a refreshNow request through a pass that has no token for it", async () => {
+    let tokens = true;
+    const h = harness({ listTargets: () => [target(1), target(2)], tryTakeToken: () => tokens });
+    await h.scheduler.tick();
+    h.fetched.length = 0;
+    h.advance(30_000);
+
+    tokens = false;
+    await h.scheduler.refreshNow([target(2).prKey]);
+    expect(h.fetched).toEqual([]);
+
+    // The next pass with budget still reads it ahead of its cadence.
+    tokens = true;
+    h.advance(15_000);
+    await h.scheduler.tick();
+    expect(polledNumbers(h.fetched)).toEqual([2]);
+  });
+
+  it("reads an iceboxed PR when refreshNow names it", async () => {
+    const h = harness({ listTargets: () => [target(1)] });
+    await h.scheduler.tick();
+    h.advance(ICEBOX_AFTER_MS + 60_000);
+    h.fetched.length = 0;
+    await h.scheduler.tick();
+    expect(h.fetched).toEqual([]);
+
+    await h.scheduler.refreshNow([target(1).prKey]);
+    expect(polledNumbers(h.fetched)).toEqual([1]);
   });
 
   it("stops polling once started and then stopped", async () => {

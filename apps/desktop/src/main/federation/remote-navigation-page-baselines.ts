@@ -1,40 +1,95 @@
-import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
-import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
+import { deserialize, serialize } from "node:v8";
+import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
+import type { NavigationQueryPage, NavigationQueryRequest, FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
+import { expandOwnerPage, hasNavigationPageRows, ownerPageKey } from "./federation-navigation-page-deltas";
+
+type Baseline = { page: NavigationQueryPage; token?: string };
+type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
+
+function acknowledgesCompletePage(wire: FederationNavigationPageResult, previous: NavigationQueryPage): boolean {
+  return wire.unchanged === true && !wire.ownerPagePatch && !wire.remoteOwner && !wire.windowPagePatch && !wire.windowProjectProof
+    && !wire.rangeUnchanged && wire.complete && !wire.nextCursor
+    && hasNavigationPageRows(wire) && !wire.entries.length && !wire.directories?.length && !wire.modelGroups?.length
+    && wire.protocol === 2 && wire.queryKey === previous.queryKey && wire.countsRevision === previous.countsRevision
+    && wire.coverage?.state === "complete";
+}
 
 /** Owner-only baselines. Viewer overlays are reapplied after every owner read.
  * Never treat a renderer revision as proof of the cached owner's contents.
  */
 export class RemoteNavigationPageBaselines {
-  private readonly entries = new Map<string, { page: NavigationQueryPage; bytes: number }>();
-  constructor(private readonly maxBytes = 8 * 1024 * 1024, private readonly maxEntries = 64) {}
+  private readonly entries: NavigationBaselineLruCache;
+  private readonly recency = new Map<string, string>();
+  /** Shared only while reads for this key overlap. Evicting a page cannot erase their acceptance order. */
+  private readonly pending = new Map<string, { active: number; issued: number; accepted: number }>();
 
-  async read(request: NavigationQueryRequest, load: (request: NavigationQueryRequest) => Promise<NavigationQueryPage>): Promise<NavigationQueryPage> {
-    const key = JSON.stringify([request.federationTarget, navigationQueryKey(request), request.pageSize]);
-    const eligible = !request.cursor && !request.anchor && !request.retainedRange;
-    const baseline = eligible ? this.entries.get(key) : undefined;
-    const page = await load({ ...request, completeBaselineRevision: baseline?.page.countsRevision,
-      // A range acknowledgment also omits directory disclosure. Only locally
-      // retained owner pages can be expanded before applying viewer overlays.
-      retainedRange: undefined });
-    if (page.unchanged || page.rangeUnchanged) {
-      if (!baseline || page.rangeUnchanged || !page.complete || page.nextCursor || page.entries.length
-        || page.directories?.length || page.modelGroups?.length || page.protocol !== 2
-        || page.queryKey !== baseline.page.queryKey || page.countsRevision !== baseline.page.countsRevision
-        || page.coverage.state !== "complete") throw new Error("Remote navigation returned an invalid owner baseline.");
-      return { ...baseline.page, ownerEpoch: page.ownerEpoch, generation: page.generation,
-        coverage: page.coverage, unchanged: false };
-    }
-    if (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete") {
-      const bytes = Buffer.byteLength(JSON.stringify(page));
-      this.entries.delete(key);
-      if (bytes <= this.maxBytes) this.entries.set(key, { page, bytes });
-      let retainedBytes = [...this.entries.values()].reduce((sum, value) => sum + value.bytes, 0);
-      for (const [oldKey, old] of this.entries) {
-        if (retainedBytes <= this.maxBytes && this.entries.size <= this.maxEntries) break;
-        this.entries.delete(oldKey);
-        retainedBytes -= old.bytes;
+  constructor(maxBytes = baselineByteLimit, private readonly maxEntries = 64) {
+    this.entries = new NavigationBaselineLruCache(maxBytes, 2 * 1024 * 1024);
+  }
+
+  async read(request: NavigationQueryRequest, load: Load, negotiated = false): Promise<NavigationQueryPage> {
+    const { ownerPageBase: _peer, windowPageBase: _window, windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
+      ...ownerRequest } = request as FederationNavigationPageRequest;
+    const target = request.federationTarget;
+    const peer = target?.scope === "remote" ? target.instanceId : "";
+    const key = ownerPageKey(peer, ownerRequest);
+    const bytes = this.entries.get(peer, key);
+    const prior: Baseline | undefined = bytes && deserialize(bytes);
+    this.recency.delete(key);
+    if (prior) this.recency.set(key, peer);
+    const eligible = !request.cursor && !request.anchor && !retainedRange;
+    const revisionBase = eligible && !prior?.token ? prior?.page : undefined;
+    const pending = this.pending.get(key) ?? { active: 0, issued: 0, accepted: 0 };
+    this.pending.set(key, pending);
+    pending.active++;
+    const acceptedAtStart = pending.accepted;
+    const sequence = ++pending.issued;
+    try {
+      let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
+        ...(negotiated ? { ownerPageBase: prior?.token ?? "" } : {}) });
+      let page: NavigationQueryPage | undefined;
+      if (wire?.unchanged || wire?.rangeUnchanged) {
+        if (revisionBase && acknowledgesCompletePage(wire, revisionBase)
+          && (!negotiated || wire.ownerEpoch === revisionBase.ownerEpoch)) {
+          page = { ...revisionBase, ownerEpoch: wire.ownerEpoch, generation: wire.generation, coverage: wire.coverage, unchanged: false };
+        } else if (!negotiated) {
+          throw new Error("Remote navigation returned an invalid owner baseline.");
+        }
+      } else if (negotiated || !wire?.ownerPagePatch) {
+        page = expandOwnerPage(wire, negotiated ? prior : undefined);
       }
+      if (!page) {
+        wire = await load(negotiated ? { ...ownerRequest, ownerPageBase: "" } : ownerRequest);
+        page = negotiated || !wire?.ownerPagePatch ? expandOwnerPage(wire) : undefined;
+        if (!page) throw new Error("Remote navigation did not return a fresh owner page.");
+      }
+      if (sequence > pending.accepted) {
+        const superseded = pending.accepted !== acceptedAtStart;
+        pending.accepted = sequence;
+        const token = wire.ownerPagePatch?.token;
+        if (token || (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete")) {
+          // A compact revision acknowledgment can keep the already charged rows.
+          if (!wire.unchanged || superseded || !this.entries.get(peer, key, 0)) {
+            const baseline = { page, token };
+            this.recency.delete(key);
+            this.entries.delete(peer, key);
+            if (this.maxEntries > 0 && this.entries.set(peer, key, serialize(baseline))) {
+              this.recency.set(key, peer);
+              if (this.recency.size > this.maxEntries) {
+                const [oldest, scope] = this.recency.entries().next().value!;
+                this.entries.delete(scope, oldest);
+                this.recency.delete(oldest);
+              }
+            }
+          }
+        } else if (negotiated) {
+          this.entries.delete(peer, key);
+          this.recency.delete(key);
+        }
+      }
+      return page;
+    } finally {
+      if (--pending.active === 0) this.pending.delete(key);
     }
-    return page;
   }
 }

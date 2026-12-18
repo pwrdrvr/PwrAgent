@@ -21,7 +21,9 @@ export type QuitConfirmationDialogResult =
   | "countdown-expired"
   | "work-completed"
   /** The operator chose Quiet & Continue After Restart, and it ran. */
-  | "quiet-restart";
+  | "quiet-restart"
+  /** The operator chose Move Work to Another Machine: no quit; that dialog opens instead. */
+  | "move-work";
 
 /** One row in the dialog's "still running" list. */
 export type { QuitBlockerItem } from "../../shared/quit-blockers";
@@ -35,6 +37,7 @@ export type QuitConfirmationDialogOptions = {
   terminalSessionCount: number;
   actionRunCount?: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items?: QuitBlockerItem[];
   refresh?: () => Promise<QuitConfirmationDialogSnapshot>;
   /**
@@ -42,6 +45,11 @@ export type QuitConfirmationDialogOptions = {
    * true once the work is quiet and the quit may proceed, false to stay open.
    */
   quietRestart?: () => Promise<boolean>;
+  /**
+   * Offers Move Work to Another Machine. Choosing it closes this dialog
+   * without quitting and calls this to open that one.
+   */
+  moveWork?: () => void;
 };
 
 export type QuitConfirmationDialogSnapshot = QuitBlockerQueueSnapshot;
@@ -101,7 +109,7 @@ export const QUIT_DIALOG_PALETTES: Record<"dark" | "light", QuitDialogPalette> =
     sidebar: "#f7f4ef",
     surface: "#ffffff",
     rowActive: "#fff5e9",
-    panelHover: "#f4f0e8",
+    panelHover: "#f2eee6",
     border: "rgba(0, 0, 0, 0.08)",
     textPrimary: "#1a1612",
     textSecondary: "#524a40",
@@ -112,9 +120,9 @@ export const QUIT_DIALOG_PALETTES: Record<"dark" | "light", QuitDialogPalette> =
     // colors, and each is at its AA-clearing value: against the darkest
     // background each can land on they measure 4.55:1, 4.57:1, and 4.64:1
     // against the 4.5:1 floor.
-    textMuted: "#736c64",
-    accent: "#b74c00",
-    accentBright: "#994c00",
+    textMuted: "#716a62",
+    accent: "#b54a00",
+    accentBright: "#984b00",
     buttonText: "#ffffff",
     danger: "#8a1f12",
     dangerText: "#8a1f12",
@@ -152,17 +160,17 @@ export const COLOR_THEME_QUIT_DIALOG_PALETTES: Record<
     sidebar: "#e6e9ef",
     surface: "#f7f8fa",
     rowActive: "#f1e3de",
-    panelHover: "#e4e7ed",
+    panelHover: "#dfe3ea",
     border: "rgba(52, 54, 72, 0.09)",
     textPrimary: "#343648",
     textSecondary: "#454756",
-    textMuted: "#545666",
-    accent: "#983801",
-    accentBright: "#8e3401",
+    textMuted: "#515363",
+    accent: "#953500",
+    accentBright: "#8b3100",
     accentFill: "#fe640b",
     buttonText: "#11111b",
     danger: "#d20f39",
-    dangerText: "#86001f",
+    dangerText: "#82001c",
   },
   "solarized-dark": {
     bg: "#002b36",
@@ -426,6 +434,8 @@ function raiseQuitDialog(active: ActiveQuitDialog): void {
 export async function showQuitConfirmationDialog(
   options: QuitConfirmationDialogOptions,
 ): Promise<QuitConfirmationDialogResult> {
+  const startedAt = performance.now();
+  let shownAt: number | undefined;
   const token = `${Date.now()}-${Math.random()
     .toString(36)
     .slice(2)}`;
@@ -451,9 +461,11 @@ export async function showQuitConfirmationDialog(
     estimateQuitDialogHeight({
       ...options,
       quietRestartAvailable: Boolean(options.quietRestart),
+      moveWorkAvailable: Boolean(options.moveWork),
       automationRunCount: options.automationRunCount ?? 0,
       actionRunCount: options.actionRunCount ?? 0,
       archiveCleanupCount: options.archiveCleanupCount ?? 0,
+      evacuationRunning: Boolean(options.evacuationRunning),
       items,
     }),
     quitDialogHeightCap(resolveQuitDialogPlacement(parent).area.height),
@@ -479,6 +491,7 @@ export async function showQuitConfirmationDialog(
     // bar that otherwise rendered inside the window on Windows (which had stolen
     // ~20px and forced a vertical scrollbar).
     frame: false,
+    ...(process.platform === "linux" ? { roundedCorners: false } : {}),
     // Pre-tint to the themed surface so we don't flash a white window before
     // the data: HTML paints.
     backgroundColor: palette.bg,
@@ -515,13 +528,15 @@ export async function showQuitConfirmationDialog(
       + (options.automationRunCount ?? 0)
       + options.terminalSessionCount
       + (options.actionRunCount ?? 0)
-      + (options.archiveCleanupCount ?? 0);
+      + (options.archiveCleanupCount ?? 0)
+      + (options.evacuationRunning ? 1 : 0);
     let lastRefreshSignature = JSON.stringify({
       inProgressThreadCount: options.inProgressThreadCount,
       automationRunCount: options.automationRunCount ?? 0,
       terminalSessionCount: options.terminalSessionCount,
       actionRunCount: options.actionRunCount ?? 0,
       archiveCleanupCount: options.archiveCleanupCount ?? 0,
+      evacuationRunning: Boolean(options.evacuationRunning),
       items,
     });
     let latestSnapshot: QuitConfirmationDialogSnapshot = {
@@ -530,12 +545,24 @@ export async function showQuitConfirmationDialog(
       terminalSessionCount: options.terminalSessionCount,
       actionRunCount: options.actionRunCount ?? 0,
       archiveCleanupCount: options.archiveCleanupCount ?? 0,
+      ...(options.evacuationRunning ? { evacuationRunning: true } : {}),
       items,
     };
 
     const finish = (result: QuitConfirmationDialogResult): void => {
       if (settled) return;
       settled = true;
+      try {
+        quitDialogLog.info("quit dialog resolved", {
+          result,
+          ...(shownAt !== undefined ? {
+            timeToShowMs: Math.round(shownAt - startedAt),
+            visibleMs: Math.round(performance.now() - shownAt),
+          } : { shown: false }),
+        });
+      } catch {
+        // A diagnostic failure must not strand a settled quit decision.
+      }
       if (hardCeiling) clearTimeout(hardCeiling);
       if (refreshTimer) clearInterval(refreshTimer);
       if (completionTimer) clearTimeout(completionTimer);
@@ -653,6 +680,12 @@ export async function showQuitConfirmationDialog(
         return;
       }
 
+      if (action === "move-work" && options.moveWork) {
+        finish("move-work");
+        options.moveWork();
+        return;
+      }
+
       if (action === "wait-for-work") {
         options.onCountdownChanged?.(null);
         waitForWork = true;
@@ -729,8 +762,10 @@ export async function showQuitConfirmationDialog(
         terminalSessionCount: options.terminalSessionCount,
         actionRunCount: options.actionRunCount ?? 0,
         archiveCleanupCount: options.archiveCleanupCount ?? 0,
+        evacuationRunning: Boolean(options.evacuationRunning),
         items,
         quietRestartAvailable: Boolean(options.quietRestart),
+        moveWorkAvailable: Boolean(options.moveWork),
         navigationPrefix,
         colorScheme,
         palette,
@@ -755,6 +790,7 @@ export async function showQuitConfirmationDialog(
     window.once("ready-to-show", () => {
       active.ready = true;
       raiseQuitDialog(active);
+      shownAt = performance.now();
       if (options.refresh) {
         void refreshDialog();
         refreshTimer = setInterval(
@@ -844,6 +880,8 @@ const DIALOG_CHROME_HEIGHT =
   + 4; // rounding slack: an underestimate would scroll the middle region
 /** The quit group's own row, once Quiet & Continue After Restart wraps it. */
 const DIALOG_QUIET_RESTART_HEIGHT = 34 + 8;
+/** Move Work to Another Machine's own row above the others. */
+const DIALOG_MOVE_WORK_HEIGHT = 34 + 8;
 const DIALOG_TEXT_LINE_HEIGHT = 20;
 const DIALOG_PARAGRAPH_GAP = 12;
 /** 14px text across the 412px column. */
@@ -866,7 +904,8 @@ export function estimateQuitDialogHeight(
     + (copy.peerText ? estimateParagraphHeight(copy.peerText) : 0)
     + estimateParagraphHeight(copy.countText)
     + estimateParagraphHeight(copy.impactText)
-    + (copy.quietRestart ? DIALOG_QUIET_RESTART_HEIGHT : 0);
+    + (copy.quietRestart ? DIALOG_QUIET_RESTART_HEIGHT : 0)
+    + (options.moveWorkAvailable && !copy.peerOnly ? DIALOG_MOVE_WORK_HEIGHT : 0);
   if (options.items.length > 0) {
     const groups = QUIT_ITEM_GROUPS.filter((group) =>
       options.items.some((item) => item.kind === group.kind));
@@ -994,8 +1033,11 @@ type QuitDialogCopyOptions = {
   terminalSessionCount: number;
   actionRunCount: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items: QuitBlockerItem[];
   quietRestartAvailable?: boolean;
+  /** Move Work to Another Machine is offered: a federation peer can take this machine's threads. */
+  moveWorkAvailable?: boolean;
 };
 
 /**
@@ -1024,7 +1066,8 @@ function quitDialogCopy(options: QuitDialogCopyOptions): {
     && (options.automationRunCount ?? 0) === 0
     && options.terminalSessionCount === 0
     && options.actionRunCount === 0
-    && (options.archiveCleanupCount ?? 0) === 0;
+    && (options.archiveCleanupCount ?? 0) === 0
+    && !options.evacuationRunning;
   const peerCount = options.federationPeerCount ?? 0;
   const peerText = peerCount
     ? `${peerCount} connected peer${peerCount === 1 ? "" : "s"} will lose access through this instance. Peers that support shutdown notices have been notified.`
@@ -1035,6 +1078,7 @@ function quitDialogCopy(options: QuitDialogCopyOptions): {
     terminalSessionCount: options.terminalSessionCount,
     actionRunCount: options.actionRunCount,
     archiveCleanupCount: options.archiveCleanupCount ?? 0,
+    evacuationRunning: Boolean(options.evacuationRunning),
   });
   const impactText = peerOnly ? "Work on other machines may continue after this instance disconnects." : describeQuitImpact({
     inProgressThreadCount: options.inProgressThreadCount,
@@ -1042,6 +1086,7 @@ function quitDialogCopy(options: QuitDialogCopyOptions): {
     terminalSessionCount: options.terminalSessionCount,
     actionRunCount: options.actionRunCount,
     archiveCleanupCount: options.archiveCleanupCount ?? 0,
+    evacuationRunning: Boolean(options.evacuationRunning),
     hasItems: options.items.length > 0,
   });
   const quietRestart = quietRestartApplies(options);
@@ -1334,6 +1379,10 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
       .actions__group--quit:has(> #quiet-restart:not([hidden])) {
         flex: 1 0 100%;
       }
+      .actions__group--move {
+        flex: 1 0 100%;
+        justify-content: flex-end;
+      }
       .actions__group--quit > .help {
         margin-right: auto;
       }
@@ -1493,6 +1542,7 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
       <footer class="footer">
         <p class="countdown" id="countdown"></p>
         <div class="actions">
+          ${options.moveWorkAvailable && !peerOnly ? '<div class="actions__group actions__group--move"><button id="move-work" class="secondary" type="button">Move Work to Another Machine…</button></div>' : ""}
           ${peerOnly ? "" : '<button id="wait" class="secondary" type="button">Wait for Work</button>'}
           <div class="actions__group actions__group--quit">
             ${quietRestartWired ? `<button id="quiet-help-toggle" class="help" type="button" aria-label="About Quiet &amp; Continue After Restart" aria-expanded="false" aria-controls="quiet-help"${quietRestart ? "" : " hidden"}>?</button>
@@ -1665,6 +1715,10 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
         send("wait-for-work");
       });
       quitButton.addEventListener("click", () => send("manual-confirm"));
+      document.getElementById("move-work")?.addEventListener("click", () => {
+        cancelCountdown();
+        send("move-work");
+      });
       quietButton?.addEventListener("click", () => {
         if (!quietApplies) return;
         cancelCountdown();
@@ -1725,13 +1779,15 @@ export function buildQuitDialogUpdatePayload(
     terminalSessionCount: snapshot.terminalSessionCount,
     actionRunCount: snapshot.actionRunCount,
     archiveCleanupCount: snapshot.archiveCleanupCount ?? 0,
+    evacuationRunning: Boolean(snapshot.evacuationRunning),
   };
   const totalCount =
     counts.inProgressThreadCount
     + counts.automationRunCount
     + counts.terminalSessionCount
     + counts.actionRunCount
-    + counts.archiveCleanupCount;
+    + counts.archiveCleanupCount
+    + (counts.evacuationRunning ? 1 : 0);
   return {
     countText:
       totalCount === 0
@@ -1769,6 +1825,7 @@ function describeQuitBlockers(options: {
   terminalSessionCount: number;
   actionRunCount: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
 }): string {
   const parts: string[] = [];
   if (options.inProgressThreadCount === 1) {
@@ -1795,6 +1852,9 @@ function describeQuitBlockers(options: {
     const count = options.archiveCleanupCount!;
     parts.push(`${count} worktree ${count === 1 ? "cleanup is" : "cleanups are"} pending`);
   }
+  if (options.evacuationRunning) {
+    parts.push("1 move to another machine is in progress");
+  }
   if (parts.length === 0) {
     return "PwrAgent is ready to quit.";
   }
@@ -1811,6 +1871,7 @@ function describeQuitImpact(options: {
   terminalSessionCount: number;
   actionRunCount: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   hasItems: boolean;
 }): string {
   const consequences: string[] = [];
@@ -1828,6 +1889,9 @@ function describeQuitImpact(options: {
   }
   if ((options.archiveCleanupCount ?? 0) > 0) {
     consequences.push("unfinished worktree cleanups will be saved and resumed at the next start");
+  }
+  if (options.evacuationRunning) {
+    consequences.push("threads still moving to another machine will be interrupted");
   }
   if (consequences.length === 0) {
     return "Nothing is running.";

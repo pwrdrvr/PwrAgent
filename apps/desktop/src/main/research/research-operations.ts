@@ -25,13 +25,13 @@ import type {
   ResearchHarnessRequest,
   ResearchHarnessStatus,
 } from "@pwragent/shared/research-harness";
-import { researchToolsOffered, researchToolSurface } from "../agent-tools/pwragent-research-agent-tools";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getMainLogger } from "../log";
 import {
   getResearchHarnessService,
   getResearchService,
   listResearchMathosSwarms,
+  researchHarnessModelKeyStored,
   researchHarnessPlatformKeyStored,
   researchHarnessStatus,
 } from "./research-runtime";
@@ -135,15 +135,14 @@ export const localResearchOperations = {
     return getResearchService().readItem(request.runId, request.command.itemId, actor);
   },
 
-  prepare(request: PrepareResearchRequest): { intentId: string } {
+  async prepare(request: PrepareResearchRequest): Promise<{ intentId: string }> {
     validateResearchThread(request);
-    // The coordinator must be offered research_start, or the request would only expire.
-    const settings = getDesktopSettingsService();
-    if (!researchToolsOffered(researchToolSurface(request.backend), {
-      enabled: true,
-      codexToolDiscovery: () => settings.resolveCodexToolDiscovery?.() !== false,
-    })) {
-      throw new Error("Codex threads need Codex Tool Discovery to start research. Turn it on in Settings → Experimental.");
+    if (request.backend === "codex") {
+      const canStart = await getDesktopBackendRegistry().canStartCodexResearch(request.threadId);
+      requireResearchEnabled();
+      if (!canStart) {
+        throw new Error("This thread's Codex tool catalog cannot start Research. Start a new Codex thread with Research enabled.");
+      }
     }
     return getResearchService().prepare(request);
   },
@@ -179,7 +178,12 @@ export const localResearchOperations = {
 
   async harnessStatus(request: ResearchThread): Promise<ResearchHarnessStatus> {
     validateResearchThread(request);
-    return researchHarnessStatus(await harnessWorkspace(request), process.env, await researchHarnessPlatformKeyStored());
+    const [workspace, platformKeyStored, modelKeyStored] = await Promise.all([
+      harnessWorkspace(request),
+      researchHarnessPlatformKeyStored(),
+      researchHarnessModelKeyStored(),
+    ]);
+    return researchHarnessStatus(workspace, process.env, platformKeyStored, modelKeyStored);
   },
 
   async harnessCheck(request: ResearchThread): Promise<ResearchHarnessCheck> {

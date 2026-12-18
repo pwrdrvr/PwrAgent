@@ -22,11 +22,24 @@ export const ACP_AGENT_ELICITATION_META_KEY = "pwragent_acp_agent_elicitation";
 
 type PurposeInput = Pick<
   AppServerMcpElicitationRequestNotification["params"],
-  "mode" | "serverName" | "_meta" | "requestedSchema"
->;
+  "serverName" | "_meta" | "requestedSchema"
+> & {
+  mode: string;
+};
+
+/** Normalize Codex's `openai/form` and `openaiForm` mode aliases to `"form"`. */
+export function normalizeMcpElicitationMode(mode: unknown): "form" | "url" | undefined {
+  if (mode === "url") {
+    return "url";
+  }
+  if (mode === "form" || mode === "openai/form" || mode === "openaiForm") {
+    return "form";
+  }
+  return undefined;
+}
 
 export function mcpElicitationPurpose(params: PurposeInput): McpElicitationPurpose {
-  if (params.mode === "url") {
+  if (normalizeMcpElicitationMode(params.mode) === "url") {
     return "url";
   }
   const properties = params.requestedSchema?.properties;
@@ -40,6 +53,20 @@ export function mcpElicitationPurpose(params: PurposeInput): McpElicitationPurpo
 function isMcpToolApprovalMeta(serverName: string, meta: Record<string, unknown> | null | undefined): boolean {
   return meta?.codex_approval_kind === "mcp_tool_call"
     || meta?.pwragent_approval_kind === "mcp_tool_call"
+    || (serverName === "cua_repl" && meta?.connector_id === "computer-use")
     || ((serverName === "browser" || serverName === "browser-use")
       && typeof meta?.origin === "string" && meta.origin.trim().length > 0);
+}
+
+type ElicitationIdentity = {
+  serverName?: unknown;
+  elicitationId?: unknown;
+  requestId?: unknown;
+};
+
+/** A server owns its URL elicitation IDs. Older unscoped notifications also use the request ID. */
+export function matchesMcpElicitationCompletion(pending: ElicitationIdentity, complete: ElicitationIdentity): boolean {
+  const sameElicitation = typeof complete.elicitationId === "string" && pending.elicitationId === complete.elicitationId;
+  if (complete.serverName !== undefined) return pending.serverName === complete.serverName && sameElicitation;
+  return sameElicitation || (typeof complete.requestId === "string" && pending.requestId === complete.requestId);
 }

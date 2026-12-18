@@ -647,4 +647,61 @@ describe("PlanLimitStore", () => {
     store.forget("codex");
     expect(store.limits("codex")).toBeUndefined();
   });
+
+  it("does not ping-pong persisted changes between Claude probes and stream readings at identical integer percentages", () => {
+    const now = Date.parse("2026-11-18T14:00:00Z");
+    const resetSec = Math.floor((now + 4 * hour) / 1_000);
+    const resetIso = new Date(resetSec * 1_000).toISOString();
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 100 }),
+      fc.constantFrom("five_hour" as const, "seven_day" as const),
+      (percent, key) => {
+        const { store } = storeAt(now);
+        const probe = claudeRateLimits({
+          rate_limits_available: true,
+          rate_limits: { [key]: { utilization: percent, resets_at: resetIso } },
+        } as unknown as SDKControlGetUsageResponse);
+        const stream = claudeStreamRateLimits({
+          status: "allowed",
+          rateLimitType: key,
+          utilization: percent / 100,
+          resetsAt: resetSec,
+        });
+        expect(claude(store, probe, true)).toBe(true);
+        // Alternating unchanged stream and probe readings must be strict no-ops.
+        expect(claude(store, stream)).toBe(false);
+        expect(claude(store, probe, true)).toBe(false);
+        expect(claude(store, stream)).toBe(false);
+      },
+    ));
+  });
+
+  it("does not block restore after a no-op empty setAccount call", () => {
+    const now = Date.parse("2026-11-18T14:00:00Z");
+    const { store } = storeAt(now);
+    expect(store.setAccount("claude", {})).toBe(false);
+    const restored = store.restore("claude", {
+      limits: [{ name: "Weekly limit", limitId: "seven_day", usedPercent: 25, resetAt: now + hour }],
+      observedAt: now - 1_000,
+      resetToleranceMs: CLAUDE_RESET_TOLERANCE_MS,
+    });
+    expect(restored).toBe(true);
+    expect(store.limits("claude")).toHaveLength(1);
+  });
+
+  it("clears observedAt when the last held limit window expires", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const now = Date.parse("2026-11-18T14:00:00Z");
+    vi.setSystemTime(now);
+    const store = new PlanLimitStore();
+    store.record("codex", {
+      limits: [{ name: "5h limit", limitId: "codex", windowKey: "primary", usedPercent: 50, resetAt: now + 500 }],
+      dated: true,
+    });
+    expect(store.snapshot("codex")?.observedAt).toBe(now);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(store.snapshot("codex")?.limits).toEqual([]);
+    expect(store.snapshot("codex")?.observedAt).toBeUndefined();
+    store.close();
+  });
 });

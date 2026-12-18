@@ -10,7 +10,8 @@ import {
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
-import { RecentsList, readPinnedGroupCounts } from "../RecentsList";
+import { RecentsList, describeThreadSectionHeader, readPinnedGroupCounts } from "../RecentsList";
+import { AttentionTurnReadouts } from "../AttentionSignals";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type { PendingLaunchpadCreation } from "../../../lib/useThreadNavigation";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
@@ -84,7 +85,7 @@ function pinnedGroup(): HTMLElement | null {
 }
 
 function groupHeader(): HTMLElement {
-  return screen.getByRole("button", { name: /^Pinned,/ });
+  return screen.getByRole("button", { name: /^Pinned \d/ });
 }
 
 function titlesIn(container: HTMLElement): string[] {
@@ -117,7 +118,7 @@ describe("Pinned group", () => {
     for (const title of population.map((entry) => entry.title)) {
       expect(screen.getAllByRole("button", { name: new RegExp(`^${title}`) })).toHaveLength(1);
     }
-    expect(groupHeader()).toHaveAccessibleName("Pinned, 3 threads");
+    expect(groupHeader()).toHaveAccessibleName("Pinned 3, 3 threads");
     expect(groupHeader()).toHaveAttribute("aria-expanded", "true");
   });
 
@@ -187,7 +188,7 @@ describe("Pinned group", () => {
   it.each(["recents", "inbox"] as const)("draws no group in %s without pins", (browseMode) => {
     renderRecents({ browseMode, threads: population.map((entry) => ({ ...entry, pinnedRank: undefined })) });
     expect(pinnedGroup()).toBeNull();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(listTitles()).toEqual(population.map((entry) => entry.title));
   });
 
@@ -216,7 +217,7 @@ describe("Pinned group", () => {
       onReorderThreadPins: async () => undefined, onSetThreadPin: async () => undefined });
 
     expect(pinnedGroup()).toBeNull();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(listTitles()).toEqual(population.map((entry) => entry.title));
     // No visible pin order, so no pin-order controls either.
     const docs = screen.getByRole("button", { name: /^Docs IA migration/ });
@@ -270,7 +271,7 @@ describe("Pinned group", () => {
     expect(active).toHaveAttribute("data-zero", "true");
     expect(review).toHaveAttribute("data-attention-review-count", "0");
     expect(review).toHaveAttribute("data-zero", "true");
-    expect(header).toHaveAccessibleName("Pinned, 3 threads, 0 active threads, 0 unread");
+    expect(header).toHaveAccessibleName("Pinned 0 0 3, 0 active threads, 0 unread, 3 threads");
   });
 
   it("counts running and unread work inside the collapsed group only", () => {
@@ -288,7 +289,7 @@ describe("Pinned group", () => {
     expect(header.querySelector("[data-attention-active-count]")).toHaveAttribute("data-attention-active-count", "1");
     expect(header.querySelector("[data-attention-active-count]")).not.toHaveAttribute("data-zero");
     expect(header.querySelector("[data-attention-review-count]")).toHaveAttribute("data-attention-review-count", "1");
-    expect(header).toHaveAccessibleName("Pinned, 3 threads, 1 active thread, 1 unread");
+    expect(header).toHaveAccessibleName("Pinned 1 1 3, 1 active thread, 1 unread, 3 threads");
   });
 
   it("opens a closed group to reveal a pinned selection, and only then", () => {
@@ -572,7 +573,7 @@ describe("Pinned group before its pages are read again", () => {
 });
 
 describe("The list's section under the Pinned group", () => {
-  const recentsHeader = () => screen.getByRole("button", { name: /^Created,/ });
+  const recentsHeader = () => screen.getByRole("button", { name: /^Created \d/ });
   const rerenderRecents = (view: ReturnType<typeof renderRecents>, props: Partial<ComponentProps<typeof Sidebar>>) =>
     view.rerender(
       <Sidebar
@@ -592,20 +593,20 @@ describe("The list's section under the Pinned group", () => {
   it("is headed by its lens tab's name in Updated too", () => {
     renderRecents({ browseMode: "inbox" });
 
-    expect(screen.getByRole("button", { name: /^Updated,/ })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.queryByRole("button", { name: /^Created,/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Updated \d/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("button", { name: /^Created \d/ })).toBeNull();
   });
 
   it("draws no list header while pins are not on top", () => {
     renderRecents({ pinnedThreadsOnTop: false });
 
-    expect(screen.queryByRole("button", { name: /^Created,/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Created \d/ })).toBeNull();
   });
 
   it("heads the list under the Pinned group with its own collapsible header", () => {
     renderRecents();
 
-    expect(recentsHeader()).toHaveAccessibleName("Created, 3 threads");
+    expect(recentsHeader()).toHaveAccessibleName("Created 3, 3 threads");
     expect(recentsHeader()).toHaveAttribute("aria-expanded", "true");
     expect(listTitles()).toEqual([
       "Dark-mode chart tokens",
@@ -619,7 +620,7 @@ describe("The list's section under the Pinned group", () => {
     fireEvent.click(recentsHeader());
 
     expect(recentsHeader()).toHaveAttribute("aria-expanded", "false");
-    expect(recentsHeader()).toHaveAccessibleName("Created, 3 threads, 0 active threads, 0 unread");
+    expect(recentsHeader()).toHaveAccessibleName("Created 0 0 3, 0 active threads, 0 unread, 3 threads");
     expect(listTitles()).toEqual([]);
     expect(titlesIn(pinnedGroup()!)).toEqual([
       "Release manager",
@@ -643,7 +644,7 @@ describe("The list's section under the Pinned group", () => {
   it("draws no list header without a pin, so the lens never folds blank", () => {
     renderRecents({ threads: [chartTokens, glossary, flakyFixture] });
 
-    expect(screen.queryByRole("button", { name: /^Created,/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Created \d/ })).toBeNull();
     expect(listTitles()).toHaveLength(3);
   });
 
@@ -697,11 +698,11 @@ describe("The list's section under the Pinned group", () => {
         : { ...entry, pinnedRank: undefined }));
       const unpinned = threads.filter((entry) => entry.pinnedRank === undefined).length;
       renderRecents({ threads });
-      const header = screen.queryByRole("button", { name: /^Created,/ });
+      const header = screen.queryByRole("button", { name: /^Created \d/ });
       if (unpinned === 0) {
         expect(header, `mask ${mask}`).toBeNull();
       } else {
-        expect(header, `mask ${mask}`).toHaveAccessibleName(`Created, ${unpinned} thread${unpinned === 1 ? "" : "s"}`);
+        expect(header, `mask ${mask}`).toHaveAccessibleName(`Created ${unpinned}, ${unpinned} thread${unpinned === 1 ? "" : "s"}`);
       }
       cleanup();
     }
@@ -751,7 +752,7 @@ describe("The list's fold against a model", () => {
         const view = render(draw(threads, loading));
         try {
           for (const step of steps) {
-            const header = () => screen.queryByRole("button", { name: /^Created,/ });
+            const header = () => screen.queryByRole("button", { name: /^Created \d/ });
             if (step === "toggle") {
               if (!header()) continue;
               fireEvent.click(header()!);
@@ -782,5 +783,104 @@ describe("The list's fold against a model", () => {
       numRuns: 30,
       examples: [[["toggle", "unpinAll", "pinOne"]], [["toggle", "reload", "settle"]]],
     });
+  });
+});
+
+// WCAG 2.5.3 (Label in Name), checked the way axe's
+// `label-content-name-mismatch` checks it. The header's visible text is every
+// text node in DOM order, `aria-hidden` digits included because a sighted
+// user still reads them, joined with NO separator as axe joins them, then
+// split into words. Those words must open the accessible name. The headers
+// once had no whitespace between their pieces, so axe read "Pinned1" and
+// "Pinned003", and named themselves "Pinned, 1 thread": a speech-input user
+// saying "click Pinned 1" matched nothing.
+describe("Section headers' accessible names", () => {
+  const words = (text: string) => text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .split(" ")
+    .filter(Boolean);
+
+  function axeVisibleText(element: Element): string {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let text = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) text += node.nodeValue ?? "";
+    return text;
+  }
+
+  function expectLabelInName(header: HTMLElement) {
+    const shown = words(axeVisibleText(header));
+    const label = header.getAttribute("aria-label") ?? "";
+    expect(shown.length).toBeGreaterThan(0);
+    // Not just contained: the name opens with it, so the spelled-out words
+    // that follow never sit between what the user sees and says.
+    expect(words(label).slice(0, shown.length), label).toEqual(shown);
+  }
+
+  // By class, not by name: the name is what is under test.
+  function header(section: string): HTMLElement {
+    const element = document.querySelector<HTMLElement>(`${section} .pinned-group__summary`);
+    if (!element) throw new Error(`no header in ${section}`);
+    return element;
+  }
+  const pinnedHeader = () => header(".pinned-group:not(.recents-group)");
+  const listHeader = () => header(".recents-group");
+
+  const busy = population.map((entry) =>
+    entry === rateLimiter ? { ...entry, threadStatus: "active" as const }
+    : entry === docsMigration ? { ...entry, inbox: { inInbox: true, reason: "updated-since-seen" as const } }
+    : entry === chartTokens ? { ...entry, threadStatus: "active" as const }
+    : entry === glossary ? { ...entry, inbox: { inInbox: true, reason: "new-thread" as const } }
+    : entry);
+  // A turn on another instance in each section adds the remote readout, the
+  // third digit run a folded header draws.
+  const onPeer = (entry: NavigationThreadSummary): NavigationThreadSummary => ({
+    ...entry,
+    threadStatus: "active",
+    federation: {
+      ref: { backend: "codex", target: { scope: "remote", instanceId: "peer" }, threadId: entry.id },
+      instanceLabel: "Peer",
+    } as NavigationThreadSummary["federation"],
+  });
+  const remote = busy.map((entry) => entry === releaseManager || entry === flakyFixture ? onPeer(entry) : entry);
+
+  for (const [populationName, threads] of [["idle", population], ["busy", busy], ["remote", remote]] as const) {
+    for (const browseMode of ["recents", "inbox"] as const) {
+      it(`keeps both headers' visible text in their names, open and folded (${populationName}, ${browseMode})`, () => {
+        renderRecents({ browseMode, threads });
+        expect(listHeader().textContent).toContain(browseMode === "recents" ? "Created" : "Updated");
+        expect(pinnedHeader()).toHaveAttribute("aria-expanded", "true");
+        expectLabelInName(pinnedHeader());
+        expectLabelInName(listHeader());
+        cleanup();
+
+        // The group's fold is saved state, so it arrives as a prop; the
+        // list's is the window's own and folds from its header.
+        renderRecents({ browseMode, threads, pinnedGroupCollapsed: true });
+        fireEvent.click(listHeader());
+        expect(pinnedHeader()).toHaveAttribute("aria-expanded", "false");
+        expect(listHeader()).toHaveAttribute("aria-expanded", "false");
+        for (const folded of [pinnedHeader(), listHeader()]) {
+          expect(folded.querySelector("[data-attention-remote-active-count]") !== null)
+            .toBe(populationName === "remote");
+        }
+        expectLabelInName(pinnedHeader());
+        expectLabelInName(listHeader());
+      });
+    }
+  }
+
+  it("keeps the stacked local and remote turn digits two words", () => {
+    const { container } = render(<AttentionTurnReadouts activeLocal={1} activeRemote={3} />);
+    expect(words(axeVisibleText(container))).toEqual(["1", "3"]);
+  });
+
+  it("names the collapsed readouts' digits in the order they are drawn, remote turns included", () => {
+    expect(describeThreadSectionHeader("Pinned", { total: 2, activeLocal: 1, review: 0 }, false))
+      .toBe("Pinned 2, 2 threads");
+    expect(describeThreadSectionHeader("Updated", { total: 1, activeLocal: 1, review: 0 }, true))
+      .toBe("Updated 1 0 1, 1 active thread, 0 unread, 1 thread");
+    expect(describeThreadSectionHeader("Pinned", { total: 4, activeLocal: 1, activeRemote: 3, review: 2 }, true))
+      .toBe("Pinned 1 3 2 4, 1 active thread on this machine, 3 active threads on other instances, 2 unread, 4 threads");
   });
 });

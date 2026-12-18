@@ -26,9 +26,37 @@ export const ANTIGRAVITY_ACP_STRATEGY: AcpAgentStrategy = {
   },
   spawn: {
     command: "agy",
-    // Google's ACP server requires a session worker for HTTP MCP servers
-    // supplied by the client. Permissions still use ACP requestPermission.
+    // Plain ACP retains workspace customizations after close and renames
+    // same-named HTTP MCP registrations with distinct URLs or headers.
+    // Keep the worker boundary for workspace scope and MCP tool identity.
+    // See apps/desktop/docs/protocol-captures.md.
     args: ["acp", "--process-per-session"],
+  },
+  quirks: { surfaceThoughts: true, titleFrom: "topic-update" },
+};
+
+export const OPENCODE_ACP_STRATEGY: AcpAgentStrategy = {
+  id: "opencode",
+  backendId: "acp:opencode",
+  displayName: "OpenCode",
+  authors: ["Anomaly"],
+  license: "MIT",
+  repositoryUrl: "https://github.com/anomalyco/opencode",
+  discoveryProbe: {
+    command: "opencode",
+    versionArgs: ["--version"],
+    helpArgs: ["acp", "--help"],
+    helpMatches: /\bacp\b|Agent Client Protocol/i,
+    fallbackCommands: [
+      path.join(os.homedir(), ".opencode", "bin", "opencode"),
+      path.join(os.homedir(), ".local", "bin", "opencode"),
+      "/opt/homebrew/bin/opencode",
+      "/usr/local/bin/opencode",
+    ],
+  },
+  spawn: {
+    command: "opencode",
+    args: ["acp"],
   },
   quirks: { surfaceThoughts: true, titleFrom: "topic-update" },
 };
@@ -36,4 +64,5 @@ export const ANTIGRAVITY_ACP_STRATEGY: AcpAgentStrategy = {
 export const ACP_LOCAL_AGENT_STRATEGIES: readonly AcpAgentStrategy[] = [
   ...BUILT_IN_ACP_STRATEGIES,
   ANTIGRAVITY_ACP_STRATEGY,
+  OPENCODE_ACP_STRATEGY,
 ];

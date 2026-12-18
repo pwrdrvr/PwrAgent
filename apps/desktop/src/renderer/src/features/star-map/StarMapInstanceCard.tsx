@@ -26,7 +26,6 @@ function statusTone(status: FederationConnectionState): string {
  * user the tooltip IS the discoverable name.
  */
 function InstanceAction(props: {
-  className: string;
   label: string;
   pressed?: boolean;
   /** In flight. Refuses the press without leaving the tab order. */
@@ -44,7 +43,7 @@ function InstanceAction(props: {
     <>
       <button
         type="button"
-        className={`star-map-instance__action ${props.className}`}
+        className="star-map-instance__action"
         aria-label={props.label}
         // `aria-disabled`, not `disabled`, per the house pattern in
         // `ThreadHeader`'s terminal toggle. Doubly so here: disabling a
@@ -155,7 +154,7 @@ export function StarMapInstanceCard(props: {
     >
       <span className="star-map-instance__actions">
         {props.onLoadMoreThreads ? (
-          <InstanceAction className="star-map-instance__action--more"
+          <InstanceAction
             label={`Load more threads on ${nameLabel}`}
             busy={props.loadingThreads}
             onClick={props.onLoadMoreThreads}
@@ -165,7 +164,6 @@ export function StarMapInstanceCard(props: {
         ) : null}
         {props.onIntake ? (
           <InstanceAction
-            className="star-map-instance__action--intake"
             label={`New thread on ${nameLabel}`}
             onClick={props.onIntake}
           >
@@ -174,7 +172,6 @@ export function StarMapInstanceCard(props: {
         ) : null}
         {props.onToggleLoad ? (
           <InstanceAction
-            className="star-map-instance__action--load"
             label={
               props.loadShown
                 ? `Hide load for ${nameLabel}`
@@ -194,7 +191,6 @@ export function StarMapInstanceCard(props: {
         ) : null}
         {props.onOpen ? (
           <InstanceAction
-            className="star-map-instance__action--open"
             label={
               props.isLocal
                 ? `Open this instance (${nameLabel})`

@@ -7,6 +7,7 @@ import type {
   NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { navigationIdentityKey } from "../navigation-query-state";
 import { navigationDemandKey, navigationResumeQueryKey, NavigationWindowQueries } from "../navigation-window-queries";
 
 it("restores multiple Load more blocks in a new controller without saving refreshes", async () => {
@@ -348,6 +349,52 @@ function directoryRows(start: number, end: number) {
     pinnedRootCount: 0, unpinnedRootCount: 0, launchpadPresent: false,
   }));
 }
+
+it("does not turn retained degraded membership into extra pagination demand", async () => {
+  const unavailable = 1_000;
+  let observation = 1;
+  let degraded = false;
+  const reads = vi.fn(async (sent: NavigationQueryRequest) => {
+    const revision = String(observation);
+    const incoming = await owner(revision, degraded ? 80 : 10)(sent);
+    return { ...incoming, observation, ...(degraded ? {
+      coverage: { state: "degraded" as const },
+      directories: incoming.directories?.map((row) => ({ ...row, key: String(Number(row.key) + unavailable) })),
+    } : {}) };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: reads });
+  const committed = () => queries.getSnapshot().resources.get("lens")?.state.page?.directories?.map((row) => row.key);
+  const initial = directoryRows(0, 10).map((row) => row.key);
+  const healthy = directoryRows(unavailable, unavailable + 10).map((row) => row.key);
+  const frames: (string[] | undefined)[] = [];
+  const unsubscribe = queries.subscribe(() => frames.push(committed()));
+  try {
+    queries.setDemand(new Map([["lens", request()]]));
+    await queries.refresh();
+    expect(committed()).toEqual(initial);
+    const depths: (number | undefined)[] = [];
+    const continuationReads: number[] = [];
+    degraded = true;
+    for (let refresh = 0; refresh < 4; refresh++) {
+      observation++;
+      reads.mockClear();
+      await queries.refresh();
+      depths.push(committed()?.length);
+      continuationReads.push(reads.mock.calls.filter(([sent]) => sent.cursor).length);
+    }
+    if (process.env.NAVIGATION_OPERATION_REPORT) console.info("degraded refresh work", { depths, continuationReads });
+    expect(depths).toEqual([20, 20, 20, 20]);
+    expect(continuationReads).toEqual([0, 0, 0, 0]);
+    expect(frames.filter(Boolean).every((frame) => frame?.length === 10 || frame?.length === 20)).toBe(true);
+    expect(committed()).toEqual([...initial, ...healthy]);
+    await queries.loadMore("lens");
+    expect(committed()).toHaveLength(90);
+    degraded = false;
+    observation++;
+    await queries.refresh();
+    expect(committed()).toEqual(initial);
+  } finally { unsubscribe(); queries.dispose(); }
+});
 /** An owner serves the rows a request asks for, from its cursor's offset. */
 function owner(revision: string, total: number, expiredCursor?: string) {
   return async (request: NavigationQueryRequest): Promise<NavigationQueryPage> => {
@@ -508,9 +555,12 @@ it("coalesces invalidations during a pending read into one following refresh", a
   const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
   queries.setDemand(new Map([["lens", request()]]));
   await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-  void queries.refresh(); void queries.refresh(); void queries.refresh();
+  const refreshes = Array.from({ length: 3 }, () => {
+    queries.invalidate("lens");
+    return queries.refresh("lens", undefined, true);
+  });
   first.resolve(page());
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  await Promise.all(refreshes);
   expect(read).toHaveBeenCalledTimes(2);
   queries.dispose();
 });
@@ -861,6 +911,274 @@ const unpinnedDirectory = () => new Map([["directory:project", { ...request(),
 const loadedThreads = (queries: NavigationWindowQueries) =>
   queries.getSnapshot().resources.get("directory:project")?.state.page?.entries.map(({ row }) => row.ref.threadId);
 
+it("checks an unchanged directory page at most once across repeated reveals", async () => {
+  const owned = { threads: threadNames(32), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let inspections = 0;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    const result = await serve(request);
+    for (const entry of result.entries) {
+      const ref = entry.row.ref;
+      entry.row = { ...entry.row, get ref() { inspections += 1; return ref; } };
+    }
+    return result;
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    inspections = 0;
+    serve.mockClear();
+    for (const id of ["thread-31", "thread-30", "thread-31", "thread-30"]) {
+      await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: id } });
+    }
+    expect(serve).not.toHaveBeenCalled();
+    expect(inspections).toBeLessThanOrEqual(owned.threads.length);
+  } finally { queries.dispose(); }
+});
+
+it.each(["already visible", "visible during invalidation", "newly started"] as const)("keeps new starts visible when the revealed directory root is %s", async (scenario) => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const read = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await vi.waitFor(() => expect(loadedThreads(queries)).toHaveLength(10));
+    const target = scenario === "newly started" ? "started-first" : "thread-4";
+    if (scenario === "visible during invalidation") {
+      owned.threads.unshift("concurrent-start");
+      owned.revision = "concurrent-start";
+      queries.invalidate();
+    }
+    if (scenario === "newly started") {
+      // Exact selection can know about a new thread before the directory refreshes.
+      owned.threads.unshift(target);
+      owned.revision = "first-start";
+    }
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: target } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+
+    owned.threads.unshift("next-start");
+    owned.revision = "next-start";
+    queries.invalidate();
+    await queries.refresh();
+    // At the beginning of the section, the first page tracks the owner's newest roots.
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.rangeStart ?? 0).toBe(0);
+  } finally { queries.dispose(); }
+});
+
+it("shows both starts when the second invalidates the first thread's in-flight reveal", async () => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const dispatched = deferred<void>();
+  const delivery = deferred<void>();
+  let holdReveal = true;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    const reply = await serve(request);
+    if (request.anchor && holdReveal) {
+      holdReveal = false;
+      dispatched.resolve();
+      await delivery.promise;
+    }
+    return reply;
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    owned.threads.unshift("first-start");
+    owned.revision = "first";
+    const reveal = queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "first-start" } });
+    await dispatched.promise;
+    owned.threads.unshift("second-start");
+    owned.revision = "second";
+    queries.invalidate();
+    delivery.resolve();
+    await reveal;
+    await queries.refresh();
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+  } finally { queries.dispose(); }
+});
+
+it("preserves expanded directory depth when a new thread is revealed at the head", async () => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const onRangeReset = vi.fn();
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve }, undefined, { onRangeReset });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    expect(loadedThreads(queries)).toHaveLength(110);
+    owned.threads.unshift("new-start");
+    owned.revision = "start";
+    serve.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-start" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 110));
+    expect(onRangeReset).not.toHaveBeenCalled();
+    expect(serve).toHaveBeenCalledTimes(2);
+  } finally { queries.dispose(); }
+});
+
+it.each([10, 109])("rebuilds the displayed directory prefix for a reveal at offset %i", async (offset) => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const onRangeReset = vi.fn();
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve }, undefined, { onRangeReset });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    const depth = loadedThreads(queries)!.length;
+    owned.threads.splice(offset, 0, "discovered");
+    owned.revision = "added";
+    serve.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "discovered" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, depth));
+    expect(onRangeReset).not.toHaveBeenCalled();
+    expect(serve.mock.calls.length).toBeLessThanOrEqual(3); // seek, then two bounded pages for 110 rows
+  } finally { queries.dispose(); }
+});
+
+it.each(["checking", "degraded"] as const)("retains a mid-list reveal while provider coverage is %s", async (partial) => {
+  const full = threadNames(30);
+  const owned = { threads: full, revision: "initial" };
+  let coverage: NavigationQueryPage["coverage"]["state"] = "complete";
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) =>
+    ({ ...await serve(request), coverage: { state: coverage } }) });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    const ref = { backend: "codex" as const, threadId: full[15]! };
+    await queries.rebaseline("directory:project", { kind: "thread", ref });
+    for (const [state, threads] of [[partial, full.slice(15)], ["complete", full.slice(10)], ["complete", full]] as const) {
+      coverage = state;
+      owned.threads = threads;
+      owned.revision = String(threads.length);
+      queries.invalidate();
+      await queries.refresh();
+      const offset = owned.threads.indexOf(ref.threadId);
+      expect(loadedThreads(queries)).toEqual(owned.threads.slice(offset, offset + 10));
+    }
+  } finally { queries.dispose(); }
+});
+
+it.each(["expired cursor", "owner read failed"])("keeps a successful directory reveal retryable after %s during depth restoration", async (failure) => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let failCursor = false;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    if (request.cursor && failCursor) {
+      throw new Error(failure === "expired cursor" ? "[navigation_cursor_expired] expired" : "Owner read failed");
+    }
+    return serve(request);
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    const depth = loadedThreads(queries)!.length;
+    owned.threads.unshift("new-root");
+    owned.revision = "created";
+    failCursor = true;
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-root" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    await queries.refresh(); // The cursor can still be unavailable on the next background refresh.
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    const state = queries.getSnapshot().resources.get("directory:project")!.state;
+    expect(state.rebaselineRequired).toBeFalsy();
+    failCursor = false;
+    await queries.refresh();
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, depth));
+  } finally { queries.dispose(); }
+});
+
+it.each(["complete", "degraded"] as const)("uses only a complete owner inventory to withdraw a just-revealed root (coverage %s)", async (coverage) => {
+  const owned = { threads: threadNames(20), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let sought = false;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    if (sought && !request.anchor && !request.cursor) {
+      owned.threads = ["survivor"];
+      owned.revision = "after-seek";
+      return { ...await serve(request), counts: { total: 1, active: 0, unread: 0, review: 0 }, coverage: { state: coverage } };
+    }
+    if (request.anchor) sought = true;
+    return serve(request);
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    owned.threads.splice(1, 0, "new-root");
+    owned.revision = "at-seek";
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-root" } });
+    const page = queries.getSnapshot().resources.get("directory:project")!.state.page!;
+    if (coverage === "complete") {
+      expect(loadedThreads(queries)).toEqual(owned.threads);
+      expect(page.countsRevision).toBe(owned.revision);
+      expect(page.counts.total).toBe(owned.threads.length);
+    } else {
+      expect(loadedThreads(queries)?.[0]).toBe("new-root");
+      expect(page.countsRevision).toBe("at-seek");
+    }
+  } finally { queries.dispose(); }
+});
+
+it("seeks a missing older root without rereading the stale expanded range first", async () => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    serve.mockClear();
+    queries.invalidate();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-120" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(120));
+    expect(serve).toHaveBeenCalledTimes(1);
+  } finally { queries.dispose(); }
+});
+
+it("still seeks the selected root when a previously short directory outgrows its opening page", async () => {
+  const owned = { threads: threadNames(2), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    serve.mockClear();
+    owned.threads = threadNames(20);
+    owned.revision = "more-roots";
+    const anchor = { kind: "thread" as const, ref: { backend: "codex" as const, threadId: "thread-19" } };
+    await queries.rebaseline("directory:project", anchor);
+    expect(serve.mock.calls.map(([request]) => request.anchor)).toEqual([undefined, anchor]);
+    expect(loadedThreads(queries)).toEqual(["thread-19"]);
+  } finally { queries.dispose(); }
+});
+
+it.each(["byte limit", "read failure"])("keeps the selected root reachable when the opening page cannot supply it (%s)", async (reason) => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let failHead = false;
+  const read = vi.fn(async (request: NavigationQueryRequest) => {
+    if (!request.anchor && failHead) throw new Error("Owner temporarily unavailable");
+    return serve(request.anchor ? request : { ...request, pageSize: 2 });
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    failHead = reason === "read failure";
+    read.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-4" } });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(loadedThreads(queries)?.[0]).toBe("thread-4");
+    expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.rangeStart).toBe(4);
+  } finally { queries.dispose(); }
+});
+
 it("keeps a directory list working after the selected root it was revealed at leaves the directory", async () => {
   // Twelve threads: the selected thread's root is on the second page, so
   // selection reveals it with an anchored rebaseline. That anchor is then
@@ -919,25 +1237,25 @@ it("re-anchors a mid-list window on the nearest surviving row when its anchor le
 });
 
 it("loads more after an idle cursor expires even when the remembered anchor has left", async () => {
-  const owned = { threads: threadNames(12), revision: "initial", expiredCursors: new Set<string>() };
+  const owned = { threads: threadNames(24), revision: "initial", expiredCursors: new Set<string>() };
   const read = directoryOwner(owned);
   const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
   queries.setDemand(unpinnedDirectory());
   await vi.waitFor(() => expect(loadedThreads(queries)).toHaveLength(10));
-  await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-0" } });
-  expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.nextCursor).toBe("initial:10");
+  await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-11" } });
+  expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.nextCursor).toBe("initial:21");
 
   // Owners keep a cursor for 60 seconds. The remembered anchor also left
   // while the operator read the page.
-  owned.threads = owned.threads.filter((threadId) => threadId !== "thread-0");
+  owned.threads = owned.threads.filter((threadId) => threadId !== "thread-11");
   owned.revision = "archived";
-  owned.expiredCursors.add("initial:10");
+  owned.expiredCursors.add("initial:21");
   await queries.loadMore("directory:project");
 
   const state = queries.getSnapshot().resources.get("directory:project")!.state;
   expect(state.error).toBeUndefined();
   expect(state.rebaselineRequired).toBeFalsy();
-  expect(loadedThreads(queries)).toEqual(threadNames(12).slice(1));
+  expect(loadedThreads(queries)).toEqual(threadNames(24).slice(12));
   queries.dispose();
 });
 
@@ -962,8 +1280,9 @@ it("preserves loaded rows through refresh and transparently rebuilds an evicted 
   expect(state.error).toBeUndefined();
   expect(Math.min(...sizes)).toBe(110);
   // Demand, one continuation, two to restore the range, then the expired
-  // cursor, its rebaseline and two more to rebuild the range with the block.
-  expect(read).toHaveBeenCalledTimes(8);
+  // cursor, its full-block rebaseline (100 rows) and one more continuation
+  // to finish the 130-row range.
+  expect(read).toHaveBeenCalledTimes(7);
   queries.dispose();
 });
 
@@ -1372,6 +1691,37 @@ it.each(["thread/name/updated", "thread/pin/added", "navigation/thread/seen", "t
   },
 );
 
+it.each([true, false])("refreshes the selected remote directory count after a sibling resumes (proof: %s)", async (proof) => {
+  const target = { scope: "remote" as const, instanceId: "owner" };
+  const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+  let unread = 0;
+  const read = vi.fn(async () => {
+    const descriptor = directoryRows(0, 1)[0]!;
+    return page({ complete: true, nextCursor: undefined, selectionDirectory: { ...descriptor, counts: { ...descriptor.counts, unread } },
+      ...(proof ? { metadataDependencies: { version: 1 as const, threadKeys: [ref("selected"), ref("sibling")].map(navigationIdentityKey).sort(), prKeys: [] } } : {}) });
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["exact", { ...request(), inventory: "owner", federationTarget: target,
+      query: { kind: "exact", identities: [{ ...ref("selected"), ownerInstanceId: target.instanceId }] } }]]));
+    await queries.refresh();
+    const change = async (threadId: string) => {
+      queries.invalidate(undefined, [target], { backend: "codex", federationTarget: target, notification: {
+        method: "navigation/invalidated", params: { sourceMethod: "navigation/threadSummary/updated", threadId },
+      } });
+      await queries.refresh(undefined, [target], true);
+    };
+    const count = () => queries.getSnapshot().resources.get("exact")?.state.page?.selectionDirectory?.counts.unread;
+    expect(count()).toBe(0);
+    unread = 1;
+    await change("sibling");
+    expect(count()).toBe(unread);
+    read.mockClear();
+    await change("another-project");
+    expect(read).toHaveBeenCalledTimes(proof ? 0 : 1);
+  } finally { queries.dispose(); }
+});
+
 it("keeps child invalidation scoped to federation identity", async () => {
   const read = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => {
     const ownerInstanceId = request.query.kind === "children" ? request.query.parent.ownerInstanceId : undefined;
@@ -1465,3 +1815,354 @@ it.each(["thread/started", "thread/parent/set"])(
     }
   },
 );
+
+it("recovers loadMore automatically when a continuation cursor mismatches its query or generation", async () => {
+  const serve = owner("fresh", 25);
+  let rejectFirstCursor = true;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (sent.cursor && rejectFirstCursor) {
+      rejectFirstCursor = false;
+      throw new Error("[navigation_invalid_request] Navigation cursor does not belong to this requester and query.");
+    }
+    return serve(sent);
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["directory-pins:project", { protocol: 2, consumer: "main-sidebar", pageSize: 10,
+      query: { kind: "directory", directoryKey: "directory:/project", roots: "pinned" } }]]));
+    await settled(queries, "directory-pins:project");
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(10);
+
+    await queries.loadMore("directory-pins:project");
+    const state = queries.getSnapshot().resources.get("directory-pins:project")!.state;
+    expect(state.error).toBeUndefined();
+    expect(state.rebaselineRequired).toBeFalsy();
+    expect(state.page?.directories).toHaveLength(25);
+    expect(state.page?.nextCursor).toBeUndefined();
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("recovers loadMore when continuation generation mismatches in applyNavigationPage", async () => {
+  const serve = owner("fresh", 25);
+  let mismatchOnce = true;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const result = await serve(sent);
+    if (sent.cursor && mismatchOnce) {
+      mismatchOnce = false;
+      return { ...result, generation: "other-generation" };
+    }
+    return result;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["directory-pins:project", { protocol: 2, consumer: "main-sidebar", pageSize: 10,
+      query: { kind: "directory", directoryKey: "directory:/project", roots: "pinned" } }]]));
+    await settled(queries, "directory-pins:project");
+
+    await queries.loadMore("directory-pins:project");
+    const state = queries.getSnapshot().resources.get("directory-pins:project")!.state;
+    expect(state.error).toBeUndefined();
+    expect(state.rebaselineRequired).toBeFalsy();
+    expect(state.page?.directories).toHaveLength(25);
+    expect(state.page?.nextCursor).toBeUndefined();
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("advances rows on a single slow recovery read after cursor expiry or invalidation", async () => {
+  let now = 1_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const serve = owner("fresh", 25);
+  let expireFirstCursor = true;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (sent.cursor && expireFirstCursor) {
+      expireFirstCursor = false;
+      throw new Error("[navigation_cursor_expired] Navigation cursor expired; rebaseline around the visible anchor.");
+    }
+    const result = serve(sent);
+    if (!sent.cursor && !expireFirstCursor) {
+      // Simulate a slow recovery read that exhausts MAX_LOAD_MORE_MS (10s).
+      now += 11_000;
+    }
+    return result;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["directory-pins:project", { protocol: 2, consumer: "main-sidebar", pageSize: 10,
+      query: { kind: "directory", directoryKey: "directory:/project", roots: "pinned" } }]]));
+    await settled(queries, "directory-pins:project");
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(10);
+
+    await queries.loadMore("directory-pins:project");
+    const state = queries.getSnapshot().resources.get("directory-pins:project")!.state;
+    expect(state.error).toBeUndefined();
+    expect(state.page?.directories).toHaveLength(25);
+    expect(state.page?.nextCursor).toBeUndefined();
+  } finally {
+    clock.mockRestore();
+    queries.dispose();
+  }
+});
+
+it("rebuilds cleanly when loadMore runs on a stale baseline and does not persist failed expansion", async () => {
+  const onLoadMore = vi.fn();
+  const serve = owner("fresh", 25);
+  let failOnce = true;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (sent.cursor && failOnce) {
+      failOnce = false;
+      throw new Error("[navigation_busy] Navigation read cancelled or its deadline expired.");
+    }
+    return serve(sent);
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, { onLoadMore });
+  try {
+    queries.setDemand(new Map([["directory-pins:project", { protocol: 2, consumer: "main-sidebar", pageSize: 10,
+      query: { kind: "directory", directoryKey: "directory:/project", roots: "pinned" } }]]));
+    await settled(queries, "directory-pins:project");
+
+    await queries.loadMore("directory-pins:project");
+    expect(onLoadMore).not.toHaveBeenCalled();
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.stale).toBe(true);
+
+    // Retry on the stale baseline rebuilds cleanly without sending the stale cursor.
+    await queries.loadMore("directory-pins:project");
+    const state = queries.getSnapshot().resources.get("directory-pins:project")!.state;
+    expect(state.error).toBeUndefined();
+    expect(state.page?.directories).toHaveLength(25);
+    expect(read.mock.calls.at(-1)?.[0].cursor).toBeUndefined();
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("never re-collapses an expanded project's pins across eviction, visibility, transient failure, and new pins", async () => {
+  let count = 14;
+  let revision = 1;
+  let failNextPinRead = false;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (sent.query.kind === "directory" && sent.query.roots === "pinned") {
+      if (failNextPinRead) {
+        failNextPinRead = false;
+        throw new Error("[navigation_busy] Transient owner read failure.");
+      }
+      return owner(`rev-${revision}`, count)(sent);
+    }
+    // Large lens page to evict the 8 MB retained cache.
+    const result = await owner("evict", 10)(sent);
+    return { ...result, generation: `${result.generation}-${"x".repeat(250_000)}` };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const project = new Map([["directory-pins:project", pins()]]);
+  try {
+    queries.setDemand(project);
+    await settled(queries, "directory-pins:project");
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(10);
+
+    await queries.loadMore("directory-pins:project");
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(14);
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.nextCursor).toBeUndefined();
+
+    // Observe every publication after Load more: once expanded, no intermediate
+    // or settled page may return with a collapsed nextCursor.
+    let collapsedCursorsSeen = 0;
+    const unsubscribe = queries.subscribe(() => {
+      const page = queries.getSnapshot().resources.get("directory-pins:project")?.state.page;
+      if (page?.nextCursor) collapsedCursorsSeen += 1;
+    });
+
+    // Evict retained cache completely by cycling through other lenses.
+    for (let index = 0; index < 40; index += 1) {
+      queries.setDemand(new Map([["lens", request(`other-${index}`)]]));
+      await settled(queries, "lens");
+    }
+
+    // Reopen with a transient failure on the first read, then recover.
+    failNextPinRead = true;
+    queries.setDemand(project);
+    await vi.waitFor(() => expect(queries.getSnapshot().resources.get("directory-pins:project")?.loading).toBe(false));
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.error).toContain("navigation_busy");
+
+    // Refresh after transient failure restores all 14 pins without collapsing.
+    await queries.refresh();
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(14);
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.nextCursor).toBeUndefined();
+
+    // Pinning more threads (15, then up to the 110-row committed block) keeps
+    // all pins expanded across visibility toggles and refreshes.
+    count = 15;
+    revision += 1;
+    queries.invalidate();
+    await queries.refresh();
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(15);
+
+    queries.setVisible(false);
+    queries.setVisible(true);
+    await settled(queries, "directory-pins:project");
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(15);
+
+    count = 110;
+    revision += 1;
+    queries.invalidate();
+    await queries.refresh();
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.directories).toHaveLength(110);
+    expect(queries.getSnapshot().resources.get("directory-pins:project")?.state.page?.nextCursor).toBeUndefined();
+    expect(collapsedCursorsSeen).toBe(0);
+    unsubscribe();
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("keeps Load more alive for same-query replacement but aborts when replaced by a different query", async () => {
+  const firstRead = deferred<NavigationQueryPage>();
+  const serve = owner("fresh", 25);
+  let blockFirst = true;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (blockFirst && !sent.cursor) {
+      blockFirst = false;
+      return firstRead.promise;
+    }
+    return serve(sent);
+  });
+  const onLoadMore = vi.fn();
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, { onLoadMore });
+  try {
+    // Same collection (identical resumeKey, different requestKey via pageSize):
+    // Load more carries over to the replacement resource.
+    queries.setDemand(new Map([["directory-pins:project", pins("a")]]));
+    const clickingSame = queries.loadMore("directory-pins:project");
+    queries.setDemand(new Map([["directory-pins:project", { ...pins("a"), pageSize: 12 }]]));
+    firstRead.resolve(await serve(pins("a")));
+    await clickingSame;
+    const sameState = queries.getSnapshot().resources.get("directory-pins:project")!.state;
+    expect(sameState.page?.directories).toHaveLength(25);
+    expect(sameState.page?.nextCursor).toBeUndefined();
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+    // Different collection sharing slot ID "lens": switching from inbox to
+    // recents while a read is pending aborts the stale Load more click.
+    const inboxRead = deferred<NavigationQueryPage>();
+    blockFirst = true;
+    read.mockImplementation(async (sent: NavigationQueryRequest) => {
+      if (blockFirst && sent.query.kind === "lens" && sent.query.lens === "inbox" && !sent.cursor) {
+        blockFirst = false;
+        return inboxRead.promise;
+      }
+      return serve(sent);
+    });
+    queries.setDemand(new Map([["lens", request("inbox")]]));
+    const clickingDifferent = queries.loadMore("lens");
+    queries.setDemand(new Map([["lens", { ...request("inbox"), query: { kind: "lens", lens: "recents" } }]]));
+    inboxRead.resolve(await serve(request("inbox")));
+    await clickingDifferent;
+    await settled(queries, "lens");
+    expect(queries.getSnapshot().resources.get("lens")?.state.page?.directories).toHaveLength(10);
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("bypasses the shared cold-start ResumeBudget in readPage for multi-page session-expanded restores", async () => {
+  const coldHuge = pins("cold-huge");
+  const sessionExpandedProject = pins("session-expanded");
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (sent.query.kind === "directory" && sent.query.directoryKey === "cold-huge") {
+      // Cold-start list clamped to 1 row per page quickly exhausts the 8-read shared budget.
+      return owner("cold", 1000)({ ...sent, pageSize: 1 });
+    }
+    if (sent.query.kind === "directory" && sent.query.directoryKey === "session-expanded") {
+      return owner("expanded", 210)(sent);
+    }
+    const result = await owner("evict", 10)(sent);
+    return { ...result, generation: `${result.generation}-${"x".repeat(250_000)}` };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, {
+    loadedRowsByQuery: { [navigationResumeQueryKey(coldHuge)]: 1000 },
+  });
+  try {
+    queries.setDemand(new Map([["directory-pins:session", sessionExpandedProject]]));
+    await settled(queries, "directory-pins:session");
+    await queries.loadMore("directory-pins:session");
+    await queries.loadMore("directory-pins:session");
+    expect(queries.getSnapshot().resources.get("directory-pins:session")?.state.page?.directories).toHaveLength(210);
+
+    // Evict retained cache completely.
+    for (let index = 0; index < 40; index += 1) {
+      queries.setDemand(new Map([["lens", request(`evict-${index}`)]]));
+      await settled(queries, "lens");
+    }
+
+    // Reopen both together so they share one ResumeBudget; coldHuge burns all
+    // 8 shared reads while sessionExpandedProject must still finish all 210 rows.
+    queries.setDemand(new Map([
+      ["directory-pins:cold", coldHuge],
+      ["directory-pins:session", sessionExpandedProject],
+    ]));
+    await vi.waitFor(() => expect(
+      [...queries.getSnapshot().resources.values()].every((resource) => !resource.loading),
+    ).toBe(true));
+    expect(queries.getSnapshot().resources.get("directory-pins:session")?.state.page?.directories).toHaveLength(210);
+    expect(queries.getSnapshot().resources.get("directory-pins:session")?.state.page?.nextCursor).toBeUndefined();
+    expect(queries.getSnapshot().resources.get("directory-pins:cold")?.state.page?.directories).toHaveLength(9);
+  } finally {
+    queries.dispose();
+  }
+});
+
+it("does not leak a cancelled Load more into sessionExpandedQueries", async () => {
+  const cancelledContinuation = deferred<NavigationQueryPage>();
+  const target = pins("cancelled");
+  let holdContinuation = true;
+  let clockNow = 10_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => clockNow);
+  let stallFirstResumePage = false;
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    if (holdContinuation && sent.cursor) {
+      holdContinuation = false;
+      return cancelledContinuation.promise;
+    }
+    if (stallFirstResumePage && !sent.cursor) {
+      stallFirstResumePage = false;
+      clockNow += 10_000;
+    }
+    return owner("fresh", 1000)(sent);
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read }, undefined, {
+    loadedRowsByQuery: { [navigationResumeQueryKey(target)]: 110 },
+  });
+  try {
+    // Initial cold-start restore hits budget at 10 rows; user then starts Load
+    // more but collapses the directory before the continuation resolves.
+    stallFirstResumePage = true;
+    queries.setDemand(new Map([["directory-pins:cancelled", target]]));
+    await settled(queries, "directory-pins:cancelled");
+    expect(queries.getSnapshot().resources.get("directory-pins:cancelled")?.state.page?.directories).toHaveLength(10);
+
+    const clicking = queries.loadMore("directory-pins:cancelled");
+    await vi.waitFor(() => expect(read.mock.calls.some(([sent]) => Boolean(sent.cursor))).toBe(true));
+    queries.setDemand(new Map());
+    cancelledContinuation.resolve(await owner("fresh", 1000)({ ...target, cursor: "fresh:10", pageSize: 100 }));
+    await clicking;
+
+    // Reopening after eviction still treats the saved depth as cold-start
+    // (demand pageSize 10, honoring the restore budget) rather than an
+    // in-instance Load more.
+    for (let index = 0; index < 40; index += 1) {
+      queries.setDemand(new Map([["lens", request(`evict-${index}`)]]));
+      await settled(queries, "lens");
+    }
+    stallFirstResumePage = true;
+    queries.setDemand(new Map([["directory-pins:cancelled", target]]));
+    await settled(queries, "directory-pins:cancelled");
+    expect(queries.getSnapshot().resources.get("directory-pins:cancelled")?.state.page?.directories).toHaveLength(10);
+  } finally {
+    clock.mockRestore();
+    queries.dispose();
+  }
+});

@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { createNavigationQuerySnapshot } from "../navigation-query-projection";
 import { NavigationQueryStore, type NavigationPullRequestProjection } from "../navigation-query-store";
 
 function pullRequest(number: number): PrSummary {
@@ -26,12 +27,13 @@ it("validates at most one page of new rows and keeps each cursor's observed PR c
   await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 8 }), async (pageSize) => {
     const threads = Array.from({ length: 3 * pageSize }, (_, index) => thread(index));
     const store = new NavigationQueryStore();
+    const index = createNavigationQuerySnapshot({ threads, directories: [] });
     const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", pageSize,
       query: { kind: "lens", lens: "inbox" } };
     let removed: number | undefined;
     const loadPullRequests = vi.fn(async (batches: PrSummary[][]) => batches.map((prs) => prs.filter((pr) => pr.number !== removed)));
     const read = (options?: Partial<NavigationQueryRequest>) => store.readPage({
-      loadIndex: async () => ({ threads, directories: [] }), pullRequests: attachments(threads, loadPullRequests), request: { ...request, ...options }, scopeKey: "viewer",
+      incremental: true, loadIndex: async () => index, pullRequests: attachments(threads, loadPullRequests), request: { ...request, ...options }, scopeKey: "viewer",
     });
     const first = await read();
     expect(first.entries.map(({ row }) => row.prs?.[0]?.number)).toEqual(threads.slice(0, pageSize).map((row) => row.prs![0]!.number));
@@ -88,6 +90,53 @@ it("uses verified membership for a Star Map PR filter before choosing its first 
   expect(read.entries.map(({ row }) => row.id)).toEqual(["thread-2"]);
   expect(read.complete).toBe(true);
   expect(loadPullRequests).toHaveBeenCalledWith(threads.map((row) => row.prs));
+});
+
+it("passes per-thread settled attachment demand to a cold Star Map and a retained cursor", async () => {
+  const threads = [
+    thread(0),
+    { ...thread(1), settledAt: 2 },
+    { ...thread(2), parentThreadId: "thread-1", settledAt: 2 },
+    { ...thread(3), parentThreadId: "thread-1" },
+  ];
+  const seen = new Map<string, boolean>();
+  const pullRequests: NavigationPullRequestProjection = {
+    read: async (refs, settled) => refs.map(({ backend, threadId }) => {
+      seen.set(threadId, settled === "cached-only" || (settled?.has(`${backend}:${threadId}`) ?? false));
+      return threads.find((row) => row.id === threadId)?.prs ?? [];
+    }),
+    verify: async (batches, refs, settled) => {
+      await pullRequests.read(refs ?? [], settled);
+      return batches;
+    },
+  };
+  const store = new NavigationQueryStore();
+  const index = createNavigationQuerySnapshot({ threads, directories: [] });
+  const loadIndex = vi.fn(async () => index);
+  await store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
+    protocol: 2, consumer: "star-map", pageSize: 1, query: { kind: "star-map", filters: {} },
+  } });
+  expect([...seen]).toEqual([["thread-0", false], ["thread-1", true], ["thread-2", true], ["thread-3", false]]);
+  seen.clear();
+  const page = (cursor?: string) => store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
+    protocol: 2, consumer: "remote-window", pageSize: 2, query: { kind: "search", text: "Thread" }, cursor,
+  } });
+  const first = await page();
+  loadIndex.mockClear();
+  const continuation = await page(first.nextCursor);
+  expect(loadIndex).not.toHaveBeenCalled();
+  expect(seen.get("thread-2")).toBe(true);
+  expect(continuation.entries[0]?.row.prs).toEqual(threads[2]!.prs);
+
+  // Keep cursor membership stable, but withdraw permission to probe newly
+  // filed-away rows before their new owner inventory has been read.
+  const beforeSettle = await page();
+  store.observePrEligibilityEvent({ backend: "codex", notification: { method: "thread/settled/updated", params: {
+    threadId: "thread-0",
+  } } });
+  const read = vi.spyOn(pullRequests, "read");
+  expect((await page(beforeSettle.nextCursor)).generation).toBe(beforeSettle.generation);
+  expect(read).toHaveBeenCalledWith(expect.any(Array), "cached-only");
 });
 
 it("refreshes a tail after an unproven read while retaining its old cursor observations", async () => {

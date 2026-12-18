@@ -130,7 +130,7 @@ async function finishPrompt(client: AcpAgentClient) {
 function selectModeThroughOwner(client: AcpAgentClient, store: AcpSessionStore, value: string) {
   const owner = new AcpSessionRuntimeOptions({
     getSession: (backend, threadId) => store.getSession(backend, threadId),
-    getClientForSession: async () => client,
+    acquireClientForSession: async () => ({ client, [Symbol.dispose]() {} }),
     getInstalledAgent: () => undefined,
     upsertSession: (metadata) => store.upsertSession(metadata),
   }, {

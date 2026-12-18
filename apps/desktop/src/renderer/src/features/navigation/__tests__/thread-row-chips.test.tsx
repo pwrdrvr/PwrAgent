@@ -9,6 +9,7 @@ import type {
   NavigationThreadSummary,
   PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { ThreadMetaChips } from "../ThreadMetaChips";
 import { ThreadRow } from "../ThreadRow";
 import { createThreadRowPointerDragPreview } from "../thread-row-drag-preview";
 import {
@@ -16,6 +17,7 @@ import {
   endNativeDragInteraction,
 } from "../../../lib/native-drag-interaction";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 
 // Regression coverage for the unified chip-flow refactor (#188 / plan
 // 2026-05-05-001). The historical bug pattern was:
@@ -157,6 +159,12 @@ describe("ThreadRow chip flow", () => {
     return screen.getByRole("group", { name: /^Pull requests for/ });
   }
 
+  /** The list rows' chip labels, prefix span included. */
+  function listChipLabels(list: HTMLElement): string[] {
+    return [...list.querySelectorAll(".pr-rollup-popover__chip .pr-chip__label")]
+      .map((label) => label.textContent ?? "");
+  }
+
   function renderRow(
     overrides: Partial<React.ComponentProps<typeof ThreadRow>> = {},
   ) {
@@ -288,6 +296,35 @@ describe("ThreadRow chip flow", () => {
     expect(
       container.querySelector(".thread-row__heading")?.querySelector("button, [role='button']"),
     ).toBeNull();
+  });
+
+  it("hands a pointed-at binding chip to the row's card, not a tooltip of its own", () => {
+    const { container } = renderRow();
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    // The card marks the matching binding row (`messaging:<bindingId>`).
+    expect(chip).toHaveAttribute("data-card-fact", `messaging:${telegramBinding.bindingId}`);
+    fireEvent.mouseEnter(chip);
+    fireEvent.mouseOver(chip);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  // WCAG 2.5.3: a voice control user says the chip's visible label, elided or
+  // not, so its name starts with it. It used to start "Open binding actions for
+  // Telegram, …", which matched nothing on screen.
+  it.each([
+    ["with Unbind", true, "Wood chuck joke"],
+    ["without Unbind", false, "Git worktree sharing — research and every follow-up"],
+  ])("names the binding chip by its visible label (%s)", (_case, canUnbind, topic) => {
+    const { container } = renderRow({
+      thread: {
+        ...baseThread,
+        messagingBindings: [{ ...telegramBinding, conversationTitle: topic }],
+      },
+      ...(canUnbind ? {} : { onUnbindMessagingBinding: undefined }),
+    });
+    const chip = container.querySelector<HTMLElement>(".thread-row__chip--binding")!;
+    expect(chip.getAttribute("aria-label")).toContain("SuperGroup: PwrDrvr");
+    expect(checkLabelContentNameMatch(chip.parentElement!)).toEqual([]);
   });
 
   it("uses span[role=button] for the binding chip (not nested <button>)", () => {
@@ -561,6 +598,23 @@ describe("ThreadRow chip flow", () => {
       "😱",
       "💩",
     ]);
+  });
+
+  it("keeps the reaction picker open on ThreadRow after clicking an emoji so multiple reactions can be added", () => {
+    const { container, onSetReaction } = renderRow();
+    const addReaction = container.querySelector(
+      ".thread-row__chip--add-reaction",
+    ) as HTMLElement;
+
+    fireEvent.click(addReaction);
+
+    const dialog = screen.getByRole("dialog", { name: "Add reaction" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Thumbs up" }));
+    expect(onSetReaction).toHaveBeenCalledWith(expect.anything(), "👍", true);
+    expect(screen.getByRole("dialog", { name: "Add reaction" })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Rocket" }));
+    expect(onSetReaction).toHaveBeenCalledWith(expect.anything(), "🚀", true);
   });
 
   it("does not invoke onSelectThread when an existing reaction chip is clicked", () => {
@@ -891,6 +945,24 @@ describe("ThreadRow chip flow", () => {
   it("uses a fixed tooltip delay that does not require a stationary pointer", () => {
     vi.useFakeTimers();
     try {
+      // The branch tooltip shows where no row card does (the Star Map).
+      const chips = render(<ThreadMetaChips thread={baseThread} />);
+      const starMapBranchChip = within(chips.container).getByRole("button", {
+        name: "Copy branch feat/chips",
+      });
+      fireEvent.mouseEnter(starMapBranchChip);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS / 2));
+      fireEvent.mouseMove(starMapBranchChip, { clientX: 40, clientY: 20 });
+      act(() => vi.advanceTimersByTime((TOOLTIP_HOVER_DELAY_MS / 2) - 1));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole("tooltip")).toHaveTextContent("feat/chips");
+      fireEvent.mouseLeave(starMapBranchChip);
+      chips.unmount();
+
       renderRow({
         thread: {
           ...baseThread,
@@ -907,21 +979,6 @@ describe("ThreadRow chip flow", () => {
           ],
         },
       });
-
-      const branchChip = screen.getByRole("button", {
-        name: "Copy branch feat/chips",
-      });
-      fireEvent.mouseEnter(branchChip);
-      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-
-      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS / 2));
-      fireEvent.mouseMove(branchChip, { clientX: 40, clientY: 20 });
-      act(() => vi.advanceTimersByTime((TOOLTIP_HOVER_DELAY_MS / 2) - 1));
-      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-
-      act(() => vi.advanceTimersByTime(1));
-      expect(screen.getByRole("tooltip")).toHaveTextContent("feat/chips");
-      fireEvent.mouseLeave(branchChip);
 
       const prChip = screen.getByRole("button", {
         name: /Open pwrdrvr\/PwrAgent#123/,
@@ -955,12 +1012,8 @@ describe("ThreadRow chip flow", () => {
         baseAheadCommitCount: 0,
         isBehindBase: true,
       };
-      const props: React.ComponentProps<typeof ThreadRow> = {
-        thread: { ...baseThread, gitWorkingState },
-        onSelectThread: vi.fn(),
-        onOpenContextMenu: vi.fn(),
-      };
-      const view = render(<ThreadRow {...props} />);
+      // The Star Map's chips: no row card there, so the branch keeps its tooltip.
+      const view = render(<ThreadMetaChips thread={{ ...baseThread, gitWorkingState }} />);
 
       const branchChip = screen.getByRole("button", {
         name: "Copy branch feat/chips",
@@ -972,16 +1025,12 @@ describe("ThreadRow chip flow", () => {
       // An unchanged refresh result arrives as a new object; the open tooltip
       // must neither close nor change.
       view.rerender(
-        <ThreadRow
-          {...props}
-          thread={{ ...baseThread, gitWorkingState: { ...gitWorkingState } }}
-        />,
+        <ThreadMetaChips thread={{ ...baseThread, gitWorkingState: { ...gitWorkingState } }} />,
       );
       expect(screen.getByRole("tooltip")).toHaveTextContent("Behind base: 3 commits");
 
       view.rerender(
-        <ThreadRow
-          {...props}
+        <ThreadMetaChips
           thread={{
             ...baseThread,
             gitWorkingState: {
@@ -1098,6 +1147,127 @@ describe("ThreadRow chip flow", () => {
     expect(hasLocalBranch()).toBe(true);
   });
 
+  it("shows upstream base drift on an upstream PR in a 3-remote checkout without leaking onto origin PRs", () => {
+    renderRow({
+      thread: {
+        ...baseThread,
+        gitBranch: "ci/memory-budget-gate",
+        observedGitBranch: "ci/memory-budget-gate",
+        primaryGitRepository: "github.com/pwrdrvr/PwrDisk",
+        gitOriginUrl: "git@github.com:pwrdrvr/PwrDisk.git",
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+          baseBehindCommitCount: 0,
+          baseAheadCommitCount: 1,
+          isBehindBase: false,
+        },
+        prs: [
+          {
+            provider: "github.com",
+            number: 144,
+            org: "tobi",
+            repo: "disktree",
+            sourceRepository: { provider: "github.com", org: "huntharo", repo: "disktree" },
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/tobi/disktree/pull/144",
+          },
+          {
+            provider: "github.com",
+            number: 200,
+            org: "pwrdrvr",
+            repo: "PwrDisk",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/pwrdrvr/PwrDisk/pull/200",
+          },
+        ],
+      },
+    });
+    const localBranch = (): Element | undefined =>
+      [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section")]
+        .find((section) => section.textContent?.startsWith("Local branch"));
+
+    const list = openPrList();
+    const upstreamPr = within(list).getByRole("button", { name: /Open tobi\/disktree#144/ });
+    fireEvent.focus(upstreamPr);
+    expect(localBranch()).toHaveTextContent("Behind upstream/main0 commitsAhead of upstream/main1 commit");
+    fireEvent.blur(upstreamPr);
+
+    fireEvent.focus(within(list).getByRole("button", { name: /Open pwrdrvr\/PwrDisk#200/ }));
+    expect(localBranch()).toBeUndefined();
+  });
+
+  it("does not leak baseRepository drift onto an unrelated PR when primaryRepositoryKey is undefined", () => {
+    renderRow({
+      thread: {
+        ...baseThread,
+        gitBranch: "ci/memory-budget-gate",
+        observedGitBranch: "ci/memory-budget-gate",
+        primaryGitRepository: undefined,
+        gitOriginUrl: undefined,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+          baseBehindCommitCount: 0,
+          baseAheadCommitCount: 1,
+          isBehindBase: false,
+        },
+        prs: [
+          {
+            provider: "github.com",
+            number: 999,
+            org: "elsewhere",
+            repo: "other",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/elsewhere/other/pull/999",
+          },
+          {
+            provider: "github.com",
+            number: 144,
+            org: "tobi",
+            repo: "disktree",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/tobi/disktree/pull/144",
+          },
+        ],
+      },
+    });
+    const localBranch = (): Element | undefined =>
+      [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section")]
+        .find((section) => section.textContent?.startsWith("Local branch"));
+
+    const list = openPrList();
+    const unrelatedPr = within(list).getByRole("button", { name: /Open elsewhere\/other#999/ });
+    fireEvent.focus(unrelatedPr);
+    expect(localBranch()).toBeUndefined();
+    fireEvent.blur(unrelatedPr);
+
+    fireEvent.focus(within(list).getByRole("button", { name: /Open tobi\/disktree#144/ }));
+    expect(localBranch()).toHaveTextContent("Behind upstream/main0 commitsAhead of upstream/main1 commit");
+  });
+
   it("marks Agent threads and explains their messaging role", () => {
     const { container } = renderRow({
       thread: {
@@ -1142,8 +1312,10 @@ describe("ThreadRow chip flow", () => {
       },
     });
 
-    expect(screen.getByText("pwrdrvr/PwrAgent#1024")).toBeInTheDocument();
-    expect(screen.queryByText("#1024")).not.toBeInTheDocument();
+    // The `org/repo` prefix is its own span so it can ellipsize while the
+    // number stays, so the label's text spans two nodes.
+    const labels = [...document.querySelectorAll(".pr-chip__label")].map((label) => label.textContent);
+    expect(labels).toEqual(["pwrdrvr/PwrAgent#1024"]);
   });
 
   it("keeps primary-repository PR chips unqualified", () => {
@@ -1224,8 +1396,9 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#3160")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrDisk#39")).toBeInTheDocument();
+    // Each row's chip draws the `org/repo` prefix as its own span, as the
+    // sidebar chip does, so read the whole label.
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#3160", "pwrdrvr/PwrDisk#39"]));
     const hasLocalBranch = (): boolean =>
       [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section-title")]
         .some((title) => title.textContent === "Local branch");
@@ -1308,8 +1481,7 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#42")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrAgent#1024")).toBeInTheDocument();
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#42", "pwrdrvr/PwrAgent#1024"]));
   });
 
   it("dismisses the PR tooltip on window blur (cmd-tab away leaves no mouseleave)", () => {

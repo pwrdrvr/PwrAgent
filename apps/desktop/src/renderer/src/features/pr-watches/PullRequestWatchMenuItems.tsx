@@ -34,128 +34,139 @@ export function PullRequestWatchMenuItems(props: {
   /** Closes the menu before an item acts. */
   onClose: () => void;
 }) {
-  const context = useThreadPrWatchIndicatorsContext();
-  const threadWatches = useThreadPrWatches(props.thread);
-  if (!context || !canManageThreadPrWatches(context, props.thread)) {
+  const entries = usePullRequestWatchMenuEntries(props.thread, props.pr);
+  if (entries.length === 0) {
     return null;
   }
-  const prKey = buildPullRequestStatusKey(props.pr);
+  return (
+    <>
+      <div className="thread-context-menu__separator" role="separator" />
+      {entries.map((entry) => (
+        <button
+          key={entry.key}
+          role="menuitem"
+          type="button"
+          onClick={() => {
+            props.onClose();
+            entry.run();
+          }}
+        >
+          {entry.aside !== undefined ? (
+            <>
+              <span>{entry.label}</span>
+              <span
+                className={`thread-context-menu__aside${
+                  entry.asideMono ? " thread-context-menu__aside--mono" : ""
+                }`}
+              >
+                {entry.aside}
+              </span>
+            </>
+          ) : entry.label}
+        </button>
+      ))}
+      <div className="thread-context-menu__separator" role="separator" />
+    </>
+  );
+}
+
+/** One watch action in a PR chip's menu. */
+export type PullRequestWatchMenuEntry = {
+  key: string;
+  label: string;
+  /** Set like a shortcut on the right of the item. */
+  aside?: string;
+  asideMono?: boolean;
+  run: () => void;
+};
+
+/**
+ * The watch actions `thread` offers for `pr`, in menu order. The sidebar's
+ * row menu draws them as `PullRequestWatchMenuItems`; a chip's own menu
+ * (`PrChipContextMenu`) lists them as items. Empty where this window cannot
+ * manage the thread's watches, or for no thread.
+ */
+export function usePullRequestWatchMenuEntries(
+  thread: NavigationThreadSummary | undefined,
+  pr: PrSummary,
+): PullRequestWatchMenuEntry[] {
+  const context = useThreadPrWatchIndicatorsContext();
+  const threadWatches = useThreadPrWatches(thread);
+  if (!thread || !context || !canManageThreadPrWatches(context, thread)) {
+    return [];
+  }
+  const prKey = buildPullRequestStatusKey(pr);
   const watches = threadWatches?.watches.filter((watch) => watch.prKey === prKey) ?? [];
   const localCiWatch = watches.find(isCiWatch);
   // A peer's row names its CI watch by mark.
-  const peerMark = props.thread.federation
-    ? props.thread.prCiWatches?.filter((mark) => mark.prKey === prKey).at(-1)
+  const peerMark = thread.federation
+    ? thread.prCiWatches?.filter((mark) => mark.prKey === prKey).at(-1)
     : undefined;
   const ciWatch: PrWatchStopTarget | undefined = localCiWatch ?? (peerMark
-    ? { backend: props.thread.source, threadId: props.thread.id, watchId: peerMark.watchId }
+    ? { backend: thread.source, threadId: thread.id, watchId: peerMark.watchId }
     : undefined);
   const terminalWatch = watches.find((watch) => !isCiWatch(watch));
   const stop = context.stop;
   const ask = context.askAgentToWatchCi;
   const watchCi = context.watchCi;
-  const lifecycle = resolveLifecycleState(props.pr);
-  const canAsk = Boolean(ask) && !ciWatch && lifecycle === "open";
-  const canWatch = Boolean(watchCi) && !ciWatch && canWatchPrCi(props.thread, props.pr);
+  const lifecycle = resolveLifecycleState(pr);
   // A merge build watch is this thread's own Continue After wait on the PR.
-  const mergeBuildWait = mergeBuildWaitForPr(threadWatches?.mergeBuildWaits, props.pr);
+  const mergeBuildWait = mergeBuildWaitForPr(threadWatches?.mergeBuildWaits, pr);
   const mergeBuild = mergeBuildWait
-    ? describeMergeBuildWatch({ waits: [mergeBuildWait], defaultOn: false, prUrl: props.pr.url })
+    ? describeMergeBuildWatch({ waits: [mergeBuildWait], defaultOn: false, prUrl: pr.url })
     : undefined;
   const stopMergeBuild = context.stopMergeBuild;
   const watchMergeBuild = context.watchMergeBuild;
-  const canStopMergeBuild = Boolean(stopMergeBuild && mergeBuildWait);
+  const entries: PullRequestWatchMenuEntry[] = [];
+  if (stop && ciWatch) {
+    const runAttempt = localCiWatch ? readWatchRunAttempt(localCiWatch) : peerMark?.runAttempt;
+    entries.push({
+      key: "stop-ci",
+      label: "Stop Waiting for CI",
+      ...(runAttempt !== undefined ? { aside: `attempt ${runAttempt}`, asideMono: true } : {}),
+      run: () => void stop(ciWatch, thread),
+    });
+  }
+  if (stop && terminalWatch) {
+    entries.push({
+      key: "stop-terminal",
+      label: "Stop Watching for Merge",
+      run: () => void stop(terminalWatch, thread),
+    });
+  }
+  if (stopMergeBuild && mergeBuildWait) {
+    entries.push({
+      key: "stop-merge-build",
+      label: "Stop Watching Merge Build",
+      ...(mergeBuild ? { aside: mergeBuild.detail } : {}),
+      run: () => void stopMergeBuild(thread, mergeBuildWait),
+    });
+  }
+  if (watchCi && !ciWatch && canWatchPrCi(thread, pr)) {
+    entries.push({
+      key: "watch-ci",
+      label: "Watch CI",
+      run: () => void watchCi(thread, pr),
+    });
+  }
   // A closed PR never merges; a merged one may still be building. Only a PR
   // on the thread's primary repository is one whose merge PwrAgent sees.
-  const canWatchMergeBuild = Boolean(watchMergeBuild) && !mergeBuildWait && lifecycle !== "closed"
-    && pullRequestMatchesRepositoryKey(props.pr, props.thread.primaryGitRepository);
-  if (!(stop && (ciWatch || terminalWatch)) && !canAsk && !canWatch && !canStopMergeBuild && !canWatchMergeBuild) {
-    return null;
+  if (
+    watchMergeBuild && !mergeBuildWait && lifecycle !== "closed"
+    && pullRequestMatchesRepositoryKey(pr, thread.primaryGitRepository)
+  ) {
+    entries.push({
+      key: "watch-merge-build",
+      label: "Watch Merge Build",
+      run: () => void watchMergeBuild(thread, pr),
+    });
   }
-  const runAttempt = localCiWatch ? readWatchRunAttempt(localCiWatch) : peerMark?.runAttempt;
-  return (
-    <>
-      <div className="thread-context-menu__separator" role="separator" />
-      {stop && ciWatch ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            void stop(ciWatch, props.thread);
-          }}
-        >
-          <span>Stop Waiting for CI</span>
-          {runAttempt !== undefined ? (
-            <span className="thread-context-menu__aside thread-context-menu__aside--mono">
-              attempt {runAttempt}
-            </span>
-          ) : null}
-        </button>
-      ) : null}
-      {stop && terminalWatch ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            void stop(terminalWatch, props.thread);
-          }}
-        >
-          Stop Watching for Merge
-        </button>
-      ) : null}
-      {canStopMergeBuild ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            void stopMergeBuild!(props.thread, mergeBuildWait!);
-          }}
-        >
-          <span>Stop Watching Merge Build</span>
-          {mergeBuild ? (
-            <span className="thread-context-menu__aside">{mergeBuild.detail}</span>
-          ) : null}
-        </button>
-      ) : null}
-      {canWatch ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            void watchCi!(props.thread, props.pr);
-          }}
-        >
-          Watch CI
-        </button>
-      ) : null}
-      {canWatchMergeBuild ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            void watchMergeBuild!(props.thread, props.pr);
-          }}
-        >
-          Watch Merge Build
-        </button>
-      ) : null}
-      {canAsk ? (
-        <button
-          role="menuitem"
-          type="button"
-          onClick={() => {
-            props.onClose();
-            ask!(props.thread, props.pr);
-          }}
-        >
-          Ask Agent to Watch CI
-        </button>
-      ) : null}
-      <div className="thread-context-menu__separator" role="separator" />
-    </>
-  );
+  if (ask && !ciWatch && lifecycle === "open") {
+    entries.push({
+      key: "ask-agent-watch-ci",
+      label: "Ask Agent to Watch CI",
+      run: () => ask(thread, pr),
+    });
+  }
+  return entries;
 }

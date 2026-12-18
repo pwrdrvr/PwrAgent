@@ -1,7 +1,42 @@
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
+import {
+  latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
+} from "@pwragent/shared/turn-error";
+import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
+import { ScriptToolError } from "@pwragent/shared/script-tools";
+import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
+import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
+import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
+import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
+import { PendingServerRequests } from "./pending-server-requests";
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
+import { ArchiveDisplayDemand } from "./archive-display-demand";
+import { matchesFactoryOrigin } from "../factory/factory-repository";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
+import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
+import { getAutomationStorage } from "../storage/desktop-automation-storage";
+import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
+import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import { transcriptRelativeLinkBase } from "../transcript-files";
+import { resolveScratchProjectsRoot } from "./scratch-projects";
+import {
+  buildSandboxedGitConfigTodo,
+  readSandboxedGitConfigFailure,
+} from "../acp/antigravity-sandbox-git-config";
 import { snapshotCodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
-import { isResourceCheckoutCleanupCall, type CheckoutToolHandler, type CheckoutToolMode } from "../agent-tools/pwragent-resource-checkout-agent-tools";
+import {
+  isResourceCheckoutCleanupCall, LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES, RESOURCE_CHECKOUT_TOOL_NAMES,
+  type CheckoutToolHandler, type CheckoutToolMode,
+} from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import type { ThreadModelSettings } from "./thread-model-settings";
 import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
@@ -24,12 +59,16 @@ import type { ForgeToolBridge } from "./forge-tool-bridge";
 import type { ThreadInspectionTools } from "./thread-inspection-tools";
 import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
+import { managedReviewEscalationDecline } from "./managed-review-approvals";
 import { resolveLocalReviewWorktreeRoot } from "./review-workspace-guard";
 import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { isOnlyTaskMonitorWake, type SubAgentMonitorService } from "./subagent-monitor-service";
 import type { ThreadUsageLedger } from "./thread-usage-ledger";
-import type { ThreadArchiveCoordinator } from "./thread-archive-coordinator";
+import {
+  ClaudeOrphanArchiveStaleError,
+  type ThreadArchiveCoordinator,
+} from "./thread-archive-coordinator";
 import type { RegistryHostPorts, RegistryReadThreadRequest } from "./registry-host-ports";
 import type { ThreadWorkspaceService } from "./thread-workspace-service";
 import type { ThreadDirectoryService } from "./thread-directory-service";
@@ -43,12 +82,13 @@ import { countAgentTools, filterAdvertisedAgentTools, isAgentToolCallAllowed } f
 import { isAgentToolAdvertisedLocally, localAgentToolAllowlist, localAgentToolRefusal, localMemberRole } from "../member-containment";
 import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-admission";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
-import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOwnerHostServices } from "../owner-host";
+import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
+import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
 import { ThreadSteeringLifecycle, type ThreadSteeringSubmission } from "@pwragent/owner-core/thread-steering-lifecycle";
-import { ThreadSteerSubmissionLifecycle, type PreparedAcpSteer, type PreparedCodexSteer } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
+import { CompactTurnSteerDeferred, ThreadSteerSubmissionLifecycle, type PreparedAcpSteer, type PreparedCodexSteer } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { ThreadTitleLifecycle, extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
 import {
   ThreadNamingLifecycle,
@@ -65,17 +105,25 @@ import { GET_CURRENT_TURN_INPUT_SOURCE } from "../agent-tools/current-turn-input
 import { SELF_STARTED_TURN_ENTRY_PREFIX } from "./thread-pending-wakes";
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
 import type { ThreadTodoMessageTarget } from "@pwragent/shared/contracts/thread-todos";
-import { ClaudeBackend, ClaudeTurnActiveError } from "../claude/claude-backend";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
+import {
+  ClaudeBackend,
+  ClaudeTurnActiveError,
+  isClaudeCompactTurnInput,
+  type ClaudeOwnSessionGoneEvent,
+} from "../claude/claude-backend";
 import {
   findAdvertisedAcpCompactCommand,
   formatAcpCompactCommandPrompt,
+  isAcpCompactPromptBlocks,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import type { AcpImageInput } from "../acp/acp-image-input";
 import { checkAgentAccessRequest, isAgentAccessRefusalMessage } from "../agent-tools/agent-access-ceiling";
 
 
 import type { ClaudeSelfStartedTurnSource } from "../claude/claude-self-started-turns";
-import { getReviewAutoFixRuns } from "../thread-reviews/review-auto-fix";
 import { isReviewFixTurnInput } from "./agent-review-submission";
 import type { ForgeReadHandler } from "../agent-tools/pwragent-forge-agent-tools";
 import type { ForgePrToolHandler, ForgePrToolPreflight } from "../agent-tools/pwragent-forge-pr-agent-tools";
@@ -87,9 +135,13 @@ import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
-import { findAcpPermissionModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import {
+  applySetupProgressToStartupStages,
+  changeThreadStartupStage,
+  settleThreadStartupStages,
+} from "@pwragent/shared/thread-startup-stages";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -119,6 +171,8 @@ import {
   type RestartGateState,
 } from "./restart-continuation-gate";
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
+import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
+import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
 import { analyzeUsageActivity, usageAnalysisModelBackend } from "./usage-activity-analysis";
 import { readCodexAccountTokenUsage } from "./codex-account-token-usage";
@@ -140,17 +194,26 @@ import {
 } from "@pwragent/shared/contracts/usage-activity";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { joinConcurrent } from "../../shared/concurrent-work";
-import { publishedPrCommitShas } from "../../shared/pull-request-publication";
 import {
+  openPrBaseHints,
+  publishedPrCommitShas,
+  type OpenPrBaseHint,
+} from "../../shared/pull-request-publication";
+import {
+  acpModelMayRunOnLocalProvider,
   attributeCodexProviderUsageLine,
+  codexProviderIdOfModel,
+  providerRunsOnHarness,
   withCodexProviderSnapshotRates,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
+  type OpenCodeVaultProviderEndpoint,
 } from "@pwragent/shared/codex-model-providers";
 import {
   isThreadLockRefusal,
   normalizeThreadLockNote,
   threadLockRefusalMessage,
+  threadMovingRefusalMessage,
 } from "@pwragent/shared/thread-lock";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import {
@@ -167,6 +230,7 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { type ThreadPendingWakeHold } from "@pwragent/shared/contracts/thread-pending-wakes";
 import {
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   navigationWorkingStatePath as resolveThreadWorkingStatePath,
 } from "@pwragent/shared/navigation-query-events";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -174,6 +238,7 @@ import {
 } from "../pr-status/forge-reference";
 import {
   projectThreadDisplay,
+  threadDisplayRange,
   readThreadSubAgentPanel,
   threadDisplayAccountingTurns,
   type ThreadSubAgentPanel,
@@ -183,12 +248,13 @@ import { buildIncomingWorkSummary } from "./thread-work-notification";
 import { stackFileReadsFromItem, ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import type { StackNotice } from "@pwragent/shared/contracts/thread-system-messages";
 import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinator";
+import type { StackThreadActivity } from "../stacks/stack-reader";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { mergeCausalMessagingContext } from "./causal-messaging-context";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -204,6 +270,8 @@ import type {
 } from "../../shared/codex-protocol-capture";
 import {
   resolveActiveProfileName,
+  resolveActiveProfilePath,
+  resolvePwragentRoot,
 } from "../profile";
 import {
   createThreadSearchStorage,
@@ -215,18 +283,20 @@ import type {
 import {
   antigravityThreadBrainRoots,
   materializeTranscriptImageEventForRenderer,
+  shouldMaterializeLiveTranscriptImageEvent,
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { isGoalActivationEntry, ThreadGoalControl, type ThreadGoalGate } from "./thread-goal-control";
+import { ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
-import type { AcpMcpRegistrationSource, AcpMcpServerRegistration } from "../acp/acp-client";
+import { AcpSessionTransferBusyError, type AcpMcpRegistrationSource, type AcpMcpServerRegistration } from "../acp/acp-client";
 import {
   buildCodexAgentInstructionUpdate,
   providerDeliveredAgentInstructions,
 } from "../../shared/agent-instruction-delivery";
 import { usageActivityScope } from "./overlay-transcript-entries";
 import { pageNormalizedReplay } from "./thread-replay-pagination";
+import { nextThreadReplayTurn } from "@pwragent/shared/thread-replay-paging";
 import {
   type AcpBackendId,
   type AppServerBackgroundTask,
@@ -235,6 +305,7 @@ import {
   type ArchiveWorktreeResponse,
   type ArchiveThreadRequest,
   type ArchiveThreadResponse,
+  type ThreadBusyRefusal,
   type AppServerListSkillsRequest,
   type AppServerListSkillsResponse,
   type AppServerNotification,
@@ -242,11 +313,14 @@ import {
   type AppServerPendingThreadStartPhase,
   type AppServerPendingThreadStartReport,
   type AppServerPendingRequestNotification,
+  type PendingRequestSubAgentOrigin,
   type AppServerReadThreadRequest,
   type AppServerReadThreadResponse,
   type AppServerThreadAutoCompactionStatus,
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
+  type AppServerThreadReasoningEntry,
+  type AppServerThreadActivityEntry,
   type AppServerThreadReviewEntry,
   type AppServerThreadReplay,
   type AppServerRenamedTitleSource,
@@ -254,6 +328,7 @@ import {
   type AppServerThreadSummary,
   type AppServerTurnInputItem,
   type AppServerAvailableCommandSummary,
+  type AppServerBackendScope,
   type AppServerBackendKind,
   type AppServerBackendWake,
   type CodexThreadEnvironmentRuntime,
@@ -279,12 +354,15 @@ import {
   type ReadThreadWorktreeLockResponse,
   type RemoveLockedThreadWorktreesRequest,
   type RemoveLockedThreadWorktreesResponse,
+  type AppServerApprovalPolicy,
+  type AppServerReasoningSummary,
   type WorktreeLockedKept,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type NavigationLaunchpadAgent,
   type SetThreadLockResponse,
   type ThreadLock,
+  type ThreadLockContinuation,
   type ThreadLockSource,
   type CodexEnvironmentOption,
   type EditGroupCommitInput,
@@ -321,12 +399,14 @@ import {
   type NavigationLaunchpadDefaults,
   applyNavigationLaunchpadProviderSettingsPatch,
   buildThreadIdentityKey,
+  classifyPendingServerRequestAttentionKind,
   navigationLaunchpadProviderKey,
   parseThreadIdentityKey,
   resolveDefaultLaunchpadExecutionMode,
   isAcpBackendId,
   isAppServerBackendKind,
   isSubthreadLaunchpadKey,
+  isNavigationQueuedTurnHeld,
 } from "@pwragent/shared/contracts/navigation";
 import {
   type PreviewThreadRewindRequest,
@@ -338,6 +418,7 @@ import {
   type AgentEvent,
   type AppServerCollaborationModeRequest,
   type CodexEnvironmentStartupFailure,
+  type ThreadStartupStage,
   type CodexEnvironmentSetupProgressEvent,
   type CancelQueuedTurnResponse,
   type MoveQueuedTurnRequest,
@@ -347,21 +428,24 @@ import {
   type ReleaseQueuedTurnResponse,
   type CheckThreadBranchDriftRequest,
   type CheckThreadBranchDriftResponse,
-  type ConfigureGrokWorkflowBudgetRequest,
-  type ConfigureGrokWorkflowBudgetResponse,
   type ControlActiveTurnRequest,
   type ControlActiveTurnResponse,
   type ControlActiveTurnErrorCode,
+  type QueueReceipt,
   type ForkThreadResponse,
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
   type ListCodexMcpServersResponse,
+  type ReadMcpAppRequest,
+  type ReadMcpAppResponse,
+  type CallMcpAppToolRequest,
   type ListThreadMcpServersRequest,
   type ListThreadMcpServersResponse,
   type ReloadCodexMcpServersResponse,
   type ReloadCodexMcpServersRequest,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type MaterializeDirectoryLaunchpadRequest,
@@ -411,6 +495,12 @@ import {
   type DismissFailedSubAgentsResponse,
   type StopSubAgentRequest,
   type StopSubAgentResponse,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
+  type ListCodexHooksRequest,
+  type ListCodexHooksResponse,
+  type CodexTokenMiserHookConsent,
+  type ReadCodexTokenMiserHookConsent,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -426,9 +516,10 @@ import { classifyDirectory, navigationPathIdentity, orderByHomePreference } from
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import { parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
-import { type FederationInstanceId, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
+import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   type InspectTokenMiserOutputRequest,
   type InspectTokenMiserOutputResponse,
@@ -515,6 +606,7 @@ import {
   type AcpRuntimeClient,
   type AcpSessionMetadata,
 } from "./acp-backend-adapter";
+import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
 import {
   CodexThreadBusyBeforeStartError,
@@ -560,6 +652,7 @@ import {
 import {
   type PwrAgentFederatedThreadInspectionHandler,
   type PwrAgentFederatedThreadMutationHandler,
+  type PwrAgentFederatedThreadReactionsHandler,
   type PwrAgentThreadInspectionHandler,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import {
@@ -570,19 +663,28 @@ import {
   type PwrAgentMessagingHandler,
 } from "../agent-tools/pwragent-messaging-agent-tools";
 import {
+  type LocalThreadOrchestrationRequest,
   PwrAgentFederatedThreadMessageError,
   type PwrAgentFederatedThreadControlHandler,
   type PwrAgentFederatedThreadMessageHandler,
   type PwrAgentThreadOrchestrationHandler,
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
+import type { CreateInstanceThreadToolArgs, PwrAgentFederationContext } from "@pwragent/shared/contracts/federation-tools";
+import { sameCausalMessagingSource } from "@pwragent/shared/messaging-causal-context";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import {
   type PwrAgentThreadTodoHandler,
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
+import type { PromptTemplateOwner } from "../agent-tools/pwragent-prompt-template-agent-tools";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
+import { threadPromptContext, threadPromptIssue } from "../saved-prompts/prompt-context-tokens";
+import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
-import type { DynamicToolPermissionCheck, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
+import type { DiscoveryTool, DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 
 import { buildAutomationMcpConsent, isMcpToolApproval } from "../mcp-connections/mcp-approval-consent";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -596,14 +698,19 @@ import {
   toDynamicToolResponse,
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
+import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
+import { codexSkillIndex } from "../agent-tools/pwragent-workflow-skills";
+import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
   MESSAGING_EAGER_TOOLS,
+  PWRAGENT_TOOL_SEARCH,
   VOICE_MANAGER_EAGER_TOOLS,
   withPwrAgentToolDiscovery,
 } from "../agent-tools/pwragent-tool-search";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
-import { researchToolsOffered, researchToolSurface, type ResearchAgentHandler, type ResearchToolSurface } from "../agent-tools/pwragent-research-agent-tools";
+import type { ResearchAgentHandler } from "../agent-tools/pwragent-research-agent-tools";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { agentToolFailure, agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import type { MessagingWorkingUpdatesHandler } from "../agent-tools/messaging-working-updates-agent-tools";
@@ -612,18 +719,32 @@ import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-servi
 import {
   TokenMiserHookBridge,
 } from "../token-miser/token-miser-hook-bridge";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
+import {
+  codexTokenMiserThreadHookConfig,
+  listLegacyCodexTokenMiserPlugins,
+} from "../token-miser/token-miser-codex-hooks";
+import {
+  approveTokenMiserHooks,
+  readTokenMiserHookInventory,
+  tokenMiserConsentFingerprint,
+  tokenMiserHooksApproved,
+  tokenMiserHooksNeedingConsent,
+  type TokenMiserHookPreference,
+} from "../token-miser/token-miser-hook-consent";
 import {
   TOKEN_MISER_ACTIVATION_FILENAME,
   type TokenMiserActivationStatus,
 } from "../token-miser/token-miser-types";
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
+import { BoundedCommandCapture } from "../token-miser/bounded-command";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   type AgentToolMcpClientContext,
   type AgentToolMcpRegistration,
   type AgentToolMcpServerLike,
+  type CodexAgentToolMcpResult,
   type ResolvedAgentToolMcpCallContext,
 } from "../agent-tools/agent-tool-mcp-server";
 
@@ -649,6 +770,7 @@ import {
   ThreadInfoStore,
   type ThreadInfo,
   type ThreadInfoIdentity,
+  type ThreadWithEnvironmentOptions,
 } from "./thread-info-store";
 import {
   type ProviderThreadSnapshotStorage,
@@ -660,6 +782,7 @@ import {
 } from "./thread-working-state-refresh-policy";
 import type { AcpAvailableCommandsStorage } from "@pwragent/owner-core/acp-storage";
 import { WorktreeArchiveService } from "./worktree-archive-service";
+import { checkWorktreeDirectory } from "./worktree-directory-probe";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 
 import { CheckoutPathOwners } from "./checkout-path-owners";
@@ -672,6 +795,21 @@ import {
 
 
 import { getMainLogger } from "../log";
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+  resolveFederatedCallerOrigin,
+  type ProviderInvocationCallerOrigin,
+} from "@pwragent/shared/provider-automation-policy";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
+import {
+  buildRedirectTodoDedupeKey,
+  buildSendMessageRedirectTodoInput,
+} from "./provider-automation-todo-redirect";
 import {
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
@@ -695,7 +833,8 @@ import {
   type BackendModelCatalogCallerReason,
 } from "./backend-model-catalog";
 import {
-  listCodexEnvironmentOptions,
+  isCodexEnvironmentDiscoveryTimeout,
+  listBackgroundCodexEnvironmentOptions,
 } from "./codex-environment-config";
 import { assertThreadModelSettingsAvailable } from "./thread-model-admission";
 import { setupVariablesForAgent } from "./agent-setup-variables";
@@ -703,8 +842,12 @@ import {
   CodexEnvironmentStartupError,
 } from "./codex-environment-runtime";
 import {
+  isGoalActivationEntry,
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchBusy,
+  ThreadTurnQueueDispatchDeferred,
+  QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
@@ -741,6 +884,11 @@ import {
   stageTurnInputAttachmentsForRetention,
 } from "./turn-input-attachment-files";
 import {
+  appendQuestionnaireAnswerImages,
+  MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+  validateQuestionnaireAnswers,
+} from "./questionnaire-answer-images";
+import {
   PdfAttachmentStore,
   type PendingPdfAttachment,
 } from "../pdf/pdf-attachment-store";
@@ -765,7 +913,7 @@ import {
   pendingRequestDecisionFromMessagingApproval,
   questionnaireAnswerHasValue,
   queuedTurnDisplayText,
-  queuedTurnPauseParams,
+  queuedTurnDispatchParams,
   readFileChangeApprovalFile,
   readNotificationProjectLabel,
   readStatusType,
@@ -798,6 +946,7 @@ import {
   type LocalPullRequestAuthorityResolver,
   type McpProjectToolApprovalCardOffer,
   type MessagingArchiveCleaner,
+  type MessagingArchiveCleanupResult,
   type MessagingArchiveCleanupStore,
   type ModelSettings,
   type ObservedCodexSettings,
@@ -808,8 +957,10 @@ import {
   type PullRequestReferenceResolver,
   type QuietRestartTarget,
   type QuitThreadSource,
+  type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
+  type ArchivedMetadataObservation,
   type StartingTurnOrigin,
   type StartupProviderThreadRefresh,
   type ThreadGitWorkingStateRefreshHandler,
@@ -850,6 +1001,7 @@ import {
   shouldBackfillCodexDirectoryRelationships,
   shouldEnrichThreadDirectories,
   threadOrchestrationFailure,
+  withDirectTurnStart,
 } from "./backend-registry-runtime-helpers";
 import { executionModeSettings } from "./execution-mode-settings";
 import {
@@ -872,6 +1024,7 @@ import {
   GROK_TITLE_HELPER_SESSION_POLICY,
   assistantOutputForTurn,
   attachReviewEntryMetadata,
+  reconcileNativeReviewReplay,
   buildTitleEligibilityLogDetails,
   buildTurnCausalMessagingContextId,
   buildTurnUserMessageOriginId,
@@ -894,8 +1047,10 @@ import {
   readRecord,
 } from "./backend-registry-notification-values";
 import {
+  PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME,
   TOKEN_MISER_MANAGED_CAPABILITY_REASON,
   buildClaudeConnectionMcpServerName,
+  buildCodexAgentToolsMcpConfig,
   buildCodexConnectionMcpConfig,
   buildCodexParentDynamicToolSpecs,
   buildCodexPdfMcpConfig,
@@ -955,13 +1110,13 @@ import {
   isLikelyToolManagedWorktreePath,
   linkedDirectoryWorktreePath,
   normalizeLinkedDirectoryKind,
+  normalizeWorktreePathForComparison,
   overlayHasHandoffWorkspace,
   pendingStartedThreadMatchesFilter,
   pendingStartedThreadWorkspaceMatches,
   readCurrentGitBranch,
   resolveBranchDriftExpectedBranch,
   resolveExpectedThreadBranch,
-  resolveLinkedDirectoryWorkspaceCwd,
   resolveThreadWorkspaceCwd,
   retainPendingStartedThreadWorkspace,
   toForwardSlashes,
@@ -991,6 +1146,27 @@ import {
 } from "./thread-inspection-summaries";
 import {
 } from "./thread-forge-helpers";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
+import { THREAD_GIT_NO_CHECKOUT_MESSAGE } from "@pwragent/shared/contracts/thread-git-actions";
+import {
+  buildCommitDraftPrompt,
+  COMMIT_MESSAGE_SCHEMA,
+  commitAndPushCheckout,
+  defaultThreadGitRunner,
+  formatDraftedCommitMessage,
+  readCommitDraftMaterial,
+  readCommitPushPlan,
+  switchCheckoutBranch,
+} from "./thread-git-actions";
 
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -1037,13 +1213,35 @@ function logBackendLifecycleNotification(
   }
 }
 
+const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
+/** A thread read at least this slow is logged, so a slow open can be traced. */
+const SLOW_THREAD_READ_MS = 500;
+/** A starting row's setup output refreshes at most this often. */
+const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
+
+function requestsStartupArchiveDisplay(callerReason?: ThreadListCallerReason): boolean {
+  return callerReason === "renderer-navigation-query" || callerReason === "federation-navigation-query"
+    || callerReason === "navigation-snapshot" || callerReason === "ipc-list-threads";
+}
+
+function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
+  return callerReason === "archive-cleanup"
+    || callerReason === "startup-provider-refresh"
+    || callerReason === "authentication-recovery";
+}
+
+function shouldEnrichThreadEnvironmentOptions(callerReason?: ThreadListCallerReason): boolean {
+  // Ownership and CWD checks only need provider inventory and workspace metadata.
+  return callerReason !== "turn-cwd" && callerReason !== "durable-turn-ownership";
+}
 
 class CompactionRecoveryRevoked extends Error {
   constructor(readonly status: "busy" | "discarded" = "discarded") { super("Compaction recovery admission was revoked"); }
 }
 
 type IdleSubmission = {
+  routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
   threadId: string;
   input: AppServerTurnInputItem[];
@@ -1051,15 +1249,71 @@ type IdleSubmission = {
   messageOrigin?: AppServerThreadMessageOrigin;
   isCompactCommand?: boolean;
   canAdmit?: () => boolean | Promise<boolean>;
+  /** Final synchronous check after every member has prepared for dispatch. */
+  stillCurrent?: () => boolean;
 };
+
+function queuedMessageReceipt(receipt: QueueReceipt) {
+  return {
+    queueStatus: "queued" as const,
+    queueEntryId: receipt.queueEntryId,
+    ...(receipt.position === undefined ? {} : { position: receipt.position }),
+    ...(receipt.sendPosition === undefined ? {} : { sendPosition: receipt.sendPosition }),
+    ...(receipt.queueBlocker ? { queueBlocker: receipt.queueBlocker } : {}),
+    guidance: "Queued for delivery. To revise this message, use send_message_to_thread with its queueEntryId as replaceQueueEntryId and a complete prompt. Recover your local pending IDs with get_thread_status on the target. A stale ID fails without adding a message.",
+  };
+}
 
 /** What `submitTurnIfIdle` returns when a wake may join a running turn. */
 type JoinedSubmissionResult =
   | ThreadTurnQueueImmediateSubmissionResult
   | Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>;
 
+type CreationNavigationIndex = {
+  directories: NavigationDirectorySummary[];
+  threads: NavigationThreadSummary[];
+};
+
+function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): number {
+  if (mode === "full-access") {
+    return 2;
+  }
+  if (mode === "auto") {
+    return 1;
+  }
+  return 0;
+}
+
+type SteerFileDelivery = {
+  localBatch?: StagedThreadFiles;
+  remoteFiles?: AppServerTurnInputItem[];
+};
+
 export class DesktopBackendRegistry {
+  /** Immediate admissions only. This authority is never restored from a receipt. */
+  private readonly factoryBuilderStarts = new Map<string, {
+    entryId: string;
+    bounds: BoundedDurableTurnStart;
+    providerMayHaveStarted: boolean;
+  }>();
   readonly context: RegistryContext;
+  // A failure can beat the admission response, before the owner has flushed its overlay.
+  private readonly recentTurnErrors = new Map<string, ThreadTurnError>();
+
+  private rememberTurnError(backend: AppServerBackendKind, threadId: string, notification: AppServerNotification): void {
+    const error = terminalTurnError(notification, Date.now())!;
+    this.recentTurnErrors.set(buildActiveTurnKey(backend, threadId, error.turnId), error);
+    if (this.recentTurnErrors.size > 256) this.recentTurnErrors.delete(this.recentTurnErrors.keys().next().value!);
+  }
+
+  getTurnError(backend: AppServerBackendKind, threadId: string, turnId: string): ThreadTurnError | undefined {
+    return this.recentTurnErrors.get(buildActiveTurnKey(backend, threadId, turnId));
+  }
+
+  /** Native search may narrow the declarations Codex received, never add a checkout tool mid-turn. */
+  private readonly codexCheckoutDeclarations = new Map<string, readonly string[]>();
+  /** Codex can continue a goal without a registry turn start. Never infer its tools from live settings. */
+  private readonly lastCodexCheckoutTools = new Map<string, readonly string[]>();
   private readonly jobMonitorCreationDeferredTurns = new Set<string>();
   /** The PR and forge domain: forge tools, PR bindings and PR attachment. Importers use the facade below. */
   private readonly forgeToolBridge: ForgeToolBridge;
@@ -1079,6 +1333,25 @@ export class DesktopBackendRegistry {
   private readonly codexClient: BackendClient;
   private readonly configStore: RegistryDependencies["configStore"];
   private codexBackendSummary?: BackendSummary;
+  /**
+   * OpenAI-owned models most recently returned by a live Codex `model/list`.
+   * Retained across runtime invalidation and transient `model/list` failures
+   * so updating or switching Codex never drops the catalog back to the static
+   * fallback list while the replacement generation starts.
+   */
+  private lastDiscoveredCodexOwnModels?: BackendModelOption[];
+  /** True once `codexBackendSummary` reflects a live discovery or promotion for this generation. */
+  private codexSummaryDiscovered = false;
+  /** Monotonic revision so an older discovery or promotion refresh cannot overwrite a newer one. */
+  private codexSummaryRefreshRevision = 0;
+  /** Monotonic revision incremented on every Codex model-catalog invalidation so stale `model/list` replies cannot clobber `lastDiscoveredCodexOwnModels`. */
+  private codexModelCatalogRevision = 0;
+  private codexModelRevalidationRunning = false;
+  private codexModelRevalidationFailures = 0;
+  private codexModelRevalidationRetryAt = 0;
+  /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
+  private codexSummaryBroadcastBaseline?: string;
+  private codexLiveSummaryRefresh?: Promise<void>;
   private codexBackendGeneration = 0;
   /**
    * Bumped whenever the Codex limits are forgotten (an account or plan
@@ -1125,7 +1398,7 @@ export class DesktopBackendRegistry {
   private readonly acpSessionRuntimeOptions: AcpSessionRuntimeOptions;
   private readonly threadModelSettings: ThreadModelSettings;
   private readonly claudeBackend: ClaudeBackend;
-  private readonly claudeAgentToolMcpServer?: AgentToolMcpServerLike;
+  private readonly agentToolMcpServer?: AgentToolMcpServerLike;
   private closed = false;
   private shutdownRequested = false;
   private closeOperation?: Promise<void>;
@@ -1167,13 +1440,26 @@ export class DesktopBackendRegistry {
   private readonly threadTitleGenerationService?: ThreadTitleService;
   private readonly modelCatalog: BackendModelCatalog;
   private readonly codexEnvironmentCommandEnv?: NodeJS.ProcessEnv;
+  private readonly resolveCodexEnvironmentCommandEnv?: () => Promise<NodeJS.ProcessEnv>;
   private readonly threadListCacheOwnerId = `backend-thread-list-cache-${++threadListCacheSequence}`;
   private readonly threadListCache = new Map<string, ThreadListCacheState>();
+  private readonly codexInventorySequences = new WeakMap<AppServerThreadSummary[], number>();
+  private readonly pendingOppositeMembership = new Map<boolean, Promise<ReadonlySet<string> | undefined>>();
+  private readonly latestCompleteCodexInventory = new Map<boolean, number>();
+  private readonly threadListRowIndexes = new WeakMap<AppServerThreadSummary[], {
+    visited: number;
+    firstById: Map<string, AppServerThreadSummary>;
+    byBackend: Map<AppServerBackendKind, Map<string, AppServerThreadSummary>>;
+  }>();
   private threadListCacheRevision = 0;
   private createdThreadDirectoryVisibility = new Map<
     string,
     CreatedThreadDirectoryVisibility
   >();
+  private readCreationNavigation?: (signal: AbortSignal) => Promise<CreationNavigationIndex | undefined>;
+  private readPublishedCreationNavigation?: DesktopBackendRegistry["readCreationNavigation"];
+  private readonly pendingCreationPlacement = new Set<string>();
+  private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
     NavigationDirectorySummary
@@ -1220,7 +1506,10 @@ export class DesktopBackendRegistry {
     Map<string, NonNullable<AgentEvent["errorNoticeContext"]>>
   >();
   private readonly unsubscribers: Array<() => void> = [];
-  private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  private readonly pendingServerRequests = new PendingServerRequests();
+  private readonly pendingRequestNotificationKeys = new WeakMap<AppServerNotification, string>();
+  /** Requests an answer is being applied to; a second answer is refused. */
+  private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
     string,
     PendingRequestApprovalContext
@@ -1322,10 +1611,15 @@ export class DesktopBackendRegistry {
     withMutation: (identity, work) => this.withThreadLifecycleMutation(identity, work),
     assertUnlocked: ({ backend, threadId }) => this.assertThreadNotLocked(backend, threadId),
     wake: (identity) => this.threadArchiveCoordinator.ensureCheckoutAwake(identity),
+    admitCheckout: (identity, cwd) => this.threadWorkspaceService.admitTurnCheckout(identity, cwd),
   });
   private readonly pendingClaudeCompactions = new Set<string>();
+  private readonly inFlightClaudeCompactionStarts = new Map<string, Set<string>>();
+  private readonly rejectedCodexCompactTurns = new Map<string, string>();
+  private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
+  private readonly inboxSweepTimer: NodeJS.Timeout;
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
   private readonly runtimeInstanceId: string;
   private readonly registrySessionId: string;
@@ -1354,6 +1648,15 @@ export class DesktopBackendRegistry {
   private readonly providerThreadSnapshotStore?: ProviderThreadSnapshotStorage;
   private readonly retainedOwnerThreadStorage?: RetainedOwnerThreadStorage;
   private durableStartupThreadHydrationAttempted = false;
+  private savedStartupThreadRead?: {
+    source?: ThreadListCacheState;
+    membership?: Promise<AppServerThreadSummary[]>;
+    display?: Promise<AppServerThreadSummary[]>;
+  };
+  private savedStartupThreadMetadataHydrated = false;
+  private savedDisplayArchiveGeneration?: number;
+  private startupArchiveMetadataCacheKey?: string;
+  private forcedCodexArchiveCacheKey?: string;
   private startupProviderRefreshAttempted = false;
   private startupCodexRefreshFailed = false;
   private startupProviderRefreshPromise?: Promise<void>;
@@ -1366,6 +1669,10 @@ export class DesktopBackendRegistry {
    * stores, and their read errors reject the listing instead.
    */
   private readonly incompleteThreadLists = new WeakSet<readonly AppServerThreadSummary[]>();
+  // A stack read and a display share provider membership and archive demand.
+  // Only the display materializes picker options, once per provider observation.
+  private readonly deferredThreadEnvironments = new WeakMap<AppServerThreadSummary[], () => Promise<ThreadWithEnvironmentOptions[]>>();
+  private readonly threadEnvironmentRetryAt = new WeakMap<readonly AppServerThreadSummary[], number>();
   /**
    * In-flight terminal-notification label reconciliations, keyed by thread. A
    * burst of turn completions on threads this process never observed must cost
@@ -1388,28 +1695,44 @@ export class DesktopBackendRegistry {
    */
   private readonly observedThreadNames = new Map<
     string,
-    { title: string; titleSource: AppServerRenamedTitleSource }
+    { title: string; titleSource: AppServerRenamedTitleSource; observationSequence: number }
   >();
+  private lastThreadNameEventSequence = 0;
   private hasLoggedNotificationsEnabledError = false;
   private readonly threadTurnQueue: ThreadTurnQueue;
+  private readonly providerConcurrencyScheduler: ProviderConcurrencyScheduler;
+  private readonly providerConcurrencyAdmissionListeners: Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
+  private readonly routingTools?: RegistryDependencies["routingTools"];
+  get turnRouting() { return this.routingTools?.service; }
   private appManagementHandler?: PwrAgentAppManagementHandler;
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
+  private terminalOutputHandler?: TerminalOutputToolHandler;
+  assignedAgents?: DesktopAssignedAgents;
+  workflowHandler?: WorkflowHandler;
+  scriptHandler?: ScriptHandler;
+  private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
+  private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
   private checkoutHandler?: CheckoutToolHandler;
   private resourceCheckoutsEnabled: () => boolean = () => false;
   private hasCheckoutToCleanUp?: (backend: AppServerBackendKind, threadId: string) => boolean;
   private prepareCheckoutWakeup?: (entry: ThreadTurnQueueEntry, dependencyId: string) => Promise<AppServerTurnInputItem[]>;
   private researchEnabled: () => boolean = () => false;
+  private researchDecisionsReady?: () => Promise<boolean>;
+  private lastResearchDecisionsReady = false;
   private researchWorkerCheck?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
   private agentThreadActions?: AgentThreadActions;
   private messagingAgentToolService?: MessagingAgentToolService;
   private readonly changingCodexAgentThreadIds = new Set<string>();
   private readonly inFlightCodexAttachments = new Map<string, number>();
+  private readonly orphanClaudeArchives = new Map<string, Promise<boolean>>();
   private readonly messagingHandler: PwrAgentMessagingHandler =
     async (request) => {
       const pdfResponse = await handlePwrAgentPdfToolRequest({
@@ -1523,7 +1846,7 @@ export class DesktopBackendRegistry {
   /** The origin bound to this turn, else the thread's origin still awaiting its turn id. */
   private findStartingTurnOrigin(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): StartingTurnOrigin | undefined {
     let unbound: StartingTurnOrigin | undefined;
-    for (const entry of this.context.turnState.startingOrigins()) {
+    for (const entry of this.context.turnState.startingOriginsForThread(context)) {
       if (entry.backend !== context.backend || entry.threadId !== context.threadId) continue;
       if (entry.turnId === undefined) unbound = entry;
       else if (entry.turnId === context.turnId) return entry;
@@ -1531,7 +1854,7 @@ export class DesktopBackendRegistry {
     return unbound;
   }
 
-  private readonly currentTurnInputSource = (context: {
+  readonly currentTurnInputSource = (context: {
     backend: AppServerBackendKind; threadId: string; turnId?: string;
   }): TurnInputSource => {
     if (!context.turnId) return "unknown";
@@ -1607,7 +1930,9 @@ export class DesktopBackendRegistry {
     this.context.turnState.bindStartingOrigin(entry, turn);
     const identity = { ...turn, backend: entry.backend };
     const isPendingCodexTurn = entry.backend === "codex" && isPendingTurnId(turn.threadId, turn.turnId);
-    if (!entry.reviewFix && !isPendingCodexTurn) {
+    if (entry.reviewFix || this.isReviewFixTurn(identity)) {
+      this.managedReviewService.observeRepairReviewInput(identity);
+    } else if (!isPendingCodexTurn) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
@@ -1655,8 +1980,23 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgePrToolHandler(handler, preflight);
   }
 
-  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext): Promise<unknown> {
-    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context);
+  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext, onApprovalDelivered: () => void): Promise<unknown> {
+    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
+  }
+
+  prepareOperatorPullRequestPolicy(threadId: string, repository: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>[1]): Promise<() => void> {
+    return this.forgeToolBridge.prepareOperatorPullRequestPolicy(threadId, repository);
+  }
+
+  async trackFactoryPullRequest(threadId: string, url: string, fence: { prepareDispatch(): Promise<void>; assertCurrent(): void }): Promise<boolean> {
+    const result = await this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(
+      { backend: "codex", threadId, url }, { forgeUrl: true, ...fence },
+    );
+    return result.ok;
+  }
+
+  prepareFactoryStandingForgePolicy(...args: Parameters<ForgeToolBridge["prepareFactoryStandingForgePolicy"]>): Promise<() => void> {
+    return this.forgeToolBridge.prepareFactoryStandingForgePolicy(...args);
   }
 
   setForgeToolPolicyResolver(resolve: () => ForgeAgentToolPolicy): void {
@@ -1700,9 +2040,94 @@ export class DesktopBackendRegistry {
   }
 
   private readThreadAutoCompaction?: (backend: AppServerBackendKind, threadId: string) => AppServerThreadAutoCompactionStatus | undefined;
+  private readThreadTurnRecovery?: (
+    backend: AppServerBackendKind,
+    threadId: string,
+  ) => import("@pwragent/shared/turn-recovery").AppServerThreadTurnRecoveryStatus | undefined;
+  private controlThreadTurnRecoveryHandler?: (request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }) => Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse>;
+  private onTurnRecoveryOperatorActivity?: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }) => void;
 
   setThreadAutoCompactionReader(reader: typeof this.readThreadAutoCompaction): void {
     this.readThreadAutoCompaction = reader;
+  }
+
+  setThreadTurnRecoveryReader(reader: typeof this.readThreadTurnRecovery): void {
+    this.readThreadTurnRecovery = reader;
+  }
+
+  setThreadTurnRecoveryController(handler: typeof this.controlThreadTurnRecoveryHandler): void {
+    this.controlThreadTurnRecoveryHandler = handler;
+  }
+
+  setThreadTurnRecoveryOperatorActivityHook(hook: typeof this.onTurnRecoveryOperatorActivity): void {
+    this.onTurnRecoveryOperatorActivity = hook;
+  }
+
+  getBackendRateLimits(
+    backend: AppServerBackendKind,
+  ): readonly BackendRateLimitSummary[] | undefined {
+    return this.planLimits.limits(backend);
+  }
+
+  async resolveTurnRecoveryContext(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    ended?: boolean;
+  }): Promise<import("@pwragent/owner-core/turn-recovery-lifecycle").TurnRecoveryContext> {
+    if (this.closed) {
+      return { turnRunning: false, locked: true };
+    }
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const queued = this.threadTurnQueue.getQueuedEntries({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const hasQueuedWork = queued.some((entry) => !entry.paused);
+    const turnRunning = params.ended
+      ? false
+      : Boolean(this.getActiveTurnForThread({ backend: params.backend, threadId: params.threadId }));
+    const cached = this.getCachedThreadSummary({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const infoArchived = this.getThreadInfo({
+      backend: params.backend,
+      threadId: params.threadId,
+    })?.archived;
+    const archived =
+      cached?.archivedAt !== undefined
+      || (infoArchived !== undefined
+        ? infoArchived
+        : (overlay?.archiveRetentionStartedAt !== undefined
+          || overlay?.archiveTombstonedAt !== undefined));
+    return {
+      turnRunning,
+      hasQueuedWork,
+      archived,
+      settled: Boolean(overlay?.settledAt),
+      locked: Boolean(overlay?.lock),
+    };
+  }
+
+  async controlThreadTurnRecovery(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }): Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse> {
+    if (!this.controlThreadTurnRecoveryHandler) {
+      return { status: null };
+    }
+    return await this.controlThreadTurnRecoveryHandler(request);
   }
 
   setLocalPullRequestAuthorityResolver(resolver: LocalPullRequestAuthorityResolver | null | undefined): void {
@@ -1749,6 +2174,14 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.refreshOwnedThreadPullRequests(request);
   }
 
+  attachThreadPullRequest(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    url: string;
+  }): Promise<unknown> {
+    return this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(params);
+  }
+
   detachThreadPullRequest(params: DetachThreadPullRequestRequest): Promise<DetachThreadPullRequestResponse> {
     return this.forgeToolBridge.detachThreadPullRequest(params);
   }
@@ -1756,7 +2189,7 @@ export class DesktopBackendRegistry {
   canonicalizeNavigationThreadPullRequests(
     threads: NavigationSnapshot["threads"],
     demand?: PrMetadataDemand,
-    verifyAttachments = true,
+    verifyAttachments: boolean | ((thread: NavigationSnapshot["threads"][number]) => boolean) = true,
   ): Promise<NavigationSnapshot["threads"]> {
     return this.forgeToolBridge.canonicalizeNavigationThreadPullRequests(threads, demand, verifyAttachments);
   }
@@ -1779,6 +2212,49 @@ export class DesktopBackendRegistry {
   }
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
+
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject, source }, preview) => {
+    const ref = { backend, threadId };
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const author = buildThreadIdentityKey(backend, threadId);
+    const identity = { author: (source === "script" ? "Script · " : "MCP · ") + author, agentId: overlay?.agent ? JSON.stringify([resolveActiveProfileName(), author]) : undefined };
+    if (scriptProject !== undefined) {
+      const roots = await this.resolveThreadFileAccessRoots(backend, threadId);
+      if (!scriptProject || !roots.includes(scriptProject)) throw new Error("Prompt project outside worker scope");
+      // The actor's first checkout, PR and observed branch can all belong
+      // to a different repository. Only bind facts about the chosen root.
+      const live = preview ? await this.gitWorkingStateService.readWorkingState(scriptProject).catch(() => undefined) : undefined;
+      return {
+        mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+        service: new PromptTemplateService(resolvePwragentRoot(), {
+          projectPath: scriptProject, repo: { path: scriptProject },
+          thread: { id: threadId, title: overlay?.title },
+          git: { base: live?.baseBranch },
+        }, identity),
+      };
+    }
+    const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
+    const prs = preview ? overlay?.prs ?? [] : [];
+    const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
+    const attached = canonicalize && prs.length ? await canonicalize(prs) : prs;
+    const directory = thread?.linkedDirectories[0];
+    const cwd = directory?.worktreePath ?? directory?.path;
+    const live = preview && cwd
+      ? await this.gitWorkingStateService.readWorkingState(cwd, {
+          openPrBaseHints: openPrBaseHints(attached),
+        }).catch(() => undefined)
+      : undefined;
+    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
+    const project = thread?.projectKey ?? directory?.path;
+    if (preview && thread && project) {
+      const key = project.startsWith("directory:") ? project : "directory:" + project;
+      context.issue = threadPromptIssue(thread, createFactoryDeliveryLoopStorage().listIssues(key));
+    }
+    return {
+      mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+      service: new PromptTemplateService(resolvePwragentRoot(), context, identity),
+    };
+  };
 
   private readonly threadInspectionHandler: PwrAgentThreadInspectionHandler = async (request) => {
     if (request.operation !== "agent_memory") {
@@ -1814,6 +2290,10 @@ export class DesktopBackendRegistry {
     | ((args: import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest, provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">, actor?: string) => Promise<PwrAgentThreadInspectionResponse>)
     | undefined;
   private agentFollowUpToolHandler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined;
+  private markTurnFollowUpsReviewFixHandler:
+    | ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void)
+    | undefined;
+  private agentNotificationToolHandler: import("./backend-registry-handlers").AgentNotificationToolHandler | undefined;
   private directoryGitStatusWriter: DirectoryGitStatusWriter | undefined;
   private readonly pendingDirectoryGitStatusKeys = new Set<string>();
   private readonly pendingThreadGitWorkingStateByPath = new Map<
@@ -1825,6 +2305,7 @@ export class DesktopBackendRegistry {
     {
       userAction?: boolean;
       acceptedPushedCommitShas: string[] | undefined;
+      openPrBaseHints: OpenPrBaseHint[] | undefined;
       rerunRequested: boolean;
       running: boolean;
     }
@@ -1873,7 +2354,7 @@ export class DesktopBackendRegistry {
    */
   private readonly isCodexBootstrapDeferredFn: () => boolean;
   private readonly resolveCodexDefaultModeRequestUserInputFn: () => boolean;
-  private readonly resolveCodexToolDiscoveryFn: () => boolean;
+  private readonly resolveCodexAgentToolsMcpFn: () => boolean;
   private readonly resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   private readonly resolveProviderModelDefaultsFn: () => Record<
     string,
@@ -1892,6 +2373,7 @@ export class DesktopBackendRegistry {
   private readonly resolveCodexFastAllowedFn: () => boolean;
   private readonly resolveCodexLocalModelIdsFn: () => string[];
   private readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  private readonly resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   private readonly resolveCodexModelProviderKeysFn: () => Promise<Record<string, string>>;
   private readonly codexModelProviderCatalog: CodexModelProviderCatalog;
   private readonly codexProviderCatalogRetry: CodexProviderCatalogRetry;
@@ -1905,6 +2387,10 @@ export class DesktopBackendRegistry {
   /** Publications of provider list changes, in the order they were saved. */
   private codexModelProviderPublication: Promise<void> = Promise.resolve();
   private readonly resolvePdfAnalysisEnabledFn: () => boolean;
+  private readonly resolveBoundedCommandHelper: RegistryDependencies["resolveBoundedCommandHelper"];
+  private readonly flushBoundedCommandDecisionsUsageFn?: RegistryDependencies["flushBoundedCommandDecisionsUsageFn"];
+  private readonly closeBoundedCommandDecisionsUsageFn?: RegistryDependencies["closeBoundedCommandDecisionsUsageFn"];
+  private readonly resolveTokenMiserBoundedCommands: () => boolean;
   private readonly resolveTokenMiserEnabledFn: () => boolean;
   private readonly acpSessionIdleCloseMs: number;
   private acpIdleSessionTimer?: NodeJS.Timeout;
@@ -1920,9 +2406,45 @@ export class DesktopBackendRegistry {
   private readonly localFilePrivateStorageRoots: readonly string[];
   private readonly pdfAttachmentStore = new PdfAttachmentStore();
   private readonly pdfToolMcpServer?: AgentToolMcpServerLike;
+  private readonly boundedCommandCapture = new BoundedCommandCapture(() => {
+    if (!this.tokenMiserStore) throw new Error("Token Miser storage is unavailable.");
+    return this.tokenMiserStore.issueOutputHandle();
+  }, async (caller) => {
+    if (this.closed || !this.isLiveDynamicToolCall(caller.backend, caller)
+      || !this.resolveTokenMiserBoundedCommands()) return false;
+    const enabled = this.boundedCommandsEnabled(
+      await this.resolveTokenMiserThreadOverride(caller.backend, caller.threadId),
+    );
+    return enabled && !this.closed && this.isLiveDynamicToolCall(caller.backend, caller);
+  }, async (caller, command, helper, signal) => {
+    if (caller.backend === "codex") {
+      const supported = await this.withCodexThreadClient(caller.threadId, async (client) =>
+        !!client.terminateBackgroundTerminal && (await client.listBackgroundTerminals?.(caller.threadId))?.supported === true);
+      if (!supported) throw new Error("This Codex runtime cannot stop an individual captured terminal.");
+    }
+    if (signal.aborted || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
+    const response = await this.handleServerRequest(caller.backend, {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: caller.threadId, turnId: caller.turnId ?? "",
+        requestId: `bounded-command-${randomUUID()}`, serverName: "PwrAgent Token Miser",
+        mode: "form", requestedSchema: { type: "object", properties: {} },
+        message: `Allow Token Miser to retain output from one native shell invocation of ${command}? The command uses the shell's working directory and permissions. Its full output will be available to this turn for up to five minutes.${helper ? ` The command, bounded output, and recent assistant message may be sent to ${helper}.` : ""}`,
+        _meta: null,
+      },
+    }, signal);
+    return readRecord(response)?.action === "accept";
+  }, (caller) => this.resolveBoundedCommandHelper(caller), (delivery) => {
+    try {
+      this.tokenMiserStore?.recordBoundedCommandDelivery(delivery);
+    } catch (error) {
+      backendRegistryLog.warn("Could not record bounded command delivery", { error: String(error) });
+    }
+  });
   private readonly tokenMiserStore?: TokenMiserStore;
   private readonly tokenMiserDiagnostics?: TokenMiserDiagnostics;
   private readonly tokenMiserService?: TokenMiserService;
+  private readonly automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
   private readonly tokenMiserHookBridge?: TokenMiserHookBridge;
   private tokenMiserCodeModeReducerDescriptorPath?: string;
   private readonly tokenMiserServerCapabilities = new WeakMap<
@@ -1937,7 +2459,6 @@ export class DesktopBackendRegistry {
   private tokenMiserCodeModeGroupingVersion?: number;
   private tokenMiserPostToolUseExactOutputVersion?: number;
   private tokenMiserRuntimePreparationFailure?: string;
-  private readonly tokenMiserPluginManager?: TokenMiserPluginManager;
   private tokenMiserStateDir?: string;
   private readonly resolveTokenMiserCodexRuntimeFn?: () => Promise<{
     codexCommand: string;
@@ -1972,16 +2493,16 @@ export class DesktopBackendRegistry {
   private readonly isBootstrapModeFn: () => boolean;
   private readonly ownerAdmission?: ThreadOwnerAdmission;
   private readonly turnEventObservers: TurnEventObservers;
+  private readonly pendingAutomaticCommandConfirmations = new Map<string, Set<Promise<void>>>();
+  /** `backend:threadId:path` keys already raised as cards this app run. */
+  private readonly sandboxedGitConfigCards = new Set<string>();
   constructor(
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
   ) {
+    this.routingTools = dependencies.routingTools;
     this.context = dependencies.context;
-    this.context.turnState.onTurnUnregistered((key) => {
-      this.jobMonitorCreationDeferredTurns.delete(key);
-      this.blockingCheckoutTurns.get(key)?.abort();
-      this.blockingCheckoutTurns.delete(key);
-    });
+    this.context.turnState.onTurnUnregistered((key) => this.forgetUnregisteredTurn(key));
     this.turnEventObservers = dependencies.turnEventObservers;
     this.ownerAdmission = dependencies.ownerAdmission;
     this.configStore = dependencies.configStore;
@@ -1999,7 +2520,7 @@ export class DesktopBackendRegistry {
     this.correspondenceStore = dependencies.correspondenceStore;
     this.pendingEnvironmentLaunchStore = dependencies.pendingEnvironmentLaunchStore;
     this.resolveCodexDefaultModeRequestUserInputFn = dependencies.resolveCodexDefaultModeRequestUserInputFn;
-    this.resolveCodexToolDiscoveryFn = dependencies.resolveCodexToolDiscoveryFn;
+    this.resolveCodexAgentToolsMcpFn = dependencies.resolveCodexAgentToolsMcpFn;
     this.resolveDefaultPrAutoDispatchEnabledFn = dependencies.resolveDefaultPrAutoDispatchEnabledFn;
     this.resolveProviderModelDefaultsFn = dependencies.resolveProviderModelDefaultsFn;
     this.resolveHelperModelSettingsFn = dependencies.resolveHelperModelSettingsFn;
@@ -2009,10 +2530,15 @@ export class DesktopBackendRegistry {
     this.resolveProviderThreadModelMigrationsFn = dependencies.resolveProviderThreadModelMigrationsFn;
     this.resolveCodexLocalModelIdsFn = dependencies.resolveCodexLocalModelIdsFn;
     this.resolveCodexModelProvidersFn = dependencies.resolveCodexModelProvidersFn;
+    this.resolveOpenCodeVaultProvidersFn = dependencies.resolveOpenCodeVaultProvidersFn;
     this.resolveCodexModelProviderKeysFn = dependencies.resolveCodexModelProviderKeysFn;
     this.resolveCodexFastAllowedFn = dependencies.resolveCodexFastAllowedFn;
     this.resolvePdfAnalysisEnabledFn = dependencies.resolvePdfAnalysisEnabledFn;
     this.acpSessionIdleCloseMs = dependencies.acpSessionIdleCloseMs;
+    this.resolveTokenMiserBoundedCommands = dependencies.resolveTokenMiserBoundedCommands;
+    this.resolveBoundedCommandHelper = dependencies.resolveBoundedCommandHelper;
+    this.flushBoundedCommandDecisionsUsageFn = dependencies.flushBoundedCommandDecisionsUsageFn;
+    this.closeBoundedCommandDecisionsUsageFn = dependencies.closeBoundedCommandDecisionsUsageFn;
     this.resolveTokenMiserEnabledFn = dependencies.resolveTokenMiserEnabledFn;
     this.resolveTokenMiserDefaultEnabledFn = dependencies.resolveTokenMiserDefaultEnabledFn;
     this.resolveTokenMiserPollingReviewsEnabledFn = dependencies.resolveTokenMiserPollingReviewsEnabledFn;
@@ -2025,15 +2551,16 @@ export class DesktopBackendRegistry {
     this.resolveCodexRuntimeCommandFn = dependencies.resolveCodexRuntimeCommandFn;
     this.resolveTokenMiserCodexRuntimeFn = dependencies.resolveTokenMiserCodexRuntimeFn;
     this.codexEnvironmentCommandEnv = dependencies.codexEnvironmentCommandEnv;
+    this.resolveCodexEnvironmentCommandEnv = dependencies.resolveCodexEnvironmentCommandEnv;
     this.localFilePrivateStorageRoots = dependencies.localFilePrivateStorageRoots;
     this.codexClient = dependencies.codexClient;
     this.tokenMiserDiagnostics = dependencies.tokenMiserDiagnostics;
     this.tokenMiserStore = dependencies.tokenMiserStore;
     this.tokenMiserService = dependencies.tokenMiserService;
+    this.automaticCommandTokenMiser = dependencies.automaticCommandTokenMiser;
     this.tokenMiserHookBridge = dependencies.tokenMiserHookBridge;
     this.tokenMiserCodeModeReducerDescriptorPath = dependencies.tokenMiserCodeModeReducerDescriptorPath;
     this.tokenMiserStateDir = dependencies.tokenMiserStateDir;
-    this.tokenMiserPluginManager = dependencies.tokenMiserPluginManager;
     this.acpWorktreeRepositoryResolver = dependencies.acpWorktreeRepositoryResolver;
     this.acpAvailableCommandsStore = dependencies.acpAvailableCommandsStore;
     this.acpAvailableCommandProbeBudgetMs = dependencies.acpAvailableCommandProbeBudgetMs;
@@ -2044,7 +2571,7 @@ export class DesktopBackendRegistry {
     this.worktreeArchiveService = dependencies.worktreeArchiveService;
     this.worktreeRecoveryService = dependencies.worktreeRecoveryService;
     this.pdfToolMcpServer = dependencies.pdfToolMcpServer;
-    this.claudeAgentToolMcpServer = dependencies.claudeAgentToolMcpServer;
+    this.agentToolMcpServer = dependencies.agentToolMcpServer;
     this.claudeBackend = dependencies.claudeBackend;
     this.acpBackend = dependencies.acpBackend;
     this.acpSessionRuntimeOptions = dependencies.acpSessionRuntimeOptions;
@@ -2072,6 +2599,9 @@ export class DesktopBackendRegistry {
     this.modelCatalog = dependencies.modelCatalog;
     this.queuedMessageTitler = dependencies.queuedMessageTitler;
     this.threadTurnQueue = dependencies.threadTurnQueue;
+    this.providerConcurrencyScheduler = dependencies.providerConcurrencyScheduler;
+    this.providerConcurrencyAdmissionListeners =
+      dependencies.providerConcurrencyAdmissionListeners;
     this.isCodexBootstrapDeferredFn = dependencies.isCodexBootstrapDeferredFn;
     this.isBootstrapModeFn = dependencies.isBootstrapModeFn;
     this.planLimits = dependencies.planLimits;
@@ -2083,11 +2613,13 @@ export class DesktopBackendRegistry {
     this.starMapIntakeFederationHandlerFactory = dependencies.handlers.starMapIntakeFederationHandlerFactory;
     this.agentThreadActions = dependencies.handlers.agentThreadActions;
     this.threadTodoHandler = dependencies.handlers.threadTodoHandler;
+    this.terminalOutputHandler = dependencies.handlers.terminalOutputHandler;
     this.federatedThreadMessageHandler = dependencies.handlers.federatedThreadMessageHandler;
     this.federatedThreadInspectionHandler = dependencies.handlers.federatedThreadInspectionHandler;
     this.federatedThreadControlHandler = dependencies.handlers.federatedThreadControlHandler;
     this.threadDependencyToolHandler = dependencies.handlers.threadDependencyToolHandler;
     this.agentFollowUpToolHandler = dependencies.handlers.agentFollowUpToolHandler;
+    this.agentNotificationToolHandler = dependencies.handlers.agentNotificationToolHandler;
     this.directoryGitStatusWriter = dependencies.handlers.directoryGitStatusWriter;
     this.threadPrAutoDispatchHandler = dependencies.handlers.threadPrAutoDispatchHandler;
     this.threadDependenciesPeerHandler = dependencies.handlers.threadDependenciesPeerHandler;
@@ -2095,6 +2627,7 @@ export class DesktopBackendRegistry {
     // Providers call back into the registry; bind only after every dependency is assigned.
     connect(this.constructionPorts());
 
+    this.inboxSweepTimer = this.startInboxSweepTimer();
     this.taskMonitorWatchdogTimer = setInterval(() => {
       void this.subAgentMonitorService.checkStaleTaskMonitors().catch((error) => {
         backendRegistryLog.warn("task monitor stale watchdog failed", {
@@ -2160,6 +2693,27 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private startInboxSweepTimer(): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      void sweepThreadInbox(
+        () => this.threadTurnQueue.getAllQueuedEntries(), undefined, Date.now(),
+        [this.restartContinuationStore, this.projectHeldWakeupStore],
+      ).catch((error) => {
+        backendRegistryLog.warn("thread inbox cleanup failed", { error: String(error) });
+      });
+    }, 60 * 60 * 1000);
+    timer.unref?.();
+    return timer;
+  }
+
+  /** Drops the per-turn checkout and job-monitor state of a turn that ended. */
+  private forgetUnregisteredTurn(key: string): void {
+    this.jobMonitorCreationDeferredTurns.delete(key);
+    this.codexCheckoutDeclarations.delete(key);
+    this.blockingCheckoutTurns.get(key)?.abort();
+    this.blockingCheckoutTurns.delete(key);
+  }
+
   /** Callback ports for composition only; feature modules use RegistryContext. */
   constructionPorts() {
     const current = () => this;
@@ -2170,14 +2724,18 @@ export class DesktopBackendRegistry {
       get acpSessionPromptLocks() { return current().acpSessionPromptLocks; },
       admitNewThreadModelSettings: (...args: Parameters<typeof this.admitNewThreadModelSettings>) => this.admitNewThreadModelSettings(...args),
       get agentThreadActions() { return current().agentThreadActions; },
+      get turnRouting() { return current().turnRouting; },
+      get assignedAgents() { return current().assignedAgents; },
       get appManagementHandler() { return current().appManagementHandler; },
       get currentTurnInputSource() { return current().currentTurnInputSource; },
       get isReviewFixTurn() { return current().isReviewFixTurn; },
       get messagingWorkingUpdatesHandler() { return current().messagingWorkingUpdatesHandler; },
       applyAcpRuntimeSelection: (...args: Parameters<typeof this.applyAcpRuntimeSelection>) => this.applyAcpRuntimeSelection(...args),
       applyQueuedMessageTitle: (...args: Parameters<typeof this.applyQueuedMessageTitle>) => this.applyQueuedMessageTitle(...args),
-      approveGatewayInvocation: (...args: Parameters<ThreadMcpConnections["approveGatewayInvocation"]>) => this.threadMcpConnections.approveGatewayInvocation(...args),
+      approveGatewayInvocation: (...args: Parameters<ThreadMcpConnections["approveGatewayInvocation"]>) =>
+        this.isFactoryBuilderCall(args[1].backend, args[1]) ? Promise.resolve(false) : this.threadMcpConnections.approveGatewayInvocation(...args),
       appendPermissionTransition: (...args: Parameters<typeof this.appendPermissionTransition>) => this.appendPermissionTransition(...args),
+      archiveOrphanedClaudeThread: (event: ClaudeOwnSessionGoneEvent) => this.archiveOrphanedClaudeThread(event),
       archiveThread: (...args: Parameters<ThreadArchiveCoordinator["archiveThread"]>) => this.threadArchiveCoordinator.archiveThread(...args),
       assertNotBootstrap: (...args: Parameters<typeof this.assertNotBootstrap>) => this.assertNotBootstrap(...args),
       assertThreadNotHandingOff: (...args: Parameters<typeof this.assertThreadNotHandingOff>) => this.assertThreadNotHandingOff(...args),
@@ -2186,11 +2744,13 @@ export class DesktopBackendRegistry {
       assertThreadOwnership: (...args: Parameters<typeof this.assertThreadOwnership>) => this.assertThreadOwnership(...args),
       attributeCodexProviderUsage: (...args: Parameters<typeof this.attributeCodexProviderUsage>) => this.attributeCodexProviderUsage(...args),
       authorizeAgentToolMcpCall: (...args: Parameters<typeof this.authorizeAgentToolMcpCall>) => this.authorizeAgentToolMcpCall(...args),
+      discoverScriptTools: (...args: Parameters<typeof this.discoverScriptTools>) => this.discoverScriptTools(...args),
       canManagePwrAgent: (...args: Parameters<typeof this.canManagePwrAgent>) => this.canManagePwrAgent(...args),
       get automationInspectionHandler() { return current().automationInspectionHandler; },
       beginStartingTurnOrigin: (...args: Parameters<typeof this.beginStartingTurnOrigin>) => this.beginStartingTurnOrigin(...args),
       bindStartingTurnOrigin: (...args: Parameters<typeof this.bindStartingTurnOrigin>) => this.bindStartingTurnOrigin(...args),
       buildForkedCodexEnvironmentRuntime: (...args: Parameters<ThreadDirectoryService["buildForkedCodexEnvironmentRuntime"]>) => this.threadDirectoryService.buildForkedCodexEnvironmentRuntime(...args),
+      buildCodexAgentToolsMcpConfigForThread: (...args: Parameters<typeof this.buildCodexAgentToolsMcpConfigForThread>) => this.buildCodexAgentToolsMcpConfigForThread(...args),
       buildSupportedCodexDynamicToolsRefresh: (...args: Parameters<typeof this.buildSupportedCodexDynamicToolsRefresh>) => this.buildSupportedCodexDynamicToolsRefresh(...args),
       buildSupportedCodexTokenMiserConfig: (...args: Parameters<typeof this.buildSupportedCodexTokenMiserConfig>) => this.buildSupportedCodexTokenMiserConfig(...args),
       buildSupportedPwrdrvrTokenMiserActivation: (...args: Parameters<typeof this.buildSupportedPwrdrvrTokenMiserActivation>) => this.buildSupportedPwrdrvrTokenMiserActivation(...args),
@@ -2207,7 +2767,9 @@ export class DesktopBackendRegistry {
       codexThreadBoundToAppServer: (threadId: string) => current().codexRuntimeSupervisor.codexThreadBoundToAppServer(threadId),
       codexThreadNeedsLiveEvents: (threadId: string) => current().codexRuntimeSupervisor.codexThreadNeedsLiveEvents(threadId),
       handleCodexAppServerGenerationPromoted: (...args: Parameters<typeof this.handleCodexAppServerGenerationPromoted>) => this.handleCodexAppServerGenerationPromoted(...args),
+      revalidateLiveCodexModelCatalog: () => current().revalidateLiveCodexModelCatalog(),
       get codexEnvironmentCommandEnv() { return current().codexEnvironmentCommandEnv; },
+      get resolveCodexEnvironmentCommandEnv() { return current().resolveCodexEnvironmentCommandEnv; },
       get codexModelProviderCatalog() { return current().codexModelProviderCatalog; },
       get codexModelProviderKeysRead() { return current().codexModelProviderKeysRead; },
       set codexModelProviderKeysRead(value) { current().codexModelProviderKeysRead = value; },
@@ -2245,7 +2807,9 @@ export class DesktopBackendRegistry {
       get gatedForgeReadHandler() { return current().forgeToolBridge.gatedForgeReadHandler; },
       generateStructuredObject: (...args: Parameters<typeof this.generateStructuredObject>) => this.generateStructuredObject(...args),
       getActiveTurnForThread: (...args: Parameters<typeof this.getActiveTurnForThread>) => this.getActiveTurnForThread(...args),
+      isActiveTurnCompacting: (...args: Parameters<typeof this.isActiveTurnCompacting>) => this.isActiveTurnCompacting(...args),
       getBackendLaunchpadOptions: (...args: Parameters<typeof this.getBackendLaunchpadOptions>) => this.getBackendLaunchpadOptions(...args),
+      getPendingRequestForThread: (...args: Parameters<typeof this.getPendingRequestForThread>) => this.getPendingRequestForThread(...args),
       projectOutpostLaunchpadSettings: <T extends NavigationLaunchpadDefaults>(settings: T, options?: BackendLaunchpadOptions) =>
         this.projectOutpostLaunchpadSettings(settings, options),
       getCachedThreadSummary: (...args: Parameters<typeof this.getCachedThreadSummary>) => this.getCachedThreadSummary(...args),
@@ -2254,6 +2818,7 @@ export class DesktopBackendRegistry {
       getPendingThreadWorkspaceMovesForInspection: (...args: Parameters<ThreadWorkspaceService["getPendingThreadWorkspaceMovesForInspection"]>) => this.threadWorkspaceService.getPendingThreadWorkspaceMovesForInspection(...args),
       getPendingTurnForThread: (...args: Parameters<typeof this.getPendingTurnForThread>) => this.getPendingTurnForThread(...args),
       getQueuedExecutionModesSnapshot: (...args: Parameters<typeof this.getQueuedExecutionModesSnapshot>) => this.getQueuedExecutionModesSnapshot(...args),
+      stageAgentFiles: (source: ThreadAssetOwner, files: ThreadFileSource[]) => this.stageAgentFiles(source, files),
       getTurnInputAttachments: (...args: Parameters<typeof this.getTurnInputAttachments>) => this.getTurnInputAttachments(...args),
       get gitDirectoryService() { return current().gitDirectoryService; },
       get gitWorkingStateService() { return current().gitWorkingStateService; },
@@ -2263,10 +2828,10 @@ export class DesktopBackendRegistry {
         this.isJobMonitorCreationEnabled({ ...context, turnId: this.jobMonitorCreationTurnId(context) }, { forCatalog: true }),
       handleCodexAppServerUnexpectedExit: (...args: Parameters<typeof this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit>) => this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit(...args),
       handleServerRequest: (...args: Parameters<typeof this.handleServerRequest>) => this.handleServerRequest(...args),
+      rerouteCodexNativeSubAgentRequests: (threadId: string) => this.rerouteCodexNativeSubAgentRequests(threadId),
       handoffThreadWorkspace: (...args: Parameters<ThreadWorkspaceService["handoffThreadWorkspace"]>) => this.threadWorkspaceService.handoffThreadWorkspace(...args),
       hasActiveCodexWork: (...args: Parameters<typeof this.hasActiveCodexWork>) => this.hasActiveCodexWork(...args),
       holdBackendSelfStartedTurn: (...args: Parameters<typeof this.holdBackendSelfStartedTurn>) => this.holdBackendSelfStartedTurn(...args),
-      initializeTokenMiserLedger: (...args: Parameters<ThreadUsageLedger["initializeTokenMiserLedger"]>) => this.threadUsageLedger.initializeTokenMiserLedger(...args),
       interruptTurn: (...args: Parameters<typeof this.interruptTurn>) => this.interruptTurn(...args),
       invalidateProviderRuntimeSelections: (...args: Parameters<typeof this.invalidateProviderRuntimeSelections>) => this.invalidateProviderRuntimeSelections(...args),
       invalidateThreadListCache: (...args: Parameters<typeof this.invalidateThreadListCache>) => this.invalidateThreadListCache(...args),
@@ -2321,21 +2886,25 @@ export class DesktopBackendRegistry {
       publishIncomingWork: (...args: Parameters<typeof this.publishIncomingWork>) => this.publishIncomingWork(...args),
       publishLiveTokenMiserLedgerEntryInOrder: (...args: Parameters<ThreadUsageLedger["publishLiveTokenMiserLedgerEntryInOrder"]>) => this.threadUsageLedger.publishLiveTokenMiserLedgerEntryInOrder(...args),
       publishLocalEvent: (...args: Parameters<typeof this.publishLocalEvent>) => this.publishLocalEvent(...args),
+      publishNativeVoiceMcpToolCall: (call: CodexAgentToolMcpResult) => this.publishNativeVoiceMcpToolCall(call),
       readCausalMessagingContext: (...args: Parameters<typeof this.readCausalMessagingContext>) => this.readCausalMessagingContext(...args),
       readTurnCausalMessagingOrigin: (context: Parameters<typeof this.readTurnCausalMessagingOrigin>[0]) => this.readTurnCausalMessagingOrigin(context),
       readCodexDefaultModelsOnce: (...args: Parameters<typeof this.readCodexDefaultModelsOnce>) => this.readCodexDefaultModelsOnce(...args),
       readDelegatedTurnAncestry: (...args: Parameters<typeof this.readDelegatedTurnAncestry>) => this.readDelegatedTurnAncestry(...args),
-      readMcpGatewaySelection: (...args: Parameters<ThreadMcpConnections["readMcpGatewaySelection"]>) => this.threadMcpConnections.readMcpGatewaySelection(...args),
+      readMcpGatewaySelection: (context: AgentToolCallContext) => this.isFactoryBuilderCall(context.backend, context)
+        ? Promise.resolve([]) : this.threadMcpConnections.readMcpGatewaySelection(context),
       readThread: (...args: Parameters<typeof this.readThread>) => this.readThread(...args),
       readThreadInspectionSummaryForMutation: (...args: Parameters<ThreadInspectionTools["readThreadInspectionSummaryForMutation"]>) => this.threadInspectionTools.readThreadInspectionSummaryForMutation(...args),
       readThreadLock: (...args: Parameters<typeof this.readThreadLock>) => this.readThreadLock(...args),
       readThreadUsageActivities: (...args: Parameters<ThreadUsageLedger["readThreadUsageActivities"]>) => this.threadUsageLedger.readThreadUsageActivities(...args),
       get recentlyCompletedThreadUsageTurns() { return current().threadUsageLedger.recentlyCompletedThreadUsageTurnRecords; },
+      recordAcpSubAgents: (...args: Parameters<SubAgentMonitorService["recordAcpSubAgents"]>) => this.subAgentMonitorService.recordAcpSubAgents(...args),
       recordClaudeSubAgents: (...args: Parameters<SubAgentMonitorService["recordClaudeSubAgents"]>) => this.subAgentMonitorService.recordClaudeSubAgents(...args),
       recordCodexWorktreeOwnerThread: (...args: Parameters<typeof this.recordCodexWorktreeOwnerThread>) => this.recordCodexWorktreeOwnerThread(...args),
       recordMissingCodexThread: (...args: Parameters<typeof this.recordMissingCodexThread>) => this.recordMissingCodexThread(...args),
       recordQueuedMessageTitle: (...args: Parameters<typeof this.recordQueuedMessageTitle>) => this.recordQueuedMessageTitle(...args),
-      recordTokenMiserFocusedInference: (...args: Parameters<ThreadUsageLedger["recordTokenMiserFocusedInference"]>) => this.threadUsageLedger.recordTokenMiserFocusedInference(...args),
+      recordOpenAIDecisionsUsageLines: (lines: ThreadUsageLineRecord[]) => this.recordOpenAIDecisionsUsageLines(lines),
+      recordTokenMiserHelperInference: (...args: Parameters<ThreadUsageLedger["recordTokenMiserHelperInference"]>) => this.threadUsageLedger.recordTokenMiserHelperInference(...args),
       redescribeCachedCodexRuntime: (...args: Parameters<typeof this.redescribeCachedCodexRuntime>) => this.redescribeCachedCodexRuntime(...args),
       refreshCodexProviderCatalogs: (...args: Parameters<typeof this.refreshCodexProviderCatalogs>) => this.refreshCodexProviderCatalogs(...args),
       retryCodexProviderCatalogs: () => this.retryCodexProviderCatalogs(),
@@ -2357,7 +2926,9 @@ export class DesktopBackendRegistry {
       get resolveCodexLocalModelIdsFn() { return current().resolveCodexLocalModelIdsFn; },
       get resolveCodexModelProviderKeysFn() { return current().resolveCodexModelProviderKeysFn; },
       get resolveCodexModelProvidersFn() { return current().resolveCodexModelProvidersFn; },
+      get resolveOpenCodeVaultProvidersFn() { return current().resolveOpenCodeVaultProvidersFn; },
       resolveCodexThreadExecutionModeForActiveTurn: (...args: Parameters<typeof this.resolveCodexThreadExecutionModeForActiveTurn>) => this.resolveCodexThreadExecutionModeForActiveTurn(...args),
+      resolveCodexAgentToolsMcpResumeConfig: (...args: Parameters<typeof this.resolveCodexAgentToolsMcpResumeConfig>) => this.resolveCodexAgentToolsMcpResumeConfig(...args),
       resolveCodexToolCallExecutionMode: (...args: Parameters<typeof this.resolveCodexToolCallExecutionMode>) => this.resolveCodexToolCallExecutionMode(...args),
       get resolveDefaultPrAutoDispatchEnabledFn() { return current().resolveDefaultPrAutoDispatchEnabledFn; },
       resolveForgeToolPolicy: (...args: Parameters<ForgeToolBridge["resolveForgeToolPolicy"]>) => this.forgeToolBridge.resolveForgeToolPolicy(...args),
@@ -2375,7 +2946,13 @@ export class DesktopBackendRegistry {
       resolveThreadEnvironmentCwd: (...args: Parameters<typeof this.resolveThreadEnvironmentCwd>) => this.resolveThreadEnvironmentCwd(...args),
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
+      get resolveTokenMiserBoundedCommands() { return current().resolveTokenMiserBoundedCommands; },
+      get resolveBoundedCommandHelper() { return current().resolveBoundedCommandHelper; },
+      boundedCommandsEnabled: (override?: boolean) => current().boundedCommandsEnabled(override),
       get resolveTokenMiserEnabledFn() { return current().resolveTokenMiserEnabledFn; },
+      confirmCodexAutomaticCommand: (...args: Parameters<typeof this.confirmCodexAutomaticCommand>) => this.confirmCodexAutomaticCommand(...args),
+      resolveAutomaticTokenMiserEnabled: (...args: Parameters<typeof this.resolveAutomaticTokenMiserEnabled>) => this.resolveAutomaticTokenMiserEnabled(...args),
+      resolveCodexTokenMiserEnabledForOverride: (...args: Parameters<typeof this.resolveCodexTokenMiserEnabledForOverride>) => this.resolveCodexTokenMiserEnabledForOverride(...args),
       resolveTokenMiserEnabledForOverride: (...args: Parameters<typeof this.resolveTokenMiserEnabledForOverride>) => this.resolveTokenMiserEnabledForOverride(...args),
       resolveTokenMiserParentModel: (...args: Parameters<ThreadUsageLedger["resolveTokenMiserParentModel"]>) => this.threadUsageLedger.resolveTokenMiserParentModel(...args),
       get resolveTokenMiserPollingReviewsEnabledFn() { return current().resolveTokenMiserPollingReviewsEnabledFn; },
@@ -2386,10 +2963,33 @@ export class DesktopBackendRegistry {
       restoreRestartContinuations: (...args: Parameters<typeof this.restoreRestartContinuations>) => this.restoreRestartContinuations(...args),
       restoreThread: (...args: Parameters<ThreadArchiveCoordinator["restoreThread"]>) => this.threadArchiveCoordinator.restoreThread(...args),
       get runtimeInstanceId() { return current().runtimeInstanceId; },
+      onReviewSubAgentCardPersisted: (params: {
+        parentBackend: AppServerBackendKind;
+        parentThreadId: string;
+        monitorId: string;
+        monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
+      }) => current().subAgentMonitorService.markLiveTaskMonitorCardPersisted?.(params),
+      flushReviewSubAgentUsage: async (params: {
+        monitorId: string;
+      }) => {
+        await current().subAgentMonitorService.persistLiveTaskMonitorUsage?.({
+          monitorId: params.monitorId,
+          persistCards: true,
+        });
+      },
+      onReviewSubAgentActivated: async (
+        record: Parameters<SubAgentMonitorService["replayEarlyReviewUsage"]>[0],
+      ) => {
+        await current().subAgentMonitorService.replayEarlyReviewUsage?.(record);
+      },
+      discardPendingLiveUsageForThreadTurn: (
+        ...args: Parameters<ThreadUsageLedger["discardPendingLiveUsageForThreadTurn"]>
+      ) => this.threadUsageLedger.discardPendingLiveUsageForThreadTurn(...args),
       scheduleQueuedAgentChange: (...args: Parameters<typeof this.scheduleQueuedAgentChange>) => this.scheduleQueuedAgentChange(...args),
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
       setThreadLock: (...args: Parameters<typeof this.setThreadLock>) => this.setThreadLock(...args),
+      setThreadsLock: (...args: Parameters<typeof this.setThreadsLock>) => this.setThreadsLock(...args),
       setThreadModelSettings: (...args: Parameters<typeof this.setThreadModelSettings>) => this.setThreadModelSettings(...args),
       get shutdownRequested() { return current().shutdownRequested; },
       get spendAlertPolicy() { return current().spendAlertPolicy; },
@@ -2416,12 +3016,17 @@ export class DesktopBackendRegistry {
       taskMonitorForThread: (...args: Parameters<SubAgentMonitorService["taskMonitorForThread"]>) => this.subAgentMonitorService.taskMonitorForThread(...args),
       get threadDependencyToolHandler() { return current().threadDependencyToolHandler; },
       get agentFollowUpToolHandler() { return current().agentFollowUpToolHandler; },
+      get agentNotificationToolHandler() { return current().agentNotificationToolHandler; },
       isResearchWorker: (thread: { backend: AppServerBackendKind; threadId: string }) => current().researchWorkerCheck?.(thread) ?? false,
       get threadHandoffReservations() { return current().threadWorkspaceService.threadHandoffReservationRecords; },
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
+      threadSettleBusy: (params: { backend: AppServerBackendKind; threadId: string }) => current().threadSettleBusy(params),
+      threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => current().threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
+      threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
+      get promptTemplateOwner() { return current().promptTemplateOwner; },
       get threadInspectionHandler() { return current().threadInspectionHandler; },
       get threadLifecycleLocks() { return current().threadLifecycleLocks; },
       get threadListCacheOwnerId() { return current().threadListCacheOwnerId; },
@@ -2430,10 +3035,20 @@ export class DesktopBackendRegistry {
       get threadPrAutoDispatchHandler() { return current().threadPrAutoDispatchHandler; },
       get threadStarts() { return current().threadStarts; },
       get threadTodoHandler() { return current().threadTodoHandler; },
+      get fileOutlineTool() { return current().fileOutlineTool; },
+      get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get assignedAgentHandler() { return current().assignedAgents?.handle; },
+      get workflowHandler() { return current().workflowHandler; },
+      get scriptHandler() { return current().scriptHandler; },
+      get scriptSdk() { return current().scriptSdk; },
+      get embeddingAgentTool() { return current().readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
+      get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
-      get mcpResearchHandler() { return current().mcpResearchHandler; },
+      get advertisedResearchHandler() { return current().advertisedResearchHandler; },
+      get mcpResearchHandler() { return current().advertisedResearchHandler; },
+      isResearchDecisionsReady: () => current().isResearchDecisionsReady(),
       get threadTurnQueue() { return current().threadTurnQueue; },
       get tokenMiserCodeModeGroupingVersion() { return current().tokenMiserCodeModeGroupingVersion; },
       set tokenMiserCodeModeGroupingVersion(value) { current().tokenMiserCodeModeGroupingVersion = value; },
@@ -2445,6 +3060,7 @@ export class DesktopBackendRegistry {
       get tokenMiserRuntimePreparationFailure() { return current().tokenMiserRuntimePreparationFailure; },
       set tokenMiserRuntimePreparationFailure(value) { current().tokenMiserRuntimePreparationFailure = value; },
       get tokenMiserServerCapabilities() { return current().tokenMiserServerCapabilities; },
+      get boundedCommandCapture() { return current().boundedCommandCapture; },
       get tokenMiserService() { return current().tokenMiserService; },
       get tokenMiserStore() { return current().tokenMiserStore; },
       get toolOutputAlertPolicy() { return current().toolOutputAlertPolicy; },
@@ -2453,11 +3069,13 @@ export class DesktopBackendRegistry {
       get unsubscribers() { return current().unsubscribers; },
       updateThreadGitBranchMetadata: (...args: Parameters<typeof this.updateThreadGitBranchMetadata>) => this.updateThreadGitBranchMetadata(...args),
       usageAccountForTurn: (...args: Parameters<ThreadUsageLedger["usageAccountForTurn"]>) => this.threadUsageLedger.usageAccountForTurn(...args),
+      withArchiveCleanupBatch: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveCleanupBatch<T>>) => this.threadArchiveCoordinator.withArchiveCleanupBatch<T>(...args),
       withArchiveWorkspaceWrite: <T>(...args: Parameters<typeof this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>>) => this.threadArchiveCoordinator.withArchiveWorkspaceWrite<T>(...args),
       withCodexThreadClient: <T>(...args: Parameters<typeof this.withCodexThreadClient<T>>) => this.withCodexThreadClient<T>(...args),
       withPendingStartedThreads: (...args: Parameters<typeof this.withPendingStartedThreads>) => this.withPendingStartedThreads(...args),
       get worktreeArchiveService() { return current().worktreeArchiveService; },
       get worktreeRecoveryService() { return current().worktreeRecoveryService; },
+      readProjectPathRedirects: () => current().overlayStore.readProjectPathRedirects?.() ?? [],
       writeThreadLock: (...args: Parameters<typeof this.writeThreadLock>) => this.writeThreadLock(...args),
     };
   }
@@ -2662,7 +3280,7 @@ export class DesktopBackendRegistry {
           }
           return;
         }
-        // interruptTurn reaches an ACP review through getClientForSession,
+        // interruptTurn reaches an ACP review through acquireClientForSession,
         // which may prepare or launch a client. Cancel it in place instead.
         const review = this.managedReviewService.findReviewForParentTurn({
           backend: turn.backend,
@@ -2915,6 +3533,7 @@ export class DesktopBackendRegistry {
     context: import("@pwragent/shared/contracts/app-tools").PwrAgentAppManagementContext,
     discovery = false,
     acceptedOperation = false,
+    projected?: AppServerThreadMessageOrigin["causalMessagingSource"],
   ): Promise<string | null> {
     let sourceKey: string | undefined;
     const denial = await appManagementDenial({
@@ -2934,6 +3553,9 @@ export class DesktopBackendRegistry {
         return bound && bound !== sourceKey ? undefined : origin;
       },
       actorDenial: async (caller, origin) => {
+        if (discovery && projected) {
+          return sameRetainedMessagingRequest({ causalMessagingSource: projected }, origin) ? null : "Actor changed";
+        }
         if (!caller.backend || !caller.threadId) return "PwrAgent could not verify app management authorization.";
         const identity = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId };
         const result = await this.messagingAgentToolService?.authorizeRetainedTool?.({
@@ -2983,6 +3605,24 @@ export class DesktopBackendRegistry {
     this.federationHandler = handler ?? undefined;
   }
 
+  async agentFederationPlacementDenial(
+    context: PwrAgentFederationContext,
+    args: CreateInstanceThreadToolArgs,
+    messageOrigin: AppServerThreadMessageOrigin,
+  ): Promise<string | null> {
+    if (!this.isLiveDynamicToolCall(context.backend, context)) return "The requesting turn is no longer active.";
+    const tool = "create_instance_thread";
+    const denied = await this.dynamicToolPermissionDenied(
+      context.backend, "federation_placement", { ...context, tool, arguments: args }, messageOrigin,
+    );
+    if (denied) return agentToolPermissionDeniedMessage(tool, denied);
+    const current = await this.readCausalMessagingContext(context);
+    if (!sameRetainedMessagingRequest(messageOrigin, current)) {
+      return "The original messaging request changed during placement. Start again from the requesting conversation.";
+    }
+    return this.isLiveDynamicToolCall(context.backend, context) ? null : "The requesting turn is no longer active.";
+  }
+
   /**
    * Told about each thread an agent tool creates on this instance, with the
    * calling turn, so the viewers that sent that turn input can mount it.
@@ -3030,11 +3670,137 @@ export class DesktopBackendRegistry {
     this.starMapHandler = handler ?? undefined;
   }
 
+  setTerminalOutputToolHandler(handler: TerminalOutputToolHandler | undefined): void {
+    this.terminalOutputHandler = handler;
+  }
+
   // The to-do owner needs the registry before it can supply its handler.
   setPwrAgentThreadTodoHandler(
     handler: PwrAgentThreadTodoHandler | null | undefined,
   ): void {
-    this.threadTodoHandler = handler ?? undefined;
+    const reviews = handler?.reviews;
+    this.threadTodoHandler = handler && reviews ? {
+      ...handler,
+      reviews: {
+        ...reviews,
+        update: (identity, request, context) => {
+          const turn = context?.turnId ? { ...identity, turnId: context.turnId } : undefined;
+          const outcome = reviews.update(identity, request, turn && {
+            beforeAddressingFinding: () => {
+              // Both writes share the review transaction in the profile database.
+              if (this.isLiveDynamicToolCall(turn.backend, turn)) {
+                this.managedReviewService.recordReviewRepairInTransaction(turn);
+              }
+            },
+          });
+          if (outcome.addressedFinding && turn
+            && this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
+            this.markTurnFollowUpsReviewFixHandler?.(turn);
+            const cancelledReview = this.managedReviewService.cancelAgentReviewAfterFix(turn);
+            if (cancelledReview) return { ...outcome, cancelledReview };
+          }
+          return outcome;
+        },
+      },
+    } : handler ?? undefined;
+  }
+
+  async generateScriptAcpAnswer(params: Omit<Parameters<typeof generateAcpStructuredObject>[0], "run" | "cwd">) {
+    return generateAcpStructuredObject({
+      ...params,
+      cwd: await this.resolveAcpHelperWorkspace(),
+      run: (prompt) => this.acpBackend.runEphemeralPrompt(params.backend, prompt),
+    });
+  }
+
+  async workflowGitState(backend: AppServerBackendKind, threadId: string, pr: PrSummary) {
+    const cwd = await this.resolveThreadWorkspaceCwd(backend, threadId);
+    if (!cwd) throw new Error("Missing workflow workspace");
+    const local = await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
+    if (!local || local.headOid !== pr.headSha) throw new Error("Checkout does not match the selected PR");
+    const hints = openPrBaseHints([pr]);
+    if (!pr.headSha || !hints.length) throw new Error("Workflow needs a published, open PR");
+    const state = await this.gitWorkingStateService.readWorkingState(cwd, {
+      openPrBaseHints: hints, acceptedPushedCommitShas: [pr.headSha],
+    });
+    const { baseRefName, repositoryKey } = hints[0]!;
+    if (!state?.baseBranch || (state.baseRepository && state.baseRepository !== repositoryKey)
+      || (state.baseBranch !== baseRefName && state.baseBranch.slice(state.baseBranch.indexOf("/") + 1) !== baseRefName)) {
+      throw new Error("Selected PR base is unavailable in this workspace");
+    }
+    return state;
+  }
+
+  async workflowReview(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, branch: string, signal: AbortSignal,
+    expected?: { prUrl: string; headSha: string; baseRefName: string },
+  ) {
+    const request = {
+      backend: actor.backend, threadId: actor.threadId, runMode: "pwragent-sub-agent" as const,
+      afterReview: "wait" as const,
+      target: expected ? { type: "pullRequest" as const, url: expected.prUrl } : { type: "baseBranch" as const, branch },
+    };
+    // The agent's start_review queues behind its live turn. Workflow CI can
+    // finish hours later. Authorize the same operation before owner dispatch.
+    const denied = await this.authorizeAgentToolMcpCall({
+      ...actor, catalogId: "thread_orchestration", tool: "start_review", arguments: request,
+    });
+    if (denied) throw new Error("Managed workflow review denied");
+    signal.throwIfAborted();
+    const attribution = await this.readDelegatedTurnAncestry(actor);
+    return this.managedReviewService.submitWorkflowReview(request, attribution, signal, expected);
+  }
+
+  async workflowApproval(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, message: string, signal: AbortSignal,
+  ) {
+    const response = await this.handleServerRequest(actor.backend, {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: actor.threadId, turnId: actor.turnId, requestId: "workflow-" + randomUUID(),
+        serverName: "PwrAgent Workflow", mode: "form", requestedSchema: { type: "object", properties: {} },
+        message, _meta: null,
+      },
+    }, signal, "workflow");
+    const action = readRecord(response)?.action;
+    if (action !== "accept" && action !== "decline") throw new Error("Approval unavailable");
+    return action === "accept" ? "approved" as const : "rejected" as const;
+  }
+
+  private get scriptSdk(): ScriptSdkHandler | undefined {
+    const server = this.agentToolMcpServer;
+    if (!this.scriptHandler || !server?.scriptCatalog) return undefined;
+    return async ({ backend, threadId, turnId }, names) => {
+      if (!turnId || !await this.getThreadAgentMetadata({ backend, threadId })) throw new Error("Expected an Agent turn");
+      return server.scriptCatalog!({ backend, threadId, turnId }, names);
+    };
+  }
+
+  async callScriptTool(
+    context: { backend: AppServerBackendKind; threadId: string; turnId: string } & Pick<ScriptPolicy, "scriptRouting">,
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    policy?: ScriptPolicy,
+  ): Promise<unknown> {
+    if (!this.agentToolMcpServer?.callFromScript) throw new ScriptToolError("CAPABILITY_DENIED");
+    // Workflow tool nodes have their own graph admission and no script manifest.
+    if (!policy) return this.agentToolMcpServer.callFromScript(context, name, args, signal);
+    return this.agentToolMcpServer.callFromScript(context, name, args, signal, policy, async () => {
+      const servers = name === "call_mcp_tool" ? await this.scriptMcpServers(context) : undefined;
+      const mode = await this.resolveAgentCallerExecutionMode(context);
+      if (name === "call_mcp_tool" && (!await this.getThreadAgentMetadata(context)
+        || !this.isLiveDynamicToolCall(context.backend, context))) return false;
+      const role = this.assignedAgents?.store.tools(context);
+      if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
+      return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
+    });
+  }
+
+  setEmbeddingAgentTool(
+    read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
+  ): void {
+    this.readEmbeddingAgentTool = read;
   }
 
   // Installed by the owner once the profile state database is open.
@@ -3044,11 +3810,30 @@ export class DesktopBackendRegistry {
     this.openAIDecisionsHandler = handler ?? undefined;
   }
 
+  setPwrAgentFactoryHandler(
+    handler: PwrAgentFactoryHandler | null | undefined,
+  ): void {
+    this.factoryHandler = handler ?? undefined;
+  }
+
   private prepareQueuedTurnInput(entry: ThreadTurnQueueEntry): Promise<AppServerTurnInputItem[]> | undefined {
     const id = entry.messageOrigin?.kind === "pwragent" ? entry.messageOrigin.dependencyId : undefined;
     if (!id?.startsWith("checkout:")) return undefined;
     return this.prepareCheckoutWakeup?.(entry, id)
       ?? Promise.resolve([{ type: "text", text: "The resource checkout could not be verified. Do not start the dependent work." }]);
+  }
+
+  private get fileOutlineEnabled(): boolean {
+    return this.configStore?.read("experimental")?.fileOutlineEnabled === true;
+  }
+
+  private get fileOutlineTool() {
+    return this.fileOutlineEnabled ? buildFileOutlineTool({
+      enabled: () => this.fileOutlineEnabled,
+      workspace: ({ backend, threadId }) => this.resolveThreadWorkspaceCwd(backend, threadId),
+      roots: ({ backend, threadId }) => this.resolveThreadFileAccessRoots(backend, threadId),
+      privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
+    }) : undefined;
   }
 
   setResourceCheckoutHandler(
@@ -3063,7 +3848,7 @@ export class DesktopBackendRegistry {
     this.checkoutHandler = handler
       ? (operation, args, context) => {
         if (!this.resourceCheckoutsEnabled() && !isResourceCheckoutCleanupCall(operation, args)) {
-          throw new Error("Federation resource tools are disabled. Enable Federation resources in Settings → Experimental.");
+          throw new Error("Resource checkout tools are disabled. Turn them on in Settings → Federation → Resource checkouts.");
         }
         if (!this.isLiveDynamicToolCall(context.backend, context)) throw new Error("Resource tools require an active thread turn.");
         if (operation === "resource_checkout_acquire" && context.turnId) {
@@ -3091,40 +3876,83 @@ export class DesktopBackendRegistry {
     return controller;
   }
 
-  setResearchHandler(handler: ResearchAgentHandler | undefined, workerCheck?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean, enabled: () => boolean = () => false): void {
+  setResearchHandler(
+    handler: ResearchAgentHandler | undefined,
+    workerCheck?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean,
+    enabled: () => boolean = () => false,
+    decisionsReady?: () => Promise<boolean>,
+  ): void {
     this.researchHandler = handler;
     this.researchWorkerCheck = workerCheck;
     this.researchEnabled = enabled;
+    this.researchDecisionsReady = decisionsReady;
+    if (decisionsReady) {
+      void decisionsReady().then((ready) => { this.lastResearchDecisionsReady = ready; }).catch(() => {});
+    } else {
+      this.lastResearchDecisionsReady = false;
+    }
   }
 
-  private researchOffered(surface: ResearchToolSurface): boolean {
-    return researchToolsOffered(surface, { enabled: this.researchEnabled(), codexToolDiscovery: this.resolveCodexToolDiscoveryFn });
+  async isResearchDecisionsReady(): Promise<boolean> {
+    if (!this.researchDecisionsReady) return false;
+    try {
+      const ready = await this.researchDecisionsReady();
+      this.lastResearchDecisionsReady = ready;
+      return ready;
+    } catch {
+      return this.lastResearchDecisionsReady;
+    }
   }
 
-  /** The handler for Codex's own dynamic tools. */
   private get advertisedResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("codex") ? this.researchHandler : undefined;
+    return this.researchEnabled() ? this.researchHandler : undefined;
   }
 
-  /** The handler for the PwrAgent MCP server that Claude and ACP threads use. */
-  private get mcpResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("mcp") ? this.researchHandler : undefined;
-  }
-
-  /** A live turn of any local backend whose tool surface offers research. */
+  /** A live turn of any local backend while Research is enabled. */
   researchContextIsLive(context: AgentToolCallContext): boolean {
-    return this.researchOffered(researchToolSurface(context.backend)) && this.isLiveDynamicToolCall(context.backend, context);
+    return this.researchEnabled() && this.isLiveDynamicToolCall(context.backend, context);
+  }
+
+  async canStartCodexResearch(threadId: string): Promise<boolean> {
+    const thread = { backend: "codex" as const, threadId };
+    if (!this.advertisedResearchHandler || !isAgentToolAdvertisedLocally("research_start")
+      || this.subAgentMonitorService.isTaskMonitorThread(thread)) return false;
+    const overlay = await this.overlayStore.getThreadOverlayState(thread);
+    if (overlay?.codexAgentToolsMcp || overlay?.codexCapabilityToolNames?.includes("research_start")) return true;
+    // Stock runtimes expose no inventory for a frozen catalog. Older overlays
+    // do not attest whether Research was enabled when the thread was created.
+    return await this.withCodexThreadClient(threadId, (client) => this.supportsTokenMiserDynamicToolsResume(client));
   }
 
   async handoffResearchWorker(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
-    return await this.handleThreadOrchestrationRequest(request, onCreated);
+    if (this.researchWorkerCheck?.(request.context)) {
+      return threadOrchestrationFailure(
+        "forbidden",
+        "Research workers must ask their coordinator for another assignment; they cannot delegate additional managed workers.",
+      );
+    }
+    return await this.threadWorkspaceService.handoffTaskToThread(
+      request,
+      onCreated,
+      { callerOrigin: "research_worker" },
+    );
   }
 
-  async deliverResearchMessage(request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">): Promise<PwrAgentThreadOrchestrationResponse> {
-    return await this.handleThreadOrchestrationRequest(request);
+  async deliverResearchMessage(
+    request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
+  ): Promise<PwrAgentThreadOrchestrationResponse> {
+    return await this.sendMessageToThread(request, undefined, "research_worker");
+  }
+
+  /**
+   * Flushes pending batched OpenAI Decisions usage for bounded command gates
+   * without closing the batcher (explicit flush hook for tests).
+   */
+  async flushBoundedCommandDecisionsUsage(): Promise<void> {
+    await this.flushBoundedCommandDecisionsUsageFn?.();
   }
 
   /**
@@ -3137,11 +3965,13 @@ export class DesktopBackendRegistry {
     if (lines.length === 0 || typeof this.overlayStore.upsertThreadUsageLines !== "function") return;
     // One transaction for the whole batch.
     await this.overlayStore.upsertThreadUsageLines({ lines });
+    if (this.closed) return;
     const threads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     for (const line of lines) {
+      if (!isAppServerBackendKind(line.backend)) continue;
       const threadId = line.parentThreadId ?? line.threadId;
       threads.set(JSON.stringify([line.backend, threadId]), {
-        backend: line.backend as AppServerBackendKind,
+        backend: line.backend,
         threadId,
       });
     }
@@ -3228,6 +4058,21 @@ export class DesktopBackendRegistry {
     return await this.resolveThreadEnvironmentCwd(backend, threadId, overlay);
   }
 
+  async stageAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<StagedThreadFiles> {
+    return await stageThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  async prepareRemoteAgentFiles(source: ThreadAssetOwner, files: ThreadFileSource[]): Promise<AppServerTurnInputItem[]> {
+    return await prepareThreadFiles(files, await this.threadFileAccess(source));
+  }
+
+  private async threadFileAccess(source: ThreadAssetOwner) {
+    return {
+      allowedRoots: await this.resolveThreadFileAccessRoots(source.backend, source.threadId),
+      privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
+    };
+  }
+
   /**
    * Workspace roots the thread works in, used to bound local file I/O for
    * agent tools such as `decisions_invoke` `inputsFile` and `outputFile`.
@@ -3272,7 +4117,7 @@ export class DesktopBackendRegistry {
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
     const { backend, threadId, turnId, overlay } = params;
-    if (backend === "acp:antigravity") {
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
       return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
     }
     return (
@@ -3300,6 +4145,7 @@ export class DesktopBackendRegistry {
     turnId?: string;
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
+    if (this.canDirectorOpenThread(context) && this.directorWorker) return this.directorWorker.mode;
     const overlay = context.overlay
       ?? await this.overlayStore.getThreadOverlayState({
         backend: context.backend,
@@ -3330,7 +4176,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<void> {
@@ -3443,6 +4289,13 @@ export class DesktopBackendRegistry {
   }
 
   // Federation needs the registry before it can supply routed owner bindings.
+  setFederatedThreadReactionsHandler(
+    handler: PwrAgentFederatedThreadReactionsHandler | null | undefined,
+  ): void {
+    this.threadInspectionTools.setFederatedThreadReactionsHandler(handler);
+  }
+
+  // Federation needs the registry before it can supply routed owner bindings.
   setFederatedThreadControlHandler(
     handler: PwrAgentFederatedThreadControlHandler | null | undefined,
   ): void {
@@ -3455,8 +4308,22 @@ export class DesktopBackendRegistry {
   }
 
   // The scheduled-action service needs the registry before it can supply this.
+  setAgentNotificationToolHandler(handler: import("./backend-registry-handlers").AgentNotificationToolHandler | undefined): void {
+    this.agentNotificationToolHandler = handler;
+  }
+
   setAgentFollowUpToolHandler(handler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined): void {
     this.agentFollowUpToolHandler = handler;
+  }
+
+  setMarkTurnFollowUpsReviewFixHandler(
+    handler: ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void) | undefined,
+  ): void {
+    this.markTurnFollowUpsReviewFixHandler = handler;
+  }
+
+  markQueuedTurnReviewFix(queueEntryId: string): boolean {
+    return this.threadTurnQueue.markEntryReviewFix(queueEntryId);
   }
 
   // The app-server service needs the registry before it can supply this owner binding.
@@ -3532,71 +4399,35 @@ export class DesktopBackendRegistry {
     this.rememberNavigationVisibilityIndex(snapshot);
   }
 
+  setCreationNavigationReader(
+    read: NonNullable<DesktopBackendRegistry["readCreationNavigation"]>,
+    readPublished: NonNullable<DesktopBackendRegistry["readPublishedCreationNavigation"]>,
+  ): void {
+    this.readCreationNavigation = read;
+    this.readPublishedCreationNavigation = readPublished;
+  }
+
   rememberNavigationVisibilityIndex(snapshot: {
     threads: NavigationThreadSummary[];
     directories: NavigationDirectorySummary[];
+  }, edit?: {
+    added: boolean;
+    row: NavigationThreadSummary;
+    directory?: NavigationDirectorySummary;
+    rows: ReadonlyMap<string, NavigationThreadSummary>;
   }): void {
-    // Key each thread the way `directory.threadKeys` names it. A remote row
-    // pinned into a local directory is listed there under its federated key,
-    // so keying everything locally made every remote pin invisible to the
-    // visibility facts below — and a directory whose only pins are a peer's
-    // rows would report having none.
-    const threadsByKey = new Map(
-      snapshot.threads.map((thread) => [
-        thread.federation?.ref
-          ? federatedThreadIdentityKey(thread.federation.ref)
-          : buildThreadIdentityKey(thread.source, thread.id),
-        thread,
-      ]),
-    );
-    this.createdThreadDirectoryVisibility = new Map(
-      snapshot.directories.map((directory) => {
-        const directoryThreadKeys = new Set(directory.threadKeys);
-        let hasPinnedTopLevelThread = false;
-        const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
-        const rowKeysByLocalKey = new Map<string, string>();
-        for (const threadKey of directory.threadKeys) {
-          const thread = threadsByKey.get(threadKey);
-          if (!thread) continue;
-          // Resolved with the renderer's own rule so "top-level in this
-          // directory" means the same thing on both sides: a parent outside
-          // this directory leaves the row top-level here.
-          const parentKey = resolveThreadParentKey(thread, threadsByKey);
-          const nestedHere = Boolean(
-            parentKey && directoryThreadKeys.has(parentKey),
-          );
-          rowsByThreadKey.set(threadKey, {
-            backend: thread.source,
-            ...(nestedHere ? { parentKey } : {}),
-            pinned: Boolean(thread.pinnedRank),
-            remote: Boolean(thread.federation?.ref),
-            subthreadsCollapsed: thread.subthreadsCollapsed === true,
-            threadId: thread.id,
-          });
-          rowKeysByLocalKey.set(
-            buildThreadIdentityKey(thread.source, thread.id),
-            threadKey,
-          );
-          if (thread.pinnedRank && !nestedHere) {
-            hasPinnedTopLevelThread = true;
-          }
-        }
-        return [
-          directory.key,
-          {
-            key: directory.key,
-            kind: directory.kind,
-            path: directory.path,
-            checkoutPaths: directory.checkoutPaths,
-            directoryThreadsCollapsed:
-              directory.directoryThreadsCollapsed === true,
-            hasPinnedTopLevelThread,
-            rowsByThreadKey,
-            rowKeysByLocalKey,
-          },
-        ];
-      }),
-    );
+    if (edit) {
+      const { directory } = edit;
+      if (directory) {
+        this.createdThreadDirectoryVisibility.set(directory.key, this.readCreatedThreadDirectoryVisibility(directory, edit.rows));
+        this.navigationDirectoriesByKey.set(directory.key, directory);
+        getProjectForgeAutomationIndex().rememberLifecycleMembership(directory, buildThreadIdentityKey(edit.row.source, edit.row.id), edit.added);
+      }
+      return;
+    }
+    const threadsByKey = this.creationVisibilityRowsByKey(snapshot.threads);
+    this.createdThreadDirectoryVisibility = new Map(snapshot.directories.map((directory) =>
+      [directory.key, this.readCreatedThreadDirectoryVisibility(directory, threadsByKey)]));
     this.navigationDirectoriesByKey = new Map(
       snapshot.directories.map((directory) => [directory.key, directory]),
     );
@@ -3605,7 +4436,82 @@ export class DesktopBackendRegistry {
     getProjectForgeAutomationIndex().rememberDirectories(snapshot.directories);
   }
 
+  private creationVisibilityRowsByKey(threads: NavigationThreadSummary[]): ReadonlyMap<string, NavigationThreadSummary> {
+    const cached = this.creationVisibilityRows.get(threads);
+    if (cached) return cached;
+    // Directory membership names mounted peer pins by their federated key.
+    const rows = new Map(threads.map((thread) => [thread.federation?.ref
+      ? federatedThreadIdentityKey(thread.federation.ref)
+      : buildThreadIdentityKey(thread.source, thread.id), thread]));
+    this.creationVisibilityRows.set(threads, rows);
+    return rows;
+  }
+
+  private creationDirectoryFromIndex(index: CreationNavigationIndex | undefined, directoryKey: string): CreatedThreadDirectoryVisibility | undefined {
+    const directory = index?.directories.find((entry) => entry.key === directoryKey || entry.caseAliasKeys?.includes(directoryKey));
+    if (!index || !directory) return undefined;
+    return this.readCreatedThreadDirectoryVisibility(directory, this.creationVisibilityRowsByKey(index.threads));
+  }
+
+  private readCreatedThreadDirectoryVisibility(
+    directory: NavigationDirectorySummary,
+    threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  ): CreatedThreadDirectoryVisibility {
+    const directoryThreadKeys = new Set(directory.threadKeys);
+    let hasPinnedTopLevelThread = false;
+    const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
+    const rowKeysByLocalKey = new Map<string, string>();
+    for (const threadKey of directory.threadKeys) {
+      const thread = threadsByKey.get(threadKey);
+      if (!thread) continue;
+      // Resolved with the renderer's own rule so "top-level in this
+      // directory" means the same thing on both sides: a parent outside
+      // this directory leaves the row top-level here.
+      const parentKey = resolveThreadParentKey(thread, threadsByKey);
+      const nestedHere = Boolean(
+        parentKey && directoryThreadKeys.has(parentKey),
+      );
+      rowsByThreadKey.set(threadKey, {
+        backend: thread.source,
+        ...(nestedHere ? { parentKey } : {}),
+        pinned: Boolean(thread.pinnedRank),
+        remote: Boolean(thread.federation?.ref),
+        settledAt: thread.settledAt,
+        snoozedUntil: thread.snoozedUntil,
+        subthreadsCollapsed: thread.subthreadsCollapsed === true,
+        threadId: thread.id,
+      });
+      rowKeysByLocalKey.set(
+        buildThreadIdentityKey(thread.source, thread.id),
+        threadKey,
+      );
+      if (thread.pinnedRank && !nestedHere) {
+        hasPinnedTopLevelThread = true;
+      }
+    }
+    return {
+      key: directory.key,
+      kind: directory.kind,
+      path: directory.path,
+      checkoutPaths: directory.checkoutPaths,
+      directoryThreadsCollapsed:
+        directory.directoryThreadsCollapsed === true,
+      hasPinnedTopLevelThread,
+      rowsByThreadKey,
+      rowKeysByLocalKey,
+    };
+  }
+
   async publishLocalEvent(event: AgentEvent): Promise<void> {
+    // A refused compact handoff leaves the original Antigravity turn running.
+    // There may be no turn end to wake a steer queued during the handoff.
+    if (event.backend === "acp:antigravity" && event.federationTarget?.scope !== "remote"
+      && event.notification.method === "thread/autoCompaction/updated") {
+      const { threadId, phase } = event.notification.params;
+      if (phase !== "steering" && phase !== "starting" && phase !== "compacting") {
+        this.threadTurnQueue.scheduleThreadDrain({ backend: event.backend, threadId });
+      }
+    }
     if (event.notification.method === "directory/threadsCollapsed/updated"
       && event.federationTarget?.scope !== "remote") {
       const params = readRecord(event.notification.params);
@@ -3669,6 +4575,10 @@ export class DesktopBackendRegistry {
         });
       });
     }
+  }
+
+  recordWorkflowCompletion(thread: { backend: AppServerBackendKind; threadId: string }, id: string, text: string) {
+    this.correspondenceStore.workflowNotice(thread, id, text);
   }
 
   async publishStackNotice(thread: StackThreadRef, notice: StackNotice): Promise<void> {
@@ -3744,6 +4654,15 @@ export class DesktopBackendRegistry {
   }
 
   private readonly stackHolds = new Map<string, Set<string>>();
+  private stackThreadActivityReader?: (key: string) => Promise<StackThreadActivity>;
+
+  setStackThreadActivityReader(reader: ((key: string) => Promise<StackThreadActivity>) | undefined): void {
+    this.stackThreadActivityReader = reader;
+  }
+
+  async readStackThreadActivity(key: string): Promise<StackThreadActivity> {
+    return await this.stackThreadActivityReader?.(key) ?? {};
+  }
 
   stackThreadHeld(thread: StackThreadRef): boolean {
     return Boolean(this.stackHolds.get(buildThreadIdentityKey(thread.backend, thread.threadId))?.size);
@@ -3768,6 +4687,9 @@ export class DesktopBackendRegistry {
   }
 
   async stackRepairActive(thread: StackThreadRef): Promise<boolean> {
+    // The queue owns the fix during preparation, before a backend turn has
+    // a starting origin. A review waiting for admission owns no queue entry.
+    if (this.threadTurnQueue.hasActiveReviewAutoFix(thread, { includePublishingTerminal: false })) return true;
     const active = this.getActiveTurnForThread(thread);
     const starting = this.findStartingTurnOrigin(active ?? thread);
     const isRepair = (origin?: AppServerThreadMessageOrigin, reviewFix?: boolean) =>
@@ -3777,7 +4699,6 @@ export class DesktopBackendRegistry {
       || origin?.reviewAutoFix !== undefined;
     if (isRepair(starting?.origin, starting?.reviewFix)) return true;
     if (active && this.isReviewFixTurn({ ...thread, turnId: active.turnId })) return true;
-    if (Object.values(getReviewAutoFixRuns().of(thread)).some(({ phase }) => phase === "queued")) return true;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(thread)) {
       if (isRepair(entry.messageOrigin, entry.reviewFix)) return true;
     }
@@ -3870,6 +4791,17 @@ export class DesktopBackendRegistry {
   private async emitTurnQueueLifecycle(
     event: ThreadTurnQueueLifecycleEvent,
   ): Promise<void> {
+    if (event.type === "started") {
+      this.managedReviewService.rebindDeferredReviewStartsForStartedTurn({
+        backend: event.entry.backend,
+        threadId: event.entry.threadId,
+        turnId: event.turnId,
+      });
+    }
+    if (event.type === "terminal" && event.entry.backend === "codex"
+        && this.factoryBuilderStarts.get(event.entry.threadId)?.entryId === event.entry.id) {
+      this.factoryBuilderStarts.delete(event.entry.threadId);
+    }
     if (isGoalActivationEntry(event.entry.id)) {
       if (event.type === "blocked") {
         this.threadGoals.activationWaiting(event.entry.threadId, event.entry.id, event.error.message);
@@ -3939,7 +4871,10 @@ export class DesktopBackendRegistry {
                 displayText: queuedTurnDisplayText(event.entry.input),
                 manualReleaseRequired:
                   event.entry.manualReleaseRequired === true,
-                ...queuedTurnPauseParams(event.entry),
+                ...queuedTurnDispatchParams(event.entry),
+                ...(event.entry.concurrencyWait
+                  ? { concurrencyWait: event.entry.concurrencyWait }
+                  : {}),
                 ...(event.entry.holdReason
                   ? { errorMessage: event.entry.holdReason }
                   : {}),
@@ -3964,7 +4899,7 @@ export class DesktopBackendRegistry {
                       displayText: queuedTurnDisplayText(event.entry.input),
                       errorMessage: event.reason,
                       manualReleaseRequired: true,
-                      ...queuedTurnPauseParams(event.entry),
+                      ...queuedTurnDispatchParams(event.entry),
                     }
                   : event.type === "blocked"
                     ? {
@@ -3976,12 +4911,14 @@ export class DesktopBackendRegistry {
                       ? {
                           ...baseParams,
                           status: "cancelled",
+                          ...(event.recheck ? { recheck: true } : {}),
                         }
                       : {
                           ...baseParams,
                           status: "terminal",
                           turnId: event.turnId,
                           terminalStatus: event.status,
+                          ...(event.moreMembers ? { moreMembers: true } : {}),
                         },
       },
     });
@@ -4049,10 +4986,8 @@ export class DesktopBackendRegistry {
         "setup-user-action",
       ]);
     }
-    if (request.refreshModels === true) {
-      this.modelCatalog.invalidate();
-    } else if (request.refreshModels === "codex") {
-      this.modelCatalog.invalidate("codex");
+    if (request.refreshModels === true || request.refreshModels === "codex") {
+      this.invalidateCodexModelCatalog();
     }
     if (request.refreshRateLimits) {
       await withCodexRequestActivity({ countsAsActivity: false }, () => this.refreshCodexQuotas());
@@ -4065,12 +5000,12 @@ export class DesktopBackendRegistry {
     if ((!policy || policy.enabledBackends.includes("claude")) && (request.refreshModels === true || request.refreshModels === "claude")) {
       await this.claudeBackend.discover();
     }
-    const refreshAntigravityQuota = request.refreshRateLimits === true
+    const refreshAntigravityQuota = request.refreshAntigravityQuota === true
       && (!policy || policy.enabledBackends.includes("acp:antigravity"));
     const acpSummaries = !policy || policy.enabledBackends.some(isAcpBackendId)
       ? await this.acpBackend.describeInstalledBackends(refreshAntigravityQuota)
       : [];
-    const summaries = [codexSummary, this.claudeBackend.summary()];
+    const summaries = [codexSummary, this.claudeBackend.summary(this.startupProviderRefreshStatus?.state === "checking")];
     const enabled = [...summaries, ...acpSummaries].filter(backend => !policy || policy.enabledBackends.includes(backend.kind))
       .map(backend => !policy ? backend : { ...backend,
         ...(backend.kind === "codex" && !this.codexOpenAiProviderEnabled ? { codexOpenAiProviderEnabled: false as const } : {}),
@@ -4087,6 +5022,10 @@ export class DesktopBackendRegistry {
 
   async refreshManagedAntigravityCatalog(command: string): Promise<void> {
     await this.acpBackend.refreshManagedAntigravityCatalog(command);
+  }
+
+  confirmAntigravitySignIn(): void {
+    this.acpBackend.confirmAntigravitySignIn();
   }
 
   async invalidateProviderRuntimeSelections(params: {
@@ -4107,8 +5046,12 @@ export class DesktopBackendRegistry {
     // permitted discovery or ordinary provider operation initializes it. A
     // running app server is replaced by a new generation from the selected
     // command, and drains what it is still running.
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.codexBackendGeneration += 1;
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
     this.codexBackendSummary = undefined;
+    this.codexSummaryDiscovered = false;
     this.planLimits.forget("codex");
     this.codexQuotaRefresh = undefined;
     this.codexQuotaRefreshAt = undefined;
@@ -4118,7 +5061,7 @@ export class DesktopBackendRegistry {
       clearTimeout(this.codexRateLimitBroadcastTimer);
       this.codexRateLimitBroadcastTimer = undefined;
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     this.codexRuntimeSupervisor.setRuntimeRestartPending(true);
     await this.codexRuntimeSupervisor.requestCodexRuntimeSwitch();
   }
@@ -4206,7 +5149,7 @@ export class DesktopBackendRegistry {
     }
     // An event during the read must prevent publishing the old projection.
     // Do not share an in-flight request whose deadline belongs to another caller.
-    const pending: ThreadListCacheState = { archived: params.archived === true };
+    const pending: ThreadListCacheState = { archived: params.archived === true, observationSequence: this.reserveThreadInfoObservation() };
     this.threadListCache.set(cacheKey, pending);
     const threads: AppServerThreadSummary[] = [];
     let providerFailed = false;
@@ -4264,21 +5207,24 @@ export class DesktopBackendRegistry {
       const projected = this.withObservedThreadName({
         ...thread,
         ...(thread.source === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: thread.source === "acp:antigravity" ? thread.executionMode
+        executionMode: this.usesMultiSlotAcpExecutionModes(thread.source)
+          ? thread.executionMode
           : thread.source === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity([
           ...thread.linkedDirectories,
           ...(overlay?.extraLinkedDirectories ?? []),
           ...(cachedDirectory ? [cachedDirectory] : []),
         ]),
-      });
+      }, pending.observationSequence);
       result.push(projected);
     }
     checkDeadline();
+    const hydratedResult = await this.subAgentMonitorService.withPersistedNativeSubAgents(result);
     if (this.threadListCache.get(cacheKey) === pending) {
       if (providerFailed) {
         // Do not hide a recovered provider behind a cached partial inventory.
@@ -4286,12 +5232,14 @@ export class DesktopBackendRegistry {
       } else {
         this.threadListCache.set(cacheKey, {
           archived: params.archived === true,
-          threads: result,
+          ...(params.backend ? { backend: params.backend } : {}),
+          threads: hydratedResult,
+          observationSequence: pending.observationSequence,
           expiresAt: Date.now() + THREAD_SEARCH_REUSE_WINDOW_MS,
         });
       }
     }
-    return result;
+    return hydratedResult;
   }
 
   /** Service revocation needs complete inventory, never navigation's cached
@@ -4299,7 +5247,7 @@ export class DesktopBackendRegistry {
   async isThreadActiveForService({ backend, threadId }: {
     backend: AppServerBackendKind;
     threadId: string;
-  }): Promise<boolean> {
+  }, purpose?: "assigned"): Promise<boolean> {
     await this.subAgentStartupReconciliation;
     this.assertNotBootstrap("isThreadActiveForService");
     if (this.closed || (backend === "codex" && this.isCodexBootstrapDeferredFn())) {
@@ -4310,6 +5258,18 @@ export class DesktopBackendRegistry {
     if (isAcpBackendId(backend)) {
       const session = this.acpBackend.getSession(backend, threadId);
       return session !== undefined && session.archivedAt === undefined;
+    }
+    // Assigned workers are ordinary threads created by this owner. Check
+    // the exact binding on every reuse, without listing unrelated threads.
+    if (purpose === "assigned" && backend === "codex" && this.codexClient.readThreadSummary) {
+      try {
+        const summary = await this.codexClient.readThreadSummary(threadId);
+        return summary.archivedAt === undefined;
+      } catch (error) {
+        // Only an authoritative absence permits creating a replacement.
+        if (error instanceof Error && /thread not found:/i.test(error.message)) return false;
+        throw error;
+      }
     }
     const diagnostics = { callerReason: "federation-services" };
     const threads = await this.codexClient.listThreads({
@@ -4323,18 +5283,20 @@ export class DesktopBackendRegistry {
     return descendants.some((thread) => thread.id === threadId && thread.archivedAt === undefined);
   }
 
-  async listThreads(params: {
-    archived?: boolean;
-    backend?: AppServerBackendKind;
-    callerReason?: ThreadListCallerReason;
-    enrichDirectories?: boolean;
-    skipPendingDirectoryEnrichment?: boolean;
-    filter?: string;
-    forceRefresh?: boolean;
-    limit?: number;
-    maxPages?: number;
-    skipArchivedMetadataRefresh?: boolean;
-  } = {}): Promise<AppServerThreadSummary[]> {
+  listThreads(params: RegistryThreadListParams = {}): Promise<AppServerThreadSummary[]> {
+    return this.readThreadInventory(params);
+  }
+
+  private listThreadsForResolution(params: RegistryThreadListParams, lookupThreadId?: string): Promise<AppServerThreadSummary[]> {
+    return lookupThreadId ? this.readThreadInventory(params, true, lookupThreadId) : this.listThreads(params);
+  }
+
+  private async readThreadInventory(
+    params: RegistryThreadListParams,
+    nativeOnly = false,
+    lookupThreadId?: string,
+    stackChildren?: Map<string, ThreadListCacheState>,
+  ): Promise<AppServerThreadSummary[]> {
     await this.subAgentStartupReconciliation;
     // Hard gate: the bootstrap profile MUST NEVER serve thread data,
     // regardless of what the bootstrap config.toml's onboarding
@@ -4365,11 +5327,47 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories:
         params.enrichDirectories ?? shouldEnrichThreadDirectories(params.callerReason),
+      // To-do and workspace reads use any same-ID metadata already in memory.
+      // A newly scheduled walk cannot contribute to their current active read.
+      cacheOnlyArchivedMetadata: (params.cacheOnlyArchivedMetadata === true || params.callerReason === "thread-todo-owners") && !params.archived
+        && !params.skipArchivedMetadataRefresh && (params.backend === undefined || params.backend === "codex"),
     };
+    // A new inventory replaces the previous observation of the same query.
+    // Point callers share provider rows, and keep retained hits separate from them.
     const cacheKey = this.buildThreadListCacheKey(normalizedParams);
+    const select = async (threads: AppServerThreadSummary[], state: ThreadListCacheState) => {
+      if (lookupThreadId === undefined) return threads;
+      const native = this.findThreadListRow(threads, lookupThreadId);
+      const includesCodex = this.codexInventorySequences.has(threads);
+      // A native Codex row settles the Codex half even when another backend
+      // owns the first matching row in the aggregate sort.
+      if (!includesCodex || native?.source === "codex" || (native && this.findThreadListRow(threads, lookupThreadId, "codex"))) {
+        return native ? [native] : [];
+      }
+      const rows = await this.withRetainedOwnerThreads([], normalizedParams, lookupThreadId);
+      const retained = rows[0];
+      if (retained && this.threadListCache.get(cacheKey) === state) {
+        (state.retainedById ??= new Map()).set(lookupThreadId, retained);
+        if (this.isIncompleteThreadList(rows)) state.expiresAt = Math.min(state.expiresAt!, Date.now() + this.threadListReuseWindowMs(rows));
+      }
+      const selected = this.preferRetainedLookupRow(native, retained);
+      return selected ? [selected] : [];
+    };
     const now = Date.now();
     const cached = this.findReusableThreadListCache(normalizedParams, cacheKey, now);
-    if (cached) {
+    const cachedState = cached && this.threadListCache.get(cached.cacheKey);
+    const requiresSuccessfulCodexRead = (params.backend === undefined || params.backend === "codex")
+      && requiresSuccessfulCodexThreadList(params.callerReason);
+    const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
+    // Incomplete bulk To-do results enter the complete-inventory retry. The
+    // retry has its own cache and can reuse the newer successful observation.
+    const needsCurrentCodex = nativeOnly || (params.callerReason === "thread-todo-owners" && normalizedParams.cacheOnlyArchivedMetadata
+      && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
+    if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
+      && (!cached.pending || Boolean(cachedState.requiresSuccessfulCodexRead) === requiresSuccessfulCodexRead)
+      && (!cachedState.stackChildren || [...cachedState.stackChildren].every(([key, child]) => this.threadListCache.get(key) === child))
+      && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
+      stackChildren?.set(cached.cacheKey, cachedState);
       listingDiagnostics.link("registry", cached.pending ? "coalesced" : "cache-hit", cached.value, {
         caller: normalizedParams.callerReason,
         provider: normalizedParams.backend === "codex" ? "codex" : normalizedParams.backend ? "acp" : "all",
@@ -4390,7 +5388,17 @@ export class DesktopBackendRegistry {
         source: cached.source,
         threadCount: cached.threadCount,
       });
-      return await cached.value;
+      this.bindNavigationArchiveDisplay(normalizedParams, cached.cacheKey, cachedState);
+      if (cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState);
+      }
+      const threads = await cached.value;
+      if (!cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState);
+      }
+      const display = params.callerReason !== "stack-inventory" && shouldEnrichThreadEnvironmentOptions(params.callerReason)
+        && this.deferredThreadEnvironments.get(threads);
+      return select(display ? await display() : threads, cachedState);
     }
 
     const startedAt = Date.now();
@@ -4408,32 +5416,84 @@ export class DesktopBackendRegistry {
     });
     // An event can invalidate or replace this entry while the read awaits
     // enrichment. Only the promise that still owns the key may publish it.
-    const pendingState: ThreadListCacheState = { archived: normalizedParams.archived === true };
-    const displayMetadataObservationSequence =
-      this.reserveThreadInfoObservation();
+    const displayMetadataObservationSequence = this.reserveThreadInfoObservation();
+    const observesArchiveMetadata = !params.archived && !params.skipArchivedMetadataRefresh && !params.filter?.trim();
+    const pendingState: ThreadListCacheState = {
+      forceRefresh: normalizedParams.forceRefresh,
+      requiresSuccessfulCodexRead,
+      archived: normalizedParams.archived === true,
+      ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
+      deferredArchiveMetadata: normalizedParams.cacheOnlyArchivedMetadata
+        ? params.callerReason === "startup-provider-refresh" ? "startup" : "cache-only" : undefined,
+      ...(!params.backend && observesArchiveMetadata ? { codexArchiveDisplay: new ArchiveDisplayDemand() } : {}),
+      ...(observesArchiveMetadata && params.backend === "codex"
+        ? { archivedMetadataObservation: Promise.withResolvers<ArchivedMetadataObservation | undefined>() } : {}),
+      observationSequence: displayMetadataObservationSequence,
+      lookupOnly: nativeOnly,
+    };
     const execution = listingDiagnostics.trace("registry", {
       caller: normalizedParams.callerReason,
       provider: normalizedParams.backend === "codex" ? "codex" : normalizedParams.backend ? "acp" : "all",
       archived: normalizedParams.archived === true,
-    }, () => this.readThreadList(normalizedParams, displayMetadataObservationSequence));
+    }, () => this.readThreadList(normalizedParams, displayMetadataObservationSequence, { cacheKey, pendingState, nativeOnly }));
     const promise = execution
       .then((threads) => {
+        if (params.requireComplete && this.isIncompleteThreadList(threads)) {
+          throw new Error("Provider thread inventory is incomplete");
+        }
         if (this.threadListCache.get(cacheKey) === pendingState) {
           listingDiagnostics.remember(threads, execution);
-          this.threadListCache.set(cacheKey, {
-            archived: normalizedParams.archived === true,
-            expiresAt: Date.now() + (this.incompleteThreadLists.has(threads)
-              ? INCOMPLETE_THREAD_LIST_REUSE_WINDOW_MS
-              : THREAD_LIST_REUSE_WINDOW_MS),
-            threads,
-          });
+          const reuseWindowMs = this.threadListReuseWindowMs(threads);
+          pendingState.threads = threads;
+          pendingState.expiresAt = Date.now() + reuseWindowMs;
+          delete pendingState.promise;
+          delete pendingState.providerRead;
+          if (
+            !normalizedParams.archived
+            && !nativeOnly
+            && (normalizedParams.backend === undefined || normalizedParams.backend === "codex")
+            && !normalizedParams.filter?.trim()
+            && normalizedParams.limit === undefined
+            && normalizedParams.maxPages === undefined
+            && !this.isIncompleteThreadList(threads)
+            && this.codexInventorySequences.has(threads)
+          ) {
+            pendingState.completeCodexInventory = true;
+          }
+          if (params.backend === "codex" && !params.skipArchivedMetadataRefresh && !params.filter?.trim() && params.limit === undefined
+            && params.maxPages === undefined && !this.isIncompleteThreadList(threads)) {
+            const sequence = pendingState.observationSequence!;
+            const previous = this.latestCompleteCodexInventory.get(pendingState.archived) ?? 0;
+            if (sequence > previous) {
+              this.latestCompleteCodexInventory.set(pendingState.archived, sequence);
+              this.pendingOppositeMembership.delete(pendingState.archived);
+            }
+            // A newly stored complete Codex inventory supersedes any older
+            // incomplete Codex-including cache entry already in threadListCache,
+            // except `requireComplete` probes which intentionally leave the
+            // sidebar's saved rows intact.
+            if (!params.requireComplete) {
+              for (const [existingKey, existingState] of this.threadListCache.entries()) {
+                if (
+                  existingState !== pendingState
+                  && existingState.archived === pendingState.archived
+                  && (existingState.backend === undefined || existingState.backend === "codex")
+                  && existingState.threads
+                  && this.isIncompleteThreadList(existingState.threads)
+                  && (existingState.observationSequence ?? 0) < sequence
+                ) {
+                  this.threadListCache.delete(existingKey);
+                }
+              }
+            }
+          }
           logDebug("threadListCache:store", {
             archived: normalizedParams.archived === true,
             backend: normalizedParams.backend ?? "all",
             callerReason: normalizedParams.callerReason ?? "thread-list",
             durationMs: Date.now() - startedAt,
             enrichDirectories: normalizedParams.enrichDirectories,
-            expiresInMs: THREAD_LIST_REUSE_WINDOW_MS,
+            expiresInMs: reuseWindowMs,
             filterPresent: Boolean(normalizedParams.filter?.trim()),
             forceRefresh: normalizedParams.forceRefresh === true,
             limit: normalizedParams.limit,
@@ -4446,6 +5506,7 @@ export class DesktopBackendRegistry {
         return threads;
       })
       .catch((error) => {
+        pendingState.archivedMetadataObservation?.resolve(undefined);
         if (this.threadListCache.get(cacheKey) === pendingState) {
           this.threadListCache.delete(cacheKey);
         }
@@ -4468,7 +5529,20 @@ export class DesktopBackendRegistry {
     listingDiagnostics.remember(promise, execution);
     pendingState.promise = promise;
     this.threadListCache.set(cacheKey, pendingState);
-    return await promise;
+    stackChildren?.set(cacheKey, pendingState);
+    if (pendingState.archivedMetadataObservation && params.forceRefresh && normalizedParams.cacheOnlyArchivedMetadata
+      && params.limit === undefined && params.maxPages === undefined) {
+      this.forcedCodexArchiveCacheKey = cacheKey;
+    }
+    // A sidebar can paint saved rows before Codex discovery is admitted.
+    if (pendingState.deferredArchiveMetadata === "startup") {
+      this.startupArchiveMetadataCacheKey = cacheKey;
+      if (this.savedDisplayArchiveGeneration === this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")) {
+        this.scheduleArchivedMetadataForDisplay({ callerReason: "navigation-snapshot" }, cacheKey, pendingState);
+      }
+    }
+    this.bindNavigationArchiveDisplay(normalizedParams, cacheKey, pendingState);
+    return select(await promise, pendingState);
   }
 
   /** Provider membership for the known candidates in one local subthread group. */
@@ -4514,7 +5588,7 @@ export class DesktopBackendRegistry {
   async resolveThread(params: {
     backend?: AppServerBackendKind;
     threadId: string;
-  }): Promise<AppServerThreadSummary | undefined> {
+  }, callerReason: "thread-id-lookup" | "durable-turn-ownership" = "thread-id-lookup"): Promise<AppServerThreadSummary | undefined> {
     const threadId = params.threadId.trim();
     if (!threadId) {
       return undefined;
@@ -4529,20 +5603,113 @@ export class DesktopBackendRegistry {
     if (cached) {
       return cached;
     }
-    const threads = await this.listThreads({
-      backend: params.backend,
-      archived: false,
-      callerReason: "thread-id-lookup",
+    const lookupThreadId = this.retainedOwnerThreadStorage && (!params.backend || params.backend === "codex") ? threadId : undefined;
+    const lookup = {
+      callerReason,
       enrichDirectories: false,
       forceRefresh: true,
-    });
-    const thread = threads.find((thread) => thread.id === threadId);
+    };
+    const threads = await this.listThreadsForResolution({
+      ...lookup, backend: params.backend, archived: false, cacheOnlyArchivedMetadata: true,
+    }, lookupThreadId);
+    const thread = this.findThreadListRow(threads, threadId);
     if (thread || (params.backend && params.backend !== "codex")
-      || !this.retainedOwnerThreadStorage?.list().some(row => row.id === threadId)) return thread;
+      || !this.retainedOwnerThreadStorage?.has(threadId)) return thread;
     // A retained identity can be archived. Consult native archive authority
     // through the same read policy rather than treating its metadata as active.
-    return (await this.listThreads({ backend: "codex", archived: true, enrichDirectories: false,
-      callerReason: "thread-id-lookup", forceRefresh: true })).find(row => row.id === threadId);
+    const archived = await this.listThreadsForResolution({ ...lookup, backend: "codex", archived: true }, lookupThreadId);
+    return this.findThreadListRow(archived, threadId);
+  }
+
+  /**
+   * Resolve one active local thread for owner-scoped To-do filtering without
+   * scanning every backend or enriching directories. Matches the active local
+   * membership and title projection of `listThreads({ callerReason: "thread-todo-owners" })`.
+   */
+  async resolveLocalTodoOwner(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<AppServerThreadSummary | undefined> {
+    const threadId = params.threadId.trim();
+    if (!threadId) return undefined;
+    await this.subAgentStartupReconciliation;
+    if (this.isBootstrapModeFn()) return undefined;
+    if (params.backend === "codex" && this.isCodexBootstrapDeferredFn()) return undefined;
+
+    if (isAcpBackendId(params.backend)) {
+      const session = this.acpBackend.getSession(params.backend, threadId);
+      if (!session || session.hidden || session.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.acpBackend.sessionToThreadSummary(session);
+    }
+
+    if (params.backend === "claude") {
+      const observationSequence = this.reserveThreadInfoObservation();
+      const summary = await this.claudeBackend.readListedThreadSummary(threadId);
+      if (!summary || summary.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.withObservedThreadName(summary, observationSequence, false);
+    }
+
+    if (params.backend !== "codex") return undefined;
+
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId,
+    });
+    if (overlay?.archiveTombstonedAt !== undefined) {
+      return undefined;
+    }
+
+    const cached = this.findThreadListCachedSummary(
+      { backend: "codex", threadId },
+      { requireFresh: true, archived: false },
+    );
+    if (cached) {
+      return cached.archivedAt === undefined
+        ? this.withObservedThreadName(cached, undefined, false)
+        : undefined;
+    }
+
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey("codex", threadId));
+    if (pending) {
+      if (pending.archivedAt !== undefined) return undefined;
+      return this.withObservedThreadName(
+        { ...pending, ...projectOverlayThreadTitle(pending, overlay) },
+        undefined,
+        false,
+      );
+    }
+
+    if (this.hasFreshCompleteCodexActiveListCache(Date.now())) {
+      return undefined;
+    }
+
+    const threads = await this.listThreads({
+      backend: "codex",
+      callerReason: "thread-todo-owners",
+      enrichDirectories: false,
+    });
+    const found = this.findThreadListRow(threads, threadId, "codex");
+    return found && found.archivedAt === undefined ? found : undefined;
+  }
+
+  private hasFreshCompleteCodexActiveListCache(now: number): boolean {
+    const latestCodex = this.latestCompleteCodexInventory.get(false) ?? 0;
+    for (const state of this.threadListCache.values()) {
+      if (
+        !state.archived
+        && state.completeCodexInventory
+        && state.threads
+        && (state.expiresAt ?? 0) > now
+        && (state.observationSequence ?? 0) >= latestCodex
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -4574,19 +5741,95 @@ export class DesktopBackendRegistry {
     const summary = this.threadInfoStore.findLocalSummary({
       ...(params.backend ? { backend: params.backend } : {}),
       threadId,
-    }) ?? this.findThreadListCachedSummary({
-      ...params,
-      threadId,
     });
+    // A persisted ACP session is already owner-held metadata, even before
+    // this process has listed it. Do not lose its applied access on a cold
+    // messaging admission, or scan unrelated cached inventories to find it.
+    const sessionBackend = summary?.source ?? params.backend;
+    const session = sessionBackend && isAcpBackendId(sessionBackend)
+      ? this.acpBackend.getSession(sessionBackend, threadId)
+      : undefined;
+    const observed = summary
+      ?? (session && !session.hidden ? this.acpBackend.sessionToThreadSummary(session) : undefined)
+      ?? this.findThreadListCachedSummary({
+        ...params,
+        threadId,
+      });
     // Remembered summaries survive list-cache invalidation. ACP mode changes
     // are owned by the session store; a selected-detail read must not restore
     // the old mode from a remembered row after its canonical update event.
-    const session = summary && isAcpBackendId(summary.source)
-      ? this.acpBackend.getSession(summary.source, threadId)
-      : undefined;
-    return summary && session
-      ? { ...summary, acpRuntime: session.acpRuntime, executionMode: session.executionMode ?? summary.executionMode }
-      : summary;
+    const appliedSession = session ?? (observed && isAcpBackendId(observed.source)
+      ? this.acpBackend.getSession(observed.source, threadId)
+      : undefined);
+    return observed && appliedSession
+      ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
+      : observed;
+  }
+
+  /** Last-observed title and activity, without hydrating ACP access or capabilities. */
+  getCachedThreadActivity(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Pick<AppServerThreadSummary, "title" | "updatedAt"> | undefined {
+    const threadId = params.threadId.trim();
+    if (!threadId) return undefined;
+    const identity = { backend: params.backend, threadId };
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey(identity.backend, identity.threadId));
+    if (pending) return pending;
+    const remembered = this.threadInfoStore.findLocalSummary(identity);
+    if (remembered) return remembered;
+    const session = isAcpBackendId(identity.backend) ? this.acpBackend.getSession(identity.backend, threadId) : undefined;
+    if (session && !session.hidden) return session;
+    return this.findThreadListCachedSummary(identity);
+  }
+
+  /** A start is visible as soon as the owner has committed its workspace,
+   * including the interval before the provider's listing catches up. */
+  getCachedNavigationThread(ref: { backend: AppServerBackendKind; threadId: string }): AppServerThreadSummary | undefined {
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey(ref.backend, ref.threadId));
+    const cached = this.getCachedThreadSummary(ref);
+    return pending && cached ? retainPendingStartedThreadWorkspace(cached, pending) : pending ?? cached;
+  }
+
+  async resolveNativeSubAgentsForThread(summary: AppServerThreadSummary) {
+    return await this.subAgentMonitorService.resolveNativeSubAgentsForThread(summary);
+  }
+
+  async refreshNavigationThread(ref: { backend: AppServerBackendKind; threadId: string }, activity: boolean, workers: boolean) {
+    const observation = this.reserveThreadInfoObservation();
+    const hadCached = this.getCachedNavigationThread(ref);
+    let summary = hadCached;
+    if (activity) {
+      let native: AppServerThreadSummary | undefined;
+      if (ref.backend === "codex") {
+        native = await this.withCodexThreadClient(ref.threadId, async (client) => await client.readThreadSummary?.(ref.threadId))
+          .catch(() => undefined);
+      } else if (ref.backend === "claude") {
+        native = await this.claudeBackend.readThreadSummary(ref.threadId);
+      } else if (isAcpBackendId(ref.backend)) {
+        const session = this.acpBackend.getSession(ref.backend, ref.threadId);
+        if (session) native = this.acpBackend.sessionToThreadSummary(session);
+      }
+      if (native) {
+        // Point reads omit checkout and runtime facts supplied by discovery.
+        // Keep those facts and take the activity watermark and acknowledged title.
+        const { title, titleSource } = projectOwnerThreadTitle(native, await this.overlayStore.getThreadMetadata?.(ref));
+        // Only Codex has a listing that can trail this read; other backends
+        // answer it from the store their rename wrote.
+        summary = this.withObservedThreadName(
+          { ...(summary ?? native), title, titleSource, updatedAt: native.updatedAt ?? summary?.updatedAt },
+          observation,
+          ref.backend !== "codex",
+        );
+      }
+    }
+    if (!summary) return undefined;
+    if (workers || !hadCached) {
+      const [hydrated] = await this.subAgentMonitorService.withPersistedNativeSubAgents([summary]);
+      if (hydrated) summary = hydrated;
+    }
+    this.threadInfoStore.observeSummary({ identity: ref, observationSequence: observation, enriched: false, summary });
+    return summary;
   }
 
   /** An explicit link hover needs display facts, without publishing provider
@@ -4599,6 +5842,7 @@ export class DesktopBackendRegistry {
     if (this.closed || (ref.backend === "codex" && this.isCodexBootstrapDeferredFn())) {
       throw new Error("Thread link discovery is unavailable.");
     }
+    const observationSequence = this.reserveThreadInfoObservation();
     const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
     const overlay = (await readOverlays.call(this.overlayStore, {
       backend: ref.backend, threadIds: [ref.threadId],
@@ -4635,12 +5879,52 @@ export class DesktopBackendRegistry {
       thread: this.withObservedThreadName({
         ...thread,
         ...(ref.backend === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: ref.backend === "acp:antigravity" ? thread.executionMode
+        executionMode: this.usesMultiSlotAcpExecutionModes(ref.backend) ? thread.executionMode
           : ref.backend === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
-      }),
+      }, observationSequence),
     };
+  }
+
+  // Concurrent readers share the provider's listing. Its replacement has a new
+  // array identity, so the index cannot extend the cache's ownership proof.
+  private findThreadListRow(
+    threads: AppServerThreadSummary[],
+    threadId: string,
+    backend?: AppServerBackendKind,
+  ): AppServerThreadSummary | undefined {
+    let index = this.threadListRowIndexes.get(threads);
+    if (!index) {
+      index = { visited: 0, firstById: new Map(), byBackend: new Map() };
+      this.threadListRowIndexes.set(threads, index);
+    }
+    const found = backend ? index.byBackend.get(backend)?.get(threadId) : index.firstById.get(threadId);
+    if (found) return found;
+    // Stop at the first match even for a new list. Later lookups resume the
+    // scan and retain the first row for each ID and each (backend, ID) pair.
+    while (index.visited < threads.length) {
+      const row = threads[index.visited++]!;
+      const id = row.id;
+      let byId = index.byBackend.get(row.source);
+      if (!byId) {
+        byId = new Map();
+        index.byBackend.set(row.source, byId);
+      }
+      if (!byId.has(id)) byId.set(id, row);
+      if (!index.firstById.has(id)) index.firstById.set(id, row);
+      if (id === threadId && (!backend || row.source === backend)) return row;
+    }
+    return undefined;
+  }
+
+  private preferRetainedLookupRow(
+    native: AppServerThreadSummary | undefined,
+    retained: AppServerThreadSummary | undefined,
+  ): AppServerThreadSummary | undefined {
+    // Aggregate inventories put Codex before other backends on an updatedAt tie.
+    if (native && (!retained || native.source === "codex" || (native.updatedAt ?? 0) > (retained.updatedAt ?? 0))) return native;
+    return retained;
   }
 
   private findThreadListCachedSummary(
@@ -4651,6 +5935,10 @@ export class DesktopBackendRegistry {
     options?: { requireFresh?: boolean; archived?: boolean },
   ): AppServerThreadSummary | undefined {
     const now = options?.requireFresh === true ? Date.now() : undefined;
+    // Check backend-specific entries before aggregate ("all") entries so a
+    // single-backend lookup avoids scanning unrelated backends' rows.
+    const candidates: ThreadListCacheState[] = [];
+    const aggregateCandidates: ThreadListCacheState[] = [];
     for (const state of this.threadListCache.values()) {
       if (options?.archived !== undefined && state.archived !== options.archived) {
         continue;
@@ -4658,13 +5946,43 @@ export class DesktopBackendRegistry {
       if (now !== undefined && (state.expiresAt ?? 0) <= now) {
         continue;
       }
-      const cached = state.threads?.find(
-        (thread) =>
-          (!params.backend || thread.source === params.backend)
-          && thread.id === params.threadId,
-      );
+      if (params.backend && state.backend && state.backend !== params.backend) {
+        continue;
+      }
+      if (params.backend && state.backend === params.backend) {
+        candidates.push(state);
+      } else {
+        aggregateCandidates.push(state);
+      }
+    }
+    const ordered = candidates.length > 0 && aggregateCandidates.length > 0
+      ? [...candidates, ...aggregateCandidates]
+      : candidates.length > 0 ? candidates : aggregateCandidates;
+    for (const state of ordered) {
+      // A newer complete Codex observation supersedes ownership evidence
+      // from older listing variants, even if they finish out of order.
+      const staleCodex = (state.observationSequence ?? 0) < (this.latestCompleteCodexInventory.get(state.archived) ?? 0);
+      if (staleCodex && params.backend === "codex") continue;
+      const retained = !staleCodex && (!params.backend || params.backend === "codex") ? state.retainedById?.get(params.threadId) : undefined;
+      const native = state.threads && this.findThreadListRow(state.threads, params.threadId, params.backend);
+      const cached = this.preferRetainedLookupRow(staleCodex && native?.source === "codex" ? undefined : native, retained);
       if (cached) {
         return cached;
+      }
+      // Once a fresh, complete active Codex listing has been searched without
+      // a match, other cached active listings (such as aggregate "all") cannot
+      // hold it. Only short-circuit when the caller specifically asked for a
+      // fresh active entry; unrestricted lookups (e.g. getCachedThreadSummary)
+      // must continue checking archived and newer partial/search entries.
+      if (
+        options?.archived === false
+        && now !== undefined
+        && params.backend === "codex"
+        && !staleCodex
+        && state.completeCodexInventory
+        && !state.archived
+      ) {
+        return undefined;
       }
     }
     return undefined;
@@ -4759,14 +6077,16 @@ export class DesktopBackendRegistry {
     overlay: ThreadOverlayState | undefined,
     forVoice = false,
   ) {
+    if (overlay?.codexAgentToolsMcp && client.replaceThreadDeveloperInstructions) return undefined;
     const tools = await this.buildSupportedCodexDynamicToolsRefresh({
       client,
       threadId,
-      tokenMiserEnabled: this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+      tokenMiserEnabled: this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+      codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
     });
     if (tools === undefined || !client.refreshThreadTools) {
       throw new Error(forVoice
-        ? "Live voice cannot verify the current tool catalog for this idle thread. Select a supported PwrAgent managed Codex runtime in Settings. Restarting the app or recreating the Voice manager does not add tool-refresh support."
+        ? "Live voice cannot verify the current tool catalog for this idle thread. Select a supported PwrAgent managed Codex runtime in Settings. Restarting the app does not add tool-refresh support."
         : "This Codex runtime cannot refresh tools on an existing thread. Update to a supported PwrAgent managed Codex runtime, or create a new Agent thread.");
     }
     return tools;
@@ -4797,12 +6117,19 @@ export class DesktopBackendRegistry {
             await client.replaceThreadDeveloperInstructions({
               threadId: params.threadId,
               dynamicTools,
+              ...(overlay?.codexAgentToolsMcp ? {
+                config: await this.buildCodexAgentToolsMcpConfigForThread(
+                  params.threadId,
+                  this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                ),
+              } : {}),
               developerInstructions: instructions,
               updateMessage: buildCodexAgentInstructionUpdate(instructions),
             });
-          } else {
+          } else if (dynamicTools !== undefined) {
             await client.refreshThreadTools!({ threadId: params.threadId, dynamicTools });
           }
+          if (dynamicTools) this.rememberCodexCheckoutTools(params.threadId, checkoutDeclarations(dynamicTools));
         });
       }
       // Clearing the request and changing authority share one overlay commit.
@@ -4865,17 +6192,26 @@ export class DesktopBackendRegistry {
   ): Pick<BackendSummary, "tokenMiser" | "modelDefaults" | "modelProviderDefaults" | "codexFastAllowed"> {
     const defaults = this.resolveProviderModelDefaultsFn();
     const showBackendDefaults = backend !== "codex" || this.codexOpenAiProviderEnabled;
+    const captureEnabled = process.platform !== "win32"
+      && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(backend)
+      && this.resolveTokenMiserBoundedCommands();
+    const legacyAutomaticEnabled = process.platform !== "win32"
+      && (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
+      && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
-        .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
-      ...(backend === "codex" ? {
+        .filter(([key]) =>
+          (showBackendDefaults && key === backend)
+          || (backend === "codex" && key.startsWith("codex-provider:"))
+          || (backend === "acp:opencode" && key.startsWith("opencode-provider:")))),
+      ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
-          enabled: this.resolveTokenMiserEnabledFn(),
+          enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
           defaultEnabled: this.resolveTokenMiserDefaultEnabledFn(),
         },
-        codexFastAllowed: this.resolveCodexFastAllowedFn(),
       } : {}),
+      ...(backend === "codex" ? { codexFastAllowed: this.resolveCodexFastAllowedFn() } : {}),
     };
   }
 
@@ -4884,6 +6220,7 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadTokenMiserResponse> {
     this.assertNotBootstrap("setThreadTokenMiser");
     const backend = request.backend ?? "codex";
+    this.assertOrdinaryThread(backend, request.threadId);
     const overlay = await this.overlayStore.setThreadTokenMiser({
       backend,
       threadId: request.threadId,
@@ -4964,75 +6301,121 @@ export class DesktopBackendRegistry {
   }
 
   private async readThreadList(
-    params: {
-      archived?: boolean;
-      backend?: AppServerBackendKind;
-      callerReason?: ThreadListCallerReason;
-      enrichDirectories: boolean;
-      skipPendingDirectoryEnrichment?: boolean;
-      filter?: string;
-      forceRefresh?: boolean;
-      limit?: number;
-      maxPages?: number;
-      skipArchivedMetadataRefresh?: boolean;
-    },
+    params: RegistryThreadListParams & { enrichDirectories: boolean; cacheOnlyArchivedMetadata?: boolean },
     displayMetadataObservationSequence: number,
+    cache: { cacheKey: string; pendingState: ThreadListCacheState; nativeOnly: boolean },
   ): Promise<AppServerThreadSummary[]> {
     const durableThreads = await this.readDurableStartupThreads(
       params,
       displayMetadataObservationSequence,
     );
     if (durableThreads) {
+      cache.pendingState.archivedMetadataObservation?.resolve(undefined);
       return durableThreads;
     }
     if (params.forceRefresh && !params.skipArchivedMetadataRefresh) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      // The nested cache-only Codex read either starts a fresh observation
+      // or joins an already forced one. Let that read own its generation.
+      if (!params.backend && params.cacheOnlyArchivedMetadata && !this.isCodexBootstrapDeferredFn()) {
+        this.threadArchiveCoordinator.invalidateNonCodexArchiveCleanupReads();
+      } else {
+        this.threadArchiveCoordinator.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      }
     }
     const diagnostics = {
       callerReason: params.callerReason ?? "thread-list",
       ownerId: this.threadListCacheOwnerId,
     };
+    // A later display needs this same inventory and its archive observation.
+    // Keep the display cache key and defer only the picker projection.
+    const deferEnvironments = params.callerReason === "stack-inventory";
+    const enrichEnvironmentOptions = shouldEnrichThreadEnvironmentOptions(params.callerReason);
     if (
       params.backend === "claude"
       || params.backend === "codex"
       || (params.backend && isAcpBackendId(params.backend))
     ) {
-      const listed = await this.readProviderThreadList(
-        params.backend,
-        params,
-        diagnostics,
-        displayMetadataObservationSequence,
-      );
-      const threads = this.inheritIncompleteThreadList(
-        await this.withThreadEnvironmentOptions(listed.threads),
-        listed.threads,
-      );
+      // A turn can use the provider rows even while navigation is still reading
+      // environment files. Keep the shared read on the pending cache entries
+      // so an invalidation fences it along with the projected results.
+      const canShareProviderRead = params.backend === "codex"
+        && !params.forceRefresh
+        && !requiresSuccessfulCodexThreadList(params.callerReason)
+        && this.threadListCache.get(cache.cacheKey) === cache.pendingState;
+      const sibling = canShareProviderRead
+        ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
+        : undefined;
+      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.deferredArchiveMetadata
+        || sibling.archivedMetadataObservation
+        ? sibling?.providerRead : undefined;
+      if (reusableRead && sibling) {
+        cache.pendingState.archivedMetadataObservation?.resolve(sibling.archivedMetadataObservation?.promise);
+        cache.pendingState.deferredArchiveMetadata = sibling.deferredArchiveMetadata;
+        cache.pendingState.archivedMetadataObservation = sibling.archivedMetadataObservation;
+        this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState);
+      }
+      const providerRead = reusableRead ?? {
+        observationSequence: displayMetadataObservationSequence,
+        result: this.readProviderThreadList(
+          params.backend, params, diagnostics, displayMetadataObservationSequence, cache.pendingState.archivedMetadataObservation,
+        ),
+      };
+      if (canShareProviderRead) cache.pendingState.providerRead = providerRead;
+      const listed = await providerRead.result;
+      const threads = enrichEnvironmentOptions && !deferEnvironments
+        ? this.inheritThreadListReadState(
+          await this.withThreadEnvironmentOptions(listed.threads),
+          listed.threads,
+        )
+        : listed.threads;
       this.rememberThreadListContexts(
         threads,
-        displayMetadataObservationSequence,
+        providerRead.observationSequence,
         listed.enriched,
         params.archived,
       );
       this.persistProviderThreadSnapshot(params.backend, threads, params);
-      return params.backend === "codex" ? await this.withRetainedOwnerThreads(threads, params) : threads;
+      if (params.backend !== "codex") {
+        if (deferEnvironments) this.deferThreadEnvironmentOptions(threads, cache.pendingState);
+        return threads;
+      }
+      cache.pendingState.observationSequence = providerRead.observationSequence;
+      if (cache.nativeOnly) this.confirmRetainedNativeOwners(threads);
+      const inventory = cache.nativeOnly ? threads : await this.withRetainedOwnerThreads(threads, params);
+      this.codexInventorySequences.set(inventory, providerRead.observationSequence);
+      if (deferEnvironments) {
+        this.deferThreadEnvironmentOptions(inventory, cache.pendingState, async () => {
+          // Retained rows carry their saved configuration. Only live provider
+          // rows went through picker discovery on an ordinary display read.
+          const projected = await this.withThreadEnvironmentOptions(threads, true);
+          if (inventory === threads) return projected;
+          const native = new Map(projected.map(row => [row.id, row]));
+          return this.inheritThreadListReadState(inventory.map(row => native.get(row.id) ?? row), projected);
+        });
+      }
+      return inventory;
     }
 
+    const codexParams = { ...params, backend: "codex" as const, archiveDisplay: cache.pendingState.codexArchiveDisplay };
+    const stackChildren = deferEnvironments ? new Map<string, ThreadListCacheState>() : undefined;
+    if (stackChildren) cache.pendingState.stackChildren = stackChildren;
+    const childRead = (child: RegistryThreadListParams, nativeOnly = false) => stackChildren || nativeOnly
+      ? this.readThreadInventory(child, nativeOnly, undefined, stackChildren)
+      : this.listThreads(child);
+    const codexRead = childRead(codexParams, cache.nativeOnly);
     const [codexThreads, acpThreads, claudeThreads] = await Promise.all([
-      this.listThreads({
-        backend: "codex",
-        archived: params.archived,
-        callerReason: params.callerReason,
-        enrichDirectories: params.enrichDirectories,
-        skipPendingDirectoryEnrichment: params.skipPendingDirectoryEnrichment,
-        filter: params.filter,
-        forceRefresh: params.forceRefresh,
-        limit: params.limit,
-        maxPages: params.maxPages,
-        skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
+      codexRead.then(threads => {
+        // Joiners use the actual nested provider observation, even while ACP
+        // enrichment is still pending.
+        const sequence = this.codexInventorySequences.get(threads);
+        if (sequence !== undefined) cache.pendingState.observationSequence = sequence;
+        return threads;
       }),
       this.listAllInstalledAcpThreads(params.filter, params.archived)
-        .then((threads) => this.withThreadEnvironmentOptions(threads)),
-      this.listThreads({ ...params, backend: "claude" }),
+        .then((threads) => enrichEnvironmentOptions && !deferEnvironments
+          ? this.withThreadEnvironmentOptions(threads)
+          : threads),
+      childRead({ ...params, backend: "claude" }),
     ]);
 
     // Only the ACP half is recorded here. The Codex half went through
@@ -5047,12 +6430,148 @@ export class DesktopBackendRegistry {
       ACP_LISTINGS_ARE_ENRICHED,
       params.archived,
     );
-    return this.inheritIncompleteThreadList(
-      [...codexThreads, ...acpThreads, ...claudeThreads].sort(
-        (left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0),
-      ),
-      codexThreads,
+    const threads = this.combineBackendThreadLists(codexThreads, acpThreads, claudeThreads);
+    if (deferEnvironments) {
+      // Scoped and aggregate displays can arrive together. Both use the
+      // projection of the exact child observation included in this inventory.
+      this.deferThreadEnvironmentOptions(threads, cache.pendingState, async () => {
+        const [codex, acp, claude] = await Promise.all([
+          this.readDeferredThreadEnvironments(codexThreads),
+          this.withThreadEnvironmentOptions(acpThreads, true),
+          this.readDeferredThreadEnvironments(claudeThreads),
+        ]);
+        return this.combineBackendThreadLists(codex, acp, claude);
+      });
+    }
+    return threads;
+  }
+
+  private combineBackendThreadLists(
+    codex: AppServerThreadSummary[],
+    acp: AppServerThreadSummary[],
+    claude: AppServerThreadSummary[],
+  ): AppServerThreadSummary[] {
+    const threads = this.inheritThreadListReadState(
+      [...codex, ...acp, ...claude].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0)),
+      codex,
     );
+    const sequence = this.codexInventorySequences.get(codex);
+    if (sequence !== undefined) this.codexInventorySequences.set(threads, sequence);
+    this.inheritThreadEnvironmentRetry(threads, [acp, claude]);
+    return threads;
+  }
+
+  private readDeferredThreadEnvironments(threads: AppServerThreadSummary[]) {
+    return this.deferredThreadEnvironments.get(threads)?.() ?? threads;
+  }
+
+  private deferThreadEnvironmentOptions(
+    threads: AppServerThreadSummary[],
+    state: ThreadListCacheState | undefined,
+    project = () => this.withThreadEnvironmentOptions(threads, true),
+  ): void {
+    if (!threads.length) return;
+    let pending: Promise<AppServerThreadSummary[]> | undefined;
+    let retryAt: number | undefined;
+    this.deferredThreadEnvironments.set(threads, () => {
+      if (retryAt !== undefined && Date.now() >= retryAt) {
+        pending = undefined;
+        retryAt = undefined;
+      }
+      pending ??= project().then(rows => {
+        this.inheritThreadListReadState(rows, threads);
+        const sequence = this.codexInventorySequences.get(threads);
+        if (sequence !== undefined) this.codexInventorySequences.set(rows, sequence);
+        listingDiagnostics.remember(rows, threads);
+        retryAt = this.threadEnvironmentRetryAt.get(rows);
+        if (state?.threads === threads) {
+          state.threads = rows;
+          // Keep the provider deadline even when picker discovery finishes much later.
+          if (retryAt !== undefined) state.expiresAt = Math.min(state.expiresAt!, retryAt);
+        }
+        return rows;
+      }).catch(error => {
+        pending = undefined;
+        throw error;
+      });
+      return pending;
+    });
+  }
+
+  private bindNavigationArchiveDisplay(params: RegistryThreadListParams, key: string, state: ThreadListCacheState): void {
+    if (!params.archiveDisplay || !(state.archivedMetadataObservation || state.codexArchiveDisplay || state.deferredArchiveMetadata)) return;
+    // A cached index can outlive the provider rows that built it.
+    const reference = new WeakRef(state);
+    const sequence = state.observationSequence ?? 0;
+    const filter = params.filter;
+    params.archiveDisplay.bind((callerReason) => {
+      this.scheduleNavigationArchiveDisplay({ callerReason, filter }, key, reference.deref(), sequence);
+    });
+  }
+
+  private scheduleNavigationArchiveDisplay(
+    params: Pick<RegistryThreadListParams, "callerReason" | "filter">,
+    key: string, state: ThreadListCacheState | undefined, sequence = state?.observationSequence ?? 0,
+  ): void {
+    // A forced read advances the Codex fence even for indexes built from a
+    // different key. A new display can use the current observation at that key.
+    const providerKey = this.forcedCodexArchiveCacheKey;
+    if (providerKey && !params.filter?.trim()) {
+      const current = this.threadListCache.get(providerKey);
+      if (current?.archivedMetadataObservation && (current.observationSequence ?? 0) > sequence) {
+        this.scheduleArchiveForObservation(params, providerKey, current);
+        return;
+      }
+    }
+    if (state) this.scheduleArchiveForObservation(params, key, state);
+  }
+
+  private scheduleArchivedMetadataForDisplay(
+    params: Pick<RegistryThreadListParams, "cacheOnlyArchivedMetadata" | "callerReason" | "filter">,
+    cacheKey: string,
+    state: ThreadListCacheState,
+  ): void {
+    if (!state.deferredArchiveMetadata || params.cacheOnlyArchivedMetadata) return;
+    if (state.deferredArchiveMetadata === "startup" && !requestsStartupArchiveDisplay(params.callerReason)) return;
+    this.scheduleNavigationArchiveDisplay(params, cacheKey, state);
+  }
+
+  private scheduleArchiveForObservation(
+    params: Pick<RegistryThreadListParams, "callerReason" | "filter">,
+    cacheKey: string,
+    state: ThreadListCacheState,
+  ): void {
+    if (state.codexArchiveDisplay) {
+      if (!this.closed && this.threadListCache.get(cacheKey) === state) state.codexArchiveDisplay.request(params.callerReason ?? "thread-list");
+      return;
+    }
+    const schedule = () => !this.closed && this.threadListCache.get(cacheKey) === state
+      && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
+        callerReason: params.callerReason ?? "thread-list",
+        ownerId: this.threadListCacheOwnerId,
+      }, params.filter?.trim() ? undefined : this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead);
+    if (state.archivedMetadataObservation) {
+      // A display needs only the active pages to request its sidecar. Its
+      // result still waits for the normal worker and overlay projection.
+      if (state.waitingForArchiveDisplay) return;
+      state.waitingForArchiveDisplay = true;
+      void state.archivedMetadataObservation.promise.then((observation) => {
+        state.waitingForArchiveDisplay = false;
+        if (!observation) return;
+        const scheduleCurrent = () => {
+          const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+          if (observation.cleanupGeneration === generation
+            && (observation.scheduledGeneration !== generation || this.codexClient.shouldDeferArchivedThreadMetadataRefresh?.(params.filter) === false)
+            && schedule()) {
+            observation.scheduledGeneration = generation;
+          }
+        };
+        scheduleCurrent();
+        observation.pendingMembership?.set(state, scheduleCurrent);
+      });
+    } else if (state.threads && (state.deferredArchiveMetadata === "startup" || !this.isIncompleteThreadList(state.threads)) && schedule()) {
+      delete state.deferredArchiveMetadata;
+    }
   }
 
   /**
@@ -5088,9 +6607,11 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     diagnostics: { callerReason: ThreadListCallerReason; ownerId: string },
     observationSequence: number,
+    archivedMetadataObservation?: ThreadListCacheState["archivedMetadataObservation"],
   ): Promise<{ threads: AppServerThreadSummary[]; enriched: boolean }> {
     if (backend === "claude") {
       const threads = await this.claudeBackend.listThreads(params);
@@ -5101,7 +6622,10 @@ export class DesktopBackendRegistry {
     }
     if (backend === "codex") {
       const archiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
-      const listed = await this.listCodexThreads({
+      const observation: ArchivedMetadataObservation | undefined = archivedMetadataObservation && {
+        cleanupGeneration: archiveGeneration, pendingMembership: new Map(),
+      };
+      const list = this.listCodexThreads({
         archived: params.archived,
         enrichDirectories: params.enrichDirectories,
         ...(params.enrichDirectories && params.forceRefresh ? { revalidateDirectories: true } : {}),
@@ -5109,8 +6633,10 @@ export class DesktopBackendRegistry {
         limit: params.limit,
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
-      }, diagnostics);
-      const threads = this.inheritIncompleteThreadList(
+        ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
+      }, diagnostics, archivedMetadataObservation && (() => archivedMetadataObservation.resolve(observation)));
+      const listed = await (archivedMetadataObservation ? list.finally(() => archivedMetadataObservation.resolve(undefined)) : list);
+      const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
           archived: params.archived,
           backend: "codex",
@@ -5133,7 +6659,15 @@ export class DesktopBackendRegistry {
             && !this.isIncompleteThreadList(threads),
           threads,
         });
+        // This read can itself advance the fence by discovering changed
+        // membership. The cleanup updates it synchronously before yielding.
+        const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+        if (observation && generation !== archiveGeneration) {
+          observation.cleanupGeneration = generation;
+          for (const request of observation.pendingMembership!.values()) request();
+        }
       }
+      if (observation) observation.pendingMembership = undefined;
       return { threads, enriched: params.enrichDirectories };
     }
     return {
@@ -5150,12 +6684,31 @@ export class DesktopBackendRegistry {
     };
   }
 
-  private inheritIncompleteThreadList(
+  private inheritThreadListReadState(
     threads: AppServerThreadSummary[],
     source: readonly AppServerThreadSummary[],
   ): AppServerThreadSummary[] {
     if (this.incompleteThreadLists.has(source)) this.incompleteThreadLists.add(threads);
+    this.inheritThreadEnvironmentRetry(threads, [source]);
     return threads;
+  }
+
+  private inheritThreadEnvironmentRetry(
+    threads: AppServerThreadSummary[],
+    sources: readonly (readonly AppServerThreadSummary[])[],
+  ): void {
+    for (const source of sources) {
+      const retryAt = this.threadEnvironmentRetryAt.get(source);
+      if (retryAt !== undefined && retryAt < (this.threadEnvironmentRetryAt.get(threads) ?? Infinity)) {
+        this.threadEnvironmentRetryAt.set(threads, retryAt);
+      }
+    }
+  }
+
+  private threadListReuseWindowMs(threads: readonly AppServerThreadSummary[]): number {
+    const retryAt = this.threadEnvironmentRetryAt.get(threads);
+    if (retryAt !== undefined) return Math.max(0, retryAt - Date.now());
+    return this.incompleteThreadLists.has(threads) ? INCOMPLETE_THREAD_LIST_REUSE_WINDOW_MS : THREAD_LIST_REUSE_WINDOW_MS;
   }
 
   private async readDurableStartupThreads(
@@ -5168,16 +6721,21 @@ export class DesktopBackendRegistry {
       forceRefresh?: boolean;
       limit?: number;
       maxPages?: number;
+      requireComplete?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
+      skipArchivedMetadataRefresh?: boolean;
     },
     displayMetadataObservationSequence: number,
   ): Promise<AppServerThreadSummary[] | undefined> {
     if (
       this.durableStartupThreadHydrationAttempted
       || !this.providerThreadSnapshotStore
+      || (this.startupProviderRefreshStatus && this.startupProviderRefreshStatus.state !== "checking")
       || params.backend
       || params.archived === true
       || Boolean(params.filter?.trim())
       || params.forceRefresh === true
+      || params.requireComplete === true
       || (params.callerReason !== "startup-prewarm"
         && params.callerReason !== "navigation-snapshot")
     ) {
@@ -5185,40 +6743,180 @@ export class DesktopBackendRegistry {
     }
 
     this.durableStartupThreadHydrationAttempted = true;
-    const snapshots = this.providerThreadSnapshotStore.list();
-    this.startupProviderRefreshStatus ??= { state: "checking" };
-    // ACP metadata is local and complete. A retained provider snapshot cannot
-    // resurrect a deleted session or hide one whose agent was uninstalled.
-    const nativeThreads = [...snapshots.filter(snapshot => !isAcpBackendId(snapshot.backend)).flatMap((snapshot) =>
-      snapshot.backend === "codex" && params.limit !== undefined
-        ? snapshot.threads.filter(thread => thread.archivedAt === undefined).slice(0, params.limit)
-        : snapshot.threads.filter(thread => thread.archivedAt === undefined),
-    ), ...await this.readAcpThreadsForCache()];
-    if (this.closed) return [];
-    this.confirmRetainedNativeOwners(snapshots.flatMap(snapshot => snapshot.backend === "codex" ? [...snapshot.threads] : []));
-    const codexIds = nativeThreads.filter(thread => thread.source === "codex").map(thread => thread.id);
-    const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
-    const overlays = codexIds.length ? await readOverlays.call(this.overlayStore, { backend: "codex", threadIds: codexIds }) : {};
-    // A retained inventory predates handover. It cannot contradict the latest
-    // canonical acknowledgement the way a fresh provider response can.
-    const titledThreads = nativeThreads.map(thread => thread.source === "codex"
-      ? { ...thread, ...projectOverlayThreadTitle(thread, {
-          title: overlays[thread.id]?.title, titleSource: overlays[thread.id]?.titleSource,
-        }) } : thread)
-      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
-    const threads = this.mergeRetainedOwnerThreads(titledThreads, params, new Set(snapshots.flatMap(snapshot =>
-      snapshot.backend === "codex" ? snapshot.threads.filter(thread => thread.archivedAt !== undefined).map(thread => thread.id) : [])));
-    this.rememberThreadListContexts(
-      threads,
-      displayMetadataObservationSequence,
-      params.enrichDirectories,
-      false,
-    );
-    backendRegistryLog.info("startup thread list hydrated from durable providers", {
-      providerCount: snapshots.length,
-      threadCount: threads.length,
+    if (params.callerReason === "navigation-snapshot" && !params.skipArchivedMetadataRefresh && !params.cacheOnlyArchivedMetadata) {
+      this.requestStartupNavigationArchiveMetadata(undefined, params.callerReason);
+    }
+    const rows = await this.hydrateSavedStartupThreads(displayMetadataObservationSequence);
+    const limit = params.limit;
+    let codexRows = 0;
+    const limited = limit === undefined ? rows : rows.filter((thread) => thread.source !== "codex" || codexRows++ < limit);
+    this.incompleteThreadLists.add(limited);
+    return this.inheritThreadListReadState(limited, rows);
+  }
+
+  /** Display observation without consuming the provider listing's status fence. */
+  navigationThreadStatus(row: AppServerThreadSummary): AppServerThreadStatus | undefined {
+    if (this.threadHasActiveTurn(row.id, row.source)) return "active";
+    return row.source === "codex" ? this.context.turnState.statusObservation(row.id)?.status ?? row.threadStatus : row.threadStatus;
+  }
+
+  /** Refresh only SQLite-owned sessions and overlays after an external profile commit.
+   * The saved Codex discovery snapshot may predate an observed start or deletion. */
+  async reconcileSqliteNavigationThreads(threads: AppServerThreadSummary[], backend: AppServerBackendScope): Promise<AppServerThreadSummary[]> {
+    if (this.closed || this.isBootstrapModeFn()) return [];
+    const [codex, claude, acp] = await Promise.all([
+      this.applySavedCodexOverlays(threads.filter((row) => row.source === "codex")),
+      backend === "all" || backend === "claude"
+        ? this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads())
+        : [],
+      backend === "all" || isAcpBackendId(backend) ? this.readAcpThreadsForCache(true) : [],
+    ]);
+    return [...codex, ...claude, ...acp.filter((row) => backend === "all" || row.source === backend)];
+  }
+
+  /** Complete available local membership while the owner checks its providers. */
+  readStartupNavigationThreads(backend?: AppServerBackendKind): Promise<AppServerThreadSummary[]> | undefined {
+    if (this.startupProviderRefreshStatus?.state !== "checking") return undefined;
+    return this.readSavedNavigationThreads(backend);
+  }
+
+  readSavedNavigationThreads(backend?: AppServerBackendKind): Promise<AppServerThreadSummary[]> | undefined {
+    if (!this.providerThreadSnapshotStore || this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return undefined;
+    return this.hydrateSavedStartupThreads(undefined, !backend || backend === "codex").then((saved) => {
+      if (this.closed) return [];
+      const reviewParents = new Set<string>();
+      for (const review of this.context.turnState.liveReviewRecords().values()) {
+        if (review.parentBackend === "codex") reviewParents.add(review.parentThreadId);
+      }
+      const rows = saved.map((thread) => {
+        if (thread.source !== "codex") return thread;
+        const status = this.context.turnState.statusObservation(thread.id)?.status;
+        const active = reviewParents.has(thread.id) || this.context.turnState.hasActiveTurn(thread.id);
+        const threadStatus = active ? "active" : status ?? thread.threadStatus;
+        return threadStatus === thread.threadStatus ? thread : { ...thread, threadStatus };
+      });
+      return backend ? rows.filter((thread) => thread.source === backend) : rows;
     });
+  }
+
+  /** A display may reuse a saved index without reaching a live provider list. */
+  requestStartupNavigationArchiveMetadata(backend: AppServerBackendScope | undefined, callerReason: ThreadListCallerReason): void {
+    if ((backend && backend !== "all" && backend !== "codex") || !this.providerThreadSnapshotStore
+      || this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return;
+    // Publication transfers demand from the startup Codex key to the aggregate
+    // key. A restore or an overtaking read can evict either observation.
+    const key = this.startupArchiveMetadataCacheKey;
+    if (key === undefined) {
+      this.savedDisplayArchiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+      return;
+    }
+    const state = this.threadListCache.get(key);
+    const startup = state?.deferredArchiveMetadata === "startup" ? state : undefined;
+    this.scheduleNavigationArchiveDisplay({ callerReason }, key, startup);
+  }
+
+  private liveSavedCodexInventory(): ThreadListCacheState | undefined {
+    const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
+    const cached = this.threadListCache.get(key);
+    return cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
+      ? cached : undefined;
+  }
+
+  private async hydrateSavedStartupThreads(sequence?: number, includeCodexOptions = true): Promise<AppServerThreadSummary[]> {
+    const source = this.liveSavedCodexInventory();
+    if (!this.savedStartupThreadRead || this.savedStartupThreadRead.source !== source) {
+      this.savedStartupThreadRead = { source };
+    }
+    const state = this.savedStartupThreadRead;
+    try {
+      if (includeCodexOptions && state.display) return await state.display;
+      state.membership ??= this.readSavedStartupThreads(sequence ?? this.reserveThreadInfoObservation()).finally(() => {
+        state.membership = undefined;
+      });
+      if (!includeCodexOptions) return await state.membership;
+      // Display joiners share both phases. A filtered saved view can still read
+      // fresh local membership while the Codex workspace filesystem is pending.
+      state.display = state.membership.then(rows => this.closed ? [] : this.readDeferredThreadEnvironments(rows)).finally(() => {
+        state.display = undefined;
+      });
+      return await state.display;
+    } finally {
+      if (!state.membership && !state.display && this.savedStartupThreadRead === state) this.savedStartupThreadRead = undefined;
+    }
+  }
+
+  markStartupProviderRefreshPending(): void {
+    this.startupProviderRefreshStatus ??= { state: "checking" };
+  }
+
+  private async readSavedStartupThreads(displayMetadataObservationSequence: number): Promise<AppServerThreadSummary[]> {
+    const snapshots = this.providerThreadSnapshotStore!.list();
+    // Claude and ACP own their session metadata locally. Read it directly
+    // so a retained snapshot cannot resurrect a deleted session.
+    const [claudeThreads, acpThreads] = await Promise.all([
+      this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads()),
+      this.readAcpThreadsForCache(true),
+    ]);
+    const savedCodex = snapshots.flatMap((snapshot) => snapshot.backend === "codex" ? snapshot.threads : []);
+    if (this.closed) return [];
+    if (!this.savedStartupThreadMetadataHydrated) this.confirmRetainedNativeOwners(savedCodex);
+    // A completed live listing can contribute threads created by this owner
+    // during startup, including a completed To-do read. Pending starts cover
+    // local creation before that listing.
+    const liveCodex = this.liveSavedCodexInventory()?.threads;
+    const nativeThreads = [...(liveCodex ?? savedCodex.filter((thread) => thread.archivedAt === undefined)), ...claudeThreads, ...acpThreads]
+      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    const archivedNativeIds = new Set(savedCodex.filter((thread) => thread.archivedAt !== undefined).map((thread) => thread.id));
+    const retained = this.mergeRetainedOwnerThreads(this.withPendingStartedThreads("codex", nativeThreads), {}, archivedNativeIds);
+    const threads = await this.applySavedCodexOverlays(retained);
+    if (this.closed) return [];
+    this.inheritThreadEnvironmentRetry(threads, liveCodex ? [acpThreads, liveCodex] : [acpThreads]);
+    const projectLive = liveCodex && this.deferredThreadEnvironments.get(liveCodex);
+    const environmentSources = projectLive && new Map(liveCodex.map(row => [row.id, row]));
+    // A pending start can replace the listed checkout before saved overlays run.
+    if (environmentSources) {
+      for (const row of retained) {
+        if (row.source === "codex" && row !== environmentSources.get(row.id)) environmentSources.delete(row.id);
+      }
+    }
+    if (!this.savedStartupThreadMetadataHydrated) {
+      this.savedStartupThreadMetadataHydrated = true;
+      this.rememberThreadListContexts(threads, displayMetadataObservationSequence, false, false, environmentSources);
+      backendRegistryLog.info("startup thread list hydrated from durable providers", {
+        providerCount: snapshots.length,
+        threadCount: threads.length,
+      });
+    }
+    if (projectLive && environmentSources) {
+      // Saved membership and overlays are shared by every view. Only a
+      // consumer returning Codex rows waits on that observation's picker.
+      this.deferThreadEnvironmentOptions(threads, undefined, async () => {
+        const projected = await projectLive();
+        if (this.closed) return [];
+        const displayed = threads.map(row => {
+          const source = row.source === "codex" && environmentSources.get(row.id);
+          return source ? this.threadInfoStore.withEnvironmentProjection(row, source) : row;
+        });
+        return this.inheritThreadListReadState(displayed, projected);
+      });
+    }
     return threads;
+  }
+
+  private async applySavedCodexOverlays(threads: AppServerThreadSummary[]): Promise<AppServerThreadSummary[]> {
+    const codexIds = threads.filter((thread) => thread.source === "codex").map((thread) => thread.id);
+    if (!codexIds.length) return threads;
+    const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
+    const overlays = await readOverlays.call(this.overlayStore, { backend: "codex", threadIds: codexIds });
+    const projected = threads.flatMap((thread) => {
+      if (thread.source !== "codex") return [thread];
+      const overlay = overlays[thread.id];
+      // An acknowledged archive can be newer than the saved provider row.
+      if (thread.archivedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined
+        || overlay?.archiveTombstonedAt !== undefined) return [];
+      return [{ ...thread, ...projectOverlayThreadTitle(thread, { title: overlay?.title, titleSource: overlay?.titleSource }) }];
+    });
+    return await this.subAgentMonitorService.withPersistedNativeSubAgents(projected);
   }
 
   /**
@@ -5244,9 +6942,23 @@ export class DesktopBackendRegistry {
     // `close()` already finalized. `maybeRestartCodexForManagedRuntimeChange`
     // guards on `closed` for the same reason.
     if (this.closed) return;
-    await this.threadUsageLedger.currentTokenMiserLedgerReconciliation;
-    if (this.closed || !this.resolveTokenMiserEnabledFn()) return;
-    await this.prepareTokenMiserRuntime();
+    await this.disableLegacyTokenMiserPlugins();
+    if (this.resolveTokenMiserEnabledFn()
+        || (process.platform !== "win32" && this.resolveTokenMiserBoundedCommands())) {
+      await this.prepareTokenMiserRuntime();
+    }
+  }
+
+  scheduleTokenMiserLegacyCleanup(): void {
+    if (!this.closed) this.threadUsageLedger.scheduleTokenMiserLegacyCleanup();
+  }
+
+  async repairTokenMiserFamilyCharges(
+    members: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+  ): Promise<void> {
+    for (const { backend, threadId } of members) {
+      if (backend === "codex") await this.threadUsageLedger.repairTokenMiserHistory(threadId, { chargesOnly: true });
+    }
   }
 
   refreshProvidersAtStartup(permit: ProviderDiscoveryPermit): Promise<void> {
@@ -5259,7 +6971,7 @@ export class DesktopBackendRegistry {
       return Promise.resolve();
     }
     this.startupProviderRefreshAttempted = true;
-    this.startupProviderRefreshStatus = { state: "checking" };
+    this.markStartupProviderRefreshPending();
     const observationSequence = this.reserveThreadInfoObservation();
     const cacheRevision = this.threadListCacheRevision;
     this.startupProviderRefreshPromise = Promise.resolve().then(async () => {
@@ -5268,7 +6980,7 @@ export class DesktopBackendRegistry {
       const results = await Promise.allSettled([
         this.refreshCodexProviderAtStartup(permit),
         this.refreshAcpProviderThreadsAtStartup(permit),
-        this.claudeBackend.discover().then(async () => ({
+        this.claudeBackend.discover({ models: "background-gateway" }).then(async () => ({
           backends: ["claude" as const],
           threads: await this.listThreads({ backend: "claude", forceRefresh: true }),
         })),
@@ -5294,20 +7006,19 @@ export class DesktopBackendRegistry {
         durationMs: Date.now() - startedAt,
         failureCount: failures.length,
       });
-      this.startupProviderRefreshStatus = failures.length > 0
-        ? {
-            state: "degraded",
-            failedProviders: failures.length,
-          }
-        : { state: "ready" };
-      await this.publishRefreshedProviderThreadsToCache(
-        results.flatMap((result) =>
-          result.status === "fulfilled" ? [result.value] : [],
-        ),
-        observationSequence,
-        cacheRevision,
-      );
+      try {
+        await this.publishRefreshedProviderThreadsToCache(
+          results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []),
+          observationSequence,
+          cacheRevision,
+        );
+      } catch (error) {
+        backendRegistryLog.warn("startup provider inventory publication failed", { error: String(error) });
+      }
       if (this.closed) return;
+      this.startupProviderRefreshStatus = failures.length > 0
+        ? { state: "degraded", failedProviders: failures.length }
+        : { state: "ready" };
       await this.emit({
         backend: "codex",
         notification: {
@@ -5355,7 +7066,7 @@ export class DesktopBackendRegistry {
       backend: "codex",
       notification: {
         method: "navigation/providerThreads/refreshed",
-        params: { failedProviders },
+        params: { failedProviders, backend: "codex" },
       },
     });
   }
@@ -5367,6 +7078,7 @@ export class DesktopBackendRegistry {
     const threads = await this.listThreads({
       backend: "codex",
       callerReason: "startup-provider-refresh",
+      cacheOnlyArchivedMetadata: true,
       enrichDirectories: false,
       forceRefresh: true,
     });
@@ -5379,7 +7091,7 @@ export class DesktopBackendRegistry {
     backendRegistryLog.info("startup Codex backend discovery completed", {
       durationMs: Math.round(performance.now() - discoveryStartedAt),
     });
-    return { backends: ["codex"], threads };
+    return { backends: ["codex"], threads, deferredCodexArchiveMetadata: true };
   }
 
   private async refreshAcpProviderThreadsAtStartup(
@@ -5424,19 +7136,28 @@ export class DesktopBackendRegistry {
     const refreshedBackends = new Set(
       refreshes.flatMap((refresh) => refresh.backends),
     );
+    const codexFailed = this.startupCodexRefreshFailed && !refreshedBackends.has("codex");
     const acpObservationSequence = this.reserveThreadInfoObservation();
-    const acpThreads = await this.readAcpThreadsForCache();
+    const [acpThreads, localClaudeThreads, codexIncomplete] = await Promise.all([
+      this.readAcpThreadsForCache(),
+      refreshedBackends.has("claude")
+        ? []
+        : this.subAgentMonitorService.withPersistedNativeSubAgents(await this.claudeBackend.listThreads()),
+      codexFailed ? this.hasCodexExecutable() : false,
+    ]);
     if (this.closed) return;
+    const savedCodex = this.providerThreadSnapshotStore.list().flatMap((snapshot) =>
+      snapshot.backend === "codex" ? snapshot.threads : []);
     const providerThreads = [
-      ...refreshes.flatMap((refresh) => refresh.threads).filter(thread => !isAcpBackendId(thread.source)),
-      ...this.providerThreadSnapshotStore.list()
-        .filter((snapshot) => !refreshedBackends.has(snapshot.backend) && !isAcpBackendId(snapshot.backend))
-        .flatMap((snapshot) => snapshot.threads),
+      ...refreshes.flatMap((refresh) => refresh.threads).filter((thread) => !isAcpBackendId(thread.source)),
+      ...(!refreshedBackends.has("codex") && (!codexFailed || codexIncomplete) ? savedCodex : []),
+      ...localClaudeThreads,
       ...acpThreads,
-    ]
-      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
-    const threads = this.mergeRetainedOwnerThreads(providerThreads, {}, new Set(this.providerThreadSnapshotStore.list()
-      .flatMap(snapshot => snapshot.backend === "codex" ? snapshot.threads.filter(thread => thread.archivedAt !== undefined).map(thread => thread.id) : [])));
+    ].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    const archivedNativeIds = new Set(savedCodex.filter((thread) => thread.archivedAt !== undefined).map((thread) => thread.id));
+    const retained = this.mergeRetainedOwnerThreads(providerThreads, {}, archivedNativeIds);
+    const threads = refreshedBackends.has("codex") ? retained : await this.applySavedCodexOverlays(retained);
+    if (this.closed) return;
     // Model discovery can finish after a rename. Publishing its earlier
     // inventory is not a new provider observation; retain both its original
     // sequence and any newer acknowledged title in the cache we publish.
@@ -5458,15 +7179,30 @@ export class DesktopBackendRegistry {
     // A thread or turn can start during discovery. Keep any newer listing
     // already cached or in flight when discarding the earlier inventory.
     if (this.threadListCacheRevision !== cacheRevision) return;
-    this.invalidateThreadListCache();
+    const deferred = refreshes.some(refresh => refresh.deferredCodexArchiveMetadata);
+    if (deferred) {
+      this.threadArchiveCoordinator.fenceStartupInventoryPublication();
+      this.evictThreadListCache();
+    } else {
+      this.invalidateThreadListCache();
+    }
+    const incomplete = codexIncomplete || refreshes.some(({ threads }) => this.isIncompleteThreadList(threads));
+    if (incomplete) this.incompleteThreadLists.add(currentThreads);
+    this.inheritThreadEnvironmentRetry(currentThreads, [acpThreads, ...refreshes.map(refresh => refresh.threads)]);
     const cacheKey = this.buildThreadListCacheKey({
       callerReason: "navigation-snapshot",
       enrichDirectories: false,
     });
+    this.startupArchiveMetadataCacheKey = deferred ? cacheKey : undefined;
+    const archivedMetadataObservation = deferred ? Promise.withResolvers<ArchivedMetadataObservation | undefined>() : undefined;
+    archivedMetadataObservation?.resolve({ cleanupGeneration: this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex") });
     this.threadListCache.set(cacheKey, {
+      archivedMetadataObservation,
       archived: false,
-      expiresAt: Date.now() + THREAD_LIST_REUSE_WINDOW_MS,
+      deferredArchiveMetadata: deferred ? "startup" : undefined,
+      expiresAt: Date.now() + this.threadListReuseWindowMs(currentThreads),
       threads: currentThreads,
+      observationSequence,
     });
   }
 
@@ -5754,9 +7490,7 @@ export class DesktopBackendRegistry {
    * Bound a probe attempt so a wedged agent cannot hold `listSkills` open.
    *
    * The attempt is not cancelled — ACP has no way to abandon an in-flight
-   * `session/new`, and there is nothing to clean up: the session is hidden, so
-   * a late arrival costs nothing and still writes its commands through to the
-   * cache for the next request.
+   * `session/new`. The attempt closes its hidden session if it opens late.
    */
   private async withAcpAvailableCommandProbeDeadline(
     params: { backend: AcpBackendId; repositoryPath: string },
@@ -5795,7 +7529,8 @@ export class DesktopBackendRegistry {
   }): Promise<AppServerAvailableCommandSummary[]> {
     const probeKey = `${params.backend}:${params.repositoryPath}`;
     try {
-      const client = await this.acpBackend.getClient(params.backend);
+      using lease = await this.acpBackend.acquireClientForNewSession(params.backend, "default", params.repositoryPath);
+      const { client } = lease;
       const session = await this.withArchiveWorkspaceWrite([params.repositoryPath], async () => await client.startSession({
         cwd: params.repositoryPath,
         executionMode: "default",
@@ -5807,28 +7542,39 @@ export class DesktopBackendRegistry {
         mcpServers: "none",
         title: "Command discovery",
       }));
-      const commands = await this.awaitAcpAvailableCommands({
-        backend: params.backend,
-        deadlineAt: params.deadlineAt,
-        threadId: session.sessionId,
-      });
-      if (commands.length > 0) {
-        // Only a positive observation is durable. The write-through for the
-        // same notification normally already did this, but recording it here
-        // keeps the probe self-contained rather than dependent on that
-        // ordering. An empty result is never persisted — a probe that came up
-        // empty because the agent was slow is indistinguishable from one whose
-        // agent has no commands, and guessing wrong costs the operator a
-        // permanently empty menu. The in-memory cooldown below is what keeps
-        // an empty result from re-spawning the agent on the next keystroke.
-        this.acpAvailableCommandsStore?.upsert({
-          backendId: params.backend,
-          repositoryPath: params.repositoryPath,
-          commands,
-          ...(params.backend === "acp:antigravity" ? { workspaceCwd: path.resolve(params.repositoryPath) } : {}),
-          observedAt: Date.now(),
+      // The probe only uses this lease. It never needs a durable route back
+      // to the front, which may continue serving peer sessions after close.
+      try {
+        const commands = await this.awaitAcpAvailableCommands({
+          backend: params.backend,
+          deadlineAt: params.deadlineAt,
+          threadId: session.sessionId,
         });
-        return commands;
+        if (commands.length > 0) {
+          // Only a positive observation is durable. The write-through for the
+          // same notification normally already did this, but recording it here
+          // keeps the probe self-contained rather than dependent on that
+          // ordering. An empty result is never persisted — a probe that came up
+          // empty because the agent was slow is indistinguishable from one whose
+          // agent has no commands, and guessing wrong costs the operator a
+          // permanently empty menu. The in-memory cooldown below is what keeps
+          // an empty result from re-spawning the agent on the next keystroke.
+          this.acpAvailableCommandsStore?.upsert({
+            backendId: params.backend,
+            repositoryPath: params.repositoryPath,
+            commands,
+            ...(params.backend === "acp:antigravity" ? { workspaceCwd: path.resolve(params.repositoryPath) } : {}),
+            observedAt: Date.now(),
+          });
+          return commands;
+        }
+      } finally {
+        await client.closeCommandDiscoverySession?.(session.sessionId).catch((error: unknown) => {
+          backendRegistryLog.warn("ACP available-command probe could not close its session", {
+            backend: params.backend,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       }
     } catch (error) {
       backendRegistryLog.warn("ACP available-command probe failed", {
@@ -5912,9 +7658,11 @@ export class DesktopBackendRegistry {
     // An empty update is treated as "no news", not as "this repo has no
     // commands": agents emit one during session setup before their command
     // registry is populated, and letting that clobber a good cache would empty
-    // the launchpad menu until the next real session. The probe is the only
-    // path that records an empty list, and only after waiting one out.
-    if (!Array.isArray(commands) || commands.length === 0) {
+    // the launchpad menu until the next real session. Revocation is an
+    // authoritative replacement, including when it removes the last command.
+    if (!Array.isArray(commands) || (commands.length === 0 && backend !== "acp:grok")) return;
+    const session = this.acpBackend.getSession(backend, threadId);
+    if (commands.length === 0 && !session?.grokProjectTrustRevoked) {
       return;
     }
 
@@ -5924,7 +7672,7 @@ export class DesktopBackendRegistry {
       waiter(commands);
     }
 
-    const cwd = this.acpBackend.getSession(backend, threadId)?.cwd;
+    const cwd = session?.cwd;
     if (!cwd) {
       return;
     }
@@ -5933,6 +7681,13 @@ export class DesktopBackendRegistry {
       .then((repositoryPath) => {
         if (!repositoryPath) {
           return;
+        }
+        if (backend === "acp:grok") {
+          // Directory resolution is asynchronous. A newer advertisement or
+          // revocation may have replaced this one before the cache write.
+          const latest = this.acpBackend.getSession(backend, threadId);
+          if (!isDeepStrictEqual(latest?.availableCommands, commands)
+            || isDeepStrictEqual(this.acpAvailableCommandsStore?.get(backend, repositoryPath)?.commands, commands)) return;
         }
         this.acpAvailableCommandsStore?.upsert({
           backendId: backend,
@@ -5954,12 +7709,13 @@ export class DesktopBackendRegistry {
   }
 
   async listSkills(params: {
+    refresh?: boolean;
     backend?: AppServerBackendKind;
     catalog?: AppServerListSkillsRequest["catalog"];
     cwd?: string;
     cwds?: string[];
     threadId?: string;
-    antigravityWorkspace?: {
+    authorizedSkillWorkspace?: {
       cwds: string[];
       resolvePath?: (file: string) => Promise<string | undefined>;
     };
@@ -5969,7 +7725,12 @@ export class DesktopBackendRegistry {
       const session = params.threadId
         ? this.acpBackend.getSession(backend, params.threadId)
         : undefined;
-      const authorized = backend === "acp:antigravity" ? params.antigravityWorkspace : undefined;
+      const authorized = params.authorizedSkillWorkspace;
+      if (authorized && backend === "acp:grok") {
+        const cwd = session?.cwd ?? authorized.cwds[0];
+        if (!cwd || (params.threadId && !session) || !authorized.cwds.some((root) => path.relative(root, cwd) === "")
+          || (authorized.resolvePath && !await authorized.resolvePath(cwd))) return { data: [] };
+      }
       let cwds: Array<string | undefined> = authorized?.cwds ?? [session?.cwd, params.cwd, ...(params.cwds ?? [])];
       let commandSession = session;
       if (backend === "acp:antigravity" && params.threadId) {
@@ -5996,11 +7757,20 @@ export class DesktopBackendRegistry {
         if (!commandSession?.availableCommands?.length) {
           // The provider's own loader cannot honor a directory-limited file
           // pull. A remote restricted request may only use live commands.
-          if (authorized?.resolvePath) return { commands: [], skills: [] };
+          if (authorized?.resolvePath || commandSession?.grokProjectTrustRevoked) return { commands: [], skills: [] };
           if (backend === "acp:antigravity") {
             return { ...await this.resolveAcpAvailableCommandCatalog({ backend, cwds }), skills: [] };
           }
           return { commands: await this.resolveAcpAvailableCommands({ backend, cwds }), skills: [] };
+        }
+        if (backend === "acp:grok" && authorized?.resolvePath) {
+          // Legacy rows cannot distinguish file-derived descriptions from built-ins.
+          if (!commandSession.grokCommandFiles) return { commands: [], skills: [] };
+          const denied = new Set<string>();
+          for (const file of commandSession.grokCommandFiles) {
+            if (!path.isAbsolute(file.path) || !await authorized.resolvePath(file.path)) denied.add(file.name);
+          }
+          return { commands: commandSession.availableCommands.filter(({ name }) => !denied.has(name)), skills: [] };
         }
         const cwd = backend === "acp:antigravity" && !commandSession.requiresAgentSessionRebind
           ? commandSession.antigravityPrimaryCwd ?? commandSession.cwd
@@ -6010,6 +7780,63 @@ export class DesktopBackendRegistry {
         }
         return { commands: commandSession.availableCommands, skills: [], ...(cwd ? { cwd: path.resolve(cwd) } : {}) };
       };
+
+      if (backend === "acp:grok" && !params.threadId && params.catalog !== "commands") {
+        // Before the first send there is no session to advertise skills. Grok's
+        // list extension accepts the launch directory alone, including the
+        // parent of a scratch project that hasn't been created yet.
+        const cwd = cwds.find((directory) => directory?.trim()) ?? resolveScratchProjectsRoot();
+        const entry: AppServerListSkillsResponse["data"][number] = { skills: [] };
+        try {
+          using lease = await this.acpBackend.acquireClientForNewSession(backend, "default", cwd);
+          entry.skills = await lease.client.listGrokSkills?.(cwd) ?? [];
+        } catch (cause) {
+          entry.errors = [cause instanceof Error ? cause.message : String(cause)];
+        }
+        if (params.catalog !== "skills") entry.commands = (await readCommands()).commands;
+        return { data: [entry] };
+      }
+
+      if (backend === "acp:grok" && session && params.catalog !== "commands") {
+        // Paths are specific to Grok's session. The repository command cache
+        // can contain commands observed in a sibling worktree.
+        let changed = false;
+        let error: string | undefined;
+        if (session.cwd && (session.availableSkills === undefined || params.refresh)) {
+          try {
+            using lease = await this.acpBackend.acquireClientForSession(backend, session.sessionId);
+            changed = await lease.client.refreshGrokSkills?.(session.cwd, session.sessionId) ?? false;
+          } catch (cause) {
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
+        }
+        const commands = params.catalog === "skills" ? undefined
+          : (await readCommands()).commands;
+        if (changed) {
+          // A command-cache lookup may have yielded to another advertisement.
+          commandSession = this.acpBackend.getSession(backend, session.sessionId);
+          if (commandSession?.availableSkills) {
+            await this.emit({
+              backend,
+              notification: {
+                method: "thread/availableCommands/updated",
+                params: {
+                  threadId: session.sessionId,
+                  commands: commandSession.availableCommands?.length ? commandSession.availableCommands : commands ?? [],
+                  skills: commandSession.availableSkills,
+                },
+              },
+            });
+          }
+        }
+        return { data: [{
+          cwd: session.cwd,
+          skills: commandSession?.availableSkills ?? [],
+          ...(commands ? { commands } : {}),
+          ...(error ? { errors: [error] } : {}),
+        }] };
+      }
 
       if (backend !== "acp:antigravity" || params.catalog === "commands") {
         return { data: [await readCommands()] };
@@ -6023,11 +7850,11 @@ export class DesktopBackendRegistry {
     }
 
     if (backend === "claude") {
-      const commands = await this.claudeBackend.listCommands({
+      const { commands, skills } = await this.claudeBackend.listCatalog({
         threadId: params.threadId,
         cwd: params.cwd ?? params.cwds?.[0],
       });
-      return { data: commands.length > 0 ? [{ commands, skills: [] }] : [] };
+      return { data: commands.length > 0 || skills.length > 0 ? [{ commands, skills }] : [] };
     }
     const client = this.getClient(backend);
     const data = await client.listSkills({
@@ -6071,15 +7898,17 @@ export class DesktopBackendRegistry {
   private async listAllInstalledAcpThreads(
     filter?: string,
     archived?: boolean,
+    localOnly = false,
   ): Promise<AppServerThreadSummary[]> {
     const inventory = this.acpBackend.listInventorySessions({ archived });
     if (inventory) {
       const threadLists = await Promise.all(inventory.map(({ backendId, sessions }) =>
-        this.enrichAcpThreadList(backendId, sessions, filter),
+        this.enrichAcpThreadList(backendId, sessions, filter, archived),
       ));
       return threadLists.flat();
     }
     const sessions = this.acpBackend.listAllSessions();
+    if (localOnly && !sessions) return [];
     const backends = sessions
       ? [...new Set(sessions.map(session => session.backendId))]
       : (await this.acpBackend.listAvailableAgents()).map(agent => agent.backendId);
@@ -6091,8 +7920,8 @@ export class DesktopBackendRegistry {
     return threadLists.flat();
   }
 
-  private async readAcpThreadsForCache(): Promise<AppServerThreadSummary[]> {
-    const enriched = await this.withThreadEnvironmentOptions(await this.listAllInstalledAcpThreads());
+  private async readAcpThreadsForCache(localOnly = false): Promise<AppServerThreadSummary[]> {
+    const enriched = await this.withThreadEnvironmentOptions(await this.listAllInstalledAcpThreads(undefined, undefined, localOnly));
     if (this.closed) return [];
     const byIdentity = new Map(enriched.map(thread => [buildThreadIdentityKey(thread.source, thread.id), thread]));
     // Directory/environment IO may overlap deletion, hiding or a native rename.
@@ -6101,23 +7930,45 @@ export class DesktopBackendRegistry {
       const session = isAcpBackendId(thread.source) ? this.acpBackend.getSession(thread.source, thread.id) : undefined;
       return session ? [session] : [];
     });
-    return sessions.filter(session => !session.hidden && session.archivedAt === undefined).map(session => {
+    const threads = sessions.filter(session => !session.hidden && session.archivedAt === undefined).map(session => {
       const native = this.acpBackend.sessionToThreadSummary(session);
       const previous = byIdentity.get(buildThreadIdentityKey(session.backendId, session.sessionId));
-      return previous && previous.projectKey === native.projectKey ? { ...native,
-        linkedDirectories: previous.linkedDirectories, codexEnvironmentOptions: previous.codexEnvironmentOptions } : native;
+      return previous && previous.projectKey === native.projectKey
+        ? {
+            ...native,
+            linkedDirectories: previous.linkedDirectories,
+            codexEnvironmentOptions: previous.codexEnvironmentOptions,
+            ...(previous.codexNativeSubAgents
+              ? { codexNativeSubAgents: previous.codexNativeSubAgents }
+              : {}),
+          }
+        : previous?.codexNativeSubAgents
+          ? { ...native, codexNativeSubAgents: previous.codexNativeSubAgents }
+          : native;
     });
+    return this.inheritThreadListReadState(threads, enriched);
+  }
+
+  private projectThreadEnvironmentOptions(
+    thread: AppServerThreadSummary,
+    choices: CodexEnvironmentOption[],
+    wasListed: boolean,
+  ): ThreadWithEnvironmentOptions {
+    const projected = { ...thread, codexEnvironmentOptions: choices };
+    // A stack listing remembers its summary before the display reads the
+    // picker. A newer listing or workspace invalidation may have overtaken it.
+    if (wasListed) this.threadInfoStore.rememberEnvironmentProjection(thread, projected);
+    return projected;
   }
 
   /**
-   * Attaches the environments defined in each thread's workspace. Every
-   * provider listing passes through here, whatever its backend: when each
-   * backend's list did this itself, the Claude list never did, and its
-   * threads showed an environment's Run chip with no Environment picker.
+   * Attaches the environments defined in each thread's workspace so navigation
+   * can show the Environment picker alongside Run across all backends.
    */
   private async withThreadEnvironmentOptions(
     threads: AppServerThreadSummary[],
-  ): Promise<Array<AppServerThreadSummary & { codexEnvironmentOptions?: CodexEnvironmentOption[] }>> {
+    wasListed = false,
+  ): Promise<ThreadWithEnvironmentOptions[]> {
     if (threads.length === 0) return threads;
     const readOverlays = this.overlayStore.getThreadListingOverlayStates
       ?? this.overlayStore.getThreadOverlayStates;
@@ -6134,22 +7985,30 @@ export class DesktopBackendRegistry {
       ] as const),
     ));
     // Threads in one checkout share its environment files; read them once.
-    const optionsByCwd = new Map<string, Promise<CodexEnvironmentOption[]>>();
-    return await Promise.all(
+    const optionsByCwd = new Map<string, Promise<CodexEnvironmentOption[] | undefined>>();
+    let timedOut = false;
+    const enriched = await Promise.all(
       threads.map(async (thread) => {
         const cwd = resolveThreadWorkspaceCwd(
           thread,
           overlaysByBackend.get(thread.source)?.[thread.id]?.extraLinkedDirectories ?? [],
         );
-        if (!cwd) return { ...thread, codexEnvironmentOptions: [] };
+        if (!cwd) return this.projectThreadEnvironmentOptions(thread, [], wasListed);
         let options = optionsByCwd.get(cwd);
         if (!options) {
-          options = listCodexEnvironmentOptions(cwd).catch(() => []);
+          options = listBackgroundCodexEnvironmentOptions(cwd).catch((error) => {
+            if (!isCodexEnvironmentDiscoveryTimeout(error)) return [];
+            timedOut = true;
+            return undefined;
+          });
           optionsByCwd.set(cwd, options);
         }
-        return { ...thread, codexEnvironmentOptions: await options };
+        const choices = await options;
+        return choices === undefined ? thread : this.projectThreadEnvironmentOptions(thread, choices, wasListed);
       }),
     );
+    if (timedOut) this.threadEnvironmentRetryAt.set(enriched, Date.now() + ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS);
+    return enriched;
   }
 
   private async listInstalledAcpThreads(
@@ -6160,23 +8019,37 @@ export class DesktopBackendRegistry {
     if (!isAcpBackendId(backendId)) {
       return [];
     }
-    return this.enrichAcpThreadList(backendId, this.acpBackend.listSessions(backendId, { archived }), filter);
+    return await this.enrichAcpThreadList(
+      backendId,
+      this.acpBackend.listSessions(backendId, { archived }),
+      filter,
+      archived,
+    );
   }
 
   private async enrichAcpThreadList(
     backendId: AcpBackendId,
     sessions: AcpSessionMetadata[],
     filter?: string,
+    archived?: boolean,
   ): Promise<AppServerThreadSummary[]> {
     const normalizedFilter = filter?.trim().toLowerCase();
     const threads = sessions.map((session) => this.acpBackend.sessionToThreadSummary(session));
+    const overlaysByThreadId = threads.length > 0 && typeof this.overlayStore.getThreadOverlayStates === "function"
+      ? await this.overlayStore.getThreadOverlayStates({
+          backend: backendId,
+          threadIds: threads.map((thread) => thread.id),
+        })
+      : undefined;
     const enrichedThreads = await Promise.all(
       threads.map(async (thread) => {
-        const overlay = await this.overlayStore.getThreadOverlayState({
-          backend: backendId,
-          threadId: thread.id,
-        });
-        const executionMode = backendId === "acp:antigravity"
+        const overlay = overlaysByThreadId
+          ? overlaysByThreadId[thread.id]
+          : await this.overlayStore.getThreadOverlayState({
+              backend: backendId,
+              threadId: thread.id,
+            });
+        const executionMode = this.usesMultiSlotAcpExecutionModes(backendId)
           ? thread.executionMode
           : this.latestAppliedExecutionModeFromOverlay(overlay) ?? thread.executionMode;
         const cwd = resolveThreadWorkspaceCwd(
@@ -6196,12 +8069,15 @@ export class DesktopBackendRegistry {
         };
       }),
     );
-    return enrichedThreads.filter(
+    const filtered = enrichedThreads.filter(
       (thread) =>
         !normalizedFilter ||
         thread.title.toLowerCase().includes(normalizedFilter) ||
         thread.id.toLowerCase().includes(normalizedFilter),
     );
+    return archived
+      ? filtered
+      : await this.subAgentMonitorService.withAcpNativeSubAgents(backendId, filtered);
   }
 
   /**
@@ -6274,10 +8150,9 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const replay = pageNormalizedReplay(
-      await this.acpBackend.readReplay(backend, request.threadId),
-      { ...request, backend },
-    );
+    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
+    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -6347,9 +8222,12 @@ export class DesktopBackendRegistry {
       replayWithTranscriptOverlays,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && appendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     const includeAccounting = request.includeAccounting !== false;
     const pricing = includeAccounting
@@ -6387,14 +8265,43 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
+    const tokenMiserState = backend === "acp:antigravity" || backend === "acp:opencode"
+      ? await this.readAutomaticTokenMiserState(backend, request.threadId)
+      : { tokenMiserEnabled: false };
+    const source = { backend, threadId: request.threadId };
+    let transcript = replayWithReviewMetadata;
+    if (appendTranscriptOverlays && this.correspondenceStore.hasRecords(source)) {
+      // A cold older page needs the next turn to bound inter-turn sends, even
+      // when the caller requests only transcript content.
+      const following = request.before !== undefined && transcript.entries.length
+        ? nextThreadReplayTurn(providerReplay, request.before)
+        : undefined;
+      const turnIds = new Set(transcript.entries.flatMap((entry) => entry.turn ? [entry.turn.id] : []));
+      if (following) turnIds.add(following.id);
+      const timings = await this.overlayStore.readThreadTurnTimings?.({ ...source, turnIds: [...turnIds] }) ?? [];
+      transcript = this.correspondenceStore.appendToReplay(
+        source, transcript, undefined, following ? [following, ...timings] : timings, request,
+      );
+    }
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !transcript.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
       ...(pricing ? { pricing } : {}),
       threadId: request.threadId,
-      ...(overlay?.tokenMiserEnabled !== undefined
-        ? { tokenMiserEnabled: overlay.tokenMiserEnabled }
-        : {}),
+      ...tokenMiserState,
       ...(overlay?.monitorJobSuggestionsEnabled !== undefined
         ? { monitorJobSuggestionsEnabled: overlay.monitorJobSuggestionsEnabled }
         : {}),
@@ -6403,7 +8310,8 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: replayWithReviewMetadata,
+      ...(lastError ? { lastError } : {}),
+      replay: contextWindow ? { ...transcript, contextWindow } : transcript,
     };
   }
 
@@ -6416,68 +8324,138 @@ export class DesktopBackendRegistry {
     promptPlaceholderTitle?: true;
     acpRuntime?: BackendAcpSessionRuntimeState;
     reasoningEffort?: string;
+    shellEnvironment?: Record<string, string>;
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
-    requiredAntigravityMode?: string;
+    taskMonitor?: true;
   }): Promise<{
     threadId: string;
     executionMode: ThreadExecutionMode;
     managedReviewLedgerAvailable?: boolean;
   }> {
-    if (params.executionMode === "auto") {
-      throw new Error("Auto access is supported only by Codex.");
-    }
-    const client = await this.acpBackend.getClient(params.backend, params.executionMode);
-    const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
-      params.backend,
-    )
-      ? "default"
-      : params.executionMode;
-    const effectiveAcpRuntime =
-      params.backend === "acp:antigravity" && params.executionMode === "full-access" && !params.requiredAntigravityMode
-        ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
-        : params.acpRuntime;
-    const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
-      cwd: params.cwd,
-      executionMode: initialExecutionMode,
-      ...(params.title !== undefined ? { title: params.title } : {}),
-      ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
-      ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
-      acpRuntime: effectiveAcpRuntime,
-      additionalMcpRegistration: params.mcpRegistration,
-      ...(params.hidden ? { hidden: true } : {}),
-      ...(params.managedReview ? { managedReview: true } : {}),
-      requiredAntigravityMode: params.requiredAntigravityMode,
-    }));
     if (
-      this.usesSlashControlledAcpExecutionModes(params.backend) &&
-      params.executionMode !== "default"
+      params.executionMode === "auto"
+      && params.backend !== "acp:grok"
+      && !this.usesOutpostOpenCodeExecutionModes(params.backend)
     ) {
-      await this.applyAcpThreadExecutionMode({
-        backend: params.backend,
-        threadId: session.sessionId,
-        executionMode: params.executionMode,
-      });
+      throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
-    await this.applyAcpRuntimeSelection(
+    const lease = await this.acpBackend.acquireClientForNewSession(
       params.backend,
-      client,
-      session.sessionId,
-      effectiveAcpRuntime,
-      params.reasoningEffort,
+      params.executionMode,
+      params.cwd,
+      params.shellEnvironment,
     );
-    return {
-      threadId: session.sessionId,
-      executionMode: this.recordStartedAcpExecutionMode(
+    let succeeded = false;
+    try {
+      const { client } = lease;
+      const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
         params.backend,
-        session.sessionId,
-        params.executionMode,
-      ),
-      ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
-        ? { managedReviewLedgerAvailable: true }
-        : {}),
-    };
+      )
+        ? "default"
+        : params.executionMode;
+      const effectiveAcpRuntime =
+        params.backend === "acp:antigravity" && params.executionMode === "full-access"
+          ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
+          : params.acpRuntime;
+      const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
+        cwd: params.cwd,
+        executionMode: initialExecutionMode,
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
+        ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
+        acpRuntime: effectiveAcpRuntime,
+        additionalMcpRegistration: params.mcpRegistration,
+        ...(params.hidden ? { hidden: true } : {}),
+        ...(params.managedReview ? { managedReview: true } : {}),
+        ...(params.taskMonitor ? { taskMonitor: true } : {}),
+      }));
+      lease.bindSession(session.sessionId);
+      const extractRequestedAcpModel = (): string | undefined => {
+        const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+        const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
+        return effectiveAcpRuntime?.currentModelId
+          ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
+          ?? effectiveAcpRuntime?.configValues?.model;
+      };
+      const cleanupFailedStartSession = async (): Promise<void> => {
+        const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
+        if (!deleted) {
+          await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
+        }
+        this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+      };
+      try {
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          throw new Error(formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          }));
+        }
+        if (
+          this.usesSlashControlledAcpExecutionModes(params.backend) &&
+          params.executionMode !== "default"
+        ) {
+          await this.applyAcpThreadExecutionMode({
+            backend: params.backend,
+            threadId: session.sessionId,
+            executionMode: params.executionMode,
+          });
+        }
+        await this.applyAcpRuntimeSelection(
+          params.backend,
+          client,
+          session.sessionId,
+          effectiveAcpRuntime,
+          params.reasoningEffort,
+        );
+      } catch (error) {
+        await cleanupFailedStartSession();
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          const message = formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          });
+          if (error instanceof Error && error.message === message) {
+            throw error;
+          }
+          throw new Error(message, { cause: error });
+        }
+        throw error;
+      }
+      succeeded = true;
+      return {
+        threadId: session.sessionId,
+        executionMode: this.recordStartedAcpExecutionMode(
+          params.backend,
+          session.sessionId,
+          params.executionMode,
+        ),
+        ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
+          ? { managedReviewLedgerAvailable: true }
+          : {}),
+      };
+    } finally {
+      lease[Symbol.dispose]();
+      if (!succeeded) {
+        await lease.releaseUnused?.().catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -6490,9 +8468,12 @@ export class DesktopBackendRegistry {
     requested: ThreadExecutionMode,
   ): ThreadExecutionMode {
     // A slash command, not the native mode, set this session's access, and
-    // Antigravity's access is the process its client runs, as permission
+    // Antigravity/Grok access is the process its client runs, as permission
     // requests also treat it.
-    if (backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(backend)) {
+    if (
+      this.usesMultiSlotAcpExecutionModes(backend)
+      || this.usesSlashControlledAcpExecutionModes(backend)
+    ) {
       return requested;
     }
     const session = this.acpBackend.getSession(backend, sessionId);
@@ -6528,18 +8509,48 @@ export class DesktopBackendRegistry {
               throw new Error("Antigravity cannot apply a lower access mode for one turn. Switch the thread to Default Access first.");
             }
           }
+        } else if (params.backend === "acp:grok" || this.usesOutpostOpenCodeExecutionModes(params.backend)) {
+          await this.flushQueuedExecutionModeLocked(params.threadId, params.backend, reservedStart !== undefined);
+          const applied = this.acpBackend.getSession(params.backend, params.threadId)?.executionMode;
+          const queuedMode = this.queuedExecutionModes.get(key)?.mode;
+          const label = params.backend === "acp:grok" ? "Grok Build" : "OpenCode";
+          if (queuedMode && executionModePrivilegeRank(queuedMode) < executionModePrivilegeRank(applied)) {
+            throw new Error(`${label} must finish switching to a lower access mode before starting another turn.`);
+          }
+          if (
+            reservedStart?.executionMode
+            && executionModePrivilegeRank(reservedStart.executionMode) < executionModePrivilegeRank(applied)
+          ) {
+            throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
+          }
         }
         return await this.startAcpTurnLocked(params);
       },
     );
   }
 
+  /** Image input for an ACP prompt; only a prompt carrying an image asks. */
+  private async resolveAcpImageInput(
+    backend: AcpBackendId,
+    threadId: string,
+    input: readonly AppServerTurnInputItem[],
+    model?: string,
+    options?: { useRecordedConfig?: boolean },
+  ): Promise<AcpImageInput | undefined> {
+    if (!input.some((item) => item.type === "image" || item.type === "localImage")) {
+      return undefined;
+    }
+    return await this.acpBackend.resolveImageInput(backend, threadId, model, options);
+  }
+
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
+      imageInput: await this.resolveAcpImageInput(params.backend, params.threadId, params.input, params.model),
     });
     if (!promptPayload) {
       throw new Error("ACP turns require text or image input");
@@ -6557,15 +8568,26 @@ export class DesktopBackendRegistry {
         this.resolvePassSetupVariablesToAgentsFn(),
       ),
     );
-    const client = await this.acpBackend.getClientForSession(
-      params.backend,
-      params.threadId,
-    );
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${params.threadId}`);
     }
     let sessionForTurn = await this.resolveAcpSessionForTurn(params.backend, session);
+    if (!sessionForTurn.requiresAgentSessionRebind && overlay?.extraLinkedDirectories?.length) {
+      await this.syncThreadAdditionalDirectories({
+        backend: params.backend,
+        threadId: sessionForTurn.sessionId,
+        directories: overlay.extraLinkedDirectories,
+      });
+      sessionForTurn = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId) ?? sessionForTurn;
+    }
+    using initialWorkspaceLease = new DisposableStack();
+    let client = initialWorkspaceLease.use(await this.acpBackend.acquireClientForSession(
+      params.backend,
+      params.threadId,
+      params.backend === "acp:antigravity" && sessionForTurn.requiresAgentSessionRebind === true,
+    )).client;
+    using workspaceRecovery = new DisposableStack();
     // The provider keeps its primary workspace until PwrAgent replaces its
     // session. A round trip back to that workspace cancels the pending rebind.
     if (params.backend === "acp:antigravity"
@@ -6583,15 +8605,20 @@ export class DesktopBackendRegistry {
         this.acpBackend.upsertSession(confirmed);
       }
     }
+    const priorAcpRuntime = sessionForTurn.acpRuntime;
     if (sessionForTurn.requiresAgentSessionRebind) {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
     } else {
       try {
-        await client.ensureSession(sessionForTurn);
+        await this.acpBackend.resumeSession(params.backend, sessionForTurn.sessionId, undefined, client);
       } catch (error) {
         if (!isAcpSessionMissingForProjectError(error)) {
           throw error;
+        }
+        if (params.backend === "acp:antigravity") {
+          initialWorkspaceLease.dispose();
+          client = workspaceRecovery.use(await this.acpBackend.acquireClientForSession(params.backend, params.threadId, true)).client;
         }
         await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
         sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
@@ -6607,7 +8634,39 @@ export class DesktopBackendRegistry {
       (modelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[modelConfigOption.id]
         : undefined) ??
-      sessionForTurn.acpRuntime?.currentModelId;
+      sessionForTurn.acpRuntime?.currentModelId ??
+      sessionForTurn.acpRuntime?.configValues?.model;
+    const liveModels =
+      this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+    const targetModel = params.model ?? currentModel;
+    if (
+      targetModel
+      && liveModels.length > 0
+      && !liveModels.some((model) => model.id === targetModel)
+    ) {
+      const latestSession = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId);
+      if (latestSession && priorAcpRuntime) {
+        this.acpBackend.upsertSession({
+          ...latestSession,
+          acpRuntime: priorAcpRuntime,
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: sessionForTurn.sessionId,
+              acpRuntime: priorAcpRuntime,
+            },
+          },
+        });
+      }
+      throw new Error(formatUnavailableModelMessage({
+        backend: params.backend,
+        model: targetModel,
+        availableModels: liveModels.map((model) => model.id),
+      }));
+    }
     const currentReasoningEffort =
       (thoughtLevelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[
@@ -6635,16 +8694,10 @@ export class DesktopBackendRegistry {
         reasoningEffort: params.reasoningEffort,
       });
     }
-    if (params.requiredAntigravityMode) {
-      const runtime = this.acpBackend.getSession(params.backend, params.threadId)?.acpRuntime;
-      if ((runtime?.configValues?.mode ?? runtime?.currentModeId) !== params.requiredAntigravityMode
-        || (runtime?.currentModeId && runtime.currentModeId !== params.requiredAntigravityMode)) {
-        throw new Error("The Antigravity reviewer could not preserve the caller's session mode.");
-      }
-    }
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -6652,7 +8705,8 @@ export class DesktopBackendRegistry {
         worktreeRoot,
       });
     }
-    await this.emit({
+    let startPublication: Promise<void> | undefined;
+    const publishStarted = () => startPublication ??= this.emit({
       backend: params.backend,
       notification: {
         method: "turn/started",
@@ -6668,11 +8722,17 @@ export class DesktopBackendRegistry {
       },
     });
 
+    // Grok can start its own turn during preparation. Antigravity can receive
+    // Stop as soon as this event is visible. Publish at dispatch so both paths
+    // have a client-owned prompt to target.
+    const publishAtDispatch = params.backend === "acp:grok" || params.backend === "acp:antigravity";
+    if (!publishAtDispatch) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
+        ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -6684,6 +8744,13 @@ export class DesktopBackendRegistry {
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
+      if (error instanceof ThreadTurnQueueDispatchBusy) {
+        if (params.managedReviewLedger) {
+          this.managedReviewService.candidateLedger.retireToolTurn({ ...params, turnId: syntheticStartedTurnId });
+        }
+        throw error;
+      }
+      if (publishAtDispatch) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -6697,6 +8764,7 @@ export class DesktopBackendRegistry {
               completedAt: Date.now(),
               error: {
                 message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof ThreadTurnQueueDispatchDeferred ? { quotaHeldUntil: error.until } : {}),
               },
             },
           },
@@ -6704,6 +8772,8 @@ export class DesktopBackendRegistry {
       });
       throw error;
     }
+    // Runtime clients that acknowledge dispatch directly also need an owner start.
+    if (publishAtDispatch && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -6965,10 +9035,81 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.publishArchivedThreadAutomationRetirements(retired);
   }
 
+  setFactoryPoolPathLookup(lookup: (worktreePath: string) => boolean | Promise<boolean>): void {
+    this.threadArchiveCoordinator.setFactoryPoolPathLookup(lookup);
+  }
+
+  async allocateFactoryPoolPath(repository: string, backend: AppServerBackendKind): Promise<string> {
+    return await this.gitDirectoryService.allocateFactoryPoolPath(repository, backend);
+  }
+
+  async discardUnownedFactoryCheckout(
+    worktreePath: string, assertAuthority: () => void, verifyCheckout: () => Promise<unknown>,
+  ): Promise<void> {
+    await this.threadArchiveCoordinator.discardUnownedFactoryCheckout(worktreePath, assertAuthority, verifyCheckout);
+  }
+
+  async prepareUnownedFactoryCheckout(
+    worktreePath: string, prepare: (assertExclusive: () => void) => Promise<void>,
+  ): Promise<void> {
+    await this.threadArchiveCoordinator.prepareUnownedFactoryCheckout(worktreePath, prepare);
+  }
+
+  async recycleFactoryCheckout(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    worktreePath: string,
+    recycle: (assertExclusive: () => void, verifySnapshot: () => Promise<void>) => Promise<void>,
+    snapshotFailed: (error: unknown) => void,
+    ownerMissing: boolean,
+    leasedAt?: number,
+  ): Promise<void> {
+    if (this.codexRuntimeSupervisor.backgroundTerminalRecords.has(identity.threadId)) {
+      throw new Error("A command still uses the Factory checkout.");
+    }
+    await this.threadArchiveCoordinator.recycleFactoryCheckout(identity, worktreePath, (assertExclusive, verifySnapshot) =>
+      recycle(() => {
+        assertExclusive();
+        if (this.codexRuntimeSupervisor.backgroundTerminalRecords.has(identity.threadId)) {
+          throw new Error("A command still uses the Factory checkout.");
+        }
+      }, verifySnapshot), snapshotFailed, ownerMissing, leasedAt);
+  }
+
+  /** `refuseBusy` re-checks {@link threadArchiveBusy} at the archive's mutation. */
   archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: ArchiveThreadRequest & {
+      preserveWorktrees?: boolean;
+      refuseBusy?: true;
+      expectedClaudeSdkSessionId?: string;
+    },
   ): Promise<ArchiveThreadResponse> {
-    return this.threadArchiveCoordinator.archiveThread(request);
+    const backend = request.backend ?? "codex";
+    this.assertOrdinaryThread(backend, request.threadId);
+    const result = this.threadArchiveCoordinator.archiveThread(request);
+    void result.then(
+      () => {
+        this.providerConcurrencyScheduler?.releaseSlot(
+          backend,
+          buildThreadIdentityKey(backend, request.threadId),
+          "archived",
+        );
+      },
+      () => undefined,
+    );
+    return result;
+  }
+
+  getProviderConcurrencyScheduler(): ProviderConcurrencyScheduler {
+    return this.providerConcurrencyScheduler;
+  }
+
+  onProviderConcurrencyAdmitted(
+    listener: (entries: readonly ProviderConcurrencyWaitEntry[]) => void,
+  ): () => void {
+    this.providerConcurrencyAdmissionListeners.add(listener);
+    return () => {
+      this.providerConcurrencyAdmissionListeners.delete(listener);
+    };
   }
 
   getArchiveCleanupCountForQuit(): number {
@@ -7007,6 +9148,21 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.handoffThreadWorkspace(request);
   }
 
+  relinkMovedMainCheckoutThread(
+    request: Parameters<ThreadWorkspaceService["relinkMovedMainCheckoutThread"]>[0],
+  ): Promise<{ warnings: string[] }> {
+    return this.threadWorkspaceService.relinkMovedMainCheckoutThread(request);
+  }
+
+  invalidateAllThreadListCaches(): void {
+    this.invalidateThreadListCache(undefined, true);
+    this.threadInfoStore.clear();
+  }
+
+  hasActiveTurn(threadId: string, backend: AppServerBackendKind): boolean {
+    return this.threadHasActiveTurn(threadId, backend);
+  }
+
   recreateThreadWorktree(
     request: RecreateThreadWorktreeRequest,
   ): Promise<RecreateThreadWorktreeResponse> {
@@ -7029,6 +9185,7 @@ export class DesktopBackendRegistry {
   }
 
   async renameThread(request: RenameThreadRequest, options?: ThreadRenameOptions): Promise<RenameThreadResponse> {
+    this.assertOrdinaryThread(request.backend ?? "codex", request.threadId);
     return await this.threadNaming.renameThread(request, options);
   }
 
@@ -7078,7 +9235,20 @@ export class DesktopBackendRegistry {
   });
 
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
-    return this.gitDirectoryService.readDirectoryStatus({ path });
+    return this.gitDirectoryService.readDirectoryStatus({ path }, { selected: true });
+  }
+
+  /**
+   * The local checkout path of a navigation directory this instance listed,
+   * for reads the renderer names by key. A peer's project with no checkout
+   * here has none.
+   */
+  readNavigationDirectoryPath(key: string): string | undefined {
+    const directory = this.navigationDirectoriesByKey.get(key);
+    if (!directory || directory.kind === "unlinked" || directory.localAvailability === "unconfigured") {
+      return undefined;
+    }
+    return directory.path?.trim() || undefined;
   }
 
   async readDirectoryStatuses(directories: NavigationDirectorySummary[]): Promise<
@@ -7304,6 +9474,7 @@ export class DesktopBackendRegistry {
   scheduleWorktreeGitWorkingStateRefresh(params: {
     userAction?: boolean;
     acceptedPushedCommitShas?: string[];
+    openPrBaseHints?: OpenPrBaseHint[];
     worktreePath: string;
   }): boolean {
     const worktreePath = params.worktreePath.trim();
@@ -7315,6 +9486,7 @@ export class DesktopBackendRegistry {
     if (existingFocused) {
       existingFocused.acceptedPushedCommitShas =
         params.acceptedPushedCommitShas;
+      existingFocused.openPrBaseHints = params.openPrBaseHints;
       existingFocused.userAction ||= params.userAction;
       if (existingFocused.running) {
         existingFocused.rerunRequested = true;
@@ -7326,6 +9498,7 @@ export class DesktopBackendRegistry {
     const focused = {
       userAction: params.userAction,
       acceptedPushedCommitShas: params.acceptedPushedCommitShas,
+      openPrBaseHints: params.openPrBaseHints,
       rerunRequested: false,
       running: false,
     };
@@ -7347,6 +9520,7 @@ export class DesktopBackendRegistry {
           await this.probeFocusedWorktreeGitWorkingState(
             worktreePath,
             focused.acceptedPushedCommitShas,
+            focused.openPrBaseHints,
             userAction,
           );
         } catch (error) {
@@ -7378,6 +9552,7 @@ export class DesktopBackendRegistry {
   private async probeFocusedWorktreeGitWorkingState(
     worktreePath: string,
     acceptedPushedCommitShas: string[] | undefined,
+    openPrBaseHintsForWorktree: OpenPrBaseHint[] | undefined,
     userAction?: boolean,
   ): Promise<void> {
     for await (const entry of this.gitWorkingStateService.readWorkingStateEntries(
@@ -7387,6 +9562,13 @@ export class DesktopBackendRegistry {
         acceptedPushedCommitShasByWorktreePath: {
           [worktreePath]: acceptedPushedCommitShas,
         },
+        ...(openPrBaseHintsForWorktree?.length
+          ? {
+              openPrBaseHintsByWorktreePath: {
+                [worktreePath]: openPrBaseHintsForWorktree,
+              },
+            }
+          : {}),
       },
     )) {
       await this.rememberThreadGitWorkingStateCacheEntry({
@@ -7435,14 +9617,19 @@ export class DesktopBackendRegistry {
   private async probeThreadGitWorkingStates<
     Thread extends AppServerThreadSummary,
   >(threads: Thread[], worktreePaths: string[]): Promise<void> {
-    const acceptedPushedCommitShasByWorktreePath =
-      await this.readAcceptedPublishedPrCommitShasByWorktreePath(
-        threads,
-        worktreePaths,
-      );
+    const {
+      acceptedPushedCommitShasByWorktreePath,
+      openPrBaseHintsByWorktreePath,
+    } = await this.readWorktreePrHintsByWorktreePath(threads, worktreePaths);
+    const hasOpenPrBaseHints = Object.values(openPrBaseHintsByWorktreePath).some(
+      (hints) => hints.length > 0,
+    );
     for await (const entry of this.gitWorkingStateService.readWorkingStateEntries(
       worktreePaths,
-      { acceptedPushedCommitShasByWorktreePath },
+      {
+        acceptedPushedCommitShasByWorktreePath,
+        ...(hasOpenPrBaseHints ? { openPrBaseHintsByWorktreePath } : {}),
+      },
     )) {
       await this.rememberThreadGitWorkingStateCacheEntry({
         ...entry,
@@ -7451,21 +9638,30 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private async readAcceptedPublishedPrCommitShasByWorktreePath<
+  private async readWorktreePrHintsByWorktreePath<
     Thread extends AppServerThreadSummary,
   >(
     threads: Thread[],
     worktreePaths: string[],
-  ): Promise<Record<string, string[]>> {
+  ): Promise<{
+    acceptedPushedCommitShasByWorktreePath: Record<string, string[]>;
+    openPrBaseHintsByWorktreePath: Record<string, OpenPrBaseHint[]>;
+  }> {
     const acceptedByWorktreePath = new Map(
       worktreePaths.map((worktreePath) => [worktreePath, new Set<string>()]),
+    );
+    const attachedPrsByWorktreePath = new Map(
+      worktreePaths.map((worktreePath) => [worktreePath, [] as PrSummary[]]),
     );
     await Promise.all(threads.map(async (thread) => {
       const worktreePath = resolveThreadWorkingStatePath(thread);
       const accepted = worktreePath
         ? acceptedByWorktreePath.get(worktreePath)
         : undefined;
-      if (!accepted) {
+      const attachedBucket = worktreePath
+        ? attachedPrsByWorktreePath.get(worktreePath)
+        : undefined;
+      if (!accepted || !attachedBucket) {
         return;
       }
       const overlay = await this.overlayStore.getThreadOverlayState({
@@ -7473,15 +9669,17 @@ export class DesktopBackendRegistry {
         threadId: thread.id,
       });
       const visiblePrs = (thread as Thread & { prs?: PrSummary[] }).prs ?? [];
-      const prs = [
-        ...visiblePrs,
-        ...(overlay?.prs ?? []),
-        ...(overlay?.detachedPrs ?? []),
-      ];
-      let canonicalPrs = prs;
-      if (this.forgeToolBridge.pullRequestCanonicalizer && prs.length > 0) {
+      const attachedPrs = [...visiblePrs, ...(overlay?.prs ?? [])];
+      const detachedPrs = overlay?.detachedPrs ?? [];
+      let canonicalAttachedPrs = attachedPrs;
+      let canonicalDetachedPrs = detachedPrs;
+      if (this.forgeToolBridge.pullRequestCanonicalizer) {
+        const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
         try {
-          canonicalPrs = await this.forgeToolBridge.pullRequestCanonicalizer(prs);
+          [canonicalAttachedPrs, canonicalDetachedPrs] = await Promise.all([
+            attachedPrs.length > 0 ? canonicalize(attachedPrs) : Promise.resolve([]),
+            detachedPrs.length > 0 ? canonicalize(detachedPrs) : Promise.resolve([]),
+          ]);
         } catch (error) {
           backendRegistryLog.warn("working-state PR canonicalization failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -7489,16 +9687,32 @@ export class DesktopBackendRegistry {
           });
         }
       }
-      for (const commitSha of publishedPrCommitShas(canonicalPrs)) {
+      for (const commitSha of publishedPrCommitShas([
+        ...canonicalAttachedPrs,
+        ...canonicalDetachedPrs,
+      ])) {
         accepted.add(commitSha);
       }
+      // Detached PRs still supply published-commit ancestry, but must never
+      // steer the branch's base-branch inference.
+      if (canonicalAttachedPrs.length > 0) {
+        attachedBucket.push(...canonicalAttachedPrs);
+      }
     }));
-    return Object.fromEntries(
-      [...acceptedByWorktreePath].map(([worktreePath, commitShas]) => [
-        worktreePath,
-        [...commitShas].sort(),
-      ]),
-    );
+    return {
+      acceptedPushedCommitShasByWorktreePath: Object.fromEntries(
+        [...acceptedByWorktreePath].map(([worktreePath, commitShas]) => [
+          worktreePath,
+          [...commitShas].sort(),
+        ]),
+      ),
+      openPrBaseHintsByWorktreePath: Object.fromEntries(
+        [...attachedPrsByWorktreePath].map(([worktreePath, attachedPrs]) => [
+          worktreePath,
+          openPrBaseHints(attachedPrs),
+        ]),
+      ),
+    };
   }
 
   private applyCachedThreadGitWorkingStates<Thread extends AppServerThreadSummary>(
@@ -7773,13 +9987,36 @@ export class DesktopBackendRegistry {
   }
 
   async readThread(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {
+    this.assertOrdinaryThread(request.backend ?? "codex", request.threadId);
     if (!request.preserveAutomaticArchive) {
       this.threadArchiveCoordinator.cancelAutomaticArchive(request.backend ?? "codex", request.threadId);
     }
     const read = () => listingDiagnostics.trace("workflow", { query: !request.display || request.display.resource === "transcript" ? "transcript" : "thread-detail" }, () => this.readThreadDisplay(request));
-    return await (request.countsAsActivity === false
+    const startedAt = performance.now();
+    const response = await (request.countsAsActivity === false
       ? withCodexRequestActivity({ countsAsActivity: false }, read)
       : read());
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (durationMs >= SLOW_THREAD_READ_MS) {
+      backendRegistryLog.info("slow thread read", {
+        backend: request.backend ?? "codex",
+        threadId: request.threadId,
+        durationMs,
+        resource: request.display?.resource ?? "data",
+        ...(request.searchOrigin ? {
+          callerReason: request.searchOrigin.caller,
+          callId: request.searchOrigin.callId,
+        } : {}),
+        ...(request.before !== undefined ? { olderPage: true } : {}),
+        entries: response.replay.entries.length,
+      });
+    }
+    return response;
+  }
+
+  private readCodexPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full") {
+    return this.withCodexThreadClient(threadId, async (client) =>
+      await client.readThreadPricingSnapshot?.(threadId, scope), undefined, false);
   }
 
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
@@ -7788,36 +10025,135 @@ export class DesktopBackendRegistry {
     if (request.display.resource === "activity") {
       this.assertNotBootstrap("readThread");
       const activity = request.display.activity;
-      if (backend !== "codex" || !activity?.entryId || !activity.turnId) throw new Error("Invalid activity detail request.");
-      if (activity.invocationItemId !== undefined) {
-        const itemId = activity.invocationItemId;
-        if (!itemId || activity.entryId !== `activity-${itemId}` || activity.itemIds !== undefined) {
-          throw new Error("Invalid tool invocation detail request.");
+      if (!activity?.entryId || !activity.turnId) throw new Error("Invalid activity detail request.");
+      if (backend === "codex") {
+        if (activity.invocationItemId !== undefined) {
+          const itemId = activity.invocationItemId;
+          if (!itemId || activity.entryId !== `activity-${itemId}` || activity.itemIds !== undefined) {
+            throw new Error("Invalid tool invocation detail request.");
+          }
+          const details = await this.withCodexThreadClient(request.threadId, async (client) => {
+            if (!client.readThreadToolInvocation) throw new Error("Tool invocation detail reads are unavailable.");
+            return await client.readThreadToolInvocation({ threadId: request.threadId, turnId: activity.turnId, itemId });
+          }, undefined, false);
+          return {
+            backend, threadId: request.threadId, fetchedAt: Date.now(),
+            toolInvocationDetails: { turnId: activity.turnId, itemId, details },
+            replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+          };
         }
-        const details = await this.withCodexThreadClient(request.threadId, async (client) => {
-          if (!client.readThreadToolInvocation) throw new Error("Tool invocation detail reads are unavailable.");
-          return await client.readThreadToolInvocation({ threadId: request.threadId, turnId: activity.turnId, itemId });
+        const entry = await this.withCodexThreadClient(request.threadId, async (client) => {
+          if (!client.readThreadActivity) throw new Error("Activity detail reads are unavailable.");
+          return await client.readThreadActivity({ threadId: request.threadId, ...activity });
         }, undefined, false);
         return {
           backend, threadId: request.threadId, fetchedAt: Date.now(),
-          toolInvocationDetails: { turnId: activity.turnId, itemId, details },
-          replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+          replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
         };
       }
-      const entry = await this.withCodexThreadClient(request.threadId, async (client) => {
-        if (!client.readThreadActivity) throw new Error("Activity detail reads are unavailable.");
-        return await client.readThreadActivity({ threadId: request.threadId, ...activity });
-      }, undefined, false);
+      if (!isAcpBackendId(backend) || activity.invocationItemId !== undefined) {
+        throw new Error("Invalid activity detail request.");
+      }
+      const fullThread = await this.readAcpThread({
+        ...request,
+        backend,
+        before: undefined,
+        display: undefined,
+        includeAccounting: false,
+        includeTurns: true,
+        limit: undefined,
+        viewOnly: true,
+      }, backend);
+      const matchingEntries = fullThread.replay.entries.filter(
+        (entry): entry is AppServerThreadActivityEntry =>
+          entry.type === "activity" && entry.id === activity.entryId,
+      );
+      const found = matchingEntries.find((entry) => entry.turn?.id === activity.turnId)
+        ?? (matchingEntries.length === 1 ? matchingEntries[0] : undefined);
+      if (!found) {
+        throw new Error("Activity details are no longer available. Reload the thread.");
+      }
       return {
-        backend, threadId: request.threadId, fetchedAt: Date.now(),
-        replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+        backend,
+        threadId: request.threadId,
+        fetchedAt: Date.now(),
+        replay: {
+          entries: [{ ...found, usageLine: undefined, detailsRef: undefined }],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
       };
+    }
+    if (request.display.resource === "reasoning") {
+      this.assertNotBootstrap("readThread");
+      const reasoning = request.display.reasoning;
+      const entryId = reasoning?.entryId?.trim();
+      if (!entryId) throw new Error("Invalid reasoning detail request.");
+      const matchesReasoningTarget = (
+        entry: AppServerThreadReplay["entries"][number],
+      ): entry is AppServerThreadReasoningEntry =>
+        entry.type === "reasoning"
+        && entry.id === entryId
+        && (!reasoning?.turnId || entry.turn?.id === reasoning.turnId);
+      let found: AppServerThreadReasoningEntry | undefined;
+      if (backend === "codex" && reasoning?.turnId) {
+        const turnReplay = await this.readThreadTurnReplay({
+          backend,
+          threadId: request.threadId,
+          turnId: reasoning.turnId,
+        }).catch(() => undefined);
+        found = turnReplay?.entries.find(matchesReasoningTarget);
+      } else if (backend === "claude" && !parseClaudeSubAgentTranscriptThreadId(request.threadId)) {
+        found = await this.claudeBackend.readReasoningEntry?.(
+          request.threadId,
+          entryId,
+          reasoning?.turnId,
+        ).catch(() => undefined);
+      }
+      if (!found) {
+        const fullThread = await this.readThreadData({
+          ...request,
+          backend,
+          before: undefined,
+          display: undefined,
+          includeAccounting: false,
+          includeTurns: true,
+          limit: undefined,
+          viewOnly: true,
+        });
+        found = fullThread.replay.entries.find(matchesReasoningTarget);
+      }
+      if (!found) {
+        throw new Error("Reasoning details are no longer available. Reload the thread.");
+      }
+      const hydrated: AppServerThreadReasoningEntry = { ...found };
+      delete hydrated.bodyDeferred;
+      delete hydrated.bodyRef;
+      return {
+        backend,
+        threadId: request.threadId,
+        fetchedAt: Date.now(),
+        replay: {
+          entries: [hydrated],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
+      };
+    }
+    if (request.display.resource === "native-usage") {
+      this.assertNotBootstrap("readThread");
+      if (backend !== "codex") throw new Error("Native usage is available only for Codex threads.");
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId, "native-usage");
+      return projectThreadDisplay({
+        backend, threadId: request.threadId, fetchedAt: Date.now(),
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      }, request, { nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros });
     }
     if (request.display.resource === "accounting") {
       this.assertNotBootstrap("readThread");
       const thread = { backend, threadId: request.threadId };
       const turnIds = [...new Set(threadDisplayAccountingTurns(request.display).map(({ id }) => id))];
-      const pricing = await this.threadUsageLedger.readThreadTurnUsageWithLiveTokenMiser({ ...thread, turnIds });
+      const pricing = await this.threadUsageLedger.readThreadTurnUsage({ ...thread, turnIds });
       return projectThreadDisplay({
         ...thread, fetchedAt: Date.now(), pricing,
         replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
@@ -7831,16 +10167,47 @@ export class DesktopBackendRegistry {
         ...await this.threadUsageLedger.readPricingSubAgents({ backend, threadId: request.threadId, pricing: data.pricing }),
         activeTurnId: this.getActiveTurnForThread({ backend, threadId: request.threadId })?.turnId,
       });
-      return this.readThreadAutoCompaction
+      const withCompaction = this.readThreadAutoCompaction
         ? { ...display, autoCompaction: this.readThreadAutoCompaction(backend, request.threadId) ?? null }
         : display;
+      return this.readThreadTurnRecovery
+        ? { ...withCompaction, turnRecovery: this.readThreadTurnRecovery(backend, request.threadId) ?? null }
+        : withCompaction;
     }
     this.assertNotBootstrap("readThread");
+    const { resource, monitorId } = request.display;
+    if (backend === "codex" && (
+      resource === "pricing" || resource === "subagents"
+      || (resource === "subagent" && monitorId && isTokenMiserSubAgent({ monitorId }))
+    )) {
+      await this.threadUsageLedger.repairTokenMiserHistory(request.threadId);
+    }
+    const pricingOverlay = resource === "pricing" ? this.threadUsageLedger.pricingPageOverlay(request.threadId, backend) : undefined;
+    const pricingHistoryPage =
+      resource === "pricing"
+      && !this.threadUsageLedger.hasLiveUnpagedPricingLines(request.threadId, backend)
+      && (backend !== "codex" || pricingOverlay)
+      ? await this.overlayStore.readThreadPricingPage?.({
+          backend, threadId: request.threadId, ...threadDisplayRange(request.display),
+          overlay: pricingOverlay, gateSelection: request.display.pricingGateGroup, deferGates: request.display.deferPricingGates,
+        })
+      : undefined;
+    if (pricingHistoryPage && (backend !== "codex" || pricingHistoryPage.summary)) {
+      const thread = { backend, threadId: request.threadId };
+      const accounting = backend === "codex" && this.tokenMiserStore && !pricingHistoryPage.savings ? await this.overlayStore.readThreadToolAccounting(thread) : undefined;
+      const toolAccounting = accounting ? await this.threadUsageLedger.withTokenMiserAccounting({ ...thread, accounting }) : undefined;
+      return projectThreadDisplay({
+        ...thread, fetchedAt: Date.now(), toolAccounting,
+        replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+      }, request, {
+        ...overlay, pricingHistoryPage, tokenMiserGateTotals: pricingHistoryPage.tokenMiserGateTotals,
+        activeTurnId: this.getActiveTurnForThread(thread)?.turnId,
+      });
+    }
     const pricing = await this.threadUsageLedger.readThreadPricingWithLiveTokenMiser({ backend, threadId: request.threadId });
-    if (backend === "codex" && request.display.resource === "pricing"
+    if (backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
       && pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
-      const snapshot = await this.withCodexThreadClient(request.threadId, async (client) =>
-        await client.readThreadPricingSnapshot?.(request.threadId), undefined, false);
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
       if (snapshot) {
         const modelLabel = this.codexBackendSummary?.launchpadOptions?.models?.find((model) => model.id === snapshot.model)?.label;
         const localModel = Boolean(snapshot.model && this.resolveCodexLocalModelIdsFn().includes(snapshot.model));
@@ -7855,7 +10222,6 @@ export class DesktopBackendRegistry {
       ...(request.display.resource === "tools" || request.display.resource === "incident" ? { includeAllInvocations: true } : {}),
     });
     const toolAccounting = stored ? await this.threadUsageLedger.withTokenMiserAccounting({ accounting: stored, backend, threadId: request.threadId }) : undefined;
-    const monitorId = request.display.monitorId;
     // Pricing includes in-memory gates; their parent links and accounting
     // must come from the same live view before grouping and pagination.
     const pricingCards = await this.threadUsageLedger.readPricingSubAgents({ backend, threadId: request.threadId, pricing });
@@ -7876,13 +10242,25 @@ export class DesktopBackendRegistry {
     });
   }
 
-  /** Cards whose stored row live state replaces: unpersisted gates and held native-worker usage. */
+  /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
-    if (backend !== "codex") return [];
-    return [
-      ...this.threadUsageLedger.liveTokenMiserSubAgentRecords.get(threadId)?.keys() ?? [],
+    const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity" && backend !== "acp:opencode") {
+      return liveTaskMonitorIds;
+    }
+    const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
+      .map((card) => card.monitorId);
+    if (backend !== "codex") {
+      return liveTaskMonitorIds.length > 0
+        ? [...new Set([...liveTokenMiserIds, ...liveTaskMonitorIds])]
+        : liveTokenMiserIds;
+    }
+    const nativeIds = [
       ...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)?.keys() ?? [],
     ];
+    return liveTaskMonitorIds.length > 0
+      ? [...new Set([...liveTokenMiserIds, ...nativeIds, ...liveTaskMonitorIds])]
+      : [...liveTokenMiserIds, ...nativeIds];
   }
 
   /** The named stored cards, with every live card and live usage merged in. */
@@ -7892,7 +10270,7 @@ export class DesktopBackendRegistry {
     monitorIds: readonly string[];
   }): Promise<ThreadSubAgentSummary[]> {
     const stored = await this.overlayStore.getThreadSubAgents(params);
-    return params.backend === "codex" ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored) : stored;
+    return this.mergeLiveTokenMiserSubAgents(params.threadId, stored, params.backend);
   }
 
   /**
@@ -7971,7 +10349,7 @@ export class DesktopBackendRegistry {
         return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
       }
       const pagedReplay = await this.claudeBackend.readThread(request.threadId, {
-        before: request.before,
+        before: providerReplayCursor(request.before),
         limit: request.limit,
         includeTurns: request.includeTurns,
         ...(this.threadTodoHandler?.importReviews ? {
@@ -7992,7 +10370,26 @@ export class DesktopBackendRegistry {
         { backend, threadId: request.threadId }, withOrigins, undefined, [], request,
       );
       const pendingRequest = this.getPendingRequestForThread({ backend, threadId: request.threadId });
-      return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus };
+      const target = { backend, threadId: request.threadId };
+      const [pricing, toolAccounting, tokenMiserState] = await Promise.all([
+        request.includeAccounting !== false
+          && (request.includeAllToolInvocations || request.includeAccounting === true)
+          ? this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target)
+          : undefined,
+        request.includeAccounting !== false
+          && (request.includeAllToolInvocations || request.includeAccounting === true)
+          ? this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
+              .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting }))
+          : undefined,
+        this.readAutomaticTokenMiserState(backend, request.threadId),
+      ]);
+      const failures = (await this.overlayStore.getThreadOverlayState(target))?.turnFailureLog;
+      const last = latestRecordedFailure(failures);
+      return { ...target, fetchedAt: Date.now(),
+        replay: request.includeTurns === false || request.display ? replay : withTurnFailures(replay, failures, request.before),
+        ...(last && !request.before ? { lastError: recordedTurnError(last) } : {}),
+        pendingRequest, threadStatus: replay.threadStatus,
+        ...tokenMiserState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -8000,16 +10397,7 @@ export class DesktopBackendRegistry {
         response.replay.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
       return {
         ...response,
-        replay: request.includeTurns === false
-          ? response.replay
-          : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-              { backend, threadId: request.threadId },
-              response.replay,
-              undefined,
-              response.pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-                ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-              { before: request.before, limit: request.limit },
-            )),
+        replay: request.includeTurns === false ? response.replay : anchorReplayTurnUsage(response.replay),
         readDurationMs: Math.max(0, Math.round(performance.now() - readStartedAt)),
       };
     }
@@ -8023,8 +10411,10 @@ export class DesktopBackendRegistry {
         await client.readThread({
           threadId: request.threadId,
           includeTurns: request.includeTurns,
-          before: request.before,
+          before: providerReplayCursor(request.before),
           limit: request.limit,
+          ...(request.display?.resource === "transcript" && request.display.deferCommandOutput
+            ? { deferCommandOutput: true } : {}),
         }),
       // Reads are execution-mode-agnostic; skip the routing diagnostic so
       // content search (one readThread per thread) doesn't spew it.
@@ -8035,6 +10425,7 @@ export class DesktopBackendRegistry {
       request.threadId,
       replay.threadStatus,
       codexStatusObservationSequence,
+      "read",
     );
 
     if (
@@ -8138,9 +10529,12 @@ export class DesktopBackendRegistry {
       replayWithImmutableUsage,
       messageOrigins,
     );
-    const replayWithReviewMetadata = attachReviewEntryMetadata({
+    const replayWithReviewMetadata = this.attachReconciledReviewMetadata({
+      backend,
+      isLatestPage: !request.before && shouldAppendTranscriptOverlays,
       replay: replayWithMessageOrigins,
       subAgents: transcriptCards,
+      threadId: request.threadId,
     });
     this.threadTodoHandler?.importReviews?.({ backend, threadId: request.threadId },
       replayWithReviewMetadata.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
@@ -8190,10 +10584,38 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
-    const tokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+    const tokenMiserEnabled = this.resolveCodexTokenMiserEnabledForOverride(
       tokenMiserOverride,
     );
 
+    const finalReplay = request.includeTurns === false
+      ? replayWithReviewMetadata
+      : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
+          { backend, threadId: request.threadId },
+          replayWithReviewMetadata,
+          undefined,
+          // Without the ledger, the replay's own turns and the store's
+          // remembered timings still place correspondence.
+          pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
+            ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
+          { before: request.before, limit: request.limit },
+        ));
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !finalReplay.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
+
+    const page = contextWindow ? { ...finalReplay, contextWindow } : finalReplay;
+    const last = !request.before ? latestRecordedFailure(overlay?.turnFailureLog) : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -8209,19 +10631,53 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: request.includeTurns === false
-        ? replayWithReviewMetadata
-        : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-            { backend, threadId: request.threadId },
-            replayWithReviewMetadata,
-            undefined,
-            // Without the ledger, the replay's own turns and the store's
-            // remembered timings still place correspondence.
-            pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-              ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-            { before: request.before, limit: request.limit },
-          )),
+      ...(last ? { lastError: recordedTurnError(last) } : {}),
+      replay: withTurnFailures(page, overlay?.turnFailureLog, request.before,
+        request.includeTurns === false || request.display !== undefined),
     };
+  }
+
+  private attachReconciledReviewMetadata(params: {
+    backend: AppServerBackendKind;
+    isLatestPage: boolean;
+    replay: AppServerThreadReplay;
+    subAgents: ThreadSubAgentSummary[];
+    threadId: string;
+  }): AppServerThreadReplay {
+    const correlatedReviewTurns = new Map<string, string>();
+    const liveActiveReviewTurnIds = new Set<string>();
+    for (const review of this.context.turnState.liveReviewRecords().values()) {
+      if (
+        review.mode !== "native"
+        || review.backend !== params.backend
+        || review.parentBackend !== params.backend
+        || review.parentThreadId !== params.threadId
+        || review.reviewThreadId !== params.threadId
+      ) {
+        continue;
+      }
+      liveActiveReviewTurnIds.add(review.turnId);
+      const innerTurnId = this.context.turnState.reviewInterrupt({
+        threadId: review.reviewThreadId,
+        turnId: review.turnId,
+      });
+      if (innerTurnId && innerTurnId !== review.turnId) {
+        correlatedReviewTurns.set(innerTurnId, review.turnId);
+      }
+    }
+    const replayWithNativeReviews = reconcileNativeReviewReplay({
+      backend: params.backend,
+      correlatedReviewTurns,
+      isLatestPage: params.isLatestPage,
+      liveActiveReviewTurnIds,
+      replay: params.replay,
+      subAgents: params.subAgents,
+      threadId: params.threadId,
+    });
+    return attachReviewEntryMetadata({
+      replay: replayWithNativeReviews,
+      subAgents: params.subAgents,
+    });
   }
 
   async readUsageActivity(request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> {
@@ -8250,7 +10706,12 @@ export class DesktopBackendRegistry {
         })
       : Promise.resolve(undefined);
     const [activity, codexAccountTokenUsage] = await Promise.all([
-      this.overlayStore.readUsageActivity(request),
+      (async () => {
+        // The sidebar pace probe reads committed usage only. A full activity
+        // view can recover historical charges from gates left by a crash.
+        if (includeAccountTokenUsage) await this.threadUsageLedger.repairTokenMiserHistory();
+        return await this.overlayStore.readUsageActivity!(request);
+      })(),
       accountTokenUsagePromise,
     ]);
     const codex = this.codexLimitObservation();
@@ -8261,9 +10722,11 @@ export class DesktopBackendRegistry {
       // still name historical threads this process has never observed.
       rows: activity.rows.map((row) => ({
         ...row,
-        title: this.getThreadInfo({
-          backend: row.line.backend as AppServerBackendKind, threadId: row.line.threadId,
-        })?.title ?? row.title,
+        title: isAppServerBackendKind(row.line.backend)
+          ? this.getThreadInfo({
+              backend: row.line.backend, threadId: row.line.threadId,
+            })?.title ?? row.title
+          : row.title,
       })),
       readAt: Date.now(),
       rateLimits: this.planLimits.limits("codex") ?? [],
@@ -8391,6 +10854,9 @@ export class DesktopBackendRegistry {
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
     this.assertNotBootstrap("analyzeUsageActivity");
+    if (typeof request.backend !== "string" || !isAppServerBackendKind(request.backend)) {
+      throw new Error("Usage analysis is only available for agent threads.");
+    }
     const modelBackend = usageAnalysisModelBackend(request);
     const read = (params: AppServerReadThreadRequest) => this.readThread(params);
     if (modelBackend === "codex") {
@@ -8451,6 +10917,7 @@ export class DesktopBackendRegistry {
         response = await this.readThread({
           backend: request.backend,
           ...(before ? { before } : {}),
+          includeAccounting: false,
           limit: 100,
           threadId: request.threadId,
           viewOnly: true,
@@ -8590,6 +11057,12 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    // A relative image link resolves against this directory, which the
+    // file-link resolver already trusts, so its images must be approved too.
+    const relativeLinkBase = thread ? transcriptRelativeLinkBase(thread) : undefined;
+    if (relativeLinkBase) {
+      roots.add(path.resolve(relativeLinkBase));
+    }
 
     if (params.backend === "acp:antigravity") {
       const session = this.acpBackend.getSession("acp:antigravity", params.threadId);
@@ -8605,6 +11078,24 @@ export class DesktopBackendRegistry {
     return [...roots];
   }
 
+  /**
+   * The directory a relative Markdown image link resolves against: the first
+   * of the thread's directories, as for relative transcript file links.
+   */
+  async getThreadTranscriptRelativeLinkBase(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string | undefined> {
+    this.assertNotBootstrap("getThreadTranscriptRelativeLinkBase");
+    const thread = await this.findThreadForWorkspaceHandoff({
+      backend: params.backend,
+      callerReason: "transcript-image-roots",
+      freshness: "last-known",
+      threadId: params.threadId,
+    });
+    return thread ? transcriptRelativeLinkBase(thread) : undefined;
+  }
+
   withLiveTokenMiserNavigationSnapshot(
     snapshot: NavigationSnapshot,
   ): NavigationSnapshot {
@@ -8613,21 +11104,24 @@ export class DesktopBackendRegistry {
 
   listLiveTokenMiserSubAgents(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId);
+    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend);
   }
 
   readLiveSubAgentRevisionSource(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): unknown {
-    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId);
+    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId, backend);
   }
 
   mergeLiveTokenMiserSubAgents(
     threadId: string,
     persisted: readonly ThreadSubAgentSummary[] | undefined,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted);
+    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted, backend);
   }
 
   /**
@@ -8810,6 +11304,25 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /**
+   * Whether a peer-owned parent can render in this owner's list, which takes
+   * a remote pin of it here. Any such pin counts, wherever it files the row:
+   * staying unpinned is the safe side, since a pinned child nested under a
+   * rendered parent would hold a pin no row offers to remove.
+   */
+  private async peerParentMayRenderHere(parent: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    instanceId: string;
+  }): Promise<boolean> {
+    if (typeof this.overlayStore.listRemoteThreadPins !== "function") return true;
+    const pins = await this.overlayStore.listRemoteThreadPins();
+    return pins.some(({ ref }) => ref.backend === parent.backend
+      && ref.threadId === parent.threadId
+      && isRemoteFederationTarget(ref.target)
+      && ref.target.instanceId === parent.instanceId);
+  }
+
   private async prependCreatedThreadPin(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -8825,6 +11338,172 @@ export class DesktopBackendRegistry {
     return pinnedRank;
   }
 
+  private async isUnpinnedEmptyForCreation(
+    directory: CreatedThreadDirectoryVisibility,
+    created: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<boolean> {
+    const now = Date.now();
+    // A provider can publish sibling roots before either launch chooses a slot.
+    const unfinished = new Set(this.pendingCreationPlacement);
+    unfinished.add(buildThreadIdentityKey(created.backend, created.threadId));
+    const awaitsPlacement = (row: CreatedThreadVisibilityRow): boolean =>
+      !row.remote && unfinished.has(buildThreadIdentityKey(row.backend, row.threadId));
+    const localRowsByBackend = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
+    const queueLocalOverlay = (threadKey: string, row: CreatedThreadVisibilityRow): void => {
+      if (row.remote || awaitsPlacement(row)) return;
+      let byKey = localRowsByBackend.get(row.backend);
+      if (!byKey) {
+        byKey = new Map();
+        localRowsByBackend.set(row.backend, byKey);
+      }
+      byKey.set(threadKey, row);
+    };
+
+    const childEntries: Array<[string, CreatedThreadVisibilityRow]> = [];
+    const localRootKeys = new Set<string>();
+    let hasPin = false;
+    for (const [threadKey, row] of directory.rowsByThreadKey) {
+      if (row.parentKey) {
+        childEntries.push([threadKey, row]);
+        const parent = directory.rowsByThreadKey.get(row.parentKey);
+        if (parent) queueLocalOverlay(row.parentKey, parent);
+        continue;
+      }
+      if (row.remote) {
+        if (row.pinned) hasPin = true;
+        else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
+        continue;
+      }
+      if (awaitsPlacement(row)) continue;
+      localRootKeys.add(threadKey);
+      queueLocalOverlay(threadKey, row);
+    }
+
+    // Membership comes from the last complete directory read. A placement
+    // edit can commit before that index refreshes, so read local overlays at
+    // acceptance. In particular, an absent snooze on a saved overlay is awake.
+    const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
+    const batchSize = 100;
+    const overlaysByThreadKey = new Map<string, ThreadOverlayState | undefined>();
+    const loadLocalOverlays = async (
+      targetsByBackend: ReadonlyMap<AppServerBackendKind, ReadonlyMap<string, CreatedThreadVisibilityRow>>,
+    ): Promise<void> => {
+      for (const [backend, rowsByKey] of targetsByBackend) {
+        const entries = [...rowsByKey.entries()];
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const batch = entries.slice(offset, offset + batchSize);
+          const overlays = await readOverlays.call(this.overlayStore, {
+            backend,
+            threadIds: batch.map(([, row]) => row.threadId),
+          });
+          for (const [threadKey, row] of batch) {
+            overlaysByThreadKey.set(threadKey, overlays[row.threadId]);
+          }
+        }
+      }
+    };
+
+    await loadLocalOverlays(localRowsByBackend);
+
+    for (const threadKey of localRootKeys) {
+      const row = directory.rowsByThreadKey.get(threadKey)!;
+      const overlay = overlaysByThreadKey.get(threadKey);
+      if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+      if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) {
+        hasPin = true;
+        continue;
+      }
+      const placement = overlay ?? row;
+      if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
+    }
+
+    // An unsettled, unsnoozed child whose direct parent is settled detaches
+    // into Unpinned (matching `directoryThreadSections` and
+    // `paged-directory-presentation.ts`), so Unpinned is not empty.
+    if (childEntries.length > 0) {
+      const isRowSettled = (threadKey: string, row: CreatedThreadVisibilityRow): boolean => {
+        if (row.remote) return !row.pinned && row.settledAt !== undefined;
+        const overlay = overlaysByThreadKey.get(threadKey);
+        if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) return false;
+        const pinned = overlay ? Boolean(overlay.pinnedRank) : row.pinned;
+        const settledAt = overlay ? overlay.settledAt : row.settledAt;
+        return !pinned && settledAt !== undefined;
+      };
+      const localChildrenToLoad = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
+      const childrenOfSettledParents: Array<[string, CreatedThreadVisibilityRow]> = [];
+      for (const [threadKey, row] of childEntries) {
+        if (!row.parentKey || awaitsPlacement(row)) continue;
+        const parent = directory.rowsByThreadKey.get(row.parentKey);
+        if (!parent || !isRowSettled(row.parentKey, parent)) continue;
+        if (row.remote) {
+          if (!row.pinned && row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
+          continue;
+        }
+        childrenOfSettledParents.push([threadKey, row]);
+        if (!overlaysByThreadKey.has(threadKey)) {
+          let byKey = localChildrenToLoad.get(row.backend);
+          if (!byKey) {
+            byKey = new Map();
+            localChildrenToLoad.set(row.backend, byKey);
+          }
+          byKey.set(threadKey, row);
+        }
+      }
+      if (localChildrenToLoad.size > 0) {
+        await loadLocalOverlays(localChildrenToLoad);
+      }
+      for (const [threadKey, row] of childrenOfSettledParents) {
+        const overlay = overlaysByThreadKey.get(threadKey);
+        if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+        if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) continue;
+        const placement = overlay ?? row;
+        if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
+      }
+    }
+
+    return hasPin;
+  }
+
+  /**
+   * Open every collapsed local ancestor tray along a newly created sub-thread's
+   * parent chain so the child is never trapped behind a folded chevron.
+   */
+  private async uncollapseCreatedThreadParentChain(
+    parent: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<void> {
+    const seen = new Set<string>();
+    let current: { backend: AppServerBackendKind; threadId: string } | undefined = parent;
+    while (current) {
+      const key = buildThreadIdentityKey(current.backend, current.threadId);
+      if (seen.has(key)) break;
+      seen.add(key);
+      const overlay = await this.overlayStore.getThreadOverlayState(current);
+      if (overlay?.subthreadsCollapsed === true) {
+        await this.overlayStore.setSubthreadsCollapsed?.({
+          backend: current.backend,
+          parentThreadId: current.threadId,
+          collapsed: false,
+        });
+        await this.emit({
+          backend: current.backend,
+          notification: {
+            method: "thread/subthreadsCollapsed/updated",
+            params: {
+              parentThreadId: current.threadId,
+              collapsed: false,
+            },
+          },
+        });
+      }
+      const nextParentId = overlay?.parentThreadId?.trim();
+      if (!overlay || !nextParentId || overlay.parentThreadInstanceId) break;
+      current = {
+        backend: overlay.parentThreadBackend ?? current.backend,
+        threadId: nextParentId,
+      };
+    }
+  }
+
   private async finalizeCreatedThreadVisibility(params: {
     backend: AppServerBackendKind;
     directoryKey?: string;
@@ -8836,25 +11515,43 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
+      const parentThreadId = params.parentThreadId?.trim();
+      // A parent named by this owner's own instance id is a local thread.
+      const parentInstanceId = this.ownerRelativeInstanceId(params.parentThreadInstanceId);
+      if (parentThreadId && !parentInstanceId) {
+        await this.uncollapseCreatedThreadParentChain({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+        });
+      }
       const checkoutGroups = this.overlayStore.readProjectCheckoutGroups?.();
-      const { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
+      let { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
       if (!directoryKey) return {};
       // The bounded sidebar uses the saved fold even when the owner has no
       // complete navigation inventory or an old scan is still in flight.
       const overlay = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
-      const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
-      if (!collapsed) {
-        if (!directory?.hasPinnedTopLevelThread) return {};
-        // With only pins left, Directory threads has no disclosure to close.
-        // Treat that empty section as closed too. A refresh may already include
-        // this creation; it must not count as pre-existing unpinned overflow.
-        for (const row of directory.rowsByThreadKey.values()) {
-          if (!row.parentKey && !row.pinned
-            && (row.remote || row.backend !== params.backend || row.threadId !== params.threadId)) {
-            return {};
+      let collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
+      if (!collapsed && !parentThreadId && params.directoryKey && this.readCreationNavigation) {
+        // A launchpad can open from saved sidebar rows while startup discovery
+        // or a newer owner scan is still running. Empty Unpinned requires a
+        // current owner observation; the saved fold above can stand on its own.
+        const signal = AbortSignal.timeout(5_000);
+        try {
+          if (!directory?.hasPinnedTopLevelThread) {
+            const published = await this.readPublishedCreationNavigation?.(signal);
+            if (!this.creationDirectoryFromIndex(published, directoryKey)?.hasPinnedTopLevelThread) return {};
           }
+          directory = this.creationDirectoryFromIndex(await this.readCreationNavigation(signal), directoryKey);
+        } catch {
+          // Unavailable inventory leaves placement unknown. No pin was attempted.
+          return {};
         }
+        if (!directory) return {};
+        directoryKey = directory.key;
+        const saved = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
+        collapsed = saved?.directoryThreadsCollapsed ?? directory.directoryThreadsCollapsed;
       }
+      if (!collapsed && !directory?.hasPinnedTopLevelThread) return {};
 
       // A sub-thread renders inside its group, so what has to be visible is the
       // group, not the child. Pinning the child instead would put a `pinnedRank`
@@ -8862,18 +11559,28 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      const parentThreadId = params.parentThreadId?.trim();
-      if (parentThreadId) {
-        if (params.parentThreadInstanceId) return {};
+      if (parentThreadId && parentInstanceId) {
+        // A peer's thread renders in this owner's list only as a remote pin.
+        // While it does, the child is nested under it (and its group is the
+        // peer's to reveal); otherwise the child is a top-level row here.
+        if (await this.peerParentMayRenderHere({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+          instanceId: parentInstanceId,
+        })) return {};
+      } else if (parentThreadId) {
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };
         const indexed = directory ? this.resolveCreatedThreadVisibilityAncestor({ ...parent, directory }) : undefined;
         const ancestor = indexed ?? await this.resolveUnindexedCreatedThreadParent(parent, directoryKey, checkoutGroups);
         if (!ancestor) return {};
-        if (ancestor !== "outside") return await this.revealCreatedThreadGroup({ ancestor, directoryKey });
+        if (ancestor !== "outside") {
+          return collapsed ? await this.revealCreatedThreadGroup({ ancestor, directoryKey }) : {};
+        }
       }
 
       // No ancestor this directory renders — the new thread is a top-level row
-      // here, so it is the row that needs the pin.
+      // here. A hidden, empty Unpinned section acts as folded for roots only.
+      if (!collapsed && (!directory || !await this.isUnpinnedEmptyForCreation(directory, params))) return {};
       const pinnedRank = await this.prependCreatedThreadPin(params);
       return pinnedRank ? { pinnedRank } : {};
     } catch (error) {
@@ -8886,20 +11593,24 @@ export class DesktopBackendRegistry {
         threadId: params.threadId,
       });
       return { autoPinFailure: { message } };
+    } finally {
+      this.pendingCreationPlacement.delete(buildThreadIdentityKey(params.backend, params.threadId));
     }
   }
 
   async startThread(params: {
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     cwd?: string;
     directoryKey?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -8912,6 +11623,10 @@ export class DesktopBackendRegistry {
     worktreeBase?: WorktreeBaseSource;
     requiredWorkMode?: NavigationLaunchpadDraft["workMode"];
     stackWorktree?: StackWorktreeStart;
+    factoryCheckout?: {
+      workspace: import("./git-directory-service").PreparedLaunchpadWorkspace;
+      bind: (threadId: string) => void;
+    };
     parentThreadId?: string;
     parentThreadBackend?: AppServerBackendKind;
     parentThreadInstanceId?: string;
@@ -9025,14 +11740,26 @@ export class DesktopBackendRegistry {
     let createdThreadId: string | undefined;
     let setupProgress: CodexEnvironmentSetupProgressEvent | undefined;
     let setupFailure: CodexEnvironmentStartupFailure | undefined;
+    let stages: ThreadStartupStage[] = [];
     let delivery = Promise.resolve();
+    let ended = false;
+    // Each report carries the start's whole (bounded) setup output, so output
+    // is reported at most once per interval rather than once per chunk.
+    let outputFlush: ReturnType<typeof setTimeout> | undefined;
+    const snapshotOf = (phase: AppServerPendingThreadStartPhase): AppServerPendingThreadStartReport => ({
+      start, phase,
+      ...(createdThreadId ? { createdThreadId } : {}),
+      ...(stages.length ? { stages } : {}),
+      ...(setupProgress ? { setupProgress } : {}),
+      ...(setupFailure ? { setupFailure } : {}),
+    });
     const report = (phase: AppServerPendingThreadStartPhase): Promise<void> => {
-      const snapshot: AppServerPendingThreadStartReport = {
-        start, phase,
-        ...(createdThreadId ? { createdThreadId } : {}),
-        ...(setupProgress ? { setupProgress } : {}),
-        ...(setupFailure ? { setupFailure } : {}),
-      };
+      if (outputFlush) clearTimeout(outputFlush);
+      outputFlush = undefined;
+      if (phase === "ended") ended = true;
+      // A start that ends unlanded failed or was cancelled in its running step.
+      if (phase === "ended") stages = settleThreadStartupStages(stages, Date.now(), createdThreadId ? undefined : "failed");
+      const snapshot = snapshotOf(phase);
       if (phase === "ended") this.inFlightThreadStarts.delete(start.startId);
       else this.inFlightThreadStarts.set(start.startId, snapshot);
       // Queue delivery per start so output cannot overtake its lifecycle reports.
@@ -9049,29 +11776,58 @@ export class DesktopBackendRegistry {
     return {
       report,
       setupProgress: ({ chunk, ...event }) => {
+        if (ended) return;
         setupProgress = {
           ...event,
           directoryKey: start.startId,
           sequence: (setupProgress?.sequence ?? 0) + 1,
           output: (event.output ?? `${setupProgress?.output ?? ""}${chunk ?? ""}`).slice(-32_000),
         };
-        void report("setup");
+        stages = applySetupProgressToStartupStages(stages, event);
+        if (event.phase !== "stdout" && event.phase !== "stderr") {
+          void report("setup");
+        } else {
+          // A window opening now reads the latest output; only the
+          // notification waits.
+          this.inFlightThreadStarts.set(start.startId, snapshotOf("setup"));
+          outputFlush ??= setTimeout(() => {
+            outputFlush = undefined;
+            void report("setup");
+          }, PENDING_START_OUTPUT_REPORT_INTERVAL_MS);
+        }
+      },
+      stage: (id, change = "begin") => {
+        if (createdThreadId || ended) return;
+        const next = changeThreadStartupStage(stages, id, change, Date.now());
+        if (JSON.stringify(next) === JSON.stringify(stages)) return;
+        stages = next;
+        void report(setupProgress ? "setup" : "starting");
       },
       land: async (threadId, failure) => {
         if (createdThreadId) return;
         createdThreadId = threadId;
         setupFailure = failure;
+        stages = settleThreadStartupStages(stages, Date.now());
         await report("landed");
       },
     };
   }
 
   private async startThreadPrepared(params: Parameters<DesktopBackendRegistry["startThread"]>[0], pending?: PendingThreadStartReporter): Promise<StartThreadResponse> {
-    return await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending), (stage, error) => {
+    const created = await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending), (stage, error) => {
       backendRegistryLog.warn("thread creation preparation cleanup failed", {
         backend: params.backend, stage, error: error instanceof Error ? error.message : String(error),
       });
     });
+    if (created.backend === "codex") {
+      // The provider may announce the identity before the owner's workspace,
+      // parent and pin are committed. The prepared row is now discoverable.
+      await listingDiagnostics.trace("workflow", { query: "directory-publication" }, () =>
+        this.threadDirectoryService.emitCodexDirectoryRelationshipsUpdated({
+          reason: "thread-created", threadIds: [created.threadId],
+        })).catch((error: unknown) => backendRegistryLog.warn("created thread navigation publication failed", { threadId: created.threadId, error: String(error) }));
+    }
+    return created;
   }
 
   private async prepareThreadCreation(params: Parameters<DesktopBackendRegistry["startThread"]>[0], resources: ThreadCreationPreparation, pending?: PendingThreadStartReporter): Promise<PreparedThreadCreation<Omit<StartThreadResponse, "backend" | "threadId" | "pinnedRank" | "autoPinFailure">>> {
@@ -9080,6 +11836,7 @@ export class DesktopBackendRegistry {
     const {
       backend,
       executionMode: requestedExecutionMode = "default",
+      rejectExecutionModePromotion,
       directoryKey,
       linkedDirectories,
       workMode,
@@ -9088,6 +11845,7 @@ export class DesktopBackendRegistry {
       worktreeBase,
       requiredWorkMode,
       stackWorktree,
+      factoryCheckout,
       parentThreadId,
       parentThreadBackend,
       parentThreadInstanceId,
@@ -9100,6 +11858,7 @@ export class DesktopBackendRegistry {
       pendingStart: _pendingStart,
       ...request
     } = params;
+    const useAgentToolsMcp = backend === "codex" && this.resolveCodexAgentToolsMcpFn();
     const skillProfile = backend === "codex" && codexSkillProfileId
       ? getDesktopSettingsService().readModelsConfig().codex?.skillProfiles?.find(({ id }) => id === codexSkillProfileId)
       : undefined;
@@ -9125,8 +11884,9 @@ export class DesktopBackendRegistry {
     let resolvedLinkedDirectories = linkedDirectories;
     let effectiveWorkMode = workMode;
     if (workMode === "worktree" && request.cwd?.trim()) {
+      pending?.stage("worktree");
       const preparedWorkspace =
-        await (stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
+        await (factoryCheckout?.workspace ?? stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
           backend,
           branchName,
           directoryKind: "directory",
@@ -9137,6 +11897,7 @@ export class DesktopBackendRegistry {
           ...(worktreeBase ? { worktreeBase } : {}),
         }));
       resources.setWorkspaceRollback(preparedWorkspace.rollback);
+      pending?.stage("worktree", preparedWorkspace.workMode === "worktree" ? "end" : "skip");
       cwd = preparedWorkspace.cwd;
       effectiveWorkMode = preparedWorkspace.workMode;
       resolvedLinkedDirectories =
@@ -9171,6 +11932,7 @@ export class DesktopBackendRegistry {
           });
       } catch (error) {
         if (error instanceof CodexEnvironmentStartupError) {
+          pending?.stage("setup", "fail");
           codexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -9182,6 +11944,7 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    pending?.stage("provider");
 
     const acpAgent = isAcpBackendId(backend)
       ? this.acpBackend.getInstalledAgent(backend)
@@ -9216,6 +11979,9 @@ export class DesktopBackendRegistry {
       })
         ? "full-access"
         : executionMode;
+    if (rejectExecutionModePromotion && effectiveExecutionMode !== executionMode) {
+      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
+    }
     const modeSettings = executionModeSettings(effectiveExecutionMode);
     const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
       backend,
@@ -9225,13 +11991,21 @@ export class DesktopBackendRegistry {
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
       : undefined;
-    const tokenMiserEnabled = backend === "codex"
+    const legacyTokenMiserEnabled = backend === "codex"
       && this.resolveTokenMiserEnabledForOverride(tokenMiserOverride);
-    const runtimePreparation = resources.track(tokenMiserEnabled ? this.prepareTokenMiserRuntime() : Promise.resolve());
-    const agentToolCatalogs = resolveAgentToolCatalogs({
+    const tokenMiserEnabled = backend === "codex"
+      && this.resolveCodexTokenMiserEnabledForOverride(tokenMiserOverride);
+    const runtimePreparation = resources.track(tokenMiserEnabled
+      ? listingDiagnostics.trace("workflow", { query: "runtime-preparation" }, () => this.prepareTokenMiserRuntime())
+      : Promise.resolve());
+    const agentToolCatalogs = useAgentToolsMcp ? [] : resolveAgentToolCatalogs({
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      assignedAgentHandler: this.assignedAgents?.handle,
+      workflowHandler: this.workflowHandler,
+      scriptHandler: this.scriptHandler,
+      scriptSdk: this.scriptSdk,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
       mcpConnectionHandler: async (request) =>
@@ -9240,6 +12014,7 @@ export class DesktopBackendRegistry {
       messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
       taskMonitorHandler: async (request) =>
         await this.handleAgentTaskMonitorRequest(request),
+      promptTemplateOwner: this.promptTemplateOwner,
       threadInspectionHandler: this.threadInspectionHandler,
       forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
       forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -9250,10 +12025,17 @@ export class DesktopBackendRegistry {
       // advertised three retrieval tools into every turn of an operator who
       // never enabled the feature.
       ...(tokenMiserEnabled ? { tokenMiserStore: this.tokenMiserStore, tokenMiserFocused: this.tokenMiserService?.focused } : {}),
+      boundedCommandCapture: backend === "codex" && this.boundedCommandsEnabled(tokenMiserOverride) ? this.boundedCommandCapture : undefined,
       starMapHandler: this.starMapHandler,
       threadTodoHandler: this.threadTodoHandler,
+      fileOutlineTool: this.fileOutlineTool,
+      terminalOutputHandler: this.terminalOutputHandler,
+      routingTools: this.routingTools,
+      embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
+      factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
+      researchDecisionsReady: await this.isResearchDecisionsReady(),
       checkoutHandler: this.checkoutHandler,
       checkoutMode: this.resourceCheckoutToolMode(),
     });
@@ -9261,25 +12043,38 @@ export class DesktopBackendRegistry {
       backend === "codex" && this.resolvePdfAnalysisEnabledFn()
         ? this.registerPdfMcpClient({})
         : Promise.resolve(undefined));
-    const deferAcpConnections = backend === "acp:antigravity";
+    const agentToolsMcpPreparation = resources.registerConnections(useAgentToolsMcp
+      ? this.registerCodexAgentToolsMcp({ tokenMiserEnabled }).then((registration) => [{
+          ...registration,
+          revoke: () => registration.revokeUnbound?.(),
+        }])
+      : Promise.resolve([]));
+    const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
-      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
+      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
-    const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
-      ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
-      : Promise.resolve(undefined));
+    const hasAuthFailedInheritedCodexServers = backend === "codex"
+      && this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    const inventoryPreparation = resources.track(
+      backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited || hasAuthFailedInheritedCodexServers)
+        ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
+        : Promise.resolve(undefined),
+    );
+    const startEagerTools = request.agent?.name === VOICE_MANAGER_AGENT_NAME
+      ? VOICE_MANAGER_EAGER_TOOLS
+      : undefined;
     const resolvedDynamicTools =
-      backend === "codex"
-        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs), this.resolveCodexToolDiscoveryFn())
+      backend === "codex" && !useAgentToolsMcp
+        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs), startEagerTools)
         : undefined;
     // Custom MCP servers can report READY without Codex exposing their tools
     // to the model. Keep the dynamic PDF surface as the compatible fallback.
     const dynamicTools = resolvedDynamicTools?.length
       ? resolvedDynamicTools
       : undefined;
-    const [pdfMcpRegistration, preparedMcpRegistrations, inheritedCodexMcpServerNames] = await joinConcurrent([
-      pdfMcpPreparation, connectionPreparation, inventoryPreparation, runtimePreparation,
+    const [pdfMcpRegistration, preparedMcpRegistrations, inheritedCodexMcpServerNames, [agentToolsMcpRegistration]] = await joinConcurrent([
+      pdfMcpPreparation, connectionPreparation, inventoryPreparation, agentToolsMcpPreparation, runtimePreparation,
     ]);
     const pdfMcpConfig = pdfMcpRegistration
       ? buildCodexPdfMcpConfig(pdfMcpRegistration)
@@ -9287,26 +12082,36 @@ export class DesktopBackendRegistry {
     if (isolateFromInherited && inheritedCodexMcpServerNames === undefined) {
       throw codexMcpIsolationUnavailableError();
     }
+    const extraDisabledServerNames = backend === "codex"
+      ? await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+          connectionIds: preparedMcpRegistrations.map(({ server }) => server.name),
+          inheritedNames: inheritedCodexMcpServerNames,
+          cwd,
+          isolateFromInherited,
+        })
+      : undefined;
     const connectionMcpConfig = buildCodexConnectionMcpConfig(
       preparedMcpRegistrations,
       inheritedCodexMcpServerNames,
-      { isolateFromInherited },
+      { isolateFromInherited, extraDisabledServerNames },
     );
     const tokenMiserConfig = client
       ? await this.buildSupportedCodexTokenMiserConfig({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
+          automaticEnabled: tokenMiserEnabled,
         })
       : undefined;
     const pwrdrvrTokenMiser = client
       ? await this.buildSupportedPwrdrvrTokenMiserActivation({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
         })
       : undefined;
     const codexThreadConfig = mergeCodexThreadConfigs(
       pdfMcpConfig,
       connectionMcpConfig,
+      agentToolsMcpRegistration ? buildCodexAgentToolsMcpConfig(agentToolsMcpRegistration) : undefined,
       tokenMiserConfig,
     );
     const toAcpMcpRegistration = (registrations: typeof preparedMcpRegistrations): AcpMcpServerRegistration | undefined =>
@@ -9323,7 +12128,7 @@ export class DesktopBackendRegistry {
       // A gateway session keeps the selection without opening native grants.
       ? async () => {
           mcpConnectionRegistrations = await resources.registerConnections(
-            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend),
+            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true),
           );
           return toAcpMcpRegistration(mcpConnectionRegistrations);
         }
@@ -9343,6 +12148,9 @@ export class DesktopBackendRegistry {
     backendRegistryLog.info("startThread", {
       backend,
       cwd,
+      ...(params.pendingStart ? { startId: params.pendingStart.startId } : {}),
+      requestedWorkMode: workMode ?? null,
+      ...(effectiveWorkMode !== undefined ? { resolvedWorkMode: effectiveWorkMode } : {}),
       executionMode,
       model: modelSettings.model ?? null,
       reasoningEffort: modelSettings.reasoningEffort ?? null,
@@ -9374,6 +12182,10 @@ export class DesktopBackendRegistry {
       providers: {
         claude: async () => await this.claudeBackend.startThread({ cwd: cwd!, executionMode: effectiveExecutionMode, model: modelSettings.model, linkedDirectories: resolvedLinkedDirectories }),
         acp: async () => {
+          const shellEnvironment = setupVariablesForAgent(
+            codexEnvironmentRuntime,
+            this.resolvePassSetupVariablesToAgentsFn(),
+          );
           const started = await this.startAcpSession({
             backend: backend as AcpBackendId,
             cwd,
@@ -9387,15 +12199,15 @@ export class DesktopBackendRegistry {
               : {}),
             acpRuntime,
             reasoningEffort: modelSettings.reasoningEffort,
+            ...(shellEnvironment ? { shellEnvironment } : {}),
             mcpRegistration: acpMcpRegistration,
           });
           // Less than asked when the session lacked the native Yolo.
           metadata.executionMode = started.executionMode;
           return started;
         },
-        codex: async () => await (
-            client ?? this.getClient(backend, effectiveExecutionMode)
-          ).startThread({
+        codex: () => listingDiagnostics.trace("workflow", { query: "provider-thread-start" }, () =>
+          (client ?? this.getClient(backend, effectiveExecutionMode)).startThread({
             ...request,
             ...modelSettings,
             cwd,
@@ -9418,7 +12230,7 @@ export class DesktopBackendRegistry {
                 }
               : {}),
             dynamicTools,
-          }),
+          })),
       },
       withWorkspaceWrite: async (submit) => await this.withArchiveWorkspaceWrite(
         [cwd ?? "", ...(resolvedLinkedDirectories ?? []).map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
@@ -9427,10 +12239,11 @@ export class DesktopBackendRegistry {
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
+        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
+        this.pendingCreationPlacement.add(pendingThreadKey);
         // Before the thread can reach a list, so its starting row hands over.
         await pending?.land(threadId, codexEnvironmentStartupFailure);
         const startedAt = Date.now();
-        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
         gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
         this.pendingStartedThreads.set(
           pendingThreadKey,
@@ -9466,6 +12279,7 @@ export class DesktopBackendRegistry {
       },
       markPlaceholder: (identity) => { this.threadNaming.markSystemPlaceholder(identity); },
       recordWorktreeOwner: async (identity) => {
+        factoryCheckout?.bind(identity.backend === "codex" ? identity.threadId : buildThreadUrl(identity));
         if (stackWorktree && identity.backend === "codex" && cwd) {
           await this.gitDirectoryService.recordCodexWorktreeOwnerThread({ ...identity, worktreePath: cwd, preserveExisting: true });
         } else {
@@ -9478,7 +12292,10 @@ export class DesktopBackendRegistry {
           await this.overlayStore.setThreadExecutionMode({
             ...identity, executionMode: effectiveExecutionMode,
             ...(codexSkillProfile ? { codexSkillProfile } : {}),
+            ...(useAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+            ...(dynamicTools ? { codexCapabilityToolNames: codexCapabilityToolNames(dynamicTools, startEagerTools) } : {}),
           });
+          if (dynamicTools) this.rememberCodexCheckoutTools(identity.threadId, checkoutDeclarations(dynamicTools));
           metadata.codexSkillProfile = codexSkillProfile;
         } catch (error) {
           if (codexSkillProfile) {
@@ -9550,6 +12367,9 @@ export class DesktopBackendRegistry {
    * through.
    */
   private async assertThreadNotLocked(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    this.assertOrdinaryThread(backend, threadId);
+    const moving = this.threadMoveHolds.get(buildThreadIdentityKey(backend, threadId));
+    if (moving) throw new Error(threadMovingRefusalMessage(moving.machine));
     const lock = await this.readThreadLock(backend, threadId);
     if (lock) {
       throw new Error(threadLockRefusalMessage(lock));
@@ -9638,6 +12458,32 @@ export class DesktopBackendRegistry {
     return (await this.overlayStore.getThreadOverlayState({ backend, threadId }))?.lock;
   }
 
+  /** Bulk-move holds: thread key to the hold, newest first wins. */
+  private readonly threadMoveHolds = new Map<string, { machine: string }>();
+
+  /**
+   * Refuses new turns on a thread a bulk move has summarized, until its
+   * transfer settles, with "This thread is moving to {machine}." Work held by
+   * the refusal (queued messages, scheduled actions) resumes on release; a
+   * thread that moved is locked by then and stays held by its lock.
+   */
+  holdThreadForMove(params: { backend: AppServerBackendKind; threadId: string; machine: string }): () => void {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    const hold = { machine: params.machine };
+    this.threadMoveHolds.set(key, hold);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.threadMoveHolds.get(key) !== hold) return;
+      this.threadMoveHolds.delete(key);
+      void this.threadTurnQueue.releaseHold({ backend: params.backend, threadId: params.threadId }, isThreadLockRefusal)
+        .catch((error: unknown) => backendRegistryLog.warn("move hold release could not resume the queue", {
+          backend: params.backend, threadId: params.threadId, error: String(error),
+        }));
+    };
+  }
+
   private assertThreadNotHandingOff(backend: AppServerBackendKind, threadId: string): void {
     this.threadArchiveCoordinator.cancelAutomaticArchive(backend, threadId);
     if (this.threadWorkspaceService.threadHandoffReservationRecords.has(buildThreadIdentityKey(backend, threadId))) {
@@ -9645,8 +12491,12 @@ export class DesktopBackendRegistry {
     }
   }
 
-  withThreadHandoff<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    return this.threadWorkspaceService.withThreadHandoff(threadId, work);
+  withThreadHandoff<T>(threadId: string, work: () => Promise<T>, backend: AppServerBackendKind = "codex"): Promise<T> {
+    return this.threadWorkspaceService.withThreadHandoff(threadId, work, backend);
+  }
+
+  resolveHandoffSourceCwd(backend: AppServerBackendKind, threadId: string): Promise<string | undefined> {
+    return this.threadWorkspaceService.resolveHandoffSourceCwd(backend, threadId);
   }
 
   allocateHandoffWorktreePath(repositoryPath: string): Promise<string> {
@@ -9657,14 +12507,48 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.exportThreadForHandoff(threadId);
   }
 
+  async syncThreadAdditionalDirectories(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    directories: readonly LinkedDirectorySummary[];
+  }): Promise<void> {
+    if (!isAcpBackendId(params.backend)) {
+      return;
+    }
+    const paths = params.directories
+      .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+      .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+    await this.acpBackend.syncSessionAdditionalDirectories(
+      params.backend,
+      params.threadId,
+      paths,
+    );
+  }
+
   async forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse> {
     this.assertNotBootstrap("forkThread");
     this.assertThreadOwnership();
     const backend = request.backend ?? "codex";
-    if (backend !== "codex" && backend !== "claude") {
-      throw new Error("Thread forking is supported by the Codex and Claude backends.");
+    this.assertOrdinaryThread(backend, request.sourceThreadId);
+    if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
+      throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
+    }
+    // Refuse a turn boundary the backend cannot honour here, before a
+    // worktree or setup scripts run, rather than fork the whole thread. ACP
+    // `session/fork` takes none; a Codex App Server before 0.144 has no
+    // `lastTurnId` (the client still refuses it if this summary is stale).
+    if (request.lastTurnId?.trim() || request.beforeTurnId?.trim()) {
+      if (isAcpBackendId(backend)) {
+        throw new Error("This agent can fork only from its latest reply.");
+      }
+      if (
+        backend === "codex"
+        && this.codexBackendSummary?.capabilities.threadForkFromTurn?.scope === "latest-turn"
+      ) {
+        throw new Error("This Codex version cannot fork from an earlier turn. Update Codex to fork from here.");
+      }
     }
 
     return await this.withPendingThreadStart(
@@ -9676,7 +12560,7 @@ export class DesktopBackendRegistry {
 
   private async forkThreadPrepared(
     request: BackendRegistryForkThreadRequest,
-    backend: "codex" | "claude",
+    backend: AppServerBackendKind,
     pending?: PendingThreadStartReporter,
   ): Promise<ForkThreadResponse> {
     const executionMode = request.executionMode ?? "default";
@@ -9693,6 +12577,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.sourceThreadId,
     });
+    if (request.workMode === "worktree" && !request.importedWorktree) pending?.stage("worktree");
     // Imported worktrees already contain verified index and working-file state.
     // Their caller owns cleanup after retiring any partially created thread.
     const preparedWorkspace = request.importedWorktree
@@ -9721,6 +12606,7 @@ export class DesktopBackendRegistry {
       );
     }
     request.onPreparedWorkspaceRollback?.(preparedWorkspace.rollback);
+    pending?.stage("worktree", "end");
     const cwd = directoryKind === "workspace" && !preparedWorkspace.cwd
       ? await this.createScratchProjectDirectory()
       : preparedWorkspace.cwd;
@@ -9734,9 +12620,25 @@ export class DesktopBackendRegistry {
         : buildLocalLinkedDirectory(cwd);
     let result: { threadId: string };
     let pdfMcpRegistration: AgentToolMcpRegistration | undefined;
+    let agentToolsMcpRegistration: AgentToolMcpRegistration | undefined;
     let forkedCodexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let codexEnvironmentStartupFailure: CodexEnvironmentStartupFailure | undefined;
+    const normalizedForkPrimaryCwd = cwd?.trim()
+      ? (process.platform === "win32" ? path.resolve(cwd.trim()).toLowerCase() : path.resolve(cwd.trim()))
+      : undefined;
+    const inheritedAcpExtraLinkedDirectories = isAcpBackendId(backend)
+      ? (sourceOverlay?.extraLinkedDirectories ?? []).filter((directory) => {
+          const candidatePath = (linkedDirectoryWorktreePath(directory) ?? directory.path)?.trim();
+          if (!candidatePath) {
+            return false;
+          }
+          const resolved = path.resolve(candidatePath);
+          const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+          return key !== normalizedForkPrimaryCwd;
+        })
+      : [];
     if (backend === "claude") {
+      pending?.stage("provider");
       // Claude copies the history and forks its session at the first message.
       try {
         result = await this.withArchiveWorkspaceWrite([cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)], async () => await this.claudeBackend.forkThread({
@@ -9744,10 +12646,34 @@ export class DesktopBackendRegistry {
           cwd: cwd!,
           model: modelSettings.model,
           executionMode,
+          ...(request.lastTurnId?.trim() ? { lastTurnId: request.lastTurnId.trim() } : {}),
+          ...(request.beforeTurnId?.trim() ? { beforeTurnId: request.beforeTurnId.trim() } : {}),
           linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
             linkedDirectories.map(normalizeLinkedDirectoryKind),
           ),
         }));
+      } catch (error) {
+        await preparedWorkspace.rollback?.();
+        request.onPreparedWorkspaceRollback?.(undefined);
+        throw error;
+      }
+    } else if (isAcpBackendId(backend)) {
+      pending?.stage("provider");
+      try {
+        const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
+          .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+          .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+        const forked = await this.withArchiveWorkspaceWrite(
+          [cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
+          async () => await this.acpBackend.forkSession({
+            backend,
+            sourceThreadId: request.sourceThreadId,
+            ...(cwd ? { cwd } : {}),
+            ...(sourceExtraDirs.length > 0 ? { additionalDirectories: sourceExtraDirs } : {}),
+            executionMode,
+          }),
+        );
+        result = { threadId: forked.sessionId };
       } catch (error) {
         await preparedWorkspace.rollback?.();
         request.onPreparedWorkspaceRollback?.(undefined);
@@ -9759,6 +12685,9 @@ export class DesktopBackendRegistry {
         if (!client.forkThread) {
           throw new Error("Selected backend does not support thread/fork.");
         }
+        if (request.cyberAccessProgram !== undefined && !client.updateThreadMetadata) {
+          throw new Error("This Codex version cannot save Daybreak settings on a fork.");
+        }
         const sourceHasPdfMcpToolCatalog = this.hasPdfMcpToolCatalog(sourceOverlay);
         pdfMcpRegistration =
           sourceHasPdfMcpToolCatalog && this.resolvePdfAnalysisEnabledFn()
@@ -9769,7 +12698,10 @@ export class DesktopBackendRegistry {
             ? buildCodexPdfMcpConfig(pdfMcpRegistration)
             : buildCodexPdfMcpDisabledConfig()
           : undefined;
-        const tokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+        const legacyTokenMiserEnabled = this.resolveTokenMiserEnabledForOverride(
+          sourceOverlay?.tokenMiserEnabled,
+        );
+        const tokenMiserEnabled = this.resolveCodexTokenMiserEnabledForOverride(
           sourceOverlay?.tokenMiserEnabled,
         );
         if (tokenMiserEnabled) {
@@ -9777,13 +12709,9 @@ export class DesktopBackendRegistry {
         }
         const tokenMiserConfig = await this.buildSupportedCodexTokenMiserConfig({
           client,
-          enabled: tokenMiserEnabled,
+          enabled: legacyTokenMiserEnabled,
+          automaticEnabled: tokenMiserEnabled,
         });
-        const codexThreadConfig = mergeCodexThreadConfigs(
-          pdfMcpConfig,
-          tokenMiserConfig,
-        );
-
         try {
           const sourceRuntime = directoryKind === "workspace"
             ? undefined
@@ -9811,6 +12739,7 @@ export class DesktopBackendRegistry {
           if (!(error instanceof CodexEnvironmentStartupError)) {
             throw error;
           }
+          pending?.stage("setup", "fail");
           forkedCodexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -9818,8 +12747,29 @@ export class DesktopBackendRegistry {
             worktreeCleanupAvailable: preparedWorkspace.workMode === "worktree",
           };
         }
+        pending?.stage("provider");
+        if (sourceOverlay?.codexAgentToolsMcp) {
+          agentToolsMcpRegistration = await this.registerCodexAgentToolsMcp({ tokenMiserEnabled });
+        }
+        const codexThreadConfig = mergeCodexThreadConfigs(
+          pdfMcpConfig,
+          agentToolsMcpRegistration ? buildCodexAgentToolsMcpConfig(agentToolsMcpRegistration) : undefined,
+          tokenMiserConfig,
+        );
         result = await this.withArchiveWorkspaceWrite([cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)], async () => await this.forkCodexThreadWithPendingStart(client, {
           threadId: request.sourceThreadId,
+          ...(request.lastTurnId?.trim()
+            ? { lastTurnId: request.lastTurnId.trim() }
+            : {}),
+          ...(request.beforeTurnId?.trim()
+            ? { beforeTurnId: request.beforeTurnId.trim() }
+            : {}),
+          ...(request.modelProvider?.trim()
+            ? { modelProvider: request.modelProvider.trim() }
+            : {}),
+          ...(request.deferGoalContinuation === true
+            ? { deferGoalContinuation: true }
+            : {}),
           ...(request.sourceThreadPath?.trim()
             ? { path: request.sourceThreadPath.trim() }
             : {}),
@@ -9832,19 +12782,29 @@ export class DesktopBackendRegistry {
           skillExclusions: sourceOverlay?.codexSkillProfile?.hiddenSkills,
           ...(codexThreadConfig ? { config: codexThreadConfig } : {}),
         }, pending, codexEnvironmentStartupFailure));
+        if (request.cyberAccessProgram !== undefined) {
+          await client.updateThreadMetadata!({
+            threadId: result.threadId,
+            daybreakEnabled: isDaybreak(request.cyberAccessProgram),
+          });
+        }
         pdfMcpRegistration?.bindThread(result.threadId);
+        agentToolsMcpRegistration?.bindThread(result.threadId);
       } catch (error) {
+        agentToolsMcpRegistration?.revokeUnbound?.();
         await preparedWorkspace.rollback?.();
         request.onPreparedWorkspaceRollback?.(undefined);
         throw error;
       }
     }
-    if (backend === "claude") await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
+    this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
     try {
       const forkedAt = Date.now();
       gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
-      this.pendingStartedThreads.set(buildThreadIdentityKey(backend, result.threadId), {
+      this.pendingStartedThreads.set(pendingThreadKey, {
         id: result.threadId,
         source: backend,
         title: "Forked thread",
@@ -9858,7 +12818,7 @@ export class DesktopBackendRegistry {
           ? { codexEnvironmentRuntime: forkedCodexEnvironmentRuntime }
           : {}),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
-          linkedDirectories.map(normalizeLinkedDirectoryKind),
+          [...linkedDirectories, ...inheritedAcpExtraLinkedDirectories].map(normalizeLinkedDirectoryKind),
         ),
         gitBranch,
       });
@@ -9884,6 +12844,13 @@ export class DesktopBackendRegistry {
           gitBranch,
         });
       }
+      for (const extraDirectory of inheritedAcpExtraLinkedDirectories) {
+        await this.overlayStore.addLinkedDirectory({
+          backend,
+          threadId: result.threadId,
+          directory: normalizeLinkedDirectoryKind(extraDirectory),
+        });
+      }
 
       await this.overlayStore.setThreadExecutionMode({
         backend,
@@ -9892,6 +12859,7 @@ export class DesktopBackendRegistry {
         ...(backend === "codex" && sourceOverlay?.codexSkillProfile
           ? { codexSkillProfile: sourceOverlay.codexSkillProfile }
           : {}),
+        ...(agentToolsMcpRegistration ? { codexAgentToolsMcp: true } : {}),
       });
       if (backend === "codex" && sourceOverlay?.tokenMiserEnabled !== undefined) {
         await this.overlayStore.setThreadTokenMiser({
@@ -9922,6 +12890,7 @@ export class DesktopBackendRegistry {
         modelSettings.reasoningEffort !== undefined ||
         modelSettings.serviceTier !== undefined ||
         modelSettings.fastMode !== undefined ||
+        modelSettings.cyberAccessProgram !== undefined ||
         currentMigration !== undefined
       ) {
         await this.overlayStore.setThreadModelSettings({
@@ -9980,7 +12949,8 @@ export class DesktopBackendRegistry {
       });
       this.invalidateThreadListCache(backend, true, result.threadId, cwd ? [cwd] : []);
     } catch (error) {
-      this.pendingStartedThreads.delete(buildThreadIdentityKey(backend, result.threadId));
+      this.pendingCreationPlacement.delete(pendingThreadKey);
+      this.pendingStartedThreads.delete(pendingThreadKey);
       await preparedWorkspace.rollback?.();
       request.onPreparedWorkspaceRollback?.(undefined);
       throw error;
@@ -10046,6 +13016,7 @@ export class DesktopBackendRegistry {
   private async admitThreadAttachments<T>(
     params: ThreadAssetOwner & { input: AppServerTurnInputItem[] },
     admit: (input: AppServerTurnInputItem[], onAdmission: () => void) => Promise<T>,
+    guard?: ThreadGoalAdmissionGuard<T>,
   ): Promise<T> {
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const { submission } = await this.threadAttachmentAdmissionLocks.run(key, async () => {
@@ -10053,12 +13024,14 @@ export class DesktopBackendRegistry {
       let onAdmission!: () => void;
       const admitted = new Promise<void>((resolve) => { onAdmission = resolve; });
       let submission!: Promise<T>;
-      await this.withGoalGate(params, "message", async () => {
+      const canSubmit = await this.withGoalGate(params, "message", async () => {
         submission = admit(input, onAdmission);
         // A rejected admission also releases the next sender's reservation.
         void submission.then(onAdmission, onAdmission);
         await admitted;
-      });
+        return true;
+      }, guard && { canAdmit: guard.canAdmit, refused: false });
+      if (!canSubmit && guard) return { submission: Promise.resolve(guard.refused) };
       return { submission };
     });
     return await submission;
@@ -10073,10 +13046,11 @@ export class DesktopBackendRegistry {
     identity: { backend: AppServerBackendKind; threadId: string },
     gate: ThreadGoalGate,
     commit: () => Promise<T>,
+    guard?: ThreadGoalAdmissionGuard<T>,
   ): Promise<T> {
     return identity.backend === "codex"
-      ? await this.threadGoals.withGate(identity.threadId, gate, commit)
-      : await commit();
+      ? await this.threadGoals.withGate(identity.threadId, gate, commit, guard)
+      : guard && !await guard.canAdmit() ? guard.refused : await commit();
   }
 
   async pauseGoalsAfterTurnControlRevocation(): Promise<void> {
@@ -10099,19 +13073,23 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
     delivery?: "new_turn";
+    boundedStart?: BoundedDurableTurnStart;
+    factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult> {
     if (!params.messageOrigin?.reviewAutoFix) return await this.admitTurnSubmission(params, turnInputSource);
     // Claim the review handoff before any asynchronous validation. An idle
@@ -10130,14 +13108,42 @@ export class DesktopBackendRegistry {
     queueIndex?: number,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    if (params.messageOrigin?.systemReason !== "turn-recovery") {
+      this.onTurnRecoveryOperatorActivity?.({
+        backend: params.backend,
+        threadId: params.threadId,
+      });
+    }
+    if (
+      (params.origin === "automation" && !params.messageOrigin?.operatorApproved)
+      || params.boundedStart !== undefined
+      || params.factoryBuilderIsolation !== undefined
+    ) {
+      const callerOrigin =
+        params.boundedStart !== undefined || params.factoryBuilderIsolation !== undefined
+          ? "factory"
+          : "automation";
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin,
+      });
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertAgentMessageWithinThreadAccess(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
     await this.assertThreadNotLocked(params.backend, params.threadId);
     this.assertThreadNotHandingOff(params.backend, params.threadId);
     // A hibernated checkout starts coming back now; the send queues behind it.
-    await this.threadArchiveCoordinator.wakeHibernatedCheckout(params);
-    const { origin = "manual", queueEntryId, delivery, ...entry } = params;
+    if (!params.boundedStart) await this.threadArchiveCoordinator.wakeHibernatedCheckout(params);
+    const { origin = "manual", queueEntryId, delivery, boundedStart, factoryBuilderIsolation, ...entry } = params;
+    if ((boundedStart !== undefined || factoryBuilderIsolation !== undefined)
+        && (!boundedStart || factoryBuilderIsolation !== FACTORY_BUILDER_ISOLATION || !queueEntryId
+          || origin !== "manual" || entry.executionMode !== "auto" || entry.approvalPolicy !== "never"
+          || entry.sandbox !== "workspace-write" || entry.messageOrigin || entry.model || entry.collaborationMode
+          || entry.reviewFix || entry.automationRunId
+          || entry.input.length !== 1 || entry.input[0]?.type !== "text")) {
+      throw new DurableTurnRequestError("request_start_refused");
+    }
     const hasTurnSettings = [
       entry.executionMode,
       entry.approvalPolicy,
@@ -10146,19 +13152,94 @@ export class DesktopBackendRegistry {
       entry.collaborationMode,
       entry.serviceTier,
       entry.reasoningEffort,
+      entry.reasoningSummary,
       entry.fastMode,
     ].some((value) => value !== undefined);
-    return await this.admitThreadAttachments(entry, (input, onAdmission) => {
+    return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
       if (entry.backend === "codex") this.threadGoals.assertActivationPending(entry.threadId, queueEntryId);
       const prepared = { ...entry, input, ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource };
+      if (boundedStart !== undefined) {
+        if (!await this.matchesFactoryBuilderBounds(entry, boundedStart)) {
+          throw new DurableTurnRequestError("request_start_refused");
+        }
+        if (!queueEntryId || this.factoryBuilderStarts.has(entry.threadId) || !this.threadTurnQueue.canStartImmediately(entry)) {
+          throw new DurableTurnRequestError("request_start_refused");
+        }
+        const builder = { entryId: queueEntryId, bounds: boundedStart, providerMayHaveStarted: false };
+        this.factoryBuilderStarts.set(entry.threadId, builder);
+        try {
+          const started = await this.threadTurnQueue.submitIfIdle(prepared, { onAdmission });
+          if (started.status === "busy") throw new DurableTurnRequestError("request_start_refused");
+          return started;
+        } catch (error) {
+          // A transport failure can leave a live provider turn behind. Keep
+          // denying until that turn ends or the provider proves replacement.
+          if (!builder.providerMayHaveStarted && this.factoryBuilderStarts.get(entry.threadId) === builder) {
+            this.factoryBuilderStarts.delete(entry.threadId);
+          }
+          throw error;
+        }
+      }
       // Agent messages, monitor results and PwrAgent's own wakes join the
       // running turn, or start one when the thread is idle, and share that
       // delivery with whatever waits beside them. An operator's or a
       // messaging app's send keeps its own turn.
-      return isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings
+      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings && !entry.reviewFix
         ? this.threadTurnQueue.submitSteer(prepared, { onAdmission })
-        : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex });
+        : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
+      if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
+        await this.unsnoozeThreadAndAncestorsOnOperatorReply(entry.backend, entry.threadId);
+      }
+      if (result.status === "queued" && entry.messageOrigin?.kind === "agent") {
+        const { position, sendPosition, queueBlocker } = this.threadTurnQueue.queueReceipt(result.entry, result.position);
+        return { ...result, position: position ?? result.position, sendPosition, queueBlocker };
+      }
+      return result;
     });
+  }
+
+  private async matchesFactoryBuilderBounds(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    bounds: BoundedDurableTurnStart,
+  ): Promise<boolean> {
+    const initial = this.getCachedThreadSummary(identity);
+    if (initial?.linkedDirectories.length !== 1 || initial.linkedDirectories[0]?.worktreePath !== bounds.worktreePath
+        || !await this.isFactoryBuilderPrepared(identity, initial)
+        || !await matchesFactoryOrigin(bounds.worktreePath, bounds.repository)) return false;
+    const thread = this.getCachedThreadSummary(identity);
+    const worktree = thread?.linkedDirectories.length === 1 ? thread.linkedDirectories[0] : undefined;
+    return Date.now() < bounds.before && thread?.archivedAt === undefined && !thread?.workspaceMissing && !thread?.workspaceHibernated
+      && worktree?.kind === "worktree" && worktree.worktreeOwnership !== "external" && worktree.worktreePath === bounds.worktreePath
+      && !this.codexRuntimeSupervisor.backgroundTerminalRecords.has(identity.threadId)
+      && !this.codexRuntimeSupervisor.liveToolItemRecords.has(identity.threadId)
+      && this.liveSubAgentMonitorIds("codex", identity.threadId).length === 0;
+  }
+
+  async isFactoryBuilderPrepared(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    thread: Pick<NavigationThreadSummary, "source" | "id" | "linkedDirectories" | "prs" | "prAutoDispatchEnabled" | "prAutoDispatchActive" | "prAutoDispatchPending"> | undefined,
+  ): Promise<boolean> {
+    const policy = getOwnerHostServices().runtimePolicy;
+    if (identity.backend !== "codex" || !policy?.factoryBuilderWorkspaceRoot || policy.agentNetworkByMode?.auto !== false
+        || policy.codexOpenAiProviderEnabled !== true || policy.sandboxByMode.auto !== "workspace-write"
+        || policy.executionModes.includes("full-access") || thread?.source !== "codex" || thread.id !== identity.threadId
+        || thread.prs?.length || thread.prAutoDispatchEnabled || thread.prAutoDispatchActive || thread.prAutoDispatchPending) return false;
+    const worktree = thread.linkedDirectories.length === 1 ? thread.linkedDirectories[0] : undefined;
+    if (worktree?.kind !== "worktree" || !worktree.worktreePath) return false;
+    const relative = path.relative(policy.factoryBuilderWorkspaceRoot, canonicalOutpostPath(worktree.worktreePath));
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+    const overlay = await this.overlayStore.getThreadOverlayState(identity);
+    return overlay?.mcpProviderServersEnabled === false && !overlay.mcpConnectionIds?.length
+      && !overlay.prs?.length && !overlay.prAutoDispatchEnabled && !overlay.prAutoDispatchPending && !overlay.codexEnvironmentRuntime
+      && !overlay.queuedAgentChange
+      && !codexProviderIdOfModel(overlay.model)
+      && !this.codexClient.modelProviderForThread?.(identity.threadId)
+      && !this.threadGoals.hasActiveWork(identity.threadId)
+      && !getAutomationStorage().hasNonDeletedThreadAutomation(identity);
+  }
+
+  private isFactoryBuilderCall(backend: AppServerBackendKind, call: { threadId: string }): boolean {
+    return backend === "codex" && this.factoryBuilderStarts.has(call.threadId);
   }
 
   /**
@@ -10173,11 +13254,19 @@ export class DesktopBackendRegistry {
     input: AppServerTurnInputItem[];
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    this.onTurnRecoveryOperatorActivity?.({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertThreadNotLocked(params.backend, params.threadId);
     this.assertThreadNotHandingOff(params.backend, params.threadId);
-    return await this.admitThreadAttachments(params, (input, onAdmission) =>
+    const result = await this.admitThreadAttachments(params, (input, onAdmission) =>
       this.threadTurnQueue.submitSteer({ ...params, input, origin: "manual", turnInputSource }, { onAdmission }));
+    if (turnInputSource === "desktop" || turnInputSource === "federation") {
+      await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
+    }
+    return result;
   }
 
   async submitHeldTurn(params: {
@@ -10185,17 +13274,20 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     holdReason: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
+    reviewFix?: boolean;
     /** Names the entry in the queue and Waiting for, in place of its text. */
     title?: string;
   }, turnInputSource?: TurnInputSource): Promise<Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>> {
@@ -10798,13 +13890,26 @@ export class DesktopBackendRegistry {
     return results.filter(Boolean).length;
   }
 
-  /** Resolves once none of these turns is running, or at the deadline. */
+  /**
+   * Resolves once the thread has no registered turn, or at the deadline. A
+   * handoff waits on this for a turn to wrap up or for its summary turn.
+   */
+  async waitForThreadTurnsToEnd(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    timeoutMs: number,
+  ): Promise<"ended" | "deadline"> {
+    return await this.waitForQuietRestartTurns([{ ...thread, turnId: "" }], timeoutMs);
+  }
+
+  /** Resolves once no targeted thread has a registered turn, or at the deadline. */
   async waitForQuietRestartTurns(
     targets: readonly QuietRestartTarget[],
     timeoutMs: number,
   ): Promise<"ended" | "deadline"> {
-    const running = () => targets.some((target) =>
-      this.getActiveTurnForThread(target)?.turnId === target.turnId);
+    // A target names one turn to steer. Its thread can have other live turns.
+    // Match the unregister notification's lifetime: Codex retains execution
+    // metadata past unregister while it delivers the terminal event.
+    const running = () => targets.some((target) => this.context.turnState.hasRegisteredTurnForThread(target));
     if (!running()) return "ended";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
@@ -11016,11 +14121,12 @@ export class DesktopBackendRegistry {
 
   /** The queued messages a quiet restart carries, in the order they wait. */
   private restartQueuedSnapshot(): StoredRestartContinuation[] {
-    // The scheduler recovers lock holds unless the operator separately
-    // paused the entry. The checkpoint owns that explicit pause.
+    // The scheduler owns held actions and can rebuild them on Retry. An
+    // explicitly paused row belongs to this checkpoint instead.
     return this.threadTurnQueue.getAllQueuedEntries()
       .filter((entry) => !isGoalActivationEntry(entry.id) && !entry.restartContinuation && !entry.projectHold
-        && !(!entry.paused && entry.holdReason && isThreadLockRefusal(entry.holdReason)
+        && !(!entry.paused && entry.holdReason
+          && (isThreadLockRefusal(entry.holdReason) || entry.holdReason === QUOTA_HOLD_REASON)
           && scheduledActionIdFromTurnQueueEntry(entry.id)))
       .map((entry, position) => {
         const verification = this.durableRestartContinuations.get(entry.id)?.upgradeVerification;
@@ -11166,7 +14272,13 @@ export class DesktopBackendRegistry {
     reviewAutoFixHandoff?: boolean;
   }): Promise<JoinedSubmissionResult> {
     this.assertThreadNotHandingOff(params.backend, params.threadId);
-    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, ...entry } = params;
+    if (params.origin === "automation" && !params.messageOrigin?.operatorApproved) {
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin: "automation",
+      });
+    }
+    const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, stillCurrent, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
     const overlay = await this.overlayStore.getThreadOverlayState({ backend: params.backend, threadId: params.threadId });
@@ -11187,10 +14299,20 @@ export class DesktopBackendRegistry {
     ) {
       return { status: "busy" };
     }
+    const passesAdmission = async () => await canAdmit?.() !== false && !isArchived();
+    const guard = canAdmit && entry.backend === "codex" && entry.messageOrigin?.prAutomation?.kind === "auto-fix"
+      ? { canAdmit: passesAdmission, refused: { status: "busy" } as const }
+      : undefined;
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
-        if (await canAdmit?.() === false || isArchived()) return { status: "busy" };
+        if (join && (canAdmit || stillCurrent)) {
+          return this.threadTurnQueue.submitSteer({ ...entry, input, origin }, {
+            onAdmission,
+            guard: { prepare: passesAdmission, current: () => !isArchived() && stillCurrent?.() !== false },
+          });
+        }
+        if (!guard && !await passesAdmission()) return { status: "busy" };
         return join
           ? this.threadTurnQueue.submitSteer({ ...entry, input, origin }, { onAdmission })
           : this.threadTurnQueue.submitIfIdle({
@@ -11201,7 +14323,7 @@ export class DesktopBackendRegistry {
             onAdmission,
             ...(handoff ? { bypassWaitingQueue: true, ignoreDispatchSuspensionCount: 1 } : {}),
           });
-      });
+      }, guard);
     } catch (error) {
       // Turn preparation yields after the queue's idle check. If a backend
       // notification claimed the thread meanwhile, preserve the busy result
@@ -11209,6 +14331,10 @@ export class DesktopBackendRegistry {
       if (error instanceof ThreadAlreadyActiveError || error instanceof CodexThreadBusyBeforeStartError) return { status: "busy" };
       throw error;
     }
+  }
+
+  hasQueuedTurn(request: ReadQueuedTurnRequest): boolean {
+    return this.threadTurnQueue.hasQueuedEntry(request);
   }
 
   async readQueuedTurn(
@@ -11358,7 +14484,7 @@ export class DesktopBackendRegistry {
             displayText: queuedTurnDisplayText(current.input),
             ...(current.title ? { title: current.title } : {}),
             manualReleaseRequired: current.manualReleaseRequired === true,
-            ...queuedTurnPauseParams(current),
+            ...queuedTurnDispatchParams(current),
             ...(current.holdReason ? { errorMessage: current.holdReason } : {}),
           },
         },
@@ -11386,6 +14512,10 @@ export class DesktopBackendRegistry {
     } : undefined;
     const entry = this.threadTurnQueue.getAllQueuedEntries().find((candidate) => candidate.id === entryId);
     if (entry?.delivery === "queued-steer" && entry.manualReleaseRequired && this.getActiveTurnForThread(entry)) {
+      const initialHead = this.threadTurnQueue.getQueuedEntries(entry).find((candidate) => !candidate.paused);
+      if (initialHead?.id === entryId && this.isActiveTurnCompacting(initialHead)) {
+        return { queueEntryId: entryId, disposition: "busy" };
+      }
       const supportsSteering = entry.backend === "acp:antigravity"
         ? this.acpBackend.supportsActiveAntigravitySteering(entry.threadId)
         : (await this.listBackends({ includeUnavailable: true })).backends
@@ -11393,7 +14523,7 @@ export class DesktopBackendRegistry {
       // The queue's live-owner check is optimistic. Confirm provider support
       // before Retry clears review holds, then recheck the live FIFO after IO.
       const head = this.threadTurnQueue.getQueuedEntries(entry).find((candidate) => !candidate.paused);
-      if (!supportsSteering && head?.id === entryId
+      if (head?.id === entryId && (!supportsSteering || this.isActiveTurnCompacting(head))
         && head.manualReleaseRequired && this.getActiveTurnForThread(head)) {
         return { queueEntryId: entryId, disposition: "busy" };
       }
@@ -11462,14 +14592,26 @@ export class DesktopBackendRegistry {
       sandbox: entry.sandbox,
       messageOrigin: request.messageOrigin,
     });
-    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(request.queueEntryId, input, sender, request.messageOrigin);
+    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(
+      request.queueEntryId, input, sender, request.messageOrigin,
+      (replacement) => {
+        const saved = this.durableRestartContinuations.get(entry.id);
+        if (saved?.kind !== "queued" || !this.restartContinuationStore) return;
+        // Old checkpoints without a position sort by creation time.
+        const next = storedRestartQueuedEntry(replacement, saved.queued?.position);
+        if (saved.queued?.position === undefined) next.createdAt = saved.createdAt;
+        this.restartContinuationStore.replaceQueued(this.runtimeInstanceId, entry.id, next);
+        this.durableRestartContinuations.delete(entry.id);
+        this.durableRestartContinuations.set(next.id, next);
+      },
+    );
     if (!updated) throw new Error("The sender's queued message is no longer waiting.");
     return {
       backend: updated.backend,
       threadId: updated.threadId,
       turnId: updated.id,
       queueStatus: "queued",
-      queueEntryId: updated.id,
+      ...this.threadTurnQueue.queueReceipt(updated),
     };
   }
 
@@ -11501,7 +14643,7 @@ export class DesktopBackendRegistry {
           inputUpdated: true,
           displayText: queuedTurnDisplayText(entry.input),
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -11575,7 +14717,7 @@ export class DesktopBackendRegistry {
           displayText: queuedTurnDisplayText(entry.input),
           title,
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -11687,33 +14829,54 @@ export class DesktopBackendRegistry {
     if (review) {
       return { ...params, turnId: review.turnId };
     }
-    if (params.backend === "codex") {
-      for (const key of this.context.turnState.executionKeys()) {
-        const parsed = parseThreadTurnKeyBody(key);
-        if (
-          parsed?.threadId === params.threadId &&
-          !parsed.turnId.startsWith("pending:")
-        ) {
-          return {
-            backend: params.backend,
-            threadId: parsed.threadId,
-            turnId: parsed.turnId,
-          };
-        }
-      }
-      return undefined;
-    }
+    const turnId = this.context.turnState.activeTurnIdForThread(params);
+    return turnId === undefined ? undefined : { backend: params.backend, threadId: params.threadId, turnId };
+  }
 
-    for (const key of this.context.turnState.registeredTurnKeys()) {
-      const parsed = parseActiveTurnKey(key);
-      if (
-        parsed?.backend === params.backend &&
-        parsed.threadId === params.threadId
-      ) {
-        return parsed;
-      }
+  isActiveTurnCompacting(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean {
+    const active = this.getActiveTurnForThread(params);
+    if (!active) return false;
+    if (this.threadTurnQueue.isRunningCompaction(params)) return true;
+    if (isAcpBackendId(params.backend) && this.acpBackend.isActiveTurnCompacting(params.backend, params.threadId)) {
+      return true;
     }
-    return undefined;
+    if (
+      params.backend === "claude"
+      && (
+        this.pendingClaudeCompactions.has(params.threadId)
+        || this.inFlightClaudeCompactionStarts.has(params.threadId)
+        || this.claudeBackend.isSessionCompacting?.(params.threadId) === true
+        || this.activeClaudeCompactionTurns.get(params.threadId) === active.turnId
+      )
+    ) {
+      return true;
+    }
+    if (
+      params.backend === "codex"
+      && (
+        this.context.turnState.retryOperation(params.threadId)?.kind === "compact"
+        || this.rejectedCodexCompactTurns.get(params.threadId) === active.turnId
+        || active.turnId.startsWith("compact:")
+        || active.turnId.startsWith("pending:compact:")
+      )
+    ) {
+      return true;
+    }
+    const autoCompaction = this.readThreadAutoCompaction?.(params.backend, params.threadId);
+    if (!autoCompaction) return false;
+    if (autoCompaction.phase === "steering") {
+      return autoCompaction.turnId === undefined || autoCompaction.turnId === active.turnId;
+    }
+    if (autoCompaction.phase === "starting") {
+      return true;
+    }
+    if (autoCompaction.phase === "compacting") {
+      return autoCompaction.turnId !== undefined && autoCompaction.turnId === active.turnId;
+    }
+    return false;
   }
 
   isThreadTurnOccupied(params: {
@@ -11721,6 +14884,155 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): boolean {
     return this.threadHasActiveTurn(params.threadId, params.backend);
+  }
+
+  /**
+   * Why an operator's, Agent's or peer's archive is held back from this
+   * thread now, on the signals that make its row working, as Settle is: a
+   * live turn, a running sub-agent or Claude background task, or a queued
+   * send. Its sub-threads are archived, or ungrouped, on their own.
+   */
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    if (this.threadHasActiveTurn(params.threadId, params.backend)
+      || (this.getInProgressThreadSnapshot().subAgentThreadKeys?.includes(key) ?? false)
+      || (params.backend === "claude" && this.claudeBackend.backgroundTaskThreadIds().includes(params.threadId))) return "running";
+    return this.threadTurnQueue.getQueuedEntries(params).length > 0 ? "queued" : undefined;
+  }
+
+  /**
+   * Why Settle must wait, by this owner's own records: a live turn (where an
+   * approval or question also waits) or a queued send. Settle never stops
+   * or cancels either.
+   */
+  threadSettleBusy(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "running" | "queued" | undefined {
+    if (this.threadHasActiveTurn(params.threadId, params.backend)) return "running";
+    if (this.threadTurnQueue.getQueuedEntries(params).length > 0) return "queued";
+    return undefined;
+  }
+
+  /**
+   * Release the thread's idle session after Settle. The next turn can resume
+   * the thread. Check again here because work can arrive after Settle commits.
+   */
+  async releaseSettledThreadSession({ backend, threadId }: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<void> {
+    const ref = { backend, threadId };
+    const isBusy = () => this.closed
+      || this.shutdownRequested
+      || this.threadSettleBusy(ref) !== undefined
+      || this.threadTurnQueue.hasDispatchInFlight(ref)
+      || this.getPendingRequestForThread(ref) !== undefined;
+    try {
+      if (backend === "codex") {
+        await this.codexRuntimeSupervisor.releaseCodexThreadNow(threadId, isBusy);
+      } else if (isAcpBackendId(backend)) {
+        await this.acpBackend.closeSettledSession(backend, threadId, isBusy, async () =>
+          (await this.overlayStore.getThreadOverlayState(ref))?.settledAt !== undefined);
+      } else if (backend === "claude" && !isBusy()) {
+        this.claudeBackend.releaseIdleSession(threadId);
+      }
+    } catch (error) {
+      backendRegistryLog.warn("settled thread session release failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Revoke active messaging bindings and pending intents for a settled thread,
+   * mirroring archive cleanup without caching permanent completion (a settled
+   * thread can later be unsettled, rebound, and settled again).
+   */
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThread(params);
+  }
+
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThreads(threads, federationTarget);
+  }
+
+  /**
+   * Any turn start returns a settled thread to its project's sidebar, whoever
+   * starts it. Because settlement is per thread, unsettling the working thread
+   * alone brings it into Attention and Unpinned without pulling its finished
+   * settled parent or siblings out of Settled.
+   */
+  async unsettleThreadAndAncestors(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    try {
+      const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+      if (overlay?.settledAt === undefined) return;
+      const changed = this.overlayStore.setThreadsSettled({
+        threads: [{ backend, threadId }],
+        settled: false,
+        at: Date.now(),
+      });
+      if (!changed.length) return;
+      await this.publishLocalEvent({ backend, notification: {
+        method: "thread/settled/updated",
+        params: { threadId },
+      } });
+    } catch (error) {
+      backendRegistryLog.warn("unsettling a working thread failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Only an operator reply un-snoozes a snoozed thread early. Agent turns,
+   * approvals, questions, automations, and messaging deliveries leave Snooze
+   * intact. Clears active snooze on the thread and any actively snoozed
+   * ancestors in one commit; writes nothing if not actively snoozed.
+   */
+  async unsnoozeThreadAndAncestorsOnOperatorReply(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    try {
+      const now = Date.now();
+      const snoozed: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+      const seen = new Set<string>();
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = { backend, threadId };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const overlay = await this.overlayStore.getThreadOverlayState(current);
+        if (overlay?.snoozedUntil !== undefined && overlay.snoozedUntil > now) {
+          snoozed.push(current);
+        }
+        current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+          ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+          : undefined;
+      }
+      if (!snoozed.length) return;
+      const changed = this.overlayStore.setThreadsSnoozed({ threads: snoozed, snoozedUntil: undefined, at: now });
+      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
+        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
+        await this.publishLocalEvent({
+          backend: changedBackend,
+          notification: {
+            method: "thread/snooze/updated",
+            params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
+          },
+        });
+      }
+    } catch (error) {
+      backendRegistryLog.warn("unsnoozing thread on operator reply failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private getPendingTurnForThread(params: {
@@ -12028,6 +15340,67 @@ export class DesktopBackendRegistry {
       : "render_initial_pages";
   }
 
+  private async registerCodexAgentToolsMcp(params: {
+    threadId?: string;
+    tokenMiserEnabled: boolean;
+    federationPlacementOnly?: true;
+    checkoutBridge?: AgentToolMcpClientContext["checkoutBridge"];
+  }): Promise<AgentToolMcpRegistration> {
+    if (!this.agentToolMcpServer) {
+      throw new Error("PwrAgent tools via MCP are unavailable on this instance.");
+    }
+    return await this.agentToolMcpServer.registerClient({ backend: "codex", ...params });
+  }
+
+  /** Stock Codex can keep both a frozen native namespace and a cached MCP listing.
+   * Only reload a resumable session that needs additional tools. The saved transport stays fixed. */
+  private async codexCheckoutRefresh(
+    threadId: string,
+    overlay: ThreadOverlayState | undefined,
+    fullRegistration: AgentToolMcpRegistration | undefined,
+    placement: boolean,
+  ) {
+    if (!this.checkoutHandler || !this.agentToolMcpServer || (!fullRegistration && !overlay?.codexCapabilityToolNames)
+      || this.subAgentMonitorService.isTaskMonitorThread({ backend: "codex", threadId })) return;
+    const mode = this.resourceCheckoutToolMode({ backend: "codex", threadId });
+    if (mode === "hidden") return;
+    const needed = RESOURCE_CHECKOUT_TOOL_NAMES.filter(name => isAgentToolAdvertisedLocally(name)
+      && (mode === "enabled" || name === "resource_checkout_status" || name === "resource_checkout_action"));
+    if (!needed.length) return;
+    if (fullRegistration) {
+      const listed = fullRegistration.readListedCheckoutTools?.();
+      return { reload: listed !== undefined && needed.some(name => !listed.includes(name)) };
+    }
+    // Pre-upgrade overlays omitted checkout names even if they were delivered.
+    // An additive, restricted registration also covers that ambiguous case.
+    if (needed.every(name => overlay?.codexCapabilityToolNames?.includes(name))) return;
+    const registration = await this.registerCodexAgentToolsMcp({
+      threadId, tokenMiserEnabled: false, checkoutBridge: placement ? "checkouts_and_placement" : "checkouts",
+    });
+    const listed = registration.readListedCheckoutTools?.();
+    return { registration, reload: needed.some(name => !listed?.includes(name)), tools: needed };
+  }
+
+  private async buildCodexAgentToolsMcpConfigForThread(
+    threadId: string,
+    tokenMiserEnabled: boolean,
+  ) {
+    return buildCodexAgentToolsMcpConfig(await this.registerCodexAgentToolsMcp({ threadId, tokenMiserEnabled }));
+  }
+
+  private async resolveCodexAgentToolsMcpResumeConfig(
+    threadId: string,
+    config: CodexThreadStartParams["config"],
+  ): Promise<CodexThreadStartParams["config"]> {
+    if (readRecord(config?.mcp_servers)?.[PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME]) return config;
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+    if (!overlay?.codexAgentToolsMcp) return config;
+    const ownedMcp = await this.buildCodexAgentToolsMcpConfigForThread(
+      threadId, this.resolveCodexTokenMiserEnabledForOverride(overlay.tokenMiserEnabled),
+    );
+    return mergeCodexThreadConfigs(config, ownedMcp);
+  }
+
   private async registerPdfMcpClient(params: {
     threadId?: string;
   }): Promise<AgentToolMcpRegistration | undefined> {
@@ -12065,27 +15438,52 @@ export class DesktopBackendRegistry {
     }
   }
 
+  codexThreadProvider(threadId: string) {
+    return this.codexClient.modelProviderForThread?.(threadId);
+  }
+
+  async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0], source: "agent" | "automation") {
+    try {
+      return await this.startTurn(params, source);
+    } catch (error) {
+      if (error instanceof ThreadAlreadyActiveError || error instanceof CodexThreadBusyBeforeStartError) return "busy" as const;
+      throw error;
+    }
+  }
+
   async startTurn(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
-  }, turnInputSource?: TurnInputSource): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+  }, turnInputSource?: TurnInputSource): Promise<StartTurnResponse> {
     this.assertThreadOwnership();
+    if (params.routing && this.turnRouting?.hasSelection?.(params.routing)) {
+      if (params.backend === "codex") await this.threadModelSettings.observeCodexThreadProvider(params.threadId);
+      const settings = await this.turnRouting.refreshSelection(params.routing, params.backend, params.threadId, {
+        projectKey: this.routingProjectKey(params),
+        providerId: params.backend === "codex" ? this.codexThreadProvider(params.threadId) : undefined,
+      });
+      params = { ...params, ...settings };
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
-    const result = await this.startTurnNow({ ...params, turnInputSource });
+    const result = await this.startDirectTurn({ ...params, turnInputSource });
     await this.publishIncomingWork({ ...params, threadId: result.threadId }, result.turnId);
-    return result;
+    const turnError = this.getTurnError(params.backend, result.threadId, result.turnId);
+    return turnError ? { ...result, turnError } : result;
   }
 
   private async publishIncomingWork(params: {
@@ -12111,20 +15509,32 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private async startDirectTurn(params: Parameters<DesktopBackendRegistry["startTurnNow"]>[0]): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    return await withDirectTurnStart(this.threadTurnQueue, params, () => this.startTurnNow(params));
+  }
+
+  private routingProjectKey(identity: { backend: AppServerBackendKind; threadId: string }) {
+    const directory = this.getCachedThreadSummary(identity)?.linkedDirectories?.[0];
+    return directory && `directory:${directory.path}`;
+  }
+
   private async startTurnNow(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     turnInputSource?: TurnInputSource;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -12161,15 +15571,28 @@ export class DesktopBackendRegistry {
       // again. Add the notice at its inner, actual admission boundary.
       // Never prepend stack notices to a `/compact` command: ACP and Claude
       // agents only trigger compaction when `/compact` is the leading text.
-      const notices =
+      const admitNotices =
         params.isCompactCommand !== true
         && !acpCompactTurn
-        && this.tokenMiserServerCapabilitiesForTurn.getStore()
-          ? this.correspondenceStore.pendingStackNotices(params)
-          : [];
-      const result = await this.startTurnWithoutHandoff(notices.length ? {
-        ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
-      } : params);
+        && !this.isFactoryBuilderCall(params.backend, params)
+        && this.tokenMiserServerCapabilitiesForTurn.getStore();
+      const completions = admitNotices ? this.correspondenceStore.pendingWorkflowNotices(params) : [];
+      const notices = admitNotices ? this.correspondenceStore.pendingStackNotices(params) : [];
+      const request = notices.length || completions.length ? {
+        ...params, input: [...[...completions, ...notices].map(({ text }) => ({ type: "text" as const, text })), ...params.input],
+      } : params;
+      const result = await this.startTurnWithoutHandoff(request);
+      this.turnRouting?.accepted(request, result);
+      for (const { id, text } of completions) {
+        try {
+          this.correspondenceStore.workflowNotice(params, id, undefined, Buffer.byteLength(text));
+        } catch (error) {
+          // Admission already succeeded. Prefer replaying a receipt to resending the turn.
+          backendRegistryLog.warn("Could not acknowledge workflow completion", {
+            threadId: params.threadId, id, error: String(error),
+          });
+        }
+      }
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }
@@ -12178,19 +15601,22 @@ export class DesktopBackendRegistry {
   }
 
   private async startTurnWithoutHandoff(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     turnInputSource?: TurnInputSource;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -12218,21 +15644,32 @@ export class DesktopBackendRegistry {
     }
     if (params.backend === "claude") {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
-      const modelSettings = await this.resolveModelSettings("claude", {
+      const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
         reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
-      const registrations = await this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds, params.threadId, params.backend);
+      const isClaudeTaskMonitor = Boolean(this.subAgentMonitorService.taskMonitorForThread(params));
+      const claudeExtraDirs = overlay?.extraLinkedDirectories?.map((directory) =>
+        directory.kind === "worktree" && directory.worktreePath ? directory.worktreePath : directory.path);
+      const claudeConnectionIds = isClaudeTaskMonitor
+        ? []
+        : await this.threadMcpConnections.filterClaudeDirectDuplicateConnections(
+            overlay?.mcpConnectionIds,
+            params.threadId,
+            claudeExtraDirs,
+          );
+      const registrations = await this.threadMcpConnections.registerMcpConnections(claudeConnectionIds, params.threadId, params.backend);
       let prepared!: Parameters<ClaudeBackend["startTurn"]>[0];
       return await this.threadStarts.startClaude({
         prepare: async () => {
           for (const registration of registrations) registration.bindThread(params.threadId);
           // As for ACP, PwrAgent's own tools are optional: a server that cannot
           // start must not block the operator's turn.
-          const owned = await this.claudeAgentToolMcpServer?.registerClient({ backend: "claude", threadId: params.threadId })
+          const owned = await this.agentToolMcpServer?.registerClient({ backend: "claude", threadId: params.threadId })
             .catch((error: unknown) => {
               backendRegistryLog.warn("agent_tool_mcp_start_failed", {
                 backend: "claude",
@@ -12248,15 +15685,25 @@ export class DesktopBackendRegistry {
             ? { type: "http" as const, url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }
             : { type: "stdio" as const, command: server.command, args: server.args, env: server.env }]));
           const instructions = providerDeliveredAgentInstructions(await this.getThreadAgentMetadata(params));
+          // A thread with PwrAgent's tools gets the skills that drive them. The
+          // orientation names them as loaded only when the plugin was written.
+          const skillPlugin = owned && !isClaudeTaskMonitor ? await this.claudeBackend.prepareSkillPlugin() : undefined;
+          const orientation = await owned?.readCapabilityOrientation?.({
+            skillDelivery: isClaudeTaskMonitor ? "none" : skillPlugin ? "native" : "listed",
+          });
           const messageOrigin = resolveThreadMessageOrigin(params);
+          const claudeCompactTurn = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input);
           prepared = {
             ...params, input, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort,
+            routedApiKeyId: "routedApiKeyId" in modelSettings && typeof modelSettings.routedApiKeyId === "string" ? modelSettings.routedApiKeyId : undefined,
+            ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
             executionMode: params.executionMode ?? overlay?.executionMode,
-            instructions,
+            instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
             ...(this.subAgentMonitorService.taskMonitorForThread(params) ? { strictMcpConfig: true } : {}),
+            ...(skillPlugin ? { skillPlugin } : {}),
             // PwrAgent's server lists tools by this member's containment.
             ...(owned ? { agentToolCatalogKey: localMemberRole() } : {}),
             ...(owned && !this.subAgentMonitorService.isTaskMonitorThread(params)
@@ -12277,10 +15724,35 @@ export class DesktopBackendRegistry {
           reviewFix: params.reviewFix, input: params.input,
         }),
         submit: async (onSessionClosed) => {
-          try { return await this.claudeBackend.startTurn({ ...prepared, onSessionClosed }); }
-          catch (error) {
+          const endedTurnIds = prepared.isCompactCommand ? new Set<string>() : undefined;
+          if (endedTurnIds) {
+            this.inFlightClaudeCompactionStarts.set(params.threadId, endedTurnIds);
+          }
+          let startedTurnId: string | undefined;
+          const handleSessionClosed = () => {
+            if (startedTurnId && this.activeClaudeCompactionTurns.get(params.threadId) === startedTurnId) {
+              this.activeClaudeCompactionTurns.delete(params.threadId);
+            }
+            onSessionClosed();
+          };
+          try {
+            const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed });
+            startedTurnId = started.turnId;
+            if (endedTurnIds) {
+              if (!endedTurnIds.has(started.turnId)) {
+                this.activeClaudeCompactionTurns.set(params.threadId, started.turnId);
+              }
+            } else {
+              this.activeClaudeCompactionTurns.delete(params.threadId);
+            }
+            return started;
+          } catch (error) {
             if (error instanceof ClaudeTurnActiveError) throw new ThreadAlreadyActiveError(error.message);
             throw error;
+          } finally {
+            if (endedTurnIds && this.inFlightClaudeCompactionStarts.get(params.threadId) === endedTurnIds) {
+              this.inFlightClaudeCompactionStarts.delete(params.threadId);
+            }
           }
         },
         bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
@@ -12320,15 +15792,43 @@ export class DesktopBackendRegistry {
       const legacyReviewContextEntryIds = acpCompactTurn
         ? []
         : overlay?.pendingManagedReviewContextEntryIds ?? [];
-      const modelSettings = await this.resolveModelSettings(params.backend, {
-        model: migrationApplied
-          ? overlay?.model
-          : params.model ?? overlay?.model,
+      const existingSession = this.acpBackend.getSession(params.backend, params.threadId);
+      const acpCapabilities =
+        this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+      const acpModelConfigOption = findAcpModelConfigOption(acpCapabilities);
+      const sessionModel =
+        (acpModelConfigOption
+          ? existingSession?.acpRuntime?.configValues?.[acpModelConfigOption.id]
+          : undefined)
+        ?? existingSession?.acpRuntime?.currentModelId
+        ?? existingSession?.acpRuntime?.configValues?.model;
+      const requestedModel = migrationApplied
+        ? overlay?.model
+        : params.model ?? overlay?.model ?? sessionModel;
+      const launchpadOptions = await this.getBackendLaunchpadOptions(
+        params.backend,
+        "thread-start-defaults",
+      );
+      const availableModels = launchpadOptions?.models ?? [];
+      if (
+        requestedModel !== undefined
+        && availableModels.length > 0
+        && !availableModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: availableModels.map((model) => model.id),
+        }));
+      }
+      const baseSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
+        model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
           : params.reasoningEffort ?? overlay?.reasoningEffort,
         reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const identity = { backend: params.backend, threadId: params.threadId };
       const reservationKey = buildTurnStartReservationKey(params.backend, params.threadId);
       let preparedPdfInput!: Awaited<ReturnType<typeof preparePdfTurnInput>>;
@@ -12420,7 +15920,10 @@ export class DesktopBackendRegistry {
           if (context !== promptContext) this.forgetPendingThreadMessageContext(context);
         },
         disposeOrigin: (origin) => this.dropStartingTurnOrigin(origin),
-        release: () => { this.reservedAcpStartThreadKeys.delete(reservationKey); },
+        release: () => {
+          this.reservedAcpStartThreadKeys.delete(reservationKey);
+          this.managedReviewService.scheduleDrainDeferredReviewStarts(identity);
+        },
         failed: (stage, error, turn) => backendRegistryLog.warn("acp_turn_start_finalization_failed", {
           ...identity, turnId: turn?.turnId, stage,
           error: error instanceof Error ? error.message : String(error),
@@ -12434,10 +15937,16 @@ export class DesktopBackendRegistry {
     let startReservation: object | undefined;
     let overlay: ThreadOverlayState | undefined;
     let turnParams!: ModelSettings;
+    let preferenceSettings: ModelSettings = {};
+    let dispatchCollaborationMode = params.collaborationMode;
     let cwd: string | undefined;
     let activeTurnMode: ThreadExecutionMode | undefined;
     let codexThreadConfig: CodexThreadStartParams["config"] | undefined;
+    let fullRegistration: AgentToolMcpRegistration | undefined;
+    let legacyTokenMiserEnabledForThread = false;
     let tokenMiserEnabledForThread = false;
+    const builderRun = params.backend === "codex" ? this.factoryBuilderStarts.get(params.threadId) : undefined;
+    const factoryBuilder = builderRun?.entryId === params.id ? builderRun : undefined;
     let codexStartObservation: { sequence: number; previous?: { sequence: number; status: AppServerThreadStatus } } | undefined;
     const { pendingTurnId: syntheticStartedTurnId, context: pendingMessageContextId } = await this.threadStarts.prepareCodex({
       threadId: params.threadId,
@@ -12447,6 +15956,8 @@ export class DesktopBackendRegistry {
           throw new ThreadAlreadyActiveError("A turn is already active for this thread.");
         }
         startReservation = this.context.turnState.reserveStart(params.threadId, "turn");
+        // A rejected admission and a subsequent unnamed response share this stand-in.
+        this.recentTurnErrors.delete(buildActiveTurnKey("codex", params.threadId, pendingTurnId));
         this.context.turnState.setCollaboration(
           { backend: "codex", threadId: params.threadId, turnId: pendingTurnId },
           params.collaborationMode?.mode ?? "default",
@@ -12461,21 +15972,40 @@ export class DesktopBackendRegistry {
           backend: params.backend,
           threadId: params.threadId,
         });
+        if (factoryBuilder) {
+          cwd = await this.resolveCodexTurnCwd(params.threadId, overlay);
+          if (cwd !== factoryBuilder.bounds.worktreePath
+              || !await this.isFactoryBuilderPrepared(params, this.getCachedThreadSummary(params))) {
+            throw new DurableTurnRequestError("request_start_refused");
+          }
+          const original = { model: overlay?.model, reasoningEffort: overlay?.reasoningEffort };
+          const routed = await this.turnRouting?.route({
+            ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" },
+          }, original, this.routingProjectKey(params), params);
+          turnParams = routed && routed !== original ? routed : {};
+          input = params.input;
+          pdfAttachments = [];
+          return;
+        }
         if (params.backend === "codex") {
-          tokenMiserEnabledForThread = this.resolveTokenMiserEnabledForOverride(
+          legacyTokenMiserEnabledForThread = this.resolveTokenMiserEnabledForOverride(
             overlay?.tokenMiserEnabled,
           );
+          tokenMiserEnabledForThread = this.resolveCodexTokenMiserEnabledForOverride(
+            overlay?.tokenMiserEnabled,
+          );
+        }
+        const turnModel = migrationApplied ? overlay?.model : params.model ?? overlay?.model;
+        if (isRetiredDaybreakAlias(turnModel ?? this.getCachedThreadSummary(params)?.model)) {
+          throw new Error("Replace this Daybreak alias with a named model and select Cyber access in the model picker.");
         }
         // Permission/agent changes above own the lifecycle boundary. Everything
         // here uses that resulting overlay; only input preparation needs the PDF
         // bridge result, and only config inventory needs the resolved cwd.
         const cwdPreparation =
           params.backend === "codex"
-            ? this.resolveThreadEnvironmentCwd(
-                params.backend,
-                params.threadId,
-                overlay,
-              )
+            ? this.resolveCodexTurnCwd(params.threadId, overlay, params.messageOrigin?.operatorApproved === true
+              && (Boolean(params.messageOrigin.threadTodo) || params.agentMessageOrigins?.some((origin) => origin.threadTodo) === true))
             : Promise.resolve(undefined);
         const runtimePreparation = tokenMiserEnabledForThread
           ? this.prepareTokenMiserRuntime()
@@ -12485,20 +16015,14 @@ export class DesktopBackendRegistry {
         const pdfPreparation = hasPdfMcpToolCatalog && this.resolvePdfAnalysisEnabledFn()
           ? this.registerPdfMcpClient({ threadId: params.threadId })
           : Promise.resolve(undefined);
+        const agentToolsMcpPreparation = overlay?.codexAgentToolsMcp
+          ? this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: tokenMiserEnabledForThread })
+          : Promise.resolve(undefined);
         // Re-read per turn so a mid-thread change to the selection or the
         // provider policy lands on the operator's next message.
-        const isolateFromInherited =
-          params.backend === "codex"
-          && overlay?.mcpProviderServersEnabled === false;
-        const connectionPreparation = (async () => {
-          if (params.backend !== "codex" || !(overlay?.mcpConnectionIds?.length || isolateFromInherited)) return undefined;
-          const [registrations, inheritedNames] = await joinConcurrent([
-            this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], params.threadId, params.backend),
-            cwdPreparation.then((resolvedCwd) => this.threadMcpConnections.readConfiguredCodexMcpServerNames(resolvedCwd)),
-          ]);
-          if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
-          return buildCodexConnectionMcpConfig(registrations, inheritedNames, { isolateFromInherited });
-        })();
+        const connectionPreparation = params.backend === "codex"
+          ? this.prepareCodexMcpConnections(params.threadId, overlay, cwdPreparation)
+          : Promise.resolve(undefined);
         const inputPreparation = listingDiagnostics.trace("workflow", { query: "input-preparation" }, async () => {
           const registration = await pdfPreparation;
           const preparedPdfInput = await preparePdfTurnInput({
@@ -12517,25 +16041,51 @@ export class DesktopBackendRegistry {
           ...(this.codexOpenAiProviderEnabled ? {} : {
             codexModelProviderId: this.codexClient.modelProviderForThread?.(params.threadId),
           }),
-          model: migrationApplied
-            ? overlay?.model
-            : params.model ?? overlay?.model,
+          model: turnModel,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
           serviceTier: params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
             : params.reasoningEffort ?? overlay?.reasoningEffort,
           fastMode: params.backend === "codex" ? params.fastMode ?? overlay?.fastMode : undefined,
         });
-        const [, connectionConfig, preparedInput, settings, resolvedCwd, pdfRegistration] = await joinConcurrent([
-          runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation,
+        const [, connectionConfig, preparedInput, settings, resolvedCwd, pdfRegistration, agentToolsRegistration] = await joinConcurrent([
+          runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
-        turnParams = settings;
+        preferenceSettings = settings;
+        const collaboration = params.collaborationMode?.settings;
+        const requested = collaboration ? {
+          ...settings, model: collaboration.model ?? settings.model,
+          reasoningEffort: collaboration.reasoningEffort ?? settings.reasoningEffort,
+        } : settings;
+        const routed = await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
+        turnParams = routed && routed !== requested ? routed : settings;
+        if (routed && routed !== requested && params.collaborationMode) {
+          dispatchCollaborationMode = {
+            ...params.collaborationMode,
+            settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
+          };
+        }
+        // Codex applies collaboration settings last, including any routed override.
+        const dispatchModel = dispatchCollaborationMode?.settings?.model?.trim() || turnParams.model?.trim();
+        if (isRetiredDaybreakAlias(dispatchModel)) {
+          throw new Error("Replace the Daybreak alias with a named model before starting this turn.");
+        }
+        if (turnParams.cyberAccessProgram !== undefined && dispatchModel !== settings.model) {
+          const options = await this.getBackendLaunchpadOptions(params.backend, "model-override-admission");
+          resolveModelSettingsFromOptions(params.backend, options, {
+            model: dispatchModel,
+            cyberAccessProgram: turnParams.cyberAccessProgram,
+          });
+        }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
+        fullRegistration = agentToolsRegistration;
         codexThreadConfig = mergeCodexThreadConfigs(
           hasPdfMcpToolCatalog ? (pdfRegistration ? buildCodexPdfMcpConfig(pdfRegistration) : buildCodexPdfMcpDisabledConfig()) : undefined,
           connectionConfig,
+          fullRegistration ? buildCodexAgentToolsMcpConfig(fullRegistration) : undefined,
         );
       },
       announce: (pendingTurnId) => {
@@ -12543,7 +16093,7 @@ export class DesktopBackendRegistry {
           previous: this.context.turnState.statusObservation(params.threadId) };
         return this.emit(buildTurnStartEvent(params, pendingTurnId), codexStartObservation.sequence);
       },
-      rememberInput: () => this.threadTitles.rememberPendingInput(params, input),
+      rememberInput: () => { if (!factoryBuilder) this.threadTitles.rememberPendingInput(params, input); },
       registerContext: () => this.registerPendingThreadMessageContext({
         backend: params.backend,
         input,
@@ -12564,7 +16114,7 @@ export class DesktopBackendRegistry {
       retire: (pendingTurnId) => this.retireCodexTurnStart(params, pendingTurnId, startReservation, codexStartObservation),
     });
     const retryableCodexTurnStart: CodexRetryableTurnStart | undefined =
-      params.backend === "codex" && !params.invalidIdRecoveryAttempted
+      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder
         ? {
             kind: "turn",
             turnId: syntheticStartedTurnId,
@@ -12573,6 +16123,7 @@ export class DesktopBackendRegistry {
               threadId: params.threadId,
               input: params.input,
               origin: params.origin,
+              routing: params.routing,
               turnInputSource: params.turnInputSource,
               reviewFix: params.reviewFix,
               executionMode: params.executionMode,
@@ -12582,7 +16133,9 @@ export class DesktopBackendRegistry {
               collaborationMode: params.collaborationMode,
               serviceTier: params.serviceTier,
               reasoningEffort: params.reasoningEffort,
+              reasoningSummary: params.reasoningSummary,
               fastMode: params.fastMode,
+              clientUserMessageId: params.clientUserMessageId,
               messageOrigin: params.messageOrigin,
               agentMessageOrigins: params.agentMessageOrigins,
               agentMessages: params.agentMessages,
@@ -12590,10 +16143,7 @@ export class DesktopBackendRegistry {
           }
         : undefined;
     if (retryableCodexTurnStart) {
-      this.context.turnState.assignRetry(
-        params.threadId,
-        retryableCodexTurnStart,
-      );
+      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart, this.codexMessageContextTurnSequence);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -12603,6 +16153,7 @@ export class DesktopBackendRegistry {
       reviewFix: params.reviewFix,
       input: params.input,
     });
+    let immediateFailure: Extract<AppServerNotification, { method: "turn/failed" }> | undefined;
     const submitted = await this.threadStarts.submitCodex({
       identity: params,
       pendingTurnId: syntheticStartedTurnId,
@@ -12612,12 +16163,26 @@ export class DesktopBackendRegistry {
           if (this.closed) {
             throw new Error("Desktop backend registry closed before turn start");
           }
+          if (factoryBuilder) {
+            if (!client.startFactoryBuilderTurn || !cwd) throw new DurableTurnRequestError("request_start_refused");
+            await this.assertThreadNotLocked(params.backend, params.threadId);
+            activeTurnMode = "auto";
+            return await client.startFactoryBuilderTurn({
+              threadId: params.threadId, cwd, input, permissionProfile: OUTPOST_PERMISSION_PROFILE_IDS["workspace-write"],
+              model: turnParams.model, reasoningEffort: turnParams.reasoningEffort, serviceTier: turnParams.serviceTier,
+              onBeforeStart: async () => {
+                factoryBuilder.providerMayHaveStarted = await this.matchesFactoryBuilderBounds(params, factoryBuilder.bounds);
+                return factoryBuilder.providerMayHaveStarted;
+              },
+            });
+          }
           const effectiveMode = params.executionMode ?? mode;
           const modeSettings = executionModeSettings(effectiveMode);
           const tokenMiserConfig =
             await this.buildSupportedCodexTokenMiserConfig({
               client,
-              enabled: tokenMiserEnabledForThread,
+              enabled: legacyTokenMiserEnabledForThread,
+              automaticEnabled: tokenMiserEnabledForThread,
             });
           const dynamicTools =
             await this.buildSupportedCodexDynamicToolsRefresh({
@@ -12625,31 +16190,71 @@ export class DesktopBackendRegistry {
               threadId: params.threadId,
               tokenMiserEnabled: tokenMiserEnabledForThread,
               turnId: syntheticStartedTurnId,
+              codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
+              messagingTurn: resolveTurnInputSource(params) === "messaging",
             });
+          const placement = dynamicTools === undefined && !overlay?.codexAgentToolsMcp
+            && !!overlay?.agent && !overlay.codexCapabilityToolNames?.includes(PWRAGENT_TOOL_SEARCH)
+            && !!this.federationHandler && !!this.agentToolMcpServer
+            && isAgentToolAdvertisedLocally("create_instance_thread") && resolveTurnInputSource(params) === "messaging";
+          const checkout = dynamicTools === undefined && !builderRun && !client.hasPendingFirstTurn?.(params.threadId)
+            ? await this.codexCheckoutRefresh(params.threadId, overlay, fullRegistration, placement)
+            : undefined;
+          const supplement = checkout?.registration ?? (placement
+            ? await this.registerCodexAgentToolsMcp({ threadId: params.threadId, tokenMiserEnabled: false, federationPlacementOnly: true })
+            : undefined);
           const pwrdrvrTokenMiser =
             await this.buildSupportedPwrdrvrTokenMiserActivation({
               client,
-              enabled: tokenMiserEnabledForThread,
+              enabled: legacyTokenMiserEnabledForThread,
             });
           const supportedCodexThreadConfig = mergeCodexThreadConfigs(
             codexThreadConfig,
             tokenMiserConfig,
+            supplement ? buildCodexAgentToolsMcpConfig(supplement) : undefined,
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
+          const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools, client);
+          if (!overlay?.codexAgentToolsMcp) {
+            const declared = dynamicTools ? checkoutDeclarations(dynamicTools) : frozenCheckoutDeclarations(overlay);
+            this.codexCheckoutDeclarations.set(buildActiveTurnKey("codex", params.threadId, syntheticStartedTurnId), declared);
+          }
+          const orientation = [
+            generalOrientation,
+            placement && "For work on another machine, call the PwrAgent MCP tools list_federation_instances, list_instance_projects and create_instance_thread. Report refusals in this thread.",
+            checkout?.tools && `For resource checkouts, look for the registered ${PWRAGENT_AGENT_TOOLS_MCP_SERVER_NAME} MCP tools ${checkout.tools.join(", ")}.`,
+          ].filter(Boolean).join(" ");
           const start = () => listingDiagnostics.trace("workflow", { query: "provider-turn-start" }, () => client.startTurn({
             threadId: params.threadId,
+            onTerminalResult: ({ threadId, turn }) => {
+              if (turn.status === "failed" && turn.error) {
+                immediateFailure = { method: "turn/failed", params: {
+                  threadId, turnId: turn.id, turn: { id: turn.id, status: "failed", error: turn.error },
+                } };
+              }
+            },
+            ...(builderRun ? { onFactoryBuilderConfigReplaced: () => {
+              if (this.factoryBuilderStarts.get(params.threadId) === builderRun) this.factoryBuilderStarts.delete(params.threadId);
+            } } : {}),
             ...delegatedTurnAttribution(params.messageOrigin,
               params.agentMessages?.map((message) => message.origin) ?? params.agentMessageOrigins),
             input,
             agentMemoryContext,
+            ...(orientation ? { additionalContext: { pwragent_capabilities: { kind: "application", value: orientation } } } : {}),
             ...(pendingMessageContextId ? {
               onInputTextPrepared: (text: string | undefined) => {
                 this.updatePendingThreadMessageText(pendingMessageContextId, text);
               },
             } : {}),
             ...(cwd ? { cwd } : {}),
-            collaborationMode: params.collaborationMode,
+            collaborationMode: dispatchCollaborationMode,
             ...turnParams,
+            ...(params.clientUserMessageId
+              ? { clientUserMessageId: params.clientUserMessageId }
+              : {}),
+            ...(params.reasoningSummary !== undefined
+              ? { reasoningSummary: params.reasoningSummary }
+              : {}),
             approvalPolicy: params.approvalPolicy ?? modeSettings.approvalPolicy,
             approvalsReviewer: modeSettings.approvalsReviewer,
             sandbox: ownerSandboxForMode(getOwnerHostServices().runtimePolicy, effectiveMode, params.sandbox, modeSettings.sandbox),
@@ -12662,6 +16267,9 @@ export class DesktopBackendRegistry {
             defaultModeRequestUserInput:
               this.resolveCodexDefaultModeRequestUserInputFn(),
             ...(dynamicTools !== undefined ? { dynamicTools } : {}),
+            ...(overlay?.codexAgentToolsMcp ? { requireThreadResume: true } : {}),
+            ...(placement ? { reloadThreadForMcpConfig: true }
+              : checkout?.reload ? { reloadThreadForMcpConfig: "if_supported" } : {}),
             ...(pwrdrvrTokenMiser !== undefined
               ? { pwrdrvrTokenMiser }
               : {}),
@@ -12675,15 +16283,22 @@ export class DesktopBackendRegistry {
         },
         params.executionMode,
       ),
-      activeTurns: () => [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
-        const active = parseActiveTurnKey(key);
-        return active ? [active] : [];
-      }),
+      activeTurns: () => {
+        if (retryableCodexTurnStart) {
+          const turnId = this.codexRuntimeSupervisor.codexTurnIdObservedDuringStart(retryableCodexTurnStart);
+          return turnId ? [{ backend: "codex", threadId: params.threadId, turnId }] : [];
+        }
+        return [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
+          const active = parseActiveTurnKey(key);
+          return active ? [active] : [];
+        });
+      },
       fail: async (error) => {
         this.dropStartingTurnOrigin(startingOrigin);
         await this.emit(buildTurnStartFailureEvent(params, syntheticStartedTurnId, error), codexStartObservation?.sequence);
       },
       retireFailed: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.discardCodexTurnResponse(retryableCodexTurnStart);
         this.retireCodexTurnStart(params, syntheticStartedTurnId, startReservation, codexStartObservation);
         this.forgetPendingThreadMessageContext(pendingMessageContextId);
       },
@@ -12708,13 +16323,15 @@ export class DesktopBackendRegistry {
     });
     if (submitted.kind === "recovered") return submitted.response;
     const result = submitted.turn;
-    const retryTerminalObserved = () => retryableCodexTurnStart
-      ? this.context.turnState.retryReceipt(retryableCodexTurnStart).terminalObserved ?? false : false;
-    if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
-    return await this.threadStarts.finalizeCodex({
-      identity: params, turn: result, settings: turnParams, executionMode: params.executionMode,
+    const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
+      && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
+    if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
+    const accepted = await this.threadStarts.finalizeCodex({
+      identity: params, turn: result, settings: preferenceSettings, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
-      bindRetry: () => { if (retryableCodexTurnStart) this.context.turnState.updateRetry(retryableCodexTurnStart, { turnId: result.turnId }); },
+      bindRetry: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+      },
       bindPdf: () => this.pdfAttachmentStore.bindTurn(
         { backend: params.backend, threadId: result.threadId, turnId: result.turnId }, pdfAttachments,
       ),
@@ -12746,7 +16363,19 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...turnParams,
+        // Compare at the write, including edits made while waiting for Codex.
+        expectedPreferences: {
+          modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
+          model: overlay?.model,
+          reasoningEffort: overlay?.reasoningEffort,
+          serviceTier: overlay?.serviceTier,
+          fastMode: overlay?.fastMode,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
+        },
+        model: preferenceSettings.model,
+        reasoningEffort: preferenceSettings.reasoningEffort,
+        serviceTier: preferenceSettings.serviceTier,
+        fastMode: preferenceSettings.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -12759,16 +16388,28 @@ export class DesktopBackendRegistry {
         turnId: result.turnId,
         input,
       }),
-      scheduleReplay: () => this.scheduleCompletedTurnFromReplay({
+      scheduleReplay: () => !immediateFailure && this.scheduleCompletedTurnFromReplay({
         backend: params.backend, threadId: result.threadId, turnId: result.turnId,
       }),
       forgetTitleInput: () => this.threadTitles.forgetPendingInput(params),
-      scheduleTitle: () => this.scheduleThreadTitleGeneration({ backend: params.backend, threadId: result.threadId, input }),
+      scheduleTitle: () => { if (!factoryBuilder) this.scheduleThreadTitleGeneration({ backend: params.backend, threadId: result.threadId, input }); },
       failed: (stage, error) => backendRegistryLog.warn("accepted_turn_finalization_failed", {
         backend: params.backend, threadId: result.threadId, turnId: result.turnId, stage,
         error: error instanceof Error ? error.message : String(error),
       }),
     });
+    // A terminal response is still an accepted turn. Deliver it after binding
+    // the real ID, unless the matching notification already settled it.
+    if (immediateFailure && immediateFailure.params.turnId === result.turnId
+      && !retryTerminalObserved() && !this.getTurnError("codex", result.threadId, result.turnId)) {
+      await this.clientHandlers("codex", this.codexClient).onNotification(immediateFailure).catch((error: unknown) => {
+        backendRegistryLog.warn("accepted_turn_finalization_failed", {
+          backend: params.backend, threadId: result.threadId, turnId: result.turnId, stage: "terminal",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return accepted;
   }
 
   private retireCodexTurnStart(params: { backend: AppServerBackendKind; threadId: string }, pendingTurnId: string, reserved: object | undefined,
@@ -12786,8 +16427,6 @@ export class DesktopBackendRegistry {
       // status/turn events have a newer sequence and remain authoritative.
       this.context.turnState.restoreObservation(params.threadId, observation.sequence, observation.previous);
     }
-    const observedStatus = this.context.turnState.statusObservation(params.threadId)?.status;
-    if (reserved && observedStatus) this.seedBackendCodexThreadStatus(params.threadId, observedStatus);
     this.threadTitles.forgetPendingInput(params);
   }
 
@@ -12955,6 +16594,8 @@ export class DesktopBackendRegistry {
       if (event.backend === "codex" && isPendingTurnId(notification.params.threadId, turnId)) {
         return event;
       }
+      // An incoming wake cannot acknowledge a staged operator message.
+      if (event.backend === "acp:grok" && isGrokWakePrompt(turnId)) return event;
       const pending = this.findPendingThreadMessageContext({
         backend: event.backend,
         threadId: notification.params.threadId,
@@ -13116,6 +16757,9 @@ export class DesktopBackendRegistry {
         backend: params.backend,
         threadId: params.threadId,
       });
+      // A partial answer is not proof of success after a terminal failure.
+      if (this.getTurnError(params.backend, params.threadId, params.turnId)
+        || replay.replay.entries.some((entry) => entry.turn?.id === params.turnId && entry.turn.status === "failed")) return;
       output = assistantOutputForTurn(replay.replay, params.turnId);
     } catch (error) {
       backendRegistryLog.warn("failed to read completed turn replay for local event", {
@@ -13127,6 +16771,23 @@ export class DesktopBackendRegistry {
     }
     if (output.length === 0) {
       return;
+    }
+    const activeTurn = this.getActiveTurnForThread({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    if (activeTurn && activeTurn.turnId !== params.turnId) {
+      return;
+    }
+    if (params.backend === "codex" && !activeTurn) {
+      const pendingTurnId = this.context.turnState.pendingStartedTurnId(params.threadId);
+      if (
+        this.threadHasActiveTurn(params.threadId, "codex")
+        || this.context.turnState.hasOtherRegisteredCodexTurn(params.threadId, params.turnId)
+        || (pendingTurnId !== undefined && pendingTurnId !== params.turnId)
+      ) {
+        return;
+      }
     }
 
     await this.emit({
@@ -13177,6 +16838,15 @@ export class DesktopBackendRegistry {
       .then(() => this.managedReviewService.startReview(params, trustedSnapshot, turnAttribution, antigravityAccess));
   }
 
+  async startPinnedManagedBranchReview(
+    threadId: string, pin: Parameters<ManagedReviewService["startPinnedManagedBranchReview"]>[1],
+  ): Promise<StartReviewResponse> {
+    if (!this.codexOpenAiProviderEnabled) {
+      await this.assertThreadCodexInferenceAvailable({ backend: "codex", threadId });
+    }
+    return this.managedReviewService.startPinnedManagedBranchReview(threadId, pin);
+  }
+
   submitReview(
     params: StartReviewRequest & {
       idempotencyKey?: string;
@@ -13220,6 +16890,30 @@ export class DesktopBackendRegistry {
         error: { code: PROJECT_PAUSED_ERROR_CODE, message: projectRefusal },
       };
     }
+    if (request.operation === "steer" && request.messageOrigin) {
+      const callerOrigin = resolveFederatedCallerOrigin(request.messageOrigin);
+      const evaluation = evaluateDesktopProviderAutomationPolicy({
+        provider: request.backend,
+        callerOrigin,
+      });
+      if (evaluation.decision === "require_human_dispatch") {
+        const message =
+          evaluation.reason
+          ?? formatProviderAutomationRestrictionReason({
+            provider: request.backend,
+          });
+        return {
+          ok: false,
+          backend: request.backend,
+          threadId: request.threadId,
+          requestId: request.requestId,
+          error: {
+            code: PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+            message,
+          },
+        };
+      }
+    }
     const requestKey = [
       request.backend,
       request.threadId,
@@ -13228,7 +16922,7 @@ export class DesktopBackendRegistry {
     const signature = createHash("sha256")
       .update(JSON.stringify({
         expectedTurnId: request.expectedTurnId ?? null,
-        input: request.input ?? [],
+        input: request.input?.map(turnControlInputIdentity) ?? [],
         messageOrigin: withoutTurnAttribution(request.messageOrigin) ?? null,
         operation: request.operation,
       }))
@@ -13394,6 +17088,7 @@ export class DesktopBackendRegistry {
             requestId: request.requestId,
             turnId: queued.entry.id,
             disposition: "queued",
+            ...this.threadTurnQueue.queueReceipt(queued.entry, queued.status === "queued" ? queued.position : undefined),
           };
         }
         const steered = await this.steerTurn(
@@ -13425,8 +17120,10 @@ export class DesktopBackendRegistry {
             steered.disposition === "queued" ? "queued" : "steered",
         };
       } catch (error) {
-        if (error instanceof ActiveTurnControlPreconditionError) {
-          return failure(error.code, error.message, {
+        if (error instanceof ActiveTurnControlPreconditionError || error instanceof GrokTurnTargetChanged) {
+          const code = error instanceof ActiveTurnControlPreconditionError ? error.code
+            : error.activeTurnId ? "stale_target" : "no_active_turn";
+          return failure(code, error.message, {
             ...(error.activeTurnId
               ? { activeTurnId: error.activeTurnId }
               : {}),
@@ -13442,7 +17139,7 @@ export class DesktopBackendRegistry {
         if (/unsupported|does not support/i.test(message)) {
           return failure("unsupported_capability", message);
         }
-        if (/no active turn/i.test(message)) {
+        if (/no active turn|\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)) {
           return failure("no_active_turn", message);
         }
         if (/active|expected turn|stale|in progress/i.test(message)) {
@@ -13468,13 +17165,13 @@ export class DesktopBackendRegistry {
     if (!isAcpBackendId(params.backend)) {
       throw new Error(`Backend ${params.backend} is not an ACP backend.`);
     }
-    const client = await this.acpBackend.getClientForSession(
-      params.backend,
-      params.threadId,
-    );
-    if (validateActiveTurn) {
+    using lease = params.backend === "acp:antigravity"
+      ? undefined
+      : await this.acpBackend.acquireClientForSession(params.backend, params.threadId);
+    if (validateActiveTurn || params.backend === "acp:antigravity") {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
+        if (!validateActiveTurn) return params;
         throw new ActiveTurnControlPreconditionError(
           "no_active_turn",
           `Thread ${params.threadId} has no active turn.`,
@@ -13491,8 +17188,15 @@ export class DesktopBackendRegistry {
     // Invoke cancel without an intervening await after the final active-turn
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
-    const cancellation = client.cancelSession(params.threadId);
-    await cancellation;
+    if (lease) {
+      if (params.backend === "acp:grok") await lease.client.cancelSession(params.threadId, params.turnId);
+      else await lease.client.cancelSession(params.threadId);
+    } else if (await this.acpBackend.cancelRunningSession(params.backend, params.threadId) === false) {
+      throw new Error("The process running this Antigravity turn has disconnected.");
+    }
+    // A native wake has no outstanding session/prompt. Its own correlated
+    // terminal acknowledges cancellation and releases queued sends.
+    if (params.backend === "acp:grok" && isGrokWakePrompt(params.turnId)) return params;
     await this.emit({
       backend: params.backend,
       notification: {
@@ -13500,6 +17204,7 @@ export class DesktopBackendRegistry {
         params: {
           threadId: params.threadId,
           turnId: params.turnId,
+          acpPromptSettling: true,
           turn: {
             id: params.turnId,
             status: "cancelled",
@@ -13511,8 +17216,8 @@ export class DesktopBackendRegistry {
     return params;
   }
 
-  private assertExpectedAcpSteerTurn(params: {
-    backend: AcpBackendId;
+  private assertExpectedSteerTurn(params: {
+    backend: AppServerBackendKind;
     threadId: string;
     expectedTurnId: string;
   }): void {
@@ -13545,9 +17250,11 @@ export class DesktopBackendRegistry {
     threadId: string;
     turnId: string;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
     this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
+    this.onTurnRecoveryOperatorActivity?.({ backend: params.backend, threadId: params.threadId });
     return await this.withGoalGate(params, "stop", () => this.threadInterruption.interruptTurn(params));
   }
 
@@ -13599,11 +17306,11 @@ export class DesktopBackendRegistry {
           async () => await this.interruptAcpTurn(target))
       : await this.interruptAcpTurn(target),
     interruptCodex: async (target, routing) => {
-      const requestedKey = buildActiveTurnModeKey(target.threadId, routing.requestedTurnId);
+      const requested = { threadId: target.threadId, turnId: routing.requestedTurnId };
       const activeMode = routing.review
-        ? this.context.turnState.executionMode(requestedKey)
+        ? this.context.turnState.executionMode(requested)
         : this.context.turnState.executionMode({ threadId: target.threadId, turnId: target.turnId })
-          ?? this.context.turnState.executionMode(requestedKey);
+          ?? this.context.turnState.executionMode(requested);
       if (routing.review) {
         const client = activeMode ? this.getClient("codex", activeMode) : this.codexClient;
         return await client.interruptTurn({ threadId: target.threadId, turnId: target.turnId });
@@ -13613,13 +17320,11 @@ export class DesktopBackendRegistry {
         : await this.withCodexThreadClient(target.threadId, async (client) => await client.interruptTurn(target));
     },
     retireCodexTurn: (requested, result) => {
-      const requestedKey = buildActiveTurnModeKey(requested.threadId, requested.turnId);
-      const activeKey = buildActiveTurnModeKey(result.threadId, result.turnId);
-      this.context.turnState.forgetExecution(activeKey);
-      this.context.turnState.forgetReview(activeKey);
-      if (requestedKey !== activeKey) {
-        this.context.turnState.forgetExecution(requestedKey);
-        this.context.turnState.forgetReview(requestedKey);
+      this.context.turnState.forgetExecution(result);
+      this.context.turnState.forgetReview(result);
+      if (requested.threadId !== result.threadId || requested.turnId !== result.turnId) {
+        this.context.turnState.forgetExecution(requested);
+        this.context.turnState.forgetReview(requested);
       }
     },
     reviewInterrupted: (parent, review) => {
@@ -13815,7 +17520,7 @@ export class DesktopBackendRegistry {
       wakeArchivedCheckout: true,
     });
     try {
-      return await this.startTurnNow({
+      return await this.startDirectTurn({
         backend: params.backend,
         threadId: params.threadId,
         input: prepared.input,
@@ -13881,6 +17586,14 @@ export class DesktopBackendRegistry {
     return overlay?.model ?? this.getCachedThreadSummary(params)?.model;
   }
 
+  /** Prompt-cache TTL tier for idle pre-expiry compaction, when known. */
+  resolveAutoCompactionPromptCacheTier(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "subscription" | "api" | undefined {
+    return params.backend === "claude" ? this.claudeBackend.promptCacheTier?.() : undefined;
+  }
+
   /**
    * Steers an owner-requested compaction into a running turn, formatting the
    * thread's advertised or cached ACP compact command when applicable.
@@ -13892,6 +17605,10 @@ export class DesktopBackendRegistry {
     requestId: string;
     messageOrigin: AppServerThreadMessageOrigin;
   }): Promise<SteerTurnResponse> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     let promptText = "/compact";
     if (isAcpBackendId(params.backend)) {
       const commands = await this.resolveAcpThreadAvailableCommands({
@@ -13926,7 +17643,11 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     messageOrigin: AppServerThreadMessageOrigin;
-  }): Promise<{ status: "started"; turnId?: string } | { status: "busy" }> {
+  }): Promise<{ status: "started"; turnId?: string } | { status: "busy"; ready?: Promise<void> }> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     if (params.backend === "codex") {
       // The holds `submitTurnIfIdle` answers busy for, plus a pending retry:
       // `compactThread` would wake an archived checkout or throw, and a throw
@@ -13938,34 +17659,36 @@ export class DesktopBackendRegistry {
       return { status: "started", turnId: result.turnId };
     }
     if (isAcpBackendId(params.backend)) {
-      if (await this.hasAutoCompactionHold(params)) {
-        return { status: "busy" };
+      try {
+        if (await this.hasAutoCompactionHold(params)) return { status: "busy" };
+        const prepared = await this.prepareAcpCompaction({
+          backend: params.backend,
+          threadId: params.threadId,
+          allowProbe: false,
+          wakeArchivedCheckout: false,
+        });
+        if (await this.hasAutoCompactionHold(params)) return { status: "busy" };
+        const result = await this.submitTurnIfIdle({
+          backend: params.backend,
+          threadId: params.threadId,
+          input: prepared.input,
+          isCompactCommand: prepared.isCompactCommand,
+          messageOrigin: params.messageOrigin,
+          canAdmit: async () => !(await this.hasAutoCompactionHold(params)),
+        });
+        return result.status === "started"
+          ? { status: "started", turnId: result.turnId }
+          : { status: "busy" };
+      } catch (error) {
+        if (error instanceof AcpSessionTransferBusyError) return { status: "busy", ready: error.ready };
+        throw error;
       }
-      const prepared = await this.prepareAcpCompaction({
-        backend: params.backend,
-        threadId: params.threadId,
-        allowProbe: false,
-        wakeArchivedCheckout: false,
-      });
-      if (await this.hasAutoCompactionHold(params)) {
-        return { status: "busy" };
-      }
-      const result = await this.submitTurnIfIdle({
-        backend: params.backend,
-        threadId: params.threadId,
-        input: prepared.input,
-        isCompactCommand: prepared.isCompactCommand,
-        messageOrigin: params.messageOrigin,
-        canAdmit: async () => !(await this.hasAutoCompactionHold(params)),
-      });
-      return result.status === "started"
-        ? { status: "started", turnId: result.turnId }
-        : { status: "busy" };
     }
     const result = await this.submitTurnIfIdle({
       backend: params.backend,
       threadId: params.threadId,
       input: [{ type: "text", text: "/compact" }],
+      isCompactCommand: true,
       messageOrigin: params.messageOrigin,
     });
     return result.status === "started" ? { status: "started", turnId: result.turnId } : { status: "busy" };
@@ -14002,7 +17725,7 @@ export class DesktopBackendRegistry {
       if (isBusy()) {
         throw new Error("Cannot compact a thread while another operation is running");
       }
-      const started = await this.startTurnNow({
+      const started = await this.startDirectTurn({
         backend: "claude",
         threadId: params.threadId,
         input: [{ type: "text", text: "/compact" }],
@@ -14073,7 +17796,13 @@ export class DesktopBackendRegistry {
           reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
           fastMode: overlay?.fastMode,
         });
-        return await client.compactThread({ threadId: params.threadId, ...settings });
+        const compact = client.compactThread.bind(client);
+        // Compaction runs a turn in the thread's checkout, so it waits while
+        // a Git action in another thread sharing that checkout holds it.
+        return await this.threadStarts.admit(
+          { backend: "codex", threadId: params.threadId },
+          async () => await compact({ threadId: params.threadId, ...settings }),
+        );
       });
       // The adapter's compact:<threadId> is a placeholder. Prefer the real
       // turn ID captured from turn/started (or an early terminal notification).
@@ -14105,8 +17834,57 @@ export class DesktopBackendRegistry {
     }
   }
 
+  private async prepareCodexMcpConnections(threadId: string, overlay: ThreadOverlayState | undefined, cwd: Promise<string | undefined>) {
+    const isolateFromInherited = overlay?.mcpProviderServersEnabled === false;
+    const hasAuthFailedInherited = this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited && !hasAuthFailedInherited) return undefined;
+    const [registrations, inheritedNames, resolvedCwd] = await joinConcurrent([
+      this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], threadId, "codex"),
+      cwd.then((dir) => this.threadMcpConnections.readConfiguredCodexMcpServerNames(dir)),
+      cwd,
+    ]);
+    if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
+    const extraDisabledServerNames = await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+      connectionIds: registrations.map(({ server }) => server.name),
+      inheritedNames,
+      cwd: resolvedCwd,
+      isolateFromInherited,
+    });
+    return buildCodexConnectionMcpConfig(registrations, inheritedNames, {
+      isolateFromInherited,
+      extraDisabledServerNames,
+    });
+  }
+
   // MCP members the registry's importers use. ThreadMcpConnections owns the
   // state; each member delegates to it.
+  private async mcpAppResumeSettings(threadId: string, mode: ThreadExecutionMode) {
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+    const cwd = this.resolveCodexTurnCwd(threadId, overlay);
+    const tokenMiser = this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled);
+    const [resolvedCwd, connections, agentTools] = await joinConcurrent([
+      cwd, this.prepareCodexMcpConnections(threadId, overlay, cwd),
+      overlay?.codexAgentToolsMcp ? this.buildCodexAgentToolsMcpConfigForThread(threadId, tokenMiser) : Promise.resolve(undefined),
+    ]);
+    return { ...executionModeSettings(mode), cwd: resolvedCwd, codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
+      config: mergeCodexThreadConfigs(connections, agentTools),
+    };
+  }
+
+  async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+    return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
+      if (!client.readMcpApp) throw new Error("This owner does not support MCP apps.");
+      return await client.readMcpApp(request, () => this.mcpAppResumeSettings(request.threadId, mode));
+    });
+  }
+
+  async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+    return await this.withCodexThreadClient(request.threadId, async (client, mode) => {
+      if (!client.callMcpAppTool) throw new Error("This owner does not support MCP apps.");
+      return await client.callMcpAppTool(request, () => this.mcpAppResumeSettings(request.threadId, mode));
+    });
+  }
+
   listThreadMcpServers(
     params: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> {
@@ -14131,6 +17909,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.reloadCodexMcpServers(params);
   }
 
+  signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    return this.threadMcpConnections.signInThreadMcpServer(params);
+  }
+
   startCodexMcpServerLogin(
     params: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> {
@@ -14146,8 +17928,14 @@ export class DesktopBackendRegistry {
   async steerTurn(
     params: SteerTurnRequest,
     messageOrigin?: AppServerThreadMessageOrigin,
+    turnInputSource?: TurnInputSource,
   ): Promise<SteerTurnResponse> {
-    return await this.threadSteering.steerTurn(params, messageOrigin);
+    this.assertOrdinaryThread(params.backend, params.threadId);
+    const result = await this.threadSteering.steerTurn(params, messageOrigin);
+    if ((turnInputSource === "desktop" || turnInputSource === "federation") && messageOrigin === undefined) {
+      await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
+    }
+    return result;
   }
 
   private readonly threadSteering = new ThreadSteeringLifecycle({
@@ -14307,18 +18095,96 @@ export class DesktopBackendRegistry {
     await this.claudeBackend.signIn();
   }
 
+  cancelClaudeSignIn(): void {
+    this.claudeBackend.cancelSignIn();
+  }
+
   async claudeGateway(request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> {
     const policy = getOwnerHostServices().runtimePolicy;
     if (policy && !policy.enabledBackends.includes("claude")) throw new Error("Claude is disabled on this instance.");
     return await this.claudeBackend.claudeGateway(request);
   }
 
+  /**
+   * Automatically archives a local Claude thread after Claude Code confirms
+   * that its own upstream session no longer exists (e.g. after
+   * `cleanupPeriodDays`). Preserves PwrAgent's transcript and any Git worktree
+   * on disk while retiring sidebar/Attention presence, PR watches, Auto-fix,
+   * dependency waits, scheduled follow-ups, and messaging bindings.
+   */
+  async archiveOrphanedClaudeThread(event: ClaudeOwnSessionGoneEvent): Promise<boolean> {
+    if (this.closed || this.shutdownRequested) return false;
+    const existing = this.orphanClaudeArchives.get(event.threadId);
+    if (existing) return await existing;
+    const operation = (async (): Promise<boolean> => {
+      if (
+        this.closed
+        || this.shutdownRequested
+        || this.threadHasActiveTurn(event.threadId, "claude")
+        || this.claudeBackend.hasActiveOperation(event.threadId)
+        || this.claudeBackend.backgroundTaskThreadIds().includes(event.threadId)
+      ) {
+        return false;
+      }
+      try {
+        await this.archiveThread({
+          backend: "claude",
+          threadId: event.threadId,
+          backgroundCleanup: true,
+          preserveWorktrees: true,
+          expectedClaudeSdkSessionId: event.sdkSessionId,
+        });
+        backendRegistryLog.info("automatically archived orphaned Claude thread", {
+          threadId: event.threadId,
+          sdkSessionId: event.sdkSessionId,
+          source: event.source,
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof ClaudeOrphanArchiveStaleError) {
+          return false;
+        }
+        backendRegistryLog.warn("automatic archiving of orphaned Claude thread failed", {
+          threadId: event.threadId,
+          sdkSessionId: event.sdkSessionId,
+          source: event.source,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    })();
+    this.orphanClaudeArchives.set(event.threadId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.orphanClaudeArchives.get(event.threadId) === operation) {
+        this.orphanClaudeArchives.delete(event.threadId);
+      }
+    }
+  }
+
+  async isClaudeResumeSessionMissing(request: { threadId: string }): Promise<boolean> {
+    return await this.claudeBackend.isResumeSessionMissing(request.threadId);
+  }
+
   /** A Claude thread whose session Claude Code deleted continues in a new
    * one, primed with the thread's own record of the conversation. */
   async continueClaudeThreadInNewSession(request: { threadId: string }): Promise<{ threadId: string }> {
     await this.assertThreadNotLocked("claude", request.threadId);
+    while (this.orphanClaudeArchives.has(request.threadId)) {
+      await this.orphanClaudeArchives.get(request.threadId)?.catch(() => {});
+    }
     try {
-      return await this.claudeBackend.continueInNewSession(request.threadId);
+      const result = await this.claudeBackend.continueInNewSession(request.threadId);
+      await this.emit({
+        backend: "claude",
+        notification: { method: "thread/claudeSession/recovered", params: { threadId: request.threadId } },
+      });
+      const summary = await this.claudeBackend.readThreadSummary(request.threadId);
+      if (summary?.archivedAt !== undefined) {
+        await this.restoreThread({ backend: "claude", threadId: request.threadId });
+      }
+      return result;
     } finally {
       // A message queued behind the failed turn can go now.
       this.threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId: request.threadId });
@@ -14432,32 +18298,6 @@ export class DesktopBackendRegistry {
     return { updatedAt: Date.now() };
   }
 
-  async configureGrokWorkflowBudget(
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ): Promise<ConfigureGrokWorkflowBudgetResponse> {
-    const policy = await this.acpSessionPromptLocks.run(
-      executionModeQueueKey(request.backend, request.threadId),
-      async () => {
-        this.assertIdleAcpThreadMutation({
-          backend: request.backend,
-          threadId: request.threadId,
-          action: "changing workflow budgets",
-        });
-        return await this.acpBackend.configureWorkflowBudget({
-          backend: request.backend,
-          sessionId: request.threadId,
-          defaultAgentBudget: request.defaultAgentBudget,
-          maxAgentBudget: request.maxAgentBudget,
-        });
-      },
-    );
-    return {
-      backend: request.backend,
-      threadId: request.threadId,
-      policy,
-    };
-  }
-
   private async submitSteerTurn(
     params: SteerTurnRequest,
     messageOrigin?: AppServerThreadMessageOrigin,
@@ -14469,6 +18309,14 @@ export class DesktopBackendRegistry {
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
 
+  private isSteerTargetCompacting(request: SteerTurnRequest): boolean {
+    if (request.backend !== "codex" && request.backend !== "claude" && request.backend !== "acp:antigravity") return false;
+    if (!this.isActiveTurnCompacting(request)) return false;
+    // A different turn's compact must take the stale-target fallback.
+    this.assertExpectedSteerTurn(request);
+    return true;
+  }
+
   private readonly threadSteerSubmission = new ThreadSteerSubmissionLifecycle({
     assertUnlocked: async (request) => {
       if (this.compactionRecoveryAdmissions.has(request.requestId)) {
@@ -14478,11 +18326,23 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
+    isSteerTargetCompacting: (request) => this.isSteerTargetCompacting(request),
+    isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    recordCompactTurn: (request) => {
+      this.assertExpectedSteerTurn(request);
+      this.rejectedCodexCompactTurns.set(request.threadId, request.expectedTurnId);
+    },
+    canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    isQuotaHeld: (request) => isAcpBackendId(request.backend)
+      && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
-    queue: async (params, messageOrigin, origin) => {
+    queue: async (params, messageOrigin, origin, compact) => {
       // Recovery belongs only to the compacted assignment, never a later turn.
       if (messageOrigin?.systemReason === "compaction-recovery") throw new CompactionRecoveryRevoked();
+      // Only take composer settings. The steer owns its input and origin.
+      const deferStart = compact || params.backend === "codex";
+      const settings = deferStart ? params.fallback?.turn : undefined;
       const queued = await this.admitThreadAttachments(
         { backend: params.backend, threadId: params.threadId, input: params.input },
         (input, onAdmission) => this.threadTurnQueue.submitSteer({
@@ -14491,7 +18351,17 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
-        }, { onAdmission }),
+          ...(compact && params.backend === "claude" && params.delivery === "now"
+            ? { interruptTurnId: params.expectedTurnId } : {}),
+          ...(settings ? {
+            executionMode: settings.executionMode,
+            collaborationMode: settings.collaborationMode,
+            model: settings.model,
+            reasoningEffort: settings.reasoningEffort,
+            serviceTier: settings.serviceTier,
+            fastMode: settings.fastMode,
+          } : {}),
+        }, { onAdmission, deferStart }),
       );
       return queued.entry;
     },
@@ -14505,7 +18375,12 @@ export class DesktopBackendRegistry {
       params,
       this.localFilePrivateStorageRoots,
     ),
-    steerClaude: (params, input, messageOrigin) => this.claudeBackend.steerTurn({ ...params, input, messageOrigin }),
+    steerClaude: (params, input, messageOrigin) => this.claudeBackend.steerTurn({
+      ...params,
+      input,
+      messageOrigin,
+      rejectIfCompacting: true,
+    }),
     retainClaude: async (params, messageId, messageOrigin) => {
       await this.persistThreadMessageOrigin({ backend: "claude", threadId: params.threadId,
         messageId, origin: messageOrigin });
@@ -14523,6 +18398,7 @@ export class DesktopBackendRegistry {
     const promptPayload = await inputToAcpPrompt(input, {
       owner: { backend: acpBackend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
+      imageInput: await this.resolveAcpImageInput(acpBackend, params.threadId, input, undefined, { useRecordedConfig: true }),
     });
     if (!promptPayload) {
       throw new Error("ACP steering requires text or image input");
@@ -14544,28 +18420,38 @@ export class DesktopBackendRegistry {
       submit: () => this.acpSessionPromptLocks.run(
         executionModeQueueKey(acpBackend, params.threadId),
         async () => {
-          this.assertExpectedAcpSteerTurn({
+          this.assertExpectedSteerTurn({
             backend: acpBackend,
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
           });
+          // The monitor can claim this turn during prompt preparation or lock acquisition.
+          if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+            && this.isSteerTargetCompacting(params)) {
+            throw new CompactTurnSteerDeferred();
+          }
+          const rejectIfCompacting = acpBackend === "acp:antigravity" || this.threadTurnQueue.isAdmittedEntry(params.requestId);
           return await this.acpBackend.steerSession({
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
-            ...(acpBackend === "acp:antigravity"
-              ? {
-                  prompt: promptPayload.prompt,
-                  ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
-                }
-              : promptPayload.parts.some((part) => part.type !== "text")
-                ? {
-                    prompt: promptPayload.prompt,
-                    parts: promptPayload.parts,
-                  }
-                : {}),
+            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity" || acpBackend === "acp:opencode"
+              ? { expectedTurnId: params.expectedTurnId }
+              : {}),
+            ...(rejectIfCompacting ? { rejectIfCompacting: true } : {}),
+            prompt: promptPayload.prompt,
+            ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
             text,
+          }).catch((error: unknown) => {
+            // A rejected manual replacement leaves the original turn running
+            // without a monitor transition or terminal to wake deferred steers.
+            if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+              && isAcpCompactPromptBlocks(promptPayload.promptContent,
+                this.acpBackend.getSession(acpBackend, params.threadId)?.availableCommands)) {
+              this.threadTurnQueue.scheduleThreadDrain(params);
+            }
+            throw error;
           });
         },
       ),
@@ -14579,6 +18465,9 @@ export class DesktopBackendRegistry {
     input: AppServerTurnInputItem[],
     messageOrigin?: AppServerThreadMessageOrigin,
   ): Promise<PreparedCodexSteer> {
+    if (this.isFactoryBuilderCall(params.backend, params)) {
+      throw new Error("A Factory builder accepts only its approved task. Stop it or wait for it to finish first.");
+    }
     // A contained Outpost must refuse an unavailable workspace before the
     // provider claims guidance; the queue can then hold and retry that input.
     if (getOwnerHostServices().runtimePolicy?.exclusiveProfileOwner) {
@@ -14605,6 +18494,10 @@ export class DesktopBackendRegistry {
         if (!client.steerTurn) {
           throw new Error("Selected backend does not support turn/steer");
         }
+        const checkCompaction = () => {
+          if (this.isSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
+        };
+        if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
         return await client.steerTurn({
           threadId: params.threadId,
           input,
@@ -14621,7 +18514,12 @@ export class DesktopBackendRegistry {
               // No await between the current owner/SQLite checks and RPC admission.
               return submit();
             },
-          } : {}),
+          } : {
+            admitSteer: (submit: () => Promise<unknown>) => {
+              checkCompaction();
+              return submit();
+            },
+          }),
         });
       }),
       forget: () => this.forgetPendingThreadMessageContext(pendingMessageContextId),
@@ -14653,7 +18551,8 @@ export class DesktopBackendRegistry {
   async setThreadExecutionMode(
     params: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> {
-    const locks = params.backend === "acp:antigravity"
+    this.assertOrdinaryThread(params.backend, params.threadId);
+    const locks = this.usesMultiSlotAcpExecutionModes(params.backend)
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
       executionModeQueueKey(params.backend, params.threadId),
@@ -14672,12 +18571,21 @@ export class DesktopBackendRegistry {
       return params;
     }
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto") {
-        throw new Error("Auto access is supported only by Codex.");
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
+        throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
         isAcpBackendId(params.backend) &&
-        (params.backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(params.backend))
+        (
+          params.backend === "acp:antigravity"
+          || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
+          || this.usesSlashControlledAcpExecutionModes(params.backend)
+        )
       ) {
         return await this.setQueuedAcpExecutionMode({
           ...params,
@@ -14805,7 +18713,8 @@ export class DesktopBackendRegistry {
     );
     const hasActiveTurn = this.threadHasActiveTurn(params.threadId, params.backend);
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
-    const hasQueue = this.queuedExecutionModes.has(queueKey);
+    const existingQueue = this.queuedExecutionModes.get(queueKey);
+    const hasQueue = existingQueue !== undefined;
 
     if (hasQueue && params.executionMode === currentApplied) {
       await this.cancelThreadExecutionModeQueue({
@@ -14828,12 +18737,68 @@ export class DesktopBackendRegistry {
     }
 
     if (hasActiveTurn && params.executionMode !== currentApplied) {
+      if (existingQueue?.mode === params.executionMode) {
+        return {
+          backend: params.backend,
+          threadId: params.threadId,
+          executionMode: existingQueue.mode,
+        };
+      }
       const queued = await this.queueThreadExecutionMode(params);
       return {
         backend: params.backend,
         threadId: params.threadId,
         executionMode: queued.queuedExecutionMode,
       };
+    }
+
+    if (params.backend === "acp:grok" || this.usesOutpostOpenCodeExecutionModes(params.backend)) {
+      // Caller (`setThreadExecutionMode`) already holds `acpSessionPromptLocks`
+      // for `queueKey`, serializing with `startAcpTurn` and `flushQueuedExecutionModeIfPresent`.
+      if (existingQueue?.mode === params.executionMode) {
+        // Delete before emitting `queueCleared` so synchronous listeners never
+        // observe a stale queue entry; restore on failure so a failed downgrade
+        // remains held.
+        this.queuedExecutionModes.delete(queueKey);
+        try {
+          return await this.applyThreadExecutionMode(params, {
+            fromQueue: true,
+            queueId: existingQueue.queueId,
+          });
+        } catch (error) {
+          if (!this.queuedExecutionModes.has(queueKey)) {
+            this.queuedExecutionModes.set(queueKey, existingQueue);
+          }
+          throw error;
+        }
+      }
+      const result = await this.applyThreadExecutionMode(params);
+      if (existingQueue) {
+        this.queuedExecutionModes.delete(queueKey);
+        await this.appendPermissionTransition({
+          backend: params.backend,
+          threadId: params.threadId,
+          transition: {
+            id: randomUUID(),
+            fromExecutionMode: currentApplied,
+            toExecutionMode: existingQueue.mode,
+            status: "cancelled",
+            occurredAt: Date.now(),
+            queueId: existingQueue.queueId,
+          },
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/executionMode/queueCleared",
+            params: {
+              threadId: params.threadId,
+              reason: "cancelled",
+            },
+          },
+        });
+      }
+      return result;
     }
 
     return await this.applyThreadExecutionMode(params);
@@ -15093,6 +19058,7 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -15101,7 +19067,8 @@ export class DesktopBackendRegistry {
         position: position++,
         ...(entry.manualReleaseRequired ? { manualReleaseRequired: true } : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       };
     }
@@ -15112,12 +19079,29 @@ export class DesktopBackendRegistry {
     return entry ? projectQueuedExecutionMode(entry) : undefined;
   }
 
+  /**
+   * Threads whose queue holds a message that waits on the operator
+   * (`isNavigationQueuedTurnHeld`), keyed by thread identity. Navigation rows
+   * carry it as `queueHeld`, which makes the thread an Attention member.
+   */
+  getHeldQueuedTurnThreadKeys(): Set<string> {
+    const keys = new Set<string>();
+    for (const entry of this.threadTurnQueue.getAllQueuedEntries()) {
+      if (isGoalActivationEntry(entry.id)) continue;
+      if (isNavigationQueuedTurnHeld({ manualReleaseRequired: entry.manualReleaseRequired, paused: entry.paused, holdReason: entry.holdReason })) {
+        keys.add(buildThreadIdentityKey(entry.backend, entry.threadId));
+      }
+    }
+    return keys;
+  }
+
   getQueuedTurnsSnapshot(): Record<string, ThreadQueuedTurnSummary[]> {
     const snapshot: Record<string, ThreadQueuedTurnSummary[]> = {};
     for (const entry of this.threadTurnQueue.getAllQueuedEntries()) {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -15128,7 +19112,8 @@ export class DesktopBackendRegistry {
           ? { manualReleaseRequired: true }
           : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       });
       snapshot[threadKey] = queue;
@@ -15153,7 +19138,7 @@ export class DesktopBackendRegistry {
   private usesKimiSlashExecutionModes(
     backend: AppServerBackendKind,
   ): backend is AcpBackendId {
-    if (!isAcpBackendId(backend)) {
+    if (!isAcpBackendId(backend) || backend === "acp:antigravity" || backend === "acp:grok") {
       return false;
     }
     const agent = this.acpBackend.getInstalledAgent(backend);
@@ -15170,36 +19155,30 @@ export class DesktopBackendRegistry {
     return !acpAdvertisesRuntimeModeSelector(agent.runtimeCapabilities);
   }
 
-  private usesGrokSlashExecutionModes(
-    backend: AppServerBackendKind,
-  ): backend is AcpBackendId {
-    if (!isAcpBackendId(backend)) {
-      return false;
-    }
-    const agent = this.acpBackend.getInstalledAgent(backend);
-    // A native permission selector can include Grok's Auto reviewer. Once
-    // advertised, it owns permission state; /always-approve cannot represent
-    // Auto and must not overwrite it during launch or mode changes.
-    return agent?.registryId === "grok"
-      && (findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.values.length ?? 0) < 2;
-  }
-
   /**
    * Umbrella for ACP backends whose Default/Full Access toggle is driven by
    * a slash command sent over `session/prompt` (rather than a first-class
-   * protocol method or a relaunch). Kimi uses `/yolo`; Grok uses
-   * `/always-approve on|off`. Both share the same orchestration: queue
-   * during active turns, flush at turn-end, write per-thread audit log,
-   * emit `thread/executionMode/updated` on the bus. The per-agent slash
-   * command text + response handling lives in the apply*ControlPrompt
-   * helpers.
+   * protocol method or a multi-slot relaunch). Kimi uses `/yolo`.
    */
   private usesSlashControlledAcpExecutionModes(
     backend: AppServerBackendKind,
   ): backend is AcpBackendId {
+    return this.usesKimiSlashExecutionModes(backend);
+  }
+
+  private usesOutpostOpenCodeExecutionModes(
+    backend: AppServerBackendKind,
+  ): backend is "acp:opencode" {
+    return backend === "acp:opencode" && getOptionalOwnerHostServices()?.runtimePolicy !== undefined;
+  }
+
+  private usesMultiSlotAcpExecutionModes(
+    backend: AppServerBackendKind,
+  ): backend is AcpBackendId {
     return (
-      this.usesKimiSlashExecutionModes(backend) ||
-      this.usesGrokSlashExecutionModes(backend)
+      backend === "acp:antigravity"
+      || backend === "acp:grok"
+      || this.usesOutpostOpenCodeExecutionModes(backend)
     );
   }
 
@@ -15207,7 +19186,9 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
   ): boolean {
     return (
-      backend === "codex" || backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(backend)
+      backend === "codex"
+      || this.usesMultiSlotAcpExecutionModes(backend)
+      || this.usesSlashControlledAcpExecutionModes(backend)
     );
   }
 
@@ -15216,7 +19197,9 @@ export class DesktopBackendRegistry {
     threadId: string,
   ): Promise<ThreadExecutionMode> {
     if (backend === "claude") return this.claudeBackend.executionMode(threadId);
-    if (backend === "acp:antigravity") return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
+      return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
+    }
     if (backend === "codex") {
       const overlay = await this.overlayStore.getThreadOverlayState({
         backend,
@@ -15404,12 +19387,21 @@ export class DesktopBackendRegistry {
     },
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto") {
-        throw new Error("Auto access is supported only by Codex.");
+      if (
+        params.executionMode === "auto"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
+        throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
         isAcpBackendId(params.backend) &&
-        (params.backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(params.backend))
+        (
+          params.backend === "acp:antigravity"
+          || params.backend === "acp:grok"
+          || this.usesOutpostOpenCodeExecutionModes(params.backend)
+          || this.usesSlashControlledAcpExecutionModes(params.backend)
+        )
       ) {
         return await this.applyAcpThreadExecutionMode(
           {
@@ -15571,6 +19563,36 @@ export class DesktopBackendRegistry {
         fromQueue: options?.fromQueue,
         queueId: options?.queueId,
       });
+    } else if (params.backend === "acp:grok") {
+      await this.acpBackend.moveGrokSession(params.threadId, params.executionMode);
+      const updatedSession = this.acpBackend.getSession(params.backend, params.threadId);
+      if (updatedSession?.acpRuntime) {
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: params.threadId,
+              acpRuntime: updatedSession.acpRuntime,
+            },
+          },
+        });
+      }
+    } else if (this.usesOutpostOpenCodeExecutionModes(params.backend)) {
+      await this.acpBackend.moveOpenCodeOutpostSession(params.threadId, params.executionMode);
+      const updatedSession = this.acpBackend.getSession(params.backend, params.threadId);
+      if (updatedSession?.acpRuntime) {
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: params.threadId,
+              acpRuntime: updatedSession.acpRuntime,
+            },
+          },
+        });
+      }
     } else {
       await this.applyAcpAccessControlPrompt(params, previousApplied);
       const updatedAt = Date.now();
@@ -15589,23 +19611,16 @@ export class DesktopBackendRegistry {
   ): Promise<void> {
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) throw new Error(`ACP session not found: ${params.threadId}`);
-    const client = await this.acpBackend.getClientForSession(
+    using lease = await this.acpBackend.acquireClientForSession(
       params.backend,
       params.threadId,
     );
+    const { client } = lease;
     await client.ensureSession?.(session);
     const registryId = this.acpBackend.getInstalledAgent(params.backend)
       ?.registryId;
     if (registryId === "kimi") {
       await this.applyKimiAcpExecutionModeControlPrompt({
-        backend: params.backend,
-        client,
-        sessionId: params.threadId,
-        fromExecutionMode: previousApplied,
-        toExecutionMode: params.executionMode,
-      });
-    } else if (registryId === "grok") {
-      await this.applyGrokAcpExecutionModeControlPrompt({
         backend: params.backend,
         client,
         sessionId: params.threadId,
@@ -15627,10 +19642,17 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadExecutionModeResponse> {
     const updatedAt = Date.now();
     const handleProjectionError = (error: unknown) => {
-      if (params.backend !== "acp:antigravity") throw error;
+      if (
+        params.backend !== "acp:antigravity"
+        && params.backend !== "acp:grok"
+        && !this.usesOutpostOpenCodeExecutionModes(params.backend)
+      ) {
+        throw error;
+      }
       // The route and applied mode are already committed in session storage.
       // Publish them even if a secondary overlay write fails.
-      backendRegistryLog.warn("Could not persist the Antigravity access overlay", {
+      backendRegistryLog.warn("Could not persist the ACP access overlay", {
+        backend: params.backend,
         threadId: params.threadId,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -15725,94 +19747,48 @@ export class DesktopBackendRegistry {
     }
   }
 
-  /**
-   * Grok exposes Default/Full Access via `/always-approve on` and
-   * `/always-approve off` (per the `availableCommands` advertised in its
-   * `initialize` response — name "always-approve", hint "on|off"). Unlike
-   * Kimi's `/yolo`, Grok's slash command returns no `agent_message_chunk`
-   * — the only success signal is a clean `end_turn` `session/prompt`
-   * response, and `/session-info` does NOT reflect the toggled state
-   * (verified by probe). So we trust `sendControlPrompt` resolving
-   * without a JSON-RPC error as success; the only failure modes we can
-   * detect are transport errors and a non-end_turn stopReason, both of
-   * which surface as thrown exceptions from the client.
-   */
-  private async applyGrokAcpExecutionModeControlPrompt(params: {
-    backend: AcpBackendId;
-    client: AcpRuntimeClient;
-    sessionId: string;
-    fromExecutionMode: ThreadExecutionMode;
-    toExecutionMode: ThreadExecutionMode;
-  }): Promise<void> {
-    if (!this.usesGrokSlashExecutionModes(params.backend)) {
-      return;
-    }
-    if (params.fromExecutionMode === params.toExecutionMode) {
-      return;
-    }
-    const client = params.client;
-    if (!client.sendControlPrompt) {
-      throw new Error("Grok ACP execution mode updates require control prompts");
-    }
-    const command =
-      params.toExecutionMode === "full-access"
-        ? "/always-approve on"
-        : "/always-approve off";
-    await this.acpSessionPromptLocks.run(
-      executionModeQueueKey(params.backend, params.sessionId),
-      async () =>
-        await client.sendControlPrompt!({
-          sessionId: params.sessionId,
-          prompt: command,
-        }),
-    );
-  }
-
   /** Sequence-fenced provider evidence is owned by the activity reducer. */
   private reconcileBackendCodexThreadStatus(
     threadId: string,
     status: string | undefined,
     sequence = this.reserveCodexThreadStatusObservationSequence(),
+    source: "lifecycle" | "read" = "lifecycle",
   ): void {
     if (!isAppServerThreadStatus(status)) {
       return;
     }
-    this.context.turnState.observeStatus(threadId, status, sequence);
+    this.context.turnState.observeStatus(threadId, status, sequence, source);
   }
 
   private reserveCodexThreadStatusObservationSequence(): number {
     return this.context.turnState.reserveStatusSequence();
   }
 
-  private seedBackendCodexThreadStatus(
-    threadId: string,
-    status: AppServerThreadStatus | undefined,
-  ): void {
-    this.context.turnState.seedStatus(threadId, status);
-  }
-
   private reconcileCodexThreadListStatus(
     thread: AppServerThreadSummary,
+    sequence: number,
   ): AppServerThreadSummary {
     const observation = this.context.turnState.statusObservation(thread.id);
     if (!observation) {
-      this.seedBackendCodexThreadStatus(thread.id, thread.threadStatus);
-      return thread;
+      const status = this.context.turnState.seedStatus(thread.id, thread.threadStatus, sequence);
+      if (status === thread.threadStatus) return thread;
+      const reconciledStatus = status !== "active" && this.threadHasActiveTurn(thread.id) ? "active" : status;
+      return reconciledStatus === thread.threadStatus ? thread : { ...thread, threadStatus: reconciledStatus };
     }
     const observedStatus = observation.status;
 
     // Codex review flows can emit an idle boundary for one turn while another
     // tracked turn remains active. In-memory turn ownership wins in that case;
     // retain the observation so the next genuine terminal event can settle it.
+    // Keep this projection in the listing. Seeding it as provider activity
+    // would keep the thread occupied after the local owner releases it.
     const reconciledStatus =
       observedStatus !== "active" && this.threadHasActiveTurn(thread.id)
         ? "active"
         : observedStatus;
-    this.seedBackendCodexThreadStatus(thread.id, reconciledStatus);
     if (thread.threadStatus === reconciledStatus) {
       if (
         reconciledStatus === observedStatus
-        && this.context.turnState.statusObservation(thread.id) === observation
         // Keep a locally owned turn's observation until its terminal event.
         // A later, older discovery row must not erase accepted activity after
         // one provider row acknowledges the start. Check ownership only for
@@ -15822,7 +19798,7 @@ export class DesktopBackendRegistry {
           || this.getActiveTurnForThread({ backend: "codex", threadId: thread.id })
         ))
       ) {
-        this.context.turnState.acknowledgeObservation(thread.id, observation);
+        this.context.turnState.acknowledgeObservation(thread.id, observation, sequence);
       }
       return thread;
     }
@@ -15849,13 +19825,8 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
-    const prefix = `${backend}:${threadId}:`;
-    for (const key of this.context.turnState.registeredTurnKeys()) {
-      if (key.startsWith(prefix)) {
-        return true;
-      }
-    }
-    return false;
+    if (backend === "acp:grok" && this.acpBackend.isGrokWakePending(threadId)) return true;
+    return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 
   private threadHasActiveCodexReviewTurn(threadId: string): boolean {
@@ -15873,21 +19844,11 @@ export class DesktopBackendRegistry {
     return undefined;
   }
 
-  private clearCodexReviewInterruptMappingForTurn(
-    threadId: string,
-    turnId: string,
-  ): void {
-    const activeTurnModeKey = buildActiveTurnModeKey(threadId, turnId);
-    this.context.turnState.forgetReviewInterrupt(activeTurnModeKey);
-    for (const [reviewTurnKey, interruptTurnId] of Array.from(
-      this.context.turnState.reviewInterruptEntries()
-    )) {
-      if (
-        reviewTurnKey.startsWith(`${threadId}:`) &&
-        interruptTurnId === turnId
-      ) {
-        this.context.turnState.forgetReviewInterrupt(reviewTurnKey);
-      }
+  private clearCodexReviewInterruptMappingForTurn(threadId: string, turnId: string): void {
+    const turn = { threadId, turnId };
+    if (this.context.turnState.reviewInterrupt(turn)) this.context.turnState.forgetReviewInterrupt(turn);
+    for (const rootTurnId of this.context.turnState.reviewRootsForInterrupt(threadId, turnId)) {
+      this.context.turnState.forgetReviewInterrupt({ threadId, turnId: rootTurnId });
     }
   }
 
@@ -16040,7 +20001,7 @@ export class DesktopBackendRegistry {
     threadId: string,
     backend: AppServerBackendKind = "codex",
   ): Promise<void> {
-    if (backend === "acp:antigravity") {
+    if (this.usesMultiSlotAcpExecutionModes(backend)) {
       await this.acpSessionPromptLocks.run(
         executionModeQueueKey(backend, threadId),
         () => this.flushQueuedExecutionModeLocked(threadId, backend),
@@ -16064,7 +20025,12 @@ export class DesktopBackendRegistry {
 
     const queue = this.queuedExecutionModes.get(queueKey);
     if (!queue) return;
-    if (backend === "acp:antigravity" && this.threadHasActiveTurn(threadId, backend, ownsStartReservation)) return;
+    if (
+      this.usesMultiSlotAcpExecutionModes(backend)
+      && this.threadHasActiveTurn(threadId, backend, ownsStartReservation)
+    ) {
+      return;
+    }
     // Atomic claim: in JS's single-threaded event loop, `Map.delete`
     // returning true gives this caller exclusive ownership of the
     // apply. Concurrent flushes (one from the emit-listener turn-end
@@ -16127,9 +20093,9 @@ export class DesktopBackendRegistry {
       }
       // A downgrade holds the next prompt until it succeeds or the operator
       // cancels it. A failed transfer cannot authorize another privileged turn.
-      const downgrade = queue.backend === "acp:antigravity"
-        && queue.mode === "default"
-        && this.acpBackend.getSession(queue.backend, threadId)?.executionMode === "full-access";
+      const downgrade = this.usesMultiSlotAcpExecutionModes(queue.backend)
+        && executionModePrivilegeRank(queue.mode)
+          < executionModePrivilegeRank(this.acpBackend.getSession(queue.backend, threadId)?.executionMode);
       if (attempts >= MAX_QUEUE_FLUSH_ATTEMPTS && !downgrade) {
         backendRegistryLog.error(
           "auto-cancelling queued execution mode change after repeated failures",
@@ -16195,6 +20161,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.readThreadMcpConnections(request);
   }
 
+  scriptMcpServers(request: ReadThreadMcpConnectionsRequest) {
+    return this.threadMcpConnections.scriptMcpServers(request);
+  }
+
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse> {
@@ -16229,6 +20199,11 @@ export class DesktopBackendRegistry {
       threadId: string;
       locked: boolean;
       note?: string;
+      /**
+       * A Move to another machine: replaces any lock with a `handoff` lock
+       * that links to the thread that took the work over.
+       */
+      continuation?: ThreadLockContinuation;
     },
     origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
     /** False leaves a queue the lock held for the caller to resume. */
@@ -16237,7 +20212,18 @@ export class DesktopBackendRegistry {
     const identity = { backend: request.backend, threadId: request.threadId };
     const current = await this.readThreadLock(request.backend, request.threadId);
     let lock: ThreadLock | undefined;
-    if (request.locked) {
+    if (request.locked && request.continuation) {
+      if (current?.continuation?.handoffId === request.continuation.handoffId) {
+        return { ...identity, lock: current };
+      }
+      const note = normalizeThreadLockNote(request.note);
+      lock = {
+        ...(note ? { note } : {}),
+        lockedAt: Date.now(),
+        source: "handoff",
+        continuation: request.continuation,
+      };
+    } else if (request.locked) {
       const note = request.note === undefined
         ? current?.note
         : normalizeThreadLockNote(request.note);
@@ -16248,6 +20234,8 @@ export class DesktopBackendRegistry {
         ...(current
           ? current.sourceInstanceId ? { sourceInstanceId: current.sourceInstanceId } : {}
           : origin.sourceInstanceId ? { sourceInstanceId: origin.sourceInstanceId } : {}),
+        // Re-noting a moved thread keeps its link to where the work went.
+        ...(current?.continuation ? { continuation: current.continuation } : {}),
       };
       if (current && current.note === lock.note) {
         return { ...identity, lock: current };
@@ -16265,6 +20253,205 @@ export class DesktopBackendRegistry {
       ...identity,
       ...(lock ? { lock } : { previousLock: current }),
     };
+  }
+
+  /**
+   * Batched lock/unlock for multiple local threads in one SQLite commit.
+   * Preserves per-thread lock metadata, notifications, auto-fix lock updates,
+   * and turn-queue unlock resumption.
+   */
+  async setThreadsLock(
+    request: {
+      threads: readonly { backend: AppServerBackendKind; threadId: string }[];
+      locked: boolean;
+      note?: string;
+    },
+    origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
+    options: { resumeQueue?: boolean } = {},
+  ): Promise<Array<SetThreadLockResponse & { changed: boolean; error?: string }>> {
+    if (!request.threads.length) return [];
+    const uniqueThreads: Array<{ backend: AppServerBackendKind; threadId: string; key: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const thread of request.threads) {
+      const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      uniqueThreads.push({ ...thread, key });
+    }
+
+    const readOverlays = async (
+      targets: readonly { backend: AppServerBackendKind; threadId: string }[],
+    ): Promise<Map<string, ThreadOverlayState | undefined>> => {
+      const byBackend = new Map<AppServerBackendKind, string[]>();
+      for (const thread of targets) {
+        const ids = byBackend.get(thread.backend) ?? [];
+        ids.push(thread.threadId);
+        byBackend.set(thread.backend, ids);
+      }
+      const overlaysByKey = new Map<string, ThreadOverlayState | undefined>();
+      for (const [backend, threadIds] of byBackend) {
+        const states = await this.overlayStore.getThreadOverlayStates({ backend, threadIds });
+        for (const threadId of threadIds) {
+          overlaysByKey.set(buildThreadIdentityKey(backend, threadId), states[threadId]);
+        }
+      }
+      return overlaysByKey;
+    };
+
+    const planForOverlays = (
+      targets: readonly { backend: AppServerBackendKind; threadId: string; key: string }[],
+      overlaysByKey: ReadonlyMap<string, ThreadOverlayState | undefined>,
+      now: number,
+    ) => targets.map((identity) => {
+      const current = overlaysByKey.get(identity.key)?.lock;
+      if (request.locked) {
+        const note = request.note === undefined
+          ? current?.note
+          : normalizeThreadLockNote(request.note);
+        const lock: ThreadLock = {
+          ...(note ? { note } : {}),
+          lockedAt: current?.lockedAt ?? now,
+          source: current?.source ?? origin.source,
+          ...(current
+            ? current.sourceInstanceId ? { sourceInstanceId: current.sourceInstanceId } : {}
+            : origin.sourceInstanceId ? { sourceInstanceId: origin.sourceInstanceId } : {}),
+          ...(current?.continuation ? { continuation: current.continuation } : {}),
+        };
+        if (current && current.note === lock.note) {
+          return { identity, current, lock: current, changed: false };
+        }
+        return { identity, current, lock, changed: true };
+      }
+      if (!current) {
+        return { identity, current: undefined, lock: undefined, changed: false };
+      }
+      return { identity, current, lock: undefined, changed: true };
+    });
+
+    const initialPlanned = planForOverlays(uniqueThreads, await readOverlays(uniqueThreads), Date.now());
+    const initialToWrite = initialPlanned.filter((entry) => entry.changed);
+    const errorsByKey = new Map<string, string>();
+    const committedByKey = new Map<string, { identity: { backend: AppServerBackendKind; threadId: string; key: string }; current?: ThreadLock; lock?: ThreadLock }>();
+    const finalPlanByKey = new Map(initialPlanned.map((entry) => [entry.identity.key, entry]));
+
+    if (initialToWrite.length > 0) {
+      const codexLockIds = initialToWrite
+        .filter((entry) => entry.lock && entry.identity.backend === "codex")
+        .map((entry) => entry.identity.threadId);
+
+      const commitAdmitted = async (admittedCodexIds: ReadonlySet<string>, recheckOverlays: boolean) => {
+        const admittedEntries = initialToWrite.filter((entry) =>
+          !(entry.lock && entry.identity.backend === "codex")
+          || admittedCodexIds.has(entry.identity.threadId),
+        );
+        if (!admittedEntries.length) return;
+        // Re-read overlays after awaiting async Codex goal pauses so a concurrent
+        // lock/handoff update arriving during the pause is never clobbered.
+        const freshPlanned = recheckOverlays
+          ? planForOverlays(
+              admittedEntries.map((entry) => entry.identity),
+              await readOverlays(admittedEntries.map((entry) => entry.identity)),
+              Date.now(),
+            )
+          : admittedEntries;
+        for (const entry of freshPlanned) {
+          finalPlanByKey.set(entry.identity.key, entry);
+        }
+        const eligible = freshPlanned.filter((entry) => entry.changed);
+        if (!eligible.length) return;
+        if (this.overlayStore.setThreadsLock) {
+          const outcomes = this.overlayStore.setThreadsLock(eligible.map((entry) => ({
+            backend: entry.identity.backend,
+            threadId: entry.identity.threadId,
+            lock: entry.lock,
+          })));
+          for (let i = 0; i < eligible.length; i += 1) {
+            if (outcomes[i]?.changed !== false) {
+              const entry = eligible[i]!;
+              committedByKey.set(entry.identity.key, entry);
+            }
+          }
+        } else {
+          for (const entry of eligible) {
+            try {
+              await this.overlayStore.setThreadLock({
+                backend: entry.identity.backend,
+                threadId: entry.identity.threadId,
+                lock: entry.lock,
+              });
+              committedByKey.set(entry.identity.key, entry);
+            } catch (error) {
+              errorsByKey.set(
+                entry.identity.key,
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          }
+        }
+      };
+
+      if (codexLockIds.length > 0) {
+        const { errorsByThreadId } = await this.threadGoals.withBatchLockGates(
+          codexLockIds,
+          async (admittedCodexIds) => await commitAdmitted(admittedCodexIds, true),
+        );
+        for (const [threadId, error] of errorsByThreadId) {
+          errorsByKey.set(buildThreadIdentityKey("codex", threadId), error.message);
+        }
+      } else {
+        await commitAdmitted(new Set(), false);
+      }
+
+      // Always publish events and side effects for every lock already committed
+      // to SQLite, even when another thread failed goal-gate preparation.
+      for (const entry of committedByKey.values()) {
+        await this.emit({
+          backend: entry.identity.backend,
+          notification: {
+            method: "thread/lock/updated",
+            params: {
+              threadId: entry.identity.threadId,
+              ...(entry.lock ? { lock: entry.lock } : {}),
+            },
+          },
+        });
+        await this.threadPrAutoDispatchHandler?.lockChanged?.({
+          backend: entry.identity.backend,
+          threadId: entry.identity.threadId,
+          locked: Boolean(entry.lock),
+        });
+        if (!entry.lock && options.resumeQueue !== false) {
+          await this.threadTurnQueue.releaseHold(
+            { backend: entry.identity.backend, threadId: entry.identity.threadId },
+            isThreadLockRefusal,
+          );
+        }
+      }
+    }
+
+    const reportedChangedKeys = new Set<string>();
+    return request.threads.map((identity) => {
+      const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+      const entry = finalPlanByKey.get(key);
+      const error = errorsByKey.get(key);
+      if (error) {
+        return {
+          ...identity,
+          ...(entry?.current ? { lock: entry.current } : {}),
+          changed: false,
+          error,
+        };
+      }
+      const didChange = committedByKey.has(key) && !reportedChangedKeys.has(key);
+      if (didChange) reportedChangedKeys.add(key);
+      const lock = entry?.lock;
+      const current = entry?.current;
+      return {
+        ...identity,
+        ...(lock ? { lock } : current ? { previousLock: current } : {}),
+        changed: didChange,
+      };
+    });
   }
 
   /** Stores a lock as given, or clears it, and publishes the change. */
@@ -16660,6 +20847,109 @@ export class DesktopBackendRegistry {
     };
   }
 
+  /**
+   * Switches the thread's primary checkout to another local branch and makes
+   * it the thread's expected branch, inside the same idle reservation, so no
+   * turn starts in between and the drift dialog never asks about a branch
+   * the operator chose.
+   */
+  async switchThreadBranch(request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> {
+    const identity = { backend: request.backend, threadId: request.threadId };
+    const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) => {
+      const switched = await switchCheckoutBranch(defaultThreadGitRunner, cwd, request.branch);
+      if (!switched.ok) return switched;
+      // The checkout has switched; a failed metadata write must not report
+      // it as a failed switch. The drift check repairs the record later.
+      try {
+        await this.updateThreadExpectedBranch({ ...identity, branch: switched.branch });
+      } catch (error) {
+        backendRegistryLog.warn("switched thread branch but could not record it as expected", {
+          ...identity,
+          branch: switched.branch,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return switched;
+    });
+    if (result.ok) {
+      backendRegistryLog.info("switched thread branch", { ...identity, branch: result.branch, switched: result.switched });
+      await this.publishLocalEvent({
+        backend: request.backend,
+        notification: {
+          method: "navigation/threadDirectories/updated",
+          params: { reason: "selected-thread", threadIds: [request.threadId] },
+        },
+      } as unknown as AgentEvent);
+    }
+    return result;
+  }
+
+  async readThreadCommitPushPlan(
+    request: ReadThreadCommitPushPlanRequest,
+  ): Promise<ReadThreadCommitPushPlanResponse> {
+    const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
+    try {
+      return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
+    } catch (error) {
+      return { ok: false, reason: "failed", message: `Could not read this checkout. ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** Asks the Commit messages helper model for a draft of the uncommitted changes. */
+  async draftThreadCommitMessage(
+    request: DraftThreadCommitMessageRequest,
+  ): Promise<DraftThreadCommitMessageResponse> {
+    const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
+    const material = await readCommitDraftMaterial(defaultThreadGitRunner, cwd);
+    if (!material.stat && material.untracked.length === 0) {
+      return { ok: false, reason: "nothing_to_push", message: "There are no changes to describe." };
+    }
+    const { system, prompt } = buildCommitDraftPrompt(material);
+    const result = await this.generateStructuredObject({
+      helper: "commit_messages",
+      system,
+      prompt,
+      schema: COMMIT_MESSAGE_SCHEMA as unknown as Record<string, unknown>,
+      schemaName: "commit_message",
+      disableExecution: true,
+      timeoutMs: 90_000,
+      turnTimeoutMs: 60_000,
+    });
+    const message = result.status === "ok" ? formatDraftedCommitMessage(result.object) : undefined;
+    if (!message) {
+      return {
+        ok: false,
+        reason: "failed",
+        message: result.status === "unavailable"
+          ? "No helper model is available to draft a message. Write one instead."
+          : "The helper model did not return a message. Write one instead.",
+      };
+    }
+    return { ok: true, message };
+  }
+
+  /**
+   * Stages everything, commits it with the operator's message, and pushes
+   * the branch to its own name on the chosen remote, never forced. Runs in
+   * the idle reservation so an agent cannot write mid-commit.
+   */
+  async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
+    const identity = { backend: request.backend, threadId: request.threadId };
+    const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) =>
+      await commitAndPushCheckout(defaultThreadGitRunner, cwd, {
+        message: typeof request.message === "string" ? request.message : "",
+        remote: typeof request.remote === "string" ? request.remote : "",
+      }));
+    backendRegistryLog.info("thread commit and push", {
+      ...identity,
+      ok: result.ok,
+      ...(result.ok ? { remote: result.remote, committed: Boolean(result.commit) } : { reason: result.reason }),
+    });
+    return result;
+  }
+
   async retainThreadBranchDrift(
     params: RetainThreadBranchDriftRequest,
   ): Promise<RetainThreadBranchDriftResponse> {
@@ -16687,13 +20977,32 @@ export class DesktopBackendRegistry {
     params: SubmitServerRequestRequest
   ): Promise<SubmitServerRequestResponse> {
     this.assertNotBootstrap("submitServerRequest");
+    this.assertOrdinaryThread(params.backend, params.threadId);
     const key = buildPendingRequestKey(params);
     const pending = this.pendingServerRequests.get(key);
     if (!pending) {
       throw new Error(`No pending server request found for ${params.requestId}`);
     }
-    const answeredLatestRequest =
-      this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
+    // Claim the request before the first await. Keeping an answer's
+    // screenshots copies files, and a second answer from another surface
+    // would otherwise also find it pending and be accepted too.
+    if (this.answeringServerRequests.has(key)) {
+      throw new Error(`Server request ${params.requestId} is already being answered`);
+    }
+    this.answeringServerRequests.add(key);
+    try {
+      return await this.submitClaimedServerRequest(params, key, pending);
+    } finally {
+      this.answeringServerRequests.delete(key);
+    }
+  }
+
+  private async submitClaimedServerRequest(
+    params: SubmitServerRequestRequest,
+    key: string,
+    pending: PendingServerRequest,
+  ): Promise<SubmitServerRequestResponse> {
+    const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
       pending.notification.method === "item/tool/requestUserInput"
@@ -16701,9 +21010,14 @@ export class DesktopBackendRegistry {
             backend: params.backend,
             notification:
               pending.notification as AppServerToolRequestUserInputNotification,
-            response: params.response,
+            response,
           })
         : false;
+    // A provider completion or cancellation may have consumed this card during validation.
+    if (this.pendingServerRequests.get(key) !== pending) {
+      throw new Error(`No pending server request found for ${params.requestId}`);
+    }
+    const answeredLatestRequest = this.pendingServerRequests.latestFor(params.backend, params.threadId) === pending;
     this.pendingServerRequests.delete(key);
     // Capture the request already hidden by this card before resolving the
     // provider call. Resolution can immediately create and publish a new
@@ -16711,7 +21025,7 @@ export class DesktopBackendRegistry {
     const remainingRequest = answeredLatestRequest
       ? this.getPendingRequestForThread(params)
       : undefined;
-    pending.resolve(params.response);
+    pending.resolve(response);
     await this.emit({
       backend: params.backend,
       notification: {
@@ -16727,7 +21041,7 @@ export class DesktopBackendRegistry {
     // one interaction card. Restore the remaining request after removing the
     // answered card so it stays actionable without leaving the thread.
     if (remainingRequest && this.getPendingRequestForThread(params) === remainingRequest) {
-      await this.emit({ backend: params.backend, notification: remainingRequest });
+      await this.emitPendingServerRequest(params.backend, remainingRequest);
     }
     if (recordedQuestionnaire) {
       await this.emit({
@@ -16750,6 +21064,55 @@ export class DesktopBackendRegistry {
     };
   }
 
+  /**
+   * Keep an answer's screenshots as thread-owned files and name them in the
+   * answer text, before the pending request is consumed: a screenshot that
+   * cannot be kept fails the submission and leaves the card answerable.
+   */
+  private async withQuestionnaireAnswerImages(
+    params: SubmitServerRequestRequest,
+    notification: AppServerPendingRequestNotification,
+  ): Promise<SubmitServerRequestRequest["response"]> {
+    if (!params.answerImages?.length) {
+      if (notification.method === "item/tool/requestUserInput") {
+        validateQuestionnaireAnswers(notification as AppServerToolRequestUserInputNotification, params.response);
+      }
+      return params.response;
+    }
+    if (notification.method !== "item/tool/requestUserInput") {
+      throw new Error("Screenshots can only be attached to a question's answer.");
+    }
+    if (params.answerImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+      throw new Error(
+        `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+      );
+    }
+    // Refuse a screenshot on a question with no Other answer before any file
+    // is copied: a refused submission must leave no thread asset behind.
+    appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      params.answerImages.map((entry) => ({ questionId: entry.questionId, path: entry.image.path })),
+    );
+    const owned = await ownThreadInputAttachments(
+      params.answerImages.map((entry) => entry.image),
+      params,
+      this.localFilePrivateStorageRoots,
+    );
+    const images = params.answerImages.map((entry, index) => {
+      const image = owned[index];
+      if (image?.type !== "localImage") {
+        throw new Error("Screenshots must be image files.");
+      }
+      return { questionId: entry.questionId, path: image.path };
+    });
+    return appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      images,
+    );
+  }
+
   /** Compact navigation signal only; never expose pending prompts or response options. */
   getNavigationInputRequestThreadKeys(): ReadonlySet<string> {
     const keys = new Set<string>();
@@ -16757,6 +21120,24 @@ export class DesktopBackendRegistry {
       keys.add(buildThreadIdentityKey(pending.backend, pending.notification.params.threadId));
     }
     return keys;
+  }
+
+  /** Compact navigation signal split by Attention wait kind (approval vs structured input). */
+  getNavigationPendingRequestThreadKeysByKind(): {
+    approvalRequestThreadKeys: ReadonlySet<string>;
+    userInputRequestThreadKeys: ReadonlySet<string>;
+  } {
+    const approvalRequestThreadKeys = new Set<string>();
+    const userInputRequestThreadKeys = new Set<string>();
+    for (const pending of this.pendingServerRequests.values()) {
+      const key = buildThreadIdentityKey(pending.backend, pending.notification.params.threadId);
+      if (classifyPendingServerRequestAttentionKind(pending.notification) === "input") {
+        userInputRequestThreadKeys.add(key);
+      } else {
+        approvalRequestThreadKeys.add(key);
+      }
+    }
+    return { approvalRequestThreadKeys, userInputRequestThreadKeys };
   }
 
   /** Every pending server request, for the operator's request list. */
@@ -16774,16 +21155,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): AppServerPendingRequestNotification | undefined {
-    let pendingRequest: AppServerPendingRequestNotification | undefined;
-    for (const pending of this.pendingServerRequests.values()) {
-      if (
-        pending.backend === params.backend
-        && pending.notification.params.threadId === params.threadId
-      ) {
-        pendingRequest = pending.notification;
-      }
-    }
-    return pendingRequest;
+    return this.pendingServerRequests.latestFor(params.backend, params.threadId)?.notification;
   }
 
   ensureDirectoryLaunchpad(
@@ -16824,6 +21196,10 @@ export class DesktopBackendRegistry {
     options?: {
       /** A remote viewer's draft takes no environment metadata from here. */
       skipFilesystemInspection?: boolean;
+      /** Owner-provided provider defaults for an untouched peer draft. */
+      ownerProviderSettings?: NavigationLaunchpadDefaults["providerSettings"];
+      /** Clear settingsTouchedAt when refreshing an empty peer draft from the owner. */
+      clearSettingsTouched?: boolean;
       /** Leave the stored draft as it is unless this holds for it. */
       onlyIf?: (current: NavigationLaunchpadDraft) => boolean;
       /** The instance that owns `directoryKey`, as on an ensure. */
@@ -16864,6 +21240,29 @@ export class DesktopBackendRegistry {
 
   terminateBackgroundTerminal(request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> {
     return this.codexRuntimeSupervisor.terminateBackgroundTerminal(request);
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    const result = await this.codexRuntimeSupervisor.approveGuardianDeniedAction(request);
+    if (result.approved) {
+      const notification = buildGuardianOverrideApprovedNotification({
+        threadId: request.threadId,
+        event: request.event,
+      });
+      if (notification) {
+        await this.emitEvent({
+          backend: request.backend,
+          notification,
+        });
+      }
+    }
+    return result;
+  }
+
+  listCodexHooks(request?: ListCodexHooksRequest): Promise<ListCodexHooksResponse> {
+    return this.codexRuntimeSupervisor.listCodexHooks(request);
   }
 
   stopCodexEnvironmentAction(
@@ -16982,6 +21381,7 @@ export class DesktopBackendRegistry {
 
   close(): Promise<void> {
     this.shutdownRequested = true;
+    this.gitDirectoryService.closeStatusReads();
     this.codexProviderCatalogRetry.close();
     this.threadDirectoryService.cancelLaunchpadCreations();
     this.clearRestartGateTimers();
@@ -16997,6 +21397,10 @@ export class DesktopBackendRegistry {
     } catch {
       return false;
     }
+  }
+
+  assertOwnerAdmission(): void {
+    this.assertThreadOwnership();
   }
 
   private assertThreadOwnership(): void {
@@ -17021,8 +21425,10 @@ export class DesktopBackendRegistry {
     this.threadMcpConnections.clearSessionApprovals();
     this.headlessAutomation.revokeRegistrations();
     this.closed = true;
+    await Promise.allSettled(this.orphanClaudeArchives.values());
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
+    clearInterval(this.inboxSweepTimer);
     this.threadTurnQueue.close();
     this.queuedMessageTitler.close();
     for (const key of [...this.threadArchiveCoordinator.archiveCleanupOverflowRecords.keys()]) this.threadArchiveCoordinator.cancelArchiveCleanupOverflow(key);
@@ -17040,9 +21446,14 @@ export class DesktopBackendRegistry {
     const liveThreadUsageEmitBarrier =
       this.threadUsageLedger.waitForLiveThreadUsageEmitWork();
     this.threadSteering.clear();
+    this.rejectedCodexCompactTurns.clear();
+    this.pendingClaudeCompactions.clear();
+    this.inFlightClaudeCompactionStarts.clear();
+    this.activeClaudeCompactionTurns.clear();
     this.acceptedThreadControlRequests.clear();
     this.acceptedHandoffTaskRequests.clear();
     this.acceptedDynamicToolCalls.clear();
+    this.factoryBuilderStarts.clear();
     this.acceptedActiveTurnControlRequests.clear();
     // A background working-state round outlives the snapshot that scheduled
     // it. `closed` stops a new one, and draining the live ones here keeps the
@@ -17078,10 +21489,11 @@ export class DesktopBackendRegistry {
     // in memory. `closed` prevents either drain from re-arming its timer; the
     // serialized flush chains ensure no write survives close().
     await liveThreadUsageEmitBarrier;
-    await this.threadUsageLedger.currentTokenMiserLedgerReconciliation;
+    await this.threadUsageLedger.drainTokenMiserLedgerWork();
     this.subAgentMonitorService.clearCompletedTaskMonitors();
-    await this.threadUsageLedger.flushLiveThreadUsageLines();
+    await this.threadUsageLedger.flushLiveThreadUsageLines({ force: true });
     await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage();
+    await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.();
     await this.usageTurnStartupRepair;
     await this.threadUsageLedger.completeRunningThreadUsageTurnsAtShutdown();
     // A command streaming at quit time has accounting worth up to one flush
@@ -17103,18 +21515,9 @@ export class DesktopBackendRegistry {
 
     this.codexRuntimeSupervisor.rejectPendingInvalidIdRecoveriesForShutdown();
     const recoveryDrain = this.codexRuntimeSupervisor.invalidIdRecoveryDrain;
-    const resources = [
+    const providers = [
       { name: "acp", close: () => this.acpBackend.close() },
       { name: "claude", close: () => this.claudeBackend.close() },
-      {
-        name: "codex-protocol-capture",
-        close: () => this.codexProtocolCaptureSession?.close(),
-      },
-      { name: "pdf-mcp", close: () => this.pdfToolMcpServer?.close() },
-      {
-        name: "token-miser-hook-bridge",
-        close: () => this.tokenMiserHookBridge?.close(),
-      },
       {
         name: "codex",
         close: async () => {
@@ -17128,17 +21531,49 @@ export class DesktopBackendRegistry {
           }
         },
       },
+    ];
+    const providersClosed = Promise.allSettled(
+      providers.map((provider) => Promise.resolve().then(provider.close)),
+    );
+    const resources = [
+      {
+        name: "codex-protocol-capture",
+        close: () => this.codexProtocolCaptureSession?.close(),
+      },
+      {
+        name: "token-miser-hook-bridge",
+        close: () => this.tokenMiserHookBridge?.close(),
+      },
+      // Providers may send their final MCP session DELETE while closing.
+      {
+        name: "pdf-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.pdfToolMcpServer?.close();
+        },
+      },
+      {
+        name: "agent-tool-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.agentToolMcpServer?.close();
+        },
+      },
+      { name: "bounded-command-capture", close: () => this.boundedCommandCapture.close() },
+      { name: "automatic-command-token-miser", close: () => this.automaticCommandTokenMiser?.close() },
       ...this.captureStores.splice(0).map((store, index) => ({
         name: `capture-${index}`,
         close: () => store.close(),
       })),
     ];
-    const results = await Promise.allSettled(
+    const resourcesClosed = Promise.allSettled(
       resources.map((resource) => Promise.resolve().then(resource.close)),
     );
+    const results = [...await providersClosed, ...await resourcesClosed];
+    const names = [...providers, ...resources].map((resource) => resource.name);
     const failures = results.flatMap((result, index) =>
       result.status === "rejected"
-        ? [{ name: resources[index].name, reason: result.reason }]
+        ? [{ name: names[index], reason: result.reason }]
         : [],
     );
     // Producers are now closed and previously admitted observations drained.
@@ -17148,6 +21583,11 @@ export class DesktopBackendRegistry {
       await this.tokenMiserStore?.flushAll();
     } catch (error) {
       failures.push({ name: "token-miser-replay", reason: error });
+    }
+    try {
+      await this.closeBoundedCommandDecisionsUsageFn?.();
+    } catch (error) {
+      failures.push({ name: "bounded-command-decisions-usage", reason: error });
     }
     if (failures.length > 0) {
       throw new AggregateError(
@@ -17202,12 +21642,22 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason: BackendModelCatalogCallerReason = "thread-start-defaults",
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings> {
     // Preserve OpenAI settings when reading a stored draft or thread. The
     // proxy substitution belongs to launch admission and view projection.
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
-    const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    const options = catalog ?? await this.getBackendLaunchpadOptions(backend, callerReason);
+    // Keep a stale selection editable when opening a saved draft. Admission
+    // still checks the owner's live catalog before starting any thread.
+    if (backend === "codex" && callerReason === "launchpad-defaults"
+      && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
+      const model = options?.models?.find((candidate) => candidate.id === settings.model);
+      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+        return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
+      }
+    }
     const resolved = resolveModelSettingsFromOptions(backend, options, settings);
     return this.applyCodexFastPolicy(backend, resolved);
   }
@@ -17259,6 +21709,7 @@ export class DesktopBackendRegistry {
 
   /** Check provider ownership before accepting input or reserving work on a retained thread. */
   async assertThreadCodexInferenceAvailable(params: Pick<OwnerExecutionRequest, "backend" | "model" | "collaborationMode"> & { threadId: string }): Promise<void> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     if (params.backend !== "codex" || this.codexOpenAiProviderEnabled) return;
     assertOwnerCodexModelSelection(getOwnerHostServices().runtimePolicy, params);
     if (!this.codexClient.modelProviderForThread?.(params.threadId)
@@ -17268,7 +21719,8 @@ export class DesktopBackendRegistry {
     const providerId = this.codexClient.modelProviderForThread?.(params.threadId)
       ?? this.codexClient.reportedModelProviderForThread?.(params.threadId);
     assertOutpostCodexProvider(providerId);
-    if (!this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId)) {
+    if (!this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"))) {
       throw new Error(`Codex model provider ${providerId} is no longer configured on this Outpost.`);
     }
     const collaborationModel = params.collaborationMode?.settings?.model;
@@ -17296,6 +21748,7 @@ export class DesktopBackendRegistry {
    */
   async generateStructuredObject(params: {
     helper: HelperModelId;
+    signal?: AbortSignal;
     model?: string;
     reasoningEffort?: string;
     system: string;
@@ -17324,6 +21777,7 @@ export class DesktopBackendRegistry {
     ) {
       return await this.codexClient.generateStructuredObject({
         helper: params.helper,
+        signal: params.signal,
         system: params.system,
         model: params.model,
         reasoningEffort: params.reasoningEffort,
@@ -17640,11 +22094,25 @@ export class DesktopBackendRegistry {
       ?? (this.context.turnState.hasRegisteredTurn({ ...identity, turnId: pendingId }) ? pendingId : undefined);
   }
 
-  private bindDeferredJobMonitorCreation(threadId: string, turnId: string): void {
+  private rememberCodexCheckoutTools(threadId: string, declared: readonly string[]): void {
+    // Only recent, confirmed deliveries can seed a provider-initiated turn.
+    // Eviction loses a discovery hint, never grants a tool.
+    this.lastCodexCheckoutTools.delete(threadId);
+    rememberBoundedMap(this.lastCodexCheckoutTools, threadId, declared, 256);
+  }
+
+  private bindCodexTurnToolAvailability(threadId: string, turnId: string): void {
     const pendingId = buildPendingTurnId(threadId);
-    if (turnId !== pendingId && this.jobMonitorCreationDeferredTurns.delete(buildActiveTurnKey("codex", threadId, pendingId))) {
-      this.jobMonitorCreationDeferredTurns.add(buildActiveTurnKey("codex", threadId, turnId));
+    if (turnId === pendingId) return;
+    const pending = buildActiveTurnKey("codex", threadId, pendingId);
+    const active = buildActiveTurnKey("codex", threadId, turnId);
+    const declared = this.codexCheckoutDeclarations.get(pending);
+    if (declared) {
+      this.codexCheckoutDeclarations.delete(pending);
+      this.codexCheckoutDeclarations.set(active, declared);
+      this.rememberCodexCheckoutTools(threadId, declared);
     }
+    if (this.jobMonitorCreationDeferredTurns.delete(pending)) this.jobMonitorCreationDeferredTurns.add(active);
   }
 
   private async isJobMonitorCreationEnabled(
@@ -17683,25 +22151,57 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private async codexCapabilityOrientation(
+    params: { backend: AppServerBackendKind; threadId: string },
+    overlay: ThreadOverlayState | undefined,
+    dynamicTools: CodexDynamicToolSpec[] | undefined,
+    client?: BackendClient,
+  ): Promise<string | undefined> {
+    if (params.backend !== "codex" || this.subAgentMonitorService.isTaskMonitorThread(params)) return undefined;
+    const mcp = overlay?.codexAgentToolsMcp === true;
+    const catalog = dynamicTools ? codexCapabilityToolNames(dynamicTools) : overlay?.codexCapabilityToolNames;
+    if (!mcp && !catalog) return undefined;
+    const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
+    const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
+    const forgePolicy = this.forgeToolBridge.resolveForgeToolPolicy();
+    return buildPwrAgentCapabilityOrientation(
+      (name) => isAgentToolAdvertisedLocally(name)
+        && allowsForgeHint(name, forgePolicy)
+        && (mcp || catalog?.includes(name) === true)
+        && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
+        && (name !== CREATE_JOB_MONITOR || monitor === true),
+      search ? "codex" : "codexDirect",
+      codexSkillIndex(client?.readSkillExtraRoots?.()),
+    );
+  }
+
   private async buildCodexParentDynamicTools(
     tokenMiserEnabled: boolean,
     options: {
-      discoveryEnabled?: boolean;
       eagerTools?: ReadonlySet<string>;
       caller?: import("@pwragent/shared/contracts/app-tools").PwrAgentAppManagementContext;
       jobMonitorCreationEnabled?: boolean;
+      tokenMiserOverride?: boolean;
     } = {},
   ): Promise<CodexDynamicToolSpec[]> {
-    const { caller, discoveryEnabled = this.resolveCodexToolDiscoveryFn(), eagerTools } = options;
+    const { caller, eagerTools } = options;
     const jobMonitorCreationEnabled = options.jobMonitorCreationEnabled ?? (caller?.threadId
       ? await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: caller.threadId, turnId: caller.turnId })
       : true);
+    const researchDecisionsReady = await this.isResearchDecisionsReady();
+    const boundedCommandsEnabled = this.resolveTokenMiserBoundedCommands() && this.boundedCommandsEnabled(
+      caller?.threadId ? await this.resolveTokenMiserThreadOverride("codex", caller.threadId) : options.tokenMiserOverride,
+    );
     const tools = withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(
       resolveAgentToolCatalogs({
         currentTurnInputSource: this.currentTurnInputSource,
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
+        workflowHandler: this.workflowHandler,
+        scriptHandler: this.scriptHandler,
+        scriptSdk: this.scriptSdk,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (request) =>
@@ -17710,20 +22210,28 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (request) =>
           await this.handleAgentTaskMonitorRequest(request),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
         forgeToolPolicy: this.forgeToolBridge.resolveForgeToolPolicy(),
         threadOrchestrationHandler: this.threadOrchestrationHandler,
         ...(tokenMiserEnabled ? { tokenMiserStore: this.tokenMiserStore, tokenMiserFocused: this.tokenMiserService?.focused } : {}),
+        boundedCommandCapture: boundedCommandsEnabled ? this.boundedCommandCapture : undefined,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        fileOutlineTool: this.fileOutlineTool,
+        terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
+        factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
+        researchDecisionsReady,
         checkoutHandler: this.checkoutHandler,
         checkoutMode: this.resourceCheckoutToolMode({ backend: "codex", threadId: caller?.threadId }),
       }, { jobMonitorCreationEnabled }),
-    ), discoveryEnabled, eagerTools);
+    ), eagerTools);
     // Tool search reads this catalog too, so it must not name refused tools.
     const allowlist = localAgentToolAllowlist();
     return allowlist ? filterAdvertisedAgentTools(allowlist, tools) : tools;
@@ -17734,16 +22242,15 @@ export class DesktopBackendRegistry {
     threadId: string;
     tokenMiserEnabled: boolean;
     turnId?: string;
+    codexAgentToolsMcp?: true;
+    messagingTurn?: boolean;
   }): Promise<CodexDynamicToolSpec[] | undefined> {
+    if (params.codexAgentToolsMcp) return undefined;
     if (!(await this.supportsTokenMiserDynamicToolsResume(params.client))) {
       return undefined;
     }
-    const discoveryEnabled = this.resolveCodexToolDiscoveryFn();
     return this.buildCodexParentDynamicTools(params.tokenMiserEnabled, {
-      discoveryEnabled,
-      eagerTools: discoveryEnabled
-        ? await this.resolveEagerPwrAgentTools(params.threadId)
-        : undefined,
+      eagerTools: params.messagingTurn ? MESSAGING_EAGER_TOOLS : await this.resolveEagerPwrAgentTools(params.threadId),
       caller: { backend: "codex", threadId: params.threadId },
       jobMonitorCreationEnabled: await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: params.threadId, turnId: params.turnId }),
     });
@@ -17757,10 +22264,6 @@ export class DesktopBackendRegistry {
   private async resolveEagerPwrAgentTools(
     threadId: string,
   ): Promise<ReadonlySet<string> | undefined> {
-    const voiceManager = this.overlayStore.getVoiceManagerThread?.();
-    if (voiceManager?.backend === "codex" && voiceManager.threadId === threadId) {
-      return VOICE_MANAGER_EAGER_TOOLS;
-    }
     const bindings = await this.threadInspectionTools.getThreadInspectionMessagingBindings({
       backend: "codex",
       threadId,
@@ -17771,91 +22274,369 @@ export class DesktopBackendRegistry {
   private async buildSupportedCodexTokenMiserConfig(params: {
     client: BackendClient;
     enabled: boolean;
+    automaticEnabled?: boolean;
   }): Promise<CodexThreadStartParams["config"] | undefined> {
-    if (
-      !params.enabled
-      || !this.tokenMiserCodeModeReducerDescriptorPath
-      || !(await this.supportsTokenMiserCodeModeReducer(params.client))
-    ) {
-      return undefined;
-    }
-    return buildCodexTokenMiserConfig(
-      this.tokenMiserCodeModeReducerDescriptorPath,
-    );
+    const legacySupported = params.enabled
+      && this.tokenMiserCodeModeReducerDescriptorPath
+      && await this.supportsTokenMiserCodeModeReducer(params.client);
+    const bridgeConfig = legacySupported && this.tokenMiserCodeModeReducerDescriptorPath
+      ? buildCodexTokenMiserConfig(this.tokenMiserCodeModeReducerDescriptorPath)
+      : undefined;
+    if (!this.tokenMiserHookBridge || process.platform === "win32") return bridgeConfig;
+
+    const automatic = params.automaticEnabled === true && this.resolveTokenMiserBoundedCommands();
+    const legacyFallback = Boolean(legacySupported)
+      && !hasManagedTokenMiserCapabilityContract(await this.readTokenMiserServerCapabilities(params.client));
+    const hooksEnabled = (automatic && !legacySupported) || legacyFallback;
+    // A retained thread may have opted in on its previous turn. Send the
+    // disabled state on resume when the preference or trust has changed.
+    if (!hooksEnabled && !this.codexClientsWithTokenMiserHooks.has(params.client)) return bridgeConfig;
+    const inventory = await this.inspectTokenMiserHooks(params.client);
+    const enablesHooks = hooksEnabled && inventory?.kind === "ready"
+      && (!automatic || inventory.hooks.some((hook) => hook.eventName === "preToolUse"))
+      && tokenMiserHooksApproved(inventory.hooks)
+      && !(await this.readTokenMiserHookPreference()).declined;
+    const hookConfig = inventory?.kind === "ready" || this.codexClientsWithTokenMiserHooks.has(params.client)
+      ? codexTokenMiserThreadHookConfig(enablesHooks)
+      : undefined;
+    return mergeCodexThreadConfigs(bridgeConfig, hookConfig);
   }
 
-  /**
-   * Bring the Codex-side gate up: the loopback bridge the hook talks to, and
-   * the plugin registration that makes Codex run the hook at all.
-   *
-   * Runs at boot, on every Codex turn start, and when the setting changes.
-   * It used to run only when a *new* thread was created, so an app that
-   * booted and resumed an existing thread had no bridge for that thread until
-   * something else happened to start one — five minutes of fail-open on the
-   * turn this was diagnosed from, nine large results ungated. Every call
-   * after the first is cheap: the bridge start and the plugin install are
-   * memoized, legacy cleanup runs at boot and managed runtime restart, and the activation record is
-   * written only when its state changes.
-   */
-  private async prepareTokenMiserRuntime(): Promise<void> {
-    if (
-      !this.tokenMiserStore
-      || !this.tokenMiserHookBridge
-      || !this.tokenMiserPluginManager
-    ) {
-      return;
-    }
-    this.assertThreadOwnership();
+  private async disableLegacyTokenMiserPlugins(): Promise<void> {
+    if (!this.tokenMiserHookBridge || !this.resolveTokenMiserCodexRuntimeFn) return;
     try {
-      await this.threadUsageLedger.currentTokenMiserLedgerReconciliation;
-      await this.tokenMiserHookBridge.start();
-      const capabilities = await this.readTokenMiserServerCapabilities(
-        this.codexClient,
-      );
-      const managedActivation =
-        hasManagedTokenMiserCapabilityContract(capabilities);
-      if (
-        this.resolveManagedTokenMiserActivationRequiredFn()
-        && !managedActivation
-      ) {
-        throw new Error(
-          TOKEN_MISER_MANAGED_CAPABILITY_REASON,
-        );
+      const { codexCommand, codexEnv } = await this.resolveTokenMiserCodexRuntimeFn();
+      const ids = await listLegacyCodexTokenMiserPlugins({ command: codexCommand, env: codexEnv });
+      if (this.closed || !ids.length) return;
+      await this.codexClient.batchWriteConfig?.({
+        edits: [{
+          keyPath: "plugins",
+          value: Object.fromEntries(ids.map((id) => [id, { enabled: false }])),
+          mergeStrategy: "upsert",
+        }],
+        reloadUserConfig: true,
+      });
+    } catch (error) {
+      backendRegistryLog.debug("Could not retire legacy Token Miser registrations", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private tokenMiserHookConsent?: { card: CodexTokenMiserHookConsent; inventoryFingerprint: string };
+  private tokenMiserHookPreference?: Promise<TokenMiserHookPreference>;
+
+  private readTokenMiserHookPreference(): Promise<TokenMiserHookPreference> {
+    const dir = this.tokenMiserStateDir;
+    return this.tokenMiserHookPreference ??= dir
+      ? readFile(path.join(dir, "codex-hook-preference.json"), "utf8")
+        .then((data): TokenMiserHookPreference => JSON.parse(data) ?? {})
+        .catch(() => ({}))
+      : Promise.resolve({});
+  }
+
+  private async saveTokenMiserHookPreference(preference: TokenMiserHookPreference): Promise<void> {
+    if (this.tokenMiserStateDir) {
+      const target = path.join(this.tokenMiserStateDir, "codex-hook-preference.json");
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      await mkdir(this.tokenMiserStateDir, { recursive: true, mode: 0o700 });
+      await writeFile(temporary, JSON.stringify(preference), { mode: 0o600 });
+      await rename(temporary, target);
+    }
+    this.tokenMiserHookPreference = Promise.resolve(preference);
+  }
+  private tokenMiserHookDecision?: Promise<CodexTokenMiserHookConsent | null>;
+  private readonly codexClientsWithTokenMiserHooks = new WeakSet<BackendClient>();
+  private readonly tokenMiserHookInspections = new WeakMap<
+    BackendClient, { generation?: number; pending: ReturnType<typeof readTokenMiserHookInventory> }
+  >();
+
+  private async inspectTokenMiserHooks(client: BackendClient) {
+    const generation = client.readAppServerGenerationStatus?.().current;
+    let inspection = this.tokenMiserHookInspections.get(client);
+    if (!inspection || inspection.generation !== generation) {
+      inspection = { generation, pending: readTokenMiserHookInventory(client) };
+      this.tokenMiserHookInspections.set(client, inspection);
+    }
+    try {
+      const inventory = await inspection.pending;
+      if (inventory.kind === "ready") this.codexClientsWithTokenMiserHooks.add(client);
+      return inventory;
+    } catch {
+      return undefined;
+    } finally {
+      if (this.tokenMiserHookInspections.get(client) === inspection) {
+        this.tokenMiserHookInspections.delete(client);
       }
-      const codexRuntime = managedActivation
-        ? undefined
-        : await this.resolveTokenMiserCodexRuntimeFn?.();
-      await Promise.all([
-        managedActivation
-          ? Promise.resolve()
-          : codexRuntime
-            ? this.tokenMiserPluginManager.ensureInstalled(codexRuntime)
-            : this.tokenMiserPluginManager.ensurePluginSource(),
-      ]);
+    }
+  }
+
+  private tokenMiserHookConsentEnabled(): boolean {
+    return process.platform !== "win32" && Boolean(this.tokenMiserHookBridge)
+      && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn());
+  }
+
+  private async publishTokenMiserHookConsent(
+    inventory: Awaited<ReturnType<typeof readTokenMiserHookInventory>> | undefined,
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    if (inventory?.kind !== "ready" || !this.tokenMiserHookConsentEnabled()) {
+      this.tokenMiserHookConsent = undefined;
+      return null;
+    }
+    const preference = await this.readTokenMiserHookPreference();
+    const pending = tokenMiserHooksNeedingConsent(inventory.hooks);
+    const optIn = preference.declined && options?.revealDeclined && tokenMiserHooksApproved(inventory.hooks);
+    if (!optIn && (!pending.length || (preference.declined && !options?.revealDeclined))) {
+      if (!options?.includeSettled) return null;
+      return {
+        id: "",
+        status: preference.declined ? "declined" : "approved",
+        hooks: inventory.hooks,
+      };
+    }
+    const hooks = optIn ? inventory.hooks : pending;
+    const inventoryFingerprint = tokenMiserConsentFingerprint(inventory.hooks);
+    const existing = this.tokenMiserHookConsent;
+    if (!existing || existing.inventoryFingerprint !== inventoryFingerprint
+        || tokenMiserConsentFingerprint(existing.card.hooks) !== tokenMiserConsentFingerprint(hooks)) {
+      this.tokenMiserHookConsent = {
+        inventoryFingerprint,
+        card: {
+          id: randomUUID(),
+          status: "needsApproval",
+          hooks,
+          previouslyApprovedCommands: preference.approvedCommands,
+        },
+      };
+    }
+    return this.tokenMiserHookConsent!.card;
+  }
+
+  async readCodexTokenMiserHookConsent(
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    if (!this.tokenMiserHookConsentEnabled() || this.closed || this.isCodexBootstrapDeferredFn()) return null;
+    await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+    if (!this.tokenMiserHookConsentEnabled() || this.closed) return null;
+    // Managed reducer hooks already have their own policy and no user trust prompt.
+    if (this.resolveTokenMiserEnabledFn() && hasManagedTokenMiserCapabilityContract(
+      await this.readTokenMiserServerCapabilities(this.codexClient),
+    )) return null;
+    return await this.publishTokenMiserHookConsent(await this.inspectTokenMiserHooks(this.codexClient), options);
+  }
+
+  async decideCodexTokenMiserHookConsent(
+    id: string,
+    decision: "approve" | "continue",
+  ): Promise<CodexTokenMiserHookConsent | null> {
+    this.assertThreadOwnership();
+    if (this.closed || !this.tokenMiserHookConsentEnabled()) return null;
+    const previous = this.tokenMiserHookDecision;
+    const shown = this.tokenMiserHookConsent;
+    const nextDecision = (async () => {
+      // Each click has its own result. A decline received during an approval
+      // still applies to the profile after the trust write finishes.
+      await previous?.catch(() => undefined);
+      const available = () => this.tokenMiserHookConsentEnabled() && !this.closed;
+      if (!available()) return null;
+      if (shown?.card.id !== id) {
+        const current = await this.readCodexTokenMiserHookConsent({ revealDeclined: true });
+        if (!current && decision === "continue") {
+          throw new Error("The Token Miser request changed. Check the current hook approval before sending.");
+        }
+        return current;
+      }
+      if (decision === "continue") {
+        await this.saveTokenMiserHookPreference({ ...await this.readTokenMiserHookPreference(), declined: true });
+        this.tokenMiserHookConsent = undefined;
+        return null;
+      }
+      await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+      if (!available()) return null;
+      const inventory = await approveTokenMiserHooks(
+        this.codexClient,
+        shown.card.hooks,
+        available,
+        shown.inventoryFingerprint,
+      );
+      if (available() && inventory.kind === "ready" && tokenMiserHooksApproved(inventory.hooks)
+          && tokenMiserConsentFingerprint(inventory.hooks) === shown.inventoryFingerprint) {
+        await this.saveTokenMiserHookPreference({
+          approvedCommands: Object.fromEntries(inventory.hooks.map(({ key, command }) => [key, command ?? ""])),
+        });
+        await this.prepareTokenMiserRuntime();
+      } else if (inventory.kind !== "ready") {
+        throw new Error("Codex could not verify Token Miser hook approval.");
+      }
+      return await this.publishTokenMiserHookConsent(inventory, { revealDeclined: true });
+    })();
+    this.tokenMiserHookDecision = nextDecision;
+    try {
+      return await nextDecision;
+    } finally {
+      if (this.tokenMiserHookDecision === nextDecision) this.tokenMiserHookDecision = undefined;
+    }
+  }
+
+  /** Prepare the owner bridge, then inspect Codex trust without changing it. */
+  private async prepareTokenMiserRuntime(): Promise<void> {
+    if (!this.tokenMiserStore || !this.tokenMiserHookBridge) return;
+    this.assertThreadOwnership();
+    const legacyEnabled = this.resolveTokenMiserEnabledFn();
+    const automaticV2Enabled = process.platform !== "win32" && this.resolveTokenMiserBoundedCommands();
+    if (!legacyEnabled && !automaticV2Enabled) return;
+    try {
+      await this.tokenMiserHookBridge.start();
+      const capabilities = legacyEnabled
+        ? await this.readTokenMiserServerCapabilities(this.codexClient)
+        : undefined;
+      const managed = hasManagedTokenMiserCapabilityContract(capabilities);
+      if (!automaticV2Enabled && this.resolveManagedTokenMiserActivationRequiredFn() && !managed) {
+        throw new Error(TOKEN_MISER_MANAGED_CAPABILITY_REASON);
+      }
+      const inventory = managed ? undefined : await this.inspectTokenMiserHooks(this.codexClient);
+      await this.publishTokenMiserHookConsent(inventory);
       this.tokenMiserRuntimePreparationFailure = undefined;
       await this.recordTokenMiserActivation(
-        this.tokenMiserReducerCapabilityState === "supported"
+        managed || (inventory?.kind === "ready" && tokenMiserHooksApproved(inventory.hooks))
           ? { state: "active" }
           : {
-              reason: this.tokenMiserReducerCapabilityState === "unsupported"
-                ? this.resolveManagedTokenMiserActivationRequiredFn()
-                  ? TOKEN_MISER_MANAGED_CAPABILITY_REASON
-                  : "Codex runtime lacks Token Miser reducer model-guidance v1."
-                : "Waiting for Codex to report Token Miser output reducer support.",
               state: "unavailable",
+              reason: inventory?.kind === "ready"
+                ? "Review the Token Miser hooks before using them in PwrAgent."
+                : "Token Miser hooks are unavailable in this Codex session.",
             },
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (this.tokenMiserRuntimePreparationFailure !== reason) {
+        backendRegistryLog.warn("Token Miser runtime preparation failed open", { error: reason });
+      }
       this.tokenMiserRuntimePreparationFailure = reason;
-      backendRegistryLog.warn("Token Miser runtime preparation failed open", {
-        error: reason,
-      });
-      // Failing open keeps the turn running, but it also makes an inert gate
-      // indistinguishable from one that had nothing to gate. Record it so the
-      // Settings screen can say the feature is on but not running.
       await this.recordTokenMiserActivation({ reason, state: "unavailable" });
     }
+  }
+
+  private restoreCodexCommandItemDisplay(
+    notification: AppServerNotification,
+  ): AppServerNotification {
+    if (
+      notification.method !== "item/started"
+      && notification.method !== "item/completed"
+    ) {
+      return notification;
+    }
+    const item = readRecord(notification.params.item);
+    if (item?.type !== "commandExecution" || typeof item.id !== "string") {
+      return notification;
+    }
+    const rawCommand = readOptionalString(item.command);
+    const originalCommand = this.automaticCommandTokenMiser?.getOriginalCommand(
+      "codex",
+      notification.params.threadId,
+      item.id,
+    ) ?? (rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined);
+    if (!originalCommand) {
+      return notification;
+    }
+    const { commandActions: _commandActions, ...restItem } = item;
+    return {
+      ...notification,
+      params: {
+        ...notification.params,
+        item: {
+          ...restItem,
+          command: originalCommand,
+        },
+      },
+    } as AppServerNotification;
+  }
+
+  private restoreCodexCommandApprovalDisplay(
+    request: AppServerPendingRequestNotification,
+  ): AppServerPendingRequestNotification {
+    if (
+      request.method !== "item/commandExecution/requestApproval"
+      && request.method !== "execCommandApproval"
+    ) {
+      return request;
+    }
+    const params = request.params as Record<string, unknown>;
+    const itemId = readOptionalString(params.itemId) ?? readOptionalString(params.callId);
+    const rawCommand = typeof params.command === "string"
+      ? params.command
+      : Array.isArray(params.command) && params.command.length > 0
+        && typeof params.command[params.command.length - 1] === "string"
+        ? params.command[params.command.length - 1] as string
+        : undefined;
+    const originalCommand = (
+      itemId
+        ? this.automaticCommandTokenMiser?.getOriginalCommand(
+            "codex",
+            request.params.threadId,
+            itemId,
+          )
+        : undefined
+    ) ?? (rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined);
+    if (!originalCommand) {
+      return request;
+    }
+    if (request.method === "item/commandExecution/requestApproval") {
+      const {
+        proposedExecpolicyAmendment: _proposedExecpolicyAmendment,
+        commandActions: _commandActions,
+        ...restParams
+      } = request.params;
+      return {
+        ...request,
+        params: {
+          ...restParams,
+          command: originalCommand,
+        },
+      };
+    }
+    const nextCommand = typeof request.params.command === "string"
+      ? originalCommand
+      : Array.isArray(request.params.command) && request.params.command.length > 0
+        ? [...request.params.command.slice(0, -1), originalCommand]
+        : request.params.command;
+    return {
+      ...request,
+      params: {
+        ...request.params,
+        command: nextCommand,
+      },
+    };
+  }
+
+  private discardCodexCommandSlotIfRejected(
+    request: AppServerPendingRequestNotification,
+    response: unknown,
+  ): void {
+    if (
+      !this.automaticCommandTokenMiser
+      || (request.method !== "item/commandExecution/requestApproval"
+        && request.method !== "execCommandApproval")
+    ) {
+      return;
+    }
+    const decision = readRecord(response)?.decision;
+    const isRejected = decision === "decline"
+      || decision === "cancel"
+      || decision === "denied"
+      || decision === "abort";
+    if (!isRejected) {
+      return;
+    }
+    const params = request.params as Record<string, unknown>;
+    const itemId = readOptionalString(params.itemId) ?? readOptionalString(params.callId);
+    if (!itemId) {
+      return;
+    }
+    void this.automaticCommandTokenMiser
+      .discardToolCall("codex", request.params.threadId, itemId)
+      .catch(() => undefined);
   }
 
   private lastRecordedTokenMiserActivation?: string;
@@ -17947,8 +22728,11 @@ export class DesktopBackendRegistry {
     } else {
       for (const providerId of reread ?? []) this.codexModelProviderCatalog?.invalidateProvider(providerId);
     }
-    this.modelCatalog.invalidate("codex");
-    const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry").then(
+    this.invalidateCodexModelCatalog();
+    const catalogRevision = this.codexModelCatalogRevision;
+    const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry", {
+      retainOnFailure: this.codexSummaryDiscovered,
+    }).then(
       (models) => ({ models }),
       (error: unknown) => ({ error }),
     );
@@ -17958,8 +22742,10 @@ export class DesktopBackendRegistry {
       || generation !== this.codexBackendGeneration
       || providerRevision !== this.codexModelProviderRevision
       || refreshRevision !== this.codexModelProviderRefreshRevision
+      || catalogRevision !== this.codexModelCatalogRevision
     ) return { states, published: false };
     if ("error" in result) throw result.error;
+    this.rememberDiscoveredCodexModels(result.models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
     this.codexProviderCatalogRetry.observe(states);
@@ -18010,6 +22796,7 @@ export class DesktopBackendRegistry {
 
   /** Windows and federation peers re-read backend summaries on this. */
   private async emitCodexProviderStatusUpdated(): Promise<void> {
+    this.codexSummaryBroadcastBaseline = undefined;
     await this.emit({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
   }
 
@@ -18030,7 +22817,7 @@ export class DesktopBackendRegistry {
     this.codexModelProviderRevision += 1;
     const revision = this.codexModelProviderRevision;
     this.codexModelProviderCatalog?.invalidate();
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     const publication = this.codexModelProviderPublication.then(async () => {
       // The same save may have changed the Codex launch. Whichever config
       // subscriber ran first, wait for that invalidation to settle. Its
@@ -18044,7 +22831,10 @@ export class DesktopBackendRegistry {
       if (this.closed || revision !== this.codexModelProviderRevision) return;
       if (this.codexBackendSummary) {
         try {
-          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) return;
+          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) {
+            await this.publishOpenCodeOnlyProviderCatalogs(revision);
+            return;
+          }
         } catch (error) {
           backendRegistryLog.warn("Codex model list unavailable after a model provider change", {
             error: error instanceof Error ? error.message : String(error),
@@ -18062,10 +22852,30 @@ export class DesktopBackendRegistry {
         }
       }
       if (this.closed || revision !== this.codexModelProviderRevision) return;
+      await this.publishOpenCodeOnlyProviderCatalogs(revision);
       await this.emitCodexProviderStatusUpdated();
     });
     this.codexModelProviderPublication = publication.catch(() => undefined);
     return publication;
+  }
+
+  /**
+   * Discover OpenCode-only providers (skipped by Codex's `listModelOptions`)
+   * after a config save and notify windows/peers to re-read OpenCode's
+   * summary once invalidation and discovery have settled.
+   */
+  private async publishOpenCodeOnlyProviderCatalogs(revision: number): Promise<void> {
+    const openCodeOnly = this.resolveCodexModelProvidersFn().filter((provider) =>
+      providerRunsOnHarness(provider, "opencode") && !providerRunsOnHarness(provider, "codex"),
+    );
+    if (openCodeOnly.length > 0) {
+      await this.codexModelProviderCatalog?.discoverProviders(openCodeOnly).catch(() => undefined);
+    }
+    if (this.closed || revision !== this.codexModelProviderRevision) return;
+    await this.emit({
+      backend: "acp:opencode",
+      notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+    });
   }
 
   /**
@@ -18085,11 +22895,19 @@ export class DesktopBackendRegistry {
       || refreshRevision !== this.codexModelProviderRefreshRevision
     ) return;
     const { codexModelProviders: _previousStates, ...rest } = summary;
-    const ownModels = (summary.launchpadOptions?.models ?? []).filter((model) => !model.providerId);
     const known = this.codexModelProviderCatalog?.knownCatalog() ?? { models: [], states: [] };
+    // A heartbeat can finish while the provider endpoints are pending. Join
+    // the saved rows to the latest OpenAI snapshot without renewing its age.
+    // Changing snapshot identity also fences a heartbeat still in flight.
+    const snapshot = this.modelCatalog.readSnapshot("codex");
+    const ownModels = (snapshot?.models ?? summary.launchpadOptions?.models ?? []).filter((model) => !model.providerId);
+    const models = [...ownModels, ...known.models];
+    if (snapshot) {
+      this.modelCatalog.replaceSnapshot("codex", snapshot, models, snapshot.checkedAt);
+    }
     this.codexBackendSummary = {
       ...rest,
-      launchpadOptions: this.buildCodexLaunchpadOptions([...ownModels, ...known.models]),
+      launchpadOptions: this.buildCodexLaunchpadOptions(models),
       ...(known.states.length ? { codexModelProviders: known.states } : {}),
     };
     // The failed model list read never observed these states; a provider
@@ -18102,10 +22920,84 @@ export class DesktopBackendRegistry {
     await this.codexModelProviderPublication;
   }
 
-  private readCodexDefaultModelsOnce(
+  private invalidateCodexModelCatalog(): void {
+    this.codexModelCatalogRevision += 1;
+    this.modelCatalog.invalidate("codex");
+    this.codexModelRevalidationFailures = 0;
+    this.codexModelRevalidationRetryAt = 0;
+  }
+
+  /** Reuses the live generation's heartbeat. Readers keep the last good catalog during I/O. */
+  async revalidateLiveCodexModelCatalog(): Promise<void> {
+    const summary = this.codexBackendSummary;
+    const snapshot = this.modelCatalog.readSnapshot("codex");
+    const now = performance.now();
+    if (
+      this.closed || this.shutdownRequested || !this.codexOpenAiProviderEnabled
+      || !summary?.available || !snapshot || this.codexLiveSummaryRefresh
+      || !this.codexClient.hasAppServerProcess?.() || this.codexClient.isAuthenticationRequired?.()
+      || this.codexModelRevalidationRunning || now < this.codexModelRevalidationRetryAt
+      || now - snapshot.checkedAt < 60 * 60_000
+    ) return;
+    this.codexModelRevalidationRunning = true;
+    const accountRevision = this.codexAccountRevision;
+    const sameAccount = () => accountRevision === this.codexAccountRevision;
+    const stillRunning = () => !this.closed && !this.shutdownRequested && this.codexOpenAiProviderEnabled
+      && sameAccount() && this.codexClient.hasAppServerProcess?.();
+    try {
+      const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" }, sameAccount);
+      const currentSummary = this.codexBackendSummary;
+      if (!ownModels || !stillRunning() || !currentSummary) return;
+      const providerModels = currentSummary.launchpadOptions?.models?.filter((model) => model.providerId) ?? [];
+      const models = [...ownModels, ...providerModels];
+      if (!this.modelCatalog.replaceSnapshot("codex", snapshot, models)) return;
+      const launchpadOptions = this.buildCodexLaunchpadOptions(models);
+      this.lastDiscoveredCodexOwnModels = ownModels;
+      this.codexModelRevalidationFailures = 0;
+      this.codexModelRevalidationRetryAt = 0;
+      if (JSON.stringify(launchpadOptions) !== JSON.stringify(currentSummary.launchpadOptions)) {
+        this.codexBackendSummary = { ...currentSummary, launchpadOptions };
+        await this.emitCodexProviderStatusUpdated();
+      }
+    } catch (error) {
+      if (stillRunning() && this.modelCatalog.readSnapshot("codex") === snapshot) {
+        const retryMinutes = [5, 10, 20, 40, 60];
+        const minutes = retryMinutes[this.codexModelRevalidationFailures] ?? 60;
+        this.codexModelRevalidationFailures = Math.min(this.codexModelRevalidationFailures + 1, retryMinutes.length - 1);
+        this.codexModelRevalidationRetryAt = performance.now() + minutes * 60_000;
+        backendRegistryLog.warn("Codex live model catalog revalidation failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } finally {
+      this.codexModelRevalidationRunning = false;
+    }
+  }
+
+  private rememberDiscoveredCodexModels(models: readonly BackendModelOption[]): void {
+    const ownModels = models.filter((model) => !model.providerId);
+    if (ownModels.length > 0) {
+      this.lastDiscoveredCodexOwnModels = ownModels;
+    }
+  }
+
+  private async readCodexDefaultModelsOnce(
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
-    return this.modelCatalog.readModels("codex", callerReason);
+    const catalogRevision = this.codexModelCatalogRevision;
+    const backendGeneration = this.codexBackendGeneration;
+    const models = await this.modelCatalog.readModels("codex", callerReason, {
+      retainOnFailure: this.codexSummaryDiscovered,
+    });
+    if (
+      !this.closed
+      && catalogRevision === this.codexModelCatalogRevision
+      && backendGeneration === this.codexBackendGeneration
+      && this.modelCatalog.readSnapshot("codex")?.models === models
+    ) {
+      this.rememberDiscoveredCodexModels(models);
+    }
+    return models;
   }
 
   private async getBackendLaunchpadOptions(
@@ -18117,7 +23009,13 @@ export class DesktopBackendRegistry {
       return this.acpBackend.getLaunchpadOptions(backend);
     }
 
-    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => []);
+    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => {
+      const known = this.codexModelProviderCatalog?.knownCatalog().models ?? [];
+      const own = this.codexOpenAiProviderEnabled
+        ? (this.lastDiscoveredCodexOwnModels ?? [])
+        : [];
+      return [...own, ...known];
+    });
     return this.buildCodexLaunchpadOptions(models);
   }
 
@@ -18127,7 +23025,8 @@ export class DesktopBackendRegistry {
 
   private isConfiguredCodexHelperModel(model: string | undefined): boolean {
     const providerId = model ? parseCodexProviderModelId(model).providerId : undefined;
-    return this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId);
+    return this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"));
   }
 
   private listActiveCodexWorkThreadIds(): string[] {
@@ -18168,8 +23067,15 @@ export class DesktopBackendRegistry {
   }
 
   private subscribeClient(backend: AppServerBackendKind, client: BackendClient): void {
-    this.unsubscribers.push(
-      client.onNotification(async (notification) => {
+    const handlers = this.clientHandlers(backend, client);
+    this.unsubscribers.push(client.onNotification(handlers.onNotification));
+    if (client.onRequest) this.unsubscribers.push(client.onRequest(handlers.onRequest));
+  }
+
+  private clientHandlers(backend: AppServerBackendKind, client: BackendClient) {
+    return {
+      onRequest: (request: AppServerPendingRequestNotification) => this.handleServerRequest(backend, request),
+      onNotification: async (notification: AppServerNotification) => {
         if (backend === "codex" && notification.method === "thread/goal/updated") {
           const { threadId, goal } = (notification as Extract<AppServerNotification, { method: "thread/goal/updated" }>).params;
           this.threadGoals.observe(threadId, goal);
@@ -18179,19 +23085,44 @@ export class DesktopBackendRegistry {
           this.threadGoals.observe(notification.params.threadId, null);
           return;
         }
+        const codexStatusSequence = backend === "codex" && (
+          notification.method === "thread/status/changed"
+          || notification.method === "turn/started"
+          || notification.method === "turn/completed"
+          || notification.method === "turn/failed"
+          || notification.method === "turn/cancelled"
+        )
+          ? this.reserveCodexThreadStatusObservationSequence()
+          : undefined;
         const codexStartDelivery = backend === "codex" && notification.method === "turn/started"
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
         if (codexStartDelivery && !isPendingTurnId(codexStartDelivery.threadId, codexStartDelivery.turnId)) {
+          const { threadId, turnId } = codexStartDelivery;
+          this.codexRuntimeSupervisor.observeCodexTurnStarted(
+            threadId, turnId, this.codexMessageContextTurnObservations.get(threadId)?.get(turnId),
+          );
           this.managedReviewService.candidateLedger.confirmToolTurn({ backend, ...codexStartDelivery });
         }
-        if (backend === "codex" && (notification.method === "turn/completed"
-          || notification.method === "turn/failed" || notification.method === "turn/cancelled")) {
-          const turnId = turnIdFromTerminalNotification(notification);
-          if (turnId) {
-            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId: notification.params.threadId, turnId });
+        const codexTerminal = backend === "codex" && (notification.method === "turn/completed"
+          || notification.method === "turn/failed" || notification.method === "turn/cancelled")
+          ? notification as Extract<AppServerNotification, { method: "turn/completed" | "turn/failed" | "turn/cancelled" }>
+          : undefined;
+        let observedCodexTerminal: ReturnType<CodexRuntimeSupervisor["observeCodexOperationTerminal"]>;
+        if (codexTerminal) {
+          const { threadId } = codexTerminal.params;
+          const turnId = turnIdFromTerminalNotification(codexTerminal);
+          // A terminal turn/start response can race or precede its own wire
+          // notification. Claim the failure before the first observer awaits.
+          if (codexTerminal.method === "turn/failed" && turnId) {
+            if (this.getTurnError("codex", threadId, turnId)) return;
+            this.rememberTurnError("codex", threadId, codexTerminal);
           }
-          this.context.turnState.observeTurnTerminal(notification.params.threadId, turnId);
+          observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
+          if (turnId) {
+            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
+          }
+          this.context.turnState.observeTurnTerminal(threadId, turnId);
         }
         try {
           if (backend === "codex" && notification.method === "thread/started") {
@@ -18249,9 +23180,14 @@ export class DesktopBackendRegistry {
             backend === "codex" &&
             notification.method === "thread/codexSettings/observed"
           ) {
-            await this.recordObservedCodexSettings(notification);
+            // Notifications are partial patches. Apply each read, write and
+            // update event in wire order without blocking unrelated threads.
+            await this.threadModelSettings.runCodexSettingsObservation(
+              notification.params.threadId,
+              () => this.recordObservedCodexSettings(notification),
+            );
           }
-          if (this.shouldInvalidateThreadListCacheForNotification(notification.method)) {
+          if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
           }
           if (notification.method === "thread/archived") {
@@ -18302,42 +23238,40 @@ export class DesktopBackendRegistry {
               );
             }
           }
-          await this.headlessAutomation.emitHeadlessAutomationLifecycle(backend, notification);
+          const displayNotification = backend === "codex"
+            ? this.restoreCodexCommandItemDisplay(notification)
+            : notification;
+          await this.headlessAutomation.emitHeadlessAutomationLifecycle(backend, displayNotification);
           await this.emit({
             backend,
-            notification,
+            notification: displayNotification,
             ...(headlessErrorNoticeContext
               ? { errorNoticeContext: headlessErrorNoticeContext }
               : {}),
-          }, undefined, codexStartDelivery);
+          }, codexStatusSequence, codexStartDelivery);
           if (
-            backend === "codex"
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
               || notification.method === "turn/cancelled"
             )
           ) {
-            this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            if (backend === "codex") {
+              this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-              notification as Extract<
-                AppServerNotification,
-                { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
-              >,
-            );
           }
         } finally {
           if (codexStartDelivery) this.context.turnState.endStartDelivery(codexStartDelivery);
+          if (codexTerminal) {
+            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
+              codexTerminal, observedCodexTerminal,
+            );
+          }
         }
-      }),
-    );
-
-    if (client.onRequest) {
-      this.unsubscribers.push(
-        client.onRequest(async (request) => await this.handleServerRequest(backend, request)),
-      );
-    }
+      },
+    };
   }
 
   private async recordObservedCodexSettings(
@@ -18358,6 +23292,7 @@ export class DesktopBackendRegistry {
       return;
     }
     const observed = {
+      ...this.observedCodexSettingsByThread.get(params.threadId),
       ...(typeof params.fastMode === "boolean" ? { fastMode: params.fastMode } : {}),
       ...(typeof params.serviceTier === "string" || params.serviceTier === null
         ? { serviceTier: params.serviceTier }
@@ -18382,6 +23317,7 @@ export class DesktopBackendRegistry {
         serviceTier: current?.serviceTier,
         fastMode: current?.fastMode,
       };
+      if (current?.model === modelSettings.model && current?.reasoningEffort === modelSettings.reasoningEffort) return;
       await this.overlayStore.setThreadModelSettings({
         backend: "codex",
         threadId: params.threadId,
@@ -18433,11 +23369,13 @@ export class DesktopBackendRegistry {
     backend?: AppServerBackendKind;
     callerReason?: ThreadListCallerReason;
     enrichDirectories?: boolean;
+    enrichEnvironmentOptions?: boolean;
     filter?: string;
     forceRefresh?: boolean;
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    requireComplete?: boolean;
   }): string {
     const includesCodex = params.backend === undefined || params.backend === "codex";
     const codexDirectoryBackfill =
@@ -18452,11 +23390,15 @@ export class DesktopBackendRegistry {
       backend: params.backend ?? "all",
       codexDirectoryBackfill,
       enrichDirectories: params.enrichDirectories === true,
+      // Admission lookups must never join a pending environment-enriched list.
+      enrichEnvironmentOptions: params.enrichEnvironmentOptions ?? shouldEnrichThreadEnvironmentOptions(params.callerReason),
       revalidateDirectories: includesCodex && params.enrichDirectories === true && params.forceRefresh === true,
       filter: params.filter?.trim() ?? "",
       limit: params.limit,
       maxPages: params.maxPages,
       skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh === true,
+      // A failed authoritative read must not evict the sidebar's saved rows.
+      requireComplete: params.requireComplete === true,
     });
   }
 
@@ -18472,11 +23414,17 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     cacheKey: string,
     now: number,
   ): ThreadListCacheHit | undefined {
     if (params.forceRefresh === true) {
+      // Display policy does not make an ordinary pending inventory fresh.
+      // Two cache-only refreshes can still share the same forced observation.
+      const pending = this.threadListCache.get(cacheKey);
+      if (params.cacheOnlyArchivedMetadata && !pending?.forceRefresh) return undefined;
+      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh")) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
@@ -18552,13 +23500,22 @@ export class DesktopBackendRegistry {
   // Display metadata and navigation refreshes do not change checkout ownership.
   // Only actual workspace mutations may invalidate a removal's safety scan.
   private invalidateThreadListCache(backend?: AppServerBackendKind, workspaceChanged = false, threadId?: string, paths: readonly string[] = []): void {
-    this.threadListCacheRevision++;
     if (workspaceChanged) {
       this.threadArchiveCoordinator.advanceArchiveWorkspaceRevision();
       if (backend) this.threadArchiveCoordinator.recordArchiveWorkspaceChange(threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, paths.length > 0);
     }
+    if (!backend) this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
+    this.evictThreadListCache(backend);
+  }
+
+  private evictThreadListCache(backend?: AppServerBackendKind): void {
+    this.threadListCacheRevision++;
+    this.savedStartupThreadRead = undefined;
+    if (!backend || backend === "codex") {
+      this.pendingOppositeMembership.clear();
+      this.forcedCodexArchiveCacheKey = undefined;
+    }
     if (!backend) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
       this.threadListCache.clear();
       return;
     }
@@ -18575,7 +23532,10 @@ export class DesktopBackendRegistry {
     return this.threadDirectoryService.refreshThreadDirectoryRelationship(params);
   }
 
-  private shouldInvalidateThreadListCacheForNotification(method: string): boolean {
+  private shouldInvalidateThreadListCacheForNotification(notification: AppServerNotification): boolean {
+    const { method } = notification;
+    if (method === "navigation/invalidated") return notification.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD;
+    if (method === "thread/subAgents/updated" || method === "thread/started") return notification.params.navigationChanged !== false;
     return (
       method === "navigation/threadDirectories/updated" ||
       method === "thread/branch/updated" ||
@@ -18588,9 +23548,7 @@ export class DesktopBackendRegistry {
       method === "thread/parent/cleared" ||
       method === "thread/parent/set" ||
       method === "thread/rewound" ||
-      method === "thread/started" ||
       method === "thread/status/changed" ||
-      method === "thread/subAgents/updated" ||
       method === "thread/subthreadOrder/updated" ||
       method === "thread/subthreadsCollapsed/updated" ||
       method === "thread/unarchived" ||
@@ -18609,13 +23567,17 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    cacheOnlyArchivedMetadata?: boolean;
   } = {}, diagnostics?: {
     callerReason?: string;
     ownerId?: string;
-  }): Promise<AppServerThreadSummary[]> {
+  }, onProviderListed?: () => void): Promise<AppServerThreadSummary[]> {
+    const observationSequence = this.reserveThreadInfoObservation();
+    const statusSequence = this.reserveCodexThreadStatusObservationSequence();
     const observedFilterThreadIds =
       this.observedCodexThreadIdsMatchingFilter(params.filter);
     let incomplete = false;
+    let providerListingFailed = false;
     // Codex applies searchTerm before returning rows. During its naming lag,
     // fetch unfiltered candidates only when a live observed title matches the
     // query, then retain just those thread ids alongside provider matches.
@@ -18626,11 +23588,8 @@ export class DesktopBackendRegistry {
           // cannot authorize absence. Retry an unexpectedly short walk sooner.
           .listThreads(params, diagnostics, params.maxPages === undefined ? () => { incomplete = true; } : undefined)
           .catch(async (error) => {
-            if (
-              diagnostics?.callerReason === "archive-cleanup"
-              || diagnostics?.callerReason === "startup-provider-refresh"
-              || diagnostics?.callerReason === "authentication-recovery"
-            ) {
+            providerListingFailed = true;
+            if (requiresSuccessfulCodexThreadList(diagnostics?.callerReason)) {
               throw error;
             }
 
@@ -18666,6 +23625,7 @@ export class DesktopBackendRegistry {
             })
           : Promise.resolve([]),
       ]);
+    if (!providerListingFailed) onProviderListed?.();
     if (!params.archived && this.reportedCodexForks.size > 0) {
       // A provider page can already contain a fork while its RPC is still
       // finishing. Pair the start before publishing any of those rows to an
@@ -18726,6 +23686,9 @@ export class DesktopBackendRegistry {
       allThreads,
       params,
     );
+    // A pending start's placeholder carries the owner's own rename, so only a
+    // row the provider listed can acknowledge it.
+    const providerListedThreadIds = new Set(allThreads.map((thread) => thread.id));
 
     const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
     const overlaysByThreadId = await readOverlays.call(this.overlayStore, {
@@ -18774,19 +23737,32 @@ export class DesktopBackendRegistry {
     ) {
       this.recordCodexVisibleThreadCount(visibleThreads.length);
     }
+    // A listing that started before an archive must not write workspace
+    // overlays or cwd syncs onto a thread whose archive cleanup is in flight.
+    const isStaleActiveObservation = params.archived
+      ? undefined
+      : (threadId: string) =>
+          this.threadArchiveCoordinator.isActiveObservationStale(
+            { backend: "codex", threadId },
+            observationSequence,
+          );
+    const currentActiveThreads = isStaleActiveObservation
+      ? visibleThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+      : visibleThreads;
     // Archive cleanup also lists archived threads. Reading that collection
     // must not try to reopen their workspaces or classify them as missing.
     if (!params.archived) {
       this.threadWorkspaceService.schedulePendingCodexWorkspaceCwdSyncs({
         overlaysByThreadId,
-        threads: visibleThreads,
+        threads: currentActiveThreads,
       });
     }
     const reconciledOverlaysByThreadId =
       await this.threadDirectoryService.reconcileCodexDirectoryRelationshipsFromSource({
         diagnostics,
+        isObservationStale: isStaleActiveObservation,
         overlaysByThreadId,
-        threads: visibleThreads,
+        threads: currentActiveThreads,
       });
     Object.assign(overlaysByThreadId, reconciledOverlaysByThreadId);
     if (
@@ -18794,11 +23770,15 @@ export class DesktopBackendRegistry {
       params.enrichDirectories === false &&
       shouldBackfillCodexDirectoryRelationships(diagnostics?.callerReason)
     ) {
+      const backfillThreads = isStaleActiveObservation
+        ? currentActiveThreads.filter((thread) => !isStaleActiveObservation(thread.id))
+        : currentActiveThreads;
       const updatedOverlaysByThreadId =
         await this.threadDirectoryService.backfillMissingCodexDirectoryRelationships({
           diagnostics,
+          isObservationStale: isStaleActiveObservation,
           overlaysByThreadId,
-          threads: visibleThreads,
+          threads: backfillThreads,
         });
       Object.assign(overlaysByThreadId, updatedOverlaysByThreadId);
     }
@@ -18814,6 +23794,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
           thread.linkedDirectories,
         ),
@@ -18821,8 +23802,11 @@ export class DesktopBackendRegistry {
     });
 
     const statusReconciledThreads = enrichedThreads
-      .map((thread) => this.reconcileCodexThreadListStatus(thread))
-      .map((thread) => this.withObservedThreadName(thread));
+      .map((thread) => this.reconcileCodexThreadListStatus(thread, statusSequence))
+      .map((thread) => this.withObservedThreadName(
+        thread,
+        providerListedThreadIds.has(thread.id) ? observationSequence : undefined,
+      ));
     const normalizedFilter = params.filter?.trim().toLowerCase();
     const filteredThreads = normalizedFilter && observedFilterThreadIds.size > 0
       ? statusReconciledThreads.filter(
@@ -18842,42 +23826,62 @@ export class DesktopBackendRegistry {
   private retainedOwnerThreadsMissingFrom(
     threads: AppServerThreadSummary[],
     params: { archived?: boolean; filter?: string },
+    lookupThreadId?: string,
   ): AppServerThreadSummary[] {
     const present = new Set(threads.filter(thread => thread.source === "codex").map(thread => thread.id));
-    return this.retainedOwnerThreadStorage?.list().filter(thread => !present.has(thread.id)
+    const eligible = (thread: AppServerThreadSummary) => !present.has(thread.id)
       && (thread.archivedAt !== undefined) === (params.archived === true)
-      && pendingStartedThreadMatchesFilter(thread, params.filter)) ?? [];
+      && pendingStartedThreadMatchesFilter(thread, params.filter);
+    if (lookupThreadId) {
+      const target = this.retainedOwnerThreadStorage?.get(lookupThreadId, params.archived === true);
+      return target && eligible(target) ? [target] : [];
+    }
+    return this.retainedOwnerThreadStorage?.list().filter(eligible) ?? [];
   }
 
   private mergeRetainedOwnerThreads(
     threads: AppServerThreadSummary[],
     params: { archived?: boolean; filter?: string },
     oppositeNativeIds: ReadonlySet<string>,
+    lookupThreadId?: string,
   ): AppServerThreadSummary[] {
-    const retained = this.retainedOwnerThreadsMissingFrom(threads, params).filter(thread => !oppositeNativeIds.has(thread.id));
+    const retained = this.retainedOwnerThreadsMissingFrom(threads, params, lookupThreadId).filter(thread => !oppositeNativeIds.has(thread.id));
     if (!retained.length) return threads;
-    return this.inheritIncompleteThreadList([...threads, ...retained]
+    return this.inheritThreadListReadState([...threads, ...retained]
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0)), threads);
   }
 
   private async withRetainedOwnerThreads(
     threads: AppServerThreadSummary[],
     params: { archived?: boolean; filter?: string; deadlineAt?: number },
+    lookupThreadId?: string,
   ): Promise<AppServerThreadSummary[]> {
     this.confirmRetainedNativeOwners(threads);
-    if (!this.retainedOwnerThreadsMissingFrom(threads, params).length) return threads;
+    if (!this.retainedOwnerThreadsMissingFrom(threads, params, lookupThreadId).length) return threads;
     // A missing active row may be a native archived member (and vice versa).
     // Retained identity must not manufacture membership in the other collection.
-    const opposite = await this.codexClient.listThreads({ archived: params.archived !== true,
-      enrichDirectories: false, skipArchivedMetadataRefresh: true, requireComplete: true, deadlineAt: params.deadlineAt },
-    { callerReason: "retained-owner-membership", ownerId: this.threadListCacheOwnerId }).catch(() => {
-      this.incompleteThreadLists.add(threads);
-      return [];
-    });
-    this.confirmRetainedNativeOwners(opposite);
+    const opposite = await this.readOppositeRetainedMembership(params.archived !== true, params.deadlineAt, lookupThreadId !== undefined);
+    if (!opposite) this.incompleteThreadLists.add(threads);
     // Read retention again after awaiting discovery: a publication or retirement
     // committed while this walk was pending remains authoritative.
-    return this.mergeRetainedOwnerThreads(threads, params, new Set(opposite.map(thread => thread.id)));
+    return this.mergeRetainedOwnerThreads(threads, params, opposite ?? new Set(), lookupThreadId);
+  }
+
+  private async readOppositeRetainedMembership(archived: boolean, deadlineAt: number | undefined, share: boolean) {
+    const pending = share && this.pendingOppositeMembership.get(archived);
+    if (pending) return pending;
+    const read = this.codexClient.listThreads({ archived, enrichDirectories: false,
+      skipArchivedMetadataRefresh: true, requireComplete: true, deadlineAt },
+    { callerReason: "retained-owner-membership", ownerId: this.threadListCacheOwnerId }).then(rows => {
+      this.confirmRetainedNativeOwners(rows);
+      return new Set(rows.map(row => row.id));
+    }, () => undefined);
+    if (!share) return read;
+    this.pendingOppositeMembership.set(archived, read);
+    try { return await read; }
+    finally {
+      if (this.pendingOppositeMembership.get(archived) === read) this.pendingOppositeMembership.delete(archived);
+    }
   }
 
   private confirmRetainedNativeOwners(threads: readonly AppServerThreadSummary[]): void {
@@ -18904,7 +23908,38 @@ export class DesktopBackendRegistry {
       // workspace PwrAgent just prepared until thread/list reports that same
       // repository/worktree relationship, while still accepting fresh
       // provider title and status metadata.
-      return retainPendingStartedThreadWorkspace(thread, pendingThread);
+      const retained = retainPendingStartedThreadWorkspace(thread, pendingThread);
+      if (params.archived !== true) {
+        // `thread` is a raw pre-overlay provider row: preserve the pending
+        // entry's locally configured metadata and any explicit/observed rename
+        // while refreshing non-explicit placeholder titles and provider status.
+        const preservePendingTitle =
+          pendingThread.titleSource === "explicit"
+          || this.observedThreadNames.has(pendingThreadKey);
+        this.pendingStartedThreads.set(pendingThreadKey, {
+          ...pendingThread,
+          ...retained,
+          ...(preservePendingTitle
+            ? { title: pendingThread.title, titleSource: pendingThread.titleSource }
+            : {}),
+          ...(pendingThread.executionMode !== undefined
+            ? { executionMode: pendingThread.executionMode }
+            : {}),
+          ...(pendingThread.model !== undefined ? { model: pendingThread.model } : {}),
+          ...(pendingThread.reasoningEffort !== undefined
+            ? { reasoningEffort: pendingThread.reasoningEffort }
+            : {}),
+          ...(pendingThread.serviceTier !== undefined
+            ? { serviceTier: pendingThread.serviceTier }
+            : {}),
+          ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.cyberAccessProgram ? { cyberAccessProgram: pendingThread.cyberAccessProgram } : {}),
+          ...(pendingThread.acpRuntime !== undefined
+            ? { acpRuntime: pendingThread.acpRuntime }
+            : {}),
+        });
+      }
+      return retained;
     });
     const threadIds = new Set(resolvedThreads.map((thread) => thread.id));
     if (params.archived === true) {
@@ -18949,8 +23984,10 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
-    this.modelCatalog.invalidate("codex");
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);
+    this.codexSummaryDiscovered = false;
     const version = event.current?.version;
     if (this.codexBackendSummary && version) {
       // Capabilities are derived from the version; describe both for the new server.
@@ -18960,18 +23997,144 @@ export class DesktopBackendRegistry {
         capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", version),
       };
     }
+    void this.refreshCodexSummaryFromLiveClient("generation-promoted", event).catch((error) => {
+      backendRegistryLog.warn("Codex summary refresh after generation promotion failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /**
+   * Refresh `codexBackendSummary` from an already-running Codex app server
+   * (after a generation promotion or after a lazy-restarted runtime wakes up
+   * for a quota read). Retains previously discovered OpenAI models if
+   * `model/list` fails transiently, and notifies windows and Federation peers
+   * whenever the published summary changes.
+   */
+  private async refreshCodexSummaryFromLiveClient(
+    callerReason: BackendModelCatalogCallerReason,
+    promotion?: CodexAppServerGenerationPromotion,
+  ): Promise<void> {
+    if (this.closed || this.isBootstrapModeFn()) return;
+    const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    const providerRevision = this.codexModelProviderRevision;
+    const beforeSnapshot = this.codexSummaryBroadcastBaseline ?? JSON.stringify(this.readCodexBackendSummary());
+    const work = (async () => {
+      const { lastKnownGood } = this.readCodexProvider();
+      const [initializeResult, defaultModelsResult, runtimeCommandResult] = await Promise.allSettled([
+        this.codexClient.getInitializeResult(),
+        this.readCodexDefaultModelsOnce(callerReason),
+        this.resolveCodexRuntimeCommandFn?.(),
+      ]);
+      if (
+        this.closed
+        || backendGeneration !== this.codexBackendGeneration
+        || refreshRevision !== this.codexSummaryRefreshRevision
+      ) {
+        return;
+      }
+      if (initializeResult.status !== "fulfilled") return;
+      const init = initializeResult.value;
+      const methods = mergeMethods([init]);
+      const runtimeCommand = runtimeCommandResult.status === "fulfilled"
+        ? runtimeCommandResult.value
+        : undefined;
+      const serverVersion =
+        init.serverInfo?.version
+        ?? codexVersionFromUserAgent(init.userAgent)
+        ?? promotion?.current?.version
+        ?? runtimeCommand?.version
+        ?? lastKnownGood?.selectedVersion;
+      const capabilities = buildCapabilities(methods, "codex", serverVersion);
+      const account = this.codexBackendSummary?.account;
+      const runtimeBuild = codexRuntimeBuild(
+        promotion?.current?.command ?? runtimeCommand?.command ?? lastKnownGood?.selectedCommand,
+      );
+      const modelsSucceeded = defaultModelsResult.status === "fulfilled";
+      const launchpadAndProviders = modelsSucceeded
+        ? {
+            launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+            ...this.codexModelProviderCatalogStates(),
+          }
+        : this.preDiscoveryCodexModelOptions();
+      const summary: BackendSummary = {
+        kind: "codex",
+        label: BACKEND_LABELS.codex,
+        available: true,
+        ...(account ? { account } : {}),
+        serverName: init.serverInfo?.name,
+        serverVersion,
+        runtimeBuild,
+        methods,
+        capabilities,
+        ...launchpadAndProviders,
+        executionModes: [
+          {
+            mode: "default",
+            label: EXECUTION_MODE_SUMMARIES.default.label,
+            available: true,
+            isDefault: true,
+          },
+          codexAutoExecutionMode(true, serverVersion),
+          {
+            mode: "full-access",
+            label: EXECUTION_MODE_SUMMARIES["full-access"].label,
+            available: true,
+          },
+        ],
+      };
+      this.codexBackendSummary = summary;
+      this.codexSummaryDiscovered = modelsSucceeded;
+      if (modelsSucceeded && providerRevision !== this.codexModelProviderRevision) {
+        await this.refreshCodexProviderCatalogs().catch(async (error: unknown) => {
+          backendRegistryLog.warn("Codex model provider refresh after promotion failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          await this.publishKnownCodexProviderModels(this.codexModelProviderRevision);
+        });
+        if (
+          this.closed
+          || backendGeneration !== this.codexBackendGeneration
+          || refreshRevision !== this.codexSummaryRefreshRevision
+        ) {
+          return;
+        }
+      }
+      const afterSnapshot = JSON.stringify(this.readCodexBackendSummary());
+      if (beforeSnapshot !== afterSnapshot) {
+        await this.emitCodexProviderStatusUpdated();
+      } else {
+        this.codexSummaryBroadcastBaseline = undefined;
+      }
+    })();
+    this.codexLiveSummaryRefresh = work;
+    try {
+      await work;
+    } finally {
+      if (this.codexLiveSummaryRefresh === work) {
+        this.codexLiveSummaryRefresh = undefined;
+      }
+    }
   }
 
   private redescribeCachedCodexRuntime(
     runtime?: ManagedCodexSelectionChange["runtime"],
   ): void {
+    this.invalidateCodexModelCatalog();
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
+    this.codexSummaryDiscovered = false;
     if (!this.codexBackendSummary) {
       return;
     }
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    const serverVersion = runtime?.metadata.version;
     this.codexBackendSummary = {
       ...this.codexBackendSummary,
       runtimeBuild: runtime ? codexRuntimeBuild(runtime.command) : undefined,
-      serverVersion: runtime?.metadata.version,
+      serverVersion,
+      capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", serverVersion),
     };
   }
 
@@ -19066,16 +24229,17 @@ export class DesktopBackendRegistry {
   }
 
   /**
-   * Known models and catalog states for configured providers, plus OpenAI
-   * fallback models when enabled. Nothing is fetched here.
+   * Known models and catalog states for configured providers, plus the most
+   * recently discovered OpenAI models (or static fallback models before the
+   * first live discovery) when enabled. Nothing is fetched here.
    */
   private preDiscoveryCodexModelOptions(): Pick<BackendSummary, "launchpadOptions" | "codexModelProviders"> {
     const known = this.codexModelProviderCatalog?.knownCatalog() ?? { models: [], states: [] };
+    const own = this.codexOpenAiProviderEnabled
+      ? (this.lastDiscoveredCodexOwnModels ?? (known.models.length ? getBackendFallbackModels("codex") : []))
+      : [];
     return {
-      launchpadOptions: this.buildCodexLaunchpadOptions(
-        this.codexOpenAiProviderEnabled && known.models.length
-          ? [...getBackendFallbackModels("codex"), ...known.models] : known.models,
-      ),
+      launchpadOptions: this.buildCodexLaunchpadOptions([...own, ...known.models]),
       ...(known.states.length ? { codexModelProviders: known.states } : {}),
     };
   }
@@ -19156,8 +24320,10 @@ export class DesktopBackendRegistry {
         // account recovery or quota reads.
       }
       let account: BackendAccountSummary | undefined;
+      let accountReadSucceeded = false;
       try {
         account = await readClientAccount(this.codexClient);
+        accountReadSucceeded = true;
       } catch (error) {
         backendRegistryLog.warn("Codex account refresh failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -19165,6 +24331,7 @@ export class DesktopBackendRegistry {
       }
       if (this.closed || backendGeneration !== this.codexBackendGeneration) return;
       const currentSummary = this.readCodexBackendSummary();
+      let skipChatgptQuotas = false;
       if (isMeaningfulAccountSummary(account)) {
         const previous = currentSummary.account;
         const accountChanged = previous?.type !== account.type
@@ -19179,14 +24346,55 @@ export class DesktopBackendRegistry {
           // A new account or plan has its own allowance; limits start over.
           this.forgetCodexAccountRateLimits();
         }
-        if (withoutChatgptQuotas) return;
+        skipChatgptQuotas = withoutChatgptQuotas;
       } else if (!this.codexBackendSummary) {
         this.codexBackendSummary = currentSummary;
       }
-      await this.refetchCodexRateLimits({
-        backendGeneration,
-        accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
-      });
+      if (!skipChatgptQuotas) {
+        await this.refetchCodexRateLimits({
+          backendGeneration,
+          accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
+        });
+      }
+      // After a runtime invalidation with a lazy restart, an external upgrade
+      // while Codex was stopped, or a transient post-promotion `model/list`
+      // failure, the first quota poll that talks to the live server finishes
+      // populating its verified version, methods, and models.
+      const runningVersion = this.codexClient.readAppServerExecutable?.()?.version;
+      const runtimeVersionDrifted = Boolean(
+        runningVersion
+        && this.codexBackendSummary?.serverVersion
+        && runningVersion !== this.codexBackendSummary.serverVersion,
+      );
+      if (runtimeVersionDrifted) {
+        this.invalidateCodexModelCatalog();
+        this.codexSummaryDiscovered = false;
+      }
+      if (
+        accountReadSucceeded
+        && !this.closed
+        && backendGeneration === this.codexBackendGeneration
+        && !this.codexSummaryDiscovered
+        && this.lastDiscoveredCodexOwnModels !== undefined
+        && this.codexClient.hasAppServerProcess?.() !== false
+      ) {
+        if (this.codexLiveSummaryRefresh) {
+          await this.codexLiveSummaryRefresh.catch(() => undefined);
+        }
+        if (
+          !this.closed
+          && backendGeneration === this.codexBackendGeneration
+          && !this.codexSummaryDiscovered
+        ) {
+          await this.refreshCodexSummaryFromLiveClient(
+            runtimeVersionDrifted ? "runtime-version-changed" : "quota-summary-recovery",
+          ).catch((error) => {
+            backendRegistryLog.warn("Codex summary recovery after quota refresh failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
     })();
     this.codexQuotaRefresh = work;
     try {
@@ -19302,7 +24510,10 @@ export class DesktopBackendRegistry {
   ): Promise<BackendSummary> {
     assertProviderDiscoveryPermit(permit);
     const previousSummary = this.readCodexBackendSummary();
+    const hadVerifiedHealthySummary = this.codexSummaryDiscovered && this.codexBackendSummary?.available === true;
     const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    this.codexLiveSummaryRefresh = undefined;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
     const rateLimitsSince = this.planLimits.mark("codex");
@@ -19327,7 +24538,10 @@ export class DesktopBackendRegistry {
       ),
       this.resolveCodexRuntimeCommandFn?.(),
     ]);
-    if (backendGeneration !== this.codexBackendGeneration) {
+    if (
+      backendGeneration !== this.codexBackendGeneration
+      || refreshRevision !== this.codexSummaryRefreshRevision
+    ) {
       return this.readCodexBackendSummary();
     }
     // Resolution rejects when nothing is selected yet; the durable observation
@@ -19340,9 +24554,12 @@ export class DesktopBackendRegistry {
       initializeResult.status === "fulfilled" ? [initializeResult.value] : [];
     const methods = mergeMethods(successful);
     const available = successful.length > 0;
-    const discoveredModels = [defaultModelsResult].flatMap((result) =>
-      result.status === "fulfilled" ? result.value : [],
-    );
+    const launchpadAndProviders = defaultModelsResult.status === "fulfilled"
+      ? {
+          launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+          ...this.codexModelProviderCatalogStates(),
+        }
+      : this.preDiscoveryCodexModelOptions();
     const unavailableReason =
       initializeResult.status === "rejected"
         ? initializeResult.reason instanceof Error
@@ -19355,7 +24572,10 @@ export class DesktopBackendRegistry {
           ? defaultModelsResult.reason.message
           : String(defaultModelsResult.reason)
         : "";
-    if (previousSummary.available && (!available || modelRefreshError)) {
+    if (
+      previousSummary.available
+      && ((hadVerifiedHealthySummary && !available) || (available && modelRefreshError))
+    ) {
       // A force refresh can fail because a healthy binary was temporarily
       // unavailable or model listing failed. Keep the current/durable summary
       // and reject so Settings surfaces the attempt without caching a sticky
@@ -19400,8 +24620,7 @@ export class DesktopBackendRegistry {
       ),
       methods,
       capabilities,
-      launchpadOptions: this.buildCodexLaunchpadOptions(discoveredModels),
-      ...this.codexModelProviderCatalogStates(),
+      ...launchpadAndProviders,
       executionModes: [
         {
           mode: "default",
@@ -19437,6 +24656,15 @@ export class DesktopBackendRegistry {
       unavailableReason: available ? undefined : unavailableReason || "Codex unavailable",
     };
     this.codexBackendSummary = summary;
+    this.codexSummaryDiscovered = available && !modelRefreshError;
+    if (previousSummary.available && !available) {
+      // First handshake on a newly selected or startup `lastKnownGood` binary
+      // failed. We cached `available: false` above so cached reads (Settings,
+      // Guided Setup Review) never report a broken runtime as Ready, and we
+      // still reject so startup refresh marks itself degraded and Settings
+      // surfaces the failure.
+      throw new Error(unavailableReason || "Codex unavailable");
+    }
     if (discoveredRateLimits?.length) {
       // Readings that landed during discovery (rolling updates, a quota
       // refresh) may be newer than this read; the store orders them.
@@ -19484,6 +24712,7 @@ export class DesktopBackendRegistry {
     ) {
       await this.codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
     }
+    this.assertOrdinaryThread("codex", threadId);
     // Single-client passthrough. The mode passed to the operation is no
     // longer a routing decision — it's documentation for callers that
     // want to forward it to codex's per-turn approvalPolicy/sandboxPolicy
@@ -19530,7 +24759,134 @@ export class DesktopBackendRegistry {
       : { available: false, reason: "Live voice requires Codex 0.159 or newer with experimental WebRTC support. Update the Codex runtime in Settings." };
   }
 
+  private directorWorker?: {
+    threadId: string;
+    turn: DirectorVoiceTurn;
+    mode: ThreadExecutionMode;
+    dynamicTools: CodexDynamicToolSpec[];
+  };
+
+  isPrivateDirectorWorker(backend: AppServerBackendKind, threadId: string): boolean {
+    return backend === "codex" && (this.directorWorker?.threadId === threadId
+      || this.codexClient.isDirectorWorker?.(threadId) === true);
+  }
+
+  private assertOrdinaryThread(backend: AppServerBackendKind, threadId: string): void {
+    if (this.isPrivateDirectorWorker(backend, threadId)) {
+      throw new Error("Director voice workers cannot be accessed as threads.");
+    }
+  }
+
+  canDirectorOpenThread(caller: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean {
+    const worker = this.directorWorker;
+    return caller.backend === "codex" && worker?.threadId === caller.threadId
+      && worker.turn.ownsTurn(caller.turnId);
+  }
+
+  async acquireDirectorVoiceBackend(emit: (event: NativeVoiceEventPayload) => void): Promise<DirectorVoiceBackend> {
+    if (this.codexRuntimeSupervisor.runtimeRestartPending || this.codexRuntimeSupervisor.runtimeRestartPromise) {
+      await this.codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
+    }
+    this.nativeVoiceLeases += 1;
+    const release = () => {
+      this.nativeVoiceLeases -= 1;
+      if (this.nativeVoiceLeases === 0) this.codexRuntimeSupervisor.maybeDrainCodexInvalidIdRecoveries();
+    };
+    try {
+      const capability = await this.nativeVoiceCapability();
+      if (!capability.available) throw new Error(capability.reason);
+      const client = this.codexClient;
+      if (!client.startDirectorWorker) throw new Error("This backend does not support Director voice.");
+      await this.migrateLegacyVoiceManager();
+      const defaults = await this.overlayStore.getLaunchpadDefaults();
+      const mode = defaults.executionMode ?? "default";
+      const settings = await this.resolveModelSettings("codex", defaults.backend === "codex" ? defaults : {});
+      const cwd = resolveActiveProfilePath("director-voice");
+      await mkdir(cwd, { recursive: true });
+      const allowed = [...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH,
+        "read_factory_project_setup", "configure_factory_project_workflow", "attach_thread_pull_request", "mutate_thread", "add_todo",
+      ].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`);
+      const dynamicTools = filterAdvertisedAgentTools(allowed, await this.buildCodexParentDynamicTools(false, {
+        eagerTools: VOICE_MANAGER_EAGER_TOOLS,
+        jobMonitorCreationEnabled: false,
+        tokenMiserOverride: false,
+      }));
+      const turn = new DirectorVoiceTurn(emit);
+      const handle = await client.startDirectorWorker({
+        ...settings,
+        ...executionModeSettings(mode),
+        cwd,
+        developerInstructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
+        dynamicTools,
+      }, {
+        notify: (notification: AppServerNotification) => {
+          const ended = turn.observe(notification);
+          const worker = this.directorWorker;
+          if (ended && worker?.turn === turn) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, ended);
+        },
+        idle: () => {
+          const worker = this.directorWorker;
+          if (worker?.turn !== turn) return;
+          for (const turnId of turn.reconcileIdle()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+        },
+        request: async (request: AppServerPendingRequestNotification) => {
+          if (request.method !== "item/tool/call") {
+            return await turn.request(withoutMcpProjectToolApprovalOffer(this.restoreCodexCommandApprovalDisplay(request)));
+          }
+          if (!this.canDirectorOpenThread({ backend: "codex", threadId: request.params.threadId, turnId: request.params.turnId ?? undefined })
+            || !isAgentToolCallAllowed(allowed, { namespace: request.params.namespace, tool: request.params.tool })) {
+            return toDynamicToolResponse({ ok: false, code: "forbidden", message: "This tool is unavailable to the Director voice turn." });
+          }
+          return await this.handleServerRequest("codex", request);
+        },
+      });
+      const worker = { threadId: handle.threadId, turn, mode, dynamicTools };
+      this.directorWorker = worker;
+      return {
+        ...handle,
+        onToolCall: (listener) => {
+          this.nativeVoiceToolListeners.add(listener);
+          return () => { this.nativeVoiceToolListeners.delete(listener); };
+        },
+        respond: (request) => turn.respond(request),
+        abandonRequests: () => {
+          for (const turnId of turn.abandon()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+        },
+        release: () => {
+          if (this.directorWorker !== worker) return;
+          for (const turnId of turn.abandon()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+          this.directorWorker = undefined;
+          release();
+        },
+      };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  private async migrateLegacyVoiceManager(): Promise<void> {
+    const store = this.overlayStore;
+    if (!store.getVoiceManagerThread || !store.clearVoiceManagerThread) return;
+    try {
+      await retireLegacyVoiceManager({
+        getVoiceManagerThread: () => store.getVoiceManagerThread?.(),
+        clearVoiceManagerThread: (identity) => store.clearVoiceManagerThread?.(identity),
+      }, async (identity) => {
+        const busy = () => this.threadHasActiveTurn(identity.threadId)
+          || Boolean(this.getPendingRequestForThread({ backend: "codex", threadId: identity.threadId }));
+        if (identity.backend !== "codex" || busy() || !this.codexClient.readThreadSummary) return false;
+        const summary = await this.codexClient.readThreadSummary(identity.threadId);
+        return !busy() && (summary.threadStatus === "idle" || summary.threadStatus === "notLoaded");
+      });
+    } catch (error) {
+      backendRegistryLog.warn("Could not detach the legacy Voice manager", { error: String(error) });
+    }
+  }
+
   async acquireNativeVoiceBackend(threadId: string): Promise<NativeVoiceBackend> {
+    this.assertOrdinaryThread("codex", threadId);
     await this.threadDirectoryService.withCodexEnvironmentRuntimeLock("codex", threadId, async () => {});
     return await this.serializeCodexAgentChange(threadId, async () => {
       return await this.withActiveCodexThreadClient(threadId, async (client, mode) => {
@@ -19542,8 +24898,6 @@ export class DesktopBackendRegistry {
         }
         // A running coding task already owns the loaded thread and catalog.
         // Ordinary idle threads need current-process proof or catalog refresh.
-        // The remembered director can restore its PwrAgent-created catalog;
-        // its discovery tool resolves current definitions at dispatch time.
         const running = this.threadHasActiveTurn(threadId);
         const ownsReservation = !this.context.turnState.hasStartReservation(threadId);
         const voiceReservation = ownsReservation ? this.context.turnState.reserveStart(threadId, "voice") : undefined;
@@ -19569,25 +24923,39 @@ export class DesktopBackendRegistry {
             };
             // Stock Codex keeps the creation-time catalog. The dispatch gate
             // still enforces the thread setting when its registered tool is called.
-            const initialTools = await this.buildCodexParentDynamicTools(
-              this.resolveTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
-              { jobMonitorCreationEnabled: overlay?.jobMonitorCreationEnabled !== false
-                || !(await this.supportsTokenMiserDynamicToolsResume(client)) },
+            const initialTools = overlay?.codexAgentToolsMcp ? [] : await this.buildCodexParentDynamicTools(
+              this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+              {
+                // Match startThread's creation-time eager set so prepareFreshNativeVoiceThread
+                // verifies the exact catalog registered when this thread started.
+                eagerTools: overlay?.agent?.name === VOICE_MANAGER_AGENT_NAME
+                  ? VOICE_MANAGER_EAGER_TOOLS
+                  : undefined,
+                caller: { backend: "codex", threadId },
+                tokenMiserOverride: overlay?.tokenMiserEnabled,
+                jobMonitorCreationEnabled: overlay?.jobMonitorCreationEnabled !== false
+                  || !(await this.supportsTokenMiserDynamicToolsResume(client)),
+              },
             );
             const fresh = await client.prepareFreshNativeVoiceThread?.({ ...admission, dynamicTools: initialTools });
             if (!fresh) {
-              const manager = this.overlayStore.getVoiceManagerThread?.();
-              if (manager?.backend === "codex" && manager.threadId === threadId
-                && !overlay?.codexEnvironmentRuntime
-                && client.resumeNativeVoiceThread
-                && !(await this.supportsTokenMiserDynamicToolsResume(client))) {
-                // Stock resume restores creation-time tools across restarts.
-                // Do not manufacture current-catalog proof from this result.
-                // Custom execution environments still need verified refresh.
-                await client.resumeNativeVoiceThread(admission);
+              if (overlay?.codexAgentToolsMcp) {
+                if (!client.resumeNativeVoiceThread) {
+                  throw new Error("This Codex runtime cannot resume live voice with PwrAgent tools via MCP.");
+                }
+                await client.resumeNativeVoiceThread({
+                  ...admission,
+                  config: await this.buildCodexAgentToolsMcpConfigForThread(
+                    threadId,
+                    this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                  ),
+                });
               } else {
                 const dynamicTools = await this.requireCodexAgentRefreshTools(client, threadId, overlay, true);
-                await client.refreshThreadTools!({ ...admission, dynamicTools });
+                if (dynamicTools !== undefined) {
+                  await client.refreshThreadTools!({ ...admission, dynamicTools });
+                  await this.syncRefreshedCodexCapabilityToolNames(threadId, overlay, dynamicTools);
+                }
               }
             }
           }
@@ -19620,6 +24988,219 @@ export class DesktopBackendRegistry {
         }
       });
     });
+  }
+
+  /**
+   * Ensure a remembered Voice manager thread has callable tools matching the
+   * current catalog (including Factory tools) and receives updated instructions
+   * when `VOICE_MANAGER_AGENT_INSTRUCTIONS` changed across upgrades.
+   *
+   * Returns `{ status: "needs_rotation" }` when a stock Codex runtime froze an
+   * older creation-time tool catalog that lacks required tools currently
+   * advertised by this owner.
+   */
+  async prepareVoiceManagerThread(params: {
+    threadId: string;
+    instructions: string;
+    requiredTools: readonly string[];
+  }): Promise<{ status: "ready" | "needs_rotation" | "skipped_busy" | "failed" }> {
+    const identity = { backend: "codex" as const, threadId: params.threadId };
+    return await this.serializeCodexAgentChange(params.threadId, async () => {
+      if (this.threadHasActiveTurn(params.threadId) || this.inFlightCodexAttachments.has(params.threadId)) {
+        return { status: "skipped_busy" as const };
+      }
+      const reservation = this.context.turnState.reserveStart(params.threadId, "voice");
+      try {
+        if (this.threadHasActiveTurn(params.threadId, "codex", true)) {
+          return { status: "skipped_busy" as const };
+        }
+        const overlay = await this.overlayStore.getThreadOverlayState(identity);
+        const currentDynamicTools = await this.buildCodexParentDynamicTools(
+          this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+          {
+            eagerTools: VOICE_MANAGER_EAGER_TOOLS,
+            caller: identity,
+            tokenMiserOverride: overlay?.tokenMiserEnabled,
+          },
+        );
+        const liveCatalogNames = new Set(allCodexDynamicToolNames(currentDynamicTools));
+        const expectedRequired = params.requiredTools.filter((name) => liveCatalogNames.has(name));
+        const recordedCatalog = overlay?.codexCapabilityToolNames
+          ? new Set(overlay.codexCapabilityToolNames)
+          : undefined;
+        const missingRequiredTools = !overlay?.codexAgentToolsMcp
+          && expectedRequired.some((name) => !recordedCatalog?.has(name));
+        const instructionsChanged = overlay?.agent?.instructions !== params.instructions;
+        const workspaceFileDelivered = overlay?.agent?.instructionsDelivery === "workspace-file";
+
+        if (!missingRequiredTools && !instructionsChanged) {
+          return { status: "ready" as const };
+        }
+
+        const isActiveTurnRaceError = (error: unknown): boolean => {
+          if (this.threadHasActiveTurn(params.threadId, "codex", true)) return true;
+          const message = error instanceof Error ? error.message : String(error);
+          return /Wait for the current turn to finish/i.test(message);
+        };
+
+        return await this.withCodexThreadClient(params.threadId, async (client, mode) => {
+          const supportsDynamicToolsResume = await this.supportsTokenMiserDynamicToolsResume(client);
+          // Voice manager delivers instructions via workspace files (AGENTS.md etc.).
+          // Only use replaceThreadDeveloperInstructions (with empty developerInstructions)
+          // to clear a legacy non-workspace-file override without double-delivering instructions.
+          const useReplaceLegacyDeveloperInstructions = instructionsChanged
+            && !workspaceFileDelivered
+            && typeof client.replaceThreadDeveloperInstructions === "function";
+
+          if (missingRequiredTools) {
+            const hasToolRefreshPath = supportsDynamicToolsResume && (
+              useReplaceLegacyDeveloperInstructions
+              || typeof client.refreshThreadTools === "function"
+            );
+            if (!hasToolRefreshPath) {
+              return { status: "needs_rotation" as const };
+            }
+          }
+          if (instructionsChanged && !useReplaceLegacyDeveloperInstructions && typeof client.injectThreadItems !== "function") {
+            return { status: "needs_rotation" as const };
+          }
+
+          const cwd = await this.resolveThreadEnvironmentCwd("codex", params.threadId, overlay);
+          const settings = await this.resolveModelSettings("codex", {
+            model: overlay?.model,
+            reasoningEffort: overlay?.reasoningEffort,
+            serviceTier: overlay?.serviceTier,
+            fastMode: overlay?.fastMode,
+          });
+          const modeSettings = executionModeSettings(mode);
+          const admission = {
+            threadId: params.threadId,
+            ...settings,
+            ...(cwd ? { cwd } : {}),
+            codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
+            approvalPolicy: modeSettings.approvalPolicy,
+            approvalsReviewer: modeSettings.approvalsReviewer,
+            sandbox: modeSettings.sandbox,
+            defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
+          };
+
+          if (useReplaceLegacyDeveloperInstructions) {
+            try {
+              await client.replaceThreadDeveloperInstructions!({
+                ...admission,
+                ...(missingRequiredTools ? { dynamicTools: currentDynamicTools } : {}),
+                ...(overlay?.codexAgentToolsMcp ? {
+                  config: await this.buildCodexAgentToolsMcpConfigForThread(
+                    params.threadId,
+                    this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                  ),
+                } : {}),
+                // Clear any legacy provider-delivered override; AGENTS.md in the
+                // manager workspace is the single instruction delivery.
+                developerInstructions: "",
+                updateMessage: buildCodexAgentInstructionUpdate(params.instructions),
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not clear legacy voice manager developer instructions; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+            if (missingRequiredTools) {
+              await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
+            }
+            return { status: "ready" as const };
+          }
+
+          if (missingRequiredTools) {
+            try {
+              await client.refreshThreadTools!({
+                ...admission,
+                dynamicTools: currentDynamicTools,
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not refresh voice manager dynamic tools; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+            await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
+          }
+          if (instructionsChanged) {
+            try {
+              await client.injectThreadItems!({
+                threadId: params.threadId,
+                items: [
+                  {
+                    type: "message",
+                    role: "developer",
+                    content: [{ type: "input_text", text: buildCodexAgentInstructionUpdate(params.instructions) }],
+                  },
+                ],
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not inject updated voice manager instructions; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+          }
+          return { status: "ready" as const };
+        });
+      } finally {
+        this.context.turnState.releaseStart(params.threadId, reservation);
+      }
+    });
+  }
+
+  private async syncRefreshedCodexCapabilityToolNames(
+    threadId: string,
+    overlay: ThreadOverlayState | undefined,
+    dynamicTools: readonly CodexDynamicToolSpec[],
+  ): Promise<void> {
+    this.rememberCodexCheckoutTools(threadId, checkoutDeclarations(dynamicTools));
+    if (!overlay) return;
+    const voiceManager = this.overlayStore.getVoiceManagerThread?.();
+    const extraTrackedTools = overlay.agent?.name === VOICE_MANAGER_AGENT_NAME
+      || (voiceManager?.backend === "codex" && voiceManager.threadId === threadId)
+      ? VOICE_MANAGER_EAGER_TOOLS
+      : undefined;
+    const nextNames = codexCapabilityToolNames(dynamicTools, extraTrackedTools);
+    const prevNames = overlay.codexCapabilityToolNames;
+    if (
+      prevNames
+      && prevNames.length === nextNames.length
+      && prevNames.every((name, index) => name === nextNames[index])
+    ) {
+      return;
+    }
+    try {
+      await this.overlayStore.setThreadExecutionMode({
+        backend: "codex",
+        threadId,
+        executionMode: overlay.executionMode ?? "default",
+        ...(overlay.codexSkillProfile ? { codexSkillProfile: overlay.codexSkillProfile } : {}),
+        ...(overlay.codexAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+        codexCapabilityToolNames: nextNames,
+      });
+    } catch (error) {
+      backendRegistryLog.warn("could not persist refreshed codex capability tool names", {
+        threadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private async withActiveCodexThreadClient<T>(
@@ -19698,8 +25279,8 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.getThreadArchivePolicy();
   }
 
-  refreshArchiveCandidate(candidate: ThreadArchiveCandidate): Promise<ThreadArchiveCandidate> {
-    return this.threadArchiveCoordinator.refreshArchiveCandidate(candidate);
+  refreshArchiveCandidate(candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }): Promise<ThreadArchiveCandidate> {
+    return this.threadArchiveCoordinator.refreshArchiveCandidate(candidate, options);
   }
 
   isArchiveCandidateBusy(candidate: ThreadArchiveCandidate): boolean {
@@ -19723,6 +25304,10 @@ export class DesktopBackendRegistry {
   hibernateReviewedCheckout(candidate: ThreadArchiveCandidate, policy: DesktopCheckoutHibernationPolicy,
     onStage?: (stage: ThreadMaintenanceRunStage) => void): Promise<boolean | string> {
     return this.threadArchiveCoordinator.hibernateReviewedCheckout(candidate, policy, onStage);
+  }
+
+  withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
+    return this.threadArchiveCoordinator.withArchiveCleanupBatch(work);
   }
 
   /**
@@ -19764,8 +25349,12 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       archived: false,
       callerReason,
+      // The same-ID archive merge can supply workspace fields. Keep the
+      // existing projection and membership checks while leaving new display
+      // walks to callers that will use their results.
+      cacheOnlyArchivedMetadata: true,
     })
-      .then((threads) => threads.find((thread) => thread.id === params.threadId))
+      .then((threads) => this.findThreadListRow(threads, params.threadId))
       .catch(() => undefined);
   }
 
@@ -19774,35 +25363,56 @@ export class DesktopBackendRegistry {
     threadId: string,
     overlay?: ThreadOverlayState,
   ): Promise<string | undefined> {
-    const pendingThread = this.pendingStartedThreads.get(
-      buildThreadIdentityKey(backend, threadId),
-    );
-    if (pendingThread) {
-      const pendingCwd = resolveThreadWorkspaceCwd(
-        pendingThread,
-        overlay?.extraLinkedDirectories,
-      );
-      if (pendingCwd?.trim()) {
-        return pendingCwd.trim();
-      }
-    }
+    return (await this.resolveThreadEnvironmentWorkspace(backend, threadId, overlay)).cwd;
+  }
 
+  private async resolveThreadEnvironmentWorkspace(
+    backend: AppServerBackendKind,
+    threadId: string,
+    overlay?: ThreadOverlayState,
+  ): Promise<{ cwd?: string; thread?: AppServerThreadSummary }> {
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey(backend, threadId));
+    const directories = overlay?.extraLinkedDirectories;
+    const pendingCwd = pending && resolveThreadWorkspaceCwd(pending, directories)?.trim();
+    if (pendingCwd) return { cwd: pendingCwd, thread: pending };
     const thread = await this.findThreadForWorkspaceHandoff({
-      backend,
-      callerReason: "turn-cwd",
-      freshness: "last-known",
-      threadId,
+      backend, callerReason: "turn-cwd", freshness: "last-known", threadId,
     });
-    const threadCwd = resolveThreadWorkspaceCwd(
-      thread,
-      overlay?.extraLinkedDirectories,
-    );
-    if (threadCwd?.trim()) {
-      return threadCwd.trim();
-    }
+    const cwd = resolveThreadWorkspaceCwd(thread, directories)?.trim() || undefined;
+    return { cwd, thread };
+  }
 
-    return resolveLinkedDirectoryWorkspaceCwd(overlay?.extraLinkedDirectories)?.trim() ||
-      undefined;
+  private async resolveCodexTurnCwd(threadId: string, overlay?: ThreadOverlayState, recreateMissing = false): Promise<string | undefined> {
+    const { cwd, thread } = await this.resolveThreadEnvironmentWorkspace("codex", threadId, overlay);
+    if (!cwd) return undefined;
+    const target = normalizeWorktreePathForComparison(cwd);
+    const directory = [...(overlay?.extraLinkedDirectories ?? []), ...(thread?.linkedDirectories ?? [])].find((candidate) => {
+      const worktreePath = linkedDirectoryWorktreePath(candidate);
+      return worktreePath !== undefined && normalizeWorktreePathForComparison(worktreePath) === target;
+    });
+    if (!directory && !isLikelyToolManagedWorktreePath(cwd)) return cwd;
+    // Check the actual turn cwd after any in-flight recovery of this checkout.
+    return await this.threadArchiveCoordinator.withCheckoutRecovery(cwd, async () => {
+      const status = await checkWorktreeDirectory(cwd);
+      switch (status) {
+        case "missing":
+          if (recreateMissing && directory?.kind === "worktree" && directory.worktreePath
+            && path.isAbsolute(directory.path) && normalizeWorktreePathForComparison(directory.path) !== target
+            && await this.threadWorkspaceService.recoverMissingCodexWorktreeForTurn({ backend: "codex", threadId, worktreePath: cwd })) {
+            return cwd;
+          }
+          throw new Error(`The thread's worktree is missing. Open the thread to recover its workspace: ${cwd}`);
+        case "not-directory":
+          throw new Error(`A file blocks the thread's worktree path. Open the thread to recover its workspace: ${cwd}`);
+        case "not-responding":
+          throw new Error(`The thread's worktree is not responding. Check the drive or network mount and retry: ${cwd}`);
+        case "busy":
+          throw new Error("Worktree checks are busy. Try again shortly.");
+        case "unavailable":
+          throw new Error(`Could not access the thread's worktree. Check its permissions and retry: ${cwd}`);
+      }
+      return cwd;
+    });
   }
 
   private async recordCodexWorktreeOwnerThread(params: {
@@ -20393,9 +26003,9 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<{ model?: string; reasoningEffort?: string }> {
-    if (params.backend === "codex") {
-      // The same resolution the title turn makes, so the sub-agent record
-      // never names a model that did not run.
+    // The same resolution the title turn makes, so the sub-agent record
+    // never names a model that did not run.
+    const codexTitleRuntime = async () => {
       const selection = await this.codexClient.resolveHelperModelSelection?.({
         helper: "thread_titles",
       });
@@ -20405,6 +26015,9 @@ export class DesktopBackendRegistry {
           ? { reasoningEffort: selection.reasoningEffort }
           : {}),
       };
+    };
+    if (params.backend === "codex") {
+      return await codexTitleRuntime();
     }
     if (!isAcpBackendId(params.backend)) {
       return {};
@@ -20415,6 +26028,22 @@ export class DesktopBackendRegistry {
       (typeof session?.acpRuntime?.configValues?.model === "string"
         ? session.acpRuntime.configValues.model
         : undefined);
+    // The generator's own route (`routeAcpTitleHelper`, with the predicate
+    // the wiring gives it): a thread on a local model is named by the Codex
+    // title helper; an unknown model is settled once the helper session
+    // starts, and the result then records the runtime that ran.
+    const route = routeAcpTitleHelper(model, (candidate) => acpModelMayRunOnLocalProvider({
+      backend: params.backend,
+      model: candidate,
+      providers: this.resolveCodexModelProvidersFn(),
+      vaultProviders: this.resolveOpenCodeVaultProvidersFn(),
+    }));
+    if (route === "local-fallback") {
+      return await codexTitleRuntime();
+    }
+    if (route === "after-session-start") {
+      return {};
+    }
     const reasoningEffort =
       params.backend === "acp:grok"
         ? GROK_TITLE_HELPER_SESSION_POLICY.reasoningEffort
@@ -20438,10 +26067,13 @@ export class DesktopBackendRegistry {
     if (params.backend === "codex" && this.codexClient.readThreadSummary) {
       // Eligibility is checked before and after helper work. Read this identity
       // each time so a late operator rename still cancels generated naming.
+      const observationSequence = this.reserveThreadInfoObservation();
       return await this.withCodexThreadClient(params.threadId, async (client) => {
         const thread = await client.readThreadSummary!(params.threadId);
         const metadata = await this.overlayStore.getThreadMetadata?.({ backend: "codex", threadId: params.threadId });
-        return thread.archivedAt === undefined ? this.withObservedThreadName({ ...thread, ...projectOwnerThreadTitle(thread, metadata) }) : undefined;
+        return thread.archivedAt === undefined ? this.withObservedThreadName(
+          { ...thread, ...projectOwnerThreadTitle(thread, metadata) }, observationSequence, false,
+        ) : undefined;
       }).catch(() => undefined);
     }
     if (isAcpBackendId(params.backend)) {
@@ -20486,7 +26118,13 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
+    if (this.isFactoryBuilderCall(backend, request.params)) {
+      return request.method === "item/tool/call"
+        ? toDynamicToolResponse({ ok: false, code: "forbidden", message: "Factory builders cannot call owner tools." })
+        : buildHeadlessAutomationRequestCancelResponse(request);
+    }
     const callId = request.method === "item/tool/call"
       && typeof request.params.callId === "string"
         ? request.params.callId.trim()
@@ -20501,7 +26139,7 @@ export class DesktopBackendRegistry {
       return await this.observeNativeVoiceToolCall(
         backend,
         request,
-        this.performServerRequest(backend, request, signal),
+        this.performServerRequest(backend, request, signal, lifetime),
       );
     }
     const key = [backend, request.params.threadId, request.params.turnId, callId]
@@ -20552,27 +26190,55 @@ export class DesktopBackendRegistry {
   ): Promise<unknown> {
     const response = await promise;
     if (backend === "codex" && request.method === "item/tool/call" && this.nativeVoiceToolListeners.size > 0) {
-      const call: NativeVoiceToolCall = {
+      this.publishNativeVoiceToolCall({
         threadId: request.params.threadId,
         tool: String(request.params.tool),
         ...(typeof request.params.namespace === "string" ? { namespace: request.params.namespace } : {}),
         arguments: request.params.arguments,
         response,
-      };
-      for (const listener of this.nativeVoiceToolListeners) {
-        try { listener(call); } catch (error) {
-          backendRegistryLog.warn("voice tool-call listener failed", { error: String(error) });
-        }
-      }
+      });
     }
     return response;
+  }
+
+  private publishNativeVoiceMcpToolCall(call: CodexAgentToolMcpResult): void {
+    if (this.nativeVoiceToolListeners.size === 0) return;
+    this.publishNativeVoiceToolCall({
+      threadId: call.threadId,
+      tool: call.tool,
+      namespace: PWRAGENT_TOOL_NAMESPACE,
+      arguments: call.arguments,
+      response: {
+        success: call.result.isError !== true,
+        contentItems: call.result.content.flatMap((item) =>
+          item.type === "text" ? [{ type: "inputText", text: item.text }] : []),
+      },
+    });
+  }
+
+  private publishNativeVoiceToolCall(call: NativeVoiceToolCall): void {
+    if (call.tool === EMBEDDINGS_EMBED_TOOL) return;
+    for (const listener of this.nativeVoiceToolListeners) {
+      try { listener(call); } catch (error) {
+        backendRegistryLog.warn("voice tool-call listener failed", { error: String(error) });
+      }
+    }
   }
 
   private async performServerRequest(
     backend: AppServerBackendKind,
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
+    lifetime?: "workflow",
   ): Promise<unknown> {
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    if (request.method === "item/tool/call") {
+      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
+      if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
+        || (request.params.namespace != null && request.params.namespace !== "pwragent"))) {
+        return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Tool outside assigned role" });
+      }
+    }
     // A host that restricts agent tools refuses every other tool here, before
     // any route, so a call the model makes up without an advertisement fails
     // the same way as one for a tool that was never wired.
@@ -20611,11 +26277,15 @@ export class DesktopBackendRegistry {
         runtimeCapabilities,
       });
       if (
-        runtimeControlsExecutionMode
-          ? runtimeRequiresFullAccess
-          : session?.executionMode === "full-access"
+        session?.approvalPolicy !== "deny-all"
+        && (
+          runtimeControlsExecutionMode
+            ? runtimeRequiresFullAccess
+            : session?.executionMode === "full-access"
+        )
       ) {
         backendRegistryLog.info("auto-approving ACP permission request", {
+          acpMethod: request.params.acpMethod,
           backend,
           executionMode: session?.executionMode ?? "default",
           requestId: request.params.requestId,
@@ -20643,8 +26313,16 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Job Monitors may use only their lifecycle, read-only forge and MCP gateway tools." });
       }
     }
-    // Keep dispatch available after disabling the experiment: older runtimes
-    // can retain the previously advertised schema until a new thread starts.
+    const supportsManagedOwnerDelivery = async (): Promise<boolean> => (
+      backend === "codex"
+      && Boolean(hostToolCall)
+      && !this.isPrivateDirectorWorker(backend, hostToolCall!.threadId)
+      && this.resolveTokenMiserEnabledFn()
+      && await this.withCodexThreadClient(
+        hostToolCall!.threadId,
+        (client) => this.supportsTokenMiserCodeModeReducer(client),
+      )
+    );
     const toolSearchRouter = new AgentToolRouter([buildPwrAgentToolSearchDefinition([])]);
     if (hostToolCall && toolSearchRouter.acceptsDynamicToolCall(hostToolCall)) {
       if (backend !== "codex" || !this.isLiveDynamicToolCall(backend, hostToolCall)) {
@@ -20654,13 +26332,23 @@ export class DesktopBackendRegistry {
           message: "Tool search must originate from an active Codex turn on the owning thread.",
         });
       }
+      const worker = this.directorWorker;
+      if (worker?.threadId === hostToolCall.threadId) {
+        const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(worker.dynamicTools)]);
+        return await router.handleDynamicToolCall({ backend, call: hostToolCall });
+      }
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
+      const useManagedDelivery = tokenMiserEnabled && await supportsManagedOwnerDelivery();
+      const catalog = await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
+        caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
+      });
+      const declared = this.codexCheckoutDeclarations.get(buildActiveTurnKey(backend, hostToolCall.threadId, hostToolCall.turnId!.trim()))
+        ?? this.lastCodexCheckoutTools.get(hostToolCall.threadId) ?? [];
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
-        await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
-          discoveryEnabled: false,
-          caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
-        }),
-        tokenMiserEnabled ? this.tokenMiserStore : undefined,
+        catalog.map((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+          ? { ...entry, tools: entry.tools.filter(({ name }) => !name.startsWith("resource_checkout_") || declared.includes(name)) }
+          : entry),
+        useManagedDelivery ? this.tokenMiserStore : undefined,
       )]);
       return await router.handleDynamicToolCall({ backend, call: hostToolCall });
     }
@@ -20670,17 +26358,30 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "MCP gateway tools require an active turn on the owning thread." });
       }
       const enabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
-      return await new AgentToolRouter(buildMcpGatewayToolDefinitions(this.mcpGatewayTools, enabled ? this.tokenMiserStore : undefined))
+      const useManagedDelivery = enabled && await supportsManagedOwnerDelivery();
+      return await new AgentToolRouter(buildMcpGatewayToolDefinitions(this.mcpGatewayTools, useManagedDelivery ? this.tokenMiserStore : undefined))
         .handleDynamicToolCall({ backend, call: hostToolCall });
     }
+    const directDelivery = backend === "codex"
+      && Boolean(hostToolCall)
+      && !(await supportsManagedOwnerDelivery());
+    const captureOnly = hostToolCall?.tool === "capture_token_miser_command"
+      && (directDelivery
+        || !this.isLiveDynamicToolCall(backend, hostToolCall)
+        || !await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall));
     const tokenMiserRouter = new AgentToolRouter(
-      buildTokenMiserToolDefinitions(this.tokenMiserStore, this.tokenMiserService?.focused),
+      buildTokenMiserToolDefinitions(
+        captureOnly ? undefined : this.tokenMiserStore,
+        this.tokenMiserService?.focused,
+        this.boundedCommandCapture,
+        directDelivery ? { directDelivery: true } : undefined,
+      ),
     );
     if (
       hostToolCall
       && tokenMiserRouter.acceptsDynamicToolCall(hostToolCall)
     ) {
-      if (!(await this.isTokenMiserDynamicToolCallEnabled(
+      if (hostToolCall.tool !== "capture_token_miser_command" && !(await this.isTokenMiserDynamicToolCallEnabled(
         backend,
         hostToolCall,
       ))) {
@@ -20701,6 +26402,7 @@ export class DesktopBackendRegistry {
       return await tokenMiserRouter.handleDynamicToolCall({
         backend,
         call: hostToolCall,
+        signal,
       });
     }
     const managedReviewLedgerRouter = buildManagedReviewLedgerToolRouter(
@@ -20732,6 +26434,10 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
+        workflowHandler: this.workflowHandler,
+        scriptHandler: this.scriptHandler,
+        scriptSdk: this.scriptSdk,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (connectionRequest) =>
@@ -20740,6 +26446,7 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (monitorRequest) =>
           await this.handleAgentTaskMonitorRequest(monitorRequest),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -20748,9 +26455,15 @@ export class DesktopBackendRegistry {
         threadOrchestrationHandler: this.threadOrchestrationHandler,
         tokenMiserStore: this.tokenMiserStore,
         tokenMiserFocused: this.tokenMiserService?.focused,
+        boundedCommandCapture: this.boundedCommandCapture,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        fileOutlineTool: this.fileOutlineTool,
+        terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
+        factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
         checkoutHandler: this.checkoutHandler,
         checkoutMode: this.resourceCheckoutToolMode(),
@@ -20818,7 +26531,7 @@ export class DesktopBackendRegistry {
         }
         const isHostContextTool = isTurnInputSourceTool || (hostToolCall.namespace === PWRAGENT_TOOL_NAMESPACE
           && hostToolCall.tool === "read_tool_guide");
-        const category = isHostContextTool ? undefined : messagingDynamicToolCategoryForCatalog(route.id);
+        const category = isHostContextTool ? undefined : messagingDynamicToolCategoryForCatalog(route.id, hostToolCall.tool);
         const denied = category && await this.dynamicToolPermissionDenied(backend, category, hostToolCall);
         if (denied) {
           return toDynamicToolResponse({
@@ -20871,16 +26584,32 @@ export class DesktopBackendRegistry {
       });
     }
 
+    // A Codex native worker's request belongs to the run of the visible
+    // thread that owns it: a worker an automation spawned is held to that
+    // automation's rules, or its request would wait on a thread nobody reads.
+    const workerOwnerThreadId = backend === "codex"
+      ? this.subAgentMonitorService.codexNativeSubAgentRequestOwner(request.params.threadId)
+      : undefined;
+    const automationRequest = workerOwnerThreadId
+      ? {
+          ...request,
+          params: {
+            ...request.params,
+            threadId: workerOwnerThreadId,
+            turnId: this.context.turnState.activeTurnIdForThread({ backend, threadId: workerOwnerThreadId }) ?? null,
+          },
+        } as AppServerPendingRequestNotification
+      : request;
     const headlessAutomation = this.headlessAutomation.findHeadlessAutomationTurnForRequest(
       backend,
-      request,
+      automationRequest,
     );
     if (backend === "codex" && headlessAutomation && isMcpToolApproval(request)) {
       const serverName = String(request.params.serverName ?? "");
       const aliases = Object.values(headlessAutomation.mcpServerAliases ?? {})
         .filter((names) => names.includes(serverName)).flat();
       const selected = await this.threadMcpConnections.readThreadMcpConnections({
-        backend, threadId: headlessAutomation.agentThreadId,
+        backend: headlessAutomation.agentBackend, threadId: headlessAutomation.agentThreadId,
       });
       const connectionIds = Object.entries(headlessAutomation.mcpServerAliases ?? {})
         .filter(([, names]) => names.includes(serverName)).map(([id]) => id);
@@ -20890,7 +26619,7 @@ export class DesktopBackendRegistry {
         : selected.providerServersEnabled;
       const consent = headlessAutomation.mcpAllowedServerNames?.includes(serverName)
         && stillSelected
-        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, request)?.automationRunId === headlessAutomation.automationRunId
+        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, automationRequest)?.automationRunId === headlessAutomation.automationRunId
         ? buildAutomationMcpConsent({ request, serverNames: [serverName, ...aliases], toolAllowlist: headlessAutomation.toolAllowlist })
         : undefined;
       return consent ?? { action: "cancel", content: null, _meta: null };
@@ -20911,9 +26640,14 @@ export class DesktopBackendRegistry {
       return buildHeadlessAutomationRequestCancelResponse(request);
     }
 
-    // Only main offers a project grant. A copy on the way in is not ours.
+    // Project offers and workflow lifetimes are assigned by this owner only.
     if (request.method === "mcpServer/elicitation/request") {
       request = withoutMcpProjectToolApprovalOffer(request);
+      if ("workflowApproval" in request.params) {
+        const params = { ...request.params };
+        delete params.workflowApproval;
+        request = { ...request, params };
+      }
     }
     let projectOffer: McpProjectToolApprovalCardOffer | undefined;
     if (backend === "codex" && isMcpToolApproval(request)) {
@@ -20931,21 +26665,52 @@ export class DesktopBackendRegistry {
       }
     }
 
+    if (backend === "codex") {
+      request = this.restoreCodexCommandApprovalDisplay(request);
+    }
+
     const managedReview = this.managedReviewService.findManagedReviewForChildRequest({
       backend,
       reviewThreadId: request.params.threadId,
       turnId: request.params.turnId ?? undefined,
     });
-    const routedRequest = managedReview
-      ? {
-          ...request,
-          params: {
-            ...request.params,
-            threadId: managedReview.parentThreadId,
-            turnId: managedReview.turnId,
-          },
-        } as AppServerPendingRequestNotification
-      : request;
+    const reviewDecline = managedReview && managedReviewEscalationDecline(request);
+    if (managedReview && reviewDecline) {
+      backendRegistryLog.info("managed review escalation declined", {
+        method: request.method,
+        parentBackend: managedReview.parentBackend,
+        parentThreadId: managedReview.parentThreadId,
+        requestId: request.params.requestId,
+        reviewBackend: managedReview.backend,
+        reviewThreadId: managedReview.reviewThreadId,
+        turnId: managedReview.turnId,
+      });
+      return reviewDecline;
+    }
+    // A Codex native worker has no navigation row and its transcript window
+    // takes no answers, so its request waits on the visible thread that owns
+    // it. The answer still resolves the worker's own request. Handoff and
+    // instance threads are ordinary threads and keep their own requests.
+    const subAgentOwnerThreadId = managedReview ? undefined : workerOwnerThreadId;
+    const subAgentRoute = subAgentOwnerThreadId
+      ? this.routeCodexNativeSubAgentRequest(request, subAgentOwnerThreadId)
+      : undefined;
+    const routedRequest = subAgentRoute
+      ? subAgentRoute.notification
+      : managedReview
+        ? {
+            ...request,
+            params: {
+              ...request.params,
+              threadId: managedReview.parentThreadId,
+              turnId: managedReview.turnId,
+            },
+          } as AppServerPendingRequestNotification
+        : request;
+    // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
+    if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete routedRequest.params.elicitationId;
+    }
     const routedBackend = managedReview?.parentBackend ?? backend;
     if (managedReview) {
       backendRegistryLog.info("managed review request routed to parent", {
@@ -20958,6 +26723,15 @@ export class DesktopBackendRegistry {
         turnId: managedReview.turnId,
       });
     }
+    if (subAgentOwnerThreadId) {
+      backendRegistryLog.info("Codex sub-agent request routed to its visible thread", {
+        method: request.method,
+        parentThreadId: subAgentOwnerThreadId,
+        requestId: request.params.requestId,
+        subAgentThreadId: request.params.threadId,
+        subAgentTurnId: request.params.turnId,
+      });
+    }
 
     const key = buildPendingRequestKey({
       backend: routedBackend,
@@ -20965,19 +26739,45 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    if (signal?.aborted) return { decision: "cancel" };
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
-      this.pendingServerRequests.set(key, {
+      const workflow = lifetime === "workflow" && !subAgentRoute && !managedReview;
+      const pending: PendingServerRequest = {
+        ...(workflow ? { workflow: true } : {}),
+        ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
+        ...(managedReview ? { owner: {
+          backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
+          ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+        } } : {}),
         backend: routedBackend,
-        notification: routedRequest,
+        // Keep the actor's turn for owner checks, but never claim it is live
+        // when presenting the card on the event stream or a later read.
+        notification: workflow ? {
+          ...routedRequest, params: { ...routedRequest.params, workflowApproval: true, turnId: null },
+        } : routedRequest,
         resolve,
         reject,
-      });
+      };
+      this.pendingServerRequests.set(key, pending);
+      if (signal) {
+        cancelRequest = () => {
+          if (this.pendingServerRequests.get(key) !== pending) return;
+          void this.settlePendingRequests(new Set([key]), buildHeadlessAutomationRequestCancelResponse(request))
+            .catch((error) => backendRegistryLog.warn("Could not publish server request withdrawal", { error: String(error) }));
+        };
+        signal.addEventListener("abort", cancelRequest, { once: true });
+      }
 
-      void this.emit({
-        backend: routedBackend,
-        notification: routedRequest as AppServerNotification,
-      }).catch((error) => {
+      void (async () => {
+        // The request is registered before its card is named, so a worker
+        // whose turn ends meanwhile still withdraws it.
+        if (subAgentOwnerThreadId) {
+          await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
+          return;
+        }
+        await this.emitPendingServerRequest(routedBackend, pending.notification);
+      })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
           {
@@ -20989,9 +26789,146 @@ export class DesktopBackendRegistry {
           },
         );
       });
+    }).finally(() => {
+      if (cancelRequest) signal?.removeEventListener("abort", cancelRequest);
     });
+    if (backend === "codex") {
+      this.discardCodexCommandSlotIfRejected(request, response);
+    }
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
+  }
+
+  /**
+   * A Codex native worker's request as it waits on the visible thread that
+   * owns the worker. The answer still resolves the worker's own request. It
+   * carries none of the owner's turns: the owner's turn can end while the
+   * worker waits, and the card must outlive it.
+   */
+  private routeCodexNativeSubAgentRequest(
+    request: AppServerPendingRequestNotification,
+    ownerThreadId: string,
+  ): { notification: AppServerPendingRequestNotification; owner: NonNullable<PendingServerRequest["owner"]> } {
+    const origin: PendingRequestSubAgentOrigin = { kind: "codex-native", threadId: request.params.threadId };
+    const notification = {
+      ...request,
+      params: { ...request.params, threadId: ownerThreadId, turnId: null, subAgent: origin },
+    } as AppServerPendingRequestNotification;
+    // Elicitation IDs belong to the worker's server; the card is resolved by request ID.
+    if (request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete notification.params.elicitationId;
+    }
+    return {
+      notification,
+      owner: {
+        backend: "codex",
+        threadId: request.params.threadId,
+        turnId: request.params.turnId ?? undefined,
+        ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+      },
+    };
+  }
+
+  /**
+   * Names a routed worker card, then publishes it while it is still the
+   * owning thread's newest request. A newer card published while this one
+   * was being named stays on top; answering it republishes this one, named.
+   */
+  private async publishCodexNativeSubAgentCard(
+    key: string,
+    pending: PendingServerRequest,
+    workerThreadId: string,
+    ownerThreadId: string,
+  ): Promise<void> {
+    const origin = await this.subAgentMonitorService
+      .describeCodexNativeSubAgent(workerThreadId, ownerThreadId)
+      .catch(() => undefined);
+    if (this.pendingServerRequests.get(key) !== pending) return;
+    if (origin) {
+      pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
+    }
+    if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
+    await this.emitPendingServerRequest(pending.backend, pending.notification);
+  }
+
+  /**
+   * A worker's link to its owner can be recorded after the worker asked:
+   * Codex can deliver the worker's request before PwrAgent has read the
+   * spawn, and after a restart before the thread list groups the workers.
+   * Its requests then wait on the worker's hidden thread id, or, for a
+   * nested worker whose parent worker was not linked yet, on that parent's.
+   * When `threadId` gains a link, move every request waiting on it to the
+   * visible owner. A request whose turn ended meanwhile, or that an
+   * automation owning that thread would cancel, is withdrawn instead.
+   */
+  private async rerouteCodexNativeSubAgentRequests(threadId: string): Promise<void> {
+    const moved: Array<{ key: string; pending: PendingServerRequest; workerThreadId: string; ownerThreadId: string }> = [];
+    const cancelled: PendingServerRequest[] = [];
+    // Only the cards on this thread, oldest first: a link per listed worker
+    // must not scan every pending request.
+    for (const key of this.pendingServerRequests.keysOnThread("codex", threadId).reverse()) {
+      const pending = this.pendingServerRequests.get(key);
+      if (!pending || pending.workflow) continue;
+      const { notification, owner } = pending;
+      // A managed review's routed request belongs to that review.
+      if (owner && !pending.subAgent) continue;
+      // An answer in flight resolves where the request stands.
+      if (this.answeringServerRequests.has(key)) continue;
+      const workerThreadId = owner?.threadId ?? threadId;
+      const ownerThreadId = this.subAgentMonitorService.codexNativeSubAgentRequestOwner(workerThreadId);
+      if (!ownerThreadId || ownerThreadId === threadId) continue;
+      // The request as the worker raised it.
+      const request = owner
+        ? {
+            ...notification,
+            params: {
+              ...notification.params,
+              threadId: owner.threadId,
+              turnId: owner.turnId ?? null,
+              ...(owner.elicitationId ? { elicitationId: owner.elicitationId } : {}),
+            },
+          } as AppServerPendingRequestNotification
+        : notification;
+      this.pendingServerRequests.delete(key);
+      const automationRequest = {
+        ...request,
+        params: {
+          ...request.params,
+          threadId: ownerThreadId,
+          turnId: this.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: ownerThreadId }) ?? null,
+        },
+      } as AppServerPendingRequestNotification;
+      // A request whose turn already ended, or that an automation owns, is
+      // withdrawn as it would have been had the link been known.
+      if (pending.raisedTurnEnded
+        || this.headlessAutomation.findHeadlessAutomationTurnForRequest("codex", automationRequest)) {
+        cancelled.push(pending);
+        continue;
+      }
+      const route = this.routeCodexNativeSubAgentRequest(request, ownerThreadId);
+      pending.owner = route.owner;
+      pending.subAgent = true;
+      pending.notification = route.notification;
+      const movedKey = buildPendingRequestKey({ backend: "codex", threadId: ownerThreadId, requestId: request.params.requestId });
+      this.pendingServerRequests.set(movedKey, pending);
+      moved.push({ key: movedKey, pending, workerThreadId, ownerThreadId });
+    }
+    if (moved.length === 0 && cancelled.length === 0) return;
+    backendRegistryLog.info("Codex sub-agent requests moved to their visible thread", {
+      cancelled: cancelled.length,
+      moved: moved.length,
+      threadId,
+    });
+    for (const pending of cancelled) pending.resolve(buildHeadlessAutomationRequestCancelResponse(pending.notification));
+    // Clear the cards where they waited before.
+    for (const pending of [...moved.map((entry) => entry.pending), ...cancelled]) {
+      await this.emit({ backend: "codex", notification: {
+        method: "serverRequest/resolved", params: { threadId, requestId: pending.notification.params.requestId },
+      } });
+    }
+    for (const { key, pending, workerThreadId, ownerThreadId } of moved) {
+      await this.publishCodexNativeSubAgentCard(key, pending, workerThreadId, ownerThreadId);
+    }
   }
 
   /**
@@ -21017,6 +26954,7 @@ export class DesktopBackendRegistry {
     context: AgentToolCallContext,
     automationMode?: ThreadExecutionMode,
   ): Promise<ThreadExecutionMode | undefined> {
+    if (this.canDirectorOpenThread(context) && this.directorWorker) return this.directorWorker.mode;
     const activeMode = context.turnId
       ? this.context.turnState.executionMode({ threadId: context.threadId, turnId: context.turnId })
       : undefined;
@@ -21031,14 +26969,11 @@ export class DesktopBackendRegistry {
     if (backend !== "codex") {
       return false;
     }
-    if (!this.resolveTokenMiserEnabledFn()) {
-      return false;
-    }
     const threadOverride = await this.resolveTokenMiserThreadOverride(
       backend,
       call.threadId,
     );
-    return threadOverride ?? this.resolveTokenMiserDefaultEnabledFn();
+    return this.resolveCodexTokenMiserEnabledForOverride(threadOverride);
   }
 
   private async resolveTokenMiserThreadOverride(
@@ -21066,6 +27001,47 @@ export class DesktopBackendRegistry {
     return parentOverlay?.tokenMiserEnabled;
   }
 
+  private boundedCommandsEnabled(override?: boolean): boolean {
+    return this.resolveTokenMiserBoundedCommands() && (override ?? this.resolveTokenMiserDefaultEnabledFn());
+  }
+
+  private resolveAutomaticTokenMiserEnabled(
+    backend: AppServerBackendKind,
+    threadOverride: boolean | undefined,
+  ): boolean {
+    if (backend === "codex") {
+      return process.platform !== "win32"
+        && this.resolveTokenMiserBoundedCommands()
+        && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
+    }
+    if (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode") {
+      return process.platform !== "win32"
+        && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
+        && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
+    }
+    return false;
+  }
+
+  private resolveCodexTokenMiserEnabledForOverride(
+    threadOverride: boolean | undefined,
+  ): boolean {
+    return (
+      this.resolveTokenMiserEnabledForOverride(threadOverride)
+      || this.resolveAutomaticTokenMiserEnabled("codex", threadOverride)
+    );
+  }
+
+  private async readAutomaticTokenMiserState(
+    backend: "claude" | "acp:antigravity" | "acp:opencode",
+    threadId: string,
+  ) {
+    const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
+    return {
+      tokenMiserEnabled: this.resolveAutomaticTokenMiserEnabled(backend, override),
+      ...(override !== undefined ? { tokenMiserOverride: override } : {}),
+    };
+  }
+
   private resolveTokenMiserEnabledForOverride(
     threadOverride: boolean | undefined,
   ): boolean {
@@ -21081,6 +27057,9 @@ export class DesktopBackendRegistry {
   ): boolean {
     const turnId = call.turnId?.trim();
     if (!turnId) return false;
+    if (this.isPrivateDirectorWorker(backend, call.threadId)) {
+      return this.canDirectorOpenThread({ backend, ...call, turnId });
+    }
     return this.context.turnState.hasRegisteredTurn({ backend: backend, threadId: call.threadId, turnId: turnId });
   }
 
@@ -21109,10 +27088,13 @@ export class DesktopBackendRegistry {
 
   private resolveAgentToolMcpCallContext(
     context: AgentToolMcpClientContext,
+    purpose: "catalog" | "invoke",
   ): ResolvedAgentToolMcpCallContext | undefined {
     if (!context.threadId) {
       return undefined;
     }
+    // The PDF-only bridge also uses this resolver, with its own tool authorizer.
+    if (this.isFactoryBuilderCall(context.backend, { threadId: context.threadId })) return undefined;
     const matchingTurns = [...this.context.turnState.registeredTurnKeys()]
       .map(parseActiveTurnKey)
       .filter(
@@ -21126,6 +27108,7 @@ export class DesktopBackendRegistry {
           ),
       );
     if (matchingTurns.length !== 1) {
+      if (purpose === "catalog") return undefined;
       backendRegistryLog.warn("MCP active turn resolution failed", {
         backend: context.backend,
         threadId: context.threadId,
@@ -21149,24 +27132,36 @@ export class DesktopBackendRegistry {
   /**
    * RBAC gate for agent dynamic tools. When a turn was started by a messaging
    * user, the agent acting for them may only invoke tools their role permits.
-   * Returns a required permission or a lifecycle denial when the call is
+   * Returns a required permission or an authorization refusal when the call is
    * refused, or `null` to allow. Missing grants are audited by messaging.
    */
   private async dynamicToolPermissionDenied(
     backend: AppServerBackendKind,
     category: MessagingDynamicToolCategory,
     call: { threadId: string; turnId?: string; tool: string; arguments?: unknown },
+    placementOrigin?: AppServerThreadMessageOrigin,
   ): Promise<string | null> {
     // Profile settings enforce a stricter retained-actor gate inside their
     // handler, including when there is no controller or no attributed turn.
-    if (permissionForDynamicTool(category, call.tool) === "tools.messaging_profile_settings") return null;
+    const requiredPermission = permissionForDynamicTool(category, call.tool);
+    if (requiredPermission === "tools.messaging_profile_settings") return null;
     if (call.tool === "manage_pwragent") {
       const denial = await this.appManagementPermissionDenied({ backend, threadId: call.threadId, turnId: call.turnId });
       if (denial) return denial;
     }
     const service = this.messagingAgentToolService;
-    const causalContext = await this.readCausalMessagingContext({ backend, ...call });
-    if (!service) return isCausalMessagingContext(causalContext) ? "message.reply" : null;
+    const caller = { backend, ...call };
+    const causalContext = await this.readCausalMessagingContext(caller);
+    const placement = category === "federation_placement";
+    if (placement && causalContext.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+    const needsLiveActor = placement && !causalContext.causalMessagingSource
+      && (this.currentTurnInputSource(caller) === "messaging" || (await this.readTurnCausalMessagingOrigin(caller))?.kind === "messaging");
+    if (placementOrigin && (!sameRetainedMessagingRequest(placementOrigin, causalContext)
+      || (placementOrigin.causalMessagingAmbiguous && !needsLiveActor))) return "the original messaging request";
+    if (!service) {
+      if (causalContext.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+      return causalContext.causalMessagingSource || needsLiveActor ? "unverified_messaging_source" : null;
+    }
     const args =
       call.arguments && typeof call.arguments === "object"
         ? (call.arguments as Record<string, unknown>)
@@ -21179,20 +27174,103 @@ export class DesktopBackendRegistry {
       tool: call.tool,
       arguments: args,
     };
-    const result = isCausalMessagingContext(causalContext)
-      ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
-        ?? { allowed: false, permission: "message.reply" }
-      : service.checkDynamicToolPermission(permissionCheck);
-    if (result.allowed) return null;
+    const result: DynamicToolPermissionResult = causalContext.causalMessagingAmbiguous
+      ? { allowed: false, denialReason: "ambiguous_messaging_source" }
+      : (needsLiveActor || causalContext.causalMessagingSource
+        ? await service.authorizeRetainedTool?.({ backend, ...call, ...causalContext }, permissionCheck)
+          ?? { allowed: false, denialReason: "unverified_messaging_source" }
+        : service.checkDynamicToolPermission(permissionCheck));
+    if (causalContext.causalMessagingSource && !causalContext.causalMessagingAmbiguous) {
+      // A steer can invalidate a provider decision in flight. Neither grant
+      // access nor attribute a missing grant to the previous request.
+      const current = await this.readCausalMessagingContext(caller);
+      if (current.causalMessagingAmbiguous) return "ambiguous_messaging_source";
+      if (!sameRetainedMessagingRequest(causalContext, current)) return "unverified_messaging_source";
+    }
+    if (result.allowed) {
+      if (needsLiveActor && result.federationPlacementAuthorized !== true) return "the original messaging actor";
+      return null;
+    }
     backendRegistryLog.warn("denying dynamic tool call: messaging RBAC", {
       backend,
       category,
+      denialReason: result.denialReason,
       permission: result.permission,
       threadId: call.threadId,
       tool: call.tool,
       turnId: call.turnId,
     });
-    return call.tool === "manage_pwragent" ? appManagementActorDenial(result) : result.permission ?? "required capability";
+    if (call.tool === "manage_pwragent") return appManagementActorDenial(result);
+    // Older messaging owners used message.reply as their fallback for an
+    // unverifiable source, even on tools that never check that permission.
+    if (result.permission === "message.reply" && requiredPermission !== "message.reply") {
+      return "unverified_messaging_source";
+    }
+    return result.denialReason ?? result.permission ?? "required capability";
+  }
+
+  /** A projection is valid for this listing only. Dispatch always takes the
+   * audited, argument-aware authorization path below. */
+  async discoverScriptTools(
+    actor: ResolvedAgentToolMcpCallContext, entries: { tool: string; catalogId: AgentToolMcpCatalogId }[],
+  ) {
+    const visible = new Set<string>();
+    if (this.isFactoryBuilderCall(actor.backend, actor) || !this.isLiveDynamicToolCall(actor.backend, actor)) {
+      throw new ScriptToolError("CAPABILITY_DENIED");
+    }
+    const grants = this.assignedAgents?.store.tools(actor);
+    const role = grants && new Set(grants);
+    const service = this.messagingAgentToolService;
+    const origin = await this.readCausalMessagingContext(actor);
+    const source = origin.causalMessagingSource;
+    const checks: DiscoveryTool[] = [];
+    const lifecycle = "manage_pwragent";
+    const bound = entries.some(t => t.tool.endsWith("_messaging_working_updates_default"))
+      && await this.readTurnCausalMessagingOrigin(actor, false);
+    for (const { tool, catalogId } of entries) {
+      if ((role && (!role.has(tool) || tool === "assigned_agent_upsert" || tool === "assigned_agent_delete"))
+        || localAgentToolRefusal(tool)) continue;
+      if (catalogId === "managed_review") {
+        if (this.managedReviewService.candidateLedger.hasToolTurn(actor)) visible.add(tool);
+        continue;
+      }
+      // The gateway checks this permission in selectedConnections, outside
+      // the generic MCP authorizer. Discovery must never open the gateway.
+      const category = tool === "call_mcp_tool" ? "mcp_connections" : messagingDynamicToolCategoryForCatalog(catalogId, tool);
+      if (!category || tool === GET_CURRENT_TURN_INPUT_SOURCE) {
+        visible.add(tool);
+        continue;
+      }
+      if (origin.causalMessagingAmbiguous) continue;
+      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && !source) continue;
+      if (permissionForDynamicTool(category, tool) === "tools.messaging_profile_settings"
+        && (!this.messagingWorkingUpdatesSettings || !source
+          || !bound || !sameRetainedMessagingRequest(origin, bound))) continue;
+      if (category === "federation_placement" && !source && this.currentTurnInputSource(actor) === "messaging") continue;
+      checks.push({ category, tool });
+    }
+    const needsLifecycle = checks.some(t => t.tool === lifecycle || t.tool.startsWith("routing_rule_"));
+    if (needsLifecycle && !checks.some(t => t.tool === lifecycle)) checks.push({ category: "app_management", tool: lifecycle });
+    const allowed = new Set(service ? await service.discoverTools?.({ ...actor, ...origin }, checks)
+      : source ? [] : checks.map(t => t.tool));
+    const manage = needsLifecycle && source && allowed.has(lifecycle)
+      && !await this.appManagementPermissionDenied(actor, true, false, source);
+    // A remote reply may arrive after an Agent change, a mode downgrade,
+    // a steer or turn completion. Read the overlay once after the reply.
+    const overlay = await this.overlayStore.getThreadOverlayState(actor);
+    if (!overlay?.agent) throw new ScriptToolError("CAPABILITY_DENIED");
+    const executionMode = await this.resolveAgentCallerExecutionMode({ ...actor, overlay });
+    const current = await this.readCausalMessagingContext(actor);
+    if (service !== this.messagingAgentToolService || !sameRetainedMessagingRequest(origin, current)
+      || !this.isLiveDynamicToolCall(actor.backend, actor)) {
+      return { visible: new Set<string>(), executionMode };
+    }
+    for (const { tool } of checks) {
+      if ((tool === lifecycle || tool.startsWith("routing_rule_")) && !manage) continue;
+      if (tool === "call_mcp_tool" && !scriptGatewayAvailable(overlay.mcpConnectionIds ?? [], role)) continue;
+      if (allowed.has(tool)) visible.add(tool);
+    }
+    return { visible, executionMode };
   }
 
   private async authorizeAgentToolMcpCall(params: {
@@ -21203,6 +27281,9 @@ export class DesktopBackendRegistry {
     turnId: string;
     arguments?: unknown;
   }): Promise<string | null> {
+    if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
+    const allowed = this.assignedAgents?.store.tools(params);
+    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;
@@ -21211,7 +27292,7 @@ export class DesktopBackendRegistry {
         ? null
         : "an active managed code review turn";
     }
-    const category = messagingDynamicToolCategoryForCatalog(params.catalogId);
+    const category = messagingDynamicToolCategoryForCatalog(params.catalogId, params.tool);
     if (!category) {
       return null;
     }
@@ -21300,7 +27381,7 @@ export class DesktopBackendRegistry {
   }
 
   private async handleThreadOrchestrationRequest(
-    request: PwrAgentThreadOrchestrationRequest,
+    request: LocalThreadOrchestrationRequest,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     if (request.operation === "attach_thread_directory") {
@@ -21312,7 +27393,13 @@ export class DesktopBackendRegistry {
     if (request.operation === "handoff_task") {
       if (this.researchWorkerCheck?.(request.context)) return threadOrchestrationFailure("forbidden", "Research workers must ask their coordinator for another assignment; they cannot delegate additional managed workers.");
       const response = await this.threadWorkspaceService.handoffTaskToThread(request, onCreated);
-      if (response.ok && this.agentCreatedThreadObserver) {
+      if (
+        response.ok
+        && "threadId" in response.data
+        && !("assigned" in response.data)
+        && typeof response.data.threadId === "string"
+        && this.agentCreatedThreadObserver
+      ) {
         const created = response.data as HandoffTaskResult;
         try {
           this.agentCreatedThreadObserver(request.context, {
@@ -21369,12 +27456,23 @@ export class DesktopBackendRegistry {
     return { parentTurnId: turnId, ...(rootTurnId ? { rootTurnId } : {}) };
   }
 
-  private async buildAgentMessageOrigin(params: {
+  async buildAgentFederationMessageOrigin(params: PwrAgentFederationContext): Promise<AppServerThreadMessageOrigin> {
+    const origin = await this.readTurnCausalMessagingOrigin(params);
+    const liveMessaging = origin?.kind === "messaging" || this.currentTurnInputSource(params) === "messaging";
+    // Live-only providers authorize the caller on its owner. Leave a durable
+    // denial marker on the child rather than transferring an unverified actor.
+    return this.buildAgentMessageOrigin(params, {
+      ...(origin?.causalMessagingSource ? { causalMessagingSource: origin.causalMessagingSource } : {}),
+      ...(origin?.causalMessagingAmbiguous || (liveMessaging && !origin?.causalMessagingSource) ? { causalMessagingAmbiguous: true } : {}),
+    });
+  }
+
+  async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;
-  }): Promise<AppServerThreadMessageOrigin> {
-    const causalContext = await this.readCausalMessagingContext(params);
+  }, capturedCausality?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">): Promise<AppServerThreadMessageOrigin> {
+    const causalContext = capturedCausality ?? await this.readCausalMessagingContext(params);
     const sourceThread = await this.resolveThread(params).catch(() => undefined);
     const sourceTitle = sourceThread?.title.trim();
     const ancestry = await this.readDelegatedTurnAncestry(params);
@@ -21538,6 +27636,8 @@ export class DesktopBackendRegistry {
   private async sendMessageToThread(
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     beforeDelivery?: () => Promise<void>,
+    callerOrigin: ProviderInvocationCallerOrigin = "agent",
+    steerFiles?: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     // Before the paused-project gate, which leaves a peer's thread to its peer.
     const request = this.ownerRelativeRequest(named);
@@ -21576,7 +27676,11 @@ export class DesktopBackendRegistry {
         return threadOrchestrationFailure(accessRefusal.code, accessRefusal.message);
       }
     }
-    return await this.deliverMessageToThread(request, beforeDelivery ? { beforeDelivery } : undefined);
+    return await this.deliverMessageToThread(request, {
+      ...(beforeDelivery ? { beforeDelivery } : {}),
+      callerOrigin,
+      steerFiles,
+    });
   }
 
   /**
@@ -21599,7 +27703,13 @@ export class DesktopBackendRegistry {
   private async deliverMessageToThread(
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     /** Set only by the operator's to-do dispatch, never from tool arguments. */
-    options?: { threadTodo?: { id: string; title?: string }; operatorApproved?: boolean; beforeDelivery?: () => Promise<void> },
+    options?: {
+      threadTodo?: { id: string; title?: string };
+      operatorApproved?: boolean;
+      beforeDelivery?: () => Promise<void>;
+      callerOrigin?: ProviderInvocationCallerOrigin;
+      steerFiles?: SteerFileDelivery;
+    },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
     const backend = request.args.backend;
@@ -21637,6 +27747,7 @@ export class DesktopBackendRegistry {
     }
 
     const correspondenceId = `correspondence:${randomUUID()}`;
+    let correspondenceRecorded = false;
     const source: { backend: AppServerBackendKind; threadId: string; title?: string } = {
       backend: request.context.backend,
       threadId: request.context.threadId,
@@ -21663,7 +27774,8 @@ export class DesktopBackendRegistry {
       };
       // Follow-up messages carry only the requested prompt. Copying the source
       // turn's attachments here makes images bounce back with every reply.
-      const input = [{ type: "text" as const, text: prompt }];
+      const message = { type: "text" as const, text: prompt };
+      const input: AppServerTurnInputItem[] = [message];
       const messageOrigin = await this.buildAgentMessageOrigin({
         backend: request.context.backend,
         threadId: request.context.threadId,
@@ -21677,26 +27789,45 @@ export class DesktopBackendRegistry {
       }
       // A peer's paused project lets a to-do card's send through.
       if (options?.operatorApproved) messageOrigin.operatorApproved = true;
-      this.correspondenceStore.record({
-        id: correspondenceId,
-        source,
-        destination: { backend, threadId, ...(instanceId ? { instanceId } : {}) },
-        input,
-        createdAt: Date.now(),
-        state: "sending",
-        sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
-        sourceItemId: request.context.callId,
-      });
+      const recordCorrespondence = (
+        destinationTitle?: string,
+        destinationInstanceId?: string,
+      ): void => {
+        const effectiveInstanceId = destinationInstanceId ?? instanceId;
+        if (correspondenceRecorded) {
+          if (destinationTitle !== undefined || effectiveInstanceId !== undefined) {
+            this.correspondenceStore.update(source, correspondenceId, {
+              state: "sending",
+              destination: {
+                backend,
+                threadId,
+                ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+                ...(destinationTitle !== undefined ? { title: destinationTitle } : {}),
+              },
+            });
+          }
+          return;
+        }
+        correspondenceRecorded = true;
+        this.correspondenceStore.record({
+          id: correspondenceId,
+          source,
+          destination: {
+            backend,
+            threadId,
+            ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+            ...(destinationTitle ? { title: destinationTitle } : {}),
+          },
+          input,
+          createdAt: Date.now(),
+          state: "sending",
+          sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
+          sourceItemId: request.context.callId,
+        });
+      };
       let targetTitle: string | undefined;
       let targetInstanceId: string | undefined;
-      let turn: {
-        backend: AppServerBackendKind;
-        threadId: string;
-        turnId: string;
-        queueStatus?: "queued";
-        queueEntryId?: string;
-        position?: number;
-      };
+      let turn: StartTurnResponse;
       let localResolutionError: unknown;
       let localThread: AppServerThreadSummary | undefined;
       const remoteRequest = {
@@ -21738,6 +27869,56 @@ export class DesktopBackendRegistry {
           localResolutionError = error;
         }
       }
+      if (!localThread && includeRemote && request.args.attachments) {
+        const files = options?.steerFiles?.remoteFiles
+          ?? await this.prepareRemoteAgentFiles(request.context, request.args.attachments);
+        remoteRequest.input = [...input, ...files];
+      }
+      if (localThread && !options?.operatorApproved) {
+        const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
+        const policy = evaluateDesktopProviderAutomationPolicy({
+          provider: backend,
+          callerOrigin: effectiveCallerOrigin,
+        });
+        if (policy.decision === "require_human_dispatch") {
+          const reason =
+            policy.reason
+            ?? formatProviderAutomationRestrictionReason({ provider: backend });
+          if (effectiveCallerOrigin !== "agent" || request.args.attachments) {
+            backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
+              backend,
+              callerOrigin: effectiveCallerOrigin,
+              sourceBackend: source.backend,
+              sourceThreadId: source.threadId,
+              targetThreadId: threadId,
+              reason,
+            });
+            return threadOrchestrationFailure(
+              PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+              reason,
+              { backend, threadId },
+            );
+          }
+          return await this.redirectThreadMessageToTodo({
+            operation: "send_message_to_thread",
+            source,
+            target: {
+              backend,
+              threadId,
+              ...(localThread.title ? { title: localThread.title } : {}),
+            },
+            prompt,
+            reason,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
+          });
+        }
+      }
+      if (localThread && request.args.attachments) {
+        const batch = options?.steerFiles?.localBatch
+          ?? await this.stageAgentFiles(request.context, request.args.attachments);
+        message.text += batch.manifest;
+      }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
       }
@@ -21755,14 +27936,13 @@ export class DesktopBackendRegistry {
         turn = rememberedRemoteTurn;
         targetTitle = rememberedRemoteTurn.title;
         targetInstanceId = rememberedRemoteTurn.instanceId;
+        recordCorrespondence(targetTitle, targetInstanceId);
       } else if (instanceId) {
         throw new Error(`Thread not found: ${threadId}`);
       } else {
         if (localThread) {
           // Publish lifecycle receipts with the resolved title from the outset.
-          this.correspondenceStore.update(source, correspondenceId, {
-            state: "sending", destination: { backend, threadId, title: localThread.title },
-          });
+          recordCorrespondence(localThread.title);
           if (request.args.replaceQueueEntryId) {
             turn = await this.replaceQueuedAgentMessage({
               backend,
@@ -21800,6 +27980,8 @@ export class DesktopBackendRegistry {
                   queueStatus: "queued",
                   queueEntryId: submitted.entry.id,
                   position: submitted.position,
+                  sendPosition: submitted.sendPosition,
+                  queueBlocker: submitted.queueBlocker,
                 };
           }
           targetTitle = localThread.title;
@@ -21817,6 +27999,7 @@ export class DesktopBackendRegistry {
           turn = discoveredRemoteTurn;
           targetTitle = discoveredRemoteTurn.title;
           targetInstanceId = discoveredRemoteTurn.instanceId;
+          recordCorrespondence(targetTitle, targetInstanceId);
         } else {
           if (localResolutionError) {
             throw localResolutionError;
@@ -21849,6 +28032,8 @@ export class DesktopBackendRegistry {
         queueEntryId: turn.queueEntryId,
         ...(turn.queueStatus === "queued" ? {} : { turnId: turn.turnId }),
       }, true);
+      const turnError = targetInstanceId ? turn.turnError
+        : turn.queueStatus === "queued" ? undefined : this.getTurnError(backend, turn.threadId, turn.turnId);
       const messageId = turn.queueStatus === "queued"
         ? undefined
         : buildTurnUserMessageOriginId(turn.turnId);
@@ -21862,13 +28047,10 @@ export class DesktopBackendRegistry {
           threadId: turn.threadId,
           ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
           turnId: turn.turnId,
+          ...(turnError ? { turnError } : {}),
+          disposition: turn.queueStatus === "queued" ? "queued" : "started",
           ...(turn.queueStatus === "queued"
-            ? {
-                queueStatus: turn.queueStatus,
-                queueEntryId: turn.queueEntryId,
-                guidance: "Pending guidance is grouped across senders and prefers steering. Replace your own contribution with replaceQueueEntryId and your complete consolidated prompt; other senders' contributions are preserved.",
-                ...(turn.position === undefined ? {} : { position: turn.position }),
-              }
+            ? queuedMessageReceipt(turn)
             : {}),
           promptPreview: truncateThreadInspectionText(prompt, 240),
           threadUrl: buildThreadUrl(threadLinkRef),
@@ -21891,6 +28073,41 @@ export class DesktopBackendRegistry {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (
+        error instanceof PwrAgentFederatedThreadMessageError
+        && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+        && !request.args.attachments
+        && !options?.operatorApproved
+      ) {
+        const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
+        if (effectiveCallerOrigin === "agent") {
+          return await this.redirectThreadMessageToTodo({
+            operation: "send_message_to_thread",
+            source,
+            target: {
+              backend,
+              threadId,
+              ...(error.targetMeta?.instanceId ?? instanceId
+                ? { instanceId: error.targetMeta?.instanceId ?? instanceId }
+                : {}),
+              ...(error.targetMeta?.instanceLabel
+                ? { instanceLabel: error.targetMeta.instanceLabel }
+                : {}),
+              ...(error.targetMeta?.title
+                ? { title: error.targetMeta.title }
+                : {}),
+            },
+            prompt,
+            reason: message,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
+          });
+        }
+      } else if (correspondenceRecorded) {
+        this.correspondenceStore.update(source, correspondenceId, {
+          state: "failed",
+        });
+      }
       return threadOrchestrationFailure(
         // A peer's paused project refuses through its startTurn error text.
         isProjectPausedThreadMessageRefusal(message)
@@ -21982,7 +28199,8 @@ export class DesktopBackendRegistry {
     named: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
-    const controlled = await this.performThreadTurnControl(request);
+    const steerFiles: SteerFileDelivery = {};
+    const controlled = await this.performThreadTurnControl(request, steerFiles);
     if (
       request.operation !== "steer_thread"
       || controlled.ok
@@ -22006,11 +28224,31 @@ export class DesktopBackendRegistry {
         ...(typeof request.args.includeRemote === "boolean"
           ? { includeRemote: request.args.includeRemote }
           : {}),
+        ...(request.args.attachments ? { attachments: request.args.attachments } : {}),
         prompt: request.args.prompt,
       },
-    });
+    }, undefined, "agent", steerFiles);
     if (!delivered.ok) {
       return delivered;
+    }
+    if ("redirectedToTodo" in delivered.data && delivered.data.redirectedToTodo) {
+      const resolvedInstanceId =
+        ("instanceId" in delivered.data ? delivered.data.instanceId : undefined)
+        ?? request.args.instanceId;
+      return {
+        ok: true,
+        data: {
+          redirectedToTodo: true,
+          disposition: "redirected_to_todo",
+          backend: delivered.data.backend,
+          threadId: request.args.threadId,
+          ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+          requestId: request.args.requestId,
+          reason: delivered.data.reason,
+          message: delivered.data.message,
+          todo: delivered.data.todo,
+        },
+      };
     }
     if (!("threadUrl" in delivered.data) || !("settings" in delivered.data)) {
       return threadOrchestrationFailure(
@@ -22030,12 +28268,8 @@ export class DesktopBackendRegistry {
         turnId: fallback.turnId,
         disposition: fallback.queueStatus === "queued" ? "queued" : "started",
         fallbackReason: controlled.error.code,
-        ...(fallback.queueEntryId
-          ? { queueEntryId: fallback.queueEntryId }
-          : {}),
-        ...(fallback.position === undefined
-          ? {}
-          : { position: fallback.position }),
+        ...(fallback.turnError ? { turnError: fallback.turnError } : {}),
+        ...(fallback.queueStatus === "queued" ? queuedMessageReceipt(fallback) : {}),
         promptPreview: fallback.promptPreview,
         threadUrl: fallback.threadUrl,
         threadLink: fallback.threadLink,
@@ -22048,6 +28282,7 @@ export class DesktopBackendRegistry {
 
   private async performThreadTurnControl(
     request: PwrAgentThreadOrchestrationRequest<"steer_thread" | "stop_thread">,
+    steerFiles: SteerFileDelivery,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceTurnId = request.context.turnId?.trim();
     if (
@@ -22102,7 +28337,7 @@ export class DesktopBackendRegistry {
         ? {
             input: [
               { type: "text" as const, text: request.args.prompt },
-            ],
+            ] as AppServerTurnInputItem[],
           }
         : {}),
       messageOrigin,
@@ -22111,13 +28346,7 @@ export class DesktopBackendRegistry {
     try {
       let targetInstanceId: string | undefined;
       let result:
-        | {
-            backend: AppServerBackendKind;
-            threadId: string;
-            turnId: string;
-            disposition: "interrupted" | "queued" | "steered";
-            idempotentReplay?: boolean;
-          }
+        | Omit<Extract<ControlActiveTurnResponse, { ok: true }>, "ok" | "requestId">
         | undefined;
       // Match send and inspection routing: resolve through our provider
       // before consulting remembered federation ownership.
@@ -22129,6 +28358,12 @@ export class DesktopBackendRegistry {
         if (archived) {
           return threadOrchestrationFailure("forbidden", archivedThreadMessageRefusal(archived), { backend, threadId, archived: true });
         }
+      }
+      if (!localThread && includeRemote && request.operation === "steer_thread" && request.args.attachments) {
+        steerFiles.remoteFiles = prepareSteerFallback(
+          await this.prepareRemoteAgentFiles(request.context, request.args.attachments),
+        );
+        remoteRequest.input = [{ type: "text", text: request.args.prompt }, ...steerFiles.remoteFiles];
       }
       const rememberedRemote =
         !localThread && includeRemote && this.federatedThreadControlHandler
@@ -22148,12 +28383,41 @@ export class DesktopBackendRegistry {
             ? "stale_target"
             : "peer_unavailable",
           this.federatedThreadControlHandler
-            ? `Thread ${threadId} was not found on federation instance ${instanceId}.`
-            : `Federation routing is unavailable; instance ${instanceId} could not be reached.`,
+            ? `Thread ${threadId} was not found on the selected federation instance.`
+            : "Federation routing is unavailable. The selected instance could not be reached.",
           { backend, instanceId, threadId },
         );
       } else {
         if (localThread) {
+          if (request.operation === "steer_thread") {
+            const policy = evaluateDesktopProviderAutomationPolicy({
+              provider: backend,
+              callerOrigin: "agent",
+            });
+            if (policy.decision === "require_human_dispatch") {
+              const reason =
+                policy.reason
+                ?? formatProviderAutomationRestrictionReason({ provider: backend });
+              if (request.args.attachments) return threadOrchestrationFailure(PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE, reason);
+              return await this.redirectThreadMessageToTodo({
+                operation: "steer_thread",
+                source: {
+                  backend: request.context.backend,
+                  threadId: request.context.threadId,
+                },
+                target: {
+                  backend,
+                  threadId,
+                  ...(localThread.title ? { title: localThread.title } : {}),
+                },
+                prompt: request.args.prompt,
+                reason,
+                requestId: request.args.requestId,
+                turnId: request.context.turnId,
+                callId: request.context.callId,
+              });
+            }
+          }
           const backendSummary = (
             await this.listBackends({ includeUnavailable: true })
           ).backends.find((candidate) => candidate.kind === backend);
@@ -22173,7 +28437,21 @@ export class DesktopBackendRegistry {
               { backend, threadId },
             );
           }
+          if (request.operation === "steer_thread" && request.args.attachments && remoteRequest.input) {
+            steerFiles.localBatch = await this.stageAgentFiles(request.context, request.args.attachments);
+            remoteRequest.input = [verifiedThreadFilePrompt(
+              { type: "text", text: request.args.prompt }, steerFiles.localBatch.files,
+            )];
+          }
           const controlled = await this.controlActiveTurn(remoteRequest);
+          // The original request owns its files. A replay or rejected control
+          // never consumes the new copy, except when falling back to a send.
+          if (steerFiles.localBatch && (controlled.ok ? controlled.idempotentReplay
+            : controlled.error.code !== "no_active_turn" && controlled.error.code !== "stale_target")) {
+            await steerFiles.localBatch.discard().catch((error) => {
+              backendRegistryLog.warn("unused steer file cleanup failed", { error: String(error) });
+            });
+          }
           if (!controlled.ok) {
             return threadOrchestrationFailure(
               controlled.error.code,
@@ -22190,15 +28468,7 @@ export class DesktopBackendRegistry {
               },
             );
           }
-          result = {
-            backend: controlled.backend,
-            threadId: controlled.threadId,
-            turnId: controlled.turnId,
-            disposition: controlled.disposition,
-            ...(controlled.idempotentReplay
-              ? { idempotentReplay: true }
-              : {}),
-          };
+          result = controlled;
         } else if (includeRemote && this.federatedThreadControlHandler) {
           const discovered = await this.federatedThreadControlHandler({
             ...remoteRequest,
@@ -22251,13 +28521,47 @@ export class DesktopBackendRegistry {
             ok: true,
             data: {
               ...base,
-              disposition:
-                result.disposition === "queued" ? "queued" : "steered",
+              disposition: result.disposition === "queued" ? "queued" : "steered",
+              ...(result.disposition === "queued" ? queuedMessageReceipt(result) : {}),
+              threadUrl: buildThreadUrl(base),
+              threadLink: buildThreadMarkdownLink({ ...base, title: localThread?.title }),
               promptPreview: truncateThreadInspectionText(request.args.prompt, 240),
             },
           };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (
+        request.operation === "steer_thread"
+        && !request.args.attachments
+        && error instanceof PwrAgentFederatedThreadMessageError
+        && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+      ) {
+        return await this.redirectThreadMessageToTodo({
+          operation: "steer_thread",
+          source: {
+            backend: request.context.backend,
+            threadId: request.context.threadId,
+          },
+          target: {
+            backend,
+            threadId,
+            ...(error.targetMeta?.instanceId ?? instanceId
+              ? { instanceId: error.targetMeta?.instanceId ?? instanceId }
+              : {}),
+            ...(error.targetMeta?.instanceLabel
+              ? { instanceLabel: error.targetMeta.instanceLabel }
+              : {}),
+            ...(error.targetMeta?.title
+              ? { title: error.targetMeta.title }
+              : {}),
+          },
+          prompt: request.args.prompt,
+          reason: message,
+          requestId: request.args.requestId,
+          turnId: request.context.turnId,
+          callId: request.context.callId,
+        });
+      }
       return threadOrchestrationFailure(
         error instanceof PwrAgentFederatedThreadMessageError
           ? error.code
@@ -22278,6 +28582,112 @@ export class DesktopBackendRegistry {
     }
   }
 
+  private async redirectThreadMessageToTodo(params: {
+    operation: "send_message_to_thread" | "steer_thread";
+    source: { backend: AppServerBackendKind; threadId: string };
+    target: {
+      backend: AppServerBackendKind;
+      threadId: string;
+      instanceId?: string;
+      instanceLabel?: string;
+      title?: string;
+    };
+    prompt: string;
+    reason: string;
+    requestId?: string;
+    turnId?: string;
+    callId?: string;
+  }): Promise<PwrAgentThreadOrchestrationResponse> {
+    if (!this.threadTodoHandler) {
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Direct operator confirmation is required; create a send_message to-do card or choose an unrestricted provider.`,
+        {
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        },
+      );
+    }
+    const dedupeKey = buildRedirectTodoDedupeKey({
+      operation: params.operation,
+      turnId: params.turnId,
+      callId: params.callId,
+      requestId: params.requestId,
+    });
+    const input = buildSendMessageRedirectTodoInput({
+      operation: params.operation,
+      target: params.target,
+      prompt: params.prompt,
+      reason: params.reason,
+      ...(dedupeKey ? { dedupeKey } : {}),
+    });
+    let created: Awaited<ReturnType<typeof this.threadTodoHandler.add>>;
+    try {
+      created = await this.threadTodoHandler.add(params.source, input);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Could not create a send_message to-do card automatically (${detail}).`,
+        {
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        },
+      );
+    }
+    const providerLabel = providerAutomationDisplayName(params.target.backend);
+    backendRegistryLog.info("redirected cross-thread agent message to send_message to-do card", {
+      operation: params.operation,
+      backend: params.target.backend,
+      targetThreadId: params.target.threadId,
+      ...(params.target.instanceId ? { targetInstanceId: params.target.instanceId } : {}),
+      sourceBackend: params.source.backend,
+      sourceThreadId: params.source.threadId,
+      todoId: created.todo.id,
+      todoTitle: created.todo.title,
+    });
+    const message = `${providerLabel} (${params.target.backend}) requires direct operator dispatch, so PwrAgent did not deliver this message automatically. Created send_message to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to send in Desktop or Messaging.`;
+    if (params.operation === "steer_thread") {
+      return {
+        ok: true,
+        data: {
+          redirectedToTodo: true,
+          disposition: "redirected_to_todo",
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+          requestId: params.requestId ?? "",
+          reason: params.reason,
+          message,
+          todo: {
+            id: created.todo.id,
+            title: created.todo.title,
+            actionType: "send_message",
+          },
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        redirectedToTodo: true,
+        disposition: "redirected_to_todo",
+        backend: params.target.backend,
+        threadId: params.target.threadId,
+        ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        reason: params.reason,
+        message,
+        todo: {
+          id: created.todo.id,
+          title: created.todo.title,
+          actionType: "send_message",
+        },
+      },
+    };
+  }
+
   readonly ownerContentSearch = new OwnerContentSearch(async (request, signal) => {
     if (!this.ownerThreadSearchService) {
       this.ownerThreadSearchService = new ThreadSearchService(
@@ -22289,17 +28699,29 @@ export class DesktopBackendRegistry {
     return await this.ownerThreadSearchService.search(request, signal);
   });
 
+  // Dreaming needs human-message provenance, but must not trigger the
+  // selected-thread read's importReviews, status reconciliation or repairs.
+  async readDreamingEntries(actor: { backend: AppServerBackendKind; threadId: string }) {
+    this.assertOrdinaryThread(actor.backend, actor.threadId);
+    const { replay } = await this.readThreadForContentSearch({ ...actor, limit: 16 }, true);
+    const entries = replay.entries.slice(-128);
+    const messageIds = entries.flatMap(entry => entry.type === "message" && entry.role === "user" ? [entry.id] : []);
+    const origins = await this.overlayStore.readThreadMessageOrigins?.({ ...actor, messageIds }) ?? {};
+    return entries.map(entry => entry.type === "message" && origins[entry.id]
+      ? { ...entry, origin: origins[entry.id] } : entry);
+  }
+
   /** Search needs provider text, not selection-time directory, review, or usage hydration. */
   private async readThreadForContentSearch(request: {
     backend: AppServerBackendKind;
     threadId: string;
     limit: number;
-  }): Promise<AppServerReadThreadResponse> {
+  }, bounded = false): Promise<AppServerReadThreadResponse> {
     this.assertNotBootstrap("readThreadForContentSearch");
     const { backend, threadId, limit } = request;
     const replay = backend === "claude"
-      // The whole transcript is already in memory; search all of it.
-      ? await this.claudeBackend.readThread(threadId)
+      // Search uses the whole in-memory transcript. Background sampling needs only a page.
+      ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
         ? pageNormalizedReplay(await this.acpBackend.readReplay(backend, threadId), request)
         : await this.withCodexThreadClient(threadId,
@@ -22384,22 +28806,23 @@ export class DesktopBackendRegistry {
         if (trimmed) {
           const key = buildThreadIdentityKey(event.backend, threadId);
           const titleSource = normalizeRenamedTitleSource(params.titleSource);
+          const observationSequence = this.reserveThreadInfoObservation();
           this.threadInfoStore.observe({
             identity: { backend: event.backend, threadId },
-            observationSequence: this.reserveThreadInfoObservation(),
-            source: "lifecycle-notification",
+            observationSequence,
+            source: "name-notification",
             title: trimmed,
             titleSource,
           });
-          // Only where a provider can still contradict us. This map is the
-          // "provider has not echoed our rename back yet" set, and every
-          // reader of it is Codex-facing; the sole path that removes an entry
-          // is the Codex listing. An ACP rename has no such window — it wrote
-          // the session store on its way here, and that store is what ACP
-          // listings read — so remembering one only leaks an entry that
-          // nothing can ever retire.
+          // Keep the name until a provider read can confirm it. ACP listings
+          // already read the session store that the rename updated.
           if (!isAcpBackendId(event.backend)) {
-            this.observedThreadNames.set(key, { title: trimmed, titleSource });
+            this.lastThreadNameEventSequence = observationSequence;
+            this.observedThreadNames.set(key, { title: trimmed, titleSource, observationSequence });
+            // A start renamed before the provider lists it (a to-do card names
+            // its thread at once) is served from this placeholder.
+            const pending = this.pendingStartedThreads.get(key);
+            if (pending) this.pendingStartedThreads.set(key, { ...pending, title: trimmed, titleSource });
           }
         }
       }
@@ -22423,23 +28846,41 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /**
+   * A fresh Codex point read can see a newer explicit name, but the pending
+   * observation stays until the provider listing catches up.
+   */
   private withObservedThreadName(
     thread: AppServerThreadSummary,
+    providerObservationSequence?: number,
+    acknowledge = true,
   ): AppServerThreadSummary {
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const observed = this.observedThreadNames.get(key);
     if (!observed) {
+      // A newer listing may already have acknowledged the rename. The name
+      // still applies to provider reads that started before the event.
+      if (providerObservationSequence !== undefined && providerObservationSequence < this.lastThreadNameEventSequence) {
+        return this.threadInfoStore.projectTitleAfterNameNotification(thread, providerObservationSequence);
+      }
       return thread;
     }
-    if (thread.titleSource === observed.titleSource) {
+    if (
+      providerObservationSequence !== undefined
+      && providerObservationSequence > observed.observationSequence
+      && thread.titleSource === observed.titleSource
+      && (observed.titleSource === "explicit" || thread.title === observed.title)
+    ) {
       // Matching provenance means the provider acknowledged our event. Text
       // that differs under the same source is durable provider truth from a
       // rename this process may not have observed (profiles can be shared by
       // processes). Comparing against the recorded source rather than a
       // hardcoded `explicit` is what lets a generated title retire: stamping
       // `explicit` here would also overwrite the `derived` the rename set,
-      // leaving listThreads and getThreadInfo permanently disagreeing.
-      this.observedThreadNames.delete(key);
+      // leaving listThreads and getThreadInfo permanently disagreeing. A
+      // different `derived` text is the provider's prompt preview, not a
+      // rename, so only the same text acknowledges a generated title.
+      if (acknowledge) this.observedThreadNames.delete(key);
       return thread;
     }
     return {
@@ -22525,11 +28966,16 @@ export class DesktopBackendRegistry {
     displayMetadataObservationSequence: number,
     enriched: boolean,
     listedArchived: boolean | undefined,
+    codexEnvironmentSources?: ReadonlyMap<string, AppServerThreadSummary>,
   ): void {
     for (const thread of threads) {
       const identity = { backend: thread.source, threadId: thread.id };
       if (listedArchived !== true) {
-        this.threadArchiveCoordinator.observeActiveThreadWorkspace(thread, enriched);
+        this.threadArchiveCoordinator.observeActiveThreadWorkspace(
+          thread,
+          enriched,
+          displayMetadataObservationSequence,
+        );
       }
       const projectLabel = readNotificationProjectLabel(
         thread as unknown as Record<string, unknown>,
@@ -22538,17 +28984,9 @@ export class DesktopBackendRegistry {
         identity,
         observationSequence: displayMetadataObservationSequence,
         source: "provider-list",
-        // Only a listing that actually filtered by archival proves anything
-        // about it, and the row itself proves less than it looks like it does:
-        // an active Codex listing merges cached archived metadata into its
-        // rows, and `mergeThreadSummaries` returns the archived row wholesale
-        // when its titleSource outranks the active one. That cache refreshes on
-        // a 60s interval, so for up to a minute after an unarchive an *active*
-        // listing can hand back a row still carrying `archivedAt` -- which
-        // would overwrite the `thread/unarchived` notification at a newer
-        // sequence and withhold a live thread. `archivedAt` is also a
-        // normalized epoch that can legitimately be 0, so presence is not even
-        // a safe test for it. Record the query's own filter or nothing.
+        // Only the query's archive filter establishes membership. If Codex
+        // still lists an identity on both sides of a restore, its active row
+        // can inherit `archivedAt` from the archived display metadata.
         ...(listedArchived === undefined ? {} : { archived: listedArchived }),
         title: thread.title,
         ...(thread.titleSource ? { titleSource: thread.titleSource } : {}),
@@ -22560,6 +28998,7 @@ export class DesktopBackendRegistry {
         identity,
         observationSequence: displayMetadataObservationSequence,
         summary: thread,
+        environmentSource: thread.source === "codex" ? codexEnvironmentSources?.get(thread.id) : undefined,
       });
     }
   }
@@ -22591,6 +29030,14 @@ export class DesktopBackendRegistry {
    * the information store, so it happens at most once per thread per process
    * rather than once per notification.
    */
+  /** A thread's label as native notifications name it. */
+  async readNotificationThreadLabel(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<string | undefined> {
+    return await this.notificationThreadContextLabelForTerminal(backend, threadId);
+  }
+
   private async notificationThreadContextLabelForTerminal(
     backend: AppServerBackendKind,
     threadId: string,
@@ -22859,27 +29306,40 @@ export class DesktopBackendRegistry {
   }
 
   private rememberFileChangeApprovalContext(event: AgentEvent): void {
+    const method = event.notification.method;
     if (
-      event.notification.method !== "item/started" &&
-      event.notification.method !== "item/completed"
+      method !== "item/started"
+      && method !== "item/completed"
+      && method !== "item/fileChange/patchUpdated"
     ) {
       return;
     }
     const params = readRecord(event.notification.params);
-    const item = readRecord(params?.item);
-    const itemType = readNonEmptyString(item?.type)?.toLowerCase();
-    if (!params || !item || itemType !== "filechange") {
+    if (!params) {
       return;
+    }
+    let itemId: string | undefined;
+    let rawChanges: unknown[] | undefined;
+    if (method === "item/fileChange/patchUpdated") {
+      itemId = readNonEmptyString(params.itemId);
+      rawChanges = Array.isArray(params.changes) ? params.changes : undefined;
+    } else {
+      const item = readRecord(params.item);
+      const itemType = readNonEmptyString(item?.type)?.toLowerCase();
+      if (!item || itemType !== "filechange") {
+        return;
+      }
+      itemId = readNonEmptyString(item.id);
+      rawChanges = Array.isArray(item.changes) ? item.changes : undefined;
     }
     const threadId = readNonEmptyString(params.threadId);
     const turnId = readNonEmptyString(params.turnId);
-    const itemId = readNonEmptyString(item.id);
     if (!threadId || !itemId) {
       return;
     }
 
-    const files = Array.isArray(item.changes)
-      ? item.changes
+    const files = rawChanges
+      ? rawChanges
           .map((change) => readFileChangeApprovalFile(change))
           .filter(
             (
@@ -22994,9 +29454,10 @@ export class DesktopBackendRegistry {
 
   private emitWithOrderedReviewResult(
     event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt,
+    beforeEmit?: () => Promise<void>,
   ): Promise<void> {
     const { method, params } = event.notification;
-    const deliver = () => this.emitWithTranscriptImages(event, codexStatusSequence, codexStartDelivery);
+    const deliver = () => this.emitWithTranscriptImages(event, codexStatusSequence, codexStartDelivery, beforeEmit);
     if (!("threadId" in params) || typeof params.threadId !== "string") return deliver();
     const key = buildThreadIdentityKey(event.backend, params.threadId);
     const previous = this.reviewResultDeliveries.get(key);
@@ -23015,30 +29476,40 @@ export class DesktopBackendRegistry {
     return deliver();
   }
 
-  private emitWithTranscriptImages(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
+  private emitWithTranscriptImages(
+    event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt,
+    beforeEmit?: () => Promise<void>,
+  ): Promise<void> {
     const notification = event.notification;
-    if (!("threadId" in notification.params) || typeof notification.params.threadId !== "string") return this.emitEvent(event, codexStatusSequence, codexStartDelivery);
+    if (!("threadId" in notification.params) || typeof notification.params.threadId !== "string") {
+      return beforeEmit
+        ? beforeEmit().then(() => this.emitEvent(event, codexStatusSequence, codexStartDelivery))
+        : this.emitEvent(event, codexStatusSequence, codexStartDelivery);
+    }
     const threadId = notification.params.threadId;
     const key = `${event.backend}:${threadId}`;
     const previous = this.transcriptImageWork.get(key);
-    const item = notification.method === "item/completed" ? readRecord(notification.params.item) : undefined;
-    const materializeImages = item?.type === "agentMessage" || item?.type === "imageView"
-      || item?.type === "mcpToolCall" || item?.type === "dynamicToolCall"
-      || (item?.type === "commandExecution" && Array.isArray(item.images) && item.images.length > 0);
+    const materializeImages = shouldMaterializeLiveTranscriptImageEvent(event);
     // Keep lifecycle bookkeeping (including queue release) and subsequent
     // transcript events behind image work, in arrival order. Extend the chain
     // through delivery, so idle or the next turn cannot overtake a held terminal.
     const orderedNotification = notification.method.startsWith("turn/")
       || notification.method === "thread/status/changed"
       || notification.method.startsWith("item/");
-    if (!materializeImages && (!previous || !orderedNotification)) {
-      return this.emitEvent(event, codexStatusSequence, codexStartDelivery);
+    if (!materializeImages && (!previous || !orderedNotification) && !(beforeEmit && orderedNotification)) {
+      return beforeEmit
+        ? beforeEmit().then(() => this.emitEvent(event, codexStatusSequence, codexStartDelivery))
+        : this.emitEvent(event, codexStatusSequence, codexStartDelivery);
     }
     const work = (async () => {
       await previous?.catch(() => undefined);
+      if (beforeEmit) await beforeEmit();
       const materialized = materializeImages ? await materializeTranscriptImageEventForRenderer(event, {}, {
         includeTemporaryImageRoots: true,
         resolveApprovedLocalImageRoots: async () => await this.getThreadTranscriptImageRoots({
+          backend: event.backend, threadId,
+        }),
+        resolveRelativeImageLinkBase: async () => await this.getThreadTranscriptRelativeLinkBase({
           backend: event.backend, threadId,
         }),
       }).catch((error) => {
@@ -23047,7 +29518,7 @@ export class DesktopBackendRegistry {
         });
         return event;
       }) : event;
-      await this.emitEvent(materialized, codexStatusSequence, codexStartDelivery);
+      await this.emitEvent(materialized, codexStatusSequence, codexStartDelivery, "ordered");
     })();
     this.transcriptImageWork.set(key, work);
     void work.finally(() => {
@@ -23056,18 +29527,280 @@ export class DesktopBackendRegistry {
     return work;
   }
 
+  private trackAutomaticCommandConfirmation(
+    backend: AppServerBackendKind,
+    threadId: string,
+    task: Promise<void>,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    let bucket = this.pendingAutomaticCommandConfirmations.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this.pendingAutomaticCommandConfirmations.set(key, bucket);
+    }
+    const tracked = task.finally(() => {
+      const current = this.pendingAutomaticCommandConfirmations.get(key);
+      current?.delete(tracked);
+      if (current?.size === 0) {
+        this.pendingAutomaticCommandConfirmations.delete(key);
+      }
+    });
+    bucket.add(tracked);
+    return tracked;
+  }
+
+  /**
+   * Raises one to-do card per thread and unreadable file for each app run
+   * when Antigravity's sandbox stops Git on a global config include. A review
+   * child's card goes to the thread under review, which the operator sees.
+   */
+  private noteSandboxedGitConfigFailure(
+    threadId: string,
+    item: Record<string, unknown> | undefined,
+  ): void {
+    if (item?.type !== "commandExecution") return;
+    const path = readSandboxedGitConfigFailure(
+      readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+    );
+    const handler = this.threadTodoHandler;
+    if (!path || !handler) return;
+    // A hidden review child runs one review. Match it by thread alone, so a
+    // turn id that differs from the review record's cannot strand the card on
+    // a thread the operator never sees.
+    const review = this.managedReviewService.findManagedReviewForChildRequest({
+      backend: "acp:antigravity",
+      reviewThreadId: threadId,
+    });
+    const target: { backend: AppServerBackendKind; threadId: string } = review
+      ? { backend: review.parentBackend, threadId: review.parentThreadId }
+      : { backend: "acp:antigravity", threadId };
+    const raisedKey = `${target.backend}:${target.threadId}:${path}`;
+    if (this.sandboxedGitConfigCards.has(raisedKey)) return;
+    this.sandboxedGitConfigCards.add(raisedKey);
+    backendRegistryLog.warn("Antigravity sandbox blocked a Git config include", {
+      path,
+      targetBackend: target.backend,
+      targetThreadId: target.threadId,
+      threadId,
+    });
+    void handler.add(target, buildSandboxedGitConfigTodo(path)).catch((error) => {
+      this.sandboxedGitConfigCards.delete(raisedKey);
+      backendRegistryLog.warn("Could not raise the Antigravity sandbox Git config card", {
+        error: error instanceof Error ? error.message : String(error),
+        targetThreadId: target.threadId,
+      });
+    });
+  }
+
+  private async confirmCodexAutomaticCommand(params: {
+    threadId: string;
+    toolUseId: string;
+    output?: string;
+    rejected?: boolean;
+  }): Promise<void> {
+    if (!this.automaticCommandTokenMiser) {
+      return;
+    }
+    const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
+      backend: "codex",
+      threadId: params.threadId,
+      toolUseId: params.toolUseId,
+      output: params.output,
+      rejected: params.rejected,
+    }).then(() => undefined).catch((error) => {
+      backendRegistryLog.warn("Could not confirm Codex Token Miser command", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    await this.trackAutomaticCommandConfirmation("codex", params.threadId, confirmation);
+  }
+
+  private hasPendingAutomaticCommandConfirmations(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): boolean {
+    const pending = this.pendingAutomaticCommandConfirmations.get(`${backend}:${threadId}`);
+    return Boolean(pending && pending.size > 0);
+  }
+
+  private async drainAutomaticCommandConfirmations(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    while (true) {
+      const pending = this.pendingAutomaticCommandConfirmations.get(key);
+      if (!pending || pending.size === 0) {
+        return;
+      }
+      await Promise.allSettled([...pending]);
+    }
+  }
+
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (notification.method === "turn/failed" && event.federationTarget?.scope !== "remote") {
+      this.rememberTurnError(event.backend, notification.params.threadId, notification);
+    }
+    if (
+      codexStatusSequence === undefined
+      && event.backend === "codex"
+      && event.federationTarget?.scope !== "remote"
+      && (
+        notification.method === "thread/status/changed"
+        || notification.method === "turn/started"
+        || notification.method === "turn/completed"
+        || notification.method === "turn/failed"
+        || notification.method === "turn/cancelled"
+      )
+    ) {
+      codexStatusSequence = this.reserveCodexThreadStatusObservationSequence();
+    }
+    this.boundedCommandCapture.observeIntent(event, this.resolveTokenMiserBoundedCommands);
+    if (!event.federationTarget && this.boundedCommandCapture.pending
+      && (notification.method === "item/started" || notification.method === "item/completed")) {
+      const item = readRecord(notification.params.item);
+      if (item?.type === "commandExecution" && typeof item.id === "string") {
+        const shell = !event.backend.startsWith("acp:") || item.commandSource === "shell";
+        this.boundedCommandCapture.observe({
+          backend: event.backend, threadId: notification.params.threadId, turnId: notification.params.turnId ?? undefined,
+        }, {
+          id: item.id, processId: readOptionalString(item.processId), command: shell ? readOptionalString(item.command) : undefined,
+          // Interrupted Unified Exec terminals can still be running. Keep their stop identity for endTurn.
+          completed: notification.method === "item/completed" && item.status !== "interrupted",
+          rejected: item.status === "declined" || item.status === "cancelled",
+          output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+        });
+      }
+    }
+    let pendingCommandConfirmation: Promise<void> | undefined;
+    if (!event.federationTarget
+      && (event.backend === "acp:antigravity" || event.backend === "acp:opencode" || event.backend === "codex")
+      && notification.method === "item/completed"
+      && this.automaticCommandTokenMiser) {
+      const item = readRecord(notification.params.item);
+      if (
+        item?.type === "commandExecution"
+        && typeof item.id === "string"
+        && this.automaticCommandTokenMiser.hasActiveSlot(event.backend, notification.params.threadId, item.id)
+      ) {
+        const automaticBackend = event.backend;
+        const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
+          backend: automaticBackend,
+          threadId: notification.params.threadId,
+          toolUseId: item.id,
+          output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+          rejected: item.status === "declined" || item.status === "cancelled",
+          deferIfOutputMissing: automaticBackend === "codex" || automaticBackend === "acp:opencode",
+        }).then(() => undefined).catch((error) => {
+          backendRegistryLog.warn("Could not confirm automatic Token Miser command", {
+            backend: automaticBackend,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        pendingCommandConfirmation = this.trackAutomaticCommandConfirmation(
+          automaticBackend,
+          notification.params.threadId,
+          confirmation,
+        );
+      }
+    }
+    if (!event.federationTarget
+      && event.backend === "acp:antigravity"
+      && notification.method === "item/completed") {
+      this.noteSandboxedGitConfigFailure(
+        notification.params.threadId,
+        readRecord(notification.params.item),
+      );
+    }
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
+    const automaticDrainThreadId = !event.federationTarget
+      && (
+        ((event.backend === "acp:antigravity" || event.backend === "acp:opencode")
+          && (
+            notification.method === "thread/contextWindow/updated"
+            || notification.method === "turn/started"
+            || isTerminal
+          ))
+        || (event.backend === "codex"
+          && (
+            notification.method === "thread/tokenUsage/updated"
+            || notification.method === "turn/started"
+            || isTerminal
+          ))
+      )
+      && this.hasPendingAutomaticCommandConfirmations(event.backend, notification.params.threadId)
+      ? notification.params.threadId
+      : undefined;
+    const automaticBackend = event.backend === "codex"
+      || event.backend === "claude"
+      || event.backend === "acp:antigravity"
+      || event.backend === "acp:opencode"
+      ? event.backend
+      : undefined;
+    let automaticEndTurn: { threadId: string; turnId: string } | undefined;
+    let releaseBoundedCommands: Promise<void> | undefined;
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
+        if (
+          automaticBackend
+          && this.automaticCommandTokenMiser
+          && (
+            automaticDrainThreadId
+            || this.automaticCommandTokenMiser.hasTurnWork(
+              automaticBackend,
+              notification.params.threadId,
+              turnId,
+            )
+          )
+        ) {
+          automaticEndTurn = { threadId: notification.params.threadId, turnId };
+        }
+        try {
+          this.tokenMiserStore?.flushBoundedCommandReads(notification.params.threadId, {
+            backend: event.backend, threadId: notification.params.threadId, turnId,
+          });
+        } catch (error) {
+          backendRegistryLog.warn("Could not persist bounded command reads", { error: String(error) });
+        }
+        this.boundedCommandCapture.forgetIntent({ backend: event.backend, threadId: notification.params.threadId, turnId });
+        if (this.boundedCommandCapture.pending) {
+          const threadId = notification.params.threadId;
+          releaseBoundedCommands = this.boundedCommandCapture.endTurn({ backend: event.backend, threadId, turnId },
+            event.backend === "codex" ? (matches) => this.withCodexThreadClient(threadId, async (client) => {
+              const list = await client.listBackgroundTerminals?.(threadId);
+              for (const terminal of list?.terminals ?? []) {
+                if (matches(terminal)) await client.terminateBackgroundTerminal?.(threadId, terminal.processId);
+              }
+            }) : undefined)
+            .catch((error) => backendRegistryLog.warn("Could not release native command capture", { error: String(error) }));
+        }
         this.managedReviewService.candidateLedger.retireToolTurn({
           backend: event.backend, threadId: notification.params.threadId, turnId,
         });
       }
     }
+    const beforeAutomaticEmit = pendingCommandConfirmation || automaticDrainThreadId || automaticEndTurn
+      ? async () => {
+          if (pendingCommandConfirmation) {
+            await pendingCommandConfirmation;
+          }
+          if (automaticDrainThreadId) {
+            await this.drainAutomaticCommandConfirmations(event.backend, automaticDrainThreadId);
+          }
+          if (automaticEndTurn && automaticBackend) {
+            await this.automaticCommandTokenMiser?.endTurn(
+              automaticBackend,
+              automaticEndTurn.threadId,
+              automaticEndTurn.turnId,
+            ).catch((error) => backendRegistryLog.warn("Could not clean up automatic Token Miser slots", {
+              error: error instanceof Error ? error.message : String(error),
+            }));
+          }
+        }
+      : undefined;
     if (!event.federationTarget) {
       try {
         if (notification.method === "item/completed") {
@@ -23085,11 +29818,17 @@ export class DesktopBackendRegistry {
     // Register before observers can unregister the turn, and before any
     // await so a shutdown starting mid-delivery can still drain it.
     if (terminalDelivery) this.pendingTerminalEmits.add(terminalDelivery.promise);
+    // Activity can retire before terminal observers apply the failure hold.
+    // Keep already scheduled drains and idle notifications behind that hold.
+    const resumeDispatchAfterFailure = notification.method === "turn/failed" && event.federationTarget?.scope !== "remote"
+      ? this.threadTurnQueue.suspendDispatch({ backend: event.backend, threadId: notification.params.threadId })
+      : undefined;
     const ownedStartDelivery = !codexStartDelivery && event.backend === "codex" && notification.method === "turn/started"
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
     codexStartDelivery ??= ownedStartDelivery;
     try {
+      if (releaseBoundedCommands) await releaseBoundedCommands;
       if (event.backend === "codex") {
         if (isTerminal) {
           this.context.turnState.observeTurnTerminal(notification.params.threadId, turnIdFromTerminalNotification(notification));
@@ -23108,6 +29847,13 @@ export class DesktopBackendRegistry {
           // turn an earlier identity into one admitted by a later start.
           if (!turns.has(turnId)) turns.set(turnId, ++this.codexMessageContextTurnSequence);
         }
+      }
+      const knownStart = event.federationTarget?.scope !== "remote" && this.navigationDirectoryScope.knownCodexStart(event.backend, event.notification);
+      if (knownStart) {
+        // Fence provider listings before advancing the revision used by non-live page and index readers.
+        this.invalidateThreadListCache(event.backend);
+        const { params } = event.notification as Extract<AppServerNotification, { method: "thread/started" }>;
+        event = { ...event, notification: { method: "thread/started", params: { ...params, threadId: knownStart, navigationChanged: false } } };
       }
       this.navigationDirectoryScope.invalidate(event);
       const archiveWorkspaceChanged = this.threadArchiveCoordinator.invalidateArchiveCleanupForNotification(event.backend, event.notification);
@@ -23131,10 +29877,11 @@ export class DesktopBackendRegistry {
       const emitted = event.notification.method === "thread/deleted"
         ? this.deleteOwnedThreadAssets({ backend: event.backend, threadId: event.notification.params.threadId })
             .catch((error) => backendRegistryLog.warn("thread asset cleanup failed", { error: error instanceof Error ? error.message : String(error) }))
-            .then(() => this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery))
-        : this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery);
+            .then(() => this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery, beforeAutomaticEmit))
+        : this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery, beforeAutomaticEmit);
       return await emitted;
     } finally {
+      resumeDispatchAfterFailure?.();
       if (terminalDelivery) {
         this.pendingTerminalEmits.delete(terminalDelivery.promise);
         terminalDelivery.resolve();
@@ -23143,15 +29890,24 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private emitEvent(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
+  private emitEvent(
+    event: AgentEvent,
+    codexStatusSequence?: number,
+    codexStartDelivery?: CodexStartDeliveryReceipt,
+    deliveryOrder?: "ordered",
+  ): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
-    if (event.backend === "codex" && event.notification.method === "turn/started") {
+    if (
+      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity" || event.backend === "acp:opencode")
+      && event.notification.method === "turn/started"
+    ) {
       const notification = event.notification as {
         params: { threadId: string; turnId?: string; turn: { id: string } };
       };
       this.tokenMiserStore?.startTurn(
         notification.params.threadId,
         turnIdFromStartedNotification(notification),
+        event.backend,
       );
     }
     // Capture ownership before terminal handling removes the monitor record.
@@ -23220,12 +29976,14 @@ export class DesktopBackendRegistry {
       || method === "turn/cancelled"
         ? this.threadUsageLedger.waitForLiveThreadUsageEmitWork()
         : undefined;
+    this.threadMcpConnections.observeCodexProtocolEvent(event);
     const emitted = this.turnEventObservers.run(
       event,
       liveThreadUsageWork,
       precedingLiveThreadUsageBarrier,
       codexStatusSequence,
       codexStartDelivery,
+      deliveryOrder,
     );
     return liveThreadUsageWork
       ? emitted.finally(() => {
@@ -23287,7 +30045,7 @@ export class DesktopBackendRegistry {
     delivery.event = this.withEmbeddedFileChangeApprovalContext(delivery.event);
   }
 
-  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void> {
+  private async observeTurnThreadState(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
     if (event.backend === "codex" && event.notification.method === "thread/name/updated") {
       const { threadId, threadName, titleSource } = event.notification.params;
@@ -23320,8 +30078,18 @@ export class DesktopBackendRegistry {
         });
       }
     }
+    if (
+      event.backend === "codex" &&
+      event.notification.method === "thread/status/changed" &&
+      delivery.codexStatusSequence !== undefined &&
+      delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId) &&
+      readStatusType(event.notification.params.status) !== "systemError"
+    ) {
+      return false;
+    }
+
     this.rememberThreadTitleFromEvent(event);
-    if (this.shouldInvalidateThreadListCacheForNotification(event.notification.method)) {
+    if (this.shouldInvalidateThreadListCacheForNotification(event.notification)) {
       // Reconciled turn status does not certify the provider's activity timestamp.
       this.invalidateThreadListCache(event.backend);
     }
@@ -23333,6 +30101,7 @@ export class DesktopBackendRegistry {
       this.reconcileBackendCodexThreadStatus(
         event.notification.params.threadId,
         readStatusType(event.notification.params.status),
+        delivery.codexStatusSequence,
       );
     }
 
@@ -23387,6 +30156,7 @@ export class DesktopBackendRegistry {
         { backend: event.backend, threadId: notification.params.threadId, turnId: turnId },
         codexStartDelivery,
       );
+      if (commitCodexStart) void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
       if (isAcpBackendId(event.backend)) {
         backendRegistryLog.info("ACP active turn registered", {
           backend: event.backend,
@@ -23408,10 +30178,13 @@ export class DesktopBackendRegistry {
           : undefined;
         const canTransferPending = this.context.turnState.transferPendingCodexTurnInputSource(threadId, turnId, observedTurnSequence);
         if (canTransferPending) {
-          if (pendingSource !== undefined && !pendingReviewFix) {
-            this.managedReviewService.observeOperatorReviewInput({ backend: "codex", threadId, turnId }, pendingSource);
+          const turn = { backend: "codex" as const, threadId, turnId };
+          if (pendingReviewFix || this.isReviewFixTurn(turn)) {
+            this.managedReviewService.observeRepairReviewInput(turn);
+          } else if (pendingSource !== undefined) {
+            this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
-          this.bindDeferredJobMonitorCreation(threadId, turnId);
+          this.bindCodexTurnToolAvailability(threadId, turnId);
         }
         const collaborationMode = canTransferPending ? this.context.turnState.collaborationMode(pendingActiveKey) : undefined;
         const pendingMode = collaborationMode ? this.context.turnState.executionMode(pendingModeKey) : undefined;
@@ -23429,6 +30202,13 @@ export class DesktopBackendRegistry {
         );
         if (activeReviewTurnKey && activeReviewTurnKey !== key) {
           this.context.turnState.setReviewInterrupt(activeReviewTurnKey, turnId);
+          const outerTurnId = activeReviewTurnKey.slice(notification.params.threadId.length + 1);
+          this.managedReviewService.recordReviewTurnAlias({
+            backend: "codex",
+            reviewThreadId: notification.params.threadId,
+            outerTurnId,
+            innerTurnId: turnId,
+          });
         }
         if (!this.context.turnState.ownsExecution(key)) {
           const registration = this.context.turnState.registration(key);
@@ -23464,32 +30244,28 @@ export class DesktopBackendRegistry {
       }
       // An MCP elicitation cannot keep its provider turn alive after that
       // turn ends. Retaining it lets a later read resurrect the ended turn.
+      // Nor can a request a sub-agent raised on another thread: its card
+      // would answer a turn that is gone.
       // A turn the operator did not stop ended on the agent's own word, so
       // they may still be looking for a card the agent pointed them at.
+      const completedTurnStatus = readRecord(readRecord(event.notification.params)?.turn)?.status;
       const endedWithoutOperator = event.notification.method === "turn/failed"
         || (event.notification.method === "turn/completed"
-          && readRecord(readRecord(event.notification.params)?.turn)?.status === "completed");
+          && (completedTurnStatus === "completed" || completedTurnStatus === "failed"));
       const withdrawnForgeApprovals: AppServerPendingRequestNotification[] = [];
-      for (const [key, pending] of this.pendingServerRequests) {
-        const request = pending.notification;
-        const owner = pending.owner ?? { backend: pending.backend, threadId: request.params.threadId, turnId: request.params.turnId };
-        if (owner.backend !== event.backend
-          || owner.threadId !== event.notification.params.threadId
-          || owner.turnId !== completedTurnId
-          || request.method !== "mcpServer/elicitation/request") {
-          continue;
+      const withdrawn = this.pendingServerRequests.forEndedTurn(event.backend, event.notification.params.threadId, completedTurnId);
+      if (withdrawn) {
+        if (endedWithoutOperator) {
+          for (const key of withdrawn) {
+            const request = this.pendingServerRequests.get(key)!.notification;
+            if (String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) withdrawnForgeApprovals.push(request);
+          }
         }
-        if (endedWithoutOperator && String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) {
-          withdrawnForgeApprovals.push(request);
-        }
-        this.pendingServerRequests.delete(key);
-        pending.resolve({ action: "cancel", content: null, _meta: null });
-        await this.emit({ backend: pending.backend, notification: {
-          method: "serverRequest/resolved", params: {
-            threadId: request.params.threadId, turnId: request.params.turnId,
-            requestId: request.params.requestId,
-          },
-        } });
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
+      }
+      for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, event.notification.params.threadId, completedTurnId)) {
+        const pending = this.pendingServerRequests.get(key);
+        if (pending) pending.raisedTurnEnded = true;
       }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
@@ -23555,11 +30331,20 @@ export class DesktopBackendRegistry {
         );
       }
       this.clearAcceptedToolCallsForEndedTurn(event.backend, notification.params.threadId, turnId);
+      if (event.backend === "codex" && this.rejectedCodexCompactTurns.get(notification.params.threadId) === turnId) {
+        this.rejectedCodexCompactTurns.delete(notification.params.threadId);
+      }
       this.threadSteering.retireTurn({
         backend: event.backend,
         threadId: notification.params.threadId,
         turnId,
       });
+      if (event.backend === "claude") {
+        this.inFlightClaudeCompactionStarts.get(notification.params.threadId)?.add(turnId);
+        if (this.activeClaudeCompactionTurns.get(notification.params.threadId) === turnId) {
+          this.activeClaudeCompactionTurns.delete(notification.params.threadId);
+        }
+      }
     }
     if ((event.backend === "claude" && hadMatchingGenericActiveTurn) || retiredAcpTurn) {
       await this.adoptThreadBranchChangeFromActiveTurn({
@@ -23568,26 +30353,16 @@ export class DesktopBackendRegistry {
       });
     }
     if (event.backend === "codex" && turnId) {
-      const activeTurnModeKey = buildActiveTurnModeKey(
-        notification.params.threadId,
-        turnId,
-      );
-      const wasKnownActiveTurn =
-        !turnId.startsWith("pending:") &&
-        this.context.turnState.ownsExecution(activeTurnModeKey);
+      const turn = { backend: "codex" as const, threadId: thread.threadId, turnId };
+      const wasKnownActiveTurn = !turnId.startsWith("pending:") && this.context.turnState.ownsExecution(turn);
       if (managedReview?.mode === "native") {
         this.managedReviewService.clearNativeReviewActiveTurns(managedReview);
       }
-      this.clearCodexReviewInterruptMappingForTurn(
-        notification.params.threadId,
-        turnId,
-      );
-      this.context.turnState.forgetExecution(activeTurnModeKey);
+      this.clearCodexReviewInterruptMappingForTurn(turn.threadId, turnId);
+      this.context.turnState.forgetExecution(turn);
       // The start response can register a turn whose started notification was absent.
-      this.context.turnState.forgetCollaboration(
-        { backend: "codex", threadId: notification.params.threadId, turnId: turnId },
-      );
-      this.context.turnState.forgetReview(activeTurnModeKey);
+      this.context.turnState.forgetCollaboration(turn);
+      this.context.turnState.forgetReview(turn);
       if (wasKnownActiveTurn) {
         await this.adoptThreadBranchChangeFromActiveTurn({
           backend: event.backend,
@@ -23639,7 +30414,7 @@ export class DesktopBackendRegistry {
         notification.params.threadId,
       );
     } else if (isAcpBackendId(event.backend)) {
-      if (event.backend === "acp:antigravity") {
+      if (this.usesMultiSlotAcpExecutionModes(event.backend)) {
         // The prompt admission lock may still be held by a failed dispatch.
         void this.flushQueuedExecutionModeIfPresent(notification.params.threadId, event.backend);
       } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
@@ -23667,8 +30442,9 @@ export class DesktopBackendRegistry {
       threadId: notification.params.threadId,
       turnId: lifecycleTurnId,
       status: event.notification.method,
-      ...(event.notification.method === "turn/failed"
+      ...(notification.method === "turn/failed"
         ? {
+            timedQuotaHold: isAcpBackendId(event.backend) && notification.params.turn.error.quotaHeldUntil !== undefined,
             errorMessage:
               errorMessageFromTerminalNotification(event.notification)
               ?? "The previous turn failed.",
@@ -23698,29 +30474,20 @@ export class DesktopBackendRegistry {
       // session normalizer already persists a `turn-failed:` transcript
       // entry that readThread returns, so recording here would just be
       // redundant overlay state (the renderer would de-dupe it anyway).
-      // Params are cast explicitly here, matching the surrounding terminal-
-      // notification handlers — the `AppServerNotification` union is too
-      // wide for reliable narrowing.
-      const failureParams = event.notification.params as {
-        threadId: string;
-        turnId: string;
-        turn?: { error?: { message?: unknown } };
-      };
-      const rawMessage = failureParams.turn?.error?.message;
-      const errorMessage =
-        typeof rawMessage === "string" && rawMessage.trim()
-          ? rawMessage
-          : "Turn failed.";
+      const { threadId } = event.notification.params;
+      const failure = terminalTurnError(event.notification, Date.now())!;
+      const { turnId } = failure;
       await this.appendTurnFailure({
         backend: event.backend,
-        threadId: failureParams.threadId,
+        threadId,
         failure: {
           id: randomUUID(),
-          turnId: failureParams.turnId,
-          error: errorMessage,
-          occurredAt:
-            completedAtFromTerminalNotification(event.notification) ??
-            Date.now(),
+          turnId,
+          error: failure.message,
+          ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
+          ...(failure.codexErrorInfo ? { codexErrorInfo: failure.codexErrorInfo } : {}),
+          ...(failure.httpStatusCode !== undefined ? { httpStatusCode: failure.httpStatusCode } : {}),
+          occurredAt: completedAtFromTerminalNotification(event.notification) ?? failure.occurredAt ?? Date.now(),
         },
       });
     }
@@ -23733,9 +30500,19 @@ export class DesktopBackendRegistry {
       readStatusType(event.notification.params.status) !== "active"
     ) {
       const threadId = event.notification.params.threadId;
+      const statusType = readStatusType(event.notification.params.status);
       const hasActiveCodexReviewTurn =
         event.backend === "codex" &&
         this.threadHasActiveCodexReviewTurn(threadId);
+      // A delayed non-active status notification from an earlier turn cannot
+      // tear down or fan out past a newer lifecycle watermark.
+      if (
+        event.backend === "codex"
+        && delivery.codexStatusSequence !== undefined
+        && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId)
+      ) {
+        return statusType !== "systemError" || hasActiveCodexReviewTurn ? false : undefined;
+      }
       const endedTurnIds = new Set<string>();
       const genericKeyPrefix = `${event.backend}:${event.notification.params.threadId}:`;
       let hadGenericActiveTurn = false;
@@ -23778,7 +30555,7 @@ export class DesktopBackendRegistry {
           });
         }
         if (isAcpBackendId(event.backend)) {
-          if (event.backend === "acp:antigravity") {
+          if (this.usesMultiSlotAcpExecutionModes(event.backend)) {
             void this.flushQueuedExecutionModeIfPresent(event.notification.params.threadId, event.backend);
           } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
             await this.flushQueuedExecutionModeIfPresent(
@@ -23831,6 +30608,15 @@ export class DesktopBackendRegistry {
             event.notification.params.threadId,
           );
         }
+        // Recheck after post-status awaits: a newer Codex turn can start while
+        // branch adoption or mode flushing suspends, advancing the lifecycle
+        // watermark past this stale status before queue release or fan-out.
+        if (
+          delivery.codexStatusSequence !== undefined
+          && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(threadId)
+        ) {
+          return statusType !== "systemError" || hasActiveCodexReviewTurn ? false : undefined;
+        }
       }
       if (hasActiveCodexReviewTurn) {
         // Codex review/start currently returns the real review turn id, then
@@ -23847,6 +30633,10 @@ export class DesktopBackendRegistry {
   private observeTurnStatusQueue(delivery: TurnEventDelivery): void {
     const { event } = delivery;
     if (event.notification.method !== "thread/status/changed" || !delivery.endedTurnIds) return;
+    this.managedReviewService.scheduleDrainDeferredReviewStarts({
+      backend: event.backend,
+      threadId: event.notification.params.threadId,
+    });
     void this.threadTurnQueue.releaseThread({
       backend: event.backend,
       threadId: event.notification.params.threadId,
@@ -23854,8 +30644,73 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private observeTurnRequestResolution(delivery: TurnEventDelivery): void | false {
+  private async settlePendingRequests(
+    keys: ReadonlySet<string>,
+    response: SubmitServerRequestRequest["response"] | ((pending: PendingServerRequest) => SubmitServerRequestRequest["response"]),
+  ): Promise<void> {
+    const resolved: PendingServerRequest[] = [];
+    const uncovered = new Map<string, PendingServerRequest>();
+    for (const key of keys) {
+      const pending = this.pendingServerRequests.get(key)!;
+      const threadId = pending.notification.params.threadId;
+      const wasVisible = this.pendingServerRequests.latestFor(pending.backend, threadId) === pending;
+      this.pendingServerRequests.delete(key);
+      if (wasVisible) {
+        const threadKey = buildThreadIdentityKey(pending.backend, threadId);
+        const remaining = this.pendingServerRequests.latestFor(pending.backend, threadId);
+        if (remaining) uncovered.set(threadKey, remaining);
+        else uncovered.delete(threadKey);
+      }
+      resolved.push(pending);
+    }
+    // Remove the whole batch before resolving any provider promises or notifying listeners.
+    for (const pending of resolved) pending.resolve(typeof response === "function" ? response(pending) : response);
+    for (const { backend, notification } of resolved) {
+      const { threadId, turnId, requestId } = notification.params;
+      await this.emit({ backend, notification: { method: "serverRequest/resolved", params: {
+        threadId, ...(turnId ? { turnId } : {}), requestId,
+      } } });
+    }
+    // A provider or listener may already have published a newer card.
+    for (const pending of uncovered.values()) {
+      if (this.pendingServerRequests.latestFor(pending.backend, pending.notification.params.threadId) === pending) {
+        await this.emitPendingServerRequest(pending.backend, pending.notification);
+      }
+    }
+  }
+
+  private async emitPendingServerRequest(backend: AppServerBackendKind, notification: AppServerPendingRequestNotification): Promise<void> {
+    const { threadId, requestId } = notification.params;
+    this.pendingRequestNotificationKeys.set(notification, buildPendingRequestKey({ backend, threadId, requestId }));
+    await this.emit({ backend, notification });
+  }
+
+  private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
+    if (event.notification.method === "mcpServer/elicitation/complete") {
+      const { params } = event.notification;
+      await this.settlePendingRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
+      return;
+    }
+    const method: string = event.notification.method;
+    const params = readRecord(event.notification.params);
+    const unloadedThreadId = typeof params?.threadId === "string"
+      && (method === "thread/closed"
+        || (method === "thread/status/changed" && readStatusType(params.status) === "notLoaded"))
+      ? params.threadId
+      : undefined;
+    if (unloadedThreadId) {
+      // A Codex thread stays loaded while one of its requests waits, so a
+      // request raised on a thread that unloaded is stale; release it. The
+      // thread a routed request waits on unloading changes nothing: Codex
+      // 0.177 kept a worker waiting on its approval after its parent closed,
+      // and the worker went on once answered (protocol-captures.md).
+      const withdrawn = this.pendingServerRequests.forUnloadedThread(event.backend, unloadedThreadId);
+      if (withdrawn.size > 0) {
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
+      }
+      return;
+    }
     if (event.notification.method === "serverRequest/resolved") {
       const key = buildPendingRequestKey({
         backend: event.backend,
@@ -23888,11 +30743,23 @@ export class DesktopBackendRegistry {
 
   private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void> {
     const { event } = delivery;
+    const requestKey = this.pendingRequestNotificationKeys.get(event.notification);
+    if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== event.notification) return;
     this.notifyForAttentionRequired(event);
     await this.notifyForTerminalOutcome(event);
   }
 
   private async observeTurnListeners(delivery: TurnEventDelivery): Promise<void> {
+    const { event } = delivery;
+    if (
+      event.backend === "codex"
+      && event.notification.method === "thread/status/changed"
+      && delivery.codexStatusSequence !== undefined
+      && delivery.codexStatusSequence < this.context.turnState.lifecycleStatusWatermark(event.notification.params.threadId)
+      && readStatusType(event.notification.params.status) !== "systemError"
+    ) {
+      return;
+    }
     delivery.event = { ...delivery.event, navigationDirectoryScope: this.navigationDirectoryScope.forEvent(delivery.event) };
     await this.emitToListeners(delivery.event);
   }
@@ -23908,7 +30775,12 @@ export class DesktopBackendRegistry {
    * semantics and likewise belong only at the listener boundary.
    */
   private async emitToListeners(event: AgentEvent): Promise<void> {
+    const { notification } = event;
+    const requestKey = this.pendingRequestNotificationKeys.get(notification);
     for (const listener of this.eventListeners) {
+      // Image work and earlier listeners can yield while an answer or Stop
+      // withdraws the card. Compare the object in case its ID was reused.
+      if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== notification) return;
       try {
         await listener(event);
       } catch (error) {
@@ -23935,6 +30807,50 @@ export class DesktopBackendRegistry {
 }
 
 let registry: DesktopBackendRegistry | null = null;
+
+function sameRetainedMessagingRequest(
+  captured: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
+  current: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
+): boolean {
+  if (current.causalMessagingAmbiguous) return false;
+  const source = captured.causalMessagingSource;
+  const latest = current.causalMessagingSource;
+  return source ? sameCausalMessagingSource(source, latest) && source.requestId === latest?.requestId
+    && source.instanceId === latest?.instanceId : latest === undefined;
+}
+
+function allCodexDynamicToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
+  return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+    ? entry.tools.filter(({ name }) => isAgentToolAdvertisedLocally(name)).map(({ name }) => name)
+    : []);
+}
+
+function checkoutDeclarations(catalog: readonly CodexDynamicToolSpec[]): string[] {
+  return codexCapabilityToolNames(catalog).filter((name) => name.startsWith("resource_checkout_"));
+}
+
+function frozenCheckoutDeclarations(overlay: ThreadOverlayState | undefined): readonly string[] {
+  const names = overlay?.codexCapabilityToolNames;
+  if (!names) return [];
+  const recorded = names.filter((name) => name.startsWith("resource_checkout_"));
+  return overlay?.codexCheckoutToolsRecorded || recorded.length ? recorded : LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES;
+}
+
+function codexCapabilityToolNames(
+  catalog: readonly CodexDynamicToolSpec[],
+  extraTrackedTools?: ReadonlySet<string>,
+): string[] {
+  return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+    ? entry.tools.filter(({ name }) => (
+      CAPABILITY_PROMPT_TOOLS.has(name)
+      || name === PWRAGENT_TOOL_SEARCH
+      || name === "research_start"
+      || name.startsWith("resource_checkout_")
+      || Boolean(extraTrackedTools?.has(name))
+    ) && isAgentToolAdvertisedLocally(name))
+      .map(({ name }) => name)
+    : []);
+}
 
 function projectQueuedExecutionMode(entry: {
   mode: ThreadExecutionMode;

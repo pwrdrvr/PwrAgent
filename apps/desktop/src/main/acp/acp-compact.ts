@@ -5,6 +5,20 @@ import type {
 
 const LEADING_SLASH_COMMAND_PATTERN = /^\/([^\s/]+)(?:\s|$)/i;
 
+export function isAcpSlashCommandPrompt(
+  prompt: ReadonlyArray<{ readonly type: string; readonly text?: string }>,
+  commands: readonly AppServerAvailableCommandSummary[] | undefined,
+): boolean {
+  const first = prompt[0];
+  if (first?.type !== "text" || typeof first.text !== "string") return false;
+  const trigger = LEADING_SLASH_COMMAND_PATTERN.exec(first.text.trimStart())?.[1]?.toLowerCase();
+  if (!trigger) return false;
+  // Qwen can advertise its commands only after the first prompt arrives.
+  if (!commands) return /^[a-z][a-z0-9_-]*$/u.test(trigger);
+  return commands.some(({ name, aliases }) => [name, ...(aliases ?? [])]
+    .some((command) => normalizeAcpCommandName(command).toLowerCase() === trigger));
+}
+
 /** Strip leading slashes and outer whitespace from an advertised ACP command name. */
 export function normalizeAcpCommandName(name: string): string {
   return name.trim().replace(/^\/+/, "");

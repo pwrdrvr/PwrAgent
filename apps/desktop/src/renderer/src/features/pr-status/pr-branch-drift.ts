@@ -48,10 +48,12 @@ export function findBranchDriftPr(params: {
     && params.isThreadRepository(pr));
 }
 
+const CONVENTIONAL_BRANCH_NAMESPACE = /(?:^|\/)(?:release|releases|stable|support|maintenance)$/;
+
 /**
  * Git reports the base as a local or remote-tracking ref (`main`,
- * `origin/main`); the PR names the branch alone. An unknown side cannot
- * disagree.
+ * `origin/main`, `upstream/main`); the PR names the branch alone. An unknown
+ * side cannot disagree.
  */
 function isSameBase(gitBase: string | undefined, prBase: string | undefined): boolean {
   const git = gitBase?.trim();
@@ -59,7 +61,14 @@ function isSameBase(gitBase: string | undefined, prBase: string | undefined): bo
   if (!git || !pr) {
     return true;
   }
-  return git === pr || git.endsWith(`/${pr}`);
+  if (git === pr) {
+    return true;
+  }
+  if (!git.endsWith(`/${pr}`)) {
+    return false;
+  }
+  const prefix = git.slice(0, git.length - pr.length - 1);
+  return !CONVENTIONAL_BRANCH_NAMESPACE.test(prefix);
 }
 
 /**

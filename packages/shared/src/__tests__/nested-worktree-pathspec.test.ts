@@ -62,6 +62,11 @@ describe("statusReportsUntrackedDirectory", () => {
     expect(statusReportsUntrackedDirectory(" M a.ts\0?? new.txt\0")).toBe(false);
     expect(statusReportsUntrackedDirectory("")).toBe(false);
   });
+
+  it("finds a collapsed untracked directory in porcelain v2", () => {
+    expect(statusReportsUntrackedDirectory("# branch.oid abc\0? .claude/\0")).toBe(true);
+    expect(statusReportsUntrackedDirectory("# branch.oid abc\0? new.txt\0")).toBe(false);
+  });
 });
 
 describe("readStatusWithoutNestedWorktrees", () => {

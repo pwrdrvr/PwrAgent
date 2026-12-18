@@ -37,6 +37,7 @@ import {
   listInstanceReferences,
 } from "../../lib/instance-references";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import {
   addLogSearchToken,
   appendRenderedLogEntry,
@@ -886,7 +887,7 @@ export function LogsWindow() {
 
   return (
     <div className="document-window document-window--logs">
-      <section aria-label="PwrAgent logs" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -897,6 +898,7 @@ export function LogsWindow() {
             <span className="activity-titlebar__current">Logs</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="log-window__content">
@@ -1308,7 +1310,7 @@ export function LogsWindow() {
             ) : null}
           </footer>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

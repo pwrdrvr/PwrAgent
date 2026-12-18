@@ -16,6 +16,13 @@ export const E2E_SHUTDOWN_CIRCUIT_BREAKER_ENV =
   "PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER";
 export const E2E_SHUTDOWN_CIRCUIT_STATE_FILE_ENV =
   "PWRAGENT_E2E_SHUTDOWN_CIRCUIT_STATE_FILE";
+/**
+ * A CI retry continues the first attempt's circuit instead of starting a new
+ * one. Global setup copies this file over the state file after Playwright
+ * clears `test-results/`; see `scripts/ci/run-retry-failures.mjs`.
+ */
+export const E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV =
+  "PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE";
 export const ELECTRON_SHUTDOWN_CIRCUIT_ERROR_NAME =
   "ElectronShutdownCircuitOpenError";
 
@@ -38,6 +45,7 @@ export type ElectronCloseExecution = {
   elapsedMs: number;
   forceExitOutcome: "not-needed" | "exited" | "timed-out";
   forced: boolean;
+  launcherExitObservedBeforeForce?: boolean;
   gracefulCloseOutcome: ElectronCloseHandshakeOutcome;
   quitRequestOutcome: "completed" | "rejected";
 };
@@ -46,6 +54,8 @@ export type ElectronShutdownCircuitState = {
   schemaVersion: 1;
   consecutiveAbnormalCloses: number;
   open: boolean;
+  /** Whether the current run of abnormal closes includes a force-kill. */
+  forceKilledInStreak: boolean;
 };
 
 export type ElectronShutdownCircuitDecision = {
@@ -75,6 +85,7 @@ export type ElectronShutdownSummary = {
   quitRequestOutcome: ElectronCloseExecution["quitRequestOutcome"];
   gracefulCloseOutcome: ElectronCloseHandshakeOutcome;
   forceExitOutcome: ElectronCloseExecution["forceExitOutcome"];
+  launcherExitObservedBeforeForce?: boolean;
   phases: {
     rendererWindow: ElectronShutdownPhaseSummary;
     integratedTerminal: ElectronShutdownPhaseSummary;
@@ -100,6 +111,7 @@ export function memoizeElectronClose(
 type ElectronCloseActions = {
   forceKillTree(): Promise<void>;
   now(): number;
+  observeLauncherExit(): boolean | undefined;
   requestQuit(): Promise<void>;
   startClose(): Promise<void>;
   waitForGracefulClose(
@@ -166,12 +178,14 @@ export async function executeElectronClose(
     };
   }
 
+  const launcherExitObservedBeforeForce = actions.observeLauncherExit();
   await actions.forceKillTree();
   const postKillCloseOutcome = await actions.waitForPostKillClose(closePromise);
   return {
     elapsedMs: normalizeDuration(actions.now() - startedAt),
     forceExitOutcome: postKillCloseOutcome === "closed" ? "exited" : "timed-out",
     forced: true,
+    launcherExitObservedBeforeForce,
     gracefulCloseOutcome,
     quitRequestOutcome,
   };
@@ -203,13 +217,16 @@ export function advanceElectronShutdownCircuit(
   if (state.open) {
     return state;
   }
-  const consecutiveAbnormalCloses = classification === "healthy"
-    ? 0
-    : state.consecutiveAbnormalCloses + 1;
+  if (classification === "healthy") {
+    return { ...CLOSED_CIRCUIT_STATE };
+  }
+  const consecutiveAbnormalCloses = state.consecutiveAbnormalCloses + 1;
   return {
     schemaVersion: 1,
     consecutiveAbnormalCloses,
     open: consecutiveAbnormalCloses >= limit,
+    forceKilledInStreak: state.forceKilledInStreak
+      || classification === "force-killed",
   };
 }
 
@@ -252,12 +269,45 @@ export function assertElectronShutdownCircuitClosed(params: {
   }
 }
 
+/**
+ * Starts a run's circuit: closed, or continuing the first attempt's circuit
+ * when `seedFile` is set. A seed that is missing, malformed or open throws,
+ * so a retry never silently starts over.
+ */
 export function resetElectronShutdownCircuit(
   stateFile: string | undefined,
+  seedFile?: string,
 ): void {
-  if (stateFile) {
-    rmSync(stateFile, { force: true });
+  if (!stateFile) {
+    if (seedFile) {
+      throw new Error(
+        `${E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV} needs ${E2E_SHUTDOWN_CIRCUIT_STATE_FILE_ENV}`,
+      );
+    }
+    return;
   }
+  rmSync(stateFile, { force: true });
+  if (!seedFile) {
+    return;
+  }
+  let seed: ElectronShutdownCircuitState | undefined;
+  try {
+    seed = parseCircuitState(JSON.parse(readFileSync(seedFile, "utf8")));
+  } catch {
+    // Reported below with the file name.
+  }
+  // Matches the retry gate in scripts/ci/retry-failures.mjs.
+  if (
+    !seed
+    || seed.open
+    || seed.consecutiveAbnormalCloses >= ABNORMAL_ELECTRON_CLOSE_LIMIT
+    || (seed.consecutiveAbnormalCloses > 0 && seed.forceKilledInStreak)
+  ) {
+    throw new Error(
+      `${E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV} must name a closed circuit state without a force-kill in its streak: ${seedFile}`,
+    );
+  }
+  writeCircuitState(stateFile, seed);
 }
 
 export function buildElectronShutdownSummary(params: {
@@ -276,6 +326,7 @@ export function buildElectronShutdownSummary(params: {
     quitRequestOutcome: params.execution.quitRequestOutcome,
     gracefulCloseOutcome: params.execution.gracefulCloseOutcome,
     forceExitOutcome: params.execution.forceExitOutcome,
+    launcherExitObservedBeforeForce: params.execution.launcherExitObservedBeforeForce,
     phases: {
       rendererWindow: summarizePhase(params.events, "renderer-window"),
       integratedTerminal: summarizePhase(params.events, "integrated-terminal"),
@@ -338,9 +389,14 @@ export function assertElectronCloseCompleted(summary: ElectronShutdownSummary): 
     summary.gracefulCloseOutcome === "timeout"
     || summary.forceExitOutcome === "timed-out"
   ) {
-    throw new Error(
-      "Electron close timed out; the owning test had an open launcher pipe after app quit.",
-    );
+    const observed = summary.launcherExitObservedBeforeForce;
+    let observation = "The launcher exit state before forced cleanup was unavailable.";
+    if (observed !== undefined) {
+      observation = observed
+        ? "The launcher had reported process exit before forced cleanup."
+        : "The launcher had not reported process exit before forced cleanup.";
+    }
+    throw new Error(`Electron close timed out. ${observation}`);
   }
 }
 
@@ -377,30 +433,48 @@ function summarizePhase(
   return { durationMs: null, outcome: "not-observed" };
 }
 
+const CLOSED_CIRCUIT_STATE: ElectronShutdownCircuitState = {
+  schemaVersion: 1,
+  consecutiveAbnormalCloses: 0,
+  open: false,
+  forceKilledInStreak: false,
+};
+
 function readCircuitState(stateFile: string): ElectronShutdownCircuitState {
   try {
-    const value = JSON.parse(readFileSync(stateFile, "utf8")) as unknown;
-    if (
-      isRecord(value)
-      && value.schemaVersion === 1
-      && typeof value.consecutiveAbnormalCloses === "number"
-      && Number.isInteger(value.consecutiveAbnormalCloses)
-      && value.consecutiveAbnormalCloses >= 0
-      && typeof value.open === "boolean"
-    ) {
-      return {
-        schemaVersion: 1,
-        consecutiveAbnormalCloses: value.consecutiveAbnormalCloses,
-        open: value.open,
-      };
+    const state = parseCircuitState(
+      JSON.parse(readFileSync(stateFile, "utf8")) as unknown,
+    );
+    if (state) {
+      return state;
     }
   } catch {
     // A missing or interrupted state file starts a new closed circuit.
   }
+  return { ...CLOSED_CIRCUIT_STATE };
+}
+
+function parseCircuitState(
+  value: unknown,
+): ElectronShutdownCircuitState | undefined {
+  if (
+    !isRecord(value)
+    || value.schemaVersion !== 1
+    || typeof value.consecutiveAbnormalCloses !== "number"
+    || !Number.isInteger(value.consecutiveAbnormalCloses)
+    || value.consecutiveAbnormalCloses < 0
+    || typeof value.open !== "boolean"
+  ) {
+    return undefined;
+  }
   return {
     schemaVersion: 1,
-    consecutiveAbnormalCloses: 0,
-    open: false,
+    consecutiveAbnormalCloses: value.consecutiveAbnormalCloses,
+    open: value.open,
+    // A state written before this field existed may hide a force-kill.
+    forceKilledInStreak: typeof value.forceKilledInStreak === "boolean"
+      ? value.forceKilledInStreak
+      : value.consecutiveAbnormalCloses > 0,
   };
 }
 

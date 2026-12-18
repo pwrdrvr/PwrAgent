@@ -26,6 +26,7 @@ import { getMainLogger } from "../log";
 import {
   mergeAcpRuntimeState,
   type AcpBackendAdapter,
+  type AcpClientLease,
   type AcpRuntimeClient,
 } from "./acp-backend-adapter";
 import { MAX_QUEUE_FLUSH_ATTEMPTS } from "./backend-registry-runtime-helpers";
@@ -44,8 +45,8 @@ export interface AcpSessionRuntimeOptionsHost extends Pick<RegistryHostPorts, "t
 }
 
 type AcpRuntimeOptionProvider = Pick<AcpBackendAdapter, "getSession" | "getInstalledAgent" | "upsertSession"> & {
-  getClientForSession(...args: Parameters<AcpBackendAdapter["getClientForSession"]>):
-    Promise<Pick<AcpRuntimeClient, "ensureSession" | "setRuntimeOption">>;
+  acquireClientForSession(...args: Parameters<AcpBackendAdapter["acquireClientForSession"]>):
+    Promise<AcpClientLease<Pick<AcpRuntimeClient, "ensureSession" | "setRuntimeOption">>>;
 };
 
 /** Owns the runtime selection and queued provider write for each ACP session. */
@@ -183,10 +184,11 @@ export class AcpSessionRuntimeOptions {
     if (!isAcpBackendId(params.backend)) {
       throw new Error("ACP runtime options are only available for ACP backends");
     }
-    const client = await this.acpBackend.getClientForSession(
+    using lease = await this.acpBackend.acquireClientForSession(
       params.backend,
       params.threadId,
     );
+    const { client } = lease;
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${params.threadId}`);

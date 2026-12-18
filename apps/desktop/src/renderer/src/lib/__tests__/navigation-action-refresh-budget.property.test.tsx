@@ -1,9 +1,10 @@
 import { Profiler } from "react";
-import { act, render, waitFor } from "@testing-library/react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   NavigationLaunchpadDraft,
+  NavigationQueryPage,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { Sidebar } from "../../features/navigation/Sidebar";
@@ -15,6 +16,48 @@ import { NavigationWindowQueries } from "../navigation-window-queries";
 import { useThreadNavigation } from "../useThreadNavigation";
 
 afterEach(() => vi.restoreAllMocks());
+
+it("joins staggered window refreshes to the current sidebar read", async () => {
+  const thread: NavigationThreadSummary = { id: "thread", source: "codex", title: "Thread", titleSource: "explicit",
+    inbox: { inInbox: false }, linkedDirectories: [] };
+  const replies: Array<() => void> = [];
+  const tasks = new Set<() => void>();
+  let focus: (() => void) | undefined;
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => navigationQueryFixture(request, { threads: [thread] }));
+  const api: DesktopApi = { getNavigationQueryPage: read, onWindowFocus: (callback) => { focus = callback; return () => { focus = undefined; }; } };
+  const { result, unmount } = renderHook(() => useThreadNavigation(api, { scheduleNavigationRefresh: (task) => {
+    tasks.add(task); return () => { tasks.delete(task); };
+  } }));
+  const runTasks = () => {
+    const scheduled = [...tasks];
+    tasks.clear();
+    scheduled.forEach((task) => task());
+  };
+  const drain = async () => {
+    for (let i = 0; i < 48; i++) {
+      await act(async () => { runTasks(); replies.splice(0).forEach((reply) => reply()); });
+      if (!tasks.size && !replies.length && result.current.pagedNavigation.resources.size
+        && [...result.current.pagedNavigation.resources.values()].every(({ loading }) => !loading)) return;
+    }
+    throw new Error("The sidebar did not settle");
+  };
+  try {
+    await drain();
+    const pages = result.current.pagedNavigation.resources.size;
+    read.mockClear();
+    read.mockImplementation((request) => {
+      const snapshot = navigationQueryFixture(request, { threads: [thread] });
+      return new Promise<NavigationQueryPage>((resolve) => replies.push(() => resolve(snapshot)));
+    });
+    for (let i = 0; i < 16; i++) await act(async () => { focus?.(); runTasks(); });
+    expect(replies.length).toBeGreaterThan(0);
+    await drain();
+    expect(read).toHaveBeenCalledTimes(pages);
+  } finally {
+    unmount();
+    replies.splice(0).forEach((reply) => reply());
+  }
+});
 
 // Metamorphic property: doubling unrelated expanded directories and child
 // collections cannot increase the revalidation cost of one completed action.
@@ -51,6 +94,8 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
   });
   let returnMaterialized: (() => void) | undefined;
   const emit = (event: AgentEvent) => { for (const listener of listeners) listener(event); };
+  const readConfig = vi.fn<NonNullable<DesktopApi["getNavigationLaunchpadConfig"]>>(async ({ directoryKey }) =>
+    ({ protocol: 2, revision: "config", directoryKey, defaults, launchpad: draft }));
   const api: DesktopApi = { getNavigationQueryPage: read, releaseNavigationQuery: async () => undefined,
     onAgentEvent: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     getNavigationSelectedDetail: async ({ ref }) => ({ protocol: 2, ref, revision: "detail", readiness: "ready",
@@ -60,7 +105,7 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
         directoryPath: "/project-0", workMode: "local", prompt: "Fixture task", createdAt: 1, updatedAt: 1 };
       return { launchpad: draft, defaults };
     },
-    getNavigationLaunchpadConfig: async ({ directoryKey }) => ({ protocol: 2, revision: "config", directoryKey, defaults, launchpad: draft }),
+    getNavigationLaunchpadConfig: readConfig,
     manageLaunchpadCreation: async () => ({}),
     materializeDirectoryLaunchpad: async () => {
       threads = [...threads, { ...threads[0]!, id: "created", title: "Created", pinnedRank: "1", createdAt: 200 }];
@@ -72,9 +117,9 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
   };
   let navigation!: ReturnType<typeof useThreadNavigation>;
   let commits = 0;
-  let rowRenders = 0;
-  const rows = memoRenderObserver(ThreadRow, "ThreadRow");
-  rows.install(() => { rowRenders += 1; });
+  const renderedThreadIds: string[] = [];
+  const rows = memoRenderObserver<{ thread: NavigationThreadSummary }>(ThreadRow, "ThreadRow");
+  rows.install(({ thread }) => { renderedThreadIds.push(thread.id); });
   const publish = vi.spyOn(NavigationWindowQueries.prototype as unknown as { publish: () => void }, "publish");
   function Window() {
     navigation = useThreadNavigation(api, { scheduleNavigationRefresh: (task) => {
@@ -101,9 +146,10 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     }
     throw new Error("Action did not settle within its deterministic response budget");
   };
-  const reset = () => { read.mockClear(); publish.mockClear(); commits = 0; rowRenders = 0; gated = true; };
+  const reset = () => { read.mockClear(); publish.mockClear(); commits = 0; renderedThreadIds.length = 0; gated = true; };
   const budget = (action: string) => {
     const calls = read.mock.calls.map(([request]) => request);
+    const rowRenders = renderedThreadIds.length;
     console.info("navigation action budget", { action, groups, calls: calls.length, publications: publish.mock.calls.length, commits, rowRenders });
     expect(calls.filter((request) => request.query.kind === "children")).toHaveLength(action === "pr-discovery" ? 1 : 0);
     const affectedDirectory = directories[action === "pr-discovery" ? 1 : 0]!.key;
@@ -111,8 +157,9 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     const budgets: Record<string, { calls: number; publications: number; commits: number; rowRenders: number }> = {
       // The active row follows navigation in the same commit, with no later selection repaint.
       create: { calls: 1, publications: 3, commits: 7, rowRenders: 2 },
-      select: { calls: 3, publications: 7, commits: 12, rowRenders: 1 },
-      "submit-reply": { calls: 2, publications: 4, commits: 8, rowRenders: 5 },
+      // The new selection fits on the opening page alongside the original parent and child.
+      select: { calls: 3, publications: 6, commits: 11, rowRenders: 3 },
+      "submit-reply": { calls: 2, publications: 4, commits: 8, rowRenders: 7 },
       "pr-discovery": { calls: 5, publications: 7, commits: 12, rowRenders: 0 },
     };
     expect({ calls: calls.length, publications: publish.mock.calls.length, commits, rowRenders }).toEqual(budgets[action]);
@@ -136,7 +183,13 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
       });
       await drain(() => done);
       budget(action);
-      if (action === "select") expect(navigation.selectedThread?.id).toBe("off-page");
+      if (action === "select") {
+        expect(navigation.selectedThread?.id).toBe("off-page");
+        expect([...renderedThreadIds].sort()).toEqual(["child-0", "off-page", "parent-0"]);
+        const directoryReads = read.mock.calls.map(([request]) => request).filter(({ query }) => query.kind === "directory");
+        expect(directoryReads).toHaveLength(1);
+        expect(directoryReads[0]?.anchor).toBeUndefined();
+      }
     }
     reset();
     let discovered = false;
@@ -150,16 +203,20 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     budget("pr-discovery");
     await act(async () => { navigation.selectDirectoryLaunchpad(directories[0]!.key); });
     await drain();
+    expect(navigation.selectedLaunchpadConfigurationReady).toBe(true);
+    readConfig.mockClear();
     let submitted = false;
     await act(async () => { void navigation.materializeDirectoryLaunchpad(directories[0]!.key, [{ type: "text", text: "Fixture task" }])
       .then(() => { submitted = true; }); });
     await drain(() => Boolean(returnMaterialized));
+    expect(readConfig.mock.calls.filter(([request]) => request.directoryKey === directories[0]!.key)).toHaveLength(0);
     // The genuine membership wave has settled before the RPC reply, as in
     // capture 0002. The reply must not repeat every expanded collection.
     reset();
     await act(async () => { returnMaterialized!(); });
     await drain(() => submitted);
     budget("submit-reply");
+    expect([...new Set(renderedThreadIds)].sort()).toEqual(["child-0", "created", "off-page", "parent-0"]);
     expect(navigation.selectedThread?.id).toBe("created");
     expect(navigation.threads.some((thread) => thread.id === "created")).toBe(true);
     expect(read.mock.calls.some(([request]) => request.diagnostic?.trigger === "action/materialize-launchpad")).toBe(true);

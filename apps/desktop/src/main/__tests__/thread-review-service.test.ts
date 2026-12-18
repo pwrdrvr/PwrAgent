@@ -1,3 +1,4 @@
+import { partialReviewText } from "../../shared/__tests__/fixtures/partial-review";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -211,6 +212,23 @@ describe("persistent thread reviews", () => {
     expect(completedThreadReview({ backend: "codex", notification: { method: "item/completed", params: { threadId: THREAD.threadId, turnId: "turn", item: { id: "started", type: "enteredReviewMode" } } } })).toBeUndefined();
   });
 
+  it("keeps a review that could not run open, with its reason, until it is run again or dismissed", () => {
+    const couldNotRun = { reason: "access_denied" as const, explanation: "PwrAgent declined the git approval." };
+    const entry: AppServerThreadReviewEntry = {
+      type: "review", id: "blocked", createdAt: clock, review: `Review could not run: ${couldNotRun.explanation}`,
+      couldNotRun, pinnedBranchReview: { verdict: "inconclusive" },
+    } as AppServerThreadReviewEntry;
+    const review = service.importEntry(THREAD, entry, "live")!;
+    expect(review).toMatchObject({ status: "open", couldNotRun, items: [] });
+    expect(review.resolution).toBeUndefined();
+    expect(threadReviewTodo(review)).toMatchObject({
+      status: "open", title: "Review could not run", detail: couldNotRun.explanation,
+    });
+    expect(service.list(THREAD).map((open) => open.id)).toEqual([review.id]);
+    // A replayed artifact finds the open record and leaves it alone.
+    expect(service.importEntry(THREAD, entry)).toEqual(review);
+  });
+
   it("does not track an interrupted review that left an empty artifact", () => {
     expect(service.importEntry(THREAD, { type: "review", id: "interrupted", review: "  " }, "live")).toBeUndefined();
     expect(service.list({ ...THREAD, status: "all" })).toEqual([]);
@@ -393,6 +411,40 @@ describe("persistent thread reviews", () => {
     expectSqliteWriteBudget({ scenario: "thread-review-tracking-start", note: "One profile tracking boundary; 100 service starts and reads. No repeated initialization or idle commits.", writes });
   });
 
+  it("recovers an untouched automatic empty card once from the complete replay", async () => {
+    const review = partialReviewText(["First", "Damaged", "Last"], 1);
+    const old = service.record(THREAD, { sourceKey: "incident", title: "Code review", summary: review.slice(0, 80) + "…", items: [] }, "automatic");
+    const entry = { type: "review" as const, id: old.sourceKey, createdAt: old.createdAt, review };
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let i = 0; i < 100; i++) service.importEntry(THREAD, entry);
+    });
+    const [recovered] = service.list();
+    expect(recovered).toMatchObject({ id: old.id, createdAt: old.createdAt, status: "open" });
+    expect(recovered?.items.map((item) => item.title)).toEqual(["First", "Last"]);
+    expectSqliteWriteBudget({ scenario: "thread-review-partial-recovery", note: "One legacy empty review recovered from its full artifact plus 99 replays. One repair per affected review.", writes });
+  });
+
+  it("repairs an untouched card when its saved excerpt ends before the narrated JSON", () => {
+    const review = "Reviewed the changes. ".repeat(60) + "\n" + partialReviewText(["Keep", "Damaged"], 1);
+    const old = service.record(THREAD, { sourceKey: "clipped-narration", title: "Code review", summary: review, items: [] }, "automatic");
+    expect(old.summary).not.toContain("{");
+    const entry = { type: "review" as const, id: old.sourceKey, createdAt: old.createdAt, review };
+    const recovered = service.importEntry(THREAD, entry);
+    expect(recovered?.items.map((item) => item.title)).toEqual(["Keep"]);
+    expect(service.importEntry(THREAD, entry)).toEqual(recovered);
+  });
+
+  it("hides an unreadable replay whose old automatic card only captured the narration", async () => {
+    const review = "Reviewed the changes. ".repeat(60) + '\n{"findings":[null]}';
+    const old = service.record(THREAD, { sourceKey: "clipped-failure", title: "Code review", summary: review, items: [] }, "automatic");
+    const entry = { type: "review" as const, id: old.sourceKey, createdAt: old.createdAt, review };
+    const { writes } = await measureSqliteWrites(() => {
+      for (let i = 0; i < 100; i++) service.importEntry(THREAD, entry);
+    });
+    expect(service.list()).toEqual([]);
+    expectSqliteWriteBudget({ scenario: "thread-review-clipped-failure", note: "Classify one clipped legacy failure followed by 99 duplicate replays.", writes });
+  });
+
   it("budgets explicit enrollment of a legacy record once without rewriting it on repeats", async () => {
     const legacy = service.record(THREAD, INPUT);
     db.raw.prepare("UPDATE thread_reviews SET payload = json_remove(payload, '$.origin') WHERE review_id = ?").run(legacy.id);
@@ -441,6 +493,15 @@ describe("persistent thread reviews", () => {
       expect(settled.status).toBe("handled");
       expect(settled.resolution).toMatchObject({ actor: "system", note: ALL_FINDINGS_SETTLED_NOTE });
       expect(service.get(review.id)?.status).toBe("handled");
+    });
+
+    it("applies reviewer outcomes at their original positions after a damaged row is skipped", () => {
+      const entry = { type: "review" as const, id: "partial", review: partialReviewText(["Broken", "First", "Last"], 0) };
+      const imported = service.importEntry(CLAUDE, entry, "live")!;
+      const updated = service.applyReportedOutcomes(CLAUDE, imported.sourceKey, [
+        { index: 0, outcome: "fixed" }, { index: 2, outcome: "skipped" },
+      ]);
+      expect(updated?.items.map(({ title, status }) => [title, status])).toEqual([["First", "open"], ["Last", "declined"]]);
     });
 
     it("never overrides an outcome already recorded for a finding", () => {

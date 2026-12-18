@@ -712,7 +712,7 @@
     "apps/desktop/src/main/__tests__/runtime-lease-storage.property.test.ts": {
       "heavyFixture": 1
     },
-    "apps/desktop/src/main/__tests__/sandboxer-pr-cleanup.property.test.ts": {
+    "apps/desktop/src/main/__tests__/sandbox-pr-cleanup.property.test.ts": {
       "heavyFixture": 1
     },
     "apps/desktop/src/main/__tests__/scheduled-action-projection.property.test.ts": {
@@ -850,9 +850,6 @@
       "heavyFixture": 2
     },
     "apps/desktop/src/main/__tests__/thread-dependency-merge-builds.property.test.ts": {
-      "heavyFixture": 4
-    },
-    "apps/desktop/src/main/__tests__/thread-dependency-registration.property.test.ts": {
       "heavyFixture": 4
     },
     "apps/desktop/src/main/__tests__/thread-dependency-rolling-workers.property.test.ts": {
@@ -1010,9 +1007,6 @@
     },
     "apps/desktop/src/renderer/src/features/federation-activity/__tests__/usage-overview-filter-names.property.test.tsx": {
       "heavyFixture": 1
-    },
-    "apps/desktop/src/renderer/src/features/federation/__tests__/thread-handoff-transfer.property.test.ts": {
-      "highNumRunsWithoutComment": 1
     },
     "apps/desktop/src/renderer/src/features/maintenance/__tests__/ThreadMaintenanceDialog.test.tsx": {
       "heavyFixture": 4,
@@ -1237,9 +1231,6 @@
       "heavyFixture": 1
     },
     "apps/desktop/src/renderer/src/features/thread-detail/__tests__/work-phase-activity-runs.property.test.tsx": {
-      "heavyFixture": 2
-    },
-    "apps/desktop/src/renderer/src/features/thread-detail/context-panels/__tests__/LinkedProjectsPanel.property.test.tsx": {
       "heavyFixture": 2
     },
     "apps/desktop/src/renderer/src/features/thread-detail/context-panels/__tests__/ProviderStatusPanel.test.tsx": {

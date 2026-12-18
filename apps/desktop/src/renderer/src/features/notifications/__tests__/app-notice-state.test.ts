@@ -7,6 +7,34 @@ import {
 import type { AppNoticeToastNotice } from "../AppNoticeToast";
 
 describe("appNoticeReducer", () => {
+  it("restores a batch in arrival order and preserves unrelated notice identities", () => {
+    const notice = (id: string, message: string) => ({ id, message, title: id, autoDismiss: false as const });
+    let unrelatedIdReads = 0;
+    const unrelated = {
+      ...notice("other", "unchanged"),
+      get id() { unrelatedIdReads += 1; return "other"; },
+    };
+    const first = notice("first", "original");
+    const replaced = notice("first", "live offer replaced");
+    const added = notice("new", "new offer");
+    const state = { durable: [first, unrelated], transient: [{ ...added, autoDismiss: true }] };
+
+    const restored = appNoticeReducer(state, {
+      type: "show-durable-batch",
+      notices: [notice("new", "superseded"), replaced, added],
+    });
+    expect(unrelatedIdReads).toBe(1);
+    expect(restored.durable).toEqual([replaced, unrelated, added]);
+    expect(restored.durable[1]).toBe(unrelated);
+    expect(restored.transient).toEqual([]);
+    unrelatedIdReads = 0;
+    const dismissed = appNoticeReducer(restored, {
+      type: "dismiss-ids", ids: [replaced.id, added.id, added.id],
+    });
+    expect(unrelatedIdReads).toBe(1);
+    expect(dismissed.durable).toEqual([unrelated]);
+  });
+
   it("applies a Rearm result only while its capture notice remains open", () => {
     const notice = {
       id: "cpu-final",

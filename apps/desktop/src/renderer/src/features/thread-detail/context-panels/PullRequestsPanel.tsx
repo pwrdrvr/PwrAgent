@@ -15,7 +15,10 @@ import {
   DetachPullRequestWarning,
   shouldShowDetachPullRequestWarning,
 } from "../../pr-status/DetachPullRequestWarning";
+import { WorkflowNavigation } from "../../workflows/workflow-navigation";
 import { PrChip } from "../../pr-status/PrChip";
+import { PullRequestArtifactsSection } from "../../pr-status/PullRequestArtifactsSection";
+import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { PullRequestWatchList } from "../../pr-watches/PullRequestWatchList";
 import { describePrHandsOff, ThreadForgeAutomationContext } from "../../forge-automation/thread-hands-off";
@@ -33,12 +36,14 @@ import { StackRailCard } from "../../stacks/StackBody";
 import { useSelectedStackDetails } from "../../stacks/useSelectedStackDetails";
 
 type PullRequestsPanelProps = {
-  desktopApi?: Pick<DesktopApi, "detachThreadPullRequest" | "manageThreadPrWatches" | "getNavigationSelectedDetail" | "getNavigationQueryPage">;
+  desktopApi?: Pick<DesktopApi, "detachThreadPullRequest" | "manageThreadPrWatches" | "getNavigationSelectedDetail" | "getNavigationQueryPage" | "listPullRequestArtifacts">;
   onRefreshNavigation?: () => Promise<void>;
   /** Backs the Auto-fix row's Turn Off. */
   /** With `prKey`, switches Auto-fix for that one PR and leaves the thread's. */
   onSetThreadPrAutoDispatch?: (enabled: boolean, prKey?: string) => Promise<void>;
   thread: NavigationThreadSummary;
+  /** Holds an unpinned rail open while a chip's card, outside it, is open. */
+  onPrCardOpenChange?: (open: boolean) => void;
 };
 
 type WatchHistoryState = {
@@ -91,6 +96,9 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
   // The chip reads what the sidebar's chip reads, a peer owner's CI marks
   // included, so one PR wears one eye in both places.
   const chipWatches = useThreadPrWatches(props.thread);
+  // Its card merges as the sidebar row's does.
+  const workflows = useContext(WorkflowNavigation);
+  const merge = useThreadPullRequestMerge(props.thread);
   const canReadHistory = (localWatches !== undefined || peerManaged)
     && Boolean(props.desktopApi?.manageThreadPrWatches);
   const ownerTarget = props.thread.federation?.ref.target;
@@ -239,6 +247,10 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                     statusOverride={held ? describeStackAutomationBlock(held, " · ") : undefined}
                     watch={chipWatch}
                     onDetach={requestDetachPr}
+                    cardActions
+                    cardPlacement="inline"
+                    merge={merge}
+                    onCardOpenChange={props.onPrCardOpenChange}
                   />
                   {lifecycle === "merged" ? (
                     <RailStatusChip tone="merged">Merged</RailStatusChip>
@@ -272,6 +284,13 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                   {prTitle(pr)}
                 </p>
                 <p className="rail-card__meta">{repositoryLabel(pr)}</p>
+                {workflows && !props.thread.federation && <button type="button" className="button button--ghost"
+                  aria-label={"Workflow runs for #" + pr.number} onClick={() => workflows(undefined, statusKey)}>Workflow runs</button>}
+                <PullRequestArtifactsSection
+                  pr={pr}
+                  listArtifacts={props.desktopApi?.listPullRequestArtifacts}
+                  remoteViewer={ownerLabel !== undefined}
+                />
                 {(isOpen || chipWatch?.mergeBuild) && watches !== undefined ? (
                   <PullRequestWatchList
                     pr={pr}

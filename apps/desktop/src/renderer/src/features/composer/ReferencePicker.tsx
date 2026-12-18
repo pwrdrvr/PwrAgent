@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { FileCodeIcon, FolderIcon, SearchIcon } from "../../icons";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { tildifyPath } from "../../lib/tildify-path";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
@@ -76,7 +77,7 @@ type ReferencePickerTab = "projects" | "files";
 
 function formatDirectoryLabel(directory: NavigationDirectorySummary): string {
   return (
-    directory.label
+    formatDirectoryDisplayLabel(directory)
     || (directory.path ? tildifyPath(directory.path) : directory.key)
   );
 }

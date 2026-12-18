@@ -4,7 +4,7 @@ import {
   spawn as spawnProcess,
 } from "node:child_process";
 import fs from "node:fs";
-import { access, readFile, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,9 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
+import { extractIcnsPng, isIcnsBuffer } from "./local-app-icon-formats";
+
+export { extractIcnsPng, isIcnsBuffer };
 
 const execFile = promisify(execFileCallback);
 
@@ -490,7 +493,12 @@ const decodedApplicationIcons = new Map<
   { key: string; dataUrl: Promise<string | undefined> }
 >();
 
-async function readCachedApplicationIconDataUrl(
+/**
+ * Read and cache a macOS `.app` bundle's icon as a 48px PNG `data:` URL.
+ * Keyed by the resolved icon file's path, mtime, and size so repeated reads
+ * decode nothing and updated bundles re-decode automatically.
+ */
+export async function readCachedApplicationIconDataUrl(
   appPath: string,
 ): Promise<string | undefined> {
   const iconPath = findApplicationIconPath(appPath);
@@ -520,6 +528,12 @@ async function readCachedApplicationIconDataUrl(
 /** Test seam: forget every decoded icon. */
 export function resetDecodedApplicationIconsForTests(): void {
   decodedApplicationIcons.clear();
+}
+
+/** A terminal needs a directory on the machine that will launch it. */
+export async function applicationWorkspaceExists(targetPath: string): Promise<boolean> {
+  if (typeof targetPath !== "string" || !path.isAbsolute(targetPath)) return false;
+  return await stat(targetPath).then((entry) => entry.isDirectory(), () => false);
 }
 
 export async function openDesktopApplication(
@@ -780,7 +794,9 @@ async function readApplicationIconDataUrl(
     // the whole process with an uncatchable SIGTRAP on some OS builds (the v1
     // beta crash on macOS 26).
     const fileBytes = await readFile(iconPath);
-    const source = isIcnsBuffer(fileBytes) ? extractIcnsPng(fileBytes) : fileBytes;
+    const source = isIcnsBuffer(fileBytes)
+      ? (extractIcnsPng(fileBytes) ?? await convertLegacyIcnsWithSips(iconPath))
+      : fileBytes;
     if (!source) {
       log.warn("application-icon-empty", { appPath, iconPath });
       return undefined;
@@ -808,7 +824,7 @@ async function readApplicationIconDataUrl(
   }
 }
 
-function findApplicationIconPath(appPath: string): string | undefined {
+export function findApplicationIconPath(appPath: string): string | undefined {
   const resourcesPath = path.join(appPath, "Contents", "Resources");
   const iconFile = readBundleIconFile(appPath);
   const named = [
@@ -816,7 +832,11 @@ function findApplicationIconPath(appPath: string): string | undefined {
     iconFile && !path.extname(iconFile)
       ? path.join(resourcesPath, `${iconFile}.icns`)
       : undefined,
+    iconFile && !path.extname(iconFile)
+      ? path.join(resourcesPath, `${iconFile}.png`)
+      : undefined,
     path.join(resourcesPath, "AppIcon.icns"),
+    path.join(resourcesPath, "AppIcon.png"),
   ]
     // Must be a regular FILE: some bundles (e.g. Ghostty) have a directory
     // named after `CFBundleIconFile` sitting next to the real `<name>.icns`,
@@ -868,51 +888,31 @@ function largestIcnsInResources(resourcesPath: string): string | undefined {
   return best?.path;
 }
 
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-/** True when `buffer` is an Apple `.icns` icon container. */
-export function isIcnsBuffer(buffer: Buffer): boolean {
-  return buffer.length >= 8 && buffer.toString("latin1", 0, 4) === "icns";
-}
-
 /**
- * Pull a usable PNG out of an `.icns` container. The format is a flat list of
- * entries (4-byte OSType + 4-byte big-endian length-including-header + body);
- * modern icons store one PNG per size (type codes `ic07`..`ic14`). We pick the
- * smallest PNG that is still at least 2x the render size so the downscale
- * stays crisp without decoding the 1024px entry, falling back to the largest
- * available. Returns `undefined` for legacy `.icns` that only carry
- * JPEG-2000 / raw bitmap entries (which `nativeImage` can't decode anyway).
+ * Out-of-process fallback on macOS for legacy `.icns` containers whose entries
+ * use JPEG-2000 or raw bitmaps instead of PNG. Uses `/usr/bin/sips` (never
+ * Electron's `app.getFileIcon` Launch Services worker).
  */
-export function extractIcnsPng(buffer: Buffer): Buffer | undefined {
-  const pngs: Array<{ data: Buffer; width: number }> = [];
-  let offset = 8; // skip the "icns" magic + total-length header
-  while (offset + 8 <= buffer.length) {
-    const entryLength = buffer.readUInt32BE(offset + 4);
-    if (entryLength < 8 || offset + entryLength > buffer.length) {
-      break;
-    }
-    const body = buffer.subarray(offset + 8, offset + entryLength);
-    // PNG IHDR width is the big-endian uint32 at byte 16 (8-byte signature +
-    // 8-byte chunk length/type), so we need at least 20 bytes to read it.
-    if (body.length >= 24 && body.subarray(0, 8).equals(PNG_MAGIC)) {
-      pngs.push({ data: body, width: body.readUInt32BE(16) });
-    }
-    offset += entryLength;
-  }
-
-  if (pngs.length === 0) {
+async function convertLegacyIcnsWithSips(iconPath: string): Promise<Buffer | undefined> {
+  if (process.platform !== "darwin" || process.env.VITEST !== undefined) return undefined;
+  let scratchDir: string | undefined;
+  try {
+    scratchDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-icns-"));
+    const outPath = path.join(scratchDir, "icon.png");
+    const targetSize = String(APPLICATION_ICON_SIZE * 2);
+    await execFile(
+      "/usr/bin/sips",
+      ["-s", "format", "png", "-z", targetSize, targetSize, iconPath, "--out", outPath],
+      { timeout: 3_000 },
+    );
+    return await readFile(outPath);
+  } catch {
     return undefined;
+  } finally {
+    if (scratchDir) {
+      await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
-
-  const minWidth = APPLICATION_ICON_SIZE * 2;
-  const crispEnough = pngs
-    .filter((entry) => entry.width >= minWidth)
-    .sort((a, b) => a.width - b.width);
-  if (crispEnough.length > 0) {
-    return crispEnough[0].data;
-  }
-  return pngs.sort((a, b) => b.width - a.width)[0].data;
 }
 
 function readBundleIconFile(appPath: string): string | undefined {

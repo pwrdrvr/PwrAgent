@@ -69,10 +69,14 @@ describe("glob advisory regressions", () => {
     });
   }
 
-  it("bounds globstar parent-pattern amplification at optimization level 2", () => {
+  it("rejects globstar parent patterns that exceed the optimization budget", () => {
     const pattern = "a/**/../b/c/**/../d/e/**/../f/g/**/../h/i";
-    const matcher = new Minimatch(pattern, { optimizationLevel: 2, braceExpandMax: 8 });
-    expect(matcher.globParts.length).toBeLessThanOrEqual(8);
-    expect(new Minimatch("a/**/../b/c", { optimizationLevel: 2 }).match("a/../b/c")).toBe(true);
+    expect(() => new Minimatch(pattern, { optimizationLevel: 2, braceExpandMax: 8 }))
+      .toThrow(new RangeError("optimizationLevel 2: too many patterns from '**/..'"));
+  });
+
+  it("matches globstar parent patterns within the optimization budget", () => {
+    const matcher = new Minimatch("a/**/../b/c", { optimizationLevel: 2, braceExpandMax: 8 });
+    expect(matcher.match("a/../b/c")).toBe(true);
   });
 });

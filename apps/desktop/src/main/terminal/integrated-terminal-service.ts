@@ -321,6 +321,8 @@ export class IntegratedTerminalService {
    *  in one window used to install 10 and trip Node's max-listeners warning. */
   private readonly subscribedWebContents = new Set<TerminalEventTarget>();
   private readonly archived = new Map<string, TerminalHistoryRecord>();
+  /** Owner reads must bridge removal of the PTY and publication of its final screen. */
+  private readonly pendingExitCheckpoints = new Set<Promise<void>>();
   private readonly pendingCreates = new Map<string, {
     request: IntegratedTerminalCreateRequest;
     promise: Promise<IntegratedTerminalCreateResponse>;
@@ -420,11 +422,9 @@ export class IntegratedTerminalService {
     // then addressed by the same id the finished terminal answers to.
     const sessionId = requestedId || randomUUID();
     this.spawningThreadKeyBySessionId.set(sessionId, threadKey);
-    let ptyProcess: IPty;
-    let cwd: string;
-    let shell: { file: string; args: string[] };
+    let spawned: SpawnedTerminalPty;
     try {
-      const spawned = await spawnTerminalPty({
+      spawned = await spawnTerminalPty({
         // A resumed terminal starts where it was launched, not wherever the
         // pane happens to suggest.
         cwd: archived?.summary.cwd ?? request.cwd,
@@ -433,9 +433,6 @@ export class IntegratedTerminalService {
         platform: this.platform,
         loadNodePty: this.loadNodePty,
       });
-      ptyProcess = spawned.pty;
-      cwd = spawned.cwd;
-      shell = spawned.shell;
     } catch (error) {
       const message = terminalStartErrorMessage(error);
       this.logger.warn("start-failed", {
@@ -450,6 +447,7 @@ export class IntegratedTerminalService {
     } finally {
       this.spawningThreadKeyBySessionId.delete(sessionId);
     }
+    const { pty: ptyProcess, cwd, shell } = spawned;
     const session: TerminalSession = {
       sessionId,
       threadKey,
@@ -487,6 +485,7 @@ export class IntegratedTerminalService {
       session.replay.append(restoredHistoryPrelude(archived.snapshot));
       this.archived.delete(sessionId);
     }
+    if (spawned.startupNotice) session.replay.append(spawned.startupNotice);
     this.sessionsById.set(session.sessionId, session);
     this.subscribe(session, webContents);
     session.disposables.push(
@@ -581,16 +580,26 @@ export class IntegratedTerminalService {
     this.emitSessionsChanged();
   }
 
+  async listForOwnerThread(threadKey: string): Promise<IntegratedTerminalSessionSummary[]> {
+    await this.ready;
+    await Promise.all(this.pendingExitCheckpoints);
+    return this.listSessions().filter((session) =>
+      session.threadKey === threadKey
+      && !this.sessionsById.get(session.sessionId)?.closing,
+    );
+  }
+
   /** Thread-bound owner API for the read-only tool stack. */
   outputForThread(threadKey: string, sessionId: string): TerminalReplay | undefined {
     const session = this.sessionsById.get(sessionId);
-    return session?.threadKey === threadKey ? session.replay : undefined;
+    return session?.threadKey === threadKey && !session.closing ? session.replay : undefined;
   }
 
   async snapshotForThread(threadKey: string, sessionId: string) {
     await this.ready;
+    await Promise.all(this.pendingExitCheckpoints);
     const live = this.sessionsById.get(sessionId);
-    if (live?.threadKey === threadKey) return live.replay.snapshot();
+    if (live?.threadKey === threadKey) return live.closing ? undefined : live.replay.snapshot();
     const record = this.archived.get(sessionId);
     return record?.summary.threadKey === threadKey ? { ...record.snapshot } : undefined;
   }
@@ -692,6 +701,7 @@ export class IntegratedTerminalService {
     }
     this.disposing = true;
     this.disposePromise = Promise.all([
+      ...this.pendingExitCheckpoints,
       ...[...this.pendingCreates.values()].map(({ promise }) => promise),
       ...Array.from(this.sessionsById.values()).map((session) => Promise.all([
         this.checkpoint(session),
@@ -841,8 +851,12 @@ export class IntegratedTerminalService {
       // tab never drops out of the list in between: that unmounted its pane
       // and, for a thread's only terminal, closed the panel for a moment.
       const archiving = this.checkpoint(session, exitCode ?? null);
+      this.pendingExitCheckpoints.add(archiving);
       this.deleteSession(session, false);
-      void archiving.finally(() => this.emitSessionsChanged());
+      void archiving.finally(() => {
+        this.pendingExitCheckpoints.delete(archiving);
+        this.emitSessionsChanged();
+      });
     }
   }
 
@@ -984,6 +998,7 @@ async function loadNodePty(): Promise<Pick<NodePtyModule, "spawn">> {
 export type SpawnedTerminalPty = {
   pty: IPty;
   cwd: string;
+  startupNotice?: string;
   shell: { file: string; args: string[] };
 };
 
@@ -1017,7 +1032,7 @@ export async function spawnTerminalPty(params: {
     runtimeCommands,
     platform,
   );
-  const cwd = resolveTerminalCwd(params.cwd);
+  const directory = resolveTerminalCwd(params.cwd);
   const shell = resolveTerminalShell({
     env,
     platform,
@@ -1033,13 +1048,13 @@ export async function spawnTerminalPty(params: {
     name: "xterm-256color",
     cols: clampTerminalColumns(params.cols),
     rows: clampTerminalRows(params.rows),
-    cwd,
+    cwd: directory.cwd,
     env: buildPwrAgentChildProcessEnv(env, {
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
     }),
   });
-  return { pty, cwd, shell };
+  return { pty, shell, ...directory };
 }
 
 // The bundled binary's location is fixed for the life of the app.
@@ -1235,18 +1250,23 @@ function terminalStartErrorMessage(error: unknown): string {
     : "Terminal failed to start.";
 }
 
-function resolveTerminalCwd(requestedCwd: string | undefined): string {
+function resolveTerminalCwd(requestedCwd: string | undefined): Pick<SpawnedTerminalPty, "cwd" | "startupNotice"> {
   const candidate = requestedCwd?.trim();
-  if (candidate) {
-    try {
-      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
-        return candidate;
-      }
-    } catch {
-      // Fall through to the user home directory.
-    }
+  if (candidate && isTerminalDirectory(candidate)) return { cwd: candidate };
+  const home = homedir();
+  if (!isTerminalDirectory(home)) throw new Error("Home directory unavailable.");
+  return {
+    cwd: home,
+    ...(candidate ? { startupNotice: "Workspace unavailable. Shell opened in your home directory.\r\n" } : {}),
+  };
+}
+
+function isTerminalDirectory(directory: string): boolean {
+  try {
+    return statSync(directory).isDirectory();
+  } catch {
+    return false;
   }
-  return homedir();
 }
 
 export function resolveTerminalShell(options: {

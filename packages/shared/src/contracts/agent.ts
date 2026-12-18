@@ -1,5 +1,8 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
+  AppServerReasoningSummary,
   AppServerMcpElicitationResponse,
   AppServerNotification,
   AppServerThreadActivityEntry,
@@ -11,6 +14,7 @@ import type {
   AppServerReviewDelivery,
   AppServerReviewTarget,
   AppServerTurnInputItem,
+  AppServerLocalImageInputItem,
   CodexThreadEnvironmentRuntime,
   ThreadIdentifier,
 } from "./normalized-app-server";
@@ -47,11 +51,12 @@ export type StartThreadRequest = {
   cwd?: string;
   directoryKey?: string;
   model?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   mcpConnectionIds?: string[];
   mcpProviderServersEnabled?: boolean;
   codexSkillProfileId?: string;
@@ -135,11 +140,27 @@ export type ForkThreadRequest = {
   excludedWorktreePaths?: string[];
   branchName?: string;
   model?: string;
-  approvalPolicy?: string;
+  modelProvider?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
+  /**
+   * Inclusive turn id for mid-thread fork (turns after `lastTurnId` are
+   * omitted). Only for an owner whose backend advertises
+   * `threadForkFromTurn.scope: "any-turn"`; others refuse it rather than fork
+   * at the tip.
+   */
+  lastTurnId?: string;
+  /**
+   * Exclusive turn id for mid-thread fork (this turn and later turns are
+   * omitted). Same capability rule as `lastTurnId`; never both.
+   */
+  beforeTurnId?: string;
+  /** Carry the source thread's goal into the fork without auto-continuing immediately. */
+  deferGoalContinuation?: boolean;
   /**
    * Renderer-owned key used to correlate setup progress while a fork request is
    * still preparing a new worktree and no destination thread id exists yet.
@@ -291,13 +312,15 @@ export type StartTurnRequest = {
    */
   queueEntryId?: string;
   input: AppServerTurnInputItem[];
+  clientUserMessageId?: string;
   executionMode?: ThreadExecutionMode;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   model?: string;
   collaborationMode?: AppServerCollaborationModeRequest;
   serviceTier?: string;
   reasoningEffort?: string;
+  reasoningSummary?: AppServerReasoningSummary;
   fastMode?: boolean;
   /** True when submitted from a review card's Auto-fix / Fix control. */
   reviewFix?: boolean;
@@ -317,12 +340,24 @@ export type ContinueThreadEnvironmentStartupResponse = Pick<
   "backend" | "threadId" | "turnId" | "scheduledAction" | "turnStartFailure"
 >;
 
-export type StartTurnResponse = {
+/** Admission snapshot. Position is one-based, including paused rows. */
+export type QueueReceipt = {
+  queueEntryId?: string;
+  /** One-based FIFO slot, including paused entries. */
+  position?: number;
+  /** Composer place when paused or hidden predecessors make it differ from the FIFO slot. */
+  sendPosition?: number;
+  queueBlocker?: "review_auto_fix" | "earlier_turn" | "active_turn" | "held" | "paused"
+    | "provider_capacity" | "dispatch_in_flight" | "dispatch_suspended";
+};
+
+export type StartTurnResponse = QueueReceipt & {
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   turnId: string;
   queueStatus?: "started" | "queued";
-  queueEntryId?: string;
   /** Owner-clock creation time for ordering queue state against snapshots. */
   queueEntryCreatedAt?: number;
 };
@@ -443,6 +478,19 @@ export type ReleaseQueuedTurnResponse = {
   errorMessage?: string;
 };
 
+export type ControlThreadTurnRecoveryRequest = {
+  federationTarget?: FederationTarget;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  action: import("../turn-recovery").ThreadTurnRecoveryAction;
+};
+
+export type ControlThreadTurnRecoveryResponse = {
+  status: import("../turn-recovery").AppServerThreadTurnRecoveryStatus | null;
+  dispatched?: boolean;
+  turnId?: string;
+};
+
 /**
  * Product execution modes; independent of native protocol delivery.
  * `claude-code-review` sends Claude Code's `/code-review` as a turn of the
@@ -504,6 +552,8 @@ export type InterruptTurnRequest = {
   turnId: string;
 };
 
+export type StopThreadRequest = Omit<InterruptTurnRequest, "turnId">;
+
 export type InterruptTurnResponse = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
@@ -538,10 +588,11 @@ export type ControlActiveTurnErrorCode =
   | "stale_target"
   | "unsupported_backend"
   | "unsupported_capability"
-  | "project_paused";
+  | "project_paused"
+  | "provider_automation_restricted";
 
 export type ControlActiveTurnResponse =
-  | {
+  | (QueueReceipt & {
       ok: true;
       backend: AppServerBackendKind;
       threadId: ThreadIdentifier;
@@ -549,7 +600,7 @@ export type ControlActiveTurnResponse =
       turnId: string;
       disposition: "interrupted" | "queued" | "steered";
       idempotentReplay?: boolean;
-    }
+    })
   | {
       ok: false;
       backend: AppServerBackendKind;
@@ -628,6 +679,8 @@ export type CodexMcpResourceTemplateSummary = {
 };
 
 export type CodexMcpServerSummary = {
+  /** Missing on older Codex versions. Null identifies a thread-wide registration. */
+  environmentId?: string | null;
   name: string;
   authStatus: CodexMcpAuthStatus;
   startupStatus?: "starting" | "ready" | "failed" | "cancelled";
@@ -656,12 +709,15 @@ export type ReloadCodexMcpServersResponse = {
   queued: true;
 };
 
+export type SignInThreadMcpServerRequest = { threadId: ThreadIdentifier; name: string; environmentId: string | null };
+
 export type StartCodexMcpServerLoginRequest = {
   codexHome: string;
   name: string;
 };
 
 export type StartCodexMcpServerLoginResponse = {
+  loginId?: string;
   codexHome: string;
   name: string;
   authorizationUrl: string;
@@ -676,6 +732,32 @@ export type RemoveCodexMcpServerResponse = {
   codexHome: string;
   name: string;
   removed: true;
+};
+
+export type ReadMcpAppRequest = {
+  backend: "codex";
+  federationTarget?: FederationTarget;
+  threadId: ThreadIdentifier;
+  turnId: string;
+  itemId: string;
+};
+
+export type ReadMcpAppResponse = {
+  /** Identifies the invocation and registration that supplied this document. */
+  binding: string;
+  server: string;
+  tool: string;
+  resourceUri: string;
+  network?: { resourceDomains: string[]; connectDomains: string[] };
+  html: string;
+  arguments: unknown;
+  result: unknown;
+};
+
+export type CallMcpAppToolRequest = ReadMcpAppRequest & {
+  binding: string;
+  tool: string;
+  arguments: Record<string, unknown>;
 };
 
 export type ListThreadMcpServersRequest = {
@@ -828,25 +910,6 @@ export type UndoThreadRewindResponse = {
   updatedAt: number;
 };
 
-export type GrokWorkflowBudgetPolicy = {
-  defaultAgentBudget: number;
-  maxAgentBudget: number;
-};
-
-export type ConfigureGrokWorkflowBudgetRequest = {
-  backend: "acp:grok";
-  federationTarget?: FederationTarget;
-  threadId: ThreadIdentifier;
-  defaultAgentBudget?: number;
-  maxAgentBudget?: number;
-};
-
-export type ConfigureGrokWorkflowBudgetResponse = {
-  backend: "acp:grok";
-  threadId: ThreadIdentifier;
-  policy: GrokWorkflowBudgetPolicy;
-};
-
 export type SetThreadExecutionModeRequest = {
   backend: AppServerBackendKind;
   federationTarget?: FederationTarget;
@@ -913,6 +976,9 @@ export type SetThreadModelSettingsRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
+  /** Clear the saved override even if the catalog no longer lists programs. */
+  resetCyberAccess?: true;
 };
 
 export type SetThreadModelSettingsResponse = SetThreadModelSettingsRequest;
@@ -1070,6 +1136,18 @@ export type SubmitServerRequestRequest = {
   turnId?: string;
   requestId: string;
   response: Record<string, unknown> | AppServerMcpElicitationResponse;
+  /**
+   * Screenshots the operator attached to a questionnaire answer. The answer
+   * protocol carries only text, so the owner keeps each image as a
+   * thread-owned file and appends its path to that question's answers.
+   * Only staged, path-only items cross IPC and federation.
+   */
+  answerImages?: QuestionnaireAnswerImage[];
+};
+
+export type QuestionnaireAnswerImage = {
+  questionId: string;
+  image: AppServerLocalImageInputItem;
 };
 
 export type SubmitServerRequestResponse = {
@@ -1077,6 +1155,64 @@ export type SubmitServerRequestResponse = {
   threadId: ThreadIdentifier;
   turnId?: string;
   requestId: string;
+};
+
+export type ApproveGuardianDeniedActionRequest = {
+  backend: AppServerBackendKind;
+  federationTarget?: FederationTarget;
+  threadId: ThreadIdentifier;
+  event: Record<string, unknown>;
+};
+
+export type ApproveGuardianDeniedActionResponse = {
+  approved: boolean;
+};
+
+export type CodexHookMetadataSummary = {
+  key: string;
+  eventName: string;
+  matcher: string | null;
+  statusMessage: string | null;
+  sourcePath: string;
+  source: string;
+  pluginId: string | null;
+  enabled: boolean;
+  isManaged: boolean;
+  currentHash: string;
+  trustStatus: string;
+  handlerType: string;
+  command?: string;
+  server?: string;
+  tool?: string;
+};
+
+export type CodexTokenMiserHookConsent = {
+  id: string;
+  status: "needsApproval" | "approved" | "declined";
+  hooks: CodexHookMetadataSummary[];
+  previouslyApprovedCommands?: Record<string, string>;
+};
+
+export type ReadCodexTokenMiserHookConsent = {
+  revealDeclined?: boolean;
+  includeSettled?: boolean;
+};
+
+export type CodexHooksListDirectoryEntry = {
+  cwd: string;
+  hooks: CodexHookMetadataSummary[];
+  warnings: string[];
+  errors: Array<{ path: string; message: string }>;
+};
+
+export type ListCodexHooksRequest = {
+  federationTarget?: FederationTarget;
+  cwds?: string[];
+};
+
+export type ListCodexHooksResponse = {
+  supported: boolean;
+  data: CodexHooksListDirectoryEntry[];
 };
 
 export type TrustCodexProjectRequest = {
@@ -1151,6 +1287,7 @@ export type UpdateDirectoryLaunchpadRequest = {
   patch: Partial<
     Pick<
       NavigationLaunchpadDraft,
+      | "draftEditId"
       | "imageAttachments"
       | "fileAttachments"
       | "mcpConnectionIds"
@@ -1165,6 +1302,7 @@ export type UpdateDirectoryLaunchpadRequest = {
       | "reasoningEffort"
       | "serviceTier"
       | "fastMode"
+      | "cyberAccessProgram"
       | "acpRuntime"
       | "prAutoDispatchEnabled"
       | "tokenMiserEnabled"
@@ -1187,6 +1325,8 @@ export type UpdateDirectoryLaunchpadRequest = {
     >
   >;
   stickySettingsChanged?: boolean;
+  /** The operator picked a model or effort directly, including a Recent choice. */
+  explicitModelSelection?: boolean;
 };
 
 export type UpdateDirectoryLaunchpadResponse = {
@@ -1311,11 +1451,38 @@ export type LaunchpadCreationStatus = {
   finishedAt?: number;
   phase: "preparing" | "setup" | "creating" | "dispatching" | "cancelling" | "cancelled" | "completed" | "failed";
   cancellable: boolean;
+  /** The steps begun so far, in order. Owners that predate this field omit it. */
+  stages?: ThreadStartupStage[];
+  /**
+   * The owner's clock when this status was read. A viewer measures its clock
+   * against it to count a running step's time on the owner's clock.
+   */
+  observedAt?: number;
   setupProgress?: CodexEnvironmentSetupProgressEvent;
   threadId?: string;
   result?: MaterializeDirectoryLaunchpadResponse;
   error?: string;
 };
+
+/**
+ * One step of a thread start: creating its worktree, running its
+ * environment's setup, then starting the provider's thread. Times are the
+ * owner's clock. A start records only the steps it takes, so an existing
+ * checkout has no worktree step and an environment without setup has no
+ * setup step.
+ */
+export type ThreadStartupStage = {
+  id: ThreadStartupStageId;
+  startedAt: number;
+  endedAt?: number;
+  /**
+   * Set when the step ended without finishing. A skipped step is not shown:
+   * a worktree request that fell back to the checkout.
+   */
+  outcome?: "failed" | "cancelled" | "skipped";
+};
+
+export type ThreadStartupStageId = "worktree" | "setup" | "provider";
 
 export type LaunchpadCreationRequest = {
   operationId: string;
@@ -1478,6 +1645,52 @@ export type RenderComposerPdfPreviewResponse =
       width: number;
     };
 
+/** Load a retained audio clip from its owner on a playback gesture. */
+export type ReadTranscriptAudioRequest = { path: string; federationTarget?: FederationTarget };
+
+/** Page one of a sent PDF that the owner retained in the thread's assets. */
+export type RenderTranscriptPdfCoverRequest = {
+  path: string;
+  /** The instance that owns the thread, and so the retained copy. */
+  federationTarget?: FederationTarget;
+};
+
+/**
+ * UI-only cover image. The owner renders it from its immutable retained copy,
+ * so a path always yields the same cover and callers may cache it by path.
+ */
+export type RenderTranscriptPdfCoverResponse = {
+  dataUrl: string;
+  height: number;
+  pageCount: number;
+  width: number;
+};
+
+/** Open a sent PDF's retained copy in the operating system's default app. */
+export type OpenTranscriptPdfRequest = {
+  path: string;
+};
+
+export type OpenTranscriptPdfResponse = {
+  opened: boolean;
+  error?: string;
+};
+
+/** The whole of a sent PDF that the owner retained in the thread's assets. */
+export type ReadTranscriptPdfRequest = {
+  path: string;
+  /** The instance that owns the thread, and so the retained copy. */
+  federationTarget?: FederationTarget;
+};
+
+/**
+ * The retained copy's bytes, for the Files window's PDF viewer. The owner
+ * returns bytes rather than a URL, so the viewer never loads a local file.
+ */
+export type ReadTranscriptPdfResponse = {
+  data: Uint8Array;
+};
+
 /**
  * Recently referenced files for the composer's reference picker. The main
  * process persists a small most-recent-first list of paths (capped,
@@ -1547,6 +1760,11 @@ export type RegisterDirectoryFromDiskRequest = {
    * defaults are otherwise loaded from the overlay store.
    */
   preferredBackend?: AppServerBackendKind;
+  /**
+   * Explicit registration timestamp (epoch ms). Used by onboarding project
+   * seeding to preserve newest-checked order when registering a batch.
+   */
+  registeredAt?: number;
 };
 
 /** Why a registration attempt failed — drives the inline error copy. */
@@ -1592,6 +1810,8 @@ export type AgentEvent = {
   navigationDirectoryScope?: { version: 1; directoryKeys: string[] };
   /** Forge-confirmed status key aliases for the local renderer. Never federated. */
   navigationPullRequestKeyAliases?: string[];
+  /** Internal owner-local navigation notice that must not be broadcast to remote Federation peers. */
+  federationLocalOnly?: true;
   /** Navigable owner of a stream notice, captured before a private helper is finalized. */
   errorNoticeContext?: {
     backend: AppServerBackendKind;

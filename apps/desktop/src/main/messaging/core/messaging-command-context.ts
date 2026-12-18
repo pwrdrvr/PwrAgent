@@ -14,6 +14,7 @@ export interface MessagingCommandHost {
   readonly requireRemoteScopeForBinding: (event: MessagingInboundEvent, binding: MessagingBindingRecord | undefined, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly handleStatusCallback: (event: MessagingInboundCallbackEvent, actionId: string) => Promise<void>;
   readonly presentStatus: (event: MessagingInboundEvent) => Promise<void>;
+  readonly presentTodos: (event: MessagingInboundEvent) => Promise<void>;
   readonly detachBinding: (event: MessagingInboundEvent) => Promise<void>;
   readonly presentResumeBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
   readonly presentAgentBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
@@ -38,11 +39,13 @@ export interface MessagingCommandHost {
   readonly renderTopicCleanupProposal: (event: MessagingInboundEvent, controlTopic: MessagingManagedTopicRecord) => Promise<void>;
   readonly runTopicMonitorFanout: (event: MessagingInboundEvent, controlTopic: MessagingManagedTopicRecord) => Promise<void>;
   readonly renderTopicControlStatus: (event: MessagingInboundEvent, topic: MessagingManagedTopicRecord) => Promise<void>;
+  /** The project checkout of the bound thread, as the composer's `/` picker reads it. */
+  readonly readSavedPromptProject: (binding: MessagingBindingRecord) => Promise<string | undefined>;
 }
 
 export interface MessagingCommandContext {
   readonly store: Pick<MessagingStoreLike, "findActiveBindingForChannel">;
-  readonly backend: Pick<MessagingBackendBridge, "createScheduledThreadAction" | "listScheduledThreadActions" | "sendScheduledThreadActionNow" | "cancelScheduledThreadAction" | "updateScheduledThreadAction" | "continueClaudeThreadInNewSession">;
+  readonly backend: Pick<MessagingBackendBridge, "createScheduledThreadAction" | "listScheduledThreadActions" | "sendScheduledThreadActionNow" | "cancelScheduledThreadAction" | "updateScheduledThreadAction" | "continueClaudeThreadInNewSession" | "listSavedPrompts">;
   readonly capabilityProfile: MessagingCapabilityProfile;
   readonly now: () => number;
   readonly host: () => MessagingCommandHost;

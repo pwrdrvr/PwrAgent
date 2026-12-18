@@ -1,0 +1,1119 @@
+import { fields, inventory, openViewer, readHistory, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { check } from "../../packages/federation/src/pwf3/cbor-values";
+import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
+import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
+
+type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
+type Viewer = Awaited<ReturnType<typeof openViewer>>;
+type Cursor = string | Uint8Array;
+
+function phoneGrantReduced(changed: () => void) {
+  return (scopes: number, close: () => void) => {
+    if ((scopes & 3) !== 3) return close();
+    changed();
+  };
+}
+
+declare global {
+  interface Window {
+    webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
+    pairPhone(url: string): Promise<void>;
+  }
+}
+
+function vault(action: string, slot: string, data = "") {
+  return window.webkit.messageHandlers.phone.postMessage({ action, slot, data });
+}
+
+const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
+const to64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+// Only Swift can open the protected WebSocket. PWF3 records cross this
+// bridge in order, with one outstanding receive and a bounded send queue.
+class PhoneSocket extends EventTarget implements ViewerSocket {
+  readonly protocol = "pwragent-fed.v3";
+  private readonly id = crypto.randomUUID();
+  private sending = Promise.resolve();
+  private closed = false;
+  bufferedAmount = 0;
+
+  constructor(private readonly host: Computer, private readonly signal: AbortSignal) {
+    super();
+    signal.addEventListener("abort", this.close, { once: true });
+  }
+
+  private call(action: string, extra: Record<string, string> = {}) {
+    return window.webkit.messageHandlers.phone.postMessage({ slot: this.host.id, id: this.id, action, ...extra });
+  }
+
+  async open(interactive: boolean) {
+    const state = await this.call("open", {
+      host: this.host.hostname, team: this.host.team, interactive: interactive ? "yes" : "no",
+    });
+    return state === "ready" && !this.closed;
+  }
+
+  close = () => {
+    if (this.closed) return;
+    this.closed = true;
+    this.signal.removeEventListener("abort", this.close);
+    void this.call("close").catch(() => {});
+    this.dispatchEvent(new Event("close"));
+  };
+
+  send(bytes: Uint8Array) {
+    if (this.closed || bytes.length > 65559 || this.bufferedAmount + bytes.length > 262144) return this.close();
+    this.bufferedAmount += bytes.length;
+    this.sending = this.sending.then(async () => {
+      if (!this.closed) await this.call("send", { data: to64(bytes) });
+      this.bufferedAmount -= bytes.length;
+    }).catch(this.close);
+    if (!this.reading) void this.receive();
+  }
+
+  private reading = false;
+  private async receive() {
+    this.reading = true;
+    try {
+      while (!this.closed) {
+        const data = from64(await this.call("next")).buffer;
+        if (!this.closed) this.dispatchEvent(new MessageEvent("message", { data }));
+      }
+    } catch { this.close(); }
+  }
+}
+
+const token = (base64: string) => base64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+const byId = (id: string) => document.getElementById(id)!;
+const content = byId("main");
+const status = byId("status");
+const back = byId("back");
+const refresh = byId("refresh");
+const footer = document.querySelector("footer")!;
+const editor = document.querySelector("textarea")!;
+const send = byId("send") as HTMLButtonElement;
+const receipt = byId("receipt");
+const title = byId("title");
+let computers: Computer[] = [];
+let lifetime = new AbortController();
+let signingIn: AbortSignal | undefined;
+let rejoin: (() => void) | undefined;
+const drafts = new Map<string, string>();
+const watched = new Set<string>();
+const watchButton = byId("watch") as HTMLButtonElement;
+const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
+const localReady = new WeakSet<Computer>();
+
+async function loadLocal(host: Computer, signal: AbortSignal) {
+  if (localReady.has(host)) return;
+  const raw = await vault("readLocal", host.id);
+  if (signal.aborted) return;
+  const local = raw ? JSON.parse(raw) : undefined;
+  if (local?.device === host.device) {
+    const keys: string[] = local.watched.filter((key: string) => JSON.parse(key)[0] === host.id);
+    const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
+    for (const key of keys) watched.add(key);
+    for (const [key, text] of entries) drafts.set(key, text);
+  }
+  localReady.add(host);
+}
+
+async function readPending(host: Computer) {
+  const item = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
+  return item?.host === host.id && item.device === host.device ? item : undefined;
+}
+
+function saveLocal(host: Computer) {
+  clearTimeout(dirtyLocal.get(host));
+  dirtyLocal.delete(host);
+  const belongs = (key: string) => JSON.parse(key)[0] === host.id;
+  const data = JSON.stringify({
+    device: host.device,
+    watched: [...watched].filter(belongs),
+    drafts: [...drafts].filter(([key]) => belongs(key)),
+  });
+  return vault("writeLocal", host.id, data);
+}
+
+function setDraft(key: string, value: string) {
+  if (value) drafts.set(key, value);
+  else drafts.delete(key);
+}
+
+function changeDraft(host: Computer, key: string, value: string) {
+  setDraft(key, value);
+  clearTimeout(dirtyLocal.get(host));
+  dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
+}
+
+function flushDrafts() {
+  for (const host of dirtyLocal.keys()) void saveLocal(host).catch(storageFailure);
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(name: K, text: string, style = "") {
+  const node = document.createElement(name);
+  node.textContent = text;
+  node.className = style;
+  return node;
+}
+
+function button(text: string, run: () => void, style = "") {
+  const node = element("button", text, style);
+  node.onclick = run;
+  return node;
+}
+
+function begin(name: string, previous?: () => void) {
+  flushDrafts();
+  lifetime.abort();
+  lifetime = new AbortController();
+  rejoin = undefined;
+  content.replaceChildren();
+  content.scrollTop = 0;
+  redraw = undefined;
+  watchButton.hidden = tabs.hidden = filters.hidden = latest.hidden = true;
+  document.body.classList.toggle("dashboard", !previous);
+  title.textContent = name;
+  status.textContent = "";
+  back.textContent = "Back";
+  back.hidden = !previous;
+  back.onclick = previous ?? null;
+  refresh.hidden = footer.hidden = true;
+  send.disabled = true;
+  receipt.replaceChildren();
+  editor.value = "";
+  return lifetime.signal;
+}
+
+async function remember(next: Computer[]) {
+  await vault("write", "hosts", JSON.stringify(next));
+  computers = next;
+}
+
+type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+type Owner = {
+  host: Computer;
+  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
+  items: Map<string, Work>;
+  next?: Cursor;
+  updated?: number;
+  pending?: Pending;
+  viewer?: Viewer;
+  load?: (cursor?: Cursor) => Promise<void>;
+  busy?: boolean;
+  coverage?: "checking" | "degraded";
+  paged?: boolean;
+  refreshPending?: boolean;
+};
+
+let tab: Tab = "Attention";
+let scope = "All";
+let filter = "";
+let redraw: (() => void) | undefined;
+const tabs = byId("tabs");
+const filters = byId("filters");
+const latest = byId("latest");
+
+function home() {
+  if (!computers.length) {
+    begin("PwrAgent Mobile");
+    content.append(element("h1", "Pair a computer"), element("p", "See your work across computers. Your agents and repositories stay on each computer."));
+    invitation();
+    return;
+  }
+  const signal = begin(tab);
+  let selection = "";
+  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
+  const byHost = new Map(owners.map(owner => [owner.host, owner]));
+  const mounted = new Map<string, HTMLElement>();
+  const versions = new WeakMap<HTMLElement, string>();
+  let selectionId = 0;
+  const reviewRows = new Map<string, HTMLButtonElement>();
+  const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
+  const threadVersions = new WeakMap<Work, string>();
+  // Tick only the timestamp text. Keep focus and the current page intact.
+  function refreshAges() {
+    for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
+      const relative = age(Number(stamp.dataset.updated));
+      if (stamp.textContent !== relative) stamp.textContent = relative;
+    }
+  }
+  const clock = setInterval(refreshAges, 60000);
+  signal.addEventListener("abort", () => clearInterval(clock), { once: true });
+  const all = () => owners.flatMap(owner => [...owner.items.values()]);
+  rejoin = home;
+  tabs.hidden = refresh.hidden = false;
+  refresh.onclick = home;
+  for (const node of tabs.querySelectorAll("button")) {
+    node.onclick = () => {
+      tab = node.textContent as Tab;
+      scope = "All";
+      filter = "";
+      content.scrollTop = 0;
+      render();
+    };
+  }
+
+  function render() {
+    if (signal.aborted) return;
+    title.textContent = tab;
+    for (const node of tabs.querySelectorAll("button")) {
+      if (node.textContent === tab) node.setAttribute("aria-current", "page");
+      else node.removeAttribute("aria-current");
+    }
+    const live = owners.filter(owner => owner.state === "Live");
+    const problems = owners.filter(owner => owner.state !== "Live");
+    const overview = live.length + (live.length === 1 ? " computer live" : " computers live");
+    const message = [overview, ...problems.map(owner => owner.host.label + " · " + owner.state
+      + (owner.updated ? " · last update " + age(owner.updated) : ""))].join("   ·   ");
+    if (status.textContent !== message) status.textContent = message;
+    const items = all();
+    const visible = filter ? items.filter(item => item.host.id === filter) : items;
+    const pending = owners.filter(owner => owner.pending && owner.viewer && (owner.viewer.scopes & 7) === 7);
+    const controls: HTMLElement[] = [];
+    const nodes: HTMLElement[] = [];
+    const choices = (options: string[]) => {
+      for (const name of options) {
+        const pick = button(name, () => { scope = name; content.scrollTop = 0; render(); });
+        pick.setAttribute("aria-pressed", String(scope === name));
+        controls.push(pick);
+      }
+    };
+    if (tab === "Settings") {
+      settings(owners, signal);
+      filters.hidden = true;
+      return;
+    }
+    let picker: HTMLSelectElement | undefined;
+    if (owners.length > 1) {
+      const select = element("select", "");
+      select.setAttribute("aria-label", "Filter by computer");
+      select.append(new window.Option("All computers", ""));
+      for (const { host } of owners) select.append(new window.Option(host.label, host.id));
+      select.value = filter;
+      select.onchange = () => { filter = select.value; render(); };
+      picker = select;
+    }
+    for (const owner of pending) {
+      const item = owner.pending!;
+      nodes.push(button("Check delivery · " + owner.host.label + " · " + item.thread.title,
+        () => connect(owner.host, item.thread), "notice"));
+    }
+    for (const owner of problems) {
+      if (owner.state === "Sign in") nodes.push(button("Sign in · " + owner.host.label, () => connect(owner.host), "notice"));
+    }
+    const included = owners.filter(owner => !filter || filter === owner.host.id);
+    for (const owner of included) {
+      if (owner.coverage) {
+        const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
+        nodes.push(element("p", owner.host.label + " · " + warning));
+      }
+    }
+    const ids = new Set<string>(), duplicates = new Set<string>();
+    for (const item of items) {
+      if (ids.has(item.id)) duplicates.add(item.id);
+      ids.add(item.id);
+    }
+    const start = nodes.length;
+    const append = (item: Work) => {
+      const key = route(item.host, item);
+      // A paged snapshot already names its owner in the refresh prompt.
+      // Don't replace every retained focus target just to add that label.
+      const owner = byHost.get(item.host)!;
+      const label = duplicates.has(item.id) || filter || (owner.state !== "Live" && !owner.paged)
+        ? item.host.label : "";
+      let version = threadVersions.get(item);
+      if (!version) {
+        version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
+        threadVersions.set(item, version);
+      }
+      const signature = version + JSON.stringify([label, watched.has(key)]);
+      let node = mounted.get(key);
+      if (!node || versions.get(node) !== signature) {
+        node = workButton(item, label);
+        node.dataset.key = key;
+        versions.set(node, signature);
+        mounted.set(key, node);
+      }
+      nodes.push(node);
+    };
+    if (tab === "Attention") {
+      choices(["All", "Watched", ...groups.slice(0, 3), "Pinned"]);
+      for (const group of groups) {
+        const rows = visible.filter(item => item.group === group && (scope === "Watched" ? watched.has(route(item.host, item)) : scope === "Pinned"
+          ? item.pinned : group !== "Other" ? scope === "All" || scope === group : !item.state && scope === "All"));
+        if (!rows.length) continue;
+        nodes.push(element("h2", (group === "Other" ? "Threads" : group) + " · " + rows.length));
+        rows.forEach(append);
+      }
+    } else if (tab === "Threads") {
+      choices(["All", "Projects", "Drafts", "Unread"]);
+      let last: string | undefined;
+      for (const item of visible.sort((a, b) => (scope === "Projects" ? a.project.localeCompare(b.project) : 0)
+        || b.created - a.created)) {
+        if (scope === "Drafts" && !drafts.get(route(item.host, item))) continue;
+        if (scope === "Unread" && !item.unread) continue;
+        if (scope === "Projects" && last !== item.project) {
+          last = item.project;
+          nodes.push(element("h2", last || "Other"));
+        }
+        append(item);
+      }
+    } else {
+      choices(["All", "Needs action"]);
+      const seen = new Set<string>();
+      for (const item of visible) {
+        for (const pr of item.reviews) {
+          const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
+            || pr.queueState === "removed" || pr.queueState === "unmergeable";
+          if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
+          // Each projection owns fresh review objects. Cache the comparison
+          // across appends, including the head and the linked thread route.
+          let version = reviewVersions.get(pr);
+          if (!version) {
+            version = {
+              key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
+              signature: JSON.stringify([item.backend, item.id, item.title, pr]),
+            };
+            reviewVersions.set(pr, version);
+          }
+          const { key, signature } = version;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          let row = reviewRows.get(key);
+          if (!row || versions.get(row) !== signature) {
+            const owner = byHost.get(item.host)!;
+            row = button(pr.title || item.title, async () => {
+              const viewer = owner.viewer;
+              if (!viewer) return;
+              const request = ++selectionId;
+              const current = () => request === selectionId && !signal.aborted && row?.isConnected && viewer === owner.viewer;
+              status.textContent = "Reading review…";
+              try {
+                const selected = work(owner.host, await selectedRow(viewer, item, "summary"));
+                if (!current()) return;
+                const match = selected.reviews.find(link => link.provider === pr.provider && link.org === pr.org
+                  && link.repo === pr.repo && link.number === pr.number);
+                if (!match) { status.textContent = "Review changed · Refresh"; return; }
+                reviewDetail(selected, match);
+              } catch {
+                if (current()) status.textContent = "Review unavailable · Try again";
+              }
+            }, "review");
+            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+            versions.set(row, signature);
+            reviewRows.set(key, row);
+          }
+          nodes.push(row);
+        }
+        if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + item.host.label));
+      }
+      for (const key of reviewRows.keys()) if (!seen.has(key)) reviewRows.delete(key);
+    }
+    if (tab !== "Reviews") reviewRows.clear();
+    if (nodes.length === start && !included.some(owner => owner.coverage)) {
+      nodes.push(element("p", included.some(owner => owner.state === "Live")
+        ? "No matches in the loaded threads." : "Waiting for a live computer…"));
+    }
+    for (const owner of included) {
+      if (owner.refreshPending) {
+        const reload = button("New activity · Refresh " + owner.host.label, () => void owner.load?.(), "notice");
+        reload.disabled = !!owner.busy;
+        nodes.push(reload);
+      } else if (owner.next) {
+        const more = button("More threads · " + owner.host.label, () => void owner.load?.(owner.next));
+        more.disabled = !!owner.busy;
+        nodes.push(more);
+      }
+    }
+    filters.hidden = false;
+    // Keep filters in place while events arrive, including an open picker.
+    const signature = JSON.stringify([tab, scope, filter]);
+    if (selection !== signature) {
+      selection = signature;
+      if (picker) controls.push(picker);
+      filters.replaceChildren(...controls);
+    }
+    // Leave unchanged rows attached, including the VoiceOver focus target.
+    const retained = new Set(nodes);
+    for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
+    let current = content.firstElementChild;
+    for (const node of nodes) {
+      if (current !== node) content.insertBefore(node, current);
+      else current = current.nextElementSibling;
+    }
+    refreshAges();
+    const keys = new Set(items.map(item => route(item.host, item)));
+    for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
+  }
+
+  redraw = render;
+  render();
+  // Bound concurrent handshakes. A slow gateway cannot serialize every owner.
+  const queue = [...owners];
+  const worker = async () => {
+    while (!signal.aborted && queue.length) await watch(queue.shift()!, signal, render);
+  };
+  for (let i = 0; i < Math.min(4, owners.length); i++) void worker();
+}
+
+function workButton(item: Work, label: string) {
+  const node = button("", () => connect(item.host, { id: item.id, title: item.title, backend: item.backend }), "thread");
+  const icon = item.state === "Turn failed" ? "×" : item.group === "Running" ? "Ⅲ"
+    : item.group === "Needs you" ? "◆" : item.group === "To review" ? "✓" : "–";
+  const mark = element("b", icon, item.state === "Turn failed" ? "failed" : "");
+  mark.setAttribute("aria-hidden", "true");
+  const body = element("span", item.title);
+  const detail = element("small", "");
+  const meta = [item.project, label].filter(Boolean).join(" · ");
+  detail.append(element("strong", item.state || item.backend), meta ? " · " + meta : "");
+  if (item.updated) {
+    const stamp = element("time", age(item.updated));
+    stamp.dataset.updated = String(item.updated);
+    detail.append(" · ", stamp);
+  }
+  body.append(detail);
+  if (item.summary) body.append(element("small", item.summary, "summary"));
+  node.append(mark, body);
+  if (watched.has(route(item.host, item))) {
+    const star = element("span", "★", "star");
+    star.setAttribute("aria-label", "Watched");
+    node.append(star);
+  }
+  if (item.unread) node.append(element("span", "Unread", "unread"));
+  return node;
+}
+
+function repository(pr: Review) {
+  const prefix = pr.kind === "gitlab" ? " !" : " #";
+  return pr.provider + "/" + pr.org + "/" + pr.repo + prefix + pr.number;
+}
+
+function checks(pr: Review) {
+  const result = pr.checks === "skipped" ? "All checks skipped" : pr.checks || "Unknown";
+  return result + (pr.running ? " · Checks still running" : "");
+}
+
+function reviewStatus(pr: Review) {
+  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.merge, "Checks · " + checks(pr), pr.queue]
+    .filter(Boolean).join(" · ");
+}
+
+function reviewDetail(item: Work, pr: Review) {
+  begin("Review", home);
+  rejoin = home;
+  back.textContent = "‹ Reviews";
+  status.textContent = item.host.label + " · Snapshot " + new Date().toLocaleTimeString();
+  const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
+  const summary = element("section", "", "facts");
+  const add = (label: string, value: string | undefined, mono = false) => {
+    if (!value) return;
+    const field = element("div", "");
+    field.append(element("small", label), element(mono ? "code" : "span", value));
+    summary.append(field);
+  };
+  add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
+  add("Checks", checks(pr));
+  add("Changes", pr.changes);
+  add("Head", [pr.head, pr.sha].filter(Boolean).join(" · "), true);
+  add("Base", [pr.base, pr.baseSha].filter(Boolean).join(" · "), true);
+  add("Mergeability", pr.merge);
+  add("Queue", pr.queue);
+  add("Repository merge methods", pr.methods);
+  content.append(element("h2", kind), element("h1", pr.title || item.title),
+    element("p", repository(pr)), summary, element("h2", "Thread"),
+    button(item.title + " ›", () => connect(item.host,
+      { id: item.id, title: item.title, backend: item.backend }), "notice"));
+}
+
+async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
+  const { host } = owner;
+  let failures = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let update: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
+  async function dial() {
+    if (signal.aborted) return;
+    const socket = new PhoneSocket(host, signal);
+    let stopped = false, dirty = false;
+    function offline(state: Owner["state"] = "Offline") {
+      if (signal.aborted || stopped) return;
+      stopped = true;
+      clearTimeout(update);
+      update = undefined;
+      owner.viewer = owner.next = owner.pending = undefined;
+      owner.busy = owner.paged = owner.refreshPending = false;
+      owner.coverage = undefined;
+      owner.items.clear();
+      owner.state = state;
+      socket.close();
+      render();
+      if (state === "Offline" || state === "Storage unavailable") {
+        retry = setTimeout(() => void dial(), Math.min(30000, 2000 * 2 ** failures++));
+      }
+    }
+    function changed() {
+      if (signal.aborted || stopped) return;
+      if (owner.busy) { dirty = true; return; }
+      if (update !== undefined) return;
+      update = setTimeout(() => {
+        update = undefined;
+        if (signal.aborted || stopped) return;
+        if (owner.busy) { dirty = true; return; }
+        // Cursors are revision-bound. Replacing only page one would lose
+        // older work. Let the operator decide when to leave a paged snapshot.
+        if (owner.paged) {
+          if (!owner.refreshPending) {
+            owner.refreshPending = true;
+            owner.state = "Stale";
+            render();
+          }
+        } else void load();
+      }, 650);
+    }
+    async function load(cursor?: Cursor) {
+      if (signal.aborted || stopped || owner.busy || !owner.viewer) return;
+      owner.busy = true;
+      try {
+        const page = await owner.viewer.read("collection.read", inventory(cursor));
+        if (signal.aborted || stopped) return;
+        const rows = page.get(6);
+        check(Array.isArray(rows));
+        const incoming = rows.map(row => work(host, row));
+        const metadata = page.get(10);
+        const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
+        owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage : undefined;
+        if (!cursor) owner.items.clear();
+        owner.paged = !!cursor;
+        owner.refreshPending = false;
+        for (const item of incoming) owner.items.set(route(host, item), item);
+        owner.next = page.get(7) as Cursor | undefined;
+        owner.state = "Live";
+        owner.updated = Date.now();
+        failures = 0;
+      } catch {
+        if (!signal.aborted && !stopped) owner.state = "Stale";
+      } finally {
+        if (!signal.aborted && !stopped) {
+          owner.busy = false;
+          render();
+          if (dirty) { dirty = false; changed(); }
+        }
+      }
+    }
+    let key: string;
+    try {
+      key = await vault("public", host.id);
+      if (signal.aborted) return;
+      if (token(key) !== host.device) return offline("Identity changed");
+      // Keep an unreadable vault inside this owner's retry boundary. Never
+      // allow edits until its existing drafts and watches are loaded.
+      await loadLocal(host, signal);
+    } catch { return offline("Storage unavailable"); }
+    try {
+      if (signal.aborted) return;
+      if (!await socket.open(false)) return offline("Sign in");
+      const viewer = await openViewer(host, {
+        socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
+      }, signal, changed, () => offline(), phoneGrantReduced(changed));
+      if (signal.aborted || stopped) return;
+      let pending: Pending | undefined;
+      try { pending = await readPending(host); }
+      catch { return offline("Storage unavailable"); }
+      if (signal.aborted || stopped) return;
+      if ((viewer.scopes & 7) === 7) owner.pending = pending;
+      owner.viewer = viewer;
+      owner.load = load;
+      await load();
+    } catch { offline(); }
+  }
+  await dial();
+}
+
+function settings(owners: Owner[], signal: AbortSignal) {
+  if (content.querySelector("#pairing")) {
+    for (const owner of owners) {
+      const label = byId("computer-" + owner.host.id);
+      if (label) label.textContent = connectionInfo(owner);
+    }
+    return;
+  }
+  content.replaceChildren();
+  content.append(element("h1", "Computers"));
+  for (const owner of owners) {
+    const host = owner.host;
+    const row = element("div", "", "row");
+    const choose = button(host.label, () => {
+      if (owner.state === "Sign in") connect(host);
+      else {
+        tab = "Threads";
+        scope = "All";
+        filter = host.id;
+        redraw?.();
+      }
+    });
+    const info = element("small", connectionInfo(owner));
+    info.id = "computer-" + host.id;
+    choose.append(info);
+    choose.append(element("small", host.device.slice(0, 8) + " · " + host.hostname));
+    const forget = async () => {
+      await remember(computers.filter(item => item.id !== host.id));
+      await vault("forget", host.id);
+      for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
+      for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
+      filter = "";
+      if (!signal.aborted) home();
+    };
+    const remove = button("Forget", () => {
+      row.replaceChildren(button("Cancel", home),
+        button("Forget and clear drafts, watches and pending reply", () => void forget().catch(storageFailure)));
+    });
+    row.append(choose, remove);
+    content.append(row);
+  }
+  invitation();
+}
+
+function connectionInfo(owner: Owner) {
+  return owner.state + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "");
+}
+
+function invitation() {
+  content.append(element("p", "On your computer, open Settings → Federation → PwrAgent Connect → Pair iPhone. Scan the QR code with your iPhone Camera."));
+  const url = element("input", "");
+  url.id = "pairing";
+  url.placeholder = "Or paste a pairing link";
+  url.setAttribute("aria-label", "Pairing link");
+  url.autocapitalize = "none";
+  url.autocomplete = "off";
+  content.append(url, button("Review link", () => void window.pairPhone(url.value.trim())));
+}
+
+function storageFailure() {
+  status.textContent = "Couldn’t access device storage. Unlock your iPhone and try again.";
+}
+
+const loaded = vault("read", "hosts").then(value => {
+  computers = JSON.parse(value || "[]") as Computer[];
+  home();
+});
+void loaded.catch(storageFailure);
+
+window.pairPhone = async link => {
+  await loaded;
+  try {
+    const url = new URL(link);
+    check(link.length <= 2048 && url.protocol === "pwragent-mobile:" && url.host === "pair");
+    const get = (name: string) => url.searchParams.get(name) ?? "";
+    const id = get("id"), key = get("key"), nonce = get("nonce"), hostname = get("host");
+    const expires = Number(get("expires"));
+    check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
+    const team = get("team");
+    check(get("access") === "oauth" && /^[a-z0-9-]+\.cloudflareaccess\.com$/.test(team));
+    check(hostname.length <= 253
+      && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(hostname));
+    check(expires > Date.now() && expires <= Date.now() + 600000);
+    const previous = computers.find(item => item.id === id);
+    if (previous && (previous.key !== key || previous.hostname !== hostname || previous.team !== team)) {
+      begin("Identity changed", home);
+      content.append(element("h1", previous.label), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
+      return;
+    }
+    check(!!previous || computers.length < 32);
+    const label = get("name").slice(0, 64) || hostname;
+    const signal = begin("Pair computer", home);
+    const pair = async () => {
+      const device = token(await vault("public", id));
+      if (previous && device !== previous.device) {
+        if (!signal.aborted) status.textContent = "Phone identity changed. Verify this computer and forget the old pairing first.";
+        return;
+      }
+      const digest = await crypto.subtle.digest("SHA-256",
+        new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device));
+      const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+      if (signal.aborted) return;
+      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true };
+      connect(host, undefined, { expires, nonce, code });
+    };
+    content.append(element("h1", label), element("p", hostname),
+      element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
+      button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
+  } catch {
+    status.textContent = "Invalid, expired or changed link. Scan a new code on your computer.";
+  }
+};
+
+function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string }) {
+  const signal = begin(selected?.title ?? host.label, home);
+  if (selected) back.textContent = "‹ " + tab;
+  else back.textContent = "Back";
+  let viewer: Viewer | undefined;
+  let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let update: ReturnType<typeof setTimeout> | undefined;
+  let pending: Pending | undefined;
+  let resolving = false, stale = false;
+  let pairing = invite;
+  const displayed = new Set<string>();
+  let more: HTMLButtonElement | undefined;
+  const draftKey = (thread: Thread) => route(host, thread);
+  const same = (thread: Thread) => selected && draftKey(thread) === draftKey(selected);
+  if (selected) {
+    const key = draftKey(selected);
+    const updateWatch = () => {
+      watchButton.textContent = watched.has(key) ? "★" : "☆";
+      watchButton.setAttribute("aria-pressed", String(watched.has(key)));
+    };
+    watchButton.hidden = false;
+    watchButton.disabled = false;
+    updateWatch();
+    watchButton.onclick = async () => {
+      if (signal.aborted) return;
+      watchButton.disabled = true;
+      const previous = watched.has(key);
+      if (previous) watched.delete(key);
+      else watched.add(key);
+      try { await saveLocal(host); }
+      catch {
+        if (previous) watched.add(key);
+        else watched.delete(key);
+        storageFailure();
+      }
+      if (!signal.aborted) { updateWatch(); watchButton.disabled = false; }
+    };
+  }
+  if (invite) content.append(element("h1", "Compare on your computer"), element("code", invite.code),
+    element("p", "Approve this iPhone only if the codes match."));
+  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
+  rejoin = () => connect(host, selected, pairing);
+  const online = () => { status.textContent = "Encrypted · " + host.label; };
+
+  function showPending(outcome?: "failed" | "cancelled") {
+    if (!pending) return;
+    resolving = false;
+    send.disabled = true;
+    const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
+    receipt.replaceChildren(element("span", label + " · " + pending.thread.title),
+      button("Check delivery", () => void checkDelivery()),
+      button("Resolve", () => resolvePending(outcome)));
+  }
+
+  function resolvePending(outcome?: "failed" | "cancelled") {
+    const item = pending;
+    if (submitting || !item) return;
+    resolving = true;
+    const original = element("textarea", "");
+    original.readOnly = true;
+    original.value = item.text;
+    original.setAttribute("aria-label", "Original reply");
+    const key = draftKey(item.thread);
+    const hasDraft = () => drafts.get(key) || (same(item.thread) && editor.value);
+    const resolve = async (restore: boolean) => {
+      if (signal.aborted || submitting || pending !== item) return;
+      if (restore) {
+        // A newer draft belongs to the operator. Keep both texts available.
+        if (hasDraft()) return resolvePending(outcome);
+        setDraft(key, item.text);
+        if (same(item.thread)) editor.value = item.text;
+      }
+      submitting = true;
+      try {
+        // An earlier restore can have failed while the receipt survived.
+        // Flush the visible draft even when the operator now chooses Clear.
+        await saveLocal(host);
+        await finish(item, restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared");
+      } catch { storageFailure(); }
+      finally { submitting = false; }
+    };
+    const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
+    receipt.replaceChildren(element("span", warning + " Check the thread before resending."), original,
+      button("Back", () => showPending(outcome)));
+    if (!hasDraft()) {
+      receipt.append(button("Restore draft", () => void resolve(true)));
+    } else receipt.append(element("span", "Copy the original above to keep your newer draft."));
+    receipt.append(button("Clear local receipt", () => void resolve(false)));
+  }
+
+  async function finish(item: Pending, message: string) {
+    if (signal.aborted || pending !== item) return;
+    await vault("write", host.id, "");
+    if (signal.aborted) return;
+    pending = undefined;
+    resolving = false;
+    receipt.textContent = message;
+    send.disabled = stale;
+  }
+
+  async function checkDelivery(submit = false) {
+    const item = pending;
+    if (!item || submitting || resolving || !viewer || (viewer.scopes & 7) !== 7 || signal.aborted) return;
+    submitting = true;
+    send.disabled = true;
+    receipt.textContent = submit ? "Sending…" : "Checking delivery…";
+    try {
+      check(item.device === host.device && item.host === host.id);
+      if (submit) {
+        await vault("write", host.id, JSON.stringify(item));
+        if (signal.aborted) return;
+        const key = draftKey(item.thread);
+        if (drafts.get(key) === item.text) setDraft(key, "");
+        if (same(item.thread) && editor.value === item.text) editor.value = "";
+        // The pending receipt is already durable. Commit the draft transition
+        // before dispatch so even a lost reply cannot revive a sent draft.
+        await saveLocal(host);
+        if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
+      }
+      const target = tuple(item.thread.id, item.thread.backend);
+      const session = viewer;
+      const params = submit ? await turnDispatch(host.id, target, item.id, item.created, item.text)
+        : tuple("turn.start", host.id, item.id, target);
+      if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
+      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params);
+      if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
+      check(result.get(1) === item.id);
+      const state = result.get(4), outcome = result.get(10);
+      if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
+        if (drafts.get(draftKey(item.thread))) return showPending(outcome);
+        setDraft(draftKey(item.thread), item.text);
+        if (same(item.thread) && !editor.value) editor.value = item.text;
+        await saveLocal(host);
+        await finish(item, "Turn " + outcome + ". Check the thread before resending.");
+      } else if (state === "dispatched" || state === "completed") {
+        await finish(item, state === "completed" ? "Completed" : "Sent");
+      } else if (state === "accepted" && result.has(8)) {
+        receipt.replaceChildren(element("span", "Queued on computer"), button("Check delivery", () => void checkDelivery()));
+      } else showPending();
+    } catch {
+      if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
+    } finally { submitting = false; }
+  }
+
+  function clearUpdate() {
+    clearTimeout(update);
+    update = undefined;
+  }
+
+  function clearPage() {
+    displayed.clear();
+    more = undefined;
+    content.replaceChildren();
+  }
+
+  editor.oninput = () => { if (selected) changeDraft(host, draftKey(selected), editor.value); };
+  send.onclick = () => {
+    if (!viewer || (viewer.scopes & 7) !== 7 || footer.hidden || !selected || stale || pending || submitting || !editor.value.trim() || signal.aborted) return;
+    if (new TextEncoder().encode(editor.value).length > 16384) {
+      receipt.textContent = "Your message exceeds 16 KiB.";
+      return;
+    }
+    pending = { id: crypto.randomUUID(), created: Date.now(), text: editor.value,
+      thread: selected, device: host.device, host: host.id };
+    void checkDelivery(true);
+  };
+
+  async function load(cursor?: Cursor) {
+    if (signal.aborted || !viewer || !selected) return;
+    if (loading) {
+      // A second tap on the in-flight cursor must not reset paged history.
+      if (!cursor) dirty = true;
+      return;
+    }
+    if (!cursor) clearUpdate();
+    loading = true;
+    dirty = false;
+    const version = ++revision;
+    const thread = selected;
+    const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
+    const top = content.scrollTop, height = content.scrollHeight;
+    try {
+      const [header, page] = await Promise.all([
+        cursor ? undefined : selectedRow(viewer, thread, "compact"),
+        readHistory(viewer, thread, cursor),
+      ]);
+      if (signal.aborted || revision !== version) return;
+      const rows = transcriptItems(page.get(1));
+      if (header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
+      const incoming = rows.map(item => {
+        const row = fields(item);
+        const role = String(row.get(2));
+        const node = element("article", "", role === "user" ? "user" : "");
+        node.append(element("small", connectAuthor(role, row.get(4))), document.createTextNode(String(row.get(3))));
+        node.dataset.key = String(row.get(1));
+        return node;
+      });
+      // A cursor extends the current view. Never detach or walk all the
+      // previously displayed nodes just to add one page.
+      if (!cursor) clearPage();
+      more?.remove();
+      more = undefined;
+      const pageNodes = document.createDocumentFragment();
+      for (const node of incoming) {
+        const key = node.dataset.key!;
+        if (displayed.has(key)) continue;
+        displayed.add(key);
+        pageNodes.append(node);
+      }
+      content.prepend(pageNodes);
+      if (!displayed.size) content.append(element("p", "No messages yet."));
+      const next = page.get(2) as Cursor | undefined;
+      if (next) {
+        more = button("Earlier messages", () => void load(next));
+        content.prepend(more);
+      }
+      footer.hidden = (viewer.scopes & 7) !== 7;
+      if (!cursor) latest.hidden = true;
+      if (!cursor && !dirty) stale = false;
+      send.disabled = stale || !!pending;
+      if (cursor) content.scrollTop = top + content.scrollHeight - height;
+      else if (wasBottom) content.scrollTop = content.scrollHeight;
+      else content.scrollTop = top;
+      if (!footer.hidden && pending && same(pending.thread)) void checkDelivery();
+      if (stale) status.textContent = "New activity · Refresh for latest";
+      else if (footer.hidden) status.textContent = "Read only · " + host.label;
+      else online();
+    } catch {
+      if (!signal.aborted && version === revision) {
+        stale = send.disabled = true;
+        status.textContent = "Stale · Unable to read this page. Try refreshing.";
+      }
+    } finally {
+      loading = false;
+      if (dirty) changed();
+    }
+  }
+
+  function changed() {
+    if (viewer && (viewer.scopes & 7) !== 7) {
+      footer.hidden = true;
+      receipt.replaceChildren();
+    }
+    if (selected) {
+      stale = true;
+      send.disabled = true;
+    }
+    if (loading) { dirty = true; return; }
+    // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
+    if (update !== undefined) return;
+    update = setTimeout(() => {
+      update = undefined;
+      if (content.scrollHeight - content.scrollTop - content.clientHeight > 100) {
+        latest.hidden = false;
+      } else void load();
+    }, 400);
+  }
+  latest.onclick = () => { content.scrollTop = content.scrollHeight; void load(); };
+  refresh.onclick = () => void load();
+  function offline() {
+    // A failed Keychain read can close the socket and also reject dial().
+    if (signal.aborted || retry !== undefined) return;
+    clearUpdate();
+    revision++;
+    viewer = undefined;
+    footer.hidden = refresh.hidden = latest.hidden = true;
+    send.disabled = true;
+    receipt.replaceChildren();
+    if (!pairing) clearPage();
+    status.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";
+    retry = setTimeout(() => {
+      retry = undefined;
+      void dial();
+    }, pairing ? 1500 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
+  }
+  function signInRequired() {
+    if (signal.aborted) return;
+    status.textContent = "Cloudflare sign-in required";
+    content.replaceChildren(element("p", host.hostname), button("Sign in", () => {
+      content.replaceChildren();
+      if (pairing) content.append(element("h1", "Compare on your computer"), element("code", pairing.code));
+      void dial(true);
+    }, "primary"));
+  }
+  async function dial(interactive = false) {
+    if (signal.aborted) return;
+    if (pairing && Date.now() >= pairing.expires) {
+      status.textContent = "Pairing expired. Scan a new code.";
+      return;
+    }
+    if (!host.team) {
+      status.textContent = "This link needs Cloudflare Access. Forget this computer and pair again.";
+      return;
+    }
+    const socket = new PhoneSocket(host, signal);
+    try {
+      const key = await vault("public", host.id);
+      check(token(key) === host.device);
+      if (signal.aborted) return;
+      status.textContent = "Connecting through Cloudflare Access…";
+      if (interactive) signingIn = signal;
+      const ready = await socket.open(interactive).finally(() => {
+        if (signingIn === signal) signingIn = undefined;
+      });
+      if (!ready) {
+        socket.close();
+        signInRequired();
+        return;
+      }
+      if (pairing && Date.now() >= pairing.expires) {
+        socket.close();
+        status.textContent = "Pairing expired. Scan a new code.";
+        return;
+      }
+      const identity: PhoneIdentity = {
+        socket,
+        key: from64(key),
+        sign: async data => from64(await vault("sign", host.id, to64(data))),
+        pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
+      };
+      if (signal.aborted) return;
+      viewer = await openViewer(host, identity, signal, changed, offline, phoneGrantReduced(changed));
+      if (signal.aborted) return;
+      if (pairing) {
+        await remember([...computers.filter(item => item.id !== host.id), host]);
+        if (signal.aborted) return;
+        pairing = undefined;
+      }
+      if (!selected) {
+        tab = "Attention";
+        scope = "All";
+        filter = "";
+        home();
+        return;
+      }
+      pending = await readPending(host);
+      if (signal.aborted || !viewer) return;
+      if (pending && (viewer.scopes & 7) === 7) {
+        if (same(pending.thread)) showPending();
+        else {
+          const target = pending.thread;
+          receipt.replaceChildren(button("Resolve reply in " + target.title, () => connect(host, target)));
+        }
+      }
+      send.disabled = !!pending;
+      attempts = 0;
+      refresh.hidden = false;
+      online();
+      editor.value = drafts.get(draftKey(selected)) ?? "";
+      void load();
+    } catch {
+      socket.close();
+      if (!signal.aborted) {
+        if (interactive && attempts === 0) signInRequired();
+        else offline();
+      }
+    }
+  }
+  status.textContent = "Connecting…";
+  void dial(!selected);
+}
+
+document.addEventListener("visibilitychange", () => {
+  // The system sign-in sheet can briefly background the bundled page.
+  if (document.hidden && rejoin && signingIn !== lifetime.signal) {
+    flushDrafts();
+    lifetime.abort();
+    send.disabled = true;
+    content.replaceChildren();
+    receipt.replaceChildren();
+    footer.hidden = true;
+  }
+  else if (!document.hidden && lifetime.signal.aborted) rejoin?.();
+});

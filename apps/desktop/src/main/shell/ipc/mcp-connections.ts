@@ -9,8 +9,6 @@ import {
   type ListThreadBoatSandboxesRequest,
   type ListThreadBoatSandboxesResponse,
   type StartBoatSignInRequest,
-  isSandboxerLinkTarget,
-  isSandboxerTransport,
   type ConnectBoatRequest,
   type OpenBoatLinkRequest,
   type OpenBoatLinkResponse,
@@ -18,6 +16,10 @@ import {
   type SetBoatSandboxPolicyRequest,
   type AuthorizeMcpConnectionRequest,
   type AuthorizeMcpConnectionResponse,
+  type SubmitMcpAuthorizationCallbackRequest,
+  type SubmitMcpAuthorizationCallbackResponse,
+  type ResolveMcpConnectionIconsRequest,
+  type ResolveMcpConnectionIconsResponse,
   type CancelMcpConnectionAuthorizationRequest,
   type CreateMcpConnectionRequest,
   type CreateMcpConnectionResponse,
@@ -25,6 +27,12 @@ import {
   type DescribeThreadMcpConnectionsResponse,
   type ProbeMcpConnectionRequest,
   type ProbeMcpConnectionResponse,
+  type ScanAgentMcpConfigsRequest,
+  type ScanAgentMcpConfigsResponse,
+  type CopyAgentMcpConfigRequest,
+  type CopyAgentMcpConfigResponse,
+  type CopyAgentMcpConfigsRequest,
+  type CopyAgentMcpConfigsResponse,
   type TestMcpStdioConnectionRequest,
   type TestMcpStdioConnectionResponse,
   type UpdateMcpConnectionRequest,
@@ -43,19 +51,15 @@ import {
   type SetMcpConnectionSelectForNewThreadsRequest,
   type SetMcpConnectionProjectToolApprovalRequest,
   type SetMcpConnectionToolApprovalRequest,
-  type SetSandboxerCleanupOnPrCloseRequest,
   type SetLinearPasteImagesRequest,
   type FetchLinearPastedImagesRequest,
   type FetchLinearPastedImagesResponse,
-  type SetSandboxerTransportRequest,
   type ReadThreadMcpConnectionsRequest,
   type SetThreadMcpConnectionsRequest,
   type SetThreadMcpConnectionsResponse,
   type ConnectPwrSnapResponse,
   type OpenPwrGitResponse,
   type OpenPwrSnapResponse,
-  type OpenSandboxerLinkRequest,
-  type OpenSandboxerLinkResponse,
   type PwrGitConnectionStatus,
   type PwrSnapConnectionStatus,
   type ReadPwrSnapConnectionStatusRequest,
@@ -73,6 +77,7 @@ import {
   MCP_CONNECTION_PWRGIT_OPEN_CHANNEL,
   MCP_CONNECTION_PWRGIT_STATUS_CHANNEL,
   MCP_CONNECTION_AUTHORIZE_CHANNEL,
+  MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
   MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL,
   MCP_CONNECTION_CREATE_CHANNEL,
   MCP_CONNECTION_DISCONNECT_CHANNEL,
@@ -83,7 +88,6 @@ import {
   MCP_CONNECTION_PWRSNAP_OPEN_CHANNEL,
   MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL,
   MCP_CONNECTION_REMOVE_CHANNEL,
-  MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL,
   MCP_CONNECTION_BOAT_CONNECT_CHANNEL,
   MCP_CONNECTION_BOAT_OPEN_CHANNEL,
   MCP_CONNECTION_BOAT_SIGN_IN_CANCEL_CHANNEL,
@@ -97,8 +101,6 @@ import {
   MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL,
   MCP_CONNECTION_SET_TOOL_APPROVAL_CHANNEL,
   MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL,
-  MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL,
-  MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL,
   MCP_CONNECTION_SET_LINEAR_PASTE_IMAGES_CHANNEL,
   MCP_CONNECTION_FETCH_LINEAR_PASTED_IMAGES_CHANNEL,
   MCP_CONNECTION_LIST_TOOLS_CHANNEL,
@@ -108,9 +110,13 @@ import {
   MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL,
   MCP_CONNECTION_UPDATE_CHANNEL,
   MCP_CONNECTION_PROBE_CHANNEL,
+  MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
+  MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL,
   PWRSUITE_INSTALLER_CANCEL_CHANNEL,
   PWRSUITE_INSTALLER_EVENT_CHANNEL,
   PWRSUITE_INSTALLER_OPEN_CHANNEL,
@@ -143,9 +149,6 @@ import { subscribersForChannel } from "../window-channels";
 
 let unsubscribeInstallerEvents: (() => void) | undefined;
 let unsubscribeConnectionChanges: (() => void) | undefined;
-
-/** The freshest Sandboxer answer a list read may demand; `sbx status` runs at most this often. */
-const MIN_SANDBOXER_STATUS_AGE_MS = 1_000;
 
 export function registerMcpConnectionIpcHandlers(
   service: McpConnectionGatewayService = getMcpConnectionGatewayService(),
@@ -186,13 +189,8 @@ export function registerMcpConnectionIpcHandlers(
           .remoteBackend(target)
           .listMcpConnections();
       }
-      const maxAge = request.sandboxerStatusMaxAgeMs;
       return {
-        connections: await service.listConnections(
-          typeof maxAge === "number" && Number.isFinite(maxAge)
-            ? { sandboxerStatusMaxAgeMs: Math.max(maxAge, MIN_SANDBOXER_STATUS_AGE_MS) }
-            : {},
-        ),
+        connections: await service.listConnections(),
         linearPasteImages: service.isLinearPasteImagesEnabled(),
       };
     },
@@ -217,28 +215,23 @@ export function registerMcpConnectionIpcHandlers(
     ): Promise<AuthorizeMcpConnectionResponse> => {
       requireLocalOwner(event);
       return {
-        connection: await service.authorizeConnection(request.connectionId),
+        connection: request.openBrowser === false
+          ? await service.authorizeConnection(request.connectionId, { openBrowser: false })
+          : await service.authorizeConnection(request.connectionId),
       };
     },
   );
-  ipcMain.removeHandler(MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL);
   ipcMain.handle(
-    MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL,
+    MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
     async (
       event,
-      request: OpenSandboxerLinkRequest,
-    ): Promise<OpenSandboxerLinkResponse> => {
-      // The dashboard link signs in with this machine's CLI login.
-      if (federationWindowTargetForWebContents(event.sender)) {
-        return {
-          opened: false,
-          error: "Open Sandboxer from the machine that owns this window.",
-        };
-      }
-      if (!isSandboxerLinkTarget(request?.target)) {
-        return { opened: false, error: "Unknown Sandboxer page." };
-      }
-      return await service.openSandboxerLink(request.target);
+      request: SubmitMcpAuthorizationCallbackRequest,
+    ): Promise<SubmitMcpAuthorizationCallbackResponse> => {
+      requireLocalOwner(event);
+      return {
+        connection: await service.submitAuthorizationCallback(request),
+      };
     },
   );
   ipcMain.removeHandler(MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL);
@@ -469,32 +462,6 @@ export function registerMcpConnectionIpcHandlers(
       return { connectionId: connection.id, connection };
     },
   );
-  ipcMain.removeHandler(MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL);
-  ipcMain.handle(
-    MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL,
-    async (event, request: SetSandboxerTransportRequest): Promise<MutateMcpConnectionResponse> => {
-      requireLocalOwner(event);
-      if (!isSandboxerTransport(request?.transport)) throw new Error("Choose a Sandboxer transport.");
-      const connection = await service.setSandboxerTransport(request.transport);
-      return { connectionId: connection.id, connection };
-    },
-  );
-  ipcMain.removeHandler(MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL);
-  ipcMain.handle(
-    MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL,
-    async (
-      event,
-      request: SetSandboxerCleanupOnPrCloseRequest,
-    ): Promise<MutateMcpConnectionResponse> => {
-      requireLocalOwner(event);
-      if (typeof request?.enabled !== "boolean") {
-        throw new Error("Choose whether Sandboxer cleans up when PRs close.");
-      }
-      const connection: McpConnectionStatus =
-        await service.setSandboxerCleanupOnPrClose(request.enabled);
-      return { connectionId: connection.id, connection };
-    },
-  );
   ipcMain.removeHandler(MCP_CONNECTION_SET_LINEAR_PASTE_IMAGES_CHANNEL);
   ipcMain.handle(
     MCP_CONNECTION_SET_LINEAR_PASTE_IMAGES_CHANNEL,
@@ -630,6 +597,19 @@ export function registerMcpConnectionIpcHandlers(
       return await service.probeConnection(request);
     },
   );
+  ipcMain.removeHandler(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
+    async (
+      event,
+      request: ResolveMcpConnectionIconsRequest = {},
+    ): Promise<ResolveMcpConnectionIconsResponse> => {
+      if (federationWindowTargetForWebContents(event.sender)) {
+        return { icons: {} };
+      }
+      return await service.resolveConnectionIcons(request);
+    },
+  );
   ipcMain.removeHandler(MCP_CONNECTION_TEST_STDIO_CHANNEL);
   ipcMain.handle(
     MCP_CONNECTION_TEST_STDIO_CHANNEL,
@@ -663,6 +643,41 @@ export function registerMcpConnectionIpcHandlers(
     ): Promise<TestGithubMcpConnectionResponse> => {
       requireLocalOwner(event);
       return await service.testGithubConnection(request);
+    },
+  );
+  ipcMain.removeHandler(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+    async (
+      event,
+      request: ScanAgentMcpConfigsRequest = {},
+    ): Promise<ScanAgentMcpConfigsResponse> => {
+      // Reads this machine's local CLI config files strictly read-only: only its own windows may ask.
+      requireLocalOwner(event);
+      return await service.scanAgentMcpConfigs(request);
+    },
+  );
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+    async (
+      event,
+      request: CopyAgentMcpConfigRequest,
+    ): Promise<CopyAgentMcpConfigResponse> => {
+      requireLocalOwner(event);
+      const connection = await service.copyAgentMcpConfig(request);
+      return { connection };
+    },
+  );
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL,
+    async (
+      event,
+      request: CopyAgentMcpConfigsRequest,
+    ): Promise<CopyAgentMcpConfigsResponse> => {
+      requireLocalOwner(event);
+      return await service.copyAgentMcpConfigs(request);
     },
   );
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL);
@@ -863,8 +878,6 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_SET_TOOL_APPROVAL_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL);
-  ipcMain.removeHandler(MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL);
-  ipcMain.removeHandler(MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_BOAT_CONNECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_BOAT_OPEN_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_BOAT_SIGN_IN_CHANNEL);
@@ -878,7 +891,7 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_FETCH_LINEAR_PASTED_IMAGES_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_CREATE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_AUTHORIZE_CHANNEL);
-  ipcMain.removeHandler(MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_DISCONNECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_REMOVE_CHANNEL);
@@ -888,9 +901,13 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_UPDATE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PROBE_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_TEST_STDIO_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_INSPECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_TEST_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_CONNECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_OPEN_CHANNEL);

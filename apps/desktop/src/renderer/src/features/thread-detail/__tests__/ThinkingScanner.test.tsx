@@ -22,7 +22,7 @@ describe("ThinkingScanner", () => {
     }
   });
 
-  it("pins scanners to one document-timeline epoch with no runtime clock", () => {
+  it("pins scanners to one document-timeline epoch with no runtime clock", async () => {
     const animations = [
       { startTime: 975 },
       { startTime: 2275 },
@@ -42,6 +42,7 @@ describe("ThinkingScanner", () => {
         <ThinkingScanner compact />
       </>
     );
+    await Promise.resolve();
 
     const scanners = Array.from(document.querySelectorAll<HTMLElement>(".thinking-scanner"));
     expect(scanners).toHaveLength(2);
@@ -51,7 +52,7 @@ describe("ThinkingScanner", () => {
     expect(setTimeoutSpy).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("re-pins a restarted CSS animation (initial start dispatched: %s)", (initialStartDispatched) => {
+  it.each([false, true])("re-pins a restarted CSS animation (initial start dispatched: %s)", async (initialStartDispatched) => {
     let animation: { startTime: number | null } = { startTime: 975 };
     const getAnimations = vi.fn(() => [animation]);
     Object.defineProperty(HTMLElement.prototype, "getAnimations", {
@@ -62,6 +63,7 @@ describe("ThinkingScanner", () => {
     const setTimeoutSpy = vi.spyOn(window, "setTimeout");
     const { container } = render(<ThinkingScanner compact />);
     const beam = container.querySelector(".thinking-scanner__beam")!;
+    await Promise.resolve();
     expect(animation.startTime).toBe(0);
 
     // Chromium recreates CSS animations when React moves a keyed ancestor
@@ -74,6 +76,7 @@ describe("ThinkingScanner", () => {
     }));
     if (initialStartDispatched) {
       startAnimation();
+      await Promise.resolve();
     }
     expect(getAnimations).toHaveBeenCalledTimes(1);
 
@@ -81,6 +84,7 @@ describe("ThinkingScanner", () => {
     animation.startTime = null;
     animation = { startTime: 900 };
     startAnimation();
+    await Promise.resolve();
 
     expect(container.querySelector(".thinking-scanner__beam")).toBe(beam);
     expect(animation.startTime).toBe(0);
@@ -93,6 +97,7 @@ describe("ThinkingScanner", () => {
     for (let iteration = 0; iteration < 10; iteration++) {
       fireEvent(beam, new Event(iterationEventName, { bubbles: true }));
     }
+    await Promise.resolve();
     expect(getAnimations).toHaveBeenCalledTimes(2);
     expect(requestAnimationFrameSpy).not.toHaveBeenCalled();
     expect(setTimeoutSpy).not.toHaveBeenCalled();
@@ -114,6 +119,7 @@ describe("ThinkingScanner", () => {
           <ThinkingScanner compact />
         </>
       );
+      await Promise.resolve();
       // Pinned to the timeline's origin, a two-sweep animation would already
       // be over: each calm beam sweeps twice from its own mount instead.
       expect(animations.map((animation) => animation.startTime)).toEqual([975, 2275]);

@@ -31,6 +31,8 @@ describe("buildSlackHomeView", () => {
     expect(view.type).toBe("home");
     expect(view.blocks).toHaveLength(14);
     expect(payload).toContain("https://pwragent.ai/assets/logo.png");
+    expect(payload).toContain("<https://pwragent.ai/docs/using-agents/|Usage guide>");
+    expect(payload).toContain("<https://pwragent.ai/docs/providers/slack/|Slack setup>");
     expect(payload).toContain("Welcome, <@U012ABCDEF0>");
     expect(payload).toContain("Permission controls, by design");
     expect(payload).toContain("1 approved workspace");

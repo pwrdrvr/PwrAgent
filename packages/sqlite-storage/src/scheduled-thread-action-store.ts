@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import {
   AGENT_FOLLOW_UP_FIRED_WINDOW_MS,
   AGENT_FOLLOW_UP_MAX_FIRED_PER_WINDOW,
+  AGENT_NOTIFICATION_WINDOW_MS,
 } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type {
   AgentFollowUpProtection,
+  AgentNotificationLimits,
   ListScheduledThreadActionsRequest,
   ListScheduledThreadActionsResponse,
   ScheduledThreadAction,
@@ -16,6 +18,9 @@ import type {
 } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { PendingWakeScheduledActions } from "@pwragent/shared/contracts/thread-pending-wakes";
 import type {
+  AgentNotificationRefusal,
+  AgentNotificationUsage,
+  CancelledArchivedThreadAction,
   CreateScheduledThreadActionRecord,
   ScheduledThreadActionClaim as ClaimParams,
   ScheduledThreadActionHold,
@@ -26,6 +31,9 @@ import { scheduledTurnQueueEntryId } from "@pwragent/owner-core/scheduled-thread
 import {
   ACTIVE_SCHEDULED_ACTION,
   CLAIMED_SCHEDULED_ACTION,
+  NOTICE_DISPATCHING,
+  NOTICE_SCHEDULED,
+  PENDING_SCHEDULED_ACTION,
   SCHEDULED_PROJECTION_COLUMNS,
   TERMINAL_SCHEDULED_ACTION,
   scheduledProjectionAdmissionBytes,
@@ -38,13 +46,17 @@ import {
   type ScheduledThreadActionPayloadStore,
 } from "./scheduled-thread-action-payload-store.js";
 
+type StoredActionStatus = ScheduledThreadActionStatus | typeof NOTICE_SCHEDULED | typeof NOTICE_DISPATCHING;
+type DueActionRow = { action_id: string; scheduled_for: number };
+type PayloadReplacement = { previous?: string; next: string };
+
 type ScheduledThreadActionRow = {
   action_id: string;
   backend: ScheduledThreadAction["backend"];
   thread_id: string;
   kind: ScheduledThreadActionKind;
   origin: ScheduledThreadActionOrigin;
-  status: ScheduledThreadActionStatus;
+  status: StoredActionStatus;
   scheduled_for: number;
   queue_entry_id: string | null;
   turn_id: string | null;
@@ -76,9 +88,16 @@ type AgentFollowUpGuard = {
   unreadable?: true;
 };
 
+/**
+ * An agent follow-up: a turn an agent scheduled. An agent's notice
+ * (`notification`) starts no turn, so the follow-up guard never counts or
+ * suspends it.
+ */
+const AGENT_FOLLOW_UP = "(origin = 'agent' AND kind <> 'notification')";
+
 /** An agent follow-up on a thread whose loop guard has tripped. */
 const SUSPENDED_AGENT_FOLLOW_UP = `(
-  origin = 'agent' AND EXISTS (
+  ` + AGENT_FOLLOW_UP + ` AND EXISTS (
     SELECT 1 FROM thread_agent_follow_up_guards AS guard
     WHERE guard.backend = scheduled_thread_actions.backend
       AND guard.thread_id = scheduled_thread_actions.thread_id
@@ -92,11 +111,26 @@ const ROW_COLUMNS = `
   claim_expires_at, created_at, updated_at
 `;
 
+function publicStatus(status: StoredActionStatus): ScheduledThreadActionStatus {
+  if (status === NOTICE_SCHEDULED) return "scheduled";
+  if (status === NOTICE_DISPATCHING) return "dispatching";
+  return status;
+}
+
+function storedStatus(kind: ScheduledThreadActionKind, status: ScheduledThreadActionStatus): StoredActionStatus {
+  if (kind === "notification") {
+    if (status === "scheduled") return NOTICE_SCHEDULED;
+    if (status === "dispatching") return NOTICE_DISPATCHING;
+  }
+  return status;
+}
+
 export class ScheduledThreadActionStore implements ScheduledThreadActionStorage {
   private readonly payloadStore: ScheduledThreadActionPayloadStore;
   private readonly hasLegacyPayloadColumn: boolean;
   // Payload refs are immutable. Retain only compact text, never execution inputs.
   private readonly wakePreviewCache = new Map<string, string>();
+  private readonly noticePayloadCache = new Map<string, ScheduledThreadActionPayload>();
   private suspendedAgentFollowUpThreads: Array<{ backend: ScheduledThreadAction["backend"]; threadId: string }> = [];
 
   constructor(
@@ -134,6 +168,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       manualReleaseRequired: input.manualReleaseRequired,
       turn: input.turn,
       review: input.review,
+      notification: input.notification,
       createdAt: input.now,
       updatedAt: input.now,
     };
@@ -155,9 +190,108 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
   countActiveAgentFollowUps(thread: { backend: string; threadId: string }): number {
     return (this.stateDb.raw.prepare(
       `SELECT COUNT(*) AS active FROM scheduled_thread_actions
-       WHERE backend = ? AND thread_id = ? AND origin = 'agent'
+       WHERE backend = ? AND thread_id = ? AND ` + AGENT_FOLLOW_UP + `
          AND status IN ('held', 'scheduled', 'dispatching', 'queued')`,
     ).get(thread.backend, thread.threadId) as { active: number }).active;
+  }
+
+  /**
+   * Stores an agent's notice unless an operator bound refuses it. The counts
+   * and the insert are one immediate transaction, so two owners on the
+   * profile cannot both spend the last slot.
+   */
+  createAgentNotification(
+    input: CreateScheduledThreadActionRecord,
+    limits: AgentNotificationLimits,
+  ): { action: ScheduledThreadAction } | { refused: AgentNotificationRefusal; count: number } {
+    return this.stateDb.raw.transaction(() => {
+      const usage = this.agentNotificationUsage(input, input.now);
+      if (limits.maxScheduledPerThread > 0 && input.scheduledFor > input.now
+        && usage.scheduledOnThread >= limits.maxScheduledPerThread) {
+        return { refused: "scheduled_limit" as const, count: usage.scheduledOnThread };
+      }
+      if (limits.maxPerThreadPerDay > 0 && usage.threadInWindow >= limits.maxPerThreadPerDay) {
+        return { refused: "thread_limit" as const, count: usage.threadInWindow };
+      }
+      if (limits.maxPerProfilePerDay > 0 && usage.profileInWindow >= limits.maxPerProfilePerDay) {
+        return { refused: "profile_limit" as const, count: usage.profileInWindow };
+      }
+      return { action: this.create({ ...input, kind: "notification", origin: "agent" }) };
+    }).immediate();
+  }
+
+  /**
+   * What the notice bounds count. A window counts every notice an agent
+   * created in it, cancelled ones too, so cancelling and re-creating cannot
+   * spend more than the bound.
+   */
+  agentNotificationUsage(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): AgentNotificationUsage {
+    const since = now - AGENT_NOTIFICATION_WINDOW_MS;
+    const row = this.stateDb.raw.prepare(
+      `SELECT
+         COUNT(*) AS profile_in_window,
+         COALESCE(SUM(CASE WHEN backend = ? AND thread_id = ? THEN 1 ELSE 0 END), 0) AS thread_in_window
+       FROM scheduled_thread_actions
+       WHERE kind = 'notification' AND origin = 'agent' AND created_at > ?`,
+    ).get(thread.backend, thread.threadId, since) as { profile_in_window: number; thread_in_window: number };
+    const scheduled = this.stateDb.raw.prepare(
+      `SELECT COUNT(*) AS scheduled FROM scheduled_thread_actions
+       WHERE backend = ? AND thread_id = ? AND kind = 'notification'
+         AND ` + ACTIVE_SCHEDULED_ACTION,
+    ).get(thread.backend, thread.threadId) as { scheduled: number };
+    return {
+      threadInWindow: row.thread_in_window,
+      profileInWindow: row.profile_in_window,
+      scheduledOnThread: scheduled.scheduled,
+    };
+  }
+
+  /**
+   * Notices waiting, then notices delivered at or after `deliveredSince`,
+   * each newest first, at most `limit`, so delivered ones never crowd out
+   * the waiting ones the operator may cancel. `thread` narrows to one
+   * thread.
+   */
+  listAgentNotifications(request: {
+    deliveredSince: number;
+    limit: number;
+    thread?: { backend: string; threadId: string };
+  }): ScheduledThreadAction[] {
+    const rows = this.stateDb.raw.prepare(
+      `SELECT ` + ROW_COLUMNS + ` FROM scheduled_thread_actions
+       WHERE kind = 'notification'
+         AND (? IS NULL OR (backend = ? AND thread_id = ?))
+         AND (` + ACTIVE_SCHEDULED_ACTION + `
+           OR (status = 'started' AND updated_at >= ?))
+       ORDER BY CASE WHEN status = 'started' THEN 1 ELSE 0 END, updated_at DESC, action_id DESC
+       LIMIT ?`,
+    ).all(
+      request.thread?.backend ?? null,
+      request.thread?.backend ?? null,
+      request.thread?.threadId ?? null,
+      request.deliveredSince,
+      Math.max(0, Math.floor(request.limit)),
+    ) as ScheduledThreadActionRow[];
+    return rows.flatMap((row) => {
+      try {
+        // Payload refs are immutable, so a notice's text is read from disk
+        // once, not on every snapshot each window asks for.
+        const ref = row.payload_ref;
+        let payload = ref ? this.noticePayloadCache.get(ref) : undefined;
+        if (ref && !payload) {
+          payload = this.payloadStore.read(ref, 64 * 1024);
+          if (this.noticePayloadCache.size >= 256) this.noticePayloadCache.delete(this.noticePayloadCache.keys().next().value!);
+          this.noticePayloadCache.set(ref, payload);
+        }
+        return [this.actionFromRow(row, 64 * 1024, payload)];
+      } catch {
+        // An unreadable payload drops one notice, not the list.
+        return [];
+      }
+    });
   }
 
   agentFollowUpProtection(
@@ -288,8 +422,61 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
 
   ownsPendingWake(thread: { backend: string; threadId: string }, id: string): boolean {
     return Boolean(this.stateDb.raw.prepare(
-      "SELECT 1 FROM scheduled_thread_actions WHERE action_id = ? AND backend = ? AND thread_id = ? AND status IN ('scheduled', 'held')",
+      "SELECT 1 FROM scheduled_thread_actions WHERE action_id = ? AND backend = ? AND thread_id = ? AND " + PENDING_SCHEDULED_ACTION,
     ).get(id, thread.backend, thread.threadId));
+  }
+
+  cancelAllForArchivedThread(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): CancelledArchivedThreadAction[] {
+    const existing = this.stateDb.raw
+      .prepare(
+        `SELECT 1
+         FROM scheduled_thread_actions
+         WHERE backend = ? AND thread_id = ?
+           AND status IN ('scheduled', 'held', 'queued')
+           AND kind <> 'notification'
+         LIMIT 1`,
+      )
+      .get(thread.backend, thread.threadId);
+    if (!existing) return [];
+    const cancelledRows = this.stateDb.raw.transaction(() => {
+      const rows = this.stateDb.raw
+        .prepare(
+          `SELECT ` + ROW_COLUMNS + `
+           FROM scheduled_thread_actions
+           WHERE backend = ? AND thread_id = ?
+             AND status IN ('scheduled', 'held', 'queued')
+             AND kind <> 'notification'
+           ORDER BY scheduled_for ASC, created_at ASC, action_id ASC`,
+        )
+        .all(thread.backend, thread.threadId) as ScheduledThreadActionRow[];
+      if (rows.length === 0) return [];
+      this.stateDb.raw
+        .prepare(
+          `UPDATE scheduled_thread_actions
+           SET status = 'cancelled',
+               claim_owner = NULL,
+               claim_expires_at = NULL,
+               updated_at = ?
+           WHERE backend = ? AND thread_id = ?
+             AND status IN ('scheduled', 'held', 'queued')
+             AND kind <> 'notification'`,
+        )
+        .run(now, thread.backend, thread.threadId);
+      return rows;
+    }).immediate();
+    return cancelledRows.map((row) => ({
+      previousStatus: publicStatus(row.status) as "scheduled" | "held" | "queued",
+      action: this.actionFromRow({
+        ...row,
+        status: "cancelled",
+        claim_owner: null,
+        claim_expires_at: null,
+        updated_at: now,
+      }),
+    }));
   }
 
   /** Bounded metadata for Waiting for. History is admitted only on panel demand. */
@@ -301,7 +488,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     const joined = this.stateDb.raw.prepare(
       `SELECT ` + ROW_COLUMNS + `,
          guard.suspended AS follow_ups_suspended,
-         (origin = 'agent' AND guard.suspended) AS follow_up_suspended
+         (` + AGENT_FOLLOW_UP + ` AND guard.suspended) AS follow_up_suspended
        FROM (
          SELECT EXISTS (
            SELECT 1 FROM thread_agent_follow_up_guards
@@ -311,8 +498,8 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
        LEFT JOIN scheduled_thread_actions
          ON scheduled_thread_actions.backend = ?
            AND scheduled_thread_actions.thread_id = ?
-           AND scheduled_thread_actions.status IN ('scheduled', 'held')
-       ORDER BY CASE WHEN status = 'scheduled' THEN 0 ELSE 1 END, scheduled_for, created_at, action_id LIMIT 101`,
+           AND ` + PENDING_SCHEDULED_ACTION + `
+       ORDER BY CASE WHEN status = 'held' THEN 1 ELSE 0 END, scheduled_for, created_at, action_id LIMIT 101`,
     ).all(thread.backend, thread.threadId, thread.backend, thread.threadId) as Array<
       Omit<ScheduledThreadActionRow, "action_id"> & { action_id: string | null; follow_ups_suspended: number; follow_up_suspended?: number }>;
     // The guard column is the same on every row, and there is always one.
@@ -339,7 +526,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
         // Keep the cancellable wake visible even when its optional text is unreadable.
         incomplete = true;
       }
-      return { id: row.action_id, kind: row.kind, origin: row.origin, status: row.status,
+      return { id: row.action_id, kind: row.kind, origin: row.origin, status: publicStatus(row.status),
         scheduledFor: row.scheduled_for, queueEntryId: row.queue_entry_id ?? undefined, displayText, createdAt: row.created_at, updatedAt: row.updated_at,
         ...(row.follow_up_suspended ? { followUpSuspended: true as const } : {}) };
     });
@@ -513,16 +700,23 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
   }
 
   nextScheduledAt(): number | undefined {
-    const row = this.stateDb.raw
-      .prepare(
-        `SELECT scheduled_for
-         FROM scheduled_thread_actions
-         WHERE status = 'scheduled' AND NOT ` + SUSPENDED_AGENT_FOLLOW_UP + `
-         ORDER BY scheduled_for ASC, created_at ASC
-         LIMIT 1`,
-      )
-      .get() as { scheduled_for: number } | undefined;
-    return row?.scheduled_for;
+    return this.nextScheduledRow()?.scheduled_for;
+  }
+
+  private nextScheduledRow(now?: number): DueActionRow | undefined {
+    // Seek the first candidate for each status in the due index. Sorting
+    // an IN query by time would walk and sort the eligible rows each claim.
+    const due = now === undefined ? "" : " AND scheduled_for <= @now";
+    const first = `SELECT action_id, scheduled_for, created_at, rowid AS arrival
+       FROM scheduled_thread_actions WHERE status = `;
+    const order = " ORDER BY scheduled_for, created_at, rowid LIMIT 1";
+    const query = this.stateDb.raw.prepare(
+      "SELECT * FROM (" + first + "'scheduled'" + due + " AND NOT "
+      + SUSPENDED_AGENT_FOLLOW_UP + order + ") UNION ALL SELECT * FROM ("
+      + first + "'" + NOTICE_SCHEDULED + "'" + due + order
+      + ") ORDER BY scheduled_for, created_at, arrival LIMIT 1",
+    );
+    return (now === undefined ? query.get() : query.get({ now })) as DueActionRow | undefined;
   }
 
   update(
@@ -547,8 +741,49 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       const result = this.stateDb.raw.prepare(
         `UPDATE scheduled_thread_actions
          SET scheduled_for = ?, updated_at = ?, payload_ref = ?
-         WHERE action_id = ? AND status = 'scheduled' AND payload_ref = ?`,
-      ).run(updated.scheduledFor, updated.updatedAt, nextRef, id, previousRef);
+         WHERE action_id = ? AND status IN ('scheduled', ?) AND payload_ref = ?`,
+      ).run(updated.scheduledFor, updated.updatedAt, nextRef, id, storedStatus(current.kind, "scheduled"), previousRef);
+      if (result.changes !== 1) {
+        this.payloadStore.delete(nextRef);
+        return undefined;
+      }
+      this.payloadStore.delete(previousRef);
+      return updated;
+    } catch (error) {
+      this.payloadStore.delete(nextRef);
+      throw error;
+    }
+  }
+
+  markTurnReviewFix(id: string, now: number): ScheduledThreadAction | undefined {
+    const current = this.get(id);
+    if (
+      !current
+      || current.kind !== "turn"
+      || !current.turn
+      || current.turn.reviewFix
+      || (current.status !== "scheduled"
+        && current.status !== "dispatching"
+        && current.status !== "queued"
+        && current.status !== "held")
+    ) {
+      return undefined;
+    }
+    const updated: ScheduledThreadAction = {
+      ...current,
+      turn: { ...current.turn, reviewFix: true },
+      updatedAt: now,
+    };
+    const previousRef = this.readPayloadRef(id);
+    const nextRef = this.payloadStore.write(id, payloadFromAction(updated));
+    try {
+      const result = this.stateDb.raw.prepare(
+        `UPDATE scheduled_thread_actions
+         SET updated_at = ?, payload_ref = ?
+         WHERE action_id = ?
+           AND status IN ('scheduled', 'dispatching', 'queued', 'held')
+           AND payload_ref = ?`,
+      ).run(updated.updatedAt, nextRef, id, previousRef);
       if (result.changes !== 1) {
         this.payloadStore.delete(nextRef);
         return undefined;
@@ -648,16 +883,18 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
   ): ScheduledThreadAction | undefined {
     return this.stateDb.raw.transaction(() => {
       const row = this.stateDb.raw.prepare(
-        `SELECT backend, thread_id, origin FROM scheduled_thread_actions
-         WHERE action_id = ? AND status IN ('held', 'scheduled')`,
+        `SELECT backend, thread_id, kind, origin FROM scheduled_thread_actions
+         WHERE action_id = ? AND ` + PENDING_SCHEDULED_ACTION,
       ).get(id) as {
         backend: ScheduledThreadAction["backend"];
         thread_id: string;
+        kind: ScheduledThreadAction["kind"];
         origin: ScheduledThreadActionOrigin;
       } | undefined;
       if (!row) return undefined;
       const thread = { backend: row.backend, threadId: row.thread_id };
-      const reservation = row.origin === "agent"
+      // A notice is bounded when it is created, not by the follow-up guard.
+      const reservation = row.origin === "agent" && row.kind !== "notification"
         ? this.reserveAgentFollowUp(thread, id, params.now)
         : "unchanged";
       if (reservation === undefined) return undefined;
@@ -681,14 +918,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       // A claim the guard refuses suspends its thread, which takes that
       // thread's follow-ups out of the next read. Other due work goes on.
       for (let attempt = 0; attempt < 64; attempt += 1) {
-        const row = this.stateDb.raw.prepare(
-          `SELECT action_id
-           FROM scheduled_thread_actions
-           WHERE status = 'scheduled' AND scheduled_for <= ?
-             AND NOT ` + SUSPENDED_AGENT_FOLLOW_UP + `
-           ORDER BY scheduled_for ASC, created_at ASC
-           LIMIT 1`,
-        ).get(params.now) as { action_id: string } | undefined;
+        const row = this.nextScheduledRow(params.now);
         if (!row) return undefined;
         const claimed = this.claim(row.action_id, params);
         if (claimed) return claimed;
@@ -826,7 +1056,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     this.stateDb.raw.prepare(
       `UPDATE scheduled_thread_actions
        SET claim_expires_at = ?, updated_at = ?
-       WHERE claim_owner = ? AND status IN ('dispatching', 'queued')`,
+       WHERE claim_owner = ? AND ` + CLAIMED_SCHEDULED_ACTION,
     ).run(leaseExpiresAt, now, ownerId);
   }
 
@@ -849,7 +1079,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     const rows = this.stateDb.raw.prepare(
       `SELECT DISTINCT claim_owner
        FROM scheduled_thread_actions
-       WHERE status IN ('dispatching', 'queued')
+       WHERE ` + CLAIMED_SCHEDULED_ACTION + `
          AND claim_owner IS NOT NULL
          AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
     ).all(now) as Array<{ claim_owner: string }>;
@@ -860,16 +1090,18 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     now: number,
     protectedOwnerIds: ReadonlySet<string> = new Set(),
   ): ScheduledThreadAction[] {
-    return this.stateDb.raw.transaction(() => {
+    const payloadReplacements: PayloadReplacement[] = [];
+    const expiredClaim = { clearClaim: true, requireExpiredAt: now, payloadReplacements };
+    const recover = this.stateDb.raw.transaction(() => {
       const rows = this.stateDb.raw.prepare(
         `SELECT action_id, claim_owner, status, backend, thread_id, queue_entry_id
          FROM scheduled_thread_actions
-         WHERE status IN ('dispatching', 'queued')
+         WHERE ` + CLAIMED_SCHEDULED_ACTION + `
            AND (claim_owner IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?)`,
       ).all(now) as Array<{
         action_id: string;
         claim_owner: string | null;
-        status: "dispatching" | "queued";
+        status: "dispatching" | "queued" | typeof NOTICE_DISPATCHING;
       } & Pick<ScheduledThreadActionRow, "backend" | "thread_id" | "queue_entry_id">>;
       return rows.flatMap((row) => {
         if (
@@ -895,7 +1127,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                   "PwrAgent stopped while this held action was being released. It was not sent again, because it may already have started. Check the thread before scheduling it again.",
               },
               now,
-              { clearClaim: true, requireExpiredAt: now },
+              expiredClaim,
             )
           : current?.manualReleaseRequired
           ? this.transition(
@@ -903,7 +1135,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
               ["dispatching", "queued"],
               { status: "held", queueEntryId: undefined },
               now,
-              { clearClaim: true, requireExpiredAt: now },
+              expiredClaim,
             )
           : current?.origin === "agent" && row.status === "queued"
             // The in-memory queue may have started this follow-up just before
@@ -918,9 +1150,9 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                     "PwrAgent stopped while this follow-up waited behind another turn. It was not sent again, because it may already have started. Check the thread before scheduling it again.",
                 },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               )
-          : row.status === "dispatching"
+          : row.status !== "queued"
             ? this.transition(
                 row.action_id,
                 ["dispatching"],
@@ -930,18 +1162,29 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                     "The scheduler lease expired while this action was being dispatched. Check the thread before scheduling it again.",
                 },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               )
             : this.transition(
                 row.action_id,
                 ["queued"],
                 { status: "scheduled", queueEntryId: undefined },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               );
         return updated ? [updated] : [];
       });
-    })();
+    });
+    let recovered: ScheduledThreadAction[];
+    try {
+      recovered = recover();
+    } catch (error) {
+      for (const { next } of payloadReplacements) this.payloadStore.delete(next);
+      throw error;
+    }
+    for (const { previous } of payloadReplacements) {
+      if (previous) this.payloadStore.delete(previous);
+    }
+    return recovered;
   }
 
   cleanupTerminalBefore(cutoff: number): void {
@@ -956,7 +1199,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     const remove = this.stateDb.raw.prepare(
       `DELETE FROM scheduled_thread_actions
        WHERE action_id = ? AND payload_ref = ?
-         AND status NOT IN ('held', 'scheduled', 'dispatching', 'queued')`,
+         AND ` + TERMINAL_SCHEDULED_ACTION,
     );
     for (const row of rows) {
       if (!row.payload_ref) continue;
@@ -986,12 +1229,23 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       holder?: string;
       expectedOwner?: string;
       requireExpiredAt?: number;
+      /** The caller deletes superseded files after its enclosing transaction commits. */
+      payloadReplacements?: PayloadReplacement[];
     },
   ): ScheduledThreadAction | undefined {
     const current = this.get(id);
     if (!current || !expectedStatuses.includes(current.status)) return undefined;
     const updated: ScheduledThreadAction = { ...current, ...patch, updatedAt: now };
-    const updatesPayload = patch.manualReleaseRequired !== undefined;
+    const expectedStoredStatuses = new Set(
+      expectedStatuses.flatMap((status) => [status, storedStatus(current.kind, status)]),
+    );
+    // Legacy cleanup checks age only when it scans, then deletes by id
+    // and payload ref. Invalidate any ref it read while this notice was
+    // still protected by the active-notice delete trigger.
+    const endsNotice = current.kind === "notification"
+      && (current.status === "scheduled" || current.status === "dispatching")
+      && (updated.status === "started" || updated.status === "cancelled" || updated.status === "failed");
+    const updatesPayload = patch.manualReleaseRequired !== undefined || endsNotice;
     const previousPayloadRef = updatesPayload ? this.readPayloadRef(id) : undefined;
     const nextPayloadRef = updatesPayload
       ? this.payloadStore.write(id, payloadFromAction(updated))
@@ -1007,10 +1261,10 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
              payload_ref = COALESCE(?, payload_ref), claim_owner = ?,
              claim_expires_at = ?, updated_at = ?
          WHERE action_id = ?
-           AND status IN (` + expectedStatuses.map(() => "?").join(", ") + `)
+           AND status IN (` + [...expectedStoredStatuses].map(() => "?").join(", ") + `)
            ` + ownerClause + `` + expiredClause + ``,
       ).run(
-        updated.status,
+        storedStatus(updated.kind, updated.status),
         updated.queueEntryId ?? null,
         updated.turnId ?? null,
         updated.errorMessage ?? null,
@@ -1023,7 +1277,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
           : claim?.claimExpiresAt ?? this.readClaimExpiresAt(id),
         updated.updatedAt,
         id,
-        ...expectedStatuses,
+        ...expectedStoredStatuses,
         ...(claim?.expectedOwner ? [claim.expectedOwner] : []),
         ...(claim?.requireExpiredAt !== undefined ? [claim.requireExpiredAt] : []),
       );
@@ -1031,12 +1285,16 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
         if (nextPayloadRef) this.payloadStore.delete(nextPayloadRef);
         return undefined;
       }
-      if (previousPayloadRef) this.payloadStore.delete(previousPayloadRef);
-      return updated;
     } catch (error) {
       if (nextPayloadRef) this.payloadStore.delete(nextPayloadRef);
       throw error;
     }
+    if (nextPayloadRef && claim?.payloadReplacements) {
+      claim.payloadReplacements.push({ previous: previousPayloadRef, next: nextPayloadRef });
+    } else if (previousPayloadRef) {
+      this.payloadStore.delete(previousPayloadRef);
+    }
+    return updated;
   }
 
   private write(action: ScheduledThreadAction): void {
@@ -1056,7 +1314,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
         action.threadId,
         action.kind,
         action.origin,
-        action.status,
+        storedStatus(action.kind, action.status),
         action.scheduledFor,
         action.queueEntryId ?? null,
         action.turnId ?? null,
@@ -1074,18 +1332,22 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     }
   }
 
-  private actionFromRow(row: ScheduledThreadActionRow, maxBytes?: number): ScheduledThreadAction {
+  private actionFromRow(
+    row: ScheduledThreadActionRow,
+    maxBytes?: number,
+    payload?: ScheduledThreadActionPayload,
+  ): ScheduledThreadAction {
     if (!row.payload_ref) {
       throw new Error(`Scheduled action ${row.action_id} has no payload reference.`);
     }
     return {
-      ...this.payloadStore.read(row.payload_ref, maxBytes),
+      ...(payload ?? this.payloadStore.read(row.payload_ref, maxBytes)),
       id: row.action_id,
       backend: row.backend,
       threadId: row.thread_id,
       kind: row.kind,
       origin: row.origin,
-      status: row.status,
+      status: publicStatus(row.status),
       scheduledFor: row.scheduled_for,
       queueEntryId: row.queue_entry_id ?? undefined,
       turnId: row.turn_id ?? undefined,
@@ -1171,5 +1433,6 @@ function payloadFromAction(
     holdCause: action.holdCause,
     turn: action.turn,
     review: action.review,
+    notification: action.notification,
   };
 }

@@ -197,15 +197,22 @@ describe("thinking scanner under reduced motion", () => {
     // The reduce rule CANCELS the sweep, so flipping the preference back off
     // builds a new animation on the moment of the flip instead of the shared
     // epoch — leaving every beam already on screen out of phase with every one
-    // mounted afterwards. `ThinkingScanner` listens for that and re-pins.
-    // Without the listener the CSS above is a silent regression of PR #1187.
+    // mounted afterwards. `shared-animation-epoch` listens for that and re-pins
+    // every registered selector. Without it, the CSS above is a silent
+    // regression of PR #1187.
+    const epoch = readFileSync(
+      path.resolve(testDir, "../../lib/shared-animation-epoch.ts"),
+      "utf8",
+    );
     const scanner = readFileSync(
       path.resolve(testDir, "../../features/thread-detail/ThinkingScanner.tsx"),
       "utf8",
     );
-    expect(scanner).toMatch(/matchMedia\(\s*"\(prefers-reduced-motion: reduce\)"\s*\)/);
-    expect(scanner).toMatch(/addEventListener\(\s*"change"/);
-    expect(scanner).toContain("querySelectorAll(\".thinking-scanner__beam\")");
+    expect(epoch).toMatch(/matchMedia\(\s*"\(prefers-reduced-motion: reduce\)"\s*\)/);
+    expect(epoch).toMatch(/addEventListener\(\s*"change"/);
+    expect(epoch).toContain("document.querySelectorAll(selector)");
+    expect(scanner).toContain("createSharedEpochAnimation");
+    expect(scanner).toContain("\".thinking-scanner__beam\"");
   });
 
   it("keeps travel equal to track width minus beam width in every variant", () => {
@@ -336,6 +343,13 @@ describe("paired busy rings under reduced motion", () => {
       .filter(({ source }) => /standaloneReason=(?:"\s*"|\{\s*(?:"\s*"|'\s*'|`\s*`)\s*\})/.test(source))
       .map(({ file }) => file);
     expect(empty).toEqual([]);
+  });
+
+  it("pins busy rings to the shared animation epoch and re-pins after reduced motion flips", () => {
+    const component = sources.find(({ file }) => file === COMPONENT_FILE);
+    expect(component?.source).toContain("createSharedEpochAnimation");
+    expect(component?.source).toContain("\".pending-spinner\"");
+    expect(component?.source).toContain("\"pending-spinner-spin\"");
   });
 });
 

@@ -42,6 +42,7 @@ function harness(options: {
   };
   const hub = new ThreadTodoViewHub({
     local, remote,
+    peerLabel: () => "Studio",
     mountedThreads: async () => options.mounts ?? [],
     hasViewers: options.hasViewers ?? (() => true),
     send: (target, delta) => sent.push({ instanceId: target?.instanceId, delta }),
@@ -347,7 +348,7 @@ describe("ThreadTodoViewHub", () => {
         hub.handleRemoteEvent(changed());
         await flush(THREAD_TODO_BUSY_RETRY_MS * 10);
         expect(remote.list).toHaveBeenCalledTimes(2);
-        expect(errorsSent(sent)).toEqual(["peer: Owner store failed"]);
+        expect(errorsSent(sent)).toEqual(["Studio: Owner store failed"]);
       });
 
       it("drops a pending re-list when the thread is unpinned", async () => {

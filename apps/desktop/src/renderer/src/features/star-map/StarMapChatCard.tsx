@@ -1,3 +1,6 @@
+import { useAccessReset } from "../composer/CyberAccess";
+import { isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { codexSpeedOptions, codexSpeedSettings, selectedCodexSpeed, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import {
   memo,
@@ -19,39 +22,51 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { isCelestialIconId, type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   type AppServerThreadImagePart,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
+  type ThreadArtifactsCollector,
+} from "../thread-detail/thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "../thread-detail/thread-output-files";
+import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
   resolveProviderAccessControl,
   type ProviderAccessAcpOption,
 } from "@pwragent/shared/provider-access-mode";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
 import { hashReferenceThreadIdentity } from "../../lib/hash-references";
-import type { ThreadLinkSource } from "../../lib/thread-links";
+import { useThreadLinks, type ThreadLinkSource } from "../../lib/thread-links";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { useExecutionModeSelection } from "../../lib/useExecutionModeSelection";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import {
   CompactComposer,
+  type CompactComposerAccess,
   type CompactComposerAction,
   type CompactComposerDraftRestore,
   type CompactComposerModelSettings,
   type CompactComposerSettingsMenu,
 } from "../composer/CompactComposer";
-import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
+import { FAST_MODE_OFF, MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
 import {
   QueuedMessageInspector,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "../composer/QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "../composer/queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -414,6 +429,8 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     threadKey: threadSummaryIdentityKey(thread),
   });
   const composerScopeKey = buildThreadComposerScopeKey(thread.source, thread.id, federationTarget ?? { scope: "local" });
+  // A selection in this card's transcript quotes into this card's draft.
+  const quoteThreadKey = threadSummaryIdentityKey(thread);
   const ownedComposerDraftStore = useOwnedComposerDraftStore(
     props.composerDraftStore,
     composerScopeKey,
@@ -515,15 +532,20 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     subscribeQueuedTurns,
     getQueuedTurnVersion,
   );
+  const threadLinks = useThreadLinks();
   const queuedTurns =
     ownedComposerDraftStore?.getQueuedTurns(composerScopeKey) ?? [];
-  const queuedReorder = useQueuedRowReorder({
-    rows: queuedTurns.map((queued) => ({
+  const queuedReorderRows = useMemo(
+    () => queuedTurns.map((queued) => ({
       id: queued.id,
-      title: queued.title ?? queuedTurnPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, Date.now(), queuedTurnOwnerCanMove(desktopApi, thread)),
       ...(queued.paused ? { paused: true } : {}),
     })),
+    [queuedTurns, desktopApi, thread, threadLinks],
+  );
+  const queuedReorder = useQueuedRowReorder({
+    rows: queuedReorderRows,
     onMove: (id, toIndex) => {
       const store = ownedComposerDraftStore;
       const scopeKey = composerScopeKey;
@@ -748,15 +770,57 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       thread.forkSourceThreadId,
     ],
   );
+  const artifactsCollectorRef = useRef<ThreadArtifactsCollector>(undefined);
+  artifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const artifactsCollector = artifactsCollectorRef.current;
+  const artifacts = useMemo(
+    () =>
+      contextDemand
+        ? artifactsCollector.collect({ entries: session.entries })
+        : undefined,
+    [artifactsCollector, contextDemand, session.entries],
+  );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => contextDemand && supportsThreadOutputFiles(thread.source)
+    ? outputFilesCollector.collect({ entries: session.entries }) : undefined,
+  [contextDemand, thread.source, session.entries, outputFilesCollector]);
+  const contextOpen = Boolean(props.contextOpen);
+  const onToggleContext = props.onToggleContext;
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
+  const prevContextOpenRef = useRef(contextOpen);
+  useEffect(() => {
+    if (prevContextOpenRef.current && !contextOpen) {
+      setChangesReveal(undefined);
+    }
+    prevContextOpenRef.current = contextOpen;
+  }, [contextOpen]);
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
+    if (!contextOpen) {
+      onToggleContext(cardKey);
+    }
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
+  }, [cardKey, contextOpen, onToggleContext]);
   const pricing = session.response?.pricing;
   useEffect(() => {
     if (!contextDemand) return;
     publishStarMapCardContext(cardKey, {
       activeTurnId: session.activeTurnId,
+      artifacts,
+      outputFiles,
+      changesReveal,
       editedFileGroups,
       pricing,
     });
-  }, [cardKey, contextDemand, editedFileGroups, pricing, session.activeTurnId]);
+  }, [
+    artifacts,
+    outputFiles,
+    changesReveal,
+    cardKey,
+    contextDemand,
+    editedFileGroups,
+    pricing,
+    session.activeTurnId,
+  ]);
   useEffect(() => () => clearStarMapCardContext(cardKey), [cardKey]);
 
   /**
@@ -828,6 +892,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       },
       skillCatalogTargetKey: threadSkills.skillCatalogTargetKey,
       skillLoading: threadSkills.loading,
+      viewerSearch: navigationSources.viewerSearch,
       searchRemoteThreads: desktopApi?.jumpSearchRemoteThreads,
       skills: threadSkills.skills,
       threads: navigationSources.threads,
@@ -837,6 +902,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       ensureSkillsLoaded,
       navigationSources.directories,
       navigationSources.instances,
+      navigationSources.viewerSearch,
       navigationSources.release,
       navigationSources.loading,
       navigationSources.ownerRankedDirectoryQuery,
@@ -1629,7 +1695,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     Partial<
       Pick<
         NavigationThreadSummary,
-        "fastMode" | "model" | "reasoningEffort" | "serviceTier"
+        "fastMode" | "model" | "reasoningEffort" | "serviceTier" | "cyberAccessProgram"
       >
     >
   >({});
@@ -1641,11 +1707,13 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   const threadServiceTier = "serviceTier" in optimisticSettings
     ? optimisticSettings.serviceTier : selectedConfiguration?.serviceTier;
   const threadFastMode = optimisticSettings.fastMode ?? selectedConfiguration?.fastMode;
+  const threadCyberProgram = "cyberAccessProgram" in optimisticSettings
+    ? optimisticSettings.cyberAccessProgram : selectedConfiguration?.cyberAccessProgram;
   // Sandbox changes can remain queued after the mutation resolves.
   const threadExecutionMode = selectedConfiguration?.executionMode;
   const modelOptions = backendSummary?.launchpadOptions?.models ?? [];
   const selectedModelOption =
-    modelOptions.find((option) => option.id === threadModel)
+    findModelOption(modelOptions, threadModel)
     ?? modelOptions.find((option) => option.current)
     ?? modelOptions.find((option) => option.supportsReasoning)
     ?? modelOptions[0];
@@ -1666,7 +1734,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     }
   }, [imagesSupported]);
   useEffect(() => {
-    // Via the ref so the effect can key on the three scalar fields alone.
+    // Via the ref so the effect can key on the scalar fields alone.
     const summary = configurationRef.current;
     setOptimisticSettings((current) => {
       const kept = Object.entries(current).filter(
@@ -1682,6 +1750,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     selectedConfiguration?.serviceTier,
     selectedConfiguration?.model,
     selectedConfiguration?.reasoningEffort,
+    selectedConfiguration?.cyberAccessProgram,
   ]);
 
   /**
@@ -1715,7 +1784,12 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     },
     [desktopApi, federationTarget, threadId, threadSource],
   );
-  const { fullAccessRiskDialog, requestExecutionModeSelection } =
+  const {
+    confirmExecutionModeSelection,
+    fullAccessRiskDialog,
+    requestExecutionModeSelection,
+    requiresConfirmation: requiresExecutionModeConfirmation,
+  } =
     useExecutionModeSelection({
       applyExecutionMode,
       currentExecutionMode: threadExecutionMode,
@@ -1740,7 +1814,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     const setModelSettings = desktopApi.setThreadModelSettings;
     const patchModelSettings = (
       patch: Partial<
-        Pick<NavigationThreadSummary, "model" | "reasoningEffort" | "fastMode" | "serviceTier">
+        Pick<NavigationThreadSummary, "model" | "reasoningEffort" | "fastMode" | "serviceTier" | "cyberAccessProgram">
       >,
     ) => {
       if (!setModelSettings || !composerReadinessRef.current) return;
@@ -1756,7 +1830,12 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         ...("fastMode" in patch && patch.fastMode !== undefined
           ? { fastMode: patch.fastMode }
           : {}),
+        ...("cyberAccessProgram" in patch ? { cyberAccessProgram: patch.cyberAccessProgram } : {}),
       }));
+      // Resetting Cyber access sends no model, as the full composer's
+      // reset does, so the owner returns the thread to automatic.
+      const resetCyberAccess = threadSource === "codex" && "cyberAccessProgram" in patch
+        && patch.cyberAccessProgram === undefined;
       // Same request construction as useThreadNavigation's
       // setThreadModelSettings: carry the current model when the patch does
       // not name one, and only send fastMode for Codex threads. The carried
@@ -1768,7 +1847,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         threadId,
         ...("model" in patch
           ? { model: patch.model }
-          : threadModel
+          : threadModel && !resetCyberAccess
             ? { model: threadModel }
             : {}),
         ...("reasoningEffort" in patch
@@ -1777,6 +1856,9 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         ...("serviceTier" in patch ? { serviceTier: patch.serviceTier } : {}),
         ...(threadSource === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
+          : {}),
+        ...(threadSource === "codex" && "cyberAccessProgram" in patch
+          ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       }).catch((error: unknown) => {
         setOptimisticSettings({});
@@ -1789,9 +1871,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     };
     const launchpadOptions = backendSummary?.launchpadOptions;
     const models = launchpadOptions?.models ?? [];
-    const currentModelOption = models.find(
-      (option) => option.id === threadModel,
-    );
+    const currentModelOption = findModelOption(models, threadModel);
     const supportsReasoning =
       currentModelOption?.supportsReasoning
       ?? Boolean(launchpadOptions?.reasoningEfforts?.length);
@@ -1807,7 +1887,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           ?? false
         : false;
     const speeds = threadSource === "codex"
-      ? codexSpeedOptions(currentModelOption, backendSummary?.codexFastAllowed !== false, supportsFast)
+      ? codexSpeedOptions(currentModelOption, true, supportsFast)
       : [];
     const fastOnly = speeds.includes("fast") && !speeds.includes("ultrafast");
     const loading = Boolean(desktopApi.listBackends) && !backendSummaries.loaded;
@@ -1815,8 +1895,30 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     // Shown before any catalog is read: the card names the thread's own
     // model, and why there is nothing else to choose yet.
     if (!threadModel && models.length === 0 && stops.length === 0) return undefined;
-    const modelLabel = currentModelOption?.label ?? threadModel ?? "Default model";
+    const retired = isRetiredDaybreakAlias(threadModel);
+    const modelLabel = retired ? "Retired model" : currentModelOption?.label ?? threadModel ?? "Default model";
     const canChange = Boolean(setModelSettings);
+    // Mirror the full composer's model change: a model that cannot reason
+    // clears the effort, one that cannot go fast clears fast, and a Daybreak
+    // badge pick carries its program.
+    const changeModel = (model: string, program?: CyberAccessProgram) => {
+      const nextOption = models.find((option) => option.id === model);
+      const nextSupportsReasoning =
+        nextOption?.supportsReasoning
+        ?? Boolean(launchpadOptions?.reasoningEfforts?.length);
+      const nextSupportsFast =
+        threadSource === "codex"
+          ? nextOption?.supportsFast
+            ?? launchpadOptions?.supportsFastMode
+            ?? false
+          : false;
+      patchModelSettings({
+        model,
+        ...(nextSupportsReasoning ? {} : { reasoningEffort: undefined }),
+        ...(nextSupportsFast ? {} : { fastMode: undefined }),
+        ...(program ? { cyberAccessProgram: program } : {}),
+      });
+    };
     return {
       ariaLabel: "Model settings",
       provider: {
@@ -1831,7 +1933,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         // The card changes this thread, so it lists what the full
         // composer's pill lists for it.
         thread: { model: threadModel },
-        leadingOptions: threadModel && models.length > 0 && !currentModelOption
+        leadingOptions: threadModel && !retired && models.length > 0 && !currentModelOption
           ? [{ value: threadModel, label: threadModel, disabled: true,
               description: "This model is absent from this provider's catalog. Choose an available model." }]
           : [],
@@ -1845,25 +1947,18 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
               : "No other models available.",
         }],
         disabled: !canChange || models.length === 0,
-        onChange: (model: string) => {
-          // Mirror the full composer's model change: a model that cannot
-          // reason clears the effort, one that cannot go fast clears fast.
-          const nextOption = models.find((option) => option.id === model);
-          const nextSupportsReasoning =
-            nextOption?.supportsReasoning
-            ?? Boolean(launchpadOptions?.reasoningEfforts?.length);
-          const nextSupportsFast =
-            threadSource === "codex"
-              ? nextOption?.supportsFast
-                ?? launchpadOptions?.supportsFastMode
-                ?? false
-              : false;
-          patchModelSettings({
-            model,
-            ...(nextSupportsReasoning ? {} : { reasoningEffort: undefined }),
-            ...(nextSupportsFast ? {} : { fastMode: undefined }),
-          });
-        },
+        onChange: (model: string) => changeModel(model),
+        // The same Daybreak toggle and row badges as the full composer.
+        ...(threadSource === "codex" && !codexProviderIdOfModel(threadModel) ? {
+          cyber: {
+            program: threadCyberProgram,
+            onReset: () => patchModelSettings({ cyberAccessProgram: undefined }),
+            onSelect: (program: CyberAccessProgram, model?: string) => {
+              if (model && model !== threadModel) changeModel(model, program);
+              else patchModelSettings({ cyberAccessProgram: program });
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault || threadReasoningEffort ? {
         effort: {
@@ -1874,7 +1969,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           onChange: (reasoningEffort: string) => patchModelSettings({ reasoningEffort }),
         },
       } : {}),
-      ...(speeds.includes("ultrafast") ? {
+      ...(speeds.length > 1 && backendSummary?.codexFastAllowed === false ? { speed: FAST_MODE_OFF } : speeds.includes("ultrafast") ? {
         speed: {
           options: speeds,
           value: selectedCodexSpeed({ serviceTier: threadServiceTier, fastMode: threadFastMode }),
@@ -1907,19 +2002,31 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     threadSource,
     threadFastMode,
     threadServiceTier,
+    threadCyberProgram,
   ]);
 
+  const resetUnavailable = composerReady && desktopApi?.setThreadModelSettings ? modelSettings?.model.cyber?.onReset : undefined;
+  const accessPending = useAccessReset(
+    composerScopeKey,
+    findModelOption(modelOptions, threadModel),
+    // Keep Send blocked until the owner confirms an optimistic clear.
+    threadSource === "codex" ? threadCyberProgram ?? selectedConfiguration?.cyberAccessProgram : undefined,
+    resetUnavailable,
+  );
+
   /**
-   * The settings chip's menu: the same access control the full composer
-   * offers, minus what a floating card cannot honestly host (workspace
-   * handoff and environments need the handoff dialog and launchpad state —
-   * those stay behind Open in full view).
+   * The strip's access picker: the same control the full composer offers,
+   * minus what a floating card cannot honestly host (workspace handoff and
+   * environments need the handoff dialog and launchpad state — those stay
+   * behind Open in full view). Choosing Full Access confirms inline, with
+   * Allow and Cancel under the level bar; the gate still owns the rule and
+   * the dismissed-forever preference.
    */
   const settingsMenu = useMemo<CompactComposerSettingsMenu | undefined>(() => {
     if (!desktopApi) return undefined;
     const setExecutionMode = desktopApi.setThreadExecutionMode;
     // Use the shared provider access control so Star Map cards offer the exact
-    // same single Access menu as the full composer (including Antigravity's
+    // same single Access control as the full composer (including Antigravity's
     // unified Default Access / native modes / Full Access list).
     const accessControl = resolveProviderAccessControl({
       backend: backendSummary,
@@ -1931,52 +2038,48 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
         },
       },
     });
-    const availableExecutionModes =
-      accessControl && accessControl.kind !== "acp"
-        ? accessControl.options
-            .filter((option) => option.available)
-            .map((option) => ({
-              label: option.label,
-              mode: option.executionMode,
-              value: option.value,
-              selected: option.value === accessControl.value,
-              danger: option.tone === "danger",
-            }))
+    const access: CompactComposerAccess | undefined =
+      setExecutionMode
+      && accessControl
+      && accessControl.kind !== "acp"
+      // One mode the thread can actually run at leaves nothing to choose.
+      && accessControl.options.filter((option) => option.available).length > 1
+        ? {
+            backend: backendSummary?.kind ?? threadSource,
+            control: accessControl,
+            needsConfirmation: (option) =>
+              option.requiresFullAccessConfirmation
+              && requiresExecutionModeConfirmation(option.executionMode),
+            onCommit: (option, confirmed) => {
+              pendingAccessAcpOptionRef.current = option.acpOption;
+              if (!option.requiresFullAccessConfirmation) {
+                applyExecutionMode(option.executionMode);
+              } else if (confirmed) {
+                confirmExecutionModeSelection(option.executionMode);
+              } else {
+                // The gate decides between prompting and applying; the
+                // apply half is `applyExecutionMode` above.
+                requestExecutionModeSelection(option.executionMode);
+              }
+            },
+          }
         : undefined;
     return {
       onOpen: onSettingsMenuOpen,
-      executionModes: setExecutionMode ? availableExecutionModes : undefined,
-      accessLabel:
-        accessControl && accessControl.kind !== "acp"
-          ? accessControl.selectedOption?.label
-          : undefined,
-      // The gate decides between prompting and applying; the apply half
-      // is `applyExecutionMode` above.
-      onSelectExecutionMode: setExecutionMode
-        ? requestExecutionModeSelection
-        : undefined,
-      onSelectAccessOption: setExecutionMode && accessControl && accessControl.kind !== "acp"
-        ? (value: string) => {
-            const option = accessControl.options.find((candidate) => candidate.value === value);
-            if (!option) return;
-            pendingAccessAcpOptionRef.current = option.acpOption;
-            if (option.requiresFullAccessConfirmation) {
-              requestExecutionModeSelection(option.executionMode);
-              return;
-            }
-            applyExecutionMode(option.executionMode);
-          }
-        : undefined,
+      ...(access ? { access } : {}),
     };
   }, [
     applyExecutionMode,
     backendSummary,
+    confirmExecutionModeSelection,
     desktopApi,
     onSettingsMenuOpen,
     requestExecutionModeSelection,
+    requiresExecutionModeConfirmation,
     threadAcpCurrentModeId,
     threadAcpModeConfigValue,
     threadExecutionMode,
+    threadSource,
   ]);
 
   /**
@@ -2225,6 +2328,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             activeTurnId={session.activeTurnId}
             activeTurnStartedAt={session.activeTurnStartedAt}
             desktopApi={desktopApi}
+            directoryPaths={transcriptDirectoryPaths(thread)}
             entries={transcriptWindow.visibleEntries}
             error={session.error}
             launchedThreads={selectedConfiguration?.launchedThreadLog ?? thread.launchedThreadLog}
@@ -2232,8 +2336,10 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             loading={session.loading}
             loadingMore={session.loadingMore}
             onLoadOlder={transcriptWindow.loadOlder}
+            onOpenArtifactsInDetails={showArtifactsInDetails}
             onOpenImage={setExpandedImage}
             pagination={transcriptWindow.visiblePagination}
+            peerCapabilities={thread.federation?.capabilities}
             parentThreadId={thread.id}
             parentThreadBackend={thread.source}
             pendingAssistantMessage={session.pendingAssistantMessage}
@@ -2243,6 +2349,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             pendingRemoteWork={isThreadRemoteWorkHere(thread)}
             pendingUserInput={session.pendingUserInput}
             prependAnchorId={transcriptWindow.contiguousStartEntry?.id}
+            quoteThreadKey={quoteThreadKey}
             runningTurnUsageText={session.runningTurnUsageText}
             threadId={thread.id}
             threadLinkSource={threadLinkSource}
@@ -2301,7 +2408,13 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                 desktopApi={desktopApi}
                 leading={queuedBandHasMovableRow ? (
                   queuedReorder.canMove(queued.id) ? (
-                    <QueuedRowGrip title={queued.title ?? queuedTurnPreview(queued)} />
+                    <QueuedRowGrip
+                      title={
+                        queuedReorderRows[index]?.title
+                        ?? queued.title
+                        ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued), threadLinks)
+                      }
+                    />
                   ) : (
                     <span className="composer__queued-grip composer__queued-grip--empty" aria-hidden="true" />
                   )
@@ -2381,7 +2494,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                     queued.title ? "" : "composer__queued-text--raw",
                   ].filter(Boolean).join(" ")}
                 >
-                  {queued.title ?? queuedTurnPreview(queued)}
+                  {queued.title ?? <QueuedMessagePreview text={queuedTurnPreview(queued)} />}
                 </span>
               </QueuedMessageInspector>
             </div>
@@ -2393,13 +2506,19 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           ref={queuedReorder.announcerRef}
         />
 
+        {accessPending && backendSummary?.launchpadOptions?.models && resetUnavailable ? (
+          <button className="composer__secondary-action" type="button" onClick={resetUnavailable}>
+            Use default settings
+          </button>
+        ) : null}
         <MemoizedCompactComposer
           busy={session.threadBusy}
+          quoteThreadKey={quoteThreadKey}
           canAttachLocalFiles={
             !federationTarget || !isRemoteFederationTarget(federationTarget)
           }
           canSteer={canSteer}
-          disabled={composerDisabled}
+          disabled={composerDisabled || accessPending}
           draftRestore={draftRestore}
           draftScopeKey={composerScopeKey}
           draftStore={ownedComposerDraftStore}
@@ -2407,6 +2526,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           fetchLinearPastedImages={desktopApi?.fetchLinearPastedImages}
           getPathForFile={desktopApi?.getPathForFile}
           imagesSupported={imagesSupported}
+          codexAudioSupported={thread.source === "codex" ? selectedModelOption?.supportsAudio === true : undefined}
           imagesUnsupportedLabel={imagesUnsupportedLabel}
           key={reviewComposerKey}
           mentionSources={mentionSources}

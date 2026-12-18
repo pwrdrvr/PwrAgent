@@ -1,4 +1,8 @@
-import type { NavigationThreadSummary } from "./contracts/navigation";
+import { federatedThreadIdentityKey } from "./contracts/federation";
+import {
+  buildThreadIdentityKey,
+  type NavigationThreadSummary,
+} from "./contracts/navigation";
 import { textMatchesJumpQuery } from "./jump-search-text";
 import {
   matchesThreadSearchProjects,
@@ -20,26 +24,38 @@ export type ThreadJumpCandidate = Pick<NavigationThreadSummary,
 const MIN_LONG_THREAD_ID_QUERY_LENGTH = 10;
 const MIN_UUID_FRAGMENT_HEX_CHARS = 8;
 
+/** Canonical identity for deterministic ordering across local and remote rows. */
+export function threadJumpIdentityKey(thread: ThreadJumpCandidate): string {
+  return thread.federation?.ref
+    ? federatedThreadIdentityKey(thread.federation.ref)
+    : buildThreadIdentityKey(thread.source, thread.id);
+}
+
+/**
+ * Parse a canonical positive PR/MR number query (`123` or `#123`, 1–7 digits,
+ * rejecting `#0` and leading zeros like `#042`) into its integer, or `null`.
+ */
+export function parseCanonicalPrNumberQuery(query: string): number | null {
+  const match = query.trim().match(/^#?([1-9]\d{0,6})$/);
+  if (!match) {
+    return null;
+  }
+  const number = Number(match[1]);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
 /** PR numbers linked to a thread via its persisted overlay PR chips. */
 export function threadPrNumbers(thread: ThreadJumpCandidate): number[] {
   return (thread.prs ?? []).map((pr) => pr.number);
 }
 
-/** True when a bare numeric query exactly identifies any attached PR. */
+/** True when a bare canonical numeric query exactly identifies any attached PR. */
 export function threadHasExactPrNumberMatch(
   thread: ThreadJumpCandidate,
   query: string,
 ): boolean {
-  const match = query.trim().match(/^#?(\d{1,7})$/);
-  if (!match) {
-    return false;
-  }
-  const number = Number(match[1]);
-  return (
-    Number.isInteger(number)
-    && number > 0
-    && threadPrNumbers(thread).includes(number)
-  );
+  const number = parseCanonicalPrNumberQuery(query);
+  return number !== null && threadPrNumbers(thread).includes(number);
 }
 
 function threadIdMatchesQuery(threadId: string, query: string): boolean {
@@ -170,7 +186,7 @@ function threadMatchesNeedle(
   }
   const bareNeedle = needle.replace(/^#/, "");
   if (
-    bareNeedle.length > 0 &&
+    /^[1-9]\d*$/.test(bareNeedle) &&
     threadPrNumbers(thread).some((number) => String(number).includes(bareNeedle))
   ) {
     return true;
@@ -206,9 +222,12 @@ export function sortThreadJumpMatches<T extends ThreadJumpCandidate>(
     if (exactPrPriority !== 0) {
       return exactPrPriority;
     }
-    return (
+    const timeDifference =
       (right.updatedAt ?? right.createdAt ?? 0)
-      - (left.updatedAt ?? left.createdAt ?? 0)
-    );
+      - (left.updatedAt ?? left.createdAt ?? 0);
+    if (timeDifference !== 0) {
+      return timeDifference;
+    }
+    return threadJumpIdentityKey(left).localeCompare(threadJumpIdentityKey(right));
   });
 }

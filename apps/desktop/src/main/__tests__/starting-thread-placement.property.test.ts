@@ -9,7 +9,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { attachRemoteThreadsToLocalDirectories } from "../app-server/navigation-viewer-pins";
 import {
-  startingThreadHomeDirectoryKey,
+  indexStartingThreadHomes,
   withStartingPlaceholderDirectories,
 } from "../../renderer/src/features/navigation/starting-thread-home";
 
@@ -205,7 +205,7 @@ describe("starting row placement for a peer's thread", () => {
     const rendered = withStartingPlaceholderDirectories([], [creation], undefined, (placeholder) => placeholder);
     const landed = attachRemoteThreadsToLocalDirectories([], [landedThread(project, "started")]);
     expect(landed[0]?.key).toBe("unconfigured-workspace");
-    expect(startingThreadHomeDirectoryKey(creation, rendered)).toBe(landed[0]?.key);
+    expect(indexStartingThreadHomes(rendered)(creation)).toBe(landed[0]?.key);
   });
 
   it("renders in the group main files the landed thread under", () => {
@@ -232,7 +232,7 @@ describe("starting row placement for a peer's thread", () => {
           };
           const rendered = withStartingPlaceholderDirectories(
             shuffled(before, order), [creation], undefined, (placeholder) => placeholder);
-          expect(startingThreadHomeDirectoryKey(creation, rendered)).toBe(landedIn);
+          expect(indexStartingThreadHomes(rendered)(creation)).toBe(landedIn);
         },
       ),
       { numRuns: 2_000 },
@@ -251,15 +251,15 @@ describe("starting row placement for a peer's thread", () => {
     // A second row the name rule would also accept: the window shows the
     // peer's own list, where the launchpad's key is the thread's row.
     const sameName = { ...peerDirectory, key: "directory:/Users/peer/a/PwrAgnt", path: "/Users/peer/a/PwrAgnt" };
-    expect(startingThreadHomeDirectoryKey(
-      {
-        directoryKey: peerDirectory.key,
-        directoryLabel: "PwrAgnt",
-        launchpad: { directoryPath: peerDirectory.path },
-        target: { scope: "remote", instanceId: PEER },
-      },
+    const findHome = indexStartingThreadHomes(
       [sameName, peerDirectory],
       { scope: "remote", instanceId: PEER },
-    )).toBe(peerDirectory.key);
+    );
+    expect(findHome({
+      directoryKey: peerDirectory.key,
+      directoryLabel: "PwrAgnt",
+      launchpad: { directoryPath: peerDirectory.path },
+      target: { scope: "remote", instanceId: PEER },
+    })).toBe(peerDirectory.key);
   });
 });

@@ -20,6 +20,7 @@ import {
 import type {
   AppServerBackendKind,
   ThreadCompactionRecord,
+  ThreadDisplayData,
   ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -88,7 +89,7 @@ type PricingPanelProps = {
    */
   ownerBackends?: BackendSummary[];
   thread?: PricingGateSource["thread"];
-  display?: ThreadPricingDisplay;
+  display?: ThreadDisplayData["pricingPage"];
   onLoadMore?: () => void;
   loading?: boolean;
   activeTurnId?: string;
@@ -99,6 +100,7 @@ type PricingPanelProps = {
   pricing?: {
     snapshot?: ThreadPricingSnapshot;
     compactions?: ThreadCompactionRecord[];
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -144,6 +146,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     activeTurnId: props.activeTurnId, threadReasoningEffort: props.threadReasoningEffort, turnFailures: props.turnFailures,
   }), [props.display, props.pricing, props.subAgents, props.tokenMiserAccounting, props.activeTurnId, props.threadReasoningEffort, props.turnFailures]);
   const { summary, spendByModel, tokenMiserSummary, observedCostMicros, totals: pricingTotals } = model;
+  const omittedSubAgentCount = summary?.omittedSubAgentCount ?? model.omittedSubAgentCount ?? 0;
   const fallbackEstimate = !summary && model.totalRows === 0 ? model.fallbackEstimate : undefined;
   const roundedSummary = useMemo(() => summary?.currency === "USD"
     && tokenMiserSummary?.terms && tokenMiserSummary.decisionCount > 0
@@ -219,6 +222,9 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     desktopApi: props.desktopApi,
     thread: id !== undefined && source !== undefined ? { id, source, federation, updatedAt: snapshotVersion } : undefined,
   }), [props.desktopApi, id, source, federation, snapshotVersion]);
+  const nativeUsage = useThreadDisplayResource({
+    ...gateSource, resource: props.display?.nativeUsageDeferred ? "native-usage" : undefined,
+  });
 
   return (
     <section className="context-panel__section">
@@ -247,12 +253,24 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
                   roundedCostMicros: roundedSummary?.costMicros,
                 })}
               </span>
+              {(summary.omittedSubAgentCount ?? 0) > 0 ? (
+                <RailStatusChip tone="warning">Partial</RailStatusChip>
+              ) : null}
             </div>
+            <NativeUsageRow micros={nativeUsage.error ? undefined : nativeUsage.data?.pricing.nativeUsageUsdMicros ?? model.nativeUsageUsdMicros} />
             <div className="rail-summary-card__caption">
               {summary.pricedUsageLineCount.toLocaleString()} priced ·{" "}
               {summary.unpricedUsageLineCount.toLocaleString()} unpriced ·{" "}
               {formatTimestamp(summary.updatedAt)}
             </div>
+            {summary.omittedSubAgentCount && summary.omittedSubAgentCount > 0 ? (
+              <p className="context-empty context-empty--warning">
+                Parent thread only — excludes{" "}
+                {summary.omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+                sub-agent{summary.omittedSubAgentCount === 1 ? "" : "s"}.
+                {" "}Antigravity ACP does not report sub-agent token usage.
+              </p>
+            ) : null}
             {pricingTotals.hasAssumedPricing ? (
               <p className="context-empty context-empty--warning">
                 Includes assumed OpenRouter prices for models without direct provider rates. Actual provider charges may differ.
@@ -320,13 +338,24 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
           ) : null}
         </>
       ) : model.totalRows === 0 && !fallbackEstimate ? (
-        <p className="context-empty">No usage pricing recorded yet.</p>
+        <>
+          <p className="context-empty">No usage pricing recorded yet.</p>
+          {omittedSubAgentCount > 0 ? (
+            <p className="context-empty context-empty--warning">
+              Parent thread only — excludes{" "}
+              {omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+              sub-agent{omittedSubAgentCount === 1 ? "" : "s"}.
+              {" "}Antigravity ACP does not report sub-agent token usage.
+            </p>
+          ) : null}
+        </>
       ) : null}
 
       {/* The owner supplies family membership and stored totals. Include the
           owner in the key so colliding thread IDs never share read state. */}
       {id !== undefined && source !== undefined ? (
         <ThreadFamilyPricingCard
+          includeLineage
           key={JSON.stringify([familyOwner?.instanceId, source, id])}
           desktopApi={props.desktopApi}
           backend={source}
@@ -408,6 +437,12 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
   );
 }, equalPricingData);
 
+function NativeUsageRow({ micros }: { micros?: number }) {
+  return micros === undefined ? null : (
+    <RailSummaryRow label="Provider-reported native usage" value={formatExactUsd(micros / 1_000_000)} />
+  );
+}
+
 function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay["fallbackEstimate"]> }) {
   const { model, tokens, totalCostMicros } = props.estimate;
   const groups = props.estimate.groupEstimates;
@@ -426,6 +461,7 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
           {totalCostMicros === undefined ? rate ? "Usage cost unavailable" : "Price unavailable" : `${formatTokenUsageMicrosAsUsd(totalCostMicros)}${unpricedGroups > 0 ? "+" : ""} estimated`}
         </span>
       </div>
+      <NativeUsageRow micros={props.estimate.nativeUsageUsdMicros} />
       {groups?.map((group, index) => (
         <RailSummaryRow
           key={index}
@@ -448,9 +484,9 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
       {rate ? (
         <div className="rail-summary-card__section">
           <span className="rail-summary-card__section-title">{rate.displayName} · per 1M tokens</span>
-          <RailSummaryRow label="Uncached input rate" value={formatUnitRate(rate.inputUsdPerMillion)} />
-          <RailSummaryRow label="Cached input rate" value={formatUnitRate(rate.cachedInputUsdPerMillion)} />
-          <RailSummaryRow label="Output rate" value={formatUnitRate(rate.outputUsdPerMillion)} />
+          <RailSummaryRow label="Uncached input rate" value={formatExactUsd(rate.inputUsdPerMillion)} />
+          <RailSummaryRow label="Cached input rate" value={formatExactUsd(rate.cachedInputUsdPerMillion)} />
+          <RailSummaryRow label="Output rate" value={formatExactUsd(rate.outputUsdPerMillion)} />
           <p className="context-empty">List rates are known; a total cost requires token usage.</p>
         </div>
       ) : null}
@@ -465,7 +501,7 @@ function PricingSnapshotCard(props: { estimate: NonNullable<ThreadPricingDisplay
         {groups
           ? "Estimate uses each recorded model and speed at today's list prices."
           : props.estimate.pricingSource === "provider"
-          ? "Codex estimated this usage from its recorded model and speed groups."
+          ? "Codex reported a credit estimate for this thread."
           : props.estimate.localModel
           ? "Estimate assumes all tokens used the current model, declared local with zero token cost."
           : "Estimate assumes all tokens used the current model at today's list prices."}
@@ -1077,9 +1113,10 @@ function formatSummaryEstimates(params: {
 }): string {
   const estimates: string[] = [];
   if (params.displayOptions.usd) {
-    estimates.push(params.roundedCostMicros === undefined
+    const usd = params.roundedCostMicros === undefined
       ? formatMoney(params.summary.totalCostMicros, params.summary.currency)
-      : formatRoundedSummaryMoney(params.roundedCostMicros));
+      : formatRoundedSummaryMoney(params.roundedCostMicros);
+    estimates.push((params.summary.omittedSubAgentCount ?? 0) > 0 ? `${usd}+` : usd);
   }
   if (
     params.displayOptions.codexCredits &&
@@ -1569,6 +1606,8 @@ function PricingUsageActions(props: {
     const rect = trigger.getBoundingClientRect();
     setPosition({
       anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
       x: rect.right - 220,
       y: rect.bottom + 4,
     });
@@ -1614,8 +1653,8 @@ function PricingUsageActions(props: {
 
 
 
-function formatUnitRate(usdPerMillion: number): string {
-  return usdPerMillion.toLocaleString("en-US", {
+function formatExactUsd(usd: number): string {
+  return usd.toLocaleString("en-US", {
     style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 12,
   });
 }

@@ -1,4 +1,48 @@
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
+import { rendererBoundaryTripwire } from "./boundary-tripwire";
 import { loadImageBlob } from "./load-image-blob";
+
+function assertCopyableImageSource(src: string): void {
+  const parsed = parseTranscriptImageUrl(src);
+  switch (parsed.kind) {
+    case "local-file":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return;
+    case "federated":
+      if (parsed.ownerImage) return;
+      rendererBoundaryTripwire.record({
+        kind: "image-protocol-fetch-escape",
+        surface: "renderer",
+        reason: "malformed-protocol-url",
+        detailCode: "federated",
+      });
+      throw new Error("Invalid transcript image URL");
+    case "malformed-protocol":
+      rendererBoundaryTripwire.record({
+        kind: "image-protocol-fetch-escape",
+        surface: "renderer",
+        reason: "malformed-protocol-url",
+        detailCode: "malformed-protocol",
+      });
+      throw new Error("Invalid transcript image URL");
+    case "file":
+      rendererBoundaryTripwire.record({
+        kind: "image-protocol-fetch-escape",
+        surface: "renderer",
+        reason: "malformed-protocol-url",
+        detailCode: "file",
+      });
+      throw new Error("Unsupported transcript image URL");
+    default:
+      assertNever(parsed, "assertCopyableImageSource");
+  }
+}
 
 /** Copy original PNG bytes, never the fitted preview. Other images are
  * rasterized to PNG because the clipboard requires PNG. */
@@ -6,6 +50,7 @@ export async function copyImage(src: string): Promise<void> {
   if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
     throw new Error("Image clipboard is unavailable");
   }
+  assertCopyableImageSource(src);
   let blob = await loadImageBlob(src);
   if (blob.type !== "image/png") {
     blob = blob.type === "image/svg+xml"

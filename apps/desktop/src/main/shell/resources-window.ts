@@ -12,7 +12,7 @@ import {
 import { themedWindowBackgroundColor } from "./native-appearance";
 import { applyWindowSecurityHardening, getRendererEntry, rendererPreloadWebPreferences } from "./window";
 import { registerWindowChannels, WINDOW_KIND_RESOURCES } from "./window-channels";
-import { placementForSourceDisplay, positionWindowForSourceDisplay, type WindowPlacementSource } from "./window-placement";
+import { placementForSourceDisplay, positionWindowForSourceDisplay, sourceWindowForPlacement, type WindowPlacementSource } from "./window-placement";
 
 let resourcesWindow: BrowserWindow | undefined;
 
@@ -70,7 +70,7 @@ export function showResourcesWindow(source: WindowPlacementSource, focus?: Resou
   ]);
 
   loadResourcesRoute(window, focus);
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 }
 
 function loadResourcesRoute(window: BrowserWindow, focus?: ResourceCheckoutsWindowFocus): void {

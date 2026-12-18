@@ -25,7 +25,6 @@ import type {
   AcpRejectedAgentInstance,
 } from "@pwragent/shared/contracts/backend";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
-import type { DesktopUpdateChannel } from "@pwragent/shared/contracts/settings";
 import { resolveActiveAcpInstance } from "./acp-instance-resolver.js";
 import { acpAgentCapabilitiesForRegistryId } from "./acp-agent-capabilities.js";
 import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "./acp-local-strategies.js";
@@ -37,12 +36,18 @@ import {
   type ManagedAntigravityRuntime,
 } from "./antigravity-managed-runtime.js";
 import { rememberAntigravitySelection } from "./antigravity-runtime-retention.js";
-import { resolveBundledGrokCommand } from "./acp-bundled-agent.js";
 import {
-  ensureManagedGrokRuntime,
-  type ManagedGrokCheckMode,
+  isManagedGrokCommand,
+  MANAGED_GROK_ENV,
+  readManagedGrokStatus,
+  type ManagedGrokRuntime,
 } from "./grok-managed-runtime.js";
-import { isPwrAgentSuppliedGrokCommand } from "./grok-build-channel.js";
+import {
+  isManagedOpenCodeCommand,
+  MANAGED_OPENCODE_ENV,
+  readManagedOpenCodeStatus,
+  type ManagedOpenCodeRuntime,
+} from "./opencode-managed-runtime.js";
 import { normalizeAcpLaunchDescriptor } from "./acp-launch-descriptor.js";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import type {
@@ -90,6 +95,12 @@ export type AcpInstanceDiscovery = {
 export type DiscoverAcpAgentInstancesOptions = {
   /** Per-agent (registryId) path preferences (override + picked). */
   preferences?: Record<string, AcpAgentPreference>;
+  /**
+   * Exact absolute executable paths pinned by host policy (e.g. Outpost
+   * `--opencode-bin`). A pinned strategy probes ONLY this path, with no PATH
+   * scan, fallback paths, config override, or managed runtime substitution.
+   */
+  pinnedCommands?: Readonly<Record<string, string>>;
   /** Registry ids to discover. Undefined means all built-in strategies. */
   enabledRegistryIds?: readonly string[];
   /** Env used for PATH enumeration + (default probe) spawns. */
@@ -100,39 +111,26 @@ export type DiscoverAcpAgentInstancesOptions = {
   discover?: (
     options?: LocalAcpDiscoveryOptions,
   ) => Promise<DiscoveredAcpAgentGroup[]>;
-  /** Injectable raw version-output probe used for synthesized bundled instances
-   *  and to distinguish products that share one command name (currently legacy
-   *  Python kimi-cli vs Kimi Code). */
+  /** Injectable raw version-output probe used to distinguish products that
+   *  share one command name (currently legacy Python kimi-cli vs Kimi Code). */
   readVersionOutput?: (
     command: string,
     env: NodeJS.ProcessEnv,
   ) => Promise<string | undefined>;
-  /**
-   * Packaged PwrAgent Grok executable. `undefined` auto-detects it under
-   * Electron resources; `null` disables it (primarily for tests).
-   */
-  bundledGrokCommand?: string | null;
-  /**
-   * Downloaded, checksummed PwrAgent Grok runtime. Callers opt in only when
-   * Grok itself and the managed-build preference are both enabled.
-   */
-  managedGrok?: {
-    channel?: DesktopUpdateChannel;
-    checkMode?: ManagedGrokCheckMode;
-    enabled: boolean;
-    requirePlatformSignature?: boolean;
-  };
+  /** Include the locally installed managed Grok runtime without checking for updates. */
+  useManagedGrok?: boolean;
+  /** Injectable local Grok status reader (tests). */
+  readManagedGrok?: typeof readManagedGrokStatus;
+  /** Include the locally installed managed OpenCode runtime without checking for updates. */
+  useManagedOpenCode?: boolean;
+  /** Injectable local OpenCode status reader (tests). */
+  readManagedOpenCode?: typeof readManagedOpenCodeStatus;
   /** Include the locally installed Antigravity runtime without checking for updates. */
   useManagedAntigravity?: boolean;
   /** Config file whose relative Antigravity override discovery is resolving. */
   antigravitySelectionConfigPath?: string;
   /** Injectable local status reader (tests). */
   readManagedAntigravity?: typeof readManagedAntigravityStatus;
-  /** Injectable managed-runtime resolver (tests). */
-  resolveManagedGrokCommand?: (
-    checkMode: ManagedGrokCheckMode,
-    requirePlatformSignature: boolean,
-  ) => Promise<string | undefined>;
   /**
    * Injectable `PATH` executable lister (tests), forwarded to the kit. The
    * kit's default lister enumerates `env.PATH` *plus* well-known `$HOME` bin
@@ -205,7 +203,7 @@ export async function discoverLocalAcpAgentRecords(
   options?: DiscoverAcpAgentInstancesOptions,
 ): Promise<AcpInstalledAgentRecord[]> {
   const preferences = options?.preferences ?? {};
-  const { groups, managedGrokCommand, bundledGrokCommand, managedAntigravity, now } =
+  const { groups, managedGrok, managedAntigravity, managedOpenCode, now } =
     await discoverAcpGroups(options);
 
   const records: AcpInstalledAgentRecord[] = [];
@@ -264,18 +262,19 @@ export async function discoverLocalAcpAgentRecords(
       args: group.args,
       env: {
         ...group.env,
-        // Equality covers the command this run's check just resolved (and the
-        // injected commands discovery tests supply); the path check covers
-        // every other PwrAgent build the machine holds — an older managed
-        // version an operator pinned, or one left active while a release check
-        // failed. Both are ours, so neither may reach the vendor updater.
         ...(group.strategyId === "grok"
           && (
-            active.command === managedGrokCommand
-            || active.command === bundledGrokCommand
-            || isPwrAgentSuppliedGrokCommand(active.command)
+            active.command === managedGrok?.command
+            || isManagedGrokCommand(active.command)
           )
-          ? { GROK_INSTALLER: "pwragent" }
+          ? MANAGED_GROK_ENV
+          : {}),
+        ...(group.strategyId === "opencode"
+          && (
+            active.command === managedOpenCode?.command
+            || isManagedOpenCodeCommand(active.command)
+          )
+          ? MANAGED_OPENCODE_ENV
           : {}),
         ...(antigravity?.managed ? MANAGED_ANTIGRAVITY_ENV : {}),
       },
@@ -349,20 +348,133 @@ async function resolveAntigravityDiscoverySelection(
 }
 
 async function discoverAcpGroups(options: DiscoverAcpAgentInstancesOptions | undefined) {
-  const strategies = strategiesForEnabledRegistryIds(options?.enabledRegistryIds, options?.fallbackRootDir);
+  const strategies = strategiesForEnabledRegistryIds(
+    options?.enabledRegistryIds,
+    options?.fallbackRootDir,
+    options?.pinnedCommands,
+  );
   const discover = options?.discover ?? discoverLocalAcpAgentInstances;
-  const [discoveredGroups, managedGrokCommand, managedAntigravity] = await Promise.all([
+  const [discoveredGroups, managedGrok, managedAntigravity, managedOpenCode] = await Promise.all([
     discover(kitDiscoveryOptions(options, strategies)),
-    resolveManagedGrokCommand(options, strategies),
+    resolveManagedGrok(options, strategies),
     resolveManagedAntigravity(options, strategies),
+    resolveManagedOpenCode(options, strategies),
   ]);
   const now = options?.now?.() ?? Date.now();
-  const bundledGrokCommand = options?.bundledGrokCommand === undefined
-    ? resolveBundledGrokCommand()
-    : options.bundledGrokCommand;
-  const groups = await withPwrAgentGrok(discoveredGroups, strategies, managedGrokCommand, bundledGrokCommand, now, options);
+  const groups = discoveredGroups.map((group) => ({
+    ...group,
+    instances: [...group.instances],
+  }));
+  if (managedGrok) addManagedGrok(groups, managedGrok, now, options);
   if (managedAntigravity) await addManagedAntigravity(groups, managedAntigravity, now, options);
-  return { groups, managedGrokCommand, bundledGrokCommand, managedAntigravity, now };
+  if (managedOpenCode) addManagedOpenCode(groups, managedOpenCode, now, options);
+  return { groups, managedGrok, managedAntigravity, managedOpenCode, now };
+}
+
+async function resolveManagedOpenCode(
+  options: DiscoverAcpAgentInstancesOptions | undefined,
+  strategies: readonly AcpAgentStrategy[],
+): Promise<ManagedOpenCodeRuntime | undefined> {
+  if (
+    !options?.useManagedOpenCode
+    || options.pinnedCommands?.opencode
+    || !strategies.some((strategy) => strategy.id === "opencode")
+  ) {
+    return undefined;
+  }
+  const readStatus = options.readManagedOpenCode ?? readManagedOpenCodeStatus;
+  const status = await readStatus().catch(() => undefined);
+  return status?.status === "installed" ? status.runtime : undefined;
+}
+
+function addManagedOpenCode(
+  groups: DiscoveredAcpAgentGroup[],
+  runtime: ManagedOpenCodeRuntime,
+  now: number,
+  options: DiscoverAcpAgentInstancesOptions | undefined,
+): void {
+  const instance: AcpAgentInstance = { ...runtime, source: "fallback" };
+  const group = groups.find(({ strategyId }) => strategyId === "opencode");
+  if (group) {
+    const resolvedRuntime = path.resolve(runtime.command);
+    const matchesRuntime = ({ command }: { command: string }) =>
+      command === runtime.command || path.resolve(command) === resolvedRuntime;
+    if ((group.rejectedInstances ?? []).some(matchesRuntime)) return;
+
+    const aliases = group.instances.filter(matchesRuntime);
+    const pickedPath = options?.preferences?.opencode?.selectedPath?.trim();
+    const managed = aliases.find(({ source }) => source === "override")
+      ?? aliases.find(({ command }) => command === pickedPath)
+      ?? aliases[0]
+      ?? instance;
+    const others = group.instances.filter((candidate) => !matchesRuntime(candidate));
+    const firstNonOverride = others.findIndex(({ source }) => source !== "override");
+    others.splice(firstNonOverride === -1 ? others.length : firstNonOverride, 0, managed);
+    group.instances = others;
+    return;
+  }
+  const strategy = strategyById("opencode");
+  if (!strategy) return;
+  groups.push({
+    strategyId: strategy.id,
+    backendId: strategy.backendId,
+    name: strategy.displayName,
+    args: [...strategy.spawn.args],
+    env: { ...strategy.spawn.env },
+    instances: [instance],
+    discoveredAt: now,
+  });
+}
+
+async function resolveManagedGrok(
+  options: DiscoverAcpAgentInstancesOptions | undefined,
+  strategies: readonly AcpAgentStrategy[],
+): Promise<ManagedGrokRuntime | undefined> {
+  if (!options?.useManagedGrok || !strategies.some((strategy) => strategy.id === "grok")) {
+    return undefined;
+  }
+  const readStatus = options.readManagedGrok ?? readManagedGrokStatus;
+  const status = await readStatus().catch(() => undefined);
+  return status?.status === "installed" ? status.runtime : undefined;
+}
+
+function addManagedGrok(
+  groups: DiscoveredAcpAgentGroup[],
+  runtime: ManagedGrokRuntime,
+  now: number,
+  options: DiscoverAcpAgentInstancesOptions | undefined,
+): void {
+  const instance: AcpAgentInstance = { ...runtime, source: "fallback" };
+  const group = groups.find(({ strategyId }) => strategyId === "grok");
+  if (group) {
+    const resolvedRuntime = path.resolve(runtime.command);
+    const matchesRuntime = ({ command }: { command: string }) =>
+      command === runtime.command || path.resolve(command) === resolvedRuntime;
+    if ((group.rejectedInstances ?? []).some(matchesRuntime)) return;
+
+    const aliases = group.instances.filter(matchesRuntime);
+    const pickedPath = options?.preferences?.grok?.selectedPath?.trim();
+    const managed = aliases.find(({ source }) => source === "override")
+      ?? aliases.find(({ command }) => command === pickedPath)
+      ?? aliases[0]
+      ?? instance;
+    const others = group.instances.filter((candidate) => !matchesRuntime(candidate));
+    const firstNonOverride = others.findIndex(({ source }) => source !== "override");
+    others.splice(firstNonOverride === -1 ? others.length : firstNonOverride, 0, managed);
+    group.instances = others;
+    return;
+  }
+  const strategy = strategyById("grok");
+  if (!strategy) return;
+  groups.push({
+    strategyId: strategy.id,
+    backendId: strategy.backendId,
+    name: strategy.displayName,
+    args: [...strategy.spawn.args],
+    env: { ...strategy.spawn.env },
+    instances: [instance],
+    discoveredAt: now,
+  });
 }
 
 async function resolveManagedAntigravity(
@@ -612,7 +724,7 @@ function rejectedAcpCandidateMessage(
   const command = rejected?.command ?? "The detected executable";
   switch (rejected?.reason) {
     case "probe-timed-out":
-      return `${command} was found, but its ACP verification timed out. Refresh to try again.`;
+      return `${command} was found, but its ACP verification timed out. Select Check again in Setup to try again.`;
     case "version-probe-failed":
       return `${command} was found, but its version check failed.`;
     case "acp-help-mismatch":
@@ -639,24 +751,39 @@ function kitDiscoveryOptions(
       overrides[registryId] = override;
     }
   }
+  for (const [registryId, pinned] of Object.entries(options?.pinnedCommands ?? {})) {
+    const trimmed = pinned.trim();
+    if (trimmed) {
+      overrides[registryId] = trimmed;
+    }
+  }
+  const allStrategiesPinned =
+    strategies.length > 0
+    && strategies.every((strategy) => Boolean(options?.pinnedCommands?.[strategy.id]?.trim()));
   return {
     strategies: pathProbeRootDir === undefined
       ? strategies
-      : strategies.map((strategy) => ({
-          ...strategy,
-          discoveryProbe: {
-            ...strategy.discoveryProbe,
-            // An absolute command bypasses the kit's PATH lister and prevents
-            // Windows from resolving a bare command from the working directory.
-            command: path.resolve(pathProbeRootDir, strategy.discoveryProbe.command),
-          },
-        })),
+      : strategies.map((strategy) =>
+          options?.pinnedCommands?.[strategy.id]?.trim()
+            ? strategy
+            : {
+                ...strategy,
+                discoveryProbe: {
+                  ...strategy.discoveryProbe,
+                  // An absolute command bypasses the kit's PATH lister and prevents
+                  // Windows from resolving a bare command from the working directory.
+                  command: path.resolve(pathProbeRootDir, strategy.discoveryProbe.command),
+                },
+              },
+        ),
     ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
     ...(options?.env ? { env: options.env } : {}),
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.listExecutables
       ? { listExecutables: options.listExecutables }
-      : {}),
+      : allStrategiesPinned
+        ? { listExecutables: () => [] }
+        : {}),
     includeRejectedCandidates: true,
   };
 }
@@ -664,17 +791,33 @@ function kitDiscoveryOptions(
 function strategiesForEnabledRegistryIds(
   enabledRegistryIds: readonly string[] | undefined,
   fallbackRootDir: string | undefined,
+  pinnedCommands?: Readonly<Record<string, string>>,
 ): readonly AcpAgentStrategy[] {
   let strategies = ACP_DISCOVERY_STRATEGIES;
   if (enabledRegistryIds !== undefined) {
     const enabled = new Set(enabledRegistryIds);
     strategies = strategies.filter((strategy) => enabled.has(strategy.id));
   }
-  return fallbackRootDir === undefined
-    ? strategies
-    : strategies.map((strategy) =>
-        withRebasedFallbackCommands(strategy, fallbackRootDir),
-      );
+  return strategies.map((strategy) => {
+    const pinned = pinnedCommands?.[strategy.id]?.trim();
+    if (pinned) {
+      return {
+        ...strategy,
+        discoveryProbe: {
+          ...strategy.discoveryProbe,
+          command: pinned,
+          fallbackCommands: [],
+        },
+        spawn: {
+          ...strategy.spawn,
+          command: pinned,
+        },
+      };
+    }
+    return fallbackRootDir === undefined
+      ? strategy
+      : withRebasedFallbackCommands(strategy, fallbackRootDir);
+  });
 }
 
 /**
@@ -704,130 +847,4 @@ function withRebasedFallbackCommands(
       ),
     },
   };
-}
-
-async function resolveManagedGrokCommand(
-  options: DiscoverAcpAgentInstancesOptions | undefined,
-  enabledStrategies: readonly AcpAgentStrategy[] | undefined,
-): Promise<string | undefined> {
-  if (
-    options?.managedGrok?.enabled !== true
-    || !(enabledStrategies ?? ACP_DISCOVERY_STRATEGIES).some(
-      (strategy) => strategy.id === "grok",
-    )
-  ) {
-    return undefined;
-  }
-  const checkMode = options.managedGrok.checkMode ?? "ttl";
-  if (options.resolveManagedGrokCommand) {
-    return await options.resolveManagedGrokCommand(
-      checkMode,
-      options.managedGrok.requirePlatformSignature === true,
-    );
-  }
-  return (await ensureManagedGrokRuntime({
-    ...(options.managedGrok.channel
-      ? { channel: options.managedGrok.channel }
-      : {}),
-    checkMode,
-    requirePlatformSignature:
-      options.managedGrok.requirePlatformSignature === true,
-  }))?.command;
-}
-
-async function withPwrAgentGrok(
-  discoveredGroups: readonly DiscoveredAcpAgentGroup[],
-  enabledStrategies: readonly AcpAgentStrategy[] | undefined,
-  managedGrokCommand: string | undefined,
-  bundledGrokCommand: string | null | undefined,
-  discoveredAt: number,
-  options: DiscoverAcpAgentInstancesOptions | undefined,
-): Promise<DiscoveredAcpAgentGroup[]> {
-  const groups = discoveredGroups.map((group) => ({
-    ...group,
-    instances: [...group.instances],
-  }));
-  if (!managedGrokCommand && !bundledGrokCommand) {
-    return groups;
-  }
-
-  const grokStrategy = (enabledStrategies ?? ACP_DISCOVERY_STRATEGIES).find(
-    (strategy) => strategy.id === "grok",
-  );
-  if (!grokStrategy) {
-    return groups;
-  }
-
-  const grokGroup = groups.find((group) => group.strategyId === "grok");
-  const managedInstance = managedGrokCommand
-    && !grokGroup?.instances.some(
-      (instance) => instance.command === managedGrokCommand,
-    )
-      ? await probePwrAgentGrokInstance(managedGrokCommand, options)
-      : undefined;
-  const bundledInstance = bundledGrokCommand
-    && bundledGrokCommand !== managedGrokCommand
-    && !grokGroup?.instances.some(
-      (instance) => instance.command === bundledGrokCommand,
-    )
-      ? await probePwrAgentGrokInstance(bundledGrokCommand, options)
-      : undefined;
-  if (grokGroup) {
-    if (managedInstance) {
-      const firstNonOverride = grokGroup.instances.findIndex(
-        (instance) => instance.source !== "override",
-      );
-      grokGroup.instances.splice(
-        firstNonOverride === -1 ? grokGroup.instances.length : firstNonOverride,
-        0,
-        managedInstance,
-      );
-    }
-    if (bundledInstance) {
-      grokGroup.instances.push(bundledInstance);
-    }
-    return groups;
-  }
-
-  groups.push({
-    strategyId: grokStrategy.id,
-    backendId: grokStrategy.backendId,
-    name: grokStrategy.displayName,
-    args: [...grokStrategy.spawn.args],
-    env: { ...grokStrategy.spawn.env },
-    instances: [managedInstance, bundledInstance].filter(
-      (instance): instance is AcpAgentInstance => instance !== undefined,
-    ),
-    discoveredAt,
-  });
-  return groups;
-}
-
-async function probePwrAgentGrokInstance(
-  command: string,
-  options: DiscoverAcpAgentInstancesOptions | undefined,
-): Promise<AcpAgentInstance> {
-  const env = buildPwrAgentChildProcessEnv(options?.env ?? process.env);
-  const readVersionOutput = options?.readVersionOutput ?? defaultReadVersionOutput;
-  let version: string | undefined;
-  try {
-    version = parseCliVersion(await readVersionOutput(command, env));
-  } catch {
-    // The bundle path is a trusted packaged fallback. If an install/update race
-    // makes the version probe fail, retain the instance so launch can surface
-    // the concrete error instead of silently hiding Grok from discovery.
-  }
-  return {
-    command,
-    source: "fallback",
-    ...(version !== undefined ? { version } : {}),
-  };
-}
-
-function parseCliVersion(output: string | undefined): string | undefined {
-  const trimmed = output?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed.match(/\d+\.\d+\.\d+(?:[-+][\w.-]+)?/)?.[0] ?? trimmed;
 }

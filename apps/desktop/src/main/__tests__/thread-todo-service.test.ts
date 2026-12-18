@@ -14,6 +14,7 @@ import {
   ThreadTodoService,
   type ThreadTodoActionRunners,
 } from "../thread-todos/thread-todo-service";
+import { raiseFactoryRunNotice } from "../factory/factory-run-notice";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -29,6 +30,77 @@ describe("ThreadTodoService", () => {
   let ids: number;
   let events: ThreadTodosChangedEvent[];
   let previousMetrics: string | undefined;
+
+  it("only a viewer holding the reviewed revision can complete a cross-instance start", async () => {
+    const service = createService();
+    const input = { key: "proposal", title: "Proposal", action: { type: "start_thread" as const, prompt: "Inspect" } };
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input });
+    const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer" };
+    await expect(service.claimViewerStart({ ...request, seenPrompt: "old" }, async () => [])).rejects.toThrow(/changed/);
+    const { token } = await service.claimViewerStart(request, async () => []);
+    expect(token).toBeTruthy();
+    await expect(service.claimViewerStart(request, async () => [])).rejects.toThrow(/running/);
+    expect(() => service.add({ ...THREAD, input })).toThrow(/running/);
+    const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer" };
+    const finish = { id: todo.id, phase: "complete" as const, token, started };
+    expect(() => service.completeViewerStart({ ...finish, token: "wrong" })).toThrow();
+    expect(service.completeViewerStart(finish).todo).toMatchObject({ ...THREAD, status: "done", startedThread: started });
+    const count = events.length;
+    expect(service.completeViewerStart(finish).todo.startedThread).toEqual(started);
+    expect(events).toHaveLength(count);
+  });
+
+  it("accepts late completion but never a second launch after the edit lock expires", async () => {
+    vi.useFakeTimers();
+    try {
+      const service = createService();
+      const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+        title: "Inspect", action: { type: "start_thread", prompt: "Inspect" },
+      } });
+      const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer" };
+      const { token } = await service.claimViewerStart(request, async () => []);
+      vi.advanceTimersByTime(16 * 60_000);
+      await expect(service.claimViewerStart(request, async () => [])).rejects.toThrow(/unconfirmed/);
+      const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer" };
+      expect(service.completeViewerStart({ id: todo.id, phase: "complete", token, started }).todo.status).toBe("done");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("carries the owner's repository, reviewed access, steps and fallback through a viewer start", async () => {
+    const started = { backend: "codex" as const, threadId: "new", instanceId: "viewer", notice: "Used existing checkout." };
+    const launch = vi.fn(async () => started);
+    const service = createService({ mergePullRequest: vi.fn(), startThread: vi.fn(), startThreadOnInstance: launch });
+    service.setDispatchSettingsReader(async () => ({ thread: { backend: "codex" }, threadExecutionMode: "auto" }));
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+      title: "Inspect", items: ["Check build"], prerequisites: ["Approve"],
+      action: { type: "start_thread", prompt: "Inspect" },
+    } });
+    const request = { id: todo.id, phase: "claim" as const, seenPrompt: "Inspect", startOnInstanceId: "viewer",
+      allowOpenItems: true, seenSourceExecutionMode: "auto" as const,
+      modelSettings: { backend: "codex" as const, model: "fixture", reasoningEffort: "high" } };
+    const repositoryKey = "github.com/northwind/aster";
+    const projects = async () => [{ ...AGENT, kind: "directory" as const, repositoryKey }];
+    const claim = await service.claimViewerStart(request, projects);
+    await service.startReviewedProposal(claim.todo, request);
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({
+      project: expect.objectContaining({ repositoryKey }), sourceExecutionMode: "auto",
+      plan: { title: "Inspect", items: ["Check build"] },
+    }));
+    const finish = { id: todo.id, phase: "complete" as const, token: claim.token, started };
+    expect(service.completeViewerStart(finish).todo.result).toContain(started.notice);
+  });
+
+  it("rejects inherited access that changed after review", async () => {
+    const service = createService();
+    service.setDispatchSettingsReader(async () => ({ thread: { backend: "codex" }, threadExecutionMode: "full-access" }));
+    const { todo } = service.add({ ...THREAD, sourceProject: AGENT, input: {
+      title: "Inspect", action: { type: "start_thread", prompt: "Inspect" },
+    } });
+    await expect(service.claimViewerStart({ id: todo.id, phase: "claim", seenPrompt: "Inspect",
+      startOnInstanceId: "viewer", seenSourceExecutionMode: "auto" }, async () => [])).rejects.toThrow(/changed/);
+  });
 
   const createService = (runners?: ThreadTodoActionRunners): ThreadTodoService =>
     new ThreadTodoService({
@@ -55,6 +127,32 @@ describe("ThreadTodoService", () => {
     if (previousMetrics === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
     else process.env[SQLITE_WRITE_METRICS_ENV] = previousMetrics;
     removeTempStateDbDir(tempDir);
+  });
+
+  it("publishes one project card per Factory merge or revert", async () => {
+    const todos = createService();
+    const run = { id: "run", repository: "org/repo", projectKey: "directory:/repo", threads: { builder: "pwragent://thread/thread-a?backend=claude" } };
+    const { writes } = await measureSqliteWrites(() => {
+      for (const key of ["merged", "reverted"]) {
+        const source = key === "merged" ? run : { ...run, threads: {} };
+        for (let delivery = 0; delivery < 2; delivery += 1) {
+          expect(raiseFactoryRunNotice(todos, source, { key, title: key, detail: "org/repo#42" })).toBe(true);
+        }
+      }
+    });
+    expect(todos.list({ backend: "claude", threadId: "thread-a" }).map((row) => row.key).sort()).toEqual(["merged"]);
+    expect(todos.list().find((row) => row.key === "reverted")).toMatchObject({ ownerKind: "project", sourceProject: { key: run.projectKey } });
+    expect(events).toHaveLength(2);
+    expectSqliteWriteBudget({ scenario: "factory-operator-notices", writes,
+      note: "One to-do insert per merge or revert notice, with its existing queue change event." });
+  });
+
+  it("routes a Factory event to the project when its recorded thread is unavailable", () => {
+    const todos = createService();
+    const source = { id: "run", repository: "org/repo", projectKey: "directory:/repo",
+      threads: { builder: "pwragent://thread/archived?backend=claude" } };
+    raiseFactoryRunNotice(todos, source, { key: "merged-archived", title: "Merged", detail: "#42" }, undefined, () => false);
+    expect(todos.list()[0]).toMatchObject({ ownerKind: "project", sourceProject: { key: source.projectKey } });
   });
 
   it("adds, lists newest first, and survives a reopen", () => {
@@ -354,6 +452,48 @@ describe("ThreadTodoService", () => {
         messageTarget: { backend: "codex", threadId: "thread-b" },
       })).resolves.toMatchObject({ status: "done" });
     });
+  });
+
+  it.each([true, false])("keeps a Director proposal after the call and requires the displayed access (local: %s)", async (isLocal) => {
+    const start = vi.fn(async () => ({ backend: "codex" as const, threadId: "started" }));
+    const startOnPeer = vi.fn(async () => ({ backend: "codex" as const, threadId: "remote-started", instanceId: "machine" }));
+    const runners = { mergePullRequest: vi.fn(), startThread: start, startThreadOnInstance: startOnPeer };
+    const service = createService(runners);
+    const { result, writes } = await measureSqliteWrites(() => service.addDirectorAccessProposal({
+      project: SNAP,
+      destination: { instanceId: "machine", instanceLabel: "Studio", isLocal },
+      input: { title: "Run the spoken task" },
+      action: { type: "start_thread", prompt: "Run the spoken task with access.", executionMode: "full-access" },
+    }));
+    expectSqliteWriteBudget({
+      scenario: "director-access-proposal-create",
+      writes,
+      note: "One commit per Director access proposal. The card is owned by its named project and remains available after the call.",
+    });
+    const { todo } = result;
+    const reopened = createService(runners);
+    expect(reopened.list({ status: "open" })).toContainEqual(expect.objectContaining({
+      id: todo.id, ownerKind: "project", targetProject: SNAP,
+    }));
+    expect(reopened.list({ backend: "codex", threadId: "private-worker", status: "open" })).toEqual([]);
+    await expect(reopened.runAction(todo.id)).rejects.toThrow("access changed");
+    await expect(reopened.runAction(todo.id, {
+      seenExecutionMode: "full-access",
+      startOnInstanceId: "wrong-machine",
+    })).rejects.toThrow("named project and machine");
+    await expect(reopened.runAction(todo.id, {
+      messageTarget: { backend: "codex", threadId: "unrelated" },
+    })).rejects.toThrow("named project and machine");
+    expect(start).not.toHaveBeenCalled();
+    expect(startOnPeer).not.toHaveBeenCalled();
+    await expect(reopened.runAction(todo.id, { seenExecutionMode: "full-access" }))
+      .resolves.toMatchObject({ status: "done" });
+    expect(isLocal ? startOnPeer : start).not.toHaveBeenCalled();
+    expect(isLocal ? start : startOnPeer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      project: SNAP, crossProject: true,
+      action: expect.objectContaining({ prompt: "Run the spoken task with access.", executionMode: "full-access" }),
+      ...(isLocal ? { placement: "top_level" } : { instanceId: "machine" }),
+    }));
   });
 
   it("starts a handoff on a peer and names the peer in the result", async () => {
@@ -1259,5 +1399,59 @@ describe("ThreadTodoService", () => {
       });
       expect(service.list({ ...CHILD, status: "open" })).toHaveLength(1);
     });
+  });
+
+  it("persists and updates expectedHeadSha, commitTitle, and commitMessage on merge_pull_request cards in place", async () => {
+    const mergePullRequest = vi.fn(async () => ({ summary: "Merged #42" }));
+    const service = createService({ mergePullRequest, startThread: vi.fn() });
+    const sha1 = "a".repeat(40);
+    const sha2 = "b".repeat(40);
+    const first = service.add({
+      ...THREAD,
+      input: {
+        key: "forge-merge:github:fixture/project#42",
+        title: "Merge #42",
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://github.com/fixture/project/pull/42",
+          expectedHeadSha: sha1,
+          commitTitle: "fix: initial title",
+        },
+      },
+    });
+    expect(first.created).toBe(true);
+    const second = service.add({
+      ...THREAD,
+      input: {
+        key: "forge-merge:github:fixture/project#42",
+        title: "Merge #42",
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://github.com/fixture/project/pull/42",
+          expectedHeadSha: sha2,
+          commitTitle: "fix: updated title",
+          commitMessage: "Detailed body",
+        },
+      },
+    });
+    expect(second.created).toBe(false);
+    expect(second.todo.id).toBe(first.todo.id);
+    // Reload from SQLite to confirm round-trip preserves all merge action fields.
+    const reloaded = service.get(first.todo.id);
+    expect(reloaded?.action).toEqual({
+      type: "merge_pull_request",
+      pullRequest: "https://github.com/fixture/project/pull/42",
+      expectedHeadSha: sha2,
+      commitTitle: "fix: updated title",
+      commitMessage: "Detailed body",
+    });
+    await service.runAction(first.todo.id, { mergeMethod: "squash" });
+    expect(mergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
+      pullRequest: "https://github.com/fixture/project/pull/42",
+      method: "squash",
+      expectedHeadSha: sha2,
+      commitTitle: "fix: updated title",
+      commitMessage: "Detailed body",
+    }));
   });
 });

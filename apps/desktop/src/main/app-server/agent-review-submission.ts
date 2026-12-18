@@ -6,6 +6,7 @@ import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { isReviewFixPromptText } from "../../shared/review-fix-prompts";
 import { normalizeWorkspacePath } from "./review-workspace-guard";
 
@@ -14,11 +15,9 @@ export function isOperatorReviewInput(source?: TurnInputSource): boolean {
 }
 
 /**
- * True when a turn was started to settle findings from an existing review:
- * automatic review Auto-fix, a review card's Auto-fix / Fix / Fix now control,
- * or an older Federation viewer sending the canonical review-fix prompt.
- * Review-fix turns must never reset the agent review allowance or schedule
- * another review via `start_review`.
+ * Review-fix turns and merge-conflict repair turns cannot schedule an agent
+ * review. Older Federation viewers can still identify a review fix by the
+ * canonical prompt.
  */
 export function isReviewFixTurnInput(params: {
   reviewFix?: boolean;
@@ -26,6 +25,7 @@ export function isReviewFixTurnInput(params: {
   input?: readonly AppServerTurnInputItem[];
 }): boolean {
   if (params.reviewFix === true || params.messageOrigin?.reviewAutoFix !== undefined) return true;
+  if (params.messageOrigin?.prAutomation?.eventKinds?.includes("merge-conflict")) return true;
   if (!params.input) return false;
   return params.input.some(
     (item) => item.type === "text" && typeof item.text === "string" && isReviewFixPromptText(item.text),
@@ -56,6 +56,91 @@ function immutableReviewDiff({ target, cwd }: StartReviewRequest): string | unde
     }
   }
   return undefined;
+}
+
+const FULL_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+const COMMIT_PREFIX_SHA_RE = /^[a-f0-9]{7,64}$/i;
+
+function commitMatchesRecordedSha(recorded: string | undefined, target: string, allowPrefix: boolean): boolean {
+  if (!recorded) return false;
+  const normalizedRecorded = recorded.toLowerCase();
+  const normalizedTarget = target.toLowerCase();
+  if (normalizedRecorded === normalizedTarget) return true;
+  return allowPrefix && normalizedTarget.length < normalizedRecorded.length && normalizedRecorded.startsWith(normalizedTarget);
+}
+
+function pullRequestMatches(
+  candidate: { provider: string; org: string; repo: string; number: number },
+  target: { provider: string; org: string; repo: string; number: number },
+): boolean {
+  return candidate.provider.toLowerCase() === target.provider.toLowerCase()
+    && candidate.org.toLowerCase() === target.org.toLowerCase()
+    && candidate.repo.toLowerCase() === target.repo.toLowerCase()
+    && candidate.number === target.number;
+}
+
+function reviewCoversCommit(
+  review: Pick<ThreadReview, "status" | "couldNotRun" | "context" | "fixedThroughCommit">,
+  sha: string,
+  allowPrefix: boolean,
+  pullRequest?: { provider: string; org: string; repo: string; number: number },
+): boolean {
+  if (review.couldNotRun || review.status === "dismissed") return false;
+  const snapshots = review.context?.pullRequestSnapshots;
+  if (snapshots?.length) {
+    const matchedSnapshot = snapshots.some((snapshot) =>
+      (!pullRequest || pullRequestMatches(snapshot.pullRequest, pullRequest))
+      && commitMatchesRecordedSha(snapshot.headCommit, sha, allowPrefix),
+    );
+    if (matchedSnapshot) return true;
+  }
+  if (pullRequest) {
+    const named = review.context?.pullRequests?.length
+      ? review.context.pullRequests
+      : review.context?.pullRequest ? [review.context.pullRequest] : [];
+    if (named.length > 0 && !named.some((candidate) => pullRequestMatches(candidate, pullRequest))) {
+      return false;
+    }
+  }
+  if (commitMatchesRecordedSha(review.context?.headCommit, sha, allowPrefix)) return true;
+  if (review.status === "handled" && commitMatchesRecordedSha(review.fixedThroughCommit, sha, allowPrefix)) return true;
+  return false;
+}
+
+/**
+ * True when recorded thread reviews already cover the authoritative commit or
+ * pull request snapshot head(s) being requested, either because that commit
+ * was already reviewed (including inside `context.pullRequestSnapshots` for a
+ * combined multi-PR review) or because it is the `fixedThroughCommit` of a
+ * handled review.
+ */
+export function isTargetCoveredByRecordedReviews(
+  request: Pick<StartReviewRequest, "target">,
+  reviews: readonly Pick<ThreadReview, "status" | "couldNotRun" | "context" | "fixedThroughCommit">[],
+): boolean {
+  if (reviews.length === 0) return false;
+  if (request.target.type === "commit") {
+    const sha = request.target.sha.trim();
+    if (!COMMIT_PREFIX_SHA_RE.test(sha)) return false;
+    return reviews.some((review) => reviewCoversCommit(review, sha, true));
+  }
+  if (request.target.type === "pullRequest") {
+    const snapshot = request.target.snapshot;
+    if (!snapshot || !FULL_SHA_RE.test(snapshot.headCommit)) return false;
+    return reviews.some((review) => reviewCoversCommit(review, snapshot.headCommit, false, snapshot.pullRequest));
+  }
+  if (request.target.type === "pullRequests") {
+    if (request.target.pullRequests.length === 0) return false;
+    return request.target.pullRequests.every((member) => {
+      const snapshot = member.snapshot;
+      return Boolean(
+        snapshot
+        && FULL_SHA_RE.test(snapshot.headCommit)
+        && reviews.some((review) => reviewCoversCommit(review, snapshot.headCommit, false, snapshot.pullRequest)),
+      );
+    });
+  }
+  return false;
 }
 
 /** A persisted receipt identifies the diff without retaining prompt or path text. */

@@ -197,7 +197,8 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
   findActivePendingIntentsForRequest(params: {
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<Records["pendingIntent"][]>;
 
@@ -217,6 +218,13 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
   }): Promise<string[]>;
+
+  deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: Records["binding"]["backend"];
+      threadId: Records["binding"]["threadId"];
+    }>,
+  ): Promise<string[]>;
 
   cleanupExpiredPendingIntents(options?: {
     now?: number;
@@ -256,8 +264,11 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     actorId: string;
     channel: Records["channel"];
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<Records["callbackHandle"] | undefined>;
+
+  consumeCallbackNonce(id: string, nonce: string): Promise<boolean>;
 
   deleteCallbackHandle(id: string): Promise<void>;
 
@@ -331,6 +342,7 @@ export type MessagingStoreLike<Records extends MessagingStorageRecords> = Pick<
   | "deletePendingIntent"
   | "deletePendingIntentsForChannel"
   | "deletePendingIntentsForThread"
+  | "deletePendingIntentsForThreads"
   | "cleanupExpiredPendingIntents"
   | "upsertBrowseSession"
   | "getBrowseSession"
@@ -340,6 +352,7 @@ export type MessagingStoreLike<Records extends MessagingStorageRecords> = Pick<
   | "upsertCallbackHandle"
   | "getCallbackHandle"
   | "resolveCallbackHandle"
+  | "consumeCallbackNonce"
   | "deleteCallbackHandle"
   | "deleteCallbackHandlesForBinding"
   | "cleanupExpiredCallbackHandles"

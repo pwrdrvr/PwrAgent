@@ -1,4 +1,5 @@
 {
+  "restored-agent-replacement": {"commits": 1, "note": "One replacement of a previously checkpointed queue entry before dispatch", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "local-receipt-publication": {
     "commits": 0,
     "note": "Actual local dynamic tool replacement and cancellation; correspondence uses the existing sidecar journal; setup excluded",

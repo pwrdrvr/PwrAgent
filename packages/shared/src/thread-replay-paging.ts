@@ -3,6 +3,7 @@ import type {
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadReplay,
+  AppServerThreadTurnMetadata,
 } from "./contracts/normalized-app-server";
 
 /**
@@ -22,6 +23,67 @@ export type ThreadReplayPageHooks = {
   /** Called when `before` names no entry in this replay. */
   onUnresolvedCursor?: () => void;
 };
+
+type ReplayPagingIndex = {
+  indexById: Map<string, number>;
+  firstTurnlessIndex: number;
+  firstIndexByTurnId: Map<string, number>;
+  turnStartIndexes?: number[];
+};
+
+const replayPagingIndexes = new WeakMap<AppServerThreadEntry[], ReplayPagingIndex>();
+
+function getReplayPagingIndex(entries: AppServerThreadEntry[]): ReplayPagingIndex {
+  const cached = replayPagingIndexes.get(entries);
+  if (cached) {
+    return cached;
+  }
+  const indexById = new Map<string, number>();
+  const firstIndexByTurnId = new Map<string, number>();
+  let firstTurnlessIndex = -1;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (!indexById.has(entry.id)) {
+      indexById.set(entry.id, index);
+    }
+    const turnId = entry.turn?.id;
+    if (!turnId) {
+      if (firstTurnlessIndex === -1) {
+        firstTurnlessIndex = index;
+      }
+    } else if (!firstIndexByTurnId.has(turnId)) {
+      firstIndexByTurnId.set(turnId, index);
+    }
+  }
+  const built: ReplayPagingIndex = {
+    indexById,
+    firstTurnlessIndex,
+    firstIndexByTurnId,
+  };
+  replayPagingIndexes.set(entries, built);
+  return built;
+}
+
+/** Find the first whole turn on the newer side of an entry cursor. */
+export function nextThreadReplayTurn(replay: AppServerThreadReplay, before: string): AppServerThreadTurnMetadata | undefined {
+  const index = getReplayPagingIndex(replay.entries);
+  const cursor = index.indexById.get(before);
+  if (cursor === undefined) return undefined;
+  const atCursor = replay.entries[cursor]?.turn;
+  if (atCursor && index.firstIndexByTurnId.get(atCursor.id) === cursor) return atCursor;
+  // Some older replays paginate by entry, which can cut a turn in two or
+  // name a turnless entry. Reuse the same sorted starts for those cursors.
+  const starts = index.turnStartIndexes ??= [...index.firstIndexByTurnId.values()];
+  let low = 0;
+  let high = starts.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (starts[middle]! < cursor) low = middle + 1;
+    else high = middle;
+  }
+  const following = starts[low];
+  return following === undefined ? undefined : replay.entries[following]?.turn;
+}
 
 export function pageThreadReplay(
   replay: AppServerThreadReplay,
@@ -46,13 +108,15 @@ export function pageThreadReplay(
     return replay;
   }
 
+  const pagingIndex = getReplayPagingIndex(replay.entries);
+
   // Presence, not truthiness: an empty-string cursor is a cursor that resolves
   // to nothing, and reading it as "no cursor" would hand the newest page to a
   // caller asking for older history — the failure the guard below exists to
   // prevent. Federation casts a peer's params straight to this request shape,
   // so the value is not ours to trust.
   const beforeIndex = options.before !== undefined
-    ? replay.entries.findIndex((entry) => entry.id === options.before)
+    ? (pagingIndex.indexById.get(options.before) ?? -1)
     : replay.entries.length;
   if (beforeIndex < 0) {
     // The cursor names an entry this replay does not contain, so no page can
@@ -80,7 +144,7 @@ export function pageThreadReplay(
     options.limit === undefined ? undefined : Math.max(0, Math.floor(options.limit));
   const startIndex = limit === undefined
     ? 0
-    : findTurnPageStartIndex(replay.entries, beforeIndex, limit);
+    : findTurnPageStartIndex(replay.entries, beforeIndex, limit, pagingIndex);
   const entries = replay.entries.slice(startIndex, beforeIndex);
   return replayWithEntries(
     replay,
@@ -93,6 +157,7 @@ function findTurnPageStartIndex(
   entries: AppServerThreadEntry[],
   endIndex: number,
   limit: number,
+  pagingIndex: ReplayPagingIndex,
 ): number {
   if (limit === 0) {
     return endIndex;
@@ -102,10 +167,8 @@ function findTurnPageStartIndex(
   // only part of a logical turn. Mixing both paging strategies can then split
   // that turn or turn a bounded request into the entire replay, so preserve
   // entry-count paging unless every entry in scope has a turn ID.
-  for (let index = 0; index < endIndex; index += 1) {
-    if (!entries[index]?.turn?.id) {
-      return Math.max(0, endIndex - limit);
-    }
+  if (pagingIndex.firstTurnlessIndex !== -1 && pagingIndex.firstTurnlessIndex < endIndex) {
+    return Math.max(0, endIndex - limit);
   }
 
   const turnIds = new Set<string>();
@@ -130,10 +193,10 @@ function findTurnPageStartIndex(
     return 0;
   }
 
-  const firstTurnEntryIndex = entries.findIndex(
-    (entry, index) => index < endIndex && entry.turn?.id === oldestRetainedTurnId,
-  );
-  return firstTurnEntryIndex >= 0 ? firstTurnEntryIndex : 0;
+  const firstTurnEntryIndex = pagingIndex.firstIndexByTurnId.get(oldestRetainedTurnId);
+  return firstTurnEntryIndex !== undefined && firstTurnEntryIndex < endIndex
+    ? firstTurnEntryIndex
+    : 0;
 }
 
 /**
@@ -268,6 +331,7 @@ function trimReplayWithinByteBudget(
   let paginationBytes = measureJsonBytes(pagination);
   let replayBytesWithoutPagination = measureJsonBytes(empty) - paginationBytes;
   const messageRoles = new Set<AppServerThreadMessage["role"]>();
+  const lastProviderIndex = entries.findLastIndex(isCursorEntry);
   let start = entries.length;
   let fittedPagination = pagination;
   for (let index = entries.length - 1; index > 0; index -= 1) {
@@ -297,10 +361,29 @@ function trimReplayWithinByteBudget(
       fittedPagination = pagination;
     }
   }
-  if (start < entries.length) {
+  if (start < entries.length && (lastProviderIndex < 0 || start <= lastProviderIndex)) {
     return replayWithEntries(replay, entries.slice(start), fittedPagination);
   }
 
+  // A trailing overlay cannot name a continuation. Try compacting the
+  // anchored suffix before falling back to its provider row alone.
+  const anchor = entries[lastProviderIndex];
+  const hasPreviousPage = replay.pagination.hasPreviousPage
+    || (anchor ? lastProviderIndex > 0 : entries.length > 1);
+  if (anchor && lastProviderIndex < entries.length - 1) {
+    const pagination = mintEntryCursorPagination([anchor], hasPreviousPage);
+    const compacted = compactReplayWithinByteBudget({
+      replay: replayWithEntries(replay, entries.slice(lastProviderIndex), pagination),
+      maxBytes,
+      measureJsonBytes,
+    });
+    if (compacted.entries.length) return compacted;
+    const anchored = replayWithEntries(replay, [anchor], pagination);
+    if (measureJsonBytes(anchored) <= maxBytes) return anchored;
+    const compactAnchor = replayWithEntries(replay, [compactOversizedEntry(anchor)], pagination);
+    if (measureJsonBytes(compactAnchor) <= maxBytes) return compactAnchor;
+    if (start < entries.length) return replayWithEntries(replay, entries.slice(start), fittedPagination);
+  }
   const oversizedEntry = entries[entries.length - 1]!;
   const candidate = replayWithEntries(
     replay,
@@ -308,7 +391,7 @@ function trimReplayWithinByteBudget(
     // Compaction rewrites activity summaries that can identify overlay rows.
     mintEntryCursorPagination(
       [oversizedEntry],
-      replay.pagination.hasPreviousPage || entries.length > 1,
+      hasPreviousPage,
       isCursorEntry,
     ),
   );
@@ -384,6 +467,9 @@ function compactOversizedEntry(entry: AppServerThreadEntry): AppServerThreadEntr
         id: entry.id,
         role: entry.role,
         text: FEDERATION_OMITTED_ENTRY_TEXT,
+        ...(entry.origin?.systemReason === "thread-correspondence" ? {
+          origin: { kind: "pwragent", systemReason: "thread-correspondence" },
+        } : {}),
         ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
         ...(entry.phase ? { phase: entry.phase } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
@@ -413,6 +499,16 @@ function compactOversizedEntry(entry: AppServerThreadEntry): AppServerThreadEntr
         type: "review",
         id: entry.id,
         review: FEDERATION_OMITTED_ENTRY_TEXT,
+        ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
+        ...(entry.status ? { status: entry.status } : {}),
+        ...(entry.turn ? { turn: entry.turn } : {}),
+      };
+    case "reasoning":
+      return {
+        type: "reasoning",
+        id: entry.id,
+        summary: [FEDERATION_OMITTED_ENTRY_TEXT],
+        content: [],
         ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
         ...(entry.status ? { status: entry.status } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),

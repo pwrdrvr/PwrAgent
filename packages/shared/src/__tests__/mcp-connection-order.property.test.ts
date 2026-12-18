@@ -7,7 +7,7 @@ import {
   orderManagedMcpConnections,
 } from "../mcp-connection-order";
 
-const KINDS: McpConnectionKind[] = ["remote", "pwrsnap", "pwrgit", "sandboxer", "stdio", "github"];
+const KINDS: McpConnectionKind[] = ["remote", "pwrsnap", "pwrgit", "boat", "stdio", "github"];
 
 function connection(kind: McpConnectionKind, index: number): McpConnectionStatus {
   return {
@@ -55,11 +55,11 @@ describe("managed MCP connection order properties", () => {
   });
 
   // Settings lists a connection under Suggested only when it is a built-in
-  // PwrAgent can set up (PwrSnap, PwrGit, Sandboxer) that does not work yet.
+  // PwrAgent can set up (PwrSnap, PwrGit, Boat) that does not work yet.
   // Anything the operator added is installed, working or not.
   it("suggests only built-ins that are not set up", () => {
     fc.assert(fc.property(fc.constantFrom(...KINDS), fc.boolean(), (kind, configured) => {
-      const builtIn = kind === "pwrsnap" || kind === "pwrgit" || kind === "sandboxer";
+      const builtIn = kind === "pwrsnap" || kind === "pwrgit" || kind === "boat";
       expect(isSuggestedMcpConnection({ ...connection(kind, 0), configured }))
         .toBe(builtIn && !configured);
     }));
@@ -84,9 +84,9 @@ describe("managed MCP connection order properties", () => {
       connection("remote", 0),
       connection("github", 1),
       connection("pwrgit", 2),
-      connection("sandboxer", 3),
+      connection("boat", 3),
     ]);
     expect([...groups.pwrSuite, ...groups.github, ...groups.rest].map((item) => item.id))
-      .toEqual(["pwrgit-2", "github-1", "remote-0", "sandboxer-3"]);
+      .toEqual(["pwrgit-2", "github-1", "remote-0", "boat-3"]);
   });
 });

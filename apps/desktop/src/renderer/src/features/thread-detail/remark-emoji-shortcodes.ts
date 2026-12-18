@@ -1,3 +1,4 @@
+import { carryLiteralSuffix, literalSuffixes } from "./markdown-literal-suffix";
 import type { ReactionEmojiCatalog } from "../navigation/reaction-emoji-catalog";
 import { replaceEmojiShortcodesInText } from "../../lib/emoji-shortcodes";
 
@@ -188,6 +189,7 @@ function transformNode(
     if (child.type === "text" && typeof child.value === "string") {
       child.value = replaceEmojiShortcodesInText(child.value, {
         catalog,
+        onReplaced: literalSuffixes.has(child) ? (value, length) => carryLiteralSuffix(child, child, value, length) : undefined,
         allowLeadingStart,
         allowTrailingEnd,
         onMissingCatalog,

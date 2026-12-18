@@ -121,6 +121,31 @@ describe("package manager release inputs", () => {
     expect(() => renderPackages(release, {})).toThrow(/checksums/);
   });
 
+  it("includes exactly one privacy policy URL in the WinGet default locale", () => {
+    const files = renderPackages(release, hashes);
+    const locale = files[`${WINGET_PATH}/${version}/PwrDrvr.PwrAgent.locale.en-US.yaml`];
+    expect(locale.match(/^PrivacyUrl:.*$/gm)).toEqual(["PrivacyUrl: https://pwragent.ai/#privacy"]);
+  });
+
+  it("uses the versioned Intel DMG for native releases and retains the Universal upgrade baseline", () => {
+    const intelName = `PwrAgent-${version}-x64.dmg`;
+    const nativeRelease = {
+      ...release,
+      assets: release.assets.map((asset) => asset.name === names[1] ? {
+        ...asset,
+        name: intelName,
+        browser_download_url: asset.browser_download_url.replace(names[1], intelName),
+      } : asset),
+    };
+    expect(releaseAssets(nativeRelease)[1].name).toBe(intelName);
+    const files = renderPackages(nativeRelease, { ...hashes, [intelName]: "f".repeat(64) });
+    const cask = files["Casks/pwragent.rb"];
+    expect(cask).toContain('arch arm: "arm64", intel: "x64"');
+    expect(cask).toContain(`intel: "${"f".repeat(64)}"`);
+    expect(cask).toContain('depends_on macos: :ventura');
+    expect(releaseAssets(release)[1].name).toBe(names[1]);
+  });
+
   it("reports authoritative versions and pending links, and propagates API failures", () => {
     const api = (endpoint) => {
       if (/^repos\/[^/]+\/[^/?]+$/.test(endpoint)) return { full_name: endpoint.slice(6), private: false, default_branch: "main" };

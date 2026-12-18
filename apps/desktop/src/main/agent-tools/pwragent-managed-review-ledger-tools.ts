@@ -1,4 +1,5 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { REVIEW_COULD_NOT_RUN_REASONS } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   MANAGED_REVIEW_CANDIDATE_CATEGORIES,
   MANAGED_REVIEW_OUTPUT_MAX_FINDINGS,
@@ -255,7 +256,7 @@ export function buildManagedReviewLedgerToolDefinitions(
       namespace: PWRAGENT_TOOL_NAMESPACE,
       name: "submit_review_output",
       description:
-        "Submit the final review verdict and findings. Set use_ledger to true to submit all kept candidates after triage, or provide the full findings array to submit explicitly.",
+        "Submit the final review verdict and findings. Set use_ledger to true to submit all kept candidates after triage, or provide the full findings array to submit explicitly. If access, the sandbox, or missing context stopped you from reviewing, submit status \"could_not_run\" with a reason and explanation instead of a verdict.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -266,6 +267,20 @@ export function buildManagedReviewLedgerToolDefinitions(
         type: "object",
         additionalProperties: false,
         properties: {
+          status: {
+            type: "string",
+            enum: ["completed", "could_not_run"],
+            description: 'Omit or set "completed" to submit a verdict. Set "could_not_run" when access, the sandbox, or missing context stopped the review; then send reason and explanation and no verdict.',
+          },
+          reason: {
+            type: "string",
+            enum: [...REVIEW_COULD_NOT_RUN_REASONS],
+            description: "With status could_not_run: access_denied (a permission or approval was refused), sandbox (the sandbox blocked a command or file), missing_context (the diff, branch, or files were unavailable), or other.",
+          },
+          explanation: {
+            type: "string",
+            description: "With status could_not_run: one or two sentences on what blocked the review, naming the command or path.",
+          },
           use_ledger: {
             type: "boolean",
             description: "Set true to include every kept candidate from this review turn. Every recorded candidate must first be marked keep or drop. The combined batch is ordered by priority.",
@@ -343,11 +358,11 @@ export function buildManagedReviewLedgerToolDefinitions(
           overall_correctness: {
             type: "string",
             enum: ["patch is correct", "patch is incorrect"],
-            description: 'Must be "patch is correct" when no actionable defects remain, or "patch is incorrect" otherwise.',
+            description: 'Required unless status is could_not_run. Must be "patch is correct" when no actionable defects remain, or "patch is incorrect" otherwise.',
           },
           overall_explanation: {
             type: "string",
-            description: "Concise summary of the review verdict.",
+            description: "Required unless status is could_not_run. Concise summary of the review verdict.",
           },
           overall_confidence_score: {
             type: "number",
@@ -356,10 +371,6 @@ export function buildManagedReviewLedgerToolDefinitions(
             description: "Optional confidence from 0 to 1 that overall_correctness is the right verdict.",
           },
         },
-        required: [
-          "overall_correctness",
-          "overall_explanation",
-        ],
       },
       dispatch: (args, context) => {
         const turnKey = resolveTurnKey(context, ledger);
@@ -370,6 +381,9 @@ export function buildManagedReviewLedgerToolDefinitions(
           });
         }
         const result = ledger.submitOutput(turnKey, {
+          status: args.status,
+          reason: args.reason,
+          explanation: args.explanation,
           use_ledger: args.use_ledger,
           findings: args.findings,
           overall_correctness: args.overall_correctness,

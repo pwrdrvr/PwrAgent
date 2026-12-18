@@ -1,4 +1,5 @@
 import {
+  RESOURCE_USAGE_BUCKET_MS,
   RESOURCE_USAGE_WINDOW_MS,
   type ResourceDomain,
   type ResourceUsageHistory,
@@ -6,23 +7,33 @@ import {
 } from "@pwragent/shared/contracts/resource-checkouts";
 
 /** One bar per 30 seconds, matching the screen's clock tick. */
-export const USAGE_BUCKET_MS = 30_000;
+export const USAGE_BUCKET_MS = RESOURCE_USAGE_BUCKET_MS;
 
 export type UsageBar = {
   startAt: number;
   endAt: number;
   /**
-   * The busiest moment in the bucket (most held plus waiting, then most
+   * A finished bucket's busiest moment (most held plus waiting, then most
    * held), so a stacked bar is one state that actually happened rather than
-   * two peaks from different moments.
+   * two peaks from different moments. A live bar holds the value in force
+   * now instead.
    */
   held: number;
   waiting: number;
+  /**
+   * The bucket holding now, while reads are still answered: its values are
+   * the state in force now, so it moves as the data changes and agrees with
+   * the holder and queue shown beside it. It becomes the busiest moment once
+   * the bucket is finished.
+   */
+  live?: true;
   /**
    * False before this viewer's process first saw the resource, and from
    * when its reads stopped being answered.
    */
   observed: boolean;
+  /** The whole machine's average busy CPUs in the bucket, when sampled. */
+  busyCpus?: number;
 };
 
 export type UsageChart = {
@@ -36,6 +47,8 @@ export type UsageChart = {
   /** The most held, and separately the most waiting, at any observed moment. */
   peakHeld: number;
   peakWaiting: number;
+  /** The highest bucket average of busy CPUs, when the resource reports them. */
+  peakBusy?: number;
   /** When the first observed bar begins, if the window starts unobserved. */
   observedSince?: number;
 };
@@ -43,8 +56,10 @@ export type UsageChart = {
 /**
  * Buckets a step-function history into fixed, clock-aligned bars ending at
  * the bucket that holds `now`. The last point holds until `now`: the
- * serving process publishes a new revision whenever a value changes. One
- * pass over points and bars.
+ * serving process publishes a new revision whenever a value changes. That
+ * last bucket is still filling, so while reads are answered its bar is the
+ * value in force at `now`, not the bucket's busiest moment so far. One pass
+ * over points and bars.
  *
  * `clock` must be on the serving process's clock, the one that stamped the
  * points and the snapshot's `observedAt`, not the renderer's `Date.now()`:
@@ -69,6 +84,9 @@ export function usageChart(
   // answered.
   const observedEnd = Math.min(now + 1, usage.unobservedSince ?? Infinity);
   const bars: UsageBar[] = [];
+  // Busy buckets start where the bars do, at multiples of the bucket width.
+  const busy = new Map((usage.busy ?? []).map((bucket) => [bucket.startAt, bucket.busyCpus]));
+  let peakBusy: number | undefined;
   let next = 0;
   // The value in force at the cursor; undefined before the first point.
   let current: ResourceUsagePoint | undefined;
@@ -94,14 +112,25 @@ export function usageChart(
       if (!best || busier(current, best)) best = current;
     }
     const observed = endAt > observedSince && startAt < observedEnd;
+    // Every point is at or before `now`, so `current` is the value in force
+    // at now. Peaks above still count the bucket's earlier moments.
+    const live = index === count - 1 && observedEnd > now && now >= observedSince && current !== undefined;
+    if (live) best = current;
     const held = observed && best ? best.held : 0;
     const waiting = observed && best ? best.waiting : 0;
-    bars.push({ startAt, endAt, held, waiting, observed });
+    const busyCpus = busy.get(startAt);
+    if (busyCpus !== undefined) peakBusy = Math.max(peakBusy ?? 0, busyCpus);
+    bars.push({
+      startAt, endAt, held, waiting, observed,
+      ...(live ? { live: true as const } : {}),
+      ...(busyCpus === undefined ? {} : { busyCpus }),
+    });
   }
   const capacity = resource.sharing.mode === "counted" ? resource.sharing.capacity : 1;
-  const scaleMax = Math.max(capacity, ...bars.map((bar) => bar.held + bar.waiting), 1);
+  const scaleMax = Math.max(capacity, ...bars.map((bar) => Math.max(bar.held + bar.waiting, bar.busyCpus ?? 0)), 1);
   return {
     now, bars, capacity, scaleMax, peakHeld, peakWaiting,
+    ...(peakBusy === undefined ? {} : { peakBusy }),
     ...(observedSince > start ? { observedSince } : {}),
   };
 }

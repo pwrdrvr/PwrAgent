@@ -394,7 +394,7 @@ export class RbacPolicyService {
       ...policy,
       enforced,
       attachments:
-        synthesizedAttachments && policy.attachments.length === 0
+        enforced && synthesizedAttachments && policy.attachments.length === 0
           ? synthesizedAttachments.map((attachment) => ({
               subject: attachment.subject,
               roleIds: [...attachment.roleIds],
@@ -460,9 +460,13 @@ export function getRbacPolicyService(): RbacPolicyService {
   return sharedService;
 }
 
+export function disposeRbacPolicyService(): void {
+  sharedService = null;
+}
+
 /** Test-only: drop the singleton so a fresh profile/home can be exercised. */
 export function resetRbacPolicyServiceForTests(): void {
-  sharedService = null;
+  disposeRbacPolicyService();
 }
 
 /** Re-exported under the desktop-local name; one definition lives in shared. */

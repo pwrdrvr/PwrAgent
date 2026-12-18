@@ -1,4 +1,7 @@
 import { getRuntimeFederationLeaseCoordinator } from "../runtime-federation-lease";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { getRuntimeMessagingLeaseCoordinator } from "../runtime-messaging-lease";
 import { getDesktopConfigStore } from "../settings/config-store/desktop-config-store-singleton";
 import { getDesktopAutomationService, getDesktopAutomationStore } from "../automations/desktop-automation-service";
@@ -6,15 +9,18 @@ import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { afterAll, expect, expectTypeOf, it, vi } from "vitest";
 import type { ResearchPorts } from "@pwragent/owner-core/research-service";
-import type { NavigationDirectorySummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailResponse, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import * as navigationQuerySource from "../app-server/navigation-query-source";
 import * as researchRuntime from "../research/research-runtime";
 import type { RegistryContext } from "../app-server/registry-context";
 import { getOwnerHostServices } from "../owner-host";
+import { NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown } from "../owner-services";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
@@ -62,6 +68,129 @@ it("returns the root's instances through every owner getter", async () => {
     expect(port).not.toHaveProperty("setThreadExecutionMode");
   }
   expect(() => startOwnerServices(getOwnerHostServices(), { bootMode: "bootstrap", startedAt: 1 })).toThrow(/already/);
+});
+
+it.each(["auto-fix", "auto-fix preference", "ci-watch"] as const)("shares pending collection work according to the %s publication's row impact", async (publication) => {
+  const service = getDesktopAppServerService();
+  const publisher = service as unknown as {
+    publishPrAutoFixStatesChanged(changed: readonly string[]): Promise<void>;
+    publishPrWatchesUpdated(threads: Array<{ backend: "codex"; threadId: string }>): Promise<void>;
+  };
+  const ref = { backend: "codex", threadId: "pr-notice-fence" } as const;
+  const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } };
+  const page: NavigationQueryPage = {
+    protocol: 2, queryKey: "fixture", generation: "fixture", ownerEpoch: "fixture", countsRevision: "fixture",
+    coverage: { state: "complete" }, counts: { total: 0, active: 0, unread: 0, review: 0 }, entries: [], complete: true,
+  };
+  const detail: NavigationSelectedDetailResponse = { protocol: 2, ref, readiness: "ready", identity: "present", revision: "fixture" };
+  const hold = Promise.withResolvers<void>();
+  const loadPage = vi.fn(async () => { await hold.promise; return page; });
+  const loadDetail = vi.fn(async () => { await hold.promise; return detail; });
+  const pool = getDesktopNavigationQueryPool();
+  const readPage = (client: string) => pool.read({ request, consumerId: `watch-page:${client}`, load: loadPage });
+  const readDetail = (client: string) => pool.readExact({ kind: "detail", consumerId: `watch-detail:${client}`,
+    ref, identity: ref.threadId, operation: "configuration", load: loadDetail });
+  const early = [readPage("early"), readDetail("early")];
+  const reads = [...early];
+  try {
+    if (publication === "auto-fix") await publisher.publishPrAutoFixStatesChanged([buildThreadIdentityKey(ref.backend, ref.threadId)]);
+    else if (publication === "auto-fix preference") {
+      // The registry has already emitted the preference change before this
+      // completion path runs. Only the exact Auto-fix details are now stale.
+      await service.handleThreadPrAutoDispatchPreferences([{ ...ref, enabled: false, previouslyEnabled: true }]);
+    } else await publisher.publishPrWatchesUpdated([ref]);
+    reads.push(readPage("late"), readDetail("late"));
+    hold.resolve();
+    await Promise.all(reads);
+    // Exact selected-thread readers need a fresh projection for each notice.
+    // Only a CI-watch change can supersede an in-flight collection page.
+    expect(loadDetail).toHaveBeenCalledTimes(2);
+    expect(loadPage).toHaveBeenCalledTimes(publication === "ci-watch" ? 2 : 1);
+  } finally {
+    hold.resolve();
+    await Promise.allSettled(reads);
+    for (const client of ["early", "late"]) {
+      pool.release(`watch-page:${client}`);
+      pool.release(`watch-detail:${client}`);
+    }
+  }
+});
+
+it("evaluates a stack child once per poll even when the same poll observes its merged parent", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    backgroundPrPollingEnabled: boolean;
+    advanceObservedStacks(prs: readonly PrSummary[]): Promise<void>;
+    applyPolledPrStatuses(prs: PrSummary[], fetchedAt: number): Promise<string[]>;
+    getThreadDependencyCoordinator(): { handlePrEvent(): Promise<void> };
+    handlePrAutoDispatchSnapshots(prs: PrSummary[], observedAt: number): Promise<void>;
+    rememberPrStatuses(prs: PrSummary[], fetchedAt: number, source: string): { changed: PrSummary[] };
+    seedPrStatusRegistryFromThreads(threads: NavigationThreadSummary[]): void;
+    setThreadPrAttachment(key: string, attachment: { backend: "claude"; primaryRepoKey: string; prs: PrSummary[] } | undefined): void;
+  };
+  const now = Date.now();
+  const pr = (number: number, headRefName: string, baseRefName: string): PrSummary => ({
+    number, provider: "github.com", org: "fixture", repo: "stack-poll",
+    url: `https://github.com/fixture/stack-poll/pull/${number}`,
+    lifecycleState: "open", state: "passing", headRefName, baseRefName,
+    headSha: "a".repeat(40), createdAt: now - 10_000,
+  });
+  const lower = pr(1, "lower", "main");
+  const upper = pr(2, "upper", "lower");
+  const merged: PrSummary = { ...lower, lifecycleState: "merged", mergedAt: now - 1_000 };
+  const key = buildThreadIdentityKey("claude", "stack-poll-child");
+  const passedLayers: number[][] = [];
+  const advance = vi.spyOn(service, "advanceObservedStacks").mockImplementation(async (prs) => {
+    passedLayers.push(prs.filter((entry) => entry.lifecycleState === "open").map((entry) => entry.number));
+  });
+  const previousPolling = service.backgroundPrPollingEnabled;
+  try {
+    service.backgroundPrPollingEnabled = true;
+    service.setThreadPrAttachment(key, { backend: "claude", primaryRepoKey: "github.com/fixture/stack-poll", prs: [upper] });
+    service.seedPrStatusRegistryFromThreads([{
+      id: "stack-poll-child", source: "claude", title: "Child", titleSource: "explicit",
+      inbox: { inInbox: false }, linkedDirectories: [], prs: [lower, upper],
+    }]);
+    const dependencies = service.getThreadDependencyCoordinator();
+
+    // The poll and its status notifications are the same forge observation.
+    await service.applyPolledPrStatuses([merged, upper], now);
+    await dependencies.handlePrEvent();
+    expect(passedLayers).toEqual([[2]]);
+
+    // A later parent-only observation can retry with the registered child.
+    await service.applyPolledPrStatuses([merged], now + 31_000);
+    await dependencies.handlePrEvent();
+    expect(passedLayers).toEqual([[2], [2]]);
+
+    const laterParent = pr(3, "second-parent", "main");
+    const laterChild = pr(4, "second-child", "second-parent");
+    const laterMerge: PrSummary = { ...laterParent, lifecycleState: "merged", mergedAt: now + 40_000 };
+    service.setThreadPrAttachment(key, { backend: "claude", primaryRepoKey: "github.com/fixture/stack-poll", prs: [laterChild] });
+    service.rememberPrStatuses([laterParent, laterChild], now + 40_000, "fixture");
+    const watching = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const dispatch = vi.spyOn(service, "handlePrAutoDispatchSnapshots").mockImplementationOnce(async () => {
+      watching.resolve();
+      await resume.promise;
+    });
+    const poll = service.applyPolledPrStatuses([laterMerge], now + 41_000);
+    try {
+      await watching.promise;
+      // Refreshing the same status can advance its timestamp without emitting
+      // a new transition. The in-flight poll still owns the merge signal.
+      expect(service.rememberPrStatuses([laterMerge], now + 42_000, "selected-lookup").changed).toEqual([]);
+    } finally {
+      resume.resolve();
+      await poll;
+      dispatch.mockRestore();
+    }
+    await dependencies.handlePrEvent();
+    expect(passedLayers).toEqual([[2], [2], [4]]);
+  } finally {
+    service.backgroundPrPollingEnabled = previousPolling;
+    service.setThreadPrAttachment(key, undefined);
+    advance.mockRestore();
+  }
 });
 
 it("updates the Development Working Updates default without refreshing the messaging lease", async () => {
@@ -176,26 +305,202 @@ it("a live Experimental settings transition disables admissions and stops owned 
   } finally { stop.mockRestore(); }
 });
 
-it("turning Codex Tool Discovery off stops only the native runs a Codex thread coordinates", async () => {
-  const stop = vi.spyOn(researchRuntime.getResearchService(), "stopOwnedRuns").mockResolvedValue();
-  const settings = getDesktopSettingsService();
+it("waits for pending onboarding project seeding before serving local navigation reads", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    setOnboardingProjectSeedPromise(promise: Promise<unknown>): void;
+    getNavigationQueryPage(request: { lens: "projects"; limit: number }): Promise<unknown>;
+    readNavigationQueryPageOnce(request: { lens: "projects"; limit: number }): Promise<unknown>;
+    getNavigationSnapshot(): Promise<unknown>;
+    readNavigationSnapshot(): Promise<unknown>;
+  };
+  const order: string[] = [];
+  const seed = Promise.withResolvers<void>();
+  const readPageSpy = vi.spyOn(service, "readNavigationQueryPageOnce").mockImplementation(async () => {
+    order.push("read-page");
+    return {
+      lens: "projects",
+      rows: [],
+      counts: { total: 0, unread: 0, review: 0, pinned: 0, active: 0, activeRemote: 0 },
+      hasMore: false,
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+      fetchedAt: Date.now(),
+    };
+  });
+  const readSnapshotSpy = vi.spyOn(service, "readNavigationSnapshot").mockImplementation(async () => {
+    order.push("read-snapshot");
+    return {
+      backend: "all",
+      fetchedAt: Date.now(),
+      unchanged: false,
+      inboxThreadKeys: [],
+      threads: [],
+      directories: [],
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+    };
+  });
+
   try {
-    await settings.writeConfigPatchTargeted({ experimental: { researchEnabled: true, codexToolDiscovery: true } });
-    expect(stop).not.toHaveBeenCalled();
-    await settings.writeConfigPatchTargeted({ experimental: { codexToolDiscovery: false } });
-    expect(researchPorts.enabled?.()).toBe(true);
-    await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
-    const [reason, include] = stop.mock.calls[0]!;
-    expect(reason).toContain("Codex Tool Discovery");
-    const header = (backend: "codex" | "claude" | "acp:kimi", harness: boolean) => ({ coordinator: { backend, threadId: "coordinator" }, ...(harness ? { harness: {} } : {}) }) as unknown as Parameters<NonNullable<typeof include>>[0];
-    expect([header("codex", false), header("claude", false), header("acp:kimi", false), header("codex", true)].map((run) => include!(run))).toEqual([true, false, false, false]);
-    // Turning it back on, with Research still on, stops nothing.
-    await settings.writeConfigPatchTargeted({ experimental: { codexToolDiscovery: true } });
-    expect(stop).toHaveBeenCalledOnce();
+    service.setOnboardingProjectSeedPromise(seed.promise.then(() => {
+      order.push("seed-complete");
+    }));
+    const pagePromise = service.getNavigationQueryPage({ lens: "projects", limit: 20 });
+    const snapshotPromise = service.getNavigationSnapshot();
+    await Promise.resolve();
+    expect(order).toEqual([]);
+
+    seed.resolve();
+    await Promise.all([pagePromise, snapshotPromise]);
+    expect(order[0]).toBe("seed-complete");
+    expect(order).toContain("read-page");
+    expect(order).toContain("read-snapshot");
   } finally {
-    await settings.writeConfigPatchTargeted({ experimental: { researchEnabled: false, codexToolDiscovery: true } });
-    stop.mockRestore();
+    seed.resolve();
+    readPageSpy.mockRestore();
+    readSnapshotSpy.mockRestore();
   }
+});
+
+it("honors rpcOptions.signal abort while waiting for pending onboarding project seeding", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    setOnboardingProjectSeedPromise(promise: Promise<unknown>): void;
+    readNavigationQueryPage(
+      request: { lens: "projects"; limit: number },
+      rpcOptions?: { deadlineAt: number; signal: AbortSignal },
+    ): Promise<unknown>;
+    readNavigationQueryPageOnce(request: { lens: "projects"; limit: number }): Promise<unknown>;
+  };
+  const seed = Promise.withResolvers<void>();
+  const readPageSpy = vi.spyOn(service, "readNavigationQueryPageOnce").mockResolvedValue({
+    lens: "projects",
+    rows: [],
+    counts: { total: 0, unread: 0, review: 0, pinned: 0, active: 0, activeRemote: 0 },
+    hasMore: false,
+    launchpadDefaults: { backend: "codex", executionMode: "default" },
+    fetchedAt: Date.now(),
+  });
+  const controller = new AbortController();
+  try {
+    service.setOnboardingProjectSeedPromise(seed.promise);
+    const pending = service.readNavigationQueryPage(
+      { lens: "projects", limit: 20 },
+      { deadlineAt: Date.now() + 5_000, signal: controller.signal },
+    );
+    controller.abort(new Error("navigation query cancelled"));
+    const outcome = await Promise.race([
+      pending.then(() => "resolved", (error) => `rejected:${String(error)}`),
+      new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 50)),
+    ]);
+    expect(outcome).toContain("rejected:");
+    expect(readPageSpy).not.toHaveBeenCalled();
+  } finally {
+    seed.resolve();
+    readPageSpy.mockRestore();
+  }
+});
+
+it("keeps onboarding batch directory registration O(1) in launchpad list reads and mention-source broadcasts", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    getOverlayStore(): { listDirectoryLaunchpads(): Promise<Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>> };
+    ensureDirectoryLaunchpad(req: { directoryKey: string; directoryLabel: string; directoryPath?: string; registeredAt?: number }): Promise<{
+      launchpad: { directoryKey: string; directoryKind: "directory"; directoryLabel: string; directoryPath?: string; registeredAt?: number };
+      defaults: { backend: "codex"; executionMode: "default" };
+    }>;
+    registerDirectoryFromDisk(req: { path: string; registeredAt?: number }): Promise<{ ok: boolean }>;
+    withDirectoryRegistrationBatch?: <T>(
+      run: (register: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<T>,
+    ) => Promise<T>;
+  };
+
+  async function measure(count: number, mode: "serial" | "concurrent" = "serial") {
+    const root = await mkdtemp(path.join(os.tmpdir(), `pwragent-seed-scale-${count}-`));
+    const folders: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const folder = path.join(root, `repo-${index}`);
+      await mkdir(folder, { recursive: true });
+      folders.push(folder);
+    }
+    const stored: Array<{ directoryKey: string; directoryKind: "directory"; registeredAt?: number }> = [];
+    let listCalls = 0;
+    let totalRowsScanned = 0;
+    let mentionBroadcasts = 0;
+    const listSpy = vi.spyOn(service.getOverlayStore(), "listDirectoryLaunchpads").mockImplementation(async () => {
+      listCalls += 1;
+      totalRowsScanned += stored.length;
+      return stored.map((row) => ({ ...row })) as never;
+    });
+    const ensureSpy = vi.spyOn(service, "ensureDirectoryLaunchpad").mockImplementation(async (req) => {
+      stored.push({
+        directoryKey: req.directoryKey,
+        directoryKind: "directory",
+        registeredAt: req.registeredAt,
+      });
+      return {
+        launchpad: {
+          directoryKey: req.directoryKey,
+          directoryKind: "directory",
+          directoryLabel: req.directoryLabel,
+          directoryPath: req.directoryPath,
+          registeredAt: req.registeredAt,
+        },
+        defaults: { backend: "codex", executionMode: "default" },
+      };
+    });
+    const subscribersSpy = vi.spyOn(getOwnerHostServices().renderer, "subscribers").mockImplementation((channel) =>
+      channel === NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL
+        ? [{
+            isDestroyed: () => false,
+            send: (sentChannel: string) => {
+              if (sentChannel === NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL) {
+                mentionBroadcasts += 1;
+              }
+            },
+          }]
+        : [],
+    );
+    try {
+      const runBatch = service.withDirectoryRegistrationBatch
+        ? (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
+            service.withDirectoryRegistrationBatch!(fn)
+        : (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
+            fn((req) => service.registerDirectoryFromDisk(req));
+      await runBatch(async (register) => {
+        if (mode === "concurrent") {
+          const outcomes = await Promise.all(
+            folders.map((folder, index) => register({ path: folder, registeredAt: 100_000 - index })),
+          );
+          expect(outcomes.every((outcome) => outcome.ok)).toBe(true);
+        } else {
+          for (let index = 0; index < folders.length; index += 1) {
+            const outcome = await register({ path: folders[index]!, registeredAt: 100_000 - index });
+            expect(outcome.ok).toBe(true);
+          }
+        }
+      });
+      return { count, listCalls, totalRowsScanned, mentionBroadcasts };
+    } finally {
+      subscribersSpy.mockRestore();
+      listSpy.mockRestore();
+      ensureSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  const small = await measure(10);
+  const medium = await measure(20);
+  const large = await measure(40);
+  const concurrent = await measure(10, "concurrent");
+  // Deterministic scaling bound: at most 1 full launchpad listing and exactly 1
+  // mention-sources broadcast per batch regardless of folder count or concurrency.
+  expect({ small, medium, large, concurrent }).toEqual({
+    small: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    medium: { count: 20, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    large: { count: 40, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    concurrent: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+  });
+  expect(small.listCalls).toBeLessThanOrEqual(1);
+  expect(medium.listCalls).toBeLessThanOrEqual(1);
+  expect(large.listCalls).toBeLessThanOrEqual(1);
+  expect(concurrent.listCalls).toBeLessThanOrEqual(1);
 });
 
 it("persists live automation prices published during the clean shutdown drain", async () => {

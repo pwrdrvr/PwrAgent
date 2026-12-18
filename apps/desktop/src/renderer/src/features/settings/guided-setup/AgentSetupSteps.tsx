@@ -10,9 +10,19 @@ import type {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
 import type { ClaudeSignInControls } from "../../notifications/useClaudeSignIn";
+import { findCodexLaunchFailure } from "../../notifications/CodexLaunchNotice";
+import { codexInstallOffer } from "../../onboarding/get-started-agents";
 import { claudeProviderStatus } from "../claude-provider-status";
+import {
+  acpSetupStatus,
+  claudeSetupStatus,
+  codexSetupStatus,
+  hasSavedCodexSignIn,
+} from "../harness-setup-status";
+import { ManagedRuntimeProgressStrip } from "../ManagedRuntimeProgress";
 import { SettingsSwitch } from "../SettingsSwitch";
 import type { DesktopSettingsState } from "../useDesktopSettings";
+import { useOpenAiCodexInstall } from "../useOpenAiCodexInstall";
 import {
   CodexLoginRow,
   useCodexProfileLogin,
@@ -257,6 +267,34 @@ const ACP_AGENT_BACKENDS: Record<AcpAgentId, AgentBackendDefinition> = {
       ],
     },
   },
+  opencode: {
+    name: "OpenCode",
+    description:
+      "Open-source coding agent over ACP. Works with PwrAgent's configured third-party OpenAI-compatible providers and API keys.",
+    vendor: "Anomaly",
+    trademarks: "OpenCode is a trademark of Anomaly.",
+    docsUrl: "https://opencode.ai/docs",
+    installCommands: {
+      darwin: [
+        {
+          label: "Recommended",
+          command: "curl -fsSL https://opencode.ai/install | bash",
+        },
+        { label: "Homebrew", command: "brew install anomalyco/tap/opencode" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      linux: [
+        {
+          label: "Recommended",
+          command: "curl -fsSL https://opencode.ai/install | bash",
+        },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      win32: [
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+    },
+  },
 };
 
 const ACP_AGENT_IDS: readonly AcpAgentId[] = Object.keys(
@@ -397,13 +435,36 @@ export function useAgentDiscovery(params: {
   initialAcpEntries?: readonly AcpAgentSettingsEntry[];
   initialBackends?: readonly BackendSummary[];
 }) {
-  const { desktopApi, settings } = params;
+  const { desktopApi, initialBackends, settings } = params;
   const [acpEntries, setAcpEntries] = useState<AcpAgentSettingsEntry[]>(
     () => [...(params.initialAcpEntries ?? [])],
   );
-  const [claude, setClaude] = useState<ClaudeInstallation | undefined>(
-    () => params.initialBackends?.find((backend) => backend.kind === "claude")?.claude,
+  const [backends, setBackends] = useState<readonly BackendSummary[]>(
+    () => initialBackends ?? [],
   );
+  const lastInitialBackendsJsonRef = useRef<string | undefined>(
+    initialBackends ? JSON.stringify(initialBackends) : undefined,
+  );
+  const backendsRequestIdRef = useRef(0);
+  const appliedBackendsRequestIdRef = useRef(0);
+  const appliedBackendsFetchedAtRef = useRef<number | undefined>(undefined);
+  // Stay in sync with Settings' cached backend summaries when their content
+  // actually changes while guided setup is open, without clobbering fresher
+  // local reads on parent re-renders that recreate the same stale array.
+  useEffect(() => {
+    if (!initialBackends) {
+      return;
+    }
+    const nextJson = JSON.stringify(initialBackends);
+    if (nextJson === lastInitialBackendsJsonRef.current) {
+      return;
+    }
+    lastInitialBackendsJsonRef.current = nextJson;
+    appliedBackendsRequestIdRef.current = ++backendsRequestIdRef.current;
+    setBackends(initialBackends);
+  }, [initialBackends]);
+  const claude = backends.find((backend) => backend.kind === "claude")?.claude;
+  const codexBackend = backends.find((backend) => backend.kind === "codex");
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
   const cachedReadStarted = useRef(false);
@@ -423,10 +484,23 @@ export function useAgentDiscovery(params: {
 
   const readBackends = useCallback(async (): Promise<void> => {
     if (!desktopApi?.listBackends) return;
+    const requestId = ++backendsRequestIdRef.current;
     const result = await desktopApi.listBackends({ includeUnavailable: true });
-    setClaude(
-      result.backends.find((backend) => backend.kind === "claude")?.claude,
-    );
+    if (
+      requestId < appliedBackendsRequestIdRef.current
+      || (
+        typeof result.fetchedAt === "number"
+        && appliedBackendsFetchedAtRef.current !== undefined
+        && result.fetchedAt < appliedBackendsFetchedAtRef.current
+      )
+    ) {
+      return;
+    }
+    appliedBackendsRequestIdRef.current = requestId;
+    if (typeof result.fetchedAt === "number") {
+      appliedBackendsFetchedAtRef.current = result.fetchedAt;
+    }
+    setBackends(result.backends);
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, [desktopApi]);
 
@@ -435,7 +509,7 @@ export function useAgentDiscovery(params: {
     setRefreshing(true);
     setError(undefined);
     try {
-      const results = await Promise.allSettled([
+      const discoveryResults = await Promise.allSettled([
         desktopApi?.refreshCodexDiscovery?.({
           discoveryIntent: "setup-user-action",
         }),
@@ -444,9 +518,11 @@ export function useAgentDiscovery(params: {
           refresh: true,
           probeCapabilities: false,
         }),
-        readBackends(),
       ]);
-      const codexResult = results[0];
+      // Read cached backends after discovery settles so main does not stamp
+      // `discoveryPending` onto Codex or return pre-discovery state.
+      const [backendResult] = await Promise.allSettled([readBackends()]);
+      const codexResult = discoveryResults[0];
       if (
         codexResult?.status === "fulfilled"
         && codexResult.value
@@ -456,13 +532,13 @@ export function useAgentDiscovery(params: {
       } else {
         await settings.refresh();
       }
-      const acpResult = results[1];
+      const acpResult = discoveryResults[1];
       if (acpResult?.status === "fulfilled" && acpResult.value) {
         setAcpEntries(acpResult.value.entries);
         window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
         if (acpResult.value.error) setError(acpResult.value.error);
       }
-      const failures = results.flatMap((result) =>
+      const failures = [...discoveryResults, backendResult].flatMap((result) =>
         result.status === "rejected" ? [String(result.reason)] : [],
       );
       if (failures.length > 0) setError(failures.join("; "));
@@ -475,6 +551,7 @@ export function useAgentDiscovery(params: {
     acpEntries,
     setAcpEntries,
     claude,
+    codexBackend,
     readBackends,
     refresh,
     refreshing,
@@ -549,6 +626,36 @@ export function AgentChooseStep(props: {
   const name = agentTabName(active);
   const description = activeDefinition?.description ?? CLAUDE_DEFINITION.description;
   const mark: SetupMarkId = activeDefinition?.mark ?? "cli";
+  const codexOffer = active === "codex"
+    ? codexInstallOffer({
+        snapshot,
+        discovering: discovery.refreshing,
+        launchFailure: findCodexLaunchFailure(codexDiscovery),
+      })
+    : undefined;
+  const codexInstall = useOpenAiCodexInstall({
+    desktopApi: props.desktopApi,
+    discoveryIntent: "setup-user-action",
+    onInstalled: async () => {
+      await props.settings.refresh();
+      await props.desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      await discovery.readBackends();
+    },
+  });
+  const codexInstalling = codexInstall.installing
+    || (codexInstall.progress !== undefined
+      && codexInstall.progress.phase !== "ready"
+      && codexInstall.progress.phase !== "failed");
+  const showOneClickCodexInstall =
+    active === "codex"
+    && props.desktopApi?.refreshCodexDiscovery !== undefined
+    && (codexOffer !== undefined
+      || codexInstall.progress !== undefined
+      || codexInstall.error !== undefined);
 
   return (
     <div className="guided-setup__prereqs">
@@ -655,43 +762,130 @@ export function AgentChooseStep(props: {
 
         {activeDefinition ? (
           <div className="guided-setup__prereq-install">
-            <strong>
-              Install or update {activeDefinition.name} on{" "}
-              {agentPlatformLabel(platform)}:
-            </strong>
-            <ul>
-              {activeDefinition.installCommands[platform].map((install) => (
-                <li key={install.command}>
-                  {install.label}: <code>{install.command}</code>
-                  {props.desktopApi?.copyText ? (
+            {showOneClickCodexInstall ? (
+              <>
+                {codexOffer ? (
+                  <>
+                    <strong>
+                      {codexOffer.reason === "outdated"
+                        ? `Update Codex CLI (v${codexOffer.version} found):`
+                        : "Install Codex CLI with one click:"}
+                    </strong>
+                    <p className="guided-setup__prereq-install-note">
+                      {codexOffer.reason === "outdated"
+                        ? `Codex ${codexOffer.version} is too old for the newest models, which need Codex ${codexOffer.minimumVersion} or later. PwrAgent can install OpenAI’s latest Codex and keep it up to date.`
+                        : codexOffer.reason === "broken"
+                          ? "The Codex on this computer didn’t start. PwrAgent can install OpenAI’s Codex for you and keep it up to date."
+                          : "PwrAgent downloads OpenAI’s official Codex release under its own folder and keeps it up to date."}
+                    </p>
+                  </>
+                ) : (
+                  <strong>
+                    {codexInstall.progress?.phase === "ready"
+                      ? "Codex CLI installed:"
+                      : "Codex CLI install:"}
+                  </strong>
+                )}
+                {codexInstall.progress ? (
+                  <ManagedRuntimeProgressStrip
+                    progress={codexInstall.progress}
+                    onRetry={codexInstalling ? undefined : () => void codexInstall.install()}
+                  />
+                ) : null}
+                {codexInstall.error && codexInstall.progress?.phase !== "failed" ? (
+                  <p className="guided-setup__prereq-error" role="status">
+                    {codexInstall.error}
+                  </p>
+                ) : null}
+                {codexOffer ? (
+                  <div className="guided-setup__prereq-actions">
                     <button
                       type="button"
-                      className="guided-setup__btn guided-setup__btn--microlink"
-                      aria-label={`Copy ${install.label} command`}
-                      onClick={() => {
-                        setCopiedCommand(undefined);
-                        void props.desktopApi?.copyText?.(install.command).then(
-                          () => setCopiedCommand(install.command),
-                          () => discovery.setError(
-                            "Could not copy the command. Select and copy it manually.",
-                          ),
-                        );
-                      }}
+                      className="guided-setup__btn guided-setup__btn--primary"
+                      disabled={codexInstalling || discovery.refreshing}
+                      onClick={() => void codexInstall.install()}
                     >
-                      {copiedCommand === install.command ? "Copied" : "Copy"}
+                      {codexInstalling
+                        ? "Installing…"
+                        : codexOffer.reason === "outdated"
+                          ? "Install latest Codex"
+                          : "Install Codex"}
                     </button>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-            {activeDefinition.platformNotes?.[platform] ? (
-              <p className="guided-setup__prereq-install-note">
-                {activeDefinition.platformNotes[platform]}
-              </p>
-            ) : null}
-            <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
-              Open official setup guide ↗
-            </a>
+                  </div>
+                ) : null}
+                <details className="guided-setup__prereq-paths">
+                  <summary>Or install {activeDefinition.name} yourself in a terminal</summary>
+                  <ul>
+                    {activeDefinition.installCommands[platform].map((install) => (
+                      <li key={install.command}>
+                        {install.label}: <code>{install.command}</code>
+                        {props.desktopApi?.copyText ? (
+                          <button
+                            type="button"
+                            className="guided-setup__btn guided-setup__btn--microlink"
+                            aria-label={`Copy ${install.label} command`}
+                            onClick={() => {
+                              setCopiedCommand(undefined);
+                              void props.desktopApi?.copyText?.(install.command).then(
+                                () => setCopiedCommand(install.command),
+                                () => discovery.setError(
+                                  "Could not copy the command. Select and copy it manually.",
+                                ),
+                              );
+                            }}
+                          >
+                            {copiedCommand === install.command ? "Copied" : "Copy"}
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                  <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
+                    Open official setup guide ↗
+                  </a>
+                </details>
+              </>
+            ) : (
+              <>
+                <strong>
+                  Install or update {activeDefinition.name} on{" "}
+                  {agentPlatformLabel(platform)}:
+                </strong>
+                <ul>
+                  {activeDefinition.installCommands[platform].map((install) => (
+                    <li key={install.command}>
+                      {install.label}: <code>{install.command}</code>
+                      {props.desktopApi?.copyText ? (
+                        <button
+                          type="button"
+                          className="guided-setup__btn guided-setup__btn--microlink"
+                          aria-label={`Copy ${install.label} command`}
+                          onClick={() => {
+                            setCopiedCommand(undefined);
+                            void props.desktopApi?.copyText?.(install.command).then(
+                              () => setCopiedCommand(install.command),
+                              () => discovery.setError(
+                                "Could not copy the command. Select and copy it manually.",
+                              ),
+                            );
+                          }}
+                        >
+                          {copiedCommand === install.command ? "Copied" : "Copy"}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+                {activeDefinition.platformNotes?.[platform] ? (
+                  <p className="guided-setup__prereq-install-note">
+                    {activeDefinition.platformNotes[platform]}
+                  </p>
+                ) : null}
+                <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
+                  Open official setup guide ↗
+                </a>
+              </>
+            )}
           </div>
         ) : (
           <div className="guided-setup__prereq-install">
@@ -774,7 +968,11 @@ export function AgentSignInStep(props: {
         </p>
       </header>
       {props.active === "codex" ? (
-        <CodexSignIn settings={props.settings} desktopApi={props.desktopApi} />
+        <CodexSignIn
+          settings={props.settings}
+          desktopApi={props.desktopApi}
+          discovery={props.discovery}
+        />
       ) : props.active === "claude" ? (
         <ClaudeSignIn
           desktopApi={props.desktopApi}
@@ -793,16 +991,42 @@ export function AgentSignInStep(props: {
 function CodexSignIn(props: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
+  discovery: AgentDiscovery;
 }) {
   const authProfile = activeCodexAuthProfile(props.settings.snapshot);
   const profileName = authProfile?.name ?? "";
-  // The snapshot's auth-file flag is what Settings already knows. A real
-  // check runs `codex login status`, so it waits for the operator.
-  const initial: RowLoginState =
-    authProfile?.hasAuthFile && !authProfile.authenticationRequired
-      ? { kind: "ok", email: authProfile.accountEmail }
-      : { kind: "idle" };
+  // Use the same saved sign-in evidence as Review. A live check runs
+  // `codex login status` after the operator requests it.
+  const initial: RowLoginState = hasSavedCodexSignIn(authProfile)
+    ? { kind: "ok", email: authProfile?.accountEmail }
+    : { kind: "idle" };
   const login = useCodexProfileLogin(props.desktopApi, profileName, initial);
+  // The review reads the settings snapshot and backend summary; re-read both
+  // once this sign-in lands so the review and model picker see the account.
+  const refreshRef = useRef(props.settings.refresh);
+  refreshRef.current = props.settings.refresh;
+  const desktopApiRef = useRef(props.desktopApi);
+  desktopApiRef.current = props.desktopApi;
+  const readBackendsRef = useRef(props.discovery.readBackends);
+  readBackendsRef.current = props.discovery.readBackends;
+  // Only a sign-in that lands here: a snapshot that already knew is current.
+  const signedIn = login.state.kind === "ok";
+  const wasSignedInRef = useRef(signedIn);
+  useEffect(() => {
+    if (signedIn && !wasSignedInRef.current) {
+      void refreshRef.current()
+        .then(async () => {
+          await desktopApiRef.current?.listBackends?.({
+            includeUnavailable: true,
+            refreshModels: "codex",
+            discoveryIntent: "setup-user-action",
+          }).catch(() => undefined);
+          await readBackendsRef.current().catch(() => undefined);
+        })
+        .catch(() => undefined);
+    }
+    wasSignedInRef.current = signedIn;
+  }, [signedIn]);
   return (
     <div className="guided-setup__profile-list">
       <CodexLoginRow
@@ -1007,19 +1231,27 @@ export function AgentReviewStep(props: {
   onSetUpAnother: () => void;
 }) {
   const snapshot = props.settings.snapshot;
+  // The same reading Settings shows for each provider, so the review never
+  // calls a provider Ready that its own screen says needs a sign-in.
   const rows = AGENT_TABS.map((id) => {
-    const found = agentInstalled(
+    const status = id === "codex"
+      ? snapshot
+        ? codexSetupStatus({
+            codex: snapshot.models.codex,
+            backend: props.discovery.codexBackend,
+          })
+        : undefined
+      : id === "claude"
+        ? claudeSetupStatus(props.discovery.claude)
+        : acpSetupStatus(acpEntryFor(props.discovery.acpEntries, id), {
+            enabled: agentEnabled(id, snapshot),
+          });
+    return {
       id,
-      snapshot,
-      props.discovery.acpEntries,
-      props.discovery.claude,
-    );
-    const on = agentEnabled(id, snapshot);
-    const actionRequired = id !== "codex" && id !== "claude"
-      && Boolean(acpEntryFor(props.discovery.acpEntries, id)?.unavailableReason);
-    const ready = found && on && !actionRequired;
-    const label = !found ? "Not installed" : !on ? "Turned off" : actionRequired ? "Action required" : "Ready";
-    return { id, name: agentTabName(id), ready, label };
+      name: agentTabName(id),
+      ready: status?.ready === true,
+      label: status?.reviewLabel ?? "Not checked",
+    };
   });
   const ready = rows.filter((row) => row.ready);
   return (

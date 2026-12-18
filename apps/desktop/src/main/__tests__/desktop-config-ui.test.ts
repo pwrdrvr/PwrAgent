@@ -496,3 +496,26 @@ describe("desktop config [integrated_terminal] section", () => {
     ]);
   });
 });
+
+describe("desktop config [factory] section", () => {
+  it("defaults to substantial review coverage when the key is absent", () => {
+    expect(parseDesktopSettingsToml("", "test.toml").factory).toBeUndefined();
+  });
+
+  it.each([true, false])("round-trips require_exact_head_review = %s and keeps other keys", (enabled) => {
+    const existing = ["# operator comment", "[factory]", 'note = "keep"', ""].join("\n");
+    const written = applyTomlEdits(existing, desktopSettingsPatchToEdits(
+      { factory: { requireExactHeadReview: enabled } },
+      parseTomlTables(existing, "test.toml"),
+    ));
+    expect(written).toContain("# operator comment");
+    expect(written).toContain('note = "keep"');
+    expect(written).toContain(`require_exact_head_review = ${enabled}`);
+    expect(parseDesktopSettingsToml(written, "test.toml").factory).toEqual({ requireExactHeadReview: enabled });
+  });
+
+  it("ignores a non-boolean value", () => {
+    const config = parseDesktopSettingsToml(['[factory]', 'require_exact_head_review = "yes"', ""].join("\n"), "test.toml");
+    expect(config.factory).toBeUndefined();
+  });
+});

@@ -1,11 +1,248 @@
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DaybreakIndicator } from "../../DaybreakIndicator";
 import { ModelSettingsPicker, ModelSettingsQuickList } from "../ModelSettingsPicker";
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("Speed bolts", () => {
+  it.each([
+    { tiers: [] }, { tiers: ["fast"] }, { tiers: ["ultrafast"] }, { tiers: ["fast", "ultrafast"] },
+  ] as const)(
+    "only draws the advertised tiers %j and unsets a pressed tier",
+    ({ tiers }) => {
+      const onChange = vi.fn();
+      const model = { value: "sol", label: "Sol", kind: "codex" as const, models: [], onChange: vi.fn() };
+      const { rerender } = render(<ModelSettingsPicker model={model} speed={{
+        options: ["standard", ...tiers], value: "standard", onChange,
+      }} />);
+      fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+      const group = screen.queryByRole("group", { name: "Speed" });
+      if (!tiers.length) {
+        expect(group).toBeNull();
+        return;
+      }
+      expect(within(group!).getAllByRole("button")).toHaveLength(tiers.length);
+      const tier = tiers[0]!;
+      const bolt = within(group!).getByRole("button", { name: tier === "fast" ? "Fast" : "Ultrafast" });
+      expect(bolt.querySelectorAll("svg")).toHaveLength(tier === "fast" ? 1 : 2);
+      fireEvent.click(bolt);
+      rerender(<ModelSettingsPicker model={model} speed={{ options: ["standard", ...tiers], value: tier, onChange }} />);
+      expect(bolt).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(bolt);
+      expect(onChange.mock.calls).toEqual([[tier], ["standard"]]);
+    },
+  );
+});
+
+describe("Cyber access", () => {
+  it("bounds sidebar catalog reads across rows and refreshes", () => {
+    let reads = 0;
+    const size = 32;
+    const count = 16;
+    const rows = (daybreakAvailability: "available" | "enrollmentRequired") => {
+      const models = Array.from({ length: size }, (_, index) => ({
+        get id() { reads++; return String(index); },
+        availableAccessPrograms: { cyber: ["daybreakBlue" as const], daybreakAvailability },
+      }));
+      return <>{Array.from({ length: count }, (_, index) => (
+        <DaybreakIndicator key={index} compact model={String(size - 1)} program="daybreakBlue" models={models} />
+      ))}</>;
+    };
+    const view = render(rows("available"));
+    expect(view.container.childElementCount).toBe(count);
+    view.rerender(rows("enrollmentRequired"));
+    expect(view.container).toBeEmptyDOMElement();
+    // Each snapshot gets one index pass plus constant work per row.
+    expect(reads).toBeLessThanOrEqual(2 * (size + 3 * count));
+  });
+
+  it.each([true, false])("withdraws the saved indicator until the owner confirms access (compact %s)", (compact) => {
+    const indicator = (daybreakAvailability?: "available" | "enrollmentRequired") => (
+      <DaybreakIndicator compact={compact} model="a" program="daybreakBlue" models={[{
+        id: "a", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability },
+      }]} />
+    );
+    const view = render(indicator("available"));
+    expect(screen.getByRole("img", { name: "Daybreak Blue on" })).toBeInTheDocument();
+    view.rerender(indicator("enrollmentRequired"));
+    expect(view.container).toBeEmptyDOMElement();
+    view.rerender(indicator());
+    expect(view.container).toBeEmptyDOMElement();
+  });
+
+  it.each(["enrollmentRequired", "unavailableForModel", "default", undefined] as const)(
+    "removes all access hints on a %s refresh, including stale saved choices",
+    (availability) => {
+      const onSelect = vi.fn();
+      const picker = (daybreakAvailability: typeof availability | "available") => (
+        <ModelSettingsPicker model={{
+          value: "a", label: "Model A", kind: "codex", cyber: { program: "daybreakBlue", onSelect }, onChange: vi.fn(),
+          models: ["a", "b"].map((id) => ({
+            id, label: id, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability },
+          })),
+        }} />
+      );
+      const view = render(picker("available"));
+      fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+      expect(screen.getByRole("button", { name: "Daybreak Blue" })).toBeInTheDocument();
+      view.rerender(picker(availability));
+      expect(document.body.innerHTML).not.toMatch(/daybreak|cyber|trusted access|data-program|access-tag|toggle-hint/i);
+      expect(document.querySelector(".model-settings__toggles")).toBeNull();
+      expect(onSelect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["daybreakBlue", "daybreakRed"] as const)("makes %s discoverable without implicitly enabling it", (program) => {
+    const onSelect = vi.fn();
+    const onChange = vi.fn();
+    const label = program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red";
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6.2-sol", label: "Current", kind: "codex", cyber: { onSelect }, onChange,
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", program] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    expect(screen.getByRole("img", { name: label })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: /Older/ }));
+    expect(onChange).toHaveBeenCalledWith("gpt-6-sol");
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { program: undefined, row: "Current", expected: ["daybreakBlue", "gpt-6-sol"] },
+    { program: "standard", row: "Older", expected: ["daybreakBlue", "gpt-6-sol"] },
+    { program: "daybreakRed", row: "Current", expected: ["daybreakRed", "gpt-6-sol"] },
+  ] as const)("picks a model with its Daybreak program on from its badge (thread $program on $row)", ({ program, row, expected }) => {
+    const onSelect = vi.fn();
+    const onChange = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: row === "Older" ? "gpt-6-sol" : "gpt-6.2-sol", label: row, kind: "codex",
+        cyber: { ...(program ? { program } : {}), onSelect }, onChange,
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue", "daybreakRed"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    if (row !== "Older") fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    fireEvent.click(within(option).getByRole("img", { name: /Daybreak Blue or Daybreak Red/ }));
+    expect(onSelect.mock.calls).toEqual([expected]);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { program: undefined, pick: "Blue", expected: "daybreakBlue" },
+    { program: undefined, pick: "Red", expected: "daybreakRed" },
+    { program: "daybreakBlue", pick: "Red", expected: "daybreakRed" },
+    { program: "daybreakRed", pick: "Blue", expected: "daybreakBlue" },
+  ] as const)("turns on the program whose name is clicked in a two-program badge ($pick, thread $program)", ({ program, pick, expected }) => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6.2-sol", label: "Current", kind: "codex",
+        cyber: { ...(program ? { program } : {}), onSelect }, onChange: vi.fn(),
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue", "daybreakRed"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    const segment = option.querySelector(`[data-trailing-pick="${expected}"]`)!;
+    expect(segment).toHaveTextContent(pick);
+    expect(segment).toHaveAttribute("data-tooltip", `Use Older with Daybreak ${pick}`);
+    fireEvent.click(segment);
+    expect(onSelect.mock.calls).toEqual([[expected, "gpt-6-sol"]]);
+  });
+
+  it("leaves the badge inert while the model picker is disabled", () => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6-sol", label: "Older", kind: "codex", disabled: true,
+        cyber: { program: "standard", onSelect }, onChange: vi.fn(),
+        models: [
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    const badge = within(option).getByRole("img", { name: "Daybreak Blue" });
+    expect(badge).not.toHaveAttribute("data-trailing-pick");
+    fireEvent.click(badge);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("never enables Daybreak on model selection, including a return after automatic switch-off", () => {
+    const selected = vi.fn();
+    function Picker() {
+      const [value, setValue] = useState("astra");
+      const [program, setProgram] = useState<CyberAccessProgram>("standard");
+      return <ModelSettingsPicker model={{
+        value, label: value, kind: "codex", onChange: setValue,
+        models: [
+          { id: "astra", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } },
+          { id: "sol", current: true, availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard", "daybreakBlue"] } },
+        ],
+        cyber: { program, onSelect: (next, model) => {
+          selected(next);
+          if (model) setValue(model);
+          setProgram(next);
+        } },
+      }} />;
+    }
+    render(<Picker />);
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const blue = () => screen.getByRole("button", { name: "Daybreak Blue" });
+    const choose = (name: string) => fireEvent.click(screen.getByRole("option", { name: new RegExp(name) }));
+    choose("sol");
+    expect(blue()).toHaveAttribute("aria-pressed", "false");
+    expect(selected).not.toHaveBeenCalled();
+    fireEvent.click(blue());
+    expect(blue()).toHaveAttribute("aria-pressed", "true");
+    choose("astra");
+    expect(screen.getByRole("status")).toHaveTextContent("Daybreak Blue off for astra");
+    expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+    choose("sol");
+    expect(blue()).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(selected.mock.calls).toEqual([["daybreakBlue"], ["standard"]]);
+    fireEvent.click(blue());
+    choose("astra");
+    expect(screen.queryByRole("button", { name: "Daybreak Blue" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(blue()).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("keeps the existing picker for a standard-only account", () => {
+    render(
+      <ModelSettingsPicker model={{
+        value: "sol", label: "Sol", kind: "codex", cyber: { onSelect: vi.fn() }, onChange: vi.fn(),
+        models: [{ id: "sol", availableAccessPrograms: { daybreakAvailability: "available", cyber: ["standard"] } }],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    expect(screen.queryByRole("button", { name: /Daybreak/ })).toBeNull();
+  });
 });
 
 function renderPicker() {
@@ -291,5 +528,202 @@ describe("ModelSettingsPicker Recent tab", () => {
     const { panel } = renderWithRecents(false);
     expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "false");
     expect(within(panel).getByRole("listbox", { name: "Model" })).toBeTruthy();
+  });
+
+  it("pairs 200k and 1M Claude variants on one row with inline 200k/1M options", () => {
+    const onModel = vi.fn();
+    const models = [
+      { id: "claude-opus-5-5", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000 },
+      { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+      { id: "claude-sonnet-4-6", label: "Sonnet 4.6", contextWindow: 200_000, other: true },
+      { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", contextWindow: 1_000_000, other: true },
+    ];
+    const { rerender } = render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus-5-5", label: "Opus 5.5", kind: "claude", models, onChange: onModel }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    const opus200k = within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" });
+    const opus1m = within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" });
+    expect(opus200k).toHaveAttribute("aria-selected", "true");
+    expect(opus1m).toHaveAttribute("aria-selected", "false");
+    expect(within(panel).getByRole("option", { name: "Haiku 5.5" })).toBeTruthy();
+
+    fireEvent.click(opus1m);
+    expect(onModel).toHaveBeenCalledWith("claude-opus-5-5[1m]");
+
+    // Reopening with an Other Models 1M choice starts Other Models expanded.
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    rerender(
+      <ModelSettingsPicker
+        model={{ value: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", kind: "claude", models, onChange: onModel }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const reopened = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(reopened).getByRole("button", { name: "Other Models" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(reopened).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("checks the Default context window's variant for a thread saved with a bare Claude id", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus-5-5", label: "Opus 5.5", kind: "claude", models, onChange: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" })).toHaveAttribute("aria-selected", "false");
+  });
+
+  // The automation editor lists a saved id its catalog lacks as a leading row
+  // and names it in the pill; the list must check that row, not a guess.
+  it("checks a leading row that names the saved id over the pair it would resolve to", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{
+          value: "claude-opus-5-5",
+          label: "claude-opus-5-5 (not in this provider's catalog)",
+          kind: "claude",
+          models,
+          leadingOptions: [{ label: "claude-opus-5-5 (not in this provider's catalog)", value: "claude-opus-5-5" }],
+          onChange: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "claude-opus-5-5 (not in this provider's catalog)" }))
+      .toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "false");
+  });
+});
+
+// Rule: on a paired 200k / 1M row, the model name picks the lit chip's
+// window: the thread's own on the chosen row (no change), otherwise the
+// Default context window's variant, or 200k when the catalog marks neither.
+// A chip always picks its own window. Exactly the lit chip is marked lit.
+describe("ModelSettingsPicker paired context row clicks", () => {
+  type DefaultWindow = "1m" | "standard" | "unmarked";
+  const catalog = (defaultWindow: DefaultWindow) => ["opus", "sonnet"].flatMap((model) => [
+    {
+      id: `claude-${model}[200k]`, label: model === "opus" ? "Opus 5.5" : "Sonnet 5.5",
+      ...(defaultWindow === "standard" ? { defaultContextVariant: true } : {}),
+    },
+    {
+      id: `claude-${model}[1m]`, label: model === "opus" ? "Opus 5.5 1M" : "Sonnet 5.5 1M",
+      ...(defaultWindow === "1m" ? { defaultContextVariant: true } : {}),
+    },
+  ]).concat({ id: "claude-haiku", label: "Haiku 5.5" });
+
+  // What the thread has saved, and the row value it selects.
+  const threadValues = [
+    "claude-opus[200k]", "claude-opus[1m]", "claude-sonnet[200k]", "claude-sonnet[1m]", "claude-opus", "claude-haiku",
+  ];
+  const targets = ["name", "200k", "1m"] as const;
+
+  function oracle(defaultWindow: DefaultWindow, thread: string, target: (typeof targets)[number]): string | undefined {
+    const resolved = thread === "claude-opus"
+      ? defaultWindow === "1m" ? "claude-opus[1m]" : "claude-opus[200k]"
+      : thread;
+    const opusChosen = resolved.startsWith("claude-opus[");
+    const wanted = target === "200k" ? "claude-opus[200k]"
+      : target === "1m" ? "claude-opus[1m]"
+        : opusChosen ? resolved
+          : defaultWindow === "1m" ? "claude-opus[1m]" : "claude-opus[200k]";
+    return wanted === resolved ? undefined : wanted;
+  }
+
+  it("picks the lit chip's window from the name and a chip's own window from the chip", () => {
+    const failures: string[] = [];
+    for (const defaultWindow of ["1m", "standard", "unmarked"] as const) {
+      for (const thread of threadValues) {
+        for (const target of targets) {
+          const onChange = vi.fn();
+          render(
+            <ModelSettingsPicker
+              model={{ value: thread, label: thread, kind: "claude", models: catalog(defaultWindow), onChange }}
+            />,
+          );
+          fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+          const panel = screen.getByRole("dialog", { name: "Model settings" });
+          // Found by structure, not accessible name, so the rule runs against
+          // any markup that draws the pair.
+          const name = [...panel.querySelectorAll<HTMLElement>(".model-settings__option--paired-main")]
+            .find((element) => element.textContent?.includes("Opus 5.5"))!;
+          const chips = [...name.closest(".model-settings__option-pair")!
+            .querySelectorAll<HTMLElement>(".model-settings__context-chip")];
+          const chip200k = chips.find((chip) => chip.textContent === "200k")!;
+          const chip1m = chips.find((chip) => chip.textContent === "1M")!;
+          const expected = oracle(defaultWindow, thread, target);
+          const litWindow = expected && target === "name" ? (expected.endsWith("[1m]") ? "1m" : "200k") : undefined;
+          if (litWindow) {
+            const lit = [chip200k, chip1m].filter((chip) => chip.classList.contains("is-lit"));
+            if (lit.length !== 1 || lit[0] !== (litWindow === "1m" ? chip1m : chip200k)) {
+              failures.push(`${defaultWindow} ${thread}: lit chip is not ${litWindow}`);
+            }
+          }
+          fireEvent.click(target === "name" ? name : target === "200k" ? chip200k : chip1m);
+          const got = onChange.mock.calls.map((call) => call[0] as string);
+          const want = expected ? [expected] : [];
+          if (JSON.stringify(got) !== JSON.stringify(want)) {
+            failures.push(`${defaultWindow} ${thread} ${target}: sent ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+          }
+          cleanup();
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("picks the Default context window from a paired Other Models row's name", () => {
+    const onChange = vi.fn();
+    const models = [
+      ...catalog("1m"),
+      { id: "claude-sonnet-4-6[200k]", label: "Sonnet 4.6", other: true },
+      { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", other: true, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus[200k]", label: "Opus 5.5", kind: "claude", models, onChange }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Other Models" }));
+    const name = within(panel).getByRole("option", { name: "Sonnet 4.6" });
+    expect(name).toHaveAttribute("aria-description", "Uses 1M context");
+    expect(within(panel).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveClass("is-lit");
+    fireEvent.click(name);
+    expect(onChange).toHaveBeenCalledWith("claude-sonnet-4-6[1m]");
+  });
+
+  it("tells the name's window in its description and lands Tab on the chosen row's name", () => {
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-sonnet[200k]", label: "Sonnet 5.5", kind: "claude", models: catalog("1m"), onChange: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    const opus = within(panel).getByRole("option", { name: "Opus 5.5" });
+    const sonnet = within(panel).getByRole("option", { name: "Sonnet 5.5" });
+    expect(opus).toHaveAttribute("aria-description", "Uses 1M context");
+    expect(sonnet).toHaveAttribute("aria-description", "Uses 200k context");
+    expect(sonnet).toHaveAttribute("aria-selected", "true");
+    expect(sonnet).toHaveAttribute("tabindex", "0");
+    expect(within(panel).getByRole("option", { name: "Sonnet 5.5 (200k context)" })).toHaveAttribute("tabindex", "-1");
   });
 });

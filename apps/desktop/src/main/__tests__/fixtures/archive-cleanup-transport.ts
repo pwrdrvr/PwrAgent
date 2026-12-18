@@ -1,6 +1,9 @@
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { JsonRpcTransport } from "@pwrdrvr/agent-transport";
 
+type ListParams = { archived?: boolean; cursor?: string; sortKey?: string; limit?: number; sourceKinds?: string[]; searchTerm?: string };
+type ListReply = { result: unknown } | { error: { code: number; message: string } };
+
 /** Contrived protocol data; exercises the production client paginator. */
 export class ArchiveCleanupTransport implements JsonRpcTransport {
   static latest: ArchiveCleanupTransport;
@@ -10,6 +13,7 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
   repeatActiveCursor = false;
   repeatArchivedCursor = false;
   readonly listings: Array<{ archived: boolean; cursor?: string; sortKey?: string }> = [];
+  listReply?: (params: ListParams) => ListReply | undefined;
   private readonly heldKinds = new Set<boolean>();
   private readonly replies: Array<{ archived: boolean; reply: () => void }> = [];
   private readonly listingWaiters: Array<{ archived: boolean; resolve: () => void }> = [];
@@ -54,10 +58,11 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
     const request = JSON.parse(message) as {
       id?: number;
       method?: string;
-      params?: { archived?: boolean; cursor?: string; sortKey?: string; limit?: number; threadId?: string };
+      params?: ListParams & { threadId?: string };
     };
     if (request.id === undefined) return;
     let result: unknown = {};
+    let override: ListReply | undefined;
     if (request.method === "initialize") {
       result = { userAgent: "fixture/1.0", codexHome: "/fixture", platformFamily: "unix", platformOs: "linux" };
     } else if (request.method === "thread/read") {
@@ -67,6 +72,7 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
       const archived = request.params?.archived === true;
       const cursor = request.params?.cursor;
       this.listings.push({ archived, cursor, sortKey: request.params?.sortKey });
+      override = this.listReply?.(request.params ?? {});
       for (const waiter of this.listingWaiters.splice(0)) {
         if (waiter.archived === archived) waiter.resolve();
         else this.listingWaiters.push(waiter);
@@ -86,7 +92,7 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
           nextCursor: !archived && this.repeatActiveCursor && cursor ? cursor : nextCursor };
       }
     }
-    const reply = () => this.messageHandler(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+    const reply = () => this.messageHandler(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...(override ?? { result }) }));
     if (request.method === "thread/list" && this.heldKinds.delete(request.params?.archived === true)) {
       this.replies.push({ archived: request.params?.archived === true, reply });
     } else {

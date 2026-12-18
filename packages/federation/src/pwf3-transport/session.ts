@@ -1,0 +1,957 @@
+import {
+  PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
+  Pwf3ProfileId as Profile, WireErrorCode as E, wireRetryable, type DetCbor,
+} from "@pwragent/shared/contracts/pwf3";
+import { PeerRole, route as routeSchema, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { NativeSubscriptions, subscriptionReset } from "./subscriptions";
+import { decodeNativeRequest, decodeNativeResponse, registeredMethod, type NativeCall, type NativeRoute } from "./native-rpc";
+import * as crypto from "../pwf3-crypto/index";
+import { decodeCbor, encodeCbor } from "../pwf3/cbor";
+import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { collectionRule } from "../pwf3-navigation/policy";
+import { ConsumedCredit, Credit, flow, Mux, protocol, reverseRelay, unwrap } from "./mux";
+
+type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
+export interface Port {
+  write(bytes: Buffer, done: () => void): void;
+  pause(): void;
+  resume(): void;
+  close(code: E): void;
+}
+
+// Only transport metadata crosses this boundary. No payload or endpoint identifiers.
+export interface FrameObserver {
+  selected(method: string, routed?: boolean): void;
+  sent(lane: number, frameType: number, bytes: number, method?: string): void;
+  received(lane: number, frameType: number, bytes: number, error?: E): void;
+}
+
+export interface Options extends crypto.Negotiation {
+  identity: crypto.Identity;
+  role?: PeerRole;
+  /** Restrict registered inbound operations to the installed application delegates. */
+  supportsNative?: (method: string) => boolean;
+  /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
+  routedNavigation?: boolean;
+  /** Desktop direct streams use the same opener parity as relay bindings. */
+  directionalStreams?: boolean;
+  /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
+  receiveScopes?: bigint;
+  pins(): readonly crypto.Pin[];
+  observePairing?: (peer: crypto.Peer) => void;
+  now(): number;
+  ready?(session: Session): void;
+  handle(frame: Pwf3Frame, signal: AbortSignal, session: Session): Promise<void>;
+}
+
+export function fields(...values: DetCbor[]) {
+  return encodeCbor(new Map(values.map((value, index) => [index + 1, value])));
+}
+
+function control(frameType: number, ...values: DetCbor[]): Pwf3Frame {
+  return { lane: 1, flags: 0, streamId: 0, frameType, payload: fields(...values) };
+}
+
+function body(frame: Pwf3Frame): Map<number, DetCbor> {
+  const map = unwrap(decodeCbor(frame.payload));
+  if (!(map instanceof Map)) throw protocol;
+  return map;
+}
+
+function uint(value: DetCbor | undefined) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffffffff) throw protocol;
+  return value;
+}
+
+const methods = new Map<string, readonly [bigint, number, number]>([
+  ["federation.envelope", [1n, 1, 1]],
+  ["backend.readThread", [2n, 1, 1]],
+  ["navigation.read", [1n, 1, 1]],
+  ["collection.subscribe", [1n, 1, 1]],
+  ["thread.interrupt", [4n, 2, 1]],
+]);
+
+function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
+  const base = typeof method === "string" ? methods.get(method) : undefined;
+  if (!base || !(params instanceof Map) || (method !== "navigation.read" && method !== "collection.subscribe")) return base;
+  const collection = collectionRule(params.get(1));
+  return collection ? [collection[0], collection[1], 1] as const : base;
+}
+
+const blobScope = 512n;
+// The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
+// separate internal mask so dropping the forward grant leaves them intact.
+const reverseMaskShift = 16n;
+
+function isPublication({ lane, frameType }: Pwf3Frame) {
+  return lane === 3 && (frameType === Pwf3FrameType.EventStream.SUB_ACK
+    || frameType === Pwf3FrameType.EventStream.EVENT_BATCH);
+}
+
+function dataScope({ lane, frameType }: Pwf3Frame) {
+  if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
+  if (lane === 5) return blobScope;
+  return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
+}
+
+function budget(frame: Pwf3Frame, elapsed: number) {
+  const map = body(frame);
+  const left = uint(map.get(2)) - Math.ceil(elapsed);
+  map.set(2, Math.max(left, 0));
+  return { left, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
+}
+
+function responseValid(call: NativeCall, frame: Pwf3Frame) {
+  const result = decodeCbor(frame.payload);
+  if (!result.ok || !(result.value instanceof Map)) return false;
+  const map = result.value;
+  if (frame.frameType === 3) {
+    try {
+      decodeValue(wireError, map);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const stream = frame.frameType === 5;
+  const key = stream ? 2 : 1;
+  if (map.size !== key || !map.has(key)) return false;
+  const seq = map.get(1);
+  if (stream && (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0 || seq > 0xffffffff)) return false;
+  return decodeNativeResponse(call, map.get(key)!, stream).ok;
+}
+
+export class Session {
+  private client?: ReturnType<typeof crypto.initiate>;
+  private server?: ReturnType<typeof crypto.respond>;
+  private keys?: Keys;
+  private tx?: crypto.RecordCipher;
+  private rx?: crypto.RecordCipher;
+  private frameTime = 0;
+  private txEpoch = 0;
+  private rxEpoch = 0;
+  private expected = 0n;
+  private partial?: { parts: Buffer[]; remaining: number };
+  private readonly codec = { zstd: false };
+  private mux = new Mux(this.codec);
+  private lastRequestId = 0;
+  private allocatedId = 0;
+  private observer?: FrameObserver;
+
+  observeFrames(observer: FrameObserver) {
+    this.observer = observer;
+  }
+
+  allocateRpcId() {
+    const next = Math.max(this.lastRequestId, this.allocatedId) + 1;
+    if (this.closed || next > 0x7fffffff) throw protocol;
+    this.allocatedId = next;
+    return next;
+  }
+  private deliveries = new Map<string, Promise<void>>();
+  private inbound = new Credit();
+  private readonly consumed = new ConsumedCredit();
+  private readonly subscriptions = new NativeSubscriptions();
+  private writing = false;
+  private flushScheduled = false;
+  private pending = 0;
+  private paused = false;
+  private closed?: E;
+  get closeCode() { return this.closed; }
+  private ping?: number;
+  private running = new Map<number, {
+    task: AbortController; required: bigint; native?: NativeCall; onReplySettled?: () => void;
+  }>();
+  private readonly dataTasks = new Map<bigint, AbortController>();
+  private readonly reverseTasks = new Map<bigint, AbortController>();
+  private lifetime = new AbortController();
+  private pendingRpc = new Map<number, { remove: () => void; required: bigint; native?: NativeCall }>();
+  private timer: ReturnType<typeof setInterval>;
+  private selected = 0n;
+  private localGrant = 0n;
+  private remoteGrant = 0n;
+  private remoteRole?: PeerRole;
+  readonly role: PeerRole;
+
+  constructor(private readonly port: Port, private readonly options: Options, pin?: crypto.Pin) {
+    this.role = options.role ?? PeerRole.dual;
+    if (pin) this.client = crypto.initiate(options.identity, options, pin);
+    this.timer = setInterval(() => {
+      if (this.keys && !this.remoteRole) return this.close(protocol);
+      if (!this.keys || this.ping !== undefined) return this.close();
+      this.ping = Math.floor(options.now());
+      this.send(control(3, this.ping));
+    }, 20000);
+    if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
+  }
+
+  get signal() { return this.lifetime.signal; }
+  get localId() { return this.options.identity.id; }
+  get peer() { return this.keys?.peer.id; }
+  get sessionBindingId() { return this.keys?.sessionBindingId; }
+  get features() { return this.selected; }
+  get peerRole() { return this.remoteRole; }
+  get receiveScopes() { return this.localGrant; }
+  get peerReceiveScopes() { return this.remoteGrant; }
+  // Existing transfer bindings follow the original initiator -> responder grant.
+  get scopes() { return this.client ? this.remoteGrant : this.localGrant; }
+  get profiles() { return this.keys?.profiles; }
+
+  // Outbound transfers can be waiting for their first ACK before dispatch
+  // has seen any blob frame. Both directions share the same grant lifetime.
+  get blobSignal(): AbortSignal {
+    if (this.closed || !(this.scopes & blobScope)) return AbortSignal.abort();
+    return this.dataSignal(blobScope);
+  }
+
+  // A resource.open grant covers chunks and acknowledgements in both
+  // directions, including downloads on a read-only link.
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal }>();
+
+  allocateBulkId() {
+    // Keep native bindings clear of the compatibility stream allocator
+    // and of simultaneous opens in the other direction.
+    const id = this.allocateRpcId() * 2 + Number(!!this.client);
+    if (id >= 0x40000000) throw flow;
+    return 0x40000000 + id;
+  }
+
+  bindBulk(streamId: number, scope: bigint, incoming: boolean) {
+    if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
+      || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
+    const reverse = incoming === !!this.client;
+    const signal = this.dataSignal(scope, reverse);
+    this.bulk.set(streamId, { scope, reverse, signal });
+    return { signal, release: () => this.bulk.delete(streamId) };
+  }
+
+  // Grants can only narrow. Retain only bindings live at revocation, keyed
+  // by both ID and protocol so a stale PTY cannot authorize a TCP frame.
+  private readonly retiredDirect = new Map<number, bigint>();
+  private readonly relayLifetimes = new Map<number, AbortController>();
+  private readonly relaySignals = new Map<number, Map<bigint, AbortSignal>>();
+  private readonly retiredRelays = new Set<number>();
+
+  // TCP owner work can outlive its reverse route even while the session
+  // grant stays valid. The relay aborts this signal on either retirement.
+  private readonly tcpRelays = new Map<number, AbortSignal>();
+
+  bindTcpRelay(streamId: number, lifetime: AbortSignal) {
+    lifetime.throwIfAborted();
+    if (streamId < 0x40000000 || this.tcpRelays.has(streamId)) throw protocol;
+    this.tcpRelays.set(streamId, lifetime);
+    lifetime.addEventListener("abort", () => this.tcpRelays.delete(streamId), { once: true });
+  }
+
+  retireDirectStream(scope: bigint, streamId: number) {
+    if (this.closed || !this.options.directionalStreams || streamId <= 0 || streamId >= 0x40000000) return;
+    this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
+  }
+
+  retireRelayStream(streamId: number) {
+    this.retiredRelays.add(streamId);
+    this.relayLifetimes.get(streamId)?.abort();
+    this.relayLifetimes.delete(streamId);
+    this.relaySignals.delete(streamId);
+  }
+
+  streamSignal(scope: bigint, streamId = 0) {
+    const reverse = reverseRelay(streamId)
+      || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
+    const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
+    if (this.closed || (scope & ~grant) || this.retiredRelays.has(streamId)) return AbortSignal.abort();
+    const signal = this.dataSignal(scope, reverse);
+    if (streamId < 0x40000000) return signal;
+    const cached = this.relaySignals.get(streamId)?.get(scope);
+    if (cached) return cached;
+    const lifetime = this.relayLifetimes.get(streamId) ?? new AbortController();
+    this.relayLifetimes.set(streamId, lifetime);
+    const combined = AbortSignal.any([signal, lifetime.signal]);
+    const signals = this.relaySignals.get(streamId) ?? new Map<bigint, AbortSignal>();
+    signals.set(scope, combined);
+    this.relaySignals.set(streamId, signals);
+    return combined;
+  }
+
+  private dataSignal(scope: bigint, reverse = false) {
+    const tasks = reverse ? this.reverseTasks : this.dataTasks;
+    let task = tasks.get(scope);
+    if (!task) {
+      task = new AbortController();
+      tasks.set(scope, task);
+    }
+    return task.signal;
+  }
+
+  refresh() {
+    if (!this.keys || this.closed) return;
+    try {
+      const next = crypto.pinnedScopes(this.keys.peer, this.options.pins()) & this.localGrant;
+      if (next !== this.localGrant) {
+        this.narrow(next, true);
+        this.send(control(10, next));
+      }
+    } catch {
+      this.close(E.ERR_PEER_REVOKED);
+    }
+  }
+
+  private narrow(next: bigint, local: boolean) {
+    const previous = local ? this.localGrant : this.remoteGrant;
+    if (next < 0n || (next & ~previous)) throw protocol;
+    const lost = previous & ~next;
+    if (!lost) return;
+    if (local) this.localGrant = next;
+    else this.remoteGrant = next;
+    const transfer = local !== !!this.client;
+    this.mux.discardRevoked(lost, local, transfer);
+    if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
+    this.subscriptions.revoke(local, lost);
+    const tasks = transfer ? this.dataTasks : this.reverseTasks;
+    for (const [scope, task] of tasks) {
+      if (scope & lost) {
+        tasks.delete(scope);
+        task.abort();
+      }
+    }
+    if (local) {
+      for (const { task, required } of this.running.values()) {
+        if (required & lost) task.abort();
+      }
+    } else {
+      for (const [streamId, { remove, required }] of this.pendingRpc) {
+        if (!(required & lost)) continue;
+        remove();
+        this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+      }
+    }
+  }
+
+  close(code: E = E.ERR_PEER_DISCONNECTED) {
+    if (this.closed) return;
+    this.closed = code;
+    clearInterval(this.timer);
+    this.client?.cancel();
+    this.server?.cancel();
+    this.tx?.zeroize();
+    this.rx?.zeroize();
+    this.keys?.zeroize();
+    this.lifetime.abort();
+    this.subscriptions.close();
+    for (const { task } of this.running.values()) task.abort();
+    for (const task of this.dataTasks.values()) task.abort();
+    for (const task of this.reverseTasks.values()) task.abort();
+    for (const [id, rpc] of this.pendingRpc) {
+      rpc.remove();
+      this.dispatchError(id, code);
+    }
+    this.partial = undefined;
+    this.deliveries.clear();
+    this.port.close(code);
+  }
+
+  private handshake(bytes: Buffer) {
+    if (bytes.length > 4096) throw protocol;
+    const { identity, profiles, features } = this.options;
+    const scopes = this.role === PeerRole.client ? 0n : this.options.scopes;
+    let renew = false;
+    if (this.client) {
+      const reply = crypto.decodeServerAccept(bytes);
+      const { finish, session } = this.client.accept(reply);
+      this.keys = session;
+      this.localGrant = this.role === PeerRole.client ? 0n
+        : (this.options.receiveScopes ?? 0n) & crypto.pinnedScopes(session.peer, this.options.pins()) & 8191n;
+      this.selected = reply.features;
+      this.port.write(crypto.encodeClientFinish({ auth: finish }), () => {});
+    } else if (this.server) {
+      const result = this.server.complete({
+        finish: crypto.decodeClientFinish(bytes).auth, pins: this.options.pins(),
+        observePairing: this.options.observePairing,
+      });
+      this.keys = result;
+      this.localGrant = result.scopes;
+      renew = result.grantRenewRequired;
+    } else {
+      const init = crypto.decodeClientInit(bytes);
+      const common = new Map<number, number>();
+      for (const [id, version] of init.profiles) {
+        const local = profiles.get(id);
+        if (local && id <= Profile.RESOURCE_CHECKOUTS) common.set(id, Math.min(local, version));
+      }
+      this.selected = features & init.features & 511n;
+      this.server = crypto.respond(identity, init, {
+        profiles: common, features: this.selected, scopes: scopes & init.scopes & 8191n,
+      });
+      this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
+      return;
+    }
+    this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
+    const { c2s, s2c } = this.keys;
+    this.frameTime = this.options.now();
+    this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.frameTime);
+    this.rx = new crypto.RecordCipher(this.client ? s2c : c2s, "receive", () => this.options.now());
+    c2s.fill(0);
+    s2c.fill(0);
+    this.mux.push(control(Pwf3FrameType.Control.SESSION_ROLE, this.role, this.localGrant), this.options.now());
+    if (renew) this.mux.push(control(10, this.localGrant), this.options.now());
+    this.flush();
+  }
+
+  // Local request IDs increase for the entire session, even after cancellation.
+  request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal,
+    route?: NativeRoute) {
+    signal.throwIfAborted();
+    if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
+    if (this.pendingRpc.size >= 4096) throw flow;
+    this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other", !!route);
+    const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
+    if (route) envelope.set(5, encodeValue(routeSchema, route));
+    this.lastRequestId = streamId;
+    const rule = rpcRule(method, params);
+    let native: NativeCall | undefined;
+    if (registeredMethod(method)) {
+      const checked = decodeNativeRequest(this, "outgoing", method, params, envelope.get(5));
+      if (!checked.ok) return this.dispatchError(streamId, checked.error.code);
+      native = checked.value;
+      // Dispatch key 3 is the validated request ID. Rebuild the outer
+      // idempotency key on every link, independently of the link stream ID.
+      if (method === "command.dispatch" && params instanceof Map) envelope.set(4, params.get(3));
+    }
+    const payload = encodeCbor(envelope);
+    const required = native?.operation.requiredGrantScopes ?? rule?.[0] ?? 0n;
+    if (this.remoteRole === PeerRole.client || (required & ~this.remoteGrant)) {
+      return this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+    }
+    const cancel = () => {
+      this.pendingRpc.get(streamId)?.remove();
+      if (this.mux.cancelQueued(streamId)) {
+        // Removing a blocked request can expose a smaller same-ID reply.
+        this.scheduleFlush();
+        return;
+      }
+      this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
+    };
+    const timer = setTimeout(() => {
+      cancel();
+      this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED);
+    }, Math.min(remaining, 2147483647));
+    signal.addEventListener("abort", cancel, { once: true });
+    const remove = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      this.pendingRpc.delete(streamId);
+    };
+    this.pendingRpc.set(streamId, { remove, required, native });
+    this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
+  }
+
+  sendPeerDirDelta(payload: Uint8Array) {
+    if (this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA) {
+      this.send({ lane: 1, frameType: 8, streamId: 0, flags: 0, payload });
+    }
+  }
+
+  private navigationAllowed(frame: Pwf3Frame, sending: boolean) {
+    // A feed publisher serves calls. Subscribers receive data under the publisher's grant.
+    const publication = frame.lane === 1 || frame.frameType === 1 || frame.frameType === 3;
+    const intoLocal = publication === sending;
+    const grant = intoLocal ? this.localGrant : this.remoteGrant;
+    return (grant & 1n) !== 0n && (this.profiles?.get(1) ?? 0) >= 1
+      && (frame.lane !== 1 || !!(this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA));
+  }
+
+  private realtimeAllowed(scope: bigint) {
+    return !!this.profiles?.get(scope === 64n ? Profile.REALTIME_PTY : Profile.REALTIME_TCP);
+  }
+
+  // Await each write before pulling the next chunk. The mux owns the credit
+  // decision, so competing producers cannot race on a stale readiness check.
+  sendStream(frame: Pwf3Frame): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
+        || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
+      const closed = () => complete(false);
+      const complete = (sent: boolean) => {
+        this.lifetime.signal.removeEventListener("abort", closed);
+        if (sent) resolve();
+        else reject(new Error("PWF3 stream interrupted"));
+      };
+      this.lifetime.signal.addEventListener("abort", closed, { once: true });
+      this.enqueue(frame, undefined, complete);
+    });
+  }
+
+  discardQueuedRealtime(streamId: number) {
+    this.mux.discardRealtime(streamId);
+    this.scheduleFlush();
+  }
+
+  // The handler may finish before the terminal frame has credit. Transfer
+  // cleanup to the write only when a terminal reply is actually enqueued.
+  trackReply(streamId: number, release: () => void) {
+    const rpc = this.running.get(streamId);
+    if (!rpc || rpc.onReplySettled) throw protocol;
+    rpc.onReplySettled = release;
+    return () => {
+      if (rpc.onReplySettled !== release) return;
+      rpc.onReplySettled = undefined;
+      release();
+    };
+  }
+
+  send(frame: Pwf3Frame, eventCollection?: number): void {
+    if (frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)) {
+      const rpc = this.running.get(frame.streamId);
+      if (rpc?.onReplySettled) {
+        const release = rpc.onReplySettled;
+        rpc.onReplySettled = undefined;
+        if (this.closed) return release();
+        this.signal.addEventListener("abort", release, { once: true });
+        return this.enqueue(frame, eventCollection, () => {
+          // Closing can synchronously cancel this write from an earlier
+          // abort listener. Leave cleanup to our listener in that case.
+          if (this.signal.aborted) return;
+          this.signal.removeEventListener("abort", release);
+          release();
+        });
+      }
+    }
+    this.enqueue(frame, eventCollection);
+  }
+
+  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void) {
+    if (this.closed || !this.tx) return complete?.(false);
+    try {
+      if (!this.remoteRole && frame.lane !== 1) throw protocol;
+      let required = dataScope(frame);
+      let lifetime: AbortSignal | undefined;
+      if (frame.lane === 4 && (!this.realtimeAllowed(required)
+        || this.streamSignal(required, frame.streamId).aborted)) return complete?.(false);
+      if (frame.lane === 3) {
+        const map = body(frame);
+        const id = uint(map.get(1));
+        const policy = this.subscriptions.admit(this, true, frame.frameType, id, map);
+        if (policy === null || (!policy && complete)) return complete?.(false);
+        if (policy?.invalidBatch) {
+          complete?.(false);
+          return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST));
+        }
+        if (policy?.error) {
+          void this.notifyError(subscriptionReset(id, policy.error), this.signal).catch(() => this.close(protocol));
+          return;
+        }
+        if (policy) {
+          required = policy.required;
+          if (isPublication(frame)) {
+            if (!this.mux.canPublish(frame.payload.length)) {
+              complete?.(false);
+              return this.send(subscriptionReset(id, E.ERR_OVERLOADED_BUSY));
+            }
+            lifetime = policy.signal;
+          }
+        } else if (frame.frameType === 5) required = 0n;
+        else if (!this.navigationAllowed(frame, true)) return;
+        else if (eventCollection !== undefined) {
+          const rule = collectionRule(eventCollection);
+          if (!rule || (this.localGrant & rule[0]) !== rule[0] || !this.profiles?.get(rule[1])) return;
+          required = rule[0];
+        }
+      } else if (required === 1n && !this.navigationAllowed(frame, true)) return;
+      if (frame.lane === 2) {
+        if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
+        if (frame.frameType === 2 || frame.frameType === 5) {
+          const rpc = this.running.get(frame.streamId);
+          if (rpc?.task.signal.aborted) return complete?.(false);
+          if (rpc?.native && !responseValid(rpc.native, frame)) {
+            rpc.task.abort();
+            complete?.(false);
+            return this.dispatchError(frame.streamId, E.ERR_INVALID_REQUEST, true);
+          }
+          required = rpc?.required ?? 0n;
+        }
+      }
+      const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
+      if (bulk) {
+        if (bulk.signal.aborted) return complete?.(false);
+        required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
+      }
+      if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
+        required <<= reverseMaskShift;
+      }
+      this.mux.push(frame, this.options.now(), required, lifetime ? sent => {
+        // Cancellation can expose a smaller frame that already has credit.
+        if (!sent) this.scheduleFlush();
+        complete?.(sent);
+      } : complete, lifetime);
+      this.flush();
+    } catch (error) {
+      this.close(error === flow ? flow : protocol);
+    }
+  }
+
+  private scheduleFlush() {
+    // A burst of cancellations and the writer completion share one mux check.
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    queueMicrotask(() => {
+      this.flushScheduled = false;
+      try {
+        this.flushCredit();
+        this.flush();
+      } catch (error) {
+        this.close(error === flow ? flow : protocol);
+      }
+    });
+  }
+
+  private flushCredit() {
+    if (this.writing || this.closed) return;
+    const update = this.consumed.take();
+    if (!update) return;
+    const { lane, stream, delta } = update;
+    this.inbound.change(lane, stream, -delta);
+    this.send(control(6, lane, stream, delta));
+  }
+
+  private flush() {
+    if (this.closed || this.writing || !this.tx) return;
+    const item = this.mux.take();
+    if (!item) return;
+    const { frame } = item;
+    let bytes = item.bytes;
+    let method: string | undefined;
+    if (frame.lane === 2 && frame.frameType === 1) {
+      const updated = budget(frame, this.options.now() - item.queued);
+      if (updated.left <= 0) {
+        this.pendingRpc.get(frame.streamId)?.remove();
+        this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
+        this.scheduleFlush();
+        return;
+      }
+      bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+      method = typeof updated.method === "string" && (methods.has(updated.method) || registeredMethod(updated.method)) ? updated.method : "other";
+    }
+    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    this.writing = true;
+    // Hold the time-based rotation decision stable across a segmented frame.
+    this.frameTime = this.options.now();
+    const records: Buffer[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 65535) {
+      const next = (this.txEpoch + 1) & 255;
+      const sealed = this.tx.send(bytes.subarray(offset, offset + 65535), unwrap(Pwf3Codec.encode(control(7, next))));
+      if (sealed.length === 2) this.txEpoch = next;
+      records.push(...sealed);
+    }
+    const size = bytes.length;
+    const write = () => {
+      if (this.closed) return;
+      const record = records.shift();
+      if (record) this.port.write(record, write);
+      else {
+        this.writing = false;
+        this.observer?.sent(frame.lane, frame.frameType, size, method);
+        item.complete?.(true);
+        this.scheduleFlush();
+      }
+    };
+    write();
+  }
+
+  receive(bytes: Buffer, binary = true) {
+    if (this.closed) return;
+    try {
+      if (!binary) throw protocol;
+      if (!this.rx) return this.handshake(bytes);
+      if (bytes.readBigUInt64BE() !== this.expected) throw protocol;
+      const part = this.rx.receive(bytes);
+      this.expected++;
+      // The count-based rotation can land between consecutive fragments.
+      if (this.partial && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
+        const update = unwrap(Pwf3Codec.decode(part, this.codec));
+        if (update.lane !== 1 || update.frameType !== 7) throw protocol;
+        return this.onControl(update);
+      }
+      // Retain the decrypted records and copy each byte once at completion.
+      let data = part;
+      if (this.partial) {
+        this.partial.remaining -= part.length;
+        if (this.partial.remaining < 0) throw protocol;
+        this.partial.parts.push(part);
+        if (this.partial.remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          return;
+        }
+        data = Buffer.concat(this.partial.parts);
+        this.partial = undefined;
+      } else {
+        const header = unwrap(Pwf3Codec.decodeHeader(part, this.codec));
+        const remaining = header.payloadLen + 16 - part.length;
+        if (remaining > 0) {
+          if (part.length !== 65535) throw protocol;
+          this.partial = { parts: [part], remaining };
+          return;
+        }
+      }
+      const frame = unwrap(Pwf3Codec.decode(data, this.codec));
+      if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
+      if (frame.lane === 1) this.onControl(frame);
+      else {
+        if (this.observer) {
+          const error = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
+          this.observer.received(frame.lane, frame.frameType, data.length,
+            error && (error.ok ? error.value.code : E.ERR_PROTOCOL_VIOLATION));
+        }
+        this.deliver(frame, data.length);
+      }
+    } catch (error) {
+      this.close(error instanceof crypto.NegotiationError ? error.code : error === flow ? flow : protocol);
+    }
+  }
+
+  private onControl(frame: Pwf3Frame) {
+    const map = body(frame);
+    const first = map.get(1);
+    switch (frame.frameType) {
+      case Pwf3FrameType.Control.SESSION_ROLE: {
+        if (this.remoteRole || frame.flags) throw protocol;
+        const { role, receiveScopes } = decodeValue(sessionRole, map);
+        if (this.client && (receiveScopes & ~this.keys!.scopes)) throw protocol;
+        this.remoteRole = role;
+        this.remoteGrant = receiveScopes;
+        this.options.ready?.(this);
+        break;
+      }
+      case 3:
+        if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
+        this.send(control(4, first));
+        break;
+      case 4:
+        if (first !== this.ping) throw protocol;
+        this.ping = undefined;
+        break;
+      case 6:
+        this.mux.credit.change(uint(first), uint(map.get(2)), -uint(map.get(3)));
+        this.flush();
+        break;
+      case 7:
+        if (first !== ((this.rxEpoch + 1) & 255)) throw protocol;
+        this.rxEpoch = first;
+        this.expected = 0n;
+        this.rx!.acceptKeyUpdate();
+        break;
+      case 8:
+        void this.dispatch(frame).catch(() => this.close(protocol));
+        break;
+      case 10:
+        if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
+        this.narrow(BigInt(first), false);
+        // Dropping a blocked request can expose a reply on the same stream ID.
+        this.scheduleFlush();
+        break;
+      case 9:
+        this.close();
+        break;
+      default:
+        throw protocol;
+    }
+  }
+
+  private dispatchError(streamId: number, code: E, remote = false) {
+    const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
+      payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
+    if (remote) this.send(error);
+    else {
+      // A terminal notification must remain deliverable after the session signal aborts.
+      const signal = this.closed ? new AbortController().signal : this.lifetime.signal;
+      void this.notifyError(error, signal).catch(() => this.close());
+    }
+  }
+
+  private async notifyError(frame: Pwf3Frame, signal: AbortSignal) {
+    await this.options.handle(frame, signal, this);
+  }
+
+  private deliver(frame: Pwf3Frame, size: number) {
+    const { lane, streamId } = frame;
+    this.inbound.change(lane, streamId, size);
+    const retained = Math.max(size, frame.payload.length);
+    this.pending += retained;
+    if (!this.paused && this.pending >= 2097152) {
+      this.paused = true;
+      this.port.pause();
+    }
+    // Each peer allocates its own RPC IDs. A request can wait for an ACK
+    // on our same-numbered call. Keep its handler off the reply queue,
+    // where stream items and the terminal response must stay ordered.
+    const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
+    // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
+    const cancel = lane === 2 && frame.frameType === 4;
+    const previous = cancel ? undefined : this.deliveries.get(key);
+    const run = () => this.closed ? undefined : this.dispatch(frame);
+    const work = previous ? previous.then(run) : this.dispatch(frame);
+    const done = work.then(() => {
+      if (this.closed) return;
+      const stream = (lane === 2 && frame.frameType === 5) || (lane === 3 && frame.frameType === 1);
+      const flush = !stream || !!(frame.flags & Pwf3Flag.END_STREAM) || this.deliveries.get(key) === done;
+      this.consumed.consume(lane, streamId, size, flush);
+      this.pending -= retained;
+      this.flushCredit();
+      if (this.paused && this.pending < 512 * 1024) {
+        this.paused = false;
+        this.port.resume();
+      }
+    }).catch(error => this.close(error === flow ? flow : protocol));
+    if (!cancel) {
+      this.deliveries.set(key, done);
+      void done.then(() => {
+        if (this.deliveries.get(key) === done) this.deliveries.delete(key);
+      });
+    }
+  }
+
+  private subscriptionError(map: Map<number, DetCbor>) {
+    if (this.role === PeerRole.client) return E.ERR_SCOPE_DENIED;
+    const topic = map.get(2);
+    const rule = collectionRule(topic);
+    if (!rule || topic === Id.PEER_DIRECTORY) return E.ERR_INVALID_REQUEST;
+    if ((rule[0] & ~this.localGrant) || !this.profiles?.get(rule[1]) || !this.profiles.get(1)) {
+      return E.ERR_SCOPE_DENIED;
+    }
+  }
+
+  /** Fail one running or queued reply without cancelling a crossed call on the same ID. */
+  abortReply(streamId: number, code: E) {
+    this.cancelReply(streamId, code);
+  }
+
+  private cancelReply(streamId: number, code?: E) {
+    const task = this.running.get(streamId)?.task;
+    if (code !== undefined && task?.signal.aborted) return;
+    // A relay handler can settle while its last send still waits for credit.
+    // Unlink queued data before synchronous abort listeners can trigger a flush.
+    const discarded = this.mux.cancelReply(streamId);
+    if (!task && !discarded) return;
+    task?.abort();
+    if (code === undefined) return this.scheduleFlush();
+    // Sending an error flushes the mux. Let all listeners on a shared route
+    // unlink their replies before any of those writes can start.
+    queueMicrotask(() => this.dispatchError(streamId, code, true));
+  }
+
+  private async dispatch(frame: Pwf3Frame) {
+    const { lane, streamId, frameType } = frame;
+    if (lane !== 2) {
+      const scope = dataScope(frame);
+      if (lane === 5) {
+        const binding = this.bulk.get(streamId);
+        if (binding) return this.options.handle(frame, binding.signal, this);
+        // A late abort/ACK can cross a completed or revoked native binding.
+        if (streamId >= 0x40000000 && frameType !== 1) return;
+      }
+      if (lane === 3) {
+        const map = body(frame);
+        const id = uint(map.get(1));
+        const policy = this.subscriptions.admit(this, false, frameType, id, map, this.options.supportsNative);
+        if (policy === null) return;
+        if (policy?.invalidBatch) {
+          this.send({ lane, frameType: Pwf3FrameType.EventStream.SUB_CLOSE, streamId, flags: 0,
+            payload: fields(id, E.ERR_INVALID_REQUEST) });
+          return this.notifyError(subscriptionReset(id, E.ERR_INVALID_REQUEST), this.signal);
+        }
+        if (policy?.error) return this.send(subscriptionReset(id, policy.error));
+        if (policy) return this.options.handle(frame, policy.signal, this);
+        if (frameType === 2) {
+          const code = this.subscriptionError(map);
+          if (code) return this.send({ lane, frameType: 5, flags: 0, streamId, payload: fields(id, 0, code) });
+        } else if (frameType !== 5 && !this.navigationAllowed(frame, false)) return this.close(E.ERR_SCOPE_DENIED);
+      } else if (scope === 1n) {
+        if (frameType !== 5 && !this.navigationAllowed(frame, false)) return this.close(E.ERR_SCOPE_DENIED);
+      } else if (lane === 4) {
+        const signal = this.streamSignal(scope, streamId);
+        if (!this.realtimeAllowed(scope)) return this.close(E.ERR_PROFILE_UNSUPPORTED);
+        if (signal.aborted) {
+          // Delayed data and close frames can cross a grant renewal. TCP_OPEN
+          // always requests a new binding, even if it reuses a retired ID.
+          if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
+          return this.close(E.ERR_SCOPE_DENIED);
+        }
+        const relay = scope === 128n && this.tcpRelays.get(streamId);
+        if (relay && (frameType === 3 || frameType === 4)) {
+          try {
+            await this.options.handle(frame, relay, this);
+          } catch (error) {
+            // Retirement can destroy a socket during connect or write.
+            // Errors on a still-live binding retain normal failure handling.
+            if (!relay.aborted) throw error;
+          }
+          return;
+        }
+        return this.options.handle(frame, signal, this);
+      } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
+      return this.options.handle(frame, this.dataSignal(scope), this);
+    }
+    if (frameType === 4) return this.cancelReply(streamId);
+    if (frameType !== 1) {
+      const rpc = this.pendingRpc.get(streamId);
+      if (!rpc) return;
+      if (rpc.native && !responseValid(rpc.native, frame)) {
+        rpc.remove();
+        return this.dispatchError(streamId, E.ERR_INVALID_REQUEST);
+      }
+      if (frameType !== 5) rpc.remove();
+      return this.options.handle(frame, this.lifetime.signal, this);
+    }
+    if (this.role === PeerRole.client) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+    const decoded = decodeCbor(frame.payload);
+    if (!decoded.ok || !(decoded.value instanceof Map)) return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+    const envelope = decoded.value;
+    const method = envelope.get(1);
+    const left = envelope.get(2);
+    if (typeof method !== "string" || typeof left !== "number" || !Number.isInteger(left) || left < 0 || left > 0xffffffff
+      || !envelope.has(3) || [...envelope.keys()].some(key => key < 1 || key > 5)) {
+      return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+    }
+    const params = envelope.get(3);
+    let rule = rpcRule(method, params);
+    let native: NativeCall | undefined;
+    if (registeredMethod(method)) {
+      const checked = decodeNativeRequest(this, "incoming", method, params, envelope.get(5));
+      if (!checked.ok) return this.dispatchError(streamId, checked.error.code, true);
+      native = checked.value;
+      if (method === "command.dispatch" && (!(params instanceof Map) || envelope.get(4) !== params.get(3))) {
+        return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+      }
+      if (this.options.supportsNative && !this.options.supportsNative(method)) {
+        return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+      }
+      const op = native.operation;
+      rule = [op.requiredGrantScopes, op.profileId, op.profileVersion];
+    }
+    // A route must never fall through to a reader of this gateway's own inventory.
+    if (envelope.has(5) && (method === "navigation.read"
+      || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation))) {
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+    }
+    if (!rule || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+      return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+    }
+    if (!native && rule[0] & 1n && !this.profiles?.get(1)) {
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+    }
+    if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
+    if (this.running.has(streamId)) throw protocol;
+    const task = new AbortController();
+    this.running.set(streamId, { task, required: rule[0], native });
+    const timer = setTimeout(() => this.cancelReply(streamId), Math.min(left, 2147483647));
+    try {
+      await this.options.handle(frame, task.signal, this);
+    } catch (error) {
+      // A rejected sendStream wakes a producer blocked on the cancelled RPC.
+      if (!task.signal.aborted) throw error;
+    } finally {
+      clearTimeout(timer);
+      this.running.delete(streamId);
+    }
+  }
+}

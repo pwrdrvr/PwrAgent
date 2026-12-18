@@ -152,6 +152,13 @@ export type StackedAreaBand = {
   upper: number[];
   /** This series's own non-cumulative contribution at each trend bucket. */
   values: number[];
+  /**
+   * Whether to draw the band's upper edge at each bucket: when it is at least
+   * `MIN_STROKED_BAND_SHARE` of the chart's peak, or the bucket's largest band.
+   * A sliver's edge sits on the band below it, so stroking it would paint a
+   * near-zero provider's color along that band's top (or along the total).
+   */
+  stroked: boolean[];
 };
 
 export type UsageActivityOverview = {
@@ -169,6 +176,8 @@ export type UsageActivityOverview = {
 };
 
 const MAX_CHARTED_PROVIDERS = 5;
+/** Bands thinner than this share of the chart's peak get no edge line. */
+export const MIN_STROKED_BAND_SHARE = 0.01;
 const HOUR = 3_600_000;
 
 const isPricedUsd = (line: ThreadUsageLineRecord): boolean =>
@@ -578,7 +587,7 @@ export function buildUsageActivityOverview(params: {
   ];
 
   const running = Array<number>(trend.length).fill(0);
-  const stackedBands: StackedAreaBand[] = bandSpecs.map((spec) => {
+  const unstrokedBands = bandSpecs.map((spec) => {
     const lower = [...running];
     const values = trend.map((point) => {
       const entry = point.byProvider[spec.key];
@@ -592,6 +601,23 @@ export function buildUsageActivityOverview(params: {
     return { ...spec, lower, upper, values };
   });
   const stackedPeak = running.reduce((peak, value) => Math.max(peak, value), 0);
+  const minStrokedValue = stackedPeak * MIN_STROKED_BAND_SHARE;
+  // The bucket's largest band keeps its line even on a quiet bucket, so a
+  // low-usage stretch still has an outline instead of reading as zero.
+  const largestBandAt = trend.map((_, index) => {
+    let largest = -1;
+    unstrokedBands.forEach((band, bandIndex) => {
+      if (band.values[index] > 0 && (largest < 0 || band.values[index] > unstrokedBands[largest].values[index])) {
+        largest = bandIndex;
+      }
+    });
+    return largest;
+  });
+  const stackedBands: StackedAreaBand[] = unstrokedBands.map((band, bandIndex) => ({
+    ...band,
+    stroked: band.values.map((value, index) =>
+      value > 0 && (value >= minStrokedValue || largestBandAt[index] === bandIndex)),
+  }));
 
   const totalInput = cachedInputTokens + uncachedInputTokens;
   return {

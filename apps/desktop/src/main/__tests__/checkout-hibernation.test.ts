@@ -36,7 +36,9 @@ import {
 import { registerWorktreeTerminalOwner } from "../terminal/worktree-terminals";
 import { ArchiveWorktreeTransport } from "./fixtures/archive-worktree-transport";
 import type { CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
+import * as codexEnvironmentConfig from "../app-server/codex-environment-config";
 import { inspectRegisterableWorktree } from "../app-server/worktree-maintenance-registration";
+import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 
 /**
  * Real Git and real SQLite. Each keep case builds the Git state it names
@@ -498,6 +500,46 @@ describe("hibernating a checkout (real Git)", () => {
 });
 
 describe("idle checkout hibernation and restore", () => {
+  it("keeps a shared Codex checkout through a development background sweep", ownFixtureTest(async () => {
+    const fixture = await createFixture({ worktreeRoot: ".codex" });
+    vi.stubEnv("CODEX_HOME", path.join(fixture.root, ".codex"));
+    vi.stubEnv("PWRAGENT_HOME", path.join(fixture.root, "dev-home"));
+    const edit = "uncommitted work in a shared Codex checkout\n";
+    await writeFile(path.join(fixture.worktree, "file.txt"), edit);
+    const host = getOwnerHostServices();
+    const developmentHost = { ...host, disableAutomaticCheckoutHibernation: true };
+    installOwnerHostServices(developmentHost);
+    try {
+      const { registry, store } = fixture.open();
+      expect(await store.getThreadOverlayState(identity)).toBeUndefined();
+      const hibernation = await sweep(registry);
+      const refs = (await git(fixture.repo, ["for-each-ref", "--format=%(refname)", "refs/codex/snapshots/"])).trim();
+      expect({
+        hibernation,
+        checkoutExists: await exists(fixture.worktree),
+        snapshotRefs: refs,
+        snapshot: await snapshotOf(store),
+      }).toEqual({
+        hibernation: { checked: 0, hibernated: 0, kept: {}, skipped: "Automatic hibernation is off in development builds" },
+        checkoutExists: true,
+        snapshotRefs: "",
+        snapshot: undefined,
+      });
+      const registrations = await git(fixture.repo, ["worktree", "list", "--porcelain"]);
+      expect(registrations.replaceAll("\\", "/")).toContain(fixture.worktree.replaceAll("\\", "/"));
+      expect(await readFile(path.join(fixture.worktree, "file.txt"), "utf8")).toBe(edit);
+
+      // An operator who explicitly runs a sweep can still exercise hibernation.
+      await registry.sweepInactiveThreads({ manual: true });
+      expect(registry.getThreadArchiveSweepStatus().hibernation).toMatchObject({ checked: 1, hibernated: 1 });
+      const snapshot = await snapshotOf(store);
+      expect(snapshot?.state).toBe("hibernated");
+      expect(await git(fixture.repo, ["show", `${snapshot!.snapshotRef}:file.txt`])).toBe(edit);
+    } finally {
+      installOwnerHostServices(host);
+    }
+  }));
+
   it("hibernates an idle checkout with one commit and restores it on the same path, branch and tree", ownFixtureTest(async () => {
     const fixture = await createFixture();
     await writeFile(path.join(fixture.worktree, "file.txt"), "uncommitted edit\n");
@@ -624,6 +666,25 @@ describe("idle checkout hibernation and restore", () => {
     expect(recreate).toHaveBeenCalledTimes(1);
     expect(started).toHaveBeenCalledTimes(2);
     expect(await readFile(path.join(fixture.worktree, "file.txt"), "utf8")).toBe("uncommitted edit\n");
+  }));
+
+  it("starts from the main checkout when a hibernated Codex worktree lost its checkpoint and branch", ownFixtureTest(async () => {
+    const fixture = await createFixture();
+    const { registry, store } = fixture.open();
+    expect(await sweep(registry)).toMatchObject({ hibernated: 1 });
+    const saved = (await snapshotOf(store))!;
+    await git(fixture.repo, ["update-ref", "-d", saved.snapshotRef]);
+    await git(fixture.repo, ["branch", "-D", "owned"]);
+    await store.upsertWorktreeSnapshot({ ...identity, snapshot: {
+      ...saved, snapshotCommit: "f".repeat(40), sourceHead: "e".repeat(40),
+    } });
+    const start = stubProviderTurnStart(registry);
+    await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+    expect(start).toHaveBeenCalledOnce();
+    expect((await git(fixture.worktree, ["rev-parse", "HEAD"])).trim())
+      .toBe((await git(fixture.repo, ["rev-parse", "HEAD"])).trim());
+    expect((await git(fixture.worktree, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("HEAD");
+    expect(await snapshotOf(store)).toMatchObject({ state: "restored" });
   }));
 
   it.each([false, true])("keeps a queued send behind its own checkout restore (delayed acknowledgement: %s)", ownFixtureTest(async (delayAcknowledgement) => {
@@ -956,6 +1017,37 @@ describe("Restore now and Keep it awake", () => {
     releaseSetup();
     await restore;
     expect(registry.readCheckoutHibernation(identity)).toEqual({ restoring: false });
+  }));
+
+  it("records an environment read timeout as a setup failure after checkout restore", ownFixtureTest(async () => {
+    const fixture = await createFixture({ environment: true });
+    const runner = vi.fn<CodexEnvironmentCommandRunner>(async () => ({ exitCode: 0, output: "installed", durationMs: 1 }));
+    const { registry, store } = fixture.open(ON, { commandRunner: runner });
+    await store.setThreadCodexEnvironmentRuntime({ ...identity, codexEnvironmentRuntime: {
+      environmentId: "env", environmentName: "Env", executionTarget: "local", setupStatus: "completed",
+      shellEnvironment: { PATH: "/old/setup" },
+    } });
+    await sweep(registry);
+    const original = codexEnvironmentConfig.listCodexEnvironmentOptions;
+    const read = vi.spyOn(codexEnvironmentConfig, "listCodexEnvironmentOptions")
+      .mockImplementation((cwd) => cwd === fixture.worktree
+        ? Promise.reject(Object.assign(new Error("Environment read timed out"), { code: "ETIMEDOUT" }))
+        : original(cwd));
+    try {
+      const { writes } = await measureSqliteWrites(() =>
+        registry.setThreadCheckoutHibernation({ ...identity, restore: true }));
+      expect(await snapshotOf(store)).toMatchObject({ state: "restored" });
+      const runtime = (await store.getThreadOverlayState(identity))?.codexEnvironmentRuntime;
+      expect(runtime).toMatchObject({
+        cwd: fixture.worktree, setupStatus: "failed", setupOutput: "Environment read timed out",
+      });
+      expect(runtime?.shellEnvironment).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+      expectSqliteWriteBudget({ scenario: "checkout-hibernation-restore-environment-timeout",
+        note: "restore one hibernated checkout and record environment discovery failure", writes });
+    } finally {
+      read.mockRestore();
+    }
   }));
 });
 

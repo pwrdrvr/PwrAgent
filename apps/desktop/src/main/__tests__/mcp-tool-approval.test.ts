@@ -93,8 +93,8 @@ function makeMemoryStore() {
 const OWN_TOOLS = [
   { name: "list_ci_runs", annotations: { readOnlyHint: true } },
   { name: "call_mcp_tool", annotations: { readOnlyHint: false } },
-  { name: "update_review_item", annotations: { readOnlyHint: false } },
-  { name: "add_todo", annotations: { readOnlyHint: false } },
+  { name: "mutate_thread", annotations: { readOnlyHint: false } },
+  { name: "send_message_to_thread", annotations: { readOnlyHint: false } },
 ] as const;
 
 function federationRoundTrip(
@@ -147,7 +147,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
       await client.initialize();
       const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
 
-      // First wrapped call to update_review_item (even if Antigravity offers native allow_always).
+      // First wrapped call to mutate_thread (even if Antigravity offers native allow_always).
       const firstOutcome = await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
         toolCall: {
@@ -156,12 +156,11 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           name: "mcp_pwragent_call_pwragent_tool",
           title: "Run mcp_pwragent_call_pwragent_tool",
           rawInput: {
-            toolName: "update_review_item",
-            toolSummary: "Settle finding 1 as addressed",
+            toolName: "mutate_thread",
+            toolSummary: "Archive idle thread",
             arguments: {
-              id: "review-1",
-              itemId: "finding-1",
-              status: "addressed",
+              threadId: "thread-1",
+              archived: true,
               apiKey: "sk-SECRET-SHOULD-NOT-LEAK",
             },
           },
@@ -177,15 +176,15 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
       expect(firstOutcome).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
       expect(asked).toHaveLength(1);
       const req = asked[0]!;
-      expect(req.params.acpMcpToolName).toBe("update_review_item");
-      expect(req.params.acpMcpToolDetail).toContain("\"status\": \"addressed\"");
+      expect(req.params.acpMcpToolName).toBe("mutate_thread");
+      expect(req.params.acpMcpToolDetail).toContain("\"archived\": true");
       expect(req.params.acpMcpToolDetail).toContain("\"[redacted]\"");
       expect(JSON.stringify(req)).not.toContain("sk-SECRET-SHOULD-NOT-LEAK");
-      expect(req.params.prompt).toContain("update_review_item");
-      expect(req.params.prompt).toContain("Settle finding 1 as addressed");
+      expect(req.params.prompt).toContain("mutate_thread");
+      expect(req.params.prompt).toContain("Archive idle thread");
       expect(buildPendingRequestActions(req).map((a) => a.label)).toEqual([
         "Allow",
-        "Allow update_review_item for this conversation",
+        "Allow mutate_thread for this conversation",
         "Deny",
         "Cancel turn",
       ]);
@@ -196,9 +195,9 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         questions: [],
         seenKeys: [],
       });
-      expect(wait?.title).toBe("Use update_review_item");
+      expect(wait?.title).toBe("Use mutate_thread");
       const choices = wait ? approvalChoices(wait) : undefined;
-      expect(choices?.alternatives.some((c) => c.label === "Allow update_review_item for this conversation")).toBe(true);
+      expect(choices?.alternatives.some((c) => c.label === "Allow mutate_thread for this conversation")).toBe(true);
 
       const notices = buildApprovalNotices({
         waits: wait ? [wait] : [],
@@ -208,14 +207,14 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         onHide: () => {},
         onHideAll: () => {},
       });
-      expect(notices[0]?.facts).toEqual([{ label: "MCP tool", value: "update_review_item" }]);
+      expect(notices[0]?.facts).toEqual([{ label: "MCP tool", value: "mutate_thread" }]);
 
       const intent = buildApprovalIntent({ createdAt: 1, id: "msg-1", request: req });
-      expect(intent.body).toContain("update_review_item");
+      expect(intent.body).toContain("mutate_thread");
       expect(intent.body).not.toContain("mcp_pwragent_call_pwragent_tool");
       expect(intent.body).not.toContain("sk-SECRET-SHOULD-NOT-LEAK");
 
-      // Second wrapped call to update_review_item: auto-approved via PwrAgent's scoped grant.
+      // Second wrapped call to mutate_thread: auto-approved via PwrAgent's scoped grant.
       const secondOutcome = await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
         toolCall: {
@@ -223,7 +222,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           kind: "other",
           name: "mcp_pwragent_call_pwragent_tool",
           title: "Run mcp_pwragent_call_pwragent_tool",
-          rawInput: { toolName: "update_review_item", arguments: { id: "review-1", itemId: "finding-2", status: "addressed" } },
+          rawInput: { toolName: "mutate_thread", arguments: { threadId: "thread-2", archived: true } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -233,7 +232,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
       expect(secondOutcome).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
       expect(asked).toHaveLength(1);
 
-      // Different wrapped tool (add_todo) MUST still ask!
+      // Different wrapped tool (send_message_to_thread) MUST still ask!
       pickConversationGrant = false;
       await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
@@ -241,7 +240,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           toolCallId: "tc-3",
           kind: "other",
           name: "mcp_pwragent_call_pwragent_tool",
-          rawInput: { toolName: "add_todo", arguments: { title: "Follow up" } },
+          rawInput: { toolName: "send_message_to_thread", arguments: { threadId: "t2", message: "Follow up" } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -249,15 +248,15 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 3);
       expect(asked).toHaveLength(2);
-      expect(asked[1]!.params.acpMcpToolName).toBe("add_todo");
+      expect(asked[1]!.params.acpMcpToolName).toBe("send_message_to_thread");
 
-      // Same tool name on a different server (`mcp_linear_update_review_item`) MUST still ask!
+      // Same tool name on a different server (`mcp_linear_mutate_thread`) MUST still ask!
       await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
         toolCall: {
           toolCallId: "tc-4",
           kind: "other",
-          name: "mcp_linear_update_review_item",
+          name: "mcp_linear_mutate_thread",
           rawInput: { id: "lin-1" },
         },
         options: [
@@ -266,7 +265,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 4);
       expect(asked).toHaveLength(3);
-      expect(asked[2]!.params.acpMcpToolName).toBe("linear / update_review_item");
+      expect(asked[2]!.params.acpMcpToolName).toBe("linear / mutate_thread");
 
       // Reloading with a colliding server (`pwragent_call`) drops grants and fails closed in display.
       await client.closeSessionForTransfer(session.sessionId);
@@ -279,7 +278,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           toolCallId: "tc-5",
           kind: "other",
           name: "mcp_pwragent_call_pwragent_tool",
-          rawInput: { toolName: "update_review_item", arguments: { id: "review-1" } },
+          rawInput: { toolName: "mutate_thread", arguments: { threadId: "thread-1" } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -483,8 +482,8 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           _meta: { "x.ai/tool": { name: "use_tool" } },
           rawInput: {
             variant: "UseTool",
-            tool_name: "pwragent__update_review_item",
-            tool_input: { id: "r1", itemId: "f1", status: "addressed" },
+            tool_name: "pwragent__mutate_thread",
+            tool_input: { threadId: "t1", archived: true },
           },
         },
         options: [
@@ -495,15 +494,15 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
       }, 2);
       expect(mutOutcome).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
       expect(asked).toHaveLength(1);
-      expect(asked[0]!.params.acpMcpToolName).toBe("update_review_item");
+      expect(asked[0]!.params.acpMcpToolName).toBe("mutate_thread");
       expect(buildPendingRequestActions(asked[0]!).map((a) => a.label)).toEqual([
         "Allow",
-        "Allow update_review_item for this conversation",
+        "Allow mutate_thread for this conversation",
         "Deny",
         "Cancel turn",
       ]);
 
-      // Repeating update_review_item auto-approves; calling add_todo still asks.
+      // Repeating mutate_thread auto-approves; calling send_message_to_thread still asks.
       await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
         toolCall: {
@@ -511,7 +510,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           kind: "other",
           title: "use_tool",
           _meta: { "x.ai/tool": { name: "use_tool" } },
-          rawInput: { variant: "UseTool", tool_name: "pwragent__update_review_item", tool_input: { id: "r1", itemId: "f2" } },
+          rawInput: { variant: "UseTool", tool_name: "pwragent__mutate_thread", tool_input: { threadId: "t2", archived: true } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -527,7 +526,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           kind: "other",
           title: "use_tool",
           _meta: { "x.ai/tool": { name: "use_tool" } },
-          rawInput: { variant: "UseTool", tool_name: "pwragent__add_todo", tool_input: { title: "Next" } },
+          rawInput: { variant: "UseTool", tool_name: "pwragent__send_message_to_thread", tool_input: { threadId: "t2", message: "Next" } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -535,7 +534,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 4);
       expect(asked).toHaveLength(2);
-      expect(asked[1]!.params.acpMcpToolName).toBe("add_todo");
+      expect(asked[1]!.params.acpMcpToolName).toBe("send_message_to_thread");
     } finally {
       await client.dispose();
     }
@@ -763,7 +762,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           rawInput: {
             variant: "UseTool",
             tool_name: "call_pwragent_tool",
-            tool_input: { toolName: "update_review_item", arguments: { id: "r1" } },
+            tool_input: { toolName: "mutate_thread", arguments: { threadId: "t1" } },
           },
         },
         options: [
@@ -772,7 +771,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 3);
       expect(asked).toHaveLength(3);
-      expect(asked[2]!.params.acpMcpToolName).toBe("update_review_item");
+      expect(asked[2]!.params.acpMcpToolName).toBe("mutate_thread");
 
       // Namespaced call_pwragent_tool must not inherit bare grant key.
       await transport.emitRequest("session/request_permission", {
@@ -785,7 +784,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           rawInput: {
             variant: "UseTool",
             tool_name: "pwragent__call_pwragent_tool",
-            tool_input: { toolName: "update_review_item", arguments: { id: "r1" } },
+            tool_input: { toolName: "mutate_thread", arguments: { threadId: "t1" } },
           },
         },
         options: [

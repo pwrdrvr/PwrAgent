@@ -238,7 +238,7 @@ test("picks dispatch settings with the keyboard and remembers them on the raisin
     // the active row.
     const destinationField = stack.getByRole("combobox", { name: "Find destination thread" });
     await destinationField.fill("Per-route rate limits");
-    await expect(stack.getByRole("option", { name: /Per-route rate limits/ })).toBeVisible();
+    await expect(stack.getByRole("row", { name: /Per-route rate limits/ })).toBeVisible();
     await expect(stack.getByRole("button", { name: "Search", exact: true })).toHaveCount(0);
     await destinationField.press("Enter");
     await expect(stack.getByRole("button", { name: "Send request", exact: true })).toBeEnabled();

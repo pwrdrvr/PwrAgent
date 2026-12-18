@@ -199,6 +199,11 @@ export function getExistingRuntimeFederationLeaseCoordinator():
   return coordinator;
 }
 
+export function disposeRuntimeFederationLeaseCoordinator(): void {
+  coordinator?.shutdownSync();
+  coordinator = null;
+}
+
 export function setRuntimeFederationLeaseCoordinatorForTests(
   next: RuntimeFederationLeaseCoordinator | null,
 ): void {

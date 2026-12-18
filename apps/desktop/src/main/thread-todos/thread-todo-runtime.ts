@@ -1,3 +1,5 @@
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { localMemberRole } from "../member-containment";
 import { randomUUID } from "node:crypto";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { assertMergeNotHeld } from "../app-server/thread-dependency-merge-hold";
@@ -22,6 +24,7 @@ import type {
   PwrAgentFederationContext,
 } from "@pwragent/shared/contracts/federation-tools";
 import type {
+  DirectorTodoDestination,
   RaiseThreadTodoPlanRequest,
   ThreadTodo,
   ThreadTodoMergeMethod,
@@ -36,7 +39,8 @@ import {
   threadTodoPlacementParent,
   threadTodoProjectIsChoosable,
 } from "@pwragent/shared/contracts/thread-todos";
-import { NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+import { buildThreadIdentityKey, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
@@ -48,17 +52,23 @@ import {
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
+import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import type { LegacyParentResolver } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
 import { buildPullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { resolveGitHubRepoForCheckoutAction } from "../pr-status/git-remote";
 import { parsePrRefFromUrl } from "../pr-status/github-graphql-client";
+import { mergeForgePullRequest } from "../pr-status/forge-thread-pull-request-merge";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher.js";
 import { readPullRequestBase } from "../pr-status/pull-request-base-lookup";
 import { createThreadTodoStorage } from "../storage/desktop-runtime-storage.js";
 import {
+  findExactThreadTodoDirectory,
   findPeerThreadTodoProject,
+  hydrateThreadTodosProjectIdentity,
   threadTodoProjectIdentity,
   matchThreadTodoProject,
   threadTodoProjectChoices,
@@ -74,6 +84,7 @@ import {
 import {
   ThreadTodoError,
   ThreadTodoService,
+  isThreadTodoDraft,
   type AddThreadTodoInput,
   type ThreadTodoActionPatch,
   type ThreadTodoActionRunners,
@@ -93,6 +104,7 @@ import {
   ReviewAutoFixDispatcher,
   reviewAutoFixMessage,
   setReviewAutoFixListener,
+  type ReviewAutoFixDispatcherDeps,
 } from "../thread-reviews/review-auto-fix";
 
 const threadTodoLog = getMainLogger("pwragent:thread-todos");
@@ -101,7 +113,7 @@ let service: ThreadTodoService | null = null;
 let feed: ThreadTodoFeed | null = null;
 let unsubscribeArchive: (() => void) | undefined;
 let readDefaultMergeMethod: (() => ThreadTodoMergeMethod) | undefined;
-let listProjectCandidates: (() => Promise<ThreadTodoProjectCandidate[]>) | undefined;
+let listProjectCandidates: ((key?: string) => Promise<ThreadTodoProjectCandidate[]>) | undefined;
 /**
  * Says why a thread may not offer a merge for a pull request yet, or nothing
  * when it may. Set by the PR review-offer coordinator; see
@@ -170,7 +182,7 @@ export function getThreadTodoFeed(): ThreadTodoFeed {
   return feed;
 }
 
-export function resetThreadTodoServiceForTests(): void {
+export function disposeThreadTodoService(): void {
   feed = null;
   unsubscribeArchive?.();
   unsubscribeArchive = undefined;
@@ -178,6 +190,10 @@ export function resetThreadTodoServiceForTests(): void {
   listProjectCandidates = undefined;
   service = null;
   resetThreadReviewServiceForTests();
+}
+
+export function resetThreadTodoServiceForTests(): void {
+  disposeThreadTodoService();
 }
 
 /**
@@ -189,8 +205,8 @@ export async function listThreadTodoProjects(): Promise<ThreadTodoProject[]> {
 }
 
 /** The local Directories rows a card's project can match. Empty before install. */
-export async function listThreadTodoProjectCandidates(): Promise<ThreadTodoProjectCandidate[]> {
-  return await (listProjectCandidates?.() ?? []);
+export async function listThreadTodoProjectCandidates(key?: string): Promise<ThreadTodoProjectCandidate[]> {
+  return await (listProjectCandidates?.(key) ?? []);
 }
 
 /**
@@ -207,9 +223,14 @@ export async function setThreadTodoProject(
 ): Promise<ThreadTodo> {
   const todos = deps.todos ?? getThreadTodoService();
   const todo = todos.get(params.id);
+  if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+    throw new ThreadTodoError("invalid_arguments", "This Director proposal is for its named project.");
+  }
   if (!threadTodoProjectIsChoosable(todo)) {
     throw new ThreadTodoError("invalid_arguments", todo.action?.type === "add_forge_hands_off_rule"
       ? "A hands-off rule card adds the rule to its own thread's project."
+      : todo.action?.type === "mark_dependency_done"
+      ? "A Waiting on you card marks its own thread's wait done."
       : "A review or merge card runs in its own thread's project.");
   }
   if (params.projectKey === null) {
@@ -301,6 +322,32 @@ export type ThreadTodoContinueAfterRegistrar = (params: {
   continueAfter: ResolvedInitialThreadContinueAfter;
 }) => Promise<void>;
 
+export async function resolveDirectorTodoProject(
+  federation: PwrAgentFederationHandler,
+  context: PwrAgentFederationContext,
+  instanceId: string,
+  projectKey: string,
+): Promise<{
+  project: ThreadTodoProject;
+  destination: DirectorTodoDestination;
+  backend?: AppServerBackendKind;
+  backends?: ListInstanceProjectsResult["backends"];
+}> {
+  const response = await federation({ operation: "list_instance_projects", context, args: { instanceId, projectKey } });
+  if (!response.ok) throw new ThreadTodoError("invalid_arguments", response.error.message);
+  const listed = response.data as ListInstanceProjectsResult;
+  const row = findExactThreadTodoDirectory(listed.projects, projectKey);
+  if (!row || listed.instanceId !== instanceId || !listed.complete || listed.nextCursor) {
+    throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
+  }
+  return {
+    project: { key: row.key, label: row.label, path: row.path },
+    destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
+    backend: row.backend,
+    backends: listed.backends,
+  };
+}
+
 /**
  * Connects the service to the registry: the agent tools raise cards through
  * it, and its main-process actions run through the registry, gh, and the
@@ -310,14 +357,14 @@ export function installThreadTodoRuntime(params: {
   registry: DesktopBackendRegistry;
   broadcast: (event: ThreadTodosChangedEvent) => void;
   /** The local Directories lens rows, for naming and filing projects. */
-  listProjects: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
+  readReviewStackHold?: ReviewAutoFixDispatcherDeps["readStackHold"];
   /** `[git] default_merge_method`. */
-  readReviewStackHold?: (thread: Pick<ThreadReview, "backend" | "threadId">) => Promise<string | undefined>;
   readDefaultMergeMethod: () => ThreadTodoMergeMethod;
   /** The federation agent tools, which start threads on peers. */
   federation?: PwrAgentFederationHandler;
   /** The same tools sending one message origin, for a card's peer start. */
-  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin) => PwrAgentFederationHandler;
+  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin, program?: CyberAccessProgram) => PwrAgentFederationHandler;
   /** Plan cards for threads started on a peer. */
   peerPlans?: ThreadTodoPeerPlans;
   /** Registers `action.continueAfter` on threads started on this machine. */
@@ -339,7 +386,15 @@ export function installThreadTodoRuntime(params: {
     ],
     loadOwners: params.feed.loadOwners,
     managedThreadKeys: params.feed.managedThreadKeys,
-    withDispatchDefaults: (cards) => todos.withDispatchDefaults(cards),
+    withDispatchDefaults: async (cards) => {
+      const withDefaults = await todos.withDispatchDefaults(cards);
+      const needsRepositoryHydration = withDefaults.some((todo) =>
+        (todo.sourceProject && !todo.sourceProject.repositoryKey)
+        || (todo.targetProject && !todo.targetProject.repositoryKey),
+      );
+      if (!needsRepositoryHydration) return withDefaults;
+      return hydrateThreadTodosProjectIdentity(withDefaults, await listProjects().catch(() => []));
+    },
     mergeMethods: () => todos.mergeMethodPreferences(),
   }, params.feed.onDelta);
   const liveFeed = feed;
@@ -398,6 +453,11 @@ export function installThreadTodoRuntime(params: {
     submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
     recordRun: (thread, reviewId, event) => reviewAutoFixRuns.record(thread, reviewId, event),
     onHeld: (thread, reason) => threadTodoLog.debug("review Auto-fix held", { threadId: thread.threadId, reason }),
+    onContinuationBlocked: ({ backend, threadId }, message) => {
+      void registry.publishLocalEvent({
+        backend, notification: { method: "warning", params: { threadId, message } },
+      }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
+    },
     onSendFailed: (thread, error) => threadTodoLog.warn("could not send a review's auto-fix", { error, threadId: thread.threadId }),
   });
   readDefaultMergeMethod = params.readDefaultMergeMethod;
@@ -422,6 +482,8 @@ export function installThreadTodoRuntime(params: {
     };
     return {
       thread: { backend: thread.backend, model: settings.model, reasoningEffort: settings.reasoningEffort },
+      ...(getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained"
+        ? { startThroughViewer: true as const } : {}),
       ...(Object.keys(threadSpeed).length > 0 ? { threadSpeed } : {}),
       ...(settings.parentThread ? { threadParent: settings.parentThread } : {}),
       threadExecutionMode: settings.executionMode,
@@ -436,6 +498,7 @@ export function installThreadTodoRuntime(params: {
     if (event.notification.method === "navigation/providerThreads/refreshed") {
       // Discovery and authentication recovery can make persisted owners
       // available without changing a card. The inventory spans backends.
+      reviewAutoFixDispatcher.wake();
       params.broadcast({ at: Date.now() });
       return;
     }
@@ -449,21 +512,29 @@ export function installThreadTodoRuntime(params: {
       if (typeof turnId === "string") endedTurnIds.add(turnId);
       if (typeof event.relatedReviewTurnId === "string") endedTurnIds.add(event.relatedReviewTurnId);
       for (const endedTurnId of endedTurnIds) {
-        reviewAutoFix.turnEnded({ backend: event.backend, threadId }, endedTurnId);
+        reviewAutoFix.turnEnded({ backend: event.backend, threadId }, endedTurnId, event.notification.method === "turn/completed");
       }
       reviewAutoFixDispatcher.onTurnEnded({ backend: event.backend, threadId }, endedTurnIds);
     }
     const status = event.notification.method === "thread/status/changed" ? event.notification.params.status : undefined;
     const queueStatus = event.notification.method === "thread/turnQueue/updated" ? event.notification.params.status : undefined;
-    if (event.notification.method === "pullRequest/status/updated"
-      || event.notification.method === "thread/stackHold/updated") {
-      reviewAutoFixDispatcher.wake();
+    const queueEnded = queueStatus === "terminal" || queueStatus === "cancelled" || queueStatus === "failed";
+    if (event.notification.method === "pullRequest/status/updated") {
+      reviewAutoFixDispatcher.wakeForPullRequest(event.notification.params.prKey, event.navigationPullRequestKeyAliases);
+    } else if (event.notification.method === "thread/stackHold/updated") {
+      const { threadId } = event.notification.params;
+      if (threadId) reviewAutoFixDispatcher.wakeForStackOperation({ backend: event.backend, threadId });
+      else reviewAutoFixDispatcher.wake();
+    } else if (event.notification.method === "thread/pullRequests/updated") {
+      reviewAutoFixDispatcher.wake({ backend: event.backend, threadId: event.notification.params.threadId });
     } else if (!handledTerminalTurn && (event.notification.method === "thread/lock/updated"
       || (status && typeof status === "object" && "type" in status && status.type === "idle")
-      || queueStatus === "terminal" || queueStatus === "cancelled" || queueStatus === "failed")) {
+      || queueEnded)) {
       const threadId = "threadId" in event.notification.params && typeof event.notification.params.threadId === "string"
         ? event.notification.params.threadId : undefined;
-      reviewAutoFixDispatcher.wake(threadId ? { backend: event.backend, threadId } : undefined);
+      const thread = threadId ? { backend: event.backend, threadId } : undefined;
+      if (queueEnded && thread) reviewAutoFixDispatcher.onThreadAvailable(thread);
+      else reviewAutoFixDispatcher.wake(thread);
     }
     const completed = completedThreadReview(event);
     if (completed) {
@@ -471,12 +542,19 @@ export function installThreadTodoRuntime(params: {
       const resolvedReviewTurnId = completed.turnId
         ? registry.resolveReviewTurnId?.({ ...completed.identity, turnId: completed.turnId })
         : undefined;
-      if (reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId) && review) {
-        reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, resolvedReviewTurnId ?? completed.turnId);
+      const reviewTurnId = resolvedReviewTurnId ?? completed.turnId;
+      const fix = reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId, (text, autoFix) => {
+        if (review) reviewAutoFixDispatcher.onSuccessfulReview(review, reviewTurnId, text, autoFix);
+      });
+      if (fix && review) {
+        reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, reviewTurnId);
       }
     }
     const autoFixQueue = reviewAutoFixQueueEvent(event);
     if (autoFixQueue) {
+      reviewAutoFixDispatcher.onFixQueue(
+        autoFixQueue.thread, autoFixQueue.reviewId, autoFixQueue.status, autoFixQueue.terminalStatus,
+      );
       reviewAutoFixRuns.record(autoFixQueue.thread, autoFixQueue.reviewId, {
         kind: "queue", status: autoFixQueue.status, at: Date.now(),
         ...(autoFixQueue.errorMessage ? { errorMessage: autoFixQueue.errorMessage } : {}),
@@ -499,10 +577,9 @@ export function installThreadTodoRuntime(params: {
       params.broadcast({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
     }
     if (event.notification.method !== "thread/archived") return;
-    reviewAutoFixDispatcher.onThreadArchived({
-      backend: event.backend,
-      threadId: event.notification.params.threadId,
-    });
+    const archivedThread = { backend: event.backend, threadId: event.notification.params.threadId };
+    reviewAutoFix.onThreadArchived(archivedThread);
+    reviewAutoFixDispatcher.onThreadArchived(archivedThread);
     try {
       todos.dismissOpenForThread({
         backend: event.backend,
@@ -626,7 +703,34 @@ export function installThreadTodoRuntime(params: {
       },
     };
   };
+  const loadLegacyParents = async (): Promise<LegacyParentResolver> => {
+    // Index the complete local inventory once, only for pre-backend links.
+    type Candidate = { id: string; source: AppServerBackendKind; parentThreadId?: string };
+    const byId = new Map<string, Map<string, Candidate>>();
+    for (const { id, source, federation, archivedAt } of await params.feed.loadOwners()) {
+      if (federation || archivedAt !== undefined) continue;
+      const candidates = byId.get(id) ?? new Map<string, Candidate>();
+      candidates.set(buildThreadIdentityKey(source, id), { id, source });
+      byId.set(id, candidates);
+    }
+    return (child, parentThreadId) => {
+      const candidates = byId.get(parentThreadId);
+      if (!candidates) return undefined;
+      const key = resolveThreadParentKey<Candidate>({
+        id: child.threadId, source: child.backend, parentThreadId,
+      }, candidates);
+      return key ? candidates.get(key)?.source : undefined;
+    };
+  };
+  // Batch only requests queued before the inventory starts. A later request
+  // must see new providers and newly ambiguous IDs, even while a read runs.
+  let batch: Promise<LegacyParentResolver> | undefined;
   registry.setPwrAgentThreadTodoHandler({
+    loadLegacyParentResolver: () => batch ??= Promise.resolve().then(() => {
+      batch = undefined;
+      return loadLegacyParents();
+    }),
+    readParentSnapshot: (inspect) => getDesktopOverlayStore().readThreadParentSnapshot(inspect),
     reviews: {
       record: async (identity, input) => {
         const [cwd, directory, projects] = await Promise.all([
@@ -645,7 +749,7 @@ export function installThreadTodoRuntime(params: {
         });
       },
       list: (identity, status) => reviews.list({ ...identity, status }),
-      update: (identity, request) => {
+      update: (identity, request, context) => {
         // A deferral names a card this thread raised; the lookup refuses any other.
         let todo: { id: string; title: string } | undefined;
         if (request.todoId) {
@@ -662,7 +766,7 @@ export function installThreadTodoRuntime(params: {
           }
           todo = card;
         }
-        return reviews.update(request, "agent", identity, todo && { id: todo.id, title: todo.title });
+        return reviews.updateWithOutcome(request, "agent", identity, todo && { id: todo.id, title: todo.title }, context?.beforeAddressingFinding);
       },
     },
     importReviews: (identity, entries) => {
@@ -705,6 +809,7 @@ export function installThreadTodoRuntime(params: {
         targetProject = matchProject(input.project, await listProjectsForTodo());
       }
       return todos.update({
+        draftsOnly: context.draftsOnly,
         id: current.id,
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.detail !== undefined ? { detail: input.detail } : {}),
@@ -717,8 +822,30 @@ export function installThreadTodoRuntime(params: {
       });
     },
     add: async (context, rawInput) => {
+      if (registry.isPrivateDirectorWorker(context.backend, context.threadId)) {
+        const action = rawInput.action;
+        if (!federation || !registry.canDirectorOpenThread(context) || !rawInput.instanceId || !rawInput.project
+          || action?.type !== "start_thread" || !action.executionMode || action.continueAfter) {
+          throw new ThreadTodoError("invalid_arguments", "Director can only propose a higher-access start card for an exact project and machine.");
+        }
+        const mode = await registry.resolveAgentCallerExecutionMode(context);
+        if (checkAgentAccessRequest(mode, action)?.code !== "forbidden") {
+          throw new ThreadTodoError("invalid_arguments", "Use the project's normal start path when Director has sufficient access.");
+        }
+        const { project, destination, backend } = await resolveDirectorTodoProject(federation, context, rawInput.instanceId, rawInput.project);
+        if (!registry.canDirectorOpenThread(context)) {
+          throw new ThreadTodoError("conflict", "The Director turn has ended.");
+        }
+        const { continueAfter: _continueAfter, ...proposal } = action;
+        return todos.addDirectorAccessProposal({
+          project, destination, input: rawInput, action: { ...proposal, backend: action.backend ?? backend },
+        });
+      }
+      if (rawInput.instanceId) {
+        throw new ThreadTodoError("invalid_arguments", "Only Director can propose a machine-pinned start card. Report the blocked launch in the requesting thread so the operator can select the named machine and project.");
+      }
       let input = await settleAddInput(context, rawInput);
-      if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
+      if (input.action?.type === "merge_pull_request" && mergeOfferGate && !context.bypassMergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
         const refusal = await mergeOfferGate(
           { backend: context.backend, threadId: context.threadId },
@@ -749,7 +876,10 @@ export function installThreadTodoRuntime(params: {
         input,
       });
     },
-    list: (context, status) => todos.list({ ...context, status }),
+    list: (context, status) => {
+      const cards = todos.list({ ...context, status });
+      return context.draftsOnly ? cards.filter(isThreadTodoDraft) : cards;
+    },
     resolve: (context, target) =>
       todos.resolveFromThread({ ...context, ...target }),
   });
@@ -792,6 +922,21 @@ export function setThreadTodoHandsOffRuleWriter(writer: ThreadTodoHandsOffRuleWr
   handsOffRuleWriter = writer;
 }
 
+/** Marks a held prerequisite of the card's thread's wait done; the owner's Continue After. */
+export type ThreadTodoDependencyMarker = (request: {
+  backend: AppServerBackendKind;
+  threadId: string;
+  dependencyId: string;
+  conditionIndex: number;
+}) => Promise<{ summary: string }>;
+
+let dependencyMarker: ThreadTodoDependencyMarker | undefined;
+
+/** Installed by the owner services, which hold Continue After. */
+export function setThreadTodoDependencyMarker(marker: ThreadTodoDependencyMarker | undefined): void {
+  dependencyMarker = marker;
+}
+
 /**
  * The main-process actions behind a card's buttons: merging through gh, and
  * starting a thread here or, through the federation tools, on a peer.
@@ -809,12 +954,12 @@ export function createThreadTodoRunners(params: {
    * The federation tools with one message origin: a peer start then labels
    * its prompt as the card's. Without it the start carries the default origin.
    */
-  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin) => PwrAgentFederationHandler;
+  federationWithOrigin?: (messageOrigin: AppServerThreadMessageOrigin, program?: CyberAccessProgram) => PwrAgentFederationHandler;
   /**
    * This machine's Directories rows, whose origins find a card's project on
    * a peer that files it under another name.
    */
-  listProjects?: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects?: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   /**
    * Where a card's steps become the started thread's own `plan` card. A
    * start without them, or whose raise fails, sends the prompt alone.
@@ -867,8 +1012,8 @@ export function createThreadTodoRunners(params: {
     }
   };
   // Without them the peer is matched by name, as before.
-  const listLocalProjects = async (): Promise<ThreadTodoProjectCandidate[]> =>
-    await Promise.resolve().then(() => params.listProjects?.() ?? []).catch((error: unknown) => {
+  const listLocalProjects = async (key?: string): Promise<ThreadTodoProjectCandidate[]> =>
+    await Promise.resolve().then(() => params.listProjects?.(key) ?? []).catch((error: unknown) => {
       threadTodoLog.warn("could not list projects to match a peer's copy", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -899,9 +1044,18 @@ export function createThreadTodoRunners(params: {
         backend: request.sourceBackend, threadId: request.sourceThreadId, pullRequest,
       }, (thread) => overlay.readThreadPullRequestUrls(thread));
       assertNotHeld(request.pullRequest);
-      return await new GithubPrFetcher().mergePullRequest({
+      return await mergeForgePullRequest({
         ...request, thread: { backend: request.sourceBackend, threadId: request.sourceThreadId },
         assertCanMerge: assertNotHeld, checkStackOrder: true,
+      });
+    },
+    markDependencyDone: async (request) => {
+      if (!dependencyMarker) throw new Error("Continue After is not available here.");
+      return await dependencyMarker({
+        backend: request.sourceBackend,
+        threadId: request.sourceThreadId,
+        dependencyId: request.dependencyId,
+        conditionIndex: request.conditionIndex,
       });
     },
     addForgeHandsOffRule: async (request) => {
@@ -914,12 +1068,15 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, plan,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan,
     }) => {
-      const source = await registry.readThreadHandoffSettings({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-      });
+      if (action.directorDestination && (!action.directorDestination.isLocal
+        || !isLocalInstance?.(action.directorDestination.instanceId))) {
+        throw new ThreadTodoError("not_found", "The Director proposal's machine is unavailable here.");
+      }
+      const source = action.directorDestination
+        ? { executionMode: "default" as const }
+        : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
       const sourceSettings = {
         backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort,
       };
@@ -930,6 +1087,10 @@ export function createThreadTodoRunners(params: {
       const validated = resolveThreadTodoModel(catalog, selected, undefined, { requireCatalog: action.backend !== undefined, backend: selected.backend });
       if (!validated.ok) throw new ThreadTodoError("invalid_arguments", validated.message);
       const chosen = { backend: selected.backend, model: validated.model, reasoningEffort: validated.reasoningEffort };
+      if (cyberAccessProgram && (chosen.backend !== "codex" || !modelSettings?.model || chosen.model !== modelSettings.model
+        || !modelCyberPrograms(catalog?.models?.find(option => option.id === chosen.model)).includes(cyberAccessProgram))) {
+        throw new ThreadTodoError("invalid_arguments", "The selected model no longer offers this Daybreak program.");
+      }
       const sameBackend = chosen.backend === sourceBackend;
       const inheritedSpeed = sameBackend ? source : undefined;
       // Use the same access derivation and catalog as the card.
@@ -961,7 +1122,15 @@ export function createThreadTodoRunners(params: {
             { backend: sourceBackend, threadId: sourceThreadId },
             source.parentThread,
           );
-      const cwd = await resolveThreadTodoStartCwd({ cwd: requestedCwd, project });
+      const directorProject = action.directorDestination && project
+        ? findExactThreadTodoDirectory(await listLocalProjects(project.key), project.key)
+        : undefined;
+      if (action.directorDestination && !directorProject?.path) {
+        throw new ThreadTodoError("not_found", "The Director proposal's project is unavailable.");
+      }
+      const cwd = await resolveThreadTodoStartCwd(directorProject?.path
+        ? { cwd: directorProject.path }
+        : { cwd: requestedCwd, project });
       const codexEnvironment = await resolveThreadTodoStartEnvironment({
         requested: environment,
         cwd,
@@ -972,7 +1141,16 @@ export function createThreadTodoRunners(params: {
         ...optional("model", chosen.model),
         ...optional("reasoningEffort", chosen.reasoningEffort),
         ...speedSettings,
+        ...optional("cyberAccessProgram", cyberAccessProgram),
       };
+      // Each run needs its own ID because the list retires ended starts.
+      const startId = `thread-todo:${todo.id}:${randomUUID()}`;
+      threadTodoLog.info("start thread workspace", {
+        startId,
+        sourceThreadId,
+        requestedWorkMode: chosenWorkMode ?? null,
+        proposedWorkMode: action.workMode ?? null,
+      });
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
@@ -981,9 +1159,7 @@ export function createThreadTodoRunners(params: {
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.
         pendingStart: {
-          // Each run is its own start: a list retires a start's id once it
-          // ends, so a retried card under the same id would draw no row.
-          startId: `thread-todo:${todo.id}:${randomUUID()}`,
+          startId,
           prompt: action.prompt,
           // Keep the row title bounded when the card only has a prompt.
           title: action.title?.trim() || todo.title?.trim()
@@ -1019,6 +1195,7 @@ export function createThreadTodoRunners(params: {
             }
           : {}),
       });
+      threadTodoLog.info("started thread", { startId, threadId: started.threadId });
       if (action.title) {
         try {
           await registry.renameThread({
@@ -1040,11 +1217,9 @@ export function createThreadTodoRunners(params: {
         ? await raisePlan(() => plans.raiseHere({ backend: started.backend, threadId: started.threadId }, plan), started)
         : false;
       // The operator sent the card's prompt, so the thread shows where it came from.
-      const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-        todo,
-      });
+      const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+        ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+        : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
       const basePrompt = planned ? withThreadTodoPlanNote(action.prompt) : action.prompt;
       const initialPrompt = action.continueAfter && registerContinueAfter
         ? `${basePrompt.trimEnd()}\n\n${formatInitialContinueAfterPromptNote(action.continueAfter)}`
@@ -1075,6 +1250,8 @@ export function createThreadTodoRunners(params: {
     ...(federation
       ? {
           startThreadOnInstance: async ({
+            remoteSource,
+            sourceExecutionMode,
             instanceId,
             sourceBackend,
             sourceThreadId,
@@ -1086,6 +1263,7 @@ export function createThreadTodoRunners(params: {
             workMode,
             environment,
             speed,
+            cyberAccessProgram,
             plan,
           }) => {
             if (!project) {
@@ -1097,10 +1275,9 @@ export function createThreadTodoRunners(params: {
             if (speed === "ultrafast") {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
-            const source = await registry.readThreadHandoffSettings({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-            });
+            const source = remoteSource || action.directorDestination
+              ? { executionMode: sourceExecutionMode ?? "default" as const, model: undefined, reasoningEffort: undefined }
+              : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
             const destinationSettings = modelSettings ?? (action.backend
               ? resolveThreadTodoModelSettings({
                   thread: { backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort }, action,
@@ -1110,42 +1287,81 @@ export function createThreadTodoRunners(params: {
               backend: sourceBackend,
               threadId: sourceThreadId,
             };
-            // Match against the complete list, including label matches that
-            // take precedence over a folder-name fallback on an earlier page.
-            // Read alongside the peer's pages: this machine's row names the
-            // repository the card's project clones.
-            const localProjects = listLocalProjects();
-            const candidates: ListInstanceProjectsResult["projects"] = [];
-            const cursors = new Set<string>();
-            let cursor: string | undefined;
-            let projects: ListInstanceProjectsResult;
-            do {
-              const listed = await federation({
-                operation: "list_instance_projects",
-                context,
-                args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
-              });
-              if (!listed.ok) throw new Error(listed.error.message);
-              projects = listed.data as ListInstanceProjectsResult;
-              if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
-                throw new Error("The peer project listing is not complete and cannot be continued.");
+            let counterpartKey: string;
+            let peerProjectBackend: AppServerBackendKind | undefined;
+            let peerBackends: ListInstanceProjectsResult["backends"];
+            if (action.directorDestination) {
+              if (action.directorDestination.isLocal || action.directorDestination.instanceId !== instanceId) {
+                throw new ThreadTodoError("invalid_arguments", "Start this Director proposal on its named project and machine.");
               }
-              candidates.push(...projects.projects);
-              if (projects.complete) break;
-              cursor = projects.nextCursor!;
-              if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
-              cursors.add(cursor);
-            } while (cursor);
-            // The peer may file the same checkout under another name, so
-            // match by the repository this machine's row says it clones.
-            const identity = threadTodoProjectIdentity(project, await localProjects);
-            const counterpart = findPeerThreadTodoProject(identity, candidates);
-            if (!counterpart) {
-              const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
-              throw new Error(repository
-                ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
-                : `${projects.instanceLabel} has no project named ${project.label}.`);
+              const exact = await resolveDirectorTodoProject(federation, context, instanceId, project.key);
+              if (exact.destination.isLocal) {
+                throw new ThreadTodoError("not_found", "The named project is unavailable on that machine.");
+              }
+              counterpartKey = exact.project.key;
+              peerProjectBackend = exact.backend;
+              peerBackends = exact.backends;
+            } else {
+              // Match ordinary cards across all pages. A repository or label
+              // match can take precedence over an earlier folder-name match.
+              const localProjects = remoteSource ? [] : listLocalProjects();
+              const candidates: ListInstanceProjectsResult["projects"] = [];
+              const cursors = new Set<string>();
+              let cursor: string | undefined;
+              let projects: ListInstanceProjectsResult;
+              do {
+                const listed = await federation({
+                  operation: "list_instance_projects",
+                  context,
+                  args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
+                });
+                if (!listed.ok) throw new Error(listed.error.message);
+                projects = listed.data as ListInstanceProjectsResult;
+                if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
+                  throw new Error("The peer project listing is not complete and cannot be continued.");
+                }
+                peerBackends ??= projects.backends;
+                candidates.push(...projects.projects);
+                if (projects.complete) break;
+                cursor = projects.nextCursor!;
+                if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+                cursors.add(cursor);
+              } while (cursor);
+              const identity = threadTodoProjectIdentity(project, await localProjects);
+              const counterpart = findPeerThreadTodoProject(identity, candidates);
+              if (!counterpart) {
+                const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
+                throw new Error(repository
+                  ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
+                  : `${projects.instanceLabel} has no project named ${project.label}.`);
+              }
+              counterpartKey = counterpart.key;
+              peerProjectBackend = candidates.find((entry) => entry.key === counterpartKey)?.backend;
             }
+            const peerDestinationBackend = destinationSettings?.backend ?? peerProjectBackend;
+            const peerBackend = peerDestinationBackend
+              ? peerBackends?.find((entry) => entry.backend === peerDestinationBackend)
+              : undefined;
+            // Peer starts carry PwrAgent execution modes only, checked against
+            // the peer's catalog with the same rules the card shows.
+            const peerAccess = peerDestinationBackend && peerBackend?.executionModes?.length
+              ? resolveThreadTodoStartAccess({
+                  card: action.executionMode ? { executionMode: action.executionMode } : {},
+                  sourceBackend,
+                  sourceExecutionMode: source.executionMode,
+                  destination: {
+                    kind: peerBackend.backend,
+                    label: peerBackend.label,
+                    executionModes: peerBackend.executionModes,
+                  },
+                  destinationBackend: peerDestinationBackend,
+                  sameMachine: false,
+                })
+              : undefined;
+            if (peerAccess?.status === "refused") {
+              throw new ThreadTodoError("invalid_arguments", peerAccess.message);
+            }
+            const executionMode = peerAccess?.executionMode ?? action.executionMode ?? source.executionMode;
             // create_instance_thread's signed shape carries no steps, so a
             // peer that answers threadTodos.raisePlan gets them right after
             // the start; the thread's first tool call comes seconds later.
@@ -1156,12 +1372,13 @@ export function createThreadTodoRunners(params: {
               action.continueAfter !== undefined
               && registerContinueAfter !== undefined
               && isLocalInstance?.(instanceId) === true;
-            const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-              todo,
-            });
-            const createThread = params.federationWithOrigin?.(messageOrigin) ?? federation;
+            const messageOrigin: AppServerThreadMessageOrigin = remoteSource || action.directorDestination
+              ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+              : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
+            if (cyberAccessProgram && !params.federationWithOrigin) {
+              throw new ThreadTodoError("invalid_arguments", "Operator-approved Daybreak dispatch is unavailable.");
+            }
+            const createThread = params.federationWithOrigin?.(messageOrigin, cyberAccessProgram) ?? federation;
             const peerBasePrompt = plannable ? withThreadTodoPlanNote(action.prompt) : action.prompt;
             const peerPrompt = willRegisterLocalContinueAfter && action.continueAfter
               ? `${peerBasePrompt.trimEnd()}\n\n${formatInitialContinueAfterPromptNote(action.continueAfter)}`
@@ -1173,9 +1390,9 @@ export function createThreadTodoRunners(params: {
               context,
               args: {
                 instanceId,
-                projectKey: counterpart.key,
+                projectKey: counterpartKey,
                 input: peerPrompt,
-                executionMode: action.executionMode ?? source.executionMode,
+                executionMode,
                 ...(destinationSettings
                   ? {
                       backend: destinationSettings.backend,
@@ -1226,7 +1443,7 @@ export function createThreadTodoRunners(params: {
             return {
               backend: thread.backend,
               threadId: thread.threadId,
-              ...(thread.isLocal
+              ...(thread.isLocal && !remoteSource
                 ? {}
                 : { instanceId: thread.instanceId, instanceLabel: thread.instanceLabel }),
               ...(notices.length > 0 ? { notice: notices.join(" ") } : {}),
@@ -1252,11 +1469,12 @@ function reviewAutoFixQueueEvent(event: AgentEvent): {
   thread: { backend: AppServerBackendKind; threadId: string };
   reviewId: string;
   status: string;
+  terminalStatus?: string;
   errorMessage?: string;
 } | undefined {
   if (event.notification.method !== "thread/turnQueue/updated") return undefined;
   const params = event.notification.params as {
-    threadId?: unknown; status?: unknown; errorMessage?: unknown;
+    threadId?: unknown; status?: unknown; errorMessage?: unknown; terminalStatus?: unknown;
     messageOrigin?: AppServerThreadMessageOrigin;
   };
   const reviewId = params.messageOrigin?.reviewAutoFix?.reviewId;
@@ -1265,6 +1483,7 @@ function reviewAutoFixQueueEvent(event: AgentEvent): {
     thread: { backend: event.backend, threadId: params.threadId },
     reviewId,
     status: params.status,
+    ...(typeof params.terminalStatus === "string" ? { terminalStatus: params.terminalStatus } : {}),
     ...(typeof params.errorMessage === "string" ? { errorMessage: params.errorMessage } : {}),
   };
 }

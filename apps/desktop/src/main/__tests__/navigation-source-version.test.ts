@@ -137,3 +137,55 @@ it("keeps owner navigation source version stable across remote pin and remote ov
     expect(store.readOwnerNavigationSourceVersion()).not.toBe(ownerAfterThread);
   } finally { db.close(); }
 });
+
+it("fences harness-native sub-agent card writes while ignoring Token Miser and PwrAgent monitor cards", async () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  try {
+    const initial = store.readOwnerNavigationSourceVersion();
+    const now = Date.now();
+    await store.upsertThreadSubAgent({
+      backend: "claude",
+      threadId: "claude-thread",
+      subAgent: {
+        monitorId: "system:token-miser:gate-1",
+        backend: "claude",
+        task: "Token Miser gate",
+        status: "success",
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+        outcome: "success",
+      },
+    });
+    await store.upsertThreadSubAgent({
+      backend: "claude",
+      threadId: "claude-thread",
+      subAgent: {
+        monitorId: "monitor-1",
+        backend: "claude",
+        task: "PwrAgent monitor",
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    expect(store.readOwnerNavigationSourceVersion()).toBe(initial);
+
+    await store.upsertThreadSubAgent({
+      backend: "claude",
+      threadId: "claude-thread",
+      subAgent: {
+        monitorId: "claude-native:agent-1",
+        backend: "claude",
+        task: "Claude native worker",
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const afterHarness = store.readOwnerNavigationSourceVersion();
+    expect(afterHarness).not.toBe(initial);
+    expect(store.readChangedNavigationThreadKeys(initial, afterHarness)).toEqual(["claude:claude-thread"]);
+  } finally { db.close(); }
+});

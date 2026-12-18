@@ -1,0 +1,213 @@
+/* Settings → AI Providers → <agent> → Environment and models. */
+
+.provider-env {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px 18px 16px;
+}
+
+.provider-env__group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.provider-env__group + .provider-env__group {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.provider-env__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.provider-env__sub,
+.provider-env__empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-env__presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-env__presets-label {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.provider-env__note {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--info-border);
+  border-radius: 8px;
+  background: var(--info-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-env__note strong {
+  color: var(--text-primary);
+}
+
+.provider-env__rows,
+.provider-env__models {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider-env__row {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.9fr) auto minmax(0, 1.3fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.provider-env__row--error {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.provider-env__name,
+.provider-env__literal {
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.provider-env__value {
+  min-width: 0;
+}
+
+.provider-env__value .api-key-picker__row {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+/* The picker fills the value column like the plain-value input beside it. */
+.provider-env__value .api-key-picker__select {
+  flex: 1 1 auto;
+}
+
+.provider-env__value .api-key-picker__meta:empty {
+  display: none;
+}
+
+.provider-env__meta {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-env__meta--error {
+  color: var(--danger-text);
+}
+
+.provider-env__model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.provider-env__model-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.provider-env__model-id {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-env__model-line {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.provider-env__model-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 0.7fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.provider-env__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.provider-env__wide {
+  grid-column: 1 / -1;
+}
+
+.provider-env__savebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.provider-env__savebar-note {
+  flex: 1 1 260px;
+}
+
+.provider-env__saved {
+  color: var(--success-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .provider-env__row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .provider-env__row > .settings-segmented,
+  .provider-env__value {
+    grid-column: 1 / -1;
+  }
+
+  .provider-env__model-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

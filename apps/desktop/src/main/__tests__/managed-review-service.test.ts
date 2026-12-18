@@ -97,8 +97,10 @@ function createReviewHarness(options: {
     flushQueuedAgentChange: async () => { await step("flushQueuedAgentChange"); },
     flushQueuedExecutionModeIfPresent: async () => { await step("flushQueuedExecutionModeIfPresent"); },
     resolveTokenMiserEnabledForOverride: () => false,
+    resolveCodexTokenMiserEnabledForOverride: () => false,
     resolveThreadEnvironmentCwd: async () => { await step("resolveThreadEnvironmentCwd"); return undefined; },
     getClient: () => client,
+    threadStarts: { admit: async <T>(_identity: unknown, start: () => Promise<T>) => await start() },
     withCodexThreadClient: async <T>(_threadId: string, operation: (client: BackendClient, mode: "default") => Promise<T>) =>
       await operation(client, "default"),
     buildSupportedCodexTokenMiserConfig: async () => { await step("buildSupportedCodexTokenMiserConfig"); return undefined; },
@@ -251,19 +253,41 @@ describe("ManagedReviewService", () => {
   it("lets the registry read its review records only through read-only views", async () => {
     const { service } = createReviewHarness();
     expect(service.activeReviewSubAgentRecords.size).toBe(0);
-    expect(service.reviewSubAgentRecordsByReviewTurn.size).toBe(0);
+    const key = buildReviewSubAgentKey("codex", THREAD, REVIEW_TURN);
+    expect(service.historicalReviewForTurn(key)).toBeUndefined();
 
     await service.startReview(REVIEW_REQUEST);
 
     const live = [...service.activeReviewSubAgentRecords.values()];
     expect(live).toEqual([expect.objectContaining({ mode: "native", parentThreadId: THREAD, turnId: REVIEW_TURN })]);
-    expect([...service.reviewSubAgentRecordsByReviewTurn.values()]).toEqual(live);
+    expect(service.historicalReviewForTurn(key)).toBe(live[0]);
     expect(service.findReviewForParentTurn({ backend: "codex", parentThreadId: THREAD })).toBe(live[0]);
 
     await service.completeReviewSubAgent(reviewTerminal);
     // The live view drops a finished review; the by-turn view keeps it for usage reads.
     expect(service.activeReviewSubAgentRecords.size).toBe(0);
-    expect(service.reviewSubAgentRecordsByReviewTurn.size).toBe(1);
+    expect(service.historicalReviewForTurn(key)).toBe(live[0]);
+  });
+
+  it("correlates an inner inline terminal after its live card settles until the interrupt mapping clears", async () => {
+    const { service, activity } = createReviewHarness();
+    await service.startReview(REVIEW_REQUEST);
+    const outer = { threadId: THREAD, turnId: REVIEW_TURN };
+    activity.setReviewInterrupt(outer, "inner");
+    await service.completeReviewSubAgent(reviewTerminal);
+
+    const event: AgentEvent = {
+      backend: "codex",
+      notification: {
+        method: "turn/completed",
+        params: { threadId: THREAD, turnId: "inner", turn: { id: "inner", status: "completed", output: [] } },
+      },
+    };
+    expect(service.withReviewRuntimeMetadata(event)).toMatchObject({
+      notification: { params: { turn: { id: "inner", rootTurnId: REVIEW_TURN } } },
+    });
+    activity.forgetReviewInterrupt(outer);
+    expect(service.withReviewRuntimeMetadata(event)).toBe(event);
   });
 
   it("never leaves the thread idle mid-start and always releases its start reservation", async () => {
@@ -488,6 +512,7 @@ describe("ManagedReviewService pending review starts", () => {
           });
           continue;
         }
+        activeTurnId = undefined;
         startsSucceed = command.starts;
         const candidates = model
           .map((record, index) => ({ record, index }))
@@ -685,5 +710,25 @@ describe("ManagedReviewService pending review starts", () => {
         },
       },
     });
+  });
+
+  it("registers Token Miser retrieval tools for stock Codex v2 reviews without enabling legacy fork config", async () => {
+    const harness = createReviewHarness();
+    const prepareRuntime = vi.fn(async () => {});
+    const buildConfig = vi.fn(async () => undefined);
+    const buildDynamicTools = vi.fn(async () => undefined);
+    Object.assign(harness.host, {
+      resolveTokenMiserEnabledForOverride: () => false,
+      resolveCodexTokenMiserEnabledForOverride: () => true,
+      prepareTokenMiserRuntime: prepareRuntime,
+      buildSupportedCodexTokenMiserConfig: buildConfig,
+      buildSupportedCodexDynamicToolsRefresh: buildDynamicTools,
+    });
+
+    await harness.service.startReview(REVIEW_REQUEST);
+
+    expect(prepareRuntime).toHaveBeenCalledTimes(1);
+    expect(buildConfig).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+    expect(buildDynamicTools).toHaveBeenCalledWith(expect.objectContaining({ tokenMiserEnabled: true }));
   });
 });

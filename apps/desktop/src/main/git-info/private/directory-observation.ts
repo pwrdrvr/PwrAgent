@@ -4,6 +4,8 @@ import path from "node:path";
 import { collectConcurrent } from "../../../shared/concurrent-work";
 
 const MAX_POINTER_BYTES = 1024 * 1024;
+// Replacing invalid bytes or stripping a BOM could change the path Git reads.
+const pointerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Bound both the file opened and the bytes read if a pointer is replaced. */
 export async function readBoundedGitPointer(target: string): Promise<string> {
@@ -38,11 +40,29 @@ export function gitPointerTarget(parent: string, target: string): string {
   return path.isAbsolute(target) ? target : parent + path.sep + target;
 }
 
+export function inferRepositoryFromGitdir(gitdirPath: string): {
+  inferredRepositoryPath?: string;
+  inferredWorktreeAdminName?: string;
+} {
+  const normalized = path.resolve(gitdirPath).replace(/[\\/]+$/, "");
+  const match = normalized.match(/^(.*)[\\/]\.git[\\/]worktrees[\\/]([^\\/]+)$/);
+  if (!match) {
+    return {};
+  }
+
+  return {
+    inferredRepositoryPath: path.resolve(match[1]),
+    inferredWorktreeAdminName: match[2],
+  };
+}
+
 export type GitDirectoryObservation = {
   repository: boolean;
   relationship: string;
+  localRelationship?: string;
   head: string;
   checkoutRoot?: string;
+  missingWorktreeRepository?: string;
   gitDirectory?: string;
   dotGitDirectory?: boolean;
   separateGitDirectory?: boolean;
@@ -55,10 +75,11 @@ export type GitDirectoryObservation = {
 
 type FileState = Awaited<ReturnType<typeof fileState>>;
 
-async function fileState(target: string, signal?: AbortSignal, followSymlinks = true) {
+async function fileState(target: string, signal?: AbortSignal, followSymlinks = true, onProgress?: () => void) {
   signal?.throwIfAborted();
   try {
     const info = await (followSymlinks ? stat : lstat)(target, { bigint: true });
+    onProgress?.();
     // Directory mtimes change for ordinary edits, commits and sibling worktree
     // creation. Only replacement of the directory invalidates its identity.
     return {
@@ -77,7 +98,10 @@ async function fileState(target: string, signal?: AbortSignal, followSymlinks = 
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      onProgress?.();
+      return undefined;
+    }
     throw error;
   }
 }
@@ -127,9 +151,10 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
   onCheckoutBoundary?: (root: string) => void,
   signal?: AbortSignal,
   readCommonFile?: ReadCommonFile,
+  onProgress?: () => void,
 ) => Promise<GitDirectoryObservation | undefined> {
   const files = new Map<string, { signature: string; value: string }>();
-  async function pointer(target: string, state: FileState, signal?: AbortSignal): Promise<string> {
+  async function pointer(target: string, state: FileState, signal?: AbortSignal, onProgress?: () => void): Promise<string> {
     signal?.throwIfAborted();
     if (!state) {
       files.delete(target);
@@ -141,8 +166,9 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     if (files.get(target)?.signature === state.signature) {
       return files.get(target)!.value;
     }
-    const value = options.navigation ? await readBoundedGitPointer(target) : await readFile(target, "utf8");
-    if ((await fileState(target, signal))?.signature !== state.signature) {
+    const value = options.navigation ? await readBoundedGitPointer(target) : pointerDecoder.decode(await readFile(target));
+    onProgress?.();
+    if ((await fileState(target, signal, true, onProgress))?.signature !== state.signature) {
       throw new Error("Git pointer changed during directory observation");
     }
     files.set(target, { signature: state.signature, value });
@@ -150,26 +176,27 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     return value;
   }
 
-  async function isBareBoundary(directory: string, signal?: AbortSignal): Promise<boolean> {
+  async function isBareBoundary(directory: string, signal?: AbortSignal, onProgress?: () => void): Promise<boolean> {
     const headPath = path.join(directory, "HEAD");
     // For checkout reuse, even a dangling HEAD symlink can change Git's
     // discovery boundary. Leave any intervening HEAD entry to Git.
-    if (options.requireRegularHead) return Boolean(await fileState(headPath, signal, false));
-    const head = await fileState(headPath, signal);
+    if (options.requireRegularHead) return Boolean(await fileState(headPath, signal, false, onProgress));
+    const head = await fileState(headPath, signal, true, onProgress);
     if (!head?.file) return false;
-    const objects = await fileState(path.join(directory, "objects"), signal);
-    const refs = await fileState(path.join(directory, "refs"), signal);
+    const objects = await fileState(path.join(directory, "objects"), signal, true, onProgress);
+    const refs = await fileState(path.join(directory, "refs"), signal, true, onProgress);
     if (!objects?.directory || !refs?.directory) return false;
-    return /^(?:ref:\s*refs\/[^\s]+|[a-f0-9]{40}|[a-f0-9]{64})$/i.test((await pointer(headPath, head, signal)).trim());
+    return /^(?:ref:\s*refs\/[^\s]+|[a-f0-9]{40}|[a-f0-9]{64})$/i.test((await pointer(headPath, head, signal, onProgress)).trim());
   }
 
-  return async (cwd, onCheckoutBoundary, signal, readCommonFile) => {
-    const observeFile = (target: string) => fileState(target, signal);
+  return async (cwd, onCheckoutBoundary, signal, readCommonFile, onProgress) => {
+    const observeFile = (target: string) => fileState(target, signal, true, onProgress);
     const observeCommon = readCommonFile ?? observeFile;
     const directory = await observeFile(cwd);
     if (!directory?.directory) return undefined;
     signal?.throwIfAborted();
     const resolved = await realpath(cwd);
+    onProgress?.();
     // Git discovers repositories from the physical directory. Walking the
     // alias's parents misses .git when cwd links to a repository subdirectory.
     let parent = resolved;
@@ -196,43 +223,61 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     // A bare repository can stop Git before an enclosing .git entry. Paths
     // with no enclosing checkout already use the ordinary directory fallback.
     for (const directory of belowCheckout) {
-      if (await isBareBoundary(directory, signal)) {
+      if (await isBareBoundary(directory, signal, onProgress)) {
         return options.navigation && !options.requireRegularHead ? unversioned() : undefined;
       }
     }
     onCheckoutBoundary?.(parent);
-    const link = dotGit.directory ? "" : await pointer(dotGitPath, dotGit, signal);
+    const link = dotGit.directory ? "" : await pointer(dotGitPath, dotGit, signal, onProgress);
     const gitdirPointer = parseGitDirPointer(link);
     if (!dotGit.directory && !gitdirPointer) return undefined;
     const adminTarget = gitdirPointer ? gitPointerTarget(parent, gitdirPointer) : dotGitPath;
     const admin = await observeFile(adminTarget);
-    if (!admin?.directory) return undefined;
     signal?.throwIfAborted();
-    const gitdir = gitdirPointer ? await realpath(adminTarget) : dotGitPath;
+    const gitdir = gitdirPointer && admin?.directory ? await realpath(adminTarget) : adminTarget;
+    if (gitdirPointer && admin?.directory) onProgress?.();
+    const headPath = path.join(gitdir, "HEAD");
+    // A reusable stack checkout must defer to Git for HEAD symlinks.
+    const head = admin?.directory ? await fileState(headPath, signal, !options.requireRegularHead, onProgress) : undefined;
+    if (!admin?.directory || !head?.file) {
+      // Git can accept a symbolic HEAD pointing to an unborn ref. Only treat
+      // HEAD as missing after checking the directory entry itself.
+      if (!options.navigation && gitdirPointer
+        && (!admin?.directory || (!head && !await fileState(headPath, signal, false, onProgress)))) {
+        const { inferredRepositoryPath } = inferRepositoryFromGitdir(adminTarget);
+        if (inferredRepositoryPath) {
+          return {
+            repository: false,
+            checkoutRoot: parent,
+            missingWorktreeRepository: inferredRepositoryPath,
+            relationship: JSON.stringify([resolved, parent, dotGit.signature, link, "missing-worktree-admin"]),
+            head: "",
+          };
+        }
+      }
+      return undefined;
+    }
     const commonPath = path.join(gitdir, "commondir");
     const commonState = await observeFile(commonPath);
-    const common = parseGitPathPointer(await pointer(commonPath, commonState, signal));
+    const common = parseGitPathPointer(await pointer(commonPath, commonState, signal, onProgress));
     if (commonState && !common) return undefined;
     signal?.throwIfAborted();
     const commonDir = gitdirPointer && common === "../.." ? path.dirname(path.dirname(gitdir))
       : common ? await realpath(gitPointerTarget(adminTarget, common)) : gitdir;
+    if (common && !(gitdirPointer && common === "../..")) onProgress?.();
     const commonInfo = await observeCommon(commonDir);
     if (!commonInfo?.directory) return undefined;
     const configPath = path.join(commonDir, "config");
     const config = await observeCommon(configPath);
-    const worktreeConfig = await fileState(path.join(gitdir, "config.worktree"), signal, !options.requireRegularHead);
+    const worktreeConfig = await fileState(path.join(gitdir, "config.worktree"), signal, !options.requireRegularHead, onProgress);
     const backlink = await observeFile(path.join(gitdir, "gitdir"));
-    // A reusable checkout identity must defer to Git for HEAD symlinks. The
-    // same referent can outlive a literal target change that Git rejects.
-    const head = await fileState(path.join(gitdir, "HEAD"), signal, !options.requireRegularHead);
-    if (!head?.file) return undefined;
     if (options.navigation) {
       const owner = process.getuid?.();
       if (owner !== undefined && (dotGit.owner !== BigInt(owner)
         || admin.owner !== BigInt(owner)
         || (resolved === parent ? directory : await observeFile(parent))?.owner !== BigInt(owner))) return undefined;
       const objects = await observeCommon(path.join(commonDir, "objects"));
-      const configText = await pointer(configPath, config, signal);
+      const configText = await pointer(configPath, config, signal, onProgress);
       // A layout hint cannot account for injected configuration, an external
       // work tree or a bare main repository. Leave those layouts to Git.
       if (!objects?.directory || worktreeConfig
@@ -255,11 +300,11 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
     const worktreeLink = gitdirPointer?.replaceAll("/", path.sep);
     const standardWorktreeLink = options.navigation && worktreeLink === gitdir && common === "../.."
       && path.dirname(gitdir) === path.join(commonDir, "worktrees")
-      && parseGitPathPointer(await pointer(path.join(gitdir, "gitdir"), backlink, signal))?.replaceAll("/", path.sep) === dotGitPath;
+      && parseGitPathPointer(await pointer(path.join(gitdir, "gitdir"), backlink, signal, onProgress))?.replaceAll("/", path.sep) === dotGitPath;
     const registeredWorktree = options.requireRegularHead && standardWorktreeLink && resolved === parent && !refs && !commonRefs
-      && (await fileState(dotGitPath, signal, false))?.file
+      && (await fileState(dotGitPath, signal, false, onProgress))?.file
       && /^(?:ref: refs\/heads\/[^\r\n]+|[0-9a-f]{40}|[0-9a-f]{64})\r?\n?$/
-        .test(await pointer(path.join(gitdir, "HEAD"), head, signal));
+        .test(await pointer(path.join(gitdir, "HEAD"), head, signal, onProgress));
     return {
       repository: true,
       physicalDirectory: resolved,
@@ -275,6 +320,11 @@ export function createGitDirectoryObserver(options: { navigation?: boolean; requ
         resolved, directory.signature, dotGitPath, dotGit.signature, link,
         gitdir, admin.signature, common, commonState?.signature, commonInfo.signature,
         config?.signature, worktreeConfig?.signature, backlink?.signature,
+      ]),
+      localRelationship: JSON.stringify([
+        resolved, directory.signature, dotGitPath, dotGit.signature, link,
+        gitdir, admin.signature, common, commonState?.signature, commonInfo.signature,
+        worktreeConfig?.signature, backlink?.signature,
       ]),
       // Ref table contents matter to branch enrichment, but refreshing refs
       // does not change the checkout identity used by the stack reader.

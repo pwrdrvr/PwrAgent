@@ -8,7 +8,10 @@ import {
   CLIPBOARD_WRITE_TEXT_CHANNEL,
   TRANSCRIPT_IMAGE_READ_CHANNEL,
 } from "../../../shared/ipc";
-import { readTranscriptImageForRenderer } from "../transcript-image-protocol";
+import {
+  readTranscriptImageForRenderer,
+  type TranscriptImageProtocolInstallOptions,
+} from "../transcript-image-protocol";
 import { getMainLogger } from "../../log";
 
 const clipboardLog = getMainLogger("pwragent:clipboard");
@@ -55,7 +58,9 @@ async function writeRichText(
   ]);
 }
 
-export function registerClipboardIpcHandlers(): void {
+export function registerClipboardIpcHandlers(
+  options: Pick<TranscriptImageProtocolInstallOptions, "resolveFederatedImage"> = {},
+): void {
   ipcMain.removeAllListeners(PASTE_WITHOUT_FORMATTING_CHANNEL);
   ipcMain.on(PASTE_WITHOUT_FORMATTING_CHANNEL, (event) => {
     if (event.sender === webContents.getFocusedWebContents()) {
@@ -97,7 +102,7 @@ export function registerClipboardIpcHandlers(): void {
   );
   ipcMain.handle(TRANSCRIPT_IMAGE_READ_CHANNEL, async (_event, url: unknown) => {
     if (typeof url !== "string") throw new Error("Transcript image URL is required");
-    return await readTranscriptImageForRenderer(url);
+    return await readTranscriptImageForRenderer(url, options);
   });
 }
 

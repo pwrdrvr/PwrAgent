@@ -22,6 +22,7 @@ says when to read this document. Relative links were updated for this location.
   `webPreferences.additionalArguments` → preload
   `contextBridge.exposeInMainWorld("__pwragentAppearance", …)` → inline
   `<script>` in `src/renderer/index.html` sets `<html data-theme/data-density>`
+  (and the operator font markers and properties)
   before any React code runs. The renderer's `useAppearance` hook adopts
   the snapshot value when it arrives over IPC and writes changes back via
   `writeSettingsConfig({ general: { appearance: { theme, density } } })`.
@@ -44,6 +45,23 @@ says when to read this document. Relative links were updated for this location.
   bar until the declarative path moved onto the portal. When a tooltip is
   clipped or buried, fix the layer it renders in. Do not move one
   tooltip's x or raise one control's z-index.
+  - **A tooltip that only repeats clipped text says so.** Add
+    `data-tooltip-if-clipped` to the target and `data-tooltip-clip` to the
+    text it repeats (or to the target itself): the layer opens it only while
+    that text is cut by an ellipsis or a line clamp, and closes it if a
+    rewrite makes the text fit. The thread card uses it for its title and its
+    branch, to-do, machine and model rows; a row whose value the card never
+    shows, such as a folder's path, always has its tooltip.
+  - **A branch name or a path opts into `data-tooltip-format="identifier"`.**
+    The layer then draws it through `IdentifierTooltipText`: mono, lines
+    decided in columns by `layoutIdentifierTooltip` (end after a `/`, fill a
+    line rather than strand a short first segment such as `fix/`, cut a long
+    name after a `-`, `_` or `.`), and a value past three lines elided in the
+    middle.
+    Put several values on separate lines with `\n` (a thread's folders). The
+    hidden label gives a screen reader the whole value. Prose tooltips keep
+    `PathWrappingText`; never change every plain tooltip's text rules to fix
+    one kind of value.
   - **A window shows one plain tooltip at a time.** Every hook instance,
     including the one `DataTooltipLayer` owns, takes a module-level slot on
     `show`, which hides the instance that held it. Without the slot, a hovered
@@ -66,18 +84,32 @@ says when to read this document. Relative links were updated for this location.
   - **An enterable card passes `interactive`.** The sidebar's PR cards
     (`PrChip` `cardActions`) open beside the sidebar and carry Copy URL and
     Detach. `lib/hover-card-bridge.ts` owns them: leaving a chip or its card
-    keeps the card for the 300 ms bridge, and entering any chip closes it
-    at once and shows the new one without the hover delay, so a sweep across
-    chips reads as before. A card that falls back over the rows does not
-    bridge. Its buttons stay out of the Tab order and the chip's description;
-    the chip keeps Delete and its menu for the keyboard. The card stops React
-    propagation of presses, since its portal sits in the row's React tree.
+    keeps the card for the 300 ms bridge, renewed by every move that still
+    heads for the card. Entering another trigger never closes the card by
+    itself; the card that shows next does. While the pointer heads for the
+    open card (the safe triangle, `pointerAimsAtRect`), a trigger it crosses
+    (a stack tag, a ✕, another thread row) waits its full hover delay, so a
+    pass never swaps. The thread card asks again when that delay ends
+    (`HoverCardBridge.headsForOther`), so a slow crossing of its own row to a
+    card beside the sidebar does not swap either. Otherwise it swaps after
+    `HOVER_CARD_SWAP_REST_MS` of rest, so a sweep down the chips stays quick
+    without letting a slide across one steal the card. A card shared by
+    many triggers (every thread row, every project header) passes
+    `showsFor`, so another of its triggers is a swap too. While the pointer is on any of its triggers the card
+    stays put; it moves only once the pointer rests on one. The host waits on
+    its own timer, because the tooltip's delay re-anchors a visible card at
+    once. A trigger with its own tooltip, as each lens tab has
+    (`useLensTabCard`), can wait with the tooltip's delay: no other trigger's
+    card is in it. A card that falls back over the rows does not bridge. Its buttons
+    stay out of the Tab order and the chip's description; the chip keeps
+    Delete and its menu for the keyboard. The card stops React propagation
+    of presses, since its portal sits in the row's React tree.
     A card that opens next to its trigger over other hover targets also
     passes `interactive.bridge`: a transparent strip of the card fills the
     10px gap (`tooltipBridgeRect`), so the pointer crosses into the card
     without passing over anything else. The grace period alone is not enough:
-    entering another bridged trigger in the gap, such as a project index row
-    under the Attention tab, closes the card at once.
+    a pointer that rests on another bridged trigger in the gap, such as a
+    project index row under the Attention tab, swaps to that trigger's card.
   - **A held card ignores layout under it.** While the pointer is in an
     enterable card, or focus is on one of its controls, its anchor moving,
     scrolling or leaving does not close it: the sidebar keeps reflowing
@@ -101,7 +133,8 @@ says when to read this document. Relative links were updated for this location.
     it, and one scrolled out of its lane or the viewport has nothing to
     follow. Any other card closes on a move, as a plain tooltip does; plain
     tooltips never follow. `PrChip.held-card.model.test.tsx` states both
-    rules.
+    rules. The `+N PRs` list places itself rather than through this hook,
+    and keeps both rules with `readHeldTriggerRect`.
   - **A card with content worth hearing needs `aria-describedby`.** Point the
     trigger at the hook's `tooltipId` while `visible`; nothing else references
     the portal, so an unwired card is sighted-only. Do not solve this by

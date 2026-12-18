@@ -103,6 +103,11 @@ function recordProfileStartup(profile: { profileName: string; profileDir: string
 
 export function initializeAppState(
   mode: AppStateMode = "active-profile",
+  onPeriodicCleanup?: () => void,
+  options?: {
+    /** This host shows a renderer and will call `markProfileRendererReady`. */
+    recordsRendererReady?: boolean;
+  },
 ): {
   autoVacuum: AutoVacuumConversion | null;
   stateDb: StateDb;
@@ -149,13 +154,14 @@ export function initializeAppState(
     const dbPath = resolveActiveProfilePath("state/state.db");
     existingDatabase = fs.existsSync(dbPath);
     stateDb = StateDb.open(dbPath, { profileName });
-    stateDb.startDeferredGc();
+    stateDb.startDeferredGc(undefined, onPeriodicCleanup);
 
     recordProfileStartup(profile);
     const processIdentity = getProcessRuntimeIdentity();
     profileRuntimeHeartbeat = startProfileRuntimeHeartbeat(profileName, {
       instanceId: processIdentity.instanceId,
       startedAt: processIdentity.startedAt,
+      recordsRendererReady: options?.recordsRendererReady === true,
     });
   }
 
@@ -221,6 +227,10 @@ export function getAppScheduledThreadActionStore(): ScheduledThreadActionStore {
     throw new Error("App state not initialized. Call initializeAppState() first.");
   }
   return scheduledThreadActionStore;
+}
+
+export function markProfileRendererReady(): void {
+  profileRuntimeHeartbeat?.markRendererReady();
 }
 
 /**

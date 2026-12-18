@@ -4,19 +4,24 @@ import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
+  StopThreadHandoffWaitRequest,
+  ThreadHandoffContinuationChoice,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { isFederationInstanceId } from "@pwragent/shared/contracts/federation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
   FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
   THREAD_HANDOFF_CANCELLED_MESSAGE,
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import {
   THREAD_HANDOFF_RETRY_NOW_EVENT,
+  THREAD_HANDOFF_STOP_NOW_EVENT,
   type ThreadHandoffSendOptions,
 } from "../../federation/thread-instance-handoff-service";
 
@@ -39,8 +44,45 @@ type Sender = {
 type Handoff = {
   controller: AbortController;
   retryNow: EventTarget;
+  stopNow: EventTarget;
   senderId: number;
 };
+
+const TEXT_LIMITS = { model: 256, reasoningEffort: 64, instructions: 2_000 } as const;
+
+/**
+ * The dialog's continuation choice, rebuilt from known fields only. The
+ * service validates enums again; this keeps unknown or oversized renderer
+ * fields from ever reaching it.
+ */
+function readContinuationChoice(value: unknown): ThreadHandoffContinuationChoice | undefined | null {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const choice: ThreadHandoffContinuationChoice = {};
+  if (record.backend !== undefined) {
+    if (typeof record.backend !== "string" || !isAppServerBackendKind(record.backend)) return null;
+    choice.backend = record.backend;
+  }
+  for (const key of ["model", "reasoningEffort", "instructions"] as const) {
+    if (record[key] === undefined) continue;
+    if (typeof record[key] !== "string" || (record[key] as string).length > TEXT_LIMITS[key]) return null;
+    choice[key] = record[key] as string;
+  }
+  if (record.executionMode !== undefined) {
+    if (!["default", "auto", "full-access"].includes(record.executionMode as string)) return null;
+    choice.executionMode = record.executionMode as ThreadHandoffContinuationChoice["executionMode"];
+  }
+  if (record.summaryMode !== undefined) {
+    if (record.summaryMode !== "agent" && record.summaryMode !== "digest") return null;
+    choice.summaryMode = record.summaryMode;
+  }
+  if (record.runningPolicy !== undefined) {
+    if (!["wrap_up", "wait", "stop"].includes(record.runningPolicy as string)) return null;
+    choice.runningPolicy = record.runningPolicy as ThreadHandoffContinuationChoice["runningPolicy"];
+  }
+  return choice;
+}
 
 /**
  * The desktop dialog's handoffs. Each is owned by the window that started it:
@@ -79,9 +121,13 @@ export function createThreadHandoffController(options: {
         )
         || typeof request.handoffId !== "string"
         || !HANDOFF_ID.test(request.handoffId)
+        || (request.sourceBackend !== undefined
+          && (typeof request.sourceBackend !== "string" || !isAppServerBackendKind(request.sourceBackend)))
       ) {
         throw new Error("Invalid thread handoff request");
       }
+      const continuation = readContinuationChoice(request.continuation);
+      if (continuation === null) throw new Error("Invalid thread handoff request");
       const handoffId = request.handoffId;
       if (handoffs.has(handoffId)) throw new Error("This handoff is already running.");
       if (!watchedSenders.has(sender.id)) {
@@ -92,6 +138,7 @@ export function createThreadHandoffController(options: {
       const handoff: Handoff = {
         controller: new AbortController(),
         retryNow: new EventTarget(),
+        stopNow: new EventTarget(),
         senderId: sender.id,
       };
       handoffs.set(handoffId, handoff);
@@ -126,10 +173,14 @@ export function createThreadHandoffController(options: {
             ...(request.targetRepositoryPath?.trim()
               ? { targetRepositoryPath: request.targetRepositoryPath.trim() }
               : {}),
+            ...(request.sourceBackend ? { sourceBackend: request.sourceBackend } : {}),
+            ...(continuation ? { continuation } : {}),
           },
           {
             signal: handoff.controller.signal,
             retryNow: handoff.retryNow,
+            // Only a continuation waits on a running turn, so only it can stop one.
+            ...(continuation ? { stopNow: handoff.stopNow } : {}),
             onProgress: report,
           },
         );
@@ -155,6 +206,13 @@ export function createThreadHandoffController(options: {
       const handoff = handoffs.get(request.handoffId);
       if (handoff?.senderId === senderId) {
         handoff.retryNow.dispatchEvent(new Event(THREAD_HANDOFF_RETRY_NOW_EVENT));
+      }
+    },
+    stopNow(senderId: number, request: StopThreadHandoffWaitRequest): void {
+      if (typeof request?.handoffId !== "string") return;
+      const handoff = handoffs.get(request.handoffId);
+      if (handoff?.senderId === senderId) {
+        handoff.stopNow.dispatchEvent(new Event(THREAD_HANDOFF_STOP_NOW_EVENT));
       }
     },
     dispose(): void {
@@ -191,12 +249,19 @@ export function registerThreadHandoffIpc(): void {
       active.retryNow(event.sender.id, request);
     },
   );
+  ipcMain.handle(
+    FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
+    (event, request: StopThreadHandoffWaitRequest): void => {
+      active.stopNow(event.sender.id, request);
+    },
+  );
 }
 
 export function disposeThreadHandoffIpc(): void {
   ipcMain.removeHandler(FEDERATION_HANDOFF_THREAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL);
   controller?.dispose();
   controller = undefined;
 }

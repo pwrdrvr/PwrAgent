@@ -14,6 +14,7 @@ import { SearchIcon } from "../../icons/SearchIcon";
 import { SmileyIcon } from "../../icons/SmileyIcon";
 import { UserIcon } from "../../icons/UserIcon";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import {
   getCachedEmojiCatalog,
   loadEmojiCatalog,
@@ -21,25 +22,33 @@ import {
 import type { ReactionEmojiCatalog } from "./reaction-emoji-catalog";
 import {
   BASE_REACTION_ENTRIES,
+  INITIAL_REACTION_PICKER_LEAVE_STATE,
   LABEL_LETTER_REACTIONS,
   LABEL_NUMBER_REACTIONS,
   QUICK_REACTIONS,
   REACTION_CATEGORIES,
   REACTION_PICKER_COLUMNS,
-  computeReactionPickerPosition,
+  isSyntheticStationaryPointerLeave,
   moveReactionGridIndex,
   normalizeEmojiKey,
+  placeReactionPicker,
   readRecentReactions,
   recordRecentReactionList,
   searchReactionEmojis,
+  transitionReactionPickerLeaveState,
   writeRecentReactions,
   type ReactionCategoryId,
   type ReactionEmojiEntry,
+  type ReactionPickerLeaveEvent,
+  type ReactionPickerLeaveState,
   type ReactionPickerPlacement,
+  type ReactionPickerPlacementState,
+  type ReactionPickerPlacementTrigger,
+  type ReactionPickerPointerPoint,
 } from "./reaction-picker-model";
 
 const DEFAULT_PICKER_WIDTH = 316;
-const DEFAULT_PICKER_HEIGHT = 378;
+const DEFAULT_PICKER_HEIGHT = 264;
 
 const BASE_BY_KEY = new Map<string, ReactionEmojiEntry>(
   BASE_REACTION_ENTRIES.map((entry) => [normalizeEmojiKey(entry.emoji), entry]),
@@ -174,13 +183,77 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   const gridBodyRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [placement, setPlacement] = useState<ReactionPickerPlacement>();
+  const placementStateRef = useRef<ReactionPickerPlacementState | undefined>(
+    undefined,
+  );
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<ReactionCategoryId>("quick");
   const [catalog, setCatalog] = useState<ReactionEmojiCatalog | undefined>(() =>
     getCachedEmojiCatalog(),
   );
-  const [recents, setRecents] = useState<string[]>(() => readRecentReactions());
+  // Snapshot recents and thread-only active rows on open so toggling multiple
+  // emojis in one session never shifts the Quick grid under the cursor.
+  const [initialRecents] = useState<string[]>(() => readRecentReactions());
+  const [initialCurrent] = useState<string[]>(() => current);
+  const latestRecentsRef = useRef<string[]>(initialRecents);
   const [previewEntry, setPreviewEntry] = useState<ReactionEmojiEntry | undefined>();
+
+  const {
+    cancelHoverDismiss,
+    dismissAfterGrace,
+    dismissImmediately,
+  } = useHoverTransitionGrace(onDismiss);
+
+  const leaveStateRef = useRef<ReactionPickerLeaveState>(
+    INITIAL_REACTION_PICKER_LEAVE_STATE,
+  );
+  const lastInsidePointerRef = useRef<ReactionPickerPointerPoint | undefined>(
+    undefined,
+  );
+
+  const recordInsidePointer = useCallback(
+    (event: { clientX: number; clientY: number }): void => {
+      // The picker always stays >= 8px inside viewport margins, so real
+      // in-picker pointer events have non-zero coordinates; ignore unpositioned
+      // synthetic events (0, 0) such as keyboard-activated clicks or bare DOM dispatches.
+      if (event.clientX === 0 && event.clientY === 0) {
+        return;
+      }
+      lastInsidePointerRef.current = {
+        x: event.clientX,
+        y: event.clientY,
+      };
+    },
+    [],
+  );
+
+  const dispatchLeaveEvent = useCallback(
+    (event: ReactionPickerLeaveEvent): void => {
+      const transition = transitionReactionPickerLeaveState(
+        leaveStateRef.current,
+        event,
+      );
+      leaveStateRef.current = transition.state;
+      switch (transition.effect) {
+        case "arm_timer":
+          dismissAfterGrace();
+          break;
+        case "cancel_timer":
+          cancelHoverDismiss();
+          break;
+        case "dismiss_now":
+          dismissImmediately();
+          break;
+        case "none":
+          break;
+      }
+    },
+    [cancelHoverDismiss, dismissAfterGrace, dismissImmediately],
+  );
+
+  const handleImmediateDismiss = useCallback((): void => {
+    dispatchLeaveEvent("dismiss_immediate");
+  }, [dispatchLeaveEvent]);
 
   // Warm the full emoji catalog chunk lazily on first open so startup stays lean.
   // A transient import failure clears the cached promise so the next open retries.
@@ -209,7 +282,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   // Escape closes only this popover and returns focus to the trigger.
   useDismissableLayer({
     open: true,
-    onDismiss,
+    onDismiss: handleImmediateDismiss,
     surfaceRef,
     triggerRef: anchorRef,
   });
@@ -217,63 +290,55 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   const isPlaced = placement !== undefined;
 
   // The picker is portaled to <body> with position:fixed because the sidebar
-  // scroll container clips overflow on both axes. Compute placement from the
-  // anchor rect and re-measure once the portal mounts, when content height
-  // changes (category switch, search, async catalog load), or on viewport
-  // scroll/resize. Ignore scroll events inside the picker's own grid body.
+  // scroll container clips overflow on both axes. It pins the anchor rect when
+  // it opens and holds that position: the row under the button can move while
+  // the pointer rests on the picker (a chip line appears on a row above,
+  // Attention re-ranks), and following it would move the picker out from
+  // under the pointer. Re-measure only the picker's own size once the portal
+  // mounts and whenever its content changes (category switch, search, async
+  // catalog load); only a window resize re-pins to the button.
   useLayoutEffect(() => {
-    const update = (): void => {
-      const anchor = anchorRef.current;
-      if (!anchor) {
+    const update = (trigger: ReactionPickerPlacementTrigger): void => {
+      const pinned = placementStateRef.current;
+      // A content pass keeps the pinned anchor, so only the first pass and a
+      // window resize read the button's rect.
+      const anchorRect = pinned && trigger === "content"
+        ? pinned.pinnedAnchor
+        : anchorRef.current?.getBoundingClientRect();
+      if (!anchorRect) {
         return;
       }
-      const anchorRect = anchor.getBoundingClientRect();
       const measured = surfaceRef.current?.getBoundingClientRect();
       const width =
         measured && measured.width > 0 ? measured.width : DEFAULT_PICKER_WIDTH;
       const height =
         measured && measured.height > 0 ? measured.height : DEFAULT_PICKER_HEIGHT;
-      const next = computeReactionPickerPosition(
-        anchorRect,
-        { width, height },
-        { width: window.innerWidth, height: window.innerHeight },
-      );
-      setPlacement((prev) =>
-        prev
-        && prev.top === next.top
-        && prev.left === next.left
-        && prev.side === next.side
-          ? prev
-          : next,
-      );
+      const next = placeReactionPicker(pinned, {
+        trigger,
+        anchor: anchorRect,
+        picker: { width, height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      });
+      placementStateRef.current = next;
+      setPlacement(next.placement);
     };
+    const handleContentResize = (): void => update("content");
+    const handleViewportResize = (): void => update("viewport");
 
-    const handleScroll = (event: Event): void => {
-      if (
-        event.target instanceof Node
-        && surfaceRef.current?.contains(event.target)
-      ) {
-        return;
-      }
-      update();
-    };
-
-    update();
+    handleContentResize();
 
     let resizeObserver: ResizeObserver | undefined;
     if (typeof ResizeObserver === "function" && surfaceRef.current) {
-      resizeObserver = new ResizeObserver(update);
+      resizeObserver = new ResizeObserver(handleContentResize);
       resizeObserver.observe(surfaceRef.current);
     }
 
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", handleScroll, { capture: true });
+    window.addEventListener("resize", handleViewportResize);
     return () => {
       resizeObserver?.disconnect();
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", handleScroll, { capture: true });
+      window.removeEventListener("resize", handleViewportResize);
     };
-  }, [anchorRef, isPlaced, activeCategory, query, catalog, recents.length, current.length]);
+  }, [anchorRef, isPlaced, activeCategory, query, catalog, initialRecents.length, initialCurrent.length]);
 
   // Focus the search field immediately once the picker is mounted and placed.
   useEffect(() => {
@@ -294,7 +359,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       ) {
         return;
       }
-      onDismiss();
+      handleImmediateDismiss();
     };
     window.addEventListener("pointerdown", handlePointerDown, { capture: true });
     return () => {
@@ -302,7 +367,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
         capture: true,
       });
     };
-  }, [onDismiss, anchorRef]);
+  }, [handleImmediateDismiss, anchorRef]);
 
   // Map normalized key -> exact stored reaction string on the thread so
   // toggling off a stored VS16 variant (e.g. "❤" vs "❤️") removes the exact
@@ -340,7 +405,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       const result: ReactionSection[] = [];
       const shownKeys = new Set<string>();
 
-      const recentEntries = recents.map((emoji) =>
+      const recentEntries = initialRecents.map((emoji) =>
         resolveEntryForEmoji(emoji, catalog),
       );
       if (recentEntries.length > 0) {
@@ -359,7 +424,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       }
 
       const extraActive: ReactionEmojiEntry[] = [];
-      for (const emoji of current) {
+      for (const emoji of initialCurrent) {
         const key = normalizeEmojiKey(emoji);
         if (shownKeys.has(key)) {
           continue;
@@ -371,6 +436,14 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
         );
       }
 
+      result.push({
+        id: "quick",
+        label: "Quick",
+        entries: QUICK_REACTIONS,
+      });
+
+      // Below Quick: the box is sized for Recent + Quick, so a row here would
+      // push the fixed Quick palette out of view on open.
       if (extraActive.length > 0) {
         result.push({
           id: "active",
@@ -378,12 +451,6 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
           entries: extraActive,
         });
       }
-
-      result.push({
-        id: "quick",
-        label: "Quick",
-        entries: QUICK_REACTIONS,
-      });
       return result;
     }
 
@@ -403,7 +470,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
         entries,
       },
     ];
-  }, [activeCategory, catalog, current, isSearching, recents, searchResults]);
+  }, [activeCategory, catalog, initialCurrent, initialRecents, isSearching, searchResults]);
 
   const sectionLengths = useMemo(
     () => sections.map((section) => section.entries.length),
@@ -416,20 +483,24 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   );
 
   const handleSelectEntry = useCallback(
-    (entry: ReactionEmojiEntry, fromKeyboard: boolean) => {
+    (entry: ReactionEmojiEntry, fromSearchEnter: boolean) => {
       const key = normalizeEmojiKey(entry.emoji);
       const storedActive = currentByKey.get(key);
       if (storedActive === undefined) {
-        const nextRecents = recordRecentReactionList(recents, entry.emoji);
-        setRecents(nextRecents);
+        const nextRecents = recordRecentReactionList(
+          latestRecentsRef.current,
+          entry.emoji,
+        );
+        latestRecentsRef.current = nextRecents;
         writeRecentReactions(nextRecents);
       }
-      if (fromKeyboard) {
-        anchorRef.current?.focus();
+      dispatchLeaveEvent("pick");
+      if (fromSearchEnter) {
+        searchInputRef.current?.select();
       }
       onSelect(storedActive ?? entry.emoji);
     },
-    [anchorRef, currentByKey, onSelect, recents],
+    [currentByKey, dispatchLeaveEvent, onSelect],
   );
 
   const focusGridButton = useCallback((index: number): void => {
@@ -453,6 +524,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
     }
     if (event.key === "ArrowDown" && flatEntries.length > 0) {
       event.preventDefault();
+      dispatchLeaveEvent("interact_inside");
       focusGridButton(0);
     }
   };
@@ -464,7 +536,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   ): void => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      handleSelectEntry(entry, true);
+      handleSelectEntry(entry, false);
       return;
     }
     if (
@@ -476,6 +548,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       || event.key === "End"
     ) {
       event.preventDefault();
+      dispatchLeaveEvent("interact_inside");
       const next = moveReactionGridIndex(
         flatIndex,
         event.key,
@@ -498,6 +571,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       && !event.altKey
     ) {
       event.preventDefault();
+      dispatchLeaveEvent("interact_inside");
       setQuery((prev) => prev + event.key);
       setPreviewEntry(undefined);
       if (gridBodyRef.current) {
@@ -508,6 +582,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   };
 
   const handleCategoryChange = (category: ReactionCategoryId): void => {
+    dispatchLeaveEvent("interact_inside");
     setActiveCategory(category);
     setPreviewEntry(undefined);
     if (gridBodyRef.current) {
@@ -531,6 +606,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       nextIndex = REACTION_CATEGORIES.length - 1;
     } else if (event.key === "ArrowDown" && flatEntries.length > 0) {
       event.preventDefault();
+      dispatchLeaveEvent("interact_inside");
       focusGridButton(0);
       return;
     }
@@ -563,6 +639,24 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
       data-placement={placement.side}
       style={{ top: placement.top, left: placement.left }}
       onClick={(event) => event.stopPropagation()}
+      onMouseEnter={(event) => {
+        recordInsidePointer(event);
+        dispatchLeaveEvent("pointer_enter");
+      }}
+      onMouseMove={recordInsidePointer}
+      onMouseDown={recordInsidePointer}
+      onMouseLeave={(event) => {
+        if (
+          isSyntheticStationaryPointerLeave(lastInsidePointerRef.current, {
+            x: event.clientX,
+            y: event.clientY,
+          })
+        ) {
+          return;
+        }
+        lastInsidePointerRef.current = undefined;
+        dispatchLeaveEvent("pointer_leave");
+      }}
     >
       <div className="reaction-picker__search">
         <SearchIcon
@@ -578,6 +672,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
           placeholder="Search emoji…"
           value={query}
           onChange={(event) => {
+            dispatchLeaveEvent("interact_inside");
             setQuery(event.currentTarget.value);
             setPreviewEntry(undefined);
             if (gridBodyRef.current) {
@@ -592,6 +687,7 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
             className="reaction-picker__search-clear"
             aria-label="Clear search"
             onClick={() => {
+              dispatchLeaveEvent("interact_inside");
               setQuery("");
               setPreviewEntry(undefined);
               searchInputRef.current?.focus();

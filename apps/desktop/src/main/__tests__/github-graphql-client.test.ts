@@ -338,12 +338,22 @@ describe("mapGraphqlPrNode", () => {
     expect(mapGraphqlPrNode(node({ isDraft: true })).reviewState).toBe("draft");
   });
 
-  it("reads the repository's merge methods in the to-do card's order, and only when GitHub answered all three", () => {
+  it("reads the repository's merge methods and viewer permission without extra queries", () => {
     // The poll asks for them with the status, at no rate-limit cost.
     expect(buildBatchedPrQuery([{ owner: "pwrdrvr", repo: "PwrAgent", number: 1 }]).query)
-      .toContain("baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed }");
-    const settings = (squash: boolean | null, rebase: boolean | null, merge: boolean | null) => node({
-      baseRepository: { squashMergeAllowed: squash, rebaseMergeAllowed: rebase, mergeCommitAllowed: merge },
+      .toContain("baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed viewerPermission }");
+    const settings = (
+      squash: boolean | null,
+      rebase: boolean | null,
+      merge: boolean | null,
+      viewerPermission?: string | null,
+    ) => node({
+      baseRepository: {
+        squashMergeAllowed: squash,
+        rebaseMergeAllowed: rebase,
+        mergeCommitAllowed: merge,
+        ...(viewerPermission !== undefined ? { viewerPermission } : {}),
+      },
     });
     expect(mapGraphqlPrNode(settings(true, false, true)).allowedMergeMethods).toEqual(["squash", "merge"]);
     expect(mapGraphqlPrNode(settings(false, true, false)).allowedMergeMethods).toEqual(["rebase"]);
@@ -351,6 +361,15 @@ describe("mapGraphqlPrNode", () => {
     expect(mapGraphqlPrNode(settings(true, null, true))).not.toHaveProperty("allowedMergeMethods");
     expect(mapGraphqlPrNode(settings(false, false, false))).not.toHaveProperty("allowedMergeMethods");
     expect(mapGraphqlPrNode(node())).not.toHaveProperty("allowedMergeMethods");
+
+    for (const writable of ["ADMIN", "MAINTAIN", "WRITE"]) {
+      expect(mapGraphqlPrNode(settings(true, true, true, writable)).viewerCanMerge).toBe(true);
+    }
+    for (const readOnly of ["READ", "TRIAGE"]) {
+      expect(mapGraphqlPrNode(settings(true, true, true, readOnly)).viewerCanMerge).toBe(false);
+    }
+    expect(mapGraphqlPrNode(settings(true, true, true, null))).not.toHaveProperty("viewerCanMerge");
+    expect(mapGraphqlPrNode(settings(true, true, true, undefined))).not.toHaveProperty("viewerCanMerge");
   });
 
   it("keys fork contributions by the destination repository", () => {

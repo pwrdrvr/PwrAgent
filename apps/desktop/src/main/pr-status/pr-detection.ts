@@ -8,6 +8,7 @@ import {
 import type { GithubPrFetcher } from "./github-pr-fetcher";
 import { runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "./pr-metadata-process";
 import { prMatchesSourceRepository } from "./pr-source-repository";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { hasForgeRepositoryName } from "./forge-repository-names";
 import { observeProvenRemoteHeads, readGitRemoteHead, readProvenRemoteHeads, sharesRemoteHeadAbbreviations } from "./pr-remote-heads";
 import { observeScheduledPrPrefetchMetadata, type ScheduledPrPrefetchMetadataScope } from "./pr-prefetch-metadata";
@@ -24,7 +25,12 @@ type DefaultBranchInfo = {
   defaultsByRemote: Map<string, string>;
   names: Set<string>;
   remotes: Set<string>;
+  unavailable?: true;
 };
+
+function unavailableDefaultBranches(): DefaultBranchInfo {
+  return { defaultsByRemote: new Map(), names: new Set(), remotes: new Set(), unavailable: true };
+}
 
 type TrackedRemoteBranch = {
   name: string;
@@ -41,6 +47,7 @@ const MAX_STORED_DISCOVERY_CONTEXTS = 256;
 
 export type PrAttachmentDemand = PrMetadataDemand & {
   storedAttachmentObservation?: ReturnType<typeof createStoredAttachmentObservation>;
+  onInconclusive?: () => void;
 };
 
 /** Share fresh remote and default refs only inside the current checkout observation. */
@@ -121,6 +128,10 @@ export async function detectPullRequestsForThread(params: {
         return [];
       }
       const plan = await resolvePrLookupPlan({ branch, cwd, remoteNames: refreshedRemoteNames });
+      if (plan.unavailable) {
+        params.onProviderFailure?.();
+        return [];
+      }
       let branchLookupFailed = false;
       const onBranchLookupFailure = params.onProviderFailure
         ? () => {
@@ -290,6 +301,7 @@ export function createScheduledPrPrefetchRepoResolver() {
 
 type PrLookupPlan = {
   branches: string[];
+  unavailable?: true;
   /**
    * Present for a branch with no remote upstream: when its name finds no PR,
    * look up the tip commit. The tip is read only then, so callers that need
@@ -311,6 +323,7 @@ async function resolvePrLookupPlan(params: {
   );
   // A timed-out/failed git probe must not turn a default branch into an
   // eligible head-name lookup against every contributor's fork.
+  if (defaultBranchInfo.unavailable) return { branches: [], unavailable: true };
   if (defaultBranchInfo.remotes.size === 0) return { branches: [] };
   if (defaultBranchInfo.names.size === 0
     && FALLBACK_DEFAULT_BRANCHES.some((branch) => branch === params.branch)) return { branches: [] };
@@ -405,6 +418,7 @@ export async function filterStoredDiscoveredPullRequests(
   const contexts = new Map(await Promise.all(directories.map(async (cwd) => [
     cwd, await (observation ? observation.read(cwd, options.demand) : readStoredDiscoveryContext(cwd, options.demand)),
   ] as const)));
+  if ([...contexts.values()].some(({ defaults }) => defaults.unavailable)) options.demand?.onInconclusive?.();
   // The repositories that decide each automatic PR, one list per linked
   // checkout; null where the checkout cannot say (missing, failed probe).
   const repairContexts = (pr: PrSummary): Array<GitHubRepoRef[] | null> =>
@@ -439,11 +453,16 @@ export async function filterStoredDiscoveredPullRequests(
 }
 
 function isGitHubSource(pr: PrSummary): boolean {
-  return (pr.sourceRepository?.provider ?? pr.provider ?? "github.com").toLowerCase() === "github.com";
+  const host = (pr.sourceRepository?.provider ?? pr.provider ?? "github.com").toLowerCase();
+  return host === "github.com" || getForgeHostRegistry().resolveHostKind(host) === "github";
 }
 
 function unnamedGitHubRepositories(repos: GitHubRepoRef[]): GitHubRepoRef[] {
-  return repos.filter((repo) => repo.host === "github.com" && !hasForgeRepositoryName(repo));
+  const registry = getForgeHostRegistry();
+  return repos.filter((repo) =>
+    (repo.host === "github.com" || registry.resolveHostKind(repo.host) === "github")
+    && !hasForgeRepositoryName(repo),
+  );
 }
 
 async function sampleSharedStoredDiscoveryContext(cwd: string, remoteCandidates: string[], demand?: PrMetadataDemand) {
@@ -543,21 +562,19 @@ async function readDefaultBranchInfo(
   cwd: string, demand?: PrMetadataDemand, remoteNames?: string[], verifiedHeads?: ReadonlyMap<string, string> | null,
 ): Promise<DefaultBranchInfo> {
   try {
-    const { defaultsByRemote, remotes, confirmed } = await readRemoteDefaultBranches(cwd, demand, remoteNames, verifiedHeads);
+    const observed = await readRemoteDefaultBranches(cwd, demand, remoteNames, verifiedHeads);
+    if (!observed) return unavailableDefaultBranches();
+    const { defaultsByRemote, remotes } = observed;
     const names = new Set(defaultsByRemote.values());
 
-    if (names.size === 0) {
+    if (names.size === 0 && remotes.size > 0) {
       const refs = await readGitLine(cwd, [
         "for-each-ref",
         "--format=%(refname)",
         ...FALLBACK_DEFAULT_BRANCHES.map((branch) => `refs/heads/${branch}`),
       ], demand);
-      // A successful empty ref read still confirms that Git can read the
-      // checkout. After only failures, revalidate the previously sampled names.
-      if (remoteNames && !confirmed && refs === undefined) {
-        return await readDefaultBranchInfo(cwd, demand, undefined, verifiedHeads === null ? null : undefined);
-      }
-      const localRefs = new Set(refs?.split(/\r?\n/));
+      if (refs === undefined) return unavailableDefaultBranches();
+      const localRefs = new Set(refs.split(/\r?\n/));
       const fallbackDefaultBranch = FALLBACK_DEFAULT_BRANCHES.find((branch) => localRefs.has(`refs/heads/${branch}`));
       if (fallbackDefaultBranch) {
         names.add(fallbackDefaultBranch);
@@ -567,11 +584,7 @@ async function readDefaultBranchInfo(
     return { defaultsByRemote, names, remotes };
   } catch {
     demand?.signal?.throwIfAborted();
-    return {
-      defaultsByRemote: new Map(),
-      names: new Set(),
-      remotes: new Set(),
-    };
+    return unavailableDefaultBranches();
   }
 }
 
@@ -580,8 +593,7 @@ async function readRemoteDefaultBranches(
 ): Promise<{
   defaultsByRemote: Map<string, string>;
   remotes: Set<string>;
-  confirmed: boolean;
-}> {
+} | undefined> {
   if (!remoteNames) {
     const { stdout } = await runPrMetadataGit(cwd, ["remote"], {
       purpose: "pr-discovery",
@@ -593,17 +605,17 @@ async function readRemoteDefaultBranches(
   }
   // A null proof means this branch already tried the filesystem shortcut.
   const heads = verifiedHeads === null ? undefined : verifiedHeads ?? await readProvenRemoteHeads(cwd, remoteNames, demand);
-  let confirmed = heads !== undefined;
   const defaults = await Promise.all(
     remoteNames.map(async (remote) => {
       const remoteHead = heads?.get(remote) ?? await readGitRemoteHead(cwd, remote, demand);
-      if (remoteHead !== undefined) confirmed = true;
+      if (remoteHead === undefined) return undefined;
       const prefix = `${remote}/`;
       return remoteHead?.startsWith(prefix)
         ? ([remote, remoteHead.slice(prefix.length)] as const)
-        : undefined;
+        : null;
     }),
   );
+  if (defaults.includes(undefined)) return undefined;
   return {
     defaultsByRemote: new Map(
       defaults.filter(
@@ -611,7 +623,6 @@ async function readRemoteDefaultBranches(
       ),
     ),
     remotes: new Set(remoteNames),
-    confirmed,
   };
 }
 

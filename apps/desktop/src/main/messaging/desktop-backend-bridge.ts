@@ -1,9 +1,20 @@
+import { navigationDirectoriesWithActiveDemand, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { createHash, randomUUID } from "node:crypto";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
-import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
+import { createThreadSettlementReader } from "../app-server/thread-settlement-placement";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { pendingPlanProposal } from "@pwragent/shared/plan-review";
+import type { SavedPromptsListRequest, SavedPromptsListResult } from "@pwragent/shared/saved-prompts";
+import { resolvePwragentRoot } from "../profile";
+import {
+  listSavedPrompts,
+  parseSavedPromptsListRequest,
+  resolveSavedPromptsDirectory,
+} from "../saved-prompts/saved-prompts-store";
 import type {
   AgentEvent,
   CancelThreadExecutionModeQueueRequest,
@@ -34,6 +45,8 @@ import type {
   StartThreadRequest,
   StartThreadResponse,
   StartReviewRequest,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   UpdateDirectoryLaunchpadRequest,
@@ -43,6 +56,7 @@ import type {
   AppServerBackendKind,
   AppServerThreadMessageOrigin,
   AppServerThreadMessage,
+  AppServerThreadPlanEntry,
   AppServerThreadReplay,
   AppServerListSkillsRequest,
   AppServerListSkillsResponse,
@@ -90,6 +104,19 @@ import type {
   FederationThreadSelection,
 } from "@pwragent/shared/contracts/federation";
 import type { ListBackendsRequest, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
+import type {
+  ListThreadTodosRequest,
+  ListThreadTodosResponse,
+  ResolveThreadTodoRequest,
+  RunThreadTodoActionRequest,
+  SetThreadTodoAccessRequest,
+  ThreadTodoMutationResponse,
+} from "@pwragent/shared/contracts/thread-todos";
+import type {
+  ThreadTodoOperation,
+  ThreadTodoOperationRequest,
+  ThreadTodoOperationResponse,
+} from "../federation/federation-thread-todos";
 import type { MessagingImagePart } from "@pwragent/messaging-interface";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import { buildFederatedThreadRef, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -132,6 +159,7 @@ export type DesktopMessagingFederationBridge = {
     shortLabel?: string;
     capabilities: FederationCapability[];
   }>;
+  knownLocalInstanceId?(): string | undefined;
   health(): Promise<FederationHealthStatus>;
   onRemoteBackendEvent(
     listener: (event: AgentEvent) => void | Promise<void>,
@@ -151,6 +179,11 @@ export type DesktopMessagingFederationBridge = {
     selectionOverride?: FederationThreadSelection,
     rpcOptions?: { deadlineAt?: number },
   ): Promise<NavigationSnapshot>;
+  requestThreadTodoOperation?<K extends ThreadTodoOperation>(
+    target: FederationRemoteTarget,
+    operation: K,
+    request: ThreadTodoOperationRequest<K>,
+  ): Promise<ThreadTodoOperationResponse<K>>;
 };
 
 const bridgeLog = getMainLogger("pwragent:messaging-backend-bridge");
@@ -250,16 +283,16 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     }
 
     const store = getDesktopOverlayStore();
-    const [overlay, cached] = await Promise.all([
-      store.getThreadOverlayState({
-        backend: request.backend,
-        threadId: request.threadId,
-      }),
-      Promise.resolve(this.registry.getCachedThreadSummary({
-        backend: request.backend,
-        threadId: request.threadId,
-      })),
-    ]);
+    const overlay = await store.getThreadOverlayState({
+      backend: request.backend,
+      threadId: request.threadId,
+    });
+    // Read synchronous owner state after the last I/O boundary. A mode change
+    // while the overlay read waits must be reflected in this admission.
+    const cached = this.registry.getCachedThreadSummary({
+      backend: request.backend,
+      threadId: request.threadId,
+    });
     const activeTurn = this.registry.getActiveTurnForThread(request);
     const pendingRequest = this.registry.getPendingRequestForThread(request);
     const threadStatus = this.registry.isThreadTurnOccupied(request)
@@ -337,12 +370,13 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
         }
         options.signal.throwIfAborted();
         return getDesktopNavigationQueryStore().readPage({ request, scopeKey: "renderer-local",
-          pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: options.signal, registry: this.registry }),
+          pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: options.signal, registry: this.registry,
+            backend: request.backend, explicitSettledDemand: isExplicitSettledPrRequest(request) }),
           loadIndex: async () => {
             await awaitStartupProviderCoverage({ query: request.query, deadlineAt: options.deadlineAt,
               registry: this.registry, signal: options.signal });
             return loadLocalNavigationQueryIndex({ backend: request.backend,
-              callerReason: "messaging-bounded-navigation", registry: this.registry, signal: options.signal });
+              callerReason: "messaging-bounded-navigation", archiveDisplay: true, registry: this.registry, signal: options.signal });
           } });
       } }));
     } finally { pool.release(consumerId); }
@@ -409,10 +443,19 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     // this bridge — the serving path for federation remote viewers and
     // messaging browse — has to do the same or viewers get stale chips
     // that never converge.
-    const canonicalThreads =
-      await this.registry.canonicalizeNavigationThreadPullRequests(
-        snapshot.threads,
-      );
+    const snapshotSettled = navigationSettledThreadResolver(snapshot);
+    const readPlacement = backend !== "all" || request.filter?.trim() ? createThreadSettlementReader() : undefined;
+    const settled = new Set(snapshot.threads.filter((thread) => {
+      if (thread.federation) return false;
+      if (snapshotSettled(thread)) return true;
+      const placement = thread.parentThreadId && readPlacement?.({ backend: thread.source, threadId: thread.id });
+      return placement === "settled" || placement === "unknown";
+    }).map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    const inSettled = (thread: NavigationThreadSummary) => settled.has(buildThreadIdentityKey(thread.source, thread.id));
+    const probeWorkingStates = request.probeWorkingStates === true;
+    const canonicalThreads = snapshot.threads.some(inSettled) && !probeWorkingStates
+      ? await this.registry.canonicalizeNavigationThreadPullRequests(snapshot.threads, undefined, (thread) => !inSettled(thread))
+      : await this.registry.canonicalizeNavigationThreadPullRequests(snapshot.threads);
     // Working state is chip data for almost every caller, and the review
     // picker is the exception that has to await it: it compares dirt and
     // base-branch drift across a thread's workspaces to pick one
@@ -421,14 +464,13 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     // does (ipc/app-server.ts) and lets a bounded background probe converge
     // the rest, instead of holding every messaging command and every remote
     // viewer's snapshot behind a Git fleet.
-    const probeWorkingStates = request.probeWorkingStates === true;
     const threads = await this.registry.hydrateThreadGitWorkingStates(
       canonicalThreads,
       { probeMissing: probeWorkingStates },
     );
     if (!probeWorkingStates) {
       void this.registry
-        .refreshThreadGitWorkingStates(canonicalThreads)
+        .refreshThreadGitWorkingStates(canonicalThreads.filter((thread) => !inSettled(thread)))
         .catch(() => {
           // Background convergence: the next snapshot reads whatever landed.
         });
@@ -449,7 +491,8 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       await getDesktopOverlayStore().readDirectoryGitStatusCache();
     const staleDirectoryKeys = selectStaleDirectoryGitStatusKeys({
       cache: directoryStatusCache,
-      directories: hydratedSnapshot.directories,
+      directories: probeWorkingStates ? hydratedSnapshot.directories
+        : navigationDirectoriesWithActiveDemand(hydratedSnapshot.directories, settled),
     });
     if (
       staleDirectoryKeys.length > 0
@@ -815,6 +858,21 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     return findAssistantEntryText(response.replay, request.turnId, request.itemId);
   }
 
+  async readThreadPendingPlan(request: {
+    backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
+    threadId: string;
+  }): Promise<AppServerThreadPlanEntry | undefined> {
+    // Only the entries after a proposal decide whether it still waits, and
+    // any work after it settles that, so the transcript's tail is enough.
+    const response = await this.readThread({
+      ...request,
+      countsAsActivity: false,
+      limit: 20,
+    });
+    return pendingPlanProposal(response.replay.entries);
+  }
+
   async resolveAssistantMessageImages(request: AssistantImageRequest): Promise<MessagingImagePart[]> {
     const target = request.federationTarget;
     const key = [
@@ -869,6 +927,11 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
         includeTemporaryImageRoots: true,
         resolveApprovedLocalImageRoots: async () =>
           await this.registry.getThreadTranscriptImageRoots({
+            backend: request.backend,
+            threadId: request.threadId,
+          }),
+        resolveRelativeImageLinkBase: async () =>
+          await this.registry.getThreadTranscriptRelativeLinkBase({
             backend: request.backend,
             threadId: request.threadId,
           }),
@@ -1259,6 +1322,14 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     return await this.registry.compactThread(request);
   }
 
+  /** Prompt text stays in the prompts folder; nothing about it reaches the state database. */
+  async listSavedPrompts(request: SavedPromptsListRequest): Promise<SavedPromptsListResult> {
+    return await listSavedPrompts({
+      directory: resolveSavedPromptsDirectory(resolvePwragentRoot()),
+      request: parseSavedPromptsListRequest(request),
+    });
+  }
+
   async continueClaudeThreadInNewSession(request: {
     threadId: string;
     federationTarget?: FederationTarget;
@@ -1296,6 +1367,101 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       return await remote.listBackends(stripFederationTarget(request));
     }
     return await this.registry.listBackends(request);
+  }
+
+  async listThreadTodos(
+    request: ListThreadTodosRequest = {},
+  ): Promise<ListThreadTodosResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        return { todos: [] };
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "listTodos",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return await localThreadTodoOperations.listTodos(request);
+  }
+
+  async resolveThreadTodo(
+    request: ResolveThreadTodoRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do resolution is not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "resolveTodo",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return localThreadTodoOperations.resolveTodo(request);
+  }
+
+  async runThreadTodoAction(
+    request: RunThreadTodoActionRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do dispatch is not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "runAction",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return await localThreadTodoOperations.runAction(request);
+  }
+
+  async setThreadTodoAccess(
+    request: SetThreadTodoAccessRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do access updates are not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "setAccess",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return localThreadTodoOperations.setAccess(request);
+  }
+
+  async listTodoMachineTargets(): Promise<Array<{
+    instanceId?: string;
+    label: string;
+    isLocal: boolean;
+  }>> {
+    const localInstanceId = this.federation?.knownLocalInstanceId?.();
+    const peers = this.federation?.connectedPeerTargets() ?? [];
+    return [
+      {
+        ...(localInstanceId ? { instanceId: localInstanceId } : {}),
+        label: "This machine",
+        isLocal: true,
+      },
+      ...peers
+        .filter((peer) => peer.capabilities.includes("thread_navigation"))
+        .map((peer) => ({
+          instanceId: peer.target.instanceId,
+          label: peer.label,
+          isLocal: false,
+        })),
+    ];
   }
 
   async setThreadExecutionMode(
@@ -1364,6 +1530,18 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       );
     }
     return await this.registry.submitServerRequest(request);
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    const remote = this.remoteBackend(request.federationTarget);
+    if (remote) {
+      return await remote.approveGuardianDeniedAction(
+        stripFederationTarget(request),
+      );
+    }
+    return await this.registry.approveGuardianDeniedAction(request);
   }
 
   onEvent(listener: (event: AgentEvent) => void | Promise<void>): () => void {
@@ -1462,7 +1640,12 @@ function buildAdmissionThreadSummary(params: {
   return {
     ...summary,
     inbox: "inbox" in summary ? summary.inbox : { inInbox: false },
-    executionMode: overlay?.executionMode ?? summary.executionMode,
+    // The registry refreshes these ACP modes from their applied sessions.
+    // Other remembered summaries, including Claude's, can lag selections
+    // persisted in the overlay and must not overrule an explicit downgrade.
+    executionMode: summary.source === "acp:antigravity" || summary.source === "acp:grok"
+      ? summary.executionMode
+      : overlay?.executionMode ?? summary.executionMode,
     fastMode: overlay?.fastMode ?? summary.fastMode,
     gitBranch: overlay?.gitBranch ?? summary.gitBranch,
     linkedDirectories:

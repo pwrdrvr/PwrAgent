@@ -10,12 +10,11 @@ import {
 } from "./pull-request-review";
 import type {
   AppServerBackendKind,
-  AppServerReviewOutput,
   AppServerReviewTarget,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { ReviewRunMode } from "@pwragent/shared/contracts/agent";
-import { normalizeReviewConfidenceScore } from "./review-output";
+export { normalizeReviewOutputRecord } from "./review-output";
 
 export type ParsedReviewCommand = {
   target: AppServerReviewTarget;
@@ -285,46 +284,6 @@ export function reviewComparedPastPullRequestBase(
     return false;
   }
   return base !== pullRequest && !base.endsWith(`/${pullRequest}`);
-}
-
-/**
- * Validate a candidate structured review output.
- *
- * Four surfaces normalize this shape — the Codex client, the messaging
- * controller, the renderer's session state, and the managed-review parser —
- * and a copy that falls behind does not fail loudly: it returns `undefined`
- * and the card silently loses its verdict, explanation, and every finding. The
- * validation therefore lives in one place that main and the renderer can both
- * import; callers keep only their own shape-digging.
- */
-export function normalizeReviewOutputRecord(
-  value: unknown,
-): AppServerReviewOutput | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  const findings = Array.isArray(record.findings) ? record.findings : undefined;
-  if (
-    !findings
-    || (record.overall_correctness !== "patch is correct"
-      && record.overall_correctness !== "patch is incorrect")
-    || typeof record.overall_explanation !== "string"
-  ) {
-    return undefined;
-  }
-
-  const confidenceScore = normalizeReviewConfidenceScore(
-    record.overall_confidence_score,
-  );
-  return {
-    findings: findings as AppServerReviewOutput["findings"],
-    overall_correctness: record.overall_correctness,
-    overall_explanation: record.overall_explanation,
-    ...(confidenceScore === undefined
-      ? {}
-      : { overall_confidence_score: confidenceScore }),
-  };
 }
 
 /** Wording is only a candidate; callers must also establish a native review turn. */

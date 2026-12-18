@@ -5,6 +5,7 @@ import {
   buildPendingRequestApprovalContext,
   buildPendingRequestResponse,
   formatApprovalPath,
+  pendingRequestNeedsTranscriptEntries,
 } from "../pending-request-response";
 
 function createRequest(
@@ -579,5 +580,148 @@ describe("buildPendingRequestApprovalContext", () => {
         "+- Serve with toast.",
       ].join("\n"),
     });
+  });
+
+  it("extracts additionalPermissions.macos for command approval requests", () => {
+    const request = createRequest({
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "request-1",
+        command: "osascript -e 'tell application \"Notes\" to activate'",
+        additionalPermissions: {
+          network: null,
+          fileSystem: null,
+          macos: {
+            accessibility: true,
+            automations: ["com.apple.Notes"],
+            contacts: "read_only",
+            calendar: false,
+          },
+        },
+      },
+    });
+
+    expect(buildPendingRequestApprovalContext(request)?.macosPermissions).toEqual([
+      { kind: "automations", label: "Automation", access: "com.apple.Notes" },
+      { kind: "accessibility", label: "Accessibility", access: "allowed" },
+      { kind: "contacts", label: "Contacts", access: "read-only" },
+    ]);
+  });
+});
+
+describe("item/permissions/requestApproval responses (PWR-247)", () => {
+  it("replies with { permissions, scope } for turn/session grants and empty permissions on decline", () => {
+    const request = createRequest({
+      method: "item/permissions/requestApproval",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "item-1",
+        requestId: "request-1",
+        permissions: {
+          network: { enabled: true },
+          fileSystem: { read: ["/tmp/in"], write: ["/tmp/out"] },
+        },
+      },
+    });
+
+    const actions = buildPendingRequestActions(request);
+    expect(actions.map((action) => ({ id: action.id, response: action.response }))).toEqual([
+      {
+        id: "approval:accept",
+        response: {
+          permissions: {
+            network: { enabled: true },
+            fileSystem: { read: ["/tmp/in"], write: ["/tmp/out"] },
+          },
+          scope: "turn",
+        },
+      },
+      {
+        id: "approval:accept_for_session",
+        response: {
+          permissions: {
+            network: { enabled: true },
+            fileSystem: { read: ["/tmp/in"], write: ["/tmp/out"] },
+          },
+          scope: "session",
+        },
+      },
+      {
+        id: "approval:decline",
+        response: { permissions: {}, scope: "turn" },
+      },
+    ]);
+
+    // Regression for shrunk counterexample: null permission fields are omitted from GrantedPermissionProfile.
+    const emptyRequest = createRequest({
+      method: "item/permissions/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "request-2",
+        permissions: { network: null, fileSystem: null },
+      },
+    });
+    expect(buildPendingRequestResponse(emptyRequest, "approve")).toEqual({
+      permissions: {},
+      scope: "turn",
+    });
+    expect(buildPendingRequestResponse(emptyRequest, "cancel")).toEqual({
+      permissions: {},
+      scope: "turn",
+    });
+  });
+
+  it("reports whether a pending approval needs transcript entries to infer files", () => {
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: "thread-1", requestId: "req-cmd", command: "pnpm test" },
+        }),
+      ),
+    ).toBe(false);
+
+    // Empty or pathless file-change arrays still require transcript activity fallback.
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: { threadId: "thread-1", requestId: "req-empty", changes: [], files: [{}] },
+        }),
+      ),
+    ).toBe(true);
+
+    // Embedded approval context files and item.changes satisfy file context without transcript entries.
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: {
+            threadId: "thread-1",
+            requestId: "req-embedded",
+            _pwragentApprovalContext: {
+              files: [{ path: "/repo/app/src/index.ts", action: "update" }],
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: {
+            threadId: "thread-1",
+            requestId: "req-item-changes",
+            item: {
+              changes: [{ path: "/repo/app/src/app.ts", kind: { type: "update" } }],
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 });

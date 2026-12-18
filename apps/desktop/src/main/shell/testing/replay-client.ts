@@ -1,4 +1,6 @@
+import { setImmediate } from "node:timers/promises";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerNotification,
@@ -76,7 +78,7 @@ export class ReplayClient {
     input: AppServerTurnInputItem[];
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
@@ -131,6 +133,15 @@ export class ReplayClient {
       return archivedList ? asThreadList(archivedList.result) : [];
     }
     return asThreadList(this.controller.consumeResponse("thread/list").result);
+  }
+
+  /** Fixtures record provider metadata in their ordered listing responses.
+   * A metadata-only read observes that same state without consuming a transcript. */
+  async readThreadSummary(threadId: string): Promise<AppServerThreadSummary> {
+    const rows = await this.listThreads();
+    const thread = rows.find((row) => row.id === threadId);
+    if (!thread) throw new Error(`Replay has no provider summary for thread ${threadId}`);
+    return thread;
   }
 
   async listSkills(_params?: {
@@ -190,7 +201,7 @@ export class ReplayClient {
   async startThread(_params?: {
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -207,7 +218,7 @@ export class ReplayClient {
     input: AppServerTurnInputItem[];
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
@@ -299,11 +310,20 @@ export class ReplayClient {
       return;
     }
 
+    // Interactive listeners can wait for an operator response after advance returns.
+    const { method, params: { requestId } } = step.request;
     const pendingListeners = [...this.requestListeners];
     for (const listener of pendingListeners) {
-      void Promise.resolve(listener(step.request)).then(async () => {
-        this.controller.resolvePendingRequest(step.request.params.requestId);
-      });
+      void Promise.resolve(listener(step.request))
+        .then(() => {
+          this.controller.completeRequestStep(step);
+        })
+        .catch((error: unknown) => {
+          console.error(
+            `Replay request ${requestId} (${method}) failed`,
+            error instanceof Error ? error.stack ?? error.message : error,
+          );
+        });
     }
   }
 
@@ -317,7 +337,7 @@ export class ReplayClient {
         input: AppServerTurnInputItem[];
         cwd?: string;
         model?: string;
-        approvalPolicy?: string;
+        approvalPolicy?: AppServerApprovalPolicy;
         sandbox?: string;
         collaborationMode?: AppServerCollaborationModeRequest;
         serviceTier?: string;
@@ -355,7 +375,9 @@ export class ReplayClient {
   }
 
   async respondToPendingRequest(requestId: string): Promise<void> {
-    this.controller.resolvePendingRequest(requestId);
+    const step = this.controller.requirePendingRequest(requestId);
+    await setImmediate();
+    this.controller.completeRequestStep(step);
   }
 
   private async ensureInitialized(): Promise<InitializeResult> {

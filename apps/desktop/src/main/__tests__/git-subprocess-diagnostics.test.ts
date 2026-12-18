@@ -31,9 +31,23 @@ describe("Git subprocess diagnostics", () => {
       expect(bucket.totals.started).toBe(40);
       expect(bucket.overflow.started).toBe(8);
       expect(bucket.startsByPurpose).toEqual({ unspecified: 32, "stack-checkout": 8 });
+      expect(bucket.startsByStackCheckoutSource).toEqual({ unknown: 8 });
     }
     now += 120_000;
     expect(diagnostics.snapshot().buckets).toEqual([]);
+  });
+
+  it("keeps stack sources separate when two starts share a checkout", () => {
+    const diagnostics = new GitSubprocessDiagnostics(() => 0);
+    diagnostics.observeRepository("/fixture/secret-checkout", "/fixture/secret-common");
+    for (const source of ["pr-watch", "publication"] as const) {
+      diagnostics.startGit("/fixture/secret-checkout", ["rev-parse"], "stack-checkout", source)(false);
+    }
+    const bucket = diagnostics.snapshot().buckets[0]!;
+    expect(bucket.startsByStackCheckoutSource).toEqual({ "pr-watch": 1, publication: 1 });
+    expect(bucket.rows.map((row) => row.stackCheckoutSource)).toEqual(["pr-watch", "publication"]);
+    expect(bucket.rows[0]?.commonDirectoryId).toEqual(expect.any(String));
+    expect(bucket.rows[1]?.commonDirectoryId).toBe(bucket.rows[0]?.commonDirectoryId);
   });
 
   it("associates sibling worktrees with a common ID and clears changed relationships", () => {

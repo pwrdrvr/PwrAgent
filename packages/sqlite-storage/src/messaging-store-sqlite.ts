@@ -30,12 +30,13 @@ export interface SqliteMessagingStorageRecords<Records extends MessagingStorageR
   topicCleanupProposal: TimedRecord & { channel: string; supergroupId: string; status: string; appliedAt?: number; expiresAt?: number };
   pendingIntent: {
     id: string; bindingId?: string; channel?: Records["channel"]; createdAt: number; expiresAt: number; allowedActorIds: string[];
-    intent: { requestContext?: { backend: string; threadId: string; requestId: string } };
+    intent: { requestContext?: { backend: string; threadId: string; requestId: string; elicitationId?: string } };
   };
   browseSession: TimedRecord & { bindingId?: string; channel: Records["channel"]; expiresAt: number; allowedActorIds: string[] };
   callbackHandle: TimedRecord & {
     bindingId?: string; browseSessionId?: string; channel: Records["channel"]; expiresAt: number; allowedActorIds: string[]; handle: string;
     audience?: "conversation";
+    nonce?: string;
   };
   delivery: { id: string; bindingId?: string; deliveredAt?: number };
 }
@@ -870,7 +871,8 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
   async findActivePendingIntentsForRequest(params: {
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<Records["pendingIntent"][]> {
     const now = params.now ?? Date.now();
@@ -881,11 +883,16 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
       .map((r) => JSON.parse(r.payload) as Records["pendingIntent"])
       .filter((intent) => {
         const ctx = intent.intent.requestContext;
-        return (
-          ctx?.backend === params.backend &&
-          ctx.threadId === params.threadId &&
-          ctx.requestId === params.requestId
-        );
+        if (ctx?.backend !== params.backend || ctx.threadId !== params.threadId) {
+          return false;
+        }
+        if (params.requestId && ctx.requestId === params.requestId) {
+          return true;
+        }
+        if (params.elicitationId && ctx.elicitationId === params.elicitationId) {
+          return true;
+        }
+        return false;
       })
       .sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -972,14 +979,37 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
   }): Promise<string[]> {
-    const bindingRows = this.stateDb.raw
-      .prepare("SELECT payload FROM bindings WHERE thread_id = ?")
-      .all(params.threadId) as { payload: string }[];
+    return await this.deletePendingIntentsForThreads([params]);
+  }
+
+  async deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: Records["binding"]["backend"];
+      threadId: Records["binding"]["threadId"];
+    }>,
+  ): Promise<string[]> {
+    if (threads.length === 0) return [];
+    const rows = this.stateDb.raw
+      .prepare("SELECT intent_id, binding_id, payload FROM pending_intents")
+      .all() as { intent_id: string; binding_id: string; payload: string }[];
+    if (rows.length === 0) return [];
+
+    const threadKeys = new Set(threads.map((thread) => `${thread.backend}\0${thread.threadId}`));
+    const bindingRows = threads.length === 1
+      ? (this.stateDb.raw
+          .prepare("SELECT payload FROM bindings WHERE thread_id = ?")
+          .all(threads[0]!.threadId) as { payload: string }[])
+      : (this.stateDb.raw
+          .prepare("SELECT payload FROM bindings")
+          .all() as { payload: string }[]);
     const bindingIds = new Set<string>();
     for (const row of bindingRows) {
       try {
         const binding = JSON.parse(row.payload) as Records["binding"];
-        if (!binding.backend || binding.backend === params.backend) {
+        const matches = binding.backend
+          ? threadKeys.has(`${binding.backend}\0${binding.threadId}`)
+          : threads.some((thread) => thread.threadId === binding.threadId);
+        if (matches) {
           bindingIds.add(binding.id);
         }
       } catch {
@@ -987,18 +1017,15 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
       }
     }
 
-    const rows = this.stateDb.raw
-      .prepare("SELECT intent_id, binding_id, payload FROM pending_intents")
-      .all() as { intent_id: string; binding_id: string; payload: string }[];
     const removed: string[] = [];
     for (const row of rows) {
       try {
         const intent = JSON.parse(row.payload) as Records["pendingIntent"];
         const requestContext = intent.intent.requestContext;
         if (
-          (requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId) ||
-          (row.binding_id && bindingIds.has(row.binding_id))
+          (requestContext?.backend && requestContext.threadId
+            && threadKeys.has(`${requestContext.backend}\0${requestContext.threadId}`))
+          || (row.binding_id && bindingIds.has(row.binding_id))
         ) {
           removed.push(row.intent_id);
         }
@@ -1159,23 +1186,39 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     actorId: string;
     channel: Records["channel"];
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<Records["callbackHandle"] | undefined> {
     const channelKey = this.policy.buildMessagingConversationKey(params.channel);
     const now = params.now ?? Date.now();
     const rows = this.stateDb.raw
-      .prepare("SELECT payload FROM callback_handles WHERE expires_at > ?")
-      .all(now) as { payload: string }[];
+      .prepare(
+        `SELECT payload FROM callback_handles
+         WHERE json_valid(payload) AND json_extract(payload, '$.handle') = ? AND expires_at > ?`,
+      )
+      .all(params.handle, now) as { payload: string }[];
     const matches = rows
       .map((r) => JSON.parse(r.payload) as Records["callbackHandle"])
       .filter(
         (handle) =>
           handle.handle === params.handle &&
+          (params.nonce === undefined || handle.nonce === params.nonce) &&
           (handle.audience === "conversation" || handle.allowedActorIds.includes(params.actorId)) &&
           this.policy.buildMessagingConversationKey(handle.channel) === channelKey,
       )
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return matches[0];
+  }
+
+  async consumeCallbackNonce(id: string, nonce: string): Promise<boolean> {
+    // A single conditional write arbitrates concurrent clicks across owners.
+    const result = this.stateDb.raw
+      .prepare(
+        `UPDATE callback_handles SET payload = json_remove(payload, '$.nonce')
+         WHERE handle_id = ? AND json_extract(payload, '$.nonce') = ?`,
+      )
+      .run(id, nonce);
+    return result.changes === 1;
   }
 
   async deleteCallbackHandle(id: string): Promise<void> {

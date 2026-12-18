@@ -18,10 +18,15 @@ path may appear in one; check each frame with OCR before committing it.
 | File | Surface |
 |---|---|
 | `hero.webp` | Main window — Directories lens, a thread with its plan, Edits rail with a diff |
-| `star-map.webp` | Star Map, Lanes layout, this machine and one federated machine |
-| `backends.webp` | New thread with the provider menu open, AI providers rail |
+| `star-map.webp` | Star Map, Orbit layout: this machine and one federated machine with their project clouds, a thread's chat card (CI-failed Auto-fix, turn usage, composer) tethered to its card, and the chat card's terminal |
+| `backends.webp` | New thread with the agent menu open (OpenAI, Claude, Gemini, Kimi, Grok, Qwen, Antigravity; GPT-6.2 models), AI providers rail |
 | `review.webp` | A code review in a thread with P1–P3 findings |
 | `terminal.webp` | Integrated terminal in a thread's worktree |
+
+`star-map.webp` and `backends.webp` are produced by the `webp` tests in
+`apps/desktop/e2e/readme-screenshots.inspect.spec.ts`; the other three were
+captured by hand. See
+[`apps/desktop/docs/screenshots.md`](../../../apps/desktop/docs/screenshots.md#readme-webp-captures).
 
 ## Legacy capture spec
 

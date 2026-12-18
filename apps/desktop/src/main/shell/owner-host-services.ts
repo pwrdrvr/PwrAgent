@@ -2,12 +2,12 @@ import { forkOwnerWorker } from "../node-worker-process";
 import { tagSecretEncryption } from "../settings/secret-encryption-envelope";
 import { broadcastInboundPreview } from "./ipc/messaging-status";
 import { broadcastManagedRuntimeProgress } from "./managed-runtime-progress-broadcast";
-import { broadcastManagedGrokSignatureRejection } from "./managed-grok-signature-broadcast";
 import { broadcastAgentEvent, broadcastCodexEnvironmentSetupProgress } from "./ipc/agent-ipc";
 import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { createStorageMaintenanceView } from "./storage-maintenance-window";
 import { app, BrowserWindow, dialog, nativeImage, safeStorage, shell } from "electron";
+import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
 import { broadcastAppearanceChange } from "./appearance-broadcast";
 import { syncThemedDockIcon } from "./themed-dock-icon";
@@ -17,38 +17,62 @@ import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
 import { getDesktopNotificationService } from "./notifications/desktop-notification-service";
 import { cancelAppUpdateDownload, checkForAppUpdatesNow, downloadAppUpdate, installDownloadedAppUpdate, readAppUpdateStateToken, readAppUpdateStatus, readMessagingInstallTarget, reserveAppUpdateQuit, subscribeAppUpdateNotices } from "./auto-updater";
 import { getCurrentQuitBlockers, requestQuit } from "./quit-manager";
+import { relaunchDesktop } from "./desktop-relaunch";
 import { sendStarMapCommand } from "./star-map/star-map-command-bus";
 import { readStarMapView } from "./star-map/star-map-view-registry";
+import { sendFactoryUiCommand } from "./factory-command-bus";
 import { readOperatorFocus } from "./native-voice/operator-focus-registry";
 import { createReplayClientsFromEnv } from "./testing/replay-runtime";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { ComputerUseRuntime } from "../codex-app-server/computer-use-runtime";
+import { integratedTerminalOutputSource } from "./ipc/integrated-terminal";
 import { getMainLogger } from "../log";
 
 /** Electron implements the owner contracts; owner modules never import this file. */
 export function createDesktopOwnerHostServices(): OwnerHostServices {
   return {
+    disableAutomaticCheckoutHibernation: !app.isPackaged,
     createComputerUseRuntime: (env) => new ComputerUseRuntime({
       codexHome: () => env().CODEX_HOME || resolveDefaultCodexHome(),
       executorId: () => env().BROWSER_USE_ACCESS_EXECUTOR_ID,
       warn: (message) => getMainLogger("pwragent:computer-use").warn(message),
     }),
+    localTerminalOutputSource: (ownerInstanceId) =>
+      typeof integratedTerminalOutputSource === "function"
+        ? integratedTerminalOutputSource(ownerInstanceId)
+        : undefined,
+    async confirmFederationPairing(code, words) {
+      const result = await dialog.showMessageBox({
+        type: "question", buttons: ["Cancel", "Pair"], defaultId: 0, cancelId: 0,
+        message: "Do both devices show the same pairing code and words?",
+        detail: [code, words.join(" ")].join("\n"),
+      });
+      return result.response === 1;
+    },
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },
       getPath: (name) => app.getPath(name),
-      relaunch: () => app.relaunch(),
+      relaunch: relaunchDesktop,
       quit: () => app.quit(),
     },
     secrets: tagSecretEncryption(safeStorage, "desktop-safe-storage"),
     links: {
-      openExternal: (url) => shell.openExternal(url),
-      openPath: (path) => shell.openPath(path),
+      openExternal: (url) => openExternal(url),
+      openPath,
       showItemInFolder: (path) => shell.showItemInFolder(path),
       trashItem: (path) => shell.trashItem(path),
     },
-    images: { createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer) },
-    renderer: { subscribers: subscribersForChannel, agentEvent: (event) => broadcastAgentEvent(event), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event), managedGrokSignatureRejected: (event) => broadcastManagedGrokSignatureRejection(event) },
+    images: {
+      createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer),
+      ...(process.platform === "win32"
+        ? {
+            readWindowsFileIcon: async (filePath: string) =>
+              await app.getFileIcon(filePath, { size: "normal" }).catch(() => undefined),
+          }
+        : {}),
+    },
+    renderer: { subscribers: subscribersForChannel, agentEvent: (...args) => broadcastAgentEvent(...args), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
     threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
     notifications: {
@@ -79,11 +103,12 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       noLink: true,
     });
     if (response === 1) {
-      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
+      await openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
     }
   },
     },
     starMap: { sendCommand: sendStarMapCommand, readView: readStarMapView, readFocus: readOperatorFocus },
+    factory: { sendCommand: sendFactoryUiCommand, readFocus: readOperatorFocus },
     updates: { reserveQuit: () => reserveAppUpdateQuit(), stateToken: () => readAppUpdateStateToken(), check: (source) => checkForAppUpdatesNow(source),
       download: (options) => downloadAppUpdate(options), cancelDownload: (version) => cancelAppUpdateDownload(version),
       read: () => readAppUpdateStatus(), subscribeToNotices: (listener) => subscribeAppUpdateNotices(listener),

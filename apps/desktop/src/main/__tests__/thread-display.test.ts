@@ -163,6 +163,164 @@ it("defers completed provider activity bodies only for a viewer that can resolve
   expect(projectedEdits).toMatchObject({ detailsRef: { entryId: activity.id }, details: [{ command: { output: undefined } }, { fileDiff }] });
 });
 
+it.each(["send_message_to_thread", "steer_thread"])("keeps the live %s receipt intact on deferred replay", (tool) => {
+  const data = snapshot(0);
+  const command = {
+    rawCommand: `pwragent/${tool}`,
+    displayCommand: JSON.stringify({ threadId: "worker", prompt: "Check each task. ".repeat(200) }),
+    output: JSON.stringify({ threadId: "worker", disposition: "queued", position: 2, queueBlocker: "review_auto_fix" }),
+  };
+  data.replay.entries = [{
+    type: "activity", id: "activity-receipt", summary: tool, status: "completed", itemIds: ["call"],
+    turn: { id: "turn", status: "completed" },
+    details: [{ id: "call", kind: "command", label: tool, status: "completed", command }],
+  }];
+  const project = (deferActivityDetails: boolean) => projectThreadDisplay(data, {
+    threadId: "fixture", display: { resource: "transcript", deferActivityDetails },
+  }).replay.entries[0];
+  const live = project(false);
+  expect(live).toMatchObject({ details: [{ command }] });
+  expect(project(true)).toEqual(live);
+});
+
+it("bounds collapsed failure diagnostics and references only omitted bodies", () => {
+  const data = snapshot(0);
+  const failure = (output: string, displayCommand = "test") => ({
+    id: "failed", kind: "command" as const, label: "test", status: "failed" as const,
+    command: { displayCommand, exitCode: 7, output },
+  });
+  const project = (details: ReturnType<typeof failure>[]) => {
+    data.replay.entries = [{ type: "activity", id: "activity-failed", summary: "Failed", details,
+      turn: { id: "turn", status: "completed" }, status: "failed" }];
+    const response = projectThreadDisplay(data, { threadId: "fixture", display: { resource: "transcript", deferActivityDetails: true } });
+    return response.replay.entries.find((entry) => entry.type === "activity")!;
+  };
+  const diagnostic = "💥build output\n".repeat(4_096) + "final diagnostic";
+  const large = project([failure(diagnostic)]);
+  expect(large.details[0].command).toMatchObject({ exitCode: 7, outputDeferred: true });
+  expect(large.details[0].command?.output).not.toContain("�");
+  expect(large.details[0].command?.output).toMatch(/final diagnostic$/);
+  expect(Buffer.byteLength(large.details[0].command!.output!)).toBeLessThanOrEqual(1_024);
+  expect(large.detailsRef?.entryId).toBe(large.id);
+  expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThan(2_048);
+  expect(data.replay.entries[0]).toMatchObject({ details: [failure(diagnostic)] });
+  // Many small diagnostics cross the group threshold without omitting any body.
+  const small = project(Array.from({ length: 32 }, (_, i) => ({ ...failure("short error".repeat(8)), id: String(i) })));
+  expect(small.detailsRef).toBeUndefined();
+  expect(small.details[0].command?.output).toBe("short error".repeat(8));
+});
+
+it("defers settled reasoning bodies across Codex, Claude, and ACP while keeping transcript page size O(1) in body length", () => {
+  for (const backend of ["codex", "claude", "acp:grok"] as const) {
+    const sizes: number[] = [];
+    for (const repeatCount of [200, 800, 3_200]) {
+      const data = snapshot(0);
+      data.backend = backend;
+      const hugeReasoning = `Step 1: Inspecting deferred reasoning payload.\n${"Reasoning trace line with details.\n".repeat(repeatCount)}`;
+      const entries = Array.from({ length: 6 }, (_, index) => ({
+        type: "reasoning" as const,
+        id: `reason-${index}`,
+        createdAt: 1_000 + index * 10,
+        completedAt: 3_500 + index * 10,
+        durationMs: 2_500,
+        status: "completed" as const,
+        summary: [],
+        content: [hugeReasoning],
+        turn: { id: `turn-${index}`, status: "completed" as const },
+      }));
+      data.replay.entries = entries;
+      data.replay.messages = [];
+
+      const deferred = projectThreadDisplay(data, {
+        backend,
+        threadId: "fixture",
+        display: { resource: "transcript", deferReasoningBodies: true },
+      });
+      const serializedBytes = Buffer.byteLength(JSON.stringify(deferred), "utf8");
+      sizes.push(serializedBytes);
+
+      const first = deferred.replay.entries[0];
+      expect(first).toMatchObject({
+        type: "reasoning",
+        id: "reason-0",
+        status: "completed",
+        createdAt: 1_000,
+        completedAt: 3_500,
+        durationMs: 2_500,
+        summary: [],
+        content: [],
+        bodyDeferred: true,
+        preview: "Step 1: Inspecting deferred reasoning payload. Reasoning trace line with details. Reasoning tra…",
+        bodyRef: {
+          backend,
+          threadId: "fixture",
+          turnId: "turn-0",
+          entryId: "reason-0",
+        },
+      });
+      // Original entry in memory must not be mutated.
+      expect(entries[0]!.content).toEqual([hugeReasoning]);
+
+      // Legacy viewers that omit deferReasoningBodies keep receiving full bodies.
+      if (repeatCount === 200) {
+        const legacy = projectThreadDisplay(data, {
+          backend,
+          threadId: "fixture",
+          display: { resource: "transcript" },
+        });
+        expect(legacy.replay.entries[0]).toMatchObject({
+          type: "reasoning",
+          content: [hugeReasoning],
+        });
+        expect(legacy.replay.entries[0]).not.toHaveProperty("bodyDeferred");
+      }
+    }
+    // Scaling invariant: growing reasoning bodies 16x keeps projected page size constant.
+    expect(sizes[0]).toBeLessThan(4_000);
+    expect(sizes[1]).toBe(sizes[0]);
+    expect(sizes[2]).toBe(sizes[0]);
+  }
+
+  // Active/in-progress and empty reasoning entries stay inline.
+  const data = snapshot(0);
+  const inProgressEntry = {
+    type: "reasoning" as const,
+    id: "reason-live",
+    status: "in_progress" as const,
+    summary: [],
+    content: ["Streaming live thought"],
+    turn: { id: "turn-live", status: "in_progress" as const },
+  };
+  const activeTurnEntry = {
+    type: "reasoning" as const,
+    id: "reason-active-turn",
+    status: "completed" as const,
+    summary: [],
+    content: ["Completed inside active turn"],
+    turn: { id: "turn-active", status: "completed" as const },
+  };
+  const emptyEntry = {
+    type: "reasoning" as const,
+    id: "reason-empty",
+    status: "completed" as const,
+    summary: [],
+    content: [],
+    turn: { id: "turn-empty", status: "completed" as const },
+  };
+  data.replay.entries = [inProgressEntry, activeTurnEntry, emptyEntry];
+  data.replay.messages = [];
+  const projected = projectThreadDisplay(
+    data,
+    { threadId: "fixture", display: { resource: "transcript", deferReasoningBodies: true } },
+    { activeTurnId: "turn-active" },
+  );
+  expect(projected.replay.entries[0]).toMatchObject({ content: ["Streaming live thought"] });
+  expect(projected.replay.entries[0]).not.toHaveProperty("bodyDeferred");
+  expect(projected.replay.entries[1]).toMatchObject({ content: ["Completed inside active turn"] });
+  expect(projected.replay.entries[1]).not.toHaveProperty("bodyDeferred");
+  expect(projected.replay.entries[2]).not.toHaveProperty("bodyDeferred");
+});
+
 it("returns a late usage correction only for the requested loaded turn", () => {
   const data = snapshot(1000);
   data.pricing!.lines[0]!.totalCostMicros = 9_000;
@@ -410,6 +568,7 @@ it.each([false, true])("joins live gate metadata before pricing pagination (defe
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},
@@ -463,6 +622,7 @@ it("swaps a live gate's accounting for its stored version in the savings total",
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},
@@ -503,4 +663,123 @@ it("retains producer-proven navigation no-ops through subagent display projectio
   expect(projectThreadDisplayEvent({ backend: "codex", notification: { method: "thread/subAgents/updated",
     params: { threadId: "parent", navigationChanged: false, subAgents: [] },
   } }).notification.params).toEqual({ threadId: "parent", navigationChanged: false });
+});
+
+it("defers completed ACP/Antigravity activity details while keeping inline cards, edits, and live rows intact", () => {
+  const sizes: number[] = [];
+  for (const repeatCount of [200, 800, 3_200]) {
+    const data = snapshot(0);
+    data.backend = "acp:antigravity";
+    const bigOutput = "command output line\n".repeat(repeatCount);
+    data.replay.entries = [{
+      type: "activity",
+      id: "call_15855702195294638312",
+      summary: "Run tests",
+      status: "completed",
+      turn: { id: "pending:ag:1", status: "in_progress" },
+      details: [{
+        id: "call_15855702195294638312",
+        kind: "command",
+        label: "Run tests",
+        command: { displayCommand: "pnpm test", rawCommand: "pnpm test", output: bigOutput },
+      }],
+    }];
+    data.replay.messages = [];
+    const projected = projectThreadDisplay(data, {
+      backend: "acp:antigravity",
+      threadId: "fixture",
+      display: { resource: "transcript", deferActivityDetails: true },
+    });
+    const entry = projected.replay.entries[0]!;
+    expect(entry).toMatchObject({
+      type: "activity",
+      id: "call_15855702195294638312",
+      detailsRef: {
+        backend: "acp:antigravity",
+        threadId: "fixture",
+        turnId: "pending:ag:1",
+        entryId: "call_15855702195294638312",
+      },
+      details: [{ command: { output: undefined, rawCommand: undefined, displayCommand: "" } }],
+    });
+    sizes.push(Buffer.byteLength(JSON.stringify(projected), "utf8"));
+  }
+  // Deferred page size stays O(1) even as underlying command output grows 16x.
+  expect(sizes[2]).toBe(sizes[0]);
+  expect(sizes[0]!).toBeLessThan(2_048);
+
+  const big = "x".repeat(4_096);
+  const data = snapshot(0);
+  data.backend = "acp:antigravity";
+  const request = {
+    backend: "acp:antigravity" as const,
+    threadId: "fixture",
+    display: { resource: "transcript" as const, deferActivityDetails: true },
+  };
+  const inlineCases = [
+    { type: "activity" as const, id: "call_live", summary: "Running", status: "in_progress" as const, turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_live", kind: "command" as const, label: "Running", command: { displayCommand: "ls", output: big } }] },
+    { type: "activity" as const, id: "call_active_no_status", summary: "Streaming", turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_active_no_status", kind: "command" as const, label: "Streaming", command: { displayCommand: "ls", output: big } }] },
+    { type: "activity" as const, id: "call_warn", summary: "Warning", tone: "warning" as const, status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_warn", kind: "read" as const, label: "Warning", markdown: big }] },
+    { type: "activity" as const, id: "acp-notice:1", summary: "Notice", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "acp-notice:1", kind: "read" as const, label: "Notice", markdown: big }] },
+    { type: "activity" as const, id: "correspondence:1", summary: "Sent message", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "c1", kind: "read" as const, label: "Sent message", markdown: big }] },
+    { type: "activity" as const, id: "call_edit", summary: "Edited a.ts", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_edit", kind: "write" as const, label: "Edited a.ts", path: "/repo/a.ts", markdown: big, fileDiff: { kind: "update" as const, diff: "+1", additions: 1, removals: 0 } }] },
+    { type: "activity" as const, id: "call_pr_watch", summary: "watch_thread_pull_request", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_pr_watch", kind: "command" as const, label: "watch_thread_pull_request", command: { displayCommand: "watch_thread_pull_request", rawCommand: "mcp__pwragent__watch_thread_pull_request", source: "tool" as const, output: big } }] },
+    { type: "activity" as const, id: "call_read_thread", summary: "read_thread", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_read_thread", kind: "command" as const, label: "read_thread", command: { displayCommand: "read_thread", rawCommand: "mcp__pwragent__read_thread", source: "tool" as const, output: big } }] },
+  ];
+  for (const entry of inlineCases) {
+    data.replay.entries = [entry];
+    data.replay.messages = [];
+    const projected = projectThreadDisplay(data, request).replay.entries[0]!;
+    expect(projected).not.toHaveProperty("detailsRef");
+  }
+});
+
+it("keeps ACP activities inline when any detail is still in_progress or rawCommand has trailing whitespace on an inline card", () => {
+  const bigOutput = "output line\n".repeat(300);
+  const request = {
+    backend: "acp:antigravity" as const,
+    threadId: "ag-thread",
+    display: { resource: "transcript" as const, deferActivityDetails: true },
+  };
+  // Pinned MBT counterexample (seed 1015032540): completed entry shell containing an in_progress detail.
+  const partialActivity = {
+    type: "activity" as const,
+    id: "call_partial_live",
+    summary: "Run command",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "in_progress" as const },
+    details: [{
+      id: "call_partial_live:d",
+      kind: "command" as const,
+      label: "Run command",
+      status: "in_progress" as const,
+      command: { displayCommand: "pnpm test", rawCommand: "pnpm test", output: bigOutput },
+    }],
+  };
+  const inlineCardWithWhitespace = {
+    type: "activity" as const,
+    id: "call_read_thread",
+    summary: "Read thread",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "completed" as const },
+    details: [{
+      id: "call_read_thread:d",
+      kind: "read" as const,
+      label: "Read thread",
+      status: "completed" as const,
+      command: {
+        source: "tool" as const,
+        displayCommand: "read_thread",
+        rawCommand: "mcp__pwragent__read_thread ",
+        output: bigOutput,
+      },
+    }],
+  };
+  const data = snapshot(0);
+  data.backend = "acp:antigravity";
+  data.replay.entries = [partialActivity, inlineCardWithWhitespace];
+  data.replay.messages = [];
+  const projected = projectThreadDisplay(data, request).replay.entries;
+  expect(projected[0]).not.toHaveProperty("detailsRef");
+  expect(projected[1]).not.toHaveProperty("detailsRef");
 });

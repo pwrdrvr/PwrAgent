@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
@@ -7,9 +7,13 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { InstanceChip } from "../federation/InstanceGlyph";
-import { readRendererFederationTarget } from "../../lib/federation-window";
+import {
+  readRendererFederationLabel,
+  readRendererFederationTarget,
+} from "../../lib/federation-window";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { ThreadContextPanel } from "../thread-detail/ThreadContextPanel";
+import type { ProviderStatusHostContext } from "../thread-detail/context-panels/ProviderStatusPanel";
 import type { ContextTabId } from "../thread-detail/context-panels/context-tab";
 import { useStarMapCardContext } from "./star-map-card-context-store";
 import {
@@ -57,6 +61,14 @@ export function StarMapContextCard(props: {
   // usage at all and Edits claimed it had touched no files, while the full
   // window showed both for the same thread.
   const cardContext = useStarMapCardContext(props.cardKey);
+  const lastArtifactsRevealKeyRef = useRef(0);
+  useEffect(() => {
+    const revealKey = cardContext.changesReveal?.key ?? 0;
+    if (revealKey > 0 && revealKey !== lastArtifactsRevealKeyRef.current) {
+      lastArtifactsRevealKeyRef.current = revealKey;
+      setTab("edits");
+    }
+  }, [cardContext.changesReveal]);
   // Provider status belongs to the instance the THREAD lives on, not to
   // this window: a map holds cards over several peers at once, so each
   // satellite reads the backends of its own host's instance.
@@ -84,6 +96,21 @@ export function StarMapContextCard(props: {
   const backendSummaries = useBackendSummaries(props.desktopApi, {
     federationTarget,
   });
+  const providerHostRemoteLabel = remoteInstanceId
+    ? (props.thread.federation?.instanceLabel
+      ?? readRendererFederationLabel()
+      ?? remoteInstanceId)
+    : undefined;
+  const providerHost = useMemo<ProviderStatusHostContext | undefined>(
+    () =>
+      remoteInstanceId && providerHostRemoteLabel
+        ? {
+            remoteId: remoteInstanceId,
+            remoteLabel: providerHostRemoteLabel,
+          }
+        : undefined,
+    [remoteInstanceId, providerHostRemoteLabel],
+  );
   const style: CSSProperties = {
     left: `${props.rect.left}px`,
     top: `${props.rect.top}px`,
@@ -131,6 +158,10 @@ export function StarMapContextCard(props: {
           backendError={backendSummaries.error}
           backends={backendSummaries.backends}
           desktopApi={props.desktopApi}
+          providerHost={providerHost}
+          artifacts={cardContext.artifacts}
+          outputFiles={cardContext.outputFiles}
+          changesReveal={cardContext.changesReveal}
           editedFileGroups={cardContext.editedFileGroups}
           // The rail is the only edits surface a chat card has: the card
           // composes through CompactComposer and renders no above-composer

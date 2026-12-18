@@ -70,6 +70,8 @@ The renderer bundles both faces (`styles/fonts.css`), and the tokens in `styles/
 
 Read the stacks through `var(--font-sans)` and `var(--font-mono)`. See [UI-THEME.md](../UI-THEME.md) for why the sans is named `Geist Sans`.
 
+The operator can replace the sans with any installed family, and pick a separate editor family, under Settings → General → Appearance. Design against the default stack, and never hard-code a family: a rule that names one ignores that choice. Writing surfaces read `var(--font-editor)`. See [UI-THEME.md](../UI-THEME.md#operator-fonts).
+
 ### Type Scale
 
 Use a restrained desktop scale:
@@ -78,8 +80,12 @@ Use a restrained desktop scale:
 - Section title: `24px / 650`
 - Thread row primary text: `13px / 600` (user-adjustable ±2px via Settings → General → Appearance → Sidebar text size; directory labels ride 1px below the thread title)
 - Body text: `14px / 400` (transcript body is user-adjustable ±2px via Settings → General → Appearance → Transcript text size; read `--transcript-text-size` in new transcript surfaces instead of hardcoding 14px)
+- Editor text: `14px / 400` (user-adjustable ±2px and to 600 via Settings → General → Appearance; read `--editor-text-size` and `--editor-font-weight`, and derive heights from the size rather than fixing them)
+- Menu, select-list and popover text: tuned per role, `10px`–`14px` (user-adjustable ±2px via Settings → General → Appearance → Menu text size; write `calc(12px + var(--menu-text-offset))` and add `--menu-row-offset` to row heights)
 - Secondary metadata: `12px / 500`
 - Labels / caps / tiny status: `11px / 600`
+
+Write the 400 and 500 weights as `var(--font-weight-regular)` and `var(--font-weight-medium)`. The operator's Bold interface weight moves those tokens; see [UI-THEME.md](../UI-THEME.md#operator-fonts).
 
 Rules:
 
@@ -179,7 +185,15 @@ The sidebar is a structured queue. It should contain:
 Rules:
 
 - lens tabs are icon-only and 26px tall; the lens name lives in `aria-label`
-  and the tooltip, never as visible text
+  and the tab's lens card, never as visible text
+- every lens tab opens the same lens card (`LensCard.tsx`) under the switch,
+  never a line of text above it, where it would cover the masthead's pickers.
+  The card lines up under its own tab, slid back inside the lens row: the
+  lens name as eyebrow, one line on what it lists, the lens's own rows
+  (Attention's scopes, Drafts' count), an Emoji section on Attention, Drafts,
+  Updated and Created, and a closing "Show <Lens>" line. A lens with no
+  threads says "No threads yet" there instead. The first card waits 300 ms,
+  so a pointer passing over the switch opens nothing
 - Attention leads the switch and is the only tab that reports state: two
   indicators with counts, both grey at zero, zeros always shown
 - once a peer's turn is visible, the turn readout splits into a stacked
@@ -321,6 +335,13 @@ One exception: the Star Map sky parallaxes behind the map as the operator
 pans it. That is a direct-manipulation depth cue, not decoration — it only
 moves when the map moves, by a tenth as far, and it is pinned under
 `prefers-reduced-motion`. Do not extend it to other surfaces.
+
+A second exception: when a row leaves a filtered sidebar list, it folds into
+an envelope, is sealed, and flies to the readout of where it went
+([list choreography](../thread-navigation-rules.md#list-choreography)). It
+plays once per departing row, never loops, and tells the operator where the
+thread went; Reduce Motion drops it and Calm motion keeps it in place. Do not
+reuse it for other removals.
 
 ### Reduced motion
 

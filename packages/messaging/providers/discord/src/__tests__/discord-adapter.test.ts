@@ -8,7 +8,7 @@ import {
   type MessagingRejectedInboundEvent,
   type MessagingStatusIntent,
 } from "@pwragent/messaging-interface";
-import { failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
+import { checkAttachmentDownload, failingInboundRejectedListeners } from "@pwragent/messaging-interface/testing";
 import { describe, expect, it, vi } from "vitest";
 import { RateLimitError } from "discord.js";
 import {
@@ -174,11 +174,13 @@ describe("discord adapter", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
   });
@@ -3289,4 +3291,31 @@ describe("DiscordAdapter inbound-rejected listeners", () => {
     }
     await adapter.stop();
   });
+});
+
+it("cancels oversized downloads and preserves metadata at the byte limit", async () => {
+  const adapter = new DiscordAdapter({
+    api: createApi(),
+    config: {
+      applicationId: TEST_CHANNEL_ID,
+      authorizedActorIds: [],
+      botToken: "token",
+      channel: "discord",
+    },
+  });
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  try {
+    await checkAttachmentDownload((request, response) => {
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(init?.signal).toBe(request.signal);
+        return response;
+      });
+      return adapter.downloadAttachment({
+        ...request,
+        attachment: { ...request.attachment, state: { opaque: { url: "https://example.test/file" } } },
+      });
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

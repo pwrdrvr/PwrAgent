@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   DOCK_COVER_PX,
   selectedThreadDockPlacement,
+  stuckBandBottom,
   stuckBandTop,
   type DockExtent,
 } from "../selected-thread-dock";
@@ -230,5 +231,216 @@ describe("stuckBandTop", () => {
         );
       },
     ));
+  });
+});
+
+/*
+ * The bottom of the band: the Unpinned divider of the project crossing the
+ * list's bottom edge sticks there while that project's pinned rows run past
+ * it, and the rows behind it are as hidden as rows under a stuck header.
+ *
+ * The layout below resolves each divider the way Chromium resolves
+ * `position: sticky; top: <header>; bottom: 0` inside its project's thread
+ * list, and the oracle scans pixel rows up from the list's bottom edge for
+ * the run a divider covers. Neither shares the binary search.
+ */
+describe("stuckBandBottom", () => {
+  const PAD = 2;
+  const DIVIDER = 24;
+  const section = fc.record({
+    header: fc.integer({ min: 24, max: 52 }),
+    pinned: fc.integer({ min: 0, max: 600 }),
+    unpinned: fc.integer({ min: 0, max: 600 }),
+  });
+
+  function layOut(
+    sections: readonly { header: number; pinned: number; unpinned: number }[],
+    listTop: number,
+    listBottom: number,
+    offset: number,
+  ): DockExtent[] {
+    const dividers: DockExtent[] = [];
+    let cursor = listTop - offset;
+    for (const { header, pinned, unpinned } of sections) {
+      const listStart = cursor + PAD + header;
+      // A project shows the divider only when it has pinned rows above it.
+      const hasDivider = pinned > 0;
+      const listEnd = listStart + pinned + (hasDivider ? 4 + DIVIDER : 0) + unpinned;
+      if (hasDivider) {
+        const natural = listStart + pinned + 4;
+        let top = natural;
+        // Bottom inset: shift up to the list's bottom, never above the list start.
+        if (natural + DIVIDER > listBottom) top = Math.max(listBottom - DIVIDER, listStart);
+        // Top inset wins: under the header, never past the list's end.
+        top = Math.max(top, Math.min(listTop + header, listEnd - DIVIDER));
+        dividers.push({ top, bottom: top + DIVIDER });
+      }
+      cursor = listEnd;
+    }
+    return dividers;
+  }
+
+  function coveredFrom(listBottom: number, dividers: readonly DockExtent[]): number {
+    let edge = listBottom;
+    while (dividers.some((divider) => divider.top <= edge - 1 && divider.bottom >= edge)) {
+      edge -= 1;
+    }
+    return edge;
+  }
+
+  it("ends where a pixel scan finds the divider covering the bottom edge, in logarithmic probes", () => {
+    fc.assert(fc.property(
+      fc.array(section, { minLength: 1, maxLength: 40 }),
+      fc.integer({ min: 0, max: 40 }),
+      fc.integer({ min: 80, max: 900 }),
+      fc.integer({ min: 0, max: 20_000 }),
+      (sections, listTop, height, offset) => {
+        const listBottom = listTop + height;
+        const dividers = layOut(sections, listTop, listBottom, offset);
+        let probes = 0;
+        const measured = stuckBandBottom(listBottom, dividers, (extent) => {
+          probes++;
+          return extent;
+        });
+        expect(measured).toBe(coveredFrom(listBottom, dividers));
+        expect(probes).toBeLessThanOrEqual(Math.ceil(Math.log2(dividers.length + 1)));
+      },
+    ));
+  });
+
+  it("holds the divider at the bottom edge for the whole time its pinned rows cross it", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 24, max: 52 }),
+      fc.integer({ min: 200, max: 1200 }),
+      fc.integer({ min: 0, max: 300 }),
+      fc.integer({ min: 200, max: 600 }),
+      (header, pinned, unpinned, height) => {
+        const listTop = 0;
+        const listBottom = height;
+        const project = [{ header, pinned, unpinned }];
+        const listStart = PAD + header;
+        // From the first pinned row crossing the bottom edge until the
+        // divider's own place comes into view.
+        for (let offset = 0; offset < listStart + pinned; offset += 7) {
+          const crossing = listStart - offset < listBottom - DIVIDER
+            && listStart + pinned + 4 - offset + DIVIDER > listBottom;
+          const dividers = layOut(project, listTop, listBottom, offset);
+          if (crossing && listStart + pinned + 4 - offset > listTop + header) {
+            expect(stuckBandBottom(listBottom, dividers, (extent) => extent))
+              .toBe(listBottom - DIVIDER);
+          }
+        }
+      },
+    ), { numRuns: 60 });
+  });
+
+  it("ends at the list's bottom when no project with pinned rows crosses it", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 100 }),
+      fc.integer({ min: 0, max: 400 }),
+      (listBottom, below) => {
+        const above = { top: listBottom - 300, bottom: listBottom - 276 };
+        const after = { top: listBottom + below, bottom: listBottom + below + DIVIDER };
+        expect(stuckBandBottom(listBottom, [above, after], (extent) => extent)).toBe(listBottom);
+      },
+    ));
+  });
+
+  /*
+   * With a Settled section, the project's list holds two dividers: Settled
+   * sticks at the bottom edge and Unpinned one divider plus its 4px margin
+   * above it, as app.css offsets it. The band ends above both while the
+   * project crosses the edge: a seam no taller than the stacking slack
+   * between two dividers reads as one band, never as visible rows.
+   */
+  const ROW = 28;
+  const MARGIN = 4;
+  const SLACK = 4;
+
+  function coveredAcrossSeams(listBottom: number, dividers: readonly DockExtent[]): number {
+    let edge = coveredFrom(listBottom, dividers);
+    while (edge < listBottom) {
+      const next = dividers.find((divider) => divider.bottom < edge && divider.bottom >= edge - SLACK);
+      if (!next) break;
+      edge = coveredFrom(next.bottom, dividers);
+    }
+    return edge;
+  }
+
+  function layOutSettled(
+    sections: readonly { header: number; pinned: number; unpinned: number; settled: number }[],
+    listTop: number,
+    listBottom: number,
+    offset: number,
+  ): DockExtent[] {
+    const dividers: DockExtent[] = [];
+    let cursor = listTop - offset;
+    for (const { header, pinned, unpinned, settled } of sections) {
+      const listStart = cursor + PAD + header;
+      const hasSettled = settled > 0;
+      const hasUnpinned = pinned > 0 || hasSettled;
+      const unpinnedAt = listStart + pinned + (hasUnpinned ? 4 : 0);
+      const settledAt = unpinnedAt + (hasUnpinned ? DIVIDER : 0) + unpinned;
+      const listEnd = settledAt + (hasSettled ? DIVIDER + settled : 0);
+      const stick = (natural: number, bottomInset: number) => {
+        let top = natural;
+        if (natural + DIVIDER > listBottom - bottomInset) top = Math.max(listBottom - bottomInset - DIVIDER, listStart);
+        return Math.max(top, Math.min(listTop + header, listEnd - DIVIDER));
+      };
+      if (hasUnpinned) {
+        const top = stick(unpinnedAt, hasSettled ? DIVIDER + MARGIN : 0);
+        dividers.push({ top, bottom: top + DIVIDER });
+      }
+      if (hasSettled) {
+        const top = stick(settledAt, 0);
+        dividers.push({ top, bottom: top + DIVIDER });
+      }
+      cursor = listEnd;
+    }
+    return dividers;
+  }
+
+  it("ends above Unpinned and Settled when both are stuck at the bottom, in logarithmic probes", () => {
+    fc.assert(fc.property(
+      // Whole rows: a gap between two dividers is at least one row, never
+      // a sliver inside the stacking slack.
+      fc.array(fc.record({
+        header: fc.integer({ min: 24, max: 52 }),
+        pinned: fc.integer({ min: 0, max: 20 }).map((rows) => rows * ROW),
+        unpinned: fc.integer({ min: 0, max: 20 }).map((rows) => rows * ROW),
+        settled: fc.integer({ min: 0, max: 20 }).map((rows) => rows * ROW),
+      }), { minLength: 1, maxLength: 40 }),
+      fc.integer({ min: 0, max: 40 }),
+      fc.integer({ min: 80, max: 900 }),
+      fc.integer({ min: 0, max: 20_000 }),
+      (sections, listTop, height, offset) => {
+        const listBottom = listTop + height;
+        const dividers = layOutSettled(sections, listTop, listBottom, offset);
+        let probes = 0;
+        const measured = stuckBandBottom(listBottom, dividers, (extent) => {
+          probes++;
+          return extent;
+        });
+        expect(measured).toBe(coveredAcrossSeams(listBottom, dividers));
+        expect(probes).toBeLessThanOrEqual(Math.ceil(Math.log2(dividers.length + 1)) + 1);
+      },
+    ));
+  });
+
+  it("ends above Unpinned, Snoozed, and Settled when all three stack at the bottom", () => {
+    const listBottom = 400;
+    const dividers: DockExtent[] = [
+      { top: 100, bottom: 124 }, // earlier project
+      { top: 328, bottom: 352 }, // Unpinned stuck at bottom: 48px
+      { top: 352, bottom: 376 }, // Snoozed stuck at bottom: 24px
+      { top: 376, bottom: 400 }, // Settled stuck at bottom: 0px
+    ];
+    let probes = 0;
+    const measured = stuckBandBottom(listBottom, dividers, (extent) => {
+      probes += 1;
+      return extent;
+    });
+    expect(measured).toBe(328);
+    expect(probes).toBeLessThanOrEqual(dividers.length);
   });
 });

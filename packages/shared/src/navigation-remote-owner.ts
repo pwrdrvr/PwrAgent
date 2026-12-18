@@ -1,5 +1,10 @@
-import type { NavigationQueryPage } from "./contracts/navigation";
+import type {
+  NavigationQueryPage,
+  NavigationQueueProjection,
+  NavigationSelectedDetailResponse,
+} from "./contracts/navigation";
 import { buildFederatedThreadRef } from "./contracts/federation";
+import { sharedNavigationThreadKeyBytes } from "./navigation-metadata-dependencies";
 
 /**
  * What a viewer adds to a page another instance owns.
@@ -45,24 +50,33 @@ export function navigationRemoteOwnerBytes(page: NavigationQueryPage): number {
  */
 export function expandNavigationRemoteOwner(page: NavigationQueryPage): NavigationQueryPage {
   if (!page.remoteOwner || page.remoteOwner.ownerContentBytes !== undefined) return page;
-  const owner = { ...page.remoteOwner, ownerContentBytes: navigationQueryPageBudgetBytes(page) };
+  const owner = { ...page.remoteOwner, ownerContentBytes: page.windowPagePatch?.ownerContentBytes ?? navigationQueryPageBudgetBytes(page) };
   const collapsed = owner.directoryThreadsCollapsed;
-  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean }>(directory: T): T =>
-    collapsed && Object.hasOwn(collapsed, directory.key)
-      ? { ...directory, directoryThreadsCollapsed: collapsed[directory.key] }
-      : directory;
+  const settledCollapsed = owner.settledCollapsed;
+  const snoozedCollapsed = owner.snoozedCollapsed;
+  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean; settledCollapsed?: boolean; snoozedCollapsed?: boolean }>(directory: T): T => {
+    let next = directory;
+    if (collapsed && Object.hasOwn(collapsed, directory.key)) next = { ...next, directoryThreadsCollapsed: collapsed[directory.key] };
+    if (settledCollapsed && Object.hasOwn(settledCollapsed, directory.key)) next = { ...next, settledCollapsed: settledCollapsed[directory.key] };
+    if (snoozedCollapsed && Object.hasOwn(snoozedCollapsed, directory.key)) next = { ...next, snoozedCollapsed: snoozedCollapsed[directory.key] };
+    return next;
+  };
   return {
     ...page,
     remoteOwner: owner,
     ...(page.directories ? { directories: page.directories.map(disclose) } : {}),
     ...(page.selectionDirectory ? { selectionDirectory: disclose(page.selectionDirectory) } : {}),
     entries: page.entries.map((entry) => {
-      const placement = entry.placement.kind === "child"
+      let placement = entry.placement.kind === "child"
         && !entry.placement.parent.ownerInstanceId
         ? { ...entry.placement, parent: {
           ...entry.placement.parent, ownerInstanceId: owner.instanceId,
         } }
         : entry.placement;
+      if (placement.kind === "root" && placement.directoryAncestors?.some((ref) => !ref.ownerInstanceId)) {
+        placement = { ...placement, directoryAncestors: placement.directoryAncestors.map((ref) =>
+          ref.ownerInstanceId ? ref : { ...ref, ownerInstanceId: owner.instanceId }) };
+      }
       if (entry.row.ref.ownerInstanceId && entry.row.ref.ownerInstanceId !== owner.instanceId) {
         return placement === entry.placement ? entry : { ...entry, placement };
       }
@@ -104,8 +118,44 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
  * measurement taken at that moment.
  */
 export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): number {
-  if (!page.remoteOwner) return jsonBytes(page);
+  if (!page.remoteOwner) {
+    const proof = page.metadataDependencies;
+    if (proof) {
+      const bytes = sharedNavigationThreadKeyBytes(proof.threadKeys);
+      if (bytes !== undefined) return bytes - 2 + jsonBytes({ ...page, metadataDependencies: { ...proof, threadKeys: [] } });
+    }
+    return jsonBytes(page);
+  }
   if (page.remoteOwner.ownerContentBytes !== undefined) return page.remoteOwner.ownerContentBytes;
   const { remoteOwner: _block, ...content } = page;
   return jsonBytes(content);
+}
+
+/**
+ * Bytes a selected-thread detail response counts against the result budget:
+ * the owner's own content, without the `ref.ownerInstanceId` and
+ * `thread.federation` fields a viewer stamps onto a remote owner's reply.
+ *
+ * Callers receiving a remote reply still check the raw owner payload before
+ * stamping so an owner cannot hide bytes inside fields the viewer overwrites.
+ */
+export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDetailResponse): number {
+  if (!detail.ref.ownerInstanceId) return jsonBytes(detail);
+  const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = detail.ref;
+  if (detail.thread?.federation !== undefined) {
+    const { federation: _federation, ...ownerThread } = detail.thread;
+    return jsonBytes({ ...detail, ref: ownerRef, thread: ownerThread });
+  }
+  return jsonBytes({ ...detail, ref: ownerRef });
+}
+
+/**
+ * Bytes a queue projection page counts against the result budget: the owner's
+ * own content, without the `ref.ownerInstanceId` a viewer stamps onto a remote
+ * owner's reply.
+ */
+export function navigationQueueProjectionBudgetBytes(queue: NavigationQueueProjection): number {
+  if (!queue.ref.ownerInstanceId) return jsonBytes(queue);
+  const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = queue.ref;
+  return jsonBytes({ ...queue, ref: ownerRef });
 }

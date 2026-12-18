@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
+import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
+import { formatCommandLabel } from "@pwragent/shared/command-action-labels";
 import {
   appendCommandOutputDelta,
+  buildFileChangePatchDetails,
+  buildFileChangePatchEntry,
   buildLiveToolDetails,
   buildTaskMonitorUsageActivityEntry,
   buildTokenUsageActivityEntry,
   buildTurnUsageActivityEntryFromLine,
   mergeActivityDetails,
+  mergeCoalescedActivityDetails,
   mergeCommandDetail,
+  reconcileActivityOutputFiles,
   summarizeLiveActivity,
 } from "../live-transcript-activity";
 
@@ -1137,4 +1143,520 @@ it("renders Auto review decisions with their rationale and stable identity", () 
     id: "auto-review-1", kind: "command", label: "Auto review: Denied",
     status: "failed", markdown: "The action exceeds the authorized scope.",
   }]);
+});
+
+it("extracts and preserves Codex Browser Use metadata across live MCP tool updates", () => {
+  const started = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "browser-live-1",
+    server: "node_repl",
+    tool: "js",
+    status: "inProgress",
+    arguments: { title: "Check pricing page" },
+  }, undefined, "item/started");
+
+  const completed = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "browser-live-1",
+    server: "node_repl",
+    tool: "js",
+    status: "completed",
+    arguments: { title: "Check pricing page" },
+    result: {
+      content: [{ type: "text", text: "ok" }],
+      _meta: {
+        "codex/browserUse": true,
+        "codex/toolSurface": {
+          kind: "browserUse",
+          backend: "chrome",
+          browserFamily: "chrome",
+          browserId: "chrome-1",
+        },
+        browser_use: { url: "https://example.com/pricing" },
+      },
+    },
+  }, undefined, "item/completed");
+
+  const merged = mergeActivityDetails(started, completed);
+  expect(merged).toEqual([
+    expect.objectContaining({
+      id: "browser-live-1",
+      label: "Check pricing page",
+      status: "completed",
+      browserUse: {
+        backend: "chrome",
+        browserFamily: "chrome",
+        browserId: "chrome-1",
+        url: "https://example.com/pricing",
+      },
+    }),
+  ]);
+  expect(summarizeLiveActivity(merged)).toBe("Check pricing page");
+
+  // A late update without browserUse does not erase previously extracted metadata.
+  const afterLateUpdate = mergeActivityDetails(merged, [
+    { id: "browser-live-1", kind: "command", label: "Check pricing page", status: "completed" },
+  ]);
+  expect(afterLateUpdate[0]?.browserUse).toEqual(merged[0]?.browserUse);
+
+  // Auxiliary codex_app/update_running_summary and sibling cua_repl/js calls
+  // inside a verified browser batch do not prepend a noisy "Used N tools · " prefix,
+  // while a batch without browserUse evidence still counts them normally.
+  const runningSummary = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "summary-live-1",
+    server: "codex_app",
+    tool: "update_running_summary",
+    status: "completed",
+  }, undefined, "item/completed");
+  const failedProbe = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "probe-live-1",
+    server: "cua_repl",
+    tool: "js",
+    status: "failed",
+    arguments: { title: "Opening Example Domain" },
+  }, undefined, "item/completed");
+  expect(summarizeLiveActivity([...runningSummary, ...failedProbe])).toBe("Used 2 tools");
+  expect(summarizeLiveActivity([...runningSummary, ...failedProbe, ...completed])).toBe("Check pricing page");
+});
+
+it("builds live details for Codex imageGeneration, sleep, Guardian review, and fileChange patch updates", () => {
+  const imageDetails = buildLiveToolDetails({
+    type: "imageGeneration",
+    id: "img-live-1",
+    status: "completed",
+    revisedPrompt: "Minimal copper terminal icon",
+    savedPath: "/tmp/icon.png",
+    transparentBackground: true,
+    result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+  }, undefined, "item/completed");
+  expect(imageDetails).toHaveLength(1);
+  expect(imageDetails[0]).toMatchObject({
+    id: "img-live-1",
+    label: "Generated image",
+    status: "completed",
+    path: "/tmp/icon.png",
+    imageGeneration: {
+      status: "completed",
+      revisedPrompt: "Minimal copper terminal icon",
+      savedPath: "/tmp/icon.png",
+      transparentBackground: true,
+    },
+  });
+  expect(imageDetails[0]?.images?.[0]?.url).toMatch(/^data:image\/png;base64,/);
+
+  const sleepDetails = buildLiveToolDetails({
+    type: "sleep",
+    id: "sleep-live-1",
+    durationMs: 2_500,
+  }, undefined, "item/started");
+  expect(sleepDetails).toEqual([
+    {
+      id: "sleep-live-1",
+      kind: "command",
+      label: "Sleeping for 2.5s",
+      status: "in_progress",
+      sleep: { requestedDurationMs: 2_500 },
+    },
+  ]);
+
+  const guardianDetails = buildLiveToolDetails({
+    type: "autoApprovalReview",
+    id: "auto-review-rev-1",
+    text: "Auto review: Denied",
+    data: {
+      detail: "rm -rf /tmp/foo",
+      status: "failed",
+      guardianReview: {
+        reviewId: "rev-1",
+        threadId: "thread-1",
+        status: "denied",
+        actionSummary: "rm -rf /tmp/foo",
+        approvalEvent: { id: "rev-1", status: "denied" },
+      },
+    },
+  }, undefined, "item/completed");
+  expect(guardianDetails[0]?.guardianReview).toMatchObject({
+    reviewId: "rev-1",
+    status: "denied",
+    actionSummary: "rm -rf /tmp/foo",
+  });
+
+  const patchDetails = buildFileChangePatchDetails(
+    [
+      {
+        path: "src/app.ts",
+        kind: { type: "update" },
+        diff: "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n+const c = 4;",
+      },
+    ],
+    "live-file-change-1",
+  );
+  expect(patchDetails).toHaveLength(1);
+  expect(patchDetails[0]).toMatchObject({
+    kind: "write",
+    label: "Modified app.ts",
+    path: "src/app.ts",
+    fileDiff: {
+      kind: "update",
+      additions: 2,
+      removals: 1,
+    },
+  });
+
+  const patchEntry = buildFileChangePatchEntry({
+    id: "live-file-change-1",
+    changes: [{ path: "src/new.ts", kind: "add", diff: "+export const ok = true;\n" }],
+  });
+  expect(patchEntry?.summary).toContain("Changed 1 file");
+  expect(patchEntry?.summary).toContain("+1, -0");
+
+  // Patch detail IDs are keyed by normalized file path (not array index) and deduplicate repeated paths.
+  const firstOrder = buildFileChangePatchDetails(
+    [
+      { path: "src/a.ts", kind: "update", diff: "+a\n" },
+      { path: "src/b.ts", kind: "update", diff: "+b\n" },
+      { path: "src\\b.ts", kind: "update", diff: "+b1\n+b2\n" },
+    ],
+    "live-file-change-2",
+  );
+  const reordered = buildFileChangePatchDetails(
+    [{ path: "src/b.ts", kind: "update", diff: "+b1\n+b2\n" }],
+    "live-file-change-2",
+  );
+  expect(firstOrder).toHaveLength(2);
+  expect(firstOrder[1]?.id).toBe("live-file-change-2-patch-src/b.ts");
+  expect(firstOrder[1]?.fileDiff?.additions).toBe(2);
+  expect(reordered[0]?.id).toBe(firstOrder[1]?.id);
+});
+
+it("merges multi-file patch details in linear time without quadratic id scans", () => {
+  const count = 160;
+  let idReads = 0;
+  const current = Array.from({ length: count }, (_, index) => {
+    const id = `file-${index}`;
+    const detail = {
+      kind: "write" as const,
+      label: `Modified f-${index}.ts`,
+      path: `src/f-${index}.ts`,
+      status: "in_progress" as const,
+    };
+    Object.defineProperty(detail, "id", {
+      enumerable: true,
+      get() {
+        idReads += 1;
+        return id;
+      },
+    });
+    return detail as AppServerThreadActivityDetail;
+  });
+  const incoming = Array.from({ length: count }, (_, index) => ({
+    id: `file-${count - 1 - index}`,
+    kind: "write" as const,
+    label: `Modified f-${count - 1 - index}.ts`,
+    path: `src/f-${count - 1 - index}.ts`,
+    status: "completed" as const,
+  }));
+
+  const merged = mergeActivityDetails(current, incoming);
+  expect(merged).toHaveLength(count);
+  expect(merged.every((detail) => detail.status === "completed")).toBe(true);
+  // Pre-fix nested findIndex performed ~count*(count+1)/2 (~12,880) id reads;
+  // indexed merge reads each existing id once while building the lookup table.
+  expect(idReads).toBeLessThanOrEqual(count * 3);
+});
+
+it("summarizes live shell commands as Ran N commands instead of Used N tools, matching replay", () => {
+  const cmd1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-1",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd2 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-2",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd3 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-3",
+    command: "pnpm test",
+    status: "failed",
+    exitCode: 1,
+  });
+  const read1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "read-1",
+    command: "/bin/zsh -c \"sed -n '1,40p' src/app.ts\"",
+    commandActions: [{ type: "read", path: "src/app.ts" }],
+    status: "completed",
+  });
+  const mcp1 = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "mcp-1",
+    server: "pwragent",
+    tool: "resource_checkout_status",
+    status: "completed",
+  });
+
+  // Two identical shell commands still count both runs, never collapsing to one label or "Used 2 tools".
+  expect(summarizeLiveActivity([...cmd1, ...cmd2])).toBe("Ran 2 commands");
+  expect(summarizeLiveActivity([...cmd1, ...cmd2, ...cmd3])).toBe("Ran 3 commands");
+  expect(summarizeLiveActivity([...read1, ...cmd1, ...cmd3, ...mcp1])).toBe(
+    "Explored 1 file · Ran 2 commands · Used 1 tool",
+  );
+});
+
+it("preserves command output, exitCode, durationMs, and outputFiles when coalescing into replayed commandActions details", () => {
+  const replayedDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd-1",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "in_progress",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+      },
+    },
+    {
+      id: "exec-read-1",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "in_progress",
+    },
+  ];
+  const liveDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "failed",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+        output: "FAIL src/app.test.ts",
+        exitCode: 1,
+        durationMs: 420,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+    },
+    {
+      id: "exec-read",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "completed",
+      command: {
+        displayCommand: "sed -n '1,40p' src/app.ts",
+        output: "export const ok = true;",
+      },
+    },
+  ];
+
+  const merged = mergeCoalescedActivityDetails(replayedDetails, liveDetails);
+  expect(merged).toHaveLength(2);
+  expect(merged[0]).toMatchObject({
+    id: "exec-cmd-1",
+    status: "failed",
+    command: {
+      displayCommand: "rg 'FAIL' .local/run.log",
+      output: "FAIL src/app.test.ts",
+      exitCode: 1,
+      durationMs: 420,
+    },
+    outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+  });
+  expect(merged[1]).toMatchObject({
+    id: "exec-read-1",
+    status: "completed",
+  });
+  expect(merged[1]?.command).toBeUndefined();
+});
+
+it("mergeActivityDetails does not regress a terminal detail back to in_progress on a redelivered item/started", () => {
+  const completed: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Used MCP pwragent/check",
+      status: "completed",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+        output: "all green",
+        exitCode: 0,
+        durationMs: 120,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "report.md" }],
+    },
+  ];
+  const staleStart: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Using MCP pwragent/check",
+      status: "in_progress",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+      },
+    },
+  ];
+
+  const merged = mergeActivityDetails(completed, staleStart);
+  expect(merged).toHaveLength(1);
+  expect(merged[0]?.status).toBe("completed");
+  expect(merged[0]?.label).toBe("Used MCP pwragent/check");
+  expect(merged[0]?.command?.output).toBe("all green");
+  expect(merged[0]?.command?.exitCode).toBe(0);
+  expect(merged[0]?.command?.durationMs).toBe(120);
+  expect(merged[0]?.outputFiles).toEqual([
+    { kind: "projectDocument", documentId: "doc-1", name: "report.md" },
+  ]);
+});
+
+it("reconciles every file in a reopened activity with one pass over its call IDs", () => {
+  let idReads = 0;
+  const updates = Array.from({ length: 64 }, (_, i) => buildLiveToolDetails({
+    type: "mcpToolCall", id: String(i), server: "reports", status: "completed",
+    result: { content: [{ type: "resource_link", uri: `reports:${i}`, name: String(i) }] },
+  })[0]!);
+  const details = updates.map((detail) => ({ ...detail, get id() { idReads++; return detail.id; } }));
+  const row = { type: "activity" as const, id: "activity-0", summary: "Reports", details };
+  expect(reconcileActivityOutputFiles(row, updates, new Set())).toBe(row);
+  expect(idReads).toBeLessThanOrEqual(details.length);
+});
+
+const reportLink = { type: "resource_link", name: "report.pdf", uri: "https://example.org/report.pdf" };
+function mcpReport(id: string, status: string, content: unknown[] = []) {
+  return buildLiveToolDetails({
+    id, status, type: "mcpToolCall", server: "reports", tool: "export",
+    result: { content },
+  })[0]!;
+}
+
+it.each([true, false])("keeps a native completion on its exact ID beside a suffixed sibling (exact call replayed: %s)", (replayed) => {
+  const sibling = mcpReport("call-1", "inProgress");
+  const replay = replayed ? [mcpReport("call", "inProgress"), sibling] : [sibling];
+  const update = mcpReport("call", "completed", [reportLink]);
+  const merged = mergeCoalescedActivityDetails(replay, [update]);
+  expect(merged.find((detail) => detail.id === "call-1")).toBe(sibling);
+  expect(merged.filter((detail) => detail.id === "call")).toMatchObject([{ status: "completed", outputFiles: update.outputFiles }]);
+  const row = { type: "activity" as const, id: "activity", summary: "Reports", details: replay };
+  expect(reconcileActivityOutputFiles(row, [update], new Set()).details.find((d) => d.id === "call-1")).toBe(sibling);
+});
+
+it("keeps both previews and updates command output when a repeated PDF has a new PwrSnap preview", () => {
+  const capture = (id: string) => ({ type: "resource_link", mimeType: "image/png", uri: `pwrsnap://captures/${id}`, name: id });
+  const first = mcpReport("call", "completed", [reportLink, capture("first")]);
+  const later = mcpReport("call", "completed", [reportLink, capture("second")]);
+  const row = { type: "activity" as const, id: "activity", summary: "Reports", details: [first] };
+  const revised = reconcileActivityOutputFiles(row, [later], new Set());
+  for (const details of [revised.details, mergeCoalescedActivityDetails(row.details, [later])]) {
+    expect(details[0]?.images).toEqual([...first.images!, ...later.images!]);
+    expect(details[0]?.outputFiles).toBe(first.outputFiles);
+    expect(details[0]?.command?.output).toBe(later.command?.output);
+  }
+  expect(reconcileActivityOutputFiles(revised, [later], new Set())).toBe(revised);
+});
+
+it.each([32, 64, 128])("indexes each returned URI once across %i incremental completions", (count) => {
+  let reads = 0;
+  let details: AppServerThreadActivityDetail[] = [];
+  for (let i = 0; i < count; i++) {
+    const file = { kind: "resource" as const, server: "reports", name: String(i), get uri() { reads++; return `reports:${i}`; } };
+    details = mergeActivityDetails(details, [{ id: "call", kind: "command", label: "Report", status: "completed", outputFiles: [file] }]);
+  }
+  expect(details[0]?.outputFiles).toHaveLength(count);
+  expect(reads).toBeLessThanOrEqual(count);
+});
+
+it("keeps file indexes isolated when a late completion branches from an earlier snapshot", () => {
+  const first = mcpReport("call", "completed", [reportLink]);
+  const extra = (name: string) => mcpReport("call", "completed", [{ ...reportLink, name, uri: `reports:${name}` }]);
+  const base = mergeActivityDetails([first], [extra("common")]);
+  const left = mergeActivityDetails(base, [extra("left")]);
+  const right = mergeActivityDetails(base, [extra("right")]);
+  expect(right[0]?.outputFiles?.map((file) => file.name)).toEqual(["report.pdf", "common", "right"]);
+  expect(mergeActivityDetails(left, [extra("right"), extra("left")])[0]?.outputFiles?.map((file) => file.name))
+    .toEqual(["report.pdf", "common", "left", "right"]);
+  expect(base[0]?.outputFiles?.map((file) => file.name)).toEqual(["report.pdf", "common"]);
+});
+
+describe("summarizeLiveActivity for cd-prefixed commands", () => {
+  it("summarizes a long cd-prefixed command the same live and after replay", () => {
+    // Replay keeps the whole command in rawCommand but cuts displayCommand to
+    // 72 characters, while its label skips the leading cd.
+    const command = "cd /Users/alex/projects/acme-web/apps/storefront/src && grep -rn \"TODO: remove\" components";
+    const live = buildLiveToolDetails({ id: "command-1", type: "commandExecution", command, status: "completed" });
+    const replay: AppServerThreadActivityDetail = {
+      id: "command-1", kind: "command", label: formatCommandLabel(command), status: "completed",
+      command: { displayCommand: `${command.slice(0, 69)}...`, rawCommand: command },
+    };
+    expect(summarizeLiveActivity([replay])).toBe(summarizeLiveActivity(live));
+  });
+});
+
+describe("buildLiveToolDetails for automatic Token Miser wrappers", () => {
+  const originalCommand = "node --test noisy.test.mjs";
+  const wrappedCommand = [
+    "__tm_w=0",
+    "if ( : >> '/tmp/tm.out' && : >> '/tmp/tm.done' ) 2>/dev/null; then",
+    "  __tm_w=1",
+    "fi",
+    `( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/tm.out' 2>&1; fi`,
+    originalCommand,
+    ")",
+    "__tm_rc=$?",
+    `if [ "$__tm_w" -eq 1 ]; then`,
+    `  __tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+    `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+    `    printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+    "    __tm_i=0",
+    `    while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+    "      command sleep 0.025 2>/dev/null || command sleep 1",
+    "      __tm_i=$((__tm_i + 1))",
+    "    done",
+    `    if [ -s '/tmp/tm.resp' ]; then`,
+    "      command cat '/tmp/tm.resp'",
+    "    else",
+    "      command cat '/tmp/tm.out'",
+    "    fi",
+    "  else",
+    "    command cat '/tmp/tm.out'",
+    "  fi",
+    "fi",
+    '(exit "$__tm_rc")',
+  ].join("\n");
+
+  it("unwraps rawCommand, displayCommand, and commandActions fallback names without leaking wrapper text", () => {
+    const shellDetails = buildLiveToolDetails({
+      id: "cmd-shell",
+      type: "commandExecution",
+      command: wrappedCommand,
+      commandSource: "shell",
+      commandActions: [{ type: "unknown", name: wrappedCommand }],
+      status: "completed",
+    });
+    expect(shellDetails[0]?.label).toBe(originalCommand);
+    expect(shellDetails[0]?.command?.displayCommand).toBe(originalCommand);
+    expect(shellDetails[0]?.command?.rawCommand).toBe(originalCommand);
+
+    const toolDetails = buildLiveToolDetails({
+      id: "cmd-tool",
+      type: "commandExecution",
+      command: wrappedCommand,
+      commandSource: "tool",
+      status: "completed",
+    });
+    expect(toolDetails[0]?.label).toBe(originalCommand);
+    expect(toolDetails[0]?.command?.displayCommand).toBe(originalCommand);
+  });
 });

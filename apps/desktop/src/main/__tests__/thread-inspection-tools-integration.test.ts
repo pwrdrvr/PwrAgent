@@ -13,9 +13,71 @@ import {
 } from "vitest";
 import { MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES } from "@pwragent/shared/contracts/thread-tools";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadSearchService } from "../thread-search/thread-search-service";
+import type { RegistryReadThreadRequest } from "../app-server/registry-host-ports";
+import { ThreadSearchStore } from "../storage/thread-search-store";
+import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
+import { ThreadSearchService } from "../thread-search/thread-search-service";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
 
 describe("DesktopBackendRegistry", () => {
+  it.each([
+    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk.", "idle"],
+    ["other", "error", "The provider disconnected.", "idle"],
+    ["cyberPolicy", "refusal", "Request refused.", "systemError"],
+  ] as const)("preserves %s terminal errors without an assistant answer in inspection tools", async (code, category, message, status) => {
+    const turnId = "refused";
+    const occurredAt = 1797515269000;
+    const expected = { turnId, occurredAt, message, category, errorCode: code, codexErrorInfo: code };
+    const replay = extractThreadReplayFromReadResult({ thread: { id: "child", status: "idle", turns: [{
+      id: turnId, status: category === "refusal" ? "completed" : "failed", items: [{ type: "event_msg", payload: {
+        type: "task_complete", turn_id: turnId, last_agent_message: null, completed_at: occurredAt / 1000,
+        error: { message, codex_error_info: code },
+      } }],
+    }] } });
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["thread/list"] },
+      threads: [{ id: "child", title: "Child", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: occurredAt }],
+      // The provider's compact snapshot can lag the failure observed by the owner.
+      readThreadReplays: [{ ...replay, entries: [], threadStatus: status, ...(status === "systemError" ? {
+        lastError: { turnId: "older", message: "Previous error", category: "error" as const, occurredAt: occurredAt - 1000 },
+      } : {}) }],
+      replay,
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": createAgentOverlay() } }),
+    });
+    try {
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/started", params: { threadId: "agent-thread", turnId: "caller", turn: { id: "caller" } },
+      } });
+      await registry.publishLocalEvent({ backend: "codex", notification: {
+        method: "turn/failed", params: { threadId: "child", turnId, turn: {
+          id: turnId, status: "failed", completedAt: occurredAt, error: { message, codexErrorInfo: code },
+        } },
+      } });
+      const inspect = async (tool: string) => {
+        const response = await client.emitRequest({ method: "item/tool/call", params: {
+          threadId: "agent-thread", turnId: "caller", callId: tool, requestId: tool, namespace: "pwragent",
+          tool, arguments: { backend: "codex", threadId: "child" },
+        } } as AppServerPendingRequestNotification);
+        return JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+      };
+      expect.soft((await inspect("get_thread_status")).thread).toMatchObject({
+        status, lastError: expected,
+      });
+      const { read } = await inspect("read_thread");
+      expect.soft(read).toMatchObject({ lastError: expected, entries: [
+        { type: "activity", status: "failed", turn: { id: turnId, error: expected } },
+      ] });
+      expect(read.lastAssistantMessage).toBeUndefined();
+      expect(replay.entries).toMatchObject([{ turn: { error: expected } }]);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("handles thread inspection dynamic tool calls from active turns", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/list"] },
@@ -285,7 +347,7 @@ describe("DesktopBackendRegistry", () => {
       limit: 5,
       contentMode: "required",
       semanticMode: "required",
-    });
+    }, undefined, { caller: "search_threads", callId: "call-1" });
     const payload = JSON.parse(
       (response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text,
     );
@@ -330,6 +392,81 @@ describe("DesktopBackendRegistry", () => {
     });
 
     await registry.close();
+  });
+
+  it("routes a title lookup without replay while a content search is waiting for its provider", async () => {
+    const db = openInMemoryStateDb();
+    const { promise: providerReading, resolve: markProviderReading } = Promise.withResolvers<void>();
+    const { promise: providerReady, resolve: releaseProvider } = Promise.withResolvers<void>();
+    const { promise: anotherRead, resolve: markAnotherRead } = Promise.withResolvers<void>();
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/list"] },
+      threads: [
+        { id: "title", title: "Orchard willow", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 },
+        { id: "transcript", title: "Project notes", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 2000 },
+      ],
+      readThreadDelay: providerReady,
+      readThreadReplays: [
+        { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+        { entries: [], messages: [{ id: "message", role: "user", text: "Orchard willow" }],
+          pagination: { supportsPagination: false, hasPreviousPage: false } },
+      ],
+    });
+    const read = vi.fn((request: RegistryReadThreadRequest): ReturnType<typeof registry.readThread> => {
+      if (read.mock.calls.length === 1) markProviderReading();
+      else markAnotherRead();
+      return registry.readThread(request);
+    });
+    const service = new ThreadSearchService(new ThreadSearchStore(db),
+      ({ backend, archived }): ReturnType<typeof registry.listThreads> =>
+        registry.listThreads({ backend, archived, enrichDirectories: false }),
+      new ProviderTranscriptThreadSearchAdapter(registryTranscriptReader(read)));
+    const registry: ReturnType<typeof createDesktopBackendRegistry> = createDesktopBackendRegistry({
+      codexClient,
+      threadSearchService: service,
+      overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": createAgentOverlay() } }),
+    });
+    const search = async (callId: string, contentMode: "metadata" | "available") => {
+      const response = await codexClient.emitRequest({
+        method: "item/tool/call",
+        params: {
+          threadId: "agent-thread", turnId: "turn-1", callId, requestId: callId, namespace: "pwragent",
+          tool: "search_threads", arguments: { query: '"apple tree" OR "orchard willow"', contentMode },
+        },
+      } as AppServerPendingRequestNotification);
+      return JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+    };
+    let content: ReturnType<typeof search> | undefined;
+    let titleLookup: ReturnType<typeof search> | undefined;
+    try {
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: { method: "turn/started", params: { threadId: "agent-thread", turnId: "turn-1", turn: { id: "turn-1" } } },
+      });
+      content = search("content-search", "available");
+      await Promise.race([providerReading, content]);
+
+      titleLookup = search("title-search", "metadata");
+      const metadata = await Promise.race([titleLookup, anotherRead]);
+      expect(read.mock.calls.map(([{ threadId }]) => threadId)).toEqual(["title"]);
+      expect(metadata).toMatchObject({ contentMode: "metadata", searchedScopes: ["metadata", "projection"] });
+      expect(metadata.threads).toEqual([expect.objectContaining({ threadId: "title" })]);
+
+      releaseProvider();
+      expect((await content).threads).toEqual([
+        expect.objectContaining({ threadId: "title" }),
+        expect.objectContaining({ threadId: "transcript" }),
+      ]);
+      expect(read.mock.calls.map(([{ threadId, searchOrigin }]) => [threadId, searchOrigin])).toEqual([
+        ["title", { caller: "search_threads", callId: "content-search" }],
+        ["transcript", { caller: "search_threads", callId: "content-search" }],
+      ]);
+    } finally {
+      releaseProvider();
+      await Promise.allSettled([content, titleLookup]);
+      await registry.close();
+      db.close();
+    }
   });
 
   it("lists recent lightweight thread candidates for Agent thread search", async () => {
@@ -915,6 +1052,7 @@ describe("DesktopBackendRegistry", () => {
         backend: "codex" as const,
         fetchedAt: 2_000,
         threadId: "remote-thread",
+        lastError: { turnId: "remote-failure", message: "Request refused", errorCode: "refusal", category: "refusal" as const },
         replay: {
           entries: [],
           messages: [],
@@ -967,6 +1105,7 @@ describe("DesktopBackendRegistry", () => {
       instanceLabel: "Remote Mac",
       title: "Remote collector",
       status: "idle",
+      lastError: { turnId: "remote-failure", message: "Request refused", errorCode: "refusal", category: "refusal" },
       threadLink: expect.stringContaining("instanceId=pwr_remote"),
       agent: { name: "Collector" },
       handoffOrigin: {
@@ -1297,6 +1436,7 @@ describe("DesktopBackendRegistry", () => {
       threadId: "remote-thread",
       limit: 10,
       includeTurns: true,
+      includeAccounting: true,
     });
 
     await registry.close();

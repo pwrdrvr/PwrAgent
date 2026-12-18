@@ -1,5 +1,292 @@
 # Changelog
 
+## v1.6.28 - 2026-12-18
+
+- Federation - Browse remote thread history, search connected computers from the composer, send thread attachments, and save remote Markdown previews locally. Improve reliability when connections drop during commands or searches.
+- iPhone - See watched threads and attached reviews together across paired computers, and star threads to keep them in the Watched filter.
+- Agent Workflows - Configure and inspect versioned workflows in Automations. Reuse Forge workflows to handle events such as merge conflicts, with configurable prompts and verification before pushing. Expose typed script tools to the Agents you authorize.
+- Outpost - Review to-dos drafted by contained Outposts, then choose the destination computer, provider, and model before dispatching them.
+- Models and Composer - See available model options when starting or handing off a thread. Queue guidance through compaction for Codex, Claude, and Antigravity, and recover pending messages after restart. Early compaction now requires opting in.
+- Embeddings - Configure a text embedding provider on the owner so authorized Agents and scripts can use it through the owner's settings.
+- MCP and Messaging - Improve connection status and reconnect feedback. Strengthen webhook checks for Feishu and Mattermost, and bound inbound attachment downloads.
+
+## v1.6.27 - 2026-12-17
+
+- Federation - Move existing Cloudflare Access, mutual TLS, and SSH connections to protocol v3. Browse remote collections, use terminals, forward TCP services, and transfer files through compatible gateways.
+- iPhone Pairing - Pair the PwrAgent iPhone app with a verified Cloudflare Access gateway to read threads and send replies.
+- Federation Reliability - Keep thread provider identities intact across peers, recover more reliably after Desktop restarts or system clock changes, and stop transfers promptly when cancelled. Long-lived connections can renew their encryption keys in place.
+- Desktop - Show “Even with main” when a thread’s branch has no drift, and remove extra window chrome from the Settings sheet.
+
+## v1.6.26 - 2026-12-16
+
+- Plan Review - Approve proposed plans or reply with changes from a linked messaging conversation. Decisions also update the plan card in Desktop.
+- Outpost - Opt in to OpenCode ACP on Outpost, with proxy settings managed on the host.
+- Pull Requests - Publish stacked GitLab merge requests. Large PR investigations preserve capacity for other GitHub checks.
+- Federation - Enable protocol v3 from Experimental settings. Migrated peers stay connected across restarts, and simultaneous requests are less likely to stall a connection.
+- Models and Usage - Pick a model with Daybreak enabled by clicking its badge. Usage forecasts now stay on the active plan.
+- Desktop - Suggest MCP server names before sign-in, restore Launchpad auto-pin on startup, and avoid false Git LFS warnings after relaunch.
+
+## v1.6.25 - 2026-12-16
+
+- Plan Review - Approve a proposed plan, request changes, copy it, or save it to the workspace directly from its transcript card.
+- Pull Request Artifacts - See artifact links as inline chips and browse related artifacts from a preview shelf beneath completed replies.
+- Providers - Configure gateway headers for Codex and OpenCode, and opt in to shared Codex history across authentication profiles. Improve OpenCode turn handling and local references, and settle Antigravity turns after Stop.
+- Federation - Connect over PWF3 and migrate trusted peers from the previous protocol.
+- Threads and Factory - Keep prompt recall in the current thread, recognize provider-prefixed thread IDs as clickable chips, and let Factory coordinators list and resolve to-dos in their local descendant threads.
+
+## v1.6.24 - 2026-12-16
+
+- Threads and Transcripts - Jump between turns using the transcript outline rail, find new replies at the unread marker, and fork a conversation from any earlier assistant reply. Quote selected answers into your draft and use number keys to select question options.
+- Automations and Dreaming - Run bounded workflows with loops from agent tools. See automation savings and draft improvements based on repeated corrections.
+- Factory and Pull Requests - Dispatch agents assigned to project roles, see task lineage in Pricing, resume a thread after review and Auto-fix, and find GitHub PR artifacts and reviews in the inspector.
+- Providers and Skills - Configure environment overrides and custom model IDs for Claude and ACP agents. Choose which harnesses can use each provider, select Daybreak access per Codex thread, and use Token Miser with OpenCode. Bundled skills are available across harnesses.
+- Projects and Worktrees - Move or relink projects across peers, jump to projects from the Project Index, and move a branch out of a shared worktree while choosing which changes to carry over.
+- Settings and Connectivity - Settings reopens where you left it. Configure a global HTTP or SOCKS proxy and bypass it for selected hosts.
+- Reliability - Keep the transcript anchored as it redraws, display relative Markdown images inline, and stop thread launches from getting stuck in Starting.
+
+## v1.6.23 - 2026-12-14
+
+- Prompts and Automations - Create reusable prompt templates with typed inputs, and run versioned scripts directly from automations.
+- Agents - Use OpenCode as an ACP provider. Set routing rules for the model, reasoning effort, and named vault key a turn uses. Antigravity restores its guidance and file outline support after reconnecting.
+- Transcripts - Reopen threads at the bottom with hover read-ahead, and keep your place while replies stream or events arrive for other threads. Thread search improves ranking and result ordering across peers, and pasting into the composer restores the original skill chips.
+- Git and Factory - Automatically attach the primary PR when starting a watch, detect the PR head after a branch rename, and open Factory tracker items directly from their identifiers.
+- Federation - Improve navigation through Dual gateways, keep connected peers visible, and clean up stale profiles and connection state.
+- Providers and Settings - Custom Codex providers default to portable tool discovery. Remove the retired Sandboxer integration and keep long brand text from scrolling the Settings navigation.
+
+## v1.6.22 - 2026-12-14
+
+- Outposts - Diagnose model proxy setup from Settings with targeted fixes for version, provider, and token problems. Update compatible remote Outposts from the same screen.
+- Federation and Continue After - Cut duplicate requests on slow links, combine dependency wakeups, and show why a Mark Done wait is held or which prerequisite needs operator action.
+- Threads - Automatically archive orphaned Claude threads when their upstream session is deleted. Keep sub-agents out of child-thread folding controls and hide the Unpinned divider in projects without pins.
+- Codex and Token Miser - Improve usage accounting across requests, compaction, and reviews. Detect repeated short waits, reduce oversized tool output, and compact before context tier thresholds or sleep.
+- Git and MCP - Reduce redundant pull request refreshes and MCP mounts, and stop repeating launches that are blocked on authentication.
+
+## v1.6.21 - 2026-12-13
+
+- Threads - Filter by Held, Waiting, or Failed state or by directory. Settle and unsettle individual threads in sub-thread groups, and open the To-dos rail when revealing waits or empty stacks.
+- Forge and Sidebar - Show dedicated chips for linked issues and stacks and stop polling them as pull requests. Refresh only the affected sidebar entries after a checkout's Git state changes.
+- Composer and Turn Queue - Keep the composer height and scroll position steady while editing. Queued steers no longer get held when they race with turn completion or /compact.
+- Resources - Keep CPU checkout requests in line when the initial wait ends without an explicit deadline. Show live usage on the chart's current bar.
+- Settings - Open AI Providers on the provider list with Refresh and Set up an agent in reach. Show local owning-app icons for MCP servers when available, and clear old Antigravity billing attestations when saving without one.
+- Linux - Keep Factory and Incident Explorer controls reachable and use frameless chrome for secondary windows.
+- Factory and Continue After - Prevent repeated reviews after a repair and check the checkout's commit and dirty state together before continuing after a merge.
+
+## v1.6.20 - 2026-12-12
+
+- Federation and Outposts - Share Codex providers with authorized peers and configure federated Outposts from Settings. Federation resource checkouts are enabled by default for new configurations, and saved checkout definitions become available without a restart.
+- Codex - Use Persistent mode with GPT-6.3 Astra when the model advertises it. The model picker groups superseded releases and sorts model families by version.
+- Factory - Review decisions in narrower windows, navigate Factory tabs and Autopilot modes by keyboard, and preview which warm-pool checkouts will be deleted before confirming a purge. Fleet counts focus on actionable work, and spoken Factory reviews go to the thread that owns the work.
+- Continue After - Resume when a turn finishes on a federated peer. Combine CI waits on busy parent threads and deliver results even after a worker is archived.
+- Desktop - Open relative image links in the lightbox, keep Outpost proxy save results visible in Settings, and expire completed diagnostic captures after 24 hours. Gemini CLI and Kimi Code load PwrAgent tool schemas on demand.
+
+## v1.6.19 - 2026-12-12
+
+- Thread Terminal - Dock the terminal on the right and keep the transcript readable alongside it. Empty reasoning rows stay hidden, and live thinking appears in the pending bar.
+- Factory - Get guided setup for your first Local work item and run Factory on a profile with Federation turned off.
+- Continue After - Resolve waits when a prerequisite thread is archived or settled, notify threads that someone is waiting for them to mark work done, and identify PRs whose status cannot be read.
+- Resources - See busy CPUs on the machine chart and how a CPU checkout ended. Let short jobs use spare capacity with a bounded delay for the next queued checkout.
+- Reliability - Prevent scheduled reviews from blocking turn completion, report inline Antigravity API errors, and name affected peers when Archive Settled encounters offline trays.
+
+## v1.6.18 - 2026-12-10
+
+- Appearance and Shortcuts - Choose installed fonts and adjust text size by surface. Configure shortcuts for thread actions.
+- Factory - Connect Atlassian Rovo MCP v2 for Jira tracking and Confluence PRDs. Respect manual Jira moves and show repository policy warnings in Autopilot.
+- Linux - Keep the app responsive while updates wait for the package manager lock. Preserve Debian update authorization across restarts and report when a link or path fails to open.
+- Threads and Dictation - Resume Continue After waits when several PRs pass their checks and explain delays after a wait is satisfied. Keep refused dictation text available to add or discard, and report bulk archive cleanup once.
+- Outpost and Transcripts - Keep model proxies available for contained Outposts. Reduce transcript work while scrolling and better reconcile Antigravity commands after reopening a thread.
+
+## v1.6.17 - 2026-12-09
+
+- Threads - Keep Unpinned reachable after settling the last pinned thread, and let Codex follow-ups proceed when thread listings are stale.
+- Factory and Forge - Preserve focus after purging a Factory item and keep generated branch names valid. Isolate merge preflight checks, report forge cooldowns, and reduce REST requests during watches.
+- Federation and Linear - Avoid duplicate Federation launch notifications and keep simultaneous Linear paste sessions from revoking each other.
+- Settings and Transcript - Keep Settings selects styled consistently, improve card spacing, and align transcript chip labels with surrounding text.
+
+## v1.6.16 - 2026-12-09
+
+- Factory - Adopt work managed outside Factory, scope intake to Linear projects, and search beyond the first 30 projects. Reuse build caches through a bounded worktree pool and support opening pull requests through local delivery.
+- Federation and Outpost - Add projects on remote instances, configure Outpost host policy, and see file-pull permissions in peer settings.
+- Threads - Manage messaging bindings in the sidebar thread card and clean up archived threads in the background. Claude Bash commands start in the thread directory.
+- Settings - See MCP Gateway status at a glance and expand connections as needed. Keep switches aligned at the end of settings rows.
+
+## v1.6.15 - 2026-12-08
+
+- Factory Setup - Follow guided setup, review dry-run results, check fleet health, and recover stalled work. Go-live confirmation targets the selected project, and receipts link to the corresponding work.
+- Factory Scheduling - Place work across eligible hosts within capacity limits. Use leases to coordinate ownership and cap work in progress by state.
+- Navigation - Find Settings entries in the jump palette. Open the extra pull request list beside the sidebar, and keep a dismissed reference picker closed while continuing to type.
+- Reliability - Improve review Auto-fix and thread dependency coordination, tighten transcript image handling, and keep overlays and notices usable in narrow windows.
+
+## v1.6.14 - 2026-12-08
+
+- Settings and MCP - Search for pages, cards, and individual settings. Add MCP servers from an inline card, connect multiple accounts to the same server URL, and use GitHub Enterprise hosts with GitHub MCP.
+- Federation - Pair with short codes, QR codes, or deep links. Short-code pairing uses CPace v2, and setup can verify that the peer is reachable through the selected route, including Cloudflare Access.
+- Factory - Work with remote-only projects, control Semi-auto on peers, and continue linked work after multiple PRs merge. Keep PR cards scoped to opted-in repositories and explicitly linked or imported work.
+- Managed Reviews - Discover available review options and configure whether to approve automatically.
+- Reliability - Preserve Windows tool images in live and reopened transcripts, keep Federation summaries consistent during refreshes, and require an existing Codex home when using saved sign-in.
+
+## v1.6.13 - 2026-12-08
+
+- Factory - Run pre-PR threads, managed reviews, and workflow steps across Federation peers. Improve the layout of Factory controls and keep project scope consistent when reading Factory data.
+- Federation - Repair Tailscale CLI setup and make pairing easier to find. Keep remote viewer updates scoped to the correct window and handle Claude and ACP tool images consistently in live and restored transcripts.
+- Turn Reliability - Make durable turn requests, runtime lease handoffs, and recovery more reliable when operations overlap.
+- Thread Cards - See committed line counts for the branch directly on its thread card.
+
+## v1.6.12 - 2026-12-08
+
+- Turn Queue and Research - Keep queued turns moving as capacity is freed, and make Research stop and resume more reliable when workers or owners disconnect.
+- Factory - Keep conditional merges responsive to changes in readiness and recheck current gates before merging.
+- Federation and Transcripts - Handle images consistently across live and restored threads, including images returned by Codex tools. Keep the Federation toggle responsive when offline and keep transcript PR cards in place during merge confirmation.
+- Accessibility - Align the accessible names of thread options and copy controls with their visible labels, and refine Settings navigation spacing.
+
+## v1.6.11 - 2026-12-07
+
+- Saved Prompts - Find recently used prompts, manage them in Settings, and use fields to customize a prompt before sending. Open the prompt picker with /p.
+- Factory and Director Voice - Handle voice requests in private, temporary workers while keeping approvals accessible. Restore PR readiness when a PR leaves the merge queue, and keep linked threads and tool state in sync.
+- Federation - Preserve live images and file previews across machines, keep launchpad preferences with the owning machine, and make Move Work easier to use with many machines or long names.
+- Transcripts and Workspaces - Load ACP activity details on demand and fetch incremental transcript updates. Reduce Git checks during directory status refreshes, preserve the worktree selected on a to-do, and keep drafts in view when changing projects.
+- File Access and Token Miser - Tighten transcript and preview file access, and scope Codex Token Miser hooks to the owning app.
+
+## v1.6.10 - 2026-12-07
+
+- Factory - Set up project workflows from agent threads and intake work from multiple trackers or local sources. Reset delivery-loop sources to repository defaults or change the Linear team without re-enrolling.
+- Thread Handoffs - Continue work on another machine from any backend, move threads in bulk, and use Hold, Minimize, or Stop Now during handoff. Start a thread from the project index.
+- Composer - Save prompts for reuse from the slash picker and attach audio to supported Codex turns. Repeated Agent change errors can reopen the composer notice.
+- Codex - Open MCP apps and files returned by tools, see provider-reported usage in thread pricing, and preserve transcript items across live updates and reloads. Load command output on demand when opening single-turn history.
+- Workspace Tools - Open checkout details from the transcript and opt in to experimental source-file outlines for coding agents.
+
+## v1.6.9 - 2026-12-07
+
+- Factory - Define repository policy in .pwragent/FACTORY.md and load optional workflow files from the default branch. Triage incoming work and record structured outcomes for finished runs. New briefs support screenshots, model selection, and workspace controls.
+- MCP Servers - Configure headers and custom OAuth clients for remote servers, paste back sign-in responses, and import server configurations from Antigravity and Kiro.
+- Claude and Codex - See files returned by Claude tools and preview selectable options. Preserve Claude history and task outcomes, and keep Codex tool groups together while output streams.
+- Grok - Track background and scheduled prompts as turns, and keep operator messages queued until the current turn finishes.
+- Projects and Navigation - Open the forge repository and upstream from a project card, see the thread and PR in merge notices, and automatically fold Settled sections left out of view.
+- Performance - Reopen Factory using retained snapshots and avoid repeated Git checks for broken worktree links.
+
+## v1.6.8 - 2026-12-06
+
+- Factory - Work with local threads and policies, configure PR workflows, and compose with skills. Find projects more easily in the scope picker and track semi-automatic work on headless owners.
+- Pull Requests - Merge eligible GitLab merge requests and show merge actions only when the connected forge account has write permission. Resolve base branches more reliably in repositories with multiple remotes.
+- Token Miser - Use automatic Token Miser v2 with upstream Codex on supported POSIX setups. Improve Claude command-output handling and reduce noisy search output.
+- Transcript - Keep your reading position when new output arrives and keep Jump to latest above pinned rows. Show message times in the conversation without separate role labels.
+- Performance and Maintenance - Reduce repeated Git launches and sidebar CPU bursts. Handle locked worktrees from Archive Settled and avoid per-thread toasts during bulk maintenance.
+
+## v1.6.7 - 2026-12-05
+
+- Factory - Find stale to-dos, keep queue snoozes across sessions, and work through queued decisions by voice. Start a revert PR from Factory, and filter the project picker to find active projects faster.
+- Auto-fix - Limit background reads for overlays and reduce repeated checks for missing checkouts.
+
+## v1.6.6 - 2026-12-05
+
+- Factory Decision Queue - Start the morning with a queue that shows which PRs are ready to land, which finished drafts are ready for review, and why other PRs are held. Queue, Kanban, and Timeline agree on what's ready.
+- Factory Merging - Merge an eligible PR from its drawer or squash-merge ready PRs across repositories in one review sheet. Factory checks CI, review coverage, and mergeability for the current PR commit and shows when GitHub accepts a PR into its merge queue. Policy-held and hard-to-undo changes stay out of bulk merge.
+- Factory Review and Backlog - See a change summary in the Proof Strip, refresh evidence from the drawer, and dispatch the selected Linear issue from Backlog.
+- Desktop - Reduce usage writes during streaming reviews and task monitors. Keep inline code and image overlays below sticky table headers and pinned columns.
+
+## v1.6.5 - 2026-12-05
+
+- Claude Artifacts - See artifacts at the end of a turn and find them again in Details under Changes. Keep superseded reasoning out of paginated transcript history.
+- Thread Maintenance - Follow each parallel maintenance item in its own row with its current activity and elapsed time. Archive settled threads older than 1, 3, 7, or 30 days, and process bulk hibernation and archive faster.
+- Usage and Pricing - Load and render Usage Activity with less work, price new requests incrementally, and group Token Miser’s OpenAI Decisions usage under Token Miser capture.
+- Remote Viewers - Keep local agent runtime update notices scoped to the local app. Stabilize the sidebar when host data changes and preserve the order of Codex status updates.
+
+## v1.6.4 - 2026-12-04
+
+- PDFs and Files - See covers for sent PDFs in transcripts across agent backends. Open sent PDFs in the Files window, including retained PDFs on Federation peers.
+- Factory - See next steps based on the PR's current state and start managed reviews when the owning backend supports them. Record OpenAI Decisions usage keep walkthrough focus and commands consistent, and refresh the board when pending review coverage resolves.
+- Attention and Star Map - Filter by emoji from the Attention hover card. Lens tabs have hover cards, with emoji on Updated, Created, and Drafts.
+- Transcripts - Update Find matches during streaming and preserve the active highlight as its row comes into view. Keep footnote labels stable, render images where Markdown places them, make Jump to latest reliable during an earlier scroll, and float the table toolbar above the table.
+- Threads and Providers - Release waits when settling a thread so its checkout can hibernate. Improve login-shell environment handling for ACP and runtimes, and select the default context window when choosing a paired Claude model.
+- Sidebar and Usage - Keep sidebar changes from being undone by stale updates, and reduce disk writes from usage collection and streamed tool output.
+
+## v1.6.3 - 2026-12-03
+
+- Factory - Follow pull requests in a Timeline view, see active agents across hosts, and check how long work spends in each stage. The opt-in delivery loop can now run against connected Linear and GitHub accounts.
+- Transcripts - Render only the rows needed for the current view and preload expandable details. Preserve reading position, edits, selections, and search results as rows move in and out of view.
+- Composer and Dictation - Focus the composer after a Command-K jump and restore a draft with the caret at the end. Wait for Bluetooth audio to settle before playing the dictation ready tone.
+- Navigation and Status - Keep thread selection responsive while environment action logs load. Show the local decision model as available only when its server responds, and skip redundant Auto-fix and archive checks.
+
+## v1.6.2 - 2026-12-03
+
+- Factory - Review pull requests in a reorganized Decision Drawer with incremental triage. Opt in to the Linear delivery loop with failure limits and safeguards for reviewer assignments.
+- Threads and Launchpad - Keep new threads visible in expanded directories and preserve the chosen directory when submitting from the launchpad.
+- Composer - Keep short dictation messages readable and dismiss the no-speech notice automatically. Close the environment menu and Agent picker by clicking outside them.
+- Streaming - Batch small updates before sending them to the desktop UI and Federation peers to reduce message traffic.
+
+## v1.6.1 - 2026-12-02
+
+- Dictation - Use on-device Apple Speech for composer dictation on supported Macs.
+- Factory - Use the Director Voice co-pilot and owner-backed Factory MCP tools. Pick pinned local projects, keep the selected card's column beside its detail drawer, and keep the board steady while evidence refreshes.
+- Transcripts - Preserve history across compaction for every backend. Keep live steering messages and repeated commands in place when history refreshes, and keep Claude tools in order during a running turn.
+- Composer and Sidebar - Run the highlighted slash command with Enter after typing a slash. Keep settled trays out of active lenses and selected remote mounts in their directory sections. Limit Git stack reads to what the current view needs.
+
+## v1.6.0 - 2026-12-02
+
+- Factory - Prepare your morning pull request queue across Federation, track work in Kanban or List view, and walk through queued PR decisions and project to-dos. Open repository policy changes as PRs from Factory. Autopilot defaults to Observe. Live actions follow repository policy and approval gates.
+- Turn Recovery - Retry transient errors automatically, or opt in to resume turns after a provider rate limit clears. Set provider concurrency and automation limits, and review or cancel pending retries in the thread.
+- Agent Setup and Models - Install or update Codex from Get Started or Settings, including the OpenAI build. Follow guided sign-in for supported ACP providers, discover available Claude gateway models, switch supported Claude models between 200k and 1M context, and use the official Grok Build ACP runtime.
+- API Keys and MCP - Save named keys by provider and choose them in Decisions, Research, and other feature settings. Paste an MCP server configuration or import it from a supported agent CLI without changing its configuration. Complete OAuth sign-in during a turn and resume the waiting tool call.
+- Terminals, Git, and Forge - Run commands in the integrated terminal and see ACP terminal output inline. Switch branches or commit and push from Folders & Git, including on Federation peers. Discover additional authenticated GitHub and GitLab hosts and keep rate limits separate by host.
+- Threads and Reviews - Settle or snooze threads into folded sections, archive settled threads in bulk, and undo navigation actions. Resume a supervising parent when a child reports back or its PR reaches a final outcome. Recover valid findings from malformed reviews in Desktop and Outpost. Show managed reviews that could not run as incomplete.
+- Composer and Transcript - Keep workspace and access controls separate, see setup steps as threads start, and choose whether numeric references prioritize threads or PRs. Read compact approval cards, streaming Markdown thoughts, clearer code and diffs, stable image layouts, and right-to-left prose. Copy tables as Markdown or styled HTML.
+- Usage and Performance - Capture noisy command output with Token Miser while keeping the exit status and exact output retrievable. See provider-cap reporting, reduce redundant sidebar and workspace lookups, and cut unnecessary SQLite writes.
+- macOS Downloads - Use separate native Intel and Apple Silicon builds. The updater selects the matching build. The legacy PwrAgent.dmg link serves Intel, and the Apple Silicon download keeps its existing link.
+
+## v1.6.0-prerelease.6 - 2026-12-01
+
+- Factory - Prepare the morning pull request queue, walk through project to-dos, and make decisions from one workflow.
+- Turn Recovery - Retry transient turn errors automatically. Opt in to resume after provider rate limits clear, and see or cancel pending retries in the thread.
+- API Keys - Save named keys by provider and select them in feature settings, including Decisions and Research.
+- MCP Servers - Paste a server configuration or import one from a supported agent CLI without changing its configuration. Complete OAuth sign-in during a turn and resume the waiting tool call.
+- GitHub and GitLab - Discover additional authenticated hosts, route requests to the matching host, and track rate limits per host.
+- Supervised Threads and Reviews - Resume parent threads when children report back or their pull requests reach a final outcome. Recover valid findings from malformed review reports in Desktop and Outpost.
+- Provider Models - Explain unavailable ACP models in Desktop and messaging. Refresh Antigravity model capabilities and retry queued work when its quota pool recovers. Suppress stale Grok update notices.
+- Desktop - Keep busy threads from being archived and put Run menu commands closer to their trigger. Reduce sidebar and workspace lookup work, and cut unnecessary writes to the local database.
+- Runtime - Fix managed Codex setup on Windows and update dependencies with security fixes.
+
+## v1.6.0-prerelease.5 - 2026-12-01
+
+- Provider Automation - Set per-provider limits on concurrent turns so queued and automated work waits for capacity. Supported Antigravity automation no longer requires a billing attestation. Explicit restrictions still apply, and agent dispatch preferences are available in global Settings.
+- Claude Models - Choose between 200k and 1M context windows for supported Claude models directly in the model picker.
+- Composer References - Choose whether numeric `#` searches show pull requests or threads first. Keep that preference across searches and improve ranking and selection in the composer and sidebar search.
+- Threads and To-dos - Reveal new sub-threads by expanding their parent trays, collect thread actions in one Undo card, and keep to-do cards readable above locked threads. Refresh the messaging To-do Navigator as soon as a thread starts.
+- Sidebar Responsiveness - Scope checkout and metadata refreshes to affected rows and cancel obsolete Git reads. Use consistent Scratch naming for workspaces without a directory.
+
+## v1.6.0-prerelease.4 - 2026-12-01
+
+- Claude Gateway - Discover runnable models reported by the gateway, group them in the picker, and preserve curated lineups. Avoid false Claude installation warnings at startup.
+- Thread Startup - Show each setup step and its elapsed time. Keep workspace and access controls clear of each other, put Run in the composer menu, and pin new threads automatically when Unpinned is empty.
+- Antigravity and Grok - Reuse Antigravity processes by workspace and retain replay-backed history. Update an operator-installed Grok CLI from its update notice.
+- Git and macOS Release Checks - Reduce redundant checkout work during sidebar refreshes and parallelize worktree checkout with bundled Git. Fix the macOS shell capture and signing-toolchain checks.
+
+## v1.6.0-prerelease.3 - 2026-11-30
+
+- Setup and First Threads - Streamline the launchpad after onboarding and keep the bootstrap profile in the same app process. Preserve pending drafts on first send, bring Claude gateway sign-in into Setup, and show models offered by the gateway.
+- Thread Navigation - Undo Settle, Snooze, and Archive. Keep the active Working-for group anchored to its turn and preserve queued sends when starting a turn directly.
+- Antigravity and ACP - Add consumer-plan detection and attestation for Antigravity's automated invocation restrictions. Improve session reopening, environment cleanup, and quota handling. Questionnaire answers support screenshots and Enter to send when the provider accepts attachments.
+- Transcript - Preserve each image's aspect ratio, keep completed Markdown blocks steady while new text streams, and improve link detection and sticky table headers.
+- Worktree and Git Actions - Coordinate checkout reservations across moves, reviews, compaction, and worker starts.
+- Release Packaging - Prepare unsigned packages alongside macOS validation and remove redundant files from the signing inputs. Signing still waits for validation and approval.
+
+## v1.6.0-prerelease.2 - 2026-11-30
+
+- macOS Downloads - Ship separate native builds for Intel and Apple Silicon. Prepare, sign, and notarize them in parallel, with a shared update feed that selects the matching download. The legacy `PwrAgent.dmg` link now serves Intel. The Apple Silicon download keeps its existing link.
+- Folders & Git - Reserve the checkout while Git actions run so another thread using the same checkout observes the reservation.
+- Markdown Tables - Move the toolbar above the table and copy Markdown and styled HTML in one click.
+- Runtime - Update Electron and editor dependencies.
+
+## v1.6.0-prerelease.1 - 2026-11-30
+
+- Factory - Track work and PRs in a live Kanban or List view. Use semi-auto walkthroughs to step through queued decisions, or configure Autopilot for a repository. Autopilot defaults to Observe, which records proposed actions for review. Live actions follow repository policy and approval gates.
+- Terminal and Git - Run a command in the integrated terminal and see ACP terminal output inline. The terminal adds improved navigation and Nerd Font glyphs. Switch branches or commit and push from Details → Folders & Git, including for threads owned by a Federation peer.
+- Approvals and Transcript - Pending approval cards are more compact and show each command once. Code and diffs are easier to scan, images use stable layouts, and transcript prose supports right-to-left text. Claude Code reasoning and Codex compaction appear in the transcript when the provider reports them.
+- Navigation - Settle or snooze threads into folded sections and archive settled threads in bulk. Attention can filter waiting and failed work when it is present. Sidebar thread cards let you stop a running turn or open a peer terminal.
+- Composer and Details - Use a more compact composer with a shield access picker and Run menu. Details brings thread context together, and source-code links can open in the in-app reader. Messaging can show and run thread to-do cards from the pinned navigator.
+- Agent Setup - Install or update Codex from Get Started or Settings, including the OpenAI build. Use the guided sign-in steps for supported ACP providers, discover Claude skills from the composer, and connect through the official Grok Build ACP runtime.
+- Provider Automation - Restrict automated actions by provider. Eligible agent requests that hit a restriction become to-do cards for the operator to review and run.
+- Token Miser and Usage - Capture noisy foreground command output while retaining the exit status, failure details, and a way to retrieve exact output. Token Miser v2 has its own settings, and usage accounting includes automatic captures and provider-cap reporting for Codex, Antigravity, and Claude.
+- Research and Resources - Use built-in Decisions in native Research runs and discover resource checkouts on Federation owners.
+
 ## v1.5.2 - 2026-11-26
 
 - Composer and Reactions - Autocomplete and expand emoji shortcodes in the composer, render them in Markdown, and search the emoji catalog when adding a reaction. Improve Markdown table wrapping, alignment, and copying, including tables pasted without a delimiter row.

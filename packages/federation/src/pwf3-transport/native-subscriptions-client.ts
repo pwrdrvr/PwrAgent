@@ -1,0 +1,164 @@
+import { Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  replayCursor, replayDecision, reset, selectTranscript, validatePwf3StreamItem,
+  type SubscriptionInterestPolicy, type ThreadKey,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import type { ReplayCursor, Snapshot } from "./replay-log";
+import type { Session } from "./session";
+import { subscriptionMethod, watchSubscription, type SubscriptionTarget } from "./subscriptions";
+
+const { SUB_ACK, SUB_RESET } = Pwf3FrameType.EventStream;
+interface Batch<T> {
+  epoch: bigint;
+  baseSeq: bigint;
+  newSeq: bigint;
+  events: T[];
+  stringTable?: string[];
+}
+
+export interface SubscriptionView<S, T> extends SubscriptionTarget {
+  // One view belongs to one authenticated caller for its entire lifetime.
+  caller: string;
+  read(session: Session, signal: AbortSignal): Promise<Snapshot<S>>;
+  apply(state: S, batch: Batch<T>): S;
+  failed(error: unknown): void;
+}
+
+export class NativeSubscriptionClient<S, T> {
+  private applied?: Snapshot<S>;
+  private task?: AbortController;
+  private session?: Session;
+  private invalid = false;
+  private readonly target: SubscriptionTarget;
+
+  constructor(private readonly view: SubscriptionView<S, T>) {
+    const { owner, topic, scope } = view;
+    this.target = { owner, topic, scope: structuredClone(scope) };
+  }
+
+  get current() { return structuredClone(this.applied); }
+  get cursor(): ReplayCursor | undefined { return this.applied && { ...this.applied.cursor }; }
+
+  watching(session: Session) { return this.session === session && !session.signal.aborted; }
+
+  suspend() {
+    this.session = undefined;
+    this.task?.abort();
+    this.task = undefined;
+  }
+
+  // The snapshot provider reads the exact projection named by this view.
+  // Never wait on Lane 2 from the ordered Lane 3 delivery queue.
+  resume(session: Session) {
+    return this.open(session, false);
+  }
+
+  private async open(session: Session, recoveringInvalid: boolean) {
+    this.suspend();
+    this.session = session;
+    const task = this.task = new AbortController();
+    const { signal } = task;
+    const { owner, topic, scope } = this.target;
+    try {
+      session.signal.throwIfAborted();
+      if (!this.applied || this.invalid) {
+        const snapshot = await this.view.read(session, AbortSignal.any([signal, session.signal]));
+        if (signal.aborted || session.signal.aborted) return;
+        encodeValue(replayCursor, snapshot.cursor);
+        this.applied = structuredClone(snapshot);
+        this.invalid = false;
+      }
+      const route = session.peer === owner ? undefined : {
+        destination: owner, path: [this.view.caller], effectiveScopeMask: session.peerReceiveScopes,
+      };
+      watchSubscription(session, {
+        topic, scope, resume: this.applied.cursor, ...(route && { route }),
+      }, signal, (type, fields, params) => {
+        if (signal.aborted || type === SUB_ACK) return;
+        let reason: number = E.ERR_CURSOR_EXPIRED;
+        if (type === SUB_RESET) {
+          const { reasonCode } = decodeValue(reset, fields);
+          reason = reasonCode;
+        } else {
+          try {
+            const batch = validatePwf3StreamItem(subscriptionMethod(topic), params, fields, session.features) as Batch<T>;
+            const prior = this.applied!;
+            const decision = replayDecision(prior.cursor, batch);
+            if (decision === "duplicate") return;
+            if (decision === "apply") {
+              const cursor = { epoch: batch.epoch, seq: batch.newSeq };
+              // A throwing reducer cannot leak a partially applied prefix.
+              const state = this.view.apply(structuredClone(prior.state), batch);
+              if (!signal.aborted) {
+                this.applied = { state, cursor };
+                recoveringInvalid = false;
+              }
+              return;
+            }
+          } catch {
+            // Invalid wire item or projection. Keep the previous commit intact.
+          }
+        }
+        if (signal.aborted) return;
+        // Only transport failures preserve continuity. Retry an invalid
+        // request once, replenishing that allowance only on real progress.
+        this.invalid = reason !== E.ERR_PEER_DISCONNECTED && reason !== E.ERR_PEER_OFFLINE;
+        if (reason === E.ERR_CURSOR_EXPIRED || (reason === E.ERR_INVALID_REQUEST && !recoveringInvalid)) {
+          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST);
+        } else {
+          this.suspend();
+          this.view.failed(reason);
+        }
+      });
+    } catch (error) {
+      if (!signal.aborted) {
+        this.suspend();
+        this.view.failed(error);
+      }
+    }
+  }
+}
+
+type Transcript = SubscriptionInterestPolicy["liveTranscriptsLru"][number];
+const key = ({ owner, thread }: Transcript) => JSON.stringify([owner, thread.backend, thread.threadId]);
+
+// Construct per authenticated viewer. The registry cap includes the active
+// (most recent) transcript. Cold cache entries have no live transport.
+export class MobileTranscripts<S, T> {
+  private readonly views = new Map<string, NativeSubscriptionClient<S, T>>();
+  private policy: SubscriptionInterestPolicy;
+
+  constructor(maxLiveTranscripts: 2 | 3 | 4,
+    private readonly create: (owner: string, thread: ThreadKey) => NativeSubscriptionClient<S, T>) {
+    this.policy = { maxLiveTranscripts, liveTranscriptsLru: [], watchedWorkspaces: new Set(), attachedTerminals: new Set() };
+  }
+
+  get interest() { return this.policy; }
+
+  async select(session: Session, owner: string, thread: ThreadKey) {
+    const selection = selectTranscript(this.policy, owner, thread);
+    for (const entry of selection.evicted) this.views.get(key(entry))?.suspend();
+    const id = key({ owner, thread });
+    const view = this.views.get(id) ?? this.create(owner, thread);
+    this.views.delete(id);
+    this.views.set(id, view);
+    this.policy = selection.policy;
+    this.trimCold();
+    if (!view.watching(session)) await view.resume(session);
+    return view;
+  }
+
+  background() {
+    for (const entry of this.policy.liveTranscriptsLru) this.views.get(key(entry))?.suspend();
+    this.policy = { ...this.policy, liveTranscriptsLru: [] };
+    this.trimCold();
+  }
+
+  // Selection keeps the live entries at the end in LRU order. Retain
+  // one more live set's worth of matching projections and cursors.
+  private trimCold() {
+    const limit = this.policy.liveTranscriptsLru.length + this.policy.maxLiveTranscripts;
+    while (this.views.size > limit) this.views.delete(this.views.keys().next().value!);
+  }
+}

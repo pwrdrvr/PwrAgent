@@ -17,22 +17,27 @@ type Runtime = NonNullable<ThreadOverlayState["codexEnvironmentRuntime"]>;
  * entry is pruned.
  */
 export class CodexEnvironmentLiveOutput {
-  private readonly outputByThreadKey = new Map<string, Map<string, string>>();
+  private generation = 0;
+
+  private readonly outputByThreadKey = new Map<string, { revision: number; runs: Map<string, string> }>();
+
+  revisionFor(threadKey: string): number {
+    return this.outputByThreadKey.get(threadKey)?.revision ?? 0;
+  }
 
   set(threadKey: string, runId: string, output: string): void {
-    let runs = this.outputByThreadKey.get(threadKey);
-    if (!runs) {
-      runs = new Map();
-      this.outputByThreadKey.set(threadKey, runs);
-    }
-    runs.set(runId, output);
+    const entry = this.outputByThreadKey.get(threadKey) ?? { revision: 0, runs: new Map<string, string>() };
+    if (entry.runs.get(runId) === output) return;
+    entry.runs.set(runId, output);
+    entry.revision = ++this.generation;
+    this.outputByThreadKey.set(threadKey, entry);
   }
 
   drop(threadKey: string, runId: string): void {
-    const runs = this.outputByThreadKey.get(threadKey);
-    if (!runs) return;
-    runs.delete(runId);
-    if (runs.size === 0) this.outputByThreadKey.delete(threadKey);
+    const entry = this.outputByThreadKey.get(threadKey);
+    if (!entry?.runs.delete(runId)) return;
+    if (entry.runs.size) entry.revision = ++this.generation;
+    else this.outputByThreadKey.delete(threadKey);
   }
 
   threadKeys(): string[] {
@@ -45,7 +50,7 @@ export class CodexEnvironmentLiveOutput {
 
   /** Returns the same object when no live output applies. */
   apply<T extends ThreadOverlayState | undefined>(threadKey: string, overlay: T): T {
-    const runs = this.outputByThreadKey.get(threadKey);
+    const runs = this.outputByThreadKey.get(threadKey)?.runs;
     const runtime = overlay?.codexEnvironmentRuntime;
     if (!runs || !runtime) return overlay;
     const merged = applyToRuntime(runtime, runs);
@@ -54,15 +59,14 @@ export class CodexEnvironmentLiveOutput {
 
   /** Forget entries for runs the stored runtime no longer shows as running. */
   prune(threadKey: string, runtime: ThreadOverlayState["codexEnvironmentRuntime"]): void {
-    const runs = this.outputByThreadKey.get(threadKey);
+    const runs = this.outputByThreadKey.get(threadKey)?.runs;
     if (!runs) return;
     const running = new Set((runtime?.actionRuns ?? [])
       .filter((run) => run.status === "started")
       .map((run) => run.runId));
     for (const runId of runs.keys()) {
-      if (!running.has(runId)) runs.delete(runId);
+      if (!running.has(runId)) this.drop(threadKey, runId);
     }
-    if (runs.size === 0) this.outputByThreadKey.delete(threadKey);
   }
 }
 

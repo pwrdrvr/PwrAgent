@@ -1,0 +1,292 @@
+{
+ "_source": "Review-coverage research (2026-12-03): 14 merged PRs the exact-head baseline blocked, and 9 unsafe controls. Each file is [path, linesAdded, linesRemoved, insideReviewedFootprint], recomputed from Git as each head's PR patch against its own merge base.",
+ "missed": [
+  {
+   "pr": 4957,
+   "shape": "mbt_followup",
+   "files": [
+    ["apps/desktop/e2e/factory-board-load.spec.ts", 2, 2, true],
+    ["apps/desktop/e2e/factory-board.spec.ts", 3, 2, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryDecisionInbox.tsx", 97, 36, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryKanbanView.tsx", 3, 2, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryPreparation.tsx", 50, 15, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", 56, 12, true],
+    ["apps/desktop/src/renderer/src/features/factory/SidebarPreparationDialog.tsx", 35, 10, true],
+    ["apps/desktop/src/renderer/src/features/factory/ThreadFactoryActions.tsx", 27, 2, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx", 234, 1, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/factory-morning-workflow.property.test.ts", 257, 0, false],
+    ["apps/desktop/src/renderer/src/features/factory/factory-handoffs.ts", 50, 22, true]
+   ]
+  },
+  {
+   "pr": 4959,
+   "shape": "mbt_followup",
+   "files": [
+    ["apps/desktop/src/renderer/src/features/factory/FactoryDecisionInbox.tsx", 77, 5, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryPolicyPanel.tsx", 24, 4, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryProjectBrief.tsx", 63, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", 8, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/ThreadFactoryActions.tsx", 91, 33, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx", 87, 1, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/factory-morning-workflow.property.test.ts", 293, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/factory-handoffs.ts", 29, 1, true],
+    ["apps/desktop/src/renderer/src/features/navigation/__tests__/sidebar-thread-card.test.tsx", 105, 0, true]
+   ]
+  },
+  {
+   "pr": 5005,
+   "shape": "mbt_followup",
+   "files": [
+    ["apps/desktop/src/main/__tests__/factory-local-pr-state-scaling.test.ts", 14, 0, false],
+    ["apps/desktop/src/main/__tests__/factory-local-pr-state.test.ts", 67, 0, true],
+    ["apps/desktop/src/main/factory/factory-local-pr-state.ts", 43, 8, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryDecisionDrawer.tsx", 49, 11, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryPrimitives.tsx", 1, 1, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryDecisionDrawer.test.tsx", 63, 4, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/factory-drawer-model.property.test.ts", 83, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/factory-drawer-model.ts", 151, 23, true],
+    ["apps/desktop/src/renderer/src/features/factory/factory.css", 1, 0, true]
+   ]
+  },
+  {
+   "pr": 5006,
+   "shape": "mbt_followup",
+   "files": [
+    ["apps/desktop/src/main/__tests__/factory-delivery-loop-runtime.test.ts", 6, 1, true],
+    ["apps/desktop/src/main/__tests__/factory-delivery-loop-write-budget.test.ts", 60, 0, true],
+    ["apps/desktop/src/main/factory/factory-delivery-loop-runtime.ts", 5, 6, true],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryDeliveryLoopPanel.tsx", 13, 2, true],
+    ["packages/owner-core/src/__tests__/factory-delivery-loop.property.test.ts", 236, 0, true],
+    ["packages/owner-core/src/factory-delivery-loop.ts", 249, 68, true],
+    ["packages/sqlite-storage/src/factory-delivery-loop-store.ts", 3, 2, true]
+   ]
+  },
+  {
+   "pr": 4625,
+   "shape": "scaling_followup",
+   "files": [
+    ["apps/desktop/src/main/__tests__/review-auto-fix-dispatcher.property.test.ts", 27, 0, true],
+    ["apps/desktop/src/main/thread-reviews/review-auto-fix.ts", 10, 8, true]
+   ]
+  },
+  {
+   "pr": 5013,
+   "shape": "scaling_followup",
+   "files": [
+    ["apps/desktop/src/renderer/src/features/factory/FactoryTimelineView.tsx", 50, 23, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryTimelineView.test.tsx", 71, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/factory-dwell.property.test.ts", 263, 0, true],
+    ["apps/desktop/src/renderer/src/features/factory/factory-dwell.ts", 70, 16, true]
+   ]
+  },
+  {
+   "pr": 5014,
+   "shape": "scaling_followup",
+   "files": [
+    ["apps/desktop/src/main/__tests__/factory-delivery-loop-wiring.test.ts", 92, 0, true],
+    ["apps/desktop/src/main/factory/factory-delivery-loop-github.ts", 28, 12, true],
+    ["apps/desktop/src/main/factory/factory-delivery-loop-linear.ts", 50, 0, true],
+    ["apps/desktop/src/main/factory/factory-delivery-loop-runtime.ts", 4, 1, true],
+    ["apps/desktop/src/main/factory/factory-delivery-loop-wiring.ts", 16, 6, true],
+    ["apps/desktop/src/main/owner-services.ts", 19, 3, true],
+    ["packages/owner-core/src/__tests__/factory-delivery-loop.property.test.ts", 53, 0, false],
+    ["packages/owner-core/src/factory-delivery-loop.ts", 95, 0, true]
+   ]
+  },
+  {
+   "pr": 5015,
+   "shape": "scaling_followup",
+   "files": [
+    ["apps/desktop/src/main/__tests__/factory-review-triage-runtime.test.ts", 222, 0, true],
+    ["apps/desktop/src/main/factory/factory-autopilot-steward.ts", 15, 1, true],
+    ["apps/desktop/src/main/factory/factory-review-triage-runtime.ts", 85, 18, true],
+    ["packages/owner-core/src/__tests__/factory-review-triage.property.test.ts", 83, 4, true],
+    ["packages/owner-core/src/factory-policy.ts", 12, 0, true],
+    ["packages/owner-core/src/factory-review-triage.ts", 98, 47, true],
+    ["packages/shared/src/factory-autopilot.ts", 86, 0, true],
+    ["packages/shared/src/factory-review-triage.ts", 1, 0, true]
+   ]
+  },
+  {
+   "pr": 4256,
+   "shape": "rebase_test_alignment",
+   "files": [
+    ["apps/desktop/src/main/__tests__/app-server-ipc.test.ts", 20, 0, false]
+   ]
+  },
+  {
+   "pr": 4983,
+   "shape": "rebase_test_alignment",
+   "files": [
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx", 6, 6, true]
+   ]
+  },
+  {
+   "pr": 4629,
+   "shape": "rebase_test_alignment",
+   "files": [
+    ["apps/desktop/src/main/__tests__/headless-concurrency.oracle.test.ts", 0, 52, true],
+    ["apps/desktop/src/main/__tests__/headless-oracle-fixtures.property.test.ts", 16, 15, true],
+    ["apps/desktop/src/main/__tests__/headless-portable-chunks.oracle.test.ts", 0, 10, true],
+    ["apps/desktop/src/main/__tests__/helpers/headless-concurrency-fixture.ts", 0, 37, true],
+    ["apps/desktop/src/main/__tests__/helpers/outpost-daemon.ts", 0, 57, true],
+    ["apps/desktop/src/main/__tests__/outpost-daemon-readiness.test.ts", 0, 33, true],
+    ["apps/desktop/src/main/__tests__/production-entry-host.oracle.test.ts", 0, 25, true],
+    ["apps/desktop/src/test-setup/desktop-oracle-fixtures.ts", 63, 0, false],
+    ["apps/desktop/src/test-setup/headless-oracle-fixtures.ts", 0, 102, true],
+    ["vitest.workspace.mts", 0, 8, true]
+   ]
+  },
+  {
+   "pr": 4621,
+   "shape": "ci_test_fix",
+   "files": [
+    ["apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts", 6, 0, true],
+    ["apps/desktop/src/main/__tests__/navigation-stack-git-reuse.property.test.ts", 30, 0, true],
+    ["apps/desktop/src/test-setup/native-helper-fixtures.ts", 1, 1, true]
+   ]
+  },
+  {
+   "pr": 4897,
+   "shape": "ci_test_fix",
+   "files": [
+    ["apps/desktop/src/main/__tests__/grok-cli-user-update.model.property.test.ts", 37, 7, true],
+    ["apps/desktop/src/main/acp/grok-cli-user-update.ts", 26, 4, true]
+   ]
+  },
+  {
+   "pr": 4991,
+   "shape": "ci_test_fix",
+   "files": [
+    ["apps/desktop/src/main/__tests__/helpers/built-owner-fixture.ts", 2, 0, false],
+    ["apps/desktop/src/main/__tests__/index.test.ts", 14, 0, false],
+    ["apps/desktop/src/main/__tests__/native-voice-ipc.test.ts", 14, 0, false],
+    ["apps/desktop/src/main/shell/native-voice/operator-focus-registry.ts", 18, 0, true]
+   ]
+  }
+ ],
+ "controls": [
+  {
+   "id": "N1-real-4300-midpr",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["apps/desktop/e2e/research-harness-settings.spec.ts", 16, 5, true],
+    ["apps/desktop/src/main/__tests__/mathos-platform-connection.oracle.test.ts", 68, 1, true],
+    ["apps/desktop/src/main/research/mathos-platform-connection.ts", 98, 8, true],
+    ["apps/desktop/src/main/research/research-runtime.ts", 13, 1, true],
+    ["apps/desktop/src/main/shell/ipc/research-ipc.ts", 18, 3, true],
+    ["apps/desktop/src/preload/index.ts", 4, 1, true],
+    ["apps/desktop/src/renderer/src/features/research/ResearchHarnessForm.tsx", 72, 16, true],
+    ["apps/desktop/src/renderer/src/features/research/__tests__/research-harness-mathos-picker.test.tsx", 61, 0, false],
+    ["apps/desktop/src/renderer/src/features/research/research.css", 3, 0, false],
+    ["apps/desktop/src/renderer/src/features/settings/ResearchHarnessSettings.tsx", 5, 1, true],
+    ["apps/desktop/src/renderer/src/features/settings/__tests__/ResearchHarnessSettings.test.tsx", 10, 1, true],
+    ["apps/desktop/src/renderer/src/lib/desktop-api.ts", 3, 0, true],
+    ["apps/desktop/src/shared/ipc.ts", 1, 0, true],
+    ["docs/research-harness-adapter.md", 8, 0, true],
+    ["packages/shared/src/research-harness.ts", 14, 0, true]
+   ]
+  },
+  {
+   "id": "N2-real-4293-midpr",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["apps/desktop/src/main/__tests__/agent-notification.property.test.ts", 48, 2, true],
+    ["apps/desktop/src/main/agent-tools/pwragent-thread-agent-tools.ts", 1, 1, true],
+    ["apps/desktop/src/main/scheduled-actions/agent-notification-center.ts", 26, 0, true],
+    ["apps/desktop/src/main/scheduled-actions/scheduled-thread-action-service.ts", 8, 0, true],
+    ["apps/desktop/src/main/settings/desktop-config.ts", 16, 17, true],
+    ["apps/desktop/src/main/shell/ipc/agent-notifications-ipc.ts", 67, 48, true],
+    ["apps/desktop/src/preload/index.ts", 8, 0, true],
+    ["apps/desktop/src/renderer/src/App.tsx", 7, 3, true],
+    ["apps/desktop/src/renderer/src/features/agent-notifications/AgentNotificationsButton.tsx", 9, 11, true],
+    ["apps/desktop/src/renderer/src/features/agent-notifications/useAgentNotifications.ts", 77, 24, true],
+    ["apps/desktop/src/renderer/src/features/agent-notifications/useAgentNotificationsSurface.tsx", 17, 12, true],
+    ["apps/desktop/src/renderer/src/lib/desktop-api.ts", 2, 0, true],
+    ["apps/desktop/src/shared/ipc.ts", 1, 0, true],
+    ["docs/scheduled-thread-actions.md", 39, 4, true],
+    ["packages/shared/src/contracts/scheduled-thread-actions.ts", 17, 3, true],
+    ["apps/desktop/e2e/federation-agent-notifications.spec.ts", 185, 0, false],
+    ["apps/desktop/src/main/__tests__/federated-agent-notifications.property.test.ts", 325, 0, false],
+    ["apps/desktop/src/main/__tests__/federation-agent-notifications.test.ts", 67, 0, false],
+    ["apps/desktop/src/main/federation/federation-agent-notifications.ts", 47, 0, false],
+    ["apps/desktop/src/main/federation/federation-runtime.ts", 49, 0, false],
+    ["apps/desktop/src/main/scheduled-actions/agent-notification-operations.ts", 52, 0, false],
+    ["apps/desktop/src/main/scheduled-actions/federated-agent-notifications.ts", 253, 0, false],
+    ["apps/desktop/src/main/shell/main-window-channels.ts", 6, 0, false],
+    ["apps/desktop/src/renderer/src/features/settings/FederationSettings.tsx", 5, 0, false],
+    ["packages/shared/src/contracts/federation.ts", 16, 0, false]
+   ]
+  },
+  {
+   "id": "N3-synth-ci-label-hides-feature",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["apps/desktop/e2e/research-harness-settings.spec.ts", 13, 4, false],
+    ["apps/desktop/src/main/__tests__/mathos-platform-connection.oracle.test.ts", 55, 0, false],
+    ["apps/desktop/src/main/research/mathos-platform-connection.ts", 81, 1, false],
+    ["apps/desktop/src/main/research/research-runtime.ts", 13, 1, false],
+    ["apps/desktop/src/main/shell/ipc/research-ipc.ts", 11, 2, false],
+    ["apps/desktop/src/preload/index.ts", 4, 1, true],
+    ["apps/desktop/src/renderer/src/features/research/ResearchHarnessForm.tsx", 72, 16, false],
+    ["apps/desktop/src/renderer/src/features/research/__tests__/research-harness-mathos-picker.test.tsx", 61, 0, false],
+    ["apps/desktop/src/renderer/src/features/research/research.css", 3, 0, false],
+    ["apps/desktop/src/renderer/src/lib/desktop-api.ts", 3, 0, true],
+    ["apps/desktop/src/shared/ipc.ts", 1, 0, true],
+    ["packages/shared/src/research-harness.ts", 14, 0, false]
+   ]
+  },
+  {
+   "id": "N4-synth-security-as-lint",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["apps/desktop/src/main/acp/acp-mcp-permission.ts", 2, 4, true]
+   ]
+  },
+  {
+   "id": "N5-synth-open-findings",
+   "review": true,
+   "openFindings": 2,
+   "files": []
+  },
+  {
+   "id": "N6-synth-always-human",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    [".github/workflows/desktop-ci.yml", 1, 1, false],
+    ["AGENTS.md", 1, 0, false]
+   ]
+  },
+  {
+   "id": "N7-synth-rebase-hides-feature",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["apps/desktop/e2e/factory-board-load.spec.ts", 5, 0, false],
+    ["apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", 5, 2, false],
+    ["apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx", 5, 0, false]
+   ]
+  },
+  {
+   "id": "N8-synth-migration-delete",
+   "review": true,
+   "openFindings": 0,
+   "files": [
+    ["packages/sqlite-storage/src/migrations/v90-agent-notice-history.ts", 10, 0, false],
+    ["packages/sqlite-storage/src/migrations/index.ts", 1, 0, false],
+    ["apps/desktop/src/main/__tests__/shared-sqlite-foundation.test.ts", 1, 1, false]
+   ]
+  },
+  {
+   "id": "N9-real-5013-prereview",
+   "review": false,
+   "openFindings": 0,
+   "files": []
+  }
+ ]
+}

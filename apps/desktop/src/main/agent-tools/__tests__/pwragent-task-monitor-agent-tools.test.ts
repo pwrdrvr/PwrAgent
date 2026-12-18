@@ -53,10 +53,32 @@ describe("PwrAgent task monitor agent tools", () => {
     // OpenAI Decisions tools, 102 with original attachment listing and export,
     // 104 with decisions_batch_results and decisions_batch_cancel,
     // 105 with schedule_follow_up, 106 with agent_memory, 107 with list_stacks, 110 with local stack operations.
-    // 111 with publish_stack_layer.
-    expect(dynamicTools).toHaveLength(111);
+    // 111 with publish_stack_layer, 112 with notify_operator, 113 with create_pull_request_stack,
+    // 115 with list_thread_terminals and read_terminal_output,
+    // 124 with the nine Factory tools,
+    // 125 with bulk mutate_threads,
+    // 126 with review_factory_pr,
+    // 127 with manage_thread_reactions,
+    // 128 with detach_thread_pull_request,
+    // 132 with the four GitHub pull request artifact tools.
+    expect(dynamicTools).toHaveLength(132);
     for (const name of [
       "agent_memory",
+      "detach_thread_pull_request",
+      "manage_thread_reactions",
+      "mutate_threads",
+      "list_thread_terminals",
+      "read_terminal_output",
+      "read_factory_project_setup",
+      "configure_factory_project_workflow",
+      "read_factory_state",
+      "read_factory_pr_evidence",
+      "focus_factory_item",
+      "assess_factory_pr",
+      "prepare_factory_pr",
+      "review_factory_pr",
+      "merge_factory_pr",
+      "schedule_factory_merge_after_ready",
       "scan_thread_maintenance",
       "apply_thread_maintenance",
       "open_thread_maintenance",
@@ -67,6 +89,7 @@ describe("PwrAgent task monitor agent tools", () => {
       "apply_stack_operation",
       "manage_stack_operation",
       "publish_stack_layer",
+      "create_pull_request_stack",
     ]) {
       expect(dynamicTools.map((tool) => tool.name)).toContain(name);
       expect(mcpTools.map((tool) => tool.name)).toContain(name);

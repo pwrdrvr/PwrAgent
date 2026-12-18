@@ -85,7 +85,7 @@ export function buildPwrAgentStarMapToolDefinitions(
       }
       const response = await handler({
         operation,
-        context: { caller: { backend: context.backend, threadId: context.threadId } },
+        context: { caller: { backend: context.backend, threadId: context.threadId, turnId: context.turnId } },
         args: parsed.args,
       } as PwrAgentStarMapRequest);
       return starMapResponseToAgentToolResult(response);
@@ -105,7 +105,7 @@ function descriptionForOperation(
         "Focus the operator's PwrAgent window on a thread, only when the user asks to open, show, or go to it.",
         "It raises the window and replaces the thread the user is working in.",
         "It does not read a thread or make one available to you: use read_thread, get_thread_status, or search_threads.",
-        "Voice manager only. Pass instanceId for a peer's thread.",
+        "Active Director voice turns only. Pass instanceId for a peer's thread.",
       ].join(" ");
     case "read_star_map_view":
       return [
@@ -160,10 +160,9 @@ function descriptionForOperation(
       ].join(" ");
     case "read_operator_focus":
       return [
-        "Read the operator's main-window selection to resolve \"this thread\".",
-        "Returns view, lens, selected backend/threadId/title and instanceId/instanceLabel for a peer.",
-        "A new-thread launchpad reports projectKey, peer instanceId and composer settings instead.",
-        "Selection can change between calls. Fails if no main window has published focus.",
+        "Read the selection in the last focused local main or Factory window. In Factory, mode identifies the view and focusedPr or focusedTodoId identifies the item.",
+        "Threads include lens, backend, threadId, title and peer identity. Launchpads include projectKey and composer settings.",
+        "msSinceLastPublish (ageMs) measures time since publication. An idle selection stays current. Read again for each question. Fails if focus is unavailable.",
       ].join(" ");
   }
 }

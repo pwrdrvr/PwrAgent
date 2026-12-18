@@ -32,6 +32,8 @@ function isLoopbackHost(hostname: string): boolean {
     normalized === "localhost"
     || normalized.endsWith(".localhost")
     || normalized === "127.0.0.1"
+    // `URL.hostname` keeps the brackets on an IPv6 literal.
+    || normalized === "[::1]"
     || normalized === "::1"
   );
 }

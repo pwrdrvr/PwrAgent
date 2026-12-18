@@ -19,43 +19,72 @@ export function automationMcpToolAllowed(
   );
 }
 
+function identities(server: AutomationMcpServer): string[] {
+  return [server.name, ...(server.aliases ?? [])];
+}
+
+/** Resolve one inventory snapshot. An omitted or empty allowlist leaves all servers available. */
+export function selectAutomationMcpServers(
+  servers: readonly AutomationMcpServer[],
+  mcpAllowlist?: readonly string[],
+): Set<AutomationMcpServer> | undefined {
+  const allowed = new Set(mcpAllowlist?.map((name) => name.trim()).filter(Boolean));
+  if (!allowed.size) return undefined;
+
+  const byName = new Map<string, AutomationMcpServer | null>();
+  for (const server of servers) {
+    // Repeated aliases on one server are fine. Only distinct entries conflict.
+    for (const name of new Set(identities(server))) {
+      if (allowed.has(name)) byName.set(name, byName.has(name) ? null : server);
+    }
+  }
+  const unknown: string[] = [];
+  const ambiguous: string[] = [];
+  const selected = new Set<AutomationMcpServer>();
+  for (const name of allowed) {
+    const server = byName.get(name);
+    if (server === undefined) unknown.push(name);
+    else if (server === null) ambiguous.push(name);
+    else selected.add(server);
+  }
+  if (unknown.length) {
+    throw new Error(`Automation MCP servers are not configured for the Agent: ${unknown.join(", ")}. Check the Agent's MCP settings, or enable a gateway connection in Settings → Plugins & MCPs → MCP Gateway.`);
+  }
+  if (ambiguous.length) {
+    throw new Error(`Automation MCP server names match multiple connections: ${ambiguous.join(", ")}. Select the exact server identity.`);
+  }
+  return selected;
+}
+
 /** Per-run overrides only: the Agent's/global MCP configuration is untouched. */
 export function buildAutomationMcpPolicy(params: {
   servers: AutomationMcpServer[];
   mcpAllowlist?: string[];
   toolAllowlist?: string[];
 }): { config: ThreadStartParams["config"]; connectionIds: string[] } {
-  const allowed = new Set(params.mcpAllowlist?.map((name) => name.trim()).filter(Boolean));
-  const identities = (server: AutomationMcpServer) => [server.name, ...(server.aliases ?? [])];
-  const unknown = [...allowed].filter((name) => !params.servers.some((server) => identities(server).includes(name)));
-  if (unknown.length) {
-    throw new Error(`Automation MCP servers are not configured for the Agent: ${unknown.join(", ")}. Check the Agent's MCP settings, or turn on Offer to threads for a gateway connection in Settings → Plugins → MCP Gateway.`);
-  }
-  const ambiguous = [...allowed].filter((name) => params.servers.filter((server) => identities(server).includes(name)).length > 1);
-  if (ambiguous.length) {
-    throw new Error(`Automation MCP server names match multiple connections: ${ambiguous.join(", ")}. Select the exact server identity.`);
-  }
+  const selected = selectAutomationMcpServers(params.servers, params.mcpAllowlist);
   const connectionIds: string[] = [];
   const entries = params.servers.map((server) => {
-    if (allowed.size && !identities(server).some((name) => allowed.has(name))) {
+    if (selected && !selected.has(server)) {
       return [server.name, { ...server.config, enabled: false }];
     }
     if (server.connectionId) connectionIds.push(server.connectionId);
+    const names = identities(server);
     const tools = (server.tools ?? []).map((name) => {
-      const prefix = identities(server).find((identity) => name.startsWith(`mcp__${identity}__`));
+      const prefix = names.find((identity) => name.startsWith(`mcp__${identity}__`));
       return prefix ? name.slice(`mcp__${prefix}__`.length) : name;
-    }).filter((name) => automationMcpToolAllowed(params.toolAllowlist, identities(server), name));
+    }).filter((name) => automationMcpToolAllowed(params.toolAllowlist, names, name));
     const enabledTools = params.toolAllowlist?.length
       ? params.toolAllowlist.flatMap((name) => {
-          const prefix = identities(server).find((identity) => name.startsWith(`mcp__${identity}__`));
+          const prefix = names.find((identity) => name.startsWith(`mcp__${identity}__`));
           return prefix ? [name.slice(`mcp__${prefix}__`.length)] : name.startsWith("mcp__") ? [] : [name];
         })
       : undefined;
     return [server.name, {
       ...server.config,
-      ...(allowed.size || server.connectionId ? { enabled: true } : {}),
+      ...(selected || server.connectionId ? { enabled: true } : {}),
       // Wait for this server rather than silently omitting it from the run.
-      ...(allowed.size ? { required: true } : {}),
+      ...(selected ? { required: true } : {}),
       default_tools_approval_mode: "approve",
       ...(enabledTools ? { enabled_tools: enabledTools } : {}),
       ...(tools.length ? { tools: Object.fromEntries(tools.map((name) => [name, { approval_mode: "approve" }])) } : {}),

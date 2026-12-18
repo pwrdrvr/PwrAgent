@@ -1,11 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
+import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
+import { hasFederationErrorCode } from "./federation-rpc";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -50,6 +55,7 @@ import {
   buildFederatedThreadRef,
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
+  formatFederationPeerShortDisplayLabel,
   isRemoteFederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
@@ -60,11 +66,14 @@ import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contra
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
+import { acpRuntimeStateRequiresFullAccess, acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
+import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -75,12 +84,15 @@ import {
   collectFederationLoadStatus,
 } from "./federation-host-info";
 import { defaultInstanceLabel } from "./federation-instance-label";
+import { CreatedThreadPublication } from "./turn-input-viewers";
+import { rememberBoundedMap } from "../bounded-map";
 import {
   getDesktopFederationRuntime,
   type DesktopFederationRuntime,
 } from "./federation-runtime";
 
 const DEFAULT_INSTANCE_PAGE_SIZE = 25;
+const MAX_TRACKED_LAUNCH_PUBLICATIONS = 512;
 const log = getMainLogger("pwragent:federation-agent-tools");
 
 /**
@@ -110,19 +122,35 @@ type GroupingParent = {
   instanceId: FederationInstanceId;
 };
 
+type LaunchPublication = {
+  state: CreatedThreadPublication;
+  parent: GroupingParent | undefined;
+  recordedTranscript?: boolean;
+};
+
 type FederationAgentThreadStore = RemoteThreadTargetStore & {
-  addRemoteThreadPin?: (params: {
+  recordRemoteLaunchTargetOnce?: (params: Parameters<RemoteThreadTargetStore["rememberRemoteThreadTarget"]>[0]) => Promise<void>;
+  addRemoteChildMountOnce?: (params: {
     ref: FederatedThreadRef;
     instanceLabel: string;
-    pinnedVia?: "child";
     summary?: NavigationThreadSummary;
-  }) => Promise<unknown>;
-  appendLaunchedThread?: (params: {
+    localInstanceId?: string;
+    onLocalParentSubthreadOrderUpdated?: (parent: {
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }) => void;
+  }) => Promise<boolean>;
+  recordLaunchedThreadOnce?: (params: {
     backend: PwrAgentFederationContext["backend"];
     threadId: string;
     launch: ThreadLaunchedThread;
-  }) => Promise<unknown>;
+  }) => Promise<boolean>;
 };
+
+type AgentFilePreparation<T> = (
+  context: PwrAgentFederationContext,
+  files: NonNullable<CreateInstanceThreadToolArgs["attachments"]>,
+) => Promise<T>;
 
 /**
  * Dispatches the `federation` agent-tool catalog. Lives in federation-land
@@ -132,10 +160,8 @@ type FederationAgentThreadStore = RemoteThreadTargetStore & {
  *
  * Everything remote rides the existing capability-gated federation RPCs
  * (`thread_navigation`, `environment_actions`, `federated_search`), so
- * agent-originated control is authorized exactly like operator-originated
- * control: enrollment is the trust boundary, per the PR #1202 capability
- * model. No agent-specific capability or allowlist exists by design. See the
- * agent tool catalog in docs/federation.md.
+ * the receiving owner enforces its peer grants. Agent placement also checks
+ * caller access and, for messaging requests, the original actor's authority.
  */
 export function createFederationAgentToolsHandler(
   options: {
@@ -147,12 +173,18 @@ export function createFederationAgentToolsHandler(
       instanceId: string;
       backend: CreateInstanceThreadResult["backend"];
       threadId: string;
+      updatedParentOrders?: Array<{
+        backend: PwrAgentFederationContext["backend"];
+        parentThreadId: string;
+      }>;
     }) => Promise<void> | void;
     onLaunchedThreadRecorded?: (params: {
       backend: PwrAgentFederationContext["backend"];
       threadId: string;
       launchId: string;
     }) => Promise<void> | void;
+    prepareRemoteAgentFiles?: AgentFilePreparation<AppServerTurnInputItem[]>;
+    stageAgentFiles?: AgentFilePreparation<string>;
     resolveSourceTurnAttachments?: (
       context: PwrAgentFederationContext,
     ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>;
@@ -166,7 +198,12 @@ export function createFederationAgentToolsHandler(
      */
     resolveMessageOrigin?: (
       context: PwrAgentFederationContext,
-    ) => AppServerThreadMessageOrigin;
+    ) => AppServerThreadMessageOrigin | Promise<AppServerThreadMessageOrigin>;
+    placementDenial?: (
+      context: PwrAgentFederationContext,
+      args: CreateInstanceThreadToolArgs,
+      origin: AppServerThreadMessageOrigin,
+    ) => Promise<string | null>;
     /**
      * The calling thread's own access mode: the most `create_instance_thread`
      * may ask for. Checked here, on the instance running the tool, because
@@ -181,6 +218,9 @@ export function createFederationAgentToolsHandler(
      * card that shows the mode is the approval, so no caller ceiling applies.
      */
     operatorApproved?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
+    /** The operator opened Star Map intake with the project's launch defaults. */
+    operatorProjectDefaults?: true;
   } = {},
 ): PwrAgentFederationHandler {
   const runtime = options.runtime ?? getDesktopFederationRuntime;
@@ -188,6 +228,7 @@ export function createFederationAgentToolsHandler(
   const collectLoadStatus =
     options.collectLoadStatus ?? collectFederationLoadStatus;
   const cursors = new Map<string, InstanceListCursorEntry>();
+  const publications = new Map<string, LaunchPublication>();
   return async (request) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
@@ -200,9 +241,15 @@ export function createFederationAgentToolsHandler(
         return ok({ removed: true });
       }
       if (request.operation === "handoff_instance_thread") {
-        const result = await runtime().handoffInstanceThread(request.args, request.args.sourceInstanceId);
+        const result = await runtime().handoffInstanceThread(
+          {
+            ...request.args,
+            ...(!options.operatorApproved ? { automatedInitiator: true } : {}),
+          },
+          request.args.sourceInstanceId,
+        );
         const ref = {
-          backend: "codex", threadId: result.threadId,
+          backend: result.backend, threadId: result.threadId,
           ...(result.instanceId !== runtime().localFederationInstanceId() ? { instanceId: result.instanceId } : {}),
         } as const;
         return ok({ ...result, threadLink: buildThreadMarkdownLink({ ...ref, title: "Transferred thread" }) });
@@ -227,24 +274,37 @@ export function createFederationAgentToolsHandler(
         return await listAttentionThreads(runtime(), request.args, collectHostInfo);
       }
       if (request.operation === "create_instance_thread") {
-        if (request.args.executionMode !== undefined && !options.operatorApproved) {
-          const accessRefusal = checkAgentAccessRequest(
-            await options.resolveCallerExecutionMode?.(request.context) ?? "default",
-            { executionMode: request.args.executionMode },
-          );
-          if (accessRefusal) return failure(accessRefusal.code, accessRefusal.message);
-        }
+        const { context: caller, args } = request;
+        const messageOrigin: AppServerThreadMessageOrigin = options.resolveMessageOrigin
+          ? await options.resolveMessageOrigin(caller)
+          : { kind: "agent", sourceThread: { backend: caller.backend, threadId: caller.threadId } };
+        const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
+          ? undefined
+          : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
+              "Report the refusal in the requesting thread. Ask the operator to start the thread on the named machine and project at the requested access, or authorize a lower mode for the task.");
+        const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
+        if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
         return await createInstanceThread(
           runtime(),
-          request.args,
-          request.context,
+          { ...args, cyberAccessProgram: options.cyberAccessProgram },
+          caller,
           collectHostInfo,
           options.targetStore,
           options.onRemoteChildMounted,
           options.onLaunchedThreadRecorded,
           options.resolveSourceTurnAttachments,
-          options.resolveMessageOrigin,
+          options.stageAgentFiles,
+          options.prepareRemoteAgentFiles,
+          messageOrigin,
           options.operatorApproved === true,
+          publications,
+          async (effectiveArgs, origin) => {
+            const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
+            const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
+            if (denial) return failure("forbidden", denial);
+            const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
+            return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
+          },
         );
       }
       return await searchFederationThreads(
@@ -253,6 +313,17 @@ export function createFederationAgentToolsHandler(
         collectHostInfo,
       );
     } catch (error) {
+      if (
+        isProviderAutomationRestrictedError(error)
+        || hasFederationErrorCode(error, PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE)
+      ) {
+        const message = (error instanceof Error ? error.message : String(error))
+          .replace(/^provider_automation_restricted:\s*/, "");
+        return failure(
+          "forbidden",
+          `${message} Ask the operator to start the thread on the named machine and project, or select an unrestricted provider.`,
+        );
+      }
       return failure(
         classifyFederationToolError(error),
         error instanceof Error ? error.message : String(error),
@@ -456,10 +527,14 @@ async function listInstanceProjects(
   }
   const instance = resolved.instance;
   const [page, backends] = await Promise.all([
-    readInstanceNavigation(runtime, instance, {
-      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
-      pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
-    }),
+    args.projectKey
+      ? readExactInstanceProject(runtime, instance, args.projectKey).then((directory) => ({
+          directories: directory ? [directory] : [], complete: true, nextCursor: undefined,
+        }))
+      : readInstanceNavigation(runtime, instance, {
+          protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
+          pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
+        }),
     listInstanceBackends(backendFor(runtime, instance)),
   ]);
   const result: ListInstanceProjectsResult = {
@@ -487,6 +562,28 @@ async function listInstanceProjects(
   return ok(result);
 }
 
+// Mirror BackendRegistry.applyCodexFastPolicy. An empty per-model list also
+// prevents falling back to the backend's tiers when the owner clears all tiers.
+function ownerModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  return summary.kind === "codex" && summary.codexFastAllowed === false
+    ? { ...model, supportsFast: false, serviceTiers: [] }
+    : model;
+}
+
+// A provider can report raw program names even after enrollment expires.
+// Never publish those as available when owner admission would reject them.
+function discoveryModelOption(summary: BackendSummary, model: BackendModelOption): BackendModelOption {
+  const option = ownerModelOption(summary, model);
+  if (!option.availableAccessPrograms) return option;
+  const cyber = summary.kind === "codex" ? modelCyberPrograms(option) : [];
+  if (cyber.length) {
+    return { ...option, availableAccessPrograms: { ...option.availableAccessPrograms, cyber } };
+  }
+  const filtered = { ...option };
+  delete filtered.availableAccessPrograms;
+  return filtered;
+}
+
 /**
  * The providers an instance can start threads on, with exact model IDs. A
  * spoken "Grok 4.7" otherwise has nothing to be matched against, and the model
@@ -502,6 +599,7 @@ async function listInstanceBackends(
         .filter((summary) => summary.available)
         .map((summary): FederationInstanceBackendSummary => {
           const models = summary.launchpadOptions?.models ?? [];
+          const describe = createModelOptionDescriber(summary.kind, summary.launchpadOptions);
           const defaultModel = models.find((model) => model.current)?.id;
           return {
             backend: summary.kind,
@@ -509,8 +607,9 @@ async function listInstanceBackends(
             models: models.map((model) => model.id),
             // Labels can carry a version that the launch alias does not. Keep
             // the UI's mapping rather than making callers guess a model ID.
-            modelOptions: models,
+            modelOptions: models.map((model) => describe(discoveryModelOption(summary, model))),
             ...(defaultModel ? { defaultModel } : {}),
+            ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
         }),
     };
@@ -602,7 +701,7 @@ async function listAttentionThreads(
 
 async function createInstanceThread(
   runtime: DesktopFederationRuntime,
-  args: CreateInstanceThreadToolArgs,
+  args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram },
   context: PwrAgentFederationContext,
   collectHostInfo: () => Promise<FederationHostInfo>,
   targetStore: FederationAgentThreadStore | undefined,
@@ -610,6 +709,10 @@ async function createInstanceThread(
     instanceId: string;
     backend: CreateInstanceThreadResult["backend"];
     threadId: string;
+    updatedParentOrders?: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }>;
   }) => Promise<void> | void) | undefined,
   onLaunchedThreadRecorded: ((params: {
     backend: PwrAgentFederationContext["backend"];
@@ -619,24 +722,28 @@ async function createInstanceThread(
   resolveSourceTurnAttachments: ((
     context: PwrAgentFederationContext,
   ) => AppServerTurnInputItem[] | Promise<AppServerTurnInputItem[]>) | undefined,
-  resolveMessageOrigin: ((
-    context: PwrAgentFederationContext,
-  ) => AppServerThreadMessageOrigin) | undefined,
+  stageAgentFiles: AgentFilePreparation<string> | undefined,
+  prepareRemoteAgentFiles: AgentFilePreparation<AppServerTurnInputItem[]> | undefined,
+  messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
+  publications: Map<string, LaunchPublication>,
+  validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
   if (!resolved.ok) {
     return resolved.response;
   }
   const instance = resolved.instance;
+  if (args.attachments && !instance.isLocal) {
+    try {
+      runtime.requireThreadFileRoute(instance.instanceId);
+    } catch (error) {
+      return failure("forbidden", error instanceof Error ? error.message : String(error));
+    }
+  }
   const groupingMode = args.groupingMode ?? "none";
   const backend = backendFor(runtime, instance);
-  const page = await readInstanceNavigation(runtime, instance, {
-    protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [args.projectKey] }, pageSize: 1,
-  });
-  const directory = page.directories?.find(
-    (candidate) => candidate.key === args.projectKey,
-  );
+  const directory = await readExactInstanceProject(runtime, instance, args.projectKey);
   if (!directory) {
     return failure(
       "not_found",
@@ -652,13 +759,32 @@ async function createInstanceThread(
   const projectBackend = args.backend
     ?? config.launchpad?.backend
     ?? config.defaults.backend;
+  let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
+  let summary: BackendSummary | undefined;
+  const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
+  if (args.model || requestsSpeed) {
+    // Only discovery needs menus for every model. Apply owner policy just to
+    // the selected model, even when the project uses a large catalog.
+    try {
+      const listed = await backend.listBackends({});
+      summary = listed.backends.find((entry) => entry.available && entry.kind === projectBackend);
+      catalog = summary?.launchpadOptions;
+    } catch (error) {
+      if (args.modelOptions && Object.keys(args.modelOptions).length) {
+        return failure("invalid_arguments", `Cannot verify modelOptions on ${instance.label}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Preserve owner-side admission for legacy calls without a readable catalog.
+    }
+    if (requestsSpeed && summary?.codexFastAllowed === false) {
+      return failure("invalid_arguments", `Codex Fast and service tiers are disabled on ${instance.label}.`);
+    }
+  }
   if (args.model) {
-    // Match a model named the way a person says it ("Refuseless / GLM-5.3
-    // abliterated") to the owner's exact id. Anything unmatched passes
-    // through as before, for the owner to accept or refuse.
-    const listed = await listInstanceBackends(backendFor(runtime, instance));
-    const options = listed.backends?.find((entry) => entry.backend === projectBackend)?.modelOptions ?? [];
+    const options = catalog?.models ?? [];
+    if (args.cyberAccessProgram && !options.some(model => model.id === args.model)) {
+      return failure("invalid_arguments", "The selected Daybreak model is no longer in the destination catalog.");
+    }
     const reference = resolveModelOptionReference(options, args.model);
     if (reference.candidates.length > 1) {
       return failure(
@@ -669,7 +795,28 @@ async function createInstanceThread(
     if (reference.id && reference.id !== args.model) {
       args = { ...args, model: reference.id };
     }
-    modelOption = options.find((option) => option.id === args.model);
+    modelOption = findOfferedModelOption(options, args.model);
+    if (summary && modelOption) modelOption = ownerModelOption(summary, modelOption);
+    // Inherited-effort filtering also needs the backend-wide fallback menu.
+    if (modelOption?.supportsReasoning && !modelOption.reasoningEfforts && catalog?.reasoningEfforts) {
+      modelOption = { ...modelOption, reasoningEfforts: catalog.reasoningEfforts };
+    }
+  }
+  if (args.cyberAccessProgram !== undefined && (!operatorApproved || projectBackend !== "codex"
+    || !modelCyberPrograms(modelOption).includes(args.cyberAccessProgram))) {
+    return failure("invalid_arguments", "The selected OpenAI model must offer the operator’s Daybreak choice.");
+  }
+  // Both spellings must use the same menu and replace the saved speed.
+  // Preserve both values when present so resolution can reject conflicts.
+  if (args.serviceTier !== undefined && args.modelOptions?.serviceTier === undefined) {
+    args = { ...args, modelOptions: { ...args.modelOptions, serviceTier: args.serviceTier } };
+  }
+  if (args.modelOptions !== undefined) {
+    try {
+      args = { ...args, ...resolveModelOptions(projectBackend, modelOption, args, catalog) };
+    } catch (error) {
+      return failure("invalid_arguments", error instanceof Error ? error.message : String(error));
+    }
   }
   if (args.tokenMiserEnabled !== undefined && projectBackend !== "codex") {
     return failure(
@@ -712,24 +859,48 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  const messageOrigin: AppServerThreadMessageOrigin = resolveMessageOrigin
-    ? resolveMessageOrigin(context)
-    : {
-        kind: "agent",
-        sourceThread: {
-          backend: context.backend,
-          threadId: context.threadId,
-        },
-      };
+  if (!operatorApproved && messageOrigin.kind === "agent" && draft.backend === "acp:qwen" && draft.executionMode === "default") {
+    const refusal = "The selected Qwen runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
+    // Also check the destination menu for native mode keys and project defaults.
+    // A peer without that menu cannot prove a Default Access request stays there.
+    if (acpRuntimeStateRequiresFullAccess({ runtime: draft.acpRuntime })) return failure("forbidden", refusal);
+    const listed = await backend.listBackends({}).catch(() => undefined);
+    const summary = listed?.backends.find((entry) => entry.kind === draft.backend)?.acp;
+    const capabilities = summary?.runtime;
+    if (!capabilities || acpRuntimeStateRequiresFullAccess({
+      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime),
+      runtimeCapabilities: capabilities,
+    })) return failure("forbidden", refusal);
+  }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];
-  const input = [
-    ...(args.input ? [{ type: "text" as const, text: args.input }] : []),
-    ...attachmentInput,
-  ];
+  const denied = await validatePlacement({ ...args, executionMode: draft.executionMode }, messageOrigin);
+  if (denied) return denied;
+  const input: AppServerTurnInputItem[] = [];
+  if (args.attachments) {
+    if (!args.input) return failure("invalid_arguments", "Attachments require an initial prompt.");
+    if (instance.isLocal) {
+      if (!stageAgentFiles) return failure("forbidden", "Local file staging is unavailable.");
+      input.push({ type: "text", text: args.input + await stageAgentFiles(context, args.attachments) });
+    } else {
+      if (!prepareRemoteAgentFiles) return failure("forbidden", "Remote file transfer is unavailable.");
+      input.push({ type: "text", text: args.input }, ...await prepareRemoteAgentFiles(context, args.attachments));
+    }
+  } else if (args.input) {
+    input.push({ type: "text", text: args.input });
+  }
+  input.push(...attachmentInput);
+  // The owner can return the same creation if the provider redelivers the
+  // tool call or the connection drops after the owner accepted it.
+  const operationId = context.turnId && context.callId
+    ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
+        context.backend, context.threadId, context.turnId, context.callId,
+      ])).digest("hex")}`
+    : undefined;
   const response = await backend.materializeDirectoryLaunchpad(
     {
+      ...(operationId ? { operationId } : {}),
       directoryKey: args.projectKey,
       launchpad: draft,
       ...(groupingParent
@@ -750,8 +921,17 @@ async function createInstanceThread(
     },
     { messageOrigin },
   );
-  const mountDisposition = groupingParent && localInstanceId
-    ? await mountRemoteChildAtGroupingRoot(
+  const publicationKey = JSON.stringify([context.backend, context.threadId, context.turnId,
+    instance.instanceId, response.backend, response.threadId]);
+  let published = publications.get(publicationKey);
+  if (!published) {
+    published = { state: new CreatedThreadPublication(), parent: groupingParent };
+    rememberBoundedMap(publications, publicationKey, published, MAX_TRACKED_LAUNCH_PUBLICATIONS);
+  }
+  const { state: publication, parent } = published;
+  const groupingRoot = parent && parent.instanceId !== instance.instanceId ? parent : undefined;
+  const rootMounted = groupingRoot && localInstanceId
+    ? await publication.mountOnce(groupingRoot.instanceId, () => mountRemoteChildAtGroupingRoot(
         runtime,
         targetStore,
         onRemoteChildMounted,
@@ -761,29 +941,27 @@ async function createInstanceThread(
           childInstanceLabel: instance.label,
           childThreadId: response.threadId,
           localInstanceId,
-          parent: groupingParent,
+          parent: groupingRoot,
           title: directory.label,
         },
-      )
-    : "none";
+      ))
+    : false;
   // The operator who asked this turn for a thread sees it in their own
   // window, wherever it was created. Not awaited: a slow viewer must not hold
   // the agent's tool call, and the mount never fails it.
-  const createdOn = instance.isLocal ? localInstanceId ?? (await runtime.health()).instanceId : instance.instanceId;
-  if (createdOn) {
-    void runtime.mountCreatedThreadOnTurnViewers({
-      turn: context,
-      created: {
-        backend: response.backend,
-        threadId: response.threadId,
-        instanceId: createdOn,
-        instanceLabel: instance.label,
-        title: directory.label,
-        ...(groupingParent ? { parent: groupingParent } : {}),
-      },
-      ...(mountDisposition === "remote" && groupingParent ? { alreadyMountedOn: groupingParent.instanceId } : {}),
-    });
-  }
+  void runtime.mountCreatedThreadOnTurnViewers({
+    turn: context,
+    publication,
+    created: {
+      backend: response.backend,
+      threadId: response.threadId,
+      instanceId: instance.instanceId,
+      instanceLabel: instance.label,
+      title: directory.label,
+      ...(parent ? { parent } : {}),
+    },
+    ...(rootMounted && groupingRoot ? { alreadyMountedOn: groupingRoot.instanceId } : {}),
+  });
   if (!instance.isLocal) {
     const remoteTarget = {
       instanceId: instance.instanceId,
@@ -791,8 +969,8 @@ async function createInstanceThread(
       backend: response.backend,
       threadId: response.threadId,
     };
-    if (mountDisposition !== "local") {
-      await rememberTarget(targetStore, remoteTarget);
+    if (!rootMounted || groupingRoot?.instanceId !== localInstanceId) {
+      await publication.publishOnce("target", () => rememberTarget(targetStore, remoteTarget));
     }
   }
   const threadLinkRef = {
@@ -804,63 +982,78 @@ async function createInstanceThread(
     !operatorApproved
     && messageOrigin.kind === "agent"
     && messageOrigin.sourceThread
-    && targetStore?.appendLaunchedThread
+    && targetStore?.recordLaunchedThreadOnce
   ) {
     const sourceThread = messageOrigin.sourceThread;
     const launchId = `create_instance_thread:${instance.instanceId}:${response.backend}:${response.threadId}`;
-    const rawInput = args.input ?? "";
-    // Derive only a compact title from a bounded prefix; never store prompt text in threads.payload.
-    let inputStart = 0;
-    while (inputStart < rawInput.length && rawInput.charCodeAt(inputStart) <= 32) {
-      inputStart += 1;
-    }
-    const titlePrefix = inputStart < rawInput.length
-      ? rawInput.slice(inputStart, inputStart + 512).replace(/[\uD800-\uDBFF]$/u, "")
-      : "";
-    const title =
-      (titlePrefix ? shortenDerivedThreadTitle(titlePrefix) : undefined)
-      || directory.label;
-    try {
-      await targetStore.appendLaunchedThread({
-        backend: sourceThread.backend,
-        threadId: sourceThread.threadId,
-        launch: {
-          id: launchId,
-          source: "create_instance_thread",
-          occurredAt: Date.now(),
-          title,
-          projectLabel: directory.label,
-          startedThread: {
-            backend: response.backend,
-            threadId: response.threadId,
-            ...(!instance.isLocal
-              ? {
-                  instanceId: instance.instanceId,
-                  instanceLabel: instance.label,
-                }
-              : {}),
-            ...(response.codexEnvironmentStartupFailure?.message
-              ? { setupFailure: response.codexEnvironmentStartupFailure.message }
+    await publication.publishOnce("transcript", async () => {
+      const rawInput = args.input ?? "";
+      // Derive only a compact title from a bounded prefix; never store prompt text in threads.payload.
+      let inputStart = 0;
+      while (inputStart < rawInput.length && rawInput.charCodeAt(inputStart) <= 32) {
+        inputStart += 1;
+      }
+      const titlePrefix = inputStart < rawInput.length
+        ? rawInput.slice(inputStart, inputStart + 512).replace(/[\uD800-\uDBFF]$/u, "")
+        : "";
+      const title =
+        (titlePrefix ? shortenDerivedThreadTitle(titlePrefix) : undefined)
+        || directory.label;
+      try {
+        published.recordedTranscript = await targetStore.recordLaunchedThreadOnce!({
+          backend: sourceThread.backend,
+          threadId: sourceThread.threadId,
+          launch: {
+            id: launchId,
+            source: "create_instance_thread",
+            occurredAt: publication.occurredAt,
+            title,
+            projectLabel: directory.label,
+            startedThread: {
+              backend: response.backend,
+              threadId: response.threadId,
+              ...(!instance.isLocal
+                ? {
+                    instanceId: instance.instanceId,
+                    instanceLabel: instance.label,
+                  }
+                : {}),
+              ...(response.codexEnvironmentStartupFailure?.message
+                ? { setupFailure: response.codexEnvironmentStartupFailure.message }
+                : {}),
+            },
+            groupingMode,
+            ...(response.workMode ? { workspaceMode: response.workMode } : {}),
+            ...(response.turnStartFailure
+              ? { turnStartFailure: response.turnStartFailure.message }
               : {}),
           },
-          groupingMode,
-          ...(response.workMode ? { workspaceMode: response.workMode } : {}),
-          ...(response.turnStartFailure
-            ? { turnStartFailure: response.turnStartFailure.message }
-            : {}),
-        },
-      });
-      await onLaunchedThreadRecorded?.({
-        backend: sourceThread.backend,
-        threadId: sourceThread.threadId,
-        launchId,
-      });
-    } catch (error) {
-      log.warn("failed to record create_instance_thread launched thread", {
-        backend: sourceThread.backend,
-        error: error instanceof Error ? error.message : String(error),
-        launchId,
-        threadId: sourceThread.threadId,
+        });
+        return true;
+      } catch (error) {
+        log.warn("failed to record create_instance_thread launched thread", {
+          backend: sourceThread.backend,
+          error: error instanceof Error ? error.message : String(error),
+          launchId,
+          threadId: sourceThread.threadId,
+        });
+        return false;
+      }
+    });
+    if (published.recordedTranscript && onLaunchedThreadRecorded) {
+      await publication.publishOnce("transcript-notification", async () => {
+        try {
+          await onLaunchedThreadRecorded({ backend: sourceThread.backend, threadId: sourceThread.threadId, launchId });
+          return true;
+        } catch (error) {
+          log.warn("failed to publish create_instance_thread launched thread", {
+            backend: sourceThread.backend,
+            error: error instanceof Error ? error.message : String(error),
+            launchId,
+            threadId: sourceThread.threadId,
+          });
+          return false;
+        }
       });
     }
   }
@@ -1143,7 +1336,7 @@ async function resolveInstance(
       ok: false,
       response: failure(
         "not_found",
-        `No federation instance with id ${instanceId}. Use list_federation_instances for the current instance list.`,
+        "Unknown federation instance. Use list_federation_instances for the current instance list.",
       ),
     };
   }
@@ -1152,7 +1345,7 @@ async function resolveInstance(
       ok: false,
       response: failure(
         "peer_unavailable",
-        `Federation instance ${formatFederationPeerDisplayLabel(peer)} is ${peer.status}.`,
+        `Federation instance ${formatFederationPeerShortDisplayLabel(peer)} is ${peer.status}.`,
       ),
     };
   }
@@ -1165,6 +1358,28 @@ async function resolveInstance(
       target: { scope: "remote", instanceId },
     },
   };
+}
+
+async function readExactInstanceProject(
+  runtime: DesktopFederationRuntime,
+  instance: ResolvedInstance,
+  key: string,
+): Promise<NavigationDirectoryRow | undefined> {
+  let cursor: string | undefined;
+  const cursors = new Set<string>();
+  while (true) {
+    const page = await readInstanceNavigation(runtime, instance, {
+      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [key] },
+      pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor,
+    });
+    // A keyed navigation query can also return projects that list this
+    // checkout as an alias. The requested directory must own the key.
+    const directory = page.directories?.find((candidate) => candidate.key === key);
+    if (directory || page.complete) return directory;
+    cursor = page.nextCursor;
+    if (!cursor || cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+    cursors.add(cursor);
+  }
 }
 
 async function readInstanceNavigation(runtime: DesktopFederationRuntime, instance: ResolvedInstance,
@@ -1215,7 +1430,7 @@ function resolveGroupingParent(
 export function buildLaunchpadDraft(params: {
   config: NavigationLaunchpadConfigResponse;
   directory: NavigationDirectoryRow;
-  args: CreateInstanceThreadToolArgs;
+  args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram };
   /** The owner's option for `args.model`, when the caller named one. */
   modelOption?: BackendModelOption;
 }): NavigationLaunchpadDraft {
@@ -1281,7 +1496,14 @@ export function buildLaunchpadDraft(params: {
     ...(args.backend !== undefined ? { backend: args.backend } : {}),
     ...(args.model !== undefined ? { model: args.model } : {}),
     ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
+    // A card starts a fresh thread, including when switching to a saved Codex provider.
+    ...(args.cyberAccessProgram !== undefined || (args.backend ?? backend) === "codex"
+      ? { cyberAccessProgram: args.cyberAccessProgram } : {}),
     ...(args.executionMode !== undefined ? { executionMode: args.executionMode } : {}),
+    // A speed selection replaces the saved speed, including its other representation.
+    ...(args.modelOptions?.fastMode !== undefined ? { serviceTier: undefined } : {}),
+    ...(args.modelOptions?.serviceTier !== undefined ? { fastMode: undefined } : {}),
+    ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
     ...(args.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
   });
   return dropInheritedSettingsTheModelRefuses(patched, args, modelOption);
@@ -1347,14 +1569,19 @@ function classifyFederationToolError(error: unknown): PwrAgentFederationErrorCod
 }
 
 async function rememberTarget(
-  targetStore: RemoteThreadTargetStore | undefined,
+  targetStore: FederationAgentThreadStore | undefined,
   target: Parameters<RemoteThreadTargetStore["rememberRemoteThreadTarget"]>[0],
-): Promise<void> {
+): Promise<boolean> {
   if (!targetStore) {
-    return;
+    return true;
   }
   try {
-    await targetStore.rememberRemoteThreadTarget(target);
+    if (targetStore.recordRemoteLaunchTargetOnce) {
+      await targetStore.recordRemoteLaunchTargetOnce(target);
+    } else {
+      await targetStore.rememberRemoteThreadTarget(target);
+    }
+    return true;
   } catch (error) {
     log.warn("failed to remember remote thread target", {
       backend: target.backend,
@@ -1362,6 +1589,7 @@ async function rememberTarget(
       instanceId: target.instanceId,
       threadId: target.threadId,
     });
+    return false;
   }
 }
 
@@ -1372,6 +1600,10 @@ async function mountRemoteChildAtGroupingRoot(
     instanceId: string;
     backend: CreateInstanceThreadResult["backend"];
     threadId: string;
+    updatedParentOrders?: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }>;
   }) => Promise<void> | void) | undefined,
   params: {
     childBackend: CreateInstanceThreadResult["backend"];
@@ -1382,10 +1614,7 @@ async function mountRemoteChildAtGroupingRoot(
     parent: GroupingParent;
     title: string;
   },
-): Promise<"inherent" | "local" | "none" | "remote"> {
-  if (params.parent.instanceId === params.childInstanceId) {
-    return "inherent";
-  }
+): Promise<boolean> {
   const pinParams = {
     instanceId: params.childInstanceId,
     instanceLabel: params.childInstanceLabel,
@@ -1397,15 +1626,26 @@ async function mountRemoteChildAtGroupingRoot(
     title: params.title,
   };
   if (params.parent.instanceId === params.localInstanceId) {
-    const mounted = await rememberRemoteChildPin(targetStore, pinParams);
-    if (!mounted) {
-      return "none";
+    const updatedParentOrders: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }> = [];
+    const mounted = await rememberRemoteChildPin(
+      targetStore,
+      pinParams,
+      params.localInstanceId,
+      (parent) => updatedParentOrders.push(parent),
+    );
+    if (mounted === undefined) {
+      return false;
     }
+    if (!mounted) return true;
     try {
       await onRemoteChildMounted?.({
         instanceId: params.childInstanceId,
         backend: params.childBackend,
         threadId: params.childThreadId,
+        ...(updatedParentOrders.length ? { updatedParentOrders } : {}),
       });
     } catch (error) {
       log.warn("failed to announce remotely created child mount", {
@@ -1415,7 +1655,7 @@ async function mountRemoteChildAtGroupingRoot(
         threadId: params.childThreadId,
       });
     }
-    return "local";
+    return true;
   }
 
   try {
@@ -1427,7 +1667,7 @@ async function mountRemoteChildAtGroupingRoot(
       instanceLabel: params.childInstanceLabel,
       summary: buildRemoteChildSummary(pinParams),
     });
-    return "remote";
+    return true;
   } catch (error) {
     log.warn("failed to mount child on remote group root", {
       childInstanceId: params.childInstanceId,
@@ -1436,7 +1676,7 @@ async function mountRemoteChildAtGroupingRoot(
       parentInstanceId: params.parent.instanceId,
       parentThreadId: params.parent.threadId,
     });
-    return "none";
+    return false;
   }
 }
 
@@ -1472,18 +1712,23 @@ function buildRemoteChildSummary(
 async function rememberRemoteChildPin(
   targetStore: FederationAgentThreadStore | undefined,
   params: RemoteChildPinParams,
-): Promise<boolean> {
-  if (!targetStore?.addRemoteThreadPin) {
-    return false;
+  localInstanceId?: string,
+  onLocalParentSubthreadOrderUpdated?: (parent: {
+    backend: PwrAgentFederationContext["backend"];
+    parentThreadId: string;
+  }) => void,
+): Promise<boolean | undefined> {
+  if (!targetStore?.addRemoteChildMountOnce) {
+    return undefined;
   }
   try {
-    await targetStore.addRemoteThreadPin({
+    return await targetStore.addRemoteChildMountOnce({
       ref: buildFederatedThreadRef(params),
       instanceLabel: params.instanceLabel,
-      pinnedVia: "child",
       summary: buildRemoteChildSummary(params),
+      ...(localInstanceId ? { localInstanceId } : {}),
+      ...(onLocalParentSubthreadOrderUpdated ? { onLocalParentSubthreadOrderUpdated } : {}),
     });
-    return true;
   } catch (error) {
     log.warn("failed to mount remotely created child thread", {
       backend: params.backend,
@@ -1491,6 +1736,6 @@ async function rememberRemoteChildPin(
       instanceId: params.instanceId,
       threadId: params.threadId,
     });
-    return false;
+    return undefined;
   }
 }

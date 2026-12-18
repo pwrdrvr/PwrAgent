@@ -2,6 +2,7 @@ import { getMainLogger } from "../log";
 
 export type GitReadRequest = {
   userAction?: boolean;
+  selected?: boolean;
   caller?: string;
 };
 

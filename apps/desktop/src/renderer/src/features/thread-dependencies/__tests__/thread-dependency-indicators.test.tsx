@@ -75,6 +75,8 @@ describe("summarizeThreadDependencies", () => {
       mergeHeld: false,
       label: "1 of 2",
       tooltip: "Continue after all of:\n✓ Split settings schema has a reviewable PR\n○ Split settings schema is merged",
+      // The thread card's row: the first prerequisite, then how many more.
+      card: { after: true, lead: "Split settings schema", more: 1 },
     });
   });
 
@@ -95,13 +97,33 @@ describe("summarizeThreadDependencies", () => {
     })).toBe("CI repair");
     expect(one({ status: "dispatching" })).toBe("Continuing");
     expect(summarizeThreadDependencies([waiting, { ...waiting, id: "waiting-2", createdAt: 3 }]).get("codex:consumer"))
-      .toMatchObject({ count: 2, label: "2 waiting" });
+      // The card leads with the earliest wait's first prerequisite and counts
+      // the rest across both; the chip's label already counts registrations.
+      .toMatchObject({ count: 2, label: "2 waiting", card: { after: true, lead: "Split settings schema", more: 3 } });
   });
 
   it("says in the tooltip when a registration reminds the operator instead of resuming", () => {
     const tooltip = summarizeThreadDependencies([{ ...waiting, deliver: "operator" }]).get("codex:consumer")!.tooltip;
     expect(tooltip).toBe("Continue after all of:\n✓ Split settings schema has a reviewable PR\n○ Split settings schema is merged\nThen reminds you.");
     expect(summarizeThreadDependencies([waiting]).get("codex:consumer")!.tooltip).not.toContain("reminds you");
+  });
+
+  it("says Waiting on you while a prerequisite is held on the operator, below an uncertain delivery", () => {
+    const condition = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
+    const blocked: ThreadDependency = {
+      ...waiting, id: "blocked", conditions: [condition], holdMerge: true,
+      evidence: [{ condition, state: "waiting", reason: "Waiting to be marked done", observedAt: 2,
+        hold: { note: "Waiting for an operator-started review", blockedOn: "operator", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }],
+    };
+    const quiet: ThreadDependency = { ...blocked, id: "quiet", threadId: "other",
+      evidence: [{ ...blocked.evidence[0]!, hold: { note: "Waiting for CI", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }] };
+    const indicators = summarizeThreadDependencies([blocked, quiet]);
+    // Over Merge held, which only informs.
+    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Waiting on you", alert: false });
+    expect(indicators.get("codex:other")!.label).toBe("Merge held");
+    const withDelivery = summarizeThreadDependencies([blocked,
+      { ...waiting, id: "uncertain", status: "dispatching", error: "Delivery was interrupted", createdAt: 3 }]);
+    expect(withDelivery.get("codex:consumer")!.label).toBe("Check delivery");
   });
 
   it("raises an uncertain delivery over every other state and leaves finished ones out", () => {
@@ -111,7 +133,12 @@ describe("summarizeThreadDependencies", () => {
       { ...waiting, id: "done", threadId: "finished", status: "delivered" },
       { ...waiting, id: "gone", threadId: "cancelled", status: "cancelled" },
     ]);
-    expect(indicators.get("codex:consumer")).toMatchObject({ count: 2, alert: true, label: "Check delivery" });
+    expect(indicators.get("codex:consumer")).toMatchObject({
+      count: 2,
+      alert: true,
+      label: "Check delivery",
+      card: { after: false, lead: "Delivery needs review", more: 0 },
+    });
     expect(indicators.get("codex:consumer")!.tooltip).toBe([
       "2 active waits · 1 need delivery review.\nA continuation may have started, but delivery was not confirmed.",
       "1 × Delivery was interrupted",
@@ -249,7 +276,14 @@ describe("useThreadDependencyIndicators", () => {
 });
 
 describe("sidebar dependency chip", () => {
-  const indicator: ThreadDependencyIndicator = { count: 1, alert: false, label: "1 of 2", tooltip: "Continue after all of:", mergeHeld: false };
+  const indicator: ThreadDependencyIndicator = {
+    count: 1,
+    alert: false,
+    label: "1 of 2",
+    tooltip: "Continue after all of:",
+    mergeHeld: false,
+    card: { after: true, lead: "Producer", more: 1 },
+  };
 
   function renderChips(value: { indicator?: ThreadDependencyIndicator; open?: (thread: NavigationThreadSummary) => void }, subject = thread) {
     const onRowClick = vi.fn();

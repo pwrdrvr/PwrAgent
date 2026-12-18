@@ -1,17 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { useMemo, type ComponentProps } from "react";
-import { beforeAll, describe, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import {
   codexCatalogWithChoiceArbitrary,
-  expectModelDropdownToList,
   expectModelSettingsToList,
   expectedModelDropdown,
 } from "../../../test/model-catalog";
-import { openModelSettings } from "../../../test/model-settings";
+import { modelSettingsPill, openModelSettings } from "../../../test/model-settings";
 import { Composer as ProductionComposer } from "../Composer";
 
 /**
@@ -107,14 +106,44 @@ describe("composer model picker properties", () => {
         fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
         fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
         const reviewCard = screen.getByRole("group", { name: "Review target" });
-        fireEvent.click(within(reviewCard).getByRole("button", { name: /^Review model(?::|$)/ }));
-        const list = screen.getByRole("listbox", { name: /^Review model/ });
-        // A review starts its own thread, so it offers every provider.
-        expectModelDropdownToList(list, "Review model", expectedModelDropdown({ kind: "codex", models }));
+        // The rail picks the Codex model provider, so the list offers that
+        // provider's models, as the composer's pill does.
+        expectModelSettingsToList(
+          openModelSettings("Reviewer model", within(reviewCard)),
+          expectedModelDropdown({
+            kind: "codex",
+            models,
+            thread: { model: threadModel.id },
+            otherInline: true,
+          }),
+        );
       } finally {
         cleanup();
       }
     }), { numRuns: 10 });
+  });
+
+  it("checks the rail entry for the provider the reviewer pill names, for any catalog", async () => {
+    await fc.assert(fc.asyncProperty(codexCatalogWithChoiceArbitrary, async ([models, threadModel]) => {
+      try {
+        await renderThreadComposer(models, threadModel.id);
+        fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+        fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+        const reviewCard = within(screen.getByRole("group", { name: "Review target" }));
+        const pillProvider = modelSettingsPill("Reviewer model", reviewCard)
+          .querySelector(".model-settings__pill-provider")?.textContent;
+        const panel = openModelSettings("Reviewer model", reviewCard);
+        // The rail and its Unavailable list: every listbox named Provider.
+        const checked = within(panel).getAllByRole("listbox")
+          .filter((list) => (list.getAttribute("aria-label") ?? "").startsWith("Provider"))
+          .flatMap((list) => within(list).getAllByRole("option"))
+          .filter((option) => option.getAttribute("aria-selected") === "true")
+          .map((option) => option.querySelector(".model-settings__option-label")?.textContent);
+        expect(checked).toEqual([pillProvider]);
+      } finally {
+        cleanup();
+      }
+    }), { numRuns: 5 });
   });
 
   it("lists an existing thread's own provider in the model pill by the same rule", async () => {

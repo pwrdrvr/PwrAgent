@@ -133,7 +133,7 @@ function renderSidebar(params: {
 }
 
 // `listitem` is no longer a synonym for "thread row": the Directories lane's
-// "Directory threads" disclosure, "Show more", a row's sub-thread list, and the
+// "Unpinned" disclosure, "Show more", a row's sub-thread list, and the
 // pin-drop boundary are each wrapped in one, so they are valid children of the
 // list its rows need as their parent. Without filtering, every ordering
 // assertion below picks a control up as an untitled row.
@@ -468,7 +468,7 @@ describe("Sidebar hover-stable thread ordering", () => {
     ).toBeInTheDocument();
   });
 
-  it("removes an archived Attention row without resorting the survivors", () => {
+  it("keeps an archived Attention row marked under the pointer, then removes it without resorting the survivors", () => {
     const activeAlpha = { ...alpha, threadStatus: "active" as const };
     const unreadBravo = {
       ...bravo,
@@ -497,7 +497,10 @@ describe("Sidebar hover-stable thread ordering", () => {
       threads: [unreadCharlie, unreadBravo],
     }));
 
-    expect(threadTitles()).toEqual(["Bravo thread", "Charlie thread"]);
+    // Nothing leaves the list under the pointer: the row stays, marked.
+    expect(threadTitles()).toEqual(["Alpha thread", "Bravo thread", "Charlie thread"]);
+    expect(document.querySelector("[data-thread-key=\"codex:alpha\"]"))
+      .toHaveAttribute("data-list-leaving", "moved");
     leaveThreadBrowser();
     expect(threadTitles()).toEqual(["Bravo thread", "Charlie thread"]);
   });
@@ -559,6 +562,8 @@ describe("Sidebar hover-stable thread ordering", () => {
     expect(screen.getByRole("button", {
       name: "Expand sub-threads for Parent thread",
     })).toBeInTheDocument();
+    // The fold hides child threads only; the new Sub-agents line lands.
+    expect(screen.getByText("Sub-agents")).toBeInTheDocument();
   });
 
   it("keeps the freeze when the pointer crosses a child's sub-agent group", () => {
@@ -706,7 +711,7 @@ describe("Sidebar hover-stable thread ordering", () => {
     expect(threadTitles()).toEqual(["Bravo thread", "Alpha thread"]);
   });
 
-  it("shows an unpinned selected row with a pin action in collapsed Directory threads", async () => {
+  it("shows an unpinned selected row with a pin action in a collapsed Unpinned section", async () => {
     const onSetThreadPin = vi.fn(async () => undefined);
     const pinnedAlpha = { ...alpha, pinnedRank: "1024" };
     const pinnedBravo = { ...bravo, pinnedRank: "2048" };
@@ -931,7 +936,7 @@ describe("Sidebar hover-stable thread ordering", () => {
     ]);
   });
 
-  it("shows a newly created pinned thread while Directory threads are collapsed", async () => {
+  it("shows a newly created pinned thread while Unpinned is collapsed", async () => {
     const onOpenLaunchpad = vi.fn(async () => undefined);
     const pinnedAlpha = { ...alpha, pinnedRank: "1024" };
     const collapsedDirectory = {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, type ReactNode } from "react";
+import { IdentifierTooltipText } from "./identifier-tooltip-text";
 import { useViewportTooltip } from "./useViewportTooltip";
 
 /**
@@ -8,6 +9,21 @@ import { useViewportTooltip } from "./useViewportTooltip";
 export const DATA_TOOLTIP_SELECTOR = ".tooltip-target[data-tooltip]";
 
 const DESCRIBED_BY = "aria-describedby";
+
+/**
+ * `data-tooltip-format="identifier"` marks a tooltip whose text is a branch
+ * name or a path (one per line). It is drawn mono and laid out by
+ * `IdentifierTooltipText`: lines end between path segments, never on a lone
+ * first segment, and a very long value is elided in the middle. Any other
+ * tooltip keeps the prose rules.
+ */
+const FORMAT_ATTRIBUTE = "data-tooltip-format";
+
+function tooltipContent(element: HTMLElement, text: string): ReactNode {
+  return element.getAttribute(FORMAT_ATTRIBUTE) === "identifier"
+    ? <IdentifierTooltipText text={text} />
+    : text;
+}
 
 type Anchor = {
   element: HTMLElement;
@@ -22,6 +38,19 @@ function tooltipTargetAt(node: EventTarget | null): HTMLElement | null {
   return node instanceof Element
     ? node.closest<HTMLElement>(DATA_TOOLTIP_SELECTOR)
     : null;
+}
+
+/**
+ * `data-tooltip-if-clipped` opens the tooltip only while text it names is cut
+ * short: the target itself, or its `data-tooltip-clip` descendants, by an
+ * ellipsis or a line clamp. A tooltip that repeats the visible text is noise.
+ */
+export function isTooltipTextClipped(element: HTMLElement): boolean {
+  const measured = element.hasAttribute("data-tooltip-clip")
+    ? [element]
+    : Array.from(element.querySelectorAll<HTMLElement>("[data-tooltip-clip]"));
+  return measured.some((node) =>
+    node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
 }
 
 function isFocusVisible(element: Element): boolean {
@@ -83,10 +112,16 @@ export function DataTooltipLayer() {
   }, [release, visible]);
 
   useEffect(() => {
-    const open = (element: HTMLElement, via: Anchor["via"]): void => {
+    // Says whether it opened: a target with no text, or a clipped-only one
+    // whose text fits, opens nothing and leaves the current tooltip alone.
+    const open = (element: HTMLElement, via: Anchor["via"]): boolean => {
       let content = element.getAttribute("data-tooltip");
+      let format = element.getAttribute(FORMAT_ATTRIBUTE);
       if (!content) {
-        return;
+        return false;
+      }
+      if (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element)) {
+        return false;
       }
       release();
       // A command chip is editable text wrapped in a ProseMirror decoration.
@@ -109,19 +144,26 @@ export function DataTooltipLayer() {
         const next = element.matches(DATA_TOOLTIP_SELECTOR)
           ? element.getAttribute("data-tooltip")
           : null;
-        if (!next) {
+        const nextFormat = element.getAttribute(FORMAT_ATTRIBUTE);
+        // A clipped-only tooltip whose text now fits would repeat the row.
+        if (
+          !next
+          || (element.hasAttribute("data-tooltip-if-clipped") && !isTooltipTextClipped(element))
+        ) {
           close();
-        } else if (next !== content) {
+        } else if (next !== content || nextFormat !== format) {
           content = next;
-          update(next);
+          format = nextFormat;
+          update(tooltipContent(element, next));
         }
       });
       observer.observe(element, {
         attributes: true,
-        attributeFilter: ["class", "data-tooltip"],
+        attributeFilter: ["class", "data-tooltip", FORMAT_ATTRIBUTE],
       });
       contentObserverRef.current = observer;
-      show(element, content);
+      show(element, tooltipContent(element, content));
+      return true;
     };
 
     // Leaving a hovered control falls back to the one holding keyboard focus,
@@ -131,8 +173,8 @@ export function DataTooltipLayer() {
     const closeOrRestoreFocus = (): void => {
       const focused = document.activeElement;
       const focusTarget = tooltipTargetAt(focused);
-      if (focused && focusTarget && isFocusVisible(focused)) {
-        open(focusTarget, "focus");
+      // A focused target that opens nothing must not leave the left one up.
+      if (focused && focusTarget && isFocusVisible(focused) && open(focusTarget, "focus")) {
         return;
       }
       close();

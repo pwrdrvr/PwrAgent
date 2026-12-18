@@ -7,13 +7,17 @@ import {
   type AppServerBackendKind,
   type AppServerThreadSummary,
   type LinkedDirectorySummary,
+  type ThreadBusyRefusal,
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { threadSettleRefusal } from "@pwragent/shared/contracts/thread-settle";
+import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { ArchiveCleanupCancelledError } from "../app-server/archive-cleanup-queue";
 import { isArchivedCheckoutCandidate } from "../app-server/checkout-hibernation";
-import type { ThreadArchiveCoordinator } from "../app-server/thread-archive-coordinator";
+import { type ThreadArchiveCoordinator, ThreadArchiveRefusedError } from "../app-server/thread-archive-coordinator";
 import type { ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
+import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { ArchiveCleanupCheckpointStore, type ArchiveCleanupIntent } from "../state/archive-cleanup-checkpoint";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import type { StateDb } from "../state/state-db";
@@ -368,8 +372,13 @@ function intent(threadId: string, backend: AppServerBackendKind = "codex"): Arch
 function checkpointCoordinator(store: ArchiveCleanupCheckpointStore, runtimeInstanceId: string) {
   const completed: Array<Record<string, unknown>> = [];
   const events: AgentEvent[] = [];
+  const worktreeArchiveService = new WorktreeArchiveService();
   const coordinator = archiveCoordinatorStandIn({
-    registry: () => ({ runtimeInstanceId, resolveLiveProfileRuntimeInstanceIdsFn: () => [] }),
+    registry: () => ({
+      runtimeInstanceId,
+      resolveLiveProfileRuntimeInstanceIdsFn: () => [],
+      worktreeArchiveService,
+    }),
     emit: async (event) => { events.push(event); },
     dependencies: { archiveCleanupCheckpointStore: store },
   });
@@ -544,6 +553,121 @@ describe("registry facades", () => {
       expect(registry.readCheckoutHibernation(identity)).toEqual({ restoring: false });
     } finally {
       await registry.close();
+    }
+  });
+});
+
+it("checks the latest archive admission before stale Undo can cancel its cleanup", async () => {
+  let archivedAt = 10;
+  let releaseArchive!: () => void;
+  const archiveGate = new Promise<void>((resolve) => { releaseArchive = resolve; });
+  const coordinator = archiveCoordinatorStandIn({
+    overlayStore: { getThreadOverlayState: async () => ({ ...identity, archiveRetentionStartedAt: archivedAt }) },
+    registry: () => ({ pendingEnvironmentLaunchStore: { delete: vi.fn() } }),
+  });
+  const boundary = coordinator as unknown as {
+    archiveThreadWithoutLifecycleLock: (
+      request: typeof identity, admit: undefined, finish: (archived: true) => void,
+    ) => Promise<unknown>;
+    cancelAndWaitArchiveCleanups: (threadKey: string) => Promise<void>;
+    observeReleasedArchiveReference: () => Promise<void>;
+  };
+  let startedArchive!: () => void;
+  const started = new Promise<void>((resolve) => { startedArchive = resolve; });
+  vi.spyOn(boundary, "archiveThreadWithoutLifecycleLock").mockImplementation(async (request, _admit, finish) => {
+    startedArchive();
+    await archiveGate;
+    archivedAt = 30;
+    finish(true);
+    return { ...request, archivedAt, cleanup: [] };
+  });
+  vi.spyOn(boundary, "observeReleasedArchiveReference").mockResolvedValue();
+  const cancel = vi.spyOn(boundary, "cancelAndWaitArchiveCleanups").mockResolvedValue();
+
+  const newer = coordinator.archiveThread(identity);
+  await started;
+  const stale = coordinator.restoreThread({ ...identity, expectedArchivedAt: 10 }).catch((error: unknown) => error);
+  releaseArchive();
+  await newer;
+  expect(await stale).toEqual(new Error("This archive was already undone or the thread was archived again."));
+  // The archive retires its older cleanup once. Stale Undo must not touch it.
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(key);
+});
+
+describe("archive refuses a busy thread", () => {
+  // Rule: the owner reads a thread as busy for Archive on the signals that
+  // make its row working, so it refuses exactly what Settle refuses. A Codex
+  // background terminal alone does not make a row working. The space is
+  // small, so every case is checked.
+  it("reads busy from the signals a working row shows (oracle)", () => {
+    const flags = [false, true];
+    for (const backend of ["codex", "claude"] as AppServerBackendKind[]) {
+      for (const [activeTurn, subAgent, backgroundTask, queued] of flags.flatMap((a) => flags.flatMap((b) =>
+        flags.flatMap((c) => flags.map((d) => [a, b, c, d]))))) {
+        const s = { activeTurn, subAgent, backgroundTask, queued };
+        const threadId = "busy-candidate";
+        const registry = {
+          threadHasActiveTurn: () => s.activeTurn,
+          getInProgressThreadSnapshot: () => ({ subAgentThreadKeys: s.subAgent ? [buildThreadIdentityKey(backend, threadId)] : [] }),
+          claudeBackend: { backgroundTaskThreadIds: () => s.backgroundTask ? [threadId] : [] },
+          threadTurnQueue: { getQueuedEntries: () => s.queued ? [{}] : [] },
+        };
+        const expected = threadSettleRefusal({
+          threadStatus: s.activeTurn ? "active" : "idle",
+          hasActiveSubAgent: s.subAgent,
+          // Only Claude reports background tasks on a row.
+          hasBackgroundTasks: backend === "claude" && s.backgroundTask,
+          queuedTurns: s.queued ? [{} as never] : [],
+        });
+        expect(DesktopBackendRegistry.prototype.threadArchiveBusy.call(registry as never, { backend, threadId }), JSON.stringify({ backend, ...s }))
+          .toBe(expected);
+      }
+    }
+  });
+
+  // Rule: an operator's, Agent's or peer's archive is refused when the thread
+  // is busy at the archive's own mutation, including work admitted after the
+  // caller's check while the archive read its grouping. An internal archive
+  // is never refused. Every case is checked; the one that failed before the
+  // re-check was a refusing archive, idle at the call, running at the
+  // mutation.
+  it("re-checks busy at the mutation and refuses only a caller's archive (model)", async () => {
+    const refusals: Array<ThreadBusyRefusal | undefined> = [undefined, "running", "queued"];
+    const cases = [true, false].flatMap((refuseBusy) => refusals.flatMap((before) =>
+      refusals.map((atMutation) => [refuseBusy, before, atMutation] as const)));
+    for (const [refuseBusy, before, atMutation] of cases) {
+      let busy = before;
+      const reached = vi.fn();
+      let release!: () => void;
+      const read = new Promise<void>((resolve) => { release = resolve; });
+      const host = {
+        runtimeInstanceId: "runtime-test",
+        threadArchiveBusy: () => busy,
+        withCodexThreadClient: async () => {
+          reached();
+          throw new Error("archive reached the provider");
+        },
+      };
+      const coordinator = archiveCoordinatorStandIn({
+        registry: () => host,
+        overlayStore: { getThreadOverlayState: async () => { await read; return {}; } },
+      });
+      const archive = coordinator.archiveThread({
+        backend: "codex", threadId: "busy-candidate", expectedParent: null,
+        ...(refuseBusy ? { refuseBusy: true as const } : {}),
+      }).then(() => undefined, (error: unknown) => error);
+      // A turn starts, or ends, while the archive reads the thread's grouping.
+      busy = atMutation;
+      release();
+      const error = await archive;
+      if (refuseBusy && atMutation) {
+        expect(error).toBeInstanceOf(ThreadArchiveRefusedError);
+        expect((error as ThreadArchiveRefusedError).refusal).toBe(atMutation);
+        expect(reached).not.toHaveBeenCalled();
+      } else {
+        expect(error).not.toBeInstanceOf(ThreadArchiveRefusedError);
+        expect(reached).toHaveBeenCalledOnce();
+      }
     }
   });
 });

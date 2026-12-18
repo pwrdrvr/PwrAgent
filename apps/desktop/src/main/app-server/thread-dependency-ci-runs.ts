@@ -458,8 +458,12 @@ type PollerOptions<T = ThreadDependencyCiRunObservation> = {
   urls(): string[];
   read(url: string): Promise<T>;
   observe(url: string, observation: T): Promise<void>;
+  /** Optional, deadline-bounded report enrichment runs outside the serial poll loop. */
+  enrichObservation?: (url: string, observation: T) => Promise<T> | undefined;
   /** The observation a failed check reports. Defaults to a CI run's. */
   failed?: (url: string, error: string, code: string | undefined, now: number) => T;
+  /** Interval between polls for one waiting entry. Defaults to `ciRunPollDelay`. */
+  pollDelay?: (firstCheckedAt: number, now: number) => number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -470,7 +474,7 @@ type PollerOptions<T = ThreadDependencyCiRunObservation> = {
  * run one at a time, through the forge client's shared admission and budget.
  */
 export class ThreadDependencyCiRunPoller<T = ThreadDependencyCiRunObservation> {
-  private readonly runs = new Map<string, { firstCheckedAt?: number; nextAt: number }>();
+  private readonly runs = new Map<string, { firstCheckedAt?: number; nextAt: number; enrichment?: Promise<T> }>();
   private timer: unknown;
   private timerAt?: number;
   private polling = false;
@@ -492,7 +496,7 @@ export class ThreadDependencyCiRunPoller<T = ThreadDependencyCiRunObservation> {
     const now = this.now();
     const entry = this.runs.get(url) ?? { nextAt: now };
     entry.firstCheckedAt ??= now;
-    entry.nextAt = now + ciRunPollDelay(entry.firstCheckedAt, now);
+    entry.nextAt = now + (this.options.pollDelay ?? ciRunPollDelay)(entry.firstCheckedAt, now);
     this.runs.set(url, entry);
   }
 
@@ -538,8 +542,19 @@ export class ThreadDependencyCiRunPoller<T = ThreadDependencyCiRunObservation> {
             : { runId: Number(threadDependencyCiRunId(url) ?? 0), status: "unknown", error: message,
               ...code ? { errorCode: code } : {}, checkedAt: now } as T;
         }
-        entry.nextAt = this.now() + ciRunPollDelay(entry.firstCheckedAt, this.now());
+        entry.nextAt = this.now() + (this.options.pollDelay ?? ciRunPollDelay)(entry.firstCheckedAt, this.now());
         if (this.disposed) return;
+        const enrichment = this.options.enrichObservation?.(url, observation);
+        entry.enrichment = enrichment;
+        if (enrichment) {
+          void enrichment.catch(() => observation).then(async (result) => {
+            // A stopped, replaced or newer check owns delivery now.
+            if (this.disposed || this.runs.get(url) !== entry || entry.enrichment !== enrichment) return;
+            entry.enrichment = undefined;
+            await this.options.observe(url, result);
+          }).catch(() => undefined);
+          continue;
+        }
         await this.options.observe(url, observation).catch(() => undefined);
       }
     } finally {

@@ -5,6 +5,7 @@ import type {
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import {
   DEFAULT_THREAD_ARCHIVE_POLICY,
+  DEVELOPMENT_HIBERNATION_SKIP_REASON,
   THREAD_ARCHIVE_SWEEP_FAILURE_LIMIT,
   type DesktopThreadArchivePolicy,
   type DesktopThreadArchiveSweepFailure,
@@ -67,6 +68,7 @@ type SweeperDeps = {
 };
 
 export type CheckoutHibernationSweepDeps = {
+  disableAutomatic?: boolean;
   getPolicy: () => DesktopCheckoutHibernationPolicy;
   /** Why this candidate's checkout stays, from thread state alone, or
    * undefined. Undefined target: the thread has no checkout to hibernate,
@@ -294,7 +296,8 @@ export function archiveFamilies(candidates: ThreadArchiveCandidate[]): (root: Th
 export class ThreadArchiveSweeper {
   private timer?: ReturnType<typeof setTimeout>;
   private started = false;
-  private running?: Promise<void>;
+  private running?: { manual: boolean; promise: Promise<void> };
+  private queuedManual?: Promise<void>;
   private readonly abort = new AbortController();
   private status: DesktopThreadArchiveSweepStatus = { running: false, deleted: 0, failed: 0 };
 
@@ -310,16 +313,25 @@ export class ThreadArchiveSweeper {
     this.schedule(THREAD_ARCHIVE_SWEEP_START_DELAY_MS);
   }
 
-  /** A manual sweep joins a running one. Either way the hourly interval is
-   * measured from the last finish, so the advertised next time stays true. */
+  /** Join the active sweep, except when a manual request needs a follow-up
+   * because the active sweep skips automatic hibernation in development. */
   sweep(options: { manual?: boolean } = {}): Promise<void> {
     if (this.abort.signal.aborted) return Promise.resolve();
-    if (this.running) return this.running;
+    const manual = options.manual === true;
+    if (this.running) {
+      if (manual && !this.running.manual && this.deps.hibernation?.disableAutomatic) {
+        return this.queuedManual ??= this.running.promise.then(() => {
+          this.queuedManual = undefined;
+          return this.sweep({ manual: true });
+        });
+      }
+      return this.running.promise;
+    }
     clearTimeout(this.timer);
     const tally: SweepTally = { deleted: 0, failed: 0 };
     this.publish({ ...tally, running: true, startedAt: Date.now() });
-    this.running = withCodexRequestActivity(
-      { countsAsActivity: false }, () => this.run(tally, options.manual === true),
+    const promise = withCodexRequestActivity(
+      { countsAsActivity: false }, () => this.run(tally, manual),
     ).catch((error) => {
       if (!this.abort.signal.aborted) this.fail(tally, "sweep", error);
     }).finally(() => {
@@ -328,7 +340,8 @@ export class ThreadArchiveSweeper {
       this.publish({ ...this.status, ...tally, running: false, finishedAt: Date.now() });
       if (this.started) this.schedule(THREAD_ARCHIVE_SWEEP_INTERVAL_MS);
     });
-    return this.running;
+    this.running = { manual, promise };
+    return promise;
   }
 
   async stop(): Promise<void> {
@@ -336,7 +349,7 @@ export class ThreadArchiveSweeper {
     this.abort.abort();
     // A deletion or hibernation already sent must settle before the registry
     // closes its stores.
-    await this.running;
+    await this.running?.promise;
   }
 
   private schedule(delay: number): void {
@@ -378,12 +391,16 @@ export class ThreadArchiveSweeper {
     try { tally.deleted += await this.deps.cleanupRetention?.((error, details) => this.count(tally, "retention", error, details)) || 0; }
     catch (error) { if (!this.abort.signal.aborted) this.fail(tally, "retention", error); }
     if (this.abort.signal.aborted) return;
-    await this.hibernateCheckouts(tally);
+    await this.hibernateCheckouts(tally, manual);
   }
 
-  private async hibernateCheckouts(tally: SweepTally): Promise<void> {
+  private async hibernateCheckouts(tally: SweepTally, manual: boolean): Promise<void> {
     const deps = this.deps.hibernation;
     if (!deps) return;
+    if (deps.disableAutomatic && !manual) {
+      tally.hibernation = { checked: 0, hibernated: 0, kept: {}, skipped: DEVELOPMENT_HIBERNATION_SKIP_REASON };
+      return;
+    }
     let policy: DesktopCheckoutHibernationPolicy;
     try { policy = deps.getPolicy(); }
     catch (error) {

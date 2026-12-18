@@ -35,6 +35,7 @@ export class RuntimeLeaseManager extends OwnerRuntimeLeaseManager {
       startedAt: options.startedAt ?? (options.instanceId ? now() : processIdentity.startedAt),
       cwd: options.cwd ?? options.env?.[PWRAGENT_INSTANCE_ROOT_ENV]
         ?? process.env[PWRAGENT_INSTANCE_ROOT_ENV] ?? process.cwd(),
+      deviceName: options.deviceName ?? os.hostname(),
       now,
       store: options.store ?? getDesktopRuntimeLeaseStorage(),
       systemBootedAt: options.systemBootedAt ?? systemBootedAt(now),
@@ -64,16 +65,21 @@ function systemBootedAt(now: () => number): number {
 let manager: RuntimeLeaseManager | null = null;
 
 export function initializeRuntimeLeaseManager(
-  options?: Pick<RuntimeLeaseManagerOptions, "exitedInstanceIds">,
+  options?: Pick<RuntimeLeaseManagerOptions, "exitedInstanceIds"> & { recordInstance?: boolean },
 ): RuntimeLeaseManager {
   if (!manager) {
     manager = new RuntimeLeaseManager(options);
   }
+  if (options?.recordInstance) manager.ensureInstanceRecorded();
   return manager;
 }
 
 export function getExistingRuntimeLeaseManager(): RuntimeLeaseManager | null {
   return manager;
+}
+
+export function disposeRuntimeLeaseManager(): void {
+  manager = null;
 }
 
 export function setRuntimeLeaseManagerForTests(

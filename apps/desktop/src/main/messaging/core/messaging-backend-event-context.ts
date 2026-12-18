@@ -7,10 +7,13 @@ import {
   type CodexAsyncQuestionReply,
 } from "@pwragent/shared/codex-async-questions";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
   AppServerBackendKind,
+  AppServerThreadGuardianReviewDetail,
   AppServerThreadMessageOrigin,
+  AppServerThreadPlanEntry,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AutomationRunOutputDecision } from "@pwragent/shared/contracts/automations";
@@ -38,6 +41,7 @@ export interface MessagingBackendEventHost {
   readonly reconcileQueuedAgentMessagingOrigin: (params: { backend: AppServerBackendKind; threadId: ThreadIdentifier; update: NonNullable<ReturnType<typeof turnQueueUpdateForBackendEvent>>; }) => Promise<void>;
   readonly rememberContextUsageSummary: (event: AgentEvent) => void;
   readonly handleBackendRequestResolved: (event: AgentEvent) => Promise<void>;
+  readonly handleBackendGuardianReview: (event: AgentEvent, review: AppServerThreadGuardianReviewDetail) => Promise<void>;
   readonly handleExecutionModeQueued: (backend: AppServerBackendKind, params: NonNullable<ReturnType<typeof readExecutionModeQueuedParams>>) => Promise<void>;
   readonly refreshStatusSurfacesForThread: (backend: AppServerBackendKind, threadId: ThreadIdentifier, reason: string, federationTarget?: FederationTarget) => Promise<void>;
   readonly handleExecutionModeQueueCleared: (backend: AppServerBackendKind, params: { threadId: ThreadIdentifier; reason: "applied" | "cancelled"; }) => Promise<void>;
@@ -86,6 +90,9 @@ export interface MessagingBackendEventHost {
   readonly deliverTurnFailureMessage: (text: string, event: AgentEvent, binding: MessagingBindingRecord) => Promise<void>;
   readonly deliverResponseBlockedNotice: (responseBlock: NonNullable<ReturnType<typeof readProviderResponseBlockNotification>>, event: AgentEvent, binding: MessagingBindingRecord) => Promise<void>;
   readonly deliverArtifactForBinding: (params: { artifact: MessagingArtifact; binding: MessagingBindingRecord; intentId: string; }) => Promise<void>;
+  readonly readPendingPlan: (params: { backend: AppServerBackendKind; federationTarget?: FederationTarget; threadId: ThreadIdentifier; }) => Promise<AppServerThreadPlanEntry | undefined>;
+  readonly presentPlanReview: (plan: AppServerThreadPlanEntry, binding: MessagingBindingRecord) => Promise<void>;
+  readonly closePlanReviews: (binding: MessagingBindingRecord) => Promise<void>;
   readonly renderAutomaticBindingStatus: (binding: MessagingBindingRecord, event?: MessagingInboundEvent, navigation?: MessagingNavigationContext) => Promise<MessagingBindingRecord>;
   readonly threadContextWithNameFromEvent: (binding: MessagingBindingRecord, event: AgentEvent) => Promise<MessagingThreadContext>;
   readonly signalTurnActivity: (binding: MessagingBindingRecord, activeTurn: MessagingActiveTurnSummary, options?: { force?: boolean; reason?: string; refreshMs?: number; }) => Promise<void>;
@@ -93,6 +100,7 @@ export interface MessagingBackendEventHost {
   readonly completePrivateReplyContinuation: (bindingId: string) => Promise<void>;
   readonly forgetAutomationTurn: (backend: AppServerBackendKind, threadId: ThreadIdentifier, turnId: string) => void;
   readonly forgetAgentMessagingOrigin: (backend: AppServerBackendKind, threadId: ThreadIdentifier, turnId: string) => void;
+  readonly handleThreadTodosChanged?: (event: ThreadTodosChangedEvent) => Promise<void>;
 }
 
 export interface MessagingBackendEventContext {

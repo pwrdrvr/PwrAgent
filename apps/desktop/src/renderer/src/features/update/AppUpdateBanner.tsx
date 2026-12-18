@@ -25,14 +25,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { releaseNotesUrl } from "@pwragent/shared/release-notes";
 import type {
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateStatus,
 } from "../../../../shared/app-metadata";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+import { ProgressStrip } from "../../components/ProgressStrip";
 import { openReleaseNotes, ReleaseNotesLink } from "./ReleaseNotesLink";
 import {
+  UPDATE_PROGRESS_STATUS_LINES,
   isUpdateCheckInProgress,
   updateCheckOutcomeCopy,
+  updateInstallProgressCopy,
   updateProgressCopy,
 } from "./update-progress";
 
@@ -90,13 +95,21 @@ export function AppUpdateBanner(props: {
   });
   const [dismissedVersion, setDismissedVersion] = useState<string | undefined>();
   const [restartError, setRestartError] = useState<string | undefined>();
+  const [restartNote, setRestartNote] = useState<string | undefined>();
   const [restarting, setRestarting] = useState(false);
   // A check the operator asked for is running. Only then does the live card
   // show: hourly background checks move the same statuses and must stay
   // silent.
   const [watching, setWatching] = useState(false);
   const [canceling, setCanceling] = useState(false);
+  // A Linux package install after Restart: waiting on the system package
+  // manager, the password prompt, then the install itself.
+  const [installProgress, setInstallProgress] = useState<AppUpdateInstallProgress | null>(null);
+  const [cancelingInstall, setCancelingInstall] = useState(false);
   const desktopApi = props.desktopApi;
+  // App updates act on this local Electron instance only — never the peer a
+  // federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
 
   // Read inside the subscriptions without making them depend on the values -
   // resubscribing on every progress tick would drop events between the
@@ -137,6 +150,9 @@ export function AppUpdateBanner(props: {
   }, []);
 
   useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
     let cancelled = false;
     let receivedEvent = false;
     const unsubscribe = desktopApi?.onAppUpdateStatus?.((status) => {
@@ -158,9 +174,34 @@ export function AppUpdateBanner(props: {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [desktopApi, settle]);
+  }, [desktopApi, isViewerWindow, settle]);
 
   useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
+    let cancelled = false;
+    let receivedEvent = false;
+    const unsubscribe = desktopApi?.onAppUpdateInstallProgress?.((progress) => {
+      receivedEvent = true;
+      setInstallProgress(progress);
+      // Whichever surface started the install, its end releases Cancel.
+      if (!progress?.cancelable) setCancelingInstall(false);
+    });
+    // A window that opens mid-install, or reloads, missed the events so far.
+    void desktopApi?.readAppUpdateInstallProgress?.().then((progress) => {
+      if (!cancelled && !receivedEvent) setInstallProgress(progress);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [desktopApi, isViewerWindow]);
+
+  useEffect(() => {
+    if (isViewerWindow) {
+      return;
+    }
     const unsubscribe = desktopApi?.onAppUpdateCheckResult?.(
       (result: AppUpdateCheckResult) => {
         if (result.status === "checking") {
@@ -212,7 +253,7 @@ export function AppUpdateBanner(props: {
     return () => {
       unsubscribe?.();
     };
-  }, [desktopApi, settle]);
+  }, [desktopApi, isViewerWindow, settle]);
 
   const version =
     updateStatus.status === "downloaded" ? updateStatus.version : undefined;
@@ -227,6 +268,7 @@ export function AppUpdateBanner(props: {
       return;
     }
     setRestartError(undefined);
+    setRestartNote(undefined);
     setRestarting(false);
   }, [dismissedVersion, version]);
 
@@ -237,14 +279,39 @@ export function AppUpdateBanner(props: {
     }
     setRestarting(true);
     setRestartError(undefined);
+    setRestartNote(undefined);
+    setCancelingInstall(false);
     const result = await desktopApi.installAppUpdate();
     if (result.status === "error") {
-      setRestartError(result.message);
+      setInstallProgress(null);
+      setCancelingInstall(false);
       setRestarting(false);
+      // A cancel is not an error: the operator got what they asked for.
+      // An installed package still needs the restart, so say so.
+      if (result.installed) setRestartNote(result.message);
+      if (result.canceled) return;
+      setRestartError(result.message);
       if (result.manualUpdate) {
         showNoticeRef.current?.({ ...updateCheckOutcomeNotice(result), title: "Update installation failed" });
       }
     }
+  };
+
+  const handleCancelInstall = (): void => {
+    const cancel = desktopApi?.cancelAppUpdateInstall;
+    if (cancelingInstall || !cancel) {
+      return;
+    }
+    setCancelingInstall(true);
+    void cancel()
+      .then((canceled) => {
+        // False: the wait ended as the click landed; the install is already
+        // asking for authorization, and that prompt is the way out now.
+        if (!canceled) setCancelingInstall(false);
+      })
+      .catch(() => {
+        setCancelingInstall(false);
+      });
   };
 
   const handleCancel = (): void => {
@@ -275,61 +342,48 @@ export function AppUpdateBanner(props: {
   const offered = version !== undefined && dismissedVersion !== version;
   const recordProgress = useStandaloneToastHistory(progress ? "app-update-progress" : undefined, "app-update");
   const recordOffer = useStandaloneToastHistory(offered ? `app-update-offer:${version}` : undefined, "app-update");
+  // Any install of this version reports here, whichever surface started it:
+  // Settings, an agent or a messaging command can each raise the password
+  // prompt this card explains.
+  const installCopy =
+    installProgress && installProgress.version === version
+      ? updateInstallProgressCopy(installProgress)
+      : undefined;
+  const installing = restarting || installCopy !== undefined;
 
-  if (!progress && !offered) {
+  if (isViewerWindow || (!progress && !offered)) {
     return null;
   }
 
   return (
     <>
       {progress ? (
-        <aside
+        <div
           className="app-update-banner app-update-banner--progress"
           role="status"
           aria-live="polite"
         >
-          <div className="app-update-banner__content">
-            <p className="app-update-banner__eyebrow">{progress.eyebrow}</p>
-            {/* `role="status"` above makes this card a polite live region, so
-                the eyebrow announces each phase - which is what a screen
-                reader user wants to hear. The percent, the bar and the byte
-                meter change about once a second, and announcing every tick
-                would bury the phase changes under "42%... 44%... 47%". They
-                opt out; the progressbar keeps its value for anyone who asks
-                for it. */}
-            <p className="app-update-banner__message" aria-live="off">
-              {progress.message}
-            </p>
-            <span
-              className={
-                progress.percent === undefined
-                  ? "app-update-banner__track app-update-banner__track--indeterminate"
-                  : "app-update-banner__track"
-              }
-              role="progressbar"
-              aria-live="off"
-              aria-label={progress.eyebrow}
-              aria-valuemin={progress.percent === undefined ? undefined : 0}
-              aria-valuemax={progress.percent === undefined ? undefined : 100}
-              aria-valuenow={progress.percent}
-            >
-              <i
-                style={
-                  progress.percent === undefined
-                    ? undefined
-                    : { width: `${progress.percent}%` }
-                }
-              />
-            </span>
-            {progress.meter ? (
-              <p className="app-update-banner__meter" aria-live="off">
-                {progress.meter}
-              </p>
-            ) : null}
-          </div>
+          {/* The same strip as the managed builds' downloads, so the app has
+              one progress card. `role="status"` above makes this card a
+              polite live region: the eyebrow announces each phase, which is
+              what a screen reader user wants to hear. The strip opts its
+              status line and bar out, so "42%... 44%... 47%" cannot bury the
+              phase changes; the progressbar keeps its value for anyone who
+              asks for it. */}
+          <ProgressStrip
+            eyebrow={progress.eyebrow}
+            flat
+            line={progress.message ?? progress.meter}
+            lineIsMeter={progress.message === undefined}
+            reservedLines={UPDATE_PROGRESS_STATUS_LINES}
+            steps={progress.steps}
+            tag={progress.tag}
+            tone="busy"
+            track={{ percent: progress.percent, label: progress.eyebrow }}
+          />
           {/* `updateProgressCopy` gives every cancelable phase a version and
-              the one phase without a version (`checking`) no Cancel, so the
-              row is present exactly when Cancel is.
+              the one phase without a version (`checking`) no Cancel. That
+              phase holds the row's space with a hidden copy instead.
 
               The row sits UNDER the track, never beside it, and is laid out
               the same way as the offer card's below: the link leads, the
@@ -362,11 +416,30 @@ export function AppUpdateBanner(props: {
                 </button>
               </div>
             </div>
-          ) : null}
-        </aside>
+          ) : (
+            // `checking` has nothing to cancel yet. The row's space is held
+            // anyway, so Cancel arriving with the version does not lift the
+            // card a row.
+            <div
+              aria-hidden="true"
+              className="app-update-banner__actions app-update-banner__actions--reserved"
+            >
+              <div className="app-update-banner__buttons">
+                <button
+                  className="button button--ghost app-update-banner__cancel"
+                  disabled
+                  tabIndex={-1}
+                  type="button"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       ) : null}
       {offered ? (
-        <aside className="app-update-banner" role="status" aria-live="polite">
+        <div className="app-update-banner" role="status" aria-live="polite">
           <div className="app-update-banner__content">
             <p className="app-update-banner__eyebrow">
               {switchingBack ? "Switch ready" : "Update ready"}
@@ -376,6 +449,11 @@ export function AppUpdateBanner(props: {
                 ? `Restart to switch to v${version}.`
                 : `Restart to update to v${version}.`}
             </p>
+            {installCopy ? (
+              <p className="app-update-banner__detail">{installCopy.message}</p>
+            ) : restartNote ? (
+              <p className="app-update-banner__detail">{restartNote}</p>
+            ) : null}
             {restartError ? (
               <p className="app-update-banner__error">{restartError}</p>
             ) : null}
@@ -395,35 +473,50 @@ export function AppUpdateBanner(props: {
               <button
                 className="button button--primary app-update-banner__restart"
                 type="button"
-                disabled={restarting}
+                disabled={installing}
                 onClick={() => {
                   recordOffer("action-invoked");
                   void handleRestart();
                 }}
               >
-                {restarting ? "Restarting..." : "Restart"}
+                {installing ? installCopy?.button ?? "Restarting..." : "Restart"}
               </button>
               {/* Last, in the slot Cancel held on the live card. See the
-                  comment on that row. */}
-              <button
-                className="button button--ghost app-update-banner__dismiss"
-                type="button"
-                disabled={restarting}
-                aria-label={
-                  switchingBack
-                    ? "Dismiss channel switch notification"
-                    : "Dismiss update notification"
-                }
-                onClick={() => {
-                  recordOffer("dismissed");
-                  setDismissedVersion(version);
-                }}
-              >
-                Dismiss
-              </button>
+                  comment on that row. While the install waits on the system
+                  package manager, that slot is its way out. */}
+              {installProgress?.cancelable && installCopy ? (
+                <button
+                  className="button button--ghost app-update-banner__cancel"
+                  type="button"
+                  disabled={cancelingInstall}
+                  onClick={() => {
+                    recordOffer("action-invoked");
+                    handleCancelInstall();
+                  }}
+                >
+                  {cancelingInstall ? "Canceling..." : "Cancel"}
+                </button>
+              ) : (
+                <button
+                  className="button button--ghost app-update-banner__dismiss"
+                  type="button"
+                  disabled={installing}
+                  aria-label={
+                    switchingBack
+                      ? "Dismiss channel switch notification"
+                      : "Dismiss update notification"
+                  }
+                  onClick={() => {
+                    recordOffer("dismissed");
+                    setDismissedVersion(version);
+                  }}
+                >
+                  Dismiss
+                </button>
+              )}
             </div>
           </div>
-        </aside>
+        </div>
       ) : null}
     </>
   );

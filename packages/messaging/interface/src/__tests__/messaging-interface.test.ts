@@ -33,11 +33,13 @@ describe("messaging interface package", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
     expect(MESSAGING_HELP_ACTION_COMMANDS.map((command) => command.verb)).toEqual([

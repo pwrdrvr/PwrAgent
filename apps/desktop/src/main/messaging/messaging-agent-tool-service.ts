@@ -24,16 +24,25 @@ export type DynamicToolPermissionCheck = {
   arguments?: Record<string, unknown> | null;
 };
 
+export type DiscoveryTool = Pick<DynamicToolPermissionCheck, "category" | "tool">;
+
 export type DynamicToolPermissionResult = {
+  /** A discovery reply has allowed=false and cannot authorize a call. */
+  visibleTools?: string[];
   /** True when the messaging policy allows this tool call. */
   allowed: boolean;
-  /** The permission that was required (present when denied). */
+  /** The permission that was checked and found missing. */
   permission?: string;
+  /** A refusal to establish authority, before checking the tool's grants. */
+  denialReason?: "ambiguous_messaging_source" | "unverified_messaging_source";
   /** Lifecycle calls require enforcing RBAC even for admitted legacy actors. */
   rbacNotEnforced?: true;
+  /** The origin owner evaluated the placement-specific permissions and access policy. */
+  federationPlacementAuthorized?: true;
 };
 
 export type MessagingAgentToolService = {
+  discoverTools?(context: PwrAgentMessagingContext, tools: DiscoveryTool[]): Promise<string[]>;
   authorizeRetainedTool?(
     context: PwrAgentMessagingContext,
     check: DynamicToolPermissionCheck,

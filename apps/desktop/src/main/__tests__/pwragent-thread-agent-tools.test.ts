@@ -63,6 +63,22 @@ describe("PwrAgent thread agent tools", () => {
     expect(buildPwrAgentThreadToolRouter(handler, { namespace: "pwragent_threads" }).buildMcpTools().some((tool) => tool.name === "manage_thread_dependencies")).toBe(false);
   });
 
+  it("advertises and forwards a pinned peer turn without changing its owner", async () => {
+    const handler = vi.fn(async () => ({ ok: true as const, data: { threadDependencies: { dependencies: [] } } }));
+    const router = buildPwrAgentThreadToolRouter(handler);
+    const tool = router.buildMcpTools().find((candidate) => candidate.name === "manage_thread_dependencies");
+    expect(tool?.description).toContain('target: { scope: "remote", instanceId } with turn_completed');
+    expect(tool?.inputSchema).toMatchObject({ properties: { conditions: { items: { properties: {
+      target: { description: expect.stringContaining("turn_completed") },
+    } } } } });
+    const args = { action: "create", continuation: "Read the result.", conditions: [{
+      backend: "codex", threadId: "worker", when: "turn_completed", turnId: "turn-1",
+      target: { scope: "remote", instanceId: "lab" },
+    }] };
+    await router.handleMcpToolCall({ backend: "codex", threadId: "waiting", tool: "manage_thread_dependencies", args });
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ args }));
+  });
+
   it("keeps the retired Wait Until Done tool callable for old threads, pointing at Continue After", async () => {
     const handler = vi.fn();
     const router = buildPwrAgentThreadToolRouter(handler);
@@ -318,11 +334,66 @@ describe("PwrAgent thread agent tools", () => {
       context: {
         backend: "codex",
         threadId: "agent-thread",
+        callId: "call-1",
       },
       args: {
         query: "PwrAgent",
         limit: 5,
       },
+    });
+  });
+
+  it("advertises mutate_threads in the unified namespace only and forwards turnId", async () => {
+    const bulkMutation = {
+      dryRun: false,
+      summary: { total: 2, applied: 2, skipped: 0, failed: 0, cleanupPending: 2 },
+      results: [],
+    };
+    const handler = vi.fn(async () => ({ ok: true as const, data: { bulkMutation } }));
+    const router = buildPwrAgentThreadToolRouter(handler);
+    const namespace = router.buildDynamicToolSpecs()[0];
+    if (!namespace || namespace.type !== "namespace") throw new Error("Expected a namespace");
+    const dynamic = namespace.tools.find((tool) => tool.name === "mutate_threads");
+    const mcp = router.buildMcpTools().find((tool) => tool.name === "mutate_threads");
+    expect(dynamic).toBeDefined();
+    expect(mcp?.inputSchema).toEqual(dynamic?.inputSchema);
+    expect(mcp?.inputSchema).toMatchObject({
+      additionalProperties: false,
+      required: ["targets"],
+      properties: expect.objectContaining({
+        targets: expect.objectContaining({ type: "array", minItems: 1, maxItems: 100 }),
+        archive: expect.objectContaining({ type: "boolean" }),
+        waitForCleanup: expect.objectContaining({ type: "boolean" }),
+        settled: expect.objectContaining({ type: "boolean" }),
+        unread: expect.objectContaining({ type: "boolean" }),
+        pinned: expect.objectContaining({ type: "boolean" }),
+        locked: expect.objectContaining({ type: "boolean" }),
+        lockNote: expect.objectContaining({ type: "string" }),
+        dryRun: expect.objectContaining({ type: "boolean" }),
+      }),
+    });
+    expect(buildPwrAgentThreadToolRouter(handler, { namespace: "pwragent_threads" })
+      .buildMcpTools().some((tool) => tool.name === "mutate_threads")).toBe(false);
+
+    const args = {
+      targets: [
+        { backend: "codex", threadId: "child-1" },
+        { backend: "codex", threadId: "child-2" },
+      ],
+      archive: true,
+    };
+    const result = await router.handleMcpToolCall({
+      backend: "codex",
+      threadId: "coordinator",
+      turnId: "turn-9",
+      tool: "mutate_threads",
+      args,
+    });
+    expect(result.structuredContent).toEqual({ bulkMutation });
+    expect(handler).toHaveBeenCalledExactlyOnceWith({
+      operation: "mutate_threads",
+      context: { backend: "codex", threadId: "coordinator", turnId: "turn-9" },
+      args,
     });
   });
 });

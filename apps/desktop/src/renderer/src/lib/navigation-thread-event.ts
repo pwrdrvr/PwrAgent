@@ -2,6 +2,7 @@ import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import { resolveThreadWorkingStatePath } from "./thread-working-state-path";
 import { agentEventMatchesThread, federationTargetsEqual } from "./federated-thread-events";
 
@@ -26,6 +27,10 @@ export function applyCheckoutHibernationUpdate<T extends NavigationThreadSummary
   let next = thread;
   if (params.workspace !== undefined) {
     const { workspaceHibernated: _previous, checkoutHibernated: _mark, ...rest } = next;
+    if (params.workspace?.restoring && rest.workspaceMissing
+      && formatFilesystemPath(rest.workspaceMissing.worktreePath) === formatFilesystemPath(params.workspace.worktreePath)) {
+      delete rest.workspaceMissing;
+    }
     // A restore in progress is still the hibernated checkout until it ends.
     next = (params.workspace
       ? { ...rest, workspaceHibernated: params.workspace, checkoutHibernated: true }
@@ -51,7 +56,9 @@ export function applyNavigationThreadEvent(thread: NavigationThreadSummary, even
   if (notification.method === "pullRequest/status/updated") {
     const { prKey, pr } = notification.params;
     if (!thread.prs?.some((item) => buildPullRequestStatusKey(item) === prKey)) return thread;
-    return { ...thread, prs: thread.prs.map((item) => buildPullRequestStatusKey(item) === prKey ? pr : item) };
+    return { ...thread, prs: thread.prs.map((item) => buildPullRequestStatusKey(item) === prKey
+      ? { ...pr, linkedDirectoryPaths: item.linkedDirectoryPaths, explicitlyAttached: item.explicitlyAttached, autoFixOff: item.autoFixOff }
+      : item) };
   }
   if (notification.method === "thread/subthreadOrder/updated" || notification.method === "thread/subthreadsCollapsed/updated") {
     if (!agentEventMatchesThread(event, thread, notification.params.parentThreadId)) return thread;
@@ -103,7 +110,8 @@ export function applyNavigationThreadEvent(thread: NavigationThreadSummary, even
       return { ...thread, ...("model" in params ? { model: params.model } : {}),
         ...("reasoningEffort" in params ? { reasoningEffort: params.reasoningEffort } : {}),
         ...("serviceTier" in params ? { serviceTier: params.serviceTier } : {}),
-        ...("fastMode" in params ? { fastMode: params.fastMode } : {}) };
+        ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+        ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram ?? undefined } : {}) };
     }
     case "thread/codexEnvironment/updated":
       return { ...thread, codexEnvironmentRuntime: notification.params.codexEnvironmentRuntime };

@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import type {
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
   DesktopOnboardingCompletedSource,
   DesktopSpendAlertPolicy,
   DesktopSettingsSecretName,
-  DesktopUpdateChannel,
   DesktopTextSize,
   DesktopToolOutputAlertPolicy,
   PrAutoDispatchBudgetConfig,
@@ -19,6 +19,7 @@ import {
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   DESKTOP_APPEARANCE_DENSITY_DEFAULT,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
   DESKTOP_DARK_THEME_DEFAULT,
   DESKTOP_LIGHT_THEME_DEFAULT,
   DESKTOP_APPEARANCE_THEME_DEFAULT,
@@ -36,10 +37,19 @@ import {
   MIN_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MIN_SPEND_ALERT_THRESHOLD_USD,
 } from "@pwragent/shared/contracts/settings";
+import type { AntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
+import { filterProvidersForHarness } from "@pwragent/shared/codex-model-providers";
+import {
+  normalizeProviderAutomationGlobalDefault,
+  normalizeProviderAutomationPolicies,
+  type ProviderAutomationGlobalDefaultMode,
+  type ProviderAutomationPolicyMode,
+  type ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import type { DesktopSettingsConfig } from "../desktop-config";
 
 export const CONFIG_STORE_DURABLE_SCHEMA_VERSION = 1;
-export const PROVIDER_IDS = ["codex", "antigravity", "gemini", "grok", "kimi", "qwen"] as const;
+export const PROVIDER_IDS = ["codex", "antigravity", "gemini", "grok", "kimi", "opencode", "qwen"] as const;
 
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
@@ -57,6 +67,7 @@ export type NormalizedGeneralConfig = Readonly<{
     density: DesktopAppearanceDensity;
     sidebarTextSize: DesktopTextSize;
     transcriptTextSize: DesktopTextSize;
+    fonts: Readonly<DesktopAppearanceFonts>;
   }>;
   settings: ConfigSection<"general">;
 }>;
@@ -82,8 +93,9 @@ export type ProviderProjection = Readonly<{
   configured: Readonly<{
     enabled: boolean;
     commandOverride?: string;
-    managedBuilds?: boolean;
-    managedBuildChannel?: DesktopUpdateChannel;
+    automationPolicyMode?: ProviderAutomationPolicyMode;
+    automationRestrictionDisabled?: boolean;
+    apiBillingAttestation?: AntigravityApiBillingAttestation;
   }>;
   lastKnownGood?: Readonly<{
     /** Configuration dependency fingerprint this observation verified. Older
@@ -114,6 +126,7 @@ export type SecretPresence = Readonly<{
 }>;
 
 export type ConfigDomainMap = Readonly<{
+  apiKeys: ConfigSection<"apiKeys">;
   general: NormalizedGeneralConfig;
   onboarding: NormalizedOnboardingConfig;
   experimental: ConfigSection<"experimental">;
@@ -128,10 +141,13 @@ export type ConfigDomainMap = Readonly<{
   worktrees: ConfigSection<"worktrees">;
   ui: ConfigSection<"ui">;
   integratedTerminal: ConfigSection<"integratedTerminal">;
+  network: ConfigSection<"network">;
   imageUploads: ConfigSection<"imageUploads">;
+  factory: ConfigSection<"factory">;
 }>;
 
 export const CONFIG_DOMAIN_KEYS = [
+  "apiKeys",
   "general",
   "onboarding",
   "experimental",
@@ -146,7 +162,9 @@ export const CONFIG_DOMAIN_KEYS = [
   "worktrees",
   "ui",
   "integratedTerminal",
+  "network",
   "imageUploads",
+  "factory",
 ] as const satisfies readonly (keyof ConfigDomainMap)[];
 
 export type ConfigFileStatus =
@@ -187,17 +205,20 @@ export function normalizeConfigDomains(params: {
       const enabled = provider === "codex"
         ? true
         : config.acpAgents?.[provider]?.enabled !== false;
+      const backendId = provider === "codex" ? "codex" : `acp:${provider}`;
+      const automationPolicyMode =
+        config.models?.providerAutomationPolicies?.[backendId]?.mode;
+      const antigravityAutomationRestrictionDisabled =
+        provider === "antigravity"
+          ? config.acpAgents?.antigravity?.automationRestrictionDisabled
+          : undefined;
+      const antigravityApiBillingAttestation =
+        provider === "antigravity"
+          ? config.acpAgents?.antigravity?.apiBillingAttestation
+          : undefined;
       const dependencyFingerprint = providerDependencyFingerprint({
         commandOverride,
         enabled,
-        managedBuilds:
-          provider === "grok"
-            ? config.acpAgents?.grok?.managedBuilds
-            : undefined,
-        managedBuildChannel:
-          provider === "grok"
-            ? config.acpAgents?.grok?.managedBuildChannel
-            : undefined,
         provider,
       });
       const previous = params.previousProviders?.[provider];
@@ -221,17 +242,25 @@ export function normalizeConfigDomains(params: {
                 enabled,
                 provider,
                 configOverrides: config.models?.codex?.configOverrides,
-                // Ordinary model lists and rates do not change a launch. An
-                // isolated compatibility runtime also owns its model catalog.
-                codexModelProviders: config.models?.codex?.providers?.map(
-                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}`
-                    + (entry.compatibility || entry.toolDiscovery || entry.modelMetadata?.length ? `\u0000${JSON.stringify({
-                        compatibility: entry.compatibility,
-                        toolDiscovery: entry.toolDiscovery,
-                        models: entry.models,
-                        catalogPath: entry.catalogPath,
-                        modelMetadata: entry.modelMetadata,
-                      })}` : ""),
+                // Rates do not change a launch. Every Codex-enabled custom
+                // provider runs an isolated runtime with its own model catalog,
+                // context budget, and discovery mode, so changes to those
+                // reconnect at idle. OpenCode-only providers stay off Codex's
+                // launch fingerprint.
+                codexModelProviders: filterProvidersForHarness(
+                  config.models?.codex?.providers ?? [],
+                  "codex",
+                ).map(
+                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}\u0000${entry.apiKeyId ?? ""}\u0000${JSON.stringify({
+                    compatibility: entry.compatibility,
+                    toolDiscovery: entry.toolDiscovery,
+                    models: entry.models,
+                    discoverModels: entry.discoverModels,
+                    local: entry.local,
+                    contextWindowCap: entry.contextWindowCap,
+                    catalogPath: entry.catalogPath,
+                    modelMetadata: entry.modelMetadata,
+                  })}`,
                 ),
               }),
             }
@@ -239,16 +268,12 @@ export function normalizeConfigDomains(params: {
         configured: {
           enabled,
           ...(commandOverride ? { commandOverride } : {}),
-          ...(provider === "grok"
-            && config.acpAgents?.grok?.managedBuilds !== undefined
-            ? { managedBuilds: config.acpAgents.grok.managedBuilds }
+          ...(automationPolicyMode ? { automationPolicyMode } : {}),
+          ...(antigravityAutomationRestrictionDisabled !== undefined
+            ? { automationRestrictionDisabled: antigravityAutomationRestrictionDisabled }
             : {}),
-          ...(provider === "grok"
-            && config.acpAgents?.grok?.managedBuildChannel !== undefined
-            ? {
-                managedBuildChannel:
-                  config.acpAgents.grok.managedBuildChannel,
-              }
+          ...(antigravityApiBillingAttestation
+            ? { apiBillingAttestation: antigravityApiBillingAttestation }
             : {}),
         },
         ...(lastKnownGood
@@ -271,6 +296,7 @@ export function normalizeConfigDomains(params: {
   ) as Record<ProviderId, ProviderProjection>;
 
   return deepFreeze({
+    apiKeys: config.apiKeys ?? {},
     general: {
       appearance: {
         theme:
@@ -293,6 +319,10 @@ export function normalizeConfigDomains(params: {
         transcriptTextSize:
           config.general?.appearance?.transcriptTextSize
           ?? DESKTOP_TEXT_SIZE_DEFAULT,
+        fonts: {
+          ...DESKTOP_APPEARANCE_FONTS_DEFAULT,
+          ...config.general?.appearance?.fonts,
+        },
       },
       settings: config.general ?? {},
     },
@@ -304,7 +334,16 @@ export function normalizeConfigDomains(params: {
     experimental: config.experimental ?? {},
     messaging: config.messaging ?? {},
     federation: config.federation ?? {},
-    models: config.models ?? {},
+    models: {
+      ...(config.models ?? {}),
+      ...(config.models?.providerAutomationPolicies
+        ? {
+            providerAutomationPolicies: normalizeProviderAutomationPolicies(
+              config.models.providerAutomationPolicies,
+            ),
+          }
+        : {}),
+    },
     research: config.research ?? {},
     providers,
     applications: config.applications ?? {},
@@ -313,7 +352,9 @@ export function normalizeConfigDomains(params: {
     worktrees: config.worktrees ?? {},
     ui: config.ui ?? {},
     integratedTerminal: config.integratedTerminal ?? {},
+    network: config.network ?? {},
     imageUploads: config.imageUploads ?? {},
+    factory: config.factory ?? {},
   });
 }
 
@@ -332,8 +373,6 @@ export function providerDependencyFingerprint(params: {
   codexModelProviders?: readonly string[];
   commandOverride?: string;
   enabled: boolean;
-  managedBuilds?: boolean;
-  managedBuildChannel?: DesktopUpdateChannel;
   provider: ProviderId;
 }): string {
   return createHash("sha256")
@@ -343,13 +382,25 @@ export function providerDependencyFingerprint(params: {
       ...(params.codexModelProviders?.length ? { codexModelProviders: params.codexModelProviders } : {}),
       commandOverride: params.commandOverride ?? "",
       enabled: params.enabled,
-      managedBuilds: params.managedBuilds ?? null,
-      managedBuildChannel: params.managedBuildChannel ?? null,
       platform: process.platform,
       provider: params.provider,
       schemaVersion: CONFIG_STORE_DURABLE_SCHEMA_VERSION,
     }))
     .digest("hex");
+}
+
+export function resolveProviderAutomationGlobalDefault(
+  models: ConfigDomainMap["models"],
+): ProviderAutomationGlobalDefaultMode {
+  return normalizeProviderAutomationGlobalDefault(
+    models.providerAutomationDefault,
+  );
+}
+
+export function resolveProviderAutomationPolicies(
+  models: ConfigDomainMap["models"],
+): ProviderAutomationPolicyTable {
+  return normalizeProviderAutomationPolicies(models.providerAutomationPolicies);
 }
 
 export function resolveToolOutputAlertPolicy(

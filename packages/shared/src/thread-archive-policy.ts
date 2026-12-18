@@ -43,6 +43,8 @@ export type DesktopThreadArchiveConfig = Partial<DesktopThreadArchivePolicy> & {
  * archives threads, and which way its hibernation sentence reads. */
 export type DesktopAutomaticArchiveRetiredNotice = { show: boolean; hibernationOn: boolean };
 
+export const DEVELOPMENT_HIBERNATION_SKIP_REASON = "Automatic hibernation is off in development builds";
+
 /** Main-process memory only: an idle hourly sweep must make no SQLite commits,
  * so a relaunch starts again from "not run yet". */
 export type DesktopThreadArchiveSweepStatus = {

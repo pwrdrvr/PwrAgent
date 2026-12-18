@@ -29,6 +29,10 @@ const fixture = vi.hoisted(() => {
     localSnapshot: vi.fn(async (): Promise<ThreadTodoFeedSnapshot> => ({ epoch: "local", revision: 0, todos: [] })),
     supportsFeed: vi.fn(() => false),
     watchFeeds: vi.fn(),
+    listRemoteThreadPins: vi.fn<() => Promise<Array<{
+      ref: { target: typeof target; backend: "codex"; threadId: string };
+    }>>>(async () => []),
+    warn: vi.fn(),
     remote: vi.fn(async (_target: unknown, operation: string) => operation === "listTodos" ? { todos: [card] } : { todo: card }),
     peerStatusListener: undefined as (() => void) | undefined,
     remoteListener: undefined as ((event: AgentEvent) => void) | undefined,
@@ -42,16 +46,22 @@ vi.mock("electron", () => ({ ipcMain: {
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   requestThreadTodoOperation: fixture.remote, remotePeerSupportsTodoFeed: fixture.supportsFeed,
   setTodoFeedWatches: fixture.watchFeeds,
-  onPeerStatusChanged: (listener: () => void) => { fixture.peerStatusListener = listener; return () => {}; },
-  onRemoteBackendEvent: (listener: (event: AgentEvent) => void) => { fixture.remoteListener = listener; return () => {}; },
+  onPeerStatusChanged: (listener: () => void) => {
+    fixture.peerStatusListener = listener;
+    return () => { fixture.peerStatusListener = undefined; };
+  },
+  onRemoteBackendEvent: (listener: (event: AgentEvent) => void) => {
+    fixture.remoteListener = listener;
+    return () => { fixture.remoteListener = undefined; };
+  },
 }) }));
 vi.mock("../thread-todos/thread-todo-operations", () => ({ localThreadTodoOperations: {
   listTodos: fixture.localList, resolveTodo: fixture.localResolve, snapshotFeed: fixture.localSnapshot,
 } }));
-vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({ listRemoteThreadPins: async () => [] }) }));
-vi.mock("../log", () => ({ getMainLogger: () => ({ warn: vi.fn() }) }));
+vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({ listRemoteThreadPins: fixture.listRemoteThreadPins }) }));
+vi.mock("../log", () => ({ getMainLogger: () => ({ warn: fixture.warn }) }));
 
-import { registerThreadTodoIpcHandlers } from "../shell/ipc/thread-todos-ipc";
+import { disposeThreadTodoIpcHandlers, registerThreadTodoIpcHandlers } from "../shell/ipc/thread-todos-ipc";
 import { mainWindowEventChannels } from "../shell/main-window-channels";
 import { WINDOW_KIND_MAIN, _resetWindowChannelsForTests, registerWindowChannels } from "../shell/window-channels";
 
@@ -74,6 +84,51 @@ beforeEach(() => {
 });
 
 describe("owner-routed To-do IPC", () => {
+  it.each([1, 16, 64, 256])("starts no mounted reads on disconnect after IPC disposal (%i pins)", async (pins) => {
+    fixture.listRemoteThreadPins.mockResolvedValueOnce(Array.from({ length: pins }, (_, index) => ({
+      ref: { target: fixture.target, backend: "codex", threadId: `pinned-${index}` },
+    })));
+    await fixture.handlers.get(THREAD_TODOS_SNAPSHOT_CHANNEL)!({ sender: fixture.windows[0] });
+    expect(fixture.remote).toHaveBeenCalledTimes(pins);
+    fixture.remote.mockClear();
+    disposeThreadTodoIpcHandlers();
+    fixture.peerStatusListener?.();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fixture.remote.mock.calls.length).toBe(0);
+    expect(fixture.handlers.has(THREAD_TODOS_SNAPSHOT_CHANNEL)).toBe(false);
+    expect(events.listenerCount("threadTodoDelta")).toBe(0);
+  });
+
+  it("ignores a mounted read that rejects after IPC disposal", async () => {
+    fixture.listRemoteThreadPins.mockResolvedValueOnce([{
+      ref: { target: fixture.target, backend: "codex", threadId: "pinned" },
+    }]);
+    const entered = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<never>();
+    fixture.remote.mockImplementationOnce(async () => {
+      entered.resolve();
+      return held.promise;
+    });
+    const snapshot = fixture.handlers.get(THREAD_TODOS_SNAPSHOT_CHANNEL)!({ sender: fixture.windows[0] });
+    await entered.promise;
+    disposeThreadTodoIpcHandlers();
+    held.reject(new Error("disconnect during shutdown"));
+    await snapshot;
+    expect(fixture.warn).not.toHaveBeenCalled();
+  });
+
+  it("drops a mounted refresh queued by a peer event just before disposal", async () => {
+    fixture.listRemoteThreadPins.mockResolvedValueOnce([{
+      ref: { target: fixture.target, backend: "codex", threadId: "pinned" },
+    }]);
+    await fixture.handlers.get(THREAD_TODOS_SNAPSHOT_CHANNEL)!({ sender: fixture.windows[0] });
+    fixture.remote.mockClear();
+    fixture.peerStatusListener!();
+    disposeThreadTodoIpcHandlers();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fixture.remote).not.toHaveBeenCalled();
+  });
+
   it("infers the owner from a remote window's sender and sends mutations only there", async () => {
     const sender = fixture.windows[1];
     const result = await fixture.handlers.get(THREAD_TODOS_LIST_CHANNEL)!({ sender }, { status: "open" }) as { todos: ThreadTodo[] };

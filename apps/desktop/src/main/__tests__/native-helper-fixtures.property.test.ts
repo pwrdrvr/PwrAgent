@@ -21,7 +21,7 @@ const files = [
   path.resolve("apps/desktop/src/main/__tests__/unrelated.test.ts"),
 ];
 
-function projectFixture(selected: string[], lane: string[]) {
+function projectFixture(selected: string[]) {
   const provide = vi.fn();
   const rerun = vi.fn();
   const project = {
@@ -29,7 +29,7 @@ function projectFixture(selected: string[], lane: string[]) {
       config: {
         shard: { index: 1, count: 2 },
         sequence: { sequencer: class {
-          shard(specs: TestSpecification[]) { return specs.filter((spec) => lane.includes(spec.moduleId)); }
+          shard(_specs: TestSpecification[]) { return []; }
         } },
       },
       state: { getPaths: () => selected },
@@ -45,16 +45,16 @@ describe("native helper preparation", () => {
   beforeEach(() => { vi.spyOn(console, "info").mockImplementation(() => {}); });
   afterEach(() => { vi.restoreAllMocks(); });
 
-  // The chosen lane is the selection oracle. Every selected consumer owns a
-  // distinct directory; other files and other lanes must invoke no compiler.
+  // Vitest supplies the already-selected lane. Every consumer in that input
+  // owns a distinct directory; unrelated files must invoke no compiler.
   it("prepares exactly the consumers in the selected shard and removes only its outputs", async () => {
-    await fc.assert(fc.asyncProperty(fc.subarray(files), fc.subarray(files), async (selected, lane) => {
+    await fc.assert(fc.asyncProperty(fc.subarray(files), async (selected) => {
       const roots: string[] = [];
       vi.mocked(runNativeFixtureCommand).mockImplementation(async (_command, args) => { roots.push(args.at(-1)!); });
-      const { project, provide, rerun } = projectFixture(selected, lane);
+      const { project, provide, rerun } = projectFixture(selected);
       const dispose = await setup(project);
       try {
-        const expected = files.slice(0, -1).filter((file) => selected.includes(file) && lane.includes(file));
+        const expected = files.slice(0, -1).filter((file) => selected.includes(file));
         expect(roots).toHaveLength(expected.length);
         expect(new Set(roots).size).toBe(roots.length);
         expect(roots.every((root) => existsSync(root))).toBe(true);
@@ -71,10 +71,21 @@ describe("native helper preparation", () => {
         // A later selection in this test invocation can acquire the other
         // fixture, without rebuilding one already prepared.
         await rerun.mock.calls[0][0](files.map((moduleId) => ({ moduleId, project })));
-        expect(roots).toHaveLength(files.slice(0, -1).filter((file) => lane.includes(file)).length);
+        expect(roots).toHaveLength(files.length - 1);
       } finally { await dispose(); }
       expect(roots.every((root) => !existsSync(root))).toBe(true);
     }), { numRuns: 20 });
+  });
+
+  it("prepares a selected helper without sharding its lane a second time", async () => {
+    const roots: string[] = [];
+    vi.mocked(runNativeFixtureCommand).mockImplementation(async (_command, args) => { roots.push(args.at(-1)!); });
+    const { project, provide } = projectFixture([files[4]]);
+    const dispose = await setup(project);
+    try {
+      expect(roots).toHaveLength(1);
+      expect(provide.mock.calls.at(-1)![1].stackEngine).toBeDefined();
+    } finally { await dispose(); }
   });
 
   it("drains a sibling compiler before cleaning up a failed preparation phase", async () => {
@@ -87,7 +98,7 @@ describe("native helper preparation", () => {
       if (roots.length === 1) throw failure;
       await gate;
     });
-    const { project, provide } = projectFixture(files, files);
+    const { project, provide } = projectFixture(files);
     let settled = false;
     const preparation = setup(project).catch((error: unknown) => error).finally(() => { settled = true; });
     try {

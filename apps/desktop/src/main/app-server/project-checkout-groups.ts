@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { canonicalizeNavigationPath, normalizeGitOriginUrl } from "@pwragent/shared/directory-navigation";
 import { type SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
@@ -22,7 +22,19 @@ function checkoutPaths(value: unknown, minimum: number): string[] {
   return paths;
 }
 
-async function inspectCheckout(root: string): Promise<{ path: string; common: string }> {
+async function inspectCheckout(
+  root: string,
+  options: { allowMissing?: boolean } = {},
+): Promise<{ path: string; common?: string }> {
+  if (options.allowMissing) {
+    try {
+      await lstat(root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { path: canonicalizeNavigationPath(root) };
+      }
+    }
+  }
   try {
     const checkout = await realpath(root);
     const { stdout } = await runGitCommand(checkout, [
@@ -53,8 +65,11 @@ export async function validateProjectCheckoutGroup(
   }
   if (paths.length === 1) return { projectPath, previousPaths, group: { paths, preferredPath } };
 
-  const checkouts = await Promise.all(paths.map(inspectCheckout));
-  if (new Set(checkouts.map((checkout) => checkout.common)).size !== paths.length) {
+  const checkouts = await Promise.all(
+    paths.map((candidate) => inspectCheckout(candidate, { allowMissing: candidate !== preferredPath })),
+  );
+  const presentCommons = checkouts.map((checkout) => checkout.common).filter((common): common is string => Boolean(common));
+  if (new Set(presentCommons).size !== presentCommons.length) {
     throw new Error("Choose separate Git checkouts. Git worktrees already belong to their checkout.");
   }
   const selected = checkouts[paths.indexOf(preferredPath)]!.path;

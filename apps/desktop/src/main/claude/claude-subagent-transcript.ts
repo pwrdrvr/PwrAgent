@@ -7,6 +7,11 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { claudeCommandActivity, groupClaudeActivities } from "./claude-activity";
 import {
+  buildClaudeSavedReasoningEntry,
+  claudeReasoningEntryId,
+  isClaudeReasoningBlock,
+} from "./claude-reasoning";
+import {
   claudeShellCommand,
   claudeToolCallDetail,
   claudeToolDetail,
@@ -22,9 +27,10 @@ const SUB_AGENT_TURN = { id: "claude-subagent" };
  * A Claude sub-agent's conversation, as the transcript draws it.
  *
  * The SDK reads the sub-agent's own session file. Its messages carry the
- * Anthropic message shape: the task prompt, assistant text and tool calls,
- * and tool results in user messages. A result completes the row its call
- * opened. Thinking blocks and Claude Code's own meta prompts stay out.
+ * Anthropic message shape: the task prompt, assistant thinking/redacted
+ * thinking, assistant text and tool calls, and tool results in user messages.
+ * A result completes the row its call opened. Claude Code's own meta prompts
+ * stay out.
  *
  * Once the sub-agent has ended, a call with no result says nothing about
  * its outcome rather than running forever. That happens: the SDK follows one
@@ -36,6 +42,7 @@ export function claudeSubAgentTranscriptEntries(
   options: { running: boolean },
 ): AppServerThreadEntry[] {
   const entries = new Map<string, AppServerThreadEntry>();
+  const reasoningCounts = new Map<string, number>();
   for (const message of messages) {
     const record = message as SessionMessage & { is_meta?: unknown; timestamp?: unknown };
     if (record.is_meta === true || message.type === "system") continue;
@@ -56,18 +63,35 @@ export function claudeSubAgentTranscriptEntries(
       continue;
     }
     // Claude Code records one assistant message per content block, all with
-    // the API message's id. Text from the same message reads as one reply.
-    if (text) {
-      const id = typeof body?.id === "string" ? body.id : message.uuid;
-      const previous = entries.get(id);
-      addMessage(entries, {
-        id, role: "assistant", createdAt: previous?.createdAt ?? createdAt,
-        text: previous?.type === "message" ? `${previous.text}\n${text}` : text,
-      });
-    }
+    // the API message's id. Text from the same message reads as one reply,
+    // while thinking blocks project onto collapsible reasoning rows in order.
+    const messageKey = typeof body?.id === "string" ? body.id : message.uuid;
+    let emittedText = false;
     for (const block of blocks) {
-      if (block.type !== "tool_use" || typeof block.id !== "string" || typeof block.name !== "string") continue;
-      entries.set(block.id, toolActivity(block.id, block.name, block.input, createdAt));
+      if (isClaudeReasoningBlock(block)) {
+        const ordinal = reasoningCounts.get(messageKey) ?? 0;
+        reasoningCounts.set(messageKey, ordinal + 1);
+        const reasoning = buildClaudeSavedReasoningEntry({
+          id: claudeReasoningEntryId(messageKey, ordinal),
+          block,
+          createdAt,
+          turn: SUB_AGENT_TURN,
+        });
+        if (reasoning) entries.set(reasoning.id, reasoning);
+        continue;
+      }
+      if (block.type === "text" && text && !emittedText) {
+        emittedText = true;
+        const previous = entries.get(messageKey);
+        addMessage(entries, {
+          id: messageKey, role: "assistant", createdAt: previous?.createdAt ?? createdAt,
+          text: previous?.type === "message" ? `${previous.text}\n${text}` : text,
+        });
+        continue;
+      }
+      if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        entries.set(block.id, toolActivity(block.id, block.name, block.input, createdAt));
+      }
     }
   }
   const settled = [...entries.values()].map((entry) => options.running || entry.type !== "activity"

@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode, type Ref } from "react";
-import { filePreviewKindLabel, type FilePreviewKind } from "@pwragent/shared/file-preview";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { filePreviewKindLabel, type FileViewerKind } from "@pwragent/shared/file-preview";
 import { CheckIcon, CopyIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -20,7 +20,7 @@ export function FileViewerHeader(props: {
   desktopApi?: Pick<DesktopApi, "copyText">;
   /** h2 inside a dialog, h1 when the file fills its own window. */
   headingLevel: 1 | 2;
-  kind?: FilePreviewKind;
+  kind?: FileViewerKind;
   path?: string;
   /** Shown in place of the name when no file is selected. */
   placeholder?: string;
@@ -37,7 +37,29 @@ export function FileViewerHeader(props: {
   }, [copiedPath]);
 
   const { folder, name } = path ? splitFilePath(path) : { folder: "", name: "" };
+  const folderText = folder ? tildifyPath(folder) : "";
   const kindBadge = path ? fileKindBadge(name, props.kind) : undefined;
+
+  // The folder gives way to the name, down to its icon. Once less than one
+  // character of folder text is left, the icon shows at rest, as it does with
+  // no folder; below that width the text paints at most a clipped ellipsis.
+  const folderTextRef = useRef<HTMLSpanElement>(null);
+  const [folderCollapsed, setFolderCollapsed] = useState(false);
+  useLayoutEffect(() => {
+    const text = folderTextRef.current;
+    if (!text || typeof ResizeObserver === "undefined") {
+      setFolderCollapsed(false);
+      return undefined;
+    }
+    const measure = () => setFolderCollapsed(
+      // Fractional width: clientWidth rounds 10.6px up to a whole glyph.
+      text.getBoundingClientRect().width < Number.parseFloat(getComputedStyle(text).fontSize),
+    );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [folderText]);
 
   return (
     <header className="file-viewer-header">
@@ -53,18 +75,21 @@ export function FileViewerHeader(props: {
       {path ? (
         <button
           type="button"
-          className={folder
+          className={folderText
             ? "file-viewer-header__folder tooltip-target"
             : "file-viewer-header__folder file-viewer-header__folder--bare tooltip-target"}
-          aria-label="Copy path"
+          // The name starts with the folder it shows (WCAG 2.5.3), so a
+          // speech user can say what they see.
+          aria-label={folderText ? `${folderText}, copy path` : "Copy path"}
+          data-collapsed={folderText && folderCollapsed ? "true" : undefined}
           data-copied={copied ? "true" : undefined}
           data-tooltip={copied ? "Copied path" : tildifyPath(path)}
           onClick={() => {
             void copyText(path, props.desktopApi).then(() => setCopiedPath(path), () => undefined);
           }}
         >
-          {folder ? (
-            <span className="file-viewer-header__folder-text">{tildifyPath(folder)}</span>
+          {folderText ? (
+            <span ref={folderTextRef} className="file-viewer-header__folder-text">{folderText}</span>
           ) : null}
           {copied
             ? <CheckIcon size={12} aria-hidden="true" />
@@ -91,7 +116,7 @@ export function splitFilePath(filePath: string): { folder: string; name: string 
 }
 
 /** "HTML", "MD", "JSON": the extension, which is how a file names its kind. */
-function fileKindBadge(name: string, kind: FilePreviewKind | undefined): string | undefined {
+function fileKindBadge(name: string, kind: FileViewerKind | undefined): string | undefined {
   const extension = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1];
   if (extension) return extension.toUpperCase();
   return kind ? filePreviewKindLabel(kind).toUpperCase() : undefined;

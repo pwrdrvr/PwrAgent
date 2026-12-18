@@ -4,7 +4,15 @@ import type {
   TokenMiserRetentionRecord,
   TokenMiserStorage,
 } from "@pwragent/owner-core/token-miser-storage";
+import { watchPricingRows } from "./sqlite-pricing-row-changes";
 import type { StateDb } from "./state-db";
+import { prepareSqliteRead } from "./sqlite-prepared-read";
+
+export const OPEN_REPLAY_GATE = `CASE WHEN json_valid(payload) THEN
+  json_extract(payload, '$.replayTrackingVersion') = 2 AND json_type(payload, '$.replayTrackingStoppedAt') IS NULL
+  ELSE 0 END`;
+
+type MetadataPageRow = { thread_id: string; created_at: number; object_id: string; payload: string };
 
 export class SqliteTokenMiserStorage<
   Metadata extends TokenMiserObjectRecord,
@@ -14,12 +22,33 @@ export class SqliteTokenMiserStorage<
 
   private get db() { return this.stateDb.raw; }
 
+  reserveOutputHandles(count: number): number {
+    const key = "token_miser_last_output_handle";
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;
+      const last = row ? Number(row.value) : 0;
+      if ((row && (String(last) !== row.value || last < 1)) || !Number.isSafeInteger(last)
+        || !Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(last + count)) {
+        throw new Error("Invalid Token Miser output handle counter.");
+      }
+      this.db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(key, String(last + count));
+      return last + 1;
+    }).immediate();
+  }
+
   readMetadata(objectId: string, threadId?: string): Metadata | undefined {
     const row = (threadId === undefined
       ? this.db.prepare("SELECT payload FROM token_miser_objects WHERE object_id = ?").get(objectId)
       : this.db.prepare("SELECT payload FROM token_miser_objects WHERE object_id = ? AND thread_id = ?").get(objectId, threadId)
     ) as { payload: string } | undefined;
     return row ? JSON.parse(row.payload) as Metadata : undefined;
+  }
+
+  readMetadataByIds(objectIds: readonly string[]): Metadata[] {
+    const rows = prepareSqliteRead(this.db, `SELECT payload FROM token_miser_objects
+      WHERE object_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(objectIds)) as { payload: string }[];
+    return rows.map(({ payload }) => JSON.parse(payload) as Metadata);
   }
 
   listMetadata(threadId?: string): Metadata[] {
@@ -30,12 +59,117 @@ export class SqliteTokenMiserStorage<
     return rows.map(({ payload }) => JSON.parse(payload) as Metadata);
   }
 
-  readMetadataPage(afterObjectId: string | undefined, limit: number): Metadata[] {
-    const rows = (afterObjectId === undefined
-      ? this.db.prepare("SELECT payload FROM token_miser_objects ORDER BY object_id LIMIT ?").all(limit)
-      : this.db.prepare("SELECT payload FROM token_miser_objects WHERE object_id > ? ORDER BY object_id LIMIT ?")
-          .all(afterObjectId, limit)) as Array<{ payload: string }>;
-    return rows.map(({ payload }) => JSON.parse(payload) as Metadata);
+  watchPricingMetadata(threadId: string, changed: (id: string) => void) {
+    const db = this.db;
+    let observationCount: number | undefined;
+    const priorMembership = new Map<string, boolean>();
+    let version: number | undefined;
+    const closeObservations = watchPricingRows(db, "token_miser_observations", threadId, (id, present) => {
+      if (observationCount !== undefined && !priorMembership.has(id)) priorMembership.set(id, present);
+    });
+    const closeMetadata = watchPricingRows(db, "token_miser_objects", threadId, changed);
+    type Row = { created_at: number; rowid: number; payload: string };
+    const parse = (row: Row) => ({ createdAt: row.created_at, rowid: row.rowid, entry: JSON.parse(row.payload) as Metadata });
+    return {
+      dataVersion: () => {
+        const committed = db.pragma("data_version", { simple: true }) as number;
+        if (version !== committed) observationCount = undefined;
+        version = committed;
+        return committed;
+      },
+      all: () => (prepareSqliteRead(db, "SELECT created_at, rowid, payload FROM token_miser_objects WHERE thread_id = ?")
+        .all(threadId) as Row[]).map(parse),
+      get: (id: string) => {
+        const row = prepareSqliteRead(db, "SELECT created_at, rowid, payload FROM token_miser_objects WHERE object_id = ? AND thread_id = ?")
+          .get(id, threadId) as Row | undefined;
+        return row && parse(row);
+      },
+      observationCount: () => {
+        if (observationCount === undefined) {
+          observationCount = (prepareSqliteRead(db, "SELECT count(*) AS n FROM token_miser_observations WHERE thread_id = ?")
+            .get(threadId) as { n: number }).n;
+        } else {
+          // Compare the first before-image with the final committed membership.
+          // A rollback, payload-only update or delete/reinsert has zero delta.
+          let delta = 0;
+          for (const [id, before] of priorMembership) {
+            const present = prepareSqliteRead(db, "SELECT 1 FROM token_miser_observations WHERE observation_id = ? AND thread_id = ?")
+              .get(id, threadId);
+            delta += Number(Boolean(present)) - Number(before);
+          }
+          observationCount += delta;
+        }
+        priorMembership.clear();
+        return observationCount;
+      },
+      close: () => { closeMetadata(); closeObservations(); },
+    };
+  }
+
+  readMetadataPage(after: TokenMiserObjectRecord | undefined, limit: number, threadId?: string): {
+    entries: Metadata[];
+    next?: TokenMiserObjectRecord;
+  } {
+    // Keep a thread's gates together so pricing and card reads can share
+    // keys within a page. The existing index supplies the first two keys;
+    // SQLite only sorts rows that tie on both.
+    const rows = this.readMetadataPageRows(after, limit, threadId);
+    const last = rows.at(-1);
+    return {
+      entries: rows.map(({ payload }) => JSON.parse(payload) as Metadata),
+      // The indexed keys belong to the original insert. Use those keys even
+      // when a newer payload supplies different values.
+      next: last && rows.length === limit
+        ? { threadId: last.thread_id, createdAt: last.created_at, objectId: last.object_id }
+        : undefined,
+    };
+  }
+
+  private readMetadataPageRows(after: TokenMiserObjectRecord | undefined, limit: number, threadId?: string): MetadataPageRow[] {
+    const db = this.db;
+    if (threadId !== undefined) {
+      return (after === undefined
+        ? prepareSqliteRead(db, `SELECT thread_id, created_at, object_id, payload
+            FROM token_miser_objects INDEXED BY idx_token_miser_objects_thread
+            WHERE thread_id = ? ORDER BY created_at, object_id LIMIT ?`).all(threadId, limit)
+        : prepareSqliteRead(db, `SELECT thread_id, created_at, object_id, payload
+            FROM token_miser_objects INDEXED BY idx_token_miser_objects_thread
+            WHERE thread_id = ? AND (created_at, object_id) > (?, ?)
+            ORDER BY created_at, object_id LIMIT ?`).all(threadId, after.createdAt, after.objectId, limit)) as MetadataPageRow[];
+    }
+    return (after === undefined
+      ? prepareSqliteRead(db, `SELECT thread_id, created_at, object_id, payload
+          FROM token_miser_objects INDEXED BY idx_token_miser_objects_thread
+          ORDER BY thread_id, created_at, object_id LIMIT ?`).all(limit)
+      : prepareSqliteRead(db, `SELECT thread_id, created_at, object_id, payload
+          FROM token_miser_objects INDEXED BY idx_token_miser_objects_thread
+          WHERE (thread_id, created_at, object_id) > (?, ?, ?)
+          ORDER BY thread_id, created_at, object_id LIMIT ?`)
+          .all(after.threadId, after.createdAt, after.objectId, limit)) as MetadataPageRow[];
+  }
+
+  readOpenReplayPage(threadId: string, afterId: string | undefined, limit: number): TokenMiserObjectRecord[] {
+    // Replay membership and compaction follow the current payload. The stable
+    // object ID still advances the page cursor after a peer reassigns a gate.
+    const rows = prepareSqliteRead(this.db, `SELECT object_id AS objectId, json_extract(payload, '$.threadId') AS threadId,
+        json_extract(payload, '$.createdAt') AS createdAt,
+        json_extract(payload, '$.backend') AS backend,
+        json_extract(payload, '$.captureBackend') AS captureBackend
+      FROM token_miser_objects INDEXED BY idx_token_miser_open_replay
+      WHERE json_extract(payload, '$.threadId') = ? AND object_id > ? AND ` + OPEN_REPLAY_GATE + " ORDER BY object_id LIMIT ?").all(threadId, afterId ?? "", limit) as Array<{
+      objectId: string;
+      threadId: string;
+      createdAt: number;
+      backend: string | null;
+      captureBackend: string | null;
+    }>;
+    return rows.map((row) => ({
+      objectId: row.objectId,
+      threadId: row.threadId,
+      createdAt: row.createdAt,
+      ...(typeof row.backend === "string" ? { backend: row.backend } : {}),
+      ...(typeof row.captureBackend === "string" ? { captureBackend: row.captureBackend } : {}),
+    }));
   }
 
   writeMetadata(metadata: Metadata): void {
@@ -77,8 +211,10 @@ export class SqliteTokenMiserStorage<
   }
 
   restoreThread(threadKey: string): void {
-    this.db.prepare("UPDATE token_miser_retention SET archived = 0 WHERE thread_key = ? AND archived = 1")
-      .run(threadKey);
+    // An explicit restore wins even if a peer has yet to import the legacy
+    // archive marker. Imports only insert retention keys that are missing.
+    this.db.prepare(`INSERT INTO token_miser_retention (thread_key, generation, archived) VALUES (?, '', 0)
+      ON CONFLICT(thread_key) DO UPDATE SET archived = 0 WHERE token_miser_retention.archived = 1`).run(threadKey);
   }
 
   archiveThread(threadKey: string, generation: string): void {
@@ -88,7 +224,7 @@ export class SqliteTokenMiserStorage<
   }
 
   hasLegacyMigration(migrationKey: string): boolean {
-    return Boolean(this.db.prepare("SELECT value FROM meta WHERE key = ?").get(migrationKey));
+    return Boolean(prepareSqliteRead(this.db, "SELECT value FROM meta WHERE key = ?").get(migrationKey));
   }
 
   importLegacyRecords({ metadata, observations, retention }: {

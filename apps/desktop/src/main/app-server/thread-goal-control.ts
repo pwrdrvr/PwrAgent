@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   validateThreadGoalObjective,
   type ThreadGoalRequest,
@@ -6,15 +5,19 @@ import {
   type ThreadGoalView,
 } from "@pwragent/shared/contracts/thread-goal";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { ThreadTurnQueueDispatchCancelled, type ThreadTurnQueueReleaseResult } from "@pwragent/owner-core/thread-turn-queue";
+import {
+  createGoalActivationEntryId,
+  isGoalActivationEntry,
+  ThreadTurnQueueDispatchCancelled,
+  type ThreadTurnQueueReleaseResult,
+} from "@pwragent/owner-core/thread-turn-queue";
 
 export type ThreadGoalGate = "message" | "lock" | "stop" | "hibernate" | "drift" | "turn-control";
 
-const ACTIVATION_PREFIX = "codex-goal:";
-
-export function isGoalActivationEntry(entryId?: string): boolean {
-  return entryId?.startsWith(ACTIVATION_PREFIX) === true;
-}
+export type ThreadGoalAdmissionGuard<T> = {
+  canAdmit: () => boolean | Promise<boolean>;
+  refused: T;
+};
 
 type GoalControl = {
   goal?: ThreadGoalView | null;
@@ -122,9 +125,14 @@ export class ThreadGoalControl {
     void this.publish(threadId, control).catch(() => undefined);
   }
 
+  hasActiveWork(threadId: string): boolean {
+    const control = this.controls.get(threadId);
+    return !!control && (control.goal?.status === "active" || !!control.pausedForMessage || !!control.activation || !!control.arming);
+  }
+
   *activeThreads(): IterableIterator<string> {
-    for (const [threadId, control] of this.controls) {
-      if (control.goal?.status === "active" || control.pausedForMessage || control.activation || control.arming) yield threadId;
+    for (const threadId of this.controls.keys()) {
+      if (this.hasActiveWork(threadId)) yield threadId;
     }
   }
 
@@ -186,7 +194,7 @@ export class ThreadGoalControl {
             control.goal = null;
           }
           control.goal = await this.ports.set(threadId, "paused", action === "set" ? objective : undefined);
-          activation = { entryId: `${ACTIVATION_PREFIX}${randomUUID()}`, queued: false, clearOnCancel };
+          activation = { entryId: createGoalActivationEntryId(), queued: false, clearOnCancel };
           control.activation = activation;
           return this.state(control);
         } catch (error) {
@@ -241,13 +249,16 @@ export class ThreadGoalControl {
   }
 
   /** Keep the confirmed pause and the gate's commit in the same owner critical section. */
-  async withGate<T>(threadId: string, gate: ThreadGoalGate, commit: () => Promise<T>): Promise<T> {
+  async withGate<T>(
+    threadId: string, gate: ThreadGoalGate, commit: () => Promise<T>, guard?: ThreadGoalAdmissionGuard<T>,
+  ): Promise<T> {
     const current = this.controls.get(threadId);
     // A message can claim a FIFO slot before a provider acknowledges a start.
     // It cannot let active continuation jump that slot, so wait only when a
     // pause is needed or an activation RPC already crossed the wire.
-    if (gate === "message" && current?.goal?.status !== "active" && !current?.arming) return await commit();
+    if (!guard && gate === "message" && current?.goal?.status !== "active" && !current?.arming) return await commit();
     return await this.locks.run(threadId, async () => {
+      if (guard && !await guard.canAdmit()) return guard.refused;
       const control = gate === "lock" ? this.get(threadId) : this.controls.get(threadId);
       if (gate === "lock" && control && control.goal === undefined) await this.refresh(threadId, control);
       if (control?.goal?.status === "active") {
@@ -260,6 +271,19 @@ export class ThreadGoalControl {
         }
         control.pausedForMessage = gate === "message";
         await this.publish(threadId, control);
+        if (guard) {
+          // The provider's pause can yield to new evidence. Only this
+          // admission's pause may be reversed if the final check refuses it.
+          let allowed = false;
+          try {
+            allowed = await guard.canAdmit();
+          } finally {
+            if (!allowed && control.pausedForMessage && !this.ports.hasWaitingMessages(threadId)) {
+              await this.activate(threadId, control);
+            }
+          }
+          if (!allowed) return guard.refused;
+        }
       } else if (control && gate !== "message" && (control.activation || control.pausedForMessage)) {
         if (control.activation) {
           this.ports.cancel(control.activation.entryId);
@@ -271,6 +295,62 @@ export class ThreadGoalControl {
       }
       return await commit();
     });
+  }
+
+  /**
+   * Acquires per-thread goal locks in deterministic order, refreshes any
+   * unobserved thread goals, pauses active goals, and cancels pending goal
+   * activations around one shared commit callback. A failure while preparing or
+   * pausing one thread is isolated to that thread so unrelated threads still
+   * commit together.
+   */
+  async withBatchLockGates<T>(
+    threadIds: readonly string[],
+    commit: (admittedThreadIds: ReadonlySet<string>) => Promise<T>,
+  ): Promise<{ result: T; errorsByThreadId: Map<string, Error> }> {
+    const ordered = [...new Set(threadIds)].sort((left, right) => left.localeCompare(right));
+    const admitted = new Set<string>();
+    const errorsByThreadId = new Map<string, Error>();
+    const step = async (index: number): Promise<T> => {
+      if (index >= ordered.length) {
+        return await commit(admitted);
+      }
+      const threadId = ordered[index]!;
+      let enteredCommit = false;
+      try {
+        return await this.locks.run(threadId, async () => {
+          const control = this.get(threadId);
+          if (control.goal === undefined) await this.refresh(threadId, control);
+          if (control.goal?.status === "active") {
+            control.goal = await this.ports.set(threadId, "paused");
+            if (control.activation) {
+              this.ports.cancel(control.activation.entryId);
+              control.activation = undefined;
+              control.holdingReplacement = false;
+            }
+            control.pausedForMessage = false;
+            await this.publish(threadId, control);
+          } else if (control.activation || control.pausedForMessage) {
+            if (control.activation) {
+              this.ports.cancel(control.activation.entryId);
+              control.activation = undefined;
+              control.holdingReplacement = false;
+            }
+            control.pausedForMessage = false;
+            await this.publish(threadId, control);
+          }
+          admitted.add(threadId);
+          enteredCommit = true;
+          return await step(index + 1);
+        });
+      } catch (error) {
+        if (enteredCommit) throw error;
+        errorsByThreadId.set(threadId, error instanceof Error ? error : new Error(String(error)));
+        return await step(index + 1);
+      }
+    };
+    const result = await step(0);
+    return { result, errorsByThreadId };
   }
 
   async startAdmitted<T>(threadId: string, entryId: string | undefined, submit: () => Promise<T>): Promise<T> {

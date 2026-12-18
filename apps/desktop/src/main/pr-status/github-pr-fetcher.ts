@@ -7,6 +7,7 @@ import {
   assertStackMergeBaseUnchanged,
   checkGithubStackMerge,
   githubStackLayersAboveNote,
+  recheckDetachedMergeBase,
   type GithubNativeStack,
   type GithubStackMergeCheck,
 } from "../stacks/stack-merge-guard";
@@ -15,6 +16,7 @@ import { GITHUB_ASYNC_MERGE_REQUIRED, runGithubAsyncMerge } from "./github-async
 import { describeMergeQueueState } from "@pwragent/shared/pr-merge-queue";
 import {
   GITHUB_MERGE_QUEUE_GATE_QUERY,
+  type GithubMergeQueueGate,
   parseGithubMergeQueueGate,
   runGithubQueueMerge,
 } from "./github-merge-queue";
@@ -29,6 +31,7 @@ import { getMainLogger } from "../log";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { resolveGitHubReposForDirectory, type GitHubRepoRef } from "./git-remote";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { prMatchesSourceRepository } from "./pr-source-repository";
 import type { ThreadPullRequestMergeResult } from "./thread-pull-request-merge";
 import {
@@ -60,6 +63,18 @@ type GithubMergeOptions = {
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
   checkStackOrder?: boolean;
+  /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
+  expectedHeadSha?: string;
+  /** Optional merge/squash commit title (forwarded via `--subject` for non-rebase merges). */
+  commitTitle?: string;
+  /** Optional merge/squash commit body (forwarded via `--body` for non-rebase merges). */
+  commitMessage?: string;
+  deadlineAt?: number;
+  /** An explicit operator confirmation backed by a revision-bound Factory plan. */
+  confirmedQueue?: {
+    stackRead?: ForgeCiClient["requestGithub"];
+    refresh: (signal?: AbortSignal) => Promise<{ gate: GithubMergeQueueGate; beforeEnqueue: () => void }>;
+  };
   /**
    * The open lower layers of the PR's GitHub stack that the operator saw and
    * chose to merge with it. GitHub's asynchronous merge lands them all; any
@@ -332,6 +347,10 @@ export class GithubPrFetcher {
     }));
   }
 
+  async markPullRequestReady(url: string): Promise<void> {
+    await this.runGhCommand(await this.resolveGhCommand(), ["pr", "ready", url], { timeout: 30_000 });
+  }
+
   /**
    * Merge one PR with the operator's gh, by `method`. Run only from an
    * explicit operator click (a thread to-do's confirmed merge). `pullRequest` is
@@ -344,10 +363,24 @@ export class GithubPrFetcher {
    * method does not apply, and the summary says it was queued.
    */
   async mergePullRequest(params: GithubMergeOptions): Promise<ThreadPullRequestMergeResult> {
+    const deadlineAt = params.deadlineAt;
+    const signal = deadlineAt === undefined
+      ? undefined
+      : AbortSignal.timeout(Math.max(0, Math.min(2_147_483_647, deadlineAt - Date.now())));
+    const assertWithinDeadline = () => {
+      if (signal?.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)) {
+        throw new ForgeReadError("timed_out", "Merge request deadline expired.");
+      }
+    };
+    assertWithinDeadline();
     const command = await this.resolveGhCommand();
-    const run = async (args: string[], timeout = 30_000) => await this.runGhCommand(command, args, {
-      ...(params.cwd ? { cwd: params.cwd } : {}), timeout,
-    });
+    assertWithinDeadline();
+    const run = async (args: string[], timeout = 30_000) => {
+      // Covers direct merges, queue mutations, and native-stack merges even
+      // when a prior read completed before the timer callback ran.
+      assertWithinDeadline();
+      return await this.runGhCommand(command, args, { ...(params.cwd ? { cwd: params.cwd } : {}), timeout });
+    };
     let reference = parsePullRequestReferenceUrl(params.pullRequest);
     if (!reference) {
       const result = await run(["pr", "view", params.pullRequest, "--json", "url", "--jq", ".url"]);
@@ -356,22 +389,28 @@ export class GithubPrFetcher {
     }
     params.assertCanMerge?.(reference.url);
     const identified = reference;
-    const merge = () => this.mergeIdentifiedPullRequest(identified, params, run);
-    return params.thread && observeThreadMerge ? await observeThreadMerge(params.thread, identified.url, merge) : await merge();
+    const merge = () => this.mergeIdentifiedPullRequest(identified, params, run, signal);
+    try {
+      return params.thread && observeThreadMerge ? await observeThreadMerge(params.thread, identified.url, merge) : await merge();
+    } catch (error) {
+      assertWithinDeadline();
+      throw error;
+    }
   }
 
   private async mergeIdentifiedPullRequest(
     reference: PullRequestReferenceIdentity,
     params: GithubMergeOptions,
     run: (args: string[], timeout?: number) => Promise<{ stdout: string; stderr?: string }>,
+    signal?: AbortSignal,
   ): Promise<ThreadPullRequestMergeResult> {
     let checked: GithubStackMergeCheck | undefined;
     let mergeTarget = params.pullRequest;
-    if (params.checkStackOrder) {
+    if (params.checkStackOrder || params.confirmedQueue) {
       try {
-        checked = await this.checkStackOrder(reference, params, run);
+        checked = await this.checkStackOrder(reference, params, run, signal);
       } catch (error) {
-        if (!(error instanceof ForgeReadError) || error.code !== "pull_request_redirected") throw error;
+        if (params.confirmedQueue || !(error instanceof ForgeReadError) || error.code !== "pull_request_redirected") throw error;
         const result = await run(["pr", "view", reference.url, "--json", "url", "--jq", ".url"]);
         const canonical = parsePullRequestReferenceUrl(result.stdout.trim());
         if (!canonical || canonical.kind !== "github" || canonical.provider !== reference.provider
@@ -379,33 +418,67 @@ export class GithubPrFetcher {
         params.assertCanMerge?.(canonical.url);
         reference = canonical;
         mergeTarget = canonical.url;
-        checked = await this.checkStackOrder(reference, params, run);
+        checked = await this.checkStackOrder(reference, params, run, signal);
       }
     }
     const checkedBase = checked?.base;
+    const checkedHead = checked?.headSha;
+    const expectedHead = params.expectedHeadSha?.trim();
+    if (expectedHead && checkedHead && checkedHead.toLowerCase() !== expectedHead.toLowerCase()) {
+      throw new ForgeReadError(
+        "head_changed",
+        `Pull request #${reference.number} head moved from ${expectedHead.slice(0, 7)} to ${checkedHead.slice(0, 7)} before merge.`,
+      );
+    }
+    const matchHead = expectedHead || checkedHead;
     const label = `#${reference.number}`;
+    if (params.confirmedQueue) {
+      if (checked?.nativeStack) {
+        throw new ForgeReadError("rejected", "Use the approved GitHub stack action after checking all affected layers.");
+      }
+      const { gate, beforeEnqueue } = await params.confirmedQueue.refresh(signal);
+      if (!checked || checked.headSha !== gate.headSha) {
+        throw new ForgeReadError("rejected", "The pull request head changed during the stack preflight.");
+      }
+      assertStackMergeBaseUnchanged(checked.base, gate.baseRef);
+      const graphql = this.queueGraphql(reference, run, true);
+      await runGithubQueueMerge(gate, (query, variables) => {
+        params.assertCanMerge?.(reference.url);
+        beforeEnqueue();
+        return graphql(query, ["-f", `id=${variables.id}`, "-f", `head=${variables.head}`]);
+      }, checked.headSha, { enqueueOnly: true });
+      return { queued: true, summary: `GitHub admitted ${label} to the protected merge queue` };
+    }
     // GitHub's own stacks merge only through its asynchronous merge, which
     // also takes a required merge queue.
-    if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, checked.headSha, checked.nativeStack);
+    if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
     // A repository never seen with a queue merges exactly as before.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
     if (queueRepository) {
-      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase);
+      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
       if (queued) return queued;
     }
+    await recheckDetachedMergeBase(checked, reference.number, this.githubGet(reference, run, signal));
     let output: { stdout: string; stderr?: string };
     try {
-      output = await run(["pr", "merge", mergeTarget, `--${params.method}`], 60_000);
+      output = await run(["pr", "merge", mergeTarget, `--${params.method}`,
+        ...(matchHead ? ["--match-head-commit", matchHead] : []),
+        ...(params.method !== "rebase" && params.commitTitle ? ["--subject", params.commitTitle] : []),
+        ...(params.method !== "rebase" && params.commitMessage !== undefined ? ["--body", params.commitMessage] : []),
+      ], 60_000);
     } catch (error) {
       const err = error as { stderr?: string; message?: string; killed?: boolean };
       const detail = err.stderr?.trim() || err.message || String(error);
       // A stack GitHub keeps, unseen by the order check (which a caller may
       // skip): still never land the layers below with this one.
       if (GITHUB_ASYNC_MERGE_REQUIRED.test(detail)) {
-        const get = this.githubGet(reference, run);
+        const get = this.githubGet(reference, run, signal);
         const pull = await get(`/pulls/${reference.number}`) as GithubStackPull;
         // The order check passed at one base; a stack GitHub formed since may have retargeted it.
         if (checkedBase !== undefined) assertStackMergeBaseUnchanged(checkedBase, pull?.base?.ref);
+        if (matchHead && pull?.head?.sha && matchHead.toLowerCase() !== pull.head.sha.toLowerCase()) {
+          throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
+        }
         // Learned from the refusal: read the whole stack, so the decision and
         // the result account for every pull request in it.
         const stack = await assertGithubNativeStackMergeAllowed(reference.number, pull, get, undefined, {
@@ -413,12 +486,12 @@ export class GithubPrFetcher {
           repository: { provider: "github", host: reference.provider, owner: reference.org, repo: reference.repo },
           ...(params.mergeOpenLayersBelow ? { mergeOpenLayersBelow: params.mergeOpenLayersBelow } : {}),
         });
-        return await this.mergeAsynchronously(reference, params, run, pull?.head?.sha, stack);
+        return await this.mergeAsynchronously(reference, params, run, matchHead ?? pull?.head?.sha, stack);
       }
       // Refused for want of the queue: learn the repository and queue it.
       if (!queueRepository && mentionsMergeQueue(detail)) {
         noteMergeQueueRepository(reference.provider, reference.org, reference.repo);
-        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase);
+        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
         if (queued) return queued;
       }
       return await this.reportFailedMerge(reference, params, error, "gh pr merge failed", `gh pr merge did not finish ${label} within 60 seconds`);
@@ -537,12 +610,15 @@ export class GithubPrFetcher {
   private githubGet(
     reference: PullRequestReferenceIdentity,
     run: (args: string[]) => Promise<{ stdout: string }>,
+    signal?: AbortSignal,
+    read?: ForgeCiClient["requestGithub"],
   ): (route: string) => Promise<unknown> {
     const endpoint = `repos/${encodeURIComponent(reference.org)}/${encodeURIComponent(reference.repo)}`;
     const repository = { provider: "github" as const, host: reference.provider, owner: reference.org, repo: reference.repo };
     const transport = stackTransport;
     return async (route) => {
-      if (transport) return await transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route });
+      if (read) return await read(repository, { path: endpoint + route }, signal);
+      if (transport) return await transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal);
       const response = await run(["api", "--hostname", reference.provider, endpoint + route]);
       return JSON.parse(response.stdout);
     };
@@ -552,16 +628,33 @@ export class GithubPrFetcher {
     reference: PullRequestReferenceIdentity,
     params: GithubMergeOptions,
     run: (args: string[]) => Promise<{ stdout: string }>,
+    signal?: AbortSignal,
   ): Promise<GithubStackMergeCheck> {
     const cwd = params.cwd;
-    const catalogs = cwd ? (await readStackClones([cwd])).flatMap(({ catalog }) => catalog.status === "ok" ? [catalog.catalog] : []) : [];
+    const catalogs = cwd ? (await readStackClones([cwd], { signal }, "merge-preflight"))
+      .flatMap(({ catalog }) => catalog.status === "ok" ? [catalog.catalog] : []) : [];
     const repository = { provider: "github" as const, host: reference.provider, owner: reference.org, repo: reference.repo };
     const transport = stackTransport;
-    return await checkGithubStackMerge(repository, reference.number, catalogs, this.githubGet(reference, run), async (query, variables) => {
+    const stackRead = params.confirmedQueue?.stackRead;
+    const githubGet = this.githubGet(reference, run, signal, stackRead);
+    let remaining = 8;
+    const assertBudget = () => {
+      if (params.confirmedQueue && remaining-- <= 0) {
+        throw new ForgeReadError("unavailable", "The protected queue stack preflight exceeded eight provider reads. Inspect the stack in GitHub.");
+      }
+    };
+    return await checkGithubStackMerge(repository, reference.number, catalogs, async (route) => {
+      assertBudget();
+      return githubGet(route);
+    }, async (query, variables) => {
+      assertBudget();
+      if (stackRead) {
+        return (await stackRead(repository, { graphql: true, path: "", body: { query, variables } }, signal) as { data?: unknown }).data;
+      }
       if (transport) {
         return (await transport.requestGithubForOperatorMergePreflight(repository, {
           graphql: true, path: "", body: { query, variables },
-        }) as { data?: unknown }).data;
+        }, signal) as { data?: unknown }).data;
       }
       try {
         const response = await run(["api", "graphql", "--hostname", reference.provider, "-f", `query=${query}`,
@@ -585,17 +678,9 @@ export class GithubPrFetcher {
     label: string,
     run: (args: string[], timeout?: number) => Promise<{ stdout: string }>,
     checkedBase?: string,
+    checkedHead?: string,
   ): Promise<{ summary: string; queued: true } | undefined> {
-    const host = ["--hostname", reference.provider];
-    const graphql = async (query: string, fields: string[]) => {
-      try {
-        const result = await run(["api", "graphql", ...host, "-f", `query=${query}`, ...fields]);
-        return (JSON.parse(result.stdout) as { data?: unknown }).data;
-      } catch (error) {
-        const detail = ghFailureLine(ghErrorDetail(error));
-        throw new Error(`gh api graphql failed: ${detail}${mergeScopeHint(detail)}`, { cause: error });
-      }
-    };
+    const graphql = this.queueGraphql(reference, run);
     let gate;
     try {
       gate = parseGithubMergeQueueGate(await graphql(GITHUB_MERGE_QUEUE_GATE_QUERY, [
@@ -613,9 +698,12 @@ export class GithubPrFetcher {
     }
     if (checkedBase !== undefined) assertStackMergeBaseUnchanged(checkedBase, gate.baseRef);
     if (!gate.required) return undefined;
+    if (checkedHead && gate.headSha && checkedHead !== gate.headSha) {
+      throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
+    }
     const result = await runGithubQueueMerge(gate, async (query, variables) => await graphql(query, [
       "-f", `id=${variables.id}`, ...(variables.head ? ["-f", `head=${variables.head}`] : []),
-    ]));
+    ]), checkedHead);
     if (result.action === "already_queued") {
       return { queued: true, summary: `${label} is already in the merge queue · ${describeMergeQueueState(result.status) ?? "queued"}` };
     }
@@ -625,6 +713,23 @@ export class GithubPrFetcher {
     return {
       queued: true,
       summary: `Added ${label} to the merge queue · ${describeMergeQueueState(result.status) ?? "queued"}`,
+    };
+  }
+
+  private queueGraphql(
+    reference: PullRequestReferenceIdentity, run: (args: string[]) => Promise<{ stdout: string }>, strict = false,
+  ) {
+    const host = ["--hostname", reference.provider];
+    return async (query: string, fields: string[]) => {
+      try {
+        const result = await run(["api", "graphql", ...host, "-f", `query=${query}`, ...fields]);
+        const parsed = JSON.parse(result.stdout) as { data?: unknown; errors?: unknown[] };
+        if (strict && parsed.errors?.length) throw new Error("GitHub returned a GraphQL error.");
+        return parsed.data;
+      } catch (error) {
+        const detail = ghFailureLine(ghErrorDetail(error));
+        throw new Error(`gh api graphql failed: ${detail}${mergeScopeHint(detail)}`, { cause: error });
+      }
     };
   }
 
@@ -669,6 +774,7 @@ export class GithubPrFetcher {
     try {
       const refs = repos.flatMap((repo) =>
         params.branches.map((branch) => ({
+          ...(repo.host !== "github.com" ? { host: repo.host } : {}),
           owner: repo.owner,
           repo: repo.repo,
           branch,
@@ -729,6 +835,7 @@ export class GithubPrFetcher {
     }
     try {
       const refs = repos.map((repo) => ({
+        ...(repo.host !== "github.com" ? { host: repo.host } : {}),
         owner: repo.owner,
         repo: repo.repo,
         branch: params.branch,
@@ -771,7 +878,12 @@ export class GithubPrFetcher {
       return [];
     }
     try {
-      const refs = repos.map((repo) => ({ owner: repo.owner, repo: repo.repo, sha }));
+      const refs = repos.map((repo) => ({
+        ...(repo.host !== "github.com" ? { host: repo.host } : {}),
+        owner: repo.owner,
+        repo: repo.repo,
+        sha,
+      }));
       return collectAnsweredPullRequests({
         refs,
         answers: await fetchForCommits(refs),
@@ -811,7 +923,7 @@ export class GithubPrFetcher {
       return undefined;
     }
     const ref = parsePrRefFromUrl(params.url);
-    if (!ref) {
+    if (!ref || !getForgeHostRegistry().isHostEnabled("github", ref.host ?? "github.com")) {
       return undefined;
     }
     try {

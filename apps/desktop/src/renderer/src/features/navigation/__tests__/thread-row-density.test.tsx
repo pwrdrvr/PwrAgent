@@ -107,7 +107,9 @@ describe("ThreadRow density", () => {
     const mark = container.querySelector(".thread-row__heading .thread-row__title-draft");
     expect(mark).toHaveAttribute("role", "img");
     expect(mark).toHaveAttribute("aria-label", "Unsent draft");
-    expect(mark).toHaveAttribute("data-tooltip", "Unsent draft in this thread");
+    // The row's card says it: pointing at the pencil marks the card's draft row.
+    expect(mark).toHaveAttribute("data-card-fact", "draft");
+    expect(mark).not.toHaveAttribute("data-tooltip");
     const title = container.querySelector(".thread-row__title");
     expect(mark?.compareDocumentPosition(title!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     // The Draft chip stays in the flow for X-ray but no longer survives

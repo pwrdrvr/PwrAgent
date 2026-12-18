@@ -14,6 +14,22 @@
 
 export type AutoCompactionDuringTurn = "steer" | "wait";
 
+/**
+ * Prompt-cache TTL tier for providers whose cache expiry depends on billing:
+ * Claude subscriptions keep caches warm for 1 hour; API billing keeps them
+ * warm for 5 minutes.
+ */
+export type ClaudePromptCacheTier = "subscription" | "api";
+
+export type IdleAutoCompactionPolicy = {
+  /** Prompt-cache TTL window in milliseconds. */
+  cacheTtlMs: number;
+  /** Compact this many ms before the prompt cache expires while still warm. */
+  leadMs: number;
+  /** Minimum context fill in tokens required before idle compaction triggers. */
+  minTokens: number;
+};
+
 export type DesktopAutoCompactionRule = {
   /** A backend id (`codex`, `claude`, `acp:<id>`) or `*` for every provider. */
   provider: string;
@@ -30,6 +46,19 @@ export type DesktopAutoCompactionRule = {
    * (on a provider that can), or wait for the turn to end. Absent is steer.
    */
   duringTurn?: AutoCompactionDuringTurn;
+  /**
+   * Opt-in prompt-cache-aware idle compaction: compact a long-idle thread
+   * shortly before its prompt cache expires while the cache is still warm.
+   */
+  idleBeforeCacheExpiry?: boolean;
+  /** Optional prompt-cache TTL override in minutes. Absent infers Claude's tier. */
+  idleCacheTtlMinutes?: number;
+  /** Optional lead time before cache expiry in minutes. Absent uses 2 minutes. */
+  idleLeadMinutes?: number;
+  /** Optional minimum context tokens before idle compaction triggers. */
+  idleMinTokens?: number;
+  /** Only an explicit token minimum opts into early compaction on a dependency wait. */
+  preSleepMinTokens?: number;
 };
 
 export type AutoCompactionRuleSource = "builtin" | "settings";
@@ -52,15 +81,29 @@ export const DEFAULT_AUTO_COMPACTION_PERCENT = 80;
  * start another one on the next report.
  */
 export const AUTO_COMPACTION_REARM_RATIO = 0.9;
+/** Claude subscription (OAuth / Max / Pro) prompt-cache TTL: 1 hour. */
+export const CLAUDE_SUBSCRIPTION_CACHE_TTL_MS = 60 * 60_000;
+/** Claude API billing prompt-cache TTL: 5 minutes. */
+export const CLAUDE_API_CACHE_TTL_MS = 5 * 60_000;
+/** Gemini on Antigravity prompt-cache TTL cliff: 5 minutes. */
+export const ANTIGRAVITY_GEMINI_CACHE_TTL_MS = 5 * 60_000;
+/** Default warm prompt-cache window (ms) for idle pre-sleep compaction when a provider has no explicit TTL. */
+export const DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS = 5 * 60_000;
+/** Default lead time before prompt-cache expiry to compact while warm (2 minutes). */
+export const CLAUDE_IDLE_COMPACTION_LEAD_MINUTES = 2;
+export const CLAUDE_IDLE_COMPACTION_LEAD_MS = CLAUDE_IDLE_COMPACTION_LEAD_MINUTES * 60_000;
+/** Default minimum context tokens before idle cache-expiry compaction triggers. */
+export const DEFAULT_IDLE_COMPACTION_MIN_TOKENS = 50_000;
+export const MIN_IDLE_CACHE_TTL_MINUTES = 3;
+export const MAX_IDLE_CACHE_TTL_MINUTES = 1_440;
+export const MIN_IDLE_COMPACTION_LEAD_MINUTES = 1;
+export const MAX_IDLE_COMPACTION_LEAD_MINUTES = 30;
+export const MIN_IDLE_COMPACTION_MIN_TOKENS = 1_000;
 
-/**
- * Gemini models: a 512k budget, compacting at 80% (409,600 tokens).
- * Antigravity reports a 1,048,576-token window for Gemini 4 Neon and has no
- * setting for when it compacts; answers degrade well before that.
- */
+/** Gemini on Antigravity uses a 512k budget and compacts at 80% (409,600 tokens). */
 export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [
   {
-    provider: AUTO_COMPACTION_ALL,
+    provider: "acp:antigravity",
     model: "gemini-*",
     enabled: true,
     contextWindowTokens: 512_000,
@@ -68,8 +111,43 @@ export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[]
   },
 ];
 
+/** Default effective rules when no saved rules are configured. */
+export const DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES: readonly EffectiveAutoCompactionRule[] =
+  BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" as const }));
+
 export function autoCompactionRuleKey(rule: Pick<DesktopAutoCompactionRule, "provider" | "model">): string {
   return JSON.stringify([rule.provider, rule.model]);
+}
+
+/** Structural equality for saved rule lists without allocating or serializing. */
+export function sameAutoCompactionRules(
+  left: readonly DesktopAutoCompactionRule[] | undefined,
+  right: readonly DesktopAutoCompactionRule[] | undefined,
+): boolean {
+  if (left === right) return true;
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const l = a[i]!;
+    const r = b[i]!;
+    if (
+      l.provider !== r.provider
+      || l.model !== r.model
+      || l.enabled !== r.enabled
+      || l.contextWindowTokens !== r.contextWindowTokens
+      || l.compactAtPercent !== r.compactAtPercent
+      || l.duringTurn !== r.duringTurn
+      || l.idleBeforeCacheExpiry !== r.idleBeforeCacheExpiry
+      || l.idleCacheTtlMinutes !== r.idleCacheTtlMinutes
+      || l.idleLeadMinutes !== r.idleLeadMinutes
+      || l.idleMinTokens !== r.idleMinTokens
+      || l.preSleepMinTokens !== r.preSleepMinTokens
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function readTrimmedString(value: unknown): string | undefined {
@@ -108,6 +186,38 @@ export function normalizeAutoCompactionRule(
   const duringTurn = value?.duringTurn === "wait" || value?.duringTurn === "steer"
     ? value.duringTurn
     : undefined;
+  const idleBeforeCacheExpiry = value?.idleBeforeCacheExpiry === true ? true : undefined;
+  const idleCacheTtlMinutes = readWholeNumberInRange(
+    value?.idleCacheTtlMinutes,
+    MIN_IDLE_CACHE_TTL_MINUTES,
+    MAX_IDLE_CACHE_TTL_MINUTES,
+  );
+  const rawIdleLeadMinutes = readWholeNumberInRange(
+    value?.idleLeadMinutes,
+    MIN_IDLE_COMPACTION_LEAD_MINUTES,
+    MAX_IDLE_COMPACTION_LEAD_MINUTES,
+  );
+  const idleLeadMinutes = rawIdleLeadMinutes !== undefined
+    && (idleCacheTtlMinutes === undefined || rawIdleLeadMinutes < idleCacheTtlMinutes)
+    ? rawIdleLeadMinutes
+    : undefined;
+  const idleMinTokens = readWholeNumberInRange(
+    value?.idleMinTokens,
+    MIN_IDLE_COMPACTION_MIN_TOKENS,
+    MAX_AUTO_COMPACTION_WINDOW_TOKENS,
+  );
+  const preSleepMinTokens = readWholeNumberInRange(
+    value?.preSleepMinTokens,
+    MIN_IDLE_COMPACTION_MIN_TOKENS,
+    MAX_AUTO_COMPACTION_WINDOW_TOKENS,
+  );
+  // Earlier Settings versions copied these hidden defaults into every
+  // edited Gemini rule. Editing the visible budget was never an opt-in.
+  const inheritedGeminiIdle = provider === "acp:antigravity"
+    && model === "gemini-*"
+    && idleCacheTtlMinutes === 5
+    && idleLeadMinutes === 2
+    && idleMinTokens === 150_000;
   return {
     provider,
     model,
@@ -115,6 +225,11 @@ export function normalizeAutoCompactionRule(
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(compactAtPercent !== undefined ? { compactAtPercent } : {}),
     ...(duringTurn ? { duringTurn } : {}),
+    ...(idleBeforeCacheExpiry && !inheritedGeminiIdle ? { idleBeforeCacheExpiry } : {}),
+    ...(idleCacheTtlMinutes !== undefined ? { idleCacheTtlMinutes } : {}),
+    ...(idleLeadMinutes !== undefined ? { idleLeadMinutes } : {}),
+    ...(idleMinTokens !== undefined ? { idleMinTokens } : {}),
+    ...(preSleepMinTokens !== undefined ? { preSleepMinTokens } : {}),
   };
 }
 
@@ -140,9 +255,17 @@ export function normalizeAutoCompactionRules(
 export function effectiveAutoCompactionRules(
   saved: readonly DesktopAutoCompactionRule[] | undefined,
 ): EffectiveAutoCompactionRule[] {
-  const savedByKey = new Map(
-    normalizeAutoCompactionRules(saved).map((rule) => [autoCompactionRuleKey(rule), rule]),
-  );
+  if (!saved || saved.length === 0) {
+    return BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" }));
+  }
+  const savedByKey = new Map<string, DesktopAutoCompactionRule>();
+  for (const value of saved) {
+    const rule = normalizeAutoCompactionRule(value);
+    if (!rule) continue;
+    const key = autoCompactionRuleKey(rule);
+    savedByKey.delete(key);
+    savedByKey.set(key, rule);
+  }
   const result: EffectiveAutoCompactionRule[] = [];
   for (const builtin of BUILTIN_AUTO_COMPACTION_RULES) {
     const key = autoCompactionRuleKey(builtin);
@@ -216,6 +339,8 @@ export type AutoCompactionThreshold = {
   compactAtPercent: number;
   /** Fill at or above this compacts. */
   triggerTokens: number;
+  /** Fill at or above this triggers pre-sleep compaction when going idle on a registered wait. */
+  preSleepTriggerTokens?: number;
   /** A held thread re-arms below this fill. */
   rearmTokens: number;
   duringTurn: AutoCompactionDuringTurn;
@@ -246,17 +371,186 @@ export function resolveAutoCompactionThreshold(params: {
     ...(budgetTokens !== undefined ? { budgetTokens } : {}),
     compactAtPercent,
     triggerTokens,
+    ...(rule.preSleepMinTokens !== undefined
+      ? { preSleepTriggerTokens: Math.min(rule.preSleepMinTokens, triggerTokens) }
+      : {}),
     rearmTokens: Math.floor(triggerTokens * AUTO_COMPACTION_REARM_RATIO),
     duringTurn: rule.duringTurn ?? "steer",
     rule,
   };
 }
 
-/** `gemini-*` reads "Gemini models"; an exact id reads as itself. */
+export type ContextWindowBudgetSummary = {
+  /** The window the provider reported. */
+  reportedContextWindow: number;
+  /** The smaller of the rule's budget and the reported window. */
+  effectiveContextWindow: number;
+  compactAtPercent: number;
+  triggerTokens: number;
+  /** Tokens left before PwrAgent compacts; 0 once past the trigger. */
+  tokensToTrigger: number;
+};
+
+export type MeasuredContextWindow = {
+  usedTokens: number;
+  /** Effective window: the matched rule's budget (capped at reported) or the reported window. */
+  effectiveContextWindow: number;
+  reportedContextWindow: number;
+  usedPercent: number;
+  remainingTokens: number;
+  remainingPercent: number;
+  budget?: ContextWindowBudgetSummary;
+};
+
+/**
+ * Measures a context-window reading against the thread's effective
+ * auto-compaction budget. Every live surface (composer moon, sidebar thread
+ * card, messaging status) calls this so percentages, limits, and compaction
+ * thresholds stay consistent with `resolveAutoCompactionThreshold`.
+ *
+ * Threads owned by another instance (`ownedElsewhere`) keep their reported
+ * window because the owning instance compacts by its own rules.
+ */
+export function measureContextWindowBudget(params: {
+  usedTokens: number;
+  reportedContextWindow: number;
+  /** Pre-resolved rules (avoids re-normalizing on hot event paths). */
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[] | undefined;
+  backend?: string;
+  model?: string;
+  ownedElsewhere?: boolean;
+}): MeasuredContextWindow {
+  const used = Number.isFinite(params.usedTokens) ? Math.max(0, params.usedTokens) : 0;
+  const reported = params.reportedContextWindow;
+  const threshold = params.backend && !params.ownedElsewhere
+    ? resolveAutoCompactionThreshold({
+        rules: params.effectiveRules
+          ?? (params.savedRules && params.savedRules.length > 0
+            ? effectiveAutoCompactionRules(params.savedRules)
+            : DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES),
+        backend: params.backend,
+        model: params.model,
+        reportedContextWindow: reported,
+      })
+    : undefined;
+  const effective = threshold?.effectiveContextWindow ?? reported;
+  const remainingTokens = Number.isFinite(effective) ? Math.max(0, effective - used) : 0;
+  const usedPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (used / effective) * 100))
+    : 0;
+  const remainingPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (remainingTokens / effective) * 100))
+    : 0;
+  return {
+    usedTokens: used,
+    effectiveContextWindow: effective,
+    reportedContextWindow: reported,
+    usedPercent,
+    remainingTokens,
+    remainingPercent,
+    ...(threshold
+      ? {
+          budget: {
+            reportedContextWindow: threshold.reportedContextWindow,
+            effectiveContextWindow: effective,
+            compactAtPercent: threshold.compactAtPercent,
+            triggerTokens: threshold.triggerTokens,
+            tokensToTrigger: Math.max(0, threshold.triggerTokens - used),
+          },
+        }
+      : {}),
+  };
+}
+
+export function resolveClaudePromptCacheTtlMs(tier: ClaudePromptCacheTier): number {
+  return tier === "subscription" ? CLAUDE_SUBSCRIPTION_CACHE_TTL_MS : CLAUDE_API_CACHE_TTL_MS;
+}
+
+function isAntigravityGeminiModel(model: string | undefined): boolean {
+  return typeof model === "string" && /^gemini-/iu.test(model.trim());
+}
+
+function resolveKnownPromptCacheTtlMs(params: {
+  rule: DesktopAutoCompactionRule;
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): number | undefined {
+  const { rule, backend, model, promptCacheTier } = params;
+  return rule.idleCacheTtlMinutes !== undefined
+    ? rule.idleCacheTtlMinutes * 60_000
+    : backend === "claude" && promptCacheTier
+      ? resolveClaudePromptCacheTtlMs(promptCacheTier)
+      : backend === "acp:antigravity" && isAntigravityGeminiModel(model)
+        ? ANTIGRAVITY_GEMINI_CACHE_TTL_MS
+        : undefined;
+}
+
+export type ResolvedIdleAutoCompactionPolicy = IdleAutoCompactionPolicy & {
+  rule: EffectiveAutoCompactionRule;
+};
+
+/**
+ * Resolves the prompt-cache-aware idle compaction policy for one thread, or
+ * undefined when the matching rule does not enable it, the cache TTL cannot
+ * be determined safely, or the lead window does not fit inside TTL.
+ */
+export function resolveIdleAutoCompactionPolicy(params: {
+  rules: readonly EffectiveAutoCompactionRule[];
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): ResolvedIdleAutoCompactionPolicy | undefined {
+  const rule = matchAutoCompactionRule(params.rules, params);
+  if (!rule?.enabled || !rule.idleBeforeCacheExpiry) return undefined;
+  const cacheTtlMs = resolveKnownPromptCacheTtlMs({
+    rule,
+    backend: params.backend,
+    model: params.model,
+    promptCacheTier: params.promptCacheTier,
+  });
+  if (cacheTtlMs === undefined || !Number.isFinite(cacheTtlMs) || cacheTtlMs <= 0) return undefined;
+  const leadMs = (rule.idleLeadMinutes ?? CLAUDE_IDLE_COMPACTION_LEAD_MINUTES) * 60_000;
+  if (!Number.isFinite(leadMs) || leadMs <= 0 || leadMs >= cacheTtlMs) return undefined;
+  const minTokens = rule.idleMinTokens ?? DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
+  return { cacheTtlMs, leadMs, minTokens, rule };
+}
+
+/**
+ * Resolves the warm prompt-cache window (ms) for idle pre-sleep compaction.
+ * Uses the rule's configured TTL or provider cache TTL when known, falling back
+ * to `DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS` so cold idle threads never fire
+ * pre-sleep compaction long after their last completed turn.
+ */
+export function resolvePreSleepWarmWindowMs(params: {
+  rules: readonly EffectiveAutoCompactionRule[];
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): number | undefined {
+  const rule = matchAutoCompactionRule(params.rules, params);
+  if (!rule?.enabled) return undefined;
+  const knownTtlMs = resolveKnownPromptCacheTtlMs({
+    rule,
+    backend: params.backend,
+    model: params.model,
+    promptCacheTier: params.promptCacheTier,
+  });
+  if (knownTtlMs !== undefined && Number.isFinite(knownTtlMs) && knownTtlMs > 0) {
+    return knownTtlMs;
+  }
+  return DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS;
+}
+
+/** `gemini-*` reads "Gemini models"; `gpt-6*` reads "GPT-6 models"; an exact id reads as itself. */
 export function describeAutoCompactionModelPattern(model: string): string {
   if (model === AUTO_COMPACTION_ALL) return "All models";
   if (!model.endsWith("*")) return model;
   const family = model.slice(0, -1).replace(/[-_.\s]+$/u, "");
   if (!family) return "All models";
+  if (/^gpt(?:-|$)/iu.test(family)) {
+    return `${family.replace(/^gpt/iu, "GPT")} models`;
+  }
   return `${family.charAt(0).toUpperCase()}${family.slice(1)} models`;
 }

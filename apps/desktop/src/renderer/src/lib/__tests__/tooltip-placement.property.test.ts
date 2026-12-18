@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   anchoredTooltipPosition,
+  belowTooltipPosition,
   TOOLTIP_GAP,
   type TooltipRect,
 } from "../tooltip-placement";
@@ -141,5 +142,45 @@ describe("anchoredTooltipPosition", () => {
       bounds: { left: 12, top: 40, right: 1160, bottom: 565 },
     });
     expect(placed.left).toBe(target.right + TOOLTIP_GAP);
+  });
+});
+
+/*
+ * A lens card opens under its own tab: below the tab, its left edge on the
+ * tab's, slid back inside the bounds (the lens row). Only when there is no
+ * room below does it take the anchored rule's answer.
+ */
+describe("belowTooltipPosition", () => {
+  it("opens under the target, lined up with its left edge and inside the bounds", () => {
+    fc.assert(fc.property(scene, ({ bounds, target, width, height }) => {
+      fc.pre(target.bottom + TOOLTIP_GAP + height <= bounds.bottom);
+      const position = belowTooltipPosition({ target, width, height, bounds });
+      expect(position.top).toBe(target.bottom + TOOLTIP_GAP);
+      if (width > bounds.right - bounds.left) {
+        // Wider than the bounds: it starts at their left edge.
+        expect(position.left).toBe(bounds.left);
+        return;
+      }
+      expect(position.left).toBeGreaterThanOrEqual(bounds.left);
+      expect(position.left + width).toBeLessThanOrEqual(bounds.right);
+      // On the target's left edge unless that would cross the right bound.
+      expect(position.left).toBe(Math.min(target.left, bounds.right - width));
+    }));
+  });
+
+  it("falls back to the anchored rule only when there is no room below", () => {
+    fc.assert(fc.property(scene, ({ bounds, target, width, height }) => {
+      fc.pre(target.bottom + TOOLTIP_GAP + height > bounds.bottom);
+      expect(belowTooltipPosition({ target, width, height, bounds }))
+        .toEqual(anchoredTooltipPosition({ target, width, height, bounds }));
+    }));
+  });
+
+  it("slides a card for the last tab back inside the lens row", () => {
+    // A 264px card under the Directories tab of a 340px sidebar.
+    const row = { left: 8, right: 331, top: 0, bottom: 760 };
+    const tab = { left: 267, right: 327, top: 50, bottom: 76 };
+    expect(belowTooltipPosition({ target: tab, width: 264, height: 100, bounds: row }))
+      .toEqual({ left: 67, top: 76 + TOOLTIP_GAP });
   });
 });

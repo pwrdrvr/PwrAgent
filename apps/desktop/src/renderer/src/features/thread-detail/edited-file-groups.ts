@@ -9,7 +9,7 @@ import {
   formatChangedFileSummary,
   readRendererSequence,
 } from "./live-transcript-activity";
-import { segmentedTranscriptDisplay, type SegmentedTranscriptDisplay } from "../../lib/segmented-transcript";
+import { appendedTranscriptPages, segmentedTranscriptDisplay, type SegmentedTranscriptDisplay } from "../../lib/segmented-transcript";
 
 /**
  * Upper bound on accumulated turn-groups kept by `collectEditedFileGroups`.
@@ -604,14 +604,8 @@ export function createEditedFileGroupsCollector(): EditedFileGroupsCollector {
           && previous.activityRevision === segments.activityRevision
           && previous.historicalActivityOverlays.length === segments.historicalActivityOverlays.length
           && previous.historicalActivityOverlays.every((entry, position) => entry === segments.historicalActivityOverlays[position]);
-        const appended: NonNullable<typeof segments.history.appendedPage>[] = [];
-        let bridge = segments.history;
-        while (historyUnchanged && (bridge.newestPage !== previous.history.newestPage
-          || bridge.oldestPage !== previous.history.oldestPage) && bridge.previous && bridge.appendedPage) {
-          appended.push(bridge.appendedPage);
-          bridge = bridge.previous;
-        }
-        if (!historyUnchanged || bridge.newestPage !== previous.history.newestPage || bridge.oldestPage !== previous.history.oldestPage) {
+        const appended = historyUnchanged ? appendedTranscriptPages(previous.history, segments.history) : undefined;
+        if (!appended) {
           reset(input.forkCreatedAt);
           let page = segments.history.oldestPage;
           while (page) {
@@ -620,7 +614,7 @@ export function createEditedFileGroupsCollector(): EditedFileGroupsCollector {
             page = page.newerPage;
           }
         } else {
-          for (const page of appended.reverse()) {
+          for (const page of appended) {
             for (const entry of segments.entriesForPage(page)) foldEntry(entry);
           }
         }

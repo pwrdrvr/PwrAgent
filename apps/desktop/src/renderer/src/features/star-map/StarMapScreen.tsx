@@ -1,4 +1,11 @@
+import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
+import { AppNoticeStack } from "../notifications/AppNoticeStack";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../notifications/app-notice-state";
+import { detachedRestoreNotices } from "../workspace-recovery/detached-restore-notice";
+import { useThreadActionUndo } from "../../lib/useThreadActionUndo";
 import { useStarMapForeground } from "./useStarMapForeground";
+import { StarMapPrWatchProviders } from "./StarMapPrWatchProviders";
 import {
   memo,
   useCallback,
@@ -7,6 +14,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type MutableRefObject,
@@ -16,11 +24,19 @@ import {
 import {
   buildThreadIdentityKey,
   type NavigationIdentity,
+  type NavigationReactionFacet,
+  type NavigationReactionFilter,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  isNavigationReactionFilterActive,
+  mergeNavigationReactionFacets,
+  normalizeNavigationReactionFilter,
+} from "@pwragent/shared/navigation-reaction-filter";
+import {
   formatFederationPeerDisplayLabel,
   formatFederationPeerDisplayLabelParts,
+  formatFederationPeerShortDisplayLabel,
   isRemoteFederationTarget,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
@@ -93,6 +109,7 @@ import {
 import {
   addAttentionCounts,
   addFilterMatchCounts,
+  countAttentionReactionFacets,
   countAttentionSignals,
   countFilterMatches,
   cycleFilterState,
@@ -570,6 +587,12 @@ type StarMapScreenProps = {
   pastedImageMaxPatches?: number;
   /** Settings -> General -> Reviews: whether a new review panel opens with Auto-fix on. */
   reviewAutoFixDefault?: boolean;
+  /**
+   * Whether Git settings let Auto-fix run here, so a PR card's Auto-fix row
+   * claims a wake only where main can dispatch one. Undefined until the
+   * settings load.
+   */
+  prAutoFixAvailable?: boolean;
   threadPricingSummaryEnabled?: boolean;
   /**
    * Which surface this is, for the published view snapshot. The map is its
@@ -617,6 +640,14 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
   const [filterSelection, setFilterSelection] =
     useState<StarMapFilterSelection>(() => readStoredFilterSelection());
+  const [reactionFilter, setReactionFilter] =
+    useState<NavigationReactionFilter | undefined>(undefined);
+  const handleReactionFilterChange = useCallback(
+    (next: NavigationReactionFilter | undefined) => {
+      setReactionFilter(normalizeNavigationReactionFilter(next));
+    },
+    [],
+  );
   const [viewportSize, setViewportSize] = useState<{
     width: number;
     height: number;
@@ -1361,6 +1392,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     enabled: localRowsAreOwnerMatched,
     active,
     filters: filterSelection,
+    reactions: reactionFilter,
     demandedIdentities: demandedLocalIdentities,
   });
   const localThreads = props.localThreads ?? localFeed.threads;
@@ -1371,6 +1403,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     enabled: active,
     demandedIdentitiesByInstance,
     filters: filterSelection,
+    reactions: reactionFilter,
     refreshNonce: remoteRefreshNonce,
   });
   const projectDescriptorsByInstance = useMemo(() => {
@@ -1381,6 +1414,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const projectPages = useStarMapProjectPages({
     desktopApi: props.desktopApi, enabled: orbitMode || projectsMode, active,
     localInstanceId, descriptors: projectDescriptorsByInstance, filters: filterSelection,
+    reactions: reactionFilter,
   });
   useEffect(() => {
     const pageError = [...projectPages.state.resources.values()]
@@ -1434,8 +1468,9 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const starMapProviderCatalogs = useThreadProviderCatalogs(starMapWindowBackends.backends, starMapOwnerBackends, undefined);
   const draftThreadKeys = props.draftThreadKeys ?? localDraftThreadKeys;
   const remoteGeometryError = remote.geometryErrorsByInstance.entries().next().value;
+  const failedPeer = remoteGeometryError && peers.find((peer) => peer.id === remoteGeometryError[0]);
   const remoteGeometryErrorText = remoteGeometryError
-    ? `${peers.find((peer) => peer.id === remoteGeometryError[0])?.label ?? remoteGeometryError[0]}: ${remoteGeometryError[1]}`
+    ? `${failedPeer ? formatFederationPeerShortDisplayLabel(failedPeer) : "Unknown peer"}: ${remoteGeometryError[1]}`
     : undefined;
   const federationLayoutReady =
     (!localRowsAreOwnerMatched || (localFeed.geometryReady && Boolean(localFeed.counts)) || Boolean(localFeed.error))
@@ -1545,15 +1580,15 @@ export function StarMapScreen(props: StarMapScreenProps) {
     // archive that hid it, and the rename its feed has not echoed yet.
     // Threads are rebuilt only while an edit is outstanding, so the
     // ordinary case keeps the identities the feed handed over.
-    const withLocalEdits = (threads: NavigationThreadSummary[]) => {
+    const withLocalEdits = (instanceId: string, threads: NavigationThreadSummary[]) => {
       const kept =
         archivedThreadKeys.size === 0
           ? threads
           : threads.filter(
               (thread) =>
-                !archivedThreadKeys.has(
-                  buildThreadIdentityKey(thread.source, thread.id),
-                ),
+                !archivedThreadKeys.has(starMapWorkspaceCardKey({
+                  instanceId, threadKey: buildThreadIdentityKey(thread.source, thread.id),
+                })),
             );
       if (renamedTitles.size === 0) return kept;
       return kept.map((thread) => {
@@ -1572,7 +1607,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     // locally-owned threads only, or pinned remote cards would double up.
     result.set(
       localInstanceId,
-      withLocalEdits(
+      withLocalEdits(localInstanceId,
         selectFilteredThreads({
           ownerMatched: localRowsAreOwnerMatched,
           threads: [...new Map([...localThreads, ...(projectThreadsByInstance.get(localInstanceId) ?? [])]
@@ -1582,6 +1617,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
               || !isRemoteFederationTarget(thread.federation.ref.target),
           ),
           selection: filterSelection,
+          reactions: reactionFilter,
           sessionKeys: props.sessionKeys,
           summonedKeys,
         }),
@@ -1590,12 +1626,13 @@ export function StarMapScreen(props: StarMapScreenProps) {
     for (const [instanceId, threads] of remote.threadsByInstance) {
       result.set(
         instanceId,
-        withLocalEdits(
+        withLocalEdits(instanceId,
           selectFilteredThreads({
             threads: [...new Map([...threads, ...(projectThreadsByInstance.get(instanceId) ?? [])]
               .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread])).values()],
             ownerMatched: true,
             selection: filterSelection,
+            reactions: reactionFilter,
             // Peers get the session keys too. Withholding them dropped
             // half of `isThreadActive` for every remote thread — a peer's
             // turn could only register through `threadStatus`, so the
@@ -1614,8 +1651,8 @@ export function StarMapScreen(props: StarMapScreenProps) {
     // so the caps cannot fold it away again.
     for (const summon of summonedThreads.values()) {
       const key = buildThreadIdentityKey(summon.source, summon.id);
-      if (archivedThreadKeys.has(key)) continue;
       const instanceId = threadOwnerInstanceId(summon, localInstanceId);
+      if (archivedThreadKeys.has(starMapWorkspaceCardKey({ instanceId, threadKey: key }))) continue;
       const present = result.get(instanceId) ?? [];
       if (
         present.some(
@@ -1645,6 +1682,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     localThreads,
     localRowsAreOwnerMatched,
     props.sessionKeys,
+    reactionFilter,
     remote,
     renamedTitles,
     summonedKeys,
@@ -1657,11 +1695,13 @@ export function StarMapScreen(props: StarMapScreenProps) {
     if (archivedThreadKeys.size === 0) return;
     const present = new Set<string>();
     for (const thread of localThreads) {
-      present.add(buildThreadIdentityKey(thread.source, thread.id));
+      present.add(starMapWorkspaceCardKey({
+        instanceId: threadOwnerInstanceId(thread, localInstanceId), threadKey: buildThreadIdentityKey(thread.source, thread.id),
+      }));
     }
-    for (const threads of remote.threadsByInstance.values()) {
+    for (const [instanceId, threads] of remote.threadsByInstance) {
       for (const thread of threads) {
-        present.add(buildThreadIdentityKey(thread.source, thread.id));
+        present.add(starMapWorkspaceCardKey({ instanceId, threadKey: buildThreadIdentityKey(thread.source, thread.id) }));
       }
     }
     setArchivedThreadKeys((current) => {
@@ -1672,7 +1712,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     // same reference when nothing is released, so identity would be a
     // stable dep too — but size makes the "runs when the set grows or
     // shrinks" intent explicit and cannot loop through its own setState.
-  }, [archivedThreadKeys.size, localThreads, remote]);
+  }, [archivedThreadKeys.size, localInstanceId, localThreads, remote]);
 
   // Release an optimistic title once a source has moved off the title the
   // rename replaced — to this window's name, to someone else's, or to
@@ -2085,10 +2125,12 @@ export function StarMapScreen(props: StarMapScreenProps) {
       ),
     [attentionByInstance],
   );
-  const hasFilterSelection = Object.keys(filterSelection).length > 0;
+  const reactionFilterActive = isNavigationReactionFilterActive(reactionFilter);
+  const hasFilterSelection = Object.keys(filterSelection).length > 0 || reactionFilterActive;
 
   const clearFilters = useCallback(() => {
     setFilterSelection({});
+    setReactionFilter(undefined);
     writeStoredFilterSelection({});
   }, []);
 
@@ -2112,6 +2154,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const filterCounts = useMemo(() => {
     let counts = localFeed.facets?.matches ?? countFilterMatches({
       selection: filterSelection,
+      reactions: reactionFilter,
       sessionKeys: props.sessionKeys,
       threads: (localRowsAreOwnerMatched ? [] : localThreads).filter(
         (thread) =>
@@ -2123,7 +2166,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
       counts = addFilterMatchCounts(counts, facets.matches);
     }
     return counts;
-  }, [filterSelection, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+  }, [filterSelection, reactionFilter, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
 
   /**
    * The Attention chip's two indicators.
@@ -2136,6 +2179,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
   const attentionCounts = useMemo(() => {
     let counts = localFeed.facets ? { activeLocal: localFeed.facets.active, activeRemote: 0, unread: localFeed.facets.unread } : countAttentionSignals({
       selection: filterSelection,
+      reactions: reactionFilter,
       sessionKeys: props.sessionKeys,
       threads: (localRowsAreOwnerMatched ? [] : localThreads).filter(
         (thread) =>
@@ -2147,7 +2191,42 @@ export function StarMapScreen(props: StarMapScreenProps) {
       counts = addAttentionCounts(counts, { activeLocal: 0, activeRemote: facets.active, unread: facets.unread });
     }
     return counts;
+  }, [filterSelection, reactionFilter, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+
+  // Sum per-instance emoji counts over the map's Attention population, matching
+  // `facetsByInstance`. Peers on older builds omit `attentionReactions`, so
+  // fall back to counting their loaded Attention rows.
+  const attentionReactionFacets = useMemo(() => {
+    const localFacets = localFeed.facets?.attentionReactions ?? countAttentionReactionFacets({
+      selection: filterSelection,
+      sessionKeys: props.sessionKeys,
+      threads: (localRowsAreOwnerMatched && localFeed.facets === undefined ? [] : localThreads).filter(
+        (thread) =>
+          !thread.federation
+          || !isRemoteFederationTarget(thread.federation.ref.target),
+      ),
+    });
+    const lists: Array<readonly NavigationReactionFacet[] | undefined> = [localFacets];
+    for (const [instanceId, facets] of remote.facetsByInstance) {
+      lists.push(
+        facets.attentionReactions ?? countAttentionReactionFacets({
+          selection: filterSelection,
+          sessionKeys: props.sessionKeys,
+          threads: remote.threadsByInstance.get(instanceId) ?? [],
+        }),
+      );
+    }
+    return mergeNavigationReactionFacets(lists);
   }, [filterSelection, localThreads, localRowsAreOwnerMatched, localFeed.facets, props.sessionKeys, remote]);
+
+  const attentionReactions = useMemo(
+    () => ({
+      facets: attentionReactionFacets,
+      filter: reactionFilter,
+      onChange: handleReactionFilterChange,
+    }),
+    [attentionReactionFacets, handleReactionFilterChange, reactionFilter],
+  );
 
   /**
    * Whether the Attention chip draws its remote-turn readout.
@@ -2185,12 +2264,13 @@ export function StarMapScreen(props: StarMapScreenProps) {
       if (
         filterCounts[definition.key] === 0
         && filterSelection[definition.key] === undefined
+        && !(definition.key === "attention" && reactionFilterActive)
       ) {
         droppable.add(index);
       }
     });
     return droppable;
-  }, [filterCounts, filterSelection, facetCountsKnown]);
+  }, [filterCounts, filterSelection, facetCountsKnown, reactionFilterActive]);
 
   useLayoutEffect(() => {
     const band = bandRef.current;
@@ -2260,7 +2340,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
     return () => observer.disconnect();
     // Counts and selection change chip widths and what may be dropped, so
     // both have to re-measure.
-  }, [droppableFilters, filterCounts, hasFilterSelection]);
+  }, [droppableFilters, filterCounts, hasFilterSelection, reactionFilter]);
 
   const lanes = useMemo(() => {
     const result = new Map<
@@ -3272,6 +3352,10 @@ export function StarMapScreen(props: StarMapScreenProps) {
     [desktopApi, onOpenLocalThread],
   );
 
+  const [undoNotices, dispatchUndoNotice] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+  const showUndoNotice = useCallback((notice: AppNoticeToastNotice) => dispatchUndoNotice({ type: "show", notice }), []);
+  const dismissUndoNotice = useCallback((id: string) => dispatchUndoNotice({ type: "dismiss", id }), []);
+  const pushThreadUndo = useThreadActionUndo(desktopApi, showUndoNotice, dismissUndoNotice);
   const [cardError, setCardError] = useState<string | undefined>(undefined);
 
   /**
@@ -3491,6 +3575,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
       describeFailure: (failed: number, total: number) => string;
       run: (target: StarMapCardTarget) => Promise<unknown> | undefined;
       targets: readonly StarMapCardTarget[];
+      onComplete?: () => void;
     }) => {
       const targets = [...options.targets];
       void Promise.allSettled(
@@ -3514,6 +3599,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
               : undefined;
           setCardError(detail ? `${summary}: ${detail}` : `${summary}.`);
         }
+        options.onComplete?.();
         for (const instanceId of new Set(
           targets.map((target) => target.instanceId),
         )) {
@@ -3649,17 +3735,15 @@ export function StarMapScreen(props: StarMapScreenProps) {
         actions.push({
           danger: true,
           key: "archive",
-          // The count is the operator's confirmation that the menu is about
-          // the cards they gathered, before they commit to the one action
-          // here they cannot undo from this surface.
           label:
             targets.all.length > 1
               ? `Archive ${targets.all.length} threads`
               : "Archive thread",
           onSelect: () => {
-            const keys = targets.all.map((target) =>
-              buildThreadIdentityKey(target.thread.source, target.thread.id),
-            );
+            const keys = targets.all.map(({ instanceId, thread }) => starMapWorkspaceCardKey({
+              instanceId, threadKey: buildThreadIdentityKey(thread.source, thread.id),
+            }));
+            let archived: Array<{ target: StarMapCardTarget; archivedAt: number }> = [];
             // Hide the cards NOW, all of them. A remote feed refreshes on
             // its own cadence, and an Archive that visibly does nothing
             // until the next tick reads as a broken button.
@@ -3669,6 +3753,62 @@ export function StarMapScreen(props: StarMapScreenProps) {
               return next;
             });
             runOnCardTargets({
+              onComplete: () => {
+                const restore = desktopApi.restoreThread;
+                if (!archived.length || !restore) return;
+                const single = archived.length === 1 ? archived[0] : undefined;
+                pushThreadUndo({
+                  title: single ? "Thread archived" : `${archived.length} threads archived`,
+                  message: single?.target.thread.title,
+                  run: async () => {
+                    const results = await Promise.allSettled(archived.map(({ target: { instanceId, thread }, archivedAt }) => restore({
+                      backend: thread.source,
+                      threadId: thread.id,
+                      expectedArchivedAt: archivedAt,
+                      federationTarget: thread.federation?.ref.target
+                        ?? (instanceId !== localInstanceId ? { scope: "remote", instanceId } : undefined),
+                    })));
+                    const failures: typeof archived = [];
+                    let skipped = 0;
+                    const restoredKeys = new Set<string>();
+                    const owners = new Set<string>();
+                    let firstError: unknown;
+                    for (const [index, result] of results.entries()) {
+                      const record = archived[index]!;
+                      const { target } = record;
+                      if (result.status === "rejected") {
+                        const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+                        if (message.includes(ARCHIVE_UNDO_SUPERSEDED_MESSAGE)) {
+                          skipped += 1;
+                          continue;
+                        }
+                        failures.push(record);
+                        firstError ??= message;
+                      } else {
+                        owners.add(target.instanceId);
+                        restoredKeys.add(starMapWorkspaceCardKey({
+                          instanceId: target.instanceId,
+                          threadKey: buildThreadIdentityKey(target.thread.source, target.thread.id),
+                        }));
+                      }
+                    }
+                    archived = failures;
+                    const responses = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+                    for (const notice of detachedRestoreNotices(responses, single?.target.thread.title)) showUndoNotice(notice);
+                    if (restoredKeys.size) setArchivedThreadKeys((current) => new Set([...current].filter((key) => !restoredKeys.has(key))));
+                    for (const instanceId of owners) void refreshOwner(instanceId);
+                    if (failures.length) return { retry: true, message: String(firstError) };
+                    if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: restoredKeys.size > 0 };
+                    if (single) {
+                      const { instanceId, thread } = single.target;
+                      return { threadLink: {
+                        backend: thread.source, threadId: thread.id, title: thread.title,
+                        ...(instanceId !== localInstanceId ? { instanceId } : {}),
+                      } };
+                    }
+                  },
+                });
+              },
               describeFailure: (failed, total) =>
                 total === 1
                   ? "Could not archive that thread"
@@ -3683,10 +3823,10 @@ export function StarMapScreen(props: StarMapScreenProps) {
                     backend: target.thread.source,
                     federationTarget:
                       target.thread.federation?.ref.target
-                      ?? readRendererFederationTarget(),
+                      ?? (target.instanceId !== localInstanceId ? { scope: "remote", instanceId: target.instanceId } : readRendererFederationTarget()),
                     threadId: target.thread.id,
                   })
-                  .then(() => {
+                  .then(({ archivedAt }) => {
                     const federationTarget =
                       target.thread.federation?.ref.target;
                     const ownerInstanceId =
@@ -3706,6 +3846,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
                     // forever. Per card and on success only: a card whose
                     // archive was refused is still sitting there, and
                     // still selected.
+                    archived.push({ target, archivedAt });
                     dropFromSelection(target);
                   })
                   .catch((error: unknown) => {
@@ -3714,7 +3855,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
                     // the four that worked.
                     setArchivedThreadKeys((current) => {
                       const next = new Set(current);
-                      next.delete(threadKey);
+                      next.delete(starMapWorkspaceCardKey({ instanceId: target.instanceId, threadKey }));
                       return next;
                     });
                     // Rethrown so the run still counts as a failure and
@@ -3738,7 +3879,10 @@ export function StarMapScreen(props: StarMapScreenProps) {
       dropFromSelection,
       localInstanceId,
       openThreadFully,
+      pushThreadUndo,
+      refreshOwner,
       runOnCardTargets,
+      showUndoNotice,
     ],
   );
 
@@ -4536,7 +4680,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
             "not_found",
             projectsMode
               ? "The projects lens draws no instance bodies. Fly to one of that instance's threads or clouds instead."
-              : `Instance ${target.instanceId} is not on the map. It may be offline and hidden.`,
+              : "That instance is not on the map. It may be offline and hidden.",
           );
         }
         flyToRect(pointAt(body.x, body.y), viewRef.current.scale);
@@ -4906,6 +5050,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
       }
       if (changes.clearFilters || changes.filters) {
         setFilterSelection(nextFilters);
+        if (changes.clearFilters) setReactionFilter(undefined);
         writeStoredFilterSelection(nextFilters);
       }
       agentViewBaseRef.current = {
@@ -6151,6 +6296,11 @@ export function StarMapScreen(props: StarMapScreenProps) {
   };
 
   return (
+    <StarMapPrWatchProviders
+      desktopApi={desktopApi}
+      showNotice={showUndoNotice}
+      prAutoFixAvailable={props.prAutoFixAvailable}
+    >
     <ThreadProvidersContext.Provider value={threadProviders}>
     <ThreadProviderCatalogsContext.Provider value={parentProviderCatalogs ?? starMapProviderCatalogs}>
     <div
@@ -6168,6 +6318,12 @@ export function StarMapScreen(props: StarMapScreenProps) {
           // bubbles here through the React tree. Closing a palette is not
           // also a request to drop the cards the operator gathered.
           if (jumpOpen) return;
+          // A card's enterable PR card portals to document.body: it is in
+          // this React tree but not in the map. Its Escape closes that
+          // card only, and so does Escape on the chip whose card is open,
+          // which is how the keyboard reaches it.
+          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
+          if (event.target instanceof Element && event.target.closest("[data-pr-chip][aria-describedby]")) return;
           event.stopPropagation();
           // Escape unwinds the selection; with nothing left to drop it
           // deliberately does nothing. The map lives in its own OS window
@@ -6850,6 +7006,22 @@ export function StarMapScreen(props: StarMapScreenProps) {
           }}
         />
       ) : null}
+      <AppNoticeStack
+        desktopApi={desktopApi}
+        durableNotices={undoNotices.durable}
+        onDismissDurable={dismissUndoNotice}
+        transientNotices={undoNotices.transient.map((notice) => ({ notice, onDismiss: () => dismissUndoNotice(notice.id) }))}
+        onOpenThread={(link) => {
+          if (link.instanceId) {
+            const target = { scope: "remote" as const, instanceId: link.instanceId };
+            void desktopApi?.openFederationWindow?.({
+              target, initialThread: { target, backend: link.backend, threadId: link.threadId },
+            });
+          } else {
+            void desktopApi?.openStarMapThreadInMainWindow?.({ backend: link.backend, threadId: link.threadId });
+          }
+        }}
+      />
       {cardError || localFeed.error || remoteGeometryErrorText ? (
         <p className="star-map__card-error" role="alert">
           {cardError ?? localFeed.error ?? remoteGeometryErrorText}
@@ -6926,6 +7098,9 @@ export function StarMapScreen(props: StarMapScreenProps) {
                   definition.key === "attention" ? attentionCounts : undefined
                 }
                 showRemoteTurns={showRemoteTurns}
+                reactions={
+                  definition.key === "attention" ? attentionReactions : undefined
+                }
                 dropped={filterFit === "reduced" && droppableFilters.has(index)}
                 onCycle={() => cycleFilter(definition.key)}
               />
@@ -6947,6 +7122,7 @@ export function StarMapScreen(props: StarMapScreenProps) {
             attentionKnown={attentionCountsKnown}
             attention={attentionCounts}
             showRemoteTurns={showRemoteTurns}
+            reactions={attentionReactions}
             onCycle={cycleFilter}
             onClear={clearFilters}
           />
@@ -7043,5 +7219,6 @@ export function StarMapScreen(props: StarMapScreenProps) {
     </div>
     </ThreadProviderCatalogsContext.Provider>
     </ThreadProvidersContext.Provider>
+    </StarMapPrWatchProviders>
   );
 }

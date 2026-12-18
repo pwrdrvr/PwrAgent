@@ -1,8 +1,9 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { SelectedThreadDock } from "../SelectedThreadDock";
+import { DOCK_HOLD_ATTRIBUTE, holdThreadDock } from "../selected-thread-dock-reserve";
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 let scrollIntoView: ReturnType<typeof vi.fn>;
@@ -47,7 +48,7 @@ const THREAD = {
  */
 function mountList(
   rowTop: number,
-  options?: { duplicateTop?: number; hidden?: boolean },
+  options?: { duplicateTop?: number; hidden?: boolean; divider?: boolean },
 ): HTMLDivElement {
   const region = document.createElement("div");
   region.className = "sidebar__scroll-region";
@@ -69,6 +70,11 @@ function mountList(
         <div class="thread-row-shell" data-thread-key="open" data-thread-directory-key="pwragent">
           <div class="thread-row is-selected" data-row="open"><button class="thread-row__open"></button></div>
         </div>
+        ${options?.divider ? `
+        <div class="directory-row__threads-slot">
+          <span class="directory-row__thread-divider-origin"></span>
+          <button class="directory-row__thread-divider" data-section="unpinned"></button>
+        </div>` : ""}
       </section>
     </div>`;
   document.body.append(region);
@@ -141,6 +147,23 @@ describe("SelectedThreadDock", () => {
     expect(dock()).toBeNull();
   });
 
+  it("uses the selected starting row as its visible and scroll-to target", async () => {
+    const region = mountList(250);
+    const row = region.querySelector<HTMLElement>("[data-row='open']")!;
+    row.parentElement!.removeAttribute("data-thread-key");
+    const view = renderDock(region);
+    expect(dock()).not.toBeNull();
+    row.parentElement!.setAttribute("data-starting-thread-key", "open");
+    await waitFor(() => expect(dock()).toBeNull());
+
+    place(row, 900, 60);
+    view.rerender(dockElement(region, "open", {}));
+    act(() => dock()?.click());
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(revealHidden).not.toHaveBeenCalled();
+    expect(row.querySelector("button")).toBe(document.activeElement);
+  });
+
   it("docks at the list's top edge, above the stuck project header, when the row left upward", () => {
     const region = mountList(-300);
     renderDock(region);
@@ -161,10 +184,57 @@ describe("SelectedThreadDock", () => {
     view.rerender(dockElement(region, "open", {}));
     expect(dock()?.dataset.edge).toBe("bottom");
     expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
-    expect(region.querySelector(".selected-thread-dock-band")).toBeNull();
+    expect(region.querySelector(".selected-thread-dock-band--top")).toBeNull();
     view.unmount();
     expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
     expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("");
+  });
+
+  // A pressed disclosure that followed the dock's arrival holds the list
+  // there. The dock judges the row as if it were not there, so by that
+  // measure the follow can uncover the row; leaving then would drop the
+  // band the control followed, a reserve from where it was pressed.
+  describe("held by a press", () => {
+    it("stays at its edge while the list rests where the press held it", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      expect(dock()?.dataset.edge).toBe("top");
+      holdThreadDock(region, 0);
+      // Uncovered as if the dock were gone, but under its 58px strip.
+      place(region.querySelector("[data-row='open']")!, 120, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()?.dataset.edge).toBe("top");
+      expect(region.classList.contains("has-selected-thread-dock-top")).toBe(true);
+    });
+
+    it("leaves, though held, once its row shows beside the dock", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 0);
+      place(region.querySelector("[data-row='open']")!, 300, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()).toBeNull();
+    });
+
+    it("leaves, and ends the hold, once the list has moved from there", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 40);
+      place(region.querySelector("[data-row='open']")!, 300, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()).toBeNull();
+      expect(region.hasAttribute(DOCK_HOLD_ATTRIBUTE)).toBe(false);
+      expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
+    });
+
+    it("keeps only the thread it was placed for", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 0);
+      // The batch row at 300 is in view: the next thread needs no dock.
+      view.rerender(dockElement(region, "other", {}));
+      expect(dock()).toBeNull();
+    });
   });
 
   // A project-index jump lands its project under the dock, and the jump can
@@ -268,6 +338,83 @@ describe("SelectedThreadDock", () => {
     expect(dock()?.style.getPropertyValue("--selected-thread-dock-bottom")).toBe("0px");
   });
 
+  /*
+   * PwrAgent's Unpinned divider (24px) is stuck to the list's bottom edge at
+   * y=500 while the project's pins run past it; its own place in the flow
+   * is far below, at y=1200. While the region carries the bottom class, the
+   * divider sticks higher by the reserve, as the headers stick lower for a
+   * top dock. As in the app, the lane has a 16px end pad that sticky boxes
+   * stop above, and the divider's inset cancels it.
+   */
+  function stickDividerToBottom(region: HTMLElement): HTMLElement {
+    const divider = region.querySelector<HTMLElement>(".directory-row__thread-divider")!;
+    const lifted = (): number => region.classList.contains("has-selected-thread-dock-bottom") ? 58 : 0;
+    vi.spyOn(divider, "getBoundingClientRect").mockImplementation(() => {
+      const top = 476 - lifted();
+      return { x: 0, y: top, top, bottom: top + 24, left: 0, right: 300, width: 300, height: 24, toJSON: () => ({}) } as DOMRect;
+    });
+    place(region.querySelector(".directory-row__thread-divider-origin")!, 1200, 0);
+    const lane = region.querySelector<HTMLElement>(".directory-groups")!;
+    const computed = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      if (element === lane) {
+        return { paddingBottom: "16px", overflowY: "auto", getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+      }
+      if (element !== divider) return computed(element, pseudo);
+      return { bottom: `${lifted() - 16}px`, getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+    });
+    return divider;
+  }
+
+  // The dock keeps the list's own edge, as at the top. Above a stuck divider
+  // it rode up and down by however many dividers were stacked at the edge.
+  it("docks at the list's bottom edge, below the stuck dividers, which rise to make room", () => {
+    const region = mountList(900, { divider: true });
+    stickDividerToBottom(region);
+    const view = renderDock(region);
+    expect(dock()?.dataset.edge).toBe("bottom");
+    expect(dock()?.style.getPropertyValue("--selected-thread-dock-bottom")).toBe("0px");
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(true);
+    expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
+    expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("58px");
+    expect(region.querySelector(".selected-thread-dock-band--bottom")).not.toBeNull();
+    // Off the top instead: the dividers have their place back.
+    place(region.querySelector("[data-row='open']")!, -300, 60);
+    view.rerender(dockElement(region, "open", {}));
+    expect(dock()?.dataset.edge).toBe("top");
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(false);
+    place(region.querySelector("[data-row='open']")!, 900, 60);
+    view.rerender(dockElement(region, "open", {}));
+    view.unmount();
+    expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(false);
+    expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("");
+  });
+
+  // The mirror of the top: the rule reads the list as it lies without the
+  // lift, so the dock shows exactly when the row is lost under the divider's
+  // own place, whether it was already docked or not.
+  it("shows exactly when the row is lost under the bottom divider's own place, from either state", () => {
+    const shown = (rowTop: number): number => Math.max(0, Math.min(rowTop + 60, 476) - rowTop);
+    for (const start of [900, 250]) {
+      for (const rowTop of [380, 400, 410, 416, 417, 418, 440, 476, 500]) {
+        const region = mountList(start, { divider: true });
+        stickDividerToBottom(region);
+        const view = renderDock(region);
+        place(region.querySelector("[data-row='open']")!, rowTop, 60);
+        const seen: (string | undefined)[] = [];
+        for (let pass = 0; pass < 4; pass += 1) {
+          view.rerender(dockElement(region, "open", {}));
+          seen.push(dock()?.dataset.edge);
+        }
+        const expected = shown(rowTop) >= 39 ? undefined : "bottom";
+        expect(seen, `from ${start}, row at ${rowTop}`).toEqual([expected, expected, expected, expected]);
+        expect(region.classList.contains("has-selected-thread-dock-bottom")).toBe(expected === "bottom");
+        view.unmount();
+        region.remove();
+      }
+    }
+  });
+
   it("names the thread and the project its row sits under", () => {
     renderDock(mountList(900));
     // Its text is its name. An `aria-label` that left the time or project out
@@ -351,6 +498,7 @@ describe("SelectedThreadDock", () => {
       place(region.querySelector("[data-header='pwragent']")!, 100, 30);
       place(region.querySelector("[data-directory-key='pwragent']")!, 100, 30);
       closeProject(region, "pwragent");
+      place(region.querySelector("[data-header='pwragent'] .directory-row__summary")!, 100, 30);
       renderDock(region, "open", { directoryKeys: ["pwragent"] });
       expect(dock()).toBeNull();
     });
@@ -370,7 +518,36 @@ describe("SelectedThreadDock", () => {
       const region = mountList(900, { hidden: true });
       place(region.querySelector("[data-directory-key='pwrgit']")!, 100, 30);
       closeProject(region, "pwrgit");
+      place(region.querySelector("[data-header='pwrgit'] .directory-row__summary")!, 100, 30);
       renderDock(region, "open", { directoryKeys: ["pwragent", "pwrgit"] });
+      expect(dock()).toBeNull();
+    });
+
+    it("reads a project holder's header without searching the rows below it", () => {
+      // Measured on every scroll frame: a query over an open project's
+      // section visits each of its rows.
+      const region = mountList(900, { hidden: true });
+      const queried: Element[] = [];
+      const querySelector = Element.prototype.querySelector;
+      vi.spyOn(Element.prototype, "querySelector").mockImplementation(function (this: Element, selector: string) {
+        if (selector.includes("directory-row__summary")) queried.push(this);
+        return querySelector.call(this, selector);
+      });
+      renderDock(region, "open", { directoryKeys: ["pwragent"] });
+      expect(dock()?.dataset.edge).toBe("bottom");
+      expect(queried.length).toBeGreaterThan(0);
+      expect(queried.every((element) => element.classList.contains("directory-row__header"))).toBe(true);
+    });
+
+    it("judges a closed project by its header, not the section's few pixels above it", () => {
+      // A pressed header held where it was pressed, at the list's top edge:
+      // the section's box starts just above the edge, the header inside it.
+      const region = mountList(900, { hidden: true });
+      place(region.querySelector("[data-header='pwrgit']")!, -200, 30);
+      place(region.querySelector("[data-directory-key='pwragent']")!, 98, 28);
+      closeProject(region, "pwragent");
+      place(region.querySelector("[data-header='pwragent'] .directory-row__summary")!, 100, 26);
+      renderDock(region, "open", { directoryKeys: ["pwragent"] });
       expect(dock()).toBeNull();
     });
 

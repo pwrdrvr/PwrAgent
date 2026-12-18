@@ -1,3 +1,8 @@
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
+import { PlanStepStream, type PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 
 export const FEDERATION_EVENT_STREAM_METHOD = "backend.eventStream";
@@ -9,10 +14,101 @@ type Change =
   | { path: string[]; remove: true }
   | { path: string[]; start: number; deleteCount: number; items: Json[] };
 
-export type FederationStreamPayload = AgentEvent & {
+export type FederationStreamPayload = PlanStreamFrame & {
+  /** The owner has already applied its streaming deadline and lifecycle barriers. */
+  ownerFlushed?: true;
   stream?: FederationEventStreamCursor;
   accountingPatch?: { baseSequence: number; changes: Change[] };
 };
+
+export type AgentEventFederationPolicy =
+  | "core"
+  | "federated"
+  | "local_only"
+  | "viewer_attached";
+
+/**
+ * Exhaustive Federation transport policy for every `AgentEvent` field.
+ * Adding a field to `AgentEvent` fails typecheck until it is classified here,
+ * and `pickFederatedAgentEventFields` derives both its return type and runtime
+ * key list directly from this table.
+ */
+export const AGENT_EVENT_FEDERATION_POLICY = {
+  backend: "core",
+  notification: "core",
+  relatedReviewTurnId: "federated",
+  navigationDirectoryScope: "federated",
+  errorNoticeContext: "federated",
+  usagePricingAt: "federated",
+  rendererImageParts: "federated",
+  navigationPullRequestKeyAliases: "local_only",
+  federationLocalOnly: "local_only",
+  federationTarget: "viewer_attached",
+  rendererActivityEntry: "viewer_attached",
+} as const satisfies Record<keyof AgentEvent, AgentEventFederationPolicy>;
+
+export type FederatedAgentEventKey = {
+  [K in keyof typeof AGENT_EVENT_FEDERATION_POLICY]: (typeof AGENT_EVENT_FEDERATION_POLICY)[K] extends "federated"
+    ? K
+    : never;
+}[keyof typeof AGENT_EVENT_FEDERATION_POLICY];
+
+const FEDERATED_AGENT_EVENT_KEYS = (
+  Object.keys(AGENT_EVENT_FEDERATION_POLICY) as Array<keyof AgentEvent>
+).filter(
+  (key): key is FederatedAgentEventKey =>
+    AGENT_EVENT_FEDERATION_POLICY[key] === "federated",
+);
+
+const FEDERATION_STREAM_FRAME_KEYS = {
+  ownerFlushed: true,
+  stream: true,
+  accountingPatch: true,
+  planRevision: true,
+  planSplice: true,
+} as const satisfies Record<Exclude<keyof FederationStreamPayload, keyof AgentEvent>, true>;
+
+const KNOWN_FEDERATED_EVENT_AND_FRAME_KEYS = new Set<string>([
+  ...Object.keys(AGENT_EVENT_FEDERATION_POLICY),
+  ...Object.keys(FEDERATION_STREAM_FRAME_KEYS),
+]);
+
+/**
+ * Flags runtime keys on an `AgentEvent` or `FederationStreamPayload` that are
+ * absent from `AGENT_EVENT_FEDERATION_POLICY` (e.g. dynamic casts or peer
+ * schema skew) without allocating on the happy path.
+ */
+export function observeFederatedAgentEventKeys(
+  event: Partial<AgentEvent> & Record<string, unknown>,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  for (const key in event) {
+    if (!Object.hasOwn(event, key) || event[key] === undefined) continue;
+    if (!KNOWN_FEDERATED_EVENT_AND_FRAME_KEYS.has(key)) {
+      registry.record({
+        kind: "federated-agent-event-key-drift",
+        surface: "main",
+        reason: "unclassified-event-key",
+        detailCode: key,
+      });
+    }
+  }
+}
+
+/** Copies every owner-authored metadata field allowed across Federation hops. */
+export function pickFederatedAgentEventFields(
+  event: Partial<AgentEvent>,
+): Pick<AgentEvent, FederatedAgentEventKey> {
+  observeFederatedAgentEventKeys(event as Partial<AgentEvent> & Record<string, unknown>);
+  const picked: Pick<AgentEvent, FederatedAgentEventKey> = {};
+  for (const key of FEDERATED_AGENT_EVENT_KEYS) {
+    const value = event[key];
+    if (value === undefined) continue;
+    if (key === "relatedReviewTurnId" && !value) continue;
+    (picked as Record<string, unknown>)[key] = value;
+  }
+  return picked;
+}
 
 function equal(left: Json, right: Json): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -130,6 +226,7 @@ function applyChanges(previous: Json, changes: Change[]): Json {
  * Bounds apply on both ends; a missing baseline asks for a fresh subscription.
  */
 export class FederationAccountingStream {
+  private readonly plans = new PlanStepStream();
   private readonly baselines = new Map<string, { params: Json; sequence: number; bytes: number }>();
   private bytes = 0;
 
@@ -161,8 +258,8 @@ export class FederationAccountingStream {
     this.bytes += bytes;
   }
 
-  encode(event: AgentEvent, stream: FederationEventStreamCursor): FederationStreamPayload {
-    const full = { ...event, stream };
+  encode(event: AgentEvent, stream: FederationEventStreamCursor, planStepChanges = false): FederationStreamPayload {
+    const full = { ...(planStepChanges ? this.plans.encode(event) : event), stream };
     const key = this.key(event);
     if (!key) return full;
     const next = JSON.parse(JSON.stringify(event.notification.params)) as Json;
@@ -179,7 +276,10 @@ export class FederationAccountingStream {
   decode(event: FederationStreamPayload): AgentEvent | undefined {
     const key = this.key(event);
     if (event.accountingPatch && (!key || !event.stream)) return undefined;
-    let params = event.notification.params as unknown as Json;
+    if ((event.planRevision !== undefined || event.planSplice !== undefined) && (event.accountingPatch || !event.stream)) return undefined;
+    const decoded = this.plans.decode(event);
+    if (!decoded) return undefined;
+    let params = decoded.notification.params as unknown as Json;
     if (event.accountingPatch) {
       const previous = this.baselines.get(key!);
       if (!previous || previous.sequence !== event.accountingPatch.baseSequence) return undefined;
@@ -195,12 +295,7 @@ export class FederationAccountingStream {
     return {
       backend: event.backend,
       notification: { method: event.notification.method, params },
-      ...(event.relatedReviewTurnId ? { relatedReviewTurnId: event.relatedReviewTurnId } : {}),
-      ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
-      ...(event.rendererImageParts ? { rendererImageParts: event.rendererImageParts } : {}),
-      ...(event.errorNoticeContext
-        ? { errorNoticeContext: event.errorNoticeContext }
-        : {}),
+      ...pickFederatedAgentEventFields(event),
     } as AgentEvent;
   }
 }

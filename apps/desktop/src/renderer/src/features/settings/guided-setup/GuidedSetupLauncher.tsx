@@ -1,11 +1,14 @@
 import { createContext, useContext, type ReactNode } from "react";
+import type { FederationPairingDeepLinkPayload } from "@pwragent/shared/contracts/federation";
 import type { AgentTabId } from "./AgentSetupSteps";
 import type { GuidedMessagingProvider } from "./messaging-setup-flow";
 
 export type GuidedSetupRequest =
   | { flow: "agents"; agent?: AgentTabId }
   | { flow: "codex-profiles" }
-  | { flow: "messaging"; provider?: GuidedMessagingProvider };
+  | { flow: "messaging"; provider?: GuidedMessagingProvider }
+  | { flow: "federation-pair-host"; startAt?: "route" | "code" }
+  | { flow: "federation-pair-join"; prefill?: FederationPairingDeepLinkPayload };
 
 type Launch = (request: GuidedSetupRequest) => void;
 

@@ -1,3 +1,4 @@
+import * as containment from "../member-containment";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,8 +26,13 @@ import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
 import * as appState from "../state/app-state";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
+import type { ThreadTodoFeedOwner } from "../thread-todos/thread-todo-feed";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
-import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
+import {
+  installThreadTodoRuntime,
+  resetThreadTodoServiceForTests,
+  setThreadTodoMergeOfferGate,
+} from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -73,9 +79,16 @@ function reviewPr(number: number, repo = "widgets"): PrSummary {
   };
 }
 
-async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = new PullRequestRepositoryAliases()) {
+async function reviewTodoRuntime(
+  cwd: string,
+  prs: PrSummary[] = [],
+  aliases = new PullRequestRepositoryAliases(),
+  director = false,
+  mergeOfferGate?: (thread: { backend: string; threadId: string }, pullRequest: string) => Promise<string | undefined>,
+) {
   const db = openInMemoryStateDb();
   onTestFinished(() => {
+    setThreadTodoMergeOfferGate(undefined);
     resetThreadTodoServiceForTests();
     vi.restoreAllMocks();
     db.close();
@@ -87,17 +100,53 @@ async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = n
   let handler: PwrAgentThreadTodoHandler | undefined;
   const registry = {
     onEvent: () => () => {},
+    isPrivateDirectorWorker: (_backend: string, threadId: string) => director && threadId === "private-worker",
+    canDirectorOpenThread: ({ turnId }: { turnId?: string }) => director && turnId === "active-turn",
+    resolveAgentCallerExecutionMode: async () => "default",
     setPwrAgentThreadTodoHandler: (value: PwrAgentThreadTodoHandler) => { handler = value; },
     resolveThreadWorkspaceCwd: async () => cwd,
     resolveThreadPrimaryDirectory: async () => undefined,
     canonicalizeNavigationPullRequests: async (rows: PrSummary[]) => rows.map((row) => aliases.canonicalize(row)),
   };
+  const federation = vi.fn(async () => ({
+    ok: true as const, data: {
+      instanceId: "studio", instanceLabel: "Studio", isLocal: false, complete: true,
+      projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true }],
+    },
+  }));
+  setThreadTodoMergeOfferGate(mergeOfferGate);
+  const loadOwners = vi.fn<() => Promise<ThreadTodoFeedOwner[]>>(async () => []);
+  const broadcast = vi.fn();
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
-    broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
-    feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+    ...(director ? { federation } : {}),
+    broadcast, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+    feed: { loadOwners, managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
+    overlay, loadOwners, broadcast,
+    // Public placement writes always record a backend and reject cycles.
+    // Seed legacy and cyclic rows in the same storage the tools actually read.
+    seedLink(threadId: string, parentThreadId: string, backend: "claude" | "codex" = "claude", handoff = false) {
+      db.raw.prepare("INSERT OR REPLACE INTO threads(thread_id, payload) VALUES (?, ?)").run(
+        backend + ":" + threadId, JSON.stringify({
+          backend, threadId, parentThreadId, parentThreadBackend: backend === "codex" ? backend : undefined,
+          executionMode: "default", extraLinkedDirectories: [],
+          ...(handoff ? {
+            handoffOrigin: {
+              sourceBackend: backend, sourceThreadId: parentThreadId, groupingMode: "subthread", seedMode: "clean",
+              createdAt: 1, workspace: {
+                mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+              },
+            },
+          } : {}),
+        }),
+      );
+    },
+    handler: () => handler!,
+    dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
+    federation,
+    openCards: () => new ThreadTodoStore(db).list({ status: "open" }),
     add: (pullRequest: string | number) => tool("add_todo", handler).dispatch({
       title: "Review the PR", action: { type: "start_review", pullRequest },
     }, CONTEXT),
@@ -491,6 +540,153 @@ describe("thread to-do tool dispatch", () => {
     );
   });
 
+  it.each(["list_todos", "resolve_todo"] as const)("never joins parent links across a move in %s", async (name) => {
+    const { handler, overlay } = await reviewTodoRuntime(process.cwd());
+    const leaf = { backend: "codex" as const, threadId: "leaf" };
+    const middle = { backend: "codex" as const, threadId: "middle" };
+    const { todo } = await handler().add(leaf, { title: "Keep" });
+    await overlay.setThreadParent({ ...leaf, parentThreadId: middle.threadId });
+    const pending = tool(name, handler()).dispatch(name === "list_todos" ? leaf : { ...leaf, id: todo.id }, CONTEXT);
+    // Both writes run synchronously before the next microtask. Neither the
+    // original tree nor either subsequent tree puts leaf under the caller.
+    const moved = overlay.setThreadParent({ ...leaf, parentThreadId: "side" });
+    const attached = overlay.setThreadParent({ ...middle, parentThreadId: CONTEXT.threadId });
+    await Promise.all([moved, attached]);
+    expect(await pending).toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler().list(leaf, "open")).toMatchObject([{ id: todo.id }]);
+  });
+
+  it("indexes owner rows once per concurrent legacy batch and refreshes on the next call", async () => {
+    const { handler, loadOwners, seedLink } = await reviewTodoRuntime(process.cwd());
+    const list = tool("list_todos", handler());
+    let visits = 0;
+    const owners = Array.from({ length: 8 }, (_, i) => ({
+      source: "codex" as const, title: "Owner",
+      get id() { visits++; return i ? String(i) : CONTEXT.threadId; },
+    }));
+    loadOwners.mockResolvedValue(owners);
+    const targets = ["first", "second", "third"].map((threadId) => {
+      seedLink(threadId, CONTEXT.threadId);
+      return { backend: "claude" as const, threadId };
+    });
+    const results = await Promise.all(targets.map((target) => list.dispatch(target, CONTEXT)));
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(visits).toBe(owners.length);
+    loadOwners.mockResolvedValue([]);
+    expect(await list.dispatch(targets[0]!, CONTEXT)).toMatchObject({ ok: false });
+  });
+
+  it("revokes both tools when a persisted handoff is detached", async () => {
+    const { overlay, handler } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "codex" as const, threadId: "handoff" };
+    await overlay.setThreadParent({ ...target, parentThreadId: CONTEXT.threadId });
+    await overlay.setThreadHandoffOrigin({
+      ...target,
+      handoffOrigin: {
+        sourceBackend: CONTEXT.backend, sourceThreadId: CONTEXT.threadId, groupingMode: "subthread",
+        seedMode: "clean", createdAt: 1, workspace: {
+          mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+        },
+      },
+    });
+    const { todo } = await handler().add(target, { title: "Keep" });
+    const list = tool("list_todos", handler());
+    expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: true });
+    await overlay.setThreadParent({ ...target, parentThreadId: null });
+    expect((await overlay.getThreadOverlayState(target))?.handoffOrigin).toBeDefined();
+    expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: false, code: "not_found" });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler().list(target, "open")).toMatchObject([{ id: todo.id }]);
+  });
+
+  it.each([true, false])("allows a remote edge above the caller (immediate=%s)", async (immediate) => {
+    const { overlay, handler } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "codex" as const, threadId: "local" };
+    await overlay.setThreadParent({ ...target, parentThreadId: CONTEXT.threadId });
+    if (!immediate) await overlay.setThreadParent({ ...CONTEXT, parentThreadId: "root" });
+    await overlay.setThreadParent({
+      backend: CONTEXT.backend, threadId: immediate ? CONTEXT.threadId : "root",
+      parentThreadId: "remote", parentThreadInstanceId: "peer",
+    });
+    const { todo } = await handler().add(target, { title: "Local" });
+    expect(await tool("list_todos", handler()).dispatch(target, CONTEXT)).toMatchObject({ ok: true });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: true });
+  });
+
+  it.each([
+    { sources: ["codex"], allowed: true },
+    { sources: ["codex", "claude"], allowed: false },
+    { sources: ["codex", "acp:other"], allowed: false },
+    { sources: [], allowed: false },
+  ] as const)("resolves legacy Claude parents against local owners $sources", async ({ sources, allowed }) => {
+    const { seedLink, handler, loadOwners } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "claude" as const, threadId: "legacy" };
+    seedLink(target.threadId, CONTEXT.threadId);
+    loadOwners.mockResolvedValue([
+      ...sources.map((source) => ({ source, id: CONTEXT.threadId, title: "Parent" })),
+      { source: "claude", id: CONTEXT.threadId, title: "Peer", federation: {} },
+    ]);
+    const { todo } = await handler().add(target, { title: "Legacy" });
+    expect(await tool("list_todos", handler()).dispatch(target, CONTEXT)).toMatchObject({ ok: allowed });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: allowed });
+  });
+
+  it.each(["parent", "handoff"] as const)("scopes both tools to the current subtree via %s", async (edge) => {
+    const runtime = await reviewTodoRuntime(process.cwd());
+    const handler = runtime.handler();
+    const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const parents = new Map([
+      ["child", "thread-a"], ["leaf", "child"], ["sibling", "root"], ["thread-a", "root"],
+      ["cycle", "loop"], ["loop", "cycle"], ["remote", "thread-a"], ["unrelated", "other-root"],
+    ]);
+    for (const [id, parent] of parents) {
+      if (id === "remote") {
+        await runtime.overlay.setThreadParent({ ...ref(id), parentThreadId: parent, parentThreadInstanceId: "peer" });
+      } else {
+        runtime.seedLink(id, parent, "codex", edge === "handoff");
+      }
+    }
+    const list = tool("list_todos", handler);
+    const resolve = tool("resolve_todo", handler);
+    for (const [id, status] of [["child", "dismissed"], ["leaf", "done"]] as const) {
+      const target = ref(id);
+      const { todo } = await handler.add(target, { title: id, key: "shared" });
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: true, data: { todos: [{ id: todo.id }] } });
+      expect(await resolve.dispatch({ ...target, key: "shared", status }, CONTEXT)).toMatchObject({ ok: true });
+      expect(await handler.list(target, status)).toMatchObject([{ id: todo.id }]);
+    }
+    const { todo } = await handler.add(ref("thread-a"), { title: "Keep", key: "shared" });
+    for (const target of [
+      ref("root"), ref("sibling"), ref("unrelated"), ref("missing"), ref("cycle"), ref("remote"),
+    ]) {
+      const denied = { ok: false, code: "not_found" };
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject(denied);
+      expect(await resolve.dispatch({ ...target, key: "shared" }, CONTEXT)).toMatchObject(denied);
+    }
+    for (const target of [
+      { ...ref("child"), instanceId: "peer" }, { ...ref("child"), backend: "invalid" },
+      { threadId: "child" }, { backend: "codex" },
+    ]) {
+      const invalid = { ok: false, code: "invalid_arguments" };
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject(invalid);
+      expect(await resolve.dispatch({ ...target, key: "shared" }, CONTEXT)).toMatchObject(invalid);
+    }
+    const leaf = ref("leaf");
+    const card = await handler.add(leaf, { title: "Still open" });
+    expect(await resolve.dispatch({ ...leaf, id: todo.id }, CONTEXT)).toMatchObject({ ok: false });
+    expect(await resolve.dispatch({ ...leaf, id: card.todo.id, resolution: "sent_here" }, CONTEXT))
+      .toMatchObject({ ok: false, code: "invalid_arguments" });
+    runtime.seedLink("root", "leaf", "codex");
+    expect(await list.dispatch(leaf, CONTEXT)).toMatchObject({ ok: false, code: "not_found" });
+    expect(await resolve.dispatch({ ...leaf, id: card.todo.id }, CONTEXT))
+      .toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler.list(leaf, "open")).toMatchObject([{ id: card.todo.id }]);
+    expect(await handler.list(CONTEXT, "open")).toMatchObject([{ id: todo.id }]);
+  });
+
   it("defaults list to open and resolve to done", async () => {
     const handler = createHandler();
     await tool("list_todos", handler).dispatch({}, CONTEXT);
@@ -680,5 +876,109 @@ describe("thread to-do tool dispatch", () => {
   it("fails cleanly before the runtime installs a handler", async () => {
     const result = await tool("list_todos", undefined).dispatch({}, CONTEXT);
     expect(result).toMatchObject({ ok: false, code: "internal_error" });
+  });
+});
+
+it("lets only the live Director turn propose higher access without dispatching the task", async () => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const args = {
+    title: "Run the requested task", instanceId: "studio", project: "directory:/studio",
+    action: { type: "start_thread", prompt: "Run the requested task.", executionMode: "full-access" },
+  };
+  const director: AgentToolCallContext = { ...CONTEXT, threadId: "private-worker", turnId: "active-turn" };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: false });
+  await expect(runtime.dispatchAdd(args, { ...director, turnId: "ended" })).resolves.toMatchObject({ ok: false });
+  await expect(runtime.dispatchAdd({ ...args, action: { ...args.action, executionMode: "default" } }, director))
+    .resolves.toMatchObject({ ok: false });
+  expect(runtime.federation).not.toHaveBeenCalled();
+  expect(runtime.openCards()).toEqual([]);
+  await expect(runtime.dispatchAdd(args, director)).resolves.toMatchObject({ ok: true });
+  expect(runtime.federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation: "list_instance_projects" }));
+  expect(runtime.openCards()).toEqual([expect.objectContaining({
+    ownerKind: "project", status: "open", action: expect.objectContaining({
+      directorDestination: expect.objectContaining({ instanceId: "studio" }),
+      prompt: "Run the requested task.", executionMode: "full-access",
+    }),
+  })]);
+});
+
+it("lets internal bypassMergeOfferGate raise a Merge card while keeping agent add_todo gated", async () => {
+  const prUrl = "https://github.com/acme/widgets/pull/42";
+  const mergeOfferGate = vi.fn(async () => "Run a code review first before offering to merge #42.");
+  const runtime = await reviewTodoRuntime("/sample", [reviewPr(42)], new PullRequestRepositoryAliases(), false, mergeOfferGate);
+
+  // Public add_todo schema must not expose bypassMergeOfferGate.
+  const addSchema = tool("add_todo", runtime.handler()).inputSchema as { properties: Record<string, unknown> };
+  expect(addSchema.properties).not.toHaveProperty("bypassMergeOfferGate");
+
+  // Agent add_todo is still blocked by mergeOfferGate even if it attempts to pass bypassMergeOfferGate.
+  const blocked = await runtime.dispatchAdd({
+    title: "Merge #42",
+    bypassMergeOfferGate: true,
+    action: { type: "merge_pull_request", pullRequest: prUrl },
+  }, CONTEXT);
+  expect(blocked).toMatchObject({ ok: false, code: "conflict", message: expect.stringContaining("Run a code review first") });
+  expect(mergeOfferGate).toHaveBeenCalledTimes(1);
+  expect(runtime.openCards()).toEqual([]);
+
+  // Internal forge merge approval passes bypassMergeOfferGate on ToolContext and bypasses the gate.
+  const raised = await runtime.handler().add(
+    { ...CONTEXT, bypassMergeOfferGate: true },
+    {
+      key: "forge-merge:github:acme/widgets#42",
+      title: "Merge #42",
+      action: { type: "merge_pull_request", pullRequest: prUrl, expectedHeadSha: "a".repeat(40) },
+    },
+  );
+  expect(raised.created).toBe(true);
+  expect(mergeOfferGate).toHaveBeenCalledTimes(1);
+  expect(runtime.openCards()).toEqual([expect.objectContaining({
+    key: "forge-merge:github:acme/widgets#42",
+    action: expect.objectContaining({ type: "merge_pull_request", pullRequest: prUrl, expectedHeadSha: "a".repeat(40) }),
+  })]);
+});
+
+describe("contained Outpost card authority", () => {
+  it.each(["codex", "acp:opencode"] as const)("binds every operation to the authenticated %s thread", async (backend) => {
+    const { handler, openCards, federation, broadcast } = await reviewTodoRuntime("/work");
+    const context = { ...CONTEXT, backend };
+    const stale = tool("add_todo", handler());
+    vi.spyOn(containment, "localMemberRole").mockReturnValue("contained");
+    const action = { type: "start_thread", prompt: "Check the docs" };
+    for (const extra of [
+      { threadId: "foreign" }, { backend }, { instanceId: "peer" }, { project: "other" },
+      { dispatch: true }, { action: { ...action, continueAfter: {} } },
+      { action: { ...action, model: "chosen" } }, { action: { ...action, executionMode: "full-access" } },
+      { action: { type: "send_message", prompt: "send", target: context } },
+      { action: { type: "merge_pull_request", pullRequest: "12" } },
+    ]) {
+      expect(await stale.dispatch({ title: "Blocked", ...extra }, context), JSON.stringify(extra)).toMatchObject({ ok: false });
+    }
+    expect(openCards()).toEqual([]);
+    const add = tool("add_todo", handler());
+    expect(JSON.stringify(add.inputSchema)).not.toMatch(/send_message|instanceId|continueAfter|merge_pull_request/);
+    expect(await add.dispatch({ title: "Steps", items: ["one", "two"] }, context)).toMatchObject({ ok: true });
+    expect(await add.dispatch({ title: "Proposal", action }, context)).toMatchObject({ ok: true });
+    const proposal = openCards().find((card) => card.title === "Proposal")!;
+    expect(proposal).toMatchObject({ backend, threadId: context.threadId, action });
+    const id = proposal.id;
+    const foreign = { ...context, threadId: "other" };
+    for (const name of ["update_todo", "resolve_todo"] as const) {
+      const operation = tool(name, handler());
+      expect(await operation.dispatch({ id, ...(name === "update_todo" ? { title: "wrong" } : {}) }, foreign)).toMatchObject({ ok: false });
+      expect(await operation.dispatch({ id, threadId: context.threadId, backend }, foreign)).toMatchObject({ ok: false });
+    }
+    const list = tool("list_todos", handler());
+    expect(await list.dispatch({ backend, threadId: context.threadId }, foreign)).toMatchObject({ ok: false });
+    expect(await list.dispatch({}, foreign)).toMatchObject({ ok: true, data: { todos: [] } });
+    expect(await tool("update_todo", handler()).dispatch({ id, prompt: "Reviewed draft" }, context)).toMatchObject({ ok: true });
+    expect(openCards()).toHaveLength(2);
+    const steps = openCards().find((card) => card.title === "Steps")!;
+    expect(await tool("update_todo", handler()).dispatch({ id: steps.id, check: [steps.items![0]!.id] }, context))
+      .toMatchObject({ ok: true });
+    expect(await tool("resolve_todo", handler()).dispatch({ id, status: "dismissed" }, context)).toMatchObject({ ok: true });
+    expect(broadcast).toHaveBeenCalledTimes(5);
+    for (const [event] of broadcast.mock.calls) expect(event).toMatchObject({ viewerOnly: true, backend, threadId: context.threadId });
+    expect(federation).not.toHaveBeenCalled();
   });
 });

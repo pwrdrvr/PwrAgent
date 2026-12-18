@@ -1,0 +1,637 @@
+{
+  "schemaVersion": 1,
+  "sourceDescription": "Sanitized 56-request Antigravity ACP turn from PwrAgent (Fix Flaky Lazy Image Test)",
+  "backend": "acp:antigravity",
+  "model": "gemini-4-neon-high",
+  "modelContextWindow": 512000,
+  "threadId": "thread-ag-flaky-lazy-image",
+  "turnId": "turn-ag-flaky-lazy-image",
+  "providerCapBytes": 10240,
+  "requests": [
+    {
+      "requestNumber": 1,
+      "stepIndex": 1,
+      "inputTokens": 19278,
+      "cacheReadTokens": 0,
+      "outputTokens": 809,
+      "contextUsedTokens": 19278,
+      "toolCount": 6
+    },
+    {
+      "requestNumber": 2,
+      "stepIndex": 8,
+      "inputTokens": 17669,
+      "cacheReadTokens": 19279,
+      "outputTokens": 340,
+      "contextUsedTokens": 36948,
+      "toolCount": 4
+    },
+    {
+      "requestNumber": 3,
+      "stepIndex": 13,
+      "inputTokens": 10041,
+      "cacheReadTokens": 36949,
+      "outputTokens": 319,
+      "contextUsedTokens": 46990,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 4,
+      "stepIndex": 17,
+      "inputTokens": 9078,
+      "cacheReadTokens": 46991,
+      "outputTokens": 285,
+      "contextUsedTokens": 56069,
+      "toolCount": 4
+    },
+    {
+      "requestNumber": 5,
+      "stepIndex": 22,
+      "inputTokens": 8074,
+      "cacheReadTokens": 56070,
+      "outputTokens": 249,
+      "contextUsedTokens": 64144,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 6,
+      "stepIndex": 26,
+      "inputTokens": 5751,
+      "cacheReadTokens": 64145,
+      "outputTokens": 271,
+      "contextUsedTokens": 69896,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 7,
+      "stepIndex": 30,
+      "inputTokens": 4178,
+      "cacheReadTokens": 69897,
+      "outputTokens": 152,
+      "contextUsedTokens": 74075,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 8,
+      "stepIndex": 32,
+      "inputTokens": 2666,
+      "cacheReadTokens": 72026,
+      "outputTokens": 3284,
+      "contextUsedTokens": 74692,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 9,
+      "stepIndex": 36,
+      "inputTokens": 4189,
+      "cacheReadTokens": 74693,
+      "outputTokens": 243,
+      "contextUsedTokens": 78882,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 10,
+      "stepIndex": 39,
+      "inputTokens": 2091,
+      "cacheReadTokens": 78883,
+      "outputTokens": 108,
+      "contextUsedTokens": 80974,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 11,
+      "stepIndex": 41,
+      "inputTokens": 2440,
+      "cacheReadTokens": 79783,
+      "outputTokens": 238,
+      "contextUsedTokens": 82223,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 12,
+      "stepIndex": 43,
+      "inputTokens": 2432,
+      "cacheReadTokens": 80174,
+      "outputTokens": 187,
+      "contextUsedTokens": 82606,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 13,
+      "stepIndex": 45,
+      "inputTokens": 2604,
+      "cacheReadTokens": 81083,
+      "outputTokens": 190,
+      "contextUsedTokens": 83687,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 14,
+      "stepIndex": 47,
+      "inputTokens": 2546,
+      "cacheReadTokens": 82224,
+      "outputTokens": 91,
+      "contextUsedTokens": 84770,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 15,
+      "stepIndex": 49,
+      "inputTokens": 2539,
+      "cacheReadTokens": 84771,
+      "outputTokens": 313,
+      "contextUsedTokens": 87310,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 16,
+      "stepIndex": 53,
+      "inputTokens": 4241,
+      "cacheReadTokens": 87311,
+      "outputTokens": 105,
+      "contextUsedTokens": 91552,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 17,
+      "stepIndex": 55,
+      "inputTokens": 2351,
+      "cacheReadTokens": 89503,
+      "outputTokens": 2421,
+      "contextUsedTokens": 91854,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 18,
+      "stepIndex": 57,
+      "inputTokens": 2617,
+      "cacheReadTokens": 91855,
+      "outputTokens": 123,
+      "contextUsedTokens": 94472,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 19,
+      "stepIndex": 59,
+      "inputTokens": 2255,
+      "cacheReadTokens": 92423,
+      "outputTokens": 203,
+      "contextUsedTokens": 94678,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 20,
+      "stepIndex": 61,
+      "inputTokens": 2923,
+      "cacheReadTokens": 92629,
+      "outputTokens": 121,
+      "contextUsedTokens": 95552,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 21,
+      "stepIndex": 63,
+      "inputTokens": 2248,
+      "cacheReadTokens": 95553,
+      "outputTokens": 387,
+      "contextUsedTokens": 97801,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 22,
+      "stepIndex": 66,
+      "inputTokens": 3687,
+      "cacheReadTokens": 97802,
+      "outputTokens": 91,
+      "contextUsedTokens": 101489,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 23,
+      "stepIndex": 68,
+      "inputTokens": 2337,
+      "cacheReadTokens": 99440,
+      "outputTokens": 193,
+      "contextUsedTokens": 101777,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 24,
+      "stepIndex": 70,
+      "inputTokens": 2976,
+      "cacheReadTokens": 99728,
+      "outputTokens": 221,
+      "contextUsedTokens": 102704,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 25,
+      "stepIndex": 73,
+      "inputTokens": 2700,
+      "cacheReadTokens": 102705,
+      "outputTokens": 1095,
+      "contextUsedTokens": 105405,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 26,
+      "stepIndex": 75,
+      "inputTokens": 3341,
+      "cacheReadTokens": 103356,
+      "outputTokens": 354,
+      "contextUsedTokens": 106697,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 27,
+      "stepIndex": 77,
+      "inputTokens": 2484,
+      "cacheReadTokens": 104648,
+      "outputTokens": 92,
+      "contextUsedTokens": 107132,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 28,
+      "stepIndex": 79,
+      "inputTokens": 3161,
+      "cacheReadTokens": 105083,
+      "outputTokens": 4240,
+      "contextUsedTokens": 108244,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 29,
+      "stepIndex": 82,
+      "inputTokens": 4464,
+      "cacheReadTokens": 108245,
+      "outputTokens": 80,
+      "contextUsedTokens": 112709,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 30,
+      "stepIndex": 84,
+      "inputTokens": 2259,
+      "cacheReadTokens": 110660,
+      "outputTokens": 197,
+      "contextUsedTokens": 112919,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 31,
+      "stepIndex": 87,
+      "inputTokens": 2451,
+      "cacheReadTokens": 110870,
+      "outputTokens": 1594,
+      "contextUsedTokens": 113321,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 32,
+      "stepIndex": 91,
+      "inputTokens": 2061,
+      "cacheReadTokens": 113322,
+      "outputTokens": 55,
+      "contextUsedTokens": 115383,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 33,
+      "stepIndex": 93,
+      "inputTokens": 2113,
+      "cacheReadTokens": 114808,
+      "outputTokens": 2039,
+      "contextUsedTokens": 116921,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 34,
+      "stepIndex": 96,
+      "inputTokens": 2263,
+      "cacheReadTokens": 116922,
+      "outputTokens": 75,
+      "contextUsedTokens": 119185,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 35,
+      "stepIndex": 98,
+      "inputTokens": 2404,
+      "cacheReadTokens": 117136,
+      "outputTokens": 2261,
+      "contextUsedTokens": 119540,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 36,
+      "stepIndex": 101,
+      "inputTokens": 2853,
+      "cacheReadTokens": 119541,
+      "outputTokens": 11357,
+      "contextUsedTokens": 122394,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 37,
+      "stepIndex": 103,
+      "inputTokens": 12822,
+      "cacheReadTokens": 122395,
+      "outputTokens": 7420,
+      "contextUsedTokens": 135217,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 38,
+      "stepIndex": 106,
+      "inputTokens": 8093,
+      "cacheReadTokens": 135218,
+      "outputTokens": 2968,
+      "contextUsedTokens": 143311,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 39,
+      "stepIndex": 108,
+      "inputTokens": 3110,
+      "cacheReadTokens": 143312,
+      "outputTokens": 120,
+      "contextUsedTokens": 146422,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 40,
+      "stepIndex": 110,
+      "inputTokens": 3302,
+      "cacheReadTokens": 144373,
+      "outputTokens": 3179,
+      "contextUsedTokens": 147675,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 41,
+      "stepIndex": 112,
+      "inputTokens": 4262,
+      "cacheReadTokens": 147676,
+      "outputTokens": 922,
+      "contextUsedTokens": 151938,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 42,
+      "stepIndex": 115,
+      "inputTokens": 2232,
+      "cacheReadTokens": 150855,
+      "outputTokens": 229,
+      "contextUsedTokens": 153087,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 43,
+      "stepIndex": 117,
+      "inputTokens": 3031,
+      "cacheReadTokens": 151038,
+      "outputTokens": 1589,
+      "contextUsedTokens": 154069,
+      "toolCount": 4
+    },
+    {
+      "requestNumber": 44,
+      "stepIndex": 122,
+      "inputTokens": 2142,
+      "cacheReadTokens": 154070,
+      "outputTokens": 418,
+      "contextUsedTokens": 156212,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 45,
+      "stepIndex": 126,
+      "inputTokens": 2701,
+      "cacheReadTokens": 154888,
+      "outputTokens": 430,
+      "contextUsedTokens": 157589,
+      "toolCount": 4
+    },
+    {
+      "requestNumber": 46,
+      "stepIndex": 132,
+      "inputTokens": 2070,
+      "cacheReadTokens": 157590,
+      "outputTokens": 393,
+      "contextUsedTokens": 159660,
+      "toolCount": 3
+    },
+    {
+      "requestNumber": 47,
+      "stepIndex": 137,
+      "inputTokens": 2366,
+      "cacheReadTokens": 158406,
+      "outputTokens": 151,
+      "contextUsedTokens": 160772,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 48,
+      "stepIndex": 139,
+      "inputTokens": 2101,
+      "cacheReadTokens": 159661,
+      "outputTokens": 266,
+      "contextUsedTokens": 161762,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 49,
+      "stepIndex": 142,
+      "inputTokens": 2658,
+      "cacheReadTokens": 159713,
+      "outputTokens": 161,
+      "contextUsedTokens": 162371,
+      "toolCount": 2
+    },
+    {
+      "requestNumber": 50,
+      "stepIndex": 145,
+      "inputTokens": 2530,
+      "cacheReadTokens": 161755,
+      "outputTokens": 114,
+      "contextUsedTokens": 164285,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 51,
+      "stepIndex": 147,
+      "inputTokens": 2341,
+      "cacheReadTokens": 162236,
+      "outputTokens": 124,
+      "contextUsedTokens": 164577,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 52,
+      "stepIndex": 149,
+      "inputTokens": 3183,
+      "cacheReadTokens": 162528,
+      "outputTokens": 150,
+      "contextUsedTokens": 165711,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 53,
+      "stepIndex": 151,
+      "inputTokens": 2178,
+      "cacheReadTokens": 164702,
+      "outputTokens": 101,
+      "contextUsedTokens": 166880,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 54,
+      "stepIndex": 153,
+      "inputTokens": 2349,
+      "cacheReadTokens": 164831,
+      "outputTokens": 103,
+      "contextUsedTokens": 167180,
+      "toolCount": 0
+    },
+    {
+      "requestNumber": 55,
+      "stepIndex": 155,
+      "inputTokens": 2541,
+      "cacheReadTokens": 165131,
+      "outputTokens": 781,
+      "contextUsedTokens": 167672,
+      "toolCount": 1
+    },
+    {
+      "requestNumber": 56,
+      "stepIndex": 157,
+      "inputTokens": 2822,
+      "cacheReadTokens": 165712,
+      "outputTokens": 1575,
+      "contextUsedTokens": 168534,
+      "toolCount": 0
+    }
+  ],
+  "gatedCommands": [
+    {
+      "gateKey": "gate-1-repeat15",
+      "stepIndex": 41,
+      "launchedAtRequest": 11,
+      "completedAtRequest": 16,
+      "command": "pnpm --filter @pwragent/desktop test:renderer-layout renderer-layout/transcript.spec.ts --repeat-each=15",
+      "exitCode": 0,
+      "originalBytes": 18492,
+      "jevScores": {
+        "miss": 0.07,
+        "summary": 0.28,
+        "noise": 0.76
+      },
+      "sampleKind": "playwright-repeat-pass"
+    },
+    {
+      "gateKey": "gate-2-rg-all",
+      "stepIndex": 43,
+      "launchedAtRequest": 12,
+      "completedAtRequest": 12,
+      "command": "rg -n \"isGluedToBottomRef|bottomFollowFrameRef|disableBottomGlue|scrollToBottom|scrollIntoView\" apps/desktop/src/renderer/src/features/thread-detail/",
+      "exitCode": 0,
+      "originalBytes": 18472,
+      "jevScores": {
+        "miss": 0.17,
+        "summary": 0.48,
+        "noise": 0.71
+      },
+      "sampleKind": "ripgrep-scroll-matches"
+    },
+    {
+      "gateKey": "gate-3-rg-src",
+      "stepIndex": 45,
+      "launchedAtRequest": 13,
+      "completedAtRequest": 13,
+      "command": "rg -n -g '!__tests__/**' \"isGluedToBottomRef|bottomFollowFrameRef|disableBottomGlue|scrollToBottom|scrollIntoView\" apps/desktop/src/renderer/src/features/thread-detail/",
+      "exitCode": 0,
+      "originalBytes": 18472,
+      "jevScores": {
+        "miss": 0.16,
+        "summary": 0.41,
+        "noise": 0.41
+      },
+      "sampleKind": "ripgrep-scroll-matches"
+    },
+    {
+      "gateKey": "gate-4-vitest-fail",
+      "stepIndex": 115,
+      "launchedAtRequest": 42,
+      "completedAtRequest": 42,
+      "command": "pnpm test apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx -t \"cancels a pending bottom-follow frame\" --maxWorkers=4",
+      "exitCode": 1,
+      "originalBytes": 13260,
+      "jevScores": {
+        "miss": 0.09,
+        "summary": 0.65,
+        "noise": 0.49
+      },
+      "sampleKind": "vitest-failure"
+    },
+    {
+      "gateKey": "gate-5-oxlint",
+      "stepIndex": 122,
+      "launchedAtRequest": 44,
+      "completedAtRequest": 44,
+      "command": "OXLINT_THREADS=4 pnpm lint:oxlint",
+      "exitCode": 0,
+      "originalBytes": 312742,
+      "jevScores": {
+        "miss": 0.15,
+        "summary": 0.41,
+        "noise": 0.85
+      },
+      "sampleKind": "oxlint-warnings"
+    },
+    {
+      "gateKey": "gate-6-repeat10",
+      "stepIndex": 139,
+      "launchedAtRequest": 48,
+      "completedAtRequest": 48,
+      "command": "pnpm --filter @pwragent/desktop test:renderer-layout renderer-layout/transcript.spec.ts --repeat-each=10",
+      "exitCode": 0,
+      "originalBytes": 12460,
+      "jevScores": {
+        "miss": 0.08,
+        "summary": 0.3,
+        "noise": 0.81
+      },
+      "sampleKind": "playwright-repeat-pass"
+    }
+  ],
+  "retrievals": [
+    {
+      "stepIndex": 47,
+      "requestNumber": 14,
+      "contextUsedTokens": 84770,
+      "gateKey": "gate-3-rg-src",
+      "toolName": "read_token_miser_output",
+      "retrievedBytes": 7621,
+      "query": null
+    },
+    {
+      "stepIndex": 126,
+      "requestNumber": 45,
+      "contextUsedTokens": 157589,
+      "gateKey": "gate-5-oxlint",
+      "toolName": "search_token_miser_output",
+      "retrievedBytes": 64,
+      "query": "transcript.spec.ts"
+    },
+    {
+      "stepIndex": 126,
+      "requestNumber": 45,
+      "contextUsedTokens": 157589,
+      "gateKey": "gate-5-oxlint",
+      "toolName": "search_token_miser_output",
+      "retrievedBytes": 64,
+      "query": "TranscriptList.tsx"
+    }
+  ]
+}

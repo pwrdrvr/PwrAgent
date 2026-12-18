@@ -10,10 +10,11 @@ export type NavigationSeenReason = typeof SEEN_REASONS[number];
 export type NavigationSeenDecision = typeof SEEN_DECISIONS[number];
 
 export function navigationDiagnosticPageShape(page: NavigationQueryPage | undefined): {
-  coverage: typeof COVERAGE[number]; range: typeof RANGES[number];
+  coverage: typeof COVERAGE[number]; range: typeof RANGES[number]; observation?: number;
 } {
   return {
     coverage: page?.coverage?.state ?? "missing",
+    observation: page?.observation,
     range: !page ? "missing" : (page.rangeStart ?? 0) > 0
       ? page.complete ? "offset-complete" : "offset-partial" : page.complete ? "full" : "prefix",
   };
@@ -23,6 +24,7 @@ type Event = { at: number; view: number; effect: number;
   phase: "effect" | "dispose" | "demand" | "refresh" | "queued" | "dispatch" | "settled" | "reply" | "seen-decision" | "coalesced" | "invalidate" | "cancel" | "retry" | "interaction";
   logical?: number; attempt?: number; count?: number; cause?: NavigationDiagnosticCause; caller?: string; trigger?: string;
   batch?: number; refreshBatch?: number; read?: number; resource?: number; query?: string; source?: "local" | "remote";
+  observation?: number;
   inventory?: "owner" | "viewer"; rows?: number; invalidations?: number; waitMs?: number; durationMs?: number;
   outcome?: "ok" | "error"; cursor?: boolean; invalidatedOnly?: boolean;
   disposition?: "accepted" | "discarded"; coverage?: typeof COVERAGE[number]; range?: typeof RANGES[number];
@@ -59,7 +61,7 @@ export class NavigationListingDiagnostics {
     if (!this.isRecording(generation) || !PHASES.has(event.phase)) return;
     // Copy fixed scalars only: never stringify the caller or retain its objects.
     const entry: Event = { at: Date.now(), view: 0, effect: 0, phase: event.phase };
-    for (const key of ["view", "effect", "logical", "attempt", "count", "batch", "refreshBatch", "read", "resource", "rows", "invalidations", "waitMs", "durationMs", "lastAt"] as const) {
+    for (const key of ["view", "effect", "logical", "attempt", "count", "batch", "refreshBatch", "read", "resource", "rows", "invalidations", "waitMs", "durationMs", "lastAt", "observation"] as const) {
       const value = event[key];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) entry[key] = value;
     }

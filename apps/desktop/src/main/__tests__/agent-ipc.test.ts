@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { AppServerThreadPlanStep } from "@pwragent/shared/contracts/normalized-app-server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentEvent,
@@ -43,6 +45,7 @@ import type { ThreadTurnQueueSubmissionResult } from "@pwragent/owner-core/threa
 const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
 const invalidateExactOwner = vi.hoisted(() => vi.fn());
 const send = vi.fn();
+const windowForSender = vi.fn();
 const mockAppServerLog = vi.hoisted(() => ({
   debug: vi.fn(),
   error: vi.fn(),
@@ -61,6 +64,7 @@ const channelSubscriberTargets = new Map<number, {
   scope: "remote";
   instanceId: string;
 }>();
+const localMainWindowIds = new Set<number>([1]);
 let registryListener: ((event: AgentEvent) => void | Promise<void>) | undefined;
 
 const registry = {
@@ -156,6 +160,7 @@ const registry = {
     disposition: "updated" as const,
     paused: request.paused,
   })),
+  controlActiveTurn: vi.fn(async () => ({ ok: true })),
   interruptTurn: vi.fn(async (request: InterruptTurnRequest) => ({
     backend: request.backend,
     threadId: request.threadId,
@@ -220,6 +225,20 @@ const registry = {
     _onProgress?: (event: CodexEnvironmentSetupProgressEvent) => void,
   ) => ({ backend: request.backend, threadId: request.threadId })),
   getLatestCodexConfigWarning: vi.fn(() => ({})),
+  readCodexTokenMiserHookConsent: vi.fn(async () => ({
+    id: "consent-1",
+    hooks: [],
+    status: "pending" as const,
+  })),
+  decideCodexTokenMiserHookConsent: vi.fn(async (_id: string, _decision: "approve" | "continue") => ({
+    id: "consent-1",
+    hooks: [],
+    status: "approved" as const,
+  })),
+  listCodexHooks: vi.fn(async () => ({
+    supported: true,
+    data: [],
+  })),
 };
 
 const federationMock = vi.hoisted(() => {
@@ -285,6 +304,7 @@ const federationMock = vi.hoisted(() => {
       threadId: request.threadId,
       queued: true as const,
     })),
+    controlActiveTurn: vi.fn(async () => ({ ok: true })),
     interruptTurn: vi.fn(async (request: InterruptTurnRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -440,6 +460,7 @@ const federationMock = vi.hoisted(() => {
 
 vi.mock("electron", () => ({
   BrowserWindow: {
+    fromWebContents: (contents: unknown) => windowForSender(contents),
     getAllWindows: () => [
       {
         isDestroyed: () => false,
@@ -464,8 +485,10 @@ vi.mock("electron", () => ({
 // shared `send` mock above.
 vi.mock("../shell/window-channels", () => ({
   federationTargetForChannelSubscriber: (webContents: { id: number }) =>
-    channelSubscriberTargets.get(webContents.id),
-  subscribersForChannel: () => channelSubscribers,
+    channelSubscriberTargets.get(webContents?.id),
+  isLocalMainWindowWebContents: (webContents: { id: number } | undefined) =>
+    Boolean(webContents && localMainWindowIds.has(webContents.id) && !channelSubscriberTargets.has(webContents.id)),
+  subscribersForChannel: () => channelSubscribers.map((contents) => Object.assign(contents, { isDestroyed: () => false })),
   WINDOW_KIND_MAIN: "main",
   WINDOW_KIND_MESSAGING_ACTIVITY: "messaging-activity",
   registerWindowChannels: () => undefined,
@@ -504,6 +527,7 @@ describe("agent ipc", () => {
   beforeEach(() => {
     handlers.clear();
     send.mockReset();
+    windowForSender.mockReset();
     mockAppServerLog.debug.mockClear();
     mockAppServerLog.error.mockClear();
     mockAppServerLog.info.mockClear();
@@ -732,6 +756,55 @@ describe("agent ipc", () => {
     }
   });
 
+  it.each([
+    { sender: 1, explicitOwner: undefined, expectedOwner: undefined },
+    { sender: 1, explicitOwner: "pinned-peer", expectedOwner: "pinned-peer" },
+    { sender: 2, explicitOwner: undefined, expectedOwner: "peer-1" },
+  ])("stops the active turn on its owner ($expectedOwner) by thread identity", async ({ sender, explicitOwner, expectedOwner }) => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { AGENT_STOP_THREAD_CHANNEL } = await import("../../shared/ipc");
+    registerAgentIpcHandlers();
+    try {
+      registry.controlActiveTurn.mockClear();
+      federationMock.remoteBackend.controlActiveTurn.mockClear();
+      await handlers.get(AGENT_STOP_THREAD_CHANNEL)!({ sender: { id: sender } }, {
+        backend: "codex",
+        threadId: "shared-id",
+        ...(explicitOwner ? { federationTarget: { scope: "remote", instanceId: explicitOwner } } : {}),
+      });
+      const peerStop = federationMock.remoteBackend.controlActiveTurn;
+      const localStop = registry.controlActiveTurn;
+      expect(expectedOwner ? peerStop : localStop).toHaveBeenCalledExactlyOnceWith({
+        backend: "codex", threadId: "shared-id", operation: "stop", requestId: expect.any(String),
+      });
+      expect(expectedOwner ? localStop : peerStop).not.toHaveBeenCalled();
+      if (expectedOwner) {
+        expect(federationMock.runtime.remoteBackend).toHaveBeenCalledExactlyOnceWith({ scope: "remote", instanceId: expectedOwner });
+      }
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
+  it.each(["startTurn", "steerTurn"] as const)("opts out of mounts for %s on a third machine's thread in a remote window", async (method) => {
+    const { AGENT_START_TURN_CHANNEL, AGENT_STEER_TURN_CHANNEL } = await import("../../shared/ipc");
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    registerAgentIpcHandlers();
+    try {
+      channelSubscriberTargets.set(22, { scope: "remote", instanceId: "window-owner" });
+      const target = { scope: "remote", instanceId: "thread-owner" };
+      const channel = method === "startTurn" ? AGENT_START_TURN_CHANNEL : AGENT_STEER_TURN_CHANNEL;
+      await handlers.get(channel)?.({ sender: { id: 22 } }, {
+        backend: "codex", threadId: "mounted-thread", federationTarget: target,
+        input: [{ type: "text", text: "Continue" }], ...(method === "steerTurn" ? { expectedTurnId: "turn" } : {}),
+      });
+      expect(federationMock.runtime.remoteBackend).toHaveBeenCalledWith(target);
+      expect(federationMock.remoteBackend[method]).toHaveBeenCalledWith(expect.objectContaining({ mountCreatedThreads: false }));
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
   it("routes remote thread controls through federation without leaking the target", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const {
@@ -762,6 +835,7 @@ describe("agent ipc", () => {
       AGENT_START_THREAD_CHANNEL,
       AGENT_STEER_TURN_CHANNEL,
       AGENT_STOP_SUB_AGENT_CHANNEL,
+      AGENT_LIST_CODEX_HOOKS_CHANNEL,
       AGENT_SUBMIT_SERVER_REQUEST_CHANNEL,
       AGENT_TRUST_CODEX_PROJECT_CHANNEL,
       AGENT_UPDATE_THREAD_EXPECTED_BRANCH_CHANNEL,
@@ -788,7 +862,8 @@ describe("agent ipc", () => {
       federationTarget,
       sourceThreadId: "thread-1",
     });
-    await handlers.get(AGENT_START_TURN_CHANNEL)?.({}, {
+    channelSubscriberTargets.set(22, federationTarget);
+    await handlers.get(AGENT_START_TURN_CHANNEL)?.({ sender: { id: 22 } }, {
       backend: "codex",
       federationTarget,
       threadId: "thread-1",
@@ -836,7 +911,7 @@ describe("agent ipc", () => {
       threadId: "thread-1",
       monitorId: "monitor-1",
     });
-    await handlers.get(AGENT_STEER_TURN_CHANNEL)?.({}, {
+    await handlers.get(AGENT_STEER_TURN_CHANNEL)?.({ sender: { id: 22 } }, {
       backend: "codex",
       federationTarget,
       threadId: "thread-1",
@@ -947,6 +1022,12 @@ describe("agent ipc", () => {
       requestId: "approval-1",
       response: { decision: "approve" },
     });
+    await expect(
+      handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)?.({}, {
+        federationTarget,
+        cwds: ["/remote/repo"],
+      }),
+    ).rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
     await handlers.get(AGENT_MATERIALIZE_DIRECTORY_LAUNCHPAD_CHANNEL)?.({}, {
       directoryKey: "directory:/repo/app",
       federationTarget,
@@ -962,6 +1043,7 @@ describe("agent ipc", () => {
       sourceThreadId: "thread-1",
     });
     expect(federationMock.remoteBackend.startTurn).toHaveBeenCalledWith({
+      mountCreatedThreads: false,
       backend: "codex",
       threadId: "thread-1",
       input: [{ type: "text", text: "Ship it" }],
@@ -996,6 +1078,7 @@ describe("agent ipc", () => {
     });
     expect(registry.stopSubAgent).not.toHaveBeenCalled();
     expect(federationMock.remoteBackend.steerTurn).toHaveBeenCalledWith({
+      mountCreatedThreads: false,
       backend: "codex",
       threadId: "thread-1",
       expectedTurnId: "turn-1",
@@ -1190,6 +1273,64 @@ describe("agent ipc", () => {
     }
   });
 
+  it("drops cross-peer, whitespace-obfuscated, and file queued image URLs in both imageParts and input from a federation peer", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { AGENT_READ_QUEUED_TURN_CHANNEL } = await import("../../shared/ipc");
+    const { toTranscriptImageProtocolUrl, toFederatedTranscriptImageProtocolUrl } = await import("../shell/transcript-image-protocol");
+    const ownerUrl = toTranscriptImageProtocolUrl("file:///tmp/fixture.png");
+    const otherPeerUrl = toFederatedTranscriptImageProtocolUrl("other-peer", ownerUrl);
+    const scopedOwnerUrl = toFederatedTranscriptImageProtocolUrl("peer-1", ownerUrl);
+    const response = {
+      queueEntryId: "queue-2",
+      contentHash: "hash",
+      input: [
+        { type: "text", text: "Check attachment" },
+        { type: "image", url: otherPeerUrl, name: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, name: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, name: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", name: "Local file" },
+        { type: "image", url: null as unknown as string, name: "Null URL" },
+        { type: "image", url: ownerUrl, name: "Valid owner input image" },
+        { type: "localImage", path: otherPeerUrl, name: "Spoofed localImage" },
+        { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+      ],
+      imageParts: [
+        { type: "image", url: otherPeerUrl, alt: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, alt: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, alt: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", alt: "Local file" },
+        { type: "image", url: ownerUrl, alt: "Valid owner diagram" },
+      ],
+    };
+    federationMock.remoteBackend.readQueuedTurn.mockResolvedValueOnce(response);
+    registerAgentIpcHandlers();
+    try {
+      const result = await handlers.get(AGENT_READ_QUEUED_TURN_CHANNEL)?.({}, {
+        backend: "codex",
+        threadId: "thread-1",
+        queueEntryId: "queue-2",
+        federationTarget: { scope: "remote", instanceId: "peer-1" },
+      });
+      expect(result).toEqual({
+        ...response,
+        input: [
+          { type: "text", text: "Check attachment" },
+          { type: "image", url: scopedOwnerUrl, name: "Valid owner input image" },
+          { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+        ],
+        imageParts: [
+          {
+            type: "image",
+            url: scopedOwnerUrl,
+            alt: "Valid owner diagram",
+          },
+        ],
+      });
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
   it("loads backend summaries from the selected federation peer", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");
@@ -1212,6 +1353,51 @@ describe("agent ipc", () => {
     });
     expect(registry.listBackends).not.toHaveBeenCalled();
     disposeAgentIpcHandlers();
+  });
+
+  it("carries temporary remote backend unavailability as data across IPC", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");
+    const { FederationPeerUnavailableError } = await import("../federation/federation-peer-unavailable-error");
+    const { unwrapNavigationRead } = await import("../../shared/navigation-ipc-result");
+    const federationTarget = { scope: "remote", instanceId: "client_one" } as const;
+    registerAgentIpcHandlers();
+    try {
+      const read = () => handlers.get(BACKEND_LIST_CHANNEL)?.({}, { federationTarget });
+      const unavailable = new FederationPeerUnavailableError(federationTarget.instanceId);
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(unavailable);
+      const result = await read();
+      expect(() => unwrapNavigationRead(result)).toThrow(expect.objectContaining({
+        code: unavailable.code, instanceId: federationTarget.instanceId,
+      }));
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(new Error("invalid backend catalog"));
+      await expect(read()).rejects.toThrow("invalid backend catalog");
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
+  it("only forwards Antigravity usage intent from a visible focused window to the selected owner", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");
+    const federationTarget = { scope: "remote", instanceId: "client_one" } as const;
+    const sender = {};
+    const request = { federationTarget, refreshAntigravityQuota: true };
+    registerAgentIpcHandlers();
+    try {
+      for (const [focused, visible] of [[false, true], [true, false], [true, true]]) {
+        windowForSender.mockReturnValue({ isFocused: () => focused, isVisible: () => visible });
+        await handlers.get(BACKEND_LIST_CHANNEL)?.({ sender }, request);
+        expect(federationMock.remoteBackend.listBackends).toHaveBeenLastCalledWith({
+          refreshAntigravityQuota: focused && visible ? true : undefined,
+        });
+      }
+      expect(windowForSender).toHaveBeenCalledWith(sender);
+      expect(federationMock.remoteBackend.listBackends).toHaveBeenCalledTimes(3);
+      expect(registry.listBackends).not.toHaveBeenCalled();
+    } finally {
+      disposeAgentIpcHandlers();
+    }
   });
 
   it("refuses to apply this instance's model migration to a remote thread", async () => {
@@ -1264,6 +1450,46 @@ describe("agent ipc", () => {
     } finally {
       disposeAgentIpcHandlers();
     }
+  });
+
+  it("starts a new plan baseline for a late window and for each reloaded document", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers, broadcastAgentEvent } = createAgentIpcHarness();
+    const { AGENT_EVENT_CHANNEL, AGENT_PLAN_STREAM_CHANNEL } = await import("../../shared/ipc");
+    const { markPlanSteps } = await import("@pwragent/shared/plan-step-stream");
+    const contents = Object.assign(new EventEmitter(), { id: 1, send: vi.fn(), mainFrame: {} });
+    const legacy = { id: 3, send: vi.fn() };
+    channelSubscribers = [contents, legacy];
+    registerAgentIpcHandlers();
+    const configure = handlers.get(AGENT_PLAN_STREAM_CHANNEL)!;
+    const source = { sender: contents, senderFrame: contents.mainFrame };
+    let steps: AppServerThreadPlanStep[] = [];
+    const append = (step: string) => {
+      const previous = steps;
+      steps = [...previous, { step, status: "pending" }];
+      markPlanSteps(steps, previous, { index: previous.length, remove: 0 });
+      const event: AgentEvent = { backend: "claude", notification: { method: "turn/plan/updated",
+        params: { threadId: "thread", turnId: "turn", plan: { steps } } } };
+      broadcastAgentEvent(event);
+      expect(legacy.send).toHaveBeenLastCalledWith(AGENT_EVENT_CHANNEL, event);
+      return contents.send.mock.lastCall!;
+    };
+    try {
+      expect(append("one")).toHaveLength(2);
+      await configure(source, "doc1", true);
+      expect(append("two")[1].notification.params.plan.steps).toEqual(steps);
+      expect(append("three")[1].planSplice).toMatchObject({ index: 2 });
+      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      expect(append("four")).toHaveLength(2);
+      await configure(source, "doc2", true);
+      await configure(source, "doc1", false);
+      const reloaded = append("five");
+      expect(reloaded[1].notification.params.plan.steps).toEqual(steps);
+      expect(reloaded[2]).toBe("doc2");
+      expect(append("six")[1].planSplice).toMatchObject({ index: 5 });
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+    expect(handlers.has(AGENT_PLAN_STREAM_CHANNEL)).toBe(false);
   });
 
   it("registers backend and agent handlers and broadcasts backend-tagged events", async () => {
@@ -1503,6 +1729,23 @@ describe("agent ipc", () => {
     expect(registry.submitThreadReply).not.toHaveBeenCalled();
   });
 
+  it.each([256, 512, 1024])("sends one IPC output frame for a %i-chunk burst before its barrier", (chunks) => {
+    const { broadcastAgentEvent } = createAgentIpcHarness();
+    for (let i = 0; i < chunks; i++) {
+      broadcastAgentEvent({ backend: "codex", notification: {
+        method: "item/commandExecution/outputDelta", params: { threadId: "thread", itemId: "cmd", delta: "x" },
+      } });
+    }
+    const barrier: AgentEvent = { backend: "codex", notification: {
+      method: "item/completed", params: { threadId: "thread", turnId: "turn", item: { type: "commandExecution", id: "cmd" } },
+    } };
+    broadcastAgentEvent(barrier);
+    expect(send.mock.calls.length).toBe(2);
+    expect(send.mock.calls[0]?.[1].notification.params.delta).toBe("x".repeat(chunks));
+    expect(send.mock.calls[1]?.[1]).toEqual(barrier);
+    expect(federationWindowSend).not.toHaveBeenCalled();
+  });
+
   it("routes remote events only to subscribed windows for the owning instance", async () => {
     const { broadcastAgentEvent } = createAgentIpcHarness();
     const localSend = vi.fn();
@@ -1540,6 +1783,7 @@ describe("agent ipc", () => {
       },
     } as AgentEvent);
 
+    agentIpcTransport.disposeAgentIpcHandlers();
     expect(ownerSend).toHaveBeenCalledTimes(1);
     expect(federationMock.runtime.rendererWantsRemoteEvent).toHaveBeenCalledWith(
       2, "owner_one", "transcript", expect.objectContaining({
@@ -1548,6 +1792,32 @@ describe("agent ipc", () => {
     );
     expect(localSend).not.toHaveBeenCalled();
     expect(unrelatedSend).not.toHaveBeenCalled();
+  });
+
+  it("flushes a remote window before a filtered approval and keeps newly subscribed windows out of earlier bursts", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    channelSubscribers = [{ id: 1, send: first }, { id: 2, send: second }];
+    let subscriber = 1;
+    federationMock.runtime.rendererWantsRemoteEvent.mockImplementation(
+      (id?: number, _instance?: string, _eventClass?: string, event?: AgentEvent) =>
+        id === subscriber && event?.notification.method === "item/agentMessage/delta",
+    );
+    const target = { scope: "remote", instanceId: "owner" } as const;
+    const emit = (text: string) => agentIpcTransport.broadcastAgentEvent({ backend: "codex", federationTarget: target,
+      notification: { method: "item/agentMessage/delta", params: { threadId: "t", itemId: "i", delta: text } } });
+    emit("a");
+    emit("b");
+    expect(first).not.toHaveBeenCalled();
+    agentIpcTransport.broadcastAgentEvent({ backend: "codex", federationTarget: target, notification: {
+      method: "item/tool/requestUserInput", params: { threadId: "t", requestId: "r", questions: [] },
+    } });
+    expect(first.mock.calls.map((call) => call[1].notification.params.delta)).toEqual(["ab"]);
+    subscriber = 2;
+    emit("c");
+    agentIpcTransport.disposeAgentIpcHandlers();
+    expect(second.mock.calls.map((call) => call[1].notification.params.delta)).toEqual(["c"]);
+    expect(first).toHaveBeenCalledTimes(1);
   });
 
   it("delivers process-owned shutdown notices to remote windows without thread demand", async () => {
@@ -1698,9 +1968,9 @@ describe("agent ipc", () => {
       };
       registerAgentIpcHandlers();
       await registryListener?.({ backend: "codex", notification } as AgentEvent);
+      disposeAgentIpcHandlers();
       const sent = send.mock.calls[0]?.[1] as AgentEvent;
       expect(JSON.stringify(sent.notification) === JSON.stringify(notification)).toBe(true);
-      disposeAgentIpcHandlers();
     },
   );
 
@@ -1948,6 +2218,102 @@ describe("agent ipc", () => {
     expect(federationWindowSend).toHaveBeenCalledTimes(1);
 
     disposeAgentIpcHandlers();
+  });
+
+  it("restricts Token Miser hook consent and Codex hook listing to top-level local main windows", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const {
+      AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+      AGENT_LIST_CODEX_HOOKS_CHANNEL,
+      AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+
+    registry.readCodexTokenMiserHookConsent.mockClear();
+    registry.decideCodexTokenMiserHookConsent.mockClear();
+    registry.listCodexHooks.mockClear();
+    registerAgentIpcHandlers();
+
+    const readConsent = handlers.get(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const decideConsent = handlers.get(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const listHooks = handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)!;
+
+    const mainFrame = {};
+    const localMainSender = { id: 1, mainFrame };
+    const localEvent = { sender: localMainSender, senderFrame: mainFrame };
+    const subframeEvent = { sender: localMainSender, senderFrame: {} };
+    const missingFrameEvent = { sender: localMainSender, senderFrame: undefined };
+    const missingSenderEvent = {};
+    const auxiliaryWindowEvent = { sender: { id: 503, mainFrame }, senderFrame: mainFrame };
+    const remoteViaChannelEvent = { sender: { id: 501, mainFrame }, senderFrame: mainFrame };
+    const remoteViaRegistryEvent = { sender: { id: 502, mainFrame }, senderFrame: mainFrame };
+
+    localMainWindowIds.add(501);
+    localMainWindowIds.add(502);
+    channelSubscriberTargets.set(501, { scope: "remote", instanceId: "peer-channel" });
+    const unregisterRegistry = registerFederationWindowWebContents(502, {
+      scope: "remote",
+      instanceId: "peer-registry",
+    });
+
+    try {
+      // Positive controls: top-level local main window reaches registry methods with exact arguments.
+      await expect(readConsent(localEvent, { revealDeclined: true, includeSettled: false })).resolves.toMatchObject({
+        id: "consent-1",
+        status: "pending",
+      });
+      expect(registry.readCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith({
+        revealDeclined: true,
+        includeSettled: false,
+      });
+
+      await expect(decideConsent(localEvent, "consent-1", "approve")).resolves.toMatchObject({
+        id: "consent-1",
+        status: "approved",
+      });
+      expect(registry.decideCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith("consent-1", "approve");
+
+      await expect(listHooks(localEvent, {})).resolves.toEqual({ supported: true, data: [] });
+      expect(registry.listCodexHooks).toHaveBeenCalledTimes(1);
+
+      // Invalid decision payload rejected locally before touching registry.
+      await expect(decideConsent(localEvent, "consent-1", "deny")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      await expect(decideConsent(localEvent, 123 as unknown as string, "approve")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      // Explicit remote federationTarget on listCodexHooks rejected.
+      await expect(listHooks(localEvent, {
+        federationTarget: { scope: "remote", instanceId: "peer-explicit" },
+      })).rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
+
+      registry.readCodexTokenMiserHookConsent.mockClear();
+      registry.decideCodexTokenMiserHookConsent.mockClear();
+      registry.listCodexHooks.mockClear();
+
+      // Denied senders: remote viewers (either registry), subframes, missing frames, missing sender, and auxiliary windows.
+      for (const deniedEvent of [
+        remoteViaChannelEvent,
+        remoteViaRegistryEvent,
+        subframeEvent,
+        missingFrameEvent,
+        missingSenderEvent,
+        auxiliaryWindowEvent,
+      ]) {
+        await expect(readConsent(deniedEvent, { revealDeclined: true, includeSettled: true })).resolves.toBeNull();
+        await expect(decideConsent(deniedEvent, "consent-1", "approve"))
+          .rejects.toThrow("local operator window");
+        await expect(listHooks(deniedEvent, {}))
+          .rejects.toThrow("local operator window");
+      }
+
+      expect(registry.readCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.decideCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.listCodexHooks).not.toHaveBeenCalled();
+    } finally {
+      unregisterRegistry();
+      localMainWindowIds.delete(501);
+      localMainWindowIds.delete(502);
+      channelSubscriberTargets.delete(501);
+      disposeAgentIpcHandlers();
+    }
   });
 });
 

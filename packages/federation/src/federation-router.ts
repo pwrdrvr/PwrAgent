@@ -11,17 +11,37 @@ import type {
   FederationResponseEnvelope,
   FederationServiceDataEnvelope,
 } from "@pwragent/shared/contracts/federation";
-import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_PROTOCOL_VERSION, THREAD_FILE_TRANSFER_PREFIX } from "@pwragent/shared/contracts/federation";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { DurableTurnRequestError } from "./errors";
+import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
+
+export function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolean {
+  if (envelope.kind === "blob_chunk") return typeof envelope.transferId === "string" && envelope.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX);
+  if (envelope.kind !== "request") return false;
+  const input = (envelope.params as { input?: unknown } | null)?.input;
+  return Array.isArray(input) && input.some((item) => item?.type === "federationBlob"
+    && typeof item.transferId === "string" && item.transferId.startsWith(THREAD_FILE_TRANSFER_PREFIX));
+}
+
+const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
 
 export type FederationRouterConnection = {
+  /** Set by the authenticated session, never by advertised peer metadata. */
+  pwf3ThreadFiles?: () => boolean;
+  streamBarrier?: boolean;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
+  resourceCheckoutProtocol?: 2;
   peerId: FederationInstanceId;
   capabilities: readonly FederationCapability[];
   /** Authenticated protocol support before the receiver's role restriction. */
   relaySupported?: boolean;
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -77,6 +97,8 @@ export class FederationRouter {
       localInstanceId: FederationInstanceId;
       isDraining?: () => boolean;
       methodCapabilities?: Record<string, FederationCapability>;
+      authorizeRequest?: (request: FederationRequestEnvelope, peer: string, capability?: FederationCapability)
+        => ((result: unknown) => void) | undefined;
       additionalRequiredCapabilities?: (
         envelope: FederationRequestEnvelope,
       ) => readonly FederationCapability[];
@@ -85,6 +107,17 @@ export class FederationRouter {
       trustedRelayPeerId?:
         | FederationInstanceId
         | (() => FederationInstanceId | undefined);
+      /** Authenticated relay verification for downstream hubs (for example,
+       * a dual-mode peer advertising its own connected clients). */
+      authenticatesRelayedOrigin?: (
+        claimedSourceInstanceId: FederationInstanceId,
+        sourcePeerId: FederationInstanceId,
+      ) => boolean;
+      /** Next-hop direct peer to forward a relayed envelope to when
+       * `targetInstanceId` is not directly connected to this router. */
+      resolveRelayNextHop?: (
+        targetInstanceId: FederationInstanceId,
+      ) => FederationInstanceId | undefined;
       maxHopCount?: number;
       now?: () => number;
       /** Local receiver authority; never read this from an envelope or directory. */
@@ -108,11 +141,22 @@ export class FederationRouter {
   sendToPeer(
     peerId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
   ): boolean {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
-    connection.sendEnvelope(envelope);
+    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.()) throw new Error(threadFilesDenied);
+    if (callbacks) connection.sendEnvelope(envelope, callbacks);
+    else connection.sendEnvelope(envelope);
     return true;
+  }
+
+  cancelPeerEnvelope(
+    peerId: FederationInstanceId,
+    envelopeId: string,
+  ): boolean {
+    const connection = this.connections.get(peerId);
+    return connection?.cancelEnvelope?.(envelopeId) ?? false;
   }
 
   async sendToPeerWithBackpressure(
@@ -121,6 +165,7 @@ export class FederationRouter {
   ): Promise<boolean> {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
+    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.()) throw new Error(threadFilesDenied);
     if (connection.sendEnvelopeWithBackpressure) {
       await connection.sendEnvelopeWithBackpressure(envelope);
     } else {
@@ -149,24 +194,40 @@ export class FederationRouter {
     this.serviceDataHandler = handler;
   }
 
-  async routeEnvelope(params: {
-    envelope: FederationProtocolEnvelope;
-    sourcePeerId?: FederationInstanceId;
-  }): Promise<FederationRouteResult> {
+  async routeEnvelope(params: Omit<FederationRouteParams, "beforeRefusalReply">): Promise<FederationRouteResult> {
     // The audit line is written before the refusal reply leaves, so a peer
     // that observes a refusal can never read an audit that lacks it.
     let audited = false;
     const audit = () => {
       if (audited || !params.sourcePeerId) return;
       audited = true;
-      this.options.auditRefusal?.({ peerId: params.sourcePeerId,
+      const sourceRole = this.options.peerRole?.(params.sourcePeerId) ?? "full";
+      const relayedContained =
+        sourceRole !== "contained"
+        && this.isAuthenticatedContainedOrigin(params.envelope, params.sourcePeerId);
+      this.options.auditRefusal?.({
+        peerId: relayedContained ? params.envelope.sourceInstanceId : params.sourcePeerId,
         method: "method" in params.envelope ? params.envelope.method : params.envelope.kind,
-        role: this.options.peerRole?.(params.sourcePeerId) ?? "full", createdAt: this.now() });
+        role: relayedContained ? "contained" : sourceRole,
+        createdAt: this.now(),
+      });
     };
     const roleFailure = this.checkPeerRole(params.envelope, params.sourcePeerId, audit);
     const result = roleFailure ?? await this.routeAuthorizedEnvelope({ ...params, beforeRefusalReply: audit });
     if (result.status === "rejected") audit();
     return result;
+  }
+
+  private isAuthenticatedContainedOrigin(
+    envelope: FederationProtocolEnvelope,
+    sourcePeerId: FederationInstanceId,
+  ): boolean {
+    return (
+      Boolean(envelope.sourceInstanceId)
+      && envelope.sourceInstanceId !== sourcePeerId
+      && this.authenticatesOrigin(envelope, sourcePeerId)
+      && this.options.peerRole?.(envelope.sourceInstanceId) === "contained"
+    );
   }
 
   /**
@@ -178,9 +239,15 @@ export class FederationRouter {
     sourcePeerId?: FederationInstanceId,
     beforeRefusalReply?: () => void,
   ): FederationRouteResult | undefined {
-    if (!sourcePeerId || this.options.peerRole?.(sourcePeerId) !== "contained") return;
+    if (!sourcePeerId) return;
+    const sourceContained = this.options.peerRole?.(sourcePeerId) === "contained";
+    const originContained =
+      !sourceContained
+      && this.isAuthenticatedContainedOrigin(envelope, sourcePeerId);
+    if (!sourceContained && !originContained) return;
     const denied = envelope.kind === "request"
-      ? !containedFederationMethodAllowed(envelope.method)
+      ? originContained
+        || !containedFederationMethodAllowed(envelope.method)
         || Boolean(envelope.targetInstanceId && envelope.targetInstanceId !== this.options.localInstanceId)
       : envelope.kind === "notification" ? !containedFederationNotificationAllowed(envelope.method)
       : envelope.kind === "blob_chunk";
@@ -202,6 +269,10 @@ export class FederationRouter {
         code: failure.error.code,
         message: failure.error.message,
       };
+    }
+    if (params.sourcePeerId && carriesThreadFiles(params.envelope)) {
+      const source = this.connections.get(params.sourcePeerId);
+      if (!source?.pwf3ThreadFiles?.() || !source.capabilities.includes("turn_input_blobs")) return this.refuseThreadFiles(params);
     }
     const deadlineFailure = this.checkDeadline(params.envelope);
     if (deadlineFailure) {
@@ -339,7 +410,11 @@ export class FederationRouter {
     }
 
     try {
+      const complete = params.sourcePeerId ? this.options.authorizeRequest?.(
+        params.envelope, params.sourcePeerId, this.options.methodCapabilities?.[params.envelope.method],
+      ) : undefined;
       const result = await handler(params.envelope, params.sourcePeerId);
+      complete?.(result);
       const response: FederationResponseEnvelope = {
         id: `${params.envelope.id}:response`,
         kind: "response",
@@ -353,9 +428,16 @@ export class FederationRouter {
       this.replyToSource(params, response);
       return { status: "handled", response };
     } catch (error) {
+      const errorCode =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
       const failure = this.errorEnvelope(params.envelope, {
         code: error instanceof FederationRoleDeniedError ? "capability_denied"
-          : error instanceof DurableTurnRequestError ? error.code : "handler_failed",
+          : error instanceof DurableTurnRequestError ? error.code
+            : errorCode === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+              ? PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+              : "handler_failed",
         message: error instanceof Error ? error.message : String(error),
       });
       this.replyToSource(params, failure);
@@ -372,7 +454,9 @@ export class FederationRouter {
   /**
    * Authenticate the claimed end-to-end source against the Noise-authenticated
    * transport peer. A direct peer must name itself. Only this instance's
-   * configured upstream gateway may preserve another source after a relay hop.
+   * configured upstream gateway or an authenticated downstream relay hub that
+   * currently advertises the claimed source may preserve another source after a
+   * relay hop.
    */
   authenticatesOrigin(
     envelope: FederationProtocolEnvelope,
@@ -381,10 +465,12 @@ export class FederationRouter {
     if (!sourcePeerId) return true;
     if (!envelope.sourceInstanceId) return false;
     if (envelope.sourceInstanceId === sourcePeerId) return true;
-    return (
-      (envelope.hopCount ?? 0) >= 1
-      && this.trustedRelayPeerId() === sourcePeerId
-    );
+    if ((envelope.hopCount ?? 0) < 1) return false;
+    if (this.trustedRelayPeerId() === sourcePeerId) return true;
+    return this.options.authenticatesRelayedOrigin?.(
+      envelope.sourceInstanceId,
+      sourcePeerId,
+    ) ?? false;
   }
 
   private async relayEnvelope(params: FederationRouteParams): Promise<FederationRouteResult> {
@@ -428,7 +514,13 @@ export class FederationRouter {
       }
     }
 
-    const target = this.connections.get(targetInstanceId);
+    const directTarget = this.connections.get(targetInstanceId);
+    const nextHopId = directTarget
+      ? targetInstanceId
+      : this.options.resolveRelayNextHop?.(targetInstanceId);
+    const target = nextHopId && nextHopId !== params.sourcePeerId
+      ? this.connections.get(nextHopId)
+      : undefined;
     if (!target) {
       const failure = this.errorEnvelope(params.envelope, {
         code: "target_unavailable",
@@ -442,9 +534,18 @@ export class FederationRouter {
       };
     }
 
+    if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.()) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
+    if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
+      await params.forwardBlob(target.peerId, relayed);
+      return { status: "relayed", targetInstanceId };
+    }
     // Only bulk data waits; control messages and replies bypass this queue.
     if (params.envelope.kind === "blob_chunk" && target.sendEnvelopeWithBackpressure) {
+      if (target.streamBarrier) {
+        await target.sendEnvelopeWithBackpressure(relayed);
+        return { status: "relayed", targetInstanceId };
+      }
       const key = JSON.stringify([params.envelope.sourceInstanceId, targetInstanceId, params.envelope.transferId]);
       const prior = this.relayBlobTails.get(key) ?? Promise.resolve();
       const work = prior.then(() => target.sendEnvelopeWithBackpressure!(relayed));
@@ -453,7 +554,7 @@ export class FederationRouter {
         if (this.relayBlobTails.get(key) === work) this.relayBlobTails.delete(key);
       }
     } else {
-      if (params.envelope.kind === "request" && params.envelope.method === "file.push.checkpoint") {
+      if (!target.streamBarrier && params.envelope.kind === "request" && params.envelope.method === "file.push.checkpoint") {
         const transferId = (params.envelope.params as { transferId?: string })?.transferId;
         const key = JSON.stringify([params.envelope.sourceInstanceId, targetInstanceId, transferId]);
         // This barrier follows its transfer's data through every relay. Other
@@ -463,6 +564,12 @@ export class FederationRouter {
       target.sendEnvelope(relayed);
     }
     return { status: "relayed", targetInstanceId };
+  }
+
+  private refuseThreadFiles(params: FederationRouteParams): FederationRouteResult {
+    const failure = this.errorEnvelope(params.envelope, { code: "capability_denied", message: threadFilesDenied });
+    this.replyToSource(params, failure);
+    return { status: "rejected", code: failure.error.code, message: threadFilesDenied };
   }
 
   private checkCapability(
@@ -583,6 +690,7 @@ export class FederationRouter {
 type FederationRouteParams = {
   envelope: FederationProtocolEnvelope;
   sourcePeerId?: FederationInstanceId;
+  forwardBlob?: (hop: FederationInstanceId, envelope: FederationBlobChunkEnvelope) => Promise<void>;
   /** Runs before an error reply is sent, so the refusal is audited first. */
   beforeRefusalReply?: () => void;
 };

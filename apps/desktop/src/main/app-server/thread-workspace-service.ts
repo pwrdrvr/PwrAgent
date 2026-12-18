@@ -1,10 +1,26 @@
+import type { StagedThreadFiles } from "./thread-file-delivery";
+import { describeTurnError } from "@pwragent/shared/turn-error";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { ThreadArchiveCoordinator } from "./thread-archive-coordinator";
-import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
+import { ThreadTurnStartLifecycle, type TurnStartIdentity } from "@pwragent/owner-core/thread-turn-start-lifecycle";
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+  type ProviderInvocationCallerOrigin,
+} from "@pwragent/shared/provider-automation-policy";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import {
+  buildHandoffTaskRedirectTodoInput,
+  buildRedirectTodoDedupeKey,
+} from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { factoryAgent, parseFactorySelection, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
+import { canonicalServiceTier, resolveModelOptions } from "@pwragent/shared/model-option-selections";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import {
   buildProjectPausedThreadMessageRefusal,
@@ -12,10 +28,16 @@ import {
   projectRefusesThreadMessages,
 } from "@pwragent/shared/project-forge-automation";
 import { isRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
+import { resolveProjectPathRedirect } from "@pwragent/shared/directory-navigation";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
+import {
+  THREAD_GIT_NO_CHECKOUT_MESSAGE,
+  type ThreadGitActionRefusal,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { resolveThreadCheckoutIdentity } from "./thread-checkout-identity";
 import {
   type AcpBackendId,
   type AppServerPendingRequestNotification,
@@ -32,6 +54,7 @@ import {
   type RecreateThreadWorktreeRequest,
   type RecreateThreadWorktreeResponse,
   type ThreadExecutionMode,
+  type ThreadMissingWorkspace,
   type ThreadWorkspaceHandoffDirection,
   type ThreadWorkspaceHandoffStrategy,
   type ReadThreadWorktreeLockRequest,
@@ -55,6 +78,7 @@ import {
   type PwrAgentThreadOrchestrationResponse,
   type HandoffTaskContinueAfterResult,
   type HandoffTaskResult,
+  type ThreadFileSource,
   type HandoffTaskSeedMode,
   type HandoffTaskGroupingMode,
   type HandoffTaskWorkspaceMode,
@@ -62,6 +86,7 @@ import {
   type HandoffTaskMessagingAttachment,
   type ThreadHandoffOriginWorkspace,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
+import type { LocalThreadOrchestrationRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import {
   isThreadDependencyLocalThreadCondition,
   parseInitialThreadContinueAfter,
@@ -80,7 +105,6 @@ import {
   isAcpBackendId,
   isAppServerBackendKind,
 } from "@pwragent/shared/contracts/navigation";
-import { insertSubthreadIdAfter } from "@pwragent/shared/subthreads";
 import {
   ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR,
   acpSessionHasConversationHistory,
@@ -106,6 +130,7 @@ import { WorktreeArchiveService } from "./worktree-archive-service";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { readWorktreeLockAt, WorktreeLockedError } from "./worktree-volume-lock";
 import { detectMissingThreadWorkspace } from "./missing-thread-workspace";
+import { checkWorktreeDirectory } from "./worktree-directory-probe";
 import { acpRuntimeSupportsSessionLoad } from "../acp/acp-runtime-capabilities";
 import { getMainLogger } from "../log";
 import {
@@ -132,13 +157,10 @@ import {
   CLAUDE_WORKSPACE_MOVE_FAILED_WARNING,
   CODEX_WORKSPACE_CWD_SYNC_PENDING_WARNING,
   isCodexMissingThreadError,
-  pathExists,
   threadOrchestrationFailure,
 } from "./backend-registry-runtime-helpers";
 import { executionModeSettings } from "./execution-mode-settings";
-import {
-  buildPendingRequestKey,
-} from "./thread-turn-keys";
+import { buildPendingRequestKey } from "./thread-turn-keys";
 import {
   HANDOFF_CWD_TRUST_APPROVE_LABEL,
   HANDOFF_CWD_TRUST_QUESTION_ID,
@@ -176,7 +198,23 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 export interface ThreadWorkspaceServiceDependencies {
   readonly threadArchiveCoordinator: ThreadArchiveCoordinator;
   readonly gitWorkspaceHandoffService: GitWorkspaceHandoffService;
+  /** Maps a thread's folder to its checkout's key; tests stand in for the file system. */
+  readonly resolveCheckoutIdentity?: (cwd: string) => Promise<string>;
+  /** Schedules the start of a batch of ready recovery scans. */
+  readonly scheduleRecoveryCheckoutScan?: (start: () => void) => void;
 }
+
+const THREAD_GIT_BUSY_MESSAGE = "Wait for the current turn to finish, then try again.";
+const THREAD_GIT_CHECKOUT_BUSY_MESSAGE = "Another thread is using this checkout. Wait for it to finish, then try again.";
+const ADMITTED_TURN_PRUNE_MINIMUM = 64;
+// Target path probes complete in separate filesystem callbacks. Allow a
+// brief collection window once per batch, never once per active checkout.
+const RECOVERY_CHECKOUT_SCAN_WINDOW_MS = 5;
+type CheckoutIdentityResolver = (cwd: string) => Promise<string>;
+type CheckoutOccupantRequest = {
+  ignore?: string;
+  result: PromiseWithResolvers<string | undefined>;
+};
 
 /**
  * Registry-owned state and operations the workspace service reads. The
@@ -187,11 +225,11 @@ export interface ThreadWorkspaceServiceDependencies {
  */
 export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
-  | "getClient" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
+  | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
   | "publishLocalEvent" | "readCausalMessagingContext" | "readDelegatedTurnAncestry"
-  | "renameThread" | "resolveAgentCallerExecutionMode" | "resolveCodexThreadExecutionModeForActiveTurn"
-  | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "threadHasActiveTurn"
-  | "withCodexThreadClient"
+  | "readProjectPathRedirects" | "renameThread" | "resolveAgentCallerExecutionMode"
+  | "resolveCodexThreadExecutionModeForActiveTurn" | "resolveModelSettings" | "resolveThreadEnvironmentCwd"
+  | "threadHasActiveTurn" | "withCodexThreadClient"
   | "admitNewThreadModelSettings" | "getBackendLaunchpadOptions" | "recordCodexWorktreeOwnerThread"
   | "startThread" | "startTurn"
 > {
@@ -201,6 +239,12 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   readonly pendingStartedThreads: ReadonlyMap<string, AppServerThreadSummary>;
   readonly threadInfoStore: ThreadInfoStore;
   readonly threadDependencyToolHandler?: RegistryHandlers["threadDependencyToolHandler"];
+  readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
+  readonly turnRouting?: import("../turn-routing").TurnRoutingService;
+  readonly currentTurnInputSource?: (context: {
+    backend: AppServerBackendKind; threadId: string; turnId?: string;
+  }) => string;
+  readonly assignedAgents?: import("../assigned-agents/desktop-assigned-agents").DesktopAssignedAgents;
   readonly threadStarts: ThreadTurnStartLifecycle;
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly worktreeArchiveService: WorktreeArchiveService;
@@ -238,6 +282,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse>;
+  stageAgentFiles(source: { backend: AppServerBackendKind; threadId: string }, files: ThreadFileSource[]): Promise<StagedThreadFiles>;
   getTurnInputAttachments(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -299,7 +344,59 @@ export class ThreadWorkspaceService {
     this.host = host;
     this.threadArchiveCoordinator = dependencies.threadArchiveCoordinator;
     this.gitWorkspaceHandoffService = dependencies.gitWorkspaceHandoffService;
+    this.resolveCheckoutIdentity = dependencies.resolveCheckoutIdentity ?? resolveThreadCheckoutIdentity;
+    this.scheduleRecoveryCheckoutScan = dependencies.scheduleRecoveryCheckoutScan
+      ?? ((start) => { setTimeout(start, RECOVERY_CHECKOUT_SCAN_WINDOW_MS); });
   }
+
+  private readonly resolveCheckoutIdentity: CheckoutIdentityResolver;
+  private readonly scheduleRecoveryCheckoutScan: (start: () => void) => void;
+  private pendingRecoveryCheckoutScan?: Map<string, CheckoutOccupantRequest>;
+
+  /**
+   * Only reservations already holding their targets when this batch starts
+   * can share a scan. Later reservations get fresh reads even while this
+   * batch is still scanning.
+   */
+  private checkoutOccupant(checkout: string, ignore: string | undefined, batch: boolean): Promise<string | undefined> {
+    const result = Promise.withResolvers<string | undefined>();
+    if (batch && this.pendingRecoveryCheckoutScan) {
+      this.pendingRecoveryCheckoutScan.set(checkout, { ignore, result });
+      return result.promise;
+    }
+    const requests = new Map([[checkout, { ignore, result }]]);
+    if (batch) {
+      this.pendingRecoveryCheckoutScan = requests;
+      this.scheduleRecoveryCheckoutScan(() => {
+        this.pendingRecoveryCheckoutScan = undefined;
+        void this.scanCheckoutOccupants(requests, new Map());
+      });
+    } else {
+      void this.scanCheckoutOccupants(requests);
+    }
+    return result.promise;
+  }
+
+  /**
+   * Checkouts a Git action holds, by checkout key. Threads in local work
+   * mode share one checkout, so the hold covers every thread in it.
+   */
+  private readonly checkoutReservations = new Map<string, {
+    released: Promise<void>;
+    waitingQueues: Map<string, TurnStartIdentity>;
+  }>();
+  /** The checkout each thread last resolved to, for queue admission while a Git action runs. */
+  private readonly threadCheckouts = new Map<string, string>();
+  /**
+   * Threads that have started a turn through admission, so a Git action can
+   * find the ones still starting or running, with the folder a start named
+   * for a thread the owner has no record of. Pruned once idle.
+   */
+  private readonly admittedTurnThreads = new Map<string, { backend: AppServerBackendKind; threadId: string; cwd?: string }>();
+  /** Admitted threads past which an admission prunes idle ones; review and worker threads are new each time. */
+  private admittedTurnPruneAt = ADMITTED_TURN_PRUNE_MINIMUM;
+  /** Turn starts waiting for a Git action to release their checkout, by thread key. */
+  private readonly checkoutWaiters = new Map<string, number>();
 
   turnEventObserver(): TurnEventObserver {
     return {
@@ -449,6 +546,286 @@ export class ThreadWorkspaceService {
     return await this.withWorkspaceMutation(request, async () => await this.handoffThreadWorkspaceWithoutArchiveLock(request));
   }
 
+  /**
+   * Runs Git work in a thread's primary checkout while no turn runs or can
+   * start there, in this thread or any other thread sharing the checkout:
+   * the thread's workspace reservation and a reservation of the checkout
+   * itself block admission until `work` settles. Refuses while a turn runs,
+   * a start or queued dispatch is in flight, or another Git action runs in
+   * the checkout, and while the thread is locked or moving workspaces.
+   */
+  async withIdleThreadCheckout<T>(
+    request: { backend: AppServerBackendKind; threadId: string },
+    work: (cwd: string) => Promise<T>,
+  ): Promise<T | ThreadGitActionRefusal> {
+    const busy: ThreadGitActionRefusal = { ok: false, reason: "busy", message: THREAD_GIT_BUSY_MESSAGE };
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    if (this.workspaceMutations.has(key) || this.threadHasBlockingWorkspaceMove(request)) {
+      return { ok: false, reason: "locked", message: "This thread is moving workspaces." };
+    }
+    const { threadStarts, threadTurnQueue } = this.host();
+    if (threadStarts.hasPending(request) || threadTurnQueue.hasDispatchInFlight(request)) return busy;
+    return await this.withWorkspaceMutation(request, async () => {
+      try {
+        await this.host().assertThreadNotLocked(request.backend, request.threadId);
+        this.host().assertThreadNotHandingOff(request.backend, request.threadId);
+      } catch (error) {
+        return { ok: false, reason: "locked", message: error instanceof Error ? error.message : String(error) };
+      }
+      if (this.host().threadHasActiveTurn(request.threadId, request.backend)) return busy;
+      const cwd = await this.resolveThreadPrimaryCheckout(request);
+      if (!cwd) {
+        return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
+      }
+      // Resolved each time, never cached: `git init` above a folder, a new
+      // worktree, or a retargeted symlink changes which checkout it is in.
+      const checkout = await this.resolveCheckoutIdentity(cwd);
+      this.threadCheckouts.set(key, checkout);
+      const reservation = await this.reserveCheckouts(key, [checkout]);
+      if ("refused" in reservation) {
+        return reservation.occupant === key
+          ? busy
+          : { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
+      }
+      try {
+        return await work(cwd);
+      } finally {
+        reservation.release();
+      }
+    });
+  }
+
+  /**
+   * Reserves the checkouts a workspace move reads and writes, as a Git
+   * action reserves its own: refuses while another Git action or move holds
+   * one, or another thread's turn runs, starts or dispatches in one, and
+   * holds other threads' starts there until the release. The moving
+   * thread's own turn is checked by the move's per-thread rules.
+   */
+  private async reserveMoveCheckouts(
+    request: { backend: AppServerBackendKind; threadId: string },
+    paths: ReadonlyArray<string | undefined>,
+    batchRecoveryScan = false,
+  ): Promise<() => void> {
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    const checkouts = await Promise.all(paths
+      .map((value) => value?.trim())
+      .filter((value): value is string => Boolean(value))
+      .map(async (value) => await this.resolveCheckoutIdentity(value)));
+    const reservation = await this.reserveCheckouts(key, checkouts, key, batchRecoveryScan);
+    if ("refused" in reservation) throw new Error(THREAD_GIT_CHECKOUT_BUSY_MESSAGE);
+    return reservation.release;
+  }
+
+  /**
+   * Holds `checkouts` for Git work by the thread `key`, or says why not:
+   * another Git action or move holds one, or a thread's turn runs, starts or
+   * dispatches in one (`occupant`, unless it is `ignore`). Reserving comes
+   * before the scan for turns, so a start that arrives from then on waits at
+   * admission and every start before it is still busy in the scan.
+   */
+  private async reserveCheckouts(
+    key: string,
+    checkouts: readonly string[],
+    ignore?: string,
+    batchRecoveryScan = false,
+  ): Promise<{ release: () => void } | { refused: true; occupant?: string }> {
+    const held = [...new Set(checkouts)];
+    if (held.some((checkout) => this.checkoutReservations.has(checkout))) return { refused: true };
+    const released = Promise.withResolvers<void>();
+    const waitingQueues = new Map<string, TurnStartIdentity>();
+    const reservation = { released: released.promise, waitingQueues };
+    for (const checkout of held) this.checkoutReservations.set(checkout, reservation);
+    const release = () => {
+      for (const checkout of held) this.checkoutReservations.delete(checkout);
+      released.resolve();
+      // The initiating thread is drained by its workspace mutation's cleanup.
+      for (const [threadKey, identity] of waitingQueues) {
+        if (threadKey !== key) this.host().threadTurnQueue.scheduleThreadDrain(identity);
+      }
+    };
+    try {
+      for (const checkout of held) {
+        const occupant = await this.checkoutOccupant(checkout, ignore, batchRecoveryScan);
+        if (occupant) {
+          release();
+          return { refused: true, occupant };
+        }
+      }
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return { release };
+  }
+
+  /**
+   * Admits a turn start against the thread's checkout. While no Git action
+   * holds any checkout it records the thread without resolving its checkout.
+   * While a reservation exists, it resolves the thread's checkout and waits
+   * for that checkout's release. Queue and direct-start priority is decided
+   * before this lookup.
+   *
+   * It reads only what this owner already knows of the thread: a provider
+   * listing here would observe runtime status and start queued work in the
+   * middle of a start. A thread neither started nor listed by this process
+   * starts without waiting.
+   */
+  async admitTurnCheckout(identity: { backend: AppServerBackendKind; threadId: string }, cwd?: string): Promise<void> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    if (this.admittedTurnThreads.size >= this.admittedTurnPruneAt) {
+      for (const [threadKey, admitted] of this.admittedTurnThreads) {
+        if (!this.threadTurnBusy(admitted)) this.admittedTurnThreads.delete(threadKey);
+      }
+      this.admittedTurnPruneAt = Math.max(ADMITTED_TURN_PRUNE_MINIMUM, this.admittedTurnThreads.size * 2);
+    }
+    const previous = this.admittedTurnThreads.get(key);
+    this.admittedTurnThreads.set(key, {
+      backend: identity.backend, threadId: identity.threadId,
+      ...(cwd?.trim() || previous?.cwd ? { cwd: cwd?.trim() || previous?.cwd } : {}),
+    });
+    if (this.checkoutReservations.size === 0) return;
+    const checkout = await this.knownThreadCheckout(identity);
+    if (checkout === undefined) return;
+    this.checkoutWaiters.set(key, (this.checkoutWaiters.get(key) ?? 0) + 1);
+    try {
+      for (let reservation = this.checkoutReservations.get(checkout); reservation;
+        reservation = this.checkoutReservations.get(checkout)) {
+        await reservation.released;
+      }
+    } finally {
+      const remaining = (this.checkoutWaiters.get(key) ?? 1) - 1;
+      if (remaining) this.checkoutWaiters.set(key, remaining);
+      else this.checkoutWaiters.delete(key);
+    }
+  }
+
+  /** The checkout of a thread this owner has started or listed, without asking the provider. */
+  private async knownThreadCheckout(
+    identity: TurnStartIdentity,
+    resolveCheckout = this.resolveCheckoutIdentity,
+  ): Promise<string | undefined> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    const host = this.host();
+    const thread = host.pendingStartedThreads.get(key) ?? host.threadInfoStore.getSummary(identity);
+    let cwd: string | undefined;
+    try {
+      const overlay = await this.context.stores.threads.getThreadOverlayState(identity);
+      cwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? [])?.trim() || undefined;
+    } catch (error) {
+      backendRegistryLog.warn("could not resolve a turn's checkout for Git reservations", {
+        ...identity,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // A review or worker thread this owner started has no record of its own
+    // here; its start named the folder it runs in.
+    cwd ??= this.admittedTurnThreads.get(key)?.cwd;
+    if (!cwd) {
+      this.threadCheckouts.delete(key);
+      return undefined;
+    }
+    const checkout = await resolveCheckout(cwd);
+    this.threadCheckouts.set(key, checkout);
+    return checkout;
+  }
+
+  /**
+   * Finds threads whose turns run, start or dispatch in the held checkouts:
+   * threads admitted here, and threads with a turn this owner registered or
+   * the provider reports, which covers turns that never passed admission.
+   * A start waiting for this checkout's release is not running.
+   */
+  private async scanCheckoutOccupants(
+    requests: Map<string, CheckoutOccupantRequest>,
+    reads?: Map<string, Promise<string>>,
+  ): Promise<void> {
+    try {
+      const resolveCheckout = reads ? (cwd: string) => {
+        const existing = reads.get(cwd);
+        if (existing) return existing;
+        const read = this.resolveCheckoutIdentity(cwd);
+        reads.set(cwd, read);
+        return read;
+      } : this.resolveCheckoutIdentity;
+      const host = this.host();
+      const candidates = new Map(this.admittedTurnThreads);
+      for (const identity of this.context.turnState.threadsWithObservedTurns()) {
+        candidates.set(buildThreadIdentityKey(identity.backend, identity.threadId), identity);
+      }
+      let ignore = requests.size === 1 ? requests.values().next().value?.ignore : undefined;
+      for (const [threadKey, identity] of candidates) {
+        if (threadKey === ignore) continue;
+        if (!this.threadTurnBusy(identity)) {
+          this.admittedTurnThreads.delete(threadKey);
+          continue;
+        }
+        // Waiters are counted per start: a thread whose turn runs, or with
+        // another start past admission, still occupies its checkout.
+        const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
+        if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
+          && waiting >= host.threadStarts.pendingCount(identity)) continue;
+        const checkout = await this.busyThreadCheckout(identity, resolveCheckout);
+        if (checkout === undefined) continue;
+        const request = requests.get(checkout);
+        if (!request || request.ignore === threadKey) continue;
+        // A refusal can release its target while the remaining scans continue.
+        requests.delete(checkout);
+        request.result.resolve(threadKey);
+        if (requests.size === 0) return;
+        if (requests.size === 1) ignore = requests.values().next().value?.ignore;
+      }
+      for (const { result } of requests.values()) result.resolve(undefined);
+    } catch (error) {
+      for (const { result } of requests.values()) result.reject(error);
+    }
+  }
+
+  private threadTurnBusy(identity: { backend: AppServerBackendKind; threadId: string }): boolean {
+    const host = this.host();
+    return host.threadHasActiveTurn(identity.threadId, identity.backend)
+      || host.threadStarts.hasPending(identity)
+      || host.threadTurnQueue.hasDispatchInFlight(identity);
+  }
+
+  /**
+   * A busy thread's checkout for a Git action's scan. A thread the owner has
+   * not listed yet falls back to the provider lookup the action's own thread
+   * uses; unlike a turn start, a Git action can wait for a listing.
+   */
+  private async busyThreadCheckout(
+    identity: TurnStartIdentity,
+    resolveCheckout: CheckoutIdentityResolver,
+  ): Promise<string | undefined> {
+    const known = await this.knownThreadCheckout(identity, resolveCheckout);
+    if (known !== undefined) return known;
+    try {
+      const cwd = await this.resolveThreadPrimaryCheckout(identity);
+      return cwd ? await resolveCheckout(cwd) : undefined;
+    } catch (error) {
+      backendRegistryLog.warn("could not resolve a busy thread's checkout for a Git action", {
+        ...identity,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+
+  /** The directory a thread's turns run in, from the owner's own record. */
+  async resolveThreadPrimaryCheckout(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string | undefined> {
+    const thread = await this.host().findThreadForWorkspaceHandoff({
+      backend: request.backend,
+      callerReason: "branch-drift",
+      freshness: "last-known",
+      threadId: request.threadId,
+    });
+    const overlay = await this.context.stores.threads.getThreadOverlayState(request);
+    return resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? [])?.trim() || undefined;
+  }
+
   private async withWorkspaceMutation<T>(
     request: { backend: AppServerBackendKind; threadId: string; sourcePath?: string; targetPath?: string; repositoryPath?: string; worktreePath?: string },
     work: () => Promise<T>,
@@ -466,6 +843,8 @@ export class ThreadWorkspaceService {
       return await this.threadArchiveCoordinator.withThreadLifecycleMutation(request, work);
     } finally {
       this.workspaceMutations.delete(key);
+      // A move can leave the checkout; the next lookup records the new one.
+      this.threadCheckouts.delete(key);
       threadTurnQueue.scheduleThreadDrain(request);
     }
   }
@@ -558,9 +937,26 @@ export class ThreadWorkspaceService {
       sourceBranch: request.sourceBranch ?? candidate.sourceBranch,
     });
     const paths = [sourcePath, request.targetPath].filter((value): value is string => Boolean(value));
-    const result = mayChangeSource
-      ? await this.threadArchiveCoordinator.withArchiveWorkspaceWriteKey(paths, handoff)
-      : await this.threadArchiveCoordinator.withArchiveWorkspaceWrite(paths, handoff);
+    // Reserve the checkouts Git writes, which other threads can share: the
+    // source it carries changes out of or detaches, and for worktree to
+    // local the repository it switches and applies them in, which callers
+    // such as move_thread_workspace do not name as the target. A fresh start
+    // only reads its source and adds a new worktree, and Move to Project
+    // writes neither checkout.
+    const freshStart = Boolean(request.baseRef?.trim());
+    const writtenPaths = freshStart || request.direction === "to-project" ? [] : [
+      sourcePath,
+      request.direction === "worktree-to-local" ? request.repositoryPath ?? candidate.repositoryPath : undefined,
+    ];
+    const releaseCheckouts = await this.reserveMoveCheckouts(request, writtenPaths);
+    let result: Awaited<ReturnType<typeof handoff>>;
+    try {
+      result = mayChangeSource
+        ? await this.threadArchiveCoordinator.withArchiveWorkspaceWriteKey(paths, handoff)
+        : await this.threadArchiveCoordinator.withArchiveWorkspaceWrite(paths, handoff);
+    } finally {
+      releaseCheckouts();
+    }
     // A fresh start leaves the previous worktree on disk, and its changes may
     // not be this thread's. Keep a worktree this thread owns tracked, so
     // archiving the thread still checkpoints and removes it.
@@ -684,55 +1080,84 @@ export class ThreadWorkspaceService {
   async recreateThreadWorktree(
     request: RecreateThreadWorktreeRequest,
   ): Promise<RecreateThreadWorktreeResponse> {
-    return await this.withWorkspaceMutation(request, async () => {
+    return await this.withWorkspaceMutation(request, () => this.threadArchiveCoordinator.withCheckoutRecovery(request.worktreePath, async () => {
       await this.assertWorkspaceRecoveryAllowed(request);
       const { missing } = await this.resolveRecoveryWorktree(request);
       if (!missing) {
         throw new Error("This thread's worktree folder exists again. Reopen the thread to continue.");
       }
-      const result = await this.threadArchiveCoordinator.withArchiveWorkspaceWrite([request.worktreePath], async () => await this.host().worktreeRecoveryService.recreate({
-        backend: request.backend,
-        threadId: request.threadId,
-        repositoryPath: missing.repositoryPath,
-        worktreePath: missing.worktreePath,
-        branch: missing.branch,
-        checkpoint: missing.checkpoint,
-        skipCheckpoint: request.skipCheckpoint,
-        detached: request.detached,
-      }));
-      if (result.status !== "recreated") {
-        return result;
+      // Another thread can name the same missing folder.
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [request.worktreePath], true);
+      try {
+        return await this.recreateResolvedWorktree(request, missing);
+      } finally {
+        releaseCheckouts();
       }
+    }));
+  }
 
-      const overlay = await this.context.stores.threads.getThreadOverlayState(request);
-      const snapshot = missing.checkpoint
-        ? overlay?.worktreeSnapshots?.find((candidate) =>
-            candidate.snapshotRef === missing.checkpoint?.snapshotRef
-            && candidate.snapshotCommit === missing.checkpoint.snapshotCommit)
-        : undefined;
-      if (snapshot && result.checkpoint?.restored) {
-        await this.context.stores.archive.upsertWorktreeSnapshot({
-          backend: request.backend,
-          threadId: request.threadId,
-          snapshot: { ...snapshot, state: "restored", restoredAt: result.completedAt },
-        });
-      }
-      await this.host().updateThreadGitBranchMetadata({
+  /** The caller owns the Codex start reservation and the checkout's recovery lock. */
+  async recoverMissingCodexWorktreeForTurn(request: { backend: "codex"; threadId: string; worktreePath: string }): Promise<boolean> {
+    const { missing } = await this.resolveRecoveryWorktree(request);
+    if (!missing?.repositoryAvailable
+      || path.resolve(missing.repositoryPath) === path.resolve(missing.worktreePath)) return false;
+    await this.assertWorkspaceRecoveryAllowed(request, true);
+    const result = await this.recreateResolvedWorktree(request, missing, true);
+    if (result.status === "failed") throw new Error(result.message);
+    if (result.warnings.length) {
+      await this.context.emit({ backend: request.backend, notification: {
+        method: "warning", params: { threadId: request.threadId, message: result.warnings.join(" ") },
+      } }).catch(() => {});
+    }
+    return true;
+  }
+
+  private async recreateResolvedWorktree(
+    request: RecreateThreadWorktreeRequest,
+    missing: ThreadMissingWorkspace,
+    fallbackMissingSources = false,
+  ): Promise<RecreateThreadWorktreeResponse> {
+    const result = await this.threadArchiveCoordinator.withArchiveWorkspaceWrite([request.worktreePath], async () => await this.host().worktreeRecoveryService.recreate({
+      backend: request.backend,
+      threadId: request.threadId,
+      repositoryPath: missing.repositoryPath,
+      worktreePath: missing.worktreePath,
+      branch: missing.branch,
+      checkpoint: missing.checkpoint,
+      skipCheckpoint: request.skipCheckpoint,
+      detached: request.detached,
+      ...(fallbackMissingSources ? { fallbackMissingSources: true } : {}),
+    }));
+    if (result.status !== "recreated") return result;
+
+    const overlay = await this.context.stores.threads.getThreadOverlayState(request);
+    const snapshot = missing.checkpoint
+      ? overlay?.worktreeSnapshots?.find((candidate) =>
+          candidate.snapshotRef === missing.checkpoint?.snapshotRef
+          && candidate.snapshotCommit === missing.checkpoint.snapshotCommit)
+      : undefined;
+    if (snapshot && result.checkpoint?.restored) {
+      await this.context.stores.archive.upsertWorktreeSnapshot({
         backend: request.backend,
         threadId: request.threadId,
-        branch: result.branch ?? "HEAD",
+        snapshot: { ...snapshot, state: "restored", restoredAt: result.completedAt },
       });
-      this.host().invalidateThreadListCache(request.backend, true, request.threadId);
-      this.host().threadInfoStore.invalidateSummaries({ backend: request.backend, threadId: request.threadId });
-      await this.host().publishLocalEvent({
-        backend: request.backend,
-        notification: {
-          method: "navigation/threadDirectories/updated",
-          params: { reason: "selected-thread", threadIds: [request.threadId] },
-        },
-      });
-      return result;
+    }
+    await this.host().updateThreadGitBranchMetadata({
+      backend: request.backend,
+      threadId: request.threadId,
+      branch: result.branch ?? "HEAD",
     });
+    this.host().invalidateThreadListCache(request.backend, true, request.threadId);
+    this.host().threadInfoStore.invalidateSummaries({ backend: request.backend, threadId: request.threadId });
+    await this.host().publishLocalEvent({
+      backend: request.backend,
+      notification: {
+        method: "navigation/threadDirectories/updated",
+        params: { reason: "selected-thread", threadIds: [request.threadId] },
+      },
+    });
+    return result;
   }
 
   /**
@@ -755,38 +1180,54 @@ export class ThreadWorkspaceService {
       }
       const { directory } = await this.resolveRecoveryWorktree(request);
       const repositoryPath = directory.path;
-      if (!(await pathExists(repositoryPath))) {
+      const repositoryStatus = await checkWorktreeDirectory(repositoryPath);
+      if (repositoryStatus === "missing" || repositoryStatus === "not-directory") {
         throw new Error(`The main checkout is gone too: ${repositoryPath}`);
+      }
+      if (repositoryStatus !== "available") {
+        throw new Error(`Could not check the main checkout. Try again when it is accessible: ${repositoryPath}`);
       }
       const worktreePath = directory.worktreePath ?? request.worktreePath;
       const warnings: string[] = [];
       let archivedWorktree: MoveThreadToMainCheckoutResponse["archivedWorktree"];
       let keptWorktree: MoveThreadToMainCheckoutResponse["keptWorktree"];
-      if (await pathExists(worktreePath)) {
-        if (directory.worktreeOwnership === "external") {
-          warnings.push("The worktree was created outside PwrAgent, so it was left on disk.");
-        } else {
-          try {
-            archivedWorktree = await this.host().worktreeArchiveService.archive({
-              backend: request.backend,
-              threadId: request.threadId,
-              repositoryPath,
-              worktreePath,
-              ...(request.approvedLockReason !== undefined ? { approvedLockReason: request.approvedLockReason } : {}),
-            });
-          } catch (error) {
-            // Someone else's lock keeps the worktree; the thread still moves.
-            // The archive refuses before it writes anything.
-            if (!(error instanceof WorktreeLockedError)) throw error;
-            keptWorktree = { reason: "worktree-locked", worktreePath, lockReason: error.lockReason };
+      // Archiving writes the worktree, which other threads can share. The
+      // main checkout's working tree is only read.
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [worktreePath], true);
+      try {
+        const worktreeStatus = await checkWorktreeDirectory(worktreePath);
+        if (worktreeStatus === "available") {
+          if (directory.worktreeOwnership === "external") {
+            warnings.push("The worktree was created outside PwrAgent, so it was left on disk.");
+          } else {
+            try {
+              archivedWorktree = await this.host().worktreeArchiveService.archive({
+                backend: request.backend,
+                threadId: request.threadId,
+                repositoryPath,
+                worktreePath,
+                ...(request.approvedLockReason !== undefined ? { approvedLockReason: request.approvedLockReason } : {}),
+              });
+            } catch (error) {
+              // Someone else's lock keeps the worktree; the thread still moves.
+              // The archive refuses before it writes anything.
+              if (!(error instanceof WorktreeLockedError)) throw error;
+              keptWorktree = { reason: "worktree-locked", worktreePath, lockReason: error.lockReason };
+            }
           }
+        } else if (worktreeStatus === "missing") {
+          // Git's record of a deleted folder keeps its branch checked out.
+          await this.host().worktreeRecoveryService.releaseMissingWorktree({ repositoryPath, worktreePath })
+            .catch((error: unknown) => {
+              warnings.push(error instanceof Error ? error.message : String(error));
+            });
+        } else if (worktreeStatus === "not-directory") {
+          warnings.push("A file blocks the worktree path and was left in place.");
+        } else {
+          throw new Error(`Could not check the thread's worktree. Try again when it is accessible: ${worktreePath}`);
         }
-      } else {
-        // Git's record of a deleted folder keeps its branch checked out.
-        await this.host().worktreeRecoveryService.releaseMissingWorktree({ repositoryPath, worktreePath })
-          .catch((error: unknown) => {
-            warnings.push(error instanceof Error ? error.message : String(error));
-          });
+      } finally {
+        releaseCheckouts();
       }
 
       const branch = await readCurrentGitBranch(repositoryPath).catch(() => undefined);
@@ -865,8 +1306,88 @@ export class ThreadWorkspaceService {
   }
 
   /**
+   * Relinks an idle main-checkout thread after its repository directory was
+   * moved or relinked to `targetPath`. Updates the thread's workspace overlay
+   * and provider CWD without moving Git diffs or emitting per-thread sidebar
+   * invalidations (the caller publishes one coalesced project-move update).
+   */
+  async relinkMovedMainCheckoutThread(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    targetPath: string;
+  }): Promise<{ warnings: string[] }> {
+    return await this.withWorkspaceMutation(request, async () => {
+      await this.host().assertThreadNotLocked(request.backend, request.threadId);
+      this.host().assertThreadNotHandingOff(request.backend, request.threadId);
+      if (this.host().threadHasActiveTurn(request.threadId, request.backend)) {
+        throw new Error(ACTIVE_TURN_HANDOFF_ERROR);
+      }
+      if (request.backend === "claude") {
+        this.context.providers.claude.assertWorkspaceMovable(request.threadId);
+      }
+      if (isAcpBackendId(request.backend)) {
+        await this.assertAcpWorkspaceHandoffAllowed({
+          backend: request.backend,
+          threadId: request.threadId,
+        });
+      }
+      if (request.backend === "codex") {
+        await this.pendingCodexWorkspaceCwdSyncs.get(request.threadId)?.promise;
+      }
+
+      const targetPath = request.targetPath;
+      const branch = await readCurrentGitBranch(targetPath).catch(() => undefined);
+      const linkedDirectory: LinkedDirectorySummary = {
+        id: `pwragent-handoff:${request.backend}:${request.threadId}`,
+        kind: "local",
+        label: path.basename(targetPath) || targetPath,
+        path: targetPath,
+      };
+      await this.host().replaceWorkspaceLinkedDirectory({
+        backend: request.backend,
+        threadId: request.threadId,
+        directory: linkedDirectory,
+        gitBranch: branch,
+      });
+      const warnings: string[] = [];
+      try {
+        await this.updateThreadWorkspaceCwd({
+          backend: request.backend,
+          threadId: request.threadId,
+          cwd: targetPath,
+          linkedDirectory,
+        });
+      } catch (error) {
+        warnings.push(request.backend === "claude"
+          ? CLAUDE_WORKSPACE_MOVE_FAILED_WARNING
+          : CODEX_WORKSPACE_CWD_SYNC_PENDING_WARNING);
+        backendRegistryLog.warn(
+          "Workspace CWD synchronization failed after project move; will retry",
+          {
+            error: error instanceof Error ? error.message : String(error),
+            threadId: request.threadId,
+            workspaceCwd: targetPath,
+          },
+        );
+      }
+      await this.host().updateThreadGitBranchMetadata({
+        backend: request.backend,
+        threadId: request.threadId,
+        branch,
+      });
+      this.updateAcpSessionWorkspaceAfterHandoff({
+        backend: request.backend,
+        threadId: request.threadId,
+        cwd: targetPath,
+      });
+      return { warnings };
+    });
+  }
+
+  /**
    * Git's lock on one of the thread's worktrees, so the operator can be asked
-   * before a handoff removes it. Only someone else's lock is reported.
+   * before a handoff removes it. Only someone else's lock is reported. Also
+   * the branches it was on before, for a handoff that leaves it in place.
    */
   async readThreadWorktreeLock(request: ReadThreadWorktreeLockRequest): Promise<ReadThreadWorktreeLockResponse> {
     const thread = this.host().getCachedThreadSummary(request) ?? await this.host().resolveThread(request);
@@ -878,9 +1399,13 @@ export class ThreadWorkspaceService {
     if (!directory) {
       throw new Error("This thread no longer works in that worktree. Reopen the thread to see its current workspace.");
     }
-    const lock = await readWorktreeLockAt(request.worktreePath).catch(() => ({ holder: "none" as const }));
+    const [lock, recentBranches] = await Promise.all([
+      readWorktreeLockAt(request.worktreePath).catch(() => ({ holder: "none" as const })),
+      this.gitWorkspaceHandoffService.readWorktreeRecentBranches(request.worktreePath).catch((): string[] => []),
+    ]);
     return {
       worktreePath: request.worktreePath,
+      ...(recentBranches.length ? { recentBranches } : {}),
       ...(lock.holder === "other"
         ? { lock: { reason: "worktree-locked" as const, worktreePath: request.worktreePath, lockReason: lock.reason ?? "" } }
         : {}),
@@ -908,10 +1433,10 @@ export class ThreadWorkspaceService {
   private async assertWorkspaceRecoveryAllowed(request: {
     backend: AppServerBackendKind;
     threadId: string;
-  }): Promise<void> {
+  }, ignoreCodexStartReservation = false): Promise<void> {
     await this.host().assertThreadNotLocked(request.backend, request.threadId);
     this.host().assertThreadNotHandingOff(request.backend, request.threadId);
-    if (this.host().threadHasActiveTurn(request.threadId, request.backend)) {
+    if (this.host().threadHasActiveTurn(request.threadId, request.backend, ignoreCodexStartReservation)) {
       throw new Error(ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR);
     }
   }
@@ -939,13 +1464,24 @@ export class ThreadWorkspaceService {
     if (!directory) {
       throw new Error("This thread no longer works in that worktree. Reopen the thread to see its current workspace.");
     }
+    const redirects = this.host().readProjectPathRedirects?.();
+    const effectiveDirectory: LinkedDirectorySummary = redirects?.length
+      ? { ...directory, path: resolveProjectPathRedirect(directory.path, redirects) }
+      : directory;
+    const rawSnapshots = overlay?.worktreeSnapshots ?? thread?.worktreeSnapshots;
+    const effectiveSnapshots = redirects?.length && rawSnapshots
+      ? rawSnapshots.map((snapshot) => {
+          const redirected = resolveProjectPathRedirect(snapshot.repositoryPath, redirects);
+          return redirected !== snapshot.repositoryPath ? { ...snapshot, repositoryPath: redirected } : snapshot;
+        })
+      : rawSnapshots;
     const missing = await detectMissingThreadWorkspace({
-      linkedDirectories: [directory],
+      linkedDirectories: [effectiveDirectory],
       gitBranch: thread?.gitBranch,
       observedGitBranch: thread?.observedGitBranch,
-      worktreeSnapshots: overlay?.worktreeSnapshots ?? thread?.worktreeSnapshots,
+      worktreeSnapshots: effectiveSnapshots,
     }, { readBranch: readCurrentGitBranch, includeHibernated: true });
-    return { directory, missing };
+    return { directory: effectiveDirectory, missing };
   }
 
   private async assertAcpWorkspaceHandoffAllowed(params: {
@@ -988,18 +1524,20 @@ export class ThreadWorkspaceService {
     });
   }
 
-  async withThreadHandoff<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    return await this.threadArchiveCoordinator.withThreadLifecycleMutation({ backend: "codex", threadId }, async () => await this.withThreadHandoffWithoutArchiveLock(threadId, work));
+  async withThreadHandoff<T>(threadId: string, work: () => Promise<T>, backend: AppServerBackendKind = "codex"): Promise<T> {
+    return await this.threadArchiveCoordinator.withThreadLifecycleMutation({ backend, threadId }, async () => await this.withThreadHandoffWithoutArchiveLock(backend, threadId, work));
   }
 
-  private async withThreadHandoffWithoutArchiveLock<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    const key = buildThreadIdentityKey("codex", threadId);
-    this.host().assertThreadNotHandingOff("codex", threadId);
-    if (this.host().threadStarts.hasPending({ backend: "codex", threadId })
-      || !this.host().threadTurnQueue.canStartImmediately({ backend: "codex", threadId })
-      || this.host().threadTurnQueue.getQueuedEntries({ backend: "codex", threadId }).length) {
+  private async withThreadHandoffWithoutArchiveLock<T>(backend: AppServerBackendKind, threadId: string, work: () => Promise<T>): Promise<T> {
+    const key = buildThreadIdentityKey(backend, threadId);
+    const thread = { backend, threadId };
+    this.host().assertThreadNotHandingOff(backend, threadId);
+    if (this.host().threadStarts.hasPending(thread)
+      || this.host().threadHasActiveTurn(threadId, backend)
+      || !this.host().threadTurnQueue.canStartImmediately(thread)
+      || this.host().threadTurnQueue.getQueuedEntries(thread).length) {
       // A paused prompt never finishes on its own.
-      const paused = this.host().threadTurnQueue.getQueuedEntries({ backend: "codex", threadId })
+      const paused = this.host().threadTurnQueue.getQueuedEntries(thread)
         .some((entry) => entry.paused);
       throw new Error(paused
         ? "Resume or delete paused queued prompts, and wait for source turns and queued prompts to finish before handoff."
@@ -1011,6 +1549,12 @@ export class ThreadWorkspaceService {
     } finally {
       this.threadHandoffReservations.delete(key);
     }
+  }
+
+  /** The source thread's working directory, as its environment resolves it, for any backend. */
+  async resolveHandoffSourceCwd(backend: AppServerBackendKind, threadId: string): Promise<string | undefined> {
+    const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId });
+    return await this.host().resolveThreadEnvironmentCwd(backend, threadId, overlay);
   }
 
   async allocateHandoffWorktreePath(repositoryPath: string): Promise<string> {
@@ -1036,7 +1580,9 @@ export class ThreadWorkspaceService {
     itemId?: string;
     cancelLabel?: string;
     cancelDescription?: string;
+    signal?: AbortSignal;
   }): Promise<boolean> {
+    if (params.signal?.aborted) return false;
     const normalizedCwd = toDirectoryId(path.resolve(params.cwd));
     const modeLabel = executionModeSettings(params.executionMode).label;
     const requestId = `${params.handoffId}:cwd-trust`;
@@ -1077,6 +1623,7 @@ export class ThreadWorkspaceService {
       },
     };
 
+    let cancel: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>(
       (resolve, reject) => {
         this.host().pendingServerRequests.set(key, {
@@ -1085,6 +1632,24 @@ export class ThreadWorkspaceService {
           resolve,
           reject,
         });
+        if (params.signal) {
+          cancel = () => {
+            if (this.host().pendingServerRequests.get(key)?.resolve !== resolve) return;
+            const latest = this.host().getPendingRequestForThread(params) === notification;
+            this.host().pendingServerRequests.delete(key);
+            const remaining = latest ? this.host().getPendingRequestForThread(params) : undefined;
+            resolve({ answers: {} });
+            void this.context.emit({ backend: params.backend, notification: {
+              method: "serverRequest/resolved",
+              params: { threadId: params.threadId, turnId: params.turnId, requestId },
+            } }).then(async () => {
+              if (remaining && this.host().getPendingRequestForThread(params) === remaining) {
+                await this.context.emit({ backend: params.backend, notification: remaining });
+              }
+            }).catch((error) => backendRegistryLog.warn("Could not dismiss cancelled handoff approval", { requestId, error }));
+          };
+          params.signal.addEventListener("abort", cancel, { once: true });
+        }
 
         void this.context.emit({
           backend: params.backend,
@@ -1103,14 +1668,14 @@ export class ThreadWorkspaceService {
           );
         });
       },
-    );
+    ).finally(() => {
+      if (cancel) params.signal?.removeEventListener("abort", cancel);
+    });
 
     const answers = (response as AppServerToolRequestUserInputResponse)?.answers?.[
       HANDOFF_CWD_TRUST_QUESTION_ID
     ]?.answers;
-    return Array.isArray(answers)
-      ? answers.includes(HANDOFF_CWD_TRUST_APPROVE_LABEL)
-      : false;
+    return !params.signal?.aborted && Array.isArray(answers) && answers.includes(HANDOFF_CWD_TRUST_APPROVE_LABEL);
   }
 
   private async directoryLaunchpadCoversCwd(cwd: string): Promise<boolean> {
@@ -1967,6 +2532,26 @@ export class ThreadWorkspaceService {
     }
   }
 
+  /**
+   * Whether a Git action, whichever thread runs it, holds the checkout this
+   * thread last resolved to. The turn queue holds the thread's sends while
+   * it does. Record the queue with the reservation so it can drain at
+   * release without waiting for an idle event on its own thread.
+   */
+  threadCheckoutReserved(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    const checkout = this.threadCheckouts.get(key);
+    const reservation = checkout === undefined ? undefined : this.checkoutReservations.get(checkout);
+    if (!reservation) return false;
+    if (!reservation.waitingQueues.has(key)) {
+      reservation.waitingQueues.set(key, { backend: params.backend, threadId: params.threadId });
+    }
+    return true;
+  }
+
   threadHasBlockingWorkspaceMove(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -2141,12 +2726,13 @@ export class ThreadWorkspaceService {
   }
 
   async handoffTaskToThread(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const callId = request.context.callId?.trim();
     if (!callId || !this.host().isLiveDynamicToolCall(request.context.backend, request.context)) {
-      return await this.performHandoffTaskToThread(request, onCreated);
+      return await this.performHandoffTaskToThread(request, onCreated, options);
     }
     const handoffId = [
       "handoff",
@@ -2172,7 +2758,7 @@ export class ThreadWorkspaceService {
     // Admit the call before the first await in the handoff path. The backend
     // can deliver the same dynamic tool call twice while workspace setup is
     // still running; both deliveries must await one child creation.
-    const promise = this.performHandoffTaskToThread(request, onCreated);
+    const promise = this.performHandoffTaskToThread(request, onCreated, options);
     this.host().acceptedHandoffTaskRequests.set(handoffId, { promise, signature });
     return await promise;
   }
@@ -2198,9 +2784,116 @@ export class ThreadWorkspaceService {
     return buildProjectPausedThreadMessageRefusal({ projectLabel: target.label });
   }
 
+  private async redirectHandoffTaskToTodo(params: {
+    request: LocalThreadOrchestrationRequest<"handoff_task">;
+    targetBackend: AppServerBackendKind;
+    resolvedTitle: string;
+    model?: string;
+    reasoningEffort?: string;
+    executionMode?: ThreadExecutionMode;
+    continueAfter?: InitialThreadContinueAfter;
+    reason: string;
+  }): Promise<PwrAgentThreadOrchestrationResponse> {
+    const todoHandler = this.host().threadTodoHandler;
+    if (!todoHandler) {
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Direct operator dispatch is required; create a start_thread to-do card or choose an unrestricted provider.`,
+        { backend: params.targetBackend },
+      );
+    }
+    const sourceContext = {
+      backend: params.request.context.backend,
+      threadId: params.request.context.threadId,
+    };
+    const dedupeKey = buildRedirectTodoDedupeKey({
+      operation: "handoff_task",
+      turnId: params.request.context.turnId,
+      callId: params.request.context.callId,
+    });
+    const buildInput = (overrides?: { crossProject?: boolean; includeProject?: boolean }) =>
+      buildHandoffTaskRedirectTodoInput({
+        args: params.request.args,
+        targetBackend: params.targetBackend,
+        resolvedTitle: params.resolvedTitle,
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        executionMode: params.executionMode,
+        continueAfter: params.continueAfter,
+        reason: params.reason,
+        ...(dedupeKey ? { dedupeKey } : {}),
+        ...overrides,
+      });
+    let created: Awaited<ReturnType<typeof todoHandler.add>>;
+    try {
+      created = await todoHandler.add(sourceContext, buildInput());
+    } catch {
+      try {
+        created = await todoHandler.add(
+          sourceContext,
+          buildInput({ crossProject: true }),
+        );
+      } catch {
+        try {
+          created = await todoHandler.add(
+            sourceContext,
+            buildInput({ crossProject: true, includeProject: false }),
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return threadOrchestrationFailure(
+            PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+            `${params.reason} Could not create a redirect to-do card automatically (${detail}).`,
+            { backend: params.targetBackend },
+          );
+        }
+      }
+    }
+    const providerLabel = providerAutomationDisplayName(params.targetBackend);
+    backendRegistryLog.info("redirected agent handoff_task to start_thread to-do card", {
+      backend: params.targetBackend,
+      sourceBackend: sourceContext.backend,
+      sourceThreadId: sourceContext.threadId,
+      todoId: created.todo.id,
+      todoTitle: created.todo.title,
+    });
+    return {
+      ok: true,
+      data: {
+        redirectedToTodo: true,
+        disposition: "redirected_to_todo",
+        backend: params.targetBackend,
+        reason: params.reason,
+        message: `${providerLabel} (${params.targetBackend}) requires direct operator dispatch, so PwrAgent did not launch a child thread automatically. Created start_thread to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to dispatch in Desktop or Messaging.`,
+        todo: {
+          id: created.todo.id,
+          title: created.todo.title,
+          actionType: "start_thread",
+        },
+      },
+    };
+  }
+
   private async performHandoffTaskToThread(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
+  ): Promise<PwrAgentThreadOrchestrationResponse> {
+    const pending: { batch?: StagedThreadFiles } = {};
+    try {
+      return await this.launchHandoffTask(request, pending, onCreated, options);
+    } finally {
+      await pending.batch?.discard().catch((error) => {
+        backendRegistryLog.warn("unused handoff file cleanup failed", { error: String(error) });
+      });
+    }
+  }
+
+  private async launchHandoffTask(
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
+    pending: { batch?: StagedThreadFiles },
+    onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
@@ -2220,7 +2913,58 @@ export class ThreadWorkspaceService {
     }
     const handoffRefusal = this.handoffProjectRefusal(request);
     if (handoffRefusal) return threadOrchestrationFailure(PROJECT_PAUSED_ERROR_CODE, handoffRefusal);
-    const backend = request.args.backend ?? sourceBackend;
+    let backend = request.args.backend ?? sourceBackend;
+    const script = request.scriptRouting;
+    const routing = script ? { callerKind: "script", stepKind: "handoff", provenance: script.provenance }
+      : { callerKind: "handoff", stepKind: "subagent" };
+    let route: TurnRouteDecision | undefined;
+    const report = (decision: TurnRouteDecision) => {
+      route = decision;
+      script?.report(decision);
+    };
+    let selection;
+    try {
+      selection = request.args.selection === undefined ? undefined : parseFactorySelection(request.args.selection, request.args);
+    } catch {
+      return threadOrchestrationFailure("invalid_arguments", "Invalid or conflicting handoff selection.");
+    }
+    const agent = factoryAgent(selection?.worker);
+    if (agent && selection) {
+      const assigned = this.host().assignedAgents;
+      const grants = assigned?.store.tools(request.context);
+      if (!assigned || (grants && !grants.includes("assigned_agent_dispatch"))) {
+        return threadOrchestrationFailure("forbidden", "Assigned worker unavailable.");
+      }
+      if (!request.args.task.trim() || Object.keys(request.args).some(key => !["selection", "task", "title"].includes(key))) {
+        return threadOrchestrationFailure("invalid_arguments", "Assigned handoffs accept selection, task and title only.");
+      }
+      // Assigned roles own their lifetime and workspace. Return their handle
+      // after lineage admission, without waiting for a singleton to finish.
+      const admitted = Promise.withResolvers<PwrAgentThreadOrchestrationResponse>();
+      const pending = new AbortController();
+      const cancel = () => pending.abort(request.signal?.reason);
+      const detach = () => request.signal?.removeEventListener("abort", cancel);
+      request.signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        request.signal?.throwIfAborted();
+        void assigned.dispatch(request.context, agent, request.args.task, {}, "assigned_agent", pending.signal, request.args.title,
+          undefined, undefined, selection, report, script, child => {
+            detach();
+            onCreated?.(child);
+            admitted.resolve({ ok: true, data: {
+              assigned: true, backend: child.backend, threadId: child.threadId, turnId: child.turnId, route,
+            } });
+          }).catch(admitted.reject);
+        return await admitted.promise;
+      } catch {
+        return threadOrchestrationFailure("invalid_arguments", "Assigned worker admission failed.");
+      } finally {
+        detach();
+      }
+    }
+    if (selection && request.args.seedMode === "fork") {
+      return threadOrchestrationFailure("invalid_arguments", "Factory selections require a clean handoff.");
+    }
     if (!isAppServerBackendKind(backend)) {
       return threadOrchestrationFailure(
         "invalid_arguments",
@@ -2229,10 +2973,11 @@ export class ThreadWorkspaceService {
     }
 
     const requestedModel = request.args.model?.trim();
+    const catalog = requestedModel
+      ? await this.host().getBackendLaunchpadOptions(backend, "agent-handoff")
+      : undefined;
+    const availableModels = catalog?.models ?? [];
     if (requestedModel) {
-      const availableModels = (
-        await this.host().getBackendLaunchpadOptions(backend, "agent-handoff")
-      )?.models ?? [];
       // An Agent may name a provider model the way a person would, such as
       // "Refuseless / GLM-5.3 abliterated"; take it when it fits exactly one.
       const reference = resolveModelOptionReference(availableModels, requestedModel);
@@ -2274,19 +3019,58 @@ export class ThreadWorkspaceService {
 
     let handoffModelSettings: ModelSettings;
     try {
-      // Inherited effort and speed are preferences for the source model.
-      // Adapt them to the destination before layering on explicit arguments,
-      // which must pass admission without silent correction.
-      const inherited = await this.host().resolveModelSettings(backend, {
-        ...(backend === sourceBackend ? sourceOverlay : {}),
-        model: request.args.model ?? (backend === sourceBackend ? sourceOverlay.model : undefined),
-      }, "agent-handoff");
-      handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
-        model: request.args.model ?? inherited.model,
-        reasoningEffort: request.args.reasoningEffort ?? inherited.reasoningEffort,
-        serviceTier: request.args.serviceTier ?? inherited.serviceTier,
-        fastMode: request.args.fastMode ?? inherited.fastMode,
-      });
+      if (selection) {
+        const service = this.host().turnRouting;
+        if (!service) throw Error("Turn routing unavailable.");
+        const selected = await service.prepareSelection(routing, script?.context ?? {
+          ...routing, backend, provenance: script?.provenance ?? this.host().currentTurnInputSource?.(request.context) ?? "unknown",
+          ...(script?.projectKey ? { projectKey: script.projectKey } : {}),
+          ...(sourceOverlay.model ? { model: sourceOverlay.model } : {}),
+          ...(sourceOverlay.reasoningEffort ? { reasoningEffort: sourceOverlay.reasoningEffort } : {}),
+        }, selection, report);
+        backend = selected.backend;
+        handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+          model: selected.model, reasoningEffort: selected.reasoningEffort, serviceTier: selected.serviceTier,
+        });
+      } else {
+        const selections = resolveModelOptions(
+          backend,
+          requestedModel ? findOfferedModelOption(availableModels, request.args.model) : undefined,
+          request.args,
+          catalog,
+        );
+        const explicit = { ...request.args, ...selections };
+        // Inherited effort and speed are preferences for the source model.
+        // Adapt them to the destination before layering on explicit arguments,
+        // which must pass admission without silent correction.
+        const inherited = await this.host().resolveModelSettings(backend, {
+          ...(backend === sourceBackend ? sourceOverlay : {}),
+          model: request.args.model ?? (backend === sourceBackend ? sourceOverlay.model : undefined),
+        }, "agent-handoff");
+        handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+          model: explicit.model ?? inherited.model,
+          reasoningEffort: explicit.reasoningEffort ?? inherited.reasoningEffort,
+          serviceTier: explicit.serviceTier ?? (selections.fastMode === undefined ? inherited.serviceTier : undefined),
+          fastMode: explicit.fastMode ?? (selections.serviceTier === undefined ? inherited.fastMode : undefined),
+        });
+        if ((request.args.seedMode ?? "clean") === "clean" || Object.keys(selections).length) {
+          const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings, selections);
+          if (target) {
+            backend = target.backend;
+            handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+              model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+            });
+          }
+        }
+        for (const key of Object.keys(selections) as (keyof typeof selections)[]) {
+          const honored = key === "serviceTier"
+            ? canonicalServiceTier(handoffModelSettings.serviceTier) === canonicalServiceTier(selections.serviceTier)
+            : handoffModelSettings[key] === selections[key];
+          if (!honored) {
+            throw new Error(`The destination could not honor modelOptions.${key}.`);
+          }
+        }
+      }
     } catch (error) {
       return threadOrchestrationFailure("invalid_arguments", error instanceof Error ? error.message : String(error));
     }
@@ -2350,6 +3134,40 @@ export class ThreadWorkspaceService {
       request.args.title?.trim() ||
       shortenDerivedThreadTitle(task) ||
       "Delegated task";
+    const callerOrigin = options?.callerOrigin ?? "agent";
+    const automationPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: backend,
+      callerOrigin,
+    });
+    if (automationPolicy.decision === "require_human_dispatch") {
+      const reason =
+        automationPolicy.reason
+        ?? formatProviderAutomationRestrictionReason({ provider: backend });
+      if (callerOrigin !== "agent" || request.args.attachments) {
+        backendRegistryLog.warn("blocked automated handoff targeting restricted provider", {
+          backend,
+          callerOrigin,
+          sourceBackend,
+          sourceThreadId,
+          reason,
+        });
+        return threadOrchestrationFailure(
+          PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+          reason,
+          { backend, callerOrigin },
+        );
+      }
+      return await this.redirectHandoffTaskToTodo({
+        request,
+        targetBackend: backend,
+        resolvedTitle: title,
+        model: handoffModelSettings.model,
+        reasoningEffort: handoffModelSettings.reasoningEffort,
+        executionMode: request.args.executionMode,
+        continueAfter: parsedContinueAfter,
+        reason,
+      });
+    }
     const handoffStartedAt = request.context.now ?? Date.now();
     const handoffId = [
       "handoff",
@@ -2444,9 +3262,12 @@ export class ThreadWorkspaceService {
         threadId: sourceThreadId,
         turnId: sourceTurnId,
         itemId: request.context.callId,
+        signal: request.signal,
       });
-      if (!confirmed) {
-        const message = `The operator did not approve adding ${normalizedCwd} to the ${modeSettings.label} write scope.`;
+      if (!confirmed || request.signal?.aborted) {
+        const message = request.signal?.aborted
+          ? "The handoff was cancelled while waiting for directory approval."
+          : `The operator did not approve adding ${normalizedCwd} to the ${modeSettings.label} write scope.`;
         this.failPendingThreadHandoff(handoffId, new Error(message));
         return threadOrchestrationFailure("forbidden", message, {
           cwd: normalizedCwd,
@@ -2657,6 +3478,16 @@ export class ThreadWorkspaceService {
           progressThread: { backend: sourceBackend, threadId: sourceThreadId },
         }
       : undefined;
+    if (request.args.attachments) {
+      try {
+        request.signal?.throwIfAborted();
+        pending.batch = await this.host().stageAgentFiles(request.context, request.args.attachments);
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.failPendingThreadHandoff(handoffId, failure);
+        return threadOrchestrationFailure("invalid_arguments", failure.message);
+      }
+    }
     let threadId: string;
     let createdLinkedDirectory: LinkedDirectorySummary | undefined;
     let createdWorkspaceMode = workspaceMode;
@@ -2665,6 +3496,7 @@ export class ThreadWorkspaceService {
       | undefined;
     let autoPinFailure: HandoffTaskResult["autoPinFailure"];
     try {
+      request.signal?.throwIfAborted();
       this.updatePendingThreadHandoff(handoffId, {
         phase: "preparing_workspace",
         message:
@@ -2718,6 +3550,9 @@ export class ThreadWorkspaceService {
           message:
             "Starting the child thread and preparing its runtime. Do not retry this handoff.",
         });
+        const refreshed = await this.host().turnRouting?.refreshSelection?.(routing, backend, sourceThreadId);
+        if (refreshed) Object.assign(inheritedSettings, refreshed);
+        request.signal?.throwIfAborted();
         const started = await this.host().startThread({
           backend,
           executionMode,
@@ -2743,25 +3578,6 @@ export class ThreadWorkspaceService {
         inheritedSettings.codexEnvironmentRuntime = started.codexEnvironmentRuntime;
         codexEnvironmentStartupFailure = started.codexEnvironmentStartupFailure;
         autoPinFailure = started.autoPinFailure;
-      }
-      if (groupedParentThreadId && this.context.stores.threads.updateSubthreadOrder) {
-        const parentOverlay = await this.context.stores.threads.getThreadOverlayState({
-          backend: groupedParentBackend ?? backend,
-          threadId: groupedParentThreadId,
-        });
-        // The source owns this tray, so it never appears in its own order —
-        // `insertSubthreadIdAfter` prepends, putting the newest child directly
-        // under the thread that created it.
-        const nextOrder = insertSubthreadIdAfter(
-          parentOverlay?.subthreadOrder ?? [],
-          sourceThreadId,
-          threadId,
-        );
-        await this.context.stores.threads.updateSubthreadOrder({
-          backend: groupedParentBackend ?? backend,
-          parentThreadId: groupedParentThreadId,
-          threadIds: nextOrder,
-        });
       }
       await this.host().renameThread({ backend, threadId, name: title }).catch(
         (error) => {
@@ -2882,6 +3698,7 @@ export class ThreadWorkspaceService {
     };
     let turnId: string | undefined;
     let turnStartFailure: HandoffTaskResult["turnStartFailure"];
+    let turnError: HandoffTaskResult["turnError"];
     try {
       this.updatePendingThreadHandoff(handoffId, {
         phase: "starting_turn",
@@ -2890,10 +3707,11 @@ export class ThreadWorkspaceService {
       });
       onCreated?.({ backend, threadId });
       const turn = await this.host().startTurn({
+        routing,
         backend,
         threadId,
         input: [
-          { type: "text", text: prompt },
+          { type: "text", text: prompt + (pending.batch?.manifest ?? "") },
           ...this.host().getTurnInputAttachments({
             backend: sourceBackend,
             threadId: sourceThreadId,
@@ -2909,7 +3727,15 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      if (route?.trace) {
+        const { model, reasoningEffort, serviceTier } = route.effective;
+        Object.assign(inheritedSettings, {
+          model, reasoningEffort, serviceTier, fastMode: route.effective.fastMode,
+        });
+      }
+      pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
+      turnError = turn.turnError;
       this.updatePendingThreadHandoff(handoffId, { turnId });
     } catch (error) {
       turnStartFailure = {
@@ -3007,11 +3833,12 @@ export class ThreadWorkspaceService {
         });
       }
     }
+    const initialError = turnStartFailure?.message ?? (turnError && describeTurnError(turnError));
     this.updatePendingThreadHandoff(handoffId, {
-      status: turnStartFailure ? "failed" : "completed",
-      phase: turnStartFailure ? "failed" : "completed",
-      ...(turnStartFailure ? { error: turnStartFailure.message } : {}),
-      message: turnStartFailure
+      status: initialError ? "failed" : "completed",
+      phase: initialError ? "failed" : "completed",
+      ...(initialError ? { error: initialError } : {}),
+      message: initialError
         ? "The child thread was created, but its initial turn failed. Use the returned threadId instead of retrying the handoff."
         : "Handoff creation completed. Use the returned threadId for follow-up status checks.",
     });
@@ -3022,6 +3849,7 @@ export class ThreadWorkspaceService {
         threadId,
         turnId,
         handoffId,
+        ...(route ? { route } : {}),
         title,
         threadUrl: buildThreadUrl({ backend, threadId }),
         threadLink: buildThreadMarkdownLink({ backend, threadId, title }),
@@ -3040,6 +3868,7 @@ export class ThreadWorkspaceService {
           : {}),
         ...(autoPinFailure ? { autoPinFailure } : {}),
         ...(turnStartFailure ? { turnStartFailure } : {}),
+        ...(turnError ? { turnError } : {}),
         ...(continueAfter ? { continueAfter } : {}),
       },
     };

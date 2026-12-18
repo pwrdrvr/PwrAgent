@@ -390,6 +390,19 @@ describe("createMainWindow", () => {
     ).toHaveLength(1);
   });
 
+  it("opens Settings once in a window created for a Settings request", async () => {
+    const { WINDOW_OPEN_SETTINGS_CHANNEL } = await import("../../shared/ipc");
+    const { createMainWindow } = await loadWindowModule();
+    browserWindowState.deferReadyToShow = true;
+    createMainWindow({ initialSettings: { section: "providers", subsection: "codex" } });
+
+    emitWindowEvent("ready-to-show");
+    emitWebContentsEvent("did-finish-load");
+    expect(
+      browserWindowState.send!.mock.calls.filter(([channel]) => channel === WINDOW_OPEN_SETTINGS_CHANNEL),
+    ).toEqual([[WINDOW_OPEN_SETTINGS_CHANNEL, "providers", "codex"]]);
+  });
+
   it("creates a BrowserWindow with a preload script and loads the dev renderer URL", async () => {
     process.env.ELECTRON_RENDERER_URL = "http://127.0.0.1:5173";
 

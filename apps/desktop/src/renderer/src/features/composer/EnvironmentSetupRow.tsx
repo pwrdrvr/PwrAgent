@@ -129,7 +129,7 @@ export function EnvironmentSetupRow(props: {
       } environment-setup-row`}
       data-open={open ? "true" : undefined}
       aria-label={label}
-      role={running ? undefined : "alert"}
+      role={running ? "group" : "alert"}
     >
       <div className="environment-setup-row__header composer__queued-env-action-header">
         <button
@@ -247,6 +247,7 @@ export function EnvironmentSetupRow(props: {
             <pre
               ref={outputRef}
               className="composer__queued-env-action-output environment-setup-row__output"
+              role="group"
               aria-label={`${subject} output`}
             >
               {output || (running ? "Waiting for output…" : "(no output captured)")}

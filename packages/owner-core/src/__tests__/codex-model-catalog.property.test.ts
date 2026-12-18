@@ -55,13 +55,14 @@ describe("Codex model catalog compatibility", () => {
   const familyCatalog = [
     "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
     "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-sol", "gpt-5.6-luna", "future-model",
+    "gpt-6.3-astra", "gpt-6.10-astra", "gpt-7-astra", "gpt-7.1-astra", "gpt-6.4-astra",
   ];
   const familyMenu = {
     primary: [
-      "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
-      "gpt-6.1-terra", "gpt-6-luna", "future-model",
+      "gpt-7.1-astra", "gpt-7-astra", "gpt-6.10-astra", "gpt-6.4-astra", "gpt-6.3-astra",
+      "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "future-model",
     ],
-    other: ["gpt-6-sol", "gpt-5.6-luna"],
+    other: ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-luna"],
   };
 
   async function readFamilyMenu(ids: string[], version?: string) {
@@ -78,13 +79,31 @@ describe("Codex model catalog compatibility", () => {
     }
   }
 
-  it("places GPT-6.2 beside its Astra and Sol siblings while keeping 6.1 primary", async () => {
-    expect(await readFamilyMenu(familyCatalog)).toEqual(familyMenu);
+  it("puts 6.3 Astra first and keeps superseded Astra and Sol models selectable", async () => {
+    expect(await readFamilyMenu([
+      "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+      "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3-astra", "gpt-daybreak-blue-latest",
+    ])).toEqual({
+      primary: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+      other: ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"],
+    });
+  });
+
+  it("ranks numeric versions within families and preserves ties and unknown provider order", async () => {
+    expect(await readFamilyMenu([
+      "preview-z", "gpt-6.10-sol", "gpt-7.0-astra", "gpt-6.9-sol", "gpt-7-astra",
+      "gpt-6.3-astra-preview", "GPT-7.1-Astra", "preview-a",
+    ])).toEqual({
+      primary: [
+        "GPT-7.1-Astra", "gpt-7.0-astra", "gpt-7-astra", "gpt-6.10-sol", "gpt-6.9-sol",
+        "preview-z", "gpt-6.3-astra-preview", "preview-a",
+      ],
+      other: [],
+    });
   });
 
   it.each(["0.143.0", "0.169.0"])("keeps family order regardless of catalog order on Codex %s", async (version) => {
-    // Rule: newest Astra and Sol variants precede their siblings, independent
-    // of provider ordering. Keep 6.1 primary during the 6.2 evaluation period.
+    // Both protocol shapes must deliver the same newest-first families to the picker.
     await fc.assert(fc.asyncProperty(
       fc.shuffledSubarray(familyCatalog, { minLength: familyCatalog.length, maxLength: familyCatalog.length }),
       async (ids) => {
@@ -93,22 +112,26 @@ describe("Codex model catalog compatibility", () => {
     ));
   });
 
-  it.each(["0.143.0", "0.169.0"])("shows Daybreak Blue Latest when listed by Codex %s", async (version) => {
+  it.each(["0.143.0", "0.177.4"])("preserves the caller's choices only on named models with Codex %s", async (version) => {
     const { client, respond } = fixture(version);
-    const id = "gpt-daybreak-blue-latest";
-    respond({ data: [model(id)], nextCursor: null });
+    const availableAccessPrograms = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+    respond({ data: [
+      model("gpt-daybreak-blue-latest", { availableAccessPrograms }),
+      model("gpt-daybreak-red-latest"),
+      model("gpt-6-sol", { availableAccessPrograms }),
+      model("gpt-6.2-sol"),
+    ], nextCursor: null });
     try {
-      const menu = buildModelMenu({ kind: "codex", models: await client.listModels() });
-      expect(menu.primary).toContainEqual(expect.objectContaining({
-        id,
-        label: "Daybreak Blue Latest",
-      }));
+      const models = await client.listModels();
+      expect(models.map(({ id }) => id)).toEqual(["gpt-6.2-sol", "gpt-6-sol"]);
+      expect(models[0].availableAccessPrograms).toBeUndefined();
+      expect(models[1].availableAccessPrograms).toEqual(availableAccessPrograms);
     } finally {
       await client.close();
     }
   });
 
-  it("keeps GPT-6.2 Sol with audio beside GPT-6.2 Astra and warns about audio", async () => {
+  it("enables ordinary-turn audio only for the model advertising it", async () => {
     const { client, respond, logger } = fixture();
     respond({ data: [
       model("gpt-6.2-sol", { inputModalities: ["text", "image", "audio"] }),
@@ -118,9 +141,8 @@ describe("Codex model catalog compatibility", () => {
       const models = await client.listModels();
       expect(models.map((entry) => entry.id).sort()).toEqual(["gpt-6.2-astra", "gpt-6.2-sol"]);
       expect(models.every((entry) => entry.supportsImage)).toBe(true);
-      expect(logger.warn).toHaveBeenCalledWith("model/list ignored unsupported input modalities", {
-        modelId: "gpt-6.2-sol", inputModalities: ["audio"],
-      });
+      expect(models.filter((entry) => entry.supportsAudio).map((entry) => entry.id)).toEqual(["gpt-6.2-sol"]);
+      expect(logger.warn).not.toHaveBeenCalled();
     } finally {
       await client.close();
     }

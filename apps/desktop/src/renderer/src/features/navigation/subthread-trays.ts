@@ -1,5 +1,5 @@
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { sortSubthreadSummaries } from "@pwragent/shared/subthreads";
+import { compareUnrankedSubthreads, sortSubthreadSummaries } from "@pwragent/shared/subthreads";
 import { threadSummaryIdentityKey, threadSupportsFederationCapability } from "../../lib/federated-thread-events";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 
@@ -214,6 +214,47 @@ export function ordinaryChildCountOf(thread: NavigationPresentedThread): number 
   return thread.ordinaryChildCount ?? 0;
 }
 
+/**
+ * How many sub-threads a row's chevron folds. A chevron needs a count above
+ * zero, and only child threads count. A thread's own sub-agents are not
+ * threads: they keep their own "Sub-agents" disclosure, so they never give a
+ * row a chevron. Two disclosures for one list read as two ways to do the same
+ * thing.
+ *
+ * `scopedOrdinaryChildCount` is the count within one directory, when the lens
+ * draws one; the owner's total comes next, then the rows loaded here.
+ */
+export function getSubthreadDisclosureCount(
+  thread: NavigationPresentedThread,
+  ordinaryChildCount: number,
+  scopedOrdinaryChildCount?: number,
+): number {
+  return scopedOrdinaryChildCount ?? thread.ordinaryChildCount ?? ordinaryChildCount;
+}
+
+export type SubthreadTrayContent = {
+  /** Whether the tray is drawn at all. */
+  drawn: boolean;
+  /** Whether it draws child rows, starting rows and their paging controls. */
+  childRows: boolean;
+};
+
+/**
+ * What a row's tray draws. The row's fold hides child threads only. The
+ * row's own Sub-agents line stays, whatever the fold says: it has its own
+ * disclosure, and folding the row must not be a second way to hide it. A
+ * starting sub-thread opens the fold, as the thread will when it lands.
+ */
+export function subthreadTrayContent(input: {
+  ordinaryChildCount: number;
+  hasNativeSubAgents: boolean;
+  collapsed: boolean;
+  startsSubthread: boolean;
+}): SubthreadTrayContent {
+  const childRows = input.startsSubthread || (!input.collapsed && input.ordinaryChildCount > 0);
+  return { drawn: childRows || input.hasNativeSubAgents, childRows };
+}
+
 const NO_PAGES: readonly NavigationThreadSummary[] = [];
 
 /**
@@ -236,6 +277,6 @@ function sortTrayChildren(
     if (leftRank !== undefined || rightRank !== undefined) {
       return (leftRank ?? Number.MAX_SAFE_INTEGER) - (rightRank ?? Number.MAX_SAFE_INTEGER);
     }
-    return (right.createdAt ?? 0) - (left.createdAt ?? 0);
+    return compareUnrankedSubthreads(left, right);
   });
 }

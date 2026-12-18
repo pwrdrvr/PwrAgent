@@ -20,6 +20,7 @@ export function RenderingDiagnosticsSettings(props: {
     <SettingsSection eyebrow="Troubleshooting" title="Rendering diagnostics">
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Capture rendering activity"
           sub="Capture 10 seconds of rendering activity across this instance’s windows after a 5-second delay. No Developer Mode or restart needed."
           help="Close Settings and DevTools during the delay, leave the scene undisturbed, and return after capture. Tracing adds brief overhead. The sanitized summary excludes page text, URLs, screenshots, and trace arguments. Counts are not hardware GPU utilization and do not prove which component caused the activity."
@@ -58,6 +59,7 @@ export function RenderingDiagnosticsSettings(props: {
           }
         />
         <SettingsField
+          layout="trailing"
           label="Sanitized summary"
           sub="Saved locally in this profile’s state/diagnostics/rendering-*/summary.json."
           help="Copy the completed capture’s path and open it in a local editor. Share only relevant sanitized counts and capture conditions; keep raw traces and logs private."

@@ -1,7 +1,7 @@
 import { cp, lstat, open, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as gitExecutable from "../app-server/git-executable";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -1037,9 +1037,10 @@ describe("stack checkout demand", () => {
           return row(cwd, name);
         }));
         // Exercise both sides of the five-checkout roster threshold against
-        // one real fixture. The wide scan does not cache its live roster seed,
-        // so warm the narrow inventory last before retargeting the alias.
-        for (const [count, expected] of [[3, [alias]], [2, []]] as const) {
+        // one real fixture. Both the wide roster path and the narrow path reuse
+        // their disk-witnessed cache across warm observations until the alias
+        // is retargeted below.
+        for (const [count, expected] of [[3, []], [2, []]] as const) {
           const inventory = [...rows, ...nested.slice(0, count)];
           const warmed = await read(inventory);
           expect(warmed.stacks[0]?.repository).toBe("github.com:fixture/primary");
@@ -1198,7 +1199,7 @@ describe("stack checkout demand", () => {
           { branch: "topic", pullRequest: { number: 4393, lifecycleState: "open" }, thread: { key: "codex:upper" } },
         ],
       });
-      // A forge stack has no fork points, so it claims no local sync state.
+      // A forge stack without PR commit evidence claims no local sync state.
       for (const layer of stacks[0]!.layers) expect(["parent_merged", "needs_restack"]).not.toContain(layer.health);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
@@ -1241,6 +1242,33 @@ describe("stack checkout demand", () => {
       expect((await reader.read(rows, [bottomPr, topPr], [other], activity)).stacks).toEqual([]);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the parent settled while a repair for its child waits on their shared thread", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pwragent-shared-stack-owner-"));
+    try {
+      initialize(cwd);
+      git(cwd, "branch", "main");
+      git(cwd, "branch", "upper");
+      const head = git(cwd, "rev-parse", "HEAD");
+      const bottom = { ...inferredPr(1, "topic", "main", cwd), headSha: head, baseSha: head, mergeState: "mergeable" as const };
+      const top = { ...inferredPr(2, "upper", "topic", cwd), headSha: head, baseSha: head, mergeState: "mergeable" as const };
+      const rows = [{ ...row(cwd, "shared"), prs: [bottom, top] }];
+      const reader = new StackReader();
+      for (const repair of [top, bottom]) {
+        const pendingRepairPrKey = buildPullRequestStatusKey(repair);
+        const activity = vi.fn(async () => ({ pendingRepairPrKey }));
+        const { stacks } = await reader.read(rows, [], [cwd], activity);
+        const layers = stacks[0]?.layers ?? [];
+        expect(layers.map(({ thread }) => thread?.key)).toEqual(["codex:shared", "codex:shared"]);
+        expect(layers.map(({ unsettled }) => unsettled)).toEqual(repair === top
+          ? [undefined, "repair in progress"] : ["repair in progress", undefined]);
+        expect(layers[1]?.heldBy?.number).toBe(repair === bottom ? bottom.number : undefined);
+        expect(activity).toHaveBeenCalledExactlyOnceWith("codex:shared");
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
     }
   });
 
@@ -1605,6 +1633,8 @@ describe("stack checkout demand", () => {
     const sandbox = await mkdtemp(path.join(os.tmpdir(), "pwragent-stack-shared-inventory-"));
     const primary = path.join(sandbox, "primary");
     const sibling = path.join(sandbox, "sibling");
+    const lookupEntered = Promise.withResolvers<void>();
+    const secondReaderJoined = Promise.withResolvers<void>();
     const releaseLookup = Promise.withResolvers<void>();
     const start = vi.spyOn(gitSubprocessDiagnostics, "startGit");
     try {
@@ -1613,35 +1643,53 @@ describe("stack checkout demand", () => {
       git(primary, "worktree", "add", "-b", "sibling", sibling);
       await writeCatalog(primary, "shared");
       const reader = new StackReader();
-      const observations = [new StackReadObservation(), new StackReadObservation()];
-      let siblingWitnesses = 0;
-      for (const observation of observations) {
-        const witness = observation.hints.checkoutIdentity.bind(observation.hints);
-        observation.hints.checkoutIdentity = async (cwd) => {
-          const result = await witness(cwd);
-          if (cwd === sibling && result) siblingWitnesses++;
-          return result;
-        };
-      }
+      const first = new StackReadObservation({}, { source: "publication" });
+      const second = new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }, { source: "pr-watch" });
+      const readShared = SharedPrMetadataRead.prototype.read;
+      const shared = vi.spyOn(SharedPrMetadataRead.prototype, "read").mockImplementation(function (
+        this: SharedPrMetadataRead<unknown>, demand,
+      ) {
+        const reading = readShared.call(this, demand);
+        if (demand === second.inventoryDemand) secondReaderJoined.resolve();
+        return reading;
+      });
       const runGitCommand = gitExecutable.runGitCommand;
+      let lookupBlocked = false;
       const run = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (cwd, args, options) => {
-        if (cwd === sibling && args[0] === "rev-parse") await releaseLookup.promise;
+        if (!lookupBlocked && cwd === sibling && args[0] === "rev-parse") {
+          lookupBlocked = true;
+          lookupEntered.resolve();
+          await releaseLookup.promise;
+        }
         return await runGitCommand(cwd, args, options);
       });
       const rows = [row(primary, "primary"), row(sibling, "sibling")];
-      const reads = Promise.allSettled(observations.map((observation) => reader.read(rows, [], [primary], undefined, observation)));
+      const read = (observation: StackReadObservation) => reader.read(rows, [], [primary], undefined, observation);
+      // The first request owns the sibling lookup while the higher-priority
+      // reader joins it. A shared launch has exactly one initiating source.
+      const reads = Promise.allSettled([
+        read(first).finally(lookupEntered.resolve),
+        lookupEntered.promise.then(() => read(second)).finally(secondReaderJoined.resolve),
+      ]);
       try {
-        await vi.waitFor(() => expect(siblingWitnesses).toBe(2));
-        await runPrMetadataProcess(async () => {});
+        await secondReaderJoined.promise;
+        expect(lookupBlocked).toBe(true);
+        const firstRead = shared.mock.calls.findIndex(([demand]) => demand === first.inventoryDemand);
+        const secondRead = shared.mock.calls.findIndex(([demand]) => demand === second.inventoryDemand);
+        expect(firstRead).toBeGreaterThanOrEqual(0);
+        expect(secondRead).toBeGreaterThan(firstRead);
+        expect(shared.mock.contexts[secondRead]).toBe(shared.mock.contexts[firstRead]);
         releaseLookup.resolve();
         expect((await reads).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
-        const checkoutStarts = (cwd: string) => start.mock.calls.filter(([path, args]) => path === cwd && args[0] === "rev-parse").length;
-        expect(checkoutStarts(primary)).toBe(2);
-        expect(checkoutStarts(sibling)).toBe(1);
+        const checkoutSources = (cwd: string) => start.mock.calls.filter(([directory, [verb], purpose]) =>
+          directory === cwd && verb === "rev-parse" && purpose === "stack-checkout").map(([, , , source]) => source);
+        expect(checkoutSources(primary)).toEqual(["publication", "pr-watch"]);
+        expect(checkoutSources(sibling)).toEqual(["publication"]);
       } finally {
         releaseLookup.resolve();
         await reads;
         run.mockRestore();
+        shared.mockRestore();
       }
     } finally {
       start.mockRestore();

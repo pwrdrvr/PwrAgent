@@ -1,3 +1,5 @@
+import { deliverRendererAgentEvent, drainRendererAgentEvents, startRendererPlanStream, stopRendererPlanStream } from "../renderer-agent-event-delivery";
+import { randomUUID } from "node:crypto";
 import type {
   ListBackgroundTerminalsRequest,
   ListBackgroundTerminalsResponse,
@@ -7,19 +9,33 @@ import type {
 import { registerResearchIpcHandlers, disposeResearchIpcHandlers } from "./research-ipc";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
+import { expectedNavigationReadFailure, type NavigationReadFailure } from "../../../shared/navigation-ipc-result";
 import { registerDecisionsRailIpcHandlers, disposeDecisionsRailIpcHandlers } from "./decisions-rail-ipc";
 import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
+  AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+  AGENT_LIST_CODEX_HOOKS_CHANNEL,
+  AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+  AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
 } from "../../../shared/ipc";
 import { projectThreadDisplayEvent } from "../../app-server/thread-display-events";
 import { getDesktopNavigationQueryPool } from "../../app-server/navigation-query-pool";
 import { stageQueuedFileInputs } from "../../app-server/turn-input-attachment-files";
-import { rewriteFederatedTranscriptImageUrlForRenderer } from "../transcript-image-protocol";
+import { stageQuestionnaireAnswerImageUploads } from "./questionnaire-answer-image-uploads";
+import {
+  QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE,
+  type SubmitServerRequestDispatchRequest,
+} from "../../../shared/questionnaire-answer-images";
+import {
+  sanitizeFederatedRendererImageParts,
+  sanitizeFederatedTurnInputItems,
+} from "../transcript-image-protocol";
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
-import { ipcMain, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { issueProviderDiscoveryPermit } from "../../settings/provider-discovery-permit";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import {
   federationTargetForChannelSubscriber,
   isLocalMainWindowWebContents,
@@ -37,6 +53,8 @@ import {
   type SetQueuedTurnPausedResponse,
   type ReleaseQueuedTurnRequest,
   type ReleaseQueuedTurnResponse,
+  type ControlThreadTurnRecoveryRequest,
+  type ControlThreadTurnRecoveryResponse,
   type CancelThreadExecutionModeQueueRequest,
   type CancelThreadExecutionModeQueueResponse,
   type CheckThreadBranchDriftRequest,
@@ -44,13 +62,12 @@ import {
   type CodexEnvironmentSetupProgressEvent,
   type CompactThreadRequest,
   type CompactThreadResponse,
-  type ConfigureGrokWorkflowBudgetRequest,
-  type ConfigureGrokWorkflowBudgetResponse,
   type ForkThreadRequest,
   type ForkThreadResponse,
   type MaterializeDirectoryLaunchpadRequest,
   type MaterializeDirectoryLaunchpadResponse,
   type InterruptTurnRequest,
+  type StopThreadRequest,
   type InterruptTurnResponse,
   type DismissFailedSubAgentsRequest,
   type DismissFailedSubAgentsResponse,
@@ -59,6 +76,9 @@ import {
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
   type ListCodexMcpServersResponse,
+  type ReadMcpAppRequest,
+  type ReadMcpAppResponse,
+  type CallMcpAppToolRequest,
   type ListThreadMcpServersRequest,
   type ListThreadMcpServersResponse,
   type QueueThreadExecutionModeRequest,
@@ -100,6 +120,7 @@ import {
   type SteerTurnResponse,
   type StartReviewRequest,
   type StartReviewResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type StartThreadRequest,
@@ -108,6 +129,12 @@ import {
   type StartTurnResponse,
   type SubmitThreadReplyRequest,
   type SubmitThreadReplyResponse,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
+  type ListCodexHooksRequest,
+  type ListCodexHooksResponse,
+  type CodexTokenMiserHookConsent,
+  type ReadCodexTokenMiserHookConsent,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -132,23 +159,28 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
   AGENT_APPLY_THREAD_MODEL_MIGRATION_CHANNEL,
   AGENT_EVENT_CHANNEL,
+  AGENT_PLAN_STREAM_CHANNEL,
   AGENT_FORK_THREAD_CHANNEL,
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
-  AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
+  AGENT_READ_MCP_APP_CHANNEL,
+  AGENT_CALL_MCP_APP_TOOL_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
+  AGENT_STOP_THREAD_CHANNEL,
   AGENT_DISMISS_FAILED_SUB_AGENTS_CHANNEL,
   AGENT_STOP_SUB_AGENT_CHANNEL,
   AGENT_MATERIALIZE_DIRECTORY_LAUNCHPAD_CHANNEL,
@@ -158,8 +190,10 @@ import {
   AGENT_PREVIEW_THREAD_REWIND_CHANNEL,
   AGENT_REWIND_THREAD_CHANNEL,
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
+  AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
+  AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
   AGENT_CLAUDE_GATEWAY_CHANNEL,
   AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL,
   AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL,
@@ -414,7 +448,7 @@ function remotePrStatusEventIsSupersededLocally(event: AgentEvent): boolean {
   return getDesktopBackendRegistry().isPullRequestLocallyMonitored(prKey);
 }
 
-export function broadcastAgentEvent(event: AgentEvent): void {
+export function broadcastAgentEvent(event: AgentEvent, ownerFlushed = false): void {
   const federationRuntime = getDesktopFederationRuntime();
   const hydratedEvent = federationRuntime.hydrateLiveThreadMessageOrigin(event);
   const eventSummary = summarizeAgentEvent(hydratedEvent);
@@ -432,36 +466,27 @@ export function broadcastAgentEvent(event: AgentEvent): void {
   for (const webContents of subscribersForChannel(AGENT_EVENT_CHANNEL)) {
     if (typeof webContents.send !== "function") continue;
     const windowTarget = federationTargetForChannelSubscriber(webContents);
-    if (
-      federationWindowsOnly
-      && !windowTarget
-    ) {
-      continue;
-    }
-    if (hydratedEvent.federationTarget?.scope === "remote") {
+    let subscribed = true;
+    if (federationWindowsOnly && !windowTarget) {
+      subscribed = false;
+    } else if (hydratedEvent.federationTarget?.scope === "remote") {
       // This process's connection state is window liveness, not thread data.
       // Deliver it even after disconnected-peer detail demand has been removed.
       const isWindowPeerStatus =
         hydratedEvent.notification.method === "federation/peerStatus/changed"
         && (!windowTarget
           || windowTarget.instanceId === hydratedEvent.federationTarget.instanceId);
-      if (
-        !isWindowPeerStatus
-        && !federationRuntime.rendererWantsRemoteEvent(
-          webContents.id,
-          hydratedEvent.federationTarget.instanceId,
-          federationEventClassForMethod(hydratedEvent.notification.method),
-          hydratedEvent,
-        )
-      ) {
-        continue;
-      }
-    } else if (windowTarget
-      && hydratedEvent.notification.method !== "federation/shutdown/changed"
-      && hydratedEvent.notification.method !== "federation/health/changed") {
-      continue;
+      subscribed = isWindowPeerStatus || federationRuntime.rendererWantsRemoteEvent(
+        webContents.id,
+        hydratedEvent.federationTarget.instanceId,
+        federationEventClassForMethod(hydratedEvent.notification.method),
+        hydratedEvent,
+      );
+    } else if (windowTarget) {
+      subscribed = hydratedEvent.notification.method === "federation/shutdown/changed"
+        || hydratedEvent.notification.method === "federation/health/changed";
     }
-    webContents.send(AGENT_EVENT_CHANNEL, rendererEvent);
+    deliverRendererAgentEvent(webContents, rendererEvent, subscribed, ownerFlushed);
   }
 }
 
@@ -472,7 +497,16 @@ export function broadcastCodexEnvironmentSetupProgress(
   for (const webContents of subscribersForChannel(
     CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   )) {
-    if (typeof webContents.send !== "function") continue;
+    if (webContents.isDestroyed() || typeof webContents.send !== "function") continue;
+    const windowTarget = federationTargetForChannelSubscriber(webContents);
+    if (windowTarget) {
+      if (
+        rendererEvent.federationTarget?.scope !== "remote"
+        || rendererEvent.federationTarget.instanceId !== windowTarget.instanceId
+      ) {
+        continue;
+      }
+    }
     webContents.send(CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL, rendererEvent);
   }
 }
@@ -482,26 +516,45 @@ export function registerAgentIpcHandlers(): void {
   registerResearchIpcHandlers();
   registerDecisionsRailIpcHandlers();
 
+  ipcMain.removeHandler(AGENT_PLAN_STREAM_CHANNEL);
+  ipcMain.handle(AGENT_PLAN_STREAM_CHANNEL, (event, generation: string, active: boolean) => {
+    if (event.senderFrame === event.sender.mainFrame && typeof generation === "string" && generation.length <= 64) {
+      if (active === true) startRendererPlanStream(event.sender, generation);
+      else if (active === false) stopRendererPlanStream(event.sender, generation);
+    }
+  });
   ipcMain.removeHandler(BACKEND_LIST_CHANNEL);
   ipcMain.handle(
     BACKEND_LIST_CHANNEL,
     async (
-      _event,
+      event,
       request?: ListBackendsRequest
-    ): Promise<ListBackendsResponse> => {
+    ): Promise<ListBackendsResponse | NavigationReadFailure> => {
+      if (request?.refreshAntigravityQuota === true) {
+        const window = BrowserWindow.fromWebContents(event.sender);
+        if (!window?.isFocused() || !window.isVisible()) {
+          request = { ...request, refreshAntigravityQuota: undefined };
+        }
+      }
       return await timeStartupProfileOperation({
         type: "ipc-main:listBackends",
         detail: {
           hasRequest: request !== undefined,
         },
-        operation: async () => {
+        operation: async (): Promise<ListBackendsResponse | NavigationReadFailure> => {
           if (
             request?.federationTarget
             && isRemoteFederationTarget(request.federationTarget)
           ) {
-            return await getDesktopFederationRuntime()
-              .remoteBackend(request.federationTarget)
-              .listBackends(stripFederationTarget(request));
+            try {
+              return await getDesktopFederationRuntime()
+                .remoteBackend(request.federationTarget)
+                .listBackends(stripFederationTarget(request));
+            } catch (error) {
+              const expected = expectedNavigationReadFailure(error);
+              if (expected) return expected;
+              throw error;
+            }
           }
           if (request?.refreshModels !== undefined) {
             if (!request.discoveryIntent) {
@@ -613,7 +666,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_START_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: StartTurnRequest
     ): Promise<StartTurnResponse> => {
       logDebug("startTurn", {
@@ -633,7 +686,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .startTurn(stripFederationTarget(request));
+            .startTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const submitted = await registry.submitTurn({
           ...request,
@@ -728,13 +785,19 @@ export function registerAgentIpcHandlers(): void {
         const response = await getDesktopFederationRuntime()
           .remoteBackend(federationTarget)
           .readQueuedTurn(remoteRequest);
+        const stagedInput = request.forEdit
+          ? await stageQueuedFileInputs(response.input)
+          : response.input;
         return {
           ...response,
-          input: request.forEdit ? await stageQueuedFileInputs(response.input) : response.input,
-          imageParts: response.imageParts?.map((image) => ({
-            ...image,
-            url: rewriteFederatedTranscriptImageUrlForRenderer(image.url, federationTarget.instanceId),
-          })),
+          input: sanitizeFederatedTurnInputItems(
+            stagedInput,
+            federationTarget.instanceId,
+          ),
+          imageParts: sanitizeFederatedRendererImageParts(
+            response.imageParts,
+            federationTarget.instanceId,
+          ),
         };
       }
       return registry.readQueuedTurn(request);
@@ -836,6 +899,30 @@ export function registerAgentIpcHandlers(): void {
       return await registry.releaseQueuedTurnWithDisposition(
         request.queueEntryId,
       );
+    },
+  );
+
+  ipcMain.removeHandler(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL);
+  ipcMain.handle(
+    AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
+    async (
+      _event,
+      request: ControlThreadTurnRecoveryRequest,
+    ): Promise<ControlThreadTurnRecoveryResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        const { federationTarget, ...remoteRequest } = request;
+        return await getDesktopFederationRuntime()
+          .remoteBackend(federationTarget)
+          .controlThreadTurnRecovery(remoteRequest);
+      }
+      return await registry.controlThreadTurnRecovery({
+        backend: request.backend,
+        threadId: request.threadId,
+        action: request.action,
+      });
     },
   );
 
@@ -941,6 +1028,28 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  ipcMain.removeHandler(AGENT_READ_MCP_APP_CHANNEL);
+  ipcMain.handle(AGENT_READ_MCP_APP_CHANNEL, async (event, request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
+    const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) {
+      return await getDesktopFederationRuntime().remoteBackend(target)
+        .readMcpApp(stripFederationTarget(request));
+    }
+    return await registry.readMcpApp(request);
+  });
+
+  ipcMain.removeHandler(AGENT_CALL_MCP_APP_TOOL_CHANNEL);
+  ipcMain.handle(AGENT_CALL_MCP_APP_TOOL_CHANNEL, async (event, request: CallMcpAppToolRequest): Promise<unknown> => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error("Open this app from the transcript.");
+    const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) {
+      return await getDesktopFederationRuntime().remoteBackend(target)
+        .callMcpAppTool(stripFederationTarget(request));
+    }
+    return await registry.callMcpAppTool(request);
+  });
+
   ipcMain.removeHandler(AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL);
   ipcMain.handle(
     AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
@@ -999,7 +1108,13 @@ export function registerAgentIpcHandlers(): void {
       await registry.reloadCodexMcpServers(request),
   );
 
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
+  ipcMain.handle(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, async (event, request: SignInThreadMcpServerRequest) => {
+    const target = federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) throw new Error("Open this thread on its owner to sign in.");
+    await registry.signInThreadMcpServer(request);
+  });
   ipcMain.handle(
     CODEX_MCP_SERVER_LOGIN_CHANNEL,
     async (
@@ -1018,6 +1133,21 @@ export function registerAgentIpcHandlers(): void {
     ): Promise<RemoveCodexMcpServerResponse> =>
       await registry.removeCodexMcpServer(request),
   );
+
+  ipcMain.removeHandler(AGENT_STOP_THREAD_CHANNEL);
+  ipcMain.handle(AGENT_STOP_THREAD_CHANNEL, async (event, request: StopThreadRequest): Promise<void> => {
+    const target = request.federationTarget ?? federationTargetForChannelSubscriber(event.sender);
+    const owner = target && isRemoteFederationTarget(target)
+      ? getDesktopFederationRuntime().remoteBackend(target)
+      : registry;
+    const result = await owner.controlActiveTurn({
+      backend: request.backend,
+      threadId: request.threadId,
+      operation: "stop",
+      requestId: randomUUID(),
+    });
+    if (!result.ok) throw new Error(result.error.message);
+  });
 
   ipcMain.removeHandler(AGENT_INTERRUPT_TURN_CHANNEL);
   ipcMain.handle(
@@ -1107,7 +1237,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_STEER_TURN_CHANNEL,
     async (
-      _event,
+      event,
       request: SteerTurnRequest
     ): Promise<SteerTurnResponse> => {
       logDebug("steerTurn", {
@@ -1125,7 +1255,11 @@ export function registerAgentIpcHandlers(): void {
         ) {
           return await getDesktopFederationRuntime()
             .remoteBackend(request.federationTarget)
-            .steerTurn(stripFederationTarget(request));
+            .steerTurn({
+              ...stripFederationTarget(request),
+              ...(federationTargetForChannelSubscriber(event.sender)
+                ? { mountCreatedThreads: false as const } : {}),
+            });
         }
         const { admitSteerTurn } = await import(
           "../../scheduled-actions/steer-turn-admission.js"
@@ -1200,7 +1334,13 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  ipcMain.removeHandler(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL);
   ipcMain.removeHandler(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL);
+  ipcMain.handle(
+    AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL,
+    async (_event, request: { threadId: string }): Promise<boolean> =>
+      await registry.isClaudeResumeSessionMissing({ threadId: String(request?.threadId ?? "") }),
+  );
   ipcMain.handle(
     AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
     async (_event, request: { threadId: string }): Promise<{ threadId: string }> => {
@@ -1213,6 +1353,12 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(AGENT_SIGN_IN_CLAUDE_CHANNEL, async (event): Promise<void> => {
     if (federationTargetForChannelSubscriber(event.sender)) throw new Error("Sign in on the machine running Claude Code.");
     await registry.signInClaude();
+  });
+
+  ipcMain.removeHandler(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL);
+  ipcMain.handle(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL, (event): void => {
+    if (federationTargetForChannelSubscriber(event.sender)) throw new Error("Sign in on the machine running Claude Code.");
+    registry.cancelClaudeSignIn();
   });
 
   ipcMain.removeHandler(AGENT_CLAUDE_GATEWAY_CHANNEL);
@@ -1246,23 +1392,6 @@ export function registerAgentIpcHandlers(): void {
         });
         throw error;
       }
-    },
-  );
-
-  ipcMain.removeHandler(AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL);
-  ipcMain.handle(
-    AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
-    async (
-      _event,
-      request: ConfigureGrokWorkflowBudgetRequest,
-    ): Promise<ConfigureGrokWorkflowBudgetResponse> => {
-      if (
-        request.federationTarget
-        && isRemoteFederationTarget(request.federationTarget)
-      ) {
-        throw new Error("Grok workflow budgets are not available from a remote viewer yet");
-      }
-      return await registry.configureGrokWorkflowBudget(request);
     },
   );
 
@@ -1561,6 +1690,84 @@ export function registerAgentIpcHandlers(): void {
     return await registry.terminateBackgroundTerminal(request);
   });
 
+  ipcMain.removeHandler(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL);
+  ipcMain.handle(
+    AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+    async (
+      _event,
+      request: ApproveGuardianDeniedActionRequest,
+    ): Promise<ApproveGuardianDeniedActionResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        return await getDesktopFederationRuntime()
+          .remoteBackend(request.federationTarget)
+          .approveGuardianDeniedAction(stripFederationTarget(request));
+      }
+      return await registry.approveGuardianDeniedAction(request);
+    },
+  );
+
+  const isLocalMainTopFrame = (event: IpcMainInvokeEvent | undefined): boolean => {
+    const sender = event?.sender;
+    return Boolean(
+      sender
+      && event?.senderFrame
+      && event.senderFrame === sender.mainFrame
+      && !federationTargetForChannelSubscriber(sender)
+      && !isFederationWindowWebContents(sender)
+      && isLocalMainWindowWebContents(sender),
+    );
+  };
+
+  ipcMain.removeHandler(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
+  ipcMain.handle(
+    AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    async (event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> => {
+      if (!isLocalMainTopFrame(event)) {
+        return null;
+      }
+      return await registry.readCodexTokenMiserHookConsent({
+        revealDeclined: options?.revealDeclined === true,
+        includeSettled: options?.includeSettled === true,
+      });
+    },
+  );
+  ipcMain.removeHandler(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
+  ipcMain.handle(
+    AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    async (event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+      if (!isLocalMainTopFrame(event)) {
+        throw new Error("Token Miser hook consent is available only on this profile's local operator window.");
+      }
+      if (typeof id !== "string" || (decision !== "approve" && decision !== "continue")) {
+        throw new Error("Invalid Token Miser hook consent decision.");
+      }
+      return await registry.decideCodexTokenMiserHookConsent(id, decision);
+    },
+  );
+
+  ipcMain.removeHandler(AGENT_LIST_CODEX_HOOKS_CHANNEL);
+  ipcMain.handle(
+    AGENT_LIST_CODEX_HOOKS_CHANNEL,
+    async (
+      event,
+      request?: ListCodexHooksRequest,
+    ): Promise<ListCodexHooksResponse> => {
+      if (
+        request?.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        throw new Error("Listing Codex hooks over Federation is not supported yet.");
+      }
+      if (!isLocalMainTopFrame(event)) {
+        throw new Error("Listing Codex hooks is available only on this profile's local operator window.");
+      }
+      return await registry.listCodexHooks(request);
+    },
+  );
+
   ipcMain.removeHandler(AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL);
   ipcMain.handle(
     AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL,
@@ -1608,14 +1815,38 @@ export function registerAgentIpcHandlers(): void {
     AGENT_SUBMIT_SERVER_REQUEST_CHANNEL,
     async (
       _event,
-      request: SubmitServerRequestRequest
+      dispatch: SubmitServerRequestDispatchRequest
     ): Promise<SubmitServerRequestResponse> => {
+      // Paths come only from staging here; a renderer never names a file.
+      const {
+        answerImageUploads,
+        answerImages: _rendererAnswerImages,
+        ...rest
+      } = dispatch as SubmitServerRequestDispatchRequest & Pick<SubmitServerRequestRequest, "answerImages">;
+      const remoteTarget = rest.federationTarget
+        && isRemoteFederationTarget(rest.federationTarget)
+        ? rest.federationTarget
+        : undefined;
+      // The renderer offers no screenshots without the capability; this
+      // answers a stale window before staging anything.
       if (
-        request.federationTarget &&
-        isRemoteFederationTarget(request.federationTarget)
+        remoteTarget
+        && answerImageUploads?.length
+        && !getDesktopFederationRuntime().remoteTargetSupportsCapability(
+          remoteTarget,
+          "questionnaire_answer_images_v1",
+        )
       ) {
+        throw new Error(QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE);
+      }
+      const answerImages = await stageQuestionnaireAnswerImageUploads(answerImageUploads);
+      const request: SubmitServerRequestRequest = {
+        ...rest,
+        ...(answerImages.length > 0 ? { answerImages } : {}),
+      };
+      if (remoteTarget) {
         return await getDesktopFederationRuntime()
-          .remoteBackend(request.federationTarget)
+          .remoteBackend(remoteTarget)
           .submitServerRequest(stripFederationTarget(request));
       }
       return await registry.submitServerRequest(request);
@@ -1651,9 +1882,11 @@ export function registerAgentIpcHandlers(): void {
 }
 
 export function disposeAgentIpcHandlers(): void {
+  drainRendererAgentEvents();
   ipcMain.removeHandler(AGENT_CONTROL_THREAD_GOAL_CHANNEL);
   disposeResearchIpcHandlers();
   disposeDecisionsRailIpcHandlers();
+  ipcMain.removeHandler(AGENT_PLAN_STREAM_CHANNEL);
   ipcMain.removeHandler(BACKEND_LIST_CHANNEL);
   ipcMain.removeHandler(AGENT_LIST_PENDING_THREAD_STARTS_CHANNEL);
   ipcMain.removeHandler(AGENT_START_THREAD_CHANNEL);
@@ -1664,10 +1897,12 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_LIST_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_RELOAD_CHANNEL);
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_REMOVE_CHANNEL);
   ipcMain.removeHandler(AGENT_START_TURN_CHANNEL);
   ipcMain.removeHandler(AGENT_SUBMIT_THREAD_REPLY_CHANNEL);
+  ipcMain.removeHandler(AGENT_STOP_THREAD_CHANNEL);
   ipcMain.removeHandler(AGENT_INTERRUPT_TURN_CHANNEL);
   ipcMain.removeHandler(AGENT_DISMISS_FAILED_SUB_AGENTS_CHANNEL);
   ipcMain.removeHandler(AGENT_STOP_SUB_AGENT_CHANNEL);
@@ -1675,10 +1910,11 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_PREVIEW_THREAD_REWIND_CHANNEL);
   ipcMain.removeHandler(AGENT_REWIND_THREAD_CHANNEL);
   ipcMain.removeHandler(AGENT_UNDO_THREAD_REWIND_CHANNEL);
+  ipcMain.removeHandler(AGENT_IS_CLAUDE_RESUME_SESSION_MISSING_CHANNEL);
   ipcMain.removeHandler(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL);
   ipcMain.removeHandler(AGENT_SIGN_IN_CLAUDE_CHANNEL);
+  ipcMain.removeHandler(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(AGENT_CLAUDE_GATEWAY_CHANNEL);
-  ipcMain.removeHandler(AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL);
   ipcMain.removeHandler(AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL);
   ipcMain.removeHandler(AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL);
   ipcMain.removeHandler(AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL);

@@ -10,6 +10,7 @@ import {
   type ClaudeGatewaySignInQuestion,
   type ClaudeGatewaySignInStep,
 } from "@pwragent/shared/contracts/claude-gateway";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 
 /**
  * Claude Code reads a developer-named gateway for sign-in only from its user
@@ -148,6 +149,16 @@ async function readOptionalFile(file: string): Promise<string | undefined> {
 
 export async function readClaudeGatewayUrl(file: string): Promise<string | undefined> {
   return claudeGatewayUrlFromSettings(await readOptionalFile(file).catch(() => undefined));
+}
+
+export async function hasClaudeUserModelPicker(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const file = claudeUserSettingsPath(env);
+  try {
+    return Object.hasOwn(parseSettingsObject(await readOptionalFile(file), file), "modelPicker");
+  } catch {
+    // Leave the catalog to Claude Code when we cannot read its user settings.
+    return true;
+  }
 }
 
 /**
@@ -356,7 +367,7 @@ export class ClaudeGatewaySignInSession {
       if (isClaudeGatewaySignInFinished(this.step)) return;
       // Claude Code explains a refused start on stderr, such as a machine
       // whose managed settings forbid a gateway named in user settings.
-      const reason = this.stderrTail.trim().split(/\r?\n/).filter(Boolean).at(-1);
+      const reason = redactUrlCredentials(this.stderrTail).trim().split(/\r?\n/).filter(Boolean).at(-1);
       this.fail("Claude Code stopped before the gateway sign-in finished.", reason);
     });
   }

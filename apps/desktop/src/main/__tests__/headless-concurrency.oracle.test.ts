@@ -3,11 +3,13 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { build } from "esbuild";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { expect, inject, it, onTestFinished, vi } from "vitest";
 import fc from "fast-check";
-import { buildHeadless } from "../../../scripts/build-headless.mjs";
+// Keep the build script in Vitest's watch graph. Global setup runs the build.
+import "../../../scripts/build-headless.mjs";
+import { requireOracleFixture } from "../../test-setup/oracle-fixture-context";
 import { ensureNamedProfileExists } from "../profile";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 
@@ -25,52 +27,43 @@ type Host = {
   close(): Promise<void>;
 };
 
-type Runtime = { root: string; outputDirectory: string; guard: string };
-
-// The bundle is shared fixture setup, not the behavior under test. Building it
-// once keeps each test's budget for the driver it forks.
-let runtime: Runtime;
-let runtimeRoot: string | undefined;
-beforeAll(async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "headless-concurrency-")));
-  runtimeRoot = root;
-  const outputDirectory = path.join(root, "runtime");
-  const fixture = path.join(import.meta.dirname, "fixtures/owner-conformance-codex-transport.ts");
-  await buildHeadless({ outputDirectory, sourcemap: false, logLevel: "warning", plugins: [{ name: "conformance-provider", setup(builder) {
-    builder.onResolve({ filter: /(?:^|\/)stdio-transport$/ }, () => ({ path: "fixture-codex", namespace: "owned-codex" }));
-    builder.onLoad({ filter: /.*/, namespace: "owned-codex" }, () => ({
-      contents: `export { OwnerConformanceCodexTransport as StdioJsonRpcTransport } from ${JSON.stringify(fixture)};`, loader: "ts", resolveDir: import.meta.dirname,
-    }));
-    builder.onLoad({ filter: /headless[\\/]index\.ts$/ }, (args) => ({
-      contents: fs.readFileSync(args.path, "utf8") + `\nexport { OwnerConformanceCodexTransport as fixtureCodex } from ${JSON.stringify(fixture)};`, loader: "ts",
-    }));
-  } }] });
-  const guard = path.join(root, "guard.cjs");
-  await build({
-    entryPoints: [path.join(import.meta.dirname, "setup/agent-cli-spawn-guard.ts")], outfile: guard,
-    bundle: true, platform: "node", format: "cjs", logLevel: "silent",
-    plugins: [{ name: "child-hooks", setup(builder) {
-      builder.onResolve({ filter: /^vitest$/ }, () => ({ path: "hooks", namespace: "child-test" }));
-      builder.onLoad({ filter: /.*/, namespace: "child-test" }, () => ({
-        contents: `export const afterEach = () => {}; export const afterAll = fn => process.once("exit", () => { try { fn(); } catch (error) { require("node:fs").writeSync(2, error.message + "\\n"); process.exitCode = 1; } });`, loader: "js",
-      }));
-    } }],
-  });
-  runtime = { root, outputDirectory, guard };
-});
-afterAll(() => {
-  if (runtimeRoot) fs.rmSync(runtimeRoot, { recursive: true, force: true });
-});
-
 async function builtHost(
   signal: AbortSignal,
   observe?: (child: ChildProcess, close: () => Promise<void>) => void,
+  blockForgeProbe = false,
 ): Promise<Host> {
-  const { outputDirectory, guard } = runtime;
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(runtime.root, "host-")));
+  const { outputDirectory, guard } = requireOracleFixture(inject("headlessDriver"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "headless-concurrency-host-")));
+  let closeHost: (() => Promise<void>) | undefined;
+  onTestFinished(async () => {
+    try { await closeHost?.(); }
+    finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
-  const env = { ...process.env, PWRAGENT_HOME: path.join(root, "home"), PWRAGENT_PROFILE: "fixture", CLAUDE_CONFIG_DIR: path.join(root, "claude") };
+  const env: NodeJS.ProcessEnv = { ...process.env, PWRAGENT_HOME: path.join(root, "home"), PWRAGENT_PROFILE: "fixture", CLAUDE_CONFIG_DIR: path.join(root, "claude") };
+  const forgeProbePidFile = path.join(root, "forge-probe.pid");
+  // Exercise a real auth-status process without network access. Windows keeps
+  // running the concurrency oracle without the POSIX executable fixture.
+  const fixtureGlab = blockForgeProbe && process.platform !== "win32" ? path.join(root, "glab") : undefined;
+  if (fixtureGlab) {
+    const fixtureNode = path.join(root, "fixture node");
+    const script = path.join(root, "glab.cjs");
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    fs.symlinkSync(process.execPath, fixtureNode);
+    fs.writeFileSync(fixtureGlab, `#!/bin/sh\nexec ${quote(fixtureNode)} ${quote(script)} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(script, `
+      if (process.argv[2] === "--version") console.log("glab version 1.99.0");
+      else if (process.argv.slice(2).join(" ") === "auth status --all") {
+        const fs = require("node:fs");
+        const marker = ${JSON.stringify(forgeProbePidFile)};
+        fs.writeFileSync(marker + ".tmp", String(process.pid));
+        fs.renameSync(marker + ".tmp", marker);
+        setInterval(() => {}, 60_000);
+      } else process.exitCode = 1;
+    `);
+    env.PWRAGENT_GLAB_COMMAND = fixtureGlab;
+  }
   const profile = ensureNamedProfileExists("fixture", { env });
   const config = new DesktopConfigStore({ configPath: path.join(profile.profileDir, "config.toml") });
   config.recordProviderDiscovery("codex", { candidates: [], selectedCommand: process.execPath, selectedVersion: "0.159.2" });
@@ -134,22 +127,39 @@ async function builtHost(
     child.send(message, error => { if (error) reject(error); else resolve(); });
   });
   let closing: Promise<void> | undefined;
+  let forgeProbePid: number | undefined;
   const close = () => {
     closing ??= (async () => {
       // Keep a failed stop write visible, but still join process and pipe
-      // retirement before afterAll can remove the shared runtime root.
+      // retirement before the test can remove the driver's state.
       const stopped = child.connected ? send({ method: "stop" }).then(() => undefined, (error: Error) => error) : undefined;
       const [code] = await exited;
       const error = await stopped;
       if (error) throw error;
       expect(code, output).toBe(0);
+      const probePid = forgeProbePid;
+      if (probePid !== undefined) {
+        expect(() => process.kill(probePid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      }
     })();
     return closing;
   };
-  onTestFinished(close);
+  closeHost = close;
   observe?.(child, close);
   try {
     await Promise.race([once(child, "message"), exited.then(([code]) => { throw new Error(`Node owner exited (${code}): ${output}`); })]);
+    if (fixtureGlab) {
+      // The probe atomically publishes its PID, then blocks. There may be
+      // no directory notification or subsequent write to wake a watcher.
+      while (!fs.existsSync(forgeProbePidFile)) {
+        if (!child.connected) throw new Error(`Node owner disconnected before forge probe startup: ${output}`);
+        await delay(10, undefined, { signal });
+      }
+      forgeProbePid = Number(fs.readFileSync(forgeProbePidFile, "utf8"));
+      // The probe must actually be alive before shutdown can prove it retired.
+      expect(forgeProbePid).toBeGreaterThan(0);
+      expect(process.kill(forgeProbePid, 0)).toBe(true);
+    }
     signal.throwIfAborted();
     if (closing) throw new Error("Node owner retired during startup");
   } catch (error) {
@@ -209,10 +219,12 @@ async function builtHost(
 }
 
 it("admits a new thread and two independently identified turns while both threads are active", async ({ signal }) => {
-  const host = await builtHost(signal);
-  // Claude, an unallowed mode and a sandbox above the mode's are refused. An
-  // approval policy is not: the default Outpost asks for approval as a desktop does.
-  expect(await host.policyProbe()).toEqual(["refused", "refused", "admitted", "refused"]);
+  // Owner shutdown must retire the in-flight forge probe and drain its pipes,
+  // even when the probe cannot complete on its own.
+  const host = await builtHost(signal, undefined, true);
+  // New Outposts require unattended approvals as well as an allowed backend,
+  // execution mode, and sandbox.
+  expect(await host.policyProbe()).toEqual(["refused", "refused", "refused", "refused"]);
   const a = await host.startThread();
   const b = await host.startThread();
   const turnA = await host.startTurn(a, "concurrent-a");
@@ -223,7 +235,7 @@ it("admits a new thread and two independently identified turns while both thread
     .toMatchObject({ queueA: "started", queueB: "started", states: ["active", "active"], newThread: { thread: { backend: "codex", threadId: expect.any(String) } } });
   const providerRequests = await host.requests();
   for (const request of providerRequests.filter(value => value.method === "turn/start")) {
-    expect(request.params).toMatchObject({ approvalPolicy: "on-request", permissions: "pwragent-outpost-workspace-write" });
+    expect(request.params).toMatchObject({ approvalPolicy: "never", permissions: "pwragent-outpost-workspace-write" });
     expect(request.params).not.toHaveProperty("sandboxPolicy");
   }
   expect(providerRequests.filter(value => value.method === "turn/start")).toHaveLength(2);
@@ -265,7 +277,7 @@ it("joins every close caller to the actual process and pipe retirement", async (
 it("rejects readiness when its test aborts at the child's ready message", async () => {
   const aborted = new AbortController();
   const reason = new Error("controlled test abort at native readiness");
-  let retire!: () => Promise<void>;
+  let retire: (() => Promise<void>) | undefined;
   try {
     const host = builtHost(aborted.signal, (child, close) => {
       retire = close;
@@ -275,7 +287,7 @@ it("rejects readiness when its test aborts at the child's ready message", async 
     });
     await expect(host).rejects.toBe(reason);
   } finally {
-    await retire();
+    await retire?.();
   }
 });
 

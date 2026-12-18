@@ -125,7 +125,11 @@ export function claudeStreamRateLimits(info: SDKRateLimitInfo): BackendRateLimit
       || typeof raw.utilization !== "number" || !Number.isFinite(raw.utilization) || raw.utilization < 0) return [];
     const resetAt = "resetsAt" in raw && typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
       ? raw.resetsAt * 1000 : undefined;
-    return [limitRow(name, raw.utilization * 100, resetAt)];
+    // Strip IEEE-754 scaling noise (e.g. 0.07 * 100 === 7.000000000000001) so
+    // stream updates agree with integer/decimal control probes without
+    // ping-ponging PlanLimitStore writes.
+    const usedPercent = Number((raw.utilization * 100).toPrecision(12));
+    return [limitRow(name, usedPercent, resetAt)];
   });
 }
 

@@ -8,6 +8,8 @@ import { createTempStateDb } from "./sqlite-test-utils";
 import { attachSqliteWriteMetrics, isSqliteWriteMetricsEnabled, measureSqliteWrites } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { TokenMiserStore } from "../token-miser/token-miser-store";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 
 const roots: string[] = [];
 const databases: StateDb[] = [];
@@ -88,6 +90,40 @@ it("uses the thread index for scoped accounting and observation reads", async ()
   expect(JSON.stringify(observations)).toContain("idx_token_miser_observations_thread");
 });
 
+it("keeps an explicit restore newer than a legacy archive marker imported by a peer", async () => {
+  const { store, legacy, root, stateDb } = await fixture();
+  const key = createHash("sha256").update(params.threadId).digest("hex");
+  const thread = path.join(legacy, "threads", key);
+  await fs.mkdir(thread, { recursive: true });
+  await fs.writeFile(path.join(thread, "archived"), "legacy-generation");
+  if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
+  const restore = await measureSqliteWrites(() => store.restoreThread(params.threadId));
+  expectSqliteWriteBudget({
+    scenario: "token-miser-restore-before-migration",
+    note: "One explicit restore records a live retention key before a possible legacy import.",
+    writes: restore.writes,
+  });
+  expect((await measureSqliteWrites(() => store.restoreThread(params.threadId))).writes.rowsChanged).toBe(0);
+
+  const peer = StateDb.open(path.join(root, "state.db"));
+  databases.push(peer);
+  const importer = new TokenMiserStore(legacy, { storage: new SqliteTokenMiserStorage(peer) });
+  await importer.prune({ maxAgeMs: 0, maxBytes: 0 });
+  await expect(store.store(params)).resolves.toMatchObject({ threadId: params.threadId });
+});
+
+it("imports legacy usage on the explicit Settings read", async () => {
+  const { store, legacy, root } = await fixture();
+  const entry = (await store.stage(params)).metadata;
+  await fs.mkdir(legacy, { recursive: true });
+  await fs.writeFile(path.join(legacy, `${entry.objectId}.json`), JSON.stringify(entry));
+  const settings = new DesktopSettingsService({
+    configPath: path.join(root, "config.toml"), tokenMiserStore: store, env: {},
+    secretStore: new MemoryDesktopSecretStore(),
+  });
+  await expect(settings.readTokenMiserUsage()).resolves.toMatchObject({ interceptionCount: 1 });
+});
+
 it("budgets durable acceptance, observations, replay buffering and turn flushes", async () => {
   const { store, root, stateDb } = await fixture();
   if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: path.join(root, "state.db") });
@@ -151,4 +187,59 @@ it("does not reuse retrieval usage across turns, threads, missing cache usage or
   const delivery = await store.prepareRetrievalDelivery({ objectId: next.objectId, threadId: "owner", visibleText: "xxxx" });
   await store.confirmModelVisibleRetrievals({ threadId: "owner", output: delivery!.text });
   expect((await store.readMetadata(next.objectId))?.retrievalRequestCachedTokens).toBeUndefined();
+});
+
+it("budgets automatic non-Codex command confirmation and direct MCP retrieval commits", async () => {
+  const { store, root, stateDb } = await fixture();
+  // Warm the output handle block outside the measured reduction.
+  const warmupHandle = store.issueOutputHandle();
+  expect(warmupHandle).toBe("o1");
+  if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: path.join(root, "state.db") });
+
+  const handle = store.issueOutputHandle();
+  const { result: staged, writes: stagedWrites } = await measureSqliteWrites(() => store.stage({
+    ...params,
+    backend: "acp:antigravity",
+    handle,
+    toolUseId: "ag-call-1",
+    toolName: "run_command",
+  }));
+  // Staging keeps the original output in RAM only: zero SQLite writes before confirmation.
+  expect(stagedWrites.commits).toBe(0);
+
+  const { writes: confirmed } = await measureSqliteWrites(() => staged.commit());
+  expectSqliteWriteBudget({
+    scenario: "token-miser-auto-command-confirm",
+    note: "One confirmed automatic non-Codex command reduction (warm handle block; ~1.65 MB/day at 100 reduced commands/day; zero writes on skipped, small, or rejected commands).",
+    writes: confirmed,
+  });
+
+  // In-memory context-window tracking for Antigravity ACP costs 0 SQLite writes
+  // and charges the full retrieval round-trip inside the existing retrieval commit.
+  const { writes: ctxWrites } = await measureSqliteWrites(() => {
+    store.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: "owner",
+      usedTokens: 180_000,
+    });
+  });
+  expect(ctxWrites.commits).toBe(0);
+
+  const { writes: retrieved } = await measureSqliteWrites(() => store.confirmDirectRetrieval({
+    objectId: handle,
+    threadId: "owner",
+    backend: "acp:antigravity",
+    bytes: 512,
+  }));
+  expectSqliteWriteBudget({
+    scenario: "token-miser-direct-retrieval",
+    note: "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).",
+    writes: retrieved,
+  });
+  expect(await store.readMetadata(staged.metadata.objectId)).toMatchObject({
+    retrievalRequestCachedTokens: 180_000,
+    retrievalRequestUncachedTokens: 9_000,
+    retrievalRequestOutputTokens: 1_000,
+    cachedRevealedTokens: 180_000,
+  });
 });

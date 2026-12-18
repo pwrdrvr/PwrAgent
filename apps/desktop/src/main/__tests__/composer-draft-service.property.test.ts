@@ -8,6 +8,7 @@ import {
   clearComposerDraft,
   listComposerDraftLatest,
   listComposerDraftRecoveryCandidates,
+  listSentComposerDrafts,
   recordComposerDraftHistory,
   saveComposerDraft,
 } from "../composer-drafts/composer-draft-service";
@@ -52,12 +53,36 @@ it("recovers a folded Windows project's unsent draft under its original scope", 
     expect(await listComposerDraftRecoveryCandidates({ ...canonical, limit: 1 })).toMatchObject({
       candidates: [{ scopeKey: legacy.scopeKey, text: legacy.text }],
     });
+    recordComposerDraftHistory({ draft: { ...legacy, text: "Legacy typing fragment", updatedAt: 30 } });
+    const recall = { ...canonical, includeUnsent: false, includeLiveDraftAliases: true, limit: 1 };
+    expect(await listComposerDraftRecoveryCandidates(recall)).toMatchObject({
+      candidates: [{ scopeKey: legacy.scopeKey, text: legacy.text, status: "unsent" }],
+    });
     vi.mocked(realpath).mockImplementation(async (folder) => String(folder));
+    expect((await listComposerDraftRecoveryCandidates(recall)).candidates).toEqual([]);
     expect((await listComposerDraftRecoveryCandidates(canonical)).candidates.map(({ scopeKey }) => scopeKey))
       .toEqual([canonical.scopeKey]);
-    expect(await listComposerDraftRecoveryCandidates({ scopeKey: legacy.scopeKey })).toMatchObject({
-      candidates: [{ scopeKey: legacy.scopeKey, text: legacy.text }],
-    });
+    expect((await listComposerDraftRecoveryCandidates({ scopeKey: legacy.scopeKey })).candidates)
+      .toContainEqual(expect.objectContaining({ scopeKey: legacy.scopeKey, text: legacy.text }));
+  } finally {
+    active.db.close();
+  }
+});
+
+it("lists sent messages for the Recent tab without their attachments or editor document", () => {
+  active.db = openInMemoryStateDb();
+  try {
+    recordComposerDraftHistory({ draft: {
+      ...draft("local", "Look at this screenshot"),
+      status: "sent",
+      imageAttachments: [{ id: "image", name: "shot.png", size: 3, type: "image/png", url: "data:image/png;base64,AAAA" }],
+      fileAttachments: [{ id: "file", label: "notes.md", path: "/project/notes.md" }],
+      editorDocument: { type: "doc", content: [] },
+    } });
+    const [sent] = listSentComposerDrafts({}).drafts;
+    expect(sent).toMatchObject({ text: "Look at this screenshot", status: "sent", imageAttachments: [] });
+    expect(sent?.fileAttachments).toBeUndefined();
+    expect(sent?.editorDocument).toBeUndefined();
   } finally {
     active.db.close();
   }

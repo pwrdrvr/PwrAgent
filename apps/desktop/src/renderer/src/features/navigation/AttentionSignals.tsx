@@ -1,8 +1,17 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useMemo, useRef, type ReactNode } from "react";
 import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
+import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { SignalCount } from "../../components/SignalCount";
+import { BanIcon, ContinueAfterIcon, HelpCircleIcon, PauseIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
+import {
+  keepFocusOnTrigger,
+  LensCardBody,
+  type LensCardReactions,
+  usePushOpenCard,
+  useStableReactionFacets,
+} from "./LensCard";
 import {
   formatActiveThreadCount,
   formatLocalActiveThreadCount,
@@ -84,6 +93,9 @@ export function AttentionTurnReadouts(props: {
         indicator={<AttentionTurnScanner count={props.unknownLocal ? 0 : props.activeLocal} />}
         tone="active"
       />
+      {/* Drawn as nothing in the flex column; keeps the two digits two words
+          for a reader that joins the text, as axe's label-in-name check does. */}
+      {props.activeRemote === undefined ? null : " "}
       {props.activeRemote === undefined ? null : (
         <SignalCount
           count={props.activeRemote}
@@ -118,13 +130,93 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
   "active-local": "In progress here",
   "active-remote": "In progress elsewhere",
   review: "To review",
+  approval: "Approval needed",
+  input: "Input needed",
+  question: "Question",
+  failed: "Failed",
+  held: "Held",
+  delivery: "Delivery to review",
+  blocked: "Waiting on you",
+  waiting: "Waiting",
 };
 
-export type AttentionIndicatorKind = "turn" | "remote-turn" | "review";
+/**
+ * A card row's second line, where the label alone does not say why the row
+ * matters. Turn rows carry their quitting consequence instead.
+ */
+const ATTENTION_SCOPE_NOTES: Partial<Record<NavigationAttentionScope, string>> = {
+  held: "A message waits for Retry or Delete",
+  delivery: "Delivery could not be confirmed",
+  blocked: "A prerequisite needs you before it can finish",
+  waiting: "Continues after other work",
+};
 
-/** The mark a scope's readout wears: accent scanner, neutral scanner, cookie. */
+export type AttentionIndicatorKind =
+  | "turn"
+  | "remote-turn"
+  | "review"
+  | "approval"
+  | "input"
+  | "question"
+  | "failed"
+  | "held"
+  | "delivery"
+  | "blocked"
+  | "waiting";
+
+/** The mark a scope's readout wears: scanner, cookie, or conditional wait/failure icon. */
 export function attentionScopeIndicator(scope: NavigationAttentionScope): AttentionIndicatorKind {
-  return scope === "review" ? "review" : scope === "active-remote" ? "remote-turn" : "turn";
+  switch (scope) {
+    case "review":
+      return "review";
+    case "active-remote":
+      return "remote-turn";
+    case "approval":
+      return "approval";
+    case "input":
+      return "input";
+    case "question":
+      return "question";
+    case "failed":
+      return "failed";
+    case "held":
+      return "held";
+    case "delivery":
+      return "delivery";
+    case "blocked":
+      return "blocked";
+    case "waiting":
+      return "waiting";
+    default:
+      return "turn";
+  }
+}
+
+function attentionIndicatorTone(kind: AttentionIndicatorKind): string {
+  switch (kind) {
+    case "review":
+      return "idle";
+    case "remote-turn":
+      return "remote-active";
+    case "approval":
+      return "approval";
+    case "input":
+      return "input";
+    case "question":
+      return "question";
+    case "failed":
+      return "failed";
+    case "held":
+      return "held";
+    case "delivery":
+      return "delivery";
+    case "blocked":
+      return "blocked";
+    case "waiting":
+      return "waiting";
+    default:
+      return "active";
+  }
 }
 
 /**
@@ -134,19 +226,42 @@ export function attentionScopeIndicator(scope: NavigationAttentionScope): Attent
  */
 export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count: number; unknown?: boolean }) {
   const zero = props.unknown || props.count === 0;
+  let glyph: ReactNode;
+  switch (props.kind) {
+    case "review":
+      glyph = <span className="thread-row__status-cookie" />;
+      break;
+    case "approval":
+      glyph = <ShieldIcon size={12} />;
+      break;
+    case "input":
+      glyph = <PlanIcon size={12} />;
+      break;
+    case "question":
+      glyph = <HelpCircleIcon size={12} />;
+      break;
+    case "failed":
+      glyph = <BanIcon size={12} />;
+      break;
+    case "held":
+      glyph = <PauseIcon size={12} strokeWidth={2.5} />;
+      break;
+    case "delivery":
+    case "blocked":
+    case "waiting":
+      glyph = <ContinueAfterIcon size={12} />;
+      break;
+    default:
+      glyph = <AttentionTurnScanner count={zero ? 0 : props.count} />;
+      break;
+  }
   return (
     <span
       aria-hidden="true"
-      className={`signal-count signal-count--${
-        props.kind === "review" ? "idle" : props.kind === "remote-turn" ? "remote-active" : "active"
-      }`}
+      className={`signal-count signal-count--${attentionIndicatorTone(props.kind)}`}
       data-zero={zero ? "true" : undefined}
     >
-      {props.kind === "review" ? (
-        <span className="thread-row__status-cookie" />
-      ) : (
-        <AttentionTurnScanner count={zero ? 0 : props.count} />
-      )}
+      {glyph}
     </span>
   );
 }
@@ -226,6 +341,22 @@ export type AttentionCardCounts = {
   activeRemote?: number;
   /** Threads waiting to be looked at — "to review" or "unread", per surface. */
   review: number;
+  /** Attention threads waiting on an approval (including MCP approval). Menu-only when > 0. */
+  approval?: number;
+  /** Attention threads waiting on structured input (questionnaires or MCP input). Menu-only when > 0. */
+  input?: number;
+  /** Attention threads with an open async operator question. Menu-only when > 0. */
+  question?: number;
+  /** Attention threads with an unread turn failure. Menu-only when > 0. */
+  failed?: number;
+  /** Attention threads holding a message that waits on the operator. Menu-only when > 0. */
+  held?: number;
+  /** Attention threads with a Continue After delivery to review. Menu-only when > 0. */
+  delivery?: number;
+  /** Attention threads with a Continue After prerequisite held on the operator. Menu-only when > 0. */
+  blocked?: number;
+  /** Attention threads with an active Continue After registration. Menu-only when > 0. */
+  waiting?: number;
 };
 
 export type AttentionCardOptions = {
@@ -250,16 +381,28 @@ export type AttentionCardOptions = {
     selected?: NavigationAttentionScope;
     onSelect: (scope: NavigationAttentionScope | undefined) => void;
   };
+  /**
+   * The emoji Attention's members carry, as tri-state chips that narrow the
+   * surface. The sidebar's tab and the Star Map's Attention chip both pass it;
+   * the section is drawn only when some member carries an emoji or a selection
+   * is active.
+   */
+  reactions?: LensCardReactions;
 };
 
-/**
- * A press on one of the card's controls leaves focus where it was. Chromium
- * focuses a button on mousedown, and the card closes once a row is picked,
- * so focus moved into it would be dropped on <body> along with the card.
- */
-function keepFocusOnTrigger(event: { preventDefault: () => void }): void {
-  event.preventDefault();
-}
+/** The card rows shown only while non-zero, in the card's order. */
+const ATTENTION_CONDITIONAL_SCOPES = [
+  "approval",
+  "input",
+  "held",
+  "delivery",
+  "blocked",
+  "question",
+  "failed",
+  "waiting",
+] as const satisfies readonly NavigationAttentionScope[];
+
+type AttentionConditionalScope = (typeof ATTENTION_CONDITIONAL_SCOPES)[number];
 
 /**
  * The scope a turn row narrows to. "In progress" without the split is every
@@ -287,10 +430,25 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
   // lens narrowed to either marks the one turn row the card still has.
   const isSelected = (scope: NavigationAttentionScope) => scopes?.selected === scope
     || (scope === "active" && scopes?.selected === "active-local");
+  // What waits on the operator first, then Waiting, which only informs:
+  // those threads resume by themselves.
+  const conditionalRows: Array<{ scope: AttentionConditionalScope; count: number }> = [];
+  for (const scope of ATTENTION_CONDITIONAL_SCOPES) {
+    const count = props[scope];
+    if (count && count > 0) conditionalRows.push({ scope, count });
+  }
   return (
-    <>
-      <div className="attention-card__eyebrow">{props.title}</div>
-      <div className="attention-card__caption">{props.caption}</div>
+    <LensCardBody
+      title={props.title}
+      caption={props.caption}
+      reactions={props.reactions}
+      footer={props.footer}
+      onFooter={scopes ? () => {
+        // All of Attention: no scope and no emoji selection.
+        if (isNavigationReactionFilterActive(props.reactions?.filter)) props.reactions?.onChange(undefined);
+        scopes.onSelect(undefined);
+      } : undefined}
+    >
       <div className={`attention-card__section${scopes ? " attention-card__section--pick" : ""}`}>
         <AttentionCardRow
           count={props.activeLocal}
@@ -325,22 +483,22 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
           label={props.reviewLabel}
         />
       </div>
-      {props.footer && scopes ? (
-        <div className="attention-card__footer attention-card__footer--pick">
-          <button
-            type="button"
-            tabIndex={-1}
-            className="attention-card__show-all"
-            onMouseDown={keepFocusOnTrigger}
-            onClick={() => scopes.onSelect(undefined)}
-          >
-            {props.footer}
-          </button>
+      {conditionalRows.length > 0 ? (
+        <div className={`attention-card__section${scopes ? " attention-card__section--pick" : ""}`}>
+          {conditionalRows.map(({ scope, count }) => (
+            <AttentionCardRow
+              key={scope}
+              count={count}
+              onPick={pick(scope)}
+              selected={isSelected(scope)}
+              indicator={attentionScopeIndicator(scope)}
+              label={ATTENTION_SCOPE_LABELS[scope]}
+              note={ATTENTION_SCOPE_NOTES[scope]}
+            />
+          ))}
         </div>
-      ) : props.footer ? (
-        <div className="attention-card__footer">{props.footer}</div>
       ) : null}
-    </>
+    </LensCardBody>
   );
 }
 
@@ -367,7 +525,106 @@ export function describeAttentionCounts(
 }
 
 /**
- * The Attention hover card, wired to a trigger.
+ * The Attention card's element, built only when its data moves: not on every
+ * render of a host that re-renders per streamed item (the tab) or per pan
+ * frame (the map chip). The element is inert until hover, and its identity is
+ * what decides whether an open card is pushed fresh content.
+ */
+export function useAttentionCardElement(props: AttentionCardCounts & AttentionCardOptions): ReactNode {
+  const {
+    activeLocal,
+    activeRemote,
+    review,
+    approval,
+    input,
+    question,
+    failed,
+    held,
+    delivery,
+    blocked,
+    waiting,
+    unknownLocal,
+    unknownRemote,
+    unknownReview,
+    title,
+    caption,
+    reviewLabel,
+    footer,
+  } = props;
+  const selectedScope = props.scopes?.selected;
+  // Held by ref so a host that passes a fresh callback each render does not
+  // rebuild the card (and push it into an open portal) on every render.
+  const onSelectScopeRef = useRef(props.scopes?.onSelect);
+  onSelectScopeRef.current = props.scopes?.onSelect;
+  const reactionFacets = useStableReactionFacets(props.reactions?.facets);
+  const reactionFilter = props.reactions?.filter;
+  const onReactionChangeRef = useRef(props.reactions?.onChange);
+  onReactionChangeRef.current = props.reactions?.onChange;
+  const hasReactions = props.reactions !== undefined;
+  const pickable = props.scopes !== undefined;
+  return useMemo(
+    () => (
+      <AttentionCard
+        activeLocal={activeLocal}
+        activeRemote={activeRemote}
+        review={review}
+        approval={approval}
+        input={input}
+        question={question}
+        failed={failed}
+        held={held}
+        delivery={delivery}
+        blocked={blocked}
+        waiting={waiting}
+        unknownLocal={unknownLocal}
+        unknownRemote={unknownRemote}
+        unknownReview={unknownReview}
+        title={title}
+        caption={caption}
+        reviewLabel={reviewLabel}
+        footer={footer}
+        scopes={pickable ? {
+          selected: selectedScope,
+          onSelect: (scope) => onSelectScopeRef.current?.(scope),
+        } : undefined}
+        reactions={hasReactions ? {
+          facets: reactionFacets ?? [],
+          filter: reactionFilter,
+          onChange: (filter) => onReactionChangeRef.current?.(filter),
+        } : undefined}
+      />
+    ),
+    [
+      activeLocal,
+      activeRemote,
+      review,
+      approval,
+      input,
+      question,
+      failed,
+      held,
+      delivery,
+      blocked,
+      waiting,
+      unknownLocal,
+      unknownRemote,
+      unknownReview,
+      title,
+      caption,
+      reviewLabel,
+      footer,
+      pickable,
+      selectedScope,
+      hasReactions,
+      reactionFacets,
+      reactionFilter,
+    ],
+  );
+}
+
+/**
+ * The Attention hover card, wired to a trigger: the Star Map's Attention
+ * chip. (The sidebar's tab opens it as a lens card, `useLensTabCard`.)
  *
  * Returns the tooltip handle (show/hide/node/id) and the card element to hand
  * `show`. Creating the element is not rendering it: it stays an inert object
@@ -379,12 +636,6 @@ export function describeAttentionCounts(
  * Freezing is not cosmetic here: the card would keep claiming there is no
  * peer work after a peer starts a turn, on the one surface that exists to
  * answer "can I quit now?".
- *
- * The push is keyed on the card's DATA, not its identity per render: the
- * element is memoized on its counts and labels, so a new element means the
- * numbers moved, and only then is an open card updated — feeding a fresh
- * element in on every render would set state on every render that very
- * update caused.
  */
 export function useAttentionHoverCard(
   props: AttentionCardCounts & AttentionCardOptions & {
@@ -407,50 +658,7 @@ export function useAttentionHoverCard(
     className: props.className ?? "attention-card",
     interactive: props.interactive,
   });
-  const { activeLocal, activeRemote, review, unknownLocal, unknownRemote, unknownReview, title, caption, reviewLabel, footer } =
-    props;
-  const selectedScope = props.scopes?.selected;
-  // Held by ref so a host that passes a fresh callback each render does not
-  // rebuild the card (and push it into an open portal) on every render.
-  const onSelectScopeRef = useRef(props.scopes?.onSelect);
-  onSelectScopeRef.current = props.scopes?.onSelect;
-  const pickable = props.scopes !== undefined;
-  // Built only when its data moves, not on every render of a host that
-  // re-renders per streamed item (the tab) or per pan frame (the map chip):
-  // the element is inert until hover, and the memo key below is also what
-  // decides whether an open card is pushed fresh content.
-  const card = useMemo(
-    () => (
-      <AttentionCard
-        activeLocal={activeLocal}
-        activeRemote={activeRemote}
-        review={review}
-        unknownLocal={unknownLocal}
-        unknownRemote={unknownRemote}
-        unknownReview={unknownReview}
-        title={title}
-        caption={caption}
-        reviewLabel={reviewLabel}
-        footer={footer}
-        scopes={pickable ? {
-          selected: selectedScope,
-          onSelect: (scope) => onSelectScopeRef.current?.(scope),
-        } : undefined}
-      />
-    ),
-    [activeLocal, activeRemote, review, unknownLocal, unknownRemote, unknownReview, title, caption, reviewLabel, footer,
-      pickable, selectedScope],
-  );
-  const pushedCardRef = useRef<ReactNode>(undefined);
-  const tooltipVisible = tooltip.visible;
-  const updateTooltip = tooltip.update;
-  useEffect(() => {
-    const moved = pushedCardRef.current !== card;
-    pushedCardRef.current = card;
-    if (!moved || !tooltipVisible) {
-      return;
-    }
-    updateTooltip(card);
-  }, [card, tooltipVisible, updateTooltip]);
+  const card = useAttentionCardElement(props);
+  usePushOpenCard(tooltip, card);
   return { card, tooltip };
 }

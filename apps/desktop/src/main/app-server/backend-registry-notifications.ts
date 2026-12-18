@@ -5,6 +5,7 @@ import {
   type ForgeReviewComment,
 } from "../pr-status/forge-pr-tool-contract";
 import { findAcpPermissionModeConfigOption } from "@pwragent/shared/acp-permission-mode";
+import { clipQueuedDisplayText } from "@pwragent/shared/queued-display-text";
 import { finalTurnOutputText } from "@pwragent/shared/turn-output";
 import type { CodexBackgroundTerminal } from "@pwragent/shared/contracts/background-terminals";
 import { pullRequestSetLabel } from "@pwragent/shared/pull-request-review";
@@ -27,6 +28,7 @@ import {
 } from "@pwragent/shared/contracts/backend";
 import { type ThreadQuestionnaireActivity } from "@pwragent/shared/contracts/navigation";
 import { type StartReviewRequest } from "@pwragent/shared/contracts/agent";
+import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import {
   type PendingRequestDecision,
   type PendingRequestApprovalContext,
@@ -163,9 +165,18 @@ export function fileChangeApprovalContextKey(params: {
 export function isAcpPermissionRequest(
   request: AppServerPendingRequestNotification,
 ): boolean {
+  if (
+    request.method === "item/commandExecution/requestApproval"
+    && (
+      request.params.acpMethod === "session/request_permission"
+      || request.params.acpMethod === "terminal/create"
+    )
+  ) {
+    return true;
+  }
   return (
-    request.method === "item/commandExecution/requestApproval" &&
-    request.params.acpMethod === "session/request_permission"
+    request.method === "item/fileChange/requestApproval"
+    && request.params.acpMethod === "fs/write_text_file"
   );
 }
 
@@ -315,6 +326,13 @@ export function buildHeadlessAutomationRequestCancelResponse(
   if (request.method === "item/tool/requestUserInput") {
     return {
       answers: {},
+    };
+  }
+
+  if (request.method === "item/permissions/requestApproval") {
+    return {
+      permissions: {},
+      scope: "turn",
     };
   }
 
@@ -544,12 +562,12 @@ export function errorMessageFromTerminalNotification(
 }
 
 /**
- * The pause fields every queued-entry read and event carries: the flag only
- * when set, and the revision once the entry has ever been paused.
+ * Dispatch settings shared by queued-entry snapshots and live updates.
  */
-export function queuedTurnPauseParams(entry: ThreadTurnQueueEntry): { paused?: true; pauseRevision?: number } {
+export function queuedTurnDispatchParams(entry: ThreadTurnQueueEntry) {
   return {
-    ...(entry.paused ? { paused: true } : {}),
+    ...(entry.model !== undefined ? { model: entry.model } : {}),
+    ...(entry.paused ? { paused: true as const } : {}),
     ...(entry.pauseRevision ? { pauseRevision: entry.pauseRevision } : {}),
   };
 }
@@ -564,7 +582,7 @@ export function queuedTurnDisplayText(input: AppServerTurnInputItem[]): string {
     .map((item) => item.text)
     .join("\n")
     .trim();
-  return text.length > 200 ? `${text.slice(0, 200)}\u2026` : text;
+  return clipQueuedDisplayText(text);
 }
 
 /** The card's title, in the provider's own words: GitLab says merge request and !number. */
@@ -589,7 +607,13 @@ export function forgeToolApprovalMessage(
       ? `Allow the agent to retry failed and canceled jobs in GitLab pipeline ${args.runId}?`
       : `Allow the agent to rerun failed jobs and their dependents in GitHub Actions run ${args.runId}?`;
     case "create_pull_request": return `Allow the agent to open a ${request} on ${forge}?`;
+    case "create_pull_request_stack": return "Allow the agent to register these pull requests as a GitHub stack? Merging a layer on GitHub can also merge the open layers below it.";
+    case "publish_stack_layer": return gitlab && args.parentNumber
+      ? `Allow the agent to rebase, retarget and push merge request${pr} above !${args.parentNumber} on GitLab?`
+      : `Allow the agent to publish the stack layer for ${request}${pr} on ${forge}?`;
     case "update_pull_request": return `Allow the agent to edit ${request}${pr} on ${forge}?`;
+    case "publish_pull_request_artifact": return `Allow the agent to publish artifact${args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;
+    case "delete_pull_request_artifact": return `Allow the agent to permanently delete artifact${args.artifactNumber ? ` #${args.artifactNumber}` : args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;
     case "merge_pull_request": if (mergeQueue) {
       const noun = mergeQueue.kind === "merge_train" ? "merge train" : "merge queue";
       return `Allow the agent to add ${request}${pr} to the ${noun}${mergeQueue.baseRef ? ` for ${mergeQueue.baseRef}` : ""} on ${forge}?`;
@@ -625,7 +649,7 @@ export function forgeToolParamsDisplay(args: ForgePrToolArgs): Array<{ name: str
     // The question and the card's merge button both name the method.
     if (value === undefined || name === "repository" || name === "method") continue;
     if (name === "body") {
-      rows.push({ name, value: String(value), format: "markdown" });
+      rows.push({ name, value: String(value), ...(args.artifactType === "embedded_html" ? {} : { format: "markdown" }) });
     } else if (name === "commitMessage") {
       rows.push({ name, value: String(value) });
     } else if (name === "attachments" && Array.isArray(value)) {
@@ -647,8 +671,11 @@ export function forgeToolParamsDisplay(args: ForgePrToolArgs): Array<{ name: str
 
 export function messagingDynamicToolCategoryForCatalog(
   catalogId: AgentToolCatalogId | undefined,
+  tool: string,
 ): MessagingDynamicToolCategory | undefined {
   switch (catalogId) {
+    case "federation":
+      return FEDERATION_THREAD_PLACEMENT_TOOLS.has(tool) ? "federation_placement" : undefined;
     case "automation_inspection":
     case "app_management":
     case "thread_inspection":

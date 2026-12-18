@@ -6,15 +6,28 @@ import {
   modelSettingsOptionNames,
   modelSettingsPill,
   openModelSettings,
+  queryModelSettingsPill,
   speedChoices,
 } from "../../../test/model-settings";
+import {
+  accessStopValues,
+  accessTrigger,
+  allowAccessStop,
+  chooseAccessStop,
+  openAccessPicker,
+  queryAccessTriggers,
+} from "../../../test/access-picker";
 import * as composerMentionSources from "../useComposerMentionSources";
 import { buildThreadComposerScopeKey } from "../useComposerDraftStore";
+import { buildLaunchpadComposerScopeKey, buildStartingLaunchpadComposerScopeKey } from "../launchpad-composer-scope";
+import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client";
 import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
+import { useAccessReset } from "../CyberAccess";
 import { act, cleanup, createEvent, fireEvent, render, renderHook, screen, waitFor, within } from "../../../test/phase-probes";
 import userEvent from "@testing-library/user-event";
 import fc from "fast-check";
@@ -35,6 +48,7 @@ import {
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import {
   type AgentEvent,
+  type CodexTokenMiserHookConsent,
   type CompactThreadRequest,
   type StartReviewRequest,
   type ModelSettingsRecent,
@@ -46,7 +60,7 @@ import {
   type StartTurnResponse,
   type SteerTurnRequest,
 } from "@pwragent/shared/contracts/agent";
-import { type ComposerDraftRecoveryCandidate } from "@pwragent/shared/contracts/composer-drafts";
+import { type ComposerDraftRecoveryCandidate, type ComposerDraftSnapshotRecord } from "@pwragent/shared/contracts/composer-drafts";
 import {
   type CreateScheduledThreadActionRequest,
   type ScheduledThreadAction,
@@ -56,7 +70,7 @@ import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { Editor, JSONContent } from "@tiptap/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import {
   AGENT_THREAD_CAPABILITIES,
@@ -69,6 +83,11 @@ import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { Composer as ProductionComposer } from "../Composer";
 import { ImageGalleryLayer } from "../../thread-detail/ImageGalleryLayer";
+import { DetailsEnvironmentSection } from "../../thread-detail/context-panels/DetailsEnvironmentSection";
+import {
+  EnvironmentSelectionStoreContext,
+  createEnvironmentSelectionStore,
+} from "../../thread-detail/context-panels/environment-selection-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import {
@@ -79,15 +98,28 @@ import {
 } from "../../../test/model-catalog";
 import { settleFakeTimers } from "../../../test/settle-fake-timers";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../native-picker-boundary";
+import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
+import { ProjectFolderActionsContext } from "../../navigation/useProjectMove";
 import { useComposerDraftStore } from "../useComposerDraftStore";
+import { useDurableComposerDraftStore } from "../useDurableComposerDraftStore";
 import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationLaunchpadConfiguration";
 import { useThreadSkills } from "../../../lib/useThreadSkills";
 import { useThreadSessionState } from "../../../lib/useThreadSessionState";
 import { ContextMoonPreferencesProvider } from "../../../lib/context-moon-preferences";
+import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
+import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
+import { DRAFT_UNAVAILABLE_ERROR, LIVE_MICROPHONE_PEAK, NO_SPEECH_NOTICE, READY_TONE_LIVE_BATCHES } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
+
+// One test's in-flight environment choices, shared by every surface it
+// mounts, as one window's are; a fresh store keeps them out of the next test.
+let environmentSelections = createEnvironmentSelectionStore();
+beforeEach(() => {
+  environmentSelections = createEnvironmentSelectionStore();
+});
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
   const desktopApi = useMemo<DesktopApi>(() => ({
@@ -95,7 +127,11 @@ function Composer(props: ComponentProps<typeof ProductionComposer>) {
     getNavigationQueryPage: props.desktopApi?.getNavigationQueryPage
       ?? (async (request) => navigationQueryFixture(request, props)),
   }), [props.desktopApi, props.directories, props.threads]);
-  return <ProductionComposer {...props} desktopApi={desktopApi} />;
+  return (
+    <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+      <ProductionComposer {...props} desktopApi={desktopApi} />
+    </EnvironmentSelectionStoreContext.Provider>
+  );
 }
 import type {
   ComposerDraftSnapshot,
@@ -163,6 +199,14 @@ async function flushReactUpdates(): Promise<void> {
     await Promise.resolve();
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+}
+
+/** A composer PR chip's label, by its whole text: the label draws its
+ *  `org/repo` prefix and its number as separate runs. */
+function prChipLabelMatcher(text: string) {
+  return (_content: string, element: Element | null) =>
+    Boolean(element?.classList.contains("pr-chip__label"))
+    && element?.textContent === text;
 }
 
 function createDeferred<T>(): {
@@ -238,8 +282,64 @@ function chooseDropdownOption(label: string, optionName: string): void {
     chooseSpeed(optionName as "Standard" | "Fast" | "Ultrafast");
     return;
   }
+  if (label === "Environment" || label === "Environment command") {
+    // A thread's environment and command are in the Run split's menu; a new
+    // thread's environment is in its Where panel.
+    if (runSplitMenuButton()) {
+      const group = within(openRunSplitMenu()).getByRole("group", {
+        name: label === "Environment" ? "Environment" : "Command",
+      });
+      fireEvent.click(within(group).getByRole("menuitemradio", { name: optionName }));
+      return;
+    }
+    openWherePanel();
+  }
   openDropdown(label);
   fireEvent.click(screen.getByRole("option", { name: optionName }));
+}
+
+/** Closes the Where panel from its button, as a second click does. */
+function closeWherePanel(): void {
+  fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
+  expect(screen.queryByRole("dialog", { name: "Where this thread runs" })).not.toBeInTheDocument();
+}
+
+/** Expects a new thread's environment, chosen in its Where panel. */
+function expectLaunchpadEnvironment(name: string): void {
+  openWherePanel();
+  expect(screen.getByRole("button", { name: /^Environment(?::|$)/ })).toHaveTextContent(name);
+}
+
+/** The Run split's menu half, named for the thread's environment. */
+function runSplitMenuButton(): HTMLElement | undefined {
+  return screen.queryAllByRole("button", { name: /^Environment(?::|$)/ })
+    .find((button) => button.getAttribute("aria-haspopup") === "menu");
+}
+
+/** The Run split's run half, named for the command it runs. */
+function runSplitButton(): HTMLElement {
+  return screen.getByRole("button", { name: /^Run / });
+}
+
+/** Opens the Run split's menu: Edit environments, environments, commands. */
+function openRunSplitMenu(): HTMLElement {
+  const existing = screen.queryByRole("menu", { name: "Environment and commands" });
+  if (existing) return existing;
+  fireEvent.click(runSplitMenuButton()!);
+  return screen.getByRole("menu", { name: "Environment and commands" });
+}
+
+/**
+ * Opens the Where panel on an existing thread, or returns the visible launchpad
+ * workspace bar on a new-thread launchpad.
+ */
+function openWherePanel(): HTMLElement {
+  const existing = screen.queryByRole("dialog", { name: "Where this thread runs" });
+  if (existing) return existing;
+  const launchpadBar = screen.queryByRole("group", { name: "New thread workspace" });
+  if (launchpadBar) return launchpadBar;
+  fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
+  return screen.getByRole("dialog", { name: "Where this thread runs" });
 }
 
 async function clickButton(name: string | RegExp): Promise<void> {
@@ -707,6 +807,228 @@ function autoFixMenuItemDisabled(): string | null {
 }
 
 describe("Composer", () => {
+  it.each([
+    ["Approve and send", "approve"],
+    ["Send without Token Miser", "continue"],
+    ["Keep draft", null],
+  ] as const)("holds a local Codex draft until %s", async (label, decision) => {
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "hook-thread", turnId: "fixture-turn" }));
+    const decide = vi.fn(async () => null);
+    render(
+      <Composer
+        desktopApi={{
+          startTurn,
+          readCodexTokenMiserHookConsent: async () => ({
+            id: "request-1", status: "needsApproval", hooks: [{
+              key: "hook-key", source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+              eventName: "preToolUse", matcher: "Bash", statusMessage: null,
+              enabled: false, isManaged: false, pluginId: null, handlerType: "command",
+              command: "fixture relay source", currentHash: "opaque", trustStatus: "untrusted",
+            }],
+          }),
+          decideCodexTokenMiserHookConsent: decide,
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{ id: "hook-thread", title: "Fixture", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }}
+        tokenMiserCaptureEnabled
+        tokenMiserDefaultEnabled
+      />
+    );
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
+    fireEvent.submit(reply.closest("form")!);
+    const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(startTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(card).getByRole("button", { name: label }));
+    if (decision) {
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(decide).toHaveBeenCalledExactlyOnceWith("request-1", decision);
+    } else {
+      await waitFor(() => expect(card).not.toBeInTheDocument());
+      expect(decide).not.toHaveBeenCalled();
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("Reply")).toHaveTextContent("Run the fixture suite.");
+    }
+  });
+
+  it("restores a held Codex send after switching threads without submitting it", async () => {
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-thread", turnId: "fixture-turn" }));
+    const read = vi.fn<NonNullable<DesktopApi["readCodexTokenMiserHookConsent"]>>(async () => ({
+      id: "consent-1", status: "needsApproval", hooks: [],
+    }));
+    const decide = vi.fn(async () => null);
+    const desktopApi = { startTurn, readCodexTokenMiserHookConsent: read, decideCodexTokenMiserHookConsent: decide };
+    const localDrafts = renderHook(useComposerDraftStore).result.current;
+    const subscribe = vi.fn(localDrafts.subscribeDraft!);
+    const draftStore = { ...localDrafts, subscribeDraft: subscribe };
+    const thread: NavigationThreadSummary = {
+      id: "held-thread", title: "Held", titleSource: "explicit", source: "codex",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const composer = (id: string, busy = false) => (
+      <Composer desktopApi={desktopApi} draftStore={draftStore} disabled={false} skills={[]} thread={{ ...thread, id }}
+        threadBusy={busy} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />
+    );
+    const view = render(composer(thread.id));
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
+    fireEvent.submit(reply.closest("form")!);
+    const firstCard = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(firstCard.closest(".composer__band")).toBeInTheDocument();
+    expect(read).toHaveBeenCalledOnce();
+    for (let update = 0; update < 8; update += 1) view.rerender(composer(thread.id));
+    expect(subscribe).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    view.rerender(composer("unrelated-thread"));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Token Miser hook approval" })).not.toBeInTheDocument());
+    view.rerender(composer(thread.id));
+    const restored = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(subscribe).toHaveBeenCalledTimes(3);
+    expect(startTurn).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id, true));
+    fireEvent.submit(screen.getByLabelText("Reply").closest("form")!);
+    expect(restored).toBeInTheDocument();
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id));
+    fireEvent.click(within(restored).getByRole("button", { name: "Approve and send" }));
+    await waitFor(() => expect(startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      threadId: thread.id, input: [{ type: "text", text: "Run the fixture suite." }],
+    })));
+  });
+
+  it.each([
+    "approved elsewhere", "new consent", "edited", "cleared", "review", "ready then changed", "ready then closed",
+  ])(
+    "restores a held send after reopening with %s",
+    async (result) => {
+      const records = new Map<string, ComposerDraftSnapshotRecord>();
+      let consent: CodexTokenMiserHookConsent | null = { id: "original", status: "needsApproval", hooks: [] };
+      let recheck: Promise<CodexTokenMiserHookConsent | null> | undefined;
+      const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-restore", turnId: "fixture-turn" }));
+      const startReview = vi.fn(async () => ({
+        backend: "codex" as const, threadId: "held-restore", reviewThreadId: "held-restore", turnId: "fixture-review",
+      }));
+      const decide = vi.fn(async () => null);
+      const desktopApi: DesktopApi = {
+        startTurn, startReview,
+        readCodexTokenMiserHookConsent: async () => recheck ?? consent,
+        decideCodexTokenMiserHookConsent: decide,
+        saveComposerDraft: async ({ draft }) => {
+          records.set(draft.scopeKey, structuredClone(draft));
+          return { draft };
+        },
+        listComposerDraftLatest: async () => ({ drafts: [...records.values()].map((draft) => structuredClone(draft)) }),
+        clearComposerDraft: async ({ scopeKey }) => {
+          records.delete(scopeKey);
+          return { scopeKey };
+        },
+      };
+      const thread: NavigationThreadSummary = {
+        id: "held-restore", title: "Held", titleSource: "explicit", source: "codex",
+        linkedDirectories: [], inbox: { inInbox: false },
+      };
+      function Window() {
+        const draftStore = useDurableComposerDraftStore(useComposerDraftStore(), desktopApi);
+        return <Composer desktopApi={desktopApi} draftStore={draftStore} disabled={false} skills={[]}
+          thread={thread} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />;
+      }
+      const first = render(<Window />);
+      const reply = screen.getByLabelText("Reply");
+      fireEvent.change(reply, { target: { value: result === "review" ? "/review main" : "Run the retained draft." } });
+      fireEvent.submit(reply.closest("form")!);
+      await screen.findByRole("group", { name: "Token Miser hook approval" });
+      expect([...records.values()][0]?.tokenMiserSend?.kind).toBe(result === "review" ? "review" : "turn");
+      first.unmount();
+
+      consent = result === "approved elsewhere" || result === "ready then changed" || result === "ready then closed"
+        ? null : { id: "fresh", status: "needsApproval", hooks: [] };
+      const reopened = render(<Window />);
+      const card = await screen.findByRole("group", {
+        name: consent ? "Token Miser hook approval" : "Held Codex draft",
+      });
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(startReview).not.toHaveBeenCalled();
+      if (result === "ready then changed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        consent = { id: "changed-while-open", status: "needsApproval", hooks: [] };
+        fireEvent.click(send);
+        await screen.findByRole("button", { name: "Approve and send" });
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(decide).not.toHaveBeenCalled();
+        return;
+      }
+      if (result === "ready then closed") {
+        const send = await within(card).findByRole("button", { name: "Send draft" });
+        const finished = Promise.withResolvers<null>();
+        recheck = finished.promise;
+        fireEvent.click(send);
+        await within(card).findByText("Checking Token Miser hooks…");
+        reopened.unmount();
+        await act(async () => finished.resolve(null));
+        expect(startTurn).not.toHaveBeenCalled();
+        expect([...records.values()][0]?.tokenMiserSend).toEqual({ kind: "turn" });
+        return;
+      }
+      if (result === "edited" || result === "cleared") {
+        fireEvent.change(screen.getByLabelText("Reply"), { target: { value: result === "cleared" ? "" : "Send a different draft." } });
+        await waitFor(() => expect(card).not.toBeInTheDocument());
+        expect([...records.values()][0]?.tokenMiserSend).toBeUndefined();
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(decide).not.toHaveBeenCalled();
+        return;
+      }
+      fireEvent.click(await within(card).findByRole("button", { name: consent ? "Approve and send" : "Send draft" }));
+      if (result === "review") {
+        await waitFor(() => expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          threadId: thread.id, target: { type: "baseBranch", branch: "main" },
+        })));
+        expect(startTurn).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(startTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          threadId: thread.id, input: [{ type: "text", text: "Run the retained draft." }],
+        })));
+      }
+      if (consent) expect(decide).toHaveBeenCalledExactlyOnceWith("fresh", "approve");
+      else expect(decide).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["the thread switched", "the thread became busy"])("holds the draft when approval settles after %s", async (change) => {
+    const completion = Promise.withResolvers<null>();
+    let consent: CodexTokenMiserHookConsent | null = { id: "original", status: "needsApproval", hooks: [] };
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "held-race", turnId: "fixture-turn" }));
+    const decide = vi.fn(() => completion.promise);
+    const desktopApi = { startTurn, readCodexTokenMiserHookConsent: async () => consent, decideCodexTokenMiserHookConsent: decide };
+    const thread: NavigationThreadSummary = {
+      id: "held-race", title: "Held", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const composer = (id: string, busy = false) => <Composer desktopApi={desktopApi} disabled={false} skills={[]}
+      thread={{ ...thread, id }} threadBusy={busy} tokenMiserCaptureEnabled tokenMiserDefaultEnabled />;
+    const view = render(composer(thread.id));
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the retained draft." } });
+    fireEvent.submit(reply.closest("form")!);
+    const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    fireEvent.click(within(card).getByRole("button", { name: "Approve and send" }));
+    expect(decide).toHaveBeenCalledOnce();
+    consent = null;
+    if (change === "the thread switched") {
+      view.rerender(composer("other"));
+      view.rerender(composer(thread.id));
+    } else {
+      view.rerender(composer(thread.id, true));
+    }
+    await act(async () => completion.resolve(null));
+    const ready = await screen.findByRole("button", { name: "Send draft" });
+    expect(startTurn).not.toHaveBeenCalled();
+    view.rerender(composer(thread.id));
+    fireEvent.click(ready);
+    await waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
+  });
+
   it.each(["$", "/"])("checks skill freshness once per %s picker opening, across query and summary updates", (prefix) => {
     const refresh = vi.fn();
     const thread: NavigationThreadSummary = {
@@ -908,6 +1230,37 @@ describe("Composer", () => {
     ]);
   });
 
+  it("schedules a new thread in Plan mode and turns Plan off once it is scheduled", async () => {
+    const onMaterializeLaunchpad = vi.fn<NonNullable<ComponentProps<typeof Composer>["onMaterializeLaunchpad"]>>(async () => undefined);
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        directory={retargetingPwrSnap}
+        launchpad={createRetargetingLaunchpad(retargetingPwrSnap, "")}
+        onMaterializeLaunchpad={onMaterializeLaunchpad}
+        skills={[]}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("New thread"), { target: { value: "Investigate the build" } });
+    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Schedule thread" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Start in 15m" }));
+    });
+
+    await waitFor(() => expect(onMaterializeLaunchpad).toHaveBeenCalledTimes(1));
+    expect(onMaterializeLaunchpad.mock.calls[0]).toEqual([
+      retargetingPwrSnap.key,
+      [{ type: "text", text: "Investigate the build" }],
+      { mode: "plan", settings: { developerInstructions: null } },
+      undefined,
+      [],
+      expect.any(Number),
+    ]);
+    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("reloads a failed configuration read after returning to a project draft", async () => {
     const store = createComposerDraftStore();
     let readsOfFirst = 0;
@@ -1054,6 +1407,37 @@ describe("Composer", () => {
     expect(screen.getByLabelText("New thread")).toHaveValue("Keep this follow-up");
   });
 
+  it.each(["", "Follow-up"])("recovers a refused first prompt in Reply with follow-up %j", async (followUp) => {
+    const { result: { current: store } } = renderHook(useComposerDraftStore);
+    const launchpad = createRetargetingLaunchpad(retargetingPwrSnap, "First message");
+    const thread: NavigationThreadSummary = {
+      id: "materialized", source: "codex", title: "First message", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: true },
+    };
+    const source = buildLaunchpadComposerScopeKey(launchpad.directoryKey);
+    const starting = buildStartingLaunchpadComposerScopeKey("starting-1", launchpad.directoryKey);
+    const target = buildThreadComposerScopeKey(thread.source, thread.id);
+    const response = createDeferred<void>();
+    const onMaterializeLaunchpad = vi.fn(() => response.promise);
+    const props = { backends: [backendSummary("codex")], draftStore: store, skills: [] };
+    const view = render(<Composer {...props} directory={retargetingPwrSnap}
+      launchpad={launchpad} onMaterializeLaunchpad={onMaterializeLaunchpad} />);
+    await clickButton("Start thread");
+    expect(onMaterializeLaunchpad).toHaveBeenCalledOnce();
+    view.rerender(<Composer {...props} directory={retargetingPwrSnap} launchpad={launchpad}
+      launchpadComposerScopeKey={starting} launchpadMaterializing />);
+    if (followUp) fireEvent.change(screen.getByLabelText("New thread"), { target: { value: followUp } });
+    act(() => handoffLaunchpadComposer(store, starting, thread));
+    view.rerender(<Composer {...props} thread={thread} />);
+    await act(async () => { response.reject(new LaunchpadFirstTurnError("First turn refused", target)); });
+    expect(screen.getByLabelText("Reply")).toHaveValue(followUp || "First message");
+    expect(store.get(target)?.draft).toBe(followUp || "First message");
+    expect(store.popDraft(target)?.draft).toBe(followUp ? "First message" : undefined);
+    expect(store.getDraftScopeKeys()).toEqual([target]);
+    expect(store.get(source)).toBeUndefined();
+    expect(store.get(starting)).toBeUndefined();
+  });
+
   it("keeps the focused editor when its launchpad becomes the thread", async () => {
     const store = createComposerDraftStore();
     const launchpad = createRetargetingLaunchpad(retargetingPwrSnap, "First message");
@@ -1167,7 +1551,7 @@ describe("Composer", () => {
 
     await waitFor(() => expect(onShowNotice).toHaveBeenCalledWith(expect.objectContaining({
       title: "Linear images not attached",
-      message: expect.stringContaining("Connect Linear in Settings → Plugins"),
+      message: expect.stringContaining("Connect Linear in Settings → Plugins & MCPs"),
     })));
   });
 
@@ -1871,8 +2255,9 @@ describe("Composer", () => {
     });
     expect(agentThread).toHaveAttribute("aria-checked", "false");
     expect(agentThread).not.toHaveTextContent(AGENT_THREAD_CAPABILITIES);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    // A focus tooltip shows on the next frame, after any scroll the focus set off.
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       AGENT_THREAD_CAPABILITIES,
     );
 
@@ -1941,19 +2326,148 @@ describe("Composer", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
 
+      // Its rows' density is the menu's own class; composer-menu-density.test
+      // holds every other action menu to the rows this class gives.
+      expect(screen.getByRole("menu")).toHaveClass("composer-dropdown__menu--dense");
       expect(screen.getByRole("menu")).toHaveStyle({
         transform: "translateX(208px)",
       });
-      await act(async () => {
-        fireEvent.focus(screen.getByRole("menuitemcheckbox", {
-          name: /Agent thread/,
-        }));
-        await Promise.resolve();
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveStyle({ left: "408px" });
+      // The bounds narrow the stylesheet's own cap through a custom property;
+      // an inline max-width would replace that cap with the whole row's width.
+      expect(tooltip.style.maxWidth).toBe("");
+      expect(tooltip.style.getPropertyValue(TOOLTIP_BOUNDS_WIDTH_PROPERTY)).toBe("300px");
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("shows a thread option's tooltip beside the menu, clear of every row", async () => {
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    const menuBox = box(300, 600, 300, 460);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return menuBox;
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, 304, 328);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
       });
-      expect(screen.getByRole("tooltip")).toHaveStyle({
-        left: "408px",
-        maxWidth: "300px",
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
+
+      const tooltip = await screen.findByRole("tooltip");
+      const left = Number.parseFloat(tooltip.style.left);
+      const top = Number.parseFloat(tooltip.style.top);
+      // Beside the menu (there is room on the right), level with the row.
+      const overlapsMenu = left < menuBox.right && left + 320 > menuBox.left
+        && top < menuBox.bottom && top + 60 > menuBox.top;
+      expect(overlapsMenu).toBe(false);
+      expect(left).toBe(menuBox.right + TOOLTIP_GAP);
+      expect(top).toBe(304);
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("keeps a focused row's tooltip when focus scrolls the menu to reach it", async () => {
+    // A menu taller than its cap scrolls. Keyboard focus reaching a row outside
+    // the scrolled view scrolls it into view after the focus event, and the
+    // browser dispatches that scroll before the next animation frame. A tooltip
+    // shown from the focus event read the scroll as its anchor leaving and hid.
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    let scrolled = false;
+    const rowTop = () => (scrolled ? 304 : 244);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return box(300, 600, 300, 460);
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, rowTop(), rowTop() + 24);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
       });
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      const menu = screen.getByRole("menu");
+      act(() => {
+        screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus();
+        // The scroll into view lands before the next frame.
+        scrolled = true;
+        menu.dispatchEvent(new Event("scroll"));
+      });
+
+      const tooltip = await screen.findByRole("tooltip");
+      // Level with the row where the scroll left it.
+      expect(Number.parseFloat(tooltip.style.top)).toBe(304);
     } finally {
       cleanup();
       bounds.mockRestore();
@@ -2010,8 +2524,9 @@ describe("Composer", () => {
     );
     expect(pill.getAttribute("aria-label")?.endsWith(`, ${label}`)).toBe(active);
     const panel = openModelSettings();
-    expect(within(panel).getByRole("radio", { name: label })).toHaveAttribute("aria-checked", "true");
-    expect(within(panel).getByRole("radio", { name: "Ultrafast" })).toHaveAccessibleDescription(
+    const bolts = within(panel).getByRole("group", { name: "Speed" });
+    expect(within(bolts).queryByRole("button", { pressed: true })?.getAttribute("aria-label")).toBe(active ? label : undefined);
+    expect(within(bolts).getByRole("button", { name: "Ultrafast" })).toHaveAccessibleDescription(
       "The fastest tier this model offers",
     );
   });
@@ -2106,8 +2621,8 @@ describe("Composer", () => {
     });
     expect(agentThread).toBeEnabled();
     expect(agentThread).not.toHaveTextContent(CODEX_AGENT_THREAD_CHANGE_NOTE);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       CODEX_AGENT_THREAD_CHANGE_NOTE,
     );
 
@@ -2347,19 +2862,19 @@ describe("Composer", () => {
       .not.toBeInTheDocument();
   });
 
-  it("shows Token Miser available but off when the inherited default is off", () => {
+  it.each(["codex", "claude", "acp:antigravity"] as const)("offers capture-only opt-in on %s when the inherited default is off", (source) => {
     render(
       <Composer
         desktopApi={{ setThreadTokenMiser: vi.fn() }}
         disabled={false}
         skills={[]}
-        tokenMiserEnabled
+        tokenMiserCaptureEnabled
         tokenMiserDefaultEnabled={false}
         thread={{
           id: "thread-1",
           title: "Existing Codex thread",
           titleSource: "explicit",
-          source: "codex",
+          source,
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
@@ -3022,6 +3537,42 @@ describe("Composer", () => {
     expect(screen.getByLabelText("Reply")).not.toHaveFocus();
   });
 
+  it("honors a sidebar Escape focus request while Reply is editable and Send is unavailable", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-b", source: "codex", title: "B", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const onFocusRequestHandled = vi.fn();
+    const content = (available: boolean, focusRequest?: ComponentProps<typeof Composer>["focusRequest"]) => (
+      <>
+        <button type="button">Selected thread</button>
+        <Composer
+          backends={[{ ...backendSummary("codex"), available }]}
+          disabled={!available}
+          skills={[]}
+          thread={thread}
+          focusRequest={focusRequest}
+          onFocusRequestHandled={onFocusRequestHandled}
+        />
+      </>
+    );
+    const view = render(content(false));
+    const origin = screen.getByRole("button", { name: "Selected thread" });
+    act(() => origin.focus());
+    const request = { threadKey: "codex:thread-b", id: 1, origin, trigger: "sidebar-escape" as const };
+    view.rerender(content(false, request));
+    const reply = screen.getByLabelText("Reply");
+    expect(reply).toHaveAttribute("contenteditable", "true");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(reply).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledExactlyOnceWith(request.id);
+
+    act(() => origin.focus());
+    view.rerender(content(true, request));
+    expect(origin).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves a user focus change after acknowledging the handoff and before the next frame", () => {
     const thread: NavigationThreadSummary = {
       id: "thread-b", source: "codex", title: "B", titleSource: "explicit",
@@ -3100,7 +3651,7 @@ describe("Composer", () => {
     expect(elsewhere).toHaveFocus();
   });
 
-  describe("integrated terminal tools", () => {
+  describe("composer tools", () => {
     const thread: NavigationThreadSummary = {
       id: "terminal-thread", title: "Terminal tools", titleSource: "explicit", source: "codex",
       executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
@@ -3117,9 +3668,8 @@ describe("Composer", () => {
       git: { path: { value: "", source: "default" }, discovery: { candidates: [] } },
     };
 
-    it("places the toggle after Environment and Run, immediately before the application launchers", () => {
+    it("puts the application launchers before the Run split, whose ▶ runs the chosen command", () => {
       render(<Composer skills={[]} applications={applications}
-        integratedTerminal={{ open: false, onToggle: vi.fn() }}
         thread={{ ...thread,
           linkedDirectories: [{ id: "project", kind: "local", label: "Demo", path: "/repo/demo" }],
           codexEnvironmentRuntime: { environmentId: "demo", environmentName: "Demo", executionTarget: "local" },
@@ -3129,93 +3679,243 @@ describe("Composer", () => {
       const tools = screen.getByLabelText("Composer tools");
       const buttons = within(tools).getAllByRole("button");
       expect(buttons.map((button) => button.getAttribute("aria-label")?.split(":")[0])).toEqual([
-        "Environment", "Run", "Environment command", "Open integrated terminal", "VS Code", "Terminal",
+        "VS Code", "Terminal", "Run Work", "Environment",
       ]);
-      const toggle = within(tools).getByRole("button", { name: "Open integrated terminal" });
-      expect(toggle).toHaveClass("composer__toggle", "composer__terminal-toggle");
-      expect(toggle).toHaveTextContent("");
-      expect(toggle.querySelector("svg")).toHaveAttribute("width", "14");
-    });
-
-    it.each([
-      { open: false, running: false, label: "Open integrated terminal" },
-      { open: true, running: false, label: "Hide integrated terminal" },
-      { open: false, running: true, label: "Show running integrated terminal" },
-      { open: true, running: true, label: "Hide integrated terminal" },
-    ])("shows $label without a workspace or application launchers", ({ open, running, label }) => {
-      const onToggle = vi.fn();
-      render(<Composer skills={[]} thread={thread} integratedTerminal={{ open, running, onToggle }} />);
-      const tools = screen.getByLabelText("Composer tools");
-      const toggle = within(tools).getByRole("button", { name: label });
-      expect(within(tools).getAllByRole("button")).toEqual([toggle]);
-      expect(toggle).toHaveAttribute("aria-pressed", String(open));
-      expect(toggle).not.toHaveAttribute("aria-disabled");
-      expect(toggle.classList.contains("is-active")).toBe(open);
-      expect(toggle.classList.contains("is-running")).toBe(running && !open);
-      fireEvent.mouseEnter(toggle);
-      expect(screen.getByRole("tooltip")).toHaveTextContent(label);
-      expect(document.body.querySelector(":scope > .viewport-tooltip")).toBe(screen.getByRole("tooltip"));
-      fireEvent.click(toggle);
-      expect(onToggle).toHaveBeenCalledOnce();
-      expect(screen.queryByRole("tooltip")).toBeNull();
-    });
-
-    it("keeps unavailable remote terminals focusable and explains why on hover and focus", () => {
-      const onToggle = vi.fn();
-      const disabledReason = "Remote terminal not granted by Demo peer.";
-      render(<Composer skills={[]} thread={{ ...thread, federation: {
-        ref: { backend: "codex", threadId: thread.id, target: { scope: "remote", instanceId: "demo-peer" } },
-        instanceLabel: "Demo peer", peerStatus: "connected",
-      } }} integratedTerminal={{ open: false, disabledReason, onToggle }} />);
-      const toggle = screen.getByRole("button", { name: disabledReason });
-      expect(toggle).toHaveClass("is-disabled");
-      expect(toggle).toHaveAttribute("aria-disabled", "true");
-      expect(toggle).toHaveAttribute("aria-pressed", "false");
-      expect(toggle).toBeEnabled();
-      expect(toggle).not.toHaveAttribute("disabled");
-      fireEvent.mouseEnter(toggle);
-      expect(screen.getByRole("tooltip")).toHaveTextContent(disabledReason);
-      fireEvent.mouseLeave(toggle);
-      expect(screen.queryByRole("tooltip")).toBeNull();
-      act(() => toggle.focus());
-      expect(toggle).toHaveFocus();
-      expect(screen.getByRole("tooltip")).toHaveTextContent(disabledReason);
-      fireEvent.click(toggle);
-      expect(onToggle).not.toHaveBeenCalled();
-    });
-
-    it("hides the toggle in a launchpad even if terminal controls were supplied", () => {
-      render(<Composer skills={[]} integratedTerminal={{ open: false, onToggle: vi.fn() }}
-        launchpad={{ directoryKey: "demo", directoryKind: "directory", directoryLabel: "Demo",
-          directoryPath: "/repo/demo", backend: "codex", executionMode: "default", prompt: "",
-          workMode: "local", branchName: "main", createdAt: 1, updatedAt: 1 }} />);
+      // The terminal toggle lives in the thread header now.
       expect(screen.queryByRole("button", { name: /integrated terminal/ })).toBeNull();
-      expect(screen.queryByLabelText("Composer tools")).toBeNull();
     });
 
-    it("opens and hides the terminal while a send is being prepared", async () => {
+    it("exposes Composer tools with a valid ARIA group role when application launchers are icon-only", async () => {
+      const iconDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+      const iconOnlyApplications: ComponentProps<typeof Composer>["applications"] = {
+        ...applications,
+        editors: applications.editors.map((entry) => ({ ...entry, iconDataUrl })),
+        terminals: applications.terminals.map((entry) => ({ ...entry, iconDataUrl })),
+      };
+      const { container } = render(
+        <Composer
+          skills={[]}
+          applications={iconOnlyApplications}
+          thread={{
+            ...thread,
+            linkedDirectories: [{ id: "project", kind: "local", label: "Demo", path: "/repo/demo" }],
+          }}
+        />,
+      );
+      const toolsContainer = container.querySelector(".composer__application-actions");
+      expect(toolsContainer).not.toBeNull();
+      const results = await axe.run(toolsContainer!, {
+        runOnly: ["aria-prohibited-attr"],
+      });
+      expect(results.violations).toEqual([]);
+      expect(results.incomplete).toEqual([]);
+      expect(screen.getByRole("group", { name: "Composer tools" })).toBe(toolsContainer);
+    });
+
+    it("gives all labelled composer band, attachment, reference, and settings containers valid ARIA group roles", async () => {
+      const assertValidAriaGroup = async (element: Element | null, expectedName: string) => {
+        expect(element).not.toBeNull();
+        const results = await axe.run(element!, {
+          runOnly: ["aria-prohibited-attr"],
+        });
+        expect(results.violations).toEqual([]);
+        expect(results.incomplete).toEqual([]);
+        expect(element).toHaveAttribute("role", "group");
+        expect(element).toHaveAttribute("aria-label", expectedName);
+      };
+
+      // 1. Thread composer with queued permissions, queued Agent change,
+      //    scheduled PR auto-fix, unavailable notice, queued message,
+      //    pending steer, pasted image attachment, referenced folder, and
+      //    thread settings row.
+      let resolveSteer: (() => void) | undefined;
+      const steerTurn = vi.fn(
+        () =>
+          new Promise<{ backend: "codex"; threadId: string; turnId: string }>((resolve) => {
+            resolveSteer = () =>
+              resolve({ backend: "codex", threadId: "a11y-thread", turnId: "turn-1" });
+          }),
+      );
+      const { result: draftStoreHook } = renderHook(useComposerDraftStore);
+      const draftStore = draftStoreHook.current;
+      draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "a11y-thread"), [
+        {
+          id: "queued-1",
+          text: "Follow up after this turn",
+          input: [{ type: "text", text: "Follow up after this turn" }],
+          imageAttachments: [],
+          fileAttachments: [],
+        },
+      ]);
+      const { container, unmount } = render(
+        <Composer
+          activeTurnId="turn-1"
+          backends={[
+            {
+              ...backendSummary("codex"),
+              capabilities: {
+                ...backendSummary("codex").capabilities,
+                steerTurn: true,
+              },
+            },
+          ]}
+          desktopApi={{
+            startTurn: vi.fn(),
+            steerTurn,
+            setThreadAgent: vi.fn(),
+          }}
+          directories={[
+            {
+              key: "directory:/repo/demo",
+              kind: "directory",
+              label: "Demo",
+              path: "/repo/demo",
+            },
+          ]}
+          disabled={false}
+          draftStore={draftStore}
+          skills={[]}
+          thread={{
+            id: "a11y-thread",
+            title: "Audit thread",
+            titleSource: "explicit",
+            source: "codex",
+            executionMode: "default",
+            queuedExecutionMode: "full-access",
+            agentChange: { enabled: true },
+            linkedDirectories: [],
+            inbox: { inInbox: false },
+            prAutoDispatchEnabled: true,
+            prAutoDispatchPending: {
+              fingerprint: "fp-a11y",
+              prKey: "github.com/pwrdrvr/PwrAgent#42",
+              prNumber: 42,
+              prTitle: "Audit PR",
+              prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/42",
+              headSha: "b".repeat(40),
+              eventKinds: ["ci-failure"],
+              createdAt: Date.now(),
+              scheduledAt: Date.now() + 30_000,
+            },
+          }}
+          unavailableReason="Codex profile not logged in."
+        />,
+      );
+
+      const textarea = screen.getByLabelText("Reply");
+      // Trigger pending steer row.
+      fireEvent.change(textarea, { target: { value: "Steer now" } });
+      fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+      await waitFor(() => expect(steerTurn).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        resolveSteer?.();
+      });
+
+      // Trigger referenced folders + pasted image attachments.
+      fireEvent.change(textarea, {
+        target: { value: buildDirectoryReferenceMarkdown({ label: "Demo", path: "/repo/demo" }) },
+      });
+      const file = new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          files: [],
+          items: [{ kind: "file", type: file.type, getAsFile: () => file }],
+        },
+      });
+      expect(await screen.findByText("3 B")).toBeInTheDocument();
+
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--steer"),
+        "Pending steer message",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--permissions[aria-label='Queued permissions change']"),
+        "Queued permissions change",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--permissions[aria-label='Queued Agent change']"),
+        "Queued Agent change",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--scheduled"),
+        "Scheduled PR auto-fix",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--message"),
+        "Queued message",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--unavailable"),
+        "Unavailable",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__attachments"),
+        "Pasted images",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__directory-references"),
+        "Referenced folders",
+      );
+      // The input wrap stays its fieldset's only child. Chromium dropped the
+      // editor's box when that fieldset gained the folders row in the frame
+      // of an `@` pick; see `.composer__input-wrap` in app.css.
+      const inputWrap = container.querySelector(".composer__input-wrap");
+      expect(inputWrap?.parentElement?.matches("fieldset.composer__pending-controls")).toBe(true);
+      expect(inputWrap?.parentElement?.children.length).toBe(1);
+      expect(
+        container.querySelector(".composer__directory-references")?.closest("fieldset"),
+      ).toBeNull();
+      await assertValidAriaGroup(
+        container.querySelector(".composer__setup"),
+        "Thread settings",
+      );
+
+      unmount();
+
+      // 2. Launchpad setup row ("New thread settings").
+      const launchpadRender = render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          launchpad={{
+            directoryKey: "directory:/repo/demo",
+            directoryKind: "directory",
+            directoryLabel: "Demo",
+            directoryPath: "/repo/demo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+      await assertValidAriaGroup(
+        launchpadRender.container.querySelector(".composer__setup"),
+        "New thread settings",
+      );
+      launchpadRender.unmount();
+
+      // 3. Plain footer with neither launchpad nor thread keeps no role or aria-label.
+      const bareRender = render(<Composer skills={[]} />);
+      const footer = bareRender.container.querySelector(".composer__footer");
+      expect(footer).not.toBeNull();
+      expect(footer).not.toHaveAttribute("role");
+      expect(footer).not.toHaveAttribute("aria-label");
+    });
+
+    it("disables the application launchers while a send is being prepared", async () => {
       const check = createDeferred<boolean>();
       const startTurn = vi.fn();
-      function PreparingComposer() {
-        const [open, setOpen] = useState(false);
-        return <Composer skills={[]} applications={applications} desktopApi={{ startTurn }}
-          onBeforeStartTurn={() => check.promise}
-          thread={{ ...thread, linkedDirectories: [{ id: "project", kind: "local", label: "Demo", path: "/repo/demo" }] }}
-          integratedTerminal={{ open, onToggle: () => setOpen((value) => !value) }} />;
-      }
-      render(<PreparingComposer />);
+      render(<Composer skills={[]} applications={applications} desktopApi={{ startTurn }}
+        onBeforeStartTurn={() => check.promise}
+        thread={{ ...thread, linkedDirectories: [{ id: "project", kind: "local", label: "Demo", path: "/repo/demo" }] }} />);
       fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "Check the demo" } });
       await clickButton("Send");
       expect(screen.getByRole("button", { name: "Preparing…" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "VS Code" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Terminal" })).toBeDisabled();
-      const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
-      expect(toggle).toBeEnabled();
-      expect(toggle.closest("fieldset")).toBeNull();
-      await clickButton("Open integrated terminal");
-      expect(screen.getByRole("button", { name: "Hide integrated terminal" })).toHaveAttribute("aria-pressed", "true");
-      await clickButton("Hide integrated terminal");
-      expect(screen.getByRole("button", { name: "Open integrated terminal" })).toHaveAttribute("aria-pressed", "false");
       await clickButton("Cancel");
       await act(async () => { check.resolve(false); });
       expect(startTurn).not.toHaveBeenCalled();
@@ -3246,8 +3946,10 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByText(unavailableReason)).toBeInTheDocument();
-    expect(screen.getByText(unavailableReason)).toHaveClass("composer__meta--error");
+    const reason = screen.getByText(unavailableReason);
+    expect(reason).toBeInTheDocument();
+    expect(reason.closest(".composer__band")).not.toBeNull();
+    expect(reason.closest(".composer__queued--unavailable")).toHaveClass("composer__queued--failed");
   });
 
   it("does not label pending configuration as an unavailable backend", () => {
@@ -3479,7 +4181,8 @@ describe("Composer", () => {
     expect(button).not.toHaveTextContent("VS Code");
   });
 
-  it.each([true, false])("shows Auto with runtime availability %s and help on its menu item", (available) => {
+  it.each([true, false])("shows Auto with runtime availability %s as a stop, its reason on hover and focus when unavailable", (available) => {
+    const onSetExecutionMode = vi.fn(async () => undefined);
     render(
       <Composer
         backends={[{
@@ -3493,7 +4196,7 @@ describe("Composer", () => {
           ],
         }]}
         disabled={false}
-        onSetExecutionMode={async () => undefined}
+        onSetExecutionMode={onSetExecutionMode}
         skills={[]}
         thread={{
           id: "thread-1", title: "Access", titleSource: "explicit",
@@ -3502,16 +4205,28 @@ describe("Composer", () => {
         }}
       />,
     );
-    const access = screen.getByRole("button", { name: /^Access mode(?::|$)/ });
-    expect(access).not.toHaveAttribute("aria-description");
-    fireEvent.focus(access);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-    fireEvent.click(access);
-    const auto = screen.getByRole("option", { name: "Auto" });
-    expect(auto).toHaveProperty("disabled", !available);
-    expect(auto).toHaveAttribute("aria-description", available
-      ? "Workspace sandbox; Codex reviews eligible permission requests."
-      : "Auto requires Codex 0.153.0 or later.");
+    const access = accessTrigger();
+    expect(access).toHaveAccessibleName("Access: Default");
+    expect(access).toHaveAttribute("data-tooltip", "Access: Default");
+    const panel = openAccessPicker();
+    expect(access).toHaveAttribute("aria-expanded", "true");
+    expect(accessStopValues()).toEqual(["default", "auto"]);
+    expect(panel).toHaveTextContent("Workspace sandbox; asks you to approve additional access.");
+    const autoStop = panel.querySelector<HTMLElement>('[data-access="auto"]')!;
+    if (available) {
+      expect(autoStop).not.toHaveClass("is-disabled");
+      chooseAccessStop("auto");
+      expect(onSetExecutionMode).toHaveBeenCalledWith("auto");
+      return;
+    }
+    expect(autoStop).toHaveClass("is-disabled");
+    expect(autoStop).toHaveAttribute("data-tooltip", "Auto requires Codex 0.153.0 or later.");
+    const tick = within(panel).getByRole("button", { name: "Auto, unavailable" });
+    expect(tick).toHaveAttribute("aria-description", "Auto requires Codex 0.153.0 or later.");
+    expect(tick).toHaveClass("tooltip-target");
+    chooseAccessStop("auto");
+    fireEvent.keyDown(within(panel).getByRole("slider", { name: "Access level" }), { key: "ArrowRight" });
+    expect(onSetExecutionMode).not.toHaveBeenCalled();
   });
 
   it("describes Claude's access modes in Claude's own terms", () => {
@@ -3534,14 +4249,17 @@ describe("Composer", () => {
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Access mode(?::|$)/ }));
-    expect(screen.getByRole("option", { name: "Auto" })).toHaveAttribute(
-      "aria-description",
-      "Claude Code's auto mode decides routine permission requests.",
-    );
+    const panel = openAccessPicker();
+    expect(panel).toHaveTextContent("Default. Asks you to approve edits and commands.");
+    // Hovering a stop is only a preview; dragging onto Auto shows its copy.
+    const track = within(panel).getByRole("slider", { name: "Access level" });
+    fireEvent.pointerDown(panel.querySelector('[data-access="default"]')!, { button: 0, pointerId: 1 });
+    fireEvent.pointerMove(panel.querySelector('[data-access="auto"]')!, { pointerId: 1 });
+    expect(panel).toHaveTextContent("Auto. Claude Code's auto mode decides routine permission requests.");
+    fireEvent.lostPointerCapture(track, { pointerId: 1 });
   });
 
-  it("flags the access-mode chip as danger when full access is selected", () => {
+  it("fills the access shield solid, as danger, when full access is selected", () => {
     render(
       <Composer
         backends={[
@@ -3569,9 +4287,8 @@ describe("Composer", () => {
       />,
     );
 
-    expect(
-      screen.getByLabelText(/^Access mode(?::|$)/).closest(".composer-dropdown"),
-    ).toHaveClass("composer-dropdown--danger");
+    expect(accessTrigger()).toHaveAccessibleName("Access: Full Access");
+    expect(accessTrigger()).toHaveClass("access-picker__trigger--danger", "access-picker__trigger--full");
   });
 
   it("does not show workspace application buttons on a launchpad before the thread exists", () => {
@@ -3670,6 +4387,7 @@ describe("Composer", () => {
       />,
     );
 
+    openWherePanel();
     fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
 
     expect(screen.getByRole("option", { name: /remote repo/i })).toBeInTheDocument();
@@ -3915,11 +4633,9 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("PwrAgnt");
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent(
-      "Dev - Messaging",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(runSplitMenuButton()).toHaveAccessibleName("Environment: PwrAgnt");
+    expect(runSplitButton()).toHaveTextContent("Dev - Messaging");
+    fireEvent.click(runSplitButton());
     await waitFor(() => {
       expect(runCodexEnvironmentAction).toHaveBeenCalledWith({
         backend: "codex",
@@ -3938,6 +4654,54 @@ describe("Composer", () => {
         actionId: undefined,
       });
     });
+  });
+
+  it("marks an undiscoverable environment without a per-row lookup on every keystroke", () => {
+    // The Run split's list is rebuilt on every Composer render, one per
+    // keystroke. Looking each row up in the discovered options made that
+    // O(E²) per keystroke; the picker appends the runtime's environment last,
+    // so its index answers instead.
+    const options = Array.from({ length: 4 }, (_, index) => ({
+      id: `env-${index}`, name: `Env ${index}`, sourcePath: `/repo/env-${index}.toml`, actions: [],
+    }));
+    let lookups = 0;
+    const includes = options.includes.bind(options);
+    Object.defineProperty(options, "includes", {
+      value: (item: (typeof options)[number]) => {
+        lookups += 1;
+        return includes(item);
+      },
+    });
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        desktopApi={{ setCodexThreadEnvironment: vi.fn() }}
+        disabled={false}
+        skills={[]}
+        thread={{
+          id: "thread-1", title: "Environments", titleSource: "explicit", source: "codex",
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+          codexEnvironmentRuntime: {
+            environmentId: "gone", environmentName: "Gone", executionTarget: "local",
+            actions: [{ id: "work", name: "Work", command: "pnpm dev" }],
+          },
+          codexEnvironmentOptions: options,
+        }}
+      />,
+    );
+    const reply = screen.getByRole("textbox", { name: "Reply" });
+    for (const text of ["a", "ab", "abc", "abcd", "abcde"]) {
+      fireEvent.change(reply, { target: { value: text } });
+    }
+    expect(lookups).toBe(0);
+
+    const environments = within(openRunSplitMenu()).getByRole("group", { name: "Environment" });
+    expect(within(environments).getByRole("menuitemradio", { name: /Gone/ }))
+      .toHaveAttribute("aria-disabled", "true");
+    for (const option of options) {
+      expect(within(environments).getByRole("menuitemradio", { name: option.name }))
+        .not.toHaveAttribute("aria-disabled");
+    }
   });
 
   it("keeps the selected environment on the chip when its config is no longer discoverable", async () => {
@@ -3985,8 +4749,8 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent("Work");
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("PwrAgnt");
+    expect(runSplitButton()).toHaveTextContent("Work");
+    expect(runSplitMenuButton()).toHaveAccessibleName("Environment: PwrAgnt");
 
     chooseDropdownOption("Environment", "No environment");
     await waitFor(() => {
@@ -4020,8 +4784,9 @@ describe("Composer", () => {
     render(<Composer backends={[backendSummary("codex")]} disabled={false} skills={[]}
       thread={thread} onStopEnvActionRun={onStopEnvActionRun} />);
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("No environment");
-    expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
+    expect(runSplitMenuButton()).toHaveAccessibleName("Environment: No environment");
+    // Without an environment there is nothing to run, so only the menu shows.
+    expect(screen.queryByRole("button", { name: /^Run / })).not.toBeInTheDocument();
     const row = screen.getByLabelText("Env action running");
     row.setAttribute("open", "");
     expect(within(row).getByText(/Dev · Original/)).toBeInTheDocument();
@@ -4081,7 +4846,7 @@ describe("Composer", () => {
         />,
       );
 
-      expect(environmentChip()).toHaveTextContent("No environment");
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
       expect(environmentChip()).toBeEnabled();
 
       chooseDropdownOption("Environment", "PwrAgnt");
@@ -4089,12 +4854,12 @@ describe("Composer", () => {
       // Main records the runtime only after setup exits, so the thread prop
       // still has none here: the chip must not fall back to "No environment".
       expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
-      expect(environmentChip()).toHaveTextContent("PwrAgnt");
+      expect(environmentChip()).toHaveAccessibleName("Environment: PwrAgnt");
       expect(environmentChip()).toBeDisabled();
       expect(environmentChip()).toHaveAttribute("aria-busy", "true");
       expect(
         container.querySelector(
-          ".composer-dropdown__button[aria-busy='true'] .pending-spinner",
+          ".composer-run__menu-button[aria-busy='true'] .pending-spinner",
         ),
       ).not.toBeNull();
 
@@ -4118,7 +4883,7 @@ describe("Composer", () => {
         await Promise.resolve();
       });
 
-      expect(environmentChip()).toHaveTextContent("PwrAgnt");
+      expect(environmentChip()).toHaveAccessibleName("Environment: PwrAgnt");
       expect(environmentChip()).toBeEnabled();
       expect(environmentChip()).not.toHaveAttribute("aria-busy");
       expect(
@@ -4153,7 +4918,7 @@ describe("Composer", () => {
         await Promise.resolve();
       });
 
-      expect(environmentChip()).toHaveTextContent("PwrAgnt");
+      expect(environmentChip()).toHaveAccessibleName("Environment: PwrAgnt");
       expect(environmentChip()).toBeEnabled();
       expect(environmentChip()).not.toHaveAttribute("aria-busy");
 
@@ -4171,7 +4936,7 @@ describe("Composer", () => {
           })}
         />,
       );
-      expect(environmentChip()).toHaveTextContent("PwrAgnt");
+      expect(environmentChip()).toHaveAccessibleName("Environment: PwrAgnt");
 
       // Settled: a later change elsewhere back to no environment shows.
       rerender(
@@ -4183,7 +4948,7 @@ describe("Composer", () => {
           thread={buildEnvironmentThread()}
         />,
       );
-      expect(environmentChip()).toHaveTextContent("No environment");
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
     });
 
     it("returns the chip to the recorded environment when the selection fails", async () => {
@@ -4214,9 +4979,611 @@ describe("Composer", () => {
         await Promise.resolve();
       });
 
-      expect(environmentChip()).toHaveTextContent("No environment");
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
       expect(environmentChip()).toBeEnabled();
       expect(environmentChip()).not.toHaveAttribute("aria-busy");
+    });
+
+    // Details › Thread › Environment makes the same choice. On a federated
+    // thread the peer's runtime event trails the call, and until it lands
+    // neither surface may name the old environment or offer a second choice.
+    it.each(["Details", "the composer"] as const)(
+      "holds both surfaces on a choice made in %s until the runtime reports it",
+      async (chooser) => {
+        let finishSelection: () => void = () => undefined;
+        const setCodexThreadEnvironment = vi.fn(
+          () =>
+            new Promise<{ backend: "codex"; threadId: string }>((resolve) => {
+              finishSelection = () =>
+                resolve({ backend: "codex", threadId: "thread-1" });
+            }),
+        );
+        const desktopApi = { setCodexThreadEnvironment };
+        const surfaces = (thread: NavigationThreadSummary) => (
+          <>
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={thread}
+            />
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={thread}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </>
+        );
+        const detailsPicker = (): HTMLElement =>
+          screen.getByRole("combobox", { name: "Environment" });
+        const expectBoth = (name: string, held: boolean): void => {
+          expect(environmentChip()).toHaveAccessibleName(`Environment: ${name}`);
+          expect(detailsPicker()).toHaveTextContent(name);
+          if (held) {
+            expect(environmentChip()).toBeDisabled();
+            expect(detailsPicker()).toBeDisabled();
+          } else {
+            expect(environmentChip()).toBeEnabled();
+            expect(detailsPicker()).toBeEnabled();
+          }
+        };
+        const { rerender } = render(surfaces(buildEnvironmentThread()));
+        expectBoth("No environment", false);
+
+        if (chooser === "Details") {
+          fireEvent.click(detailsPicker());
+          fireEvent.click(screen.getByRole("option", { name: /^PwrAgnt/ }));
+        } else {
+          chooseDropdownOption("Environment", "PwrAgnt");
+        }
+        expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
+        expectBoth("PwrAgnt", true);
+
+        // The call returns before the peer's runtime event.
+        await act(async () => {
+          finishSelection();
+          await Promise.resolve();
+        });
+        expectBoth("PwrAgnt", false);
+
+        rerender(surfaces(buildEnvironmentThread({
+          environmentId: "environment",
+          environmentName: "PwrAgnt",
+          executionTarget: "local",
+          actions: [],
+        })));
+        expectBoth("PwrAgnt", false);
+
+        // Settled: a later change elsewhere back to no environment shows on both.
+        rerender(surfaces(buildEnvironmentThread()));
+        expectBoth("No environment", false);
+      },
+    );
+
+    // A failed choice is the thread's, not the surface's that made it: both
+    // pickers return to the recorded environment, so both must say why, and
+    // only on that thread.
+    it.each(["Details", "the composer"] as const)(
+      "reports a choice that failed in %s on both surfaces, for its thread only",
+      async (chooser) => {
+        const message = "Selected environment is not available for this thread.";
+        let failSelection: () => void = () => undefined;
+        const setCodexThreadEnvironment = vi.fn(
+          () =>
+            new Promise<{ backend: "codex"; threadId: string }>((_resolve, reject) => {
+              failSelection = () => reject(new Error(message));
+            }),
+        );
+        const desktopApi = { setCodexThreadEnvironment };
+        const surfaces = (thread: NavigationThreadSummary) => (
+          <>
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={thread}
+            />
+            <section aria-label="Details">
+              <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+                <DetailsEnvironmentSection
+                  actionRuns={[]}
+                  desktopApi={desktopApi as unknown as DesktopApi}
+                  thread={thread}
+                />
+              </EnvironmentSelectionStoreContext.Provider>
+            </section>
+          </>
+        );
+        const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+        const expectReported = (reported: boolean): void => {
+          if (reported) {
+            expect(screen.getByLabelText("Environment error")).toHaveTextContent(message);
+            expect(within(details()).getByRole("alert")).toHaveTextContent(message);
+          } else {
+            expect(screen.queryByLabelText("Environment error")).not.toBeInTheDocument();
+            expect(within(details()).queryByRole("alert")).not.toBeInTheDocument();
+          }
+        };
+        const thread1 = buildEnvironmentThread();
+        const { rerender } = render(surfaces(thread1));
+
+        if (chooser === "Details") {
+          fireEvent.click(within(details()).getByRole("combobox", { name: "Environment" }));
+          fireEvent.click(screen.getByRole("option", { name: /^PwrAgnt/ }));
+        } else {
+          chooseDropdownOption("Environment", "PwrAgnt");
+        }
+        expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
+        expectReported(false);
+
+        await act(async () => {
+          failSelection();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+        expectReported(true);
+
+        // Another thread shows neither; back on the failed one, both do.
+        rerender(surfaces({ ...buildEnvironmentThread(), id: "thread-2" }));
+        expectReported(false);
+        rerender(surfaces(thread1));
+        expectReported(true);
+
+        // Dismissing it in the composer acknowledges it for the thread.
+        fireEvent.click(
+          within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+        );
+        expectReported(false);
+      },
+    );
+
+    // A Run command's failure and a failed choice are separate reports: an
+    // older Run failure must not hide a newer failed choice, and dismissing
+    // one must not dismiss the other. Running moves on from a failed choice.
+    it("keeps a failed choice beside an older Run failure on both surfaces", async () => {
+      const choiceFailure = "Selected environment is not available for this thread.";
+      const runFailure = "Command could not start.";
+      const setCodexThreadEnvironment = vi.fn(async () => {
+        throw new Error(choiceFailure);
+      });
+      const runCodexEnvironmentAction = vi.fn(async () => {
+        throw new Error(runFailure);
+      });
+      const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction };
+      const thread: NavigationThreadSummary = {
+        ...buildEnvironmentThread({
+          environmentId: "environment",
+          environmentName: "PwrAgnt",
+          executionTarget: "local",
+          actions: [],
+        }),
+        codexEnvironmentOptions: [{
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/.codex/environments/environment.toml",
+          actions: [{ id: "test", name: "Test", command: "pnpm test" }],
+        }],
+      };
+      render(
+        <>
+          <Composer
+            backends={[backendSummary("codex")]}
+            desktopApi={desktopApi}
+            disabled={false}
+            skills={[]}
+            thread={thread}
+          />
+          <section aria-label="Details">
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={thread}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </section>
+        </>,
+      );
+      const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+      const detailsAlerts = (): string[] =>
+        within(details()).queryAllByRole("alert").map((alert) => alert.textContent ?? "");
+      const composerRows = (): string[] =>
+        screen.queryAllByLabelText("Environment error").map((row) => row.textContent ?? "");
+
+      // Details' Run fails first: its own report.
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+
+      // Then a choice made in the composer fails: both surfaces report it,
+      // and Details keeps its older Run failure beside it.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]));
+      expect(detailsAlerts()).toEqual([choiceFailure, runFailure]);
+
+      // Dismissing the choice failure in the composer leaves Details' Run failure.
+      fireEvent.click(
+        within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+      );
+      expect(composerRows()).toEqual([]);
+      expect(detailsAlerts()).toEqual([runFailure]);
+
+      // A new failed choice, then a Run from Details moves on from it on both.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(detailsAlerts()).toEqual([choiceFailure, runFailure]));
+      expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]);
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+      expect(composerRows()).toEqual([]);
+    });
+
+    // Both surfaces on one store, against a model of what each reports for
+    // the shown thread: a failed choice on both until the next choice, a Run
+    // command or a Dismiss; each surface's own Run failure beside it. The
+    // operations are what a window sees: choices from either surface, calls
+    // returning or failing in any order, late runtime events, another
+    // window's change, Run commands, dismissals and thread switches. The
+    // setup row's claim on a failure is the thread-view tests'.
+    type SurfaceName = "composer" | "details";
+    type ModelThread = "thread-1" | "thread-2";
+    type SurfaceCommand =
+      | { kind: "show"; thread: ModelThread }
+      | { kind: "choose"; surface: SurfaceName; environment: "environment" | "none" }
+      | { kind: "settle"; index: number; outcome: "return" | "fail" }
+      | { kind: "deliver"; index: number }
+      | { kind: "otherWindow"; thread: ModelThread; environment: "environment" | "none" }
+      | { kind: "run"; surface: SurfaceName; outcome: "ok" | "fail" }
+      | { kind: "dismissChoice" }
+      | { kind: "dismissRun" };
+    const modelThreadArb = fc.constantFrom<ModelThread>("thread-1", "thread-2");
+    const surfaceArb = fc.constantFrom<SurfaceName>("composer", "details");
+    const modelEnvironmentArb = fc.constantFrom<"environment" | "none">("environment", "none");
+    const surfaceCommandArb: fc.Arbitrary<SurfaceCommand> = fc.oneof(
+      modelThreadArb.map((thread) => ({ kind: "show" as const, thread })),
+      fc.record({ surface: surfaceArb, environment: modelEnvironmentArb })
+        .map((command) => ({ kind: "choose" as const, ...command })),
+      fc.record({ index: fc.nat(), outcome: fc.constantFrom<"return" | "fail">("return", "fail") })
+        .map((command) => ({ kind: "settle" as const, ...command })),
+      fc.nat().map((index) => ({ kind: "deliver" as const, index })),
+      fc.record({ thread: modelThreadArb, environment: modelEnvironmentArb })
+        .map((command) => ({ kind: "otherWindow" as const, ...command })),
+      fc.record({ surface: surfaceArb, outcome: fc.constantFrom<"ok" | "fail">("ok", "fail") })
+        .map((command) => ({ kind: "run" as const, ...command })),
+      fc.constant({ kind: "dismissChoice" as const }),
+      fc.constant({ kind: "dismissRun" as const }),
+    );
+
+    async function replaySurfaces(commands: readonly SurfaceCommand[]): Promise<void> {
+      type ModelCall = {
+        thread: ModelThread;
+        environment: "environment" | "none";
+        outcome?: "return" | "fail";
+        delivered: boolean;
+        /** The runtime when it was chosen. */
+        previous: "environment" | "none";
+        /** The store let go: the runtime reported it, or moved on (#4827's rule). */
+        released: boolean;
+        settle: (outcome: "return" | "fail") => void;
+      };
+      const runtime: Record<ModelThread, "environment" | "none"> = {
+        "thread-1": "environment",
+        "thread-2": "environment",
+      };
+      const failure: Record<ModelThread, string | undefined> = {
+        "thread-1": undefined,
+        "thread-2": undefined,
+      };
+      let composerRunError: { thread: ModelThread; message: string } | undefined;
+      let detailsRunError: { thread: ModelThread; message: string } | undefined;
+      const calls: ModelCall[] = [];
+      let runs = 0;
+      let shown: ModelThread = "thread-1";
+      const latest = (thread: ModelThread): ModelCall | undefined =>
+        calls.filter((call) => call.thread === thread).at(-1);
+      const busy = (thread: ModelThread): boolean => {
+        const call = latest(thread);
+        return call !== undefined && call.outcome === undefined;
+      };
+      /** What both pickers name: an applied choice until the store lets go, else the runtime. */
+      const displayed = (thread: ModelThread): "environment" | "none" => {
+        const call = latest(thread);
+        if (call && call.outcome === undefined) return call.environment;
+        if (call && call.outcome === "return" && !call.released) return call.environment;
+        return runtime[thread];
+      };
+      /** Surfaces showing a thread settle its returned choice on render. */
+      const release = (): void => {
+        const call = latest(shown);
+        if (
+          call?.outcome === "return"
+          && (runtime[shown] === call.environment || runtime[shown] !== call.previous)
+        ) {
+          call.released = true;
+        }
+      };
+      let pendingSettle: ((outcome: "return" | "fail") => void) | undefined;
+      const setCodexThreadEnvironment = vi.fn(
+        () =>
+          new Promise<{ backend: "codex"; threadId: string }>((resolve, reject) => {
+            const index = calls.length;
+            pendingSettle = (outcome) => {
+              if (outcome === "fail") reject(new Error(`choice ${index} failed`));
+              else resolve({ backend: "codex", threadId: shown });
+            };
+          }),
+      );
+      let nextRunOutcome: "ok" | "fail" = "ok";
+      const runCodexEnvironmentAction = vi.fn(async () => {
+        const run = runs;
+        runs += 1;
+        if (nextRunOutcome === "fail") throw new Error(`run ${run} failed`);
+        return {
+          backend: "codex" as const,
+          threadId: shown,
+          codexEnvironmentRuntime: {
+            environmentId: "environment",
+            environmentName: "PwrAgnt",
+            executionTarget: "local" as const,
+          },
+        };
+      });
+      const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction };
+      const threadFor = (thread: ModelThread): NavigationThreadSummary => ({
+        ...buildEnvironmentThread(runtime[thread] === "environment"
+          ? { environmentId: "environment", environmentName: "PwrAgnt", executionTarget: "local", actions: [] }
+          : undefined),
+        id: thread,
+        codexEnvironmentOptions: [{
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/.codex/environments/environment.toml",
+          actions: [{ id: "test", name: "Test", command: "pnpm test" }],
+        }],
+      });
+      const surfaces = () => (
+        <>
+          <section aria-label="Composer surface">
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={threadFor(shown)}
+            />
+          </section>
+          <section aria-label="Details">
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={threadFor(shown)}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </section>
+        </>
+      );
+      const composerRegion = (): HTMLElement => screen.getByRole("region", { name: "Composer surface" });
+      const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+      const flush = async (): Promise<void> => {
+        await act(async () => {
+          for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+        });
+      };
+      const { rerender, unmount } = render(surfaces());
+      const refresh = async (): Promise<void> => {
+        rerender(surfaces());
+        await flush();
+      };
+      const check = (label: string): void => {
+        const rows = within(composerRegion()).queryAllByLabelText("Environment error")
+          .map((row) => row.textContent ?? "");
+        const alerts = within(details()).queryAllByRole("alert").map((alert) => alert.textContent ?? "");
+        const observed = {
+          label,
+          composerChoice: rows.filter((row) => row.includes("choice")).map((row) => row.match(/choice \d+ failed/)?.[0]),
+          composerRun: rows.filter((row) => row.includes("run")).map((row) => row.match(/run \d+ failed/)?.[0]),
+          details: alerts,
+        };
+        expect(observed).toEqual({
+          label,
+          composerChoice: failure[shown] ? [failure[shown]] : [],
+          composerRun: composerRunError?.thread === shown ? [composerRunError.message] : [],
+          details: [
+            ...(failure[shown] ? [failure[shown]] : []),
+            ...(detailsRunError?.thread === shown ? [detailsRunError.message] : []),
+          ],
+        });
+      };
+
+      try {
+        await flush();
+        for (const [step, command] of commands.entries()) {
+          switch (command.kind) {
+            case "show":
+              if (command.thread !== shown && composerRunError && composerRunError.thread !== command.thread) {
+                // The composer's error slot keeps only the shown thread's error.
+                composerRunError = undefined;
+              }
+              shown = command.thread;
+              await refresh();
+              break;
+            case "choose": {
+              if (busy(shown) || displayed(shown) === command.environment) break;
+              const name = command.environment === "environment" ? "PwrAgnt" : "No environment";
+              if (command.surface === "composer") {
+                chooseDropdownOption("Environment", name);
+                if (composerRunError?.thread === shown) composerRunError = undefined;
+              } else {
+                fireEvent.click(within(details()).getByRole("combobox", { name: "Environment" }));
+                fireEvent.click(screen.getByRole("option", { name: new RegExp(`^${name}`) }));
+                detailsRunError = undefined;
+              }
+              expect(pendingSettle, `${step}: the choice made a call`).toBeDefined();
+              calls.push({
+                thread: shown,
+                environment: command.environment,
+                delivered: false,
+                previous: runtime[shown],
+                released: false,
+                settle: pendingSettle!,
+              });
+              pendingSettle = undefined;
+              failure[shown] = undefined;
+              await flush();
+              break;
+            }
+            case "settle": {
+              if (calls.length === 0) break;
+              const call = calls[command.index % calls.length]!;
+              if (call.outcome) break;
+              call.outcome = command.outcome;
+              call.settle(command.outcome);
+              if (command.outcome === "fail" && latest(call.thread) === call) {
+                failure[call.thread] = `choice ${calls.indexOf(call)} failed`;
+              }
+              await flush();
+              break;
+            }
+            case "deliver": {
+              if (calls.length === 0) break;
+              const call = calls[command.index % calls.length]!;
+              if (call.outcome !== "return" || call.delivered) break;
+              call.delivered = true;
+              runtime[call.thread] = call.environment;
+              await refresh();
+              break;
+            }
+            case "otherWindow":
+              // Another window changes a thread whose choice is not in flight here.
+              if (busy(command.thread)) break;
+              runtime[command.thread] = command.environment;
+              await refresh();
+              break;
+            case "run": {
+              const scope = command.surface === "composer" ? composerRegion() : details();
+              const button = within(scope).queryByRole("button", { name: /^Run / });
+              if (!button || (button as HTMLButtonElement).disabled) break;
+              nextRunOutcome = command.outcome;
+              const message = `run ${runs} failed`;
+              fireEvent.click(button);
+              failure[shown] = undefined;
+              if (command.surface === "composer") {
+                composerRunError = command.outcome === "fail" ? { thread: shown, message } : undefined;
+              } else {
+                detailsRunError = command.outcome === "fail" ? { thread: shown, message } : undefined;
+              }
+              await flush();
+              break;
+            }
+            case "dismissChoice": {
+              const row = within(composerRegion()).queryAllByLabelText("Environment error")
+                .find((candidate) => candidate.textContent?.includes("choice"));
+              if (!row) break;
+              fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+              failure[shown] = undefined;
+              await flush();
+              break;
+            }
+            case "dismissRun": {
+              const row = within(composerRegion()).queryAllByLabelText("Environment error")
+                .find((candidate) => candidate.textContent?.includes("run"));
+              if (!row) break;
+              fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+              composerRunError = undefined;
+              await flush();
+              break;
+            }
+          }
+          release();
+          check(`${step}: ${JSON.stringify(command)}`);
+        }
+      } finally {
+        unmount();
+      }
+    }
+
+    // Caught a failed choice made in the composer that Details never
+    // reported (before this store kept failures).
+    it("reports a composer choice's failure in Details, then lets a Run move on", async () => {
+      await replaySurfaces([
+        { kind: "choose", surface: "composer", environment: "none" },
+        { kind: "settle", index: 0, outcome: "fail" },
+        { kind: "dismissChoice" },
+        { kind: "run", surface: "composer", outcome: "ok" },
+        { kind: "deliver", index: 0 },
+        { kind: "run", surface: "composer", outcome: "ok" },
+      ]);
+    });
+
+    // Caught an older composer Run failure hiding a newer failed choice made
+    // in Details, when each surface showed one environment message.
+    it("shows a failed Details choice beside an older composer Run failure", async () => {
+      await replaySurfaces([
+        { kind: "run", surface: "composer", outcome: "fail" },
+        { kind: "choose", surface: "details", environment: "none" },
+        { kind: "settle", index: 0, outcome: "fail" },
+        { kind: "dismissChoice" },
+        { kind: "otherWindow", thread: "thread-1", environment: "environment" },
+        { kind: "deliver", index: 0 },
+        { kind: "show", thread: "thread-1" },
+      ]);
+    });
+
+    it("both surfaces report what the model says, for the shown thread", async () => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(surfaceCommandArb, { minLength: 4, maxLength: 24, size: "max" }),
+          async (commands) => {
+            environmentSelections = createEnvironmentSelectionStore();
+            cleanup();
+            await replaySurfaces(commands);
+          },
+        ),
+        { numRuns: 5 },
+      );
+    });
+
+    it("keeps a thread's applied choice across a switch to another thread and back", async () => {
+      const setCodexThreadEnvironment = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+      }));
+      const withEnvironment = buildEnvironmentThread({
+        environmentId: "environment",
+        environmentName: "PwrAgnt",
+        executionTarget: "local",
+        actions: [],
+      });
+      const composer = (thread: NavigationThreadSummary) => (
+        <Composer
+          backends={[backendSummary("codex")]}
+          desktopApi={{ setCodexThreadEnvironment }}
+          disabled={false}
+          skills={[]}
+          thread={thread}
+        />
+      );
+      const { rerender } = render(composer(withEnvironment));
+
+      chooseDropdownOption("Environment", "No environment");
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+
+      // Another thread has no runtime environment, which is not the one the
+      // choice replaced: that must not settle thread-1's choice.
+      rerender(composer({ ...buildEnvironmentThread(), id: "thread-2" }));
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+
+      // Back on thread-1 before the peer's runtime event.
+      rerender(composer(withEnvironment));
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+      expect(environmentChip()).toBeEnabled();
     });
 
     it("stays busy on the running setup's environment for a run it did not start", () => {
@@ -4239,7 +5606,7 @@ describe("Composer", () => {
         />,
       );
 
-      expect(environmentChip()).toHaveTextContent("PwrAgnt");
+      expect(environmentChip()).toHaveAccessibleName("Environment: PwrAgnt");
       expect(environmentChip()).toBeDisabled();
       expect(environmentChip()).toHaveAttribute("aria-busy", "true");
     });
@@ -4288,7 +5655,7 @@ describe("Composer", () => {
       />,
     );
 
-    const runButton = screen.getByRole("button", { name: "Run" });
+    const runButton = runSplitButton();
     expect(runButton).not.toBeDisabled();
 
     await act(async () => {
@@ -4365,7 +5732,7 @@ describe("Composer", () => {
       />,
     );
 
-    const firstRunButton = screen.getByRole("button", { name: "Run" });
+    const firstRunButton = runSplitButton();
     await act(async () => {
       fireEvent.click(firstRunButton);
       await Promise.resolve();
@@ -4382,7 +5749,7 @@ describe("Composer", () => {
       />,
     );
 
-    const secondRunButton = screen.getByRole("button", { name: "Run" });
+    const secondRunButton = runSplitButton();
     expect(secondRunButton).not.toBeDisabled();
     expect(
       secondRunButton.querySelector(".pending-spinner"),
@@ -4455,7 +5822,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent("Test");
+    expect(runSplitButton()).toHaveTextContent("Test");
 
     rerender(
       <Composer
@@ -4467,7 +5834,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent("Dev");
+    expect(runSplitButton()).toHaveTextContent("Dev");
 
     rerender(
       <Composer
@@ -4479,7 +5846,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent("Test");
+    expect(runSplitButton()).toHaveTextContent("Test");
   });
 
   it("persists thread environment command changes without running the action", async () => {
@@ -4555,7 +5922,7 @@ describe("Composer", () => {
     expect(runCodexEnvironmentAction).not.toHaveBeenCalled();
   });
 
-  it("offers Edit environments… above the Environment list for the thread's workspace", () => {
+  it("offers Edit environments… outside the Environment list for the thread's workspace", () => {
     const onEditEnvironments = vi.fn();
     const thread = {
       id: "thread-1",
@@ -4591,22 +5958,15 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /^Environment(?::|$)/ }));
-    const listbox = screen.getByRole("listbox", { name: "Environment" });
-    // A button outside the list, not an option, so choosing it never changes
-    // the selection.
-    expect(within(listbox).queryByText("Edit environments…")).not.toBeInTheDocument();
-    const editEnvironments = screen.getByRole("button", { name: "Edit environments…" });
-    // The menu opens up from the composer footer, so the command sits above
-    // the list, away from the trigger and the pointer.
-    expect(
-      editEnvironments.compareDocumentPosition(listbox) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(listbox.closest(".composer-dropdown")).toHaveClass("composer-dropdown--dense");
-    fireEvent.click(editEnvironments);
+    const menu = openRunSplitMenu();
+    const environments = within(menu).getByRole("group", { name: "Environment" });
+    // A menu item outside the radio group, so choosing it never changes the
+    // selection.
+    expect(within(environments).queryByText("Edit environments…")).not.toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Edit environments…" }));
 
     expect(onEditEnvironments).toHaveBeenCalledWith("/repo/.worktrees/abc/repo");
-    expect(screen.queryByRole("listbox", { name: "Environment" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menu", { name: "Environment and commands" })).not.toBeInTheDocument();
 
     // Environments run on the machine that owns the thread, so a remote
     // execution workspace offers no editor here.
@@ -4623,8 +5983,8 @@ describe("Composer", () => {
         onEditEnvironments={onEditEnvironments}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Environment(?::|$)/ }));
-    expect(screen.queryByRole("button", { name: "Edit environments…" })).not.toBeInTheDocument();
+    expect(within(openRunSplitMenu()).queryByRole("menuitem", { name: "Edit environments…" }))
+      .not.toBeInTheDocument();
   });
 
   it("shows an explicit empty state when a selected environment has no commands", () => {
@@ -4660,11 +6020,9 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toHaveTextContent(
-      "No commands",
-    );
-    expect(screen.getByLabelText(/^Environment command(?::|$)/)).toBeDisabled();
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("PwrAgnt");
+    expect(runSplitButton()).toHaveTextContent("No commands");
+    expect(runSplitButton()).toBeDisabled();
+    expect(runSplitMenuButton()).toHaveAccessibleName("Environment: PwrAgnt");
   });
 
   it("hides thread environment commands when no environment is selected", () => {
@@ -4700,11 +6058,9 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent(
-      "No environment",
-    );
+    expect(runSplitMenuButton()).toHaveAccessibleName("Environment: No environment");
     expect(screen.queryByLabelText(/^Environment command(?::|$)/)).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Run" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Run / })).not.toBeInTheDocument();
   });
 
   it("does not show environment commands on a launchpad", () => {
@@ -4750,7 +6106,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("PwrAgnt");
+    expectLaunchpadEnvironment("PwrAgnt");
     expect(screen.queryByText("Run setup")).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^Environment command(?::|$)/)).not.toBeInTheDocument();
     expect(screen.queryByText("No command")).not.toBeInTheDocument();
@@ -5224,10 +6580,10 @@ describe("Composer", () => {
   });
 
   it("re-arms a cold `#` anchor once the query is short again", async () => {
-    // The escape hatch. A retired anchor is keyed by the query's leading
-    // run, so deleting back past that run yields a different (shorter)
-    // key that was never retired — the same reason parking the caret
-    // right of the `#` re-arms it.
+    // The escape hatch. A retired anchor stays cold only while the query
+    // extends the one that matched nothing, so deleting back past it
+    // re-arms the anchor — the same reason parking the caret right of the
+    // `#` re-arms it.
     const currentThread: NavigationThreadSummary = {
       id: "thread-current",
       title: "Current thread",
@@ -5257,7 +6613,7 @@ describe("Composer", () => {
 
     const textbox = screen.getByRole("textbox", { name: "Reply" });
     // Mistyped past the threshold — the apostrophe means this matches
-    // nothing, so the anchor goes cold on key "bobs bes".
+    // nothing, so the anchor goes cold.
     fireEvent.change(textbox, { target: { value: "Ask #Bobs Best Thrxxx" } });
     await waitFor(() => {
       expect(
@@ -5272,6 +6628,223 @@ describe("Composer", () => {
     });
     expect(
       within(listbox).getByRole("option", { name: /#Bob's Best Thread 3000/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("re-arms a `#` anchor after backspacing out of a typo", async () => {
+    // Operator repro: `#Factory p` listed the thread, `#Factory px` matched
+    // nothing, and backspacing to `#Factory p` must list it again. The
+    // typo shares its first eight characters with the live query.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    const findOption = async () => within(
+      await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+    ).getByRole("option", { name: /#Factory pilot live walkthrough/ });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory px" } });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("listbox", { name: "Threads and pull requests" }),
+      ).not.toBeInTheDocument();
+    });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    expect(await findOption()).toBeInTheDocument();
+  });
+
+  it("keeps an Escaped `#` popover closed while typing on, until the caret leaves", async () => {
+    // Escape names the `#`, not its query: typing ` p` after it must not
+    // bring the popover back, but leaving the reference and returning does.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory p" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listbox()).not.toBeInTheDocument();
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(14, 14));
+    const reopened = await screen.findByRole("listbox", {
+      name: "Threads and pull requests",
+    });
+    expect(
+      within(reopened).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not retire a `#` query as cold just because Escape hid its rows", async () => {
+    // Escape hides the popover, so the picker has no rows. That is not the
+    // query matching nothing: coming back to the reference must list the
+    // thread again rather than finding the `#` gone cold.
+    const currentThread: NavigationThreadSummary = {
+      id: "thread-current",
+      title: "Current thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={currentThread}
+        threads={[currentThread, targetThread]}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" }) as HTMLTextAreaElement;
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.change(textbox, { target: { value: "Fix #Factory pilot" } });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    act(() => textbox.setSelectionRange(2, 2));
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+    act(() => textbox.setSelectionRange(18, 18));
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("drops an Escaped `#` dismissal when the composer switches threads", async () => {
+    const threadOne: NavigationThreadSummary = {
+      id: "thread-one",
+      title: "First thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const threadTwo: NavigationThreadSummary = {
+      id: "thread-two",
+      title: "Second thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const targetThread: NavigationThreadSummary = {
+      id: "01a257b0-079d-7b62-836c-69aa412e0808",
+      title: "Factory pilot live walkthrough",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+    const composer = (thread: NavigationThreadSummary) => (
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+        threads={[threadOne, threadTwo, targetThread]}
+      />
+    );
+    const listbox = () =>
+      screen.queryByRole("listbox", { name: "Threads and pull requests" });
+    const { rerender } = render(composer(threadOne));
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    await screen.findByRole("listbox", { name: "Threads and pull requests" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Reply" }), { key: "Escape" });
+    await waitFor(() => expect(listbox()).not.toBeInTheDocument());
+
+    rerender(composer(threadTwo));
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Fix #Factory" },
+    });
+    expect(
+      within(
+        await screen.findByRole("listbox", { name: "Threads and pull requests" }),
+      ).getByRole("option", { name: /#Factory pilot live walkthrough/ }),
     ).toBeInTheDocument();
   });
 
@@ -5664,6 +7237,87 @@ describe("Composer", () => {
     expect(within(textbox).getByText("#Local reference work").closest("[data-mention-kind]")).toHaveAttribute("data-mention-kind", "thread");
   });
 
+  it("offers a loaded local thread before the same Codex thread on a peer when owner search misses it", async () => {
+    const local: NavigationThreadSummary = {
+      id: "codex-thread", source: "codex", title: "Bound model-visible tool output", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const otherMatch = { ...local, id: "other-match", title: "Bound execution with model feedback" };
+    const unrelated = { ...local, id: "unrelated", title: "Unrelated thread" };
+    const peer = {
+      ...local,
+      federation: {
+        instanceLabel: "Mac / dev",
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "dev", threadId: local.id }),
+      },
+    };
+    const getNavigationQueryPage = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(
+      async (request) => navigationQueryFixture(request, { threads: [otherMatch] }),
+    );
+    const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [peer] }));
+    render(<Composer
+      desktopApi={{ getNavigationQueryPage, jumpSearchRemoteThreads }}
+      skills={[]}
+      thread={{ ...local, id: "parent", title: "Parent thread" }}
+      threads={[local, unrelated, otherMatch]}
+    />);
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    fireEvent.change(textbox, { target: { value: "See #bound model" } });
+    const listbox = await screen.findByRole("listbox", { name: "Threads and pull requests" });
+    await within(listbox).findByText("Other instances");
+    const matches = within(listbox).getAllByRole("option", { name: /Bound model-visible tool output/ });
+    expect(matches).toHaveLength(2);
+    expect(within(matches[1]!).getByLabelText("Runs on Mac / dev")).toBeInTheDocument();
+    expect(within(listbox).getAllByRole("option", { name: /Bound execution with model feedback/ })).toHaveLength(1);
+    expect(within(listbox).queryByRole("option", { name: /Unrelated thread/ })).toBeNull();
+    expect(getNavigationQueryPage).toHaveBeenCalledTimes(2);
+    expect(jumpSearchRemoteThreads).toHaveBeenCalledTimes(1);
+    fireEvent.click(matches[0]!);
+    expect(within(textbox).getByText("#Bound model-visible tool output").closest("[data-mention-kind]"))
+      .toHaveAttribute("data-skill-path", "pwragent://thread/codex-thread?backend=codex");
+  });
+
+  it.each([
+    { key: "Enter", moveSelection: false },
+    { key: "Tab", moveSelection: true },
+  ])("keeps the highlighted thread when owner results reorder the # picker before $key", async ({ key, moveSelection }) => {
+    const first: NavigationThreadSummary = {
+      id: "loaded-first", source: "codex", title: "Bound model notes", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const second = { ...first, id: "loaded-second", title: "Earlier bound model thread" };
+    const ownerMatch = { ...first, id: "owner-match", title: "Bound model" };
+    const selected = moveSelection ? second : first;
+    const ownerReady = createDeferred<void>();
+    const desktopApi: DesktopApi = {
+      getNavigationQueryPage: async (request) => {
+        if (request.query.kind === "search") await ownerReady.promise;
+        return navigationQueryFixture(request, { threads: [ownerMatch, first, second] });
+      },
+    };
+
+    render(<Composer desktopApi={desktopApi} skills={[]} threads={[first, second]}
+      thread={{ ...first, id: "parent", title: "Parent thread" }} />);
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    fireEvent.change(textbox, { target: { value: "See #bound model" } });
+    const picker = await screen.findByRole("listbox", { name: "Threads and pull requests" });
+    const highlighted = within(picker).getByRole("option", { name: new RegExp(selected.title, "i") });
+    if (moveSelection) fireEvent.keyDown(textbox, { key: "ArrowDown" });
+    expect(highlighted).toHaveAttribute("aria-selected", "true");
+
+    await act(async () => ownerReady.resolve());
+    const reordered = within(picker).getAllByRole("option");
+    expect(reordered).toHaveLength(3);
+    expect(reordered[moveSelection ? 2 : 1]).toBe(highlighted);
+    const selectionAfterResponse = highlighted.getAttribute("aria-selected");
+    fireEvent.keyDown(textbox, { key });
+
+    expect(textbox.querySelector('[data-mention-kind="thread"]'))
+      .toHaveAttribute("data-skill-path", `pwragent://thread/${selected.id}?backend=codex`);
+    expect(selectionAfterResponse).toBe("true");
+  });
+
   it("offers matching threads and a precise PR link for a numeric hash query", async () => {
     const earlierPullRequest = {
       provider: "github.com" as const,
@@ -5748,7 +7402,7 @@ describe("Composer", () => {
 
     const chip = await waitFor(() =>
       within(textbox)
-        .getByText("pwrdrvr/PwrAgent#123")
+        .getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#123"))
         .closest("[data-mention-kind]"),
     );
     expect(chip).toHaveAttribute("data-mention-kind", "pull-request");
@@ -5855,7 +7509,7 @@ describe("Composer", () => {
     );
 
     const chip = await waitFor(() =>
-      within(textbox).getByText("pwrdrvr/PwrAgent#13268").closest("[data-mention-kind]"),
+      within(textbox).getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#13268")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveClass("pr-chip--passing");
     expect(chip).not.toHaveClass("pr-chip--unknown");
@@ -5923,7 +7577,7 @@ describe("Composer", () => {
 
     const richInput = screen.getByTestId("composer-tiptap-input");
     const chip = await waitFor(() =>
-      within(richInput).getByText("pwrdrvr/PwrAgent#13268").closest("[data-mention-kind]"),
+      within(richInput).getByText(prChipLabelMatcher("pwrdrvr/PwrAgent#13268")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveClass("pr-chip--failing");
     expect(chip).toHaveClass("pr-chip--draft");
@@ -6102,7 +7756,7 @@ describe("Composer", () => {
 
     const richInput = screen.getByTestId("composer-tiptap-input");
     const chip = await waitFor(() =>
-      within(richInput).getByText("pwrdrvr/platform/PwrAgent#49").closest("[data-mention-kind]"),
+      within(richInput).getByText(prChipLabelMatcher("pwrdrvr/platform/PwrAgent#49")).closest("[data-mention-kind]"),
     );
     expect(chip).toHaveAttribute("data-mention-kind", "pull-request");
     expect(chip).toHaveAttribute("data-skill-path", url);
@@ -6269,6 +7923,7 @@ describe("Composer", () => {
       {
         query: "Remote",
         limit: 8,
+        mentions: {},
       },
       expect.any(Function),
     );
@@ -6345,6 +8000,7 @@ describe("Composer", () => {
         {
           query: "Remote",
           limit: 8,
+          mentions: {},
         },
         expect.any(Function),
       );
@@ -6396,9 +8052,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent(
-      "No environment",
-    );
+    expectLaunchpadEnvironment("No environment");
 
     chooseDropdownOption("Environment", "PwrAgnt");
 
@@ -6410,6 +8064,62 @@ describe("Composer", () => {
       }),
       expect.any(Object),
     );
+  });
+
+  it("offers Edit environments… in a new thread's Environment menu, on its own machine only", async () => {
+    const onEditEnvironments = vi.fn();
+    const launchpad = {
+      directoryKey: "directory:/repo/PwrAgent",
+      directoryKind: "directory" as const,
+      directoryLabel: "PwrAgent",
+      directoryPath: "/repo/PwrAgent",
+      backend: "codex" as const,
+      executionMode: "default" as const,
+      prompt: "",
+      workMode: "local" as const,
+      codexEnvironmentOptions: [
+        {
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/PwrAgent/.codex/environments/environment.toml",
+          actions: [],
+        },
+      ],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const { rerender } = render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        disabled={false}
+        launchpad={launchpad}
+        onUpdateLaunchpad={vi.fn(async () => undefined)}
+        onEditEnvironments={onEditEnvironments}
+        skills={[]}
+      />,
+    );
+
+    openWherePanel();
+    openDropdown("Environment");
+    fireEvent.click(screen.getByRole("button", { name: "Edit environments…" }));
+    await flushReactUpdates();
+    expect(onEditEnvironments).toHaveBeenCalledWith("/repo/PwrAgent");
+
+    // A peer's workspace has its environments edited on that machine.
+    rerender(
+      <Composer
+        backends={[backendSummary("codex")]}
+        disabled={false}
+        launchpad={{ ...launchpad, federationTarget: { scope: "remote", instanceId: "owner" } }}
+        onUpdateLaunchpad={vi.fn(async () => undefined)}
+        onEditEnvironments={onEditEnvironments}
+        skills={[]}
+      />,
+    );
+    openWherePanel();
+    openDropdown("Environment");
+    await flushReactUpdates();
+    expect(screen.queryByRole("button", { name: "Edit environments…" })).not.toBeInTheDocument();
   });
 
   it("does not show launchpad environment commands", () => {
@@ -6472,7 +8182,7 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("Lunch");
+    expectLaunchpadEnvironment("Lunch");
     expect(screen.queryByLabelText(/^Environment command(?::|$)/)).not.toBeInTheDocument();
 
     chooseDropdownOption("Environment", "Dinner");
@@ -6796,6 +8506,43 @@ describe("Composer", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
+  it("renders reported session cost in the context usage card when present", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-acp-cost",
+      title: "ACP cost usage",
+      titleSource: "explicit",
+      source: "acp:kimi",
+      executionMode: "default",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        contextWindow={{
+          totalTokens: 40_000,
+          modelContextWindow: 200_000,
+          remainingTokens: 160_000,
+          usedPercent: 20,
+          remainingPercent: 80,
+          cost: { amount: 0.045, currency: "USD" },
+        }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+      />,
+    );
+
+    const moon = screen.getByRole("img", { name: /Context window/ });
+    fireEvent.mouseEnter(moon);
+
+    const card = screen.getByRole("tooltip");
+    expect(within(card).getByText("Session total")).toBeInTheDocument();
+    expect(within(card).getByText("Cost")).toBeInTheDocument();
+    expect(within(card).getByText("$0.045")).toBeInTheDocument();
+  });
+
   it("live-updates the open context usage card as token usage changes", () => {
     const thread: NavigationThreadSummary = {
       id: "thread-1",
@@ -6861,7 +8608,7 @@ describe("Composer", () => {
       thread={{ id: "invalid-model", source: "claude", title: "Fixture", titleSource: "explicit", model: "gpt-6.1-terra",
         linkedDirectories: [], inbox: { inInbox: false } }} skills={[]} />);
     expect(modelSettingsPill()).toHaveAttribute("data-model", "gpt-6.1-terra");
-    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra");
+    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra (unavailable)");
     openDropdown("Model");
     expect(screen.getByRole("option", { name: "Opus 5.5" })).toHaveAttribute("aria-selected", "false");
   });
@@ -6927,8 +8674,8 @@ describe("Composer", () => {
           { id: "owner-plain", label: "Owner plain", supportsReasoning: false, supportsFast: false },
         ] }), label: "OpenAI", modelDefaults: { model: "owner-default", reasoningEffortsByModel: { "owner-default": "high" } } },
       ]} launchpad={launchpad} providerModelDefaults={{ codex: { model: "viewer-only", reasoningEffortsByModel: {} } }}
-        onUpdateLaunchpad={async (_key, patch) => {
-          onUpdateLaunchpad(patch);
+        onUpdateLaunchpad={async (_key, patch, options) => {
+          onUpdateLaunchpad(patch, options);
           setLaunchpad((current) => applyNavigationLaunchpadProviderSettingsPatch<NavigationLaunchpadDraft>(current, patch));
         }} skills={[]} />;
     }
@@ -6936,11 +8683,16 @@ describe("Composer", () => {
     chooseDropdownOption("Provider", "OpenAI");
     const model = remembered ? "owner-saved" : "owner-default";
     await waitFor(() => expect(modelSettingsPill()).toHaveAttribute("data-model", model));
-    expect(onUpdateLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", model }));
+    expect(onUpdateLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", model }), {
+      stickySettingsChanged: true, owner: { scope: "remote", instanceId: "owner" },
+    });
     if (!remembered) expect(modelSettingsPill()).toHaveAttribute("data-effort", "high");
     chooseDropdownOption("Model", "Owner plain");
     await waitFor(() => expect(modelSettingsPill()).toHaveAttribute("data-model", "owner-plain"));
-    expect(onUpdateLaunchpad).toHaveBeenLastCalledWith(expect.objectContaining({ model: "owner-plain", reasoningEffort: undefined, serviceTier: undefined }));
+    expect(onUpdateLaunchpad).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "owner-plain", reasoningEffort: undefined, serviceTier: undefined }),
+      { stickySettingsChanged: true, explicitModelSelection: true, owner: { scope: "remote", instanceId: "owner" } },
+    );
   });
 
   it("keeps an effort control for a thread whose provider lists efforts but no models", () => {
@@ -7791,11 +9543,11 @@ describe("Composer", () => {
 
     render(<ProviderSwitchHarness />);
 
-    expect(screen.getByLabelText(/^Access mode(?::|$)/)).toHaveValue("full-access");
+    expect(accessTrigger()).toHaveValue("full-access");
     expect(modelSettingsPill()).toHaveAttribute("data-model", "gpt-5.6-luna");
     expect(modelSettingsPill()).toHaveAttribute("data-effort", "high");
     expect(modelSettingsPill()).toHaveAttribute("data-speed", "fast");
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("Codex Environment");
+    expectLaunchpadEnvironment("Codex Environment");
 
     chooseDropdownOption("Model", "GPT-5.6 Sol");
     await waitFor(() => {
@@ -7819,13 +9571,17 @@ describe("Composer", () => {
       imageAttachments: undefined,
       prompt: "",
     });
-    expect(screen.queryByLabelText(/^Access mode(?::|$)/)).not.toBeInTheDocument();
-    expect(screen.getByLabelText(/^Agent mode(?::|$)/)).toHaveValue("yolo");
+    expect(queryAccessTriggers()).toHaveLength(1);
+    expect(accessTrigger()).toHaveValue("yolo");
     expect(modelSettingsPill()).toHaveAttribute("data-model", "grok-4.5-pro");
     expect(modelSettingsPill()).toHaveAttribute("data-effort", "low");
     expect(screen.getByLabelText(/^Service tier(?::|$)/)).toHaveValue("priority");
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("Codex Environment");
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    expectLaunchpadEnvironment("Codex Environment");
+    openWherePanel();
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue(
       "feature/provider-memory",
     );
@@ -7841,12 +9597,16 @@ describe("Composer", () => {
     await waitFor(() => {
       expect(modelSettingsPill()).toHaveAttribute("data-provider", "codex");
     });
-    expect(screen.getByLabelText(/^Access mode(?::|$)/)).toHaveValue("full-access");
+    expect(accessTrigger()).toHaveValue("full-access");
     expect(modelSettingsPill()).toHaveAttribute("data-model", "gpt-5.6-sol");
     expect(modelSettingsPill()).toHaveAttribute("data-effort", "ultra");
     expect(modelSettingsPill()).toHaveAttribute("data-speed", "fast");
-    expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent("Codex Environment");
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    expectLaunchpadEnvironment("Codex Environment");
+    openWherePanel();
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue(
       "feature/provider-memory",
     );
@@ -7857,8 +9617,8 @@ describe("Composer", () => {
       expect(modelSettingsPill()).toHaveAttribute("data-model", "grok-4.5-pro");
       expect(modelSettingsPill()).toHaveAttribute("data-effort", "medium");
       expect(screen.getByLabelText(/^Service tier(?::|$)/)).toHaveValue("standard");
-      expect(screen.getByLabelText(/^Agent mode(?::|$)/)).toHaveValue("yolo");
-      expect(screen.getByLabelText(/^Environment(?::|$)/)).toHaveTextContent(
+      expect(accessTrigger()).toHaveValue("yolo");
+      expect(screen.getByRole("button", { name: /^Environment(?::|$)/ })).toHaveTextContent(
         "Codex Environment",
       );
     });
@@ -7971,7 +9731,11 @@ describe("Composer", () => {
     // aria-readonly alone left a sighted operator with a draft that still
     // looked editable and silently swallowed keystrokes.
     expect(container.querySelector(".composer-tiptap-input")).toHaveClass("is-readonly");
-    expect(screen.getByText(/Message held while checks run/)).toBeInTheDocument();
+    // A status line, with the composer's other status lines above the box;
+    // it once sat inside the box between the draft and the toolbar.
+    const held = screen.getByText(/Preparing to send/);
+    expect(held).toHaveAttribute("role", "status");
+    expect(held.closest(".composer__box")).toBeNull();
     // The pill reports the wait with a spinner at full contrast.
     const pill = container.querySelector(".composer__send-split-pill");
     expect(pill).toHaveClass("is-preparing");
@@ -7981,7 +9745,26 @@ describe("Composer", () => {
     await act(async () => { check.resolve(false); });
     expect(container.querySelector(".composer-tiptap-input")).not.toHaveClass("is-readonly");
     expect(container.querySelector(".composer__send-split-pill")).not.toHaveClass("is-preparing");
-    expect(screen.queryByText(/Message held while checks run/)).toBeNull();
+    expect(screen.queryByText(/Preparing to send/)).toBeNull();
+  });
+
+  // Status lines sit above the input box, never between the draft and the
+  // toolbar. The hidden-skill note once rendered inside the box.
+  it("shows the hidden-skill note as a status line above the input box", () => {
+    const { container } = render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ startTurn: vi.fn() }}
+      skills={[]}
+      thread={{ id: "thread-1", title: "Hidden skill", titleSource: "explicit", source: "codex",
+        executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        codexSkillProfile: { profileId: "lean", profileName: "Lean", hiddenSkills: ["deploy"] } }}
+    />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "$deploy now" } });
+
+    const note = screen.getByText(/\$deploy is hidden/);
+    expect(note).toHaveAttribute("role", "status");
+    expect(note.closest(".composer__box")).toBeNull();
+    expect(container.querySelector(".composer__box .composer__meta")).toBeNull();
   });
 
   describe("dictation review regressions", () => {
@@ -7992,8 +9775,11 @@ describe("Composer", () => {
       let receive: ((event: DictationEvent) => void) | undefined;
       vi.mocked(startDictationCapture).mockReset().mockImplementation(async (abort, onAudio) => {
         signal.current = abort;
-        // Listening needs audio from the microphone, not only an open device.
-        onAudio(new Uint8Array(2));
+        // Listening needs audio from the microphone, not only an open device;
+        // the ready tone waits for that audio to carry signal.
+        for (let batch = 0; batch < READY_TONE_LIVE_BATCHES; batch++) {
+          onAudio(new Uint8Array([LIVE_MICROPHONE_PEAK, 0]));
+        }
         return { finish: finishCapture, playReadyTone };
       });
       const dictation = {
@@ -8034,6 +9820,267 @@ describe("Composer", () => {
       expect(screen.queryByRole("button", { name: /dictat/i })).toBeNull();
       expect(signal.current?.aborted).toBe(true);
       expect(dictation.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    // A dictation failure is an action error: it belongs in the composer's
+    // error rail with a Dismiss, not as a bare red line in the band. The
+    // no-speech notice is information and stays a plain status line.
+    it("reports a dictation failure in the error rail and dismisses it there", async () => {
+      const { dictation, props } = fixture();
+      dictation.start.mockRejectedValueOnce(new Error("Dictation service unavailable"));
+      const { container } = render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+
+      const row = await screen.findByRole("alert", { name: "Dictation failed" });
+      expect(row).toHaveTextContent("Dictation service unavailable");
+      expect(row.closest(".composer-error-rail")).toBeTruthy();
+      // Not even an empty wrapper: the band would still give it a gap.
+      expect(container.querySelector(".composer__dictation-feedback")).toBeNull();
+
+      fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    // A transcript the draft refused (here, during a fork) is held in the
+    // band until the operator adds it to the draft or discards it. Dismissing
+    // the failure in the rail leaves it there, labelled, with its controls.
+    async function holdTranscriptDuringFork() {
+      const { props } = fixture();
+      const copyText = vi.fn(async (_text: string) => {});
+      let finishFork: (value: boolean) => void = () => {};
+      const onCreateSubthread = vi.fn(() => new Promise<boolean>((resolve) => { finishFork = resolve; }));
+      const view = (thread = props.thread) => <Composer
+        {...props}
+        thread={thread}
+        desktopApi={{ ...props.desktopApi, copyText }}
+        onCreateSubthread={onCreateSubthread}
+      />;
+      const { rerender } = render(view());
+      await clickButton("Dictate with OpenAI");
+      await screen.findByRole("button", { name: "Stop dictation" });
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/fork --no-history" } });
+      fireEvent.click(screen.getByRole("button", { name: "Fork" }));
+      await waitFor(() => expect(onCreateSubthread).toHaveBeenCalled());
+      await clickButton("Stop dictation");
+      const error = await screen.findByRole("alert", { name: "Dictation failed" });
+      expect(error).toHaveTextContent(DRAFT_UNAVAILABLE_ERROR);
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("region", { name: "Transcript" })).toHaveTextContent("Final transcript");
+      return {
+        copyText, error, held, props,
+        finishFork: (value: boolean) => act(async () => finishFork(value)),
+        showThread: (thread = props.thread) => rerender(view(thread)),
+      };
+    }
+
+    it("keeps a transcript the draft refused after Dismiss, with Copy and Discard", async () => {
+      const { copyText, error, finishFork } = await holdTranscriptDuringFork();
+      fireEvent.click(within(error).getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(held).toHaveTextContent("Not added to the draft");
+      fireEvent.click(within(held).getByRole("button", { name: "Copy transcript" }));
+      await waitFor(() => expect(copyText).toHaveBeenCalledWith("Final transcript"));
+
+      fireEvent.click(within(held).getByRole("button", { name: "Discard" }));
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("region", { name: /transcript/i })).toBeNull();
+      await finishFork(false);
+    });
+
+    it("takes the failure that held a transcript with it when the transcript is discarded", async () => {
+      const { held, finishFork } = await holdTranscriptDuringFork();
+      fireEvent.click(within(held).getByRole("button", { name: "Discard" }));
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+      await finishFork(false);
+    });
+
+    it("adds a held transcript to the draft once the draft accepts text again", async () => {
+      const { held, finishFork } = await holdTranscriptDuringFork();
+      const add = within(held).getByRole("button", { name: "Add to draft" });
+      // The fork still holds the input read-only.
+      expect(add).toBeDisabled();
+
+      await finishFork(false);
+      await waitFor(() => expect(add).toBeEnabled());
+      fireEvent.click(add);
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+      expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value).toContain("Final transcript");
+    });
+
+    it("keeps a held transcript through the next dictation", async () => {
+      const { finishFork } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      await clickButton("Dictate with OpenAI");
+      await screen.findByRole("button", { name: "Stop dictation" });
+      expect(screen.getByRole("group", { name: "Held transcript" })).toHaveTextContent("Final transcript");
+
+      await clickButton("Stop dictation");
+      await waitFor(() => expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value)
+        .toContain("Final transcript"));
+      expect(screen.getByRole("group", { name: "Held transcript" })).toHaveTextContent("Final transcript");
+    });
+
+    it("keeps a held transcript through a visit to another thread", async () => {
+      const { finishFork, props, showThread } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      showThread({ ...props.thread, id: "dictation-elsewhere" });
+      expect(screen.queryByRole("group", { name: "Held transcript" })).toBeNull();
+
+      showThread();
+      const held = await screen.findByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("region", { name: "Transcript" })).toHaveTextContent("Final transcript");
+    });
+
+    it("offers no Add to draft while the review form replaces the input", async () => {
+      const { finishFork } = await holdTranscriptDuringFork();
+      await finishFork(false);
+      const reply = screen.getByLabelText("Reply");
+      fireEvent.change(reply, { target: { value: "/review" } });
+      await act(async () => { fireEvent.keyDown(reply, { key: "Enter" }); });
+      expect(screen.getByRole("group", { name: "Review target" })).toBeInTheDocument();
+      const held = screen.getByRole("group", { name: "Held transcript" });
+      expect(within(held).getByRole("button", { name: "Add to draft" })).toBeDisabled();
+    });
+
+    it("shows an empty dictation as a status notice, not an error", async () => {
+      const { dictation, props } = fixture();
+      dictation.finish.mockResolvedValueOnce("");
+      render(<Composer {...props} />);
+      await clickButton("Dictate with OpenAI");
+      await clickButton("Stop dictation");
+
+      expect(await screen.findByText(NO_SPEECH_NOTICE)).toHaveAttribute("role", "status");
+      expect(screen.queryByRole("alert", { name: "Dictation failed" })).toBeNull();
+    });
+
+    // What the operator sees of dictation's outcome, across the error rail
+    // and the band's feedback row. The model is the last outcome: a failure
+    // shows in the rail until Dismiss, a new dictation, or a thread switch;
+    // the no-speech notice shows as a status line and never in the rail; the
+    // feedback row is absent unless it has something to show. A failure
+    // repeated after Dismiss is a new failure and shows again. The notice's
+    // own timer is modelled in useComposerDictation.property.test.tsx; no
+    // command here waits long enough to reach it.
+    type DictationOutcomeCommand =
+      | { kind: "fail"; message: string }
+      | { kind: "empty" | "spoken" | "dismiss" | "switch thread" }
+      // Send while listening: the turn goes only with a transcript.
+      | { kind: "send"; result: "spoken" | "empty" | "fail" };
+
+    async function replayDictationOutcomes(commands: DictationOutcomeCommand[]): Promise<void> {
+      const { dictation, props } = fixture();
+      const thread = (id: string) => ({ ...props.thread, id });
+      let threadId = "thread-a";
+      const view = render(<Composer {...props} thread={thread(threadId)} />);
+      let failure: string | undefined;
+      let notice = false;
+      let turns = 0;
+      const dictate = async (result: "fail" | "empty" | "spoken", message?: string) => {
+        if (result === "fail") dictation.start.mockRejectedValueOnce(new Error(message));
+        else dictation.finish.mockResolvedValueOnce(result === "spoken" ? " words" : "");
+        await clickButton("Dictate with OpenAI");
+        if (result !== "fail") {
+          await screen.findByRole("button", { name: "Stop dictation" });
+          await clickButton("Stop dictation");
+        }
+        await screen.findByRole("button", { name: "Dictate with OpenAI" });
+      };
+      try {
+        for (const [step, command] of commands.entries()) {
+          if (command.kind === "fail") {
+            await dictate("fail", command.message);
+            failure = command.message;
+            notice = false;
+          } else if (command.kind === "empty" || command.kind === "spoken") {
+            await dictate(command.kind);
+            failure = undefined;
+            notice = command.kind === "empty";
+          } else if (command.kind === "send") {
+            if (command.result === "fail") dictation.finish.mockRejectedValueOnce(new Error("Transcription failed."));
+            else dictation.finish.mockResolvedValueOnce(command.result === "spoken" ? "Sent words" : "");
+            fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "Draft" } });
+            await clickButton("Dictate with OpenAI");
+            await screen.findByRole("button", { name: "Stop dictation" });
+            await clickButton("Send");
+            await screen.findByRole("button", { name: "Dictate with OpenAI" });
+            failure = command.result === "fail" ? "Transcription failed." : undefined;
+            notice = command.result === "empty";
+            if (command.result === "spoken") turns++;
+            await waitFor(() => expect(props.desktopApi.startTurn).toHaveBeenCalledTimes(turns));
+          } else if (command.kind === "dismiss") {
+            const row = screen.queryByRole("alert", { name: "Dictation failed" });
+            // Dismiss needs a row to click; with none it is not an operator action.
+            if (!row) continue;
+            fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+            failure = undefined;
+          } else {
+            threadId = threadId === "thread-a" ? "thread-b" : "thread-a";
+            view.rerender(<Composer {...props} thread={thread(threadId)} />);
+            failure = undefined;
+            notice = false;
+          }
+          await act(async () => {});
+          const row = screen.queryByRole("alert", { name: "Dictation failed" });
+          expect({
+            step,
+            command,
+            rail: row?.querySelector(".composer__queued-text")?.textContent ?? null,
+            notice: view.container
+              .querySelector(".composer__dictation-feedback [role='status']")?.textContent ?? null,
+            feedbackRow: Boolean(view.container.querySelector(".composer__dictation-feedback")),
+            turns: props.desktopApi.startTurn.mock.calls.length,
+          }).toEqual({
+            step,
+            command,
+            rail: failure ?? null,
+            notice: notice ? NO_SPEECH_NOTICE : null,
+            feedbackRow: notice,
+            turns,
+          });
+        }
+      } finally {
+        view.unmount();
+      }
+    }
+
+    const dictationOutcomeCommand: fc.Arbitrary<DictationOutcomeCommand> = fc.oneof(
+      fc.record({
+        kind: fc.constant("fail" as const),
+        message: fc.constantFrom("Allow microphone access to dictate.", "OpenAI closed the transcription session."),
+      }),
+      fc.record({ kind: fc.constantFrom("empty" as const, "spoken" as const, "dismiss" as const, "switch thread" as const) }),
+      fc.record({ kind: fc.constant("send" as const), result: fc.constantFrom("spoken" as const, "empty" as const, "fail" as const) }),
+    );
+
+    // Shrunk from a feedback row that still rendered, empty, for a failure.
+    it("leaves no feedback row behind a failure shown in the rail", () =>
+      replayDictationOutcomes([{ kind: "fail", message: "Allow microphone access to dictate." }]));
+
+    // The no-speech notice is information; it must never reach the rail.
+    it("keeps the no-speech notice out of the error rail", () =>
+      replayDictationOutcomes([{ kind: "empty" }]));
+
+    // Dismiss records the failure as seen; the same failure again is new.
+    it("shows a failure again after the same failure was dismissed", () =>
+      replayDictationOutcomes([
+        { kind: "fail", message: "Allow microphone access to dictate." },
+        { kind: "dismiss" },
+        { kind: "fail", message: "Allow microphone access to dictate." },
+      ]));
+
+    // A failed transcription after Send keeps the draft and reports the failure.
+    it("reports a transcription failure after Send without sending", () =>
+      replayDictationOutcomes([{ kind: "send", result: "fail" }]));
+
+    it("shows each dictation outcome in its one surface, whatever came before", async () => {
+      await fc.assert(fc.asyncProperty(
+        fc.array(dictationOutcomeCommand, { minLength: 1, maxLength: Number(process.env.MBT_LENGTH ?? 8) }),
+        replayDictationOutcomes,
+      ), { numRuns: 5 });
     });
 
     // Covering the same mounted composer is terminal in every live phase.
@@ -8117,7 +10164,8 @@ describe("Composer", () => {
       await clickButton("Dictate with OpenAI");
       await screen.findByRole("button", { name: "Stop dictation" });
       await clickButton("Send");
-      await screen.findByRole("alert");
+      if (outcome === "an error") await screen.findByRole("alert", { name: "Dictation failed" });
+      else await screen.findByText(NO_SPEECH_NOTICE);
       expect(props.desktopApi.startTurn).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "Reply" })).toHaveTextContent("Existing draft");
     });
@@ -8365,6 +10413,16 @@ describe("Composer", () => {
       fireEvent.scroll(preview);
       append();
       expect(preview.scrollTop).toBe(300);
+    });
+
+    it("labels on-device Apple dictation without OpenAI billing copy", async () => {
+      const { props, dictation } = fixture();
+      dictation.start.mockImplementation(() => new Promise<void>(() => {}));
+      render(<Composer {...props} dictationProvider="apple" />);
+      const button = screen.getByRole("button", { name: "Dictate on-device" });
+      expect(button).toHaveAttribute("data-tooltip", "Dictate on-device · Free, local");
+      fireEvent.click(button);
+      expect(await screen.findByText("Starting on-device dictation and the microphone…")).toBeInTheDocument();
     });
   });
 
@@ -9241,7 +11299,10 @@ describe("Composer", () => {
     await openReviewComposer();
     fireEvent.click(screen.getByRole("button", { name: /Attached PR/ }));
     expect(pullRequestChoices()).toEqual(["#11 Change 11", "#10 Change 10", "#9 Change 9"]);
-    expect(within(pullRequestPicker()).getByText("merged 30m ago")).toBeInTheDocument();
+    // The date phrase sits in its own nowrap span, so match the whole age label.
+    expect(
+      [...pullRequestPicker().querySelectorAll(".review-pr-picker__age")].map((age) => age.textContent),
+    ).toContain("merged 30m ago");
     choosePullRequest(prs[0].url);
     choosePullRequest(prs[2].url);
     expect(checkedPullRequestUrls()).toEqual([prs[2].url, prs[0].url]);
@@ -9721,7 +11782,7 @@ describe("Composer", () => {
           { id: "git", kind: "worktree", label: "git", path: "/repo/git", worktreePath: "/worktrees/git" },
           {
             id: "pwrgit", kind: "local", label: "PwrGit", path: "/worktrees/PwrGit",
-            gitBranch: "feat/runtime-pin", repositoryKey: "github.com/fixture/PwrGit",
+            gitBranch: "feat/runtime-pin",
           },
         ],
         prs: gitRuntimePrs,
@@ -10980,7 +13041,7 @@ describe("Composer", () => {
     expect(chip).toBeDisabled();
   });
 
-  it("runs a review on a picked reviewer without touching the thread's settings", async () => {
+  it.each([false, true])("runs a review on a picked reviewer without changing thread settings (held: %s)", async (held) => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -11019,7 +13080,7 @@ describe("Composer", () => {
       };
     };
 
-    render(
+    const composer = (id: string) => (
       <Composer
         backends={[
           reviewerBackend("codex", "gpt-5.6-sol"),
@@ -11031,11 +13092,15 @@ describe("Composer", () => {
           recordModelSettingsRecent,
           setThreadModelSettings,
           startReview,
+          ...(held ? {
+            readCodexTokenMiserHookConsent: async () => ({ id: "reviewer-consent", status: "needsApproval" as const, hooks: [] }),
+            decideCodexTokenMiserHookConsent: async () => null,
+          } : {}),
         }}
         disabled={false}
         skills={[]}
         thread={{
-          id: "thread-1",
+          id,
           title: "Reviewer override",
           titleSource: "explicit",
           source: "codex",
@@ -11043,8 +13108,11 @@ describe("Composer", () => {
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
+        tokenMiserCaptureEnabled={held}
+        tokenMiserDefaultEnabled={held}
       />
     );
+    const window = render(composer("thread-1"));
 
     fireEvent.change(screen.getByLabelText("Reply"), {
       target: { value: "/review" },
@@ -11053,25 +13121,21 @@ describe("Composer", () => {
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     // Defaults to the thread's own provider — the row reads as inherited.
+    const reviewer = within(reviewTarget);
+    expect(modelSettingsPill("Reviewer model", reviewer))
+      .toHaveAttribute("data-provider", "codex");
+    const inheritedPanel = within(openModelSettings("Reviewer model", reviewer));
+    expect(inheritedPanel.getByText("Using this thread's settings")).toBeInTheDocument();
     expect(
-      within(reviewTarget).getByRole("button", { name: /^Review provider(?::|$)/ })
-    ).toHaveAttribute("data-value", "codex");
-    expect(
-      within(reviewTarget).queryByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      inheritedPanel.queryByRole("button", { name: /Use this thread's settings/ })
     ).not.toBeInTheDocument();
 
-    fireEvent.click(
-      within(reviewTarget).getByRole("button", { name: /^Review provider(?::|$)/ })
-    );
-    fireEvent.click(screen.getByRole("option", { name: "Grok" }));
+    chooseModelSettingsOption("Provider", "Grok", "Reviewer model", reviewer);
 
-    // Diverging surfaces the reset control rather than restyling the chip.
+    // Diverging offers the way back.
     expect(
-      within(reviewTarget).getByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      within(openModelSettings("Reviewer model", reviewer))
+        .getByRole("button", { name: /Use this thread's settings/ })
     ).toBeInTheDocument();
 
     await act(async () => {
@@ -11079,6 +13143,15 @@ describe("Composer", () => {
         within(reviewTarget).getByRole("button", { name: "Start review" })
       );
     });
+    if (held) {
+      await screen.findByRole("group", { name: "Token Miser hook approval" });
+      window.rerender(composer("other-thread"));
+      window.rerender(composer("thread-1"));
+      const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+      expect(startReview).not.toHaveBeenCalled();
+      fireEvent.click(within(card).getByRole("button", { name: "Approve and send" }));
+      await waitFor(() => expect(startReview).toHaveBeenCalledOnce());
+    }
 
     expect(startReview).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -11167,22 +13240,18 @@ describe("Composer", () => {
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     // The chip must name the provider that will run. It used to read
     // "OpenAI" while the panel held Claude, which is not a reviewer option.
-    const provider = within(reviewTarget).getByRole("button", {
-      name: /^Review provider(?::|$)/,
-    });
-    expect(provider).toHaveAttribute("data-value", "codex");
-    expect(provider).toHaveTextContent("OpenAI");
-    expect(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    ).toHaveAttribute("data-value", "gpt-5.6-sol");
+    const pill = modelSettingsPill("Reviewer model", within(reviewTarget));
+    expect(pill).toHaveAttribute("data-provider", "codex");
+    expect(pill).toHaveTextContent("OpenAI");
+    expect(pill).toHaveAttribute("data-model", "gpt-5.6-sol");
     expect(
       within(reviewTarget).getByRole("button", { name: /^Review run mode(?::|$)/ })
     ).toHaveTextContent("PwrAgent Sub Agent");
     // Nothing was picked, so there is nothing to reset.
+    const defaultPanel = within(openModelSettings("Reviewer model", within(reviewTarget)));
+    expect(defaultPanel.getByText("Using the default reviewer")).toBeInTheDocument();
     expect(
-      within(reviewTarget).queryByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      defaultPanel.queryByRole("button", { name: /Use the default reviewer/ })
     ).not.toBeInTheDocument();
 
     await act(async () => {
@@ -11204,7 +13273,7 @@ describe("Composer", () => {
     expect(recordModelSettingsRecent).not.toHaveBeenCalled();
   });
 
-  it("lists reviewer models the way the model chip does: current first, superseded under Other", async () => {
+  it("lists reviewer models the way the model pill does: current first, superseded under Other", async () => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "codex-thread",
@@ -11250,25 +13319,20 @@ describe("Composer", () => {
     fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
-    fireEvent.click(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    );
-    const list = screen.getByRole("listbox", { name: /^Review model/ });
-    expect(composerDropdownOptionLabels(list)).toEqual([
-      "Other",
-      ...CURRENT_CODEX_MODEL_LABELS,
-      "Ternary-Bonsai-27B",
-    ]);
-    expect(within(list).getByRole("group", { name: "PrismML Bonsai (local)" }))
-      .toBeInTheDocument();
+    const reviewer = within(reviewTarget);
+    const panel = openModelSettings("Reviewer model", reviewer);
+    const list = within(panel).getByRole("listbox", { name: "Model" });
+    expect(composerDropdownOptionLabels(list)).toEqual(CURRENT_CODEX_MODEL_LABELS);
+    // A Codex model provider's models sit behind its own rail entry.
+    expect(modelSettingsOptionNames("Provider", "Reviewer model", reviewer))
+      .toContain("PrismML Bonsai (local)");
 
-    fireEvent.click(within(list).getByRole("option", { name: "Other" }));
-    const other = screen.getByRole("listbox", { name: "Review model: Other" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Other" }));
+    const other = within(panel).getByRole("listbox", { name: "Model: Other" });
     expect(composerDropdownOptionLabels(other)).toEqual(SUPERSEDED_CODEX_MODEL_LABELS);
-    fireEvent.click(within(other).getByRole("option", { name: "GPT-5.6-Terra" }));
-    expect(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    ).toHaveAttribute("data-value", "gpt-5.6-terra");
+    chooseModelSettingsOption("Model", "GPT-5.6-Terra", "Reviewer model", reviewer);
+    expect(modelSettingsPill("Reviewer model", reviewer))
+      .toHaveAttribute("data-model", "gpt-5.6-terra");
 
     await act(async () => {
       fireEvent.click(
@@ -11277,6 +13341,85 @@ describe("Composer", () => {
     });
     expect(startReview).toHaveBeenCalledWith(
       expect.objectContaining({ reviewBackend: "codex", model: "gpt-5.6-terra" })
+    );
+  });
+
+  it("checks the reviewer's Codex model provider in the rail the pill names", async () => {
+    const startReview = vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "codex-thread",
+      reviewThreadId: "review-1",
+      turnId: "turn-1",
+    }));
+    const codex = backendSummary("codex", {
+      models: [
+        { id: "gpt-5.6-sol", label: "GPT-5.6-Sol", current: true, supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+        { id: "@bonsai/local-model", label: "Bonsai model", current: true, providerId: "bonsai", providerLabel: "Bonsai", supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+      ],
+    });
+    codex.label = "OpenAI";
+    codex.capabilities = {
+      ...codex.capabilities,
+      startReview: true,
+      reviewRunner: true,
+      reviewRunMode: true,
+      reviewCodexSubAgent: true,
+    };
+
+    render(
+      <Composer
+        backends={[codex]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: async () => ({ recents: [] }),
+          recordModelSettingsRecent: vi.fn(async () => undefined),
+          startReview,
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{
+          id: "codex-thread",
+          title: "Codex thread",
+          titleSource: "explicit",
+          source: "codex",
+          model: "gpt-5.6-sol",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText("Reply"), {
+      target: { value: "/review" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+
+    const reviewer = within(screen.getByRole("group", { name: "Review target" }));
+    const checkedProvider = (): string | undefined => {
+      const rail = within(openModelSettings("Reviewer model", reviewer))
+        .getByRole("listbox", { name: "Provider" });
+      return within(rail).getAllByRole("option")
+        .find((option) => option.getAttribute("aria-selected") === "true")
+        ?.querySelector(".model-settings__option-label")?.textContent ?? undefined;
+    };
+    expect(checkedProvider()).toBe("OpenAI");
+
+    chooseModelSettingsOption("Provider", /^Bonsai/, "Reviewer model", reviewer);
+
+    // The pill names the model provider, and the rail checks the same one.
+    const pill = modelSettingsPill("Reviewer model", reviewer);
+    expect(pill).toHaveTextContent("Bonsai");
+    expect(pill).toHaveAttribute("data-model", "@bonsai/local-model");
+    expect(checkedProvider()).toBe("Bonsai");
+    // Only that provider's models are offered.
+    expect(modelSettingsOptionNames("Model", "Reviewer model", reviewer)).toEqual(["Bonsai model"]);
+
+    await act(async () => {
+      fireEvent.click(reviewer.getByRole("button", { name: "Start review" }));
+    });
+    expect(startReview).toHaveBeenCalledWith(
+      expect.objectContaining({ reviewBackend: "codex", model: "@bonsai/local-model" })
     );
   });
 
@@ -11347,7 +13490,7 @@ describe("Composer", () => {
       pending.shift()?.({ recents: [{ backend: "acp:grok", model: "grok-4" }] });
     });
     expect(
-      screen.getByRole("button", { name: /^Recent reviewer settings(?::|$)/ })
+      within(openModelSettings("Reviewer model")).getByRole("button", { name: "Recent" })
     ).toBeInTheDocument();
 
     // Same component, different owning instance. The remembered combination
@@ -11370,7 +13513,7 @@ describe("Composer", () => {
     openReviewPanel("Reply");
 
     expect(
-      screen.queryByRole("button", { name: /^Recent reviewer settings(?::|$)/ })
+      within(openModelSettings("Reviewer model")).queryByRole("button", { name: "Recent" })
     ).not.toBeInTheDocument();
   });
 
@@ -11427,7 +13570,7 @@ describe("Composer", () => {
     // the row here would accept a reviewer and then drop it.
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     expect(
-      within(reviewTarget).queryByRole("button", { name: /^Review provider(?::|$)/ })
+      queryModelSettingsPill("Reviewer model", within(reviewTarget))
     ).not.toBeInTheDocument();
   });
 
@@ -11461,7 +13604,7 @@ describe("Composer", () => {
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     expect(
-      within(reviewTarget).queryByRole("button", { name: /^Review provider(?::|$)/ })
+      queryModelSettingsPill("Reviewer model", within(reviewTarget))
     ).not.toBeInTheDocument();
   });
 
@@ -12502,6 +14645,81 @@ describe("Composer", () => {
         "Second queued reply",
       );
     });
+  });
+
+  it("enables Retry at the quota deadline while keeping the message held", () => {
+    const draftStore = createComposerDraftStore();
+    const backend = "acp:gemini";
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey(backend, "thread-1"), [{
+      id: "backend-queued:quota", queueEntryId: "quota", text: "Queued Gemini request",
+      imageAttachments: [], fileAttachments: [], manualReleaseRequired: true,
+    }]);
+    const props = {
+      draftStore, disabled: false, skills: [],
+      desktopApi: { onAgentEvent: () => () => undefined },
+      thread: {
+        id: "thread-1", title: "Recipient", titleSource: "explicit", source: backend,
+        linkedDirectories: [], inbox: { inInbox: false },
+      },
+    } satisfies ComponentProps<typeof Composer>;
+    const provider = backendSummary(backend);
+    const { rerender } = render(<Composer {...props} backends={[{ ...provider, quotaHeldUntil: Date.now() + 60_000 }]} />);
+    expect(screen.getByRole("group", { name: "Held queued message" })).toHaveTextContent("Held · try again at");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    rerender(<Composer {...props} backends={[provider]} />);
+    expect(screen.getByRole("group", { name: "Held queued message" })).toHaveTextContent("Held for retry");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it.each([
+    { held: "claude-gpt", session: "claude-sonnet", override: "gemini-flash" },
+    { held: "gemini", session: "gpt-oss", override: undefined },
+  ] as const)("keeps Retry manual when only $held remains exhausted", async ({ held, session, override }) => {
+    const backend = "acp:antigravity";
+    const federationTarget = { scope: "remote", instanceId: "owner" } as const;
+    const releaseQueuedTurn = vi.fn(async () => ({ disposition: "started" as const, turnId: "retry", queueEntryId: "first" }));
+    let publish!: (event: AgentEvent) => void;
+    const props = {
+      disabled: false, skills: [],
+      desktopApi: { releaseQueuedTurn, onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        publish = listener;
+        return () => undefined;
+      } },
+      thread: {
+        id: "thread-1", title: "Recipient", titleSource: "explicit", source: backend,
+        federation: { ref: { backend, threadId: "thread-1", target: federationTarget }, instanceLabel: "Owner", peerStatus: "connected" },
+        linkedDirectories: [], inbox: { inInbox: false }, acpRuntime: { configValues: { model: session } },
+      },
+    } satisfies ComponentProps<typeof Composer>;
+    const until = Date.now() + 60_000;
+    const legacy = { ...backendSummary(backend), quotaHeldUntil: until };
+    const view = render(<Composer {...props} backends={[legacy]} />);
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "first", displayText: "Queued reply",
+      position: 1, status: "held", origin: "manual", model: override,
+    } } }));
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    // Both pools are held, but this entry's deadline is earlier than the aggregate.
+    const earlier = until - 30_000;
+    const pool = held === "gemini" ? "claude-gpt" : "gemini";
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until, [pool]: earlier } }]} />);
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toHaveTextContent(new Date(earlier).toLocaleString([], {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+    }));
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until } }]} />);
+    expect(retry).toBeEnabled();
+    expect(screen.getByText("Held for retry")).toBeInTheDocument();
+    // An unclassified override must take the aggregate even if the session's pool is open.
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "second", displayText: "Unknown pool", position: 2, status: "held", origin: "manual", model: "unknown",
+    } } }));
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    expect(releaseQueuedTurn).not.toHaveBeenCalled();
+    await clickButton("Retry");
+    expect(releaseQueuedTurn).toHaveBeenCalledExactlyOnceWith({ queueEntryId: "first", federationTarget });
   });
 
   it("refreshes an existing queued preview only when the owner replaces input", async () => {
@@ -14728,10 +16946,11 @@ describe("Composer", () => {
         fireEvent.change(reply, { target: { value: text } });
         fireEvent.keyDown(reply, { key: "Enter", metaKey: true });
       };
-      const queue = (status: "queued" | "cancelled") => act(async () => publish({
+      const queue = (status: "queued" | "cancelled" | "started") => act(async () => publish({
         backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
           threadId: "thread-1", queueEntryId: receipt.queueEntryId, origin: "manual", status,
           ...(status === "queued" ? { displayText: "Add a test", position: 1 } : {}),
+          ...(status === "started" ? { turnId: "next-owner-turn" } : {}),
         } },
       }));
       sendSteer("Add a test");
@@ -14739,13 +16958,14 @@ describe("Composer", () => {
       if (timing !== "after receipt") await queue("queued");
       if (timing === "cancelled before receipt") await queue("cancelled");
       await act(async () => acknowledgement.resolve(receipt));
-      expect(onUserRepliedToThread).toHaveBeenCalledTimes(1);
+      expect(onUserRepliedToThread).not.toHaveBeenCalled();
       if (timing === "after receipt") await queue("queued");
       // The owner queue has the only visible row for this accepted steer.
       expect(screen.queryByText("Queued by Grok")).toBeNull();
       if (timing !== "cancelled before receipt") {
         expect(screen.getAllByText("Add a test")).toHaveLength(1);
-        await queue("cancelled");
+        await queue("started");
+        expect(onUserRepliedToThread).toHaveBeenCalledTimes(1);
       }
       expect(draftStore.getQueuedTurns(scope)).toEqual([]);
       expect(screen.queryByText("Add a test")).toBeNull();
@@ -15918,7 +18138,7 @@ describe("Composer", () => {
       if (status === "failed") {
         await waitFor(() => expect(screen.getByText("Could not queue follow-up")).toBeInTheDocument());
         expect(onShowNotice).not.toHaveBeenCalled();
-        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
         expect(startTurn).not.toHaveBeenCalled();
         return;
       }
@@ -15930,7 +18150,7 @@ describe("Composer", () => {
       }));
       expect(steerTurn).toHaveBeenCalledOnce();
       expect(startTurn).not.toHaveBeenCalled();
-      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
       expect(screen.queryByLabelText("Pending steer message")).not.toBeInTheDocument();
       expect(screen.queryByText("Action failed")).not.toBeInTheDocument();
       expect(screen.getByLabelText("Reply")).toHaveValue("");
@@ -16568,7 +18788,7 @@ describe("Composer", () => {
     });
   });
 
-  it("hides Fast controls when the profile prohibits Codex Fast mode", () => {
+  it("explains the disabled Fast bolt when the profile prohibits Codex Fast mode", () => {
     render(
       <Composer
         backends={[
@@ -16602,6 +18822,10 @@ describe("Composer", () => {
 
     expect(modelSettingsPill()).not.toHaveAttribute("data-speed", "fast");
     expect(speedChoices()).toEqual([]);
+    const bolt = within(openModelSettings()).getByRole("button", { name: "Fast" });
+    expect(bolt).toHaveAttribute("aria-disabled", "true");
+    expect(bolt).toHaveAttribute("aria-pressed", "false");
+    expect(bolt).toHaveAttribute("data-tooltip", "Fast mode is off in Settings → Models.");
   });
 
   it("routes slash review to startReview instead of startTurn", async () => {
@@ -19379,9 +21603,8 @@ describe("Composer", () => {
     const textarea = screen.getByLabelText("Reply");
     fireEvent.change(textarea, { target: { value: "/r" } });
 
-    expect(screen.getByRole("listbox", { name: "Commands" })).toHaveClass(
-      "composer__autocomplete"
-    );
+    // The list sits in the popover under the Commands/Prompts tab strip.
+    expect(screen.getByRole("listbox", { name: "Commands" }).closest(".composer__autocomplete")).not.toBeNull();
     fireEvent.click(screen.getByRole("option", { name: /\/review/i }));
     await flushReactUpdates();
 
@@ -20027,7 +22250,11 @@ describe("Composer", () => {
     });
   });
 
-  it("routes alias-matched ACP compact commands through compactThread", async () => {
+  it.each([
+    { alias: "compact", draft: "/summarize", submit: "Send" },
+    { alias: "COMPACT", draft: "/compact", submit: "Enter" },
+    { alias: "/COMPACT", draft: "/compact", submit: "Enter" },
+  ])("routes $draft via $submit to ACP compaction with advertised alias $alias", async ({ alias, draft, submit }) => {
     const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -20050,8 +22277,8 @@ describe("Composer", () => {
         providerCommands={[
           {
             name: "summarize",
-            aliases: ["compact"],
-            description: "Summarize the conversation into a checkpoint.",
+            aliases: [alias],
+            description: "Compact this thread",
             backend: "acp:antigravity",
             scope: "session",
             source: "provider",
@@ -20071,8 +22298,13 @@ describe("Composer", () => {
     );
 
     const textarea = screen.getByLabelText("Reply");
-    fireEvent.change(textarea, { target: { value: "/summarize" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.change(textarea, { target: { value: draft } });
+    if (submit === "Enter") {
+      expect(screen.getByRole("option", { name: /Compact this thread/ })).toBeInTheDocument();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    }
 
     await waitFor(() => {
       expect(compactThread).toHaveBeenCalledWith({
@@ -20081,6 +22313,87 @@ describe("Composer", () => {
       });
     });
     expect(startTurn).not.toHaveBeenCalled();
+  });
+
+  it("rearms a revoked setting after access returns while the selection is clear", () => {
+    const reset = vi.fn();
+    const { rerender } = renderHook(({ available, saved }: { available: boolean; saved: boolean }) =>
+      useAccessReset("thread", {
+        id: "sol", availableAccessPrograms: {
+          cyber: ["standard", "daybreakBlue"], daybreakAvailability: available ? "available" : "enrollmentRequired",
+        },
+      }, saved ? "daybreakBlue" : undefined, reset), { initialProps: { available: false, saved: true } });
+    rerender({ available: false, saved: false });
+    rerender({ available: true, saved: false });
+    // A remote selection and another revocation arrive together.
+    rerender({ available: false, saved: true });
+    expect(reset).toHaveBeenCalledTimes(2);
+  });
+
+  it("limits automatic resets across optimistic clears and rollbacks", () => {
+    const reset = vi.fn();
+    const { rerender } = renderHook((saved: boolean) => useAccessReset("thread", {
+      id: "sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
+    }, saved ? "daybreakBlue" : undefined, reset), { initialProps: true });
+    for (const saved of [false, true, false, true]) rerender(saved);
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["standard", "daybreakBlue"] as const)("holds Send for unconfirmed %s without exposing stale controls", (cyberAccessProgram) => {
+    const onSetThreadModelSettings = vi.fn();
+    const composer = (backend: BackendSummary) => <Composer skills={[]} backends={[backend]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
+    const view = render(composer(backendSummary("codex")));
+    expect(screen.getByText("Loading models…")).toBeInTheDocument();
+    expect(screen.queryByText("Use default settings")).toBeNull();
+    view.rerender(composer(backendSummary("codex", { models: [{
+      id: "sol", current: true, availableAccessPrograms: cyberAccessProgram === "standard"
+        ? undefined : { daybreakAvailability: "default", cyber: ["daybreakBlue"] },
+    }] })));
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.queryByText("Loading models…")).toBeNull();
+    expect(screen.queryByText(/Daybreak|Cyber setting/)).toBeNull();
+    expect(onSetThreadModelSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Use default settings" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("clears a revoked selection once without showing an enrollment prompt", () => {
+    const onSetThreadModelSettings = vi.fn();
+    const view = render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{
+      id: "sol", current: true, availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
+    }] })]} onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "revoked", title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(view.container.innerHTML).not.toMatch(/daybreak|cyber|trusted access/i);
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {
+    const startTurn = vi.fn();
+    const onLockThread = vi.fn(async () => undefined);
+    const readThreadGoal = vi.fn(async () => ({ supported: true, goal: null }));
+    render(<Composer skills={[]} backends={[backendSummary("codex")]} onLockThread={onLockThread}
+      desktopApi={{ startTurn, readThreadGoal, onAgentEvent: () => () => undefined }}
+      thread={{ id: "thread-alias", title: "Alias", titleSource: "explicit", source: "codex",
+        model: "gpt-daybreak-blue-latest", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const textarea = screen.getByLabelText("Reply");
+    fireEvent.change(textarea, { target: { value: "Message" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.change(textarea, { target: { value: "/lock hold" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onLockThread).toHaveBeenCalledWith("hold"));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    readThreadGoal.mockClear();
+    fireEvent.change(textarea, { target: { value: "/goal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
+    await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(screen.getByText("Choose model")).toBeInTheDocument();
   });
 
   it("locks the thread from /lock with the rest of the line as its note", async () => {
@@ -20181,6 +22494,145 @@ describe("Composer", () => {
     await waitFor(() => expect(onLockThread).toHaveBeenCalledWith(""));
     expect(await screen.findByText("Owner Mac is unreachable.")).toBeInTheDocument();
     expect(textarea).toHaveValue("/lock");
+  });
+
+  describe("Enter on immediate slash commands", () => {
+    function renderSlashComposer(providerCommands: ComponentProps<typeof Composer>["providerCommands"] = [{
+      name: "compact", aliases: ["resume-summary"], description: "Compress context",
+      backend: "codex", scope: "backend", source: "provider",
+    }]) {
+      const onShowMcpInventory = vi.fn();
+      const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
+        backend: request.backend, threadId: request.threadId, turnId: "compact-turn",
+      }));
+      const startTurn = vi.fn();
+      render(<Composer
+        desktopApi={{ compactThread, onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        onShowMcpInventory={onShowMcpInventory}
+        providerCommands={providerCommands}
+        skills={[]}
+        thread={{
+          id: "thread-1", title: "Slash commands", titleSource: "explicit", source: "codex",
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />);
+      return { input: screen.getByLabelText("Reply"), onShowMcpInventory, compactThread, startTurn };
+    }
+
+    it("preserves /status and other description-only drafts on Enter", () => {
+      const { input, onShowMcpInventory, compactThread, startTurn } = renderSlashComposer();
+      for (const query of ["/status", "/auth", "/tools", "/list", "/resources", "/templates", "/staged", "/context"]) {
+        fireEvent.change(input, { target: { value: query } });
+        expect(screen.getByRole("listbox", { name: "Commands" })).toBeInTheDocument();
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(onShowMcpInventory).not.toHaveBeenCalled();
+        expect(compactThread).not.toHaveBeenCalled();
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(input).toHaveValue(query);
+      }
+    });
+
+    it.each(["codex", "claude", "acp:antigravity"] as const)(
+      "opens and starts a review with / Enter Enter on %s",
+      async (source) => {
+        const startReview = vi.fn(async (request: StartReviewRequest) => ({
+          backend: request.backend,
+          threadId: request.threadId,
+          reviewThreadId: request.threadId,
+          turnId: "review-turn",
+        }));
+        const directory = {
+          key: "directory:/tmp/PwrAgnt",
+          kind: "directory" as const,
+          label: "PwrAgnt",
+          path: "/tmp/PwrAgnt",
+          branch: "feat/demo",
+          defaultBranch: "main",
+        };
+        const linkedDirectory = {
+          id: "dir-1",
+          kind: "local" as const,
+          label: "PwrAgnt",
+          path: "/tmp/PwrAgnt",
+        };
+        render(
+          <Composer
+            backends={[backendSummary(source)]}
+            desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+            directory={directory}
+            disabled={false}
+            skills={[]}
+            thread={{
+              id: "thread-1",
+              title: "Slash review",
+              titleSource: "explicit",
+              source,
+              executionMode: "default",
+              linkedDirectories: [linkedDirectory],
+              inbox: { inInbox: false },
+            }}
+          />,
+        );
+
+        const input = screen.getByLabelText("Reply");
+        fireEvent.change(input, { target: { value: "/" } });
+        const commands = within(screen.getByRole("listbox", { name: "Commands" }));
+        expect(commands.getByRole("option", { selected: true })).toHaveTextContent("/review");
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(screen.getByRole("button", { name: "Start review" })).toBeInTheDocument();
+        expect(document.activeElement).toHaveAttribute("data-review-target");
+
+        await act(async () => {
+          fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+        });
+        await waitFor(() => expect(startReview).toHaveBeenCalledTimes(1));
+      },
+    );
+
+    it("requires fresh navigation to run a description match after editing the query", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/tools" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.change(input, { target: { value: "/resources" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("runs the explicitly highlighted subcommand even when the draft names its parent", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/mcp" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("prefers a typed alias prefix over an MCP description hit", async () => {
+      const { input, onShowMcpInventory, compactThread } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/ReS" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+      expect(compactThread).toHaveBeenCalledTimes(1);
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+    });
+
+    it("navigates past provider commands with the same displayed name", () => {
+      const { input } = renderSlashComposer(["help", "/help", "helper"].map((name) => ({
+        name, description: `Advertised as ${name}`, backend: "codex", scope: "backend", source: "provider",
+      })));
+      fireEvent.change(input, { target: { value: "/help" } });
+      const commands = within(screen.getByRole("listbox", { name: "Commands" }));
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as /help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input).toHaveValue("/helper ");
+    });
   });
 
   it("opens Codex MCP inventory locally instead of sending a turn", async () => {
@@ -20621,8 +23073,8 @@ describe("Composer", () => {
         } } : {}),
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     const destination = screen.getByRole("combobox", { name: "Destination project" });
     fireEvent.focus(destination);
     await screen.findByRole("option", { name: /Owner demo/ });
@@ -20665,8 +23117,8 @@ describe("Composer", () => {
         inbox: { inInbox: false },
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     const destination = screen.getByRole("combobox", { name: "Destination project" });
     fireEvent.focus(destination);
     await screen.findByRole("option", { name: /Alpha/ });
@@ -20713,8 +23165,8 @@ describe("Composer", () => {
         } } : {}),
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     const destination = screen.getByRole("combobox", { name: "Destination project" });
     fireEvent.focus(destination);
     await screen.findByRole("option", { name: /Demo/ });
@@ -20762,8 +23214,8 @@ describe("Composer", () => {
         inbox: { inInbox: false },
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     // The visible caption labels the field, so clicking it reaches the input.
     const destination = screen.getByRole("combobox", { name: "Destination project" });
     expect(screen.getByText("Destination project", { selector: "label" })).toHaveAttribute("for", destination.id);
@@ -20793,8 +23245,8 @@ describe("Composer", () => {
         },
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     const destination = screen.getByRole("combobox", { name: "Destination project" });
     act(() => destination.focus());
     await waitFor(() => expect(getNavigationQueryPage).toHaveBeenCalled());
@@ -20822,8 +23274,8 @@ describe("Composer", () => {
         },
       }}
     />);
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     fireEvent.focus(screen.getByRole("combobox", { name: "Destination project" }));
     await screen.findByText("Peer unavailable");
     expect(screen.queryByRole("option", { name: /Viewer project/ })).not.toBeInTheDocument();
@@ -20844,9 +23296,9 @@ describe("Composer", () => {
         }}
       />
     );
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    expect(screen.getByRole("menuitem", { name: "Handoff to New Worktree" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Project" }));
+    openWherePanel();
+    expect(screen.getByRole("button", { name: "Handoff to New Worktree" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Project" }));
     expect(screen.getByRole("dialog", { name: "Move to Project" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Move" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Destination project"), { target: { value: "/projects/demo" } });
@@ -20877,10 +23329,10 @@ describe("Composer", () => {
         }}
       />
     );
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    workspaceMode.focus();
-    act(() => workspaceMode.click());
-    const item = screen.getByRole("menuitem", { name: "Move to Project" });
+    const where = screen.getByRole("button", { name: /^Where:/ });
+    where.focus();
+    act(() => where.click());
+    const item = screen.getByRole("button", { name: "Move to Project" });
     item.focus();
     act(() => item.click());
     const dialog = screen.getByRole("dialog", { name: "Move to Project" });
@@ -20903,8 +23355,8 @@ describe("Composer", () => {
 
     pressEscape();
     expect(screen.queryByRole("dialog", { name: "Move to Project" })).not.toBeInTheDocument();
-    // The menu item that opened the dialog is gone; its menu's button is not.
-    expect(document.activeElement).toBe(workspaceMode);
+    // The panel button that opened the dialog is gone; Where's button is not.
+    expect(document.activeElement).toBe(where);
   });
 
   it("shows thread access in the composer and opens workspace handoff", async () => {
@@ -20994,15 +23446,15 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Access mode(?::|$)/)).toHaveValue("default");
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    expect(screen.getByRole("separator")).toBeInTheDocument();
+    expect(accessTrigger()).toHaveValue("default");
+    openWherePanel();
+    expect(screen.getByRole("button", { name: "Handoff to New Worktree" })).toBeInTheDocument();
     fireEvent.pointerDown(screen.getByLabelText("Reply"));
     expect(
-      screen.queryByRole("menuitem", { name: "Handoff to New Worktree" })
+      screen.queryByRole("dialog", { name: "Where this thread runs" })
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
     expect(dialog).toBeInTheDocument();
     expect(dialog.closest(".workspace-handoff-modal")).toBeInTheDocument();
@@ -21024,7 +23476,7 @@ describe("Composer", () => {
       });
     });
 
-    chooseDropdownOption("Access mode", "Full Access");
+    chooseAccessStop("full-access");
 
     await waitFor(() => {
       expect(onSetExecutionMode).toHaveBeenCalledWith("full-access");
@@ -21071,9 +23523,9 @@ describe("Composer", () => {
       />,
     );
 
-    expect(screen.getByLabelText(/^Access mode(?::|$)/)).toHaveValue("default");
+    expect(accessTrigger()).toHaveValue("default");
 
-    chooseDropdownOption("Access mode", "Full Access");
+    chooseAccessStop("full-access");
 
     await waitFor(() => {
       expect(onSetExecutionMode).toHaveBeenCalledWith("full-access");
@@ -21122,8 +23574,8 @@ describe("Composer", () => {
       />
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     fireEvent.click(screen.getByRole("radio", { name: /Handoff to New Branch/ }));
 
     const newBranchInput = screen.getByLabelText("New branch name");
@@ -21145,7 +23597,7 @@ describe("Composer", () => {
     });
   });
 
-  it.each(["codex", "acp:antigravity"] as const)("requires confirmation before switching a %s thread from Default Access to Full Access", async (provider) => {
+  it.each(["codex", "acp:antigravity"] as const)("requires inline confirmation before switching a %s thread from Default Access to Full Access", async (provider) => {
     const onSetExecutionMode = vi.fn(async () => undefined);
     const onDismissFullAccessRiskWarning = vi.fn(async () => undefined);
 
@@ -21185,29 +23637,31 @@ describe("Composer", () => {
       />
     );
 
-    chooseDropdownOption("Access mode", "Full Access");
+    chooseAccessStop("full-access");
 
-    const dialog = screen.getByRole("dialog", { name: "Enable Full Access?" });
-    expect(dialog.closest(".composer")).toBeNull();
-    expect(dialog.closest(".full-access-warning-modal")).not.toBeNull();
-    expect(dialog).toHaveTextContent("network access");
-    expect(dialog).toHaveTextContent("read/write access to almost all files");
-    expect(dialog).toHaveTextContent("supply chain attack");
+    // The confirmation is inline in the picker, not the modal warning, and
+    // the level does not change until Allow.
+    expect(screen.queryByRole("dialog", { name: "Enable Full Access?" })).not.toBeInTheDocument();
+    const panel = openAccessPicker();
+    expect(panel).toHaveTextContent("Full Access. Runs without");
+    expect(panel).toHaveTextContent("network and almost every file");
+    expect(within(panel).getByRole("slider", { name: "Access level" })).toHaveAttribute("aria-valuetext", "Default");
+    expect(accessTrigger()).toHaveValue("default");
     expect(onSetExecutionMode).not.toHaveBeenCalled();
 
-    fireEvent.click(
-      within(dialog).getByLabelText("Do not warn me again on this desktop."),
-    );
-    fireEvent.click(
-      within(dialog).getByRole("button", {
-        name: "I Understand and Accept the Risks",
-      }),
-    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    expect(within(panel).queryByRole("button", { name: "Allow Full Access" })).not.toBeInTheDocument();
+    expect(onSetExecutionMode).not.toHaveBeenCalled();
+
+    chooseAccessStop("full-access");
+    allowAccessStop();
 
     await waitFor(() => {
-      expect(onDismissFullAccessRiskWarning).toHaveBeenCalledTimes(1);
       expect(onSetExecutionMode).toHaveBeenCalledWith("full-access");
     });
+    expect(onSetExecutionMode).toHaveBeenCalledTimes(1);
+    // Allow is the confirmation; it does not dismiss future warnings.
+    expect(onDismissFullAccessRiskWarning).not.toHaveBeenCalled();
   });
 
   it("skips the Full Access warning after it has been dismissed", async () => {
@@ -21249,11 +23703,12 @@ describe("Composer", () => {
       />
     );
 
-    chooseDropdownOption("Access mode", "Full Access");
+    chooseAccessStop("full-access");
 
     expect(
       screen.queryByRole("dialog", { name: "Enable Full Access?" }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Allow Full Access" })).not.toBeInTheDocument();
     await waitFor(() => {
       expect(onSetExecutionMode).toHaveBeenCalledWith("full-access");
     });
@@ -21290,7 +23745,12 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toBeDisabled();
+    // Where still opens to show the directories; only the handoffs wait.
+    const where = openWherePanel();
+    for (const handoff of within(where).getAllByRole("button", { name: /^(Handoff|Move) to / })) {
+      expect(handoff).toBeDisabled();
+    }
+    closeWherePanel();
 
     rerender(
       <Composer
@@ -21303,7 +23763,10 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toBeEnabled();
+    for (const handoff of within(openWherePanel()).getAllByRole("button", { name: /^(Handoff|Move) to / })) {
+      expect(handoff).toBeEnabled();
+    }
+    closeWherePanel();
   });
 
   it.each(["held", "paused", "queued", "submitting"] as const)(
@@ -21333,13 +23796,12 @@ describe("Composer", () => {
         }}
       />);
 
-      const workspaceMode = screen.getByRole("button", { name: "Workspace mode: Local" });
+      fireEvent.click(screen.getByRole("button", { name: "Where: Repo, local checkout" }));
+      const handoff = screen.getByRole("button", { name: "Handoff to New Worktree" });
       if (mayMove) {
-        expect(workspaceMode).toBeEnabled();
-        fireEvent.click(workspaceMode);
-        expect(screen.getByRole("menuitem", { name: "Handoff to New Worktree" })).toBeEnabled();
+        expect(handoff).toBeEnabled();
       } else {
-        expect(workspaceMode).toBeDisabled();
+        expect(handoff).toBeDisabled();
       }
       expect(draftStore.getQueuedTurns(scope)).toHaveLength(1);
     },
@@ -21377,13 +23839,11 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    fireEvent.click(workspaceMode);
-    expect(
-      screen.queryByRole("menuitem", { name: "Handoff to New Worktree" })
-    ).not.toBeInTheDocument();
+    const where = screen.getByRole("button", { name: /^Where:/ });
+    expect(where).toHaveAttribute("data-mode", "local");
+    fireEvent.click(where);
+    expect(screen.getByRole("button", { name: "Handoff to New Worktree" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Move to Project" })).toBeDisabled();
   });
 
   it("does not offer existing thread workspace handoff for non-git Workspaces", () => {
@@ -21456,9 +23916,10 @@ describe("Composer", () => {
       />
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    expect(screen.getByRole("menuitem", { name: "Handoff to New Worktree" })).toBeDisabled();
-    expect(screen.getByRole("menuitem", { name: "Move to Project" })).toBeEnabled();
+    openWherePanel();
+    expect(screen.getByRole("button", { name: "Handoff to New Worktree" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Move to Project" })).toBeEnabled();
+    closeWherePanel();
 
     fireEvent.click(screen.getByRole("button", { name: "VS Code" }));
     expect(openApplication).toHaveBeenCalledWith({
@@ -21467,7 +23928,7 @@ describe("Composer", () => {
       targetPath: projectPath,
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    fireEvent.click(runSplitButton());
     expect(runCodexEnvironmentAction).toHaveBeenCalledWith({
       backend: "codex",
       threadId: "thread-1",
@@ -21518,8 +23979,8 @@ describe("Composer", () => {
       />
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     fireEvent.click(screen.getByRole("radio", { name: /Handoff Current Branch/ }));
 
     const leaveOn = screen.getByLabelText(/^Leave current checkout on(?::|$)/);
@@ -21575,8 +24036,8 @@ describe("Composer", () => {
       />
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     fireEvent.click(screen.getByRole("radio", { name: /Handoff Current Branch/ }));
     const branchButton = screen.getByRole("button", { name: /^Leave current checkout on(?::|$)/ });
     branchButton.focus();
@@ -21638,8 +24099,8 @@ describe("Composer", () => {
       />
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     fireEvent.click(screen.getByRole("radio", { name: /Handoff Current Branch/ }));
     fireEvent.click(
       screen.getByRole("button", { name: /^Leave current checkout on(?::|$)/ })
@@ -21755,14 +24216,17 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeEnabled();
-    expect(workspaceMode).toHaveValue("local");
-    fireEvent.click(workspaceMode);
-    expect(screen.getByRole("option", { name: "Local (main)" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "New worktree" })).toBeInTheDocument();
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const localButton = within(workspaceMode).getByRole("button", { name: "Local (main)" });
+    const worktreeButton = within(workspaceMode).getByRole("button", { name: "New worktree" });
+    expect(localButton).toBeEnabled();
+    expect(localButton).toHaveAttribute("aria-pressed", "true");
+    expect(worktreeButton).toBeEnabled();
+    expect(worktreeButton).toHaveAttribute("aria-pressed", "false");
 
-    fireEvent.click(screen.getByRole("option", { name: "New worktree" }));
+    fireEvent.click(worktreeButton);
 
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith(
@@ -21805,9 +24269,12 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toHaveValue("worktree");
-    expect(workspaceMode).toHaveTextContent("New worktree");
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "worktree");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
   });
 
@@ -21847,7 +24314,11 @@ describe("Composer", () => {
     const input = screen.getByLabelText("New thread");
     fireEvent.change(input, { target: { value: "/review" } });
     await clickButton("Start sub-thread");
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    openWherePanel();
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByRole("group", { name: "Review target" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
@@ -21866,8 +24337,11 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveTextContent("New worktree");
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "worktree");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toHaveAttribute("aria-pressed", "true");
   });
 
   it("locks same-worktree sub-thread launchpads to the shared worktree", () => {
@@ -21900,11 +24374,16 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Same worktree");
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const sameWorktreeButton = within(workspaceMode).getByRole("button", {
+      name: "Same worktree",
+    });
+    expect(sameWorktreeButton).toBeDisabled();
+    expect(
+      within(workspaceMode).queryByRole("button", { name: "New worktree" }),
+    ).not.toBeInTheDocument();
   });
 
   it("does not offer worktree launchpad mode for non-git directories", () => {
@@ -21937,12 +24416,15 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Local");
-    fireEvent.click(workspaceMode);
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "Local" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toBeDisabled();
   });
 
   it("keeps unpublished unborn repositories local and refreshes Git status on hover", async () => {
@@ -21986,19 +24468,21 @@ describe("Composer", () => {
       />
     );
 
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Local");
-    expect(workspaceMode).toHaveAttribute("aria-description", unavailableReason);
-    fireEvent.mouseEnter(workspaceMode.closest(".composer-dropdown")!);
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const worktreeButton = within(workspaceMode).getByRole("button", {
+      name: "New worktree",
+    });
+    expect(worktreeButton).toBeDisabled();
+    expect(worktreeButton).toHaveAttribute("aria-description", unavailableReason);
+    fireEvent.mouseEnter(workspaceMode);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(unavailableReason);
-    fireEvent.pointerEnter(workspaceMode.closest(".composer-dropdown")!);
+    fireEvent.pointerEnter(workspaceMode);
     expect(refreshDirectoryGitStatuses).toHaveBeenCalledExactlyOnceWith({
       directoryKeys: ["directory:/Users/fixture-user/pwrdrvr/UnbornRepo"],
       force: true,
     });
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
   });
 
   it("renders the worktree base branch menu as a branch chooser", () => {
@@ -22038,6 +24522,7 @@ describe("Composer", () => {
       />
     );
 
+    openWherePanel();
     fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
     expect(screen.getByRole("listbox").closest(".composer-dropdown")).toHaveClass(
@@ -22063,7 +24548,7 @@ describe("Composer", () => {
     const bounds = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
-        if (this.classList.contains("composer__setup")) {
+        if (this.classList.contains("composer__launchpad-bar")) {
           return rect(408, 996);
         }
         if (this.classList.contains("branch-picker__menu")) {
@@ -22072,43 +24557,47 @@ describe("Composer", () => {
         return rect(0, 0);
       });
 
-    render(
-      <Composer
-        backends={[backendSummary("codex")]}
-        directory={{
-          key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          kind: "directory",
-          label: "PwrAgent",
-          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          gitStatus: {
-            currentBranch: "main",
-            branches: ["main", "releases/1.0"],
-            syncState: "untracked",
-          },
-        }}
-        launchpad={{
-          directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          directoryKind: "directory",
-          directoryLabel: "PwrAgent",
-          directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          backend: "codex",
-          executionMode: "default",
-          prompt: "",
-          workMode: "worktree",
-          branchName: "main",
-          createdAt: 1,
-          updatedAt: 1,
-        }}
-        skills={[]}
-      />
-    );
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          directory={{
+            key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            kind: "directory",
+            label: "PwrAgent",
+            path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            gitStatus: {
+              currentBranch: "main",
+              branches: ["main", "releases/1.0"],
+              syncState: "untracked",
+            },
+          }}
+          launchpad={{
+            directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            directoryKind: "directory",
+            directoryLabel: "PwrAgent",
+            directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "worktree",
+            branchName: "main",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />
+      );
 
-    fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
+      openWherePanel();
+      fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
-    expect(screen.getByRole("listbox").parentElement).toHaveStyle({
-      transform: "translateX(220px)",
-    });
-    bounds.mockRestore();
+      expect(screen.getByRole("listbox").parentElement).toHaveStyle({
+        transform: "translateX(220px)",
+      });
+    } finally {
+      bounds.mockRestore();
+    }
   });
 
   it("shrinks the launchpad branch menu to fit a narrow settings row", () => {
@@ -22126,7 +24615,7 @@ describe("Composer", () => {
     const bounds = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
-        if (this.classList.contains("composer__setup")) {
+        if (this.classList.contains("composer__launchpad-bar")) {
           return rect(408, 708);
         }
         if (this.classList.contains("branch-picker__menu")) {
@@ -22135,45 +24624,49 @@ describe("Composer", () => {
         return rect(0, 0);
       });
 
-    render(
-      <Composer
-        backends={[backendSummary("codex")]}
-        directory={{
-          key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          kind: "directory",
-          label: "PwrAgent",
-          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          gitStatus: {
-            currentBranch: "main",
-            branches: ["main", "releases/1.0"],
-            syncState: "untracked",
-          },
-        }}
-        launchpad={{
-          directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          directoryKind: "directory",
-          directoryLabel: "PwrAgent",
-          directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          backend: "codex",
-          executionMode: "default",
-          prompt: "",
-          workMode: "worktree",
-          branchName: "main",
-          createdAt: 1,
-          updatedAt: 1,
-        }}
-        skills={[]}
-      />
-    );
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          directory={{
+            key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            kind: "directory",
+            label: "PwrAgent",
+            path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            gitStatus: {
+              currentBranch: "main",
+              branches: ["main", "releases/1.0"],
+              syncState: "untracked",
+            },
+          }}
+          launchpad={{
+            directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            directoryKind: "directory",
+            directoryLabel: "PwrAgent",
+            directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "worktree",
+            branchName: "main",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />
+      );
 
-    fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
+      openWherePanel();
+      fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
-    expect(screen.getByRole("listbox").parentElement).toHaveStyle({
-      maxWidth: "300px",
-      minWidth: "300px",
-      transform: "translateX(80px)",
-    });
-    bounds.mockRestore();
+      expect(screen.getByRole("listbox").parentElement).toHaveStyle({
+        maxWidth: "300px",
+        minWidth: "300px",
+        transform: "translateX(80px)",
+      });
+    } finally {
+      bounds.mockRestore();
+    }
   });
 
   it("shows a sticky toast when worktree branch status is unavailable", async () => {
@@ -22254,10 +24747,12 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("local");
+    openWherePanel();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
     expect(
-      screen.queryByRole("option", { name: "New worktree" }),
-    ).not.toBeInTheDocument();
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toBeDisabled();
     await waitFor(() => {
       expect(onShowNotice).toHaveBeenCalledWith({
         autoDismiss: false,
@@ -22268,6 +24763,127 @@ describe("Composer", () => {
         tone: "warning",
       });
     });
+  });
+
+  // A checkout gone from disk used to raise "Branches unavailable" with Git's
+  // `cannot change to …` line. The notice must name the folder and offer the
+  // way forward instead, and never repeat the raw Git error.
+  // The window provides folder move/locate through context; a caller may pass it.
+  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Locate Folder instead of Git's error (%s)", async (source) => {
+    const onShowNotice = vi.fn();
+    const onMoveProject = vi.fn();
+    const directory: NavigationDirectorySummary = {
+      key: "directory:/repo/lab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/repo/lab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: {
+        syncState: "status-unavailable",
+        directoryMissing: true,
+        statusUnavailableReason: "fatal: cannot change to '/repo/lab': No such file or directory",
+      },
+    };
+    const composer = (
+      <Composer
+        backends={[backendSummary("codex")]}
+        directory={directory}
+        launchpad={{
+          directoryKey: directory.key,
+          directoryKind: "directory",
+          directoryLabel: "PwrSuiteLab",
+          directoryPath: "/repo/lab",
+          backend: "codex",
+          executionMode: "default",
+          prompt: "",
+          workMode: "local",
+          createdAt: 1,
+          updatedAt: 1,
+        }}
+        onMoveProject={source === "prop" ? onMoveProject : undefined}
+        onShowNotice={onShowNotice}
+        skills={[]}
+      />
+    );
+    render(source === "prop" ? composer : (
+      <ProjectFolderActionsContext.Provider value={{ onMoveProject }}>
+        {composer}
+      </ProjectFolderActionsContext.Provider>
+    ));
+
+    await waitFor(() => expect(onShowNotice).toHaveBeenCalled());
+    const notices = onShowNotice.mock.calls.map(([notice]) => notice as AppNoticeToastNotice);
+    expect(notices.some((notice) => notice.title === "Branches unavailable")).toBe(false);
+    expect(JSON.stringify(notices)).not.toContain("cannot change to");
+    const notice = notices.find((candidate) => candidate.title === "Folder not found");
+    expect(notice).toMatchObject({
+      autoDismiss: false,
+      revealOnArrival: true,
+      message: "PwrSuiteLab isn't at /repo/lab anymore.",
+      tone: "warning",
+    });
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Locate Folder…"]);
+    notice?.actions?.[0]?.onClick();
+    expect(onMoveProject).toHaveBeenCalledWith(expect.objectContaining({ key: directory.key, path: "/repo/lab" }));
+  });
+
+  it("tells same-named referenced folders apart and marks a missing one", async () => {
+    const pwrdrvr: NavigationDirectorySummary = {
+      key: "directory:/src/pwrdrvr/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/pwrdrvr/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+    };
+    const github: NavigationDirectorySummary = {
+      key: "directory:/src/github/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/github/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: { syncState: "status-unavailable", directoryMissing: true },
+    };
+    const draftStore = createComposerDraftStore();
+    draftStore.set(buildThreadComposerScopeKey("codex", "thread-same-names"), {
+      ...hydrateComposerDraft(
+        `compare ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: pwrdrvr.path! })}`
+          + ` with ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: github.path! })}`,
+        [],
+        undefined,
+        undefined,
+      ),
+      imageAttachments: [],
+    });
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        directories={[pwrdrvr, github]}
+        draftStore={draftStore}
+        skills={[]}
+        thread={{
+          id: "thread-same-names",
+          title: "Same names",
+          titleSource: "explicit",
+          source: "codex",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />,
+    );
+    await act(async () => undefined);
+    const group = await screen.findByRole("group", { name: "Referenced folders" });
+    const pills = within(group).getAllByRole("button");
+    expect(pills.map((pill) => pill.getAttribute("aria-label"))).toEqual([
+      "PwrSuiteLab pwrdrvr",
+      "PwrSuiteLab github, folder missing",
+    ]);
+    expect(pills.map((pill) => pill.textContent)).toEqual(["PwrSuiteLab pwrdrvr", "PwrSuiteLab github"]);
+    expect(pills[0]).not.toHaveAttribute("data-missing");
+    expect(pills[1]).toHaveAttribute("data-missing");
   });
 
   it("shows recency, current, and in-use metadata in the branch picker and filters by query", () => {
@@ -22313,6 +24929,7 @@ describe("Composer", () => {
       />
     );
 
+    openWherePanel();
     fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
     const inUseOption = screen.getByRole("option", {
@@ -22407,6 +25024,7 @@ describe("Composer", () => {
       />
     );
 
+    openWherePanel();
     fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
     expect(
@@ -22469,6 +25087,7 @@ describe("Composer", () => {
       />
     );
 
+    openWherePanel();
     fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
     const optionNames = screen
@@ -22524,6 +25143,7 @@ describe("Composer", () => {
       />
     );
 
+    openWherePanel();
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
     fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
     expect(screen.queryByRole("option", { name: "HEAD" })).not.toBeInTheDocument();
@@ -22563,8 +25183,8 @@ describe("Composer", () => {
     };
     render(<Composer {...props} />);
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to Local" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to Local" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to Local" });
     const keep = within(dialog).getByRole("radio", { name: /^Keep Local on main/ });
     expect(keep).toHaveAttribute("aria-checked", "true");
@@ -22579,8 +25199,8 @@ describe("Composer", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Handoff to Local" })).toBeNull());
 
     // Today's behavior is still one click away.
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to Local" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to Local" }));
     const again = screen.getByRole("dialog", { name: "Handoff to Local" });
     fireEvent.click(within(again).getByRole("radio", { name: /^Move feature\/handoff to Local/ }));
     fireEvent.click(within(again).getByRole("button", { name: "Handoff" }));
@@ -22620,8 +25240,8 @@ describe("Composer", () => {
       }}
     />);
     const open = () => {
-      fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-      fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to Local" }));
+      openWherePanel();
+      fireEvent.click(screen.getByRole("button", { name: "Handoff to Local" }));
       return screen.getByRole("dialog", { name: "Handoff to Local" });
     };
 
@@ -22649,6 +25269,76 @@ describe("Composer", () => {
     expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "thread-1", worktreePath }));
   });
 
+  it("offers the branches a shared worktree was on before when its branch moves out", async () => {
+    const worktreePath = "/repo/.worktrees/pwragent-feature";
+    const readThreadWorktreeLock = vi.fn(async () => ({ worktreePath, recentBranches: ["fix/other-thread"] }));
+    const onHandoffThreadWorkspace = vi.fn(async () => undefined);
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread", "zeta"] } }}
+      onHandoffThreadWorkspace={onHandoffThreadWorkspace}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    const leaveOn = within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ });
+    expect(leaveOn).toHaveAccessibleName("If another thread still uses this worktree, leave it on: Detached HEAD");
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalled());
+    fireEvent.click(leaveOn);
+    const readOptions = () => within(screen.getByRole("listbox", { name: "If another thread still uses this worktree, leave it on options" }))
+      .getAllByRole("option").map((option) => option.getAttribute("aria-label"));
+    // Detached HEAD, then where this worktree was before, then the rest; never the moving branch.
+    await waitFor(() => expect(readOptions().slice(0, 2)).toEqual(["Detached HEAD", "fix/other-thread"]));
+    const options = readOptions();
+    expect(options).not.toContain("feature/handoff");
+    expect(options).toContain("zeta");
+    fireEvent.click(screen.getByRole("option", { name: "fix/other-thread" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Handoff" }));
+    await waitFor(() => expect(onHandoffThreadWorkspace).toHaveBeenCalledWith(expect.objectContaining({
+      direction: "worktree-to-worktree", strategy: "move-branch", sourcePath: worktreePath, leaveSourceBranch: "fix/other-thread",
+    })));
+  });
+
+  it("offers a worktree created outside PwrAgent its previous branches without a lock prompt", async () => {
+    const worktreePath = "/repo/.worktrees/outside";
+    const readThreadWorktreeLock = vi.fn(async () => ({
+      worktreePath,
+      recentBranches: ["fix/other-thread"],
+      lock: { reason: "worktree-locked" as const, worktreePath, lockReason: "someone else" },
+    }));
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread"] } }}
+      onHandoffThreadWorkspace={vi.fn(async () => undefined)}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree", worktreeOwnership: "external" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ worktreePath })));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ }));
+    await waitFor(() => expect(screen.getByRole("option", { name: "fix/other-thread" })).toBeInTheDocument());
+    // Nothing archives an outside worktree, so its lock is not the operator's question.
+    expect(within(dialog).queryByRole("group", { name: "Git has this worktree locked" })).toBeNull();
+  });
+
   it("hands a Claude worktree thread to a new worktree", async () => {
     const onHandoffThreadWorkspace = vi.fn(async () => undefined);
     render(
@@ -22666,9 +25356,9 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    expect(screen.getByRole("menuitem", { name: "Handoff to Local" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    expect(screen.getByRole("button", { name: "Handoff to Local" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
     expect(within(dialog).getByRole("radio", { name: /^Handoff to Detached HEAD/ })).toHaveAttribute("aria-checked", "true");
     expect(within(dialog).getByText(/current worktree is archived with a checkpoint/)).toBeInTheDocument();
@@ -22711,8 +25401,8 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
     fireEvent.click(within(dialog).getByRole("radio", { name: /^Start Fresh from a Branch/ }));
     // The remote copy of the default branch is picked first.
@@ -22754,8 +25444,8 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
     fireEvent.click(within(dialog).getByRole("radio", { name: /^Start Fresh from a Branch/ }));
     expect(within(dialog).getByLabelText(/^Base branch:/)).toHaveAttribute("data-value", "main");
@@ -22795,8 +25485,8 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to New Worktree" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     fireEvent.click(screen.getByRole("button", { name: "Handoff" }));
 
     expect(await screen.findByText("studio-mac runs an older PwrAgent that cannot make this move. Update PwrAgent on studio-mac. Nothing moved."))
@@ -22827,8 +25517,8 @@ describe("Composer", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to Local" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to Local" }));
     fireEvent.click(screen.getByRole("button", { name: "Handoff" }));
 
     expect(await screen.findByText(/studio-mac runs an older PwrAgent that can only hand off by switching Local’s branch/))
@@ -22910,8 +25600,8 @@ describe("Composer", () => {
       });
     });
 
-    fireEvent.click(screen.getByLabelText(/^Workspace mode(?::|$)/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to Local" }));
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to Local" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to Local" });
     expect(dialog).toBeInTheDocument();
     expect(dialog).toHaveTextContent("Detached HEAD to move");
@@ -23158,6 +25848,7 @@ describe("Composer", () => {
       await screen.findByAltText("wrong-repo-composer.png"),
     ).toBeInTheDocument();
 
+    openWherePanel();
     fireEvent.click(screen.getByRole("button", { name: "Project: PwrSnap" }));
     fireEvent.click(screen.getByRole("option", { name: /PwrGit/ }));
 
@@ -23193,6 +25884,7 @@ describe("Composer", () => {
     fireEvent.change(screen.getByLabelText("New thread"), {
       target: { value: "Submit this newer draft in PwrGit" },
     });
+    openWherePanel();
     fireEvent.click(screen.getByRole("button", { name: "Project: PwrSnap" }));
     fireEvent.click(screen.getByRole("option", { name: /PwrGit/ }));
 
@@ -24999,7 +27691,7 @@ describe("Composer", () => {
           model: "gpt-5.5",
           prompt: "Keep this launchpad while changing settings",
         }),
-        { stickySettingsChanged: true },
+        { stickySettingsChanged: true, explicitModelSelection: true },
       );
     });
   });
@@ -25079,7 +27771,7 @@ describe("Composer", () => {
           reasoningEffort: "high",
           prompt: "keep this prompt",
         }),
-        { stickySettingsChanged: true },
+        { stickySettingsChanged: true, ...(remote ? { owner: { scope: "remote", instanceId: "owner" } } : {}) },
       );
     });
   });
@@ -25168,7 +27860,7 @@ describe("Composer", () => {
       />
     );
 
-    chooseDropdownOption("Agent mode", "Yolo");
+    chooseAccessStop("yolo");
 
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith(
@@ -25215,7 +27907,7 @@ describe("Composer", () => {
       />
     );
 
-    chooseDropdownOption("Agent mode", "Auto Edit");
+    chooseAccessStop("autoEdit");
 
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith(
@@ -25262,7 +27954,7 @@ describe("Composer", () => {
       />
     );
 
-    chooseDropdownOption("Agent mode", "Auto");
+    chooseAccessStop("auto");
 
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith(
@@ -25278,9 +27970,186 @@ describe("Composer", () => {
     });
   });
 
-  it("inserts skill markdown from autocomplete and sends it through startTurn", async () => {
+  describe("skill paste ownership and serialization", () => {
+    const check = { name: "check", path: "/check/SKILL.md" };
+    const releases = ["/p1/SKILL.md", "/p2/SKILL.md"].map((path) => ({ name: "release", path }));
+    function reply(id: string, skills: typeof check[], desktopApi: DesktopApi, ensure: () => void) {
+      return <Composer desktopApi={desktopApi} skills={skills} onEnsureSkillsLoaded={ensure}
+        thread={{ id, title: id, titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }} />;
+    }
+
+    function paste(text: string) {
+      const editor = screen.getByRole("textbox", { name: "Reply" });
+      fireEvent.paste(editor, { clipboardData: {
+        files: [], items: [], types: ["text/plain"],
+        getData: (type: string) => type === "text/plain" ? text : "",
+      } });
+      return editor;
+    }
+
+    it("does not replace another thread's draft when its catalog becomes available", () => {
+      const ensure = vi.fn();
+      const view = render(reply("B", [check], {}, ensure));
+      fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "Keep B" } });
+      view.rerender(reply("A", [], {}, ensure));
+      paste("Use $check now.");
+      expect(ensure).toHaveBeenCalledOnce();
+      view.rerender(reply("B", [check], {}, ensure));
+      expect(screen.getByRole("textbox", { name: "Reply" }).textContent).toBe("Keep B");
+    });
+
+    it.each([
+      { cold: false, text: "See `run $check now`.", paths: [], sent: "See `run $check now`." },
+      { cold: true, text: "Run $check and **bold**.", paths: [check.path], sent: "Run [$check](/check/SKILL.md) and **bold**." },
+      { cold: true, text: "Run $release now.", paths: [], sent: "Run $release now." },
+      {
+        cold: false, text: "Use [$release](/p2/SKILL.md) and $release.", paths: ["/p2/SKILL.md"],
+        sent: "Use [$release](/p2/SKILL.md) and $release.",
+      },
+      {
+        cold: true, text: "Run $check after `try $check first`.", paths: [check.path],
+        sent: "Run [$check](/check/SKILL.md) after `try $check first`.",
+      },
+      ...[false, true].map((cold) => ({
+        cold, text: "[@test](/test.txt) $check now.", paths: ["/test.txt", check.path],
+        sent: "[@test](/test.txt) [$check](/check/SKILL.md) now.",
+      })),
+    ])("preserves references in $text (cold $cold)", async ({ cold, text, paths, sent }) => {
+      const startTurn = vi.fn(async () => ({
+        backend: "codex" as const, threadId: "A", turnId: "turn-1",
+      }));
+      const desktopApi = { onAgentEvent: () => () => undefined, startTurn };
+      const skills = [check, ...releases];
+      const ensure = vi.fn();
+      const view = render(reply("A", cold ? [] : skills, desktopApi, ensure));
+      const editor = paste(text);
+      if (cold) {
+        expect(ensure).toHaveBeenCalledOnce();
+        view.rerender(reply("A", skills, desktopApi, ensure));
+      }
+      expect([...editor.querySelectorAll("[data-skill-path]")].map((chip) => chip.getAttribute("data-skill-path")))
+        .toEqual(paths);
+      await clickButton("Send");
+      await waitFor(() => expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+        input: expect.arrayContaining([{ type: "text", text: sent }]),
+      })));
+    });
+  });
+
+  it.each(["unchanged", "edited", "selected"])("loads a cold catalog once and only restores an intact paste (%s)", async (state) => {
+    const thread: NavigationThreadSummary = {
+      id: "paste-cold", title: "Skill paste", titleSource: "explicit", source: "codex",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const pending = Promise.withResolvers<Awaited<ReturnType<NonNullable<DesktopApi["listSkills"]>>>>();
+    const listSkills = vi.fn(() => pending.promise);
+    const desktopApi = { listSkills };
+    function Reply() {
+      const catalog = useThreadSkills({ desktopApi, thread });
+      return <Composer thread={thread} skills={catalog.skills} skillCatalogTargetKey={catalog.skillCatalogTargetKey}
+        onEnsureSkillsLoaded={catalog.ensureLoaded} skillLoading={catalog.loading} />;
+    }
+    render(<Reply />);
+    const editor = screen.getByRole("textbox", { name: "Reply" });
+    expect(listSkills).not.toHaveBeenCalled();
+    fireEvent.paste(editor, { clipboardData: {
+      files: [], items: [], types: ["text/plain"],
+      getData: (type: string) => type === "text/plain" ? "Run $check and $check." : "",
+    } });
+    expect(listSkills).toHaveBeenCalledTimes(1);
+    if (state === "edited") fireEvent.change(editor, { target: { value: "Just $check." } });
+    const tiptap = (editor as HTMLElement & { editor: Editor }).editor;
+    if (state === "selected") {
+      const from = 1 + "Run $check ".length;
+      act(() => { tiptap.commands.setTextSelection({ from, to: from + 3 }); });
+    }
+    await act(async () => {
+      pending.resolve({ backend: "codex", fetchedAt: 1, data: [{
+        skills: [{ name: "check", path: "/check/SKILL.md" }],
+      }] });
+    });
+    expect(editor.textContent).toBe(state === "edited" ? "Just $check." : "Run $check and $check.");
+    expect(editor.querySelectorAll("[data-skill-path]")).toHaveLength(state === "edited" ? 0 : 2);
+    if (state === "selected") {
+      const { doc, selection } = tiptap.state;
+      expect(doc.textBetween(selection.from, selection.to)).toBe("and");
+    }
+    expect(listSkills).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["plain text", "transcript HTML"])("restores exact skill chips from %s and sends their catalog paths", async (format) => {
+    const skills = ["pwragent-scaling-audit", "model-based-bug-hunt"].map((name) => ({
+      name, path: `/repo/.agents/skills/${name}/SKILL.md`,
+    }));
+    const startTurn = vi.fn(async () => ({
+      backend: "codex" as const, threadId: "thread-1", turnId: "turn-1",
+    }));
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        skills={skills}
+        thread={{
+          id: "thread-1", title: "Skill paste", titleSource: "explicit", source: "codex",
+          linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    const sentence = (labels: string[]) => `Use ${labels[0]} and ${labels[1]} to find and fix issues`;
+    const plain = sentence(skills.map(({ name }) => `$${name}`));
+    const html = format === "transcript HTML"
+      ? sentence(skills.map(({ name }) =>
+        `<span data-skill-chip=""><span class="skill-chip__label">$${name}</span></span>`))
+      : "";
+    const editor = screen.getByRole("textbox", { name: "Reply" });
+    fireEvent.paste(editor, { clipboardData: {
+      files: [], items: [], types: html ? ["text/plain", "text/html"] : ["text/plain"],
+      getData: (type: string) => type === "text/plain" ? plain : type === "text/html" ? html : "",
+    } });
+    expect(editor.textContent).toBe(plain);
+    expect([...editor.querySelectorAll("[data-skill-path]")].map((chip) => chip.getAttribute("data-skill-path")))
+      .toEqual(skills.map(({ path }) => path));
+    await clickButton("Send");
+    await waitFor(() => expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: sentence(skills.map(({ name, path }) => `[$${name}](${path})`)) }],
+    })));
+  });
+
+  it("sends catalog-ordered Markdown for a bare skill exposed in another skill's path", async () => {
     const startTurn = vi.fn(async () => ({
       backend: "codex" as const,
+      threadId: "thread-1",
+      turnId: "turn-1",
+    }));
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        skills={[
+          { name: "one task", path: "/dir $two !" },
+          { name: "two", path: "/two" },
+        ]}
+        thread={{
+          id: "thread-1",
+          title: "Skill hydration",
+          titleSource: "explicit",
+          source: "codex",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "$one task and $two" } });
+    await clickButton("Send");
+    await waitFor(() => expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: "[$one task](/dir [$two](/two) !) and [$two](/two)" }],
+    })));
+  });
+
+  it.each(["codex", "acp:grok"] as const)("inserts skill markdown from autocomplete and sends it through %s startTurn", async (backend) => {
+    const path = backend === "acp:grok" ? "/repo/.grok/skills/frontend-design/SKILL.md" : "/repo/.codex/skills/frontend-design/SKILL.md";
+    const startTurn = vi.fn(async () => ({
+      backend,
       threadId: "thread-1",
       turnId: "turn-1",
     }));
@@ -25295,15 +28164,15 @@ describe("Composer", () => {
           {
             name: "frontend-design",
             description: "Design and verify renderer UI work.",
-            path: "/Users/fixture-user/.codex/skills/frontend-design/SKILL.md",
+            path,
             enabled: true,
           },
         ]}
         thread={{
           id: "thread-1",
-          title: "Build Codex client",
+          title: "Build client",
           titleSource: "explicit",
-          source: "codex",
+          source: backend,
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
@@ -25325,12 +28194,12 @@ describe("Composer", () => {
 
     await waitFor(() => {
       expect(startTurn).toHaveBeenCalledWith({
-        backend: "codex",
+        backend,
         threadId: "thread-1",
         input: [
           {
             type: "text",
-            text: "Use [$frontend-design](/Users/fixture-user/.codex/skills/frontend-design/SKILL.md)",
+            text: `Use [$frontend-design](${path})`,
           },
         ],
       });
@@ -25791,8 +28660,47 @@ describe("Composer", () => {
     );
   });
 
-  it("cycles durable draft recovery candidates like shell history", async () => {
+  it.each([
+    { name: "a later steer without an item timestamp", repeated: false, file: false },
+    { name: "the newest occurrence of a repeated sent prompt", repeated: true, file: false },
+    { name: "one rich snapshot for a prompt with an appended file", repeated: true, file: true },
+  ])("recalls $name in transcript order", async ({ repeated, file }) => {
     const draftStore = createComposerDraftStore();
+    const scopeKey = buildThreadComposerScopeKey("codex", "thread-1");
+    const fileAttachment = { id: "notes", path: "/repo/notes.md", label: "notes.md" };
+    const text = "Read this";
+    const echo = file ? "Read this\n\n[@notes.md](/repo/notes.md)" : text;
+    draftStore.listRecoveryCandidates = vi.fn(async () => repeated ? [{
+      scopeKey, scopeKind: "thread" as const, status: "sent" as const, text,
+      imageAttachments: [], skillTokens: [], fileAttachments: file ? [fileAttachment] : [],
+      createdAt: 100, updatedAt: 100, contentHash: "sent", charCount: text.length,
+    }] : []);
+    render(<Composer
+      desktopApi={{ onAgentEvent: () => () => undefined, startTurn: vi.fn() }}
+      draftStore={draftStore}
+      disabled={false}
+      readTranscriptEntries={() => [
+        ...(repeated ? [{
+          type: "message" as const, role: "user" as const, id: "old", text: echo, createdAt: 100,
+        }] : []),
+        { type: "message", role: "user", id: "earlier", text: "Earlier", createdAt: 200, turn: { id: "turn", startedAt: 50 } },
+        { type: "message", role: "user", id: "latest", text: echo, ...(repeated ? { createdAt: 300 } : {}),
+          turn: { id: "turn", startedAt: 50 } },
+      ]}
+      skills={[]}
+      thread={{ id: "thread-1", title: "Thread", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }}
+    />);
+    const input = screen.getByLabelText("Reply");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue(text));
+    if (file) expect(draftStore.get(scopeKey)?.fileAttachments).toEqual([fileAttachment]);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue("Earlier"));
+  });
+
+  it("cycles durable draft recovery without rewriting the oldest draft on ArrowUp repeat", async () => {
+    const draftStore = createComposerDraftStore();
+    const writeDraft = vi.spyOn(draftStore, "set");
     const recoveredImageAttachment = {
       id: "image-1",
       name: "diagram.png",
@@ -25806,14 +28714,14 @@ describe("Composer", () => {
         scopeKind: "thread",
         backend: "codex",
         threadId: "thread-1",
-        text: "Recovered unsent draft",
+        text: "Recovered parked draft",
         skillTokens: [],
         imageAttachments: [recoveredImageAttachment],
-        status: "unsent",
+        status: "abandoned",
         createdAt: 1,
         updatedAt: 3,
         contentHash: "h1",
-        charCount: "Recovered unsent draft".length,
+        charCount: "Recovered parked draft".length,
       },
       {
         scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
@@ -25856,7 +28764,7 @@ describe("Composer", () => {
     fireEvent.keyDown(input, { key: "ArrowUp" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
     expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
@@ -25873,10 +28781,15 @@ describe("Composer", () => {
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
 
+    const writesAtOldest = writeDraft.mock.calls.length;
+    fireEvent.keyDown(input, { key: "ArrowUp", repeat: true });
+    await flushReactUpdates();
+    expect(writeDraft).toHaveBeenCalledTimes(writesAtOldest);
+
     fireEvent.keyDown(input, { key: "ArrowDown" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
 
@@ -25951,7 +28864,7 @@ describe("Composer", () => {
     expect(input).toHaveValue("New user draft");
   });
 
-  it("falls back to global recovery candidates from a blank composer", async () => {
+  async function expectBlankComposerToIgnoreForeignHistory(status: "abandoned" | "sent") {
     const draftStore = createComposerDraftStore();
     const globalCandidate: ComposerDraftRecoveryCandidate = {
       scopeKey: buildThreadComposerScopeKey("codex", "other-thread"),
@@ -25961,7 +28874,7 @@ describe("Composer", () => {
       text: "Recovered draft from another composer",
       skillTokens: [],
       imageAttachments: [],
-      status: "abandoned",
+      status,
       createdAt: 1,
       updatedAt: 2,
       contentHash: "h-global",
@@ -25972,7 +28885,7 @@ describe("Composer", () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([globalCandidate]);
 
-    render(
+    const view = render(
       <Composer
         desktopApi={{
           onAgentEvent: () => () => undefined,
@@ -25992,29 +28905,65 @@ describe("Composer", () => {
       />
     );
 
-    const input = screen.getByLabelText("Reply");
-    fireEvent.keyDown(input, { key: "ArrowUp" });
+    try {
+      const input = screen.getByLabelText("Reply");
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      await flushReactUpdates();
+      expect(input).toHaveValue("");
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledOnce();
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
+        expect.objectContaining({
+          includeSent: true,
+          scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
+        }),
+      );
+    } finally {
+      view.unmount();
+    }
+  }
 
-    await waitFor(() => {
-      expect(input).toHaveValue("Recovered draft from another composer");
-    });
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        includeSent: true,
-        scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
-      }),
-    );
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      2,
-      {
-        includeSent: true,
-        limit: 20,
-      },
-    );
+  it("keeps a blank reply empty when the only parked draft is from another thread", async () => {
+    await expectBlankComposerToIgnoreForeignHistory("abandoned");
   });
 
-  it("recovers a meaningful unsent draft after the user deletes it", async () => {
+  it("only recalls messages from the active composer's scope", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("abandoned" as const, "sent" as const),
+      expectBlankComposerToIgnoreForeignHistory,
+    ), { numRuns: 5 });
+  });
+
+  it("restores a verified Windows launchpad alias as a live draft", async () => {
+    const draftStore = createComposerDraftStore();
+    const alias = "directory:c:/repo";
+    const directoryKey = "directory:C:/Repo";
+    const text = "Draft from the saved checkout";
+    draftStore.listRecoveryCandidates = vi.fn(async () => [{
+      scopeKey: `launchpad:${alias}`, scopeKind: "launchpad" as const, directoryKey: alias,
+      status: "unsent" as const, text, imageAttachments: [], skillTokens: [],
+      createdAt: 1, updatedAt: 2, contentHash: "draft", charCount: text.length,
+    }]);
+    render(<Composer
+      desktopApi={{ platform: "win32" }}
+      disabled={false}
+      draftStore={draftStore}
+      skills={[]}
+      launchpad={{
+        directoryKey, directoryKind: "directory", directoryLabel: "Repo",
+        backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+      }}
+    />);
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(input).toHaveValue(text));
+    expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(expect.objectContaining({
+      scopeKey: `launchpad:${directoryKey}`, includeUnsent: false, includeLiveDraftAliases: true, directoryKey,
+    }));
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input).toHaveValue(text);
+  });
+
+  it("recovers a short unsent draft after the user deletes it", async () => {
     const draftStore = createComposerDraftStore();
     const recoveryCandidates: ComposerDraftRecoveryCandidate[] = [];
     draftStore.recordHistory = vi.fn((scopeKey, snapshot, status) => {
@@ -26035,10 +28984,7 @@ describe("Composer", () => {
       });
     });
     draftStore.listRecoveryCandidates = vi.fn(async () => recoveryCandidates);
-    const deletedDraft =
-      "This is a long unsent draft that the user accidentally deleted. " +
-      "It has enough detail to be worth recovering from ArrowUp history " +
-      "instead of disappearing when the composer becomes empty.";
+    const deletedDraft = "how about now";
 
     render(
       <Composer
@@ -26908,7 +29854,7 @@ describe("Composer", () => {
     expect(textbox).toHaveValue("");
   });
 
-  it("leaves an unknown pasted thread-shaped id as plain text", async () => {
+  it.each(["019f0000-0000-7000-8000-000000000000", "codex:latest"])("leaves an unknown pasted thread-shaped id as plain text (%s)", async (unknownId) => {
     const currentThread: NavigationThreadSummary = {
       id: "thread-1",
       title: "Current thread",
@@ -26931,7 +29877,6 @@ describe("Composer", () => {
       </ThreadLinkProvider>,
     );
 
-    const unknownId = "019f0000-0000-7000-8000-000000000000";
     fireEvent.paste(screen.getByLabelText("Reply"), {
       clipboardData: {
         files: [],
@@ -26986,6 +29931,42 @@ describe("Composer", () => {
         input: [{ type: "text", text: "Ship it" }],
       });
     });
+  });
+
+  it("keeps a quota-held reply in Attention until the operator's retry reaches the provider", async () => {
+    const onUserRepliedToThread = vi.fn();
+    const backend = "acp:gemini" as const;
+    const startTurn = vi.fn(async () => ({
+      backend, threadId: "quota-attention", turnId: "quota-queue", queueStatus: "queued" as const, queueEntryId: "quota-queue",
+    }));
+    const thread = {
+      id: "quota-attention", title: "Quota held", titleSource: "explicit" as const, source: backend,
+      linkedDirectories: [], inbox: { inInbox: true, reason: "updated-since-seen" as const },
+    };
+    let publish!: (event: AgentEvent) => void;
+    const props = {
+      desktopApi: {
+        startTurn,
+        releaseQueuedTurn: vi.fn(async () => ({ disposition: "started" as const, turnId: "turn-retry", queueEntryId: "quota-queue" })),
+        onAgentEvent: (listener: (event: AgentEvent) => void) => { publish = listener; return () => undefined; },
+      },
+      onUserRepliedToThread, thread, disabled: false, skills: [],
+    };
+    const view = render(<Composer {...props} backends={[{ ...backendSummary(backend), quotaHeldUntil: Date.now() + 60_000 }]} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Ship it" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    expect(await screen.findByText("Ship it")).toBeInTheDocument();
+    expect(startTurn).toHaveBeenCalled();
+    expect(onUserRepliedToThread).not.toHaveBeenCalled();
+    await act(async () => publish({ backend, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: thread.id, queueEntryId: "quota-queue", status: "held", origin: "manual", position: 1,
+    } } }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    view.rerender(<Composer {...props} backends={[backendSummary(backend)]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled());
+    await clickButton("Retry");
+    expect(props.desktopApi.releaseQueuedTurn).toHaveBeenCalledExactlyOnceWith({ queueEntryId: "quota-queue" });
+    expect(onUserRepliedToThread).toHaveBeenCalledExactlyOnceWith(thread);
   });
 
   it("reports the reply so the Attention lens can clear unread", async () => {
@@ -27929,7 +30910,10 @@ describe("Composer", () => {
     });
   });
 
-  it("attaches a dropped non-image file as a path-only reference and appends it to the sent text", async () => {
+  it.each([
+    { name: "notes.txt", mimeType: "text/plain", label: "notes.txt" },
+    { name: "clip.wav", mimeType: "audio/wav", label: "clip.wav · File reference (audio input unavailable)" },
+  ])("labels a dropped $name and sends it as a file reference without native model support", async ({ name, mimeType, label }) => {
     (window as unknown as { __pwragentHomeDir?: string }).__pwragentHomeDir =
       "/Users/fixture-user";
     try {
@@ -27938,7 +30922,7 @@ describe("Composer", () => {
         threadId: "thread-1",
         turnId: "turn-1",
       }));
-      const notesFile = new File(["notes"], "notes.txt", { type: "text/plain" });
+      const file = new File(["fixture"], name, { type: mimeType });
 
       render(
         <Composer
@@ -27966,12 +30950,12 @@ describe("Composer", () => {
         dataTransfer: {
           files: [],
           items: [
-            { kind: "file", type: "text/plain", getAsFile: () => notesFile },
+            { kind: "file", type: mimeType, getAsFile: () => file },
           ],
         },
       });
 
-      expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+      expect(await screen.findByText(label)).toBeInTheDocument();
       expect(normalizeImageFile).not.toHaveBeenCalled();
 
       await clickButton("Send");
@@ -27982,12 +30966,12 @@ describe("Composer", () => {
             input: [
               {
                 type: "text",
-                text: "Look at this\n\n[@notes.txt](~/notes/notes.txt)",
+                text: `Look at this\n\n[@${name}](~/notes/${name})`,
               },
               {
                 type: "localFile",
-                name: "notes.txt",
-                path: "/Users/fixture-user/notes/notes.txt",
+                name,
+                path: `/Users/fixture-user/notes/${name}`,
               },
             ],
           })
@@ -27995,7 +30979,7 @@ describe("Composer", () => {
       });
       // The submitted draft clears, and the file pill clears with it.
       await waitFor(() =>
-        expect(screen.queryByText("notes.txt")).not.toBeInTheDocument()
+        expect(screen.queryByText(label)).not.toBeInTheDocument()
       );
     } finally {
       delete (window as unknown as { __pwragentHomeDir?: string })
@@ -29781,7 +32765,7 @@ describe("Composer", () => {
     expect(onPendingStatusChange).not.toHaveBeenCalledWith(undefined);
   });
 
-  it("sends Codex turns with plan collaboration mode when plan mode is enabled", async () => {
+  it("sends one Codex turn in plan collaboration mode, then turns Plan off", async () => {
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -29891,7 +32875,10 @@ describe("Composer", () => {
     await clickButton("Send");
     await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
     expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
-      backend: "claude", threadId: "thread-1", collaborationMode: expect.objectContaining({ mode: "plan" }),
+      backend: "claude",
+      threadId: "thread-1",
+      input: [{ type: "text", text: "Plan this change" }],
+      collaborationMode: expect.objectContaining({ mode: "plan" }),
     }));
     await waitFor(() => expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "false"));
     rerender(
@@ -29904,6 +32891,157 @@ describe("Composer", () => {
       />,
     );
     expect(screen.queryByLabelText("Plan mode")).toBeNull();
+  });
+
+  it("keeps Plan with the thread it was turned on in when the composer moves to another", async () => {
+    // One composer serves every thread it moves between; Plan turned on in
+    // thread 1 must not plan thread 2's next turn.
+    const startTurn = vi.fn().mockResolvedValue({ backend: "codex", threadId: "thread-2", turnId: "turn-1" });
+    const thread = (id: string) => ({
+      id, title: id, titleSource: "explicit" as const,
+      source: "codex" as const, executionMode: "default" as const,
+      linkedDirectories: [], inbox: { inInbox: false },
+    });
+    const composer = (id: string) => (
+      <Composer
+        backends={[backendSummary("codex")]}
+        desktopApi={{ onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        skills={[]}
+        thread={thread(id)}
+      />
+    );
+    const { rerender } = render(composer("thread-1"));
+    fireEvent.click(screen.getByLabelText("Plan mode"));
+    expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "true");
+
+    rerender(composer("thread-2"));
+    expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Just do it" } });
+    await clickButton("Send");
+    await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+    expect(startTurn.mock.calls[0]![0].collaborationMode).toBeUndefined();
+
+    rerender(composer("thread-1"));
+    expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "true");
+
+    // Each thread keeps its own Plan: turning it on in thread 2 leaves thread 1's on.
+    rerender(composer("thread-2"));
+    fireEvent.click(screen.getByLabelText("Plan mode"));
+    rerender(composer("thread-1"));
+    expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  // Plan is one-shot: a send made while it is on carries it or turns it off
+  // and says why (planModeForSend). Each route below once left Plan lit for
+  // the next message, and the scheduled one also sent without it.
+  describe("Plan mode on each send route", () => {
+    const planThread = {
+      id: "thread-1", title: "Plan routes", titleSource: "explicit" as const,
+      source: "codex" as const, executionMode: "default" as const,
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+
+    it("sends Plan with a message queued behind the running turn and turns Plan off", async () => {
+      const startTurn = vi.fn(async (request: StartTurnRequest) => ({
+        backend: request.backend, threadId: request.threadId,
+        turnId: "queue-entry-1", queueStatus: "queued" as const, queueEntryId: "queue-entry-1",
+      }));
+      render(
+        <Composer
+          activeTurnId="turn-1"
+          backends={[backendSummary("codex")]}
+          desktopApi={{ onAgentEvent: () => () => undefined, startTurn }}
+          disabled={false}
+          skills={[]}
+          thread={planThread}
+        />,
+      );
+      fireEvent.click(screen.getByLabelText("Plan mode"));
+      const textarea = screen.getByLabelText("Reply");
+      fireEvent.change(textarea, { target: { value: "Plan the follow-up" } });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(startTurn.mock.calls[0]![0].collaborationMode).toEqual(expect.objectContaining({ mode: "plan" }));
+      await waitFor(() => expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "false"));
+    });
+
+    it("schedules a Plan message with Plan in its turn, turns Plan off, and brings Plan back on Edit", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
+      const scheduledApi = createScheduledActionApi();
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          desktopApi={{ ...scheduledApi, onAgentEvent: () => () => undefined, startTurn: vi.fn() }}
+          disabled={false}
+          skills={[]}
+          thread={planThread}
+        />,
+      );
+      fireEvent.click(screen.getByLabelText("Plan mode"));
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Plan this later" } });
+      fireEvent.click(screen.getByRole("button", { name: "Schedule message" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Send in 15m" }));
+      });
+
+      expect(scheduledApi.createScheduledThreadAction).toHaveBeenCalledTimes(1);
+      expect(scheduledApi.createScheduledThreadAction.mock.calls[0]![0].turn?.collaborationMode)
+        .toEqual(expect.objectContaining({ mode: "plan" }));
+      expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "false");
+
+      // Editing it brings Plan back with the text, so rescheduling keeps it.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      });
+      expect(screen.getByLabelText("Reply")).toHaveValue("Plan this later");
+      expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "true");
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      });
+      expect(scheduledApi.createScheduledThreadAction).toHaveBeenCalledTimes(2);
+      expect(scheduledApi.createScheduledThreadAction.mock.calls[1]![0].turn?.collaborationMode)
+        .toEqual(expect.objectContaining({ mode: "plan" }));
+    });
+
+    it("turns Plan off and says so when the message steers the running turn", async () => {
+      const steerTurn = vi.fn(async (request: SteerTurnRequest) => ({
+        backend: "codex" as const, threadId: request.threadId, turnId: "turn-1",
+      }));
+      const onShowNotice = vi.fn();
+      render(
+        <Composer
+          activeTurnId="turn-1"
+          backends={[{
+            ...backendSummary("codex", {
+              models: [{ id: "gpt-5.5", label: "GPT-5.5", current: true, supportsReasoning: true, supportsSteering: true }],
+            }),
+            capabilities: { ...backendSummary("codex").capabilities, steerTurn: true },
+          }]}
+          desktopApi={{ onAgentEvent: () => () => undefined, startTurn: vi.fn(), steerTurn }}
+          disabled={false}
+          onShowNotice={onShowNotice}
+          skills={[]}
+          thread={planThread}
+        />,
+      );
+      fireEvent.click(screen.getByLabelText("Plan mode"));
+      const textarea = screen.getByLabelText("Reply");
+      fireEvent.change(textarea, { target: { value: "Change direction" } });
+      fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+
+      await waitFor(() => expect(steerTurn).toHaveBeenCalledTimes(1));
+      // If the running turn has ended, the owner starts this one in Plan mode.
+      expect(steerTurn.mock.calls[0]![0].fallback?.turn.collaborationMode)
+        .toEqual(expect.objectContaining({ mode: "plan" }));
+      expect(screen.getByLabelText("Plan mode")).toHaveAttribute("aria-pressed", "false");
+      expect(onShowNotice).toHaveBeenCalledWith(expect.objectContaining({
+        title: "Plan mode",
+        message: expect.stringContaining("joins the running turn"),
+      }));
+    });
   });
 
   describe("permission-mode queue indicator", () => {

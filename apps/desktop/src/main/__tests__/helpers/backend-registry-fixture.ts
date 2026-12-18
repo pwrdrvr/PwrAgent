@@ -19,13 +19,14 @@ import {
   vi,
 } from "vitest";
 import { applyNavigationLaunchpadDefaultsPatch, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
-import { claimAgentReviewBudget, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { claimAgentReviewBudget, rearmAgentReviewBudget, recordAgentReviewRepair, type AgentReviewAdmission, type AgentReviewBudget, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildNavigationSnapshot } from "@pwragent/shared/navigation-state";
-import { buildAppendPinRank, buildPrependPinRank } from "@pwragent/shared/thread-pins";
+import { buildPrependPinRank } from "@pwragent/shared/thread-pins";
 import { resolveHelperModel, type HelperModelId } from "@pwragent/shared/helper-models";
 import type {
   AcpBackendId,
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerNotification,
   AppServerAvailableCommandSummary,
@@ -178,11 +179,21 @@ vi.mock("../../shell/window-show-thread", () => ({
 
 type DynamicToolTestSpec = {
   name: string;
+  deferLoading?: boolean;
   description?: string;
   inputSchema?: {
     required?: string[];
   };
 };
+
+export function createTestDesktopBackendRegistry(options?: Parameters<typeof createDesktopBackendRegistry>[0]) {
+  const git = options?.gitDirectoryService;
+  if (git && typeof git.closeStatusReads !== "function") {
+    // Partial Git fixtures do not own a background status reader.
+    git.closeStatusReads = () => {};
+  }
+  return createDesktopBackendRegistry(options);
+}
 
 export function pwragentDynamicTools(dynamicTools: unknown): DynamicToolTestSpec[] {
   if (!Array.isArray(dynamicTools)) {
@@ -374,8 +385,8 @@ afterAll(() => {
   rmSync(nonRepositoryCwd, { force: true, recursive: true });
 });
 
-export async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+export async function git(cwd: string, args: string[], executable = "git"): Promise<string> {
+  const { stdout } = await execFileAsync(executable, ["-C", cwd, ...args], {
     encoding: "utf8",
     env: gitTestEnv,
     maxBuffer: 1024 * 1024 * 10,
@@ -584,6 +595,11 @@ export function createOverlayStoreMock(params?: {
     rearmAgentReviews: ({ backend, threadId }: Pick<AgentReviewAdmission, "backend" | "threadId">, input: OperatorReviewInput) => {
       const key = buildThreadIdentityKey(backend, threadId);
       const next = rearmAgentReviewBudget(reviewBudgets.get(key), input);
+      if (next) reviewBudgets.set(key, next);
+    },
+    recordAgentReviewRepair: ({ backend, threadId }: Pick<AgentReviewAdmission, "backend" | "threadId">, turnId?: string) => {
+      const key = buildThreadIdentityKey(backend, threadId);
+      const next = recordAgentReviewRepair(reviewBudgets.get(key), turnId);
       if (next) reviewBudgets.set(key, next);
     },
     listAllActivePrStatusWatches: async (): Promise<ThreadPullRequestWatchSummary[]> => [],
@@ -924,10 +940,14 @@ export function createOverlayStoreMock(params?: {
       backend,
       threadId,
       executionMode,
+      codexAgentToolsMcp,
+      codexCapabilityToolNames,
     }: {
       backend: ThreadOverlayState["backend"];
       threadId: string;
       executionMode: "default" | "auto" | "full-access";
+      codexAgentToolsMcp?: true;
+      codexCapabilityToolNames?: string[];
     }) => {
       const key = `${backend}:${threadId}`;
       const next = {
@@ -935,6 +955,8 @@ export function createOverlayStoreMock(params?: {
         backend,
         threadId,
         executionMode,
+        ...(codexAgentToolsMcp ? { codexAgentToolsMcp } : {}),
+        ...(codexCapabilityToolNames ? { codexCapabilityToolNames, codexCheckoutToolsRecorded: true } : {}),
         extraLinkedDirectories: overlays.get(key)?.extraLinkedDirectories ?? [],
       } as ThreadOverlayState;
       overlays.set(key, next);
@@ -1094,13 +1116,43 @@ export function createOverlayStoreMock(params?: {
         executionMode: "default" as const,
         extraLinkedDirectories: [],
       };
+      const previousKey = current.parentThreadId && !current.parentThreadInstanceId
+        ? `${current.parentThreadBackend ?? backend}:${current.parentThreadId}`
+        : undefined;
+      const nextParentBackend = parentThreadId ? (parentThreadBackend ?? backend) : undefined;
+      const nextKey = parentThreadId && !parentThreadInstanceId
+        ? `${nextParentBackend!}:${parentThreadId}`
+        : undefined;
       const next = {
         ...current,
-        parentThreadId,
-        parentThreadBackend,
-      parentThreadInstanceId,
+        parentThreadId: parentThreadId || undefined,
+        parentThreadBackend: nextParentBackend,
+        parentThreadInstanceId: parentThreadId ? parentThreadInstanceId : undefined,
       } as ThreadOverlayState;
       overlays.set(key, next);
+      if (previousKey && previousKey !== nextKey) {
+        const previousParent = overlays.get(previousKey);
+        if (previousParent?.subthreadOrder?.includes(threadId)) {
+          overlays.set(previousKey, {
+            ...previousParent,
+            subthreadOrder: previousParent.subthreadOrder.filter((id) => id !== threadId),
+          });
+        }
+      }
+      if (nextKey && previousKey !== nextKey) {
+        const parent = overlays.get(nextKey) ?? {
+          backend: nextParentBackend!,
+          threadId: parentThreadId!,
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        };
+        if (!parent.subthreadOrder?.includes(threadId)) {
+          overlays.set(nextKey, {
+            ...parent,
+            subthreadOrder: [threadId, ...(parent.subthreadOrder ?? [])],
+          });
+        }
+      }
       return next;
     },
     setThreadLock: async ({
@@ -1128,7 +1180,6 @@ export function createOverlayStoreMock(params?: {
       threadId,
       pinned,
       pinnedRank,
-      prepend,
     }: {
       backend: AppServerBackendKind;
       threadId: string;
@@ -1146,7 +1197,7 @@ export function createOverlayStoreMock(params?: {
       const next = {
         ...current,
         pinnedRank: pinned === undefined ? pinnedRank?.trim() || undefined
-          : pinned ? current.pinnedRank ?? (prepend ? buildPrependPinRank : buildAppendPinRank)([
+          : pinned ? current.pinnedRank ?? buildPrependPinRank([
             ...[...overlays.values()].map((overlay) => overlay.pinnedRank),
             ...(params?.remotePinnedRanks ?? []),
           ]) : undefined,
@@ -1426,10 +1477,17 @@ export function createOverlayStoreMock(params?: {
     getDirectoryLaunchpad: async ({ directoryKey }: { directoryKey: string }) =>
       launchpads.get(directoryKey),
     listDirectoryLaunchpads: async () => Array.from(launchpads.values()),
+    mutateDirectoryLaunchpad: async (directoryKey: string, change: (current: NavigationLaunchpadDraft | undefined) => NavigationLaunchpadDraft | undefined) => {
+      const next = change(launchpads.get(directoryKey));
+      if (next) launchpads.set(directoryKey, next);
+      else launchpads.delete(directoryKey);
+      return next;
+    },
     upsertDirectoryLaunchpad: async (launchpad: NavigationLaunchpadDraft) => {
       const nextLaunchpad = {
         ...launchpads.get(launchpad.directoryKey),
         ...launchpad,
+        draftEditId: launchpad.draftEditId,
       };
       launchpads.set(launchpad.directoryKey, nextLaunchpad);
       return nextLaunchpad;
@@ -1827,7 +1885,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -1843,7 +1901,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -1851,6 +1909,8 @@ export class MockBackendClient {
     config?: CodexThreadForkParams["config"];
   };
   lastStartTurnParams?: {
+    reloadThreadForMcpConfig?: true | "if_supported";
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     backend?: AppServerBackendKind;
@@ -1858,7 +1918,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     serviceTier?: string;
@@ -1935,7 +1995,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2293,7 +2353,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2313,7 +2373,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -2325,6 +2385,7 @@ export class MockBackendClient {
   }
 
   async startTurn(params: {
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     backend?: AppServerBackendKind;
@@ -2332,7 +2393,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: unknown;
@@ -2435,7 +2496,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2881,7 +2942,6 @@ export function createKimiAcpRegistry(options?: {
   configureWorkflowBudget?: AcpConfigureWorkflowBudget;
   offersThoughtLevel?: (sessionId: string, level: string) => boolean;
   resolvePassSetupVariablesToAgents?: () => boolean;
-  resolveCodexToolDiscovery?: () => boolean;
 }) {
   const acpBackendId =
     options?.installedAgent?.backendId
@@ -2983,7 +3043,7 @@ export function createKimiAcpRegistry(options?: {
       ? { offersThoughtLevel: options.offersThoughtLevel }
       : {}),
   };
-  const registry = createDesktopBackendRegistry({ getThreadArchivePolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "age" }),
+  const registry = createTestDesktopBackendRegistry({ getThreadArchivePolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "age" }),
     ownerAdmission: options?.ownerAdmission,
     correspondenceStore: options?.correspondenceStore,
     codexClient: options?.codexClient ?? new MockBackendClient({ threads: [] }),
@@ -3012,9 +3072,6 @@ export function createKimiAcpRegistry(options?: {
       ?? (async () => "/Users/test/.pwragent/projects/acp-scratch"),
     ...(options?.resolvePassSetupVariablesToAgents
       ? { resolvePassSetupVariablesToAgents: options.resolvePassSetupVariablesToAgents }
-      : {}),
-    ...(options?.resolveCodexToolDiscovery
-      ? { resolveCodexToolDiscovery: options.resolveCodexToolDiscovery }
       : {}),
   });
   return {

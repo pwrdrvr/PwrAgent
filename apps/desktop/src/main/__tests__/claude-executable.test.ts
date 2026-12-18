@@ -1,6 +1,7 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claudeEnvironment, inspectClaudeInstallation as inspectInstallation, resolveClaudeExecutable, selectClaudeExecutable, claudeLoginCommand, CLAUDE_SIGN_IN_REQUIRED, signInWithClaudeCode } from "../claude/claude-executable";
 
@@ -26,6 +27,20 @@ it("runs the CLI's auth login command and keeps its output private", async () =>
   await expect(signInWithClaudeCode(executable, process.env, signal)).resolves.toBeUndefined();
   await expect(signInWithClaudeCode(executable, { ...process.env, FIXTURE_FAIL_LOGIN: "1" }, signal))
     .rejects.toThrow(/^Claude Code sign-in did not finish\. Try again or run the sign-in command in your terminal\.$/);
+});
+
+it("aborts an in-flight Claude Code sign-in with an AbortError", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-login-abort-"));
+  roots.push(root);
+  const executable = path.join(root, "claude-login-hang.cjs");
+  await writeFile(executable, `setTimeout(() => {}, 60_000);`);
+  const controller = new AbortController();
+  const promise = signInWithClaudeCode(executable, process.env, controller.signal);
+  setTimeout(() => controller.abort(), 30);
+  await expect(promise).rejects.toMatchObject({
+    name: "AbortError",
+    message: "Claude Code sign-in was cancelled.",
+  });
 });
 
 describe("Claude executable discovery", () => {
@@ -145,9 +160,35 @@ describe("Claude executable discovery", () => {
     const input = { PATH: "/bin", ANTHROPIC_API_KEY: "key", CLAUDE_CODE_OAUTH_TOKEN: "token" };
     expect(claudeEnvironment(input)).toEqual({
       PATH: "/bin", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0",
+      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+      CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
     });
     expect(input.ANTHROPIC_API_KEY).toBe("key");
+  });
+
+  it("starts every Bash call in the thread's directory unless the operator said otherwise", () => {
+    // A `cd` that carries between calls leaves the model guessing where the
+    // shell is, so it prefixes every command with an absolute `cd`. Rule: the
+    // operator's own value always wins; with none, every launch gets "1".
+    fc.assert(fc.property(
+      fc.option(fc.string().filter((value) => !value.includes("\0")), { nil: undefined }),
+      (operatorValue) => {
+        const input = operatorValue === undefined ? {} : { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: operatorValue };
+        expect(claudeEnvironment(input).CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR).toBe(operatorValue ?? "1");
+      },
+    ), { examples: [[undefined], ["0"], ["false"]] });
+  });
+
+  it("asks Claude Code for a gateway's model list unless the operator said otherwise", () => {
+    expect(claudeEnvironment({}).CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe("1");
+    expect(claudeEnvironment({ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" }).CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe("0");
+  });
+
+  it("turns off 1M context windows only for the standard setting, and keeps the operator's own value", () => {
+    expect(claudeEnvironment({}).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(claudeEnvironment({}, { contextWindow: "1m" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(claudeEnvironment({}, { contextWindow: "standard" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(claudeEnvironment({ CLAUDE_CODE_DISABLE_1M_CONTEXT: "0" }, { contextWindow: "standard" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("0");
   });
 
   it("declares that PwrAgent renders typed code-review findings", () => {

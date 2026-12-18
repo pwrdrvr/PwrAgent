@@ -75,7 +75,7 @@ changing any of those contracts.
 ## Git subprocess callers
 
 The sibling `gitSubprocesses` summary records spawn attempts in fixed
-two-second buckets. In schema version 2, each bucket's `startsByCaller` counts
+two-second buckets. Each bucket's `startsByCaller` counts
 all attempts for `pr-scheduled-prefetch`, `pr-live-branch-lookup`,
 `pr-stored-attachment-validation`, and `pr-owner-navigation-inventory`, including attempts that exceed the 32-row
 limit. For a caller's overflow count, subtract that caller's retained row
@@ -83,6 +83,17 @@ starts from its aggregate. Shared probes are attributed to the requester that
 created the work. Joining an existing probe or using a cached result adds no
 start. Command and purpose still identify the operation within each retained
 row.
+
+Schema version 3 also counts `stack-checkout` attempts by
+`startsByStackCheckoutSource`. This fixed set of source names distinguishes
+startup recovery, sidebar and owner projections, selected detail and stack
+tools, PR watches, Auto-fix, review holds, dependencies, publication
+discovery and publishing actions, and merge preflight. The `pr-watch` source
+covers arming guidance, checks dispatch, and merge-queue removal. The sum
+equals the bucket's `stack-checkout` starts, including `unknown` when a source
+was absent and including attempts whose rows overflowed. The shared Git read
+belongs to the observation that started it. The 120-second retention and
+32-row limit still apply.
 
 The highest fixed bucket is a lower bound on the peak over any rolling
 two-second interval. Measuring the rolling peak requires individual start

@@ -67,6 +67,11 @@ it("keeps the previous proof across a failed replay and leases directly from the
   const tip = (await git.tip("child"))!;
   expect(await git.ancestor(original, tip)).toBe(false);
   expect(await git.ancestor(first, tip)).toBe(false);
+  // A durable receipt still makes the original remote revision eligible.
+  await expect(new StackOperationsService().verifyPublishHead({
+    directories: [cwd], automated: true,
+    repository: { provider: "github", host: "github.com", owner: "fixture", repo: "stack" },
+  }, "child", original)).resolves.toBeUndefined();
   await pushStackLayers(git, remote, [{ branch: "child", expected: original, previous: final.publishBoundaries!.child!, next: tip }]);
   expect(await git.output(["ls-remote", remote, "refs/heads/child"])).toContain(tip);
   expect((await git.output(["log", "--format=%s", "main..child"])).trim()).toBe("child-file");

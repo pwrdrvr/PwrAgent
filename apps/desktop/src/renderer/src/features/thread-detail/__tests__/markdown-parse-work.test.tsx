@@ -162,7 +162,7 @@ it("updates copy actions and viewer state without reparsing the owning message",
   const selectedNode = screen.getByText("fixture code", { selector: "code" });
   rerender(view(latestCopy));
   expect(screen.getByText("fixture code", { selector: "code" })).toBe(selectedNode);
-  fireEvent.click(screen.getByRole("button", { name: "Copy inline code" }));
+  fireEvent.click(screen.getByRole("button", { name: "fixture code, copy inline code" }));
   expect(latestCopy).toHaveBeenCalledWith("fixture code");
   expect(firstCopy).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("link", { name: "open a file" }));

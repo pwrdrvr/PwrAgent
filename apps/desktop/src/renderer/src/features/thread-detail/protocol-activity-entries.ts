@@ -19,12 +19,15 @@ import {
  * notice updates its own row: MCP status merges per server, a warning is one
  * row per distinct text, and model routing is one row per turn. Codex reports
  * each automatic approval review as a warning; those share one collapsed row,
- * which takes the warning tone only once a review is not approved.
+ * which takes the warning tone only once a review is not approved. A warning
+ * that the backend also stores carries that stored row, which shows under its
+ * own id, so the transcript's copy replaces it rather than doubling it.
  */
 export type ProtocolActivityNotice =
   | { method: "mcpServer/startupStatus/updated"; params: Record<string, unknown> }
   | { method: "mcpServer/oauthLogin/completed"; params: Record<string, unknown> }
-  | { method: "warning"; params: { message?: unknown } }
+  | { method: "hook/completed"; params: Record<string, unknown> }
+  | { method: "warning"; params: { message?: unknown; entry?: unknown } }
   | ModelRoutingNotification;
 
 export interface ProtocolActivityNoticeContext {
@@ -35,8 +38,10 @@ export interface ProtocolActivityNoticeContext {
 
 export type ProtocolActivityTurnEnd = "completed" | "failed" | "cancelled";
 
+const LIVE_ENTRY_ID_PREFIX = "live-";
 const MCP_PROTOCOL_ENTRY_ID = "live-mcp-protocol-status";
 const WARNING_ENTRY_ID_PREFIX = "live-warning-";
+const HOOK_ENTRY_ID_PREFIX = "live-hook-";
 const AUTO_REVIEW_ENTRY_ID = "live-auto-review-warnings";
 const AUTO_REVIEW_DETAIL_ID_PREFIX = "live-auto-review-";
 
@@ -75,7 +80,19 @@ export function applyProtocolActivityNotice(
         ? upsertEntry(entries, entry.id, (current) => mergeMcpProtocolActivityEntry(current, entry))
         : entries;
     }
+    case "hook/completed": {
+      const entry = buildHookCompletedActivityEntry({
+        threadId: context.threadId,
+        params: notice.params,
+        now,
+        turn: context.turn,
+      });
+      return entry ? upsertEntry(entries, entry.id, () => entry) : entries;
+    }
     case "warning": {
+      const stored = storedWarningEntry(notice.params.entry);
+      // A later version of the stored row replaces the earlier one.
+      if (stored) return upsertEntry(entries, stored.id, () => stored);
       const message = typeof notice.params.message === "string" ? notice.params.message : "";
       const review = buildAutoReviewActivityDetail(message);
       if (review) {
@@ -110,7 +127,8 @@ export function applyProtocolActivityNotice(
  * Deferred rows are retained by id, so MCP and warning rows, whose live ids
  * do not name a turn, take the turn's id, or the time the row first arrived
  * when the turn is unknown. Otherwise the same warning or MCP row in a later
- * turn would replace this turn's row.
+ * turn would replace this turn's row. A stored warning row keeps its stored
+ * id and turn, so the transcript's copy of it replaces it.
  */
 export function protocolActivityEntriesAtTurnEnd(
   entries: readonly AppServerThreadActivityEntry[],
@@ -124,12 +142,12 @@ export function protocolActivityEntriesAtTurnEnd(
     );
   if (!turn) {
     return kept.map((entry) =>
-      isModelRoutingActivityEntry(entry)
+      isModelRoutingActivityEntry(entry) || isStoredActivityEntry(entry)
         ? entry
         : { ...entry, id: `${entry.id}@${entry.createdAt ?? "unknown-turn"}` }
     );
   }
-  return kept.map((entry) => ({
+  return kept.map((entry) => isStoredActivityEntry(entry) ? entry : ({
     ...entry,
     id: isModelRoutingActivityEntry(entry) ? entry.id : `${entry.id}@${turn.id}`,
     turn,
@@ -146,8 +164,35 @@ export function isAutoReviewActivityEntry(entry: AppServerThreadEntry): boolean 
     && (entry.id === AUTO_REVIEW_ENTRY_ID || entry.id.startsWith(`${AUTO_REVIEW_ENTRY_ID}@`));
 }
 
+export function isHookActivityEntry(entry: AppServerThreadEntry): boolean {
+  return entry.type === "activity" && (entry.hookPrompt === true || entry.id.startsWith(HOOK_ENTRY_ID_PREFIX));
+}
+
 function isWarningActivityEntry(entry: AppServerThreadActivityEntry): boolean {
-  return entry.id.startsWith(WARNING_ENTRY_ID_PREFIX) || entry.id === AUTO_REVIEW_ENTRY_ID;
+  return (
+    isStoredActivityEntry(entry)
+    || entry.id.startsWith(WARNING_ENTRY_ID_PREFIX)
+    || entry.id.startsWith(HOOK_ENTRY_ID_PREFIX)
+    || entry.id === AUTO_REVIEW_ENTRY_ID
+  );
+}
+
+/** Every row built here has a `live-` id; any other came from a stored warning. */
+function isStoredActivityEntry(entry: AppServerThreadActivityEntry): boolean {
+  return !entry.id.startsWith(LIVE_ENTRY_ID_PREFIX);
+}
+
+function storedWarningEntry(value: unknown): AppServerThreadActivityEntry | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const entry = value as Partial<AppServerThreadActivityEntry>;
+  return entry.type === "activity"
+    && typeof entry.id === "string"
+    && entry.id !== ""
+    && !entry.id.startsWith(LIVE_ENTRY_ID_PREFIX)
+    && typeof entry.summary === "string"
+    && Array.isArray(entry.details)
+    ? entry as AppServerThreadActivityEntry
+    : undefined;
 }
 
 /** Replaces the row with `id` in place, or appends it, so rows keep arrival order. */
@@ -202,7 +247,7 @@ function mergeMcpProtocolActivityEntry(
   }
 
   return buildMcpProtocolActivityEntry(
-    mergeActivityDetails(current.details, next.details),
+    mergeActivityDetails(current.details, next.details, { allowStatusRegression: true }),
     current.createdAt ?? next.createdAt ?? Date.now(),
   );
 }
@@ -264,6 +309,98 @@ function buildMcpOauthActivityEntry(
       status,
     },
   ], now);
+}
+
+function buildHookCompletedActivityEntry(params: {
+  threadId: string;
+  params: Record<string, unknown>;
+  now: number;
+  turn?: AppServerThreadTurnMetadata;
+}): AppServerThreadActivityEntry | undefined {
+  const run = params.params.run && typeof params.params.run === "object" && !Array.isArray(params.params.run)
+    ? params.params.run as Record<string, unknown>
+    : undefined;
+  if (!run) {
+    return undefined;
+  }
+  const status = readString(run, "status")?.toLowerCase();
+  const rawEntries = Array.isArray(run.entries) ? run.entries : [];
+  const entries = rawEntries.flatMap((entry): Array<{ kind: string; text: string }> => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const record = entry as Record<string, unknown>;
+    const kind = readString(record, "kind")?.toLowerCase() ?? "feedback";
+    const text = readString(record, "text");
+    return text ? [{ kind, text }] : [];
+  });
+  const isStopOrProblem =
+    status === "stopped"
+    || status === "blocked"
+    || status === "failed"
+    || entries.some((entry) => entry.kind === "stop" || entry.kind === "error" || entry.kind === "warning");
+  if (!isStopOrProblem) {
+    return undefined;
+  }
+
+  const runId = readString(run, "id") ?? `${params.now}`;
+  const eventName = readString(run, "eventName") ?? "Hook";
+  const sourcePath = readString(run, "sourcePath");
+  const statusMessage = readString(run, "statusMessage");
+  const primaryReason =
+    entries.find((entry) => entry.kind === "stop")?.text
+    ?? entries.find((entry) => entry.kind === "error")?.text
+    ?? statusMessage
+    ?? entries[0]?.text;
+  const statusVerb =
+    status === "stopped"
+      ? "stopped turn"
+      : status === "blocked"
+        ? "blocked action"
+        : status === "failed"
+          ? "failed"
+          : "reported a warning";
+  const summary = primaryReason
+    ? `Hook ${eventName} ${statusVerb}: ${primaryReason}`
+    : `Hook ${eventName} ${statusVerb}`;
+
+  const details: AppServerThreadActivityDetail[] = [];
+  if (sourcePath) {
+    details.push({
+      id: `${HOOK_ENTRY_ID_PREFIX}${runId}:source`,
+      kind: "read",
+      label: `Source: ${sourcePath}`,
+      path: sourcePath,
+    });
+  }
+  if (statusMessage && statusMessage !== primaryReason) {
+    details.push({
+      id: `${HOOK_ENTRY_ID_PREFIX}${runId}:status`,
+      kind: "command",
+      label: statusMessage,
+      status: status === "failed" || status === "stopped" || status === "blocked" ? "failed" : "completed",
+    });
+  }
+  for (const [index, entry] of entries.entries()) {
+    details.push({
+      id: `${HOOK_ENTRY_ID_PREFIX}${runId}:entry-${index}`,
+      kind: "command",
+      label: `[${entry.kind}] ${entry.text}`,
+      status:
+        entry.kind === "stop" || entry.kind === "error"
+          ? "failed"
+          : "completed",
+    });
+  }
+
+  return {
+    type: "activity",
+    id: `${HOOK_ENTRY_ID_PREFIX}${params.threadId}:${runId}`,
+    createdAt: params.now,
+    tone: "warning",
+    status: status === "failed" || status === "stopped" || status === "blocked" ? "failed" : "completed",
+    summary,
+    details,
+    ...(params.turn ? { turn: params.turn } : {}),
+  };
 }
 
 function buildWarningActivityEntry(params: {

@@ -16,6 +16,17 @@ import { primaryThreadWorktree } from "./missing-thread-workspace";
 
 const DAY_MS = 86_400_000;
 
+/** How long a settled thread's checkout stays awake, so Undo Settle finds it. */
+export const SETTLED_CHECKOUT_HIBERNATION_GRACE_MS = 10 * 60_000;
+
+/** Settle files a thread away: its checkout skips the idle clock once the
+ * grace has passed. Any turn start clears `settledAt`, so a settled thread
+ * has done no work since. */
+function settledLongEnough({ overlay }: Pick<ThreadArchiveCandidate, "overlay">, now: number): boolean {
+  const settledAt = overlay?.settledAt;
+  return settledAt !== undefined && Number.isFinite(settledAt) && now - settledAt >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS;
+}
+
 export function isArchivedCheckoutCandidate({ thread, overlay }: Pick<ThreadArchiveCandidate, "thread" | "overlay">): boolean {
   return thread.archivedAt !== undefined || overlay?.archiveTombstonedAt !== undefined
     || overlay?.archiveRetentionStartedAt !== undefined;
@@ -136,7 +147,7 @@ export function hibernationKeepReason(
   if (!archived && thread.source === "claude" && idle > CHECKOUT_HIBERNATION_CLAUDE_MAX_IDLE_DAYS * DAY_MS) {
     return HIBERNATION_KEEP_REASONS.claudeSessionAge;
   }
-  if (idle < policy.idleDays * DAY_MS) return HIBERNATION_KEEP_REASONS.recentlyActive;
+  if (idle < policy.idleDays * DAY_MS && !settledLongEnough(candidate, now)) return HIBERNATION_KEEP_REASONS.recentlyActive;
   if (context.busy) return HIBERNATION_KEEP_REASONS.busy;
   if (context.sharedPath) return HIBERNATION_KEEP_REASONS.shared;
   return undefined;

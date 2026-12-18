@@ -20,9 +20,15 @@ if (process.argv[2] === "sandbox") {
   else process.exit(result.code);
   await new Promise(() => {});
 }
-log({ startup: process.argv.slice(2) });
+if (process.argv[2] === "plugin") {
+  assert.deepEqual(process.argv.slice(3), ["list", "--json"]);
+  console.log(JSON.stringify({ installed: [], available: [] }));
+  process.exit(0);
+}
 const launch = process.argv.slice(2);
-assert.equal(launch.shift(), "app-server");
+assert.equal(launch[0], "app-server");
+log({ startup: launch });
+launch.shift();
 // The owner launches with the operator's approval setting. With approvals
 // off nothing may ask; otherwise each request carries its mode's policy.
 let launchApprovalPolicy;
@@ -170,9 +176,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       const initial = { turn: { id: active.id, status: "inProgress", items: [], error: null } };
       if (prompt.startsWith("tool ")) {
         reply(initial);
+        send({ method: "turn/started", params: { threadId: active.threadId, turn: initial.turn } });
         const tool = JSON.parse(prompt.slice(5));
-        send({ id: `fixture-tool-${active.id}`, method: "item/tool/call", params: { threadId: params.threadId, turnId: active.id,
+        // The viewer releases the call only after the owner has registered
+        // this exact turn. Keep reading RPCs while admission settles.
+        const invoke = () => send({ id: `fixture-tool-${active.id}`, method: "item/tool/call", params: { threadId: params.threadId, turnId: active.id,
           callId: `call-${active.id}`, namespace: "pwragent", tool: tool.operation, arguments: tool.args || {} } });
+        if (!tool.awaitAdmission) invoke();
+        else {
+          const release = path.join(directory, active.id + ".admitted");
+          active.timer = setInterval(() => {
+            if (!existsSync(release)) return;
+            clearInterval(active.timer);
+            invoke();
+          }, 10);
+        }
         continue;
       }
       if (prompt === "returned") {

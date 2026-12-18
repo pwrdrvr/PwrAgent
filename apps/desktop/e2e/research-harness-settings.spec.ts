@@ -166,10 +166,14 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
     await panel.getByRole("button", { name: "Open Harness settings", exact: true }).click();
     const section = app.window.getByRole("region", { name: "Open Math Harness", exact: true });
     await expect(section.getByRole("radio", { name: "MathOS Platform", exact: true })).toHaveAttribute("aria-checked", "true");
-    const key = section.getByLabel("MathOS Platform API key", { exact: true });
-    await key.fill(PLATFORM_KEY);
-    await key.press("Enter");
-    await expect(section.getByRole("button", { name: "Remove saved MathOS Platform API key", exact: true })).toBeVisible();
+    const keyPicker = section.getByRole("combobox", { name: "MathOS Platform API key", exact: true });
+    await section.getByRole("button", { name: "+ Add key", exact: true }).click();
+    const dialog = app.window.getByRole("dialog", { name: "Add API key", exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("API key", { exact: true }).fill(PLATFORM_KEY);
+    await dialog.getByRole("button", { name: "Save key", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(keyPicker).toContainText("MathOS");
     await section.getByRole("button", { name: "Find teams", exact: true }).click();
     await expect(section.getByRole("combobox", { name: "Team", exact: true })).toContainText("Contrived team");
     await section.getByRole("button", { name: "Save", exact: true }).click();
@@ -181,8 +185,11 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
 
     // Measured with the first row uncovered: the sticky section header can sit over it after scrolling.
     await section.getByRole("radio", { name: "MathOS Platform", exact: true }).evaluate((element) => element.scrollIntoView({ block: "center" }));
+    const headingId = await section.getAttribute("aria-labelledby");
+    expect(headingId).toBeTruthy();
     const { violations } = await new AxeBuilder({ page: app.window }).setLegacyMode(true)
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).include("section:has(#settings-section-experimental-open-math-harness-heading)").analyze();
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .include(`section[aria-labelledby="${headingId}"]`).analyze();
     expect(violations.map((v) => `${v.id} ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`)).toEqual([]);
     await capture(app.window, testInfo, "settings-saved");
 
@@ -193,7 +200,8 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
     expect(config).not.toContain(PLATFORM_KEY);
 
     const nav = app.window.getByRole("navigation", { name: "Settings sections" });
-    await nav.getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     panel = await openNewHarnessRun(app.window);
     const source = panel.getByRole("region", { name: "Source", exact: true });
     await expect(source).toContainText(`MathOS Platform at ${platform.origin.replace("http://", "")}`);

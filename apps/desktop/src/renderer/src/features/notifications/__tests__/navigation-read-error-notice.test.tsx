@@ -48,9 +48,29 @@ describe("navigation read error notices", () => {
   it("lists every id it can raise, so App can take each down", () => {
     expect(NAVIGATION_READ_ERROR_NOTICE_IDS).toEqual([
       "navigation-read-error:page-budget",
+      "navigation-read-error:item-too-large",
       "navigation-read-error:owner-upgrade",
       "navigation-read-error:viewer-upgrade",
       "navigation-read-error:read-failed",
+    ]);
+  });
+
+  it("classifies item-too-large, owner-upgrade peer errors, and retained-memory budget errors cleanly", () => {
+    const notices = resolveNavigationReadErrorNotices({
+      pageErrors: [
+        { instanceId: "peer-a", error: "Studio does not support bounded navigation reads. Upgrade that peer before browsing its threads." },
+        { instanceId: "peer-b", error: "handler_failed: [navigation_item_too_large] Navigation page exceeds its result budget." },
+        { error: "[navigation_busy] Navigation query exceeds the process retained-memory budget." },
+      ],
+      instances: [
+        { instanceId: "peer-a", label: "Studio" },
+        { instanceId: "peer-b", label: "Linux" },
+      ],
+    });
+    expect(notices.map((notice) => [notice.id, notice.title])).toEqual([
+      ["navigation-read-error:owner-upgrade", "Another instance needs an update"],
+      ["navigation-read-error:item-too-large", "Thread data too large to load"],
+      ["navigation-read-error:page-budget", "Too many thread lists open"],
     ]);
   });
 
@@ -128,14 +148,14 @@ it("names every affected instance once while distinguishing local failures", () 
   ] });
 });
 
-it("falls back to an unknown owner's instance ID without describing arbitrary failures as slow", () => {
+it("uses a readable name for an unknown owner without describing arbitrary failures as slow", () => {
   const dispatch = vi.fn();
   renderHook(() => useNavigationReadErrorNotices({
     resources: new Map([["failed", peerResource("unknown-peer", "owner exploded")]]),
   }, dispatch));
   expect(dispatch.mock.calls.find(([action]) => action.type === "show")?.[0].notice).toMatchObject({
     title: "Couldn't load threads", message: "Thread lists from this federation instance couldn't be loaded.",
-    facts: [{ label: "Federation instance", value: "unknown-peer" }],
+    facts: [{ label: "Federation instance", value: "Unknown peer" }],
   });
 });
 

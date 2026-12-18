@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
-import { MARKDOWN_FILE_READ_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
+import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, MARKDOWN_COPY_REVEAL_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
 import type {
   DesktopApplicationsSnapshot,
   OpenDesktopApplicationRequest,
@@ -43,9 +43,12 @@ const mocks = vi.hoisted(() => {
     async (): Promise<OpenDesktopApplicationResponse> => ({ opened: true }),
   );
   const readApplications = vi.fn(async () => remoteApplications);
-  const remoteBackend = { openApplication, readApplications };
+  const remoteBackend = { openApplication, readApplications, applicationWorkspaceExists: vi.fn(async () => false) };
   return {
     handlers,
+    showSaveDialog: vi.fn(),
+    revealCopy: vi.fn(),
+    fromWebContents: vi.fn(),
     openApplication,
     readApplications,
     resolveTranscriptFiles: vi.fn(async () => ({ files: [{ reference: "notes.md", path: "/owner/notes.md", previewable: true }] })),
@@ -65,8 +68,14 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: vi.fn(fs.writeFile) };
+});
+
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: vi.fn() },
+  BrowserWindow: { fromWebContents: mocks.fromWebContents },
+  dialog: { showSaveDialog: mocks.showSaveDialog },
   ipcMain: {
     handle: vi.fn(
       (channel: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -79,7 +88,7 @@ vi.mock("electron", () => ({
   },
   shell: {
     openPath: vi.fn(async () => ""),
-    showItemInFolder: vi.fn(),
+    showItemInFolder: mocks.revealCopy,
   },
 }));
 
@@ -130,6 +139,79 @@ describe("application IPC", () => {
     mocks.showToolOutputIncidentExplorerWindow.mockClear();
   });
 
+  it("leaves the original document intact and no staging file after a partial write fails", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-overwrite-"));
+    try {
+      const filePath = path.join(root, "existing.md");
+      await writeFile(filePath, "original");
+      mocks.fromWebContents.mockReturnValueOnce({});
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      vi.mocked(writeFile).mockImplementationOnce(async (target) => {
+        await fs.writeFile(target, "partial");
+        throw new Error("ENOSPC");
+      });
+      await expect(save?.({ sender: {} }, { name: "copy.md", content: "complete" })).rejects.toThrow("ENOSPC");
+      expect(await readFile(filePath, "utf8")).toBe("original");
+      expect(await readdir(root)).toEqual(["existing.md"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up the staged copy if the destination cannot be replaced", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-replace-"));
+    try {
+      // A directory appeared at the chosen path before the save completed.
+      const filePath = path.join(root, "existing.md");
+      await mkdir(filePath);
+      mocks.fromWebContents.mockReturnValueOnce({});
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      await expect(save?.({ sender: {} }, { name: "copy.md", content: "complete" })).rejects.toThrow();
+      expect(await readdir(root)).toEqual(["existing.md"]);
+      expect(await readdir(filePath)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes the displayed source only to a confirmed viewer destination", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    mocks.fromWebContents.mockReturnValueOnce({}).mockReturnValueOnce({});
+    expect(save).toBeDefined();
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-copy-"));
+    try {
+      const filePath = path.join(root, "local.md");
+      const request = { name: "../remote/report (1).md", content: "# Notes 📝\r\n" };
+      await writeFile(filePath, "original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath });
+      expect(await save?.({ sender: {} }, request)).toBe(false);
+      expect(await readFile(filePath, "utf8")).toBe("original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      const sender = {};
+      const saved = await save?.({ sender }, request) as { id: string; name: string };
+      expect(saved).toEqual({ name: "local.md", id: expect.any(String) });
+      const reveal = mocks.handlers.get(MARKDOWN_COPY_REVEAL_CHANNEL);
+      expect(await reveal?.({ sender: {} }, saved.id)).toBe(false);
+      expect(await reveal?.({ sender }, request.name)).toBe(false);
+      expect(mocks.revealCopy).not.toHaveBeenCalled();
+      expect(await reveal?.({ sender }, saved.id)).toBe(true);
+      expect(mocks.revealCopy).toHaveBeenCalledWith(filePath);
+      expect(await reveal?.({ sender }, saved.id)).toBe(false);
+      expect(mocks.showSaveDialog).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        defaultPath: "report (1).md",
+      }));
+      expect(await readFile(filePath, "utf8")).toBe(request.content);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("routes hydration to the owning peer and never stats a remote path locally", async () => {
     registerApplicationIpcHandlers();
     const federationTarget = { scope: "remote" as const, instanceId: "owner" };
@@ -165,16 +247,18 @@ describe("application IPC", () => {
       const content = '{"title":"Widget","id":9007199254740993}';
       await writeFile(filePath, content);
       expect(await read(filePath)).toEqual({ path: filePath, content });
-      for (const name of ["config.yml", "pyproject.toml", "events.ndjson", "rows.tsv", "build.log"]) {
+      for (const name of ["config.yml", "pyproject.toml", "events.ndjson", "rows.tsv", "build.log", "script.js", "main.ts"]) {
         await writeFile(path.join(root, name), "x");
         expect(await read(path.join(root, name))).toEqual({ path: path.join(root, name), content: "x" });
       }
-      for (const name of ["script.js", ".env", "secrets.env"]) {
+      for (const name of [".env", ".env.local", "secrets.env", "server.key", "cert.pem", "archive.zip"]) {
         expect(await read(path.join(root, name))).toMatchObject({ error: "This file type cannot be previewed." });
       }
       await writeFile(path.join(root, ".env"), "SECRET=1");
       await symlink(path.join(root, ".env"), path.join(root, "notes.txt"));
+      await symlink(path.join(root, ".env"), path.join(root, "sneaky.ts"));
       expect(await read(path.join(root, "notes.txt"))).toMatchObject({ error: "This file type cannot be previewed." });
+      expect(await read(path.join(root, "sneaky.ts"))).toMatchObject({ error: "This file type cannot be previewed." });
       expect(await read(path.join(root, "missing.json"))).toMatchObject({ error: expect.stringContaining("does not exist") });
       const directory = path.join(root, "directory.json");
       await mkdir(directory);
@@ -244,6 +328,15 @@ describe("application IPC", () => {
     });
     expect(mocks.openDesktopApplication).not.toHaveBeenCalled();
     expect(response).toEqual({ opened: true });
+  });
+
+  it("checks the folder on the peer even if it exists on the viewer", async () => {
+    registerApplicationIpcHandlers();
+    const federationTarget = { scope: "remote" as const, instanceId: "owner" };
+    const targetPath = os.tmpdir();
+    expect(await mocks.handlers.get(APPLICATION_WORKSPACE_EXISTS_CHANNEL)?.({}, { federationTarget, targetPath })).toBe(false);
+    expect(mocks.remoteBackendForTarget).toHaveBeenCalledWith(federationTarget);
+    expect(mocks.remoteBackend.applicationWorkspaceExists).toHaveBeenCalledExactlyOnceWith(targetPath);
   });
 
   it("reads application candidates from the selected federation peer", async () => {

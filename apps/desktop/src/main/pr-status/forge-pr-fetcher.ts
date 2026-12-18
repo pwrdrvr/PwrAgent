@@ -7,6 +7,7 @@ import { GitLabPrFetcher, type GitLabPollRequest } from "./gitlab-pr-fetcher";
 import { resolveGitHubReposForDirectory, type GitHubRepoRef } from "./git-remote";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { parseForgePrRefFromUrl, type ForgePrRef } from "./forge-pr-ref";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { parseGithubTerminalDetails, parseGitLabTerminalDetails } from "./pr-terminal-details";
 
 export { parseForgePrRefFromUrl, type ForgePrRef } from "./forge-pr-ref";
@@ -175,10 +176,11 @@ export class ForgePrFetcher {
   }
 
   async fetchPullRequests(refs: ForgePrRef[], options: PollOptions = {}): Promise<PrSummary[]> {
+    const registry = getForgeHostRegistry();
     const results: PrSummary[] = [];
     for (const kind of FORGE_KINDS) {
       if (!this.isProviderEnabled(kind)) continue;
-      const matching = refs.filter((ref) => ref.kind === kind);
+      const matching = refs.filter((ref) => ref.kind === kind && registry.isHostEnabled(kind, ref.host));
       if (!matching.length) continue;
       // The caller owns the aggregate, never a transport's retained array.
       results.push(...await this.providers[kind].fetchRefs(matching, options));

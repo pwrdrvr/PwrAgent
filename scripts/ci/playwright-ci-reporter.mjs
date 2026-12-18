@@ -24,6 +24,7 @@ export default class CiRetryReporter {
       file: path.relative(this.rootDir, test.location.file).split(path.sep).join("/"),
       name: test.titlePath().filter(Boolean).join(" > "),
       outcome: test.outcome(),
+      durationMs: test.results.reduce((sum, attempt) => sum + attempt.duration, 0),
       completed: test.results.length > 0
         && test.results.every((attempt) => attempt.status !== "interrupted")
         && (test.outcome() !== "skipped" || test.expectedStatus === "skipped"),

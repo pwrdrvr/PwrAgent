@@ -4,7 +4,17 @@ import type {
   LaunchpadCreationStatus,
   MaterializeDirectoryLaunchpadRequest,
   MaterializeDirectoryLaunchpadResponse,
+  CodexEnvironmentSetupProgressEvent,
+  ThreadStartupStageId,
 } from "@pwragent/shared/contracts/agent";
+import {
+  applySetupProgressToStartupStages,
+  changeThreadStartupStage,
+  settleThreadStartupStages,
+  type ThreadStartupStageChange,
+} from "@pwragent/shared/thread-startup-stages";
+
+const RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class LaunchpadCreationCancelledError extends Error {
   constructor() {
@@ -44,6 +54,43 @@ export class LaunchpadCreationOperation {
     Object.assign(this.status, update, { updatedAt: Date.now() });
   }
 
+  /** A worktree or provider step; setup steps follow `setupProgress`. */
+  stage(id: ThreadStartupStageId, change: ThreadStartupStageChange = "begin"): void {
+    // Once cancelled, the running step ends as cancelled when the start does,
+    // even if its work finished meanwhile.
+    if (this.status.finishedAt || (this.controller.signal.aborted && change !== "begin")) return;
+    this.update({ stages: changeThreadStartupStage(this.status.stages ?? [], id, change, Date.now()) });
+  }
+
+  setupProgress(event: Pick<CodexEnvironmentSetupProgressEvent, "phase" | "at" | "startedAt" | "durationMs">): void {
+    if (this.status.finishedAt) return;
+    // Cancelling stops the setup command, which then reports failure; the
+    // step ends as cancelled when the start does.
+    const settled = this.controller.signal.aborted && event.phase === "failed"
+      ? { ...event, phase: "stdout" as const }
+      : event;
+    this.update({ stages: applySetupProgressToStartupStages(this.status.stages ?? [], settled) });
+  }
+
+  /** Ends the running step with the start: once, at the start's own end. */
+  private finish(update: Partial<LaunchpadCreationStatus>, outcome?: "failed" | "cancelled"): void {
+    const finishedAt = Date.now();
+    const stages = this.status.stages && settleThreadStartupStages(this.status.stages, finishedAt, outcome);
+    this.update({ ...update, ...(stages ? { stages } : {}), finishedAt, cancellable: false });
+  }
+
+  complete(result: MaterializeDirectoryLaunchpadResponse): void {
+    this.finish({ result, phase: "completed" });
+  }
+
+  fail(error: unknown): void {
+    const cancelled = error instanceof LaunchpadCreationCancelledError;
+    this.finish({
+      phase: cancelled ? "cancelled" : "failed",
+      error: error instanceof Error ? error.message : String(error),
+    }, cancelled ? "cancelled" : "failed");
+  }
+
   /** No await between this gate and dispatch: cancellation has one ordering. */
   commit(): void {
     this.check();
@@ -54,7 +101,12 @@ export class LaunchpadCreationOperation {
 /** Owner-memory only: output events and elapsed ticks never write SQLite. */
 export class LaunchpadCreationOperations {
   private readonly operations = new Map<string, LaunchpadCreationOperation>();
+  // Both expiry indexes are ordered by elapsed time. Pending launches never
+  // enter the finished index and retain their receipt until they settle.
+  private readonly finishedOperations = new Map<string, number>();
   private readonly cancelledBeforeStart = new Map<string, number>();
+
+  constructor(private readonly elapsedNow: () => number = () => performance.now()) {}
 
   cancelAll(): void {
     for (const operation of this.operations.values()) {
@@ -68,12 +120,15 @@ export class LaunchpadCreationOperations {
   }
 
   private prune(): void {
-    const expiredBefore = Date.now() - 24 * 60 * 60 * 1000;
-    for (const [key, operation] of this.operations) {
-      if (operation.status.finishedAt && operation.status.finishedAt < expiredBefore) this.operations.delete(key);
+    const expiredBefore = this.elapsedNow() - RECEIPT_RETENTION_MS;
+    for (const [key, at] of this.finishedOperations) {
+      if (at >= expiredBefore) break;
+      this.finishedOperations.delete(key);
+      this.operations.delete(key);
     }
     for (const [key, at] of this.cancelledBeforeStart) {
-      if (at < expiredBefore) this.cancelledBeforeStart.delete(key);
+      if (at >= expiredBefore) break;
+      this.cancelledBeforeStart.delete(key);
     }
   }
 
@@ -87,13 +142,17 @@ export class LaunchpadCreationOperations {
       if (!operation) {
         // A cancel can overtake request preparation/attachment transfer. Keep
         // a tombstone so its eventual request cannot create a thread.
-        this.cancelledBeforeStart.set(key, Date.now());
+        this.cancelledBeforeStart.delete(key);
+        this.cancelledBeforeStart.set(key, this.elapsedNow());
       } else if (cancellationAccepted && !operation.status.finishedAt) {
         operation.update({ phase: "cancelling", cancellable: false });
         operation.controller.abort();
       }
     }
-    return { operation: operation ? structuredClone(operation.status) : undefined, cancellationAccepted };
+    return {
+      operation: operation ? { ...structuredClone(operation.status), observedAt: Date.now() } : undefined,
+      cancellationAccepted,
+    };
   }
 
   run(
@@ -104,26 +163,33 @@ export class LaunchpadCreationOperations {
     this.prune();
     const key = this.key(request.operationId!, sourceInstanceId);
     const existing = this.operations.get(key);
-    if (existing?.promise) return existing.promise;
+    if (existing?.promise) {
+      if (existing.status.directoryKey !== request.directoryKey) {
+        return Promise.reject(new Error("This startup operation already belongs to another project."));
+      }
+      return existing.promise;
+    }
     const operation = new LaunchpadCreationOperation(request);
+    const receipt = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    // Input preparation may re-enter the owner synchronously. Publish the
+    // shared promise before invoking any startup work.
+    operation.promise = receipt.promise;
     this.operations.set(key, operation);
-    if (this.cancelledBeforeStart.has(key)) operation.controller.abort();
-    operation.promise = (async () => {
+    if (this.cancelledBeforeStart.delete(key)) operation.controller.abort();
+    const startup = (async () => {
       try {
         operation.check();
         const result = await work(operation);
-        operation.update({ result, phase: "completed", finishedAt: Date.now(), cancellable: false });
+        operation.complete(result);
         return result;
       } catch (error) {
-        operation.update({
-          phase: error instanceof LaunchpadCreationCancelledError ? "cancelled" : "failed",
-          error: error instanceof Error ? error.message : String(error),
-          finishedAt: Date.now(),
-          cancellable: false,
-        });
+        operation.fail(error);
         throw error;
+      } finally {
+        this.finishedOperations.set(key, this.elapsedNow());
       }
     })();
-    return operation.promise;
+    void startup.then(receipt.resolve, receipt.reject);
+    return receipt.promise;
   }
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { ReadHtmlPreviewAssetsRequest } from "@pwragent/shared/contracts/settings";
 import { HTML_PREVIEW_FRAME_NAME } from "../../../../shared/html-preview";
 import { splitFilePath } from "./FileViewerHeader";
 import { BanIcon, FileCodeIcon, ShieldIcon } from "../../icons";
@@ -52,6 +53,8 @@ export function HtmlFilePreview(props: {
   path: string;
   /** Opens another previewable file the page links to. */
   onOpenLocalFile?: (path: string) => void;
+  /** Owning thread context used to approve WSL/UNC workspace roots for assets. */
+  thread?: ReadHtmlPreviewAssetsRequest["thread"];
   /** The thread's own directories or its agent's scratchpad hold the page. */
   threadWorkspace?: boolean;
 }) {
@@ -75,8 +78,12 @@ export function HtmlFilePreview(props: {
     if (!readHtmlPreviewAssets) {
       return { assets: [], skipped: [], error: "Files beside this page are not loaded here." };
     }
-    return await readHtmlPreviewAssets({ path: props.path, refs });
-  }, [props.path, readHtmlPreviewAssets]);
+    return await readHtmlPreviewAssets({
+      path: props.path,
+      refs,
+      ...(props.thread ? { thread: props.thread } : {}),
+    });
+  }, [props.path, props.thread, readHtmlPreviewAssets]);
 
   useEffect(() => {
     let cancelled = false;

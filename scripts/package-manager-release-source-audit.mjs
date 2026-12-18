@@ -72,7 +72,7 @@ export function caskMetadata(text) {
   const hashes = mapping(field("sha256"));
   // livecheck's `url :url` is not a download declaration.
   const urls = [...text.matchAll(/^[ \t]+url[ \t]+(["'][^\n]+)$/gm)];
-  if (urls.length !== 1 || !stable(version) || arch.arm !== "arm64" || arch.intel !== "universal") {
+  if (urls.length !== 1 || !stable(version) || arch.arm !== "arm64" || !["x64", "universal"].includes(arch.intel)) {
     throw new Error("Unsupported cask version, URL or architectures");
   }
   const url = quoted(urls[0][1]);

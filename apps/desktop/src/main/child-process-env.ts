@@ -37,3 +37,50 @@ export function buildPwrAgentChildProcessEnv(
 ): NodeJS.ProcessEnv {
   return mergePwrAgentChildProcessEnv({}, ...sources);
 }
+
+function isParentDevRunnerEnvKey(upperKey: string): boolean {
+  return (
+    upperKey === "NODE_ENV" ||
+    upperKey === "NODE_ENV_ELECTRON_VITE" ||
+    upperKey === "INIT_CWD" ||
+    upperKey === "NPM_EXECPATH" ||
+    upperKey === "NPM_NODE_EXECPATH" ||
+    upperKey === "NPM_COMMAND" ||
+    // pnpm exports every resolved .npmrc setting as npm_config_*; a setup
+    // script that wants one can still export it.
+    upperKey.startsWith("NPM_CONFIG_") ||
+    upperKey.startsWith("NPM_LIFECYCLE_") ||
+    upperKey.startsWith("NPM_PACKAGE_")
+  );
+}
+
+function isParentElectronRuntimeEnvKey(upperKey: string): boolean {
+  return (
+    upperKey.startsWith("ELECTRON_") ||
+    upperKey === "VITE_DEV_SERVER_URL" ||
+    upperKey.startsWith("MAIN_VITE_") ||
+    upperKey.startsWith("PRELOAD_VITE_") ||
+    upperKey.startsWith("RENDERER_VITE_")
+  );
+}
+
+/**
+ * Strip PwrAgent's own Electron runtime and parent `pnpm dev` / npm lifecycle
+ * variables so spawned setup commands and client-hosted terminals do not
+ * inherit dev-runner state.
+ */
+export function stripParentPwrAgentDevAndElectronEnv(
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const sanitized = buildPwrAgentChildProcessEnv(env);
+  for (const key of Object.keys(sanitized)) {
+    const upperKey = key.toUpperCase();
+    if (
+      isParentElectronRuntimeEnvKey(upperKey)
+      || isParentDevRunnerEnvKey(upperKey)
+    ) {
+      delete sanitized[key];
+    }
+  }
+  return sanitized;
+}

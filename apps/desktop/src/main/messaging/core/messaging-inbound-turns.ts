@@ -7,8 +7,13 @@ import { rememberBoundedMap } from "../../bounded-map";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { parseCodexTurnErrorMessage } from "@pwragent/shared/codex-turn-error";
+import {
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  AppServerCollaborationModeRequest,
   CodexEnvironmentSetupProgressEvent,
   MaterializedDirectoryLaunchpadThread,
 } from "@pwragent/shared/contracts/agent";
@@ -195,7 +200,16 @@ export class MessagingInboundTurns {
         ) {
           return;
         }
+        const planReviewCard = pendingIntent.intent.kind === "questionnaire"
+          && pendingIntent.intent.planReview !== undefined;
         if (
+          planReviewCard
+          && await this.context.host().handlePlanReviewTextAnswer(pendingIntent, event)
+        ) {
+          return;
+        }
+        if (
+          !planReviewCard &&
           pendingIntent.intent.kind === "questionnaire" &&
           await this.context.host().handleQuestionnaireTextAnswer(pendingIntent, event)
         ) {
@@ -205,9 +219,10 @@ export class MessagingInboundTurns {
           await this.appendPendingNewThreadPrompt(pendingNewThread, event);
           return;
         }
+        // Any other reply to a plan card is an ordinary message, as on desktop.
         if (isSkillSelectionNoticeIntent(pendingIntent.intent)) {
           await this.context.store.deletePendingIntent(pendingIntent.id);
-        } else if (mapped.kind === "ambiguous") {
+        } else if (mapped.kind === "ambiguous" && !planReviewCard) {
           await this.context.host().deliver(
             buildConfirmationIntent({
               id: this.context.host().newIntentId("ambiguous-reply"),
@@ -1422,6 +1437,8 @@ export class MessagingInboundTurns {
   async startPreparedInput(params: {
     admissionState?: MessagingThreadAdmissionState;
     binding: MessagingBindingRecord;
+    /** Plan mode for a Request changes reply, on a backend that takes it. */
+    collaborationMode?: AppServerCollaborationModeRequest;
     event?: MessagingInboundEvent;
     input: AppServerTurnInputItem[];
     navigation?: MessagingNavigationContext;
@@ -1479,10 +1496,7 @@ export class MessagingInboundTurns {
         executionResolution,
       );
       const turnSettingsResolutionCompletedAt = this.context.now();
-      if (
-        turnSettings.executionMode === "full-access" &&
-        targetThread?.executionMode === "full-access"
-      ) {
+      if (turnSettings.executionMode === "full-access") {
         const fullAccessControlsLoadStartedAt = this.context.now();
         const controlsResolution = this.context.host().resolveFullAccessControls();
         const fullAccessControlsLoadAwaitCount = isPromiseLike(controlsResolution)
@@ -1507,7 +1521,7 @@ export class MessagingInboundTurns {
           allowed,
           controlsSource,
           policyRevision: this.context.config.fullAccessPolicyRevision?.(),
-          targetThreadFound: true,
+          targetThreadFound: targetThread !== undefined,
           targetThreadLookupMs:
             targetThreadLookupCompletedAt - targetThreadLookupStartedAt,
           executionModeResolutionMs:
@@ -1594,6 +1608,15 @@ export class MessagingInboundTurns {
         ...inboundTiming,
         ...stageTiming,
       });
+      // Re-resolve the sender after asynchronous preparation/policy work.
+      // Inheriting an existing Full Access session still requires that grant;
+      // a lower per-turn override is not a safe substitute on every backend.
+      const dispatchEvent = params.event ?? startingOrigin?.event;
+      if (turnSettings.executionMode === "full-access") {
+        if (!dispatchEvent) return "failed";
+        const permitted = this.context.host().requireFullAccessReply(dispatchEvent, federationTargetForBinding(params.binding) !== undefined);
+        if (isPromiseLike(permitted) ? !await permitted : !permitted) return "failed";
+      }
       const started = await this.context.backend.startTurn({
         backend: params.binding.backend,
         federationTarget: federationTargetForBinding(params.binding),
@@ -1601,6 +1624,7 @@ export class MessagingInboundTurns {
         input: params.input,
         messageOrigin: messageOriginForInboundEvent(params.event, startingOrigin?.source?.ref),
         ...turnSettings,
+        ...(params.collaborationMode ? { collaborationMode: params.collaborationMode } : {}),
       });
       const startTurnAcceptedAt = this.context.now();
       const acceptanceTiming = params.event
@@ -1725,9 +1749,35 @@ export class MessagingInboundTurns {
         await this.revokeDefaultAgentRouteForFailedStart(params.binding);
       }
       await this.waitForPendingTurnFailureHandlers(params.binding);
-      const errorMessage = parseCodexTurnErrorMessage(
-        error instanceof Error ? error.message : String(error),
-      );
+      const rawErrorMessage = error instanceof Error ? error.message : String(error);
+      const unavailableModel = parseUnavailableModelError(rawErrorMessage);
+      if (unavailableModel) {
+        if (params.event) {
+          await this.context.host().presentUnavailableModelPicker(
+            params.binding,
+            params.event,
+            unavailableModel.model,
+          );
+          return "failed";
+        }
+        await this.context.host().deliver(
+          buildErrorIntent({
+            id: this.context.host().newIntentId("turn-start-model-unavailable"),
+            createdAt: this.context.now(),
+            title: "Model unavailable",
+            body: formatUnavailableModelRecoveryPrompt({
+              model: unavailableModel.model,
+              providerLabel: params.binding.backend,
+              hasContext: true,
+            }),
+            recoverable: true,
+          }),
+          params.binding,
+          params.event,
+        );
+        return "failed";
+      }
+      const errorMessage = parseCodexTurnErrorMessage(rawErrorMessage);
       if (startingOrigin?.reportedStartFailureText === errorMessage) {
         return "failed";
       }

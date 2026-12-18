@@ -30,11 +30,8 @@
 //     Default — scans PwrAgent's `docs/assets/screenshots/` (the
 //     README capture set).
 //   node filter-noise-screenshots.mjs --root <path>
-//     Treats <path> as a separate git repo and scans every
-//     modified PNG inside it (used after `screenshot:docs-site` to
-//     filter PNGs landing in the sibling docs.pwragent.ai
-//     checkout, which is a screenshots-only repo so no dir filter
-//     is needed).
+//     Scans modified PNGs under the site checkout's
+//     `assets/screenshots/` (used after `screenshot:docs-site`).
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -49,11 +46,7 @@ const externalRoot =
     ? args[rootArgIndex + 1]
     : null;
 
-// In default mode we filter to known screenshot dirs to avoid
-// touching random PNGs elsewhere in the repo. In --root mode the
-// target repo is assumed to be screenshots-only (e.g.
-// docs.pwragent.ai) so we scan every modified .png.
-const TARGET_DIRS = ["docs/assets/screenshots/"];
+const screenshotPath = externalRoot ? "assets/screenshots/" : "docs/assets/screenshots/";
 
 function repoRoot() {
   if (externalRoot) {
@@ -70,17 +63,15 @@ function repoRoot() {
 }
 
 function listModifiedPngs(root) {
-  const status = execFileSync("git", ["status", "--porcelain", "--"], {
+  const status = execFileSync("git", ["status", "--porcelain", "--", screenshotPath], {
     cwd: root,
     encoding: "utf8",
   });
-  const paths = status
+  return status
     .split("\n")
     .filter((line) => /^[ MA]M /.test(line) || /^M[ MA] /.test(line))
     .map((line) => line.slice(3).trim())
     .filter((p) => p.endsWith(".png"));
-  if (externalRoot) return paths;
-  return paths.filter((p) => TARGET_DIRS.some((dir) => p.startsWith(dir)));
 }
 
 function extractHeadBlob(root, relPath, outPath) {

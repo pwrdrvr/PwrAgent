@@ -3,7 +3,7 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import {
   describe,
   expect,
@@ -545,6 +545,50 @@ describe("DesktopBackendRegistry", () => {
     } as AppServerPendingRequestNotification);
 
     expect(response).toEqual({ decision: "cancel" });
+    expect(events.map((event) => event.notification.method)).toEqual([
+      "thread/turnQueue/updated",
+    ]);
+
+    unsubscribe();
+    await registry.close();
+  });
+
+  it("auto-cancels approval requests from a Codex worker an automation spawned", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+    });
+    const events: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      events.push(event);
+    });
+
+    await registry.startAutomationHeadlessTurn({
+      backend: "codex",
+      agentThreadId: "agent-thread-1",
+      automationName: "Check weather",
+      automationRunId: "run-1",
+      input: [{ type: "text", text: "Check whether it will rain." }],
+    });
+    // The run's thread spawned a native worker, which asks on its own thread.
+    registryModules(registry).subAgentMonitorService.setCodexNativeSubAgentParent("worker-1", "thread-1");
+
+    const response = await codexClient.emitRequest({
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "worker-1",
+        turnId: "worker-turn-1",
+        itemId: "call-1",
+        requestId: "worker-approval-1",
+        command: "curl https://example.com",
+      },
+    } as AppServerPendingRequestNotification);
+
+    expect(response).toEqual({ decision: "cancel" });
+    expect(registry.listPendingServerRequests()).toEqual([]);
     expect(events.map((event) => event.notification.method)).toEqual([
       "thread/turnQueue/updated",
     ]);

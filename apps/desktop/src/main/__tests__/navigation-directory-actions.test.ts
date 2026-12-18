@@ -1,10 +1,15 @@
+import { createHash } from "node:crypto";
+import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import type { ArchiveThreadRequest, ArchiveThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { deriveInboxState } from "@pwragent/shared/inbox";
+import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { markAgentProjectRead } from "../app-server/agent-project-read";
 import { buildPwrAgentThreadToolRouter } from "../agent-tools/pwragent-thread-agent-tools";
@@ -18,7 +23,9 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 const mocks = vi.hoisted(() => ({ loadIndex: vi.fn(), publish: vi.fn(),
   listeners: new Set<(event: AgentEvent) => void>(), store: undefined as SqliteOverlayStore | undefined,
 }));
-vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: mocks.loadIndex }));
+vi.mock("../app-server/navigation-query-source", () => ({
+  loadLocalNavigationQueryIndex: mocks.loadIndex, loadSidebarNavigationQueryIndex: mocks.loadIndex,
+}));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => mocks.store }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({
   publishLocalEvent: mocks.publish,
@@ -160,7 +167,7 @@ it.each([
 
 it("rejects a membership check invalidated during the owner read", async () => {
   mocks.loadIndex.mockImplementation(async () => {
-    for (const listener of mocks.listeners) listener({ backend: "codex", notification: { method: "directory/pin/removed", params: { directoryKey: key } } });
+    for (const listener of mocks.listeners) listener({ backend: "codex", notification: { method: "navigation/directory/removed", params: { directoryKey: key } } });
     return { threads: [], directories: [directory] };
   });
   await expect(removeLocalNavigationDirectory({ directoryKey: key })).rejects.toThrow("Owner state changed");
@@ -203,6 +210,30 @@ it("keeps unread state when verified membership includes a thread displayed unde
   expect(mocks.publish).not.toHaveBeenCalled();
 });
 
+it.each(["archive", "mark read"])("refuses to %s a project when its displayed membership differs from the fresh owner reads", async (action) => {
+  const threads = ["shown", "moved"].map((id): NavigationThreadSummary => ({ id, source: "codex", title: id, titleSource: "derived",
+    linkedDirectories: [], updatedAt: 1, inbox: { inInbox: true } }));
+  mocks.loadIndex.mockResolvedValue({ threads, directories: [{ ...directory, threadKeys: ["codex:shown", "codex:moved"] }] });
+  const ref = buildFederatedThreadRef({ backend: "codex", instanceId: "peer", threadId: "mounted" });
+  const visible = projectNavigationQuery({
+    index: { threads: [threads[0]!, { ...threads[0]!, id: "mounted", federation: { ref, instanceLabel: "Peer" } }],
+      directories: [{ ...directory, threadKeys: ["codex:shown", federatedThreadIdentityKey(ref)] }] },
+    request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer", query: { kind: "directory-index" } },
+  }).directories[0];
+  expect(visible?.counts.total).toBe(2);
+  expect(visible?.ownerMembershipRevision).toBe(createHash("sha256")
+    .update(JSON.stringify([key, ["codex:shown"]])).digest("base64url"));
+  const archive = vi.fn();
+  const request = { directoryKey: key, displayedMembershipRevision: visible?.ownerMembershipRevision };
+  const { writes } = await measureSqliteWrites(async () => {
+    const result = action === "archive" ? removeLocalNavigationDirectory({ ...request, archiveThreads: true }, archive)
+      : markLocalNavigationDirectorySeen(request);
+    await expect(result).rejects.toThrow("Directory membership changed");
+  });
+  expect(archive).not.toHaveBeenCalled();
+  expect(writes.commits).toBe(0);
+});
+
 it("does not mark unread state when owner directory membership is incomplete", async () => {
   const { markLocalNavigationDirectorySeen } = await import("../app-server/navigation-directory-actions");
   mocks.loadIndex.mockResolvedValue({ threads: [], directories: [{ ...directory, threadKeys: ["codex:unloaded"] }] });
@@ -229,7 +260,7 @@ it("identifies the event that interrupted a directory mark-read check", async ()
 
 it.each<AgentEvent>([
   { backend: "codex", notification: { method: "thread/started", params: { thread: { id: "new-thread" } } } },
-  { backend: "codex", notification: { method: "directory/pin/removed", params: { directoryKey: key } } },
+  { backend: "codex", notification: { method: "navigation/directory/removed", params: { directoryKey: key } } },
   { backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/parent/set" } } },
 ])("reports nested or absent thread identity for $notification.method", async (event) => {
   mocks.loadIndex.mockImplementation(async () => {
@@ -365,6 +396,33 @@ it("retains the project when a member fails to archive", async () => {
   })).rejects.toThrow("Archive failed");
   expect(await mocks.store!.getDirectoryLaunchpad({ directoryKey: key })).toBeDefined();
   expect(mocks.publish).not.toHaveBeenCalled();
+});
+
+// Rule: Archive Threads archives every idle member, skips and counts each
+// working one, and keeps the project while any working thread remains in it.
+it("skips and counts working members and keeps their project (oracle)", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 5 }), async (working) => {
+    const runDb = openInMemoryStateDb();
+    mocks.store = new SqliteOverlayStore(runDb);
+    try {
+      await mocks.store.upsertDirectoryLaunchpad({ directoryKey: key, directoryKind: "directory", directoryLabel: "Repo", directoryPath: "/repo",
+        backend: "codex", workMode: "local", executionMode: "default", prompt: "Unsent launchpad", createdAt: 1, updatedAt: 1, registeredAt: 1 });
+      const threads = working.map((_busy, index) => ({ id: `member-${index}`, source: "codex" }));
+      const index = { threads, directories: [{ ...directory, threadKeys: threads.map((thread) => `codex:${thread.id}`) }] };
+      mocks.loadIndex.mockReset().mockResolvedValueOnce(index).mockResolvedValueOnce(index)
+        .mockResolvedValue({ threads: [], directories: [directory] });
+      const archive = vi.fn(async ({ threadId }: ArchiveThreadRequest): Promise<ArchiveThreadResponse> => {
+        const busy = working[Number(threadId.slice("member-".length))];
+        return { backend: "codex", threadId, archivedAt: busy ? 0 : 1, cleanup: [], ...(busy ? { refusal: "running" as const } : {}) };
+      });
+      const response = await removeLocalNavigationDirectory({ directoryKey: key, archiveThreads: true }, archive);
+      const busy = working.filter(Boolean).length;
+      expect(archive).toHaveBeenCalledTimes(working.length);
+      expect(response.skippedBusy).toBe(busy || undefined);
+      expect(response.registrationRetained).toBe(busy ? true : undefined);
+      expect(await mocks.store.getDirectoryLaunchpad({ directoryKey: key }) !== undefined).toBe(busy > 0);
+    } finally { runDb.close(); }
+  }), { numRuns: 5, examples: [[[true]], [[false, true]]] });
 });
 
 it("retains a project if new threads arrive while archiving", async () => {

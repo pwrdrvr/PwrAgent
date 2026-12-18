@@ -74,6 +74,32 @@ describe("federated content search", () => {
     expect((await search).remoteInstances?.every((instance) => !instance.searching)).toBe(true);
   });
 
+  it("does not rescore a discarded result when another owner finishes", async () => {
+    const pending = Promise.withResolvers<ThreadSearchResponse>();
+    const publishedLocal = Promise.withResolvers<void>();
+    const readDiscardedScore = vi.fn(() => 1);
+    const row: ThreadSearchResponse["results"][number] = {
+      backend: "codex", source: "codex", threadId: "best", identityKey: "best", title: "Best",
+      linkedDirectories: [], score: 10, confidence: "high", matchReasons: [], snippets: [],
+    };
+    const discarded = {
+      ...row, threadId: "discarded", identityKey: "discarded",
+      get score() { return readDiscardedScore(); },
+    };
+    const search = searchFederatedContent({
+      request: { query: "thread", limit: 1 },
+      local: async () => response([row, discarded]),
+      peers: [peer("slow", vi.fn(() => pending.promise))],
+      onProgress: () => publishedLocal.resolve(),
+    });
+    await publishedLocal.promise;
+    readDiscardedScore.mockClear();
+    pending.resolve(response([{ ...row, threadId: "remote", score: 20 }]));
+
+    expect((await search).results.map(({ threadId }) => threadId)).toEqual(["remote"]);
+    expect(readDiscardedScore).not.toHaveBeenCalled();
+  });
+
   it("forwards the complete search request and preserves remote truncation and content errors", async () => {
     const request: ThreadSearchRequest = { query: "DKIM @example", contentMode: "required", limit: 1,
       filters: { backend: "acp:grok", includeArchived: true, models: ["grok"], projectKeys: ["example"],

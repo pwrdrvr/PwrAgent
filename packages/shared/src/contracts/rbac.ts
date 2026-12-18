@@ -601,6 +601,10 @@ export function resolveEffectivePermissions(
 ): RbacResolution {
   const roleById = new Map<string, RbacRoleDefinition>();
   for (const role of input.roles) {
+    const existing = roleById.get(role.id);
+    if (existing?.builtIn && !role.builtIn) {
+      continue;
+    }
     roleById.set(role.id, role);
   }
 
@@ -658,8 +662,11 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
   schedule: "thread.control.schedule",
   scheduled: "thread.control.schedule",
   status: "thread.status.view",
+  todos: "thread.status.view",
   continue: "message.reply",
   review: "message.reply",
+  // `/p` sends a saved prompt to the bound thread as a message.
+  p: "message.reply",
   detach: "thread.detach",
   monitor: "thread.monitor",
 };
@@ -667,7 +674,9 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
 export function permissionForCommandVerb(
   verb: string,
 ): MessagingPermissionId | undefined {
-  return COMMAND_VERB_PERMISSIONS[verb];
+  return Object.hasOwn(COMMAND_VERB_PERMISSIONS, verb)
+    ? COMMAND_VERB_PERMISSIONS[verb]
+    : undefined;
 }
 
 /**
@@ -685,6 +694,7 @@ export function permissionForCommandVerb(
  */
 export const STATUS_ACTION_PERMISSIONS: Record<string, MessagingPermissionId> = {
   "status:refresh": "thread.status.view",
+  "status:todos": "thread.status.view",
   "status:model": "thread.settings.model",
   "status:set-model": "thread.settings.model",
   "status:reasoning": "thread.settings.reasoning",
@@ -745,7 +755,73 @@ export function permissionForActionId(
   if (actionId.startsWith("skills:")) {
     return "thread.settings.skills";
   }
-  return STATUS_ACTION_PERMISSIONS[actionId];
+  // Pinned to-do navigator actions: read/paging stays on status view; closing
+  // cards requires organize; pre-dispatch config and dispatch map to the
+  // matching thread/tool permissions.
+  if (actionId.startsWith("todo:")) {
+    return permissionForTodoActionId(actionId);
+  }
+  return Object.hasOwn(STATUS_ACTION_PERMISSIONS, actionId)
+    ? STATUS_ACTION_PERMISSIONS[actionId]
+    : undefined;
+}
+
+function permissionForTodoActionId(
+  actionId: string,
+): MessagingPermissionId | undefined {
+  switch (actionId) {
+    case "todo:prev":
+    case "todo:next":
+    case "todo:refresh":
+    case "todo:back":
+    case "todo:config:back":
+    case "todo:full-access:cancel":
+      return "thread.status.view";
+    case "todo:dismiss":
+    case "todo:done":
+      return "thread.control.organize";
+    case "todo:config:provider":
+    case "todo:config:set-provider":
+    case "todo:config:model":
+    case "todo:config:set-model":
+      return "thread.settings.model";
+    case "todo:config:reasoning":
+    case "todo:config:set-reasoning":
+      return "thread.settings.reasoning";
+    case "todo:config:speed":
+    case "todo:config:set-speed":
+      return "thread.settings.fast_mode";
+    case "todo:config:machine":
+    case "todo:config:set-machine":
+      return "federation.remote_control";
+    case "todo:config:access":
+    case "todo:config:set-access":
+      return "thread.settings.execution_mode";
+    case "todo:config:work-mode":
+    case "todo:config:set-work-mode":
+    case "todo:config:placement":
+    case "todo:config:set-placement":
+    case "todo:dispatch:start_thread":
+    case "todo:reconcile:start_thread":
+      return "thread.new";
+    case "todo:dispatch:send_message":
+      return "tools.thread_orchestration";
+    case "todo:dispatch:merge_pull_request":
+    case "todo:dispatch:add_forge_hands_off_rule":
+      return "tools.forge_write";
+    // A review, or marking a held prerequisite done, resumes the card's own thread.
+    case "todo:dispatch:start_review":
+    case "todo:dispatch:mark_dependency_done":
+      return "message.reply";
+    case "todo:full-access:accept":
+    case "todo:full-access:dismiss":
+      return "thread.execution.full_access";
+    default:
+      if (actionId.startsWith("todo:config:model:")) {
+        return "thread.settings.model";
+      }
+      return "thread.status.view";
+  }
 }
 
 /**
@@ -760,6 +836,7 @@ export type MessagingDynamicToolCategory =
   | "app_management"
   | "thread_orchestration"
   | "messaging_context"
+  | "federation_placement"
   | "mcp_connections"
   | "star_map";
 
@@ -775,10 +852,16 @@ export type MessagingDynamicToolCategory =
  *         (model, reasoning, fast mode, rename, execution mode) and is gated
  *         PER FIELD via `permissionsForThreadMutation`, at parity with the
  *         status-card buttons (including the Full Access danger gate).
- *       · `attach_thread_pull_request` is a write → `tools.thread_orchestration`.
+ *       · `attach_thread_pull_request` and `detach_thread_pull_request` manage
+ *         PR attachments alongside `watch_thread_pull_request` → `tools.thread_inspection`.
  *       · `mark_project_read` changes seen state → `thread.control.organize`.
+ *       · `manage_thread_reactions` inspects/edits emoji reactions →
+ *         `thread.control.organize`.
  *       · `schedule_follow_up` queues a later turn on the calling thread →
  *         `thread.control.schedule`, as `/schedule` and `/scheduled` do.
+ *       · `notify_operator` raises a notice for the operator now or later,
+ *         stored as a scheduled action on the calling thread →
+ *         `thread.control.schedule`.
  *       · `apply_thread_maintenance` archives threads and removes checkouts →
  *         `thread.control.archive`. `scan_thread_maintenance` reads only, and
  *         `open_thread_maintenance` only shows a dialog on this machine, so
@@ -804,13 +887,13 @@ export function permissionForDynamicTool(
       if (tool === "rename_current_thread") {
         return "thread.settings.name";
       }
-      if (tool === "mark_project_read") {
+      if (tool === "mark_project_read" || tool === "manage_thread_reactions") {
         return "thread.control.organize";
       }
       if (tool === "apply_thread_maintenance") {
         return "thread.control.archive";
       }
-      if (tool === "mutate_thread") {
+      if (tool === "mutate_thread" || tool === "mutate_threads") {
         // Handled per-field by permissionsForThreadMutation (args-aware).
         return undefined;
       }
@@ -818,8 +901,13 @@ export function permissionForDynamicTool(
         // The agent's own `/schedule`: the same permission as the command.
         return "thread.control.schedule";
       }
-      if (tool === "attach_thread_pull_request") {
-        return "tools.thread_orchestration";
+      if (tool === "notify_operator") {
+        // A notice the operator gets now or later, as a scheduled action on
+        // the calling thread: the follow-up's permission.
+        return "thread.control.schedule";
+      }
+      if (tool === "attach_thread_pull_request" || tool === "detach_thread_pull_request") {
+        return "tools.thread_inspection";
       }
       return "tools.thread_inspection";
     case "forge":
@@ -827,6 +915,8 @@ export function permissionForDynamicTool(
     case "thread_orchestration":
       if (tool === "register_thread_worktree") return "thread.control.archive";
       return "tools.thread_orchestration";
+    case "federation_placement":
+      return tool === "create_instance_thread" ? "thread.new" : "tools.thread_inspection";
     case "automation_inspection":
     case "app_management":
     case "mcp_connections":
@@ -862,9 +952,11 @@ export function permissionForDynamicTool(
  * `THREAD_MUTATION_FIELD_PERMISSIONS` map below fails to compile until you gate
  * it, closing the "new field ships ungated" hazard.
  *
- * The omitted fields SELECT the thread rather than change it, so they carry no
- * per-field permission of their own:
- *   - `backend` / `threadId` / `dryRun` — plain envelope.
+ * The omitted fields SELECT the thread or control execution rather than change
+ * thread state, so they carry no per-field permission of their own:
+ *   - `backend` / `threadId` / `dryRun` / `waitForCleanup` — plain envelope /
+ *     execution control (`waitForCleanup` is only accepted with `archive: true`,
+ *     which already requires `thread.control.archive`).
  *   - `instanceId` / `includeRemote` — federation targeting. `includeRemote`
  *     defaults to TRUE, so a messaging-originated `mutate_thread` already
  *     resolves across connected peers unless the caller opts out. Which
@@ -876,8 +968,23 @@ export function permissionForDynamicTool(
  */
 export type ThreadMutationFields = Omit<
   MutateThreadToolArgs,
-  "backend" | "threadId" | "dryRun" | "instanceId" | "includeRemote"
+  "backend" | "threadId" | "dryRun" | "waitForCleanup" | "instanceId" | "includeRemote"
 >;
+
+/**
+ * Compile-time exhaustiveness guard: every mutable field accepted by
+ * `mutate_threads` must exist in `ThreadMutationFields` so RBAC per-field
+ * permission checks can never silently miss a newly added bulk mutation field.
+ */
+type BulkThreadMutationFields = Omit<
+  import("./thread-tools").MutateThreadsToolArgs,
+  "targets" | "dryRun" | "waitForCleanup" | "includeRemote"
+>;
+type AssertBulkFieldsSubsetOfSingle = keyof BulkThreadMutationFields extends keyof ThreadMutationFields
+  ? true
+  : never;
+const _assertBulkThreadMutationFieldsMapped: AssertBulkFieldsSubsetOfSingle = true;
+void _assertBulkThreadMutationFieldsMapped;
 
 type ThreadMutationFieldRule = (value: unknown) => MessagingPermissionId[];
 
@@ -913,6 +1020,7 @@ const THREAD_MUTATION_FIELD_PERMISSIONS: Record<
   // handoff decision, not organizing, so it takes the handoff permission.
   locked: () => ["thread.control.handoff"],
   lockNote: () => ["thread.control.handoff"],
+  settled: () => ["thread.control.organize"],
   // Grouping is sidebar organization, like a pin.
   parentThreadId: () => ["thread.control.organize"],
   parentBackend: () => ["thread.control.organize"],
@@ -943,26 +1051,39 @@ const THREAD_MUTATION_FIELD_PERMISSIONS: Record<
 export function toolArgsTargetRemoteInstance(
   args: Record<string, unknown> | null | undefined,
 ): boolean {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return false;
   }
-  const instanceId = args.instanceId;
+  const instanceId = Object.hasOwn(args, "instanceId") ? args.instanceId : undefined;
   if (typeof instanceId === "string" && instanceId.trim().length > 0) {
     return true;
   }
-  return args.includeRemote === true;
+  if (Object.hasOwn(args, "targets") && Array.isArray(args.targets)) {
+    for (const target of args.targets) {
+      if (!target || typeof target !== "object" || Array.isArray(target)) continue;
+      const targetRecord = target as Record<string, unknown>;
+      const targetInstanceId = Object.hasOwn(targetRecord, "instanceId")
+        ? targetRecord.instanceId
+        : undefined;
+      if (typeof targetInstanceId === "string" && targetInstanceId.trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return Object.hasOwn(args, "includeRemote") && args.includeRemote === true;
 }
 
 export function permissionsForThreadMutation(
   args: Record<string, unknown> | null | undefined,
 ): MessagingPermissionId[] {
-  if (!args || typeof args !== "object") {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
     return [];
   }
   const required = new Set<MessagingPermissionId>();
   for (const field of Object.keys(
     THREAD_MUTATION_FIELD_PERMISSIONS,
   ) as (keyof ThreadMutationFields)[]) {
+    if (!Object.hasOwn(args, field)) continue;
     const value = args[field];
     if (value === undefined) continue;
     for (const permission of THREAD_MUTATION_FIELD_PERMISSIONS[field](value)) {

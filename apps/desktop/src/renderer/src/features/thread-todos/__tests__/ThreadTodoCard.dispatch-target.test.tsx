@@ -1,5 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { chooseSpeed, openModelSettings, speedChoices } from "../../../test/model-settings";
+import {
+  accessPanelStopValues,
+  chooseAccessPanelStop,
+  openAccessPickerFrom,
+} from "../../../test/access-picker";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary, ListBackendsRequest } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -177,7 +182,7 @@ async function openPicker() {
   await settle();
 }
 
-const optionNames = () => screen.queryAllByRole("option").map((option) => option.querySelector(".jump-palette__row-title")?.textContent);
+const optionNames = () => screen.queryAllByRole("row").map((row) => row.querySelector(".jump-palette__row-title")?.textContent);
 
 describe("to-do dispatch target", () => {
   it("previews an existing thread request without sending until the operator clicks Send", async () => {
@@ -188,7 +193,7 @@ describe("to-do dispatch target", () => {
     expect(screen.queryByRole("button", { name: /^Machine:/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
     await search("42");
-    await act(async () => { fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("row", { name: /Refresh PR #42/ })); });
     expect(onRun).not.toHaveBeenCalled();
     expect(api.getNavigationQueryPage).toHaveBeenCalledWith(
       expect.objectContaining({ inventory: "owner", query: { kind: "search", text: "42" } }), expect.any(String));
@@ -263,14 +268,14 @@ describe("to-do dispatch target", () => {
     });
     await openPicker();
     expect(optionNames()).toEqual(["Rebalance desktop E2E shard durations"]);
-    expect(within(screen.getByRole("option")).getByText("ci/refit-desktop-e2e-shards")).toBeTruthy();
-    expect(within(screen.getByRole("option")).getByText("PwrAgnt")).toBeTruthy();
+    expect(within(screen.getByRole("row")).getByText("ci/refit-desktop-e2e-shards")).toBeTruthy();
+    expect(within(screen.getByRole("row")).getByText("PwrAgnt")).toBeTruthy();
     await search("bench");
     expect(optionNames()).toEqual(["Benchmark the limiter under load"]);
     await search("refresh");
     expect(optionNames()).toEqual(["Refresh PR #42"]);
     await search("quarterly forecast");
-    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
     expect(screen.getByText("No threads match")).toBeTruthy();
   });
 
@@ -318,9 +323,9 @@ describe("to-do dispatch target", () => {
     await search("refresh pr");
     expect(optionNames()).toEqual(["Refresh PR #42", "Refresh PR #42 on the lab"]);
     expect(screen.getByText("Other instances")).toBeTruthy();
-    const peer = screen.getAllByRole("option")[1]!;
+    const peer = screen.getAllByRole("row")[1]!;
     expect(peer.textContent).toContain("lab-mini / default");
-    fireEvent.click(within(peer).getByRole("button", { name: /Refresh PR #42 on the lab/ }));
+    fireEvent.click(peer);
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     expect(onRun).toHaveBeenCalledWith(card, { messageTarget: {
       backend: "codex", threadId: "lab-thread", title: "Refresh PR #42 on the lab",
@@ -338,7 +343,7 @@ describe("to-do dispatch target", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Handoff options" })); });
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Send to thread…" }));
     await search("42");
-    fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ }));
+    fireEvent.click(screen.getByRole("row", { name: /Refresh PR #42/ }));
     expect(onRun).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     const selected = onRun.mock.calls[0]?.[1]?.messageTarget;
@@ -580,7 +585,7 @@ describe("to-do dispatch target", () => {
     await closeModelPanel();
     await choose("Machine for the new thread", "studio");
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenLastCalledWith(card, { modelSettings: thread, environment: "dev" });
+    expect(onRun).toHaveBeenLastCalledWith(card, { modelSettings: thread, workMode: "local", environment: "dev" });
     await choose("Machine for the new thread", "win-lab / dev");
     await settle();
     expect(chip("Model for the new thread").getAttribute("aria-label")).toBe("Model for the new thread: OpenAI, GPT-6.1-Sol, high effort");
@@ -595,8 +600,9 @@ describe("to-do dispatch target", () => {
     expect(chip(MODEL).getAttribute("data-speed")).toBe("standard");
     expect(chip(MODEL).querySelector(".model-settings__pill-bolt")).toBeNull();
     const panel = await openModelPanel();
-    expect(within(panel).getAllByRole("radio").map((radio) => radio.textContent)).toEqual(["Standard"]);
-    expect(within(panel).getByText("Fast mode is turned off in Settings → Models on win-lab / dev.")).toBeTruthy();
+    const bolt = within(panel).getByRole("button", { name: "Fast" });
+    expect(bolt.getAttribute("aria-disabled")).toBe("true");
+    expect(bolt.getAttribute("data-tooltip")).toBe("Fast mode is off in Settings → Models on win-lab / dev.");
   });
 
   it("follows this machine's Allow Fast mode setting for a Codex thread, and inherits its speed when allowed", async () => {
@@ -607,7 +613,8 @@ describe("to-do dispatch target", () => {
     await settle();
     expect(chip(MODEL).getAttribute("data-speed")).toBe("standard");
     const panel = await openModelPanel();
-    expect(within(panel).getByText("Fast mode is turned off in Settings → Models.")).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: "Fast" }).getAttribute("data-tooltip"))
+      .toBe("Fast mode is off in Settings → Models.");
     unmount();
 
     const allowed = setup({ todo });
@@ -732,6 +739,14 @@ describe("to-do card access", () => {
   const startButton = () => screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement;
   const accessChip = () => screen.getByTestId("todo-dispatch-access");
 
+  const openAccess = () => openAccessPickerFrom(accessChip());
+  const ticks = (panel: HTMLElement) =>
+    [...panel.querySelectorAll(".stepped-bar__tick")].map((tick) => tick.textContent);
+  const chooseAccess = async (value: string) => {
+    const panel = openAccess();
+    await act(async () => { chooseAccessPanelStop(panel, value); });
+  };
+
   it("shows the inherited access and offers only the provider's available modes", async () => {
     setup({
       todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" } },
@@ -739,10 +754,12 @@ describe("to-do card access", () => {
     });
     await settle();
     expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Auto");
-    await act(async () => { fireEvent.click(accessChip()); });
-    const menu = screen.getByRole("menu", { name: "Access for the new thread" });
-    expect(within(menu).getAllByRole("menuitemradio").map((item) => item.textContent))
-      .toEqual(["Default Access", "AutoThis thread"]);
+    expect(accessChip().getAttribute("aria-haspopup")).toBe("dialog");
+    const panel = openAccess();
+    expect(accessPanelStopValues(panel)).toEqual(["default", "auto"]);
+    expect(ticks(panel)).toEqual(["Default", "Auto"]);
+    // The raising thread's own level says so, as the menu's "This thread" did.
+    expect(panel.textContent).toContain("This thread runs at it now.");
   });
 
   it("shows the agent's own mode for a native-mode agent, and stores the operator's pick on the card", async () => {
@@ -756,11 +773,11 @@ describe("to-do card access", () => {
     expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Auto");
     expect(screen.getByTestId("todo-dispatch-access-note").textContent)
       .toBe("Antigravity has no Full Access, so the thread starts at Auto.");
-    await act(async () => { fireEvent.click(accessChip()); });
-    const menu = screen.getByRole("menu", { name: "Access for the new thread" });
-    expect(within(menu).getAllByRole("menuitemradio").map((item) => item.textContent))
-      .toEqual(["Default", "Accept Edits", "Auto", "Plan"]);
-    await act(async () => { fireEvent.click(within(menu).getByRole("menuitemradio", { name: /^Plan/ })); });
+    const panel = openAccess();
+    // Least freedom first, as the composer orders them: Plan reads only.
+    expect(accessPanelStopValues(panel)).toEqual(["plan", "default", "accept-edits", "auto"]);
+    expect(ticks(panel)).toEqual(["Plan", "Default", "Edits", "Auto"]);
+    await chooseAccess("plan");
     expect(api.setThreadTodoAccess).toHaveBeenCalledWith({
       id: "card", executionMode: "default", nativeAccessMode: { backend: "acp:antigravity", id: "plan" },
     });
@@ -778,11 +795,7 @@ describe("to-do card access", () => {
     expect(screen.getByTestId("todo-dispatch-access-note").textContent)
       .toBe("OpenAI cannot use the inherited access mode or Default Access. Choose one of its modes.");
     expect(startButton().disabled).toBe(true);
-    await act(async () => { fireEvent.click(accessChip()); });
-    await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu", { name: "Access for the new thread" }))
-        .getByRole("menuitemradio", { name: /^Full Access/ }));
-    });
+    await chooseAccess("full-access");
     expect(api.setThreadTodoAccess).toHaveBeenCalledWith({ id: "card", executionMode: "full-access" });
   });
 
@@ -806,7 +819,9 @@ describe("to-do card access", () => {
     expect(startButton().disabled).toBe(false);
   });
 
-  it("holds Start after a pick until the card's saved version arrives", async () => {
+  it("stores a Full Access pick at once and leaves the confirmation to Start", async () => {
+    // Picking only stores the level on the card; starting the card is the
+    // escalation, and it passes the Full Access gate on the stored level.
     const todo: ThreadTodo = { ...card, dispatchDefaults: { thread, threadExecutionMode: "default" } };
     const { api, rerender, tree } = setup({
       todo, local: [{ ...claude, executionModes: modes("default", "auto", "full-access") }, codex()],
@@ -817,17 +832,39 @@ describe("to-do card access", () => {
     };
     api.setThreadTodoAccess.mockResolvedValue({ todo: saved });
     await settle();
-    await act(async () => { fireEvent.click(accessChip()); });
-    await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu", { name: "Access for the new thread" }))
-        .getByRole("menuitemradio", { name: /^Full Access/ }));
-    });
+    const panel = openAccess();
+    await act(async () => { chooseAccessPanelStop(panel, "full-access"); });
+    expect(within(panel).queryByRole("button", { name: /^Allow / })).toBeNull();
     await settle();
     // The save answered, but this window still shows the Default Access card.
+    expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Saving…");
     expect(startButton().disabled).toBe(true);
     rerender(tree(saved));
     await settle();
     expect(startButton().disabled).toBe(false);
     expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Full Access");
+    expect(openAccess().textContent).toContain("Starting the thread asks you to confirm it.");
   });
+});
+
+it("shows the saved Director destination and starts on that machine without a picker change", async () => {
+  const todo: ThreadTodo = {
+    ...card, backend: "codex", ownerKind: "project", threadId: "director-todo:fixture",
+    sourceProject: undefined, targetProject: ATLAS,
+    action: {
+      type: "start_thread", prompt: "Preserved spoken request", executionMode: "full-access", placement: "top_level",
+      directorDestination: { instanceId: WIN.instanceId, instanceLabel: WIN.label, isLocal: false },
+    },
+    dispatchDefaults: { thread: { backend: "codex" }, threadExecutionMode: "default" },
+  };
+  const { onRun, api } = setup({ todo });
+  await settle();
+  const machine = chip("Machine for the new thread") as HTMLButtonElement;
+  expect(machine.textContent).toContain(WIN.label);
+  expect(machine.disabled).toBe(true);
+  expect(api.listThreadTodoDispatchEnvironments.mock.calls).toEqual([[{
+    projectKey: ATLAS.key, federationTarget: { scope: "remote", instanceId: WIN.instanceId },
+  }]]);
+  fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: WIN.instanceId });
 });

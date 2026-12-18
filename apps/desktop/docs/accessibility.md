@@ -97,6 +97,16 @@ Things to know when extending the audit:
   entrance that starts at `opacity: 0` to be settled by a `reduce` rule
   later in the file, unless its keyframes keep their motion frames under
   `no-preference`, which makes them a fade by design.
+- **A control's visible text is its text nodes joined with nothing between.**
+  `label-content-name-mismatch` (WCAG 2.5.3, Label in Name) requires that
+  visible text, `aria-hidden` digits included, to appear as a run of whole
+  words in the accessible name. Adjacent spans with no whitespace between
+  them read as one word: the Updated lens's section headers read "Pinned1"
+  until `{" "}` went between their pieces. Whitespace-only text renders
+  nothing inside a flex or grid container. Open the `aria-label` with that
+  run, then spell out what it means. `pinned-group.test.tsx` and the
+  Directories header case in `sidebar.test.tsx` hold the oracle; the
+  `updated-pinned-group` and `directories-header-counts` blocks gate it.
 - **Keep runner state out of the audit.** A fixture with PRs reads a token
   from the runner's `gh`: at once when its thread is selected, and on the
   status poller's 15s ticks. Launch it with the forges off
@@ -147,6 +157,13 @@ app behind them.
   [`useDismissableLayer`](../src/renderer/src/lib/useDismissableLayer.ts),** or
   the dialog takes its Escape and both close. Move to Project's destination
   list (`ProjectDestinationCombobox`) is the example.
+- **A popover portalled out of a dialog, with Tab stops of its own, passes
+  `tabThrough` and its `triggerRef`.** The dialog's trap then leaves Tab to
+  it while it holds focus (`tabThroughLayerHolds`): Tab walks its controls,
+  and past either end it closes and moves on from the trigger. Without
+  `tabThrough` the trap treats focus in the popover as stray and pulls it to
+  the dialog's first control, leaving the popover open. The Messaging Routes
+  surface picker inside the Settings sheet is the example.
 - **A claimed Escape is prevented and stopped.** A window listener that closes
   something on Escape must check `defaultPrevented`, as `ThreadFindBar` and
   the composer autocomplete do. The stop is for React handlers in a tree the
@@ -182,9 +199,10 @@ walk and cannot see scroller stops. Check those in headless Chromium.
 A `role="menu"` goes through
 [`useMenuNavigation`](../src/renderer/src/lib/useMenuNavigation.ts). The role
 promises the ARIA menu keyboard, and a screen-reader user told "menu" reaches
-for the arrows. Focus moves to the first item on open, the arrows, Home and
-End move between items, Escape closes and returns focus to the trigger, and
-Tab closes and moves on from the trigger. The sidebar's menus said
+for the arrows. Focus moves to the first item on open (except in a menu that
+starts at its end, below), the arrows, Home and End move between items,
+Escape closes and returns focus to the trigger, and Tab closes and moves on
+from the trigger. The sidebar's menus said
 `role="menu"` and did none of it: opening one left focus on the ⋮ button, and
 the menu renders after the whole thread list, so Tab reached it only after
 every later row.
@@ -205,6 +223,18 @@ every later row.
 - **`tabIndex={-1}` on the menu** when every item in it can be disabled at
   once, as the profile menu's can. Focus then lands on the menu, where Escape
   and Tab still work.
+- **A menu whose most-used rows are its last, beside the trigger, starts at
+  its end.** A menu that opens upward puts those rows nearest the pointer.
+  Call
+  [`startMenuAtEnd`](../src/renderer/src/features/composer/composer-menu-start-at-end.ts)
+  after the hook's first-row focus, or give `ComposerMenuCascade`
+  `align="end"`. It scrolls the menu to its end and focuses the last usable
+  checked row. Without one, it focuses the last usable radio or checkbox row,
+  and only then the last usable row.
+- **An action row never takes focus on open while a choice row can.** Enter
+  on a focused row activates it. If a command's Run button held focus, Enter
+  on open would run a command the user never chose. A choice row only
+  changes a selection.
 
 ### Selects
 
@@ -232,3 +262,45 @@ the control in the system font and blue highlight, and CSS cannot reach it.
   stored value from `data-value`. Options exist only while the list is open,
   so waiting for `getByRole("option")` to disappear from a closed field passes
   vacuously.
+
+### Result lists without controls in their rows
+
+A field-steered result list whose rows hold nothing focusable is a
+`listbox` of `option`s. Settings search is the example
+([settings-search.md](settings-search.md#keyboard-and-accessibility)): focus
+stays in the combobox, and its arrows move `aria-activedescendant` and
+scroll the active option into view. The scrolling lane and its options are
+`tabIndex={-1}`, as `Select`'s list is. Otherwise Chromium makes the
+overflowing lane a Tab stop, and axe's `scrollable-region-focusable` cannot
+see that the field already reaches every option. Point `aria-controls` at
+the listbox and set `aria-expanded` only while it renders; with no match,
+show a sentence, not an empty listbox.
+
+### Result lists with controls in their rows
+
+A field-steered result list whose rows hold their own controls is a `grid`,
+not a `listbox`. An `option`'s children are presentational, so a focusable
+control inside one fails axe `nested-interactive` (WCAG 4.1.2), and moving
+the control out of the option fails `aria-required-children` instead.
+
+- **The jump palette (⌘K) and `ThreadSearchPicker` share this shape** through
+  [`JumpPaletteThreadRow`](../src/renderer/src/features/navigation/JumpPaletteThreadRow.tsx):
+  each result is a `row` with `aria-selected`; its title `gridcell` carries
+  the id the field publishes as `aria-activedescendant`, and its PR chips
+  sit in a sibling `gridcell`, which may hold widgets. Only the title cell is
+  active, so it names that meta cell in `aria-describedby`; without it a
+  screen reader hears the title alone, with no branch, project, age or PR.
+  Project rows in the palette follow the same two-cell shape.
+- **The field is an editable `combobox` with a grid popup.** It carries
+  `aria-haspopup="grid"`, `aria-autocomplete="list"`, and `aria-expanded`,
+  which is true only while the grid is in the DOM; `aria-controls` and
+  `aria-activedescendant` are set under the same condition, so they never
+  point at a missing element.
+- **Focus stays in the field.** The arrows steer the active row, Enter opens
+  it, and only the PR chips are tab stops. In the palette, Tab walks the
+  active row's chips and then returns to the field.
+- **Tests query the field as `combobox` and results as `row`, not
+  `option`.** `renderer-layout/jump-palette.spec.ts` runs axe on both
+  surfaces in Chromium, and
+  `sidebar-ui-interaction-invariants.test.tsx` checks `nested-interactive`
+  with no exemptions.

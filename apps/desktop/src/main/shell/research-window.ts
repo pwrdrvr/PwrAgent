@@ -25,6 +25,7 @@ import {
 import {
   placementForSourceDisplay,
   positionWindowForSourceDisplay,
+  sourceWindowForPlacement,
   type WindowPlacementSource,
 } from "./window-placement";
 
@@ -100,7 +101,7 @@ export function showResearchWindow(
     void window.loadFile(rendererEntry.value, { hash });
   }
 
-  showAuxiliaryWindowWhenReady(window);
+  showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 
   window.on("closed", () => {
     researchWindow = undefined;

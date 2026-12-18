@@ -144,8 +144,9 @@ test("renders the desktop shell with the black-first Tangerine Terminal theme", 
     const primaryButton = app.window.locator(".composer__send-split-pill").first();
     const composerInput = app.window.getByRole("textbox", { name: "Reply", exact: true });
     // The editor fills its scroller edge to edge, which clipped all of its
-    // own outline, so the box around it draws the ring.
-    const composerBox = app.window.locator(".composer-tiptap-input", {
+    // own outline, so the box around it draws the ring: the composer box
+    // that holds the input and its control row.
+    const composerBox = app.window.locator(".composer__box", {
       has: composerInput,
     });
     const sendButton = app.window.getByRole("button", { name: "Send" });
@@ -259,22 +260,26 @@ test("keeps workflow states, scanner phases, and narrow desktop layout stable", 
     await expect(transcriptPanel).toBeVisible();
     await expect(contextRail).toBeVisible();
     await expect(composer).toBeVisible();
-    await expect(approval).toContainText("Approval needed");
+    await expect(approval).toContainText("Run command");
+    await expect(approval).not.toContainText("item/commandExecution/requestApproval");
     await expect(approval).toContainText(
       "Do you want to allow a read-only agent instruction discovery command outside the sandbox?"
     );
-    await expect(approval.getByText("Command:")).toBeVisible();
+    await expect(approval.getByText("Command:")).toHaveCount(0);
     await expect(approval.locator("pre code")).toHaveText(
       "Get-ChildItem -Force | Select-Object Name,Mode; Get-ChildItem -Recurse -Filter AGENTS.md -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName"
     );
-    const allowPrefix = approval.getByRole("button", {
-      name: /Always allow prefix: C:\\Program Files\\WindowsApps\\Microsoft\.PowerShell_.*\\pwsh\.exe -Command Get-ChildItem/,
-    });
+    await approval.getByRole("button", { name: "More" }).click();
+    const allowPrefix = app.window
+      .getByRole("menu", { name: "More approval choices" })
+      .getByRole("menuitem", {
+        name: /Always allow prefix: C:\\Program Files\\WindowsApps\\Microsoft\.PowerShell_.*\\pwsh\.exe -Command Get-ChildItem/,
+      });
     await expect(allowPrefix).toBeVisible();
-    await expect(allowPrefix).toHaveClass(/button--ghost/);
     await expect(allowPrefix.locator("code")).toContainText(
       "Get-ChildItem -Force"
     );
+    await app.window.keyboard.press("Escape");
     await expect(app.window.getByRole("status")).toContainText("Waiting for approval");
     await expect(app.window.locator(".thinking-scanner").first()).toBeVisible();
     const scannerStartTimes = await app.window

@@ -1,24 +1,41 @@
-import { useMemo, useRef, useState, type CSSProperties } from "react";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { Fragment, useMemo, useRef, type CSSProperties } from "react";
+import { classifyExplorationLabel } from "@pwragent/shared/command-action-labels";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerSkillSummary,
   type AppServerThreadActivityDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
+import { providerAutomationDisplayName } from "@pwragent/shared/provider-automation-policy";
+import { inlineThreadToolKind } from "@pwragent/shared/thread-tool-display";
 import {
   type DesktopApplicationsSnapshot,
   type MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { copyText } from "../../lib/copy-text";
 import {
   resolveThreadHref,
   useThreadLinks,
   type ResolvedThreadLink,
   type ThreadLinkSource,
 } from "../../lib/thread-links";
+import {
+  containsRtlOrBidi,
+  splitBidiSafeFileName,
+  splitDisplayPathForFlexElision,
+} from "./activity-path-display";
+import {
+  ansiStyleToCss,
+  buildAnsiOutputPreview,
+  stripAnsiAndSanitizeOutput,
+  type AnsiLine,
+} from "./ansi-output";
+import { PlayIcon } from "../../icons";
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { useTranscriptRunInTerminal } from "./TranscriptTerminalActionContext";
 import { TranscriptSubAgentCall } from "./TranscriptSubAgentCall";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
@@ -35,9 +52,14 @@ type TranscriptCommandOutputProps = {
   threadLinkSource?: ThreadLinkSource;
 };
 
-const PREVIEW_LINE_LIMIT = 12;
+const PREVIEW_LINE_LIMIT = 16;
+const MIN_OMITTED_LINES = 4;
 const PREVIEW_CHARACTER_LIMIT = 3_000;
 const PANE_MIN_LINES = 6;
+
+export function commandOutputDisclosureKey(detailId: string) {
+  return `command:${detailId}`;
+}
 
 export function TranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   if (props.detail.command?.subAgent) {
@@ -61,16 +83,24 @@ type ThreadToolMessage = {
 
 type ThreadToolPresentation = {
   fallbackLabel: string;
-  link?: ResolvedThreadLink;
+  backend?: ThreadLinkSource["backend"];
+  instanceId?: string;
+  messageId?: string;
+  preferredUrl?: string;
+  threadId: string;
   messages: ThreadToolMessage[];
   prompt?: string;
-  tool: "read_thread" | "send_message_to_thread";
+  /** The receiving queue as the call left it: a snapshot, never refreshed. */
+  queueNote?: string;
+  /** A send or steer still on its way; it may yet be refused. */
+  sending?: boolean;
+  tool: "read_thread" | "send_message_to_thread" | "steer_thread";
 };
 
 export function isThreadReferenceToolDetail(
   detail: AppServerThreadActivityDetail,
 ): boolean {
-  return isNamedTool(detail, /(?:^|[/.]|__)(?:read_thread|send_message_to_thread)$/i);
+  return detail.command?.source === "tool" && inlineThreadToolKind(detail.command.rawCommand) === "thread";
 }
 
 export function TranscriptThreadToolActivity(props: {
@@ -78,6 +108,7 @@ export function TranscriptThreadToolActivity(props: {
   createdAt?: number;
   desktopApi?: TranscriptCommandOutputProps["desktopApi"];
   detail: AppServerThreadActivityDetail;
+  directoryPaths?: string[];
   expanded: boolean;
   fileViewerContext?: MarkdownFileViewerContext;
   skills?: AppServerSkillSummary[];
@@ -86,21 +117,31 @@ export function TranscriptThreadToolActivity(props: {
 }) {
   const threadLinks = useThreadLinks();
   const presentation = useMemo(
-    () => buildThreadToolPresentation(
-      props.detail,
-      threadLinks,
-      props.threadLinkSource,
-    ),
-    [props.detail, props.threadLinkSource, threadLinks],
+    () => buildThreadToolPresentation(props.detail, props.threadLinkSource?.backend),
+    [props.detail, props.threadLinkSource?.backend],
   );
+  // Membership changes refresh the link without decoding the transcript again.
+  const link = useMemo(
+    () => presentation && presentation !== "failed"
+      ? resolveReceiptLink(presentation, threadLinks, props.threadLinkSource)
+      : undefined,
+    [presentation, threadLinks, props.threadLinkSource],
+  );
+  if (presentation === "failed") {
+    return <TranscriptCommandOutput {...props} detail={{ ...props.detail, status: "failed" }} />;
+  }
   if (!presentation) {
     return <TranscriptCommandOutput {...props} />;
   }
 
-  const actionLabel = presentation.tool === "send_message_to_thread"
-    ? "Message sent to"
-    : "Read thread";
-  const statusText = formatCommandStatus(props.detail);
+  const { queueNote, sending } = presentation;
+  const queued = queueNote !== undefined;
+  const actionLabel = presentation.tool === "read_thread"
+    ? "Read thread"
+    : sending ? "Sending to" : queued ? "Message queued for" : "Message sent to";
+  // A queued row has not succeeded at anything the operator waits on yet, so
+  // it shows its queue note instead of the call's "Success".
+  const statusText = queued ? undefined : formatCommandStatus(props.detail);
   return (
     <aside
       className="transcript-activity transcript-thread-tool"
@@ -116,10 +157,10 @@ export function TranscriptThreadToolActivity(props: {
           <span className="transcript-activity__chevron" aria-hidden="true" />
           <span className="transcript-thread-tool__action">{actionLabel}</span>
         </button>
-        {presentation.link ? (
+        {link ? (
           <ThreadChip
             fallbackLabel={presentation.fallbackLabel}
-            link={presentation.link}
+            link={link}
             onOpen={threadLinks?.show ?? (() => undefined)}
           />
         ) : (
@@ -137,19 +178,24 @@ export function TranscriptThreadToolActivity(props: {
           ) : null}
         </span>
       </header>
+      {queueNote ? (
+        <p className="transcript-thread-tool__queue">{queueNote}</p>
+      ) : null}
       {props.expanded ? (
         <div className="transcript-thread-tool__body">
           {presentation.prompt ? (
             <section className="transcript-thread-tool__message">
-              <p className="transcript-thread-tool__role">Sent message</p>
+              <p className="transcript-thread-tool__role">
+                {sending ? "Message" : queued ? "Queued message" : "Sent message"}
+              </p>
               <ThreadMarkdown
                 applications={props.applications}
                 desktopApi={props.desktopApi}
+                directoryPaths={props.directoryPaths}
                 fileViewerContext={props.fileViewerContext}
                 skills={props.skills}
                 text={presentation.prompt}
                 threadLinkSource={props.threadLinkSource}
-                variant="summary"
               />
             </section>
           ) : null}
@@ -181,11 +227,11 @@ export function TranscriptThreadToolActivity(props: {
                 <ThreadMarkdown
                   applications={props.applications}
                   desktopApi={props.desktopApi}
+                  directoryPaths={props.directoryPaths}
                   fileViewerContext={props.fileViewerContext}
                   skills={props.skills}
                   text={message.text}
                   threadLinkSource={props.threadLinkSource}
-                  variant="summary"
                 />
               </section>
             );
@@ -204,11 +250,7 @@ export function TranscriptThreadToolActivity(props: {
 export function isPullRequestWatchToolDetail(
   detail: AppServerThreadActivityDetail,
 ): boolean {
-  return isNamedTool(detail, /(?:^|[/.]|__)watch_thread_pull_request$/i);
-}
-
-function isNamedTool(detail: AppServerThreadActivityDetail, name: RegExp): boolean {
-  return detail.command?.source === "tool" && name.test(detail.command.rawCommand?.trim() ?? "");
+  return detail.command?.source === "tool" && inlineThreadToolKind(detail.command.rawCommand) === "watch";
 }
 
 /** What a `watch_thread_pull_request` row says, read from the tool's result. */
@@ -227,7 +269,7 @@ export function describePullRequestWatchTool(
 ): PullRequestWatchToolPresentation | undefined {
   const command = detail.command;
   if (!command || !isPullRequestWatchToolDetail(detail)) return undefined;
-  const output = parseJsonPayload(command.output);
+  const output = parseToolResult(command.output);
   if (!output) return undefined;
   const data = readRecord(output.data) ?? output;
   const args = parseJsonPayload(command.displayCommand.split("\n").slice(1).join("\n"));
@@ -375,21 +417,73 @@ export function TranscriptPullRequestWatchActivity(props: {
   );
 }
 
+/**
+ * One line for a queued receipt, in the receiving composer's queue words:
+ * "Next" or "#n" for the place, "Paused" and "Held for retry" for its row
+ * states, "Waiting for {provider} slot" for capacity.
+ */
+function describeQueueReceipt(
+  result: Record<string, unknown>,
+  backend: string | undefined,
+): string {
+  const blocker = result.queueBlocker;
+  // The composer numbers no paused row, so a paused message shows no place.
+  if (blocker === "paused") {
+    return "Paused";
+  }
+  const position = readNumber(result, "sendPosition") ?? readNumber(result, "position");
+  const place = position === undefined || position < 1
+    ? "Queued"
+    : position === 1 ? "Next in queue" : `#${position} in queue`;
+  const reason = queueBlockerLabel(blocker, backend);
+  return reason ? `${place} · ${reason}` : place;
+}
+
+function queueBlockerLabel(blocker: unknown, backend: string | undefined): string | undefined {
+  switch (blocker) {
+    case "review_auto_fix": return "Waiting for Auto-fix";
+    case "earlier_turn": return "Behind an earlier message";
+    case "active_turn": return "Waiting for the current turn";
+    case "held": return "Held for retry";
+    case "provider_capacity":
+      return backend && isAppServerBackendKind(backend)
+        ? `Waiting for ${providerAutomationDisplayName(backend)} slot`
+        : "Waiting for a provider slot";
+    case "dispatch_in_flight": return "An earlier message is sending";
+    case "dispatch_suspended": return "Delivery paused";
+    default: return undefined;
+  }
+}
+
 function buildThreadToolPresentation(
   detail: AppServerThreadActivityDetail,
-  threadLinks: ReturnType<typeof useThreadLinks>,
-  threadLinkSource?: ThreadLinkSource,
-): ThreadToolPresentation | undefined {
+  fallbackBackend?: ThreadLinkSource["backend"],
+): ThreadToolPresentation | "failed" | undefined {
   const command = detail.command;
   if (!command || !isThreadReferenceToolDetail(detail)) {
     return undefined;
   }
-  const tool = command.rawCommand?.trim().toLowerCase().endsWith("send_message_to_thread")
-    ? "send_message_to_thread"
-    : "read_thread";
+  const name = command.rawCommand?.trim().toLowerCase();
+  const tool = name?.endsWith("read_thread") ? "read_thread"
+    : name?.endsWith("steer_thread") ? "steer_thread" : "send_message_to_thread";
+  const tone = commandStatusTone(detail);
+  if (tone === "failed") return undefined;
+  const output = parseToolResult(command.output);
+  const result = tool === "read_thread" ? readRecord(output?.read) ?? output : output;
+  // A send still running keeps this row, so it does not flip from a raw
+  // command to a thread chip when it lands; it claims no delivery yet.
+  // Refusals, to-do redirects and cancelled calls stay in the generic command
+  // view, where the actual tool output remains available.
+  const sending = tool !== "read_thread" && tone === "running";
+  // The tool router serializes dispatch failures as { code, message }, even
+  // when the provider reports that the call itself completed.
+  if (tone === "success" && (output?.error || output?.ok === false
+    || (readString(output, "code") && readString(output, "message"))
+    || (tool !== "read_thread" && result?.turnError))) return "failed";
+  if (tool !== "read_thread" && !sending
+    && (tone !== "success" || !result || result.redirectedToTodo)) return undefined;
   const args = parseJsonPayload(command.displayCommand);
-  const output = parseJsonPayload(command.output);
-  const result = readRecord(output?.read) ?? output;
+  const queued = !sending && (result?.queueStatus === "queued" || result?.disposition === "queued");
   const backendValue = readString(result, "backend") ?? readString(args, "backend");
   const threadId = readString(result, "threadId") ?? readString(args, "threadId");
   const instanceId = readString(result, "instanceId") ?? readString(args, "instanceId");
@@ -399,28 +493,12 @@ function buildThreadToolPresentation(
   const title = readString(result, "title")
     ?? markdownLinkLabel(readString(result, "threadLink"))
     ?? threadId;
-  const preferredUrl = tool === "send_message_to_thread"
+  const preferredUrl = tool !== "read_thread"
     ? readString(result, "messageUrl") ?? readString(result, "threadUrl")
     : readString(result, "threadUrl");
-  let link = resolveThreadToolLink(preferredUrl, threadLinks, threadLinkSource);
   const backend = backendValue && isAppServerBackendKind(backendValue)
     ? backendValue
-    : threadLinkSource?.backend;
-  if (!link && threadLinks && backend) {
-    link = threadLinks.resolve({
-      backend,
-      ...(instanceId
-        ? { instanceId }
-        : threadLinkSource
-          ? { instanceId: threadLinkSource.instanceId }
-          : {}),
-      ...(tool === "send_message_to_thread"
-        ? { messageId: readString(result, "messageId") }
-        : {}),
-      threadId,
-    });
-  }
-
+    : fallbackBackend;
   const rawMessages = Array.isArray(result?.messages)
     ? result.messages
     : Array.isArray(result?.entries)
@@ -440,10 +518,16 @@ function buildThreadToolPresentation(
     }];
   });
   return {
+    ...(queued && result ? { queueNote: describeQueueReceipt(result, backend) } : {}),
+    ...(sending ? { sending } : {}),
     fallbackLabel: title,
-    link,
+    backend,
+    instanceId,
+    messageId: tool === "read_thread" ? undefined : readString(result, "messageId"),
+    preferredUrl,
+    threadId,
     messages,
-    ...(tool === "send_message_to_thread"
+    ...(tool !== "read_thread"
       ? {
           prompt:
             readString(args, "prompt")
@@ -454,12 +538,38 @@ function buildThreadToolPresentation(
   };
 }
 
+function resolveReceiptLink(
+  receipt: ThreadToolPresentation,
+  threadLinks: ReturnType<typeof useThreadLinks>,
+  source?: ThreadLinkSource,
+): ResolvedThreadLink | undefined {
+  const link = resolveThreadToolLink(receipt.preferredUrl, threadLinks, source);
+  if (link || !threadLinks || !receipt.backend) return link;
+  const instanceId = receipt.instanceId ?? source?.instanceId;
+  return threadLinks.resolve({
+    backend: receipt.backend,
+    ...(instanceId ? { instanceId } : {}),
+    ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+    threadId: receipt.threadId,
+  });
+}
+
 function resolveThreadToolLink(
   value: string | undefined,
   threadLinks: ReturnType<typeof useThreadLinks>,
   threadLinkSource?: ThreadLinkSource,
 ): ResolvedThreadLink | undefined {
   return value ? resolveThreadHref(value, threadLinks, threadLinkSource) : undefined;
+}
+
+function parseToolResult(output: string | undefined): Record<string, unknown> | undefined {
+  // formatMcpToolOutput separates the pretty-printed receipt from additional
+  // content blocks with a blank line. Those blocks can repeat the receipt.
+  if (output?.startsWith("Structured result\n")) {
+    const end = output.indexOf("\n\n");
+    if (end >= 0) return parseJsonPayload(output.slice(0, end));
+  }
+  return parseJsonPayload(output);
 }
 
 function parseJsonPayload(value: string | undefined): Record<string, unknown> | undefined {
@@ -507,23 +617,49 @@ function formatThreadToolMessageRole(role: string | undefined): string {
 }
 
 function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useTranscriptDisclosure(commandOutputDisclosureKey(props.detail.id));
+  const runInTerminal = useTranscriptRunInTerminal();
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);
   const command = props.detail.command;
-  const output = useMemo(() => sanitizeCommandOutput(command?.output), [command?.output]);
+  const rawOutput = command?.output;
+  // The collapsed preview decides whether there is anything to toggle and
+  // stays O(1)-bounded on line-truncated outputs. Asking only the expanded
+  // preview hid "Show less" as soon as the output was opened.
+  const collapsedPreview = useMemo(
+    () =>
+      buildAnsiOutputPreview(rawOutput, {
+        isExpanded: false,
+        previewLineLimit: PREVIEW_LINE_LIMIT,
+        minOmittedLines: MIN_OMITTED_LINES,
+        previewCharLimit: PREVIEW_CHARACTER_LIMIT,
+      }),
+    [rawOutput],
+  );
+  const expandedPreview = useMemo(
+    () =>
+      isExpanded
+        ? buildAnsiOutputPreview(rawOutput, {
+            isExpanded: true,
+            previewLineLimit: PREVIEW_LINE_LIMIT,
+            minOmittedLines: MIN_OMITTED_LINES,
+            previewCharLimit: PREVIEW_CHARACTER_LIMIT,
+          })
+        : undefined,
+    [isExpanded, rawOutput],
+  );
   if (!command) {
     return null;
   }
 
-  // The collapsed preview decides whether there is anything to toggle. Asking
-  // the expanded one hid "Show less" as soon as the output was opened.
-  const collapsedPreview = buildOutputPreview(output, false);
-  const shownOutput = isExpanded ? output : collapsedPreview.text;
+  const activePreview = expandedPreview ?? collapsedPreview;
+  const hasOutput = collapsedPreview.totalLineCount > 0;
   const statusText = formatCommandStatus(props.detail);
+  const statusTone = commandStatusTone(props.detail);
   const source =
     command.source ??
     (isAgentCommand(command.rawCommand) ? "agent" : "shell");
+  const fileCard = isFileToolDetail(props.detail, source);
   const sourceLabel =
     source === "agent" ? "Agent" : source === "tool" ? "Tool" : "Shell";
   const fullCommand =
@@ -535,22 +671,108 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
     : undefined;
 
   const commandLineCount = countLines(fullCommand);
-  const outputLineCount = output ? countLines(output) : 0;
-  const shownOutputLineCount = shownOutput ? countLines(shownOutput) : 0;
+  const outputLineCount = collapsedPreview.totalLineCount;
+  const shownOutputLineCount = activePreview.shownLineCount;
+  const renderedOutput = hasOutput ? (
+    <pre>
+      <code>
+        <AnsiLinesView
+          lines={activePreview.lines}
+          omittedNote={activePreview.omittedNote}
+        />
+      </code>
+    </pre>
+  ) : command.outputDeferred ? (
+    <p>Command output is available on expansion.</p>
+  ) : rawOutput ? (
+    <p>Output contains only terminal control characters.</p>
+  ) : (
+    <p>No output captured.</p>
+  );
+
+  if (fileCard && props.detail.path) {
+    const displayPath = formatPathRelativeToDirectories(
+      props.detail.path,
+      props.directoryPaths,
+    );
+    return (
+      <div className="transcript-command transcript-command--file" ref={cardRef}>
+        <div className="transcript-command__pane-head transcript-command__pane-head--file">
+          <FlexElidedPath
+            className="transcript-command__file-path"
+            displayPath={displayPath}
+            title={props.detail.path}
+          />
+          {outputLineCount > 1 ? (
+            <span className="transcript-command__pane-count">
+              {formatLineCount(outputLineCount)}
+            </span>
+          ) : null}
+          {statusText && statusTone !== "success" ? (
+            <span
+              className={`transcript-command__status transcript-command__status--${statusTone}`}
+            >
+              {statusText}
+            </span>
+          ) : null}
+          <span className="transcript-command__actions">
+            {collapsedPreview.isTruncated ? (
+              <button
+                type="button"
+                className="button button--ghost transcript-command__toggle"
+                aria-expanded={isExpanded}
+                onClick={() => {
+                  setIsExpanded((current) => !current);
+                }}
+              >
+                {isExpanded ? "Show less" : collapsedPreview.summary}
+              </button>
+            ) : null}
+            {hasOutput ? (
+              <TranscriptCopyButton
+                className="transcript-copy-button--command"
+                copiedLabel="Copied output"
+                desktopApi={props.desktopApi}
+                label="Copy output"
+                text={() => stripAnsiAndSanitizeOutput(rawOutput)}
+              />
+            ) : null}
+          </span>
+        </div>
+        <div
+          className="transcript-command__output"
+          aria-label={`${props.detail.label} output`}
+          role="group"
+          style={paneLineStyle(shownOutputLineCount)}
+          tabIndex={0}
+        >
+          {renderedOutput}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="transcript-command" ref={cardRef}>
       <div className="transcript-command__meta">
-        <span className="transcript-command__source">{sourceLabel}</span>
+        <span className="transcript-command__meta-left">
+          <span className="transcript-command__source">{sourceLabel}</span>
+          {command.cwd && displayCwd ? (
+            <FlexElidedPath
+              className="transcript-command__cwd"
+              displayPath={displayCwd}
+              title={command.cwd}
+            />
+          ) : null}
+        </span>
         {statusText ? (
-          <span className="transcript-command__status">{statusText}</span>
+          <span
+            className={`transcript-command__status transcript-command__status--${statusTone}`}
+          >
+            {statusText}
+          </span>
         ) : null}
       </div>
-      {command.cwd ? (
-        <p className="transcript-command__cwd" title={command.cwd}>
-          {displayCwd}
-        </p>
-      ) : null}
       <div className="transcript-command__pane-head">
         <span className="transcript-command__pane-label">
           {source === "tool" ? "Invocation" : "Command"}
@@ -561,15 +783,24 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
           </span>
         ) : null}
         <span className="transcript-command__actions">
-          <button
-            type="button"
-            className="button button--ghost transcript-command__copy"
-            onClick={() => {
-              void copyText(fullCommand);
-            }}
-          >
-            {source === "tool" ? "Copy invocation" : "Copy command"}
-          </button>
+          {source === "shell" && runInTerminal && fullCommand.trim() ? (
+            <button
+              type="button"
+              className="transcript-command__run tooltip-target"
+              aria-label="Run in terminal"
+              data-tooltip="Run in terminal"
+              onClick={() => runInTerminal(fullCommand, { cwd: command.cwd })}
+            >
+              <PlayIcon size={11} />
+            </button>
+          ) : null}
+          <TranscriptCopyButton
+            className="transcript-copy-button--command"
+            copiedLabel={source === "tool" ? "Copied invocation" : "Copied command"}
+            desktopApi={props.desktopApi}
+            label={source === "tool" ? "Copy invocation" : "Copy command"}
+            text={fullCommand}
+          />
         </span>
       </div>
       <pre
@@ -602,16 +833,14 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
               {isExpanded ? "Show less" : collapsedPreview.summary}
             </button>
           ) : null}
-          {output ? (
-            <button
-              type="button"
-              className="button button--ghost transcript-command__copy"
-              onClick={() => {
-                void copyText(output);
-              }}
-            >
-              Copy output
-            </button>
+          {hasOutput ? (
+            <TranscriptCopyButton
+              className="transcript-copy-button--command"
+              copiedLabel="Copied output"
+              desktopApi={props.desktopApi}
+              label="Copy output"
+              text={() => stripAnsiAndSanitizeOutput(rawOutput)}
+            />
           ) : null}
         </span>
       </div>
@@ -622,10 +851,171 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
         style={paneLineStyle(shownOutputLineCount)}
         tabIndex={0}
       >
-        {shownOutput ? <pre><code>{shownOutput}</code></pre> : <p>No output captured.</p>}
+        {renderedOutput}
       </div>
     </div>
   );
+}
+
+function FlexElidedPath(props: {
+  className: string;
+  displayPath: string;
+  title: string;
+}) {
+  const parts = splitDisplayPathForFlexElision(props.displayPath);
+  const hasHead = Boolean(parts.headDir || parts.headName);
+  const hasTail = Boolean(parts.tailSep || parts.tailName);
+  const isolateRtl = containsRtlOrBidi(props.displayPath);
+  return (
+    <span
+      className={`transcript-path-elide ${props.className}`}
+      dir="ltr"
+      title={props.title}
+    >
+      {hasHead ? (
+        <span className="transcript-path-elide__head">
+          {parts.headDir ? (
+            <span className="transcript-path-elide__dir">
+              {isolateRtl ? renderIsolatedPathSegments(parts.headDir) : parts.headDir}
+            </span>
+          ) : null}
+          {parts.headName ? (
+            <span className="transcript-path-elide__name">
+              {isolateRtl && containsRtlOrBidi(parts.headName) ? (
+                <bdi>{parts.headName}</bdi>
+              ) : (
+                parts.headName
+              )}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      {hasTail ? (
+        <span className="transcript-path-elide__tail">
+          {parts.tailSep ? (
+            <span className="transcript-path-elide__dir">{parts.tailSep}</span>
+          ) : null}
+          {parts.tailName ? (
+            <span className="transcript-path-elide__name">
+              {isolateRtl && containsRtlOrBidi(parts.tailName)
+                ? renderIsolatedFileName(parts.tailName)
+                : parts.tailName}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function renderIsolatedPathSegments(text: string) {
+  return text.split(/([\\/])/).map((part, index) => {
+    if (!part) {
+      return null;
+    }
+    if (part === "/" || part === "\\") {
+      return <Fragment key={index}>{part}</Fragment>;
+    }
+    return <bdi key={index}>{part}</bdi>;
+  });
+}
+
+function renderIsolatedFileName(fileName: string) {
+  const { stem, ltrSuffix } = splitBidiSafeFileName(fileName);
+  if (!ltrSuffix) {
+    return <bdi>{stem}</bdi>;
+  }
+  return (
+    <>
+      <bdi>{stem}</bdi>
+      <span dir="ltr">{ltrSuffix}</span>
+    </>
+  );
+}
+
+function AnsiLinesView(props: {
+  lines: AnsiLine[];
+  omittedNote?: string;
+}) {
+  return (
+    <>
+      {props.lines.map((line, lineIndex) => (
+        <Fragment key={lineIndex}>
+          {lineIndex > 0 ? "\n" : null}
+          {line.map((segment, segmentIndex) => {
+            const css = ansiStyleToCss(segment.style);
+            return css ? (
+              <span key={segmentIndex} style={css}>
+                {segment.text}
+              </span>
+            ) : (
+              <Fragment key={segmentIndex}>{segment.text}</Fragment>
+            );
+          })}
+        </Fragment>
+      ))}
+      {props.omittedNote ? (
+        <>
+          {"\n"}
+          <span className="transcript-command__omitted">{props.omittedNote}</span>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+const FILE_READ_TOOL_NAMES = new Set([
+  "read_file",
+  "list_dir",
+  "view_file",
+  "read",
+  "ls",
+]);
+
+function isFileToolDetail(
+  detail: AppServerThreadActivityDetail,
+  source: "shell" | "agent" | "tool",
+): boolean {
+  const command = detail.command;
+  if (!command || !detail.path || source === "agent") {
+    return false;
+  }
+  // Failed file-write tool calls (e.g. ACP edit_file mismatch) carry the
+  // activity label as `displayCommand` with no raw command; render them in the
+  // compact file card so the relativized path and error appear without a
+  // redundant basename "Invocation" pane.
+  if (detail.kind === "write") {
+    return (
+      source === "tool"
+      && !command.rawCommand
+      && command.displayCommand.trim() === detail.label.trim()
+    );
+  }
+  if (detail.kind !== "read") {
+    return false;
+  }
+  const exploration = classifyExplorationLabel(detail.label);
+  const isFileOrDirLabel =
+    exploration === "file"
+    || exploration === "list"
+    || /^(?:File|Dir)\s/i.test(detail.label.trim());
+  if (!isFileOrDirLabel) {
+    return false;
+  }
+  if (source === "tool") {
+    if (!command.rawCommand) {
+      return true;
+    }
+    const normalizedRaw = command.rawCommand.trim().toLowerCase();
+    return (
+      FILE_READ_TOOL_NAMES.has(normalizedRaw)
+      || command.rawCommand.trim() === detail.path.trim()
+      || command.rawCommand.trim() === detail.label.trim()
+    );
+  }
+  // Legacy persisted ACP read_file replays omitted `source: "tool"`, leaving
+  // `rawCommand` unset and `displayCommand` identical to the read label.
+  return !command.rawCommand && command.displayCommand.trim() === detail.label.trim();
 }
 
 /** Lines of text, where a final newline ends the last line and starts none. */
@@ -660,65 +1050,40 @@ function isAgentCommand(rawCommand: string | undefined): boolean {
     rawCommand === "closeAgent";
 }
 
-function sanitizeCommandOutput(value: string | undefined): string {
-  const normalizedNewlines = (value ?? "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
-  let sanitized = "";
-  for (const character of normalizedNewlines) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    const isDisallowedControl =
-      codePoint <= 0x08
-      || codePoint === 0x0b
-      || codePoint === 0x0c
-      || (codePoint >= 0x0e && codePoint <= 0x1f)
-      || codePoint === 0x7f;
-    sanitized += isDisallowedControl ? "\uFFFD" : character;
-  }
-  return sanitized;
-}
+type CommandStatusTone = "success" | "failed" | "running" | "neutral";
 
-function buildOutputPreview(
-  output: string,
-  isExpanded: boolean,
-): { isTruncated: boolean; summary: string; text: string } {
-  if (isExpanded || output.length <= PREVIEW_CHARACTER_LIMIT) {
-    const lines = output.split("\n");
-    if (isExpanded || lines.length <= PREVIEW_LINE_LIMIT) {
-      return { isTruncated: false, summary: "", text: output };
-    }
+function commandStatusTone(detail: AppServerThreadActivityDetail): CommandStatusTone {
+  const exitCode = detail.command?.exitCode;
+  const nonZeroExit = typeof exitCode === "number" && exitCode !== 0;
+  if (detail.status === "completed") {
+    return nonZeroExit ? "failed" : "success";
   }
-
-  const lines = output.split("\n");
-  const lineLimited = lines.length > PREVIEW_LINE_LIMIT;
-  const characterLimited = output.length > PREVIEW_CHARACTER_LIMIT;
-  const visibleText = lineLimited
-    ? lines.slice(0, PREVIEW_LINE_LIMIT).join("\n")
-    : output.slice(0, PREVIEW_CHARACTER_LIMIT);
-  const omittedLines = lineLimited ? lines.length - PREVIEW_LINE_LIMIT : 0;
-  const omittedChars = characterLimited ? output.length - visibleText.length : 0;
-  const summary = lineLimited
-    ? `Show ${omittedLines.toLocaleString()} more line${omittedLines === 1 ? "" : "s"}`
-    : `Show ${omittedChars.toLocaleString()} more character${omittedChars === 1 ? "" : "s"}`;
-  return {
-    isTruncated: true,
-    summary,
-    text: `${visibleText}\n... ${lineLimited
-      ? `${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"} omitted`
-      : `${omittedChars.toLocaleString()} character${omittedChars === 1 ? "" : "s"} omitted`}`,
-  };
+  if (detail.status === "failed") {
+    return "failed";
+  }
+  if (detail.status === "in_progress") {
+    return "running";
+  }
+  return "neutral";
 }
 
 function formatCommandStatus(detail: AppServerThreadActivityDetail): string | undefined {
   const parts: string[] = [];
+  const exitCode = detail.command?.exitCode;
+  const nonZeroExit = typeof exitCode === "number" && exitCode !== 0;
+
   if (detail.status === "completed") {
-    parts.push(detail.command?.exitCode && detail.command.exitCode !== 0 ? "Failed" : "Success");
+    parts.push(nonZeroExit ? "Failed" : "Success");
   } else if (detail.status === "failed") {
     parts.push("Failed");
   } else if (detail.status === "in_progress") {
     parts.push("Running");
   } else if (detail.status === "cancelled") {
     parts.push("Cancelled");
+  }
+
+  if (nonZeroExit) {
+    parts.push(`exit ${exitCode}`);
   }
 
   if (typeof detail.command?.durationMs === "number") {

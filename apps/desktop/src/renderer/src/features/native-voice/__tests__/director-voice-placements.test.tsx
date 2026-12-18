@@ -73,7 +73,7 @@ describe("director voice placements", () => {
 it("describes what director voice can do on hover, and names the shortcut", () => {
   const api = {
     nativeVoiceCapability: vi.fn(), startNativeVoice: vi.fn(), stopNativeVoice: vi.fn(),
-    sendNativeVoiceText: vi.fn(), onNativeVoiceEvent: () => () => {}, openVoiceManager: vi.fn(),
+    sendNativeVoiceText: vi.fn(), onNativeVoiceEvent: () => () => {}, respondToNativeVoice: vi.fn(),
   } as unknown as NativeVoiceApi;
   render(<DirectorVoiceButton api={api} />);
   const button = screen.getByRole("button", { name: "Director voice" });

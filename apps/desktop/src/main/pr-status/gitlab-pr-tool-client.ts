@@ -1,12 +1,13 @@
 import path from "node:path";
 import { redactForgeLog } from "./forge-ci-client";
 import { ForgeReadError, repositoryUrl, type ForgeRepository } from "./forge-tool-contract";
+import { ForgeRequestQueueFull } from "./forge-request-slots";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "./forge-pr-tool-contract";
 import {
   BODY_READ_MAX_CHARS, COMMENT_READ_MAX_CHARS, UNTRUSTED, forgeWebUrl, num, pageUnifiedDiff, payloadItems, payloadObject, placeUploadedAttachments, positive, readValidatedAttachment, str, untrusted, validateForgeAttachments,
   type ForgePrToolContext, type Payload,
 } from "./forge-pr-tool-shared";
-import { GitLabReadError, type GitLabPrFetcher, type GitLabWriteMethod } from "./gitlab-pr-fetcher";
+import { GitLabBudgetDeferred, GitLabReadError, type GitLabPrFetcher, type GitLabWriteMethod } from "./gitlab-pr-fetcher";
 import { gitlabMergeTrainStatus } from "./pr-merge-queue";
 import { describeMergeQueueState, isMergeQueueActive } from "@pwragent/shared/pr-merge-queue";
 
@@ -143,7 +144,12 @@ export class GitlabPrToolClient {
     } catch (error) {
       if (ctx.signal?.aborted) throw new ForgeReadError("cancelled", "GitLab request cancelled.");
       if (error instanceof ForgeReadError) throw error;
+      if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
+      if (error instanceof GitLabBudgetDeferred) throw new ForgeReadError("rate_limited", error.message);
       if (error instanceof GitLabReadError) {
+        if (error.retryAt !== undefined) {
+          throw new ForgeReadError("rate_limited", `GitLab asked requests to wait until ${new Date(error.retryAt).toISOString()}.`);
+        }
         const code = error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : error.status === 404 ? "not_found" : error.status === 409 ? "conflict" : error.status === 429 ? "rate_limited" : error.status === 413 ? "response_too_large" : [400, 405, 406, 422].includes(error.status) ? "rejected" : "provider_error";
         throw new ForgeReadError(code, error.reason ? `GitLab returned HTTP ${error.status}: ${redactForgeLog(error.reason)}` : `GitLab returned HTTP ${error.status}. Check glab login, api permission and project access.`);
       }
@@ -309,6 +315,9 @@ export class GitlabPrToolClient {
             path: str(position.new_path ?? position.old_path, 4096), line: num(position.new_line) ?? num(position.old_line) ?? null, originalLine: null, startLine: null,
             side: position.new_line !== undefined && position.new_line !== null ? "RIGHT" : position.old_line !== undefined && position.old_line !== null ? "LEFT" : undefined,
             resolvedBy: username(first.resolved_by), commentCount: all.length,
+            // The MR notes endpoint also contains discussion replies. Preserve
+            // their IDs for exclusion without expanding the comment body limit.
+            ...(all.length > 20 ? { additionalCommentIds: all.slice(20, 200).map(n => num(n.id)) } : {}),
             comments: all.slice(0, 20).map((n) => ({ commentId: num(n.id), author: username(n.author), body: untrusted(n.body, COMMENT_READ_MAX_CHARS), createdAt: str(n.created_at, 40), url: `${repositoryUrl(r)}/-/merge_requests/${args.number}#note_${n.id}` })),
           }];
         });
@@ -320,6 +329,11 @@ export class GitlabPrToolClient {
           usage: "Reply with reply_to_review_comment and reviewThreadId; resolve with resolve_review_thread, reviewThreadId and number.",
         });
       }
+      case "list_pull_request_artifacts":
+      case "get_pull_request_artifact":
+      case "publish_pull_request_artifact":
+      case "delete_pull_request_artifact":
+        throw new ForgeReadError("unsupported_provider", "Pull request artifacts are only available on GitHub.");
       case "get_issue": {
         const p = object(await get(`/issues/${args.number}`));
         return done({ issue: { ...issueSummary(r, p), body: untrusted(p.description, BODY_READ_MAX_CHARS) }, trust: "untrusted", warning: UNTRUSTED, scope: "GitLab numbers issues and merge requests separately. Use get_pull_request for a merge request." });
@@ -445,19 +459,7 @@ export class GitlabPrToolClient {
         const mr = await readMergeRequest(args.number!);
         const base = str(mr.target_branch, 255);
         if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of merge request !${args.number}.`);
-        await assertStackMergeAllowed({
-          repository: r, catalogs: [],
-          candidate: { number: args.number!, base },
-          readMerged: async () => false,
-          findParent: async (branch) => {
-            const params = new URLSearchParams({ source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: "100" });
-            const rows = items(await get(`/merge_requests?${params}`));
-            const childCreated = Date.parse(str(mr.created_at, 64) ?? "");
-            return num(rows.find((row) => (row.state === "opened" || (row.state === "merged"
-              && Date.parse(str(row.merged_at, 64) ?? "") >= childCreated)) && row.source_branch === branch
-              && row.source_project_id !== undefined && row.source_project_id === mr.target_project_id)?.iid);
-          },
-        });
+        await assertGitLabStackMergeAllowed(r, args.number!, mr, ctx.stackCatalogs ?? [], get);
         // A project with merge trains takes no direct merge: the MR joins
         // the train, which merges it with the project's method. A project
         // whose setting cannot be read merges as before.
@@ -522,4 +524,4 @@ export class GitlabPrToolClient {
     }
   }
 }
-import { assertStackMergeAllowed } from "../stacks/stack-merge-guard";
+import { assertGitLabStackMergeAllowed } from "../stacks/gitlab-stack-merge";

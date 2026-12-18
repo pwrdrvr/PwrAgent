@@ -7,11 +7,11 @@ import {
   BrowserWindow,
   clipboard,
   Menu,
-  shell,
   type ContextMenuParams,
   type MenuItemConstructorOptions,
   type WebPreferences,
 } from "electron";
+import { openExternal } from "./open-external";
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,7 @@ import {
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
   HOT_CPU_PROFILE_CAPTURED_EVENT_CHANNEL,
   WINDOW_OPEN_NEW_THREAD_CHANNEL,
+  WINDOW_OPEN_SETTINGS_CHANNEL,
   WINDOW_SHOW_THREAD_CHANNEL,
 } from "../../shared/ipc";
 import { mainWindowEventChannels } from "./main-window-channels";
@@ -86,41 +87,17 @@ import {
 } from "../layout-prefs-bootstrap";
 import { boundsForCursorDisplay } from "./window-placement";
 import { federationWindowTargetAdditionalArguments } from "../../shared/federation-window";
+import {
+  federationWindowTargetForWebContents,
+  isFederationWindowWebContents,
+  registerFederationWindowWebContents,
+} from "./federation-window-registry";
 
 export { isSafeExternalOpenUrl } from "../external-url-policy";
-
-/**
- * WebContents of windows created with a federationTarget. Remote windows
- * share the main-window channel registrations, but local-only pushes
- * (open Settings, replay onboarding) must never land in them — a remote
- * window rendering LOCAL settings reads as the peer's settings.
- */
-const federationWindowWebContentsIds = new Set<number>();
-const federationWindowTargetsByWebContentsId = new Map<
-  number,
-  FederationRemoteTarget
->();
-
-export function isFederationWindowWebContents(
-  webContents: Electron.WebContents | undefined,
-): boolean {
-  // Tolerate absent senders (unit-test harness events, destroyed frames):
-  // an unidentifiable sender is treated as a normal local window.
-  return webContents ? federationWindowWebContentsIds.has(webContents.id) : false;
-}
-
-/**
- * The remote instance a federation window fronts. Main-process IPC branches
- * (remote PTY routing) key off this instead of trusting anything the
- * renderer sends — the target was fixed when the window was created.
- */
-export function federationWindowTargetForWebContents(
-  webContents: Electron.WebContents | undefined,
-): FederationRemoteTarget | undefined {
-  return webContents
-    ? federationWindowTargetsByWebContentsId.get(webContents.id)
-    : undefined;
-}
+export {
+  federationWindowTargetForWebContents,
+  isFederationWindowWebContents,
+};
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 const isMac = process.platform === "darwin";
@@ -174,6 +151,13 @@ export async function stopWindowDiagnostics(reason: string): Promise<void> {
 }
 
 const hotCpuProfilerSyncHandlers = new Map<number, (reason: string) => void>();
+const windowConfigStoreRebindHandlers = new Map<number, () => void>();
+
+export function rebindWindowConfigStoreSubscriptions(): void {
+  for (const rebind of windowConfigStoreRebindHandlers.values()) {
+    rebind();
+  }
+}
 
 function serializeError(error: unknown): string {
   if (error instanceof Error) {
@@ -223,7 +207,7 @@ export function getRendererEntry(): RendererEntry {
  *
  * - `setWindowOpenHandler` denies renderer-driven new-window creation.
  *   Safelisted external URLs (https / mailto / file / loopback http)
- *   open in the user's default browser via `shell.openExternal`.
+ *   open in the user's default browser via `openExternal`.
  * - `will-navigate` prevents the existing window from being navigated
  *   away — only the bundled index.html and the dev server origin are
  *   allowed (the app's own entry / hot-reload), everything else is blocked.
@@ -236,7 +220,12 @@ export function applyWindowSecurityHardening(window: BrowserWindow): void {
   const log = getMainLogger("pwragent:window-guards");
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalOpenUrl(url)) {
-      void shell.openExternal(url);
+      // A new-window request has no caller to report a failed open to.
+      void openExternal(url).catch((error: unknown) => {
+        log.warn("renderer external URL open failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     } else {
       log.warn("blocked renderer external URL open");
     }
@@ -436,6 +425,8 @@ export function createMainWindow(options?: {
   federationTarget?: FederationRemoteTarget;
   initialLaunchpad?: boolean;
   initialThread?: WindowShowThreadRequest;
+  /** Settings section (and sub-screen) to open once the renderer is ready. */
+  initialSettings?: { section?: string; subsection?: string };
   startupCpuProfiler?: {
     attachWindow: (window: BrowserWindow) => void;
   };
@@ -524,16 +515,11 @@ export function createMainWindow(options?: {
   lockMainWindowTitle(window, windowTitle);
 
   if (options?.federationTarget) {
-    const webContentsId = window.webContents.id;
-    federationWindowWebContentsIds.add(webContentsId);
-    federationWindowTargetsByWebContentsId.set(
-      webContentsId,
+    const unregisterFederationWindow = registerFederationWindowWebContents(
+      window.webContents.id,
       options.federationTarget,
     );
-    window.once("closed", () => {
-      federationWindowWebContentsIds.delete(webContentsId);
-      federationWindowTargetsByWebContentsId.delete(webContentsId);
-    });
+    window.once("closed", unregisterFederationWindow);
   }
 
   // Register before renderer navigation can reach ready-to-show and call
@@ -594,6 +580,12 @@ export function createMainWindow(options?: {
       );
     } else if (options?.initialLaunchpad) {
       window.webContents.send(WINDOW_OPEN_NEW_THREAD_CHANNEL);
+    } else if (options?.initialSettings) {
+      window.webContents.send(
+        WINDOW_OPEN_SETTINGS_CHANNEL,
+        options.initialSettings.section,
+        options.initialSettings.subsection,
+      );
     }
   };
   window.once("ready-to-show", () => {
@@ -861,10 +853,18 @@ export function createMainWindow(options?: {
     void hotCpuProfilerSyncQueue;
   };
   hotCpuProfilerSyncHandlers.set(window.id, syncHotCpuProfiler);
-  const unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
+  let unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
     ["general"],
     () => syncHotCpuProfiler("settings-changed"),
   );
+  windowConfigStoreRebindHandlers.set(window.id, () => {
+    unsubscribeHotCpuSettings();
+    unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
+      ["general"],
+      () => syncHotCpuProfiler("settings-changed"),
+    );
+    syncHotCpuProfiler("profile-graduated");
+  });
 
   const heapMonitorPromise = (async () => {
     const heapConfig = resolveHeapMonitorConfig({
@@ -1020,6 +1020,7 @@ export function createMainWindow(options?: {
 
   window.on("closed", () => {
     hotCpuProfilerSyncHandlers.delete(window.id);
+    windowConfigStoreRebindHandlers.delete(window.id);
     unsubscribeHotCpuSettings();
     void stopDiagnostics("window-closed");
   });

@@ -2,8 +2,9 @@ import { createDesktopBackendRegistry } from "../../src/main/app-server/backend-
 import { installTestOwnerHost } from "../../src/main/shell/testing/owner-host-fixture";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { existsSync, readFileSync, watch } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { publishSelfStartedWakes } from "./self-started-wake-publication";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
@@ -41,11 +42,6 @@ export async function exerciseDesktopSelfStartedAdmission(root: string, cliFixtu
   });
   const readLines = (name: string): string[] => existsSync(path.join(root, name))
     ? readFileSync(path.join(root, name), "utf8").trim().split("\n").filter(Boolean) : [];
-  const waitForLines = (name: string, count: number) => new Promise<void>(resolve => {
-    const watcher = watch(root, () => check());
-    const check = () => { if (readLines(name).length >= count) { watcher.close(); resolve(); } };
-    check();
-  });
   try {
     const created = await registry.startThread({ backend: "claude", cwd: root });
     const ref = { backend: "claude" as const, threadId: created.threadId };
@@ -62,9 +58,9 @@ export async function exerciseDesktopSelfStartedAdmission(root: string, cliFixtu
     const snapshots = new Map<string, Awaited<ReturnType<typeof registry.readQueuedTurn>>>();
     const queue = (registry as unknown as { threadTurnQueue: ThreadTurnQueue }).threadTurnQueue;
     for (const [index, wake] of wakes.entries()) {
-      const observed = waitForLines("hook-results.jsonl", index + 1);
       await publishSelfStartedWakes(root, wakes.slice(0, index + 1));
-      await observed;
+      // The matching row acknowledges the wake even if no directory event arrives.
+      while (readLines("hook-results.jsonl").length < index + 1) await delay(10);
       const waiting = queue.getQueuedEntries(ref);
       assert.equal(waiting.length, 1 + Math.min(index + 1, 3));
       if (index < 3) {

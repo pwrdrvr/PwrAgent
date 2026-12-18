@@ -66,7 +66,7 @@ describe("Agent preset store", () => {
 
         const request = { directoryKey: launchpad.directoryKey };
         expect(await overlay.getDirectoryLaunchpad(request)).toMatchObject({ agent, mcpConnectionIds: ["docs"] });
-        await resetLaunchpadAfterMaterialize({ defaultPrAutoDispatchEnabled: false, defaults, launchpad, overlayStore: overlay });
+        await resetLaunchpadAfterMaterialize({ defaultPrAutoDispatchEnabled: false, resolveDefaults: async () => defaults, launchpad, overlayStore: overlay });
         const reset = await overlay.getDirectoryLaunchpad(request);
         expect(reset).toMatchObject({ ...defaults, registeredAt: 1, prompt: "" });
         expect(reset?.agent).toBeUndefined();
@@ -106,7 +106,7 @@ describe("Agent preset store", () => {
           prompt: "Review this", updatedAt: 1, createdAt: 1, registeredAt: 1, agent: { name: "Custom Agent" },
           agentDraftMcpSelection: true as const, mcpConnectionIds: ids, mcpConnectionIdsFromDefaults: false };
         await overlay.upsertDirectoryLaunchpad(launchpad);
-        await resetLaunchpadAfterMaterialize({ defaultPrAutoDispatchEnabled: false, defaults: launchpad, launchpad, overlayStore: overlay });
+        await resetLaunchpadAfterMaterialize({ defaultPrAutoDispatchEnabled: false, resolveDefaults: async () => launchpad, launchpad, overlayStore: overlay });
         const reset = await overlay.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
         expect(reset?.mcpConnectionIds).toBeUndefined();
         expect(reset?.mcpConnectionIdsFromDefaults).toBeUndefined();

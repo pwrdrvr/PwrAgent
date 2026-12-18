@@ -3,6 +3,7 @@
  * readiness marker followed by opaque HTTP bytes. No input is read until
  * identity verification succeeds. Process termination owns all pending I/O.
  * --maintenance-lock instead holds an existing advisory lock until stdin EOF.
+ * --outline-source streams a bounded regular file through a handle-anchored walk.
  * --local-file-marker reports only the modification time of a regular file.
  */
 #define _GNU_SOURCE
@@ -16,6 +17,7 @@
 #include <aclapi.h>
 #include <wchar.h>
 #include "local-file-marker.h"
+#include "outline-source.h"
 #include "maintenance-lock.h"
 #include "maintenance-allocation.h"
 
@@ -127,6 +129,7 @@ static DWORD WINAPI copy_bytes(void *arg) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--outline-source")) return read_outline_source(argv[2], argv[3]);
   if (argc == 4 && !wcscmp(argv[1], L"--local-file-marker")) return local_file_marker(argv[2], argv[3]);
   if (argc == 3 && !wcscmp(argv[1], L"--maintenance-lock")) return file_lock(argv[2], 0);
   if (argc == 3 && !wcscmp(argv[1], L"--stack-lock")) return file_lock(argv[2], 1);
@@ -155,6 +158,7 @@ int wmain(int argc, wchar_t **argv) {
 #include <sys/un.h>
 #include <unistd.h>
 #include "local-file-marker.h"
+#include "outline-source.h"
 #include "maintenance-lock.h"
 #ifdef __APPLE__
 #include <sys/acl.h>
@@ -320,6 +324,7 @@ static void transfer_write(int fd, Buffer *buffer) {
   buffer->start += (size_t)n;
 }
 int main(int argc, char **argv) {
+  if (argc == 4 && !strcmp(argv[1], "--outline-source")) return read_outline_source(argv[2], argv[3]);
   if (argc == 4 && !strcmp(argv[1], "--local-file-marker")) return local_file_marker(argv[2], argv[3]);
   if (argc == 3 && !strcmp(argv[1], "--maintenance-lock")) return file_lock(argv[2], 0);
   if (argc == 3 && !strcmp(argv[1], "--stack-lock")) return file_lock(argv[2], 1);

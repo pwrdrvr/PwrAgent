@@ -13,9 +13,8 @@ import { BranchIcon } from "../../icons/BranchIcon";
 import { CommitIcon } from "../../icons/CommitIcon";
 import { FolderIcon } from "../../icons/FolderIcon";
 import { WorktreeIcon } from "../../icons/WorktreeIcon";
-import { useLivePullRequest } from "../../lib/pull-request-links";
 import { CopyableThreadChip } from "../navigation/ThreadMetaChips";
-import { PrChip } from "../pr-status/PrChip";
+import { PullRequestLinkChip } from "../pr-status/PullRequestLinkChip";
 
 type ReviewProvenanceProps = {
   context: AppServerReviewContext;
@@ -66,7 +65,7 @@ export function ReviewProvenance(props: ReviewProvenanceProps) {
 
       {branchLabel ? (
         <CopyableThreadChip
-          aria-label={`Copy branch ${branch ?? branchLabel}`}
+          aria-label={`Copy branch ${branchLabel}`}
           className="review-chip path-copy-target"
           value={branch ?? branchLabel}
         >
@@ -79,7 +78,7 @@ export function ReviewProvenance(props: ReviewProvenanceProps) {
 
       {headCommit ? (
         <CopyableThreadChip
-          aria-label={`Copy reviewed commit ${headCommit}`}
+          aria-label={formatCommitAriaLabel(headCommit)}
           className="review-chip path-copy-target"
           tooltipText={formatCommitTooltip(context)}
           value={headCommit}
@@ -119,21 +118,9 @@ function ReviewPullRequestChip(props: {
     () => ({ ...props.pullRequest, state: "unknown" }),
     [props.pullRequest],
   );
-  const pullRequest = useLivePullRequest(fallback);
-  return (
-    <PrChip
-      pr={pullRequest}
-      showRepoPrefix
-      onOpen={openPullRequest}
-    />
-  );
-}
-
-function openPullRequest(url: string): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
+  // The transcript's own PR chip: live status even for a PR no thread has
+  // attached, and the same card and actions as every other PR chip.
+  return <PullRequestLinkChip pr={fallback} />;
 }
 
 /**
@@ -160,6 +147,13 @@ function formatBranchLabel(
   )
     ? `${branch} → ${base}`
     : branch;
+}
+
+function formatCommitAriaLabel(headCommit: string): string {
+  const shortSha = shortReviewSha(headCommit);
+  return shortSha === headCommit
+    ? `Copy reviewed commit ${shortSha}`
+    : `Copy reviewed commit ${shortSha} (${headCommit})`;
 }
 
 /**

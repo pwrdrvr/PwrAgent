@@ -1,12 +1,18 @@
-# Linux unit-test allocation
+# Linux and Windows CI unit-test allocation
 
-The Linux CI unit job runs four parallel lanes with a ten-minute test-step
-deadline. Only this job uses `vitest.linux-ci.mts`, which extends the shared
-workspace configuration with `scripts/ci/linux-unit-sequencer.mjs`.
+The Linux CI unit job runs up to six parallel lanes with a ten-minute test-step
+deadline (narrowed PRs still use 1–3 lanes when fewer than 450 files are
+selected). Linux uses `vitest.linux-ci.mts` (`scripts/ci/linux-unit-sequencer.mjs`),
+while Windows `desktop-main` uses `vitest.windows-ci.mts`
+(`scripts/ci/windows-unit-sequencer.mjs` with Windows-measured durations in
+`scripts/ci/windows-unit-costs.json`, since real-Git/process tests dominate
+Windows timings differently from SQLite-heavy Linux outliers).
 Desktop-main and desktop-renderer are allocated independently using measured
-costs. Desktop-main retains its fork pool and per-file isolation. Worker counts,
-test ordering within a lane, readiness checks and deadlines remain Vitest's
-existing configuration. Other projects retain Vitest's hash-based ownership.
+costs, alternating tie-break direction per project so lane 1 does not receive
+the single largest outlier from every project. Desktop-main retains its fork
+pool and per-file isolation. Worker counts, test ordering within a lane,
+readiness checks and deadlines remain Vitest's existing configuration. Other
+projects retain Vitest's hash-based ownership.
 
 On pull requests, both the initial Linux unit step and its selective retry
 enable SQLite write accounting. The lane log shows totals and the top 15
@@ -23,6 +29,11 @@ at `c56bff20ea68e785592b0c70e89e79cab8243ffa` and
 both reached the Linux lane-1 deadline while still completing test files.
 There was no final Vitest summary. The report is written by `onTestRunEnd`,
 so the subsequent missing `unit-first.json` was a consequence of interruption.
+A step timeout kills Vitest without a signal it can handle, so the reporter
+now also writes a `reason: "running"` report at the start of the run and at
+most every ten seconds as modules finish. On a timed-out lane the retry step
+reads it and lists the finished modules' failed tests and the modules that
+never ran. It still fails the lane: a retry cannot clear tests that never ran.
 
 Vitest's default sequencer hashes paths and divides the sorted files by count.
 The first hash shard owned all three longest desktop-main files:

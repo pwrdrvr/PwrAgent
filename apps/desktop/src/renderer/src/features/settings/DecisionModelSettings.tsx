@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   DECISION_JEV_DEFAULT_MODEL,
   DECISION_JEV_ENDPOINT,
@@ -20,12 +20,13 @@ import {
 } from "@pwragent/shared/decision-models";
 import {
   type DesktopSettingsSecretName,
-  type DesktopSettingsSecretState,
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
+import { didEndpointOriginChange } from "@pwragent/shared/api-keys";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { SecretField } from "./SecretField";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   SettingsField,
   SettingsPanelHead,
@@ -34,21 +35,12 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsTestBlock } from "./SettingsTestBlock";
+import { DECISION_PROVIDER_FOCUS, DECISION_PROVIDER_NAMES, decisionSecrets } from "./provider-kinds";
 
 /** The closed pickers draw as the AI Providers page's chip pills. */
 const PICKER_CLASS = "settings-select settings-select--chip";
 
-export const DECISION_PROVIDER_FOCUS: Record<DecisionProviderId, string> = {
-  local: "decision-local",
-  jev: "decision-jev",
-};
-
-export const DECISION_PROVIDER_NAMES: Record<DecisionProviderId, string> = {
-  local: "Local decision model",
-  jev: "TypeSafe Jev",
-};
-
-const UNSET_SECRET: DesktopSettingsSecretState = { configured: false, source: "unset", writable: false };
+export { DECISION_PROVIDER_FOCUS, DECISION_PROVIDER_NAMES, decisionSecrets };
 
 type SaveDecisionModels = (settings: DesktopDecisionModelSettings) => Promise<unknown>;
 
@@ -56,14 +48,11 @@ function decisionSettings(snapshot: DesktopSettingsSnapshot): DesktopDecisionMod
   return snapshot.models.decisionModels ?? {};
 }
 
-export function decisionSecrets(snapshot: DesktopSettingsSnapshot) {
-  return snapshot.models.decisionSecrets ?? { localApiKey: UNSET_SECRET, jevApiKey: UNSET_SECRET };
-}
-
 /** Opens in the browser; main's window guard allows only safe external URLs. */
 function LinkRow(props: { label: string; sub: ReactNode; links: { href: string; label: string }[] }) {
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       control={
@@ -110,6 +99,7 @@ export function DecisionModelDefaults(props: {
     >
       <div className="settings-fields">
         <SettingsField
+          layout="trailing"
           label="Decision model"
           control={
             <Select
@@ -152,11 +142,12 @@ function modelIdProblem(value: string): string | undefined {
  * A provider section without blank keys or `enabled: true` (on is the
  * default), or undefined when nothing is left.
  */
-function providerSection<T extends { enabled?: boolean; endpoint?: string; model?: string }>(section: T): T | undefined {
+function providerSection<T extends { enabled?: boolean; endpoint?: string; model?: string; apiKeyId?: string }>(section: T): T | undefined {
   const kept = {
     ...(section.enabled === false ? { enabled: false } : {}),
     ...(section.endpoint ? { endpoint: section.endpoint } : {}),
     ...(section.model ? { model: section.model } : {}),
+    ...(section.apiKeyId ? { apiKeyId: section.apiKeyId } : {}),
   } as T;
   return Object.keys(kept).length ? kept : undefined;
 }
@@ -206,14 +197,31 @@ export function DraftTextField(props: {
     if (next !== props.value) await props.onSave(next || undefined);
     setDraft(undefined);
   };
+  // Escape leaves the field or restores its saved value. A layer, so the
+  // Settings sheet does not take the key and close around the field.
+  const inputRef = useRef<HTMLInputElement>(null);
+  useDismissableLayer({
+    open: props.onCancel !== undefined || draft !== undefined,
+    surfaceRef: inputRef,
+    onDismiss: () => {
+      if (props.onCancel) {
+        props.onCancel();
+        return;
+      }
+      setDraft(undefined);
+      setProblem(undefined);
+    },
+  });
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
       error={problem}
       control={
         <input
+          ref={inputRef}
           aria-label={props.label}
           aria-invalid={problem ? true : undefined}
           className="settings-input"
@@ -231,13 +239,6 @@ export function DraftTextField(props: {
             if (event.key === "Enter") {
               event.preventDefault();
               void commit();
-            } else if (event.key === "Escape" && props.onCancel) {
-              event.preventDefault();
-              props.onCancel();
-            } else if (event.key === "Escape" && draft !== undefined) {
-              event.preventDefault();
-              setDraft(undefined);
-              setProblem(undefined);
             }
           }}
         />
@@ -261,9 +262,61 @@ function modelGroup(provider: DecisionProviderId, option: DecisionModelOption): 
 }
 
 /**
+ * Announces each read of the local server's model list, so the Settings nav
+ * dot follows what the Local decision model screen just saw. The detail is a
+ * `DecisionModelListing`.
+ */
+export const DECISION_LOCAL_LISTING_EVENT = "pwragent:decision-local-listing";
+
+/**
+ * The local decision server's latest model-list read, for the Settings nav
+ * dot: read when Settings opens and when the address, key or Enabled switch
+ * changes, then kept current by the screen's own reads. Undefined until read,
+ * while the provider is off, or when this build cannot ask.
+ */
+export function useLocalDecisionServerListing(
+  desktopApi: DesktopApi | undefined,
+  snapshot: DesktopSettingsSnapshot | undefined,
+): DecisionModelListing | undefined {
+  const [listing, setListing] = useState<DecisionModelListing>();
+  const list = desktopApi?.listDecisionModels;
+  const settings = snapshot ? decisionSettings(snapshot) : undefined;
+  const resolved = resolveDecisionModelSettings(settings);
+  const enabled = Boolean(snapshot) && resolved.enabled.local;
+  const key = enabled
+    ? `${resolved.localEndpoint}:${settings?.local?.apiKeyId ?? ""}:${snapshot ? decisionSecrets(snapshot).localApiKey.configured : false}`
+    : undefined;
+  useEffect(() => {
+    setListing(undefined);
+    if (!list || key === undefined) return;
+    let current = true;
+    // A read the screen announced is at least as new as this probe, so a
+    // probe that answers later must not replace it.
+    let heard = false;
+    void list({ provider: "local" })
+      .catch((): DecisionModelListing => ({ ok: false, detail: "PwrAgent could not ask for the model list." }))
+      .then((next) => {
+        if (current && !heard) setListing(next);
+      });
+    const onRead = (event: Event) => {
+      const next = (event as CustomEvent<DecisionModelListing>).detail;
+      if (!next) return;
+      heard = true;
+      setListing(next);
+    };
+    window.addEventListener(DECISION_LOCAL_LISTING_EVENT, onRead);
+    return () => {
+      current = false;
+      window.removeEventListener(DECISION_LOCAL_LISTING_EVENT, onRead);
+    };
+  }, [list, key]);
+  return key === undefined ? undefined : listing;
+}
+
+/**
  * What a provider's model list says, read when the screen opens and again
  * when the endpoint or key changes. Undefined while it is being read, or
- * when this build cannot ask.
+ * when this build cannot ask. Each local read is announced for the nav dot.
  */
 function useDecisionModelListing(
   provider: DecisionProviderId,
@@ -279,7 +332,11 @@ function useDecisionModelListing(
     void list({ provider })
       .catch((): DecisionModelListing => ({ ok: false, detail: "PwrAgent could not ask for the model list." }))
       .then((listing) => {
-        if (current) setState({ key, listing });
+        if (!current) return;
+        setState({ key, listing });
+        if (provider === "local") {
+          window.dispatchEvent(new CustomEvent(DECISION_LOCAL_LISTING_EVENT, { detail: listing }));
+        }
       });
     return () => { current = false; };
   }, [list, provider, key]);
@@ -297,14 +354,13 @@ function DecisionModelField(props: {
   resolvedModel: string;
   defaultModel: string;
   sub: ReactNode;
-  desktopApi?: DesktopApi;
-  /** Changes when the endpoint or key does, so the list is read again. */
-  refreshKey: string;
+  listing: DecisionModelListing | undefined;
+  loading: boolean;
   saving: boolean;
   onSave: (model: string | undefined) => Promise<unknown>;
 }) {
   const [typing, setTyping] = useState(false);
-  const { listing, loading } = useDecisionModelListing(props.provider, props.desktopApi, props.refreshKey);
+  const { listing, loading } = props;
   const options = decisionModelOptions({
     provider: props.provider,
     saved: props.saved,
@@ -333,6 +389,7 @@ function DecisionModelField(props: {
   return (
     <>
       <SettingsField
+        layout="trailing"
         label="Model"
         sub={props.sub}
         help={status}
@@ -388,8 +445,9 @@ export function DecisionProviderScreen(props: {
   desktopApi?: DesktopApi;
   saving: boolean;
   onSave: SaveDecisionModels;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
-  onReplaceSecret: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
+  onReplaceSecret?: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
 }) {
   const settings = decisionSettings(props.snapshot);
   const resolved = resolveDecisionModelSettings(settings);
@@ -397,19 +455,44 @@ export function DecisionProviderScreen(props: {
   const name = DECISION_PROVIDER_NAMES[props.provider];
   const inUse = resolved.model === props.provider;
   const enabled = resolved.enabled[props.provider];
-  const chip = enabled ? inUse ? "In use" : undefined : "Disabled";
-  const chipKind = inUse ? "ok" : "muted";
-  const saveLocal = (local: NonNullable<DesktopDecisionModelSettings["local"]>) =>
-    props.onSave({ ...settings, local: providerSection({ ...settings.local, ...local }) });
+  // Count key selection changes and connection tests so the model list is read again.
+  const [keySaves, setKeySaves] = useState(0);
+  const refreshKey = props.provider === "local"
+    ? `${resolved.localEndpoint}:${settings.local?.apiKeyId ?? ""}:${secrets.localApiKey.configured}:${keySaves}`
+    : `${settings.jev?.apiKeyId ?? ""}:${secrets.jevApiKey.configured}:${secrets.jevApiKey.source}:${keySaves}`;
+  const { listing, loading } = useDecisionModelListing(props.provider, props.desktopApi, refreshKey);
+  // Settings that look right say nothing about whether a server is running.
+  const offline = props.provider === "local" && listing?.ok === false && listing.unreachable === true;
+  const chip = !enabled ? "Disabled" : offline ? "Offline" : inUse ? "In use" : undefined;
+  const chipKind = inUse && !offline ? "ok" : "muted";
+  // The test block reports the saved result when it mounts, and again on any
+  // render; only each test run after mounting reads the model list again, so
+  // the screen and nav catch up.
+  const lastTestRead = useRef(Date.now());
+  const onLocalTest = useCallback((result: { testedAt: number } | undefined) => {
+    if (!result || result.testedAt <= lastTestRead.current) return;
+    lastTestRead.current = result.testedAt;
+    setKeySaves((count) => count + 1);
+  }, []);
+  const [originUnboundNotice, setOriginUnboundNotice] = useState<string>();
+  const saveLocal = (local: NonNullable<DesktopDecisionModelSettings["local"]>) => {
+    const nextMerged = { ...settings.local, ...local };
+    const prevOriginUrl = settings.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT;
+    const nextOriginUrl = nextMerged.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT;
+    if (
+      "endpoint" in local
+      && nextMerged.apiKeyId
+      && didEndpointOriginChange(prevOriginUrl, nextOriginUrl)
+    ) {
+      delete nextMerged.apiKeyId;
+      setOriginUnboundNotice("Endpoint origin changed — the previous API key was unbound for safety.");
+    } else if ("apiKeyId" in local) {
+      setOriginUnboundNotice(undefined);
+    }
+    return props.onSave({ ...settings, local: providerSection(nextMerged) });
+  };
   const saveJev = (jev: NonNullable<DesktopDecisionModelSettings["jev"]>) =>
     props.onSave({ ...settings, jev: providerSection({ ...settings.jev, ...jev }) });
-  // A replaced key keeps its `configured` and `source`, so count saves to read the model list again.
-  const [keySaves, setKeySaves] = useState(0);
-  const replaceSecret = async (secret: DesktopSettingsSecretName, value: string) => {
-    const saved = await props.onReplaceSecret(secret, value);
-    if (saved) setKeySaves((count) => count + 1);
-    return saved;
-  };
   const clearSecret = async (secret: DesktopSettingsSecretName) => {
     const cleared = await props.onClearSecret(secret);
     if (cleared) setKeySaves((count) => count + 1);
@@ -463,21 +546,31 @@ export function DecisionProviderScreen(props: {
               resolvedModel={resolved.localModel}
               defaultModel={DECISION_LOCAL_DEFAULT_MODEL}
               sub={`${decisionImageCapabilityLabel(decisionImageCapabilities("local", resolved.localModel))}.`}
-              desktopApi={props.desktopApi}
-              refreshKey={`${resolved.localEndpoint}:${secrets.localApiKey.configured}:${keySaves}`}
+              listing={listing}
+              loading={loading}
               saving={props.saving}
               onSave={async (model) => await saveLocal({ model })}
             />
-            <SecretField
+            <ApiKeyPicker
               label="API key"
               sub="Optional. Sent as a bearer token, for a server behind a proxy that asks for one."
-              secret="decisionLocalApiKey"
-              state={secrets.localApiKey}
+              feature="decision_local"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={settings.local?.apiKeyId}
+              endpointUrl={resolved.localEndpoint}
+              legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.decisionLocal)}
+              notice={originUnboundNotice}
               disabled={props.saving}
-              onClearSecret={clearSecret}
-              onReplaceSecret={replaceSecret}
+              onApplySnapshot={props.onApplySnapshot}
+              onClearLegacy={() => clearSecret("decisionLocalApiKey")}
+              onSelectKeyId={async (apiKeyId) => {
+                await saveLocal({ apiKeyId });
+                setKeySaves((count) => count + 1);
+              }}
             />
             <SettingsField
+              layout="trailing"
               label="Connection test"
               sub={`Confirms the server offers ${resolved.localModel} and reads how many decisions it is running. Runs no decision.`}
               control={
@@ -487,6 +580,7 @@ export function DecisionProviderScreen(props: {
                   icon={<span aria-hidden="true">D</span>}
                   defaultName={resolved.localEndpoint}
                   defaultSub="GET /v1/models"
+                  onResult={onLocalTest}
                 />
               }
             />
@@ -525,13 +619,20 @@ export function DecisionProviderScreen(props: {
               { href: DECISION_PROVIDER_LINKS.jevDocs, label: "Jev docs" },
             ]}
           />
-          <SecretField
+          <ApiKeyPicker
             label="API key"
-            secret="typesafeJevApiKey"
-            state={secrets.jevApiKey}
+            feature="decision_jev"
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            selectedKeyId={settings.jev?.apiKeyId}
+            legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.decisionJev)}
             disabled={props.saving}
-            onClearSecret={clearSecret}
-            onReplaceSecret={replaceSecret}
+            onApplySnapshot={props.onApplySnapshot}
+            onClearLegacy={() => clearSecret("typesafeJevApiKey")}
+            onSelectKeyId={async (apiKeyId) => {
+              await saveJev({ apiKeyId });
+              setKeySaves((count) => count + 1);
+            }}
           />
           <DecisionModelField
             provider="jev"
@@ -539,12 +640,13 @@ export function DecisionProviderScreen(props: {
             resolvedModel={resolved.jevModel}
             defaultModel={DECISION_JEV_DEFAULT_MODEL}
             sub={`${decisionImageCapabilityLabel(decisionImageCapabilities("jev", resolved.jevModel))}.`}
-            desktopApi={props.desktopApi}
-            refreshKey={`${secrets.jevApiKey.configured}:${secrets.jevApiKey.source}:${keySaves}`}
+            listing={listing}
+            loading={loading}
             saving={props.saving}
             onSave={async (model) => await saveJev({ model })}
           />
           <SettingsField
+            layout="trailing"
             label="Connection test"
             sub={`Asks ${resolved.jevModel} one yes/no question with the saved key.`}
             control={

@@ -1,0 +1,1234 @@
+# PwrAgent Federation & Navigation Protocol v3 (`PWF3`) — Normative Specification
+
+```text
+Protocol:       PwrAgent Wire Federation v3 (PWF3)
+Status:         Normative native target. Pre-freeze 1.6.27 is incompatible (§6, §11).
+Target Release: Introduce PWF3 in PwrAgent 1.6.x (baseline: 1.6.22);
+                remove legacy Federation v1 & Navigation v2 completely in PwrAgent 1.7.0
+Review baseline: c39327baf, checked against 9e206c5bd (original audit 889676ad8)
+Companion Doc:  docs/rfc/protocol-gaps-v1.md (12 P0, 10 P1, 6 P2 findings)
+Sibling Refs:   Dormer DRM1 (dormer/docs/rfc/dormer-protocol-v1.md,
+                             dormer/docs/security/nearby-pair-and-lock-audit.md)
+                Riser QUIC  (riser/docs/rfc-study/draft-riser-ssh-over-quic-00.adoc,
+                             riser/docs/QUIC_TLS_CERT_VALIDATION.md)
+                t3code      (t3code/docs/internals/{04_environment-auth,05_remote,06_t3-connect,09_connection-runtime}.md,
+                             t3code/packages/contracts/src/{auth,baseSchemas,orchestrationV2IdTable,rpc}.ts)
+```
+
+---
+
+## Table of Contents
+
+1. [Introduction, Goals & 5-Way Sibling Comparison](#1-introduction-goals--5-way-sibling-comparison)
+2. [Conventions & Terminology](#2-conventions--terminology)
+3. [Transport Carriers & End-to-End Encryption](#3-transport-carriers--end-to-end-encryption)
+4. [Binary Framing, Lanes & Flow Control](#4-binary-framing-lanes--flow-control)
+5. [Pairing, Enrollment & Peer Trust Hygiene](#5-pairing-enrollment--peer-trust-hygiene)
+6. [Session Handshake, Capability Negotiation & Authorization](#6-session-handshake-capability-negotiation--authorization)
+7. [Closed Typed Error Registry & Local IPC Contract](#7-closed-typed-error-registry--local-ipc-contract)
+8. [Normalized Domain Schemas & Unified Collection/Delta Protocol](#8-normalized-domain-schemas--unified-collectiondelta-protocol)
+9. [Security, Privacy & Operational Considerations](#9-security-privacy--operational-considerations)
+10. [Canonical Wire & Cross-Implementation Crypto Test Vectors](#10-canonical-wire--cross-implementation-crypto-test-vectors)
+11. [1.6.x → 1.7.0 Implementation Order of Operations & Legacy Removal](#11-16x--170-implementation-order-of-operations--legacy-removal)
+
+---
+
+## 1. Introduction, Goals & 5-Way Sibling Comparison
+
+### 1.1 Background & Versioning (`v3`)
+
+PwrAgent connects Electron desktop instances, headless Node Outposts, container sandboxes, and remote viewers across LAN, Tailscale, Cloudflare Tunnels (`cloudflared`), reverse proxies, and SSH tunnels. Its legacy stack consists of **Federation v1** (`FEDERATION_PROTOCOL_VERSION = 1`, JSON-over-WebSocket with `PWB1` Brotli and hand-rolled `Noise_IK`) carrying **Navigation Query v2** (`NAVIGATION_QUERY_PROTOCOL_VERSION = 2`, 7 divergent paging contracts, 3 overlapping delta/proof layers, and a 107-field `NavigationThreadSummary`).
+
+As documented with line-level evidence in [`protocol-gaps-v1.md`](protocol-gaps-v1.md), that stack suffers from 12 P0 structural defects: single-stream HoL blocking, 77-string capability explosion (~2.2 KiB stamped onto remote objects), fragmented JSON byte budgeting across 91 call sites, `O(k²)` serialization hotspots, unpaged 5×-duplicated Git branch arrays causing `[navigation_item_too_large]` on 17+ repo threads, string-matched error codes across Electron IPC, uncanonicalized `JSON.stringify` signing/hashing, asymmetric Noise channel binding, 64 MiB synchronous Brotli amplification, and a write-only 64 MiB page pool cache.
+
+To eliminate all ambiguity between legacy Federation v1 and Navigation v2, this specification defines **PwrAgent Federation & Navigation Protocol v3 (`PWF3`)**:
+- **Introduced in PwrAgent `1.6.x`** alongside legacy v1/nav-v2 so the operator's fleet can upgrade and soak-test end-to-end.
+- **Legacy v1 & nav-v2 completely removed in PwrAgent `1.7.0`**—no perpetual dual-protocol maintenance burden.
+
+**Cutover invariant.** Every PWF3 application payload MUST be native on every link, including direct desktop connections. The [gap register](protocol-gaps-v1.md) distinguishes the shipped carrier from this target. Remove the embedded protocol and the separate Lite dialect before making `auto` the 1.6.x default. Only the isolated legacy listener can survive until 1.7.0. The [operator review](https://linear.app/pwrdrvr/document/pwf3-pre-freeze-review-desktop-payload-adoption-gateway-compatibility-4eec203ac1ef) supersedes earlier compatibility plans.
+
+### 1.2 Design Goals
+
+1. **Mandatory End-to-End Encryption Everywhere (Crypto-Agile, No `Noise_IK` Lock-In):** Every federated byte MUST be end-to-end authenticated and encrypted between peers—including across TLS-terminating intermediaries (`cloudflared`, Tailscale Funnel, nginx/Caddy reverse proxies, SSH `-W`, and untrusted LANs). `PWF3` uses a clean **1-RTT SIGMA-I inner E2EE session** (ephemeral X25519 + optional hybrid PQ `X25519MLKEM768` + encrypted mutual Ed25519 signatures over canonical transcripts + 64 KiB AES-256-GCM records) over WebSocket/tunnel carriers, and supports native **QUIC v1 + TLS 1.3 (`EXPORTER-pwragent-fed-v3`)** with `1× E2EE` and zero double encryption on direct UDP / zero-knowledge SNI relay paths.
+2. **Zero Inter-Class Head-of-Line Blocking:** Separate Control, Interactive RPCs, Events, Realtime I/O (PTY/TCP), and Bulk Blobs into 5 isolated lanes with strict priority scheduling and bounded per-lane credits on WS/SSH, and 1:1 native QUIC streams on direct UDP.
+3. **Single-Boundary Deterministic Framing & `O(k)` Budgets:** Universal 16-byte big-endian `PWF3` frame header + Deterministic CBOR (RFC 8949 §4.2) with integer map keys and optional per-frame ID interning tables. Wire bytes ARE the canonical SHA-256 revision input. Byte budgets are computed in `O(k)` exclusively inside `packages/federation`'s codec.
+4. **Independent negotiation and policy.** Separate role, operation support, authorization and interest (§6).
+5. **Dormer-Grade Pairing with Audit Hardening Built In:** Single `/v3/fed/pair` namespace supporting CPace PAKE (`pwragent://pair?...#code=<secret>`, secret in URL fragment) AND Nearby Commit-Reveal SAS (full canonical transcript hash), OS credential-store protection, per-source rate limiting, and immediate session teardown on peer revocation.
+6. **Closed Typed Error Codes Across Wire & Electron IPC:** Zero string matching on English text anywhere in host, gateway, or renderer.
+7. **One Unified Collection/Delta/Resume Primitive:** Collapse all 7 paging contracts and 3 delta engines into one `CollectionRead`/`CollectionResponse` protocol with normalized, non-overlapping schemas (`ThreadIndexRow`, `ThreadDetailHeader`, `WorkspaceGitSummary`, deduplicated paged `BranchEntry`).
+8. **Cross-Language Verifiable Wire Contract:** 100% hex wire test-vector coverage verified by an independent Python oracle and compile-time exhaustive TypeScript guards.
+
+### 1.3 5-Way Protocol Comparison Matrix
+
+| Dimension | PwrAgent v1 / nav-v2 (Current) | Dormer `DRM1` | Riser `riser-ssh/1` | `t3code` `OrchestrationV2` | **Proposed PwrAgent `PWF3` (v3)** |
+|---|---|---|---|---|---|
+| **Primary Transport** | Single TCP WebSocket (`ws`/`wss`) or `ssh -W` | Direct QUIC/WebTransport, WebRTC DataChannel, Binary WS fallback | Native QUIC v1 (RFC 9000) over UDP, TCP fallback (`Auto-QUIC`) | HTTP + WebSocket (single WS RPC + separate HTTP snapshot GETs) | **1.6.x:** Binary WS (`/v3/fed/ws`, `pwragent-fed.v3`) & `ssh -W` with 5-lane credit mux; **v3.1+:** Native QUIC v1 (`pwragent-fed/3`) over LAN/Tailscale UDP |
+| **E2E Encryption Over Cloudflared / Proxies** | Hand-rolled `Noise_IK` (16 MiB unchunked records, empty prologue, unpinned responder static key, optional plaintext fallback) | **Dual model:** Native TLS 1.3 `1× E2EE` (direct QUIC & zero-knowledge SNI relay) + Ephemeral X25519/PSK or `Noise_IK` inner AEAD on opaque relays (`noise.rs`) | Native TLS 1.3 (`X25519MLKEM768`) + RFC 5705 Exporter-bound SSH host/user proofs (note: TLS-terminating proxy breaks E2E unless acting as gateway) | Outer HTTPS/TLS + DPoP/bearer tokens (**no inner E2EE**—TLS-terminating tunnel/proxy sees plaintext WS/HTTP) | **Mandatory E2EE everywhere:** **Carrier A (WS/Cloudflared/Funnel/SSH):** 1-RTT **SIGMA-I** (ephemeral X25519 + optional `X25519MLKEM768` + encrypted mutual Ed25519 transcript sigs + 64 KiB AES-256-GCM, hides both peer IDs). **Carrier B (QUIC/SNI relay):** Native TLS 1.3 + `EXPORTER-pwragent-fed-v3` (`1× E2EE`) |
+| **Peer Identity Keys** | Separate Ed25519 identity + X25519 Noise static key (two keypairs; responder never pins X25519!) | Ed25519 stable identity + ephemeral X25519 box/tunnel keys (audit recommends OS Keychain) | SSH Ed25519 / RSA / ECDSA / `mldsa44-ed25519` host & user keys (+ optional WebPKI dual-anchor `tls-and-ssh`) | DPoP client proof keys + environment ID + Clerk cloud broker (T3 Connect) | **Single Ed25519 identity keypair per peer** (OS Keychain/DPAPI/Secret Service protected); ephemeral X25519 per session; optional `tls-and-peer-key` dual-anchor on QUIC |
+| **Pairing UX & Security** | 3 HTTP route prefixes (`/pwragent-pair`, `/pwragent-federation/pair`, `/pair`); unsigned invites; CPace only | Single `/v1/pair/*`: **CPace PAKE** (`dormer://pair`) + **Nearby Commit-Reveal SAS** (4 words + 6 digits); canonical binary `AD`; PWR-544 audit hygiene | OpenSSH `known_hosts` / CA / `tls-bootstrap-ssh` ratchet | Hosted URL with secret in `#fragment`; DPoP-bound one-time bootstrap token; device approval | Single `/v3/fed/pair/*`: **CPace PAKE** (`pwragent://pair?...#code=<secret>`, binary `AD`) + **Nearby Commit-Reveal SAS** (full canonical transcript hash), per-source rate limits, immediate teardown on revoke |
+| **Wire Framing & Encoding** | JSON + sniffed `PWB1` Brotli + `PWRBLOB1` + base64 PTY/file/TCP; 64 MiB sync decompress | 22 B LE binary header (`DRM1`) + 32 B compact `TileCacheHit`; raw binary media; zero JSON/base64 | Big-endian SSH binary framing (`MAX_FRAME_SIZE = 256 KiB`); zero JSON | Effect Schema JSON-RPC over WS + HTTP GET with opt-in `ids` interning table (`orchestrationV2IdTable.ts`) | **16 B BE binary header (`PWF3`)** + **Deterministic CBOR** (RFC 8949 §4.2, integer keys, optional per-frame `ids` interning table); raw binary on Lanes 4 & 5; **`256 KiB` hard frame cap** |
+| **Multiplexing & HoL Isolation** | None (single ordered WS FIFO; keepalive starved behind PTY/blobs; unbounded queues) | 7 prioritized lanes over QUIC streams/datagrams & 4 WebRTC channels | Stream 0 control + independent bidirectional QUIC stream per SSH channel | Single WS + parallel HTTP GETs for snapshots; 20 s server heartbeat (`{"_tag":"Pong"}`) | **5 lanes** (`Control`, `InteractiveRpc`, `EventStream`, `RealtimeIo`, `BulkBlob`), bounded per-lane credit scheduler + 20 s Control heartbeat on WS; 1:1 QUIC streams on UDP |
+| **Capability & Scope Negotiation** | 77 string flags + 3 ad-hoc fields; re-stamped onto remote rows (~2.2 KiB/row); retired flags still grantable | 24 B `HelloOffer` / 29 B `HelloAck`: `FeatureFlags: u64`, codec masks, strict `host ∩ client ∩ grant` | `CLIENT_HELLO` / `SERVER_HELLO`: `capabilities: u64` + bounded extensions | ~17 coarse operational scopes (`auth.ts`), narrowing-only delegation, static per-RPC scope map (`RpcAuthorization.ts`) | `core_features: u64` + `domain_profiles: Map<u16, u16>` + narrowing-only `grant_scopes: u64`; strict symmetric intersection + anti-escalation check + static per-RPC scope table; **never stamped on rows** |
+| **Byte Budgeting & Hotspots** | 91 manual `JSON.stringify` sites, conflicting caps (248/252/256/284 KiB), `O(k²)` loops, 5–7× re-serialization | Single `Frame::decode` / `encode` boundary; exact per-lane ceilings | Single `riser-wire` codec boundary (`MAX_FRAME_SIZE = 256 KiB`) | Bounded snapshot row limits + replay event/byte ceilings (`ThreadStream.ts`) | **Single `Pwf3Codec` boundary**; `O(k)` running-byte encoder; mandatory reserved header budget; zero `JSON.stringify` sizing in app/renderer |
+| **Error Codes** | Untyped `code: string`, `"handler_failed"` collapse, `[navigation_busy]` prefix hacks, broken English regexes | Closed `#[repr(u16)] WireErrorCode` enum; zero string matching | RFC 4250 numeric reason codes on `DISCONNECT` / `CHANNEL_OPEN_ERR` | Effect tagged Schema errors (`EnvironmentAuthorizationError`, `EnvironmentResourceNotFoundError`, etc.) | **Closed `WireErrorCode: u16` (`0x0101..0x0504`)** + mandatory `retryable` / `retry_after_ms` + discriminated `Pwf3IpcResult<T>` across Electron IPC |
+| **Sync, Paging & Deltas** | 7 divergent paging contracts + 3 delta/proof layers (`ownerPagePatch`, `windowPagePatch`, `windowProjectProof`); near-budget delta bailout; dead 64 MiB pool cache | Per-tile `(epoch, tile_gen)` state machine + `CopyRect` + `TileCacheHit` | Stream-oriented channels (no collection sync) | Partial Shell snapshot + Bounded Thread snapshot + monotonic `resumeFrom` cursor (`Resumable` vs fallback); transport health != freshness; atomic state+cursor commit | **One unified `CollectionRead` / `CollectionResponse`** (`Unchanged`, `RangeUnchanged`, `Page`, `Delta`) with opaque 32 B cursors, canonical CBOR SHA-256 revisions, monotonic resume cursors, `PeerDirectoryDelta`, and atomic state+cursor commit |
+| **Signing & Hashing** | Raw `JSON.stringify` Ed25519 proofs & 11+ raw `JSON.stringify` SHA-256 hashes (key-order brittle) | Canonical domain-separated length-prefixed binary transcripts (`AD_host`/`AD_viewer`, `GrantToken`) | Canonical big-endian SSH wire transcripts over `session_id` | JSON-based (no inner wire signatures) | Canonical domain-separated BE length-prefixed binary transcripts for all crypto proofs; Deterministic CBOR wire bytes == SHA-256 revision input |
+| **Verification & Vectors** | 0 wire vectors in `packages/federation/`; 2 primitive tests in `apps/desktop` | 61 canonical hex vectors verified by Python oracle + Rust + WASM + exhaustive compile guards | Byte-verified wire examples + independent transcript oracles | Unit + property + replay tests across Effect schemas | `packages/federation/test-vectors/pwf3-vectors.hex`: 100% coverage verified by independent Python oracle + TypeScript exhaustive `satisfies` guards |
+
+### 1.4 Concrete Lessons Adopted from `@t3code` (and Pitfalls Avoided)
+
+Direct audit of `~/github/t3code` (`docs/internals/04_environment-auth.md`, `05_remote.md`, `06_t3-connect.md`, `09_connection-runtime.md`, `packages/contracts/src/{auth,baseSchemas,orchestrationV2IdTable,rpc}.ts`, `apps/server/src/{ws,socketHeartbeat}.ts`, `packages/client-runtime/src/state/{shellSnapshotHttp,boundedThreadSnapshotHttp}.ts`) contributed **six architectural patterns** directly into `PWF3`:
+
+1. **Per-Frame ID Interning Table (`orchestrationV2IdTable.ts`):** High-density list pages repeat peer IDs, directory IDs, repo keys, branch names, and thread IDs dozens of times. `PWF3` CBOR collection pages support an optional per-frame `string_table: string[]` (`key 9`) referenced by compact integer indices, eliminating repeated UUID/path strings without complicating domain types.
+2. **Bounded Snapshots, Monotonic Resume Cursors & Separated Health/Freshness (`09_connection-runtime.md`, `shellSnapshotHttp.ts`, `boundedThreadSnapshotHttp.ts`):**
+   - Transport liveness and projection freshness MUST be tracked as distinct state machines (an open socket is not a synced view; a failed subscription MUST NOT label a healthy socket "reconnecting").
+   - State and replay cursors MUST commit atomically after a page/delta finishes applying; cancellation MUST NOT advance a cursor past applied data; an older query scope MUST NOT overwrite a newer scope's cache.
+   - Reconnecting subscribers present the last applied `ReplayCursor` (§8.5). The owner either acknowledges bounded replay in that epoch or sends `SUB_RESET`.
+3. **Forward-Compatible Schema Decoding (`baseSchemas.ts` `ForwardCompatibleUnion`/`ForwardCompatibleArray`):** Array membership alone never permits skipping a variant. Use §6.3's closed-tag rule, including inside arrays. Add variants through negotiated profile versions.
+4. **One Transport Retry Supervisor, In-Place Renewal & 20 s Reverse-Proxy Heartbeat (`09_connection-runtime.md`, `socketHeartbeat.ts`):** A single per-peer supervisor owns reconnects with jittered exponential backoff; foreground/network events probe the healthy session before replacing it; credential renewal happens in-place without dropping open streams; Control lane emits a 20 s `PING`/`PONG` so Cloudflare/nginx/ALB proxies never time out idle sockets at 60 s.
+5. **Narrowing-Only Scopes, Static Per-RPC Authorization & Fenced `linkOrigin` (`04_environment-auth.md`, `05_remote.md`):** Grants narrow only (never expand on split), every RPC statically declares its required `grant_scopes` bit, routes are untrusted hints (never fall back to loopback when a remote endpoint fails; never downgrade HTTPS→HTTP), and delegated remote threads carry immutable `link_origin` metadata fenced below full access.
+6. **URL Fragment Pairing Secrets (`05_remote.md:51-53`):** Pairing links place one-time CPace secrets strictly in the URL `#code=` fragment (never query parameters) so secrets never leak to HTTP access logs, proxies, or browser history.
+7. **Keep list and transcript reads independent.** In `t3code/packages/contracts/src/orchestrationV2.ts`, `OrchestrationV2ThreadShell` holds linked reviews, while `OrchestrationV2ThreadHistoryPage` carries items and continuation state. `threadPullRequest.ts` defines the linked snapshot and `rpc.ts` separates PR details and checks. PWF3 keeps one collection method, fetches more expensive fields only for a selected thread (§8.1), and derives reply controls from the authenticated grant.
+
+**What `PWF3` deliberately does NOT copy from `t3code`:** `t3code` relies on outer HTTPS + DPoP without inner E2EE (exposing plaintext to `cloudflared`/reverse proxies) and splits initial snapshots across separate HTTP GET endpoints with WebSocket fallbacks (maintaining dual HTTP+WS serialization & auth paths). `PWF3` keeps **one multiplexed, end-to-end encrypted wire protocol** across all carriers.
+
+---
+
+## 2. Conventions & Terminology
+
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
+
+- **Owner:** The PwrAgent instance (Electron desktop or headless Node Outpost) that owns a thread, SQLite profile state, Git worktrees, and provider sessions.
+- **Viewer:** A peer instance (desktop, remote viewer, or messaging bridge) reading projections from or issuing RPCs to an Owner.
+- **Gateway:** An enrolled forwarder terminating independently encrypted adjacent sessions (§11.3). It sees forwarded content. A ciphertext passthrough proxy holds no session keys and cannot act as a PWF3 gateway.
+- **Byte Order:** All fixed-width integers in `PWF3` headers and cryptographic transcripts are **big-endian (network byte order)** (`u8`, `u16`, `u32`, `u64`), matching RFC 8949 (CBOR), Riser, and IETF standards.
+- **Deterministic CBOR:** All structured payloads on Lanes 1–3 MUST conform to **RFC 8949 §4.2 Core Deterministic Encoding Requirements**:
+  - Shortest integer encoding; no indefinite-length items; no floating-point NaN/subnormal ambiguity (prefer integer milliseconds/counters over floats).
+  - Integer map keys sorted in ascending numeric order (`0, 1, 2, ...`).
+  - Decoders MUST reject non-canonical CBOR (duplicate keys, unsorted keys, indefinite lengths, non-minimal integers) fail-closed with `0x0101 ERR_PROTOCOL_VIOLATION`.
+
+---
+
+## 3. Transport Carriers & End-to-End Encryption
+
+### 3.1 Threat Model & E2EE Guarantee Across Every Network Path
+
+PwrAgent peers routinely connect across networks where outer transport encryption is either absent or terminated by an intermediary:
+
+| Network Path | Outer Transport | Intermediary Threat | `PWF3` E2EE Mechanism |
+|---|---|---|---|
+| **Cloudflare Tunnel (`cloudflared`)** | `wss://` → Cloudflare edge → `cloudflared` → localhost | **Cloudflare edge terminates outer TLS** and sees raw WebSocket frames | **Carrier A:** Inner **SIGMA-I E2EE** inside WS binary frames (Cloudflare sees only opaque AEAD ciphertext; peer IDs hidden!) |
+| **Tailscale Funnel / Serve / nginx / Caddy** | `wss://` terminated at Funnel or reverse proxy | Reverse proxy terminates outer TLS | **Carrier A:** Inner **SIGMA-I E2EE** inside WS binary frames |
+| **SSH Port-Forward / `ssh -W`** | SSH stdio stream | Intermediate bastion / local loopback listener | **Carrier A:** Inner **SIGMA-I E2EE** over length-prefixed binary stream |
+| **LAN / Untrusted Wi-Fi (`ws://`)** | Plain TCP WebSocket (no outer TLS required!) | Active on-LAN MITM / passive sniffer | **Carrier A:** Inner **SIGMA-I E2EE** (full mutual auth + forward secrecy; no self-signed cert warnings!) |
+| **Tailscale Direct UDP / LAN Direct UDP (v3.1+)** | Native QUIC v1 + TLS 1.3 (`pwragent-fed/3`) | Untrusted LAN / WireGuard path | **Carrier B:** Native **TLS 1.3 (`1× E2EE`)** + `EXPORTER-pwragent-fed-v3` mutual Ed25519 proofs (zero double encryption!) |
+| **Zero-Knowledge SNI Passthrough Relay (v3.1+)** | QUIC/TLS 1.3 spliced by SNI ticket (`dormer relay` pattern) | Untrusted relay operator | **Carrier B:** Native **TLS 1.3 (`1× E2EE`)**—relay holds no TLS keys and splices raw ciphertext |
+
+**Mandatory Rule:** Plaintext / unauthenticated tunnel mode (present in legacy `federation-transport.ts:412-416`) is **permanently prohibited**. Every `PWF3` connection MUST complete authenticated E2EE key agreement before any application frame is accepted.
+
+### 3.2 Carrier A — WebSocket & Stream Carrier with 1-RTT SIGMA-I Inner E2EE (Primary in 1.6.x)
+
+Carrier A runs over RFC 6455 WebSocket (binary frames only) or any reliable byte stream (`ssh -W` with `u32_be(record_len)` prefix). It ships first in PwrAgent 1.6.x because it works natively across Electron, headless Node Outpost, `cloudflared`, Tailscale Funnel/Serve, and LAN using **only built-in `node:crypto`** (zero third-party native dependencies, WebCrypto-compatible for future browser viewers).
+
+#### 3.2.1 WebSocket Upgrade Binding
+- **Canonical Endpoint:** `GET /v3/fed/ws` (exact path; legacy paths removed in 1.7.0).
+- Desktop, Outpost and mobile use this same endpoint. Retire `/v3/fed/lite`. Preserve separate device pins, explicit approval and ingress checks (§5.3a, §11.2). A device pin never inherits desktop trust.
+- On a shared listener, `X-PwrAgent-Device: 1` selects the device trust store before upgrade. Reject other header values and never retry a device handshake against desktop pins. The selector conveys no rights. Connect activation MUST verify that the authenticated upgrade probe reached this route and that the unauthenticated control never reached the origin.
+- **Mandatory Subprotocol:** Client MUST send `Sec-WebSocket-Protocol: pwragent-fed.v3`. Server MUST echo `Sec-WebSocket-Protocol: pwragent-fed.v3` or reject with HTTP `426 Upgrade Required` / `400 Bad Request`. The echo alone cannot admit a session. Both peers MUST enforce §6.1 on every carrier.
+- **Binary Frames Only:** Text WebSocket frames (`opcode 0x01`) MUST cause immediate close (`1003 Unsupported Data`).
+- **Pre-Auth Size Ceiling:** Before SIGMA-I handshake completes, each WebSocket message MUST NOT exceed **`4,096` bytes** (`4 KiB`).
+
+#### 3.2.2 Why SIGMA-I Replaces Hand-Rolled `Noise_IK`
+Legacy PwrAgent implemented a custom `Noise_IK_25519_AESGCM_SHA256` (`federation-noise.ts`) that forced every peer to maintain **two** long-term static keypairs (Ed25519 for enrollment + X25519 for Noise), left `prologue` empty, never checked `remoteStaticPublicKey()` on the responder, omitted all-zero DH checks, lacked rekeying, and violated Noise §3's 65,535 B record ceiling with 16 MiB records.
+
+**SIGMA-I** (the exact cryptographic structure standardized in TLS 1.3 and IKEv2) achieves strictly stronger properties in ~200 lines of pure `node:crypto`:
+- **Single long-term identity keypair per peer (`Ed25519`)**—no static X25519 key to provision, rotate, or desync.
+- **Forward secrecy** via fresh ephemeral `X25519` on every connection (plus an explicit optional hybrid PQ `X25519MLKEM768` KEM slot negotiated in Flight 1/2).
+- **Mutual identity hiding from Cloudflared & passive observers:** Neither `server_peer_id` nor `client_peer_id` is transmitted in plaintext! Both identities and Ed25519 signatures travel **encrypted** under the ephemeral handshake keys.
+- **Full transcript authentication:** Protocol version, ephemeral keys, nonces, offered/selected capabilities, profiles, and grant scopes are all covered by the canonical transcript hash signed by BOTH peers.
+
+#### 3.2.3 SIGMA-I 1-RTT Handshake Wire Flow
+
+Desktop and Outpost initiate with fresh X25519 and native ML-KEM-768 (FIPS 203) when available. An initiator without native support, including a WebCrypto client, can omit `pq_ek`. In that case even a hybrid responder MUST use X25519 alone and omit `pq_ct`. When offered a key, the responder MUST encapsulate or abort. The initiator MUST reject a missing or invalid ciphertext and MUST NOT automatically retry classically. Every initiator and responder also enforces the mandatory native bit (§6.1), independently of hybrid support.
+
+```text
+Initiator (Client)                                     Responder (Server / Gateway)
+------------------                                     ----------------------------
+Generate e_c = X25519_KeyGen(), n_c = Rand(32)
+[Optional: kem_ek = MLKEM768_KeyGen() if PQ offered]
+
+Flight 1 (plaintext binary):
+  ClientInit { ver=3, e_c[32], n_c[32],
+    offered_features: u64,
+    offered_profiles: Map<u16,u16>,
+    requested_scopes: u64,
+    pq_ek?: bytes }
+  ───────────────────────────────────────────────────►
+                                                       Generate e_s = X25519_KeyGen(), n_s = Rand(32)
+                                                       dh = X25519(e_s, e_c)
+                                                       MUST reject if dh == 0x00^32 (all-zero check!)
+                                                       [If offered: (pq_ct, kem_ss) = MLKEM768_Encap(pq_ek)]
+                                                       ikm = dh [|| kem_ss]
+                                                       th_12 = SHA-256(CanonicalTranscript_1_2)
+                                                       (k_hs_s2c, k_hs_c2s, k_app_s2c, k_app_c2s, session_id)
+                                                         = HKDF_Expand_Labels(ikm, th_12)
+                                                       sig_s = Ed25519_Sign(sk_s,
+                                                         "PWF3-handshake-server-v3\0" || th_12
+                                                         || lp16(server_peer_id) || server_ed25519_pk
+                                                         || CanonicalProfiles(selected_profiles)
+                                                         || u64_be(granted_scopes))
+                                                       enc_s = AEAD_Seal(k_hs_s2c, nonce=0, aad=th_12,
+                                                         ServerAuthPayload)
+
+Flight 2 (header plaintext + AEAD encrypted identity):
+  ServerAccept { ver=3, e_s[32], n_s[32],
+    selected_features: u64, enc_server_auth: bytes,
+    pq_ct?: bytes }
+  ◄───────────────────────────────────────────────────
+Verify dh != 0x00^32, derive keys from th_12
+Decrypt enc_server_auth with k_hs_s2c (aad=th_12)
+Verify server_ed25519_pk matches pinned peer key!
+Verify Ed25519_Verify(pk_s, ServerSigInput, sig_s)
+Verify anti-escalation:
+  (selected_features & ~offered_features) == 0
+  ∀(id, ver) ∈ selected_profiles:
+    id ∈ offered_profiles ∧ ver <= offered_profiles[id]
+  (granted_scopes & ~requested_scopes) == 0
+th_full = SHA-256(th_12 || enc_server_auth)
+sig_c = Ed25519_Sign(sk_c,
+  "PWF3-handshake-client-v3\0" || th_full
+  || lp16(client_peer_id) || client_ed25519_pk)
+enc_c = AEAD_Seal(k_hs_c2s, nonce=0, aad=th_full,
+  ClientAuthPayload)
+
+Flight 3 (AEAD encrypted client auth; 1st app frames MAY follow immediately):
+  ClientFinish { enc_client_auth: bytes }
+  ───────────────────────────────────────────────────►
+                                                       Decrypt enc_client_auth with k_hs_c2s (aad=th_full)
+                                                       Verify Ed25519_Verify(pk_c, ClientSigInput, sig_c)
+                                                       Verify client_ed25519_pk is enrolled & non-revoked
+                                                         (constant-time scan over pinned peer set, Dormer ik.rs pattern)
+                                                       effective_scopes = granted_scopes & peer_stored_grant_scopes
+                                                       If effective_scopes != granted_scopes:
+                                                         immediately enforce effective_scopes and emit
+                                                         Control 0x0A GRANT_RENEW { 1: effective_scopes }
+                                                       Session ESTABLISHED (directional AES-256-GCM records)
+```
+
+#### 3.2.4 Canonical Binary Transcript, Interoperable Handshake CBOR & HKDF Key Schedule
+The hybrid fields are present as a pair or both absent. Both endpoints bind the original encapsulation key and ciphertext into `th_12` and append the 32-byte KEM secret to the X25519 secret only for that pair. Removing or replacing either field fails the presence check or transcript authentication.
+
+All handshake transcript inputs MUST use canonical big-endian binary encoding (NEVER JSON). Every offered and selected capability, profile, and scope is cryptographically authenticated against active narrowing or downgrade:
+```text
+CanonicalProfiles(map) =
+    u16_be(len(map))                                       (2 B; max 512 entries)
+ || concat over (id, ver) sorted by id ascending of:
+      u16_be(id) || u16_be(ver)                            (4 B each; strictly increasing unique ids)
+
+CanonicalTranscript_1_2 =
+    "PWF3-transcript-v3\0"                                 (19 B)
+ || u8(3)                                                  (protocol version)
+ || e_c                                                    (32 B)
+ || n_c                                                    (32 B)
+ || u64_be(offered_features)                               (8 B)
+ || CanonicalProfiles(offered_profiles)                    (2 + 4 * N_off B)
+ || u64_be(requested_scopes)                               (8 B)
+ || e_s                                                    (32 B)
+ || n_s                                                    (32 B)
+ || u64_be(selected_features)                              (8 B)
+ || [u16_be(len(pq_ek)) || pq_ek || u16_be(len(pq_ct)) || pq_ct  if PQ negotiated]
+
+th_12 = SHA-256(CanonicalTranscript_1_2)
+prk   = HKDF-Extract(salt = th_12, ikm = dh [|| kem_ss])
+
+k_hs_s2c   = HKDF-Expand(prk, "PWF3-hs-s2c\0"   || th_12, 32)
+k_hs_c2s   = HKDF-Expand(prk, "PWF3-hs-c2s\0"   || th_12, 32)
+k_app_s2c  = HKDF-Expand(prk, "PWF3-app-s2c\0"  || th_12, 32)
+k_app_c2s  = HKDF-Expand(prk, "PWF3-app-c2s\0"  || th_12, 32)
+session_id = HKDF-Expand(prk, "PWF3-session\0"  || th_12, 32)
+
+ServerSigInput =
+    "PWF3-handshake-server-v3\0"                           (25 B)
+ || th_12                                                  (32 B)
+ || lp16(server_peer_id)                                   (2 + len B)
+ || server_ed25519_pk                                      (32 B)
+ || CanonicalProfiles(selected_profiles)                   (2 + 4 * N_sel B)
+ || u64_be(granted_scopes)                                 (8 B)
+
+th_full = SHA-256(th_12 || enc_server_auth)
+
+ClientSigInput =
+    "PWF3-handshake-client-v3\0"                           (25 B)
+ || th_full                                                (32 B)
+ || lp16(client_peer_id)                                   (2 + len B)
+ || client_ed25519_pk                                      (32 B)
+```
+
+All handshake flight envelopes and decrypted auth payloads MUST use **1-indexed RFC 8949 §4.2 Deterministic CBOR** (strictly ascending integer keys, minimal integer encodings, no trailing bytes, `<= 4,096 B` total pre-auth wire size):
+- **`ClientInit` (Flight 1):** `{ 1: ver (uint=3), 2: e_c (bstr[32]), 3: n_c (bstr[32]), 4: offered_features (uint u64), 5: offered_profiles (map<u16,u16>), 6: requested_scopes (uint u64), 7?: pq_ek (bstr[1184]) }`
+- **`ServerAccept` (Flight 2):** `{ 1: ver (uint=3), 2: e_s (bstr[32]), 3: n_s (bstr[32]), 4: selected_features (uint u64), 5: enc_server_auth (bstr), 6?: pq_ct (bstr[1088]) }`
+- **`ServerAuthPayload` (plaintext of `enc_server_auth`):** `{ 1: server_peer_id (tstr, 1..128 UTF-8 B), 2: server_ed25519_pk (bstr[32]), 3: selected_profiles (map<u16,u16>), 4: granted_scopes (uint u64), 5: sig_s (bstr[64]) }`
+- **`ClientFinish` (Flight 3):** `{ 1: enc_client_auth (bstr) }`
+- **`ClientAuthPayload` (plaintext of `enc_client_auth`):** `{ 1: client_peer_id (tstr, 1..128 UTF-8 B), 2: client_ed25519_pk (bstr[32]), 3: sig_c (bstr[64]) }`
+
+#### 3.2.5 Encrypted Record Layer (Dormer `noise.rs` Record Format)
+After handshake completion, every byte on Carrier A travels inside directional **AES-256-GCM** records modeled directly on Dormer's audited `crates/dormer-transport/src/noise.rs`:
+```text
++-------------------+-----------------------------------+-------------------+
+| counter: u64 BE   | ciphertext (1 .. 65,535 bytes)    | GCM tag (16 B)    |
++-------------------+-----------------------------------+-------------------+
+```
+- **Nonce:** `0x00000000 (4 B) || counter (u64 BE, 8 B)` (12-byte GCM nonce; directional keys guarantee zero nonce reuse across directions).
+- **AAD:** `u8(key_epoch) || u64_be(counter)`.
+- **Maximum Record Plaintext:** **`65,535` bytes** (`64 KiB - 1`). A `PWF3` frame larger than `65,535` B (up to `256 KiB` of payload plus the 16-byte header on Lanes 2 & 5) is transparently segmented across consecutive records of the same transport byte stream—never encrypted as a single multi-megabyte GCM blob.
+- **Replay Protection:** Receiver maintains a 128-counter sliding window (or strict monotonic `counter == expected` on ordered TCP/WS); authentication failures MUST NOT advance the window.
+- **Automatic Key Update (`KEY_UPDATE`):** Senders MUST initiate a directional `KEY_UPDATE` (Lane 1 `0x07`) after **`2^24` records** or **1 hour** (whichever comes first):
+  `k_next = HKDF-Expand(k_current, "PWF3-rekey-v3\0" || u8(next_epoch), 32)`, resetting `counter = 0`.
+  For SHA-256 this single expand block is HMAC-SHA-256 over the indicated info followed by `0x01`. Node and WebCrypto peers MUST support repeated updates without a session lifetime limit. Send the update under the old key before the next data record. Authenticate it and require `next_epoch = (epoch + 1) mod 256` before switching. Preserve partial frames across count-based updates. Evaluate elapsed time only between frames. Wipe superseded raw keys and fail closed at **`2^32` records** without rekey.
+- **Key Zeroization:** Ephemeral secrets, DH shared secrets, and superseded epoch keys MUST be overwritten (`Buffer.fill(0)`) immediately after derivation/rotation.
+
+### 3.3 Carrier B — Native QUIC v1 + TLS 1.3 (`pwragent-fed/3`, v3.1+ Transport Upgrade)
+
+Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v1 (RFC 9000) without inner SIGMA-I double encryption (`1× E2EE`), following **Riser `riser-ssh/1`** and **Dormer `DRM1`**:
+- **ALPN:** `pwragent-fed/3` (using `pwragent-fed/3-exp` prior to IANA Expert Review registration).
+- **TLS 1.3 KEX:** Hybrid PQ `X25519MLKEM768` (`0x11ec`, RFC 10024) preferred; `X25519` fallback only if explicitly allowed by policy.
+- **Host & Client Identity Binding (Riser `QUIC_TLS_CERT_VALIDATION.md` Taxonomy):**
+  - Default mode (`peer-key`): Server presents a throwaway self-signed TLS 1.3 leaf (`SNI = pwragent.invalid` for privacy). Both peers export 32 bytes from `TLS-Exporter("EXPORTER-pwragent-fed-v3", "", 32)` (RFC 5705 / RFC 8446 §7.5) and exchange Ed25519 signatures over `"PWF3-quic-auth-v3\0" || role || exporter_32 || SHA-256(ClientHello || ServerHello)` on Stream 0.
+  - Optional enterprise dual-anchor mode (`tls-and-peer-key`): Validates BOTH a WebPKI/private-CA X.509 certificate (exact DNS SAN, wildcards off by default) AND the exporter-bound Ed25519 peer proof. Never allow opportunistic TLS-to-TOFU downgrade!
+- **Stream Mapping:**
+  - Bidirectional Stream `0`: Lane 1 (`Control`) + handshake.
+  - Unidirectional Server Stream `3`: Lane 3 (`EventStream`).
+  - Independent Client-Initiated Bidirectional Streams (`4, 8, 12, ...`): Lane 2 (`InteractiveRpc`), Lane 4 (`RealtimeIo`), Lane 5 (`BulkBlob`).
+- **Zero-Knowledge SNI Passthrough Relay (v3.1+):** Compatible verbatim with Dormer's `SniTicket` passthrough relay (`dormer relay`), terminating TLS 1.3 solely at the target peer (`1× E2EE`).
+
+---
+
+## 4. Binary Framing, Lanes & Flow Control
+
+### 4.1 Universal 16-Byte Big-Endian Frame Header (`PWF3`)
+
+`PWF3` replaces `PWB1`, `PWRBLOB1`, and double-wrapped JSON envelopes with **one** universal 16-byte big-endian frame header:
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                   Magic = "PWF3" (0x50574633)                 |  Bytes 0..3
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  Ver (0x03)   |   Lane (1..5) |     Flags     |  FrameType    |  Bytes 4..7
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                        StreamId (u32 BE)                      |  Bytes 8..11
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       PayloadLen (u32 BE)                     |  Bytes 12..15
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                    Payload (0 .. max_lane_bytes)              |  Bytes 16..16+N-1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- **`Magic` (4 B):** MUST be ASCII `"PWF3"` (`50 57 46 33`). Any other value MUST close the session with `0x0101 ERR_PROTOCOL_VIOLATION`.
+- **`Ver` (1 B):** MUST be `0x03`. Mismatched versions MUST return `0x0102 ERR_UNSUPPORTED_VERSION`.
+- **`Lane` (1 B):** `0x01`..`0x05` (see §4.2). Unknown lane values MUST fail closed.
+- **`Flags` (1 B):**
+  - Bit 0 (`0x01`): `END_STREAM` — final frame on `StreamId`.
+  - Bit 1 (`0x02`): `COMPRESSED_ZSTD` — payload compressed with Zstd (ONLY permitted if `CORE_ZSTD` negotiated; max decompressed size MUST still be `<= max_lane_payload` and MUST be declared in a 4-byte `u32_be(uncompressed_len)` prefix inside payload before decompression!).
+  - Bit 2 (`0x04`): `HAS_ROUTE_HOP` is reserved and MUST be clear. Native routing uses §11.3 setup metadata.
+  - Bits 3..7 (`0xF8`): MUST be `0` in v3; decoders MUST reject non-zero reserved bits.
+- **`FrameType` (1 B):** Scoped per `Lane` (see §4.2).
+- **`StreamId` (4 B):** `0` for connection-level Control (`Lane 1`) and connection-level Events (`Lane 3`). Odd client-initiated / even server-initiated `1..0x7FFFFFFF` for multiplexed streams on Lanes 2, 4, and 5.
+- **`PayloadLen` (4 B):** Exact payload byte length. **MUST be validated against the lane's `max_payload_len` BEFORE allocating any receive buffer.**
+
+### 4.2 Five Isolated Lanes & Strict Per-Lane Ceilings
+
+| Lane | ID | Encoding | `max_payload_len` (Wire & Decoded) | Priority | Frame Types (`FrameType: u8`) |
+|---|---:|---|---:|---:|---|
+| **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW`, `0x0B SESSION_ROLE` |
+| **`InteractiveRpc`** | `0x02` | Det. CBOR | **256 KiB** (`262,144` B) | 2 (Interactive) | `0x01 RPC_REQ`, `0x02 RPC_OK`, `0x03 RPC_ERR`, `0x04 RPC_CANCEL`, `0x05 RPC_STREAM_ITEM` |
+| **`EventStream`** | `0x03` | Det. CBOR | **64 KiB** (`65,536` B) | 3 (Live updates) | `0x01 EVENT_BATCH`, `0x02 SUB_OPEN`, `0x03 SUB_ACK`, `0x04 SUB_CLOSE`, `0x05 SUB_RESET` |
+| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET` |
+| **`BulkBlob`** | `0x05` | **Raw binary** | **256 KiB** (`262,144` B) | 4 (Background) | `0x01 BLOB_OPEN`, `0x02 BLOB_CHUNK` (`u64_be(offset) \|\| bytes`), `0x03 BLOB_ACK`, `0x04 STREAM_BARRIER`, `0x05 BLOB_ABORT` |
+
+**Payload accounting (P0-9).** After authentication the table limits apply to `PayloadLen` and to the decoded payload, including any routing prefix. The fixed 16-byte header is additional and counts toward flow-control credit. Before authentication the 4 KiB limit includes the header. Large responses MUST stream within these limits. Lane 2 streams typed history items. Lane 5 carries raw resource bytes after the eight-byte offset. Its barrier orders data before owner commit (§8.7).
+
+### 4.3 Bounded Credit Flow Control, Priority Scheduling & Heartbeat
+
+1. **No Unbounded Queues (Fixing P0-1):** On Carrier A (WebSocket / SSH), every lane has a bounded outbound queue and an explicit per-stream + per-lane byte credit window (`initial_stream_window = 512 KiB`, `initial_conn_window = 4 MiB`), replenished by `0x06 WINDOW_UPDATE { lane, stream_id, delta_bytes }`.
+2. **Control priority and deficit round-robin.** At each frame boundary the writer MUST service queued Control first. The 1.6.x mux visits InteractiveRpc, RealtimeIo, EventStream and BulkBlob in that order with respective byte quanta of 64, 64, 32 and 16 KiB. Credit-blocked streams yield to eligible streams. Deficits accumulate so even a full blob frame can make progress under load. A quantum is a scheduling weight, not a chunk size.
+3. **Inbound backpressure.** The receiver MUST pause socket reads at 2 MiB of pending work and resume only below 512 KiB. Charge the larger of encoded frame size and decoded payload size until the handler completes. Return credit with `WINDOW_UPDATE` as each frame is consumed (§4.4).
+4. **Heartbeat.** Both endpoints send Control `PING` every 20 seconds on established links, including busy links. The receiver MUST echo the monotonic timestamp in `PONG`. An unanswered ping at the next tick closes the session.
+5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { 1: reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
+
+### 4.4 Normative 1-Indexed Deterministic CBOR Key Registry
+
+Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer map keys** encoded under RFC 8949 §4.2 Deterministic CBOR (keys sorted ascending, minimal length prefixes, no duplicate keys, no indefinite-length items):
+
+| Lane / Frame | CBOR Integer Keys (`1..N`) |
+|---|---|
+| **Handshake** (`ClientInit`, `ServerAccept`, `ServerAuthPayload`, `ClientFinish`, `ClientAuthPayload`) | Defined in §3.2.4 |
+| `Control 0x01 HELLO` / `0x02 HELLO_ACK` (Carrier B) | `{ 1: ver (u8=3), 2: peer_id (tstr), 3: peer_pk (bstr[32]), 4: features (u64), 5: profiles (map<u16,u16>), 6: scopes (u64), 7: sig (bstr[64]) }` |
+| `Control 0x03 PING` / `0x04 PONG` | `{ 1: ts_mono_ms (uint u64) }` |
+| `Control 0x05 ERROR` / `Rpc 0x03 RPC_ERR` | `WireError`: `{ 1: code (u16), 2: retryable (bool), 3?: retry_after_ms (u32), 4?: detail_code (u16), 5?: message (tstr <= 256 B) }` |
+| `Control 0x06 WINDOW_UPDATE` | `{ 1: lane (u8), 2: stream_id (u32), 3: delta_bytes (u32) }` |
+| `Control 0x07 KEY_UPDATE` | `{ 1: next_epoch (u8) }` |
+| `Control 0x08 PEER_DIR_DELTA` | `{ 1: epoch (u64), 2: base_seq (u64), 3: new_seq (u64), 4: upserts (PeerSummary[]), 5: removes (tstr[]) }` |
+| `Control 0x09 CLOSE` | `{ 1: code (u16), 2?: message (tstr <= 256 B) }` |
+| `Control 0x0A GRANT_RENEW` | `{ 1: effective_scopes (u64), 2?: expires_at_ms (u64) }` |
+| `Control 0x0B SESSION_ROLE` | `{ 1: role (u8), 2: receive_scopes (u64) }` (§6.1, new) |
+| `InteractiveRpc 0x01 RPC_REQ` | `{ 1: method (tstr), 2: remaining_budget_ms (u32), 3: params (DetCBOR), 4?: idempotency_key (tstr), 5?: route (§11.3) }` |
+| `InteractiveRpc 0x02 RPC_OK` | `{ 1: result (DetCBOR) }` (for `collection.read`, `CollectionResponse` keys `1..9` in §8.2) |
+| `InteractiveRpc 0x04 RPC_CANCEL` | `{ 1: reason_code (u16) }` |
+| `InteractiveRpc 0x05 RPC_STREAM_ITEM` | `{ 1: seq (u32), 2: item (DetCBOR) }` |
+| `EventStream 0x01 EVENT_BATCH` | `{ 1: sub_id (u32), 2: base_seq (u64), 3: new_seq (u64), 4: events (typed topic updates[]), 5?: string_table (tstr[]), 6: epoch (u64) }` |
+| `EventStream 0x02 SUB_OPEN` | `{ 1: sub_id (u32), 2: topic (tstr), 3: scope_params (typed map), 4: resume (ReplayCursor), 5?: route (§11.3) }` |
+| `EventStream 0x03 SUB_ACK` | `{ 1: sub_id (u32), 2: current (ReplayCursor) }` |
+| `EventStream 0x04 SUB_CLOSE` | `{ 1: sub_id (u32), 2?: reason_code (u16) }` |
+| `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current (ReplayCursor), 3: reason_code (u16) }` |
+
+On each hop return consumed credit incrementally for **both** finite RPC_STREAM_ITEM sequences and persistent feeds. Account once per frame including its header, after consumption or downstream acceptance under backpressure. Send WINDOW_UPDATE for the charged bytes immediately or batch per lane and stream up to 32 KiB. Flush on reaching the threshold, before a credit stall, and on termination (success, error, cancellation or close) for any remainder on a live link. Never wait for RPC_OK to replenish a streaming call. Return unary credit on consumption. A subscription uses §8.5 and the same authorization rules as its initial read.
+
+---
+
+## 5. Pairing, Enrollment & Peer Trust Hygiene
+
+Modeled on **Dormer's `pair.rs` / `nearby-pair-and-lock-audit.md` (PWR-544)** and **`t3code`'s `04_environment-auth.md` / `05_remote.md`**, `PWF3` collapses all 3 legacy HTTP pairing prefixes onto **one canonical endpoint family** (`/v3/fed/pair/*`) and supports CPace and nearby SAS pairing plus QR-pinned device enrollment on the shared session endpoint:
+
+### 5.1 Canonical Endpoints & Pairing URI
+- `GET /v3/fed/pair/info` — public capability/version discovery (rate-limited; reveals NO private state or peer list).
+- `POST /v3/fed/pair/cpace` — Mode 1 (CPace PAKE one-time code/link exchange).
+- `POST /v3/fed/pair/sas` — Mode 2 (Nearby LAN Commit-Reveal SAS exchange).
+- **Pairing URI Format (Adopting `t3code` Fragment Rule):**
+  ```text
+  pwragent://pair?peer=<host_peer_id>&name=<url_encoded_label>&ep=<url_encoded_wss_or_lan_ep>#code=<base32_cpace_secret>
+  ```
+  The one-time CPace secret MUST live strictly in the URL **`#code=` fragment**, NEVER in the query string, so reverse proxies, Cloudflare Access logs, and hosted web origins never record it.
+
+### 5.2 Mode 1 — One-Time Code / Link Pairing via CPace255 PAKE (Cloudflared, Tailscale, Outpost)
+Used whenever peering across WAN, Cloudflared tunnels, Tailscale, or headless Docker/Linux Outposts:
+1. Host generates a short-lived (default 5 min / 300 s TTL, single-use) high-entropy CPace pairing code (16–64 characters from the Crockford Base32 alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`; default 16 chars = 80 bits CSPRNG entropy) and a fresh public session identifier `sid` (16–64 bytes, recommended 16 B CSPRNG), and prints/displays the `pwragent://pair?...#code=...` URI / QR code.
+2. Initiator (`Viewer`, role `A`) and Responder (`Host`, role `B`) execute **CPace255** per **`draft-irtf-cfrg-cpace-17`** (§7.2, Appendix A.5, `transcript_ir` ordering; note: NOT RFC 9807, which specifies OPAQUE) over `/v3/fed/pair/cpace` using **canonical, domain-separated, big-endian length-prefixed binary context and associated data** (Dormer P0-8 pattern — NEVER `JSON.stringify`!):
+   ```text
+   DSI = "CPace255"
+   CI  = "PWF3-cpace-v3\0" || lp16(viewer_peer_id) || lp16(host_peer_id)
+
+   AD_host =
+       "PWF3-cpace-ad-host-v3\0"      (22 B)
+    || lp16(host_peer_id)
+    || lp16(host_display_name)
+    || host_ed25519_pk                (32 B)
+    || u64_be(offered_grant_scopes)   (8 B)
+
+   AD_viewer =
+       "PWF3-cpace-ad-viewer-v3\0"    (24 B)
+    || lp16(viewer_peer_id)
+    || lp16(viewer_display_name)
+    || viewer_ed25519_pk              (32 B)
+    || u64_be(requested_grant_scopes) (8 B)
+   ```
+   where `lp16(s) = u16_be(utf8_len(s)) || utf8_bytes(s)`, and `lv(b)` is the LEB128 varint length-prefixed byte string defined in `draft-irtf-cfrg-cpace-17` §7.2:
+   ```text
+   len_zpad = max(0, 127 - len(lv("CPace255")) - len(lv(PRS)))
+   gen_str  = lv("CPace255") || lv(PRS) || lv(0x00^len_zpad) || lv(CI) || lv(sid)
+   r_bytes  = SHA-512(gen_str)[0..32];  r_bytes[31] &= 0x7f
+   G        = elligator2_map_to_curve(r_bytes)     // MUST be constant-time GF(2^255 - 19)!
+
+   Ya = X25519(ya, G);  Yb = X25519(yb, G)
+   K  = X25519(ya, Yb) = X25519(yb, Ya)            // MUST reject K == 0x00^32
+   ISK = SHA-512(
+       lv("CPace255_ISK") || lv(sid) || lv(K)
+    || lv(Ya) || lv(AD_viewer)
+    || lv(Yb) || lv(AD_host)
+   )
+   ```
+   **Constant-Time Requirement:** Because `r_bytes` is derived directly from the secret pairing code `PRS`, implementations MUST compute `elligator2_map_to_curve` using constant-time fixed-limb `GF(2^255 - 19)` arithmetic (fixed public-exponent addition chains for `p - 2` and `(p - 1)/2`, branchless conditional select, constant-time canonical reduction, and scratch-buffer zeroization)—NEVER variable-time `BigInt` modular exponentiation or secret-dependent branching.
+3. Both sides compute role-separated mutual Ed25519 confirmation signatures and derive the enrollment key:
+   ```text
+   confirm_digest  = SHA-256("PWF3-pair-confirm-v3\0" || ISK || AD_host || AD_viewer)
+   sig_host        = Ed25519_Sign(sk_host,   "PWF3-pair-confirm-host-v3\0"   || confirm_digest)
+   sig_viewer      = Ed25519_Sign(sk_viewer, "PWF3-pair-confirm-viewer-v3\0" || confirm_digest)
+   confirm_mac_key = HKDF-SHA256(ikm = ISK, salt = sid, info = "PWF3-pair-confirm-v3\0", len = 32)
+   enrollment_key  = HKDF-SHA256(ikm = ISK, salt = confirm_mac_key, info = "PWF3-pair-enrollment-v3\0", len = 32)
+   ```
+   Only after verifying the peer's role-separated confirmation signature does either peer atomically persist the pinned `Ed25519` public key and approved `grant_scopes`.
+
+### 5.3 Mode 2 — Nearby Zero-Config Commit-Reveal SAS Pairing (LAN / Local Discovery)
+Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening baked in from day 1**:
+1. **Discovery (Untrusted Hint):** mDNS (`_pwragent-fed._tcp.local`) advertises host label, port, and truncated identity fingerprint. Discovery records are strictly advisory; non-private/link-local addresses are rejected on LAN browse (`t3code` rule: routes are untrusted hints).
+2. **Commit (`Viewer → Host`):** Viewer sends `(viewer_peer_id, viewer_ed25519_pk, requested_grant_scopes, commitment)` where `commitment = SHA-256("PWF3-pair-commit-v3\0" || viewer_ed25519_pk || viewer_nonce_32)`.
+3. **Challenge (`Host → Viewer`):** Host sends `(pair_id, host_peer_id, host_ed25519_pk, host_nonce_32)`.
+4. **Reveal (`Viewer → Host`):** Viewer reveals `viewer_nonce_32`. Host verifies `commitment` in constant time (preventing nonce grinding by either side or an on-LAN MITM).
+5. **Full-Transcript SAS & Normative Phonetic Word Encoding (Fixing Dormer Audit Medium Finding):** Both sides compute:
+   ```text
+   sas_digest = SHA-256(
+       "PWF3-pair-sas-v3\0"
+    || u8(3)
+    || lp16(host_peer_id) || lp16(viewer_peer_id)
+    || host_ed25519_pk    || viewer_ed25519_pk
+    || host_nonce_32      || viewer_nonce_32
+    || u64_be(requested_grant_scopes)
+   )
+
+   SAS_SYLLABLES[0..15] = [
+     "ba", "ce", "di", "fo", "gu", "ha", "je", "ki",
+     "lo", "mu", "na", "pe", "ri", "so", "tu", "va"
+   ]
+   ```
+   and display BOTH:
+   - **6-digit numeric code:** `String(u32_be(sas_digest[0..4]) % 1_000_000).padStart(6, "0")` (~19.93 bits), AND
+   - **4-word phonetic mnemonic:** Extract the 12 nibbles of `sas_digest[4..10]` (high nibble first per byte), partition into 4 consecutive 3-nibble groups `(n0, n1, n2)`, and map each group to `SAS_SYLLABLES[n0] + SAS_SYLLABLES[n1] + SAS_SYLLABLES[n2]` (48 bits; **~67.9 bits combined** across disjoint digest bytes) alongside the exact requested authority summary (e.g., *"Read threads & run turns"* vs *"Watch-only"*).
+6. **Operator Approval & Signed Pin:** Only after the host operator compares codes and clicks Approve does the host sign and return the approved `grant_scopes` (narrowed to operator selection) and persist the pinned peer.
+
+### 5.3a Mode 3 — QR-pinned in-band device approval
+
+Reserve `pair-` and `device-` for client enrollment and approved devices. The QR pins the host key and supplies a five-minute nonce. After verifying the signed ClientFinish for `pair-<nonce>`, the responder calls `observePairing` and ends the handshake without granting a session. Only the first candidate for a live nonce is eligible. Compare the first eight uppercase hexadecimal characters of SHA-256 over the UTF-8 string `PwrAgent pairing v3/<nonce>/<key>`, where key is the unpadded base64url device Ed25519 public key. Explicit approval consumes the nonce and pins the device. A fresh handshake as `device-<key>` is required.
+
+### 5.4 Mandatory Credential & Authorization Hygiene (Dormer PWR-544 + `t3code`)
+1. **OS Credential Store Protection:** Stable `Ed25519` private keys MUST be stored in macOS Keychain, Windows DPAPI/CNG, or Linux Secret Service where available. If headless/container environments fall back to file storage, enforce `0700` dir / `0600` file, verify owner/mode on every load, and surface an explicit degraded-storage indicator. The 1.6.x `Pwf3IdentityKeyStore` requires an available, encrypted backend. Desktop uses Electron `safeStorage`. Headless Outposts may use `file-key`. An unavailable or plaintext backend MUST NOT enable the carrier.
+2. **Explicit Unattended-Access Labeling & Least Privilege:** Pairing UI MUST state explicitly what durable authority is being granted (Read-Only Viewer, Interactive Operator, Full Outpost/Admin) and default to the narrowest requested scope.
+3. **Immediate Teardown on Revocation:** Revoking a peer in the Paired Devices UI MUST atomically (a) delete/tombstone the peer pin, (b) immediately terminate all active `PWF3` sessions and relayed routes for that peer with `0x0203 ERR_PEER_REVOKED`, and (c) cancel all in-flight RPCs/PTYs/forwards belonging to that peer.
+4. **Per-Source + Global Rate Limiting:** Pairing HTTP routes MUST enforce BOTH per-source token buckets (e.g., 5 attempts / 60 s per source IP/subnet) AND a global ceiling (e.g., 20 attempts / 60 s, max 4 pending SAS prompts), preventing LAN DoS starvation.
+5. **Anti-CSRF / Anti-DNS-Rebinding:** Pairing endpoints MUST reject requests carrying a browser `Origin` header, validate `Host`, and refuse forwarded-IP headers unless explicitly behind a configured tunnel.
+
+---
+
+## 6. Session Handshake, Capability Negotiation & Authorization
+
+### 6.1 Session admission and roles
+
+**Breaking change.** Reserve bit 8 (`CORE_NATIVE`, mask `0x100`) in both authenticated feature masks. Retain frame version 3 and `pwragent-fed.v3`. A responder MUST reject an offer without this bit before accepting it. The initiator MUST verify the signed selection contains it before sending ClientFinish. A missing bit in either direction terminates negotiation with local `ERR_UNSUPPORTED_VERSION` (send a typed error only on an authenticated channel). Apply the same test to Carrier B HELLO/ACK. A 1.6.27 peer cannot negotiate this contract. Never retry with the bit cleared, invoke an old method or downgrade.
+
+After authentication and before application traffic each end MUST send exactly one encrypted `SESSION_ROLE`. Key 1 is a closed enum. Key 2 is the current grant for calls **into the sender**. For the responder it confirms the selected grant after pin narrowing. For reverse calls the initiator independently applies its pin and policy ceiling (default zero). Reject missing, repeated or invalid declarations and any role outside enrollment policy. Role changes require a new session.
+
+| Role | Value | Permitted direction |
+|---|---:|---|
+| `client` | 1 | Initiate calls through a gateway and consume replies/streams. Receive mask zero. No owner, local catalog, Git publisher, terminal server, directory publication or transit route. |
+| `owner` | 2 | Serve local resources and initiate authorized requests. No transit. |
+| `gateway` | 3 | Forward and serve route discovery. No implicit local owner. |
+| `dual` | 4 | Owner and gateway, with explicit destination selection. |
+
+Operation **support** comes from intersected profiles and features. **Authorization** requires directional grants and owner policy. **Interest** begins empty and changes only by explicit requests and subscriptions (§6.4). None implies another. A phone can request PTY write or squash merge without offering either service. Thread creation always names the remote owner.
+
+**Core features** (`u64`, bit positions)
+
+| Bit | Constant | Meaning |
+|---:|---|---|
+| `0` | `CORE_ZSTD` | Zstd compression allowed on frames with `Flags.COMPRESSED_ZSTD` |
+| `1` | `CORE_ID_TABLE` | Per-frame CBOR `string_table` ID interning supported (`t3code` pattern) |
+| `2` | `CORE_COLLECTION_DELTA` | Unified `CollectionResponse.Delta` & `RangeUnchanged` supported |
+| `3` | `CORE_PEER_DIR_DELTA` | Incremental `PEER_DIR_DELTA` supported |
+| `4` | `CORE_PQ_MLKEM768` | Hybrid `X25519MLKEM768` KEX enabled |
+| `5` | `CORE_RPC_CANCEL` | End-to-end `RPC_CANCEL` propagation supported |
+| `6` | `CORE_BULK_RESUME` | Resumable Lane 5 `BulkBlob` transfers supported |
+| `7` | `CORE_STREAM_RELAY` | Lane 4 relay setup, PTY reset and snapshot rebinding (§11.3) |
+| `8` | `CORE_NATIVE` | Required for all methods, topics, frames and roles after negotiation |
+| `9..63` | Reserved | Send zero and ignore unknown offers during intersection |
+
+**Grant scopes** (`u64`, bit positions)
+
+| Bit | Scope | Authorized Operations |
+|---:|---|---|
+| `0` | `SCOPE_NAV_READ` | Browse threads, projects, selected detail headers, collections, search |
+| `1` | `SCOPE_TRANSCRIPT_READ` | Read thread transcripts, logs and attachment metadata |
+| `2` | `SCOPE_THREAD_OPERATE` | Send turns, reply, approve/decline requests, interrupt, rewind |
+| `3` | `SCOPE_THREAD_MANAGE` | Create/fork/archive/delete/rename threads, todos, dependencies, scheduled actions |
+| `4` | `SCOPE_GIT_READ` | Read workspace Git summaries, branches, commits, diffs |
+| `5` | `SCOPE_GIT_WRITE` | Checkout, create worktrees, commit, push, PR actions |
+| `6` | `SCOPE_PTY_OPERATE` | Open/write/resize remote PTY sessions (Lane 4) |
+| `7` | `SCOPE_TCP_FORWARD` | Open remote TCP service forwards (Lane 4) |
+| `8` | `SCOPE_BLOB_READ` | Pull files & media blobs (Lane 5) |
+| `9` | `SCOPE_BLOB_WRITE` | Push files & media blobs (Lane 5) |
+| `10` | `SCOPE_FACTORY_OPERATE` | Factory runs, research execution and resource checkout leases |
+| `11` | `SCOPE_MESSAGING_MANAGE` | Read/mutate messaging bindings & channel deliveries |
+| `12` | `SCOPE_PEER_ADMIN` | Pair/revoke peers, relay administration, update host |
+| `13..63` | Reserved | MUST be `0` |
+
+**Starting point only.** At `9e206c5bd`, [ProductionPolicy](../../apps/desktop/src/main/federation/pwf3-production-policy.ts) offers `0xa8`, profiles 1–6 v1 and ceiling `1+2+16+64+128+512`. [Session](../../packages/federation/src/pwf3-transport/session.ts) gates relay setup under 1. Neither table defines the native target. §6.3 preserves the existing [collection masks](../../packages/federation/src/pwf3-navigation/policy.ts) and assigns realtime setup and data to 10/11 on every hop.
+
+### 6.1.1 THREADS_CORE v2 — agent thread inbox (desktop compatibility)
+
+This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
+
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 12 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+
+**Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
+
+For B → A → C → D, B can preflight B → A only. A and C must check their incoming and outgoing sessions and D must check its incoming session. If A → C selects v1 or loses blob write, A refuses the transfer or reference. Never send the prompt without its files or fall back to a legacy transport. A v1 selection still permits ordinary v1 composer blobs. The separate `/v3/fed/lite` offer remains at profile 2 version 1 without blob write.
+
+**Data and references.** Use existing Lane 5 (§4.2) and the existing turn-bearing request. There is no new RPC, CBOR key, blob purpose or destination path. The sender authorizes absolute workspace source paths locally. It sends one file per transfer with a fresh `thread-file:`-prefixed ID (desktop appends a UUID). The prefix selects the inbox. Omit `purpose` and never use `file_push`. The owner chooses the destination, so `allow_file_push = false` does not disable inbox delivery.
+
+Each logical chunk is a separate BulkBlob stream carrying exactly `ASCII("PWRBLOB1") || u32_be(header_bytes) || header || data`. The UTF-8 JSON header is `{"kind":"envelope","envelope":{…}}` with normal routing fields and the following fields inside `envelope`. Relays preserve source and transfer identity and update hop count. The binary tail is excluded from JSON.
+
+| Field | JSON type and constraint |
+|---|---|
+| `kind`, `inputType` | Strings `blob_chunk`, `localFile` |
+| `transferId`, `name` | Nonempty strings, at most 120 and 200 UTF-16 code units respectively. Sanitize the name as a basename. |
+| `mimeType` | Optional string. Desktop sends `application/vnd.pwragent.thread-file`. |
+| `totalSize`, `chunkCount`, `chunkIndex` | Integers in bytes, chunks and zero-based index. For size S, count is max(1, ceil(S / 524288)). Each tail is 524288 bytes except the last, which carries the remainder including zero for an empty file. |
+| `sha256` | 64 lowercase hex characters over the entire original file |
+
+`0x01 BLOB_OPEN` carries `u64_be(encoded_length) || u64_be(0) || SHA256(encoded_chunk)[32]`. Each `0x02 BLOB_CHUNK` carries `u64_be(offset) || bytes`. Wait for `0x03 BLOB_ACK` with the next byte offset (u64 big-endian) after open, each frame and the empty `0x04 STREAM_BARRIER`. A relay waits for downstream commit before acknowledging the barrier. The final logical chunk's barrier requires whole-file size and digest verification and successful owner publication.
+
+Only then send the ordinary request with `params.input` containing a text prompt and ordered `{"type":"federationBlob","transferId":"thread-file:…"}` entries. Lane 2 `federation.envelope` uses its existing RPC arguments map `{1: fragment_index (uint, from zero), 2: bytes (bstr), 3: final (bool)}` over the UTF-8 JSON socket message. The owner replaces references with a manifest appended to the first text item, one JSON record per file with owner-local `path` (string), `bytes` (integer) and `sha256` (hex string).
+
+**Bounds and retries.** Allow 1–8 files totaling ≤128 MiB per attachment batch. Desktop accepts eight incomplete transfers per source, 256 MiB of buffered logical chunks per receiver and eight simultaneous incoming Lane 5 streams per session. Incomplete transfers time out after 30 seconds without progress. The owner keys receipts by authenticated origin and transfer ID. Identical duplicate chunks wait for any pending publication and never republish a completed file. Reject conflicting metadata or bytes. Discard unfinished conflicting transfers, preserving publication in progress or already completed.
+
+A completed receipt resolves for ten minutes from publication, independently of the connection, while the owner process retains it. An immediate idle-steer fallback may reuse it. Missing, expired or foreign references fail without waiting. After expiry or owner restart, retransmit the batch with fresh transfer IDs before retrying the same logical request. For accepted steering retries compare the original prompt and ordered verified names, lengths and digests independently of temporary paths.
+
+Desktop reserves up to 1 GiB and 1,024 directories per profile across local and remote inbox deliveries. Reserve before writing, including pending writes. Use private directories under `state/thread-inbox` and exclusive file creation. Refuse over-budget admission without evicting queued files. A local handoff releases its reservation if it fails before delivery. The hourly sweep protects prompts in the local queue and in every profile owner’s durable restart and project-hold queues. It refreshes referenced directories, removes empty directories after an hour and expires unclaimed directories after seven days. This file lifetime does not extend the wire receipt.
+
+**Failure mapping.** Local preflight fails before upload on an unsupported first hop. A router refusal uses the existing inner `capability_denied` error. A rejected Lane 5 stage signals `0x05 BLOB_ABORT` without a typed payload. Neither is a new §7.1 wire code. Native profile and scope errors remain `0x0303 ERR_PROFILE_UNSUPPORTED` and `0x0202 ERR_SCOPE_DENIED`. Never acknowledge successful publication on an integrity or storage failure.
+
+**Encoding vector.** For the single byte `61` (hex), use the following exact 325-byte header without a newline.
+
+```json
+{"kind":"envelope","envelope":{"id":"a","kind":"blob_chunk","protocolVersion":1,"sourceInstanceId":"B","targetInstanceId":"D","createdAt":1,"transferId":"thread-file:1","chunkIndex":0,"chunkCount":1,"totalSize":1,"sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb","name":"a","inputType":"localFile"}}
+```
+
+Prefix hex `505752424c4f423100000145`, encoded length 338, open digest `6b6ebf4d8d0de965198e4307fb5574ae42dae2d54dd63025e012629fdbe40091`. ACK offsets for open, one data frame and barrier are 0, 338, 338. The final ACK payload is `0000000000000152`.
+
+### 6.2 Strict Intersection, Anti-Escalation & Static Per-RPC Enforcement
+- **Server Intersection:**
+  - `effective_features = client.offered_features & server.supported_features`
+  - `effective_profiles[k] = min(client.offered_profiles[k], server.supported_profiles[k])` for keys present in BOTH maps
+  - `effective_scopes = client.requested_scopes & peer_stored_grant_scopes & server.policy_ceiling_scopes`
+- **Client Anti-Escalation Check (Dormer P0-1):** Client MUST verify `(selected_features & ~offered_features) === 0`, every `selected_profiles[k] <= offered_profiles[k]`, and `(granted_scopes & ~requested_scopes) === 0`; any violation MUST abort the connection with `0x0101 ERR_PROTOCOL_VIOLATION`.
+- Resolve the method **and** validated variant in §6.3. Require all listed profiles and bits before dispatch, on stream binding and while delivering data. Apply owner policy, contained-member restrictions and origin fences independently. A capability cached in a directory cannot authorize an operation.
+- **In-Place Scope Narrowing / Renewal (`0x0A GRANT_RENEW`):** Policy updates or narrower scope refreshes apply in-place on the live session without tearing down healthy streams (`t3code` `09_connection-runtime.md` pattern); revoking a scope cancels only streams requiring that scope. After client authentication the responder intersects selected scopes with the current pin. If that narrows the selection it MUST send `GRANT_RENEW`. Each reconnect repeats negotiation under current policy, including after migration. A renewal applies to calls into its sender and MUST never restore a cleared bit.
+
+### 6.3 Authoritative operation registry
+
+Define each operation once in `@pwragent/shared`. Use small, dependency-free typed schema combinators for bounded integers, bytes, text, arrays, positive-key records and tagged unions. Infer TypeScript types and derive runtime decoders, compact projections, direction, profile, feature and grant checks, error sets, streaming rules and positive/negative fixture cases from those definitions. Keep deterministic CBOR and byte accounting in `packages/federation`. Validate after canonical decoding and string expansion, before dispatch or cache mutation. Reject extra keys, missing required fields and out-of-range values. No opaque backend params, unchecked casts, string errors or parallel mobile tables.
+
+**Tag policy.** All enums and discriminated unions in this revision are closed, including collection rows, Delta ops, events, commands, resources and errors. There are no extensible array elements. Reject unknown tags and malformed known variants at any depth. Never skip an element or synthesize `Unknown`. Reject the whole containing value before applying any part of it. For an invalid EVENT_BATCH, close the subscription without advancing its applied cursor. A future profile must explicitly negotiate any extension and specify its decoding rule. Feature-mask intersection (§6.1) is independent of tagged-value validation.
+
+T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demonstrate tagged commands, per-RPC input/success/error binding and compact decoding into one schema. Effect Schema offers those composition and inference tools, but would add a runtime to [shared](../../packages/shared/package.json) (currently `jsonc-parser` and `yaml`) and still need integer-key CBOR and Swift interoperability. Prefer the smaller dependency surface. Budget the custom validators with malformed fixtures and independent Swift and Python checks. Reconsider a runtime only after measuring shipped bundle deltas and validating transitives and disclosures under the [MIT and third-party policy](../third-party-license-notices.md). No dependency approval is implied.
+
+**Canonical table.** IDs and masks below are decimal. A profile is v1 unless specified. Bit 8 always applies. Feature numbers are additional **bit positions**, grants are **masks** combined by OR. R means requester (client, owner or dual), O means selected owner or dual, G means gateway or dual. Responses, typed §7 errors and subscribed data travel in reverse. G may forward each row under §11.3. `Q` is a closed, bounded `domain.read` query/result union, `D` is the matching `command.dispatch` and `command.receipt` pair (§8.6). §8.9 partitions their variants. A profile MUST implement every required variant for the advertised direction. Partial UI coverage never changes the contract.
+
+| Profile ID and name | Extra feature | Grant | Method or topic | Direction | Request → result or stream |
+|---|---|---:|---|---|---|
+| 1 NAVIGATION | 2 for deltas | 1 | `collection.read` | R→O for lists and projects, R→G for directory | §§8.1–8.2 → CollectionResponse |
+| 1 NAVIGATION v2 | 2 for deltas | 1 | `collection.read` and corresponding collection subscription | R→O | THREAD_LIST `summary` (§8.1) |
+| 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
+| 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
+| 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
+| 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
+| 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
+| 2 THREADS_CORE | — | 3 | `thread.subscribe` | R→O | transcript scope → §8.5 stream |
+| Topic's profile | — | source mask | `events.subscribe` | R→O/G | §8.5 typed topic → stream |
+| 2 THREADS_CORE | — | 1, 3 or 4 / 4, 7 or 8 | Q / D | R→O | thread metadata or sensitive read / operate, submit or manage (§8.6) |
+| 2 THREADS_CORE v2 | 6 for resume | 256 / 512 | `resource.prepare`, `resource.open`, `resource.commit`, `resource.abort`, `resource.status` | R→O | §8.7 download / upload and Lane 5 |
+| 3 THREAD_TODOS | — | 1 / 8 | `collection.read`, Q / D | R→O | todos and reviews / mutations |
+| 4 THREAD_DEPENDENCIES | — | 1 / 8 | `collection.read` / D | R→O | edges / mutations |
+| 5 WORKSPACE_GIT | — | 17 / 32 | `collection.read`, Q / D | R→O | dirs, branches, commits, PRs, status, diff / writes |
+| 6 SCHEDULED_ACTIONS | — | 1 / 8 | `collection.read` / D | R→O | actions / upsert, cancel, run |
+| 7 MESSAGING | — | 2048 | Q, D | R→O | destinations and bindings / delivery |
+| 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing |
+| 9 RESEARCH | — | 3 / 1028 | Q / D | R→O | runs and items / work and harness |
+| 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
+| 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
+| 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
+| 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
+
+Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
+
+### 6.4 Client interest budget
+
+Producers MUST filter by caller, scope and active interest before delivery. Forwarders propagate cancellation and release upstream feeds when the last eligible subscriber leaves. Start with one live transcript. During rapid switching enforce a configured total cap of 2–4, evicting the least recently used before opening another. A cached transcript needs no subscription. On backgrounding drop unused feeds, retain applied cursors and resume only requested views.
+
+Limit traffic to bounded pages, selected detail, visible or watched status and active streams. Git status requires a watched workspace. PTY output requires attachment. Detach or unsubscribe preserves the terminal until explicit close or independent owner lifecycle termination. Unrelated owners MUST generate zero unsolicited inventory, transcript, Git or PTY delivery. Desktop and mobile share all operations, responses, resources, events and errors. A new screen MUST NOT require a device-specific method.
+
+---
+
+## 7. Closed Typed Error Registry & Local IPC Contract
+
+### 7.1 Closed `WireErrorCode: u16` Registry (Fixing P0-6; Dormer P0-3 Analogue)
+
+Every `Control 0x05 ERROR` and `InteractiveRpc 0x03 RPC_ERR` frame carries a deterministic CBOR `WireError` map:
+```text
+WireError = {
+  1: code: u16,                // MUST be from the closed registry below
+  2: retryable: bool,          // MANDATORY (fixes P1-9 dead retryable field)
+  3?: retry_after_ms: u32,     // Optional backoff hint when retryable == true
+  4?: detail_code: u16,        // Optional domain sub-code
+  5?: message: tstr (<= 256 B) // Human diagnostic ONLY — NEVER parsed by code!
+}
+```
+
+| Range | Code | Constant | Retryable | Semantics |
+|---|---|---|---:|---|
+| **0x01xx Transport & Framing** | `0x0101` | `ERR_PROTOCOL_VIOLATION` | `false` | Bad magic, non-canonical CBOR, reserved bits set, anti-escalation failure |
+| | `0x0102` | `ERR_UNSUPPORTED_VERSION` | `false` | Peer requires incompatible `PWF3` major version (`upgrade_required`) |
+| | `0x0103` | `ERR_FRAME_TOO_LARGE` | `false` | Frame exceeds lane `max_payload_len` (pre- or post-decompression) |
+| | `0x0104` | `ERR_DEADLINE_EXCEEDED` | `true` | Relative `remaining_budget_ms` expired before completion |
+| | `0x0105` | `ERR_CANCELLED` | `false` | Stream/RPC cancelled via `RPC_CANCEL` or `AbortSignal` |
+| | `0x0106` | `ERR_FLOW_CONTROL_EXCEEDED` | `false` | Peer violated credit window |
+| **0x02xx Auth & Policy** | `0x0201` | `ERR_AUTH_FAILED` | `false` | Signature verification, AEAD tag, or CPace/SAS proof failed |
+| | `0x0202` | `ERR_SCOPE_DENIED` | `false` | Session lacks required `grant_scopes` bit for RPC/operation |
+| | `0x0203` | `ERR_PEER_REVOKED` | `false` | Peer pin or grant has been revoked (immediate teardown) |
+| | `0x0204` | `ERR_RATE_LIMITED` | `true` | Pairing or RPC rate limit exceeded (honor `retry_after_ms`) |
+| | `0x0205` | `ERR_LINK_ORIGIN_FENCED` | `false` | Non-full-access delegated peer attempted out-of-origin mutation (`t3code` rule) |
+| **0x03xx Routing & Availability** | `0x0301` | `ERR_PEER_OFFLINE` | `true` | Target peer is not currently connected |
+| | `0x0302` | `ERR_PEER_DISCONNECTED` | `true` | Target peer disconnected mid-request |
+| | `0x0303` | `ERR_PROFILE_UNSUPPORTED` | `false` | Target peer lacks required `domain_profile` or minimum version (`upgrade_required`) |
+| | `0x0304` | `ERR_OVERLOADED_BUSY` | `true` | Owner/pool concurrency or memory gate saturated (`retry_after_ms` set) |
+| **0x04xx Collection & Domain** | `0x0401` | `ERR_CURSOR_EXPIRED` | `true` | Stale continuation or unavailable replay cursor. Restart pagination at page 1 or fetch a fresh topic snapshot (§8.5). |
+| | `0x0402` | `ERR_ITEM_TOO_LARGE` | `false` | Single indivisible item exceeds codec budget (hard bug signal; MUST NOT occur on normal schemas) |
+| | `0x0403` | `ERR_ANCHOR_NOT_FOUND` | `false` | Requested anchor ID does not exist in collection |
+| | `0x0404` | `ERR_INVALID_REQUEST` | `false` | Schema validation failed at codec boundary |
+| | `0x0405` | `ERR_RESOURCE_NOT_FOUND` | `false` | Thread, repo, blob, or PTY session does not exist |
+| | `0x0406` | `ERR_CONFLICT` | `true` | Optimistic concurrency / revision / lease conflict |
+| **0x05xx Internal** | `0x0501` | `ERR_INTERNAL` | `true` | Unexpected owner fault (never leaks raw stack traces over wire) |
+| | `0x0502` | `ERR_BACKEND_UNAVAILABLE` | `true` | Provider harness (Codex/Claude/ACP) restarting or unavailable |
+| | `0x0503` | `ERR_STORAGE_IO` | `true` | Local SQLite/filesystem I/O failure |
+| | `0x0504` | `ERR_UPGRADE_REQUIRED` | `false` | Explicit operator upgrade action required (replaces all 6 broken English upgrade strings!) |
+
+### 7.2 Mandatory Discriminated Electron IPC Result (`Pwf3IpcResult<T>`)
+
+Because Electron's `ipcMain.handle` strips custom properties from thrown `Error` objects across `contextBridge`, **every** `PWF3`-backed IPC handler MUST return a structured discriminated union instead of throwing domain errors:
+```ts
+export type Pwf3IpcResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: WireError };
+```
+**Normative Lint Rule:** Application, pool, and renderer code MUST branch exclusively on `error.code` (exhaustive `switch` over `WireErrorCode`). Substring or regex inspection of `error.message` for control flow is **prohibited** and enforced by a custom oxlint/review rule.
+
+---
+
+## 8. Normalized Domain Schemas & Unified Collection/Delta Protocol
+
+### 8.1 Strict 4-Type Schema Separation (Fixing P0-4 & P0-5)
+
+`PWF3` splits the 107-field `NavigationThreadSummary` and 79-field `NavigationRow` into **4 strict, non-overlapping wire projections** (encoded with integer CBOR keys + optional per-frame `string_table`):
+
+1. **`ThreadIndexRow` (Sidebar / Attention / Lens Rows — Target ≤ 250 B/row in CBOR):**
+   The full projection uses keys 1–17 in order. Required keys are 1 thread ID (text), 3 root ID (text), 4 title (text), 5 status flags (u32), 6 provider kind (u8), 7 attention rank (u64), 8 updated milliseconds (u64), 10 linked repo count, 11 unread count, 12 pending count, 14 queue depth (counts u16), 16 row revision (first 16 bytes of SHA-256 of the canonical row excluding 16) and 17 exact backend (text). Optional keys are 2 parent ID, 9 primary repo key, 13 PR badge count and 15 link origin. Field 6 groups Codex (1), Claude (2) and ACP (3). It cannot replace field 17 (e.g. `acp:antigravity`).
+
+   The compact projection requires only 1, 4, 6 and 17, permits 2 and 8, and forbids other keys. The selected projection determines the closed row schema on every client. An omitted count is unknown. Revision and baseline keys include the projection.
+   - **Prohibited in `ThreadIndexRow`:** Peer capability arrays, viewer-local UI state (collapse maps, local drafts), full `workspaceDirectories`, branch arrays, recent commits, audit logs, sub-agent transcripts, or full PR payloads.
+   - Measure encoded sizes against the target at the codec boundary.
+
+   **NAVIGATION profile 1, version 2.** Add one `summary` projection. Only `{1:"lens", 2:"summary", 3:{1:"inventory"}}` and `{1:"exact", 2:"summary", 3:ThreadKey}` are valid. Require v2 at each hop for these reads and their subscriptions. Reject v1 with `ERR_PROFILE_UNSUPPORTED`. The existing `compact` and `full` shapes remain unchanged, including on the inventory lens.
+
+   - Start with the compact fields. Require 18 attention reason (`recent`, `approval`, `input`, `question`, `failed`, `held`, `blocked`, `running` or `review`) and 19 inbox membership (bool). Localize labels on the viewer. Optional fields are 20 project label (100 UTF-16 units), 21 linked reviews (1–8), 22 total reviews (u32, present exactly with 21 and at least its length), 23 preview (160 units), 25 pinned (true only) and 27 creation time (u64 milliseconds). Omit 24 and 26. Truncate only at a Unicode scalar boundary.
+   - Each link requires 1 provider, 2 organization, 3 repository, 4 positive u32 number, 6 check state and 7 lifecycle. Allow 5 title (160 units), 8 review state, 11 merge state, 13 forge kind, 14 checks running and 16 queue state. Use the closed enums and bounds in [the registry](../../packages/shared/src/contracts/pwf3-registry.ts).
+   - Only an exact selection for the authorized ThreadKey may also carry 9–10 base and head ref names, 12 head SHA, 15 queue kind, 17 removal reason, 18–21 file, addition, deletion and commit counts, 22 base SHA, 23 allowed merge methods and 24 queue position. The source is the owner's cached navigation snapshot. No forge URL, paths, commit lists, logs, live Git queries or merge authority. `THREAD_PRS` and Git operations keep their own profile and grants. A one-shot selection never advances or replaces the live list or history subscription.
+   - A device using this projection negotiates NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
+
+2. **`ThreadDetailHeader` (Selected Thread Header — Guaranteed Bounded Regardless of Repo Count!):**
+   - Core thread runtime metadata, active model/mode, provider session state, active lock/lease, compact **`workspace_summary_count: u16`**, inline **`WorkspaceGitSummary[]`** (at most **16** compact summaries inline; if `> 16`, additional repos load via `CollectionId.WORKSPACE_DIRS`!), and a **`collection_manifest: Map<CollectionId, CollectionSummary { count, rev }>`** for lazy-loaded panels (PRs, sub-agents, audit logs, queue, scheduled actions, todos, dependencies).
+
+3. **`WorkspaceGitSummary` (Fixing P0-4 — ≤ 180 B/repo Instead of 30.8 KiB/repo!):**
+   ```text
+   WorkspaceGitSummary = {
+     1: dir_id: tstr / str_ref,
+     2: path: tstr / str_ref,
+     3: repo_key?: tstr / str_ref,
+     4: head_branch?: tstr / str_ref,
+     5: head_sha_short?: tstr,
+     6: git_flags: u16,          // DIRTY | DETACHED | WORKTREE | MERGE_IN_PROGRESS | HAS_UPSTREAM
+     7: ahead: u16,
+     8: behind: u16,
+     9: branch_count: u16,       // Count ONLY — never inline 5×100 branch arrays!
+    10: commit_count: u16,       // Count ONLY — load commits on demand!
+    11: git_rev: bstr[16]        // Canonical CBOR hash for instant unchanged checks
+   }
+   ```
+   Bound inline summaries by both count and encoded bytes. Page the remainder.
+
+4. **Canonical Deduplicated `BranchEntry` (Loaded On-Demand via `CollectionId.WORKSPACE_BRANCHES`):**
+   Replaces all 5 redundant arrays (`branches`, `baseBranches`, `branchDetails`, `baseBranchDetails`, `handoffBranches`) with ONE deduplicated paged collection:
+   ```text
+   BranchEntry = {
+     1: name: tstr,
+     2: flags: u8,               // 0x01 LOCAL | 0x02 REMOTE | 0x04 BASE | 0x08 IN_USE | 0x10 HANDOFF_PINNED
+     3?: last_commit_at_ms: u64
+   }
+   ```
+
+### 8.2 Unified `CollectionRead` / `CollectionResponse` Primitive (Fixing P0-10 & P0-11)
+
+All **7** legacy pagination contracts (`NavigationQueryPage`, `ownerPagePatch`, `windowPagePatch`, `windowProjectProof`, selected-detail collections, queue projection, scheduled actions, project pages, and peer directory replacement pages) collapse into **ONE** RPC method (`collection.read`) on Lane 2:
+
+```text
+CollectionId: u16 =
+  0x0001 THREAD_LIST          (lenses, attention, project-scoped, search)
+  0x0002 PROJECT_DIRS         (directory tree / workspace roots)
+  0x0003 WORKSPACE_DIRS       (linked repos for a thread when > 16)
+  0x0004 WORKSPACE_BRANCHES   (deduplicated BranchEntry for one repo)
+  0x0005 WORKSPACE_COMMITS    (recent commits for one repo)
+  0x0006 THREAD_QUEUE         (queued turns for a thread)
+  0x0007 THREAD_PRS           (PRs, stacks, CI watches for a thread)
+  0x0008 THREAD_SUBAGENTS     (sub-agent tasks & pending wakes)
+  0x0009 THREAD_AUDIT_LOGS    (permission, binding, failure, rewind logs)
+  0x000A SCHEDULED_ACTIONS    (scheduled thread actions)
+  0x000B THREAD_TODOS         (thread to-do items)
+  0x000C THREAD_DEPENDENCIES  (thread dependency graph edges)
+  0x000D PEER_DIRECTORY       (initial/resync peer directory snapshot)
+```
+
+- **Request (`CollectionRead`):**
+  ```text
+  {
+    1: collection_id: u16,
+    2: scope_params: DetCBOR,        // Canonical scope (lens, filter, thread_id, dir_id)
+    3?: cursor: bstr (<= 64 B),      // Opaque owner-minted cursor (never parsed by client!)
+    4?: page_limit: u16,             // Soft item cap (default 50, max 200)
+    5?: anchor_id: ThreadKey / tstr, // ThreadKey for THREAD_LIST, stable item ID otherwise
+    6?: known_rev: bstr[32],         // Full-collection revision for instant Unchanged
+    7?: known_baseline: {            // Optional single-mechanism delta baseline
+          1: baseline_token: bstr[16],
+          2: range_rev: bstr[32]
+        },
+    8?: resume: ReplayCursor         // Last applied collection cursor (§8.5)
+  }
+  ```
+- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..10`):**
+  1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor) }` — entire collection matches `known_rev`.
+  2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` — requested page window matches `known_baseline.range_rev`.
+  3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
+  4. **`4 = Delta`**: `{ 1: 4, 2: collection_rev (bstr[32]), 3: snapshot (ReplayCursor), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: ops (DeltaOp[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — unified delta ops shared identically across Federation AND local Electron IPC:
+     - `Keep(prior_idx: u16)` = `[1, prior_idx]`. Match duplicate rows with distinct prior slots.
+     - `Insert(item: Item)` = `[2, item]`.
+     - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
+
+Response key 10 is optional scope-specific metadata on any variant. For `summary` the only permitted shape is `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages and includes it in the collection revision. Never repeat coverage on each row.
+
+Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer in `0..4294967295`. Zero is present. Reject overflow, negative and noninteger values. One shared decoder MUST preserve this field through budget encoding, RPC, relay, IPC, cache and mobile. Never re-decode and patch it. On Unchanged or RangeUnchanged reject key 8. Request key 8 is a different field.
+
+**Scope contract.** `ThreadKey = {1: threadId, 2: backend}` (nonempty text) represents the exact pair `(backend, threadId)` within an owner. Use it for lookup, anchors, membership, parent/root resolution, deltas, subscriptions and receipts. Resolve bare parent/root fields only within that backend. Namespace viewer caches by owner too. Collection continuation cursors are opaque binary tokens bound to owner, caller, collection, canonical scope, projection, ordering and snapshot revision. Reject stale or mismatched continuations with `ERR_CURSOR_EXPIRED`. Validate the continuation before considering a baseline.
+
+**Delta baselines.** A baseline identifies the prior window. Its token and range revision MUST match retained authorized rows for the same owner, caller, collection, canonical scope, projection, ordering contract and window selector (including anchor and limit). A refresh MAY use that validated baseline across snapshot revisions, including a change in row order under the same sort rule. Do not send a stale pagination cursor to refresh a window. An exact `known_rev` match permits Unchanged without a baseline. Otherwise, if the baseline is missing, mismatched or evicted, return an authorized Page instead of indexing unknown rows. Apply Keep indices against the validated prior window, verify the resulting range revision and atomically replace the window and replay cursor. A baseline never proves replay continuity.
+
+| Collection | Key 2 scope map (native target) | Projection |
+|---|---|---|
+| THREAD_LIST | `{1: kind, 2: projection, 3: selector}` | §8.1 `full`, `compact` or `summary` (NAVIGATION v2) |
+| PROJECT_DIRS | `{1: roots}` or `{1: children, 2: projectKey}` | key, label, path |
+| WORKSPACE_DIRS / THREAD_PRS / THREAD_SUBAGENTS / THREAD_AUDIT_LOGS | ThreadKey | summary / PR org, repo, number, title / monitor, task, title / transition ID, modes, status, time |
+| WORKSPACE_BRANCHES / WORKSPACE_COMMITS | `{1: dirId}` | BranchEntry / commit summary |
+| THREAD_QUEUE | `{1: ThreadKey, 2: summary}` or `{1: ThreadKey, 2: entry, 3: queueEntryId}` | ID, origin, display text, created time, position, paused, revision. Entry adds authorized input and resource refs. |
+| THREAD_TODOS / THREAD_DEPENDENCIES | `{1: thread, 2: ThreadKey}`, `{1: project, 2: projectKey}` or `{1: feed, 2: feedId}` | ID, title, status / ID, mode, onFailure. Include owning ThreadKey and edge endpoints where applicable. |
+| SCHEDULED_ACTIONS | thread or project scope above | ID, kind, status, display text, scheduled time |
+| PEER_DIRECTORY | `{1: visible}` | authorized PeerSummary only |
+
+Tags are text literals. Ordered field lists use consecutive positive map keys from 1. List selectors are closed by kind. `lens` takes `{1: lensId, 2?: filter, 3?: attentionLease}`, `project` takes `{1: projectKey, 2?: group}`, `exact` takes one ThreadKey, `archive` takes 1–200 ThreadKeys and `search` takes `{1: query, 2?: projectKey, 3?: lensId}`. Use registered filters, groups and owner ordering, including pins and attention leases. Preserve view-only archive lookup. Apply authorization and filtering **before** ranking, totals and paging. Unsupported selectors, projections or combinations MUST return `ERR_INVALID_REQUEST` without enumerating a broader inventory. A valid absent anchor returns `ERR_ANCHOR_NOT_FOUND`.
+
+Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3: limit (1..200)}`. Stream ordered Lane 2 items `{1: ThreadKey, 2: turnId, 3: itemId, 4: excerpt}` and end with RPC_OK carrying the hit count. Propagate RPC_CANCEL through every hop and stop owner work.
+
+### 8.3 Single-Boundary `O(k)` Byte Budget Invariant (Fixing P0-3 & P0-10 Bailouts)
+
+1. **Reserved Header Headroom:** `Pwf3Codec.encodeCollectionPage()` reserves `4,096 B` (`4 KiB`) out of the `256 KiB` Lane 2 frame ceiling for outer frame header, `baseline_token`, `next_cursor`, `collection_rev`, and `string_table` metadata. Adding delta metadata can **NEVER** push a near-budget page over the ceiling or cause a baseline bailout!
+2. **Single-Pass `O(k)` Admission:** Each item is encoded once to Deterministic CBOR (`item_bytes`). `Pwf3Codec` accumulates `running_bytes += item_bytes.length` until `running_bytes > available_budget` (always admitting ≥ 1 item unless a single indivisible item exceeds `252 KiB`, in which case it emits `0x0402 ERR_ITEM_TOO_LARGE`). Zero `JSON.stringify` loops, zero `O(k²)` rescanning, zero multi-RTT halving loops!
+3. **Viewer Metadata Strictly Local:** Remote peer metadata (labels, connection health, collapse states, local drafts) lives in viewer-side stores indexed by `(peer_id, backend, thread_id)` and is NEVER mutated onto received wire payloads.
+4. **Clean Pool Separation (Fixing P0-11):** Replace `NavigationQueryPool`'s write-only 64 MiB `query.pages` map with:
+   - A stateless **Single-Flight Coalescer & FIFO Concurrency Gate** (no dead retained pages, no thundering-herd `wake()`), PLUS
+   - An explicit, bounded **LRU Baseline Cache** (byte-capped at `16 MiB` globally across ALL queries, evicting oldest entries even for mounted queries!) that actually serves cache hits and delta baselines, committing `(state, range_rev, ReplayCursor)` atomically only after apply completes (`t3code` `09_connection-runtime.md` invariant).
+
+**1.6.x collection backing.** The owner query pool MUST share a 64 MiB projection budget across viewers and scopes. Reserve six active slots of at most 8 MiB each and a process-wide retained LRU of at most 16 MiB and 256 entries. Evict the least recently used projections to satisfy both bounds. Viewer keys MUST NOT retain evicted backing or expose another viewer’s snapshot. This accounting is separate from the 16 MiB baseline cache above.
+
+`LiveCollections.forRead` projects the authorized inventory for the requested collection and scope. Return the cursor of the snapshot actually read, even if the content revision is unchanged. Request key 8 is a hint only and cannot authorize replay or replace SUB_OPEN. A stale continuation returns `ERR_CURSOR_EXPIRED`. Closing a session during a read completes pending requests with `ERR_PEER_DISCONNECTED`. Both are retryable. The federation window uses `pwf3:collection.read` and receives `Pwf3IpcResult<T>`. Direct and routed reads obey §11.3.
+
+### 8.4 Incremental Peer Directory Sync (`PEER_DIR_DELTA`, Fixing P1-1)
+
+Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every connect/disconnect:
+- Gateways maintain a monotonic `(directory_epoch: u64, seq: u64)` log.
+- Peer joins, leaves, or profile updates emit coalesced (100 ms debounce) `Control 0x08 PEER_DIR_DELTA { epoch, base_seq, new_seq, upserts: PeerSummary[], removes: PeerId[] }` (`O(P)` work per event!).
+- `PeerSummary` carries compact `(peer_id, display_name, core_features: u64, domain_profiles, status_flags: u16)` (~90 B/peer vs. ~2.5 KiB/peer in v1!).
+- Only interested, authorized peers receive deltas. Initial sync and epoch or base gaps use a bounded, explicitly requested `PEER_DIRECTORY` snapshot. CollectionResponse key 3 carries the directory epoch and sequence. Atomically install the snapshot and cursor before resuming Control deltas. Exclude PEER_DIRECTORY from Lane 3 collection topics. No periodic replacement broadcast or second legacy publication to the same peer.
+- Directory entries are discovery hints only. Deduplicate by stable owner identity across paths. On route change discard stale support and bindings (§11.3).
+
+### 8.5 Detail, history and subscriptions
+
+- `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshot (ReplayCursor)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
+- `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshot (ReplayCursor)}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
+
+**Replay cursor.** `ReplayCursor = {1: epoch (u64), 2: seq (u64)}`. Bind the cursor and cached state to the authenticated owner, caller, topic and canonical scope. The owner assigns a non-repeating epoch per log incarnation and MUST change it before serving a restarted or replaced log without proven continuity. Within one epoch sequence numbers increase monotonically. Gateways MUST preserve the owner's cursor across route changes. Never compare sequences across epochs.
+
+**Snapshot first.** `events.subscribe` and `thread.subscribe` use Lane 3 SUB_OPEN. For a new view, fetch the matching bounded read below. The owner MUST capture the authorized projection and cursor at one logical point, reflecting exactly the updates through that sequence. Atomically install both before subscribing. On reconnect reuse the last applied cursor only with its matching projection. Preserve the read grant throughout. Retire backend.event, backend.eventStream and Lite invalidations.
+
+| Topic and scope | Atomic snapshot source | Cursor field |
+|---|---|---|
+| `collection` (collection ID, scope and window) | `collection.read` after applying the validated response to the requested window. Directory uses §8.4 instead. | CollectionResponse key 3 |
+| `thread` (ThreadKey via thread.subscribe) | Latest `thread.history` window. Header-only reads use `thread.describe` key 3 for their own state. Earlier pages and gap fills never advance live replay. | History key 4 |
+| `command` (caller-bound Lookup) | `command.receipt` for the original request | Receipt key 13 |
+| `git` (watched directory) | `domain.read` Git status | Snapshot result key 2 |
+| `terminal` (attached lease) | `domain.read` terminal state and exit, independent of Lane 4 byte sequencing | Snapshot result key 2 |
+| `research` (run) | `domain.read` run snapshot | Snapshot result key 2 |
+| `shutdown` or `update` (host) | `domain.read` corresponding host lifecycle state | Snapshot result key 2 |
+
+For each topic backed by `domain.read`, its registered snapshot result is `{1: typedState, 2: snapshot (ReplayCursor)}` inside RPC_OK result key 1. A missing or failed snapshot yields no usable cursor. No subscriber may infer a cursor from a timestamp, transport ACK or unrelated projection.
+
+**Replay and reset.**
+
+1. Send SUB_OPEN with the applied cursor at key 4. The owner MUST reject a different epoch, a future sequence or unavailable replay range with SUB_RESET (`reason_code = 0x0401 ERR_CURSOR_EXPIRED`) before sending any events. Otherwise acknowledge with SUB_ACK and replay every scoped update strictly after the supplied cursor, including changes during the snapshot round trip, then follow live updates without a gap. ACK and RESET carry the current high-water mark for diagnostics only.
+2. Validate each EVENT_BATCH in full. Check key 6 against the applied epoch **before** duplicate suppression. Within that epoch require `base_seq < new_seq`. Ignore wholly applied duplicates (`new_seq <= applied.seq`). Otherwise require `base_seq == applied.seq` and apply the contiguous updates in `(base_seq, new_seq]` once in owner order. Commit projection, revision and `{epoch, new_seq}` together. Cancellation, failure or a superseded view leaves prior state and cursor intact.
+3. On epoch mismatch, overlap, gap, invalidation or SUB_RESET, stop applying, retire the subscription ID, discard late frames and fetch a fresh snapshot before reopening with a new ID. The owner MUST reset live subscribers if continuity is lost. SUB_CLOSE releases interest. Neither pagination nor an earlier-turn anchor substitutes for replay.
+
+### 8.6 Commands and durable receipts
+
+Use Lane 2 with a closed text tag per operation. `domain.read {1: tag, 2: selector}` returns the registered bounded result for that tag. Commands and receipts share this contract, extending [durable turn requests](../../packages/shared/src/contracts/durable-turn-requests.ts).
+
+```text
+Dispatch = {1: tag, 2: owner, 3: requestId, 4: createdAtMs, 5: payloadHash,
+            6: target, 7: typedInput, 8?: callerScope}
+Lookup   = {1: tag, 2: owner, 3: requestId, 4: target, 5?: callerScope}
+Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
+            6: updatedAtMs, 7: expiresAtMs, 8?: queueEntryId, 9?: result,
+            10?: outcome, 11: tag, 12: target, 13: snapshot (ReplayCursor)}
+```
+
+IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
+
+The owner authenticates the origin and any delegated caller namespace (preserve `phone:device-<key>` through upgrades and route changes). Never key on last hop or trust a self-asserted namespace. Deduplicate by owner, authenticated origin, caller namespace and request ID, across connections and concurrent paths. Verify tag, target and hash on reuse. Mismatch returns `ERR_CONFLICT`. Atomically persist acceptance and the unique work/queue ID before acknowledging acceptance. Return the existing receipt for identical retries.
+
+A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `dispatched`, `completed` and `uncertain`. Only completed carries a terminal outcome (completed, failed or cancelled). Steer acceptance does not complete the running turn. Preserve queueEntryId for queued work, including durable turns, and seven-day turn receipt retention. After disconnect, timeout or ambiguous dispatch, look up the original receipt. Report uncertainty if the effect cannot be established, including missing or expired evidence. Never automatically resubmit a mutation on that basis. A retryable WireError cannot override this rule.
+
+| Command family | Required input and owner rule |
+|---|---|
+| `thread.create`, fork, manage | Selected owner, backend and creation options or source ThreadKey. Return the new ThreadKey. Management mask 8. |
+| `turn.start`, `turn.steer` | Mask 7, input and committed refs. Steer requires expectedTurnId. Check active turn at application. Preserve queue policy and explicit fallback (§8.7). |
+| Turn control, approvals and reviews | Mask 4. Bind expected turn, pending request ID and decision or specific review target. Reject stale or already-resolved decisions. Never bypass execution-mode policy. |
+| `queue.edit/cancel/release/reorder/pause` | Mask 4. Queue entry ID, expected revision and replacement, position or paused flag as applicable. Preserve owner ordering. |
+| `schedule.upsert/cancel/run` | Mask 8. Action ID for existing work, revision, schedule and typed thread, PR review or extended review target for upsert. |
+| Todo and dependency writes | Mask 8. Target, item or edge ID, revision and typed patch or action. Recheck action-specific authority. |
+| Git | Status and diff are bounded reads. `git.squashMerge` requires repository, PR, expected head and base, explicit squash strategy and mask 32. Owner rechecks revisions, mergeability, checks, permissions and policy at execution. Conflict cannot select another strategy. |
+| Service, PTY and other commands | Use the registered control inputs (§8.8) and §8.9 variant. Retain receipts independently of session-local stream IDs. |
+
+**Reviewed Daybreak starts.** A start card uses the selected destination’s model catalog. A Daybreak choice applies to one new thread, including its first turn. An unselected card MUST NOT inherit Cyber access from a source thread, dispatch history or an unconsumed destination draft. The destination MUST validate the explicit OpenAI model and program against its current catalog before starting. If the viewer executes the reviewed start, the choice stays with the viewer until launchpad materialization. If a separate card owner executes it, use the native profile 3 `todo.action` command with the reviewed start choices. A caller MUST NOT pass an extra Cyber field to a legacy to-do action or retry a rejected choice as Standard.
+
+For `todo.action` with actionId `start_thread`, optional typed-input key 4 carries the reviewed Daybreak start. Its integer keys are 1 model ID, 2 program (`daybreakBlue` or `daybreakRed`), 3 SHA-256 digest of the UTF-8 reviewed prompt, 4 reviewed execution mode, 5 optional reviewed native access mode, 6 optional destination instance, 7 optional reasoning effort, 8 optional work mode, 9 optional environment, 10 optional speed, 11 optional placement, 12 optional start-from-message flag and 13 optional allow-open-items flag. The target is the raising thread. The existing item revision binds the reviewed card (unsigned updatedAt milliseconds in the low eight bytes, high eight bytes zero). Reject other action IDs or scopes with these choices. Older decoders must refuse the unknown field. All ordinary execution-mode, stale-card and destination checks still apply. The completed receipt result retains revision at key 1 and may include key 2 started thread (1 backend, 2 threadId, 3 optional instanceId, 4 optional instance label, 5 optional setup failure), key 3 bounded operator-visible result or failure text, and optional key 4 indicating a known pre-launch refusal that permits a corrected submission. The owner compares the digest to the current action prompt before execution. After a deadline the viewer follows the existing receipt while work is pending. A corrected choice can acquire a new request ID after a confirmed pre-launch refusal. An uncertain start cannot be replaced this way. The viewer updates the reviewed card directly from this receipt.
+
+The desktop owner grants native thread management to pinned, full peers named in `[federation].native_thread_manage_peers` (an array of instance IDs). The default list is empty. Reconnect to negotiate the grant. The viewer may request management from the owner independently of its own reverse-direction grant. On a routed start, every receiving hop must authorize its ingress peer and the authenticated origin. An owner executing its own card can send the selected program in the existing destination launchpad.
+
+### 8.7 Resources and raw bulk transfer
+
+```text
+ResourceRef = {1: transferId (text), 2: digest (SHA-256, 32 bytes), 3: length (u64),
+               4: name (text), 5: mediaType (text), 6: owner (text),
+               7: lifetime (expiry ms, u64), 8: purpose (text enum)}
+purpose = threadFile | turnInput | filePush | filePull | transcriptMedia
+        | preview | messagingAttachment
+```
+
+Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension or ID. Keep the [#5570](https://github.com/pwrdrvr/PwrAgent/pull/5570) profile 2 v2 and per-hop blob-write checks, including at final use. Scope transfers to caller, owner, target and purpose. Recheck policy on every operation. Separate filesystem browsing and path authorization from content access. A rendered cover or preview has its own digest, lifetime and authorization. As in T3Code's `assets.ts`, `chatAttachment.ts` and `filesystem.ts`, identity, upload and browsing are distinct. All bytes remain inside encrypted PWF3. No HTTP side channel.
+
+| Lane 2 method | Typed exchange |
+|---|---|
+| `resource.prepare` | Upload metadata (digest, length, name, media type, requested lifetime, purpose, target) or authorized download selector → owner-bound ResourceRef and status |
+| `resource.open` | Ref, direction, link stream ID and verified offset → accepted offset and binding. Nonzero offset requires bit 6 and a matching verified prefix. |
+| `resource.status` | Ref → state (prepared, transferring, committed, aborted or expired) and verified contiguous offset |
+| `resource.commit` | Ref → verified committed ref after barrier, full length and digest checks. Repeat returns the same result. |
+| `resource.abort` | Ref → final status. Discard uncommitted staging and release bindings. Never destroy committed content on late abort. |
+
+Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered offsets, credit, bounded staging and backpressure. BLOB_ACK records hop progress. STREAM_BARRIER must traverse the downstream chain before success. Recover interrupted commit by status, never infer success from a fragment ACK. Reject foreign, corrupt, mismatched or expired refs. A turn references only committed resources. The owner verifies inbox files, sanitizes names and generates the manifest locally from actual paths, sizes and digests. Ignore peer-supplied manifests. Only the same authorized steer and its immediate, definitively safe fallback may reuse the prepared files. An uncertain steer requires receipt recovery first.
+
+### 8.8 Terminal and service streams
+
+Use profile 10 controls for PTY list, open, snapshot, resize, detach, reattach and close. Bind owner, caller, terminal session, lease and stream before I/O. Open returns a session and initial size. Resize takes positive columns and rows. Reattach uses a snapshot and last output sequence, with an explicit reset if continuity is lost. Profile 11 controls list services and lease, renew, release, open, close or remove an authorized forward. Validate owner-issued lease, service ID, port and expiry. Commands own lifecycle and receipts. Reads return typed listings or snapshots.
+
+One bound Lane 4 stream carries raw PTY input and output (eight-byte output sequence prefix) or TCP bytes. PTY_RESIZE and TCP_OPEN apply only to the matching binding. Never mirror bytes over RPC, base64 polling or another window protocol. Detach drops the binding and output interest without closing the shell. Forward exit and interruption explicitly. §11.3 governs relay and credit.
+
+### 8.9 Complete backend disposition
+
+The [backend registry](../../packages/federation/src/federation-backend-methods.ts) at `9e206c5bd` contains **183 names**. Each suffix below omits `backend.` and appears once. This is a migration inventory, never a wire dispatch table. Q and D denote the typed families in §6.3. Where several source names share a row, preserve their distinct selectors or actions under that family. No pass-through method string or arbitrary payload is allowed. Retired handlers have no native opcode.
+
+| Profile | Native disposition | Source names |
+|---|---|---|
+| 1 | collection.read THREAD_LIST (lens, project, archive, search, exact) | `getNavigationQueryPage`, `getProjectPage`, `lookupArchivedThreads`, `searchNavigationThreads`, `searchFederatedThreads`, `resolveThread` |
+| 1 | search.content / RPC_CANCEL | `searchThreadContent`, `cancelThreadContentSearch` |
+| — | Retire upgrade-only handlers. Use bounded THREAD_LIST. | `getNavigationDescendantPage`, `getNavigationSnapshot`, `listThreads` |
+| 1 | Q directory, roots and launchpad | `listRemoteProjectRoots`, `browseRemoteProjectFolders`, `getNavigationLaunchpadConfig` |
+| 1 | D directory registration, removal, archive, seen and attention lease | `registerRemoteProjectFolder`, `removeNavigationDirectory`, `archiveNavigationDirectory`, `markNavigationDirectorySeen`, `releaseNavigationAttentionView` |
+| 5 | D clone and cancellation | `cloneRemoteProjectRepository`, `cancelRemoteProjectClone` |
+| 2 | thread.describe (link is view-only) | `getNavigationSelectedDetail`, `getNavigationThreadLinkDetail` |
+| 2 | thread.history (window or turn reply) | `readThread`, `readTurnAssistantReply` |
+| 2 | collection.read THREAD_QUEUE summary / entry | `getNavigationQueueProjection`, `readQueuedTurn` |
+| 2 | Q admission, skills, backends and model recents (mask 1) | `resolveThreadAdmissionState`, `listSkills`, `listBackends`, `listModelSettingsRecents` |
+| 2 | Q usage, pricing, history analysis and output (mask 3) | `readUsageActivity`, `readThreadFamilyPricing`, `analyzeUsageActivity`, `inspectTokenMiserOutput`, `analyzeThreadToolHistory` |
+| 2 v2 | resource.prepare + open (transcript media or preview) | `readTranscriptAudio`, `readTranscriptImage`, `renderTranscriptPdfCover`, `readTranscriptPdf` |
+| 2 | D seen, reaction, lock, hibernation and placement (8) | `markThreadSeen`, `setThreadReaction`, `setThreadLock`, `setThreadCheckoutHibernation`, `setThreadPin`, `setThreadSettledV1`, `settleDirectoryUnpinnedV1`, `setThreadSnoozeV1`, `undoThreadPlacementV1`, `reorderThreadPins`, `setDirectoryPin`, `reorderDirectoryPins` |
+| 4 | Retire obsolete merge holds, use explicit dependency commands | `manageThreadMergeHolds` |
+| 4 | collection.read THREAD_DEPENDENCIES / D edge mutation | `manageThreadDependencies` |
+| 2 | D mount, parent, order and collapse (8) | `mountRemoteChild`, `setThreadParent`, `mutateThreadParentV1`, `updateSubthreadOrder`, `setSubthreadsCollapsed` |
+| 5 | Q forge, merge preflight and held wakes | `readForge`, `readThreadPullRequestMergeV1`, `listProjectHeldWakeups` |
+| 5 | D PR attachment, dispatch, watches, automation and wakes | `detachThreadPullRequest`, `setThreadPrAutoDispatch`, `cancelThreadPrAutoDispatch`, `sendThreadPrAutoDispatchNow`, `manageThreadPrWatchesV1`, `setProjectForgeAutomation`, `resolveProjectHeldWakeups` |
+| 5 | D merge with explicit strategy and preconditions | `mergeThreadPullRequestV1` |
+| 2 | D archive, restore, create, fork and rename (8) | `archiveThread`, `restoreThread`, `undoArchiveThreadV1`, `startThread`, `forkThread`, `renameThread` |
+| 2 | D turn.start / turn.steer (7) | `startTurn`, `submitTurnRequest`, `submitSteerRequest`, `steerTurn` |
+| 2 | command.receipt for start / steer (7) | `getTurnRequest`, `getSteerRequest` |
+| 2 | D queue edit, cancel, release, reorder and pause (4) | `replaceQueuedMessage`, `cancelQueuedTurn`, `releaseQueuedTurn`, `moveQueuedTurn`, `setQueuedTurnPaused` |
+| 2 | Q active turn ID (4) | `resolveActiveTurn` |
+| 2 | D recovery, reviews and active turn control (4) | `controlThreadTurnRecovery`, `startReview`, `startPullRequestReview`, `startExtendedReview`, `controlActiveTurn`, `interruptTurn`, `stopSubAgent`, `dismissFailedSubAgents` |
+| 2 + 7 | D messaging review (4 + 2048) | `startMessagingClaudeReview` |
+| 6 | collection.read SCHEDULED_ACTIONS | `listScheduledThreadActions` |
+| 6 | D schedule.upsert by target, cancel and run | `createScheduledThreadAction`, `createScheduledPullRequestReview`, `updateScheduledThreadAction`, `updateScheduledPullRequestReview`, `createScheduledExtendedReview`, `updateScheduledExtendedReview`, `cancelScheduledThreadAction`, `sendScheduledThreadActionNow` |
+| 2 | D compact, rewind and undo (4) | `compactThread`, `rewindThread`, `undoThreadRewind` |
+| 2 | Q rewind preview, MCP and memory (3) | `previewThreadRewind`, `listMcpConnections`, `readThreadMcpConnections`, `describeThreadMcpConnections`, `readMcpApp`, `listThreadMcpServers`, `readAgentMemory` |
+| 2 | D MCP settings, execution mode, runtime, agent, memory, model and recents (8) | `setThreadMcpConnections`, `setThreadExecutionMode`, `queueThreadExecutionMode`, `cancelThreadExecutionModeQueue`, `setAcpSessionRuntimeOption`, `setThreadAgent`, `writeAgentMemory`, `setThreadTokenMiser`, `setThreadJobMonitorCreation`, `setThreadModelSettings`, `recordModelSettingsRecent` |
+| 2 | D MCP tool call and approval decisions (4 plus tool policy) | `callMcpAppTool`, `submitServerRequest`, `approveGuardianDeniedAction` |
+| 2 | D environment startup, failure, run and stop (4) | `continueThreadEnvironmentStartup`, `acknowledgeThreadEnvironmentFailure`, `runCodexEnvironmentAction`, `stopCodexEnvironmentAction` |
+| 2 | D environment, directory and launchpad management (8) | `setCodexThreadEnvironment`, `ensureDirectoryLaunchpad`, `attachDirectoryToThread`, `detachDirectoryFromThread`, `materializeDirectoryLaunchpad`, `manageLaunchpadCreation` |
+| 2 | Q / D recent file references (3 / 8) | `listRecentFileReferences`, `recordRecentFileReferences` |
+| 5 | Q drift, commit plan, PR and Git status, commits, diff and lock | `checkThreadBranchDrift`, `readThreadCommitPushPlan`, `refreshThreadPullRequests`, `refreshDirectoryGitStatuses`, `refreshThreadGitWorkingState`, `listWorktreeUnpublishedCommits`, `getWorktreeUnpublishedCommitDiff`, `readThreadWorktreeLock` |
+| 5 | D expected branch, switch, draft, commit and push | `updateThreadExpectedBranch`, `retainThreadBranchDrift`, `switchThreadBranch`, `draftThreadCommitMessage`, `commitAndPushThread` |
+| 5 | D handoff, new worktree, recreate, move and removal | `handoffThreadWorkspace`, `handoffThreadWorkspaceToNewWorktree`, `recreateThreadWorktree`, `moveThreadToMainCheckout`, `removeLockedThreadWorktrees` |
+| 10 | Q / D background terminal inventory and termination | `listBackgroundTerminals`, `terminateBackgroundTerminal` |
+| 7 | Q PDF support and platform status | `supportsMessagingPdfTools`, `readMessagingPlatformStatuses` |
+| 1 admin | Q applications, capture and load | `applicationWorkspaceExists`, `readApplications`, `readPwrSnapConnectionStatus`, `getLoadStatus` |
+| 1 admin | D MCP reload, app launch, trust, identity and intake | `reloadCodexMcpConfig`, `openApplication`, `trustCodexProject`, `setCelestialIcon`, `setFederationShortName`, `starMapIntake` |
+| 8 | Q items, PR states, projects and policies | `readFactoryPeerLocalItems`, `readFactoryPeerPrStates`, `listFactoryPeerProjects`, `readFactoryPeerPolicies` |
+| 8 | D step, PR, continuation, autopilot and refinery assignment | `advanceFactoryLocalStep`, `openFactoryLocalPullRequest`, `controlFactoryThreadContinuation`, `setFactoryPeerAutopilotMode`, `syncFactoryRefineryAssignment` |
+
+**Outside the 183.** The following independently registered operations also gate deletion. Keep administrative and owner-only restrictions even if a peer implements the schema.
+
+| Source surface | Native disposition |
+|---|---|
+| Thread todos and reviews | 3 collection for thread, project and feed. Q for review, dispatch environment and auto-fix state. D for review update, resolve/batch, check, project, access, action, plan, disarm and CI deployment. Feed acknowledgement is scoped. |
+| Operator requests and agent notifications | 2 Q (3) list, pending, dismissed and snapshot. D (4) reply, mark seen, dismiss and manage. Thread handoff prepare, send and import use D (8) with verified resources. |
+| Messaging | 7 Q destination and binding lookup. D for authorized delivery and contained upload. Originals and attachments additionally require resource grants and applicable navigation access. Preserve contained-operation limits. |
+| Research | 9 Q snapshot, changes, events, search, readItem, harnessStatus, harnessCheck and listMathosSwarms. D work, prepare, withdraw, update, harnessStart and harnessReconcile. Subscribe to run changes. |
+| `resourceCheckouts.authority.v2` | 12 Q discovery/status and D request, extend, release, cancel and authorized delegation. Preserve holder, authority, generation, expiry and idempotency. Definition and ownership resolution stay local. |
+| Peer roles, membership and probe | Session role and route checks plus 1 admin Q/D for authorized policy reads and changes. A member declaration cannot set grants. |
+| Outpost and shutdown | 1 admin Q host policy, D model sync, update and shutdown. Drain new work, publish typed progress or failure, interrupt remaining streams explicitly, renegotiate pins and grants on reconnect and recover pending receipts. |
+| Connect | `thread.readPage` → `thread.history`, `thread.reply` → `command.dispatch` (turn.start or turn.steer), `thread.receipt` → `command.receipt`. Preserve the device namespace. |
+| Files, PTY, services and old subscriptions | §§8.5–8.8 replace begin/chunk/checkpoint/finish/cancel, pull and transcript resolution, polling, exchange, legacy windows and backend notifications. |
+
+---
+
+## 9. Security, Privacy & Operational Considerations
+
+1. **Zero Plaintext Leakage to Cloudflared / Proxies / Passthrough Relays:** Under Carrier A (SIGMA-I), Cloudflare Tunnel edge nodes and reverse proxies observe only TLS-terminated opaque binary WebSocket frames containing bounded AEAD records. Both `server_peer_id` and `client_peer_id` are encrypted in Flights 2 and 3, preventing peer-graph correlation by intermediaries.
+2. **Downgrade, Narrowing & Reflection Resistance:** `CanonicalTranscript_1_2` (`th_12`) binds `ver=3`, both ephemeral keys, both nonces, `offered_features`, `CanonicalProfiles(offered_profiles)`, `requested_scopes`, `selected_features`, and optional PQ KEM artifacts into the HKDF key schedule and AEAD AAD. `ServerSigInput` (`sig_s`) additionally binds `server_peer_id`, `server_ed25519_pk`, `CanonicalProfiles(selected_profiles)`, and `granted_scopes` under the server's long-term `Ed25519` key (while keeping them encrypted inside `enc_server_auth`), and `ClientSigInput` (`sig_c`) binds `th_full = SHA-256(th_12 || enc_server_auth)`, `client_peer_id`, and `client_ed25519_pk` using role-separated domain strings (`"PWF3-handshake-server-v3\0"` vs `"PWF3-handshake-client-v3\0"`). Active version, PQ, profile, or scope narrowing/escalation breaks both AEAD authentication and Ed25519 verification.
+3. **Constant-Time Peer Pin Verification:** Following Dormer `noise/ik.rs:148-158`, the server MUST verify `Ed25519` proof of possession BEFORE scanning `enrolled_peers` in constant time, closing any enrolled-peer membership timing oracle.
+4. **Contributory DH, Constant-Time Elligator 2 & Key Zeroization:** Both ends MUST reject all-zero X25519 shared secrets (RFC 7748 §6.1), compute CPace255 Elligator 2 map-to-curve using constant-time fixed-limb `GF(2^255 - 19)` arithmetic (never variable-time `BigInt` modular exponentiation), and zeroize ephemeral secrets, scratch limbs, and retired epoch keys immediately.
+5. **Decompression Bomb & Memory Exhaustion Defense:** Pre-auth frames are capped at `4 KiB`; post-auth payloads are capped at `64 KiB` (Control/Event/Realtime) or `256 KiB` (InteractiveRpc/BulkBlob) BOTH on wire and after Zstd decompression. `PayloadLen` and declared `uncompressed_len` are verified BEFORE buffer allocation.
+6. **Route Independence & Loopback Isolation (`t3code` `05_remote.md`):** Saved routes are untrusted hints. Clients MUST verify the pinned `Ed25519` peer identity before transmitting any domain data, MUST NEVER fall back to `127.0.0.1` when a remote route fails, and MUST NEVER downgrade `wss://` to `ws://` for a peer paired over HTTPS.
+7. **Fenced Delegated Work (`t3code` `linkOrigin`):** Threads spawned by a peer lacking `SCOPE_PEER_ADMIN` / full-access scope carry an immutable `link_origin` stamp restricting mutations to that origin's threads and preventing escalation to host settings or further pairing.
+8. **Auditability Without Secrets:** Security audit logs record `(ts_ms, event_kind, peer_id, granted_scopes, close_code)` and MUST NEVER log CPace codes, ephemeral keys, session keys, or thread content.
+
+---
+
+## 10. Canonical Wire & Cross-Implementation Crypto Test Vectors
+
+The TypeScript codec and [Python oracles](../../packages/federation/test-vectors/) cover the pre-freeze fixtures. Vectors 1–5 and 8–9 retain their inputs. Vector 6 carries an epoch-bound cursor. Vectors 7 and 10 below replace the old handshake and dependent record outputs. Vectors 11–15 specify new application cases. Updating executable fixtures and verifying identical bytes, decoded values and failures in desktop TypeScript and iOS Swift are Tier 1 gates.
+
+Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
+
+### Vector 1 — Control `PING` Frame (27 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x01 (Control)`, `flags=0x00`, `type=0x03 (PING)`, `stream=0`, `len=11`
+- Payload: Deterministic CBOR `{ 1: 1700000000000 }` (`a1 01 1b 00 00 01 8b cf e5 68 00`)
+```hex
+50 57 46 33 03 01 00 03 00 00 00 00 00 00 00 0b
+a1 01 1b 00 00 01 8b cf e5 68 00
+```
+
+### Vector 2 — Control `ERROR` Frame (`ERR_ITEM_TOO_LARGE`, 31 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x01`, `flags=0x00`, `type=0x05 (ERROR)`, `stream=0`, `len=15`
+- Payload: Deterministic CBOR `{ 1: 0x0402, 2: false, 5: "budget" }`
+```hex
+50 57 46 33 03 01 00 05 00 00 00 00 00 00 00 0f
+a3 01 19 04 02 02 f4 05 66 62 75 64 67 65 74
+```
+
+### Vector 3 — InteractiveRpc `RPC_CANCEL` Frame (21 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x02 (InteractiveRpc)`, `flags=0x00`, `type=0x04 (RPC_CANCEL)`, `stream=7`, `len=5`
+- Payload: Deterministic CBOR `{ 1: 0x0105 (ERR_CANCELLED) }`
+```hex
+50 57 46 33 03 02 00 04 00 00 00 07 00 00 00 05
+a1 01 19 01 05
+```
+
+### Vector 4 — RealtimeIo `PTY_DATA` Frame (Raw Binary, 23 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x04 (RealtimeIo)`, `flags=0x00`, `type=0x01 (PTY_DATA)`, `stream=42 (0x2a)`, `len=7`
+- Payload: Raw UTF-8 `"ls -la\n"` (zero base64, zero JSON!)
+```hex
+50 57 46 33 03 04 00 01 00 00 00 2a 00 00 00 07
+6c 73 20 2d 6c 61 0a
+```
+
+### Vector 5 — BulkBlob `BLOB_CHUNK` Final Frame (28 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x05 (BulkBlob)`, `flags=0x01 (END_STREAM)`, `type=0x02 (BLOB_CHUNK)`, `stream=99 (0x63)`, `len=12`
+- Payload: `u64_be(offset = 0) || de ad be ef`
+```hex
+50 57 46 33 03 05 01 02 00 00 00 63 00 00 00 0c
+00 00 00 00 00 00 00 00 de ad be ef
+```
+
+### Vector 6 — `CollectionResponse.Unchanged` Frame (62 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=46 (0x2e)`
+- Payload: Deterministic CBOR `{ 1: { 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0"), 3: {1: 7, 2: 0} (ReplayCursor) } }`
+- `rev0 = 6d21077a58052e29b9d114869fa35dfa477664b3dc62b4eca33d98ae7002f225`
+```hex
+50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 2e
+a1 01 a3 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
+14 86 9f a3 5d fa 47 76 64 b3 dc 62 b4 ec a3 3d
+98 ae 70 02 f2 25 03 a2 01 07 02 00
+```
+
+### Vector 7 — Reconciled SIGMA-I Full Transcript, CBOR, HKDF, Mutual Ed25519 & AEAD
+- Inputs: `ver=3`, `e_c_sk = 0x11^32` (`e_c = 7b4e909b...0f73f13`), `e_s_sk = 0x22^32` (`e_s = 0faa684e...78570f20`), `n_c = 0x33^32`, `n_s = 0x44^32`, `offered_features = 0x12f`, `offered_profiles = { 1: 1, 2: 3 }`, `requested_scopes = 0x0f`, `selected_features = 0x12c`, `selected_profiles = { 1: 1, 2: 2 }` (version narrowing `2 <= 3`), `granted_scopes = 0x07`, `server_peer_id = "peer-host-01"` (RFC 8032 vector 1), `client_peer_id = "peer-viewer-01"` (RFC 8032 vector 2)
+- `th_12 = SHA-256(CanonicalTranscript_1_2)` (182 B transcript):
+```hex
+dc1df8458fb9b3eea7550dd2c35eecfc55091a1364e3f746fc74142dd6530cdb
+```
+- `dh = X25519(e_c_sk, e_s)`: `9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056`
+- `k_hs_s2c`: `faed7f28777a71ba8f618c242c7c0aa4893b6ee017c93ca1d99417f8131007b3`
+- `k_hs_c2s`: `ae5f7048c8cdd49055fe3775667a078e9a20f9a08ba67d74e21c29d400525a89`
+- `k_app_c2s`: `60c101024b16b3d2696d9400aee667a00cf8ba65d6e0c09790f31eb7871521a2`
+- `k_app_s2c`: `3b82395512785bc63d998508d8e0dad837b377a6ad0728cb746e04d23b188a3d`
+- `session_id`: `1124bf943e2c439fad2bb45a083944e1fcda1a1b91a9f13cb011b64a742d88a2`
+- `sig_s = Ed25519_Sign(sk_s, ServerSigInput)` (64 B):
+```hex
+ab3e65479f9d4186e8028e86207704f057453f05f6522600def11faad7c3ac11
+0cf3cb18d3eaf2177a1e38bd04784d7731412b539c4ae52e723237c80613a206
+```
+- `th_full = SHA-256(th_12 || enc_server_auth)`:
+```hex
+5e7af9d89fb79525e7bce74fc269baf4529897f55cf58214ae707400f0b4454f
+```
+- `sig_c = Ed25519_Sign(sk_c, ClientSigInput)` (64 B):
+```hex
+36a809b76cb63f97dfaf1dd146300a6038d7bb6628c759b10943276fb854b5c0
+bfc63c5cecf4dbf57a6636551bee7abe4800949a4563faef26fb24e40b4d7306
+```
+Use the §3.2.4 maps with the masks above. CBOR key 4 encodes the offer as `19 01 2f` and the selection as `19 01 2c`. The transcript uses fixed-width u64 masks. The version 3 offer for profile 2 is a synthetic narrowing test.
+
+### Vector 8 — CPace255 (`draft-irtf-cfrg-cpace-17`) AD, Context, Generator, ISK & Enrollment Key
+- Official `draft-irtf-cfrg-cpace-17` Appendix B.1.1 generator (`PRS="Password"`, `CI=6f630b425f726573706f6e6465720b415f696e69746961746f72`, `sid=7e4b4791d6a8ef019b936c79fb7f2c57`):
+  `64e8099e3ea682cfdc5cb665c057ebb514d06bf23ebc9f743b51b82242327074`
+- `AD_host` (`host_peer_id = "peer-host-01"`, `host_display_name = "Mac Studio"`, `host_ed25519_pk = d75a98...511a`, `offered_grant_scopes = 0x3f`, 88 bytes):
+```hex
+50 57 46 33 2d 63 70 61 63 65 2d 61 64 2d 68 6f
+73 74 2d 76 33 00 00 0c 70 65 65 72 2d 68 6f 73
+74 2d 30 31 00 0a 4d 61 63 20 53 74 75 64 69 6f
+d7 5a 98 01 82 b1 0a b7 d5 4b fe d3 c9 64 07 3a
+0e e1 72 f3 da a6 23 25 af 02 1a 68 f7 07 51 1a
+00 00 00 00 00 00 00 3f
+```
+- `SHA-256(AD_host)`: `e25f2328d438f1648b9a7e0ed9913a7cb4b60e710187fdc3d42dede89a6f963f`
+- PWF3 pairing flow (`code="ABCDEFGHJKMNPQRS"`, `sid=0xaa^16`, `viewer=("peer-viewer-01","MacBook Pro",pk_2,0x0f)`, `ya_sk=0x31^32`, `yb_sk=0x42^32`):
+  - `G`: `f14ae1b270718f3b216672bd10c22a393c0c4d93074a927e00499e98118cf229`
+  - `ISK`: `a3f87c13afa37885596fe454e0d83d154270163fdead236f7ae6444eeda6341b084a89db1d36db5ad9ca4e863cb660570a3b0022cc8790c1efe6e10cf9cfc114`
+  - `confirm_digest`: `3112c9d1f560100ff606fe0638a8633fed2261cccf1c8328306131b08e5d224d`
+  - `enrollment_key`: `c4aa0c9e1401931d4f598392de7bf7126ab7c7dc97a2b8807b2e1db0b4031731`
+
+### Vector 9 — Nearby Commit-Reveal Full-Transcript SAS Derivation
+- Inputs: `ver=3`, `host_peer_id = "peer-host-01"`, `viewer_peer_id = "peer-viewer-01"`, `host_ed25519_pk = d75a98...511a`, `viewer_ed25519_pk = 0x55^32`, `host_nonce = 0x77^32`, `viewer_nonce = 0x66^32`, `requested_grant_scopes = 0x0f` (184 bytes)
+- `commitment = SHA-256("PWF3-pair-commit-v3\0" || 0x55^32 || 0x66^32)`: `cdf352b58e62d59d69a3796be2efaf057ed1ea2abc2d0061b53055b303c475ab`
+- `sas_digest = SHA-256(sas_transcript)`: `4fc8d05f1b0f6f4a3d919baf88b4bcd3b9a52e4f1d5179259f006ad38c56ff98`
+- **6-Digit Display Code:** `560607` (`0x4fc8d05f % 1_000_000`)
+- **4-Word Phonetic Mnemonic:** `cepeba vajeva gunafo somuce` (`sas_digest[4..10] = 1b 0f 6f 4a 3d 91`)
+
+### Vector 10 — Dormer-Style `RecordCipher` AES-256-GCM & Epoch Rekey
+- Key epoch 0 (`k_app_c2s` from Vector 7), counter `0`, plaintext `"pwf3-record-epoch-0"`:
+  `000000000000000060b82e07d82023477b55fec7f9494966ecbd9d9cd835a66146ee01ad3d7396171f4fb4`
+- Key epoch 1 (`HKDF-Expand(k_app_c2s, "PWF3-rekey-v3\0" || 0x01, 32)`):
+  `89e62a78542e5bc83d661a1a74784fb91621d65992cead130bdbcfadfd5676bb`
+- Record epoch 1, counter `0`, plaintext `"pwf3-record-epoch-1"`:
+  `00000000000000007751e9d1cb827ea871cd196296f6555a4f9d0b6442ce79b3eeb0a78a32755a5e7645b0`
+
+### Vector 11 — Session and operation admission
+
+- A pre-freeze offer or selection of `0xa8` fails with `0x0102`. `0x1a8` includes native and relay support. Client SESSION_ROLE `{1:1,2:0}` encodes as `a2 01 01 02 00`.
+- With `0x1a8`, selected profiles `{1:1,10:1,11:1}` (`a3 01 01 0a 01 0b 01`) and mask 64, relay.pty passes the transport gate and relay.tcp fails with `0x0202`. With mask 64 and only profile 1, relay.pty fails with `0x0303`. With profile 2 v1 and mask 512 reject thread-file prepare until v2.
+- Verify each registered variant with exact success, malformed input, missing profile, denied grant and typed error round trips. Include both directions and narrowing during streaming.
+
+### Vector 12 — Delta total
+
+CollectionResponse payload (before RPC_OK wrapping), using zero-filled revision and token bytes for decoder testing. Spaces and line breaks are insignificant.
+
+```hex
+a7 01 04 02 5820
+0000000000000000000000000000000000000000000000000000000000000000
+03 a2 01 07 02 01 04 5820
+0000000000000000000000000000000000000000000000000000000000000000
+05 50 00000000000000000000000000000000
+06 81 82 01 00 08 1a ffffffff
+```
+
+Expect Delta, epoch 7, seq 1, Keep(0) against one prior row and total 4294967295. Replace the final value with `00` for present zero, `20` or `1b 0000000100000000` for rejection. Remove key and value and change `a7` to `a6` for absence. Repeat with Page and a valid row through every §8.2 path.
+
+### Vector 13 — Composite anchors
+
+For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections and resume each subscription. Expect distinct rows, cache entries, receipts and independently tracked cursors. With the same caller, scope, projection, order rule and two-row window, refresh revision A at revision B using the retained A baseline. Reversing the rows uses `[Keep(1), Keep(0)]` (`82 82 01 01 82 01 00`). A stale A continuation instead returns `0x0401`. Changing projection invalidates the baseline and requires a Page. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
+
+With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
+
+### Vector 14 — Snapshot race, restart and closed events
+
+- A command receipt at epoch 7, sequence 9 carries key 13 and value `0d a2 01 07 02 09`. It changes at sequence 10 before the read reaches the client. SUB_OPEN for ID 1 carries key 4 and value `04 a2 01 07 02 09`. SUB_ACK payload `a2 01 01 02 a2 01 07 02 0a` leaves the applied sequence at 9. A valid batch with epoch 7, base 9 and new sequence 10 advances it once. Repeat the race for each §8.5 snapshot source using its own cursor field.
+- Reopen ID 1 on a new session after the owner restarts at epoch 8 and reaches sequence 10 again. Presenting (7,10) MUST yield SUB_RESET payload `a3 01 01 02 a2 01 08 02 0a 03 19 04 01` and no replay. A late epoch 7 batch cannot update epoch 8 state.
+- Replace the last event in an otherwise valid batch with an unknown variant, then with a malformed known variant. Both fail the entire batch, including the valid prefix. Preserve the prior cursor. Reject scalar cursors and missing EVENT_BATCH key 6.
+
+### Vector 15 — Finite stream credit
+
+Stream 200 `search.content` hits with 3 KiB excerpts. Excerpts alone total 614,400 bytes, exceeding the 524,288-byte initial stream credit. With an actively consuming reader, verify WINDOW_UPDATE before RPC_OK on every hop, completion without a stall and exact credit balance including headers. Repeat with cancellation after a partial credit batch and verify the remainder is returned exactly once.
+
+---
+
+## 11. 1.6.x → 1.7.0 Implementation Order of Operations & Legacy Removal
+
+### 11.1 Protocol selection in 1.6.x
+
+At the review baseline, legacy is the default. The following selection rules apply to the native target. No mode permits an embedded legacy payload.
+
+| `[federation] protocol_mode` | Experimental switch | Production behavior |
+|---|---|---|
+| `legacy` (default) | Off | Use legacy connections. |
+| `auto` | On | Select compatible native routes. Default only after Tier 1 and Tier 2 pass. |
+| `experimental_v3` | On | Same migration and route rules as `auto`. |
+| `force_legacy` | Off | Disable PWF3 even with an explicit carrier override. |
+
+Changing the switch writes `auto` or `legacy`. An unchanged effective configuration MUST NOT restart Federation. A Settings write already handled by the config subscription MUST await the pending restart. `FederationRestartCoalescer` serializes passes and combines changes arriving during a pass into one pending pass.
+
+### 11.2 Endpoint migration and isolation
+
+In 1.6.x an explicitly selected legacy session MAY use the standalone `/` listener. Isolate its dispatch, codecs, directory publication and routes. Never forward between protocols. An old requester can use that independent listener only under legacy policy. Native callers choose another compatible native path or surface upgrade required. This applies in both mixed-version directions.
+
+The old `pwf3_ready_v1` signal, migration proof and saved `gatewayPwf3Migration` record cannot establish native compatibility or grant access. Treat saved endpoints only as hints. Reauthenticate the pinned peer and require §6 before dispatch, including after explicit rollback and re-enable. A failed negotiation MUST NOT initiate a legacy retry.
+
+**Desktop routes.** On the designated Cloudflare endpoint, the client presents the Access service token headers or a Sign-In OAuth bearer token and, when configured, the mTLS client certificate and key. Credentials MUST stay scoped to that endpoint and out of diagnostics. The SSH carrier opens `ws://` over the authenticated forward socket. A secure pairing MUST reject ordinary cleartext WebSockets. Every route still requires the pinned SIGMA-I handshake and encryption under §3.2.3.
+
+For Cloudflare ingress, the gateway MUST require an enabled, loopback-delivered tunnel and a successful `verifyCloudflareAccessAssertion` before upgrading `/v3/fed/ws` or serving `/v3/fed/pair/*`. Missing or invalid assertions fail closed with 403 on upgrade and the legacy concealed 404 on pairing. Unavailable or misconfigured verifiers return HTTP 503 and MUST NOT invalidate a cached Sign-In OAuth token. Apply the same checks to device sessions. `closeCloudflareConnections()` destroys pending and active Cloudflare carriers while preserving direct LAN and Tailscale sessions.
+
+Only genuine Cloudflare Access 401/403 token rejections invalidate a cached Sign-In OAuth token so the next attempt can refresh it. Service-token and mTLS 403 responses surface a credential refusal. Authentication, certificate and pin failures MUST NOT select legacy. A 404, 426 or missing subprotocol cannot authorize downgrade. While connected, the client refreshes OAuth access tokens in the background without interrupting PWF3 and warns before the grant expires. A grant requiring renewed sign-in closes the connection.
+
+### 11.3 Multi-hop graph protocol
+
+Each adjacent pair negotiates an independent pinned SIGMA-I session. This is trusted gateway forwarding. A gateway terminates its two sessions and can see the forwarded content. No end-to-end cryptographic session between nonadjacent peers is implied. The native routes below use Lane 2 request or Lane 3 subscription metadata and session-local IDs. They leave `HAS_ROUTE_HOP` clear.
+
+**Route admission.** A path is an ordered array of one to eight distinct instance IDs, starting at the requester and ending at the authenticated sender. Neither the receiver nor destination may occur in it. The receiver MUST authenticate the origin against the live reverse route through the sender, check the origin's enrolled role and authorization, and enforce the receiving session's grant. A gateway MUST select a live next hop outside the path, append itself and enforce the next session's grant. A ninth link is forbidden. A path is never proof of authority. Reject revoked identities with `ERR_PEER_REVOKED` and insufficient rights with `ERR_SCOPE_DENIED`. Failure of authentication, signatures or pin checks never selects a legacy route.
+
+**Forwarding.** Direct calls omit route metadata. Routed RPC_REQ and SUB_OPEN use key 5 `{1: destination, 2: path, 3: effectiveScopeMask, 4?: delegatedCaller}`. At ingress require a singleton path matching the authenticated requester. The first gateway verifies the pin, derives the caller namespace and intersects the claimed mask with both inbound and outbound grants and policy. Only an authorized transit gateway can append path entries or attest a delegated caller. Bind the reverse route for the client to the live ingress session, without publishing a client directory entry. Subsequent gateways verify the reverse path and narrow again against outbound grant and current origin policy. The owner intersects with its receiving grant and authorizes the original caller and target. Bind every subscription and data stream to that same authorization. Never substitute gateway identity or privileges. A forwarding gateway MUST NOT answer a remote query from its own inventory.
+
+Use the same method and typed params at every hop, including `collection.read`. Reject a missing destination on transit requests. Retire the pre-freeze `relay.collection.read` params 9/10. Allocate fresh link IDs, retain bounded reverse mappings, subtract elapsed monotonic time including queueing from the remaining budget, and forward errors, cancellation and closure. Reject exhausted budgets with `ERR_DEADLINE_EXCEEDED`. No generic native-to-legacy translator is permitted.
+
+Track eligible paths by owner and authenticated next-hop session. Select one preferred path at a time, discard stale profiles, grants and bindings on route change, and recheck before forwarding and before delivering late replies. Try a compatible alternative before dispatch or return `ERR_UPGRADE_REQUIRED` when no native next hop exists. Distinguish an offline peer (`ERR_PEER_OFFLINE`), unsupported negotiated profile (`ERR_PROFILE_UNSUPPORTED`) and interrupted link (`ERR_PEER_DISCONNECTED`). Recover in-flight mutations by receipt only.
+
+**Realtime streams.** Require `CORE_STREAM_RELAY` on each link for Lane 2 `relay.pty` (PTY scope) or `relay.tcp` (TCP scope). Require profiles 10 and 11 respectively. Use the route above and params `{1: link_stream_id}`. IDs in `0x40000000..0x7fffffff` are reserved for relays. The low bit is 1 for the connection initiator and 0 for the responder. Each gateway pairs the incoming ID with a fresh outgoing ID. The success map `{1: owner_link_stream_id}` returns the final ID through the chain. Limit each session to 64 relay bindings. The setup budget starts at 5000 ms.
+
+Bind the returned ID to §8.8 control, source and final gateway. Forward bytes unchanged, rewriting only the link stream ID. Await downstream credit before releasing inbound credit. PTY_RESET, TCP_CLOSE, scope loss or disconnect retires the binding and signals the surviving leg. Drop late frames. Rebind a live shell only through a fresh authorized snapshot. Resources likewise use independent hop credit, ACKs and aborts with the §8.7 barrier.
+
+### 11.4 Graph acceptance gate
+
+Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and paths from G2 to both owners. Exercise direct and redundant routes in both preference orders. Keep B busy with unrelated turns, Git changes and PTY output. While C watches A's transcript, has an attached PTY and awaits an accepted mutation whose response is withheld, switch preference to the indirect path and disconnect G2. Repeat during replay, grant narrowing and reconnect.
+
+- Trace IDs, path lengths, remaining budgets, effective grants, bytes by lane/owner and active subscription counts at both gateways and C before, during and after failure. Assert bounded forwarding, no loops, no duplicate owners or applied events and no stale-path delivery.
+- Preserve caller identity and grants without amplification. Require deterministic snapshot/resume or explicit stream interruption, a recoverable receipt and **exactly one owner effect**. Verify no leaked bindings after detach or backgrounding and zero unrequested transcript, Git or PTY bytes from B at C.
+- Through the gateway create a thread on A, attach a verified file, submit and recover a turn, answer an approval, inspect Git status and diff, test stale and valid squash preconditions, open/resize/detach/reattach a PTY and exercise queue, scheduling, todos, dependencies and previews. Use a contract client for screens still pending.
+
+### 11.5 Release gates
+
+**Tier 1 — before wire freeze and before default auto**
+
+1. Before changing callers, instrument method selection **and actual serialization**. Record direct/routed, carrier, profiles, inner method, bytes, fallback reason and outcome without content. Capture the baseline. A handshake alone proves only link setup.
+2. Drive production desktop sidebar → selected detail → queue, direct and via gateway. Demonstrate failure on the current envelope path, then require zero envelopes and parity with local fields, ordering, scope, pagination, permission and cancellation.
+3. Generate the §6.3 registry and §10 fixtures, verify independent TypeScript, Swift and Python results, reject pre-freeze peers in both directions and pass §11.4 including disconnect recovery.
+
+**Tier 2 — complete native cutover before default auto in 1.6.x**
+
+- Migrate every caller and handler in §8, including all §8.9 dispositions. Compare the inventory mechanically with the source registries. Test each operation direct, routed, mixed-version both ways, revoked, stale-route and reconnect. Verify owner-visible effects, duplicate IDs, oversized items, interrupted commit and uncertain receipt recovery.
+- Delete 100% of embedded legacy. A required build/boundary test MUST fail on `federation.envelope`, any legacy codec dependency, `backend.readThread` or other serialized legacy stream payload, serialized `blob_chunk` on Lane 5, the `legacy` capability flag or `FEDERATION_CAPABILITIES`, duplicate directory publication, `/v3/fed/lite` or a Lite-only method table. Check imports and generated registration plus decoded wire traces, including direct desktop links. Assert one directory path per peer and raw resource byte equality.
+- Re-run the graph gate after cutover. Measure whole-operation bytes, active subscriptions, peak retained memory and latency for cold opens, long turns, reconnect and concurrent PTY/file load. Verify §4 bounds and no starvation. Only then may `protocol_mode = "auto"` become the default.
+
+**1.7.0 — [PWR-767](https://linear.app/pwrdrvr/issue/PWR-767)** removes the standalone Federation v1/navigation v2 listener, old pairing aliases, codecs, capability lists, paging and proof engines, migration exchange, saved-state dependency and mode switch. Require zero unmapped operations and repeat graph and endpoint tests including headless Outpost and Cloudflare. Embedded removal is already mandatory in Tier 2.
+
+**Tier 3 — additive work.** Deliver mobile screens incrementally against the complete shared contract. Compression, derivative refinements, richer progress and future carriers can evolve independently of cutover.

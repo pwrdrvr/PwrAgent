@@ -213,7 +213,11 @@ export class CloudflareAccessOAuth {
    * Interactive sign-in: open the operator's browser at Access's authorization
    * endpoint and wait on 127.0.0.1 for the redirect.
    */
-  async signIn(endpoint: string, options: { lifetimeMs?: number } = {}): Promise<void> {
+  async signIn(endpoint: string, options: {
+    lifetimeMs?: number;
+    /** A new pairing must prove its code before replacing the profile's grant. */
+    stage?: (session: CloudflareAccessSession) => void;
+  } = {}): Promise<void> {
     if (this.signingIn) throw new Error("A Cloudflare sign-in is already waiting in your browser.");
     this.signingIn = true;
     this.cancelRequested = false;
@@ -283,14 +287,17 @@ export class CloudflareAccessOAuth {
           // need the browser again, which is not a usable gate.
           throw new Error("Cloudflare did not issue a refresh token. Check the application's Managed OAuth grant settings.");
         }
-        await this.deps.save({
+        if (this.cancelRequested) throw new CloudflareSignInCancelledError();
+        const session: CloudflareAccessSession = {
           version: 1, endpoint, clientId, redirectUri: listener.redirectUri,
           refreshToken: tokens.refreshToken, accessToken: tokens.accessToken,
           accessExpiresAt: tokens.expiresAt, signedInAt: this.now(),
           // A setup file states the lifetime; a later sign-in to the same
           // endpoint keeps the one it learned.
           signInLifetimeMs: options.lifetimeMs ?? reuse?.signInLifetimeMs,
-        });
+        };
+        if (options.stage) options.stage(session);
+        else await this.deps.save(session);
         this.deps.log?.("Cloudflare sign-in completed", { host });
       } finally {
         this.cancelSignIn = undefined;
@@ -341,8 +348,8 @@ export class CloudflareAccessOAuth {
    * and name the host a person will be sent to. The gateway's validation uses
    * this to prove clients will be offered sign-in, without signing anyone in.
    */
-  async probe(endpoint: string): Promise<string> {
-    const metadata = await this.fetchMetadata(new URL(resourceFor(endpoint)).hostname);
+  async probe(endpoint: string, signal?: AbortSignal): Promise<string> {
+    const metadata = await this.fetchMetadata(new URL(resourceFor(endpoint)).hostname, signal);
     return new URL(metadata.authorizationEndpoint).hostname;
   }
 
@@ -405,17 +412,21 @@ export class CloudflareAccessOAuth {
     return value;
   }
 
-  private async fetchMetadata(host: string): Promise<Metadata> {
+  private async fetchMetadata(host: string, signal?: AbortSignal): Promise<Metadata> {
     const failures: unknown[] = [];
-    const fetched = (error: unknown) => { failures.push(error); return undefined; };
-    let document = await this.getJson(`https://${host}/.well-known/oauth-authorization-server`).catch(fetched);
+    const fetchDocument = (url: string) => this.getJson(url, signal).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      failures.push(error);
+      return undefined;
+    });
+    let document = await fetchDocument(`https://${host}/.well-known/oauth-authorization-server`);
     if (!hasOAuthEndpoints(document)) {
-      const resource = await this.getJson(`https://${host}/.well-known/cloudflare-access-protected-resource/`).catch(fetched);
+      const resource = await fetchDocument(`https://${host}/.well-known/cloudflare-access-protected-resource/`);
       const server = Array.isArray((resource as { authorization_servers?: unknown })?.authorization_servers)
         ? (resource as { authorization_servers: unknown[] }).authorization_servers[0]
         : undefined;
       if (typeof server === "string" && trustedOAuthUrl(server, host)) {
-        document = await this.getJson(`${server.replace(/\/$/, "")}/.well-known/oauth-authorization-server`).catch(fetched);
+        document = await fetchDocument(`${server.replace(/\/$/, "")}/.well-known/oauth-authorization-server`);
       }
     }
     if (!hasOAuthEndpoints(document)) {
@@ -498,8 +509,8 @@ export class CloudflareAccessOAuth {
     });
   }
 
-  private async getJson(url: string): Promise<unknown> {
-    const response = await this.send(url, { method: "GET", headers: { Accept: "application/json" } });
+  private async getJson(url: string, signal?: AbortSignal): Promise<unknown> {
+    const response = await this.send(url, { method: "GET", headers: { Accept: "application/json" }, signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.body;
   }
@@ -510,9 +521,12 @@ export class CloudflareAccessOAuth {
     try {
       // No redirects: a bearer or refresh token must only go where discovery,
       // after its host check, said to send it.
-      response = await this.fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(20_000) });
+      const timeout = AbortSignal.timeout(20_000);
+      const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      response = await this.fetcher(url, { ...init, redirect: "error", signal });
       text = (await response.text()).slice(0, RESPONSE_LIMIT);
     } catch (error) {
+      init.signal?.throwIfAborted();
       // Kept as the cause so a failed lookup can still be told apart.
       const target = new URL(url);
       const cause = error instanceof Error ? error.cause as { code?: unknown } | undefined : undefined;
@@ -614,15 +628,18 @@ function page(title: string, detail: string): string {
 const SIGN_IN_TIMED_OUT = "Cloudflare sign-in timed out waiting for the browser. Try again, and sign in with an email "
   + "the gateway allows; one-time PIN works with any address.";
 
-async function listenForCallback(previousRedirect: string | undefined) {
+export async function listenForCallback(previousRedirect: string | undefined, registration?: { port: number; state: string }) {
   let settle: ((value: { code: string; returnedState: string }) => void) | undefined;
   let fail: ((error: Error) => void) | undefined;
   // A cancel can arrive while registration is still in flight, before the
   // wait exists; remember it so the wait rejects as soon as it starts.
   let cancelled = false;
   const server = http.createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (request.method !== "GET" || url.pathname !== CALLBACK_PATH) {
+    const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+    if (request.method !== "GET" || url?.pathname !== CALLBACK_PATH
+      || (registration && (request.headers.host !== `127.0.0.1:${port}`
+        || !request.url?.startsWith(CALLBACK_PATH + "?")
+        || url.searchParams.getAll("state").length !== 1 || url.searchParams.get("state") !== registration.state))) {
       response.writeHead(404).end();
       return;
     }
@@ -630,7 +647,20 @@ async function listenForCallback(previousRedirect: string | undefined) {
     const returnedState = url.searchParams.get("state") ?? "";
     const error = url.searchParams.get("error");
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-    if (code) {
+    if (registration) {
+      if (code && !error && url.searchParams.getAll("code").length === 1) {
+        response.end(page("Authorization received", "Return to PwrAgent to choose your domain."));
+        settle?.({ code, returnedState });
+      } else if (error === "invalid_scope") {
+        // A mismatched client registration can fail before consent. Never reflect the provider's description.
+        const detail = "Cloudflare rejected the permissions registered for this app. Use an API token instead.";
+        response.end(page("Cloudflare sign-in unavailable", detail));
+        fail?.(new Error(detail));
+      } else {
+        response.end(page("Authorization declined", "Return to PwrAgent to try again."));
+        fail?.(new Error("Cloudflare authorization was not granted."));
+      }
+    } else if (code) {
       response.end(page("Sign-in response received", "Return to PwrAgent to check the result. PwrAgent still needs to finish signing in and connect to your gateway."));
       settle?.({ code, returnedState });
     } else {
@@ -645,8 +675,9 @@ async function listenForCallback(previousRedirect: string | undefined) {
     server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
   });
   try {
-    await bind(previousPort);
+    await bind(registration?.port ?? previousPort);
   } catch (error) {
+    if (registration) throw new Error("Cloudflare authorization needs an available loopback port. Close other sign-in windows and try again.", { cause: error });
     if (!previousPort) throw error;
     await bind(0);
   }
@@ -660,7 +691,7 @@ async function listenForCallback(previousRedirect: string | undefined) {
         reject(new CloudflareSignInCancelledError());
         return;
       }
-      expire = () => reject(new Error(SIGN_IN_TIMED_OUT));
+      expire = () => reject(new Error(registration ? "Cloudflare account authorization timed out." : SIGN_IN_TIMED_OUT));
       timer = setTimeout(expire, timeoutMs);
       settle = (value) => { clearTimeout(timer); resolve(value); };
       fail = (error) => { clearTimeout(timer); reject(error); };

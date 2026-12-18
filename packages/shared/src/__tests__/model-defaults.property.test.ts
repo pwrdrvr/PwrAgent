@@ -89,3 +89,9 @@ describe("model defaults", () => {
     }), { numRuns: 500 });
   });
 });
+
+it("keeps Persistent opt-in even when it is first in the effort list", () => {
+  const model = { id: "astra", reasoningEfforts: ["persistent", "high"] };
+  expect(defaultReasoningEffort(undefined, model)).toBe("high");
+  expect(offeredReasoningEffort(undefined, model, ["persistent"])).toBe("persistent");
+});

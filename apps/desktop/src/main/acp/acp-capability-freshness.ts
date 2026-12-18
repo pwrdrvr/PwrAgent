@@ -36,9 +36,14 @@ export function shouldReprobeAcpCapabilities(
   cached: AcpInstalledAgentRecord | undefined,
   discoveredVersion: string | undefined,
   now: number,
-  options?: { force?: boolean; maxAgeMs?: number },
+  options?: { force?: boolean; maxAgeMs?: number; providerEnvRevision?: string },
 ): boolean {
   if (options?.force === true) {
+    return true;
+  }
+  // Saved environment rows changed since the probe: the catalog may describe
+  // another endpoint or account.
+  if (cached && cached.providerEnvRevision !== options?.providerEnvRevision) {
     return true;
   }
   // Never probed, or a probe that completed but yielded no capabilities. The
@@ -113,6 +118,24 @@ export function retainedManagedAntigravityCatalog(
   return models?.availableModels.length ? { schemaVersion: 1, status: "stale", models } : undefined;
 }
 
+/** A sparse reply can update the protocol or mode without replacing the last
+ * observed model selector, its selection, or its per-model reasoning data. */
+export function retainAntigravityModelCatalog(
+  capabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
+  catalog: AcpInstalledAgentRecord["runtimeCapabilities"],
+): AcpInstalledAgentRecord["runtimeCapabilities"] {
+  if (!capabilities || !catalog?.models) return capabilities;
+  const isModelOption = (option: { category?: string }) => option.category === "model" || option.category === "thought_level";
+  const configOptions = [
+    ...(capabilities.configOptions ?? []).filter(option => !isModelOption(option)),
+    ...(catalog.configOptions ?? []).filter(isModelOption),
+  ];
+  return { ...capabilities, models: catalog.models, configOptions: configOptions.length ? configOptions : undefined };
+}
+
+/** Never a real revision (those are hex digests), so a record holding it is always re-probed. */
+export const MIXED_PROVIDER_ENV_REVISION = "mixed";
+
 /**
  * The record update for capabilities learned from a live session rather than a
  * probe.
@@ -128,16 +151,28 @@ export function retainedManagedAntigravityCatalog(
  *
  * `lastDiscoveryError` is preserved for the same reason. It records what the
  * last probe did, and no session reply can answer for a probe.
+ *
+ * `launchEnvRevision` is the environment row revision the reporting process
+ * started with. A process started under other rows than the last probe (one
+ * still running after a Settings save) mixes its menus into that probe's
+ * record, so the record stops matching any revision and is probed again.
  */
 export function recordWithSessionRuntimeCapabilities(
   current: AcpInstalledAgentRecord,
   runtimeCapabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
   now: number,
+  reportedModelMenu = true,
+  launchEnvRevision?: string,
 ): AcpInstalledAgentRecord {
   return {
     ...current,
+    providerEnvRevision: launchEnvRevision === current.providerEnvRevision
+      ? current.providerEnvRevision
+      : MIXED_PROVIDER_ENV_REVISION,
     runtimeCapabilities: current.registryId === "antigravity"
-      ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+      ? reportedModelMenu
+        ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+        : retainAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
       : runtimeCapabilities,
     updatedAt: Math.max(current.updatedAt, now),
   };
@@ -160,7 +195,15 @@ export function withAntigravityModelCatalog(
       currentModelId: modelOption.currentValue,
       availableModels: modelOption.values.map((model) => {
         const isCurrent = model.value === modelOption.currentValue;
-        const details = { ...known.get(model.value), ...reported.get(model.value) };
+        const cached = known.get(model.value);
+        const details = { ...cached, ...reported.get(model.value) };
+        // The client carries its initial effort metadata across replies.
+        // A newer probe owns those fields until the session selects the ID.
+        if (!isCurrent && cached && (cached.reasoningEfforts !== undefined || cached.supportsReasoning === false)) {
+          details.reasoningEfforts = cached.reasoningEfforts;
+          details.defaultReasoningEffort = cached.defaultReasoningEffort;
+          details.supportsReasoning = cached.supportsReasoning;
+        }
         return {
           ...details,
           id: model.value,

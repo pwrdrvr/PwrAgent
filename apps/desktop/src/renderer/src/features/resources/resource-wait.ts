@@ -49,18 +49,22 @@ export type ResourceWaitSummary = {
 /**
  * Why a queued request has not started. The head is granted once it fits.
  * Under `fifo` nothing else is; under `backfill` a later request that fits
- * starts early only if it cannot delay the head (owner-core
- * `promoteQueue`).
+ * starts early only if it delays the head by no more than the head's
+ * remaining wait (owner-core `promoteQueue`).
  *
  * - `capacity`: the head needs more than is free.
  * - `order`: an earlier request goes first. `fitsNow` marks a request that
  *   would fit in the free capacity: under `fifo`, order alone holds it;
- *   under `backfill`, starting it could delay the head.
- * - `pending`: the head fits; the authority has not granted it yet, or a
- *   recovery holds the whole resource.
+ *   under `backfill`, starting it would delay the head too long.
+ * - `pending`: the head fits; the authority has not granted it yet.
+ * - `recovery`: a managed job outlived its hold and awaits verified cleanup;
+ *   nothing starts until an operator verifies it.
+ * - `managed`: a later request fits, but the head can start only once
+ *   managed jobs end and their cleanup is verified. With no deadline to
+ *   measure a delay against, nothing starts beside the head.
  */
 export type QueueEntryHold = {
-  reason: "capacity" | "order" | "pending";
+  reason: "capacity" | "order" | "pending" | "recovery" | "managed";
   needs: number;
   free: number;
   fitsNow: boolean;
@@ -73,14 +77,34 @@ export function freeCapacity(resource: Pick<ResourceDomain, "sharing" | "allocat
 }
 
 export function queueEntryHold(
-  resource: Pick<ResourceDomain, "sharing" | "allocations" | "policy">,
+  resource: Pick<ResourceDomain, "sharing" | "allocations" | "policy" | "queue">,
   entry: Pick<ResourceQueueEntry, "position" | "units">,
 ): QueueEntryHold {
   const needs = resource.sharing.mode === "counted" ? entry.units ?? 1 : 1;
   const free = freeCapacity(resource);
   const fitsNow = needs <= free;
-  const reason = entry.position > 1 ? "order" : fitsNow ? "pending" : "capacity";
-  return { reason, needs, free, fitsNow, queueOrder: queueOrderOf(resource) };
+  const queueOrder = queueOrderOf(resource);
+  const hold = (reason: QueueEntryHold["reason"]): QueueEntryHold => ({ reason, needs, free, fitsNow, queueOrder });
+  if (resource.allocations.some((allocation) => allocation.state === "recovery_required")) return hold("recovery");
+  if (entry.position === 1) return hold(fitsNow ? "pending" : "capacity");
+  if (fitsNow && queueOrder === "backfill" && resource.sharing.mode === "counted" && !headCanStartByDeadline(resource)) {
+    return hold("managed");
+  }
+  return hold("order");
+}
+
+/**
+ * Whether the head could start once plain holds reach their deadlines. A
+ * managed job's hold returns its units only after verified cleanup, so the
+ * scheduler counts no deadline for it (owner-core `promoteQueue`).
+ */
+function headCanStartByDeadline(resource: Pick<ResourceDomain, "sharing" | "allocations" | "queue">): boolean {
+  const head = resource.queue.find((entry) => entry.position === 1);
+  if (!head) return true;
+  const returning = resource.allocations
+    .filter((allocation) => allocation.state === "granted")
+    .reduce((sum, allocation) => sum + (allocation.units ?? 1), 0);
+  return freeCapacity(resource) + returning >= (head.units ?? 1);
 }
 
 /** One sentence on a queued request's hold, in the resource's unit. */
@@ -91,9 +115,13 @@ export function describeQueueEntryHold(hold: QueueEntryHold, position: number, u
       return `Needs ${units(hold.needs)}, ${hold.free} free. Starts when ${hold.needs - hold.free} more ${hold.needs - hold.free === 1 ? "frees" : "free"} up.`;
     case "pending":
       return `Fits in the ${hold.free} free. Waiting for the authority to grant it.`;
+    case "recovery":
+      return "A managed job outlived its hold. Nothing starts until an operator verifies its cleanup.";
+    case "managed":
+      return `Fits now (${hold.needs} of ${hold.free} free), but #1 waits for managed jobs to end and their cleanup to be verified, so nothing starts beside it until then.`;
     case "order":
       if (hold.fitsNow && hold.queueOrder === "backfill") {
-        return `Fits now (${hold.needs} of ${hold.free} free), but would still be running when #1 can start. It starts early only if it can't delay #1.`;
+        return `Fits now (${hold.needs} of ${hold.free} free), but would hold #1 back too long. It starts early only if it delays #1 by no more than #1 already has left to wait, and never past the time #1 has waited as long as its own hold.`;
       }
       return hold.fitsNow
         ? `Would fit now (${hold.needs} of ${hold.free} free), but waits for ${position === 2 ? "#1" : `#1 to #${position - 1}`}: first in, first out.`

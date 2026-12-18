@@ -1,14 +1,25 @@
 import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
+import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
+import {
+  assertNever,
+  codexToolResultImageParts,
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
-  pwrSnapToolImageParts,
+  normalizeRenderableDynamicToolImageUrl,
+  normalizeSafeToolImageUrl,
+  parseTranscriptImageUrl,
+  TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
 import {
   extractInlineMarkdownDestination,
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
@@ -18,11 +29,12 @@ import type {
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
   AppServerThreadMessagePart,
+  AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,8 +42,25 @@ import { resolveActiveProfilePath, resolvePwragentRoot } from "./profile";
 import type { PwrSnapMediaRead } from "./mcp-connections/pwrsnap-media-links";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { existingThreadAssetAlias, isThreadAssetPath, storeThreadAsset, type ThreadAssetOwner } from "./app-server/thread-assets";
+import { createCachedImageDimensionReader, type ImageDimensionReader, type ImageDimensions } from "./image-dimensions";
+import {
+  checkHostFilePathSafety,
+  isAllowedPwrAgentProfileImagePath,
+  isNetworkUncPrefix,
+  isWslUncPrefix,
+  openSafeRegularFile,
+  readSafeRegularFileBounded,
+  readSafeRegularFilePrefix,
+  resolveCanonicalPwragentRoots,
+  SafeFileReadError,
+} from "./host-path-safety";
+import {
+  isValidImageContentForMimeType,
+  RASTER_HEADER_PROBE_BYTES,
+  SVG_HEADER_PROBE_BYTES,
+} from "./image-content-validation";
 
-export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
+export { TRANSCRIPT_IMAGE_PROTOCOL_SCHEME };
 
 const IMAGE_MIME_TYPES = new Map<string, string>([
   [".avif", "image/avif"],
@@ -43,6 +72,9 @@ const IMAGE_MIME_TYPES = new Map<string, string>([
   [".svg", "image/svg+xml"],
   [".webp", "image/webp"],
 ]);
+
+const ALLOWED_FEDERATED_IMAGE_MIME_TYPES = new Set<string>(IMAGE_MIME_TYPES.values());
+const MAX_FEDERATED_IMAGE_BASE64_CHARS = Math.ceil(MAX_TRANSCRIPT_IMAGE_BYTES / 3) * 4 + 64;
 
 const DATA_IMAGE_EXTENSIONS = new Map<string, string>([
   ["image/avif", "avif"],
@@ -119,6 +151,11 @@ export type TranscriptImageMaterializationOptions = {
   includeTemporaryImageRoots?: boolean;
   /** Lazily resolves approved roots only when the transcript contains a Markdown image link. */
   resolveApprovedLocalImageRoots?: () => Promise<readonly string[]>;
+  /**
+   * The thread's working directory. A relative Markdown image link such as
+   * `[graph](target/burst.svg)` resolves against it, as relative file links do.
+   */
+  resolveRelativeImageLinkBase?: () => Promise<string | undefined>;
 };
 
 export type TranscriptImageMaterializerDependencies = {
@@ -152,6 +189,11 @@ export type TranscriptImageMaterializerDependencies = {
     options?: TranscriptImageProtocolOptions,
   ) => Promise<TranscriptImageFileResolution>;
   writeFile: (filePath: string, data: Buffer) => Promise<unknown>;
+  /**
+   * The pixel size of an image file in this thread's own storage, from its
+   * header. Renderers reserve the frame with it before the bytes load.
+   */
+  readImageDimensions?: ImageDimensionReader;
 };
 
 export type TranscriptImageFileResolution =
@@ -176,7 +218,11 @@ type MaterializedMarkdownLinkedImage = {
   url: string;
 };
 
-type ApprovedLocalImageRootResolver = () => Promise<readonly string[]>;
+type ApprovedLocalImageRootResolver = {
+  (): Promise<readonly string[]>;
+  /** The directory a relative Markdown image link resolves against. */
+  relativeLinkBase: () => Promise<string | undefined>;
+};
 
 function threadImagesSegment(backend: AppServerBackendKind, threadId: string): string {
   return path.join(
@@ -221,6 +267,7 @@ const defaultMaterializerDependencies: TranscriptImageMaterializerDependencies =
   mkdir,
   resolveLocalImageLink: resolveTranscriptImageFile,
   writeFile: writeCachedTranscriptImage,
+  readImageDimensions: createCachedImageDimensionReader(),
 };
 
 // Shared by history appends, store instances, and renderer materialization.
@@ -368,9 +415,17 @@ async function retainLegacyThreadImage(sourcePath: string, owner: ThreadAssetOwn
   if (alias) return alias;
   const resolved = await resolveTranscriptImageFile(sourcePath);
   if (!resolved.ok) return undefined;
-  const info = await stat(resolved.path);
-  if (info.size === 0 || info.size > MAX_TRANSCRIPT_IMAGE_BYTES) return undefined;
-  return await storeThreadAsset(owner, await readFile(resolved.path), path.basename(sourcePath), resolved.path);
+  let bytes: Buffer;
+  try {
+    ({ bytes } = await readSafeRegularFileBounded(resolved.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
+  } catch {
+    return undefined;
+  }
+  if (!isValidImageContentForMimeType(bytes, resolved.mimeType)) return undefined;
+  return await storeThreadAsset(owner, bytes, path.basename(sourcePath), resolved.path);
 }
 
 /** One read is one thread, so every missed image shares one profile scan. */
@@ -416,7 +471,8 @@ function createApprovedLocalImageRootResolver(
   options: TranscriptImageMaterializationOptions,
 ): ApprovedLocalImageRootResolver {
   let roots: Promise<readonly string[]> | undefined;
-  return async () => {
+  let relativeLinkBase: Promise<string | undefined> | undefined;
+  const resolver = async () => {
     if (!roots) {
       roots = (async () => {
         const configuredRoots = options.approvedLocalImageRoots
@@ -437,6 +493,15 @@ function createApprovedLocalImageRootResolver(
     }
     return await roots;
   };
+  return Object.assign(resolver, {
+    relativeLinkBase: async () => {
+      relativeLinkBase ??= (async () => {
+        const base = await options.resolveRelativeImageLinkBase?.().catch(() => undefined);
+        return base && path.isAbsolute(base) ? base : undefined;
+      })();
+      return await relativeLinkBase;
+    },
+  });
 }
 
 export function toTranscriptImageProtocolUrl(src: string): string {
@@ -463,18 +528,627 @@ export function rewriteFederatedTranscriptImageUrlForRenderer(
   url: string,
   instanceId: FederationInstanceId,
 ): string {
-  return isFederationOwnerImageUrl(url)
+  return isLocalTranscriptImageUrl(url)
     ? toFederatedTranscriptImageProtocolUrl(instanceId, url)
     : url;
+}
+
+/**
+ * Validates and scopes a peer-supplied image URL to `sourceInstanceId`.
+ * Owner-local `pwragent-image://file/...` URLs are rewritten to
+ * `pwragent-image://federation/<sourceInstanceId>/...`; cross-peer
+ * federation URLs, malformed/obfuscated protocol URLs, and `file:` URLs
+ * return `undefined` so every federated ingress path drops them uniformly.
+ */
+export function sanitizeFederatedTranscriptImageUrlForRenderer(
+  url: unknown,
+  sourceInstanceId: FederationInstanceId,
+): string | undefined {
+  if (typeof url !== "string" || !url.trim()) {
+    return undefined;
+  }
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      return toFederatedTranscriptImageProtocolUrl(sourceInstanceId, url);
+    case "federated":
+      return parsed.ownerImage && parsed.instanceId === sourceInstanceId
+        ? url
+        : undefined;
+    case "malformed-protocol":
+    case "file":
+    case "blob":
+      return undefined;
+    case "inline-data":
+      return DATA_IMAGE_EXTENSIONS.has(parsed.mimeType) ? url : undefined;
+    case "remote-http":
+      return url;
+    case "other":
+      return isPwrSnapResourceUri(url) ? url : undefined;
+    default:
+      return assertNever(parsed, "sanitizeFederatedTranscriptImageUrlForRenderer");
+  }
+}
+
+/**
+ * Sanitizes peer-supplied queued turn `input` items (`readQueuedTurn`), scoping
+ * `type: "image"` URLs to `sourceInstanceId` and dropping unsafe/cross-peer/
+ * obfuscated/non-string image URLs (and `localImage` paths disguised as protocol
+ * or `file:` URLs).
+ */
+export function sanitizeFederatedTurnInputItems(
+  input: readonly AppServerTurnInputItem[],
+  sourceInstanceId: FederationInstanceId,
+): AppServerTurnInputItem[] {
+  const sanitized: AppServerTurnInputItem[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    if (item.type === "image") {
+      const safeUrl = sanitizeFederatedTranscriptImageUrlForRenderer(item.url, sourceInstanceId);
+      if (!safeUrl) {
+        continue;
+      }
+      sanitized.push(safeUrl === item.url ? item : { ...item, url: safeUrl });
+      continue;
+    }
+    if (item.type === "localImage") {
+      if (typeof item.path !== "string" || !item.path.trim()) {
+        continue;
+      }
+      const parsedPath = parseTranscriptImageUrl(item.path);
+      if (
+        parsedPath.kind === "local-file"
+        || parsedPath.kind === "federated"
+        || parsedPath.kind === "malformed-protocol"
+        || parsedPath.kind === "file"
+      ) {
+        continue;
+      }
+    }
+    sanitized.push(item);
+  }
+  return sanitized;
+}
+
+export type AppServerThreadImagePartSanitizePolicy =
+  | "literal_image"
+  | "federated_image_url"
+  | "non_empty_string"
+  | "positive_finite_number";
+
+/**
+ * Exhaustive ingress sanitization policy for every `AppServerThreadImagePart`
+ * field. Adding a new field to `AppServerThreadImagePart` fails typecheck
+ * until its federated sanitization rule is declared here.
+ */
+export const APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY = {
+  type: "literal_image",
+  url: "federated_image_url",
+  alt: "non_empty_string",
+  sourceUrl: "non_empty_string",
+  unavailableReason: "non_empty_string",
+  width: "positive_finite_number",
+  height: "positive_finite_number",
+} as const satisfies Record<
+  keyof AppServerThreadImagePart,
+  AppServerThreadImagePartSanitizePolicy
+>;
+
+const IMAGE_PART_SANITIZE_ENTRIES = Object.entries(
+  APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY,
+) as Array<[keyof AppServerThreadImagePart, AppServerThreadImagePartSanitizePolicy]>;
+
+function sanitizeFederatedImagePart(
+  candidate: unknown,
+  sourceInstanceId: FederationInstanceId,
+): AppServerThreadImagePart | undefined {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return undefined;
+  }
+  const part = candidate as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const [key, policy] of IMAGE_PART_SANITIZE_ENTRIES) {
+    const rawValue = Object.hasOwn(part, key) ? part[key] : undefined;
+    switch (policy) {
+      case "literal_image":
+        if (rawValue !== "image") {
+          return undefined;
+        }
+        result[key] = "image";
+        break;
+      case "federated_image_url": {
+        if (typeof rawValue !== "string") {
+          return undefined;
+        }
+        const safeUrl = sanitizeFederatedTranscriptImageUrlForRenderer(
+          rawValue,
+          sourceInstanceId,
+        );
+        if (!safeUrl) {
+          return undefined;
+        }
+        result[key] = safeUrl;
+        break;
+      }
+      case "non_empty_string":
+        if (typeof rawValue === "string" && rawValue) {
+          result[key] = rawValue;
+        }
+        break;
+      case "positive_finite_number":
+        if (typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue > 0) {
+          result[key] = rawValue;
+        }
+        break;
+      default:
+        assertNever(policy, "sanitizeFederatedImagePart");
+    }
+  }
+  return result as AppServerThreadImagePart;
+}
+
+/**
+ * Validates peer-supplied `rendererImageParts` and scopes every protocol image
+ * URL to `sourceInstanceId`. Unrewritten owner-local URLs are scoped to the
+ * sending peer; cross-peer, raw `file://`, unknown protocol hosts, and
+ * malformed entries are dropped. Preserves an explicit `[]` so blocked local
+ * image items keep suppressing raw fallback URLs.
+ */
+export function sanitizeFederatedRendererImageParts(
+  value: unknown,
+  sourceInstanceId: FederationInstanceId,
+): AppServerThreadImagePart[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const sanitized: AppServerThreadImagePart[] = [];
+  for (const candidate of value) {
+    const part = sanitizeFederatedImagePart(candidate, sourceInstanceId);
+    if (part) {
+      sanitized.push(part);
+    }
+  }
+  const droppedCount = value.length - sanitized.length;
+  if (droppedCount > 0) {
+    mainBoundaryTripwire.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "sanitized-entries-dropped",
+      count: droppedCount,
+    });
+  }
+  return sanitized;
+}
+
+const FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES = new Set([
+  "image",
+  "inputimage",
+  "imageurl",
+]);
+
+function sanitizeFederatedImageContentArray(
+  entries: readonly unknown[],
+  sourceInstanceId: FederationInstanceId,
+): { changed: boolean; items: unknown[] } {
+  let changed = false;
+  const sanitized: unknown[] = [];
+  for (const part of entries) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) {
+      sanitized.push(part);
+      continue;
+    }
+    const record = part as Record<string, unknown>;
+    const normalizedType = typeof record.type === "string"
+      ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+      : undefined;
+    if (!normalizedType || !FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES.has(normalizedType)) {
+      sanitized.push(part);
+      continue;
+    }
+    const hasUrl = typeof record.url === "string";
+    const hasSnakeImageUrl = typeof record.image_url === "string";
+    const hasCamelImageUrl = typeof record.imageUrl === "string";
+    if (!hasUrl && !hasSnakeImageUrl && !hasCamelImageUrl) {
+      sanitized.push(part);
+      continue;
+    }
+    const nextUrl = hasUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.url as string, sourceInstanceId)
+      : undefined;
+    const nextSnakeImageUrl = hasSnakeImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.image_url as string, sourceInstanceId)
+      : undefined;
+    const nextCamelImageUrl = hasCamelImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.imageUrl as string, sourceInstanceId)
+      : undefined;
+    if (
+      (hasUrl && !nextUrl)
+      || (hasSnakeImageUrl && !nextSnakeImageUrl)
+      || (hasCamelImageUrl && !nextCamelImageUrl)
+    ) {
+      changed = true;
+      continue;
+    }
+    if (
+      (hasUrl && nextUrl !== record.url)
+      || (hasSnakeImageUrl && nextSnakeImageUrl !== record.image_url)
+      || (hasCamelImageUrl && nextCamelImageUrl !== record.imageUrl)
+    ) {
+      changed = true;
+      sanitized.push({
+        ...record,
+        ...(hasUrl ? { url: nextUrl } : {}),
+        ...(hasSnakeImageUrl ? { image_url: nextSnakeImageUrl } : {}),
+        ...(hasCamelImageUrl ? { imageUrl: nextCamelImageUrl } : {}),
+      });
+    } else {
+      sanitized.push(part);
+    }
+  }
+  return { changed, items: sanitized };
+}
+
+/**
+ * Sanitizes peer-supplied image URLs embedded inside live `item/started` and
+ * `item/completed` notification payloads (`item.content`, `item.contentItems`,
+ * `item.content_items`, and `item.images`), enforcing the same `sourceInstanceId`
+ * scoping and unsafe-scheme rejection as `rendererImageParts` and hydrated
+ * `readThread` replays.
+ */
+export function sanitizeFederatedNotificationImageContent(
+  notification: AgentEvent["notification"],
+  sourceInstanceId: FederationInstanceId,
+): AgentEvent["notification"] {
+  if (
+    notification.method !== "item/started"
+    && notification.method !== "item/completed"
+  ) {
+    return notification;
+  }
+  const params = notification.params as Record<string, unknown> | null | undefined;
+  if (!params || typeof params !== "object") {
+    return notification;
+  }
+  const itemValue = params.item;
+  if (!itemValue || typeof itemValue !== "object" || Array.isArray(itemValue)) {
+    return notification;
+  }
+  const item = itemValue as Record<string, unknown>;
+  let itemChanged = false;
+  let nextContent: unknown[] | undefined;
+  if (Array.isArray(item.content)) {
+    const result = sanitizeFederatedImageContentArray(item.content, sourceInstanceId);
+    if (result.changed) {
+      nextContent = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextContentItems: unknown[] | undefined;
+  if (Array.isArray(item.contentItems)) {
+    const result = sanitizeFederatedImageContentArray(item.contentItems, sourceInstanceId);
+    if (result.changed) {
+      nextContentItems = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextSnakeContentItems: unknown[] | undefined;
+  if (Array.isArray(item.content_items)) {
+    const result = sanitizeFederatedImageContentArray(item.content_items, sourceInstanceId);
+    if (result.changed) {
+      nextSnakeContentItems = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextImages: AppServerThreadImagePart[] | undefined;
+  if (Array.isArray(item.images)) {
+    const sanitizedImages = sanitizeFederatedRendererImageParts(item.images, sourceInstanceId) ?? [];
+    if (item.images.length > 0 || sanitizedImages.length > 0) {
+      nextImages = sanitizedImages;
+      itemChanged = true;
+    }
+  }
+  if (!itemChanged) {
+    return notification;
+  }
+  return {
+    ...notification,
+    params: {
+      ...params,
+      item: {
+        ...item,
+        ...(nextContent !== undefined ? { content: nextContent } : {}),
+        ...(nextContentItems !== undefined ? { contentItems: nextContentItems } : {}),
+        ...(nextSnakeContentItems !== undefined ? { content_items: nextSnakeContentItems } : {}),
+        ...(nextImages !== undefined ? { images: nextImages } : {}),
+      },
+    },
+  } as AgentEvent["notification"];
+}
+
+function classifyFederatedImagePartUrl(
+  url: string,
+): "protocol-url" | "embedded-image" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "federated":
+    case "malformed-protocol":
+      return "protocol-url";
+    case "inline-data":
+    case "remote-http":
+      return "embedded-image";
+    case "file":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "classifyFederatedImagePartUrl");
+  }
+}
+
+function normalizeFederatedToolImageUrl(value: string): string | undefined {
+  return normalizeSafeToolImageUrl(value, {
+    allowFile: true,
+    allowProtocol: "all",
+    allowPwrSnap: true,
+  });
+}
+
+function markdownContainsTranscriptImageProtocolDestination(text: string): boolean {
+  // Fast bailout: prose without the protocol scheme or CommonMark link/image
+  // syntax never needs Markdown AST parsing.
+  if (!text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`)) {
+    return false;
+  }
+  if (!text.includes("](") && !text.includes("]:") && !text.includes("<")) {
+    return false;
+  }
+  const tree = fromMarkdown(text) as unknown as MdastLikeNode;
+  const definitions = new Map<string, string>();
+  const collectDefinitions = (node: MdastLikeNode): void => {
+    if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        collectDefinitions(child);
+      }
+    }
+  };
+  collectDefinitions(tree);
+
+  let found = false;
+  const walk = (node: MdastLikeNode): void => {
+    if (found) return;
+    if (node.type === "image" || node.type === "link") {
+      const destination = typeof node.url === "string" ? node.url : "";
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    } else if (node.type === "imageReference" || node.type === "linkReference") {
+      const destination = typeof node.identifier === "string"
+        ? definitions.get(node.identifier.toLowerCase())
+        : undefined;
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  walk(tree);
+  return found;
+}
+
+/**
+ * Flags incoming federated `item/completed` events whose payload carries
+ * owner-materializable images (`imageView`, `imageGeneration`, `pwragent-image://`
+ * protocol references, or embedded renderable image parts) yet arrived with
+ * `rendererImageParts === undefined`.
+ *
+ * Explicit `rendererImageParts: []` (e.g. blocked local image views) and plain
+ * markdown text referencing unmaterialized local paths or mentioning the
+ * protocol scheme in prose/code stay silent.
+ */
+export function observeFederatedCompletedItemRendererImageParts(
+  event: AgentEvent,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  if (
+    event.federationTarget?.scope !== "remote"
+    || event.notification.method !== "item/completed"
+    || event.rendererImageParts !== undefined
+  ) {
+    return;
+  }
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return;
+  }
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== "string") {
+    return;
+  }
+
+  let detailCode: "image-view" | "image-generation" | "protocol-url" | "embedded-image" | undefined;
+  if (event.backend === "codex" && record.type === "imageView") {
+    detailCode = "image-view";
+  } else if (event.backend === "codex" && record.type === "imageGeneration") {
+    detailCode = "image-generation";
+  } else {
+    const isMessage = record.type === "agentMessage"
+      && (typeof record.text === "string" || Array.isArray(record.content));
+    if (
+      isMessage
+      && typeof record.text === "string"
+      && markdownContainsTranscriptImageProtocolDestination(record.text)
+    ) {
+      detailCode = "protocol-url";
+    }
+    if (!detailCode) {
+      const candidateParts = [
+        ...(isMessage ? readCompletedItemImageParts(record.content) : []),
+        ...codexToolResultImageParts(record, {
+          normalizeDynamicImageUrl: normalizeFederatedToolImageUrl,
+        }),
+        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeFederatedToolImageUrl)),
+      ];
+      for (const part of candidateParts) {
+        const classified = classifyFederatedImagePartUrl(part.url);
+        if (classified === "protocol-url") {
+          detailCode = "protocol-url";
+          break;
+        }
+        if (classified === "embedded-image") {
+          detailCode = "embedded-image";
+        }
+      }
+    }
+  }
+
+  if (detailCode) {
+    registry.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode,
+    });
+  }
+}
+
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Coalesces concurrent Federation image RPCs and retains a bounded byte/entry
+ * LRU of validated immutable image payloads so protocol `<img>` loads,
+ * immediate alpha probes, and Copy Image share a single transfer.
+ */
+export function createCachedFederatedImageResolver(
+  resolveFederatedImage: NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]>,
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]> {
+  const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES);
+  const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES);
+  const cache = new Map<string, { response: FederatedTranscriptImageResponse; bytes: number }>();
+  const inFlight = new Map<string, Promise<FederatedTranscriptImageResponse>>();
+  let totalBytes = 0;
+
+  return async (request) => {
+    const key = `${request.instanceId}\u0000${request.url}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit.response;
+    }
+    const existing = inFlight.get(key);
+    if (existing) {
+      return await existing;
+    }
+    const pending = (async () => {
+      const response = await resolveFederatedImage(request);
+      const decoded = decodeFederatedTranscriptImageResponse(response);
+      if (decoded && decoded.bytes.byteLength <= maxBytes) {
+        const canonical: FederatedTranscriptImageResponse = {
+          dataBase64: decoded.bytes.toString("base64"),
+          mimeType: decoded.mimeType,
+        };
+        const previous = cache.get(key);
+        if (previous) {
+          totalBytes -= previous.bytes;
+          cache.delete(key);
+        }
+        while (cache.size >= maxEntries || totalBytes + decoded.bytes.byteLength > maxBytes) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldest = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          if (oldest) totalBytes -= oldest.bytes;
+        }
+        cache.set(key, { response: canonical, bytes: decoded.bytes.byteLength });
+        totalBytes += decoded.bytes.byteLength;
+        return canonical;
+      }
+      return response;
+    })();
+    inFlight.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (inFlight.get(key) === pending) {
+        inFlight.delete(key);
+      }
+    }
+  };
 }
 
 export function rewriteFederatedTranscriptImageUrlsForRenderer(
   response: AppServerReadThreadResponse,
   instanceId: FederationInstanceId,
 ): AppServerReadThreadResponse {
-  return rewriteTranscriptImageUrls(response, (url) =>
-    rewriteFederatedTranscriptImageUrlForRenderer(url, instanceId),
-  );
+  const sanitizeMessage = <T extends AppServerThreadMessage>(message: T): T => {
+    if (!message.parts?.some((part) => part?.type === "image")) {
+      return message;
+    }
+    const parts: AppServerThreadMessagePart[] = [];
+    for (const part of message.parts) {
+      if (!part || part.type !== "image") {
+        if (part) {
+          parts.push(part);
+        }
+        continue;
+      }
+      const sanitizedPart = sanitizeFederatedImagePart(part, instanceId);
+      if (sanitizedPart) {
+        parts.push(sanitizedPart);
+      }
+    }
+    return { ...message, parts };
+  };
+
+  return {
+    ...response,
+    replay: {
+      ...response.replay,
+      entries: response.replay.entries.map((entry) => {
+        if (entry.type === "activity") {
+          let entryChanged = false;
+          const details = entry.details.map((detail) => {
+            if (!detail.images?.length) {
+              return detail;
+            }
+            const images: AppServerThreadImagePart[] = [];
+            for (const image of detail.images) {
+              const sanitizedPart = sanitizeFederatedImagePart(image, instanceId);
+              if (sanitizedPart) {
+                images.push(sanitizedPart);
+              }
+            }
+            entryChanged = true;
+            return { ...detail, images };
+          });
+          return entryChanged ? { ...entry, details } : entry;
+        }
+        if (entry.type !== "message") {
+          return entry;
+        }
+        return sanitizeMessage(entry);
+      }),
+      messages: response.replay.messages.map((message) => sanitizeMessage(message)),
+    },
+  };
 }
 
 export async function materializeTranscriptImageUrlsForRenderer(
@@ -482,7 +1156,17 @@ export async function materializeTranscriptImageUrlsForRenderer(
   dependencies: Partial<TranscriptImageMaterializerDependencies> = {},
   options: TranscriptImageMaterializationOptions = {},
 ): Promise<AppServerReadThreadResponse> {
-  const deps = withMemoizedSiblingRoots({ ...defaultMaterializerDependencies, ...dependencies });
+  const mergedDeps = { ...defaultMaterializerDependencies, ...dependencies };
+  const rootCache = createTranscriptImageRootCache();
+  const deps = withMemoizedSiblingRoots(
+    mergedDeps.resolveLocalImageLink === resolveTranscriptImageFile
+      ? {
+          ...mergedDeps,
+          resolveLocalImageLink: (sourcePath, resolveOptions) =>
+            resolveTranscriptImageFile(sourcePath, resolveOptions, rootCache),
+        }
+      : mergedDeps,
+  );
   const resolveApprovedLocalImageRoots = createApprovedLocalImageRootResolver(options);
   const materializedFileWrites = new Map<string, Promise<void>>();
   const pwrSnapImages: PwrSnapImageMaterializations = new Map();
@@ -495,7 +1179,7 @@ export async function materializeTranscriptImageUrlsForRenderer(
     Promise<MaterializedMarkdownLinkedImage | undefined>
   >();
 
-  return {
+  const materialized: AppServerReadThreadResponse = {
     ...response,
     replay: {
       ...response.replay,
@@ -529,6 +1213,87 @@ export async function materializeTranscriptImageUrlsForRenderer(
       ),
     },
   };
+  return await withOwnedImageDimensions(materialized, deps);
+}
+
+/**
+ * Adds each owned image's pixel size, so a renderer can reserve its frame
+ * before the bytes arrive. Only files in this thread's own image storage are
+ * read: the cache copies every materialized image there, and nothing outside
+ * it is opened.
+ */
+async function withOwnedImageDimensions(
+  response: AppServerReadThreadResponse,
+  deps: TranscriptImageMaterializerDependencies,
+): Promise<AppServerReadThreadResponse> {
+  const readDimensions = deps.readImageDimensions;
+  if (!readDimensions) return response;
+  const owner = { backend: response.backend, threadId: response.threadId };
+  const imageRoot = deps.resolveRoot(owner);
+  // A reply appears in both `entries` and `messages`: one read per URL.
+  const dimensionsByUrl = new Map<string, Promise<ImageDimensions | undefined>>();
+  const dimensionsFor = (url: string): Promise<ImageDimensions | undefined> => {
+    let pending = dimensionsByUrl.get(url);
+    if (!pending) {
+      let filePath: string | undefined;
+      try {
+        filePath = decodeTranscriptImageProtocolRequest(url);
+      } catch {
+        filePath = undefined;
+      }
+      pending = filePath && (isPathInsideRoot(filePath, imageRoot) || isThreadAssetPath(filePath, owner))
+        ? readDimensions(filePath).catch(() => undefined)
+        : Promise.resolve(undefined);
+      dimensionsByUrl.set(url, pending);
+    }
+    return pending;
+  };
+  const sized = async (image: AppServerThreadImagePart): Promise<AppServerThreadImagePart> => {
+    if (image.width !== undefined || image.unavailableReason) return image;
+    const dimensions = await dimensionsFor(image.url);
+    return dimensions ? { ...image, width: dimensions.width, height: dimensions.height } : image;
+  };
+  const sizedParts = async <T extends AppServerThreadMessage>(message: T): Promise<T> =>
+    message.parts?.some((part) => part.type === "image")
+      ? {
+          ...message,
+          parts: await Promise.all(message.parts.map((part) => part.type === "image" ? sized(part) : part)),
+        }
+      : message;
+  return {
+    ...response,
+    replay: {
+      ...response.replay,
+      entries: await Promise.all(response.replay.entries.map(async (entry) => {
+        if (entry.type === "message") return await sizedParts(entry);
+        if (entry.type !== "activity" || !entry.details.some((detail) => detail.images?.length)) return entry;
+        return {
+          ...entry,
+          details: await Promise.all(entry.details.map(async (detail) => detail.images?.length
+            ? { ...detail, images: await Promise.all(detail.images.map(sized)) }
+            : detail)),
+        };
+      })),
+      messages: await Promise.all(response.replay.messages.map(sizedParts)),
+    },
+  };
+}
+
+/** True when a live event may carry images that must be retained for renderers. */
+export function shouldMaterializeLiveTranscriptImageEvent(event: AgentEvent): boolean {
+  if (event.notification.method !== "item/completed") return false;
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  const normalizedType = typeof record.type === "string"
+    ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+    : undefined;
+  return normalizedType === "agentmessage"
+    || normalizedType === "imageview"
+    || normalizedType === "imagegeneration"
+    || normalizedType === "mcptoolcall"
+    || normalizedType === "dynamictoolcall"
+    || (normalizedType === "commandexecution" && Array.isArray(record.images) && record.images.length > 0);
 }
 
 /** Live items use the same cache identities and trust checks as history reads. */
@@ -542,19 +1307,32 @@ export async function materializeTranscriptImageEventForRenderer(
   if (!item || typeof item !== "object") return event;
   const record = item as Record<string, unknown>;
   if (typeof record.id !== "string") return event;
-  const isMessage = record.type === "agentMessage" && typeof record.text === "string";
+  const isMessage = record.type === "agentMessage"
+    && (typeof record.text === "string" || Array.isArray(record.content));
   const isImageView = event.backend === "codex" && record.type === "imageView";
+  const isImageGeneration = event.backend === "codex" && record.type === "imageGeneration";
   const messageContentImages = isMessage ? readCompletedItemImageParts(record.content) : [];
+  const imageGenerationImages = isImageGeneration
+    ? buildCodexImageGenerationDetail(record, {
+        notificationMethod: "item/completed",
+        toFileUrl: (filePath) => pathToFileURL(filePath).toString(),
+      }).images ?? []
+    : [];
+  const normalizeOwnerImageUrl = (value: string) =>
+    normalizeRenderableDynamicToolImageUrl(value, process.platform === "win32");
   const toolImages = [
-    ...pwrSnapToolImageParts(record),
-    ...(isMessage ? [] : readCompletedItemImageParts(record.images)),
+    ...codexToolResultImageParts(record, {
+      normalizeDynamicImageUrl: normalizeOwnerImageUrl,
+    }),
+    ...imageGenerationImages,
+    ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeOwnerImageUrl)),
   ];
   const dedupedToolImages = dedupeImagePartsByUrl(toolImages);
-  if (!isMessage && !isImageView && dedupedToolImages.length === 0) return event;
+  if (!isMessage && !isImageView && !isImageGeneration && dedupedToolImages.length === 0) return event;
   const sourcePath = isImageView && typeof record.path === "string" && path.isAbsolute(record.path)
     ? record.path : undefined;
   const sourceUrl = sourcePath ? pathToFileURL(sourcePath).toString() : undefined;
-  const messageText = isMessage ? record.text as string : "";
+  const messageText = isMessage && typeof record.text === "string" ? record.text : "";
   const message: AppServerThreadMessage = {
     id: record.id,
     role: "assistant",
@@ -586,12 +1364,14 @@ export async function materializeTranscriptImageEventForRenderer(
     },
   }, dependencies, options);
   const activity = result.replay.entries[0];
-  const images = isImageView || dedupedToolImages.length
+  const images = isImageView || isImageGeneration || dedupedToolImages.length
     ? activity?.type === "activity" ? activity.details[0]?.images ?? [] : []
     : result.replay.messages[0]?.parts?.filter(
         (part): part is AppServerThreadImagePart => part.type === "image",
       ) ?? [];
-  return images.length || isImageView ? { ...event, rendererImageParts: images } : event;
+  return images.length || isImageView || isImageGeneration
+    ? { ...event, rendererImageParts: images }
+    : event;
 }
 
 /**
@@ -633,7 +1413,10 @@ export async function materializeTranscriptMessageImagesForMessaging(
   const materialized = await materializeTranscriptImageUrlsForRenderer(
     scopedResponse,
     dependencies,
-    { resolveApprovedLocalImageRoots },
+    {
+      resolveApprovedLocalImageRoots,
+      resolveRelativeImageLinkBase: resolveApprovedLocalImageRoots.relativeLinkBase,
+    },
   );
   const materializedMessage = materialized.replay.messages[0];
   if (!materializedMessage) {
@@ -675,15 +1458,27 @@ async function transcriptImageUrlForMessaging(
   url: string,
   resolveApprovedLocalImageRoots: ApprovedLocalImageRootResolver,
 ): Promise<string | undefined> {
-  if (url.startsWith("data:image/") || /^https:\/\//iu.test(url)) {
-    return url;
+  const parsed = parseTranscriptImageUrl(url);
+  let sourcePath: string | undefined;
+  switch (parsed.kind) {
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/") ? url : undefined;
+    case "remote-http":
+      return parsed.protocol === "https:" ? url : undefined;
+    case "local-file":
+      sourcePath = decodeTranscriptImageProtocolRequest(url);
+      break;
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+    case "other":
+      return undefined;
+    case "file":
+      sourcePath = isFileImageUrl(url) ? localImageLinkPath(url) : undefined;
+      break;
+    default:
+      return assertNever(parsed, "transcriptImageUrlForMessaging");
   }
-
-  const sourcePath = url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
-    ? decodeTranscriptImageProtocolRequest(url)
-    : isFileImageUrl(url)
-      ? localImageLinkPath(url)
-      : undefined;
   if (!sourcePath) {
     return undefined;
   }
@@ -699,14 +1494,14 @@ async function transcriptImageUrlForMessaging(
   }
   let buffer: Buffer;
   try {
-    buffer = await readFile(resolution.path);
+    ({ bytes: buffer } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
   } catch {
     return undefined;
   }
-  if (
-    buffer.byteLength === 0
-    || buffer.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
-  ) {
+  if (!isValidImageContentForMimeType(buffer, resolution.mimeType)) {
     return undefined;
   }
   return `data:${resolution.mimeType};base64,${buffer.toString("base64")}`;
@@ -772,12 +1567,27 @@ async function federatedTranscriptImageUrlForMessaging(
 export function decodeFederatedTranscriptImageResponse(
   remote: FederatedTranscriptImageResponse,
 ): { bytes: Buffer; mimeType: string } | undefined {
+  if (
+    !remote
+    || typeof remote !== "object"
+    || typeof remote.mimeType !== "string"
+    || typeof remote.dataBase64 !== "string"
+    || remote.dataBase64.length === 0
+    || remote.dataBase64.length > MAX_FEDERATED_IMAGE_BASE64_CHARS
+  ) {
+    return undefined;
+  }
+  // Exact canonical MIME match prevents parameter/whitespace/CRLF injection
+  // (for example, `image/svg+xml; charset=utf-8` bypassing the SVG CSP guard).
   const mimeType = remote.mimeType.toLowerCase();
+  if (!ALLOWED_FEDERATED_IMAGE_MIME_TYPES.has(mimeType)) {
+    return undefined;
+  }
   const bytes = Buffer.from(remote.dataBase64, "base64");
   if (
-    !mimeType.startsWith("image/")
-    || bytes.byteLength === 0
+    bytes.byteLength === 0
     || bytes.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
+    || !isValidImageContentForMimeType(bytes, mimeType)
   ) {
     return undefined;
   }
@@ -1037,19 +1847,33 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     (part): part is Extract<AppServerThreadMessagePart, { type: "text" }> =>
       part.type === "text",
   ) ?? (message.text ? [{ type: "text", text: message.text }] : []);
-  const imageLinks = textParts.flatMap((part) => extractMarkdownLinkedImageParts(part.text));
-  if (imageLinks.length === 0) {
+  const linkedImages = textParts.flatMap((part) => extractMarkdownLinkedImageParts(part.text));
+  if (linkedImages.length === 0) {
     return message;
   }
+  // A relative link names a file in the thread's working directory, the
+  // same base the renderer resolves relative file links against.
+  const relativeLinkBase = linkedImages.some((link) => link.relativePath !== undefined)
+    ? await resolveApprovedLocalImageRoots.relativeLinkBase()
+    : undefined;
+  const imageLinks = linkedImages.flatMap((link) => {
+    if (link.sourcePath !== undefined) {
+      return [{ alt: link.alt, sourcePath: link.sourcePath }];
+    }
+    return relativeLinkBase
+      ? [{ alt: link.alt, sourcePath: path.resolve(relativeLinkBase, link.relativePath) }]
+      : [];
+  });
 
   const existingParts = message.parts ?? textParts;
-  const existingSourceUrls = new Set(
-    existingParts.flatMap((part) =>
-      part.type === "image"
-        ? [part.sourceUrl, isFileImageUrl(part.url) ? part.url : undefined]
-        : [],
-    ).filter((url): url is string => Boolean(url)),
-  );
+  const existingSourceUrls = new Set<string>();
+  const nativeFiles = new Map<string, number>();
+  existingParts.forEach((part, index) => {
+    if (part.type !== "image") return;
+    if (part.sourceUrl) existingSourceUrls.add(part.sourceUrl);
+    if (isFileImageUrl(part.url)) nativeFiles.set(part.url, index);
+  });
+  let updatedParts: AppServerThreadMessagePart[] | undefined;
   const imageParts: AppServerThreadImagePart[] = [];
 
   for (const imageLink of imageLinks) {
@@ -1071,6 +1895,18 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
       continue;
     }
     existingSourceUrls.add(image.sourceUrl);
+    const nativeIndex = nativeFiles.get(image.sourceUrl);
+    if (nativeIndex !== undefined) {
+      // A native file and its Markdown embed share one tile. Keep its
+      // metadata and position, but use the approved snapshot and source
+      // identity so it remains placeable after the original disappears.
+      const part = existingParts[nativeIndex];
+      if (part.type === "image" && !part.sourceUrl) {
+        updatedParts ??= [...existingParts];
+        updatedParts[nativeIndex] = { ...part, url: image.url, sourceUrl: image.sourceUrl };
+      }
+      continue;
+    }
     imageParts.push({
       type: "image",
       url: image.url,
@@ -1079,13 +1915,13 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     });
   }
 
-  if (imageParts.length === 0) {
+  if (!updatedParts && imageParts.length === 0) {
     return message;
   }
 
   return {
     ...message,
-    parts: [...existingParts, ...imageParts],
+    parts: [...(updatedParts ?? existingParts), ...imageParts],
   };
 }
 
@@ -1127,7 +1963,12 @@ async function materializeMarkdownLinkedImageOnce(
   resolutions: Map<string, Promise<TranscriptImageFileResolution>>,
   resolveApprovedLocalImageRoots: ApprovedLocalImageRootResolver,
 ): Promise<MaterializedMarkdownLinkedImage | undefined> {
-  const sourceUrl = pathToFileURL(sourcePath).toString();
+  let sourceUrl: string;
+  try {
+    sourceUrl = pathToFileURL(sourcePath).toString();
+  } catch {
+    return undefined;
+  }
   const cachedImage = await readCachedMarkdownLinkedImage(
     messageId,
     sourceUrl,
@@ -1198,20 +2039,13 @@ async function readCachedMarkdownLinkedImage(
   };
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
-  try {
-    return (await lstat(filePath)).isFile();
-  } catch {
-    return false;
-  }
-}
-
 async function isUsableCachedImage(filePath: string): Promise<boolean> {
   try {
-    const fileStat = await stat(filePath);
-    return fileStat.isFile()
-      && fileStat.size > 0
-      && fileStat.size <= MAX_TRANSCRIPT_IMAGE_BYTES;
+    const { handle, stats } = await openSafeRegularFile(filePath);
+    await handle.close().catch(() => undefined);
+    return stats.isFile()
+      && stats.size > 0
+      && stats.size <= MAX_TRANSCRIPT_IMAGE_BYTES;
   } catch {
     return false;
   }
@@ -1229,21 +2063,34 @@ async function adoptSiblingCachedMarkdownLinkedImage(
   response: AppServerReadThreadResponse,
   deps: TranscriptImageMaterializerDependencies,
 ): Promise<boolean> {
+  const expectedMimeType = mimeTypeForImagePath(filePath);
+  if (!expectedMimeType) {
+    return false;
+  }
   const request = { backend: response.backend, threadId: response.threadId };
   const siblingRoots = await deps.resolveSiblingRoots?.(request) ?? [];
   for (const siblingRoot of siblingRoots) {
     const siblingPath = path.join(siblingRoot, path.basename(filePath));
-    // A regular file only: a symlink here could name any file on disk, and
-    // the copy would launder it past the protocol's root containment.
-    if (!await isRegularFile(siblingPath) || !await isUsableCachedImage(siblingPath)) {
+    // Open with O_NOFOLLOW | O_NONBLOCK and validate the bytes: a symlink or
+    // disguised non-image here must never be laundered into the active cache.
+    let bytes: Buffer;
+    try {
+      ({ bytes } = await readSafeRegularFileBounded(siblingPath, {
+        maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+        minBytes: 1,
+      }));
+    } catch {
+      continue;
+    }
+    if (!isValidImageContentForMimeType(bytes, expectedMimeType)) {
       continue;
     }
     // Staged and renamed, so a concurrent read never finds a partial copy at
     // the cache path and serves it as complete.
-    const stagingPath = `${filePath}.${process.pid}.${Date.now()}.adopting`;
+    const stagingPath = `${filePath}.${randomUUID()}.adopting`;
     try {
       await deps.mkdir(path.dirname(filePath), { recursive: true });
-      await copyFile(siblingPath, stagingPath);
+      await writeFile(stagingPath, bytes, { mode: 0o600, flag: "wx" });
       await rename(stagingPath, filePath);
       return true;
     } catch {
@@ -1325,14 +2172,14 @@ async function readMarkdownLinkedTranscriptImage(
 
   let buffer: Buffer;
   try {
-    buffer = await readFile(resolution.path);
+    ({ bytes: buffer } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
   } catch {
     return undefined;
   }
-  if (
-    buffer.byteLength === 0
-    || buffer.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
-  ) {
+  if (!isValidImageContentForMimeType(buffer, resolution.mimeType)) {
     return undefined;
   }
 
@@ -1366,7 +2213,10 @@ function resolveMarkdownLinkedImage(
   return resolution;
 }
 
-function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[] {
+function readCompletedItemImageParts(
+  value: unknown,
+  normalizeUrl?: (url: string) => string | undefined,
+): AppServerThreadImagePart[] {
   if (!Array.isArray(value)) {
     return [];
   }
@@ -1379,11 +2229,23 @@ function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[]
     if (part.type !== "image" || typeof part.url !== "string" || !part.url.trim()) {
       continue;
     }
+    const url = normalizeUrl ? normalizeUrl(part.url) : part.url;
+    if (!url) {
+      continue;
+    }
+    const width = typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
+      ? part.width
+      : undefined;
+    const height = typeof part.height === "number" && Number.isFinite(part.height) && part.height > 0
+      ? part.height
+      : undefined;
     images.push({
       type: "image",
-      url: part.url,
+      url,
       ...(typeof part.alt === "string" && part.alt ? { alt: part.alt } : {}),
       ...(typeof part.sourceUrl === "string" && part.sourceUrl ? { sourceUrl: part.sourceUrl } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
       ...(typeof part.unavailableReason === "string" && part.unavailableReason
         ? { unavailableReason: part.unavailableReason }
         : {}),
@@ -1463,10 +2325,11 @@ function mdastNodeText(node: MdastLikeNode): string {
 
 const IMAGE_EXTENSION_HINT_PATTERN = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)/i;
 
-function extractMarkdownLinkedImageParts(text: string): Array<{
-  alt?: string;
-  sourcePath: string;
-}> {
+type MarkdownLinkedImageReference =
+  | { alt?: string; sourcePath: string; relativePath?: undefined }
+  | { alt?: string; sourcePath?: undefined; relativePath: string };
+
+function extractMarkdownLinkedImageParts(text: string): MarkdownLinkedImageReference[] {
   // Every CommonMark inline link/image, reference definition, or file://
   // autolink contains `](`, `]:`, or `<file://`, and every materialized local
   // image path carries a supported image extension (or percent-encoded bytes).
@@ -1496,16 +2359,20 @@ function extractMarkdownLinkedImageParts(text: string): Array<{
   };
   collectDefinitions(tree);
 
-  const output: Array<{ alt?: string; sourcePath: string }> = [];
+  const output: MarkdownLinkedImageReference[] = [];
   const pushDestination = (destination: string, alt: string | undefined): void => {
+    const trimmedAlt = alt?.trim() || undefined;
     const sourcePath = localImageLinkPath(destination);
-    if (!sourcePath || !mimeTypeForImagePath(sourcePath)) {
+    if (sourcePath) {
+      if (mimeTypeForImagePath(sourcePath)) {
+        output.push({ alt: trimmedAlt, sourcePath });
+      }
       return;
     }
-    output.push({
-      alt: alt?.trim() || undefined,
-      sourcePath,
-    });
+    const relativePath = relativeImageLinkPath(destination);
+    if (relativePath && mimeTypeForImagePath(relativePath)) {
+      output.push({ alt: trimmedAlt, relativePath });
+    }
   };
 
   const walk = (node: MdastLikeNode): void => {
@@ -1557,14 +2424,31 @@ function localImageLinkPath(destination: string): string | undefined {
         parsed.hostname = "";
       }
       const filePath = stripOptionalFileLineSuffix(fileURLToPath(parsed));
+      // Keep Windows device-namespace paths raw so the safety guard rejects
+      // them instead of letting `path.resolve` alter their prefix.
+      if (/^[\\/]{2}[?.](?:[\\/]|$)/.test(filePath)) {
+        return filePath;
+      }
       return path.resolve(filePath);
     } catch {
       return undefined;
     }
   }
 
+  const decoded = safelyDecodeUriComponent(trimmed);
+  if (/^\\\\/.test(trimmed) || /^\/\/(?!\/)/.test(trimmed) || /^[\\/]{2}(?!\/)/.test(decoded)) {
+    // Reject protocol-relative, mixed-slash, and UNC paths on POSIX before
+    // `path.posix.resolve` can collapse `//host/share` (or `/%2fhost/share`)
+    // into `/host/share`. On Windows, preserve the UNC/device path so the
+    // pre-FS guard checks approved share/WSL roots and rejects device prefixes.
+    if (process.platform !== "win32") {
+      return undefined;
+    }
+    return stripOptionalFileLineSuffix(decoded);
+  }
+
   if (path.isAbsolute(trimmed)) {
-    return path.resolve(stripOptionalFileLineSuffix(safelyDecodeUriComponent(trimmed)));
+    return path.resolve(stripOptionalFileLineSuffix(decoded));
   }
 
   if (trimmed.startsWith("~/")) {
@@ -1575,6 +2459,30 @@ function localImageLinkPath(destination: string): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * A relative file destination such as `target/burst.svg` or `./a b.png`,
+ * read the way the renderer reads a relative file link so both name the
+ * same file: `burst.svg:12` and `burst.svg#L5` carry a line suffix, not a
+ * scheme or fragment, and any other `#` is part of the name. URLs and
+ * rooted, home, UNC, or drive paths are not relative; `localImageLinkPath`
+ * owns the rooted forms. The resolved file still passes the same
+ * approved-root and content checks as an absolute link.
+ */
+function relativeImageLinkPath(destination: string): string | undefined {
+  const decoded = safelyDecodeUriComponent(destination.trim());
+  const withoutLine = decoded.replace(/:\d+(?:[-:]\d+)?$/, "");
+  if (
+    !withoutLine
+    || decoded.includes("\0")
+    || /^(?:[a-z][a-z\d+.-]*:|[\\/~#?])/i.test(withoutLine)
+    || path.isAbsolute(withoutLine)
+  ) {
+    return undefined;
+  }
+  const filePath = splitFileLineSuffix(decoded).path;
+  return filePath && !path.isAbsolute(filePath) ? filePath : undefined;
 }
 
 function safelyDecodeUriComponent(value: string): string {
@@ -1648,11 +2556,7 @@ function rewriteTranscriptMessageImageUrls<T extends AppServerThreadMessage>(
 }
 
 function isLocalTranscriptImageUrl(url: string): boolean {
-  return url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`);
-}
-
-function isFederationOwnerImageUrl(url: string): boolean {
-  return isLocalTranscriptImageUrl(url);
+  return parseTranscriptImageUrl(url).kind === "local-file";
 }
 
 function isFileImageUrl(url: string): boolean {
@@ -1660,13 +2564,25 @@ function isFileImageUrl(url: string): boolean {
 }
 
 function isMaterializableImageUrl(url: string): boolean {
-  return (
-    isFileImageUrl(url)
-    || url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)
-    || url.startsWith("data:image/")
-    || isPwrSnapResourceUri(url)
-    || isLegacyPwrSnapMediaUrl(url)
-  );
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      return true;
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/");
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+      return false;
+    case "remote-http":
+      return isLegacyPwrSnapMediaUrl(url);
+    case "file":
+      return isFileImageUrl(url);
+    case "other":
+      return isPwrSnapResourceUri(url);
+    default:
+      return assertNever(parsed, "isMaterializableImageUrl");
+  }
 }
 
 export function transcriptImageResponse(
@@ -1687,37 +2603,11 @@ export function transcriptImageResponse(
 export function decodeFederatedTranscriptImageProtocolRequest(
   requestUrl: string,
 ): FederatedTranscriptImageRequest | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "federated" || !parsed.ownerImage) {
     return undefined;
   }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`
-    || parsed.hostname !== "federation"
-  ) {
-    return undefined;
-  }
-
-  const [encodedInstanceId, encodedUrl, ...unexpected] = parsed.pathname
-    .replace(/^\//, "")
-    .split("/");
-  if (!encodedInstanceId || !encodedUrl || unexpected.length > 0) {
-    return undefined;
-  }
-
-  try {
-    const instanceId = decodeURIComponent(encodedInstanceId);
-    const url = decodeURIComponent(encodedUrl);
-    if (!instanceId || !isFederationOwnerImageUrl(url)) {
-      return undefined;
-    }
-    return { instanceId, url };
-  } catch {
-    return undefined;
-  }
+  return { instanceId: parsed.instanceId, url: parsed.ownerImageUrl };
 }
 
 export async function resolveTranscriptImageProtocolRequest(
@@ -1744,92 +2634,167 @@ export async function readTranscriptImageProtocolRequest(
     throw new Error(resolution.message);
   }
 
-  const fileStat = await stat(resolution.path);
-  if (fileStat.size === 0 || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES) {
-    throw new Error("transcript image size is not supported");
+  let bytes: Buffer;
+  try {
+    ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
+  } catch (error) {
+    if (error instanceof SafeFileReadError) {
+      throw new Error("transcript image size is not supported", { cause: error });
+    }
+    throw error;
   }
-  const bytes = await readFile(resolution.path);
+  if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+    throw new Error("unsupported transcript image content");
+  }
   return {
     dataBase64: bytes.toString("base64"),
     mimeType: resolution.mimeType,
   };
 }
 
-/** Match the image protocol's approved local roots before exposing bytes. */
+/** Match the image protocol's approved local roots or federation trust checks before exposing bytes. */
 export async function readTranscriptImageForRenderer(
   requestUrl: string,
-  options?: TranscriptImageProtocolOptions,
+  options?: TranscriptImageProtocolOptions & TranscriptImageProtocolInstallOptions,
 ): Promise<FederatedTranscriptImageResponse> {
-  if (!requestUrl.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)) {
-    throw new Error("Only local transcript images can be read");
-  }
-  const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
-  if (!resolution.ok) throw new Error(resolution.message);
-
-  const file = await open(resolution.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const fileStat = await file.stat();
-    if (
-      !fileStat.isFile()
-      || fileStat.size === 0
-      || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES
-    ) {
-      throw new Error("Transcript image size is not supported");
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  switch (parsed.kind) {
+    case "federated": {
+      if (!parsed.ownerImage) {
+        throw new Error("Only local or federated transcript images can be read");
+      }
+      if (!options?.resolveFederatedImage) {
+        throw new Error("Federated transcript image transport unavailable");
+      }
+      const image = decodeFederatedTranscriptImageResponse(
+        await options.resolveFederatedImage({
+          instanceId: parsed.instanceId,
+          url: parsed.ownerImageUrl,
+        }),
+      );
+      if (!image) {
+        throw new Error("Invalid federated transcript image response");
+      }
+      return {
+        dataBase64: image.bytes.toString("base64"),
+        mimeType: image.mimeType,
+      };
     }
-    return {
-      dataBase64: (await file.readFile()).toString("base64"),
-      mimeType: resolution.mimeType,
-    };
-  } finally {
-    await file.close();
+    case "local-file": {
+      const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
+      if (!resolution.ok) throw new Error(resolution.message);
+
+      let bytes: Buffer;
+      try {
+        ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+          maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+          minBytes: 1,
+        }));
+      } catch (error) {
+        if (error instanceof SafeFileReadError) {
+          throw new Error("Transcript image size is not supported", { cause: error });
+        }
+        throw error;
+      }
+      if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+        throw new Error("Unsupported transcript image content");
+      }
+      return {
+        dataBase64: bytes.toString("base64"),
+        mimeType: resolution.mimeType,
+      };
+    }
+    case "malformed-protocol":
+    case "file":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      throw new Error("Only local or federated transcript images can be read");
+    default:
+      return assertNever(parsed, "readTranscriptImageForRenderer");
   }
 }
 
 function decodeTranscriptImageProtocolRequest(requestUrl: string): string | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
-    return undefined;
-  }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:` ||
-    parsed.hostname !== "file"
-  ) {
-    return undefined;
-  }
-
-  const encodedSource = parsed.pathname.replace(/^\//, "");
-  if (!encodedSource) {
-    return undefined;
-  }
-
-  let sourceUrl: string;
-  try {
-    sourceUrl = decodeURIComponent(encodedSource);
-  } catch {
-    return undefined;
-  }
-
-  if (!sourceUrl.startsWith("file://")) {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "local-file" || !parsed.fileUrl) {
     return undefined;
   }
 
   try {
-    return fileURLToPath(sourceUrl);
+    return fileURLToPath(parsed.fileUrl);
   } catch {
     return undefined;
   }
+}
+
+type TranscriptImageRootCache = {
+  canonicalPwragentRoots?: Promise<string[]>;
+  canonicalCodexRoots?: Promise<string[]>;
+  canonicalRootByPath: Map<string, Promise<string | undefined>>;
+};
+
+function createTranscriptImageRootCache(): TranscriptImageRootCache {
+  return {
+    canonicalRootByPath: new Map(),
+  };
+}
+
+function getCachedCanonicalPwragentRoots(
+  options?: TranscriptImageProtocolOptions,
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  if (!cache || options?.env !== undefined || options?.homeDir !== undefined) {
+    return resolveCanonicalPwragentRoots({
+      env: options?.env,
+      homeDir: options?.homeDir,
+    });
+  }
+  cache.canonicalPwragentRoots ??= resolveCanonicalPwragentRoots();
+  return cache.canonicalPwragentRoots;
+}
+
+function getCachedCanonicalCodexRoots(
+  options?: TranscriptImageProtocolOptions,
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  const resolveCodexRoots = async (): Promise<string[]> => {
+    const roots = collectTranscriptImageRoots(options);
+    const resolved = await Promise.all(
+      roots.map((root) => realpath(root).catch(() => undefined)),
+    );
+    return resolved.filter((root): root is string => root !== undefined);
+  };
+  if (!cache || options?.env !== undefined || options?.homeDir !== undefined) {
+    return resolveCodexRoots();
+  }
+  cache.canonicalCodexRoots ??= resolveCodexRoots();
+  return cache.canonicalCodexRoots;
 }
 
 async function resolveTranscriptImageFile(
   sourcePath: string,
   options?: TranscriptImageProtocolOptions,
+  rootCache?: TranscriptImageRootCache,
 ): Promise<TranscriptImageFileResolution> {
   const mimeType = mimeTypeForImagePath(sourcePath);
   if (!mimeType) {
     return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  const approvedRoots = options?.additionalAllowedRoots;
+  const preCheck = checkHostFilePathSafety(sourcePath, {
+    approvedRoots,
+    allowProfileAssetSubdirectories: true,
+    env: options?.env,
+    homeDir: options?.homeDir,
+  });
+  if (!preCheck.ok) {
+    return { ok: false, status: 403, message: "transcript image path is not allowed" };
   }
 
   let resolvedPath: string;
@@ -1839,37 +2804,128 @@ async function resolveTranscriptImageFile(
     return { ok: false, status: 404, message: "transcript image not found" };
   }
 
-  let fileStat;
-  try {
-    fileStat = await stat(resolvedPath);
-  } catch {
-    return { ok: false, status: 404, message: "transcript image not found" };
+  const canonicalPwragentRoots = await getCachedCanonicalPwragentRoots(options, rootCache);
+  // Only canonicalize `approvedRoots` prior to `postCheck` when `resolvedPath`
+  // itself is a UNC/WSL path that needs share/distro root matching. Local
+  // profile assets skip root canonicalization altogether.
+  let canonicalApprovedRoots: string[] | undefined;
+  if (approvedRoots?.length && (isWslUncPrefix(resolvedPath) || isNetworkUncPrefix(resolvedPath))) {
+    canonicalApprovedRoots = await resolveCanonicalSafeRoots(approvedRoots, rootCache);
   }
-
-  if (!fileStat.isFile()) {
-    return { ok: false, status: 404, message: "transcript image not found" };
-  }
-
-  if (!(await isAllowedTranscriptImagePath(resolvedPath, options))) {
+  const postCheck = checkHostFilePathSafety(resolvedPath, {
+    approvedRoots: canonicalApprovedRoots
+      ? [...(approvedRoots ?? []), ...canonicalApprovedRoots]
+      : approvedRoots,
+    allowProfileAssetSubdirectories: true,
+    env: options?.env,
+    homeDir: options?.homeDir,
+    canonicalPwragentRoots,
+  });
+  if (!postCheck.ok) {
     return { ok: false, status: 403, message: "transcript image path is not allowed" };
   }
 
-  return { ok: true, path: resolvedPath, mimeType };
+  // Symlinks must also resolve to a supported image extension so a `.png` or
+  // `.svg` link cannot point at a secret file or SQLite database.
+  const resolvedMimeType = mimeTypeForImagePath(resolvedPath);
+  if (!resolvedMimeType) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  if (
+    !(await isAllowedTranscriptImagePath(
+      resolvedPath,
+      options,
+      canonicalPwragentRoots,
+      canonicalApprovedRoots,
+      rootCache,
+    ))
+  ) {
+    return { ok: false, status: 403, message: "transcript image path is not allowed" };
+  }
+
+  // Probe the header via O_RDONLY | O_NOFOLLOW | O_NONBLOCK + fstat().isFile()
+  // so FIFOs/devices cannot hang and disguised non-image files are rejected.
+  // Read `SVG_HEADER_PROBE_BYTES + 1` for SVGs so `isValidSvgContent` can tell
+  // when a valid opening `<svg ...>` tag continues past the 4 KiB window.
+  const probeBytes = resolvedMimeType === "image/svg+xml"
+    ? SVG_HEADER_PROBE_BYTES + 1
+    : RASTER_HEADER_PROBE_BYTES;
+  let probe: { bytes: Buffer; stats: Awaited<ReturnType<typeof stat>> };
+  try {
+    probe = await readSafeRegularFilePrefix(resolvedPath, probeBytes);
+  } catch {
+    return { ok: false, status: 404, message: "transcript image not found" };
+  }
+  if (probe.stats.size === 0 || probe.stats.size > MAX_TRANSCRIPT_IMAGE_BYTES) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+  if (!isValidImageContentForMimeType(probe.bytes, resolvedMimeType)) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  return { ok: true, path: resolvedPath, mimeType: resolvedMimeType };
+}
+
+async function resolveCanonicalSafeRoots(
+  roots?: readonly string[],
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  if (!roots?.length) {
+    return [];
+  }
+  const resolved = await Promise.all(
+    roots.map((root) => {
+      const trimmed = root.trim();
+      if (!trimmed) return Promise.resolve(undefined);
+      const cached = cache?.canonicalRootByPath.get(trimmed);
+      if (cached) {
+        return cached;
+      }
+      const safety = checkHostFilePathSafety(trimmed, {
+        approvedRoots: [trimmed],
+        allowProfileAssetSubdirectories: true,
+      });
+      if (!safety.ok) {
+        const denied = Promise.resolve(undefined);
+        cache?.canonicalRootByPath.set(trimmed, denied);
+        return denied;
+      }
+      const pending = realpath(trimmed).catch(() => undefined);
+      cache?.canonicalRootByPath.set(trimmed, pending);
+      return pending;
+    }),
+  );
+  return resolved.filter((root): root is string => root !== undefined);
 }
 
 async function isAllowedTranscriptImagePath(
   resolvedPath: string,
   options?: TranscriptImageProtocolOptions,
+  canonicalPwragentRoots?: readonly string[],
+  canonicalApprovedRoots?: readonly string[],
+  rootCache?: TranscriptImageRootCache,
 ): Promise<boolean> {
-  const roots = collectTranscriptImageRoots(options);
-  for (const root of roots) {
-    let resolvedRoot: string;
-    try {
-      resolvedRoot = await realpath(root);
-    } catch {
-      continue;
-    }
+  if (
+    isAllowedPwrAgentProfileImagePath(resolvedPath, {
+      env: options?.env,
+      homeDir: options?.homeDir,
+      canonicalPwragentRoots,
+    })
+  ) {
+    return true;
+  }
 
+  const approvedCanonical = canonicalApprovedRoots
+    ?? await resolveCanonicalSafeRoots(options?.additionalAllowedRoots, rootCache);
+  for (const resolvedRoot of approvedCanonical) {
+    if (isPathInsideRoot(resolvedPath, resolvedRoot)) {
+      return true;
+    }
+  }
+
+  const codexRoots = await getCachedCanonicalCodexRoots(options, rootCache);
+  for (const resolvedRoot of codexRoots) {
     if (isPathInsideRoot(resolvedPath, resolvedRoot)) {
       return true;
     }
@@ -1883,16 +2939,12 @@ function collectTranscriptImageRoots(options?: TranscriptImageProtocolOptions): 
   const homeDir = options?.homeDir ?? os.homedir();
   const roots = new Set<string>();
 
-  roots.add(path.join(resolvePwragentRoot({ env, homeDir }), "profiles"));
-  roots.add(path.join(resolvePwragentRoot({ env: {}, homeDir }), "profiles"));
+  // Built-in PwrAgent roots are scoped to designated profile asset/image
+  // subdirectories by `isAllowedPwrAgentProfileImagePath`, never the broad
+  // `profiles/` tree. `additionalAllowedRoots` are canonicalized safely in
+  // `resolveCanonicalSafeRoots`.
   roots.add(resolveDefaultCodexHome({ env, homeDir }));
   roots.add(resolveDefaultCodexHome({ env: {}, homeDir }));
-  for (const root of options?.additionalAllowedRoots ?? []) {
-    const trimmed = root.trim();
-    if (trimmed) {
-      roots.add(trimmed);
-    }
-  }
 
   return [...roots];
 }
@@ -1900,10 +2952,10 @@ function collectTranscriptImageRoots(options?: TranscriptImageProtocolOptions): 
 function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
   const relativePath = path.relative(rootPath, targetPath);
   return (
-    relativePath === "" ||
-    (relativePath !== "" &&
-      !relativePath.startsWith("..") &&
-      !path.isAbsolute(relativePath))
+    relativePath === ""
+    || (relativePath !== ".."
+      && !relativePath.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relativePath))
   );
 }
 

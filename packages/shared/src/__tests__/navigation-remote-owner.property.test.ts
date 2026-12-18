@@ -1,10 +1,17 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import type { NavigationQueryPage, NavigationRemoteOwner } from "../contracts/navigation";
+import type {
+  NavigationQueryPage,
+  NavigationQueueProjection,
+  NavigationRemoteOwner,
+  NavigationSelectedDetailResponse,
+} from "../contracts/navigation";
 import {
   expandNavigationRemoteOwner,
   navigationQueryPageBudgetBytes,
+  navigationQueueProjectionBudgetBytes,
   navigationRemoteOwnerBytes,
+  navigationSelectedDetailBudgetBytes,
 } from "../navigation-remote-owner";
 
 const OWNER = "pwr_owner";
@@ -43,7 +50,7 @@ const ownerPage = fc.record({
     id: fc.uuid(),
     title: text,
     foreignOwner: fc.boolean(),
-    parent: fc.constantFrom("none", "own", "foreign"),
+    parent: fc.constantFrom("none", "own", "foreign", "detached"),
   }), { maxLength: 30 }),
   directories: fc.array(fc.record({
     key: fc.uuid(),
@@ -59,11 +66,14 @@ const ownerPage = fc.record({
     row: {
       id: entry.id, source: "codex", title: entry.title,
       ref: { backend: "codex", threadId: entry.id, ...(entry.foreignOwner ? { ownerInstanceId: "pwr_other" } : {}) },
+      ...(entry.parent === "detached" ? { parentThreadId: "owner-parent", settledAt: 1 } : {}),
       ...(entry.foreignOwner ? { federation: {
         instanceLabel: "Other", ref: { backend: "codex", threadId: entry.id, target: { scope: "remote", instanceId: "pwr_other" } },
       } } : {}),
     },
-    placement: entry.parent === "none" ? { kind: "root" } : { kind: "child", parent: {
+    placement: entry.parent === "none" ? { kind: "root" } : entry.parent === "detached" ? { kind: "root", directoryAncestors: [
+      { backend: "codex", threadId: "owner-parent" }, { backend: "claude", threadId: "foreign-parent", ownerInstanceId: "pwr_other" },
+    ] } : { kind: "child", parent: {
       backend: "codex", threadId: "parent", ...(entry.parent === "foreign" ? { ownerInstanceId: "pwr_other" } : {}),
     } },
   })),
@@ -137,6 +147,12 @@ it("fills every row the owner did not assign elsewhere, and leaves the others al
         expect(entry.row.federation?.capabilities).toBe(owner.capabilities);
         expect(entry.row.federation?.peerStatus).toBe(owner.peerStatus);
       }
+      if (sent.placement.kind === "root" && sent.placement.directoryAncestors) {
+        expect(entry.placement).toEqual({ kind: "root", directoryAncestors: [
+          { backend: "codex", threadId: "owner-parent", ownerInstanceId: OWNER },
+          { backend: "claude", threadId: "foreign-parent", ownerInstanceId: "pwr_other" },
+        ] });
+      }
       if (sent.placement.kind === "child" && entry.placement.kind === "child") {
         expect(entry.placement.parent.ownerInstanceId).toBe(sent.placement.parent.ownerInstanceId ?? OWNER);
       }
@@ -147,5 +163,69 @@ it("fills every row the owner did not assign elsewhere, and leaves the others al
       expect(directory.directoryThreadsCollapsed)
         .toBe(viewer && Object.hasOwn(viewer, sent.key) ? viewer[sent.key] : sent.directoryThreadsCollapsed);
     }
+  }));
+});
+
+it("measures remote selected detail and queue projections by their owner-authored bytes", () => {
+  const detailArb = fc.record({
+    id: fc.uuid(),
+    title: text,
+    withThread: fc.boolean(),
+    capabilities: fc.array(fc.constantFrom("thread_navigation", "turn_control", "remote_pty"), { maxLength: 3 }),
+    instanceLabel: text,
+  });
+  fc.assert(fc.property(detailArb, ({ id, title, withThread, capabilities, instanceLabel }) => {
+    const ownerRef = { backend: "codex" as const, threadId: id };
+    const ownerDetail: NavigationSelectedDetailResponse = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "rev",
+      readiness: "ready",
+      identity: "present",
+      ...(withThread ? {
+        thread: {
+          id,
+          source: "codex",
+          title,
+          titleSource: "derived",
+          createdAt: 1,
+          updatedAt: 2,
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        },
+      } : {}),
+    };
+    expect(navigationSelectedDetailBudgetBytes(ownerDetail)).toBe(bytes(ownerDetail));
+    const stampedDetail: NavigationSelectedDetailResponse = {
+      ...ownerDetail,
+      ref: { ...ownerRef, ownerInstanceId: OWNER },
+      ...(ownerDetail.thread ? {
+        thread: {
+          ...ownerDetail.thread,
+          federation: {
+            instanceLabel,
+            capabilities,
+            peerStatus: "connected",
+            ref: { target: { scope: "remote", instanceId: OWNER }, backend: "codex", threadId: id },
+          },
+        },
+      } : {}),
+    };
+    expect(navigationSelectedDetailBudgetBytes(stampedDetail)).toBe(bytes(ownerDetail));
+
+    const ownerQueue: NavigationQueueProjection = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "q-rev",
+      readiness: "ready",
+      complete: true,
+      entries: [{ queueEntryId: id, createdAt: 1, displayText: title, origin: "manual", position: 0 }],
+    };
+    expect(navigationQueueProjectionBudgetBytes(ownerQueue)).toBe(bytes(ownerQueue));
+    const stampedQueue: NavigationQueueProjection = {
+      ...ownerQueue,
+      ref: { ...ownerRef, ownerInstanceId: OWNER },
+    };
+    expect(navigationQueueProjectionBudgetBytes(stampedQueue)).toBe(bytes(ownerQueue));
   }));
 });

@@ -69,7 +69,7 @@ test("renders markdown edge cases without breaking transcript boundaries", async
     await expect(inlineCode).toBeInViewport();
 
     const inlineCopyButton = inlineCode;
-    await expect(inlineCopyButton).toHaveAccessibleName("Copy inline code");
+    await expect(inlineCopyButton).toHaveAccessibleName("inline code, copy inline code");
     await expect
       .poll(async () =>
         await inlineCopyButton.evaluate((element) =>
@@ -90,7 +90,7 @@ test("renders markdown edge cases without breaking transcript boundaries", async
     await expect
       .poll(async () => await app.getClipboardSnapshot())
       .toMatchObject({ text: "inline code" });
-    await expect(inlineCopyButton).toHaveAccessibleName("Copied inline code");
+    await expect(inlineCopyButton).toHaveAccessibleName("inline code, copied to clipboard");
 
     const markdownLiteralBlock = transcript.locator("pre code").filter({
       hasText: "**not bold**",

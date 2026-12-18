@@ -7,7 +7,7 @@ import {
   type AppServerThreadMessageOrigin,
   type AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadTurnQueueEntry } from "@pwragent/owner-core/thread-turn-queue";
+import { QUOTA_HOLD_REASON, type ThreadTurnQueueEntry } from "@pwragent/owner-core/thread-turn-queue";
 import { scheduledActionIdFromTurnQueueEntry } from "@pwragent/owner-core/scheduled-thread-action-storage";
 import { storageProcessAlive } from "./storage-maintenance";
 
@@ -22,7 +22,7 @@ export { RESTART_CONTINUATION_SCHEMA } from "@pwragent/sqlite-storage/state-sche
 
 /** Queue settings a saved queued message keeps across the restart. */
 export type StoredRestartQueuedFields = Partial<Pick<ThreadTurnQueueEntry,
-  | "origin" | "turnInputSource" | "delivery" | "agentMessages" | "agentMessageOrigins" | "executionMode"
+  | "origin" | "turnInputSource" | "delivery" | "operatorEdited" | "agentMessages" | "agentMessageOrigins" | "executionMode"
   | "approvalPolicy" | "sandbox" | "model" | "collaborationMode" | "serviceTier"
   | "reasoningEffort" | "fastMode" | "reviewFix" | "automationRunId" | "automationName" | "title"
 >> & {
@@ -161,6 +161,25 @@ export class RestartContinuationStore {
     }).immediate();
   }
 
+  // Read all profile owners without claiming or modifying their queue.
+  *inboxInputs(): Iterable<{ input: AppServerTurnInputItem[] }> {
+    const rows = this.db.prepare(
+      "SELECT entry_id, owner_instance_id, owner_pid, payload FROM restart_continuations WHERE instr(payload, 'thread-inbox') > 0",
+    );
+    for (const row of rows.iterate()) {
+      const entry = parseContinuation(row as Row);
+      if (entry) yield entry;
+    }
+  }
+
+  /** A replacement of a restored message inherits its saved FIFO slot. */
+  replaceQueued(instanceId: string, oldId: string, replacement: StoredRestartContinuation): void {
+    const result = this.db.prepare(
+      "UPDATE restart_continuations SET entry_id = ?, created_at = ?, payload = ? WHERE entry_id = ? AND owner_instance_id = ?",
+    ).run(replacement.id, replacement.createdAt, JSON.stringify(replacement), oldId, instanceId);
+    if (result.changes !== 1) throw new Error("The queued message no longer belongs to this owner.");
+  }
+
   remove(entryId: string): void {
     this.db.prepare("DELETE FROM restart_continuations WHERE entry_id = ?").run(entryId);
   }
@@ -210,9 +229,10 @@ export class RestartContinuationStore {
     ).get(id, continuation.backend, continuation.threadId) as { status: string; error_message: string | null } | undefined;
     if (action?.status === "queued") return false;
     if (action?.status !== "held") return true;
-    // Older checkpoints collapsed explicit pause and lock hold into one
-    // flag. Recover those lock holds from the scheduled action as before.
+    // Older checkpoints represented a held action as a paused queue row.
+    // The scheduler still owns that hold when Retry admits it again.
     return continuation.ownsScheduledTurn !== true
-      && action.error_message !== null && isThreadLockRefusal(action.error_message);
+      && action.error_message !== null
+      && (action.error_message === QUOTA_HOLD_REASON || isThreadLockRefusal(action.error_message));
   }
 }

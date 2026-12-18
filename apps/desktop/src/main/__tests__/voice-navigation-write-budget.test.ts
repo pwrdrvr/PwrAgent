@@ -108,3 +108,21 @@ it("budgets global search over active and archived threads", async () => {
   expectSqliteWriteBudget({ scenario: "global-search-active-and-archived", writes,
     note: "Two global searches with active and archived fixtures: one initial index transaction, unchanged repeat search writes nothing; no background writes." });
 });
+
+it("clears the saved legacy manager once without touching thread state", async () => {
+  const store = new SqliteOverlayStore(db);
+  const remembered = { backend: "codex" as const, threadId: "old-manager" };
+  store.setVoiceManagerThread(remembered);
+  await store.setThreadTokenMiser({ ...remembered, enabled: false });
+  const metadata = await store.getThreadOverlayState(remembered);
+  const { writes } = await measureSqliteWrites(async () => {
+    store.clearVoiceManagerThread({ ...remembered, threadId: "another-thread" });
+    expect(store.getVoiceManagerThread()).toEqual(remembered);
+    for (let attempt = 0; attempt < 100; attempt += 1) store.clearVoiceManagerThread(remembered);
+  });
+  expect(store.getVoiceManagerThread()).toBeUndefined();
+  expect(await store.getThreadOverlayState(remembered)).toEqual(metadata);
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({ scenario: "director-voice-legacy-identity-migration", writes,
+    note: "One delete on the first idle legacy identity migration. Repeated Director starts make zero further commits." });
+});

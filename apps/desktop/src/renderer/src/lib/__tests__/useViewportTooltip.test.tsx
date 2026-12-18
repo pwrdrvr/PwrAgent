@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import fc from "fast-check";
 import {
   act,
   cleanup,
@@ -11,10 +12,15 @@ import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOVER_TRANSITION_GRACE_MS } from "../useHoverTransitionGrace";
 import {
+  TOOLTIP_BOUNDS_HEIGHT_PROPERTY,
   TOOLTIP_HOVER_DELAY_MS,
   useViewportTooltip,
 } from "../useViewportTooltip";
 import { anchorRectsMatch, observeTooltipAnchor } from "../observe-tooltip-anchor";
+import {
+  beginNativeDragInteraction,
+  endNativeDragInteraction,
+} from "../native-drag-interaction";
 
 afterEach(() => {
   cleanup();
@@ -114,12 +120,15 @@ function HorizontallyBoundedTooltipFixture() {
   );
 }
 
-function BesideTooltipFixture(props: { content?: string; useTargetAnchor?: boolean }) {
+function BesideTooltipFixture(props: { content?: string; useTargetAnchor?: boolean; bridge?: boolean }) {
   const tooltip = useViewportTooltip({
     className: "pr-status-card",
     placement: "beside",
     getAnchorRect: props.useTargetAnchor ? undefined : (target) =>
       target.parentElement!.getBoundingClientRect(),
+    interactive: props.bridge
+      ? { bridge: true, onPointerEnter: () => {}, onPointerLeave: () => {} }
+      : undefined,
   });
   const update = tooltip.update;
   useEffect(() => {
@@ -335,6 +344,50 @@ describe("useViewportTooltip", () => {
     expect(screen.getByRole("tooltip")).toBe(card);
   });
 
+  it.each(["pointer", "focus"] as const)(
+    "reads a trigger held by %s once per scroll and follows it while visible",
+    (heldBy) => {
+      mockAnchorRectangleFromLayout();
+      render(<PinnedCardFixture />);
+      const anchor = screen.getByRole("button", { name: "Stack" });
+      const lane = screen.getByTestId("lane");
+      lane.style.overflowY = "hidden";
+      let anchorTop = 80;
+      let laneBottom = 200;
+      const readAnchor = vi.fn(() =>
+        rectangle({ left: 20, top: anchorTop, width: 160, height: 26 }),
+      );
+      anchor.getBoundingClientRect = readAnchor;
+      lane.getBoundingClientRect = () => rectangle({ width: 300, height: laneBottom });
+      fireEvent.click(anchor);
+      if (heldBy === "focus") {
+        act(() => anchor.focus());
+      } else {
+        fireEvent.mouseMove(anchor, { clientX: 50, clientY: 95 });
+      }
+      const card = screen.getByRole("tooltip");
+      const initialTop = Number.parseFloat(card.style.top);
+
+      readAnchor.mockClear();
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(card.style.top).toBe(`${initialTop}px`);
+
+      readAnchor.mockClear();
+      anchorTop += 4;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("tooltip")).toBe(card);
+      expect(card.style.top).toBe(`${initialTop + 4}px`);
+
+      readAnchor.mockClear();
+      laneBottom = anchorTop;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    },
+  );
+
   it("keeps a tooltip open when an unrelated pane scrolls", () => {
     render(<TooltipFixture />);
 
@@ -364,6 +417,27 @@ describe("useViewportTooltip", () => {
     act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
 
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  // A row's delayed card started under a sidebar drag crashed the whole
+  // sidebar: the drag subscription's hide cleared the anchor it then observed.
+  it("starts no delayed tooltip during a sidebar drag", () => {
+    vi.useFakeTimers();
+    render(<DelayedTooltipFixture />);
+
+    try {
+      act(() => beginNativeDragInteraction());
+      fireEvent.mouseEnter(screen.getByRole("button"));
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    } finally {
+      act(() => endNativeDragInteraction());
+    }
+
+    fireEvent.mouseLeave(screen.getByRole("button"));
+    fireEvent.mouseEnter(screen.getByRole("button"));
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Branch details");
   });
 
   it("shows a delayed tooltip when its accessibility relationship is added", async () => {
@@ -912,11 +986,18 @@ describe("beside viewport tooltips", () => {
   } = {}) {
     vi.stubGlobal("innerWidth", options.viewportWidth ?? 1200);
     vi.stubGlobal("innerHeight", options.viewportHeight ?? 900);
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.dataset.testid === "list-anchor") return rectangle(options.anchor ?? list);
       if (this.classList.contains("app-shell")) return rectangle({ top: options.shellTop ?? 0 });
       if (this.tagName === "BUTTON") return rectangle({ top: options.rowTop ?? 160, left: 32, width: 300, height: 32 });
-      if (this.getAttribute("role") === "tooltip") return rectangle({ width: 272, height: options.cardHeight ?? 300 });
+      if (this.getAttribute("role") === "tooltip") {
+        return rectangle({
+          left: Number.parseFloat(this.style.left) || 0,
+          top: Number.parseFloat(this.style.top) || 0,
+          width: 272,
+          height: options.cardHeight ?? 300,
+        });
+      }
       return rectangle({});
     });
   }
@@ -999,6 +1080,144 @@ describe("beside viewport tooltips", () => {
     rerender(<BesideTooltipFixture content="Larger card" />);
     expect(screen.getByRole("tooltip")).toHaveTextContent("Larger card");
     expect(screen.getByRole("tooltip")).toHaveStyle({ top: "488px" });
+  });
+
+  it("shares the card and list measurements between placement and the hover bridge", () => {
+    const geometry = { anchor: { ...list, top: 680, bottom: 820 }, rowTop: 750, cardHeight: 120 };
+    const read = mockPlacement(geometry);
+    const { rerender } = render(<BesideTooltipFixture bridge />);
+    fireEvent.focus(screen.getByRole("button"));
+    const card = screen.getByRole("tooltip");
+    const bridge = card.querySelector(".tooltip-hover-bridge");
+    const listAnchor = screen.getByTestId("list-anchor");
+    expect(bridge).toHaveStyle({ display: "block", left: "-10px", top: "-70px", width: "10px", height: "190px" });
+
+    // The content changes without moving the card. Placement and the bridge
+    // use the same layout, so each box needs a single read.
+    read.mockClear();
+    rerender(<BesideTooltipFixture bridge content="Updated row details" />);
+    expect(card).toHaveTextContent("Updated row details");
+    expect(read.mock.contexts.filter((element) => element === card)).toHaveLength(1);
+    expect(read.mock.contexts.filter((element) => element === listAnchor)).toHaveLength(1);
+    expect(bridge).toHaveStyle({ left: "-10px", top: "-70px", width: "10px", height: "190px" });
+
+    // A height change moves the card up to clear the viewport edge. The bridge
+    // must reflect the new rendered position before the operator can cross it.
+    read.mockClear();
+    geometry.cardHeight = 220;
+    rerender(<BesideTooltipFixture bridge content="Expanded row details" />);
+    expect(card).toHaveStyle({ left: "366px", top: "668px" });
+    expect(read.mock.contexts.filter((element) => element === card)).toHaveLength(2);
+    expect(read.mock.contexts.filter((element) => element === listAnchor)).toHaveLength(2);
+    expect(bridge).toHaveStyle({ display: "block", left: "-10px", top: "0px", width: "10px", height: "220px" });
+  });
+});
+
+// A card told to keep an element in place puts it back at the same screen
+// position after its content changes, wherever the window lets it: the card's
+// new top is the kept top less the element's new offset, clamped to the window
+// like any other placement. A card above or below its target (a transcript
+// PR chip's) also keeps its column: placed afresh, a card grown by the merge
+// confirmation flipped beside its chip, out from under the pointer, and closed.
+describe.each([
+  { placement: "beside" as const },
+  { placement: "above-below" as const },
+])("$placement cards that keep an element in place", ({ placement }) => {
+  const PADDING = 12;
+  const VIEWPORT = 900;
+
+  function KeepFixture(props: { generation: number; keepTop?: number }) {
+    const tooltip = useViewportTooltip(placement === "beside"
+      ? {
+        className: "pr-status-card",
+        placement: "beside",
+        getAnchorRect: (target) => target.parentElement!.getBoundingClientRect(),
+      }
+      : { className: "pr-status-card", placement });
+    const update = tooltip.update;
+    const { generation, keepTop } = props;
+    useEffect(() => {
+      if (generation === 0) return;
+      const element = document.querySelector<HTMLElement>("[data-testid='kept-row']");
+      update(
+        <div data-testid="kept-row">Merge row {generation}</div>,
+        element && keepTop !== undefined ? { keep: { element, top: keepTop } } : undefined,
+      );
+    }, [generation, keepTop, update]);
+    return (
+      <div data-testid="list-anchor">
+        <button onFocus={(event) => tooltip.show(event.currentTarget, <div data-testid="kept-row">Merge row</div>)}>
+          Row
+        </button>
+        {tooltip.tooltipNode}
+      </div>
+    );
+  }
+
+  it("keeps the element where it was unless the window edge forbids it", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 860 }),
+        fc.integer({ min: 120, max: 600 }),
+        fc.integer({ min: -100, max: 200 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (rowTop, firstHeight, growth, firstPlace, secondPlace) => {
+          cleanup();
+          vi.restoreAllMocks();
+          const geometry = { height: firstHeight, offset: Math.floor(firstPlace * (firstHeight - 30)) };
+          vi.stubGlobal("innerWidth", 1200);
+          vi.stubGlobal("innerHeight", VIEWPORT);
+          vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+            if (this.dataset.testid === "list-anchor") return rectangle({ top: 100, right: 356, bottom: 260, left: 16 });
+            if (this.tagName === "BUTTON") return rectangle({ top: rowTop, left: 32, width: 300, height: 32 });
+            const card = this.closest<HTMLElement>("[role='tooltip']");
+            const cardTop = card ? Number.parseFloat(card.style.top) || 0 : 0;
+            if (this.getAttribute("role") === "tooltip") return rectangle({ top: cardTop, width: 272, height: geometry.height });
+            if (this.dataset.testid === "kept-row") return rectangle({ top: cardTop + geometry.offset, width: 240, height: 28 });
+            return rectangle({});
+          });
+          const { rerender } = render(<KeepFixture generation={0} />);
+          fireEvent.focus(screen.getByRole("button"));
+          const keptTop = screen.getByTestId("kept-row").getBoundingClientRect().top;
+          const firstLeft = screen.getByRole("tooltip").style.left;
+          // The content changes: the card grows or shrinks, the row moves inside it.
+          geometry.height = Math.max(60, firstHeight + growth);
+          geometry.offset = Math.floor(secondPlace * (geometry.height - 30));
+          rerender(<KeepFixture generation={1} keepTop={keptTop} />);
+          const maxTop = Math.max(PADDING, VIEWPORT - PADDING - geometry.height);
+          const expectedTop = Math.max(PADDING, Math.min(keptTop - geometry.offset, maxTop));
+          expect(Number.parseFloat(screen.getByRole("tooltip").style.top)).toBe(expectedTop);
+          if (expectedTop === keptTop - geometry.offset) {
+            expect(screen.getByTestId("kept-row").getBoundingClientRect().top).toBe(keptTop);
+          }
+          if (placement === "above-below") {
+            expect(screen.getByRole("tooltip").style.left).toBe(firstLeft);
+          }
+        },
+      ),
+      // A rendered tooltip is a heavy fixture: a few random runs plus named
+      // cases. The first is the counterexample the old placement failed on.
+      {
+        numRuns: 5,
+        examples: [
+          [13, 120, 0, 0, 0.011111111111111112],
+          // Low in the window: the card grows up around the kept row.
+          [800, 400, 40, 0.8, 0.85],
+          // Room on both sides: the card moves up by what grew above the row.
+          [300, 300, 40, 0.8, 0.9],
+          // Near the top: the window's top edge stops the card.
+          [20, 300, 60, 0.5, 0.7],
+          // A transcript chip low in the window, its card above it with little
+          // room to spare: the confirmation grows it, and placed afresh it
+          // went beside the chip.
+          [700, 600, 100, 0.95, 0.8075],
+          // The counterexample the inline card's fresh placement failed on: the
+          // row slid 1px inside the card, and the card stayed put around it.
+          [0, 120, 0, 0, 0.011111111111111112],
+        ],
+      },
+    );
   });
 });
 
@@ -1426,5 +1645,47 @@ describe("observeTooltipAnchor native geometry", () => {
   it("ignores floating-point roundoff and still detects a 1/64-pixel move", () => {
     expect(anchorRectsMatch({ ...baseline, top: 100 + 1e-13 }, baseline)).toBe(true);
     expect(anchorRectsMatch({ ...baseline, left: 200 + 1 / 64 }, baseline)).toBe(false);
+  });
+
+  it("exposes available vertical viewport bounds height below the macOS masthead gutter", () => {
+    const previousInnerHeight = window.innerHeight;
+    const previousPlatform = document.documentElement.dataset.platform;
+    const masthead = document.createElement("div");
+    masthead.className = "sidebar__masthead";
+    masthead.getBoundingClientRect = () => new DOMRect(0, 0, 320, 44);
+    document.body.append(masthead);
+    try {
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 });
+      document.documentElement.dataset.platform = "darwin";
+      function Fixture() {
+        const tooltip = useViewportTooltip({
+          className: "pr-status-card sidebar-thread-card",
+          placement: "beside",
+        });
+        return (
+          <>
+            <button
+              type="button"
+              onFocus={(event) => tooltip.show(event.currentTarget, "Details")}
+            >
+              Trigger
+            </button>
+            {tooltip.tooltipNode}
+          </>
+        );
+      }
+      render(<Fixture />);
+      const trigger = screen.getByRole("button", { name: "Trigger" });
+      trigger.getBoundingClientRect = () => new DOMRect(12, 160, 280, 32);
+      fireEvent.focus(trigger);
+      const shown = screen.getByRole("tooltip");
+      // 460px viewport - 12px bottom padding - 44px macOS masthead gutter = 404px
+      expect(shown.style.getPropertyValue(TOOLTIP_BOUNDS_HEIGHT_PROPERTY)).toBe("404px");
+    } finally {
+      masthead.remove();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: previousInnerHeight });
+      if (previousPlatform === undefined) delete document.documentElement.dataset.platform;
+      else document.documentElement.dataset.platform = previousPlatform;
+    }
   });
 });

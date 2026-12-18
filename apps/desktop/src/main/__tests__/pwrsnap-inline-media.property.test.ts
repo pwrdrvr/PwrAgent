@@ -223,12 +223,15 @@ it("rejects text-clipped binary resources rather than caching plausible corrupt 
 });
 
 it("keeps ordinary inline images beside retained resource previews for native and gateway activity", async () => {
+  const inlineImage = png(71);
+  const resourceImage = png(73);
+  const inlineUrl = `data:image/png;base64,${inlineImage.bytes.toString("base64")}`;
+  const localPathFor = (partUrl: string): string =>
+    fileURLToPath(decodeURIComponent(new URL(partUrl).pathname.slice(1)));
   await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 3 }), async (gateway, copies) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "pa-mixed-"));
     directories.push(dir);
-    const image = png(71);
-    const inlineUrl = `data:image/png;base64,${image.bytes.toString("base64")}`;
-    const result = { content: [...Array(copies).fill(link), { type: "image", mimeType: "image/png", data: image.bytes.toString("base64") }] };
+    const result = { content: [...Array(copies).fill(link), { type: "image", mimeType: "image/png", data: inlineImage.bytes.toString("base64") }] };
     const item = gateway
       ? { type: "dynamicToolCall", id: "mixed", tool: "call_mcp_tool", contentItems: [
           { type: "inputText", text: JSON.stringify({ source: { connectionId: "pwrsnap" }, result: { content: [link] } }) },
@@ -240,12 +243,23 @@ it("keeps ordinary inline images beside retained resource previews for native an
     } } };
     const materialized = await materializeTranscriptImageEventForRenderer(event, {
       resolveRoot: () => dir,
-      readPwrSnapMedia: async () => ({ ok: true, mimeType: "image/png", dataBase64: image.bytes.toString("base64") }),
+      readPwrSnapMedia: async () => ({ ok: true, mimeType: "image/png", dataBase64: resourceImage.bytes.toString("base64") }),
     });
     const displayed = buildLiveToolDetails(item, materialized.rendererImageParts)[0]?.images ?? [];
-    expect(displayed.map((part) => part.url)).toContain(inlineUrl);
-    expect(displayed.filter((part) => part.url.startsWith("pwragent-image:"))).toHaveLength(1);
     expect(displayed).toHaveLength(2);
+    expect(displayed.every((part) => part.url.startsWith("pwragent-image:"))).toBe(true);
+    const resourcePart = displayed.find((part) => path.basename(localPathFor(part.url)).startsWith("pwrsnap-"));
+    const inlinePart = displayed.find((part) => !path.basename(localPathFor(part.url)).startsWith("pwrsnap-"));
+    expect(resourcePart).toBeDefined();
+    expect(inlinePart).toBeDefined();
+    assertPng(await readFile(localPathFor(resourcePart!.url)), resourceImage);
+    assertPng(await readFile(localPathFor(inlinePart!.url)), inlineImage);
+
+    // Older Federation peers that only materialize PwrSnap links still keep the inline image beside the retained preview.
+    const legacyDisplayed = buildLiveToolDetails(item, [resourcePart!])[0]?.images ?? [];
+    expect(legacyDisplayed.map((part) => part.url)).toContain(inlineUrl);
+    expect(legacyDisplayed.filter((part) => part.url.startsWith("pwragent-image:"))).toHaveLength(1);
+    expect(legacyDisplayed).toHaveLength(2);
   }), { numRuns: 4 });
 });
 

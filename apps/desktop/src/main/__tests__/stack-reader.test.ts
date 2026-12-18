@@ -37,7 +37,9 @@ describe("stack catalog reads", () => {
         id: "model", source: "codex" as const, title: "Model",
         linkedDirectories: [{ id: worktree, label: "Model", kind: "worktree" as const, path: root, worktreePath: worktree }],
       }];
-      expect((await reader.read(threads, [])).stacks[0]?.layers[0]).toMatchObject({ health: "in_sync", role: "layer", thread: { key: "codex:model" } });
+      expect((await reader.read(threads, [])).stacks[0]?.layers[0]).toMatchObject({
+        health: "in_sync", localHead: head, role: "layer", thread: { key: "codex:model" },
+      });
 
       git(root, "commit", "--allow-empty", "-m", "advance trunk");
       const nextTrunk = git(root, "rev-parse", "HEAD");

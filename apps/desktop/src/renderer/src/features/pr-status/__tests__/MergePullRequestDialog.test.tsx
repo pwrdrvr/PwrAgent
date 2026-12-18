@@ -14,6 +14,7 @@ import type { PullRequestMergeService } from "../pull-request-merge-context";
  * the operator changed to, and has nothing to confirm while a wait holds it.
  */
 const THREAD = { backend: "codex", threadId: "thread-a" } as const;
+const THREAD_LINK = { title: "Release checklist", titleSource: "explicit" } as const;
 const PR: PrSummary = {
   provider: "github.com", number: 11, org: "acme", repo: "orbit", title: "Change 11",
   url: "https://github.com/acme/orbit/pull/11", baseRefName: "main",
@@ -54,6 +55,7 @@ function renderDialog(held = false, options: {
       thread={options.remote
         ? { ...THREAD, federationTarget: { scope: "remote", instanceId: "peer-a" } } as never
         : THREAD}
+      threadLink={THREAD_LINK}
       service={{ api: desktopApi as unknown as DesktopApi, merge }}
       {...(options.stack ? { stack: options.stack } : {})}
       onClose={onClose}
@@ -104,7 +106,7 @@ describe("MergePullRequestDialog", () => {
     await act(async () => {
       await user.click(screen.getByRole("button", { name: "Merge" }));
     });
-    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ method: "merge", rememberMethod: true }));
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ threadLink: THREAD_LINK, method: "merge", rememberMethod: true }));
     expect(onClose).toHaveBeenCalled();
   });
 

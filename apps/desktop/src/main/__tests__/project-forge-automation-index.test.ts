@@ -40,6 +40,53 @@ const local = (path: string, label = "openclaw"): LinkedDirectorySummary => ({
 });
 
 describe("ProjectForgeAutomationIndex", () => {
+  it.each(["listed", "new"] as const)("keeps a %s thread in its registered nested checkout for Forge dispatch", (phase) => {
+    const parent = "/Users/fixture/.codex/worktrees/branch/openclaw";
+    const paths = [parent + "/.local/a/repo", parent + "/.local/b/repo"];
+    const index = new ProjectForgeAutomationIndex();
+    const rows = paths.map(path => thread(path, [local(path, "repo")]));
+    const launchpadsByKey = Object.fromEntries([...paths, parent].map(path => [`directory:${path}`, {
+      directoryKey: `directory:${path}`, directoryLabel: path === parent ? "openclaw" : "repo",
+      directoryPath: path, directoryKind: "directory" as const,
+      backend: "codex" as const, workMode: "local" as const, executionMode: "full-access" as const,
+      prompt: "", createdAt: 1, registeredAt: 1, updatedAt: 1,
+    }]));
+    const directories = buildDirectorySummaries({
+      threads: [thread("main", [local(REPO)]), thread("managed", [local(parent)]), ...(phase === "listed" ? rows : [])],
+      launchpadsByKey,
+    });
+    index.rememberDirectories(directories);
+    const keys = () => rows.map(row => index.directoryKeyForThread({ backend: "codex", threadId: row.id }, () => row));
+    expect(keys()).toEqual(paths.map(path => `directory:${path}`));
+    expect(index.directoryKeyForThread({ backend: "codex", threadId: "managed" })).toBe(PROJECT);
+    expect(index.label(`directory:${paths[0]}`)).toBe("repo");
+    expect(index.directoryKeyForLinkedDirectories([local(parent + "/packages/lib")])).toBe(PROJECT);
+    index.set(`directory:${paths[0]}`, paused);
+    expect(rows.map(row => index.automationForThread({ backend: "codex", threadId: row.id }, () => row)?.paused))
+      .toEqual([true, undefined]);
+    // Losing a registration must not leave a stale project override in the fallback index.
+    index.rememberDirectories(buildDirectorySummaries({ threads: [thread("main", [local(REPO)])] }));
+    expect(keys()).toEqual([PROJECT, PROJECT]);
+  });
+
+  it("does not use a registered nested clone as the home for other worktrees of its origin", () => {
+    const clone = "/home/me/.codex/worktrees/one/container/.local/repo";
+    const checkout = "/home/me/.codex/worktrees/two/repo";
+    const gitOriginUrl = "https://github.com/example/repo.git";
+    const threads = [clone, checkout].map(path => ({ ...thread(path, [local(path, "repo")]), gitOriginUrl }));
+    const key = `directory:${clone}`;
+    const index = new ProjectForgeAutomationIndex();
+    index.rememberDirectories(buildDirectorySummaries({ threads, launchpadsByKey: {
+      [key]: {
+        directoryKey: key, directoryKind: "directory", directoryLabel: "repo", directoryPath: clone,
+        backend: "codex", workMode: "local", executionMode: "full-access", prompt: "",
+        createdAt: 1, registeredAt: 1, updatedAt: 1,
+      },
+    } }));
+    expect(index.threadKeysForDirectory(key)).toEqual([`codex:${clone}`]);
+    expect(index.threadKeysForDirectory(`directory:${checkout}`)).toEqual([`codex:${checkout}`]);
+  });
+
   it("answers without classifying anything while no project stores a setting", () => {
     const index = new ProjectForgeAutomationIndex();
     const lookupHint = vi.fn(() => ({ linkedDirectories: [local(REPO)] }));

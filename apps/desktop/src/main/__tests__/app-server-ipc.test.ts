@@ -1,5 +1,10 @@
+import { Pwf3CollectionId, WireErrorCode, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
+import { requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { unwrapNavigationRead } from "../../shared/navigation-ipc-result";
 import fc from "fast-check";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +17,7 @@ import type {
   AppServerListThreadsRequest,
   AppServerReadThreadResponse,
   AppServerNotification,
+  AppServerReviewContext,
   AppServerThreadSummary,
   HandoffThreadWorkspaceRequest,
   RenameThreadRequest,
@@ -26,6 +32,7 @@ import type {
   MarkThreadSeenRequest,
   NavigationThreadSummary,
   NavigationQueryPage,
+  NavigationQueryRequest,
   NavigationRemoteOwner,
   PrSummary,
   RefreshThreadPullRequestsRequest,
@@ -48,7 +55,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-tools";
 import type { ThreadPrWatchesResponse } from "@pwragent/shared/contracts/thread-pr-watches";
 import type { ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
-import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildDirectorySummaries, canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import type { PrStatusObservations } from "../app-server/thread-pull-request-summaries";
 import { DEFAULT_PROJECT_FORGE_AUTOMATION } from "@pwragent/shared/project-forge-automation";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
@@ -108,6 +116,13 @@ const federationMock = vi.hoisted(() => {
     setThreadAgent: vi.fn(),
     setThreadTokenMiser: vi.fn(),
     inspectTokenMiserOutput: vi.fn(async () => ({ available: false })),
+    readTranscriptPdfBytes: vi.fn(
+      async (
+        _request?: { path: string },
+        _options?: { signal?: AbortSignal },
+      ): Promise<{ data: Uint8Array }> => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }),
+    ),
+    readThread: vi.fn(),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -196,16 +211,20 @@ const federationMock = vi.hoisted(() => {
     remoteBackend,
     remoteThreadSummaries,
     runtime: {
+      readPwf3Collection: vi.fn(),
       connectedPeerTargets: vi.fn((): Array<{
         target: { scope: "remote"; instanceId: string };
         label: string;
         capabilities: string[];
       }> => []),
       health: vi.fn(async () => ({ instanceId: "pwr_local" })),
+      knownLocalInstanceId: vi.fn(() => "pwr_local"),
       searchThreadContent: vi.fn<DesktopFederationRuntime["searchThreadContent"]>(),
       hydrateThreadMessageOrigins: vi.fn(async (response) => response),
       remoteBackend: vi.fn(() => remoteBackend),
       remoteTargetSupportsCapability: vi.fn(() => true),
+      connectedOwnerGrants: vi.fn<DesktopFederationRuntime["connectedOwnerGrants"]>(),
+      setEventSubscriptions: vi.fn(),
       remoteNavigationSnapshot: vi.fn(),
       remoteNavigationQueryPage: vi.fn(),
       // The owner's page as it arrived. Tests supply it through
@@ -220,6 +239,8 @@ const federationMock = vi.hoisted(() => {
       remoteNavigationSelectedDetail: vi.fn(),
       remoteNavigationQueueProjection: vi.fn(),
       onRemoteBackendEvent: vi.fn(() => () => {}),
+      onPeerStatusChanged: vi.fn(() => () => {}),
+      setFactoryPeerHandler: vi.fn(),
       remoteThreadSummaries: vi.fn(() => remoteThreadSummaries),
       ungroupRemoteChildrenOfArchivedThread: vi.fn(async () => undefined),
     },
@@ -303,10 +324,12 @@ const readLocalHeadPastPrHead = vi.hoisted(() =>
 
 const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
 function navigationReadHandler(method: string): (...args: unknown[]) => Promise<unknown> {
-  return (event, params, consumerId) => handlers.get("owner:request")!(event, { method, params }, consumerId);
+  return async (event, params, consumerId) =>
+    unwrapNavigationRead(await handlers.get("owner:request")!(event, { method, params }, consumerId));
 }
 
 const getStartupProviderRefreshStatus = vi.fn();
+const readStartupNavigationThreads = vi.fn<() => Promise<AppServerThreadSummary[]> | undefined>();
 const isIncompleteThreadList = vi.fn((_threads: unknown) => false);
 const listThreads = vi.fn(async (request?: {
   archived?: boolean;
@@ -787,9 +810,10 @@ const setForgeToolRuleWriter = vi.fn();
 const setForgeProjectLabelResolver = vi.fn();
 const setThreadPullRequestStatusToolHandler = vi.fn();
 const setThreadPullRequestCanonicalizer = vi.fn();
+const setStackThreadActivityReader = vi.fn<(reader?: (key: string) => Promise<import("../stacks/stack-reader").StackThreadActivity>) => void>();
 const canonicalizeNavigationThreadPullRequests = vi.fn(async (threads: NavigationThreadSummary[],
   _demand?: import("../pr-status/pr-metadata-process").PrMetadataDemand, _verify?: boolean) => threads);
-const canonicalizeNavigationPullRequests = vi.fn(async (prs: PrSummary[], _demand?: unknown) => prs);
+const canonicalizeNavigationPullRequests = vi.fn(async (prs: PrSummary[], _demand?: unknown, _verifyAttachments?: boolean) => prs);
 const setLocalPullRequestAuthorityResolver = vi.fn();
 const setThreadPullRequestWatchToolHandler = vi.fn();
 const setThreadDependencyToolHandler = vi.fn();
@@ -1004,7 +1028,7 @@ const scheduleThreadPrAutoDispatch = vi.fn(async () => ({
 const beginThreadPrAutoDispatch = vi.fn(async () => ({
   status: "disabled" as const,
 }));
-const restoreThreadPrAutoDispatchAfterBusy = vi.fn(async () => undefined);
+const refundThreadPrAutoDispatch = vi.fn(async () => undefined);
 const renewThreadPrAutoDispatchLease = vi.fn(async () => false);
 const finishThreadPrAutoDispatch = vi.fn(async () => undefined);
 const cancelThreadPrAutoDispatch = vi.fn(async () => false);
@@ -1140,6 +1164,7 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../shell/window-channels", () => ({
+  isLocalMainWindowWebContents: (sender: { id?: number } | undefined) => sender?.id === 44,
   federationTargetForChannelSubscriber: () => undefined,
   subscribersForChannel: vi.fn(() => [
     {
@@ -1202,9 +1227,10 @@ vi.mock("../storage/desktop-overlay-store", () => ({
     getPrAutoDispatchBudgetStatus,
     peekPrAutoDispatchBudgetStatus: (...args: Parameters<typeof getPrAutoDispatchBudgetStatus>) => getPrAutoDispatchBudgetStatus(...args),
     resumePrAutoDispatchBudget,
+    hasPrAutoFixFingerprintBlockingSchedule: async () => false,
     scheduleThreadPrAutoDispatch,
     beginThreadPrAutoDispatch,
-    restoreThreadPrAutoDispatchAfterBusy,
+    refundThreadPrAutoDispatch,
     renewThreadPrAutoDispatchLease,
     finishThreadPrAutoDispatch,
     cancelThreadPrAutoDispatch,
@@ -1216,6 +1242,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({
     registerThreadPrStatusWatch,
     retireArchivedThreadPrAutomation: async () => [],
     isThreadPrStatusWatchClaimActive: async () => true,
+    hasActiveChecksWatch: async () => true,
     claimThreadPrStatusWatches,
     releaseThreadPrStatusWatch,
     renewThreadPrStatusWatchLease,
@@ -1265,6 +1292,7 @@ vi.mock(import("../app-server/directory-registration-service"), async (importOri
 vi.mock("../app-server/backend-registry", () => {
   const registry = {
     archiveThread,
+    threadArchiveBusy: vi.fn(() => undefined),
     restoreThread,
     archiveWorktree,
     restoreWorktree,
@@ -1308,9 +1336,14 @@ vi.mock("../app-server/backend-registry", () => {
     getLocalFilePrivateStorageRoots: () => [],
     setThreadPullRequestStatusToolHandler,
     setThreadPullRequestCanonicalizer,
+    setStackThreadActivityReader,
+    readStackThreadActivity: (key: string) => setStackThreadActivityReader.mock.lastCall?.[0]?.(key) ?? Promise.resolve({}),
     setPullRequestReferenceResolver: vi.fn(),
     setThreadPrimaryGitRepositoryReader: vi.fn(),
     setThreadAutoCompactionReader: vi.fn(),
+    setThreadTurnRecoveryReader: vi.fn(),
+    setThreadTurnRecoveryController: vi.fn(),
+    setThreadTurnRecoveryOperatorActivityHook: vi.fn(),
     setThreadProjectRepositoryResolver: vi.fn(),
     setLocalPullRequestAuthorityResolver,
     setThreadPullRequestWatchToolHandler,
@@ -1334,8 +1367,10 @@ vi.mock("../app-server/backend-registry", () => {
     getQueuedExecutionModesSnapshot: () => ({}),
     getQueuedTurnsSnapshot: () => ({}),
     getQueuedTurnsForThread: () => [],
+    iterateQueuedTurnSummaries: () => [],
     getQueuedExecutionModeForThread: () => undefined,
     getStartupProviderRefreshStatus,
+    readStartupNavigationThreads,
     isIncompleteThreadList,
     rememberCompleteNavigationSnapshot,
     rememberNavigationVisibilityIndex: rememberCompleteNavigationSnapshot,
@@ -1443,6 +1478,76 @@ async function disposeAppServerIpcHandlers(): Promise<void> {
 }
 
 describe("app server ipc", () => {
+  it("binds collection.read to the federation window's owner", async () => {
+    registerAppServerIpcHandlers();
+    const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };
+    const value = { kind: "Unchanged", collection_rev: new Uint8Array(32), resume_seq: 7n };
+    const read = federationMock.runtime.readPwf3Collection;
+    read.mockClear().mockResolvedValueOnce({ ok: true, value });
+    const handle = handlers.get("pwf3:collection.read")!;
+    const sender = { sender: { id: 999 } };
+    const result = await handle(sender, encodeCbor(requestMap(request))) as Pwf3IpcResult<Uint8Array>;
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(decodeCollectionResponse(result.value)).toEqual({ ok: true, value });
+    expect(read).toHaveBeenCalledExactlyOnceWith({ scope: "remote", instanceId: "window_owner" }, expect.objectContaining(request));
+
+    await expect(handle(sender, new Uint8Array([0]))).resolves.toMatchObject({
+      ok: false, error: { code: WireErrorCode.ERR_INVALID_REQUEST },
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("includes mode-only queue changes in local PWF3 pages and describe manifests", async () => {
+    const source = await import("../app-server/navigation-query-source");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const { detail, describe: describeRequest } = await import("@pwragent/shared/contracts/pwf3-registry");
+    const { decodeValue, encodeValue } = await import("@pwragent/shared/contracts/pwf3-schema");
+    const { body } = await import("@pwragent/federation/pwf3-navigation/wire");
+    const thread = { backend: "codex", threadId: "local-mode" };
+    const index = vi.spyOn(source, "loadLocalNavigationQueryIndex").mockResolvedValue({
+      directories: [], threads: [{ source: "codex", id: thread.threadId, title: "Local", titleSource: "derived",
+        linkedDirectories: [], inbox: { inInbox: false } }],
+    });
+    const mode = vi.spyOn(getDesktopBackendRegistry(), "getQueuedExecutionModeForThread");
+    onTestFinished(() => { mode.mockRestore(); index.mockRestore(); });
+    registerAppServerIpcHandlers();
+    const sender = { sender: { id: 44 } };
+    const request = { collection_id: Pwf3CollectionId.THREAD_QUEUE, scope_params: tuple(tuple(thread.threadId, thread.backend), "summary") };
+    const read = async (known_rev?: Uint8Array) => {
+      const ipc = await handlers.get("pwf3:collection.read")!(sender,
+        encodeCbor(requestMap({ ...request, known_rev }))) as Pwf3IpcResult<Uint8Array>;
+      if (!ipc.ok) throw new Error("Expected local collection");
+      const page = decodeCollectionResponse(ipc.value);
+      if (!page.ok || page.value.kind !== "Page") throw new Error("Expected a fresh queue page");
+      const header = await handlers.get("pwf3:thread.describe")!(sender,
+        encodeCbor(encodeValue(describeRequest, { thread, viewOnly: true }))) as Pwf3IpcResult<Uint8Array>;
+      if (!header.ok) throw new Error("Expected local description");
+      const queue = decodeValue(detail, body(header.value)).header.manifest.get(Pwf3CollectionId.THREAD_QUEUE);
+      expect(queue?.rev).toEqual(page.value.collection_rev);
+      return page.value;
+    };
+    const before = await read();
+    mode.mockReturnValue({ mode: "auto", queuedAt: 4, nativeMode: "plan" });
+    const after = await read(before.collection_rev);
+    expect(after.metadata).toEqual(tuple("auto", "plan"));
+    expect(after.collection_rev).not.toEqual(before.collection_rev);
+  });
+
+  it("allows Factory commands only from the local main frame", async () => {
+    const { FACTORY_ADMISSION_CHANNEL } = await import("../../shared/ipc");
+    registerAppServerIpcHandlers();
+    const command = vi.fn(async () => ({ row: { phase: "armed" } }));
+    registerAppServerShellIpcHandlers({ command } as unknown as Parameters<typeof registerAppServerShellIpcHandlers>[0]);
+    const handle = handlers.get(FACTORY_ADMISSION_CHANNEL)!;
+    const mainFrame = {};
+    const request = { action: "arm" };
+    expect(() => handle({ sender: { id: 999, mainFrame }, senderFrame: mainFrame }, request)).toThrow("local operator");
+    expect(() => handle({ sender: { id: 44, mainFrame }, senderFrame: {} }, request)).toThrow("local operator");
+    await expect(handle({ sender: { id: 44, mainFrame }, senderFrame: mainFrame }, request))
+      .resolves.toMatchObject({ row: { phase: "armed" } });
+    expect(command).toHaveBeenCalledExactlyOnceWith(request);
+  });
+
   it("routes remote directory pins and moves to the selected owner", async () => {
     const { NAVIGATION_SET_DIRECTORY_PIN_CHANNEL, NAVIGATION_REORDER_DIRECTORY_PINS_CHANNEL } = await import("../../shared/ipc");
     registerAppServerIpcHandlers();
@@ -1468,9 +1573,9 @@ describe("app server ipc", () => {
     const target = { scope: "remote" as const, instanceId: "pwr_laptop" };
     const cause = "Owner state changed during the directory check (codex, thread/status/changed, thread busy-thread).";
     federationMock.runtime.remoteMarkNavigationDirectorySeen.mockRejectedValueOnce(new Error(cause));
-    federationMock.runtime.navigationActionOwnerLabel.mockReturnValueOnce("Fixture Laptop (pwr_laptop)");
+    federationMock.runtime.navigationActionOwnerLabel.mockReturnValueOnce("Fixture Laptop");
     await expect(appServerService.markNavigationDirectorySeen({ directoryKey: "workspace:/scratch", federationTarget: target }))
-      .rejects.toThrow(`Could not mark workspace:/scratch read on Fixture Laptop (pwr_laptop): ${cause}`);
+      .rejects.toThrow(`Could not mark workspace:/scratch read on Fixture Laptop: ${cause}`);
     expect(federationMock.runtime.navigationActionOwnerLabel).toHaveBeenLastCalledWith(target);
   });
 
@@ -1729,6 +1834,7 @@ describe("app server ipc", () => {
     withThreadWorkspaceMutation.mockClear();
     setThreadPullRequestStatusToolHandler.mockClear();
     setThreadPullRequestCanonicalizer.mockClear();
+    setStackThreadActivityReader.mockClear();
     setLocalPullRequestAuthorityResolver.mockClear();
     setThreadPullRequestWatchToolHandler.mockClear();
     setThreadDependencyToolHandler.mockClear();
@@ -1775,7 +1881,7 @@ describe("app server ipc", () => {
     resumePrAutoDispatchBudget.mockClear();
     scheduleThreadPrAutoDispatch.mockClear();
     beginThreadPrAutoDispatch.mockClear();
-    restoreThreadPrAutoDispatchAfterBusy.mockClear();
+    refundThreadPrAutoDispatch.mockClear();
     renewThreadPrAutoDispatchLease.mockClear();
     finishThreadPrAutoDispatch.mockClear();
     cancelThreadPrAutoDispatch.mockClear();
@@ -1814,6 +1920,35 @@ describe("app server ipc", () => {
   afterEach(async () => {
     await disposeAppServerIpcHandlers();
     overlayStoreFixture.stable = undefined;
+  });
+
+  it("releases retained navigation reads before another owner changes the clock", async () => {
+    const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const unsubscribe = vi.fn();
+    registerAppServerIpcHandlers();
+    const registry = getDesktopBackendRegistry();
+    onEvent.mockImplementationOnce(() => unsubscribe);
+    // Advance timers independently of the next fixture's fixed Date.now().
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_797_575_201_966);
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await loadLocalNavigationQueryIndex({ registry, callerReason: "owner-disposal" });
+      expect(unsubscribe).not.toHaveBeenCalled();
+      expect(schedule).toHaveBeenCalledWith(expect.any(Function), 1_000);
+      await disposeAppServerIpcHandlers();
+      const released = unsubscribe.mock.calls.length;
+      schedule.mockClear();
+      now.mockReturnValue(20_000_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(schedule.mock.calls.map(([, delay]) => delay)).toEqual([]);
+      expect(released).toBe(1);
+    } finally {
+      schedule.mockRestore();
+      now.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("does not construct a backend registry during disposal", async () => {
@@ -1906,8 +2041,49 @@ describe("app server ipc", () => {
       vi.mocked(subscribersForChannel).mockReturnValueOnce([sender]);
       await handler?.({ sender: {} });
       expect(acknowledge).toHaveBeenCalledTimes(1);
+      // A remote federation viewer (id === 999 in the shell/window mock) cannot
+      // acknowledge this machine's GitHub CLI auth notice even if subscribed.
+      const remoteSender = { id: 999 };
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handler?.({ sender: remoteSender });
+      expect(acknowledge).toHaveBeenCalledTimes(1);
     } finally {
       acknowledge.mockRestore();
+    }
+  });
+
+  it("isolates local PR auto-dispatch budget and bundled Git LFS ack IPC from remote federation viewers", async () => {
+    const {
+      APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL,
+      APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL,
+      BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { subscribersForChannel } = await import("../shell/window-channels");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const getBudget = vi.spyOn(appServerService, "getPrAutoDispatchBudgetStatus");
+    const resumeBudget = vi.spyOn(appServerService, "resumePrAutoDispatchBudget");
+    const ackLfs = vi.spyOn(appServerService, "acknowledgeBundledGitLfsAdvisory")
+      .mockImplementation(() => {});
+    registerAppServerIpcHandlers();
+    const remoteSender = { id: 999 };
+    try {
+      await expect(
+        handlers.get(APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL)?.({ sender: remoteSender }),
+      ).resolves.toEqual({ availableTokens: 0, capacity: 0, refillPerMinute: 0, paused: false });
+      expect(getBudget).not.toHaveBeenCalled();
+
+      await expect(
+        handlers.get(APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL)?.({ sender: remoteSender }),
+      ).rejects.toThrow("A remote window cannot resume this machine's PR auto-dispatch budget.");
+      expect(resumeBudget).not.toHaveBeenCalled();
+
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handlers.get(BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL)?.({ sender: remoteSender });
+      expect(ackLfs).not.toHaveBeenCalled();
+    } finally {
+      getBudget.mockRestore();
+      resumeBudget.mockRestore();
+      ackLfs.mockRestore();
     }
   });
 
@@ -2008,6 +2184,71 @@ describe("app server ipc", () => {
       await expect(handler!({}, { path: nonPdfPath })).rejects.toThrow(
         "no longer a PDF",
       );
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("routes remote PDF reads to the owning peer and guards local reads to retained copies", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-read-transcript-pdf-ipc-"));
+    const outside = path.join(root, "outside.pdf");
+    await writeFile(outside, "%PDF-1.7\n");
+    try {
+      const { NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL } = await import("../../shared/ipc");
+      registerAppServerIpcHandlers();
+      const handler = handlers.get(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL);
+      expect(handler).toBeDefined();
+
+      const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+      const remotePath = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+      const senderListeners = new Map<string, () => void>();
+      const sender = {
+        id: 1,
+        once: vi.fn((event: string, listener: () => void) => {
+          senderListeners.set(event, listener);
+        }),
+        off: vi.fn((event: string) => {
+          senderListeners.delete(event);
+        }),
+      };
+      const remoteResponse = await handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(remoteResponse).toEqual({ data: new Uint8Array([37, 80, 68, 70, 45]) });
+      expect(federationMock.remoteBackend.readTranscriptPdfBytes).toHaveBeenCalledWith(
+        { path: remotePath },
+        { signal: expect.any(AbortSignal) },
+      );
+      expect(sender.off).toHaveBeenCalledWith("destroyed", expect.any(Function));
+
+      // Destroying the Files window aborts an in-flight federated PDF read.
+      let capturedSignal: AbortSignal | undefined;
+      federationMock.remoteBackend.readTranscriptPdfBytes.mockImplementationOnce(
+        async (_req: unknown, options?: { signal?: AbortSignal }) => {
+          capturedSignal = options?.signal;
+          return await new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => {
+              reject(options.signal?.reason ?? new Error("aborted"));
+            }, { once: true });
+          });
+        },
+      );
+      const inFlight = handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(capturedSignal?.aborted).toBe(false);
+      senderListeners.get("destroyed")?.();
+      await expect(inFlight).rejects.toThrow("PDF viewer window closed.");
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // A federation window without a remote target is never served local disk.
+      await expect(handler!({ sender: { id: 999 } }, { path: outside }))
+        .rejects.toThrow("Remote attachments cannot be read on the viewing instance.");
+      // A local window still gets only a retained copy, never an arbitrary PDF.
+      await expect(handler!({ sender: { id: 1 } }, { path: outside }))
+        .rejects.toThrow("Only attachments retained with a thread");
     } finally {
       await rm(root, { force: true, recursive: true });
     }
@@ -2223,6 +2464,40 @@ describe("app server ipc", () => {
     }
   });
 
+  it("decides the waits on an archived thread and marks peers' waits on it done", async () => {
+    // Archive ends a prerequisite thread. Before the fix nothing reacted, and a
+    // wait on its PR read "Waiting for a primary-workspace PR" forever.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { THREAD_DEPENDENCY_ARCHIVED_REASON } = await import("../app-server/thread-dependency-coordinator");
+    const handleThreadEvent = vi.fn(async () => undefined);
+    const agent = { handleThreadEvent } as unknown as import("../app-server/thread-dependency-coordinator").ThreadDependencyCoordinator;
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const service = appServerService as unknown as {
+      getThreadDependencyCoordinator: () => typeof agent;
+      markPeerWaitsOnEndedThreadsDone: (isEnded: (thread: { backend: string; threadId: string }) => boolean | Promise<boolean>, note: string) => Promise<void>;
+    };
+    const coordinator = vi.spyOn(service, "getThreadDependencyCoordinator").mockReturnValue(agent);
+    const peers = vi.spyOn(service, "markPeerWaitsOnEndedThreadsDone").mockResolvedValue(undefined);
+    try {
+      // A burst of archives (Archive Settled) lists each peer once.
+      for (const threadId of ["worker", "second-worker"]) {
+        appServerService.handleAgentEventForDependencies({ backend: "claude", notification: {
+          method: "thread/archived", params: { threadId },
+        } as AppServerNotification });
+      }
+      await vi.waitFor(() => expect(peers).toHaveBeenCalled());
+      expect(peers).toHaveBeenCalledTimes(1);
+      expect(handleThreadEvent.mock.calls).toEqual([[{ backend: "claude", threadId: "worker" }], [{ backend: "claude", threadId: "second-worker" }]]);
+      const [isEnded, note] = peers.mock.calls[0]!;
+      expect(note).toBe(THREAD_DEPENDENCY_ARCHIVED_REASON);
+      expect(await Promise.all(["worker", "second-worker", "other"].map(async (threadId) => await isEnded({ backend: "claude", threadId }))))
+        .toEqual([true, true, false]);
+    } finally {
+      coordinator.mockRestore(); peers.mockRestore(); mode.mockRestore();
+    }
+  });
+
   it("retries a ready continuation when its locked consumer is unlocked", async () => {
     const { appServerService } = await import("../shell/ipc/app-server");
     const appState = await import("../state/app-state");
@@ -2242,6 +2517,138 @@ describe("app server ipc", () => {
       expect(handleThreadEvent).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "consumer" }, undefined, true);
     } finally {
       coordinator.mockRestore(); mode.mockRestore();
+    }
+  });
+
+  it("asks the PR poller to re-read a Continue After wait's PRs under the keys its targets use", async () => {
+    // The coordinator's model test fakes this hop. A key the poller does not
+    // list would make every forced read a silent no-op.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
+      backgroundPrPollingEnabled: boolean;
+      refreshDependencyPrStatus: (request: { check: readonly string[]; read: readonly string[] }) => Promise<{ prUrl: string; reason: string }[]>;
+      collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
+      dependencyPollSnapshot?: unknown;
+    };
+    const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
+    const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
+    service.prPollingScheduler = { refreshNow };
+    service.dependencyPollSnapshot = undefined;
+    const pr: PrSummary = { provider: "github.com", org: "Fixture", repo: "Dependency-Observations", number: 7,
+      url: "https://github.com/Fixture/Dependency-Observations/pull/7", state: "passing" };
+    const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(pr) }]);
+    try {
+      service.backgroundPrPollingEnabled = false;
+      await expect(service.refreshDependencyPrStatus({ check: [pr.url], read: [pr.url] })).resolves.toEqual([
+        { prUrl: pr.url, reason: "background pull request status is off in Settings → Git." },
+      ]);
+      expect(refreshNow).not.toHaveBeenCalled();
+      service.backgroundPrPollingEnabled = true;
+      // A PR asked for under a minute ago is checked but not read again.
+      await expect(service.refreshDependencyPrStatus({ check: [pr.url], read: [] })).resolves.toEqual([]);
+      expect(refreshNow).not.toHaveBeenCalled();
+      await expect(service.refreshDependencyPrStatus({ check: [pr.url], read: [pr.url] })).resolves.toEqual([]);
+      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(pr)]);
+    } finally {
+      targets.mockRestore();
+      service.prPollingScheduler = previous.scheduler;
+      service.backgroundPrPollingEnabled = previous.polling;
+    }
+  });
+
+  it("reports a Continue After PR the poller does not list, with why, instead of asking for a read that never happens", async () => {
+    // `refreshNow` drops a key its full pass does not list. A PR whose only
+    // thread is in a paused project is one: the wait must name that cause.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
+      backgroundPrPollingEnabled: boolean;
+      attachedPrsByThreadKey: Map<string, { backend: string; prs: PrSummary[] }>;
+      refreshDependencyPrStatus: (request: { check: readonly string[]; read: readonly string[] }) => Promise<{ prUrl: string; reason: string }[]>;
+      collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
+      threadKeyForgeAutomation: (threadKey: string) => unknown;
+      getOverlayStore: () => { listAllActiveThreadPrStatusWatches: () => Promise<unknown[]> };
+      prRepositoryAliases: { canonicalizeKey: (key: string) => string };
+      dependencyPollSnapshot?: unknown;
+    };
+    const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
+    const refreshNow = vi.fn(async (_prKeys: readonly string[]) => undefined);
+    service.prPollingScheduler = { refreshNow };
+    service.backgroundPrPollingEnabled = true;
+    service.dependencyPollSnapshot = undefined;
+    const pr = (number: number): PrSummary => ({ provider: "github.com", org: "fixture", repo: "dependency-reads", number,
+      url: `https://github.com/fixture/dependency-reads/pull/${number}`, state: "passing", lifecycleState: "open" });
+    const [polled, paused, untracked, renamed] = [pr(1), pr(2), pr(3), pr(4)];
+    // An attachment target keeps the key of the repository's old name; the
+    // wait asks under the forge's current name.
+    const renamedTargetKey = buildPullRequestStatusKey({ ...renamed, repo: "dependency-reads-old",
+      url: "https://github.com/fixture/dependency-reads-old/pull/4" });
+    expect(renamedTargetKey).not.toBe(buildPullRequestStatusKey(renamed));
+    const canonicalize = service.prRepositoryAliases.canonicalizeKey.bind(service.prRepositoryAliases);
+    const aliases = vi.spyOn(service.prRepositoryAliases, "canonicalizeKey")
+      .mockImplementation((key) => key === renamedTargetKey ? buildPullRequestStatusKey(renamed) : canonicalize(key));
+    const threadKey = "codex:paused-project-thread";
+    service.attachedPrsByThreadKey.set(threadKey, { backend: "codex", prs: [paused] });
+    const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey(polled) }, { prKey: renamedTargetKey }]);
+    const automation = vi.spyOn(service, "threadKeyForgeAutomation")
+      .mockImplementation((key) => key === threadKey ? { paused: true, prWatches: true } : undefined);
+    const overlay = vi.spyOn(service, "getOverlayStore")
+      .mockReturnValue({ listAllActiveThreadPrStatusWatches: async () => [] });
+    try {
+      const all = [polled.url, paused.url, untracked.url, renamed.url];
+      await expect(service.refreshDependencyPrStatus({ check: all, read: all })).resolves.toEqual([
+        { prUrl: paused.url, reason: "its project is paused in Forge Automation." },
+        { prUrl: untracked.url, reason: "no active thread tracks it, so PwrAgent does not poll it." },
+      ]);
+      // Only PRs the poller lists are asked for, under the keys its targets use.
+      expect(refreshNow).toHaveBeenCalledExactlyOnceWith([buildPullRequestStatusKey(polled), renamedTargetKey]);
+    } finally {
+      overlay.mockRestore(); automation.mockRestore(); targets.mockRestore(); aliases.mockRestore();
+      service.dependencyPollSnapshot = undefined;
+      service.attachedPrsByThreadKey.delete(threadKey);
+      service.prPollingScheduler = previous.scheduler;
+      service.backgroundPrPollingEnabled = previous.polling;
+    }
+  });
+
+  it.each([10, 40])("collects the poller's targets once for a sweep over %i held Continue After waits", async (waits) => {
+    // Each wait held for fresh CI checks its PRs on every evaluation. Before
+    // the shared snapshot a sweep collected every target and read every PR
+    // watch once per wait: waits x targets per sweep, on the serialized queue.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      prPollingScheduler?: { refreshNow: (prKeys: readonly string[]) => Promise<void> };
+      backgroundPrPollingEnabled: boolean;
+      refreshDependencyPrStatus: (request: { check: readonly string[]; read: readonly string[] }) => Promise<{ prUrl: string; reason: string }[]>;
+      collectPrPollTargetsWithWatches: () => Promise<{ prKey: string }[]>;
+      getOverlayStore: () => { listAllActiveThreadPrStatusWatches: () => Promise<unknown[]> };
+      dependencyPollSnapshot?: unknown;
+    };
+    const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
+    service.prPollingScheduler = { refreshNow: vi.fn(async () => undefined) };
+    service.backgroundPrPollingEnabled = true;
+    service.dependencyPollSnapshot = undefined;
+    const url = (number: number) => `https://github.com/fixture/dependency-sweep/pull/${number}`;
+    const targets = vi.spyOn(service, "collectPrPollTargetsWithWatches")
+      .mockResolvedValue([{ prKey: buildPullRequestStatusKey({ provider: "github.com", org: "fixture", repo: "dependency-sweep", number: 1, url: url(1) }) }]);
+    const listWatches = vi.fn(async () => []);
+    const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue({ listAllActiveThreadPrStatusWatches: listWatches });
+    try {
+      // Every wait shares #1 and holds one PR the poller does not list.
+      for (let wait = 0; wait < waits; wait++) {
+        const check = [url(1), url(100 + wait)];
+        await expect(service.refreshDependencyPrStatus({ check, read: [] })).resolves.toHaveLength(1);
+      }
+      expect({ waits, collections: targets.mock.calls.length, watchReads: listWatches.mock.calls.length })
+        .toEqual({ waits, collections: 1, watchReads: 1 });
+    } finally {
+      overlay.mockRestore(); targets.mockRestore();
+      service.dependencyPollSnapshot = undefined;
+      service.prPollingScheduler = previous.scheduler;
+      service.backgroundPrPollingEnabled = previous.polling;
     }
   });
 
@@ -2658,6 +3065,214 @@ describe("app server ipc", () => {
     expect(listThreads).toHaveBeenCalledTimes(2);
   });
 
+  it.each([64, 128, 256])("bounds outstanding PR repository reads for %i startup rows", async (size) => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const origin = { host: "github.com", owner: "fixture", repo: "project" };
+    const rows = Array.from({ length: size }, (_, index) => {
+      const id = `inventory-budget-${index}`;
+      return {
+        id, source: "codex", title: id, titleSource: "explicit",
+        linkedDirectories: [{ id, kind: "local", label: "Checkout", path: id }],
+        prs: [githubPr({ number: index + 1, org: "fixture", repo: "project", state: "pending",
+          url: `https://github.com/fixture/project/pull/${index + 1}` })],
+      };
+    });
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    listThreads.mockResolvedValue(rows as never);
+    let outstanding = 0;
+    let peak = 0;
+    resolveGitHubRepoForDirectory.mockImplementation(async () => {
+      peak = Math.max(peak, ++outstanding);
+      entered.resolve();
+      await release.promise;
+      outstanding--;
+      return origin;
+    });
+    registerAppServerIpcHandlers();
+    const started = startAppServerOwnerNavigation();
+    try {
+      await entered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(peak).toBeLessThanOrEqual(32);
+    } finally {
+      release.resolve();
+      await started;
+    }
+    expect(resolveGitHubRepoForDirectory).toHaveBeenCalledTimes(size);
+    expect(peak).toBeLessThanOrEqual(32);
+    expect(rows.every(({ id }) => appServerService.readPrimaryGitRepository("codex", id) === "github.com/fixture/project")).toBe(true);
+  });
+
+  it.each(["removed", "settled"] as const)("retires queued owner PR probes when their threads are %s", async (change) => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const git = await import("../app-server/git-executable");
+    const { prGitSubprocessCaller } = await import("../diagnostics/git-subprocess-diagnostics");
+    const { resolveGitHubRepoForDirectory: readOrigin, clearGitHubRemoteCache } =
+      await vi.importActual<typeof import("../pr-status/git-remote")>("../pr-status/git-remote");
+    const admitted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    const row = (id: string, number: number): AppServerThreadSummary & { prs: PrSummary[] } => ({
+      id, source: "codex", title: id, titleSource: "explicit",
+      linkedDirectories: [{ id, kind: "local", label: "Checkout", path: id }],
+      prs: [githubPr({ number, org: "fixture", repo: "project", state: "passing",
+        url: `https://github.com/fixture/project/pull/${number}` })],
+    });
+    // Hold the inventory's admitted reads. More paths are demanded than the
+    // production pool can admit, even if another reader already has a slot.
+    const runGit = vi.spyOn(git, "runGitCommand").mockImplementation(async (cwd, _args, options) => {
+      if (options?.purpose !== "pr-remotes" || prGitSubprocessCaller.getStore() !== "pr-owner-navigation-inventory") {
+        return { stdout: "", stderr: "" };
+      }
+      starts.push(cwd);
+      admitted.resolve();
+      await release.promise;
+      return { stdout: "local\0remote.origin.url\nhttps://github.com/fixture/project.git\0", stderr: "" };
+    });
+    onTestFinished(() => { release.resolve(); runGit.mockRestore(); clearGitHubRemoteCache(); });
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    const obsolete = Array.from({ length: 17 }, (_, index) => row(`obsolete-inventory-${index}`, index + 1));
+    listThreads.mockResolvedValue(obsolete as never);
+    resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, options));
+    registerAppServerIpcHandlers();
+    const started = startAppServerOwnerNavigation();
+    try {
+      await admitted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const admittedCount = starts.length;
+      const successor = row("current-inventory", 100);
+      listThreads.mockResolvedValue([successor, ...(change === "settled" ? obsolete.map((thread) =>
+        ({ ...thread, settledAt: 1 })) : [])] as never);
+      emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+      release.resolve();
+      await started;
+
+      // Only a generation that can still publish may start owner-only Git
+      // work. Retiring it must still let the current generation finish.
+      expect(starts.slice(admittedCount)).toEqual([successor.id]);
+      expect(appServerService.readPrimaryGitRepository("codex", successor.id)).toBe("github.com/fixture/project");
+      expect(syncThreadPrAutoDispatchCandidatesBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        threads: [{ backend: "codex", threadId: successor.id, prKeys: [buildPullRequestStatusKey(successor.prs![0]!)] }],
+      }));
+    } finally {
+      release.resolve();
+      await started;
+    }
+  });
+
+  it("leaves the PR work of a settled tray dormant until a new owner inventory releases it", async () => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const row = (id: string, number: number, options: { settledAt?: number; parentThreadId?: string; terminal?: boolean } = {}) => ({
+      id, source: "codex" as const, title: id, titleSource: "explicit" as const,
+      linkedDirectories: [{ id, kind: "local" as const, label: "Checkout", path: id }],
+      prs: [githubPr({ number, org: "fixture", repo: "project", state: options.terminal ? "merged" : "passing",
+        url: `https://github.com/fixture/project/pull/${number}` })],
+      ...options,
+    });
+    const root = { ...row("filed-root", 101, { settledAt: 1 }), prAutoDispatchEnabled: true };
+    const child = row("filed-child", 102, { parentThreadId: root.id, settledAt: 1, terminal: true });
+    const active = row("active-thread", 103);
+    const rows = [root, child, active];
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    listThreads.mockResolvedValue(rows as never);
+    resolveGitHubRepoForDirectory.mockResolvedValue({ host: "github.com", owner: "fixture", repo: "project" });
+    registerAppServerIpcHandlers();
+    await startAppServerOwnerNavigation();
+
+    expect(resolveGitHubRepoForDirectory.mock.calls.map(([cwd]) => cwd)).toEqual([active.id]);
+    expect(refreshThreadGitWorkingStates.mock.lastCall?.[0].map(({ id }) => id)).toEqual([active.id]);
+    expect(syncThreadPrAutoDispatchCandidatesBatch.mock.lastCall?.[0].threads.map(({ threadId }) => threadId)).toEqual([active.id]);
+    expect(rememberCompleteNavigationSnapshot.mock.lastCall?.[0].threads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: root.id, prs: root.prs }),
+      expect.objectContaining({ id: child.id, prs: child.prs }),
+    ]));
+    appServerService["backgroundPrPollingEnabled"] = true;
+    const openKey = buildPullRequestStatusKey(root.prs[0]!);
+    const childKey = buildPullRequestStatusKey(child.prs[0]!);
+    const watch = { watchId: "persisted", backend: "codex", threadId: root.id, prKey: openKey,
+      prUrl: root.prs[0]!.url, prNumber: 101, headSha: "a".repeat(40), kind: "terminal",
+      notifyOn: ["merged"], createdAt: 1, failureHandledByAutoFix: false };
+    listAllActiveThreadPrStatusWatches.mockResolvedValueOnce([watch] as never);
+    expect((await appServerService["collectPrPollTargetsWithWatches"]()).map(({ prKey, durableWatch }) => [prKey, durableWatch]))
+      .toEqual([[buildPullRequestStatusKey(active.prs[0]!), undefined], [openKey, true]]);
+    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
+    expect(resolveGitHubRepoForDirectory.mock.calls.map(([cwd]) => cwd)).toEqual([active.id]);
+
+    const moved = { ...root, settledAt: undefined, pinnedRank: "a1",
+      gitOriginUrl: "https://github.com/fixture/project.git",
+      linkedDirectories: [{ ...root.linkedDirectories[0]!, path: "relinked-checkout" }] };
+    isIncompleteThreadList.mockReturnValue(true);
+    listThreads.mockResolvedValue([moved, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
+    expect.soft(resolveGitHubRepoForDirectory).toHaveBeenCalledWith("relinked-checkout", expect.objectContaining({ fresh: true }));
+    appServerService["backgroundPrPollingEnabled"] = true;
+    expect.soft(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
+
+    listThreads.mockResolvedValue([moved, { ...child, settledAt: undefined }, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect.soft(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
+    expect(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).not.toContain(childKey);
+
+    publishLocalEvent.mockClear();
+    listThreads.mockResolvedValue([{ ...moved, settledAt: 2, pinnedRank: undefined }, child, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", notification: {
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: root.id, ciWatchMarksChanged: false },
+    } }));
+  });
+
+  it("uses a settled terminal watch's saved checkout for both stack admission and verified cleanup", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const threadId = "parked-merge-watch";
+    const checkout = "/watch/parked-checkout";
+    const pr = githubPr({ number: 111, org: "fixture", repo: "project", state: "merged",
+      explicitlyAttached: true, linkedDirectoryPaths: [checkout],
+      url: "https://github.com/fixture/project/pull/111", mergedAt: 1_000 });
+    const prKey = buildPullRequestStatusKey(pr);
+    const watch = { watchId: "parked", backend: "codex" as const, threadId, prKey,
+      prUrl: pr.url, prNumber: pr.number, headSha: "a".repeat(40), kind: "terminal" as const,
+      notifyOn: ["merged" as const], createdAt: 1, failureHandledByAutoFix: false };
+    getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId, prs: [pr], settledAt: 1 });
+    listAllActiveThreadPrStatusWatches.mockResolvedValueOnce([watch] as never);
+    const preflight = vi.spyOn(appServerService["stackReader"], "preflightCatalogs").mockResolvedValue([
+      { status: "unavailable", directory: checkout } as never,
+    ]);
+    const cleanupThread = vi.fn(async () => ({}));
+    const internals = appServerService as unknown as { getSandboxPrCleanup: () => unknown };
+    const cleanup = vi.spyOn(internals, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
+    onTestFinished(() => { preflight.mockRestore(); cleanup.mockRestore(); });
+    registerAppServerIpcHandlers();
+
+    const options = appServerService["getPrStatusWatchCoordinator"]()["options"];
+    await expect.soft(options.stackHold?.(pr)).resolves.toBe("Held while stack settlement is unavailable");
+    await expect.soft(options.stackHold?.(pr, watch)).resolves.toBe("Held while stack settlement is unavailable");
+    expect.soft(preflight.mock.calls.map(([directories]) => directories)).toEqual([[checkout], [checkout]]);
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId);
+    expect(cleanupThread).not.toHaveBeenCalled();
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect.soft(cleanupThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId, createdBefore: 1_000 });
+    getThreadOverlayState.mockResolvedValueOnce({ backend: "codex", threadId, prs: [pr] })
+      .mockResolvedValueOnce({ backend: "codex", threadId, prs: [] });
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect(cleanupThread).toHaveBeenCalledTimes(1);
+    expect(appServerService.isPullRequestLocallyMonitored(prKey)).toBe(false);
+  });
+
   it.each([20, 40])("only validates demanded PR rows across owner inventory and page reads (%i checkouts)", async (size) => {
     onTestFinished(isolateProcessGitEnvironment());
     const { startAppServerOwnerNavigation } = await import("../shell/ipc/app-server");
@@ -2692,8 +3307,9 @@ describe("app server ipc", () => {
     canonicalizeNavigationPullRequests.mockImplementation(async (prs) => await canonicalizer(prs));
 
     const handler = navigationReadHandler("backend.getNavigationQueryPage")!;
-    const read = async (query: import("@pwragent/shared/contracts/navigation").NavigationQueryRequest["query"], known?: NavigationQueryPage) =>
-      await handler({ sender: { id: 90490, once: vi.fn() } }, { protocol: 2, consumer: "main-sidebar", pageSize: 1, query,
+    const read = async (query: import("@pwragent/shared/contracts/navigation").NavigationQueryRequest["query"],
+      known?: NavigationQueryPage, link?: { consumer: "exact-link"; readReason?: "demand" }) =>
+      await handler({ sender: { id: 90490, once: vi.fn() } }, { protocol: 2, consumer: "remote-window", pageSize: 1, query, ...link,
         ...(known ? { completeBaselineRevision: known.countsRevision } : {}) }) as NavigationQueryPage;
 
     await read({ kind: "directory-index" });
@@ -2708,6 +3324,13 @@ describe("app server ipc", () => {
     expect(runner).not.toHaveBeenCalled();
     expect(readNavigationPullRequests).not.toHaveBeenCalled();
     const exact = (index: number) => ({ kind: "exact" as const, identities: [{ backend: "codex" as const, threadId: `page-${index}` }] });
+    for (const readReason of [undefined, "demand"] as const) {
+      const link = await read(exact(0), undefined, { consumer: "exact-link", readReason });
+      expect(link.entries.map(({ row }) => row.id)).toEqual(["page-0"]);
+      expect(link.entries[0]?.row.prs).toBeUndefined();
+    }
+    expect(readNavigationPullRequests).not.toHaveBeenCalled();
+    expect(runner).not.toHaveBeenCalled();
     const first = await read(exact(0));
     expect(first.entries[0]?.row.prs ?? []).toEqual([]);
     expect(readNavigationPullRequests).toHaveBeenCalledExactlyOnceWith([{ backend: "codex", threadId: "page-0" }]);
@@ -2802,15 +3425,16 @@ describe("app server ipc", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")("uses one Git config read per standard clone checkout in the owner PR inventory", async () => {
+  it.skipIf(process.platform === "win32")("shares proved wildcard and single-branch config across sibling checkouts with explicitly selected bundled Git", async () => {
     const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
     const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
     const { bundledGitDirectory, bundledGitExecutable, configureBundledGit } = await import("../bundled-git");
     const { runGitCommand } = await import("../app-server/git-executable");
+    const checkoutConfig = await import("../pr-status/pr-remote-heads");
     const { gitSubprocessDiagnostics, prGitSubprocessCaller } = await import("../diagnostics/git-subprocess-diagnostics");
     const { resolveGitHubRepoForDirectory: readOrigin, clearGitHubRemoteCache, parseForgeRemote } =
       await vi.importActual<typeof import("../pr-status/git-remote")>("../pr-status/git-remote");
-    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-owner-single-branch-"));
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-owner-clone-config-")));
     const restore = isolateProcessGitEnvironment(root);
     const fleet = process.env.PWRAGENT_MEASURE_SINGLE_BRANCH_INVENTORY;
     configureBundledGit(process.env.PWRAGENT_INVENTORY_GIT_RESOURCES ?? path.dirname(bundledGitDirectory()));
@@ -2821,13 +3445,16 @@ describe("app server ipc", () => {
       restore();
       await rm(root, { recursive: true, force: true });
     });
+    process.env.GIT_CONFIG_SYSTEM = path.join(root, "system-config");
+    delete process.env.GIT_CONFIG_NOSYSTEM;
+    await writeFile(process.env.GIT_CONFIG_SYSTEM, "[core]\n\tabbrev = 12\n");
     const source = path.join(root, "source");
     const branchName = fleet ? "main" : "release/v1";
     await runGitCommand(root, ["init", "-b", branchName, source]);
     await runGitCommand(source, ["-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
       "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"]);
     const rows: (AppServerThreadSummary & { prs: PrSummary[] })[] = [];
-    const expected: Array<{ id: string; key: string; cwd: string; variant: string }> = [];
+    const expected: Array<{ id: string; key: string; cwd: string; clone: string; variant: string }> = [];
     for (const variant of ["single-branch", "wildcard"]) {
       const groups = Array.from({ length: fleet ? 36 : 1 }, (_, index) => index);
       const clones = await Promise.all(groups.map(async (index) => {
@@ -2841,7 +3468,7 @@ describe("app server ipc", () => {
         const refspec = (await runGitCommand(clone, ["config", "--get", "remote.origin.fetch"])).stdout.trim();
         const branch = variant === "single-branch" ? branchName : "*";
         expect(refspec).toBe(`+refs/heads/${branch}:refs/remotes/origin/${branch}`);
-        for (let index = 0; index < (fleet ? 10 : 1); index++) {
+        for (let index = 0; index < (fleet ? 10 : 2); index++) {
           const cwd = `${clone}-checkout-${index}`;
           await runGitCommand(clone, ["worktree", "add", "--detach", cwd]);
           const names = (await runGitCommand(cwd, ["remote"])).stdout.trim();
@@ -2853,7 +3480,7 @@ describe("app server ipc", () => {
             url: `https://${remote.host}/${remote.owner}/${remote.repo}/pull/${rows.length + 1}` });
           rows.push({ id, source: "codex", title: "Clone fixture", titleSource: "explicit",
             linkedDirectories: [{ id, kind: "worktree", label: "Checkout", path: clone, worktreePath: cwd }], prs: [pr] });
-          expected.push({ id, key: `${remote.host}/${remote.owner}/${remote.repo}`, cwd, variant });
+          expected.push({ id, key: `${remote.host}/${remote.owner}/${remote.repo}`, cwd, clone, variant });
         }
       }
     }
@@ -2861,6 +3488,8 @@ describe("app server ipc", () => {
     getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
     listThreads.mockResolvedValue(rows as never);
     resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, options));
+    const fullCheckoutProof = vi.spyOn(checkoutConfig, "observeLinkedPrCheckout");
+    onTestFinished(() => { fullCheckoutProof.mockRestore(); });
     const starts = new Map<string, string[]>();
     const startGit = gitSubprocessDiagnostics.startGit.bind(gitSubprocessDiagnostics);
     const diagnostics = vi.spyOn(gitSubprocessDiagnostics, "startGit").mockImplementation((cwd, args, purpose) => {
@@ -2874,8 +3503,8 @@ describe("app server ipc", () => {
     registerAppServerIpcHandlers();
     await startAppServerOwnerNavigation();
 
-    // Native Git owns the target, and only one effective config sample is
-    // needed for either clone shape with a canonical Git executable.
+    // The owner must match each checkout's native origin. The ordinary
+    // checkout and config witnesses allow borrowing for both refspecs.
     expect(expected.map(({ id }) => appServerService.readPrimaryGitRepository("codex", id)))
       .toEqual(expected.map(({ key }) => key));
     if (fleet) {
@@ -2886,11 +3515,16 @@ describe("app server ipc", () => {
       }
       await writeFile(fleet, JSON.stringify(counts, null, 2));
     }
-    for (const variant of ["wildcard", "single-branch"]) {
-      expect(new Set(expected.filter((row) => row.variant === variant).map(({ cwd }) =>
-        (starts.get(cwd) ?? []).map((command) => command.split(" ", 1)[0]).join(", "))))
-        .toEqual(new Set(["config"]));
+    const startsByClone = new Map<string, string[]>();
+    for (const { clone, cwd } of expected) {
+      const commands = startsByClone.get(clone) ?? [];
+      commands.push(...(starts.get(cwd) ?? []));
+      startsByClone.set(clone, commands);
     }
+    for (const commands of startsByClone.values()) {
+      expect(commands).toEqual([expect.stringMatching(/^config .*--show-origin/)]);
+    }
+    expect(new Set(fullCheckoutProof.mock.calls.map(([cwd]) => cwd))).toEqual(new Set(expected.map(({ cwd }) => cwd)));
   });
 
   it("keeps dormant attachments polling by number across checkout-cache expiry and validates a selected checkout", async () => {
@@ -3281,9 +3915,17 @@ describe("app server ipc", () => {
         lifecycleState: terminal ? "merged" : "open", explicitlyAttached: true,
         url: `https://github.com/fixture/project/pull/${index + 1}` })],
     }));
-    resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, {
-      ...options, resolveSshHostname: async () => "github.com",
-    }));
+    // Make the missing checkout finish before the two valid checkouts. PR
+    // ownership must follow each thread's checkout regardless of completion order.
+    const missingCheckoutRead = Promise.withResolvers<void>();
+    resolveGitHubRepoForDirectory.mockImplementation(async (cwd, options) => {
+      if (cwd !== restoredPath) await missingCheckoutRead.promise;
+      try {
+        return await readOrigin(cwd!, { ...options, resolveSshHostname: async () => "github.com" });
+      } finally {
+        if (cwd === restoredPath) missingCheckoutRead.resolve();
+      }
+    });
     overlayStoreFixture.stable = getDesktopOverlayStore();
     getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
     listThreads.mockResolvedValue(rows as never);
@@ -3370,7 +4012,7 @@ describe("app server ipc", () => {
       setThreadPrAttachment: (key: string, attachment: { backend: "codex"; primaryRepoKey: string; prs: PrSummary[] }) => void;
       getOverlayStore: () => typeof store;
       getPrAutoDispatchWinner: (pr: PrSummary, prKey: string) => Promise<{ threadId: string } | undefined>;
-      getSandboxerPrCleanup: () => unknown;
+      getSandboxPrCleanup: () => unknown;
       cleanupThreadSandboxesIfDone: (backend: "codex", threadId: string) => Promise<unknown>;
       backgroundPrPollingEnabled: boolean;
       prAutoDispatchAllowed: boolean;
@@ -3382,7 +4024,7 @@ describe("app server ipc", () => {
     service.prAutoDispatchAllowed = true;
     const winner = await service.getPrAutoDispatchWinner(pr, prKey);
     const cleanupThread = vi.fn(async (_request: { backend: string; threadId: string }) => ({}));
-    vi.spyOn(service, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+    vi.spyOn(service, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
     for (const candidate of candidates) {
       service.setThreadPrAttachment(`codex:${candidate.threadId}`, {
         backend: "codex", primaryRepoKey: "github.com/fixture/project",
@@ -3423,6 +4065,27 @@ describe("app server ipc", () => {
     expect(syncThreadPrAutoDispatchCandidates.mock.lastCall?.[0]).toMatchObject({ prKeys: [] });
     const owner = setLocalPullRequestAuthorityResolver.mock.lastCall?.[0];
     expect(owner(buildPullRequestStatusKey(pr))).toBe(false);
+  });
+
+  it("starts no owner inventory read for a known child's resume and turn-start notifications", async () => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    registerAppServerIpcHandlers();
+    await startAppServerOwnerNavigation();
+    listThreads.mockClear();
+    const threadId = "existing-child";
+    for (const notification of [
+      { method: "thread/started", params: { threadId, navigationChanged: false } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "idle" } } },
+      { method: "turn/started", params: { threadId, turn: { id: "turn" } } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "active" } } },
+    ] as const) appServerService.handleAgentEventForPrAttachments({ backend: "codex", notification });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(listThreads).not.toHaveBeenCalled();
+    appServerService.handleAgentEventForPrAttachments({ backend: "codex", notification: {
+      method: "thread/started", params: { threadId: "new-child" },
+    } });
+    await vi.waitFor(() => expect(listThreads).toHaveBeenCalledTimes(1));
   });
 
   it("does not repopulate owner metadata when startup finishes after shutdown", async () => {
@@ -3504,7 +4167,7 @@ describe("app server ipc", () => {
     await vi.waitFor(() => expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({
       notification: {
         method: "thread/prWatches/updated",
-        params: { backend: "codex", threadId: "thread-1" },
+        params: { backend: "codex", threadId: "thread-1", ciWatchMarksChanged: false },
       },
     })));
     expect(syncThreadPrAutoDispatchCandidates).toHaveBeenCalledTimes(1);
@@ -3910,6 +4573,42 @@ describe("app server ipc", () => {
       expect(listThreads).not.toHaveBeenCalled();
     } finally {
       service.prActivity = previous;
+    }
+  });
+
+  it("re-evaluates Continue After waits when background PR polling is turned off, and not on an unchanged read", async () => {
+    // Turning polling off sends no PR event, so a held wait would keep
+    // claiming a recheck that cannot happen until something else evaluated it.
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const handlePrEvent = vi.fn(async () => undefined);
+    const service = appServerService as unknown as {
+      getOverlayStore(): { peekPrAutoDispatchBudgetStatus: () => Promise<{ paused: boolean }> };
+      syncPrPollingSchedulerState(): void;
+      stopPrPollingScheduler(): void;
+      threadDependencyCoordinator?: unknown;
+      settledBackgroundPrPolling?: boolean;
+    };
+    const previous = { coordinator: service.threadDependencyCoordinator, settled: service.settledBackgroundPrPolling };
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const overlay = vi.spyOn(service, "getOverlayStore")
+      .mockReturnValue({ peekPrAutoDispatchBudgetStatus: async () => ({ paused: false }) });
+    const stopped = vi.spyOn(service, "stopPrPollingScheduler");
+    service.threadDependencyCoordinator = { handlePrEvent };
+    service.settledBackgroundPrPolling = true;
+    prAutomationSettings.state.backgroundPrPollingEnabled = false;
+    try {
+      for (let read = 0; read < 2; read++) {
+        await new Promise<void>((resolve) => {
+          stopped.mockImplementationOnce(resolve);
+          service.syncPrPollingSchedulerState();
+        });
+      }
+      expect(handlePrEvent).toHaveBeenCalledExactlyOnceWith();
+    } finally {
+      stopped.mockRestore(); overlay.mockRestore(); mode.mockRestore();
+      service.threadDependencyCoordinator = previous.coordinator;
+      service.settledBackgroundPrPolling = previous.settled;
     }
   });
 
@@ -4347,6 +5046,52 @@ describe("app server ipc", () => {
     }
     return response.data.pullRequestWatch;
   }
+
+  it.each(["success", "merged"] as const)("attributes guidance requested while arming a PR %s watch to that watch", async (event) => {
+    const pr = githubPr({
+      number: 3198, org: "pwrdrvr", repo: "PwrAgent", state: "pending",
+      headSha: "a".repeat(40), url: "https://github.com/pwrdrvr/PwrAgent/pull/3198",
+    });
+    const watch = await prepareWatchForAttachedPr(pr, { fetchedAt: Date.now() });
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const owner = appServerService as unknown as {
+      threadStackGuidance(prs: PrSummary[], source: string): Promise<{ text: string }[]>;
+    };
+    const guidance = vi.spyOn(owner, "threadStackGuidance");
+    try {
+      const response = await watch({ backend: "codex", threadId: "thread-1", url: pr.url, notifyOn: [event] });
+      expect(pullRequestWatchOf(response).armed).toBe(true);
+      expect(guidance.mock.calls.map(([, source]) => source)).toEqual(["pr-watch", "pr-watch"]);
+    } finally {
+      guidance.mockRestore();
+    }
+  });
+
+  it.each([
+    ["merged", "success", 0],
+    ["closed", "failure", 60_000],
+  ] as const)("replays a PR's %s observation that arrives before its CI watch is inserted", async (lifecycleState, outcome, age) => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const pending = githubPr({
+      number: 3195, org: "pwrdrvr", repo: "PwrAgent", state: "pending", headSha: "a".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/3195",
+    });
+    const watchHandler = await prepareWatchForAttachedPr(pending, { fetchedAt: Date.now() - age - 1000 });
+    const final = { ...pending, lifecycleState };
+    const fetchedAt = Date.now() - age;
+    const replay = vi.spyOn(appServerService["getPrStatusWatchCoordinator"](), "handleStatusSnapshot").mockResolvedValue(0);
+    onTestFinished(() => replay.mockRestore());
+    registerThreadPrStatusWatch.mockImplementationOnce(async ({ watch }) => {
+      appServerService["prStatusRegistry"].set(buildPullRequestStatusKey(final), { pr: final, fetchedAt });
+      return { status: "watching", existed: false, watch };
+    });
+
+    await watchHandler({ backend: "codex", threadId: "thread-1", notifyOn: [outcome] });
+
+    // A terminal PR leaves the poll rotation. Registration must offer the
+    // final canonical observation even if that poll could not see the watch.
+    expect(replay).toHaveBeenCalledExactlyOnceWith(final, fetchedAt);
+  });
 
   it("arms a CI watch after rerun_failed_ci_jobs while the cache still holds the replaced failure", async () => {
     const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
@@ -4856,6 +5601,110 @@ describe("app server ipc", () => {
       summaries.mockRestore();
       candidates.mockRestore(); startScheduler.mockRestore(); scheduledStore.mockRestore();
       state.mockRestore(); mode.mockRestore(); overlay.mockRestore(); db.close();
+    }
+  });
+
+  it("releases only the threads still filed away when Settle's release runs", async () => {
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { openInMemoryStateDb } = await import("./sqlite-test-utils");
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    const root = { backend: "codex" as const, threadId: "settled-root" };
+    const child = { backend: "codex" as const, threadId: "settled-child" };
+    store.setThreadsSettled({ threads: [root, child], settled: true, at: 1 });
+    await store.setThreadParent({ ...child, parentThreadId: root.threadId, parentThreadBackend: "codex" });
+    const empty = async () => [];
+    const service = appServerService as unknown as {
+      getOverlayStore: () => typeof store;
+      pendingWakeReaders: () => unknown;
+      pendingWakeStoppers: () => unknown;
+      threadDependencyCoordinator?: unknown;
+    };
+    const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue(store);
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const readers = vi.spyOn(service, "pendingWakeReaders").mockReturnValue({
+      prWatches: empty, prWatchHistory: empty, autoFix: empty, dependencies: empty,
+      scheduledActions: () => ({ actions: [] }), monitors: () => [], monitorWakesTripped: () => false,
+      recentSubAgents: empty, backendTasks: empty, backendWakes: () => [], hold: async () => undefined, heldEntries: () => [],
+    });
+    const stoppers = vi.spyOn(service, "pendingWakeStoppers").mockReturnValue({});
+    const previous = service.threadDependencyCoordinator;
+    const markSettledPrerequisitesDone = vi.fn(async () => undefined);
+    service.threadDependencyCoordinator = { markSettledPrerequisitesDone };
+    try {
+      // A sub-thread is filed away with its settled parent; an unsettled thread is not.
+      await appServerService.releaseSettledThreads([root, child, { backend: "codex", threadId: "never-settled" }]);
+      expect(markSettledPrerequisitesDone).toHaveBeenCalledExactlyOnceWith([root, child]);
+      // An Undo or turn start before the release ran un-settled the tray: it keeps everything.
+      store.setThreadsSettled({ threads: [root, child], settled: false, at: 2 });
+      markSettledPrerequisitesDone.mockClear();
+      readers.mockClear();
+      await appServerService.releaseSettledThreads([root, child]);
+      expect(markSettledPrerequisitesDone).not.toHaveBeenCalled();
+      expect(readers).not.toHaveBeenCalled();
+    } finally {
+      service.threadDependencyCoordinator = previous;
+      stoppers.mockRestore(); readers.mockRestore(); mode.mockRestore(); overlay.mockRestore(); db.close();
+    }
+  });
+
+  it("catches up a reconnecting peer's waits on threads filed away or archived here, asking that peer alone", async () => {
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const appState = await import("../state/app-state");
+    const { openInMemoryStateDb } = await import("./sqlite-test-utils");
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    store.setThreadsSettled({
+      threads: [
+        { backend: "codex", threadId: "settled-root" },
+        { backend: "codex", threadId: "settled-child" },
+      ],
+      settled: true,
+      at: 1,
+    });
+    await store.setThreadParent({ backend: "codex", threadId: "settled-child", parentThreadId: "settled-root", parentThreadBackend: "codex" });
+    store.observeArchivedThreads([{ backend: "codex", threadId: "archived-worker" }], 2);
+    const { THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON } = await import("../app-server/thread-dependency-coordinator");
+    const service = appServerService as unknown as { getOverlayStore: () => typeof store };
+    const overlay = vi.spyOn(service, "getOverlayStore").mockReturnValue(store);
+    const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+    const peerWait = (id: string, threadId: string) => ({
+      id, backend: "codex" as const, threadId: "waiting", status: "waiting" as const, mode: "all" as const, onFailure: "notify" as const,
+      createdAt: 1, updatedAt: 1, evidence: [],
+      conditions: [{ backend: "codex" as const, threadId, when: "marked_done" as const, target: { scope: "remote" as const, instanceId: "pwr_local" } }],
+    });
+    const listed: string[] = [];
+    const marked: string[] = [];
+    const notes: Record<string, string | undefined> = {};
+    const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
+    const previousManage = backend.manageThreadDependencies;
+    backend.manageThreadDependencies = vi.fn(async (request: { action: string; dependencyId?: string; note?: string }) => {
+      if (request.action === "active") {
+        listed.push("active");
+        return { dependencies: [peerWait("on-child", "settled-child"), peerWait("on-unsettled", "never-settled"),
+          peerWait("on-archived", "archived-worker")] };
+      }
+      marked.push(request.dependencyId!);
+      notes[request.dependencyId!] = request.note;
+      return { dependencies: [] };
+    });
+    federationMock.runtime.connectedPeerTargets.mockReturnValue([
+      { target: { scope: "remote", instanceId: "pwr_peer" }, label: "Peer", capabilities: [] },
+      { target: { scope: "remote", instanceId: "pwr_other" }, label: "Other", capabilities: [] },
+    ]);
+    try {
+      await appServerService.catchUpPeerWaitsOnSettledThreads("pwr_peer");
+      // Filed away with its settled parent, or archived; the other thread was never either.
+      expect(marked).toEqual(["on-child", "on-archived"]);
+      expect(notes).toEqual({ "on-child": THREAD_DEPENDENCY_SETTLED_REASON, "on-archived": THREAD_DEPENDENCY_ARCHIVED_REASON });
+      expect(listed).toEqual(["active"]);
+    } finally {
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([]);
+      backend.manageThreadDependencies = previousManage;
+      mode.mockRestore(); overlay.mockRestore(); db.close();
     }
   });
 
@@ -5458,7 +6307,7 @@ describe("app server ipc", () => {
     });
   });
 
-  it("cancels the project's pending repairs on pause, and polls and re-offers its PR watches on resume", async () => {
+  it("cancels the project's pending repairs and re-evaluates waits on pause, and polls and re-offers its PR watches on resume", async () => {
     const { appServerService } = await import("../shell/ipc/app-server");
     const appState = await import("../state/app-state");
     onTestFinished(() => resetProjectForgeAutomationIndexForTests());
@@ -5481,6 +6330,7 @@ describe("app server ipc", () => {
       getThreadDependencyCoordinator: () => unknown;
       prPollingScheduler: unknown;
       backgroundPrPollingEnabled: boolean;
+      dependencyPollSnapshot?: unknown;
     };
     const previous = { scheduler: service.prPollingScheduler, polling: service.backgroundPrPollingEnabled };
     const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
@@ -5490,13 +6340,19 @@ describe("app server ipc", () => {
     try {
       service.prPollingScheduler = scheduler;
       service.backgroundPrPollingEnabled = true;
+      // A target list taken before the pause must not answer the waits' re-evaluation.
+      service.dependencyPollSnapshot = { takenAt: Date.now(), listed: Promise.resolve(new Map()) };
       await appServerService.setProjectForgeAutomation({
         directoryKey: project,
         automation: { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true },
       });
+      expect(service.dependencyPollSnapshot).toBeUndefined();
       expect(cancelPendingDisallowedByProject).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "thread-1" });
       expect(scheduler.tick).not.toHaveBeenCalled();
       expect(listPendingTerminalWatches).not.toHaveBeenCalled();
+      // Pausing sends no PR event: a Continue After wait whose read was just
+      // dropped must be re-evaluated to stop claiming a recheck.
+      expect(handlePrEvent).toHaveBeenCalledExactlyOnceWith();
 
       await appServerService.setProjectForgeAutomation({
         directoryKey: project,
@@ -5504,7 +6360,7 @@ describe("app server ipc", () => {
       });
       expect(scheduler.noteThreadInteraction).toHaveBeenCalledExactlyOnceWith(["codex:thread-1"]);
       expect(scheduler.tick).toHaveBeenCalledTimes(1);
-      expect(handlePrEvent).toHaveBeenCalledTimes(1);
+      expect(handlePrEvent).toHaveBeenCalledTimes(2);
       // A merge or close seen while paused left its watch pending; resume re-offers it.
       expect(listPendingTerminalWatches).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "thread-1", unobservedOnly: true });
       expect(cancelPendingDisallowedByProject).toHaveBeenCalledTimes(1);
@@ -5786,6 +6642,830 @@ describe("app server ipc", () => {
     expect(owner(buildPullRequestStatusKey(attached))).toBe(false);
   });
 
+  it("auto-attaches and arms an unattached primary-repo PR by url or number, with undo guidance", async () => {
+    const pr777 = githubPr({
+      number: 777, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/npm_and_yarn/fontsource/geist-sans-5.3.1",
+      headSha: "6".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+    });
+    const pr779 = githubPr({
+      number: 779, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/npm_and_yarn/fontsource/geist-mono-5.3.1",
+      headSha: "7".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/779",
+    });
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-multi-pr"
+      ? {
+          id: "thread-multi-pr",
+          title: "Prepare Dependabot font bumps",
+          source: "codex",
+          gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/mxnvslww/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => ({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      executionMode: "full-access",
+      extraLinkedDirectories: [],
+      prs: [...storedOverlayPrs],
+    }));
+    addThreadPullRequestReference.mockImplementation(async ({ pr }) => {
+      storedOverlayPrs.push(pr);
+      return {
+        backend: "codex",
+        threadId: "thread-multi-pr",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) => {
+      if (url.toLowerCase() === pr777.url.toLowerCase()) return pr777;
+      if (url.toLowerCase() === pr779.url.toLowerCase()) return pr779;
+      return undefined;
+    });
+    registerThreadPrStatusWatch.mockClear();
+    addThreadPullRequestReference.mockClear();
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    const first = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      url: pr777.url,
+    });
+    expect(first).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          autoAttached: {
+            prKey: "github.com/pwrdrvr/pwrgit#777",
+            prUrl: pr777.url,
+            prNumber: 777,
+          },
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#777", headSha: pr777.headSha },
+        },
+      },
+    });
+    if (first?.ok && "pullRequestWatch" in first.data) {
+      expect(first.data.pullRequestWatch.message).toContain("github.com/pwrdrvr/PwrGit#777");
+      expect(first.data.pullRequestWatch.message).toContain("detach_thread_pull_request");
+      expect(first.data.pullRequestWatch.message).toContain("watch_thread_pull_request");
+      expect(first.data.pullRequestWatch.message).toContain(first.data.pullRequestWatch.watch?.watchId ?? "");
+    }
+
+    // Second PR in the same turn works by bare PR number against the primary repo.
+    const second = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      number: 779,
+    });
+    expect(second).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          autoAttached: {
+            prKey: "github.com/pwrdrvr/pwrgit#779",
+            prUrl: pr779.url,
+            prNumber: 779,
+          },
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#779", headSha: pr779.headSha },
+        },
+      },
+    });
+    expect(addThreadPullRequestReference).toHaveBeenCalledTimes(2);
+    expect(registerThreadPrStatusWatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("property: watch_thread_pull_request auto-attaches iff the PR belongs to the thread's primary repository", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 9999 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (prNumber, sameRepo, passNumberOnly) => {
+          const repo = sameRepo ? "PwrGit" : "OtherRepo";
+          const url = `https://github.com/pwrdrvr/${repo}/pull/${prNumber}`;
+          const candidate = githubPr({
+            number: prNumber,
+            org: "pwrdrvr",
+            repo,
+            state: "pending",
+            headSha: "a".repeat(40),
+            url,
+          });
+          const threadId = `thread-prop-${prNumber}-${sameRepo}-${passNumberOnly}`;
+          getCachedThreadSummary.mockImplementation(({ threadId: requestedId }) => requestedId === threadId
+            ? {
+                id: threadId,
+                title: "Property check",
+                source: "codex",
+                gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+                linkedDirectories: [{
+                  id: "/repo/PwrGit",
+                  kind: "worktree",
+                  label: "PwrGit",
+                  path: "/repo/PwrGit",
+                  worktreePath: "/worktrees/prop/PwrGit",
+                }],
+                updatedAt: 2000,
+              } as never
+            : undefined);
+          resolveGitHubRepoForDirectory.mockResolvedValue({
+            host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+          } as never);
+          getThreadOverlayState.mockResolvedValue({
+            backend: "codex",
+            threadId,
+            executionMode: "full-access",
+            extraLinkedDirectories: [],
+            prs: [],
+          });
+          addThreadPullRequestReference.mockClear();
+          registerThreadPrStatusWatch.mockClear();
+          fetchPullRequestByUrl.mockImplementation(async ({ url: requested }) =>
+            requested.toLowerCase() === url.toLowerCase() ? candidate : undefined
+          );
+
+          const args = passNumberOnly && sameRepo
+            ? { backend: "codex" as const, threadId, number: prNumber }
+            : { backend: "codex" as const, threadId, url };
+          const response = await watchHandler?.(args);
+          if (sameRepo) {
+            expect(response).toMatchObject({
+              ok: true,
+              data: {
+                pullRequestWatch: {
+                  armed: true,
+                  autoAttached: { prNumber, repo: "PwrGit" },
+                },
+              },
+            });
+            expect(addThreadPullRequestReference).toHaveBeenCalledOnce();
+          } else {
+            expect(response).toMatchObject({ ok: false, error: { code: "not_found" } });
+            expect(addThreadPullRequestReference).not.toHaveBeenCalled();
+            expect(registerThreadPrStatusWatch).not.toHaveBeenCalled();
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("hydrates a stub attached PR without headSha before arming a CI watch", async () => {
+    const stubPr = githubPr({
+      number: 780, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: undefined,
+      explicitlyAttached: true,
+      url: "https://github.com/pwrdrvr/PwrGit/pull/780",
+    });
+    const livePr = githubPr({
+      number: 780, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: "8".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/780",
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+      url === stubPr.url ? livePr : undefined
+    );
+    registerThreadPrStatusWatch.mockClear();
+
+    const response = await requestWatchForAttachedPr(stubPr, ["success", "failure"], {
+      url: stubPr.url,
+      gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+    });
+    expect(response).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#780", headSha: livePr.headSha },
+        },
+      },
+    });
+    expect(registerThreadPrStatusWatch).toHaveBeenCalledOnce();
+  });
+
+  it("updates prKey on repo rename during stub hydration and passes hydrated headRefName to local head check", async () => {
+    const stubPr = githubPr({
+      number: 781, org: "legacyorg", repo: "PwrGit", state: "pending",
+      headSha: undefined,
+      headRefName: undefined,
+      explicitlyAttached: true,
+      linkedDirectoryPaths: ["/worktrees/hydrate/PwrGit"],
+      url: "https://github.com/legacyorg/PwrGit/pull/781",
+    });
+    const renamedLivePr = githubPr({
+      number: 781, org: "pwrdrvr", repo: "PwrGit", state: "failing",
+      headRefName: "dependabot/font-rename",
+      headSha: "9".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/781",
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+      url.toLowerCase() === stubPr.url.toLowerCase() ? renamedLivePr : undefined
+    );
+    readLocalHeadPastPrHead.mockResolvedValueOnce("1".repeat(40));
+    registerThreadPrStatusWatch.mockClear();
+
+    const response = await requestWatchForAttachedPr(stubPr, ["success", "failure"], {
+      url: stubPr.url,
+      gitOriginUrl: "git@github.com:legacyorg/PwrGit.git",
+    });
+    expect(response).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          watch: {
+            prKey: "github.com/pwrdrvr/pwrgit#781",
+            prUrl: renamedLivePr.url,
+            headSha: renamedLivePr.headSha,
+          },
+        },
+      },
+    });
+    expect(readLocalHeadPastPrHead).toHaveBeenCalledWith(expect.objectContaining({
+      cachedHeadSha: renamedLivePr.headSha,
+      headRefName: "dependabot/font-rename",
+    }));
+  });
+
+  it("filters action list by number and rejects invalid number values", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+    const watch777 = {
+      watchId: "watch-777",
+      backend: "codex" as const,
+      threadId: "thread-list-num",
+      prKey: "github.com/pwrdrvr/pwrgit#777",
+      prUrl: "https://github.com/pwrdrvr/PwrGit/pull/777",
+      prNumber: 777,
+      headSha: "6".repeat(40),
+      notifyOn: ["success" as const],
+      createdAt: 1000,
+      createdBy: "agent" as const,
+      kind: "checks" as const,
+      status: "waiting" as const,
+    };
+    const watch779 = {
+      ...watch777,
+      watchId: "watch-779",
+      prKey: "github.com/pwrdrvr/pwrgit#779",
+      prUrl: "https://github.com/pwrdrvr/PwrGit/pull/779",
+      prNumber: 779,
+    };
+    listActiveThreadPrStatusWatches.mockResolvedValue([watch777, watch779] as never);
+
+    const filtered = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-list-num",
+      action: "list",
+      number: 777,
+    });
+    expect(filtered).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatches: {
+          action: "list",
+          watches: [watch777],
+        },
+      },
+    });
+
+    const invalid = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-list-num",
+      action: "list",
+      number: 0,
+    });
+    expect(invalid).toMatchObject({
+      ok: false,
+      error: { code: "invalid_arguments" },
+    });
+  });
+
+  it("does not double-attach or re-probe primary repo on concurrent auto-attach watch calls", async () => {
+    const pr782 = githubPr({
+      number: 782, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/concurrent",
+      headSha: "c".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/782",
+    });
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-concurrent-watch"
+      ? {
+          id: "thread-concurrent-watch",
+          title: "Concurrent watch",
+          source: "codex",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/concurrent/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockReset().mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => {
+      // Yield asynchronously so concurrent calls truly overlap across the
+      // overlay-read -> attach critical section unless serialized by a lock.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return {
+        backend: "codex",
+        threadId: "thread-concurrent-watch",
+        executionMode: "full-access",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+    addThreadPullRequestReference.mockReset().mockImplementation(async ({ pr }) => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (!storedOverlayPrs.some((existing) => existing.number === pr.number)) {
+        storedOverlayPrs.push(pr);
+      }
+      return {
+        backend: "codex",
+        threadId: "thread-concurrent-watch",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+
+    let releaseFirstFetch!: () => void;
+    let releaseSecondFetch!: () => void;
+    let fetchCount = 0;
+    fetchPullRequestByUrl.mockImplementation(async () => {
+      const idx = ++fetchCount;
+      await new Promise<void>((resolve) => {
+        if (idx === 1) releaseFirstFetch = resolve;
+        else releaseSecondFetch = resolve;
+      });
+      return pr782;
+    });
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    // Single-call probe budget: auto-attach resolves primary repo once, not twice.
+    resolveGitHubRepoForDirectory.mockClear();
+    const p1 = watchHandler?.({
+      backend: "codex",
+      threadId: "thread-concurrent-watch",
+      url: pr782.url,
+    });
+    const p2 = watchHandler?.({
+      backend: "codex",
+      threadId: "thread-concurrent-watch",
+      url: pr782.url,
+    });
+    // Wait until both fetch calls are in flight.
+    for (let i = 0; i < 20 && fetchCount < 2; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    // Release both fetches simultaneously so both post-fetch critical sections
+    // truly overlap and rely on the per-thread auto-attach lock.
+    releaseFirstFetch();
+    releaseSecondFetch();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    const autoAttachedCount = [r1, r2].filter(
+      (res) => res?.ok && "pullRequestWatch" in res.data && Boolean(res.data.pullRequestWatch.autoAttached),
+    ).length;
+    expect(r1).toMatchObject({ ok: true });
+    expect(r2).toMatchObject({ ok: true });
+    expect(autoAttachedCount).toBe(1);
+    expect(addThreadPullRequestReference).toHaveBeenCalledTimes(1);
+    // Each unattached call checks primary repo once (2 total for 2 parallel calls, not 3+ from publishThreadPullRequestsUpdated).
+    expect(resolveGitHubRepoForDirectory).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses ForgeHostRegistry host kind for number-only auto-attach on custom-hostname GitLab", async () => {
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const hostKindSpy = vi.spyOn(getForgeHostRegistry(), "resolveHostKind").mockImplementation(
+      (host) => host.toLowerCase() === "git.corp.example.com" ? "gitlab" : undefined,
+    );
+    const customMr: PrSummary = {
+      provider: "git.corp.example.com",
+      org: "platform",
+      repo: "api",
+      number: 55,
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+      headRefName: "fix/custom-gitlab",
+      headSha: "4".repeat(40),
+      url: "https://git.corp.example.com/platform/api/-/merge_requests/55",
+    };
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-custom-gitlab"
+      ? {
+          id: "thread-custom-gitlab",
+          title: "Custom GitLab MR",
+          source: "codex",
+          gitOriginUrl: "git@git.corp.example.com:platform/api.git",
+          linkedDirectories: [{
+            id: "/repo/api",
+            kind: "worktree",
+            label: "api",
+            path: "/repo/api",
+            worktreePath: "/worktrees/api",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      provider: "gitlab", host: "git.corp.example.com", owner: "platform", repo: "api",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => ({
+      backend: "codex",
+      threadId: "thread-custom-gitlab",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [...storedOverlayPrs],
+    }));
+    addThreadPullRequestReference.mockReset().mockImplementation(async ({ pr }) => {
+      storedOverlayPrs.push(pr);
+      return {
+        backend: "codex",
+        threadId: "thread-custom-gitlab",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+    fetchPullRequestByUrl.mockReset().mockImplementation(async ({ url }) =>
+      url === customMr.url ? customMr : undefined
+    );
+
+    try {
+      registerAppServerIpcHandlers();
+      await refreshOwnerMetadata();
+      const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+      const response = await watchHandler?.({
+        backend: "codex",
+        threadId: "thread-custom-gitlab",
+        number: 55,
+      });
+      expect(fetchPullRequestByUrl).toHaveBeenCalledWith(expect.objectContaining({
+        url: "https://git.corp.example.com/platform/api/-/merge_requests/55",
+      }));
+      expect(response).toMatchObject({
+        ok: true,
+        data: {
+          pullRequestWatch: {
+            armed: true,
+            autoAttached: {
+              prKey: "git.corp.example.com/platform/api#55",
+              prUrl: customMr.url,
+              prNumber: 55,
+            },
+          },
+        },
+      });
+    } finally {
+      hostKindSpy.mockRestore();
+    }
+  });
+
+  it("reports ambiguous number match instead of not-attached error when multiple primary PRs share a number", async () => {
+    const forkLocalPr = githubPr({
+      number: 42, org: "contributor", repo: "PwrGit", state: "pending",
+      headSha: "1".repeat(40), explicitlyAttached: true,
+      url: "https://github.com/contributor/PwrGit/pull/42",
+    });
+    const upstreamForkPr = githubPr({
+      number: 42, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: "2".repeat(40), explicitlyAttached: true,
+      sourceRepository: { provider: "github.com", org: "contributor", repo: "PwrGit" },
+      url: "https://github.com/pwrdrvr/PwrGit/pull/42",
+    });
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-ambiguous-num"
+      ? {
+          id: "thread-ambiguous-num",
+          title: "Fork checkout",
+          source: "codex",
+          gitOriginUrl: "git@github.com:contributor/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/fork",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/fork",
+            worktreePath: "/worktrees/fork",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "contributor", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-ambiguous-num",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [forkLocalPr, upstreamForkPr],
+    });
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+    const response = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-ambiguous-num",
+      number: 42,
+    });
+    expect(response).toMatchObject({
+      ok: false,
+      error: {
+        code: "invalid_arguments",
+        message: expect.stringContaining("Multiple attached pull requests match #42"),
+      },
+    });
+  });
+
+  it("skips forge fetch when primary workspace is missing or on a different forge host", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    // Case 1: Thread has no primary workspace repository.
+    getCachedThreadSummary.mockReturnValue(undefined);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-no-workspace",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [],
+    });
+    fetchPullRequestByUrl.mockReset();
+    const noWorkspace = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-no-workspace",
+      url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+    });
+    expect(noWorkspace).toMatchObject({
+      ok: false,
+      error: {
+        code: "not_found",
+        message: expect.stringContaining("does not have a primary workspace repository"),
+      },
+    });
+    expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
+
+    // Case 2: Thread primary workspace is on github.com, requested URL is on gitlab.com.
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-cross-host"
+      ? {
+          id: "thread-cross-host",
+          title: "GitHub workspace",
+          source: "codex",
+          gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/cross-host/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-cross-host",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [],
+    });
+    fetchPullRequestByUrl.mockReset();
+    const crossHost = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-cross-host",
+      url: "https://gitlab.com/pwrdrvr/PwrGit/-/merge_requests/777",
+    });
+    expect(crossHost).toMatchObject({
+      ok: false,
+      error: {
+        code: "not_found",
+        message: expect.stringContaining("does not belong to this thread's primary workspace repository"),
+      },
+    });
+    expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
+  });
+
+  it("model: PR watch auto-attach, list, cancel, and detach stay consistent with the reference model", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { StateDb } = await import("../state/state-db");
+    const { createTempStateDb, removeTempStateDbDir } = await import("./sqlite-test-utils");
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    type Cmd =
+      | { kind: "watch"; target: 777 | 779 | 999; byNumber: boolean }
+      | { kind: "list"; filter: "all" | 777 | 779 }
+      | { kind: "cancel"; target: 777 | 779 }
+      | { kind: "detach"; target: 777 | 779 };
+
+    const cmdArb: fc.Arbitrary<Cmd> = fc.oneof(
+      fc.record({
+        kind: fc.constant("watch" as const),
+        target: fc.constantFrom<777 | 779 | 999>(777, 779, 999),
+        byNumber: fc.boolean(),
+      }),
+      fc.record({
+        kind: fc.constant("list" as const),
+        filter: fc.constantFrom<"all" | 777 | 779>("all", 777, 779),
+      }),
+      fc.record({
+        kind: fc.constant("cancel" as const),
+        target: fc.constantFrom<777 | 779>(777, 779),
+      }),
+      fc.record({
+        kind: fc.constant("detach" as const),
+        target: fc.constantFrom<777 | 779>(777, 779),
+      }),
+    );
+
+    const catalog: Record<777 | 779 | 999, PrSummary> = {
+      777: githubPr({
+        number: 777, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+        headRefName: "dependabot/777", headSha: "6".repeat(40),
+        url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+      }),
+      779: githubPr({
+        number: 779, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+        headRefName: "dependabot/779", headSha: "7".repeat(40),
+        url: "https://github.com/pwrdrvr/PwrGit/pull/779",
+      }),
+      999: githubPr({
+        number: 999, org: "pwrdrvr", repo: "OtherRepo", state: "pending",
+        headRefName: "other/999", headSha: "9".repeat(40),
+        url: "https://github.com/pwrdrvr/OtherRepo/pull/999",
+      }),
+    };
+
+    const temp = createTempStateDb("pr-watch-mbt-");
+    const db = StateDb.open(temp.dbPath);
+    const store = new SqliteOverlayStore(db);
+    const serviceOverlaySpy = vi.spyOn(
+      appServerService as unknown as { getOverlayStore: () => typeof store },
+      "getOverlayStore",
+    ).mockReturnValue(store);
+    const tokenBucketSpy = vi.spyOn(
+      appServerService as unknown as { takePrPollingToken: () => boolean },
+      "takePrPollingToken",
+    ).mockReturnValue(true);
+
+    let runIdx = 0;
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(cmdArb, { minLength: 1, maxLength: 16, size: "max" }),
+          async (commands) => {
+            const threadId = `thread-mbt-${++runIdx}`;
+            const modelAttached = new Set<number>();
+            const modelWatched = new Map<number, string>();
+
+            getCachedThreadSummary.mockImplementation(({ threadId: reqId }) => reqId === threadId
+              ? {
+                  id: threadId,
+                  title: "MBT PR watch",
+                  source: "codex",
+                  gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+                  linkedDirectories: [{
+                    id: "/repo/PwrGit",
+                    kind: "worktree",
+                    label: "PwrGit",
+                    path: "/repo/PwrGit",
+                    worktreePath: "/worktrees/mbt/PwrGit",
+                  }],
+                  updatedAt: 2000,
+                } as never
+              : undefined);
+            resolveGitHubRepoForDirectory.mockResolvedValue({
+              host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+            } as never);
+            fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+              Object.values(catalog).find((pr) => pr.url.toLowerCase() === url.toLowerCase())
+            );
+
+            for (const cmd of commands) {
+              if (cmd.kind === "watch") {
+                const pr = catalog[cmd.target];
+                const isPrimary = cmd.target !== 999;
+                const useNumber = cmd.byNumber && isPrimary;
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  ...(useNumber ? { number: pr.number } : { url: pr.url }),
+                });
+                if (!isPrimary) {
+                  expect(res).toMatchObject({ ok: false, error: { code: "not_found" } });
+                } else {
+                  const wasAttached = modelAttached.has(cmd.target);
+                  expect(res).toMatchObject({ ok: true });
+                  if (res?.ok && "pullRequestWatch" in res.data) {
+                    if (!wasAttached) {
+                      expect(res.data.pullRequestWatch.autoAttached?.prNumber).toBe(cmd.target);
+                    } else {
+                      expect(res.data.pullRequestWatch.autoAttached).toBeUndefined();
+                    }
+                    modelAttached.add(cmd.target);
+                    modelWatched.set(cmd.target, res.data.pullRequestWatch.watch!.watchId);
+                  }
+                }
+              } else if (cmd.kind === "list") {
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  action: "list",
+                  ...(cmd.filter === "all" ? {} : { number: cmd.filter }),
+                });
+                expect(res).toMatchObject({ ok: true });
+                if (res?.ok && "pullRequestWatches" in res.data) {
+                  const actualNumbers = res.data.pullRequestWatches.watches
+                    .map((w: { prNumber: number }) => w.prNumber)
+                    .sort();
+                  const expectedNumbers = Array.from(modelWatched.keys())
+                    .filter((num) => cmd.filter === "all" || num === cmd.filter)
+                    .sort();
+                  expect(actualNumbers).toEqual(expectedNumbers);
+                }
+              } else if (cmd.kind === "cancel") {
+                const watchId = modelWatched.get(cmd.target);
+                if (!watchId) continue;
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  action: "cancel",
+                  watchId,
+                });
+                expect(res).toMatchObject({ ok: true });
+                modelWatched.delete(cmd.target);
+              } else if (cmd.kind === "detach") {
+                await appServerService.detachThreadPullRequest({
+                  backend: "codex",
+                  threadId,
+                  pr: catalog[cmd.target],
+                });
+                modelAttached.delete(cmd.target);
+                modelWatched.delete(cmd.target);
+              }
+
+              // Oracle invariant after every step: SQLite overlay PRs and active watches match model.
+              const overlay = await store.getThreadOverlayState({ backend: "codex", threadId });
+              const activeWatches = await store.listActiveThreadPrStatusWatches({ backend: "codex", threadId });
+              expect((overlay?.prs ?? []).map((pr) => pr.number).sort()).toEqual(Array.from(modelAttached).sort());
+              expect(activeWatches.map((w) => w.prNumber).sort()).toEqual(
+                Array.from(modelWatched.keys()).sort(),
+              );
+            }
+          },
+        ),
+        { numRuns: Number(process.env.MBT_RUNS ?? 10) },
+      );
+    } finally {
+      tokenBucketSpy.mockRestore();
+      serviceOverlaySpy.mockRestore();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
   describe("after a cross-project workspace move", () => {
     const oldWorktree = "/worktrees/old/disktree";
     const newWorktree = "/worktrees/new/PwrAgent";
@@ -5875,15 +7555,15 @@ describe("app server ipc", () => {
       ]);
     });
 
-    it("keeps Sandboxer cleanup waiting for the old project's open PR", async () => {
+    it("keeps sandbox cleanup waiting for the old project's open PR", async () => {
       const { service } = await startMovedThread();
       const cleanupThread = vi.fn(async () => ({}));
       const internals = service as unknown as {
-        getSandboxerPrCleanup: () => unknown;
+        getSandboxPrCleanup: () => unknown;
         rememberPrStatuses: (prs: PrSummary[], fetchedAt: number, source: string) => PrStatusObservations;
         cleanupThreadSandboxesIfDone: (backend: "codex", threadId: string) => Promise<unknown>;
       };
-      vi.spyOn(internals, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+      vi.spyOn(internals, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
       internals.rememberPrStatuses([{
         ...newProjectPr, lifecycleState: "merged", mergedAt: Date.parse("2026-10-31T12:00:00.000Z"),
       }], Date.now(), "test-merge");
@@ -6151,10 +7831,27 @@ describe("app server ipc", () => {
           const request = { protocol: 2, inventory: "viewer", query: { kind: "lens", lens: "inbox" } };
           const result = await dispatch!({ sender: { id: senderId, once: vi.fn() } },
             { method: `backend.${method}`, params: request }, consumerId);
-          expect(result).toEqual(response);
+          expect(result).toEqual({ ok: true, value: response });
           expect(read).toHaveBeenCalledExactlyOnceWith(request, JSON.stringify([senderId, consumerId]));
         } finally { read.mockRestore(); }
       }));
+  });
+
+  it("returns all typed navigation failures as data through the registered handler", async () => {
+    const { registerAppServerIpcHandlers, appServerService } = await import("../shell/ipc/app-server");
+    registerAppServerIpcHandlers();
+    const read = vi.spyOn(appServerService, "getNavigationQueryWirePage");
+    try {
+      for (const code of Object.values(WireErrorCode)) {
+        const error = { code, retryable: wireRetryable[code], message: "[navigation_busy] retained-page budget",
+          detail_code: 17, retry_after_ms: 123 };
+        read.mockRejectedValueOnce(error);
+        const result = await handlers.get("owner:request")!({ sender: { id: 99509, once: vi.fn() } }, {
+          method: "backend.getNavigationQueryPage", params: { protocol: 2, query: { kind: "lens", lens: "inbox" } },
+        });
+        expect(structuredClone(result)).toEqual({ ok: false, error });
+      }
+    } finally { read.mockRestore(); }
   });
 
   it("admits native demand before allocating an Attention lease", async () => {
@@ -6167,7 +7864,7 @@ describe("app server ipc", () => {
         await expect(handlers.get("owner:request")!({ sender: { id: 99501, once: vi.fn() } }, {
           method: "backend.getNavigationQueryPage", params: { protocol: 2, consumer: "main-sidebar",
             query: { kind: "lens", lens: "attention" }, attentionView: { id: "invalid-demand", promoteOnTurnEnd: true } },
-        }, consumer)).rejects.toThrow("Navigation consumer identity must contain 1 to 128 characters.");
+        }, consumer)).resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_INVALID_REQUEST } });
         expect(qualify).not.toHaveBeenCalled();
       }));
     } finally { qualify.mockRestore(); }
@@ -6238,6 +7935,113 @@ describe("app server ipc", () => {
     }), { numRuns: 8 });
   });
 
+  it("returns saved sidebar and project rows while provider and Git enrichment are held open", async () => {
+    const { registerAppServerIpcHandlers } = await import("../shell/ipc/app-server");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const { getDesktopStackReader } = await import("../stacks/stack-reader");
+    const { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } = await import("@pwragent/shared/navigation-query-events");
+    const provider = Promise.withResolvers<void>();
+    const git = Promise.withResolvers<void>();
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    // Keep one provider path Windows-native even when this test runs on POSIX.
+    const root = "C:\\pwragent-test\\saved-project";
+    const alternate = path.join(PWRAGENT_ROOT, "second-project");
+    const rows: NavigationThreadSummary[] = Array.from({ length: 174 }, (_, index) => ({
+      id: `saved-${index}`, source: "codex", title: `Saved ${index}`, titleSource: "explicit",
+      updatedAt: 200 - index, createdAt: 200 - index, threadStatus: index === 0 ? "active" : "idle",
+      inbox: { inInbox: false }, ...(index === 0 ? { gitBranch: "topic", pinnedRank: "1024" } : {}),
+      linkedDirectories: [{ id: index % 2 ? alternate : root, path: index % 2 ? alternate : root,
+        label: index % 2 ? "Second project" : "Saved project", kind: "local" }],
+    }));
+    const directories = buildDirectorySummaries({ threads: rows }).flatMap((directory) =>
+      directory.path ? [{ ...directory, path: directory.path }] : []);
+    const projectKey = `directory:${canonicalizeNavigationPath(root)}`;
+    const secondProjectKey = `directory:${canonicalizeNavigationPath(alternate)}`;
+    const selected = { backend: "codex" as const, threadId: rows[0]!.id };
+    const pr = githubPr({ number: 1, org: "fixture", repo: "project", state: "passing",
+      url: "https://github.com/fixture/project/pull/1", headRefName: "topic", linkedDirectoryPaths: [root] });
+    rows[0]!.prs = [pr];
+    listThreads.mockImplementation(async () => { await provider.promise; return rows as never; });
+    readStartupNavigationThreads.mockResolvedValue(rows);
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "checking" });
+    readNavigationQueryIndex.mockReturnValue({ threads: rows, directories });
+    readNavigationPullRequests.mockImplementation((refs) => refs.map(({ threadId }) => threadId === selected.threadId ? [pr] : []));
+    canonicalizeNavigationPullRequests.mockImplementation(async (prs, _demand, verify) => {
+      if (verify === false) return prs;
+      await git.promise;
+      return [];
+    });
+    const stackRead = vi.spyOn(getDesktopStackReader(), "read").mockImplementation(async () => {
+      await git.promise;
+      return { catalogs: [], stacks: [{ key: "saved-stack", name: "Saved stack", repository: "github.com:fixture/project",
+        inferred: false, trunk: "main", layers: [{ role: "layer", branch: "topic", parent: "main", health: "in_sync",
+          thread: { key: `codex:${selected.threadId}`, title: rows[0]!.title } }] }] };
+    });
+    registerAppServerIpcHandlers();
+    const event = { sender: { id: 90903, once: vi.fn() } };
+    const handler = navigationReadHandler("backend.getNavigationQueryPage");
+    const consumers: string[] = [];
+    const read = (query: NavigationQueryRequest["query"], readReason?: NavigationQueryRequest["readReason"]) => {
+      const consumer = `startup-sidebar:${consumers.length}`;
+      consumers.push(consumer);
+      return handler(event, { protocol: 2, consumer: "main-sidebar", inventory: "viewer", pageSize: 10,
+        query, readReason, deadlineAt: Date.now() + 2_000 }, consumer) as Promise<NavigationQueryPage>;
+    };
+    const lens = { kind: "lens", lens: "attention" } as const;
+    const groupQuery: NavigationQueryRequest["query"] = { kind: "group-members", roots: [selected], membershipOnly: true };
+    let archiveSettled = false;
+    const archive = read(groupQuery).then((page) => { archiveSettled = true; return page; });
+    void archive.catch(() => {});
+    try {
+      const [index, attention, opened, pin] = await Promise.all([
+        read({ kind: "directory-index" }), read(lens), read({ kind: "directory", directoryKey: projectKey, roots: "pinned" }),
+        read(groupQuery, "pins"),
+      ]);
+      expect(index.directories?.map(({ key }) => key)).toEqual(expect.arrayContaining([projectKey, secondProjectKey]));
+      expect(index.counts.total).toBe(174);
+      expect(attention.entries[0]?.row.id).toBe(selected.threadId);
+      expect(attention.entries[0]?.row.prs ?? []).toEqual([]);
+      expect(opened.entries.map(({ row }) => row.id)).toEqual([selected.threadId]);
+      expect(pin.coverage.state).toBe("checking");
+      expect(archiveSettled).toBe(false);
+      expect(listThreads).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(canonicalizeNavigationPullRequests).toHaveBeenCalledWith([pr], expect.anything()));
+      expect(stackRead).not.toHaveBeenCalled();
+
+      provider.resolve();
+      readStartupNavigationThreads.mockReturnValue(undefined);
+      getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+      emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } } });
+      expect((await archive).coverage.state).toBe("complete");
+      await vi.waitFor(async () => expect((await read(lens)).coverage.state).toBe("complete"));
+      const live = await read(lens);
+      await vi.waitFor(() => expect(stackRead).toHaveBeenCalledOnce());
+      expect(live.entries[0]?.row.stackMemberships).toBeUndefined();
+      const [switched, selection] = await Promise.all([read({ kind: "directory", directoryKey: secondProjectKey }),
+        read({ kind: "exact", identities: [selected], ancestryScope: "directory" })]);
+      expect(switched.entries[0]?.row.id).toBe(rows[1]!.id);
+      expect(selection.selectionDirectory?.key).toBe(projectKey);
+      expect(selection.entries[0]?.row.id).toBe(selected.threadId);
+      expect(stackRead).toHaveBeenCalledOnce();
+
+      git.resolve();
+      await vi.waitFor(async () => {
+        expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ notification: {
+          method: NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, params: { sidebarEnrichmentRows: [selected] },
+        } }));
+        const enriched = (await read(lens)).entries[0]?.row;
+        expect(enriched?.stackMemberships).toEqual([expect.objectContaining({ key: "saved-stack" })]);
+        expect(enriched?.prs ?? []).toEqual([]);
+      });
+    } finally {
+      provider.resolve();
+      git.resolve();
+      stackRead.mockRestore();
+      await Promise.all(consumers.map((consumer) => handlers.get("navigation:release-query")?.(event, consumer)));
+      await Promise.allSettled([archive]);
+    }
+  });
+
   it("carries renderer causes across IPC into the physical owner and index reads", async () => {
     const { registerAppServerIpcHandlers } = await import("../shell/ipc/app-server");
     const { listingDiagnostics } = await import("../diagnostics/listing-diagnostics");
@@ -6248,7 +8052,7 @@ describe("app server ipc", () => {
     try {
       const before = listingDiagnostics.snapshot().recorded;
       await navigationReadHandler("backend.getNavigationQueryPage")!({ sender: { id: 90299, once: vi.fn() } }, {
-        protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" },
+        protocol: 2, consumer: "main-sidebar", inventory: "viewer", query: { kind: "lens", lens: "inbox" },
         diagnostic: { view: 44, effect: 2, logical: 6, attempt: 1, cause: "turn", trigger: "turn/completed", invalidations: 2 },
       });
       const snapshot = listingDiagnostics.snapshot();
@@ -6414,7 +8218,7 @@ describe("app server ipc", () => {
     expect(federationMock.runtime.remoteNavigationQueryPage).not.toHaveBeenCalled();
   });
 
-  it.each(["FEDERATION_PEER_UNAVAILABLE", "navigation_busy"])("returns expected %s state without rejecting the Electron handler, but still rejects unexpected failures", async (code) => {
+  it.each(["FEDERATION_PEER_UNAVAILABLE", "navigation_busy"])("transports %s and unexpected failures through the Electron result", async (code) => {
     const { registerAppServerIpcHandlers } = await import("../shell/ipc/app-server");
     registerAppServerIpcHandlers();
     const handler = navigationReadHandler("backend.getNavigationQueryPage")!;
@@ -6425,8 +8229,10 @@ describe("app server ipc", () => {
       code, instanceId: "offline-peer",
     });
     federationMock.runtime.remoteNavigationQueryPage.mockRejectedValueOnce(offline);
-    await expect(handler(event, request)).resolves.toEqual({ navigationReadFailure: true,
-      code: offline.code, instanceId: offline.instanceId, message: offline.message });
+    await expect(handler(event, request)).rejects.toMatchObject({
+      code: code === "navigation_busy" ? WireErrorCode.ERR_OVERLOADED_BUSY : WireErrorCode.ERR_PEER_OFFLINE,
+      instanceId: offline.instanceId, message: offline.message,
+    });
     federationMock.runtime.remoteNavigationQueryPage.mockRejectedValueOnce(new Error("Unexpected projection failure"));
     await expect(handler(event, request)).rejects.toThrow("Unexpected projection failure");
   });
@@ -6441,12 +8247,14 @@ describe("app server ipc", () => {
     await expect(navigationReadHandler("backend.getNavigationQueryPage")!({ sender: { id: 90010, once: vi.fn() } }, {
       protocol: 2, consumer: "main-sidebar", federationTarget: { scope: "remote", instanceId: "busy-peer" },
       query: { kind: "directory-index" },
-    })).resolves.toEqual({ navigationReadFailure: true, code: "navigation_busy", message: error.message });
+    })).rejects.toMatchObject({ code: WireErrorCode.ERR_OVERLOADED_BUSY, message: error.message });
   });
 
   it("overlays only a bounded remote page's viewer directory preferences without accepting owner-only unchanged proof", async () => {
     const { registerAppServerIpcHandlers } = await import("../shell/ipc/app-server");
     const federationTarget = { scope: "remote" as const, instanceId: "peer_v2_disclosure" };
+    // This peer advertises the legacy complete-page acknowledgment only.
+    federationMock.runtime.remoteTargetSupportsCapability.mockReturnValue(false);
     const directoryKey = "directory:/remote/project";
     readRemoteDirectoryOverlays.mockResolvedValueOnce({ [directoryKey]: { directoryKey, directoryThreadsCollapsed: true } });
     const counts = { total: 100, active: 0, unread: 0, review: 0 };
@@ -6509,11 +8317,11 @@ describe("app server ipc", () => {
         queueCount: 0, queueState: "ready",
       } }],
     };
-    const unchanged = { ...ownerPage, entries: [], unchanged: true };
-    federationMock.runtime.remoteNavigationQueryPage.mockClear()
-      .mockResolvedValueOnce(ownerPage)
-      .mockResolvedValueOnce(unchanged)
-      .mockResolvedValueOnce(unchanged);
+    const { FederationNavigationPageDeltas } = await import("../federation/federation-navigation-page-deltas");
+    const deltas = new FederationNavigationPageDeltas();
+    const connection = {};
+    federationMock.runtime.remoteNavigationQueryPage.mockClear().mockImplementation(async (_target, request) =>
+      deltas.encode("viewer", connection, request, ownerPage));
     registerAppServerIpcHandlers();
     const read = async () => navigationReadHandler("backend.getNavigationQueryPage")!({ sender: { id: 90205, once: vi.fn() } }, {
       protocol: 2, consumer: "main-sidebar", federationTarget: target, query: { kind: "lens", lens: "inbox" },
@@ -6533,10 +8341,11 @@ describe("app server ipc", () => {
     expect(first.entries[0]?.row.federation?.instanceLabel).toBe("Old label");
     expect(federationMock.runtime.remoteNavigationQueryPage).toHaveBeenCalledTimes(3);
     for (const call of federationMock.runtime.remoteNavigationQueryPage.mock.calls.slice(1)) {
-      expect(call[1].completeBaselineRevision).toBe("stable");
+      expect(call[1].ownerPageBase).toEqual(expect.any(String));
+      expect(call[1].ownerPageBase).not.toBe("");
     }
-    expect(granted.unchanged).toBe(false);
-    expect(revoked.unchanged).toBe(false);
+    expect(granted).not.toHaveProperty("ownerPagePatch");
+    expect(revoked).not.toHaveProperty("ownerPagePatch");
   });
 
   it("shares exact owner reads across native windows and aborts only after the last window releases", async () => {
@@ -6561,8 +8370,8 @@ describe("app server ipc", () => {
     onDestroyed();
     expect(options.signal.aborted).toBe(true);
     expect(await settled).toEqual([
-      expect.objectContaining({ status: "fulfilled", value: expect.objectContaining({ navigationReadFailure: true, code: "navigation_busy" }) }),
-      expect.objectContaining({ status: "fulfilled", value: expect.objectContaining({ navigationReadFailure: true, code: "navigation_busy" }) }),
+      expect.objectContaining({ status: "rejected", reason: expect.objectContaining({ code: WireErrorCode.ERR_OVERLOADED_BUSY }) }),
+      expect.objectContaining({ status: "rejected", reason: expect.objectContaining({ code: WireErrorCode.ERR_OVERLOADED_BUSY }) }),
     ]);
     finish({ protocol: 2, ref: request.ref, revision: "late", readiness: "ready", identity: "unresolved" });
   });
@@ -6593,7 +8402,7 @@ describe("app server ipc", () => {
     for (const done of finish) done();
     await Promise.all(active);
     for (let index = 0; index < 8; index += 1) await release(event, `active-${index}`);
-    expect(result).toMatchObject({ status: "fulfilled", value: { navigationReadFailure: true, code: "navigation_busy" } });
+    expect(result).toMatchObject({ status: "rejected", reason: { code: WireErrorCode.ERR_OVERLOADED_BUSY } });
   });
 
   it("overlays viewer-owned directory disclosure state on remote snapshots", async () => {
@@ -7557,7 +9366,7 @@ describe("app server ipc", () => {
     setRemoteThreadLocalPin.mockClear();
     // The visibility check reads the CACHED directory summaries from the
     // last snapshot build (never a fresh snapshot) — warm the cache with a
-    // snapshot whose "app" group reports Directory Threads collapsed.
+    // snapshot whose "app" group reports Unpinned collapsed.
     reconcileNavigationSnapshot.mockImplementationOnce(async (params: unknown) => ({
       backend: (params as { backend: "all" | "codex" | "acp:grok" }).backend,
       fetchedAt: 1234,
@@ -7711,7 +9520,7 @@ describe("app server ipc", () => {
     expect(
       federationMock.runtime.remoteNavigationQueryPage,
     ).toHaveBeenLastCalledWith({ scope: "remote", instanceId: "peer-parent" }, expect.objectContaining({
-      protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 1,
+      protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 1,
       query: { kind: "exact", identities: [{ backend: "codex", threadId: "parent-1", ownerInstanceId: "peer-parent" }], includeAncestry: false },
     }), expect.objectContaining({ signal: expect.any(AbortSignal), deadlineAt: expect.any(Number) }));
     expect(federationMock.remoteThreadSummaries.threadFromPeer).not.toHaveBeenCalled();
@@ -8224,6 +10033,90 @@ describe("app server ipc", () => {
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
   });
 
+  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+    const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
+    const emptyReplay = {
+      entries: [],
+      messages: [],
+      pagination: {
+        supportsPagination: false,
+        hasPreviousPage: false,
+      },
+    };
+    readThread.mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1234,
+      threadId: "thread-local-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    } as never);
+    federationMock.remoteBackend.readThread.mockReset().mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1235,
+      threadId: "thread-remote-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    });
+
+    registerAppServerIpcHandlers();
+
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-local-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-local",
+        federationTarget: { scope: "local" },
+      },
+    );
+
+    expect(readThread).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "thread-local-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+    });
+    const localCall = readThread.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(localCall.federationTarget).toBeUndefined();
+    expect(localCall.knownRevision).toBeUndefined();
+
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-remote-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-remote",
+        knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+        federationTarget: remoteTarget,
+      },
+    );
+
+    expect(federationMock.runtime.remoteBackend).toHaveBeenCalledWith(remoteTarget);
+    expect(federationMock.remoteBackend.readThread).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex",
+      threadId: "thread-remote-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+      knownRevision: "rev-remote",
+      knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+    });
+    const remoteCall = federationMock.remoteBackend.readThread.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(remoteCall.federationTarget).toBeUndefined();
+  });
+
   it("revalidates a local display page against the viewer's known revision", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const page = {
@@ -8501,6 +10394,7 @@ describe("app server ipc", () => {
     expect(archiveThread).toHaveBeenCalledWith({
       backend: "codex",
       threadId: "thread-1",
+      refuseBusy: true,
     });
     expect(
       federationMock.runtime.ungroupRemoteChildrenOfArchivedThread,
@@ -8535,6 +10429,7 @@ describe("app server ipc", () => {
       federationTarget,
     );
     expect(federationMock.remoteBackend.archiveThread).toHaveBeenCalledWith({
+      acceptsRefusal: true,
       backend: "codex",
       threadId: "thread-remote",
     });
@@ -9204,6 +11099,199 @@ describe("app server ipc", () => {
     );
   });
 
+  it("degrades legacy remote no-owner-PR-refresh-context errors into a clean skip instead of failing IPC", async () => {
+    const { NAVIGATION_REFRESH_THREAD_PRS_CHANNEL } = await import("../../shared/ipc");
+    const federationTarget = {
+      scope: "remote" as const,
+      instanceId: "pwr_owner",
+    };
+    federationMock.runtime.connectedPeerTargets.mockReturnValueOnce([
+      {
+        target: federationTarget,
+        label: "Mac-Mini-M4 / default",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+      new Error("No owner PR refresh context is available for acp:antigravity:thread-ag."),
+    );
+    registerAppServerIpcHandlers();
+
+    const response = await handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+      { sender: { id: 999 } },
+      {
+        backend: "acp:antigravity",
+        threadId: "thread-ag",
+        trigger: "scheduled",
+        branch: "main",
+        directoryPaths: ["/remote/repo"],
+        federationTarget,
+      },
+    );
+
+    expect(response).toMatchObject({
+      backend: "acp:antigravity",
+      threadId: "thread-ag",
+      ghAvailable: false,
+      prs: [],
+      refreshStarted: false,
+      skippedReason: "no_refresh_context",
+    });
+  });
+
+  it("routes federated remote thread PR refresh to the owning peer when it has no local owner context and skips cleanly without treating it as deleted", async () => {
+    const {
+      NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    const ownerTarget = { scope: "remote" as const, instanceId: "pwr_m5_max" };
+    try {
+      // Non-owning peer has no local thread row or PR refresh context for this remote thread.
+      registry.getThreadInfo = () => undefined;
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([
+        {
+          target: ownerTarget,
+          label: "Harold-MBP-M5-Max / default",
+          capabilities: ["thread_navigation"],
+        },
+      ]);
+      registerAppServerIpcHandlers();
+
+      // 1. Connected owner with PR context answers via Federation RPC.
+      federationMock.remoteBackend.refreshThreadPullRequests.mockResolvedValueOnce({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        provider: "github.com",
+        ghAvailable: true,
+        prs: [],
+      });
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: true,
+      });
+      expect(federationMock.remoteBackend.refreshThreadPullRequests).toHaveBeenCalledWith({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        trigger: "scheduled",
+      });
+
+      // 2. Connected owner throwing legacy missing-context error degrades to no_refresh_context (not thread_not_found).
+      federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+        new Error("No owner PR refresh context is available for claude:38b9a621-44ce-41bd-a9ce-2e9ccf685777."),
+      );
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+
+      // 3. Disconnected owner skips transiently as remote_peer_unavailable without throwing or marking deleted.
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([]);
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "remote_peer_unavailable",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
+  it("returns thread_not_found or no_refresh_context from refreshOwnedThreadPullRequests instead of throwing", async () => {
+    const { appServerService } = await import("../app-server/desktop-app-server-service");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    try {
+      registry.getThreadInfo = () => undefined;
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "claude",
+          threadId: "deleted-38b9a621",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "deleted-38b9a621",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "thread_not_found",
+      });
+
+      registry.getThreadInfo = () => ({
+        backend: "acp:antigravity",
+        id: "ag-thread-1",
+        archived: false,
+      });
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "acp:antigravity",
+          threadId: "ag-thread-1",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "acp:antigravity",
+        threadId: "ag-thread-1",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
   it("routes remote working-state hover refreshes to the thread-owning instance", async () => {
     const {
       NAVIGATION_REFRESH_THREAD_GIT_WORKING_STATE_CHANNEL,
@@ -9603,7 +11691,7 @@ describe("app server ipc", () => {
         message: "Merge conflict, checks passing",
       })]),
       monitoring: {
-        pollingBudget: { capacity: 20, refillPerMinute: 20 },
+        pollingBudget: { capacity: 120, refillPerMinute: 40 },
         repairBudget: expect.objectContaining({ capacity: expect.any(Number) }),
       },
     });
@@ -12238,6 +14326,239 @@ describe("app server ipc", () => {
     });
   });
 
+  it.each(["live failure", "recent failure", "rolling latest", "rolling explicit", "parent settled", "consumer archived"])(
+    "uses the owner’s turn history and subscription lifecycle for %s", async (scenario) => {
+    const appState = await import("../state/app-state");
+    await withRenamedRepositoryStore("remote-turn-", async ({ db, store }) => {
+      const { appServerService, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const target = { scope: "remote", instanceId: "worker" } as const;
+      const parent = { backend: "codex", threadId: "supervisor" } as const;
+      const child = { backend: "codex", threadId: "remote-turn-child-" + scenario } as const;
+      const backend = federationMock.remoteBackend as unknown as { manageThreadDependencies?: unknown };
+      const previous = backend.manageThreadDependencies;
+      const runtime = federationMock.runtime;
+      runtime.connectedOwnerGrants.mockReturnValue(["thread_dependencies_v1", "thread_dependency_turns_v1",
+        "turn_control", "event_subscriptions", "thread_navigation"]);
+      const read = vi.fn((request: unknown) => appServerService.manageThreadDependenciesForPeer(request, "viewer"));
+      backend.manageThreadDependencies = read;
+      const turn = { id: "peer-turn", status: "in_progress", rootTurnId: "private", startedAt: 1 };
+      const ancestor = { backend: "codex", threadId: "tray" } as const;
+      let newerPage = false;
+      readThread.mockImplementation((async ({ before }: { before?: string }) => ({
+        replay: newerPage && !before
+          ? { entries: [{ turn: { ...turn, id: "new" } }], pagination: { hasPreviousPage: true, previousCursor: "older" } }
+          : { entries: [{ turn }], pagination: { hasPreviousPage: false } },
+      })) as unknown as NonNullable<ReturnType<typeof readThread.getMockImplementation>>);
+      const register = (turnId?: string) => appServerService.manageThreadDependencies({
+        ...parent, action: "create", conditions: [{ ...child, target, when: "turn_completed", ...(turnId ? { turnId } : {}) }],
+        continuation: "Review the worker result.",
+      });
+      const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
+      const fail = (turnId: string) => appServerService.handleAgentEventForDependencies({ backend: child.backend, notification: {
+        method: "turn/failed", params: { threadId: child.threadId, turnId,
+          turn: { id: turnId, status: "failed", error: { message: "Worker stopped" } } },
+      } });
+      try {
+        if (scenario === "recent failure") {
+          turn.status = "completed";
+          fail("just-ended");
+          expect((await register()).dependencies[0]).toMatchObject({
+            conditions: [{ turnId: "just-ended" }], status: "delivered", outcome: "failure",
+          });
+          return;
+        }
+        if (scenario === "parent settled") await store.setThreadParent({ ...child, parentThreadId: ancestor.threadId, parentThreadBackend: ancestor.backend });
+        const { dependencies: [wait] } = await register();
+        expect(wait?.conditions[0]).toMatchObject({ target, turnId: turn.id });
+        if (scenario.startsWith("rolling")) {
+          newerPage = true;
+          await register(scenario === "rolling explicit" ? "new" : undefined);
+          const waits = (await list()).dependencies;
+          expect(waits.find((entry) => entry.id === wait!.id)).toMatchObject({ status: "cancelled", supersededBy: expect.any(String) });
+          expect(waits.filter((entry) => entry.status === "waiting")).toHaveLength(1);
+          return;
+        }
+        if (scenario === "consumer archived") {
+          const retired = await store.observeArchivedThreads([parent], Date.now());
+          expect(retired[0]?.dependencies[0]?.id).toBe(wait!.id);
+          appServerService.handleAgentEventForDependencies({ backend: parent.backend, notification: {
+            method: "thread/dependencies/updated", params: { threadId: parent.threadId, dependencyId: wait!.id },
+          } });
+          await list();
+          expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", []);
+          return;
+        }
+        if (scenario === "parent settled") {
+          expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", [{
+            sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child, ancestor] },
+          }]);
+          store.setThreadsSettled({ threads: [ancestor, child], settled: true, at: 1 });
+          await appServerService.handlePeerEventForDependencies({ backend: ancestor.backend, federationTarget: target,
+            notification: { method: "navigation/invalidated", params: { threadId: ancestor.threadId, sourceMethod: "thread/settled/updated" } } });
+          expect((await list()).dependencies[0]?.evidence[0]?.reason).toMatch(/settled/i);
+          return;
+        }
+        expect(runtime.setEventSubscriptions).toHaveBeenCalledWith("continue-after-turns", [{
+          sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child] },
+        }]);
+        expect(read).toHaveBeenLastCalledWith({ action: "read_turn", ...child, turnId: turn.id, brief: true });
+        expect((await read.mock.results[0]!.value).turnSnapshot.turns).toEqual([{ id: turn.id, status: turn.status }]);
+        fail(turn.id);
+        expect((await list()).dependencies[0]?.status).toBe("waiting");
+        const push = () => appServerService.handlePeerEventForDependencies({ backend: child.backend, federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { threadId: child.threadId, sourceMethod: "turn/failed" } } });
+        readThread.mockClear();
+        await Promise.all([push(), push()]);
+        expect((await list()).dependencies[0]).toMatchObject({ status: "delivered", outcome: "failure" });
+        expect(readThread).not.toHaveBeenCalled();
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+        expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", []);
+      } finally {
+        backend.manageThreadDependencies = previous;
+        runtime.connectedOwnerGrants.mockReset();
+        runtime.setEventSubscriptions.mockReset();
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
+  it("accepts Continue After's activity list and still refuses an unknown request field", async () => {
+    const appState = await import("../state/app-state");
+    await withRenamedRepositoryStore("continue-after-activity-", async ({ db }) => {
+      const { appServerService, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const waiting = { backend: "codex", threadId: "supervisor" } as const;
+      try {
+        // The dialog's first list; a refusal left it without its add form.
+        await expect(appServerService.manageThreadDependencies({ ...waiting, action: "list", includeActivity: true }))
+          .resolves.toMatchObject({ dependencies: [] });
+        await expect(appServerService.manageThreadDependencies({ ...waiting, action: "list", surprise: true } as never))
+          .rejects.toThrow("Unknown dependency request field.");
+      } finally {
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
+  it.each(["github.com", "gitlab.com"] as const)("wakes the parent once on scheduled %s branch discovery", async (provider) => {
+    const appState = await import("../state/app-state");
+    const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");
+    await withRenamedRepositoryStore("dependency-discovery-", async ({ db, refresh }) => {
+      const { appServerService, service, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const child = { backend: "codex", threadId: "branch-worker" } as const;
+      const parent = { backend: "acp:antigravity", threadId: "supervisor" } as const;
+      const branch = "feature/discovered";
+      const repo = provider + "/fixture/project";
+      const url = "https://" + repo + (provider === "github.com" ? "/pull/104" : "/-/merge_requests/104");
+      const pr = { ...githubPr({ org: "fixture", repo: "project", number: 104, url, headRefName: branch, state: "pending" }), provider };
+      service.setThreadPrAttachment(buildThreadIdentityKey(child.backend, child.threadId), {
+        backend: child.backend, primaryRepoKey: repo, prs: [],
+        workspace: { gitOriginUrl: "https://" + repo + ".git", linkedDirectories: [] },
+      });
+      // Route what discovery actually publishes, as the owner subscription does.
+      const events: AgentEvent[] = [];
+      publishLocalEvent.mockImplementation(async (value) => {
+        const event = value as AgentEvent;
+        if (event.notification.method !== "thread/pullRequests/updated") return;
+        events.push(event);
+        appServerService.handleAgentEventForDependencies(event);
+      });
+      try {
+        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
+          ...parent, action: "create", conditions: [{ ...child, when: "pr_attached" }], continuation: "Review the PR.",
+        });
+        expect(wait?.status).toBe("waiting");
+        detectPullRequestsForThread.mockResolvedValueOnce([pr]);
+        await refresh({ ...child, provider, branch, directoryPaths: ["/repo/project"], trigger: "scheduled" });
+        expect(events).toHaveLength(1);
+        appServerService.handleAgentEventForDependencies(events[0]!);
+        const result = await appServerService.manageThreadDependencies({ ...parent, action: "list" });
+        expect(result.dependencies[0]).toMatchObject({
+          status: "delivered", outcome: "success", evidence: [{ prUrl: url, state: "satisfied" }],
+        });
+        expect(submitTurnIfIdle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(parent));
+      } finally {
+        publishLocalEvent.mockImplementation(async () => undefined);
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
+  it("reassesses a child investigation once from its local PR status stream", async () => {
+    const appState = await import("../state/app-state");
+    const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");
+    await withRenamedRepositoryStore("supervise-child-pr-", async ({ store, db }) => {
+      const { appServerService, service, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const automation = vi.spyOn(appServerService as unknown as { handlePrAutoDispatchSnapshots(): Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const child = { backend: "codex", threadId: "investigation" } as const;
+      const parent = { backend: "codex", threadId: "supervisor" } as const;
+      const url = "https://github.com/pwrdrvr/PwrAgent/pull/4913";
+      const open = githubPr({ org: "pwrdrvr", repo: "PwrAgent", number: 4913, url, state: "pending" });
+      const publishAttachment = async (pr: PrSummary) => {
+        await store.setThreadPullRequests({ ...child, prs: [pr], fetchedAt: Date.now() });
+        service.setThreadPrAttachment(buildThreadIdentityKey(child.backend, child.threadId), {
+          backend: child.backend, primaryRepoKey: "github.com/pwrdrvr/pwragent", prs: [pr],
+          workspace: { gitOriginUrl: "https://github.com/pwrdrvr/PwrAgent.git", linkedDirectories: [] },
+        });
+      };
+      try {
+        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
+          ...parent, action: "create", mode: "any",
+          conditions: [{ ...child, when: "marked_done" }, { ...child, when: "pr_terminal" }],
+          continuation: "Check the outstanding native measurements.",
+        });
+        expect(wait?.status).toBe("waiting");
+        await publishAttachment(open);
+        appServerService.handleAgentEventForDependencies({ backend: child.backend,
+          notification: { method: "thread/pullRequests/updated", params: { threadId: child.threadId, prs: [open] } } });
+        const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
+        expect((await list()).dependencies[0]?.evidence[1]?.prUrl).toBe(url);
+        const closed = { ...open, state: "closed", lifecycleState: "closed" } as const;
+        fetchPullRequestByUrl.mockClear();
+        readThread.mockClear();
+        // The poll accepts the close, then a reopen before queued evaluation.
+        // The durable attachment supplies membership and stays open throughout.
+        const poll = (pr: PrSummary) => appServerService["applyPolledPrStatuses"]([pr], appServerService["nextPrObservationTimestamp"]());
+        const initial = appServerService["nextPrObservationTimestamp"]();
+        await appServerService["applyPolledPrStatuses"]([open], initial);
+        await appServerService["applyPolledPrStatuses"]([closed], initial - 1);
+        expect((await list()).dependencies[0]?.status).toBe("waiting");
+        const closing = poll(closed);
+        const reopening = poll(open);
+        await Promise.all([closing, reopening]);
+        expect((await store.getThreadOverlayState(child))?.prs?.[0]?.state).toBe(open.state);
+        const delivered = (await list()).dependencies[0];
+        expect(delivered?.status).toBe("delivered");
+        expect(delivered?.evidence).toMatchObject([
+          expect.objectContaining({ state: "waiting" }),
+          expect.objectContaining({ state: "satisfied", reason: "PR closed without merging", prUrl: url }),
+        ]);
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+        expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
+        expect(readThread).not.toHaveBeenCalled();
+      } finally {
+        automation.mockRestore();
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
   async function checkOutstandingPrStatus(input: {
     laterObservation: "in-app-merge" | "identical-poll";
     headCheck: "pending" | "failing";
@@ -12302,6 +14623,219 @@ describe("app server ipc", () => {
 
   it("persists a suspended merge observation when the next poll agrees", async () => {
     await checkOutstandingPrStatus({ laterObservation: "identical-poll", headCheck: "pending" });
+  });
+
+  it("checks stack holds only for the PRs covered by the review, even with a held child attached", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      setThreadPrAttachment: (key: string, attachment: { backend: "codex"; primaryRepoKey: string; prs: PrSummary[] }) => void;
+      prStackHold: (pr: PrSummary) => Promise<string | undefined>;
+    };
+    const thread = { backend: "codex" as const, threadId: "stacked-review-target" };
+    const pr = (number: number, headRefName: string, baseRefName: string) => githubPr({
+      org: "fixture", repo: "stack-review", number, state: "passing", headRefName, baseRefName,
+      url: `https://github.com/fixture/stack-review/pull/${number}`,
+    });
+    const parent = pr(1, "parent", "main");
+    const child = pr(2, "child", "parent");
+    const block = "Held by #1: repair in progress";
+    const gate = vi.spyOn(service, "prStackHold").mockImplementation(async ({ number }) => number === 2 ? block : undefined);
+    onTestFinished(() => gate.mockRestore());
+
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.constantFrom("parent", "child", "both", "no-pr", "legacy", "unknown"), async (reverse, target) => {
+      service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+        backend: thread.backend, primaryRepoKey: "github.com/fixture/stack-review",
+        prs: reverse ? [child, parent] : [parent, child],
+      });
+      if (target === "legacy" || target === "unknown") {
+        getCachedThreadSummary.mockReturnValueOnce(target === "legacy" ? { observedGitBranch: "parent" } as never : undefined);
+      }
+      const context: AppServerReviewContext | undefined = target === "legacy" || target === "unknown" ? undefined : {
+        workspacePath: "/repo", pullRequest: target === "no-pr" ? null : target === "child" ? child : parent,
+        ...(target === "both" ? { pullRequests: [parent, child] } : {}),
+      };
+      gate.mockClear();
+      const review = { ...thread, context };
+      const result = await appServerService.automationStackHold(review);
+      // A repair of the parent can run immediately. A repair that includes
+      // the child must wait for the unsettled parent. A review without
+      // captured provenance can use the last observed checkout branch.
+      expect(result).toBe(target === "child" || target === "both" ? block : undefined);
+      expect(gate.mock.calls.map(([checked]) => checked.number)).toEqual(
+        target === "parent" || target === "legacy" ? [1]
+          : target === "child" ? [2] : target === "both" ? reverse ? [2] : [1, 2] : [],
+      );
+    }));
+  });
+
+  it("projects one checkout stack per review admission and rechecks it on the next admission", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { runGitCommand } = await import("../app-server/git-executable");
+    const { getDesktopStackReader } = await import("../stacks/stack-reader");
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pwragent-review-stack-read-"));
+    const restoreGit = isolateProcessGitEnvironment(cwd);
+    onTestFinished(async () => {
+      restoreGit();
+      await rm(cwd, { recursive: true, force: true });
+    });
+    await runGitCommand(cwd, ["init", "-b", "main"]);
+    await runGitCommand(cwd, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"]);
+    const head = (await runGitCommand(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+    await runGitCommand(cwd, ["branch", "lower"]);
+    await runGitCommand(cwd, ["branch", "upper"]);
+    const pr = (number: number, headRefName: string, baseRefName: string) => githubPr({
+      org: "fixture", repo: "review-stack-read", number, state: "passing", mergeState: "mergeable",
+      headRefName, baseRefName, headSha: head, baseSha: head, linkedDirectoryPaths: [cwd],
+      url: `https://github.com/fixture/review-stack-read/pull/${number}`,
+    });
+    const prs = [pr(1, "lower", "main"), pr(2, "upper", "lower")];
+    await writeFile(path.join(cwd, ".git", "gh-stack"), JSON.stringify({
+      schemaVersion: 1, repository: "github.com:fixture/review-stack-read",
+      stacks: [{ trunk: { branch: "main", head }, branches: prs.map(({ headRefName, number }) => ({
+        branch: headRefName, head, base: head, pullRequest: { number },
+      })) }],
+    }));
+    const thread = { backend: "codex" as const, threadId: "review-stack-read" };
+    const service = appServerService as unknown as {
+      setThreadPrAttachment: (key: string, attachment: { backend: AppServerBackendKind; primaryRepoKey: string; prs: PrSummary[] }) => void;
+    };
+    const stored = new Map<string, PrSummary[]>();
+    readNavigationPullRequests.mockImplementation(refs => refs.map(({ threadId }) => stored.get(threadId) ?? []));
+    const attach = (rows: PrSummary[], owner: { backend: AppServerBackendKind; threadId: string } = thread) => {
+      stored.set(owner.threadId, rows);
+      service.setThreadPrAttachment(buildThreadIdentityKey(owner.backend, owner.threadId), {
+        backend: owner.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
+      });
+    };
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const listing = vi.spyOn(getDesktopBackendRegistry(), "listThreads").mockResolvedValue([{
+      id: thread.threadId, source: thread.backend, title: "Stacked review", titleSource: "explicit",
+      linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Review stack" }],
+    }]);
+    const project = vi.spyOn(getDesktopStackReader(), "read");
+    onTestFinished(() => { listing.mockRestore(); project.mockRestore(); });
+    const review = { ...thread, context: { workspacePath: cwd, pullRequest: prs[0], pullRequests: prs } };
+    readNavigationPullRequests.mockClear();
+    attach(prs);
+    await expect(appServerService.automationStackHold(review)).resolves.toBeUndefined();
+    expect(listing).toHaveBeenCalledTimes(1);
+    expect(readNavigationPullRequests).toHaveBeenCalledTimes(1);
+    expect(project).toHaveBeenCalledTimes(1);
+
+    attach([{ ...prs[0]!, state: "failing", checkState: "failing" }, prs[1]!]);
+    await expect(appServerService.automationStackHold(review)).resolves.toBe("Held by #1: CI failing");
+    expect(listing).toHaveBeenCalledTimes(2);
+    expect(readNavigationPullRequests).toHaveBeenCalledTimes(2);
+    expect(project).toHaveBeenCalledTimes(2);
+
+    const linked = path.join(cwd, "linked");
+    await runGitCommand(cwd, ["worktree", "add", linked, "upper"]);
+    attach([prs[0]!, { ...prs[1]!, linkedDirectoryPaths: [linked] }]);
+    listing.mockClear();
+    readNavigationPullRequests.mockClear();
+    project.mockClear();
+    await expect(appServerService.automationStackHold(review)).resolves.toBeUndefined();
+    expect(listing).toHaveBeenCalledTimes(1);
+    expect(readNavigationPullRequests).toHaveBeenCalledTimes(1);
+    expect(project.mock.calls.map(([, , directories]) => directories)).toEqual([[cwd], [linked]]);
+
+    // A real projection binds the lower repair to its own thread. When its
+    // activity clears, the same PRs and Git refs allow the upper review.
+    await runGitCommand(cwd, ["switch", "lower"]);
+    const lowerKey = buildThreadIdentityKey("claude", "review-stack-lower");
+    attach([prs[0]!], { backend: "claude", threadId: "review-stack-lower" });
+    attach([{ ...prs[1]!, linkedDirectoryPaths: [linked] }]);
+    listing.mockResolvedValue([{
+      id: thread.threadId, source: thread.backend, title: "Upper review", titleSource: "explicit",
+      linkedDirectories: [{ id: linked, path: linked, kind: "local", label: "Upper" }],
+    }, {
+      id: "review-stack-lower", source: "claude", title: "Lower repair", titleSource: "explicit",
+      linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Lower" }],
+    }]);
+    const observation = { readActivity: vi.fn(), heldBy: vi.fn(), observeOperation: vi.fn(), unavailable: vi.fn() };
+    let repairing = true;
+    const activity = vi.spyOn(appServerService, "stackThreadActivity").mockImplementation(async (key) => {
+      expect(observation.readActivity).toHaveBeenCalledWith(key);
+      return { repair: key === lowerKey && repairing };
+    });
+    onTestFinished(() => activity.mockRestore());
+    await expect(appServerService.automationStackHold(review, observation)).resolves.toBe("Held by #1: repair in progress");
+    expect(observation.heldBy).toHaveBeenCalledExactlyOnceWith(lowerKey);
+    expect(observation.observeOperation).toHaveBeenCalledWith(expect.arrayContaining([lowerKey]), false);
+    repairing = false;
+    observation.heldBy.mockClear();
+    await expect(appServerService.automationStackHold(review, observation)).resolves.toBeUndefined();
+    expect(observation.heldBy).not.toHaveBeenCalled();
+    const preflight = vi.spyOn(getDesktopStackReader(), "preflightCatalogs").mockResolvedValueOnce([{ status: "unavailable" }]);
+    onTestFinished(() => preflight.mockRestore());
+    await expect(appServerService.automationStackHold(review, observation))
+      .resolves.toBe("Held while stack settlement is unavailable");
+    expect(observation.unavailable).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks late PR attachments for the workspace and branch captured by the review", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const service = appServerService as unknown as {
+      setThreadPrAttachment: (key: string, attachment: { backend: "codex"; primaryRepoKey: string; prs: PrSummary[] }) => void;
+      prStackHold: (pr: PrSummary) => Promise<string | undefined>;
+    };
+    const thread = { backend: "codex" as const, threadId: "review-late-pr" };
+    const review = { ...thread, context: { workspacePath: "/review/checkout", gitBranch: "upper", pullRequest: null } };
+    const pr = (number: number, headRefName: string, linkedDirectory: string) => githubPr({
+      org: "fixture", repo: "review-late-pr", number, state: "passing", headRefName, baseRefName: "lower",
+      linkedDirectoryPaths: [linkedDirectory], url: `https://github.com/fixture/review-late-pr/pull/${number}`,
+    });
+    const otherCheckout = pr(1, "upper", "/other/checkout");
+    const otherBranch = pr(2, "other", "/review/checkout");
+    const upper = pr(3, "upper", "/review/checkout");
+    const attach = (prs: PrSummary[]) => service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+      backend: thread.backend, primaryRepoKey: "github.com/fixture/review-late-pr", prs,
+    });
+    const gate = vi.spyOn(service, "prStackHold").mockResolvedValue("Held by #4: CI failing");
+    onTestFinished(() => gate.mockRestore());
+    attach([otherCheckout, otherBranch]);
+    await expect(appServerService.automationStackHold(review)).resolves.toBeUndefined();
+    expect(gate).not.toHaveBeenCalled();
+
+    attach([otherCheckout, otherBranch, upper]);
+    await expect(appServerService.automationStackHold(review)).resolves.toBe("Held by #4: CI failing");
+    expect(gate.mock.calls.map(([pr]) => pr.number)).toEqual([upper.number]);
+  });
+
+  it("uses the owner's canonical pending repair key in the navigation stack projection", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
+    const { getDesktopStackReader } = await import("../stacks/stack-reader");
+    registerAppServerIpcHandlers();
+    const thread = { backend: "codex" as const, threadId: "stack-rename" };
+    const threadKey = `codex:${thread.threadId}`;
+    const pr = githubPr({
+      org: "fixture", repo: "stack-renamed", number: 17, state: "passing", headRefName: "topic", baseRefName: "main",
+      url: "https://github.com/fixture/stack-renamed/pull/17",
+    });
+    const oldUrl = "https://github.com/fixture/stack-old/pull/17";
+    fetchPullRequestByUrl.mockResolvedValueOnce(pr);
+    await appServerService.resolvePullRequestReference({ url: oldUrl });
+    getThreadPrAutoDispatchPending.mockResolvedValue({ pending: { prKey: "github.com/fixture/stack-old#17" } } as never);
+    const registry = {
+      ...getDesktopBackendRegistry(),
+      listThreads: async () => [{
+        id: thread.threadId, title: "Stack with a pending repair", titleSource: "explicit", source: thread.backend, gitBranch: "topic",
+        linkedDirectories: [{ id: "rename", label: "Rename", kind: "local", path: "/repo/stack-rename" }],
+      }],
+    } as unknown as ReturnType<typeof getDesktopBackendRegistry>;
+    const activities: unknown[] = [];
+    const reader = vi.spyOn(getDesktopStackReader(), "read").mockImplementation(async (_rows, _prs, _scope, activity) => {
+      activities.push(await activity?.(threadKey));
+      return { stacks: [], catalogs: [] };
+    });
+    onTestFinished(() => { reader.mockRestore(); getThreadPrAutoDispatchPending.mockResolvedValue(undefined); });
+    readNavigationPullRequests.mockImplementation((refs) => refs.map(() => [pr]));
+    const expected = await appServerService.stackThreadActivity(threadKey);
+    expect(expected.pendingRepairPrKey).toBe(buildPullRequestStatusKey(pr));
+    await loadLocalNavigationQueryIndex({ registry, callerReason: "stack-rename", includeStacks: true });
+    expect(activities).toEqual([expected]);
   });
 
   it("reuses the stacked index across pending GitHub mergeability reads and refreshes it for real status changes", async () => {
@@ -12383,6 +14917,20 @@ describe("app server ipc", () => {
           ["conflicting", "passing"], ["mergeable", "passing"], ["mergeable", "failing"],
         ]);
         expect(stackReads).toHaveBeenCalledTimes(4);
+
+        // The new head has no CI result yet. Its unknown check state is
+        // valid evidence for this head and is published with the same PR key.
+        const newHead: PrSummary = { ...unknown, headSha: "c".repeat(40), state: "unknown", checkState: "unknown" };
+        const headObservedAt = service.nextPrObservationTimestamp();
+        await expect(service.applyPolledPrStatuses([newHead], headObservedAt)).resolves.toEqual([key]);
+        expect(statuses().at(-1)).toMatchObject({ url: pr.url, number: pr.number,
+          headSha: newHead.headSha, lifecycleState: "open", checkState: "unknown", mergeState: "unknown" });
+        // A slower response for the old head cannot restore its passing dot.
+        await expect(service.applyPolledPrStatuses([pr], headObservedAt - 1)).resolves.toEqual([]);
+        expect(service.prStatusRegistry.get(key)?.pr).toMatchObject({ headSha: newHead.headSha, checkState: "unknown" });
+        await expect(poll({ ...newHead, state: "pending", checkState: "pending" })).resolves.toEqual([key]);
+        expect(statuses().slice(-2).map((status) => [buildPullRequestStatusKey(status), status.checkState]))
+          .toEqual([[key, "unknown"], [key, "pending"]]);
       } finally {
         emitRegistryEvent({ notification: { method: "thread/name/updated" } });
         readNavigationPullRequests.mockImplementation((refs) => refs.map(() => []));
@@ -12436,6 +14984,73 @@ describe("app server ipc", () => {
         automation.mockRestore();
       }
     });
+  });
+
+  it.each([true, false])("waits for forge discovery across repeated requests to start PR polling (initially enabled: %s)", async (initiallyEnabled) => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const forge = getForgeHostRegistry();
+    const discovery = Promise.withResolvers<Awaited<ReturnType<typeof forge.discoverAll>>>();
+    const unavailable: Awaited<ReturnType<typeof forge.discoverAll>> = {
+      github: { state: "unavailable", hosts: [] }, gitlab: { state: "unavailable", hosts: [] },
+    };
+    const hosts = vi.spyOn(forge, "discoverAll").mockReturnValue(discovery.promise);
+    try {
+      await Promise.all([service["loadPrStatusRegistry"](), service.threadPullRequestLookup.loadPrLookupRegistry()]);
+      service["backgroundPrPollingEnabled"] = initiallyEnabled;
+      service["ensurePrPollingSchedulerStarted"]();
+      const start = vi.spyOn(service["prPollingScheduler"]!, "start");
+      service["ensurePrPollingSchedulerStarted"]();
+      expect(start).not.toHaveBeenCalled();
+      discovery.resolve(unavailable);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(start).toHaveBeenCalledTimes(initiallyEnabled ? 1 : 0);
+      service["backgroundPrPollingEnabled"] = true;
+      service["ensurePrPollingSchedulerStarted"]();
+      service["ensurePrPollingSchedulerStarted"]();
+      expect(start).toHaveBeenCalledOnce();
+      expect(hosts).toHaveBeenCalledOnce();
+    } finally {
+      discovery.resolve(unavailable);
+      await service.close();
+      hosts.mockRestore();
+    }
+  });
+
+  it("does not start PR polling or retry watch work when forge discovery settles after shutdown begins", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const forge = getForgeHostRegistry();
+    const discovery = Promise.withResolvers<Awaited<ReturnType<typeof forge.discoverAll>>>();
+    const unavailable: Awaited<ReturnType<typeof forge.discoverAll>> = {
+      github: { state: "unavailable", hosts: [] }, gitlab: { state: "unavailable", hosts: [] },
+    };
+    const tasks = service as unknown as {
+      retryPendingPrTerminalWatches(): Promise<void>;
+      retryPendingSandboxCleanups(): Promise<void>;
+    };
+    const hosts = vi.spyOn(forge, "discoverAll").mockReturnValue(discovery.promise);
+    const watches = vi.spyOn(tasks, "retryPendingPrTerminalWatches").mockResolvedValue(undefined);
+    const cleanups = vi.spyOn(tasks, "retryPendingSandboxCleanups").mockResolvedValue(undefined);
+    try {
+      await Promise.all([service["loadPrStatusRegistry"](), service.threadPullRequestLookup.loadPrLookupRegistry()]);
+      service["backgroundPrPollingEnabled"] = true;
+      service["ensurePrPollingSchedulerStarted"]();
+      const scheduler = service["prPollingScheduler"]!;
+      const start = vi.spyOn(scheduler, "start");
+      service.preparePrPollingShutdown();
+      discovery.resolve(unavailable);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      service["ensurePrPollingSchedulerStarted"]();
+      expect({ starts: start.mock.calls.length, watches: watches.mock.calls.length, cleanups: cleanups.mock.calls.length, discovery: hosts.mock.calls.length })
+        .toEqual({ starts: 0, watches: 0, cleanups: 0, discovery: 1 });
+    } finally {
+      discovery.resolve(unavailable);
+      await service.close();
+      hosts.mockRestore();
+      watches.mockRestore();
+      cleanups.mockRestore();
+    }
   });
 
   it("publishes one transcript batch per window for attached and mentioned PRs in a poll", async () => {
@@ -12526,6 +15141,45 @@ describe("app server ipc", () => {
         for (const key of keys) service["prStatusRegistry"].delete(key);
         service["prStatusRegistryLoaded"] = wasLoaded;
         automation.mockRestore();
+      }
+    });
+  });
+
+  it("publishes a base-only update for an open native stack PR once", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");
+    await withRenamedRepositoryStore("native-stack-base-tip-", async ({ store }) => {
+      const pr = githubPr({
+        org: "fixture", repo: "native-stack-base-tip", number: 1, state: "passing", mergeState: "mergeable",
+        url: "https://github.com/fixture/native-stack-base-tip/pull/1",
+        headRefName: "topic", headSha: "a".repeat(40), baseRefName: "main", baseSha: "b".repeat(40),
+        githubStack: { number: 1, position: 1, size: 2 },
+      });
+      const key = buildPullRequestStatusKey(pr);
+      const initial = service["nextPrObservationTimestamp"]();
+      const automation = vi.spyOn(service as unknown as { handlePrAutoDispatchSnapshots: () => Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+      const poll = (observed: PrSummary) => service["applyPolledPrStatuses"]([observed], service["nextPrObservationTimestamp"]());
+      try {
+        await store.writePrStatusCacheEntries([{ provider: pr.provider, prKey: key, fetchedAt: initial, pr }]);
+        service["rememberPrStatuses"]([pr], initial, "seed");
+        publishLocalEvent.mockClear();
+        const advanced = { ...pr, baseSha: "c".repeat(40) };
+        const first = await measureSqliteWrites(() => poll(advanced));
+        const duplicate = await measureSqliteWrites(() => poll(advanced));
+        expect(first.writes.commits).toBe(1);
+        expect(duplicate.writes.commits).toBe(0);
+        const published = publishLocalEvent.mock.calls.flatMap(([event]) => {
+          const notification = (event as AgentEvent).notification;
+          return notification.method === "pullRequest/status/updated" && notification.params.prKey === key
+            ? [(notification.params.pr as PrSummary).baseSha] : [];
+        });
+        expect(published).toEqual([advanced.baseSha]);
+      } finally {
+        service["prStatusRegistry"].delete(key);
+        automation.mockRestore();
+        discovery.mockRestore();
       }
     });
   });
@@ -12732,7 +15386,54 @@ describe("app server ipc", () => {
     ] });
   });
 
-  async function checkAutomaticMergeBuildWatch(input: {
+  it("collects secondary merge waits in linear work as attachments change", async () => {
+    const { appServerService, service, restore } = await renamedRepositoryService();
+    const thread = { backend: "codex" as const, threadId: "poll-secondary" };
+    const key = "codex:poll-secondary";
+    const prs = Array.from({ length: 32 }, (_, i) => githubPr({
+      org: "fixture", repo: "secondary", number: i + 1, state: "pending", explicitlyAttached: true,
+      url: `https://github.com/fixture/secondary/pull/${i + 1}`,
+    }));
+    let visits = 0;
+    const poll = async (attached: PrSummary[], wanted: PrSummary[]) => {
+      service.threadDependencyCoordinator = { active: () => wanted.map((pr) => ({
+        ...thread, status: "waiting", evidence: [{
+          condition: { ...thread, when: "merge_build", prUrl: pr.url }, state: "waiting", prUrl: pr.url,
+        }],
+      })) };
+      service.setThreadPrAttachment(key, {
+        backend: thread.backend, primaryRepoKey: "github.com/fixture/primary",
+        prs: new Proxy(attached, {
+          get(rows, prop, receiver) {
+            if (typeof prop === "string" && /^\d+$/.test(prop)) visits++;
+            return Reflect.get(rows, prop, receiver);
+          },
+        }),
+      });
+      visits = 0;
+      const targets = await appServerService["collectPrPollTargetsWithWatches"]();
+      const actual = targets.filter((target) => target.threadKeys.includes(key)).map((target) => target.pr.url);
+      const wantedUrls = new Set(wanted.map((pr) => pr.url));
+      const expected = attached.filter((pr) => pr.explicitlyAttached && wantedUrls.has(pr.url)).map((pr) => pr.url);
+      expect(actual.sort()).toEqual(expected.sort());
+      const owned = prs.filter((pr) => appServerService.isPullRequestLocallyMonitored(buildPullRequestStatusKey(pr)));
+      expect(owned.map((pr) => pr.url).sort()).toEqual(expected);
+      expect(visits).toBeLessThanOrEqual(3 * attached.length);
+    };
+    try {
+      await poll(prs, prs);
+      await poll(prs.slice(1), prs);
+      await poll([{ ...prs[0]!, explicitlyAttached: undefined }], prs);
+      await poll(prs, [prs[0]!, prs[0]!]);
+      await poll(prs, []);
+    } finally {
+      service.setThreadPrAttachment(key, undefined);
+      restore();
+    }
+  });
+
+  async function checkMergeBuildWatch(input: {
+    explicit?: boolean;
     workspace: "missing" | "moved";
     conclusion: "success" | "failure";
     otherPrFirst: boolean;
@@ -12770,7 +15471,28 @@ describe("app server ipc", () => {
         const summary: AppServerThreadSummary = { id: thread.threadId, source: thread.backend,
           title: "Fixture thread", titleSource: "explicit", gitOriginUrl: "https://github.com/fixture/project.git", linkedDirectories: [] };
         const coordinator = internal.getThreadDependencyCoordinator();
-        if (input.restoreWait) {
+        if (input.explicit) {
+          getCachedThreadSummary.mockReturnValue({ ...summary, gitOriginUrl: "https://github.com/fixture/other.git" });
+          internal.prStatusRegistry.set(key, { pr: open, fetchedAt: now });
+          const create = (prUrl: string) => appServerService.manageThreadDependencies({
+            ...thread, action: "create", conditions: [{ ...condition, prUrl }], deliver: "agent",
+            continuation: "Report the secondary build result.", coalesceWindowMs: 0,
+          });
+          expect(await coordinator.armMergeBuild(thread, open)).toBe("ineligible");
+          // Navigation still has the primary PR from before the explicit attach.
+          service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+            backend: thread.backend, primaryRepoKey: "github.com/fixture/other", prs: [other],
+          });
+          await create(merged.url);
+          expect(latest()?.evidence[0]).toMatchObject({ prUrl: merged.url, reason: "Waiting for PR merge" });
+          expect(await appServerService["collectPrPollTargetsWithWatches"]()).toContainEqual(expect.objectContaining({ prKey: key }));
+          await expect(create("https://github.com/fixture/missing/pull/42")).rejects.toThrow(/attach_thread_pull_request/);
+          expect(dependencies.list(thread.backend, thread.threadId)).toHaveLength(1);
+          internal.prStatusRegistry.set(key, { pr: merged, fetchedAt: now });
+          await coordinator.handlePrEvent(merged.url);
+          expect(appServerService.isPullRequestLocallyMonitored(key)).toBe(true);
+          expect(appServerService["primaryPrThreadsByKey"].has(key)).toBe(false);
+        } else if (input.restoreWait) {
           dependencies.register({
             ...thread, id: "stuck-merge-build", conditions: [condition], mode: "all", onFailure: "notify",
             deliver: "agent", wakeOn: "failure", automatic: true, status: "waiting",
@@ -12805,11 +15527,38 @@ describe("app server ipc", () => {
           mergedAt: now - 120_000, checkedAt: now,
           checks: { total: 1, passed: failed ? 0 : 1, failed: failed ? 1 : 0, cancelled: 0, running: 0, queued: 0, skipped: 0 },
         };
-        await coordinator.handleMergeBuildObservation(merged.url, observation);
+        if (input.explicit) {
+          const terminal = vi.spyOn(appServerService["getPrStatusWatchCoordinator"](), "resolveTerminalDetails")
+            .mockResolvedValue({
+              outcome: "merged", prKey: key, prUrl: merged.url, prNumber: merged.number,
+              baseBranch: "main", mergeMethod: "squash", mergeCommitSha: observation.mergeCommitSha,
+              mergedAt: new Date(observation.mergedAt).toISOString(),
+            });
+          const github = vi.spyOn(appServerService["getForgeCiClient"](), "requestGithub")
+            .mockImplementation(async (_, { path }) => path.includes("check-runs")
+              ? { check_runs: [{ id: 1, name: "main", status: "completed", conclusion: "success" }] }
+              : { statuses: [] });
+          try {
+            const build = await appServerService["readDependencyMergeBuild"](merged.url);
+            expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ url: merged.url }));
+            expect(github.mock.calls.map(([, { path }]) => path)).toEqual([
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/check-runs?filter=latest&per_page=100&page=1`,
+              `repos/fixture/project/commits/${observation.mergeCommitSha}/status?per_page=100`,
+            ]);
+            expect(build).toMatchObject({ mergeCommitSha: observation.mergeCommitSha, conclusion: "success" });
+            await coordinator.handleMergeBuildObservation(merged.url, build);
+          } finally {
+            terminal.mockRestore();
+            github.mockRestore();
+          }
+        } else {
+          await coordinator.handleMergeBuildObservation(merged.url, observation);
+        }
         await coordinator.handleMergeBuildObservation(merged.url, observation);
         expect(latest()).toMatchObject({ status: "delivered", outcome: input.conclusion });
         expect(coordinator.mergeBuildUrls()).toEqual([]);
-        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed ? 1 : 0);
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(failed || input.explicit ? 1 : 0);
+        if (input.explicit) expect(appServerService.isPullRequestLocallyMonitored(key)).toBe(false);
       } finally {
         service.setThreadPrAttachment(`codex:${thread.threadId}`, undefined);
         getCachedThreadSummary.mockReset();
@@ -12823,14 +15572,18 @@ describe("app server ipc", () => {
     });
   }
 
+  it("wakes once for an explicit secondary merge build despite a same-number primary PR", async () => {
+    await checkMergeBuildWatch({ explicit: true, workspace: "moved", conclusion: "success", otherPrFirst: true, restoreWait: false });
+  });
+
   it("clears a stranded automatic merge build watch when its merge build passed", async () => {
-    await checkAutomaticMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
+    await checkMergeBuildWatch({ workspace: "missing", conclusion: "success", otherPrFirst: false, restoreWait: true });
   });
 
   it.each((["missing", "moved"] as const).flatMap(workspace => (["success", "failure"] as const).flatMap(conclusion =>
     [false, true].flatMap(otherPrFirst => [false, true].map(restoreWait => ({ workspace, conclusion, otherPrFirst, restoreWait }))))))(
     "settles a $conclusion build for the named PR ($workspace checkout, other PR first=$otherPrFirst, restored=$restoreWait)",
-    checkAutomaticMergeBuildWatch,
+    checkMergeBuildWatch,
   );
 
   it("validates the Git default branch before arming or recovering an unverified automatic merge build watch", async () => {
@@ -12884,6 +15637,19 @@ describe("app server ipc", () => {
             expect(await coordinator.armMergeBuild(thread, pr)).toBe(belongsToCheckout ? "armed" : "ineligible");
             if (!belongsToCheckout) {
               expect(dependencies.list(thread.backend, thread.threadId)).toEqual([]);
+              // A secondary attachment arrives after inventory. Refreshing it must not
+              // restore the stored default-branch discovery rejected by the Git oracle.
+              const secondary = githubPr({ org: "fixture", repo: "secondary", number: 9, explicitlyAttached: true,
+                state: "pending", url: "https://github.com/fixture/secondary/pull/9" });
+              await store.setThreadPullRequests({ ...thread, prs: [pr, secondary], fetchedAt: now, refreshKey: "secondary" });
+              service.setThreadPrAttachment(`codex:${thread.threadId}`, {
+                backend: thread.backend, primaryRepoKey: "github.com/fixture/merge-build-validation", prs: [],
+              });
+              const snapshot = await appServerService["readDependencyThread"]({
+                ...thread, when: "merge_build", prUrl: secondary.url,
+              }, "explicit");
+              expect(snapshot.prs.map((entry) => entry.pr.url)).toEqual([secondary.url]);
+              expect(appServerService.isPullRequestLocallyMonitored(buildPullRequestStatusKey(pr))).toBe(false);
               dependencies.register({ ...thread, id: "legacy-watch", conditions: [{ ...thread, when: "merge_build", prUrl: pr.url }],
                 mode: "all", onFailure: "notify", deliver: "agent", wakeOn: "failure", automatic: true,
                 status: "waiting", evidence: [], createdAt: now, updatedAt: now });
@@ -14446,6 +17212,94 @@ describe("app server ipc", () => {
     });
   });
 
+  it("keeps detached PRs out of openPrBaseHints after attached PR alias deduplication and clears hints on dispose", async () => {
+    const {
+      getDesktopAppServerService,
+      resetAppServerServiceForTests,
+    } = await import("../app-server/desktop-app-server-service");
+    const service = getDesktopAppServerService();
+    const attachedHeadSha = "c".repeat(40);
+    const detachedHeadSha = "d".repeat(40);
+    const oldAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "old-disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/old-disktree/pull/144",
+    });
+    const newAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/144",
+    });
+    const detachedOpenPr = githubPr({
+      number: 200,
+      org: "pwrdrvr",
+      repo: "PwrDisk",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: detachedHeadSha,
+      url: "https://github.com/pwrdrvr/PwrDisk/pull/200",
+    });
+
+    const internal = service as unknown as {
+      rememberPublishedPrCommitShasForThread: (params: {
+        backend: "codex";
+        threadId: string;
+        worktreePath: string;
+        prs: PrSummary[];
+        detachedPrs: PrSummary[];
+      }) => string | undefined;
+      prRepositoryAliases: { learn: (requestedUrl: string | undefined, returned: Pick<PrSummary, "url"> | undefined) => boolean };
+      getWorktreePrHints: (worktreePath: string) => {
+        acceptedPushedCommitShas: string[];
+        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; repositoryKey: string }>;
+      };
+    };
+
+    try {
+      // Before alias is learned, both attached entries are distinct keys (length 2).
+      internal.rememberPublishedPrCommitShasForThread({
+        backend: "codex",
+        threadId: "thread-alias",
+        worktreePath: "/repo/wt",
+        prs: [oldAliasPr, newAliasPr],
+        detachedPrs: [detachedOpenPr],
+      });
+      // Learning the repo rename collapses the two attached entries into one.
+      // Re-canonicalizing must not slice into trailing detachedOpenPr.
+      internal.prRepositoryAliases.learn(oldAliasPr.url, newAliasPr);
+
+      const hints = internal.getWorktreePrHints("/repo/wt");
+      expect(hints.acceptedPushedCommitShas.sort()).toEqual([attachedHeadSha, detachedHeadSha]);
+      expect(hints.openPrBaseHints).toEqual([{
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        repositoryKey: "github.com/tobi/disktree",
+      }]);
+
+      await service.close();
+      expect(internal.getWorktreePrHints("/repo/wt")).toEqual({
+        acceptedPushedCommitShas: [],
+        openPrBaseHints: [],
+      });
+    } finally {
+      resetAppServerServiceForTests();
+    }
+  });
+
   it("registers forge tools that act only in the calling thread's repositories", async () => {
     listThreads.mockResolvedValue([{ id: "thread-1", source: "codex", title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
     getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId: "thread-1", executionMode: "default", prs: [] });
@@ -15480,7 +18334,7 @@ describe("app server ipc", () => {
         key: "directory:/repo/app",
         path: "/repo/app",
       }),
-    ]);
+    ], { selected: true });
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({
         directoryKey: "directory:/repo/app",
@@ -15730,7 +18584,10 @@ describe("app server ipc", () => {
     expect(federationMock.remoteBackend.ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
     expect(federationMock.remoteBackend.listBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey: request.directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey: request.directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
 
@@ -15759,26 +18616,38 @@ describe("app server ipc", () => {
         backend: "codex" as const, executionMode: "default" as const, prompt: "Investigate", model: "viewer-only", reasoningEffort: "high",
         fastMode: true, serviceTier: "priority", branchName: undefined, createdAt: 100, updatedAt: 100 },
         defaults: { backend: "codex" as const, executionMode: "default" as const } };
-      const defaults = { backend: "codex" as const, executionMode: "default" as const, model: "owner-model", reasoningEffort: "low",
+      const providerSettings = { claude: { model: "owner-saved", reasoningEffort: "high" } };
+      const activeDefaults = { backend: "codex" as const, executionMode: "default" as const, model: "owner-model", reasoningEffort: "low",
         fastMode: false, serviceTier: undefined, acpRuntime: undefined };
+      const defaults = { ...activeDefaults, providerSettings };
       // The owner's independent draft is not the viewer's source of defaults.
       const owner = { launchpad: { ...local.launchpad, model: "owner-draft-model" }, defaults };
       federationMock.remoteBackend.ensureDirectoryLaunchpad.mockResolvedValue(owner);
       ensureDirectoryLaunchpad.mockResolvedValueOnce(local);
       updateDirectoryLaunchpad.mockImplementationOnce(async (update) => ({
-        ...local, launchpad: { ...local.launchpad, ...update.patch },
+        ...local, launchpad: { ...local.launchpad, ...update.patch, providerSettings },
       }));
       registerAppServerIpcHandlers();
       const ensure = handlers.get(NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL)!;
       expect(await ensure({}, request)).toMatchObject({ launchpad: {
-        model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, prompt: "Investigate",
+        model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, prompt: "Investigate", providerSettings,
       } });
-      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith({ directoryKey, patch: {
-        model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
-      } }, expect.objectContaining({ owner: federationTarget, onlyIf: expect.any(Function) }));
+      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
+        {
+          directoryKey,
+          patch: expect.objectContaining({
+            model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
+          }),
+        },
+        expect.objectContaining({ owner: federationTarget, ownerProviderSettings: providerSettings, onlyIf: expect.any(Function) }),
+      );
       const onlyIf = (updateDirectoryLaunchpad.mock.calls[0] as unknown as [unknown,
         { onlyIf: (current: object) => boolean }])[1].onlyIf;
       expect(onlyIf({ ...local.launchpad, settingsTouchedAt: 200 })).toBe(false);
+      updateDirectoryLaunchpad.mockClear();
+      ensureDirectoryLaunchpad.mockResolvedValueOnce({ ...local, launchpad: { ...local.launchpad, ...activeDefaults } });
+      await ensure({}, request);
+      expect(updateDirectoryLaunchpad).toHaveBeenCalledTimes(1);
       updateDirectoryLaunchpad.mockClear();
       ensureDirectoryLaunchpad.mockResolvedValueOnce({ ...local, launchpad: { ...local.launchpad, ...defaults } });
       await ensure({}, request);
@@ -15804,8 +18673,9 @@ describe("app server ipc", () => {
     const store = new SqliteOverlayStore(db);
     const launchpad = { directoryKey: "directory:/repo/app", directoryKind: "directory" as const,
       directoryLabel: "app", directoryPath: "/repo/app", backend: "codex" as const, executionMode: "default" as const,
-      model: "viewer-only", workMode: "local" as const, prompt: "Investigate", branchName: undefined, createdAt: 100, updatedAt: 100 };
-    const defaults = { backend: "codex" as const, executionMode: "default" as const, model: "owner-model" };
+      model: "owner-model", workMode: "local" as const, prompt: "Investigate", branchName: undefined, createdAt: 100, updatedAt: 100 };
+    const providerSettings = { claude: { model: "owner-saved", reasoningEffort: "high" } };
+    const defaults = { backend: "codex" as const, executionMode: "default" as const, model: "owner-model", providerSettings };
     const request = { directoryKey: launchpad.directoryKey, directoryKind: launchpad.directoryKind,
       directoryLabel: launchpad.directoryLabel, directoryPath: launchpad.directoryPath,
       federationTarget: { scope: "remote" as const, instanceId: "owner_one" } };
@@ -15815,17 +18685,22 @@ describe("app server ipc", () => {
       ensureDirectoryLaunchpad.mockImplementation(async () => ({
         launchpad: (await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey }))! as typeof launchpad, defaults,
       }));
-      updateDirectoryLaunchpad.mockImplementation(async (update) => {
+      updateDirectoryLaunchpad.mockImplementation(async (update, options?: { ownerProviderSettings?: typeof providerSettings }) => {
         const current = (await store.getDirectoryLaunchpad({ directoryKey: update.directoryKey }))!;
-        return { launchpad: await store.upsertDirectoryLaunchpad(
-          applyNavigationLaunchpadProviderSettingsPatch(current, update.patch)) as typeof launchpad, defaults };
+        const patched = applyNavigationLaunchpadProviderSettingsPatch(current, update.patch);
+        return {
+          launchpad: await store.upsertDirectoryLaunchpad({
+            ...patched, providerSettings: { ...patched.providerSettings, ...options?.ownerProviderSettings },
+          }) as typeof launchpad,
+          defaults,
+        };
       });
       registerAppServerIpcHandlers();
       const ensure = handlers.get(NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL)!;
       const seeded = await measureSqliteWrites(() => ensure({}, request));
-      expect(seeded.result).toMatchObject({ launchpad: { model: "owner-model" } });
+      expect(seeded.result).toMatchObject({ launchpad: { model: "owner-model", providerSettings } });
       expectSqliteWriteBudget({ scenario: "remote-launchpad-model-seed", writes: seeded.writes,
-        note: "One owner model correction: 1 commit; ~0.83 MB/day at 100 corrections/day. Unchanged reopens write zero.",
+        note: "One owner provider settings correction: 1 commit; ~0.83 MB/day at 100 corrections/day. Unchanged reopens write zero.",
       });
       const reopened = await measureSqliteWrites(async () => {
         for (let index = 0; index < 100; index++) await ensure({}, request);
@@ -15840,13 +18715,13 @@ describe("app server ipc", () => {
     }
   });
 
-  it("resolves a remote draft's provider against the owner's providers", async () => {
+  it("adopts the owner's sticky provider and settings for untouched remote drafts", async () => {
     const { NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL } = await import("../../shared/ipc");
     const federationTarget = { scope: "remote" as const, instanceId: "owner_one" };
     const directoryKey = "workspace:/Users/fixture/.pwragent/projects";
     const draft = (
       backend: "claude" | "codex",
-      extra: { settingsTouchedAt?: number } = {},
+      extra: { settingsTouchedAt?: number; prompt?: string } = {},
     ) => ({
       launchpad: {
         directoryKey,
@@ -15863,15 +18738,8 @@ describe("app server ipc", () => {
       },
       defaults: { backend, executionMode: "auto" },
     });
-    const backend = (kind: "claude" | "codex", available = true) => ({
-      kind,
-      label: kind,
-      available,
-      capabilities: { createThread: true },
-      executionModes: [{ mode: "default", label: "Default", available: true }],
-    });
-    // A new top-level draft names no provider: each side takes its own
-    // sticky default, Claude on this viewer and Codex on the owner.
+    // A new top-level draft names no provider: the owner's sticky launchpad
+    // state (Codex) is authoritative over this viewer's local default (Claude).
     const request = {
       federationTarget,
       directoryKey,
@@ -15884,19 +18752,18 @@ describe("app server ipc", () => {
     registerAppServerIpcHandlers();
     const ensure = handlers.get(NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL)!;
 
-    // The owner's default says nothing about Claude, so its provider list
-    // is read, not a second ensure. Without a Claude sign-in it has Codex.
+    // Untouched viewer draft holding viewer-local Claude adopts the owner's
+    // sticky Codex without an extra listBackends round-trip.
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude", false)],
-    });
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
     const switched = await ensure({}, request);
     expect(ownerEnsure).toHaveBeenCalledTimes(1);
-    expect(ownerBackends).toHaveBeenCalledWith({ includeUnavailable: true });
+    expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
     expect(switched).toMatchObject({
@@ -15910,69 +18777,28 @@ describe("app server ipc", () => {
       { onlyIf: (current: object) => boolean },
     ])[1].onlyIf;
     expect(onlyIf(draft("claude").launchpad)).toBe(true);
-    expect(onlyIf(draft("codex").launchpad)).toBe(false);
     expect(onlyIf(draft("claude", { settingsTouchedAt: 60 }).launchpad)).toBe(false);
 
-    // An owner that can start Claude keeps it, whatever its own default.
+    // When the viewer already matches the owner's sticky settings, no write runs.
     ownerEnsure.mockReset();
     ownerBackends.mockReset();
     updateDirectoryLaunchpad.mockClear();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude")],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // An owner that can start nothing yet (discovery still running) is
-    // no reason to replace the draft's provider.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex", false), backend("claude", false)],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // A provider the owner already resolved to needs no second question.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("codex"));
     await ensure({}, request);
     expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
 
-    // Settings the operator picked in this draft are theirs to change.
+    // Settings the operator picked in an active viewer draft are theirs to keep.
     ownerEnsure.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(
-      draft("claude", { settingsTouchedAt: 50 }),
+      draft("claude", { settingsTouchedAt: 50, prompt: "viewer wip" }),
     );
     await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
+      launchpad: { backend: "claude", prompt: "viewer wip" },
     });
     expect(ownerBackends).not.toHaveBeenCalled();
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // If the owner cannot be asked, the stored draft still opens.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockRejectedValueOnce(new Error("peer went away"));
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
   });
 

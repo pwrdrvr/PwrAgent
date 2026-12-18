@@ -113,7 +113,9 @@ describe("to-do dispatch model picker", () => {
     chooseModelSettingsOption("Model", "GPT-6-Sol", LABEL);
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenCalledWith(todo, { modelSettings: { backend: "codex", model: "gpt-6-sol" } });
+    expect(onRun).toHaveBeenCalledWith(todo, {
+      modelSettings: { backend: "codex", model: "gpt-6-sol" }, workMode: "worktree",
+    });
   });
 
   it("always shows the Model fact first and opens This thread, Recent, then the editor with display labels", async () => {
@@ -162,7 +164,7 @@ describe("to-do dispatch model picker", () => {
     rerender(tree(base, false));
     rerender(tree(base));
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenCalledWith(base, { modelSettings: codex });
+    expect(onRun).toHaveBeenCalledWith(base, { modelSettings: codex, workMode: "worktree" });
     fireEvent.click(screen.getByRole("button", { name: "↺ This thread's settings" }));
     expect(screen.queryByText("Picked for this card")).toBeNull();
   });
@@ -230,6 +232,7 @@ describe("to-do dispatch model picker", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     expect(onRun).toHaveBeenCalledWith(base, {
       modelSettings: { backend: "codex", model: "sol", reasoningEffort: "medium" },
+      workMode: "worktree",
     });
   });
 
@@ -258,6 +261,80 @@ describe("to-do dispatch model picker", () => {
     expect(fallback.getAttribute("aria-disabled")).toBe("true");
   });
 
+  it("shows Daybreak eligibility from the selected start machine for the same model", async () => {
+    const todo: ThreadTodo = {
+      ...base, backend: codex.backend, sourceProject: { key: "project", label: "Project", path: "/src/project" },
+      dispatchDefaults: { thread: codex },
+    };
+    const peer = { instanceId: "m5", label: "M5 Max", dispatchTarget: true };
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const catalog: BackendSummary[] = [{ ...backends[1]!, launchpadOptions: { models: [{
+      ...model, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    }] } }];
+    const api = { listBackends: vi.fn(async () => ({ fetchedAt: 1, backends: catalog })) };
+    const onRun = vi.fn();
+    render(<TodoDispatchProvider api={api} backends={backends} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} instances={[peer]} localMachine={{ instanceId: "m4", label: "M4 Mini" }}
+        onRun={onRun} onResolve={vi.fn()} onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    async function chooseMachine(name: RegExp) {
+      await act(async () => { fireEvent.click(screen.getByTestId("todo-dispatch-machine")); });
+      await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name })); });
+    }
+    await chooseMachine(/^M5 Max/);
+    expect(screen.getByTestId("todo-dispatch-machine").textContent).toContain("M5 Max");
+    const badge = { name: "Daybreak Blue" };
+    const panel = await openPicker();
+    expect(within(panel).getByRole("img", badge)).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", badge));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await chooseMachine(/^M4 Mini/);
+    expect(within(await openPicker()).queryByRole("img", badge)).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await chooseMachine(/^M5 Max/);
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(todo, expect.objectContaining({
+      startOnInstanceId: "m5", cyberAccessProgram: "daybreakBlue", modelSettings: codex,
+    }));
+  });
+
+  it("blocks a stale Daybreak choice until the operator clears it", async () => {
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const onRun = vi.fn();
+    const tree = (catalog: BackendSummary[]) => <TodoDispatchProvider backends={catalog} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={onRun} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>;
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const { rerender } = render(tree([{ ...backends[1]!, launchpadOptions: { models: [{ ...model,
+      availableAccessPrograms: { cyber: ["daybreakBlue"], daybreakAvailability: "available" } }] } }]));
+    fireEvent.click(within(await openPicker()).getByRole("button", { name: "Daybreak Blue" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    rerender(tree(backends));
+    const start = screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Clear Daybreak selection" }));
+    expect(start.disabled).toBe(false);
+    fireEvent.click(start);
+    expect(onRun.mock.calls[0]?.[1]).not.toHaveProperty("cyberAccessProgram");
+  });
+
+  it("does not borrow Daybreak eligibility from the mounted thread when opening a local card", async () => {
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const mounted: BackendSummary[] = [{ ...backends[1]!, launchpadOptions: { models: [{
+      ...model, availableAccessPrograms: { cyber: ["daybreakRed"], daybreakAvailability: "available" },
+    }] } }];
+    const api = { listBackends: vi.fn(async () => ({ fetchedAt: 1, backends })) };
+    render(<TodoDispatchProvider api={api} backends={mounted} backendsTarget={{ scope: "remote", instanceId: "m5" }} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={vi.fn()} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    const panel = await openPicker();
+    expect(within(panel).queryByRole("img", { name: "Daybreak Red" })).toBeNull();
+    expect(api.listBackends).toHaveBeenCalledWith({ federationTarget: { scope: "local" } });
+  });
+
   it("uses one owner catalog for a remote card's chip and provenance", async () => {
     const federationTarget = { scope: "remote" as const, instanceId: "owner" };
     const todo = { ...base, federationTarget, dispatchDefaults: {
@@ -281,13 +358,50 @@ describe("to-do dispatch model picker", () => {
     expect(api.listModelSettingsRecents).toHaveBeenCalledWith({ scope: "todo-dispatch", federationTarget });
   });
 
+  it("deduplicates Recent rows across bare/Default-window Claude ids and effort casing while keeping selection matched", async () => {
+    const pairedCatalog: BackendSummary[] = [
+      {
+        kind: "claude",
+        label: "Claude",
+        available: true,
+        capabilities: { createThread: true },
+        launchpadOptions: {
+          models: [
+            { id: "opus[200k]", label: "Opus 5.5", reasoningEfforts: ["medium", "high"], defaultContextVariant: false },
+            { id: "opus[1m]", label: "Opus 5.5 1M", current: true, reasoningEfforts: ["medium", "high", "max"], defaultContextVariant: true },
+          ],
+        },
+      } as BackendSummary,
+      backends[1]!,
+    ];
+    const todo: ThreadTodo = {
+      ...base,
+      dispatchDefaults: { thread: { backend: "claude", model: "opus", reasoningEffort: "high" } },
+    };
+    setup(todo, [
+      { backend: "claude", model: "opus[1m]", reasoningEffort: "High" },
+      { backend: "claude", model: "opus", reasoningEffort: "high" },
+      codex,
+    ], pairedCatalog);
+    const panel = await openPicker();
+    const recentGroup = within(panel).getByRole("group", { name: "Recent" });
+    const rows = within(recentGroup).getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "Claude, Opus 5.5 1M, High effort",
+      "Codex, GPT-6.1-Sol, high effort",
+    ]);
+    // Active selection uses bare "opus" + lowercase "high", which must still select the surviving opus[1m] / High row.
+    expect(rows[0]!.getAttribute("aria-selected")).toBe("true");
+    expect(rows[1]!.getAttribute("aria-selected")).toBe("false");
+  });
+
   it("freezes a failed attempt for Retry even if another dispatch changes memory", () => {
     const { rerender, tree, onRun } = setup();
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     const failed = { ...base, error: "Unavailable", dispatchDefaults: { thread, lastDispatch: codex } };
     rerender(tree(failed));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(onRun).toHaveBeenLastCalledWith(failed, { modelSettings: thread });
+    expect(onRun).toHaveBeenLastCalledWith(failed, { modelSettings: thread, workMode: "worktree" });
     expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).getAttribute("data-tooltip")).toBe("Settings for the start on this thread's machine.");
   });
 });

@@ -14,6 +14,7 @@ import {
   PROVIDER_IDS,
   deepFreeze,
   normalizeConfigDomains,
+  providerLastKnownGoodMatchesConfig,
   type ConfigDomainMap,
   type ConfigFileStatus,
   type ConfigStoreSnapshot,
@@ -31,7 +32,7 @@ import {
   assertProviderDiscoveryPermit,
   type ProviderDiscoveryPermit,
 } from "../provider-discovery-permit";
-import { readGithubEnterpriseHostsSetting, type DesktopSettingsConfig } from "../desktop-config";
+import { readGithubEnterpriseHostsSetting, type DesktopConfigWriteGuard, type DesktopSettingsConfig } from "../desktop-config";
 import { writeAntigravitySelection } from "../../acp/antigravity-runtime-retention";
 import {
   parseRawConfigText,
@@ -86,6 +87,7 @@ type Subscription = Readonly<{
 
 export class DesktopConfigStore {
   private snapshot: ConfigStoreSnapshot;
+  private readonly hostOverrides: Partial<ConfigDomainMap>;
   private readonly durable?: DesktopConfigSnapshotStorage;
   private readonly now: () => number;
   private readonly subscriptions = new Set<Subscription>();
@@ -111,8 +113,16 @@ export class DesktopConfigStore {
 
   constructor(private readonly options: {
     configPath: string;
+    /** Retires legacy keys whose release series has passed; see `LEGACY_SETTINGS_RETIREMENTS`. */
+    appVersion?: string;
+    /** The Outpost's explicit executable completes onboarding for this process. */
+    onboardingCompletedByHost?: boolean;
     createFileWatcher?: ConfigFileWatcherFactory;
     storage?: DesktopConfigSnapshotStorage;
+    applyProviderModelDefaults?: (
+      previous: NonNullable<ConfigDomainMap["models"]["providerDefaults"]>,
+      next: NonNullable<ConfigDomainMap["models"]["providerDefaults"]>,
+    ) => void;
     discoverProvider?: ProviderDiscoverer;
     now?: () => number;
     onDiagnostic?: (event: ConfigStoreDiagnosticEvent) => void;
@@ -122,6 +132,8 @@ export class DesktopConfigStore {
   }) {
     this.now = options.now ?? Date.now;
     this.durable = options.storage;
+    this.hostOverrides = options.onboardingCompletedByHost
+      ? { onboarding: Object.freeze({ completed: true, completedSource: "" }) } : {};
 
     const durableStartedAt = this.now();
     const durableConfig = this.durable?.readConfig();
@@ -199,7 +211,7 @@ export class DesktopConfigStore {
   }
 
   read<K extends keyof ConfigDomainMap>(domain: K): ConfigDomainMap[K] {
-    return this.snapshot.domains[domain];
+    return this.hostOverrides[domain] ?? this.snapshot.domains[domain];
   }
 
   /** Read the saved value before deciding whether a targeted write is a no-op. */
@@ -267,20 +279,22 @@ export class DesktopConfigStore {
   async write<K extends keyof ConfigDomainMap>(
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
+    guard?: DesktopConfigWriteGuard,
   ): Promise<ConfigUpdateResult<K>> {
     const antigravityPath = patch.acpAgents?.antigravity?.cliPath;
-    const write = () => this.writePatch(patch, returnDomains);
+    const write = () => this.writePatch(patch, returnDomains, guard);
     return antigravityPath === undefined ? write() : await writeAntigravitySelection(this.options.configPath, antigravityPath, write);
   }
 
   private writePatch<K extends keyof ConfigDomainMap>(
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
+    guard?: DesktopConfigWriteGuard,
   ): ConfigUpdateResult<K> {
     const previous = this.snapshot;
     let written: ReturnType<typeof writeRawConfigPatch>;
     try {
-      written = writeRawConfigPatch(this.options.configPath, patch);
+      written = writeRawConfigPatch(this.options.configPath, patch, this.options.appVersion, guard);
     } catch (error) {
       if (error instanceof Error && error.message === GITHUB_ENTERPRISE_HOSTS_CONFLICT) {
         this.reloadFromDisk("watch");
@@ -333,6 +347,14 @@ export class DesktopConfigStore {
         outcome: "success",
         detail: { kind: "config" },
       });
+    }
+    // Finish the launchpad migration in the same synchronous save, before
+    // discovery or a renderer reply can yield to owner shutdown.
+    if (patch.models?.providerDefaults !== undefined) {
+      this.options.applyProviderModelDefaults?.(
+        previous.domains.models.providerDefaults ?? {},
+        next.domains.models.providerDefaults ?? {},
+      );
     }
     const changedDomains = changedConfigDomains(
       previous.domains,
@@ -561,6 +583,35 @@ export class DesktopConfigStore {
     return this.snapshot.domains.providers[provider];
   }
 
+  recordCodexVersion(command: string, version: string, sessionVersionChanged: boolean): void {
+    const current = this.snapshot.domains.providers.codex;
+    const update = (projection: ProviderProjection): ProviderProjection | undefined => {
+      const known = projection.lastKnownGood;
+      if (
+        !known
+        || projection.dependencyFingerprint !== current.dependencyFingerprint
+        || !providerLastKnownGoodMatchesConfig(projection)
+      ) return undefined;
+      const updatesSelection = known.selectedCommand === command && known.selectedVersion !== version;
+      const updatesCandidate = known.candidates.some((entry) => entry.command === command && entry.version !== version);
+      if (!updatesSelection && !updatesCandidate) return undefined;
+      return {
+        ...projection,
+        lastKnownGood: {
+          ...known,
+          ...(updatesSelection ? { selectedVersion: version } : {}),
+          candidates: known.candidates.map((entry) => entry.command === command ? { ...entry, version } : entry),
+        },
+      };
+    };
+    const persisted = this.durable?.updateProvider("codex", update);
+    if (persisted) this.durableProviderIdentities.set("codex", providerDurableIdentity(persisted));
+    const updated = update(current);
+    // A command can be pinned by this session alone. Publish a Settings
+    // refresh for its changed version even when discovery has no matching row.
+    if (updated || sessionVersionChanged) this.publishProvider(updated ?? current, false);
+  }
+
   dispose(): void {
     this.watcher?.close();
     this.watcher = undefined;
@@ -603,7 +654,7 @@ export class DesktopConfigStore {
     for (const listener of this.codexModelProviderSubscriptions) listener();
   }
 
-  private publishProvider(projection: ProviderProjection): void {
+  private publishProvider(projection: ProviderProjection, persist = true): void {
     const current = this.snapshot.domains.providers[projection.provider];
     if (current.dependencyFingerprint !== projection.dependencyFingerprint) {
       return;
@@ -621,7 +672,8 @@ export class DesktopConfigStore {
       }),
     });
     if (
-      this.durable
+      persist
+      && this.durable
       && projection.validation.state === "valid"
       && projection.lastKnownGood
     ) {

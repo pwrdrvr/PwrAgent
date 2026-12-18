@@ -13,7 +13,7 @@ const service = new ThreadReviewService(new SqliteThreadReviewStorage(db));
 const handler: PwrAgentThreadReviewHandler = {
   record: (identity, input) => service.record(identity, input),
   list: (identity, status) => service.list({ ...identity, status }),
-  update: (identity, request) => service.update(request, "agent", identity),
+  update: (identity, request) => service.updateWithOutcome(request, "agent", identity),
 };
 const context: AgentToolCallContext = { backend: "codex", threadId: "owner", transport: "codex_dynamic_tool" };
 afterEach(() => db.raw.prepare("DELETE FROM thread_reviews").run());
@@ -76,7 +76,7 @@ describe("review tools", () => {
     });
     const deferring: PwrAgentThreadReviewHandler = {
       ...handler,
-      update: (identity, request) => service.update(request, "agent", identity,
+      update: (identity, request) => service.updateWithOutcome(request, "agent", identity,
         request.todoId === "todo-1" ? { id: "todo-1", title: "Follow up" } : undefined),
     };
     const tool = buildPwrAgentThreadReviewToolDefinitions(deferring).find((entry) => entry.name === "update_review_item")!;

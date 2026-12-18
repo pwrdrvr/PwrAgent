@@ -11,7 +11,7 @@ Many threads across many repositories, each in its own Git worktree, on Codex,
 Gemini CLI, Grok Build, Kimi Code, or Qwen Code.</p>
 
 <p>
-  <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg"><img src="docs/assets/buttons/download-mac-universal.png" alt="Download for Mac — Universal, Intel and Apple Silicon" width="250"></a>
+  <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg"><img src="docs/assets/buttons/download-mac-intel.png" alt="Download for Mac — Intel" width="250"></a>
   <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent-arm64.dmg"><img src="docs/assets/buttons/download-mac-apple-silicon.png" alt="Download for Mac — Apple Silicon" width="250"></a>
   <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.Setup.exe"><img src="docs/assets/buttons/download-windows.png" alt="Download for Windows — x64 installer" width="250"></a>
 </p>
@@ -25,7 +25,7 @@ Gemini CLI, Grok Build, Kimi Code, or Qwen Code.</p>
 <sub>Homebrew: <code>brew install --cask pwrdrvr/tap/pwragent</code></sub>
 
 <p>
-  <a href="https://docs.pwragent.ai"><img src="docs/assets/buttons/link-docs.png" alt="Documentation" width="180"></a>
+  <a href="https://pwragent.ai/docs/"><img src="docs/assets/buttons/link-docs.png" alt="Documentation" width="180"></a>
   <a href="https://pwragent.ai"><img src="docs/assets/buttons/link-website.png" alt="pwragent.ai" width="180"></a>
   <a href="https://pwrdrvr.com/about"><img src="docs/assets/buttons/link-about.png" alt="About PwrDrvr" width="180"></a>
 </p>
@@ -96,7 +96,7 @@ review and a pull request, is the part PwrAgent is for.
 
 | Platform | Download | Notes |
 |---|---|---|
-| macOS, Intel or not sure | [PwrAgent.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg) | Universal. Runs natively on Intel and Apple Silicon. |
+| macOS, Intel | [PwrAgent.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg) | For Macs with an Intel processor. |
 | macOS, Apple Silicon | [PwrAgent-arm64.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent-arm64.dmg) | M1 or newer. The smaller download. |
 | macOS, Homebrew | `brew install --cask pwrdrvr/tap/pwragent` | Picks the right build for your Mac. |
 | Windows 10 / 11, x64 | [PwrAgent.Setup.exe](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.Setup.exe) | Per-user installer. |
@@ -134,8 +134,8 @@ and Prerelease tracks (**Settings → Updates → Release channel**; the default
 Stable, Latest). macOS and Windows update in place. On Linux, install the newer
 package the same way you installed the first one.
 
-Setup walkthroughs, messaging pairing, and settings reference:
-[docs.pwragent.ai](https://docs.pwragent.ai).
+Find setup walkthroughs, messaging pairing, and the settings reference in the
+[operator docs](https://pwragent.ai/docs/).
 
 ## Privacy
 
@@ -154,7 +154,7 @@ desktop.
 
 Before installing on a work machine or connecting a work messenger, check your
 employer's policy. Keep work and personal installs apart with
-[profiles](https://docs.pwragent.ai/desktop/#multiple-profiles), and don't pair
+[profiles](https://pwragent.ai/docs/desktop/#multiple-profiles), and don't pair
 a work install with a personal bot.
 
 ## Ways to help

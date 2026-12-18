@@ -1,11 +1,18 @@
 import { useCallback, useEffect } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  DEFAULT_BACKGROUND_PR_POLLING,
+  DEFAULT_PR_AUTO_DISPATCH_ALLOWED,
+} from "@pwragent/shared/contracts/settings";
+import { readRendererFederationTarget } from "../../lib/federation-window";
 import { getDesktopApi, useDesktopApi } from "../../lib/desktop-api";
+import { paintsAppTitleBar } from "../../lib/window-chrome";
 import { useThreadSessionState } from "../../lib/useThreadSessionState";
 import { useRecoverableComposerDraftStore } from "../../lib/RendererRecoveryState";
 import { useDesktopSettings } from "../settings/useDesktopSettings";
 import { StarMapScreen } from "./StarMapScreen";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import { TerminalPreferencesProvider } from "../../lib/terminal-preferences";
 
 /**
@@ -49,15 +56,14 @@ export function StarMapWindow() {
     document.title = "Federation Star Map";
   }, []);
 
-  // Windows draws its caption buttons in a frameless overlay, so the
-  // window needs a painted drag strip the way every other aux window
-  // does. macOS keeps the map full-bleed: the map's own top chrome
-  // already reserves the stoplight gutter, but `hiddenInset` leaves no
-  // native title-bar band to grab, so a transparent glass strip over the
-  // top of the sky is the window's only drag handle. Linux keeps its
-  // normal OS frame.
+  // Windows and Linux are frameless, so both paint `.activity-titlebar` the
+  // way every other aux window does (Windows draws its caption buttons in a
+  // Window Controls Overlay; Linux paints `WindowControls` at the right edge).
+  // macOS keeps the map full-bleed: the map's own top chrome already reserves
+  // the stoplight gutter, and a transparent glass strip over the top of the
+  // sky is the window's drag handle.
   const platform = getDesktopApi()?.platform;
-  const isWindows = platform === "win32";
+  const showsActivityTitleBar = paintsAppTitleBar(platform);
   const isMac = platform === "darwin";
 
   return (
@@ -72,7 +78,7 @@ export function StarMapWindow() {
         // assistive tech.
         <div aria-hidden="true" className="star-map-window__titlebar" />
       ) : null}
-      {isWindows ? (
+      {showsActivityTitleBar ? (
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -83,6 +89,7 @@ export function StarMapWindow() {
             <span className="activity-titlebar__current">Star Map</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
       ) : null}
       <TerminalPreferencesProvider
@@ -104,6 +111,12 @@ export function StarMapWindow() {
             settings.snapshot?.imageUploads.pastedImageMaxPatches.value
           }
           reviewAutoFixDefault={settings.snapshot?.general.autoFixReviews?.value}
+          // As the main window reads it: unknown until the settings load, or
+          // in a federation window.
+          prAutoFixAvailable={settings.snapshot && !readRendererFederationTarget()
+            ? (settings.snapshot.git?.backgroundPrPolling?.value ?? DEFAULT_BACKGROUND_PR_POLLING)
+              && (settings.snapshot.git?.prAutoDispatchAllowed?.value ?? DEFAULT_PR_AUTO_DISPATCH_ALLOWED)
+            : undefined}
           pricingDisplayOptions={{
             codexCredits:
               settings.snapshot?.experimental.threadPricingDisplayCodexCredits

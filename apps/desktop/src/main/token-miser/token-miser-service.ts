@@ -1,4 +1,5 @@
 import { TokenMiserFocusedSummaries } from "./token-miser-focused";
+import { isLiteralFileReadCommand } from "./automatic-command-reducer";
 import { gatewayInvocationName } from "../mcp-connections/mcp-gateway-attribution";
 import { TokenMiserOutputCache } from "./token-miser-output-cache";
 import { diagnosticExcerpt, diagnosticInvocationIdentity, type TokenMiserDiagnostics, type TokenMiserDiagnosticGate, type TokenMiserDiagnosticContext } from "./token-miser-diagnostics";
@@ -138,9 +139,10 @@ type TokenMiserDecision = {
   summary: TokenMiserSummary;
 };
 
-export type TokenMiserStructuredGenerationResult =
-  | ({ status: "ok"; object: unknown } & TokenMiserHelperUsage)
-  | { status: "unavailable" | "failed"; reason: string };
+export type TokenMiserStructuredGenerationResult = (
+  | { status: "ok"; object: unknown }
+  | { status: "unavailable" | "failed"; reason: string }
+) & TokenMiserHelperUsage;
 
 export type TokenMiserPreparedCodeModeReduction = {
   response: Extract<
@@ -185,6 +187,9 @@ export type TokenMiserServiceOptions = {
   onInterceptionStored?: (
     metadata: TokenMiserObjectMetadata,
   ) => void | Promise<void>;
+  onCodeModeOutputObserved?: (
+    payload: TokenMiserCodeModeOutputPayload,
+  ) => void;
   getParentCumulativeInputTokens?: (threadId: string) => number | undefined;
   /**
    * The model whose context the gate is protecting. Resolved at creation and
@@ -406,6 +411,11 @@ export class TokenMiserService {
     payload: TokenMiserCodeModeOutputPayload,
     options: { signal?: AbortSignal } = {},
   ): Promise<TokenMiserPreparedCodeModeReduction | undefined> {
+    try {
+      this.options.onCodeModeOutputObserved?.(payload);
+    } catch {
+      // Polling observation must never block or fail Code Mode reduction.
+    }
     const capturedGroup = this.takeCapturedGroup(payload);
     if (!await this.isEnabledForThread(payload.thread_id)) {
       return undefined;
@@ -755,15 +765,17 @@ export class TokenMiserService {
       .map((member) => `Tool result ${member.toolCallId} (${member.toolName}):\n${member.output}`)
       .join("\n\n");
     const separator = preservedOutput ? "\n\n" : "";
-    const groupMembers: TokenMiserGroupMemberSummary[] = summarizedMembers.map((member) => ({
+    const groupHandle = this.options.store.issueOutputHandle();
+    const groupMembers = summarizedMembers.map((member) => ({
       objectId: randomUUID(),
+      handle: this.options.store.issueOutputHandle(),
       toolCallId: member.toolCallId,
       toolName: member.toolName,
       summary: parsed.members.get(member.toolCallId) ?? "Completed tool result.",
     }));
     const summarizedReplacement = buildCappedGroupReplacement({
-      groupId: payload.cell_id,
-      groupMembers,
+      groupId: groupHandle,
+      groupMembers: groupMembers.map((member) => ({ ...member, objectId: member.handle })),
       maxBytes:
         payload.max_output_tokens * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN
         - payload.model_visible_overhead_characters
@@ -780,6 +792,7 @@ export class TokenMiserService {
       groupId: payload.cell_id,
       members: summarizedMembers.map((member, index) => ({
         objectId: groupMembers[index]!.objectId,
+        handle: groupMembers[index]!.handle,
         toolCallId: member.toolCallId,
         toolName: member.toolName,
         output: member.output,
@@ -792,6 +805,7 @@ export class TokenMiserService {
       return undefined;
     }
     const staged = await this.options.store.stage({
+      handle: groupHandle,
       threadId: payload.thread_id,
       turnId: payload.turn_id,
       toolUseId: payload.call_id,
@@ -982,11 +996,11 @@ export class TokenMiserService {
       return { disposition: "passed_through" };
     }
 
-    const objectId = randomUUID();
+    const handle = this.options.store.issueOutputHandle();
     const replacement = buildCappedReplacement({
       maxBytes:
         params.maxReplacementBytes ?? TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
-      objectId,
+      objectId: handle,
       summary: decision.summary,
     });
     if (!replacement) {
@@ -999,7 +1013,7 @@ export class TokenMiserService {
       return undefined;
     }
     const staged = await this.options.store.stage({
-      objectId,
+      handle,
       threadId: params.threadId,
       turnId: params.turnId,
       toolUseId: params.toolUseId,
@@ -1122,10 +1136,9 @@ const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-T
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|readFile|read_text_file|read_file)\b[^;\n|&]*/gi;
 const AUDIT_READ_ACTION_PATTERN = /\b(?:read|inspect|review|audit|summarize)\b/i;
 const AUDIT_INPUT_PATTERN = /\b(?:archive|transcript|payload|chunk|historical records?)\b/i;
-// One literal file read, without shell expansion, pipelines, or companion
-// commands. Unsupported read forms still receive the helper's source policy.
-const LITERAL_FILE_READ_PATTERN = /^(?:cat|(?:head|tail)(?:\s+-[nc]\s+\d+)?|sed\s+-n\s+(?:'\d+(?:,\d+)?p'|"\d+(?:,\d+)?p"|\d+(?:,\d+)?p))\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}\[\]()]+)\s*$/;
-
+// One or more literal file reads (with optional env/export/cd preamble and
+// pure line-slicing tails). Unsupported read forms still receive the helper's
+// source policy.
 function isLiteralFileRead(invocation: { toolName: string; toolInput: string }): boolean {
   if (!["bash", "exec_command", "functions.exec_command", "functions_exec_command"].includes(invocation.toolName.toLowerCase())) {
     return false;
@@ -1135,7 +1148,7 @@ function isLiteralFileRead(invocation: { toolName: string; toolInput: string }):
     if (!input || typeof input !== "object" || Array.isArray(input)) return false;
     const fields = input as Record<string, unknown>;
     const command = fields.cmd ?? fields.command;
-    return typeof command === "string" && LITERAL_FILE_READ_PATTERN.test(command.trim());
+    return typeof command === "string" && isLiteralFileReadCommand(command);
   } catch {
     return false;
   }

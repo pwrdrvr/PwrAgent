@@ -3,7 +3,7 @@ import type {
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DynamicToolCallResponse } from "@pwrdrvr/codex-app-server-protocol/v2";
-import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Progress, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 
 export type AgentToolTransport = "codex_dynamic_tool" | "mcp";
 
@@ -13,6 +13,19 @@ export type AgentToolCallContext = {
   callId?: string;
   turnId?: string;
   transport: AgentToolTransport;
+  /** Owner-selected Forge project. Never copied from script or MCP arguments. */
+  scriptProject?: string;
+  /** Owner-only selection context, never serialized into guest arguments. */
+  scriptRouting?: {
+    context?: import("@pwragent/shared/turn-routing").TurnRouteContext;
+    provenance: string;
+    projectKey?: string;
+    report: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => void;
+  };
+  /** Owner-only hook for script calls crossing a connector approval. */
+  recheckScriptAccess?: () => Promise<void>;
+  /** Trusted origin for in-process script calls. */
+  source?: "script";
   signal?: AbortSignal;
   /** Local transport response flush; never supplied by tool arguments. */
   responseFlushed?: Promise<void>;
@@ -21,6 +34,8 @@ export type AgentToolCallContext = {
    * progress message; transports without one ignore it.
    */
   reportProgress?: (message: string) => void;
+  /** Relay the managed MCP server's progress values under the caller's token. */
+  reportMcpProgress?: (progress: Progress) => void;
 };
 
 export type AgentToolCallContentItems = NonNullable<
@@ -68,6 +83,8 @@ export type AgentToolDefinition<TName extends string = string> = {
    * advertised to Codex threads created with PwrAgent dynamic tools.
    */
   advertiseMcp?: boolean;
+  /** Compatibility declarations with no backing service are unavailable to scripts. */
+  scriptAvailable?: boolean;
   deferLoading?: boolean;
   dispatch: (
     args: Record<string, unknown>,

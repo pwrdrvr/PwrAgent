@@ -85,8 +85,11 @@ async function startRun(onOpenThread = vi.fn()) {
   return { dialog, emit, desktopApi, onOpenThread };
 }
 
+// Result rows name their item in a title; lanes in progress, in a lane name.
+// A free lane names nothing.
 const titles = (region: HTMLElement) =>
-  within(region).queryAllByRole("listitem").map((row) => row.querySelector(".thread-maintenance__run-title")?.textContent);
+  within(region).queryAllByRole("listitem").filter((row) => !row.classList.contains("is-idle"))
+    .map((row) => row.querySelector(".thread-maintenance__run-title, .thread-maintenance__lane-name")?.textContent);
 
 describe("a parallel run's rows", () => {
   it("shows all four items in progress with their directory, stage and time, and keeps each success findable", async () => {
@@ -95,14 +98,19 @@ describe("a parallel run's rows", () => {
     // background work: in progress, not deleting.
     emit(run(items(3, { 6: { stage: "waitingForWorker" } })));
     const active = within(dialog).getByRole("region", { name: "In progress · 4" });
-    expect(titles(active)).toEqual(["Thread 3", "Thread 4", "Thread 5", "Thread 6"]);
-    const first = within(active).getAllByRole("listitem")[0]!;
+    // Thread 3 was already running in the fourth lane; it stays there while
+    // 4, 5 and 6 take the lanes 0, 1 and 2 left free.
+    expect(titles(active)).toEqual(["Thread 4", "Thread 5", "Thread 6", "Thread 3"]);
+    const lane = (title: string) => within(active).getAllByRole("listitem")
+      .find((row) => row.querySelector(".thread-maintenance__lane-name")?.textContent === title)!;
+    const first = lane("Thread 3");
     expect(first).toHaveTextContent("/w/3/kiln");
     expect(first).toHaveTextContent("Waiting for its repository");
-    expect(within(active).getAllByRole("listitem")[1]).toHaveTextContent("Saving snapshot");
-    expect(within(active).getAllByRole("listitem")[3]).toHaveTextContent("Waiting for a cleanup worker");
-    expect(within(active).getAllByRole("listitem")[3]).not.toHaveTextContent(/Removing|Starting/);
-    expect(first.querySelector(".thread-maintenance__elapsed")).not.toBeNull();
+    expect(lane("Thread 4")).toHaveTextContent("Saving snapshot");
+    expect(lane("Thread 6")).toHaveTextContent("Waiting for a cleanup worker");
+    expect(lane("Thread 6")).not.toHaveTextContent(/Removing|Starting/);
+    expect(first.querySelector(".thread-maintenance__lane-elapsed")).not.toBeNull();
+    expect(within(first).getByRole("button", { name: "Open thread Thread 3" })).toBeInTheDocument();
     expect(within(dialog).getByRole("region", { name: "Done · 3" })).toHaveTextContent("Hibernated · 2.0 GB allocation removed");
     // The queue is one folded line after the results, not 82 rows.
     const waiting = within(dialog).getByRole("region", { name: "Waiting · 82" });
@@ -117,6 +125,13 @@ describe("a parallel run's rows", () => {
       .toEqual(["Thread 9", "Thread 10", "Thread 11", "Thread 12"]);
     // The head chip counts results, not one moving title.
     expect(dialog).toHaveTextContent("9 / 89 · 4 in progress");
+
+    // An item keeps its lane while those beside it finish: when Thread 9
+    // ends, Thread 10 stays in the second row and Thread 13 takes the first.
+    emit(run(items(10)));
+    const lanes = within(within(dialog).getByRole("region", { name: "In progress · 4" })).getAllByRole("listitem");
+    expect(lanes.map((row) => row.querySelector(".thread-maintenance__lane-name")?.textContent))
+      .toEqual(["Thread 13", "Thread 10", "Thread 11", "Thread 12"]);
   });
 
   // A sticky block stays pinned only within its own container. Every result

@@ -325,12 +325,7 @@ function isExecutableScript(element: Element): boolean {
     || type === "text/jscript";
 }
 
-/** The `file:` URL for a local path, as the page's base for relative links. */
-export function fileUrlForPath(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/");
-  const rooted = normalized.startsWith("/") ? normalized : `/${normalized}`;
-  return `file://${encodeURI(rooted).replace(/[?#]/g, (char) => encodeURIComponent(char))}`;
-}
+export { fileUrlForPath } from "@pwragent/shared/path-display";
 
 function parseHtml(html: string): Document {
   return new DOMParser().parseFromString(html, "text/html");

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import type { MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import { SearchIcon } from "../icons";
+import { useDismissableLayer } from "../lib/useDismissableLayer";
 import { portalViewportTop } from "../lib/useViewportTooltip";
 
 /**
@@ -64,7 +65,7 @@ export type PanelPosition = {
   top: number;
   left: number;
   width: number;
-  maxHeight: number;
+  height: number;
   /** Pinned by its bottom edge above the trigger, so it grows upward. */
   flipped: boolean;
 };
@@ -98,21 +99,21 @@ export function placePanel(trigger: DOMRect): PanelPosition {
   // drop-down reads more naturally than a drop-up.
   const flip = below < 240 && above > below;
   const available = Math.max(PANEL_MIN_USEFUL_HEIGHT, flip ? above : below);
-  const maxHeight = Math.min(PANEL_MAX_HEIGHT, available);
+  const height = Math.min(PANEL_MAX_HEIGHT, available);
   // Clamp the anchor into view as well as the size. `reposition` runs on every
   // scroll, so a trigger scrolled out of its pane would otherwise drag the
   // panel off-screen while it is still open and holding focus. The clamp is
-  // against `maxHeight`, not `available`: a trigger far above the viewport
+  // against `height`, not `available`: a trigger far above the viewport
   // leaves a huge `available`, and clamping to `floor - available` would park
   // the panel thousands of pixels off the top.
   //
   // A flipped panel is pinned by its BOTTOM edge at `top` and grows upward, so
-  // its bounds are [top - maxHeight, top]; an unflipped one occupies
-  // [top, top + maxHeight]. Hence the two different clamps.
+  // its bounds are [top - height, top]; an unflipped one occupies
+  // [top, top + height]. Hence the two different clamps.
   const top = flip
-    ? Math.min(Math.max(trigger.top - PANEL_GAP, ceiling + maxHeight), floor)
-    : Math.max(Math.min(trigger.bottom + PANEL_GAP, floor - maxHeight), ceiling);
-  return { width, left, top, maxHeight, flipped: flip };
+    ? Math.min(Math.max(trigger.top - PANEL_GAP, ceiling + height), floor)
+    : Math.max(Math.min(trigger.bottom + PANEL_GAP, floor - height), ceiling);
+  return { width, left, top, height, flipped: flip };
 }
 
 type SurfaceSection = "configured" | "channel" | "dm" | "topic" | "thread" | "other";
@@ -317,6 +318,22 @@ export function MessagingSurfacePicker(props: {
     setOpen(false);
     trigger.current?.focus();
   };
+  const dismiss = useCallback(() => {
+    setOpen(false);
+    // The layer stack returns focus to the trigger only from the panel or the
+    // trigger. From nowhere (<body>), the next Tab would land on the sheet's
+    // first control rather than past the field, so bring it back here too.
+    const active = document.activeElement;
+    if (active === null || active === document.body) trigger.current?.focus();
+  }, []);
+  // A layer, not a key handler of its own. Inside the Settings sheet a
+  // private Escape handler raced the sheet's, and the sheet's focus trap saw
+  // focus in this portalled panel as stray and pulled it to the sheet's first
+  // control on the first Tab, leaving the panel open over it. The layer stack
+  // gives Escape to the panel first and returns focus to the trigger; Tab
+  // walks the panel's controls and, past either end, closes it and moves on
+  // from the trigger.
+  useDismissableLayer({ open, onDismiss: dismiss, surfaceRef: panel, triggerRef: trigger, tabThrough: true });
   const choose = (value: string) => {
     props.onChange(value);
     close();
@@ -324,7 +341,20 @@ export function MessagingSurfacePicker(props: {
 
   const reposition = useCallback(() => {
     const rect = trigger.current?.getBoundingClientRect();
-    if (rect) setPosition(placePanel(rect));
+    if (!rect) return;
+    const next = placePanel(rect);
+    // Every scroll in the window lands here while the panel is open. A new
+    // object for an unchanged placement re-rendered every row on every scroll
+    // event, so keep the old one and let React bail out.
+    setPosition((previous) =>
+      previous !== null
+        && previous.top === next.top
+        && previous.left === next.left
+        && previous.width === next.width
+        && previous.height === next.height
+        && previous.flipped === next.flipped
+        ? previous
+        : next);
   }, []);
 
   // Before paint, so the panel never renders at a stale position for a frame.
@@ -336,11 +366,16 @@ export function MessagingSurfacePicker(props: {
   useEffect(() => {
     if (!open) return;
     // Capture phase: the panel is anchored to a trigger inside a scrolling
-    // pane, and a scroll event on that pane does not bubble to window.
-    window.addEventListener("scroll", reposition, true);
+    // pane, and a scroll event on that pane does not bubble to window. The
+    // panel's own list scrolling moves nothing, so it measures nothing.
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && panel.current?.contains(event.target)) return;
+      reposition();
+    };
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", reposition);
     return () => {
-      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", reposition);
     };
   }, [open, reposition]);
@@ -372,13 +407,6 @@ export function MessagingSurfacePicker(props: {
       // it closes the panel in the frame it opened — it flashed and vanished.
       // `pointerdown` outside and Escape are what the composer pickers use,
       // and they have no such ordering hazard.
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.preventDefault();
-          event.stopPropagation();
-          close();
-        }
-      }}
     >
       <button ref={trigger} type="button" className="settings-select messaging-surface-picker__trigger"
         // An `aria-label` overrides the visible text, so it has to carry both
@@ -415,13 +443,29 @@ export function MessagingSurfacePicker(props: {
             top: position.top,
             left: position.left,
             width: position.width,
-            maxHeight: position.maxHeight,
+            // A fixed height, not a cap: a flipped panel is pinned by its
+            // bottom edge, so a panel that shrank to its filtered rows moved
+            // the search field on every keystroke. The list fills the rest.
+            height: position.height,
             // A flipped panel is pinned by its BOTTOM edge to the gap above the
             // trigger, so it grows upward as rows are added. `placePanel`
             // decided this from the rect it measured — recomputing it here
             // would be a layout read during render, against a rect that may
             // already have moved.
             transform: position.flipped ? "translateY(-100%)" : undefined,
+          }}
+          // A press keeps focus where it is unless it lands on one of the
+          // panel's Tab stops. Chromium drops focus to <body> from a press on
+          // something that cannot take it (the search icon, a heading, the
+          // scrollbar), and focus in no layer while the panel is open let the
+          // Settings sheet's trap pull the next Tab to the sheet's first
+          // control, with the panel still open over it. A row is not a stop:
+          // pressing one picks it, with focus still in the search field.
+          onMouseDown={(event) => {
+            const control = event.target instanceof Element
+              ? event.target.closest<HTMLElement>("input,button")
+              : null;
+            if (control === null || control.tabIndex < 0) event.preventDefault();
           }}
         >
           <div className="project-picker__search">
@@ -452,7 +496,13 @@ export function MessagingSurfacePicker(props: {
               }}
             />
           </div>
-          <div id={listId} role="listbox" aria-label={`${props.fieldLabel} options`} className="messaging-surface-picker__list">
+          {/* Steered from the search field, so neither the lane nor a row is
+              a Tab stop: a row that took focus left the field's cursor and
+              DOM focus on two different rows, and Chromium makes an
+              overflowing lane a Tab stop of its own unless it says -1. */}
+          <div id={listId} role="listbox" aria-label={`${props.fieldLabel} options`} className="messaging-surface-picker__list"
+            tabIndex={-1}
+          >
             {groups.map((section) => (
               <div key={section.key} role="group" aria-label={section.label}>
                 <div aria-hidden="true" className="project-picker__section">{section.label}</div>
@@ -461,6 +511,7 @@ export function MessagingSurfacePicker(props: {
                   const isSelected = props.value === option.value;
                   return (
                     <button type="button" role="option" id={`${listId}-${index}`} key={option.value}
+                      tabIndex={-1}
                       aria-selected={isSelected}
                       className={`project-picker__row${isSelected ? " is-active" : ""}${index === activeIndex ? " is-cursor" : ""}`}
                       onClick={() => choose(option.value)}

@@ -1,11 +1,12 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ReadThreadFamilyPricingRequest,
   ReadThreadFamilyPricingResponse,
   ThreadFamilyPricingMember,
 } from "@pwragent/shared/thread-family-pricing";
+import type { TaskLineage, TaskLineageNode } from "@pwragent/shared/assigned-agents";
 import { ThreadLinkProvider } from "../../../../lib/thread-links";
 import { ThreadFamilyPricingCard } from "../ThreadFamilyPricingCard";
 
@@ -266,5 +267,249 @@ describe("ThreadFamilyPricingCard", () => {
     } finally {
       delete (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget;
     }
+  });
+
+  it("marks family and member totals as partial when Antigravity sub-agents are omitted upstream", async () => {
+    const antigravityFamily: ReadThreadFamilyPricingResponse = {
+      readAt: family.readAt,
+      members: [
+        member("parent", 1_367_000, { backend: "acp:antigravity", self: true, omittedSubAgentCount: 1 }),
+        member("child", 500_000, { backend: "acp:antigravity", title: "Follow-up", omittedSubAgentCount: 2 }),
+      ],
+    };
+    render(
+      <ThreadLinkProvider onShowThread={vi.fn()} threads={[]}>
+        <ThreadFamilyPricingCard
+          desktopApi={{ readThreadFamilyPricing: async () => antigravityFamily }}
+          backend="acp:antigravity"
+          threadId="parent"
+          subThreadCount={1}
+        />
+      </ThreadLinkProvider>,
+    );
+
+    expect(await screen.findByText("$1.87+")).toBeInTheDocument();
+    expect(screen.getByText("sub-threads $0.50+")).toBeInTheDocument();
+    expect(screen.getByText("Excludes 3 Antigravity sub-agents (not reported over ACP)")).toBeInTheDocument();
+    expect(screen.getByText("Excludes Antigravity sub-agents")).toBeInTheDocument();
+    expect(screen.getByText("This thread").closest(".thread-family-pricing__row")).toHaveTextContent("$1.37+");
+    expect(screen.getByRole("button", { name: /Follow-up/ })).toHaveTextContent("$0.50+");
+  });
+
+  it("marks folded sub-thread subtotals partial when a folded Antigravity sub-thread omits sub-agents", async () => {
+    const foldedAntigravity: ReadThreadFamilyPricingResponse = {
+      readAt: family.readAt,
+      members: [
+        member("parent", 1_840_000, { backend: "acp:antigravity", self: true }),
+        member("c1", 920_000, { backend: "acp:antigravity" }),
+        member("c2", 610_000, { backend: "acp:antigravity" }),
+        member("c3", 330_000, { backend: "acp:antigravity" }),
+        member("c4", 160_000, { backend: "acp:antigravity" }),
+        member("folded-1", 50_000, { backend: "acp:antigravity", omittedSubAgentCount: 1 }),
+        member("folded-2", 30_000, { backend: "acp:antigravity" }),
+      ],
+    };
+    render(
+      <ThreadLinkProvider onShowThread={vi.fn()} threads={[]}>
+        <ThreadFamilyPricingCard
+          desktopApi={{ readThreadFamilyPricing: async () => foldedAntigravity }}
+          backend="acp:antigravity"
+          threadId="parent"
+          subThreadCount={6}
+        />
+      </ThreadLinkProvider>,
+    );
+
+    expect(await screen.findByText("$3.94+")).toBeInTheDocument();
+    expect(screen.getByText("sub-threads $2.10+")).toBeInTheDocument();
+    const fold = screen.getByRole("button", { name: /2 more sub-threads/ });
+    expect(fold).toHaveTextContent("$0.080+");
+  });
+});
+
+describe("task lineage", () => {
+  type Node = TaskLineageNode;
+  const node = (nodeId: string, patch: Partial<Node> = {}): Node => ({
+    nodeId,
+    threadRef: { backend: "codex", threadId: patch.threadRef?.threadId ?? nodeId },
+    backend: "codex",
+    title: `Task ${nodeId}`,
+    durationMs: 1_000,
+    costUsd: 0,
+    costMicros: 10_000,
+    status: "completed",
+    phase: "done",
+    children: [],
+    ...patch,
+  });
+  const run = { runId: "wr_7f3c2a91e4d84b0f", slug: "pr-review-fanout", nodeId: "review" };
+  const reviewers = Array.from({ length: 12 }, (_, index) => node(`reviewer-${index}`, {
+    parentNodeId: "lead",
+    roleName: "Reviewer",
+    title: `Review shard ${index + 1}`,
+    workflow: { ...run, nodeId: `review-${index + 1}` },
+    ...(index === 9 ? { phase: "failed" as const, status: "failed", error: "The step reached its time limit.", workflow: { ...run, nodeId: "review-10", exit: "timeout" } } : {}),
+  }));
+  const defaultLineage: TaskLineage = {
+    root: node("lead", {
+      threadRef: { backend: "codex", threadId: "parent" },
+      turnId: "turn-3",
+      roleName: "Lead",
+      title: "Ship billing export",
+      phase: "live",
+      childCount: 26,
+      children: [
+        node("builder", { parentNodeId: "lead", roleName: "Builder", title: "Build the encoder" }),
+        node("writer", { parentNodeId: "lead", roleName: "Writer", title: "Inline writer", navigable: false }),
+        ...reviewers,
+      ],
+    }),
+    ancestors: [node("planner", { roleName: "Planner", title: "Plan the release" })],
+    turns: [
+      { turnId: "turn-1", title: "Set up the Lead role", startedAt: 1, status: "completed" },
+      { turnId: "turn-3", title: "Ship billing export", startedAt: 3, status: "running", failed: 1 },
+      { turnId: "turn-2", title: "Nightly triage", startedAt: 2, status: "completed" },
+    ],
+    runs: [{ runId: run.runId, slug: run.slug, title: "PR review fan-out", status: "failed", startedAt: 1, tasks: 24, failed: 1, live: 0, costMicros: 240_000, partial: false }],
+    truncated: true,
+    tasks: 30,
+    agents: 5,
+    failed: 1,
+    live: 1,
+    missingPrices: 0,
+    totalCostMicros: 400_000,
+    partial: false,
+  };
+  const builderLineage: TaskLineage = {
+    root: node("builder", { roleName: "Builder", title: "Build the encoder" }),
+    ancestors: [defaultLineage.root],
+    tasks: 1,
+    agents: 1,
+    totalCostMicros: 10_000,
+    partial: false,
+  };
+
+  function renderLineage(lineage = defaultLineage) {
+    const onShowThread = vi.fn();
+    const readThreadFamilyPricing = vi.fn(async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> => ({
+      readAt: 0,
+      members: [],
+      lineage: request.lineageFocus?.threadId === "builder" ? builderLineage : lineage,
+    }));
+    render(
+      <ThreadLinkProvider threads={[]} onShowThread={onShowThread}>
+        <ThreadFamilyPricingCard includeLineage subThreadCount={0} backend="codex" threadId="parent"
+          desktopApi={{ readThreadFamilyPricing }} />
+      </ThreadLinkProvider>,
+    );
+    return { onShowThread, readThreadFamilyPricing };
+  }
+
+  it("reveals the whole path to an unpriced task under a hidden sibling", async () => {
+    const children = Array.from({ length: 9 }, (_, i) => node("child-" + i, { parentNodeId: "lead" }));
+    children[8]!.children = [node("unpriced", { parentNodeId: "child-8", partial: true })];
+    renderLineage({ ...defaultLineage, missingPrices: 1, root: node("lead", { children }) });
+    fireEvent.click(await screen.findByRole("button", { name: "1 missing price" }));
+    expect(screen.getByRole("treeitem", { name: /Task unpriced/ })).toHaveFocus();
+  });
+
+  it("offers whole-thread work after a single assigned turn", async () => {
+    const { readThreadFamilyPricing } = renderLineage({ ...defaultLineage,
+      turns: defaultLineage.turns!.filter((turn) => turn.turnId === "turn-3") });
+    await screen.findByRole("tree");
+    fireEvent.click(screen.getByRole("combobox", { name: "Turn" }));
+    fireEvent.click(screen.getByRole("option", { name: /All turns/ }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenLastCalledWith(expect.objectContaining({
+      lineageFocus: { backend: "codex", threadId: "parent" },
+    })));
+  });
+
+  it("folds the reviewer fan-out into its run and keeps the failed reviewer listed with the run's full totals", async () => {
+    renderLineage();
+    const tree = await screen.findByRole("tree");
+    const runRow = within(tree).getByRole("treeitem", { name: /PR review fan-out/ });
+    expect(runRow).toHaveTextContent("24 tasks");
+    expect(runRow).toHaveTextContent("12 listed");
+    expect(runRow).toHaveTextContent("1 failed");
+    expect(within(tree).getByRole("treeitem", { name: /Review shard 10/ })).toBeVisible();
+    expect(screen.getByText("15 tasks not loaded. Totals include them.")).toBeVisible();
+    expect(screen.getByText(/15 of 30 listed/)).toBeVisible();
+  });
+
+  it("opens a navigable task from its details and offers no link for an ephemeral one", async () => {
+    const { onShowThread } = renderLineage();
+    const tree = await screen.findByRole("tree");
+    expect(screen.queryByRole("button", { name: "Open thread" })).toBeNull();
+    fireEvent.click(within(tree).getByRole("treeitem", { name: /Inline writer/ }));
+    expect(within(screen.getByRole("group", { name: "Writer details" })).queryByRole("button", { name: "Open thread" })).toBeNull();
+    fireEvent.click(within(tree).getByRole("treeitem", { name: /Build the encoder/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Builder details" })).getByRole("button", { name: "Open thread" }));
+    expect(onShowThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: "builder" }));
+  });
+
+  it("names the failed step, its exit and its error in the details", async () => {
+    renderLineage();
+    fireEvent.click(await screen.findByRole("button", { name: "1 failed" }));
+    const details = screen.getByRole("group", { name: "Reviewer details" });
+    expect(details).toHaveTextContent("review-10");
+    expect(details).toHaveTextContent("timeout");
+    expect(details).toHaveTextContent("The step reached its time limit.");
+    expect(within(screen.getByRole("tree")).getByRole("treeitem", { name: /Review shard 10/ })).toHaveFocus();
+  });
+
+  it("walks the tree with the arrow keys and opens details with Enter", async () => {
+    renderLineage();
+    const tree = await screen.findByRole("tree");
+    const first = within(tree).getAllByRole("treeitem")[0]!;
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    const second = within(tree).getAllByRole("treeitem")[1]!;
+    expect(second).toHaveFocus();
+    fireEvent.keyDown(second, { key: "Enter" });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(second, { key: "End" });
+    expect(within(tree).getAllByRole("treeitem").at(-1)).toHaveFocus();
+  });
+
+  it("refocuses on a task with a lineage-only read and returns with Back", async () => {
+    const { readThreadFamilyPricing } = renderLineage();
+    const tree = await screen.findByRole("tree");
+    fireEvent.click(within(tree).getByRole("treeitem", { name: /Build the encoder/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Focus here" }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenLastCalledWith(expect.objectContaining({
+      lineageOnly: true,
+      lineageFocus: { backend: "codex", threadId: "builder" },
+    })));
+    expect(await screen.findByRole("navigation", { name: "Called by" })).toHaveTextContent("Lead");
+    const reads = readThreadFamilyPricing.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh task lineage" }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenCalledTimes(reads + 1));
+    expect(readThreadFamilyPricing.mock.calls.at(-1)?.[0]).toMatchObject({ lineageFocus: { threadId: "builder" } });
+    fireEvent.click(screen.getByRole("button", { name: "Back to latest turn" }));
+    expect(await screen.findByRole("treeitem", { name: /PR review fan-out/ })).toBeVisible();
+  });
+
+  it("asks for a hundred more tasks on Load more", async () => {
+    const { readThreadFamilyPricing } = renderLineage();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenLastCalledWith(expect.objectContaining({
+      lineageOnly: true,
+      lineageLimit: 200,
+    })));
+    expect(readThreadFamilyPricing.mock.calls.at(-1)?.[0]).not.toHaveProperty("lineageFocus");
+  });
+
+  it("names recent turns by when they started, newest first", async () => {
+    const { readThreadFamilyPricing } = renderLineage();
+    const picker = await screen.findByRole("combobox", { name: "Turn" });
+    expect(picker).toHaveTextContent("Latest turn");
+    fireEvent.click(picker);
+    const options = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(options[0]).toContain("Latest turn");
+    expect(options.some((option) => /Turn \d+ of/.test(option))).toBe(false);
+    fireEvent.click(screen.getByRole("option", { name: /All turns/ }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenLastCalledWith(expect.objectContaining({
+      lineageFocus: { backend: "codex", threadId: "parent" },
+    })));
   });
 });

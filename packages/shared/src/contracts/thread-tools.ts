@@ -55,13 +55,17 @@ export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "read_thread",
   "get_thread_status",
   "attach_thread_pull_request",
+  "detach_thread_pull_request",
   "check_thread_pull_request_status",
   "watch_thread_pull_request",
   "rename_current_thread",
+  "manage_thread_reactions",
   "manage_thread_dependencies",
   "schedule_follow_up",
+  "notify_operator",
   "agent_memory",
   "mutate_thread",
+  "mutate_threads",
   "mark_project_read",
   "scan_thread_maintenance",
   "apply_thread_maintenance",
@@ -74,6 +78,7 @@ export type PwrAgentThreadInspectionOperationName =
 export const DEFAULT_THREAD_INSPECTION_SEARCH_LIMIT = 10;
 export const DEFAULT_THREAD_INSPECTION_RECENT_LIMIT = 100;
 export const MAX_THREAD_INSPECTION_SEARCH_LIMIT = 100;
+export const MAX_BULK_THREAD_MUTATION_TARGETS = 100;
 export const MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES = 16;
 
 export const PWRAGENT_THREAD_INSPECTION_ERROR_CODES = [
@@ -373,6 +378,13 @@ export type MutateThreadToolArgs = {
    * settings left to change, and a restore is worth confirming on its own.
    */
   archive?: boolean;
+  /**
+   * Only valid with `archive: true`. When false (the default), the thread is
+   * marked archived immediately and worktree removal runs asynchronously in the
+   * bounded background cleanup queue. Set true to wait for worktree removal to
+   * finish before returning.
+   */
+  waitForCleanup?: boolean;
   /** Pins or unpins the thread on the instance that owns it. */
   pinned?: boolean;
   /**
@@ -396,6 +408,12 @@ export type MutateThreadToolArgs = {
    */
   lockNote?: string;
   /**
+   * `true` settles the thread (moves it out of active lenses and active Factory
+   * PR thread lists, e.g. when superseded by a replacement thread). `false`
+   * unsettles it. Refused while the thread has a running turn.
+   */
+  settled?: boolean;
+  /**
    * Makes the thread a sub-thread of this thread, which must be another
    * thread on the same instance. The link only groups the two in the
    * sidebar: the child does not see the parent's transcript. A pinned
@@ -415,6 +433,54 @@ export type MutateThreadToolArgs = {
   dryRun?: boolean;
 };
 
+export type BulkThreadMutationTarget = {
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  /**
+   * Federation instance that owns the thread. When omitted, PwrAgent first
+   * checks the local instance, then resolves a remembered or connected peer
+   * unless `includeRemote` is false.
+   */
+  instanceId?: FederationInstanceId;
+};
+
+export type MutateThreadsToolArgs = {
+  /**
+   * Threads to mutate in one call (1 to 100 targets). Duplicates after the
+   * first occurrence are reported as `skipped` (`duplicate_target`).
+   */
+  targets: BulkThreadMutationTarget[];
+  /** Defaults to true. Set false to restrict resolution to the local instance. */
+  includeRemote?: boolean;
+  /**
+   * `true` archives each thread, running slow worktree cleanup asynchronously
+   * by default (`waitForCleanup: false`). `false` restores each archived
+   * thread. Cannot be combined with other mutation fields.
+   */
+  archive?: boolean;
+  /**
+   * Only valid with `archive: true`. Defaults to false (mark archived
+   * immediately and run worktree teardown asynchronously in the bounded
+   * background cleanup queue). Set true to wait for cleanup to complete.
+   */
+  waitForCleanup?: boolean;
+  /** `true` settles each idle thread; `false` unsettles it. */
+  settled?: boolean;
+  /** `false` marks each thread read; `true` marks it unread. */
+  unread?: boolean;
+  /** `true` pins each thread; `false` unpins it. */
+  pinned?: boolean;
+  /** `true` locks each thread; `false` unlocks it. */
+  locked?: boolean;
+  /**
+   * Why each thread is locked. Locks when `locked` is omitted; cannot be
+   * combined with `locked: false`.
+   */
+  lockNote?: string;
+  /** Validate and report per-target outcomes without applying changes. */
+  dryRun?: boolean;
+};
+
 /** Versioned owner-side parent mutation. Existing signed requests stay frozen. */
 export type MutateThreadParentV1Request = {
   backend: AppServerBackendKind;
@@ -428,6 +494,67 @@ export type MutateThreadParentV1Request = {
 export type RenameCurrentThreadToolArgs = {
   /** Rename only the invoking PwrAgent thread, using its trusted identity. */
   title: string;
+};
+
+export type ThreadReactionToolAction = "get" | "add" | "remove" | "set" | "clear";
+
+export type ManageThreadReactionsToolArgs = {
+  /**
+   * `get` reads current reactions, `add` appends reactions, `remove` removes
+   * listed reactions, `set` replaces the thread's full reaction list, and
+   * `clear` removes all reactions.
+   */
+  action: ThreadReactionToolAction;
+  /**
+   * Defaults to the invoking PwrAgent thread's backend when omitted.
+   */
+  backend?: AppServerBackendKind;
+  /**
+   * Defaults to the invoking PwrAgent thread id when omitted.
+   */
+  threadId?: ThreadIdentifier;
+  /**
+   * Federation instance that owns the thread. When omitted, PwrAgent first
+   * checks the local instance, then resolves a remembered or connected peer.
+   */
+  instanceId?: FederationInstanceId;
+  /**
+   * Defaults to true. Set false to restrict resolution to the local instance.
+   */
+  includeRemote?: boolean;
+  /**
+   * Single emoji shorthand for `add`, `remove`, or `set`. Cannot be combined
+   * with `emojis`.
+   */
+  emoji?: string;
+  /**
+   * Ordered list of emoji for `add`, `remove`, or `set` (up to 16 unique
+   * emoji). Cannot be combined with `emoji`. For `set`, pass `[]` to clear.
+   */
+  emojis?: string[];
+  /**
+   * Validate and report the resulting reactions without applying changes.
+   * Ignored for `get`.
+   */
+  dryRun?: boolean;
+};
+
+export type ThreadReactionsResult = {
+  action: ThreadReactionToolAction;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  instanceLabel?: string;
+  /** Current reactions after the operation (or projected reactions on dryRun). */
+  reactions: string[];
+  /** Reactions before a mutating action (omitted for `get`). */
+  previousReactions?: string[];
+  /** True when a mutation changed (or would change under dryRun) reactions. */
+  changed: boolean;
+  /** True when validated without persisting changes. */
+  dryRun: boolean;
+  added?: string[];
+  removed?: string[];
 };
 
 export type AttachThreadPullRequestToolArgs = {
@@ -463,6 +590,40 @@ export type AttachThreadPullRequestResult = {
   threadId: ThreadIdentifier;
   pr: PrSummary;
   prs: PrSummary[];
+};
+
+export type DetachThreadPullRequestToolArgs = {
+  /**
+   * Defaults to the invoking PwrAgent thread's backend when omitted.
+   */
+  backend?: AppServerBackendKind;
+  /**
+   * Defaults to the invoking PwrAgent thread id when omitted.
+   */
+  threadId?: ThreadIdentifier;
+  /**
+   * Full PR/MR URL. Supports GitHub/GHE `/pull/<number>` and GitLab
+   * `/merge_requests/<number>` URL shapes.
+   */
+  url?: string;
+  /** Forge host, e.g. github.com, ghe.example.com, gitlab.example.com. */
+  provider?: string;
+  /** Repo owner or group. For nested GitLab groups, use the slash-separated group path. */
+  org?: string;
+  repo?: string;
+  /**
+   * PR/MR number. If provider/org/repo are omitted, the implementation may
+   * infer them when the thread has one matching attachment or inferable repo.
+   */
+  number?: number;
+};
+
+export type DetachThreadPullRequestToolResult = {
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  pr: PrSummary;
+  prs: PrSummary[];
+  detachedPrKeys: string[];
 };
 
 export type CheckThreadPullRequestStatusToolArgs = {
@@ -612,8 +773,13 @@ export type WatchThreadPullRequestToolArgs = {
   backend?: AppServerBackendKind;
   /** Defaults to the invoking PwrAgent thread id when omitted. */
   threadId?: ThreadIdentifier;
-  /** Full PR/MR URL. Omit only when the thread has exactly one attached PR. */
+  /** Full PR/MR URL. Omit only when the thread has exactly one attached PR or number is provided. */
   url?: string;
+  /**
+   * PR/MR number in this thread's primary workspace repository. When not yet
+   * attached, PwrAgent verifies and attaches the primary-repo PR before arming.
+   */
+  number?: number;
   /**
    * Events that should wake the thread. Defaults to both success and failure.
    * Add merged and/or closed to also wake when the PR reaches a terminal state.
@@ -691,11 +857,22 @@ export type WatchThreadPullRequestReason =
   | "outcome_already_final"
   | "pr_terminal";
 
+export type WatchThreadPullRequestAutoAttached = {
+  prKey: string;
+  prUrl: string;
+  prNumber: number;
+  provider: string;
+  org: string;
+  repo: string;
+};
+
 export type WatchThreadPullRequestResult = {
   /** The CI watch, when success or failure was requested. */
   watch?: ThreadPullRequestWatchSummary;
   /** The merge/close watch, when merged or closed was requested. */
   terminalWatch?: ThreadPullRequestWatchSummary;
+  /** Present when PwrAgent found and attached a primary-repo PR on the fly. */
+  autoAttached?: WatchThreadPullRequestAutoAttached;
   currentOutcome?: ThreadPullRequestWatchEvent;
   /** Present when the PR is already merged or closed. */
   terminal?: PullRequestTerminalDetails;
@@ -733,6 +910,7 @@ export type ThreadMutationField =
   | "unread"
   | "locked"
   | "lock_note"
+  | "settled"
   | "parent";
 
 export type ThreadMutationChangeStatus =
@@ -753,11 +931,54 @@ export type ThreadMutationResult = {
   dryRun: boolean;
   changes: ThreadMutationAppliedChange[];
   /**
+   * True when archive succeeded and worktree teardown was queued to run
+   * asynchronously in the background cleanup queue.
+   */
+  cleanupPending?: boolean;
+  /**
    * Archive kept these worktrees because Git has them locked by someone
    * else. Agents never unlock; the operator can from the archive notice.
    */
   keptWorktrees?: WorktreeLockedKept[];
   notes?: string[];
+};
+
+export type BulkThreadMutationTargetStatus =
+  | "applied"
+  | "skipped"
+  | "failed";
+
+export type BulkThreadMutationTargetCode =
+  | PwrAgentThreadInspectionErrorCode
+  | "already_in_state"
+  | "duplicate_target";
+
+export type BulkThreadMutationTargetResult = {
+  backend: AppServerBackendKind | string;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  instanceLabel?: string;
+  status: BulkThreadMutationTargetStatus;
+  code?: BulkThreadMutationTargetCode;
+  reason?: string;
+  changes?: ThreadMutationAppliedChange[];
+  cleanupPending?: boolean;
+  keptWorktrees?: WorktreeLockedKept[];
+  notes?: string[];
+};
+
+export type BulkThreadMutationSummary = {
+  total: number;
+  applied: number;
+  skipped: number;
+  failed: number;
+  cleanupPending: number;
+};
+
+export type BulkThreadMutationResult = {
+  dryRun: boolean;
+  summary: BulkThreadMutationSummary;
+  results: BulkThreadMutationTargetResult[];
 };
 
 export type ThreadInspectionSummary = {
@@ -785,6 +1006,8 @@ export type ThreadInspectionSummary = {
   gitWorkingState?: ThreadGitWorkingState;
   linkedDirectories: LinkedDirectorySummary[];
   linkedRepositories?: ThreadLinkedRepositorySummary[];
+  /** Per-thread emoji reactions, ordered by insertion, when present. */
+  reactions?: string[];
   pullRequests?: PrSummary[];
   prAutomation?: ThreadPullRequestAutomationStatus;
   score?: number;
@@ -804,9 +1027,17 @@ export type ThreadLinkedRepositorySummary = {
 };
 
 export type ThreadStatusInspectionSummary = ThreadInspectionSummary & {
+  lastError?: import("../turn-error").ThreadTurnError;
   status?: AppServerThreadStatus;
   queuedExecutionMode?: ThreadExecutionMode;
   queuedExecutionModeAt?: number;
+  /** Only this calling thread's replaceable messages in the local owner's FIFO. */
+  pendingMessages?: Array<import("./agent").QueueReceipt & {
+    queueEntryId: string;
+    position: number;
+    createdAt: number;
+    promptPreview: string;
+  }>;
   pendingHandoffs?: PendingThreadHandoffSummary[];
   pendingWorkspaceMoves?: PendingThreadWorkspaceMoveSummary[];
   /** Requests the operator has yet to answer. `message` only on the asker's own thread. */
@@ -950,12 +1181,25 @@ export type ThreadReadEntrySummary =
       displayText?: string;
       turn?: AppServerThreadTurnMetadata;
       truncated?: boolean;
+    }
+  | {
+      type: "reasoning";
+      id: string;
+      createdAt?: number;
+      completedAt?: number;
+      durationMs?: number;
+      status?: AppServerThreadActivityStatus;
+      summary: string[];
+      content: string[];
+      turn?: AppServerThreadTurnMetadata;
+      truncated?: boolean;
     };
 
 export type ThreadReadResult = {
+  lastError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
-  /** Effective Token Miser state when the owning backend is Codex. */
+  /** Effective Token Miser state when reported by the owning backend. */
   tokenMiserEnabled?: boolean;
   instanceId?: FederationInstanceId;
   instanceLabel?: string;
@@ -994,6 +1238,8 @@ export type ThreadReadEvaluationPricing = {
   summaryCount: number;
   usageLineCount: number;
   compactionCount: number;
+  /** Native Antigravity sub-agents omitted from pricing totals upstream. */
+  omittedSubAgentCount?: number;
   truncated: boolean;
 };
 
@@ -1018,7 +1264,9 @@ export type ThreadReadEvaluationTokenMiserCodeMode = {
 };
 
 export type ThreadReadEvaluationTokenMiser = {
+  boundedCaptureCount?: number;
   savings?: ThreadTokenMiserSavings;
+  /** Reducer interceptions. Explicit command captures have a separate count. */
   interceptionCount: number;
   passThroughCount?: number;
   policyPassThroughCount?: number;
@@ -1041,14 +1289,18 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   manage_thread_dependencies: import("./thread-dependencies").ManageThreadDependenciesRequest;
   agent_memory: import("./agent-memory").AgentMemoryArgs;
   schedule_follow_up: import("./scheduled-thread-actions").ScheduleFollowUpToolArgs;
+  notify_operator: import("./scheduled-thread-actions").NotifyOperatorToolArgs;
   search_threads: SearchThreadsToolArgs;
   read_thread: ReadThreadToolArgs;
   get_thread_status: GetThreadStatusToolArgs;
   attach_thread_pull_request: AttachThreadPullRequestToolArgs;
+  detach_thread_pull_request: DetachThreadPullRequestToolArgs;
   check_thread_pull_request_status: CheckThreadPullRequestStatusToolArgs;
   watch_thread_pull_request: WatchThreadPullRequestToolArgs;
   rename_current_thread: RenameCurrentThreadToolArgs;
+  manage_thread_reactions: ManageThreadReactionsToolArgs;
   mutate_thread: MutateThreadToolArgs;
+  mutate_threads: MutateThreadsToolArgs;
   mark_project_read: MarkProjectReadToolArgs;
   scan_thread_maintenance: ScanThreadMaintenanceToolArgs;
   apply_thread_maintenance: ApplyThreadMaintenanceToolArgs;
@@ -1083,6 +1335,9 @@ export type PwrAgentThreadInspectionResponse =
         | {
             followUps: import("./scheduled-thread-actions").ScheduleFollowUpToolResult;
           }
+        | {
+            notifications: import("./scheduled-thread-actions").NotifyOperatorToolResult;
+          }
         | { memory: import("./agent-memory").AgentMemoryResult }
         | {
             threads: ThreadInspectionSummary[];
@@ -1109,6 +1364,9 @@ export type PwrAgentThreadInspectionResponse =
             pullRequestReference: AttachThreadPullRequestResult;
           }
         | {
+            pullRequestDetach: DetachThreadPullRequestToolResult;
+          }
+        | {
             pullRequestStatus: CheckThreadPullRequestStatusResult;
           }
         | {
@@ -1118,7 +1376,13 @@ export type PwrAgentThreadInspectionResponse =
             pullRequestWatches: ThreadPullRequestWatchListResult;
           }
         | {
+            threadReactions: ThreadReactionsResult;
+          }
+        | {
             mutation: ThreadMutationResult;
+          }
+        | {
+            bulkMutation: BulkThreadMutationResult;
           }
         | {
             projectRead: MarkProjectReadResult;

@@ -97,10 +97,27 @@ export function useLockedArchiveWorktreeNotice(params: {
     return true;
   }, [setNotice]);
 
+  /** Add one archive's locked worktrees without a notice yet: a bulk
+   * archive offers Unlock and Remove once, when its cleanup has finished. */
+  const collect = useCallback((
+    cleanup: readonly ArchiveThreadCleanupResult[],
+    owner: { backend: AppServerBackendKind; threadId: string; threadTitle?: string; federationTarget?: FederationTarget },
+  ): void => {
+    const added = collectLockedArchiveWorktrees(cleanup, owner);
+    if (added.length) lockedRef.current = mergeLockedArchiveWorktrees(lockedRef.current, added);
+  }, []);
+
+  /** Offer Unlock and Remove for the collected worktrees, if any. */
+  const showCollected = useCallback((): boolean => {
+    if (lockedRef.current.length === 0) return false;
+    showRef.current();
+    return true;
+  }, []);
+
   /** A new archive action, or a dismissed notice, starts a fresh list. */
   const reset = useCallback((): void => {
     lockedRef.current = [];
   }, []);
 
-  return { present, reset };
+  return { present, collect, showCollected, reset };
 }

@@ -1,27 +1,59 @@
+import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
 import type { DesktopThreadArchivePolicy } from "../thread-archive-policy";
 import type { DesktopCheckoutHibernationPolicy } from "../checkout-hibernation-policy";
 import type { MessagingToolUpdateMode } from "./messaging";
 import type { AppServerBackendKind, ThreadExecutionMode } from "./normalized-app-server";
-import type { FederationPeerRole, FederationTarget } from "./federation";
+import type { FederationPeerRole, FederationRemoteTarget, FederationTarget } from "./federation";
 import type {
   DesktopHelperModelSettings,
   DesktopTaskMonitorModelChoice,
 } from "../helper-models";
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
+import type { ProviderEnvOverlays } from "../provider-env-overlays";
+import type { DesktopTurnRecoverySettings } from "../turn-recovery";
+import type { NetworkProxyKind, NetworkProxyMode } from "../network-proxy";
+import type {
+  AntigravityApiBillingAttestation,
+  AntigravityBillingDetectionStatus,
+} from "../antigravity-billing";
+import type {
+  DesktopProviderAutomationPolicyEntry,
+  DesktopProviderAutomationStatus,
+  ProviderAutomationGlobalDefaultMode,
+} from "../provider-automation-policy";
 import type { ResearchHarnessConfig, ResearchHarnessSource, ResearchMathosConfig } from "../research-harness";
 import type {
   CodexModelProviderSettings,
   DesktopCodexModelProvider,
 } from "../codex-model-providers";
+import type {
+  DesktopOutpostModelProxySnapshotEntry,
+  OutpostModelProxyConfig,
+} from "../outpost-model-proxy";
 import type { ThreadTodoMergeMethod } from "./thread-todos";
+import type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+} from "../forge-hosts";
 import type {
   ForgeAgentToolAccess,
   ForgeAgentToolGroup,
   ForgeAgentToolRule,
 } from "./forge-agent-tools";
+import {
+  isApiKeySecretName,
+  type ApiKeyExpiresAtSource,
+  type ApiKeyFeatureId,
+  type ApiKeyProvider,
+  type ApiKeyRecord,
+  type ApiKeySecretName,
+  type DesktopApiKeySnapshotEntry,
+  type DesktopApiKeysSnapshot,
+} from "../api-keys";
 import {
   TOOL_OUTPUT_WARNING_INVOCATIONS,
   TOOL_OUTPUT_WARNING_PERCENT,
@@ -95,6 +127,48 @@ export const DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS = true;
  * wake the thread only if it fails. A pass ends the watch quietly.
  */
 export const DEFAULT_WATCH_MERGE_BUILDS = true;
+
+export type MergeConflictWorkflowModel = {
+  backend: AppServerBackendKind;
+  model: string;
+  reasoningEffort?: string;
+};
+
+export type MergeConflictWorkflowSettings = {
+  enabled: boolean;
+  workflowSlug: string;
+  modelPlan: {
+    classifier: "default" | "none";
+    judge: "default" | "lowRisk";
+    /** Missing tiers are selected at run time from the available model catalog. */
+    lowRisk?: MergeConflictWorkflowModel;
+    highRisk?: MergeConflictWorkflowModel;
+    testRunner?: MergeConflictWorkflowModel;
+  };
+  thresholds: {
+    lowRiskMaxFiles: number;
+    lowRiskMaxConflictLines: number;
+    maxFixIterations: number;
+    maxCostUsd: number;
+    highRiskPathPatterns: string[];
+  };
+  verificationPolicy: "auto" | "always" | "never";
+};
+
+export const DEFAULT_MERGE_CONFLICT_WORKFLOW: MergeConflictWorkflowSettings = {
+  enabled: false,
+  workflowSlug: "pr-merge-conflict-resolution",
+  modelPlan: { classifier: "default", judge: "default" },
+  thresholds: {
+    lowRiskMaxFiles: 3,
+    lowRiskMaxConflictLines: 80,
+    maxFixIterations: 2,
+    maxCostUsd: 1.5,
+    highRiskPathPatterns: ["**/migrations/**", "**/auth/**", ".github/workflows/**", "**/*lock*"],
+  },
+  verificationPolicy: "auto",
+};
+
 export const DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY = 30;
 export const DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE = 1;
 export const DEFAULT_PAUSE_PR_AUTO_DISPATCH_WHEN_BUDGET_EMPTY = true;
@@ -108,14 +182,6 @@ export const DESKTOP_UPDATE_CHANNELS = ["latest", "prerelease"] as const;
 export type DesktopUpdateChannel = (typeof DESKTOP_UPDATE_CHANNELS)[number];
 
 export const DESKTOP_UPDATE_CHANNEL_DEFAULT: DesktopUpdateChannel = "latest";
-
-/**
- * The managed Grok build follows the same two tracks as the application, and
- * defaults to Latest for the same reason: a build published for testing is
- * something an operator opts into, never something they inherit.
- */
-export const MANAGED_GROK_BUILD_CHANNEL_DEFAULT: DesktopUpdateChannel =
-  "latest";
 
 /**
  * PwrAgent's managed Codex build follows the same two tracks, for the same
@@ -475,7 +541,8 @@ export const DESKTOP_APPEARANCE_DENSITY_DEFAULT: DesktopAppearanceDensity =
 
 /**
  * Text-size notches shared by every per-surface text-size axis (sidebar
- * titles, transcript body). "md" is each surface's tuned default; each
+ * titles, transcript body, editor text, interface menus). "md" is each
+ * surface's tuned default; each
  * notch moves that surface's text by 1px in either direction.
  * Deliberately a discrete scale rather than a free pixel value so every
  * notch is a size the surface was actually designed and reviewed at.
@@ -491,6 +558,138 @@ export type DesktopTextSize = (typeof DESKTOP_TEXT_SIZES)[number];
 export const DESKTOP_TEXT_SIZE_DEFAULT: DesktopTextSize = "md";
 
 /**
+ * The weight a font role's regular text draws at. "bold" lifts that text to
+ * 600; text that already carries a heavier weight (titles, labels) keeps it,
+ * so the hierarchy above body text survives. A list rather than a boolean so
+ * another weight can join without a config shape change.
+ */
+export const DESKTOP_FONT_WEIGHTS = ["regular", "bold"] as const;
+export type DesktopFontWeight = (typeof DESKTOP_FONT_WEIGHTS)[number];
+export const DESKTOP_FONT_WEIGHT_DEFAULT: DesktopFontWeight = "regular";
+
+/**
+ * The operator's font choices for the app's two type roles, from fonts
+ * installed on their machine. PwrAgent ships no font for this: a family is
+ * a name `queryLocalFonts()` lists, and an empty one keeps the bundled
+ * default.
+ *
+ * - Interface: menus, the sidebar, Settings and transcript prose, every
+ *   surface that reads `--font-sans`. Code, paths and the terminal keep
+ *   `--font-mono`. Sizes come from the per-surface text-size axes.
+ * - Editor: the markdown editors a prompt is written in. An empty family
+ *   follows the interface font.
+ *
+ * Persisted flat in `[general.appearance]` as `interface_font`,
+ * `interface_font_weight`, `interface_text_size`, `editor_font`,
+ * `editor_font_weight` and `editor_text_size`; a default value is never
+ * written.
+ */
+export type DesktopAppearanceFonts = {
+  interfaceFamily: string;
+  interfaceWeight: DesktopFontWeight;
+  /** Same notches again, for the text of menus, select lists, context
+   *  menus and popovers; "md" draws each at the size it was tuned at. */
+  interfaceTextSize: DesktopTextSize;
+  editorFamily: string;
+  editorWeight: DesktopFontWeight;
+  /** Same notches as the other text-size axes; "md" is the editor's 14px. */
+  editorTextSize: DesktopTextSize;
+};
+
+export const DESKTOP_APPEARANCE_FONTS_DEFAULT: Readonly<DesktopAppearanceFonts> = {
+  interfaceFamily: "",
+  interfaceWeight: DESKTOP_FONT_WEIGHT_DEFAULT,
+  interfaceTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
+  editorFamily: "",
+  editorWeight: DESKTOP_FONT_WEIGHT_DEFAULT,
+  editorTextSize: DESKTOP_TEXT_SIZE_DEFAULT,
+};
+
+/** Longer than any family name an OS ships; a longer value is not a font. */
+export const DESKTOP_FONT_FAMILY_MAX_LENGTH = 128;
+
+/** Characters that would let a family name end its CSS string or rule. */
+const DESKTOP_FONT_FAMILY_RESERVED = "\"'\\;{}<>";
+
+/**
+ * The family name, trimmed, when it is one CSS can quote as-is and Chromium
+ * can match; otherwise `""`, which keeps the bundled default.
+ *
+ * The family travels from a hand-editable TOML file into a CSS custom
+ * property and, before first paint, an inline script, so this is the one
+ * gate: no quote, backslash, rule punctuation or control character gets
+ * through, and the CSS string is then just the name in double quotes.
+ * macOS lists its private system faces with a leading dot (`.SF NS`);
+ * Chromium will not match those by name, so they are refused too.
+ */
+export function normalizeDesktopFontFamily(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const family = value.trim();
+  if (
+    family.length === 0
+    || family.length > DESKTOP_FONT_FAMILY_MAX_LENGTH
+    || family.startsWith(".")
+  ) {
+    return "";
+  }
+  for (const char of family) {
+    const code = char.codePointAt(0) ?? 0;
+    if (
+      code < 0x20
+      || (code >= 0x7f && code <= 0x9f)
+      || code === 0x2028
+      || code === 0x2029
+      || DESKTOP_FONT_FAMILY_RESERVED.includes(char)
+    ) {
+      return "";
+    }
+  }
+  return family;
+}
+
+/**
+ * Fill every font field from an untrusted value (a bridged bootstrap
+ * argument, an IPC payload), keeping only what each field accepts.
+ */
+export function normalizeDesktopAppearanceFonts(
+  value: unknown,
+): DesktopAppearanceFonts {
+  const raw = (
+    value && typeof value === "object" ? value : {}
+  ) as Partial<Record<keyof DesktopAppearanceFonts, unknown>>;
+  const weight = (candidate: unknown): DesktopFontWeight =>
+    typeof candidate === "string" && isDesktopFontWeight(candidate)
+      ? candidate
+      : DESKTOP_FONT_WEIGHT_DEFAULT;
+  const textSize = (candidate: unknown): DesktopTextSize =>
+    typeof candidate === "string" && isDesktopTextSize(candidate)
+      ? candidate
+      : DESKTOP_TEXT_SIZE_DEFAULT;
+  return {
+    interfaceFamily: normalizeDesktopFontFamily(raw.interfaceFamily),
+    interfaceWeight: weight(raw.interfaceWeight),
+    interfaceTextSize: textSize(raw.interfaceTextSize),
+    editorFamily: normalizeDesktopFontFamily(raw.editorFamily),
+    editorWeight: weight(raw.editorWeight),
+    editorTextSize: textSize(raw.editorTextSize),
+  };
+}
+
+export function sameDesktopAppearanceFonts(
+  left: DesktopAppearanceFonts,
+  right: DesktopAppearanceFonts,
+): boolean {
+  return (
+    left.interfaceFamily === right.interfaceFamily
+    && left.interfaceWeight === right.interfaceWeight
+    && left.interfaceTextSize === right.interfaceTextSize
+    && left.editorFamily === right.editorFamily
+    && left.editorWeight === right.editorWeight
+    && left.editorTextSize === right.editorTextSize
+  );
+}
+
+/**
  * How the composer's context-window moon tracks usage. "wax" fills from a
  * new moon at 0% to a full moon at 100%. "lunar-cycle" runs one whole
  * lunar month across the window: full at 50%, then waning toward a new
@@ -501,6 +700,16 @@ export type DesktopContextMoonStyle =
   (typeof DESKTOP_CONTEXT_MOON_STYLES)[number];
 export const DESKTOP_CONTEXT_MOON_STYLE_DEFAULT: DesktopContextMoonStyle =
   "wax";
+
+/**
+ * Where the thread terminal docks in the thread column. "bottom" stacks it
+ * under the composer; "right" puts it beside the chat column, left of the
+ * context rail. A window too narrow to keep the chat readable beside a right
+ * terminal shows it at the bottom instead, without changing this setting.
+ */
+export const DESKTOP_TERMINAL_DOCKS = ["bottom", "right"] as const;
+export type DesktopTerminalDock = (typeof DESKTOP_TERMINAL_DOCKS)[number];
+export const DESKTOP_TERMINAL_DOCK_DEFAULT: DesktopTerminalDock = "bottom";
 
 export type DesktopToolOutputAlertPolicy = {
   outputCapHitsEnabled: boolean;
@@ -538,13 +747,23 @@ export type DesktopSpendAlertPolicy = {
   threadSpendThresholdUsd: number;
 };
 
+/** The shape of `[general.agent_notifications]`; zero turns a bound off. */
+export type DesktopAgentNotificationPolicy = {
+  maxPerThreadPerDay: number;
+  maxPerProfilePerDay: number;
+  maxScheduledPerThread: number;
+};
+
+/** A ceiling on what a bound can be set to, so a typo cannot overflow it. */
+export const MAX_AGENT_NOTIFICATION_BOUND = 100_000;
+
 export const MIN_SPEND_ALERT_THRESHOLD_USD = 0.01;
 export const MAX_SPEND_ALERT_THRESHOLD_USD = 10_000;
 
 export const DESKTOP_SPEND_ALERT_POLICY_DEFAULT: DesktopSpendAlertPolicy = {
   activeTurnSpendEnabled: false,
   activeTurnSpendThresholdUsd: 5,
-  threadSpendEnabled: true,
+  threadSpendEnabled: false,
   threadSpendThresholdUsd: 25,
 };
 
@@ -590,6 +809,14 @@ export const DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT: DesktopHotCpuProfileT
   "sustained";
 export const DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT = 15;
 
+export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "auto", "force_legacy"] as const;
+export type DesktopFederationProtocolMode = (typeof DESKTOP_FEDERATION_PROTOCOL_MODES)[number];
+export const DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT: DesktopFederationProtocolMode = "legacy";
+
+export function isDesktopFederationProtocolMode(value: unknown): value is DesktopFederationProtocolMode {
+  return DESKTOP_FEDERATION_PROTOCOL_MODES.some(mode => mode === value);
+}
+
 export const DESKTOP_FEDERATION_MODES = [
   "disabled",
   "gateway",
@@ -618,6 +845,20 @@ export type DesktopSettingsSecretSource = "unset" | "keychain" | "env";
 export type DesktopSettingsSource =
   | DesktopSettingsNonSecretSource
   | DesktopSettingsSecretSource;
+
+export const TOKEN_MISER_GATE_PROVIDERS = ["none", "openai", "jev", "local"] as const;
+export type TokenMiserGateProvider = (typeof TOKEN_MISER_GATE_PROVIDERS)[number];
+/**
+ * `helper` summarizes every thread type with the Helper model; `configured`
+ * also lets a thread type name its own model, and one that names none uses
+ * the Helper model.
+ */
+export const TOKEN_MISER_SUMMARIZER_MODES = ["off", "helper", "configured"] as const;
+export type TokenMiserSummarizerMode = (typeof TOKEN_MISER_SUMMARIZER_MODES)[number];
+
+/** Legacy excerpt selection. Its consent covered only ambiguous large captures. */
+export const BOUNDED_COMMAND_HELPER_MODES = ["deterministic", "configured", "openai", "jev", "local", "codex", "decision"] as const;
+export type BoundedCommandHelperMode = (typeof BOUNDED_COMMAND_HELPER_MODES)[number];
 
 export type DesktopSettingsValue<T> = {
   value: T;
@@ -820,6 +1061,7 @@ export type DesktopSettingsSecretName =
   | "federationCloudflareAccessClientSecret"
   | "mcpConnectionCredentials"
   | "mcpStdioConnectionSecrets"
+  | "mcpRemoteConnectionSecrets"
   | "pwrsnapMcpCredential"
   | "pwrgitMcpCredential"
   | "decisionLocalApiKey"
@@ -830,8 +1072,14 @@ export type DesktopSettingsSecretName =
   | "openaiTranscriptionApiKey"
   /** Codex model provider API keys, one JSON object keyed by provider id. */
   | "codexModelProviderKeys"
+  /** Host-owned Outpost model proxy placeholders, one JSON object keyed by proxy id. */
+  | "outpostModelProxyPlaceholders"
   /** MathOS Platform API key. Only the owner's MathOS Platform client reads it, to sign in to the platform. */
-  | "mathosPlatformApiKey";
+  | "mathosPlatformApiKey"
+  /** Passwords for `[network.proxy]` URLs, joined in only when a child environment is built. */
+  | NetworkProxyPasswordSecretName
+  /** Per-key encrypted vault slot (`apiKey:<id>`). Secret values live only in `state.db`. */
+  | ApiKeySecretName;
 
 /**
  * Predicate: does writing or clearing this secret affect the
@@ -851,6 +1099,7 @@ export function isMessagingRuntimeSecret(
   name: DesktopSettingsSecretName,
 ): boolean {
   if (name.startsWith("telegramBotToken:")) return true;
+  if (isApiKeySecretName(name)) return false;
   switch (name) {
     case "telegramBotToken":
     case "discordBotToken":
@@ -874,6 +1123,7 @@ export function isMessagingRuntimeSecret(
     case "federationCloudflareAccessClientSecret":
     case "mcpConnectionCredentials":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "decisionLocalApiKey":
@@ -881,7 +1131,11 @@ export function isMessagingRuntimeSecret(
     case "openaiDecisionsApiKey":
     case "openaiTranscriptionApiKey":
     case "codexModelProviderKeys":
+    case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
+    case "networkHttpProxyPassword":
+    case "networkHttpsProxyPassword":
+    case "networkAllProxyPassword":
       return false;
     default:
       return false;
@@ -894,6 +1148,8 @@ export type DesktopOpenAIDecisionsSettings = {
   enabled?: boolean;
   organizationId?: string;
   projectId?: string;
+  /** Named API key id from `[[api_keys.keys]]`. */
+  apiKeyId?: string;
 };
 
 export type DesktopOpenAIDecisionsSettingsSnapshot = DesktopOpenAIDecisionsSettings & {
@@ -941,6 +1197,38 @@ export type DesktopUpdateSettingsSnapshot = {
   selectionSource: DesktopUpdateSelectionSource;
 };
 
+export type NetworkProxyPasswordSecretName =
+  | "networkHttpProxyPassword"
+  | "networkHttpsProxyPassword"
+  | "networkAllProxyPassword";
+
+export const NETWORK_PROXY_PASSWORD_SECRETS: Readonly<Record<NetworkProxyKind, NetworkProxyPasswordSecretName>> = {
+  http: "networkHttpProxyPassword",
+  https: "networkHttpsProxyPassword",
+  all: "networkAllProxyPassword",
+};
+
+/** Settings → Network & Proxy. `[network.proxy]` as read, plus password presence. */
+export type DesktopNetworkSettingsSnapshot = {
+  proxy: {
+    mode: DesktopSettingsValue<NetworkProxyMode>;
+    /** Password-free URLs; blank is unset. */
+    httpProxy: DesktopSettingsValue<string>;
+    httpsProxy: DesktopSettingsValue<string>;
+    allProxy: DesktopSettingsValue<string>;
+    /** The operator's own entries; the protected loopback hosts are added at launch. */
+    noProxy: DesktopSettingsValue<string[]>;
+    passwords: Record<NetworkProxyKind, DesktopSettingsSecretState>;
+    /**
+     * URLs whose password was typed into config.toml by hand. Agents receive
+     * it, but the snapshot's URL never carries it.
+     */
+    passwordInConfig?: Partial<Record<NetworkProxyKind, boolean>>;
+    /** Proxy variables PwrAgent's login-shell environment carries, credentials hidden. */
+    inherited: Array<{ name: string; value: string }>;
+  };
+};
+
 export type DesktopIntegratedTerminalSettingsSnapshot = {
   windowsShell: DesktopSettingsValue<DesktopIntegratedTerminalWindowsShell>;
 };
@@ -966,6 +1254,14 @@ export type DesktopAppearanceSnapshot = {
   /** `general.appearance.context_moon`. The settings service always fills
    *  it; a snapshot without it reads as `DESKTOP_CONTEXT_MOON_STYLE_DEFAULT`. */
   contextMoon?: DesktopSettingsValue<DesktopContextMoonStyle>;
+  /** `general.appearance.terminal_dock`. The settings service always fills
+   *  it; a snapshot without it reads as `DESKTOP_TERMINAL_DOCK_DEFAULT`. */
+  terminalDock?: DesktopSettingsValue<DesktopTerminalDock>;
+  /** Installed-font choices for the interface and the editor. The settings
+   *  service always fills it; a snapshot without it reads as
+   *  `DESKTOP_APPEARANCE_FONTS_DEFAULT`. The source is "config" when any
+   *  font key is set. */
+  fonts?: DesktopSettingsValue<DesktopAppearanceFonts>;
 };
 
 export type DesktopMarkdownRenderingPreferences = {
@@ -1034,6 +1330,11 @@ export type DesktopGeneralSettingsSnapshot = {
    * local PDF reference to the model.
    */
   pdfAnalysisEnabled: DesktopSettingsValue<boolean>;
+  /** Automatic recovery for rate-limited and transient-error agent turns. */
+  turnRecovery?: {
+    rateLimitAutoContinue: DesktopSettingsValue<boolean>;
+    transientErrorAutoRetry: DesktopSettingsValue<boolean>;
+  };
   developerMode: DesktopSettingsValue<boolean>;
   hotCpuProfilingEnabled: DesktopSettingsValue<boolean>;
   hotCpuProfilingStartDelayMs: DesktopSettingsValue<DesktopHotCpuProfileStartDelayMs>;
@@ -1057,6 +1358,15 @@ export type DesktopGeneralSettingsSnapshot = {
     activeTurnSpendThresholdUsd: DesktopSettingsValue<number>;
     threadSpendEnabled: DesktopSettingsValue<boolean>;
     threadSpendThresholdUsd: DesktopSettingsValue<number>;
+  };
+  /**
+   * Bounds on agents' `notify_operator` notices, in
+   * `[general.agent_notifications]`. Zero turns a bound off.
+   */
+  agentNotifications?: {
+    maxPerThreadPerDay: DesktopSettingsValue<number>;
+    maxPerProfilePerDay: DesktopSettingsValue<number>;
+    maxScheduledPerThread: DesktopSettingsValue<number>;
   };
   appearance: DesktopAppearanceSnapshot;
   /**
@@ -1115,8 +1425,12 @@ export type DesktopCodexInstaller =
   | "npm"
   | "pnpm"
   | "bun"
+  /** OpenAI's own installer (`install.sh` / `install.ps1`). */
+  | "standalone"
   | "application"
   | "pwragent"
+  /** OpenAI's Codex, installed and kept current by PwrAgent. */
+  | "pwragent-openai"
   | "unknown";
 
 /**
@@ -1192,6 +1506,28 @@ export type DesktopCodexAuthProfileDiscoverySnapshot = {
   profileRoot: string;
   effectiveCodexHome: string;
   profiles: DesktopCodexAuthProfileCandidate[];
+  error?: string;
+};
+
+/**
+ * What one shared folder looks like in a Codex auth profile's home when
+ * shared history is on. `kept-*`: the folder slot holds something PwrAgent
+ * did not make (that account's own history, a file, or a link elsewhere),
+ * so PwrAgent leaves it alone.
+ */
+export type DesktopCodexAuthOverlayEntryState =
+  | "linked"
+  | "missing"
+  | "kept-directory"
+  | "kept-file"
+  | "kept-link";
+
+export type DesktopCodexAuthOverlayProfileStatus = {
+  profile: string;
+  displayName: string;
+  codexHome: string;
+  entries: Array<{ name: string; state: DesktopCodexAuthOverlayEntryState }>;
+  /** Why the last link or unlink pass for this home failed, without secrets. */
   error?: string;
 };
 
@@ -1307,6 +1643,12 @@ export type DesktopApplicationDiscoveryCandidate = {
   canOpenWorkspace: boolean;
 };
 
+export type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+};
+
 export type DesktopApplicationsSnapshot = {
   editors: DesktopApplicationDiscoveryCandidate[];
   terminals: DesktopApplicationDiscoveryCandidate[];
@@ -1318,6 +1660,8 @@ export type DesktopApplicationsSnapshot = {
      *  resting "off" rather than a failure for a forge it cannot use. */
     enabled: DesktopSettingsValue<boolean>;
     path: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGhDiscoverySnapshot;
   };
   glab?: {
@@ -1327,6 +1671,8 @@ export type DesktopApplicationsSnapshot = {
     /** Host the Settings connection check probes. Merge request reads
      *  themselves always follow the host in the thread's own remote. */
     host: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGlabDiscoverySnapshot;
   };
   git: {
@@ -1413,6 +1759,7 @@ export type ManagedGitActionResponse = {
 
 export type DesktopFederationSettingsSnapshot = {
   mode: DesktopSettingsValue<DesktopFederationMode>;
+  protocolMode: DesktopSettingsValue<DesktopFederationProtocolMode>;
   /**
    * This instance's own containment, `[federation] member_role`. Contained
    * refuses the federation requests this instance would originate and gives
@@ -1437,6 +1784,8 @@ export type DesktopFederationSettingsSnapshot = {
   listenHost: DesktopSettingsValue<string>;
   listenPort: DesktopSettingsValue<number>;
   compressionEnabled: DesktopSettingsValue<boolean>;
+  /** Federation and local resource checkout tools for agents. Defaults to on. */
+  resourceCheckoutsEnabled: DesktopSettingsValue<boolean>;
   allowRemoteShells: DesktopSettingsValue<boolean>;
   allowPortForwarding: DesktopSettingsValue<boolean>;
   allowFilePush: DesktopSettingsValue<boolean>;
@@ -1471,6 +1820,8 @@ export type DesktopFederationSettingsSnapshot = {
   cloudflareClientPrivateKey: DesktopSettingsSecretState;
   cloudflareAccessClientId: DesktopSettingsSecretState;
   cloudflareAccessClientSecret: DesktopSettingsSecretState;
+  /** Host-owned model proxies serving contained Outposts. Never carry raw keys or placeholders. */
+  outpostModelProxies?: DesktopOutpostModelProxySnapshotEntry[];
 };
 
 /** Accounting is read on demand, independently of configuration snapshots. */
@@ -1495,12 +1846,46 @@ export type ManagedCodexTrackLookup = ManagedCodexTrackTags & {
   observedAt: number;
 };
 
+/** Which context window PwrAgent launches Claude models with. */
+export type ClaudeContextWindowSetting = "1m" | "standard";
+
+export type DesktopAudioTranscriptionProvider = "auto" | "apple" | "openai";
+
+export type DesktopAppleSpeechAvailability =
+  | "ready"
+  | "assets-missing"
+  | "needs-macos-26"
+  | "unsupported"
+  | "unavailable";
+
+export type DesktopAppleSpeechStatus = {
+  availability: DesktopAppleSpeechAvailability;
+  locales: string[];
+  supportedLocales: string[];
+};
+
+/**
+ * `[factory]` in the profile's config.toml. `requireExactHeadReview`
+ * (`require_exact_head_review`, default false) makes Factory and PR review
+ * readiness accept only a review of the exact head commit. Off, a settled
+ * review still covers a head whose change since the review keeps coverage
+ * (rebase, tests, docs, or follow-up fixes inside the reviewed files). A
+ * repository's `.pwragent/FACTORY.md` `review.coverage: exact_head`
+ * is strict whatever this says.
+ */
+export type DesktopFactorySettingsSnapshot = {
+  requireExactHeadReview: DesktopSettingsValue<boolean>;
+};
+
 export type DesktopSettingsSnapshot = {
   fetchedAt: number;
   configPath: string;
   configError?: string;
+  /** Centralized provider-level named API key vault metadata. Never carries raw secrets. */
+  apiKeys?: DesktopApiKeysSnapshot;
   runtime: {
     tokenMiser?: {
+      boundedCommandsSupported?: boolean;
       managedCodex?: ManagedCodexTrackTags & {
         state: "pending-switch" | "ready" | "unavailable";
         reason?: string;
@@ -1592,17 +1977,20 @@ export type DesktopSettingsSnapshot = {
      * enabled.
      */
     tokenMiserEnabled: DesktopSettingsValue<boolean>;
+    tokenMiserBoundedCommands?: DesktopSettingsValue<boolean>;
+    tokenMiserBoundedHelper?: DesktopSettingsValue<BoundedCommandHelperMode>;
+    tokenMiserGate?: DesktopSettingsValue<TokenMiserGateProvider>;
+    tokenMiserSummarizer?: DesktopSettingsValue<TokenMiserSummarizerMode>;
     /**
      * Inherited Token Miser state for Codex threads without a per-thread
      * override. This only has an effect while the experiment gate is enabled.
      */
     tokenMiserDefaultEnabled?: DesktopSettingsValue<boolean>;
     /** Load PwrAgent tool schemas on demand in Codex Code Mode. */
-    codexToolDiscovery?: DesktopSettingsValue<boolean>;
+    codexAgentToolsMcp?: DesktopSettingsValue<boolean>;
     /** Opt-in native research UI and tools. Defaults to off. */
     researchEnabled?: DesktopSettingsValue<boolean>;
-    /** Opt-in Federation and local resource checkout tools for agents. Defaults to off. */
-    resourceCheckoutsEnabled?: DesktopSettingsValue<boolean>;
+    fileOutlineEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in focused questions over retained output; independent of ordinary gating. */
     tokenMiserFocusedSummariesEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in helper review for ambiguous poll-shaped parent activity. */
@@ -1624,6 +2012,10 @@ export type DesktopSettingsSnapshot = {
   imageUploads: DesktopImageUploadSettingsSnapshot;
   updates: DesktopUpdateSettingsSnapshot;
   integratedTerminal: DesktopIntegratedTerminalSettingsSnapshot;
+  /** Settings → Network & Proxy. Absent from snapshots built before the section existed. */
+  network?: DesktopNetworkSettingsSnapshot;
+  /** Settings → Factory. Absent from snapshots built before the section existed. */
+  factory?: DesktopFactorySettingsSnapshot;
   /**
    * Window-layout preferences remembered across launches: whether the
    * left sidebar is hidden, whether the right context rail is pinned
@@ -1768,7 +2160,25 @@ export type DesktopSettingsSnapshot = {
      * builds. `effectiveAutoCompactionRules` merges the two.
      */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /**
+     * Global default agent dispatch policy saved in
+     * `[models] provider_automation_default`. Absent on older builds.
+     */
+    providerAutomationDefault?: DesktopSettingsValue<ProviderAutomationGlobalDefaultMode>;
+    /**
+     * Per-provider automated invocation restriction policies saved in
+     * `[[models.provider_automation_policies]]`, keyed by backend id.
+     */
+    providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
+    /**
+     * Main-evaluated effective automation restriction status per provider
+     * (including conditional provider rules), keyed by backend id.
+     */
+    providerAutomationStatus?: Record<string, DesktopProviderAutomationStatus>;
     /** The decision model and its providers. Absent on older builds. */
+    embeddings?: EmbeddingSettings;
+    embeddingsKeyPresent?: boolean;
+    embeddingsConfigurationId?: string;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */
@@ -1782,8 +2192,26 @@ export type DesktopSettingsSnapshot = {
      */
     openaiDecisions?: DesktopOpenAIDecisionsSettingsSnapshot;
     audioTranscriptionEnabled?: DesktopSettingsValue<boolean>;
+    /** Dictation backend selection (`[models] audio_transcription_provider`). */
+    audioTranscriptionProvider?: DesktopSettingsValue<DesktopAudioTranscriptionProvider>;
+    /** Local macOS on-device Speech availability (non-persistent host capability). */
+    audioTranscriptionAppleStatus?: DesktopAppleSpeechStatus;
+    /**
+     * `[models.claude] context_window`: `1m` keeps Claude Code's default
+     * (each model's 1M window when it has one); `standard` launches Claude
+     * Code with `CLAUDE_CODE_DISABLE_1M_CONTEXT`. Absent on older owners.
+     */
+    claudeContextWindow?: DesktopSettingsValue<ClaudeContextWindowSetting>;
+    /**
+     * Environment rows and custom model IDs per agent (`claude`, `acp:<id>`).
+     * Vault rows carry the key id only; no value ever reaches a window.
+     * Absent on older owners and when nothing is saved.
+     */
+    providerEnvOverlays?: ProviderEnvOverlays;
     /** Credential presence only. The API key stays in the owner process. */
     audioTranscriptionApiKey?: DesktopSettingsSecretState;
+    /** Named API key id bound to audio transcription (`[models] audio_transcription_api_key_id`). */
+    audioTranscriptionApiKeyId?: string;
     codex: {
       path: DesktopSettingsValue<string>;
       profile: DesktopSettingsValue<string>;
@@ -1805,12 +2233,34 @@ export type DesktopSettingsSnapshot = {
       providers?: DesktopCodexModelProvider[];
       discovery: DesktopCodexDiscoverySnapshot;
       profiles: DesktopCodexAuthProfileDiscoverySnapshot;
+      /**
+       * `[models.codex] auth_overlay`: auth-profile homes link their session
+       * history and state folders to the default Codex home.
+       */
+      authOverlay?: DesktopSettingsValue<boolean>;
+      /** One row per auth-profile home other than the default home. */
+      authOverlayStatus?: DesktopCodexAuthOverlayProfileStatus[];
     };
   };
   acpAgents: {
     antigravity: {
       cliPath: DesktopSettingsValue<string>;
       enabled: boolean;
+      /**
+       * Legacy billing-policy preference retained for config compatibility.
+       * It no longer restricts supported Antigravity harness invocations.
+       */
+      automationRestrictionDisabled?: boolean;
+      /**
+       * Legacy API-rate billing attestation, retained for config compatibility.
+       * It is no longer required for supported Antigravity invocations.
+       */
+      apiBillingAttestation?: AntigravityApiBillingAttestation;
+      /**
+       * Main-process session-cached Antigravity billing mode detection status
+       * (never persisted to disk; refreshed only on login change or Settings action).
+       */
+      billingStatus?: AntigravityBillingDetectionStatus;
     };
     gemini: {
       /**
@@ -1838,10 +2288,6 @@ export type DesktopSettingsSnapshot = {
        * chat-launch discovery path.
        */
       enabled: boolean;
-      /** Download and prefer PwrAgent's verified Grok fork build. */
-      managedBuilds?: boolean;
-      /** Which grok-build track the managed runtime follows. */
-      managedBuildChannel?: DesktopUpdateChannel;
     };
     kimi: {
       /**
@@ -1861,6 +2307,20 @@ export type DesktopSettingsSnapshot = {
        * Optional override for the Qwen Code executable path. When empty,
        * discovery probes the standard locations ($PATH, ~/.qwen/bin/qwen,
        * /opt/homebrew/bin/qwen, /usr/local/bin/qwen).
+       */
+      cliPath: DesktopSettingsValue<string>;
+      /**
+       * Whether this agent is enabled as a chat backend. Defaults to `true`
+       * (on-by-default); disabling hides it from the model picker and the
+       * chat-launch discovery path.
+       */
+      enabled: boolean;
+    };
+    opencode: {
+      /**
+       * Optional override for the OpenCode executable path. When empty,
+       * discovery probes PwrAgent's managed install, $PATH, ~/.opencode/bin,
+       * ~/.local/bin, /opt/homebrew/bin, and /usr/local/bin.
        */
       cliPath: DesktopSettingsValue<string>;
       /**
@@ -1893,6 +2353,7 @@ export type DesktopSettingsSnapshot = {
      * its merge commit on the target branch and wake the thread if it fails.
      */
     watchMergeBuilds?: DesktopSettingsValue<boolean>;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     /** Configured entries, including entries ignored by the CI run parser. */
     githubEnterpriseHosts?: DesktopGithubEnterpriseHostsSetting;
     githubEnterpriseAccounts?: GithubEnterpriseAccountPin[];
@@ -1952,6 +2413,7 @@ export type DesktopSettingsConfigPatch = {
     htmlPreviewRunScripts?: boolean;
     mcpGatewayEnabled?: boolean;
     pdfAnalysisEnabled?: boolean;
+    turnRecovery?: Partial<DesktopTurnRecoverySettings>;
     developerMode?: boolean;
     hotCpuProfilingEnabled?: boolean;
     hotCpuProfilingStartDelayMs?: DesktopHotCpuProfileStartDelayMs;
@@ -1964,6 +2426,7 @@ export type DesktopSettingsConfigPatch = {
     notificationsEnabled?: boolean;
     toolOutputAlerts?: Partial<DesktopToolOutputAlertPolicy>;
     spendAlerts?: Partial<DesktopSpendAlertPolicy>;
+    agentNotifications?: Partial<DesktopAgentNotificationPolicy>;
     appearance?: {
       theme?: DesktopAppearanceTheme;
       darkTheme?: DesktopDarkTheme;
@@ -1975,6 +2438,10 @@ export type DesktopSettingsConfigPatch = {
       sidebarTextSize?: DesktopTextSize;
       transcriptTextSize?: DesktopTextSize;
       contextMoon?: DesktopContextMoonStyle;
+      terminalDock?: DesktopTerminalDock;
+      /** Only the fields named are written, so one window's change cannot
+       *  revert a field another window changed since it read. */
+      fonts?: Partial<DesktopAppearanceFonts>;
     };
     markdown?: {
       incrementalRendering?: boolean;
@@ -1994,7 +2461,11 @@ export type DesktopSettingsConfigPatch = {
     /** `null` removes the bridge: every `[research.harness]` key is deleted. */
     harness?: ResearchHarnessConfig | null;
     /** `[research.mathos]`; `null` deletes a key. The default origin is not written. */
-    mathos?: { team?: string | null; origin?: string | null };
+    mathos?: { team?: string | null; origin?: string | null; apiKeyId?: string | null };
+  };
+  /** Non-secret named API key vault metadata (`[[api_keys.keys]]`). Never holds secret values. */
+  apiKeys?: {
+    keys?: ApiKeyRecord[];
   };
   experimental?: {
     fullAccessRiskWarningDismissed?: boolean;
@@ -2002,16 +2473,22 @@ export type DesktopSettingsConfigPatch = {
     threadPricingDisplayUsd?: boolean;
     threadPricingDisplayCodexCredits?: boolean;
     tokenMiserEnabled?: boolean;
+    tokenMiserBoundedCommands?: boolean;
+    tokenMiserBoundedHelper?: BoundedCommandHelperMode;
+    tokenMiserGate?: TokenMiserGateProvider;
+    tokenMiserSummarizer?: TokenMiserSummarizerMode;
     tokenMiserDefaultEnabled?: boolean;
-    codexToolDiscovery?: boolean;
+    codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
-    resourceCheckoutsEnabled?: boolean;
+    fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
     tokenMiserDiagnosticsEnabled?: boolean;
     codexDefaultModeRequestUserInput?: boolean;
     codexSkillQuestionsWarningDismissed?: boolean;
     codexConfigWarningsDismissed?: string[];
+    /** Add one dismissal to the saved list at the write boundary. */
+    addCodexConfigWarningDismissal?: string;
     /** Legacy round-trip field; per-review runMode now selects the engine. */
     managedReview?: boolean;
   };
@@ -2031,6 +2508,29 @@ export type DesktopSettingsConfigPatch = {
   integratedTerminal?: {
     windowsShell?: DesktopIntegratedTerminalWindowsShell;
   };
+  /**
+   * `[network.proxy]`. A URL of `""` or a `noProxy` of `[]` removes the key.
+   * URLs must carry no password: passwords go through `replaceSecret` with
+   * the `network*ProxyPassword` names, and the writer refuses one in a URL.
+   */
+  network?: {
+    proxy?: {
+      mode?: NetworkProxyMode;
+      httpProxy?: string;
+      httpsProxy?: string;
+      allProxy?: string;
+      noProxy?: string[];
+    };
+  };
+  /** `[factory]`; see `DesktopFactorySettingsSnapshot`. */
+  factory?: {
+    requireExactHeadReview?: boolean;
+    projectPolicy?: { projectKey: string; patch: import("../factory-autopilot").FactoryLocalProjectPolicy };
+    projectTracking?: { projectKey: string; tracked: boolean };
+    projectWorkflow?: { projectKey: string; assignment: import("../factory-workflow").FactoryProjectWorkflowAssignment };
+    workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
+    refineryAssignment?: import("../factory-refinery").FactoryRefineryAssignment;
+  };
   ui?: {
     sidebarHidden?: boolean;
     contextRailPinned?: boolean;
@@ -2045,6 +2545,7 @@ export type DesktopSettingsConfigPatch = {
   };
   federation?: {
     mode?: DesktopFederationMode;
+    protocolMode?: DesktopFederationProtocolMode;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
     instanceLabel?: string;
@@ -2052,6 +2553,7 @@ export type DesktopSettingsConfigPatch = {
     listenHost?: string;
     listenPort?: number;
     compressionEnabled?: boolean;
+    resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
@@ -2067,6 +2569,7 @@ export type DesktopSettingsConfigPatch = {
     cloudflareAccessServiceAuthEnabled?: boolean;
     cloudflareAccessOAuthEnabled?: boolean;
     cloudflareGatewayEnabled?: boolean;
+    outpostModelProxies?: OutpostModelProxyConfig[];
   };
   messaging?: {
     enabled?: boolean;
@@ -2170,14 +2673,32 @@ export type DesktopSettingsConfigPatch = {
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     /** Replaces every saved auto-compaction rule. An empty list keeps only the defaults. */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /** Global default agent dispatch policy (`[models] provider_automation_default`). */
+    providerAutomationDefault?: ProviderAutomationGlobalDefaultMode;
+    /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
+    providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
+    embeddings?: EmbeddingSettings;
     decisionModels?: DesktopDecisionModelSettings;
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    /** Dictation backend selection (`[models] audio_transcription_provider`). */
+    audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
+    /** Named API key id bound to audio transcription (`null` clears). */
+    audioTranscriptionApiKeyId?: string | null;
+    claudeContextWindow?: ClaudeContextWindowSetting;
+    /**
+     * Replaces each listed agent's environment rows and custom models. An
+     * agent left out keeps what it has; an empty overlay clears it.
+     */
+    providerEnvOverlays?: ProviderEnvOverlays;
     codex?: {
       path?: string;
+      /** The Codex auth profile (which Codex home). Saved as `auth_profile`. */
       profile?: string;
+      /** Shared session history across auth-profile homes. */
+      authOverlay?: boolean;
       allowFast?: boolean;
       managedBuilds?: boolean;
       /** Which pwrdrvr/codex track the managed runtime follows. */
@@ -2199,6 +2720,9 @@ export type DesktopSettingsConfigPatch = {
     antigravity?: {
       cliPath?: string;
       enabled?: boolean;
+      automationRestrictionDisabled?: boolean;
+      /** Pass `null` to clear the persisted API-rate billing attestation. */
+      apiBillingAttestation?: AntigravityApiBillingAttestation | null;
     };
     gemini?: {
       cliPath?: string;
@@ -2207,8 +2731,6 @@ export type DesktopSettingsConfigPatch = {
     grok?: {
       cliPath?: string;
       enabled?: boolean;
-      managedBuilds?: boolean;
-      managedBuildChannel?: DesktopUpdateChannel;
     };
     kimi?: {
       cliPath?: string;
@@ -2218,12 +2740,17 @@ export type DesktopSettingsConfigPatch = {
       cliPath?: string;
       enabled?: boolean;
     };
+    opencode?: {
+      cliPath?: string;
+      enabled?: boolean;
+    };
   };
   git?: {
     backgroundPrPolling?: boolean;
     prAutoDispatchAllowed?: boolean;
     defaultPrAutoDispatchEnabled?: boolean;
     watchMergeBuilds?: boolean;
+    mergeConflictWorkflow?: MergeConflictWorkflowSettings;
     /** Replaces [git] github_enterprise_hosts. An empty list clears it. */
     githubEnterpriseHosts?: DesktopGithubEnterpriseHostsPatch;
     /** Update these exact hosts. An empty login clears a pin. */
@@ -2249,11 +2776,15 @@ export type DesktopSettingsConfigPatch = {
     gh?: {
       enabled?: boolean;
       path?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     glab?: {
       enabled?: boolean;
       path?: string;
       host?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     git?: {
       path?: string;
@@ -2321,6 +2852,7 @@ export type DesktopConfigBootstrapSnapshot = {
     sidebarTextSize: DesktopTextSize;
     transcriptTextSize: DesktopTextSize;
     calmMotion: boolean;
+    fonts: DesktopAppearanceFonts;
   };
   onboarding: {
     completed: boolean;
@@ -2369,6 +2901,11 @@ export type ClearDesktopSettingsSecretRequest = {
 
 export type RefreshDesktopCodexDiscoveryRequest = {
   discoveryIntent: "settings-user-action" | "setup-user-action";
+  /**
+   * Install or update OpenAI's Codex under the PwrAgent root before
+   * discovering, so a machine with no working Codex selects it.
+   */
+  installOpenAiCodex?: boolean;
 };
 
 export type SetCodexModelProviderApiKeyRequest = {
@@ -2386,8 +2923,90 @@ export type TestCodexModelProviderRequest = {
   provider: CodexModelProviderSettings;
   /** A key typed but not saved yet. Without it, the stored key is used. */
   apiKey?: string;
+  /** A named vault key id chosen in the draft before saving. */
+  apiKeyId?: string;
   /** False when the draft removes the saved key; test the resulting anonymous connection. */
   useStoredApiKey?: boolean;
+};
+
+export type CreateApiKeyRequest = {
+  provider: ApiKeyProvider;
+  name: string;
+  value: string;
+  note?: string;
+  organizationId?: string;
+  projectId?: string;
+  baseUrl?: string;
+  expiresAt?: string;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+  allowedFeatures: ApiKeyFeatureId[];
+  /**
+   * Optional targets to bind on creation. `force` replaces an existing binding
+   * (used when creating a key directly from a feature's `<ApiKeyPicker />`).
+   * Without `force`, only currently unbound features are auto-bound.
+   */
+  bindFeatures?: Array<{
+    feature: ApiKeyFeatureId;
+    targetId?: string;
+    force?: boolean;
+  }>;
+};
+
+export type UpdateApiKeyRequest = {
+  id: string;
+  name?: string;
+  note?: string | null;
+  organizationId?: string | null;
+  projectId?: string | null;
+  baseUrl?: string | null;
+  expiresAt?: string | null;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+  allowedFeatures?: ApiKeyFeatureId[];
+};
+
+export type RotateApiKeyRequest = {
+  id: string;
+  value: string;
+  expiresAt?: string | null;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+};
+
+export type DeleteApiKeyRequest = {
+  id: string;
+};
+
+export type PromoteLegacyApiKeyRequest = {
+  feature: ApiKeyFeatureId;
+  /** Required when `feature === "codex_model_provider"`. */
+  targetId?: string;
+  name?: string;
+  note?: string;
+  expiresAt?: string;
+  allowedFeatures?: ApiKeyFeatureId[];
+};
+
+export type TestApiKeyRequest = {
+  /** Existing saved key id OR raw `value` pasted into the Add dialog. */
+  id?: string;
+  provider: ApiKeyProvider;
+  value?: string;
+  organizationId?: string;
+  projectId?: string;
+  baseUrl?: string;
+};
+
+export type TestApiKeyResponse = {
+  ok: boolean;
+  summary: string;
+  detail?: string;
+  detectedExpiresAt?: string;
+  detectedExpiresAtSource?: ApiKeyExpiresAtSource;
+  accountLabel?: string;
+};
+
+export type ApiKeyMutationResponse = {
+  key?: DesktopApiKeySnapshotEntry;
+  snapshot: DesktopSettingsSnapshot;
 };
 
 export type CreateDesktopCodexAuthProfileRequest = {
@@ -2568,7 +3187,10 @@ export type DesktopConfigDomainKey =
   | "worktrees"
   | "ui"
   | "integratedTerminal"
-  | "imageUploads";
+  | "network"
+  | "factory"
+  | "imageUploads"
+  | "apiKeys";
 
 export type DesktopSettingsConfigUpdate = {
   version: number;
@@ -2612,6 +3234,13 @@ export type DesktopPwrAgentProfileSummary = {
    * Profiles and the CLI; it only gives up its menu row and shortcut.
    */
   showInMenu: boolean;
+  /**
+   * Set to `true` when a shown, non-active, non-default profile outside the
+   * menu recency window currently holds a live runtime heartbeat so it stays
+   * in the top-level Profiles menu. Omitted when the profile is already
+   * primary or hidden and no liveness probe was needed.
+   */
+  running?: boolean;
 };
 
 export type ListDesktopPwrAgentProfilesResponse = {
@@ -2778,11 +3407,17 @@ export type WaitForDesktopProfileAliveRequest = {
    *  Caller should set it tight enough that a UI hang doesn't
    *  feel broken (the wizard's Done screen is showing). */
   timeoutMs?: number;
+  /** When true, wait until the target profile's main window reports
+   *  that its renderer is ready, avoiding any blind post-heartbeat sleep. */
+  waitForRendererReady?: boolean;
 };
 
 export type WaitForDesktopProfileAliveResponse = {
   profile: string;
   alive: boolean;
+  /** True when the target profile's runtime marker confirmed that its
+   *  main window became visible / finished loading. */
+  rendererReady?: boolean;
   /** How long we waited before the marker showed up (or the
    *  timeout fired). For telemetry / debugging only. */
   waitedMs: number;
@@ -2828,6 +3463,22 @@ export type GraduateDesktopBootstrapConfigToProfileResponse = {
   targetProfile: string;
 };
 
+export type ActivateGraduatedBootstrapProfileRequest = {
+  profile: string;
+};
+
+export type ActivateGraduatedBootstrapProfileResponse = {
+  profile: string;
+  /**
+   * - `activated`: bootstrap graduated in-process into `profile` and the main
+   *   window is reloading directly into the active profile.
+   * - `focused-existing`: another live PwrAgent instance already owns
+   *   `profile` and was asked to focus its window.
+   * - `not-bootstrap-mode`: the process is already running an active profile.
+   */
+  status: "activated" | "focused-existing" | "not-bootstrap-mode";
+};
+
 export type DeleteDesktopPwrAgentProfileRequest = {
   profile: string;
 };
@@ -2861,6 +3512,11 @@ export type OpenDesktopApplicationResponse = {
   opened: true;
 };
 
+export type PeerApplicationWorkspaceRequest = {
+  federationTarget: FederationRemoteTarget;
+  targetPath: string;
+};
+
 export type ReadDesktopApplicationsRequest = {
   federationTarget?: FederationTarget;
 };
@@ -2884,6 +3540,14 @@ export type OpenPathResponse = {
   error?: string;
   /** Set when nothing exists at the path, so callers need not parse `error`. */
   missing?: true;
+};
+
+/** Only the saving window can reveal this copy. The destination stays in main. */
+export type SavedMarkdownCopy = { id: string; name: string };
+
+export type SaveMarkdownCopyRequest = {
+  name: string;
+  content: string;
 };
 
 export type ReadMarkdownFileRequest = {
@@ -2912,6 +3576,7 @@ export type ReadMarkdownFileResponse = {
 export type ReadHtmlPreviewAssetsRequest = {
   path: string;
   refs: string[];
+  thread?: ReadMarkdownFileRequest["thread"];
   federationTarget?: FederationTarget;
 };
 
@@ -2945,18 +3610,27 @@ export type ResolvedTranscriptFile = {
   reference: string;
   path: string;
   line?: number;
+  endLine?: number;
   column?: number;
   previewable: boolean;
 };
 
 export type ResolveTranscriptFilesResponse = {
+  unavailable?: { reason: "disabled" | "unsupported" | "offline" | "unavailable"; owner?: string };
   files: ResolvedTranscriptFile[];
 };
 
 export type MarkdownFileViewerFile = {
   path: string;
   label: string;
+  /**
+   * Set when the opener already knows the file is a PDF, such as a sent PDF
+   * retained under a name without `.pdf`. The viewer still reads it only
+   * through the retained-PDF read, which checks the bytes.
+   */
+  viewerKind?: "pdf";
   line?: number;
+  endLine?: number;
   column?: number;
 };
 
@@ -2967,6 +3641,7 @@ export type MarkdownFileViewerContext = {
   title: string;
   threadTitle?: string;
   projectPath?: string;
+  directoryPaths?: string[];
 };
 
 export type OpenMarkdownFileViewerRequest = {
@@ -3063,10 +3738,20 @@ export function isDesktopTextSize(value: string): value is DesktopTextSize {
   return DESKTOP_TEXT_SIZES.includes(value as DesktopTextSize);
 }
 
+export function isDesktopFontWeight(value: string): value is DesktopFontWeight {
+  return DESKTOP_FONT_WEIGHTS.includes(value as DesktopFontWeight);
+}
+
 export function isDesktopContextMoonStyle(
   value: string,
 ): value is DesktopContextMoonStyle {
   return DESKTOP_CONTEXT_MOON_STYLES.includes(value as DesktopContextMoonStyle);
+}
+
+export function isDesktopTerminalDock(
+  value: string,
+): value is DesktopTerminalDock {
+  return DESKTOP_TERMINAL_DOCKS.includes(value as DesktopTerminalDock);
 }
 
 export function isDesktopIntegratedTerminalWindowsShell(
@@ -3130,6 +3815,7 @@ export const SETTINGS_CREDENTIAL_TEST_KINDS = [
   "line",
   "decision-local",
   "decision-jev",
+  "embeddings",
 ] as const;
 
 export type SettingsCredentialTestKind =
@@ -3148,6 +3834,8 @@ export type SettingsCredentialTestResult = {
   status: SettingsCredentialTestStatus;
   /** Wall-clock ms when the test finished. */
   testedAt: number;
+  /** Saved configuration used by the probe, when the probe has one. */
+  configurationId?: string;
   /** Round-trip duration in ms (subprocess wall-clock or HTTP). */
   durationMs: number;
   /** Identity returned by the probe — bot username, account name, etc.
@@ -3163,6 +3851,8 @@ export type SettingsCredentialTestResult = {
 
 export type SettingsCredentialTestRequest = {
   kind: SettingsCredentialTestKind;
+  /** Bind a probe to the settings the operator saw when requesting it. */
+  configurationId?: string;
 };
 
 export type LineRichMenuSetupRequest =

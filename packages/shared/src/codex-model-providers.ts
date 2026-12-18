@@ -18,6 +18,21 @@
 import type { ThreadPricingSnapshot, ThreadUsageLineRecord } from "./token-usage-pricing";
 import { estimateTokenUsageCost } from "./token-usage-pricing";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
+import { isValidApiKeyId } from "./api-keys";
+import { findOfferedModelOption } from "./model-context-variant";
+import { formatOpenCodeProviderLabel, openCodeProviderIdOfModel } from "./opencode-providers";
+import {
+  CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE,
+  codexProviderEnvHttpHeaders,
+  codexProviderHeaderEnvNames,
+  findCodexProviderAuthorizationHeader,
+  isCodexProviderAuthorizationHeader,
+  tomlInlineStringTable,
+  validateCodexProviderHeaders,
+  validateCodexProviderQueryParams,
+  type CodexProviderHeader,
+  type CodexProviderQueryParam,
+} from "./codex-provider-gateway";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -43,6 +58,13 @@ export type CodexModelProviderRate = {
   cachedInputPerMillion?: number;
 };
 
+export const MODEL_PROVIDER_HARNESSES = ["codex", "opencode"] as const;
+export type ModelProviderHarness = (typeof MODEL_PROVIDER_HARNESSES)[number];
+export const DEFAULT_MODEL_PROVIDER_HARNESSES: readonly ModelProviderHarness[] = [
+  "codex",
+  "opencode",
+];
+
 export type CodexModelProviderSettings = {
   /** Codex `model_providers` key and model-id prefix. */
   id: string;
@@ -50,6 +72,7 @@ export type CodexModelProviderSettings = {
   name: string;
   /** Responses API base URL, such as `https://api.example.com/v1`. */
   baseUrl: string;
+  managedByGateway?: string;
   /** Model ids served by the endpoint. Merged with discovered ones. */
   models?: string[];
   /** Read `GET {baseUrl}/models` for more model ids. Defaults to true. */
@@ -67,7 +90,57 @@ export type CodexModelProviderSettings = {
   toolDiscovery?: "portable";
   /** Optional provider-wide execution budget; never increases a discovered serving limit. */
   contextWindowCap?: number;
+  /** Optional named API key id from `[[api_keys.keys]]`. */
+  apiKeyId?: string;
+  /**
+   * Optional list of harnesses that expose and run this provider. Omitted
+   * defaults to `["codex", "opencode"]` for backwards compatibility.
+   */
+  harnesses?: ModelProviderHarness[];
+  /**
+   * Gateway headers Codex sends with every request to this provider. Values
+   * reach Codex through the App Server's environment, never its arguments.
+   */
+  headers?: CodexProviderHeader[];
+  /** Gateway query parameters Codex adds to every request URL. Not secret. */
+  queryParams?: CodexProviderQueryParam[];
 };
+
+export function isModelProviderHarness(value: unknown): value is ModelProviderHarness {
+  return value === "codex" || value === "opencode";
+}
+
+/**
+ * Effective harnesses for a configured model provider. Omitted `harnesses`
+ * defaults to `["codex", "opencode"]` so configs saved before Phase 2 keep
+ * exposing every provider on both harnesses.
+ */
+export function resolveModelProviderHarnesses(
+  provider: Pick<CodexModelProviderSettings, "harnesses">,
+): ModelProviderHarness[] {
+  if (!provider.harnesses || provider.harnesses.length === 0) {
+    return [...DEFAULT_MODEL_PROVIDER_HARNESSES];
+  }
+  const selected = new Set(provider.harnesses.filter(isModelProviderHarness));
+  if (selected.size === 0) {
+    return [...DEFAULT_MODEL_PROVIDER_HARNESSES];
+  }
+  return MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
+}
+
+export function providerRunsOnHarness(
+  provider: Pick<CodexModelProviderSettings, "harnesses">,
+  harness: ModelProviderHarness,
+): boolean {
+  return resolveModelProviderHarnesses(provider).includes(harness);
+}
+
+export function filterProvidersForHarness<T extends Pick<CodexModelProviderSettings, "harnesses">>(
+  providers: readonly T[],
+  harness: ModelProviderHarness,
+): T[] {
+  return providers.filter((provider) => providerRunsOnHarness(provider, harness));
+}
 
 /** Settings snapshot form: whether a key is stored, never the key. */
 export type DesktopCodexModelProvider = CodexModelProviderSettings & {
@@ -88,6 +161,7 @@ export type CodexProviderCatalogModel = {
   defaultReasoningEffort?: string;
   /** From `input_modalities`; absent when the endpoint did not say. */
   supportsImage?: boolean;
+  supportsAudio?: boolean;
   /** Active serving limit declared by the endpoint; absent when unknown. Never training capacity. */
   contextWindow?: number;
   /** Enabled only by a complete discovery test or explicit configuration. */
@@ -112,10 +186,146 @@ export type CodexModelProviderTestResult = {
   };
   /** A completed text response to a short request with instructions and namespaced tools. */
   responses: { ok: boolean; model?: string; skipped?: boolean; error?: string };
+  /** One non-streamed `POST /chat/completions` probe with a trivial tool (used by OpenCode). */
+  chatCompletions?: {
+    ok: boolean;
+    model?: string;
+    reasoningContent?: boolean;
+    latencyMs?: number;
+    skipped?: boolean;
+    error?: string;
+  };
   discovery?: { ok: boolean; model: string; requests: number; error?: string };
   portableDiscovery?: { ok: boolean; model: string; requests: number; error?: string; initialToolBytes?: number; initialRequestBytes?: number };
   latencyMs?: number;
 };
+
+export type CodexModelProviderHarnessVerdictKind =
+  | "both"
+  | "opencode-only"
+  | "codex-only"
+  | "neither"
+  | "skipped";
+
+export type CodexModelProviderHarnessVerdict = {
+  kind: CodexModelProviderHarnessVerdictKind;
+  tone: "ok" | "warning" | "error";
+  /** Chip label when at least one harness passed (`Codex + OpenCode`, `OpenCode only`, `Codex only`). */
+  chipLabel?: string;
+  /** One-sentence verdict shown under the connection test lines. */
+  text: string;
+};
+
+/**
+ * Pure oracle mapping a connection test's `/responses` and `/chat/completions`
+ * results to the harness compatibility verdict shown in Settings.
+ */
+export function evaluateCodexModelProviderTestVerdict(
+  result: Pick<CodexModelProviderTestResult, "responses" | "chatCompletions">,
+  providerName?: string,
+): CodexModelProviderHarnessVerdict {
+  const responses = result.responses;
+  const chat = result.chatCompletions;
+  if (responses.skipped && (!chat || chat.skipped)) {
+    return {
+      kind: "skipped",
+      tone: "warning",
+      text: "No model to test yet. List one, or let the endpoint list its models.",
+    };
+  }
+  const responsesOk = responses.ok === true;
+  const chatOk = chat?.ok === true;
+  if (responsesOk && chatOk) {
+    return {
+      kind: "both",
+      tone: "ok",
+      chipLabel: "Codex + OpenCode",
+      text: "Works on Codex and OpenCode.",
+    };
+  }
+  if (!responsesOk && chatOk) {
+    const trimmed = providerName?.trim();
+    const ocName = trimmed ? formatOpenCodeProviderLabel(trimmed) : undefined;
+    return {
+      kind: "opencode-only",
+      tone: "ok",
+      chipLabel: "OpenCode only",
+      text: ocName
+        ? `Works on OpenCode as ${ocName}. Codex can use it once the endpoint serves /responses.`
+        : "Works on OpenCode. Codex can use it once the endpoint serves /responses.",
+    };
+  }
+  if (responsesOk && !chatOk) {
+    return {
+      kind: "codex-only",
+      tone: "ok",
+      chipLabel: "Codex only",
+      text: chat
+        ? "Works on Codex. OpenCode needs /chat/completions."
+        : "Works on Codex.",
+    };
+  }
+  const reason = (responses.error ?? chat?.error ?? "Check the base URL and API key.").replace(/\s+$/u, "");
+  return {
+    kind: "neither",
+    tone: "error",
+    text: `Neither harness can use it: ${reason}`,
+  };
+}
+
+/**
+ * Suggested `harnesses` pre-fill from a connection test verdict, or `undefined`
+ * when the test was skipped or neither harness succeeded.
+ */
+export function suggestedHarnessesFromTestVerdict(
+  verdict: Pick<CodexModelProviderHarnessVerdict, "kind">,
+): ModelProviderHarness[] | undefined {
+  if (verdict.kind === "both") return ["codex", "opencode"];
+  if (verdict.kind === "codex-only") return ["codex"];
+  if (verdict.kind === "opencode-only") return ["opencode"];
+  return undefined;
+}
+
+/**
+ * Map raw HTTP / network failures from provider connection checks to clear,
+ * actionable user wording while preserving `HTTP <code>` prefixes for
+ * structured status checks.
+ */
+export function formatProviderConnectionError(rawError: string, baseUrl: string): string {
+  const trimmed = rawError.trim();
+  if (!trimmed) return "Connection check failed.";
+  const statusMatch = /^HTTP\s+(\d{3})(?::\s*(.*))?$/iu.exec(trimmed);
+  if (statusMatch) {
+    const code = Number(statusMatch[1]);
+    const detail = statusMatch[2]?.trim();
+    if (code === 401 || code === 403) {
+      return detail
+        ? `HTTP ${code}: rejected the API key (${detail})`
+        : `HTTP ${code}: rejected the API key.`;
+    }
+    if (code === 429) {
+      return detail
+        ? `HTTP 429: is rate-limiting requests (${detail})`
+        : "HTTP 429: is rate-limiting requests.";
+    }
+    return trimmed;
+  }
+  if (/redirect/iu.test(trimmed)) {
+    return "The endpoint tried to redirect. PwrAgent refuses redirects so your API key is never sent to another host.";
+  }
+  if (
+    /^fetch failed\b|\bdid not answer\b|\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT)\b/iu.test(trimmed)
+  ) {
+    let host = baseUrl;
+    try {
+      host = new URL(baseUrl).hostname || baseUrl;
+    } catch {
+      host = baseUrl;
+    }
+    return `Couldn't reach ${host}. Check the base URL and your connection.`;
+  }
+  return trimmed;
+}
 
 /** A Codex `config.toml` that an import candidate or skip came from. */
 export type CodexModelProviderImportSource = {
@@ -126,8 +336,8 @@ export type CodexModelProviderImportSource = {
 
 /**
  * A `model_providers` table in a Codex config file that Settings can turn
- * into a provider. It carries no key material: a file's key, token or
- * headers are never read into it.
+ * into a provider. It carries no key material: a file's key, token, and any
+ * header or query value that looks like a credential are never read into it.
  */
 export type CodexModelProviderImportCandidate = {
   /** The table's key in `model_providers`, such as `bonsai`. */
@@ -142,11 +352,20 @@ export type CodexModelProviderImportCandidate = {
   needsApiKey: boolean;
   /** The `env_key` variable the file names. A name, never its value. */
   apiKeyEnv?: string;
-  /** Settings the import leaves behind, such as custom HTTP headers. */
+  /** What the import changed or left behind, such as a header value it did not copy. */
   notes: string[];
   sources: CodexModelProviderImportSource[];
   compatibility?: "bonsai";
   catalogPath?: string;
+  /**
+   * Gateway headers. An `env_http_headers` entry comes across exactly; an
+   * `http_headers` value is copied only when it does not look like a
+   * credential, and otherwise comes across by name as an `apiKey` header
+   * with no key chosen.
+   */
+  headers?: CodexProviderHeader[];
+  /** Query parameters whose name and value do not look like a credential. */
+  queryParams?: CodexProviderQueryParam[];
 };
 
 /** A provider, or a whole file, that cannot be imported, and why. */
@@ -383,10 +602,36 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
     if (entry.contextWindowCap !== undefined && !isValidProviderContextWindow(entry.contextWindowCap)) {
       throw new Error(`${label}.contextWindowCap must be a whole number from 1024 to 2000000 tokens.`);
     }
+    const apiKeyId = typeof entry.apiKeyId === "string" ? entry.apiKeyId.trim() : undefined;
+    if (apiKeyId !== undefined && apiKeyId !== "" && !isValidApiKeyId(apiKeyId)) {
+      throw new Error(`${label}.apiKeyId must be a valid API key id.`);
+    }
+    let harnesses: ModelProviderHarness[] | undefined;
+    if (entry.harnesses !== undefined) {
+      if (!Array.isArray(entry.harnesses) || entry.harnesses.length === 0) {
+        throw new Error(`${label}.harnesses must include at least one of "codex" or "opencode".`);
+      }
+      const selected = new Set<ModelProviderHarness>();
+      for (const item of entry.harnesses) {
+        if (!isModelProviderHarness(item)) {
+          throw new Error(`${label}.harnesses entries must be "codex" or "opencode".`);
+        }
+        selected.add(item);
+      }
+      harnesses = MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
+    }
+    const headers = entry.headers === undefined ? undefined : validateCodexProviderHeaders(entry.headers, label);
+    if (apiKeyId && findCodexProviderAuthorizationHeader(headers)) {
+      throw new Error(`${label} ${CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE}`);
+    }
+    const queryParams = entry.queryParams === undefined
+      ? undefined
+      : validateCodexProviderQueryParams(entry.queryParams, label);
     return {
       id,
       name,
       baseUrl,
+      ...(typeof entry.managedByGateway === "string" ? { managedByGateway: entry.managedByGateway } : {}),
       ...(models ? { models } : {}),
       ...(typeof entry.discoverModels === "boolean" ? { discoverModels: entry.discoverModels } : {}),
       ...(entry.local === true ? { local: true } : {}),
@@ -396,6 +641,10 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       ...(entry.modelMetadata === undefined ? {} : { modelMetadata: validateProviderModelMetadata(entry.modelMetadata, label) }),
       ...(entry.toolDiscovery === "portable" ? { toolDiscovery: "portable" as const } : {}),
       ...(entry.contextWindowCap === undefined ? {} : { contextWindowCap: entry.contextWindowCap as number }),
+      ...(apiKeyId ? { apiKeyId } : {}),
+      ...(harnesses ? { harnesses } : {}),
+      ...(headers?.length ? { headers } : {}),
+      ...(queryParams?.length ? { queryParams } : {}),
     };
   });
 }
@@ -407,7 +656,8 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${label}.modelMetadata needs model objects.`);
     const model = entry as Record<string, unknown>;
     const parsed = parseCodexProviderCatalogModel({
-      id: model.id, display_name: model.label, input_modalities: model.supportsImage === undefined ? undefined : model.supportsImage ? ["text", "image"] : ["text"],
+      id: model.id, display_name: model.label,
+      input_modalities: model.supportsImage === undefined ? undefined : model.supportsImage ? ["text", "image"] : ["text"],
       context_window: model.contextWindow, supported_reasoning_efforts: model.reasoningEfforts, default_reasoning_effort: model.defaultReasoningEffort,
     });
     if (!parsed || seen.has(parsed.id)) throw new Error(`${label}.modelMetadata needs distinct valid model ids.`);
@@ -415,8 +665,10 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     if (model.supportsSearchTool !== undefined && typeof model.supportsSearchTool !== "boolean") throw new Error(`${label}.modelMetadata search support must be a boolean.`);
     if (model.supportsPortableDiscovery !== undefined && typeof model.supportsPortableDiscovery !== "boolean") throw new Error(`${label}.modelMetadata portable discovery support must be a boolean.`);
     if (model.supportsImage !== undefined && typeof model.supportsImage !== "boolean") throw new Error(`${label}.modelMetadata image support must be a boolean.`);
+    if (model.supportsAudio !== undefined && typeof model.supportsAudio !== "boolean") throw new Error(`${label}.modelMetadata audio support must be a boolean.`);
     seen.add(parsed.id);
     return { ...parsed, ...(model.supportsSearchTool === undefined ? {} : { supportsSearchTool: model.supportsSearchTool as boolean }),
+      ...(model.supportsAudio === undefined ? {} : { supportsAudio: model.supportsAudio }),
       ...(model.supportsPortableDiscovery === undefined ? {} : { supportsPortableDiscovery: model.supportsPortableDiscovery as boolean }) };
   });
 }
@@ -433,15 +685,18 @@ function tomlString(value: string): string {
 }
 
 /**
- * Process-level `-c` overrides that define each provider for Codex. Keys are
- * passed by environment variable, never as an argument, because process
- * arguments are visible to every local user.
+ * Process-level `-c` overrides that define each provider for Codex. Keys and
+ * gateway header values are passed by environment variable, never as an
+ * argument, because process arguments are visible to every local user.
+ * `hasEnv` says whether a variable is in this spawn's environment; a header
+ * PwrAgent supplies is named only when its variable is there.
  */
 export function buildCodexModelProviderConfigOverrides(
   providers: readonly CodexModelProviderSettings[],
   providerIdsWithKeys: ReadonlySet<string>,
+  hasEnv: (name: string) => boolean = () => false,
 ): string[] {
-  return providers.flatMap((provider) => {
+  return filterProvidersForHarness(providers, "codex").flatMap((provider) => {
     const prefix = `model_providers.${provider.id}`;
     return [
       `${prefix}.name=${tomlString(provider.name)}`,
@@ -454,8 +709,45 @@ export function buildCodexModelProviderConfigOverrides(
       ...(providerIdsWithKeys.has(provider.id)
         ? [`${prefix}.env_key=${tomlString(codexModelProviderApiKeyEnv(provider.id))}`]
         : []),
+      ...codexModelProviderGatewayOverrides(provider, hasEnv, providerIdsWithKeys.has(provider.id)),
     ];
   });
+}
+
+function codexModelProviderGatewayOverrides(
+  provider: CodexModelProviderSettings,
+  hasEnv: (name: string) => boolean,
+  hasOwnKey: boolean,
+): string[] {
+  const prefix = `model_providers.${provider.id}`;
+  // The provider's own key goes out as Authorization. Settings refuses both
+  // together, but a key saved before named keys is invisible to it, so the
+  // header is left out here too rather than sent twice.
+  const envHeaders = codexProviderEnvHttpHeaders(provider.id, provider.headers ?? [], hasEnv)
+    .filter(([name]) => !hasOwnKey || !isCodexProviderAuthorizationHeader({ name }));
+  const queryParams = (provider.queryParams ?? []).map(({ name, value }) => [name, value] as const);
+  return [
+    ...(envHeaders.length ? [`${prefix}.env_http_headers=${tomlInlineStringTable(envHeaders)}`] : []),
+    ...(queryParams.length ? [`${prefix}.query_params=${tomlInlineStringTable(queryParams)}`] : []),
+  ];
+}
+
+/**
+ * The private variables that carry provider keys and gateway header values
+ * into the App Server. Commands the model runs must never inherit them.
+ */
+export function codexModelProviderPrivateEnvNames(
+  providers: readonly CodexModelProviderSettings[],
+  providerIdsWithKeys: Iterable<string>,
+  hasEnv: (name: string) => boolean,
+): string[] {
+  const names = [...providerIdsWithKeys].map((id) => codexModelProviderApiKeyEnv(id));
+  for (const provider of filterProvidersForHarness(providers, "codex")) {
+    for (const env of codexProviderHeaderEnvNames(provider.id, provider.headers ?? []).values()) {
+      if (hasEnv(env)) names.push(env);
+    }
+  }
+  return names;
 }
 
 /**
@@ -467,9 +759,13 @@ export function buildCodexModelProviderConfigOverrides(
  */
 export function buildCodexModelProviderShellEnvOverrides(
   providerIdsWithKeys: Iterable<string>,
+  privateEnvNames: Iterable<string> = [],
 ): string[] {
-  return [...providerIdsWithKeys].map((id) =>
-    `shell_environment_policy.set.${codexModelProviderApiKeyEnv(id)}=""`);
+  const names = new Set([
+    ...[...providerIdsWithKeys].map((id) => codexModelProviderApiKeyEnv(id)),
+    ...privateEnvNames,
+  ]);
+  return [...names].map((name) => `shell_environment_policy.set.${name}=""`);
 }
 
 export function findCodexModelProviderRate(
@@ -629,11 +925,41 @@ function normalizeModelReference(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+function modelReferenceTokens(value: string): string[] {
+  return value.toLowerCase().match(/[a-z]+|\d+(?:[.-]\d+)*/g) ?? [];
+}
+
+function optionMatchesReferenceTokens(
+  option: {
+    id: string;
+    label?: string;
+    providerId?: string;
+    providerLabel?: string;
+  },
+  queryTokens: readonly string[],
+): boolean {
+  const upstream = parseCodexProviderModelId(option.id).model;
+  const rawSources = [
+    option.id,
+    upstream,
+    option.label,
+    option.providerId,
+    option.providerLabel,
+  ].filter((name): name is string => Boolean(name));
+  const tokenSet = new Set(
+    rawSources.flatMap(modelReferenceTokens).map((token) => token.replace(/-/g, ".")),
+  );
+  return queryTokens.every((token) => tokenSet.has(token.replace(/-/g, ".")));
+}
+
 /**
  * Resolve a model an Agent or person named to one option id. The exact id
- * always wins. Otherwise a name such as `Refuseless / GLM-5.3 abliterated`
+ * always wins, and a bare Claude id stays itself when it names a 200k / 1M
+ * pair. Otherwise a name such as `Refuseless / GLM-5.3 abliterated`
  * matches when it equals one option's provider plus model, or its model
- * alone, compared without case, spaces or punctuation. A name that fits
+ * alone, compared without case, spaces or punctuation. If no exact normalized
+ * form matches, an unambiguous token-subset match (such as `Astra 6.2` ->
+ * `gpt-6.2-astra`) resolves when it fits exactly one option. A name that fits
  * several options matches none.
  */
 export function resolveModelOptionReference<T extends {
@@ -644,6 +970,9 @@ export function resolveModelOptionReference<T extends {
 }>(options: readonly T[], reference: string): { id?: string; candidates: T[] } {
   const exact = options.find((option) => option.id === reference);
   if (exact) return { id: exact.id, candidates: [exact] };
+  // A bare Claude id names its 200k / 1M pair and runs the Default window.
+  const offered = findOfferedModelOption(options, reference);
+  if (offered) return { id: reference, candidates: [offered] };
   const wanted = normalizeModelReference(reference);
   if (!wanted) return { candidates: [] };
   const matches = options.filter((option) => {
@@ -655,7 +984,13 @@ export function resolveModelOptionReference<T extends {
     const forms = [...names, ...providers.flatMap((provider) => names.map((name) => `${provider}${name}`))];
     return forms.some((form) => normalizeModelReference(form) === wanted);
   });
-  return matches.length === 1 ? { id: matches[0].id, candidates: matches } : { candidates: matches };
+  if (matches.length === 1) return { id: matches[0].id, candidates: matches };
+  if (matches.length > 1) return { candidates: matches };
+  const queryTokens = [...new Set(modelReferenceTokens(reference))];
+  const tokenMatches = options.filter((option) => optionMatchesReferenceTokens(option, queryTokens));
+  return tokenMatches.length === 1
+    ? { id: tokenMatches[0].id, candidates: tokenMatches }
+    : { candidates: tokenMatches };
 }
 
 /** A model's name with its provider when it is not Codex's default one. */
@@ -737,6 +1072,7 @@ export function parseCodexProviderCatalogModel(entry: unknown): CodexProviderCat
     ...(efforts.length ? { reasoningEfforts: efforts } : {}),
     ...(defaultEffort && efforts.includes(defaultEffort) ? { defaultReasoningEffort: defaultEffort } : {}),
     ...(modalities ? { supportsImage: modalities.includes("image") } : {}),
+    ...(modalities?.includes("audio") ? { supportsAudio: true } : {}),
     ...(contextWindow === undefined ? {} : { contextWindow }),
   };
 }
@@ -748,9 +1084,111 @@ function isValidProviderContextWindow(value: unknown): value is number {
 /** Local inference defaults to a bounded working set, independently of training capacity. */
 export const LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW = 65_536;
 
+/**
+ * Whether a provider runs on hardware the operator owns: declared `local`, a
+ * Bonsai bridge, or a loopback URL. Such a server usually serves one request
+ * at a time from one prompt cache, so a second request evicts the thread's
+ * cache and waits behind its turn. Helper work never runs on it.
+ */
+export function isLocalCodexModelProvider(
+  provider: Pick<CodexModelProviderSettings, "local" | "compatibility" | "baseUrl" | "managedByGateway">,
+): boolean {
+  if (provider.local === true || provider.compatibility === "bonsai") return true;
+  // A gateway-managed Outpost proxy is often reached through a loopback TCP
+  // relay (`http://127.0.0.1:47830/ph_.../v1`). Do not treat that relay as a
+  // local Ollama/llama.cpp server unless the host explicitly marked it local.
+  if (provider.managedByGateway?.trim()) return false;
+  return isLoopbackCodexBaseUrl(provider.baseUrl);
+}
+
+/**
+ * A standalone API-key vault entry OpenCode runs as its own provider, under
+ * the id `classifyOpenCodeVaultRecords` gave it, at its target base URL.
+ */
+export type OpenCodeVaultProviderEndpoint = {
+  id: string;
+  baseUrl: string;
+};
+
+/**
+ * Whether a vault entry's server is local. A vault entry cannot be declared
+ * `local` or Bonsai, so only a loopback URL makes it one.
+ */
+export function isLocalOpenCodeVaultProvider(entry: Pick<OpenCodeVaultProviderEndpoint, "baseUrl">): boolean {
+  return isLoopbackCodexBaseUrl(entry.baseUrl);
+}
+
+type AcpLocalProviderSources<Provider> = {
+  providers: readonly Provider[];
+  /** OpenCode's standalone vault providers; their ids never repeat a configured provider's. */
+  vaultProviders: readonly OpenCodeVaultProviderEndpoint[];
+};
+
+/**
+ * Whether an ACP thread's model is served by a local provider. Only OpenCode
+ * runs PwrAgent's configured providers and standalone vault entries, as
+ * `<providerId>/<modelId>`; every other ACP agent calls its own service.
+ */
+export function acpModelRunsOnLocalProvider(params: AcpLocalProviderSources<
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "managedByGateway">
+> & {
+  backend: string;
+  model: string | undefined;
+}): boolean {
+  if (params.backend !== "acp:opencode") return false;
+  const providerId = openCodeProviderIdOfModel(params.model);
+  if (!providerId) return false;
+  const provider = params.providers.find((entry) => entry.id.trim() === providerId);
+  if (provider) return isLocalCodexModelProvider(provider);
+  const vaultProvider = params.vaultProviders.find((entry) => entry.id.trim() === providerId);
+  return vaultProvider !== undefined && isLocalOpenCodeVaultProvider(vaultProvider);
+}
+
+/**
+ * Whether helper work on an ACP model could land on a local server. A model
+ * PwrAgent cannot name yet (before the agent reports one) counts when
+ * OpenCode runs any local provider, since the agent then picks its default.
+ */
+export function acpModelMayRunOnLocalProvider(params: AcpLocalProviderSources<
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses" | "managedByGateway">
+> & {
+  backend: string;
+  model: string | undefined;
+}): boolean {
+  if (params.backend !== "acp:opencode") return false;
+  if (params.model?.trim()) return acpModelRunsOnLocalProvider(params);
+  return params.providers.some((provider) =>
+    providerRunsOnHarness(provider, "opencode") && isLocalCodexModelProvider(provider))
+    || params.vaultProviders.some(isLocalOpenCodeVaultProvider);
+}
+
 export function codexProviderContextWindow(provider: CodexModelProviderSettings, model: CodexProviderCatalogModel): number {
-  const local = provider.local || provider.compatibility === "bonsai" || isLoopbackCodexBaseUrl(provider.baseUrl);
+  const local = isLocalCodexModelProvider(provider);
   const cap = provider.contextWindowCap ?? (local ? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW : undefined);
   // Remote endpoints without discovery retain the former unknown-model fallback.
   return Math.min(model.contextWindow ?? cap ?? 272_000, cap ?? Infinity);
+}
+
+/**
+ * Whether a custom Codex provider runtime must route through the portable
+ * Code Mode discovery transport so third-party MCP schemas stay deferred.
+ *
+ * Explicit `toolDiscovery: "portable"` always uses it. Bonsai keeps its own
+ * compatibility bridge (which already sets `supports_search_tool: true`) unless
+ * portable is explicitly selected. Every other custom provider defaults to
+ * portable discovery unless native Responses `tool_search` has been verified
+ * (`supportsSearchTool === true`) for every known model.
+ */
+export function usesPortableCodexToolDiscovery(
+  provider: Pick<CodexModelProviderSettings, "toolDiscovery" | "compatibility" | "models" | "modelMetadata">,
+): boolean {
+  if (provider.toolDiscovery === "portable") return true;
+  if (provider.compatibility === "bonsai") return false;
+  const knownIds = [...new Set([
+    ...(provider.models ?? []),
+    ...(provider.modelMetadata ?? []).map((model) => model.id),
+  ])];
+  if (knownIds.length === 0) return true;
+  const byId = new Map((provider.modelMetadata ?? []).map((model) => [model.id, model]));
+  return !knownIds.every((id) => byId.get(id)?.supportsSearchTool === true);
 }

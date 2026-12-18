@@ -45,8 +45,14 @@ import type {
   DesktopAppearanceTheme,
 } from "@pwragent/shared/contracts/settings";
 import { expect, test, type Locator, type Page } from "./fixtures/electron-test";
+import { clickApplicationMenuItem } from "./fixtures/application-menu";
 import { launchElectronApp } from "./fixtures/electron-app";
+import {
+  factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
+  describeFakeLinearMcp, seedFakeLinearMcp,
+} from "./fixtures/factory-board";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 import {
   PR_WATCH_AUDIT_UNWATCHED_PR,
   PR_WATCH_AUDIT_WATCHED_PR,
@@ -266,6 +272,29 @@ const DIRECTORIES_PINNED_THREAD_IDS = [
   "thread-directories-01",
   "thread-directories-02",
 ];
+
+// Pins are desktop-local overlay state, not `thread/list` data, so no fixture
+// can produce them and the only UI path is a native context menu. Through the
+// app's own `setThreadPin` rather than a hand-written row: the storage key
+// format and the overlay payload shape then have one owner instead of two
+// that can drift apart silently.
+async function seedDirectoriesPins(homeRoot: string): Promise<void> {
+  const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
+    profileName: "default",
+  });
+  try {
+    const overlay = new SqliteOverlayStore(stateDb);
+    for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
+      await overlay.setThreadPin({
+        backend: "codex",
+        threadId,
+        pinnedRank: String((index + 1) * 1024),
+      });
+    }
+  } finally {
+    stateDb.close();
+  }
+}
 
 const WCAG_AA_TAGS = [
   "wcag2a",
@@ -610,6 +639,105 @@ function registerSharedAudit({
   }
 }
 
+registerSharedAudit({
+  key: "get-started",
+  title: "Get started onboarding dialog has no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    env: NO_FORGE_ACCESS,
+  }),
+  exercise: async (app, scan) => {
+    await clickApplicationMenuItem(app.electronApp, "Help", "Replay Onboarding…");
+    const dialog = app.window.getByRole("dialog", { name: "Get started" });
+    await expect(dialog).toBeVisible();
+    const checkAgain = dialog
+      .getByRole("region", { name: /^Agents/ })
+      .locator(".get-started__section-head")
+      .getByRole("button");
+    await expect(checkAgain).toHaveText("Check again", { timeout: 20_000 });
+    await scan(app.window, "Get started");
+
+    const more = dialog.getByRole("button", { name: /^More agents/ });
+    if (await more.count()) {
+      await more.click();
+      await expect(dialog.locator('li[data-agent="antigravity"]')).toBeVisible();
+      await scan(app.window, "Get started with more agents expanded");
+    }
+  },
+});
+
+registerSharedAudit({
+  key: "factory",
+  title: "populated Factory board, Linear project search, and evidence drawer have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    env: NO_FORGE_ACCESS,
+    preLaunchHook: async (homeRoot) => {
+      await seedFactoryBoard(homeRoot);
+      await seedFakeLinearMcp(homeRoot);
+    },
+  }),
+  exercise: async (app, scan) => {
+    const factory = await openFactoryBoard(app);
+    await factory.emulateMedia({ reducedMotion: "reduce" });
+    const views = factory.getByTestId("factory-views");
+    await views.getByRole("tab", { name: /^Backlog/ }).click();
+    // The seeded loop watches the whole AST team. Its 32 active projects come
+    // from the fake Linear MCP server, past the threshold that swaps the
+    // project Select for the search popover.
+    const chooseProject = factory.locator(".factory-loop-card__scope-note")
+      .getByRole("button", { name: "Choose project", exact: true });
+    await expect(chooseProject).toBeVisible({ timeout: 20_000 }).catch(async (error: unknown) => {
+      throw new Error(`${String(error)}\n${await describeFakeLinearMcp(app.homeRoot, factory)}`);
+    });
+    await chooseProject.click();
+    const projectPicker = factory.getByRole("dialog", { name: "Linear project", exact: true });
+    const projectSearch = projectPicker.getByRole("combobox", { name: "Find a Linear project", exact: true });
+    await expect(projectSearch).toBeFocused();
+    await expect(projectPicker.getByRole("option", { name: /^Aster\b/ }))
+      .toHaveAccessibleDescription("Matches this repository");
+    await expect(projectPicker.getByRole("option", { name: /Retired Portal/ })).toHaveCount(0);
+    await scan(factory, "Factory Linear project search");
+    await projectSearch.fill("zzz");
+    await expect(projectPicker.getByRole("status")).toHaveText("No projects match “zzz”.");
+    await scan(factory, "Factory Linear project search with no match");
+    await factory.keyboard.press("Escape");
+    await expect(projectPicker).toBeHidden();
+    await expect(factory.getByRole("combobox", { name: "Linear project", exact: true })).toBeFocused();
+    await views.getByRole("tab", { name: /^Board/ }).click();
+    await factory.getByText("Read a local branch", { exact: true }).click();
+    await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
+    await factory.getByRole("option", { name: "GitHub pull request", exact: true }).click();
+    await factory.getByLabel("GitHub repository ID", { exact: true }).fill("R_aster_fixture");
+    await factory.getByLabel("Pull request number", { exact: true }).fill("42");
+    await fillFactoryBranch(factory, await factoryWorktreePath(app.homeRoot));
+    const row = factory.getByRole("region", { name: "Outcomes", exact: true })
+      .getByRole("button", { name: /^fix\/keyboard-focus\b/ });
+    await expect(row).toBeVisible();
+    const scopeTrigger = factory.getByTestId("factory-scope");
+    const scopeMenu = factory.getByRole("dialog", { name: "Projects in Factory", exact: true });
+    await scopeTrigger.press("Enter");
+    // Tracked projects are tri-state buttons; the board opens scoped to Aster.
+    await expect(scopeMenu.getByRole("button", { name: /^Aster\b.*, selected\./ }))
+      .toHaveAttribute("data-scope-filter-state", "include");
+    await scan(factory, "Factory board and project scope menu");
+    await factory.keyboard.press("Escape");
+    await expect(scopeMenu).toBeHidden();
+    await expect(scopeTrigger).toBeFocused();
+    await row.click();
+    const drawer = factory.getByRole("complementary");
+    await expect(drawer.getByRole("heading", { name: factoryBranch, exact: true })).toBeFocused();
+    await expect(drawer.getByRole("button", { name: "Compare tracked PR #42", exact: true })).toBeVisible();
+    await scan(factory, "Factory evidence drawer — Overview");
+    await drawer.getByRole("tab", { name: /^Evidence & CI/ }).click();
+    await expect(drawer.getByText(factoryReviewId, { exact: true })).toBeVisible();
+    await scan(factory, "Factory evidence drawer — Evidence & CI");
+    await drawer.getByRole("tab", { name: /^Timeline & Threads/ }).click();
+    await expect(drawer.getByRole("heading", { name: "Run timeline", exact: true })).toBeVisible();
+    await scan(factory, "Factory evidence drawer — Timeline & Threads");
+  },
+});
+
 // The dedicated fixture carries worktree, local-directory, and branch chips.
 registerSharedAudit({
   key: "copy-chips",
@@ -748,6 +876,117 @@ registerSharedAudit({
   },
 });
 
+// Cross-machine thread handoff. No fixture can connect a real peer, so the
+// main process serves a contrived connected machine over the real health
+// channel, and a held handoff over the real handoff channel: the renderer
+// draws exactly what it draws for a live send. The moved-thread lock is
+// written through the app's own overlay store, as a Move writes it.
+const HANDOFF_AUDIT_PEER = {
+  id: "pwr_fixture_studio",
+  label: "Studio Mac",
+  role: "client",
+  status: "connected",
+  capabilities: [
+    "thread_handoff", "thread_handoff_continuation_v1", "turn_control", "environment_actions", "file_push",
+  ],
+  receiverPermissions: { filePush: true },
+};
+
+registerSharedAudit({
+  key: "thread-handoff",
+  title: "thread handoff dialogs and moved-thread lock card have no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, env: NO_FORGE_ACCESS }),
+  exercise: async (app, scan) => {
+    await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, peer) => {
+      ipcMain.removeHandler("federation:get-health");
+      ipcMain.handle("federation:get-health", () => ({
+        health: {
+          enabled: true, role: "dual", status: "connected", instanceId: "pwr_fixture_local",
+          localLabel: "Travel laptop", peers: [peer], activeConnections: [],
+        },
+      }));
+      // A send that never settles, parked in its summarize step: the dialog's
+      // running state, as it looks while a turn wraps up.
+      ipcMain.removeHandler("federation:handoff-thread");
+      ipcMain.handle("federation:handoff-thread", (event, request: { handoffId: string; sourceThreadId: string }) => {
+        event.sender.send("federation:handoff-thread-progress", {
+          handoffId: request.handoffId, sourceThreadId: request.sourceThreadId, phase: "summarize",
+          summarize: "wait", waitingSince: Date.now(), link: "connected", cancelable: true, transport: "resumable",
+        });
+        return new Promise(() => undefined);
+      });
+    }, HANDOFF_AUDIT_PEER));
+    await app.window.reload();
+    await app.window.emulateMedia({ reducedMotion: "reduce" });
+    const threadId = "thread-smoke";
+    const smokeThread = app.window.locator(`.sidebar .thread-row-shell[data-thread-key="codex:${threadId}"]`);
+    const openSmokeThread = smokeThread.getByRole("button", { name: "Replay smoke thread", exact: true });
+    await expect(openSmokeThread).toBeVisible();
+
+    await test.step("send dialog setup", async () => {
+      await openSmokeThread.click({ button: "right" });
+      await app.window.getByRole("menuitem", { name: "Send to Another Machine…", exact: true }).click();
+      const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: /^Studio Mac/ })).toBeVisible();
+      await expect(dialog.getByText("Continue with", { exact: true })).toBeVisible();
+      await scan(app.window, "Send to Another Machine setup");
+    });
+
+    await test.step("send dialog running", async () => {
+      const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
+      await dialog.getByRole("button", { name: /^(Copy|Move) to Studio Mac$/ }).click();
+      await expect(app.window.getByRole("list", { name: /steps$/ })).toBeVisible();
+      await expect(app.window.getByText("Waiting for the current turn", { exact: true })).toBeVisible();
+      await scan(app.window, "Send to Another Machine running");
+      await app.window.keyboard.press("Escape");
+      await expect(app.window.getByRole("dialog", { name: "Send to Another Machine" })).toBeHidden();
+    });
+
+    await test.step("move work dialog preflight", async () => {
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ BrowserWindow }) => {
+        for (const window of BrowserWindow.getAllWindows()) window.webContents.send("window:open-evacuation", {});
+      }));
+      const dialog = app.window.getByRole("dialog", { name: "Move Work to Another Machine" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: /^Studio Mac/ })).toBeVisible();
+      await scan(app.window, "Move Work to Another Machine preflight");
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(dialog).toBeHidden();
+    });
+
+    await test.step("moved-thread lock card", async () => {
+      const stateDb = StateDb.open(stateDbPathForHomeRoot(app.homeRoot), { profileName: "default" });
+      try {
+        await new SqliteOverlayStore(stateDb).setThreadLock({
+          backend: "codex",
+          threadId,
+          lock: {
+            note: "Moved to Studio Mac. Continue in “Replay smoke thread” there.",
+            lockedAt: Date.now(),
+            source: "handoff",
+            continuation: {
+              instanceId: "pwr_fixture_studio", backend: "claude", threadId: "thread-continued",
+              handoffId: "0f0e0d0c-0b0a-4908-8706-050403020100", instanceLabel: "Studio Mac",
+              title: "Replay smoke thread", movedAt: Date.now(),
+            },
+          },
+        });
+      } finally {
+        stateDb.close();
+      }
+      // The renderer does not re-poll after a direct database write.
+      await app.window.reload();
+      // The moved glyph owns this hit and the row forwards it to thread selection.
+      await smokeThread.getByRole("img", { name: "Moved to Studio Mac", exact: true }).click();
+      const lockCard = app.window.getByRole("region", { name: "Moved to Studio Mac", exact: true });
+      await expect(lockCard.getByRole("heading", { name: "Moved to Studio Mac", exact: true })).toBeVisible();
+      await settleSidebarPointer(app.window);
+      await scan(app.window, "moved-thread lock card");
+    });
+  },
+});
+
 // The Share storage dialog is reachable only from a worktree row, and
 // only when the selected Git's help lists `git worktree reflink`. No
 // fixture thread has a worktree that exists on disk, and what a real run
@@ -779,10 +1018,13 @@ registerSharedAudit({
       app.window.getByRole("heading", { level: 2, name: "Replay smoke thread" }),
     ).toBeVisible();
     const contextRail = app.window.getByRole("complementary", { name: "Thread context" });
-    await contextRail.getByRole("tab", { name: "Linked projects" }).click();
+    // Share storage is in the folder's ⋯ menu in Details › Folders & git.
+    await contextRail.getByRole("tab", { name: /^Details/ }).click();
     await contextRail
-      .getByRole("button", { name: `Share storage for ${WORKTREE_STORAGE_AUDIT_LABEL}`, exact: true })
+      .getByRole("button", { name: `Folder actions for ${WORKTREE_STORAGE_AUDIT_LABEL}`, exact: true })
+      .first()
       .click();
+    await app.window.getByRole("menuitem", { name: "Share storage", exact: true }).click();
     const dialog = app.window.getByRole("dialog", { name: "Share worktree storage", exact: true });
     const verify = dialog.getByRole("checkbox", { name: /^Verify filtered files/ });
     const share = dialog.getByRole("button", { name: "Share storage", exact: true });
@@ -923,7 +1165,15 @@ registerSharedAudit({
     });
 
     await test.step("rail Pull requests panel with watches", async () => {
-      await app.window.getByRole("tab", { name: /^Pull requests/ }).click();
+      // Pull requests is Details › PRs.
+      await app.window
+        .getByRole("tablist", { name: "Context panels" })
+        .getByRole("tab", { name: /^Details/ })
+        .click();
+      await app.window
+        .getByRole("tablist", { name: "Details" })
+        .getByRole("tab", { name: /^PRs/ })
+        .click();
       // One assertion per row kind, so a seed drifting to fewer watches
       // fails here instead of auditing a shorter list.
       await expect(watchedCard.getByText("Waiting for CI · attempt 2")).toBeVisible();
@@ -1020,6 +1270,104 @@ registerSharedAudit({
   },
 });
 
+registerSharedAudit({
+  key: "agent-notifications",
+  title: "agent notices bell and Notifications list have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    fixturePath: path.resolve(specDir, "fixtures/agent-notifications/replay.fixture.json"),
+    env: NO_FORGE_ACCESS,
+  }),
+  exercise: async ({ window, advance }, scan) => {
+    await window.locator('.thread-row-shell[data-thread-key="codex:notice-focused"]').first().click();
+    // The replay cannot advance past thread/read until the transcript loads.
+    await expect(window.getByText("Compare the release notes with the changelog.", { exact: true })).toBeVisible();
+    await advance({ stepId: "started" });
+    await advance({ stepId: "notice-now" });
+    await advance({ stepId: "notice-later" });
+
+    const bell = window.getByTestId("agent-notifications-button").first();
+    await expect(bell).toHaveAccessibleName("Notifications, 1 unread, 1 scheduled");
+    await bell.click();
+    const list = window.getByTestId("agent-notifications-popover")
+      .and(window.getByRole("dialog", { name: "Notifications", exact: true }));
+    await expect(list).toBeVisible();
+    await expect(list.getByRole("region", { name: "Unread", exact: true }))
+      .toContainText("Review the 2.4 changelog");
+    await expect(list.getByRole("region", { name: "Scheduled", exact: true }))
+      .toContainText("Check the nightly benchmark");
+    // Scan the window because the dialog is portalled outside the bell's subtree.
+    await scan(window, "agent notices bell and Notifications list");
+  },
+});
+
+// Updated with pins on top draws two section headers: the Pinned group's and
+// the list's, each with a count and, folded, the Attention readouts. With no
+// pin neither header mounts, which is how both shipped failing
+// `label-content-name-mismatch` (WCAG 2.5.3) with no block to catch it. The
+// Directories fixture already carries the seeded pins; here they gather into
+// the group instead of a project's pinned lane.
+registerSharedAudit({
+  key: "updated-pinned-group",
+  title: "Updated lens Pinned group and list headers have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    fixturePath: DIRECTORIES_FIXTURE,
+    preLaunchHook: seedDirectoriesPins,
+  }),
+  exercise: async ({ window }, scan) => {
+    // Startup selects the newest thread; let that settle before the lens moves.
+    await expect(window.getByRole("heading", { level: 2, name: "Directories lens thread 01" })).toBeVisible();
+    await window.getByRole("tab", { name: "Updated", exact: true }).click();
+
+    // By class, not by name: the names are part of what the scans check.
+    const group = window.locator(".pinned-group:not(.recents-group)");
+    const groupHeader = group.locator(".pinned-group__summary");
+    const listHeader = window.locator(".pinned-group.recents-group .pinned-group__summary");
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toContainText("Updated");
+    // Precondition, not decoration: a group with no rows would scan clean
+    // while gating nothing about the pins.
+    await expect(group.locator(".thread-row-shell")).toHaveCount(DIRECTORIES_PINNED_THREAD_IDS.length);
+    await expect(groupHeader).toHaveAccessibleName(`Pinned ${DIRECTORIES_PINNED_THREAD_IDS.length}, ${DIRECTORIES_PINNED_THREAD_IDS.length} threads`);
+    await settleSidebarPointer(window);
+    await scan(window, "Updated with the Pinned group and list open");
+
+    // Folded, each header adds the Attention readouts' digits.
+    await groupHeader.click();
+    await listHeader.click();
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(groupHeader.locator("[data-attention-review-count]")).toBeVisible();
+    await expect(listHeader.locator("[data-attention-review-count]")).toBeVisible();
+    // Off the headers, as a click leaves it on one. Not `settleSidebarPointer`:
+    // it waits on a row's time, and folded, no row is drawn.
+    await window.mouse.move(0, 0);
+    await scan(window, "Updated with the Pinned group and list folded");
+  },
+});
+
+// A Directories project header with activity counts. The Directories block's
+// fixture has no active or unread thread, so its headers carry no count, and
+// the counted header shipped failing `label-content-name-mismatch` there too.
+// The Star Map fixture's active threads link PwrAgent and PwrSnap, one each.
+registerSharedAudit({
+  key: "directories-header-counts",
+  title: "Directories project header with activity counts has no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, fixturePath: STAR_MAP_FIXTURE }),
+  exercise: async ({ window }, scan) => {
+    await window.getByRole("tab", { name: "directories" }).click();
+    // Anchored: a count adds ", 1, 1 active thread" after the project name.
+    const header = window.getByRole("button", { name: /^PwrAgent(,|$)/ });
+    // Precondition: with no drawn count this scan would gate nothing new.
+    await expect(header.locator("[data-active-thread-count]")).toHaveAttribute("data-active-thread-count", "1");
+    await expect(header).toHaveAccessibleName(/^PwrAgent, 1, 1 active thread\b/);
+    await window.mouse.move(0, 0);
+    await scan(window, "Directories project header with activity counts");
+  },
+});
+
 for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
   // Tangerine keeps its original titles so its results stay comparable.
   const colorThemeLabel = colorTheme ? `, ${colorTheme}` : "";
@@ -1084,7 +1432,53 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings overlay");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
+            .click();
+          await expect(settingsNav).toBeHidden();
+          await expect(smokeThread).toBeVisible();
+        });
+
+        // Settings search swaps the section list for a listbox of results
+        // and outlines the setting a result opens. Both are scanned: the
+        // results with the active option painted, then the pane with the
+        // revealed field's outline still on it.
+        await test.step("settings → search", async () => {
+          await app.window.getByRole("button", { name: "Open settings" }).click();
+          const settingsNav = app.window.getByRole("navigation", {
+            name: "Settings sections",
+          });
+          await expect(settingsNav).toBeVisible();
+          const search = settingsNav.getByRole("combobox", { name: "Search settings" });
+          // A match the pane can always scroll to its top, so the reveal
+          // lands at a defined offset: under its own section's pinned
+          // header, with only the previous row's bottom padding above it. A
+          // match near the end of General stops at the pane's scroll end
+          // instead, which moves with the window height and can leave a
+          // pinned header bisecting an unrelated switch (the same scroll
+          // leftover the Directories scan settles below).
+          await search.fill("low-contrast terminal");
+          await search.press("ArrowDown");
+          await expect(
+            settingsNav.getByRole("listbox", { name: "Settings search results" }),
+          ).toBeVisible();
+          await runAxe(app.window, "settings → search results");
+
+          // Back to the best match, which the query names exactly.
+          await search.press("ArrowUp");
+          await search.press("Enter");
+          const control = app.window.getByRole("switch", {
+            name: "Raise low-contrast terminal text",
+          });
+          await expect(control).toBeFocused();
+          await runAxe(app.window, "settings → search reveal");
+
+          await search.fill("");
+          await settingsNav
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(settingsNav).toBeHidden();
           await expect(smokeThread).toBeVisible();
@@ -1117,7 +1511,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → updates");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(updateSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();
@@ -1140,7 +1536,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → messaging");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(messagingSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();
@@ -1169,7 +1567,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await app.window.keyboard.press("Escape");
           await expect(guided).toBeHidden();
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(settingsNav).toBeHidden();
           await expect(smokeThread).toBeVisible();
@@ -1190,17 +1590,43 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
             name: "Keyboard shortcuts",
           });
           await expect(keyboardSettings).toBeVisible();
+          // The first row's recorder, with the pane at its top: a defined
+          // offset, as the search reveal above uses. A row further down
+          // scrolls the pane by however much the window height leaves, and
+          // on the Windows runner that put a section's pinned header over
+          // all but 4.8px of an unrelated row's Set button.
           await keyboardSettings
-            .getByRole("button", { name: "Change Pin / Unpin" })
+            .getByRole("button", { name: "Change New Thread" })
             .click();
           await expect(
-            keyboardSettings.getByRole("textbox", { name: "Record a shortcut for Pin / Unpin" }),
+            keyboardSettings.getByRole("textbox", { name: "Record a shortcut for New Thread" }),
           ).toBeFocused();
+          await keyboardSettings.evaluate((region) => {
+            for (let node: HTMLElement | null = region as HTMLElement; node; node = node.parentElement) {
+              const overflowY = getComputedStyle(node).overflowY;
+              if (
+                (overflowY === "auto" || overflowY === "scroll")
+                && node.scrollHeight > node.clientHeight + 1
+              ) {
+                node.scrollTop = 0;
+                return;
+              }
+            }
+          });
+          // One frame, so pinned headers settle before axe measures.
+          await app.window.evaluate(
+            async () =>
+              await new Promise((resolve) =>
+                requestAnimationFrame(() => resolve(null)),
+              ),
+          );
           await runAxe(app.window, "settings → keyboard");
 
           await keyboardSettings.getByRole("button", { name: "Cancel" }).click();
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(keyboardSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();
@@ -1273,10 +1699,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
       });
       try {
         const mainWindow = app.window;
-        const profile = mainWindow.getByRole("button", { name: /^Open PwrAgent profile menu:/ });
-        await profile.click();
+        await expect(mainWindow.getByRole("button", { name: /^Open PwrAgent profile menu:/ })).toBeVisible();
         const opened = app.electronApp.waitForEvent("window");
-        await mainWindow.getByTestId("profile-menu-resources").click();
+        await clickApplicationMenuItem(app.electronApp, "View", "Resources");
         const window = await opened;
         const resources = window.getByRole("region", { name: "Resources", exact: true });
         const row = (resourceId: string) => resources.locator(`li[data-resource-id="${resourceId}"]`);
@@ -1479,8 +1904,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(window, "Resources inspector, pending registration");
         });
 
-        await profile.click();
-        await mainWindow.getByTestId("profile-menu-resources").click();
+        await mainWindow.bringToFront();
+        await clickApplicationMenuItem(app.electronApp, "View", "Resources");
         expect(app.electronApp.windows().filter((page) => page.url().endsWith("#resources"))).toEqual([window]);
         await expect(mainWindow.getByRole("region", { name: "Resources", exact: true })).toHaveCount(0);
       } finally {
@@ -1562,35 +1987,13 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
       const app = await launchAuditApp({
         fixturePath: DIRECTORIES_FIXTURE,
         ...appearance,
-        // Pins are desktop-local overlay state, not `thread/list` data, so no
-        // fixture can produce them and the only UI path is a native context
-        // menu. Without a pinned lane the directory renders undivided and the
-        // "Directory threads" disclosure never mounts — the disclosure is what
+        // Without a pinned lane the directory renders undivided and the
+        // "Unpinned" disclosure never mounts — the disclosure is what
         // needs a pin, not the pin-drop boundary, which mounts off
         // `onReorderThreadPins && directoryUnpinnedThreadCount > 0` and does
         // not read the pinned count at all. Two rather than one so the lane
         // has an order to get wrong.
-        //
-        // Through the app's own `setThreadPin` rather than a hand-written row:
-        // the storage key format and the overlay payload shape then have one
-        // owner instead of two that can drift apart silently.
-        preLaunchHook: async (homeRoot) => {
-          const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
-            profileName: "default",
-          });
-          try {
-            const overlay = new SqliteOverlayStore(stateDb);
-            for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
-              await overlay.setThreadPin({
-                backend: "codex",
-                threadId,
-                pinnedRank: String((index + 1) * 1024),
-              });
-            }
-          } finally {
-            stateDb.close();
-          }
-        },
+        preLaunchHook: seedDirectoriesPins,
       });
       try {
         // The initial exact selection owns automatic directory expansion.
@@ -1602,8 +2005,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
         // substring by default and "Open new thread launchpad for PwrAgent"
         // is a sibling control on the same row. Anchored rather than `exact`
         // because the header's label is built by joining the directory name
-        // with its state (`[label, "not configured on this instance",
-        // activeCount, reviewCount].filter(Boolean).join(", ")`). `(,|$)`
+        // with what it shows and then its state (`[label, "Paused 1 2",
+        // "not configured on this instance", ...].filter(Boolean).join(", ")`). `(,|$)`
         // rather than `\b`, which only stops a WORD character — `^PwrAgent\b`
         // also matches a sibling checkout called "PwrAgent-docs".
         const directory = app.window.getByRole("button", {
@@ -1709,7 +2112,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           ).toHaveCount(2);
           await expect(
             threads.getByRole("button", {
-              name: "Hide directory threads for PwrAgent",
+              name: "Hide unpinned threads for PwrAgent",
               exact: true,
             }),
           ).toBeVisible();

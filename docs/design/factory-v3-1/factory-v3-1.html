@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factory v3.1 Fixes</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap">
+<style>
+/* Factory v3.1: real-data usability fixes.
+ * Token values copied from apps/desktop/src/renderer/src/styles/app.css (via the
+ * factory-v3 bundle). Production must reuse app.css tokens, not this block. */
+:root {
+  color-scheme: light;
+  --bg-app: #ffffff; --bg-sidebar: #f7f4ef; --bg-panel: #fdfcfa; --bg-panel-elevated: #ffffff;
+  --bg-panel-hover: #f2eee6; --bg-row-active: #fff5e9; --bg-input: #ffffff;
+  --border-subtle: rgba(0,0,0,.08); --border-strong: rgba(0,0,0,.18);
+  --text-primary: #1a1612; --text-secondary: #524a40; --text-muted: #716a62; --text-subtle: rgba(26,22,18,.43);
+  --accent: #b54a00; --accent-strong: #b14900; --accent-on: #ffffff; --button-text: #ffffff;
+  --danger-soft: rgba(138,31,18,.12); --danger-border: rgba(138,31,18,.28); --danger-text: #8a1f12;
+  --success-soft: rgba(46,110,64,.14); --success-border: rgba(46,110,64,.28); --success-text: #1a5c2e;
+  --info-soft: rgba(54,102,165,.12); --info-border: rgba(54,102,165,.24); --info-text: #1a4f8a;
+  --status-ok: #2c7b3b; --status-warning: #a66900; --status-warning-text: #925a00; --status-error: #a64528;
+  --shadow-base: #000000; --shadow-popover: 0 18px 48px rgba(0,0,0,.18);
+  --page-bg: #ece8e1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-app: #000000; --bg-sidebar: #050505; --bg-panel: #0a0a0a; --bg-panel-elevated: #101010;
+    --bg-panel-hover: #14110d; --bg-row-active: #120800; --bg-input: #080808;
+    --border-subtle: rgba(247,243,235,.1); --border-strong: rgba(247,243,235,.2);
+    --text-primary: #f7f3eb; --text-secondary: #b8b0a5; --text-muted: #8c857a; --text-subtle: rgba(247,243,235,.42);
+    --accent: #ff8a1f; --accent-strong: #ffa33d; --accent-on: #160a00; --button-text: #120800;
+    --danger-soft: rgba(185,66,50,.24); --danger-border: rgba(185,66,50,.45); --danger-text: #ffb0a1;
+    --success-soft: rgba(74,148,92,.18); --success-border: rgba(74,148,92,.32); --success-text: #9ce5b3;
+    --info-soft: rgba(86,137,196,.16); --info-border: rgba(86,137,196,.28); --info-text: #9fc8ff;
+    --status-ok: #5fa969; --status-warning: #d99a3d; --status-warning-text: #d99a3d; --status-error: #c45a3a;
+    --shadow-popover: 0 18px 48px rgba(0,0,0,.42);
+    --page-bg: #161411;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #000000; --bg-sidebar: #050505; --bg-panel: #0a0a0a; --bg-panel-elevated: #101010;
+  --bg-panel-hover: #14110d; --bg-row-active: #120800; --bg-input: #080808;
+  --border-subtle: rgba(247,243,235,.1); --border-strong: rgba(247,243,235,.2);
+  --text-primary: #f7f3eb; --text-secondary: #b8b0a5; --text-muted: #8c857a; --text-subtle: rgba(247,243,235,.42);
+  --accent: #ff8a1f; --accent-strong: #ffa33d; --accent-on: #160a00; --button-text: #120800;
+  --danger-soft: rgba(185,66,50,.24); --danger-border: rgba(185,66,50,.45); --danger-text: #ffb0a1;
+  --success-soft: rgba(74,148,92,.18); --success-border: rgba(74,148,92,.32); --success-text: #9ce5b3;
+  --info-soft: rgba(86,137,196,.16); --info-border: rgba(86,137,196,.28); --info-text: #9fc8ff;
+  --status-ok: #5fa969; --status-warning: #d99a3d; --status-warning-text: #d99a3d; --status-error: #c45a3a;
+  --shadow-popover: 0 18px 48px rgba(0,0,0,.42);
+  --page-bg: #161411;
+}
+:root {
+  --font-sans: "Geist", "SF Pro Text", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --focus-ring: var(--accent);
+  --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  --warning-border: color-mix(in srgb, var(--status-warning) 34%, transparent);
+  --danger-surface: color-mix(in srgb, #b94232 12%, transparent);
+  --scrim: color-mix(in srgb, var(--shadow-base) 40%, transparent);
+  --factory-viewbar-h: 44px; --factory-rail-w: 380px; --factory-rail-row-h: 82px;
+  --factory-rail-section-h: 32px; --factory-pacing-h: 36px; --factory-proof-chip-min-h: 58px;
+  --factory-slideover-w: 480px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--page-bg); color: var(--text-primary); font: 13px/1.4 var(--font-sans); padding: 16px; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); }
+.muted { color: var(--text-muted); }
+
+/* Page header (prototype-only controls) */
+.page-head { max-width: 1360px; margin: 0 auto 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.page-head h1 { font-size: 15px; margin: 0; font-weight: 650; }
+.page-head .sp { flex: 1; }
+.fixlist { max-width: 1360px; margin: 0 auto 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+.fixlist button { border: 1px solid var(--border-strong); background: var(--bg-panel-elevated); border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; color: var(--text-secondary); }
+.fixlist button:hover { color: var(--text-primary); border-color: var(--accent); }
+.fixlist b { color: var(--accent); font-weight: 650; margin-right: 4px; }
+
+/* Window */
+.win { max-width: 1360px; height: 860px; margin: 0 auto; background: var(--bg-app); border: 1px solid var(--border-strong); border-radius: 10px; overflow: hidden; display: grid; grid-template-rows: 38px var(--factory-viewbar-h) minmax(0,1fr); position: relative; box-shadow: var(--shadow-popover); }
+.titlebar { display: flex; align-items: center; gap: 10px; padding: 0 12px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border-subtle); }
+.lights { display: flex; gap: 6px; } .lights i { width: 11px; height: 11px; border-radius: 50%; background: var(--border-strong); display: block; }
+.brand { font-weight: 700; font-size: 14px; } .brand span { color: var(--accent); }
+.eyebrow { font-size: 10.5px; letter-spacing: .1em; font-weight: 650; color: var(--accent); }
+.titlebar .sp { flex: 1; }
+.spend { font: 11.5px var(--font-mono); color: var(--text-muted); }
+.ap-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-panel-elevated); font-weight: 600; font-size: 12px; cursor: pointer; }
+.ap-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-subtle); }
+.ap-pill[data-mode="observe"] i { background: var(--info-text); }
+.ap-pill[data-mode="semi"] i { background: var(--status-ok); }
+
+.viewbar { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); gap: 12px; align-items: center; padding: 0 12px; border-bottom: 1px solid var(--border-subtle); }
+.viewbar__right { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+.scope { display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 300px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-panel-elevated); cursor: pointer; font-weight: 600; }
+.scope .hint { font-weight: 500; color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-sidebar); }
+.seg button { height: 24px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; font-weight: 600; color: var(--text-secondary); }
+.seg button[aria-pressed="true"] { background: var(--bg-panel-elevated); color: var(--text-primary); box-shadow: 0 0 0 1px var(--border-subtle); }
+.seg .n { font-variant-numeric: tabular-nums; margin-left: 5px; color: var(--text-muted); }
+.seg button[aria-pressed="true"] .n.hot { color: var(--accent); }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--bg-panel-elevated); cursor: pointer; font-weight: 600; font-size: 12.5px; white-space: nowrap; }
+.btn:hover { background: var(--bg-panel-hover); }
+.btn--primary { background: var(--accent); border-color: var(--accent); color: var(--button-text); }
+.btn--primary:hover { background: var(--accent-strong); }
+.btn--ghost { border-color: transparent; background: transparent; color: var(--text-secondary); }
+.btn--sm { height: 22px; padding: 0 8px; font-size: 11.5px; border-radius: 6px; }
+.btn[disabled] { opacity: .5; cursor: default; }
+kbd { font: 10.5px var(--font-mono); border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 4px; color: var(--text-muted); background: var(--bg-panel); }
+.btn--primary kbd { color: inherit; border-color: color-mix(in srgb, var(--button-text) 40%, transparent); background: transparent; }
+.fresh { font-size: 12px; color: var(--text-muted); min-width: 11ch; text-align: right; }
+
+/* Split */
+.split { display: grid; grid-template-columns: var(--factory-rail-w) minmax(0,1fr); min-height: 0; }
+.rail { background: var(--bg-sidebar); border-right: 1px solid var(--border-subtle); display: grid; grid-template-rows: minmax(0,1fr) var(--factory-pacing-h); min-height: 0; }
+.rail__scroll { overflow: auto; min-height: 0; }
+.sec-head { position: sticky; top: 0; z-index: 1; height: var(--factory-rail-section-h); display: flex; align-items: center; gap: 8px; padding: 0 12px 0 14px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border-subtle); font-size: 11px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); }
+.sec-head .count { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.sec-head .sp { flex: 1; }
+.sec-head .btn { text-transform: none; letter-spacing: 0; }
+.botfilter { display: inline-flex; align-items: center; gap: 5px; text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 11.5px; cursor: pointer; color: var(--text-muted); }
+.botfilter input { margin: 0; accent-color: var(--accent); }
+.row { height: var(--factory-rail-row-h); padding: 10px 12px 0 14px; border-bottom: 1px solid var(--border-subtle); cursor: pointer; position: relative; display: grid; grid-template-rows: 36px 20px; row-gap: 6px; }
+.row:hover { background: var(--bg-panel-hover); }
+.row[aria-selected="true"] { background: var(--bg-row-active); }
+.row[aria-selected="true"]::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; background: var(--accent); border-radius: 2px; }
+.row__title { font-size: 13px; font-weight: 600; line-height: 18px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.row__title .num { font: 500 12px var(--font-mono); color: var(--text-muted); margin-right: 6px; }
+.row__title .repo { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; margin-right: 6px; color: var(--text-secondary); line-height: 15px; vertical-align: 1px; }
+.row__line { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.row__reason { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.row__age { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bot { font-size: 10.5px; color: var(--text-muted); border: 1px dashed var(--border-strong); border-radius: 999px; padding: 0 6px; line-height: 16px; white-space: nowrap; }
+.row[data-bot="true"] .row__title { color: var(--text-secondary); font-weight: 550; }
+.pill { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 999px; border: 1px solid; font-size: 11.5px; font-weight: 600; white-space: nowrap; flex: none; }
+.pill svg { width: 9px; height: 9px; }
+.pill[data-reason="blocked"] { color: var(--status-warning-text); border-color: var(--warning-border); background: var(--warning-surface); }
+.pill[data-reason="review"] { color: var(--info-text); border-color: var(--info-border); background: var(--info-soft); }
+.pill[data-reason="ready"] { color: var(--success-text); border-color: var(--success-border); background: var(--success-soft); }
+.pill[data-reason="draft"] { color: var(--text-secondary); border-color: var(--border-strong); border-style: dashed; background: transparent; }
+.quiet-toggle { width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--border-subtle); background: transparent; padding: 9px 14px; font-size: 12px; color: var(--text-muted); cursor: pointer; }
+.quiet-toggle:hover { color: var(--text-primary); }
+.pacing { display: flex; align-items: center; gap: 4px; padding: 0 12px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; }
+.pacing b { color: var(--accent); font-variant-numeric: tabular-nums; }
+.pacing .btn { height: 22px; padding: 0 6px; font-weight: 500; font-size: 11.5px; }
+
+/* Drawer */
+.drawer { min-height: 0; display: grid; grid-template-rows: auto minmax(0,1fr); }
+.dh { padding: 12px 20px 10px; border-bottom: 1px solid var(--border-subtle); }
+.dh__l1 { display: flex; gap: 10px; align-items: flex-start; }
+.prchip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 999px; font: 500 12px var(--font-mono); white-space: nowrap; flex: none; margin-top: 1px; }
+.prchip i { width: 7px; height: 7px; border-radius: 50%; background: var(--status-ok); }
+.prchip[data-ci="bad"] i { background: var(--status-error); }
+.dh__title { font-size: 16px; font-weight: 650; line-height: 22px; flex: 1; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dh__l2 { margin-top: 5px; font-size: 11.5px; color: var(--text-muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.db { overflow: auto; padding: 14px 20px 28px; display: grid; gap: 14px; align-content: start; }
+.summary { font-size: 14px; line-height: 1.45; max-width: 72ch; margin: 0; }
+.groups { display: flex; gap: 6px; flex-wrap: wrap; }
+.gchip { height: 22px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-panel-elevated); font-size: 12px; cursor: pointer; display: inline-flex; gap: 5px; align-items: center; }
+.gchip[disabled] { opacity: .55; cursor: default; }
+.gchip[aria-expanded="true"] { border-color: var(--accent); }
+.gchip .chev { font-size: 9px; color: var(--text-muted); }
+.files { border: 1px solid var(--border-subtle); border-radius: 7px; padding: 6px 10px; font: 12px/1.7 var(--font-mono); }
+.files div { display: flex; justify-content: space-between; gap: 12px; }
+.add { color: var(--success-text); } .del { color: var(--danger-text); }
+.grid4 { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; }
+.chip { min-height: var(--factory-proof-chip-min-h); border: 1px solid var(--border-subtle); border-radius: 7px; padding: 8px 10px; background: var(--bg-panel); }
+.chip__label { font-size: 10.5px; letter-spacing: .07em; text-transform: uppercase; font-weight: 650; display: flex; align-items: center; gap: 5px; color: var(--text-muted); }
+.chip__value { font-size: 12.5px; font-weight: 650; margin-top: 3px; }
+.chip__sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+.chip[data-tone="ok"] .chip__label { color: var(--success-text); }
+.chip[data-tone="info"] .chip__label { color: var(--info-text); }
+.chip[data-tone="warn"] { border-color: var(--warning-border); background: var(--warning-surface); }
+.chip[data-tone="warn"] .chip__label { color: var(--status-warning-text); }
+.chip[data-tone="bad"] { border-color: var(--danger-border); background: var(--danger-surface); }
+.chip[data-tone="bad"] .chip__label { color: var(--danger-text); }
+.glyph { font-weight: 800; font-size: 11px; width: 12px; text-align: center; }
+.card { border: 1px solid var(--border-strong); border-radius: 8px; padding: 14px 16px; display: grid; gap: 10px; background: var(--bg-panel-elevated); }
+.card__eyebrow { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; color: var(--text-muted); }
+.card__effect { font-size: 12.5px; color: var(--text-secondary); max-width: 72ch; }
+.card__acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.stop { font-size: 12px; color: var(--text-muted); }
+.done { color: var(--success-text); font-weight: 600; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border-subtle); }
+.tabs button { border: 0; background: none; padding: 8px 10px; font-weight: 600; color: var(--text-muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs button[aria-selected="true"] { color: var(--text-primary); border-bottom-color: var(--accent); }
+.tabpane { font-size: 12.5px; display: grid; gap: 8px; }
+.risk-head { display: flex; align-items: baseline; gap: 10px; }
+.risk-head b { font-size: 15px; }
+.reasons { margin: 0; padding-left: 18px; color: var(--text-secondary); display: grid; gap: 3px; }
+.kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; }
+.kv dt { color: var(--text-muted); } .kv dd { margin: 0; }
+.detail-note { font-size: 11.5px; color: var(--text-muted); }
+
+/* Popovers & slide-over */
+.scrim { position: absolute; inset: 0; background: var(--scrim); z-index: 20; }
+.pop { position: absolute; z-index: 30; background: var(--bg-panel-elevated); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-popover); }
+.scope-pop { left: 12px; top: 80px; width: 380px; max-height: 620px; display: grid; grid-template-rows: auto auto minmax(0,1fr) auto; }
+.scope-pop input[type=search] { margin: 10px; height: 30px; border: 1px solid var(--border-strong); border-radius: 6px; padding: 0 10px; background: var(--bg-input); color: var(--text-primary); font: inherit; }
+.scope-modes { padding: 0 10px 8px; }
+.scope-list { overflow: auto; border-top: 1px solid var(--border-subtle); }
+.grp { padding: 8px 14px 4px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; color: var(--text-muted); display: flex; justify-content: space-between; }
+.prow { display: flex; align-items: center; gap: 10px; padding: 6px 14px; cursor: pointer; }
+.prow:hover { background: var(--bg-panel-hover); }
+.prow input { accent-color: var(--accent); margin: 0; }
+.prow .nm { flex: 1; font-weight: 550; }
+.prow .meta { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.prow[data-disabled="true"] { opacity: .55; cursor: default; }
+.pop-foot { border-top: 1px solid var(--border-subtle); padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--text-muted); }
+.drafts-pop { left: 12px; bottom: 44px; width: 356px; padding: 6px 0; }
+.drafts-pop .prow { align-items: flex-start; }
+.so { position: absolute; z-index: 30; top: 0; right: 0; bottom: 0; width: var(--factory-slideover-w); max-width: 100%; background: var(--bg-panel-elevated); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-popover); display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+.so__head { padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; gap: 10px; }
+.so__head h2 { font-size: 15px; margin: 0; flex: 1; }
+.so__body { overflow: auto; padding: 16px 18px; display: grid; gap: 18px; align-content: start; }
+.so__foot { border-top: 1px solid var(--border-subtle); padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+.field { display: grid; gap: 6px; }
+.field > label, .field > .lbl { font-weight: 650; font-size: 12.5px; }
+.field .help { font-size: 12px; color: var(--text-muted); }
+select { height: 30px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-input); color: var(--text-primary); font: inherit; padding: 0 8px; }
+.seg--wide { display: grid; grid-template-columns: repeat(3, 1fr); }
+.seg--wide button { height: 28px; }
+.toggle { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.switch { flex: none; width: 30px; height: 18px; border-radius: 999px; background: var(--border-strong); position: relative; border: 0; cursor: pointer; margin-top: 1px; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--bg-panel-elevated); transition: left .12s; }
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"]::after { left: 14px; }
+.saved { color: var(--success-text); font-weight: 600; }
+.sheet { position: absolute; z-index: 30; left: 50%; top: 90px; transform: translateX(-50%); width: 640px; max-width: calc(100% - 32px); }
+.sheet__body { padding: 16px 18px; display: grid; gap: 8px; }
+.mrow { display: flex; gap: 10px; align-items: center; border: 1px solid var(--border-subtle); border-radius: 7px; padding: 8px 10px; }
+.mrow .t { flex: 1; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Backlog */
+.backlog { overflow: auto; padding: 16px 20px; display: grid; gap: 16px; align-content: start; }
+.loop { border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-panel-elevated); }
+.loop__head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border-subtle); }
+.loop__head h3 { margin: 0; font-size: 13.5px; }
+.loop__head .sp { flex: 1; }
+.stepper { display: inline-flex; align-items: center; border: 1px solid var(--border-strong); border-radius: 6px; }
+.stepper button { width: 24px; height: 26px; border: 0; background: transparent; cursor: pointer; }
+.stepper span { min-width: 2ch; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+.pipe { display: grid; }
+.pipe__row { display: grid; grid-template-columns: 82px minmax(0,1fr) auto; gap: 12px; align-items: center; padding: 9px 14px; border-bottom: 1px solid var(--border-subtle); }
+.pipe__row:last-child { border-bottom: 0; }
+.pipe__row .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty-note { padding: 12px 14px; color: var(--text-muted); font-size: 12.5px; }
+.brow { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px; align-items: center; padding: 10px 14px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel); }
+.brow .meta { font-size: 11.5px; color: var(--text-muted); display: flex; gap: 8px; flex-wrap: wrap; }
+.brow .t { font-weight: 600; margin: 2px 0; }
+.ok-t { color: var(--success-text); } .warn-t { color: var(--status-warning-text); }
+.board-note { padding: 40px; color: var(--text-muted); }
+
+@media (max-width: 900px) {
+  .win { height: auto; min-height: 860px; }
+  .split { grid-template-columns: 1fr; grid-template-rows: 420px minmax(0,1fr); }
+  .grid4 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .fresh, .spend { display: none; }
+  .viewbar { grid-template-columns: auto 1fr auto; }
+}
+@media (max-width: 560px) {
+  body { padding: 16px; }
+  .viewbar { grid-template-columns: 1fr; height: auto; padding: 6px 12px; gap: 6px; }
+  .win { grid-template-rows: 38px auto minmax(0,1fr); }
+  .grid4 { grid-template-columns: 1fr; }
+  .scope-pop { width: calc(100% - 24px); }
+  .seg button { padding: 0 8px; }
+}
+</style>
+</head>
+<body>
+<div class="page-head">
+  <h1>Factory v3.1 · real-data fixes</h1>
+  <span class="muted">Live profile <span class="mono">PwrAgnt</span>, 5 Dec 2026. Click a fix to jump to it.</span>
+  <span class="sp"></span>
+  <div class="seg" role="group" aria-label="Theme">
+    <button data-act="theme" data-v="light">Light</button>
+    <button data-act="theme" data-v="dark">Dark</button>
+  </div>
+</div>
+<div class="fixlist" id="fixlist"></div>
+<div class="win" id="app"></div>
+
+<script>
+(() => {
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+/* ---------------- Data: modeled on the 5 Dec live audit ---------------- */
+const PROJECTS = [
+  { key: "PwrAgnt", gh: "pwrdrvr/PwrAgent", tracked: true, prs: 22 },
+  { key: "mathathon", gh: "huntharo/mathathon", tracked: true, prs: 0 },
+  { key: "PwrSnap", gh: "pwrdrvr/PwrSnap", tracked: false, prs: 3 },
+  { key: "PwrGit", gh: "pwrdrvr/PwrGit", tracked: false, prs: 5 },
+  { key: "PwrSuiteLab", gh: "pwrdrvr/PwrSuiteLab", tracked: false, prs: 1 },
+  { key: "PwrDisk", gh: "pwrdrvr/PwrDisk", tracked: false, prs: 2 },
+  { key: "disktree", gh: "huntharo/disktree", tracked: false, prs: 0 },
+  { key: "docs.pwragent.ai", gh: "pwrdrvr/docs.pwragent.ai", tracked: false, prs: 1 },
+  { key: "pwragent-site", gh: "pwrdrvr/pwragent-site", tracked: false, prs: 0 },
+  { key: "codex-fork", gh: "huntharo/codex", tracked: false, prs: 0 },
+  { key: "tart-images", gh: "pwrdrvr/tart-images", tracked: false, prs: 0 },
+  { key: "dotfiles", gh: "huntharo/dotfiles", tracked: false, prs: 0 },
+  { key: "scratch", gh: null, tracked: false, prs: 0, why: "No GitHub remote" },
+  { key: "Movies/PwrSnap", gh: null, tracked: false, prs: 0, why: "Not a Git repository" },
+];
+
+const F = (path, a, d) => ({ path, a, d });
+const PRS = [
+  { n: 1700, repo: "PwrAgnt", title: "docs: add agent tool-use eval architecture notes", age: "Nov 1", ageH: 820, bot: false,
+    section: "ready", route: "low", pill: "Low-risk", reason: "CI green · docs only, 3 files", head: "e5919c9", branch: "docs/tool-use-eval",
+    summary: "Adds architecture notes for agent tool-use evaluation. Documentation only; nothing at runtime changes.",
+    files: { docs: [F("docs/agent-tool-use-eval.md", 212, 0), F("docs/ARCHITECTURE.md", 24, 4), F("docs/README.md", 12, 2)] },
+    ci: ["ok", "34/34 passed", "at e5919c9"], review: ["ok", "Low-risk fast path", "Docs only · review not required"],
+    blast: ["ok", "3 files (+248 −6)", "docs"], risk: ["ok", "Clean revert", "No runtime effect"],
+    reasons: ["Only Markdown under docs/ changes", "All 34 checks passed at this head"], thread: null },
+  { n: 5084, repo: "PwrAgnt", title: "fix(factory): keep Queue order stable when CI refreshes mid-triage", age: "1h", ageH: 1, bot: false,
+    section: "ready", route: "approved", pill: "Approved", reason: "CI green · @jlee approved head", head: "7c41d0e", branch: "fix/queue-order",
+    summary: "Rows above the selected row no longer jump when a background refresh lands. Selection stays put during j/k triage.",
+    files: { logic: [F("apps/desktop/src/renderer/src/factory/FactoryQueueView.tsx", 41, 18), F("packages/shared/src/factory-queue/sort.ts", 22, 3)], tests: [F("packages/shared/src/factory-queue/sort.test.ts", 25, 0)] },
+    ci: ["ok", "41/41 passed", "at 7c41d0e"], review: ["ok", "Approved on GitHub", "@jlee · exact head"],
+    blast: ["ok", "3 files (+88 −21)", "desktop/renderer, shared"], risk: ["ok", "Clean revert", "Renderer and pure helper only"],
+    reasons: ["Renderer and a pure sort helper; no persisted state", "Approval is on the current head"], thread: "Queue order stability" },
+  { n: 5085, repo: "PwrAgnt", title: "feat(factory): route low-risk and approved PRs into Ready to land", age: "35m", ageH: 0.6, bot: false,
+    section: "ready", route: "reviewed", pill: "Reviewed", reason: "CI green · managed review, 0 open findings", head: "b82f0aa", branch: "feat/risk-routing",
+    summary: "Ready to land now accepts three routes: GitHub approval, a managed review on the head, or the low-risk fast path for docs/tests-only PRs.",
+    files: { logic: [F("packages/owner-core/src/factory/route-ready.ts", 96, 12), F("apps/desktop/src/main/factory/queue-snapshot.ts", 18, 7)], tests: [F("packages/owner-core/src/factory/route-ready.property.test.ts", 140, 0)], config: [F("apps/desktop/src/main/config/factory-defaults.ts", 9, 1)] },
+    ci: ["ok", "52/52 passed", "at b82f0aa"], review: ["ok", "Reviewed · exact head", "Managed review · 0 open findings"],
+    blast: ["ok", "4 files (+263 −20)", "owner-core, desktop/main"], risk: ["ok", "Clean revert", "New default is local-only"],
+    reasons: ["Routing is a pure function with a property test", "Default flips only in the local profile"], thread: "Factory v3.1 routing" },
+  { n: 5083, repo: "PwrAgnt", title: "fix(desktop): run Archive Settled in Thread Maintenance before the stale scan", age: "5m", ageH: 0.1, bot: false,
+    section: "needs", kind: "blocked", pill: "Blocked", reason: "CI failed · desktop-unit", head: "a3e1b40", branch: "fix/archive-settled-order",
+    summary: "Settled threads are archived before the stale-thread scan runs, so they stop showing up as stale to-dos.",
+    files: { logic: [F("apps/desktop/src/main/thread-maintenance/run.ts", 58, 22), F("apps/desktop/src/main/thread-maintenance/archive-settled.ts", 31, 9)], tests: [F("apps/desktop/src/main/thread-maintenance/archive-settled.test.ts", 43, 9)] },
+    ci: ["bad", "1 failed · desktop-unit", "archive-settled.test.ts"], review: ["info", "Needs review", "Waits for green CI"],
+    blast: ["ok", "3 files (+132 −40)", "desktop/main"], risk: ["ok", "Clean revert", "No migrations or deps"],
+    reasons: ["Main-process ordering change; no schema or dependency change", "One unit test fails at this head"], thread: "Archive settled sweep",
+    primary: "Send failing log to thread", effect: "Sends the desktop-unit failure to thread “Archive settled sweep”. It pushes a fix; the row comes back when CI is green." },
+  { n: 5087, repo: "PwrAgnt", title: "feat(desktop): Factory scope picker lists untracked sidebar repos", age: "20m", ageH: 0.3, bot: false, draft: true,
+    section: "needs", kind: "review", pill: "Draft ready", pillKind: "draft", reason: "CI green · agent finished 20m ago", head: "51d2e9c", branch: "feat/scope-picker",
+    summary: "The scope picker lists every GitHub repo in the sidebar, tracked or not, with a one-click checkbox to track it.",
+    files: { logic: [F("apps/desktop/src/renderer/src/factory/FactoryScopeMenu.tsx", 120, 34)], tests: [F("apps/desktop/src/renderer/src/factory/FactoryScopeMenu.test.tsx", 66, 0)] },
+    ci: ["ok", "34/34 passed", "at 51d2e9c"], review: ["info", "Needs review", "No managed review on 51d2e9c"],
+    blast: ["ok", "2 files (+186 −34)", "desktop/renderer"], risk: ["ok", "Clean revert", "UI only"],
+    reasons: ["Renderer-only change", "Draft finished by its owning thread 20m ago"], thread: "Scope picker honesty",
+    primary: "Mark ready & start review", effect: "Marks #5087 ready for review on GitHub and starts a managed review on 51d2e9c." },
+  { n: 5082, repo: "PwrAgnt", title: "feat(messaging): unfurl Factory items in Slack threads", age: "2h", ageH: 2, bot: false,
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · no review on 9a1c3e2", head: "9a1c3e2", branch: "feat/slack-unfurl",
+    summary: "Slack messages that link a Factory item show its proof summary inline.",
+    files: { logic: [F("packages/messaging/providers/slack/src/unfurl.ts", 88, 6)], tests: [F("packages/messaging/providers/slack/src/unfurl.test.ts", 54, 0)], docs: [F("docs/messaging-platform-integration.md", 10, 0)] },
+    ci: ["ok", "34/34 passed", "at 9a1c3e2"], review: ["info", "Needs review", "No managed review on 9a1c3e2"],
+    blast: ["ok", "3 files (+152 −6)", "messaging/slack"], risk: ["ok", "Clean revert", "Provider-local"],
+    reasons: ["Contained to the Slack provider", "Tests added for the unfurl payload"], thread: null,
+    primary: "Start managed review", effect: "Starts a managed review on 9a1c3e2. Results land in this card; nothing merges." },
+  { n: 4255, repo: "PwrAgnt", title: "chore(deps): bump mermaid from 11.17.2 to 12.3.0", age: "4d", ageH: 96, bot: "dependabot",
+    section: "needs", kind: "blocked", pill: "Blocked", reason: "CI failed · Lint", head: "4ea67c7", branch: "dependabot/npm_and_yarn/mermaid-12.3.0",
+    summary: "Bumps mermaid from 11.17.2 to 12.3.0, a major version. Release notes come from mermaid’s releases.",
+    files: { config: [F("apps/desktop/package.json", 1, 1), F("pnpm-lock.yaml", 59, 33)] },
+    ci: ["bad", "1 failed · Lint", "at 4ea67c7"], review: ["info", "Needs review", "No managed review on 4ea67c7"],
+    blast: ["warn", "2 files (+60 −34)", "Deps / Config · runtime dep"], risk: ["warn", "Careful · Deps", "Major bump; revert restores the lockfile"],
+    reasons: ["Major version bump of a runtime dependency (mermaid 11 → 12)", "Lint fails at this head", "Lockfile rewrites 92 lines"], thread: null,
+    primary: "Start thread to fix Lint", effect: "Starts a thread in a new worktree with the Lint log attached.", stopLine: "New worktree · PwrAgnt · Stops at Human Review" },
+  { n: 4261, repo: "PwrAgnt", title: "chore(deps-dev): bump vite from 6.2.1 to 6.3.4", age: "6d", ageH: 144, bot: "dependabot",
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · dev dependency", head: "0c9d2f1", branch: "dependabot/npm_and_yarn/vite-6.3.4",
+    summary: "Bumps vite from 6.2.1 to 6.3.4, a minor dev-dependency update.",
+    files: { config: [F("package.json", 1, 1), F("pnpm-lock.yaml", 14, 14)] },
+    ci: ["ok", "34/34 passed", "at 0c9d2f1"], review: ["info", "Needs review", "Dev deps are not on the fast path"],
+    blast: ["ok", "2 files (+15 −15)", "Deps / Config · dev only"], risk: ["ok", "Low · Deps", "Dev-only; lockfile revert"],
+    reasons: ["Minor bump of a dev dependency", "All checks passed"], thread: null,
+    primary: "Start managed review", effect: "Starts a managed review on 0c9d2f1. Nothing merges." },
+  { n: 3014, repo: "PwrAgnt", title: "feat(desktop): setting to block messaging replies while a turn is running", age: "Nov 17", ageH: 430, bot: false, quiet: true,
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · no review on 8c14533", head: "8c14533", branch: "feat/block-replies",
+    summary: "Adds a setting that holds messaging replies until the running turn finishes.",
+    files: { logic: [F("apps/desktop/src/main/messaging/reply-gate.ts", 64, 8)], tests: [F("apps/desktop/src/main/messaging/reply-gate.test.ts", 40, 0)] },
+    ci: ["ok", "30/30 passed", "at 8c14533 (18d old)"], review: ["info", "Needs review", "No managed review on 8c14533"],
+    blast: ["ok", "2 files (+104 −8)", "desktop/main"], risk: ["ok", "Clean revert", "Setting defaults off"],
+    reasons: ["Off by default", "Head is 18 days old; rebase before review"], thread: null,
+    primary: "Start managed review", effect: "Starts a managed review on 8c14533." },
+  { n: 3877, repo: "PwrAgnt", title: "refactor(desktop): enforce agent-message boundaries in renderer imports", age: "Nov 17", ageH: 430, bot: false, quiet: true,
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · no review on 4c0b28a", head: "4c0b28a", branch: "refactor/msg-boundary" },
+  { n: 4199, repo: "PwrAgnt", title: "feat(messaging): define Agent invocation contract for providers", age: "Nov 22", ageH: 310, bot: false, quiet: true,
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · no review on 407334a", head: "407334a", branch: "feat/agent-invocation" },
+  { n: 212, repo: "PwrSnap", title: "fix(capture): keep sizzle timeline scroll position on window resize", age: "3h", ageH: 3, bot: false,
+    section: "needs", kind: "review", pill: "Needs review", reason: "CI green · no review on 6f2a9e0", head: "6f2a9e0", branch: "fix/timeline-scroll" },
+];
+const DRAFTS = [
+  { n: 2791, title: "feat(desktop): prototype pushed WebP previews", age: "Oct 27" },
+  { n: 2935, title: "feat(desktop): review MCP gateway approvals", age: "Nov 7" },
+  { n: 4198, title: "feat(agent-core): define versioned Agent manifest", age: "Nov 22" },
+  { n: 4202, title: "feat(agent-core): block unsupported Agent capabilities", age: "Nov 22" },
+];
+const BACKLOG = [
+  { src: "linear", id: "PWR-322", title: "Hide bots filter persists per project", repo: "PwrAgnt", age: "1d", dep: null },
+  { src: "todo", id: "To-do · M5-Max", title: "Alert when Semi-auto spend reaches 80% of the daily budget", repo: "PwrAgnt", age: "3h", dep: null },
+  { src: "github", id: "Issue #455", title: "Group Dependabot PRs into one Factory row per ecosystem", repo: "PwrAgnt", age: "2d", dep: 5085 },
+  { src: "linear", id: "PWR-325", title: "Export factory.toml from local profile settings", repo: "PwrAgnt", age: "5h", dep: null },
+  { src: "todo", id: "To-do · this Mac", title: "Re-run Factory live audit on the dev profile after v3.1", repo: "PwrAgnt", age: "40m", dep: null },
+];
+const PIPELINE = [
+  { id: "PWR-311", title: "Risk routing for Ready to land", state: "In review", pr: 5085, thread: "Factory v3.1 routing" },
+  { id: "PWR-318", title: "Scope picker lists untracked sidebar repos", state: "Draft ready", pr: 5087, thread: "Scope picker honesty" },
+];
+const FIXES = [
+  ["Risk routing", { view: "queue", sel: 1700 }],
+  ["Humans above bots", { view: "queue", sel: 5083 }],
+  ["Stale drafts out", { view: "queue", pop: "drafts" }],
+  ["CI ✕ + Deps / Config", { view: "queue", sel: 4255, open: "config" }],
+  ["One risk story", { view: "queue", sel: 4255 }],
+  ["2-line titles · no dead buttons", { view: "queue", sel: 5082 }],
+  ["Honest scope", { view: "queue", pop: "scope" }],
+  ["Local Semi-auto", { view: "queue", pop: "autopilot" }],
+  ["Backlog + Delivery loop", { view: "backlog" }],
+];
+
+/* ---------------- State ---------------- */
+const S = {
+  view: "queue", sel: 4255, pop: null, tab: "overview", openGroup: null,
+  hideBots: false, showQuiet: false, done: {},
+  scope: new Set(["PwrAgnt", "mathathon"]), scopeFilter: "",
+  autopilot: { PwrAgnt: { mode: "off", policy: "risky", fast: true, backend: "codex" }, mathathon: { mode: "off", policy: "risky", fast: true, backend: "codex" } },
+  apProject: null, savedAt: null,
+  loop: { team: "PWR", enrolled: true, wip: 2 }, blFilter: "all", dispatched: {},
+};
+const tracked = () => PROJECTS.filter((p) => p.tracked);
+const apFor = (k) => S.autopilot[k] || (S.autopilot[k] = { mode: "off", policy: "risky", fast: true, backend: "codex" });
+
+/* Routing: GitHub approval, managed review on head, or low-risk fast path. */
+function routed(pr) {
+  if (pr.route === "low" && !apFor(pr.repo).fast) {
+    return { ...pr, section: "needs", kind: "review", pill: "Needs review", reason: "CI green · fast path off", review: ["info", "Needs review", "Low-risk fast path is off"] };
+  }
+  return pr;
+}
+function visiblePRs() {
+  return PRS.filter((p) => S.scope.has(p.repo)).map(routed);
+}
+const rank = { blocked: 0, review: 1 };
+function sortNeeds(a, b) {
+  // humans/agents before bots, then reason, then freshest activity
+  return (!!a.bot - !!b.bot) || (rank[a.kind] - rank[b.kind]) || (a.ageH - b.ageH);
+}
+const multiRepo = () => new Set(visiblePRs().map((p) => p.repo)).size > 1;
+
+/* ---------------- Render pieces ---------------- */
+const GLYPH = {
+  blocked: '<svg viewBox="0 0 10 10"><rect x="1" y="4" width="8" height="2" fill="currentColor"/></svg>',
+  review: '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+  ready: '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.4" fill="currentColor"/></svg>',
+  draft: '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 1.6"/></svg>',
+};
+function pill(p) {
+  const k = p.section === "ready" ? "ready" : (p.pillKind || p.kind);
+  return `<span class="pill" data-reason="${k}">${GLYPH[k]}${esc(p.pill)}</span>`;
+}
+function row(p) {
+  const d = S.done[p.n];
+  const repo = multiRepo() ? `<span class="repo">${esc(p.repo)}</span>` : "";
+  return `<div class="row" role="option" tabindex="${S.sel === p.n ? 0 : -1}" aria-selected="${S.sel === p.n}" data-act="sel" data-n="${p.n}" data-bot="${!!p.bot}">
+    <div class="row__title" style="${d ? "text-decoration:line-through;color:var(--text-muted)" : ""}">${repo}<span class="num">#${p.n}</span>${esc(p.title)}</div>
+    <div class="row__line">${d ? `<span class="done">✓ ${esc(d)}</span><span class="sp" style="flex:1"></span>` : `${pill(p)}<span class="row__reason">${esc(p.reason)}</span>`}
+      ${p.bot ? `<span class="bot" title="Opened by ${esc(p.bot)}">bot</span>` : ""}<span class="row__age">${esc(p.age)}</span></div>
+  </div>`;
+}
+function rail() {
+  const prs = visiblePRs();
+  const ready = prs.filter((p) => p.section === "ready").sort((a, b) => b.ageH - a.ageH);
+  const needsAll = prs.filter((p) => p.section === "needs");
+  const bots = needsAll.filter((p) => p.bot && !p.quiet);
+  const active = needsAll.filter((p) => !p.quiet && !(S.hideBots && p.bot)).sort(sortNeeds);
+  const quiet = needsAll.filter((p) => p.quiet);
+  const openReady = ready.filter((p) => !S.done[p.n]).length;
+  return `<aside class="rail"><div class="rail__scroll" role="listbox" aria-label="Decision queue">
+    <div class="sec-head">Ready to land <span class="count">${ready.length}</span><span class="sp"></span>
+      ${openReady >= 2 ? `<button class="btn btn--primary btn--sm" data-act="pop" data-v="merge">Merge all ready (${openReady})</button>` : ""}</div>
+    ${ready.map(row).join("") || `<div class="empty-note">Nothing has a green route yet.</div>`}
+    <div class="sec-head">Needs you <span class="count">${active.length}</span><span class="sp"></span>
+      ${bots.length ? `<label class="botfilter"><input type="checkbox" data-act="hidebots" ${S.hideBots ? "checked" : ""}>Hide bots (${bots.length})</label>` : ""}</div>
+    ${active.map(row).join("")}
+    ${quiet.length ? `<button class="quiet-toggle" data-act="quiet" aria-expanded="${S.showQuiet}">${S.showQuiet ? "▾" : "▸"} Quiet 10d+ · ${quiet.length} with no activity</button>${S.showQuiet ? quiet.map(row).join("") : ""}` : ""}
+  </div>
+  <div class="pacing" data-testid="factory-pacing"><b>${active.length}</b>&nbsp;waiting on you ·
+    <button class="btn btn--ghost" data-act="nop">2 active in background</button>·
+    <button class="btn btn--ghost" data-act="pop" data-v="drafts">Drafts (${DRAFTS.length})</button></div>
+  </aside>`;
+}
+const GROUPS = [["logic", "Logic"], ["tests", "Tests"], ["docs", "Docs"], ["config", "Deps / Config"]];
+function chip(label, icon, t) {
+  if (!t) return `<div class="chip"><div class="chip__label">${label}</div><div class="chip__value">—</div></div>`;
+  return `<div class="chip" data-tone="${t[0]}"><div class="chip__label">${icon(t[0])}${label}</div><div class="chip__value">${esc(t[1])}</div><div class="chip__sub">${esc(t[2])}</div></div>`;
+}
+const ciIcon = (tone) => `<span class="glyph" aria-hidden="true">${tone === "ok" ? "✓" : tone === "bad" ? "✕" : "◌"}</span>`;
+const plainIcon = (tone) => `<span class="glyph" aria-hidden="true">${tone === "warn" ? "!" : tone === "bad" ? "✕" : "·"}</span>`;
+function drawer() {
+  const p = visiblePRs().find((x) => x.n === S.sel) || visiblePRs()[0];
+  if (!p) return `<section class="drawer"><div class="board-note">When something needs you, its proof and the one decision appear here.</div></section>`;
+  const files = p.files || {};
+  const ready = p.section === "ready";
+  const d = S.done[p.n];
+  const primary = ready ? "Merge into main" : (p.primary || "Start managed review");
+  const effect = ready ? `Squash-merges #${p.n} into main. Route: ${p.pill === "Low-risk" ? "low-risk fast path (docs only, CI green)" : p.pill === "Approved" ? "GitHub approval on the head, CI green" : "managed review on the head, CI green"}.` : (p.effect || `Starts a managed review on ${p.head}.`);
+  const ap = apFor(p.repo);
+  return `<section class="drawer" data-testid="factory-decision-drawer">
+  <header class="dh"><div class="dh__l1"><span class="prchip" data-ci="${p.ci && p.ci[0] === "bad" ? "bad" : "ok"}"><i></i>#${p.n}</span><div class="dh__title">${esc(p.title)}</div>
+    <button class="btn btn--ghost btn--sm" title="Copy link (c)">⧉</button><button class="btn btn--ghost btn--sm" title="Open on GitHub (g)">↗</button></div>
+    <div class="dh__l2">${multiRepo() ? `<span class="bot" style="border-style:solid">${esc(p.repo)}</span>` : ""}<span class="mono">${esc(PROJECTS.find((x) => x.key === p.repo).gh)}</span><span class="mono">${esc(p.branch)} → main</span><span class="mono">@ ${esc(p.head)}</span>${p.bot ? `<span class="bot">bot · ${esc(p.bot)}</span>` : ""}</div></header>
+  <div class="db">
+    <div data-testid="factory-proof-strip" style="display:grid;gap:10px">
+      <p class="summary">${esc(p.summary || "Summary derives from the PR body and changed paths.")}</p>
+      <div class="groups">${GROUPS.map(([k, l]) => { const n = (files[k] || []).length; return `<button class="gchip" data-act="group" data-v="${k}" ${n ? "" : "disabled"} aria-expanded="${S.openGroup === k}"><span class="chev">${S.openGroup === k ? "▾" : "▸"}</span>${l} ${n}</button>`; }).join("")}</div>
+      ${S.openGroup && files[S.openGroup] ? `<div class="files">${files[S.openGroup].map((f) => `<div><span>${esc(f.path)}</span><span><span class="add">+${f.a}</span> <span class="del">−${f.d}</span></span></div>`).join("")}</div>` : ""}
+      <div class="grid4">${chip("CI", ciIcon, p.ci)}${chip("Review", plainIcon, p.review)}${chip("Blast radius", plainIcon, p.blast)}${chip("Rollback &amp; risk", plainIcon, p.risk)}</div>
+    </div>
+    <div class="card" data-testid="factory-decision-card">
+      ${p.thread ? `<div class="card__eyebrow">Owning thread · ${esc(p.thread)}</div>` : `<div class="card__eyebrow">${ready ? "Ready to land" : "No owning thread"}</div>`}
+      ${d ? `<div class="done">✓ ${esc(d)}</div>` : `<div class="card__effect" data-testid="factory-decision-effect">${esc(effect)}</div>
+      ${p.stopLine ? `<div class="stop">↪ ${esc(p.stopLine)}</div>` : ""}
+      <div class="card__acts"><button class="btn btn--primary" data-act="primary" data-n="${p.n}" data-testid="factory-decision-primary">${esc(primary)} <kbd>${ready ? "m" : "⏎"}</kbd></button>
+        ${p.thread ? `<button class="btn">Open thread <kbd>o</kbd></button>` : ""}
+        <button class="btn" data-act="snooze" data-n="${p.n}">Snooze <kbd>s</kbd></button>
+        ${p.bot && !ready ? `<button class="btn btn--ghost">Close PR</button>` : ""}</div>`}
+      ${ap.mode === "off" && !ready ? `<div class="stop">Autopilot is off for ${esc(p.repo)}. <button class="btn btn--ghost btn--sm" data-act="pop" data-v="autopilot">Set up Semi-auto</button></div>` : ""}
+    </div>
+    <div class="tabs" role="tablist">${[["overview", "Overview"], ["evidence", "Evidence & CI"], ["timeline", "Timeline & Threads"]].map(([k, l]) => `<button role="tab" data-act="tab" data-v="${k}" aria-selected="${S.tab === k}">${l}${k === "evidence" && p.ci && p.ci[0] === "bad" ? ' <span class="bot" style="border-style:solid;color:var(--danger-text)">1</span>' : ""}</button>`).join("")}</div>
+    <div class="tabpane">${tabBody(p)}</div>
+  </div></section>`;
+}
+function tabBody(p) {
+  if (S.tab === "evidence") {
+    return `<div><b>Checks at <span class="mono">${esc(p.head)}</span></b> <span class="muted">· GitHub evidence observed 5 min ago</span></div>
+      <dl class="kv"><dt>CI</dt><dd>${p.ci ? `${ciIcon(p.ci[0])} ${esc(p.ci[1])}` : "—"}</dd><dt>Review</dt><dd>${p.review ? esc(p.review[1] + " · " + p.review[2]) : "—"}</dd>
+      <dt>Route</dt><dd>${p.section === "ready" ? esc(p.pill + " · CI green") : "Not routed: " + esc(p.reason)}</dd></dl>
+      <div class="detail-note">Model landing score ${p.n === 4255 ? "2.27–2.80" : "0.40–0.62"} of 3 (raw evidence; the Rollback &amp; risk tile is the decision surface).</div>`;
+  }
+  if (S.tab === "timeline") {
+    return p.thread ? `<div>Thread <b>${esc(p.thread)}</b> · last turn ${esc(p.age)} ago · <span class="muted">idle</span></div>` : `<div class="muted">No PwrAgent thread has touched this PR.</div>`;
+  }
+  const r = p.risk || ["ok", "Clean revert", ""];
+  const word = r[0] === "ok" ? "Low" : r[0] === "warn" ? "Careful" : "High";
+  return `<div class="risk-head"><span class="card__eyebrow">Landing risk</span><b>${word}</b><span class="muted">${esc(r[1])}</span></div>
+    <ul class="reasons">${(p.reasons || ["Reasons appear once evidence for this head is collected."]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+}
+function scopeLabel() {
+  const t = tracked().map((p) => p.key);
+  const sel = [...S.scope];
+  const untracked = PROJECTS.filter((p) => !p.tracked && p.gh).length;
+  const name = sel.length === t.length ? `All tracked · ${t.length}` : sel.length === 1 ? sel[0] : `${sel.length} of ${t.length} tracked`;
+  return `${esc(name)} <span class="hint">+${untracked} untracked</span>`;
+}
+function scopePop() {
+  const f = S.scopeFilter.toLowerCase();
+  const match = (p) => !f || p.key.toLowerCase().includes(f) || (p.gh || "").toLowerCase().includes(f);
+  const t = tracked().filter(match), u = PROJECTS.filter((p) => !p.tracked && p.gh && match(p)), x = PROJECTS.filter((p) => !p.gh && match(p));
+  const allOn = tracked().every((p) => S.scope.has(p.key));
+  return `<div class="pop scope-pop" role="dialog" aria-label="Projects in Factory" data-testid="factory-scope-menu">
+    <input type="search" placeholder="Filter projects…" value="${esc(S.scopeFilter)}" data-act="scopefilter" aria-label="Filter projects">
+    <div class="scope-modes"><label class="prow" style="padding:4px 4px"><input type="checkbox" data-act="scopeall" ${allOn ? "checked" : ""}><span class="nm">Show all tracked projects</span><span class="meta">${tracked().reduce((s, p) => s + p.prs, 0)} PRs</span></label></div>
+    <div class="scope-list">
+      <div class="grp"><span>Tracked · ${tracked().length}</span><span>shown in Queue</span></div>
+      ${t.map((p) => `<label class="prow"><input type="checkbox" data-act="scopeone" data-v="${esc(p.key)}" ${S.scope.has(p.key) ? "checked" : ""}><span class="nm">${esc(p.key)}</span><span class="meta">${p.prs} PRs</span></label>`).join("")}
+      <div class="grp"><span>In sidebar · not tracked · ${u.length}</span><span>check to track</span></div>
+      ${u.map((p) => `<label class="prow"><input type="checkbox" data-act="track" data-v="${esc(p.key)}"><span class="nm">${esc(p.key)}</span><span class="meta mono">${esc(p.gh)}</span><span class="meta">${p.prs} PRs</span></label>`).join("")}
+      ${x.length ? `<div class="grp"><span>Can't track · ${x.length}</span></div>${x.map((p) => `<div class="prow" data-disabled="true"><input type="checkbox" disabled><span class="nm">${esc(p.key)}</span><span class="meta">${esc(p.why)}</span></div>`).join("")}` : ""}
+    </div>
+    <div class="pop-foot"><span>Tracking saves to this profile.</span><button class="btn btn--ghost btn--sm">Add project…</button></div>
+  </div>`;
+}
+function draftsPop() {
+  return `<div class="pop drafts-pop" role="dialog" aria-label="Drafts"><div class="grp"><span>Drafts with no active thread</span><span>${DRAFTS.length}</span></div>
+    ${DRAFTS.map((d) => `<div class="prow"><span class="nm"><span class="mono muted">#${d.n}</span> ${esc(d.title)}<br><span class="meta">Draft · no thread · last push ${esc(d.age)}</span></span><button class="btn btn--sm">Adopt</button></div>`).join("")}
+    <div class="pop-foot"><span>A draft enters Needs you only when its thread finished in the last 72h.</span></div></div>`;
+}
+function autopilotPop() {
+  const k = S.apProject || (visiblePRs().find((x) => x.n === S.sel) || {}).repo || "PwrAgnt";
+  const a = apFor(k);
+  const modes = [["off", "Off"], ["observe", "Observe"], ["semi", "Semi-auto"]];
+  const help = { off: "Factory only shows proof. Nothing runs without you.", observe: "Agents propose fixes and reviews in the Observe ledger. Nothing is pushed.", semi: "Agents fix CI, start reviews and push to their own branches. Merging always stays with you." }[a.mode];
+  const sw = (key, on, title, sub) => `<div class="toggle" data-act="apset" data-k="${key}" data-v="${!on}"><button class="switch" role="switch" aria-checked="${on}" aria-label="${esc(title)}"></button><div><div style="font-weight:600">${title}</div><div class="help">${sub}</div></div></div>`;
+  return `<div class="scrim" data-act="close"></div><aside class="so" role="dialog" aria-label="Autopilot" data-testid="factory-policy-slideover">
+    <div class="so__head"><h2>Autopilot</h2><button class="btn btn--ghost btn--sm" data-act="close" aria-label="Close">✕</button></div>
+    <div class="so__body">
+      <div class="field"><label for="approj">Project</label><select id="approj" data-act="approj">${tracked().map((p) => `<option ${p.key === k ? "selected" : ""}>${esc(p.key)}</option>`).join("")}</select>
+        <div class="help">Defaults to the selected PR’s project (#${S.sel}).</div></div>
+      <div class="field"><span class="lbl">Mode</span><div class="seg seg--wide" role="radiogroup">${modes.map(([v, l]) => `<button role="radio" aria-pressed="${a.mode === v}" aria-checked="${a.mode === v}" data-act="apset" data-k="mode" data-v="${v}">${l}</button>`).join("")}</div><div class="help">${help}</div></div>
+      <div class="field"><label for="appol">Review policy</label><select id="appol" data-act="apsel" data-k="policy">
+        ${[["every", "Managed review on every PR"], ["risky", "Managed review unless low-risk"], ["github", "GitHub approval only"]].map(([v, l]) => `<option value="${v}" ${a.policy === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      ${sw("fast", a.fast, "Low-risk fast path", "Docs- or tests-only PRs with green CI go straight to Ready to land.")}
+      <div class="field"><label for="apbe">Backend</label><select id="apbe" data-act="apsel" data-k="backend">
+        ${[["codex", "Codex · this Mac"], ["claude", "Claude Code · this Mac"], ["outpost", "Codex · Outpost (docker-1)"]].map(([v, l]) => `<option value="${v}" ${a.backend === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      ${a.mode !== "off" ? `<div class="field"><span class="lbl">Daily budget</span><div class="help">$60 per day across all projects · Today $0.00</div></div>` : ""}
+      <div class="field"><span class="lbl">Delivery loop</span><div class="help">Linear intake and WIP now live in <button class="btn btn--ghost btn--sm" data-act="view" data-v="backlog">Backlog</button>.</div></div>
+    </div>
+    <div class="so__foot"><span>${S.savedAt ? `<span class="saved">✓ Saved to profile</span> · ${esc(k)}` : "Changes save to this profile immediately."}</span><button class="btn btn--ghost btn--sm">Export .pwragent/factory.toml…</button></div>
+  </aside>`;
+}
+function mergePop() {
+  const ready = visiblePRs().filter((p) => p.section === "ready" && !S.done[p.n]);
+  return `<div class="scrim" data-act="close"></div><div class="pop sheet" role="dialog" aria-label="Merge all ready" data-testid="factory-merge-all-sheet">
+    <div class="so__head"><h2>Merge ${ready.length} ready pull requests</h2><button class="btn btn--ghost btn--sm" data-act="close">✕</button></div>
+    <div class="sheet__body">${ready.map((p) => `<div class="mrow">${pill(p)}<span class="mono muted">#${p.n}</span><span class="t">${esc(p.title)}</span><span class="muted">${esc(p.ci[1])}</span></div>`).join("")}
+      <div class="stop">Each merge re-checks its head and route first; any PR whose head moved is held, not merged.</div></div>
+    <div class="so__foot"><span>Squash · delete branch</span><button class="btn btn--primary" data-act="mergeall" data-testid="factory-merge-all-confirm">Merge ${ready.length} <kbd>⏎</kbd></button></div></div>`;
+}
+function backlog() {
+  const L = S.loop;
+  const rows = BACKLOG.filter((b) => S.blFilter === "all" || b.src === S.blFilter);
+  const inPipe = L.enrolled ? PIPELINE.length : 0;
+  return `<section class="backlog" data-testid="factory-backlog" style="grid-column:1/-1">
+    <div class="loop" data-testid="factory-delivery-loop">
+      <div class="loop__head"><h3>Delivery loop</h3>
+        <select aria-label="Linear team" data-act="team">${[["PWR", "Linear · PWR (PwrAgent)"], ["LAB", "Linear · LAB (PwrSuiteLab)"]].map(([v, l]) => `<option value="${v}" ${L.team === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <div class="toggle" data-act="enroll"><button class="switch" role="switch" aria-checked="${L.enrolled}" aria-label="Enroll"></button><span style="font-weight:600">Enrolled</span></div>
+        <span class="muted">WIP cap</span><div class="stepper"><button data-act="wip" data-v="-1" aria-label="Lower WIP cap">−</button><span>${L.wip}</span><button data-act="wip" data-v="1" aria-label="Raise WIP cap">+</button></div>
+        <span class="sp"></span><span class="muted">${inPipe} of ${L.wip} in pipeline</span></div>
+      ${L.enrolled ? `<div class="pipe">${PIPELINE.map((x) => `<div class="pipe__row"><span class="mono muted">${x.id}</span><span class="t">${esc(x.title)}</span><span class="muted">${esc(x.state)} · <button class="btn btn--ghost btn--sm" data-act="jump" data-n="${x.pr}">#${x.pr}</button> · ${esc(x.thread)}</span></div>`).join("")}</div>`
+        : `<div class="empty-note">Not enrolled. Linear issues stay in Linear until you dispatch them below.</div>`}
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><b>Intake</b><span class="muted">${rows.length}</span><span style="flex:1"></span>
+      <div class="seg">${[["all", "All"], ["todo", "To-dos"], ["linear", "Linear"], ["github", "GitHub"]].map(([v, l]) => `<button data-act="blf" data-v="${v}" aria-pressed="${S.blFilter === v}">${l}</button>`).join("")}</div></div>
+    ${rows.map((b, i) => {
+      const nextInLoop = L.enrolled && b.src === "linear" && inPipe >= L.wip;
+      const dispatched = S.dispatched[b.id];
+      return `<div class="brow"><div><div class="meta"><span>${esc(b.id)}</span><span>${esc(b.age)}</span>${b.dep ? `<span class="warn-t">Waiting on PR #${b.dep}</span>` : `<span class="ok-t">Ready</span>`}${nextInLoop ? `<span>Loop picks this up when a WIP slot opens</span>` : ""}</div>
+        <div class="t">${esc(b.title)}</div><div class="stop">↪ New worktree · ${esc(b.repo)} · Stops at Human Review</div></div>
+        <div>${dispatched ? `<span class="done">✓ Dispatched · in Board</span>` : b.dep ? `<button class="btn" data-act="dispatch" data-v="${esc(b.id)}">Dispatch after #${b.dep} merges</button>` : `<button class="btn ${nextInLoop ? "" : "btn--primary"}" data-act="dispatch" data-v="${esc(b.id)}">${nextInLoop ? "Dispatch now" : "Dispatch"}</button>`} <button class="btn btn--ghost btn--sm" aria-label="More">⋯</button></div></div>`;
+    }).join("")}
+  </section>`;
+}
+function render() {
+  const anyOn = tracked().some((p) => apFor(p.key).mode !== "off");
+  const selRepo = (visiblePRs().find((x) => x.n === S.sel) || {}).repo || "PwrAgnt";
+  const mode = apFor(selRepo).mode;
+  const prs = visiblePRs();
+  const needsCount = prs.filter((p) => p.section === "needs" && !p.quiet && !(S.hideBots && p.bot)).length;
+  $("#app").innerHTML = `
+  <div class="titlebar"><div class="lights"><i></i><i></i><i></i></div><span class="brand">Pwr<span>Agent</span></span><span class="eyebrow">FACTORY</span><span class="sp"></span>
+    ${anyOn ? `<span class="spend">Today $0.00 of $60</span>` : ""}
+    <button class="ap-pill" data-mode="${mode}" data-act="pop" data-v="autopilot" aria-haspopup="dialog" data-testid="factory-autopilot-pill"><i></i>Autopilot · ${{ off: "Off", observe: "Observe", semi: "Semi-auto" }[mode]}</button></div>
+  <div class="viewbar"><div><button class="scope" data-act="pop" data-v="scope" aria-haspopup="dialog" data-testid="factory-scope">▣ ${scopeLabel()} ▾</button></div>
+    <div class="seg" role="group" aria-label="Views" data-testid="factory-views">
+      <button data-act="view" data-v="queue" aria-pressed="${S.view === "queue"}">Queue<span class="n ${needsCount ? "hot" : ""}">${needsCount}</span></button>
+      <button data-act="view" data-v="board" aria-pressed="${S.view === "board"}">Board</button>
+      <button data-act="view" data-v="backlog" aria-pressed="${S.view === "backlog"}">Backlog<span class="n">${BACKLOG.length}</span></button></div>
+    <div class="viewbar__right"><button class="btn">+ Brief</button><span class="fresh">Updated now</span></div></div>
+  <div class="split">${S.view === "queue" ? rail() + drawer() : S.view === "backlog" ? backlog() : `<div class="board-note" style="grid-column:1/-1">Board is unchanged from v3 in this pass.</div>`}</div>
+  ${S.pop === "scope" ? `<div class="scrim" data-act="close" style="background:transparent"></div>` + scopePop() : ""}
+  ${S.pop === "drafts" ? `<div class="scrim" data-act="close" style="background:transparent"></div>` + draftsPop() : ""}
+  ${S.pop === "autopilot" ? autopilotPop() : ""}
+  ${S.pop === "merge" ? mergePop() : ""}`;
+  document.querySelectorAll('[data-act="theme"]').forEach((b) => b.setAttribute("aria-pressed", String(document.documentElement.dataset.theme === b.dataset.v || (!document.documentElement.dataset.theme && b.dataset.v === (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")))));
+}
+$("#fixlist").innerHTML = FIXES.map(([l], i) => `<button data-fix="${i}"><b>${i + 1}</b>${esc(l)}</button>`).join("");
+
+/* ---------------- Events ---------------- */
+function save() { S.savedAt = Date.now(); }
+document.addEventListener("click", (e) => {
+  const fx = e.target.closest("[data-fix]");
+  if (fx) { const t = FIXES[+fx.dataset.fix][1]; S.view = t.view; S.pop = t.pop || null; if (t.sel) S.sel = t.sel; S.openGroup = t.open || null; S.tab = "overview"; S.hideBots = false; return render(); }
+  const el = e.target.closest("[data-act]"); if (!el) return;
+  const a = el.dataset.act, v = el.dataset.v;
+  if (["scopeone", "scopeall", "track", "hidebots"].includes(a)) return; // handled on change
+  if (a === "theme") { document.documentElement.dataset.theme = v; try { localStorage.setItem("fx31-theme", v); } catch (_) {} return render(); }
+  if (a === "sel") { S.sel = +el.dataset.n; S.openGroup = null; }
+  else if (a === "view") { S.view = v; S.pop = null; }
+  else if (a === "pop") { S.pop = v; if (v === "autopilot") S.apProject = null; S.savedAt = null; }
+  else if (a === "close") S.pop = null;
+  else if (a === "quiet") S.showQuiet = !S.showQuiet;
+  else if (a === "group") S.openGroup = S.openGroup === v ? null : v;
+  else if (a === "tab") S.tab = v;
+  else if (a === "primary") { const p = visiblePRs().find((x) => x.n === +el.dataset.n); S.done[p.n] = p.section === "ready" ? "Merged into main" : p.thread ? "Fix sent" : p.primary && p.primary.startsWith("Start thread") ? "Thread started" : "Review started"; }
+  else if (a === "snooze") S.done[+el.dataset.n] = "Snoozed until the head changes";
+  else if (a === "mergeall") { visiblePRs().filter((p) => p.section === "ready").forEach((p) => (S.done[p.n] = "Merged into main")); S.pop = null; }
+  else if (a === "apset") { const k = S.apProject || (visiblePRs().find((x) => x.n === S.sel) || {}).repo || "PwrAgnt"; apFor(k)[el.dataset.k] = el.dataset.k === "mode" ? v : v === "true"; save(); }
+  else if (a === "enroll") S.loop.enrolled = !S.loop.enrolled;
+  else if (a === "wip") S.loop.wip = Math.max(1, Math.min(9, S.loop.wip + +v));
+  else if (a === "blf") S.blFilter = v;
+  else if (a === "dispatch") S.dispatched[v] = true;
+  else if (a === "jump") { S.view = "queue"; S.sel = +el.dataset.n; }
+  else return;
+  render();
+});
+document.addEventListener("change", (e) => {
+  const el = e.target, a = el.dataset.act, v = el.dataset.v;
+  if (a === "scopeone") { el.checked ? S.scope.add(v) : S.scope.delete(v); if (!S.scope.size) S.scope.add("PwrAgnt"); }
+  else if (a === "scopeall") { tracked().forEach((p) => S.scope.add(p.key)); }
+  else if (a === "track") { const p = PROJECTS.find((x) => x.key === v); p.tracked = true; S.scope.add(v); }
+  else if (a === "hidebots") { S.hideBots = el.checked; }
+  else if (a === "approj") { S.apProject = el.value; }
+  else if (a === "apsel") { const k = S.apProject || (visiblePRs().find((x) => x.n === S.sel) || {}).repo || "PwrAgnt"; apFor(k)[el.dataset.k] = el.value; save(); }
+  else if (a === "team") { S.loop.team = el.value; }
+  else return;
+  render();
+});
+document.addEventListener("input", (e) => {
+  if (e.target.dataset.act !== "scopefilter") return;
+  S.scopeFilter = e.target.value; const pos = e.target.selectionStart; render();
+  const i = document.querySelector('[data-act="scopefilter"]'); i.focus(); i.setSelectionRange(pos, pos);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && S.pop) { S.pop = null; render(); return; }
+  if (S.view !== "queue" || S.pop || e.metaKey || e.ctrlKey || e.altKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (e.key === "j" || e.key === "k") {
+    const ids = [...document.querySelectorAll(".row")].map((r) => +r.dataset.n);
+    const i = ids.indexOf(S.sel); S.sel = ids[Math.max(0, Math.min(ids.length - 1, i + (e.key === "j" ? 1 : -1)))] ?? S.sel; S.openGroup = null; render();
+    const r = document.querySelector(".row[aria-selected=true]"); r && r.scrollIntoView({ block: "nearest" });
+  }
+});
+try { const t = localStorage.getItem("fx31-theme"); if (t) document.documentElement.dataset.theme = t; } catch (_) {}
+render();
+})();
+</script>
+</body>
+</html>

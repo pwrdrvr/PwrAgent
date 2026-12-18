@@ -1,0 +1,5 @@
+{
+  "viewed-wake-with-usage": {"commits": 6, "note": "Captured native wake through the owner, including ACP metadata, the flushed usage ledger and one viewed-thread activity.", "observedWalBytes": 148320, "rowsChanged": 8, "statements": 8},
+  "disconnected-turn": {"commits": 3, "note": "A disconnected native turn records its terminal error once.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
+  "native-turn": {"commits": 2, "note": "Active and idle session boundaries across a wake with duplicate chunks and terminals.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2}
+}

@@ -1,9 +1,13 @@
 import type { FederationPeerRole, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { assertFederationEgress } from "@pwragent/federation/federation-egress";
+import type { FederationEnvelopeSendCallbacks } from "@pwragent/federation/federation-outbound-queue";
 import type { FederationRefusalAudit } from "@pwragent/federation/federation-router";
 
 type Transport = {
-  sendEnvelope(envelope: FederationProtocolEnvelope): void;
+  sendEnvelope(
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ): void;
   sendEnvelopeWithBackpressure?(envelope: FederationProtocolEnvelope): Promise<void>;
 };
 
@@ -31,7 +35,20 @@ export function installOwnerEgressPolicy(
     }
   };
   const send = transport.sendEnvelope.bind(transport);
-  transport.sendEnvelope = envelope => { check(envelope); send(envelope); };
+  transport.sendEnvelope = (envelope, callbacks) => {
+    check(envelope);
+    const wrappedCallbacks = callbacks?.beforeWrite
+      ? {
+          ...callbacks,
+          beforeWrite: (queued: FederationProtocolEnvelope) => {
+            const finalized = callbacks.beforeWrite!(queued);
+            if (finalized) check(finalized);
+            return finalized;
+          },
+        }
+      : callbacks;
+    return wrappedCallbacks ? send(envelope, wrappedCallbacks) : send(envelope);
+  };
   const sendWithBackpressure = transport.sendEnvelopeWithBackpressure?.bind(transport);
   if (sendWithBackpressure) {
     transport.sendEnvelopeWithBackpressure = async envelope => { check(envelope); await sendWithBackpressure(envelope); };

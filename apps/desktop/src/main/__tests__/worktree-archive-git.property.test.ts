@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { expect, it, vi } from "vitest";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import * as gitBoundary from "../app-server/git-executable";
 import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
+import { ArchiveDependencyTrash } from "../app-server/archive-dependency-trash";
 import { PWRAGENT_WORKTREE_LOCK_REASON } from "../app-server/worktree-volume-lock";
 import type { CheckoutIdentity } from "../app-server/worktree-maintenance-registration";
 import { registerWorktreeTerminalOwner } from "../terminal/worktree-terminals";
@@ -29,6 +31,100 @@ async function repository(root: string): Promise<string> {
     "commit", "--allow-empty", "-m", "initial");
   return repo;
 }
+
+it.each(["ignored", "tracked", "case-alias", "revoked", "late-lock", "lock-after-parking", "replaced-checkout", "missing-gitfile", "retargeted-gitdir"] as const)(
+  "parks dependencies at Git dispatch only after an admitted snapshot (%s)", async (scenario) => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-archive-dependencies-")));
+    let boundary: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const repo = await repository(root);
+      await writeFile(path.join(repo, ".gitignore"), "node_modules/\n");
+      await git(repo, "add", ".gitignore");
+      await git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "ignore dependencies");
+      const checkout = path.join(root, "checkout");
+      await git(repo, "worktree", "add", "--detach", checkout);
+      const gitDirectory = await git(checkout, "rev-parse", "--absolute-git-dir");
+      const gitAlias = path.join(root, "git-alias");
+      const unrelatedGitDirectory = path.join(root, "other-gitdir");
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      if (scenario === "retargeted-gitdir") {
+        await mkdir(unrelatedGitDirectory);
+        await symlink(gitDirectory, gitAlias, linkType);
+        // Git for Windows hides the .git pointer. Replace it so writeFile
+        // can create the fixture on every platform.
+        await rm(path.join(checkout, ".git"), { force: true });
+        await writeFile(path.join(checkout, ".git"), `gitdir: ${gitAlias.replaceAll("\\", "/")}\n`);
+      }
+      const deps = path.join(checkout, scenario === "case-alias" ? "Node_Modules" : "node_modules");
+      await mkdir(deps);
+      await writeFile(path.join(deps, "dependency.js"), "cached");
+      if (scenario === "tracked" || scenario === "case-alias") {
+        await git(checkout, "add", "-f", `${path.basename(deps)}/dependency.js`);
+        await git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "track dependency");
+        await writeFile(path.join(deps, "dependency.js"), "tracked edit");
+      }
+      await writeFile(path.join(checkout, "preserved.txt"), "snapshot me");
+      const trashRoot = path.join(root, "trash");
+      const trash = new ArchiveDependencyTrash(trashRoot, async () => "0123456789abcdef");
+      const service = new WorktreeArchiveService({ dependencyTrash: trash });
+      let revoked = false;
+      let dependenciesAtSpawn: boolean | undefined;
+      const runGit = gitBoundary.runGitCommand;
+      boundary = vi.spyOn(gitBoundary, "runGitCommand").mockImplementation(async (cwd, args, options) => {
+        if (args[0] !== "worktree" || args[1] !== "remove") return await runGit(cwd, args, options);
+        return await runGit(cwd, args, { ...options, beforeSpawn: (executable, env) => {
+          if (scenario === "revoked") revoked = true;
+          if (scenario === "late-lock") writeFileSync(path.join(gitDirectory, "locked"), "fixture lock\n");
+          if (scenario === "replaced-checkout") {
+            renameSync(checkout, path.join(root, "original-checkout"));
+            mkdirSync(deps, { recursive: true });
+            writeFileSync(path.join(deps, "dependency.js"), "replacement directory");
+          }
+          if (scenario === "missing-gitfile") renameSync(path.join(checkout, ".git"), path.join(root, "original-gitfile"));
+          if (scenario === "retargeted-gitdir") {
+            renameSync(gitAlias, path.join(root, "original-git-alias"));
+            symlinkSync(unrelatedGitDirectory, gitAlias, linkType);
+          }
+          options?.beforeSpawn?.(executable, env);
+          if (scenario === "lock-after-parking") writeFileSync(path.join(gitDirectory, "locked"), "fixture lock\n");
+          dependenciesAtSpawn = existsSync(deps);
+        } });
+      });
+      const archive = service.archive({
+        backend: "codex", threadId: "deferred", repositoryPath: repo, worktreePath: checkout, deferIgnoredDependencies: true,
+        beforeRemove: async () => {
+          const ref = await git(repo, "for-each-ref", "--format=%(refname)", "refs/codex/snapshots/");
+          expect(await git(repo, "show", `${ref}:preserved.txt`)).toBe("snapshot me");
+          return () => { if (revoked) throw new Error("Removal admission revoked"); };
+        },
+      });
+      if (scenario === "revoked" || scenario === "late-lock" || scenario === "lock-after-parking") {
+        await expect(archive).rejects.toThrow(scenario === "revoked" ? "Removal admission revoked" : /locked/i);
+        await trash.purgeWhenIdle(() => true);
+        expect(await readFile(path.join(deps, "dependency.js"), "utf8")).toBe("cached");
+        expect(await git(repo, "worktree", "list", "--porcelain")).toContain("checkout");
+      } else if (scenario === "replaced-checkout" || scenario === "missing-gitfile" || scenario === "retargeted-gitdir") {
+        // Changing the checkout after admission does not authorize moving
+        // its dependencies before Git can refuse the stale registration.
+        await expect(archive).rejects.toThrow();
+        expect(await readFile(path.join(deps, "dependency.js"), "utf8")).toBe(
+          scenario === "replaced-checkout" ? "replacement directory" : "cached",
+        );
+      } else {
+        const snapshot = await archive;
+        expect(dependenciesAtSpawn).toBe(scenario === "tracked" || scenario === "case-alias");
+        expect(existsSync(checkout)).toBe(false);
+        expect(await git(repo, "worktree", "list", "--porcelain")).not.toContain(`worktree ${checkout.replaceAll("\\", "/")}\n`);
+        if (scenario === "tracked" || scenario === "case-alias") {
+          expect(await git(repo, "show", `${snapshot.snapshotRef}:${path.basename(deps)}/dependency.js`)).toBe("tracked edit");
+        }
+      }
+    } finally {
+      boundary?.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each([true, false])("keeps retries bound to the verified Git checkout (retargeted: %s)", async (retargeted) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-archive-retry-")));

@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { commandTitleMatchesInvocation, unwrapCommandText } from "../command-action-labels";
+import { commandTitleMatchesInvocation, formatCommandLabel, unwrapCommandText } from "../command-action-labels";
 
 const posixShell = fc.constantFrom("sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh");
 
@@ -117,5 +117,51 @@ describe("unwrapCommandText", () => {
         expect(unwrapCommandText(command)).toBe(command);
       },
     ));
+  });
+});
+
+describe("formatCommandLabel leading cd steps", () => {
+  const directory = fc.oneof(
+    fc.stringMatching(/^[A-Za-z0-9_./~-]{1,40}$/),
+    fc.stringMatching(/^[A-Za-z0-9 _./-]{1,30}$/).map((path) => `'${path}'`),
+    fc.stringMatching(/^[A-Za-z0-9 _./-]{1,30}$/).map((path) => `"${path}"`),
+    fc.constant("-"),
+  );
+  const separator = fc.constantFrom(" && ", "&&", "; ", ";", "\n", " ;\n  ");
+  const options = fc.constantFrom("", " -P", " -L", " --", " -P --");
+  const cdStep = fc.tuple(options, fc.option(directory, { nil: undefined }), separator)
+    .map(([flags, path, joiner]) => `cd${flags}${path === undefined ? "" : ` ${path}`}${joiner}`);
+  const body = fc.constantFrom("git status --short", "grep -n token file.html", "pnpm test", "ls -la");
+
+  it("labels a command by what runs after its cd steps", () => {
+    fc.assert(fc.property(fc.array(cdStep, { minLength: 1, maxLength: 3 }), body, (steps, command) => {
+      expect(formatCommandLabel(`${steps.join("")}${command}`)).toBe(formatCommandLabel(command));
+    }));
+  });
+
+  it("strips cd steps inside a shell wrapper too", () => {
+    fc.assert(fc.property(posixShell, cdStep, body, (shell, step, command) => {
+      const script = `${step}${command}`.replace(/'/g, "'\\''");
+      expect(formatCommandLabel(`${shell} -lc '${script}'`)).toBe(formatCommandLabel(command));
+    }));
+  });
+
+  it("keeps a cd that is the whole command, or whose outcome the rest depends on", () => {
+    fc.assert(fc.property(
+      fc.option(directory, { nil: undefined }),
+      fc.constantFrom("", ";", " && ", " || exit 1", " | cat"),
+      (path, tail) => {
+        expect(formatCommandLabel(`cd${path === undefined ? "" : ` ${path}`}${tail}`)).toMatch(/^cd\b/);
+      },
+    ));
+    expect(formatCommandLabel("cd $(git rev-parse --show-toplevel) && ls")).toMatch(/^cd /);
+  });
+
+  it("keeps a command made only of cd steps whole", () => {
+    fc.assert(fc.property(fc.array(cdStep, { minLength: 1, maxLength: 3 }), directory, (steps, last) => {
+      const command = `${steps.join("")}cd ${last}`;
+      const whole = command.replace(/\s+/g, " ").trim();
+      expect(formatCommandLabel(command)).toBe(whole.length > 72 ? `${whole.slice(0, 69)}...` : whole);
+    }));
   });
 });

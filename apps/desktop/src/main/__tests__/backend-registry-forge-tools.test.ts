@@ -35,6 +35,8 @@ describe("backend forge tool dispatch", () => {
   let policy: ForgeAgentToolPolicy;
   let forgeRead: ReturnType<typeof vi.fn<ForgeReadHandler>>;
   let github: ReturnType<typeof vi.fn<ForgePrToolHandler>>;
+  let mergeTodoAdd: ReturnType<typeof vi.fn>;
+  let watchPr: ReturnType<typeof vi.fn>;
   let attach: ReturnType<typeof vi.fn<ForgeToolBridge["handleAttachThreadPullRequestInspectionRequest"]>>;
   let realAttach: ForgeToolBridge["handleAttachThreadPullRequestInspectionRequest"];
   let bridge: ForgeToolBridge;
@@ -92,6 +94,10 @@ describe("backend forge tool dispatch", () => {
     registry.setForgeReadHandlers(forgeRead, forgeRead);
     registry.setForgePrToolHandler(github);
     registry.setForgeToolPolicyResolver(() => policy);
+    mergeTodoAdd = vi.fn(async (_context: unknown, input: Record<string, unknown>) => ({ todo: { id: "todo-merge-1", ...input }, created: true }));
+    registry.setPwrAgentThreadTodoHandler({ add: mergeTodoAdd, update: vi.fn(), list: vi.fn(() => []), resolve: vi.fn() } as never);
+    watchPr = vi.fn(async () => ({ ok: true, data: { pullRequestWatch: { armed: true, watchId: "watch-merge-1" } } }));
+    registry.setThreadPullRequestWatchToolHandler(watchPr as never);
   });
 
   afterEach(async () => {
@@ -207,6 +213,24 @@ describe("backend forge tool dispatch", () => {
     );
   });
 
+  it("asks for approval in Default Access before registering the ordered GitHub stack", async () => {
+    const args = { pullRequests: [4658, 4665] };
+    const repository = { provider: "github" as const, host: "github.com", owner: "fixture", repo: "project" };
+    registry.setForgePrToolHandler(github, async (_operation, input) => ({ repository, args: input }));
+    const prompt = nextApproval();
+    const pending = internals.handleServerRequest("codex", request("create_pull_request_stack", args, "call-stack"));
+    const notification = await prompt;
+    expect(notification.params.message).toContain("register these pull requests as a GitHub stack");
+    expect(notification.params._meta).toMatchObject({
+      connector_name: "fixture/project",
+      tool_params_display: [{ name: "pullRequests", value: "[4658,4665]" }],
+    });
+    expect(github).not.toHaveBeenCalled();
+    await answer(notification, "accept");
+    expect((await pending).success).toBe(true);
+    expect(github).toHaveBeenCalledWith("create_pull_request_stack", { ...args, repository }, expect.objectContaining({ threadId: "thread-1" }));
+  });
+
   it("shows the whole body and every inline comment on the approval card", async () => {
     const body = `## Summary\n\n${"Moves every macOS job onto the hosted runner. ".repeat(20)}\n\n<!-- end -->`;
     const pr = nextApproval();
@@ -264,75 +288,161 @@ describe("backend forge tool dispatch", () => {
     });
   });
 
-  it("names the GitLab repository and merge request on the card", async () => {
-    registry.setForgePrToolHandler(github, async (_operation, args) => ({ repository: { provider: "gitlab", host: "gitlab.example.test", owner: "group/sub", repo: "project" }, args }));
-    const prompt = nextApproval();
-    const pending = internals.handleServerRequest("codex", request("merge_pull_request", { number: 4, expectedHeadSha: "b".repeat(40) }, "call-gitlab"));
-    const notification = await prompt;
-    expect(notification.params).toMatchObject({ serverName: "GitLab", message: "Allow the agent to merge merge request !4 on GitLab?" });
-    expect(notification.params._meta).toMatchObject({ connector_name: "group/sub/project" });
-    await answer(notification, "decline");
-    expect(text(await pending)).toContain("declined");
+  it("raises a durable GitLab merge to-do card asynchronously instead of blocking", async () => {
+    const repository = { provider: "gitlab" as const, host: "gitlab.example.test", owner: "group/sub", repo: "project" };
+    registry.setForgePrToolHandler(github, async (_operation, args) => ({ repository, args: { ...args, method: "squash" } }));
+    const prompts = vi.fn();
+    registry.onEvent((event) => { if (event.notification.method === "mcpServer/elicitation/request") prompts(); });
+    const sha = "b".repeat(40);
+    const result = await internals.handleServerRequest("codex", request("merge_pull_request", { number: 4, expectedHeadSha: sha }, "call-gitlab"));
+    expect(result.success).toBe(true);
+    expect(prompts).not.toHaveBeenCalled();
+    expect(github).not.toHaveBeenCalled();
+    expect(watchPr).not.toHaveBeenCalled();
+    expect(JSON.parse(text(result))).toMatchObject({
+      status: "approval_requested",
+      merged: false,
+      queued: false,
+      number: 4,
+      url: "https://gitlab.example.test/group/sub/project/-/merge_requests/4",
+      expectedHeadSha: sha,
+      method: "squash",
+      todoId: "todo-merge-1",
+      notifyOnMerge: false,
+      watchArmed: false,
+    });
+    expect(mergeTodoAdd).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ backend: "codex", threadId: "thread-1", turnId: "turn-1", bypassMergeOfferGate: true }),
+      expect.objectContaining({
+        title: "Merge !4",
+        detail: expect.stringContaining("group/sub/project !4"),
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://gitlab.example.test/group/sub/project/-/merge_requests/4",
+          expectedHeadSha: sha,
+        },
+      }),
+    );
   });
 
-  it("names the merge method on the card and runs the operator's pick from its menu", async () => {
+  it("raises a durable GitHub merge card with commit metadata and opt-in merge watch only when notifyOnMerge is true", async () => {
     const repository = { provider: "github" as const, host: "github.com", owner: "fixture", repo: "project" };
-    const remember = vi.fn();
     registry.setForgePrToolHandler(github, async (_operation, args) => ({
       repository,
       args: { ...args, method: "squash" },
-      mergeMethods: { offered: ["squash", "rebase", "merge"], remember },
+      mergeMethods: { offered: ["squash", "rebase", "merge"] },
     }));
-    const merge = { number: 9, expectedHeadSha: "a".repeat(40) };
-    const respond = async (notification: AppServerMcpElicitationRequestNotification, meta: Record<string, unknown> | null) => {
-      await registry.submitServerRequest({
-        backend: "codex", threadId: "thread-1", turnId: "turn-1", requestId: String(notification.params.requestId),
-        response: { action: "accept", content: {}, _meta: meta },
-      });
-    };
-
-    // The button: the settled method runs and nothing is remembered.
-    let prompt = nextApproval();
-    let pending = internals.handleServerRequest("codex", request("merge_pull_request", merge, "call-merge-button"));
-    let notification = await prompt;
-    expect(notification.params.message).toBe("Allow the agent to squash and merge pull request #9 on GitHub?");
-    expect(notification.params._meta).toMatchObject({ pwragent_merge_methods: { selected: "squash", methods: ["squash", "rebase", "merge"] } });
-    // The question and the button name the method, so no row repeats it.
-    expect(notification.params._meta?.tool_params_display).not.toContainEqual(expect.objectContaining({ name: "method" }));
-    await respond(notification, null);
-    expect((await pending).success).toBe(true);
-    expect(github).toHaveBeenLastCalledWith("merge_pull_request", { ...merge, method: "squash", repository }, expect.anything());
-    expect(remember).not.toHaveBeenCalled();
-
-    // The menu: the picked method runs and is kept for the project.
-    prompt = nextApproval();
-    pending = internals.handleServerRequest("codex", request("merge_pull_request", merge, "call-merge-menu"));
-    await respond(await prompt, { pwragent_merge_method_choice: "rebase" });
-    expect((await pending).success).toBe(true);
-    expect(github).toHaveBeenLastCalledWith("merge_pull_request", { ...merge, method: "rebase", repository }, expect.anything());
-    expect(remember).toHaveBeenCalledExactlyOnceWith("rebase");
+    const sha = "a".repeat(40);
+    const result = await internals.handleServerRequest("codex", request("merge_pull_request", {
+      number: 9,
+      expectedHeadSha: sha,
+      commitTitle: "fix: land cleanly",
+      commitMessage: "Verified all invariants.",
+      notifyOnMerge: true,
+    }, "call-merge-optin"));
+    expect(result.success).toBe(true);
+    expect(github).not.toHaveBeenCalled();
+    expect(JSON.parse(text(result))).toMatchObject({
+      status: "approval_requested",
+      merged: false,
+      number: 9,
+      url: "https://github.com/fixture/project/pull/9",
+      todoId: "todo-merge-1",
+      notifyOnMerge: true,
+      watchArmed: true,
+      watchId: "watch-merge-1",
+    });
+    expect(mergeTodoAdd).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ backend: "codex", threadId: "thread-1", bypassMergeOfferGate: true }),
+      expect.objectContaining({
+        title: "Merge #9",
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://github.com/fixture/project/pull/9",
+          expectedHeadSha: sha,
+          commitTitle: "fix: land cleanly",
+          commitMessage: "Verified all invariants.",
+        },
+      }),
+    );
+    expect(watchPr).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex",
+      threadId: "thread-1",
+      action: "watch",
+      url: "https://github.com/fixture/project/pull/9",
+      notifyOn: ["merged", "closed"],
+    });
   });
 
-  it("ignores a merge method the card did not offer", async () => {
-    const repository = { provider: "gitlab" as const, host: "gitlab.example.test", owner: "group", repo: "project" };
-    const remember = vi.fn();
+  it("labels a merge-queue PR appropriately on the durable merge card", async () => {
+    const repository = { provider: "github" as const, host: "github.com", owner: "fixture", repo: "project" };
     registry.setForgePrToolHandler(github, async (_operation, args) => ({
       repository,
-      args: { ...args, method: "merge" },
-      mergeMethods: { offered: ["squash", "merge"], remember },
+      args,
+      mergeQueue: { kind: "merge_queue", baseRef: "main" },
     }));
-    const merge = { number: 4, expectedHeadSha: "b".repeat(40) };
-    const prompt = nextApproval();
-    const pending = internals.handleServerRequest("codex", request("merge_pull_request", merge, "call-merge-unoffered"));
-    const notification = await prompt;
-    expect(notification.params.message).toBe("Allow the agent to merge merge request !4 on GitLab with a merge commit?");
-    await registry.submitServerRequest({
-      backend: "codex", threadId: "thread-1", turnId: "turn-1", requestId: String(notification.params.requestId),
-      response: { action: "accept", content: {}, _meta: { pwragent_merge_method_choice: "rebase" } },
+    const result = await internals.handleServerRequest("codex", request("merge_pull_request", {
+      number: 12,
+      expectedHeadSha: "c".repeat(40),
+    }, "call-merge-queue"));
+    expect(result.success).toBe(true);
+    expect(JSON.parse(text(result))).toMatchObject({
+      status: "approval_requested",
+      mergeQueue: { kind: "merge_queue", baseRef: "main" },
+      notifyOnMerge: false,
+      watchArmed: false,
     });
-    expect((await pending).success).toBe(true);
-    expect(github).toHaveBeenLastCalledWith("merge_pull_request", { ...merge, method: "merge", repository }, expect.anything());
-    expect(remember).not.toHaveBeenCalled();
+    expect(mergeTodoAdd).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ title: "Add #12 to merge queue" }),
+    );
+  });
+
+  it("never emits a blocking elicitation for merge_pull_request across every policy, execution mode, and notifyOnMerge combination", async () => {
+    const repository = { provider: "github" as const, host: "github.com", owner: "fixture", repo: "project" };
+    registry.setForgePrToolHandler(github, async (_operation, args) => ({ repository, args: { ...args, method: "squash" } }));
+    const prompts = vi.fn();
+    registry.onEvent((event) => { if (event.notification.method === "mcpServer/elicitation/request") prompts(); });
+    let callSeq = 0;
+    const accesses = ["allow", "auto", "ask", "off"] as const;
+    const modes: readonly ThreadExecutionMode[] = ["default", "auto", "full-access"];
+    const notifyChoices = [undefined, false, true] as const;
+    for (const access of accesses) {
+      for (const mode of modes) {
+        for (const notifyOnMerge of notifyChoices) {
+          github.mockClear();
+          mergeTodoAdd.mockClear();
+          watchPr.mockClear();
+          prompts.mockClear();
+          policy.access.approve_merge = access;
+          registryModules(registry).turnState.acceptExecution("thread-1:turn-1", mode);
+          const result = await internals.handleServerRequest("codex", request("merge_pull_request", {
+            number: 9,
+            expectedHeadSha: "a".repeat(40),
+            ...(notifyOnMerge !== undefined ? { notifyOnMerge } : {}),
+          }, `call-merge-matrix-${++callSeq}`));
+          expect(prompts).not.toHaveBeenCalled();
+          if (access === "off") {
+            expect(text(result)).toContain("Approve and merge is Off");
+            expect(github).not.toHaveBeenCalled();
+            expect(mergeTodoAdd).not.toHaveBeenCalled();
+            expect(watchPr).not.toHaveBeenCalled();
+            continue;
+          }
+          const immediate = access === "allow" || (access === "auto" && mode === "full-access");
+          expect(result.success).toBe(true);
+          if (immediate) {
+            expect(github).toHaveBeenCalledTimes(1);
+            expect(mergeTodoAdd).not.toHaveBeenCalled();
+            expect(watchPr).not.toHaveBeenCalled();
+          } else {
+            expect(github).not.toHaveBeenCalled();
+            expect(mergeTodoAdd).toHaveBeenCalledTimes(1);
+            expect(watchPr).toHaveBeenCalledTimes(notifyOnMerge === true ? 1 : 0);
+          }
+        }
+      }
+    }
   });
 
   it("runs a write in the approved repository and scopes conversation grants to it", async () => {
@@ -409,16 +519,18 @@ describe("backend forge tool dispatch", () => {
     expect(github).not.toHaveBeenCalled();
   });
 
-  it("runs Auto writes without asking in a Full Access turn, but still asks for Ask", async () => {
+  it("runs Auto writes without asking in a Full Access turn, and raises a durable card for Ask merges", async () => {
     registryModules(registry).turnState.acceptExecution("thread-1:turn-1", "full-access");
     const auto = await internals.handleServerRequest("codex", request("add_issue_comment", { number: 3, body: "Fixed." }, "call-full"));
     expect(auto.success).toBe(true);
-    const prompt = nextApproval();
-    const merge = internals.handleServerRequest("codex", request("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, "call-merge"));
-    const notification = await prompt;
-    expect(notification.params._meta).toMatchObject({ riskLevel: "high" });
-    await answer(notification, "accept");
-    expect((await merge).success).toBe(true);
+    const prompts = vi.fn();
+    registry.onEvent((event) => { if (event.notification.method === "mcpServer/elicitation/request") prompts(); });
+    const merge = await internals.handleServerRequest("codex", request("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, "call-merge"));
+    expect(merge.success).toBe(true);
+    expect(prompts).not.toHaveBeenCalled();
+    expect(JSON.parse(text(merge))).toMatchObject({ status: "approval_requested", merged: false, todoId: "todo-merge-1" });
+    expect(mergeTodoAdd).toHaveBeenCalledTimes(1);
+    expect(github).toHaveBeenCalledTimes(1);
   });
 
   it("runs Auto writes without asking in a Codex Auto turn, except approve and merge", async () => {
@@ -433,10 +545,12 @@ describe("backend forge tool dispatch", () => {
     expect(github).toHaveBeenCalledTimes(2);
 
     policy.access.approve_merge = "auto";
-    const mergePrompt = nextApproval();
-    const merge = internals.handleServerRequest("codex", request("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, "call-auto-merge"));
-    await answer(await mergePrompt, "decline");
-    expect(text(await merge)).toContain("declined");
+    const merge = await internals.handleServerRequest("codex", request("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, "call-auto-merge"));
+    expect(merge.success).toBe(true);
+    expect(JSON.parse(text(merge))).toMatchObject({ status: "approval_requested", merged: false });
+    expect(prompts).not.toHaveBeenCalled();
+    expect(mergeTodoAdd).toHaveBeenCalledTimes(1);
+    expect(github).toHaveBeenCalledTimes(2);
 
     policy.access.pull_requests = "ask";
     const askPrompt = nextApproval();
@@ -620,22 +734,36 @@ describe("backend forge tool dispatch", () => {
     expect(registryModules(registry).turnState.collaborationKeys().length).toBe(0);
   });
 
-  it.each([false, true])("does not resurrect Codex plan mode when the turn completes before its start response (pending response: %s)", async (pendingResponse) => {
+  it.each([
+    { pendingResponse: false, replayPreviousTurn: false },
+    { pendingResponse: true, replayPreviousTurn: false },
+    { pendingResponse: true, replayPreviousTurn: true },
+  ])("does not resurrect Codex plan mode when the turn completes before its start response (pending response: $pendingResponse, replay: $replayPreviousTurn)", async ({ pendingResponse, replayPreviousTurn }) => {
     registryModules(registry).turnState.unregisterTurn("codex:thread-1:turn-1");
     registryModules(registry).turnState.forgetExecution("thread-1:turn-1");
-    startCodexTurn.mockImplementationOnce(async ({ threadId }) => {
+    const threadId = "thread-1";
+    const deliverTurn = async (turnId: string) => {
       await codexNotification({
-        method: "turn/started", params: { threadId, turnId: "turn-2", turn: { id: "turn-2" } },
+        method: "turn/started", params: { threadId, turnId, turn: { id: turnId } },
       });
       await codexNotification({
-        method: "turn/completed", params: { threadId, turnId: "turn-2", turn: { id: "turn-2", status: "completed", output: [] } },
+        method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
       });
+    };
+    if (replayPreviousTurn) await deliverTurn("turn-1");
+    startCodexTurn.mockImplementationOnce(async () => {
+      if (replayPreviousTurn) await deliverTurn("turn-1");
+      await deliverTurn("turn-2");
       return { threadId, turnId: pendingResponse ? `pending:${threadId}` : "turn-2" };
     });
-    await registry.startTurn({
-      backend: "codex", threadId: "thread-1", collaborationMode: { mode: "plan" }, input: [{ type: "text", text: "Plan the fix" }],
-    });
-    expect(registryModules(registry).turnState.collaborationKeys().length).toBe(0);
+    const identity = { backend: "codex" as const, threadId };
+    await expect(registry.startTurn({
+      ...identity, collaborationMode: { mode: "plan" }, input: [{ type: "text", text: "Plan the fix" }],
+    })).resolves.toEqual({ ...identity, turnId: "turn-2" });
+    const { turnState } = registryModules(registry);
+    expect(turnState.collaborationKeys()).toEqual([]);
+    expect(turnState.retryOperation(threadId)).toBeUndefined();
+    expect(registry.isThreadTurnOccupied(identity)).toBe(false);
   });
 
   describe("in a Claude thread", () => {
@@ -679,12 +807,15 @@ describe("backend forge tool dispatch", () => {
       expect(github).toHaveBeenCalledTimes(2);
     });
 
-    it("runs Auto groups without asking in Claude's Auto mode, except approve and merge", async () => {
+    it("runs Auto groups without asking in Claude's Auto mode, and raises a durable merge card for approve_merge", async () => {
       live = "auto";
       policy.access.approve_merge = "auto";
       await createPr();
       expect(prompts).not.toHaveBeenCalled();
-      await decline(merge(), nextApproval());
+      const mergeResult = await merge();
+      expect(mergeResult).toMatchObject({ status: "approval_requested", merged: false });
+      expect(prompts).not.toHaveBeenCalled();
+      expect(mergeTodoAdd).toHaveBeenCalledTimes(1);
       expect(github).toHaveBeenCalledTimes(1);
     });
 
@@ -705,13 +836,14 @@ describe("backend forge tool dispatch", () => {
       expect(github).toHaveBeenCalledTimes(2);
     });
 
-    it.each(["default", "auto"] as const)("keeps approve and merge on its card in a %s turn", async (mode) => {
+    it.each(["default", "auto"] as const)("raises a durable merge card and keeps approving reviews on a card in a %s turn", async (mode) => {
       live = mode;
       policy.access.comments = "allow";
       policy.access.approve_merge = "auto";
-      await decline(merge(), nextApproval());
+      expect(await merge()).toMatchObject({ status: "approval_requested", merged: false });
+      expect(mergeTodoAdd).toHaveBeenCalledTimes(1);
       await decline(claudeCall("submit_pull_request_review", { number: 9, event: "APPROVE" }), nextApproval());
-      expect(prompts).toHaveBeenCalledTimes(2);
+      expect(prompts).toHaveBeenCalledTimes(1);
       expect(github).not.toHaveBeenCalled();
     });
 
@@ -818,6 +950,41 @@ describe("backend forge tool dispatch", () => {
       await pending;
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(addTodo).not.toHaveBeenCalled();
+    });
+
+    it.each(["completed", "failed", "interrupted", "cancelled"] as const)("handles an MCP tool timeout abort before a %s turn end", async (terminal) => {
+      addTodo.mockClear();
+      const controller = new AbortController();
+      const prompt = nextApproval();
+      const pending = bridge.gatedForgePrToolHandler(
+        "create_pull_request",
+        { title: "fix: tests", head: "fix/tests" },
+        { backend: "codex", threadId: "thread-1", turnId: "turn-1", transport: "mcp", signal: controller.signal },
+      );
+      await prompt;
+      // Simulate a 60-minute MCP tool timeout aborting the request before the turn finishes.
+      controller.abort(new DOMException("The MCP request timed out.", "TimeoutError"));
+      await expect(pending).rejects.toBeDefined();
+      if (terminal === "failed") {
+        await registry.publishLocalEvent({
+          backend: "codex",
+          notification: { method: "turn/failed", params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "failed", error: { message: "Timed out" } } } },
+        });
+      } else if (terminal === "cancelled") {
+        await registry.publishLocalEvent({
+          backend: "codex",
+          notification: { method: "turn/cancelled", params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "cancelled" } } },
+        });
+      } else {
+        await endTurn(terminal);
+      }
+      const shouldRaise = terminal === "completed" || terminal === "failed";
+      if (shouldRaise) {
+        await vi.waitFor(() => expect(addTodo).toHaveBeenCalledTimes(1));
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(addTodo).not.toHaveBeenCalled();
+      }
     });
 
     it("tells the agent in get_thread_status that its call waits on the operator", async () => {

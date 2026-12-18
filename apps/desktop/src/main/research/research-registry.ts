@@ -1,13 +1,21 @@
-import { ResearchAdmissionRefused, type ResearchPorts, type ResearchService } from "@pwragent/owner-core/research-service";
+import { ResearchAdmissionRefused, type ResearchPorts, type ResearchService, type ResearchTurnOutcome } from "@pwragent/owner-core/research-service";
 import type {
   HandoffTaskResult,
   SendMessageToThreadResult,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { getMainLogger } from "../log";
-import { createResearchAgentHandler } from "./research-runtime";
+import { createResearchAgentHandler, type ResearchAgentDecisionsAdapter } from "./research-runtime";
 
 const mainLog = getMainLogger("pwragent:main");
+
+function researchTerminalOutcome(status?: string, note?: string, method?: string): ResearchTurnOutcome {
+  return {
+    failed: status === "failed" || status === "turn/failed" || method === "turn/failed",
+    cancelled: status === "cancelled" || status === "interrupted" || status === "turn/cancelled" || method === "turn/cancelled",
+    note,
+  };
+}
 
 export function createResearchRegistryPorts(registry: DesktopBackendRegistry): Pick<ResearchPorts, "spawn" | "stop" | "notify" | "cancelQueued"> {
   return {
@@ -21,7 +29,14 @@ export function createResearchRegistryPorts(registry: DesktopBackendRegistry): P
       });
       if (refused) throw refused;
       if (!response.ok) {
-        if (["invalid_arguments", "forbidden", "unsupported_backend", "unsupported_workspace", "unsupported_capability", "requires_confirmation", "ambiguous_workspace", "project_paused"].includes(response.error.code)) throw new ResearchAdmissionRefused(response.error.message);
+        if (response.error.code === "provider_automation_restricted") {
+          mainLog.warn("blocked research worker launch targeting restricted provider", {
+            backend: context.backend,
+            threadId: context.threadId,
+            reason: response.error.message,
+          });
+        }
+        if (["invalid_arguments", "forbidden", "unsupported_backend", "unsupported_workspace", "unsupported_capability", "requires_confirmation", "ambiguous_workspace", "project_paused", "provider_automation_restricted"].includes(response.error.code)) throw new ResearchAdmissionRefused(response.error.message);
         throw new Error(response.error.message);
       }
       const result = response.data as HandoffTaskResult;
@@ -59,13 +74,24 @@ export function createResearchRegistryPorts(registry: DesktopBackendRegistry): P
   };
 }
 
-export function bindResearchRegistry(registry: DesktopBackendRegistry, research: ResearchService, enabled: () => boolean): () => void {
-  registry.setResearchHandler(createResearchAgentHandler(research, (context) => registry.researchContextIsLive(context), enabled), (thread) => research.isWorker(thread), enabled);
+export function bindResearchRegistry(
+  registry: Pick<DesktopBackendRegistry, "setResearchHandler" | "researchContextIsLive" | "onEvent">,
+  research: ResearchService,
+  enabled: () => boolean,
+  decisions?: ResearchAgentDecisionsAdapter & { isReady?: () => Promise<boolean> },
+): () => void {
+  registry.setResearchHandler(
+    createResearchAgentHandler(research, (context) => registry.researchContextIsLive(context), enabled, decisions),
+    (thread) => research.isWorker(thread),
+    enabled,
+    decisions?.isReady,
+  );
   return registry.onEvent((event) => {
     const method = event.notification.method;
     if (method === "thread/turnQueue/updated") {
-      const params = event.notification.params as { threadId?: string; queueEntryId?: string; status?: string; turnId?: string };
-      if (params.threadId && params.queueEntryId && params.status) void research.observeQueue({ backend: event.backend, threadId: params.threadId }, params.queueEntryId, params.status, params.turnId)
+      const params = event.notification.params as { threadId?: string; queueEntryId?: string; status?: string; turnId?: string; terminalStatus?: string; errorMessage?: string };
+      const outcome = params.status === "terminal" ? researchTerminalOutcome(params.terminalStatus, params.errorMessage) : undefined;
+      if (params.threadId && params.queueEntryId && params.status) void research.observeQueue({ backend: event.backend, threadId: params.threadId }, params.queueEntryId, params.status, params.turnId, outcome)
         .catch((error) => mainLog.warn("research queue reconciliation failed", { error: String(error) }));
       return;
     }
@@ -75,6 +101,6 @@ export function bindResearchRegistry(registry: DesktopBackendRegistry, research:
     if (!params.threadId || !turnId) return;
     const target = { backend: event.backend, threadId: params.threadId };
     if (method === "turn/started") void research.observeStart(target, turnId).catch((error) => mainLog.warn("research worker cancellation failed", { error: String(error) }));
-    else research.observeEnd(target, turnId, { failed: method === "turn/failed" || params.turn?.status === "failed", note: params.turn?.error?.message });
+    else research.observeEnd(target, turnId, researchTerminalOutcome(params.turn?.status, params.turn?.error?.message, method));
   });
 }

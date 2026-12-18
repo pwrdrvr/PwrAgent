@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type {
   AppServerBackendKind,
@@ -55,27 +55,82 @@ export type CorrespondenceRecord = {
 };
 type Status = Pick<CorrespondenceRecord, "state"> & Partial<Pick<CorrespondenceRecord, "destination" | "queueEntryId" | "turnId" | "stackDelivered">>;
 type Event = { type: "message"; record: CorrespondenceRecord } | { type: "status"; id: string; status: Status };
+type StoredCorrespondence = CorrespondenceRecord & { revision: number };
+
+type ReceiptPosition = { id: string; time: number; order: number };
+type ReplayIndex = {
+  byTurn: Map<string, ReceiptPosition[]>;
+  unbound: ReceiptPosition[];
+  stackCompletions: ReceiptPosition[];
+};
+type TurnTimings = {
+  byId: Map<string, AppServerThreadTurnMetadata>;
+  // Negate timestamps so descending history pages can append to the index.
+  newestFirst?: Array<{ id: string; time: number; codexOrder: string }>;
+};
+
+function timeBoundary(sorted: readonly { time: number }[], time: number, afterEqual = false): number {
+  let start = 0;
+  let end = sorted.length;
+  while (start < end) {
+    const middle = start + Math.floor((end - start) / 2);
+    const candidate = sorted[middle]!.time;
+    if (candidate < time || (afterEqual && candidate === time)) start = middle + 1;
+    else end = middle;
+  }
+  return start;
+}
+
+function receiptBucket(index: ReplayIndex, record: CorrespondenceRecord): ReceiptPosition[] {
+  if (record.stackNotice?.completion) return index.stackCompletions;
+  if (!record.sourceTurnId) return index.unbound;
+  let bucket = index.byTurn.get(record.sourceTurnId);
+  if (!bucket) {
+    bucket = [];
+    index.byTurn.set(record.sourceTurnId, bucket);
+  }
+  return bucket;
+}
+
+function byReceiptTime(a: ReceiptPosition, b: ReceiptPosition): number {
+  return a.time - b.time || a.order - b.order;
+}
+
+function completionBlock(text: string) {
+  // UTF-8 bytes conservatively bound the model tokens without loading a
+  // provider tokenizer in the turn path. Leave space for a second notice.
+  let body = text;
+  if (Buffer.byteLength(body) > 2200) {
+    body = Buffer.from(body).subarray(0, 2150).toString("utf8") + "… (see workflow_runs)";
+  }
+  return "<pwragent-workflow-completion>\n" + body + "\n</pwragent-workflow-completion>";
+}
+
+type Delivery = { time: number; bytes: number };
 
 /** PwrAgent-owned supplemental correspondence, never provider history or SQLite. */
 export class ThreadCorrespondenceStore {
-  private readonly records = new Map<string, Map<string, CorrespondenceRecord>>();
+  private readonly completions = new Map<string, { offset: number; ino?: number; entries: Map<string, string>; delivered: Delivery[] }>();
+  private readonly unsavedNotices = new Map<string, Map<string, string>>();
+  private readonly records = new Map<string, Map<string, StoredCorrespondence>>();
+  private readonly replayIndexes = new Map<string, ReplayIndex>();
   private readonly stackReads = new Map<string, Set<string>>();
   private readonly lastStackMove = new Map<string, string>();
   private readonly pendingStackReads = new Map<string, Set<string>>();
   // Retain only turn timing metadata across page reads, never transcript rows.
   // A newer page's turn start bounds the last turn of the next older page.
-  private readonly turnTimings = new Map<string, Map<string, AppServerThreadTurnMetadata>>();
+  private readonly turnTimings = new Map<string, TurnTimings>();
   constructor(private readonly directory?: string) {}
 
   private key(source: ThreadRef): string {
     return createHash("sha256").update(JSON.stringify([source.backend, source.instanceId ?? null, source.threadId])).digest("hex");
   }
 
-  private load(source: ThreadRef): Map<string, CorrespondenceRecord> {
+  private load(source: ThreadRef): Map<string, StoredCorrespondence> {
     const key = this.key(source);
     const cached = this.records.get(key);
     if (cached) return cached;
-    const records = new Map<string, CorrespondenceRecord>();
+    const records = new Map<string, StoredCorrespondence>();
     if (this.directory) {
       const file = path.join(this.directory, `${key}.jsonl`);
       let data: string;
@@ -90,7 +145,8 @@ export class ThreadCorrespondenceStore {
         try { event = JSON.parse(line) as typeof event; }
         catch { throw new Error(`Invalid PwrAgent correspondence record at ${file}:${index + 1}`); }
         if (event.type === "message") {
-          records.set(event.record.id, event.record);
+          const previous = records.get(event.record.id);
+          records.set(event.record.id, { ...event.record, revision: (previous?.revision ?? 0) + 1 });
           if (event.record.stackNotice && !event.record.stackNotice.completion) {
             this.lastStackMove.set(key, event.record.id);
             this.stackReads.delete(key);
@@ -100,7 +156,7 @@ export class ThreadCorrespondenceStore {
         }
         else if (event.type === "status") {
           const record = records.get(event.id);
-          if (record) records.set(event.id, { ...record, ...event.status });
+          if (record) records.set(event.id, { ...record, ...event.status, revision: record.revision + 1 });
         } else throw new Error(`Invalid PwrAgent correspondence event at ${file}:${index + 1}`);
       }
       try {
@@ -126,15 +182,137 @@ export class ThreadCorrespondenceStore {
 
   record(record: CorrespondenceRecord): boolean {
     const records = this.load(record.source);
-    if (record.stackNotice && records.has(record.id)) return false;
+    const previous = records.get(record.id);
+    const replacing = previous !== undefined;
+    if (record.stackNotice && replacing) return false;
     this.append(record.source, { type: "message", record }, Boolean(record.stackNotice));
-    records.set(record.id, structuredClone(record));
+    const saved = structuredClone(record);
+    const key = this.key(record.source);
+    const index = this.replayIndexes.get(key);
+    if (index && replacing) this.replayIndexes.delete(key);
+    else if (index) {
+      const bucket = receiptBucket(index, record);
+      const position = { id: record.id, time: record.createdAt, order: records.size };
+      if ((record.sourceTurnId && !record.stackNotice?.completion)
+        || !bucket.length || bucket.at(-1)!.time <= position.time) bucket.push(position);
+      else bucket.splice(timeBoundary(bucket, position.time, true), 0, position);
+    }
+    records.set(record.id, { ...saved, revision: (previous?.revision ?? 0) + 1 });
     if (record.stackNotice && !record.stackNotice.completion) {
       this.lastStackMove.set(this.key(record.source), record.id);
       this.stackReads.delete(this.key(record.source));
       this.pendingStackReads.delete(this.key(record.source));
     }
     return true;
+  }
+
+  // Separate journal so older releases can still replay the correspondence log.
+  private workflowFile(key: string) {
+    return this.directory && path.join(this.directory, key + ".workflow.jsonl");
+  }
+
+  private workflowJournal(key: string) {
+    const file = this.workflowFile(key);
+    const cached = this.completions.get(key);
+    // Read through the sampled size only. Neither our own appends nor a
+    // concurrent writer can advance this reader past unseen records.
+    const stat = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+    const size = stat?.size ?? 0;
+    const journal = cached && cached.ino === stat?.ino && cached.offset <= size
+      ? cached : { offset: 0, ino: stat?.ino, entries: new Map<string, string>(), delivered: [] as Delivery[] };
+    if (file && journal.offset < size) {
+      const { entries, delivered, offset } = journal;
+      const cutoff = Date.now() - 300_000;
+      let fd: number | undefined;
+      try {
+        fd = openSync(file, "r");
+        const data = Buffer.allocUnsafe(size - offset);
+        let length = 0;
+        while (length < data.length) {
+          const bytes = readSync(fd, data, length, data.length - length, offset + length);
+          if (!bytes) break;
+          length += bytes;
+        }
+        // Leave a partial line (including a split UTF-8 character) for the
+        // next read. Writers always prefix new records with a newline.
+        const end = data.subarray(0, length).lastIndexOf(10) + 1;
+        for (const line of data.toString("utf8", 0, end).split("\n")) {
+          if (!line) continue;
+          // A torn tail must not block the owning thread or erase valid entries.
+          let entry: unknown;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string") continue;
+          if (!("text" in entry)) {
+            entries.delete(entry.id);
+            if ("time" in entry && typeof entry.time === "number" && entry.time > cutoff
+              && "bytes" in entry && typeof entry.bytes === "number" && entry.bytes > 0) {
+              delivered.push({ time: entry.time, bytes: entry.bytes });
+            }
+          } else if (typeof entry.text === "string" && entry.text) entries.set(entry.id, entry.text);
+        }
+        journal.offset = offset + end;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
+    }
+    this.completions.set(key, journal);
+    return journal;
+  }
+
+  workflowNotice(source: ThreadRef, id: string, text?: string, admittedBytes?: number) {
+    const key = this.key(source);
+    const file = this.workflowFile(key);
+    const delivery = text === undefined ? {
+      time: Date.now(),
+      bytes: admittedBytes ?? Buffer.byteLength(completionBlock(this.workflowJournal(key).entries.get(id) ?? "")),
+    } : undefined;
+    if (file) {
+      try {
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        // Start on a fresh line even when a previous writer died before its newline.
+        appendFileSync(file, "\n" + JSON.stringify({ id, text, ...delivery }) + "\n", { mode: 0o600, flush: true });
+      } catch (error) {
+        if (text) {
+          const pending = this.unsavedNotices.get(key) ?? new Map<string, string>();
+          pending.set(id, text);
+          this.unsavedNotices.set(key, pending);
+        }
+        throw error;
+      }
+      const pending = this.unsavedNotices.get(key);
+      pending?.delete(id);
+      if (!pending?.size) this.unsavedNotices.delete(key);
+      return;
+    }
+    const { entries, delivered } = this.workflowJournal(key);
+    if (delivery) delivered.push(delivery);
+    if (text) entries.set(id, text);
+    else entries.delete(id);
+  }
+
+  pendingWorkflowNotices(source: ThreadRef) {
+    const key = this.key(source);
+    const journal = this.workflowJournal(key);
+    const cutoff = Date.now() - 300_000;
+    journal.delivered = journal.delivered.filter(entry => entry.time > cutoff);
+    let available = 5000 - journal.delivered.reduce((total, entry) => total + entry.bytes, 0);
+    const pending = this.unsavedNotices.get(key);
+    const entries = pending ? new Map([...journal.entries, ...pending]) : journal.entries;
+    const notices: { id: string; text: string }[] = [];
+    for (const [id, body] of entries) {
+      const text = completionBlock(body);
+      available -= Buffer.byteLength(text);
+      if (available < 0) break;
+      notices.push({ id, text });
+      if (notices.length === 2) break;
+    }
+    return notices;
   }
 
   pendingStackNotices(source: ThreadRef): Array<{ id: string; text: string }> {
@@ -144,6 +322,10 @@ export class ThreadCorrespondenceStore {
 
   hasStackNotice(source: ThreadRef, id: string): boolean {
     return Boolean(this.load(source).get(id)?.stackNotice);
+  }
+
+  hasRecords(source: ThreadRef): boolean {
+    return this.load(source).size > 0;
   }
 
   rememberStackReads(source: ThreadRef, paths: readonly string[]): void {
@@ -199,7 +381,7 @@ export class ThreadCorrespondenceStore {
     // sender. Its lifecycle evidence is newer than that response's queue state.
     if (receipt && record.state !== "sending") status = { ...status, state: record.state };
     this.append(source, { type: "status", id, status });
-    records.set(id, { ...record, ...status });
+    records.set(id, { ...record, ...status, revision: record.revision + 1 });
   }
 
   cancelQueuedInput(
@@ -212,7 +394,7 @@ export class ThreadCorrespondenceStore {
       && candidate.destination.backend === destination.backend
       && candidate.destination.threadId === destination.threadId
       && candidate.destination.instanceId === destination.instanceId);
-    return records.map((record) => {
+    return records.map(({ revision: _revision, ...record }) => {
       this.update(source, record.id, { state: "cancelled" });
       return { ...record, state: "cancelled" as const };
     });
@@ -224,6 +406,84 @@ export class ThreadCorrespondenceStore {
     }, id).entries[0] as AppServerThreadMessageEntry | undefined;
   }
 
+  private pageRecords(
+    key: string,
+    stored: Map<string, StoredCorrespondence>,
+    turnIds: Iterable<string>,
+    since: number,
+    before: number,
+    stackBefore: number,
+  ): StoredCorrespondence[] {
+    let index = this.replayIndexes.get(key);
+    if (!index) {
+      index = { byTurn: new Map(), unbound: [], stackCompletions: [] };
+      let order = 0;
+      for (const record of stored.values()) {
+        receiptBucket(index, record).push({ id: record.id, time: record.createdAt, order });
+        order += 1;
+      }
+      index.unbound.sort(byReceiptTime);
+      index.stackCompletions.sort(byReceiptTime);
+      this.replayIndexes.set(key, index);
+    }
+    const positions = index.unbound.slice(timeBoundary(index.unbound, since), timeBoundary(index.unbound, before));
+    const completions = index.stackCompletions;
+    const completionEnd = timeBoundary(completions, stackBefore);
+    for (let i = timeBoundary(completions, since); i < completionEnd; i += 1) {
+      positions.push(completions[i]!);
+    }
+    for (const turnId of turnIds) {
+      for (const position of index.byTurn.get(turnId) ?? []) positions.push(position);
+    }
+    return positions.sort(byReceiptTime).map(({ id }) => stored.get(id)!);
+  }
+
+  private replayMessage(source: ThreadRef, record: StoredCorrespondence, turnId?: string): AppServerThreadMessageEntry {
+    if (record.stackNotice) {
+      const text = formatStackNotice(record.stackNotice);
+      return {
+        type: "message", id: record.id, role: "assistant", createdAt: record.createdAt,
+        origin: { kind: "pwragent", systemReason: "stack-notice", stackNotice: record.stackNotice },
+        text, parts: [{ type: "text", text }],
+        ...(turnId ? { turn: { id: turnId } } : {}),
+      };
+    }
+    const destination = buildThreadMarkdownLink({ ...record.destination, ...(record.turnId ? { messageId: `user:${record.turnId}` } : {}) });
+    // The transcript collapses this message by parsing the heading back.
+    const heading = buildThreadCorrespondenceHeading(destination, record.state);
+    const body = record.input.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+    const text = `${heading}\n\n${body}`;
+    return {
+      type: "message",
+      id: record.id,
+      role: "assistant",
+      createdAt: record.createdAt,
+      ...(turnId ? { turn: { id: turnId } } : {}),
+      origin: { kind: "pwragent", systemReason: "thread-correspondence", correspondenceRevision: record.revision,
+        sourceThread: { ...record.source, ...(source.title ? { title: source.title } : {}) } },
+      text,
+      parts: [
+        { type: "text", text },
+        ...record.input.flatMap((item) => {
+          if (item.type === "localImage") return [{ type: "image" as const, url: toTranscriptImageProtocolUrl(pathToFileURL(item.path).toString()), alt: item.name }];
+          if (item.type === "image") return [{ type: "image" as const, url: item.url, alt: item.name }];
+          return [];
+        }),
+        ...record.input.flatMap((item) => {
+          if (item.type === "file") return [{ type: "file" as const, name: item.name ?? "Attachment" }];
+          if (item.type === "localFile") return [{
+            type: "file" as const,
+            name: item.name ?? item.path,
+            ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+            ...(item.sizeBytes !== undefined ? { sizeBytes: item.sizeBytes } : {}),
+            path: item.path,
+          }];
+          return [];
+        }),
+      ],
+    };
+  }
+
   appendToReplay(
     source: ThreadRef,
     replay: AppServerThreadReplay,
@@ -231,74 +491,43 @@ export class ThreadCorrespondenceStore {
     knownTurns: AppServerThreadTurnMetadata[] = [],
     page: { before?: string; limit?: number } = {},
   ): AppServerThreadReplay {
-    if (!onlyId && (page.limit === 0 || (page.before !== undefined
-      && replay.entries.length === 0 && replay.messages.length === 0))) return replay;
+    const empty = replay.entries.length === 0 && replay.messages.length === 0;
+    if (!onlyId && (page.limit === 0 || (page.before !== undefined && empty))) return replay;
     const stored = this.load(source);
     const selected = onlyId ? stored.get(onlyId) : undefined;
-    const records = onlyId ? (selected ? [selected] : []) : [...stored.values()];
-    if (records.length === 0) return replay;
-    records.sort((left, right) => left.createdAt - right.createdAt);
-    const messages: AppServerThreadMessageEntry[] = records.map((record) => {
-      if (record.stackNotice) {
-        const text = formatStackNotice(record.stackNotice);
-        return {
-          type: "message", id: record.id, role: "assistant", createdAt: record.createdAt,
-          origin: { kind: "pwragent", systemReason: "stack-notice", stackNotice: record.stackNotice },
-          text, parts: [{ type: "text", text }],
-        };
-      }
-      const destination = buildThreadMarkdownLink({ ...record.destination, ...(record.turnId ? { messageId: `user:${record.turnId}` } : {}) });
-      // The transcript collapses this message by parsing the heading back.
-      const heading = buildThreadCorrespondenceHeading(destination, record.state);
-      const body = record.input.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
-      return {
-        type: "message",
-        id: record.id,
-        role: "assistant",
-        createdAt: record.createdAt,
-        ...(record.sourceTurnId ? { turn: { id: record.sourceTurnId } } : {}),
-        origin: { kind: "pwragent", systemReason: "thread-correspondence", sourceThread: { ...record.source, ...(source.title ? { title: source.title } : {}) } },
-        text: `${heading}\n\n${body}`,
-        parts: [
-          { type: "text", text: `${heading}\n\n${body}` },
-          ...record.input.flatMap((item) => {
-            if (item.type === "localImage") return [{ type: "image" as const, url: toTranscriptImageProtocolUrl(pathToFileURL(item.path).toString()), alt: item.name }];
-            if (item.type === "image") return [{ type: "image" as const, url: item.url, alt: item.name }];
-            return [];
-          }),
-          ...record.input.flatMap((item) => item.type === "file" || item.type === "localFile"
-            ? [{ type: "file" as const, name: item.name ?? (item.type === "file" ? "Attachment" : item.path) }]
-            : []),
-        ],
-      };
-    });
-    const storedIds = new Set(stored.keys());
+    if (onlyId ? !selected : !stored.size) return replay;
     const providerEntries: AppServerThreadEntry[] = (replay.entries.length
       ? replay.entries
       : replay.messages.map((message) => ({ ...message, type: "message" as const })))
-      .filter((entry) => !storedIds.has(entry.id));
+      .filter((entry) => !stored.has(entry.id));
     const sourceKey = this.key(source);
-    const turns = onlyId ? new Map<string, AppServerThreadTurnMetadata>()
-      : this.turnTimings.get(sourceKey) ?? new Map<string, AppServerThreadTurnMetadata>();
-    if (!onlyId) this.turnTimings.set(sourceKey, turns);
-    for (const turn of knownTurns) {
-      const previous = turns.get(turn.id);
-      turns.set(turn.id, {
-        ...previous, ...turn,
-        startedAt: turn.startedAt ?? previous?.startedAt,
-        completedAt: turn.completedAt ?? previous?.completedAt,
-      });
-    }
+    const timing: TurnTimings = (onlyId ? undefined : this.turnTimings.get(sourceKey)) ?? { byId: new Map() };
+    if (!onlyId) this.turnTimings.set(sourceKey, timing);
+    const newTurns = new Map<string, AppServerThreadTurnMetadata>();
+    const previousStarts = new Map<string, number | undefined>();
+    const rememberTurnTiming = (turn: AppServerThreadTurnMetadata) => {
+      const previous = timing.byId.get(turn.id);
+      const startedAt = turn.startedAt ?? previous?.startedAt;
+      const completedAt = turn.completedAt ?? previous?.completedAt;
+      if (previous && previous.startedAt === startedAt && previous.completedAt === completedAt) return;
+      if (previous) {
+        if (previous.startedAt !== startedAt && !newTurns.has(turn.id) && !previousStarts.has(turn.id)) {
+          previousStarts.set(turn.id, previous.startedAt);
+        }
+        previous.startedAt = startedAt;
+        previous.completedAt = completedAt;
+      } else {
+        const observed = { id: turn.id, startedAt, completedAt };
+        timing.byId.set(turn.id, observed);
+        newTurns.set(turn.id, observed);
+      }
+    };
+    for (const turn of knownTurns) rememberTurnTiming(turn);
     const indexesByTurn = new Map<string, number[]>();
     const indexesByItem = new Map<string, number>();
     providerEntries.forEach((entry, index) => {
       if (entry.turn) {
-        const previous = turns.get(entry.turn.id);
-        turns.set(entry.turn.id, {
-          ...previous, ...entry.turn,
-          startedAt: entry.turn.startedAt ?? previous?.startedAt,
-          completedAt: entry.turn.completedAt ?? previous?.completedAt,
-        });
+        rememberTurnTiming(entry.turn);
         const indexes = indexesByTurn.get(entry.turn.id) ?? [];
         indexes.push(index);
         indexesByTurn.set(entry.turn.id, indexes);
@@ -310,51 +539,84 @@ export class ThreadCorrespondenceStore {
     });
     const startedAt = (turn: AppServerThreadTurnMetadata) => turn.startedAt
       ?? (source.backend === "codex" ? readUuidV7Timestamp(turn.id) : undefined);
-    const timedTurns = [...turns.values()].flatMap((turn) => {
-      const time = startedAt(turn);
-      return time === undefined ? [] : [{ id: turn.id, time, completedAt: turn.completedAt }];
-    }).sort((left, right) => left.time - right.time);
+    const indexTurnStarts = (turns: AppServerThreadTurnMetadata[]) => turns.flatMap((turn) => {
+      const start = startedAt(turn);
+      if (start === undefined) return [];
+      // Codex reports start times in seconds. Its ordered UUIDv7 IDs retain
+      // provider chronology within a second, even across separate pages.
+      const codexOrder = source.backend === "codex" && readUuidV7Timestamp(turn.id) !== undefined
+        ? turn.id.toLowerCase() : "";
+      return [{ id: turn.id, time: -start, codexOrder }];
+    }).reverse().sort((left, right) => left.time - right.time
+      || (left.codexOrder < right.codexOrder ? 1 : left.codexOrder > right.codexOrder ? -1 : 0));
+    // Ledger hints and page rows can report different precision. Invalidate
+    // only when the combined observation changes a previously indexed start.
+    for (const [id, previous] of previousStarts) {
+      if (timing.byId.get(id)?.startedAt !== previous) {
+        timing.newestFirst = undefined;
+        break;
+      }
+    }
+    if (timing.newestFirst && newTurns.size) {
+      const earlier = indexTurnStarts([...newTurns.values()]);
+      const last = timing.newestFirst.at(-1)?.time ?? -Infinity;
+      if (earlier[0] && earlier[0].time <= last) timing.newestFirst = undefined;
+      else for (const turn of earlier) timing.newestFirst.push(turn);
+    }
+    const timedTurns = timing.newestFirst ??= indexTurnStarts([...timing.byId.values()]);
     const timestamp = (entry: AppServerThreadEntry) => entry.createdAt
-      ?? (entry.turn ? startedAt(turns.get(entry.turn.id) ?? entry.turn) : undefined);
+      ?? (entry.turn ? startedAt(timing.byId.get(entry.turn.id) ?? entry.turn) : undefined);
     const insertions = new Map<number, AppServerThreadMessageEntry[]>();
     const cursors = new Map<string | undefined, number>();
     const allIndexes = providerEntries.map((_entry, index) => index);
-    const pageTurns = timedTurns.filter((turn) => indexesByTurn.has(turn.id));
-    const firstPageTurn = pageTurns[0]?.time;
-    const lastPageTurn = pageTurns.at(-1)?.time;
-    const nextPageTurn = lastPageTurn === undefined ? undefined : timedTurns.find((turn) => turn.time > lastPageTurn)?.time;
-    let turnIndex = -1;
-    for (let index = 0; index < records.length; index += 1) {
-      const record = records[index]!;
-      const message = messages[index]!;
-      while (turnIndex + 1 < timedTurns.length && timedTurns[turnIndex + 1]!.time <= record.createdAt) turnIndex += 1;
+    let firstPageTurn: number | undefined;
+    let lastPageTurn: number | undefined;
+    for (const id of indexesByTurn.keys()) {
+      const time = startedAt(timing.byId.get(id)!);
+      if (time === undefined) continue;
+      firstPageTurn = Math.min(firstPageTurn ?? time, time);
+      lastPageTurn = Math.max(lastPageTurn ?? time, time);
+    }
+    const next = lastPageTurn === undefined ? undefined : timedTurns[timeBoundary(timedTurns, -lastPageTurn) - 1];
+    const nextPageTurn = next ? -next.time : undefined;
+    const records = selected ? [selected] : indexesByTurn.size === 0
+      ? [...stored.values()].sort((left, right) => left.createdAt - right.createdAt)
+      : this.pageRecords(
+        sourceKey, stored, indexesByTurn.keys(),
+        (replay.pagination.hasPreviousPage ? firstPageTurn : undefined) ?? -Infinity,
+        nextPageTurn ?? Infinity,
+        page.before === undefined ? Infinity : nextPageTurn ?? -Infinity,
+      );
+    for (const record of records) {
       const completion = Boolean(record.stackNotice?.completion);
       if (!onlyId && completion) {
         if ((firstPageTurn !== undefined && record.createdAt < firstPageTurn && (replay.pagination.hasPreviousPage || page.before !== undefined))
           || (page.before !== undefined && (nextPageTurn === undefined || record.createdAt >= nextPageTurn))) continue;
-      } else if (!onlyId && replay.entries.length === 0 && replay.messages.length === 0 && replay.pagination.supportsPagination) {
+      } else if (!onlyId && empty && replay.pagination.supportsPagination
+        && (replay.pagination.hasPreviousPage || record.sourceTurnId)) {
         continue;
       }
-      const sourceTurnId = completion ? undefined : record.sourceTurnId ?? timedTurns[turnIndex]?.id;
+      const turnIndex = record.sourceTurnId && !completion ? timedTurns.length : timeBoundary(timedTurns, -record.createdAt);
+      const inferredTurn = completion ? undefined : timedTurns[turnIndex];
+      const sourceTurnId = completion ? undefined : record.sourceTurnId ?? inferredTurn?.id;
       const turnIndexes = sourceTurnId ? indexesByTurn.get(sourceTurnId) : undefined;
       // A page owns its source turns. Never attach the thread's entire send
       // history to the newest page, where provider rows may have no dates.
       if (!onlyId && indexesByTurn.size > 0 && sourceTurnId && !turnIndexes) continue;
-      if (!onlyId && replay.pagination.hasPreviousPage && turnIndex < 0 && !sourceTurnId && timedTurns.length > 0) continue;
-      if (!onlyId && !record.sourceTurnId && sourceTurnId) {
-        const inferredTurn = timedTurns[turnIndex]!;
-        if (inferredTurn.completedAt !== undefined && record.createdAt > inferredTurn.completedAt) continue;
-        // An older page's final turn cannot own arbitrary later receipts.
-        // Without a completion time or a newer turn boundary, leave legacy
-        // ownership unresolved rather than duplicate newer message bodies.
-        if (page.before !== undefined && turnIndex === timedTurns.length - 1
-          && inferredTurn.completedAt === undefined) continue;
-      }
-      if (sourceTurnId) message.turn = { id: sourceTurnId };
+      if (!onlyId && replay.pagination.hasPreviousPage && turnIndex === timedTurns.length
+        && !sourceTurnId && timedTurns.length > 0) continue;
+      const completedAt = inferredTurn ? timing.byId.get(inferredTurn.id)?.completedAt : undefined;
+      const sentAfterTurn = completedAt !== undefined && record.createdAt > completedAt;
+      // Only the newest page has an open end. An older page may claim a send
+      // after its final turn if the next known start bounds the idle interval.
+      if (!onlyId && inferredTurn && page.before !== undefined && inferredTurn.time === timedTurns[0]?.time
+        && (sentAfterTurn || completedAt === undefined)) continue;
       const itemIndex = sourceTurnId && record.sourceItemId
         ? indexesByItem.get(`${sourceTurnId}:${record.sourceItemId}`) : undefined;
       let position: number;
-      if (itemIndex !== undefined) {
+      if (sentAfterTurn && turnIndexes) {
+        position = turnIndexes.at(-1)! + 1;
+      } else if (itemIndex !== undefined) {
         position = itemIndex + 1;
       } else {
         const indexes = turnIndexes ?? allIndexes;
@@ -371,7 +633,9 @@ export class ThreadCorrespondenceStore {
         position = indexes[cursor] ?? (indexes.length ? indexes[indexes.length - 1]! + 1 : providerEntries.length);
       }
       const bucket = insertions.get(position) ?? [];
-      bucket.push(message);
+      // The preceding turn owns the idle interval for pagination, while the
+      // receipt itself stays outside that turn (including its usage total).
+      bucket.push(this.replayMessage(source, record, sentAfterTurn ? undefined : sourceTurnId));
       insertions.set(position, bucket);
     }
     const entries: AppServerThreadEntry[] = [];
@@ -380,14 +644,14 @@ export class ThreadCorrespondenceStore {
 
     // Derive compact-message anchors from the timeline merge, since that
     // list omits both activity rows and the source turn metadata.
-    const providerMessages = replay.messages.filter((message) => !storedIds.has(message.id));
+    const providerMessages = replay.messages.filter((message) => !stored.has(message.id));
     const providerMessageIds = new Set(providerMessages.map((message) => message.id));
     const messagesBefore = new Map<string | undefined, AppServerThreadMessageEntry[]>();
     let nextMessageId: string | undefined;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index]!;
       if (providerMessageIds.has(entry.id)) nextMessageId = entry.id;
-      else if (storedIds.has(entry.id) && entry.type === "message") {
+      else if (stored.has(entry.id) && entry.type === "message") {
         const bucket = messagesBefore.get(nextMessageId) ?? [];
         bucket.push(entry);
         messagesBefore.set(nextMessageId, bucket);

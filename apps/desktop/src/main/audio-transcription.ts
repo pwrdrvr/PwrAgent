@@ -9,7 +9,15 @@ const SETTINGS_HINT = "Check the OpenAI project key and Realtime access in Setti
 
 type Outcome = { text: string } | { error: string };
 
-export class AudioDictationSession {
+export interface DictationSession {
+  waitUntilReady(): Promise<void>;
+  readonly listening: boolean;
+  append(pcm: Uint8Array): void;
+  finish(): Promise<string>;
+  close(error?: string, text?: string): void;
+}
+
+export class AudioDictationSession implements DictationSession {
   private readonly socket: WebSocket;
   // Resolve on every terminal path, including cancellation before a caller
   // starts awaiting the final result.

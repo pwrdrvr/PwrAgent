@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import { parse } from "node:path";
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { acpModelMayRunOnLocalProvider } from "@pwragent/shared/codex-model-providers";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import { AcpThreadTitleGenerator } from "../app-server/acp-thread-title-generator";
 
@@ -161,6 +163,174 @@ describe("AcpThreadTitleGenerator", () => {
     expect(sendControlPrompt).toHaveBeenCalledWith({
       sessionId: "qwen-title-helper",
       prompt: "Name this thread",
+    });
+  });
+
+  // Counterexample from a live session: the title helper opened a second
+  // OpenCode session on the thread's Flint model. Flint answers one request at
+  // a time, so the helper waited behind the turn and then evicted its prompt
+  // cache, and the next turn reprocessed 22K tokens.
+  describe("on a thread whose model runs locally", () => {
+    const backend = "acp:opencode" as AcpBackendId;
+    const params = {
+      backend,
+      prompt: "Name this thread",
+      promptVersion: "thread-title-v3",
+      schema: { type: "object" },
+      schemaName: "thread_title",
+      threadId: "ses_flint",
+      timeoutMs: 20_000,
+    };
+    const parentSession = () => ({
+      backendId: backend,
+      sessionId: "ses_flint",
+      cwd: "/repo/project",
+      title: "Untitled thread",
+      createdAt: 1000,
+      updatedAt: 1000,
+      executionMode: "default" as const,
+      acpRuntime: { currentModelId: "flint/flint" },
+      status: "idle" as const,
+    });
+
+    it("names it with the fallback and never opens a session on that model", async () => {
+      const getClient = vi.fn();
+      const fallback = { generateTitle: vi.fn(async () => ({ status: "ok" as const, object: { title: "Flint check" }, model: "gpt-6-luna" })) };
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient,
+        getSession: parentSession,
+        modelRunsLocally: (model) => model === "flint/flint",
+        localModelFallback: fallback,
+      });
+      await expect(generator.generateTitle(params)).resolves.toEqual({
+        status: "ok",
+        object: { title: "Flint check" },
+        model: "gpt-6-luna",
+      });
+      expect(fallback.generateTitle).toHaveBeenCalledWith(params);
+      expect(getClient).not.toHaveBeenCalled();
+    });
+
+    it("sends nothing to a helper session that started on a local default model", async () => {
+      const sendControlPrompt = vi.fn();
+      const startSession = vi.fn(async () => ({
+        ...parentSession(),
+        sessionId: "ses_title_helper",
+        hidden: true,
+      }));
+      const fallback = { generateTitle: vi.fn(async () => ({ status: "ok" as const, object: { title: "Flint check" } })) };
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient: async () => ({
+          cancelSession: vi.fn(),
+          dispose: vi.fn(),
+          ensureSession: vi.fn(),
+          initialize: vi.fn(),
+          loadSession: vi.fn(),
+          readReplay: vi.fn(),
+          refreshSession: vi.fn(),
+          sendControlPrompt,
+          startPrompt: vi.fn(),
+          startSession,
+        }),
+        // The parent's runtime state names no model yet.
+        getSession: () => ({ ...parentSession(), acpRuntime: undefined }),
+        modelRunsLocally: (model) => model === "flint/flint",
+        localModelFallback: fallback,
+      });
+      await expect(generator.generateTitle(params)).resolves.toMatchObject({ status: "ok" });
+      expect(startSession).toHaveBeenCalledTimes(1);
+      expect(sendControlPrompt).not.toHaveBeenCalled();
+      expect(fallback.generateTitle).toHaveBeenCalledWith(params);
+    });
+
+    // Shrunk counterexample: neither the parent nor the started helper
+    // session names a model, and a local provider runs on OpenCode.
+    it("sends nothing when no model is named and a local provider is configured", async () => {
+      const sendControlPrompt = vi.fn();
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient: async () => ({
+          cancelSession: vi.fn(),
+          dispose: vi.fn(),
+          ensureSession: vi.fn(),
+          initialize: vi.fn(),
+          loadSession: vi.fn(),
+          readReplay: vi.fn(),
+          refreshSession: vi.fn(),
+          sendControlPrompt,
+          startPrompt: vi.fn(),
+          startSession: async () => ({ ...parentSession(), sessionId: "ses_title_helper", acpRuntime: undefined }),
+        }),
+        getSession: () => ({ ...parentSession(), acpRuntime: undefined }),
+        modelRunsLocally: (model) => acpModelMayRunOnLocalProvider({
+          backend: "acp:opencode",
+          model,
+          providers: [{ id: "flint", baseUrl: "http://127.0.0.1:18081/v1", local: true }],
+          vaultProviders: [],
+        }),
+      });
+      await expect(generator.generateTitle(params)).resolves.toEqual({
+        status: "unavailable",
+        reason: "acp:opencode_title_generator_local_model",
+      });
+      expect(sendControlPrompt).not.toHaveBeenCalled();
+    });
+
+    // Rule: the title prompt reaches an OpenCode session only when the model
+    // it runs on is known and remote, or OpenCode runs no local provider.
+    it("never sends the title prompt to a model that may be local", async () => {
+      const flintProvider = { id: "flint", baseUrl: "http://127.0.0.1:18081/v1", local: true };
+      const remoteProvider = { id: "refuseless", baseUrl: "https://api.refuseless.com/v1" };
+      const modelArb = fc.option(fc.constantFrom("flint/flint", "refuseless/glm-5"), { nil: undefined });
+      await fc.assert(fc.asyncProperty(modelArb, modelArb, fc.boolean(), async (parent, started, localConfigured) => {
+        const providers = localConfigured ? [flintProvider, remoteProvider] : [remoteProvider];
+        const mayBeLocal = (model: string | undefined) =>
+          acpModelMayRunOnLocalProvider({ backend: "acp:opencode", model, providers, vaultProviders: [] });
+        const sendControlPrompt = vi.fn(async () => ({ text: '{"title":"Named"}' }));
+        const generator = new AcpThreadTitleGenerator({
+          backend,
+          getClient: async () => ({
+            cancelSession: vi.fn(),
+            dispose: vi.fn(),
+            ensureSession: vi.fn(),
+            initialize: vi.fn(),
+            loadSession: vi.fn(),
+            readReplay: vi.fn(),
+            refreshSession: vi.fn(),
+            sendControlPrompt,
+            startPrompt: vi.fn(),
+            startSession: async () => ({
+              ...parentSession(),
+              sessionId: "ses_title_helper",
+              acpRuntime: started ? { currentModelId: started } : undefined,
+            }),
+          }),
+          getSession: () => ({ ...parentSession(), acpRuntime: parent ? { currentModelId: parent } : undefined }),
+          modelRunsLocally: mayBeLocal,
+          localModelFallback: { generateTitle: async () => ({ status: "ok" as const, object: { title: "Fallback" } }) },
+        });
+        await generator.generateTitle(params);
+        const effective = parent ?? started;
+        expect({ parent, started, localConfigured, sent: sendControlPrompt.mock.calls.length > 0 })
+          .toEqual({ parent, started, localConfigured, sent: !mayBeLocal(effective) });
+      }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+    });
+
+    it("keeps the prompt-derived title when no remote helper is available", async () => {
+      const getClient = vi.fn();
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient,
+        getSession: parentSession,
+        modelRunsLocally: () => true,
+      });
+      await expect(generator.generateTitle(params)).resolves.toEqual({
+        status: "unavailable",
+        reason: "acp:opencode_title_generator_local_model",
+      });
+      expect(getClient).not.toHaveBeenCalled();
     });
   });
 });

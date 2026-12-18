@@ -3,11 +3,22 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures/electron-test";
 import { launchElectronApp, threadRowCard } from "./fixtures/electron-app";
+import { closeComposerWherePanel, openComposerWherePanel } from "./fixtures/composer-row";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import type { ReplayFixture } from "../src/main/testing/replay-fixture";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+
+/** Expects the thread's handoffs, in its Where panel, to be enabled or not. */
+async function expectWorkspaceHandoff(page: Page, state: "enabled" | "disabled"): Promise<void> {
+  const where = await openComposerWherePanel(page);
+  const handoff = where.getByRole("button", { name: /^Handoff to / }).first();
+  if (state === "enabled") await expect(handoff).toBeEnabled();
+  else await expect(handoff).toBeDisabled();
+  await closeComposerWherePanel(page);
+}
 
 const turnLifecycleSpecDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -327,12 +338,17 @@ test("completes an accepted turn after settings persistence rejects", async () =
   try {
     await app.window.getByRole("button", { name: /Turn lifecycle replay/i }).first().click();
     await expect(app.window.getByText("lifecycle baseline ready", { exact: true })).toBeVisible();
-    // This isolated profile's trigger rejects exactly the post-acceptance
+    // This isolated profile's triggers reject exactly the post-acceptance
     // fast-mode write. No production fault flag or process hook is needed.
-    db.exec(`CREATE TRIGGER reject_accepted_settings BEFORE UPDATE OF payload ON threads
-      WHEN json_extract(NEW.payload, '$.threadId') = 'thread-turn-lifecycle'
-        AND json_extract(NEW.payload, '$.fastMode') = 1
-      BEGIN SELECT RAISE(ABORT, 'Fixture accepted settings rejected'); END`);
+    // The thread's overlay row may not exist yet (opening a thread writes
+    // nothing), and the store upserts, so the first fast-mode write can be an
+    // INSERT or an UPDATE: reject both.
+    for (const [name, event] of [["update", "UPDATE OF payload"], ["insert", "INSERT"]]) {
+      db.exec(`CREATE TRIGGER reject_accepted_settings_${name} BEFORE ${event} ON threads
+        WHEN json_extract(NEW.payload, '$.threadId') = 'thread-turn-lifecycle'
+          AND json_extract(NEW.payload, '$.fastMode') = 1
+        BEGIN SELECT RAISE(ABORT, 'Fixture accepted settings rejected'); END`);
+    }
     const accepted = await app.window.evaluate(async () => {
       const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
       return await api.startTurn!({ backend: "codex", threadId: "thread-turn-lifecycle",
@@ -470,9 +486,9 @@ test("disables workspace handoff on the focused thread while its turn is active"
       })
     ).toBeVisible();
 
-    await expect(app.window.getByLabel(/^Workspace mode(?::|$)/)).toBeEnabled();
+    await expectWorkspaceHandoff(app.window, "enabled");
     await app.advance({ stepId: "turn-started-active" });
-    await expect(app.window.getByLabel(/^Workspace mode(?::|$)/)).toBeDisabled();
+    await expectWorkspaceHandoff(app.window, "disabled");
 
     await app.window
       .getByRole("button", { name: /Idle workspace handoff replay/i })
@@ -485,7 +501,7 @@ test("disables workspace handoff on the focused thread while its turn is active"
         name: "Idle workspace handoff replay",
       })
     ).toBeVisible();
-    await expect(app.window.getByLabel(/^Workspace mode(?::|$)/)).toBeEnabled();
+    await expectWorkspaceHandoff(app.window, "enabled");
   } finally {
     await app.close();
     await fixture.cleanup();

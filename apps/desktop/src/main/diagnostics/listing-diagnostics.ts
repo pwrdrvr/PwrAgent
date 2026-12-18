@@ -41,11 +41,14 @@ const CAPACITY = 4096;
 const RETENTION_MS = 120_000;
 // Strings are code vocabulary, never request text, error messages, paths or IDs.
 const LABELS = new Set([
+  "runtime-preparation", "provider-thread-start", "release-draft", "directory-publication",
   "transcript", "thread-detail", "selected-detail", "submit-acceptance", "provider-turn-start", "first-send", "thread-start", "input-preparation", "mcp-registration", "mcp-inventory", "usage-durability", "workspace-preparation", "environment-setup",
   "main-sidebar", "star-map", "exact-link", "messaging-browse", "settings", "unknown", "remote-window", "search", "mentions", "agent-tool",
   "directory-index", "directory", "children", "exact", "group-members", "model-inventory", "lens", "star-map-geometry", "messaging-threads", "messaging-projects",
   "demand", "refresh", "continuation", "rebaseline", "pins", "turn", "thread", "metadata", "federation", "messaging-bindings", "timer", "visibility", "event", "cursor-expired", "page-budget", "owner-invalidated", "provider-fallback",
   "turn-cwd", "branch-drift", "transcript-image-roots", "workspace-handoff", "thread-dependency-titles", "retained-owner-membership",
+  "durable-turn-ownership",
+  "thread-todo-owners", "stack-inventory", "forge-thread-scope", "selected-stack-detail", "ipc-list-threads",
   "thread-list", "renderer-navigation-query", "federation-navigation-query", "owner-navigation-metadata", "navigation-snapshot", "startup-prewarm", "startup-provider-refresh", "authentication-recovery", "archive-cleanup", "thread-id-lookup", "agent-thread-inspection", "notification-context", "title-generation", "federation-thread-search",
 ]);
 /** Caller suffixes are fixed code vocabulary, not arbitrary request text. */

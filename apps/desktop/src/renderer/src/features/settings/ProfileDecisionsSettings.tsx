@@ -111,7 +111,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
                     </p>
                   </div>
                   <button
-                    className="button button--ghost settings-danger-button"
+                    className="button button--danger"
                     type="button"
                     aria-label={`Delete ${decision.name}`}
                     onClick={() => setCandidate(decision)}
@@ -130,7 +130,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
             ref={confirmRef}
             aria-labelledby="delete-profile-decision-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="delete-profile-decision-heading">Delete {candidate.name}?</h2>
@@ -145,7 +145,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={deleting}
                 type="button"
                 onClick={() => void remove()}

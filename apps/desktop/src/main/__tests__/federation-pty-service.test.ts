@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { TerminalOutputReader, type TerminalToolContext } from "../terminal/terminal-output-reader";
+import { combineTerminalOutputSources } from "../terminal/terminal-output-source";
 import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -233,6 +235,23 @@ describe("FederationPtyService capability map", () => {
 });
 
 describe("FederationPtyService sessions", () => {
+  it("includes the owner's startup notice before the first shell output", async () => {
+    const pty = new FakePty();
+    const { service, sent } = createHarness({
+      spawnPty: async () => ({
+        pty, cwd: "/owner/home", shell: { file: "/bin/sh", args: [] },
+        startupNotice: "Workspace unavailable.\r\n",
+      }),
+    });
+    const { snapshot } = await service.open("peer-a", OPEN_REQUEST);
+    expect(snapshot?.data).toContain("Workspace unavailable.");
+    pty.emitData("$ ");
+    expect(sent).toContainEqual(expect.objectContaining({
+      method: "pty.output",
+      params: expect.objectContaining({ seq: snapshot!.seq + 1 }),
+    }));
+  });
+
   it("opens with the owner-resolved cwd and audits the open", async () => {
     const { audits, service } = createHarness();
     const opened = await service.open("peer-a", OPEN_REQUEST);
@@ -1003,4 +1022,179 @@ describe("remote terminal snapshots and ownership", () => {
     expect(pty.written).toEqual([]);
     await service.disposeAll();
   });
+});
+
+describe("Federation owner-thread read facade", () => {
+  it("waits for the final checkpoint before discovering or reading an exited shell", async () => {
+    const { service, pty } = createHarness();
+    const context = { backend: "codex" as const, threadId: "thread-1" };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const opened = await service.open("peer-a", OPEN_REQUEST);
+      const replay = service.outputForOwnerThread(context, opened.sessionId)!;
+      const snapshot = replay.snapshot.bind(replay);
+      vi.spyOn(replay, "snapshot").mockImplementationOnce(async () => {
+        await gate;
+        return snapshot();
+      });
+      pty.emitData("final output");
+      pty.emitExit(7);
+      expect(service.outputForOwnerThread(context, opened.sessionId)).toBeUndefined();
+      let listed = false;
+      let read = false;
+      const listing = service.listForOwnerThread(context).then((result) => { listed = true; return result; });
+      const reading = service.snapshotForOwnerThread(context, opened.sessionId).then((result) => { read = true; return result; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(listed).toBe(false);
+      expect(read).toBe(false);
+      release();
+      expect(await listing).toMatchObject([{ sessionId: opened.sessionId, status: "exited", exitCode: 7 }]);
+      expect(await reading).toMatchObject({ data: expect.stringContaining("final output"), seq: 1 });
+    } finally {
+      release();
+      await service.disposeAll();
+    }
+  });
+
+  it("lets the owning agent read viewer-opened output without granting another peer access", async () => {
+    const { service, pty } = createHarness();
+    try {
+      const opened = await service.open("peer-a", OPEN_REQUEST);
+      pty.emitData("\x1b[32mOwner output\x1b[0m");
+      const context = { backend: "codex" as const, threadId: "thread-1" };
+      const remoteSource = {
+        ownerInstanceId: () => "owner",
+        list: (ctx: TerminalToolContext) => service.listForOwnerThread(ctx),
+        replay: (ctx: TerminalToolContext, id: string) => service.outputForOwnerThread(ctx, id),
+        snapshot: (ctx: TerminalToolContext, id: string) => service.snapshotForOwnerThread(ctx, id),
+      };
+      const reader = new TerminalOutputReader(combineTerminalOutputSources(() => "owner", [remoteSource]));
+      const list = await reader.list(context);
+      expect(list.terminals.map((terminal) => terminal.terminalId)).toEqual([opened.sessionId]);
+      expect(await reader.read(context, { ownerInstanceId: "owner", terminalId: opened.sessionId }))
+        .toMatchObject({ data: "Owner output", ownerInstanceId: "owner", kind: "screen_snapshot", format: "plain" });
+      await expect(reader.read(context, { ownerInstanceId: "viewer", terminalId: opened.sessionId, format: "raw" }))
+        .rejects.toThrow("owner");
+      expect(await service.listForOwnerThread({ ...context, threadId: "other" })).toEqual([]);
+      expect(service.outputForOwnerThread({ ...context, backend: "acp:claude" }, opened.sessionId)).toBeUndefined();
+      expect(await service.snapshotForOwnerThread({ ...context, threadId: "other" }, opened.sessionId)).toBeUndefined();
+      expect(await service.list("peer-b", OPEN_REQUEST)).toEqual([]);
+      await expect(service.snapshot("peer-b", { sessionId: opened.sessionId })).rejects.toThrow();
+      expect(() => service.outputForThread("peer-b", "codex", "thread-1", opened.sessionId)).toThrow();
+      expect(() => service.input("peer-b", { sessionId: opened.sessionId, dataBase64: Buffer.from("input").toString("base64") })).toThrow();
+      expect(pty.written).toEqual([]);
+    } finally {
+      await service.disposeAll();
+    }
+  });
+
+  it("revokes owner discovery and all output reads immediately on explicit close", async () => {
+    const { service, pty } = createHarness({ graceMs: 50 });
+    try {
+      const opened = await service.open("peer-a", OPEN_REQUEST);
+      pty.emitData("retained screen");
+      const context = { backend: "codex" as const, threadId: "thread-1" };
+      const reader = new TerminalOutputReader({
+        ownerInstanceId: () => "owner",
+        list: (ctx) => service.listForOwnerThread(ctx),
+        replay: (ctx, id) => service.outputForOwnerThread(ctx, id),
+        snapshot: (ctx, id) => service.snapshotForOwnerThread(ctx, id),
+      });
+      const address = { ownerInstanceId: "owner", terminalId: opened.sessionId };
+      const page = await reader.read(context, { ...address, format: "plain", maxChars: 3 });
+      expect(page.hasMore).toBe(true);
+      vi.useFakeTimers();
+      service.close("peer-a", { sessionId: opened.sessionId });
+      expect(pty.killed).toBe(false);
+      expect((await reader.list(context)).terminals).toEqual([]);
+      expect(service.outputForOwnerThread(context, opened.sessionId)).toBeUndefined();
+      expect(await service.snapshotForOwnerThread(context, opened.sessionId)).toBeUndefined();
+      await expect(reader.read(context, { ...address, format: "raw" })).rejects.toThrow("scope");
+      await expect(reader.read(context, { ...address, format: "plain", cursor: page.nextCursor! })).rejects.toThrow("scope");
+      await vi.advanceTimersByTimeAsync(51);
+      expect(pty.killed).toBe(true);
+      expect(pty.written).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await service.disposeAll();
+    }
+  });
+
+  it("does not cancel disconnect reaping, ack output or extend terminal lifetime", async () => {
+    const { service, pty, sent } = createHarness({ graceMs: 50 });
+    try {
+      const opened = await service.open("peer-a", OPEN_REQUEST);
+      pty.emitData("read me");
+      const context = { backend: "codex" as const, threadId: "thread-1" };
+      await service.snapshotForOwnerThread(context, opened.sessionId);
+      vi.useFakeTimers();
+      service.notifyPeerDisconnected("peer-a");
+      const notifications = sent.length;
+      const resumes = pty.resumeCount;
+      await service.listForOwnerThread(context);
+      expect((await service.snapshotForOwnerThread(context, opened.sessionId))?.data).toContain("read me");
+      expect(service.outputForOwnerThread(context, opened.sessionId)?.read().frames).toHaveLength(1);
+      expect(sent).toHaveLength(notifications);
+      expect(pty.resumeCount).toBe(resumes);
+      expect(pty.written).toEqual([]);
+      await vi.advanceTimersByTimeAsync(51);
+      expect(pty.killed).toBe(true);
+      expect(service.sessionCountForPeer("peer-a")).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await service.disposeAll();
+    }
+  });
+
+  it("retains the remote-shell policy gate for owner reads after permission revocation", async () => {
+    let allowed = true;
+    const { service } = createHarness({ allowOpen: () => allowed });
+    try {
+      const opened = await service.open("peer-a", OPEN_REQUEST);
+      const context = { backend: "codex" as const, threadId: "thread-1" };
+      allowed = false;
+      expect(await service.listForOwnerThread(context)).toEqual([]);
+      expect(service.outputForOwnerThread(context, opened.sessionId)).toBeUndefined();
+      expect(await service.snapshotForOwnerThread(context, opened.sessionId)).toBeUndefined();
+      await expect(service.list("peer-a", OPEN_REQUEST)).rejects.toThrow("disabled");
+      await expect(service.snapshot("peer-a", { sessionId: opened.sessionId })).rejects.toThrow("disabled");
+    } finally {
+      await service.disposeAll();
+    }
+  });
+});
+
+it("keeps raw PTY output separate and decodes split UTF-8 only for the opener", async () => {
+  const { service, pty, sent } = createHarness();
+  const output = vi.fn();
+  const { sessionId } = await service.open("peer-a", OPEN_REQUEST, output);
+  const bytes = Buffer.from("雪");
+  service.inputBytes("peer-a", sessionId, bytes.subarray(0, 1));
+  expect(() => service.inputBytes("peer-b", sessionId, bytes)).toThrow();
+  service.inputBytes("peer-a", sessionId, bytes.subarray(1));
+  expect(pty.written).toEqual(["雪"]);
+  pty.emitData("雪");
+  expect(output).toHaveBeenCalledWith(sessionId, expect.any(Number), bytes);
+  expect(sent.some(item => item.method === "pty.output")).toBe(false);
+  service.close("peer-a", { sessionId });
+});
+
+it("resumes notification delivery when the opening raw transport disconnects", async () => {
+  const { service, pty, sent } = createHarness();
+  const raw = vi.fn();
+  const { sessionId } = await service.open("peer-a", OPEN_REQUEST, raw);
+  try {
+    pty.emitData("before");
+    service.notifyPeerDisconnected("peer-a");
+    service.notifyPeerConnected("peer-a");
+    await vi.waitFor(() => expect(sent.some(item => item.method === "pty.output")).toBe(true));
+    pty.emitData("after");
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(sent).toContainEqual(expect.objectContaining({
+      method: "pty.output", params: { sessionId, seq: 2, dataBase64: Buffer.from("after").toString("base64") },
+    }));
+  } finally {
+    await service.disposeAll();
+  }
 });

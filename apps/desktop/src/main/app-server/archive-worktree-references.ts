@@ -67,9 +67,10 @@ export class ArchiveWorktreeReferences {
     return [...this.owners.get(ownerKey)?.worktrees.values() ?? []].some((row) => row.worktreePath === worktreePath);
   }
 
-  async retain(intent: ArchiveCleanupIntent, worktree: DeferredArchiveWorktree): Promise<void> {
+  async retain(intent: ArchiveCleanupIntent, worktree: DeferredArchiveWorktree, isCurrent?: () => boolean): Promise<void> {
     for (const blocker of worktree.blockers) if (this.observations.has(blocker)) this.beginObservation(blocker);
     const resolved = await canonicalWorktreePaths()(worktree.worktreePath).catch(() => referencePath(worktree.worktreePath));
+    if (isCurrent && !isCurrent()) return;
     // Removal can leave the supplied symlink dangling. Updates to its pending
     // row must retain the identity observed while the checkout still existed.
     const canonical = this.retainedKeys(worktree.worktreePath).values().next().value ?? resolved;

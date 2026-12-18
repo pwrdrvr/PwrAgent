@@ -1,3 +1,5 @@
+import { TaskLineageTree } from "./TaskLineageTree";
+import type { TaskActor, TaskLineage } from "@pwragent/shared/assigned-agents";
 import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricing";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -16,12 +18,23 @@ type ThreadFamilyPricingCardProps = {
   backend: AppServerBackendKind;
   threadId: string;
   federationTarget?: FederationRemoteTarget;
-  /** Ordinary sub-threads directly under this one; zero renders nothing. */
+  includeLineage?: boolean;
   subThreadCount: number;
 };
 
 /** Sub-threads past this many share the neutral swatch and fold into one row. */
 const NAMED_SUB_THREADS = 4;
+
+/** Load more lists this many more tasks than the last read. */
+const LINEAGE_PAGE = 100;
+
+/** What the operator asked the lineage to show instead of the latest turn. */
+type LineageScope = { focus?: TaskActor; limit?: number };
+
+type LineageRead =
+  | { state: "loading"; last?: { lineage?: TaskLineage; readAt: number } }
+  | { state: "failed"; last?: { lineage?: TaskLineage; readAt: number } }
+  | { state: "ready"; lineage?: TaskLineage; readAt: number };
 
 type FamilyRead =
   | { state: "loading" }
@@ -43,29 +56,61 @@ type FamilyRead =
  */
 export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(props: ThreadFamilyPricingCardProps) {
   const read = props.desktopApi?.readThreadFamilyPricing;
-  const enabled = Boolean(read) && props.subThreadCount > 0;
+  const lineageOnly = props.includeLineage && !props.federationTarget && props.subThreadCount === 0;
+  const enabled = Boolean(read) && (props.subThreadCount > 0 || lineageOnly);
   const [result, setResult] = useState<FamilyRead>({ state: "loading" });
   const [refreshes, setRefreshes] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const threadLinks = useThreadLinks();
   const instanceNames = useFederationInstanceNameLookup();
   const ownerInstanceId = props.federationTarget?.instanceId;
+  const [scope, setScope] = useState<LineageScope>();
+  const [scoped, setScoped] = useState<LineageRead>();
+  // A refocused lineage refreshes alone; the family totals keep their own Refresh.
+  const [lineageRefreshes, setLineageRefreshes] = useState(0);
+  const focusKey = scope?.focus ? JSON.stringify(scope.focus) : "";
+  const scopeLimit = scope?.limit;
 
   useEffect(() => {
     if (!enabled || !read) return;
     let current = true;
     // A re-read keeps the last totals on screen until the new ones land.
     setResult((previous) => previous.state === "ready" ? previous : { state: "loading" });
-    read({ backend: props.backend, threadId: props.threadId,
+    read({ ...(lineageOnly ? { lineageOnly: true } : {}), backend: props.backend, threadId: props.threadId,
       ...(ownerInstanceId ? { federationTarget: { scope: "remote", instanceId: ownerInstanceId } as const } : {}),
+      ...(props.includeLineage && !ownerInstanceId && !lineageOnly ? { includeLineage: true } : {}),
     }).then(
       (family) => { if (current) setResult({ state: "ready", family }); },
       () => { if (current) setResult({ state: "failed" }); },
     );
     return () => { current = false; };
-  }, [enabled, read, props.backend, props.threadId, props.subThreadCount, ownerInstanceId, refreshes]);
+  }, [enabled, lineageOnly, read, props.backend, props.threadId, props.subThreadCount, props.includeLineage, ownerInstanceId, refreshes]);
 
-  if (!enabled) return null;
+  // A refocused or longer lineage is its own lineage-only read. Lineage is
+  // read from this machine's tasks, so a remote window never asks for one.
+  useEffect(() => {
+    if (!scope || !read || ownerInstanceId) {
+      setScoped(undefined);
+      return;
+    }
+    let current = true;
+    setScoped((previous) => ({ state: "loading", last: lastLineage(previous) }));
+    read({
+      lineageOnly: true,
+      backend: props.backend,
+      threadId: props.threadId,
+      ...(scope.focus ? { lineageFocus: scope.focus } : {}),
+      ...(scope.limit ? { lineageLimit: scope.limit } : {}),
+    }).then(
+      (family) => { if (current) setScoped({ state: "ready", lineage: family.lineage, readAt: family.readAt }); },
+      () => { if (current) setScoped((previous) => ({ state: "failed", last: lastLineage(previous) })); },
+    );
+    return () => { current = false; };
+    // focusKey and scopeLimit stand for scope; the object itself changes identity on every set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusKey, scopeLimit, read, props.backend, props.threadId, ownerInstanceId, lineageRefreshes]);
+
+  if (!enabled || (lineageOnly && result.state === "loading")) return null;
 
   if (result.state === "loading") {
     return (
@@ -99,15 +144,43 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const subThreads = members.filter((member) => !member.self);
   // A sub-thread can be archived or removed between the sidebar count and
   // the read; with none left there is no family to total.
-  if (!self || subThreads.length === 0) return null;
+  const scopedLast = scoped?.state === "ready" ? scoped : scoped?.last;
+  const shown = scope && scopedLast?.lineage ? scopedLast : { lineage: result.family.lineage, readAt: result.family.readAt };
+  const shownLineage = shown.lineage;
+  const lineage = shownLineage ? (
+    <TaskLineageTree
+      key={shownLineage.focusNodeId ?? shownLineage.root.nodeId}
+      lineage={shownLineage}
+      readAt={shown.readAt}
+      currentThread={{ backend: props.backend, threadId: props.threadId }}
+      scoped={Boolean(scope?.focus)}
+      loading={scoped?.state === "loading"}
+      {...(scoped?.state === "failed" ? { notice: "That view could not be read. Showing the last one." } : {})}
+      onRefresh={() => (scope ? setLineageRefreshes : setRefreshes)((count) => count + 1)}
+      {...(ownerInstanceId ? {} : {
+        onFocus: (focus: TaskActor | undefined) => setScope(focus ? { focus } : undefined),
+        onLoadMore: () => setScope((previous) => ({
+          ...previous,
+          limit: (previous?.limit ?? LINEAGE_PAGE) + LINEAGE_PAGE,
+        })),
+      })}
+    />
+  ) : null;
+  if (!self || subThreads.length === 0) return lineage;
 
   const totalMicros = members.reduce((sum, member) => sum + member.totalCostMicros, 0);
   const subThreadMicros = totalMicros - self.totalCostMicros;
   const unpriced = members.filter((member) => member.unpricedUsageLineCount > 0);
   const unpricedRows = unpriced.reduce((sum, member) => sum + member.unpricedUsageLineCount, 0);
   const unreachable = members.filter((member) => member.unavailable);
-  // Either gap makes the total a floor, not the whole bill.
-  const partial = unpricedRows > 0 || unreachable.length > 0;
+  const omittedSubAgents = members.reduce((sum, member) => sum + (member.omittedSubAgentCount ?? 0), 0);
+  const isMemberPartial = (member: ThreadFamilyPricingMember) =>
+    Boolean(member.unavailable)
+    || member.unpricedUsageLineCount > 0
+    || (member.omittedSubAgentCount ?? 0) > 0;
+  // Any gap makes the total a floor, not the whole bill.
+  const partial = unpricedRows > 0 || unreachable.length > 0 || omittedSubAgents > 0;
+  const subThreadsPartial = subThreads.some(isMemberPartial);
   const machineName = (member: ThreadFamilyPricingMember): string | undefined => member.ownerInstanceId
     ? instanceNames(member.ownerInstanceId, member.instanceLabel ?? "Another machine").label
     : "This machine";
@@ -118,6 +191,7 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const named = subThreads.slice(0, NAMED_SUB_THREADS);
   const folded = subThreads.slice(NAMED_SUB_THREADS);
   const foldedMicros = folded.reduce((sum, member) => sum + member.totalCostMicros, 0);
+  const foldedPartial = folded.some(isMemberPartial);
   const listed = expanded ? subThreads : named;
   const share = (micros: number) => (totalMicros > 0 ? micros / totalMicros : 0);
 
@@ -137,6 +211,8 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
     member.unavailable || (windowOwner && !member.ownerInstanceId) ? undefined : openThread;
 
   return (
+    <>
+    {lineage}
     <div className="rail-summary-card thread-family-pricing">
       <div className="rail-summary-card__header">
         <span className="rail-summary-card__eyebrow">Thread + sub-threads</span>
@@ -147,7 +223,7 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
           {formatTokenUsageMicrosAsUsd(totalMicros)}{partial ? "+" : ""}
         </span>
         <span className="rail-summary-card__secondary">
-          sub-threads {formatTokenUsageMicrosAsUsd(subThreadMicros)}
+          sub-threads {formatTokenUsageMicrosAsUsd(subThreadMicros)}{subThreadsPartial ? "+" : ""}
         </span>
       </div>
       {totalMicros > 0 ? (
@@ -169,6 +245,11 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
         <div className="thread-family-pricing__warning">
           {unpricedRows.toLocaleString()} row{unpricedRows === 1 ? "" : "s"} in {unpriced.length.toLocaleString()}{" "}
           thread{unpriced.length === 1 ? "" : "s"} could not be priced
+        </div>
+      ) : null}
+      {omittedSubAgents > 0 ? (
+        <div className="thread-family-pricing__warning">
+          Excludes {omittedSubAgents.toLocaleString()} Antigravity sub-agent{omittedSubAgents === 1 ? "" : "s"} (not reported over ACP)
         </div>
       ) : null}
       {members.some((member) => member.hasAssumedPricing) ? (
@@ -201,7 +282,9 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
               {expanded ? "Show fewer" : `${folded.length.toLocaleString()} more sub-thread${folded.length === 1 ? "" : "s"}`}
             </span>
             {expanded ? null : (
-              <span className="thread-family-pricing__cost">{formatTokenUsageMicrosAsUsd(foldedMicros)}</span>
+              <span className="thread-family-pricing__cost">
+                {formatTokenUsageMicrosAsUsd(foldedMicros)}{foldedPartial ? "+" : ""}
+              </span>
             )}
           </button>
         ) : null}
@@ -210,15 +293,22 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
         <span>
           {running > 0
             ? `${running.toLocaleString()} thread${running === 1 ? "" : "s"} running`
-            : "Includes sub-agents"}
+            : omittedSubAgents > 0
+              ? "Excludes Antigravity sub-agents"
+              : "Includes sub-agents"}
         </span>
         <button className="thread-family-pricing__refresh" type="button" onClick={() => setRefreshes((count) => count + 1)}>
           Refresh
         </button>
       </div>
     </div>
+    </>
   );
 });
+
+function lastLineage(read: LineageRead | undefined) {
+  return read?.state === "ready" ? read : read?.last;
+}
 
 function FamilyMemberRow(props: {
   member: ThreadFamilyPricingMember;
@@ -238,7 +328,9 @@ function FamilyMemberRow(props: {
       </span>
       {props.member.active ? <span className="thread-family-pricing__live" role="img" aria-label="Running" /> : null}
       <span className="thread-family-pricing__cost">
-        {unavailable ? "not included" : formatTokenUsageMicrosAsUsd(props.member.totalCostMicros)}
+        {unavailable
+          ? "not included"
+          : `${formatTokenUsageMicrosAsUsd(props.member.totalCostMicros)}${(props.member.omittedSubAgentCount ?? 0) > 0 ? "+" : ""}`}
       </span>
     </>
   );

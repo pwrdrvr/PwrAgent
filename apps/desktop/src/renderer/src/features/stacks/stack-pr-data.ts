@@ -1,9 +1,22 @@
 import { buildThreadIdentityKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
-import { compactStackMembership, readCompactStackMemberships, type CompactStackMembership, type StackLayerHealth, type StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { compactStackMembership, readCompactStackMemberships, type CompactStackMembership, type StackLayer, type StackLayerHealth, type StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { federationTargetsEqual } from "../../lib/federated-thread-events";
 import { prPhaseLabel, resolveLifecycleState } from "../pr-status/pr-chip-state";
 
 export const stackRepository = (pr: PrSummary) => `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase();
+
+type StackPullRequestSnapshot = NonNullable<StackLayer["pullRequest"]>;
+
+function isStackMerge(snapshot: StackPullRequestSnapshot) {
+  return (snapshot.lifecycleState ?? snapshot.state) === "merged";
+}
+
+/** Either snapshot for the same PR can confirm a merge first. */
+export function reconcileStackMerge(pr: PrSummary, snapshot: StackPullRequestSnapshot | undefined): PrSummary {
+  if (!snapshot || !isStackMerge(snapshot) || resolveLifecycleState(pr) === "merged") return pr;
+  return { ...pr, state: "merged", lifecycleState: "merged", mergedAt: snapshot.mergedAt, mergeQueue: snapshot.mergeQueue };
+}
 
 export function stackMembershipForPr(thread: NavigationThreadSummary, pr: PrSummary) {
   const repository = stackRepository(pr);
@@ -27,11 +40,39 @@ export function stackThreadKey(thread: NavigationThreadSummary) {
   return buildThreadIdentityKey(thread.source, thread.id);
 }
 
+/**
+ * Finds a stack layer's thread among one navigation snapshot's threads: the
+ * first with the layer's key on the owner's instance, as a scan of the list
+ * would. Every stack drawn shows each of its layers' threads, so the threads
+ * are indexed by key on first use, and a snapshot costs one pass over them
+ * however many layers ask.
+ */
+export function createStackThreadFinder(
+  threads: readonly NavigationThreadSummary[],
+  keyOf: (thread: NavigationThreadSummary) => string = stackThreadKey,
+) {
+  let byKey: Map<string, NavigationThreadSummary[]> | undefined;
+  return (owner: NavigationThreadSummary, key: string) => {
+    if (!byKey) {
+      byKey = new Map();
+      for (const thread of threads) {
+        const threadKey = keyOf(thread);
+        const sameKey = byKey.get(threadKey);
+        if (sameKey) sameKey.push(thread);
+        else byKey.set(threadKey, [thread]);
+      }
+    }
+    return byKey.get(key)?.find((thread) =>
+      federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target));
+  };
+}
+
 const healthLabels: Partial<Record<StackLayerHealth, string>> = {
   needs_restack: "needs restack",
   parent_merged: "parent merged · needs sync",
   needs_push: "needs push",
   remote_ahead: "remote has newer commits",
+  base_unverified: "waiting for stack base evidence",
   drift: "moved outside the stack",
   held: "stack operation in progress",
 };
@@ -41,14 +82,25 @@ export function stackHoldLabel(block: NonNullable<CompactStackMembership["heldBy
     .replace(/settlement unknown$/, "has yet to settle");
 }
 
-export function stackHealthLabel(layer: Pick<CompactStackMembership, "health" | "heldBy">) {
-  return layer.heldBy
-    ? `merge ${stackHoldLabel(layer.heldBy)}`
-    : healthLabels[layer.health];
-}
-
-export function staleStackSpine(health: StackLayerHealth) {
-  return health === "needs_restack" || health === "parent_merged";
+export function describeStackLayerHealth(
+  layer: Pick<CompactStackMembership, "health" | "heldBy"> | undefined,
+  pr: PrSummary | undefined,
+) {
+  if (!layer) {
+    return { label: undefined, stale: false, warnOnTag: false };
+  }
+  const { health, heldBy } = layer;
+  // A journaled operation can still block the next layer after this PR lands.
+  if (pr && resolveLifecycleState(pr) === "merged") {
+    const operationInProgress = health === "held";
+    return { label: operationInProgress ? healthLabels.held : undefined, stale: false, warnOnTag: operationInProgress };
+  }
+  const stale = health === "needs_restack" || health === "parent_merged";
+  return {
+    label: heldBy ? `merge ${stackHoldLabel(heldBy)}` : healthLabels[health],
+    stale,
+    warnOnTag: Boolean(heldBy) || stale || health === "needs_push" || health === "base_unverified",
+  };
 }
 
 export function knownPrStatus(label: string) {
@@ -57,7 +109,9 @@ export function knownPrStatus(label: string) {
 
 export function stackLayerReadiness(pr: PrSummary | undefined, status: string | undefined, health: string | undefined) {
   if (!health) return status;
-  return pr && prPhaseLabel(pr) === "draft" ? "draft" : undefined;
+  const phase = pr && prPhaseLabel(pr);
+  if (phase === "merged") return status;
+  return phase === "draft" ? phase : undefined;
 }
 
 export type StackRollupGroup = {
@@ -73,6 +127,7 @@ export function groupStackRollup(
 ): Array<PrSummary | StackRollupGroup> {
   if (!thread) return [...ordered];
   const memberships = new Map<string, CompactStackMembership>();
+  const merges = new Map<string, StackPullRequestSnapshot>();
   for (const member of readCompactStackMemberships(thread)) {
     const identity = `${member.repository}#${member.number}`;
     if (!memberships.has(identity)) memberships.set(identity, member);
@@ -82,12 +137,15 @@ export function groupStackRollup(
     for (const stack of details) {
       const hasOpenPr = stack.layers.some((layer) => layer.pullRequest?.lifecycleState === "open");
       for (const [index, layer] of stack.layers.entries()) {
-        const identity = `${stack.repository}#${layer.pullRequest?.number}`;
+        const pr = layer.pullRequest;
+        if (!pr) continue;
+        const identity = `${stack.repository}#${pr.number}`;
         if (!attached.has(identity)) continue;
         const compact = memberships.get(identity);
         if (!compact || (compact.key === stack.key && !compact.trunk)) {
           memberships.set(identity, compactStackMembership(stack, index + 1, hasOpenPr)!);
         }
+        if (isStackMerge(pr) && memberships.get(identity)?.key === stack.key) merges.set(identity, pr);
       }
     }
   }
@@ -101,7 +159,8 @@ export function groupStackRollup(
   const groups = new Map<string, StackRollupGroup>();
   const list: Array<PrSummary | StackRollupGroup> = [];
   for (const pr of ordered) {
-    const member = memberships.get(`${stackRepository(pr)}#${pr.number}`);
+    const identity = `${stackRepository(pr)}#${pr.number}`;
+    const member = memberships.get(identity);
     const trunk = member && trunks.get(member.key);
     if (!member || !trunk || member.count < 2) {
       list.push(pr);
@@ -115,7 +174,7 @@ export function groupStackRollup(
       groups.set(member.key, group);
       list.push(group);
     }
-    group.rows.push({ pr, member });
+    group.rows.push({ pr: reconcileStackMerge(pr, merges.get(identity)), member });
   }
   for (const group of groups.values()) {
     group.rows.sort((a, b) => b.member.position - a.member.position);

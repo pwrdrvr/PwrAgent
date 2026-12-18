@@ -1,3 +1,4 @@
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
@@ -5,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   AutomationBacklogPolicy,
+  AutomationScriptBinding,
   AutomationExecutionProfile,
   AutomationPriorRunLookback,
   AutomationRunUsage,
@@ -48,6 +50,7 @@ import {
   buildLegacyEncodedThreadIdentityKey,
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
+import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
 import type { StateDb } from "./state-db.js";
 import { mergeTranscriptEvents } from "@pwragent/owner-core/automation-transcript-merge";
 import type { AutomationRunAdmission, AutomationRunPricingTarget, AutomationStorage, AutomationRecord, CreateAutomationInput, UpdateAutomationInput, CreateAutomationRunInput, PrunedAutomationRunCost, StartupReconciliationInput, StartupReconciliationResult, UpsertAutomationRunArtifactInput } from "@pwragent/owner-core/automation-storage";
@@ -148,7 +151,12 @@ type AutomationRunArtifactRow = {
   payload: string;
 };
 
-type AutomationPayload = {
+type AutomationRouting = {
+  triggers: AutomationTriggerDefinition[];
+  outputActions: AutomationOutputActionDefinition[];
+};
+
+type AutomationPayload = AutomationScriptBinding & {
   taskPrompt: string;
   gate?: AutomationGateConfig;
   triggers?: AutomationTriggerDefinition[];
@@ -157,10 +165,8 @@ type AutomationPayload = {
   executionProfile?: AutomationExecutionProfile;
   priorRunLookback?: AutomationPriorRunLookback;
   outputActions?: AutomationOutputActionDefinition[];
-  connectionRouting?: {
-    triggers: AutomationTriggerDefinition[];
-    outputActions: AutomationOutputActionDefinition[];
-  };
+  connectionRouting?: AutomationRouting;
+  scriptRouting?: AutomationRouting;
   inboundCoalesceWindowMs?: number;
   maxRunsPerHour?: number | null;
   // Additive: a build that predates these ignores them on read, so it runs the
@@ -199,6 +205,15 @@ type AutomationRunArtifactPayload = {
   actionResults?: AutomationOutputActionResult[];
   transcriptEvents: AutomationRunTranscriptEvent[];
 };
+
+// The partial index sorts enabled before paused. Bound candidate decoding
+// even when there are many inbound-only or unsupported script bindings.
+export const dreamingScheduleSql = `
+  SELECT * FROM automations INDEXED BY automation_dreaming_schedule
+  WHERE status IN ('enabled', 'paused')
+    AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.scriptSlug') END = 'dreaming'
+  ORDER BY status, updated_at DESC, automation_id LIMIT 16
+`;
 
 export class AutomationStore implements AutomationStorage {
   /**
@@ -251,6 +266,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend,
       threadId: input.threadId,
       name: input.name,
+      ...automationScriptBinding(input),
       taskPrompt: input.taskPrompt,
       gate: input.gate,
       status: input.status ?? "enabled",
@@ -296,6 +312,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend ?? current.backend,
       threadId: input.threadId ?? current.threadId,
       name: input.name ?? current.name,
+      ...automationScriptBinding(input, current),
       taskPrompt: input.taskPrompt ?? current.taskPrompt,
       gate: input.gate === null ? undefined : input.gate ?? current.gate,
       status: input.status ?? current.status,
@@ -453,6 +470,16 @@ export class AutomationStore implements AutomationStorage {
     return record;
   }
 
+  dreamingSchedule(): DreamingSchedule | undefined {
+    for (const row of this.stateDb.raw.prepare(dreamingScheduleSql).iterate()) {
+      const record = this.recordFromRow(row as AutomationRow);
+      if (!record?.schedule || record.executionMode !== "script") continue;
+      const { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus } = record;
+      return { id: record.id, backend, threadId, status, schedule: record.schedule, nextRunAt, lastRunAt, lastRunStatus };
+    }
+    return undefined;
+  }
+
   listAutomations(options: { includeDeleted?: boolean } = {}): AutomationRecord[] {
     const rows = this.stateDb.raw
       .prepare("SELECT * FROM automations ORDER BY updated_at DESC")
@@ -482,6 +509,17 @@ export class AutomationStore implements AutomationStorage {
     return rows
       .map((row) => this.recordFromRow(row))
       .filter((record): record is AutomationRecord => Boolean(record));
+  }
+
+  hasNonDeletedThreadAutomation(identity: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
+    // Two index seeks skip deleted history and include statuses from newer owners.
+    const row = this.stateDb.raw.prepare(`
+      SELECT 1 FROM automations WHERE backend = ? AND thread_id = ? AND status < 'deleted'
+      UNION ALL
+      SELECT 1 FROM automations WHERE backend = ? AND thread_id = ? AND status > 'deleted'
+      LIMIT 1
+    `).get(identity.backend, identity.threadId, identity.backend, identity.threadId);
+    return row !== undefined;
   }
 
   listAutomationsForThread(params: {
@@ -792,6 +830,7 @@ export class AutomationStore implements AutomationStorage {
   }
 
   markRunTerminal(params: {
+    usage?: AutomationRunUsage;
     runId: string;
     status: Extract<AutomationRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
     completedAt?: number;
@@ -808,6 +847,7 @@ export class AutomationStore implements AutomationStorage {
     const completedAt = params.completedAt ?? params.now ?? Date.now();
     const run = this.updateRun(params.runId, {
       status: params.status,
+      usage: params.usage,
       completedAt,
       errorMessage: params.errorMessage,
       skipReason: params.skipReason,
@@ -1247,6 +1287,7 @@ export class AutomationStore implements AutomationStorage {
     runId: string,
     input: {
       status: AutomationRunStatus;
+      usage?: AutomationRunUsage;
       queuedAt?: number;
       startedAt?: number;
       completedAt?: number;
@@ -1274,6 +1315,7 @@ export class AutomationStore implements AutomationStorage {
       const nextRun: StoredAutomationRun = {
         ...current,
         status: acceptsLifecycle ? input.status : current.status,
+        usage: acceptsLifecycle ? input.usage ?? current.usage : current.usage,
         queuedAt: current.queuedAt ?? (acceptsLifecycle ? input.queuedAt : undefined),
         startedAt: current.startedAt ?? (acceptsLifecycle ? input.startedAt : undefined),
         completedAt: current.completedAt ?? (acceptsLifecycle ? input.completedAt : undefined),
@@ -1333,18 +1375,22 @@ export class AutomationStore implements AutomationStorage {
       trigger.kind === "inbound_message" && trigger.conversation.connectionId !== undefined)
       || record.outputActions.some((action) =>
         action.kind === "messaging_target" && action.target.connectionId !== undefined);
+    const script = record.executionMode === "script";
+    const routing = { triggers: record.triggers, outputActions: record.outputActions };
     const payload: AutomationPayload = {
+      ...automationScriptBinding(record),
       taskPrompt: record.taskPrompt,
       gate: record.gate,
-      // Pre-connection readers skip definitions with an explicit empty trigger
-      // list and no schedule. Their tools cannot enumerate or run these routes.
-      triggers: connectionScoped ? [] : record.triggers,
-      schedule: connectionScoped ? undefined : record.schedule,
+      // Older owners (including connection-aware ones) must see no runnable
+      // route. Otherwise they would submit a script as a provider turn.
+      triggers: script || connectionScoped ? [] : record.triggers,
+      schedule: script || connectionScoped ? undefined : record.schedule,
       scheduleSummary: record.scheduleSummary,
       executionProfile: record.executionProfile,
       priorRunLookback: record.priorRunLookback,
-      ...(connectionScoped
-        ? { connectionRouting: { triggers: record.triggers, outputActions: record.outputActions } }
+      ...(script
+        ? { scriptRouting: routing }
+        : connectionScoped ? { connectionRouting: routing }
         : { outputActions: record.outputActions }),
       inboundCoalesceWindowMs: record.inboundCoalesceWindowMs,
       maxRunsPerHour: record.maxRunsPerHour,
@@ -1586,9 +1632,12 @@ export class AutomationStore implements AutomationStorage {
       this.noteAutomationLoadIssue(row, "The automation's stored data is corrupt.");
       return undefined;
     }
+    const routing = payload.executionMode === "script"
+      ? payload.scriptRouting ?? payload.connectionRouting
+      : payload.connectionRouting;
     const triggers = normalizeAutomationTriggers({
       schedule: payload.schedule,
-      triggers: payload.connectionRouting?.triggers ?? payload.triggers,
+      triggers: routing?.triggers ?? payload.triggers,
     }, this.options.warn);
     if (Array.isArray(payload.triggers) && triggers.length === 0) {
       this.noteAutomationLoadIssue(
@@ -1613,6 +1662,7 @@ export class AutomationStore implements AutomationStorage {
       backend: row.backend,
       threadId: row.thread_id,
       name: row.name,
+      ...automationScriptBinding(payload),
       taskPrompt: payload.taskPrompt,
       gate: payload.gate,
       status: row.status,
@@ -1626,7 +1676,7 @@ export class AutomationStore implements AutomationStorage {
           : formatAutomationTriggerSummary(triggers)),
       backlogPolicy: row.backlog_policy,
       executionProfile: payload.executionProfile,
-      outputActions: normalizeAutomationOutputActions(payload.connectionRouting?.outputActions ?? payload.outputActions),
+      outputActions: normalizeAutomationOutputActions(routing?.outputActions ?? payload.outputActions),
       maxRunsPerHour: resolveAutomationRunsPerHour(payload.maxRunsPerHour),
       runTimeoutMs: resolveAutomationRunTimeoutMs(payload.runTimeoutMs),
       dailyRunLimit: resolveAutomationDailyRunLimit(payload.dailyRunLimit),

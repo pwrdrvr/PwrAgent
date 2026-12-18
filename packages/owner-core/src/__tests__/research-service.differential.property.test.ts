@@ -83,6 +83,23 @@ describe("research service, validated against projections", () => {
     }), { numRuns: 60 });
     expect(withdrawals, "resumes withdrawn at the limit").toBeGreaterThan(0);
   });
+
+  it("agrees on late terminal observations for a withdrawn resume and its cut-off turn", async () => {
+    const storage = new MemoryResearchStorage();
+    const start = step("start");
+    await expectResearchServicesAgree(uuid, [
+      start,
+      step("restart"),
+      step("resume", { actor: 3, faults: { ...start.faults, notify: "queued" } }),
+      step("observe_end"),
+      step("work", { actor: 3, variant: 19, faults: { ...start.faults, cancel: "error" } }),
+      step("observe_end"),
+      step("observe_queue", { variant: 3, flag: false }),
+    ], storage, (id) => storage.records.get(id));
+    const runId = [...storage.records.keys()][0]!;
+    expect(storage.header(runId)?.activeWorkers).toBe(0);
+    expect(storage.readItem(runId, "a1")?.work.state).toBe("cancelled");
+  });
 });
 
 const step = (kind: ResearchDifferentialStep["kind"], fields: Partial<ResearchDifferentialStep> = {}): ResearchDifferentialStep => ({

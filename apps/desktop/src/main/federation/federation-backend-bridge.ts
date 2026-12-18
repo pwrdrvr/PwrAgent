@@ -1,4 +1,33 @@
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import {
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnRequest,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
+export {
+  FEDERATION_FORK_THREAD_INGRESS_POLICY,
+  FEDERATION_REPLACE_QUEUED_MESSAGE_INGRESS_POLICY,
+  FEDERATION_START_THREAD_INGRESS_POLICY,
+  FEDERATION_START_TURN_INGRESS_POLICY,
+  FEDERATION_STEER_TURN_INGRESS_POLICY,
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageIngressFieldPolicy,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnIngressFieldPolicy,
+  type FederationStartTurnRequest,
+  type FederationStripOrForwardPolicy,
+  type FederationTurnInputBlobReference,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
 import { registerNavigationBackendHandlers, type NavigationBackendOperations } from "./federation-navigation-handlers";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
@@ -6,6 +35,21 @@ import type {
   ManageThreadDependenciesRequest,
   ManageThreadDependenciesResponse,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  readSetThreadSettledRequest,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementResponse,
+  readSettleDirectoryUnpinnedRequest,
+  type SetThreadSettledRequest,
+  type SetThreadSettledResponse,
+  type SettleDirectoryUnpinnedRequest,
+  type SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import {
+  readSetThreadSnoozeRequest,
+  type SetThreadSnoozeRequest,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -14,7 +58,20 @@ import {
   federationReviewRoute,
   type FederationBackendMethod,
 } from "@pwragent/federation/federation-backend-methods";
-import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
+import type {
+  LaunchpadCreationRequest,
+  LaunchpadCreationResponse,
+  ReadTranscriptPdfRequest,
+  ReadTranscriptPdfResponse,
+  RenderTranscriptPdfCoverRequest,
+  RenderTranscriptPdfCoverResponse,
+} from "@pwragent/shared/contracts/agent";
+import {
+  MAX_TRANSCRIPT_PDF_CHUNK_BYTES,
+  MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES,
+  type ReadRetainedTranscriptPdfChunkRequest,
+  type ReadRetainedTranscriptPdfChunkResponse,
+} from "../pdf/transcript-pdf-cover";
 export { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { ForgeReadError, type ForgeReadRequest } from "../pr-status/forge-tool-contract";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
@@ -22,9 +79,72 @@ import {
   THREAD_PULL_REQUEST_MERGE_FORBIDDEN_MESSAGE,
   THREAD_PULL_REQUEST_MERGE_UNSUPPORTED_MESSAGE,
 } from "../pr-status/thread-pull-request-merge-federation";
+import {
+  THREAD_GIT_ACTIONS_FORBIDDEN_MESSAGE,
+  THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
+} from "../app-server/thread-git-actions-federation";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type {
+  FactoryPeerProjectsRequest,
+  FactoryPeerProjectsResponse,
+  FactoryPeerPrStatesRequest,
+  FactoryPeerPrStatesResponse,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerPoliciesRequest,
+  FactoryPeerPoliciesResponse,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySetPeerAutopilotModeResponse,
+  FactorySyncRefineryAssignmentRequest,
+  FactorySyncRefineryAssignmentResponse,
+} from "@pwragent/shared/factory-refinery";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryPeerLocalItemsRequest,
+  FactoryPeerLocalItemsResponse,
+} from "@pwragent/shared/factory-workflow";
+import {
+  validateFactoryPeerLocalItemsRequest,
+  validateFactoryPeerPoliciesRequest,
+  validateFactoryPeerProjectsRequest,
+  validateFactoryPeerPrStatesRequest,
+  validateFactoryRemoteAdvanceStepRequest,
+  validateFactoryRemoteControlContinuationRequest,
+  validateFactoryRemoteOpenPrRequest,
+  validateFactorySetPeerAutopilotModeRequest,
+  validateFactorySyncRefineryAssignmentRequest,
+} from "../factory/factory-federation-peer";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+  ThreadGitActionRefusal,
+} from "@pwragent/shared/contracts/thread-git-actions";
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
 const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
+// Each covers the owner's own worst case, so a viewer never reports a switch
+// or a push as failed while the owner is still running it. The owner gives
+// each Git read 15s and each write 120s (thread-git-actions.ts).
+/** Branch-state reads (15s each), then `git switch` (120s). */
+const SWITCH_THREAD_BRANCH_TIMEOUT_MS = 240_000;
+/** Six reads plus two per remote, 15s each. */
+const READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS = 180_000;
+/** The owner's Commit messages helper may take 90s; a late draft only falls back to typing one. */
+const DRAFT_THREAD_COMMIT_MESSAGE_TIMEOUT_MS = 120_000;
+/** The plan's reads, then `git add`, `git commit` and `git push` at 120s each. */
+const COMMIT_AND_PUSH_THREAD_TIMEOUT_MS = 600_000;
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -57,7 +177,12 @@ import type {
   SetProjectForgeAutomationRequest,
   SetProjectForgeAutomationResponse,
 } from "@pwragent/shared/project-forge-automation";
-import { projectFederationThreadRead, materializeFederationThreadRead, type FederationThreadReadResponse } from "./federation-thread-read";
+import {
+  federationReadThreadDedupKey,
+  projectFederationThreadRead,
+  materializeFederationThreadRead,
+  type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
+} from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { projectFederatedLaunchpad } from "@pwragent/shared/contracts/navigation";
 import type {
@@ -75,6 +200,7 @@ import type {
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
 import { conditionalThreadRead } from "../app-server/conditional-thread-read";
+import { MAX_QUESTIONNAIRE_ANSWER_IMAGES } from "../app-server/questionnaire-answer-images";
 import {
   validateArchivedThreadLookup,
   type FederationArchivedThreadLookupRequest,
@@ -94,7 +220,6 @@ import type {
   AppServerListSkillsResponse,
   AppServerListThreadsRequest,
   AppServerListThreadsResponse,
-  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerLocalFileInputItem,
   AppServerLocalImageInputItem,
@@ -126,6 +251,8 @@ import type {
   CancelQueuedTurnResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   MoveQueuedTurnRequest,
   MoveQueuedTurnResponse,
   SetQueuedTurnPausedRequest,
@@ -151,6 +278,9 @@ import type {
   EnsureDirectoryLaunchpadResponse,
   InterruptTurnRequest,
   InterruptTurnResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   ListModelSettingsRecentsRequest,
@@ -189,7 +319,6 @@ import type {
   SetThreadModelSettingsResponse,
   SteerTurnRequest,
   SteerTurnResponse,
-  StartTurnRequest,
   StartTurnResponse,
   StartReviewRequest,
   StartReviewResponse,
@@ -203,6 +332,8 @@ import type {
   StopCodexEnvironmentActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
   UpdateThreadExpectedBranchRequest,
@@ -246,8 +377,8 @@ import type {
   SetDirectoryPinResponse,
   ReorderDirectoryPinsRequest,
   ReorderDirectoryPinsResponse,
-  NavigationQueryPage,
-  NavigationQueryRequest,
+  FederationNavigationPageResult,
+  FederationNavigationPageRequest,
   NavigationQueueProjection,
   NavigationQueueProjectionRequest,
   NavigationLaunchpadConfigRequest,
@@ -325,12 +456,14 @@ import {
   normalizeNavigationSnapshotThreadKeys,
 } from "@pwragent/shared/contracts/navigation";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
+import type { RemoteProjectAction, RemoteProjectRequest, RemoteProjectResult } from "@pwragent/shared/contracts/remote-projects";
 import type { FederationRouter } from "./federation-router";
 import { hasFederationErrorCode } from "./federation-rpc";
 import type {
   FederationRpcEndpoint,
   FederationRpcRequestOptions,
 } from "./federation-rpc";
+import { retainReplayAudio } from "../app-server/retain-replay-audio";
 import {
   fitNormalizedReplayWithinByteBudget,
   pageNormalizedReplay,
@@ -369,6 +502,176 @@ export type FederatedTranscriptImageResponse = {
   mimeType: string;
 };
 
+export type FederationReadTranscriptPdfRequest = ReadRetainedTranscriptPdfChunkRequest;
+export type FederationReadTranscriptPdfResponse = ReadRetainedTranscriptPdfChunkResponse;
+
+/** What a viewer hears when the owning instance predates federated PDF reads. */
+export const TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE =
+  "Update PwrAgent on the owning instance to view this PDF.";
+
+/**
+ * Maximum chunks accepted for one federated PDF read. With 2 MiB chunks a
+ * 64 MiB PDF takes 32 chunks; allowing up to 256 lets an owner cap chunks as
+ * low as 256 KiB while preventing a hostile peer from stalling with tiny chunks.
+ */
+export const MAX_TRANSCRIPT_PDF_READ_CHUNKS = 256;
+const TRANSCRIPT_PDF_HEADER_PREFIX = Buffer.from("%PDF-");
+const CANONICAL_BASE64_BODY = /^[A-Za-z0-9+/]*$/;
+
+function isCanonicalBase64(value: string, expectedBytes: number): boolean {
+  const expectedLength = Math.ceil(expectedBytes / 3) * 4;
+  if (value.length !== expectedLength) return false;
+  const remainder = expectedBytes % 3;
+  const expectedPadding = remainder === 0 ? 0 : 3 - remainder;
+  const bodyLength = expectedLength - expectedPadding;
+  if (expectedPadding > 0 && !value.endsWith("=".repeat(expectedPadding))) {
+    return false;
+  }
+  return CANONICAL_BASE64_BODY.test(value.slice(0, bodyLength));
+}
+
+/**
+ * Assemble a peer's retained PDF from bounded `backend.readTranscriptPdf`
+ * chunks. Single-chunk PDFs return in one round trip with no extra copy;
+ * multi-chunk PDFs pre-allocate once (`O(n)` total bytes copied) and enforce
+ * the 64 MB ceiling, PDF signature, canonical base64, consistent `fileVersion`,
+ * exact chunk bounds, chunk count cap, and optional abort signal.
+ */
+export async function readFederatedTranscriptPdf(
+  fetchChunk: (
+    request: FederationReadTranscriptPdfRequest,
+    signal?: AbortSignal,
+  ) => Promise<FederationReadTranscriptPdfResponse>,
+  request: { path: string },
+  options?: {
+    chunkBytes?: number;
+    maxTotalBytes?: number;
+    maxChunks?: number;
+    signal?: AbortSignal;
+  },
+): Promise<ReadTranscriptPdfResponse> {
+  const maxChunkBytes = options?.chunkBytes ?? MAX_TRANSCRIPT_PDF_CHUNK_BYTES;
+  const maxTotalBytes = options?.maxTotalBytes ?? MAX_TRANSCRIPT_PDF_VIEW_FILE_BYTES;
+  const maxChunks = options?.maxChunks ?? MAX_TRANSCRIPT_PDF_READ_CHUNKS;
+  const signal = options?.signal;
+
+  let offset = 0;
+  let totalBytes: number | undefined;
+  let expectedFileVersion: string | undefined;
+  let hasExpectedFileVersion = false;
+  let assembled: Uint8Array | undefined;
+  let chunks = 0;
+
+  while (totalBytes === undefined || offset < totalBytes) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("PDF transfer cancelled.");
+    }
+    if (chunks >= maxChunks) {
+      throw new Error("The remote PDF exceeded the maximum number of transfer chunks.");
+    }
+    chunks += 1;
+    let chunk: FederationReadTranscriptPdfResponse;
+    try {
+      chunk = await fetchChunk(
+        {
+          path: request.path,
+          offset,
+          maxBytes: maxChunkBytes,
+        },
+        signal,
+      );
+    } catch (error) {
+      if (hasFederationErrorCode(error, "method_not_found")) {
+        throw new Error(TRANSCRIPT_PDF_READ_UNSUPPORTED_MESSAGE, { cause: error });
+      }
+      throw error;
+    }
+    if (!chunk || typeof chunk !== "object") {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      chunk.fileVersion !== undefined
+      && (typeof chunk.fileVersion !== "string" || chunk.fileVersion.length === 0)
+    ) {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      typeof chunk.totalBytes !== "number"
+      || !Number.isSafeInteger(chunk.totalBytes)
+      || chunk.totalBytes < TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+    if (chunk.totalBytes > maxTotalBytes) {
+      throw new Error("This PDF is too large to preview.");
+    }
+    if (totalBytes === undefined) {
+      totalBytes = chunk.totalBytes;
+      expectedFileVersion = chunk.fileVersion;
+      hasExpectedFileVersion = true;
+    } else if (
+      chunk.totalBytes !== totalBytes
+      || (hasExpectedFileVersion && chunk.fileVersion !== expectedFileVersion)
+    ) {
+      throw new Error("The remote PDF changed while it was being read.");
+    }
+    if (
+      typeof chunk.offset !== "number"
+      || chunk.offset !== offset
+      || typeof chunk.bytesRead !== "number"
+      || !Number.isSafeInteger(chunk.bytesRead)
+      || chunk.bytesRead <= 0
+      || chunk.bytesRead > maxChunkBytes
+      || offset + chunk.bytesRead > totalBytes
+    ) {
+      throw new Error("The remote PDF returned out-of-bounds data.");
+    }
+    if (
+      typeof chunk.dataBase64 !== "string"
+      || !isCanonicalBase64(chunk.dataBase64, chunk.bytesRead)
+    ) {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    const decoded = Buffer.from(chunk.dataBase64, "base64");
+    if (decoded.byteLength !== chunk.bytesRead) {
+      throw new Error("The remote PDF returned malformed chunk data.");
+    }
+    if (
+      offset === 0
+      && chunk.bytesRead >= TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && !decoded.subarray(0, TRANSCRIPT_PDF_HEADER_PREFIX.byteLength)
+        .equals(TRANSCRIPT_PDF_HEADER_PREFIX)
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+    if (offset === 0 && chunk.bytesRead === totalBytes) {
+      return {
+        data: new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength),
+      };
+    }
+    assembled ??= new Uint8Array(totalBytes);
+    assembled.set(decoded, offset);
+    offset += chunk.bytesRead;
+    if (
+      offset >= TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && offset - chunk.bytesRead < TRANSCRIPT_PDF_HEADER_PREFIX.byteLength
+      && !Buffer.from(
+        assembled.buffer,
+        assembled.byteOffset,
+        TRANSCRIPT_PDF_HEADER_PREFIX.byteLength,
+      ).equals(TRANSCRIPT_PDF_HEADER_PREFIX)
+    ) {
+      throw new Error("The remote attachment is not a PDF.");
+    }
+  }
+  if (!assembled || offset !== totalBytes) {
+    throw new Error("The remote PDF transfer ended before all bytes arrived.");
+  }
+  return { data: assembled };
+}
+
 /**
  * `backend.readTurnAssistantReply`: the reply one finished turn wrote, for a
  * messaging gateway posting it. The owner reads that turn alone.
@@ -391,11 +694,6 @@ export type FederationReadTurnAssistantReplyResponse = {
   message: AppServerThreadMessage | null;
 };
 
-export type FederationStartTurnRequest = StartTurnRequest & {
-  messageOrigin?: AppServerThreadMessageOrigin;
-  delivery?: "new_turn";
-};
-
 /** The caller supplies the receiver's authenticated peer and messaging-route admission. */
 export function federationTurnInputSource(
   sourceInstanceId: string,
@@ -412,23 +710,6 @@ export function federationTurnInputSource(
   return resolveTurnInputSource({ messageOrigin });
 }
 
-export type FederationReplaceQueuedMessageRequest = {
-  backend: StartTurnRequest["backend"];
-  threadId: string;
-  queueEntryId: string;
-  input: AppServerTurnInputItem[];
-  messageOrigin?: AppServerThreadMessageOrigin;
-};
-
-export type FederationTurnInputBlobReference = {
-  type: "federationBlob";
-  transferId: string;
-};
-
-export type FederationWireTurnInputItem =
-  | AppServerTurnInputItem
-  | FederationTurnInputBlobReference;
-
 export type FederationStarMapIntakeAttachment =
   | Pick<AppServerLocalImageInputItem, "type" | "name" | "path">
   | Pick<AppServerLocalFileInputItem, "type" | "name" | "path">;
@@ -442,6 +723,47 @@ type FederationWireStarMapIntakeRequest =
   Omit<FederationStarMapIntakeRequest, "attachments"> & {
     attachments?: FederationWireTurnInputItem[];
   };
+
+type FederationWireSubmitServerRequestRequest =
+  Omit<SubmitServerRequestRequest, "answerImages"> & {
+    answerImages?: Array<{
+      questionId: string;
+      image: FederationWireTurnInputItem;
+    }>;
+  };
+
+/**
+ * Resolve a viewer's answer screenshots into owner-local images. Only blobs
+ * the viewer uploaded resolve; a raw owner path from a peer is refused.
+ */
+async function resolveFederationAnswerImages(
+  resolver: ResolveIncomingFederationTurnInput | undefined,
+  wireImages: FederationWireSubmitServerRequestRequest["answerImages"],
+  sourceInstanceId: FederationInstanceId,
+): Promise<SubmitServerRequestRequest["answerImages"]> {
+  if (!wireImages) return undefined;
+  if (!Array.isArray(wireImages)) {
+    throw new Error("Invalid answer images.");
+  }
+  // Refuse before fetching: every blob named here would be downloaded.
+  if (wireImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+    throw new Error(
+      `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+    );
+  }
+  const images = await resolveFederationTurnInput(
+    resolver,
+    wireImages.map((entry) => entry.image),
+    sourceInstanceId,
+  );
+  return wireImages.map((entry, index) => {
+    const image = images[index];
+    if (typeof entry.questionId !== "string" || image?.type !== "localImage") {
+      throw new Error("Answer images must resolve to staged local images.");
+    }
+    return { questionId: entry.questionId, image };
+  });
+}
 
 type FederationWireControlActiveTurnRequest =
   Omit<ControlActiveTurnRequest, "input"> & {
@@ -708,9 +1030,11 @@ export function additionalFederationBackendCapabilities(
   envelope: FederationRequestEnvelope,
 ): readonly FederationCapability[] {
   const required: FederationCapability[] = [];
-  const payload = envelope.params as { messageOrigin?: { kind?: string; causalMessagingSource?: unknown }; request?: { messageOrigin?: { kind?: string; causalMessagingSource?: unknown } } } | undefined;
+  type PlacementOrigin = Pick<AppServerThreadMessageOrigin, "kind" | "causalMessagingSource" | "causalMessagingAmbiguous">;
+  const payload = envelope.params as { messageOrigin?: PlacementOrigin; request?: { messageOrigin?: PlacementOrigin } } | undefined;
   const origin = envelope.method === FEDERATION_BACKEND_METHODS.submitTurnRequest ? payload?.request?.messageOrigin : payload?.messageOrigin;
   if (origin?.kind === "messaging" || origin?.causalMessagingSource
+    || (envelope.method === FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad && origin?.causalMessagingAmbiguous)
     || envelope.method === FEDERATION_BACKEND_METHODS.startMessagingClaudeReview) required.push("messaging_route");
   if (envelope.method === FEDERATION_BACKEND_METHODS.updateSubthreadOrder
     && (envelope.params as UpdateSubthreadOrderRequest | undefined)?.archivePromotion) required.push("archive_subthread_promotion_v1");
@@ -720,8 +1044,11 @@ export function additionalFederationBackendCapabilities(
     || envelope.method === FEDERATION_BACKEND_METHODS.getSteerRequest) required.push("durable_steer_requests_v1");
   if (envelope.method === FEDERATION_BACKEND_METHODS.steerTurn
     && (envelope.params as Partial<SteerTurnRequest> | undefined)?.fallback) required.push("scheduled_actions");
-  if (envelope.method === FEDERATION_BACKEND_METHODS.listSkills
-    && (envelope.params as AppServerListSkillsRequest | undefined)?.backend === "acp:antigravity") required.push("file_pull");
+  if (envelope.method === FEDERATION_BACKEND_METHODS.callMcpAppTool) required.push("thread_detail");
+  if (envelope.method === FEDERATION_BACKEND_METHODS.listSkills) {
+    const backend = (envelope.params as AppServerListSkillsRequest | undefined)?.backend;
+    if (backend === "acp:antigravity" || backend === "acp:grok") required.push("file_pull");
+  }
   if (envelope.method === FEDERATION_BACKEND_METHODS.setThreadJobMonitorCreation) required.push("turn_control");
   return required;
 }
@@ -781,8 +1108,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     threadId: string;
   }): Promise<ThreadAdmissionState>;
   readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse>;
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData>;
   /**
    * Optional on owner adapters: an owner without it does not advertise
    * `turn_assistant_reply`, and a gateway reads a transcript page instead.
@@ -800,6 +1127,13 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   readTranscriptImage(
     request: FederationReadTranscriptImageRequest,
   ): Promise<FederatedTranscriptImageResponse>;
+  readTranscriptAudio?(request: { path: string }): Promise<string>;
+  renderTranscriptPdfCover?(
+    request: RenderTranscriptPdfCoverRequest,
+  ): Promise<RenderTranscriptPdfCoverResponse>;
+  readTranscriptPdf?(
+    request: FederationReadTranscriptPdfRequest,
+  ): Promise<FederationReadTranscriptPdfResponse>;
   supportsMessagingPdfTools?(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean>;
   listSkills(
     request?: AppServerListSkillsRequest,
@@ -810,6 +1144,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   acknowledgeThreadEnvironmentFailure?(request: AcknowledgeThreadEnvironmentFailureRequest): Promise<AcknowledgeThreadEnvironmentFailureResponse>;
   setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse>;
   /**
    * Wait Until Done, which v1.3.15 folded into Continue After. Peers on
@@ -828,6 +1163,12 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<SetThreadLockResponse>;
   setThreadCheckoutHibernation?(request: SetThreadCheckoutHibernationRequest): Promise<SetThreadCheckoutHibernationResponse>;
   setThreadPin(request: SetThreadPinRequest): Promise<SetThreadPinResponse>;
+  /** Settle on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
+  settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
+  /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  undoThreadPlacementV1?(tokens: string[]): Promise<UndoThreadPlacementResponse>;
+  setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
   ): Promise<ReorderThreadPinsResponse>;
@@ -876,7 +1217,17 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationMergeThreadPullRequestResultV1>;
+  /**
+   * Optional on owner adapters so a viewer of an older owner receives
+   * method_not_found and offers no branch switch or Commit & push. The owner
+   * parses each request against its own allowlist.
+   */
+  switchThreadBranch?(request: unknown): Promise<SwitchThreadBranchResponse>;
+  readThreadCommitPushPlan?(request: unknown): Promise<ReadThreadCommitPushPlanResponse>;
+  draftThreadCommitMessage?(request: unknown): Promise<DraftThreadCommitMessageResponse>;
+  commitAndPushThread?(request: unknown): Promise<CommitAndPushThreadResponse>;
   /**
    * Optional on owner adapters, like `moveQueuedTurn`: an owner without
    * `project_forge_automation` answers method_not_found.
@@ -911,6 +1262,10 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   releaseQueuedTurn(
     request: ReleaseQueuedTurnRequest,
   ): Promise<ReleaseQueuedTurnResponse>;
+  /** Optional so older owners answer method_not_found cleanly. */
+  controlThreadTurnRecovery?(
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
    * method_not_found and can say which instance to update.
@@ -953,6 +1308,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse>;
+  readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse>;
+  callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown>;
   listThreadMcpServers(
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse>;
@@ -1006,6 +1363,9 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse>;
+  approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse>;
   runCodexEnvironmentAction(
     request: RunCodexEnvironmentActionRequest,
   ): Promise<RunCodexEnvironmentActionResponse>;
@@ -1079,6 +1439,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: RemoveLockedThreadWorktreesRequest,
   ): Promise<RemoveLockedThreadWorktreesResponse>;
   renameThread(request: RenameThreadRequest): Promise<RenameThreadResponse>;
+  applicationWorkspaceExists(targetPath: string): Promise<boolean>;
   readApplications(): Promise<DesktopApplicationsSnapshot>;
   openApplication(
     request: OpenDesktopApplicationRequest,
@@ -1104,11 +1465,58 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: FederationStarMapIntakeRequest,
     turnInputSource: "federation",
   ): Promise<StarMapIntakeResponse>;
+  /** Federated Factory peer reads & remote step execution (`factory_federation_v1`). */
+  readFactoryPeerLocalItems?(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse>;
+  readFactoryPeerPrStates?(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse>;
+  advanceFactoryLocalStep?(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload>;
+  /** Federated Factory v2 RPCs (`factory_federation_v2`). */
+  listFactoryPeerProjects?(
+    request?: FactoryPeerProjectsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse>;
+  readFactoryPeerPolicies?(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse>;
+  setFactoryPeerAutopilotMode?(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse>;
+  syncFactoryRefineryAssignment?(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse>;
+  controlFactoryThreadContinuation?(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult>;
 };
+
+export const REMOTE_PROJECT_METHODS = {
+  listRoots: FEDERATION_BACKEND_METHODS.listRemoteProjectRoots,
+  browse: FEDERATION_BACKEND_METHODS.browseRemoteProjectFolders,
+  register: FEDERATION_BACKEND_METHODS.registerRemoteProjectFolder,
+  clone: FEDERATION_BACKEND_METHODS.cloneRemoteProjectRepository,
+  cancelClone: FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone,
+} satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
 export function registerFederationBackendHandlers(params: {
   router: FederationRouter;
   backend: FederationBackendOperations;
+  remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
   durableTurnRequests?: DurableTurnRequestService;
   resolveSourceInstance?: (
     instanceId: string,
@@ -1129,6 +1537,13 @@ export function registerFederationBackendHandlers(params: {
     outcome: TurnInputOutcome,
   ) => void;
 }): void {
+  const remoteProjects = params.remoteProjects;
+  if (remoteProjects) {
+    for (const action of Object.keys(REMOTE_PROJECT_METHODS) as RemoteProjectAction[]) {
+      params.router.registerHandler(REMOTE_PROJECT_METHODS[action], (envelope) =>
+        remoteProjects(envelope.sourceInstanceId, action, envelope.params));
+    }
+  }
   const turnInputAccepted = (
     sourceInstanceId: FederationInstanceId,
     thread: { backend: AppServerBackendKind; threadId: string },
@@ -1312,7 +1727,7 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
-      const request = envelope.params as AppServerReadThreadRequest;
+      const request = envelope.params as FederationThreadReadRequest;
       let response = await params.backend.readThread(request);
 
       // Federation needs the complete replay to mint reliable cursors for a
@@ -1356,12 +1771,13 @@ export function registerFederationBackendHandlers(params: {
       const alreadyPaged = response.replay.pagination.supportsPagination;
       const pagedReplay = alreadyPaged
         ? response.replay
-        : pageNormalizedReplay(response.replay, request);
+        : pageNormalizedReplay(response.replay, { ...request, backend: response.backend });
       // Count the response wrapper once. Replacing its JSON null with the
       // replay adds exactly the replay's serialized size minus four bytes.
       const responseWrapperBytes =
         Buffer.byteLength(JSON.stringify({ ...response, replay: null }), "utf8") - 4;
       const replay = fitNormalizedReplayWithinByteBudget({
+        backend: response.backend,
         // `response.backend` rather than `request.backend`: the request field
         // is optional and the remote forwarding path passes it through
         // undefined, while the response always names the backend the owner
@@ -1369,11 +1785,13 @@ export function registerFederationBackendHandlers(params: {
         cursorIdSpace: alreadyPaged
           ? threadReplayCursorIdSpace(response.backend)
           : "entry-id",
-        replay: pagedReplay,
+        replay: await retainReplayAudio(pagedReplay, { backend: response.backend, threadId: response.threadId }),
         maxBytes: FEDERATION_RESPONSE_BYTE_BUDGET - responseWrapperBytes,
         measureJsonBytes: (value) => Buffer.byteLength(JSON.stringify(value), "utf8"),
       });
-      return projectFederationThreadRead(conditionalThreadRead({ ...response, replay }, request.knownRevision));
+      return projectFederationThreadRead(
+        conditionalThreadRead({ ...response, replay }, request.knownRevision, request.knownPrefixes),
+      );
     },
   );
   if (params.backend.readTurnAssistantReply) {
@@ -1391,6 +1809,43 @@ export function registerFederationBackendHandlers(params: {
       await params.backend.readTranscriptImage(
         envelope.params as FederationReadTranscriptImageRequest,
       ),
+  );
+  params.router.registerHandler(FEDERATION_BACKEND_METHODS.readTranscriptAudio, async (envelope) => {
+    const request = envelope.params as { path?: unknown } | undefined;
+    if (!params.backend.readTranscriptAudio || typeof request?.path !== "string") {
+      throw new Error("Audio playback unavailable on this owner.");
+    }
+    return await params.backend.readTranscriptAudio({ path: request.path });
+  });
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
+    async (envelope) => {
+      // A peer names only the path; the owner renders it only if it is one
+      // of its own threads' retained PDFs.
+      const request = envelope.params as Partial<RenderTranscriptPdfCoverRequest> | undefined;
+      if (!params.backend.renderTranscriptPdfCover) {
+        throw new Error("This instance cannot render attachment covers.");
+      }
+      return await params.backend.renderTranscriptPdfCover({
+        path: typeof request?.path === "string" ? request.path : "",
+      });
+    },
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+    async (envelope) => {
+      // A peer names only the path and optional byte range; the owner reads it
+      // only if it is one of its own threads' retained PDFs.
+      const request = envelope.params as Partial<FederationReadTranscriptPdfRequest> | undefined;
+      if (!params.backend.readTranscriptPdf) {
+        throw new Error("This instance cannot read attachment PDFs.");
+      }
+      return await params.backend.readTranscriptPdf({
+        path: typeof request?.path === "string" ? request.path : "",
+        ...(request?.offset !== undefined ? { offset: request.offset } : {}),
+        ...(request?.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}),
+      });
+    },
   );
   params.router.registerHandler(FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools, async (envelope) =>
     await params.backend.supportsMessagingPdfTools?.(envelope.params as { backend: AppServerBackendKind; threadId: string }) ?? false);
@@ -1578,6 +2033,34 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as SendThreadPrAutoDispatchNowRequest,
       ),
   );
+  if (params.backend.setThreadSettledV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSettledV1, async (envelope) => {
+      const request = readSetThreadSettledRequest(envelope.params);
+      if (!request) throw new Error("Invalid Settle request.");
+      return await params.backend.setThreadSettledV1!(request);
+    });
+  }
+  if (params.backend.settleDirectoryUnpinnedV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, async (envelope) => {
+      const request = readSettleDirectoryUnpinnedRequest(envelope.params);
+      if (!request) throw new Error("Invalid Settle Unpinned request.");
+      return await params.backend.settleDirectoryUnpinnedV1!(request);
+    });
+  }
+  if (params.backend.undoThreadPlacementV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.undoThreadPlacementV1, async (envelope) => {
+      const tokens = readUndoThreadPlacementTokens(envelope.params);
+      if (!tokens) throw new Error("Invalid thread Undo request.");
+      return await params.backend.undoThreadPlacementV1!(tokens);
+    });
+  }
+  if (params.backend.setThreadSnoozeV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, async (envelope) => {
+      const request = readSetThreadSnoozeRequest(envelope.params);
+      if (!request) throw new Error("Invalid Snooze request.");
+      return await params.backend.setThreadSnoozeV1!(request);
+    });
+  }
   if (params.backend.manageThreadDependencies) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.manageThreadDependencies,
@@ -1604,7 +2087,31 @@ export function registerFederationBackendHandlers(params: {
   if (params.backend.mergeThreadPullRequestV1) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.mergeThreadPullRequestV1,
-      async (envelope) => await params.backend.mergeThreadPullRequestV1!(envelope.params),
+      async (envelope) => await params.backend.mergeThreadPullRequestV1!(envelope.params, { deadlineAt: envelope.deadlineAt }),
+    );
+  }
+  if (params.backend.switchThreadBranch) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.switchThreadBranch,
+      async (envelope) => await params.backend.switchThreadBranch!(envelope.params),
+    );
+  }
+  if (params.backend.readThreadCommitPushPlan) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan,
+      async (envelope) => await params.backend.readThreadCommitPushPlan!(envelope.params),
+    );
+  }
+  if (params.backend.draftThreadCommitMessage) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.draftThreadCommitMessage,
+      async (envelope) => await params.backend.draftThreadCommitMessage!(envelope.params),
+    );
+  }
+  if (params.backend.commitAndPushThread) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.commitAndPushThread,
+      async (envelope) => await params.backend.commitAndPushThread!(envelope.params),
     );
   }
   if (params.backend.setProjectForgeAutomation) {
@@ -1642,6 +2149,14 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
+    async (envelope) => {
+      const request = envelope.params as RestoreThreadRequest;
+      if (!Number.isFinite(request?.expectedArchivedAt)) throw new Error("Invalid archive Undo request.");
+      return await params.backend.restoreThread(request);
+    },
+  );
+  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.restoreThread,
     async (envelope) =>
       await params.backend.restoreThread(
@@ -1652,14 +2167,14 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.startThread,
     async (envelope) =>
       await params.backend.startThread(
-        envelope.params as StartThreadRequest,
+        pickFederatedStartThreadIngress(envelope.params),
       ),
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.forkThread,
     async (envelope) =>
       await params.backend.forkThread(
-        envelope.params as ForkThreadRequest,
+        pickFederatedForkThreadIngress(envelope.params),
         {
           onCodexEnvironmentSetupProgress: (event) => {
             forwardEnvironmentSetupProgress(event, envelope.sourceInstanceId);
@@ -1670,27 +2185,29 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.startTurn,
     async (envelope) => {
-      const { turnInputSource: _claimedSource, ...request } = envelope.params as Omit<
+      const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
-      > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown };
+      > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown; mountCreatedThreads?: false };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      const response = await params.backend.startTurn({
-        ...request,
-        input,
-        ...(messageOrigin ? { messageOrigin } : {}),
-      }, federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true));
-      turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
-        startTurnInputOutcome(response));
+      const request = pickFederatedStartTurnIngress(rawRequest, input, messageOrigin);
+      const response = await params.backend.startTurn(
+        request,
+        federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
+      );
+      if (rawRequest.mountCreatedThreads !== false) {
+        turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
+          startTurnInputOutcome(response));
+      }
       return response;
     },
   );
@@ -1700,18 +2217,20 @@ export function registerFederationBackendHandlers(params: {
       if (!params.backend.replaceQueuedMessage) {
         throw new Error("Queued message replacement is unavailable on this instance.");
       }
-      const request = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
+      const rawRequest = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      return await params.backend.replaceQueuedMessage({ ...request, input, messageOrigin });
+      return await params.backend.replaceQueuedMessage(
+        pickFederatedReplaceQueuedMessageIngress(rawRequest, input, messageOrigin),
+      );
     },
   );
   params.router.registerHandler(
@@ -1735,6 +2254,15 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as ReleaseQueuedTurnRequest,
       ),
   );
+  if (params.backend.controlThreadTurnRecovery) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery,
+      async (envelope) =>
+        await params.backend.controlThreadTurnRecovery!(
+          envelope.params as ControlThreadTurnRecoveryRequest,
+        ),
+    );
+  }
   if (params.backend.setQueuedTurnPaused) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.setQueuedTurnPaused,
@@ -1916,6 +2444,14 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.readMcpApp,
+    async (envelope) => await params.backend.readMcpApp(envelope.params as ReadMcpAppRequest),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.callMcpAppTool,
+    async (envelope) => await params.backend.callMcpAppTool(envelope.params as CallMcpAppToolRequest),
+  );
+  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.listThreadMcpServers,
     async (envelope) =>
       await params.backend.listThreadMcpServers(
@@ -1991,12 +2527,13 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
-      const request = envelope.params as SteerTurnRequest;
-      const response = request.fallback
-        ? await params.backend.steerTurn(request, "federation")
-        : await params.backend.steerTurn(request);
-      turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
-        steerInputOutcome(response));
+      const rawRequest = envelope.params as SteerTurnRequest & { mountCreatedThreads?: false };
+      const request = pickFederatedSteerTurnIngress(rawRequest);
+      const response = await params.backend.steerTurn(request, "federation");
+      if (rawRequest.mountCreatedThreads !== false) {
+        turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
+          steerInputOutcome(response));
+      }
       return response;
     },
   );
@@ -2097,9 +2634,27 @@ export function registerFederationBackendHandlers(params: {
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.submitServerRequest,
+    async (envelope) => {
+      const {
+        answerImages: wireAnswerImages,
+        ...request
+      } = envelope.params as FederationWireSubmitServerRequestRequest;
+      const answerImages = await resolveFederationAnswerImages(
+        params.resolveTurnInput,
+        wireAnswerImages,
+        envelope.sourceInstanceId,
+      );
+      return await params.backend.submitServerRequest({
+        ...request,
+        ...(answerImages ? { answerImages } : {}),
+      });
+    },
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
     async (envelope) =>
-      await params.backend.submitServerRequest(
-        envelope.params as SubmitServerRequestRequest,
+      await params.backend.approveGuardianDeniedAction(
+        envelope.params as ApproveGuardianDeniedActionRequest,
       ),
   );
   params.router.registerHandler(
@@ -2337,6 +2892,10 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
+    async (envelope) => await params.backend.applicationWorkspaceExists((envelope.params as { targetPath: string }).targetPath),
+  );
+  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.readApplications,
     async () => await params.backend.readApplications(),
   );
@@ -2417,6 +2976,98 @@ export function registerFederationBackendHandlers(params: {
       }, "federation");
     },
   );
+  if (params.backend.readFactoryPeerLocalItems) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      async (envelope) =>
+        await params.backend.readFactoryPeerLocalItems!(
+          validateFactoryPeerLocalItemsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPrStates) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPrStates!(
+          validateFactoryPeerPrStatesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.advanceFactoryLocalStep) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      async (envelope) =>
+        await params.backend.advanceFactoryLocalStep!(
+          validateFactoryRemoteAdvanceStepRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.openFactoryLocalPullRequest) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      async (envelope) =>
+        await params.backend.openFactoryLocalPullRequest!(
+          validateFactoryRemoteOpenPrRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.listFactoryPeerProjects) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      async (envelope) =>
+        await params.backend.listFactoryPeerProjects!(
+          validateFactoryPeerProjectsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPolicies) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPolicies!(
+          validateFactoryPeerPoliciesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.setFactoryPeerAutopilotMode) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      async (envelope) =>
+        await params.backend.setFactoryPeerAutopilotMode!(
+          validateFactorySetPeerAutopilotModeRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.syncFactoryRefineryAssignment) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      async (envelope) =>
+        await params.backend.syncFactoryRefineryAssignment!(
+          validateFactorySyncRefineryAssignmentRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.controlFactoryThreadContinuation) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      async (envelope) =>
+        await params.backend.controlFactoryThreadContinuation!(
+          validateFactoryRemoteControlContinuationRequest(envelope.params),
+        ),
+    );
+  }
+}
+
+function singleFlightRpcKey(method: string, params: unknown): string {
+  return JSON.stringify([method, params], (key, value: unknown) => {
+    if (key === "deadlineAt" || key === "diagnostic") return undefined;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : value;
+  });
 }
 
 export class FederationRemoteBackendClient implements FederationBackendOperations {
@@ -2431,6 +3082,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
   ) {}
+
+  async remoteProject(request: RemoteProjectRequest): Promise<RemoteProjectResult> {
+    return await this.rpc.request<RemoteProjectResult>({
+      method: REMOTE_PROJECT_METHODS[request.action], params: request,
+      ...(request.action === "clone" ? { timeoutMs: 300_000 } : {}),
+    });
+  }
 
   /**
    * A bare thread link means "a thread on the machine reading this", and the
@@ -2447,12 +3105,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async getNavigationQueryPage(
-    request: NavigationQueryRequest,
+    request: FederationNavigationPageRequest,
     rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<NavigationQueryPage> {
-    return await this.rpc.request<NavigationQueryPage>({
+  ): Promise<FederationNavigationPageResult> {
+    return await this.rpc.request<FederationNavigationPageResult>({
       method: FEDERATION_BACKEND_METHODS.getNavigationQueryPage,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, request),
       ...rpcOptions,
     });
   }
@@ -2481,6 +3140,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<NavigationLaunchpadConfigResponse>({
       method: FEDERATION_BACKEND_METHODS.getNavigationLaunchpadConfig,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationLaunchpadConfig, request),
       ...rpcOptions,
     });
   }
@@ -2489,13 +3149,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
+    const method = request.lookup === "thread-link"
+      ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
+      : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail;
+    const params = request.lookup || request.collection
+      ? request
+      : { ...request, supportsPagedEnvironmentActionRuns: true };
     return await this.rpc.request<NavigationSelectedDetailResponse>({
       // Older peers must report an unsupported method instead of interpreting
       // a hover-card request as an ordinary selected-thread read.
-      method: request.lookup === "thread-link"
-        ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
-        : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail,
-      params: request,
+      method,
+      params,
+      singleFlightKey: singleFlightRpcKey(method, params),
       ...rpcOptions,
     });
   }
@@ -2507,6 +3172,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<NavigationQueueProjection>({
       method: FEDERATION_BACKEND_METHODS.getNavigationQueueProjection,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, request),
       ...rpcOptions,
     });
   }
@@ -2623,10 +3289,9 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse> {
-    const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
-      request.includeTurns, request.includeAllToolInvocations, request.viewOnly, request.knownRevision, request.readReason, request.display]);
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData> {
+    const key = federationReadThreadDedupKey(request);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({
@@ -2712,6 +3377,114 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
+  async readTranscriptAudio(request: { path: string }): Promise<string> {
+    return await this.rpc.request<string>({ method: FEDERATION_BACKEND_METHODS.readTranscriptAudio, params: { path: request.path } });
+  }
+
+  async renderTranscriptPdfCover(
+    request: RenderTranscriptPdfCoverRequest,
+  ): Promise<RenderTranscriptPdfCoverResponse> {
+    return await this.rpc.request<RenderTranscriptPdfCoverResponse>({
+      method: FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
+      params: { path: request.path },
+    });
+  }
+
+  private readonly pendingTranscriptPdfReads = new Map<
+    string,
+    {
+      controller: AbortController;
+      waiters: number;
+      promise: Promise<ReadTranscriptPdfResponse>;
+    }
+  >();
+
+  async readTranscriptPdf(
+    request: FederationReadTranscriptPdfRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FederationReadTranscriptPdfResponse> {
+    return await this.rpc.request<FederationReadTranscriptPdfResponse>({
+      method: FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+      params: {
+        path: request.path,
+        ...(request.offset !== undefined ? { offset: request.offset } : {}),
+        ...(request.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}),
+      },
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readTranscriptPdfBytes(
+    request: ReadTranscriptPdfRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<ReadTranscriptPdfResponse> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("PDF transfer cancelled.");
+    }
+    const key = request.path;
+    let pending = this.pendingTranscriptPdfReads.get(key);
+    if (!pending) {
+      const controller = new AbortController();
+      const promise = readFederatedTranscriptPdf(
+        async (chunkRequest, chunkSignal) =>
+          await this.readTranscriptPdf(chunkRequest, { signal: chunkSignal }),
+        { path: request.path },
+        { signal: controller.signal },
+      ).finally(() => {
+        if (this.pendingTranscriptPdfReads.get(key) === pending) {
+          this.pendingTranscriptPdfReads.delete(key);
+        }
+      });
+      pending = { controller, waiters: 0, promise };
+      this.pendingTranscriptPdfReads.set(key, pending);
+    }
+    pending.waiters += 1;
+    const active = pending;
+    if (!signal) {
+      try {
+        return await active.promise;
+      } finally {
+        active.waiters = Math.max(0, active.waiters - 1);
+      }
+    }
+    return await new Promise<ReadTranscriptPdfResponse>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        active.waiters = Math.max(0, active.waiters - 1);
+        if (active.waiters === 0) {
+          active.controller.abort(signal.reason);
+        }
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error("PDF transfer cancelled."),
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      active.promise.then(
+        (response) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          resolve(response);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          reject(error);
+        },
+      );
+    });
+  }
+
   async supportsMessagingPdfTools(request: { backend: AppServerBackendKind; threadId: string }): Promise<boolean> {
     return await this.rpc.request({ method: FEDERATION_BACKEND_METHODS.supportsMessagingPdfTools, params: request });
   }
@@ -2731,6 +3504,8 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<ListBackendsResponse>({
       method: FEDERATION_BACKEND_METHODS.listBackends,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.listBackends, request),
+      ...(request.refreshAntigravityQuota === true ? { timeoutMs: 45_000 } : {}),
     });
   }
 
@@ -2750,7 +3525,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
     return await this.rpc.request<RestoreThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.restoreThread,
+      // An older owner accepts ordinary restore but does not enforce the
+      // archive generation. Guarded Undo must never use that route.
+      method: request.expectedArchivedAt === undefined
+        ? FEDERATION_BACKEND_METHODS.restoreThread
+        : FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
       params: request,
     });
   }
@@ -2782,15 +3561,40 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
 
   async setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse> {
     return await this.rpc.request<SetThreadReactionResponse>({
       method: FEDERATION_BACKEND_METHODS.setThreadReaction,
       params: request,
+      ...rpcOptions,
     });
   }
 
   async legacyManageThreadMergeHolds(request: unknown): Promise<{ holds: []; dependents: [] }> {
     return await this.rpc.request<{ holds: []; dependents: [] }>({ method: FEDERATION_BACKEND_METHODS.manageThreadMergeHolds, params: request });
+  }
+
+  async setThreadSettledV1(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse> {
+    return await this.rpc.request<SetThreadSettledResponse>({ method: FEDERATION_BACKEND_METHODS.setThreadSettledV1, params: request });
+  }
+
+  async settleDirectoryUnpinnedV1(
+    request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
+  ): Promise<SettleDirectoryUnpinnedResponse> {
+    return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
+  }
+
+  async undoThreadPlacementV1(tokens: string[]): Promise<UndoThreadPlacementResponse> {
+    return await this.rpc.request<UndoThreadPlacementResponse>({
+      method: FEDERATION_BACKEND_METHODS.undoThreadPlacementV1,
+      params: tokens,
+    });
+  }
+
+  async setThreadSnoozeV1(
+    request: Omit<SetThreadSnoozeRequest, "federationTarget">,
+  ): Promise<SetThreadSnoozeResponse> {
+    return await this.rpc.request<SetThreadSnoozeResponse>({ method: FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, params: request });
   }
 
   async manageThreadDependencies(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {
@@ -2999,6 +3803,61 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     );
   }
 
+  async switchThreadBranch(request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> {
+    return await this.requestThreadGitAction<SwitchThreadBranchResponse>(
+      FEDERATION_BACKEND_METHODS.switchThreadBranch,
+      { backend: request.backend, threadId: request.threadId, branch: request.branch },
+      SWITCH_THREAD_BRANCH_TIMEOUT_MS,
+    );
+  }
+
+  async readThreadCommitPushPlan(request: ReadThreadCommitPushPlanRequest): Promise<ReadThreadCommitPushPlanResponse> {
+    return await this.requestThreadGitAction<ReadThreadCommitPushPlanResponse>(
+      FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan,
+      { backend: request.backend, threadId: request.threadId },
+      READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS,
+    );
+  }
+
+  async draftThreadCommitMessage(request: DraftThreadCommitMessageRequest): Promise<DraftThreadCommitMessageResponse> {
+    return await this.requestThreadGitAction<DraftThreadCommitMessageResponse>(
+      FEDERATION_BACKEND_METHODS.draftThreadCommitMessage,
+      { backend: request.backend, threadId: request.threadId },
+      DRAFT_THREAD_COMMIT_MESSAGE_TIMEOUT_MS,
+    );
+  }
+
+  async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
+    return await this.requestThreadGitAction<CommitAndPushThreadResponse>(
+      FEDERATION_BACKEND_METHODS.commitAndPushThread,
+      { backend: request.backend, threadId: request.threadId, message: request.message, remote: request.remote },
+      COMMIT_AND_PUSH_THREAD_TIMEOUT_MS,
+    );
+  }
+
+  /**
+   * Only the thread and the action's own fields cross, never a target. An
+   * older owner, or one that withholds turn control, answers as a refusal
+   * the Details rail shows like any other.
+   */
+  private async requestThreadGitAction<T>(
+    method: FederationBackendMethod,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<T | ThreadGitActionRefusal> {
+    try {
+      return await this.rpc.request<T>({ method, params, timeoutMs });
+    } catch (error) {
+      if (hasFederationErrorCode(error, "method_not_found")) {
+        return { ok: false, reason: "unsupported", message: THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE };
+      }
+      if (hasFederationErrorCode(error, "capability_denied")) {
+        return { ok: false, reason: "forbidden", message: THREAD_GIT_ACTIONS_FORBIDDEN_MESSAGE };
+      }
+      throw error;
+    }
+  }
+
   /** An older owner, or one that withholds turn control, explains itself. */
   private async requestThreadPullRequestMerge<T>(
     method: FederationBackendMethod,
@@ -3075,7 +3934,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async startTurn(
-    request: FederationStartTurnRequest,
+    request: FederationStartTurnRequest & { mountCreatedThreads?: false },
   ): Promise<StartTurnResponse> {
     const qualified = this.qualifyThreadLinks(request.input);
     const input = this.prepareTurnInput
@@ -3175,6 +4034,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   ): Promise<ReleaseQueuedTurnResponse> {
     return await this.rpc.request<ReleaseQueuedTurnResponse>({
       method: FEDERATION_BACKEND_METHODS.releaseQueuedTurn,
+      params: request,
+    });
+  }
+
+  async controlThreadTurnRecovery(
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse> {
+    return await this.rpc.request<ControlThreadTurnRecoveryResponse>({
+      method: FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery,
       params: request,
     });
   }
@@ -3357,6 +4225,14 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
+  async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+    return await this.rpc.request<ReadMcpAppResponse>({ method: FEDERATION_BACKEND_METHODS.readMcpApp, params: request, timeoutMs: null });
+  }
+
+  async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+    return await this.rpc.request<unknown>({ method: FEDERATION_BACKEND_METHODS.callMcpAppTool, params: request, timeoutMs: null });
+  }
+
   async listThreadMcpServers(
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> {
@@ -3424,7 +4300,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
-  async steerTurn(request: SteerTurnRequest): Promise<SteerTurnResponse> {
+  async steerTurn(request: SteerTurnRequest & { mountCreatedThreads?: false }): Promise<SteerTurnResponse> {
     // The owner's steer handler resolves no attachment blobs, so steer input
     // gets only the link pass, not `prepareTurnInput`.
     return await this.rpc.request<SteerTurnResponse>({
@@ -3565,8 +4441,42 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse> {
+    const { answerImages, ...rest } = request;
+    if (!answerImages?.length) {
+      return await this.rpc.request<SubmitServerRequestResponse>({
+        method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+        params: rest,
+      });
+    }
+    // Owner-local paths mean nothing on the owner, so the screenshots travel
+    // as uploaded blobs, as a turn's images do.
+    if (!this.prepareTurnInput) {
+      throw new Error("Screenshots cannot be sent to this instance.");
+    }
+    const images = await this.prepareTurnInput(
+      answerImages.map((entry) => entry.image),
+    );
+    const wireAnswerImages = answerImages.flatMap((entry, index) => {
+      const image = images[index];
+      return image ? [{ questionId: entry.questionId, image }] : [];
+    });
+    if (wireAnswerImages.length !== answerImages.length) {
+      throw new Error("Screenshots could not be uploaded.");
+    }
     return await this.rpc.request<SubmitServerRequestResponse>({
       method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+      params: {
+        ...rest,
+        answerImages: wireAnswerImages,
+      } satisfies FederationWireSubmitServerRequestRequest,
+    });
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    return await this.rpc.request<ApproveGuardianDeniedActionResponse>({
+      method: FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
       params: request,
     });
   }
@@ -3585,6 +4495,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       return await this.rpc.request<ListBackgroundTerminalsResponse>({
         method: FEDERATION_BACKEND_METHODS.listBackgroundTerminals,
         params: request,
+        singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.listBackgroundTerminals, request),
       });
     } catch (error) {
       // An owner from before this method lists nothing; the viewer stops
@@ -3644,6 +4555,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<RefreshThreadPullRequestsResponse>({
       method: FEDERATION_BACKEND_METHODS.refreshThreadPullRequests,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.refreshThreadPullRequests, {
+        backend: request.backend,
+        threadId: request.threadId,
+      }),
     });
   }
 
@@ -3653,6 +4568,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<RefreshThreadGitWorkingStateResponse>({
       method: FEDERATION_BACKEND_METHODS.refreshThreadGitWorkingState,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.refreshThreadGitWorkingState, {
+        backend: request.backend,
+        threadId: request.threadId,
+      }),
     });
   }
 
@@ -3853,6 +4772,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     });
   }
 
+  async applicationWorkspaceExists(targetPath: string): Promise<boolean> {
+    return await this.rpc.request<boolean>({
+      method: FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
+      params: { targetPath },
+    });
+  }
+
   async readApplications(): Promise<DesktopApplicationsSnapshot> {
     return await this.rpc.request<DesktopApplicationsSnapshot>({
       method: FEDERATION_BACKEND_METHODS.readApplications,
@@ -3926,6 +4852,123 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       // Resolution + thread materialization can outlive the default 30s
       // (Grok call + worktree preparation), so give intake a longer leash.
       timeoutMs: 120_000,
+    });
+  }
+
+  async readFactoryPeerLocalItems(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse> {
+    return await this.rpc.request<FactoryPeerLocalItemsResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPrStates(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse> {
+    return await this.rpc.request<FactoryPeerPrStatesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async advanceFactoryLocalStep(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    return await this.rpc.request<FactoryAdvanceLocalStepResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      params: request,
+      timeoutMs: 90_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async openFactoryLocalPullRequest(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    return await this.rpc.request<FactoryOpenLocalPrResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      params: request,
+      timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async listFactoryPeerProjects(
+    request: FactoryPeerProjectsRequest = { includeUntracked: true },
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse> {
+    return await this.rpc.request<FactoryPeerProjectsResponse>({
+      method: FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPolicies(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse> {
+    return await this.rpc.request<FactoryPeerPoliciesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async setFactoryPeerAutopilotMode(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    return await this.rpc.request<FactorySetPeerAutopilotModeResponse>({
+      method: FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async syncFactoryRefineryAssignment(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse> {
+    return await this.rpc.request<FactorySyncRefineryAssignmentResponse>({
+      method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async controlFactoryThreadContinuation(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    return await this.rpc.request<FactoryControlThreadContinuationResult>({
+      method: FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      params: request,
+      timeoutMs: 90_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
   }
 }

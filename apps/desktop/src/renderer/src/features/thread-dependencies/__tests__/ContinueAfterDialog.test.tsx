@@ -14,6 +14,7 @@ import type {
 import type { ResourceAllocation, ResourceThreadRef } from "@pwragent/shared/contracts/resource-checkouts";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { formatTranscriptTime } from "../../../lib/transcript-time";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import { ContinueAfterDialog } from "../ContinueAfterDialog";
 import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
@@ -55,11 +56,11 @@ function renderDialog(api: DesktopApi, subject = thread) {
 }
 
 /** The search row for `title`, once the recent threads have loaded. */
-const findOption = (title: string) => screen.findByRole("option", { name: new RegExp(title) });
+const findRow = (title: string) => screen.findByRole("row", { name: new RegExp(title) });
 
 async function pick(title: string) {
-  const option = await findOption(title);
-  await act(async () => { fireEvent.click(within(option).getByRole("button", { name: new RegExp(title) })); });
+  const row = await findRow(title);
+  await act(async () => { fireEvent.click(row); });
 }
 
 const dialog = () => screen.getByRole("dialog", { name: "Continue After" });
@@ -132,18 +133,18 @@ describe("Continue After dialog", () => {
     const manage = vi.fn(async (request) => ({ dependencies: request.action === "create" ? [dependency] : [] }));
     const api = searchingApi(manage, [thread, target]);
     renderDialog(api);
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "waiting", includeActivity: true }));
     // The dialog stays in its loading view until the list response resolves;
     // the call alone does not mean the form has rendered.
     await waitFor(() => expect(dialog()).toHaveAccessibleDescription("Choose what “Dependencies” waits for, and what it does next."));
     expect(screen.getByRole("combobox", { name: "Find a thread to wait for" })).toHaveFocus();
-    await findOption("Foundation");
+    await findRow("Foundation");
     // The waiting thread itself is never offered.
-    expect(screen.queryByRole("option", { name: /Dependencies/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Dependencies/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
     await pick("Foundation");
     // A picked thread leaves the search; its row is the only place it shows.
-    expect(screen.queryByRole("option", { name: /Foundation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Foundation/ })).not.toBeInTheDocument();
     expect(screen.getByText("Its PR can be attached later.")).toBeInTheDocument();
     // A single prerequisite has no all/any choice; a CI condition offers the failure policy.
     expect(screen.queryByRole("group", { name: "Continue when" })).not.toBeInTheDocument();
@@ -183,7 +184,7 @@ describe("Continue After dialog", () => {
 
   it("closes from the form with Cancel when there is no list to go back to", async () => {
     const { onClose } = renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [] })), [target]));
-    await findOption("Foundation");
+    await findRow("Foundation");
     expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -201,7 +202,7 @@ describe("Continue After dialog", () => {
     expect(manage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "create" }));
     // The form starts empty again.
     fireEvent.click(screen.getByRole("button", { name: "Add Prerequisites…" }));
-    await findOption("Driver bump");
+    await findRow("Driver bump");
     expect(screen.queryByRole("button", { name: "Remove Driver bump" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -242,9 +243,9 @@ describe("Continue After dialog", () => {
     renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [] })), [target]));
     await pick("Foundation");
     fireEvent.change(instructions(), { target: { value: "Continue" } });
-    expect(screen.queryByRole("option", { name: /Foundation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Foundation/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Remove Foundation" }));
-    expect(await findOption("Foundation")).toBeInTheDocument();
+    expect(await findRow("Foundation")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
   });
 
@@ -293,8 +294,8 @@ describe("Continue After dialog", () => {
     // Only a marked-done wait can be marked done from here.
     expect(screen.queryByRole("button", { name: "Mark Done…" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add Prerequisites…" }));
-    await findOption("Foundation");
-    expect(screen.queryByRole("option", { name: /Downstream/ })).not.toBeInTheDocument();
+    await findRow("Foundation");
+    expect(screen.queryByRole("row", { name: /Downstream/ })).not.toBeInTheDocument();
   });
 
   it("shows per-prerequisite progress and the plan with saved titles instead of thread ids", async () => {
@@ -319,6 +320,45 @@ describe("Continue After dialog", () => {
     expect(screen.getByText("Retarget onto main and drop the duplicated commits.")).toBeInTheDocument();
     expect(screen.getByText("Waits through CI repairs")).toBeInTheDocument();
     expect(screen.queryByText(/^foundation$/)).not.toBeInTheDocument();
+  });
+
+  it("says a wait with every prerequisite met has not resumed yet, and why", async () => {
+    // The reported trading-system wait read "Waiting · 3 of 3 met" while the
+    // owner held it for CI status under a minute old.
+    const ci = (threadId: string) => ({ backend: "codex", threadId, when: "ci_passed", title: threadId } as const);
+    const trio: ThreadDependency = {
+      ...dependency,
+      conditions: [ci("sandbox"), ci("dxlink"), ci("logs")],
+      evidence: [ci("sandbox"), ci("dxlink"), ci("logs")].map((condition) => ({
+        condition, state: "satisfied" as const, reason: "CI passed for the current head", observedAt: 2,
+      })),
+      admission: "Rechecking that CI is still green on the current heads.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [trio] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("All 3 met · Not resumed yet")).toBeInTheDocument();
+    expect(screen.queryByText("Waiting · 3 of 3 met")).not.toBeInTheDocument();
+    expect(screen.getByText("Rechecking that CI is still green on the current heads.")).toBeInTheDocument();
+  });
+
+  it("shows why a ready wait has not started its turn", async () => {
+    const condition = { backend: "codex", threadId: "foundation", when: "ci_passed", title: "Foundation" } as const;
+    const ready: ThreadDependency = {
+      ...dependency, status: "ready", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "CI passed for the current head", observedAt: 2 }],
+      admission: "PR watches are off in this thread's project Forge Automation.",
+    };
+    renderDialog({ manageThreadDependencies: vi.fn(async () => ({ dependencies: [ready] })) } as unknown as DesktopApi);
+    expect(await screen.findByText("Ready to continue")).toBeInTheDocument();
+    expect(screen.getByText("PR watches are off in this thread's project Forge Automation.")).toBeInTheDocument();
+  });
+
+  it("shows the stored terminal PR outcome in history", async () => {
+    const condition = { backend: "codex", threadId: "child", when: "pr_terminal" } as const;
+    const delivered: ThreadDependency = { ...dependency, status: "delivered", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "PR closed without merging", observedAt: 1 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [delivered] }))));
+    fireEvent.click(await screen.findByRole("button", { name: "History (1)" }));
+    expect(screen.getByText("PR closed without merging")).toBeInTheDocument();
   });
 
   it("keeps finished registrations under a collapsed history", async () => {
@@ -368,7 +408,7 @@ describe("Continue After dialog", () => {
   it("waits for something that is not a thread, and holds merging until it is marked done", async () => {
     const manage = vi.fn(async () => ({ dependencies: [] }));
     renderDialog(searchingApi(manage, [target]));
-    await findOption("Foundation");
+    await findRow("Foundation");
     fireEvent.click(screen.getByRole("button", { name: "Add Something Else" }));
     const subject = screen.getByRole("textbox", { name: "Something else to wait for" });
     fireEvent.change(instructions(), { target: { value: "Merge the fix" } });
@@ -382,6 +422,24 @@ describe("Continue After dialog", () => {
       action: "create", backend: "codex", threadId: "waiting",
       conditions: [{ backend: "codex", threadId: "", when: "marked_done", subject: "Windows validation of the shutdown fix" }],
       mode: "all", onFailure: "wait", continuation: "Merge the fix", holdMerge: true,
+    }));
+  });
+
+  it("registers one reassessment for a child report or its PR ending", async () => {
+    const manage = vi.fn(async (_request: ManageThreadDependenciesRequest) => ({ dependencies: [] }));
+    renderDialog(searchingApi(manage, [target]));
+    await pick("Foundation");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Continue when Foundation" }), "Its PR merges or closes");
+    fireEvent.click(screen.getByRole("button", { name: "Also wake when marked done" }));
+    fireEvent.change(instructions(), { target: { value: "Review the child report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({
+      action: "create", backend: "codex", threadId: "waiting", mode: "any", onFailure: "wait",
+      conditions: [
+        { backend: "codex", threadId: "foundation", when: "pr_terminal", title: "Foundation" },
+        { backend: "codex", threadId: "foundation", when: "marked_done", title: "Foundation" },
+      ],
+      continuation: "Review the child report",
     }));
   });
 
@@ -436,8 +494,23 @@ describe("Continue After dialog", () => {
     renderDialog(searchingApi(manage, [target]), peerThread);
     await waitFor(() => expect(manage).toHaveBeenCalledWith({
       action: "list", backend: "codex", threadId: "waiting", federationTarget: { scope: "remote", instanceId: "lab" },
+      includeActivity: true,
     }));
     expect(screen.queryByText(/available for local threads/)).not.toBeInTheDocument();
+  });
+
+  it("shows a tool-created remote turn wait without a manual sign-off action", async () => {
+    const condition = {
+      backend: "codex", threadId: "validation", when: "turn_completed", title: "Windows validation",
+      target: { scope: "remote", instanceId: "win-lab" }, turnId: "check-1",
+    } as const;
+    const wait: ThreadDependency = { ...dependency, conditions: [condition],
+      evidence: [{ condition, state: "waiting", reason: "Waiting for turn check-1", observedAt: 2 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [wait] }))));
+    expect(await screen.findByText("Windows validation")).toBeInTheDocument();
+    expect(screen.getByText("finishes its turn")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for turn check-1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Mark Done/ })).not.toBeInTheDocument();
   });
 
   it("marks its own marked-done prerequisite done with a note", async () => {
@@ -460,6 +533,72 @@ describe("Continue After dialog", () => {
     // The list is read again after the mark.
     await waitFor(() => expect(manage.mock.calls.filter(([request]) => request.action === "list")).toHaveLength(2));
     expect(screen.queryByRole("textbox", { name: "What finished (optional)" })).not.toBeInTheDocument();
+  });
+
+  it("says when a prerequisite thread went idle without marking done, and when it was told", async () => {
+    const endedAt = new Date(2026, 11, 10, 22, 41).getTime();
+    const told = new Date(2026, 11, 10, 22, 42).getTime();
+    const condition = { backend: "codex" as const, threadId: "foundation", when: "marked_done" as const, title: "Foundation" };
+    const working = { backend: "codex" as const, threadId: "driver", when: "marked_done" as const, title: "Driver bump" };
+    const waitingForWorkers: ThreadDependency = {
+      ...dependency, conditions: [condition, working],
+      evidence: [
+        { condition, state: "waiting", reason: "Waiting to be marked done", observedAt: 1, notifiedAt: told,
+          prerequisiteActivity: { working: false, lastTurnEndedAt: endedAt } },
+        { condition: working, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          prerequisiteActivity: { working: true, lastTurnEndedAt: endedAt } },
+      ],
+    };
+    const manage = vi.fn(async () => ({ dependencies: [waitingForWorkers] }));
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 10, 23, 0) });
+    try {
+      renderDialog(searchingApi(manage));
+      // The host locale prints the clock: "Idle since 10:41 PM · not marked done · told at 10:42 PM" in en-US.
+      const now = Date.now();
+      expect(await screen.findByText(`Idle since ${formatTranscriptTime(endedAt, now)} · not marked done · told at ${formatTranscriptTime(told, now)}`))
+        .toBeInTheDocument();
+      expect(screen.getByText("Working · not marked done")).toBeInTheDocument();
+      expect(screen.queryByText("Waiting to be marked done")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Mark Done… Foundation" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // The 2026-12-13 incident: the child held the wait for a review only the
+  // operator could start, and the row said only "not marked done".
+  it("shows why a prerequisite thread holds the wait, and says when only the operator can unblock it", async () => {
+    const endedAt = new Date(2026, 11, 13, 14, 33).getTime();
+    const heldAt = new Date(2026, 11, 13, 10, 46).getTime();
+    const blocked = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
+    const held = { backend: "codex" as const, threadId: "windows", when: "marked_done" as const, title: "Windows run" };
+    const waiting: ThreadDependency = {
+      ...dependency, conditions: [blocked, held],
+      evidence: [
+        { condition: blocked, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          hold: { note: "Waiting for an operator-started review of c23096db8", blockedOn: "operator", heldBy: "agent:codex:sidebar-fix", heldAt },
+          prerequisiteActivity: { working: false, lastTurnEndedAt: endedAt } },
+        { condition: held, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          hold: { note: "Waiting for the Windows CI run", heldBy: "agent:codex:windows", heldAt } },
+      ],
+    };
+    const manage = vi.fn(async () => ({ dependencies: [waiting] }));
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 13, 21, 0) });
+    try {
+      renderDialog(searchingApi(manage));
+      const since = formatTranscriptTime(heldAt, Date.now());
+      const operatorLine = (await screen.findByText(`Waiting on you since ${since}:`)).parentElement!;
+      expect(operatorLine).toHaveTextContent(`Waiting on you since ${since}: Waiting for an operator-started review of c23096db8`);
+      expect(operatorLine).toHaveClass("thread-dependencies__hold--operator");
+      // The activity line still says what the thread is doing.
+      expect(screen.getByText(`Idle since ${formatTranscriptTime(endedAt, Date.now())} · not marked done`)).toBeInTheDocument();
+      const heldLine = screen.getByText(`Held since ${since}:`).parentElement!;
+      expect(heldLine).toHaveTextContent("Waiting for the Windows CI run");
+      expect(heldLine).not.toHaveClass("thread-dependencies__hold--operator");
+      expect(screen.getByRole("button", { name: "Mark Done… Sidebar fix" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets this thread mark done the wait another machine keeps on it, on that machine", async () => {
@@ -633,7 +772,7 @@ describe("Continue After dialog", () => {
     const { rerender, onClose } = renderDialog(api);
     rerender(<ContinueAfterDialog thread={target} desktopApi={api} onClose={onClose} />);
     resolve({ dependencies: [dependency] });
-    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ action: "list", backend: "codex", threadId: "foundation", includeActivity: true }));
     expect(screen.queryByText("Waiting")).not.toBeInTheDocument();
   });
 });

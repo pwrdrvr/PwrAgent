@@ -197,7 +197,14 @@ jobs:
         run: |
           set -euo pipefail
           version="$(jq -r .stable.version distribution/current/audit.json)"
-          for arch in arm64 universal; do
+          hashes=distribution/current/audit.json
+          intel=universal
+          minimum_macos=12.0
+          if jq -e --arg name "PwrAgent-$version-x64.dmg" '.hashes | has($name)' "$hashes" >/dev/null; then
+            intel=x64
+            minimum_macos=13.0
+          fi
+          for arch in arm64 "$intel"; do
             name="PwrAgent-${version}-${arch}.dmg"
             cp "distribution/assets/$name" "$RUNNER_TEMP/$name"
             expected="$(jq -r --arg name "$name" '.hashes[$name]' distribution/current/audit.json)"
@@ -209,10 +216,12 @@ jobs:
             actual="$(lipo -archs "$app/Contents/MacOS/PwrAgent")"
             if [ "$arch" = arm64 ]; then
               test "$actual" = arm64
+            elif [ "$arch" = x64 ]; then
+              test "$actual" = x86_64
             else
               test "$actual" = "x86_64 arm64" || test "$actual" = "arm64 x86_64"
             fi
-            test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 12.0
+            test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = "$minimum_macos"
             codesign --verify --deep --strict "$app"
             codesign -dv --verbose=2 "$app" 2>&1 | grep -q 'TeamIdentifier=T44CNHC4UH'
             spctl --assess --type execute --verbose=2 "$app"
@@ -235,7 +244,11 @@ jobs:
           seed_cache() {
             local cached arch name expected
             arch=universal
-            if [ "$(uname -m)" = arm64 ]; then arch=arm64; fi
+            if [ "$(uname -m)" = arm64 ]; then
+              arch=arm64
+            elif [ -f "$2/PwrAgent-$1-x64.dmg" ]; then
+              arch=x64
+            fi
             cached="$(brew --cache --cask "$token")"
             mkdir -p "$(dirname "$cached")"
             name="PwrAgent-$1-$arch.dmg"

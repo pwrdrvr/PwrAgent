@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   WINDOWS_SIGNATURE_PRELUDE,
   windowsSignatureVerification,
-} from "../acp/grok-managed-runtime";
+} from "../managed-runtime-signature";
 
 const releaseScriptPath = join(
   dirname(fileURLToPath(import.meta.url)),

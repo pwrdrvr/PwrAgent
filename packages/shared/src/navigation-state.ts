@@ -1,3 +1,4 @@
+import { threadCyberProgram } from "./codex-daybreak.js";
 import type {
   DirectoryLaunchpadOverlayState,
   DirectoryOverlayState,
@@ -8,6 +9,7 @@ import type {
   NavigationThreadSummary,
   NavigationLaunchpadDefaults,
   ProjectCheckoutGroup,
+  ProjectPathRedirect,
   ThreadOverlayState,
 } from "./contracts/navigation.js";
 import type { AutomationThreadSummary } from "./contracts/automations.js";
@@ -262,6 +264,21 @@ function resolveNavigationParentThread(params: {
   };
 }
 
+/** Provider fields admitted by the compact owner navigation index. */
+export function compactNavigationProviderRow(thread: AppServerThreadSummary): AppServerThreadSummary {
+  return {
+    id: thread.id, source: thread.source, title: thread.title, titleSource: thread.titleSource,
+    threadStatus: thread.threadStatus, projectKey: thread.projectKey, createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt, archivedAt: thread.archivedAt, linkedDirectories: thread.linkedDirectories,
+    gitBranch: thread.gitBranch, gitOriginUrl: thread.gitOriginUrl, observedGitBranch: thread.observedGitBranch,
+    gitWorkingState: thread.gitWorkingState, executionMode: thread.executionMode, model: thread.model,
+    serviceTier: thread.serviceTier, reasoningEffort: thread.reasoningEffort, fastMode: thread.fastMode,
+    cyberAccessProgram: thread.cyberAccessProgram,
+    workspaceHandoff: thread.workspaceHandoff, codexNativeSubAgent: thread.codexNativeSubAgent,
+    ...(thread.contextWindow ? { contextWindow: thread.contextWindow } : {}),
+  };
+}
+
 export function materializeNavigationThreads(params: {
   firstSnapshot: boolean;
   now?: number;
@@ -274,11 +291,11 @@ export function materializeNavigationThreads(params: {
    */
   messagingBindingsByThreadKey?: Record<string, MessagingThreadBindingSummary[] | undefined>;
   automationsByThreadKey?: Record<string, AutomationThreadSummary | undefined>;
-  previousKnownThreadKeys: string[];
+  previousKnownThreadKeys: string[] | ReadonlySet<string>;
   threads: AppServerThreadSummaryWithEnvironmentOptions[];
   workspaceRoots?: string[];
 }): NavigationThreadSummary[] {
-  const previousKnownThreadKeys = new Set(params.previousKnownThreadKeys);
+  const previousKnownThreadKeys = Array.isArray(params.previousKnownThreadKeys) ? new Set(params.previousKnownThreadKeys) : params.previousKnownThreadKeys;
   const workspaceRoots = params.workspaceRoots?.map((root) => canonicalizeNavigationPath(root.trim()));
 
   return params.threads.map((thread) => {
@@ -331,6 +348,7 @@ export function materializeNavigationThreads(params: {
         : {}),
       serviceTier: overlay?.serviceTier ?? thread.serviceTier,
       fastMode: overlay?.fastMode ?? thread.fastMode,
+      cyberAccessProgram: threadCyberProgram(overlay, thread),
       tokenMiserEnabled: overlay?.tokenMiserEnabled,
       codexSkillProfile: overlay?.codexSkillProfile,
       monitorJobSuggestionsEnabled: overlay?.monitorJobSuggestionsEnabled,
@@ -351,6 +369,14 @@ export function materializeNavigationThreads(params: {
       ...(overlay?.keepCheckoutAwake ? { keepCheckoutAwake: true } : {}),
       scheduledStart: overlay?.scheduledStart,
       pinnedRank: overlay?.pinnedRank,
+      ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
+      ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
+      ...(overlay?.snoozedAt !== undefined ? { snoozedAt: overlay.snoozedAt } : {}),
+      ...(() => {
+        const latestFailureAt = overlay?.lastTurnFailedAt
+          ?? overlay?.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+        return latestFailureAt ? { lastTurnFailedAt: latestFailureAt } : {};
+      })(),
       ...parentThread,
       forkSourceThreadId: overlay?.forkSourceThreadId,
       subthreadOrder: overlay?.subthreadOrder,
@@ -387,6 +413,7 @@ export function buildNavigationSnapshot(params: {
    */
   directoryOverlayByKey?: Record<string, DirectoryOverlayState | undefined>;
   checkoutGroups?: readonly ProjectCheckoutGroup[];
+  pathRedirects?: readonly ProjectPathRedirect[];
   messagingBindingsByThreadKey?: Record<string, MessagingThreadBindingSummary[] | undefined>;
   automationsByThreadKey?: Record<string, AutomationThreadSummary | undefined>;
   overlayByThreadKey: Record<string, ThreadOverlayState | undefined>;
@@ -418,6 +445,7 @@ export function buildNavigationSnapshot(params: {
       gitStatusByKey: params.gitStatusByDirectoryKey,
       directoryOverlayByKey: params.directoryOverlayByKey,
       checkoutGroups: params.checkoutGroups,
+      pathRedirects: params.pathRedirects,
       workspaceRoots: params.workspaceRoots,
     }),
     launchpadDefaults: params.launchpadDefaults ?? {
@@ -609,6 +637,7 @@ export function serializeNavigationSnapshotForHash(params: {
       reasoningEffort: thread.reasoningEffort ?? null,
       serviceTier: thread.serviceTier ?? null,
       fastMode: thread.fastMode ?? null,
+      cyberAccessProgram: thread.cyberAccessProgram ?? null,
       tokenMiserEnabled: thread.tokenMiserEnabled ?? null,
       monitorJobSuggestionsEnabled: thread.monitorJobSuggestionsEnabled ?? null,
       jobMonitorCreationEnabled: thread.jobMonitorCreationEnabled ?? null,
@@ -728,6 +757,9 @@ export function serializeNavigationSnapshotForHash(params: {
       lock: thread.lock ?? null,
       keepCheckoutAwake: thread.keepCheckoutAwake ?? false,
       pinnedRank: thread.pinnedRank ?? null,
+      settledAt: thread.settledAt ?? null,
+      snoozedUntil: thread.snoozedUntil ?? null,
+      snoozedAt: thread.snoozedAt ?? null,
       parentThreadId: thread.parentThreadId ?? null,
       parentThreadBackend: thread.parentThreadBackend ?? null,
       parentThreadInstanceId: thread.parentThreadInstanceId ?? null,
@@ -761,6 +793,7 @@ export function serializeNavigationSnapshotForHash(params: {
         mergeState: pr.mergeState ?? null,
         mergeQueue: pr.mergeQueue ?? null,
         allowedMergeMethods: pr.allowedMergeMethods ?? null,
+        viewerCanMerge: pr.viewerCanMerge ?? null,
         githubStack: pr.githubStack ?? null,
         url: pr.url,
       })),
@@ -822,6 +855,8 @@ export function serializeNavigationSnapshotForHash(params: {
       // the same overlay and must invalidate the snapshot cache too.
       directoryThreadsCollapsed:
         directory.directoryThreadsCollapsed ?? null,
+      settledCollapsed: directory.settledCollapsed ?? null,
+      snoozedCollapsed: directory.snoozedCollapsed ?? null,
       // Forge Automation lives in the same overlay; a Save must get past
       // the unchanged-snapshot short-circuit too.
       forgeAutomation: directory.forgeAutomation ?? null,
@@ -890,5 +925,11 @@ export function serializeNavigationSnapshotForHash(params: {
 export function summarizeThreadAgentChange(
   change: ThreadOverlayState["queuedAgentChange"],
 ): NavigationThreadSummary["agentChange"] {
-  return change ? { enabled: change.agent !== null, ...(change.error ? { error: change.error } : {}) } : undefined;
+  return change
+    ? {
+      enabled: change.agent !== null,
+      requestedAt: change.requestedAt,
+      ...(change.error ? { error: change.error } : {}),
+    }
+    : undefined;
 }

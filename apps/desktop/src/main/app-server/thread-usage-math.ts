@@ -20,24 +20,31 @@ import {
   type AppServerThreadEntry,
   type AppServerThreadReplay,
   type AppServerBackendKind,
+  type AppServerReadThreadResponse,
   type ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
+import { ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX } from "@pwragent/shared/subagent-kind";
 import {
   type ThreadReadEvaluationPricing,
   type ThreadReadEvaluationTokenMiser,
+  type ThreadReadResult,
   MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type TaskMonitorUsageSnapshot } from "@pwragent/shared/contracts/task-monitor-tools";
 import {
   estimateTokenCount,
+  tokenMiserMetadataBackend,
   type TokenMiserObjectMetadata,
 } from "../token-miser/token-miser-types";
 import {
   type ClaudeTurnTimes,
   type LiveCodexNativeSubAgentUsage,
+  type LiveTaskMonitorUsage,
   type LiveThreadContextWindowObservation,
+  type LiveThreadRequestPricingCache,
   type LiveThreadRequestUsage,
+  type LiveThreadRequestUsageEntry,
   type ObservedContextReplayCursor,
   type ObservedContextReplayTally,
   type ObservedContextWindowDrop,
@@ -321,7 +328,7 @@ export function buildTaskMonitorUsageSnapshot(params: {
   const { cost, tokenUsage } = usage;
   const summary = [
     `${formatTaskMonitorTokenCount(tokenUsage.uncachedInputTokens)} uncached in`,
-    `${formatTaskMonitorTokenCount(tokenUsage.cachedInputTokens)} cached`,
+    usage.cacheReadsMissing ? undefined : `${formatTaskMonitorTokenCount(tokenUsage.cachedInputTokens)} cached`,
     tokenUsage.reasoningOutputTokens > 0
       ? `${formatTaskMonitorTokenCount(tokenUsage.outputTokens)} out (${formatTaskMonitorTokenCount(
           tokenUsage.reasoningOutputTokens,
@@ -337,7 +344,7 @@ export function buildTaskMonitorUsageSnapshot(params: {
     ...(usage.model ? { model: usage.model } : {}),
     ...(usage.serviceTier ? { serviceTier: usage.serviceTier } : {}),
     summary,
-    tokenUsage,
+    tokenUsage: usage.cacheReadsMissing ? { ...tokenUsage, cachedInputTokens: undefined } : tokenUsage,
   };
 }
 
@@ -352,7 +359,7 @@ export function buildTaskMonitorUsageTotals(params: {
   providerCostUsd?: number;
   serviceTier?: string;
   tokenUsage: unknown;
-}): TaskMonitorUsageTotals | undefined {
+}): (TaskMonitorUsageTotals & { cacheReadsMissing?: true }) | undefined {
   const tokens = normalizeTaskMonitorTokenUsage(params.tokenUsage);
   if (!tokens) {
     return undefined;
@@ -391,6 +398,7 @@ export function buildTaskMonitorUsageTotals(params: {
     ...(params.fastMode !== undefined ? { fastMode: params.fastMode } : {}),
     ...(params.model ? { model: params.model } : {}),
     ...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+    ...(tokens.cachedInputTokens === undefined ? { cacheReadsMissing: true as const } : {}),
     tokenUsage: {
       ...(tokens.cacheWriteInputTokens !== undefined
         ? { cacheWriteInputTokens }
@@ -592,6 +600,35 @@ export function readTaskMonitorTokenUsageRecords(
   return undefined;
 }
 
+function createLiveThreadRequestUsageNode(params: {
+  cumulativeInputTokens: number;
+  latestRequest: LiveThreadRequestUsageEntry;
+  previous?: LiveThreadRequestUsage;
+}): LiveThreadRequestUsage {
+  const requestTotal = addTaskMonitorTokenUsage(
+    params.previous?.requestTotal ?? {},
+    params.latestRequest.tokens,
+  ) ?? (params.previous?.requestTotal ?? {});
+  const node: LiveThreadRequestUsage = {
+    cumulativeInputTokens: params.cumulativeInputTokens,
+    latestRequest: params.latestRequest,
+    length: (params.previous?.length ?? 0) + 1,
+    ...(params.previous ? { previous: params.previous } : {}),
+    requestTotal,
+    get requests(): ReadonlyArray<LiveThreadRequestUsageEntry> {
+      const items: LiveThreadRequestUsageEntry[] = [];
+      let cursor: LiveThreadRequestUsage | undefined = node;
+      while (cursor) {
+        items.push(cursor.latestRequest);
+        cursor = cursor.previous;
+      }
+      items.reverse();
+      return items;
+    },
+  };
+  return node;
+}
+
 export function foldLiveThreadRequestUsage(params: {
   current: LiveThreadRequestUsage | undefined;
   observedAt: number;
@@ -615,39 +652,48 @@ export function foldLiveThreadRequestUsage(params: {
   ) {
     return params.current;
   }
+  const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
+  // Codex recomputes context size using an empty last-request breakdown
+  // while retaining cumulative billed usage (for example around compaction).
+  // Rate-limit notifications can also repeat it. Never record a phantom zero
+  // request or clobber the prior measured request.
+  const latestIsEmpty =
+    latestTokens.inputTokens === 0
+    && latestTokens.cachedInputTokens === 0
+    && latestTokens.cacheWriteInputTokens === 0
+    && latestTokens.outputTokens === 0
+    && latestTokens.reasoningOutputTokens === 0;
+  if (latestIsEmpty) {
+    if (!params.current) {
+      return undefined;
+    }
+    if (normalizedCumulativeInputTokens > params.current.cumulativeInputTokens) {
+      return {
+        ...params.current,
+        cumulativeInputTokens: normalizedCumulativeInputTokens,
+      };
+    }
+    return params.current;
+  }
   if (
     params.current
     && normalizedCumulativeInputTokens === params.current.cumulativeInputTokens
   ) {
-    const priorRequest = params.current.requests.at(-1);
-    const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
-    // Codex recomputes context size using an empty last-request breakdown
-    // while retaining cumulative billed usage. Rate-limit notifications can
-    // repeat it. It is not a correction to the last measured model request.
-    if (
-      latestTokens.inputTokens === 0
-      && latestTokens.cachedInputTokens === 0
-      && latestTokens.cacheWriteInputTokens === 0
-      && latestTokens.outputTokens === 0
-      && latestTokens.reasoningOutputTokens === 0
-    ) {
+    const priorRequest = params.current.latestRequest;
+    if (taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
       return params.current;
     }
-    if (!priorRequest || taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
-      return params.current;
-    }
-    return {
+    return createLiveThreadRequestUsageNode({
       cumulativeInputTokens: normalizedCumulativeInputTokens,
-      requests: [
-        ...params.current.requests.slice(0, -1),
-        { ...priorRequest, tokens: latestUsage },
-      ],
-    };
+      latestRequest: { ...priorRequest, tokens: latestUsage },
+      previous: params.current.previous,
+    });
   }
-  return {
+  return createLiveThreadRequestUsageNode({
     cumulativeInputTokens: normalizedCumulativeInputTokens,
-    requests: [...(params.current?.requests ?? []), { observedAt: params.observedAt, tokens: latestUsage }],
-  };
+    latestRequest: { observedAt: params.observedAt, tokens: latestUsage },
+    previous: params.current,
+  });
 }
 
 export function readTaskMonitorTokenBreakdownFromUnknown(
@@ -723,6 +769,20 @@ export function subtractTaskMonitorTokenUsage(
     }
   }
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function isEmptyTaskMonitorTokenUsage(
+  usage: TaskMonitorTokenUsageBreakdown | undefined,
+): boolean {
+  if (!usage) {
+    return true;
+  }
+  const normalized = normalizeTaskMonitorPricingTokens(usage);
+  return normalized.inputTokens === 0
+    && normalized.cachedInputTokens === 0
+    && normalized.cacheWriteInputTokens === 0
+    && normalized.outputTokens === 0
+    && normalized.reasoningOutputTokens === 0;
 }
 
 export function addTaskMonitorTokenUsage(
@@ -829,6 +889,192 @@ export function normalizeTaskMonitorPricingTokens(
     totalTokens,
     uncachedInputTokens,
   };
+}
+
+function extendLiveThreadRequestPricingCache(
+  previousCache: LiveThreadRequestPricingCache | undefined,
+  entry: LiveThreadRequestUsageEntry,
+  key: string,
+  settings: { fastMode?: boolean; model?: string; serviceTier?: string },
+): LiveThreadRequestPricingCache {
+  if (previousCache && !previousCache.valid) {
+    return { key, valid: false };
+  }
+  const request = {
+    ...normalizeTaskMonitorPricingTokens(entry.tokens),
+    at: entry.observedAt,
+    fastMode: settings.fastMode,
+    inputTokenScope: "request" as const,
+    model: settings.model,
+    serviceTier: settings.serviceTier,
+  };
+  const cost = estimateTokenUsageCost(request);
+  if (!cost) {
+    return { key, valid: false };
+  }
+  if (!previousCache) {
+    const credit = cost.provider === "openai"
+      ? estimateOpenAiCodexCreditUsage(request)
+      : undefined;
+    return {
+      key,
+      valid: true,
+      catalogId: cost.catalogId,
+      currency: cost.currency,
+      provider: cost.provider,
+      serviceTier: cost.serviceTier,
+      firstRateId: cost.rateId,
+      firstCatalogVersion: cost.catalogVersion,
+      apiRateIds: [cost.rateId],
+      catalogVersions: [cost.catalogVersion],
+      codexCreditsValid: cost.provider === "openai" && credit !== undefined,
+      codexCreditRateIds: credit ? [credit.rateId] : [],
+      codexCreditTotalMicros: credit ? credit.totalCreditMicros : 0,
+      cacheWriteInputCostMicros: cost.cacheWriteInputCostMicros,
+      cachedInputCostMicros: cost.cachedInputCostMicros,
+      outputCostMicros: cost.outputCostMicros,
+      totalCostMicros: cost.totalCostMicros,
+      uncachedInputCostMicros: cost.uncachedInputCostMicros,
+    };
+  }
+  if (
+    cost.catalogId !== previousCache.catalogId
+    || cost.currency !== previousCache.currency
+    || cost.provider !== previousCache.provider
+    || cost.serviceTier !== previousCache.serviceTier
+  ) {
+    return { key, valid: false };
+  }
+  const apiRateIds = previousCache.apiRateIds!.includes(cost.rateId)
+    ? previousCache.apiRateIds!
+    : [...previousCache.apiRateIds!, cost.rateId];
+  const catalogVersions = previousCache.catalogVersions!.includes(cost.catalogVersion)
+    ? previousCache.catalogVersions!
+    : [...previousCache.catalogVersions!, cost.catalogVersion];
+  let codexCreditsValid = previousCache.codexCreditsValid ?? false;
+  let codexCreditRateIds = previousCache.codexCreditRateIds ?? [];
+  let codexCreditTotalMicros = previousCache.codexCreditTotalMicros ?? 0;
+  if (codexCreditsValid) {
+    const credit = estimateOpenAiCodexCreditUsage(request);
+    if (!credit) {
+      codexCreditsValid = false;
+      codexCreditRateIds = [];
+      codexCreditTotalMicros = 0;
+    } else {
+      if (!codexCreditRateIds.includes(credit.rateId)) {
+        codexCreditRateIds = [...codexCreditRateIds, credit.rateId];
+      }
+      codexCreditTotalMicros += credit.totalCreditMicros;
+    }
+  }
+  return {
+    key,
+    valid: true,
+    catalogId: previousCache.catalogId,
+    currency: previousCache.currency,
+    provider: previousCache.provider,
+    serviceTier: previousCache.serviceTier,
+    firstRateId: previousCache.firstRateId,
+    firstCatalogVersion: previousCache.firstCatalogVersion,
+    apiRateIds,
+    catalogVersions,
+    codexCreditsValid,
+    codexCreditRateIds,
+    codexCreditTotalMicros,
+    cacheWriteInputCostMicros: (previousCache.cacheWriteInputCostMicros ?? 0) + cost.cacheWriteInputCostMicros,
+    cachedInputCostMicros: (previousCache.cachedInputCostMicros ?? 0) + cost.cachedInputCostMicros,
+    outputCostMicros: (previousCache.outputCostMicros ?? 0) + cost.outputCostMicros,
+    totalCostMicros: (previousCache.totalCostMicros ?? 0) + cost.totalCostMicros,
+    uncachedInputCostMicros: (previousCache.uncachedInputCostMicros ?? 0) + cost.uncachedInputCostMicros,
+  };
+}
+
+function requestComponentsCostFromCache(
+  cache: LiveThreadRequestPricingCache,
+): RequestComponentsCost | undefined {
+  if (!cache.valid) {
+    return undefined;
+  }
+  const apiRateIds = [...(cache.apiRateIds ?? [])];
+  const codexCredits = cache.codexCreditsValid
+    ? {
+        rateIds: [...(cache.codexCreditRateIds ?? [])],
+        totalCreditMicros: cache.codexCreditTotalMicros ?? 0,
+      }
+    : undefined;
+  return {
+    cacheWriteInputCostMicros: cache.cacheWriteInputCostMicros ?? 0,
+    cachedInputCostMicros: cache.cachedInputCostMicros ?? 0,
+    catalogId: cache.catalogId!,
+    ...(cache.catalogVersions?.length === 1 ? { catalogVersion: cache.firstCatalogVersion } : {}),
+    currency: cache.currency!,
+    outputCostMicros: cache.outputCostMicros ?? 0,
+    provider: cache.provider!,
+    ...(apiRateIds.length === 1 ? { rateId: cache.firstRateId } : {}),
+    requestPricing: { apiRateIds, ...(codexCredits ? { codexCredits } : {}) },
+    serviceTier: cache.serviceTier!,
+    totalCostMicros: cache.totalCostMicros ?? 0,
+    uncachedInputCostMicros: cache.uncachedInputCostMicros ?? 0,
+  };
+}
+
+export function estimateIncrementalRequestComponentsCost(params: {
+  fastMode?: boolean;
+  model?: string;
+  requestUsage: LiveThreadRequestUsage;
+  serviceTier?: string;
+  turnTokenUsage: TaskMonitorTokenUsageBreakdown;
+}): RequestComponentsCost | undefined {
+  const normalizedRequestTotal = normalizeTaskMonitorPricingTokens(
+    params.requestUsage.requestTotal,
+  );
+  const normalizedTurnTotal = normalizeTaskMonitorPricingTokens(
+    params.turnTokenUsage,
+  );
+  if (
+    normalizedRequestTotal.cacheWriteInputTokens
+      !== normalizedTurnTotal.cacheWriteInputTokens
+    || normalizedRequestTotal.cachedInputTokens
+      !== normalizedTurnTotal.cachedInputTokens
+    || normalizedRequestTotal.inputTokens !== normalizedTurnTotal.inputTokens
+    || normalizedRequestTotal.outputTokens !== normalizedTurnTotal.outputTokens
+    || normalizedRequestTotal.reasoningOutputTokens
+      !== normalizedTurnTotal.reasoningOutputTokens
+  ) {
+    return undefined;
+  }
+
+  const key = JSON.stringify([
+    params.model ?? null,
+    params.serviceTier ?? null,
+    params.fastMode ?? null,
+  ]);
+  if (params.requestUsage.pricingCache?.key === key) {
+    return requestComponentsCostFromCache(params.requestUsage.pricingCache);
+  }
+
+  const unpricedChain: LiveThreadRequestUsage[] = [];
+  let cursor: LiveThreadRequestUsage | undefined = params.requestUsage;
+  let state: LiveThreadRequestPricingCache | undefined;
+  while (cursor) {
+    if (cursor.pricingCache?.key === key) {
+      state = cursor.pricingCache;
+      break;
+    }
+    unpricedChain.push(cursor);
+    cursor = cursor.previous;
+  }
+  const settings = {
+    fastMode: params.fastMode,
+    model: params.model,
+    serviceTier: params.serviceTier,
+  };
+  for (let index = unpricedChain.length - 1; index >= 0; index -= 1) {
+    const node = unpricedChain[index]!;
+    state = extendLiveThreadRequestPricingCache(state, node.latestRequest, key, settings);
+    node.pricingCache = state;
+  }
+  return state ? requestComponentsCostFromCache(state) : undefined;
 }
 
 export function estimateRequestComponentsCost(params: {
@@ -990,7 +1236,10 @@ export function collectThreadUsageLinesFromReplay(
 
 export function buildTaskMonitorUsageLine(params: {
   backend: AppServerBackendKind;
+  /** Executing helper backend when different from the parent thread's backend. */
+  helperBackend?: AppServerBackendKind;
   accountKey?: string;
+  cumulativeTokenUsage?: TaskMonitorTokenUsageBreakdown;
   fastMode?: boolean;
   model?: string;
   monitorId: string;
@@ -1048,6 +1297,42 @@ export function buildTaskMonitorUsageLine(params: {
           uncachedInputTokens,
         });
 
+  const cumulativeInputTokens =
+    params.cumulativeTokenUsage?.inputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.inputTokens)
+      : undefined;
+  const cumulativeCachedInputTokens =
+    params.cumulativeTokenUsage?.cachedInputTokens !== undefined
+      ? cumulativeInputTokens !== undefined
+        ? Math.min(
+            cumulativeInputTokens,
+            Math.max(0, params.cumulativeTokenUsage.cachedInputTokens),
+          )
+        : Math.max(0, params.cumulativeTokenUsage.cachedInputTokens)
+      : undefined;
+  const cumulativeCacheWriteInputTokens =
+    params.cumulativeTokenUsage?.cacheWriteInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.cacheWriteInputTokens)
+      : undefined;
+  const cumulativeUncachedInputTokens =
+    params.cumulativeTokenUsage?.uncachedInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.uncachedInputTokens)
+      : cumulativeInputTokens !== undefined && cumulativeCachedInputTokens !== undefined
+        ? Math.max(0, cumulativeInputTokens - cumulativeCachedInputTokens)
+        : undefined;
+  const cumulativeOutputTokens =
+    params.cumulativeTokenUsage?.outputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.outputTokens)
+      : undefined;
+  const cumulativeReasoningOutputTokens =
+    params.cumulativeTokenUsage?.reasoningOutputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.reasoningOutputTokens)
+      : undefined;
+  const cumulativeTotalTokens =
+    params.cumulativeTokenUsage?.totalTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.totalTokens)
+      : undefined;
+
   return {
     backend: params.backend,
     cacheWriteInputCostMicros: cost?.cacheWriteInputCostMicros ?? 0,
@@ -1055,7 +1340,23 @@ export function buildTaskMonitorUsageLine(params: {
     cacheWriteInputTokens,
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
+    ...(tokenUsage.cachedInputTokens === cachedInputTokens ? { cacheReadsReported: true } : {}),
     createdAt: Date.now(),
+    ...(cumulativeCacheWriteInputTokens !== undefined
+      ? { cumulativeCacheWriteInputTokens }
+      : {}),
+    ...(cumulativeCachedInputTokens !== undefined
+      ? { cumulativeCachedInputTokens }
+      : {}),
+    ...(cumulativeInputTokens !== undefined ? { cumulativeInputTokens } : {}),
+    ...(cumulativeOutputTokens !== undefined ? { cumulativeOutputTokens } : {}),
+    ...(cumulativeReasoningOutputTokens !== undefined
+      ? { cumulativeReasoningOutputTokens }
+      : {}),
+    ...(cumulativeTotalTokens !== undefined ? { cumulativeTotalTokens } : {}),
+    ...(cumulativeUncachedInputTokens !== undefined
+      ? { cumulativeUncachedInputTokens }
+      : {}),
     currency: cost?.currency ?? "USD",
     ...(params.fastMode !== undefined ? { fastMode: params.fastMode } : {}),
     inputTokens,
@@ -1075,7 +1376,9 @@ export function buildTaskMonitorUsageLine(params: {
     parentThreadId: params.parentThreadId,
     priceStatus: cost || reportedCost !== undefined ? "priced" : "unpriced",
     ...(priceUnavailableReason ? { priceUnavailableReason } : {}),
-    provider: reportedCost !== undefined ? "anthropic" : cost?.provider ?? fallbackUsageProvider(params.backend),
+    provider: reportedCost !== undefined
+      ? "anthropic"
+      : cost?.provider ?? fallbackUsageProvider(params.helperBackend ?? params.backend),
     ...(reportedCost !== undefined ? { pricingBasis: "provider-reported" as const } : {}),
     ...(cost?.catalogId ? { pricingCatalogId: cost.catalogId } : {}),
     ...(cost?.catalogVersion ? { pricingCatalogVersion: cost.catalogVersion } : {}),
@@ -1121,29 +1424,80 @@ export function tokenMiserSubAgentProjectionChanged(
       !== JSON.stringify(next.tokenMiserAccounting);
 }
 
+function resolveTokenMiserOriginalModel(
+  rawModel: string | undefined,
+  pricingContext: { at: number; fastMode?: boolean; serviceTier?: string },
+): string | undefined {
+  if (!rawModel) return undefined;
+  const candidates = rawModel
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part, index, list) => part.length > 0 && list.indexOf(part) === index);
+  const priced: string[] = [];
+  for (const candidate of candidates) {
+    const bare = candidate.replace(/\[(?:1m|200k)\]$/i, "").trim();
+    const forms = bare && bare !== candidate ? [candidate, bare] : [candidate];
+    for (const form of forms) {
+      if (
+        estimateTokenUsageCost({
+          ...pricingContext,
+          cachedInputTokens: 0,
+          model: form,
+          outputTokens: 0,
+          uncachedInputTokens: 1,
+        })
+      ) {
+        if (!priced.includes(form)) priced.push(form);
+        break;
+      }
+    }
+  }
+  if (priced.length === 0) return undefined;
+  // Multi-model Claude turn lines (e.g. "claude-haiku-5-5, claude-opus-5-5")
+  // include auxiliary Haiku turns alongside the primary tool-calling model.
+  return priced.find((model) => !/\bhaiku\b/i.test(model)) ?? priced[0];
+}
+
 export function buildTokenMiserSubAgentAccounting(params: {
   entry: TokenMiserObjectMetadata;
   gateUsageLine?: ThreadUsageLineRecord;
   legacyCachedReplayCount?: number;
   parentUsageLine?: ThreadUsageLineRecord;
 }): ThreadSubAgentSummary["tokenMiserAccounting"] {
-  // Prefer the live parent line; fall back to the model stamped at creation.
-  // The stamp is what lets a review-turn gate price at all — the reviewer has
-  // no usage line — and what keeps a mid-turn gate priced before its parent
-  // line lands.
-  const originalModel = params.parentUsageLine?.model ?? params.entry.parentModel;
+  // Prefer the live parent line when it resolves to a priced model; otherwise
+  // fall back to the model stamped at creation. The stamp prices review-turn
+  // and mid-turn gates before a parent line lands, and preserves resolved
+  // Claude catalog IDs when the parent line still carries an unpriced alias.
   const originalServiceTier =
     params.parentUsageLine?.serviceTier ?? params.entry.parentServiceTier;
+  const originalPricingContext = {
+    at: params.entry.createdAt,
+    fastMode: params.parentUsageLine?.fastMode,
+    serviceTier: originalServiceTier,
+  };
+  const originalModel =
+    resolveTokenMiserOriginalModel(params.parentUsageLine?.model, originalPricingContext)
+    ?? resolveTokenMiserOriginalModel(params.entry.parentModel, originalPricingContext);
   const policyPassThrough =
     params.entry.disposition === "passed_through"
     && !params.entry.helperUsage;
+  const deterministicDecision = policyPassThrough
+    || (
+      !params.entry.helperUsage
+      && !params.gateUsageLine
+      && (
+        params.entry.backend === "codex"
+        || params.entry.backend === "claude"
+        || params.entry.backend === "acp:antigravity"
+      )
+    );
   const gateModel = params.gateUsageLine?.model
-    ?? (policyPassThrough ? "policy" : undefined);
+    ?? (policyPassThrough ? "policy" : deterministicDecision ? "deterministic" : undefined);
   if (
     !originalModel
     || !gateModel
-    || (!policyPassThrough && params.gateUsageLine?.priceStatus !== "priced")
-    || (!policyPassThrough && params.gateUsageLine?.currency !== "USD")
+    || (!deterministicDecision && params.gateUsageLine?.priceStatus !== "priced")
+    || (!deterministicDecision && params.gateUsageLine?.currency !== "USD")
   ) {
     return undefined;
   }
@@ -1161,10 +1515,14 @@ export function buildTokenMiserSubAgentAccounting(params: {
   });
   const revealedParentTokens =
     estimateTokenCount(params.entry.replacementCharacters)
-    + estimateTokenCount(params.entry.retrievedCharacters);
+    + estimateTokenCount(params.entry.retrievedCharacters)
+    + (params.entry.retrievalRequestUncachedTokens ?? 0);
+  const retrievalRequestOutputTokens =
+    params.entry.retrievalRequestOutputTokens ?? 0;
   const revealedCost = estimateTokenUsageCost({
     ...pricingParams,
     uncachedInputTokens: revealedParentTokens,
+    outputTokens: retrievalRequestOutputTokens,
   });
   const cachedReplayCount = params.entry.replayTrackingVersion === 2
     ? params.entry.cachedReplayCount ?? 0
@@ -1194,15 +1552,17 @@ export function buildTokenMiserSubAgentAccounting(params: {
     return undefined;
   }
   const gateCostMicros = params.gateUsageLine?.totalCostMicros ?? 0;
+  const revealedParentCostMicros =
+    revealedCost.uncachedInputCostMicros + revealedCost.outputCostMicros;
   const savingsMicros =
     baselineCost.uncachedInputCostMicros
     + cachedBaselineCost.cachedInputCostMicros
     - gateCostMicros
-    - revealedCost.uncachedInputCostMicros
+    - revealedParentCostMicros
     - cachedRevealedCost.cachedInputCostMicros;
   return {
     currency: "USD",
-    decisionSource: policyPassThrough ? "policy" : "helper",
+    decisionSource: deterministicDecision ? "policy" : "helper",
     ...(params.entry.disposition
       ? { disposition: params.entry.disposition }
       : {}),
@@ -1217,7 +1577,7 @@ export function buildTokenMiserSubAgentAccounting(params: {
     gateTotalTokens: params.gateUsageLine?.totalTokens ?? 0,
     gateCostMicros,
     revealedParentTokens,
-    revealedParentCostMicros: revealedCost.uncachedInputCostMicros,
+    revealedParentCostMicros,
     cachedRevealedTokens,
     cachedRevealedCostMicros: cachedRevealedCost.cachedInputCostMicros,
     savingsMicros,
@@ -1226,6 +1586,27 @@ export function buildTokenMiserSubAgentAccounting(params: {
 
 export function tokenMiserMonitorId(entry: TokenMiserObjectMetadata): string {
   return `system:token-miser:${entry.objectId}`;
+}
+
+export function priceBoundedCommandDelivery(entry: TokenMiserObjectMetadata, parent?: ThreadUsageLineRecord) {
+  if (!parent?.model) return undefined;
+  const { serviceTier, fastMode } = parent;
+  const pricingContext = {
+    at: entry.createdAt,
+    fastMode,
+    serviceTier,
+  };
+  const model =
+    resolveTokenMiserOriginalModel(parent.model, pricingContext)
+    ?? resolveTokenMiserOriginalModel(entry.parentModel, pricingContext);
+  if (!model) return undefined;
+  const cost = (uncachedInputTokens: number) => estimateTokenUsageCost({
+    at: entry.createdAt, model, serviceTier, fastMode,
+    uncachedInputTokens, cachedInputTokens: 0, outputTokens: 0,
+  })?.uncachedInputCostMicros;
+  const baseline = cost(entry.baselineParentTokens);
+  const delivered = cost(estimateTokenCount(entry.replacementCharacters) + estimateTokenCount(entry.retrievedCharacters));
+  return baseline === undefined || delivered === undefined ? undefined : { baseline, delivered };
 }
 
 /**
@@ -1252,7 +1633,8 @@ export function resolveTokenMiserGateAccounting(params: {
   const usage = gateUsageLine ? undefined : params.helperUsage();
   if (!gateUsageLine && usage) {
     gateUsageLine = buildTaskMonitorUsageLine({
-      backend: "codex",
+      backend: tokenMiserMetadataBackend(entry),
+      helperBackend: entry.helperUsage?.helperBackend,
       accountKey: entry.helperUsage?.accountKey,
       model: entry.helperUsage?.model,
       monitorId,
@@ -1306,7 +1688,7 @@ export function withLegacyTokenMiserReplayAccounting(
     return accounting;
   }
   const interceptions = accounting.interceptions.map((entry) => {
-    if (entry.replayTrackingVersion === 2) {
+    if (entry.boundedCapture || entry.replayTrackingVersion === 2) {
       return entry;
     }
     const cachedReplayCount = replays.countAfterInvocation({
@@ -1347,9 +1729,26 @@ export function withLegacyTokenMiserReplayAccounting(
   };
 }
 
-export function toThreadReadEvaluationPricing(
+export function toThreadReadEvaluation(response: AppServerReadThreadResponse): NonNullable<ThreadReadResult["evaluation"]> {
+  const { tokenMiserEnabled, tokenMiserOverride, pricing, toolAccounting } = response;
+  return {
+    ...(tokenMiserEnabled !== undefined ? { tokenMiserEnabled } : {}),
+    ...(tokenMiserOverride !== undefined ? { tokenMiserOverride } : {}),
+    ...(pricing ? { pricing: toThreadReadEvaluationPricing(pricing) } : {}),
+    ...(toolAccounting?.tokenMiser ? { tokenMiser: toThreadReadEvaluationTokenMiser(toolAccounting.tokenMiser) } : {}),
+  };
+}
+
+function toThreadReadEvaluationPricing(
   pricing: ThreadPricingLedger,
 ): ThreadReadEvaluationPricing {
+  const omittedSubAgentCount = Math.max(
+    pricing.omittedSubAgentCount ?? 0,
+    pricing.summaries.reduce(
+      (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+      0,
+    ),
+  );
   return {
     summaries: pricing.summaries.slice(
       0,
@@ -1358,13 +1757,14 @@ export function toThreadReadEvaluationPricing(
     summaryCount: pricing.summaries.length,
     usageLineCount: pricing.lines.length,
     compactionCount: pricing.compactions?.length ?? 0,
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     truncated:
       pricing.summaries.length
       > MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES,
   };
 }
 
-export function toThreadReadEvaluationTokenMiser(
+function toThreadReadEvaluationTokenMiser(
   accounting: ThreadTokenMiserAccounting,
 ): ThreadReadEvaluationTokenMiser {
   return {
@@ -1409,7 +1809,8 @@ export function toThreadReadEvaluationTokenMiser(
           },
         }
       : {}),
-    interceptionCount: accounting.interceptionCount,
+    interceptionCount: Math.max(0, accounting.interceptionCount - (accounting.boundedCaptureCount ?? 0)),
+    ...(accounting.boundedCaptureCount ? { boundedCaptureCount: accounting.boundedCaptureCount } : {}),
     ...(accounting.passThroughCount !== undefined
       ? { passThroughCount: accounting.passThroughCount }
       : {}),
@@ -1442,7 +1843,7 @@ export function toThreadReadEvaluationTokenMiser(
             accounting.estimatedCachedReplayTokensSaved,
         }
       : {}),
-    interceptionDetailCount: accounting.interceptions?.length ?? 0,
+    interceptionDetailCount: accounting.interceptions?.filter((entry) => !entry.boundedCapture).length ?? 0,
     ...(accounting.codeMode
       ? {
           codeMode: {
@@ -1482,18 +1883,54 @@ export function mergeThreadPricingLines(
   const linesById = new Map(
     pricing.lines.map((line) => [line.usageLineId, line]),
   );
+  const touchedNativeIds = new Set<string>();
   for (const line of extraLines) {
+    if (line.backend === "acp:antigravity" && line.sourceItemId?.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+      touchedNativeIds.add(line.sourceItemId);
+    }
+    const previous = linesById.get(line.usageLineId);
+    if (previous?.backend === "acp:antigravity" && previous.sourceItemId?.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+      touchedNativeIds.add(previous.sourceItemId);
+    }
     linesById.set(line.usageLineId, line);
   }
   const lines = [...linesById.values()].sort((left, right) =>
     right.createdAt - left.createdAt
     || right.usageLineId.localeCompare(left.usageLineId)
   );
+  const baseOmittedSubAgentCount = Math.max(
+    pricing.omittedSubAgentCount ?? 0,
+    pricing.summaries.reduce(
+      (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+      0,
+    ),
+  );
+  let omittedSubAgentCount = baseOmittedSubAgentCount;
+  if (touchedNativeIds.size > 0) {
+    const wasCovered = new Set<string>();
+    for (const line of pricing.lines) {
+      if (line.status !== "superseded" && line.sourceItemId && touchedNativeIds.has(line.sourceItemId)) {
+        wasCovered.add(line.sourceItemId);
+      }
+    }
+    const isCovered = new Set<string>();
+    for (const line of lines) {
+      if (line.status !== "superseded" && line.sourceItemId && touchedNativeIds.has(line.sourceItemId)) {
+        isCovered.add(line.sourceItemId);
+      }
+    }
+    let delta = 0;
+    for (const id of touchedNativeIds) {
+      delta += (wasCovered.has(id) ? 1 : 0) - (isCovered.has(id) ? 1 : 0);
+    }
+    omittedSubAgentCount = Math.max(0, baseOmittedSubAgentCount + delta);
+  }
   const summariesByKey = new Map<string, ThreadPricingSummary>();
   for (const line of lines) {
     const threadId = line.parentThreadId ?? line.threadId;
     const key = [line.backend, threadId, line.provider, line.currency].join(":");
     const summary = summariesByKey.get(key) ?? {
+      ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
       backend: line.backend,
       cachedInputTokens: 0,
       currency: line.currency,
@@ -1526,11 +1963,13 @@ export function mergeThreadPricingLines(
     summary.usageLineCount += 1;
     summariesByKey.set(key, summary);
   }
+  const { omittedSubAgentCount: _previousOmittedSubAgentCount, ...restPricing } = pricing;
   return {
     // Spread the source ledger: rebuilding it field-by-field silently dropped
     // `compactions` for every thread with a live gate line, which is exactly
     // the thread that has compaction markers worth showing.
-    ...pricing,
+    ...restPricing,
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     lines,
     summaries: [...summariesByKey.values()].sort((left, right) =>
       left.provider.localeCompare(right.provider)
@@ -1665,6 +2104,7 @@ export function buildLiveThreadUsageLine(params: {
   observedReplays?: ObservedContextReplayTally;
   reasoningEffort?: string;
   requestTokenUsages?: Readonly<LiveThreadRequestUsage["requests"]>;
+  requestUsage?: LiveThreadRequestUsage;
   serviceTier?: string;
   startedAt?: number;
   threadId: string;
@@ -1689,15 +2129,23 @@ export function buildLiveThreadUsageLine(params: {
     ? normalizeTaskMonitorPricingTokens(params.cumulativeTokenUsage)
     : undefined;
   const createdAt = params.createdAt ?? params.completedAt ?? Date.now();
-  const requestComponentsCost = params.requestTokenUsages
-    ? estimateRequestComponentsCost({
+  const requestComponentsCost = params.requestUsage
+    ? estimateIncrementalRequestComponentsCost({
         fastMode: params.fastMode,
         model: params.model,
-        requests: params.requestTokenUsages,
+        requestUsage: params.requestUsage,
         serviceTier: params.serviceTier,
         turnTokenUsage: tokens,
       })
-    : undefined;
+    : params.requestTokenUsages
+      ? estimateRequestComponentsCost({
+          fastMode: params.fastMode,
+          model: params.model,
+          requests: params.requestTokenUsages,
+          serviceTier: params.serviceTier,
+          turnTokenUsage: tokens,
+        })
+      : undefined;
   // Without a request breakdown (a missed snapshot, or a re-emitted total after
   // the per-request fold was dropped), the provider's context window still
   // bounds every request, so a turn-wide sum can select a band whose ceiling
@@ -1734,6 +2182,7 @@ export function buildLiveThreadUsageLine(params: {
     cacheWriteInputTokens,
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
+    ...(tokens.cachedInputTokens === cachedInputTokens ? { cacheReadsReported: true } : {}),
     ...(typeof params.completedAt === "number" ? { completedAt: params.completedAt } : {}),
     createdAt,
     currency: cost?.currency ?? "USD",
@@ -2100,6 +2549,20 @@ export function withLiveCodexNativeSubAgentUsage(
     ...(!card.preferredReasoningEffort && live.preferredReasoningEffort
       ? { preferredReasoningEffort: live.preferredReasoningEffort }
       : {}),
+    monitorUsage: live.monitorUsage,
+    updatedAt: Math.max(card.updatedAt, live.updatedAt),
+  };
+}
+
+export function withLiveTaskMonitorUsage(
+  card: ThreadSubAgentSummary,
+  live: Pick<LiveTaskMonitorUsage, "monitorUsage" | "updatedAt">,
+): ThreadSubAgentSummary {
+  if (!live.monitorUsage) {
+    return card;
+  }
+  return {
+    ...card,
     monitorUsage: live.monitorUsage,
     updatedAt: Math.max(card.updatedAt, live.updatedAt),
   };

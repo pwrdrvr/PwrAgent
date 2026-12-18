@@ -1,11 +1,13 @@
 import { IterableMapper } from "@shutterstock/p-map-iterable";
-import { runGitCommand } from "../app-server/git-executable";
+import { GIT_METADATA_CAPACITY_CHANGED, runGitCommand } from "../app-server/git-executable";
 import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 
 // All PR consumers share these slots, including filesystem probes, Git ref
 // reads, and SSH config expansion. Timeouts start only after admission.
 const MAX_ACTIVE_PROCESSES = 8;
-const FILE_PROBE_TIMEOUT_MS = 250;
+const FILE_PROBE_TIMEOUT_MS = process.platform === "win32" ? 1_000 : 500;
+const FILE_PROBE_MAX_DURATION_MS = process.platform === "win32" ? 5_000 : 3_000;
 // Each ref probe awaits only one filesystem request at a time. Leave at
 // least one libuv worker for the owner's other I/O, including Git startup.
 const poolSize = process.env.UV_THREADPOOL_SIZE ?? "4";
@@ -13,17 +15,22 @@ const MAX_ACTIVE_FILE_PROBES = /^[0-9]{1,4}$/.test(poolSize)
   ? Math.max(0, Math.min(4, Number(poolSize)) - 1) : 0;
 let activeFileProbes = 0;
 let timedOutFileProbes = 0;
-export const PR_METADATA_PRIORITY = { background: 0, page: 1, selected: 2 };
+export const PR_METADATA_PRIORITY = { paused: Number.NEGATIVE_INFINITY, background: 0, page: 1, selected: 2 };
 
 export type PrMetadataDemand = {
   allowForgeLookup?: false;
   signal?: AbortSignal;
   priority?: () => number;
+  /** Cancel readers whose owner version changed silently before another Git start. */
+  checkGitDemand?: () => void;
+  /** Paired notifications while this read waits for sidebar launch capacity. */
+  checkoutWaitChanged?: (waiting: boolean) => void;
 };
 
 type ProcessJob = {
   demand?: PrMetadataDemand;
   fileProbe: boolean;
+  gitRead: boolean;
   run: (fileSlot: boolean) => Promise<void>;
 };
 const waiting = new Set<ProcessJob>();
@@ -39,11 +46,22 @@ async function* processJobs(): AsyncGenerator<{ job: ProcessJob; fileSlot: boole
   for (;;) {
     let next: ProcessJob | undefined;
     let priority = Number.NEGATIVE_INFINITY;
+    let wakeIn = Infinity;
+    const backgroundDelay = gitLaunchCircuitBreaker.metadataReadDelayMs();
+    const selectedDelay = gitLaunchCircuitBreaker.metadataReadDelayMs(true);
     const fileSlotAvailable = activeFileProbes < MAX_ACTIVE_FILE_PROBES;
     const fileProbesCanFinish = timedOutFileProbes < activeFileProbes;
     for (const job of waiting) {
       // Priority can change when a selected thread joins a queued lookup.
       const candidate = job.demand?.priority?.() ?? PR_METADATA_PRIORITY.background;
+      if (candidate <= priority) continue;
+      if (job.gitRead) {
+        const delay = candidate >= PR_METADATA_PRIORITY.selected ? selectedDelay : backgroundDelay;
+        if (delay) {
+          wakeIn = Math.min(delay, wakeIn);
+          continue;
+        }
+      }
       // Wait behind healthy file probes without taking a mapper slot. A
       // selected reader or a fully stalled pool can go straight to Git.
       if (job.fileProbe && !fileSlotAvailable && fileProbesCanFinish && candidate < PR_METADATA_PRIORITY.selected) continue;
@@ -54,7 +72,12 @@ async function* processJobs(): AsyncGenerator<{ job: ProcessJob; fileSlot: boole
       if (priority === PR_METADATA_PRIORITY.selected) break;
     }
     if (!next) {
-      await new Promise<void>((resolve) => { wake = resolve; });
+      let timer: NodeJS.Timeout | undefined;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        if (Number.isFinite(wakeIn)) timer = setTimeout(wakeProcessJobs, wakeIn);
+      });
+      clearTimeout(timer);
       continue;
     }
     waiting.delete(next);
@@ -76,7 +99,7 @@ void (async () => {
 })();
 
 async function enqueueProcess<T>(
-  run: (fileSlot: boolean) => Promise<T>, demand?: PrMetadataDemand, fileProbe = false,
+  run: (fileSlot: boolean) => Promise<T>, demand?: PrMetadataDemand, fileProbe = false, gitRead = false,
 ): Promise<T> {
   const signal = demand?.signal;
   signal?.throwIfAborted();
@@ -85,10 +108,10 @@ async function enqueueProcess<T>(
   const caller = prGitSubprocessCaller.getStore();
   return await new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      waiting.delete(job);
+      if (waiting.delete(job)) wakeProcessJobs();
       reject(signal?.reason);
     };
-    const job: ProcessJob = { demand, fileProbe, run: async (fileSlot) => {
+    const job: ProcessJob = { demand, fileProbe, gitRead, run: async (fileSlot) => {
       signal?.removeEventListener("abort", onAbort);
       if (fileSlot && signal?.aborted) {
         activeFileProbes--;
@@ -111,56 +134,122 @@ export function runPrMetadataProcess<T>(run: () => Promise<T>, demand?: PrMetada
   return enqueueProcess(run, demand);
 }
 
+export type PrMetadataFileProbeOptions = {
+  inactivityTimeoutMs?: number;
+  maxDurationMs?: number;
+};
+
 export async function runPrMetadataFileProbe<T>(
-  read: (signal: AbortSignal) => Promise<T>, demand?: PrMetadataDemand,
+  read: (signal: AbortSignal, heartbeat: () => void) => Promise<T>,
+  demand?: PrMetadataDemand,
+  options?: PrMetadataFileProbeOptions,
 ): Promise<T | undefined> {
   demand?.signal?.throwIfAborted();
   if (MAX_ACTIVE_FILE_PROBES === 0) return undefined;
+  const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? FILE_PROBE_TIMEOUT_MS;
+  const maxDurationMs = Math.max(inactivityTimeoutMs, options?.maxDurationMs ?? FILE_PROBE_MAX_DURATION_MS);
   return await enqueueProcess(async (fileSlot) => {
     if (!fileSlot) return undefined;
     const controller = new AbortController();
-    const signal = demand?.signal ? AbortSignal.any([demand.signal, controller.signal]) : controller.signal;
+    const demandSignal = demand?.signal;
+    const signal = demandSignal ? AbortSignal.any([demandSignal, controller.signal]) : controller.signal;
     let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const operation = Promise.resolve().then(() => read(signal)).catch(() => undefined).finally(() => {
-      // The deadline can free the mapper slot while a libuv worker is still
-      // blocked. Keep the filesystem reservation until the operation settles.
+    let operationSettled = false;
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveTimeout: (() => void) | undefined;
+    const clearTimers = () => {
+      clearTimeout(inactivityTimer);
+      clearTimeout(maxDurationTimer);
+    };
+    const triggerTimeout = () => {
+      if (operationSettled || timedOut) return;
+      timedOut = true;
+      clearTimers();
+      timedOutFileProbes++;
+      controller.abort();
+      wakeProcessJobs();
+      resolveTimeout?.();
+    };
+    const heartbeat = () => {
+      if (operationSettled || timedOut || signal.aborted) return;
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+    };
+    const operation = Promise.resolve().then(() => read(signal, heartbeat)).catch(() => undefined).finally(() => {
+      // The deadline or cancellation can free the mapper slot while a libuv
+      // worker is still blocked. Keep the filesystem reservation and stall
+      // timers armed until the operation settles so abandoned hung workers
+      // still trip `timedOutFileProbes` instead of deadlocking the pool.
+      operationSettled = true;
+      clearTimers();
       activeFileProbes--;
       if (timedOut) timedOutFileProbes--;
       wakeProcessJobs();
     });
+    let onDemandAbort: (() => void) | undefined;
+    const timeoutOrAbort = new Promise<undefined>((resolve) => {
+      resolveTimeout = () => resolve(undefined);
+      inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+      if (maxDurationMs > inactivityTimeoutMs) {
+        maxDurationTimer = setTimeout(triggerTimeout, maxDurationMs);
+      }
+      if (demandSignal) {
+        onDemandAbort = () => resolve(undefined);
+        if (demandSignal.aborted) onDemandAbort();
+        else demandSignal.addEventListener("abort", onDemandAbort, { once: true });
+      }
+    });
     try {
-      const result = await Promise.race([operation, new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          timedOutFileProbes++;
-          controller.abort();
-          wakeProcessJobs();
-          resolve(undefined);
-        }, FILE_PROBE_TIMEOUT_MS);
-      })]);
-      demand?.signal?.throwIfAborted();
+      const result = await Promise.race([operation, timeoutOrAbort]);
+      demandSignal?.throwIfAborted();
       return result;
     } finally {
-      clearTimeout(timer);
+      if (demandSignal && onDemandAbort) demandSignal.removeEventListener("abort", onDemandAbort);
+      resolveTimeout = undefined;
     }
   }, demand, true);
 }
 
-export function runPrMetadataGit(
+export async function runPrMetadataGit(
   cwd: string, args: string[], options: Parameters<typeof runGitCommand>[2],
   demand?: PrMetadataDemand, onAdmitted?: () => void,
 ): ReturnType<typeof runGitCommand> {
-  return runPrMetadataProcess(() => {
-    onAdmitted?.();
-    return runGitCommand(cwd, args, demand?.signal ? {
-      ...options,
-      beforeSpawn: (executable) => {
-        demand.signal?.throwIfAborted();
-        options?.beforeSpawn?.(executable);
-      },
-    } : options);
-  }, demand);
+  const sidebar = options?.stackCheckoutSource === "sidebar";
+  const signal = options?.signal && demand?.signal ? AbortSignal.any([options.signal, demand.signal])
+    : options?.signal ?? demand?.signal;
+  const launchOptions = {
+    ...options,
+    metadataRead: {
+      signal, selected: () => (demand?.priority?.() ?? 0) >= PR_METADATA_PRIORITY.selected,
+      requeue: !sidebar,
+    },
+    onAdmitted,
+    beforeSpawn: (executable: string, env: NodeJS.ProcessEnv) => {
+      demand?.signal?.throwIfAborted();
+      return options?.beforeSpawn?.(executable, env);
+    },
+    checkoutWaitChanged: demand?.checkoutWaitChanged ?? options?.checkoutWaitChanged,
+    checkDemand: () => {
+      demand?.checkGitDemand?.();
+      demand?.signal?.throwIfAborted();
+      options?.checkDemand?.();
+    },
+  };
+  const schedule = (launch: () => ReturnType<typeof runGitCommand>) =>
+    enqueueProcess(() => launch(), { ...demand, signal }, false, true);
+  // runGitCommand reserves sidebar checkout capacity before taking a pool
+  // slot. All commands check their readers after resolving the executable.
+  if (sidebar) {
+    return await runGitCommand(cwd, args, { ...launchOptions, signal: options.signal ?? demand?.signal }, schedule);
+  }
+  for (;;) {
+    try {
+      return await schedule(() => runGitCommand(cwd, args, launchOptions));
+    } catch (error) {
+      if (error !== GIT_METADATA_CAPACITY_CHANGED) throw error;
+    }
+  }
 }
 
 /** A queued or running observation stays owned until its last reader leaves. */
@@ -168,13 +257,23 @@ export class SharedPrMetadataRead<T> {
   private readonly controller = new AbortController();
   private readonly readers = new Set<PrMetadataDemand>();
   private readonly result: Promise<T>;
+  private checkoutWaits = 0;
   readonly signal = this.controller.signal;
 
   constructor(run: (demand: PrMetadataDemand) => Promise<T>) {
     this.result = Promise.resolve().then(() => run({
       signal: this.signal,
+      checkGitDemand: () => {
+        for (const reader of this.readers) reader.checkGitDemand?.();
+      },
+      checkoutWaitChanged: waiting => {
+        this.checkoutWaits += waiting ? 1 : -1;
+        if (this.checkoutWaits === (waiting ? 1 : 0)) {
+          for (const reader of this.readers) reader.checkoutWaitChanged?.(waiting);
+        }
+      },
       priority: () => {
-        let priority = PR_METADATA_PRIORITY.background;
+        let priority = this.readers.size ? PR_METADATA_PRIORITY.paused : PR_METADATA_PRIORITY.background;
         for (const reader of this.readers) priority = Math.max(priority, reader.priority?.() ?? PR_METADATA_PRIORITY.background);
         return priority;
       },
@@ -186,9 +285,12 @@ export class SharedPrMetadataRead<T> {
     signal?.throwIfAborted();
     const reader = { ...demand };
     this.readers.add(reader);
-    if (reader.priority?.() === PR_METADATA_PRIORITY.selected) wakeProcessJobs();
+    // A new reader can revive a shared job paused by its previous demand.
+    wakeProcessJobs();
     let onAbort: (() => void) | undefined;
     try {
+      if (this.checkoutWaits) reader.checkoutWaitChanged?.(true);
+      signal?.throwIfAborted();
       if (!signal) return await this.result;
       return await new Promise<T>((resolve, reject) => {
         onAbort = () => {
@@ -205,6 +307,8 @@ export class SharedPrMetadataRead<T> {
   }
 
   private remove(reader: PrMetadataDemand): void {
-    if (this.readers.delete(reader) && this.readers.size === 0) this.controller.abort();
+    if (!this.readers.delete(reader)) return;
+    if (this.checkoutWaits) reader.checkoutWaitChanged?.(false);
+    if (this.readers.size === 0) this.controller.abort();
   }
 }

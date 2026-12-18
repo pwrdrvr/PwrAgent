@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { DictationApi } from "../src/shared/audio-transcription";
 import { expect, test } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
+import { composerRowButton, startComposerDictation } from "./fixtures/composer-row";
 
 const THREAD_ID = "audio-transcription-fixture";
 const THREAD_TITLE = "Composer dictation";
@@ -117,32 +118,39 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
 
     await page.getByRole("button", { name: THREAD_TITLE, exact: true }).click();
     const reply = page.getByRole("textbox", { name: "Reply", exact: true });
-    const start = page.getByRole("button", { name: "Dictate with OpenAI", exact: true });
+    // The row folds dictation into ⋮ when it runs out of room, so this finds
+    // the button drawn or folded; `startComposerDictation` presses it either way.
+    const start = composerRowButton(page, "Dictate with OpenAI");
     await expect(reply).toBeEditable();
     await reply.fill(DRAFT);
     await expect(start).toHaveCount(0);
     expect((await connection.jsonValue()).started).toBe(0);
 
-    const openTranscriptionSettings = async (status: string) => {
+    const openTranscriptionSettings = async (status?: string) => {
       await page.getByRole("button", { name: "Open settings", exact: true }).click();
       await page.getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "AI Providers", exact: true }).click();
       const detail = page.getByRole("button", { name: "Open Audio transcription settings", exact: true });
-      await expect(detail).toHaveText(new RegExp(status));
+      if (status) await expect(detail).toHaveText(new RegExp(status));
       await detail.click();
     };
     const exitSettings = page.getByRole("button", { name: "Exit Settings", exact: true });
-    await openTranscriptionSettings("No API key");
+    await openTranscriptionSettings();
     const settings = page.getByRole("region", { name: "Audio transcription settings" });
     const enabled = settings.getByRole("switch", { name: "Enabled — Audio transcription" });
-    const clear = settings.getByRole("button", { name: "Remove saved OpenAI project API key", exact: true });
-    const savedKey = settings.getByText(/aved in keychain$/);
+    const enginePicker = settings.getByRole("combobox", { name: "Transcription engine", exact: true });
+    await enginePicker.click();
+    await page.getByRole("option", { name: "OpenAI Realtime", exact: true }).click();
+    const keyPicker = settings.getByRole("combobox", { name: "OpenAI project API key", exact: true });
     await expect(settings).toContainText("$0.017 per minute ($1.02 per hour)");
-    const secret = settings.getByLabel("OpenAI project API key", { exact: true });
-    await secret.fill(API_KEY);
-    await settings.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(secret).toHaveValue("");
-    await expect(savedKey).toBeVisible();
+    await settings.getByRole("button", { name: "+ Add key", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Add API key", exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("API key", { exact: true }).fill(API_KEY);
+    await dialog.getByRole("button", { name: "Save key", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(keyPicker).toContainText("OpenAI");
+    await expect(settings).not.toContainText(API_KEY);
     await expect(enabled).toBeChecked();
     await exitSettings.click();
     await expect(start).toBeEnabled();
@@ -150,8 +158,8 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
     await openTranscriptionSettings("Enabled");
     await enabled.click();
     await expect(enabled).not.toBeChecked();
-    await expect(savedKey).toBeVisible();
-    await expect(clear).toBeEnabled();
+    await expect(keyPicker).toContainText("OpenAI");
+    await expect(keyPicker).toBeEnabled();
     await exitSettings.click();
     await expect(start).toHaveCount(0);
     await expect(page.evaluate(() => {
@@ -163,13 +171,13 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
 
     await openTranscriptionSettings("Disabled");
     await expect(enabled).not.toBeChecked();
-    await expect(savedKey).toBeVisible();
+    await expect(keyPicker).toContainText("OpenAI");
     await enabled.click();
     await expect(enabled).toBeChecked();
     await exitSettings.click();
     await expect(reply).toHaveText(DRAFT);
 
-    await start.click();
+    await startComposerDictation(page);
     await expect(page.getByRole("button", { name: "Stop dictation", exact: true })).toBeVisible();
     await expect(page.getByLabel("Live transcript")).toHaveText(PARTIAL);
     await expect(reply).toHaveText(DRAFT);
@@ -201,7 +209,7 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
       ["Open automations", "Exit Automations"],
     ]) {
       const before = await connection.jsonValue();
-      await start.click();
+      await startComposerDictation(page);
       await expect(page.getByRole("button", { name: "Stop dictation", exact: true })).toBeVisible();
       await expect.poll(async () => (await connection.jsonValue()).bytes).toBeGreaterThan(before.bytes);
       await page.getByRole("button", { name: open, exact: true }).first().click();

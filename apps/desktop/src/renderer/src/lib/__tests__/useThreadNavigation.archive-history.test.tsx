@@ -139,12 +139,16 @@ it("shows active cleanup before completion, respects dismissal for the batch, an
   } });
   act(() => f.emit(progress("first")));
   expect(result.current.archiveCleanupProgressNotice?.message).toContain("1 active");
-  expect(result.current.archiveCleanupProgressNotice?.facts?.[0]?.value).toBe("/contrived/checkout");
+  expect(result.current.archiveCleanupProgressNotice?.copyText).toContain("/contrived/checkout");
+  act(() => result.current.archiveCleanupProgressNotice?.minimize?.onToggle());
+  expect(result.current.archiveCleanupProgressNotice?.minimize?.minimized).toBe(true);
   act(() => result.current.dismissArchiveCleanupProgressNotice());
   act(() => f.emit(progress("first")));
   expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
   act(() => f.emit(progress("second")));
   expect(result.current.archiveCleanupProgressNotice).toBeDefined();
+  // Minimizing is the session's choice, so the next batch opens minimized.
+  expect(result.current.archiveCleanupProgressNotice?.minimize?.minimized).toBe(true);
   act(() => f.emit(progress("second", true)));
   expect(result.current.archiveCleanupProgressNotice).toBeUndefined();
 });

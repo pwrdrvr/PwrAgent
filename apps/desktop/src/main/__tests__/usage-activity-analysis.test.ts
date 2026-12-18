@@ -11,7 +11,9 @@ describe("bounded usage analysis", () => {
     const read = vi.fn(async () => ({ replay, backend: "codex", fetchedAt: 1, threadId: "thread" }) as AppServerReadThreadResponse);
     const generate = vi.fn<Parameters<typeof analyzeUsageActivity>[2]>(async () => ({ status: "ok" as const, object: { analysis: "Evidence is partial." } }));
     const result = await analyzeUsageActivity(request, read, generate);
-    expect(read).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "thread", limit: 10, viewOnly: true });
+    expect(read).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex", threadId: "thread", limit: 10, viewOnly: true, includeAccounting: false,
+    });
     expect(result).toMatchObject({ entries: 2, characters: 1000, truncated: true, hasEarlierHistory: true });
     expect(generate.mock.calls[0]?.[0]).toMatchObject({ model: "gpt-6-luna", disableExecution: true });
     const prompt = (generate.mock.calls[0] as unknown as [{ prompt: string }])[0].prompt;
@@ -29,7 +31,9 @@ describe("bounded usage analysis", () => {
     const generate = vi.fn<Parameters<typeof analyzeUsageActivity>[2]>(async () => ({ status: "ok" as const, object: { analysis: "Turn diagnosis." } }));
     const result = await analyzeUsageActivity({ ...request, turnId: "t1" }, read, generate);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(read).toHaveBeenLastCalledWith({ backend: "codex", threadId: "thread", limit: 10, viewOnly: true, before: "c1" });
+    expect(read).toHaveBeenLastCalledWith({
+      backend: "codex", threadId: "thread", limit: 10, viewOnly: true, includeAccounting: false, before: "c1",
+    });
     expect(result).toMatchObject({ scope: "turn", pagesRead: 2, entries: 1 });
     const prompt = (generate.mock.calls[0] as unknown as [{ prompt: string }])[0].prompt;
     expect(prompt).toContain("costly");
@@ -49,7 +53,9 @@ describe("bounded usage analysis", () => {
     const result = await analyzeUsageActivity({ ...request, turnId: "missing" }, read, generate);
     // Five bounded pages, then one re-read of the recent page.
     expect(read).toHaveBeenCalledTimes(6);
-    expect(read).toHaveBeenLastCalledWith({ backend: "codex", threadId: "thread", limit: 10, viewOnly: true });
+    expect(read).toHaveBeenLastCalledWith({
+      backend: "codex", threadId: "thread", limit: 10, viewOnly: true, includeAccounting: false,
+    });
     expect(result).toMatchObject({ scope: "recent", pagesRead: 5 });
     expect((generate.mock.calls[0] as unknown as [{ prompt: string }])[0].prompt).toContain("page recent");
   });

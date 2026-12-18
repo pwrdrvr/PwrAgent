@@ -33,13 +33,16 @@ export interface MessagingInboundHost {
   readonly interactionMapper: Pick<MessagingInteractionMapper, "mapText">;
   readonly callbackHandlers: Pick<MessagingCallbackHandlers, "handleCallback">;
   readonly presentSkillsBrowser: (binding: MessagingBindingRecord, event: MessagingInboundEvent, options?: { pageIndex?: number; query?: string; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
+  readonly presentUnavailableModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, unavailableModel: string) => Promise<void>;
   readonly handleReviewTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly handleQuestionnaireTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
+  readonly handlePlanReviewTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;
   readonly newIntentId: (prefix: string) => string;
   readonly cycleToolUpdateMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly cycleStreamingResponseMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly requirePermission: (event: MessagingInboundEvent, permission: MessagingPermissionId, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
+  readonly requireFullAccessReply: (event: MessagingInboundEvent, remote: boolean) => boolean | Promise<boolean>;
   readonly requireRemoteScopeForBinding: (event: MessagingInboundEvent, binding: MessagingBindingRecord | undefined, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly bindingService: Pick<MessagingBindingService, "notifyBindingChanged" | "renderAutomaticBindingStatus" | "refreshBindingFromInbound" | "bindChannelToThread" | "updateBindingPreferences" | "renderBindingStatus">;
   readonly defaultAgentRouteBinding: (event: MessagingInboundEvent, target: { backend: AppServerBackendKind; threadId: ThreadIdentifier; toolUpdateMode?: MessagingToolUpdateMode; }) => MessagingBindingRecord;

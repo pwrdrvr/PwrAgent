@@ -1,14 +1,19 @@
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { setTimeout as pause } from "node:timers/promises";
 
-import { STORAGE_INTERVAL_MS } from "@pwragent/owner-core/storage-maintenance-storage";
-import type { StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
+import { antigravityRolloutsCompactionDue, STORAGE_INTERVAL_MS } from "@pwragent/owner-core/storage-maintenance-storage";
+import type { StartupStorageMaintenanceWork, StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
+import { SQLITE_AUTO_VACUUM_INCREMENTAL, SQLITE_AUTO_VACUUM_NONE } from "./state-db.js";
+
 export { STORAGE_HISTORY_DEFAULT, STORAGE_MIN_BYTES, STORAGE_INTERVAL_MS, storageHistoryPolicy, storageMaintenanceDue } from "@pwragent/owner-core/storage-maintenance-storage";
 export type { StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
 
 export const STORAGE_GRACE_MS = 7 * STORAGE_INTERVAL_MS;
 export const STORAGE_MAINTENANCE_KEY = "storage_maintenance_v1";
 export { STORAGE_RETENTION_SCHEMA } from "@pwragent/sqlite-storage/state-schema";
+
 export function readStorageMaintenance(db: Database.Database): StorageMaintenanceRecord {
   const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(STORAGE_MAINTENANCE_KEY) as { value: string } | undefined;
   try {
@@ -19,6 +24,9 @@ export function readStorageMaintenance(db: Database.Database): StorageMaintenanc
       attemptedAt: Number.isFinite(value.attemptedAt) ? value.attemptedAt : undefined,
       completedAt: Number.isFinite(value.completedAt) ? value.completedAt : undefined,
       ownerPid: Number.isSafeInteger(value.ownerPid) ? value.ownerPid : undefined,
+      antigravityRolloutsCompactionAttemptedAt: Number.isFinite(value.antigravityRolloutsCompactionAttemptedAt)
+        ? value.antigravityRolloutsCompactionAttemptedAt : undefined,
+      antigravityRolloutsCompacted: value.antigravityRolloutsCompacted === true ? true : undefined,
     };
   } catch { return {}; }
 }
@@ -40,22 +48,106 @@ export function storageProcessAlive(pid: number): boolean {
   }
 }
 
-export function claimStorageMaintenance(db: Database.Database, now = Date.now(), ownerPid = process.pid): boolean {
+export function claimStorageMaintenance(
+  db: Database.Database,
+  now = Date.now(),
+  requested: StartupStorageMaintenanceWork = { database: true, antigravityRollouts: false },
+): StartupStorageMaintenanceWork | undefined {
   return db.transaction(() => {
     const record = readStorageMaintenance(db);
-    if ((record.ownerPid && storageProcessAlive(record.ownerPid))
-      || (record.attemptedAt !== undefined && now - record.attemptedAt < STORAGE_INTERVAL_MS)) return false;
-    writeStorageMaintenance(db, { ...record, attemptedAt: now, ownerPid });
-    return true;
+    if (record.ownerPid && storageProcessAlive(record.ownerPid)) return undefined;
+    const database = requested.database && (record.attemptedAt === undefined || now - record.attemptedAt >= STORAGE_INTERVAL_MS);
+    const antigravityRollouts = requested.antigravityRollouts && antigravityRolloutsCompactionDue(record, now);
+    if (!database && !antigravityRollouts) return undefined;
+    writeStorageMaintenance(db, {
+      ...record, ownerPid: process.pid,
+      ...(database ? { attemptedAt: now } : {}),
+      ...(antigravityRollouts ? { antigravityRolloutsCompactionAttemptedAt: now } : {}),
+    });
+    return { database, antigravityRollouts };
   }).immediate();
 }
 
-export function compactStorage(db: Database.Database): number {
-  db.pragma("auto_vacuum=INCREMENTAL");
-  db.exec("VACUUM");
-  const checkpoint = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
-  if (checkpoint[0].busy !== 0) throw new Error("Storage compaction is waiting for another database reader");
-  return (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number);
+const MIB = 1024 * 1024;
+const DAILY_RECLAIM_BYTES = 32 * MIB;
+const RECLAIM_SLICE_BYTES = MIB;
+// Relocating a page can also dirty its parent, pointer maps, and freelist
+// pages. Keep room for those frames before starting each 1 MiB slice.
+const RECLAIM_SLICE_WAL_HEADROOM_BYTES = 8 * MIB;
+const LEGACY_REBUILD_MIN_FREE_BYTES = 64 * MIB;
+
+type StorageCompaction = "skip" | "checkpoint" | "incremental" | "legacy-rebuild";
+
+export class StorageCompactionLowDiskError extends Error {
+  constructor() {
+    super("Not enough free disk space for the next incremental reclamation slice");
+  }
+}
+
+function hasUncheckpointedShrink(db: Database.Database): boolean {
+  if (db.memory) return false;
+  const physicalBytes = fs.statSync(db.name, { throwIfNoEntry: false })?.size ?? 0;
+  const pageCount = db.pragma("page_count", { simple: true }) as number;
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  return physicalBytes > pageCount * pageSize;
+}
+
+function truncateStorageWal(db: Database.Database): void {
+  const [checkpoint] = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
+  if (checkpoint.busy !== 0) throw new Error("Storage compaction is waiting for another database reader");
+}
+
+export function planStorageCompaction(db: Database.Database): StorageCompaction {
+  const freePages = db.pragma("freelist_count", { simple: true }) as number;
+  if (freePages === 0) {
+    // A blocked checkpoint can leave a committed shrink in the WAL even
+    // after incremental vacuum used the last free page.
+    return hasUncheckpointedShrink(db) ? "checkpoint" : "skip";
+  }
+  const mode = db.pragma("auto_vacuum", { simple: true });
+  if (mode === SQLITE_AUTO_VACUUM_INCREMENTAL) return "incremental";
+  if (mode !== SQLITE_AUTO_VACUUM_NONE) return "skip";
+
+  // A legacy profile needs one full rewrite to install pointer-map pages.
+  // Require enough whole free pages to justify rewriting the live database.
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  const pageCount = db.pragma("page_count", { simple: true }) as number;
+  return freePages * pageSize >= LEGACY_REBUILD_MIN_FREE_BYTES && freePages * 10 >= pageCount
+    ? "legacy-rebuild" : "skip";
+}
+
+export async function compactStorage(
+  db: Database.Database,
+  strategy = planStorageCompaction(db),
+): Promise<number> {
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  if (strategy === "legacy-rebuild") {
+    db.pragma("auto_vacuum=INCREMENTAL");
+    db.exec("VACUUM");
+  } else if (strategy === "incremental") {
+    const slicePages = Math.floor(RECLAIM_SLICE_BYTES / pageSize);
+    const dailyPages = Math.floor(DAILY_RECLAIM_BYTES / pageSize);
+    let remaining = dailyPages;
+    while (remaining > 0) {
+      const freePages = db.pragma("freelist_count", { simple: true }) as number;
+      if (freePages === 0) break;
+      if (!db.memory) {
+        const { bavail, bsize } = fs.statfsSync(db.name);
+        if (bavail * bsize < RECLAIM_SLICE_WAL_HEADROOM_BYTES) {
+          if (remaining < dailyPages || hasUncheckpointedShrink(db)) truncateStorageWal(db);
+          throw new StorageCompactionLowDiskError();
+        }
+      }
+      const pages = Math.min(freePages, slicePages, remaining);
+      // This static PRAGMA cannot use parameters. The only input is a
+      // bounded page count from SQLite's own freelist.
+      db.pragma("incremental_vacuum(" + pages + ")");
+      remaining -= pages;
+      if (remaining > 0 && freePages > pages) await pause(5);
+    }
+  }
+  if (strategy !== "skip") truncateStorageWal(db);
+  return (db.pragma("page_count", { simple: true }) as number) * pageSize;
 }
 
 export function fenceStorageRetention(db: Database.Database, identity: StorageThreadIdentity): void {
@@ -85,6 +177,8 @@ export function eligibleStorageThreads(db: Database.Database, archived: StorageT
   // Archive receipts preserve the grace period, not a permanent cleanup queue.
   // Probe the detail indexes without loading payloads; completed archives drop
   // out naturally, and interrupted cleanup or late writes remain discoverable.
+  // Keep the gate predicate in sync with the deletion query. A preserved
+  // helper charge alone does not make a thread eligible for cleanup.
   const lookup = db.prepare(`SELECT 1 FROM thread_storage_retention
     WHERE backend=@backend AND thread_id=@threadId AND archived_at<=@cutoff
       AND (
@@ -92,16 +186,94 @@ export function eligibleStorageThreads(db: Database.Database, archived: StorageT
         OR EXISTS (SELECT 1 FROM thread_tool_invocations WHERE backend=@backend AND thread_id=@threadId)
         OR EXISTS (SELECT 1 FROM thread_tool_analysis WHERE backend=@backend AND thread_id=@threadId)
         OR (@backend='codex' AND (
-          EXISTS (SELECT 1 FROM token_miser_objects WHERE thread_id=@threadId)
+          EXISTS (SELECT 1 FROM token_miser_objects AS gate WHERE gate.thread_id=@threadId AND (
+            CASE WHEN json_valid(gate.payload) THEN json_type(gate.payload, '$.helperUsage.tokenUsage') IS NOT 'object' ELSE 1 END
+            OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+              WHERE line.backend='codex' AND line.thread_id=gate.thread_id AND line.status!='superseded'
+                AND line.source_item_id='system:token-miser:' || gate.object_id)
+            OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+              WHERE line.backend='codex' AND line.parent_thread_id=gate.thread_id AND line.status!='superseded'
+                AND line.source_item_id='system:token-miser:' || gate.object_id)
+          ))
           OR EXISTS (SELECT 1 FROM token_miser_observations WHERE thread_id=@threadId)
         ))
       )`);
   return archived.filter((identity) => lookup.get({ backend: identity.backend, threadId: identity.threadId, cutoff: now - STORAGE_GRACE_MS }) !== undefined);
 }
 
+export function createStorageArchiveGraceReader(db: Database.Database, identity: StorageThreadIdentity): (now: number) => boolean {
+  const receipt = db.prepare("SELECT 1 FROM thread_storage_retention WHERE backend=? AND thread_id=? AND archived_at<=?");
+  return (now) => receipt.get(identity.backend, identity.threadId, now - STORAGE_GRACE_MS) !== undefined;
+}
+
+type StorageDetailSlice = {
+  run(limit?: number): { changes: number; more: boolean };
+};
+
+export function createTokenMiserGateSlice(db: Database.Database, threadId: string): StorageDetailSlice {
+  type Candidate = { rowid: number; created_at: number };
+  const first = db.prepare(`SELECT rowid, created_at FROM token_miser_objects
+    WHERE thread_id=? ORDER BY created_at, rowid LIMIT ?`);
+  // The time index orders equal timestamps by rowid. Seek both explicitly
+  // so even a large group of tied timestamps fits the candidate bound.
+  const tied = db.prepare(`SELECT rowid, created_at FROM token_miser_objects
+    WHERE thread_id=? AND created_at=? AND rowid>? ORDER BY rowid LIMIT ?`);
+  const later = db.prepare(`SELECT rowid, created_at FROM token_miser_objects
+    WHERE thread_id=? AND created_at>? ORDER BY created_at, rowid LIMIT ?`);
+  const inspect = db.prepare(`SELECT gate.rowid, 192
+      + length(CAST(gate.object_id AS BLOB))
+      + length(CAST(gate.thread_id AS BLOB))
+      + length(CAST(gate.payload AS BLOB)) AS bytes,
+    CASE WHEN json_valid(gate.payload) THEN json_type(gate.payload, '$.helperUsage.tokenUsage') IS NOT 'object' ELSE 1 END
+      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+        WHERE line.backend='codex' AND line.thread_id=gate.thread_id AND line.status!='superseded'
+          AND line.source_item_id='system:token-miser:' || gate.object_id)
+      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+        WHERE line.backend='codex' AND line.parent_thread_id=gate.thread_id AND line.status!='superseded'
+          AND line.source_item_id='system:token-miser:' || gate.object_id) AS removable
+    FROM json_each(?) AS requested
+    CROSS JOIN token_miser_objects AS gate ON gate.rowid=requested.value`);
+  const remove = db.prepare("DELETE FROM token_miser_objects WHERE rowid IN (SELECT value FROM json_each(?))");
+  let after: Candidate | undefined;
+  return {
+    run(limit = 128) {
+      const candidates = (after
+        ? tied.all(threadId, after.created_at, after.rowid, limit)
+        : first.all(threadId, limit)) as Candidate[];
+      if (after && candidates.length < limit) {
+        candidates.push(...later.all(threadId, after.created_at, limit - candidates.length) as Candidate[]);
+      }
+      const rows = inspect.all(JSON.stringify(candidates.map((row) => row.rowid))) as Array<{
+        rowid: number; removable: number; bytes: number;
+      }>;
+      const byId = new Map(rows.map((row) => [row.rowid, row]));
+      const deletions: number[] = [];
+      const maxBytes = 262144;
+      let bytes = 0;
+      let more = candidates.length === limit;
+      for (const candidate of candidates) {
+        const row = byId.get(candidate.rowid)!;
+        if (row.removable && row.bytes <= maxBytes) {
+          if (bytes + row.bytes > maxBytes) {
+            more = true;
+            break;
+          }
+          bytes += row.bytes;
+          deletions.push(candidate.rowid);
+        }
+        // Protected and oversized gates count against this slice and don't
+        // prevent the next slice from reaching later candidates.
+        after = candidate;
+      }
+      const changes = deletions.length ? remove.run(JSON.stringify(deletions)).changes : 0;
+      return { changes, more };
+    },
+  };
+}
+
 // Slice indexed candidates by rows and bytes. Keep oversized records intact.
 // These explicit column lists must track schema changes; metadata is never deleted.
-export function storageDetailStatements(db: Database.Database, identity: StorageThreadIdentity) {
+export function storageDetailSlices(db: Database.Database, identity: StorageThreadIdentity): StorageDetailSlice[] {
   const operations = [
     {
       codexOnly: false,
@@ -173,20 +345,6 @@ export function storageDetailStatements(db: Database.Database, identity: Storage
     },
     {
       codexOnly: true,
-      sql: `DELETE FROM token_miser_objects WHERE rowid IN (
-        SELECT rowid FROM (
-          SELECT rowid, SUM(bytes) OVER (ORDER BY rowid) AS total_bytes FROM (
-            SELECT rowid, 192
-              + COALESCE(length(CAST(object_id AS BLOB)),0)
-              + COALESCE(length(CAST(thread_id AS BLOB)),0)
-              + COALESCE(length(CAST(payload AS BLOB)),0) AS bytes
-            FROM token_miser_objects WHERE thread_id=? LIMIT ?
-          ) WHERE bytes <= 262144
-        ) WHERE total_bytes <= 262144
-      )`,
-    },
-    {
-      codexOnly: true,
       sql: `DELETE FROM token_miser_observations WHERE rowid IN (
         SELECT rowid FROM (
           SELECT rowid, SUM(bytes) OVER (ORDER BY rowid) AS total_bytes FROM (
@@ -200,8 +358,14 @@ export function storageDetailStatements(db: Database.Database, identity: Storage
       )`,
     },
   ];
-  return operations.filter((operation) => !operation.codexOnly || identity.backend === "codex").map((operation) => ({
-    statement: db.prepare(operation.sql),
-    parameters: (operation.codexOnly ? [identity.threadId, 128] : [identity.backend, identity.threadId, 128]) as Array<string | number>,
-  }));
+  const slices: StorageDetailSlice[] = operations.filter((operation) => !operation.codexOnly || identity.backend === "codex").map((operation) => {
+    const statement = db.prepare(operation.sql);
+    const keys = operation.codexOnly ? [identity.threadId] : [identity.backend, identity.threadId];
+    return { run(limit = 128) {
+      const { changes } = statement.run(...keys, limit);
+      return { changes, more: changes > 0 };
+    } };
+  });
+  if (identity.backend === "codex") slices.push(createTokenMiserGateSlice(db, identity.threadId));
+  return slices;
 }

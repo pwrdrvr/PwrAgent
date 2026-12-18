@@ -36,7 +36,7 @@ export async function installTestOwnerHost(): Promise<void> {
       showItemInFolder: (path) => links?.showItemInFolder(path),
     },
     images: { createFromBuffer: async (buffer) => image?.createFromBuffer(buffer) ?? unavailable() },
-    renderer: { subscribers: (channel) => windowChannels.subscribersForChannel(channel), agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {}, managedGrokSignatureRejected: () => {} },
+    renderer: { subscribers: (channel) => windowChannels.subscribersForChannel(channel), agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {} },
     appearance: { broadcast: () => {}, syncDock: () => {} },
     threads: { showThread: requestShowThread, openMaintenance: unavailable, openThread: unavailable },
     notifications: {
@@ -55,6 +55,7 @@ export async function installTestOwnerHost(): Promise<void> {
       explainLocalNetwork: async () => {},
     },
     starMap: { sendCommand: async () => undefined, readView: () => undefined, readFocus: () => undefined },
+    factory: { sendCommand: async () => undefined, readFocus: () => undefined },
     updates: { check: unavailable, read: unavailable, install: unavailable, requestQuit: unavailable },
     workers: { forkClaudeSessionReader: unavailable },
     storageMaintenance: { createView: unavailable, forkWorker: unavailable },

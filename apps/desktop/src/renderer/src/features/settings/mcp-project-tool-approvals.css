@@ -1,4 +1,4 @@
-/* Settings → Plugins → a connection's Tool approval → Projects
+/* Settings → Plugins & MCPs → a connection's Tool approval → Projects
    (McpProjectToolApprovals.tsx). One line per project under the
    connection's own Tool approval field: its name, its repository, its own
    mode and Remove. Colors come from the theme tokens only. */
@@ -76,8 +76,11 @@
   flex: 0 0 auto;
 }
 
-.settings-mcp-projects__remove {
+/* Two classes so it outranks `.button` whichever stylesheet loads last;
+   Remove matches the 26px chip select beside it. */
+.settings-mcp-projects__row .settings-mcp-projects__remove {
   flex: 0 0 auto;
+  min-height: 26px;
   font-size: 12px;
 }
 

@@ -11,12 +11,13 @@ import {
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { AppServerListThreadsResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { type AgentEvent } from "@pwragent/shared/contracts/agent";
 import { type ProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { StackSummary } from "@pwragent/shared/stacks/stack-status";
 import * as gitExecutable from "../app-server/git-executable";
+import { getPrStatusKey } from "../app-server/thread-pull-request-summaries";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -26,7 +27,10 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
+import {
+  getDesktopNavigationQueryPool,
+  resetDesktopNavigationQueryPool,
+} from "../app-server/navigation-query-pool";
 import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import * as projection from "@pwragent/owner-core/navigation-query-projection";
@@ -82,7 +86,7 @@ function thread(id: string, directory: number): NavigationThreadSummary {
       kind: "local", path: `/fixture/project-${directory}`, label: `project-${directory}` }] };
 }
 
-async function fixture(n: number) {
+async function fixture(n: number, pooled = false) {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const db = openInMemoryStateDb();
   const store = current.store = new SqliteOverlayStore(db);
@@ -109,17 +113,22 @@ async function fixture(n: number) {
     pinnedRank: `owner-${i}`, federation: { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer", threadId: `remote-${i}` }),
       instanceLabel: "Peer", peerStatus: "connected" } }));
   const provider = vi.fn(async () => rows);
+  const hydrate = vi.fn(async (value: NavigationThreadSummary[]) => value);
   let ownerReadScheduler: fc.Scheduler | undefined;
   const fetchPinnedSnapshot = vi.fn(async (): Promise<NavigationSnapshot> => {
     const snapshot: NavigationSnapshot = { backend: "all", fetchedAt: 1, unchanged: false,
       threads: ownerRows, directories: [], inboxThreadKeys: [], launchpadDefaults: { backend: "codex", executionMode: "default" } };
     return ownerReadScheduler ? await ownerReadScheduler.schedule(Promise.resolve(snapshot), "owner snapshot") : snapshot;
   });
+  const geometryReady = Promise.withResolvers<void>();
   current.registry = {
+    publishLocalEvent: async (event: AgentEvent) => {
+      if (event.notification.method === "navigation/invalidated") geometryReady.resolve();
+    },
     listThreads: provider,
     onEvent: (listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     withNavigationPrimaryGitRepositories: (value: NavigationThreadSummary[]) => value,
-    hydrateThreadGitWorkingStates: async (value: NavigationThreadSummary[]) => value,
+    hydrateThreadGitWorkingStates: hydrate,
     withNavigationSubAgentActivity: (value: NavigationThreadSummary[]) => value,
     getNavigationInputRequestThreadKeys: () => new Set<string>(),
   } as unknown as DesktopBackendRegistry;
@@ -133,7 +142,7 @@ async function fixture(n: number) {
   const snapshots = vi.spyOn(store, "updateRemoteThreadPinSnapshots");
   const materialize = vi.spyOn(store, "readNavigationQueryIndex");
   const service = initializeDesktopAppServerService();
-  const read = vi.fn((request: NavigationQueryRequest) => service.getNavigationQueryPage(request));
+  const read = vi.fn((request: NavigationQueryRequest, consumerId?: string) => service.getNavigationQueryPage(request, pooled ? consumerId : undefined));
   const requests = new Map<string, NavigationQueryRequest>();
   const base = { protocol: 2 as const, consumer: "main-sidebar" as const, inventory: "viewer" as const, pageSize: 1 };
   requests.set("index", { ...base, pageSize: 100, query: { kind: "directory-index" } });
@@ -141,15 +150,25 @@ async function fixture(n: number) {
     requests.set(`directory-${i}`, { ...base, query: { kind: "directory", directoryKey: `directory:/fixture/project-${i}` } });
     requests.set(`children-${i}`, { ...base, query: { kind: "children", parent: { backend: "codex", threadId: `root-${i}` } } });
   }
-  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const queries = new NavigationWindowQueries({
+    getNavigationQueryPage: read,
+    ...(pooled ? { releaseNavigationQuery: async (consumer: string) => getDesktopNavigationQueryPool().release(consumer) } : {}),
+  });
   const emit = (event: AgentEvent) => {
     for (const listener of [...listeners]) listener(event);
+    if (pooled) getDesktopNavigationQueryPool().invalidateQueryOwner(event.federationTarget, undefined, undefined, event);
     queries.invalidate(undefined, undefined, event);
   };
   publish = () => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } } });
   const idle = () => [...queries.getSnapshot().resources.values()].every((r) => !r.loading);
-  const reset = () => { read.mockClear(); resolve.mockClear(); snapshots.mockClear(); materialize.mockClear(); provider.mockClear(); };
-  return { db, store, cache, resolve, snapshots, materialize, provider, requests, queries, read, emit, idle, reset,
+  const reset = () => { read.mockClear(); resolve.mockClear(); snapshots.mockClear(); materialize.mockClear(); provider.mockClear(); hydrate.mockClear(); };
+  const mountVerified = async () => {
+    queries.setDemand(requests);
+    await geometryReady.promise;
+    await queries.refresh();
+    await until(idle);
+  };
+  return { db, store, cache, resolve, snapshots, materialize, provider, hydrate, requests, queries, read, emit, idle, reset, mountVerified,
     disconnect: () => {
       connected = false;
       cache.invalidate("peer");
@@ -200,13 +219,52 @@ it("materializes viewer pins once per immutable owner pass, whatever the number 
   }), { numRuns: 25 });
 });
 
+it("refreshes only dependent sidebar pages when background checkout validation admits one PR", async () => {
+  const f = await fixture(6, true);
+  const validation = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const pr: PrSummary = {
+    number: 7, provider: "github.com", org: "fixture", repo: "repo", state: "passing",
+    lifecycleState: "open", url: "https://github.com/fixture/repo/pull/7",
+    linkedDirectoryPaths: ["/fixture/project-0"],
+  };
+  current.registry.canonicalizeNavigationPullRequests = async (prs, _demand, validateCheckout) => {
+    if (validateCheckout !== false) await validation.promise;
+    return prs;
+  };
+  const publish = current.registry.publishLocalEvent;
+  current.registry.publishLocalEvent = async (event) => {
+    await publish(event);
+    if (event.notification.method !== "navigation/sidebarEnrichment/updated") return;
+    f.emit(event);
+    published.resolve();
+  };
+  try {
+    await f.store.setThreadPullRequests({ backend: "codex", threadId: "child-0", prs: [pr], fetchedAt: 1 });
+    await f.mountVerified();
+    const children = () => f.queries.getSnapshot().resources.get("children-0")!.state.page?.entries;
+    expect(children()?.[0]?.row.prs ?? []).toEqual([]);
+    f.reset();
+    validation.resolve();
+    await published.promise;
+    await f.queries.refresh(undefined, undefined, true);
+    await until(f.idle);
+    expect(children()?.[0]?.row.prs?.map(({ number }) => number)).toEqual([7]);
+    // One attachment cannot change other projects, directory counts or another tray.
+    const reads = f.read.mock.calls.map(([request]) => request.query);
+    expect(reads.length).toBeLessThanOrEqual(2);
+    expect(reads).toContainEqual({ kind: "children", parent: { backend: "codex", threadId: "root-0" } });
+    expect(reads.every((query) => query.kind === "children" && query.parent.threadId === "root-0"
+      || query.kind === "directory" && query.directoryKey === "directory:/fixture/project-0")).toBe(true);
+  } finally { validation.resolve(); f.close(); }
+});
+
 it("admits births from a mounted owner outside the visible page and fences a newly mounting owner", async () => {
   const f = await fixture(4);
   const birth = (instanceId: string): AgentEvent => ({ backend: "codex", federationTarget: { scope: "remote", instanceId },
     notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/started", threadId: "unseen-child" } } });
   try {
-    f.queries.setDemand(f.requests);
-    await until(f.idle);
+    await f.mountVerified();
     f.reset();
     const attempt = (instanceId: string) => f.queries.invalidate(undefined, undefined, birth(instanceId));
     attempt("other");
@@ -247,7 +305,7 @@ it("shares the physical owner scan with viewers while retaining separate invento
 
 it.each([8, 16])("budgets projection work and real SQLite commits for %i expanded collections", async (n) => {
   const create = projection.createNavigationQuerySnapshot;
-  const work = { index: 0, children: 0 };
+  const work = { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 };
   const prepared = vi.spyOn(projection, "createNavigationQuerySnapshot").mockImplementation((index, _onWork, owner, previous) =>
     create(index, (stage, rows) => { work[stage] += rows; }, owner, previous));
   const f = await fixture(n);
@@ -258,16 +316,18 @@ it.each([8, 16])("budgets projection work and real SQLite commits for %i expande
     // N roots, N children, N viewer mounts. The owner and viewer share one
     // physical scan, but intentionally prepare distinct 2N and 3N inventories.
     expect(prepared).toHaveBeenCalledTimes(2);
-    expect(work).toEqual({ index: 5 * n, children: 8 * n });
+    expect(work).toEqual({ index: 5 * n, children: 8 * n, "tray-index": 3 * n, "tray-candidates": n });
     expect(f.read).toHaveBeenCalledTimes(1 + 2 * n);
     expect(f.provider).toHaveBeenCalledTimes(1);
     expect(f.materialize).toHaveBeenCalledTimes(1);
     expect(writes.commits).toBe(0);
     f.reset();
-    prepared.mockClear(); work.index = 0; work.children = 0;
+    prepared.mockClear();
+    Object.assign(work, { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 });
     await f.queries.refresh(); await until(f.idle);
     expect(prepared).not.toHaveBeenCalled();
     expect(work.index).toBe(0);
+    expect(work["tray-index"]).toBe(0);
     // Cursor-bearing collections can reuse their admitted projection.
     expect(work.children).toBeLessThanOrEqual(3 * n);
     expect(f.read).toHaveBeenCalledTimes(1 + 2 * n);
@@ -347,9 +407,10 @@ it("fences a disconnect during an active pin projection without discarding the u
       finish();
       return await Promise.all([old, fresh]);
     });
-    expect(old.entries[0]?.row).toMatchObject({ threadStatus: "active", federation: { peerStatus: "connected" } });
     expect(fresh.entries[0]?.row.federation?.peerStatus).toBe("disconnected");
     expect(fresh.entries[0]?.row.threadStatus).not.toBe("active");
+    expect(old.entries).toEqual(fresh.entries);
+    expect(old.observation).toBe(fresh.observation);
     const retained = await f.read(exact);
     expect(retained.entries[0]?.row.federation?.peerStatus).toBe("disconnected");
     expect({ ipc: f.read.mock.calls.length, listings: f.provider.mock.calls.length,
@@ -420,7 +481,8 @@ it.each([4, 8])("budgets manual refresh and automatic turn-end passes with %i di
       snapshots: f.snapshots.mock.calls.length, commits: writes.commits })
       .toEqual({ ipc: 1 + 2 * n, provider: 0, materializations: 0, pins: 0, snapshots: 0, commits: 0 });
     f.reset();
-    await vi.advanceTimersByTimeAsync(1001);
+    // Move past the display lease. The live owner and viewer projections remain available.
+    await vi.advanceTimersByTimeAsync(15_001);
     const { writes: coldWrites } = await measureSqliteWrites(async () => {
       await f.queries.refresh(); await until(f.idle);
     });
@@ -429,8 +491,7 @@ it.each([4, 8])("budgets manual refresh and automatic turn-end passes with %i di
     expect({ ipc: f.read.mock.calls.length, provider: f.provider.mock.calls.length,
       materializations: f.materialize.mock.calls.length, pins: f.resolve.mock.calls.length,
       snapshots: f.snapshots.mock.calls.length, commits: coldWrites.commits })
-      .toEqual({ ipc: 1 + 2 * n, provider: 1, materializations: 1, pins: 1, snapshots: 1, commits: 0 });
-    expect(f.resolve.mock.calls.reduce((sum, [pins]) => sum + pins.length, 0)).toBe(n);
+      .toEqual({ ipc: 1 + 2 * n, provider: 0, materializations: 0, pins: 0, snapshots: 0, commits: 0 });
     f.reset(); f.change(0);
     const relationshipGeneration = () => f.db.raw.prepare("SELECT generation FROM thread_navigation_relationship_generation").get();
     const before = relationshipGeneration();
@@ -452,7 +513,7 @@ it.each([4, 8])("budgets manual refresh and automatic turn-end passes with %i di
     expect({ ipc: f.read.mock.calls.length, provider: f.provider.mock.calls.length,
       materializations: f.materialize.mock.calls.length, pins: f.resolve.mock.calls.length,
       snapshots: f.snapshots.mock.calls.length, commits: turnWrites.commits })
-      .toEqual({ ipc: 3, provider: 1, materializations: 1, pins: 1, snapshots: 1, commits: 0 });
+      .toEqual({ ipc: 3, provider: 0, materializations: 0, pins: 0, snapshots: 0, commits: 0 });
     expect(f.read.mock.calls.map(([request]) => request.query.kind)).toEqual(["directory-index", "directory", "children"]);
     const exact = await f.read({ protocol: 2, inventory: "viewer", consumer: "main-sidebar",
       query: { kind: "exact", identities: [{ backend: "codex", threadId: "root-0" }] } });
@@ -526,18 +587,17 @@ it("matches the owning peer and viewer pin model after generated publications an
       { index: 4, active: false, pinned: false, title: "Updated" }]]] });
 });
 
-it.each([4, 8])("bounds an automatic completion overtaken during listing with %i projects", async (n) => {
+it.each([4, 8])("bounds an automatic completion overtaking a row update with %i projects", async (n) => {
   const f = await fixture(n);
   let finish!: () => void;
   const gate = new Promise<void>((resolve) => { finish = resolve; });
   try {
-    f.queries.setDemand(f.requests); await until(f.idle); f.reset(); f.change(0);
-    const original = f.provider.getMockImplementation()!;
-    f.provider.mockImplementationOnce(async () => { await gate; return original(); });
+    await f.mountVerified(); f.reset(); f.change(0);
+    f.hydrate.mockImplementationOnce(async (rows) => { await gate; return rows; });
     const { writes } = await measureSqliteWrites(async () => {
       f.emit({ backend: "codex", notification: { method: "thread/subAgents/updated", params: { threadId: "root-0", subAgents: [] } } } as AgentEvent);
       const first = f.queries.refresh(undefined, undefined, true);
-      await until(() => f.provider.mock.calls.length === 1);
+      await until(() => f.hydrate.mock.calls.length === 1);
       f.emit({ backend: "codex", notification: { method: "turn/completed", params: { threadId: "root-0", turn: { id: "turn", status: "completed" } } } } as AgentEvent);
       f.emit({ backend: "codex", notification: { method: "thread/status/changed", params: { threadId: "root-0", status: { type: "idle" } } } });
       const second = f.queries.refresh(undefined, undefined, true);
@@ -547,7 +607,7 @@ it.each([4, 8])("bounds an automatic completion overtaken during listing with %i
       note: "A completion/status boundary overtakes a pending listing across 4/8 projects: zero query commits, 0 MB/day added WAL." });
     expect({ ipc: f.read.mock.calls.length, listings: f.provider.mock.calls.length,
       materializations: f.materialize.mock.calls.length, pins: f.resolve.mock.calls.length, snapshots: f.snapshots.mock.calls.length })
-      .toEqual({ ipc: 6, listings: 2, materializations: 2, pins: 2, snapshots: 2 });
+      .toEqual({ ipc: 6, listings: 0, materializations: 0, pins: 0, snapshots: 0 });
     const exact = await f.read({ protocol: 2, inventory: "viewer", consumer: "main-sidebar",
       query: { kind: "exact", identities: [{ backend: "codex", threadId: "root-0" }] } });
     expect(exact.entries[0]?.row.threadStatus).toBe("idle");
@@ -628,8 +688,8 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
   const db = openInMemoryStateDb();
   const restoreGitEnvironment = isolateProcessGitEnvironment();
   const entered = Promise.withResolvers<void>();
-  const listing = Promise.withResolvers<AppServerListThreadsResponse>();
-  const finish = () => listing.resolve({ backend: "all", fetchedAt: 0, threads: [] });
+  const listing = Promise.withResolvers<AppServerThreadSummary[]>();
+  const finish = () => listing.resolve([]);
   const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
   try {
     git("init", "-b", "upper");
@@ -651,19 +711,21 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    const list = vi.spyOn(service, "listThreads").mockImplementation(async () => {
+    const list = vi.fn(async () => {
       entered.resolve();
       return await listing.promise;
     });
+    current.registry = { listThreads: list } as unknown as DesktopBackendRegistry;
     const pr: PrSummary = {
       number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
       lifecycleState: "open", url: "https://github.com/fixture/stack/pull/2", headRefName: "upper",
       ...(inferred && { baseRefName: "lower" }),
     };
     if (inferred) {
-      vi.spyOn(service as unknown as { knownStackPullRequests: () => PrSummary[] }, "knownStackPullRequests").mockReturnValue([{
+      const lower: PrSummary = {
         ...pr, number: 1, url: "https://github.com/fixture/stack/pull/1", headRefName: "lower", baseRefName: "main",
-      }]);
+      };
+      service["prStatusRegistry"].set(getPrStatusKey(lower), { pr: lower, fetchedAt: Date.now() });
     }
     const failCheckout = () => {
       const runGitCommand = gitExecutable.runGitCommand;
@@ -685,7 +747,9 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
     const gate = change === "changed catalog"
       ? service["readPrStacks"](pr).then((stacks) => stacks[0]?.layers[1])
       : service["prStackHoldEvidence"](pr);
-    await entered.promise;
+    // If stack discovery skips the listing, fail at the missing call instead of timing out.
+    await Promise.race([entered.promise, gate]);
+    expect(list).toHaveBeenCalledOnce();
     if (change === "changed catalog") await write(layer("lower", 1), layer("upper", 2));
     else failCheckout();
     finish();
@@ -713,7 +777,7 @@ it("keys stack automation hold evidence to the blocking PR in the catalog", asyn
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    vi.spyOn(service, "listThreads").mockResolvedValue({ backend: "all", fetchedAt: 0, threads: [] });
+    current.registry = { listThreads: async () => [] } as unknown as DesktopBackendRegistry;
 
     // The numeric values are labels. Change the catalog once to also check
     // that a prior blocking PR key is not reused.
@@ -760,7 +824,8 @@ it.each(["absent", "unrelated"])("skips listing threads for a standalone PR with
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    const list = vi.spyOn(service, "listThreads").mockRejectedValue(new Error("Thread listing is unavailable"));
+    const list = vi.fn().mockRejectedValue(new Error("Thread listing is unavailable"));
+    current.registry = { listThreads: list } as unknown as DesktopBackendRegistry;
     const pr: PrSummary = {
       number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
       lifecycleState: "open", url: "https://github.com/fixture/stack/pull/2", headRefName: "standalone",
@@ -786,7 +851,7 @@ it("reuses installed Git for repeated merge offers while reading the live guard 
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prReviewOfferDirectories: () => string[] }, "prReviewOfferDirectories").mockReturnValue([cwd]);
-    const requestGithub = vi.fn<ForgeCiClient["requestGithub"]>(async (_repo, request) => {
+    const requestGithubForMergeOffer = vi.fn<ForgeCiClient["requestGithubForMergeOffer"]>(async (_repo, request) => {
       if (request.graphql) return { data: { repository: { pullRequest: {
         baseRefName: "main", headRefOid: head, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
       } } } };
@@ -798,8 +863,8 @@ it("reuses installed Git for repeated merge offers while reading the live guard 
       if (request.path.endsWith("/pulls/1")) return { merged: false };
       throw new Error("Unexpected forge request");
     });
-    vi.spyOn(service as unknown as { getForgeCiClient: () => Pick<ForgeCiClient, "requestGithub"> }, "getForgeCiClient")
-      .mockReturnValue({ requestGithub });
+    vi.spyOn(service as unknown as { getForgeCiClient: () => Pick<ForgeCiClient, "requestGithubForMergeOffer"> }, "getForgeCiClient")
+      .mockReturnValue({ requestGithubForMergeOffer });
     const pr: PrSummary = {
       number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
       lifecycleState: "open", url: "https://github.com/fixture/stack/pull/2", headRefName: "upper", baseRefName: "main",
@@ -808,7 +873,7 @@ it("reuses installed Git for repeated merge offers while reading the live guard 
     const checkoutStarts = () => start.mock.calls.filter(([directory, args]) => directory === cwd && args[0] === "rev-parse");
     expect(await offer()).toMatchObject({ blocked: false });
     expect(await offer()).toMatchObject({ blocked: false });
-    expect(requestGithub.mock.calls.filter(([, request]) => request.graphql)).toHaveLength(2);
+    expect(requestGithubForMergeOffer.mock.calls.filter(([, request]) => request.graphql)).toHaveLength(2);
     expect(checkoutStarts()).toHaveLength(1);
     await writeFile(path.join(cwd, ".git", "gh-stack"), JSON.stringify({
       schemaVersion: 1, repository: "github.com:fixture/stack",
@@ -818,7 +883,7 @@ it("reuses installed Git for repeated merge offers while reading the live guard 
       ] }],
     }));
     expect(await offer()).toMatchObject({ blocked: true, lowerKeys: ["github.com/fixture/stack#1"] });
-    expect(requestGithub.mock.calls.filter(([, request]) => request.path.endsWith("/pulls/2"))).toHaveLength(3);
+    expect(requestGithubForMergeOffer.mock.calls.filter(([, request]) => request.path.endsWith("/pulls/2"))).toHaveLength(3);
     expect(checkoutStarts()).toHaveLength(1);
   } finally {
     start.mockRestore();
@@ -999,4 +1064,46 @@ it("saves a proposed hands-off rule to the thread's project once, and reports th
   } finally {
     db.close();
   }
+});
+
+it("resolves the active NavigationQueryPool dynamically after resetDesktopNavigationQueryPool()", async () => {
+  const {
+    disposeDesktopAppServerService,
+    initializeDesktopAppServerService,
+  } = await import("../app-server/desktop-app-server-service");
+  const preResetPool = getDesktopNavigationQueryPool();
+  resetDesktopNavigationQueryPool();
+  const postResetPool = getDesktopNavigationQueryPool();
+  expect(postResetPool).not.toBe(preResetPool);
+
+  disposeDesktopAppServerService();
+  const service = initializeDesktopAppServerService();
+  const readSpy = vi.spyOn(postResetPool, "read");
+  const loadPage = vi.fn(async () => ({
+    protocol: 2 as const,
+    queryKey: "lens:inbox",
+    generation: "1",
+    ownerEpoch: "epoch-1",
+    countsRevision: "rev-1",
+    coverage: { state: "complete" as const },
+    counts: { total: 0, active: 0, unread: 0, review: 0 },
+    entries: [],
+  }));
+  vi.spyOn(
+    service as unknown as { readNavigationQueryPage: () => Promise<unknown> },
+    "readNavigationQueryPage",
+  ).mockImplementation(loadPage);
+
+  const req: NavigationQueryRequest = {
+    protocol: 2,
+    consumer: "main-sidebar",
+    query: { kind: "lens", lens: "inbox" },
+  };
+  await service.getNavigationQueryWirePage(req, "consumer-after-graduation");
+  expect(readSpy).toHaveBeenCalledTimes(1);
+
+  postResetPool.invalidateQueryOwner(undefined);
+  await service.getNavigationQueryWirePage(req, "consumer-after-graduation");
+  expect(loadPage).toHaveBeenCalledTimes(2);
+  postResetPool.release("consumer-after-graduation");
 });

@@ -2,6 +2,7 @@ import {
   memo,
   useEffect,
   useId,
+  useMemo,
   useState,
   type KeyboardEvent,
 } from "react";
@@ -33,6 +34,9 @@ import {
 } from "./subagent-kind";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TokenMiserSavingsBreakdown } from "./TokenMiserSavingsBreakdown";
+import { useSubAgentActivities } from "../../../lib/sub-agent-activity";
+import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
+import { SubAgentActivityLine } from "../../../components/SubAgentActivityLine";
 
 type SubAgentsPanelProps = {
   lens?: SubAgentLens;
@@ -59,6 +63,7 @@ const SUB_AGENT_LENSES: Array<{
 /** Sub-Agents tab: durable task-monitor cards spawned from this thread. */
 export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanelProps) {
   const { subAgents, loading } = useSubAgents(props.thread);
+  const activities = useSubAgentActivities(props.desktopApi, threadSummaryIdentityKey(props.thread));
   const formatProvider = useProviderLabelFormatter(props.thread.federation);
   const { onDetailsModalOpenChange } = props;
   const lensControlId = useId();
@@ -66,21 +71,21 @@ export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanel
   const lensTabId = (lens: SubAgentLens): string =>
     `${lensControlId}-${lens}`;
   const [requestedLens, setRequestedLens] = useState<SubAgentLens>("harness");
-  const lensCounts = props.lensCounts ?? SUB_AGENT_LENSES.reduce<Record<SubAgentLens, number>>(
-    (counts, lens) => ({
-      ...counts,
-      [lens.id]: subAgents.filter(
-        (subAgent) => subAgentLens(subAgent) === lens.id,
-      ).length,
-    }),
-    {
+  const derivedLensCounts = useMemo(() => {
+    const counts: Record<SubAgentLens, number> = {
       harness: 0,
       "token-miser": 0,
       pwragent: 0,
-    },
-  );
-  const availableLenses = SUB_AGENT_LENSES.filter(
-    (lens) => lensCounts[lens.id] > 0,
+    };
+    for (const subAgent of subAgents) {
+      counts[subAgentLens(subAgent)] += 1;
+    }
+    return counts;
+  }, [subAgents]);
+  const lensCounts = props.lensCounts ?? derivedLensCounts;
+  const availableLenses = useMemo(
+    () => SUB_AGENT_LENSES.filter((lens) => lensCounts[lens.id] > 0),
+    [lensCounts],
   );
   const preferredLens =
     availableLenses.find((lens) => lens.id === "harness")?.id
@@ -88,16 +93,18 @@ export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanel
     ?? availableLenses[0]?.id
     ?? "harness";
   const activeLens = props.lens ?? (lensCounts[requestedLens] > 0 ? requestedLens : preferredLens);
-  const visibleSubAgents = subAgents.filter(
-    (subAgent) => subAgentLens(subAgent) === activeLens,
+  const visibleSubAgents = useMemo(
+    () => subAgents.filter((subAgent) => subAgentLens(subAgent) === activeLens),
+    [activeLens, subAgents],
   );
   // Track the open dialog by id, not by the summary object: the snapshot the
   // Details button was clicked with goes stale the moment the sub-agent
   // streams another update, and the dialog would sit on frozen status, timing,
   // and usage until it was closed and reopened.
   const [detailsForId, setDetailsForId] = useState<string | null>(null);
-  const detailsFor =
-    subAgents.find((subAgent) => subAgent.monitorId === detailsForId) ?? null;
+  const detailsFor = detailsForId
+    ? subAgents.find((subAgent) => subAgent.monitorId === detailsForId) ?? null
+    : null;
   const [stoppingIds, setStoppingIds] = useState<Set<string>>(() => new Set());
   const [stopErrors, setStopErrors] = useState<Record<string, string>>({});
 
@@ -266,6 +273,8 @@ export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanel
                 ? subAgent.lastMessage
                 : undefined;
             const title = taskMonitorDisplayTitle(subAgent) ?? subAgent.task;
+            // What it is doing now, while it runs and its harness reports it.
+            const activity = running ? activities.get(subAgent.monitorId) : undefined;
             const stopping = stoppingIds.has(subAgent.monitorId);
             const canStop =
               (subAgent.status === "pending"
@@ -290,6 +299,11 @@ export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanel
                 <p className="rail-card__title" title={title}>
                   {title}
                 </p>
+                {activity ? (
+                  <p className="rail-card__activity">
+                    <SubAgentActivityLine activity={activity} />
+                  </p>
+                ) : null}
                 <p className="rail-card__runtime">
                   <span className="rail-card__provider-chip">
                     {formatProvider(backend, model)}
@@ -358,7 +372,7 @@ export const SubAgentsPanel = memo(function SubAgentsPanel(props: SubAgentsPanel
       ) : (
         <p className="context-empty">
           No sub-agents yet. Delegated monitors, reviews, and observed native
-          Codex sub-agents started from this thread will appear here.
+          sub-agents started from this thread will appear here.
         </p>
       )}
       {detailsFor ? (

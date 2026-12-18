@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
-import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
+import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
 
 describe("ProviderTranscriptThreadSearchAdapter", () => {
   it("searches transcript messages through the injected provider reader", async () => {
@@ -95,6 +95,7 @@ describe("ProviderTranscriptThreadSearchAdapter", () => {
     });
 
     expect(response.results).toEqual([]);
+    expect(response.readsByBackend).toEqual({ codex: 1 });
     expect(response.unavailableScopes).toEqual([
       expect.objectContaining({
         backend: "codex",
@@ -102,6 +103,48 @@ describe("ProviderTranscriptThreadSearchAdapter", () => {
         scope: "provider_content",
       }),
     ]);
+  });
+
+  it("attributes only the reads started before reaching the match limit", async () => {
+    const read = vi.fn(async () => readThreadResponse("branch drift"));
+    const adapter = new ProviderTranscriptThreadSearchAdapter(registryTranscriptReader(read));
+    const searchOrigin = { caller: "search_threads", callId: "fixture-call" } as const;
+
+    const response = await adapter.searchContent({
+      candidates: [candidate("first"), candidate("second")],
+      limit: 1,
+      query: "branch drift",
+      searchOrigin,
+    });
+
+    expect(response.candidateCount).toBe(2);
+    expect(response.readsByBackend).toEqual({ codex: 1 });
+    expect(response.results.map(({ threadId }) => threadId)).toEqual(["first"]);
+    expect(read).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex", threadId: "first", limit: 80, preserveAutomaticArchive: true, searchOrigin,
+    });
+  });
+
+  it("cancels an in-flight search read without starting the next candidate", async () => {
+    const controller = new AbortController();
+    const { promise: started, resolve: start } = Promise.withResolvers<void>();
+    const { promise: replay, resolve: finish } = Promise.withResolvers<AppServerReadThreadResponse>();
+    const read = vi.fn(() => {
+      start();
+      return replay;
+    });
+    const adapter = new ProviderTranscriptThreadSearchAdapter(read);
+    const search = adapter.searchContent({
+      candidates: [candidate("first"), candidate("second")],
+      limit: 2,
+      query: "branch drift",
+      signal: controller.signal,
+    });
+    await started;
+    controller.abort();
+    await expect(search).rejects.toMatchObject({ name: "AbortError" });
+    finish(readThreadResponse("branch drift"));
+    expect(read).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "first", limit: 80 });
   });
 });
 

@@ -70,6 +70,18 @@ export class ForgePrToolService {
     preferences?: { rememberedMergeMethod?: ThreadTodoMergeMethod },
   ): Promise<ForgePrToolPreparedCall> {
     const repository = this.resolveRepository(args, scope);
+    if (operation === "create_pull_request_stack" && repository.provider !== "github") {
+      throw new ForgeReadError("unsupported_provider", "Native pull request stack registration requires GitHub.");
+    }
+    if (
+      (operation === "list_pull_request_artifacts"
+        || operation === "get_pull_request_artifact"
+        || operation === "publish_pull_request_artifact"
+        || operation === "delete_pull_request_artifact")
+      && repository.provider !== "github"
+    ) {
+      throw new ForgeReadError("unsupported_provider", "Pull request artifacts are only available on GitHub.");
+    }
     if (operation === "merge_pull_request") {
       // A queue merges with its own method, so the approval asks to add the
       // PR to the queue and offers no method. Unknown reads as no queue: the
@@ -111,8 +123,8 @@ export class ForgePrToolService {
       const r = repositoryFromPr(pr.url);
       return r && repositoryKey(r) === repositoryKey(repository) && Number.isSafeInteger(pr.number) ? [{ number: pr.number, headRefName: pr.headRefName }] : [];
     });
-    const stackEvidence = operation === "merge_pull_request" && repository.provider === "github"
-      ? await readLiveStackCatalogs(scope.directories, { signal })
+    const stackEvidence = operation === "merge_pull_request"
+      ? await readLiveStackCatalogs(scope.directories, { signal }, "merge-preflight")
       : undefined;
     if (stackEvidence?.some(({ status }) => status === "unavailable")) {
       throw new ForgeReadError("unavailable", "Could not verify local stack evidence. Retry the merge when the checkout is available.");

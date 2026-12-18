@@ -1,29 +1,28 @@
 # Messaging Platform Integration
 
 PwrAgent's **operator-facing documentation** for messaging now lives
-at **<https://docs.pwragent.ai>**. That site is the single source of
+at **<https://pwragent.ai/docs/>**. That site is the single source of
 truth for:
 
 - **Setup** — per-platform setup walkthroughs at
-  <https://docs.pwragent.ai/providers/> (Telegram, Discord, Slack,
+  <https://pwragent.ai/docs/providers/> (Telegram, Discord, Slack,
   Mattermost, Feishu/Lark, LINE), each with "What you need to get
   started," the exact paste/save/test/pair flow, and Settings
   reference for every field above and below the Test button.
 - **Usage** — bound threads, slash commands, at-mention commands,
   resume browser, new-thread starter, start card, debounce / queue
   / steer, monitor cards, Telegram topic cleanup/fanout, detach, archive — all at
-  <https://docs.pwragent.ai/using-codex/>.
+  <https://pwragent.ai/docs/using-agents/>.
 - **Rate limits and budgets** —
-  <https://docs.pwragent.ai/rate-limits/> with per-platform measured
+  <https://pwragent.ai/docs/rate-limits/> with per-platform measured
   write budgets and PwrAgent's Slow Mode / Cool Off priority order.
 - **The streaming-responses tradeoff** —
-  <https://docs.pwragent.ai/streaming/>.
+  <https://pwragent.ai/docs/streaming/>.
 - **The webhook security note** for HTTP-callback platforms —
-  <https://docs.pwragent.ai/webhook-dangers/>.
+  <https://pwragent.ai/docs/webhook-dangers/>.
 
-The Pages source for that site lives in its own repo at
-[pwrdrvr/docs.pwragent.ai](https://github.com/pwrdrvr/docs.pwragent.ai)
-(split out from this repo on 2026-05-25).
+The Pages source lives in
+[`pwrdrvr/pwragent.ai/docs`](https://github.com/pwrdrvr/pwragent.ai/tree/main/docs).
 
 ## Contributor cross-references
 
@@ -45,11 +44,9 @@ stay in this repo:
 
 ## New-thread backend selection smoke
 
-The operator-facing `/new` walkthrough lives at
-<https://docs.pwragent.ai/using-codex/> (source in the
-[pwrdrvr/docs.pwragent.ai](https://github.com/pwrdrvr/docs.pwragent.ai)
-repo's `using-codex.md`), but contributors changing messaging workflow
-should keep these checks in sync with tests:
+See the [operator walkthrough for `/new`](https://pwragent.ai/docs/using-agents/)
+and its [source](https://github.com/pwrdrvr/pwragent.ai/blob/main/docs/using-agents.md).
+When changing the messaging workflow, keep these checks in sync with tests:
 
 - With one create-capable backend, `/new`, **New** from `/help`, and
   `/resume --new` open the same project picker and Start Card without a

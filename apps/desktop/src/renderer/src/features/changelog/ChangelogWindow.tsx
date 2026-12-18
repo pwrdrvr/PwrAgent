@@ -3,6 +3,7 @@ import type { AppChangelogDocument } from "../../../../shared/app-metadata";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { ThreadMarkdown } from "../thread-detail/ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 export function ChangelogWindow() {
   const desktopApi = useDesktopApi();
@@ -40,7 +41,7 @@ export function ChangelogWindow() {
 
   return (
     <div className="document-window">
-      <section aria-label="PwrAgent changelog" className="activity-screen">
+      <div className="activity-screen">
         <header className="activity-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
@@ -51,6 +52,7 @@ export function ChangelogWindow() {
             <span className="activity-titlebar__current">Changelog</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
         <main className="document-window__content">
           <article className="document-window__body">
@@ -68,7 +70,7 @@ export function ChangelogWindow() {
             )}
           </article>
         </main>
-      </section>
+      </div>
     </div>
   );
 }

@@ -61,6 +61,7 @@ export interface FederationStorage {
     lastSeenAt?: number;
     pinnedPublicKeyPem?: string;
   }) | undefined;
+  listPeerRecords(options?: { includeRevoked?: boolean }): (FederationPeerSummary & { pinnedPublicKeyPem?: string })[];
   listPeers(options?: { includeRevoked?: boolean }): FederationPeerSummary[];
   setPeerRole(peerId: FederationPeerId, role: import("./federation").FederationPeerRole, updatedAt: number): void;
   revokePeer(peerId: FederationPeerId, revokedAt: number): void;

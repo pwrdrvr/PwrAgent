@@ -61,6 +61,8 @@ export type PrStatusObservations = {
   accepted: PrSummary[];
   changed: PrSummary[];
   cacheChanged: PrSummary[];
+  /** Native stacks consume base evidence even when their chip status is unchanged. */
+  stackBaseChanged?: PrSummary[];
 };
 
 export function confirmedGithubPrMergeState(pr: PrSummary): "mergeable" | "conflicting" | undefined {
@@ -221,6 +223,7 @@ export function prSummariesEqual(left: PrSummary[], right: PrSummary[]): boolean
       JSON.stringify(candidate.mergeQueue ?? null) === JSON.stringify(pr.mergeQueue ?? null) &&
       JSON.stringify(candidate.allowedMergeMethods ?? null)
         === JSON.stringify(pr.allowedMergeMethods ?? null) &&
+      candidate.viewerCanMerge === pr.viewerCanMerge &&
       JSON.stringify(candidate.githubStack ?? null) === JSON.stringify(pr.githubStack ?? null) &&
       candidate.baseRefName === pr.baseRefName &&
       candidate.headRefName === pr.headRefName &&

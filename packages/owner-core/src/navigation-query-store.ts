@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationIdentity, NavigationQueryPage, NavigationQueryRequest, PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -6,33 +7,46 @@ import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_QUERY_PROTOCOL_VERSION,
+  NAVIGATION_REACTION_FILTER_MAX_EMOJI,
+  NAVIGATION_REACTION_MAX_LENGTH,
 } from "@pwragent/shared/contracts/navigation";
+import { isNavigationDirectoryStateKind } from "@pwragent/shared/navigation-thread-filter";
+import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
+import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
   explainMissingNavigationAnchor,
   navigationQueryKey,
   projectNavigationQuery,
   navigationQuerySnapshotRowOwners,
   projectNavigationPullRequests,
+  projectRetainedAttention,
+  navigationAttentionDelta,
   navigationQuerySnapshotToken,
+  navigationSettledThreadKeys,
+  sidebarThreadIsFiled,
+  type NavigationEntrySources,
   type NavigationQueryIndex,
   type NavigationQueryMaterialization,
 } from "./navigation-query-projection";
 import {
-  navigationAttentionOrderBytes,
+  navigationAttentionMemberBytes,
   navigationAttentionOrderFollows,
   navigationAttentionIdentity,
-  observeNavigationAttentionTurn,
+  navigationAttentionTurnMember,
   reconcileNavigationAttentionOrder,
-  removeNavigationAttentionMember,
+  reconcileNavigationAttentionDelta,
   type NavigationAttentionOrder,
+  type NavigationAttentionRowEdit,
 } from "./navigation-attention-order";
 import { currentNavigationObservation, nextNavigationObservation } from "./navigation-observation-clock";
+import type { NavigationAttentionPageRows } from "./navigation-attention-page";
 
 const NAVIGATION_QUERY_CURSOR_IDLE_MS = 60_000;
 const NAVIGATION_QUERY_MAX_GENERATIONS = 8;
 const NAVIGATION_QUERY_MAX_RETAINED_BYTES = 32 * 1024 * 1024;
 const NAVIGATION_ATTENTION_MAX_VIEWS = 64;
 const NAVIGATION_ATTENTION_MAX_BYTES = 8 * 1024 * 1024;
+const COMPLETE_ATTENTION_CACHE_BYTES = 2 * 1024 * 1024;
 
 export type NavigationQueryErrorCode =
   | "navigation_busy"
@@ -44,7 +58,7 @@ export type NavigationQueryErrorCode =
 export class NavigationQueryError extends Error {
   readonly code: NavigationQueryErrorCode;
 
-  constructor(code: NavigationQueryErrorCode, message: string) {
+  constructor(code: NavigationQueryErrorCode, message: string, readonly detail_code?: number) {
     // Electron serializes Error.message but drops custom fields such as code.
     super(`[${code}] ${message}`);
     this.name = "NavigationQueryError";
@@ -54,30 +68,67 @@ export class NavigationQueryError extends Error {
 
 type NavigationQueryGeneration = {
   completeRevision: string;
+  observation?: number;
   createdAt: number;
   generation: string;
   lastAccessedAt: number;
   materialization: NavigationQueryMaterialization;
   viewerRowOwners?: readonly string[];
   directoryGitProof?: NavigationQueryPage["directoryGitProof"];
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"];
   retainedBytes: number;
   scopeKey: string;
   attentionViewId?: string;
   /** A retained generation can reuse projection from identical certified input. */
   snapshotToken?: symbol;
   projectionRequest?: string;
+  incremental?: boolean;
+  acceleration?: GenerationAcceleration;
   /** Membership and attachment presence, independent of read-time PR projection. */
   sourceRevision?: string;
   pullRequests?: Map<number, ReturnType<typeof projectNavigationPullRequests>>;
+  settledPrKeys?: ReadonlySet<string>;
+  prEligibilityVersion?: number;
+  attentionRows?: NavigationAttentionPageRows;
+  attentionRevision?: symbol;
 };
 
-export type NavigationPullRequestProjection = {
-  read: (threads: NavigationIdentity[]) => Promise<PrSummary[][]>;
-  verify: (batches: PrSummary[][]) => Promise<PrSummary[][]>;
+type AttentionView = {
+  order: NavigationAttentionOrder;
+  bytes: number;
+  memberBytes: number;
+  removedBytes: number;
+  promoteOnTurnEnd: boolean;
+  backend: NavigationQueryRequest["backend"];
+  remoteMembers: Set<string>;
+  indexToken?: symbol;
+  revision: symbol;
+  previousRevision?: symbol;
+  listed: Set<string>;
+  pending: Set<string>;
+  latestBoundary: number;
+  observedAt: number;
+  overtaken?: boolean;
+  failed?: boolean;
 };
+
+type CompleteAttentionProjection = Pick<NavigationQueryGeneration,
+  "scopeKey" | "attentionViewId" | "lastAccessedAt" | "attentionRows" | "attentionRevision" | "projectionRequest" | "retainedBytes">;
+
+export type NavigationPrValidationScope = ReadonlySet<string> | "cached-only";
+
+export type NavigationPullRequestProjection = {
+  read: (threads: NavigationIdentity[], settled?: NavigationPrValidationScope) => Promise<PrSummary[][]>;
+  verify: (batches: PrSummary[][], threads?: NavigationIdentity[], settled?: NavigationPrValidationScope) => Promise<PrSummary[][]>;
+};
+
+function sameSettledPrKeys(current: ReadonlySet<string> | undefined, next: ReadonlySet<string> | undefined): boolean {
+  return current === next || Boolean(current && next && current.size === next.size && [...current].every((key) => next.has(key)));
+}
 type PullRequestObservation = readonly [number, ReturnType<typeof projectNavigationPullRequests>];
 
 function pullRequestPositions(generation: NavigationQueryGeneration, start: number, count: number): number[] {
+  if (generation.attentionRows) return generation.attentionRows.deferredPositions(start, count);
   const positions = generation.materialization.pullRequestPositions ?? [];
   let low = 0;
   let high = positions.length;
@@ -91,13 +142,24 @@ function pullRequestPositions(generation: NavigationQueryGeneration, start: numb
   return result;
 }
 
-async function readPullRequestPositions(generation: NavigationQueryGeneration, positions: number[], load: NavigationPullRequestProjection["read"]): Promise<PullRequestObservation[]> {
+async function readPullRequestPositions(generation: NavigationQueryGeneration, positions: number[], load: NavigationPullRequestProjection["read"],
+  currentEligibilityVersion: number): Promise<PullRequestObservation[]> {
   if (!positions.length) return [];
-  const results = await load(positions.map((position) => generation.materialization.entries[position]!.row.ref));
+  const refs = positions.map((position) => entryAt(generation, position)!.row.ref);
+  const scope = generation.prEligibilityVersion === currentEligibilityVersion ? generation.settledPrKeys : "cached-only";
+  const results = scope ? await load(refs, scope) : await load(refs);
   return positions.map((position, index) => [
     position,
-    projectNavigationPullRequests(results[index], generation.materialization.entries[position]!.row.stackLeadPrKey),
+    projectNavigationPullRequests(results[index], entryAt(generation, position)!.row.stackLeadPrKey),
   ] as const);
+}
+
+function entryAt(generation: NavigationQueryGeneration, position: number) {
+  return generation.attentionRows ? generation.attentionRows.at(position) : generation.materialization.entries[position];
+}
+
+function hasDeferredPullRequests(generation: NavigationQueryGeneration): boolean {
+  return generation.attentionRows?.hasDeferred ?? Boolean(generation.materialization.pullRequestPositions);
 }
 
 function withPullRequestPositions(generation: NavigationQueryGeneration, rows: PullRequestObservation[]): NavigationQueryGeneration {
@@ -116,6 +178,11 @@ function withPullRequestPositions(generation: NavigationQueryGeneration, rows: P
     retainedBytes -= serializedBytes({ directoryGitProof }) - 1;
     directoryGitProof = undefined;
   }
+  let childRowDependencies = generation.childRowDependencies;
+  if (childRowDependencies && retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+    retainedBytes -= serializedBytes({ childRowDependencies }) - 1;
+    childRowDependencies = undefined;
+  }
   let viewerRowOwners = generation.viewerRowOwners;
   if (viewerRowOwners && retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
     // A later cursor page can discover PRs. Drop the optional field before
@@ -124,7 +191,7 @@ function withPullRequestPositions(generation: NavigationQueryGeneration, rows: P
     retainedBytes -= serializedBytes({ viewerRowOwners }) - 1;
     viewerRowOwners = undefined;
   }
-  return { ...generation, directoryGitProof, viewerRowOwners, pullRequests: observations, retainedBytes };
+  return { ...generation, directoryGitProof, childRowDependencies, viewerRowOwners, pullRequests: observations, retainedBytes };
 }
 
 type NavigationQueryCursor = {
@@ -136,6 +203,10 @@ type NavigationQueryCursor = {
 
 function serializedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function attentionRemovalBytes(key: string): number {
+  return serializedBytes(key) + 24;
 }
 
 function encodeCursor(cursor: NavigationQueryCursor): string {
@@ -248,14 +319,61 @@ function validateRequest(request: NavigationQueryRequest): void {
     && !["all", "pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid directory root disclosure.");
   }
+  // Pinned holds no settled roots, but a pinned tray leaves out the children settled from it.
+  if (request.query.kind === "directory" && request.query.settled !== undefined
+    && (!["exclude", "only"].includes(request.query.settled)
+      || (request.query.settled === "only" && request.query.roots === "pinned"))) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid directory Settled split.");
+  }
+  if (request.query.kind === "children" && request.query.settled !== undefined
+    && request.query.settled !== "exclude") {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid children Settled split.");
+  }
+  if (request.query.kind === "directory" && request.query.snoozed !== undefined
+    && !["exclude", "only"].includes(request.query.snoozed)) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid directory Snoozed split.");
+  }
+  if (request.query.kind === "children" && request.query.snoozed !== undefined
+    && (request.query.snoozed !== "exclude" || request.query.directoryKey === undefined)) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid children Snoozed split.");
+  }
   if (request.query.kind === "lens" && request.query.roots !== undefined
     && !["pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid lens root split.");
+  }
+  if ((request.query.kind === "lens" || request.query.kind === "star-map") && request.query.reactions !== undefined) {
+    const { reactions } = request.query;
+    const lists = [reactions?.include, reactions?.exclude];
+    if (typeof reactions !== "object" || reactions === null || Array.isArray(reactions)
+      || lists.some((list) => list !== undefined && !Array.isArray(list))
+      || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
+      || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
+        || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
+      throw new NavigationQueryError(
+        "navigation_invalid_request",
+        request.query.kind === "star-map" ? "Invalid Star Map emoji filter." : "Invalid lens emoji filter.",
+      );
+    }
   }
   if (request.query.kind === "lens" && request.query.attention !== undefined
     && (request.query.lens !== "attention"
       || !(NAVIGATION_ATTENTION_SCOPES as readonly string[]).includes(request.query.attention))) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid Attention scope.");
+  }
+  if ((request.query.kind === "directory" || request.query.kind === "directory-index")
+    && request.query.threadFilter !== undefined) {
+    const { threadFilter } = request.query;
+    const reactions = threadFilter?.reactions;
+    const lists = [reactions?.include, reactions?.exclude];
+    if (typeof threadFilter !== "object" || threadFilter === null || Array.isArray(threadFilter)
+      || (threadFilter.state !== undefined && !isNavigationDirectoryStateKind(threadFilter.state))
+      || (reactions !== undefined && (typeof reactions !== "object" || reactions === null || Array.isArray(reactions)))
+      || lists.some((list) => list !== undefined && !Array.isArray(list))
+      || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
+      || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
+        || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
+      throw new NavigationQueryError("navigation_invalid_request", "Invalid Directories thread filter.");
+    }
   }
   if (request.query.kind === "exact" && request.query.identities.length > 100) {
     throw new NavigationQueryError(
@@ -290,17 +408,68 @@ function validateRequest(request: NavigationQueryRequest): void {
   }
 }
 
-/** Hash the canonical JSON stream without allocating a whole-collection string. */
+type EntryDigest = { hash: string; bytes: number };
+type EntryTree = EntryDigest[][];
+type GenerationAcceleration = {
+  sources: NavigationEntrySources;
+  tree: EntryTree;
+};
+
+function accelerationBytes(generation: NavigationQueryGeneration): number {
+  // Two digest nodes per entry, level arrays and the weak source-to-entry lookup.
+  return generation.acceleration ? 1024 + 512 * generation.materialization.entries.length : 0;
+}
+
+/** Balance by position. Stable entries reuse their leaf digest; only ancestors
+ * of changed leaves need hashing. No serialized payload is retained. */
+function fingerprintEntries(entries: NavigationQueryMaterialization["entries"], previous?: NavigationQueryGeneration) {
+  const prior = previous?.acceleration?.tree;
+  let bytes = 2 + Math.max(entries.length - 1, 0);
+  let level = entries.map((entry, i): EntryDigest => {
+    let leaf = previous?.materialization.entries[i] === entry ? prior?.[0]?.[i] : undefined;
+    if (!leaf) {
+      const json = JSON.stringify(entry);
+      leaf = { hash: createHash("sha256").update(json).digest("base64url"), bytes: Buffer.byteLength(json) };
+    }
+    bytes += leaf.bytes;
+    if (bytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
+    return leaf;
+  });
+  const tree = [level];
+  while (level.length > 1) {
+    const next: EntryDigest[] = [];
+    const old = prior?.[tree.length - 1];
+    const oldParents = prior?.[tree.length];
+    for (let i = 0; i < level.length; i += 2) {
+      const left = level[i]!;
+      const right = level[i + 1];
+      if (!right) next.push(left);
+      else if (oldParents && old?.[i] === left && old[i + 1] === right) next.push(oldParents[i / 2]!);
+      else next.push({ hash: createHash("sha256").update(left.hash).update(right.hash).digest("base64url"), bytes: left.bytes + right.bytes });
+    }
+    tree.push(next);
+    level = next;
+  }
+  return { tree, bytes, hash: level[0]?.hash ?? "" };
+}
+
+const projectThreadKeyDigests = new WeakMap<readonly string[], string>();
+
+/** Stream canonical fields, substituting digests for ordered rows and a shared project basis.
+ * Admission always counts the full serialized payload. */
 export function fingerprintNavigationMaterialization(materialization: NavigationQueryMaterialization, viewerRowOwners?: readonly string[],
-  directoryGitProof?: NavigationQueryPage["directoryGitProof"]): {
+  directoryGitProof?: NavigationQueryPage["directoryGitProof"], entryDigest?: { hash: string; bytes: number; length?: number },
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"]): {
   revision: string; retainedBytes: number; viewerRowOwners?: readonly string[]; directoryGitProof?: NavigationQueryPage["directoryGitProof"];
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"];
 } {
   const hash = createHash("sha256");
   let retainedBytes = 0;
-  const append = (value: string) => {
-    retainedBytes += Buffer.byteLength(value, "utf8");
+  if (entryDigest) hash.update("sidebar-entries-v1\0");
+  const append = (value: string, bytes = Buffer.byteLength(value, "utf8")) => {
+    retainedBytes += bytes;
     if (retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
-      throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
+      throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
     }
     hash.update(value);
   };
@@ -312,7 +481,23 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
     first = false;
     append(JSON.stringify(key));
     append(":");
-    if (Array.isArray(value)) {
+    if (key === "entries" && entryDigest) {
+      append(JSON.stringify([entryDigest.length ?? materialization.entries.length, entryDigest.hash]), entryDigest.bytes);
+    } else if (key === "metadataDependencies" && materialization.metadataDependencies) {
+      const proof = materialization.metadataDependencies;
+      const keyBytes = sharedNavigationThreadKeyBytes(proof.threadKeys);
+      if (keyBytes === undefined) {
+        append(JSON.stringify(proof));
+      } else {
+        let digest = projectThreadKeyDigests.get(proof.threadKeys);
+        if (!digest) {
+          digest = createHash("sha256").update(JSON.stringify(proof.threadKeys)).digest("base64url");
+          projectThreadKeyDigests.set(proof.threadKeys, digest);
+        }
+        const remainder = JSON.stringify({ ...proof, threadKeys: [] });
+        append(`project-thread-keys-v1\0${digest}\0${remainder}`, keyBytes - 2 + Buffer.byteLength(remainder));
+      }
+    } else if (Array.isArray(value)) {
       append("[");
       for (let index = 0; index < value.length; index += 1) {
         if (index) append(",");
@@ -330,10 +515,27 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
     return proof;
   };
   viewerRowOwners = admit("viewerRowOwners", viewerRowOwners);
+  childRowDependencies = admit("childRowDependencies", childRowDependencies);
   directoryGitProof = admit("directoryGitProof", directoryGitProof);
   append("}");
   return { revision: hash.digest("base64url"), retainedBytes,
-    ...(viewerRowOwners ? { viewerRowOwners } : {}), ...(directoryGitProof ? { directoryGitProof } : {}) };
+    ...(viewerRowOwners ? { viewerRowOwners } : {}),
+    ...(childRowDependencies ? { childRowDependencies } : {}),
+    ...(directoryGitProof ? { directoryGitProof } : {}) };
+}
+
+// A local caller owns its page. Retained entries can back several generations,
+// while the directory proof is deeply frozen at construction.
+function pageForReader(page: NavigationQueryPage, generation: NavigationQueryGeneration): NavigationQueryPage {
+  if (!generation.incremental) return page;
+  const { directoryGitProof, ...mutable } = page;
+  const proof = mutable.metadataDependencies;
+  const keys = proof?.threadKeys;
+  const share = keys && sharedNavigationThreadKeyBytes(keys) !== undefined;
+  if (share && proof) mutable.metadataDependencies = { ...proof, threadKeys: [] };
+  const detached = structuredClone(mutable);
+  if (share && detached.metadataDependencies) detached.metadataDependencies.threadKeys = keys;
+  return directoryGitProof ? { ...detached, directoryGitProof } : detached;
 }
 
 function pageBase(params: {
@@ -347,6 +549,7 @@ function pageBase(params: {
     generation: generation.generation,
     ownerEpoch: params.ownerEpoch,
     countsRevision: generation.completeRevision,
+    ...(generation.observation !== undefined ? { observation: generation.observation } : {}),
     coverage: generation.materialization.coverage,
     counts: generation.materialization.counts,
     ...(generation.materialization.metadataDependencies && !generation.materialization.metadataDependencies.workingStatePaths
@@ -355,37 +558,38 @@ function pageBase(params: {
     ...(generation.materialization.directoryMatch ? { directoryMatch: generation.materialization.directoryMatch } : {}),
     ...(generation.materialization.selectionDirectory ? { selectionDirectory: generation.materialization.selectionDirectory } : {}),
     ...(generation.materialization.facets ? { facets: generation.materialization.facets } : {}),
+    ...(generation.materialization.attentionReactionFacets
+      ? { attentionReactionFacets: generation.materialization.attentionReactionFacets } : {}),
+    ...(generation.materialization.lensReactionFacets
+      ? { lensReactionFacets: generation.materialization.lensReactionFacets } : {}),
   };
 }
 
 export class NavigationQueryStore {
   private readonly ownerEpoch = randomUUID();
+  private prEligibilityVersion = 0;
   private readonly attentionLifetimes = new Map<string, { closedAt?: number }>();
   private readonly generations = new Map<string, NavigationQueryGeneration>();
   private readonly currentGenerationByScopeAndQuery = new Map<string, string>();
-  private readonly attentionViews = new Map<string, {
-    order: NavigationAttentionOrder;
-    bytes: number;
-    promoteOnTurnEnd: boolean;
-    backend: NavigationQueryRequest["backend"];
-    remoteMembers: Set<string>;
-    indexToken?: symbol;
-    observedAt?: number;
-    overtaken?: boolean;
-    failed?: boolean;
-  }>();
+  private readonly attentionViews = new Map<string, AttentionView>();
+  // A complete page has no cursor authority. Keep only its bounded projection
+  // so a small active scope can still apply the next status batch.
+  private readonly completeAttention = new Map<string, CompleteAttentionProjection>();
 
   constructor(
     private readonly options: {
       now?: () => number;
       onCursorHit?: () => void;
       onOvertakenRead?: () => void;
+      onAttentionWork?: (stage: "rank" | "membership" | "remote-membership", rows: number) => void;
     } = {},
   ) {}
 
   async readPage(params: {
     loadIndex: () => Promise<NavigationQueryIndex>;
     pullRequests?: NavigationPullRequestProjection;
+    /** Reuse projected entries and their ordered content digest across sidebar generations. */
+    incremental?: boolean;
     request: NavigationQueryRequest;
     scopeKey: string;
   }): Promise<NavigationQueryPage> {
@@ -405,6 +609,7 @@ export class NavigationQueryStore {
     const pageSize = params.request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS;
     let generation: NavigationQueryGeneration;
     let newCurrentKey: string | undefined;
+    let attentionCacheKey: string | undefined;
     let offset = 0;
     let projectedPullRequests: PullRequestObservation[] = [];
     let firstPage: NavigationQueryPage | undefined;
@@ -440,69 +645,124 @@ export class NavigationQueryStore {
       // An index that does not say when its listing began is taken to have
       // begun with this read.
       const readStartedAt = currentNavigationObservation();
+      const prEligibilityVersion = this.prEligibilityVersion;
       let index = await params.loadIndex();
       const pullRequests = params.pullRequests;
+      const settled = pullRequests ? navigationSettledThreadKeys(index) : undefined;
+      const settledPrKeys = settled?.size ? settled : undefined;
       // Star Map filters and facets depend on PR state before selecting rows.
       // Give that resource a verified inventory for its own read.
       const needsPullRequestMembership = params.request.query.kind === "star-map";
       if (needsPullRequestMembership && pullRequests) {
         const attached = index.threads.filter((thread) => !thread.federation && thread.prs?.length);
         if (attached.length) {
-          const verified = await pullRequests.verify(attached.map((thread) => thread.prs!));
+          const batches = attached.map((thread) => thread.prs!);
+          const scope = this.prEligibilityVersion === prEligibilityVersion ? settledPrKeys : "cached-only";
+          const scoped = params.request.backend !== undefined && params.request.backend !== "all";
+          const verified = scope || scoped ? await pullRequests.verify(batches, attached.map((thread) => ({
+            backend: thread.source, threadId: thread.id,
+          })), scope) : await pullRequests.verify(batches);
           const byThread = new Map(attached.map((thread, i) => [thread, verified[i]!]));
           index = { ...index, threads: index.threads.map((thread) => byThread.has(thread)
             ? { ...thread, prs: byThread.get(thread) } : thread) };
         }
       }
       if (lifetime?.closedAt !== undefined) throw new NavigationQueryError("navigation_invalid_request", "This Attention view closed during its owner read.");
-      const attentionOrder = this.reconcileAttentionView(params.scopeKey, params.request, index, index.observedAt ?? readStartedAt);
+      const attentionView = this.reconcileAttentionView(params.scopeKey, params.request, index, index.observedAt ?? readStartedAt);
+      const attentionOrder = attentionView?.order;
       const currentKey = `${params.scopeKey}\u0000${queryKey}`;
+      attentionCacheKey = currentKey;
       const currentId = this.currentGenerationByScopeAndQuery.get(currentKey);
-      const current = currentId ? this.generations.get(currentId) : undefined;
+      const retained = currentId ? this.generations.get(currentId) : undefined;
+      const incremental = params.incremental === true;
+      const current = Boolean(retained?.incremental) === incremental ? retained : undefined;
       const deferPullRequests = Boolean(pullRequests) && !needsPullRequestMembership;
       // Attention order advances separately. A Star Map with live PR
       // membership has already replaced its certified index above.
       const snapshotToken = attentionOrder ? undefined : navigationQuerySnapshotToken(index);
-      const projectionRequest = snapshotToken && createHash("sha256").update(JSON.stringify([
+      const attentionRevision = attentionView?.revision ?? snapshotToken;
+      const projectionRequest = (snapshotToken || incremental) ? createHash("sha256").update(JSON.stringify([
         params.request.query, params.request.backend, params.request.inventory, params.request.consumer, deferPullRequests,
-      ])).digest("base64url");
+      ])).digest("base64url") : undefined;
       if (snapshotToken && current?.snapshotToken === snapshotToken && current.projectionRequest === projectionRequest
-        && !current.materialization.pullRequestPositions) {
+        && !hasDeferredPullRequests(current)) {
         generation = current;
       } else {
-        const { directoryGitProof: gitProof, ...materialization } = projectNavigationQuery({
-          index, request: params.request, attentionOrder, includeDirectoryGitProof: true, deferPullRequests,
-        });
+        const sources: NavigationEntrySources | undefined = incremental ? { entries: new WeakMap() } : undefined;
+        const previous = current?.projectionRequest === projectionRequest ? current : undefined;
+        const delta = navigationAttentionDelta(index);
+        const from = attentionView ? attentionView.previousRevision : delta?.from;
+        const complete = this.completeAttention.get(currentKey);
+        const priorAttention = complete && complete.projectionRequest === projectionRequest
+          && (complete.attentionRevision === attentionRevision || complete.attentionRevision === from) ? complete : previous;
+        const changed = priorAttention?.attentionRows && attentionRevision && priorAttention.attentionRevision === attentionRevision
+          ? new Map<string, NavigationAttentionRowEdit>()
+          : from && priorAttention?.attentionRevision === from ? delta?.rows : undefined;
+        const onWork = this.options.onAttentionWork;
+        const attention = incremental ? projectRetainedAttention({ index, request: params.request, order: attentionOrder,
+          deferPullRequests, previous: priorAttention?.attentionRows && changed ? { rows: priorAttention.attentionRows, changed } : undefined,
+          onMembership: onWork && ((rows) => onWork("membership", rows)),
+        }) : undefined;
+        const { directoryGitProof: gitProof, childRowDependencies: childRowsProof, ...materialization } = attention
+          ? { ...attention.materialization, directoryGitProof: attention.directoryGitProof, childRowDependencies: undefined }
+          : projectNavigationQuery({
+            index, request: params.request, attentionOrder, includeDirectoryGitProof: true, deferPullRequests,
+            entrySources: sources, previousSources: previous?.acceleration?.sources,
+          });
         const owners = params.request.inventory === "viewer" && params.request.consumer === "main-sidebar"
           ? navigationQuerySnapshotRowOwners(index) : undefined;
-        const { revision, retainedBytes, viewerRowOwners, directoryGitProof } = fingerprintNavigationMaterialization(materialization, owners, gitProof);
-        if (current?.completeRevision === revision && !materialization.pullRequestPositions) {
+        const digest = sources && materialization.entries.length ? fingerprintEntries(materialization.entries, previous) : undefined;
+        const acceleration = sources?.geometry && digest ? { sources, tree: digest.tree } : undefined;
+        const { revision, retainedBytes, viewerRowOwners, childRowDependencies, directoryGitProof } = fingerprintNavigationMaterialization(
+          materialization, owners, gitProof, attention?.rows.digest ?? digest, childRowsProof);
+        if (current?.completeRevision === revision && !materialization.pullRequestPositions && !attention?.rows.hasDeferred) {
           generation = current;
+          if (generation.projectionRequest !== projectionRequest) generation.acceleration = undefined;
           generation.snapshotToken = snapshotToken;
           generation.projectionRequest = projectionRequest;
+          const priorAttentionBytes = generation.attentionRows?.backingBytes;
+          const nextAttentionBytes = attention?.rows.backingBytes;
+          generation.attentionRows = attention?.rows;
+          generation.attentionRevision = attentionRevision;
+          // Proof inputs can change privately while the wire revision stays
+          // equal. Admit the new backing under the same cursor generation.
+          if (priorAttentionBytes !== undefined && nextAttentionBytes !== undefined && priorAttentionBytes !== nextAttentionBytes) {
+            generation.retainedBytes += nextAttentionBytes - priorAttentionBytes;
+            this.retainGeneration(generation);
+          }
         } else {
           generation = {
+            incremental, acceleration,
             completeRevision: revision,
             createdAt: now,
             generation: randomUUID(),
             lastAccessedAt: now,
             materialization,
             viewerRowOwners,
+            childRowDependencies,
             directoryGitProof,
-            retainedBytes,
+            retainedBytes: retainedBytes + (deferPullRequests && settledPrKeys
+              ? [...settledPrKeys].reduce((bytes, key) => bytes + 24 + Buffer.byteLength(key), 0) : 0),
+            settledPrKeys: deferPullRequests ? settledPrKeys : undefined,
+            prEligibilityVersion: deferPullRequests ? prEligibilityVersion : undefined,
             scopeKey: params.scopeKey,
             attentionViewId: params.request.attentionView?.id,
             snapshotToken,
             projectionRequest,
+            attentionRows: attention?.rows,
+            attentionRevision,
           };
-          if (retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
-            throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
+          if (generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+            throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
           }
           newCurrentKey = currentKey;
         }
       }
       if (params.request.anchor) offset = this.anchorOffset(generation, params.request, index);
-      if (generation.materialization.pullRequestPositions) {
+      if (params.request.consumer === "main-sidebar" && index.observedAt !== undefined) {
+        generation.observation = Math.max(generation.observation ?? 0, index.observedAt);
+      }
+      if (hasDeferredPullRequests(generation)) {
         generation.sourceRevision = generation.completeRevision;
         const revision = generation.sourceRevision;
         const prepared = await this.preparePullRequestGeneration({
@@ -511,6 +771,9 @@ export class NavigationQueryStore {
         if (lifetime?.closedAt !== undefined) throw new NavigationQueryError("navigation_invalid_request", "This Attention view closed during its owner read.");
         projectedPullRequests = prepared.projected;
         if (prepared.reused) {
+          if (generation.observation !== undefined) {
+            prepared.reused.observation = Math.max(prepared.reused.observation ?? 0, generation.observation);
+          }
           generation = prepared.reused;
           newCurrentKey = undefined;
         } else {
@@ -539,13 +802,17 @@ export class NavigationQueryStore {
         };
         this.finishPage(unchanged, generation);
         generation.lastAccessedAt = now;
-        return unchanged;
+        if (attentionCacheKey && this.completeAttention.has(attentionCacheKey)) {
+          this.rememberCompleteAttention(attentionCacheKey, generation);
+        }
+        return pageForReader(unchanged, generation);
       }
     }
 
     const range = params.request.retainedRange;
     if (range && range.revision === generation.completeRevision && range.ownerEpoch === this.ownerEpoch) {
       const size = generation.materialization.modelGroups?.length
+        ?? generation.attentionRows?.length
         ?? (generation.materialization.directories.length || generation.materialization.entries.length);
       if (range.start + range.count > size) {
         throw new NavigationQueryError("navigation_invalid_request", "Retained range exceeds its matching generation.");
@@ -560,13 +827,16 @@ export class NavigationQueryStore {
         this.retainGeneration(generation);
         this.currentGenerationByScopeAndQuery.set(newCurrentKey, generation.generation);
       }
-      return page;
+      if (attentionCacheKey && this.completeAttention.has(attentionCacheKey)) {
+        this.rememberCompleteAttention(attentionCacheKey, generation);
+      }
+      return pageForReader(page, generation);
     }
 
-    if (params.request.cursor && generation.materialization.pullRequestPositions) {
+    if (params.request.cursor && hasDeferredPullRequests(generation)) {
       if (!params.pullRequests) throw new NavigationQueryError("navigation_invalid_request", "Navigation cursor needs its owner's attachment projection.");
       const positions = pullRequestPositions(generation, offset, pageSize).filter((position) => !generation.pullRequests?.has(position));
-      projectedPullRequests = await readPullRequestPositions(generation, positions, params.pullRequests.read);
+      projectedPullRequests = await readPullRequestPositions(generation, positions, params.pullRequests.read, this.prEligibilityVersion);
       const retained = this.generations.get(generation.generation);
       if (!retained) {
         throw new NavigationQueryError("navigation_cursor_expired", "Navigation cursor expired during attachment projection; rebaseline around the visible anchor.");
@@ -593,13 +863,33 @@ export class NavigationQueryStore {
     if (newCurrentKey && page.nextCursor) {
       this.currentGenerationByScopeAndQuery.set(newCurrentKey, generation.generation);
     }
-    return page;
+    if (attentionCacheKey && generation.attentionRows) {
+      if (!offset && page.complete) this.rememberCompleteAttention(attentionCacheKey, generation);
+      else if (!offset) this.completeAttention.delete(attentionCacheKey);
+    }
+    return pageForReader(page, generation);
+  }
+
+  private rememberCompleteAttention(key: string, generation: NavigationQueryGeneration): void {
+    this.completeAttention.delete(key);
+    if (!generation.attentionRows || generation.attentionRows.length > NAVIGATION_QUERY_MAX_PAGE_ROWS
+      || generation.retainedBytes > COMPLETE_ATTENTION_CACHE_BYTES) return;
+    const { scopeKey, attentionViewId, lastAccessedAt, attentionRows, attentionRevision, projectionRequest, retainedBytes } = generation;
+    this.completeAttention.set(key, { scopeKey, attentionViewId, lastAccessedAt, attentionRows, attentionRevision, projectionRequest, retainedBytes });
+    let bytes = 0;
+    for (const entry of this.completeAttention.values()) bytes += entry.retainedBytes;
+    for (const [key, entry] of this.completeAttention) {
+      if (bytes <= COMPLETE_ATTENTION_CACHE_BYTES && this.completeAttention.size <= NAVIGATION_QUERY_MAX_GENERATIONS) break;
+      bytes -= entry.retainedBytes;
+      this.completeAttention.delete(key);
+    }
   }
 
   private anchorOffset(generation: NavigationQueryGeneration, request: NavigationQueryRequest, index?: NavigationQueryIndex): number {
     const anchor = request.anchor!;
     const offset = anchor.kind === "directory"
       ? generation.materialization.directories.findIndex((directory) => directory.key === anchor.key)
+      : generation.attentionRows ? generation.attentionRows.position(anchor.ref)
       : generation.materialization.entries.findIndex(({ row }) => row.ref.backend === anchor.ref.backend
         && row.ref.threadId === anchor.ref.threadId && row.ref.ownerInstanceId === anchor.ref.ownerInstanceId);
     if (offset >= 0) return offset;
@@ -616,24 +906,27 @@ export class NavigationQueryStore {
   }): Promise<{ reused?: NavigationQueryGeneration; projected: PullRequestObservation[] }> {
     const { current, generation, request, pageOffset, load } = params;
     const pagePositions = pullRequestPositions(generation, pageOffset, request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS);
-    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests) {
+    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests
+      && current.prEligibilityVersion === generation.prEligibilityVersion
+      && sameSettledPrKeys(current.settledPrKeys, generation.settledPrKeys)) {
       const range = request.retainedRange;
       const proof = range?.ownerEpoch === this.ownerEpoch && range.revision === current.completeRevision
         ? pullRequestPositions(generation, range.start, range.count)
         : request.completeBaselineRevision === current.completeRevision
-          ? generation.materialization.pullRequestPositions : undefined;
+          ? generation.attentionRows ? generation.attentionRows.allDeferredPositions(NAVIGATION_QUERY_MAX_PAGE_ROWS)
+            : generation.materialization.pullRequestPositions : undefined;
       // A revision can acknowledge prior observations only. Never turn an
       // arbitrary retained range into permission to validate the inventory.
       if (proof && proof.length === current.pullRequests.size && proof.length <= NAVIGATION_QUERY_MAX_PAGE_ROWS
         && proof.every((position) => current.pullRequests!.has(position))) {
-        const fresh = await readPullRequestPositions(generation, proof, load);
+        const fresh = await readPullRequestPositions(generation, proof, load, this.prEligibilityVersion);
         if (this.generations.get(current.generation) === current
           && fresh.every(([position, prs]) => JSON.stringify(prs) === JSON.stringify(current.pullRequests!.get(position)))) {
           return { reused: current, projected: [] };
         }
       }
     }
-    return { projected: await readPullRequestPositions(generation, pagePositions, load) };
+    return { projected: await readPullRequestPositions(generation, pagePositions, load, this.prEligibilityVersion) };
   }
 
   /** Window teardown releases order lifetime; page expiry deliberately does not. */
@@ -647,6 +940,9 @@ export class NavigationQueryStore {
       if (!this.generations.has(generationId)) this.currentGenerationByScopeAndQuery.delete(key);
     }
     this.attentionViews.delete(JSON.stringify([scopeKey, viewId]));
+    for (const [key, projection] of this.completeAttention) {
+      if (projection.scopeKey === scopeKey && projection.attentionViewId === viewId) this.completeAttention.delete(key);
+    }
   }
 
   /**
@@ -660,45 +956,106 @@ export class NavigationQueryStore {
     request: NavigationQueryRequest,
     index: NavigationQueryIndex,
     observedAt: number,
-  ): NavigationAttentionOrder | undefined {
+  ): AttentionView | undefined {
     if (!request.attentionView) return undefined;
     const { id, promoteOnTurnEnd } = request.attentionView;
     const key = JSON.stringify([scopeKey, id]);
     const previous = this.attentionViews.get(key);
     if (previous?.failed) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeded its budget. Close this view and open a new one.");
     const indexToken = navigationQuerySnapshotToken(index);
-    if (indexToken && previous?.indexToken === indexToken && previous.observedAt === observedAt
-      && previous.promoteOnTurnEnd === promoteOnTurnEnd && previous.backend === request.backend) {
+    const sameView = previous && previous.promoteOnTurnEnd === promoteOnTurnEnd && previous.backend === request.backend;
+    if (indexToken && sameView && previous.indexToken === indexToken && previous.observedAt === observedAt && !previous.pending.size) {
       if (previous.overtaken) this.options.onOvertakenRead?.();
-      return previous.order;
+      return previous;
     }
     if (!previous && this.attentionViews.size >= NAVIGATION_ATTENTION_MAX_VIEWS) {
       throw new NavigationQueryError("navigation_busy", "Attention view budget is occupied.");
     }
+    const complete = !index.coverage || index.coverage.state === "complete";
+    const delta = navigationAttentionDelta(index);
+    const budget = NAVIGATION_ATTENTION_MAX_BYTES - this.attentionBytes() + (previous?.bytes ?? 0);
+    if (sameView && delta && previous.indexToken === delta.from && previous.observedAt < observedAt
+      && !previous.overtaken && previous.latestBoundary <= observedAt
+      && [...previous.pending].every((id) => delta.rows.has(id))) {
+      this.options.onAttentionWork?.("rank", delta.rows.size);
+      const patch = reconcileNavigationAttentionDelta({
+        order: previous.order, rows: delta.rows, promoteOnTurnEnd, observedAt,
+        isFiled: sidebarThreadIsFiled(index), now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+        approvalRequestThreadKeys: index.approvalRequestThreadKeys,
+        userInputRequestThreadKeys: index.userInputRequestThreadKeys,
+        openQuestionThreadKeys: index.openQuestionThreadKeys,
+      });
+      let memberBytes = previous.memberBytes;
+      let removedBytes = 0;
+      const removed = new Map<string, number>();
+      for (const [id, member] of patch.members) {
+        const old = previous.order.members.get(id);
+        memberBytes += navigationAttentionMemberBytes(id, member) - navigationAttentionMemberBytes(id, old);
+        if (old && !member) {
+          removed.set(id, observedAt);
+          removedBytes += attentionRemovalBytes(id);
+        }
+      }
+      const bytes = previous.bytes + memberBytes - previous.memberBytes + removedBytes - previous.removedBytes;
+      if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.", retainedPageBudgetDetail);
+      for (const [id, member] of patch.members) {
+        if (member) previous.order.members.set(id, member);
+        else previous.order.members.delete(id);
+        if (member && !member.awaitingBaseline) previous.listed.add(id);
+        else previous.listed.delete(id);
+      }
+      previous.order.removed = removed;
+      previous.order.nextRank = patch.nextRank;
+      if (complete) previous.order.listedAt = observedAt;
+      // Each agreeing, unchanged member logically shares the listing stamp.
+      // Materialize those stamps only before a full (possibly stale) listing.
+      previous.previousRevision = previous.revision;
+      previous.revision = Symbol("attention-view");
+      previous.indexToken = indexToken;
+      previous.observedAt = observedAt;
+      previous.memberBytes = memberBytes;
+      previous.removedBytes = removedBytes;
+      previous.bytes = bytes;
+      previous.pending.clear();
+      return previous;
+    }
+
+    if (previous) {
+      for (const id of previous.listed) previous.order.members.get(id)!.observedAt = previous.observedAt;
+    }
+    const listed = new Set<string>();
+    this.options.onAttentionWork?.("rank", index.threads.length);
     const order = reconcileNavigationAttentionOrder({
-      previous: previous?.order,
-      threads: index.threads,
-      complete: !index.coverage || index.coverage.state === "complete",
-      promoteOnTurnEnd,
-      observedAt,
+      previous: previous?.order, threads: index.threads, complete, promoteOnTurnEnd, observedAt,
+      isFiled: sidebarThreadIsFiled(index), now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+      approvalRequestThreadKeys: index.approvalRequestThreadKeys,
+      userInputRequestThreadKeys: index.userInputRequestThreadKeys,
+      openQuestionThreadKeys: index.openQuestionThreadKeys,
+      onListed: (id) => listed.add(id),
     });
     const overtaken = previous && navigationAttentionOrderFollows(previous.order, observedAt);
-    if (overtaken) {
-      // Runs inside the pool's owner-read trace, so it is recorded on that load.
-      this.options.onOvertakenRead?.();
+    if (overtaken) this.options.onOvertakenRead?.();
+    const remoteMembers = complete ? new Set<string>() : new Set(previous?.remoteMembers);
+    this.options.onAttentionWork?.("remote-membership", index.threads.length);
+    for (const thread of index.threads) {
+      if (thread.federation?.ref.target.scope === "remote") remoteMembers.add(navigationAttentionIdentity(thread));
     }
-    const remoteMembers = index.coverage && index.coverage.state !== "complete" ? new Set(previous?.remoteMembers) : new Set<string>();
-    for (const thread of index.threads) if (thread.federation?.ref.target.scope === "remote") remoteMembers.add(navigationAttentionIdentity(thread));
-    const bytes = navigationAttentionOrderBytes(order) + serializedBytes([...remoteMembers]);
-    let retainedBytes = bytes;
-    for (const [otherKey, view] of this.attentionViews) {
-      if (otherKey !== key) retainedBytes += view.bytes;
-    }
-    if (retainedBytes > NAVIGATION_ATTENTION_MAX_BYTES) {
-      throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.");
-    }
-    this.attentionViews.set(key, { order, bytes, promoteOnTurnEnd, backend: request.backend, remoteMembers, indexToken, observedAt, overtaken });
-    return order;
+    let memberBytes = 0;
+    for (const [id, member] of order.members) memberBytes += navigationAttentionMemberBytes(id, member);
+    let removedBytes = 0;
+    for (const id of order.removed?.keys() ?? []) removedBytes += attentionRemovalBytes(id);
+    const bytes = 128 + memberBytes + removedBytes + serializedBytes([...remoteMembers]);
+    if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.", retainedPageBudgetDetail);
+    const view: AttentionView = { order, bytes, memberBytes, removedBytes, promoteOnTurnEnd, backend: request.backend,
+      remoteMembers, indexToken, observedAt, overtaken, listed, pending: new Set(), latestBoundary: 0, revision: Symbol("attention-view") };
+    this.attentionViews.set(key, view);
+    return view;
+  }
+
+  private attentionBytes(): number {
+    let bytes = 0;
+    for (const view of this.attentionViews.values()) bytes += view.bytes;
+    return bytes;
   }
 
   /** Boundary events maintain session ranks even while the viewer browses another lens. */
@@ -717,30 +1074,44 @@ export class NavigationQueryStore {
     const key = JSON.stringify([owner, event.backend, params.threadId]);
     if (owner && ![...this.attentionViews.values()].some((view) => view.remoteMembers.has(key))) return;
     const observedAt = nextNavigationObservation();
-    let retainedBytes = [...this.attentionViews.values()].reduce((sum, view) => sum + view.bytes, 0);
+    let retainedBytes = this.attentionBytes();
     for (const view of this.attentionViews.values()) {
       if (view.failed || (view.backend && view.backend !== "all" && view.backend !== event.backend)
         || (owner && !view.remoteMembers.has(key))) continue;
-      const member = view.order.members.get(key);
-      let order = view.order;
-      if (remove || (seen && !member?.active)) {
-        // Recorded for a non-member too: a listing older than this boundary
-        // may still list the thread as eligible.
-        order = removeNavigationAttentionMember({ previous: order, key, observedAt });
-      } else if (active !== undefined) {
-        order = observeNavigationAttentionTurn({ previous: order, key, active,
-          turnId: params.turnId ?? params.turn?.id, promoteOnTurnEnd: view.promoteOnTurnEnd, observedAt });
-      }
-      if (order === view.order) continue;
-      const bytes = navigationAttentionOrderBytes(order) + serializedBytes([...view.remoteMembers]);
+      const old = view.order.members.get(key);
+      const removed = remove || (seen && !old?.active);
+      const member = !removed && active !== undefined ? navigationAttentionTurnMember({ previous: view.order, key, active,
+        turnId: params.turnId ?? params.turn?.id, promoteOnTurnEnd: view.promoteOnTurnEnd, observedAt }) : undefined;
+      if (!removed && !member) continue;
+      const memberBytes = view.memberBytes + navigationAttentionMemberBytes(key, member) - navigationAttentionMemberBytes(key, old);
+      const removedBytes = view.removedBytes + (Number(removed) - Number(Boolean(view.order.removed?.has(key)))) * attentionRemovalBytes(key);
+      const bytes = view.bytes + memberBytes - view.memberBytes + removedBytes - view.removedBytes;
       if (retainedBytes - view.bytes + bytes > NAVIGATION_ATTENTION_MAX_BYTES) {
         view.failed = true;
         continue;
       }
+      if (member) {
+        view.order.members.set(key, member);
+        view.order.nextRank = Math.max(view.order.nextRank, member.rank + 1);
+      } else view.order.members.delete(key);
+      if (removed) (view.order.removed ??= new Map()).set(key, observedAt);
+      else view.order.removed?.delete(key);
       retainedBytes += bytes - view.bytes;
-      view.order = order;
       view.bytes = bytes;
-      view.indexToken = undefined;
+      view.memberBytes = memberBytes;
+      view.removedBytes = removedBytes;
+      view.listed.delete(key);
+      view.pending.add(key);
+      view.latestBoundary = observedAt;
+    }
+  }
+
+  /** Older cursors can serve stored rows; their checkout permission expired. */
+  observePrEligibilityEvent(event: AgentEvent): void {
+    if (event.federationTarget?.scope === "remote") return;
+    if (["thread/settled/updated", "thread/parent/set", "thread/parent/cleared", "thread/pin/added",
+      "thread/snooze/updated", "navigation/providerThreads/refreshed"].includes(event.notification.method)) {
+      this.prEligibilityVersion += 1;
     }
   }
 
@@ -755,7 +1126,8 @@ export class NavigationQueryStore {
     const collectionKind = materialization.modelGroups ? "models"
       : materialization.collectionKind === "directories" || materialization.directories.length > 0 ? "directories" : "entries";
     const collection = materialization.modelGroups ?? (collectionKind === "directories" ? materialization.directories : materialization.entries);
-    if (params.offset > collection.length) {
+    const length = params.generation.attentionRows?.length ?? collection.length;
+    if (params.offset > length) {
       throw new NavigationQueryError(
         "navigation_invalid_request",
         "Navigation cursor offset is outside its generation.",
@@ -771,21 +1143,21 @@ export class NavigationQueryStore {
       ...(collectionKind === "models" ? { modelGroups: [] } : collectionKind === "directories" ? { directories: [] } : {}),
       complete: false,
     };
-    let bytes = serializedBytes(page);
+    let bytes = navigationQueryPageBudgetBytes(page);
     let nextOffset = params.offset;
     for (
-      ; nextOffset < collection.length
+      ; nextOffset < length
         && nextOffset - params.offset < params.pageSize;
       nextOffset += 1
     ) {
-      const entry = collectionKind === "entries" ? materialization.entries[nextOffset] : undefined;
+      const entry = collectionKind === "entries" ? entryAt(params.generation, nextOffset) : undefined;
       const prs = params.generation.pullRequests?.get(nextOffset) ?? params.projectedPullRequests?.get(nextOffset);
-      const item = entry && prs ? { ...entry, row: { ...entry.row, ...prs } } : collection[nextOffset]!;
+      const item = entry && prs ? { ...entry, row: { ...entry.row, ...prs } } : entry ?? collection[nextOffset]!;
       // The empty collection's brackets have already been charged. Each
       // candidate adds one row and, after the first, one separating comma.
       const candidateBytes = bytes + serializedBytes(item) + Number(nextOffset > params.offset);
       const candidateNextOffset = nextOffset + 1;
-      const cursorBytes = candidateNextOffset < collection.length
+      const cursorBytes = candidateNextOffset < length
         ? serializedBytes({ nextCursor: encodeCursor({
           generation: params.generation.generation,
           offset: candidateNextOffset,
@@ -811,7 +1183,7 @@ export class NavigationQueryStore {
         page.entries.push(item as NavigationQueryPage["entries"][number]);
       }
     }
-    page.complete = nextOffset >= collection.length;
+    page.complete = nextOffset >= length;
     if (!page.complete) {
       page.nextCursor = encodeCursor({
         generation: params.generation.generation,
@@ -828,25 +1200,34 @@ export class NavigationQueryStore {
     // A range acknowledgment can pass here again after its cursor was built.
     // Price the required rows once, then spend only spare bytes on proofs.
     delete page.viewerRowOwners;
+    delete page.childRowDependencies;
     delete page.directoryGitProof;
     const metadata = generation.materialization.metadataDependencies;
     if (metadata?.workingStatePaths) delete page.metadataDependencies;
-    let bytes = serializedBytes(page);
+    let bytes = navigationQueryPageBudgetBytes(page);
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError("navigation_item_too_large", "Navigation response exceeds the result budget.");
     }
-    const fits = (field: object) => {
-      const size = serializedBytes(field) - 1;
+    const fits = (size: number) => {
       if (bytes + size > NAVIGATION_QUERY_MAX_RESULT_BYTES) return false;
       bytes += size;
       return true;
     };
-    const { viewerRowOwners, directoryGitProof } = generation;
-    if (viewerRowOwners && fits({ viewerRowOwners })) page.viewerRowOwners = viewerRowOwners;
-    if (metadata?.workingStatePaths && fits({ metadataDependencies: metadata })) page.metadataDependencies = metadata;
+    const { viewerRowOwners, childRowDependencies, directoryGitProof } = generation;
+    if (viewerRowOwners && fits(serializedBytes({ viewerRowOwners }) - 1)) page.viewerRowOwners = viewerRowOwners;
+    if (metadata?.workingStatePaths) {
+      const keyBytes = sharedNavigationThreadKeyBytes(metadata.threadKeys);
+      const metadataBytes = keyBytes === undefined ? serializedBytes({ metadataDependencies: metadata }) - 1
+        : serializedBytes({ metadataDependencies: { ...metadata, threadKeys: [] } }) + keyBytes - 3;
+      if (fits(metadataBytes)) page.metadataDependencies = metadata;
+    }
+    if (!page.unchanged && !page.rangeUnchanged && (!page.complete || (page.rangeStart ?? 0) > 0)
+      && childRowDependencies && fits(serializedBytes({ childRowDependencies }) - 1)) {
+      page.childRowDependencies = childRowDependencies;
+    }
     // An acknowledgment already names the exact revision of the prior rows
     // and proofs. Keep potentially multi-directory metadata off idle replies.
-    if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits({ directoryGitProof })) {
+    if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits(serializedBytes({ directoryGitProof }) - 1)) {
       page.directoryGitProof = directoryGitProof;
     }
   }
@@ -860,6 +1241,7 @@ export class NavigationQueryStore {
       throw new NavigationQueryError(
         "navigation_busy",
         "Navigation query exceeds the process retained-memory budget.",
+        retainedPageBudgetDetail,
       );
     }
     this.generations.delete(generation.generation);
@@ -872,6 +1254,15 @@ export class NavigationQueryStore {
     const evictable = [...this.generations.values()].sort((left, right) =>
       Number(currentIds.has(left.generation)) - Number(currentIds.has(right.generation))
       || left.lastAccessedAt - right.lastAccessedAt);
+    // Reuse metadata is optional. Drop it before it can displace any cursor or
+    // proof, including when a continuation increases its attachment backing.
+    let workingBytes = retainedBytes + generation.retainedBytes + accelerationBytes(generation);
+    for (const candidate of evictable) workingBytes += accelerationBytes(candidate);
+    for (const candidate of [...evictable, generation]) {
+      if (workingBytes <= NAVIGATION_QUERY_MAX_RETAINED_BYTES) break;
+      workingBytes -= accelerationBytes(candidate);
+      candidate.acceleration = undefined;
+    }
     // Proofs already sent belong to the immutable revision. A continuation
     // can omit their backing without expiring either owner's cursor.
     if (retainedBytes + generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
@@ -879,6 +1270,16 @@ export class NavigationQueryStore {
         if (!candidate.directoryGitProof) continue;
         const freed = serializedBytes({ directoryGitProof: candidate.directoryGitProof }) - 1;
         candidate.directoryGitProof = undefined;
+        candidate.retainedBytes -= freed;
+        if (candidate !== generation) retainedBytes -= freed;
+        if (retainedBytes + generation.retainedBytes <= NAVIGATION_QUERY_MAX_RETAINED_BYTES) break;
+      }
+    }
+    if (retainedBytes + generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+      for (const candidate of [...evictable, generation]) {
+        if (!candidate.childRowDependencies) continue;
+        const freed = serializedBytes({ childRowDependencies: candidate.childRowDependencies }) - 1;
+        candidate.childRowDependencies = undefined;
         candidate.retainedBytes -= freed;
         if (candidate !== generation) retainedBytes -= freed;
         if (retainedBytes + generation.retainedBytes <= NAVIGATION_QUERY_MAX_RETAINED_BYTES) break;
@@ -901,6 +1302,9 @@ export class NavigationQueryStore {
   }
 
   private expireIdle(now: number): void {
+    for (const [key, projection] of this.completeAttention) {
+      if (now - projection.lastAccessedAt > NAVIGATION_QUERY_CURSOR_IDLE_MS) this.completeAttention.delete(key);
+    }
     for (const [key, lifetime] of this.attentionLifetimes) {
       if (lifetime.closedAt !== undefined && now - lifetime.closedAt > NAVIGATION_QUERY_CURSOR_IDLE_MS) this.attentionLifetimes.delete(key);
     }

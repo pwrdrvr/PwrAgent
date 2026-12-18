@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
+import { NavigationIndexReadPool, NAVIGATION_RETAINED_BYTE_BUDGET, retainedIndexBytes } from "../app-server/navigation-index-read-pool";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
-import { createNavigationQuerySnapshot, navigationQuerySnapshotAuxiliaryBytes } from "@pwragent/owner-core/navigation-query-projection";
+import { createNavigationQuerySnapshot, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotTrayBytes,
+  projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 
 const index = { threads: [], directories: [], inputRequestThreadKeys: new Set<string>() } as NavigationQueryIndex;
 function deferred() {
@@ -12,6 +13,87 @@ function deferred() {
 }
 
 describe("shared owner index reads", () => {
+  it("keeps running and queued reads from replacing a new owner's lease after reset", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const running = pool.read("owner", () => pending.promise, undefined, "v1");
+    const queued = pool.read("owner", async () => index, undefined, "v2");
+    pool.reset();
+
+    const fresh = { ...index };
+    const load = vi.fn(async () => fresh);
+    const current = pool.read("owner", load, undefined, "v2");
+    pending.resolve(index);
+    expect(await running).toBe(index);
+    expect(await queued).toBe(index);
+    expect(await current).toBe(fresh);
+    expect(await pool.read("owner", load, undefined, "v2")).toBe(fresh);
+    expect(load).toHaveBeenCalledTimes(1);
+    pool.reset();
+    expect(pool.retainedUsage()).toEqual({ entries: 0, bytes: 0 });
+  });
+
+  it.each([false, true])("isolates queued projection backing reads after reset (new lease: %s)", async (newLease) => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const running = pool.read("viewer", () => pending.promise, undefined, "v1", "projection");
+    const backing = vi.fn(async (_signal: AbortSignal, _checkpoint: () => void, previous: () => NavigationQueryIndex | undefined) =>
+      previous() ?? index);
+    const queued = pool.read("viewer", (signal) => pool.read("owner", backing, signal),
+      undefined, "v2", "projection");
+    pool.reset();
+    const fresh = { ...index };
+    if (newLease) await pool.read("owner", async () => fresh);
+    pending.resolve(index);
+    expect(await running).toBe(index);
+    expect(await queued).toBe(index);
+    expect(pool.retainedUsage().entries).toBe(newLease ? 1 : 0);
+    expect(backing.mock.calls[0]![0].aborted).toBe(true);
+    if (newLease) expect(await pool.read("owner", async () => index)).toBe(fresh);
+    pool.reset();
+  });
+
+  it("ignores invalidations from outgoing scans for the new owner's lease", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const outgoing = pool.read("owner", async (signal) => {
+      await pending.promise;
+      pool.invalidate("owner", signal);
+      return index;
+    });
+    pool.reset();
+    const fresh = { ...index };
+    await pool.read("owner", async () => fresh);
+    pending.resolve(index);
+    expect(await outgoing).toBe(index);
+    expect(await pool.read("owner", async () => index)).toBe(fresh);
+    pool.reset();
+  });
+
+  it("keeps a hand-off replacement created after reset out of the new owner's cache", async () => {
+    const pool = new NavigationIndexReadPool(1_000);
+    const pending = deferred();
+    const leaving = new AbortController();
+    let attempts = 0;
+    const first = pool.read("owner", async (_signal, checkpoint) => {
+      if (++attempts === 1) {
+        await pending.promise;
+        try { checkpoint(); } finally {
+          leaving.abort();
+          pool.reset();
+        }
+      }
+      return index;
+    });
+    pool.invalidate("owner");
+    const second = pool.read("owner", async () => index, leaving.signal);
+    pending.resolve(index);
+    await expect(second).rejects.toThrow();
+    expect(await first).toBe(index);
+    expect(attempts).toBe(2);
+    expect(pool.retainedUsage()).toEqual({ entries: 0, bytes: 0 });
+  });
+
   it("charges multilayer stack backing exactly across layer batches", async () => {
     const pool = new NavigationIndexReadPool(1_000);
     const fixture: NavigationQueryIndex = { directories: [], threads: [], stacks: Array.from({ length: 3 }, (_, i) => ({
@@ -419,4 +501,54 @@ it("keeps the exact 8 MiB boundary and evicts aggregate backing before admitting
   expect(pool.retainedUsage()).toEqual({ entries: 1,
     bytes: Buffer.byteLength(JSON.stringify({ ...index, inputRequestThreadKeys: [] })) });
   pool.invalidate("small");
+});
+
+it("keeps reusable base maps for a large directory before opening a tray", async () => {
+  const pool = new NavigationIndexReadPool(1_000);
+  const threads: NavigationQueryIndex["threads"] = Array.from({ length: 8_000 }, (_, i) => ({
+    id: `row-${i}`, source: "codex", title: `Fixture ${i} ${"x".repeat(96)}`, titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: false },
+  }));
+  const backing = createNavigationQuerySnapshot({ threads, directories: [{ key: "project", kind: "directory", label: "Project",
+    needsAttentionCount: 0, threadKeys: threads.map(({ id }) => `codex:${id}`) }] });
+  await pool.read("large", async () => backing);
+  try {
+    const work = vi.fn();
+    projectNavigationQuery({ index: backing, onIndexWork: work,
+      request: { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } } });
+    expect(work).not.toHaveBeenCalled();
+    expect(pool.retainedUsage().bytes).toBe(retainedIndexBytes(backing, 0, Infinity) + navigationQuerySnapshotAuxiliaryBytes(backing));
+    expect(pool.retainedUsage().bytes).toBeLessThanOrEqual(NAVIGATION_RETAINED_BYTE_BUDGET);
+  } finally { pool.invalidate("large"); }
+});
+
+it("reclaims a loaded tray before pressure can evict either base snapshot", async () => {
+  const pool = new NavigationIndexReadPool(1_000);
+  const parent = { id: "parent", source: "codex" as const, title: "Parent", titleSource: "explicit" as const,
+    linkedDirectories: [], inbox: { inInbox: false } };
+  const backing = createNavigationQuerySnapshot({ threads: [parent, { ...parent, id: "child", parentThreadId: parent.id }],
+    directories: [{ key: "project", kind: "directory", label: "Project", needsAttentionCount: 0, threadKeys: ["codex:parent", "codex:child"] }] });
+  const readTray = () => projectNavigationQuery({ index: backing, request: { protocol: 2, consumer: "main-sidebar", query: {
+    kind: "children", directoryKey: "project", parent: { backend: "codex", threadId: "parent" },
+  } } });
+  await pool.read("project", async () => backing);
+  const base = pool.retainedUsage().bytes;
+  try {
+    const entries = readTray().entries;
+    expect(entries).toHaveLength(1);
+    const lazy = navigationQuerySnapshotTrayBytes(backing);
+    expect(lazy).toBeGreaterThan(0);
+    expect(pool.retainedUsage().bytes).toBe(base + lazy);
+    const pressure = { ...index, inputRequestThreadKeys: new Set([""]) };
+    const margin = 128;
+    pressure.inputRequestThreadKeys = new Set(["x".repeat(NAVIGATION_RETAINED_BYTE_BUDGET
+      - base - margin - retainedIndexBytes(pressure, 0, Infinity))]);
+    await pool.read("pressure", async () => pressure);
+    expect(pool.retainedUsage()).toEqual({ entries: 2, bytes: NAVIGATION_RETAINED_BYTE_BUDGET - margin });
+    expect(readTray().entries).toEqual(entries);
+    expect(navigationQuerySnapshotTrayBytes(backing)).toBe(0);
+    pool.invalidate("pressure");
+    expect(readTray().entries).toEqual(entries);
+    expect(navigationQuerySnapshotTrayBytes(backing)).toBe(lazy);
+  } finally { pool.invalidate("pressure"); pool.invalidate("project"); }
 });

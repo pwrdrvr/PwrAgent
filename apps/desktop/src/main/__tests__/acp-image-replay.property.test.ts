@@ -5,16 +5,58 @@ import {
   AcpSessionReplayNormalizer,
   acpReplayPromptTextDigest,
   type AcpReplayPromptIdentity,
+  type AcpReplayTurnOutcome,
 } from "../acp/acp-session-normalizer";
+import { formatAcpLocalImageLine, formatAcpUnviewableImageNotice } from "../acp/acp-image-input";
+
+/**
+ * The line PwrAgent sends beside an image: the inline-paste name, the local
+ * file's name (also every older transcript's form), or the notice for a model
+ * that cannot view images.
+ */
+function imageAnnotation(style: "attached" | "local" | "unviewable", fileName: string): string {
+  if (style === "attached") return `Attached image filename: ${fileName}`;
+  return style === "local" ? formatAcpLocalImageLine(fileName) : formatAcpUnviewableImageNotice(fileName);
+}
 
 describe("ACP user image session/load replay properties", () => {
+  it("binds untimestamped replies in recorded turn order across rejected and split prompts", () => {
+    fc.assert(fc.property(fc.array(fc.record({ rejected: fc.boolean(), split: fc.boolean() }), {
+      minLength: 1, maxLength: 12, size: "max",
+    }), (turns) => {
+      const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+      const outcomes = new Map<string, AcpReplayTurnOutcome>();
+      const prompts = turns.map(({ rejected }, index) => {
+        const receivedAt = 1_795_600_000_000 + 1_000 * index;
+        const turnId = "local-" + index;
+        if (rejected) outcomes.set(turnId, { status: "failed", completedAt: receivedAt + 300 });
+        return { turnId, receivedAt, textDigest: acpReplayPromptTextDigest("Prompt " + index + "\nDetails") };
+      });
+      normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+      let receivedAt = 1_795_610_000_000;
+      const apply = (sessionUpdate: string, text: string) => normalizer.apply({
+        sessionId: "replay", receivedAt: receivedAt++, update: { sessionUpdate, content: { type: "text", text } },
+      });
+      for (const [index, { rejected, split }] of turns.entries()) {
+        if (rejected) continue;
+        const first = "Prompt " + index;
+        for (const text of split ? [first, "Details"] : [first + "\nDetails"]) apply("user_message_chunk", text);
+        apply("agent_message_chunk", "Reply " + index);
+      }
+      normalizer.endProviderPromptReplay(undefined);
+      expect(normalizer.replay().entries.flatMap((entry) =>
+        entry.type === "message" && entry.role === "assistant" ? [entry.turn?.id] : [],
+      )).toEqual(prompts.filter((_, index) => !turns[index]!.rejected).map(({ turnId }) => turnId));
+    }), { numRuns: 8 });
+  });
+
   it("reattaches saved image parts and suppresses split filename chunks across arbitrary session/load sequences", () => {
     const safeWord = fc.constantFrom("Continue", "Check this", "Try again", "Fix it");
     const safeFile = fc.stringMatching(/^[A-Za-z][A-Za-z0-9_-]{1,14}\.png$/);
     const turnGen = fc.record({
       text: fc.option(safeWord, { nil: "" }),
       images: fc.array(safeFile, { minLength: 0, maxLength: 2 }),
-      annotationStyle: fc.constantFrom("attached", "local"),
+      annotationStyle: fc.constantFrom("attached", "local", "unviewable"),
       providerReplaysImageBlock: fc.boolean(),
       providerTimestamps: fc.boolean(),
     }).filter((turn) => turn.text.length > 0 || turn.images.length > 0);
@@ -62,9 +104,7 @@ describe("ACP user image session/load replay properties", () => {
             });
           }
           for (const imageName of turn.images) {
-            const annotation = turn.annotationStyle === "attached"
-              ? `Attached image filename: ${imageName}`
-              : `[Local image: ${imageName}]`;
+            const annotation = imageAnnotation(turn.annotationStyle, imageName);
             normalizer.apply({
               sessionId: "sess-1",
               receivedAt: clock++,
@@ -565,7 +605,7 @@ describe("ACP user image session/load replay properties", () => {
     const turnGen = fc.record({
       text: fc.option(safeWord, { nil: "" }),
       images: fc.array(safeFile, { minLength: 0, maxLength: 2 }),
-      annotationStyle: fc.constantFrom("attached" as const, "local" as const),
+      annotationStyle: fc.constantFrom("attached" as const, "local" as const, "unviewable" as const),
       joined: fc.boolean(),
       legacyDataOverlay: fc.boolean(),
       providerReplaysImageBlock: fc.boolean(),
@@ -597,11 +637,7 @@ describe("ACP user image session/load replay properties", () => {
           const lines: string[] = [];
           if (turn.text) lines.push(turn.text);
           for (const img of turn.images) {
-            lines.push(
-              turn.annotationStyle === "attached"
-                ? `Attached image filename: ${img}`
-                : `[Local image: ${img}]`,
-            );
+            lines.push(imageAnnotation(turn.annotationStyle, img));
           }
           if (turn.joined) {
             normalizer.apply({
@@ -637,9 +673,7 @@ describe("ACP user image session/load replay properties", () => {
                   sessionUpdate: "user_message_chunk",
                   content: {
                     type: "text",
-                    text: turn.annotationStyle === "attached"
-                      ? `Attached image filename: ${img}`
-                      : `[Local image: ${img}]`,
+                    text: imageAnnotation(turn.annotationStyle, img),
                   },
                 },
               });

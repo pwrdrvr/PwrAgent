@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { MessagingActivityScreen } from "./MessagingActivityScreen";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 /**
  * Root component for the dedicated Messaging Activity BrowserWindow.
@@ -44,6 +45,7 @@ export function MessagingActivityWindow() {
             <span className="activity-titlebar__current">Activity</span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
         <div className="activity-content">
           <MessagingActivityScreen desktopApi={desktopApi} />

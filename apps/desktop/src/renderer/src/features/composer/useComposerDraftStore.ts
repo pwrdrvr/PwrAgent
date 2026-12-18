@@ -11,6 +11,7 @@ import type {
   ComposerDraftLifecycle,
   ComposerDraftRecoveryCandidate,
   ComposerThreadOwner,
+  ComposerTokenMiserSend,
   ListComposerDraftRecoveryCandidatesRequest,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -18,14 +19,26 @@ import type {
   NavigationLaunchpadFileAttachment,
   NavigationLaunchpadImageAttachment,
 } from "@pwragent/shared/contracts/navigation";
-import type { ModelSettingsRecent, ReviewAfterAction, ReviewRunMode } from "@pwragent/shared/contracts/agent";
+import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
+import type {
+  AppServerCollaborationModeRequest,
+  ModelSettingsRecent,
+  ReviewAfterAction,
+  ReviewRunMode,
+} from "@pwragent/shared/contracts/agent";
 import type { ComposerSkillToken } from "./ComposerInputTypes";
+import {
+  createComposerErrorDismissalRegistry,
+  type ComposerErrorDismissalRegistry,
+} from "./composer-error-state";
 
 export type ComposerDraftSnapshot = {
   threadOwner?: ComposerThreadOwner;
   /** Window-local provenance used to remove this draft when its rewind is undone. */
   rewoundPrompt?: boolean;
   draft: string;
+  /** null explicitly releases a held send without discarding its draft. */
+  tokenMiserSend?: ComposerTokenMiserSend | null;
   editorDocument?: JSONContent;
   imageAttachments: NavigationLaunchpadImageAttachment[];
   /** Path-only file references from drag-and-drop / the file picker. */
@@ -46,6 +59,8 @@ export type ComposerQueuedTurnSnapshot = {
   backendQueuePending?: boolean;
   /** Main-process FIFO entry once the renderer has handed off dispatch ownership. */
   queueEntryId?: string;
+  /** Explicit model override on the owner's queued turn. */
+  model?: string;
   /** Owner-clock creation time used to reject older navigation snapshots. */
   queueEntryCreatedAt?: number;
   /**
@@ -68,6 +83,8 @@ export type ComposerQueuedTurnSnapshot = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  /** Live per-provider concurrency slot wait state when held at capacity. */
+  concurrencyWait?: ProviderConcurrencyWaitState;
   /**
    * The operator paused it. Release passes over it, here and in the owner's
    * FIFO, until it is resumed.
@@ -78,6 +95,8 @@ export type ComposerQueuedTurnSnapshot = {
   /** Owner-generated display title for a long message; see `ThreadQueuedTurnSummary`. */
   title?: string;
   input?: AppServerTurnInputItem[];
+  /** Plan mode captured when a launchpad follow-up was queued; see `planModeForSend`. */
+  collaborationMode?: AppServerCollaborationModeRequest;
   text: string;
   imageAttachments: NavigationLaunchpadImageAttachment[];
   fileAttachments: NavigationLaunchpadFileAttachment[];
@@ -151,16 +170,46 @@ export function hasComposerDraftContent(
     return false;
   }
   return (
-    snapshot.draft.trim().length > 0
+    Boolean(snapshot.tokenMiserSend)
+    || snapshot.draft.trim().length > 0
     || snapshot.imageAttachments.length > 0
     || (snapshot.fileAttachments?.length ?? 0) > 0
     || snapshot.skillTokens.length > 0
   );
 }
 
+function sameComposerDraftValue(left: unknown, right: unknown): boolean {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
+export function sameComposerSendDraft(left: ComposerDraftSnapshot, right: ComposerDraftSnapshot): boolean {
+  return left.draft === right.draft
+    && sameComposerDraftValue(left.editorDocument, right.editorDocument)
+    && sameComposerDraftValue(left.skillTokens, right.skillTokens)
+    && sameComposerDraftValue(left.imageAttachments, right.imageAttachments)
+    && sameComposerDraftValue(left.fileAttachments ?? [], right.fileAttachments ?? []);
+}
+
+export function reconcileComposerTokenMiserSend(
+  before: ComposerDraftSnapshot | undefined,
+  after: ComposerDraftSnapshot,
+): ComposerDraftSnapshot {
+  if (after.tokenMiserSend !== null && before?.tokenMiserSend
+      && (!after.tokenMiserSend || before.tokenMiserSend === after.tokenMiserSend)
+      && sameComposerSendDraft(before, after)) {
+    return { ...after, tokenMiserSend: before.tokenMiserSend };
+  }
+  if (after.tokenMiserSend === null || (after.tokenMiserSend && before?.tokenMiserSend === after.tokenMiserSend)) {
+    const { tokenMiserSend: _released, ...draft } = after;
+    return draft;
+  }
+  return after;
+}
+
 export type ComposerDraftHydrationStatus = "memory-only" | "loading" | "ready" | "failed";
 
 export type ComposerDraftStore = {
+  errorDismissals?: ComposerErrorDismissalRegistry;
   retainScopeOwner?: (scopeKey: string, owner: ComposerThreadOwner) => () => void;
   getScopeOwner?: (scopeKey: string) => ComposerThreadOwner | undefined;
   delete(scopeKey: string): void;
@@ -218,6 +267,7 @@ export type ComposerDraftStore = {
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
     status: ComposerDraftLifecycle,
+    sentText?: string,
   ): void;
   setPendingSteer(scopeKey: string, snapshot: ComposerPendingSteerSnapshot): void;
   setQueuedTurn(scopeKey: string, snapshot: ComposerQueuedTurnSnapshot): void;
@@ -296,6 +346,10 @@ export function useComposerDraftStore(): ComposerDraftStore {
   const draftPresenceListenersRef = useRef(new Set<() => void>());
   // Per-scope listeners for `subscribeDraft`, notified on every write.
   const draftListenersRef = useRef(new Map<string, Set<() => void>>());
+  const errorDismissalsRef = useRef<ComposerErrorDismissalRegistry | undefined>(undefined);
+  if (!errorDismissalsRef.current) {
+    errorDismissalsRef.current = createComposerErrorDismissalRegistry();
+  }
 
   return useMemo(() => {
     const getScopeOwner = (scopeKey: string): ComposerThreadOwner | undefined => {
@@ -510,10 +564,12 @@ export function useComposerDraftStore(): ComposerDraftStore {
         notifyQueuedTurnChange();
       },
       set: (scopeKey, snapshot) => {
-        storeRef.current.set(scopeKey, tag(scopeKey, snapshot));
+        const next = reconcileComposerTokenMiserSend(storeRef.current.get(scopeKey), snapshot);
+        storeRef.current.set(scopeKey, tag(scopeKey, next));
         syncDraftPresence(scopeKey);
         notifyDraftChange(scopeKey);
       },
+      errorDismissals: errorDismissalsRef.current,
     };
   }, []);
 }

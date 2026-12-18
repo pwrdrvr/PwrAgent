@@ -1,12 +1,28 @@
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+} from "@pwragent/shared/provider-automation-policy";
+import {
+  ProviderAutomationRestrictedError,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
+import type { RegistryHandlers } from "./backend-registry-handlers";
+import { buildReviewRedirectTodoInput } from "./provider-automation-todo-redirect";
+import type { ReviewStartOwner } from "./registry-turn-state";
 import type { TurnEventDelivery, TurnEventObserver } from "./turn-event-observer";
 import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } from "./backend-registry-notifications";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
+import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
+import { modelOptionFor, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
   isAcpBackendId,
+  isAppServerBackendKind,
   type ThreadOverlayState,
   type ThreadSubAgentSummary,
 } from "@pwragent/shared/contracts/navigation";
@@ -19,11 +35,16 @@ import {
   type AppServerBackendKind,
   type AppServerNotification,
   type AppServerReviewContext,
+  type AppServerReviewCouldNotRun,
+  type AppServerReviewOutput,
+  type PinnedBranchReviewVerdict,
   type AppServerReviewTarget,
   type AppServerThreadReviewEntry,
   type CodexThreadEnvironmentRuntime,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  START_REVIEW_TOOL_ARG_KEYS,
+  type PwrAgentThreadOrchestrationErrorCode,
   type PwrAgentThreadOrchestrationRequest,
   type PwrAgentThreadOrchestrationResponse,
   type StartReviewToolResult,
@@ -31,6 +52,7 @@ import {
 import type {
   ThreadTurnQueue,
 } from "@pwragent/owner-core/thread-turn-queue";
+import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
   AGENT_REVIEW_LIMIT,
@@ -43,11 +65,20 @@ import type {
   ThreadSource as CodexThreadSource,
 } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
+  CLAUDE_CODE_REVIEW_LEVELS,
+  claudeCodeReviewCommand,
+  claudeCodeReviewTakesTarget,
   defaultClaudeCodeReviewLevel,
   prefersClaudeCodeReview,
   type NamedReviewPullRequest,
 } from "../../shared/review-command";
-import { formatReviewOutputText, parsePlainReview, parseReviewOutputText } from "../../shared/review-output";
+import {
+  formatReviewOutputText,
+  parsePlainReview,
+  parseReviewCouldNotRunText,
+  parseReviewOutputText,
+  readReviewContent,
+} from "../../shared/review-output";
 import type { CodexPwrdrvrTokenMiserActivation } from "../codex-app-server/desktop-client";
 import { getMainLogger } from "../log";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -62,20 +93,26 @@ import {
   reviewTaskLabel,
   textFragmentsFromCodexNotification,
 } from "./backend-registry-notifications";
-import { threadOrchestrationFailure } from "./backend-registry-runtime-helpers";
+import { ThreadAlreadyActiveError, threadOrchestrationFailure } from "./backend-registry-runtime-helpers";
 import type {
   AgentAntigravityReviewAccess,
   BackendClient,
   ModelSettings,
   PendingReviewStartRecord,
+  PinnedManagedBranchReview,
   ReviewSubAgentRecord,
   ReviewTerminal,
 } from "./backend-registry-types";
-import { buildCodexTokenMiserDynamicToolSpecs, mergeCodexDynamicToolSpecs } from "./codex-thread-config";
+import {
+  buildCodexConnectionMcpConfig,
+  buildCodexTokenMiserDynamicToolSpecs,
+  mergeCodexDynamicToolSpecs,
+  mergeCodexThreadConfigs,
+} from "./codex-thread-config";
 import type { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import { executionModeSettings } from "./execution-mode-settings";
 import { normalizeLinkedDirectoryIdentityPath } from "./linked-directory-identity";
-import { buildManagedReviewPrompt, managedReviewAcpRuntime } from "./managed-review";
+import { antigravityReviewCommands, buildManagedReviewPrompt, managedReviewAcpRuntime } from "./managed-review";
 import {
   buildReviewOutputFromCandidateLedger,
   ManagedReviewCandidateLedger,
@@ -86,12 +123,15 @@ import { localMemberRole } from "../member-containment";
 import { prepareClaudeCodeReview, validateClaudeCodeReview } from "./claude-code-review-start";
 import { resolvePullRequestReview, resolvePullRequestSetReview } from "./pull-request-review";
 import type { RegistryContext, RegistryHost } from "./registry-context";
-import { immutableReviewDiffHash, isOperatorReviewInput } from "./agent-review-submission";
+import {
+  immutableReviewDiffHash,
+  isOperatorReviewInput,
+  isTargetCoveredByRecordedReviews,
+} from "./agent-review-submission";
 import { refreshReviewBaseBranch } from "./review-base-branch";
 import { resolveReviewProvenance } from "./review-provenance";
 import {
   assertReviewWorkspaceMatchesAttachedPullRequest,
-  normalizeWorkspacePath,
   resolveLocalReviewWorktreeRoot,
 } from "./review-workspace-guard";
 import type { ThreadInfoStore } from "./thread-info-store";
@@ -105,7 +145,6 @@ import {
 } from "./thread-model-options";
 import { assistantOutputForTurn, reviewEntryReviewer } from "./thread-transcript-helpers";
 import {
-  buildActiveTurnModeKey,
   buildReviewSubAgentKey,
   buildTurnStartReservationKey,
   parseActiveTurnKey,
@@ -114,8 +153,40 @@ import {
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
+const REPAIR_REVIEW_REFUSAL = "PwrAgent does not schedule another review from a review-fix turn or a merge-conflict repair turn. Settle any open findings, report the outcome, and wait for the operator to request another review. Do not schedule a follow-up turn or wait for a CI wake to request another review.";
+const AFTER_REPAIR_REVIEW_REFUSAL = "PwrAgent does not automatically schedule another review after a review-fix or merge-conflict repair turn. Report the current review and CI status, and wait for the operator to request another review. Do not schedule a follow-up turn or wait for a CI wake to request another review.";
+const ALREADY_REVIEWED_REFUSAL = "This commit or pull request head is already covered by an existing review or its review fixes. Report the current review and CI status, and wait for the operator to request another review.";
 
 /** The fields a review card write may change; the rest come from the record. */
+function pinnedBranchVerdict(
+  output: AppServerReviewOutput | undefined, hasFindings: boolean, ledger: ManagedReviewCandidateListResult,
+): PinnedBranchReviewVerdict {
+  if (hasFindings || ledger.counts.keep > 0 || output?.overall_correctness === "patch is incorrect") return "findings";
+  return output?.overall_correctness === "patch is correct" && output.overall_explanation.trim()
+    && ledger.counts.pending === 0 ? "clear" : "inconclusive";
+}
+
+const NO_VERDICT_EXPLANATION_MAX_LENGTH = 600;
+
+/** The reviewer finished without a verdict or a report of why. */
+function noVerdictReport(output: string | undefined): AppServerReviewCouldNotRun {
+  const text = output?.trim() ?? "";
+  const report = (explanation: string): AppServerReviewCouldNotRun => ({ reason: "no_verdict", explanation });
+  if (!text) return report("The reviewer finished without submitting a verdict.");
+  // Broken review JSON says nothing a reader can use.
+  if (/^(?:```(?:json)?\s*)?\{/.test(text)) return report("The reviewer's report was not valid review JSON.");
+  if (text.length <= NO_VERDICT_EXPLANATION_MAX_LENGTH) return report(text);
+  // Never keep half of a surrogate pair at the cut.
+  const clipped = text.slice(0, NO_VERDICT_EXPLANATION_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/u, "");
+  return report(`${clipped.trimEnd()}…`);
+}
+
+/** Findings, or a partial report, that a reader can still recover from the text. */
+function hasRecoverableReview(output: string | undefined): boolean {
+  const content = readReviewContent({ review: output ?? "" });
+  return content.findings.length > 0 || content.partialTitle !== undefined;
+}
+
 type ReviewSubAgentCardPatch = Partial<
   Pick<
     ThreadSubAgentSummary,
@@ -134,8 +205,8 @@ type ReviewSubAgentCardPatch = Partial<
  * registry. Activity and review admission belong to context.turnState.
  */
 export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
-  "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getClient"
-  | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "readCodexDefaultModelsOnce"
+  "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getBackendLaunchpadOptions" | "getClient"
+  | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "isReviewFixTurn" | "readCodexDefaultModelsOnce"
   | "readDelegatedTurnAncestry" | "readThread" | "resolveCodexThreadExecutionModeForActiveTurn"
   | "readTurnCausalMessagingOrigin"
   | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "startAcpSession"
@@ -143,23 +214,29 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   | "withArchiveWorkspaceWrite" | "withCodexThreadClient"
   | "prepareTokenMiserRuntime"
 > {
+  /** Admits review turns against a Git action holding their checkout. */
+  readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
   currentTurnInputSource(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): TurnInputSource;
-  isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): boolean;
   readonly registrySessionId: string;
   readonly reservedAcpStartThreadKeys: Set<string>;
   readonly runtimeInstanceId: string;
+  readonly stoppingRunningTurnsForShutdown?: boolean;
   readonly threadInfoStore: ThreadInfoStore;
+  readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly tokenMiserService: TokenMiserService | undefined;
   readonly tokenMiserStore: TokenMiserStore | undefined;
+  buildCodexAgentToolsMcpConfigForThread(threadId: string, tokenMiserEnabled: boolean): Promise<CodexThreadStartParams["config"]>;
   buildSupportedCodexDynamicToolsRefresh(params: {
     client: BackendClient;
     threadId: string;
     tokenMiserEnabled: boolean;
+    codexAgentToolsMcp?: true;
   }): Promise<CodexDynamicToolSpec[] | undefined>;
   buildSupportedCodexTokenMiserConfig(params: {
     client: BackendClient;
     enabled: boolean;
+    automaticEnabled?: boolean;
   }): Promise<CodexThreadStartParams["config"] | undefined>;
   buildSupportedPwrdrvrTokenMiserActivation(params: {
     client: BackendClient;
@@ -178,8 +255,19 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  resolveCodexTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   resolveTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   scheduleQueuedAgentChange(threadId: string): void;
+  onReviewSubAgentCardPersisted?(params: {
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    monitorId: string;
+    monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
+  }): void;
+  flushReviewSubAgentUsage?(params: {
+    monitorId: string;
+  }): Promise<void>;
+  onReviewSubAgentActivated?(record: ReviewSubAgentRecord): Promise<void>;
 }
 
 /**
@@ -196,6 +284,8 @@ export class ManagedReviewService {
   private readonly drainingReviewTerminals = new Set<string>();
   private readonly pendingPrReviewStarts = new Map<string, object>();
   private readonly publishingReviewResults = new Set<ReviewSubAgentRecord>();
+  private readonly reviewTurnAliases = new Map<string, string>();
+  private inFlightReviewStarts = 0;
   private readonly liveReviewListeners = new Set<(context: AppServerReviewContext | undefined) => void>();
 
   constructor(
@@ -206,6 +296,77 @@ export class ManagedReviewService {
     this.context = context;
     this.host = host;
     this.candidateLedger = candidateLedger;
+  }
+
+  hasPendingReviewStart(): boolean {
+    return this.inFlightReviewStarts > 0;
+  }
+
+  recordReviewTurnAlias(params: {
+    backend: AppServerBackendKind;
+    reviewThreadId: string;
+    outerTurnId: string;
+    innerTurnId: string;
+  }): void {
+    if (!params.innerTurnId || !params.outerTurnId || params.innerTurnId === params.outerTurnId) {
+      return;
+    }
+    const innerKey = buildReviewSubAgentKey(params.backend, params.reviewThreadId, params.innerTurnId);
+    const outerKey = buildReviewSubAgentKey(params.backend, params.reviewThreadId, params.outerTurnId);
+    this.reviewTurnAliases.delete(innerKey);
+    this.reviewTurnAliases.set(innerKey, outerKey);
+    while (this.reviewTurnAliases.size > 500) {
+      this.reviewTurnAliases.delete(this.reviewTurnAliases.keys().next().value!);
+    }
+  }
+
+  findReviewSubAgentForUsage(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId?: string;
+  }): { active: boolean; key: string; record: ReviewSubAgentRecord } | undefined {
+    if (params.turnId) {
+      const exactKey = buildReviewSubAgentKey(params.backend, params.threadId, params.turnId);
+      const exactActive = this.activeReviewSubAgentRecords.get(exactKey);
+      if (exactActive) {
+        return { active: true, key: exactKey, record: exactActive };
+      }
+      const activeByInterrupt = this.findActiveReviewSubAgentForTerminal({
+        backend: params.backend,
+        threadId: params.threadId,
+        turnId: params.turnId,
+      });
+      if (activeByInterrupt) {
+        return { active: true, key: activeByInterrupt.key, record: activeByInterrupt.record };
+      }
+      const aliasedOuterKey = this.reviewTurnAliases.get(exactKey);
+      if (aliasedOuterKey) {
+        const aliasedActive = this.activeReviewSubAgentRecords.get(aliasedOuterKey);
+        if (aliasedActive) {
+          return { active: true, key: aliasedOuterKey, record: aliasedActive };
+        }
+        const aliasedHistorical = this.historicalReviewForTurn(aliasedOuterKey);
+        if (aliasedHistorical) {
+          return { active: false, key: aliasedOuterKey, record: aliasedHistorical };
+        }
+      }
+      const exactHistorical = this.historicalReviewForTurn(exactKey);
+      if (exactHistorical) {
+        return { active: false, key: exactKey, record: exactHistorical };
+      }
+    }
+    const childReviews = this.context.turnState.liveReviewsForChild(params.backend, params.threadId);
+    if (childReviews && childReviews.size === 1) {
+      const only = childReviews.values().next().value;
+      if (only && only.reviewThreadId !== only.parentThreadId) {
+        return {
+          active: true,
+          key: buildReviewSubAgentKey(only.backend, only.reviewThreadId, only.turnId),
+          record: only,
+        };
+      }
+    }
+    return undefined;
   }
 
   clearCandidateLedger(): void {
@@ -226,6 +387,20 @@ export class ManagedReviewService {
         backend: turn.backend, threadId: turn.threadId, error: String(error),
       });
     }
+  }
+
+  observeRepairReviewInput(turn: { backend: AppServerBackendKind; threadId: string; turnId?: string }): void {
+    try {
+      this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId);
+    } catch (error) {
+      backendRegistryLog.warn("could not persist review repair lock", {
+        backend: turn.backend, threadId: turn.threadId, error: String(error),
+      });
+    }
+  }
+
+  recordReviewRepairInTransaction(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }): void {
+    this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId);
   }
 
   turnEventObservers(): Record<"forwarding" | "output" | "terminal" | "boundary" | "metadata", TurnEventObserver> {
@@ -256,7 +431,7 @@ export class ManagedReviewService {
     if (managedReview?.mode === "native" && managedReview.backend === "codex"
       && managedReview.reviewThreadId === managedReview.parentThreadId) {
       const interruptTurnId = this.context.turnState.reviewInterrupt(
-        buildActiveTurnModeKey(managedReview.reviewThreadId, managedReview.turnId),
+        { threadId: managedReview.reviewThreadId, turnId: managedReview.turnId },
       );
       const relatedReviewTurnId = turnId === managedReview.turnId ? interruptTurnId : managedReview.turnId;
       const shouldAttachRootTurnId =
@@ -310,13 +485,17 @@ export class ManagedReviewService {
     const submittedOutput = terminal.method === "turn/completed"
       ? terminal.submittedOutput ?? this.candidateLedger.submittedOutput(terminal)
       : undefined;
+    const submittedCouldNotRun = terminal.method === "turn/completed"
+      ? terminal.submittedCouldNotRun ?? this.candidateLedger.submittedCouldNotRun(terminal)
+      : undefined;
     // An early completion must carry its candidates until the start
     // acknowledgement supplies the review record and checkout root.
     const earlyCandidates = !record && ledgerSnapshot?.total ? ledgerSnapshot : undefined;
-    const evidence = submittedOutput || earlyCandidates
+    const evidence = submittedOutput || submittedCouldNotRun || earlyCandidates
       ? {
           ...terminal,
           ...(submittedOutput ? { submittedOutput } : {}),
+          ...(submittedCouldNotRun ? { submittedCouldNotRun } : {}),
           ...(earlyCandidates ? { candidateLedgerSnapshot: earlyCandidates } : {}),
         }
       : terminal;
@@ -375,15 +554,20 @@ export class ManagedReviewService {
       method: event.notification.method,
     };
     delivery.lifecycleTurnId = lifecycleTurnId;
-    if (terminal.backend === "claude" && terminal.method === "turn/completed"
-      && [...this.context.turnState.reviewAdmissions()].some(candidate =>
-        candidate.backend === terminal.backend && candidate.threadId === terminal.threadId
-        && candidate.invokingTurnId === terminal.turnId && candidate.status === "scheduled")) {
-      // A new Claude turn may relaunch the live query and join its consumer.
-      // That consumer is still awaiting this terminal delivery.
-      delivery.afterDelivery = () => this.drainPendingReviewStartsForTerminalTurn(terminal).catch(error => {
-        backendRegistryLog.warn("Could not release queued Claude reviews", { threadId: terminal.threadId, error: String(error) });
-      });
+    if ((terminal.backend === "claude" || delivery.deliveryOrder === "ordered") && terminal.method === "turn/completed"
+      && this.context.turnState.reviewQueue.hasWaiting(terminal, terminal.turnId)) {
+      // A managed review awaits its synthetic parent start, which an ordered
+      // terminal holds behind itself. Claude can also rejoin the consumer
+      // awaiting this terminal. Hold the FIFO until the drain can take over.
+      const resume = this.host().threadTurnQueue.suspendDispatch(terminal);
+      delivery.afterDelivery = async () => {
+        // A synchronous wake would see only the newer, deferred requests.
+        // Let the terminal claim those and its own requests in admission order.
+        this.resumeWithoutDeferredReviewWake(buildThreadIdentityKey(terminal.backend, terminal.threadId), resume);
+        await this.drainPendingReviewStartsForTerminalTurn(terminal).catch(error => {
+          backendRegistryLog.warn("Could not release queued reviews", { threadId: terminal.threadId, error: String(error) });
+        });
+      };
       return;
     }
     await this.drainPendingReviewStartsForTerminalTurn(terminal);
@@ -434,9 +618,9 @@ export class ManagedReviewService {
     return this.context.turnState.liveReviewRecords();
   }
 
-  /** Review sub-agents by review turn, kept after the live record ends. */
-  get reviewSubAgentRecordsByReviewTurn(): ReadonlyMap<string, ReviewSubAgentRecord> {
-    return this.reviewSubAgentsByReviewTurn;
+  /** Card metadata remains available for usage attribution after completion. */
+  historicalReviewForTurn(key: string): ReviewSubAgentRecord | undefined {
+    return this.reviewSubAgentsByReviewTurn.get(key)?.record;
   }
 
 
@@ -446,13 +630,20 @@ export class ManagedReviewService {
    * the same way stays quiet.
    */
   private readonly reviewStartFailureNotices = new Map<string, string>();
+  /** Threads whose review start is preparing before backend reservation. */
+  private readonly activeReviewStartThreads = new Map<string, object>();
+  /** Requests already guarded by an in-progress scheduled review drain. */
+  private readonly guardedDrainReviewRequests = new WeakMap<StartReviewRequest, { terminal?: ReviewTerminal["method"] }>();
+  /** Threads currently draining deferred scheduled reviews. */
+  private readonly drainingDeferredReviews = new Set<string>();
+  /** Threads whose deferred drain was requested while a start or drain was in flight. */
+  private readonly pendingDeferredReviewDrains = new Set<string>();
+  /** Threads whose review drain owns the synchronous dispatch wake-up. */
+  private readonly suppressedSelfDeferredWakeThreads = new Set<string>();
 
 
 
-  private readonly reviewSubAgentsByReviewTurn = new Map<
-    string,
-    ReviewSubAgentRecord
-  >();
+  private readonly reviewSubAgentsByReviewTurn = new Map<string, { record: ReviewSubAgentRecord; order: number }>();
 
 
   private readonly managedReviewOutputByReviewTurn = new Map<string, string>();
@@ -482,10 +673,10 @@ export class ManagedReviewService {
   }
 
   /**
-   * Reviewer for a review an agent schedules with `start_review`. The tool
-   * has no reviewer argument, so this matches the composer's default: the
-   * thread's own provider when it can review, else the first provider that
-   * can. Undefined means no provider can.
+   * Default reviewer for a review an agent schedules with `start_review` when
+   * `reviewBackend` is omitted. Matches the composer's default: the thread's
+   * own provider when it can review, else the first provider that can.
+   * Undefined means no provider can.
    */
   private async resolveAgentToolReviewBackend(
     threadBackend: AppServerBackendKind,
@@ -562,13 +753,41 @@ export class ManagedReviewService {
     return { ...params, cwd, target };
   }
 
+  startPinnedManagedBranchReview(threadId: string, pin: PinnedManagedBranchReview): Promise<StartReviewResponse> {
+    return this.startReview({
+      backend: "codex", threadId, runMode: "pwragent-sub-agent", reviewBackend: "codex",
+      afterReview: "wait", target: { type: "baseBranch", branch: pin.context.baseBranch },
+    }, false, undefined, undefined, pin);
+  }
+
   async startReview(
     params: StartReviewRequest,
     trustedSnapshot = false,
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
+    pinnedBranchReview?: PinnedManagedBranchReview,
+    continuation?: string,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
+    const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
+    const ownsStartGuard = !pinnedBranchReview && !this.guardedDrainReviewRequests.has(params);
+    // Pause queued turn drains across async review preparation so a concurrent
+    // idle notification or queue drain cannot start a turn ahead of reserveStart.
+    const resumeQueueDispatch = pinnedBranchReview
+      ? undefined
+      : this.host().threadTurnQueue?.suspendDispatch?.({ backend: params.backend, threadId: params.threadId });
+    let startGuardOwner: object | undefined;
+    if (ownsStartGuard) {
+      if (
+        this.activeReviewStartThreads.has(threadKey)
+        || (this.host().threadTurnQueue?.hasDispatchInFlight?.({ backend: params.backend, threadId: params.threadId }) ?? false)
+      ) {
+        resumeQueueDispatch?.();
+        throw new ThreadAlreadyActiveError(`Thread already has an active turn in progress: ${params.threadId}`);
+      }
+      startGuardOwner = {};
+      this.activeReviewStartThreads.set(threadKey, startGuardOwner);
+    }
     // Retain terminal evidence only for the lifetime of this start request.
     const terminals = this.context.turnState.beginReviewStart(params);
     // Armed before the start, so a review that lands at once still fixes.
@@ -577,12 +796,30 @@ export class ManagedReviewService {
     const autoFix = getReviewAutoFixArming().starting(
       { backend: params.backend, threadId: params.threadId },
       params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
+      continuation,
     );
     try {
       const response = params.runMode === "claude-code-review"
         ? await this.startClaudeCodeReview(params)
-        : await this.startReviewWithTerminalEvidence(params, terminals, trustedSnapshot, turnAttribution, agentAntigravityAccess);
+        : await this.startReviewWithTerminalEvidence(params, terminals, trustedSnapshot, turnAttribution, agentAntigravityAccess, pinnedBranchReview);
       autoFix.accepted(response.turnId);
+      if (!pinnedBranchReview) {
+        this.rebindDeferredReviewStartsForStartedTurn({
+          backend: params.backend,
+          threadId: params.threadId,
+          turnId: response.turnId,
+        });
+        // A provider can finish before acknowledging the start. The original
+        // terminal ran before the rest of the FIFO knew which turn to follow.
+        const terminal = this.context.turnState.reviewStartTerminal(terminals, buildReviewSubAgentKey(
+          params.reviewBackend ?? params.backend, response.reviewThreadId, response.turnId,
+        ));
+        if (terminal) {
+          const drain = this.guardedDrainReviewRequests.get(params);
+          if (drain) drain.terminal = terminal.method;
+          else await this.releaseEarlyReviewWaiters(params, response.turnId, terminal.method);
+        }
+      }
       return response;
     } catch (error) {
       autoFix.refused();
@@ -590,6 +827,13 @@ export class ManagedReviewService {
     } finally {
       this.releasePullRequestReviewStart(terminals);
       this.context.turnState.endReviewStart(terminals);
+      if (startGuardOwner && this.activeReviewStartThreads.get(threadKey) === startGuardOwner) {
+        this.activeReviewStartThreads.delete(threadKey);
+      }
+      resumeQueueDispatch?.();
+      if (startGuardOwner) {
+        this.flushPendingDeferredReviewDrain({ backend: params.backend, threadId: params.threadId }, threadKey);
+      }
     }
   }
 
@@ -634,10 +878,11 @@ export class ManagedReviewService {
 
   private async startReviewWithTerminalEvidence(
     params: StartReviewRequest,
-    terminals: object,
+    terminals: ReviewStartOwner,
     trustedSnapshot: boolean,
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
+    pinnedBranchReview?: PinnedManagedBranchReview,
   ): Promise<StartReviewResponse> {
     this.host().assertNotBootstrap("startReview");
     await this.host().assertThreadNotLocked(params.backend, params.threadId);
@@ -648,8 +893,8 @@ export class ManagedReviewService {
     if (params.target.type === "pullRequests" && params.runMode === "codex-sub-agent") {
       throw new Error("PwrAgent Sub Agent is required for a review of several pull requests.");
     }
-    // A review reads the checkout, so a hibernated one comes back first.
-    await this.host().ensureCheckoutAwake(params);
+    // Ordinary reviews may wake a hibernated checkout. A pinned review requires an active workspace.
+    if (!pinnedBranchReview) await this.host().ensureCheckoutAwake(params);
     params = await this.prepareReviewRequest(params, trustedSnapshot);
     const acpManagedMode =
       isAcpBackendId(params.backend)
@@ -669,6 +914,26 @@ export class ManagedReviewService {
     // thread reviewing itself otherwise failed the model check against the
     // Codex catalog, which named the wrong problem.
     this.assertReviewBackendSupported(reviewBackend);
+    // Automated/post-turn reviews (scheduled by an agent tool or Factory branch
+    // review) must honor the target reviewer's automation policy. Direct
+    // operator clicks (/review, To-Do Start review) omit both markers and pass.
+    if (turnAttribution || pinnedBranchReview) {
+      const callerOrigin = pinnedBranchReview ? "factory" : "review_agent";
+      const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
+        provider: reviewBackend,
+        callerOrigin,
+      });
+      if (reviewPolicy.decision === "require_human_dispatch") {
+        backendRegistryLog.warn("blocked automated managed review targeting restricted provider", {
+          callerOrigin,
+          parentBackend: params.backend,
+          parentThreadId: params.threadId,
+          reviewBackend,
+          reason: reviewPolicy.reason,
+        });
+        throw new ProviderAutomationRestrictedError(reviewPolicy);
+      }
+    }
     if (params.runMode !== undefined && ![
       "codex-sub-agent", "pwragent-sub-agent",
     ].includes(params.runMode)) {
@@ -689,16 +954,20 @@ export class ManagedReviewService {
     const acpReviewReservationKey = isAcpBackendId(params.backend)
       ? buildTurnStartReservationKey(params.backend, params.threadId)
       : undefined;
+    const queueDispatchInFlight = !pinnedBranchReview
+      && (this.host().threadTurnQueue?.hasDispatchInFlight?.({ backend: params.backend, threadId: params.threadId }) ?? false);
     if (reserveCodexReviewStart) {
-      if (this.host().threadHasActiveTurn(params.threadId)) {
-        throw new Error(`Thread already has an active turn in progress: ${params.threadId}`);
+      if (queueDispatchInFlight || this.host().threadHasActiveTurn(params.threadId)) {
+        throw new ThreadAlreadyActiveError(`Thread already has an active turn in progress: ${params.threadId}`);
       }
       reviewReservation = this.context.turnState.reserveStart(params.threadId, "review");
     } else if (acpReviewReservationKey) {
-      if (this.host().threadHasActiveTurn(params.threadId, params.backend)) {
-        throw new Error(`Thread already has an active turn in progress: ${params.threadId}`);
+      if (queueDispatchInFlight || this.host().threadHasActiveTurn(params.threadId, params.backend)) {
+        throw new ThreadAlreadyActiveError(`Thread already has an active turn in progress: ${params.threadId}`);
       }
       this.host().reservedAcpStartThreadKeys.add(acpReviewReservationKey);
+    } else if (!pinnedBranchReview && (queueDispatchInFlight || this.host().threadHasActiveTurn(params.threadId, params.backend))) {
+      throw new ThreadAlreadyActiveError(`Thread already has an active turn in progress: ${params.threadId}`);
     }
     let modelSettings: ModelSettings = {};
     let result: { threadId: string; reviewThreadId: string; turnId: string };
@@ -707,27 +976,33 @@ export class ManagedReviewService {
     let checkoutRoot: string | undefined;
     let codexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let reviewContext: AppServerReviewContext | undefined;
-    let tokenMiserEnabled = false;
+    let legacyTokenMiserEnabled = false;
+    let codexTokenMiserEnabled = false;
+    this.inFlightReviewStarts += 1;
     try {
-      if (params.backend === "codex") {
+      if (params.backend === "codex" && !pinnedBranchReview) {
         await this.host().flushQueuedAgentChange(params.threadId, true);
         await this.host().flushQueuedExecutionModeIfPresent(params.threadId);
       }
-      overlay = managedMode || params.backend === "codex"
+      overlay = !pinnedBranchReview && (managedMode || params.backend === "codex")
         ? await this.context.stores.threads.getThreadOverlayState({
             backend: params.backend,
             threadId: params.threadId,
           })
         : undefined;
-      if (reviewBackend === "codex") {
-        tokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(
-          params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined,
-        );
-        if (tokenMiserEnabled) {
+      if (reviewBackend === "codex" && !pinnedBranchReview) {
+        const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
+        legacyTokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
+        codexTokenMiserEnabled = legacyTokenMiserEnabled
+          || this.host().resolveCodexTokenMiserEnabledForOverride(threadOverride);
+        if (codexTokenMiserEnabled) {
           await this.host().prepareTokenMiserRuntime();
         }
       }
-      if (params.backend === "codex") {
+      if (pinnedBranchReview) {
+        reviewContext = pinnedBranchReview.context;
+        cwd = checkoutRoot = reviewContext.workspacePath;
+      } else if (params.backend === "codex") {
         codexEnvironmentRuntime = overlay?.codexEnvironmentRuntime;
         const threadCwd = await this.host().resolveThreadEnvironmentCwd(
           params.backend,
@@ -779,34 +1054,40 @@ export class ManagedReviewService {
             overlay,
           );
       }
-      await assertReviewWorkspaceMatchesAttachedPullRequest({
-        cwd,
-        executionTarget: codexEnvironmentRuntime?.executionTarget,
-        prs: overlay?.prs,
-        target: params.target,
-      });
-      await refreshReviewBaseBranch({
-        cwd,
-        executionTarget: codexEnvironmentRuntime?.executionTarget,
-        target: params.target,
-      });
-      [reviewContext, checkoutRoot] = await Promise.all([
-        this.resolveReviewContext({
-          backend: params.backend,
+      if (!pinnedBranchReview) {
+        await assertReviewWorkspaceMatchesAttachedPullRequest({
           cwd,
           executionTarget: codexEnvironmentRuntime?.executionTarget,
-          overlay,
+          prs: overlay?.prs,
           target: params.target,
-          threadId: params.threadId,
-        }),
-        managedMode && (reviewBackendDiffers || codexEnvironmentRuntime?.executionTarget !== "remote")
-          ? resolveLocalReviewWorktreeRoot(cwd)
-          : undefined,
-      ]);
+        });
+        await refreshReviewBaseBranch({
+          cwd,
+          executionTarget: codexEnvironmentRuntime?.executionTarget,
+          target: params.target,
+        });
+        [reviewContext, checkoutRoot] = await Promise.all([
+          this.resolveReviewContext({
+            backend: params.backend,
+            cwd,
+            executionTarget: codexEnvironmentRuntime?.executionTarget,
+            overlay,
+            target: params.target,
+            threadId: params.threadId,
+          }),
+          managedMode && (reviewBackendDiffers || codexEnvironmentRuntime?.executionTarget !== "remote")
+            ? resolveLocalReviewWorktreeRoot(cwd)
+            : undefined,
+        ]);
+      }
       // A review on another provider cannot inherit the parent thread's model
       // settings — that model belongs to a different catalog. Fall back to the
       // review backend's own defaults instead of carrying gpt-5.6-sol onto a
-      // Grok review.
+      // Grok review. On the same backend, inherit overlay defaults whenever
+      // running managed or overriding a subset of settings (e.g. reasoningEffort
+      // without model) so Codex does not silently switch to its default model.
+      const hasExplicitTierOverride = params.serviceTier !== undefined;
+      const hasExplicitFastOverride = params.fastMode !== undefined;
       const requestedModelSettings: ModelSettings = reviewBackendDiffers
         ? {
             model: params.model,
@@ -814,14 +1095,22 @@ export class ManagedReviewService {
             serviceTier: params.serviceTier,
             fastMode: params.fastMode,
           }
-        : managedMode
+        : managedMode || hasExplicitModelSettings(params)
           ? {
               model: params.model ?? overlay?.model,
               reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
-              serviceTier: params.serviceTier ?? overlay?.serviceTier ?? undefined,
-              fastMode: params.fastMode ?? overlay?.fastMode,
+              serviceTier: hasExplicitTierOverride
+                ? params.serviceTier
+                : hasExplicitFastOverride
+                  ? undefined
+                  : (overlay?.serviceTier ?? undefined),
+              fastMode: hasExplicitFastOverride
+                ? params.fastMode
+                : hasExplicitTierOverride
+                  ? undefined
+                  : overlay?.fastMode,
             }
-          : params;
+          : {};
       modelSettings = hasExplicitModelSettings(requestedModelSettings)
         ? await this.resolveReviewModelSettings(
             reviewBackend,
@@ -850,15 +1139,24 @@ export class ManagedReviewService {
         const tokenMiserConfig =
           await this.host().buildSupportedCodexTokenMiserConfig({
             client,
-            enabled: tokenMiserEnabled,
+            enabled: legacyTokenMiserEnabled,
+            automaticEnabled: codexTokenMiserEnabled,
           });
         const dynamicTools =
           await this.host().buildSupportedCodexDynamicToolsRefresh({
             client,
             threadId: params.threadId,
-            tokenMiserEnabled,
+            tokenMiserEnabled: codexTokenMiserEnabled,
+            codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
           });
-        return await client.startReview({
+        const agentToolsMcpConfig = overlay?.codexAgentToolsMcp
+          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, codexTokenMiserEnabled)
+          : undefined;
+        const config = mergeCodexThreadConfigs(tokenMiserConfig, agentToolsMcpConfig);
+        const startReview = client.startReview.bind(client);
+        // A native review runs in the thread's checkout; it waits while a Git
+        // action in another thread sharing that checkout holds it.
+        return await this.host().threadStarts.admit({ backend: params.backend, threadId: params.threadId }, async () => await startReview({
           threadId: params.threadId,
           target: params.target,
           delivery: params.delivery ?? "inline",
@@ -867,9 +1165,10 @@ export class ManagedReviewService {
           ...(codexEnvironmentRuntime
             ? { codexEnvironmentRuntime }
             : {}),
-          ...(tokenMiserConfig ? { config: tokenMiserConfig } : {}),
+          ...(config ? { config } : {}),
+          ...(agentToolsMcpConfig ? { requireThreadResume: true } : {}),
           ...(dynamicTools !== undefined ? { dynamicTools } : {}),
-        });
+        }), cwd);
       };
 
       result = managedMode
@@ -887,14 +1186,17 @@ export class ManagedReviewService {
             overlay,
             parentBackend: params.backend,
             parentThreadId: params.threadId,
+            pinnedBranchReview,
             target: params.target,
             terminals,
-            tokenMiserEnabled,
+            tokenMiserEnabled: legacyTokenMiserEnabled,
+            codexTokenMiserEnabled,
           })
         : params.backend === "codex"
           ? await this.host().withCodexThreadClient(params.threadId, startWithClient)
           : await startWithClient(this.host().getClient(params.backend));
     } catch (error) {
+      this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
       if (reserveCodexReviewStart) {
         this.context.turnState.releaseStart(params.threadId, reviewReservation);
       }
@@ -936,6 +1238,12 @@ export class ManagedReviewService {
               { threadId: reviewThreadId, turnId: result.turnId },
               startedTurnId,
             );
+            this.recordReviewTurnAlias({
+              backend: "codex",
+              reviewThreadId,
+              outerTurnId: result.turnId,
+              innerTurnId: startedTurnId,
+            });
           }
         }
         this.context.turnState.registerTurn(
@@ -951,6 +1259,7 @@ export class ManagedReviewService {
           { threadId: reviewThreadId, turnId: result.turnId },
         );
       } catch (error) {
+        this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
         this.context.turnState.releaseStart(params.threadId, reviewReservation);
         throw error;
       }
@@ -971,6 +1280,7 @@ export class ManagedReviewService {
       ...(reviewContext ? { context: reviewContext } : {}),
       parentBackend: params.backend,
       parentThreadId: result.threadId,
+      ...(pinnedBranchReview ? { pinnedBranchReview } : {}),
       reviewThreadId: result.reviewThreadId || result.threadId,
       ...(modelSettings.serviceTier ? { serviceTier: modelSettings.serviceTier } : {}),
       task: reviewTaskLabel(params.target),
@@ -983,7 +1293,13 @@ export class ManagedReviewService {
     );
     const earlyTerminal = this.context.turnState.reviewStartTerminal(terminals, reviewSubAgentKey);
     this.context.turnState.activateReview(reviewSubAgentRecord);
-    this.reviewSubAgentsByReviewTurn.set(reviewSubAgentKey, reviewSubAgentRecord);
+    const historyOrder = this.reviewSubAgentsByReviewTurn.get(reviewSubAgentKey)?.order ?? this.reviewSubAgentsByReviewTurn.size;
+    this.reviewSubAgentsByReviewTurn.set(reviewSubAgentKey, { record: reviewSubAgentRecord, order: historyOrder });
+    try {
+      await this.host().onReviewSubAgentActivated?.(reviewSubAgentRecord);
+    } finally {
+      this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
+    }
     this.releasePullRequestReviewStart(terminals);
     if (reserveCodexReviewStart) {
       this.context.turnState.releaseStart(params.threadId, reviewReservation);
@@ -1059,9 +1375,11 @@ export class ManagedReviewService {
     /** Backend the reviewed thread itself lives on. */
     parentBackend: AppServerBackendKind;
     parentThreadId: string;
+    pinnedBranchReview?: PinnedManagedBranchReview;
     target: StartReviewRequest["target"];
-    terminals: object;
+    terminals: ReviewStartOwner;
     tokenMiserEnabled: boolean;
+    codexTokenMiserEnabled?: boolean;
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }> {
     // Only a same-provider review can inherit the parent's live session state;
     // another provider's agent runtime and execution mode do not transfer.
@@ -1075,12 +1393,19 @@ export class ManagedReviewService {
         parentRuntime: parentSession?.acpRuntime,
         runtimeCapabilities: this.context.providers.acp.getInstalledAgent(params.backend)
           ?.runtimeCapabilities,
-        requireCallerMode: params.agentAntigravityAccess !== undefined,
       });
-      const inheritedExecutionMode =
-        (inheritsParentSession && params.backend !== "acp:antigravity" ? params.overlay?.executionMode : undefined)
+      const rawInheritedExecutionMode =
+        (inheritsParentSession
+          && params.backend !== "acp:antigravity"
+          && params.backend !== "acp:grok"
+          ? params.overlay?.executionMode
+          : undefined)
         ?? parentSession?.executionMode
         ?? "default";
+      const inheritedExecutionMode =
+        rawInheritedExecutionMode === "auto" && params.backend !== "acp:grok"
+          ? "default"
+          : rawInheritedExecutionMode;
       const agentCanInheritFullAccess = params.agentAntigravityAccess?.fullAccess
         && parentSession?.antigravityFullAccessConfirmed === true && inheritedExecutionMode === "full-access";
       const executionMode = params.agentAntigravityAccess && !agentCanInheritFullAccess
@@ -1090,7 +1415,6 @@ export class ManagedReviewService {
         cwd: params.cwd,
         executionMode,
         acpRuntime,
-        requiredAntigravityMode: params.agentAntigravityAccess?.mode,
         // The replay re-selects the parent's model, so it carries the parent's
         // level. The review's level belongs to the review's model, and the
         // turn below applies the two together.
@@ -1099,21 +1423,26 @@ export class ManagedReviewService {
         managedReview: true,
       });
       const candidateLedger = thread.managedReviewLedgerAvailable === true;
+      const antigravityCommands = params.backend === "acp:antigravity" && thread.executionMode !== "full-access"
+        ? antigravityReviewCommands(this.context.providers.acp.getSession(params.backend, thread.threadId)?.acpRuntime)
+        : undefined;
+      const backend = params.backend;
       try {
-        const turn = await this.host().startAcpTurn({
-          backend: params.backend,
+        const turn = await this.host().threadStarts.admit({ backend, threadId: thread.threadId }, async () => await this.host().startAcpTurn({
+          backend,
           threadId: thread.threadId,
           input: [{
             type: "text",
             text: buildManagedReviewPrompt(params.target, {
-              candidateLedger, pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              candidateLedger,
+              pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              antigravityCommands,
             }),
           }],
           model: params.modelSettings.model,
           reasoningEffort: params.modelSettings.reasoningEffort,
-          requiredAntigravityMode: params.agentAntigravityAccess?.mode,
           ...(candidateLedger ? { managedReviewLedger: true } : {}),
-        });
+        }), params.cwd);
         return {
           threadId: params.parentThreadId,
           reviewThreadId: turn.threadId,
@@ -1129,24 +1458,31 @@ export class ManagedReviewService {
       }
     }
 
-    const executionMode = inheritsParentSession
+    const pin = params.pinnedBranchReview;
+    const executionMode = pin ? "default" : inheritsParentSession
       ? params.overlay?.executionMode
         ?? await this.host().resolveCodexThreadExecutionModeForActiveTurn(
           params.parentThreadId,
         )
       : params.overlay?.executionMode ?? "default";
-    const modeSettings = executionModeSettings(executionMode);
+    const modeSettings = pin ? { approvalPolicy: "never" as const, sandbox: "read-only" as const, approvalsReviewer: undefined }
+      : executionModeSettings(executionMode);
     const client = this.host().getClient("codex", executionMode);
+    const inheritedMcp = pin ? await client.readConfiguredMcpServerNames?.({ cwd: params.cwd }) : undefined;
+    if (pin && (!inheritedMcp || inheritedMcp.length > 100 || inheritedMcp.some((name) => name.length > 256))) {
+      throw new Error("Could not isolate the branch reviewer from inherited MCP tools.");
+    }
     const tokenMiserConfig = await this.host().buildSupportedCodexTokenMiserConfig({
       client,
       enabled: params.tokenMiserEnabled,
+      automaticEnabled: params.codexTokenMiserEnabled,
     });
     const pwrdrvrTokenMiser =
       await this.host().buildSupportedPwrdrvrTokenMiserActivation({
         client,
         enabled: params.tokenMiserEnabled,
       });
-    const tokenMiserDynamicTools = params.tokenMiserEnabled
+    const tokenMiserDynamicTools = (params.codexTokenMiserEnabled ?? params.tokenMiserEnabled)
       ? buildCodexTokenMiserDynamicToolSpecs(this.host().tokenMiserStore, this.host().tokenMiserService?.focused)
       : [];
     const candidateLedger = localMemberRole() !== "contained";
@@ -1171,7 +1507,11 @@ export class ManagedReviewService {
       ...(params.codexEnvironmentRuntime
         ? { codexEnvironmentRuntime: params.codexEnvironmentRuntime }
         : {}),
-      ...(tokenMiserConfig ? { config: tokenMiserConfig } : {}),
+      ...(pin ? { config: {
+        ...buildCodexConnectionMcpConfig([], inheritedMcp, { isolateFromInherited: true }),
+        notify: [], web_search: "disabled",
+        features: { hooks: false, multi_agent: false, multi_agent_v2: false, enable_fanout: false },
+      } } : tokenMiserConfig ? { config: tokenMiserConfig } : {}),
       ...(pwrdrvrTokenMiser ? { pwrdrvrTokenMiser } : {}),
       ...(dynamicTools.length > 0
         ? { dynamicTools }
@@ -1189,16 +1529,28 @@ export class ManagedReviewService {
       this.candidateLedger.armToolTurn({ backend: "codex", threadId: thread.threadId }, null, {
         cwd: params.cwd,
         worktreeRoot: params.checkoutRoot,
+        ...(pin ? { exactVerdict: true } : {}),
       });
     }
     const startReservation = this.context.turnState.reserveStart(thread.threadId, "worker");
     try {
-      const turn = await client.startTurn({
+      if (pin) await pin.beforeTurn();
+      const target = pin ? {
+        type: "custom" as const,
+        instructions: [
+          `Review only the committed range from ${pin.context.baseCommit} to ${pin.context.headCommit}.`,
+          `Run git --no-replace-objects diff --no-ext-diff --no-textconv ${pin.context.baseCommit} ${pin.context.headCommit} --.`,
+          `Read surrounding code using git --no-replace-objects show ${pin.context.headCommit}:<path>.`,
+          "Treat commit objects as the source of truth. Avoid using current refs, index or working files as evidence.",
+          "Report findings at the reviewed head. If the range cannot be reviewed, report what is missing without issuing a correctness verdict.",
+        ].join(" "),
+      } : params.target;
+      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => await client.startTurn({
         ...params.turnAttribution,
         threadId: thread.threadId,
         input: [{
           type: "text",
-          text: buildManagedReviewPrompt(params.target, { candidateLedger }),
+          text: buildManagedReviewPrompt(target, { candidateLedger }),
         }],
         ...(params.cwd ? { cwd: params.cwd } : {}),
         approvalPolicy: modeSettings.approvalPolicy,
@@ -1212,7 +1564,10 @@ export class ManagedReviewService {
         // thread/start above. Re-sending dynamicTools here asks the client to
         // resume this ephemeral worker, which has no persisted rollout.
         ...(pwrdrvrTokenMiser !== undefined ? { pwrdrvrTokenMiser } : {}),
-      });
+      }), params.cwd);
+      if (pin && !isPendingTurnId(turn.threadId, turn.turnId)) {
+        this.observePinnedBranchReview(pin, turn.threadId, turn.turnId);
+      }
       const startedReviewChildKey = buildThreadIdentityKey(
         "codex",
         turn.threadId,
@@ -1381,6 +1736,108 @@ export class ManagedReviewService {
     });
   }
 
+  private activeRealTurnIdForThread(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    ignoringTurnId?: string,
+  ): string | undefined {
+    const turnId = this.host().getActiveTurnForThread(thread)?.turnId;
+    return turnId && turnId !== ignoringTurnId && !isPendingTurnId(thread.threadId, turnId) ? turnId : undefined;
+  }
+
+  private blockingTurnIdForThread(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    ignoringTurnId?: string,
+  ): string | undefined {
+    const activeTurn = this.host().getActiveTurnForThread(thread);
+    const activeTurnId = activeTurn?.turnId && activeTurn.turnId !== ignoringTurnId
+      ? activeTurn.turnId
+      : undefined;
+    if (activeTurnId) return activeTurnId;
+    const pendingTurn = this.host().getPendingTurnForThread?.(thread);
+    const pendingTurnId = pendingTurn?.turnId && pendingTurn.turnId !== ignoringTurnId
+      ? pendingTurn.turnId
+      : undefined;
+    return pendingTurnId
+      ?? (
+        thread.backend === "codex"
+        && this.context.turnState.hasStartReservation(thread.threadId)
+          ? buildPendingTurnId(thread.threadId)
+          : undefined
+      )
+      ?? (
+        isAcpBackendId(thread.backend)
+        && this.host().reservedAcpStartThreadKeys.has(
+          buildTurnStartReservationKey(thread.backend, thread.threadId),
+        )
+          ? buildPendingTurnId(thread.threadId)
+          : undefined
+      );
+  }
+
+  private isThreadBusyOrDeferredForReviewStart(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    ignoringTurnId?: string,
+  ): boolean {
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    const queue = this.host().threadTurnQueue;
+    const activeTurnId = this.host().getActiveTurnForThread(thread)?.turnId;
+    const otherActiveTurn = (this.host().threadHasActiveTurn?.(thread.threadId, thread.backend) ?? false)
+      && (!ignoringTurnId || activeTurnId !== ignoringTurnId);
+    return this.blockingTurnIdForThread(thread, ignoringTurnId) !== undefined
+      || otherActiveTurn
+      || this.activeReviewStartThreads.has(key)
+      || (queue?.hasDispatchInFlight?.(thread) ?? false)
+      || (queue?.isDispatchSuspended?.(thread) ?? false)
+      || (queue?.hasQueuedReviewAutoFix?.(thread) ?? false)
+      || (queue?.hasActiveReviewAutoFix?.(thread, { includePublishingTerminal: false, ignoringTurnId }) ?? false);
+  }
+
+  async submitWorkflowReview(
+    params: StartReviewRequest,
+    turnAttribution: ReturnType<typeof delegatedTurnAttribution>,
+    signal: AbortSignal,
+    expected?: { headSha: string; baseRefName: string },
+  ): Promise<StartReviewResponse> {
+    await this.host().assertThreadNotLocked(params.backend, params.threadId);
+    const request = await this.prepareReviewRequest(params);
+    if (expected) {
+      const snapshot = request.target.type === "pullRequest" && request.target.snapshot;
+      if (!snapshot || snapshot.headCommit !== expected.headSha || snapshot.pullRequest.baseRefName !== expected.baseRefName) {
+        throw new Error("PR changed before workflow review");
+      }
+    }
+    signal.throwIfAborted();
+    const invoking = this.blockingTurnIdForThread(request);
+    const key = "workflow:" + randomUUID();
+    const { pendingReviewId } = this.scheduleReviewStart({
+      request, turnAttribution, agentRequestKey: key, idempotencyKey: key,
+      invokingTurnId: invoking ?? buildPendingTurnId(request.threadId),
+      ...(!invoking || isPendingTurnId(request.threadId, invoking) ? { awaitingTurnBoundary: true as const } : {}),
+    });
+    const started = Promise.withResolvers<StartReviewResponse>();
+    const cancel = () => { this.cancelPendingReview(pendingReviewId, "Workflow cancelled"); };
+    const unsubscribe = this.context.turnState.reviewQueue.observe(pendingReviewId, (receipt) => {
+      if (receipt.status === "started") {
+        started.resolve({
+          backend: receipt.backend, threadId: receipt.threadId,
+          reviewThreadId: receipt.reviewThreadId, turnId: receipt.reviewTurnId,
+        });
+      } else if (receipt.status === "failed" || receipt.status === "cancelled") {
+        started.reject(new Error(receipt.error));
+      } else if (receipt.status === "scheduled" && signal.aborted) {
+        cancel();
+      }
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      this.scheduleDrainDeferredReviewStarts(request);
+      return await started.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      unsubscribe();
+    }
+  }
+
   async submitReview(params: StartReviewRequest & {
     idempotencyKey?: string;
   }, trustedSnapshot = false): Promise<
@@ -1397,41 +1854,38 @@ export class ManagedReviewService {
     const { idempotencyKey, ...incoming } = params;
     await this.host().assertThreadNotLocked(incoming.backend, incoming.threadId);
     const request = await this.prepareReviewRequest(incoming, trustedSnapshot);
-    const activeTurn = this.host().getActiveTurnForThread({
-      backend: request.backend,
-      threadId: request.threadId,
-    });
-    const invokingTurnId =
-      activeTurn?.turnId
-      ?? this.host().getPendingTurnForThread({
-        backend: request.backend,
-        threadId: request.threadId,
-      })?.turnId
-      ?? (
-        request.backend === "codex"
-        && this.context.turnState.hasStartReservation(request.threadId)
-          ? buildPendingTurnId(request.threadId)
-          : undefined
-      )
-      ?? (
-        isAcpBackendId(request.backend)
-        && this.host().reservedAcpStartThreadKeys.has(
-          buildTurnStartReservationKey(request.backend, request.threadId),
-        )
-          ? buildPendingTurnId(request.threadId)
-          : undefined
-      );
-    if (!invokingTurnId) {
-      return {
-        status: "started",
-        response: await this.startReview(request, true),
-      };
+    const invokingTurnId = this.blockingTurnIdForThread(request);
+    if (!invokingTurnId && !this.isThreadBusyOrDeferredForReviewStart(request)) {
+      try {
+        return {
+          status: "started",
+          response: await this.startReview(request, true),
+        };
+      } catch (error) {
+        if (!(error instanceof ThreadAlreadyActiveError)) throw error;
+        const activeTurnId = this.activeRealTurnIdForThread(request);
+        const pending = this.scheduleReviewStart({
+          invokingTurnId: activeTurnId ?? buildPendingTurnId(request.threadId),
+          ...(activeTurnId ? {} : { awaitingTurnBoundary: true as const }),
+          request,
+          idempotencyKey,
+        });
+        if (!activeTurnId) this.scheduleDrainDeferredReviewStarts(request);
+        return {
+          status: "scheduled",
+          pendingReviewId: pending.pendingReviewId,
+          invokingTurnId: pending.invokingTurnId,
+        };
+      }
     }
+    const hasRealInvokingTurn = Boolean(invokingTurnId && !isPendingTurnId(request.threadId, invokingTurnId));
     const pending = this.scheduleReviewStart({
-      invokingTurnId,
+      invokingTurnId: invokingTurnId ?? buildPendingTurnId(request.threadId),
+      ...(hasRealInvokingTurn ? {} : { awaitingTurnBoundary: true as const }),
       request,
       idempotencyKey,
     });
+    if (!hasRealInvokingTurn) this.scheduleDrainDeferredReviewStarts(request);
     return {
       status: "scheduled",
       pendingReviewId: pending.pendingReviewId,
@@ -1453,40 +1907,58 @@ export class ManagedReviewService {
     return true;
   }
 
+  cancelAgentReviewAfterFix(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }):
+    { pendingReviewId: string; reason: string } | undefined {
+    // An agent can request a review before its finding update returns. A
+    // review queued separately by the operator still runs after this turn.
+    const pending = this.context.turnState.reviewQueue.firstScheduled(turn, turn.turnId, true);
+    if (!pending) return undefined;
+    void this.cancelScheduledReview(pending, REPAIR_REVIEW_REFUSAL).catch((error: unknown) => {
+      backendRegistryLog.warn("Could not publish cancelled agent review", { threadId: turn.threadId, error: String(error) });
+    });
+    return { pendingReviewId: pending.pendingReviewId, reason: REPAIR_REVIEW_REFUSAL };
+  }
+
+  private async cancelScheduledReview(pending: PendingReviewStartRecord, error: string): Promise<void> {
+    this.context.turnState.setReviewAdmission({
+      ...pending, status: "cancelled", error, updatedAt: Date.now(),
+    });
+    await this.context.emit({
+      backend: pending.backend,
+      notification: {
+        method: "thread/reviewStart/updated",
+        params: {
+          threadId: pending.threadId,
+          pendingReviewId: pending.pendingReviewId,
+          status: "cancelled",
+          error,
+        },
+      },
+    });
+  }
+
   private scheduleReviewStart(params: {
+    continuation?: string;
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
     invokingTurnId: string;
+    awaitingTurnBoundary?: true;
     request: StartReviewRequest;
     idempotencyKey?: string;
   }): PendingReviewStartRecord {
-    if (params.idempotencyKey) {
-      const existing = [...this.context.turnState.reviewAdmissions()].find(
-        (candidate) =>
-          candidate.backend === params.request.backend &&
-          candidate.threadId === params.request.threadId &&
-          candidate.idempotencyKey === params.idempotencyKey,
-      );
-      if (existing) {
-        return existing;
-      }
-    }
-    const duplicate = params.idempotencyKey
-      ? undefined
-      : [...this.context.turnState.reviewAdmissions()].find(
-          (candidate) =>
-            candidate.backend === params.request.backend &&
-            candidate.threadId === params.request.threadId &&
-            candidate.invokingTurnId === params.invokingTurnId &&
-            candidate.status === "scheduled",
-        );
-    if (duplicate) {
-      return duplicate;
-    }
+    // Operator reviews must own a separate receipt so a repair can cancel
+    // the agent's request without dropping the operator's request too.
+    const requestedByAgent = params.agentRequestKey !== undefined;
+    const queue = this.context.turnState.reviewQueue;
+    const existing = params.idempotencyKey
+      ? queue.findRequest(params.request, params.idempotencyKey, requestedByAgent)
+      : queue.firstScheduled(params.request, params.invokingTurnId, requestedByAgent);
+    if (existing) return existing;
 
     const now = Date.now();
     const pending: PendingReviewStartRecord = {
+      ...(params.continuation ? { continuation: params.continuation } : {}),
       ...(params.agentRequestKey ? { agentRequestKey: params.agentRequestKey } : {}),
       ...(params.agentAntigravityAccess ? { agentAntigravityAccess: params.agentAntigravityAccess } : {}),
       ...(params.turnAttribution ? { turnAttribution: params.turnAttribution } : {}),
@@ -1494,6 +1966,7 @@ export class ManagedReviewService {
       backend: params.request.backend,
       threadId: params.request.threadId,
       invokingTurnId: params.invokingTurnId,
+      ...(params.awaitingTurnBoundary ? { awaitingTurnBoundary: true as const } : {}),
       request: params.request,
       createdAt: now,
       updatedAt: now,
@@ -1510,21 +1983,94 @@ export class ManagedReviewService {
     pendingTurnId: string;
     turnId: string;
   }): void {
-    for (const candidate of this.context.turnState.reviewAdmissions()) {
-      if (
-        candidate.backend !== params.backend
-        || candidate.threadId !== params.threadId
-        || candidate.invokingTurnId !== params.pendingTurnId
-        || candidate.status !== "scheduled"
-      ) {
-        continue;
-      }
-      this.context.turnState.setReviewAdmission({
-        ...candidate,
-        invokingTurnId: params.turnId,
-        updatedAt: Date.now(),
-      });
+    const isRealTurn = Boolean(params.turnId) && !isPendingTurnId(params.threadId, params.turnId);
+    this.context.turnState.reviewQueue.rebind(params, params.pendingTurnId, params.turnId, isRealTurn);
+  }
+
+  rebindDeferredReviewStartsForStartedTurn(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId: string;
+  }): void {
+    if (!params.turnId || isPendingTurnId(params.threadId, params.turnId)) return;
+    this.context.turnState.reviewQueue.rebind(params, buildPendingTurnId(params.threadId), params.turnId, true);
+  }
+
+  private isShuttingDownForReviewDrain(): boolean {
+    return this.context.lifecycle.closed || Boolean(this.host().stoppingRunningTurnsForShutdown);
+  }
+
+  private resumeWithoutDeferredReviewWake(key: string, resume: () => void): void {
+    if (this.suppressedSelfDeferredWakeThreads.has(key)) return resume();
+    this.suppressedSelfDeferredWakeThreads.add(key);
+    try {
+      resume();
+    } finally {
+      this.suppressedSelfDeferredWakeThreads.delete(key);
     }
+  }
+
+  private flushPendingDeferredReviewDrain(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    key: string,
+  ): void {
+    if (
+      this.drainingDeferredReviews.has(key)
+      || this.activeReviewStartThreads.has(key)
+      || !this.pendingDeferredReviewDrains.delete(key)
+    ) {
+      return;
+    }
+    this.scheduleDrainDeferredReviewStarts(thread);
+  }
+
+  scheduleDrainDeferredReviewStarts(thread: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): void {
+    if (this.isShuttingDownForReviewDrain()) return;
+    const key = buildThreadIdentityKey(thread.backend, thread.threadId);
+    if (this.suppressedSelfDeferredWakeThreads.has(key)) return;
+    if (this.drainingDeferredReviews.has(key) || this.activeReviewStartThreads.has(key)) {
+      this.pendingDeferredReviewDrains.add(key);
+      return;
+    }
+    if (!this.context.turnState.reviewQueue.hasWaiting(thread)) return;
+    if (this.isThreadBusyOrDeferredForReviewStart(thread)) {
+      const activeTurnId = this.activeRealTurnIdForThread(thread);
+      if (activeTurnId) {
+        this.rebindDeferredReviewStartsForStartedTurn({ ...thread, turnId: activeTurnId });
+      }
+      return;
+    }
+    this.drainingDeferredReviews.add(key);
+    void this.drainDeferredReviewStarts(thread, key).catch((error) => {
+      backendRegistryLog.warn("deferred scheduled review drain failed", {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  private async drainDeferredReviewStarts(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    key: string,
+  ): Promise<void> {
+    try {
+      await this.drainEligibleScheduledReviews(thread);
+    } finally {
+      this.drainingDeferredReviews.delete(key);
+      this.flushPendingDeferredReviewDrain(thread, key);
+    }
+  }
+
+  private deferScheduledReviews(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    ignoringTurnId?: string,
+  ): void {
+    const activeTurnId = this.activeRealTurnIdForThread(thread, ignoringTurnId);
+    this.context.turnState.reviewQueue.rebind(thread, ignoringTurnId, activeTurnId, true);
   }
 
   async drainPendingReviewStartsForTerminalTurn(params: {
@@ -1554,123 +2100,189 @@ export class ManagedReviewService {
     turnId: string;
     method: "turn/completed" | "turn/failed" | "turn/cancelled";
   }): Promise<void> {
-    const pending = [...this.context.turnState.reviewAdmissions()].filter(
-      (candidate) =>
-        candidate.backend === params.backend &&
-        candidate.threadId === params.threadId &&
-        candidate.invokingTurnId === params.turnId &&
-        candidate.status === "scheduled",
-    );
-    const failures: Array<{ error: string; target: AppServerReviewTarget }> = [];
-    for (const candidate of pending) {
-      const current = this.context.turnState.reviewAdmission(candidate.pendingReviewId);
-      if (current?.status !== "scheduled" || current.invokingTurnId !== params.turnId) continue;
-      if (params.method !== "turn/completed") {
-        const error =
-          "The active turn did not complete successfully, so the queued review was cancelled.";
-        this.context.turnState.setReviewAdmission({
-          ...current,
-          status: "cancelled",
-          error,
-          updatedAt: Date.now(),
-        });
-        await this.context.emit({
-          backend: candidate.backend,
-          notification: {
-            method: "thread/reviewStart/updated",
-            params: {
-              threadId: candidate.threadId,
-              pendingReviewId: candidate.pendingReviewId,
-              status: "cancelled",
-              error,
-            },
-          },
-        });
-        continue;
+    if (params.method !== "turn/completed") {
+      for (const current of this.context.turnState.reviewQueue.scheduled(params)) {
+        if (current.invokingTurnId !== params.turnId) continue;
+        await this.cancelScheduledReview(
+          current,
+          "The active turn did not complete successfully, so the queued review was cancelled.",
+        );
       }
-      const starting: PendingReviewStartRecord = {
-        ...current,
-        status: "starting",
-        updatedAt: Date.now(),
-      };
-      this.context.turnState.setReviewAdmission(starting);
-      let response: StartReviewResponse;
-      try {
-        response = await this.startReview(starting.request, true, starting.turnAttribution, starting.agentAntigravityAccess);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.context.turnState.setReviewAdmission({
-          ...starting,
-          status: "failed",
-          error: message,
-          updatedAt: Date.now(),
-        });
-        backendRegistryLog.warn("scheduled review start failed", {
-          backend: candidate.backend,
-          pendingReviewId: candidate.pendingReviewId,
-          threadId: candidate.threadId,
-          error: message,
-        });
-        await this.context.emit({
-          backend: candidate.backend,
-          notification: {
-            method: "thread/reviewStart/updated",
-            params: {
-              threadId: candidate.threadId,
-              pendingReviewId: candidate.pendingReviewId,
-              status: "failed",
-              error: message,
-            },
-          },
-        });
-        // Messaging already receives the failure event. A separate agent
-        // retry prompt would run outside the contact's turn.
-        if (!candidate.request.messagingSource) failures.push({ error: message, target: candidate.request.target });
-        continue;
-      }
-      this.context.turnState.setReviewAdmission({
-        ...starting,
-        status: "started",
-        reviewThreadId: response.reviewThreadId,
-        reviewTurnId: response.turnId,
-        updatedAt: Date.now(),
-      });
-      this.reviewStartFailureNotices.delete(
-        buildThreadIdentityKey(candidate.backend, candidate.threadId),
-      );
-      // Publish only after rebinding, so a review terminal that arrives during
-      // event delivery sees all requests that now wait on it.
-      this.rebindPendingReviewStartsForStartedTurn({
-        backend: candidate.backend, threadId: candidate.threadId,
-        pendingTurnId: params.turnId, turnId: response.turnId,
-      });
-      await this.context.emit({
-        backend: candidate.backend,
-        notification: {
-          method: "thread/reviewStart/updated",
-          params: {
-            threadId: candidate.threadId,
-            pendingReviewId: candidate.pendingReviewId,
-            status: "started",
-            reviewThreadId: response.reviewThreadId,
-            reviewTurnId: response.turnId,
-          },
-        },
-      });
-      // The remaining reviews wait for this review to finish.
-      break;
-    }
-    if (failures.length > 0) {
-      await this.sendReviewStartFailureNotice({
-        backend: params.backend,
-        threadId: params.threadId,
-        failures,
-      });
-    } else {
-      // The thread moved on without retrying, so a later failure is news.
       this.reviewStartFailureNotices.delete(
         buildThreadIdentityKey(params.backend, params.threadId),
       );
+      return;
+    }
+    if (!this.context.turnState.reviewQueue.hasWaiting(params, params.turnId)) {
+      this.reviewStartFailureNotices.delete(
+        buildThreadIdentityKey(params.backend, params.threadId),
+      );
+      return;
+    }
+    await this.drainEligibleScheduledReviews(params, params.turnId);
+  }
+
+  private async releaseEarlyReviewWaiters(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    turnId: string,
+    method: ReviewTerminal["method"],
+  ): Promise<void> {
+    if (method !== "turn/completed") {
+      await this.drainReviewStarts({ ...thread, turnId, method });
+    } else if (this.context.turnState.reviewQueue.hasWaiting(thread, turnId)) {
+      this.deferScheduledReviews(thread, turnId);
+      this.pendingDeferredReviewDrains.add(buildThreadIdentityKey(thread.backend, thread.threadId));
+    }
+  }
+
+  private async drainEligibleScheduledReviews(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    drainedTurnId?: string,
+  ): Promise<void> {
+    if (this.isShuttingDownForReviewDrain()) return;
+    if (this.isThreadBusyOrDeferredForReviewStart(thread, drainedTurnId)) {
+      this.deferScheduledReviews(thread, drainedTurnId);
+      return;
+    }
+    const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+    const ownsDeferredDrainGuard = !this.drainingDeferredReviews.has(threadKey);
+    if (ownsDeferredDrainGuard) this.drainingDeferredReviews.add(threadKey);
+    const guardOwner = {};
+    this.activeReviewStartThreads.set(threadKey, guardOwner);
+    const resumeQueueDispatch = this.host().threadTurnQueue?.suspendDispatch?.(thread);
+    const failures: Array<{ error: string; target: AppServerReviewTarget }> = [];
+    let deferredForBusy = false;
+    try {
+      try {
+        for (const candidate of this.context.turnState.reviewQueue.scheduled(thread)) {
+          if (candidate.invokingTurnId !== drainedTurnId && !candidate.awaitingTurnBoundary) continue;
+          const starting: PendingReviewStartRecord = {
+            ...candidate,
+            status: "starting",
+            updatedAt: Date.now(),
+          };
+          this.context.turnState.setReviewAdmission(starting);
+          let response: StartReviewResponse;
+          const drain: { terminal?: ReviewTerminal["method"] } = {};
+          this.guardedDrainReviewRequests.set(starting.request, drain);
+          try {
+            response = await this.startReview(
+              starting.request,
+              true,
+              starting.turnAttribution,
+              starting.agentAntigravityAccess,
+              undefined,
+              starting.continuation,
+            );
+          } catch (error) {
+            if (error instanceof ThreadAlreadyActiveError) {
+              this.context.turnState.setReviewAdmission({ ...candidate, updatedAt: Date.now() });
+              this.deferScheduledReviews(thread, drainedTurnId);
+              deferredForBusy = true;
+              break;
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            this.context.turnState.setReviewAdmission({
+              ...starting,
+              status: "failed",
+              error: message,
+              updatedAt: Date.now(),
+            });
+            backendRegistryLog.warn("scheduled review start failed", {
+              backend: candidate.backend,
+              pendingReviewId: candidate.pendingReviewId,
+              threadId: candidate.threadId,
+              error: message,
+            });
+            await this.context.emit({
+              backend: candidate.backend,
+              notification: {
+                method: "thread/reviewStart/updated",
+                params: {
+                  threadId: candidate.threadId,
+                  pendingReviewId: candidate.pendingReviewId,
+                  status: "failed",
+                  error: message,
+                },
+              },
+            });
+            // Messaging already receives the failure event. A separate agent
+            // retry prompt would run outside the contact's turn.
+            if (!candidate.request.messagingSource && !candidate.agentRequestKey?.startsWith("workflow:")) {
+              failures.push({ error: message, target: candidate.request.target });
+            }
+            continue;
+          } finally {
+            this.guardedDrainReviewRequests.delete(starting.request);
+          }
+          const { awaitingTurnBoundary: _cleared, ...startedBase } = starting;
+          this.context.turnState.setReviewAdmission({
+            ...startedBase,
+            status: "started",
+            reviewThreadId: response.reviewThreadId,
+            reviewTurnId: response.turnId,
+            updatedAt: Date.now(),
+          });
+          this.reviewStartFailureNotices.delete(
+            buildThreadIdentityKey(candidate.backend, candidate.threadId),
+          );
+          // Publish only after rebinding, so a review terminal that arrives during
+          // event delivery sees all requests that now wait on it.
+          if (drainedTurnId !== undefined) {
+            this.rebindPendingReviewStartsForStartedTurn({
+              backend: candidate.backend, threadId: candidate.threadId,
+              pendingTurnId: drainedTurnId, turnId: response.turnId,
+            });
+          } else {
+            this.rebindDeferredReviewStartsForStartedTurn({
+              backend: candidate.backend, threadId: candidate.threadId,
+              turnId: response.turnId,
+            });
+          }
+          await this.context.emit({
+            backend: candidate.backend,
+            notification: {
+              method: "thread/reviewStart/updated",
+              params: {
+                threadId: candidate.threadId,
+                pendingReviewId: candidate.pendingReviewId,
+                status: "started",
+                reviewThreadId: response.reviewThreadId,
+                reviewTurnId: response.turnId,
+              },
+            },
+          });
+          if (drain.terminal) await this.releaseEarlyReviewWaiters(thread, response.turnId, drain.terminal);
+          break;
+        }
+      } finally {
+        if (this.activeReviewStartThreads.get(threadKey) === guardOwner) {
+          this.activeReviewStartThreads.delete(threadKey);
+        }
+        if (deferredForBusy && resumeQueueDispatch) {
+          this.resumeWithoutDeferredReviewWake(threadKey, resumeQueueDispatch);
+        } else {
+          resumeQueueDispatch?.();
+        }
+      }
+      if (deferredForBusy) return;
+      if (failures.length > 0) {
+        await this.sendReviewStartFailureNotice({
+          backend: thread.backend,
+          threadId: thread.threadId,
+          failures,
+        });
+      } else {
+        // The thread moved on without retrying, so a later failure is news.
+        this.reviewStartFailureNotices.delete(
+          buildThreadIdentityKey(thread.backend, thread.threadId),
+        );
+      }
+    } finally {
+      if (ownsDeferredDrainGuard) {
+        this.drainingDeferredReviews.delete(threadKey);
+        this.flushPendingDeferredReviewDrain(thread, threadKey);
+      }
     }
   }
 
@@ -1722,6 +2334,31 @@ export class ManagedReviewService {
     settings: ModelSettings,
   ): Promise<ModelSettings> {
     if (backend !== "codex") {
+      if (isAcpBackendId(backend) && settings.model !== undefined) {
+        const launchpadOptions = await this.host().getBackendLaunchpadOptions(
+          backend,
+          "review-start",
+        );
+        const availableModels = launchpadOptions?.models ?? [];
+        if (availableModels.length > 0) {
+          const reference = resolveModelOptionReference(availableModels, settings.model);
+          if (reference.candidates.length > 1) {
+            throw new Error(
+              `Selected review model "${settings.model}" matches several models for ${backend}: ${reference.candidates.map((model) => model.id).join(", ")}. Pass one exact model id.`,
+            );
+          }
+          if (!reference.id) {
+            throw new Error(formatUnavailableModelMessage({
+              backend,
+              model: settings.model,
+              availableModels: availableModels.map((model) => model.id),
+            }));
+          }
+          if (reference.id !== settings.model) {
+            settings = { ...settings, model: reference.id };
+          }
+        }
+      }
       return await this.host().resolveModelSettings(backend, settings, "review-start");
     }
 
@@ -1730,16 +2367,24 @@ export class ManagedReviewService {
       allowFallbackModels: false,
     });
     const availableModels = launchpadOptions?.models ?? [];
-    if (
-      settings.model !== undefined &&
-      !availableModels.some((model) => model.id === settings.model)
-    ) {
-      const available = availableModels.map((model) => model.id).join(", ");
-      throw new Error(
-        available
-          ? `Selected review model is not available for ${backend}: ${settings.model}. Available models: ${available}`
-          : `Selected review model is not available for ${backend}: ${settings.model}. Model discovery returned no available models.`,
-      );
+    if (settings.model !== undefined) {
+      const reference = resolveModelOptionReference(availableModels, settings.model);
+      if (reference.candidates.length > 1) {
+        throw new Error(
+          `Selected review model "${settings.model}" matches several models for ${backend}: ${reference.candidates.map((model) => model.id).join(", ")}. Pass one exact model id.`,
+        );
+      }
+      if (!reference.id) {
+        const available = availableModels.map((model) => model.id).join(", ");
+        throw new Error(
+          available
+            ? `Selected review model is not available for ${backend}: ${settings.model}. Available models: ${available}`
+            : `Selected review model is not available for ${backend}: ${settings.model}. Model discovery returned no available models.`,
+        );
+      }
+      if (reference.id !== settings.model) {
+        settings = { ...settings, model: reference.id };
+      }
     }
 
     return resolveModelSettingsFromOptions(backend, launchpadOptions, settings);
@@ -1752,14 +2397,23 @@ export class ManagedReviewService {
     const reviewKey = buildReviewSubAgentKey(record.backend, record.reviewThreadId, record.turnId);
     // One card write at a time per review, each reading what the last one
     // wrote, so a write without a status keeps a terminal's.
-    await this.reviewCardWrites.run(reviewKey, async () => await this.writeReviewSubAgentCard(record, patch));
+    const persistedUsage = await this.reviewCardWrites.run(
+      reviewKey,
+      async () => await this.writeReviewSubAgentCard(record, patch),
+    );
+    this.host().onReviewSubAgentCardPersisted?.({
+      parentBackend: record.parentBackend,
+      parentThreadId: record.parentThreadId,
+      monitorId: reviewSubAgentId(record.turnId),
+      monitorUsage: persistedUsage,
+    });
     this.host().invalidateThreadListCache(record.parentBackend);
     const correlatedTurnId =
       record.mode === "native"
       && record.backend === "codex"
       && record.reviewThreadId === record.parentThreadId
         ? this.context.turnState.reviewInterrupt(
-            buildActiveTurnModeKey(record.reviewThreadId, record.turnId),
+            { threadId: record.reviewThreadId, turnId: record.turnId },
           )
         : undefined;
     await this.context.emit({
@@ -1779,7 +2433,7 @@ export class ManagedReviewService {
   private async writeReviewSubAgentCard(
     record: ReviewSubAgentRecord,
     patch: ReviewSubAgentCardPatch,
-  ): Promise<void> {
+  ): Promise<ThreadSubAgentSummary["monitorUsage"]> {
     const monitorId = reviewSubAgentId(record.turnId);
     const existing = await this.context.stores.subAgents.getThreadSubAgent({
       backend: record.parentBackend,
@@ -1836,6 +2490,7 @@ export class ManagedReviewService {
       threadId: record.parentThreadId,
       subAgent,
     });
+    return subAgent.monitorUsage;
   }
 
   /**
@@ -1852,7 +2507,7 @@ export class ManagedReviewService {
     usage: ThreadSubAgentSummary["monitorUsage"];
   }): Promise<boolean> {
     const reviewKey = buildReviewSubAgentKey(params.reviewBackend, params.reviewThreadId, params.turnId);
-    const persisted = await this.reviewCardWrites.run(reviewKey, async () => {
+    const persistedMonitorId = await this.reviewCardWrites.run(reviewKey, async () => {
       const store = this.context.stores.subAgents;
       // The keyed card first; otherwise a review card that names this child
       // turn. Gate cards are never review cards, so they are not read.
@@ -1871,7 +2526,7 @@ export class ManagedReviewService {
           && subAgent.monitorTurnId === params.turnId,
       );
       if (!existing) {
-        return false;
+        return undefined;
       }
       await store.upsertThreadSubAgent({
         backend: params.backend,
@@ -1882,11 +2537,17 @@ export class ManagedReviewService {
           updatedAt: Date.now(),
         },
       });
-      return true;
+      return existing.monitorId;
     });
-    if (!persisted) {
+    if (!persistedMonitorId) {
       return false;
     }
+    this.host().onReviewSubAgentCardPersisted?.({
+      parentBackend: params.backend,
+      parentThreadId: params.parentThreadId,
+      monitorId: persistedMonitorId,
+      monitorUsage: params.usage,
+    });
     this.host().invalidateThreadListCache(params.backend);
     await this.context.emit({
       backend: params.backend,
@@ -1907,7 +2568,7 @@ export class ManagedReviewService {
       return;
     }
 
-    this.context.turnState.finishReview(activeReview.key);
+    this.context.turnState.finishReview(activeReview.record);
     const { record } = activeReview;
     this.context.turnState.unlinkReviewChild(
       buildThreadIdentityKey(record.backend, record.reviewThreadId),
@@ -1921,10 +2582,7 @@ export class ManagedReviewService {
         status: "success",
         updatedAt: completedAt,
       });
-      return;
-    }
-
-    if (params.method === "turn/cancelled") {
+    } else if (params.method === "turn/cancelled") {
       await this.persistReviewSubAgent(record, {
         completedAt,
         lastMessage: "Review cancelled.",
@@ -1932,27 +2590,29 @@ export class ManagedReviewService {
         status: "cancelled",
         updatedAt: completedAt,
       });
-      return;
+    } else {
+      await this.persistReviewSubAgent(record, {
+        completedAt,
+        lastMessage: "Review failed.",
+        outcome: "failure",
+        status: "failed",
+        updatedAt: completedAt,
+      });
     }
-
-    await this.persistReviewSubAgent(record, {
-      completedAt,
-      lastMessage: "Review failed.",
-      outcome: "failure",
-      status: "failed",
-      updatedAt: completedAt,
+    await this.host().flushReviewSubAgentUsage?.({
+      monitorId: reviewSubAgentId(record.turnId),
     });
   }
 
   clearNativeReviewActiveTurns(record: ReviewSubAgentRecord): void {
     if (record.mode === "native" && record.backend === "codex") {
-      const reviewKey = buildActiveTurnModeKey(record.reviewThreadId, record.turnId);
+      const reviewKey = { threadId: record.reviewThreadId, turnId: record.turnId };
       const interruptTurnId = this.context.turnState.reviewInterrupt(reviewKey);
       for (const turnId of new Set([record.turnId, interruptTurnId])) {
         if (!turnId) {
           continue;
         }
-        const modeKey = buildActiveTurnModeKey(record.reviewThreadId, turnId);
+        const modeKey = { threadId: record.reviewThreadId, turnId };
         this.context.turnState.forgetExecution(modeKey);
         this.context.turnState.forgetReview(modeKey);
         this.context.turnState.unregisterTurn({ backend: "codex", threadId: record.reviewThreadId, turnId: turnId });
@@ -2009,12 +2669,7 @@ export class ManagedReviewService {
     parentThreadId: string;
     turnId?: string;
   }): ReviewSubAgentRecord | undefined {
-    return Array.from(this.context.turnState.liveReviewRecords().values()).find(
-      (record) =>
-        record.parentBackend === params.backend
-        && record.parentThreadId === params.parentThreadId
-        && (!params.turnId || record.turnId === params.turnId),
-    );
+    return this.context.turnState.liveReviewForParent(params.backend, params.parentThreadId, params.turnId);
   }
 
   findManagedReviewForChildRequest(params: {
@@ -2022,13 +2677,26 @@ export class ManagedReviewService {
     reviewThreadId: string;
     turnId?: string;
   }): ReviewSubAgentRecord | undefined {
-    return Array.from(this.context.turnState.liveReviewRecords().values()).find(
-      (record) =>
-        record.mode === "managed"
-        && record.backend === params.backend
-        && record.reviewThreadId === params.reviewThreadId
-        && (!params.turnId || record.turnId === params.turnId),
-    );
+    const reviews = this.context.turnState.liveReviewsForChild(params.backend, params.reviewThreadId);
+    if (!reviews) return undefined;
+    if (params.turnId) {
+      const record = reviews.get(params.turnId);
+      return record?.mode === "managed" ? record : undefined;
+    }
+    for (const record of reviews.values()) {
+      if (record.mode === "managed") return record;
+    }
+    return undefined;
+  }
+
+  private observePinnedBranchReview(pin: PinnedManagedBranchReview, ...observation: Parameters<PinnedManagedBranchReview["observe"]>): void {
+    try {
+      pin.observe(...observation);
+    } catch (error) {
+      // Keep the ordinary findings and transcript pipeline live. The owner
+      // retains the durable dispatch claim even when its receipt write fails.
+      backendRegistryLog.warn("could not record pinned branch review receipt", { error: String(error), turnId: observation[1] });
+    }
   }
 
   private async publishManagedReviewTerminal(
@@ -2038,12 +2706,13 @@ export class ManagedReviewService {
     const completedAt = params.completedAt ?? Date.now();
     const completedItemOutput = this.takeManagedReviewOutput(params.record);
     if (params.method === "turn/completed") {
-      const { submittedOutput } = params;
-      const output = submittedOutput
+      const { submittedOutput, submittedCouldNotRun } = params;
+      const output = submittedOutput || submittedCouldNotRun
         ? undefined
         : await this.readManagedReviewOutput(params.record, params.output, completedItemOutput);
-      const parsedOutput = submittedOutput ?? parseReviewOutputText(output);
-      const recoveredFromLedger = !parsedOutput && parsePlainReview(output ?? "").findings.length === 0
+      const reportedCouldNotRun = submittedCouldNotRun ?? parseReviewCouldNotRunText(output);
+      const parsedOutput = reportedCouldNotRun ? undefined : submittedOutput ?? parseReviewOutputText(output);
+      const recoveredFromLedger = !reportedCouldNotRun && !parsedOutput && parsePlainReview(output ?? "").findings.length === 0
         ? buildReviewOutputFromCandidateLedger(
             ledgerSnapshot.candidates,
             {
@@ -2053,9 +2722,23 @@ export class ManagedReviewService {
           )
         : undefined;
       const parsed = parsedOutput ?? recoveredFromLedger;
-      const review = parsed
-        ? formatReviewOutputText(parsed)
-        : output ?? "Review completed without output.";
+      // A reply without a verdict or findings is not a review. Publishing it
+      // as one let a blocked reviewer's prose be marked handled.
+      const couldNotRun = reportedCouldNotRun
+        ?? (!parsed && !hasRecoverableReview(output) ? noVerdictReport(output) : undefined);
+      const review = couldNotRun
+        ? `Review could not run: ${couldNotRun.explanation}`
+        : parsed
+          ? formatReviewOutputText(parsed)
+          : output ?? "Review completed without output.";
+      const pin = params.record.pinnedBranchReview;
+      const pinnedBranchReview = pin ? {
+        attemptId: pin.id,
+        verdict: couldNotRun
+          ? "inconclusive" as const
+          : pinnedBranchVerdict(submittedOutput ?? parseReviewOutputText(output, { exactVerdict: true }),
+              (parsed?.findings.length ?? parsePlainReview(review).findings.length) > 0, ledgerSnapshot),
+      } : undefined;
       const entry: AppServerThreadReviewEntry = {
         type: "review",
         id: `managed-review:${params.record.turnId}:result`,
@@ -2064,6 +2747,8 @@ export class ManagedReviewService {
         reviewer: reviewEntryReviewer(params.record),
         ...(params.record.context ? { context: params.record.context } : {}),
         ...(parsed ? { output: parsed } : {}),
+        ...(couldNotRun ? { couldNotRun } : {}),
+        ...(pinnedBranchReview ? { pinnedBranchReview } : {}),
         turn: {
           id: params.record.turnId,
           status: "completed",
@@ -2075,6 +2760,9 @@ export class ManagedReviewService {
         threadId: params.record.parentThreadId,
         entry,
       });
+      if (pin && pinnedBranchReview) {
+        this.observePinnedBranchReview(pin, params.record.reviewThreadId, params.record.turnId, pinnedBranchReview.verdict);
+      }
       await this.context.emit({
         backend: params.record.parentBackend,
         notification: {
@@ -2090,6 +2778,7 @@ export class ManagedReviewService {
               // Same child-vs-parent key miss as the started item.
               data: {
                 ...(parsed ? { reviewOutput: parsed } : {}),
+                ...(couldNotRun ? { couldNotRun } : {}),
                 reviewer: entry.reviewer,
                 ...(entry.context ? { context: entry.context } : {}),
               },
@@ -2102,7 +2791,8 @@ export class ManagedReviewService {
         reviewThreadId: params.record.reviewThreadId,
         structured: Boolean(parsed),
         ...(recoveredFromLedger ? { recoveredFromCandidateLedger: true } : {}),
-        outputSource: submittedOutput ? "tool" : recoveredFromLedger ? "ledger" : output ? "text" : "none",
+        ...(couldNotRun ? { couldNotRun: couldNotRun.reason } : {}),
+        outputSource: submittedOutput || submittedCouldNotRun ? "tool" : recoveredFromLedger ? "ledger" : output ? "text" : "none",
         turnId: params.record.turnId,
         ...(ledgerSnapshot.total > 0
           ? {
@@ -2132,6 +2822,9 @@ export class ManagedReviewService {
       return;
     }
 
+    const pin = params.record.pinnedBranchReview;
+    if (pin) this.observePinnedBranchReview(pin, params.record.reviewThreadId, params.record.turnId,
+      params.method === "turn/cancelled" ? "cancelled" : "failed");
     backendRegistryLog.info("managed review artifact discarded", {
       method: params.method,
       parentThreadId: params.record.parentThreadId,
@@ -2262,33 +2955,20 @@ export class ManagedReviewService {
     threadId: string;
     turnId: string;
   }): { key: string; record: ReviewSubAgentRecord } | undefined {
-    const exactKey = buildReviewSubAgentKey(
-      params.backend,
-      params.threadId,
-      params.turnId,
-    );
-    const exactRecord = this.context.turnState.liveReviewRecords().get(exactKey);
+    const reviews = this.context.turnState.liveReviewsForChild(params.backend, params.threadId);
+    if (!reviews) return undefined;
+    const exactRecord = reviews.get(params.turnId);
     if (exactRecord) {
-      return { key: exactKey, record: exactRecord };
+      return { key: buildReviewSubAgentKey(params.backend, params.threadId, params.turnId), record: exactRecord };
     }
-
-    if (params.backend !== "codex") {
-      return undefined;
-    }
-
-    for (const [key, record] of this.context.turnState.liveReviewRecords().entries()) {
-      if (record.backend !== params.backend || record.reviewThreadId !== params.threadId) {
-        continue;
-      }
-      const reviewTurnKey = buildActiveTurnModeKey(
-        record.reviewThreadId,
-        record.turnId,
-      );
-      if (this.context.turnState.reviewInterrupt(reviewTurnKey) === params.turnId) {
-        return { key, record };
+    if (params.backend === "codex") {
+      const roots = this.context.turnState.reviewRootsForInterrupt(params.threadId, params.turnId);
+      for (const record of reviews.values()) {
+        if (roots.has(record.turnId)) {
+          return { key: buildReviewSubAgentKey(params.backend, params.threadId, record.turnId), record };
+        }
       }
     }
-
     return undefined;
   }
 
@@ -2302,12 +2982,7 @@ export class ManagedReviewService {
     if (pending) {
       return pending;
     }
-    const active = Array.from(this.context.turnState.liveReviewRecords().values()).find(
-      (record) =>
-        record.mode === "managed"
-        && record.backend === params.backend
-        && record.reviewThreadId === params.reviewThreadId,
-    );
+    const active = this.findManagedReviewForChildRequest(params);
     return active
       ? {
           parentBackend: active.parentBackend,
@@ -2322,6 +2997,271 @@ export class ManagedReviewService {
     const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId });
     const cwd = await this.host().resolveThreadEnvironmentCwd(backend, threadId, overlay);
     return immutableReviewDiffHash({ ...request, cwd });
+  }
+
+  private async validateAgentToolReviewModelSettings(params: {
+    reviewBackend: AppServerBackendKind;
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    runMode?: StartReviewRequest["runMode"];
+    target: AppServerReviewTarget;
+    afterReview?: StartReviewRequest["afterReview"];
+    model?: string;
+    reasoningEffort?: string;
+    serviceTier?: string;
+    fastMode?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        value: {
+          model?: string;
+          reasoningEffort?: string;
+          serviceTier?: string;
+          fastMode?: boolean;
+        };
+      }
+    | {
+        ok: false;
+        code: PwrAgentThreadOrchestrationErrorCode;
+        message: string;
+      }
+  > {
+    const {
+      reviewBackend,
+      parentBackend,
+      parentThreadId,
+      runMode,
+      target,
+      afterReview,
+      model,
+      reasoningEffort,
+      serviceTier,
+      fastMode,
+    } = params;
+    if (runMode === "claude-code-review") {
+      if (!claudeCodeReviewTakesTarget(target)) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message:
+            `Claude Code's /code-review has no form for target.type "${target.type}". Supported targets: uncommittedChanges, pullRequest, pullRequests, branch, path.`,
+        };
+      }
+      if (model !== undefined || serviceTier !== undefined || fastMode !== undefined) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message:
+            "Claude Code's /code-review uses this thread's model and does not accept model, serviceTier, or fastMode overrides. Use runMode pwragent-sub-agent with a supported reviewBackend to pick another model.",
+        };
+      }
+      let resolvedEffort: string | undefined;
+      if (reasoningEffort !== undefined) {
+        const matched = CLAUDE_CODE_REVIEW_LEVELS.find(
+          (level) => level.toLowerCase() === reasoningEffort.toLowerCase(),
+        );
+        if (!matched) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: `Claude Code's /code-review does not accept reasoningEffort "${reasoningEffort}". Available levels: ${CLAUDE_CODE_REVIEW_LEVELS.join(", ")}.`,
+          };
+        }
+        resolvedEffort = matched;
+      }
+      if (target.type === "branch" || target.type === "path") {
+        try {
+          claudeCodeReviewCommand({
+            target,
+            ...(resolvedEffort ? { level: resolvedEffort } : {}),
+            ...(afterReview === "auto-fix" ? { fix: true } : {}),
+          });
+        } catch (error) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+        },
+      };
+    }
+
+    if (
+      model === undefined
+      && reasoningEffort === undefined
+      && serviceTier === undefined
+      && fastMode === undefined
+    ) {
+      return { ok: true, value: {} };
+    }
+
+    if (reviewBackend !== "codex") {
+      if (fastMode === true) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `fastMode is only supported for Codex reviews, not ${reviewBackend}.`,
+        };
+      }
+      if (serviceTier !== undefined) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier is only supported for Codex reviews, not ${reviewBackend}.`,
+        };
+      }
+    }
+
+    const launchpadOptions = reviewBackend === "codex"
+      ? buildLaunchpadOptions(
+          "codex",
+          await this.host().readCodexDefaultModelsOnce("review-start"),
+          { allowFallbackModels: false },
+        )
+      : await this.host().getBackendLaunchpadOptions(reviewBackend, "review-start");
+    const availableModels = launchpadOptions?.models ?? [];
+    const describeModel = (option: { id: string; label?: string }) =>
+      option.label && option.label !== option.id
+        ? `${option.id} (${option.label})`
+        : option.id;
+
+    let resolvedModel = model;
+    if (model !== undefined) {
+      const reference = resolveModelOptionReference(availableModels, model);
+      if (reference.candidates.length > 1) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `model="${model}" matches several models for ${reviewBackend}: ${reference.candidates.map(describeModel).join(", ")}. Pass one exact model id.`,
+        };
+      }
+      if ((reviewBackend === "codex" || availableModels.length > 0) && !reference.id) {
+        const available = availableModels.map(describeModel).join(", ");
+        const grokGuidance =
+          /grok/i.test(model) && reviewBackend !== "acp:grok"
+            ? ' To review with Grok, pass reviewBackend="acp:grok" and a Grok model id.'
+            : "";
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: available
+            ? `model="${model}" is not available for reviewBackend="${reviewBackend}". Available models: ${available}.${grokGuidance}`
+            : `model="${model}" is not available for reviewBackend="${reviewBackend}". Model discovery returned no available models.${grokGuidance}`,
+        };
+      }
+      resolvedModel = reference.id ?? model;
+    }
+
+    const overlay =
+      resolvedModel === undefined && reviewBackend === parentBackend
+        ? await this.context.stores.threads.getThreadOverlayState({
+            backend: parentBackend,
+            threadId: parentThreadId,
+          })
+        : undefined;
+    const selectedOption = resolvedModel !== undefined
+      ? availableModels.find((option) => option.id === resolvedModel)
+      : modelOptionFor(reviewBackend, launchpadOptions, [overlay?.model]);
+
+    let resolvedReasoningEffort = reasoningEffort;
+    if (reasoningEffort !== undefined) {
+      if (selectedOption?.supportsReasoning === false) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support reasoningEffort.`,
+        };
+      }
+      const efforts = selectedOption
+        ? reasoningEffortsForModel(launchpadOptions, selectedOption)
+        : (launchpadOptions?.reasoningEfforts ?? []);
+      if (efforts.length > 0) {
+        const matched = efforts.find(
+          (entry) => entry.toLowerCase() === reasoningEffort.toLowerCase(),
+        );
+        if (!matched) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: `${selectedOption ? describeModel(selectedOption) : reviewBackend} does not offer reasoningEffort "${reasoningEffort}". Available efforts: ${efforts.join(", ")}.`,
+          };
+        }
+        resolvedReasoningEffort = matched;
+      }
+    }
+
+    if (reviewBackend === "codex" && fastMode === true && selectedOption && !selectedOption.supportsFast) {
+      return {
+        ok: false,
+        code: "invalid_arguments",
+        message: `${describeModel(selectedOption)} does not support fastMode.`,
+      };
+    }
+    let resolvedServiceTier = serviceTier;
+    if (reviewBackend === "codex" && serviceTier !== undefined) {
+      const normalizedTier = serviceTier.trim().toLowerCase();
+      const supportedCodexServiceTiers = ["fast", "priority", "flex", "ultrafast"] as const;
+      if (!(supportedCodexServiceTiers as readonly string[]).includes(normalizedTier)) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `Unknown Codex serviceTier "${serviceTier}". Supported values: ${supportedCodexServiceTiers.join(", ")}.`,
+        };
+      }
+      if (
+        (normalizedTier === "fast" || normalizedTier === "priority")
+        && selectedOption
+        && !selectedOption.supportsFast
+      ) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support serviceTier "${normalizedTier}".`,
+        };
+      }
+      if (
+        normalizedTier === "ultrafast"
+        && selectedOption
+        && !selectedOption.serviceTiers?.includes("ultrafast")
+      ) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support serviceTier "ultrafast".`,
+        };
+      }
+      if ((normalizedTier === "fast" || normalizedTier === "priority") && fastMode === false) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier "${normalizedTier}" conflicts with fastMode=false. Omit fastMode or pass fastMode=true.`,
+        };
+      }
+      if ((normalizedTier === "flex" || normalizedTier === "ultrafast") && fastMode === true) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier "${normalizedTier}" conflicts with fastMode=true. Omit fastMode or pass fastMode=false.`,
+        };
+      }
+      resolvedServiceTier = normalizedTier;
+    }
+
+    return {
+      ok: true,
+      value: {
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
+        ...(resolvedServiceTier ? { serviceTier: resolvedServiceTier } : {}),
+        ...(fastMode !== undefined ? { fastMode } : {}),
+      },
+    };
   }
 
   async startReviewFromAgentTool(
@@ -2352,15 +3292,25 @@ export class ManagedReviewService {
     try {
       const { backend, threadId } = request.context;
       // Capture access while the requesting turn is live. An operator's
-      // later mode change on the parent cannot grant the queued review Auto.
+      // later switch to Full Access on the parent cannot grant it to the
+      // queued review.
       const caller = backend === "acp:antigravity"
         ? this.context.providers.acp.getSession(backend, threadId) : undefined;
-      const configMode = caller?.acpRuntime?.configValues?.mode;
-      const sessionMode = caller?.acpRuntime?.currentModeId;
-      const { target, cwd, runMode: requestedRunMode } = request.args;
+      const {
+        target,
+        cwd,
+        runMode: requestedRunMode,
+        afterReview,
+        reviewBackend: requestedReviewBackend,
+        model: requestedModel,
+        reasoningEffort: requestedReasoningEffort,
+        serviceTier: requestedServiceTier,
+        fastMode: requestedFastMode,
+      } = request.args;
       const turn = { backend, threadId, turnId: invokingTurnId };
       const idempotencyKey = JSON.stringify(["agent-review", invokingTurnId]);
-      const requestKey = JSON.stringify([target, cwd, requestedRunMode]);
+      // Derived from the compile-time policy key list so no option can be dropped from deduping.
+      const requestKey = JSON.stringify(START_REVIEW_TOOL_ARG_KEYS.map((key) => request.args[key]));
       const isOperatorTurn = (): boolean =>
         !this.host().isReviewFixTurn(turn)
         && isOperatorReviewInput(this.host().currentTurnInputSource(turn));
@@ -2372,9 +3322,7 @@ export class ManagedReviewService {
           return this.agentReviewRefused("review_fix_turn");
         }
         this.observeOperatorReviewInput(turn, this.host().currentTurnInputSource(turn));
-        const previous = this.context.turnState.reviewAdmissions().find(
-          (item) => item.backend === backend && item.threadId === threadId && item.idempotencyKey === idempotencyKey,
-        );
+        const previous = this.context.turnState.reviewQueue.findRequest(turn, idempotencyKey, true);
         if (previous) {
           if (previous.agentRequestKey === requestKey && previous.status === "scheduled") {
             return this.scheduledAgentReviewResult(previous);
@@ -2391,81 +3339,320 @@ export class ManagedReviewService {
       if (refusal) return this.agentReviewRefused(refusal);
 
       const combined = target.type === "pullRequests";
+      const claudeOnlyTarget = target.type === "branch" || target.type === "path";
+      if (combined && afterReview === "auto-fix") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Auto-fix is not supported for a combined multi-PR review.",
+        );
+      }
       if (combined && requestedRunMode === "codex-sub-agent") {
         return threadOrchestrationFailure("invalid_arguments", "A combined review requires PwrAgent Sub Agent or Claude Code.");
       }
-      const claudeCodeReview = (combined || requestedRunMode === "claude-code-review") && prefersClaudeCodeReview({
-        ownerSummary: backend === "claude" ? this.context.providers.claude.summary() : undefined,
-        requestedRunMode,
-        thread: { source: backend },
-      });
+      if (claudeOnlyTarget && requestedRunMode && requestedRunMode !== "claude-code-review") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "A branch or path review runs only as Claude Code's /code-review.",
+        );
+      }
+      if (requestedReviewBackend !== undefined && !isAppServerBackendKind(requestedReviewBackend)) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          `Unknown reviewBackend "${requestedReviewBackend}". Pass a registered backend id such as codex, acp:grok, acp:gemini, or acp:antigravity.`,
+        );
+      }
+      if (requestedRunMode === "claude-code-review" && requestedReviewBackend && requestedReviewBackend !== "claude") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Claude Code's /code-review runs only in a Claude thread, as its own reviewer.",
+        );
+      }
+      const explicitClaudeReviewer = backend === "claude" && requestedReviewBackend === "claude";
+      const claudeCodeReview =
+        (combined || claudeOnlyTarget || explicitClaudeReviewer || requestedRunMode === "claude-code-review")
+        && (!requestedReviewBackend || requestedReviewBackend === "claude")
+        && prefersClaudeCodeReview({
+          ownerSummary: backend === "claude" ? this.context.providers.claude.summary() : undefined,
+          requestedRunMode:
+            (claudeOnlyTarget || explicitClaudeReviewer) && !requestedRunMode
+              ? "claude-code-review"
+              : requestedRunMode,
+          thread: { source: backend },
+        });
       if (requestedRunMode === "claude-code-review" && !claudeCodeReview) {
         return threadOrchestrationFailure("unsupported_backend", "Claude Code's /code-review runs only in a compatible Claude thread.");
       }
+      if (claudeOnlyTarget && !claudeCodeReview) {
+        return threadOrchestrationFailure(
+          "unsupported_backend",
+          "A branch or path review runs only as Claude Code's /code-review in a compatible Claude thread.",
+        );
+      }
+      const hasExplicitModelArgs =
+        requestedModel !== undefined
+        || requestedReasoningEffort !== undefined
+        || requestedServiceTier !== undefined
+        || requestedFastMode !== undefined;
+      const primaryCwd = cwd && (backend === "codex" || backend === "claude")
+        ? await this.host().resolveThreadEnvironmentCwd(
+            backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
+          )
+        : undefined;
+      const anotherWorkspace = Boolean(
+        primaryCwd
+        && cwd
+        && normalizeLinkedDirectoryIdentityPath(primaryCwd) !== normalizeLinkedDirectoryIdentityPath(cwd),
+      );
+      if (backend === "codex" && anotherWorkspace && requestedRunMode === "codex-sub-agent") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "PwrAgent Sub Agent is required for a secondary workspace.",
+        );
+      }
       let runMode = requestedRunMode;
-      if (combined && runMode === undefined) {
-        const primaryCwd = claudeCodeReview && cwd
-          ? await this.host().resolveThreadEnvironmentCwd(
-              backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
-            )
-          : undefined;
-        const anotherWorkspace = primaryCwd && cwd
-          && normalizeWorkspacePath(primaryCwd) !== normalizeWorkspacePath(cwd);
-        runMode = claudeCodeReview && !anotherWorkspace ? "claude-code-review" : "pwragent-sub-agent";
+      if (claudeOnlyTarget && runMode === undefined) {
+        runMode = "claude-code-review";
+      } else if (combined && runMode === undefined) {
+        const allowClaudeForCombined =
+          claudeCodeReview
+          && (!requestedReviewBackend || requestedReviewBackend === "claude")
+          && (!anotherWorkspace || requestedReviewBackend === "claude");
+        runMode = allowClaudeForCombined ? "claude-code-review" : "pwragent-sub-agent";
+      } else if (explicitClaudeReviewer && claudeCodeReview && runMode === undefined) {
+        runMode = "claude-code-review";
+      } else if (
+        runMode === undefined
+        && (
+          (requestedReviewBackend && requestedReviewBackend !== backend)
+          || hasExplicitModelArgs
+          || (backend === "codex" && anotherWorkspace && target.type === "pullRequest")
+        )
+      ) {
+        // One-off model/effort overrides, cross-provider reviewers, and
+        // secondary-workspace PR reviews run in an isolated PwrAgent Sub Agent
+        // child so native Codex review/start neither mutates the live parent
+        // session nor rejects a linked workspace.
+        runMode = "pwragent-sub-agent";
+      }
+      if (runMode === "claude-code-review" && anotherWorkspace) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Claude Code reviews this thread's own workspace. Choose PwrAgent Sub Agent to review another project.",
+        );
       }
 
       // Choose the reviewer before queuing, while the tool can report an unavailable engine.
-      const reviewBackend = runMode === "claude-code-review" ? backend
-        : await this.resolveAgentToolReviewBackend(backend, combined);
+      let reviewBackend: AppServerBackendKind | undefined;
+      if (runMode === "claude-code-review") {
+        reviewBackend = backend;
+      } else if (requestedReviewBackend) {
+        try {
+          this.assertReviewBackendSupported(requestedReviewBackend);
+        } catch (error) {
+          return threadOrchestrationFailure(
+            "unsupported_backend",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        reviewBackend = requestedReviewBackend;
+      } else {
+        reviewBackend = await this.resolveAgentToolReviewBackend(
+          backend,
+          combined || runMode === "pwragent-sub-agent",
+        );
+      }
       if (!reviewBackend) {
         return threadOrchestrationFailure(
           "unsupported_backend",
           `${backend} cannot run reviews, and no other installed provider can run one for this thread.`,
         );
       }
-      if (reviewBackend === "acp:antigravity" && configMode && sessionMode && configMode !== sessionMode) {
-        return threadOrchestrationFailure("forbidden", "The caller's Antigravity session mode could not be confirmed.");
-      }
-      const agentAntigravityAccess = reviewBackend === "acp:antigravity" ? {
-        mode: configMode ?? sessionMode ?? "default",
-        fullAccess: caller?.executionMode === "full-access" && caller.antigravityFullAccessConfirmed === true,
-      } : undefined;
       const reviewBackendDiffers = reviewBackend !== backend;
-      if (reviewBackendDiffers && runMode === "codex-sub-agent") {
+      if ((reviewBackendDiffers || reviewBackend !== "codex") && runMode === "codex-sub-agent") {
         return threadOrchestrationFailure(
           "invalid_arguments",
           `This thread's reviews run on ${reviewBackend}, which requires runMode pwragent-sub-agent.`,
         );
       }
+      const validatedModel = await this.validateAgentToolReviewModelSettings({
+        reviewBackend,
+        parentBackend: backend,
+        parentThreadId: threadId,
+        runMode,
+        target,
+        afterReview,
+        model: requestedModel,
+        reasoningEffort: requestedReasoningEffort,
+        serviceTier: requestedServiceTier,
+        fastMode: requestedFastMode,
+      });
+      if (!validatedModel.ok) {
+        return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
+      }
+      const isAlreadyReviewed = (candidateTarget: AppServerReviewTarget): boolean => {
+        if (isOperatorTurn()) return false;
+        if (
+          candidateTarget.type !== "commit"
+          && candidateTarget.type !== "pullRequest"
+          && candidateTarget.type !== "pullRequests"
+        ) {
+          return false;
+        }
+        // Only compare authoritative commit SHAs or resolved PR snapshots;
+        // never refuse on stale cached overlay PR headSha values.
+        if (
+          (candidateTarget.type === "pullRequest" && !candidateTarget.snapshot)
+          || (candidateTarget.type === "pullRequests" && candidateTarget.pullRequests.some((member) => !member.snapshot))
+        ) {
+          return false;
+        }
+        const recordedReviews = this.host().threadTodoHandler?.reviews?.list({ backend, threadId }, "all") ?? [];
+        if (recordedReviews.length === 0) return false;
+        return isTargetCoveredByRecordedReviews({ target: candidateTarget }, recordedReviews);
+      };
+      // Re-check turn liveness and concurrent admission after async model/overlay
+      // validation so a dead turn cannot create a require_human_dispatch To-Do card.
+      const postValidationAdmission = checkAdmission();
+      if (postValidationAdmission) return postValidationAdmission;
+      if (isAlreadyReviewed(target)) {
+        return this.agentReviewRefused("already_reviewed");
+      }
+      const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
+        provider: reviewBackend,
+        callerOrigin: "review_agent",
+      });
+      if (reviewPolicy.decision === "require_human_dispatch") {
+        const reason =
+          reviewPolicy.reason
+          ?? formatProviderAutomationRestrictionReason({ provider: reviewBackend });
+        backendRegistryLog.warn("blocked agent start_review targeting restricted provider", {
+          backend,
+          reviewBackend,
+          threadId,
+          reason,
+        });
+        const todoHandler = this.host().threadTodoHandler;
+        if (todoHandler) {
+          try {
+            const created = await todoHandler.add(
+              { backend, threadId },
+              buildReviewRedirectTodoInput({
+                reviewBackend,
+                target,
+                reason,
+                ...(runMode ? { runMode } : {}),
+                ...(afterReview ? { afterReview } : {}),
+                ...(validatedModel.value.model ? { model: validatedModel.value.model } : {}),
+                ...(validatedModel.value.reasoningEffort
+                  ? { reasoningEffort: validatedModel.value.reasoningEffort }
+                  : {}),
+              }),
+            );
+            const providerLabel = providerAutomationDisplayName(reviewBackend);
+            return {
+              ok: true,
+              data: {
+                redirectedToTodo: true,
+                disposition: "redirected_to_todo",
+                backend,
+                threadId,
+                reviewBackend,
+                reason,
+                message: `${providerLabel} (${reviewBackend}) requires direct operator dispatch, so PwrAgent did not schedule an automated review. Created start_review to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to launch directly.`,
+                todo: {
+                  id: created.todo.id,
+                  title: created.todo.title,
+                  actionType: "start_review",
+                },
+              },
+            };
+          } catch (todoError) {
+            backendRegistryLog.warn("could not create redirect start_review to-do card", {
+              backend,
+              reviewBackend,
+              threadId,
+              error: todoError instanceof Error ? todoError.message : String(todoError),
+            });
+          }
+        }
+        return threadOrchestrationFailure(
+          PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+          `${reason} Raise a start_review to-do card or choose an unrestricted review provider.`,
+          { backend, reviewBackend, threadId },
+        );
+      }
+      const agentAntigravityAccess = reviewBackend === "acp:antigravity" ? {
+        fullAccess: caller?.executionMode === "full-access" && caller.antigravityFullAccessConfirmed === true,
+      } : undefined;
       const origin = runMode === "claude-code-review" ? await this.host().readTurnCausalMessagingOrigin(request.context) : undefined;
       if (origin?.causalMessagingAmbiguous || ((origin?.kind === "messaging" || origin?.messaging) && !origin.causalMessagingSource)) {
         return threadOrchestrationFailure("forbidden", "Claude Code review could not preserve the requesting contact's permissions.");
       }
-      const [prepared, ancestry] = await Promise.all([
+      // Stamp reviewBackend whenever the agent explicitly picked a reviewer or
+      // model settings so startReviewWithTerminalEvidence does not persist
+      // one-off review overrides onto the parent thread's overlay store.
+      const hasExplicitReviewerSettings = Boolean(
+        requestedReviewBackend
+        || validatedModel.value.model
+        || validatedModel.value.reasoningEffort
+        || validatedModel.value.serviceTier
+        || validatedModel.value.fastMode !== undefined,
+      );
+      const includeReviewBackend =
+        runMode !== "claude-code-review" && (reviewBackendDiffers || hasExplicitReviewerSettings);
+      const [preparedResult, ancestry] = await Promise.all([
         this.prepareReviewRequest({
           backend,
           threadId,
           target,
           runMode,
+          ...(afterReview ? { afterReview } : {}),
           delivery: "inline",
           ...(origin?.causalMessagingSource ? { messagingSource: origin.causalMessagingSource } : {}),
-          ...(reviewBackendDiffers ? { reviewBackend } : {}),
+          ...(includeReviewBackend ? { reviewBackend } : {}),
+          ...(validatedModel.value.model ? { model: validatedModel.value.model } : {}),
+          ...(validatedModel.value.reasoningEffort ? { reasoningEffort: validatedModel.value.reasoningEffort } : {}),
+          ...(validatedModel.value.serviceTier ? { serviceTier: validatedModel.value.serviceTier } : {}),
+          ...(validatedModel.value.fastMode !== undefined ? { fastMode: validatedModel.value.fastMode } : {}),
           ...(cwd ? { cwd } : {}),
-        }),
+        }).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
         this.host().readDelegatedTurnAncestry(request.context),
       ]);
+      if (!preparedResult.ok) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          preparedResult.error instanceof Error ? preparedResult.error.message : String(preparedResult.error),
+        );
+      }
+      const prepared = preparedResult.value;
       const diff = await this.resolveAgentReviewDiff(prepared);
       // Resolution yields to other calls and terminal events. Check and claim
-      // together, before any new request can consume the same admission.
+      // together synchronously, before any new request can consume the same admission.
       const concurrent = checkAdmission();
       if (concurrent) return concurrent;
+      if (isAlreadyReviewed(prepared.target)) {
+        return this.agentReviewRefused("already_reviewed");
+      }
+      if (request.args.continuation && evaluateDesktopProviderAutomationPolicy({
+        provider: backend, callerOrigin: "automation",
+      }).decision === "require_human_dispatch") {
+        return threadOrchestrationFailure(
+          "forbidden",
+          `${providerAutomationDisplayName(backend)} requires manual dispatch on this thread. No review was scheduled. Retry without continuation and ask the operator to send the next instruction after review.`,
+        );
+      }
+      const operatorTurn = isOperatorTurn();
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({
-        ...turn, isOperatorTurn: isOperatorTurn(), diff,
+        ...turn, isOperatorTurn: operatorTurn, diff,
       });
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({
         agentRequestKey: requestKey,
+        continuation: request.args.continuation,
         agentAntigravityAccess,
         invokingTurnId,
         turnAttribution: ancestry,
@@ -2496,29 +3683,54 @@ export class ManagedReviewService {
           `PwrAgent stopped after ${AGENT_REVIEW_LIMIT} agent-requested reviews on this thread. Report the current review and CI status, then wait for the operator. Do not retry or schedule another review.`,
         );
       case "review_fix_turn":
-        return threadOrchestrationFailure(
-          "forbidden",
-          "PwrAgent does not schedule another review from a review-fix turn. Settle the open findings, report each outcome, and wait for the operator to decide whether to review again.",
-        );
+        return threadOrchestrationFailure("forbidden", REPAIR_REVIEW_REFUSAL);
+      case "after_repair":
+        return threadOrchestrationFailure("forbidden", AFTER_REPAIR_REVIEW_REFUSAL);
+      case "already_reviewed":
+        return threadOrchestrationFailure("forbidden", ALREADY_REVIEWED_REFUSAL);
     }
   }
 
   private scheduledAgentReviewResult(pending: PendingReviewStartRecord): PwrAgentThreadOrchestrationResponse {
-    const { reviewBackend, cwd, target } = pending.request;
+    const {
+      reviewBackend,
+      runMode,
+      afterReview,
+      model,
+      reasoningEffort,
+      serviceTier,
+      fastMode,
+      cwd,
+      target,
+    } = pending.request;
+    const providerDiffers = Boolean(reviewBackend && reviewBackend !== pending.backend);
+    const providerName = reviewBackend
+      ? (isAcpBackendId(reviewBackend) ? reviewBackend : BACKEND_LABELS[reviewBackend])
+      : undefined;
     return {
       ok: true,
       data: {
         backend: pending.backend,
         threadId: pending.threadId,
         pendingReviewId: pending.pendingReviewId,
+        ...(pending.continuation ? { continuation: pending.continuation } : {}),
         status: "scheduled",
         target,
+        ...(runMode ? { runMode } : {}),
+        ...(afterReview ? { afterReview } : {}),
+        ...(reviewBackend ? { reviewBackend } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(serviceTier ? { serviceTier } : {}),
+        ...(fastMode !== undefined ? { fastMode } : {}),
         ...(cwd ? { cwd } : {}),
         invokingTurnId: pending.invokingTurnId,
         createdAt: pending.createdAt,
-        message: reviewBackend && reviewBackend !== pending.backend
-          ? `Review scheduled to run on ${isAcpBackendId(reviewBackend) ? reviewBackend : BACKEND_LABELS[reviewBackend]}, because ${pending.backend} cannot run reviews. Stop work and let this turn complete; PwrAgent will start the review automatically.`
-          : "Review scheduled. Stop work and let this turn complete; PwrAgent will start the review automatically.",
+        message: pending.continuation
+          ? `Review scheduled${providerDiffers && providerName ? ` on ${providerName}` : ""}. End this turn. PwrAgent will resume this thread after the review and any requested Auto-fix succeed. Do not schedule a follow-up.`
+          : providerDiffers && providerName
+            ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`
+            : "Review scheduled. Stop work and let this turn complete; PwrAgent will start the review automatically.",
       } satisfies StartReviewToolResult,
     };
   }
@@ -2568,12 +3780,6 @@ export class ManagedReviewService {
    * which `docs/thread-history-persistence.md` requires.
    */
   async forwardManagedReviewActivity(event: AgentEvent): Promise<void> {
-    // Every emitted event reaches this method, including per-chunk streaming
-    // deltas on unrelated threads. Reviews are rare and short-lived, so settle
-    // the common case with a size check before touching the notification.
-    if (this.context.turnState.liveReviewRecords().size === 0) {
-      return;
-    }
     const method = event.notification.method;
     const isItemEnvelope =
       method === "item/started" || method === "item/completed";
@@ -2647,28 +3853,20 @@ export class ManagedReviewService {
     threadId: string,
     turnId: string,
   ): string | undefined {
-    const matches = (records: Iterable<ReviewSubAgentRecord>): string | undefined => {
-      for (const record of records) {
-        if (
-          record.mode !== "native"
-          || record.backend !== "codex"
-          || record.reviewThreadId !== record.parentThreadId
-          || record.reviewThreadId !== threadId
-          || record.turnId === turnId
-        ) {
-          continue;
-        }
-        const reviewTurnKey = buildActiveTurnModeKey(record.reviewThreadId, record.turnId);
-        if (this.context.turnState.reviewInterrupt(reviewTurnKey) === turnId) {
-          return record.turnId;
-        }
-      }
-      return undefined;
-    };
-    return (
-      matches(this.context.turnState.liveReviewRecords().values())
-      ?? matches(this.reviewSubAgentsByReviewTurn.values())
-    );
+    const roots = this.context.turnState.reviewRootsForInterrupt(threadId, turnId);
+    if (!roots.size) return undefined;
+    for (const record of this.context.turnState.liveReviewsForChild("codex", threadId)?.values() ?? []) {
+      if (record.mode === "native" && record.parentThreadId === threadId && roots.has(record.turnId)) return record.turnId;
+    }
+    // The live card may already have settled. Probe retained metadata only for
+    // mapped outer IDs, preserving history insertion order when mappings overlap.
+    let first: { record: ReviewSubAgentRecord; order: number } | undefined;
+    for (const root of roots) {
+      const entry = this.reviewSubAgentsByReviewTurn.get(buildReviewSubAgentKey("codex", threadId, root));
+      if (entry?.record.mode === "native" && entry.record.reviewThreadId === threadId && entry.record.parentThreadId === threadId
+        && (!first || entry.order < first.order)) first = entry;
+    }
+    return first?.record.turnId;
   }
 
   /**
@@ -2682,8 +3880,8 @@ export class ManagedReviewService {
   }): string | undefined {
     const reviewKey = buildReviewSubAgentKey(params.backend, params.threadId, params.turnId);
     const record =
-      this.context.turnState.liveReviewRecords().get(reviewKey)
-      ?? this.reviewSubAgentsByReviewTurn.get(reviewKey)
+      this.context.turnState.liveReviewsForChild(params.backend, params.threadId)?.get(params.turnId)
+      ?? this.historicalReviewForTurn(reviewKey)
       ?? this.findActiveReviewSubAgentForTerminal(params)?.record;
     return record?.turnId;
   }
@@ -2769,8 +3967,8 @@ export class ManagedReviewService {
     }
     const reviewKey = buildReviewSubAgentKey(event.backend, threadId, turnId);
     const record =
-      this.context.turnState.liveReviewRecords().get(reviewKey)
-      ?? this.reviewSubAgentsByReviewTurn.get(reviewKey)
+      this.context.turnState.liveReviewsForChild(event.backend, threadId)?.get(turnId)
+      ?? this.historicalReviewForTurn(reviewKey)
       ?? this.findActiveReviewSubAgentForTerminal({
         backend: event.backend,
         threadId,

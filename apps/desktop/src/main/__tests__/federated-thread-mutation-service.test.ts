@@ -253,6 +253,59 @@ describe("federated thread mutation service", () => {
       expect(backend.archiveThread).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "remote-thread",
+        acceptsRefusal: true,
+      });
+    });
+
+    it("forwards backgroundCleanup and reports cleanupPending on remote archive", async () => {
+      const { backend, handler } = peerOwning("idle");
+      backend.archiveThread.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "remote-thread",
+        archivedAt: 1,
+        cleanup: [],
+        cleanupPending: true,
+      } as never);
+
+      await expect(handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        archive: true,
+        backgroundCleanup: true,
+        dryRun: false,
+      })).resolves.toEqual({
+        instanceId: "pwr_owner",
+        instanceLabel: "Owner Mac",
+        cleanupPending: true,
+      });
+
+      expect(backend.archiveThread).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "remote-thread",
+        acceptsRefusal: true,
+        backgroundCleanup: true,
+      });
+    });
+
+    it("maps a peer busy refusal on remote archive to forbidden with framing", async () => {
+      const { backend, handler } = peerOwning("idle");
+      backend.archiveThread.mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "remote-thread",
+        archivedAt: 0,
+        cleanup: [],
+        refusal: "queued",
+      } as never);
+
+      await expect(handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        archive: true,
+        backgroundCleanup: true,
+        dryRun: false,
+      })).rejects.toMatchObject({
+        code: "forbidden",
+        message: expect.stringContaining("Thread codex:remote-thread on Owner Mac was not archived:"),
       });
     });
 
@@ -316,6 +369,60 @@ describe("federated thread mutation service", () => {
         code: "invalid_arguments",
         message: expect.stringContaining("Settings → Archived Threads"),
       });
+    });
+
+    it("pre-flight validates federated settled capability and active turn on dryRun and avoids partial lock on refusal", async () => {
+      // Missing setThreadSettledV1 must fail on dryRun without mutating.
+      const olderPeer = peerOwning("idle");
+      await expect(olderPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        settled: true,
+        dryRun: true,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("too old to settle"),
+      });
+
+      // Active peer thread must fail on dryRun when settled=true.
+      const busyPeer = peerOwning("active");
+      (busyPeer.backend as unknown as { setThreadSettledV1?: unknown }).setThreadSettledV1 = vi.fn(async () => ({
+        backend: "codex",
+        threadId: "remote-thread",
+        settled: true,
+      }));
+      await expect(busyPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        locked: true,
+        settled: true,
+        dryRun: true,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("running"),
+      });
+      expect(busyPeer.backend.setThreadLock).not.toHaveBeenCalled();
+
+      // Combined { locked: true, settled: true } refusal from peer must not apply lock.
+      const refusingPeer = peerOwning("idle");
+      const setThreadSettledV1 = vi.fn(async () => ({
+        backend: "codex",
+        threadId: "remote-thread",
+        refusal: "subthread-working",
+      }));
+      (refusingPeer.backend as unknown as { setThreadSettledV1?: unknown }).setThreadSettledV1 = setThreadSettledV1;
+      await expect(refusingPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        locked: true,
+        settled: true,
+        dryRun: false,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("subthread-working"),
+      });
+      expect(setThreadSettledV1).toHaveBeenCalledOnce();
+      expect(refusingPeer.backend.setThreadLock).not.toHaveBeenCalled();
     });
 
     it("pins and marks read on a peer that grants navigation alone", async () => {

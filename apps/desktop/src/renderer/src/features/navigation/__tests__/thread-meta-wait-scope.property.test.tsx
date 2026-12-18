@@ -90,5 +90,5 @@ it.each([20, 40])("budgets chip-content work for 20 unrelated broadcasts across 
   // A selected row's own freshness is necessary work, even with equal waits.
   await f.update([f.controller().waits[0]!.key]);
   expect(f.contentRenders.mock.calls.length).toBeGreaterThan(0);
-  expect(f.mounted.container.querySelectorAll(".thread-row__chip--todos.is-unread").length).toBe(count - 1);
+  expect(f.mounted.container.querySelectorAll(".thread-row__chip--question.is-unread").length).toBe(count - 1);
 });

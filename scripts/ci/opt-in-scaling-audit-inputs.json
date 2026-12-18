@@ -1,0 +1,7 @@
+[
+  "scripts/scaling-audit/navigation-fixture.ts",
+  "scripts/scaling-audit/probes/directory-lifecycle.ts",
+  "scripts/scaling-audit/report.py",
+  "scripts/scaling-audit/run.py",
+  "scripts/scaling-audit/workspace.mts"
+]

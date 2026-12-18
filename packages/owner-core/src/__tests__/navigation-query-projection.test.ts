@@ -63,6 +63,26 @@ function request(
 }
 
 describe("navigation query projection", () => {
+  it("answers input-request badges without reading deferred PR statuses", () => {
+    let statusReads = 0;
+    const attached = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+      url: "https://github.com/fixture/project/pull/1", get state(): "merged" { statusReads++; return "merged"; } };
+    const index = { ...snapshot([thread("a", { prs: [attached] }), thread("b", { prs: [attached] })]),
+      inputRequestThreadKeys: new Set(["codex:a"]) };
+    const page = projectNavigationQuery({ index, request: request({ kind: "lens", lens: "inbox" }), deferPullRequests: true });
+    expect(page.entries.filter(({ row }) => row.needsInput).map(({ row }) => row.id)).toEqual(["a"]);
+    expect(statusReads).toBe(0);
+  });
+
+  it("carries the owner's context reading through a compact row and its revision", () => {
+    const project = (totalTokens: number) => projectNavigationQuery({
+      index: snapshot([thread("root", { contextWindow: { totalTokens, modelContextWindow: 1_000 } })]),
+      request: request({ kind: "exact", identities: [{ backend: "codex", threadId: "root" }] }),
+    }).entries[0]!.row;
+    expect(project(250).contextWindow).toEqual({ totalTokens: 250, modelContextWindow: 1_000 });
+    expect(project(250).rowRevision).not.toBe(project(500).rowRevision);
+  });
+
   it("certifies raw PR keys only for locally owned viewer rows and never exposes them in owner pages", () => {
     const requestFor = (inventory: "owner" | "viewer", ownerInstanceId?: string) => ({ ...request({
       kind: "exact", identities: [{ backend: "codex", threadId: "root", ownerInstanceId }],
@@ -156,7 +176,7 @@ describe("navigation query projection", () => {
       threads, workspaceRoots: [root], overlayByThreadKey: {}, previousKnownThreadKeys: [],
     });
     const geometry = projectNavigationQuery({ index, request: request({ kind: "star-map-geometry" }) });
-    expect(geometry.directories).toMatchObject([{ key, kind: "workspace", label: "Workspaces", counts: { total: 2 } }]);
+    expect(geometry.directories).toMatchObject([{ key, kind: "workspace", label: "Scratch", counts: { total: 2 } }]);
     const cards = projectNavigationQuery({ index, request: request({ kind: "star-map", projectKey: key, filters: {} }) });
     expect(cards.entries.map(({ row }) => row.id).sort()).toEqual(["a1b2c3", "d4e5f6"]);
   });
@@ -624,7 +644,7 @@ it.each([true, false])("nests a handoff from a local creator whose parent is on 
   // A peer's thread handed off to a local Claude thread, which the operator
   // pinned. That thread then handed off a grouped sub-thread. The created
   // thread must stay with its creator, never fall out as an unpinned root
-  // under a collapsed Directory threads.
+  // under a collapsed Unpinned section.
   const overlays: Record<string, ThreadOverlayState> = {
     "claude:creator": { backend: "claude", threadId: "creator", executionMode: "auto", extraLinkedDirectories: [],
       pinnedRank: "-79872", parentThreadId: "peer-root", parentThreadBackend: "codex", parentThreadInstanceId: "peer" },

@@ -3,113 +3,21 @@ import type { FederationRemoteTarget } from "./federation";
 import { isAcpBackendId } from "./navigation";
 import { forgeRuleRepositoryMatchKey, normalizeForgeRuleRepository } from "./forge-agent-tools";
 import {
+  GITHUB_MCP_PUBLIC_HOST,
   describeGithubMcpAccount,
   githubMcpAccountHeadline,
   githubMcpAccountUsable,
+  githubMcpDeployment,
+  githubMcpDeploymentLabel,
+  githubMcpHost,
   type GithubMcpAccountCheck,
+  type GithubMcpServerLocation,
   type GithubMcpSettings,
   type GithubMcpSettingsInput,
 } from "../github-mcp";
 
 export const PWRSNAP_MCP_CONNECTION_ID = "pwrsnap" as const;
 export const PWRGIT_MCP_CONNECTION_ID = "pwrgit" as const;
-// The colon cannot appear in a stored custom ID. Keep legacy `sandboxer`
-// connections, credentials, and thread selections on their original identity.
-export const SANDBOXER_MCP_CONNECTION_ID = "builtin:sandboxer" as const;
-
-// Docker also installs an unrelated `sbx`. Never resolve this name on PATH.
-export const SANDBOXER_CLI_PATH = "/usr/local/bin/sbx";
-export const SANDBOXER_MCP_ARGS = ["mcp", "--type", "small", "--ttl", "1800"] as const;
-/** Exactly what the gateway launches; Settings shows this line verbatim. */
-export const SANDBOXER_MCP_LAUNCH_ARGS = [...SANDBOXER_MCP_ARGS, "--no-update"] as const;
-// `onboard` signs in an existing account or creates one, then asks only for
-// what the account still lacks (the plan checkout). `login` only signs in, so
-// a new account would reach "Signed in" and still fail its first create.
-export const SANDBOXER_SETUP_COMMAND = `${SANDBOXER_CLI_PATH} onboard`;
-
-/** Hosted OAuth or the optional existing local CLI login. */
-export type SandboxerTransport = "hosted" | "local_cli";
-
-export function isSandboxerTransport(value: unknown): value is SandboxerTransport {
-  return value === "hosted" || value === "local_cli";
-}
-
-export const SANDBOXER_MCP_URL = "https://sandboxer.com/mcp";
-
-export type SetSandboxerTransportRequest = { transport: SandboxerTransport };
-
-/** Remote compute today; a remote PwrAgent runtime is reserved for later work. */
-export type SandboxerRole = "compute" | "remote_agent";
-/**
- * What `sbx status --json` says about this machine's Sandboxer setup.
- *
- * Signed in is not ready: an account without a plan, with a card that can't
- * be charged, or with no machine time left signs in fine and then fails its
- * first create. Those states come from the status's `plan.canStart`.
- */
-export type SandboxerCliState =
-  | "signed_in"
-  | "not_signed_in"
-  | "no_plan"
-  | "billing_issue"
-  | "out_of_credit"
-  | "cannot_start"
-  | "cli_missing"
-  | "unavailable";
-
-/** Signed in, but Sandboxer will not start a machine for this account. */
-export function isSandboxerAccountLimited(state: SandboxerCliState | undefined): boolean {
-  return state === "no_plan"
-    || state === "billing_issue"
-    || state === "out_of_credit"
-    || state === "cannot_start";
-}
-
-/**
- * The account the local CLI login bills. Shown in Settings only; federation
- * strips it, and no agent tool returns it.
- */
-export type SandboxerAccountSummary = {
-  email?: string;
-  /** The plan's monthly price, as the CLI reports it. */
-  planDollars?: number;
-  creditBalanceHours?: number;
-};
-
-/** Sandboxer pages Settings can open. Main maps each to a fixed URL. */
-export const SANDBOXER_LINK_TARGETS = [
-  "home",
-  "pricing",
-  "quickstart",
-  "docs_mcp",
-  "docs_machines",
-  "docs_billing",
-  "dashboard",
-] as const;
-
-export type SandboxerLinkTarget = (typeof SANDBOXER_LINK_TARGETS)[number];
-
-export function isSandboxerLinkTarget(value: unknown): value is SandboxerLinkTarget {
-  return SANDBOXER_LINK_TARGETS.some((target) => target === value);
-}
-
-export const SANDBOXER_ORIGIN = "https://sandboxer.com";
-
-/**
- * Every fixed Sandboxer page, for main's link handler and the launchpad
- * tile. The local dashboard link comes from the CLI.
- */
-export const SANDBOXER_LINKS: Readonly<Record<Exclude<SandboxerLinkTarget, "dashboard">, string>> = {
-  home: `${SANDBOXER_ORIGIN}/`,
-  pricing: `${SANDBOXER_ORIGIN}/pricing`,
-  quickstart: `${SANDBOXER_ORIGIN}/docs/quickstart`,
-  docs_mcp: `${SANDBOXER_ORIGIN}/docs/mcp`,
-  docs_machines: `${SANDBOXER_ORIGIN}/docs/machines`,
-  docs_billing: `${SANDBOXER_ORIGIN}/docs/billing`,
-};
-
-export type OpenSandboxerLinkRequest = { target: SandboxerLinkTarget };
-export type OpenSandboxerLinkResponse = { opened: boolean; error?: string };
 
 /**
  * Boat (boat.dev) rents Ubuntu VMs by the second. It has no MCP server for
@@ -392,11 +300,11 @@ export function boatSandboxStartAvailability(
   if (connection.state === "reauthorization_required") {
     return {
       canStart: false, reason: "key_needs_sign_in",
-      detail: connection.detail ?? "The operator signs in to Boat again in Settings → Plugins.",
+      detail: connection.detail ?? "The operator signs in to Boat again in Settings → Plugins & MCPs.",
     };
   }
   if (!connection.configured || connection.state === "disconnected") {
-    return { canStart: false, reason: "not_connected", detail: "Boat is not connected. The operator connects it in Settings → Plugins." };
+    return { canStart: false, reason: "not_connected", detail: "Boat is not connected. The operator connects it in Settings → Plugins & MCPs." };
   }
   if (account?.canStart === false) {
     return { canStart: false, reason: account.startBlock ?? "other", ...counts, detail: describeBoatStartBlock(account) };
@@ -516,7 +424,6 @@ export type OpenBoatLinkResponse = { opened: boolean; error?: string };
 export const MCP_CONNECTION_IDS = [
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
 ] as const;
 /**
@@ -533,14 +440,14 @@ export type BuiltInMcpConnectionId = (typeof MCP_CONNECTION_IDS)[number];
  * is nothing to sign in to, and any secrets it needs travel as environment
  * variables PwrAgent stores encrypted.
  */
-export type McpConnectionAuthMode = "oauth" | "local_cli" | "none" | "api_key";
+export type McpConnectionAuthMode = "oauth" | "none" | "api_key";
 
 /**
  * `stdio` is an operator-configured local command (an MCP stdio server).
  * `github` is GitHub's MCP server, signed in with the GitHub CLI or a token.
  * `boat` is PwrAgent's own server for Boat's API, signed in with an API key.
  */
-export type McpConnectionKind = "remote" | "pwrsnap" | "pwrgit" | "sandboxer" | "stdio" | "github" | "boat";
+export type McpConnectionKind = "remote" | "pwrsnap" | "pwrgit" | "stdio" | "github" | "boat";
 
 /** One environment variable a local command server receives. */
 export type McpStdioEnvironmentEntry = {
@@ -600,14 +507,114 @@ export const MCP_STDIO_LIMITS = {
   commandLength: 4_096,
 } as const;
 
+/** RFC 9110 HTTP token header name. Rejects prototype keys and control characters. */
+export const MCP_HTTP_HEADER_NAME_PATTERN = /^(?!__proto__$)(?!constructor$)(?!prototype$)[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+
+export const MCP_HTTP_HEADER_LIMITS = {
+  headers: 64,
+  nameLength: 128,
+  valueLength: 16_384,
+} as const;
+
+/**
+ * Hop-by-hop and MCP transport headers that a user-configured static header
+ * must never override.
+ */
+export const MCP_FORBIDDEN_HTTP_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-length",
+  "mcp-session-id",
+  "mcp-protocol-version",
+]);
+
+export function isValidMcpHttpHeaderName(name: string): boolean {
+  const trimmed = name.trim();
+  return MCP_HTTP_HEADER_NAME_PATTERN.test(trimmed)
+    && !MCP_FORBIDDEN_HTTP_HEADER_NAMES.has(trimmed.toLowerCase());
+}
+
+/**
+ * One HTTP header on a remote MCP server, as stored in config and returned
+ * over IPC. Secret values stay in encrypted storage and are never included
+ * here; `value` is present only when `secret` is false.
+ */
+export type McpHttpHeaderEntry = {
+  name: string;
+  secret: boolean;
+  value?: string;
+};
+
+/** One HTTP header submitted from Settings or Agent Import. */
+export type McpHttpHeaderInput = {
+  name: string;
+  secret: boolean;
+  /**
+   * For a secret that already has a stored value, omitting this keeps the
+   * stored one so edits never read secret values back to the renderer.
+   */
+  value?: string;
+};
+
+/**
+ * A pre-registered OAuth client for remote MCP servers that do not support
+ * Dynamic Client Registration (such as Google MCP endpoints or enterprise IdPs).
+ * The client secret itself lives in encrypted storage and never crosses IPC.
+ */
+export type McpOAuthClientConfig = {
+  clientId: string;
+  /** True when a client secret is stored in encrypted storage. */
+  hasClientSecret?: boolean;
+  /** Optional pinned authorization server issuer URL. */
+  issuer?: string;
+  /** Optional pinned token endpoint URL. */
+  tokenEndpoint?: string;
+};
+
+/** Pre-registered OAuth client submitted from Settings. */
+export type McpOAuthClientInput = {
+  clientId: string;
+  /** Omit on edit to keep the stored secret; empty string clears it. */
+  clientSecret?: string;
+  issuer?: string;
+  tokenEndpoint?: string;
+};
+
+/**
+ * An in-flight OAuth browser authorization attempt. Lets Settings offer
+ * "Open sign-in page", "Copy link", and manual paste-back callback completion
+ * when the browser runs on a different machine than the broker (Outpost / SSH).
+ */
+export type McpPendingAuthorization = {
+  authorizationUrl: string;
+  redirectUrl: string;
+  startedAt: number;
+};
+
+/**
+ * True when an HTTP header value is a pure `${NAME}`, `${NAME:-default}`, or
+ * `${env:NAME}` reference (optionally preceded by an auth scheme such as
+ * `Bearer `). Such values carry no literal secret and are expanded on the
+ * owning host from process / login-shell environment variables.
+ */
+export function isMcpHeaderEnvReference(value: string): boolean {
+  return /^(?:(?:Bearer|Token|Basic|ApiKey)\s+)?\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$/i.test(value.trim());
+}
+
 export type McpConnectionRecord = {
+  /** Explicit operator consent to open browser OAuth for this remote endpoint. */
+  autoReauthorize?: boolean;
   id: McpConnectionId;
   displayName: string;
   serverUrl: string;
   authMode: McpConnectionAuthMode;
   kind: McpConnectionKind;
-  /** Only Sandboxer uses this domain role. remote_agent is not implemented. */
-  sandboxerRole?: SandboxerRole;
   /**
    * The launch of a `stdio` connection. Absent for every other kind, and also
    * absent on a federation peer's copy: the command, its folder and its
@@ -619,6 +626,17 @@ export type McpConnectionRecord = {
    * every other kind. A federation peer's copy has no local `command`.
    */
   github?: GithubMcpSettings;
+  /**
+   * Custom HTTP headers sent by PwrAgent's gateway to a remote HTTP server.
+   * Secret values stay in encrypted storage and are never returned here;
+   * stripped from federation peers.
+   */
+  headers?: McpHttpHeaderEntry[];
+  /**
+   * Optional pre-registered OAuth client for remote OAuth servers that do not
+   * support Dynamic Client Registration. Stripped from federation peers.
+   */
+  oauthClient?: McpOAuthClientConfig;
   enabled: boolean;
   /**
    * Whether a new thread starts with this connection already selected.
@@ -658,15 +676,6 @@ export type McpConnectionRecord = {
    * absent reads as none.
    */
   projectToolApprovals?: McpConnectionProjectToolApproval[];
-  /**
-   * Only the Sandboxer connection uses this. When true, PwrAgent stops or
-   * deletes the sandboxes a thread created through this connection once
-   * every PR attached to that thread has merged or closed.
-   *
-   * Optional because an owner broker from an older build answers without it;
-   * absent reads as `true`.
-   */
-  sandboxerCleanupOnPrClose?: boolean;
   /** Only the Boat connection has these. Absent reads as the defaults. */
   boatPolicy?: BoatSandboxPolicy;
   /** Boat's own cleanup switch; absent reads as `true`. */
@@ -758,7 +767,7 @@ export function buildMcpProjectToolApprovalOffer(input: {
   return {
     label: `Allow all ${input.serverLabel} tools in ${input.projectLabel}`,
     description: `Every thread in ${input.projectLabel} can call any ${input.serverLabel} tool without asking. `
-      + "Change it in Settings → Plugins.",
+      + "Change it in Settings → Plugins & MCPs.",
   };
 }
 
@@ -812,9 +821,7 @@ export type McpConnectionRuntimeState =
 
 export type McpConnectionStatus = McpConnectionRecord & {
   state: McpConnectionRuntimeState;
-  sandboxerCliState?: SandboxerCliState;
-  sandboxerAccount?: SandboxerAccountSummary;
-  /** The Boat account behind the stored key. Settings only, as above. */
+  /** The Boat account behind the stored key. Settings only; federation strips it. */
   boatAccount?: BoatAccountSummary;
   /** Boat only: its CLI is installed here, so browser sign-in can run. */
   boatCliAvailable?: boolean;
@@ -822,10 +829,15 @@ export type McpConnectionStatus = McpConnectionRecord & {
   boatSignIn?: BoatSignInProgress;
   /**
    * A `github` connection's account as last checked: its state, login and
-   * scopes. Shown in Settings only; federation strips it, as it does the
-   * Sandboxer account.
+   * scopes. Shown in Settings only; federation strips it.
    */
   githubAccount?: GithubMcpAccountCheck;
+  /**
+   * Blocking server-side setup problem on a `github` connection:
+   * - `needs_local_server`: config asks for `server = "hosted"` on an Enterprise Server host.
+   * - `server_missing`: `server = "local"` but the configured `github-mcp-server` binary is missing.
+   */
+  githubSetupProblem?: "server_missing" | "needs_local_server";
   configured: boolean;
   detail?: string;
   /**
@@ -834,10 +846,32 @@ export type McpConnectionStatus = McpConnectionRecord & {
    * and are excluded; this count says nothing about a particular thread.
    */
   localProcesses?: number;
+  /**
+   * Server-advertised icon (`serverInfo.icons`) or safe same-origin/domain
+   * favicon, encoded server-side as a capped `data:image/...` URL so renderers
+   * never fetch arbitrary hosts.
+   */
+  iconDataUrl?: string;
+  /**
+   * In-flight OAuth sign-in URL and redirect target so Settings can offer
+   * Copy link and manual paste-back callback completion. Stripped from peers.
+   */
+  pendingAuthorization?: McpPendingAuthorization;
   /** In-memory live catalog health, independent of stored authorization. */
   discovery?: {
     state: "untested" | "ready" | "failed";
+    /** True when the last discovery or startup failure was an auth/sign-in error. */
+    authFailed?: boolean;
     lastSuccessAt?: number;
+    /**
+     * Bumped whenever the owner drops what it knew about this connection's
+     * catalog for a real reason: a sign-in or reauthorization, a disconnect,
+     * an address or header change, or the server's own list_changed. Compare
+     * it for change only; its value means nothing across owners or restarts.
+     * A Settings row re-reads tools and access when it moves, whichever
+     * window or agent caused the change. Absent from an older owner.
+     */
+    revision?: number;
     lastFailure?: {
       at: number;
       message: string;
@@ -851,19 +885,21 @@ export type McpConnectionStatus = McpConnectionRecord & {
 };
 
 /**
- * A connection list for a federation peer. The account a local CLI login
- * bills (its email and balance) stays on the machine that holds the login.
+ * A connection list for a federation peer. Local-machine account details,
+ * command launches, custom headers, and pending OAuth state stay on the owner.
  */
 export function mcpConnectionsForPeer(connections: McpConnectionStatus[]): McpConnectionStatus[] {
   // A local command's executable path, folder and variables describe the
   // owner's machine; a peer only ever needs the name and the switch.
   return connections.map(({
-    sandboxerAccount: _account,
     boatAccount: _boatAccount,
     boatCliAvailable: _boatCliAvailable,
     boatSignIn: _boatSignIn,
     githubAccount: _githubAccount,
     stdio: _stdio,
+    headers: _headers,
+    oauthClient: _oauthClient,
+    pendingAuthorization: _pendingAuthorization,
     ...connection
   }) => {
     if (connection.github?.command) {
@@ -879,12 +915,6 @@ export function mcpConnectionsForPeer(connections: McpConnectionStatus[]): McpCo
 
 export type ListMcpConnectionsRequest = {
   federationTarget?: FederationRemoteTarget;
-  /**
-   * Accept a cached Sandboxer status only this recent, in milliseconds.
-   * Absent uses the ordinary cache. An owner broker from an older build
-   * ignores it.
-   */
-  sandboxerStatusMaxAgeMs?: number;
 };
 
 export type ListMcpConnectionsResponse = {
@@ -902,10 +932,9 @@ export type ListMcpConnectionsResponse = {
 
 /**
  * Pushed to this instance's windows when a connection's status may have
- * changed: a setting, a sign-in, a removal, or a Sandboxer CLI answer that
- * differs from the last one. Carries ids only; re-read the list for status.
- * A change made from another PwrAgent instance on the same profile is not
- * announced here, so status reads still happen on window focus.
+ * changed: a setting, a sign-in, or a removal. Carries ids only; re-read the
+ * list for status. A change made from another PwrAgent instance on the same
+ * profile is not announced here, so status reads still happen on window focus.
  */
 export type McpConnectionsChangedEvent = {
   connectionIds: McpConnectionId[];
@@ -919,10 +948,23 @@ export type McpConnectionsChangedEvent = {
 export type CreateMcpConnectionRequest = {
   displayName: string;
   serverUrl?: string;
+  /** Remote HTTP auth mode: `"oauth"` (default) or `"none"` (static headers / open). */
+  authMode?: "oauth" | "none";
+  /** Optional static / secret / `${ENV_VAR}` HTTP headers for remote HTTP connections. */
+  headers?: McpHttpHeaderInput[];
+  /** Optional pre-registered OAuth client for non-DCR remote OAuth servers. */
+  oauthClient?: McpOAuthClientInput;
   /** IPC only; encrypted on the owning instance and never returned. */
   ipcBearerToken?: string;
   stdio?: McpStdioLaunchInput;
   github?: GithubMcpSettingsInput;
+  /**
+   * Whether new threads start with the connection on. Absent means yes: a
+   * server someone adds in Settings is meant to be used. An agent's
+   * `manage_mcp_connections` create passes `false`, so a server an agent
+   * registered never joins every new thread on its own.
+   */
+  selectForNewThreads?: boolean;
 };
 
 export type CreateMcpConnectionResponse = {
@@ -931,10 +973,43 @@ export type CreateMcpConnectionResponse = {
 
 export type AuthorizeMcpConnectionRequest = {
   connectionId: McpConnectionId;
+  /**
+   * When false, prepares the OAuth attempt and returns `pendingAuthorization`
+   * without trying to open a local browser (useful for remote/headless hosts).
+   */
+  openBrowser?: boolean;
 };
 
 export type AuthorizeMcpConnectionResponse = {
   connection: McpConnectionStatus;
+};
+
+/**
+ * Complete an in-flight OAuth authorization by pasting the final browser
+ * callback URL (e.g. `http://127.0.0.1:<port>/oauth/callback?code=...&state=...`).
+ * Works alongside the automatic loopback listener for headless / remote hosts.
+ */
+export type SubmitMcpAuthorizationCallbackRequest = {
+  connectionId: McpConnectionId;
+  callbackUrl: string;
+};
+
+export type SubmitMcpAuthorizationCallbackResponse = {
+  connection: McpConnectionStatus;
+};
+
+/**
+ * Resolve cached or fetched favicons for remote HTTP MCP connections.
+ * Called on demand by Settings views so background listing never initiates
+ * unsolicited outbound icon requests.
+ */
+export type ResolveMcpConnectionIconsRequest = {
+  connectionIds?: McpConnectionId[];
+};
+
+export type ResolveMcpConnectionIconsResponse = {
+  /** Map of connectionId to safe `data:image/...` URL. */
+  icons: Record<string, string>;
 };
 
 /**
@@ -972,11 +1047,6 @@ export type SetMcpConnectionEnabledRequest = {
 export type SetMcpConnectionSelectForNewThreadsRequest = {
   connectionId: McpConnectionId;
   selectForNewThreads: boolean;
-};
-
-/** See `McpConnectionRecord.sandboxerCleanupOnPrClose`. */
-export type SetSandboxerCleanupOnPrCloseRequest = {
-  enabled: boolean;
 };
 
 /** See `McpConnectionRecord.linearPasteImages`. */
@@ -1053,13 +1123,33 @@ export function mcpConnectionIdsForNewThread(
     .map((connection) => connection.id);
 }
 
-export function canSeedNewThreadMcpConnection(
-  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state">,
+/**
+ * How long a discovery/startup auth failure gates automatic bridge retries and
+ * new-thread seeding before retrying, so external CLI logins (`gh auth login`,
+ * env/token updates) recover without an app restart.
+ */
+export const MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS = 30 * 60_000;
+
+export function isActiveDiscoveryAuthFailure(
+  discovery: McpConnectionStatus["discovery"] | undefined,
+  nowMs = Date.now(),
 ): boolean {
-  return connection.enabled
-    && connection.configured
+  if (discovery?.state !== "failed" || discovery.authFailed !== true) return false;
+  const failedAt = discovery.lastFailure?.at;
+  if (typeof failedAt !== "number" || !Number.isFinite(failedAt)) return true;
+  return nowMs - failedAt < MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS;
+}
+
+export function canSeedNewThreadMcpConnection(
+  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize" | "discovery">,
+  nowMs = Date.now(),
+): boolean {
+  return connection.enabled && (connection.autoReauthorize === true || (
+    connection.configured
     && connection.state !== "disconnected"
-    && connection.state !== "reauthorization_required";
+    && connection.state !== "reauthorization_required"
+    && !isActiveDiscoveryAuthFailure(connection.discovery, nowMs)
+  ));
 }
 
 /**
@@ -1094,7 +1184,61 @@ export type RemoveMcpConnectionRequest = {
 export type ListMcpConnectionToolsRequest = {
   connectionId: McpConnectionId;
   refresh?: boolean;
+  /**
+   * The operator asked, from Settings, to check what the signed-in account
+   * can reach. Implies `refresh`. It lets the gateway call the server's
+   * access report even when this connection's Tool approval would otherwise
+   * ask first. It never reaches a tool that is not a read-only access report.
+   */
+  readAccess?: boolean;
 };
+
+/** Permissions the server granted the signed-in account in one workspace. */
+export type McpConnectionAccessWorkspace = {
+  /** The server's own identifier for the workspace. */
+  id: string;
+  name: string;
+  role?: string;
+  /**
+   * The server marked this workspace as its operator or platform workspace.
+   * Only an explicit `platform: true` from the server sets it.
+   */
+  platform?: true;
+  /** Only an explicit `production: true` from the server sets it. */
+  production?: true;
+  /** Permission names, exactly as the server reported them. */
+  permissions: string[];
+};
+
+/**
+ * What the signed-in account can reach, read from the server's own report.
+ *
+ * Nothing here is inferred from advertised scopes, tool names, or tool
+ * counts. A server without a recognised read-only report has no `access`
+ * at all, and Settings shows only its tools and sign-in state.
+ */
+export type McpConnectionAccess =
+  | {
+    state: "reported";
+    /** The tool that reported it, such as `list_workspaces`. */
+    source: string;
+    workspaces: McpConnectionAccessWorkspace[];
+  }
+  | {
+    /**
+     * The server offers a report, but this connection's Tool approval asks
+     * before calling it, or the connection is off. The operator can check it
+     * from Settings.
+     */
+    state: "needs_confirmation";
+    source: string;
+  }
+  | {
+    /** The report could not be read, or did not have the expected shape. */
+    state: "failed";
+    source: string;
+    message: string;
+  };
 
 export type ListMcpConnectionToolsResponse = {
   connectionId: McpConnectionId;
@@ -1107,6 +1251,14 @@ export type ListMcpConnectionToolsResponse = {
   skillCount?: number;
   /** When the gateway read this list from the server, in epoch ms. */
   fetchedAt: number;
+  /**
+   * The server's own name for itself (`serverInfo.title`, else `name`),
+   * cleaned the way a new connection's suggested name is. Absent when the
+   * server sent nothing usable, and from an older owner broker.
+   */
+  serverName?: string;
+  /** Absent when the server offers no recognised access report. */
+  access?: McpConnectionAccess;
 };
 
 export type MutateMcpConnectionResponse = {
@@ -1135,7 +1287,6 @@ export function isBuiltInMcpConnectionId(
 export const MCP_CONNECTION_DISPLAY_NAMES: Record<BuiltInMcpConnectionId, string> = {
   [PWRSNAP_MCP_CONNECTION_ID]: "PwrSnap",
   [PWRGIT_MCP_CONNECTION_ID]: "PwrGit",
-  [SANDBOXER_MCP_CONNECTION_ID]: "Sandboxer",
   [BOAT_MCP_CONNECTION_ID]: "Boat",
 };
 
@@ -1278,11 +1429,11 @@ export function canIsolateMcpProviderServers(
   return backend === "codex";
 }
 
-/** A built-in connection reached through a local application or CLI. */
+/** A built-in connection reached through a local PwrSuite application. */
 export function isLocalMcpConnectionKind(kind: McpConnectionKind): boolean {
   // Not `github`: its account lives in the GitHub CLI or a stored token,
   // not in a local PwrSuite app.
-  return kind === "pwrsnap" || kind === "pwrgit" || kind === "sandboxer";
+  return kind === "pwrsnap" || kind === "pwrgit";
 }
 
 /**
@@ -1340,14 +1491,6 @@ export type ResolveMcpConnectionSetupInput = {
   localAvailability?: McpConnectionAvailability;
 };
 
-// Signed in, but every create would fail. The chip names the reason.
-const SANDBOXER_ACCOUNT_HEADLINES: Partial<Record<SandboxerCliState, string>> = {
-  no_plan: "No plan",
-  billing_issue: "Billing issue",
-  out_of_credit: "Out of credit",
-  cannot_start: "Can't start",
-};
-
 export function resolveMcpConnectionSetup(
   input: ResolveMcpConnectionSetupInput,
 ): McpConnectionSetupSummary {
@@ -1364,8 +1507,9 @@ export function resolveMcpConnectionSetup(
     headline,
     detail,
     tone,
-    offersAvailabilitySwitch: configured,
-    threadSelectable: state === "ready",
+    offersAvailabilitySwitch: configured || connection.autoReauthorize === true,
+    threadSelectable: state === "ready" || (connection.autoReauthorize === true && connection.enabled
+      && (state === "login_required" || state === "not_authorized")),
   });
 
   // The gateway outranks everything: while it is off, authorizing a
@@ -1378,31 +1522,6 @@ export function resolveMcpConnectionSetup(
       "No thread can reach this while the managed gateway is off. Credentials stay stored.",
       "idle",
     );
-  }
-
-  if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-    const detail = connection.detail ?? "Check Sandboxer with /usr/local/bin/sbx status.";
-    if (connection.sandboxerCliState === "cli_missing") {
-      return build("app_not_installed", "CLI missing", detail, "idle");
-    }
-    if (connection.sandboxerCliState === "unavailable") {
-      return build("unavailable", "Unavailable", detail, "err");
-    }
-    const account = SANDBOXER_ACCOUNT_HEADLINES[connection.sandboxerCliState ?? "signed_in"];
-    // No plan means no sandbox exists yet, so threads are not offered it.
-    if (account && !configured) return build("login_required", account, detail, "warn");
-    if (!configured) return build("login_required", "Not signed in", detail, "warn");
-    // A billing problem stops new machines, not running ones. Threads keep
-    // reaching it so the agent can still list and stop what is running.
-    if (account) {
-      return build(connection.enabled ? "ready" : "parked", account, detail, "warn");
-    }
-    // A sandbox outlives its thread, so the ready line says who stops it.
-    const billing =
-      "Sandboxes bill per second while they run. Closing the thread does not stop one; auto-stop or the agent does.";
-    return connection.enabled
-      ? build("ready", "Signed in", `Turn Sandboxer on in a thread's MCP access. ${billing}`, "ok")
-      : build("parked", "Parked", `Turn on Offer to threads, then turn Sandboxer on in a thread's MCP access. ${billing}`, "warn");
   }
 
   if (connection.kind === "boat") {
@@ -1430,8 +1549,19 @@ export function resolveMcpConnectionSetup(
       );
     }
     return connection.enabled
-      ? build("ready", "Connected", `Turn Boat on in a thread's MCP access. ${billing}`, "ok")
-      : build("parked", "Parked", `Turn on Offer to threads, then turn Boat on in a thread's MCP access. ${billing}`, "warn");
+      ? build(
+        "ready",
+        "Connected",
+        // A kept key Boat no longer lets create sandboxes is still
+        // configured, but new threads skip it until someone signs in again.
+        !connection.selectForNewThreads
+          ? `Off in new threads. Turn Boat on in a thread's MCP access. ${billing}`
+          : canSeedNewThreadMcpConnection(connection)
+            ? `On in every new thread. Turn it off for one thread under MCP access. ${billing}`
+            : `${NEW_THREADS_SKIP_UNTIL_SIGNED_IN} ${billing}`,
+        "ok",
+      )
+      : build("parked", "Disabled", `Enable Boat, then turn it on in a thread's MCP access. ${billing}`, "warn");
   }
 
   if (
@@ -1463,36 +1593,57 @@ export function resolveMcpConnectionSetup(
     if (!connection.enabled) {
       return build(
         "parked",
-        "Parked",
-        "Kept, but no thread can start it until you offer it to threads again.",
+        "Disabled",
+        "Kept, but no thread can start it until you enable it again.",
         "warn",
       );
     }
     return build(
       "ready",
       "Ready",
-      connection.selectForNewThreads
-        ? "Starts on this computer for each thread that turns it on, and every new thread starts with it on."
-        : "Starts on this computer for each thread that turns it on.",
+      !connection.selectForNewThreads
+        ? "Off in new threads. Starts on this computer for each thread that turns it on."
+        : canSeedNewThreadMcpConnection(connection)
+          ? "On in every new thread, and starts on this computer for each thread that uses it."
+          : NEW_THREADS_SKIP_UNTIL_SIGNED_IN,
       "ok",
     );
   }
 
   if (connection.kind === "github") {
     const account = connection.githubAccount;
+    const host = githubMcpHost(connection.github);
+    if (connection.githubSetupProblem === "needs_local_server") {
+      return build(
+        "login_required",
+        "Needs a local server",
+        connection.detail ?? `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        "err",
+      );
+    }
+    if (connection.githubSetupProblem === "server_missing") {
+      return build(
+        "login_required",
+        "Server missing",
+        connection.detail ?? (githubMcpDeployment(host) === "server"
+          ? "github-mcp-server isn't installed on this computer. Enterprise Server needs it. Install it, or Edit to point at your copy."
+          : "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy."),
+        "err",
+      );
+    }
     if (!configured) {
       return build(
         "login_required",
         account ? githubMcpAccountHeadline(account) : "Not signed in",
-        connection.detail ?? (account ? describeGithubMcpAccount(account) : "Check this connection's GitHub account."),
+        connection.detail ?? (account ? describeGithubMcpAccount(account, host) : "Check this connection's GitHub account."),
         "warn",
       );
     }
     if (!connection.enabled) {
       return build(
         "parked",
-        "Parked",
-        "Kept, but no thread can reach it until you offer it to threads again.",
+        "Disabled",
+        "Kept, but no thread can reach it until you enable it again.",
         "warn",
       );
     }
@@ -1521,11 +1672,16 @@ export function resolveMcpConnectionSetup(
     );
   }
 
+  if (connection.autoReauthorize && (!configured || connection.state === "disconnected" || connection.state === "reauthorization_required")) {
+    return connection.enabled
+      ? build("login_required", "Sign in on use", "PwrAgent opens browser sign-in when a selected thread needs this server.", "idle")
+      : build("parked", "Disabled", "Enable it to use automatic browser sign-in.", "idle");
+  }
   if (!configured || connection.state === "disconnected") {
     return build(
       "not_authorized",
       "Not set up",
-      `PwrAgent holds no credentials for ${name} yet. Authorize it to offer it to threads.`,
+      `PwrAgent holds no credentials for ${name} yet. Authorize it so threads can use it.`,
       "idle",
     );
   }
@@ -1558,20 +1714,30 @@ export function resolveMcpConnectionSetup(
   if (!connection.enabled) {
     return build(
       "parked",
-      "Parked",
-      "Credentials kept. No thread can reach it until you offer it to threads again.",
+      "Disabled",
+      "Credentials kept. No thread can reach it until you enable it again.",
       "warn",
     );
   }
   return build(
     "ready",
     "Ready",
-    connection.selectForNewThreads
-      ? "Offered to threads and selected on every new one. Turn it off per thread under MCP access."
-      : "Offered to threads. Choose it per thread under MCP access.",
+    !connection.selectForNewThreads
+      ? "Off in new threads. Turn it on for a thread under MCP access."
+      : canSeedNewThreadMcpConnection(connection)
+        ? "On in every new thread. Turn it off for one thread under MCP access."
+        : NEW_THREADS_SKIP_UNTIL_SIGNED_IN,
     "ok",
   );
 }
+
+/**
+ * A selected connection the seeding passes over (a recent sign-in failure at
+ * discovery): its switch still shows the stored choice, so the line says what
+ * the next thread actually gets.
+ */
+const NEW_THREADS_SKIP_UNTIL_SIGNED_IN =
+  "On in new threads, but they skip it until it is signed in again.";
 
 /**
  * The detail line of a GitHub connection: who it acts as, through what, and
@@ -1582,12 +1748,17 @@ export function describeGithubMcpConnection(
   connection: Pick<McpConnectionStatus, "github" | "githubAccount">,
 ): string {
   const github = connection.github;
+  const host = githubMcpHost(github);
+  const deployment = githubMcpDeployment(host);
+  const deploymentLabel = githubMcpDeploymentLabel(deployment);
   const login = connection.githubAccount?.login;
   const source = github?.account === "token" ? "a stored personal access token" : "your GitHub CLI sign-in";
-  const who = login ? `Acts as @${login} through ${source}.` : `Acts through ${source}.`;
-  if (!github) return who;
+  const onHost = host !== GITHUB_MCP_PUBLIC_HOST ? ` on ${host}` : "";
+  const who = login ? `Acts as @${login}${onHost} through ${source}.` : `Acts${onHost} through ${source}.`;
+  const prefix = deploymentLabel ? `${deploymentLabel}. ` : "";
+  if (!github) return `${prefix}${who}`;
   const toolsets = `Toolsets: ${github.toolsets.join(", ")}${github.readOnly ? ", read-only" : ""}.`;
-  return `${who} ${toolsets}`;
+  return `${prefix}${who} ${toolsets}`;
 }
 
 /**
@@ -1632,11 +1803,18 @@ export function summarizeMcpConnectionReadiness(
  * credentials, because they were issued by the old server.
  */
 export type UpdateMcpConnectionRequest = {
+  autoReauthorize?: boolean;
   /** IPC only. Omit to retain; an empty string removes the encrypted token. */
   ipcBearerToken?: string;
   connectionId: McpConnectionId;
   displayName?: string;
   serverUrl?: string;
+  /** Remote HTTP auth mode update (`"oauth"` or `"none"`). */
+  authMode?: "oauth" | "none";
+  /** Replaces a remote HTTP connection's configured headers. */
+  headers?: McpHttpHeaderInput[];
+  /** Replaces a remote OAuth connection's custom client; `null` clears it. */
+  oauthClient?: McpOAuthClientInput | null;
   /** Replaces a local command's launch. Restarts its running copies. */
   stdio?: McpStdioLaunchInput;
   /** Replaces a GitHub connection's settings. Restarts its sessions. */
@@ -1781,6 +1959,10 @@ export type McpConnectionProbeProblem =
  */
 export type ProbeMcpConnectionRequest = {
   serverUrl: string;
+  /** Optional HTTP headers to send when probing a remote endpoint before saving. */
+  headers?: McpHttpHeaderInput[];
+  /** Optional existing connection ID so blank secret headers reuse stored secrets. */
+  connectionId?: McpConnectionId;
 };
 
 export type ProbeMcpConnectionResponse =
@@ -1795,12 +1977,24 @@ export type ProbeMcpConnectionResponse =
       toolCount?: number;
       /** Same-user HTTP answered 401; no authenticated session was opened. */
       needsIpcBearer?: boolean;
+      /** OAuth server advertises no dynamic client registration endpoint. */
+      requiresCustomOAuthClient?: boolean;
+      /** Discovered OAuth authorization server issuer URL when OAuth is detected. */
+      issuer?: string;
+      /** Remote HTTP endpoint answered 401/403 without OAuth discovery; needs HTTP headers. */
+      requiresHeaders?: boolean;
+      /** HTTP status observed on an auth challenge (e.g. 401 or 403). */
+      httpStatus?: number;
+      /** True when the probe authenticated using the supplied HTTP headers. */
+      headersAccepted?: boolean;
     }
   | {
       ok: false;
       problem: McpConnectionProbeProblem;
       /** One sentence, in the operator's terms, naming what to do instead. */
       message: string;
+      /** Canonical GitHub host when `problem === "github_server"`. */
+      githubHost?: string;
     };
 
 export type McpThreadSessionState = "not_started" | "connecting" | "ready" | "ended";
@@ -1858,4 +2052,128 @@ export type DescribeThreadMcpConnectionsResponse = {
   handedOverAt?: number;
   /** Whether the backend can be asked what it actually loaded. */
   agentInventoryAvailable: boolean;
+};
+
+export type AgentMcpImportSourceId =
+  | "claude_code"
+  | "claude_desktop"
+  | "codex"
+  | "cursor"
+  | "gemini"
+  | "grok"
+  | "vscode"
+  | "antigravity"
+  | "kiro";
+
+export type AgentMcpImportScope = "user" | "project";
+
+export type AgentMcpImportConflictKind = "none" | "duplicate" | "name_collision";
+
+/**
+ * Redacted preview of one env var or HTTP header discovered in an external
+ * agent CLI config. Secret values are never transmitted over IPC.
+ */
+export type AgentMcpImportFieldPreview = {
+  name: string;
+  secret: boolean;
+  /** Plain value; always omitted when `secret` is true. */
+  value?: string;
+  /** Fixed redaction indicator when `secret` is true; never contains secret bytes. */
+  maskedHint?: string;
+  hasValue: boolean;
+  placeholder: boolean;
+};
+
+export type AgentMcpImportHint =
+  | "github_builtin"
+  | "unsupported_url"
+  | "missing_secret_value";
+
+export type AgentMcpImportCandidate = {
+  /** Deterministic identifier for main-process copy lookup. */
+  importId: string;
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  /** Server key as declared in the external config file. */
+  serverName: string;
+  /** Suggested PwrAgent display name (disambiguated on name_collision). */
+  suggestedName: string;
+  kind: "remote" | "stdio";
+  serverUrl?: string;
+  transport?: "http" | "sse" | "ipc";
+  headers?: AgentMcpImportFieldPreview[];
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: AgentMcpImportFieldPreview[];
+  disabled?: boolean;
+  /** Count of secret fields that copy into PwrAgent's encrypted vault. */
+  secretCount: number;
+  hasPlaceholders: boolean;
+  canDirectImport: boolean;
+  importHint?: AgentMcpImportHint;
+  /** Prefill metadata when `importHint === "github_builtin"`. */
+  githubHint?: {
+    host?: string;
+    enterprise?: boolean;
+    server: GithubMcpServerLocation;
+    command?: string;
+  };
+  conflict: AgentMcpImportConflictKind;
+  existingConnectionId?: McpConnectionId;
+  existingConnectionName?: string;
+  warnings: string[];
+};
+
+export type AgentMcpImportSourceSummary = {
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  found: boolean;
+  serverCount: number;
+  warning?: string;
+};
+
+export type ScanAgentMcpConfigsRequest = {
+  projectDirectories?: string[];
+};
+
+export type ScanAgentMcpConfigsResponse = {
+  candidates: AgentMcpImportCandidate[];
+  sources: AgentMcpImportSourceSummary[];
+  warnings: string[];
+};
+
+export type CopyAgentMcpConfigRequest = {
+  importId: string;
+  displayName?: string;
+  configPath?: string;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigResponse = {
+  connection: McpConnectionStatus;
+};
+
+export type CopyAgentMcpConfigsRequest = {
+  items: Array<{
+    importId: string;
+    displayName?: string;
+    configPath?: string;
+  }>;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigsResponse = {
+  copied: Array<{
+    importId: string;
+    connection: McpConnectionStatus;
+  }>;
+  failed: Array<{
+    importId: string;
+    error: string;
+  }>;
 };

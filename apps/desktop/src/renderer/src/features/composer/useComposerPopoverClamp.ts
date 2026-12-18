@@ -148,7 +148,9 @@ export function useComposerPopoverClamp(
     }
     let disposed = false;
     const settingsRow =
-      menuRef.current?.closest<HTMLElement>(".composer__setup") ?? null;
+      menuRef.current?.closest<HTMLElement>(
+        ".composer__setup, .composer__launchpad-bar",
+      ) ?? null;
     const clamp = (): void => {
       const menu = menuRef.current;
       if (!menu) {

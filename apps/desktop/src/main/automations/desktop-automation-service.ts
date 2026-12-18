@@ -1,3 +1,5 @@
+import { ScriptService } from "../scripts/script-service";
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -74,7 +76,7 @@ import { computeNextAutomationRunAt } from "./automation-schedule.js";
 import { ShellAutomationGateRunner } from "./automation-gate-runner.js";
 import { parseAutomationOutputDecision } from "./automation-output-decision.js";
 import { HeadlessAutomationRunner } from "./automation-runner.js";
-import { AutomationScheduler, type AutomationSchedulerOptions } from "./automation-scheduler.js";
+import { AutomationScheduler, type AutomationSchedulerOptions, type WorkflowSchedules } from "./automation-scheduler.js";
 import type { AutomationRecord, AutomationStorage, StartupReconciliationResult } from "@pwragent/owner-core/automation-storage";
 import {
   anyAutomationInboundMatch,
@@ -167,6 +169,7 @@ export function initializeDesktopAutomationService(
     const runtimeOverride = resolveRuntimeAutomationsOverride();
     service = new DesktopAutomationService({
       registry,
+      scripts: new ScriptService(registry),
       runtime: {
         disabled: runtimeOverride.disabled,
         disabledReason: runtimeOverride.reason,
@@ -188,6 +191,23 @@ export function disposeDesktopAutomationService(): void {
 
 export class DesktopAutomationService {
   private readonly scheduler: AutomationScheduler;
+  private workflows?: WorkflowSchedules;
+
+  // Completion events belong to their local owner, independent of the
+  // background scheduling lease. Runtime disable and shutdown still apply.
+  workflowEventsEnabled(): boolean {
+    return !this.shuttingDown && !this.options.runtime?.disabled;
+  }
+
+  onWorkflowMessage(event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean) {
+    if (this.workflowEventsEnabled()) return this.workflows?.inbound?.(event, permitted);
+  }
+
+  setWorkflowSchedules(workflows?: WorkflowSchedules) {
+    if (this.shuttingDown) return;
+    this.workflows = workflows;
+    if (workflows) this.startSchedulerIfEnabled();
+  }
   private readonly inspectionBus: AutomationInspectionBus;
   private unsubscribeRegistryEvents?: () => void;
   private shuttingDown = false;
@@ -244,6 +264,7 @@ export class DesktopAutomationService {
   constructor(
     private readonly options: {
       registry: DesktopBackendRegistry;
+      scripts?: ScriptService;
       runtime?: {
         disabled?: boolean;
         disabledReason?: string;
@@ -261,7 +282,19 @@ export class DesktopAutomationService {
     },
   ) {
     this.scheduler = new AutomationScheduler({
+      workflows: () => this.workflows,
       store: options.store,
+      scripts: options.scripts,
+      onScriptComplete: (automation, run, result) => this.publishAutomationRunUpdate({
+        backend: automation.backend,
+        threadId: automation.threadId,
+        runId: run.id,
+        status: run.status === "failed" ? "failed" : "terminal",
+        script: { automation, quiet: result?.status === "no_op" },
+        finalText: result?.status === "succeeded" && result.result != null
+          ? typeof result.result === "string" ? result.result : JSON.stringify(result.result)
+          : undefined,
+      }),
       runner: options.scheduler?.runner ?? new HeadlessAutomationRunner(options.registry),
       gateRunner: new ShellAutomationGateRunner(),
       now: options.now,
@@ -281,6 +314,7 @@ export class DesktopAutomationService {
 
   start(): void {
     if (this.shuttingDown) return;
+    if (this.options.scripts) this.options.registry.scriptHandler = this.options.scripts.handle;
     this.options.registry.setAutomationInspectionHandler?.(async (request) => {
       const agent = await this.options.registry.getThreadAgentMetadata({
         backend: request.context.backend,
@@ -453,6 +487,7 @@ export class DesktopAutomationService {
     }
     this.flushPendingRunTranscriptEvents();
     this.flushPendingRunUsage();
+    if (this.options.scripts) this.options.registry.scriptHandler = undefined;
     this.options.registry.setAutomationInspectionHandler?.(null);
   }
 
@@ -709,6 +744,22 @@ export class DesktopAutomationService {
     };
   }
 
+  private async bindScript(
+    actor: AutomationRecord | CreateAutomationRequest,
+    request: CreateAutomationRequest | UpdateAutomationRequest,
+  ) {
+    const binding = automationScriptBinding(request, actor);
+    if (binding.executionMode !== "script") return binding;
+    if (!this.options.scripts) throw new Error("Script automations unavailable");
+    if ("id" in actor && actor.executionMode === "script"
+      && request.scriptSlug === undefined && request.scriptScope === undefined) {
+      return { ...binding, scriptRevision: actor.scriptRevision };
+    }
+    return this.options.scripts.bind({
+      backend: request.backend ?? actor.backend, threadId: request.threadId ?? actor.threadId,
+    }, binding);
+  }
+
   async create(request: CreateAutomationRequest): Promise<AutomationMutationResponse> {
     const schedule = request.schedule ?? scheduleFromTriggers(request.triggers);
     if (schedule) {
@@ -723,6 +774,7 @@ export class DesktopAutomationService {
       backend: request.backend,
       threadId: request.threadId,
       name: request.name,
+      ...await this.bindScript(request, request),
       taskPrompt: request.taskPrompt,
       gate: request.gate,
       triggers: request.triggers,
@@ -791,6 +843,7 @@ export class DesktopAutomationService {
       backend: reassignment?.backend,
       threadId: reassignment?.threadId,
       name: request.name,
+      ...await this.bindScript(current, request),
       taskPrompt: request.taskPrompt,
       gate: request.gate,
       triggers: request.triggers,
@@ -1012,7 +1065,9 @@ export class DesktopAutomationService {
         message: request.message,
       }),
     });
-    const [run] = this.options.store.listRunsForAutomation(request.automationId, 1);
+    const run = result?.runId
+      ? this.options.store.getRun(result.runId)
+      : this.options.store.listRunsForAutomation(request.automationId, 1)[0];
     if (!run) {
       throw new Error("Automation not found.");
     }
@@ -1028,7 +1083,9 @@ export class DesktopAutomationService {
   async runNow(request: AutomationIdRequest): Promise<RunAutomationNowResponse> {
     this.assertAutomationsEnabled();
     const result = await this.scheduler.runNow(request.automationId);
-    const [run] = this.options.store.listRunsForAutomation(request.automationId, 1);
+    const run = result?.runId
+      ? this.options.store.getRun(result.runId)
+      : this.options.store.listRunsForAutomation(request.automationId, 1)[0];
     if (!run) {
       throw new Error("Automation not found.");
     }
@@ -1199,8 +1256,8 @@ export class DesktopAutomationService {
       line.scope === "turn"
       && line.status !== "superseded"
       && typeof line.turnId === "string");
-    // The event carries the thread's whole ledger. Resolve its turn ids in
-    // one batched lookup.
+    // Correlate every changed turn in this flush, including late final pricing.
+    if (!turnLines.length) return;
     const store = this.options.store;
     const backendTurnIds = [...new Set(turnLines.map((line) => line.turnId))];
     const runs = typeof store.findRunsByBackendTurnIds === "function"
@@ -1457,6 +1514,7 @@ export class DesktopAutomationService {
     threadId: string;
     finalText?: string;
     errorMessage?: string;
+    script?: { automation: AutomationRecord; quiet: boolean };
     /** Startup reports its runs in one summary line; per-run detail is debug. */
     startupReconcile?: boolean;
   }): Promise<void> {
@@ -1470,7 +1528,7 @@ export class DesktopAutomationService {
       });
       return;
     }
-    const automation = this.options.store.getAutomation(run.automationId, {
+    const automation = params.script?.automation ?? this.options.store.getAutomation(run.automationId, {
       includeDeleted: true,
     });
     const logFields = {
@@ -1485,9 +1543,28 @@ export class DesktopAutomationService {
       runStatus: run.status,
       threadId: automation?.threadId ?? params.threadId,
     };
+    // Script output may travel to the requested destination and live event,
+    // but never to artifacts, transcripts, or delivery receipt bodies.
+    const liveOutput = params.script ? {
+      finalText: params.finalText,
+      outputDecision: params.script.quiet
+        ? { kind: "quiet" as const }
+        : parseAutomationOutputDecision(params.finalText),
+    } : undefined;
     if (shouldRecordRunArtifact(params.status)) {
       const existingArtifact = this.options.store.getRunArtifact(run.id);
-      const artifact = this.options.store.upsertRunArtifact({
+      const artifact = params.script ? {
+        runId: run.id,
+        automationId: run.automationId,
+        status: run.status,
+        errorMessage: run.errorMessage,
+        actionResults: existingArtifact?.actionResults ?? [],
+        transcriptEvents: [],
+        createdAt: run.startedAt ?? run.completedAt ?? Date.now(),
+        updatedAt: run.completedAt ?? Date.now(),
+        finalText: undefined,
+        outputDecision: undefined,
+      } : this.options.store.upsertRunArtifact({
         runId: run.id,
         status: run.status,
         finalText: params.finalText,
@@ -1534,7 +1611,7 @@ export class DesktopAutomationService {
         }
         const actionResults = await executeAutomationOutputActions({
           actions: automation.outputActions,
-          artifact,
+          artifact: { ...artifact, ...liveOutput },
           source: run.source,
         });
         this.options.store.upsertRunArtifact({
@@ -1543,7 +1620,9 @@ export class DesktopAutomationService {
           finalText: artifact.finalText,
           errorMessage: artifact.errorMessage,
           outputDecision: artifact.outputDecision,
-          actionResults,
+          actionResults: params.script ? actionResults.map(({ actionId, kind, status, attemptedAt, completedAt }) => ({
+            actionId, kind, status, attemptedAt, completedAt,
+          })) : actionResults,
           transcriptEvents: artifact.transcriptEvents,
         });
       }
@@ -1581,6 +1660,7 @@ export class DesktopAutomationService {
           failureReason: run.failureReason,
           finalText: artifact?.finalText,
           outputDecision: artifact?.outputDecision,
+          ...liveOutput,
           runId: params.runId,
           status: run.status,
           suppressBindingBroadcast: automation
@@ -1968,7 +2048,7 @@ export class DesktopAutomationService {
   }
 
   private startSchedulerIfEnabled(): void {
-    if (this.options.runtime?.disabled) return;
+    if (this.shuttingDown || this.options.runtime?.disabled) return;
     // Another instance holds scheduling; its timer reads the same rows.
     if (!this.schedulingLeaseHeld && this.schedulingLeaseManager()) return;
     this.scheduler.start();
@@ -2093,6 +2173,7 @@ function toAutomationDetail(
     backend: record.backend,
     threadId: record.threadId,
     name: record.name,
+    ...automationScriptBinding(record),
     taskPrompt: record.taskPrompt,
     gate: record.gate,
     status: record.status,

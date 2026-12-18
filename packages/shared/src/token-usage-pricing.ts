@@ -34,6 +34,8 @@ export type ThreadPricingSnapshot = {
   /** Provider estimate covers the recorded model/speed groups, independently of current settings. */
   pricingSource?: "provider";
   estimatedCostMicros?: number;
+  /** Provider-reported cumulative native USD amount for this thread, in millionths of a dollar. */
+  nativeUsageUsdMicros?: number;
   /** Current model is declared local in PwrAgent and has zero token cost. */
   localModel?: boolean;
   model?: string;
@@ -82,6 +84,22 @@ export type ThreadUsageLineScope =
 
 export type ThreadUsageLineStatus = "pending" | "finalized" | "superseded";
 
+/** Owner-observed ACP context, committed with this turn's existing usage write. */
+export type AcpUsageTurnCompletion = {
+  backend: `acp:${string}`;
+  threadId: string;
+  turnId: string;
+  completedAt: number;
+  compacted?: true;
+  context?: {
+    firstContextTokens: number;
+    firstObservedAt: number;
+    finalContextTokens: number;
+    peakContextTokens: number;
+    modelContextWindow: number;
+  };
+};
+
 export type ThreadUsageLineRecord = {
   backend: string;
   /** Opaque account identity captured for this request, independently of limits. */
@@ -92,6 +110,8 @@ export type ThreadUsageLineRecord = {
   cacheWriteInputTokens?: number;
   cachedInputCostMicros: number;
   cachedInputTokens: number;
+  /** The provider supplied the count, including an explicit zero. Older lines may lack this evidence. */
+  cacheReadsReported?: true;
   completedAt?: number;
   createdAt: number;
   currency: string;
@@ -178,6 +198,12 @@ export type ThreadUsageLineRecord = {
 export type ThreadPricingSummary = {
   /** Read-time provenance; not a new persisted counter. */
   hasAssumedPricing?: true;
+  /**
+   * Read-time provenance; not a new persisted counter. Number of native
+   * sub-agents recorded on this thread whose provider (Antigravity ACP)
+   * omits sub-agent token usage upstream, leaving totals parent-only.
+   */
+  omittedSubAgentCount?: number;
   backend: string;
   cachedInputTokens: number;
   currency: string;
@@ -366,6 +392,9 @@ const OPENAI_GPT61_TERRA_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 9, 26);
 // https://developers.openai.com/api/docs/changelog
 const OPENAI_GPT62_PRICING_CATALOG_VERSION = "2026-11-17";
 const OPENAI_GPT62_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 10, 17);
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+const OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION = "2026-12-11";
+const OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 11, 11);
 
 // These Ultrafast intervals apply to API token rates and Codex purchased credits / PAYG.
 // Included Codex allowance uses its own multipliers (6x for 6.2, 8x for 6/6.1).
@@ -424,6 +453,7 @@ const QWEN37_PLUS_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 4, 26);
 // Gemini 4 models share a unified 1M-token context window with 95%-off implicit
 // caching and output rates that include thinking tokens.
 const GOOGLE_PRICING_CATALOG_ID = "google-gemini-api";
+const GOOGLE_GEMINI35_FLASH_LITE_EFFECTIVE_FROM = Date.UTC(2026, 2, 3);
 const GOOGLE_GEMINI38_FLASH_EFFECTIVE_FROM = Date.UTC(2026, 8, 2);
 const GOOGLE_GEMINI38_FLASH_STANDARD_EFFECTIVE_FROM = Date.UTC(2027, 0, 1);
 const GOOGLE_GEMINI4_ARGON_EFFECTIVE_FROM = Date.UTC(2026, 8, 30);
@@ -496,6 +526,19 @@ function buildOpenAiBandedPricingEntries(params: {
 const OPENAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [
   // The App Server reports cache writes as a subset of uncached input.
   // These rates represent the published 30-minute cache-write column.
+  ...buildOpenAiBandedPricingEntries({
+    catalogVersion: OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION,
+    effectiveFrom: OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM,
+    fastRateMultiplier: 2,
+    model: "gpt-6.3-astra",
+    displayModel: "GPT-6.3 Astra",
+    shortRates: {
+      inputUsdPerMillion: 8,
+      cachedInputUsdPerMillion: 0.4,
+      cacheWriteInputUsdPerMillion: 10,
+      outputUsdPerMillion: 40,
+    },
+  }),
   ...buildOpenAiBandedPricingEntries({
     catalogVersion: OPENAI_GPT62_PRICING_CATALOG_VERSION,
     effectiveFrom: OPENAI_GPT62_PRICING_EFFECTIVE_FROM,
@@ -962,6 +1005,34 @@ const OPENAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [
     cachedInputUsdPerMillion: 0.15,
     outputUsdPerMillion: 9,
   },
+  // Codex Guardian / auto-approval review runs OpenAI's internal
+  // `codex-auto-review` model, which is included at no separate API token cost.
+  {
+    catalogId: OPENAI_PRICING_CATALOG_ID,
+    catalogVersion: OPENAI_PRICING_CATALOG_VERSION,
+    model: "codex-auto-review",
+    displayModel: "Codex Auto-review",
+    displayTier: "Included",
+    effectiveFrom: OPENAI_PRICING_EFFECTIVE_FROM,
+    provider: "openai",
+    serviceTier: "standard",
+    inputUsdPerMillion: 0,
+    cachedInputUsdPerMillion: 0,
+    outputUsdPerMillion: 0,
+  },
+  {
+    catalogId: OPENAI_PRICING_CATALOG_ID,
+    catalogVersion: OPENAI_PRICING_CATALOG_VERSION,
+    model: "codex-auto-review",
+    displayModel: "Codex Auto-review",
+    displayTier: "Fast (Included)",
+    effectiveFrom: OPENAI_PRICING_EFFECTIVE_FROM,
+    provider: "openai",
+    serviceTier: "priority",
+    inputUsdPerMillion: 0,
+    cachedInputUsdPerMillion: 0,
+    outputUsdPerMillion: 0,
+  },
 ];
 
 const XAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [
@@ -1249,6 +1320,11 @@ const GOOGLE_PRICING_CATALOG: readonly PricingCatalogEntry[] = ([
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-tiered",
+      "gemini-4-hydrogen-tiered-low",
+      "gemini-4-hydrogen-tiered-medium",
+      "gemini-4-hydrogen-tiered-high",
+      "gemini-4-hydrogen-tiered-xhigh",
     ],
     catalogId: GOOGLE_PRICING_CATALOG_ID,
     catalogVersion: "2026-11-12",
@@ -1261,6 +1337,26 @@ const GOOGLE_PRICING_CATALOG: readonly PricingCatalogEntry[] = ([
     inputUsdPerMillion: 1.5,
     cachedInputUsdPerMillion: 0.075,
     outputUsdPerMillion: 7.5,
+    outputTokensIncludeReasoning: true,
+  },
+  {
+    aliases: [
+      "gemini-3.5-flash-lite-minimal",
+      "gemini-3.5-flash-lite-low",
+      "gemini-3.5-flash-lite-medium",
+      "gemini-3.5-flash-lite-high",
+    ],
+    catalogId: GOOGLE_PRICING_CATALOG_ID,
+    catalogVersion: "2026-03-03",
+    model: "gemini-3.5-flash-lite",
+    displayModel: "Gemini 3.5 Flash-Lite",
+    displayTier: "Standard",
+    effectiveFrom: GOOGLE_GEMINI35_FLASH_LITE_EFFECTIVE_FROM,
+    provider: "google",
+    serviceTier: "standard",
+    inputUsdPerMillion: 0.3,
+    cachedInputUsdPerMillion: 0.03,
+    outputUsdPerMillion: 2.5,
     outputTokensIncludeReasoning: true,
   },
   {
@@ -1382,6 +1478,14 @@ function scaleCodexCreditRate(entry: CodexCreditsCatalogEntry, multiplier: numbe
 // cannot be estimated from the paid token rate card.
 // https://learn.chatgpt.com/docs/pricing#token-rates
 const OPENAI_CODEX_CREDITS_CATALOG: readonly CodexCreditsCatalogEntry[] = [
+  ...buildCodexCreditsCatalogEntries({
+    catalogVersion: OPENAI_GPT63_ASTRA_PRICING_CATALOG_VERSION,
+    effectiveFrom: OPENAI_GPT63_ASTRA_PRICING_EFFECTIVE_FROM,
+    model: "gpt-6.3-astra",
+    displayModel: "GPT-6.3 Astra",
+    fastRateMultiplier: 2,
+    standardRates: { inputCreditsPerMillion: 200, cachedInputCreditsPerMillion: 10, outputCreditsPerMillion: 1000 },
+  }),
   ...buildCodexCreditsCatalogEntries({
     catalogVersion: OPENAI_GPT62_PRICING_CATALOG_VERSION,
     effectiveFrom: OPENAI_GPT62_PRICING_EFFECTIVE_FROM,

@@ -5,7 +5,7 @@ import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-co
 import { githubStackBlock, readGithubStackParents, type GithubStackGraphql, type GithubStackPull } from "./github-stack-evidence";
 import { parseGithubForgeStack, recordGithubForgeStack } from "./github-forge-stacks";
 
-export function githubStackRepository(repository: ForgeRepository): string {
+export function stackRepositoryKey(repository: ForgeRepository): string {
   return `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
 }
 
@@ -37,8 +37,10 @@ export async function assertStackMergeAllowed(input: {
 }): Promise<void> {
   const { candidate } = input;
   let matched = false;
+  // Separate clones can carry overlapping catalogs for the same repository.
+  const merged = new Set<number>();
   for (const catalog of input.catalogs) {
-    if (input.repository.provider !== "github" || catalog.repository.toLowerCase() !== githubStackRepository(input.repository)) continue;
+    if (catalog.repository.toLowerCase() !== stackRepositoryKey(input.repository)) continue;
     for (const stack of catalog.stacks) {
       const position = stack.branches.findIndex((branch) =>
         branch.pullRequest?.number === candidate.number
@@ -49,7 +51,6 @@ export async function assertStackMergeAllowed(input: {
       for (const branch of checked.slice(0, position)) {
         if (branch.pullRequest) input.observeLower?.(branch.pullRequest.number);
       }
-      const merged = new Set<number>();
       if (candidate.base === stack.trunk.branch) {
         for (let index = 0; index < position; index++) {
           const branch = checked[index]!;
@@ -58,8 +59,10 @@ export async function assertStackMergeAllowed(input: {
           if (!number) break;
           input.observeLower?.(number);
           checked[index] = { ...branch, pullRequest: { number } };
-          if (!(await input.readMerged(number))) break;
-          merged.add(number);
+          if (!merged.has(number)) {
+            if (!(await input.readMerged(number))) break;
+            merged.add(number);
+          }
         }
       }
       const block = catalogMergeBlock({ ...stack, branches: checked }, position, candidate.base, merged);
@@ -182,7 +185,7 @@ export function githubStackLayersAboveNote(number: number, stack: GithubNativeSt
   return `${lead}: the ${above === 1 ? "layer" : `${above} layers`} above it ${above === 1 ? "is" : "are"} still open.`;
 }
 
-export type GithubStackMergeCheck = { base: string; headSha?: string; nativeStack?: GithubNativeStack };
+export type GithubStackMergeCheck = { base: string; headSha?: string; nativeStack?: GithubNativeStack; clearedFormerBase?: boolean };
 
 export async function assertGithubStackMergeAllowed(
   repository: ForgeRepository,
@@ -209,16 +212,12 @@ export async function checkGithubStackMerge(
   const base = current?.base?.ref;
   if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of pull request #${number}.`);
   const nativeStack = await assertGithubNativeStackMergeAllowed(number, current, get, observeLower, { repository, ...options });
-  const checked = { base, ...(current.head?.sha ? { headSha: current.head.sha } : {}), ...(nativeStack ? { nativeStack } : {}) };
+  const checked: GithubStackMergeCheck = { base, ...(current.head?.sha ? { headSha: current.head.sha } : {}), ...(nativeStack ? { nativeStack } : {}) };
   // The operator chose this layer's open lower layers too, and GitHub's own
   // stack orders them: its asynchronous merge lands them bottom first.
   if (nativeStack?.mergesWith?.length) return checked;
   const repo = `${repository.owner}/${repository.repo}`.toLowerCase();
-  const fromBranch = async (branch: string) => {
-    const params = new URLSearchParams({ state: "all", head: `${repository.owner}:${branch}`, per_page: "100" });
-    const parents = await get(`/pulls?${params}`) as GithubStackPull[];
-    return parents.filter((pr) => pr.head?.ref === branch && pr.head.repo?.full_name?.toLowerCase() === repo);
-  };
+  const layersByBranch = new Map<string, { base: string; number?: number }[]>();
   await assertStackMergeAllowed({
     repository, catalogs,
     observeLower,
@@ -232,8 +231,18 @@ export async function checkGithubStackMerge(
       }
     },
     findLayer: async (branch, bases) => {
-      const candidates = (await fromBranch(branch)).filter((pr) => pr.base?.ref && bases.includes(pr.base.ref)
-        && (pr.state === "open" || pr.merged_at));
+      let layers = layersByBranch.get(branch);
+      if (!layers) {
+        const params = new URLSearchParams({ state: "all", head: `${repository.owner}:${branch}`, per_page: "100" });
+        const parents = await get(`/pulls?${params}`) as GithubStackPull[];
+        layers = parents.flatMap((pr) => {
+          const base = pr.base?.ref;
+          return base && pr.head?.ref === branch && pr.head.repo?.full_name?.toLowerCase() === repo
+            && (pr.state === "open" || pr.merged_at) ? [{ base, number: pr.number }] : [];
+        });
+        layersByBranch.set(branch, layers);
+      }
+      const candidates = layers.filter((pr) => bases.includes(pr.base));
       return candidates.length === 1 ? candidates[0]?.number : undefined;
     },
     checkInferred: async () => {
@@ -241,14 +250,25 @@ export async function checkGithubStackMerge(
       for (const parent of evidence.parents) observeLower?.(parent.number);
       const block = githubStackBlock(number, base, evidence);
       if (block) throw block;
+      if (evidence.clearedFormerBase) checked.clearedFormerBase = true;
     },
   });
   return checked;
 }
 
-/** A retarget can leave the head SHA unchanged. The queue read must agree with the guard. */
+/** A retarget can leave the head SHA unchanged. The latest read must agree with the guard. */
 export function assertStackMergeBaseUnchanged(checked: string, current: string | undefined): void {
   if (current !== checked) {
     throw new ForgeReadError("stack_parent_open", "The pull request base changed while checking stack order. Read it again before merging.");
   }
+}
+
+/** The merge APIs pin the head only. Check the destination just before a
+ * direct merge when preflight cleared a former dependency on the trunk base. */
+export async function recheckDetachedMergeBase(
+  checked: GithubStackMergeCheck | undefined, number: number, get: (route: string) => Promise<unknown>,
+): Promise<void> {
+  if (!checked?.clearedFormerBase) return;
+  const current = await get(`/pulls/${number}`) as GithubStackPull;
+  assertStackMergeBaseUnchanged(checked.base, current?.base?.ref);
 }

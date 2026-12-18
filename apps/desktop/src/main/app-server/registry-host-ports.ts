@@ -1,11 +1,14 @@
+import type { BoundedDurableTurnStart, FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type {
   AcpBackendId,
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerPendingRequestNotification,
   AppServerReadThreadRequest,
   AppServerReadThreadResponse,
+  AppServerReasoningSummary,
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
   AppServerThreadTitleSource,
@@ -30,7 +33,11 @@ import type {
   BackendModelOption,
 } from "@pwragent/shared/contracts/backend";
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
-import type { NavigationLaunchpadDraft, ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationLaunchpadDraft,
+  ProjectPathRedirect,
+  ThreadOverlayState,
+} from "@pwragent/shared/contracts/navigation";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type {
   BackendClient,
@@ -39,6 +46,7 @@ import type {
   PendingThreadStartReporter,
   PendingThreadStartSource,
   ModelSettings,
+  RegistryThreadListParams,
   TaskMonitorDelegationRecord,
   ThreadListCallerReason,
 } from "./backend-registry-types";
@@ -51,12 +59,19 @@ import type { BackendModelCatalogCallerReason } from "./backend-model-catalog";
 import type { ThreadRenameOptions } from "@pwragent/owner-core/thread-naming-lifecycle";
 import type { StackWorktreeStart, WorktreeBaseSource } from "./git-directory-service";
 
+export type RegistryThreadSearchOrigin = {
+  caller: "search_threads" | "thread-search";
+  callId?: string;
+};
+
 /**
  * A registry read. Renderer and federation reads rebuild the request field
  * by field, so neither can set `preserveAutomaticArchive`; main-process
  * callers and the local Outpost CLI's `show` can.
  */
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
+  /** Host-side attribution for a transcript search read. */
+  searchOrigin?: RegistryThreadSearchOrigin;
   /**
    * A background evaluation read, such as a Continue After prerequisite or
    * idle check, is not use of the thread. It leaves a pending automatic
@@ -78,7 +93,13 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings & { acpRuntime?: BackendAcpSessionRuntimeState },
   ): Promise<ModelSettings>;
-  archiveThread(request: ArchiveThreadRequest & { preserveWorktrees?: boolean }): Promise<ArchiveThreadResponse>;
+  archiveThread(
+    request: ArchiveThreadRequest & {
+      preserveWorktrees?: boolean;
+      refuseBusy?: true;
+      expectedClaudeSdkSessionId?: string;
+    },
+  ): Promise<ArchiveThreadResponse>;
   assertNotBootstrap(method: string): void;
   assertThreadNotLocked(backend: AppServerBackendKind, threadId: string): Promise<void>;
   assertThreadOwnership(): void;
@@ -86,6 +107,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     category: MessagingDynamicToolCategory,
     call: { threadId: string; turnId?: string; tool: string; arguments?: unknown },
+    placementOrigin?: AppServerThreadMessageOrigin,
   ): Promise<string | null>;
   findHeadlessAutomationTurnForRequest(
     backend: AppServerBackendKind,
@@ -112,6 +134,10 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  isActiveTurnCompacting(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean;
   getBackendLaunchpadOptions(
     backend: AppServerBackendKind,
     callerReason: BackendModelCatalogCallerReason,
@@ -121,6 +147,7 @@ export interface RegistryHostPorts {
     threadId: string;
   }): AppServerThreadSummary | undefined;
   getClient(backend: AppServerBackendKind, executionMode?: ThreadExecutionMode): BackendClient;
+  getPendingRequestForThread(params: { backend: AppServerBackendKind; threadId: string }): AppServerPendingRequestNotification | undefined;
   invalidateThreadListCache(
     backend?: AppServerBackendKind,
     workspaceChanged?: boolean,
@@ -128,19 +155,9 @@ export interface RegistryHostPorts {
     paths?: readonly string[],
   ): void;
   isLiveDynamicToolCall(backend: AppServerBackendKind, call: { threadId: string; turnId?: string }): boolean;
+  isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean;
   isTaskMonitorThread(context: { backend: AppServerBackendKind; threadId: string }): boolean;
-  listThreads(params?: {
-    archived?: boolean;
-    backend?: AppServerBackendKind;
-    callerReason?: ThreadListCallerReason;
-    enrichDirectories?: boolean;
-    skipPendingDirectoryEnrichment?: boolean;
-    filter?: string;
-    forceRefresh?: boolean;
-    limit?: number;
-    maxPages?: number;
-    skipArchivedMetadataRefresh?: boolean;
-  }): Promise<AppServerThreadSummary[]>;
+  listThreads(params?: RegistryThreadListParams): Promise<AppServerThreadSummary[]>;
   liveProfileRuntimeInstanceIds(): string[] | undefined;
   liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[];
   prepareTokenMiserRuntime(): Promise<void>;
@@ -185,6 +202,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason?: BackendModelCatalogCallerReason,
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings>;
   resolveThreadEnvironmentCwd(
     backend: AppServerBackendKind,
@@ -200,10 +218,11 @@ export interface RegistryHostPorts {
     promptPlaceholderTitle?: true;
     acpRuntime?: BackendAcpSessionRuntimeState;
     reasoningEffort?: string;
+    shellEnvironment?: Record<string, string>;
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
-    requiredAntigravityMode?: string;
+    taskMonitor?: true;
   }): Promise<{
     threadId: string;
     executionMode: ThreadExecutionMode;
@@ -215,7 +234,6 @@ export interface RegistryHostPorts {
     input: AppServerTurnInputItem[];
     model?: string;
     reasoningEffort?: string;
-    requiredAntigravityMode?: string;
     managedReviewLedger?: true;
     isCompactCommand?: boolean;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }>;
@@ -224,14 +242,16 @@ export interface RegistryHostPorts {
   startThread(params: {
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     cwd?: string;
     directoryKey?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -244,6 +264,10 @@ export interface RegistryHostPorts {
     worktreeBase?: WorktreeBaseSource;
     requiredWorkMode?: NavigationLaunchpadDraft["workMode"];
     stackWorktree?: StackWorktreeStart;
+    factoryCheckout?: {
+      workspace: import("./git-directory-service").PreparedLaunchpadWorkspace;
+      bind: (threadId: string) => void;
+    };
     parentThreadId?: string;
     parentThreadBackend?: AppServerBackendKind;
     parentThreadInstanceId?: string;
@@ -274,39 +298,47 @@ export interface RegistryHostPorts {
     run: (pending?: PendingThreadStartReporter) => Promise<T>,
   ): Promise<T>;
   startTurn(params: {
+    routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
-  }, turnInputSource?: TurnInputSource): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }>;
+  }, turnInputSource?: TurnInputSource): Promise<import("@pwragent/shared/contracts/agent").StartTurnResponse>;
   submitTurn(params: {
     queueEntryId?: string;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
     delivery?: "new_turn";
+    boundedStart?: BoundedDurableTurnStart;
+    factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;
+  readProjectPathRedirects(): ProjectPathRedirect[];
   taskMonitorForThread(context: { backend: AppServerBackendKind; threadId: string }): TaskMonitorDelegationRecord | undefined;
   threadHasActiveTurn(
     threadId: string,

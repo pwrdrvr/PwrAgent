@@ -6,10 +6,31 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, readMessages } from "./wire.js";
 import { checkCodexSandbox } from "./sandbox-preflight.js";
 
-export async function serve({ directory, workspace, home, command, profile }) {
+// EX_TEMPFAIL. A relaunch (an applied self-update) is a deliberate exit that
+// must come back: a non-zero code is what `Restart=on-failure` and container
+// `on-failure` policies restart, where a clean 0 would leave the Outpost down.
+export const RESTART_EXIT_CODE = 75;
+
+export async function serve({ directory, workspace, home, command, opencodeCommand, profile }) {
   if (!["linux", "darwin"].includes(process.platform)) throw new Error("Headless currently supports Linux and macOS only");
   for (const value of [workspace, home, command]) {
     if (!value || !path.isAbsolute(value)) throw new Error("serve requires absolute --workspace, --codex-home and --codex-bin paths");
+  }
+  if (opencodeCommand !== undefined) {
+    if (!opencodeCommand || !path.isAbsolute(opencodeCommand)) {
+      throw new Error("--opencode-bin must be an absolute path");
+    }
+    if (!statSync(opencodeCommand).isFile()) {
+      throw new Error("--opencode-bin must point to a file");
+    }
+  } else if (process.env.PWRAGENT_OPENCODE_COMMAND?.trim()) {
+    const configured = process.env.PWRAGENT_OPENCODE_COMMAND.trim();
+    if (!path.isAbsolute(configured)) {
+      throw new Error("PWRAGENT_OPENCODE_COMMAND must be an absolute path");
+    }
+    if (!statSync(configured).isFile()) {
+      throw new Error("PWRAGENT_OPENCODE_COMMAND must point to a file");
+    }
   }
   workspace = realpathSync(workspace);
   home = realpathSync(home);
@@ -32,6 +53,9 @@ export async function serve({ directory, workspace, home, command, profile }) {
   process.env.CODEX_HOME = home;
   process.env.PWRAGENT_CODEX_HOME = home;
   process.env.PWRAGENT_CODEX_COMMAND = command;
+  if (opencodeCommand !== undefined) {
+    process.env.PWRAGENT_OPENCODE_COMMAND = opencodeCommand;
+  }
   const owner = await import("../dist/index.js");
   // The OS releases this lock when its holder exits, so a replacement
   // container (PID 1 again) starts without manual cleanup.
@@ -87,7 +111,13 @@ export async function serve({ directory, workspace, home, command, profile }) {
     // Record only once a lease can follow: a start that fails earlier must not
     // push a crashed lease holder out of the bounded holder list.
     lock.record(owner.processRuntimeInstanceId());
-    services = await owner.startHeadlessHost(undefined, { manageSignals: false, exitedRuntimeInstanceIds: lock.previousInstanceIds });
+    services = await owner.startHeadlessHost(undefined, {
+      manageSignals: false, exitedRuntimeInstanceIds: lock.previousInstanceIds,
+      remoteProjectWorkspaceRoot: workspace,
+      factoryBuilderWorkspaceRoot: process.env.PWRAGENT_OUTPOST_FACTORY_BUILDER === "on" ? workspace : undefined,
+      onQuit: () => { void stop(); },
+      onRelaunch: () => { exitCode = RESTART_EXIT_CODE; },
+    });
     if (shutdown) { await owner.shutdownHeadlessHost("outpost-startup-cancelled"); return await done; }
     server = net.createServer((socket) => {
       if (sockets.size >= 64) { socket.destroy(); return; }

@@ -467,6 +467,7 @@ export function replaceEmojiShortcodesInText(
     catalog?: ReactionEmojiCatalog;
     allowLeadingStart?: boolean;
     allowTrailingEnd?: boolean;
+    onReplaced?: (value: string, unchangedSuffixLength: number) => void;
     onMissingCatalog?: () => void;
   },
 ): string {
@@ -523,5 +524,7 @@ export function replaceEmojiShortcodesInText(
   if (cursor === 0) {
     return text;
   }
-  return output + text.slice(cursor);
+  const value = output + text.slice(cursor);
+  options?.onReplaced?.(value, text.length - cursor);
+  return value;
 }

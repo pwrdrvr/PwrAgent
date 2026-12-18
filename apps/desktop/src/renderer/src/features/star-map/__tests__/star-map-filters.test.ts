@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
+  countAttentionReactionFacets,
+  countAttentionSignals,
   countFilterMatches,
   cycleFilterState,
   selectFilteredThreads,
@@ -291,4 +293,53 @@ it("preserves owner matches and order when compact rows omit the matching detail
   expect(selectFilteredThreads({
     threads: [first, second], selection: { pr: "include" }, ownerMatched: true,
   }).map((row) => row.id)).toEqual(["first", "second"]);
+});
+
+describe("selectFilteredThreads reactions", () => {
+  it("re-applies reactions to owner-matched rows from older owners while keeping truncated and summoned rows", () => {
+    const matched = thread("matched", { reactions: ["🔥"], updatedAt: 3 });
+    const other = thread("other", { reactions: ["👀"], updatedAt: 2 });
+    const truncated = { ...thread("truncated", { reactions: ["👀"], updatedAt: 1 }), reactionsTruncated: true as const };
+    const summonedRow = thread("summoned", { reactions: ["🧊"], updatedAt: 0 });
+    expect(selectFilteredThreads({
+      threads: [matched, other, truncated, summonedRow],
+      selection: {},
+      reactions: { include: ["🔥"] },
+      ownerMatched: true,
+      summonedKeys: new Set(["codex:summoned"]),
+    }).map((row) => row.id)).toEqual(["summoned", "matched", "truncated"]);
+  });
+
+  it("filters pinned threads by reactions too", () => {
+    const pinnedMatch = thread("pinned-match", { pinnedRank: "a0", reactions: ["🔥"] });
+    const pinnedExcluded = thread("pinned-excluded", { pinnedRank: "a1", reactions: ["🔥", "🧊"] });
+    const pinnedNone = thread("pinned-none", { pinnedRank: "a2" });
+    expect(selectFilteredThreads({
+      threads: [pinnedMatch, pinnedExcluded, pinnedNone],
+      selection: {},
+      reactions: { include: ["🔥"], exclude: ["🧊"] },
+    }).map((row) => row.id)).toEqual(["pinned-match"]);
+  });
+
+  it("counts attention reaction facets before the emoji filter and applies reactions to other facet counts", () => {
+    const unreadFire = thread("u-fire", {
+      inbox: { inInbox: true, reason: "updated-since-seen" },
+      reactions: ["🔥"],
+    });
+    const unreadEyes = thread("u-eyes", {
+      inbox: { inInbox: true, reason: "updated-since-seen" },
+      reactions: ["👀"],
+      pinnedRank: "a0",
+    });
+    const idleFire = thread("idle-fire", { reactions: ["🔥"] });
+    const rows = [unreadFire, unreadEyes, idleFire];
+    expect(countAttentionReactionFacets({ selection: {}, threads: rows })).toEqual([
+      { emoji: "👀", count: 1 },
+      { emoji: "🔥", count: 1 },
+    ]);
+    expect(countAttentionSignals({ selection: {}, reactions: { include: ["🔥"] }, threads: rows }))
+      .toEqual({ activeLocal: 0, activeRemote: 0, unread: 1 });
+    expect(countFilterMatches({ selection: {}, reactions: { include: ["🔥"] }, threads: rows }).pinned)
+      .toBe(0);
+  });
 });

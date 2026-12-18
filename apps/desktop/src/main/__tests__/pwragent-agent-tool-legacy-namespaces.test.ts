@@ -15,7 +15,7 @@ describe("PwrAgent legacy agent tool namespaces", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it("routes pwragent_threads calls through the unified thread handler", async () => {
+  it("routes pwragent_threads calls with their call ID through the unified thread handler", async () => {
     const handler = vi.fn(async () => ({
       ok: true as const,
       data: {
@@ -45,6 +45,7 @@ describe("PwrAgent legacy agent tool namespaces", () => {
       context: {
         backend: "codex",
         threadId: "agent-thread",
+        callId: "call-1",
       },
       args: { limit: 5 },
     });

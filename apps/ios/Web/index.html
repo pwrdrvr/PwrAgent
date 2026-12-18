@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>PwrAgent Mobile</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="client.js"></script>
+</head>
+<body>
+  <nav><button id="back" hidden>Back</button><strong id="title">PwrAgent</strong><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button></nav>
+  <aside id="status" role="status">Opening your computers…</aside>
+  <div id="filters" hidden></div>
+  <main id="main"></main>
+  <button id="latest" hidden>↓ New messages</button>
+  <div id="receipt" role="status"></div>
+  <footer hidden>
+    <div class="row"><textarea rows="2" placeholder="Message" aria-label="Message"></textarea><button class="primary" id="send">Send</button></div>
+  </footer>
+  <div id="tabs" role="navigation" aria-label="Work" hidden>
+    <button><svg viewBox="0 0 24 24"><path d="M4 5h12M4 12h16M4 19h16"/></svg>Attention</button>
+    <button><svg viewBox="0 0 24 24"><path d="M2 4h13v10H8l-4 3v-3H2zM15 8h7v12l-4-3h-7v-3"/></svg>Threads</button>
+    <button><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>Reviews</button>
+    <button><svg viewBox="0 0 24 24"><path d="m10 2 4 0 1 3 3-1 3 4-2 2 3 2-1 4-3 0 0 3-4 2-2-2-2 2-4-2v-3H3l-1-4 3-2-2-2 3-4 3 1z"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
+  </div>
+</body>
+</html>

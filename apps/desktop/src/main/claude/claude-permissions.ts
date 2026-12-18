@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
 import type { CanUseTool, Options, PermissionMode } from "@anthropic-ai/claude-agent-sdk";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
   type AppServerPendingRequestNotification,
+  type PendingRequestSubAgentOrigin,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS } from "../agent-tools/pwragent-host-approved-tools";
 import { FORGE_PR_TOOL_OPERATIONS, FORGE_PR_WRITE_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { formatConversationGrantLabel } from "../acp/acp-mcp-permission";
@@ -25,6 +28,14 @@ export const CLAUDE_MCP_GATEWAY_TOOL = `mcp__${PWRAGENT_TOOL_NAMESPACE}__call_mc
 export const CLAUDE_FORGE_TOOLS: readonly string[] = [...FORGE_READ_OPERATIONS, ...FORGE_PR_TOOL_OPERATIONS]
   .map(claudePwragentToolName);
 
+/**
+ * PwrAgent's routine self-governed current-thread and advisory tools, as
+ * Claude names them (to-dos, reviews, local resource checkouts, current-thread
+ * rename, and Agent memory). Matches ACP's `HOST_APPROVED_TOOLS`.
+ */
+export const CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS: readonly string[] = PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS
+  .map(claudePwragentToolName);
+
 /** The forge tools that change the forge, as Claude names them, to their operations. */
 const CLAUDE_FORGE_WRITE_OPERATIONS: ReadonlyMap<string, string> = new Map(FORGE_PR_WRITE_OPERATIONS
   .map((operation) => [claudePwragentToolName(operation), operation]));
@@ -32,6 +43,13 @@ const CLAUDE_FORGE_WRITE_OPERATIONS: ReadonlyMap<string, string> = new Map(FORGE
 function claudePwragentToolName(operation: string): string {
   return `mcp__${PWRAGENT_TOOL_NAMESPACE}__${operation}`;
 }
+
+/** Read-only PwrAgent Token Miser retrieval tools for outputs already produced in this thread. */
+export const CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS: readonly string[] = [
+  "read_token_miser_output",
+  "search_token_miser_output",
+  "read_all_token_miser_output",
+].map(claudePwragentToolName);
 
 /**
  * Tools Claude runs without asking, because PwrAgent decides them itself.
@@ -60,7 +78,12 @@ function claudePwragentToolName(operation: string): string {
  */
 export function claudeAllowedTools(mcpServers: Options["mcpServers"]): string[] {
   return mcpServers && Object.hasOwn(mcpServers, PWRAGENT_TOOL_NAMESPACE)
-    ? [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]
+    ? [
+        CLAUDE_MCP_GATEWAY_TOOL,
+        ...CLAUDE_FORGE_TOOLS,
+        ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+        ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+      ]
     : [];
 }
 
@@ -214,12 +237,31 @@ function claudeApprovalText(
     : undefined;
   if (question) return { prompt: question, reason: question };
   const redactedInput = redactToolArgumentsForDisplay(displayInput(toolName, input));
+  const explicitReason = context.decisionReason ?? context.description ?? context.title;
   return {
     command: toolName === "Bash"
       ? String(input.command ?? "")
       : `${toolName}: ${JSON.stringify(redactedInput)}`,
-    reason: context.decisionReason ?? `Claude requests permission to use ${toolName}.`,
+    reason: explicitReason
+      ? redactSecretStringValue(explicitReason)
+      : `Claude requests permission to use ${toolName}.`,
   };
+}
+
+function claudeBypassSandbox(input: Record<string, unknown>): boolean {
+  for (const key of [
+    "dangerouslyDisableSandbox",
+    "dangerously_disable_sandbox",
+    "bypassSandbox",
+    "BypassSandbox",
+    "bypass_sandbox",
+  ]) {
+    const value = input[key];
+    if (value === true || (typeof value === "string" && value.trim().toLowerCase() === "true")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createClaudePermissionHandler(options: {
@@ -244,6 +286,12 @@ export function createClaudePermissionHandler(options: {
    * configured servers under the same name.
    */
   mcpKey?: () => string | undefined;
+  /** Unwraps a Token Miser PreToolUse-rewritten Bash command so the approval card shows the original command. */
+  resolveOriginalBashCommand?: (toolUseId: string, command: string) => string | undefined;
+  /** Called when the operator declines or cancels a wrapped Bash command so its temporary capture slot is released immediately. */
+  onToolDenied?: (toolUseId: string) => void;
+  /** The task and type of a running sub-agent, by the id Claude reports. */
+  describeSubAgent?: (agentId: string) => { label?: string; role?: string } | undefined;
   request: (request: AppServerPendingRequestNotification, signal: AbortSignal) => Promise<unknown>;
   cancelRequest: (requestId: string, turnId: string) => Promise<void>;
 }): CanUseTool {
@@ -278,7 +326,15 @@ export function createClaudePermissionHandler(options: {
     }
     const requestId = randomUUID();
     const turnId = options.turnId();
-    const redactedArguments = redactToolArgumentsForDisplay(displayInput(toolName, input));
+    const originalBashCommand = toolName === "Bash"
+      && typeof input.command === "string"
+      && context.toolUseID
+      ? options.resolveOriginalBashCommand?.(context.toolUseID, input.command)
+      : undefined;
+    const cardInput = originalBashCommand !== undefined
+      ? { ...input, command: originalBashCommand }
+      : input;
+    const redactedArguments = redactToolArgumentsForDisplay(displayInput(toolName, cardInput));
     const availableDecisions: unknown[] = mcpApproval?.grantKey
       ? [
           "accept",
@@ -287,6 +343,14 @@ export function createClaudePermissionHandler(options: {
           "cancel",
         ]
       : ["accept", "decline", "cancel"];
+    const bypassSandbox = claudeBypassSandbox(cardInput);
+    const blockedPath = typeof context.blockedPath === "string" && context.blockedPath.trim()
+      ? context.blockedPath.trim()
+      : undefined;
+    // A sub-agent's call asks on this session's thread already; name it on the card.
+    const subAgent: PendingRequestSubAgentOrigin | undefined = context.agentID
+      ? { kind: "claude", ...options.describeSubAgent?.(context.agentID) }
+      : undefined;
     const request: AppServerPendingRequestNotification = toolName === "AskUserQuestion"
       ? {
           method: "item/tool/requestUserInput",
@@ -294,6 +358,7 @@ export function createClaudePermissionHandler(options: {
             threadId: options.threadId,
             turnId,
             requestId,
+            ...(subAgent ? { subAgent } : {}),
             questions: Array.isArray(input.questions) ? input.questions.map((value, index) => {
               const question = value as Record<string, unknown>;
               return {
@@ -302,7 +367,15 @@ export function createClaudePermissionHandler(options: {
                 question: String(question.question ?? ""),
                 isOther: true,
                 isSecret: false,
-                options: question.options ?? null,
+                options: Array.isArray(question.options) ? question.options.flatMap((option) => {
+                  if (typeof option?.label !== "string") return [];
+                  const preview = questionnairePreview(option.preview);
+                  return [{
+                    label: option.label,
+                    description: typeof option.description === "string" ? option.description : "",
+                    ...(preview ? { preview } : {}),
+                  }];
+                }) : null,
                 ...(question.multiSelect === true ? { multiSelect: true } : {}),
               };
             }) : [],
@@ -314,9 +387,12 @@ export function createClaudePermissionHandler(options: {
             threadId: options.threadId,
             turnId,
             requestId,
+            ...(subAgent ? { subAgent } : {}),
             itemId: context.toolUseID,
             toolName,
             arguments: redactedArguments,
+            ...(bypassSandbox ? { bypassSandbox: true } : {}),
+            ...(blockedPath ? { blockedPath } : {}),
             ...(mcpApproval
               ? {
                   acpMcpToolName: mcpApproval.acpMcpToolName,
@@ -324,7 +400,7 @@ export function createClaudePermissionHandler(options: {
                   prompt: mcpApproval.prompt,
                   reason: mcpApproval.reason,
                 }
-              : claudeApprovalText(toolName, input, context)),
+              : claudeApprovalText(toolName, cardInput, context)),
             availableDecisions,
           },
         };
@@ -340,8 +416,12 @@ export function createClaudePermissionHandler(options: {
           if (context.signal.aborted) abort();
         }),
       ]);
-      if (context.signal.aborted) return { behavior: "deny", message: "Turn cancelled.", interrupt: true };
+      if (context.signal.aborted) {
+        if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
+        return { behavior: "deny", message: "Turn cancelled.", interrupt: true };
+      }
       if (!response || typeof response !== "object") {
+        if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
         return { behavior: "deny", message: "Permission was not granted." };
       }
       if (toolName === "AskUserQuestion" && "answers" in response
@@ -368,6 +448,7 @@ export function createClaudePermissionHandler(options: {
       if (decision === "accept" || decision === "approve") {
         return { behavior: "allow", updatedInput: input };
       }
+      if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
       return { behavior: "deny", message: "Permission denied by the operator.", interrupt: decision === "cancel" };
     } finally {
       if (abort) context.signal.removeEventListener("abort", abort);

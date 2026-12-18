@@ -1,3 +1,11 @@
+// A lookup immediately after the CNAME write can cache NXDOMAIN for much
+// longer than propagation itself. Share the saved deadline across processes.
+export const DNS_PUBLICATION_DELAY_MS = 120_000;
+
+export function pendingDnsCheck(state: { dnsId?: string; dnsCheckAfter?: number } | undefined): number | undefined {
+  return state?.dnsId && state.dnsCheckAfter && state.dnsCheckAfter > Date.now() ? state.dnsCheckAfter : undefined;
+}
+
 /**
  * Whether a request failed because its host name did not resolve on this
  * computer. Node's `https` reports the code on the error itself; `fetch` wraps
@@ -16,12 +24,10 @@ export function isUnresolvedHost(error: unknown): boolean {
 /**
  * A new endpoint name that does not resolve yet, said as such.
  *
- * A name looked up before it existed — by the operator checking it was free,
- * or by an earlier failed attempt — can be cached as not found for the zone's
- * negative TTL, 30 minutes on Cloudflare's default SOA. Reporting that as a
- * missing feature sends the operator after a setting that is fine.
+ * An OS can retain a negative answer after its upstream resolver has a
+ * positive result. The zone's negative TTL alone cannot predict recovery.
  */
 export function unresolvedHostMessage(host: string): string {
-  return `${host} does not resolve on this computer yet. A new name can take a few minutes to appear, `
-    + "and a lookup made before it existed can be cached as not found for up to 30 minutes. Try again shortly.";
+  return `${host} does not resolve on this computer yet. An earlier “not found” response can stay cached `
+    + "on this computer even after public DNS updates. Wait a few minutes and check again.";
 }

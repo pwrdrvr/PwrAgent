@@ -3,8 +3,9 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createKimiAcpRegistry,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import type { AcpMcpRegistrationSource } from "../acp/acp-client";
 import {
   describe,
   expect,
@@ -105,7 +106,7 @@ describe("DesktopBackendRegistry", () => {
       }),
     ).rejects.toThrow("Codex thread creation failed");
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex", true);
     expect(revoke).toHaveBeenCalledTimes(1);
     await registry.close();
   });
@@ -257,7 +258,7 @@ describe("DesktopBackendRegistry", () => {
       mcpConnectionIds: [PWRGIT_MCP_CONNECTION_ID],
     });
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrgit", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrgit", undefined, undefined, "codex", true);
     const servers = (codexClient.lastStartThreadParams!.config as { mcp_servers: Record<string, unknown> }).mcp_servers;
     expect(Object.keys(servers)[0]).toMatch(/^pwragent_pwrgit_/u);
     expect(Object.values(servers)).toMatchObject([{ command: process.execPath }]);
@@ -395,26 +396,29 @@ describe("DesktopBackendRegistry", () => {
       expect(overlay?.mcpConnectionIds ?? []).toEqual(ids);
     });
 
-    it("passes the defaults to an ACP session before it starts", async () => {
-      const { listConnections, registerBridge } = threadRegistry();
+    it.each(["acp:kimi", "acp:gemini"] as const)("passes default connections through the native fallback for %s", async (backend) => {
+      const { listConnections, registerBridge, bindThread } = threadRegistry();
       const overlayStore = createOverlayStoreMock();
       const { registry, acpClient, acpBackendId } = createKimiAcpRegistry({
+        acpBackendId: backend,
         overlayStore,
         mcpConnectionService: { listConnections, registerBridge },
       });
       onTestFinished(() => registry.close());
+      const startSession = acpClient.startSession.getMockImplementation()!;
+      acpClient.startSession.mockImplementationOnce(async (params) => {
+        expect(registerBridge).not.toHaveBeenCalled();
+        const { additionalMcpRegistration } = params as typeof params & { additionalMcpRegistration?: AcpMcpRegistrationSource };
+        if (typeof additionalMcpRegistration !== "function") throw new Error("Expected a lazy ACP connection registration.");
+        const registration = await additionalMcpRegistration();
+        expect(registration?.servers.map(({ name }) => name)).toEqual(["datadog", "rovo"]);
+        return await startSession(params);
+      });
 
       const result = await registry.startThread({ backend: acpBackendId });
 
       expect(registerBridge.mock.calls.map(([id]) => id)).toEqual(["datadog", "rovo"]);
-      expect(acpClient.startSession).toHaveBeenCalledWith(expect.objectContaining({
-        additionalMcpRegistration: expect.objectContaining({
-          servers: [
-            expect.objectContaining({ name: "datadog" }),
-            expect.objectContaining({ name: "rovo" }),
-          ],
-        }),
-      }));
+      expect(bindThread.mock.calls).toEqual([[result.threadId], [result.threadId]]);
       await expect(overlayStore.getThreadOverlayState({ backend: acpBackendId, threadId: result.threadId }))
         .resolves.toMatchObject({ mcpConnectionIds: ["datadog", "rovo"] });
     });
@@ -790,6 +794,54 @@ describe("DesktopBackendRegistry", () => {
       })).rejects.toThrow("No pending server request");
     },
   );
+
+  // A server someone adds in Settings starts on in new threads. One an agent
+  // registers must not: it would then join every new thread on its own once
+  // a person authorized it for a different reason.
+  it("registers an agent's MCP server off in new threads", async () => {
+    const created: McpConnectionStatus = {
+      id: "acme", displayName: "Acme", serverUrl: "https://mcp.acme.example/mcp",
+      kind: "remote", authMode: "oauth", enabled: true, configured: false,
+      state: "disconnected", createdAt: 0, updatedAt: 0,
+    };
+    const createConnection = vi.fn(async () => created);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/read"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      mcpConnectionService: {
+        registerBridge: vi.fn(),
+        listConnections: vi.fn(async () => []),
+        createConnection,
+        probeConnection: vi.fn(async () => ({ ok: true as const, serverUrl: created.serverUrl, authMode: "oauth" as const })),
+      },
+    });
+    onTestFinished(async () => await registry.close());
+    await registry.publishLocalEvent({
+      backend: "codex",
+      notification: {
+        method: "turn/started",
+        params: { threadId: "create-thread", turnId: "turn-1", turn: { id: "turn-1" } },
+      },
+    });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: "create-thread", turnId: "turn-1",
+        callId: "create-call", requestId: "create-call",
+        namespace: "pwragent", tool: "manage_mcp_connections",
+        arguments: { action: "create", displayName: "Acme", serverUrl: created.serverUrl },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(response).toMatchObject({ success: true });
+    expect(createConnection).toHaveBeenCalledExactlyOnceWith({
+      displayName: "Acme",
+      serverUrl: created.serverUrl,
+      selectForNewThreads: false,
+    });
+  });
 
   it("lists and reloads MCP config through the thread's Codex client", async () => {
     const codexClient = new MockBackendClient({

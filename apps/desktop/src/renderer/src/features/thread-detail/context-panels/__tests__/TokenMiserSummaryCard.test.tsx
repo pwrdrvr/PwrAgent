@@ -150,6 +150,15 @@ describe("TokenMiserSummaryCard", () => {
     expect(card()).toHaveAttribute("data-savings-tier", "over");
   });
 
+  it("shows token savings for a capture-only thread", () => {
+    render(<TokenMiserSummaryCard summary={{
+      decisionCount: 0, boundedCaptureCount: 1, pricedDecisionCount: 0, avoidedParentTokens: 2_000,
+    }} />);
+    expect(screen.getByText("1 capture")).toBeInTheDocument();
+    expect(screen.getByText("2k kept out")).toBeInTheDocument();
+    expect(screen.queryByText("Savings terms")).not.toBeInTheDocument();
+  });
+
   it("drops the unfiltered comparison when the overhead swallows the bill", () => {
     /* An overhead larger than the thread's own bill leaves nothing to compare
        against; "$0.00 unfiltered" would read as a measurement. */
@@ -255,16 +264,13 @@ describe("TokenMiserSummaryCard", () => {
     const bar = document.querySelector(".token-miser-summary-card__split");
     expect(bar).toHaveAttribute("aria-hidden", "true");
     // Shares of the $1.20 the gate could touch, like the window's bar.
-    expect(
-      [...bar!.querySelectorAll("i")].map((part) => [
-        part.getAttribute("data-part"),
-        (part as HTMLElement).style.width,
-      ]),
-    ).toEqual([
-      ["avoided", `${800_000 / 1_200_000 * 100}%`],
-      ["gate", `${150_000 / 1_200_000 * 100}%`],
-      ["revealed", `${250_000 / 1_200_000 * 100}%`],
-    ]);
+    const parts = [...bar!.querySelectorAll<HTMLElement>("i")];
+    expect(parts.map((part) => part.getAttribute("data-part"))).toEqual(["avoided", "gate", "revealed"]);
+    const expectedWidths = [800_000, 150_000, 250_000].map((value) => value / 1_200_000 * 100);
+    parts.forEach((part, index) => {
+      expect(part.style.width).toMatch(/%$/);
+      expect(Number.parseFloat(part.style.width)).toBeCloseTo(expectedWidths[index]!, 4);
+    });
     expect(
       document.querySelector(".token-miser-summary-card__split-caption"),
     ).toHaveTextContent("67% avoided · 13% gate · 20% revealed");

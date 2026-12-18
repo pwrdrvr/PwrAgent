@@ -1572,9 +1572,12 @@ describe("GitDirectoryService", () => {
     ]);
   });
 
-  it("creates distinct worktrees for concurrent launchpads in the same millisecond", async () => {
-    const repoDir = await createFixtureRepo();
+  it("creates distinct default-branch worktrees for concurrent starts from the same worktree", async () => {
+    const repoDir = await realpath(await createFixtureRepo());
     cleanupPaths.push(repoDir);
+    const source = path.join(repoDir, ".worktrees", "parent");
+    runGit(repoDir, ["worktree", "add", "--detach", source, "release"]);
+    runGit(source, ["commit", "--allow-empty", "-m", "Parent's unpublished commit"]);
     const service = new GitDirectoryService({
       resolveWorktreeStorage: () => "in-repo",
     });
@@ -1582,21 +1585,16 @@ describe("GitDirectoryService", () => {
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedTimestamp);
 
     try {
+      const launchpad = {
+        directoryKind: "directory",
+        directoryLabel: "FixtureRepo",
+        directoryPath: source,
+        workMode: "worktree",
+        worktreeBase: "default_branch",
+      } as const;
       const [first, second] = await Promise.all([
-        service.prepareLaunchpadWorkspace({
-          directoryKind: "directory",
-          directoryLabel: "FixtureRepo",
-          directoryPath: repoDir,
-          workMode: "worktree",
-          branchName: "main",
-        }),
-        service.prepareLaunchpadWorkspace({
-          directoryKind: "directory",
-          directoryLabel: "FixtureRepo",
-          directoryPath: repoDir,
-          workMode: "worktree",
-          branchName: "main",
-        }),
+        service.prepareLaunchpadWorkspace(launchpad),
+        service.prepareLaunchpadWorkspace(launchpad),
       ]);
 
       expect(first.workMode).toBe("worktree");
@@ -1604,6 +1602,7 @@ describe("GitDirectoryService", () => {
       expect(first.cwd).toBeDefined();
       expect(second.cwd).toBeDefined();
       expect(first.cwd).not.toBe(second.cwd);
+      expect([first.cwd, second.cwd]).not.toContain(toForwardSlashes(source));
       expect(
         [
           path.basename(path.dirname(first.cwd!)),
@@ -1613,9 +1612,12 @@ describe("GitDirectoryService", () => {
         fixedTimestamp.toString(36),
         (fixedTimestamp + 1).toString(36),
       ]);
-      expect(runGit(first.cwd!, ["rev-parse", "HEAD"])).toBe(
-        runGit(second.cwd!, ["rev-parse", "HEAD"]),
-      );
+      const base = runGit(repoDir, ["rev-parse", "main"]);
+      expect(runGit(first.cwd!, ["rev-parse", "HEAD"])).toBe(base);
+      expect(runGit(second.cwd!, ["rev-parse", "HEAD"])).toBe(base);
+      await expect(service.prepareLaunchpadWorkspace({
+        ...launchpad, directoryPath: second.cwd, workMode: "local",
+      })).resolves.toMatchObject({ cwd: second.cwd, workMode: "local" });
     } finally {
       nowSpy.mockRestore();
     }

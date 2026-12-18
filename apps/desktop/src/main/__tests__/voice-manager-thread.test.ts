@@ -1,128 +1,98 @@
-// Resolving the Voice manager thread director voice talks through. Like the
-// Star Map manager, the quiet failures are a second manager on every start
-// and a reopened thread that is gone. Voice adds one: the thread must be
-// Codex, because live voice is a Codex App Server capability.
-import { promises as fs } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  isVoiceManagerThread,
-  openVoiceManagerThread,
-  VOICE_MANAGER_THREAD_TITLE,
-} from "../native-voice/voice-manager-thread";
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { DirectorVoiceTurn, retireLegacyVoiceManager } from "../native-voice/voice-manager-thread";
 
-let workspace: string;
-
-beforeEach(async () => {
-  workspace = await fs.mkdtemp(path.join(os.tmpdir(), "voice-manager-"));
+it("detaches only the exact saved manager identity after it goes idle", async () => {
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), async (active, changed) => {
+    const original = { backend: "codex", threadId: "renamed-legacy-manager" };
+    const replacement = { backend: "codex", threadId: "newer-saved-identity" };
+    let remembered: typeof original | undefined = original;
+    const history = new Map([[original.threadId, ["Earlier voice", "User work"]], ["other", ["Voice manager"]]]);
+    const clearVoiceManagerThread = vi.fn((identity: typeof original) => {
+      if (identity.threadId === remembered?.threadId) remembered = undefined;
+    });
+    await retireLegacyVoiceManager({ getVoiceManagerThread: () => remembered, clearVoiceManagerThread }, async (identity) => {
+      expect(identity).toEqual(original);
+      if (changed) remembered = replacement;
+      return !active;
+    });
+    expect(remembered).toEqual(changed ? replacement : active ? original : undefined);
+    expect(history.get(original.threadId)).toEqual(["Earlier voice", "User work"]);
+    expect(history.get("other")).toEqual(["Voice manager"]);
+  }), { numRuns: 5 });
 });
-afterEach(async () => {
-  await fs.rm(workspace, { recursive: true, force: true });
+
+it("settles multiple pending requests and fences a replay of the completed worker turn", async () => {
+  const emit = vi.fn();
+  const turn = new DirectorVoiceTurn(emit);
+  const threadId = "private-worker";
+  const turnId = "voice-turn";
+  const started = { method: "turn/started" as const, params: { threadId, turn: { id: turnId } } };
+  turn.observe(started);
+  const approval = (requestId: string) => ({
+    method: "item/commandExecution/requestApproval" as const,
+    params: { threadId, turnId, requestId, command: "pwd" },
+  });
+  const first = turn.request(approval("first"));
+  const second = turn.request(approval("second"));
+  expect(emit).toHaveBeenLastCalledWith({ type: "request", request: approval("first") });
+  turn.respond({ sessionId: "director", requestId: "first", response: { decision: "accept" } });
+  await expect(first).resolves.toEqual({ decision: "accept" });
+  expect(emit).toHaveBeenLastCalledWith({ type: "request", request: approval("second") });
+  turn.observe({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } } });
+  await expect(second).resolves.toEqual({ decision: "cancel" });
+  turn.observe(started);
+  expect(turn.ownsTurn(turnId)).toBe(false);
+  await expect(turn.request(approval("late"))).resolves.toEqual({ decision: "cancel" });
 });
 
-function deps(options: {
-  remembered?: { backend: string; threadId: string };
-  threads?: Array<{ id: string; archivedAt?: number }>;
-  launchpadBackend?: string;
-  tokenMiserEnabled?: boolean;
-} = {}) {
-  const startThread = vi.fn(async (_params: Record<string, unknown>) => ({ backend: "codex", threadId: "sample-made" }));
-  const renameThread = vi.fn(async () => ({}));
-  const setThreadTokenMiser = vi.fn(async () => ({}));
-  const setVoiceManagerThread = vi.fn();
-  const listThreads = vi.fn(async () => options.threads ?? []);
-  return {
-    startThread, renameThread, setThreadTokenMiser, setVoiceManagerThread, listThreads,
-    deps: {
-      workspaceDir: () => workspace,
-      registry: { startThread, renameThread, listThreads, setThreadTokenMiser } as never,
-      overlayStore: {
-        getVoiceManagerThread: () => options.remembered,
-        getThreadOverlayState: async () =>
-          options.tokenMiserEnabled === undefined ? undefined : { tokenMiserEnabled: options.tokenMiserEnabled },
-        setVoiceManagerThread,
-        getLaunchpadDefaults: async () => ({
-          backend: options.launchpadBackend ?? "codex",
-          executionMode: "default" as const,
-          model: "sample-model",
-          reasoningEffort: "medium",
-        }),
-      } as never,
-    },
+it("keeps nonblocking input answerable after the turn finishes and the worker reports idle", async () => {
+  const emit = vi.fn();
+  const turn = new DirectorVoiceTurn(emit);
+  const threadId = "private-worker";
+  const turnId = "voice-turn";
+  turn.observe({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  const request = {
+    method: "item/tool/requestUserInput",
+    params: { threadId, turnId, requestId: "async-input", isBlocking: false, questions: [] },
   };
+  const pending = turn.request(request);
+  turn.observe({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } } });
+  turn.reconcileIdle();
+  expect(turn.ownsTurn(turnId)).toBe(false);
+  expect(emit).toHaveBeenCalledWith({ type: "request", request });
+  const response = { answers: { sample: { answers: ["Yes"] } } };
+  turn.respond({ sessionId: "director", requestId: "async-input", response });
+  await expect(pending).resolves.toEqual(response);
+});
+
+async function replayTurnlessQuestion(terminal: "turn/completed" | "turn/cancelled", nextTurnStartsEarly: boolean) {
+  const emit = vi.fn();
+  const turn = new DirectorVoiceTurn(emit);
+  const threadId = "private-worker";
+  const start = (id: string) => turn.observe({ method: "turn/started", params: { threadId, turn: { id } } });
+  start("first");
+  const question = {
+    method: "mcpServer/elicitation/request" as const,
+    params: { threadId, turnId: null, requestId: "first-question", serverName: "server", mode: "form" as const, _meta: null, message: "Continue?" },
+  };
+  const pending = turn.request(question);
+  expect(emit).toHaveBeenLastCalledWith({ type: "request", request: question });
+  if (nextTurnStartsEarly) start("next");
+  turn.observe(terminal === "turn/completed"
+    ? { method: terminal, params: { threadId, turnId: "first", turn: { id: "first", status: "completed", output: [] } } }
+    : { method: terminal, params: { threadId, turnId: "first", turn: { id: "first", status: "cancelled", output: [] } } });
+  expect(() => turn.respond({ sessionId: "voice", requestId: "first-question", response: {} })).toThrow("no longer pending");
+  await expect(pending).resolves.toEqual({ action: "cancel", content: null, _meta: null });
+  if (!nextTurnStartsEarly) start("next");
+  expect(turn.ownsTurn("next")).toBe(true);
+  expect(emit.mock.calls.filter(([event]) => event.type === "request").at(-1)?.[0]).toEqual({ type: "request" });
 }
 
-describe("Voice manager thread", () => {
-  it("creates a titled Codex thread with its instructions in its own workspace", async () => {
-    const f = deps();
-    expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-made", created: true });
-    expect(f.startThread).toHaveBeenCalledWith(expect.objectContaining({
-      backend: "codex", cwd: workspace, model: "sample-model", reasoningEffort: "medium", tokenMiserEnabled: false,
-      agent: expect.objectContaining({ instructions: expect.stringContaining("read_operator_focus") }),
-    }));
-    expect(f.renameThread).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-made", name: VOICE_MANAGER_THREAD_TITLE });
-    expect(f.setVoiceManagerThread).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-made" });
-    for (const name of ["AGENTS.md", "CLAUDE.md"]) {
-      const written = await fs.readFile(path.join(workspace, name), "utf8");
-      // The mic's hover card promises these: an attention summary across
-      // machines, and a new thread in a project on a named machine.
-      for (const tool of ["search_threads", "list_attention_threads", "list_instance_projects", "create_instance_thread"]) {
-        expect(written).toContain(tool);
-      }
-      // On a launchpad, the spoken request is the new thread's task.
-      expect(written).toContain("read_operator_focus reports a launchpad");
-      // handoff_task asks its questions on this thread, which nobody reads,
-      // and a named model comes from the instance's listed backends.
-      expect(written).toContain("Never use handoff_task");
-      expect(written).not.toMatch(/with handoff_task/);
-      expect(written).toContain("backends list_instance_projects returns");
-    }
-  });
+it("retires a turnless MCP question with the turn that admitted it", () => replayTurnlessQuestion("turn/completed", false));
 
-  it("turns Token Miser off on a remembered manager that still has it", async () => {
-    const f = deps({ remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept" }] });
-    await openVoiceManagerThread(f.deps);
-    expect(f.setThreadTokenMiser).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-kept", enabled: false });
-  });
-
-  it("leaves a remembered manager alone once Token Miser is off", async () => {
-    const f = deps({
-      remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept" }], tokenMiserEnabled: false,
-    });
-    await openVoiceManagerThread(f.deps);
-    expect(f.setThreadTokenMiser).not.toHaveBeenCalled();
-  });
-
-  it("still opens the manager when Token Miser cannot be turned off", async () => {
-    const f = deps({ remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept" }] });
-    f.setThreadTokenMiser.mockRejectedValueOnce(new Error("sample store down"));
-    expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
-  });
-
-  it("reopens the remembered thread instead of creating a second one", async () => {
-    const f = deps({ remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept" }] });
-    expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
-    expect(f.startThread).not.toHaveBeenCalled();
-  });
-
-  it("replaces an archived manager", async () => {
-    const f = deps({ remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept", archivedAt: 1 }] });
-    expect(await openVoiceManagerThread(f.deps)).toMatchObject({ created: true, threadId: "sample-made" });
-  });
-
-  it("starts on Codex without another provider's model when the launchpad defaults elsewhere", async () => {
-    const f = deps({ launchpadBackend: "claude" });
-    await openVoiceManagerThread(f.deps);
-    const params = f.startThread.mock.calls[0][0];
-    expect(params.backend).toBe("codex");
-    expect(params).not.toHaveProperty("model");
-    expect(params).not.toHaveProperty("reasoningEffort");
-  });
-
-  it("answers whether a thread is the manager", () => {
-    const store = { getVoiceManagerThread: () => ({ backend: "codex", threadId: "sample-kept" }) };
-    expect(isVoiceManagerThread("sample-kept", store)).toBe(true);
-    expect(isVoiceManagerThread("sample-other", store)).toBe(false);
-  });
+it("keeps turnless questions scoped when start and terminal notices overlap", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom("turn/completed" as const, "turn/cancelled" as const), fc.boolean(), replayTurnlessQuestion,
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });

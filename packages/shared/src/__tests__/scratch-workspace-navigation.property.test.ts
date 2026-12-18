@@ -1,7 +1,8 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { classifyDirectory } from "../directory-navigation";
-import { findRemoteHomeDirectoryIndex } from "../federation-project-match";
+import { rankDirectoryMentionMatches } from "../directory-mention-match";
+import { buildDirectorySummaries, classifyDirectory } from "../directory-navigation";
+import { findRemoteHomeDirectoryIndex, remoteThreadPlaceholderDirectory } from "../federation-project-match";
 import { buildNavigationSnapshot } from "../navigation-state";
 import type { AppServerThreadSummary } from "../contracts/normalized-app-server";
 
@@ -65,4 +66,111 @@ it("keeps worktree placement independent of a same-named inactive scratch link",
   fc.assert(fc.property(fc.constantFrom("/state", "C:/Outpost"), fc.nat(), (home, suffix) => {
     checkInactiveWorktreeAlias(home, `catalog-${suffix}`);
   }));
+});
+
+function checkCanonicalScratchLabel(params: {
+  windows: boolean;
+  legacyHomeDir: boolean;
+  profileName?: string;
+  persistedLaunchpadLabel?: string;
+  remoteLinkedLabel: string;
+}) {
+  const baseHome = params.windows ? "C:/Users/dev" : "/Users/dev";
+  const dotDir = params.legacyHomeDir ? ".pwragnt" : ".pwragent";
+  const root = params.profileName
+    ? `${baseHome}/${dotDir}/profiles/${params.profileName}/projects`
+    : `${baseHome}/${dotDir}/projects`;
+  const rawPath = `${root}/2026-12-01-a1b2c3`;
+  const threadPath = params.windows ? rawPath.replaceAll("/", "\\") : rawPath;
+  const linked = {
+    id: threadPath,
+    kind: "local" as const,
+    label: params.remoteLinkedLabel,
+    path: threadPath,
+  };
+  const classified = classifyDirectory(linked);
+  const key = `workspace:${root}`;
+  const summaries = buildDirectorySummaries({
+    threads: [
+      {
+        id: "t1",
+        source: "codex",
+        title: "Scratch chat",
+        titleSource: "explicit",
+        updatedAt: 1_000,
+        createdAt: 900,
+        linkedDirectories: [linked],
+        inbox: { inInbox: false },
+      },
+    ],
+    launchpadsByKey: params.persistedLaunchpadLabel !== undefined
+      ? {
+          [key]: {
+            directoryKey: key,
+            directoryKind: "workspace",
+            directoryLabel: params.persistedLaunchpadLabel,
+            directoryPath: root,
+            backend: "codex",
+            executionMode: "default",
+            workMode: "local",
+            prompt: "draft",
+            createdAt: 1_000,
+            updatedAt: 1_100,
+          },
+        }
+      : undefined,
+    workspaceRoots: [root],
+  });
+  const workspaceSummary = summaries.find((summary) => summary.kind === "workspace");
+  const placeholder = remoteThreadPlaceholderDirectory({ linkedDirectories: [linked] });
+  const mentionMatches = rankDirectoryMentionMatches(
+    [{ kind: "workspace", label: params.persistedLaunchpadLabel || "Workspaces", path: root }],
+    "Scratch",
+  );
+
+  expect({
+    classifiedKind: classified.kind,
+    classifiedLabel: classified.label,
+    summaryLabel: workspaceSummary?.label,
+    launchpadLabel: workspaceSummary?.launchpad?.directoryLabel,
+    placeholderLabel: placeholder?.label,
+    mentionMatched: mentionMatches.length,
+  }).toEqual({
+    classifiedKind: "workspace",
+    classifiedLabel: "Scratch",
+    summaryLabel: "Scratch",
+    launchpadLabel: params.persistedLaunchpadLabel !== undefined ? "Scratch" : undefined,
+    placeholderLabel: "Scratch",
+    mentionMatched: 1,
+  });
+}
+
+// Pinned counterexample: persisted SQLite workspace launchpad carrying legacy "Workspaces" label.
+it("canonicalizes legacy Workspaces launchpads and scratch paths to Scratch", () => {
+  checkCanonicalScratchLabel({
+    windows: false,
+    legacyHomeDir: false,
+    profileName: "default",
+    persistedLaunchpadLabel: "Workspaces",
+    remoteLinkedLabel: "2026-12-01-a1b2c3",
+  });
+});
+
+it("labels every scratch workspace Scratch across classification, launchpads, placeholders, and mentions", () => {
+  fc.assert(
+    fc.property(
+      fc.record({
+        windows: fc.boolean(),
+        legacyHomeDir: fc.boolean(),
+        profileName: fc.option(fc.constantFrom("default", "work"), { nil: undefined }),
+        persistedLaunchpadLabel: fc.option(
+          fc.constantFrom("Workspaces", "Scratch", "", "workspace:/tmp/projects"),
+          { nil: undefined },
+        ),
+        remoteLinkedLabel: fc.constantFrom("Workspaces", "Scratch", "2026-12-01-a1b2c3"),
+      }),
+      checkCanonicalScratchLabel,
+    ),
+    { numRuns: 50 },
+  );
 });

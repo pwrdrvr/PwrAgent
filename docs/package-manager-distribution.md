@@ -17,8 +17,9 @@ Without it, synchronization waits for the tap schedule for up to 35 minutes.
 The tap uses its own `GITHUB_TOKEN` for publication. Homebrew does not need
 `DISTRIBUTION_TOKEN`, a Winget fork, CLA acceptance, or Microsoft review.
 
-The cask selects arm64 on Apple Silicon and universal on Intel, derives minimum
-macOS from the tagged release configuration, and preserves `~/.pwragent` on
+The cask selects arm64 on Apple Silicon. The Intel download is x64 for the
+native release pair and Universal for older releases. The tap derives minimum
+macOS from the tagged release configuration and preserves `~/.pwragent` on
 uninstall. Tap validation uses isolated Intel/Apple Silicon runners for fresh
 installation, upgrade from the published version, app identity/version/minimum
 OS, architectures, Developer ID, Gatekeeper, stapled notarization, and uninstall.
@@ -51,6 +52,15 @@ Already published tap versions make no installer requests, even after cache
 expiry or validator changes. Identical successful unpublished validations reuse
 trusted success records; changed inputs require fresh coverage using artifact
 bytes. Missing caches never authorize release-download fallback.
+
+On Dec 4, 2026 UTC, promoting v1.6.3 while its original run still awaited npm
+verification triggered a Winget prepare failure. The installer archives were
+already retained, but the run had yet to conclude successfully. Winget stopped
+at artifact selection. The original run completed at 21:43 UTC, and the later
+tap run used its DMGs and seeded the Homebrew caches.
+[Winget prepare](https://github.com/pwrdrvr/PwrAgent/actions/runs/47426335721),
+[original build](https://github.com/pwrdrvr/PwrAgent/actions/runs/47199018682),
+[tap reconciliation](https://github.com/pwrdrvr/homebrew-tap/actions/runs/47433518008).
 
 ## Winget validation and submission
 
@@ -120,7 +130,8 @@ downloaded-byte integrity, native install/upgrade success, or client discovery.
 
 ## Stable promotion and verification
 
-1. Promote the authorized stable release; keep product publication separate from
+1. Follow the [promotion preflight](desktop-release-runbook.md#promoting-a-release-to-latest)
+   before promoting the authorized stable release. Keep product publication separate from
    package-manager repair. Events emitted by `GITHUB_TOKEN` may not start another
    workflow, so explicitly dispatch `homebrew.yml` if immediate follow-up is
    needed. The tap schedule independently reconciles missed events.

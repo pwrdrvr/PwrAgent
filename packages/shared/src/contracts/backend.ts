@@ -1,6 +1,8 @@
 import type { AppServerBackendKind, ThreadExecutionMode } from "./normalized-app-server";
 import type { FederationTarget } from "./federation";
-import type { DesktopProviderModelDefaults, DesktopUpdateChannel } from "./settings";
+import type { DesktopProviderModelDefaults } from "./settings";
+
+export type AntigravityQuotaPool = "gemini" | "claude-gpt";
 
 export type BackendSourceKind = "builtin" | "acp";
 
@@ -78,12 +80,27 @@ export type BackendAcpRuntimeModelState = {
   availableModels: BackendAcpRuntimeModel[];
 };
 
+export type BackendAcpAuthMethod = {
+  id: string;
+  name: string;
+  description?: string;
+  type?: string;
+  args?: string[];
+  /** Environment variable names advertised by this auth method (values omitted for safety). */
+  envKeys?: string[];
+};
+
 export type BackendAcpRuntimeAgentCapabilities = {
   loadSession?: boolean;
   sessionHistoryReplay?: boolean;
   session?: {
+    list?: boolean;
+    resume?: boolean;
     close?: boolean;
+    delete?: boolean;
+    fork?: boolean;
     cancel?: boolean;
+    additionalDirectories?: boolean;
   };
   prompt?: {
     image?: boolean;
@@ -93,7 +110,13 @@ export type BackendAcpRuntimeAgentCapabilities = {
   mcp?: {
     http?: boolean;
     sse?: boolean;
+    acp?: boolean;
+    stdio?: boolean;
   };
+  auth?: {
+    logout?: boolean;
+  };
+  providers?: boolean;
   raw?: unknown;
 };
 
@@ -102,14 +125,16 @@ export type BackendAcpRuntimeCapabilities = {
   status: BackendAcpRuntimeDiscoveryStatus;
   discoveredAt?: number;
   checkedAt?: number;
-  source?: "initialize" | "session-new" | "session-load" | "local-probe";
+  source?: "initialize" | "session-new" | "session-load" | "local-probe" | "models-update";
   protocolVersion?: number;
+  protocolGeneration?: 1 | 2;
   agentInfo?: {
     name?: string;
     title?: string;
     version?: string;
   };
   agentCapabilities?: BackendAcpRuntimeAgentCapabilities;
+  authMethods?: BackendAcpAuthMethod[];
   configOptions?: BackendAcpRuntimeConfigOption[];
   modes?: BackendAcpRuntimeModeState;
   models?: BackendAcpRuntimeModelState;
@@ -210,6 +235,25 @@ export type BackendCapabilities = {
    * so a viewer never offers a rewind the owner would refuse.
    */
   threadRewind?: ThreadRewindSupport;
+  /**
+   * Which replies a fork can start from (`ForkThreadRequest.lastTurnId` /
+   * `beforeTurnId`). Absent on backends that cannot fork, and on federation
+   * owners that predate mid-thread fork, which still fork at the tip when
+   * `forkThread` is set. A viewer never sends a turn boundary the owner would
+   * refuse.
+   */
+  threadForkFromTurn?: ThreadForkFromTurnSupport;
+};
+
+/** Where in a thread's history a fork can start. */
+export type ThreadForkFromTurnSupport = {
+  /**
+   * `any-turn`: the fork can end at any completed turn. `latest-turn`: only
+   * at the thread's tip, so a fork from an earlier reply is refused (ACP
+   * `session/fork` takes no turn boundary; Codex App Servers before 0.144
+   * have no `lastTurnId`).
+   */
+  scope: "any-turn" | "latest-turn";
 };
 
 /** What a provider can put back when it rewinds a thread. */
@@ -220,7 +264,16 @@ export type ThreadRewindSupport = {
   undo: boolean;
 };
 
+export type ModelOptionSelections = Record<string, string | boolean>;
+
+export type ModelOptionDescriptor = { id: string; label: string } & (
+  | { kind: "select"; choices: { value: string; label: string }[]; defaultValue?: string }
+  | { kind: "boolean"; defaultValue?: boolean }
+);
+
 export type BackendModelOption = {
+  options?: ModelOptionDescriptor[];
+  availableAccessPrograms?: import("../codex-daybreak").ModelAccessPrograms;
   id: string;
   label?: string;
   /**
@@ -234,6 +287,11 @@ export type BackendModelOption = {
   /** Discovered serving capacity, separate from a provider's execution cap. */
   contextWindow?: number;
   current?: boolean;
+  /**
+   * Of a Claude model's paired `X[200k]` and `X[1m]` rows, the one the
+   * Default context window runs, which a saved bare `X` therefore selects.
+   */
+  defaultContextVariant?: boolean;
   /** Older or secondary catalog models shown in the Other Models submenu. */
   other?: boolean;
   defaultReasoningEffort?: string;
@@ -251,6 +309,8 @@ export type BackendModelOption = {
    * the runtime capability.
    */
   supportsImage?: boolean;
+  /** True only when the ordinary-turn catalog explicitly advertises audio. */
+  supportsAudio?: boolean;
 };
 
 /**
@@ -278,6 +338,41 @@ export type CodexModelProviderCatalogState = {
   error?: string;
   /** When the last successful read finished, in epoch milliseconds. */
   readAt?: number;
+  /** Last explicit connection-test verdict for harness compatibility, kept in memory. */
+  harnessSupport?: "both" | "codex-only" | "opencode-only";
+  /** Short note explaining `harnessSupport`, e.g. why one harness failed at the last test. */
+  harnessSupportNote?: string;
+};
+
+/**
+ * What one OpenCode third-party provider's catalog read found, whether it came
+ * from a saved model provider or a standalone API key in the vault.
+ */
+export type OpenCodeModelProviderCatalogState = CodexModelProviderCatalogState & {
+  source: "provider" | "vault";
+  /** Vault record id for standalone entries or linked providers (never the secret). */
+  apiKeyId?: string;
+  /** Vault record display name, when `source === "vault"` (never the secret). */
+  apiKeyName?: string;
+  /** Normalized endpoint base URL (secret-free). */
+  baseUrl?: string;
+  /** Display label already formatted as `OC <name>`. */
+  label: string;
+};
+
+/**
+ * A vault API key opted into model providers that OpenCode did not turn into a
+ * standalone provider, and why.
+ */
+export type OpenCodeSkippedVaultKey = {
+  apiKeyName: string;
+  /**
+   * `covered`: another entry already uses its endpoint. `no-base-url`: a custom
+   * key without one. `incompatible`: not an OpenAI-compatible provider.
+   * `origin-mismatch`: the key is pinned to another origin than the endpoint.
+   */
+  reason: "covered" | "no-base-url" | "incompatible" | "origin-mismatch";
+  coveredBy?: string;
 };
 
 export type BackendLaunchpadOptions = {
@@ -359,6 +454,18 @@ export type BackendSummary = {
    * say why. Codex only. Absent on owners that predate it.
    */
   codexModelProviders?: CodexModelProviderCatalogState[];
+  /**
+   * Third-party OpenAI-compatible providers exposed through OpenCode ACP,
+   * including both configured model providers and standalone vault entries.
+   * OpenCode only. Absent on owners that predate it.
+   */
+  openCodeModelProviders?: OpenCodeModelProviderCatalogState[];
+  /**
+   * Vault API keys opted into model providers that OpenCode skipped when
+   * deriving standalone providers (duplicate endpoint, missing base URL, or
+   * non-OpenAI-compatible provider). OpenCode only.
+   */
+  openCodeSkippedKeys?: OpenCodeSkippedVaultKey[];
   kind: AppServerBackendKind;
   source?: BackendSourceKind;
   label: string;
@@ -400,6 +507,10 @@ export type BackendSummary = {
   rateLimitsObservedAt?: number;
   /** Opaque account group captured by the request that observed these limits. */
   rateLimitsAccountKey?: string;
+  /** Epoch milliseconds when the owning provider account can dispatch again. */
+  quotaHeldUntil?: number;
+  /** Effective AGY deadlines, including any account-wide hold. An absent pool in this map is available. */
+  quotaHeldUntilByPool?: Partial<Record<AntigravityQuotaPool, number>>;
   serverName?: string;
   serverVersion?: string;
   methods: string[];
@@ -416,8 +527,10 @@ export type BackendSummary = {
 };
 
 export type ListBackendsRequest = {
-  /** Refresh account quotas for already discovered providers that support it. */
+  /** Refresh quotas that support background reads. */
   refreshRateLimits?: boolean;
+  /** A visible, focused viewer requested Antigravity usage and awaits the result. */
+  refreshAntigravityQuota?: true;
   includeUnavailable?: boolean;
   /**
    * Re-read model capabilities before describing providers. A backend id
@@ -509,51 +622,11 @@ export type AcpAgentSettingsEntry = {
    *  `probe-timed-out` is retryable; the other reasons are definitive failures. */
   rejectedInstances?: AcpRejectedAgentInstance[];
   activeCommand?: string;
-  /** The active install is a PwrAgent-supplied build (managed download or app
-   *  bundle) rather than a vendor install. Those runtimes follow the verified
-   *  PwrAgent release feed, so vendor update notices never apply to them. */
+  /** The active install is PwrAgent's managed install rather than a separate
+   *  PATH/manual install, so external vendor update notices do not apply. */
   pwrAgentManagedRuntime?: boolean;
-  /** State of the PwrAgent-managed build channel for this agent (Grok only
-   *  today). Present whenever the channel is enabled, whether or not the
-   *  active runtime happens to be one of its builds. */
-  managedBuild?: AcpManagedBuildStatus;
   enabled?: boolean;
   preference?: AcpAgentPreference;
-};
-
-/**
- * The PwrAgent-managed build channel, as the settings pane needs to describe
- * it. Distinct from `AcpAgentUpdateStatus`, which reports the *vendor*
- * updater's answer about a vendor install: the two channels publish different
- * artifacts under different version strings, and a surface must never describe
- * one in the other's terms.
- */
-export type AcpManagedBuildStatus = {
-  /** GitHub repository the channel publishes from, e.g. `pwrdrvr/grok-build`. */
-  repository: string;
-  /** Track this profile follows: promoted releases only, or the newest build
-   *  whether or not it has been promoted. */
-  channel: DesktopUpdateChannel;
-  /** Newest promoted tag the last check saw. Absent until a check has run, or
-   *  when the check fell back to a source that cannot report promotion. */
-  latestTag?: string;
-  /** Newest tag overall the last check saw. Equal to `latestTag` whenever the
-   *  newest build has been promoted — the state both tracks share. */
-  prereleaseTag?: string;
-  /** Newest verified build installed on this machine by the last check. */
-  installedTag?: string;
-  /** Release tag of the active runtime, when that runtime is a managed build.
-   *  Absent when a vendor install or the app-bundled copy is active. */
-  activeTag?: string;
-  /** When the last release check ran. */
-  checkedAt?: number;
-  /** When `installedTag` was installed. */
-  installedAt?: number;
-  /** `installedTag` is installed and ready but something is holding an older
-   *  managed build in place for new threads — in practice a manual path
-   *  override pinning one version directory. The one managed-channel state
-   *  that never resolves on its own. */
-  pinnedBehind?: boolean;
 };
 
 export type AcpAgentUpdateStatus = {
@@ -583,13 +656,6 @@ export type AcpAgentInstance = {
   version?: string;
   /** How the path was found: user override, a `PATH` match, or a fallback path. */
   source: AcpAgentInstanceSource;
-  /** PwrAgent supplied this executable — a managed download or the copy inside
-   *  the app bundle. A vendor install leaves it unset. Independent of whether
-   *  this is the *newest* build: provenance does not change when the channel
-   *  publishes a newer tag. */
-  pwrAgentBuild?: boolean;
-  /** Release tag of a managed download, when the executable is one. */
-  pwrAgentBuildTag?: string;
 };
 
 /** An executable that was found but did not pass ACP discovery. A timed-out

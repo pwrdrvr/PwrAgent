@@ -23,7 +23,7 @@ import {
   threadTodoSteps,
 } from "@pwragent/shared/contracts/thread-todos";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
-import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import {
   MAX_HANDS_OFF_RULE_TEXT,
   normalizeHandsOffRepository,
@@ -35,6 +35,8 @@ import type {
   AgentToolDispatchResult,
 } from "./agent-tool-definition.js";
 import { agentToolFailure, agentToolSuccess } from "./agent-tool-definition.js";
+import { localMemberRole } from "../member-containment";
+import { getOptionalOwnerHostServices } from "../owner-host";
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { buildInitialContinueAfterInputSchema } from "./continue-after-schema.js";
 import type {
@@ -79,15 +81,31 @@ const CLAIM_GUIDANCE = [
 ].join(" ");
 
 type ThreadTodoToolContext = {
+  draftsOnly?: boolean;
+  turnId?: string;
   backend: AppServerBackendKind;
   threadId: string;
+  /** Internal-only: set by ForgeToolBridge when merge_pull_request raises a durable approval card. */
+  bypassMergeOfferGate?: boolean;
 };
 
-/**
- * The calling thread comes from the tool call context, never from the
- * arguments, so a thread can only raise and resolve its own cards.
- */
+type TodoOwner = Pick<ThreadTodoToolContext, "backend" | "threadId">;
+
+export type LegacyParentResolver = (child: TodoOwner, parentId: string) => AppServerBackendKind | undefined;
+
+const OWNER_PROPERTIES = {
+  backend: { type: "string", description: "Local descendant's provider. Supply with threadId." },
+  threadId: { type: "string", description: "Local descendant's thread ID. Supply with backend." },
+};
+const OWNER_GUIDANCE =
+  "Defaults to this thread. Coordinators can pass backend and threadId together for one local child or deeper descendant without waking it.";
+
 export type PwrAgentThreadTodoHandler = {
+  loadLegacyParentResolver?: () => Promise<LegacyParentResolver>;
+  readParentSnapshot?: <T>(inspect: (lookup: (owner: TodoOwner) => Pick<
+    ThreadOverlayState, "backend" | "threadId" | "parentThreadId" | "parentThreadBackend"
+      | "parentThreadInstanceId" | "archiveTombstonedAt"
+  > | undefined) => T) => T;
   reviews?: PwrAgentThreadReviewHandler;
   /** Returns IDs whose import failed and may be retried with a later read. */
   importReviews?: (context: ThreadTodoToolContext, entries: AppServerThreadReviewEntry[]) => readonly string[] | void;
@@ -134,15 +152,50 @@ export function isPwrAgentThreadTodoToolName(
   return (PWRAGENT_THREAD_TODO_OPERATION_NAMES as readonly string[]).includes(tool);
 }
 
+const textField = { type: "string" };
+const checklist = { type: "array", items: textField };
+const draftFields = { title: textField, detail: textField, key: textField, items: checklist, prerequisites: checklist };
+const proposalFields = { type: { type: "string", enum: ["start_thread"] }, prompt: textField, title: textField };
+const containedFields = {
+  add_todo: {
+    ...draftFields,
+    action: { type: "object", additionalProperties: false, properties: proposalFields, required: ["type", "prompt"] },
+  },
+  update_todo: { ...draftFields, id: textField, check: checklist, uncheck: checklist, prompt: textField },
+  list_todos: { status: { type: "string", enum: ["open", "done", "dismissed", "all"] } },
+  resolve_todo: {
+    id: textField, key: textField, status: { type: "string", enum: ["done", "dismissed"] },
+    allowOpenItems: { type: "boolean" },
+  },
+} satisfies Record<PwrAgentThreadTodoOperationName, Record<string, unknown>>;
+
+function containedCards(): boolean {
+  return !!getOptionalOwnerHostServices() && localMemberRole() === "contained";
+}
+
+function acceptsDraft(operation: PwrAgentThreadTodoOperationName, args: Record<string, unknown>): boolean {
+  if (Object.keys(args).some((key) => !Object.hasOwn(containedFields[operation], key))) return false;
+  const action = args.action;
+  return action === undefined || (operation === "add_todo" && !!action && typeof action === "object"
+    && !Array.isArray(action) && "type" in action && action.type === "start_thread"
+    && Object.keys(action).every((key) => Object.hasOwn(proposalFields, key)));
+}
+
 export function buildPwrAgentThreadTodoToolDefinitions(
   handler: PwrAgentThreadTodoHandler | undefined,
 ): AgentToolDefinition<PwrAgentThreadTodoOperationName>[] {
+  const restricted = containedCards();
   return PWRAGENT_THREAD_TODO_OPERATION_NAMES.map((operation) => ({
     namespace: PWRAGENT_TOOL_NAMESPACE,
     name: operation,
     annotations: { readOnlyHint: operation === "list_todos" },
-    description: descriptionForOperation(operation),
-    inputSchema: inputSchemaForOperation(operation),
+    description: restricted
+      ? `${operation} for this thread only. Use id or key for updates and resolution. A start_thread prompt is a proposal only. Only the operator can choose a destination and launch it.`
+      : descriptionForOperation(operation),
+    inputSchema: restricted ? {
+      type: "object", additionalProperties: false, properties: containedFields[operation],
+      ...(operation === "add_todo" ? { required: ["title"] } : {}),
+    } : inputSchemaForOperation(operation),
     deferLoading: false,
     dispatch: async (args, context): Promise<AgentToolDispatchResult> => {
       if (!handler) {
@@ -152,7 +205,12 @@ export function buildPwrAgentThreadTodoToolDefinitions(
         });
       }
       try {
-        return await dispatchOperation(operation, args, context, handler);
+        // A live session can still hold the full catalog after a role change.
+        const draftsOnly = containedCards();
+        if (draftsOnly && (!context.threadId?.trim() || !acceptsDraft(operation, args))) {
+          return agentToolFailure({ code: "invalid_arguments", message: "Only this thread’s reminders, checklists and start_thread drafts are allowed." });
+        }
+        return await dispatchOperation(operation, args, context, handler, draftsOnly);
       } catch (error) {
         if (error instanceof ThreadTodoError) {
           return agentToolFailure({ code: error.code, message: error.message });
@@ -166,13 +224,69 @@ export function buildPwrAgentThreadTodoToolDefinitions(
   }));
 }
 
+async function withTodoOwner<T>(
+  args: Record<string, unknown>,
+  caller: TodoOwner,
+  handler: PwrAgentThreadTodoHandler,
+  use: (owner: TodoOwner) => T | Promise<T>,
+): Promise<T> {
+  if ("instanceId" in args) {
+    throw new ThreadTodoError("invalid_arguments", "To-do targets must be local. Remote instances are unsupported.");
+  }
+  if (!("backend" in args) && !("threadId" in args)) return use(caller);
+  const { backend, threadId } = args;
+  if (typeof backend !== "string" || !isAppServerBackendKind(backend)
+    || typeof threadId !== "string" || !threadId.trim()) {
+    throw new ThreadTodoError("invalid_arguments", "Supply a valid backend and threadId together.");
+  }
+  const target = { backend, threadId };
+  const isCaller = (owner: TodoOwner) => owner.backend === caller.backend && owner.threadId === caller.threadId;
+  if (isCaller(target)) return use(caller);
+  if (args.resolution === "sent_here") {
+    throw new ThreadTodoError("invalid_arguments", "sent_here applies only to the calling thread.");
+  }
+
+  // Never stitch together links from different placements. If a legacy
+  // lookup must await providers, restart from the target on a fresh snapshot.
+  const check = (resolveLegacy?: LegacyParentResolver) => handler.readParentSnapshot?.((lookup) => {
+    const visited = new Set<string>();
+    let owner: TodoOwner = target;
+    let found = false;
+    while (visited.size < 128) {
+      const key = JSON.stringify([owner.backend, owner.threadId]);
+      if (visited.has(key)) break;
+      visited.add(key);
+      // Continue above the caller so a cycle through it cannot confer access.
+      found ||= isCaller(owner);
+      const row = lookup(owner);
+      if (row && (row.backend !== owner.backend || row.threadId !== owner.threadId
+        || row.archiveTombstonedAt !== undefined)) break;
+      // Detachment retains handoff provenance. Only current local links count.
+      if (!row?.parentThreadId || row.parentThreadInstanceId) return found;
+      if (!row.parentThreadBackend && !resolveLegacy) return "legacy";
+      const parentBackend = row.parentThreadBackend ?? resolveLegacy?.(owner, row.parentThreadId);
+      if (!parentBackend) break;
+      owner = { backend: parentBackend, threadId: row.parentThreadId };
+    }
+    return false;
+  });
+  let allowed = check();
+  if (allowed === "legacy" && handler.loadLegacyParentResolver) {
+    allowed = check(await handler.loadLegacyParentResolver());
+  }
+  if (allowed === true) return use(target);
+  throw new ThreadTodoError("not_found", "Target must be this thread or a verified local descendant.");
+}
+
 async function dispatchOperation(
   operation: PwrAgentThreadTodoOperationName,
   args: Record<string, unknown>,
   callContext: AgentToolCallContext,
   handler: PwrAgentThreadTodoHandler,
+  draftsOnly: boolean,
 ): Promise<AgentToolDispatchResult> {
   const context = {
+    ...(draftsOnly ? { draftsOnly: true } : {}),
     backend: callContext.backend,
     threadId: callContext.threadId,
   };
@@ -182,7 +296,7 @@ async function dispatchOperation(
       if (!parsed.ok) {
         return agentToolFailure({ code: "invalid_arguments", message: parsed.message });
       }
-      const { todo, created } = await handler.add(context, parsed.value);
+      const { todo, created } = await handler.add({ ...context, ...(callContext.turnId ? { turnId: callContext.turnId } : {}) }, parsed.value);
       return agentToolSuccess({ created, todo: summarizeTodo(todo) });
     }
     case "update_todo": {
@@ -206,7 +320,7 @@ async function dispatchOperation(
           message: "list_todos status must be open, done, dismissed or all.",
         });
       }
-      const todos = await handler.list(context, status);
+      const todos = await withTodoOwner(args, context, handler, (owner) => handler.list(owner, status));
       return agentToolSuccess({ todos: todos.map(summarizeTodo) });
     }
     case "resolve_todo": {
@@ -243,13 +357,13 @@ async function dispatchOperation(
           message: "resolve_todo resolution applies only to done.",
         });
       }
-      const todo = await handler.resolve(context, {
+      const todo = await withTodoOwner(args, context, handler, (owner) => handler.resolve(owner, {
         ...(id ? { id } : {}),
         ...(key ? { key } : {}),
         status,
         ...(args.resolution === "sent_here" ? { resolution: "sent_here" as const } : {}),
         ...(args.allowOpenItems === true ? { allowOpenItems: true } : {}),
-      });
+      }));
       return agentToolSuccess({ todo: summarizeTodo(todo) });
     }
   }
@@ -282,6 +396,7 @@ export function normalizeAddTodoArgs(
       message: `add_todo key must be at most ${KEY_MAX_LENGTH} characters.`,
     };
   }
+  const instanceId = optionalString(args.instanceId);
   const project = optionalString(args.project);
   if (project && project.length > PROJECT_MAX_LENGTH) {
     return {
@@ -305,6 +420,7 @@ export function normalizeAddTodoArgs(
       ...checklist.value,
       ...(key ? { key } : {}),
       ...(project ? { project } : {}),
+      ...(instanceId ? { instanceId } : {}),
       ...(action ? { action: action.value } : {}),
     },
   };
@@ -746,10 +862,12 @@ function descriptionForOperation(operation: PwrAgentThreadTodoOperationName): st
         "Set backend to change the destination provider. Also set model and reasoningEffort for that provider. Clear them with empty strings to use its defaults.",
       ].join(" ");
     case "list_todos":
-      return ["List this thread's to-do cards. Defaults to open cards.", CLAIM_GUIDANCE].join(" ");
+      return ["List to-do cards. Defaults to open cards.", OWNER_GUIDANCE, CLAIM_GUIDANCE].join(" ");
     case "resolve_todo":
       return [
-        "Mark one of this thread's to-do cards done or dismissed, by id or key.",
+        "Mark a to-do card done or dismissed by id or key.",
+        OWNER_GUIDANCE,
+        "Use resolution sent_here only on your own cards.",
         "Use it when a card no longer applies.",
         CLAIM_GUIDANCE,
         "Otherwise the card stays open while you work, and the operator can start or dismiss it again.",
@@ -812,6 +930,7 @@ function inputSchemaForOperation(
             description:
               "Stable identifier. Adding with the key of an open card updates that card in place.",
           },
+          instanceId: { type: "string", description: "Director access proposals only. Pass the exact machine from list_instance_projects." },
           project: {
             type: "string",
             description:
@@ -864,7 +983,7 @@ function inputSchemaForOperation(
               },
               backend: {
                 type: "string",
-                description: "start_thread only: registered destination backend id from list_instance_projects, such as claude or acp:kimi. Omit to inherit this thread's provider. An explicit provider proposal overrides remembered dispatch settings. The operator can still pick settings on the card.",
+                description: "start_thread only: registered destination backend id from list_instance_projects, such as claude, acp:kimi, or acp:opencode. Omit to inherit this thread's provider. An explicit provider proposal overrides remembered dispatch settings. The operator can still pick settings on the card.",
               },
               model: {
                 type: "string",
@@ -987,6 +1106,7 @@ function inputSchemaForOperation(
         type: "object",
         additionalProperties: false,
         properties: {
+          ...OWNER_PROPERTIES,
           status: {
             type: "string",
             enum: ["open", "done", "dismissed", "all"],
@@ -998,6 +1118,7 @@ function inputSchemaForOperation(
         type: "object",
         additionalProperties: false,
         properties: {
+          ...OWNER_PROPERTIES,
           id: { type: "string" },
           key: { type: "string" },
           status: {

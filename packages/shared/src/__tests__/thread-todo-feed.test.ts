@@ -73,6 +73,16 @@ describe("ThreadTodoFeedFollower", () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(deltas).toEqual([]);
   });
+
+  it("skips a queued snapshot when the follower closes before it starts", async () => {
+    const fetch = vi.fn(async () => ({ epoch: "e", revision: 0, todos: [] }));
+    const { instance, snapshots } = follower(fetch);
+    const sync = instance.sync();
+    instance.close();
+    await sync;
+    expect(fetch).not.toHaveBeenCalled();
+    expect(snapshots).toEqual([]);
+  });
 });
 
 describe("applyThreadTodoFeedDelta", () => {

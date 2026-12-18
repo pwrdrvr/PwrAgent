@@ -37,7 +37,7 @@ import {
  * counts are never rendered as zero; "not known" and "changes nothing" are
  * different claims and we only ever have evidence for the first.
  */
-export function PrStatusCard(props: {
+export type PrStatusCardBodyProps = {
   pr: PrSummary;
   /**
    * Mirrors `PrChip`'s flag so the card's dot resolves exactly like the chip's.
@@ -63,7 +63,13 @@ export function PrStatusCard(props: {
    * Forge Automation. `onOpen` runs first, to put the card away.
    */
   forgeAutomationLink?: { onOpen: () => void; returnFocus: RefObject<HTMLElement | null> };
-}) {
+};
+
+/**
+ * Shared PR status card content rendered by both `PrStatusCard` (for PR chips)
+ * and page 2 of `PrArtifactCard` (for PR artifact chips).
+ */
+export function PrStatusCardBody(props: PrStatusCardBodyProps) {
   const { pr } = props;
   const now = props.now ?? Date.now();
   const title = pr.title?.trim();
@@ -252,6 +258,10 @@ export function PrStatusCard(props: {
       ) : null}
     </>
   );
+}
+
+export function PrStatusCard(props: PrStatusCardBodyProps) {
+  return <PrStatusCardBody {...props} />;
 }
 
 function resolveDotState(pr: PrSummary, withStatusPills: boolean): string {

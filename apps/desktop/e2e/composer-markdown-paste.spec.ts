@@ -236,7 +236,8 @@ test("a copied transcript table pastes and sends as Markdown source", async () =
       .poll(async () => await app.getClipboardSnapshot())
       .toMatchObject({ text: TABLE_MARKDOWN });
     const clipboardSnapshot = await app.getClipboardSnapshot();
-    expect(clipboardSnapshot?.html).toContain("<table>");
+    // A copied table carries inline borders so it pastes styled in any theme.
+    expect(clipboardSnapshot?.html).toContain("<table style=\"border-collapse:collapse\"");
 
     await reply.focus();
     await pasteIntoReply(app.window, {

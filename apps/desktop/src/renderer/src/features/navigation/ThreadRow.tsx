@@ -1,3 +1,4 @@
+import { SidebarAccessMark } from "../DaybreakIndicator";
 import {
   memo,
   useCallback,
@@ -16,14 +17,19 @@ import {
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
 import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
+import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import {
+  formatBindingDetails,
+  formatBindingLabel,
+  messagingCardFact,
+} from "../../lib/messaging-binding-display";
 import { useEventCallback } from "../../lib/useEventCallback";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
@@ -35,12 +41,14 @@ import { repositoryIdentityKey, threadPrimaryRepository } from "../pr-status/thr
 import { resolvePrOverflow } from "../pr-status/pr-rollup";
 import { ThreadRowPrChip, ThreadRowPrRollupChip } from "./ThreadRowPrChips";
 import { ThreadRowDensityContext } from "./thread-row-density";
+import { LIST_LEAVING_LABELS, useListLeaving } from "./list-leaving-context";
 import { ReactionPicker } from "./ReactionPicker";
 import { ThreadMetaChips } from "./ThreadMetaChips";
 import { stackHoldForPr } from "../stacks/stack-presentation";
 import { readCompactStackMemberships } from "@pwragent/shared/stacks/stack-status";
 import {
   getThreadRowStatus,
+  isAgentCommandRunning,
   isThreadRemoteWorkHere,
   ThreadRowStatus,
 } from "./ThreadRowStatus";
@@ -50,8 +58,12 @@ import { matchMoveHotkey } from "./thread-action-hotkeys";
 import { revealThreadRowAtNearestEdge } from "./reveal-selected-thread-row";
 import { threadRowInstanceKey, type ThreadRowInstance } from "./thread-row-instance";
 import { formatRelativeTime } from "./thread-time";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 const HOVER_PREFETCH_DELAY_MS = 750;
+// A pointer resting this long on a row reads its transcript ahead of the
+// click; passing over rows while scrolling does not.
+const TRANSCRIPT_PREFETCH_DELAY_MS = 150;
 
 /**
  * Which row of a list a callback is about.
@@ -116,6 +128,8 @@ type ThreadRowProps = {
   agentCommandThreadKeys?: Record<string, boolean>;
   threadPinState?: "pinned" | "unpinned";
   retainedForSelection?: boolean;
+  /** Single renderer snooze wake clock timestamp (passed only when relevant). */
+  snoozeClockNow?: number;
   thread: NavigationPresentedThread;
   /**
    * This row's actions menu is open. The menu renders outside the row, so
@@ -126,12 +140,12 @@ type ThreadRowProps = {
   actionsMenuOpen?: boolean;
   onOpenContextMenu: (
     thread: NavigationThreadSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   /**
    * Fired after a 750ms hover over a non-merged PR chip. The parent
@@ -141,6 +155,11 @@ type ThreadRowProps = {
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   /** Fired with the same hover intent signal to refresh local Git state. */
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  /**
+   * Reads the thread's transcript ahead of the click: after a short rest on
+   * the row, or at once on pointerdown.
+   */
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -213,13 +232,12 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
     && props.thread.federation.peerStatus !== "connected",
   );
   const status = getThreadRowStatus(props.thread, props.thinkingThreadKeys);
-  // A command that outlived its turn. The scanner already says "working"
-  // during a turn, so the mark only shows once the thread is otherwise idle.
-  // The owner's row flag covers threads this window has never listed; the
-  // window's own map covers the moment before the owner's list read lands.
-  const agentCommandRunning =
-    status !== "thinking"
-    && (props.thread.hasAgentCommands === true || props.agentCommandThreadKeys?.[threadKey] === true);
+  const agentCommandRunning = isAgentCommandRunning(
+    props.thread,
+    threadKey,
+    status,
+    props.agentCommandThreadKeys,
+  );
   // Saved pins and selection-retained rows share the heading control's
   // space, but only a saved pin offers Unpin or reports itself as pinned.
   const isPinnedRow =
@@ -237,12 +255,14 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       ? "Kept at top. Unpin thread"
       : pinAction;
   const pinTooltipController = useViewportTooltip({ className: "viewport-tooltip" });
-  const lockTooltipController = useViewportTooltip({ className: "viewport-tooltip" });
   const hasUnsentDraft = props.hasUnsentDraft === true;
   const threadLock = props.thread.lock;
   const lockLabel = threadLock
     ? threadLock.note ? `Locked: ${threadLock.note}` : "Locked"
     : undefined;
+  // A moved thread names the machine its work continues on, after the lock.
+  const movedTo = threadLock?.continuation;
+  const movedLabel = movedTo ? `Moved to ${movedTo.instanceLabel?.trim() || "another machine"}` : undefined;
   const [pickerOpen, setPickerOpen] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
@@ -289,6 +309,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // PR watches reach the chips through ThreadRowPrChips, which read their
   // context themselves: a watch change must not re-render every row body.
   const density = useContext(ThreadRowDensityContext);
+  const leaving = useListLeaving(threadKey);
   // What this row reports back to the list that owns it, so the list can keep
   // one handler for every row instead of a closure per row. See `ThreadRowRef`.
   const rowIdentity: ThreadRowRef = {
@@ -314,7 +335,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   const openPrContextMenu = useEventCallback(
     (
       targetPr: PrSummary,
-      position: { x: number; y: number; anchorTop?: number },
+      position: AnchoredMenuRequest,
     ) => props.onOpenPullRequestContextMenu?.(props.thread, targetPr, position),
   );
   // A string, not a callback or a Set: the memoized rollup chip compares it
@@ -340,10 +361,15 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // user's first click. Terminal-only PR sets still request a user
   // refresh; main owns the longer terminal-state rate limit.
   const hoverTimerRef = useRef<number | undefined>(undefined);
+  const transcriptPrefetchTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = undefined;
+    }
+    if (transcriptPrefetchTimerRef.current !== undefined) {
+      window.clearTimeout(transcriptPrefetchTimerRef.current);
+      transcriptPrefetchTimerRef.current = undefined;
     }
   }, []);
   useEffect(() => {
@@ -393,6 +419,22 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       props.onPrefetchGitWorkingState?.(props.thread);
     }, HOVER_PREFETCH_DELAY_MS);
   };
+  const onPrefetchTranscript = props.onPrefetchTranscript;
+  const cancelTranscriptPrefetch = (): void => {
+    if (transcriptPrefetchTimerRef.current !== undefined) {
+      window.clearTimeout(transcriptPrefetchTimerRef.current);
+      transcriptPrefetchTimerRef.current = undefined;
+    }
+  };
+  const armTranscriptPrefetch = (): void => {
+    if (!onPrefetchTranscript || transcriptPrefetchTimerRef.current !== undefined) return;
+    if (isNativeDragInteractionActive()) return;
+    transcriptPrefetchTimerRef.current = window.setTimeout(() => {
+      transcriptPrefetchTimerRef.current = undefined;
+      if (isNativeDragInteractionActive()) return;
+      onPrefetchTranscript(props.thread);
+    }, TRANSCRIPT_PREFETCH_DELAY_MS);
+  };
   const cancelHoverPrefetch = (): void => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
@@ -431,13 +473,26 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       data-thread-directory-key={props.directoryKey}
       data-thread-pin-key={props.threadPinState ? threadKey : undefined}
       data-thread-pin-state={props.threadPinState}
+      data-list-leaving={leaving}
       data-nested-depth={props.nested ? props.nestedDepth ?? 1 : undefined}
       role="listitem"
       onPointerDown={
-        onPointerDownThreadProp
-          ? (event) => onPointerDownThreadProp(event, rowIdentity)
+        onPointerDownThreadProp || onPrefetchTranscript
+          ? (event) => {
+              // Pressing the row's own controls (pin, chips, actions) does not
+              // open the thread, so it reads nothing; the open button does.
+              const control = (event.target as HTMLElement).closest("button, [role='button'], a");
+              if (onPrefetchTranscript && event.button === 0
+                && (!control || control.classList.contains("thread-row__open"))) {
+                cancelTranscriptPrefetch();
+                onPrefetchTranscript(props.thread);
+              }
+              onPointerDownThreadProp?.(event, rowIdentity);
+            }
           : undefined
       }
+      onMouseEnter={onPrefetchTranscript ? armTranscriptPrefetch : undefined}
+      onMouseLeave={onPrefetchTranscript ? cancelTranscriptPrefetch : undefined}
       onContextMenu={(event) => {
         // React bubbles events from portals the row mounts (the PR list,
         // the reaction picker) here too; they own their own menus.
@@ -564,12 +619,13 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             {/* Minimal density's unsent-draft mark: the Draft chip's pencil
                 alone, before the title, so a draft costs no second line. CSS
                 hides it while X-ray is held, when the chip comes back. The
-                label avoids "reply"; see the Draft chip in ThreadMetaChips. */}
+                label avoids "reply"; see the Draft chip in ThreadMetaChips.
+                The row's card says it, as it does for each mark here. */}
             {density === "minimal" && hasUnsentDraft ? (
               <span
                 aria-label="Unsent draft"
-                className="thread-row__title-draft tooltip-target"
-                data-tooltip="Unsent draft in this thread"
+                className="thread-row__title-draft"
+                data-card-fact="draft"
                 role="img"
               >
                 <DraftIcon size={12} aria-hidden="true" />
@@ -593,12 +649,12 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             ) : (
               <span className="thread-row__title">{props.thread.title}</span>
             )}
+            {props.thread.source === "codex" && props.thread.cyberAccessProgram ? <SidebarAccessMark thread={props.thread} /> : null}
             {agentCommandRunning ? (
               <span
                 aria-label="Agent command running"
                 className="thread-row__agent-command"
                 role="img"
-                title="Agent command running"
               >
                 &gt;_
               </span>
@@ -607,14 +663,22 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               <span
                 aria-label={lockLabel}
                 className="thread-row__lock"
+                data-card-fact="lock"
                 role="img"
-                onMouseEnter={(event) => lockTooltipController.show(event.currentTarget, lockLabel)}
-                onMouseLeave={lockTooltipController.hide}
               >
                 <LockIcon size={11} aria-hidden="true" />
               </span>
             ) : null}
-            {lockTooltipController.tooltipNode}
+            {movedTo && movedLabel ? (
+              <span
+                aria-label={movedLabel}
+                className="thread-row__moved"
+                data-card-fact="moved"
+                role="img"
+              >
+                <InstanceGlyph instanceId={movedTo.instanceId} size={11} />
+              </span>
+            ) : null}
           </span>
 
           {/* The row's controls, in one fixed order: add reaction · pin ·
@@ -759,6 +823,8 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                     x: rect.left,
                     y: rect.bottom + 4,
                     anchorTop: rect.top,
+                    anchorLeft: rect.left,
+                    anchorRight: rect.right,
                   });
                 }}
               >
@@ -803,12 +869,20 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               : undefined
           }
         >
+          {leaving ? (
+            <span className="thread-row__chip thread-row__chip--leaving">
+              {LIST_LEAVING_LABELS[leaving]}
+            </span>
+          ) : null}
           <ThreadMetaChips
+            // The sidebar's thread card shows the folders, branch and Git state.
+            detailsInThreadCard
             hasApprovalRequest={props.approvalRequestThreadKeys?.[threadKey] === true}
             hasIntegratedTerminal={props.terminalThreadKeys?.[threadKey] === true}
             hasInputRequest={props.inputRequestThreadKeys?.[threadKey] === true}
             queuedMessageState={props.queuedMessageThreadKeys?.[threadKey]}
             hasUnsentDraft={hasUnsentDraft}
+            snoozeClockNow={props.snoozeClockNow}
             // Mid-turn and not open: hold the git and to-do chips until the
             // turn ends or the operator opens the thread. Background tasks
             // left running after the turn do not hold them.
@@ -893,10 +967,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
           open={pickerOpen}
           current={reactions}
           anchorRef={addReactionRef}
-          onSelect={(emoji) => {
-            toggleReaction(emoji);
-            setPickerOpen(false);
-          }}
+          onSelect={toggleReaction}
           onDismiss={() => setPickerOpen(false)}
         />
       ) : null}
@@ -982,13 +1053,15 @@ function BindingChip(props: {
   const Icon = MESSAGING_PLATFORM_ICONS[binding.platform];
   const platformLabel = formatMessagingPlatformName(binding.platform);
   const label = formatBindingLabel(binding);
-  const tooltip = formatBindingTooltip(binding);
+  const tooltip = formatBindingDetails(binding);
   // aria-label needs to be a single line (screen readers), so flatten
   // the multi-line tooltip into a comma-separated form.
   const ariaTooltip = tooltip.replace(/\n/g, ", ");
+  // The name starts with the chip's visible text (WCAG 2.5.3, Label in Name:
+  // voice control users say what they see), then the details it stands for.
   const ariaLabel = onUnbind
-    ? `Open binding actions for ${ariaTooltip}`
-    : ariaTooltip;
+    ? `${label}. ${ariaTooltip}. Open binding actions`
+    : `${label}. ${ariaTooltip}`;
 
   // Dismiss the menu on outside click or Escape — same pattern as the
   // reaction picker. Capture-phase listener so we close before the
@@ -1021,18 +1094,20 @@ function BindingChip(props: {
   };
 
   return (
-    // Portal-rendered tooltip via useViewportTooltip — escapes the
-    // sidebar scroll container's overflow clip and clamps to viewport
-    // bounds. CSS-pseudo tooltip-target wouldn't work here: the
-    // sidebar scroll region clips ::after pseudo-elements.
+    // The pointer gets the row's thread card, whose binding row this chip
+    // marks (`data-card-fact`). Keyboard focus closes that card, so a
+    // visible focus still gets the details as a portal tooltip.
     <span ref={wrapRef} className="thread-row__chip-wrap">
       <span
         role="button"
         tabIndex={onUnbind ? 0 : -1}
         className="thread-row__chip thread-row__chip--binding"
-        onMouseEnter={(event) => tooltipController.show(event.currentTarget, tooltip)}
-        onMouseLeave={tooltipController.hide}
-        onFocus={(event) => tooltipController.show(event.currentTarget, tooltip)}
+        data-card-fact={messagingCardFact(binding.bindingId)}
+        onFocus={(event) => {
+          if (event.currentTarget.matches(":focus-visible")) {
+            tooltipController.show(event.currentTarget, tooltip);
+          }
+        }}
         onBlur={tooltipController.hide}
         aria-label={ariaLabel}
         aria-haspopup={onUnbind ? "menu" : undefined}
@@ -1093,200 +1168,6 @@ function BindingChip(props: {
   );
 }
 
-const CHIP_LEAF_MAX_CHARS = 20;
-
-export function elide(value: string, max = CHIP_LEAF_MAX_CHARS): string {
-  const trimmed = value.trim();
-  if (trimmed.length <= max) return trimmed;
-  return `${graphemePrefix(trimmed, max - 1).trimEnd()}…`;
-}
-
-/**
- * Chip label: pure ancestry breadcrumb. The leaf segment is elided to
- * ~20 chars so a long topic/thread name doesn't blow up the row width.
- * Earlier ancestors stay full-length (they're typically short — server
- * names, channel names) and are critical for context.
- *
- *   DM       →  <peer>            (or "Direct message" if no peer)
- *   topic    →  <supergroup>/<topic-elided>
- *                or <supergroup>/Topic        when topic name unknown
- *                or Topic                      when neither is known
- *   channel  →  Telegram: <group>            (or "Group")
- *               Discord:  <server>/#<channel>
- *   thread   →  Discord: <server>/#<channel>/<thread-elided>
- */
-/**
- * A Slack multi-person DM (mpim) is stored as conversationKind "channel"
- * (the routing key can't distinguish it), but its resolved title is always
- * Slack's reserved `mpdm-…` name — so the display can classify it as a group
- * DM rather than mislabelling it "Channel" / "Server channel".
- */
-function isSlackGroupDmBinding(
-  binding: MessagingThreadBindingSummary,
-): boolean {
-  return (
-    binding.platform === "slack"
-    && binding.conversationKind === "channel"
-    && (binding.conversationTitle?.trim().toLowerCase().startsWith("mpdm") ?? false)
-  );
-}
-
-/** Best-effort member list from an mpdm title (`mpdm-a--b--c-1` → "a, b, c"). */
-function slackGroupDmMembers(title: string): string {
-  return title
-    .trim()
-    .replace(/^mpdm-/i, "")
-    .replace(/-\d+$/, "")
-    .split("--")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join(", ");
-}
-
-function formatBindingLabel(binding: MessagingThreadBindingSummary): string {
-  const title = binding.conversationTitle?.trim();
-  const parent = binding.parentTitle?.trim();
-  const ancestor = binding.ancestorTitle?.trim();
-  const platform = binding.platform;
-
-  if (isSlackGroupDmBinding(binding)) {
-    const members = title ? slackGroupDmMembers(title) : "";
-    return members ? `Group DM: ${elide(members, 22)}` : "Group DM";
-  }
-
-  switch (binding.conversationKind) {
-    case "dm":
-      return title ? elide(title) : "Direct message";
-    case "topic":
-      // Topic name alone is usually our own desktop thread title —
-      // redundant with the row title shown directly above the chip.
-      // Only show topic name when we ALSO have the supergroup parent
-      // so the breadcrumb actually carries the supergroup context.
-      // Without parent, fall back to literal "Topic".
-      if (parent) {
-        return title ? `${parent}/${elide(title)}` : `${parent}/Topic`;
-      }
-      return "Topic";
-    case "thread":
-      if (ancestor && parent) {
-        return title
-          ? `${ancestor}/#${parent}/${elide(title)}`
-          : `${ancestor}/#${parent}/Thread`;
-      }
-      if (parent) {
-        return title ? `#${parent}/${elide(title)}` : `#${parent}/Thread`;
-      }
-      return "Thread";
-    case "channel":
-      if (platform === "telegram") {
-        // For Telegram non-topic chats, the title IS the
-        // (super)group name — that's the breadcrumb itself.
-        return title ? elide(title, 28) : "Group";
-      }
-      if (platform === "slack") {
-        return title ? `#${elide(title, 28)}` : "Channel";
-      }
-      // Discord. Thread messages are still kind="channel" (kind drives
-      // binding lookup, can't change), so we distinguish by data
-      // shape: ancestorTitle populated → it's a thread (3-level).
-      // Layout:
-      //   thread:  <server>/#<channel>/<thread-elided>
-      //   channel: <server>/#<channel>
-      //   bare:    Channel
-      if (ancestor && parent && title) {
-        return `${ancestor}/#${parent}/${elide(title)}`;
-      }
-      if (parent && title) return `${parent}/#${elide(title, 22)}`;
-      if (parent) return `${parent}/Channel`;
-      return "Channel";
-    default:
-      // Pre-kind legacy bindings — best effort.
-      return title ? elide(title) : binding.platform;
-  }
-}
-
-/**
- * Tooltip is multi-line: platform first, then conversation type, then
- * each available ancestry segment labelled by its role on that
- * platform. Renders nothing for fields the adapter hasn't populated.
- * `\n` is honored by browser native title-attribute tooltips.
- */
-function formatBindingTooltip(binding: MessagingThreadBindingSummary): string {
-  const lines: string[] = [];
-  lines.push(formatMessagingPlatformName(binding.platform));
-  lines.push(`Type: ${formatConversationType(binding)}`);
-
-  const title = binding.conversationTitle?.trim();
-  const parent = binding.parentTitle?.trim();
-  const ancestor = binding.ancestorTitle?.trim();
-  const platform = binding.platform;
-
-  switch (binding.conversationKind) {
-    case "dm":
-      if (title) lines.push(`Peer: ${title}`);
-      break;
-    case "topic":
-      if (parent) lines.push(`SuperGroup: ${parent}`);
-      if (title) lines.push(`Topic: ${title}`);
-      break;
-    case "thread":
-      if (ancestor) lines.push(`Server: ${ancestor}`);
-      if (parent) lines.push(`Channel: #${parent}`);
-      if (title) lines.push(`Thread: ${title}`);
-      break;
-    case "channel":
-      if (isSlackGroupDmBinding(binding)) {
-        const members = title ? slackGroupDmMembers(title) : "";
-        if (members) lines.push(`With: ${members}`);
-      } else if (platform === "telegram") {
-        if (title) lines.push(`Group: ${title}`);
-      } else if (ancestor) {
-        // Discord thread — 3 levels: server / channel / thread.
-        // The kind stays "channel" for routing; thread is inferred from
-        // ancestorTitle being populated.
-        lines.push(`Server: ${ancestor}`);
-        if (parent) lines.push(`Channel: #${parent}`);
-        if (title) lines.push(`Thread: ${title}`);
-      } else {
-        // Discord regular guild channel — 2 levels: server / channel.
-        if (parent) lines.push(`Server: ${parent}`);
-        if (title) lines.push(`Channel: #${title}`);
-      }
-      break;
-    default:
-      if (title) lines.push(`Title: ${title}`);
-      break;
-  }
-  return lines.join("\n");
-}
-
-function formatConversationType(binding: MessagingThreadBindingSummary): string {
-  if (isSlackGroupDmBinding(binding)) return "Group DM";
-  const platform = binding.platform;
-  switch (binding.conversationKind) {
-    case "dm":
-      return "Direct message";
-    case "topic":
-      return "SuperGroup topic";
-    case "thread":
-      return "Server thread";
-    case "channel":
-      // Telegram lumps Group + SuperGroup into kind="channel" today
-      // (we don't yet propagate chat.type). Topic-bound chats are
-      // reported as kind="topic" — and topics imply a SuperGroup —
-      // so when we see kind="channel" on Telegram we can't tell
-      // which. Render the honest "Group or SuperGroup" until the
-      // adapter starts forwarding chat.type explicitly.
-      if (platform === "telegram") return "Group or SuperGroup";
-      // Discord thread is also kind="channel" (the binding key
-      // depends on it, can't change). Distinguish by ancestorTitle
-      // being populated — see Discord adapter channelFromDiscord.
-      return binding.ancestorTitle ? "Server thread" : "Server channel";
-    default:
-      return "Conversation";
-  }
-}
-
 /** Whether a PR's chip names its repository (`org/repo#12`), not just `#12`. */
 export function needsRepoPrefix(
   thread: NavigationThreadSummary,
@@ -1312,7 +1193,7 @@ export function needsRepoPrefix(
   return prs.some((pr) => `${pr.org}/${pr.repo}` !== firstKey);
 }
 
-function defaultOpenPullRequest(url: string): void {
+export function defaultOpenPullRequest(url: string): void {
   if (typeof window === "undefined") {
     return;
   }

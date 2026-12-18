@@ -43,7 +43,7 @@ test("Continue After holds merging until a thread is marked done, keeps the comp
     await app.window.getByRole("menuitem", { name: "Continue After…", exact: true }).click();
     const dialog = app.window.getByRole("dialog", { name: "Continue After" });
     await dialog.getByRole("combobox", { name: "Find a thread to wait for" }).fill("validation");
-    await dialog.getByRole("option", { name: /Atlas: Windows validation/ }).click();
+    await dialog.getByRole("row", { name: /Atlas: Windows validation/ }).click();
     await expect(dialog.getByRole("button", { name: "Remove Atlas: Windows validation", exact: true })).toBeVisible();
     await dialog.getByRole("combobox", { name: "Continue when Atlas: Windows validation" }).click();
     await app.window.getByRole("option", { name: "Is marked done", exact: true }).click();

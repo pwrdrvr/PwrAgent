@@ -28,7 +28,7 @@ code side).
 
 | Permission ID | Group | What it gates |
 |---|---|---|
-| `message.reply` | conversation | Send a plain message turn to a bound thread. The baseline floor. Also gates `send_messaging_file`, listing/exporting the actor's received originals in that thread, and Claude's "Continue in a new session" recovery (`/continue`). |
+| `message.reply` | conversation | Send a plain message turn to a bound thread. The baseline floor. Also gates `send_messaging_file`, listing/exporting the actor's received originals in that thread, Claude's "Continue in a new session" recovery (`/continue`), and sending a saved prompt (`/p`). |
 | `elicitation.answer` | conversation | Respond to the agent's elicitation prompts (questionnaire buttons + freeform fallback). |
 | `thread.status.view` | session | Read the binding status card and transcript. |
 | `thread.resume` | session | Attach the conversation to an existing thread (`/resume`, `/agent`, and the agent-driven `attach_thread_here`). |
@@ -50,11 +50,11 @@ code side).
 | `thread.control.handoff` | control | Move a thread between local/worktree/branches (all `handoff:*` actions), or to another project (`mutate_thread` `projectPath`). Lock or unlock a thread (the status card's Lock/Unlock toggle, `status:lock`, and `mutate_thread` `locked` and `lockNote`). |
 | `thread.control.archive` | control (danger: med) | Let the agent archive a thread (`mutate_thread` `archive: true`), removing the worktrees PwrAgent created for it, or restore an archived one (`archive: false`). Also gates `apply_thread_maintenance`, which archives idle threads and removes archived checkouts from a reviewed scan after the operator confirms a card. A handoff card's **Unlock and Hand Off** (`handoff:confirm-unlock`, or any handoff request carrying `approvedLockReason`) needs this as well as `thread.control.handoff`: it clears a Git worktree lock someone else set. The button is not shown without it, and the callback is refused. Agents never unlock; `mutate_thread` archive reports a locked worktree as kept. Admin only by default. |
 | `thread.control.organize` | control | Let the agent pin or unpin a thread (`mutate_thread` `pinned`), mark it read or unread (`unread`), group it under another thread as a sub-thread or make it top-level again (`parentThreadId`, `parentBackend`, `detachFromParent`), and mark an entire project read (`mark_project_read`). |
-| `thread.control.schedule` | control | Queue a message to the bound thread for later (`/schedule`), list or cancel the queue (`/scheduled`), and let the agent schedule, list or cancel a follow-up for the thread (`schedule_follow_up`). The woken turn keeps the asking contact as its source, so its tool calls are checked against that contact's role when it fires. |
+| `thread.control.schedule` | control | Queue a message to the bound thread for later (`/schedule`), list or cancel the queue (`/scheduled`), and let the agent schedule, list or cancel a follow-up for the thread (`schedule_follow_up`) or a notice for the operator (`notify_operator`). The woken turn keeps the asking contact as its source, so its tool calls are checked against that contact's role when it fires. |
 | `approval.respond.default` | interactive | Approve or deny non-escalation approval requests. |
 | `approval.respond.escalation` | interactive (danger: med) | Approve or deny network / exec / filesystem escalation requests. |
-| `tools.thread_inspection` | tools (danger: med) | Let the agent search and read OTHER threads on the actor's behalf (`search_threads`, `read_thread`, thread status, PR inspection, `read_star_map_view`), point the desktop Star Map at them (`fly_star_map_to`, `highlight_star_map_threads`, `set_star_map_view`), scan for idle threads (`scan_thread_maintenance`), and open the desktop Thread maintenance dialog (`open_thread_maintenance`). |
-| `tools.thread_orchestration` | tools (danger: med) | Let the agent inject messages into other threads, hand off tasks, attach directories, and attach PRs. |
+| `tools.thread_inspection` | tools (danger: med) | Let the agent search and read OTHER threads on the actor's behalf (`search_threads`, `read_thread`, thread status, PR inspection/watches and PR attach/detach, `read_star_map_view`), point the desktop Star Map at them (`fly_star_map_to`, `highlight_star_map_threads`, `set_star_map_view`), scan for idle threads (`scan_thread_maintenance`), and open the desktop Thread maintenance dialog (`open_thread_maintenance`). |
+| `tools.thread_orchestration` | tools (danger: med) | Let the agent inject messages into other threads, hand off tasks, and attach directories. |
 | `tools.instance_management` | tools (danger: med) | Let the agent manage PwrAgent itself and inspect automations (`manage_pwragent`). |
 | `tools.instance_lifecycle` | tools (danger: high) | Additional explicit grant for `manage_pwragent`, including status. Requires a designated Agent thread and a retained actor whose current provider access is verified. Admin is the only built-in role granting it. Power User + Tools does not. |
 | `tools.messaging_profile_settings` | tools (danger: med) | Read and change the profile default for Development-thread Working Updates. Requires an attributed, active local messaging turn and current provider and RBAC admission. Admin is the only built-in role granting it. |
@@ -205,6 +205,50 @@ retains the public dynamic-tool authorization facade:
 - agent dynamic-tool calls, attributed to the RBAC actor who started the turn
   (`checkDynamicToolPermission`), with `mutate_thread` gated per mutated field
   and `send_messaging_file` gated on `message.reply`.
+
+A delegated turn keeps the messaging request that authorized the delegation.
+A steer can join input from another conversation, even when both conversations
+belong to the same person. When those sources differ, start a fresh turn from
+one authorized conversation to restore tool access. The tool error distinguishes
+an unverifiable or mixed source from a missing tool grant. The agent's
+`start_review` tool checks `tools.thread_orchestration`, including when the
+request includes `afterReview: "auto-fix"`.
+
+### PR watches and review repairs
+
+With messaging RBAC enabled, the gateway checks the following grants for
+local calls. Remote scope checks still apply.
+
+| Operation | At the tool call | When work runs later |
+| --- | --- | --- |
+| `watch_thread_pull_request` | `tools.thread_inspection` covers list, watch (the default, including auto-attaching a primary-repo PR), and cancel. `attach_thread_pull_request` and `detach_thread_pull_request` use the same grant. Watch and cancel change a durable wake even without `thread.control.schedule`. | The wake carries the registering source. Revocation can deny its tool calls. It does not remove the watch. |
+| `start_review` with a separate Auto-fix turn | `tools.thread_orchestration` covers the review and arming the repair. Every retry passes through the gateway again. | The owner dispatches a repair for open findings as automation. It carries review metadata without the initiating actor. Revoking orchestration after admission does not cancel that repair. |
+| Claude Code review with Auto-fix | The same orchestration grant covers the agent request. | Claude receives `/code-review --fix` in the attributed review turn. There is no second repair turn. |
+
+For ordinary retained tool calls the messaging owner checks the saved request,
+provider connection, configured admission rules, current route and grants.
+Telegram and Slack skip the extra live membership lookup on this path.
+A missing owner, a rejected route or an ambiguous source prevents dispatch.
+
+The agent tool checks the reviewer's automation policy at scheduling. A
+provider requiring human dispatch can redirect the initial request to a
+to-do card. The native and PwrAgent-managed review paths check that policy
+again at review start. Claude Code uses the parent thread's own turn.
+
+PwrAgent declines managed child requests for command, file or permission
+escalation. A child can still use the access its sandbox already permits.
+A managed Codex child normally uses the parent's execution settings, while
+a pinned branch review uses a read-only sandbox. An agent-requested
+Antigravity reviewer can inherit Full Access only if the requesting session
+had confirmed Full Access and the parent still has it at review start.
+
+The parent provider's automation policy applies separately to a watch wake
+or repair. Neither supplies operator approval or selects a higher execution
+mode. The parent runs with its applicable thread settings and owner limits,
+which can differ from the reviewer's sandbox. A messaging grant alone does
+not set an execution ceiling for the later turn.
+
+### Source retention across wakes
 
 A turn PwrAgent starts later on the agent's behalf (a follow-up, a Continue
 After wait, a PR watch, a Claude Code review, or a Job Monitor) keeps the contact whose turn

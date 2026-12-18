@@ -98,6 +98,7 @@ export const FEDERATION_PTY_MAX_SESSIONS_PER_PEER = 16;
 export const FEDERATION_PTY_PAUSED_ACK_TIMEOUT_MS = 60_000;
 
 export type FederationPtyOpenRequest = {
+  pwf3StreamId?: number;
   backend: AppServerBackendKind;
   threadId: string;
   cols: number;
@@ -137,6 +138,7 @@ export type FederationPtyAckRequest = {
 };
 
 export type FederationPtyCloseRequest = {
+  pwf3StreamId?: number;
   sessionId: string;
   retainHistory?: boolean;
 };
@@ -200,6 +202,7 @@ export type FederationPtySpawn = (params: {
 }) => Promise<{
   pty: FederationPtyProcess;
   cwd: string;
+  startupNotice?: string;
   shell: { file: string; args: string[] };
 }>;
 
@@ -243,7 +246,11 @@ type FederationPtyServiceOptions = {
   readLinuxProcessStat?: (pid: number) => string;
 };
 
+type RawOutput = (sessionId: string, seq: number, data: Uint8Array) => void;
+
 type FederationPtySession = {
+  rawOutput?: RawOutput;
+  decoder?: TextDecoder;
   sessionId: string;
   peerId: FederationInstanceId;
   backend: AppServerBackendKind;
@@ -319,6 +326,58 @@ export class FederationPtyService {
     }).catch((error) => options.log?.warn("terminal history load failed", { error: String(error) })) ?? Promise.resolve();
   }
 
+  /** Local owning-agent reads are scoped to its authenticated thread, not an
+   * opening peer. These methods MUST NOT call snapshot(peerId), which cancels
+   * disconnect reaping. They grant no control, ack, lease or process lifetime. */
+  async listForOwnerThread(
+    context: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<IntegratedTerminalSessionSummary[]> {
+    await this.ready;
+    await Promise.all([...this.checkpoints.values()].flatMap((pending) => [...pending]));
+    if (this.options.allowOpen?.() === false) return [];
+    const threadKey = `${context.backend}:${context.threadId}`;
+    return [
+      ...[...this.sessionsById.values()]
+        .filter((session) =>
+          session.backend === context.backend
+          && session.reapReason !== "close"
+          && session.threadId === context.threadId,
+        )
+        .map((session) => this.summary(session)),
+      ...[...this.archived.values()]
+        .filter((record) => record.summary.threadKey === threadKey)
+        .map((record) => ({ ...record.summary })),
+    ];
+  }
+
+  outputForOwnerThread(
+    context: { backend: AppServerBackendKind; threadId: string },
+    sessionId: string,
+  ): Pick<TerminalReplay, "generation" | "range" | "read" | "readPlain" | "snapshot"> | undefined {
+    if (this.options.allowOpen?.() === false) return undefined;
+    const session = this.sessionsById.get(sessionId);
+    return session?.backend === context.backend
+      && session.threadId === context.threadId
+      && session.reapReason !== "close"
+      ? session.replay
+      : undefined;
+  }
+
+  async snapshotForOwnerThread(
+    context: { backend: AppServerBackendKind; threadId: string },
+    sessionId: string,
+  ) {
+    await this.ready;
+    await Promise.all([...this.checkpoints.get(sessionId) ?? []]);
+    if (this.options.allowOpen?.() === false) return undefined;
+    const replay = this.outputForOwnerThread(context, sessionId);
+    if (replay) return replay.snapshot();
+    const record = this.archived.get(sessionId);
+    return record?.summary.threadKey === `${context.backend}:${context.threadId}`
+      ? { ...record.snapshot }
+      : undefined;
+  }
+
   async list(peerId: FederationInstanceId, request: { backend: AppServerBackendKind; threadId: string }): Promise<IntegratedTerminalSessionSummary[]> {
     await this.ready;
     if (this.options.allowOpen?.() === false) throw new Error("Remote shells are disabled.");
@@ -332,7 +391,7 @@ export class FederationPtyService {
     ];
   }
 
-  async snapshot(peerId: FederationInstanceId, request: FederationPtyCloseRequest): Promise<FederationPtyOpenResponse> {
+  async snapshot(peerId: FederationInstanceId, request: FederationPtyCloseRequest, rawOutput?: RawOutput): Promise<FederationPtyOpenResponse> {
     await this.ready;
     await Promise.all([...this.checkpoints.get(request.sessionId) ?? []]);
     if (this.options.allowOpen?.() === false) throw new Error("Remote shells are disabled.");
@@ -340,6 +399,7 @@ export class FederationPtyService {
     if (record?.peerId === peerId) return { ...record.summary, snapshot: record.snapshot };
     const session = this.requireSession(peerId, request.sessionId);
     if (session.reapReason === "close") throw new Error("Remote terminal session not found for this peer.");
+    if (rawOutput) session.rawOutput = rawOutput;
     if (session.reapReason === "disconnect" && session.reapTimer) {
       clearTimeout(session.reapTimer);
       session.reapTimer = undefined;
@@ -404,11 +464,12 @@ export class FederationPtyService {
   async open(
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     // openSession yields before resolving cwd, so the record is installed
     // before any spawn can cross removal admission.
     const pending: { cwd?: string; promise: Promise<FederationPtyOpenResponse> } = {
-      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }),
+      promise: this.openSession(peerId, request, (cwd) => { pending.cwd = cwd; }, rawOutput),
     };
     this.pendingOpens.add(pending);
     try { return await pending.promise; }
@@ -419,6 +480,7 @@ export class FederationPtyService {
     peerId: FederationInstanceId,
     request: FederationPtyOpenRequest,
     onCwd: (cwd: string) => void,
+    rawOutput?: RawOutput,
   ): Promise<FederationPtyOpenResponse> {
     await this.ready;
     if (this.options.allowOpen?.() === false) throw new Error("This machine does not allow remote shells.");
@@ -484,6 +546,7 @@ export class FederationPtyService {
     }
     const sessionId = resumed?.summary.sessionId ?? randomUUID();
     const session: FederationPtySession = {
+      rawOutput,
       sessionId,
       peerId,
       backend: request.backend,
@@ -528,6 +591,7 @@ export class FederationPtyService {
       session.seq = session.replay.append(restoredHistoryPrelude(resumed.snapshot), this.now()).seq;
       this.archived.delete(resumed.summary.sessionId);
     }
+    if (spawned.startupNotice) session.seq = session.replay.append(spawned.startupNotice, this.now()).seq;
     session.foregroundCommand = this.detectForegroundCommand(session);
     session.foregroundCheckedAt = this.now();
     this.sessionsById.set(session.sessionId, session);
@@ -560,8 +624,14 @@ export class FederationPtyService {
   }
 
   input(peerId: FederationInstanceId, request: FederationPtyInputRequest): void {
-    const session = this.requireSession(peerId, request.sessionId);
-    session.pty.write(Buffer.from(request.dataBase64, "base64").toString("utf8"));
+    this.inputBytes(peerId, request.sessionId, Buffer.from(request.dataBase64, "base64"));
+  }
+
+  inputBytes(peerId: FederationInstanceId, sessionId: string, bytes: Uint8Array): void {
+    const session = this.requireSession(peerId, sessionId);
+    session.decoder ??= new TextDecoder("utf-8", { ignoreBOM: true });
+    const text = session.decoder.decode(bytes, { stream: true });
+    if (text) session.pty.write(text);
   }
 
   resize(peerId: FederationInstanceId, request: FederationPtyResizeRequest): void {
@@ -607,10 +677,19 @@ export class FederationPtyService {
     return count;
   }
 
+  detachRawOutput(peerId: string, sessionId: string, output: RawOutput): void {
+    const session = this.sessionsById.get(sessionId);
+    // A snapshot may have already rebound the shell on another transport.
+    if (session?.peerId === peerId && session.rawOutput === output) session.rawOutput = undefined;
+  }
+
   notifyPeerDisconnected(peerId: FederationInstanceId): void {
     this.peerEpochs.set(peerId, (this.peerEpochs.get(peerId) ?? 0) + 1);
     for (const session of this.sessionsById.values()) {
       if (session.peerId === peerId) {
+        // A raw stream belongs to one transport. A surviving shell resumes
+        // through the peer's current notification route after its snapshot.
+        session.rawOutput = undefined;
         this.scheduleReap(session, "disconnect");
       }
     }
@@ -733,15 +812,19 @@ export class FederationPtyService {
     if (this.sessionsById.get(session.sessionId) !== session) return;
     // Chunk on character boundaries (never mid-code-point) but meter flow
     // control in transported bytes, matching the viewer's ack accounting.
-    for (
-      let offset = 0;
-      offset < data.length;
-      offset += FEDERATION_PTY_OUTPUT_CHUNK_CHARS
-    ) {
-      const chunk = data.slice(offset, offset + FEDERATION_PTY_OUTPUT_CHUNK_CHARS);
+    const limit = session.rawOutput ? 16 * 1024 : FEDERATION_PTY_OUTPUT_CHUNK_CHARS;
+    for (let offset = 0; offset < data.length;) {
+      let end = Math.min(data.length, offset + limit);
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--;
+      const chunk = data.slice(offset, end);
+      offset = end;
       const bytes = Buffer.from(chunk, "utf8");
       session.seq = session.replay.append(chunk, this.now()).seq;
       session.unackedBytes += bytes.length;
+      if (session.rawOutput) {
+        session.rawOutput(session.sessionId, session.seq, bytes);
+        continue;
+      }
       // A false return means the peer link is down: the frame is lost (the
       // viewer surfaces the seq gap on resume, we never repair it) and the
       // disconnect reap owns cleanup. Unacked bytes still accrue, which is
@@ -1028,6 +1111,9 @@ export class FederationPtyService {
 export function registerFederationPtyHandlers(params: {
   router: FederationRouter;
   service: FederationPtyService;
+  snapshotRaw?: (via: string, peer: string, request: FederationPtyCloseRequest) => Promise<FederationPtyOpenResponse>;
+  openRelayed?: (via: string, peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
+  openRaw?: (peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
 }): void {
   const requester = (
     envelope: FederationRequestEnvelope,
@@ -1051,19 +1137,32 @@ export function registerFederationPtyHandlers(params: {
   };
   params.router.registerHandler(FEDERATION_PTY_METHODS.list, (envelope, sourcePeerId) =>
     params.service.list(requester(envelope, sourcePeerId), envelope.params as { backend: AppServerBackendKind; threadId: string }));
-  params.router.registerHandler(FEDERATION_PTY_METHODS.snapshot, (envelope, sourcePeerId) =>
-    params.service.snapshot(requester(envelope, sourcePeerId), envelope.params as FederationPtyCloseRequest));
+  params.router.registerHandler(FEDERATION_PTY_METHODS.snapshot, (envelope, sourcePeerId) => {
+    const peer = requester(envelope, sourcePeerId);
+    const request = envelope.params as FederationPtyCloseRequest;
+    if (request.pwf3StreamId !== undefined && sourcePeerId && params.snapshotRaw) {
+      return params.snapshotRaw(sourcePeerId, peer, request);
+    }
+    return params.service.snapshot(peer, request);
+  });
   params.router.registerHandler(FEDERATION_PTY_METHODS.rename, (envelope, sourcePeerId) => {
     params.service.rename(requester(envelope, sourcePeerId), envelope.params as { sessionId: string; name: string });
     return {};
   });
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.open,
-    async (envelope, sourcePeerId) =>
-      await params.service.open(
-        requester(envelope, sourcePeerId),
-        envelope.params as FederationPtyOpenRequest,
-      ),
+    async (envelope, sourcePeerId) => {
+      const peer = requester(envelope, sourcePeerId);
+      const request = envelope.params as FederationPtyOpenRequest;
+      if (request.pwf3StreamId !== undefined) {
+        if (sourcePeerId && sourcePeerId !== peer && params.openRelayed) {
+          return params.openRelayed(sourcePeerId, peer, request);
+        }
+        if (sourcePeerId !== peer || !params.openRaw) throw new Error("Direct terminal link required");
+        return params.openRaw(peer, request);
+      }
+      return params.service.open(peer, request);
+    },
   );
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.input,

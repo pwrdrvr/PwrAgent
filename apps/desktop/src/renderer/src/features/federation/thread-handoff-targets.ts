@@ -16,6 +16,9 @@ const REQUIRED_RECEIVER_CAPABILITIES: readonly FederationCapability[] = [
   "file_push",
 ];
 
+/** A receiver that starts a fresh thread, on any backend, from a summary. */
+const CONTINUATION_CAPABILITY: FederationCapability = "thread_handoff_continuation_v1";
+
 /**
  * Why a peer can or cannot receive a thread right now.
  *
@@ -23,11 +26,15 @@ const REQUIRED_RECEIVER_CAPABILITIES: readonly FederationCapability[] = [
  * package travels as a pushed file, so a receiver that refuses files refuses
  * the transfer. It is listed separately from `update-required` because the
  * fix is a setting on that machine, not a new build.
+ *
+ * `needs-update` is a receiver that takes threads but not continuations:
+ * every send from this window is one, so it cannot take this thread either.
  */
 export type ThreadHandoffTargetAvailability =
   | "available"
   | "offline"
   | "update-required"
+  | "needs-update"
   | "incoming-off";
 
 export type ThreadHandoffTarget = FederationPeerTarget<ThreadHandoffTargetAvailability>;
@@ -47,7 +54,8 @@ function resolveAvailability(
   ) {
     return "update-required";
   }
-  return peer.receiverPermissions?.filePush === true ? "available" : "incoming-off";
+  if (peer.receiverPermissions?.filePush !== true) return "incoming-off";
+  return peer.capabilities.includes(CONTINUATION_CAPABILITY) ? "available" : "needs-update";
 }
 
 /**
@@ -69,6 +77,7 @@ export const THREAD_HANDOFF_TARGET_STATE_LABEL: Partial<
 > = {
   offline: "Offline",
   "update-required": "Update required",
+  "needs-update": "Needs update",
   "incoming-off": "Incoming files off",
 };
 
@@ -81,6 +90,8 @@ export function describeThreadHandoffTargetAvailability(
       return `${target.label} is not connected`;
     case "update-required":
       return `Update PwrAgent on ${target.label} to receive threads`;
+    case "needs-update":
+      return `Update PwrAgent on ${target.label} to continue threads there.`;
     case "incoming-off":
       return `Turn on Allow file push in Settings › Federation on ${target.label}`;
     default:

@@ -123,6 +123,10 @@ test("preserves live assistant commentary messages, exploration activity, and fi
     await expect(transcript.getByText("Success · ran for 1.1s")).toBeVisible();
     await commandSummary.click();
 
+    // Clicking an earlier command can scroll it into view. Resume following
+    // the turn before checking that completion keeps the reader at the end.
+    await list.press("End");
+    await expectAtTranscriptBottom(list);
     await app.advance({ stepId: "turn-completed-1" });
 
     await expect(app.window.getByTestId("composer-stop-turn")).toHaveCount(0);

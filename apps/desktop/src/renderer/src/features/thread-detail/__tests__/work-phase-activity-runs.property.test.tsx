@@ -7,6 +7,7 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
+import { formatActivityText } from "../activity-path-display";
 import {
   buildWorkPhaseDisplayItems,
   isRunnableToolActivity,
@@ -136,7 +137,8 @@ describe("work group activity runs", () => {
             ...container.querySelectorAll(".transcript-activity__detail-label"),
           ].map((element) => element.textContent);
           const expectedLabels = activities.flatMap((entry) =>
-            entry.details.map((detail) => detail.label));
+            entry.details.map((detail) =>
+              formatActivityText(detail.label, [detail], undefined)));
           // In transcript order, each exactly once.
           expect(rowLabels).toEqual(expectedLabels);
         } finally {
@@ -199,6 +201,22 @@ describe("activities that keep their header", () => {
       summary: "Thread repair succeeded",
       details: [{ id: "d", kind: "read", label: "Removed 2 invalid message ids" }],
     })).toBe(false);
+    // Compaction and provider notice rows keep their header even if their
+    // detail text begins with an exploration verb such as "Read ...".
+    for (const id of [
+      "context-compaction-c-1",
+      "acp-compaction:session-1:cmp-1",
+      "acp-compact:session-1:1700000000000",
+      "acp-notice:session-1:1700000000000:1",
+      "notice:uuid-1",
+    ]) {
+      expect(isRunnableToolActivity({
+        ...base,
+        id,
+        summary: "Compacted context",
+        details: [{ id: `${id}:detail`, kind: "read", label: "Read earlier messages and summarized context" }],
+      })).toBe(false);
+    }
     for (const rawCommand of [
       "pwragent.read_thread",
       "mcp__pwragent__watch_thread_pull_request",
@@ -213,5 +231,64 @@ describe("activities that keep their header", () => {
         }],
       })).toBe(false);
     }
+  });
+
+  it("reuses unchanged activityRun entries array identity across streaming deltas inside an active group", () => {
+    const readA: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "call_read_1",
+      summary: "Read a.ts",
+      details: [{ id: "d1", kind: "read", label: "Read a.ts", path: "/repo/a.ts" }],
+    };
+    const readB: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "call_read_2",
+      summary: "Read b.ts",
+      details: [{ id: "d2", kind: "read", label: "Read b.ts", path: "/repo/b.ts" }],
+    };
+    const note: AppServerThreadEntry = {
+      type: "message",
+      id: "commentary-1",
+      role: "assistant",
+      phase: "commentary",
+      text: "Checking the second run.",
+    };
+    const cmdA: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "call_cmd_3",
+      summary: "Ran pnpm test",
+      details: [{
+        id: "d3",
+        kind: "command",
+        label: "pnpm test",
+        command: { displayCommand: "pnpm test", output: "ok", source: "shell" },
+      }],
+    };
+    const streamingDelta1: AppServerThreadEntry = {
+      type: "message",
+      id: "commentary-live",
+      role: "assistant",
+      phase: "commentary",
+      text: "Streaming update 1",
+    };
+    const streamingDelta2: AppServerThreadEntry = {
+      type: "message",
+      id: "commentary-live",
+      role: "assistant",
+      phase: "commentary",
+      text: "Streaming update 12",
+    };
+
+    const firstPass = buildWorkPhaseDisplayItems([readA, readB, note, cmdA, streamingDelta1]);
+    const secondPass = buildWorkPhaseDisplayItems([readA, readB, note, cmdA, streamingDelta2]);
+
+    const firstRuns = firstPass.filter((item) => item.type === "activityRun");
+    const secondRuns = secondPass.filter((item) => item.type === "activityRun");
+    expect(firstRuns).toHaveLength(2);
+    expect(secondRuns).toHaveLength(2);
+    expect(secondRuns[0]).toBe(firstRuns[0]);
+    expect(secondRuns[0]?.entries).toBe(firstRuns[0]?.entries);
+    expect(secondRuns[1]).toBe(firstRuns[1]);
+    expect(secondRuns[1]?.entries).toBe(firstRuns[1]?.entries);
   });
 });

@@ -186,7 +186,7 @@ export class ThreadTodoFeed {
     else this.cards.delete(key);
     // A thread the listing lacked may be newer than its cached copy; the
     // listing is the sidebar's cache, so asking again costs a lookup.
-    if (todos.length > 0 && !this.owners.has(key)) this.setOwners(await this.source.loadOwners());
+    if (todos.some((todo) => todo.ownerKind !== "project") && !this.owners.has(key)) this.setOwners(await this.source.loadOwners());
     await this.publish([key]);
   }
 
@@ -260,16 +260,17 @@ export class ThreadTodoFeed {
 
   /** The named threads' cards that an available owner holds, as published. */
   private async project(keys: string[], fullRefresh: boolean): Promise<ThreadTodo[]> {
+    const projectCards = keys.flatMap((key) => (this.cards.get(key) ?? []).filter((todo) => todo.ownerKind === "project"));
     const candidates = keys.filter((key) => this.owners.has(key) && this.cards.has(key));
-    if (candidates.length === 0) return [];
+    if (candidates.length === 0) return projectCards;
     const useFleet = fullRefresh && candidates.length > FULL_REFRESH_SCOPED_OWNER_LIMIT;
     const managed = this.source.managedThreadKeys(useFleet ? undefined : candidates);
     const eligible = candidates.flatMap((key) => {
       if (managed.has(key)) return [];
       const title = this.owners.get(key);
-      return (this.cards.get(key) ?? []).map((todo) => title === undefined ? todo : { ...todo, threadTitle: title });
+      return (this.cards.get(key) ?? []).filter((todo) => todo.ownerKind !== "project").map((todo) => title === undefined ? todo : { ...todo, threadTitle: title });
     });
-    return eligible.length > 0 ? await this.source.withDispatchDefaults(eligible) : [];
+    return [...projectCards, ...(eligible.length > 0 ? await this.source.withDispatchDefaults(eligible) : [])];
   }
 
   private setOwners(owners: readonly ThreadTodoFeedOwner[]): void {

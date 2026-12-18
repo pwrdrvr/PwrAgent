@@ -62,7 +62,6 @@ import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-w
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
-import type { AgentToolMcpServerLike } from "../agent-tools/agent-tool-mcp-server";
 
 describe("DesktopBackendRegistry", () => {
   it.each([
@@ -192,7 +191,7 @@ describe("DesktopBackendRegistry", () => {
             preferredModel: "fixture", preferredReasoningEffort: "low",
           });
       }
-      const server = (registry as unknown as { claudeAgentToolMcpServer: AgentToolMcpServerLike }).claudeAgentToolMcpServer;
+      const server = registry["agentToolMcpServer"]!;
       const registration = await server.registerClient({ backend, threadId });
       await client.connect(new StreamableHTTPClientTransport(new URL(registration.server.url), {
         requestInit: { headers: Object.fromEntries(registration.server.headers.map(({ name, value }) => [name, value])) },
@@ -333,6 +332,7 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("runs explicit PwrAgent Sub Agent as one child turn and attributes usage to it", async () => {
+    await mockArchiveWorktreePresence(["/repo/worktree"]);
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
       models: [
@@ -427,6 +427,8 @@ describe("DesktopBackendRegistry", () => {
       text: expect.stringContaining("against base branch 'main'"),
     });
 
+    // A review never asks the operator for more access: the child's command
+    // approval is declined without reaching the parent thread.
     const approvalResponse = codexClient.emitRequest({
       method: "item/commandExecution/requestApproval",
       params: {
@@ -437,29 +439,10 @@ describe("DesktopBackendRegistry", () => {
         command: "git diff main...HEAD",
       },
     } as AppServerPendingRequestNotification);
-    await waitForCondition(() => events.some((event) =>
+    await expect(approvalResponse).resolves.toEqual({ decision: "decline" });
+    expect(events.some((event) =>
       event.notification.method === "item/commandExecution/requestApproval"
-    ));
-    expect(events.find((event) =>
-      event.notification.method === "item/commandExecution/requestApproval"
-    )).toMatchObject({
-      backend: "codex",
-      notification: {
-        params: {
-          threadId: "thread-parent",
-          turnId: "turn-1",
-          requestId: "review-approval",
-        },
-      },
-    });
-    await registry.submitServerRequest({
-      backend: "codex",
-      threadId: "thread-parent",
-      turnId: "turn-1",
-      requestId: "review-approval",
-      response: { decision: "accept" },
-    });
-    await expect(approvalResponse).resolves.toEqual({ decision: "accept" });
+    )).toBe(false);
 
     await codexClient.emit({
       method: "thread/tokenUsage/updated",
@@ -789,6 +772,77 @@ describe("DesktopBackendRegistry", () => {
       await emitActivity("completed");
       expect(upsertSubAgent).not.toHaveBeenCalled();
     } finally {
+      await registry.close();
+    }
+  });
+
+  it("publishes what a Codex worker is doing from its own steps, without recording them", async () => {
+    const codexClient = new MockBackendClient({
+      threads: [{ id: "thread-parent", source: "codex", title: "Inspect", titleSource: "explicit", linkedDirectories: [] }],
+    });
+    const overlayStore = createOverlayStoreMock();
+    const upsertSubAgent = vi.spyOn(overlayStore, "upsertThreadSubAgent");
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const events: AgentEvent[] = [];
+    const stopEvents = registry.onEvent((event) => { events.push(event); });
+    const activity = () => events
+      .filter((event) => event.notification.method === "thread/subAgentActivity/updated")
+      .map((event) => event.notification.params);
+    // The captured worker turn (codex-cli 0.169.0): spawned through a
+    // subAgentActivity report, then its own commands under its thread id.
+    const step = async (id: string, command: string, actions: Record<string, unknown>[]) => {
+      await codexClient.emit({ method: "item/started", params: { threadId: "worker-inspect", turnId: "turn-worker",
+        item: { type: "commandExecution", id, command, commandActions: actions, status: "inProgress" } } } as AppServerNotification);
+    };
+    try {
+      await codexClient.emit({ method: "item/completed", params: { threadId: "thread-parent", turnId: "turn-parent",
+        item: { type: "subAgentActivity", id: "activity-started", kind: "started",
+          agentThreadId: "worker-inspect", agentPath: "/root/folder_inspector" } } } as AppServerNotification);
+      upsertSubAgent.mockClear();
+      await codexClient.emit({ method: "turn/started", params: { threadId: "worker-inspect", turn: { id: "turn-worker" } } } as AppServerNotification);
+      await step("call-1", "/bin/zsh -lc 'ls -la'", [{ type: "listFiles", command: "ls -la", path: null }]);
+      await step("call-2", "/bin/zsh -lc 'cat notes.txt'", [{ type: "read", command: "cat notes.txt", name: "notes.txt", path: "/work/notes.txt" }]);
+      await vi.waitFor(() => expect(activity()).toEqual([
+        { threadId: "thread-parent", activities: [{ monitorId: "codex-native:worker-inspect", activity: "Running ls -la" }] },
+        { threadId: "thread-parent", activities: [{ monitorId: "codex-native:worker-inspect", activity: "Reading notes.txt" }] },
+      ]));
+      // A step is live only: no card write.
+      expect(upsertSubAgent).not.toHaveBeenCalled();
+      await codexClient.emit({ method: "turn/completed", params: { threadId: "worker-inspect", turn: { id: "turn-worker", status: "completed" } } } as AppServerNotification);
+      await vi.waitFor(() => expect(activity().at(-1)).toEqual({
+        threadId: "thread-parent", activities: [], cleared: ["codex-native:worker-inspect"],
+      }));
+    } finally {
+      stopEvents();
+      await registry.close();
+    }
+  });
+
+  it("still delivers a Codex worker's own step when its activity line cannot be published", async () => {
+    const codexClient = new MockBackendClient({
+      threads: [{ id: "thread-parent", source: "codex", title: "Inspect", titleSource: "explicit", linkedDirectories: [] }],
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const internals = registry as unknown as { emit: (event: AgentEvent, ...rest: unknown[]) => Promise<void> };
+    const emit = internals.emit.bind(registry);
+    // The activity line is live only; losing it must not cost the step itself.
+    internals.emit = async (event, ...rest) => {
+      if (event.notification.method === "thread/subAgentActivity/updated") throw new Error("renderer gone");
+      await emit(event, ...rest);
+    };
+    const events: AgentEvent[] = [];
+    const stopEvents = registry.onEvent((event) => { events.push(event); });
+    try {
+      await codexClient.emit({ method: "item/completed", params: { threadId: "thread-parent", turnId: "turn-parent",
+        item: { type: "subAgentActivity", id: "activity-started", kind: "started",
+          agentThreadId: "worker-inspect", agentPath: "/root/folder_inspector" } } } as AppServerNotification);
+      await codexClient.emit({ method: "item/started", params: { threadId: "worker-inspect", turnId: "turn-worker",
+        item: { type: "commandExecution", id: "call-1", command: "/bin/zsh -lc 'ls -la'",
+          commandActions: [{ type: "listFiles", command: "ls -la", path: null }], status: "inProgress" } } } as AppServerNotification);
+      await vi.waitFor(() => expect(events.some((event) => event.notification.method === "item/started"
+        && (event.notification.params as { threadId?: string }).threadId === "worker-inspect")).toBe(true));
+    } finally {
+      stopEvents();
       await registry.close();
     }
   });
@@ -3866,7 +3920,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("recovers an ended monitor turn once before synthesizing fallback completion", async () => {
+  it.each(["failed", "completed"] as const)("recovers a %s monitor turn once before synthesizing fallback completion", async (status) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
       models: TEST_TASK_MONITOR_MODELS,
@@ -3924,7 +3978,13 @@ describe("DesktopBackendRegistry", () => {
 
     await registry.publishLocalEvent({
       backend: "codex",
-      notification: {
+      notification: status === "failed" ? {
+        method: "turn/failed",
+        params: {
+          threadId: "monitor-thread", turnId: "turn-1",
+          turn: { id: "turn-1", status, error: { message: "Request refused", codexErrorInfo: "cyber_policy" } },
+        },
+      } : {
         method: "turn/completed",
         params: {
           threadId: "monitor-thread",
@@ -3983,6 +4043,11 @@ describe("DesktopBackendRegistry", () => {
         },
       ],
     });
+    if (status === "failed") {
+      for (const call of codexClient.startTurnCalls.slice(1)) {
+        expect(call.input[0]).toMatchObject({ text: expect.stringContaining("[refusal cyber_policy] Request refused") });
+      }
+    }
     const completionStateEvent = events.find((event) => {
       if (event.notification.method !== "item/completed") {
         return false;

@@ -1,7 +1,49 @@
 import { describe, expect, it } from "vitest";
-import { buildModelMenu, splitModelMenuOptions } from "../model-menu";
+import { buildModelMenu, findModelOption, splitModelMenuOptions } from "../model-menu";
 
 describe("model menu options", () => {
+  it("groups a mixed catalog with at most two ID reads per entry", () => {
+    let reads = 0;
+    const models = ["gpt-6.2-astra", "@local/gpt-7-astra", "gpt-6.3-astra", "gpt-6.1-sol"].map((id) => ({
+      get id() {
+        reads++;
+        return id;
+      },
+    }));
+    const menu = buildModelMenu({ kind: "codex", models });
+    expect(reads).toBeLessThanOrEqual(2 * models.length);
+    expect(menu.other).toEqual([models[0]]);
+  });
+
+  it("moves older Astra and legacy Terra together when 6.3 Astra arrives", () => {
+    const models = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.6-terra"].map((id) => ({ id }));
+    expect(buildModelMenu({ kind: "codex", models }).other).toEqual(models.slice(1));
+  });
+
+  it("supersedes base Sol even when 6.1 is missing on an existing thread", () => {
+    const models = ["gpt-5.6-luna", "gpt-6.2-sol", "gpt-6-sol", "@openrouter/gpt-5.6-sol"].map((id) => ({ id }));
+    const menu = buildModelMenu({ kind: "codex", models, thread: { model: "gpt-5.6-luna" } });
+    expect(menu.other).toEqual([models[0], models[2]]);
+  });
+
+  it.each([
+    ["gpt-6-astra", "gpt-6.3-astra"],
+    ["gpt-6.2-astra", "GPT-7.0-Astra"],
+    ["gpt-6.1-sol", "gpt-6.2-sol"],
+    ["gpt-6-sol", "gpt-6.2-sol"],
+  ])("moves %s only when its own catalog offers %s", (old, replacement) => {
+    const previous = { id: old, current: true };
+    const newer = { id: replacement };
+    const external = { ...newer, providerId: "local" };
+    expect(splitModelMenuOptions("codex", [previous, external])).toEqual({ primary: [previous, external], other: [] });
+    expect(splitModelMenuOptions("codex", [previous, newer])).toEqual({ primary: [newer], other: [previous] });
+  });
+
+  it("keeps both Astras before 6.3 and ignores previews and replacements in another family", () => {
+    const models = ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.3-astra-preview", "gpt-7-sol"].map((id) => ({ id }));
+    expect(splitModelMenuOptions("codex", models)).toEqual({ primary: models, other: [] });
+  });
+
   it.each(["gpt-6.1-sol", "gpt-6.1-terra"])("moves GPT-6-Sol under Other when %s is available", (id) => {
     const models = [{ id: "gpt-6-sol", current: true }, { id }];
     const result = splitModelMenuOptions("codex", models);
@@ -80,5 +122,37 @@ describe("model menu options", () => {
     // A Codex catalog still files an unlabelled qualified id under its provider.
     expect(buildModelMenu({ kind: "codex", models: [{ id: "gpt-6-sol" }, { id: "@mathos/x" }] }).providerGroups)
       .toEqual([{ providerId: "mathos", label: "mathos", models: [{ id: "@mathos/x" }] }]);
+  });
+});
+
+describe("findModelOption", () => {
+  const options = [{ id: "opus" }, { id: "claude-sonnet-4-6[1m]" }, { id: "claude-opus-4-6" }];
+
+  it("prefers the exact id", () => {
+    expect(findModelOption([...options, { id: "claude-sonnet-4-6" }], "claude-sonnet-4-6")).toEqual({ id: "claude-sonnet-4-6" });
+  });
+
+  it("finds a Claude model's one row across the [1m] context suffix, both ways", () => {
+    // A thread saved before Claude's X and X[1m] rows merged, or before the
+    // Context window setting changed, still finds its model.
+    expect(findModelOption(options, "claude-sonnet-4-6")).toEqual({ id: "claude-sonnet-4-6[1m]" });
+    expect(findModelOption(options, "claude-opus-4-6[1M]")).toEqual({ id: "claude-opus-4-6" });
+  });
+
+  it("selects the Default context window's row for a bare id saved before the explicit 200k row", () => {
+    const paired = [
+      { id: "claude-opus-5-5[200k]" },
+      { id: "claude-opus-5-5[1m]", defaultContextVariant: true },
+    ];
+    expect(findModelOption(paired, "claude-opus-5-5")).toEqual(paired[1]);
+    expect(findModelOption(paired, "claude-opus-5-5[200k]")).toEqual(paired[0]);
+    const standardDefault = [{ id: "opus[200k]", defaultContextVariant: true }, { id: "opus[1m]" }];
+    expect(findModelOption(standardDefault, "opus")).toEqual(standardDefault[0]);
+    expect(findModelOption(standardDefault, "opus[1m]")).toEqual(standardDefault[1]);
+  });
+
+  it("matches nothing for an unknown or missing id", () => {
+    expect(findModelOption(options, "claude-haiku-4-5")).toBeUndefined();
+    expect(findModelOption(options, undefined)).toBeUndefined();
   });
 });

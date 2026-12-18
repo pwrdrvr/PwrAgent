@@ -112,6 +112,29 @@ describe("bounded listing diagnostics", () => {
     ));
   });
 
+  it.each(["durable-turn-ownership", "durable-turn-ownership:archived-metadata"])(
+    "retains %s as the listing caller",
+    (caller) => {
+      const diagnostics = new ListingDiagnostics();
+      diagnostics.setEnabled(true);
+      diagnostics.record("provider-rpc", "start", { caller });
+      expect(diagnostics.snapshot().events[0]?.caller).toBe(caller);
+    },
+  );
+
+  it.each(["stack-inventory", "forge-thread-scope", "selected-stack-detail", "ipc-list-threads"])(
+    "retains only the fixed archive metadata suffix for %s", (base) => {
+      const diagnostics = new ListingDiagnostics();
+      diagnostics.setEnabled(true);
+      const archived = `${base}:archived-metadata`;
+      const callers = [base, archived, `${base}:/fixture/request`, `${archived}:archived-metadata`,
+        "private-label:archived-metadata", base.repeat(20)];
+      for (const caller of callers) diagnostics.record("provider-rpc", "start", { caller });
+      expect(diagnostics.snapshot().events.map(event => event.caller))
+        .toEqual([base, archived, "unknown", "unknown", "unknown", "unknown"]);
+    },
+  );
+
   it("keeps async causes isolated and links reused promises without retaining them", async () => {
     const diagnostics = new ListingDiagnostics();
     diagnostics.setEnabled(true);

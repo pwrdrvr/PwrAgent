@@ -146,6 +146,21 @@ describe("scheduled thread action projections", () => {
     ]);
   });
 
+  it("keeps an agent's scheduled notice out of the composer queue", () => {
+    const { result } = renderHook(() => useComposerDraftStore());
+    const store = result.current;
+    const scopeKey = buildThreadComposerScopeKey("codex", "thread-1");
+    applyScheduledActionProjection(store, scheduledAction({
+      kind: "notification",
+      origin: "agent",
+      displayText: "Review the changelog",
+      turn: undefined,
+      notification: { title: "Review the changelog", body: "It is ready.", urgency: "normal" },
+    }));
+
+    expect(store.getQueuedTurns(scopeKey)).toEqual([]);
+  });
+
   it("removes the projection when the backend action becomes terminal", () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const store = result.current;
@@ -323,6 +338,9 @@ describe("scheduled thread action projections", () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const ownerTwoAction = scheduledAction({
       id: "owner-two-action",
+      backend: "acp:antigravity",
+      turn: { input: [{ type: "text", text: "Follow up" }], model: "gemini-flash" },
+      status: "held",
       threadId: "thread-1",
     });
     const listScheduledThreadActions = vi.fn(async (request) => ({
@@ -368,9 +386,9 @@ describe("scheduled thread action projections", () => {
       includeFailed: true,
     }, expect.stringMatching(/^scheduled:/));
     expect(
-      result.current.getQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1", { scope: "remote", instanceId: "owner-two" })),
+      result.current.getQueuedTurns(buildThreadComposerScopeKey("acp:antigravity", "thread-1", { scope: "remote", instanceId: "owner-two" })),
     ).toEqual([
-      expect.objectContaining({ scheduledActionId: "owner-two-action" }),
+      expect.objectContaining({ scheduledActionId: "owner-two-action", model: "gemini-flash", manualReleaseRequired: true }),
     ]);
 
     expect(result.current.getQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1")))

@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { QUOTA_HOLD_REASON } from "@pwragent/owner-core/thread-turn-queue";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AgentFollowUpProtection,
+  AgentNotificationLimits,
   CreateScheduledThreadActionRequest,
   ListScheduledThreadActionsRequest,
   ListScheduledThreadActionsResponse,
   ScheduledThreadAction,
+  ScheduledThreadNotificationPayload,
   ScheduledThreadTurnPayload,
   SteerFallbackInputSource,
   ScheduledThreadActionHoldCause,
@@ -24,11 +27,21 @@ import {
   AGENT_FOLLOW_UP_MAX_DELAY_MS,
   AGENT_FOLLOW_UP_MIN_DELAY_MS,
   AGENT_FOLLOW_UP_PROMPT_MAX_CHARS,
+  AGENT_NOTIFICATION_LIMITS_DEFAULT,
+  AGENT_NOTIFICATION_MAX_DELAY_MS,
 } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { isThreadLockRefusal } from "@pwragent/shared/thread-lock";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry.js";
+import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import { getMainLogger } from "../log.js";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service.js";
+import { ownerNotifications, requestShowThread } from "../owner-host.js";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton.js";
+import { AgentNotificationCenter } from "./agent-notification-center.js";
 import { getAppScheduledThreadActionStore } from "../storage/desktop-runtime-storage.js";
 import {
   isScheduledThreadLockHold,
@@ -46,6 +59,7 @@ import {
 } from "../profile.js";
 import { AgentFollowUpRefusal } from "./agent-follow-up-refusal.js";
 import { buildAgentFollowUpToolHandler, type FollowUpThread } from "./agent-follow-up-tool.js";
+import { agentNotificationRefusalMessage, buildAgentNotificationToolHandler } from "./agent-notification-tool.js";
 
 const scheduledActionLog = getMainLogger("pwragent:scheduled-actions");
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
@@ -87,25 +101,68 @@ export type ScheduledThreadActionServiceOptions = {
     delayMs: number,
   ) => ReturnType<typeof setInterval>;
   clearLeaseTimer?: (timer: ReturnType<typeof setInterval>) => void;
+  /**
+   * Shows a notice that came due. It runs after the claim and before the
+   * action is marked delivered; a throw marks it failed.
+   */
+  deliverAgentNotification?: (action: ScheduledThreadAction) => void | Promise<void>;
+  /** The operator's notice bounds, read on every send. */
+  agentNotificationLimits?: () => AgentNotificationLimits;
 };
 
 let service: ScheduledThreadActionService | null = null;
 let serviceRegistry: DesktopBackendRegistry | null = null;
+let notificationCenter: AgentNotificationCenter | null = null;
+
+/** This owner's agent notices, once the scheduler has started. */
+export function getAgentNotificationCenter(): AgentNotificationCenter | undefined {
+  return notificationCenter ?? undefined;
+}
 
 export function initializeScheduledThreadActionService(
   registry = getDesktopBackendRegistry(),
   resolveStartedReviewTodo?: ScheduledThreadActionServiceOptions["resolveStartedReviewTodo"],
 ): ScheduledThreadActionService {
   if (!service) {
+    // The service is constructed below; the center reads it only once running.
+    const center = new AgentNotificationCenter({
+      listNotices: (request) => nextService.listAgentNotifications(request),
+      nativeNotificationsEnabled: () => {
+        try {
+          return getDesktopSettingsService().resolveNotificationsEnabled();
+        } catch {
+          return false;
+        }
+      },
+      notifyNative: (params) => ownerNotifications().notifyAttention(params),
+      clearNative: (key) => ownerNotifications().clearAttentionKey(key),
+      showThread: (thread) => requestShowThread(thread),
+      threadLabel: (backend, threadId) => registry.readNotificationThreadLabel(backend, threadId),
+      publishChanged: (thread) => registry.publishLocalEvent({
+        backend: thread.backend,
+        notification: { method: "agentNotifications/updated", params: { threadId: thread.threadId } },
+      }),
+    });
     const nextService = new ScheduledThreadActionService({
       registry,
       store: getAppScheduledThreadActionStore(),
       resolveStartedReviewTodo,
+      deliverAgentNotification: (action) => center.deliver(action),
+      agentNotificationLimits: () => getDesktopSettingsService().resolveAgentNotificationLimits(),
     });
+    notificationCenter = center;
+    // A peer's window that asked before the center existed was refused;
+    // this tells it to read again.
+    void Promise.resolve(registry.publishLocalEvent({
+      backend: "codex",
+      notification: { method: "agentNotifications/updated", params: {} },
+    })).catch(() => undefined);
     registry.setScheduledThreadActionCreator((request, options) =>
       nextService.create(request, options),
     );
     registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(nextService));
+    registry.setMarkTurnFollowUpsReviewFixHandler((turn) => nextService.markTurnFollowUpsReviewFix(turn));
+    registry.setAgentNotificationToolHandler(buildAgentNotificationToolHandler(nextService));
     service = nextService;
     serviceRegistry = registry;
   }
@@ -114,8 +171,11 @@ export function initializeScheduledThreadActionService(
 
 export function disposeScheduledThreadActionService(): void {
   service?.dispose();
+  notificationCenter = null;
   serviceRegistry?.setScheduledThreadActionCreator(undefined);
   serviceRegistry?.setAgentFollowUpToolHandler(undefined);
+  serviceRegistry?.setMarkTurnFollowUpsReviewFixHandler(undefined);
+  serviceRegistry?.setAgentNotificationToolHandler(undefined);
   service = null;
   serviceRegistry = null;
 }
@@ -131,6 +191,10 @@ export class ScheduledThreadActionService {
   private readonly unconfirmedOwnersSince = new Map<string, number>();
   /** Held rows already found not to be lock holds, keyed by id and version. */
   private readonly notLockHolds = new Set<string>();
+  /** Untainted follow-ups created during still-live turns, so addressing a finding taints them. */
+  private readonly agentFollowUpIdsByTurn = new Map<string, Set<string>>();
+  /** Follow-up action IDs retroactively tainted while an action may be dispatching. */
+  private readonly taintedFollowUpIds = new Set<string>();
   private projectionObservationError?: string;
   private unsubscribeRegistryEvents?: () => void;
   private unsubscribeRestartGate?: () => void;
@@ -176,6 +240,8 @@ export class ScheduledThreadActionService {
     this.unsubscribeRegistryEvents = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
+    this.agentFollowUpIdsByTurn.clear();
+    this.taintedFollowUpIds.clear();
     // Claims intentionally expire through their lease. Releasing a queued
     // claim here is unsafe unless the registry is already quiescent, because
     // its in-memory FIFO may still start the same action during shutdown.
@@ -209,6 +275,8 @@ export class ScheduledThreadActionService {
     scheduledFor: number;
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+    reviewFix?: boolean;
+    invokingTurnId?: string;
   }): Promise<ScheduledThreadAction> {
     const now = this.now();
     const prompt = request.prompt.trim();
@@ -227,6 +295,24 @@ export class ScheduledThreadActionService {
     if (request.scheduledFor > now + AGENT_FOLLOW_UP_MAX_DELAY_MS) {
       throw new AgentFollowUpRefusal("invalid_arguments", "A follow-up fires within a year. Ask the operator for an automation for a longer or recurring schedule.");
     }
+    // Match fire-time policy evaluation (`callerOrigin: "automation"`): routing
+    // handoffs/cross-thread messages to To-do cards must not hard-forbid a
+    // thread from scheduling its own follow-up, whereas strict background
+    // lockdown (`require_human_dispatch`) or a restricting provider rule blocks
+    // both scheduling and execution.
+    const followUpPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: request.backend,
+      callerOrigin: "automation",
+    });
+    if (followUpPolicy.decision === "require_human_dispatch") {
+      const reason =
+        followUpPolicy.reason
+        ?? formatProviderAutomationRestrictionReason({ provider: request.backend });
+      throw new AgentFollowUpRefusal(
+        "forbidden",
+        `${reason} Ask the operator directly or create a to-do card instead of scheduling an automatic follow-up.`,
+      );
+    }
     const created = this.options.store.createAgentFollowUp({
       id: `scheduled-action:${randomUUID()}`,
       backend: request.backend,
@@ -238,15 +324,48 @@ export class ScheduledThreadActionService {
       turn: {
         input: [{ type: "text", text: prompt }],
         messageOrigin: { kind: "pwragent", ...request.provenance },
+        ...(request.reviewFix ? { reviewFix: true } : {}),
       },
       now,
     }, AGENT_FOLLOW_UP_MAX_ACTIVE_PER_THREAD);
     if ("refused" in created) {
       throw new AgentFollowUpRefusal("forbidden", `This thread already has ${created.active} follow-ups waiting; the limit is ${AGENT_FOLLOW_UP_MAX_ACTIVE_PER_THREAD}. Cancel one first, or let one fire.`);
     }
+    if (!request.reviewFix && request.invokingTurnId) {
+      const turnKey = `${request.backend}:${request.threadId}:${request.invokingTurnId}`;
+      let ids = this.agentFollowUpIdsByTurn.get(turnKey);
+      if (!ids) {
+        ids = new Set();
+        this.agentFollowUpIdsByTurn.set(turnKey, ids);
+      }
+      ids.add(created.action.id);
+    }
     await this.publish(created.action);
     this.scheduleNextTimer();
     return created.action;
+  }
+
+  /**
+   * When a live turn becomes a review-fix turn after already scheduling a
+   * follow-up, propagate `reviewFix: true` to those pending, dispatching,
+   * queued, or held follow-ups and any matching in-memory queue entries.
+   */
+  markTurnFollowUpsReviewFix(turn: FollowUpThread & { turnId: string }): void {
+    const turnKey = `${turn.backend}:${turn.threadId}:${turn.turnId}`;
+    const ids = this.agentFollowUpIdsByTurn.get(turnKey);
+    if (!ids?.size) return;
+    this.agentFollowUpIdsByTurn.delete(turnKey);
+    const now = this.now();
+    for (const id of ids) {
+      this.taintedFollowUpIds.add(id);
+      const before = this.options.store.get(id);
+      const updated = this.options.store.markTurnReviewFix(id, now);
+      const queueEntryId = updated?.queueEntryId ?? before?.queueEntryId ?? scheduledTurnQueueEntryId(id);
+      this.options.registry.markQueuedTurnReviewFix?.(queueEntryId);
+      if (updated?.status === "scheduled" || before?.status === "started" || before?.status === "cancelled" || before?.status === "failed") {
+        this.taintedFollowUpIds.delete(id);
+      }
+    }
   }
 
   /**
@@ -258,6 +377,9 @@ export class ScheduledThreadActionService {
     if (!current || current.backend !== thread.backend || current.threadId !== thread.threadId) {
       throw new AgentFollowUpRefusal("not_found", "No follow-up with that id waits on this thread. Use action list.");
     }
+    if (current.kind === "notification") {
+      throw new AgentFollowUpRefusal("forbidden", "That is a notice for the operator, not a follow-up. Cancel it with notify_operator.");
+    }
     if (current.origin !== "agent") {
       throw new AgentFollowUpRefusal("forbidden", current.origin === "messaging"
         ? "A messaging contact scheduled that action. The contact or the operator cancels it."
@@ -267,6 +389,72 @@ export class ScheduledThreadActionService {
       throw new AgentFollowUpRefusal("not_found", `That follow-up is already ${current.status}. Cancel cannot undo a turn that started.`);
     }
     return (await this.cancel({ id })).action;
+  }
+
+  /**
+   * An agent's notice for the operator, now or at `scheduledFor`. The thread
+   * comes from the tool call's trusted context. A notice due now is
+   * delivered before this returns.
+   */
+  async createAgentNotification(request: FollowUpThread & {
+    scheduledFor: number;
+    notification: ScheduledThreadNotificationPayload;
+  }): Promise<ScheduledThreadAction> {
+    const now = this.now();
+    if (!Number.isFinite(request.scheduledFor)) {
+      throw new AgentFollowUpRefusal("invalid_arguments", "Provide delayMinutes or an ISO 8601 time in at, or neither to send now.");
+    }
+    if (request.scheduledFor > now + AGENT_NOTIFICATION_MAX_DELAY_MS) {
+      throw new AgentFollowUpRefusal("invalid_arguments", "A notice is delivered within a year. Ask the operator for an automation for a longer or recurring schedule.");
+    }
+    const created = this.options.store.createAgentNotification({
+      id: `scheduled-action:${randomUUID()}`,
+      backend: request.backend,
+      threadId: request.threadId,
+      kind: "notification",
+      origin: "agent",
+      // A time in the past is due now.
+      scheduledFor: Math.max(now, request.scheduledFor),
+      displayText: request.notification.title,
+      notification: request.notification,
+      now,
+    }, this.agentNotificationLimits());
+    if ("refused" in created) {
+      throw new AgentFollowUpRefusal("forbidden", agentNotificationRefusalMessage(created.refused, created.count, this.agentNotificationLimits()));
+    }
+    await this.publish(created.action);
+    this.scheduleNextTimer();
+    if (created.action.scheduledFor <= now) await this.evaluateDueActions();
+    return this.options.store.get(created.action.id) ?? created.action;
+  }
+
+  /** An agent cancels only a notice on its own thread that still waits. */
+  async cancelAgentNotification(thread: FollowUpThread, id: string): Promise<ScheduledThreadAction> {
+    const current = this.options.store.get(id);
+    if (!current || current.kind !== "notification"
+      || current.backend !== thread.backend || current.threadId !== thread.threadId) {
+      throw new AgentFollowUpRefusal("not_found", "No notice with that id is on this thread. Use action list.");
+    }
+    if (current.status !== "scheduled" && current.status !== "held") {
+      throw new AgentFollowUpRefusal("not_found", `That notice is already ${current.status === "started" ? "delivered" : current.status}.`);
+    }
+    return (await this.cancel({ id })).action;
+  }
+
+  agentNotificationLimits(): AgentNotificationLimits {
+    return this.options.agentNotificationLimits?.() ?? AGENT_NOTIFICATION_LIMITS_DEFAULT;
+  }
+
+  agentNotificationUsage(thread: FollowUpThread) {
+    return this.options.store.agentNotificationUsage(thread, this.now());
+  }
+
+  listAgentNotifications(request: {
+    deliveredSince: number;
+    limit: number;
+    thread?: FollowUpThread;
+  }): ScheduledThreadAction[] {
+    return this.options.store.listAgentNotifications(request);
   }
 
   agentFollowUpProtection(thread: FollowUpThread): AgentFollowUpProtection {
@@ -292,7 +480,11 @@ export class ScheduledThreadActionService {
     request: CreateScheduledThreadActionRequest,
     options?: { id?: string; steerFallbackInputSource?: SteerFallbackInputSource },
   ): Promise<ScheduledThreadActionMutationResponse> {
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, options?.steerFallbackInputSource) };
+    // Only notify_operator, which applies the operator's bounds, writes one.
+    if (request.kind === "notification") {
+      throw new Error("Agent notices are created with notify_operator.");
+    }
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, options?.steerFallbackInputSource) };
     validateScheduledActionRequest(request);
     // The desktop, messaging and peer surfaces share this path. Only
     // createAgentFollowUp, which applies the agent limits, writes this origin.
@@ -338,7 +530,7 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, current.turn?.steerFallbackInputSource) };
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: { ...request.review, todo: current.review?.todo } };
     const candidate = {
       ...current,
@@ -396,6 +588,9 @@ export class ScheduledThreadActionService {
     // row, changes nothing. The first cancel already settled everything.
     if (current.status === "cancelled") return { action: current };
     if (current.status === "failed") {
+      if (current.kind === "notification") {
+        throw new Error("This notice can no longer be cancelled. It may already have been delivered.");
+      }
       // Dismissing a failure only takes its row out of the queue. A thread
       // born from this action keeps its failed scheduled start.
       const dismissed = this.options.store.dismissFailed(current.id, this.now());
@@ -550,6 +745,18 @@ export class ScheduledThreadActionService {
 
   private async dispatch(action: ScheduledThreadAction): Promise<void> {
     try {
+      if (action.kind === "notification") {
+        if (!action.notification) {
+          throw new Error("Scheduled notice payload is missing.");
+        }
+        // Claimed, so no other scheduler delivers it. A crash between the
+        // delivery and this mark leaves it dispatching, and recovery marks
+        // it failed rather than showing it twice.
+        await this.options.deliverAgentNotification?.(action);
+        const delivered = this.options.store.markStarted(action.id, undefined, this.now(), this.ownerId);
+        if (delivered) await this.publish(delivered);
+        return;
+      }
       if (action.kind === "review") {
         if (!action.review) {
           throw new Error("Scheduled review payload is missing.");
@@ -591,24 +798,34 @@ export class ScheduledThreadActionService {
       if (!action.turn) {
         throw new Error("Scheduled turn payload is missing.");
       }
+      if (action.origin === "agent") {
+        assertDesktopProviderAutomationAllowed({
+          provider: action.backend,
+          callerOrigin: "automation",
+        });
+      }
       const queueEntryId =
         action.queueEntryId ?? scheduledTurnQueueEntryId(action.id);
       const { steerFallbackInputSource, ...payload } = action.turn;
+      const reviewFix = Boolean(payload.reviewFix) || this.taintedFollowUpIds.has(action.id);
       const sourceArgs: [] | [SteerFallbackInputSource] = steerFallbackInputSource ? [steerFallbackInputSource] : [];
       const turn = {
         ...payload,
+        ...(reviewFix ? { reviewFix: true } : {}),
         backend: action.backend,
         threadId: action.threadId,
         origin: "scheduled" as const,
         queueEntryId,
       };
       if (action.manualReleaseRequired) {
+        const quotaHeld = action.errorMessage === QUOTA_HOLD_REASON;
         // Once admitted, the queue owns the input and its changing hold
         // causes. Retry validates that acceptance instead of admitting it again.
         if (!action.queueEntryId) await this.options.registry.submitHeldTurn({
           ...turn,
           holdReason:
-            "This steering message was held after its target turn ended. Retry it when the provider is ready.",
+            quotaHeld ? QUOTA_HOLD_REASON
+              : "This steering message was held after its target turn ended. Retry it when the provider is ready.",
         }, ...sourceArgs);
         const queued = this.options.store.markQueued(
           action.id,
@@ -631,7 +848,7 @@ export class ScheduledThreadActionService {
             await this.publish(started);
           }
         } else if (released.disposition !== "not_held") {
-          const reason = released.errorMessage
+          const reason = released.errorMessage ?? (quotaHeld ? QUOTA_HOLD_REASON : undefined)
             ?? (released.disposition === "busy"
               ? "Wait for the active turn to finish before retrying this message."
               : released.disposition === "not_head"
@@ -647,9 +864,13 @@ export class ScheduledThreadActionService {
           );
           if (stillHeld) await this.publish(stillHeld);
         }
+        this.taintedFollowUpIds.delete(action.id);
         return;
       }
-      const response = await this.options.registry.submitTurn(turn, ...sourceArgs)
+      const response = await this.options.registry.submitTurn(
+        reviewFix ? { ...turn, delivery: "new_turn" } : turn,
+        ...sourceArgs,
+      )
         .catch(async (error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
           if (!isThreadLockRefusal(message)) throw error;
@@ -657,6 +878,9 @@ export class ScheduledThreadActionService {
           // thread's queue, it starts when the thread is unlocked.
           return await this.options.registry.submitHeldTurn({ ...turn, holdReason: message }, ...sourceArgs);
         });
+      if (response.status === "queued" && !reviewFix && this.taintedFollowUpIds.has(action.id)) {
+        this.options.registry.markQueuedTurnReviewFix?.(response.entry.id);
+      }
       const updated = response.status === "queued" && response.entry.holdReason
         ? this.options.store.markHeld(
             action.id,
@@ -683,7 +907,9 @@ export class ScheduledThreadActionService {
         await this.clearScheduledStartIfBorn(updated);
         await this.publish(updated);
       }
+      this.taintedFollowUpIds.delete(action.id);
     } catch (error) {
+      this.taintedFollowUpIds.delete(action.id);
       const failed = this.options.store.markFailed(
         action.id,
         error instanceof Error ? error.message : String(error),
@@ -703,7 +929,96 @@ export class ScheduledThreadActionService {
     }
   }
 
+  private async cancelActionsForArchivedThread(
+    backend: ScheduledThreadAction["backend"],
+    threadId: string,
+  ): Promise<void> {
+    const now = this.now();
+    const cancelledEntries = this.options.store.cancelAllForArchivedThread
+      ? this.options.store.cancelAllForArchivedThread({ backend, threadId }, now)
+      : this.options.store.list({ backend, threadId }).flatMap((action) => {
+          if (
+            action.kind === "notification"
+            || (action.status !== "scheduled" && action.status !== "held" && action.status !== "queued")
+          ) {
+            return [];
+          }
+          const cancelled = action.status === "queued"
+            ? this.options.store.markCancelled(action.id, now)
+            : this.options.store.cancel(action.id, now)
+              ?? this.options.store.markCancelled(action.id, now);
+          return cancelled ? [{ action: cancelled, previousStatus: action.status }] : [];
+        });
+    if (cancelledEntries.length === 0) return;
+    // Release live in-memory queue/review entries synchronously before awaiting
+    // event publication so no queued turn or pending review can start while
+    // cancellation notifications drain.
+    for (const { action, previousStatus } of cancelledEntries) {
+      if (!action.queueEntryId || (previousStatus !== "held" && previousStatus !== "queued")) continue;
+      try {
+        if (action.kind === "review") {
+          this.options.registry.cancelPendingReview(
+            action.queueEntryId,
+            "Scheduled review cancelled.",
+          );
+        } else {
+          this.options.registry.cancelQueuedTurn(
+            action.queueEntryId,
+            "Scheduled action cancelled.",
+          );
+        }
+      } catch (error) {
+        scheduledActionLog.warn("failed to cancel queued action for archived thread", {
+          actionId: action.id,
+          backend,
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    for (const { action } of cancelledEntries) {
+      try {
+        await this.clearScheduledStartIfBorn(action);
+        await this.publish(action);
+      } catch (error) {
+        scheduledActionLog.warn("failed to publish cancelled scheduled action for archived thread", {
+          actionId: action.id,
+          backend,
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    this.scheduleNextTimer();
+  }
+
   private async handleRegistryEvent(event: AgentEvent): Promise<void> {
+    if (
+      event.notification.method === "thread/archived"
+      && event.federationTarget?.scope !== "remote"
+    ) {
+      const threadId = typeof event.notification.params.threadId === "string"
+        ? event.notification.params.threadId
+        : undefined;
+      if (threadId) {
+        await this.cancelActionsForArchivedThread(event.backend, threadId);
+      }
+      return;
+    }
+    if (
+      event.notification.method === "turn/completed"
+      || event.notification.method === "turn/failed"
+      || event.notification.method === "turn/cancelled"
+    ) {
+      const params = event.notification.params as { threadId?: unknown; turnId?: unknown; turn?: { id?: unknown } };
+      const turnId = typeof params.turnId === "string"
+        ? params.turnId
+        : typeof params.turn?.id === "string" ? params.turn.id : undefined;
+      if (typeof params.threadId === "string" && turnId) {
+        this.agentFollowUpIdsByTurn.delete(`${event.backend}:${params.threadId}:${turnId}`);
+      }
+      return;
+    }
     if (event.notification.method === "thread/reviewStart/updated") {
       await this.handleReviewRegistryEvent(event);
       return;
@@ -849,6 +1164,14 @@ export class ScheduledThreadActionService {
         params: { action },
       },
     });
+    // A peer's windows follow notices on their own event, not on scheduled
+    // actions. Delivery announces itself through the notification center.
+    if (action.kind === "notification" && action.status !== "dispatching" && action.status !== "started") {
+      await this.options.registry.publishLocalEvent({
+        backend: action.backend,
+        notification: { method: "agentNotifications/updated", params: { threadId: action.threadId } },
+      });
+    }
   }
 
   /** Waiting for redraws when a claim trips a thread's loop guard. */
@@ -1036,6 +1359,9 @@ function validateScheduledActionRequest(
   if (request.kind === "review" && !request.displayText.trim()) {
     throw new Error("Scheduled review display text is required.");
   }
+  if (request.kind === "notification") {
+    throw new Error("An agent notice cannot be edited. Cancel it instead.");
+  }
 }
 
 function mutationResponseForAction(
@@ -1102,9 +1428,17 @@ function holdVersion(hold: ScheduledThreadActionHold): string {
   return `${hold.id}@${hold.updatedAt}`;
 }
 
-function withSteerFallbackSource(turn: ScheduledThreadTurnPayload, source?: SteerFallbackInputSource): ScheduledThreadTurnPayload {
-  const { steerFallbackInputSource: _claimedSource, ...payload } = turn;
-  return source ? { ...payload, steerFallbackInputSource: source } : payload;
+function withOwnerTurnFlags(
+  turn: ScheduledThreadTurnPayload,
+  source?: SteerFallbackInputSource,
+  reviewFix?: boolean,
+): ScheduledThreadTurnPayload {
+  const { steerFallbackInputSource: _claimedSource, reviewFix: _claimedReviewFix, ...payload } = turn;
+  return {
+    ...payload,
+    ...(source ? { steerFallbackInputSource: source } : {}),
+    ...(reviewFix ? { reviewFix: true } : {}),
+  };
 }
 
 function matchesCreateRequest(

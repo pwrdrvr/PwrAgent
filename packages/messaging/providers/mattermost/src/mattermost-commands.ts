@@ -114,6 +114,12 @@ const CANONICAL_COMMAND_BASES: readonly CanonicalCommandBase[] = [
     autoCompleteDesc: "Show the current PwrAgent thread binding and controls.",
   },
   {
+    base: "todos",
+    displayNameSuffix: "To-dos",
+    description: "Show open to-do cards for the bound PwrAgent thread.",
+    autoCompleteDesc: "Show open to-do cards for the bound PwrAgent thread.",
+  },
+  {
     base: "continue",
     displayNameSuffix: "Continue",
     description: "Continue a Claude thread after its session was deleted.",
@@ -144,6 +150,13 @@ const CANONICAL_COMMAND_BASES: readonly CanonicalCommandBase[] = [
     description: "List or manage scheduled PwrAgent messages.",
     autoCompleteDesc: "List or manage scheduled PwrAgent messages.",
     autoCompleteHint: "[send | cancel | edit] [id] [time] [message]",
+  },
+  {
+    base: "p",
+    displayNameSuffix: "Saved Prompt",
+    description: "Send a saved prompt to the bound PwrAgent thread.",
+    autoCompleteDesc: "Send a saved prompt to the bound PwrAgent thread.",
+    autoCompleteHint: "[name] [more text]",
   },
   {
     base: "help",

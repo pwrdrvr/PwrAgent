@@ -441,6 +441,45 @@ suppresses later work events from re-arming that activity. Before it reports
 success, the controller cancels queued and in-flight source streams, prose, and
 tool updates and retracts any surface returned after cancellation.
 
+### Proposed plan review
+
+A turn that ends with a proposed plan shows the plan on each bound
+conversation, followed by a card with **Approve** and **Request changes**. A
+proposed plan is a transcript `plan` entry with markdown: a Codex plan item,
+Claude's ExitPlanMode plan, an ACP markdown plan, or Grok's plan, rebuilt from
+its plan.md edits. A turn's events only signal a proposal: a plan item, an
+explanation-only `turn/plan/updated`, or a live tool item marked
+`proposesPlan` (Grok's `exit_plan_mode`). At the end of such a turn, the
+controller reads the end of the transcript once through
+`readThreadPendingPlan`. Turns without a signal cause no read. The pending
+plan is found with `@pwragent/shared/plan-review`, the rules desktop's plan
+card uses.
+
+The card is a questionnaire intent with a `planReview` marker. The interface
+helpers `formatMessagingQuestionnaireText` and `messagingQuestionnaireActions`
+draw it, so every provider renders it without changes. **Request changes**
+moves the card to a notes stage, where the operator's next text reply supplies
+the notes. Providers without buttons map the replies `approve`,
+`request changes`, and `back`. Any other reply in the decision stage is an
+ordinary message to the thread.
+
+The decisions send the replies in `@pwragent/shared/plan-review-replies`
+through `startPreparedInput`, the same path as any reply from the
+conversation. A revision is sent in Plan collaboration mode on backends that
+support it (`PLAN_MODE_BACKENDS`). The transcript records the reply, so
+desktop's card shows the same decision. Before sending, the controller reads
+the transcript again and sends nothing if the plan is no longer pending. The
+card closes when the thread starts another turn, whether the plan was answered
+from desktop or elsewhere, or work continued past it.
+
+Changes to one plan's cards run one at a time and re-read the card first, so a
+tap never reopens a card a reply or a turn start retired. Only one decision per
+plan is sent at a time, even from two conversations bound to the thread.
+Request changes and Back also check that the plan is still pending. The
+controller tracks open cards in memory, so after a restart a card closes on the
+next turn only once an operator has used it; an untouched one closes when
+tapped. `messaging-plan-review-workflow.property.test.ts` models these rules.
+
 ## 1:1 controller:adapter mapping
 
 Each adapter gets its own controller. Backend events broadcast to all controllers in parallel; each one decides whether the event is relevant to any of its bindings and renders to its own adapter.
@@ -501,7 +540,9 @@ Different platforms deliver button clicks back to the bot through different tran
 | Feishu / Lark | Persistent connection via `@larksuiteoapi/node-sdk` | The outbound SDK WebSocket carries message events and interactive-card callbacks by default. Webhook mode remains as a fallback for deployments that explicitly choose an HTTP callback URL. |
 | LINE | Signed webhooks via `X-Line-Signature` | LINE is webhook-only. The adapter verifies the HMAC-SHA256 signature over the raw body before parsing, then normalizes message/postback/follow/join events. Production deployments expose the localhost listener through the same tunnel pattern as Mattermost. |
 
-Inline-stream providers don't need a listener — clicks ride back over their existing connection. HTTP-callback providers need an authenticated, tunneled listener; PwrAgent's pattern uses HMAC over `(intentId, actionId, issuedAt)` with a persistent deployment secret when callbacks need to survive adapter restarts. See [`docs/messaging-platform-integration.md`](messaging-platform-integration.md) for the recommended Cloudflare Tunnel + Zero Trust deployment posture and the Tailscale Funnel free-ish alternative.
+Inline-stream providers don't need a listener — clicks ride back over their existing connection. HTTP-callback providers need an authenticated, tunneled listener; Mattermost signs the intent, action and render time with a persistent deployment secret. Each one-shot button also carries a signed random nonce. After authorization the adapter atomically consumes that nonce in the handle store before dispatch. A retry gets the same HTTP acknowledgment even if dispatch failed. The controller can still resolve the handle to identify the original pending intent.
+
+Mattermost accepts one-shot buttons for 15 minutes from rendering and allows up to one minute of forward clock skew. Older buttons without a nonce must be rendered again for one-shot actions. Explicit refresh and navigation controls remain reusable for 30 days. See [`docs/messaging-platform-integration.md`](messaging-platform-integration.md) for the recommended Cloudflare Tunnel + Zero Trust deployment posture and the Tailscale Funnel free-ish alternative.
 
 Every provider persists callback handle records with the same delivery-scoped model: the platform payload contains a compact opaque handle, while the sqlite store record includes the semantic action, delivered conversation, full allowed actor set, and routed binding id (`intent.audit?.bindingId ?? intent.bindingId`). Callback handles use a long shared TTL so pinned/status buttons survive idle time and restarts; pending approvals, browse sessions, and other domain records enforce their own expiry after the handle resolves. This keeps restart, fan-out delivery, and rebind cleanup behavior consistent across Telegram, Discord, Slack, Mattermost, and LINE.
 
@@ -897,7 +938,7 @@ This is enforced by package boundaries (`pnpm lint:boundaries`) and reinforced i
 
 ## Canonical command catalog
 
-The channel-neutral command surface — `resume`, `new`, `status`, `detach`, `monitor`, `help` — is defined in a single catalog at [`apps/desktop/src/main/messaging/core/messaging-command-catalog.ts`](../apps/desktop/src/main/messaging/core/messaging-command-catalog.ts).
+The channel-neutral command surface — `resume`, `new`, `status`, `detach`, `monitor`, `p` (send a saved prompt), `help` and the rest — is defined in a single catalog at [`apps/desktop/src/main/messaging/core/messaging-command-catalog.ts`](../apps/desktop/src/main/messaging/core/messaging-command-catalog.ts).
 
 Four things consume the catalog:
 
@@ -977,6 +1018,7 @@ The full hands-on walkthrough — including a capability-profile workshop, the i
 | `apps/desktop/src/main/messaging/core/messaging-monitor-helpers.ts` | Pure monitor preferences, topic identities/proposal formatting, navigation identities and permanent-target classification |
 | `apps/desktop/src/main/messaging/core/messaging-assistant-streams.ts` | Assistant stream buffering, serialized delivery per stream, terminal flush and private-response cancellation. The backend event router requests operations without accessing the stream collections. |
 | `apps/desktop/src/main/messaging/core/messaging-outbound-delivery.ts` | Routes outbound intents, admits them through the provider budget and lane, selects the live adapter, and records delivery and permanent-target failures. |
+| `apps/desktop/src/main/messaging/core/messaging-plan-review-workflow.ts` | Proposed plan review cards: presentation after a plan turn, Approve and Request changes replies, staleness check, closing on the next turn |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-workflow.ts` | Pending-request presentation reservations, approvals, questionnaires and async answer settlement; canonical turn and admission effects use their existing owners |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-context.ts` | Six store methods, three backend methods and 22 lazy host ports with original signatures, receivers and error boundaries |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-helpers.ts` | Approval response context and questionnaire answer encoding |

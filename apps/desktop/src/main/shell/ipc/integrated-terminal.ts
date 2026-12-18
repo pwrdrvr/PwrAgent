@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { TerminalOutputSource } from "../../terminal/terminal-output-reader";
 import { createTerminalHistoryStore } from "../../terminal/terminal-history";
 import { app, BrowserWindow, ipcMain, Menu, type WebContents } from "electron";
 import {
@@ -43,6 +44,21 @@ let service: IntegratedTerminalService | undefined;
 let federationBridge: FederationTerminalBridge | undefined;
 let serviceDisposalPromise: Promise<void> | undefined;
 let releaseWorktreeTerminalOwner: (() => void) | undefined;
+
+/** Read-only owner adapter; it never needs a renderer or creates a terminal. */
+export function integratedTerminalOutputSource(
+  ownerInstanceId: () => string,
+): TerminalOutputSource {
+  return {
+    ownerInstanceId,
+    list: async (context) =>
+      (await service?.listForOwnerThread(`${context.backend}:${context.threadId}`)) ?? [],
+    replay: (context, terminalId) =>
+      service?.outputForThread(`${context.backend}:${context.threadId}`, terminalId),
+    snapshot: async (context, terminalId) =>
+      await service?.snapshotForThread(`${context.backend}:${context.threadId}`, terminalId),
+  };
+}
 
 declare global {
   var __PWRAGENT_E2E_GET_INTEGRATED_TERMINAL_QUIT_SNAPSHOT__:
@@ -304,11 +320,12 @@ export function revealIntegratedTerminal(
     ? undefined
     : service?.revealSession(sessionId);
   if (local) {
-    // A local session is hosted by whichever windows show the thread, so the
-    // broadcast is the routing.
+    // A local session is hosted by local windows showing the thread; never
+    // send local terminal reveals to a remote federation viewer window.
     for (const webContents of subscribersForChannel(
       INTEGRATED_TERMINAL_REVEAL_CHANNEL,
     )) {
+      if (webContents.isDestroyed() || isFederationWindowWebContents(webContents)) continue;
       webContents.send(INTEGRATED_TERMINAL_REVEAL_CHANNEL, {
         sessionId,
         threadKey: local.threadKey,

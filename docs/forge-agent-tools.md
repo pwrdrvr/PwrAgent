@@ -21,7 +21,7 @@ Agent forge tools**:
 | --- | --- | --- | --- |
 | `enabled` | `true`, `false` | `true` | The whole family, including CI reads |
 | `read` | `allow`, `off` | `allow` | Every read tool below |
-| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request` |
+| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request`, `create_pull_request_stack`, `publish_pull_request_artifact`, `delete_pull_request_artifact` (always asks in `auto`) |
 | `comments` | same | `auto` | `add_issue_comment`, `reply_to_review_comment`, `resolve_review_thread`, a `COMMENT` review |
 | `issues` | same | `auto` | `create_issue`, `update_issue` |
 | `ci` | same | `auto` | `rerun_failed_ci_jobs` |
@@ -171,6 +171,11 @@ Reads (`read` group):
 - `list_pull_request_review_threads`: review threads with resolved state and
   up to 20 comments each. Returns the `reviewThreadId` and `commentId` values
   the write tools take.
+- `list_pull_request_artifacts`, `get_pull_request_artifact` (GitHub only):
+  list artifacts in a PR's **Artifacts** tab (omitting bodies by default to keep
+  context bounded) or read one artifact with its version history and bounded
+  `startChar` / `maxChars` body paging. Requires GitHub's **Pull Request
+  Artifacts** Feature Preview.
 - `get_issue`, `search_issues`: search is scoped to the repository, and
   refuses `repo:`, `org:`, `user:` and `owner:` in the query.
 
@@ -181,16 +186,40 @@ Writes:
   an unpushed branch is refused before the card instead of after approval.
   Base defaults to the repository's default branch. Draft, labels and
   reviewers are optional. The new PR/MR is attached to the calling thread
-  (`attachedToThread`).
+  (`attachedToThread`). On GitHub, when `base` targets another open PR's
+  branch, PwrAgent automatically creates or extends the native GitHub stack
+  (`githubStack`) unless `registerStack` is `false`.
+- `create_pull_request_stack`: register existing open GitHub pull requests in
+  one repository, or append upper layers to an existing open stack via
+  `POST /repos/{owner}/{repo}/stacks/{number}/add`. Supply `pullRequests` in
+  order from the trunk-facing PR to the top. The tool returns the confirmed
+  stack number and members. If GitHub confirms membership after an ambiguous
+  write, `created` is `null`. This write follows the **Pull requests** policy.
+  Merging a layer on GitHub can also merge the open layers below it.
 - `update_pull_request`: title, body, base, open or closed, draft or ready,
   labels and reviewers.
+- `publish_pull_request_artifact` (GitHub only): create or update the caller's
+  own Markdown (`generic`) or interactive HTML (`embedded_html`) artifact by
+  `artifactName` on a PR. Accepts inline `body` or a confined UTF-8 local
+  `bodyFile` (up to 1 MiB; `.html`/`.htm` infers `embedded_html`). Uses REST
+  directly when `attachments` is omitted and delegates to
+  `gh pr-artifact publish --attach` for `generic` Markdown attachments (requires
+  `gh extension install github/gh-pr-artifact`).
+- `delete_pull_request_artifact` (GitHub only): permanently delete an artifact
+  and all its versions by `artifactNumber` or `artifactName`. Governed by
+  `pull_requests` with a forced approval card in `auto` mode.
 - `add_issue_comment`, `reply_to_review_comment` (by `reviewThreadId` or a
   `commentId`), `submit_pull_request_review` (with inline comments),
   `resolve_review_thread`.
 - `create_issue`, `update_issue`.
 - `merge_pull_request`: requires `expectedHeadSha`, sent as the merge `sha`,
   so a later push fails with `head_changed`. The method defaults to Settings →
-  Git → Default merge method. The branch is not deleted.
+  Git → Default merge method. The branch is not deleted. When operator approval
+  is required (`ask`, or `auto` outside Full Access), it does not block the
+  turn on an ephemeral elicitation: it raises a durable Merge to-do card and
+  returns `status: "approval_requested"` immediately. Pass `notifyOnMerge: true`
+  to opt in to waking the thread (turn start or steer) when the PR merges or
+  closes.
 
 Attachments (`create_pull_request`, `update_pull_request`, `add_issue_comment`,
 `create_issue`, `update_issue`) accept only png, jpg, gif, webp, mp4, mov and
@@ -219,6 +248,17 @@ and does not start a provider cooldown.
 
 ### GitLab
 
+- To stack two open MRs in one project, run `publish_stack_layer` from the
+  upper layer's owning thread and pass the upper MR as `number` and the lower
+  MR as `parentNumber`. Supply `expectedHeadSha` from `get_pull_request` to
+  bind the call to that upper revision. PwrAgent tracks the stack, replays the
+  upper branch, retargets its MR, pushes with an exact lease, and verifies the
+  published head and target. For an existing tracked layer, omit `parentNumber`
+  to advance it after the lower layers settle. For a new MR from an already
+  pushed branch, pass the lower MR's source branch as `base` to
+  `create_pull_request`. GitLab detects [stacked merge requests](https://docs.gitlab.com/user/project/merge_requests/reviews/stacked_merge_requests/)
+  from these branch relationships. GitHub uses `create_pull_request_stack` for
+  native registration.
 - Reads and writes go through `glab api` with the existing GitLab transport's
   concurrency limit and request budget. A write's JSON body travels in a 0600
   temp file passed with `--input`, never in process arguments. Writes are not
@@ -280,7 +320,12 @@ another retry. This tool does not poll, start a repair turn, or add persistence.
 - `list_ci_runs`: one bounded page of GitHub Actions runs or GitLab pipelines,
   optionally filtered by branch and head SHA.
 - `get_ci_run`: run/pipeline metadata and one page of jobs, including failed
-  steps and job URLs. Pagination applies to jobs, not run metadata.
+  steps and job URLs. `nextPage` advances the job list with the same `perPage`.
+  OpenCode receives a compact JSON summary for large pages. It includes every
+  job ID on the page, GitLab's `allowFailure` flags, and failure diagnostics for
+  triage with `read_ci_job_log`. It also includes the target thread's Auto-fix
+  monitoring state. For full `prAutomation` guidance, call `get_thread_status`
+  for the same thread. MCP structured content carries the full page.
 - `get_ci_job`: job metadata, failed steps and source URL.
 - `get_commit_checks`: individual GitHub check runs plus latest commit status
   contexts, or GitLab's latest commit statuses (including external CI). Requires

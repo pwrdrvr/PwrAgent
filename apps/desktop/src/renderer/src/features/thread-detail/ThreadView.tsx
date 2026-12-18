@@ -1,5 +1,16 @@
+import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
+import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
+import type {
+  AppServerThreadTurnRecoveryStatus,
+  ThreadTurnRecoveryAction,
+} from "@pwragent/shared/turn-recovery";
 import type { ModelRoutingNotification } from "./model-routing-activity";
 import {
   applyProtocolActivityNotice,
@@ -12,31 +23,40 @@ import {
   readProviderResponseBlockNotification,
 } from "@pwragent/shared/provider-response-block";
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
+import {
+  createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
+  type ThreadArtifactsCollector,
+} from "./thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "./thread-output-files";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { ThreadStartupSteps } from "./ThreadStartupSteps";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
+import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
+import type { TerminalPlacement } from "./terminal-dock";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
+import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
 import {
   Fragment,
   useCallback,
   useEffect,
-  lazy,
   useMemo,
   useRef,
   useState,
-  Suspense,
   type ComponentProps,
   type Dispatch,
   type SetStateAction,
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from "react";
 import type {
   MoveThreadToMainCheckoutResponse,
@@ -61,49 +81,53 @@ import type {
   ThreadExecutionMode,
   ThreadCompactionRecord,
   ThreadTokenMiserAccounting,
+  ThreadWorkspaceHandoffDirection,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   SetThreadCheckoutHibernationResponse,
   NavigationLaunchpadDraft,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { AppServerCollaborationModeRequest, CodexEnvironmentStartupFailure, ThreadRewindMode } from "@pwragent/shared/contracts/agent";
+import type { AppServerCollaborationModeRequest, CodexEnvironmentSetupProgressEvent, CodexEnvironmentStartupFailure, ThreadRewindMode } from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   DesktopApplicationsSnapshot,
   DesktopChatReplyComposer,
   DesktopProviderModelDefaults,
   DesktopProviderThreadModelMigration,
+  DesktopTerminalDock,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { ThreadPricingSummary, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadReviewTodo, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ToolOutputIncidentExplorerLens } from "@pwragent/shared/contracts/tool-output-incidents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { isBranchDrifted } from "@pwragent/shared/contracts/branch-drift";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { codexItemTimes } from "@pwragent/shared/codex-protocol-items";
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
 } from "@pwragent/shared/contracts/mcp-connections";
 import {
   readCodexEnvironmentActionRuns,
   withoutSupersededCodexEnvironmentActionRuns,
 } from "@pwragent/shared/codex-environment-action-runs";
-import { resolveThreadTerminalCwd } from "@pwragent/shared/thread-terminal";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
 import {
   agentEventMatchesThread,
   federationTargetsEqual,
   threadSummaryIdentityKey,
+  threadSupportsFederationCapability,
 } from "../../lib/federated-thread-events";
+import { QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE } from "../../../../shared/questionnaire-answer-images";
 import { ThreadTodoStack } from "../thread-todos/ThreadTodoStack";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { useQueuedReviewTodoIds } from "../thread-todos/queued-review-todos";
@@ -123,22 +147,25 @@ import {
   threadComposerScope,
   type ComposerSlotLineage,
 } from "./composer-slot";
-import { readRendererFederationTarget } from "../../lib/federation-window";
+import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
-import type {
-  IntegratedTerminalPaneRemote,
-  IntegratedTerminalsController,
-} from "../../lib/useIntegratedTerminals";
-import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
-import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
+import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
+import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
+import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation, ThreadWorkspaceMode } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
+import {
+  resolveThreadViewOfflineNotices,
+  type RemotePeerOfflineNotice,
+  type RemotePeerOfflineState,
+} from "../../lib/federation-peer-offline";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
-import { Composer, type ComposerProps } from "../composer/Composer";
+import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { usePlanReviewHandlers } from "./usePlanReviews";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
   describeLaunchpadMachineOffline,
@@ -148,6 +175,11 @@ import {
 import type { ComposerDraftStore } from "../composer/useComposerDraftStore";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { ThreadContextPanel } from "./ThreadContextPanel";
+import type { ProviderStatusHostContext } from "./context-panels/ProviderStatusPanel";
+import type {
+  WorkspaceHandoffAvailability,
+  WorkspaceHandoffRequest,
+} from "../composer/thread-workspace";
 import type { DecisionSetupSettings } from "./context-panels/DecisionsPanel";
 import { ArrowRightToLineIcon } from "../../icons/ArrowRightToLineIcon";
 import {
@@ -156,6 +188,8 @@ import {
   DEFAULT_EDITED_FILES_DOCK,
   DEFAULT_LAUNCHPAD_CONNECTIONS_DOCK,
   type ActionRunsDock,
+  type ChangesReveal,
+  type ChangesRevealSection,
   type ContextTabId,
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
@@ -167,7 +201,11 @@ import {
 import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
+import { transcriptWindowIn } from "./transcript-window-navigation";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
+import { SavePromptHost } from "../saved-prompts/SavePrompt";
+import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
   type StarMapToggleControls,
@@ -180,14 +218,30 @@ import type {
   FederationProjectDirectory,
 } from "../chrome/useFederationProjectStates";
 import { ThreadWarnings } from "./ThreadWarnings";
+import { DayOneLaunchpadHero } from "./DayOneLaunchpadHero";
+import { SecondThreadWorktreePrompt } from "./SecondThreadWorktreePrompt";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import {
+  hasCompletedAssistantResponse,
+  hasRegisteredProjectDirectory,
+  shouldShowDayOneEmptyHero,
+  shouldShowSecondThreadWorktreePrompt,
+} from "../onboarding/startup-landing";
 import { ThreadPlaceholderHeader } from "./ThreadPlaceholderHeader";
 import { ImageLightbox } from "./ImageLightbox";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptError } from "./TranscriptError";
 import { TranscriptList, transcriptItemBox } from "./TranscriptList";
+import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import { useThreadLaunchedTodos } from "./useThreadLaunchedTodos";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { ThreadRewindConfirm, type ThreadRewindPreview } from "./ThreadRewindConfirm";
+import {
+  FORK_IN_PROGRESS_REASON,
+  latestAnswerId,
+  resolveTurnForkAvailability,
+  turnForkControlFor,
+} from "./thread-fork-from-turn";
 import {
   collectRewindableMessageIds,
   rewoundPrompt,
@@ -215,10 +269,6 @@ import {
   pwrGitConnectionIds,
 } from "./PwrGitConnectionPrompt";
 import { BoatConnectionPrompt, boatConnectionIds } from "./BoatConnectionPrompt";
-import {
-  SandboxerConnectionPrompt,
-  sandboxerConnectionIds,
-} from "./SandboxerConnectionPrompt";
 import type { PendingQuestionnaireState } from "./questionnaire";
 import type { PendingMcpInteractionState } from "./mcp-elicitation";
 import { usePendingRequestControls } from "./usePendingRequestControls";
@@ -230,6 +280,7 @@ import {
   type WorkspaceRecoveryOutcome,
 } from "../workspace-recovery/MissingWorktreeCard";
 import { ArchivedThreadCard } from "../workspace-recovery/ArchivedThreadCard";
+import { useClaudeSessionRecovery } from "../workspace-recovery/useClaudeSessionRecovery";
 import { HibernatedCheckoutCard } from "../workspace-recovery/HibernatedCheckoutCard";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 
@@ -237,11 +288,6 @@ import {
   collectThreadImageGallery,
   threadGalleryImageMatches,
 } from "./thread-image-gallery";
-
-const LazyThreadTerminalPanel = lazy(async () => {
-  const module = await import("./ThreadTerminalPanel");
-  return { default: module.ThreadTerminalPanel };
-});
 
 const noop = (): void => {};
 
@@ -341,7 +387,10 @@ function PendingThreadStartContent(props: {
         </article>
         <div className="transcript-panel transcript-panel--pending" role="status">
           <div className="launchpad-pending">
-            <p><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            <p className="launchpad-pending__timing"><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            {creation.stages?.length ? (
+              <ThreadStartupSteps stages={creation.stages} backend={creation.launchpad.backend} />
+            ) : null}
           </div>
         </div>
         {progress ? (
@@ -723,8 +772,17 @@ function activityHasFileDiff(entry: AppServerThreadActivityEntry | undefined): b
 }
 
 export type ThreadViewProps = {
+  /**
+   * Replaces "Select a thread" while no thread, launchpad or fork is shown.
+   * App passes the agent setup here when the profile has no agent, so an
+   * empty window always shows its next step.
+   */
+  emptyContent?: ReactNode;
+  /** Header title for the empty state; "Pick a Thread" by default. */
+  emptyTitle?: string;
   activeFederationOwnerLabel?: string;
   activeFederationTarget?: FederationRemoteTarget;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   /**
@@ -732,6 +790,12 @@ export type ThreadViewProps = {
    * component's unmounts. See `useIntegratedTerminals`.
    */
   terminals: IntegratedTerminalsController;
+  terminalSlotRef?: (slot: HTMLDivElement | null) => void;
+  /** The Terminal position setting (Settings → General → Appearance). */
+  terminalDock?: DesktopTerminalDock;
+  /** Where the open thread's terminal shows, after the window-width
+   *  fallback. App hands it to the terminal panel. */
+  onTerminalPlacementChange?: (placement: TerminalPlacement) => void;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
   beginReviewSubmission?: () => (() => void) | undefined;
@@ -742,6 +806,9 @@ export type ThreadViewProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backendError?: string;
   backends: BackendSummary[];
+  providerHost?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
+  onRequestAntigravityQuota?: () => void;
   applications?: DesktopApplicationsSnapshot;
   codexFastAllowed?: boolean;
   providerModelDefaults?: Record<string, DesktopProviderModelDefaults>;
@@ -751,6 +818,13 @@ export type ThreadViewProps = {
   >;
   clearPendingRequest: (requestId: string, nextStatus?: string) => void;
   composerDisabled: boolean;
+  /**
+   * The selected thread's configuration (its detail read) has loaded. Until
+   * then the thread is only its sidebar row, which leaves out the
+   * environment and other Details-bound settings.
+   */
+  threadConfigurationReady?: boolean;
+  threadConfigurationPreview?: ComposerProps["threadConfigurationPreview"];
   workspaceActionsBlocked?: boolean;
   /** Opens Settings → Environments on a workspace, from the Environment chip. */
   onEditEnvironments?: (workspacePath: string) => void;
@@ -760,8 +834,18 @@ export type ThreadViewProps = {
   composerDraftStore?: ComposerDraftStore;
   composerImplementation?: DesktopChatReplyComposer;
   desktopApi?: DesktopApi;
+  /**
+   * Unscoped local-instance API for window chrome (`ThreadHeader` /
+   * `ThreadPlaceholderHeader` -> `FederationStatusControl`, `MessagingStatusBar`)
+   * and local display metadata. Stays live even when `desktopApi` is suspended
+   * because the focused remote thread's peer is offline or Federation is stopped.
+   */
+  localDesktopApi?: DesktopApi;
+  /** Set when the active remote peer cannot be reached (or Federation is stopped). */
+  remotePeerOffline?: RemotePeerOfflineState;
   initialLoadDurationMs?: number;
   launchpadError?: string;
+  onClearLaunchpadError?: () => void;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
   onForkThread?: ComposerProps["onForkThread"];
   onCreateSubthread?: ComposerProps["onCreateSubthread"];
@@ -773,6 +857,8 @@ export type ThreadViewProps = {
   loadingMore: boolean;
   messageCount: number;
   autoCompaction?: ComposerProps["autoCompaction"];
+  turnRecovery?: AppServerThreadTurnRecoveryStatus;
+  onControlTurnRecovery?: (action: ThreadTurnRecoveryAction) => Promise<void>;
   contextWindow?: ThreadContextWindowState;
   pricing?: {
     compactions?: ThreadCompactionRecord[];
@@ -802,12 +888,15 @@ export type ThreadViewProps = {
   /** Settings -> General -> Reviews: whether a new review panel opens with Auto-fix on. */
   reviewAutoFixDefault?: boolean;
   /** Token Miser experiment availability gate. */
+  tokenMiserCaptureEnabled?: boolean;
   tokenMiserEnabled?: boolean;
   /** Inherited Token Miser state when a thread has no explicit override. */
   tokenMiserDefaultEnabled?: boolean;
   monitorJobSuggestionsDefaultEnabled?: boolean;
   platform?: string;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedLaunchpad?: NavigationLaunchpadDraft;
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
@@ -817,6 +906,7 @@ export type ThreadViewProps = {
   pendingForkEnvironmentSetup?: PendingForkEnvironmentSetup;
   composerCovered?: boolean;
   dictationAvailable?: boolean;
+  dictationProvider?: ActiveDictationProvider;
   suppressBranchDriftDialog?: boolean;
   fullAccessRiskWarningDismissed?: boolean;
   backgroundPrPollingEnabled?: boolean;
@@ -851,9 +941,12 @@ export type ThreadViewProps = {
   ) => void;
   onClearPickDirectoryError?: () => void;
   setExecutionModeError?: string;
+  onClearExecutionModeError?: () => void;
   setThreadModelSettingsError?: string;
+  onClearThreadModelSettingsError?: () => void;
   worktreeArchiveError?: string;
   skillError?: string;
+  onClearSkillError?: () => void;
   skillLoading?: boolean;
   providerCommands?: ThreadProviderCommand[];
   skills: AppServerSkillSummary[];
@@ -877,11 +970,12 @@ export type ThreadViewProps = {
   /** Forwarded to ThreadHeader -> MessagingStatusBar - opens Messaging settings. */
   onOpenMessagingSettings?: () => void;
   /**
-   * Opens Settings -> Plugins. The MCP access panel needs this: a connection
+   * Opens Settings -> Plugins & MCPs. The MCP access panel needs this: a connection
    * that needs authorization, or that an operator turned off for every
    * thread, cannot be repaired from the panel itself.
    */
-  /** Opens Settings → Plugins, at one connection's row when it is named. */
+  onOpenMcpImport?: () => void;
+  /** Opens Settings → Plugins & MCPs, at one connection's row when it is named. */
   onOpenPluginSettings?: (connectionId?: string) => void;
   /** The profile's Settings, for the Decisions tab's provider setup. */
   decisionSettings?: DecisionSetupSettings;
@@ -911,6 +1005,7 @@ export type ThreadViewProps = {
    * window chrome; App always supplies them.
    */
   contextRailPinned?: boolean;
+  onToggleContextRail?: () => void;
   onContextRailPinnedChange?: (pinned: boolean) => void;
   activeContextTab?: ContextTabId;
   onActiveContextTabChange?: (tab: ContextTabId) => void;
@@ -930,7 +1025,17 @@ export type ThreadViewProps = {
    * stored choice, so a docked card set never flashes on the launchpad.
    */
   launchpadConnectionsDock?: LaunchpadConnectionsDock | "pending";
+  launchpadConnectionsDefaultTab?: "connections" | "providers";
   onLaunchpadConnectionsDockChange?: (dock: LaunchpadConnectionsDock) => void;
+  /** Total threads reported by the owner index once loaded. */
+  totalThreadCount?: number;
+  /** Number of new threads currently materializing from a launchpad. */
+  pendingThreadStartCount?: number;
+  /** Opens a new-thread launchpad in `directory` pre-configured for a new worktree. */
+  onStartNewWorktreeThread?: (directory: NavigationDirectorySummary) => void | Promise<void>;
+  startingNewWorktreeThread?: boolean;
+  secondThreadWorktreePromptDismissed?: boolean;
+  onDismissSecondThreadWorktreePrompt?: () => void;
   sidebarHidden?: boolean;
   onToggleSidebar?: () => void;
   /**
@@ -1045,12 +1150,14 @@ export type ThreadViewProps = {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
   /** With `prKey`, switches Auto-fix for that one PR and leaves the thread's. */
   onSetThreadPrAutoDispatch?: (enabled: boolean, prKey?: string) => Promise<void>;
+  /** This instance's name, for the Details tab's Location row. */
+  localMachineLabel?: string;
   /** Locks (or re-notes) the selected thread when `locked`, else unlocks it. */
   onSetThreadLock?: (locked: boolean, note?: string) => Promise<void>;
   onCancelThreadPrAutoDispatch?: (fingerprint: string) => Promise<void>;
@@ -1064,11 +1171,7 @@ export type ThreadViewProps = {
     snapshotRef: string,
     worktreePath: string
   ) => Promise<void>;
-  onTranscriptViewportChange?: (viewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  }) => void;
+  onTranscriptViewportChange?: (viewport?: ThreadViewportState) => void;
   onExpandedTranscriptActivityIdsChange?: (activityIds: string[]) => void;
   onExpandedTranscriptWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onRenderedTranscriptEntryLimitChange?: (limit: number) => void;
@@ -1084,6 +1187,7 @@ export type ThreadViewProps = {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "tokenMiserEnabled"
         | "workMode"
         | "branchName"
@@ -1096,14 +1200,10 @@ export type ThreadViewProps = {
         | "agent"
       >
     >,
-    options?: { stickySettingsChanged?: boolean; owner?: FederationTarget }
+    options?: { stickySettingsChanged?: boolean; explicitModelSelection?: boolean; owner?: FederationTarget }
   ) => Promise<void>;
   removeOptimisticMessage: (id: string) => void;
-  transcriptViewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  };
+  transcriptViewport?: ThreadViewportState;
 };
 
 type BranchDriftDialogState = {
@@ -1124,14 +1224,6 @@ type RewindConfirmState = {
   turnId?: string;
 };
 
-type WorkflowBudgetDialogState = {
-  busy: boolean;
-  defaultAgentBudget: string;
-  error?: string;
-  loading: boolean;
-  maxAgentBudget: string;
-};
-
 type PendingTranscriptTurnTarget = {
   threadKey: string;
   turnId: string;
@@ -1149,6 +1241,24 @@ function scrollRenderedTranscriptToTurn(
   // timestamp is the turn-END time, and the edited-file activity sits near
   // the turn's tail. Scrolling to the first entry drops the user at the
   // turn's start (an earlier time than the label, which reads as wrong).
+  const navigation = transcriptWindowIn(container);
+  if (navigation) {
+    let row = navigation.rows.findLast(item => turnId && item.turnId === turnId);
+    if (!row && typeof turnTimeMs === "number") {
+      let nearest = Infinity;
+      for (const candidate of navigation.rows) {
+        if (candidate.turnTime === undefined) continue;
+        const delta = Math.abs(candidate.turnTime - turnTimeMs);
+        if (delta <= nearest) {
+          nearest = delta;
+          row = candidate;
+        }
+      }
+    }
+    if (!row) return false;
+    navigation.reveal(row.id, element => transcriptItemBox(element).scrollIntoView({ block: "center", behavior: "smooth" }));
+    return true;
+  }
   let target: Element | null = null;
   if (turnId) {
     const matches = container.querySelectorAll(
@@ -1176,7 +1286,9 @@ function scrollRenderedTranscriptToTurn(
     return false;
   }
 
-  transcriptItemBox(target).scrollIntoView({ block: "center", behavior: "smooth" });
+  const box = transcriptItemBox(target);
+  detachTranscriptBottomGlue(box);
+  box.scrollIntoView({ block: "center", behavior: "smooth" });
   return true;
 }
 
@@ -1219,8 +1331,76 @@ function findTranscriptTurnEntryIndex(
 
 const NO_THREAD_TODOS: ThreadTodo[] = [];
 
+function useTranscriptLinkSource(thread: NavigationThreadSummary | undefined, target: FederationTarget | undefined, ownerLabel?: string) {
+  const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+  const instanceLabel = thread?.federation?.instanceLabel ?? ownerLabel;
+  const backend = thread?.source;
+  return useMemo(() => backend && instanceId ? { backend, instanceId, instanceLabel } : undefined, [backend, instanceId, instanceLabel]);
+}
+
+/** The project Save as prompt offers: the thread's linked repository checkout. */
+function savePromptProject(
+  thread: { linkedDirectories?: readonly { label: string; path: string }[] } | undefined,
+): { label: string; path: string } | undefined {
+  const directory = thread?.linkedDirectories?.[0];
+  return directory?.path ? { label: directory.label || directory.path, path: directory.path } : undefined;
+}
+
+function setupProgressMatchesOwner(
+  event: CodexEnvironmentSetupProgressEvent,
+  directoryKey: string,
+  threadTarget: FederationTarget | undefined,
+  activeTarget: FederationTarget | undefined,
+): boolean {
+  const owner = threadTarget ?? activeTarget ?? readRendererFederationTarget();
+  return event.directoryKey === directoryKey
+    && federationTargetsEqual(event.federationTarget, owner);
+}
+
+function useSetupProgressSubscription(
+  desktopApi: DesktopApi | undefined,
+  launchpadDirectoryKey: string | undefined,
+  forkDirectoryKey: string | undefined,
+  selectedThread: NavigationThreadSummary | undefined,
+  activeTarget: FederationTarget | undefined,
+  setProgress: Dispatch<SetStateAction<LaunchpadEnvironmentSetupProgress | undefined>>,
+): void {
+  useEffect(() => {
+    const directoryKey = launchpadDirectoryKey ?? forkDirectoryKey
+      ?? (selectedThread ? `thread:${selectedThread.source}:${selectedThread.id}` : undefined);
+    if (!directoryKey || !desktopApi?.onCodexEnvironmentSetupProgress) {
+      return;
+    }
+
+    return desktopApi.onCodexEnvironmentSetupProgress((event) => {
+      if (!setupProgressMatchesOwner(
+        event,
+        directoryKey,
+        selectedThread?.federation?.ref.target,
+        activeTarget,
+      )) {
+        return;
+      }
+
+      setProgress((current) =>
+        applyLaunchpadEnvironmentSetupProgress(current, event),
+      );
+    });
+  }, [
+    desktopApi,
+    activeTarget,
+    forkDirectoryKey,
+    launchpadDirectoryKey,
+    selectedThread?.federation?.ref.target,
+    selectedThread?.source,
+    selectedThread?.id,
+    setProgress,
+  ]);
+}
+
 export function ThreadView(props: ThreadViewProps) {
   const incrementalMarkdownRenderer = useIncrementalMarkdownRenderer();
+  const [launchpadMachineSlot, setLaunchpadMachineSlot] = useState<HTMLSpanElement | null>(null);
   const [pendingActivityEntry, setPendingActivityEntry] =
     useState<AppServerThreadActivityEntry>();
   // MCP status, warnings and model routing: one row per kind of notice, so
@@ -1312,10 +1492,6 @@ export function ThreadView(props: ThreadViewProps) {
       parts,
     };
   }, [launchpadSubmittedInput, submittedCreation?.input, submittedCreation?.submittedAt]);
-  // Terminal state is owned by `useIntegratedTerminals` up in App, mirroring
-  // the main process's registry. It cannot live here: ThreadView unmounts on
-  // search and on any refresh that flips `threadDetailPending`, which used to
-  // orphan every running PTY.
   const terminals = props.terminals;
   const [launchpadMaterializeError, setLaunchpadMaterializeError] =
     useState<string>();
@@ -1350,10 +1526,11 @@ export function ThreadView(props: ThreadViewProps) {
   const onLaunchpadConnectionsDockChange =
     props.onLaunchpadConnectionsDockChange ?? noop;
   const onToggleSidebar = props.onToggleSidebar ?? noop;
-  const [workflowBudgetDialog, setWorkflowBudgetDialog] =
-    useState<WorkflowBudgetDialogState>();
   // Transcript element the in-thread find bar (⌘F) searches + highlights.
   const transcriptPanelRef = useRef<HTMLElement>(null);
+  // Remember when the operator clicks "Try in a scratch thread" on the Day-1
+  // empty hero so the hero yields to the live composer.
+  const [scratchModeChosen, setScratchModeChosen] = useState(false);
 
   // Keep the selection reset in its original effect position. Setters from
   // the feature hooks are stable; the event callback reads them after commit.
@@ -1379,7 +1556,6 @@ export function ThreadView(props: ThreadViewProps) {
     setSetupFailureContinuing(false);
     setSetupFailureContinueError(undefined);
     setRewindConfirm(undefined);
-    setWorkflowBudgetDialog(undefined);
   });
   useEffect(resetThreadViewState, [
     resetThreadViewState,
@@ -1434,10 +1610,6 @@ export function ThreadView(props: ThreadViewProps) {
           ?? NO_THREAD_TODOS,
       }
     : undefined;
-  const transcriptThreadLinkInstanceId =
-    transcriptThreadLinkTarget && isRemoteFederationTarget(transcriptThreadLinkTarget)
-      ? transcriptThreadLinkTarget.instanceId
-      : undefined;
   const launchedTodos = useThreadLaunchedTodos({
     desktopApi: props.desktopApi,
     thread: selectedThread
@@ -1451,17 +1623,10 @@ export function ThreadView(props: ThreadViewProps) {
       : undefined,
     threadKey: threadTodoKey,
   });
-  const transcriptThreadLinkBackend = selectedThread?.source;
-  const transcriptThreadLinkSource = useMemo(
-    () => transcriptThreadLinkBackend && transcriptThreadLinkInstanceId
-      ? {
-          backend: transcriptThreadLinkBackend,
-          instanceId: transcriptThreadLinkInstanceId,
-        }
-      : undefined,
-    [transcriptThreadLinkBackend, transcriptThreadLinkInstanceId],
-  );
-  const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
+  const transcriptThreadLinkSource = useTranscriptLinkSource(selectedThread, transcriptThreadLinkTarget, props.activeFederationOwnerLabel);
+  const celestialIcons = useCelestialIcons({
+    desktopApi: props.localDesktopApi ?? props.desktopApi,
+  });
   // Owning instance's identity mark: remote threads show their instance's
   // icon, local threads (and the local viewer) show the local icon.
   const celestialWatermarkIcon = celestialIcons.iconFor(
@@ -1538,34 +1703,15 @@ export function ThreadView(props: ThreadViewProps) {
     setComposerSlotLineage(nextSlotLineage);
   }
   const composerSlot = composerSlotKey(nextSlotLineage, composerSlotView);
-  // The launchpad header's slot for the composer's machine chip.
-  const [launchpadMachineSlot, setLaunchpadMachineSlot] =
-    useState<HTMLSpanElement | null>(null);
 
-  useEffect(() => {
-    const directoryKey =
-      selectedLaunchpad?.directoryKey ?? pendingForkEnvironmentSetup?.directoryKey
-      ?? (selectedThread ? `thread:${selectedThread.source}:${selectedThread.id}` : undefined);
-    if (!directoryKey || !props.desktopApi?.onCodexEnvironmentSetupProgress) {
-      return;
-    }
-
-    return props.desktopApi.onCodexEnvironmentSetupProgress((event) => {
-      if (event.directoryKey !== directoryKey) {
-        return;
-      }
-
-      setLaunchpadSetupProgress((current) =>
-        applyLaunchpadEnvironmentSetupProgress(current, event),
-      );
-    });
-  }, [
+  useSetupProgressSubscription(
     props.desktopApi,
-    pendingForkEnvironmentSetup?.directoryKey,
     selectedLaunchpad?.directoryKey,
-    selectedThread?.source,
-    selectedThread?.id,
-  ]);
+    pendingForkEnvironmentSetup?.directoryKey,
+    selectedThread,
+    props.activeFederationTarget,
+    setLaunchpadSetupProgress,
+  );
 
   const [branchDriftDialog, setBranchDriftDialog] =
     useState<BranchDriftDialogState>();
@@ -1573,12 +1719,6 @@ export function ThreadView(props: ThreadViewProps) {
   const [branchDriftBusy, setBranchDriftBusy] = useState(false);
   // Escape answers as each dialog's close button does, which its own request
   // in flight disables.
-  const workflowBudgetDialogRef = useModalDialog({
-    open: workflowBudgetDialog !== undefined,
-    onClose: () => {
-      if (!workflowBudgetDialog?.busy) setWorkflowBudgetDialog(undefined);
-    },
-  });
   const branchDriftDialogRef = useModalDialog({
     open: Boolean(branchDriftDialog && selectedThread),
     onClose: () => {
@@ -1615,19 +1755,19 @@ export function ThreadView(props: ThreadViewProps) {
     ? peerOwnerSummaries.backends.find((backend) => backend.kind === selectedThread?.source)
     : selectedThreadBackend;
   const {
-    rewindConfirm,
     setRewindConfirm,
     rewoundPromptRestore,
     handleDraftRestoreHandled,
     threadRewindSupport,
-    rewindProviderLabel,
     rewindableMessageIds,
     hasRewindableMessages,
     rewindDisabledReason,
     openRewindConfirm,
-    executeRewind,
+    transcriptRewind,
     rewindUndo,
-  } = useThreadRewind(props, rewindOwnerBackend);
+    forkFromTurn,
+    readComposerTranscriptEntries,
+  } = useThreadRewind(props, rewindOwnerBackend, peerOwnerInstanceId);
   const openLastPromptRewind = (): void => {
     const entries = props.transcriptEntries;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -1641,112 +1781,21 @@ export function ThreadView(props: ThreadViewProps) {
       }
     }
   };
-  const workflowBudgetDesktopApi = props.desktopApi;
-  const onShowWorkflowBudgetNotice = props.onShowNotice;
-  const openWorkflowBudgetDialog = useCallback(async (): Promise<void> => {
-    if (!selectedThread || selectedThread.source !== "acp:grok") {
-      return;
-    }
-    const configureWorkflowBudget = workflowBudgetDesktopApi?.configureGrokWorkflowBudget;
-    if (!configureWorkflowBudget) {
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: "",
-        error: "This PwrAgent build does not expose Grok workflow budgets.",
-        loading: false,
-        maxAgentBudget: "",
-      });
-      return;
-    }
-    setWorkflowBudgetDialog({
-      busy: false,
-      defaultAgentBudget: "",
-      loading: true,
-      maxAgentBudget: "",
-    });
-    try {
-      const response = await configureWorkflowBudget({
-        backend: "acp:grok",
-        threadId: selectedThread.id,
-      });
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: String(response.policy.defaultAgentBudget),
-        loading: false,
-        maxAgentBudget: String(response.policy.maxAgentBudget),
-      });
-    } catch (error) {
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: "",
-        error: error instanceof Error ? error.message : String(error),
-        loading: false,
-        maxAgentBudget: "",
-      });
-    }
-  }, [workflowBudgetDesktopApi, selectedThread]);
-  const saveWorkflowBudget = useCallback(async (): Promise<void> => {
-    if (!selectedThread || selectedThread.source !== "acp:grok" || !workflowBudgetDialog) {
-      return;
-    }
-    const defaultAgentBudget = Number(workflowBudgetDialog.defaultAgentBudget);
-    const maxAgentBudget = Number(workflowBudgetDialog.maxAgentBudget);
-    const validInteger = (value: number): boolean =>
-      Number.isInteger(value) && value >= 1 && value <= 1024;
-    if (!validInteger(defaultAgentBudget) || !validInteger(maxAgentBudget)) {
-      setWorkflowBudgetDialog((current) => current
-        ? { ...current, error: "Budgets must be whole numbers from 1 to 1024." }
-        : current);
-      return;
-    }
-    if (defaultAgentBudget > maxAgentBudget) {
-      setWorkflowBudgetDialog((current) => current
-        ? { ...current, error: "The default cannot exceed the enforced maximum." }
-        : current);
-      return;
-    }
-    const configureWorkflowBudget = workflowBudgetDesktopApi?.configureGrokWorkflowBudget;
-    if (!configureWorkflowBudget) {
-      return;
-    }
-    setWorkflowBudgetDialog((current) => current
-      ? { ...current, busy: true, error: undefined }
-      : current);
-    try {
-      await configureWorkflowBudget({
-        backend: "acp:grok",
-        threadId: selectedThread.id,
-        defaultAgentBudget,
-        maxAgentBudget,
-      });
-      setWorkflowBudgetDialog(undefined);
-      onShowWorkflowBudgetNotice?.({
-        id: `grok-workflow-budget:${selectedThread.id}`,
-        message: `New workflows default to ${defaultAgentBudget} child-agent calls, with an enforced maximum of ${maxAgentBudget}.`,
-        title: "Workflow budgets updated",
-        tone: "success",
-      });
-    } catch (error) {
-      setWorkflowBudgetDialog((current) => current
-        ? {
-            ...current,
-            busy: false,
-            error: error instanceof Error ? error.message : String(error),
-          }
-        : current);
-    }
-  }, [
-    onShowWorkflowBudgetNotice,
-    workflowBudgetDesktopApi,
-    selectedThread,
-    workflowBudgetDialog,
-  ]);
+  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
+  const mcpOwnerInstanceId = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget.instanceId : undefined;
+  const mcpFederationTarget = useMemo<FederationRemoteTarget | undefined>(
+    () => mcpOwnerInstanceId === undefined ? undefined : { scope: "remote", instanceId: mcpOwnerInstanceId },
+    [mcpOwnerInstanceId],
+  );
+  const mcpThreadOwnerKey = selectedThread
+    ? buildThreadOwnerKey(selectedThread, mcpOwnerInstanceId)
+    : undefined;
   const [mcpInventoryRequest, setMcpInventoryRequest] =
-    useState<McpInventoryPanelRequest>();
+    useState<McpInventoryPanelRequest & { threadOwnerKey: string }>();
   const mcpInventoryRequestSequence = useRef(0);
   useEffect(() => {
     setMcpInventoryRequest(undefined);
-  }, [selectedThreadKey]);
+  }, [mcpThreadOwnerKey]);
   // MCP access is a per-thread execution setting, so it opens from the
   // composer's thread options the same way sandbox and approval do, and it
   // closes when the operator moves to another thread.
@@ -1817,8 +1866,16 @@ export function ThreadView(props: ThreadViewProps) {
       connectionsDockButtonRef.current?.focus();
     }
   }, [launchpadConnectionsDock]);
-  const [threadMcpAccessOpen, setThreadMcpAccessOpen] = useState(false);
+  const [threadMcpAccessKey, setThreadMcpAccessKey] = useState<string>();
+  const threadMcpAccessOpen = mcpThreadOwnerKey !== undefined && threadMcpAccessKey === mcpThreadOwnerKey;
   const [waitingHeadingThreadId, setWaitingHeadingThreadId] = useState<string>();
+  // The Details tab's folder menu opens the composer's handoff dialog.
+  const [workspaceHandoffRequest, setWorkspaceHandoffRequest] = useState<WorkspaceHandoffRequest>();
+  const requestWorkspaceHandoff = useEventCallback((direction: ThreadWorkspaceHandoffDirection) => {
+    setWorkspaceHandoffRequest((current) => ({ id: (current?.id ?? 0) + 1, direction }));
+  });
+  // What the composer would open now, so the menu offers no handoff it refuses.
+  const [workspaceHandoffAvailability, setWorkspaceHandoffAvailability] = useState<WorkspaceHandoffAvailability>();
   const showRunningMonitors = useEventCallback(() => {
     setWaitingHeadingThreadId(selectedThread?.id);
     onActiveContextTabChange("waiting");
@@ -1828,8 +1885,6 @@ export function ThreadView(props: ThreadViewProps) {
   // have changed; re-reading then keeps the composer badge honest without
   // subscribing to every write.
   const threadMcpAccessSupported = supportsThreadMcpAccess(selectedThread?.federation);
-  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const mcpFederationTarget = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget : undefined;
   const threadMcpConnectionCount = useThreadMcpConnectionCount({
     backend: selectedThread?.source ?? "codex",
     desktopApi: props.desktopApi,
@@ -1840,15 +1895,15 @@ export function ThreadView(props: ThreadViewProps) {
   });
   useEffect(() => {
     setLaunchpadMcpAccessOpen(false);
-    setThreadMcpAccessOpen(false);
-  }, [selectedThreadKey]);
+    setThreadMcpAccessKey(undefined);
+  }, [mcpThreadOwnerKey]);
   const onOpenPluginSettings = props.onOpenPluginSettings;
   const openMcpConnectionSettings = useMemo(
     () =>
       onOpenPluginSettings
         ? (connectionId?: string) => {
             setLaunchpadMcpAccessOpen(false);
-            setThreadMcpAccessOpen(false);
+            setThreadMcpAccessKey(undefined);
             // A click handler's event is not a connection.
             onOpenPluginSettings(typeof connectionId === "string" ? connectionId : undefined);
           }
@@ -1857,21 +1912,19 @@ export function ThreadView(props: ThreadViewProps) {
   );
   const showMcpInventory = useCallback(
     (detail: McpInventoryPanelRequest["detail"]): void => {
+      if (!mcpThreadOwnerKey) {
+        return;
+      }
       mcpInventoryRequestSequence.current += 1;
       setMcpInventoryRequest({
         detail,
         requestId: mcpInventoryRequestSequence.current,
+        threadOwnerKey: mcpThreadOwnerKey,
       });
     },
-    [],
+    [mcpThreadOwnerKey],
   );
-  const onSetThreadLock = props.onSetThreadLock;
-  const lockThreadFromComposer = useMemo(
-    () => onSetThreadLock
-      ? async (note: string) => await onSetThreadLock(true, note)
-      : undefined,
-    [onSetThreadLock],
-  );
+  const lockThreadFromComposer = useComposerThreadLock(props.onSetThreadLock);
   const onLoadOlder = props.onLoadOlder;
   const onRenderedTranscriptEntryLimitChange =
     props.onRenderedTranscriptEntryLimitChange;
@@ -1981,68 +2034,49 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
-  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
-    if (!selectedThread || !selectedThreadKey) {
-      return undefined;
-    }
-
-    const projectPath =
-      selectedThread.projectKey ??
-      selectedThread.linkedDirectories[0]?.worktreePath ??
-      selectedThread.linkedDirectories[0]?.path;
-
-    return {
-      key: selectedThreadKey,
-      title: `Files - ${selectedThread.title}`,
-      thread: { backend: selectedThread.source, threadId: selectedThread.id },
-      threadTitle: selectedThread.title,
-      ...(selectedThread.federation?.ref.target
-        ? { federationTarget: selectedThread.federation.ref.target }
-        : {}),
-      ...(projectPath ? { projectPath } : {}),
-    };
-  }, [selectedThread, selectedThreadKey]);
-  const selectedThreadTerminalOpen = selectedThreadKey
-    ? terminals.isPanelOpen(selectedThreadKey)
-    : false;
-  const selectedThreadTerminalRunning = selectedThreadKey
-    ? terminals.liveThreadKeys.has(selectedThreadKey)
-    : false;
-  // A remote thread's terminal attaches to a PTY on the OWNING instance;
-  // the owner resolves shell + cwd from its own thread state, so the viewer
-  // sends no path at all.
-  const selectedThreadTerminalCwd =
-    selectedThread && !selectedThread.federation
-      ? resolveThreadTerminalCwd(selectedThread)
-      : undefined;
-  const selectedThreadTerminalDisabledReason = resolveRemoteTerminalDisabledReason(
-    selectedThread?.federation,
-  );
-  // For a remote thread the create request must name the owning instance and
-  // the pane wears its chip — the shell runs there, not on this machine.
-  const selectedThreadTerminalRemote = useMemo<
-    IntegratedTerminalPaneRemote | undefined
-  >(() => {
-    const federation = selectedThread?.federation;
-    if (!federation || federation.ref.target.scope !== "remote") {
-      return undefined;
-    }
-    return {
-      target: federation.ref.target,
-      instanceId: federation.ref.target.instanceId,
-      instanceLabel: federation.instanceLabel,
-      celestialIcon: federation.celestialIcon,
-    };
-  }, [selectedThread?.federation]);
-  const toggleSelectedThreadTerminal = useEventCallback(() => {
-    if (!selectedThreadKey) return;
-    if (selectedThreadTerminalDisabledReason) return;
-    terminals.togglePanel(
-      selectedThreadKey,
-      selectedThreadTerminalCwd,
-      selectedThreadTerminalRemote,
-    );
+  const {
+    directoryPaths: selectedThreadDirectoryPaths,
+    fileViewerContext,
+  } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
+  const {
+    open: selectedThreadTerminalOpen,
+    running: selectedThreadTerminalRunning,
+    cwd: selectedThreadTerminalCwd,
+    disabledReason: selectedThreadTerminalDisabledReason,
+    remote: selectedThreadTerminalRemote,
+    toggle: toggleSelectedThreadTerminal,
+    maximized: selectedThreadTerminalMaximized,
+    placement: terminalPlacement,
+    sideOpen: terminalSideOpen,
+    layoutDock: terminalLayoutDock,
+    setColumn: setPrimaryColumn,
+    setLayout: setThreadLayout,
+  } = useThreadTerminalLayout({
+    terminals,
+    thread: selectedThread,
+    threadKey: selectedThreadKey,
+    threadView,
+    dockPreference: props.terminalDock,
+    railPinned: contextRailPinned,
+    onPlacementChange: props.onTerminalPlacementChange,
   });
+  const terminalSideDocked = threadView && terminalPlacement.dock === "right";
+  const canRunInSelectedThreadTerminal = Boolean(
+    selectedThreadKey && !selectedThreadTerminalDisabledReason,
+  );
+  const runCommandInSelectedThreadTerminal = useEventCallback(
+    (command: string, options?: { cwd?: string }) => {
+      if (!selectedThreadKey || selectedThreadTerminalDisabledReason) return;
+      terminals.runInTerminal({
+        threadKey: selectedThreadKey,
+        command,
+        cwd:
+          selectedThreadTerminalCwd
+          ?? (selectedThreadTerminalRemote ? undefined : options?.cwd),
+        remote: selectedThreadTerminalRemote,
+      });
+    },
+  );
   const acceptedBranchDriftRef = useRef<string | undefined>(undefined);
   const suppressBranchDriftDialogRef = useRef(
     props.suppressBranchDriftDialog ?? false
@@ -2255,19 +2289,23 @@ export function ThreadView(props: ThreadViewProps) {
 
   const {
     asyncQuestionReply,
-    dismissedAsyncQuestionMessageIds,
     threadSentAsyncQuestionAnswers,
     handleAnswerAsyncQuestions,
+    transcriptQuestionProps,
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
-    handleReviewSetupTodoChange,
+    handleReviewSetupChange,
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
     handleReplySubmissionSettled,
-    handleAsyncQuestionsDismissedChange,
   } = useThreadQuestionReplies(props, setPendingRequestError);
+  const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
+    threadOwnerKey === mcpThreadOwnerKey
+      ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
+      : Promise.resolve(false));
   const handleBeforeStartTurn = useEventCallback(async (signal?: AbortSignal) => {
     const drifted = await checkSelectedThreadBranchDrift("turn", signal);
     // An aborted check reports no drift. It must still prevent sending.
@@ -2497,6 +2535,33 @@ export function ThreadView(props: ThreadViewProps) {
       pendingRailActivityEntry,
     ],
   );
+
+  const threadArtifactsCollectorRef = useRef<ThreadArtifactsCollector>(
+    undefined,
+  );
+  threadArtifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const threadArtifactsCollector = threadArtifactsCollectorRef.current;
+  const threadArtifacts = useMemo(
+    () =>
+      threadArtifactsCollector.collect({
+        entries: props.transcriptEntries,
+        livePendingEntry: pendingRailActivityEntry,
+      }),
+    [pendingRailActivityEntry, props.transcriptEntries, threadArtifactsCollector],
+  );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => supportsThreadOutputFiles(selectedThread?.source) ? outputFilesCollector.collect({
+    entries: props.transcriptEntries,
+    livePendingEntry: pendingRailActivityEntry,
+  }) : undefined, [selectedThread?.source, outputFilesCollector, props.transcriptEntries, pendingRailActivityEntry]);
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
+    onActiveContextTabChange("edits");
+    if (!contextRailPinned) {
+      onContextRailPinnedChange(true);
+    }
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
+  }, [contextRailPinned, onActiveContextTabChange, onContextRailPinnedChange]);
 
   // Git commit lifecycle per group, resolved against the live worktree.
   // Re-resolves when the thread's working state shifts (a commit/push), so the
@@ -2915,10 +2980,35 @@ export function ThreadView(props: ThreadViewProps) {
       if (event.notification.method === "warning") {
         const notice: ProtocolActivityNotice = {
           method: "warning",
-          params: { message: event.notification.params.message },
+          params: {
+            message: event.notification.params.message,
+            entry: event.notification.params.entry,
+          },
         };
         updatePendingProtocolActivityEntries((current) =>
           applyProtocolActivityNotice(current, notice, { threadId: selectedThread.id })
+        );
+        return;
+      }
+
+      if (event.notification.method === "hook/completed") {
+        const notice: ProtocolActivityNotice = {
+          method: "hook/completed",
+          params: event.notification.params as unknown as Record<string, unknown>,
+        };
+        const turn = buildLiveTurnMetadata({
+          turnId: liveNotificationTurnId(
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : undefined,
+          ),
+          activeTurnStartedAt: props.activeTurnStartedAt,
+        });
+        updatePendingProtocolActivityEntries((current) =>
+          applyProtocolActivityNotice(current, notice, {
+            threadId: selectedThread.id,
+            ...(turn ? { turn } : {}),
+          })
         );
         return;
       }
@@ -2995,6 +3085,7 @@ export function ThreadView(props: ThreadViewProps) {
         const params = event.notification.params as Record<string, unknown>;
         const markdown = readCompletedPlanMarkdown(params);
         if (markdown) {
+          const times = codexItemTimes(event.notification.params.item, params);
           const itemId = getPlanNotificationItemId(params);
           const turnId =
             liveNotificationTurnId(getPlanNotificationTurnId(params)) ??
@@ -3007,7 +3098,8 @@ export function ThreadView(props: ThreadViewProps) {
           setPendingPlanEntry((current) => ({
             type: "plan",
             id: `live-plan-${turnId}`,
-            createdAt: current?.createdAt ?? Date.now(),
+            ...times,
+            createdAt: times.startedAtMs ?? times.completedAtMs ?? current?.createdAt ?? Date.now(),
             ...(current?.turn ?? turn ? { turn: current?.turn ?? turn } : {}),
             ...(current?.explanation ? { explanation: current.explanation } : {}),
             markdown,
@@ -3099,7 +3191,7 @@ export function ThreadView(props: ThreadViewProps) {
         scheduledFor,
       );
     } catch (error) {
-      if (error instanceof LaunchpadStartupCancelledError || error instanceof LaunchpadSkillProfilePersistenceError) {
+      if (error instanceof LaunchpadStartupCancelledError || error instanceof LaunchpadFirstTurnError) {
         setLaunchpadMaterializing(false);
         setLaunchpadSubmittedInput([]);
         setLaunchpadMaterializeError(undefined);
@@ -3113,16 +3205,20 @@ export function ThreadView(props: ThreadViewProps) {
   });
 
   const showLaunchpadMcpAccess = useCallback(() => setLaunchpadMcpAccessOpen(true), []);
-  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessOpen(true), []);
+  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessKey(mcpThreadOwnerKey), [mcpThreadOwnerKey]);
 
   const launchpadBackend = composerLaunchpad
     ? props.backends.find(
         (backend) => backend.kind === composerLaunchpad.backend
       )
     : undefined;
-  const launchpadMachineOffline = composerLaunchpad
-    ? describeLaunchpadMachineOffline(props.launchpadMachine)
-    : undefined;
+  const offlineNotices = resolveThreadViewOfflineNotices(
+    props,
+    Boolean(composerLaunchpad),
+    launchpadBackend,
+    selectedThreadBackend,
+    composerLaunchpad ? describeLaunchpadMachineOffline(props.launchpadMachine) : undefined,
+  );
   const selectedLaunchpadCodexEnvironment =
     composerLaunchpad?.codexEnvironmentOptions?.find(
       (environment) => environment.id === composerLaunchpad.codexEnvironmentId,
@@ -3156,6 +3252,7 @@ export function ThreadView(props: ThreadViewProps) {
           launchpadComposerScopeKey: props.pendingLaunchpadCreation?.composerScopeKey,
           launchpadMaterializing,
           launchpadError: props.launchpadError,
+          onClearLaunchpadError: props.onClearLaunchpadError,
           launchpadConfigurationError: props.launchpadConfigurationError,
           onReloadLaunchpadConfiguration: props.onReloadLaunchpadConfiguration,
           onMaterializeLaunchpad: handleMaterializeLaunchpad,
@@ -3176,6 +3273,8 @@ export function ThreadView(props: ThreadViewProps) {
           pickingDirectory: props.pickingDirectory,
         }
       : {
+          readTranscriptEntries: readComposerTranscriptEntries,
+          activeTurnConfirmed: props.activeTurnConfirmed,
           activeTurnId: props.activeTurnId,
           addOptimisticReviewEntry: props.addOptimisticReviewEntry,
           bindOptimisticReviewEntryToTurn: props.bindOptimisticReviewEntryToTurn,
@@ -3195,14 +3294,13 @@ export function ThreadView(props: ThreadViewProps) {
           onReplySubmissionSettled: handleReplySubmissionSettled,
           reviewRequest: todoReviewRequest,
           onReviewRequestHandled: handleReviewRequestHandled,
-          onReviewSetupTodoChange: handleReviewSetupTodoChange,
+          onReviewSetupChange: handleReviewSetupChange,
           focusRequest: props.composerFocusRequest,
           onFocusRequestHandled: props.onComposerFocusRequestHandled,
           composerInsertRequest: props.composerInsertRequest,
           onComposerInsertRequestHandled: props.onComposerInsertRequestHandled,
           onReviewStarted: handleReviewStarted,
           workspaceActionsBlocked: props.workspaceActionsBlocked,
-          onEditEnvironments: props.onEditEnvironments,
           autoCompaction: props.autoCompaction,
           contextWindow: props.contextWindow,
           onActiveTurnIdChange: props.onActiveTurnIdChange,
@@ -3210,6 +3308,8 @@ export function ThreadView(props: ThreadViewProps) {
           onUserRepliedToThread: props.onUserRepliedToThread,
           onRefreshNavigation: props.onRefreshNavigation,
           onHandoffThreadWorkspace: props.onHandoffThreadWorkspace,
+          workspaceHandoffRequest,
+          onWorkspaceHandoffAvailabilityChange: setWorkspaceHandoffAvailability,
           onMoveThreadToMainCheckout: props.onMoveThreadToMainCheckout,
           onBeforeStartTurn:
             selectedThread?.gitBranch && props.desktopApi?.checkThreadBranchDrift
@@ -3241,13 +3341,16 @@ export function ThreadView(props: ThreadViewProps) {
           ),
           removeOptimisticMessage: props.removeOptimisticMessage,
           setExecutionModeError: props.setExecutionModeError,
+          onClearExecutionModeError: props.onClearExecutionModeError,
           threadModelSettingsError: props.setThreadModelSettingsError,
+          onClearThreadModelSettingsError: props.onClearThreadModelSettingsError,
           thread: selectedThread,
           threadBusy: props.threadBusy,
           updatingExecutionMode: props.updatingExecutionMode,
         };
   const { workspaceRecoverySlot, composerReplacedByRecovery } = useWorkspaceRecovery({
     props, selectedThread, selectedThreadKey, threadView,
+    adoptedComposer: Boolean(nextSlotLineage.adoptedThreadScope),
   });
   // ThreadView's one composer: the launchpad's centred column, or a flex item
   // of the thread's `.thread-view__primary` (the thread slot is
@@ -3294,6 +3397,14 @@ export function ThreadView(props: ThreadViewProps) {
                 <p className="eyebrow">Preparing transcript</p>
                 <h3>Starting {composerLaunchpad.directoryLabel}</h3>
                 {props.pendingLaunchpadCreation ? <p><StartupTiming submittedAt={props.pendingLaunchpadCreation.submittedAt} startedAt={props.pendingLaunchpadCreation.startup?.startedAt} /></p> : null}
+                {props.pendingLaunchpadCreation?.startup?.stages?.length ? (
+                  <ThreadStartupSteps
+                    stages={props.pendingLaunchpadCreation.startup.stages}
+                    backend={composerLaunchpad.backend}
+                    ownerClockOffsetMs={props.pendingLaunchpadCreation.ownerClockOffsetMs}
+                    cancelling={props.pendingLaunchpadCreation.cancelling || props.pendingLaunchpadCreation.startup.phase === "cancelling"}
+                  />
+                ) : null}
                 {props.pendingLaunchpadCreation?.cancelError ? <p role="alert">{props.pendingLaunchpadCreation.cancelError}</p> : null}
                 {props.pendingLaunchpadCreation?.connectionLost ? <p role="status">Connection to owner interrupted. Startup status will resume when it reconnects. Cancellation must be confirmed by the owner.</p> : null}
                 <p>
@@ -3301,7 +3412,7 @@ export function ThreadView(props: ThreadViewProps) {
                     ? `Running the ${
                         selectedLaunchpadCodexEnvironment?.name ?? "environment"
                       } setup first. The transcript will appear here when the thread is ready.`
-                    : "Your prompt was sent. The transcript will appear here when the thread is ready."}
+                    : "Your prompt is pending while the thread starts."}
                 </p>
               </div>
             </section>
@@ -3312,7 +3423,7 @@ export function ThreadView(props: ThreadViewProps) {
           the slot itself survives. */}
       {composerReplacedByRecovery ? (
         <div className="composer__footer">
-          <div className="composer__application-actions" aria-label="Composer tools">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools">
             {integratedTerminal ? <ComposerTerminalToggle {...integratedTerminal} /> : null}
           </div>
         </div>
@@ -3331,21 +3442,13 @@ export function ThreadView(props: ThreadViewProps) {
         composerImplementation={props.composerImplementation}
         composerCovered={props.composerCovered}
         dictationAvailable={props.dictationAvailable}
+        dictationProvider={props.dictationProvider}
         draftStore={props.composerDraftStore}
         directory={props.selectedDirectory}
         directories={props.directories}
-        disabled={
-          composerLaunchpad
-            ? props.launchpadConfigurationReady === false
-              || !launchpadBackend?.available
-              || launchpadMachineOffline !== undefined
-            : props.composerDisabled
-        }
-        unavailableReason={
-          composerLaunchpad
-            ? launchpadMachineOffline ?? launchpadBackend?.unavailableReason
-            : selectedThreadBackend?.unavailableReason
-        }
+        {...offlineNotices.composerProps}
+        threadConfigurationReady={composerLaunchpad ? undefined : props.threadConfigurationReady}
+        threadConfigurationPreview={composerLaunchpad ? undefined : props.threadConfigurationPreview}
         environmentSetup={
           composerLaunchpad
             ? launchpadEnvironmentSetup
@@ -3365,14 +3468,17 @@ export function ThreadView(props: ThreadViewProps) {
         pastedImageMaxPatches={props.pastedImageMaxPatches}
         pdfAnalysisEnabled={props.pdfAnalysisEnabled}
         reviewAutoFixDefault={props.reviewAutoFixDefault}
+        tokenMiserCaptureEnabled={props.tokenMiserCaptureEnabled}
         tokenMiserEnabled={props.tokenMiserEnabled}
         tokenMiserDefaultEnabled={props.tokenMiserDefaultEnabled}
         monitorJobSuggestionsDefaultEnabled={props.monitorJobSuggestionsDefaultEnabled}
         skillError={props.skillError}
+        onClearSkillError={props.onClearSkillError}
         skillLoading={props.skillLoading}
         providerCommands={props.providerCommands ?? []}
         skills={props.skills}
         threads={props.threads}
+        onEditEnvironments={props.onEditEnvironments}
         {...composerModeProps}
       />}
     </div>
@@ -3389,12 +3495,36 @@ export function ThreadView(props: ThreadViewProps) {
     onToggleSidebar,
     onContextRailPinnedChange,
     setLaunchpadMachineSlot,
-    openWorkflowBudgetDialog,
     rewind: threadRewindSupport ? {
       disabledReason: rewindDisabledReason
         ?? (hasRewindableMessages ? undefined : "No prompts to rewind to yet"),
       onOpen: openLastPromptRewind,
     } : undefined,
+  });
+  const hasRegisteredProjects = useMemo(
+    () => hasRegisteredProjectDirectory(props.directories ?? []),
+    [props.directories],
+  );
+  const hasCompletedAssistantReply = useMemo(
+    () => hasCompletedAssistantResponse(visibleTranscriptEntries),
+    [visibleTranscriptEntries],
+  );
+  const showDayOneEmptyHero = shouldShowDayOneEmptyHero({
+    launchpad: composerLaunchpad,
+    launchpadMaterializing,
+    isRemote: Boolean(props.activeFederationTarget),
+    hasRegisteredProjects,
+    scratchModeChosen,
+  });
+  const showSecondThreadWorktreePrompt = shouldShowSecondThreadWorktreePrompt({
+    selectedThread,
+    selectedDirectory: props.selectedDirectory,
+    hasCompletedAssistantReply,
+    activeTurnId: props.activeTurnId,
+    totalThreadCount: props.totalThreadCount,
+    pendingThreadStartCount: props.pendingThreadStartCount,
+    isRemote: Boolean(props.activeFederationTarget),
+    dismissed: props.secondThreadWorktreePromptDismissed,
   });
   const launchpadConnectionTiles = composerLaunchpad && !launchpadMaterializing ? (
     <LaunchpadConnectionTiles
@@ -3437,6 +3567,27 @@ export function ThreadView(props: ThreadViewProps) {
         </div>
       ) : composerLaunchpad ? (
         <Fragment key="launchpad">
+          {showDayOneEmptyHero ? (
+            <DayOneLaunchpadHero
+              pickingDirectory={props.pickingDirectory}
+              pickDirectoryError={props.pickDirectoryError}
+              onOpenProjectFolder={
+                props.onPickAndRegisterDirectory
+                  ? () => {
+                      props.onClearPickDirectoryError?.();
+                      props.onPickAndRegisterDirectory?.();
+                    }
+                  : undefined
+              }
+              onTryScratchThread={() => {
+                setScratchModeChosen(true);
+                window.requestAnimationFrame(() => {
+                  const composerEl = document.getElementById("thread-composer");
+                  composerEl?.focus();
+                });
+              }}
+            />
+          ) : null}
           {launchpadConnectionsDock === "launchpad" ? (
             <div
               ref={launchpadConnectionsRef}
@@ -3503,9 +3654,9 @@ export function ThreadView(props: ThreadViewProps) {
               todos={threadTodos.todos}
               view={threadTodos.view}
               threadRunning={Boolean(props.activeTurnId)}
-              onStartReview={startTodoReview}
-              reviewSetup={todoReviewSetup}
-              onDoHere={doTodoHere}
+              onStartReview={threadLock ? undefined : startTodoReview}
+              reviewSetup={threadLock ? undefined : todoReviewSetup}
+              onDoHere={threadLock ? undefined : doTodoHere}
               findOpen={props.findOpen}
               revealRequest={props.threadTodoRevealRequest}
               onFocusTranscript={() => {
@@ -3534,34 +3685,22 @@ export function ThreadView(props: ThreadViewProps) {
             ref={transcriptPanelRef}
             tabIndex={-1}
           >
-            <TranscriptList
-              entries={visibleTranscriptEntries}
-              prContextThread={selectedThread}
-              rewind={
-                rewindableMessageIds && threadRewindSupport
-                  ? {
-                      disabledReason: rewindDisabledReason,
-                      messageIds: rewindableMessageIds,
-                      openMessageId: rewindConfirm?.messageId,
-                      confirmation: rewindConfirm ? (
-                        <ThreadRewindConfirm
-                          key={rewindConfirm.messageId}
-                          busy={rewindConfirm.busy}
-                          error={rewindConfirm.error}
-                          preview={rewindConfirm.preview}
-                          providerLabel={rewindProviderLabel}
-                          summary={rewindConfirm.summary}
-                          support={threadRewindSupport}
-                          onCancel={() => setRewindConfirm(undefined)}
-                          onConfirm={(mode) => {
-                            void executeRewind(mode);
-                          }}
-                        />
-                      ) : undefined,
-                      onOpen: openRewindConfirm,
-                    }
+            <TranscriptTerminalActionContext.Provider
+              value={
+                canRunInSelectedThreadTerminal
+                  ? runCommandInSelectedThreadTerminal
                   : undefined
               }
+            >
+            <TranscriptReviewActionContext.Provider
+              value={selectedThread && !selectedThread.lock ? runReviewAgain : undefined}
+            >
+            <SavePromptHost desktopApi={props.desktopApi} project={savePromptProject(selectedThread)}>
+            <TranscriptList
+              entries={visibleTranscriptEntries}
+              onOpenArtifactsInDetails={showArtifactsInDetails}
+              prContextThread={selectedThread}
+              rewind={transcriptRewind}
               permissionTransitions={selectedThread!.permissionTransitionLog}
               messagingBindingTransitions={
                 selectedThread!.messagingBindingTransitionLog
@@ -3571,6 +3710,7 @@ export function ThreadView(props: ThreadViewProps) {
               }
               turnFailures={selectedThread!.turnFailureLog}
               rewinds={selectedThread!.rewindLog}
+              forkFromTurn={forkFromTurn}
               launchedThreads={selectedThread!.launchedThreadLog}
               launchedTodos={launchedTodos}
               onOpenLaunchedTodoThread={props.threadTodos?.openStartedThread}
@@ -3578,15 +3718,21 @@ export function ThreadView(props: ThreadViewProps) {
               activeTurnId={props.activeTurnId}
               activeTurnStartedAt={props.activeTurnStartedAt}
               applications={props.applications}
-              directoryPaths={threadDirectoryPaths(selectedThread!)}
+              directoryPaths={selectedThreadDirectoryPaths}
               desktopApi={props.desktopApi}
               error={props.transcriptError}
               fileViewerContext={fileViewerContext}
               loading={props.loading}
+              loadingKey={threadTodoKey}
+              loadingSourceLabel={transcriptThreadLinkTarget?.scope === "remote"
+                ? selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel
+                : undefined}
+              onRetryLoad={props.onReloadThread}
               loadingMore={props.loadingMore}
               linkedMessageId={props.linkedMessageId}
               linkedMessageRequestKey={props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}
+              peerCapabilities={selectedThread?.federation?.capabilities}
               parentThreadId={selectedThread!.id}
               parentThreadBackend={selectedThread!.source}
               threadLinkSource={transcriptThreadLinkSource}
@@ -3603,6 +3749,12 @@ export function ThreadView(props: ThreadViewProps) {
               pendingMcpInteraction={props.pendingMcpInteraction}
               pendingRequest={props.pendingRequest}
               pendingUserInput={props.pendingUserInput}
+              pendingUserInputImagesUnavailableReason={
+                selectedThread
+                && !threadSupportsFederationCapability(selectedThread, "questionnaire_answer_images_v1")
+                  ? QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE
+                  : undefined
+              }
               pendingStatusText={props.pendingStatusText}
               agentCommandsStatus={props.agentCommandsStatus}
               onShowAgentCommands={showAgentCommands}
@@ -3623,12 +3775,11 @@ export function ThreadView(props: ThreadViewProps) {
               onLoadOlder={loadOlderTranscript}
               onLinkedMessageHandled={props.onLinkedMessageHandled}
               onOpenImage={openImageGallery}
-              dismissedAsyncQuestionMessageIds={dismissedAsyncQuestionMessageIds}
               sentAsyncQuestionAnswers={threadSentAsyncQuestionAnswers}
               onAnswerAsyncQuestions={
                 props.composerDisabled ? undefined : handleAnswerAsyncQuestions
               }
-              onAsyncQuestionsDismissedChange={handleAsyncQuestionsDismissedChange}
+              {...transcriptQuestionProps}
               onExpandedActivityIdsChange={
                 props.onExpandedTranscriptActivityIdsChange
               }
@@ -3638,6 +3789,9 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </SavePromptHost>
+            </TranscriptReviewActionContext.Provider>
+            </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
               <TranscriptError desktopApi={props.desktopApi} text={pendingRequestError} />
             ) : null}
@@ -3647,6 +3801,8 @@ export function ThreadView(props: ThreadViewProps) {
             applications={props.applications}
             changedFilesEntry={liveWorkRailChangedFilesEntry}
             desktopApi={props.desktopApi}
+            directoryPaths={selectedThreadDirectoryPaths}
+            fileViewerContext={fileViewerContext}
             editedFileGroups={
               editedFilesDock === "above" ? editedFileGroups : undefined
             }
@@ -3664,12 +3820,29 @@ export function ThreadView(props: ThreadViewProps) {
             }
           />
 
+          {showSecondThreadWorktreePrompt && props.selectedDirectory && props.onStartNewWorktreeThread ? (
+            <SecondThreadWorktreePrompt
+              projectLabel={props.selectedDirectory.label}
+              busy={props.startingNewWorktreeThread}
+              onStartNewWorktree={() => {
+                void props.onStartNewWorktreeThread?.(props.selectedDirectory!);
+              }}
+              onDismiss={() => {
+                props.onDismissSecondThreadWorktreePrompt?.();
+              }}
+            />
+          ) : null}
+
           {mcpInventoryRequest
+            && mcpInventoryRequest.threadOwnerKey === mcpThreadOwnerKey
             && (selectedThread?.source === "codex"
               || selectedThread?.source === "claude") ? (
             <McpInventoryPanel
               desktopApi={props.desktopApi}
               onDismiss={() => setMcpInventoryRequest(undefined)}
+              key={mcpThreadOwnerKey}
+              onOpenImport={props.onOpenMcpImport}
+              onRetry={() => retryMcpSignIn(mcpInventoryRequest.threadOwnerKey)}
               request={mcpInventoryRequest}
               thread={selectedThread}
             />
@@ -3680,11 +3853,12 @@ export function ThreadView(props: ThreadViewProps) {
             && selectedThread
             && threadMcpAccessSupported ? (
             <ThreadMcpAccessPanel
+              key={`access:${mcpThreadOwnerKey}`}
               backend={selectedThread.source}
               desktopApi={props.desktopApi}
               threadId={selectedThread.id}
               federationTarget={mcpFederationTarget}
-              onDismiss={() => setThreadMcpAccessOpen(false)}
+              onDismiss={() => setThreadMcpAccessKey(undefined)}
               onOpenSettings={mcpFederationTarget ? undefined : openMcpConnectionSettings}
             />
           ) : null}
@@ -3698,6 +3872,9 @@ export function ThreadView(props: ThreadViewProps) {
     threadView
       ? {
           activeTurnId: props.activeTurnId,
+          artifacts: threadArtifacts,
+          outputFiles,
+          changesReveal,
           editedFileGroups,
           editedFileCommitStates,
           editedFilesWorktreeRoot,
@@ -3734,16 +3911,51 @@ export function ThreadView(props: ThreadViewProps) {
           worktreeArchiveError: props.worktreeArchiveError,
           onRestoreWorktree: props.onRestoreWorktree,
           initialLoadDurationMs: props.initialLoadDurationMs,
+          detailsControls: selectedThread ? {
+            machineLabel: selectedThread.federation?.instanceLabel
+              ?? (readRendererFederationTarget()
+                ? readRendererFederationLabel() ?? "Owner"
+                : props.localMachineLabel ?? "This machine"),
+            ...(selectedThread.federation
+              ? { peer: { status: selectedThread.federation.peerStatus } }
+              : readRendererFederationTarget() ? { peer: {} } : {}),
+            applications: props.applications,
+            integratedTerminal,
+            // The dialog lives in the composer; with it replaced, nothing could answer.
+            onRequestWorkspaceHandoff: props.onHandoffThreadWorkspace && !composerReplacedByRecovery
+              ? requestWorkspaceHandoff
+              : undefined,
+            workspaceHandoffAvailability,
+            workspaceHandoffBlocked: Boolean(
+              props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction,
+            ),
+            workspaceActionsBlocked: props.workspaceActionsBlocked,
+            onEditEnvironments: props.onEditEnvironments,
+            environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
+              && selectedThreadEnvironmentSetup.status === "running"
+              ? selectedThreadEnvironmentSetup
+              : undefined,
+            configurationReadOnly: props.threadConfigurationReady === false,
+            directories: props.directories,
+            workspaceDirectories: props.selectedWorkspaceDirectories,
+            autoFix: {
+              backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
+              prAutoDispatchAllowed: props.prAutoDispatchAllowed,
+              watchMergeBuildsDefault: props.watchMergeBuildsDefault,
+              directories: props.directories,
+              onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
+            },
+          } : undefined,
           todos: threadTodos ? {
             view: threadTodos.view,
             threadKey: threadTodos.threadKey,
             projectKey: threadTodos.projectKey,
             projectOwner: threadTodos.projectOwner,
-            onStartReview: startTodoReview,
-            reviewSetup: todoReviewSetup,
-            onDoHere: doTodoHere,
+            onStartReview: threadLock ? undefined : startTodoReview,
+            reviewSetup: threadLock ? undefined : todoReviewSetup,
+            onDoHere: threadLock ? undefined : doTodoHere,
             // The card's own answer path: start, steer or queue.
-            onAnswerQuestion: handleAnswerAsyncQuestions,
+            onAnswerQuestion: props.composerDisabled || threadLock ? undefined : handleAnswerAsyncQuestions,
             sentQuestionAnswers: threadSentAsyncQuestionAnswers,
             revealRequest: props.threadTodoRevealRequest,
           } : undefined,
@@ -3758,11 +3970,7 @@ export function ThreadView(props: ThreadViewProps) {
       <section
         data-markdown-renderer-available={incrementalMarkdownRenderer ? "incremental" : "standard"}
         className={`thread-view${
-          emptyView
-            ? " thread-view--empty"
-            : threadView
-              ? ""
-              : " thread-view--launchpad"
+          emptyView || threadView ? "" : " thread-view--launchpad"
         }`}
         style={
           emptyView
@@ -3780,8 +3988,14 @@ export function ThreadView(props: ThreadViewProps) {
             pinned rail's width whenever a thread or launchpad replaced the
             empty state, and the composer rewrapped as the column narrowed
             under it. */}
-        {emptyView ? (
+        {emptyView && props.emptyContent ? (
+          <div key="empty" className="thread-empty-state thread-empty-state--setup">
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
+            {props.emptyContent}
+          </div>
+        ) : emptyView ? (
           <div key="empty" className="thread-empty-state">
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
             <div className="thread-empty-state__content">
               <p className="eyebrow">Thread detail</p>
               <h2>Select a thread</h2>
@@ -3794,11 +4008,19 @@ export function ThreadView(props: ThreadViewProps) {
         ) : (
           <div
             key="layout"
+            ref={setThreadLayout}
             className={`thread-view__layout${
               contextRailPinned ? " has-pinned-context-rail" : ""
             }${contextRailResizing ? " is-resizing-context-rail" : ""}`}
+            data-terminal-dock={terminalLayoutDock}
+            data-terminal-maximized={
+              terminalSideOpen && selectedThreadTerminalMaximized ? "" : undefined
+            }
           >
-            <div className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}>
+            <div
+              ref={setPrimaryColumn}
+              className={`thread-view__primary${threadLock ? " thread-view__primary--locked" : ""}`}
+            >
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
@@ -3813,6 +4035,16 @@ export function ThreadView(props: ThreadViewProps) {
               /> : null}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
+              {selectedThread && props.turnRecovery ? (
+                <TurnRecoveryBanner
+                  canControl={Boolean(props.onControlTurnRecovery)}
+                  status={props.turnRecovery}
+                  onAction={props.onControlTurnRecovery}
+                />
+              ) : null}
+              {composerReplacedByRecovery ? (
+                <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
+              ) : null}
               {composerSlotElement}
               {threadLock ? (
                 <ThreadLockCard
@@ -3837,21 +4069,29 @@ export function ThreadView(props: ThreadViewProps) {
                   }}
                 />
               ) : null}
-              {threadView ? [...new Set(terminals.panes.map((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"])))].map((panelKey) => {
-                const panes = terminals.panes.filter((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"]) === panelKey);
-                const first = panes[0]!;
-                return <Suspense key={panelKey} fallback={null}>
-                  <LazyThreadTerminalPanel desktopApi={props.desktopApi} terminals={terminals} threadKey={first.threadKey}
-                    panes={panes} visible={first.threadKey === selectedThreadKey
-                      && first.remote?.instanceId === selectedThreadTerminalRemote?.instanceId
-                      && terminals.isPanelOpen(first.threadKey)} />
-                </Suspense>;
-              }) : null}
+              {/* Both slots stay mounted and the host's ref moves between
+                  them, so a dock change carries the live terminal across
+                  without remounting it (see `useThreadTerminalHost`). */}
+              {threadView && props.terminalSlotRef ? (
+                <div
+                  className="thread-terminal-slot"
+                  ref={terminalSideDocked ? undefined : props.terminalSlotRef}
+                />
+              ) : null}
             </div>
+            {threadView && props.terminalSlotRef ? (
+              <div
+                className={`thread-terminal-side${terminalSideOpen ? " is-open" : ""}`}
+                ref={terminalSideDocked ? props.terminalSlotRef : undefined}
+              />
+            ) : null}
             <ThreadContextPanel
               activeTab={activeContextTab}
               backendError={props.backendError}
               backends={props.backends}
+              providerHost={props.providerHost}
+              onOpenProviderSettings={props.onOpenProviderSettings}
+              onRequestAntigravityQuota={props.onRequestAntigravityQuota}
               ownerBackends={peerOwnerTarget ? peerOwnerSummaries.backends : undefined}
               desktopApi={props.desktopApi}
               onOpenAutomations={props.onOpenAutomations}
@@ -3869,6 +4109,7 @@ export function ThreadView(props: ThreadViewProps) {
                   ? {
                       content: launchpadConnectionTiles,
                       landing: connectionsLanding,
+                      defaultTab: props.launchpadConnectionsDefaultTab,
                       onShowOnLaunchpad: showConnectionsOnLaunchpad,
                     }
                   : undefined
@@ -3879,118 +4120,6 @@ export function ThreadView(props: ThreadViewProps) {
         )}
 
         {composerView ? imageLightbox : null}
-
-        {threadView && workflowBudgetDialog ? (
-          <div className="workspace-handoff-modal">
-            <div
-              ref={workflowBudgetDialogRef}
-              aria-labelledby="grok-workflow-budget-title"
-              aria-modal="true"
-              className="workspace-handoff-dialog rewind-dialog"
-              role="dialog"
-            >
-              <div className="workspace-handoff-dialog__header">
-                <h2 id="grok-workflow-budget-title">Grok workflow budgets</h2>
-                <button
-                  aria-label="Close workflow budget dialog"
-                  className="workspace-handoff-dialog__close"
-                  disabled={workflowBudgetDialog.busy}
-                  type="button"
-                  onClick={() => setWorkflowBudgetDialog(undefined)}
-                >
-                  x
-                </button>
-              </div>
-              <p>
-                These limits apply to child-agent calls in model-launched workflows for
-                this resident Grok session.
-              </p>
-              {workflowBudgetDialog.loading ? (
-                <p role="status">Loading workflow budgets...</p>
-              ) : (
-                <div className="workflow-budget-dialog__fields">
-                  <label>
-                    <span>Default when omitted</span>
-                    <input
-                      disabled={workflowBudgetDialog.busy}
-                      max={1024}
-                      min={1}
-                      step={1}
-                      type="number"
-                      value={workflowBudgetDialog.defaultAgentBudget}
-                      onChange={(event) => setWorkflowBudgetDialog((current) =>
-                        current
-                          ? {
-                              ...current,
-                              defaultAgentBudget: event.target.value,
-                              error: undefined,
-                            }
-                          : current)}
-                    />
-                    <small>
-                      Used only when a workflow does not pass its own agent_budget.
-                    </small>
-                  </label>
-                  <label>
-                    <span>Enforced maximum</span>
-                    <input
-                      disabled={workflowBudgetDialog.busy}
-                      max={1024}
-                      min={1}
-                      step={1}
-                      type="number"
-                      value={workflowBudgetDialog.maxAgentBudget}
-                      onChange={(event) => setWorkflowBudgetDialog((current) =>
-                        current
-                          ? {
-                              ...current,
-                              error: undefined,
-                              maxAgentBudget: event.target.value,
-                            }
-                          : current)}
-                    />
-                    <small>
-                      Explicit workflow budgets above this value are rejected, not clamped.
-                    </small>
-                  </label>
-                </div>
-              )}
-              <p>
-                Valid range: 1-1024. The policy is session-only and resets when the
-                Grok process restarts; existing workflow runs keep their admitted budget.
-              </p>
-              {workflowBudgetDialog.error ? (
-                <p className="rewind-dialog__error" role="alert">
-                  {workflowBudgetDialog.error}
-                </p>
-              ) : null}
-              <div className="rewind-dialog__actions">
-                <button
-                  disabled={workflowBudgetDialog.busy}
-                  type="button"
-                  onClick={() => setWorkflowBudgetDialog(undefined)}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="button--primary"
-                  disabled={
-                    workflowBudgetDialog.busy
-                    || workflowBudgetDialog.loading
-                    || !workflowBudgetDialog.defaultAgentBudget
-                    || !workflowBudgetDialog.maxAgentBudget
-                  }
-                  type="button"
-                  onClick={() => {
-                    void saveWorkflowBudget();
-                  }}
-                >
-                  {workflowBudgetDialog.busy ? "Saving..." : "Save budgets"}
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
 
         {threadView && branchDriftDialog && selectedThread ? (
           <div className="workspace-handoff-modal">
@@ -4178,39 +4307,38 @@ export function ThreadView(props: ThreadViewProps) {
   return renderThreadLayout();
 }
 
-function threadDirectoryPaths(thread: NavigationThreadSummary): string[] {
-  const linkedDirectoryPaths = thread.linkedDirectories.flatMap((directory) => {
-    const paths = [directory.path];
-    if (directory.worktreePath && directory.worktreePath !== directory.path) {
-      paths.push(directory.worktreePath);
+function useThreadFileViewerContext(
+  selectedThread: NavigationThreadSummary | undefined,
+  selectedThreadKey: string | undefined,
+): {
+  directoryPaths: string[];
+  fileViewerContext: MarkdownFileViewerContext | undefined;
+} {
+  const directoryPaths = useMemo(
+    () => (selectedThread ? transcriptDirectoryPaths(selectedThread) : []),
+    [selectedThread],
+  );
+  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
+    if (!selectedThread || !selectedThreadKey) {
+      return undefined;
     }
-    return paths;
-  });
-  return thread.projectKey ? [thread.projectKey, ...linkedDirectoryPaths] : linkedDirectoryPaths;
-}
 
-/**
- * Why the remote terminal toggle is inert for a federated thread — or
- * undefined when it can open (always undefined for local threads). Mirrors
- * the owner-side gate: the peer must be connected DIRECTLY and must have
- * granted `remote_pty`.
- */
-function resolveRemoteTerminalDisabledReason(
-  federation: NavigationThreadSummary["federation"],
-): string | undefined {
-  if (!federation) {
-    return undefined;
-  }
-  if (
-    federation.peerStatus !== undefined &&
-    federation.peerStatus !== "connected"
-  ) {
-    return `Remote terminal unavailable: ${federation.instanceLabel} is disconnected.`;
-  }
-  if (!federation.capabilities?.includes("remote_pty")) {
-    return `Remote terminal not granted by ${federation.instanceLabel}.`;
-  }
-  return undefined;
+    const projectPath = directoryPaths[0];
+
+    return {
+      key: selectedThreadKey,
+      title: `Files - ${selectedThread.title}`,
+      thread: { backend: selectedThread.source, threadId: selectedThread.id },
+      threadTitle: selectedThread.title,
+      ...(selectedThread.federation?.ref.target
+        ? { federationTarget: selectedThread.federation.ref.target }
+        : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(directoryPaths.length > 0 ? { directoryPaths } : {}),
+    };
+  }, [directoryPaths, selectedThread, selectedThreadKey]);
+
+  return { directoryPaths, fileViewerContext };
 }
 
 // Pure header projection shared by the thread, launchpad and setup views.
@@ -4226,7 +4354,6 @@ function renderThreadViewHeader({
   onContextRailPinnedChange,
   setLaunchpadMachineSlot,
   rewind,
-  openWorkflowBudgetDialog,
 }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
@@ -4239,17 +4366,16 @@ function renderThreadViewHeader({
   onContextRailPinnedChange: (pinned: boolean) => void;
   setLaunchpadMachineSlot: (element: HTMLSpanElement | null) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
-  openWorkflowBudgetDialog: () => Promise<void>;
 }) {
   const headerChrome = {
-    desktopApi: props.desktopApi,
+    desktopApi: props.localDesktopApi ?? props.desktopApi,
     onOpenMessagingActivity: props.onOpenMessagingActivity,
     onOpenMessagingSettings: props.onOpenMessagingSettings,
     layout: {
       sidebarOpen: !sidebarHidden,
       railOpen: contextRailPinned,
       onToggleSidebar,
-      onToggleRail: () => onContextRailPinnedChange(!contextRailPinned),
+      onToggleRail: props.onToggleContextRail ?? (() => onContextRailPinnedChange(!contextRailPinned)),
     },
     masthead: props.mastheadActions,
     history: props.historyNav,
@@ -4303,7 +4429,10 @@ function renderThreadViewHeader({
     <ThreadPlaceholderHeader
       {...headerChrome}
       backend={props.pendingThreadStart.launchpad.backend}
-      projectLabel={props.pendingThreadStart.directoryLabel}
+      projectLabel={formatDirectoryDisplayLabel({
+        kind: props.pendingThreadStart.launchpad.directoryKind,
+        label: props.pendingThreadStart.directoryLabel,
+      })}
       title={props.pendingThreadStart.title}
     />
   ) : pendingForkEnvironmentSetup ? (
@@ -4318,7 +4447,7 @@ function renderThreadViewHeader({
       title="Forking thread"
     />
   ) : emptyView ? (
-    <ThreadPlaceholderHeader {...headerChrome} title="Pick a Thread" />
+    <ThreadPlaceholderHeader {...headerChrome} title={props.emptyTitle ?? "Pick a Thread"} />
   ) : composerLaunchpad ? (
     <ThreadPlaceholderHeader
       {...headerChrome}
@@ -4329,7 +4458,10 @@ function renderThreadViewHeader({
         launchpadHeaderModel,
         props.backends,
       )}
-      projectLabel={composerLaunchpad.directoryLabel}
+      projectLabel={formatDirectoryDisplayLabel({
+        kind: composerLaunchpad.directoryKind,
+        label: composerLaunchpad.directoryLabel,
+      })}
       // The composer's source row names the parent; the breadcrumb only says
       // what is being made.
       title={composerLaunchpad.parentThreadId ? "New sub-thread" : "New thread"}
@@ -4341,7 +4473,7 @@ function renderThreadViewHeader({
       hasApprovalRequest={Boolean(props.pendingRequest)}
       machine={props.threadMachine}
       projectLabel={
-        headerDirectory?.label
+        formatDirectoryDisplayLabel(headerDirectory)
         // Navigation rows already carry the primary project name. Keep it
         // visible while selected detail or its directory summary is loading,
         // including remote projects with no local directory counterpart.
@@ -4353,20 +4485,17 @@ function renderThreadViewHeader({
       onRevealSelectedThreadInList={props.onRevealSelectedThreadInList}
       titleRename={props.titleRename}
       rewind={rewind}
-      workflowBudget={
-        selectedThread?.source === "acp:grok"
-        && selectedThread.federation?.ref.target.scope !== "remote"
-          ? {
-              disabledReason: props.threadBusy
-                ? "Wait for the active Grok turn to finish before changing budgets"
-                : undefined,
-              onOpen: () => {
-                void openWorkflowBudgetDialog();
-              },
-            }
-          : undefined
-      }
     />
+  );
+}
+
+function RemotePeerOfflineBanner(props: { notice?: RemotePeerOfflineNotice }) {
+  if (!props.notice) return null;
+  return (
+    <div className="thread-peer-offline-notice" role="status">
+      <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
+      <span>{props.notice.message}</span>
+    </div>
   );
 }
 
@@ -4456,37 +4585,16 @@ function LaunchpadConnectionTiles({ view, launchpad, onOpenSettings: openSetting
         }}
         onOpenSettings={openSettings ? () => openSettings(BOAT_MCP_CONNECTION_ID) : undefined}
       />
-      <SandboxerConnectionPrompt
-        backend={launchpad.backend}
-        desktopApi={view.desktopApi}
-        enabled={
-          launchpad.mcpConnectionIds?.includes(
-            SANDBOXER_MCP_CONNECTION_ID,
-          ) === true
-        }
-        remote={view.activeFederationTarget !== undefined}
-        onEnabledChange={async (enabled) => {
-          await view.onUpdateLaunchpad?.(
-            launchpad.directoryKey,
-            {
-              mcpConnectionIds: sandboxerConnectionIds(
-                launchpad.mcpConnectionIds,
-                enabled,
-              ),
-            },
-          );
-        }}
-        onOpenSettings={openSettings ? () => openSettings(SANDBOXER_MCP_CONNECTION_ID) : undefined}
-      />
     </>
   );
 }
 
-function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView }: {
+function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, threadView, adoptedComposer }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
   selectedThreadKey: string | undefined;
   threadView: boolean;
+  adoptedComposer: boolean;
 }) {
   // A thread whose worktree folder is gone gets the recovery card in the
   // composer's place. During a live turn the composer stays, so Stop is
@@ -4512,7 +4620,13 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
     ? selectedThread?.workspaceHibernated
     : undefined;
   const missingWorkspaceTurnActive = Boolean(props.activeTurnId);
-  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace) && !missingWorkspaceTurnActive;
+  const owner = selectedThread?.federation?.ref.target ?? props.activeFederationTarget ?? readRendererFederationTarget();
+  const claudeRecovery = useClaudeSessionRecovery(
+    threadView && !adoptedComposer && selectedThread?.source === "claude" && owner?.scope !== "remote"
+      && !archivedThread && !missingWorkspace && !selectedThread.lock ? selectedThread.id : undefined,
+    props.desktopApi,
+  );
+  const composerReplacedByRecovery = Boolean(archivedThread ?? missingWorkspace ?? claudeRecovery) && !missingWorkspaceTurnActive;
   const workspaceRecoverySlot = archivedThread && selectedThreadKey ? (
     <ArchivedThreadCard
       key={selectedThreadKey}
@@ -4526,9 +4640,12 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
       missing={missingWorkspace}
       ownerLabel={selectedThread.federation?.instanceLabel ?? props.activeFederationOwnerLabel}
       ownerOffline={
-        missingWorkspaceOwnerStatus !== undefined
-        && missingWorkspaceOwnerStatus !== "connected"
-        && missingWorkspaceOwnerStatus !== "degraded"
+        Boolean(props.remotePeerOffline)
+        || (
+          missingWorkspaceOwnerStatus !== undefined
+          && missingWorkspaceOwnerStatus !== "connected"
+          && missingWorkspaceOwnerStatus !== "degraded"
+        )
       }
       turnActive={missingWorkspaceTurnActive}
       onRecreate={props.onRecreateThreadWorktree
@@ -4545,15 +4662,18 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
         : undefined}
       onRecovered={(outcome) => setWorkspaceRecovery({ threadKey: selectedThreadKey, outcome })}
     />
-  ) : hibernatedWorkspace && selectedThreadKey ? (
+  ) : claudeRecovery && !missingWorkspaceTurnActive ? claudeRecovery : hibernatedWorkspace && selectedThreadKey ? (
     <HibernatedCheckoutCard
       key={`${selectedThreadKey}:${hibernatedWorkspace.worktreePath}`}
       workspace={hibernatedWorkspace}
       ownerLabel={selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel}
       ownerOffline={
-        missingWorkspaceOwnerStatus !== undefined
-        && missingWorkspaceOwnerStatus !== "connected"
-        && missingWorkspaceOwnerStatus !== "degraded"
+        Boolean(props.remotePeerOffline)
+        || (
+          missingWorkspaceOwnerStatus !== undefined
+          && missingWorkspaceOwnerStatus !== "connected"
+          && missingWorkspaceOwnerStatus !== "degraded"
+        )
       }
       onRestore={props.onSetThreadCheckoutHibernation
         ? async () => await props.onSetThreadCheckoutHibernation!({ restore: true })
@@ -4572,8 +4692,108 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
 }
 
 // Rewind preview, execution, prompt restoration and undo share one owner context.
-function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSummary | undefined) {
+/**
+ * Fork from here on answers. The thread's owner decides how far back a fork
+ * can end (`threadForkFromTurn`); a fork uses the same workspace `/fork`
+ * does, and navigation opens it once the owner has created it.
+ */
+function useThreadForkFromTurn(
+  props: ThreadViewProps,
+  ownerBackend: BackendSummary | undefined,
+  /** The peer that owns the thread, when it is not this window's owner. */
+  peerOwnerInstanceId: string | undefined,
+) {
   const selectedThread = props.selectedThread;
+  const peerOwnerLabel = peerOwnerInstanceId
+    ? selectedThread?.federation?.instanceLabel ?? peerOwnerInstanceId
+    : undefined;
+  const onForkThread = props.onForkThread;
+  const [busyMessageId, setBusyMessageId] = useState<string>();
+  const busyRef = useRef(false);
+  const ownerAvailable = ownerBackend?.available === true;
+  const canFork = ownerBackend?.capabilities.forkThread === true;
+  const forkScope = ownerBackend?.capabilities.threadForkFromTurn?.scope;
+  const providerLabel = ownerBackend?.label ?? "The provider";
+  const backend = selectedThread?.source;
+  const threadBusy = Boolean(props.threadBusy);
+  const availability = useMemo(
+    () => backend && onForkThread && ownerAvailable
+      ? resolveTurnForkAvailability({
+          capabilities: {
+            forkThread: canFork,
+            ...(forkScope ? { threadForkFromTurn: { scope: forkScope } } : {}),
+          },
+          backend,
+          providerLabel,
+          ...(peerOwnerLabel ? { peerOwnerLabel } : {}),
+          threadBusy,
+        })
+      : undefined,
+    [backend, canFork, forkScope, onForkThread, ownerAvailable, peerOwnerLabel, providerLabel, threadBusy],
+  );
+  // While a turn runs every answer waits, so skip the scan as it streams.
+  const latestAnswer = useMemo(
+    () => availability && !availability.busyReason ? latestAnswerId(props.transcriptEntries) : undefined,
+    [availability, props.transcriptEntries],
+  );
+  const activeTurnId = props.activeTurnId;
+  const controlFor = useCallback(
+    (message: AppServerThreadMessageEntry) => {
+      const control = turnForkControlFor(message, availability, {
+        latestAnswerId: latestAnswer,
+        activeTurnId,
+      });
+      // One fork at a time: the others say why they wait instead of ignoring a click.
+      return control && !control.disabledReason && busyMessageId && busyMessageId !== message.id
+        ? { disabledReason: FORK_IN_PROGRESS_REASON }
+        : control;
+    },
+    [activeTurnId, availability, busyMessageId, latestAnswer],
+  );
+  const onFork = useEventCallback((message: AppServerThreadMessageEntry): void => {
+    const control = controlFor(message);
+    const thread = selectedThread;
+    if (!thread || !onForkThread || !control || control.disabledReason || busyRef.current) {
+      return;
+    }
+    // The workspace `/fork` uses: the source's worktree when it has one.
+    const mode: ThreadWorkspaceMode = thread.linkedDirectories.some((directory) => directory.kind === "worktree")
+      ? "same-worktree"
+      : "local";
+    busyRef.current = true;
+    setBusyMessageId(message.id);
+    // Navigation reports a failed fork itself; this only ends the busy state.
+    void onForkThread(thread, mode, control.target).catch(() => false).finally(() => {
+      busyRef.current = false;
+      setBusyMessageId(undefined);
+    });
+  });
+  return useMemo(
+    () => availability ? { controlFor, busyMessageId, onFork } : undefined,
+    [availability, busyMessageId, controlFor, onFork],
+  );
+}
+
+function useComposerThreadLock(onSetThreadLock: ThreadViewProps["onSetThreadLock"]) {
+  return useMemo(
+    () => onSetThreadLock
+      ? async (note: string) => await onSetThreadLock(true, note)
+      : undefined,
+    [onSetThreadLock],
+  );
+}
+
+/**
+ * Rewind and Fork from here: the history controls on transcript messages,
+ * both offered by the thread's owner.
+ */
+function useThreadRewind(
+  props: ThreadViewProps,
+  rewindOwnerBackend: BackendSummary | undefined,
+  peerOwnerInstanceId: string | undefined,
+) {
+  const selectedThread = props.selectedThread;
+  const forkFromTurn = useThreadForkFromTurn(props, rewindOwnerBackend, peerOwnerInstanceId);
   const [rewindConfirm, setRewindConfirm] = useState<RewindConfirmState>();
   const rewoundPromptRestoreId = useRef(0);
   const [rewoundPromptRestore, setRewoundPromptRestore] = useState<{
@@ -4615,6 +4835,7 @@ function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSumm
     : undefined;
   const transcriptEntriesRef = useRef(props.transcriptEntries);
   transcriptEntriesRef.current = props.transcriptEntries;
+  const readComposerTranscriptEntries = useCallback(() => transcriptEntriesRef.current, []);
   // What the confirmation's file dry run needs, read when it opens.
   const rewindPreviewContextRef = useRef({
     desktopApi: rewindDesktopApi, support: threadRewindSupport, thread: selectedThread,
@@ -4782,19 +5003,43 @@ function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSumm
       : undefined,
     [canUndoRewind, rewindDisabledReason, rewindUndoBusyId, undoRewind],
   );
+  // The prompts' rewind controls and the open confirmation, as TranscriptList takes them.
+  const transcriptRewind = rewindableMessageIds && threadRewindSupport
+    ? {
+        disabledReason: rewindDisabledReason,
+        messageIds: rewindableMessageIds,
+        openMessageId: rewindConfirm?.messageId,
+        confirmation: rewindConfirm ? (
+          <ThreadRewindConfirm
+            key={rewindConfirm.messageId}
+            busy={rewindConfirm.busy}
+            error={rewindConfirm.error}
+            preview={rewindConfirm.preview}
+            providerLabel={rewindProviderLabel}
+            summary={rewindConfirm.summary}
+            support={threadRewindSupport}
+            onCancel={() => setRewindConfirm(undefined)}
+            onConfirm={(mode) => {
+              void executeRewind(mode);
+            }}
+          />
+        ) : undefined,
+        onOpen: openRewindConfirm,
+      }
+    : undefined;
   return {
-    rewindConfirm,
     setRewindConfirm,
     rewoundPromptRestore,
     handleDraftRestoreHandled,
     threadRewindSupport,
-    rewindProviderLabel,
     rewindableMessageIds,
     hasRewindableMessages,
     rewindDisabledReason,
     openRewindConfirm,
-    executeRewind,
+    transcriptRewind,
     rewindUndo,
+    forkFromTurn,
+    readComposerTranscriptEntries,
   };
 }
 
@@ -4815,6 +5060,7 @@ function useThreadQuestionReplies(
     text: string;
     busyBehavior?: "queue";
     reviewFix?: boolean;
+    collaborationMode?: AppServerCollaborationModeRequest;
   }>();
   // Dismissing Codex's async questions only hides their controls, so it is
   // this window's choice for the session, as skipping is in Codex's own UI.
@@ -4875,6 +5121,7 @@ function useThreadQuestionReplies(
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     // One answer at a time: the composer applies only the newest submission.
     if (
@@ -4901,6 +5148,7 @@ function useThreadQuestionReplies(
         text,
         busyBehavior,
         ...(reviewFix ? { reviewFix: true } : {}),
+        ...(collaborationMode ? { collaborationMode } : {}),
       });
     });
   });
@@ -4915,6 +5163,7 @@ function useThreadQuestionReplies(
     todo: ThreadTodo,
     options?: ThreadTodoResolveOptions,
   ) => {
+    if (selectedThread?.lock) return;
     const id = ++todoReviewRequestId.current;
     for (const [previousId, pending] of pendingReviewTodos.current) {
       if (threadTodoThreadKey(pending.todo) === threadTodoThreadKey(todo)) pendingReviewTodos.current.delete(previousId);
@@ -4932,11 +5181,31 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  // A review that could not run, run again from the transcript, is replaced
+  // by the new review the way its To-do card's Run again replaces it.
+  const runReviewAgain = useEventCallback((review: ThreadReview) => {
+    const pullRequest = review.context?.pullRequest?.url;
+    const federationTarget = selectedThread?.federation?.ref.target;
+    startTodoReview({
+      ...threadReviewTodo(review),
+      ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+      action: { type: "start_review", ...(pullRequest ? { pullRequest } : {}) },
+    });
+  });
+  useEffect(() => {
+    if (!selectedThread?.lock) return;
+    setTodoReviewRequest((current) => (
+      current && current.threadId === selectedThread.id && current.backend === selectedThread.source
+        ? undefined
+        : current
+    ));
+  }, [selectedThread]);
   // The card whose review the composer's panel is setting up. The card
-  // waits on the panel instead of offering a second Start review.
-  const [reviewSetupTodoId, setReviewSetupTodoId] = useState<string>();
-  const handleReviewSetupTodoChange = useEventCallback((todoId: string | undefined) => {
-    setReviewSetupTodoId(todoId);
+  // waits on the panel, and offers the panel's Start review in place of its
+  // own while that button is enabled and on screen.
+  const [reviewSetup, setReviewSetup] = useState<ComposerReviewSetup>();
+  const handleReviewSetupChange = useEventCallback((setup: ComposerReviewSetup | undefined) => {
+    setReviewSetup(setup);
   });
   // Show brings the panel back into view with the card's earlier answer
   // about open steps, so it does not ask again.
@@ -4946,8 +5215,13 @@ function useThreadQuestionReplies(
   });
   const queuedReviewTodoIds = useQueuedReviewTodoIds(props.composerDraftStore);
   const todoReviewSetup = useMemo<ThreadTodoReviewSetup>(
-    () => ({ todoId: reviewSetupTodoId, onShow: showTodoReviewSetup, queuedTodoIds: queuedReviewTodoIds }),
-    [reviewSetupTodoId, showTodoReviewSetup, queuedReviewTodoIds],
+    () => ({
+      todoId: reviewSetup?.todoId,
+      ...(reviewSetup?.start ? { start: reviewSetup.start } : {}),
+      onShow: showTodoReviewSetup,
+      queuedTodoIds: queuedReviewTodoIds,
+    }),
+    [reviewSetup, showTodoReviewSetup, queuedReviewTodoIds],
   );
   const handleReviewRequestHandled = useEventCallback((requestId: number) => {
     setTodoReviewRequest((current) => (current?.id === requestId ? undefined : current));
@@ -4959,7 +5233,13 @@ function useThreadQuestionReplies(
     if (!pending || threadTodoThreadKey(pending.todo) !== threadKey) return;
     pendingReviewTodos.current.delete(requestId);
     // The original owner's acceptance can arrive after navigation changes.
-    void props.threadTodos?.resolve(pending.todo, "done", undefined, pending.options).catch(
+    // A review card run again is replaced by the new review, not handled.
+    void props.threadTodos?.resolve(
+      pending.todo,
+      pending.todo.reviewId ? "dismissed" : "done",
+      undefined,
+      pending.options,
+    ).catch(
       (error: unknown) => setPendingRequestError(String(error)),
     );
   });
@@ -4977,7 +5257,7 @@ function useThreadQuestionReplies(
     const { prompt, reviewFix, ...resolveOptions } = options ?? {};
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
-    if (!text || !selectedThread || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
+    if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
     try {
       const accepted = await handleAnswerAsyncQuestions(text, "queue", reviewFix);
       if (accepted && prompt === undefined) {
@@ -5063,20 +5343,32 @@ function useThreadQuestionReplies(
       });
     },
   );
+  // A proposed plan is answered by a reply too (see usePlanReviewHandlers).
+  const planReviewHandlers = usePlanReviewHandlers({
+    thread: selectedThread,
+    composerDisabled: props.composerDisabled,
+    savePlanToWorkspace: props.desktopApi?.savePlanToWorkspace,
+    answer: handleAnswerAsyncQuestions,
+  });
   return {
     asyncQuestionReply,
-    dismissedAsyncQuestionMessageIds,
     threadSentAsyncQuestionAnswers,
     handleAnswerAsyncQuestions,
+    // The transcript's question and plan controls, spread onto TranscriptList.
+    transcriptQuestionProps: {
+      dismissedAsyncQuestionMessageIds,
+      onAsyncQuestionsDismissedChange: handleAsyncQuestionsDismissedChange,
+      planReview: planReviewHandlers,
+    },
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
-    handleReviewSetupTodoChange,
+    handleReviewSetupChange,
     handleReviewRequestHandled,
     handleReviewStarted,
     doTodoHere,
     handleReplySubmissionSettled,
-    handleAsyncQuestionsDismissedChange,
   };
 }
 
@@ -5120,9 +5412,7 @@ function useThreadImageGallery({
     <ImageLightbox
       src={expandedImage.url}
       alt={expandedImage.alt ?? "Expanded image"}
-      interactiveSvg={!expandedImage.url.startsWith("pwragent-image://federation/")
-        && (/\.svg(?:$|[?#])/i.test(expandedImage.sourceUrl ?? expandedImage.url)
-          || expandedImage.url.startsWith("data:image/svg+xml"))}
+      interactiveSvg={isInteractiveSvgLightboxImage(expandedImage)}
       position={expandedGallery.index + 1}
       total={expandedGallery.images.length}
       onClose={() => {
@@ -5511,4 +5801,26 @@ function useThreadEnvironmentSetup({
     setSetupFailureContinuing,
     setSetupFailureContinueError,
   };
+}
+
+function isInteractiveSvgLightboxImage(
+  image: { url: string; sourceUrl?: string },
+): boolean {
+  const parsed = parseTranscriptImageUrl(image.url);
+  switch (parsed.kind) {
+    case "federated":
+    case "malformed-protocol":
+    case "file":
+      return false;
+    case "inline-data":
+      return parsed.mimeType === "image/svg+xml"
+        || /\.svg(?:$|[?#])/i.test(image.sourceUrl ?? image.url);
+    case "local-file":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return /\.svg(?:$|[?#])/i.test(image.sourceUrl ?? image.url);
+    default:
+      return assertNever(parsed, "isInteractiveSvgLightboxImage");
+  }
 }

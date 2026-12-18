@@ -16,9 +16,13 @@ export type McpGatewaySource = {
 export type McpGatewayIdentity = { serverInfo?: Implementation; metadata?: InitializeResult["_meta"] };
 
 export type McpGatewayTool = McpGatewaySource & {
+  /** A definition pin for script manifests. Never a session or approval. */
+  scriptSchemaRevision?: string;
   serverIdentity?: McpGatewayIdentity;
   /** Owner-issued schema/authorization identity, stable across worker scopes. */
   consentRevision?: string;
+  /** Same definition under this request's session immediately before SSO. */
+  priorSchemaRevision?: string;
   definition: Tool;
   /**
    * The server's `initialize` instructions, on the catalog's first entry only

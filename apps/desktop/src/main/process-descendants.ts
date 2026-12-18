@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { buildPwrAgentChildProcessEnv } from "./child-process-env";
 
 /**
@@ -79,6 +79,46 @@ export async function countOpenFileDescriptors(pid: number): Promise<number | un
   } catch {
     return undefined;
   }
+}
+
+export function parseLinuxProcStatusRssBytes(statusContent: string): number | undefined {
+  const match = /^VmRSS:\s*(\d+)\s*kB$/mu.exec(statusContent);
+  if (!match) return undefined;
+  const kib = Number(match[1]);
+  return Number.isFinite(kib) && kib >= 0 ? kib * 1024 : undefined;
+}
+
+export function parsePsRssBytes(output: string): number | undefined {
+  const trimmed = output.trim();
+  if (!/^\d+$/u.test(trimmed)) return undefined;
+  const kib = Number(trimmed);
+  return Number.isFinite(kib) && kib >= 0 ? kib * 1024 : undefined;
+}
+
+/** Resident set size of `pid` itself in bytes, or `undefined` on Windows or failure. */
+export async function readProcessRssBytes(pid: number): Promise<number | undefined> {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return undefined;
+  if (process.platform === "linux") {
+    try {
+      return parseLinuxProcStatusRssBytes(await readFile(`/proc/${pid}/status`, "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+  const stdout = await new Promise<string | undefined>((resolve) => {
+    execFile(
+      "ps",
+      ["-o", "rss=", "-p", String(pid)],
+      {
+        encoding: "utf8",
+        env: buildPwrAgentChildProcessEnv(process.env),
+        maxBuffer: 1024 * 64,
+        timeout: PS_TIMEOUT_MS,
+      },
+      (error, output) => resolve(error ? undefined : output),
+    );
+  });
+  return stdout === undefined ? undefined : parsePsRssBytes(stdout);
 }
 
 export type ReapSurvivingDescendantsOptions = {

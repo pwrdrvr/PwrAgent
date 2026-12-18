@@ -1,6 +1,7 @@
+import fc from "fast-check";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
@@ -15,6 +16,7 @@ import { copyTextWithHtml } from "../../../lib/copy-text";
 import { ThreadMetaChips } from "../../navigation/ThreadMetaChips";
 import { ThreadTodoStack } from "../ThreadTodoStack";
 import { TodoDispatchProvider } from "../TodoDispatchProvider";
+import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { ThreadTodosPanel } from "../ThreadTodosPanel";
 import { ThreadTodoCountsContext } from "../useThreadTodos";
 import { resetThreadTodoLaunchesForTests } from "../thread-todo-launches";
@@ -600,6 +602,31 @@ describe("ThreadTodoStack", () => {
     expect(container.querySelector("[data-todo-id='r']")?.hasAttribute("data-review-setup")).toBe(false);
   });
 
+  it("starts the review from the spot of its Start review while the panel can start it", () => {
+    const review = todo({ id: "r", kind: "review", action: { type: "start_review" } });
+    const view = createView([review]);
+    const onShow = vi.fn();
+    const run = vi.fn();
+    const { container } = render(
+      <ThreadTodoStack
+        threadKey="codex:thread-a"
+        todos={[review]}
+        view={view}
+        onStartReview={vi.fn()}
+        reviewSetup={{ todoId: "r", onShow, start: { label: "Start review", run } }}
+      />,
+    );
+
+    expect(screen.getByText("Ready to start")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: `Show review setup for ${review.title}` })).toBeNull();
+    const buttons = container.querySelectorAll("[data-todo-id='r'] .thread-todo-card__footer button");
+    const start = buttons[buttons.length - 1]!;
+    expect(start.textContent).toBe("Start review");
+    fireEvent.click(start);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(onShow).not.toHaveBeenCalled();
+  });
+
   it("offers Undo after Done", async () => {
     const reminder = todo({ id: "u" });
     const view = createView([reminder]);
@@ -888,7 +915,9 @@ describe("thread to-do checklists", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     });
-    expect(handoffView.run).toHaveBeenCalledWith(handoff, { allowOpenItems: true, modelSettings: { backend: "codex" } }, START_HOOKS);
+    expect(handoffView.run).toHaveBeenCalledWith(handoff, {
+      allowOpenItems: true, modelSettings: { backend: "codex" }, workMode: "local",
+    }, START_HOOKS);
   });
 
   it("starts a thread at once when only the new thread's steps are open", async () => {
@@ -915,7 +944,9 @@ describe("thread to-do checklists", () => {
       fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     });
     expect(screen.queryByText(/still open/)).toBeNull();
-    expect(view.run).toHaveBeenCalledWith(handoff, { modelSettings: { backend: "codex" } }, START_HOOKS);
+    expect(view.run).toHaveBeenCalledWith(handoff, {
+      modelSettings: { backend: "codex" }, workMode: "local",
+    }, START_HOOKS);
     cleanup();
 
     // A peer's card may live on an older owner, which blocks on every open
@@ -994,6 +1025,71 @@ describe("thread to-do checklists", () => {
       fireEvent.click(screen.getByRole("button", { name: "Squash merge" }));
     });
     expect(view.run).toHaveBeenCalledWith(merge, { mergeMethod: "squash", allowOpenItems: true });
+  });
+
+  // The confirming click lands where the first one did. The stack hangs from
+  // the top, so nothing above the footer may change when a card asks, and
+  // the button that goes ahead keeps the first step's rightmost slot.
+  it("asks without moving the card's buttons: nothing above the footer changes", () => {
+    const aboveFooter = (card: Element): string[] => {
+      const out: string[] = [];
+      for (const child of card.children) {
+        if (child.classList.contains("thread-todo-card__footer")) return out;
+        out.push(child.outerHTML);
+      }
+      throw new Error("The card has no footer.");
+    };
+    const lastButton = (card: Element): HTMLButtonElement => {
+      const buttons = card.querySelectorAll<HTMLButtonElement>(".thread-todo-card__footer button");
+      return buttons[buttons.length - 1]!;
+    };
+    fc.assert(
+      fc.property(
+        fc.constantFrom("merge" as const, "review" as const),
+        fc.array(fc.boolean(), { minLength: 0, maxLength: 4 }),
+        (kind, checked) => {
+          fc.pre(kind === "merge" || checked.includes(false));
+          cleanup();
+          const card = todo({
+            id: "same-spot",
+            kind,
+            action: kind === "merge"
+              ? { type: "merge_pull_request", pullRequest: "42" }
+              : { type: "start_review" },
+            ...(checked.length ? { items: steps(checked) } : {}),
+          });
+          const { container } = render(
+            <ThreadTodoStack
+              threadKey="codex:same-spot"
+              todos={[card]}
+              view={createView([card])}
+              onStartReview={vi.fn()}
+            />,
+          );
+          const article = container.querySelector("[data-todo-id='same-spot']")!;
+          const before = aboveFooter(article);
+          const first = lastButton(article);
+          const label = first.textContent;
+          fireEvent.click(first);
+          // The card is asking now: its question sits under the buttons.
+          const question = article.querySelector(".thread-todo-card__confirm");
+          expect(question).not.toBeNull();
+          expect(article.querySelector(".thread-todo-card__footer")!
+            .compareDocumentPosition(question!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+          expect(aboveFooter(article)).toEqual(before);
+          expect(lastButton(article).textContent).toBe(label);
+          // Read after the buttons now, so the button names it.
+          expect(question!.id).not.toBe("");
+          expect(lastButton(article).getAttribute("aria-describedby")).toBe(question!.id);
+        },
+      ),
+      // Rendered cards are a heavy fixture: a few random runs plus the named
+      // cases (["merge", []] is the counterexample the old card failed on).
+      {
+        numRuns: 5,
+        examples: [["merge", []], ["review", [false]], ["merge", [true, false]], ["review", [true, false, false]]],
+      },
+    );
   });
 
   it("keeps a lone collapsed card's progress on its chip", () => {
@@ -1371,7 +1467,7 @@ describe("thread row to-do chip", () => {
         <ThreadMetaChips thread={{ ...thread, id: "thread-b" }} />
       </OperatorWaitsContext.Provider>,
     );
-    const chip = screen.getByRole("img", { name: "Question: Which environment?" });
+    const chip = screen.getByRole("img", { name: "Question: Which environment?, unread" });
     expect(chip.className).toContain("thread-row__chip--question");
   });
 
@@ -1607,5 +1703,349 @@ describe("ThreadTodosPanel group disclosure", () => {
     );
     expect(screen.getByRole("button", { name: /^Reveal thread,/ }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("heading", { level: 3, name: "Revealed card" })).toBeTruthy();
+  });
+
+  it("does not swallow a reveal request in an empty stack before the rail panel mounts", () => {
+    const questions = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [
+        {
+          backend: "codex",
+          threadId: "questions-only",
+          messageId: "call_q1",
+          questions: [{ title: "Keep tracing optional?", options: [] }],
+          createdAt: 100,
+        },
+        {
+          backend: "codex",
+          threadId: "questions-only",
+          messageId: "call_q2",
+          questions: [{ title: "Enable lock-screen pairing?", options: [] }],
+          createdAt: 200,
+        },
+      ],
+    });
+    const otherCard = todo({ id: "other-card", threadId: "other-thread", title: "Unrelated card" });
+    const view = createView([otherCard], {
+      waits: questions,
+      waitsByThreadKey: new Map([["codex:questions-only", questions]]),
+      threadTitleForKey: (key) => (key === "codex:questions-only" ? "PWR-544" : "Other"),
+    });
+    const request = { threadKey: "codex:questions-only" };
+
+    // First leave the panel on All, then unmount it to mimic a collapsed rail.
+    const initialPanel = render(
+      <ThreadTodosPanel view={view} threadKey="codex:questions-only" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    initialPanel.unmount();
+
+    // While the rail is closed, the empty stack must not consume the reveal click.
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:questions-only"
+        todos={[]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={request}
+      />,
+    );
+    expect(stack.container.firstChild).toBeNull();
+    stack.unmount();
+
+    // Opening the rail panel must still receive the unconsumed reveal request.
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:questions-only"
+        onStartReview={vi.fn()}
+        revealRequest={request}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Keep tracing optional?")).toBeTruthy();
+    expect(screen.getByText("Enable lock-screen pairing?")).toBeTruthy();
+    expect(screen.queryByText("Unrelated card")).toBeNull();
+  });
+
+  it("leaves Resolved view when a thread row's chip reveals open items", async () => {
+    const [question] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "resolved-reveal",
+        messageId: "call_open",
+        questions: [{ title: "Need your decision on tracing", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const done = todo({ id: "done-1", threadId: "resolved-reveal", status: "done", title: "Finished work", resolvedAt: 50 });
+    const view = createView([], {
+      waits: [question!],
+      waitsByThreadKey: new Map([["codex:resolved-reveal", [question!]]]),
+      listResolved: vi.fn(async () => ({ todos: [done] })),
+      threadTitleForKey: () => "PWR-544",
+    });
+
+    const { rerender } = render(
+      <ThreadTodosPanel view={view} threadKey="codex:resolved-reveal" onStartReview={vi.fn()} />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Resolved" }));
+    });
+    expect(screen.queryByText("Need your decision on tracing")).toBeNull();
+
+    rerender(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:resolved-reveal"
+        onStartReview={vi.fn()}
+        revealRequest={{ threadKey: "codex:resolved-reveal" }}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Need your decision on tracing")).toBeTruthy();
+  });
+
+  it("does not mark off-thread items seen when mounting or transitioning with a reveal request", () => {
+    const [myQuestion] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "reveal-seen-target",
+        messageId: "call_seen_1",
+        questions: [{ title: "Target thread question", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const otherCard = todo({ id: "off-thread-unseen", threadId: "other-unseen-thread", title: "Other thread card" });
+    const markSeen = vi.fn();
+    const view = createView([otherCard], {
+      waits: [myQuestion!],
+      waitsByThreadKey: new Map([["codex:reveal-seen-target", [myQuestion!]]]),
+      seenKeys: new Set(),
+      markSeen,
+      threadTitleForKey: (key) => (key === "codex:reveal-seen-target" ? "Target" : "Other"),
+    });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      // Leave rememberedScope on All, then unmount to mimic a collapsed rail.
+      const setup = render(
+        <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      setup.unmount();
+      markSeen.mockClear();
+
+      // Fresh mount for a thread reveal must switch to Thread before markSeen runs,
+      // and must never mark the off-thread item seen during mount or transition.
+      const request = { threadKey: "codex:reveal-seen-target" };
+      const panel = render(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:other-unseen-thread"
+          onStartReview={vi.fn()}
+          revealRequest={request}
+        />,
+      );
+      const seenDuringTransition = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenDuringTransition).not.toContain(operatorTodoItemKey(otherCard.id));
+
+      panel.rerender(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:reveal-seen-target"
+          onStartReview={vi.fn()}
+          revealRequest={request}
+        />,
+      );
+      const seenAfterLanding = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenAfterLanding).not.toContain(operatorTodoItemKey(otherCard.id));
+      expect(seenAfterLanding).toContain(myQuestion!.key);
+      panel.unmount();
+
+      // Also verify a direct fresh mount on the target thread from rememberedScope = All.
+      const setup2 = render(
+        <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      setup2.unmount();
+      markSeen.mockClear();
+
+      render(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:reveal-seen-target"
+          onStartReview={vi.fn()}
+          revealRequest={{ threadKey: "codex:reveal-seen-target" }}
+        />,
+      );
+      const seenOnFreshMount = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenOnFreshMount).not.toContain(operatorTodoItemKey(otherCard.id));
+      expect(seenOnFreshMount).toContain(myQuestion!.key);
+    } finally {
+      hasFocusSpy.mockRestore();
+    }
+  });
+
+  it("consumes stack-targeted reveals even when no active cards remain in the deck, without hijacking a later rail open", () => {
+    const otherCard = todo({ id: "rail-other", threadId: "other-rail-thread", title: "Other thread card" });
+    const view = createView([otherCard], {
+      threadTitleForKey: (key) => (key === "codex:stack-empty" ? "Launch Tray Thread" : "Other"),
+    });
+
+    // Leave the panel on All, then unmount to mimic a collapsed rail.
+    const setup = render(
+      <ThreadTodosPanel view={view} threadKey="codex:stack-empty" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    setup.unmount();
+
+    // A stack-targeted reveal when the deck is empty (e.g. cards in launch tray
+    // or resolved before commit) is consumed by the stack and never hijacks a
+    // later manual open of the rail panel.
+    const stackRequest = { threadKey: "codex:stack-empty", target: "stack" as const };
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:stack-empty"
+        todos={[]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={stackRequest}
+      />,
+    );
+    stack.unmount();
+
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:stack-empty"
+        onStartReview={vi.fn()}
+        revealRequest={stackRequest}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^All/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Other thread card")).toBeTruthy();
+  });
+
+  it("does not let a non-empty stack consume a rail-targeted reveal request", () => {
+    const activeCard = todo({ id: "rail-targeted-card", threadId: "mixed-thread", title: "Active card" });
+    const [question] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "mixed-thread",
+        messageId: "call_mixed",
+        questions: [{ title: "Mixed thread question", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const otherCard = todo({ id: "mixed-other", threadId: "other-mixed", title: "Unrelated card" });
+    const view = createView([activeCard, otherCard], {
+      waits: [question!],
+      waitsByThreadKey: new Map([["codex:mixed-thread", [question!]]]),
+      threadTitleForKey: (key) => (key === "codex:mixed-thread" ? "Mixed" : "Other"),
+    });
+
+    const setup = render(
+      <ThreadTodosPanel view={view} threadKey="codex:mixed-thread" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    setup.unmount();
+
+    const railRequest = { threadKey: "codex:mixed-thread", target: "rail" as const };
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:mixed-thread"
+        todos={[activeCard]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={railRequest}
+      />,
+    );
+    stack.unmount();
+
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:mixed-thread"
+        onStartReview={vi.fn()}
+        revealRequest={railRequest}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Mixed thread question")).toBeTruthy();
+    expect(screen.queryByText("Unrelated card")).toBeNull();
+  });
+
+  it("clears merge confirmation when viewerCanMerge flips to false and shows merge train running copy", () => {
+    const prUrl = "https://gitlab.com/acme/orbit/-/merge_requests/42";
+    const card = todo({
+      id: "gl-perm",
+      threadId: "thread-gl",
+      kind: "merge",
+      action: { type: "merge_pull_request", pullRequest: prUrl },
+    });
+    const threadWithPr = (overrides: Partial<PrSummary>): NavigationThreadSummary => ({
+      backend: "codex",
+      threadId: "thread-gl",
+      title: "GitLab MR",
+      prs: [{
+        provider: "gitlab.com",
+        org: "acme",
+        repo: "orbit",
+        number: 42,
+        url: prUrl,
+        baseRefName: "main",
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "mergeable",
+        ...overrides,
+      }],
+    } as unknown as NavigationThreadSummary);
+
+    const view = createView([card]);
+    const { rerender } = render(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: true })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Squash merge" }));
+    expect(screen.getByText(/Squash merge this pull request\?/)).toBeTruthy();
+
+    // Permission drops while confirmation is open: confirmation prompt and buttons disappear.
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: false })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("No merge permission on this repository")).toBeTruthy();
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    // Permission returns: stale confirmation does not spring back.
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: true })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    // Merge train running label says "Adding to merge train…".
+    const runningView = createView([card], { runningIds: new Set([card.id]) });
+    rerender(
+      <PullRequestLinkProvider
+        threads={[threadWithPr({ viewerCanMerge: true, mergeQueue: { kind: "merge_train", state: "not_queued" } })]}
+      >
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={runningView} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Adding to merge train…")).toBeTruthy();
   });
 });

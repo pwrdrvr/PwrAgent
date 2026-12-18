@@ -1,6 +1,7 @@
 // Runs the installed Node owner and a copied, test-owned App Server.
 import assert from "node:assert/strict";
 import { fork, spawn, spawnSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,9 +54,20 @@ await new Promise(resolve => terminal.onExit(event => { assert.equal(event.exitC
 
 // Public entry filenames are also process boundaries. Exercise the packed
 // workers and fail-closed bridge/hook, not just the owner's exported API.
+const executor = new Worker(installed.resolve("../dist/script-executor.js"), {
+  env: {}, execArgv: [],
+  workerData: JSON.stringify([1, "(async ctx => [ctx.input.n, typeof process, typeof Function])", { n: 42 }, [], 5000]),
+});
+try {
+  const [reply] = await once(executor, "message", { signal: AbortSignal.timeout(6000) });
+  assert.deepEqual(JSON.parse(reply), [1, 1, "result", [42, "undefined", "undefined"]]);
+} finally {
+  await executor.terminate();
+}
+
 async function workerReply(name, request, accepts = () => true) {
   const child = fork(path.join(installedRoot, "dist", name), [], {
-    cwd: temporary, env: { ...env, CLAUDE_CONFIG_DIR: directory(`claude-${name}`) }, execArgv: [], silent: true,
+    cwd: temporary, env: { ...env, CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(temporary, "claude-worker-")) }, execArgv: [], silent: true,
   });
   const done = once(child, "exit");
   let errors = "";
@@ -74,6 +86,25 @@ const maintenance = await workerReply("storage-maintenance-worker.js", {
   dbPath: path.join(temporary, "worker.db"), historyEnabled: false, archived: [], active: [],
 }, message => ["complete", "deferred", "error"].includes(message.phase));
 assert.equal(maintenance.phase, "complete");
+const rolloutRoot = directory("acp-rollouts");
+const rolloutFile = path.join(rolloutRoot, "acp_antigravity", "fixture", "rollout.jsonl");
+fs.mkdirSync(path.dirname(rolloutFile), { recursive: true });
+const sharedLines = "unchanged\n".repeat(100);
+fs.writeFileSync(rolloutFile, JSON.stringify({ type: "update", receivedAt: 1, update: {
+  sessionUpdate: "tool_call", content: [{
+    type: "diff", path: "edit.txt", oldText: sharedLines + "before\n", newText: sharedLines + "after\n",
+  }],
+} }) + "\n");
+const rolloutMaintenance = await workerReply("storage-maintenance-worker.js", {
+  dbPath: path.join(temporary, "rollout-worker.db"), database: false, hostPid: process.pid,
+  rolloutRoot, historyEnabled: false, archived: [], active: [],
+}, message => ["complete", "deferred", "error"].includes(message.phase));
+assert.equal(rolloutMaintenance.phase, "complete");
+assert.ok(rolloutMaintenance.afterBytes < rolloutMaintenance.beforeBytes);
+const [compactedDiff] = JSON.parse(fs.readFileSync(rolloutFile, "utf8")).update.content;
+assert.equal(compactedDiff.oldText, "unchanged\n".repeat(3) + "before\n");
+assert.equal(compactedDiff.newText, "unchanged\n".repeat(3) + "after\n");
+assert.equal(compactedDiff._meta.pwragentWindowStartLine, 98);
 const session = await workerReply("claude-session-reader-worker.js", {
   id: 1, method: "getSessionMessages", sessionId: randomUUID(),
 });
@@ -143,8 +174,8 @@ try {
   assert.equal(JSON.parse(await command("show", thread)).threadId, thread.threadId);
   await command("list");
   const launch = fs.readFileSync(path.join(data, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse).find(row => row.startup)?.startup;
-  // With no PWRAGENT_OUTPOST_APPROVALS the Outpost asks, as a desktop does.
-  assert.ok(launch.includes('approval_policy="on-request"'));
+  // The clean profile defaults to unattended approval behavior.
+  assert.ok(launch.includes('approval_policy="never"'));
   assert.ok(launch.includes('default_permissions="pwragent-outpost-read-only"'));
   assert.ok(launch.includes("permissions.pwragent-outpost-workspace-write.network.enabled=false"));
   assert.ok(!launch.some((value) => value.startsWith("sandbox_mode=")));

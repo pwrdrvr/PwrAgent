@@ -1,15 +1,21 @@
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
+  type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
+  createThreadJumpMatcher,
+  parseCanonicalPrNumberQuery,
   threadHasExactPrNumberMatch,
-  threadMatchesQuery,
   type ThreadJumpCandidate,
 } from "@pwragent/shared/thread-jump-match";
+import {
+  DEFAULT_HASH_REFERENCE_NUMERIC_ORDER,
+  type HashReferenceNumericOrder,
+} from "./hash-reference-preferences";
 
 export type HashReferenceTrigger = {
   end: number;
@@ -55,21 +61,50 @@ const REFERENCE_CLOSERS: Readonly<Record<string, string>> = {
 export const HASH_ANCHOR_COLD_QUERY_LENGTH = 8;
 
 /**
- * Identity for a `#` anchor that has gone cold.
- *
- * This is the query's leading run, deliberately NOT the `#`'s offset in
- * the document. An offset shifts the moment the operator edits anything
+ * A cold `#` is remembered by the whole query that matched nothing, as the
+ * search sees it (trimmed, lowercased), deliberately NOT by the `#`'s offset
+ * in the document. An offset shifts the moment the operator edits anything
  * earlier in the line, which would silently re-arm a retired anchor
- * mid-sentence — the exact symptom being fixed. The leading run is
- * stable both as the query grows to the right and as text before the
- * `#` changes.
- *
- * Two anchors sharing a leading run collapse to one entry. That is
- * harmless: by the monotonicity above, if the run matched nothing for
- * one of them it matches nothing for the other.
+ * mid-sentence. The query is stable as text before the `#` changes.
  */
-export function hashReferenceAnchorKey(query: string): string {
-  return query.slice(0, HASH_ANCHOR_COLD_QUERY_LENGTH).toLowerCase();
+function hashReferenceColdKey(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+/**
+ * True when `query` extends a query that already matched nothing. By the
+ * monotonicity above it can only match nothing too, so the picker stays
+ * closed and the search stays quiet while the operator types on. A query
+ * that does not extend one — backspacing out of a typo, say — is live
+ * again: `#factory px` matching nothing says nothing about `#factory p`.
+ * A key of any shorter leading run would claim it did.
+ */
+export function isHashReferenceQueryCold(
+  coldQueries: ReadonlySet<string>,
+  query: string,
+): boolean {
+  const key = hashReferenceColdKey(query);
+  for (const cold of coldQueries) {
+    if (key.startsWith(cold)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remember that `query` matched nothing; see `isHashReferenceQueryCold`.
+ * A whitespace-only query is never remembered: its key is empty, every
+ * query extends it, and it would retire every `#` left in the draft.
+ */
+export function retireHashReferenceQuery(
+  coldQueries: ReadonlySet<string>,
+  query: string,
+): ReadonlySet<string> {
+  const key = hashReferenceColdKey(query);
+  return !key || isHashReferenceQueryCold(coldQueries, query)
+    ? coldQueries
+    : new Set(coldQueries).add(key);
 }
 
 /** Collapse a free-text thread title onto one line. */
@@ -178,20 +213,86 @@ export function findHashReferenceTrigger(
   };
 }
 
+export type HashReferenceFilterOptions = {
+  excludePrKeys?: ReadonlySet<string>;
+  preferredRepoNames?: ReadonlySet<string>;
+};
+
+function compareHashReferencePullRequests(
+  left: PrSummary,
+  right: PrSummary,
+  trimmed: string,
+  canonicalNumber: number,
+  preferredRepoNames?: ReadonlySet<string>,
+): number {
+  const exactDifference =
+    Number(right.number === canonicalNumber)
+    - Number(left.number === canonicalNumber);
+  if (exactDifference !== 0) {
+    return exactDifference;
+  }
+  if (preferredRepoNames && preferredRepoNames.size > 0) {
+    const repoDifference =
+      Number(preferredRepoNames.has(right.repo.toLowerCase()))
+      - Number(preferredRepoNames.has(left.repo.toLowerCase()));
+    if (repoDifference !== 0) {
+      return repoDifference;
+    }
+  }
+  const leftNumber = String(left.number);
+  const rightNumber = String(right.number);
+  const prefixDifference =
+    Number(rightNumber.startsWith(trimmed))
+    - Number(leftNumber.startsWith(trimmed));
+  if (prefixDifference !== 0) {
+    return prefixDifference;
+  }
+  const numberDifference = left.number - right.number;
+  if (numberDifference !== 0) {
+    return numberDifference;
+  }
+  return buildPullRequestStatusKey(left).localeCompare(buildPullRequestStatusKey(right));
+}
+
+function collectCurrentThreadRepoNames(
+  thread: ThreadJumpCandidate | undefined,
+): Set<string> {
+  const names = new Set<string>();
+  if (!thread) {
+    return names;
+  }
+  for (const pr of thread.prs ?? []) {
+    if (pr.repo) names.add(pr.repo.toLowerCase());
+  }
+  if (thread.projectKey) {
+    const basename = thread.projectKey.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
+    if (basename) names.add(basename.toLowerCase());
+  }
+  for (const directory of thread.linkedDirectories ?? []) {
+    if (directory.label) names.add(directory.label.toLowerCase());
+    const basename = directory.path?.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
+    if (basename) names.add(basename.toLowerCase());
+  }
+  return names;
+}
+
 /**
  * The inline sibling of Cmd+K: filter the same thread population with the
  * shared matcher, then add repository-scoped PR choices when the query is
- * numeric. A PR attached to several threads appears once.
+ * a canonical positive number (`1`–`9999999`). A PR attached to several threads
+ * appears once.
  */
 export function filterHashReferenceCandidates(
   threads: readonly ThreadJumpCandidate[],
   query: string,
   ownerMatched = false,
+  options?: HashReferenceFilterOptions,
 ): HashReferenceCandidates {
   const trimmed = query.trim();
   const normalized = trimmed.toLowerCase();
-  const threadCandidates = threads
-    .filter((thread) => ownerMatched || !trimmed || threadMatchesQuery(thread, trimmed))
+  const matchingThreads = ownerMatched || !trimmed
+    ? [...threads] : threads.filter(createThreadJumpMatcher(trimmed));
+  const threadCandidates = matchingThreads
     .sort((left, right) => {
       const exactPrDifference =
         Number(threadHasExactPrNumberMatch(right, trimmed))
@@ -207,22 +308,36 @@ export function filterHashReferenceCandidates(
         return titleDifference;
       }
 
-      return (right.updatedAt ?? right.createdAt ?? 0)
+      const timeDifference =
+        (right.updatedAt ?? right.createdAt ?? 0)
         - (left.updatedAt ?? left.createdAt ?? 0);
+      if (timeDifference !== 0) {
+        return timeDifference;
+      }
+
+      return hashReferenceThreadIdentity(left).localeCompare(
+        hashReferenceThreadIdentity(right),
+      );
     })
     .slice(0, THREAD_CANDIDATE_LIMIT);
 
-  if (!/^\d{1,7}$/.test(trimmed)) {
+  const canonicalNumber = parseCanonicalPrNumberQuery(trimmed);
+  if (canonicalNumber === null) {
     return { pullRequests: [], threads: threadCandidates };
   }
 
+  const canonicalText = String(canonicalNumber);
+  const excludedKeys = options?.excludePrKeys;
   const pullRequests = new Map<string, PrSummary>();
   for (const thread of threads) {
     for (const pr of thread.prs ?? []) {
-      if (!String(pr.number).includes(trimmed)) {
+      if (!String(pr.number).includes(canonicalText)) {
         continue;
       }
       const key = buildPullRequestStatusKey(pr);
+      if (excludedKeys?.has(key)) {
+        continue;
+      }
       if (!pullRequests.has(key)) {
         pullRequests.set(key, pr);
       }
@@ -232,22 +347,15 @@ export function filterHashReferenceCandidates(
   return {
     threads: threadCandidates,
     pullRequests: [...pullRequests.values()]
-      .sort((left, right) => {
-        const leftNumber = String(left.number);
-        const rightNumber = String(right.number);
-        const exactDifference =
-          Number(rightNumber === trimmed) - Number(leftNumber === trimmed);
-        if (exactDifference !== 0) {
-          return exactDifference;
-        }
-        const prefixDifference =
-          Number(rightNumber.startsWith(trimmed))
-          - Number(leftNumber.startsWith(trimmed));
-        if (prefixDifference !== 0) {
-          return prefixDifference;
-        }
-        return left.number - right.number;
-      })
+      .sort((left, right) =>
+        compareHashReferencePullRequests(
+          left,
+          right,
+          canonicalText,
+          canonicalNumber,
+          options?.preferredRepoNames,
+        ),
+      )
       .slice(0, PULL_REQUEST_CANDIDATE_LIMIT),
   };
 }
@@ -262,9 +370,10 @@ export function describeHashReferenceThread(
   query: string,
 ): string {
   const parts: string[] = [];
-  const pullRequest = threadHasExactPrNumberMatch(thread, query)
+  const canonicalNumber = parseCanonicalPrNumberQuery(query);
+  const pullRequest = canonicalNumber !== null && threadHasExactPrNumberMatch(thread, query)
     ? (thread.prs ?? []).find(
-        (candidate) => candidate.number === Number(query.trim()),
+        (candidate) => candidate.number === canonicalNumber,
       )
     : (thread.prs ?? [])[0];
   if (pullRequest) {
@@ -298,9 +407,21 @@ export type HashReferenceOption =
     }
   | {
       kind: "pull-request";
+      /** True when this PR comes from the active thread's own attachments rather than a peer search. */
+      attached?: boolean;
       pullRequest: PrSummary;
       remote: boolean;
     };
+
+/**
+ * True when a `#` popover row belongs in the trailing "Other instances"
+ * peer-search section rather than the active thread / local section.
+ */
+export function isHashReferencePeerSearchOption(
+  option: HashReferenceOption | undefined,
+): boolean {
+  return Boolean(option?.remote && !(option.kind === "pull-request" && option.attached));
+}
 
 /**
  * Assemble the `#` popover's rows from the local thread population and
@@ -322,16 +443,26 @@ export function hashReferenceThreadIdentity(thread: ThreadJumpCandidate): string
     : buildThreadIdentityKey(thread.source, thread.id);
 }
 
+export function hashReferenceOptionKey(option: HashReferenceOption): string {
+  return option.kind === "thread" ? `thread:${hashReferenceThreadIdentity(option.thread)}`
+    : `pull-request:${buildPullRequestStatusKey(option.pullRequest)}`;
+}
+
 export function buildHashReferenceOptions(params: {
   currentThreadKey?: string;
   currentThread?: ThreadJumpCandidate;
+  loadedThreads?: readonly NavigationThreadSummary[];
+  viewerInstanceId?: string;
   localThreads: readonly ThreadJumpCandidate[];
   localOwnerMatched?: boolean;
+  numericOrder?: HashReferenceNumericOrder;
   remoteOwnerMatched?: boolean;
   query: string;
   remoteThreads?: readonly ThreadJumpCandidate[];
 }): HashReferenceOption[] {
   const { currentThread, localThreads, query } = params;
+  const numericOrder = params.numericOrder ?? DEFAULT_HASH_REFERENCE_NUMERIC_ORDER;
+  const canonicalNumber = parseCanonicalPrNumberQuery(query);
   const currentThreadKey = currentThread
     ? hashReferenceThreadIdentity(currentThread)
     : params.currentThreadKey;
@@ -341,20 +472,39 @@ export function buildHashReferenceOptions(params: {
   const selectedThread = currentThread
     ?? localThreads.find(isCurrentThread)
     ?? params.remoteThreads?.find(isCurrentThread);
+  const preferredRepoNames = collectCurrentThreadRepoNames(selectedThread);
   const attachedPullRequests = filterHashReferenceCandidates(
     selectedThread ? [selectedThread] : [],
     query,
+    false,
+    { preferredRepoNames },
   ).pullRequests;
   const attachedKeys = new Set(attachedPullRequests.map(buildPullRequestStatusKey));
-  const localCandidates = filterHashReferenceCandidates(
-    localThreads.filter((thread) => !isCurrentThread(thread)),
-    query,
-    params.localOwnerMatched,
-  );
-  const localThreadKeys = new Set(
-    localThreads.map((thread) =>
-      hashReferenceThreadIdentity(thread),
-    ),
+  const hasQuery = Boolean(query.trim());
+  const matchesQuery = createThreadJumpMatcher(query);
+  const localMatches = localThreads.filter((thread) => !isCurrentThread(thread)
+    && (!hasQuery || params.localOwnerMatched || matchesQuery(thread)));
+  const localThreadKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
+  // Use rows already visible on this owner while its bounded search page
+  // catches up. Keep bare `#` on the owner's recent-results page.
+  if (hasQuery && params.loadedThreads) {
+    for (const thread of params.loadedThreads) {
+      const target = thread.federation?.ref.target;
+      const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+      if (instanceId !== params.viewerInstanceId || thread.archivedAt !== undefined
+        || thread.codexNativeSubAgent !== undefined) continue;
+      const key = hashReferenceThreadIdentity(thread);
+      if (key === currentThreadKey || localThreadKeys.has(key) || !matchesQuery(thread)) continue;
+      localThreadKeys.add(key);
+      localMatches.push(thread);
+    }
+  }
+  const localCandidates = filterHashReferenceCandidates(localMatches, query, true, {
+    excludePrKeys: attachedKeys,
+    preferredRepoNames,
+  });
+  const localPullRequestKeys = new Set(
+    [...attachedKeys, ...localCandidates.pullRequests.map(buildPullRequestStatusKey)],
   );
   const remoteCandidates = filterHashReferenceCandidates(
     (params.remoteThreads ?? []).filter(
@@ -367,43 +517,73 @@ export function buildHashReferenceOptions(params: {
     ),
     query,
     params.remoteOwnerMatched,
+    { excludePrKeys: localPullRequestKeys, preferredRepoNames },
   );
-  const localPullRequestKeys = new Set(
-    [...attachedKeys, ...localCandidates.pullRequests.map(buildPullRequestStatusKey)],
-  );
+
+  const selectedRemote = selectedThread?.federation?.ref.target.scope === "remote";
+  const toPrOption = (
+    pullRequest: PrSummary,
+    remote: boolean,
+    attached = false,
+  ): HashReferenceOption => ({
+    kind: "pull-request",
+    ...(attached ? { attached: true } : {}),
+    pullRequest,
+    remote,
+  });
+  const toThreadOption = (thread: ThreadJumpCandidate, remote: boolean): HashReferenceOption => ({
+    kind: "thread",
+    remote,
+    thread,
+  });
+
+  const localThreadOptions = localCandidates.threads.map((thread) => toThreadOption(thread, false));
+  const remoteThreadOptions = remoteCandidates.threads.map((thread) => toThreadOption(thread, true));
+  if (canonicalNumber === null) {
+    return [...localThreadOptions, ...remoteThreadOptions];
+  }
+
+  const attachedExactPrs = attachedPullRequests
+    .filter((pr) => pr.number === canonicalNumber)
+    .map((pr) => toPrOption(pr, selectedRemote, true));
+  const attachedSubstringPrs = attachedPullRequests
+    .filter((pr) => pr.number !== canonicalNumber)
+    .map((pr) => toPrOption(pr, selectedRemote, true));
+  const localExactPrs = localCandidates.pullRequests
+    .filter((pr) => pr.number === canonicalNumber)
+    .map((pr) => toPrOption(pr, false));
+  const localSubstringPrs = localCandidates.pullRequests
+    .filter((pr) => pr.number !== canonicalNumber)
+    .map((pr) => toPrOption(pr, false));
+  const remoteExactPrs = remoteCandidates.pullRequests
+    .filter((pr) => pr.number === canonicalNumber)
+    .map((pr) => toPrOption(pr, true));
+  const remoteSubstringPrs = remoteCandidates.pullRequests
+    .filter((pr) => pr.number !== canonicalNumber)
+    .map((pr) => toPrOption(pr, true));
+
+  if (numericOrder === "threads-first") {
+    return [
+      ...localThreadOptions,
+      ...attachedExactPrs,
+      ...localExactPrs,
+      ...attachedSubstringPrs,
+      ...localSubstringPrs,
+      ...remoteThreadOptions,
+      ...remoteExactPrs,
+      ...remoteSubstringPrs,
+    ];
+  }
+
   return [
-    ...attachedPullRequests.map((pullRequest) => ({
-      kind: "pull-request" as const,
-      pullRequest,
-      remote: selectedThread?.federation?.ref.target.scope === "remote",
-    })),
-    ...localCandidates.threads.map((thread) => ({
-      kind: "thread" as const,
-      remote: false,
-      thread,
-    })),
-    ...localCandidates.pullRequests
-      .filter((pullRequest) => !attachedKeys.has(buildPullRequestStatusKey(pullRequest)))
-      .map((pullRequest) => ({
-        kind: "pull-request" as const,
-        pullRequest,
-        remote: false,
-      })),
-    ...remoteCandidates.threads.map((thread) => ({
-      kind: "thread" as const,
-      remote: true,
-      thread,
-    })),
-    ...remoteCandidates.pullRequests
-      .filter(
-        (pullRequest) =>
-          !localPullRequestKeys.has(buildPullRequestStatusKey(pullRequest)),
-      )
-      .map((pullRequest) => ({
-        kind: "pull-request" as const,
-        pullRequest,
-        remote: true,
-      })),
+    ...attachedExactPrs,
+    ...localExactPrs,
+    ...localThreadOptions,
+    ...attachedSubstringPrs,
+    ...localSubstringPrs,
+    ...remoteExactPrs,
+    ...remoteThreadOptions,
+    ...remoteSubstringPrs,
   ];
 }
 

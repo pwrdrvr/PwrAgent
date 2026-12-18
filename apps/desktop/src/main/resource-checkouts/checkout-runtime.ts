@@ -14,7 +14,7 @@ import {
   openFederationCheckoutStorage,
   openMachineCheckoutStorage,
 } from "../storage/resource-checkout-storage";
-import { readExternalCheckoutBindings, type ExternalBinding } from "./checkout-configuration";
+import { readExternalCheckoutBindings } from "./checkout-configuration";
 import { OWNERSHIP_CONFLICTS } from "./checkout-ownership";
 import { createMachineCpuBudgetPublisher } from "./machine-cpu-budget-file";
 import type { ApprovedLabCheckout } from "./pwrsuitelab-checkout-adapter";
@@ -61,16 +61,19 @@ export async function initializeResourceCheckouts(
   const warn = (error: unknown) => {
     getMainLogger("pwragent:resource-checkouts").warn("Checkout authority unavailable", { error: String(error) });
   };
-  let bindings: ExternalBinding[] = [];
+  let bindings: ReturnType<typeof readExternalCheckoutBindings>["bindings"] = [];
+  let factoryCpuBindings: ReturnType<typeof readExternalCheckoutBindings>["factoryCpuBindings"] | undefined;
   let allowAgentDrafts = false;
   let machineStore;
   let machineUnresolved: ResourceOwnershipConflict = OWNERSHIP_CONFLICTS.machineIdMissing;
   let adoptMachineStore: (() => ReturnType<typeof adoptMachineCheckoutStorage>) | undefined;
   let externalStore;
+  let openExternalStore: (() => ReturnType<typeof openFederationCheckoutStorage>) | undefined;
   let externalUnresolved: ResourceOwnershipConflict | undefined;
   try {
     const config = readExternalCheckoutBindings(root);
     bindings = config.bindings;
+    factoryCpuBindings = config.factoryCpuBindings;
     allowAgentDrafts = config.allowAgentDrafts;
   } catch (error) {
     warn(error);
@@ -90,8 +93,9 @@ export async function initializeResourceCheckouts(
         }
       }
     }
-    if (evidence.hostBinding && bindings.some((binding) => binding.authorityInstanceId === instanceId && binding.authorityMachineId === machineId)) {
-      try { externalStore = await openCheckoutStorage(() => openFederationCheckoutStorage(root, identity)); }
+    if (evidence.hostBinding) openExternalStore = () => openFederationCheckoutStorage(root, identity);
+    if (openExternalStore && bindings.some((binding) => binding.authorityInstanceId === instanceId && binding.authorityMachineId === machineId)) {
+      try { externalStore = await openCheckoutStorage(openExternalStore); }
       catch (error) {
         warn(error);
         if (error instanceof CheckoutStoreIdentityError) externalUnresolved = OWNERSHIP_CONFLICTS.federationCopiedRoot;
@@ -108,7 +112,8 @@ export async function initializeResourceCheckouts(
   runtime = new DesktopResourceCheckoutService({
     viewer: { instanceId, profile, machineId, instanceLabel: defaultInstanceLabel() },
     machineStore, machineUnresolved, adoptMachineStore, machineCpuCount: cpus().length, externalStore, externalUnresolved,
-    bindings, allowAgentDrafts, approvedLabCheckouts, agentToolsEnabled, machineCpuBudgetPublisher, warn,
+    readBindings: () => readExternalCheckoutBindings(root).bindings, openExternalStore,
+    bindings, factoryCpuBindings, allowAgentDrafts, approvedLabCheckouts, agentToolsEnabled, machineCpuBudgetPublisher, warn,
     bootId: evidence.hostBinding ? evidence.bootId : undefined,
     readMachineAdvertisements: () => buildDockProfileSnapshot().profiles
       .filter((entry) => entry.name !== profile)
@@ -117,7 +122,10 @@ export async function initializeResourceCheckouts(
         isViewer: false, onViewerMachine: Boolean(machineId), observedAt: marker.heartbeatAt, freshness: "fresh",
         note: "Live profile on this PwrAgent root",
       }))),
+    checkoutPeers: (known) => federation.resourceCheckoutPeers(known),
+    peerConnected: (id) => federation.resourceCheckoutPeerConnected(id),
     requestPeer: (id, request) => federation.requestResourceCheckout(id, request),
+    requestFactoryCpu: (id, request) => federation.requestFactoryCpu(id, request),
     threadTitle: (thread) => thread.instanceId === undefined || thread.instanceId === instanceId
       ? localThreadTitle?.(thread)
       : federation.remoteThreadSummaries().cachedThreadNameFromPeer({
@@ -125,7 +133,11 @@ export async function initializeResourceCheckouts(
       })?.title,
   });
   federation.setResourceCheckoutHandler((source, request) => runtime?.receivePeer(source, request));
-  unsubscribe = federation.onPeerStatusChanged(() => { void runtime?.refreshPeers(); });
+  const authority = runtime;
+  federation.setFactoryCpuHandler((source, request) => authority.receiveFactoryCpu(source, request));
+  unsubscribe = federation.onPeerStatusChanged((instanceId, status) => {
+    void runtime?.refreshPeers({ instanceId, connected: status === "connected" });
+  });
   void runtime.refreshPeers();
   return runtime;
 }

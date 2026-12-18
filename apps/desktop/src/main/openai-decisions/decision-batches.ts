@@ -138,6 +138,8 @@ export type DecisionBatchRecord = {
   outputDetail?: DecisionBatchDetail;
   /** Error message when writing `outputFile` failed after the batch finished. */
   outputFileError?: string;
+  /** Research run this batch belongs to, when invoked in a run context. */
+  researchRunId?: string;
   /** The prompt every item shared. Absent in a file written before it was kept. */
   definition?: DecisionsRailDefinition;
 };
@@ -409,6 +411,7 @@ export function summarizeBatch(record: DecisionBatchRecord) {
     ...(record.resultsFile ? { resultsFile: record.resultsFile } : {}),
     ...(record.outputFile ? { outputFile: record.outputFile } : {}),
     ...(record.outputFileError ? { outputFileError: record.outputFileError } : {}),
+    ...(record.researchRunId ? { researchRunId: record.researchRunId } : {}),
   };
 }
 
@@ -494,6 +497,7 @@ function compactAnswer(answer: unknown): unknown {
 export function batchUsage(results: ReadonlyArray<DecisionBatchItem | undefined>) {
   const totals = { inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0 };
   let costUsd = 0;
+  let promptCacheSavedMicros: number | undefined;
   let priced = 0;
   let unpriced = 0;
   for (const result of results) {
@@ -505,6 +509,10 @@ export function batchUsage(results: ReadonlyArray<DecisionBatchItem | undefined>
     if (usage.priceStatus === "estimated" && typeof usage.estimatedCostUsd === "number") {
       priced += 1;
       costUsd += usage.estimatedCostUsd;
+      const cache = usage.promptCacheSavedMicros;
+      if (typeof cache === "number" && Number.isSafeInteger(cache) && cache >= 0) {
+        promptCacheSavedMicros = (promptCacheSavedMicros ?? 0) + cache;
+      }
     } else {
       unpriced += 1;
     }
@@ -516,6 +524,7 @@ export function batchUsage(results: ReadonlyArray<DecisionBatchItem | undefined>
     ...totals,
     priceStatus: unpriced === 0 ? "estimated" : priced === 0 ? "unavailable" : "partial",
     estimatedCostUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
+    ...(promptCacheSavedMicros === undefined ? {} : { promptCacheSavedMicros }),
     pricedItems: priced,
     unpricedItems: unpriced,
   };

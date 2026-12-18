@@ -19,9 +19,10 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
-import { SANDBOXER_MCP_CONNECTION_ID } from "@pwragent/shared/contracts/mcp-connections";
+import { BOAT_MCP_CONNECTION_ID } from "@pwragent/shared/contracts/mcp-connections";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { transcriptWindowIn } from "../transcript-window-navigation";
 import { combineTranscriptEntries, createTranscriptHistoryIndex, prependTranscriptHistoryPage } from "../../../lib/segmented-transcript";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import type { PendingMcpInteractionState } from "../mcp-elicitation";
@@ -64,6 +65,7 @@ vi.mock("../IntegratedTerminal", () => ({
 }));
 
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
+import { ThreadTerminalPanels, useThreadTerminalHost } from "../ThreadTerminalPanels";
 import {
   ThreadView as ThreadViewWithTerminals,
   type ThreadViewProps,
@@ -72,15 +74,70 @@ import {
 
 
 /**
- * `terminals` is owned by App in production (it has to outlive ThreadView's
- * unmounts). Tests drive ThreadView directly, so stand the real controller up
- * here against each test's mock `desktopApi` — that keeps the terminal
- * assertions exercising the actual open/hide/close logic rather than a stub.
+ * App owns the terminal controller and panels; ThreadView provides their slot.
+ * Use the same host here so tests can drive the real open/hide/close logic.
  */
 function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
   const terminals = useIntegratedTerminals(props.desktopApi);
-  return <ThreadViewWithTerminals {...props} terminals={terminals} />;
+  const terminalHost = useThreadTerminalHost();
+  return (
+    <>
+      <ThreadViewWithTerminals {...props} terminals={terminals} terminalSlotRef={terminalHost.attach} />
+      {terminals.panes.length > 0 ? (
+        <ThreadTerminalPanels
+          desktopApi={props.desktopApi}
+          terminals={terminals}
+          host={terminalHost.host}
+          activeThread={terminalHost.attached ? props.selectedThread : undefined}
+        />
+      ) : null}
+    </>
+  );
 }
+
+it("recalls a remote thread's sent prompt when the viewer journal is empty", async () => {
+  const threadId = "thread-remote-recall";
+  const selectedThread: NavigationThreadSummary = {
+    ...buildTimestampTargetThread(threadId, "Release stats"),
+    federation: {
+      instanceLabel: "Owner",
+      ref: { backend: "codex", threadId, target: { scope: "remote", instanceId: "peer" } },
+    },
+  };
+  const entries: AppServerThreadEntry[] = [
+    { type: "message", id: "prompt", role: "user", text: "how about now" },
+    { type: "message", id: "reply", role: "assistant", text: "The release is ready." },
+    { type: "message", id: "images", role: "user", text: "", parts: [
+      { type: "image", alt: "Inline screenshot", url: "data:image/png;base64,AQID" },
+      { type: "image", alt: "Owner file", url: "pwragent-image://file/%2Fprivate%2Fimage.png" },
+    ] },
+    { type: "message", id: "optimistic-prompt", role: "user", text: "Pending delivery" },
+  ];
+  render(
+    <ThreadView
+      addOptimisticUserMessage={() => "optimistic-1"}
+      backends={[]}
+      clearPendingRequest={() => undefined}
+      composerDisabled={false}
+      desktopApi={{}}
+      loading={false}
+      loadingMore={false}
+      messageCount={entries.length}
+      onLoadOlder={async () => undefined}
+      removeOptimisticMessage={() => undefined}
+      selectedThread={selectedThread}
+      skills={[]}
+      transcriptEntries={entries}
+    />,
+  );
+  const input = screen.getByLabelText("Reply");
+  fireEvent.keyDown(input, { key: "ArrowUp" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Remove Inline screenshot" })).toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Remove Owner file" })).toBeNull();
+  expect(input.textContent).toBe("");
+  fireEvent.keyDown(input, { key: "ArrowUp" });
+  await waitFor(() => expect(input).toHaveTextContent("how about now"));
+});
 
 function buildTimestampPricingLine(params: {
   createdAt: number;
@@ -222,10 +279,9 @@ beforeEach(() => {
     configurable: true,
     value: () => emptyRect,
   });
-  vi.stubGlobal("Highlight", class {
-    ranges: Range[];
+  vi.stubGlobal("Highlight", class extends Set<Range> {
     constructor(...ranges: Range[]) {
-      this.ranges = ranges;
+      super(ranges);
     }
   });
   vi.stubGlobal("CSS", {
@@ -246,6 +302,24 @@ beforeEach(() => {
 describe("ThreadView", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("lists a completed native Codex call's returned file in Details and at turn end", () => {
+    const file = { kind: "resource" as const, server: "reports", uri: "reports:42", name: "Inspection record" };
+    const thread = buildTimestampTargetThread("reports", "Inspection report");
+    render(<ThreadView
+      activeContextTab="edits" contextRailPinned
+      addOptimisticUserMessage={() => "prompt"} backends={[]} clearPendingRequest={() => undefined}
+      composerDisabled loading={false} loadingMore={false} messageCount={0}
+      onLoadOlder={async () => undefined} removeOptimisticMessage={() => undefined}
+      selectedThread={{ ...thread, source: "codex" }} skills={[]}
+      transcriptEntries={[{ id: "call", type: "activity", turn: { id: "turn", status: "completed" },
+        summary: "Exported report", details: [{ id: "export", kind: "command", status: "completed",
+          label: "Exported report", outputFiles: [file] }] }]}
+    />);
+    for (const role of ["region", "complementary"] as const) {
+      expect(within(screen.getByRole(role, { name: "Output files" })).getByText(file.name)).toBeVisible();
+    }
   });
 
   it.each([
@@ -535,6 +609,123 @@ describe("ThreadView", () => {
     inbox: { inInbox: true },
   });
 
+  function forkBackend(
+    kind: "codex" | "acp:grok" | "claude",
+    label: string,
+    scope: "any-turn" | "latest-turn" | null,
+  ): BackendSummary {
+    const backend = rewindBackend(kind, label, null);
+    return {
+      ...backend,
+      capabilities: {
+        ...backend.capabilities,
+        forkThread: true,
+        ...(scope ? { threadForkFromTurn: { scope } } : {}),
+      },
+    };
+  }
+
+  const forkTranscript: AppServerThreadEntry[] = [
+    { type: "message", id: "prompt-1", role: "user", text: "Add a retry budget.", turn: { id: "turn-1" } },
+    { type: "message", id: "reply-1", role: "assistant", text: "Added RetryBudget.", turn: { id: "turn-1" } },
+    { type: "message", id: "prompt-2", role: "user", text: "Persist it.", turn: { id: "turn-2" } },
+    { type: "message", id: "reply-2", role: "assistant", text: "Persisted the budget.", turn: { id: "turn-2" } },
+  ];
+
+  function renderForkView(
+    backend: BackendSummary,
+    onForkThread: NonNullable<ThreadViewProps["onForkThread"]>,
+    overrides: Partial<ThreadViewProps> = {},
+  ) {
+    return render(
+      <ThreadView
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[backend]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        loading={false}
+        loadingMore={false}
+        messageCount={4}
+        onForkThread={onForkThread}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+        selectedThread={rewindThread(backend.kind as "codex" | "acp:grok" | "claude")}
+        skills={[]}
+        transcriptEntries={forkTranscript}
+        {...overrides}
+      />,
+    );
+  }
+
+  function forkButtonOf(replyText: string): HTMLElement {
+    const reply = screen.getByText(replyText).closest(".transcript-message")!;
+    return within(reply as HTMLElement).getByRole("button", { name: /fork|forking|latest reply|wait for/i });
+  }
+
+  it("forks a Codex thread from an earlier reply at exactly that turn, then from the latest at the tip", async () => {
+    let finish!: (forked: boolean) => void;
+    const onForkThread = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    renderForkView(forkBackend("codex", "Codex", "any-turn"), onForkThread);
+
+    const earlier = forkButtonOf("Added RetryBudget.");
+    expect(earlier).toHaveAccessibleName("Fork from here");
+    expect(earlier).toHaveAttribute("data-tooltip", expect.stringContaining("keeps this reply and everything before it"));
+    fireEvent.click(earlier);
+    expect(onForkThread).toHaveBeenCalledTimes(1);
+    expect(onForkThread).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "codex-thread" }),
+      "local",
+      { lastTurnId: "turn-1" },
+    );
+    // While the owner creates the fork, the reply stays marked and the others wait and say so.
+    expect(forkButtonOf("Added RetryBudget.")).toHaveAttribute("aria-busy", "true");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAccessibleName("Wait for the current fork to finish");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(forkButtonOf("Persisted the budget."));
+    expect(onForkThread).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(true); });
+    expect(forkButtonOf("Added RetryBudget.")).not.toHaveAttribute("aria-busy");
+
+    onForkThread.mockImplementationOnce(async () => true);
+    await act(async () => { fireEvent.click(forkButtonOf("Persisted the budget.")); });
+    expect(onForkThread).toHaveBeenLastCalledWith(expect.objectContaining({ id: "codex-thread" }), "local", undefined);
+  });
+
+  it("forks into the source's worktree, as /fork does", async () => {
+    const onForkThread = vi.fn(async () => true);
+    renderForkView(forkBackend("claude", "Claude", "any-turn"), onForkThread, {
+      selectedThread: {
+        ...rewindThread("claude"),
+        linkedDirectories: [{ id: "wt", kind: "worktree", label: "app", path: "/repo/.worktrees/app" }],
+      },
+    });
+    await act(async () => { fireEvent.click(forkButtonOf("Added RetryBudget.")); });
+    expect(onForkThread).toHaveBeenCalledWith(expect.anything(), "same-worktree", { lastTurnId: "turn-1" });
+  });
+
+  it("dims earlier replies where the agent forks only at its tip, and every reply while a turn runs", async () => {
+    const onForkThread = vi.fn(async () => true);
+    const view = renderForkView(forkBackend("acp:grok", "Grok", "latest-turn"), onForkThread);
+    const earlier = forkButtonOf("Added RetryBudget.");
+    expect(earlier).toHaveAccessibleName("Grok can fork only from its latest reply");
+    expect(earlier).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(earlier);
+    expect(onForkThread).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(forkButtonOf("Persisted the budget.")); });
+    expect(onForkThread).toHaveBeenCalledWith(expect.anything(), "local", undefined);
+
+    view.unmount();
+    renderForkView(forkBackend("codex", "Codex", "any-turn"), onForkThread, { threadBusy: true });
+    for (const text of ["Added RetryBudget.", "Persisted the budget."]) {
+      expect(forkButtonOf(text)).toHaveAccessibleName("Wait for the active turn to finish before forking");
+    }
+  });
+
+  it("shows no Fork from here where the backend cannot fork", () => {
+    renderForkView(rewindBackend("codex", "Codex", null), vi.fn(async () => true));
+    expect(screen.queryByRole("button", { name: "Fork from here" })).not.toBeInTheDocument();
+  });
+
   it("rewinds a Codex thread from the prompt itself and restores its text", async () => {
     const rewindThreadApi = vi.fn(async () => ({
       backend: "codex" as const,
@@ -777,34 +968,6 @@ describe("ThreadView", () => {
     pressEscape();
     expect(confirm).not.toBeInTheDocument();
     expect(document.activeElement).toBe(rewind);
-  });
-
-  it("keeps the loaded Grok workflow budget dialog keyboard-contained and restores its opener", async () => {
-    const response = {
-      backend: "acp:grok" as const,
-      threadId: "acp:grok-thread",
-      policy: { defaultAgentBudget: 128, maxAgentBudget: 1024 },
-    };
-    let completeRead!: () => void;
-    const configureGrokWorkflowBudget = vi.fn(() => new Promise<typeof response>((resolve) => {
-      completeRead = () => resolve(response);
-    }));
-    renderGrokDialogThread({ configureGrokWorkflowBudget });
-    const budgets = screen.getByRole("button", { name: "Configure Grok workflow budgets" });
-    act(() => {
-      budgets.focus();
-      budgets.click();
-    });
-    const budgetDialog = screen.getByRole("dialog", { name: "Grok workflow budgets" });
-    expect(within(budgetDialog).getByRole("status")).toHaveTextContent("Loading workflow budgets...");
-    expect(configureGrokWorkflowBudget).toHaveBeenCalledWith({ backend: "acp:grok", threadId: response.threadId });
-    await act(async () => { completeRead(); });
-    expect(within(budgetDialog).getByRole("spinbutton", { name: /Default when omitted/ })).toHaveValue(128);
-    expect(budgetDialog.contains(document.activeElement)).toBe(true);
-    expect(tabEscapes(budgetDialog)).toEqual({ forward: [], backward: [] });
-    pressEscape();
-    expect(budgetDialog).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(budgets);
   });
 
   it("mounts the last turn's prompt before opening the header rewind on it", async () => {
@@ -1212,68 +1375,6 @@ describe("ThreadView", () => {
       .not.toBeInTheDocument();
   });
 
-  it("reads and updates distinct Grok workflow default and maximum budgets", async () => {
-    const configureGrokWorkflowBudget = vi
-      .fn()
-      .mockResolvedValueOnce({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        policy: { defaultAgentBudget: 128, maxAgentBudget: 1024 },
-      })
-      .mockResolvedValueOnce({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        policy: { defaultAgentBudget: 64, maxAgentBudget: 256 },
-      });
-    render(
-      <ThreadView
-        addOptimisticUserMessage={(_text) => "optimistic-1"}
-        backends={[]}
-        clearPendingRequest={() => undefined}
-        composerDisabled={false}
-        desktopApi={{ configureGrokWorkflowBudget }}
-        loading={false}
-        loadingMore={false}
-        messageCount={0}
-        onLoadOlder={async () => undefined}
-        removeOptimisticMessage={(_id) => undefined}
-        selectedThread={{
-          id: "grok-thread",
-          title: "Breakfast",
-          titleSource: "explicit",
-          source: "acp:grok",
-          executionMode: "default",
-          linkedDirectories: [],
-          inbox: { inInbox: true },
-        }}
-        skills={[]}
-        transcriptEntries={[]}
-      />,
-    );
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Configure Grok workflow budgets" }),
-    );
-    const defaultInput = await screen.findByRole("spinbutton", {
-      name: /Default when omitted/,
-    });
-    const maximumInput = screen.getByRole("spinbutton", {
-      name: /Enforced maximum/,
-    });
-    fireEvent.change(defaultInput, { target: { value: "64" } });
-    fireEvent.change(maximumInput, { target: { value: "256" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save budgets" }));
-
-    await waitFor(() => {
-      expect(configureGrokWorkflowBudget).toHaveBeenLastCalledWith({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        defaultAgentBudget: 64,
-        maxAgentBudget: 256,
-      });
-    });
-  });
-
   it("shows draggable empty thread chrome with messaging status", async () => {
     const statuses = [
       {
@@ -1552,9 +1653,9 @@ describe("ThreadView", () => {
     expect(document.querySelector(".thread-header__title")).toBeNull();
     expect(document.querySelector(".thread-header__summary")).toBeNull();
     expect(screen.getAllByText("OpenAI").length).toBeGreaterThan(0);
-    // Thread info stays focused on thread metadata; directories have their
-    // own Linked Projects tab.
-    fireEvent.click(screen.getByRole("tab", { name: "Thread info" }));
+    // Details opens on its Thread view: where the thread runs, its folders,
+    // and the Agent section.
+    fireEvent.click(screen.getByRole("tab", { name: /^Details/ }));
 
     expect(
       screen.getByText("The desktop client now reads the full transcript.")
@@ -1563,7 +1664,8 @@ describe("ThreadView", () => {
     expect(screen.queryByRole("link", { name: "desktop docs" })).not.toBeInTheDocument();
     expect(screen.getByText("Explored 2 files")).toBeInTheDocument();
     expect(screen.getByText("$frontend-design")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "Execution context" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 3, name: "Agent" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Execution context" })).toBeInTheDocument();
     // Backend availability + account + rate limits live under their own tab.
     expect(screen.getByRole("tab", { name: "AI provider info" })).toBeInTheDocument();
     expect(screen.getByLabelText("Reply")).toBeEnabled();
@@ -1757,15 +1859,18 @@ describe("ThreadView", () => {
 
     const { container } = render(<Harness />);
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(40);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(40);
 
-    const transcriptList = screen.getByRole("list");
+    // The rail's Details rows are lists too; the transcript is the unnamed one.
+    const transcriptList = screen.getAllByRole("list")
+      .find((list) => list.classList.contains("transcript-list__items"))!;
     transcriptList.scrollTop = 120;
     await act(async () => {
       fireEvent.scroll(transcriptList);
     });
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(90);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(90);
+    expect(container.querySelectorAll(".transcript-message").length).toBeLessThan(40);
     expect(loadOlder).not.toHaveBeenCalled();
   });
 
@@ -1815,7 +1920,7 @@ describe("ThreadView", () => {
       />,
     );
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(40);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(40);
 
     fireEvent.click(
       screen.getByRole("button", {
@@ -1824,12 +1929,98 @@ describe("ThreadView", () => {
     );
 
     await waitFor(() => {
-      expect(container.querySelectorAll(".transcript-message")).toHaveLength(95);
+      expect(transcriptWindowIn(container)?.rows).toHaveLength(95);
     });
-    expect(screen.getByText("Exact hidden target")).toBeInTheDocument();
+    expect(await screen.findByText("Exact hidden target")).toBeInTheDocument();
     await waitFor(() => {
       expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
     });
+  });
+
+  it("detaches transcript bottom-glue when jumping to a turn timestamp while content grows", async () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const targetTime = 1_800_000_000_000;
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "turn-target-msg",
+        role: "assistant",
+        text: "Earlier turn target",
+        turn: {
+          id: "turn-target",
+          status: "completed",
+          completedAt: targetTime,
+        },
+      },
+      {
+        type: "message",
+        id: "turn-latest-msg",
+        role: "assistant",
+        text: "Latest turn reply",
+        turn: {
+          id: "turn-latest",
+          status: "completed",
+          completedAt: targetTime + 1_000,
+        },
+      },
+    ];
+    const selectedThread = buildTimestampTargetThread(
+      "thread-turn-jump-glue",
+      "Turn timestamp glue target",
+    );
+
+    const { container } = render(
+      <ThreadView
+        activeContextTab="pricing"
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        contextRailPinned
+        desktopApi={{}}
+        loading={false}
+        loadingMore={false}
+        messageCount={entries.length}
+        onLoadOlder={async () => undefined}
+        pricing={{
+          lines: [buildTimestampPricingLine({
+            createdAt: targetTime,
+            threadId: selectedThread.id,
+            turnId: "turn-target",
+          })],
+          summaries: [],
+        }}
+        removeOptimisticMessage={(_id) => undefined}
+        selectedThread={selectedThread}
+        skills={[]}
+        threadPricingSummaryEnabled
+        transcriptEntries={entries}
+      />,
+    );
+
+    const list = container.querySelector<HTMLElement>(".transcript-list__items")!;
+    Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    vi.mocked(Element.prototype.scrollIntoView).mockImplementation(() => {
+      scrollHeight = 860;
+      list.scrollTop = 52;
+      fireEvent.scroll(list);
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Scroll the transcript to this turn/,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+    });
+    expect(list.scrollTop).toBe(52);
   });
 
   it("loads older server pages to reach a pricing timestamp target", async () => {
@@ -1993,7 +2184,8 @@ describe("ThreadView", () => {
     await waitFor(() => {
       expect(screen.getByText("1 of 1")).toBeInTheDocument();
     });
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(95);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(95);
+    expect(await screen.findByText("old hidden needle")).toBeInTheDocument();
     expect(loadOlder).not.toHaveBeenCalled();
   });
 
@@ -2038,7 +2230,7 @@ describe("ThreadView", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Find in thread" }), {
       target: { value: "needle" },
     });
-    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
 
     rerender(
       <ThreadView
@@ -2211,7 +2403,7 @@ describe("ThreadView", () => {
 
     const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
     expect(toggle.closest(".composer__application-actions")).not.toBeNull();
-    expect(document.querySelector(".thread-header")?.querySelector('[aria-label="Open integrated terminal"]')).toBeNull();
+    expect(document.querySelector(".thread-header")?.querySelector(".composer__terminal-toggle")).toBeNull();
     expect(toggle).not.toHaveAttribute("aria-disabled");
     fireEvent.click(toggle);
 
@@ -2446,7 +2638,7 @@ describe("ThreadView", () => {
 
     const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
     expect(toggle.closest(".composer__application-actions")).not.toBeNull();
-    expect(document.querySelector(".thread-header")?.querySelector('[aria-label="Open integrated terminal"]')).toBeNull();
+    expect(document.querySelector(".thread-header")?.querySelector(".composer__terminal-toggle")).toBeNull();
     expect(toggle).not.toHaveAttribute("aria-disabled");
     fireEvent.click(toggle);
 
@@ -2460,10 +2652,8 @@ describe("ThreadView", () => {
     expect(pane).toHaveAttribute("data-remote-label", "Peer Mac");
   });
 
-  // Regression: terminal state used to live in ThreadView's useState, so every
-  // unmount (search view, or a refresh that flips `threadDetailPending`) left
-  // the PTY running in main with nothing in the UI pointing at it. Main is the
-  // owner now, so a freshly mounted ThreadView must rediscover live sessions.
+  // The window's terminal controller discovers live sessions from their owner
+  // and shows the selected thread's open panel as soon as its slot mounts.
   it("restores a running terminal reported by the main process without a click", async () => {
     const selectedThread: NavigationThreadSummary = {
       id: "thread-detached",
@@ -2566,7 +2756,7 @@ describe("ThreadView", () => {
       name: "Show running integrated terminal",
     });
     expect(toggle).toHaveClass("is-running");
-    expect(screen.getByLabelText("Integrated terminal")).not.toBeVisible();
+    expect(await screen.findByLabelText("Integrated terminal")).not.toBeVisible();
   });
 
   it("opens the integrated terminal in the local handoff directory when projectKey is stale", async () => {
@@ -2892,7 +3082,7 @@ describe("ThreadView", () => {
       "thread-view__launchpad-composer",
     );
     expect(screen.getByRole("tab", { name: "AI provider info" })).toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "Edits" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /^Details/ })).not.toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByLabelText(/Telegram: Enabled/)).toBeInTheDocument();
     });
@@ -2906,7 +3096,7 @@ describe("ThreadView", () => {
     })).toHaveTextContent("#Bob's Best Thread 3000");
   });
 
-  it("offers both PwrSuite apps and Sandboxer on a local launchpad, whichever is connected", async () => {
+  it("offers both PwrSuite apps and Boat on a local launchpad, whichever is connected", async () => {
     // Only PwrGit rendered here once PwrSnap's card moved into MCP access,
     // so a connected PwrGit read as having replaced PwrSnap for good.
     const selectedDirectory = {
@@ -2941,17 +3131,16 @@ describe("ThreadView", () => {
         desktopApi={{
           listMcpConnections: async () => ({
             connections: [{
-              id: SANDBOXER_MCP_CONNECTION_ID,
-              displayName: "Sandboxer",
-              kind: "sandboxer" as const,
-              authMode: "local_cli" as const,
-              serverUrl: "sandboxer:compute",
+              id: BOAT_MCP_CONNECTION_ID,
+              displayName: "Boat",
+              kind: "boat" as const,
+              authMode: "api_key" as const,
+              serverUrl: "https://boat.dev/api/v1",
               enabled: true,
               selectForNewThreads: false,
               toolApproval: "prompt" as const,
               configured: true,
               state: "ready" as const,
-              sandboxerCliState: "signed_in" as const,
               createdAt: 0,
               updatedAt: 0,
             }],
@@ -2989,11 +3178,11 @@ describe("ThreadView", () => {
       await screen.findByRole("button", { name: "Get PwrSnap" }),
     ).toBeInTheDocument();
     fireEvent.click(
-      await screen.findByRole("switch", { name: "Use Sandboxer in this thread" }),
+      await screen.findByRole("switch", { name: "Use Boat in this thread" }),
     );
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith("directory:/repo", {
-        mcpConnectionIds: [SANDBOXER_MCP_CONNECTION_ID],
+        mcpConnectionIds: [BOAT_MCP_CONNECTION_ID],
       });
     });
   });
@@ -3058,9 +3247,9 @@ describe("ThreadView", () => {
     expect(
       screen.queryByRole("button", { name: "Connect to PwrSnap" }),
     ).not.toBeInTheDocument();
-    // The owner's Sandboxer CLI is invisible here, so nothing is read.
+    // The owner's Boat connection is invisible here, so nothing is read.
     expect(listMcpConnections).not.toHaveBeenCalled();
-    expect(screen.queryByLabelText("Sandboxer connection")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Boat connection")).not.toBeInTheDocument();
   });
 
   it("shows environment setup details from config even when the deprecated setup flag is false", async () => {
@@ -3234,6 +3423,42 @@ describe("ThreadView", () => {
     expect(screen.queryByLabelText("Env setup running")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Env setup failed")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Env setup output")).not.toBeInTheDocument();
+  });
+
+  it.each([undefined, "trusted-owner"])("ignores setup progress from another owner with the same thread key (%s)", (ownerId) => {
+    let setupProgress: Parameters<NonNullable<DesktopApi["onCodexEnvironmentSetupProgress"]>>[0] = () => undefined;
+    const ownerTarget = ownerId ? { scope: "remote" as const, instanceId: ownerId } : undefined;
+    render(
+      <ThreadView
+        addOptimisticUserMessage={() => "optimistic-1"}
+        backends={[]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        desktopApi={{ onCodexEnvironmentSetupProgress: (callback) => { setupProgress = callback; return () => undefined; } }}
+        loading={false}
+        loadingMore={false}
+        messageCount={0}
+        selectedThread={{
+          ...buildTimestampTargetThread("shared", "Thread"),
+          ...(ownerTarget ? { federation: {
+            instanceLabel: "Trusted owner",
+            ref: { backend: "codex" as const, threadId: "shared", target: ownerTarget },
+          } } : {}),
+        }}
+        skills={[]}
+        transcriptEntries={[]}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={() => undefined}
+      />,
+    );
+    const event = {
+      directoryKey: "thread:codex:shared", environmentId: "env", environmentName: "Fixture environment",
+      command: "untrusted setup", at: 1, phase: "started" as const,
+    };
+    act(() => setupProgress({ ...event, federationTarget: { scope: "remote", instanceId: "outpost" } }));
+    expect(screen.queryByLabelText("Env setup running")).not.toBeInTheDocument();
+    act(() => setupProgress({ ...event, federationTarget: ownerTarget }));
+    expect(screen.getByLabelText("Env setup running")).toBeInTheDocument();
   });
 
   it("dismisses a failed environment selection and retries it through the picker's call", async () => {
@@ -3560,6 +3785,82 @@ describe("ThreadView", () => {
     expect(screen.getByRole("button", { name: "Start thread" })).toBeInTheDocument();
   });
 
+  it("lets a new thread's Where panel edit its workspace's environments", async () => {
+    const selectedDirectory = {
+      key: "directory:/Users/fixture-user/github/PwrAgnt",
+      kind: "directory",
+      label: "PwrAgnt",
+      path: "/Users/fixture-user/github/PwrAgnt",
+      threadKeys: [],
+      needsAttentionCount: 0,
+    } satisfies NavigationDirectorySummary;
+    const onEditEnvironments = vi.fn();
+
+    render(
+      <ThreadView
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[
+          {
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/start", "turn/start"],
+            capabilities: {
+              listThreads: true,
+              createThread: true,
+              resumeThread: true,
+              renameThread: false,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: false,
+              steerTurn: false,
+              transcriptPagination: true,
+              toolUse: false,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [{ mode: "default", label: "Default Access", available: true, isDefault: true }],
+          },
+        ]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        loading={false}
+        loadingMore={false}
+        messageCount={0}
+        selectedDirectory={selectedDirectory}
+        selectedLaunchpad={{
+          backend: "codex",
+          createdAt: 1000,
+          directoryKey: selectedDirectory.key,
+          directoryKind: selectedDirectory.kind,
+          directoryLabel: selectedDirectory.label,
+          directoryPath: selectedDirectory.path,
+          executionMode: "default",
+          prompt: "",
+          updatedAt: 1000,
+          workMode: "local",
+          codexEnvironmentOptions: [{
+            id: "environment",
+            name: "PwrAgnt",
+            sourcePath: "/Users/fixture-user/github/PwrAgnt/.codex/environments/environment.toml",
+            actions: [],
+          }],
+        }}
+        skills={[]}
+        transcriptEntries={[]}
+        onEditEnvironments={onEditEnvironments}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+      />
+    );
+
+    const workspaceBar = screen.getByRole("group", { name: "New thread workspace" });
+    fireEvent.click(within(workspaceBar).getByRole("button", { name: /^Environment(?::|$)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit environments…" }));
+
+    expect(onEditEnvironments).toHaveBeenCalledWith("/Users/fixture-user/github/PwrAgnt");
+  });
+
   it("names a sub-thread launchpad's parent beside the input, until it is detached", async () => {
     const selectedDirectory = {
       key: "subthread:codex:thread-parent:new-worktree",
@@ -3625,7 +3926,9 @@ describe("ThreadView", () => {
     expect(screen.getByRole("button", { name: "Start sub-thread" })).toBeInTheDocument();
     const input = screen.getByRole("textbox", { name: "New thread" });
     expect(input).toHaveAttribute("data-placeholder", "Start a sub-thread of Issue 193 Markdown attachments");
-    expect(screen.getAllByText("main").length).toBeGreaterThan(0);
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute("data-value", "worktree");
+    expect(screen.getByRole("button", { name: "New worktree" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
     expect(screen.queryByText("Not a Git repo")).not.toBeInTheDocument();
 
     fireEvent.click(within(source).getByRole("button", { name: "Open Issue 193 Markdown attachments" }));
@@ -3644,8 +3947,9 @@ describe("ThreadView", () => {
       .toHaveAttribute("data-placeholder", "Start a new thread in PwrAgnt");
     // Detach keeps the settings. With no git status probed yet, the parent
     // link was what offered a new worktree; the launchpad still is one.
-    expect(screen.getAllByText("New worktree").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("main").length).toBeGreaterThan(0);
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute("data-value", "worktree");
+    expect(screen.getByRole("button", { name: "New worktree" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "New thread" })).toHaveFocus());
   });
 
@@ -3692,7 +3996,7 @@ describe("ThreadView", () => {
       />
     );
 
-    expect(screen.getByText("Same worktree")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Same worktree" })).toBeDisabled();
     expect(screen.getByRole("heading", { name: "New sub-thread" })).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Sub-thread source" }))
       .toHaveTextContent("Issue 193 Markdown attachments");
@@ -3814,11 +4118,13 @@ describe("ThreadView", () => {
     const composerTextbox = screen.getByRole("textbox", { name: "New thread" });
     const composer = composerTextbox.closest(".composer");
     expect(composer).not.toBeNull();
-    expect(
-      await within(composer as HTMLElement).findByText(
-        "ACP agent authentication required",
-      ),
-    ).toHaveClass("composer__meta--error");
+    const reason = await within(composer as HTMLElement).findByText(
+      "ACP agent authentication required",
+    );
+    expect(reason.closest(".composer__band")).not.toBeNull();
+    expect(reason.closest(".composer__queued--unavailable")).toHaveClass(
+      "composer__queued--failed",
+    );
     expect(composerTextbox).toHaveAttribute(
       "contenteditable",
       "true",
@@ -3931,7 +4237,8 @@ describe("ThreadView", () => {
     expect(threadRail.parentElement).toHaveClass("thread-view__layout");
     expect(threadRail.parentElement?.parentElement).toHaveClass("thread-view");
 
-    expect(screen.getByText("Recorded working directory is not linked to a project.")).toBeInTheDocument();
+    // Details › Folders & git says so beside the folder, without claiming it is gone.
+    expect(screen.getByText("not linked")).toBeInTheDocument();
     expect(screen.getByText("catalog-portal")).toBeInTheDocument();
 
     fireEvent.click(
@@ -3946,11 +4253,13 @@ describe("ThreadView", () => {
   // `strict-mode` is the dev build's own shape: StrictMode re-runs a freshly
   // mounted composer's effects, which rebuilt the editor that focus had just
   // been handed to.
-  it.each(["composer", "strict-mode", "elsewhere", "moved-after-handoff", "visit-later"])("hands off environment setup without losing or stealing focus (%s)", async (focus) => {
+  it.each(["composer", "claude", "strict-mode", "elsewhere", "moved-after-handoff", "visit-later"])("hands off environment setup without losing or stealing focus (%s)", async (focus) => {
+    const backend = focus === "claude" ? "claude" : "codex";
+    const checkSession = vi.fn().mockResolvedValue(false);
     const { result } = renderHook(useComposerDraftStore);
     const draftStore = result.current;
     const launchpad: NavigationLaunchpadDraft = {
-      backend: "codex", directoryKey: "directory:/repo", directoryKind: "directory",
+      backend, directoryKey: "directory:/repo", directoryKind: "directory",
       directoryLabel: "Example", directoryPath: "/repo", executionMode: "default",
       prompt: "First message", workMode: "worktree", createdAt: 1, updatedAt: 1,
       codexEnvironmentId: "example-env",
@@ -3961,9 +4270,10 @@ describe("ThreadView", () => {
     };
     const composerScopeKey = "launchpad:starting:1:directory:/repo";
     const props: Omit<ThreadViewProps, "terminals"> = {
+      desktopApi: { isClaudeResumeSessionMissing: checkSession },
       addOptimisticUserMessage: () => "optimistic-1",
       backends: [{
-        kind: "codex", label: "Codex", available: true,
+        kind: backend, label: backend === "claude" ? "Claude" : "Codex", available: true,
         methods: ["thread/start", "turn/start"],
         capabilities: {
           listThreads: true, createThread: true, resumeThread: true, renameThread: false,
@@ -4013,6 +4323,7 @@ describe("ThreadView", () => {
     if (focus === "elsewhere") act(() => otherInput.focus());
 
     const thread = buildTimestampTargetThread("created-thread", "First message");
+    thread.source = backend;
     act(() => handoffLaunchpadComposer(draftStore, composerScopeKey, thread));
     if (focus === "moved-after-handoff") act(() => otherInput.focus());
     if (focus === "visit-later") {
@@ -4035,13 +4346,20 @@ describe("ThreadView", () => {
     // through another thread mounts a fresh one, as any other switch does.
     if (focus === "visit-later") expect(reply).not.toBe(input);
     else expect(reply).toBe(input);
-    if (focus === "composer" || focus === "strict-mode") {
+    if (focus === "composer" || focus === "strict-mode" || focus === "claude") {
       await waitFor(() => expect(reply).toHaveFocus());
       expect(reply.selectionStart).toBe(6);
       expect(window.getSelection()?.anchorNode?.textContent).toBe("Still typing");
       expect(window.getSelection()?.anchorOffset).toBe(6);
       fireEvent.change(document.activeElement!, { target: { value: "Still typing after setup" } });
       expect(reply).toHaveValue("Still typing after setup");
+      expect(checkSession).not.toHaveBeenCalled();
+      if (focus === "claude") {
+        const selected = { selectedLaunchpad: undefined, pendingLaunchpadCreation: undefined };
+        view.rerender(element({ ...selected, selectedThread: buildTimestampTargetThread("other", "Other") }));
+        await act(async () => view.rerender(element({ ...selected, selectedThread: thread })));
+        expect(checkSession).toHaveBeenCalledWith({ threadId: thread.id });
+      }
     } else if (focus === "visit-later") {
       expect(reply).not.toHaveFocus();
     } else {
@@ -4316,7 +4634,7 @@ describe("ThreadView", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Expand transcript image 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand transcript image 1" }));
 
     const dialog = screen.getByRole("dialog", { name: "Expanded image" });
     expect(dialog).toBeInTheDocument();
@@ -5512,6 +5830,137 @@ describe("ThreadView", () => {
     expect(screen.getByText("MCP codex_apps ready")).toBeInTheDocument();
   });
 
+  it.each([
+    {
+      label: "failed MCP startup status",
+      notification: {
+        method: "mcpServer/startupStatus/updated",
+        params: {
+          name: "codex_apps",
+          status: "failed",
+          error: "Unauthorized",
+        },
+      } as AppServerNotification,
+    },
+    {
+      label: "agent message mentioning codex mcp login",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-2",
+          item: {
+            type: "agentMessage",
+            text: "Run `codex mcp login codex_apps` first.",
+          },
+        },
+      } as AppServerNotification,
+    },
+  ])("does not auto-open the Codex MCPs drawer on $label", async ({ notification }) => {
+    const selectedThread = {
+      id: "thread-2",
+      title: "Browser task",
+      titleSource: "explicit" as const,
+      source: "codex" as const,
+      updatedAt: Date.now(),
+      linkedDirectories: [],
+      inbox: {
+        inInbox: false,
+      },
+    };
+    let agentEventHandler: ((event: AgentEvent) => void) | undefined;
+    const listThreadMcpServers = vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "thread-2",
+      detail: "toolsAndAuthOnly" as const,
+      servers: [
+        {
+          name: "codex_apps",
+          environmentId: null,
+          authStatus: "notLoggedIn" as const,
+          tools: [],
+        },
+      ],
+    }));
+
+    render(
+      <ThreadView
+        activeTurnId="turn-1"
+        activeTurnStartedAt={Date.now()}
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[
+          {
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/list", "thread/read", "turn/start", "skills/list"],
+            capabilities: {
+              listThreads: true,
+              createThread: false,
+              resumeThread: true,
+              renameThread: false,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: false,
+              steerTurn: false,
+              transcriptPagination: false,
+              toolUse: true,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [
+              {
+                mode: "default",
+                label: "Default Access",
+                available: true,
+                isDefault: true,
+              },
+            ],
+          },
+        ]}
+        composerDisabled={false}
+        desktopApi={{
+          listThreadMcpServers,
+          onAgentEvent: (callback) => {
+            agentEventHandler = callback as typeof agentEventHandler;
+            return () => undefined;
+          },
+          startTurn: async () => ({
+            backend: "codex",
+            threadId: "thread-2",
+            turnId: "turn-1",
+          }),
+        }}
+        loading={false}
+        loadingMore={false}
+        messageCount={1}
+        selectedThread={selectedThread}
+        skills={[]}
+        transcriptEntries={[
+          {
+            type: "message",
+            id: "message-1",
+            role: "user",
+            text: "Check Jira.",
+          },
+        ]}
+        clearPendingRequest={() => undefined}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+      />
+    );
+
+    await act(async () => {
+      agentEventHandler?.({
+        backend: "codex",
+        notification,
+      });
+      await Promise.resolve();
+    });
+
+    expect(listThreadMcpServers).not.toHaveBeenCalled();
+    expect(screen.queryByRole("complementary", { name: /Codex MCPs/ })).not.toBeInTheDocument();
+  });
+
   it("renders live diff activity from turn/diff/updated and clears it once replay catches up", async () => {
     const selectedThread = {
       id: "thread-2",
@@ -5634,7 +6083,13 @@ describe("ThreadView", () => {
     expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByText("ignored.ts")).not.toBeInTheDocument();
 
     rerender(
@@ -5842,7 +6297,13 @@ describe("ThreadView", () => {
       screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }),
     );
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(getThreadFileDiff).not.toHaveBeenCalled();
     expect(
       screen.getByRole("complementary", { name: /Edited 1 file, \+1, -2/ }),
@@ -6630,14 +7091,15 @@ describe("ThreadView", () => {
   });
 
   it.each([
-    { label: "Allow", persist: undefined },
-    { label: "Allow this conversation", persist: "session" },
-    { label: "Always allow", persist: "always" },
-  ])("submits $label MCP interactions through the server request bridge", async ({ label, persist }) => {
+    { label: "Allow", persist: undefined, turnId: null },
+    { label: "Allow", persist: undefined, turnId: "turn-1" },
+    { label: "Allow this conversation", persist: "session", turnId: "turn-1" },
+    { label: "Always allow", persist: "always", turnId: "turn-1" },
+  ])("submits $label MCP interactions through the server request bridge (turn $turnId)", async ({ label, persist, turnId }) => {
     let currentPendingMcpInteraction: PendingMcpInteractionState | undefined = {
       method: "mcpServer/elicitation/request",
       threadId: "thread-2",
-      turnId: "turn-1",
+      turnId,
       requestId: "mcp-request-1",
       serverName: "playwright",
       message: "Allow the playwright MCP server to run tool \"browser_tabs\"?",
@@ -6838,7 +7300,7 @@ describe("ThreadView", () => {
       expect(submitServerRequest).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "thread-2",
-        turnId: "turn-1",
+        turnId: turnId ?? undefined,
         requestId: "mcp-request-1",
         response: {
           action: "accept",
@@ -6853,7 +7315,7 @@ describe("ThreadView", () => {
         screen.queryByRole("group", { name: "Pending MCP interaction" })
       ).not.toBeInTheDocument();
     });
-    expect(clearPendingRequest).toHaveBeenCalledWith("mcp-request-1", "Thinking");
+    expect(clearPendingRequest).toHaveBeenCalledWith("mcp-request-1", turnId ? "Thinking" : undefined);
   });
 
   it("clears a stale approval card when assistant output resumes", async () => {

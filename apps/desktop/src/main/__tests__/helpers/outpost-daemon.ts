@@ -1,10 +1,12 @@
 import { buildOwnerFixture } from "./built-owner-fixture";
+import { createOwnerEventLog } from "./owner-event-log";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import {
   FEDERATION_PROTOCOL_VERSION,
@@ -43,12 +45,7 @@ export type OutpostDaemon = OutpostViewer & {
   enrollViewer(capabilities: FederationCapability[]): Promise<OutpostViewer>;
 };
 
-/**
- * Starts the standalone Outpost on the fake Codex fixture
- * and enrolls one viewer through a real invite, Noise handshake and RPC
- * endpoint, the way a desktop viewer connects.
- */
-export async function startOutpostDaemon(options: {
+type OutpostDaemonOptions = {
   workspaceKind?: "direct" | "symlink";
   capabilities?: FederationCapability[];
   profileRoot?: string;
@@ -56,14 +53,38 @@ export async function startOutpostDaemon(options: {
   hostKind?: "desktop" | "headless";
   fixturePreload?: string;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
   waitForCodexCommand?: boolean;
   /** Releases caller-owned startup barriers before waiting for the daemon to exit. */
   beforeFailedStartupClose?: () => Promise<void>;
-} = {}): Promise<OutpostDaemon> {
+};
+
+/**
+ * Start the standalone Outpost on the fake Codex fixture and enroll a viewer
+ * through a real invite, Noise handshake and RPC endpoint. The caller's test
+ * runner owns the startup and daemon until its teardown finishes.
+ */
+export function createOutpostDaemonStarter(onFinished: (cleanup: () => Promise<void>) => void) {
+  return (options: OutpostDaemonOptions = {}): Promise<OutpostDaemon> => {
+    const owner = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, owner.signal]) : owner.signal;
+    onFinished(async () => {
+      owner.abort();
+      const daemon = await starting.catch(() => undefined);
+      await daemon?.close();
+    });
+    const starting = spawnOutpostDaemon({ ...options, signal });
+    return starting;
+  };
+}
+
+async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: AbortSignal }): Promise<OutpostDaemon> {
+  const { signal } = options;
+  signal.throwIfAborted();
   // The outpost listens on $PWRAGENT_HOME/profiles/t/state/headless/rpc.sock
   // and refuses a socket path over 100 bytes (the Unix sun_path limit). A
   // root inside the checkout makes that depend on where the checkout lives,
-  // and Sandboxer's ~/pwragent/wt/<sha> worktrees overflow it. /tmp keeps
+  // and remote worktree paths like ~/pwragent/wt/<sha> overflow it. /tmp keeps
   // the path short everywhere; os.tmpdir() does not on macOS, where it
   // resolves to a long /private/var/folders/... path. Canonicalize the short
   // root so every fixture path uses the outpost's realpath identity (on
@@ -78,10 +99,20 @@ export async function startOutpostDaemon(options: {
   const workspaceInput = options.workspaceKind === "symlink" ? path.join(root, "alias") : workspace;
   if (options.workspaceKind === "symlink") symlinkSync(workspace, workspaceInput, "dir");
   writeOutpostGatewayConfig(root);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...options.env, PWRAGENT_HOME: root, PWRAGENT_PROFILE: "t", PWRAGENT_TEST_DATA: data, CLAUDE_CONFIG_DIR: path.join(root, "claude") };
+  // The owner's -ilc probe still captures an environment. Its shell runs the
+  // probe against the fixture's inherited PATH without sourcing login files.
+  const shell = path.join(root, "fixture-login-shell");
+  writeFileSync(shell, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+  const env: NodeJS.ProcessEnv = { ...process.env, SHELL: shell, ...options.env, PWRAGENT_HOME: root, PWRAGENT_PROFILE: "t", PWRAGENT_TEST_DATA: data, CLAUDE_CONFIG_DIR: path.join(root, "claude") };
   const packageRoot = options.packageRoot ?? path.join(root, "owner-package");
-  const guard = options.fixturePreload ?? (options.packageRoot ? undefined : await buildOwnerFixture(packageRoot, options.hostKind));
-  if (guard) env.NODE_OPTIONS = `--require=${JSON.stringify(guard)}`;
+  try {
+    const guard = options.fixturePreload ?? (options.packageRoot ? undefined : await buildOwnerFixture(packageRoot, options.hostKind));
+    signal.throwIfAborted();
+    if (guard) env.NODE_OPTIONS = `--require=${JSON.stringify(guard)}`;
+  } catch (error) {
+    if (!options.profileRoot) rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
   const cli = path.join(packageRoot, "bin/pwragent.js");
   const daemon = spawn(process.execPath, [cli, "serve", "--workspace", workspaceInput, "--codex-home", home,
     "--codex-bin", path.join(OUTPOST_PACKAGE_ROOT, "test/fixtures/codex.js")], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -89,36 +120,60 @@ export async function startOutpostDaemon(options: {
   let errors = "";
   daemon.stdout.on("data", (chunk) => { output += String(chunk); });
   daemon.stderr.on("data", (chunk) => { errors += String(chunk); });
-  const exited = new Promise<void>((resolve) => daemon.once("exit", () => resolve()));
+  const ready = Promise.withResolvers<void>();
+  const lines = createInterface({ input: daemon.stdout });
+  lines.on("line", (line) => {
+    if (!line.startsWith("{")) return;
+    try {
+      if (JSON.parse(line)?.ready === true) ready.resolve();
+    } catch {
+      // The daemon also writes human-readable diagnostics.
+    }
+  });
+  daemon.on("error", ready.reject);
+  const exited = new Promise<void>((resolve) => daemon.once("close", (code, exitSignal) => {
+    ready.reject(new Error(`Outpost startup failed (${code ?? exitSignal}): ${errors} ${output.slice(-3000)}`));
+    resolve();
+  }));
   const connections = new Set<Awaited<ReturnType<typeof connectFederationClient>>>();
-  const close = async () => {
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
     for (const connection of connections) connection.close();
     connections.clear();
     daemon.kill("SIGTERM");
     await exited;
     if (!options.profileRoot) rmSync(root, { recursive: true, force: true });
+  })();
+  const runCli = async (command: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const request = promisify(execFile)(process.execPath, [cli, command], { env, signal });
+    const closed = new Promise<void>((resolve) => request.child.once("close", () => resolve()));
+    try { return await request; }
+    finally { await closed; }
   };
   // Grants belong to an enrolled viewer. Independent viewers share one owner.
-  const enrollViewer = async (capabilities: FederationCapability[]): Promise<OutpostViewer> => {
+  const enrollViewer = async (capabilities: FederationCapability[], signal?: AbortSignal): Promise<OutpostViewer> => {
     // The gateway binds the port it advertises (configured as 0 above), so
     // no port is ever chosen here and released for the daemon to take.
-    const issued = await promisify(execFile)(process.execPath, [cli, "federation-invite"], { env });
+    const issued = await runCli("federation-invite", signal);
+    signal?.throwIfAborted();
     const invite = decodeFederationInvite(JSON.parse(issued.stdout).invite);
+    const gateway = new URL(invite.gatewayUrl);
     const identity = generateFederationIdentityKeyPair();
     const viewerId = randomUUID();
-    const events: AgentEvent[] = [];
-    const eventWaiters = new Set<(event: AgentEvent) => void>();
+    const eventLog = createOwnerEventLog();
     let rpc: FederationRpcEndpoint;
     const connected = await connectFederationClient({ url: invite.gatewayUrl, mode: "enroll", ...identity,
       peerInstanceId: viewerId, role: "client", inviteToken: invite.token,
       gatewayInstanceId: invite.gatewayInstanceId, gatewayPublicKeyPem: invite.gatewayPublicKeyPem,
       gatewayNoisePublicKey: Buffer.from(invite.gatewayNoisePublicKey!, "base64"), noiseStatic: generateNoiseStaticKeyPair(),
       capabilities, deferReceiving: true,
+      // This fixture advertises a loopback ws:// endpoint. Owning its TCP
+      // socket makes a stalled upgrade or handshake cancellable as well.
+      createSocket: signal && (() => createConnection({ host: gateway.hostname, port: Number(gateway.port), signal })),
       onEnvelope: (envelope) => {
         if (envelope.kind === "notification" && envelope.method === "backend.event") {
-          const event = envelope.params as AgentEvent;
-          events.push(event);
-          for (const waiter of eventWaiters) waiter(event);
+          eventLog.append(envelope.params as AgentEvent);
           return;
         }
         rpc.receiveEnvelope(envelope);
@@ -129,46 +184,35 @@ export async function startOutpostDaemon(options: {
       sendEnvelope: (envelope) => connected.sendEnvelope(envelope), defaultTimeoutMs: 3000 });
     connected.startReceiving();
     return {
-      client: new FederationRemoteBackendClient(rpc), rpc, events, viewerId, ownerInstanceId: invite.gatewayInstanceId,
+      client: new FederationRemoteBackendClient(rpc), rpc, events: eventLog.events, viewerId, ownerInstanceId: invite.gatewayInstanceId,
       close: async () => { connected.close(); connections.delete(connected); },
-      waitForEvent: (method, matches, signal) => {
-        if (signal?.aborted) return Promise.reject(signal.reason);
-        const found = events.find(event => event.notification.method === method && matches(event));
-        if (found) return Promise.resolve(found);
-        return new Promise((resolve, reject) => {
-          const waiter = (event: AgentEvent) => {
-            if (event.notification.method !== method || !matches(event)) return;
-            eventWaiters.delete(waiter);
-            abort?.[Symbol.dispose]();
-            resolve(event);
-          };
-          const abort = signal && addAbortListener(signal, () => {
-            eventWaiters.delete(waiter);
-            reject(signal.reason);
-          });
-          eventWaiters.add(waiter);
-        });
-      },
+      waitForEvent: eventLog.waitForEvent,
       subscribe: (eventClasses) => connected.sendEnvelope({ kind: "notification", method: "federation.eventSubscription",
         id: randomUUID(), params: { eventClasses, threadSelection: { kind: "all" } }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
         sourceInstanceId: viewerId, targetInstanceId: invite.gatewayInstanceId, createdAt: Date.now() }),
     };
   };
   try {
-    for (let attempt = 0; !output.includes('"ready":true'); attempt++) {
-      if (daemon.exitCode !== null || attempt >= 200) throw new Error(`Outpost startup failed (${daemon.exitCode}): ${errors} ${output.slice(-3000)}`);
-      await delay(20);
+    const abort = addAbortListener(signal, () => ready.reject(signal.reason));
+    try {
+      await ready.promise;
+    } finally {
+      abort[Symbol.dispose]();
+      lines.close();
+      daemon.stdout.resume();
     }
-    const viewer = await enrollViewer(options.capabilities ?? OUTPOST_VIEWER_CAPABILITIES);
+    const viewer = await enrollViewer(options.capabilities ?? OUTPOST_VIEWER_CAPABILITIES, signal);
     if (options.waitForCodexCommand) {
       // Serving RPCs and enrolling a viewer can finish while a cold profile
       // selects its Codex executable. Status awaits the owner's selection.
-      await promisify(execFile)(process.execPath, [cli, "status"], { env });
+      await runCli("status", signal);
     }
+    signal?.throwIfAborted();
     return { ...viewer, workspace, cli, env, enrollViewer, close };
   } catch (error) {
     try { await options.beforeFailedStartupClose?.(); }
     finally { await close(); }
+    signal?.throwIfAborted();
     throw error;
   }
 }

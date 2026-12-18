@@ -1,13 +1,79 @@
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../../../shared/plan-workspace-save";
+import type {
+  SavedPrompt,
+  SavedPromptDeleteRequest,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
+import { subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
+import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
+  SetThreadSettledRequest,
+  SetThreadSettledResponse,
+  SettleDirectoryUnpinnedRequest,
+  SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
+import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAtlassianScopeOptions, FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryLinearScopeOptions } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryOpenSettingsRequest, FactoryReturnState } from "@pwragent/shared/factory-settings-return";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectReadRequest,
+  FactoryRemotePrSearchRequest,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
-import type { DecisionModelListing, DecisionProviderId } from "@pwragent/shared/decision-models";
+import type { DecisionModelListing, DecisionProviderId, DecisionProvidersReadiness } from "@pwragent/shared/decision-models";
 import type {
   ReadWorktreeReflinkCapabilitiesRequest,
   ReadWorktreeReflinkCapabilitiesResponse,
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import type {
   ResearchHarnessCheck,
@@ -19,6 +85,8 @@ import type {
   MathosSwarmsResult,
 } from "@pwragent/shared/research-harness";
 import type { ResearchProfileRunsPage, ResearchProfileRunsQuery } from "@pwragent/shared/research";
+import type { Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { unwrapNavigationRead } from "../../../shared/navigation-ipc-result";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
 import type {
   ResearchThreadRequest,
@@ -38,6 +106,11 @@ import type {
   ResearchWorkRequest,
   ResearchItemContext,
   ResearchSearchPage,
+  ResearchDecisionsRequest,
+  ResearchDecisionsSnapshot,
+  ResearchDecisionBatchRequest,
+  ResearchDecisionBatchActionRequest,
+  ResearchDecisionOpenResultsRequest,
 } from "@pwragent/shared/research";
 import type {
   DecisionsProfileDeleteRequest,
@@ -72,6 +145,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -123,6 +198,10 @@ import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -132,6 +211,7 @@ import type {
   PushComposerFileResult,
 } from "@pwragent/shared/contracts/composer-file-push";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
+import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
 import type {
   MarkNavigationDirectorySeenRequest,
   MarkNavigationDirectorySeenResponse,
@@ -140,7 +220,13 @@ import type {
   RemoveNavigationDirectoryRequest,
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectPreflightResponse,
+  MoveProjectRequest,
+  MoveProjectResponse,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
 import { useEffect, useState } from "react";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../../../shared/federation-receiving-folder";
 import type { RendererErrorReport } from "../../../shared/renderer-error";
@@ -163,8 +249,8 @@ import type {
   CodexProtocolCaptureStatus,
 } from "../../../shared/codex-protocol-capture";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../../../shared/hot-cpu-profile";
-import type { ManagedGrokSignatureRejectedEvent } from "../../../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
+import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import type {
   PwrSuiteAppId,
   PwrSuiteInstallerActionResult,
@@ -209,17 +295,18 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CheckThreadBranchDriftRequest,
   CheckThreadBranchDriftResponse,
   CompactThreadRequest,
   CompactThreadResponse,
   ForkThreadRequest,
   ForkThreadResponse,
-  ConfigureGrokWorkflowBudgetRequest,
-  ConfigureGrokWorkflowBudgetResponse,
   EnsureDirectoryLaunchpadRequest,
   EnsureDirectoryLaunchpadResponse,
   InterruptTurnRequest,
+  StopThreadRequest,
   InterruptTurnResponse,
   DismissFailedSubAgentsRequest,
   DismissFailedSubAgentsResponse,
@@ -228,12 +315,16 @@ import type {
   LatestCodexConfigWarningResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   ReloadCodexMcpServersResponse,
   ReloadCodexMcpServersRequest,
   RemoveCodexMcpServerRequest,
   RemoveCodexMcpServerResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -259,6 +350,13 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
+  RenderTranscriptPdfCoverRequest,
+  RenderTranscriptPdfCoverResponse,
+  OpenTranscriptPdfRequest,
+  OpenTranscriptPdfResponse,
+  ReadTranscriptPdfRequest,
+  ReadTranscriptPdfResponse,
   ListModelSettingsRecentsRequest,
   ListModelSettingsRecentsResponse,
   ListRecentFileReferencesRequest,
@@ -310,7 +408,12 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
-  SubmitServerRequestRequest,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
+  ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -324,6 +427,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -331,6 +438,12 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -343,7 +456,6 @@ import type {
   ConnectPwrSnapResponse,
   ConnectPwrGitResponse,
   OpenPwrGitResponse,
-  OpenSandboxerLinkResponse,
   BoatLinkTarget,
   BoatSignInMethod,
   ChangeThreadBoatSandboxRequest,
@@ -353,7 +465,6 @@ import type {
   OpenBoatLinkResponse,
   SetBoatCleanupOnPrCloseRequest,
   SetBoatSandboxPolicyRequest,
-  SandboxerLinkTarget,
   PwrGitConnectionStatus,
   OpenPwrSnapResponse,
   PwrSnapConnectionStatus,
@@ -365,11 +476,9 @@ import type {
   SetMcpConnectionSelectForNewThreadsRequest,
   SetMcpConnectionProjectToolApprovalRequest,
   SetMcpConnectionToolApprovalRequest,
-  SetSandboxerCleanupOnPrCloseRequest,
   SetLinearPasteImagesRequest,
   FetchLinearPastedImagesRequest,
   FetchLinearPastedImagesResponse,
-  SetSandboxerTransportRequest,
   ReadThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsResponse,
@@ -574,6 +683,7 @@ import type {
   DeleteDesktopPwrAgentProfileRequest,
   DeleteDesktopPwrAgentProfileResponse,
   DesktopAppearanceDensity,
+  DesktopAppearanceFonts,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -584,6 +694,7 @@ import type {
   DesktopSettingsWriteResponse,
   OpenDesktopApplicationRequest,
   OpenDesktopApplicationResponse,
+  PeerApplicationWorkspaceRequest,
   ReadDesktopApplicationsRequest,
   ReadDesktopApplicationsResponse,
   OpenMarkdownFileViewerRequest,
@@ -591,6 +702,8 @@ import type {
   OpenPathRequest,
   OpenPathResponse,
   ReadMarkdownFileRequest,
+  SaveMarkdownCopyRequest,
+  SavedMarkdownCopy,
   ReadMarkdownFileResponse,
   ReadHtmlPreviewAssetsRequest,
   ReadHtmlPreviewAssetsResponse,
@@ -619,6 +732,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -638,6 +759,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -651,6 +774,7 @@ import type {
   SetDefaultDesktopPwrAgentProfileResponse,
   StartDesktopCodexAuthProfileLoginRequest,
   StartDesktopCodexAuthProfileLoginResponse,
+  ForgeHostDiscoverySnapshot,
   GithubEnterpriseDiscovery,
   WriteDesktopSettingsConfigRequest,
 } from "@pwragent/shared/contracts/settings";
@@ -680,8 +804,27 @@ import type {
   ThreadMaintenanceScanStep,
 } from "@pwragent/shared/thread-maintenance";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   OpenFederationWindowRequest,
   OpenFederationWindowResponse,
   ReadFederationActivityRequest,
@@ -692,6 +835,13 @@ import type {
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
   ReadFederationDiagnosticsResponse,
+  ReadOutpostHostPolicyRequest,
+  ReadOutpostHostPolicyResponse,
+  ReadOutpostModelProxiesResponse,
+  SetOutpostModelProxyPlaceholderRequest,
+  SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationPinImpactRequest,
   ReadFederationPinImpactResponse,
   ReadFederationTailscaleStatusRequest,
@@ -805,6 +955,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -822,6 +974,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-state";
+import type { SubmitServerRequestDispatchRequest } from "../../../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../../../shared/star-map-intake";
 import type { RuntimeIdentity } from "../../../shared/runtime-identity";
 import type { WindowPointerSnapshot } from "../../../shared/window-pointer";
@@ -837,6 +990,7 @@ import type {
   AppMetadata,
   AppUpdateCancelResult,
   AppUpdateCheckResult,
+  AppUpdateInstallProgress,
   AppUpdateInstallResult,
   AppUpdateNoticeAgent,
   AppUpdateNoticeAgentIdentity,
@@ -845,6 +999,7 @@ import type {
 } from "../../../shared/app-metadata";
 
 export type DesktopApi = Partial<NativeVoiceApi> & {
+  remoteProject?: import("@pwragent/shared/contracts/remote-projects").InvokeRemoteProject;
   readThreadGoal?: (threadId: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;
   setThreadGoal?: (threadId: string, objective: string, confirmedObjective?: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;
   pauseThreadGoal?: (threadId: string) => Promise<import("@pwragent/shared/contracts/thread-goal").ThreadGoalState>;
@@ -866,6 +1021,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   authorizeMcpConnection?: (
     request: AuthorizeMcpConnectionRequest,
   ) => Promise<AuthorizeMcpConnectionResponse>;
+  submitMcpAuthorizationCallback?: (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ) => Promise<SubmitMcpAuthorizationCallbackResponse>;
   cancelMcpConnectionAuthorization?: (
     request: CancelMcpConnectionAuthorizationRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -881,6 +1039,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   probeMcpConnection?: (
     request: ProbeMcpConnectionRequest,
   ) => Promise<ProbeMcpConnectionResponse>;
+  resolveMcpConnectionIcons?: (
+    request?: ResolveMcpConnectionIconsRequest,
+  ) => Promise<ResolveMcpConnectionIconsResponse>;
   /** Start a local command once, read its tools, and stop it. Saves nothing. */
   testMcpStdioConnection?: (
     request: TestMcpStdioConnectionRequest,
@@ -893,6 +1054,18 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   testGithubMcpConnection?: (
     request: TestGithubMcpConnectionRequest,
   ) => Promise<TestGithubMcpConnectionResponse>;
+  /** Read-only scan of local agent CLI MCP configs; secret values stay in main. */
+  scanAgentMcpConfigs?: (
+    request?: ScanAgentMcpConfigsRequest,
+  ) => Promise<ScanAgentMcpConfigsResponse>;
+  /** Copy a discovered external CLI server into PwrAgent; secrets move directly into the vault. */
+  copyAgentMcpConfig?: (
+    request: CopyAgentMcpConfigRequest,
+  ) => Promise<CopyAgentMcpConfigResponse>;
+  /** Batch-copy discovered external CLI servers in a single read-only config scan. */
+  copyAgentMcpConfigs?: (
+    request: CopyAgentMcpConfigsRequest,
+  ) => Promise<CopyAgentMcpConfigsResponse>;
   setMcpConnectionEnabled?: (
     request: SetMcpConnectionEnabledRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -904,10 +1077,6 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<MutateMcpConnectionResponse>;
   setMcpConnectionProjectToolApproval?: (
     request: SetMcpConnectionProjectToolApprovalRequest,
-  ) => Promise<MutateMcpConnectionResponse>;
-  setSandboxerTransport?: (request: SetSandboxerTransportRequest) => Promise<MutateMcpConnectionResponse>;
-  setSandboxerCleanupOnPrClose?: (
-    request: SetSandboxerCleanupOnPrCloseRequest,
   ) => Promise<MutateMcpConnectionResponse>;
   /** Checks a pasted Boat API key and stores it encrypted on this machine. */
   connectBoat?: (request: ConnectBoatRequest) => Promise<MutateMcpConnectionResponse>;
@@ -962,7 +1131,6 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   connectPwrGit?: () => Promise<ConnectPwrGitResponse>;
   openPwrGit?: () => Promise<OpenPwrGitResponse>;
   openPwrGitDownload?: () => Promise<OpenPwrGitResponse>;
-  openSandboxerLink?: (target: SandboxerLinkTarget) => Promise<OpenSandboxerLinkResponse>;
   readPwrSuiteInstaller?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
   startPwrSuiteDownload?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
   cancelPwrSuiteDownload?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
@@ -1012,6 +1180,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (event: HotCpuProfileCapturedEvent) => void,
   ) => () => void;
   installAppUpdate?: () => Promise<AppUpdateInstallResult>;
+  cancelAppUpdateInstall?: () => Promise<boolean>;
+  readAppUpdateInstallProgress?: () => Promise<AppUpdateInstallProgress | null>;
+  onAppUpdateInstallProgress?: (
+    callback: (progress: AppUpdateInstallProgress | null) => void,
+  ) => () => void;
   listAutomations?: (
     request?: ListAutomationsRequest,
   ) => Promise<ListAutomationsResponse>;
@@ -1095,6 +1268,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   graduateBootstrapConfigToProfile?: (
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ) => Promise<GraduateDesktopBootstrapConfigToProfileResponse>;
+  /** Transition the running bootstrap process in-place into the graduated
+   *  real profile (tearing down `.bootstrap/`, opening the profile's state and
+   *  services, and reloading the main window), avoiding a second Electron
+   *  process and keeping `pnpm dev` alive. */
+  activateGraduatedBootstrapProfile?: (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
   /** Write secrets directly to a specific profile's keychain. The
    *  wizard uses this on Finish to graduate in-memory secret values
    *  (messaging tokens and related credentials) to the operator's chosen
@@ -1132,6 +1312,15 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setFederationEnabled?: (enabled: boolean) => Promise<ReadFederationActivityResponse>;
   openFederationActivity?: () => Promise<void>;
   setFederationActivityTopmost?: (enabled: boolean) => Promise<boolean>;
+  readOutpostHostPolicy?: (request: ReadOutpostHostPolicyRequest) => Promise<ReadOutpostHostPolicyResponse>;
+  readOutpostModelProxies?: () => Promise<ReadOutpostModelProxiesResponse>;
+  reconcileOutpostModelProxies?: (options?: { retry: boolean }) => Promise<ReadOutpostModelProxiesResponse>;
+  setOutpostModelProxyPlaceholder?: (
+    request: SetOutpostModelProxyPlaceholderRequest,
+  ) => Promise<SetOutpostModelProxyPlaceholderResponse>;
+  triggerOutpostUpdate?: (
+    request: TriggerOutpostUpdateRequest,
+  ) => Promise<TriggerOutpostUpdateResponse>;
   readFederationHealth?: (
     request?: ReadFederationHealthRequest,
   ) => Promise<ReadFederationHealthResponse>;
@@ -1143,9 +1332,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelThreadHandoff?: (request: CancelThreadHandoffRequest) => Promise<void>;
   /** Asks a handoff held by a dropped connection to reconnect now. */
   retryThreadHandoffNow?: (request: RetryThreadHandoffNowRequest) => Promise<void>;
+  /** Stops the source turn a send waits on, and sends a transcript digest instead. */
+  stopThreadHandoffWait?: (request: StopThreadHandoffWaitRequest) => Promise<void>;
   /** Progress of handoffs this window started. Returns an unsubscribe. */
   onThreadHandoffProgress?: (
     callback: (progress: ThreadHandoffProgress) => void,
+  ) => () => void;
+  /** Starts Move Work to Another Machine. Refused while one is running. */
+  startThreadEvacuation?: (request: StartThreadEvacuationRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** Stops what has not reached the receiver. Moved threads stay moved. */
+  cancelThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<void>;
+  retryFailedThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** The current or last run, or null. */
+  readThreadEvacuation?: () => Promise<ThreadEvacuationSnapshot | null>;
+  /** Every change to a run. Returns an unsubscribe. */
+  onThreadEvacuationUpdated?: (callback: (snapshot: ThreadEvacuationSnapshot) => void) => () => void;
+  /** Main asks this window to open Move Work to Another Machine (quit dialog, app menu). */
+  onOpenEvacuation?: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
   ) => () => void;
   /**
    * Copy a file from this machine to the owner of a remote thread, for a
@@ -1196,6 +1400,42 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   configureFederationTailscale?: (
     request: ConfigureFederationTailscaleRequest,
   ) => Promise<ConfigureFederationTailscaleResponse>;
+  openFederationTailscaleLink?: (
+    request: OpenFederationTailscaleLinkRequest,
+  ) => Promise<OpenFederationTailscaleLinkResponse>;
+  startFederationPairing?: (
+    request?: StartFederationPairingRequest,
+  ) => Promise<StartFederationPairingResponse>;
+  updateFederationPairing?: (
+    request: UpdateFederationPairingRequest,
+  ) => Promise<UpdateFederationPairingResponse>;
+  cancelFederationPairing?: (
+    request?: CancelFederationPairingRequest,
+  ) => Promise<CancelFederationPairingResponse>;
+  readFederationPairing?: (
+    request?: ReadFederationPairingRequest,
+  ) => Promise<ReadFederationPairingResponse>;
+  listFederationPairCandidates?: (
+    request?: ListFederationPairCandidatesRequest,
+  ) => Promise<ListFederationPairCandidatesResponse>;
+  claimFederationPairing?: (
+    request: ClaimFederationPairingRequest,
+  ) => Promise<ClaimFederationPairingResponse>;
+  checkFederationRoutes?: (
+    request?: CheckFederationRoutesRequest,
+  ) => Promise<CheckFederationRoutesResponse>;
+  onFederationPairingEvent?: (
+    callback: (event: FederationPairingEvent) => void,
+  ) => () => void;
+  onFederationPairClaimProgress?: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ) => () => void;
+  consumeFederationPairingDeepLink?: () => Promise<{
+    payload: FederationPairingDeepLinkPayload | null;
+  }>;
+  onFederationPairingDeepLink?: (
+    callback: (payload: FederationPairingDeepLinkPayload) => void,
+  ) => () => void;
   setCelestialIcon?: (
     request: SetCelestialIconRequest,
   ) => Promise<SetCelestialIconResponse>;
@@ -1298,6 +1538,16 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   withdrawResearch?: (thread: ResearchThreadRequest) => Promise<void>;
   updateResearch?: (request: ResearchUpdateRequest) => Promise<ResearchUpdateReceipt>;
   openResearchEvidence?: (request: ResearchEvidenceRequest) => Promise<OpenPathResponse>;
+  /** Decision provider readiness for Research setup and run views. */
+  readResearchDecisionsStatus?: () => Promise<DecisionProvidersReadiness>;
+  /** Run-scoped decisions and all member decision batches for one research run. */
+  readResearchDecisions?: (request: ResearchDecisionsRequest) => Promise<ResearchDecisionsSnapshot>;
+  /** One page of a decision batch belonging to a member of a research run. */
+  readResearchDecisionBatch?: (request: ResearchDecisionBatchRequest) => Promise<DecisionsRailBatchPage>;
+  /** Stop or cancel a running decision batch belonging to a member of a research run. */
+  actOnResearchDecisionBatch?: (request: ResearchDecisionBatchActionRequest) => Promise<DecisionsRailBatchActionResult>;
+  /** Open the JSONL results file for a decision batch belonging to a member of a research run. */
+  openResearchDecisionResults?: (request: ResearchDecisionOpenResultsRequest) => Promise<DecisionsRailOpenResultsResult>;
   onResearchChanged?: (callback: (change: ResearchChange) => void) => () => void;
   getPrAutoDispatchBudgetStatus?: () => Promise<PrAutoDispatchBudgetStatus>;
   resumePrAutoDispatchBudget?: () => Promise<PrAutoDispatchBudgetStatus>;
@@ -1340,10 +1590,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPrWatches?: (
     request: import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesResponse>;
+  /** On-demand metadata list of GitHub Pull Request Artifacts (never returns raw HTML bodies). */
+  listPullRequestArtifacts?: (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsResponse>;
+  /** Publish a completed PwrAgent code-review Markdown summary to a GitHub PR's Artifacts tab. */
+  publishPullRequestReviewArtifact?: (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactRequest,
+  ) => Promise<import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactResponse>;
   /** List or stop what will wake a thread later, on the instance that owns it. */
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse>;
+  workflow?: (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => Promise<unknown>;
+  dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
+  readDreamingSchedule?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedule | undefined>;
+  readAutomationSavings?: (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
+    Promise<import("@pwragent/shared/automation-savings").AutomationSavingsSummary>;
   readUsageActivity?: (request: ReadUsageActivityRequest) => Promise<ReadUsageActivityResponse>;
   /** Stored totals for a local thread and every sub-thread under it. */
   readThreadFamilyPricing?: (request: ReadThreadFamilyPricingRequest) => Promise<ReadThreadFamilyPricingResponse>;
@@ -1418,6 +1682,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   compactThread?: (
     request: CompactThreadRequest
   ) => Promise<CompactThreadResponse>;
+  readMcpApp?: (request: ReadMcpAppRequest) => Promise<ReadMcpAppResponse>;
+  callMcpAppTool?: (request: CallMcpAppToolRequest) => Promise<unknown>;
   listThreadMcpServers?: (
     request: ListThreadMcpServersRequest,
   ) => Promise<ListThreadMcpServersResponse>;
@@ -1430,6 +1696,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   reloadCodexMcpServers?: (
     request: ReloadCodexMcpServersRequest,
   ) => Promise<ReloadCodexMcpServersResponse>;
+  signInThreadMcpServer?: (request: SignInThreadMcpServerRequest) => Promise<void>;
   startCodexMcpServerLogin?: (
     request: StartCodexMcpServerLoginRequest,
   ) => Promise<StartCodexMcpServerLoginResponse>;
@@ -1450,6 +1717,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   releaseQueuedTurn?: (
     request: ReleaseQueuedTurnRequest,
   ) => Promise<ReleaseQueuedTurnResponse>;
+  controlThreadTurnRecovery?: (
+    request: ControlThreadTurnRecoveryRequest,
+  ) => Promise<ControlThreadTurnRecoveryResponse>;
   moveQueuedTurn?: (
     request: MoveQueuedTurnRequest,
   ) => Promise<MoveQueuedTurnResponse>;
@@ -1468,6 +1738,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveThreadTodo?: (
     request: ResolveThreadTodoRequest,
   ) => Promise<ThreadTodoMutationResponse>;
+  resolveThreadTodosBatch?: (
+    request: ResolveThreadTodoBatchRequest,
+  ) => Promise<ResolveThreadTodoBatchResponse>;
   /** Merge or start-thread; start_review runs through the composer instead. */
   runThreadTodoAction?: (
     request: RunThreadTodoActionRequest,
@@ -1523,6 +1796,60 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openFactoryWindow?: () => Promise<void>;
+  /**
+   * Factory window: open a Settings section in the main window. `{ tracker,
+   * returnState }` connects that tracker, holding Factory's place so Settings
+   * can offer the way back; `{ destination }` opens that section (Director
+   * voice) with no way back.
+   */
+  openFactorySettings?: (request: FactoryOpenSettingsRequest) => Promise<void>;
+  /** Main window: the Factory place Settings' "Back to Factory" bar returns to. */
+  readFactorySettingsReturn?: () => Promise<FactoryReturnState | null>;
+  /** Main window: return to Factory (`true`) or forget the way back (`false`). */
+  completeFactorySettingsReturn?: (returnToFactory: boolean) => Promise<void>;
+  /** Factory window: the place to restore after a Settings detour, exactly once. */
+  takeFactorySettingsRestore?: () => Promise<FactoryReturnState | null>;
+  /** Main says a Settings place is ready for this already-open Factory window to take. */
+  onFactorySettingsRestoreReady?: (callback: () => void) => () => void;
+  listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
+  mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
+  listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;
+  snoozeFactoryPullRequest?: (request: FactoryQueueSnoozeRequest) => Promise<FactoryQueueSnoozeRecord>;
+  unsnoozeFactoryPullRequest?: (request: FactoryQueueUnsnoozeRequest) => Promise<{ removed: boolean }>;
+  markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
+  readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
+  searchFactoryRemotePullRequests?: (request: FactoryRemotePrSearchRequest) => Promise<FactoryRemotePrSearchResult>;
+  readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  readFactoryLocalItems?: (request: FactoryReadLocalItemsRequest) => Promise<FactoryLocalItem[]>;
+  advanceFactoryLocalStep?: (request: FactoryAdvanceLocalStepRequestPayload) => Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?: (request: FactoryOpenLocalPrRequestPayload) => Promise<FactoryOpenLocalPrResultPayload>;
+  controlFactoryThreadContinuation?: (
+    request: FactoryControlThreadContinuationRequest,
+  ) => Promise<FactoryControlThreadContinuationResult>;
+  listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
+  readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
+  saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
+  readFactoryFederationPolicies?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesResponse>;
+  setFactoryPeerAutopilotMode?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetPeerAutopilotModeRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactorySetPeerAutopilotModeResponse>;
+  setFactoryRefineryHost?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse>;
+  factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
+  factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
+  readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
+  readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;
+  openFactoryThread?: (reference: string) => Promise<void>;
+  onFactoryUiCommand?: (
+    callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,
+  ) => () => void;
+  reportFactoryUiCommandResult?: (
+    result: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommandResult,
+  ) => Promise<void>;
   readResourceCheckouts?: () => Promise<ResourceCheckoutsSnapshot>;
   /** Marker event; re-read with `readResourceCheckouts`. */
   onResourceCheckoutsChanged?: (
@@ -1546,9 +1873,16 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelScheduledThreadAction?: (
     request: ScheduledThreadActionIdRequest,
   ) => Promise<ScheduledThreadActionMutationResponse>;
+  /** Read, dismiss or cancel the agent notices of this window's owner. */
+  manageAgentNotifications?: (
+    request: import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsResponse>;
+  /** A peer's agent notices changed; read the window's notices again. */
+  onAgentNotificationsChanged?: (callback: () => void) => () => void;
   sendScheduledThreadActionNow?: (
     request: ScheduledThreadActionIdRequest,
   ) => Promise<ScheduledThreadActionMutationResponse>;
+  stopThread?: (request: StopThreadRequest) => Promise<void>;
   interruptTurn?: (
     request: InterruptTurnRequest
   ) => Promise<InterruptTurnResponse>;
@@ -1568,17 +1902,17 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   undoThreadRewind?: (
     request: UndoThreadRewindRequest,
   ) => Promise<UndoThreadRewindResponse>;
+  isClaudeResumeSessionMissing?: (request: { threadId: string }) => Promise<boolean>;
   /** A Claude thread whose session Claude Code deleted continues in a new one. */
   continueClaudeThreadInNewSession?: (
     request: { threadId: string },
   ) => Promise<{ threadId: string }>;
   /** Run Claude Code's own sign-in on this machine. */
   signInClaude?: () => Promise<void>;
+  /** Abort an in-flight Claude Code sign-in process on this machine. */
+  cancelClaudeSignIn?: () => Promise<void>;
   /** Claude Code's interactive LLM gateway sign-in on this machine. */
   claudeGateway?: (request: ClaudeGatewayRequest) => Promise<ClaudeGatewayResponse>;
-  configureGrokWorkflowBudget?: (
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ) => Promise<ConfigureGrokWorkflowBudgetResponse>;
   setThreadExecutionMode?: (
     request: SetThreadExecutionModeRequest
   ) => Promise<SetThreadExecutionModeResponse>;
@@ -1617,6 +1951,17 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<RunCodexEnvironmentActionResponse>;
   listBackgroundTerminals?: (request: ListBackgroundTerminalsRequest) => Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?: (request: TerminateBackgroundTerminalRequest) => Promise<TerminateBackgroundTerminalResponse>;
+  approveGuardianDeniedAction?: (
+    request: ApproveGuardianDeniedActionRequest,
+  ) => Promise<ApproveGuardianDeniedActionResponse>;
+  readCodexTokenMiserHookConsent?: (options?: ReadCodexTokenMiserHookConsent) => Promise<CodexTokenMiserHookConsent | null>;
+  decideCodexTokenMiserHookConsent?: (
+    id: string,
+    decision: "approve" | "continue",
+  ) => Promise<CodexTokenMiserHookConsent | null>;
+  listCodexHooks?: (
+    request?: ListCodexHooksRequest,
+  ) => Promise<ListCodexHooksResponse>;
   stopCodexEnvironmentAction?: (
     request: StopCodexEnvironmentActionRequest,
   ) => Promise<StopCodexEnvironmentActionResponse>;
@@ -1634,7 +1979,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: SaveCodexEnvironmentDocumentRequest,
   ) => Promise<SaveCodexEnvironmentDocumentResponse>;
   submitServerRequest?: (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ) => Promise<SubmitServerRequestResponse>;
   trustCodexProject?: (
     request: TrustCodexProjectRequest,
@@ -1643,15 +1988,20 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   getNavigationSnapshot?: (
     request?: GetNavigationSnapshotRequest
   ) => Promise<NavigationSnapshot>;
+  readCollection?: (request: Uint8Array) => Promise<Pwf3IpcResult<Uint8Array>>;
+  describePwf3Thread?: (request: Uint8Array) => Promise<Pwf3IpcResult<Uint8Array>>;
   getNavigationQueryPage?: (
     request: NavigationQueryRequest,
     consumerId?: string,
   ) => Promise<NavigationQueryPage>;
+  getNavigationProjectProof?: (view: string, token: string) => Promise<readonly string[] | undefined>;
   releaseNavigationQuery?: (consumerId: string) => Promise<void>;
   releaseNavigationAttentionView?: (request: NavigationAttentionViewReleaseRequest) => Promise<void>;
   markNavigationDirectorySeen?: (request: MarkNavigationDirectorySeenRequest) => Promise<MarkNavigationDirectorySeenResponse>;
   removeNavigationDirectory?: (request: RemoveNavigationDirectoryRequest) => Promise<RemoveNavigationDirectoryResponse>;
   setProjectCheckoutGroup?: (request: SetProjectCheckoutGroupRequest) => Promise<void>;
+  preflightMoveProject?: (request: MoveProjectPreflightRequest) => Promise<MoveProjectPreflightResponse>;
+  moveProject?: (request: MoveProjectRequest) => Promise<MoveProjectResponse>;
   getNavigationLaunchpadConfig?: (
     request: NavigationLaunchpadConfigRequest,
     consumerId?: string,
@@ -1686,6 +2036,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   antigravitySetup?: (
     request: import("../../../shared/antigravity-setup").AntigravitySetupRequest,
   ) => Promise<import("../../../shared/antigravity-setup").AntigravitySetupResult>;
+  grokSetup?: (
+    request: import("../../../shared/grok-setup").GrokSetupRequest,
+  ) => Promise<import("../../../shared/grok-setup").GrokSetupResult>;
+  opencodeSetup?: (
+    request: import("../../../shared/opencode-setup").OpenCodeSetupRequest,
+  ) => Promise<import("../../../shared/opencode-setup").OpenCodeSetupResult>;
   /** Start the Settings all-provider catalog refresh, or join the one running. */
   startProviderCatalogRefresh?: () => Promise<ProviderCatalogRefreshState>;
   cancelProviderCatalogRefresh?: (
@@ -1700,6 +2056,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<AcknowledgeAcpAgentUpdateResponse>;
   readTokenMiserUsage?: () => Promise<DesktopTokenMiserUsage>;
   discoverGithubEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
+  discoverForgeHosts?: (request: {
+    provider: "github" | "gitlab";
+    recheck?: boolean;
+  }) => Promise<ForgeHostDiscoverySnapshot>;
+  managedEmbeddings?: (
+    action: import("@pwragent/shared/managed-embeddings").ManagedEmbeddingAction,
+  ) => Promise<import("@pwragent/shared/managed-embeddings").ManagedEmbeddingStatus | null>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;
@@ -1715,6 +2078,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   clearSettingsSecret?: (
     request: ClearDesktopSettingsSecretRequest
   ) => Promise<DesktopSettingsSecretWriteResponse>;
+  createApiKey?: (
+    request: CreateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  updateApiKey?: (
+    request: UpdateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  rotateApiKey?: (
+    request: RotateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  deleteApiKey?: (
+    request: DeleteApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  promoteLegacyApiKey?: (
+    request: PromoteLegacyApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  testApiKey?: (
+    request: TestApiKeyRequest
+  ) => Promise<TestApiKeyResponse>;
   readManagedCodexTrackTags?: () => Promise<ManagedCodexTrackLookup | undefined>;
   refreshCodexDiscovery?: (
     request: RefreshDesktopCodexDiscoveryRequest
@@ -1735,6 +2116,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   startCodexAuthProfileLogin?: (
     request: StartDesktopCodexAuthProfileLoginRequest,
   ) => Promise<StartDesktopCodexAuthProfileLoginResponse>;
+  cancelCodexAuthProfileLogin?: (
+    request: { profile: string },
+  ) => Promise<{ profile: string; cancelled: boolean }>;
   checkCodexAuthProfileStatus?: (
     request: CheckDesktopCodexAuthProfileStatusRequest,
   ) => Promise<CheckDesktopCodexAuthProfileStatusResponse>;
@@ -1815,6 +2199,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openApplication?: (
     request: OpenDesktopApplicationRequest
   ) => Promise<OpenDesktopApplicationResponse>;
+  applicationWorkspaceExists?: (request: PeerApplicationWorkspaceRequest) => Promise<boolean>;
   readApplications?: (
     request: ReadDesktopApplicationsRequest
   ) => Promise<ReadDesktopApplicationsResponse>;
@@ -1826,9 +2211,15 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveTranscriptFiles?: (
     request: ResolveTranscriptFilesRequest
   ) => Promise<ResolveTranscriptFilesResponse>;
+  revealSavedMarkdownCopy?: (id: string) => Promise<boolean>;
+  saveMarkdownCopy?: (request: SaveMarkdownCopyRequest) => Promise<SavedMarkdownCopy | false>;
   readMarkdownFile?: (
     request: ReadMarkdownFileRequest
   ) => Promise<ReadMarkdownFileResponse>;
+  /** Saves a proposed plan into its local thread's working folder. */
+  savePlanToWorkspace?: (
+    request: SavePlanToWorkspaceRequest
+  ) => Promise<SavePlanToWorkspaceResponse>;
   readHtmlPreviewAssets?: (
     request: ReadHtmlPreviewAssetsRequest
   ) => Promise<ReadHtmlPreviewAssetsResponse>;
@@ -1948,6 +2339,16 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setThreadPin?: (
     request: SetThreadPinRequest
   ) => Promise<SetThreadPinResponse>;
+  undoThreadPlacement?: (request: UndoThreadPlacementRequest) => Promise<UndoThreadPlacementResponse>;
+  setThreadSettled?: (
+    request: SetThreadSettledRequest,
+  ) => Promise<SetThreadSettledResponse>;
+  settleDirectoryUnpinned?: (
+    request: SettleDirectoryUnpinnedRequest,
+  ) => Promise<SettleDirectoryUnpinnedResponse>;
+  setThreadSnooze?: (
+    request: SetThreadSnoozeRequest,
+  ) => Promise<SetThreadSnoozeResponse>;
   setThreadPrAutoDispatch?: (
     request: SetThreadPrAutoDispatchRequest,
   ) => Promise<SetThreadPrAutoDispatchResponse>;
@@ -2047,6 +2448,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setTranscriptPullRequests?: (
     request: SetTranscriptPullRequestsRequest,
   ) => Promise<TranscriptPullRequestStatuses>;
+  setTranscriptForgeReferences?: (
+    request: SetTranscriptForgeReferencesRequest,
+  ) => Promise<TranscriptForgeReferenceStatuses>;
+  onTranscriptForgeReferenceStatuses?: (
+    callback: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ) => () => void;
   onTranscriptPullRequestStatuses?: (
     callback: (statuses: TranscriptPullRequestStatuses) => void,
   ) => () => void;
@@ -2085,6 +2492,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readWorktreeImage?: (
     request: ReadWorktreeImageRequest
   ) => Promise<ReadWorktreeImageResponse>;
+  /** A local project's forge pages: its repository and, for a fork, its upstream. */
+  readProjectForgeLinks?: (
+    request: ReadProjectForgeLinksRequest
+  ) => Promise<ReadProjectForgeLinksResponse>;
   /** What the selected Git's `git worktree reflink` offers, for one worktree. */
   readWorktreeReflinkCapabilities?: (
     request: ReadWorktreeReflinkCapabilitiesRequest
@@ -2093,6 +2504,22 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   runWorktreeReflink?: (
     request: RunWorktreeReflinkRequest
   ) => Promise<RunWorktreeReflinkResponse>;
+  /** Switches a thread's checkout to another local branch, when no turn runs. */
+  switchThreadBranch?: (
+    request: SwitchThreadBranchRequest
+  ) => Promise<SwitchThreadBranchResponse>;
+  /** Branch, remotes and changes Commit & push would act on. */
+  readThreadCommitPushPlan?: (
+    request: ReadThreadCommitPushPlanRequest
+  ) => Promise<ReadThreadCommitPushPlanResponse>;
+  /** A commit message the Commit messages helper model drafts from the diff. */
+  draftThreadCommitMessage?: (
+    request: DraftThreadCommitMessageRequest
+  ) => Promise<DraftThreadCommitMessageResponse>;
+  /** Commits every change in a thread's checkout and pushes its branch. */
+  commitAndPushThread?: (
+    request: CommitAndPushThreadRequest
+  ) => Promise<CommitAndPushThreadResponse>;
   getGlabStatus?: (request?: GetGlabStatusRequest) => Promise<GlabStatus>;
   pickGlabCommand?: () => Promise<PickGhCommandResponse>;
   getGhStatus?: (request?: GetGhStatusRequest) => Promise<GhStatus>;
@@ -2121,6 +2548,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: ListComposerDraftRecoveryCandidatesRequest,
   ) => Promise<ListComposerDraftRecoveryCandidatesResponse>;
   listComposerDraftLatest?: (request?: ListComposerDraftLatestRequest) => Promise<ListComposerDraftLatestResponse>;
+  /** Messages sent from any composer, newest first, for the `/` picker's Recent tab. */
+  listSentComposerDrafts?: (request?: ListSentComposerDraftsRequest) => Promise<ListSentComposerDraftsResponse>;
   /**
    * Project-directory picker (issue #223): two-step flow so the renderer
    * can show inline validation errors. `pickDirectoryFromDisk` opens the
@@ -2148,6 +2577,19 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   renderComposerPdfPreview?: (
     request: RenderComposerPdfPreviewRequest,
   ) => Promise<RenderComposerPdfPreviewResponse>;
+  readTranscriptAudio?: (request: ReadTranscriptAudioRequest) => Promise<string>;
+  /** Render page one of a PDF the owner retained when it was sent. */
+  renderTranscriptPdfCover?: (
+    request: RenderTranscriptPdfCoverRequest,
+  ) => Promise<RenderTranscriptPdfCoverResponse>;
+  /** Open a sent PDF's retained copy in the default app. */
+  openTranscriptPdf?: (
+    request: OpenTranscriptPdfRequest,
+  ) => Promise<OpenTranscriptPdfResponse>;
+  /** Read the whole of a PDF the owner retained when it was sent. */
+  readTranscriptPdf?: (
+    request: ReadTranscriptPdfRequest,
+  ) => Promise<ReadTranscriptPdfResponse>;
   /** Recently referenced files for the reference picker's Files tab. */
   listRecentFileReferences?: (
     request?: ListRecentFileReferencesRequest,
@@ -2191,6 +2633,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     detail?: Record<string, unknown>,
   ) => void;
   reportRendererError?: (report: RendererErrorReport) => Promise<void>;
+  onAgentEventFrame?: (callback: (frame: PlanStreamFrame) => void) => () => void;
   onAgentEvent?: (callback: (event: AgentEvent) => void) => () => void;
   onPrAutoDispatchBudgetChanged?: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
@@ -2224,15 +2667,19 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   onBundledGitLfsAdvisory?: (
     callback: (event: BundledGitLfsAdvisoryEvent) => void,
   ) => () => void;
-  onManagedGrokSignatureRejected?: (
-    callback: (event: ManagedGrokSignatureRejectedEvent) => void,
-  ) => () => void;
-  /** Progress of a PwrAgent-managed Codex or Grok download, as it happens. */
+  /** Progress of a PwrAgent-managed Codex, Antigravity, or Grok download, as it happens. */
   onManagedRuntimeProgress?: (
     callback: (event: ManagedRuntimeProgress) => void,
   ) => () => void;
   /** The current progress of each running managed download, for a window that opened mid-download. */
   readManagedRuntimeProgress?: () => Promise<ManagedRuntimeProgress[]>;
+  /** Whether a newer stock Codex is out, and any update this machine is running. */
+  readCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
+  /** Run the offered Codex update; progress arrives through `onCodexUserUpdate`. */
+  startCodexUserUpdate?: (offerId?: string) => Promise<CodexUserUpdateState>;
+  onCodexUserUpdate?: (
+    callback: (state: CodexUserUpdateState) => void,
+  ) => () => void;
   /**
    * Subscription for main → renderer appearance broadcasts. Fired
    * whenever the user changes theme or density in Settings → the
@@ -2252,6 +2699,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
       sidebarTextSize: DesktopTextSize;
       transcriptTextSize: DesktopTextSize;
       calmMotion: boolean;
+      fonts: DesktopAppearanceFonts;
     }) => void,
   ) => () => void;
   onSettingsRuntimeChanged?: (
@@ -2387,6 +2835,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Main → renderer push: fires from View → Search Threads and View →
    * Automations, naming the screen to show.
    */
+  onUndoThreadActionRequested?: (callback: () => void) => () => void;
   onOpenMainViewRequested?: (
     callback: (view: WindowOpenMainViewRequest) => void,
   ) => () => void;
@@ -2400,6 +2849,25 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   writeKeybindings?: (
     request: KeybindingWriteRequest,
   ) => Promise<KeybindingsSnapshot>;
+  /** Scoped workflow prompts, previews and revision history. */
+  factoryPrompt?: (
+    request: import("@pwragent/shared/prompt-template").PromptCommand,
+  ) => Promise<import("@pwragent/shared/prompt-template").PromptCommandResult>;
+  factoryRouting?: (
+    request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
+  ) => Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult>;
+  /**
+   * Saved prompts for the composer's `/` picker: the operator's own, from
+   * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
+   */
+  listSavedPrompts?: (
+    request: SavedPromptsListRequest,
+  ) => Promise<SavedPromptsListResult>;
+  saveSavedPrompt?: (
+    request: SavedPromptSaveRequest,
+  ) => Promise<SavedPrompt>;
+  /** Deletes one of the operator's own prompts; a repository's never. */
+  deleteSavedPrompt?: (request: SavedPromptDeleteRequest) => Promise<void>;
   /** Main → renderer push when the file changes, from any profile's window. */
   onKeybindingsChanged?: (
     callback: (snapshot: KeybindingsSnapshot) => void,
@@ -2445,6 +2913,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (maximized: boolean) => void,
   ) => () => void;
   platform?: string;
+  /**
+   * `process.getSystemVersion()`, e.g. "27.2.1" on macOS. The window edge
+   * hairline reads its major version to follow the OS window corner, which
+   * macOS 26 enlarged. See `lib/window-frame.ts`.
+   */
+  systemVersion?: string;
   versions?: {
     chrome?: string;
     electron?: string;
@@ -2460,13 +2934,22 @@ const filledDesktopApis = new WeakMap<DesktopApi, DesktopApi>();
  * this window gets rows already filled in from that block. The filled rows
  * share the block's values, so they cost the window no copies.
  */
-function withFilledNavigationPages(api: DesktopApi): DesktopApi {
+function withExpandedTransportData(api: DesktopApi): DesktopApi {
   let filled = filledDesktopApis.get(api);
   if (!filled) {
+    // Expand plan changes after the context bridge and share the result across window listeners.
+    const subscribeFrames = api.onAgentEventFrame;
+    const subscribeEvents = subscribeFrames && subscribeToDecodedAgentEvents(subscribeFrames);
+    const results = Reflect.get(api, "navigationResults");
     const member = (key: string | symbol): unknown => {
-      const value: unknown = Reflect.get(api, key);
-      return key === "getNavigationQueryPage" && typeof value === "function"
-        ? filledNavigationRead(value as NavigationPageRead) : value;
+      if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
+      const value: unknown = results && Object.hasOwn(results, key)
+        ? Reflect.get(results, key) : Reflect.get(api, key);
+      if (typeof value !== "function") return value;
+      if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
+      if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
+        || key === "getNavigationQueueProjection") return rendererNavigationRead(value as BridgeRead);
+      return value;
     };
     // A view, not a copy: tests and the preload may replace a member of the
     // underlying object later, and every other member must stay live.
@@ -2494,6 +2977,20 @@ function withFilledNavigationPages(api: DesktopApi): DesktopApi {
   return filled;
 }
 
+// Reject only in the renderer. Electron copies Error across contextBridge
+// without the owner code, retry metadata or instance identity.
+type BridgeRead = (...args: unknown[]) => Promise<unknown>;
+const rendererReads = new WeakMap<BridgeRead, BridgeRead>();
+
+function rendererNavigationRead(read: BridgeRead): BridgeRead {
+  let wrapped = rendererReads.get(read);
+  if (!wrapped) {
+    wrapped = async (...args) => unwrapNavigationRead(await read(...args));
+    rendererReads.set(read, wrapped);
+  }
+  return wrapped;
+}
+
 type NavigationPageRead = NonNullable<DesktopApi["getNavigationQueryPage"]>;
 const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead>();
 
@@ -2501,7 +2998,7 @@ const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead
 function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
   let filled = filledNavigationReads.get(read);
   if (!filled) {
-    filled = async (...args) => expandNavigationRemoteOwner(await read(...args));
+    filled = async (...args) => expandNavigationRemoteOwner(unwrapNavigationRead<NavigationQueryPage>(await read(...args)));
     filledNavigationReads.set(read, filled);
   }
   return filled;
@@ -2509,7 +3006,7 @@ function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
 
 export function getDesktopApi(): DesktopApi | undefined {
   const api = (window as Window & { pwragent?: DesktopApi }).pwragent;
-  return api && withFilledNavigationPages(api);
+  return api && withExpandedTransportData(api);
 }
 
 export function useDesktopApi(): DesktopApi | undefined {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { isValidatedDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import { parseCodexVersionCore } from "@pwragent/shared/codex-version";
 import type { DesktopCodexDiscoverySnapshot } from "@pwragent/shared/contracts/settings";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 
 export const CODEX_LAUNCH_NOTICE_ID = "codex-launch-failed";
@@ -50,7 +51,8 @@ export function CodexLaunchNotice(props: {
   onNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
   onOpenCodexSettings: () => void;
 }) {
-  const failure = findCodexLaunchFailure(props.discovery);
+  const isViewerWindow = isFederationViewerWindow();
+  const failure = isViewerWindow ? undefined : findCodexLaunchFailure(props.discovery);
   const failureKey = failure ? JSON.stringify(failure) : undefined;
   const [dismissedFailure, setDismissedFailure] = useState<string>();
   const { onNoticeChanged, onOpenCodexSettings } = props;
@@ -92,7 +94,7 @@ export function buildCodexLaunchNotice(params: {
     title: "Codex installation failed to start",
     tone: params.selectedCommand ? "warning" : "error",
     message:
-      "Open Codex settings and click Refresh Codex to rediscover available"
+      "Open Codex settings and click Check again under Setup to rediscover available"
       + " versions. If it still fails, reinstall the Codex CLI.",
     ...(params.selectedCommand
       ? { detail: "Another working Codex installation is available." }
@@ -114,7 +116,7 @@ export function CodexInstallGuideLink(props: { showRefreshHint?: boolean }) {
     <>
       {props.showRefreshHint ? (
         <p className="app-notice-toast__detail">
-          Click Refresh Codex in Settings to rediscover available versions.
+          Click Check again under Setup in Codex settings to rediscover available versions.
         </p>
       ) : null}
       <a className="app-notice-toast__link"

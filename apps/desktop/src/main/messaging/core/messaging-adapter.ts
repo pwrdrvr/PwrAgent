@@ -1,3 +1,4 @@
+import type { SavedPromptsListRequest, SavedPromptsListResult } from "@pwragent/shared/saved-prompts";
 import type {
   AgentEvent,
   CancelThreadExecutionModeQueueRequest,
@@ -29,6 +30,8 @@ import type {
   StartTurnResponse,
   SteerTurnRequest,
   SteerTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   UpdateDirectoryLaunchpadRequest,
@@ -39,6 +42,7 @@ import type {
   AppServerListSkillsRequest,
   AppServerListSkillsResponse,
   AppServerThreadMessageOrigin,
+  AppServerThreadPlanEntry,
   AppServerThreadStatus,
   HandoffThreadWorkspaceRequest,
   HandoffThreadWorkspaceResponse,
@@ -75,6 +79,14 @@ import type {
   FederationInstanceId,
 } from "@pwragent/shared/contracts/federation";
 import type { ListBackendsRequest, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
+import type {
+  ListThreadTodosRequest,
+  ListThreadTodosResponse,
+  ResolveThreadTodoRequest,
+  RunThreadTodoActionRequest,
+  SetThreadTodoAccessRequest,
+  ThreadTodoMutationResponse,
+} from "@pwragent/shared/contracts/thread-todos";
 import type {
   MessagingDeliveryControl,
   MessagingDeliveryResult,
@@ -257,6 +269,15 @@ export type MessagingBackendBridge = {
     turnId: string;
     itemId: string;
   }): Promise<string | undefined>;
+  /**
+   * The proposed plan still waiting on the operator, read from the end of the
+   * thread's transcript with the rules desktop's plan card uses.
+   */
+  readThreadPendingPlan?(request: {
+    backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
+    threadId: string;
+  }): Promise<AppServerThreadPlanEntry | undefined>;
   resolveAssistantMessageImages?(request: {
     backend: AppServerBackendKind;
     federationTarget?: FederationTarget;
@@ -335,6 +356,8 @@ export type MessagingBackendBridge = {
     threadId: string;
     federationTarget?: FederationTarget;
   }): Promise<{ threadId: string }>;
+  /** This machine's saved prompts for a project checkout, for `/p`. */
+  listSavedPrompts?(request: SavedPromptsListRequest): Promise<SavedPromptsListResult>;
   setThreadLock?(request: SetThreadLockRequest): Promise<SetThreadLockResponse>;
   interruptTurn?(request: InterruptTurnRequest): Promise<InterruptTurnResponse>;
   listSkills?(
@@ -361,6 +384,26 @@ export type MessagingBackendBridge = {
   submitServerRequest?(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse>;
+  approveGuardianDeniedAction?(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse>;
+  listThreadTodos?(
+    request: ListThreadTodosRequest,
+  ): Promise<ListThreadTodosResponse>;
+  resolveThreadTodo?(
+    request: ResolveThreadTodoRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  runThreadTodoAction?(
+    request: RunThreadTodoActionRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  setThreadTodoAccess?(
+    request: SetThreadTodoAccessRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  listTodoMachineTargets?(): Promise<Array<{
+    instanceId?: string;
+    label: string;
+    isLocal: boolean;
+  }>>;
 };
 
 export class MessagingFederatedThreadTargetError extends Error {

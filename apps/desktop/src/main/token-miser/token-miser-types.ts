@@ -1,3 +1,5 @@
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+
 export const TOKEN_MISER_DEFAULT_THRESHOLD_CHARACTERS = 2_000;
 // Keep this aligned with codex_utils_string::APPROX_BYTES_PER_TOKEN. Codex
 // budgets model-visible tool output in UTF-8 bytes, not JavaScript UTF-16 code
@@ -9,9 +11,41 @@ export const TOKEN_MISER_CODE_MODE_MAX_RESPONSE_BYTES = 64 * 1024;
 export const TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES =
   TOKEN_MISER_MODEL_VISIBLE_CAP_TOKENS
   * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN;
+/** Antigravity `run_command` truncates tool output at 10 KiB before model delivery. */
+export const TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES = 10_240;
+/** Claude Code `Bash` inline output cap (`BASH_MAX_OUTPUT_LENGTH` default). */
+export const TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES = 30_000;
+/** Claude Code `Bash` error-result cap observed on nonzero exits. */
+export const TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES = 10_000;
+/** OpenCode `bash` truncates tool output at 50 KiB (`Truncate.MAX_BYTES`) before model delivery. */
+export const TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES = 51_200;
 export const TOKEN_MISER_HELPER_INPUT_CAP_BYTES =
   TOKEN_MISER_HELPER_INPUT_CAP_TOKENS
   * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN;
+
+export function tokenMiserProviderModelVisibleCapBytes(
+  backend: AppServerBackendKind,
+  options?: { exitCode?: number },
+): number {
+  if (backend === "acp:antigravity") {
+    return TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES;
+  }
+  if (backend === "acp:opencode") {
+    return TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES;
+  }
+  if (backend === "claude") {
+    return options?.exitCode !== undefined && options.exitCode !== 0
+      ? TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES
+      : TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES;
+  }
+  return TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES;
+}
+
+export function tokenMiserMetadataBackend(
+  entry: Pick<TokenMiserObjectMetadata, "backend" | "captureBackend">,
+): AppServerBackendKind {
+  return entry.backend ?? entry.captureBackend ?? "codex";
+}
 const TOKEN_MISER_CODE_MODE_PAYLOAD_KEYS = new Set([
   "version",
   "thread_id",
@@ -109,12 +143,33 @@ export type TokenMiserGroupMemberSummary = {
 
 export type TokenMiserHelperUsage = {
   accountKey?: string;
+  helperBackend?: AppServerBackendKind;
   helperThreadId?: string;
   helperTurnId?: string;
   model?: string;
   reasoningEffort?: string;
   serviceTier?: string;
   tokenUsage?: unknown;
+};
+
+export type TokenMiserSummarySource =
+  | "helper_summary"
+  | "deterministic_digest"
+  | "gate_pass_through"
+  | "helper_pass_through"
+  | "policy_pass_through";
+
+export type TokenMiserHelperRouteReason =
+  | "over_cap"
+  | "size_threshold"
+  | "gate_summary"
+  | "ungated";
+
+export type TokenMiserGateScores = {
+  miss: number;
+  summary: number;
+  noise: number;
+  needsExactText?: number;
 };
 
 export type TokenMiserObjectMetadata = {
@@ -124,6 +179,10 @@ export type TokenMiserObjectMetadata = {
   turnId: string;
   toolUseId: string;
   toolName: string;
+  /** Owning backend for automatic reductions. Omitted on historical Codex records. */
+  backend?: AppServerBackendKind;
+  /** Native bounded capture metadata. These records have no reducer gate or cached replay. */
+  captureBackend?: AppServerBackendKind;
   createdAt: number;
   /** Legacy field name; new records store UTF-8 bytes for Codex token estimates. */
   originalCharacters: number;
@@ -144,9 +203,19 @@ export type TokenMiserObjectMetadata = {
   /** Full cached prompts charged once per model request that retrieves a saved result.
    * Included in cachedRevealedTokens as conservative retrieval overhead. */
   retrievalRequestCachedTokens?: number;
+  /** Full uncached input tokens charged once per model request that retrieves a saved result. */
+  retrievalRequestUncachedTokens?: number;
+  /** Full output tokens charged once per model request that retrieves a saved result. */
+  retrievalRequestOutputTokens?: number;
   replayTrackingStoppedAt?: number;
   parentRequestEpoch?: string;
   summary: TokenMiserSummary;
+  /** Content-free quality/routing telemetry for fleet audits (never stores raw output text). */
+  summarySource?: TokenMiserSummarySource;
+  summaryCharacters?: number;
+  usefulDetailCount?: number;
+  helperRouteReason?: TokenMiserHelperRouteReason;
+  gateScores?: TokenMiserGateScores;
   /** Whether the parent received a summary or the ordinary original result. */
   disposition?: "summarized" | "passed_through";
   /** Code Mode cell identity for a grouped parallel reduction. */
@@ -291,17 +360,82 @@ export function utf8ByteLength(text: string): number {
 }
 
 export function takeUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return "";
+  }
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so text.length > maxBytes
+  // guarantees utf8ByteLength(text) > maxBytes without scanning the whole string.
+  if (text.length <= maxBytes && utf8ByteLength(text) <= maxBytes) {
+    return text;
+  }
   let bytes = 0;
-  let end = 0;
-  for (const character of text) {
-    const characterBytes = utf8ByteLength(character);
-    if (bytes + characterBytes > maxBytes) {
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    let charBytes: number;
+    let step = 1;
+    if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        // Lone high surrogate encodes as U+FFFD (3 UTF-8 bytes).
+        charBytes = 3;
+      }
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
       break;
     }
-    bytes += characterBytes;
-    end += character.length;
+    bytes += charBytes;
+    i += step;
   }
-  return text.slice(0, end);
+  return text.slice(0, i);
+}
+
+export function takeUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return "";
+  }
+  if (text.length <= maxBytes && utf8ByteLength(text) <= maxBytes) {
+    return text;
+  }
+  let bytes = 0;
+  let i = text.length;
+  while (i > 0) {
+    const code = text.charCodeAt(i - 1);
+    let charBytes: number;
+    let step = 1;
+    if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xdc00 && code <= 0xdfff && i - 2 >= 0) {
+      const prev = text.charCodeAt(i - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        // Lone low surrogate encodes as U+FFFD (3 UTF-8 bytes).
+        charBytes = 3;
+      }
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
+      break;
+    }
+    bytes += charBytes;
+    i -= step;
+  }
+  return text.slice(i);
 }
 
 export function serializeToolResponse(value: unknown): string {

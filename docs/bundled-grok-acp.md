@@ -1,174 +1,135 @@
-# Bundled Grok ACP runtime
+# Managed Grok ACP runtime
 
-PwrAgent desktop releases embed a downstream build from
-[`pwrdrvr/grok-build`](https://github.com/pwrdrvr/grok-build). This is not an
-official xAI binary.
+PwrAgent no longer embeds or maintains a custom `pwrdrvr/grok-build` fork.
+Instead, it runs SpaceXAI's official Grok Build CLI (`@xai-official/grok`) and
+offers one-click managed installation and in-app updates (matching Antigravity's
+managed runtime flow).
 
-## Release contract
+## Managed runtime installation and updates
 
-`apps/desktop/grok-bundle.json` pins one immutable downstream tag and its four
-release asset names:
+PwrAgent downloads SpaceXAI's official native binary from npm
+(`@xai-official/grok` and the matching platform package
+`@xai-official/grok-{darwin,linux,win32}-{arm64,x64}`), verifies npm's published
+SHA-512 integrity digest, extracts and decompresses the brotli-packed binary
+with strict path and size bounds, runs `grok --version` to verify startup, and
+writes `~/.pwragent/agents/grok/active.json` atomically (under `PWRAGENT_HOME`
+when set).
 
-- macOS universal (Intel and Apple Silicon)
-- Linux x86_64
-- Linux aarch64
-- Windows x86_64
+- The managed install lives under `~/.pwragent/agents/grok/versions/<version>-<hash>/`
+  and is shared across profiles on the same machine.
+- Activation PID markers retain versions in use by live PwrAgent processes while
+  pruning old unused versions.
+- Managed launch descriptors set `GROK_INSTALLER=pwragent`, keeping Grok's
+  external updater quiet so PwrAgent handles update notices and in-app upgrades.
+- A manual path override always wins. When the active binary is a separate
+  PATH or manual install, PwrAgent preserves the vendor `grok update --check --json`
+  advisory pointing to `x.ai/build`.
 
-The desktop release workflow downloads the matching asset and `SHA256SUMS`,
-verifies the archive, and stages it before Electron packaging and macOS
-signing. Packaging fails closed when the expected executable is absent. The
-archive's Apache license, third-party notices, upstream `SOURCE_REV`, and
-downstream provenance remain alongside the executable under
-`Resources/agents/grok/`.
+## ACP protocol integration
 
-At runtime, the bundled executable is a final fallback. A valid explicit path
-remains preferred. When Settings → AI Providers → Grok → PwrAgent build is on,
-PwrAgent checks the public downstream release feed and prefers the newest
-compatible managed build ahead of system installations and the embedded copy.
-Both managed and bundled launch descriptors set `GROK_INSTALLER=pwragent`,
-preventing an xAI updater from replacing a PwrAgent-owned runtime.
+Official Grok Build (`1.0.70+`, verified on `1.0.92`) natively supports:
 
-## Managed runtime updates
+- **Images**: advertises `promptCapabilities.image: true` and accepts standard
+  ACP `{ type: "image", mimeType, data }` blocks.
+- **Mid-turn steering**: `_x.ai/interject` with `{ sessionId, text, content? }`
+  (`content` omitted when there are no images), returning `{ status: "queued" }`.
+- **Client metadata**: PwrAgent passes `_meta: { clientType: "extension" }` on
+  `initialize` so Auto-mode classifier refusals prompt the operator instead of
+  silently denying.
+- **Multi-slot permission modes**: PwrAgent maintains separate resident Grok
+  processes per permission mode:
+  - `default`: `--permission-mode default agent stdio`
+  - `auto`: `--permission-mode auto agent stdio`
+  - `full-access`: `agent --always-approve stdio`
+  Switching a thread's execution mode closes the session on the old slot via
+  `session/close` and reloads it on the target slot via `session/load` (queued
+  until active turns settle).
 
-Managed builds use the same four-platform asset contract as release packaging.
-PwrAgent downloads the platform archive and `SHA256SUMS`, requires the checksum
-to agree with the GitHub asset digest when GitHub supplies one, validates the
-bundle contents, and installs it under `~/.pwragent/agents/grok/versions/` (or
-the active `PWRAGENT_HOME`). The selected release is machine-wide, so profiles
-and dev checkouts on the same machine reuse the verified download.
+### Grok 1.0.104 notification coverage
 
-`pwragent-v1.0.4-pwragent.2` is the minimum managed release because it is the
-first release produced by the signed Grok pipeline. Older tags are neither
-downloaded nor accepted from cache. In packaged PwrAgent builds, macOS verifies
-the Grok code signature against the Apple team identifier read from the running
-PwrAgent executable. Windows requires valid Authenticode signatures on both
-executables and exact matching certificate subject and issuer identities. The
-same checks run again before a cached runtime is accepted, so an unsigned dev
-cache cannot cross into a packaged launch.
+A disposable stdio session ran `sleep 4; exit 7` as a background command.
+The prompt returned before the command exited. The driver then closed and
+reloaded the same session. Grok used three
+different JSON-RPC routes for task starts, completions and replay. Its ACP
+handshake also advertised session list, resume, close and load, image and
+embedded-context prompts, and HTTP and SSE MCP servers. The run exercised standard
+`session/new`, `session/prompt`, `session/close` and `session/load`.
 
-Cache metadata includes the platform-specific asset name; a cache restored on
-an incompatible platform or architecture is rejected and repaired from the
-matching release asset. A broken same-tag directory is displaced and replaced
-only after the new archive passes checksum, contents, signature, and version
-validation. Activation markers retain versions selected by other live PwrAgent
-processes, while cleanup keeps only the current version, live selections, and
-one rolling-upgrade compatibility version.
+| Wire method | What PwrAgent uses |
+| --- | --- |
+| `session/update` | Standard ACP messages, thoughts, tool calls, command advertisements and session metadata. Repository skill paths and descriptions come from Grok's command metadata. |
+| `_x.ai/session_notification` | Live Grok session events including model selection, session summaries, folder trust changes, background task sets and turn completion. A terminal-only task set releases a waiting session transfer. |
+| `_x.ai/task_backgrounded`, `_x.ai/task_completed` | One activity per session and task ID. The completion carries `task_snapshot`, including the exit code, signal or explicit kill. The activity keeps its launching turn when another turn is active. |
+| `_x.ai/session/update` | Grok replays task and turn events through this envelope on `session/load`. Its `_meta.isReplay` and `agentTimestampMs` distinguish history from live delivery and preserve provider times. |
+| `initialize`, `_x.ai/models/update` | Reads the initial model menu from Grok’s `_meta.modelState`. A subsequent push replaces the backend menu, including an explicit empty menu. A session's own model changes arrive separately. Identical menus produce no additional catalog write. |
+| `_x.ai/mcp/server_status` | Routes each server's startup state and failure reason to the owning app thread. During creation, the latest state per server waits for Grok's session ID to bind to that thread. |
+| `_x.ai/folder_trust/request`, `$/cancel_request` | The client advertises interactive folder trust, binds the request to the workspace and thread, and answers or withdraws the operator prompt. |
 
-Development runs enable managed builds by default and check once per Electron
-process, which makes a fresh `pnpm dev` pick up a newly published downstream
-build. Packaged apps keep the setting off by default, require the PwrDrvr Apple
-or Windows signing identity when it is turned on, and check at most once per 24
-hours. **Check for updates** on the provider's PwrAgent build row forces one,
-as does the provider's Refresh button.
-Offline and failed checks retain the last verified managed build; if none is
-cached, ordinary PATH and bundled discovery continue unchanged. Disabling Grok
-also disables release checks. Operators can turn off only the managed-build
-behavior without disabling Grok itself.
+The local capture is
+`apps/desktop/.local/protocol-captures/grok-skill-picker/wire-tasks-load.jsonl`.
+The checked-in transport regressions use the same envelopes with fixture IDs.
 
-## Build tracks: Latest and Prerelease
+### Native turns in Grok 1.0.104
 
-The managed channel publishes on two tracks, selected in Settings → AI
-Providers → Grok → **Build track**, and stored as
-`[acp_agents.grok] managed_build_channel`:
+A running native prompt on the parent session owns its own PwrAgent turn. The
+owner uses the same ID for admission, streamed items, usage, cancellation and
+completion. The launching operator turn keeps its PwrAgent ID and settles on
+its own `session/prompt` reply. Grok's queue entries never enter PwrAgent's
+outgoing queue.
 
-- **Latest** (default) installs only releases promoted out of testing — a
-  GitHub release whose Pre-release flag is clear.
-- **Prerelease** installs the newest release, promoted or not.
+| Capture | Observed wire order |
+| --- | --- |
+| Background command | The original prompt replied after launching `sleep 8`. Grok announced a running `task-completed-<task_id>`, then reported `task_completed` with `will_wake: true`. The earlier exit-7 capture delivered the result before the running announcement. |
+| Native schedule | `scheduler_create` produced `scheduled_task_fired` on the parent. The scheduled child ran under a different session ID. The parent prompt replied, the child completed, and the parent received `subagent_finished` with `will_wake: true`. The subsequent parent queue snapshot identified `subagent-completed-<subagent_id>`. |
+| Interjection | During a background wake, `_x.ai/interject` returned `status: queued`. Grok streamed the requested addition under the running wake's prompt ID. |
+| Cancellation | Sending `session/cancel` after the wake's running announcement produced `turn_completed` with the same `prompt_id` and `stop_reason: cancelled`. |
 
-Track selection follows semantic-version precedence, never the order GitHub
-returned the releases: a promotion is published against a release that already
-existed, and a repair to an older line can be published last. When the newest
-release is a promoted one, both tracks resolve to the same tag; Prerelease
-stays selectable in that state, because that is where a build sits between
-publication and promotion, and it is when an operator opts in to the next one.
+For both completed wakes, standard chunks carried the parent prompt ID in
+`_meta.promptId`. The signed `response_completed` reported model-call usage.
+The vendor `turn_completed` supplied the turn total and `prompt_id`. No
+second client prompt request was outstanding. A scheduler fire or a
+`will_wake` result alone does not start an owner turn.
 
-The publishing workflow is what makes the tracks mean anything: publish a build
-for testing, run it on the Prerelease track, then mark the release Latest once
-it holds up. Operators on Latest never see the untested build. GitHub does not
-allow a pre-release to also be the latest release, so promoting one clears its
-Pre-release flag.
+On `session/load`, Grok included a hidden synthetic user reminder and replayed
+folded assistant chunks with the original prompt identity. That history
+restores the answer without admitting another turn or recording more usage.
+The two sanitized wire projections retain the observed ordering and relevant
+fields in `apps/desktop/src/main/__tests__/fixtures/grok-native-wakes/`.
+The raw recordings from the official CLI are under the ignored
+`apps/desktop/.local/protocol-captures/grok-owner-wake/` directory in the
+capture worktree.
 
-Switching the track forces a release check immediately rather than waiting out
-the 24-hour window, and installs that track's build even when it is a step back
-from what is running — a downgrade is the point of moving from Prerelease to
-Latest.
+The ACP session metadata budget is two SQLite commits per completed wake
+(24,720 observed WAL bytes) and three when the connection drops mid-wake
+(37,080 bytes). Ten completed wakes per day at that measured cost produce
+about 0.25 MB of WAL. Repeated chunks add no commits. The separate budget for
+a viewed wake includes the owner lifecycle, the flushed usage ledger and the
+persisted transcript usage activity. It measures six commits and 148,320 WAL
+bytes for one wake, or about 1.48 MB for ten such wakes per day.
 
-The verified download is machine-wide, and it holds one build. A check that
-finds the cached build was installed for the other track ignores its TTL and
-re-checks, so a profile on Latest is never handed a build a profile on
-Prerelease installed. Two profiles on the same machine following different
-tracks therefore reinstall in turn rather than sharing, which costs a download
-each time the tracks disagree.
+### Shell execution and worktree PATH
 
-Each check records what both tracks resolved to, so the pane can name each
-track's version without a second network round trip. One case cannot: when the
-unauthenticated GitHub API is rate-limited, PwrAgent falls back to the public
-Atom feed, which carries tags rather than release records and cannot say which
-of them are promoted. That fallback serves the Prerelease track only. The
-Latest track keeps its cached build for that cycle instead, and the pane shows
-its version as `Unavailable` — meaning "not observed", never "no such build".
+PwrAgent leaves ACP client terminal support off for Grok so its native shell
+tool handles execution. With terminal support advertised, Grok 1.0.92 and
+1.0.96 sent the entire shell invocation in `terminal/create.command` and
+omitted `args`. For example, Node tried to spawn
+`/opt/homebrew/bin/bash -lc 'echo ok'` as one executable and returned
+`ENOENT` even with Homebrew Bash installed. A longer command in the same field
+returned `ENAMETOOLONG` on macOS. In the delegated path, Grok selected the
+first Bash on `PATH` even with `SHELL=/bin/zsh`. With Homebrew removed from
+`PATH`, it selected `/bin/bash`.
 
-## Two channels, never crossed
+The same commands succeeded through Grok's native tool. Grok ran separate
+login shells to capture startup state before running the non-login command shell.
+It prepended the captured login `PATH` to the inherited worktree `PATH`, so a
+login profile could still shadow a worktree executable. Both
+`toolset.bash.login_shell_capture = false` and `GROK_LOGIN_ENV=0` disabled
+function and alias replay in those builds while leaving the login `PATH`
+capture active. Preserving the worktree's executable precedence requires a
+Grok-side change.
 
-An operator can be running either an xAI Grok CLI or a PwrAgent build. They are
-different products from different publishers, with different version strings
-(`1.0.5` against `1.0.4-pwragent.2`), different release pages, and different
-updaters — so no surface may describe one in the other's terms:
+## Legacy config keys
 
-- Settings → AI Providers → Grok labels every detected binary with the channel
-  that publishes it, and the PwrAgent build row reports the installed tag, when
-  the last release check ran, and whether the newest verified build is the one
-  running.
-- The xAI update notice names that channel, cites only xAI versions, and links
-  x.ai/build. It never renders for a PwrAgent build.
-- The PwrAgent-build notice names that channel and links the release page for
-  its own tag under `pwrdrvr/grok-build`. It fires only when a manual path pins
-  an older managed version, because that is the one state PwrAgent cannot
-  resolve on its own — otherwise the newest verified build installs itself.
-
-Which channel a runtime belongs to is decided by **provenance**, not by whether
-it is the newest build: any command under `~/.pwragent/agents/grok/versions/`
-(or inside the packaged app) is a PwrAgent build, even after the channel has
-published a newer tag. `GROK_INSTALLER=pwragent` still reaches the spawned
-process, but it is no longer the only marker — discovery sets that stamp by
-comparing against the command the current release check resolved, and a pinned
-older version, or any build present while a check failed, would otherwise change
-channel and collect an xAI update notice.
-
-## Pinning a build with a manual path
-
-A manual path is an explicit pin and always wins. Pointing one at a version
-directory under `~/.pwragent/agents/grok/versions/` freezes that build: newer
-verified builds keep downloading and never run. The Manual path row says so
-whenever it is doing that, and **Use newest build** clears it. With managed
-builds on, discovery already ranks the newest managed build ahead of every PATH
-install, so no override is needed to prefer one.
-
-## Permission selector compatibility
-
-Grok's native Auto mode reviews tool calls with its own classifier. PwrAgent
-does not supply a provider-independent approval reviewer. Codex and Claude
-likewise run their own Auto reviewers.
-
-When a Grok runtime advertises an ACP `permission_mode` config option with
-category `mode`, that selector owns permission state, including Auto when
-available.
-PwrAgent must not also send the legacy `/always-approve` control prompts:
-those prompts represent only Default and Full Access. Native ACP modes such as
-Default and Plan control planning independently; they do not replace permission
-controls. Builds without the permission selector retain the two-option fallback.
-A client-wide `x.ai/yolo_mode_changed` notification is unsuitable for this
-integration because multiple threads can share a Grok process.
-
-## Updating the pin
-
-1. Sync and test the `pwragent` branch of the downstream Grok fork.
-2. Publish a new signed `pwragent-v<upstream>-pwragent.<revision>` tag.
-3. Wait for all four assets and `SHA256SUMS` to be published.
-4. Update `apps/desktop/grok-bundle.json` to the new immutable tag and exact
-   asset names.
-5. Run ACP discovery tests and a PwrAgent package dry run before cutting the
-   desktop release.
-
-Do not reuse or replace an existing Grok release tag. The fork workflow rejects
-attempts to overwrite an existing downstream release.
+The former fork settings `[acp_agents.grok].managed_builds` and
+`[acp_agents.grok].managed_build_channel` are registered in
+`LEGACY_SETTINGS_RETIREMENTS` and no longer written.

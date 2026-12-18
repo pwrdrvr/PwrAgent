@@ -1,0 +1,479 @@
+// Standalone macOS proof. Only a disposable Simulator receives the test CA.
+// Bundle into .local as described in apps/ios/README.md.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, request as httpsRequest } from "node:https";
+import { createServer as createOrigin } from "node:http";
+import { createRequire } from "node:module";
+import { connect } from "node:net";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { buildThreadIdentityKey } from "../packages/shared/src/contracts/navigation";
+import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
+import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
+import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
+import { createConnectRoute, federationSocketPath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
+import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
+import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
+import { DURABLE_TURN_REQUEST_SCHEMA } from "../packages/sqlite-storage/src/durable-turn-request-schema";
+import { PWF3_COMMAND_RECEIPT_SCHEMA } from "../packages/sqlite-storage/src/pwf3-command-receipt-schema";
+import { SqliteDurableTurnRequestStore } from "../packages/sqlite-storage/src/durable-turn-request-store";
+
+const { buildSync } = createRequire(resolve("package.json"))("esbuild");
+const tool = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { encoding: "utf8", timeout: 180000 }).trim();
+const sim = (...args: string[]) => tool("xcrun", "simctl", ...args);
+
+test("installed iPhone app pairs, reads, sends once and sees a new page over encrypted PWF3", { timeout: 300000 }, async t => {
+  const dir = mkdtempSync(resolve(".local/iphone-test-"));
+  const device = sim("create", "PwrAgent Connect Test", process.env.PHONE_TYPE ?? "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    process.env.PHONE_RUNTIME ?? "com.apple.CoreSimulator.SimRuntime.iOS-26-2");
+  t.after(() => {
+    try { sim("shutdown", device); } finally { sim("delete", device); rmSync(dir, { recursive: true, force: true }); }
+  });
+  const capture = (name: string) => sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  sim("bootstatus", device, "-b");
+  const id = randomUUID();
+  const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
+  const pair = new PhonePairing();
+  const qr = pair.begin();
+  const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
+    access: "oauth", team: "fixture.cloudflareaccess.com",
+    key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
+  const secondIdentity = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
+  const secondPair = new PhonePairing();
+  const secondQr = secondPair.begin();
+  const secondParams = new URLSearchParams({ id: secondIdentity.id, name: "Office", host: "office.example.com",
+    access: "oauth", team: "fixture.cloudflareaccess.com", key: Buffer.from(secondIdentity.key).toString("base64url"),
+    nonce: secondQr.nonce, expires: String(secondQr.expires) });
+  let secondApproved: string | undefined;
+  const lifetime = new AbortController();
+  t.after(() => lifetime.abort());
+  let approved: string | undefined;
+  let refresh = () => {};
+  let sends = 0;
+  let requestId: string | undefined;
+  let receipts = 0;
+  let refusedReply: string | undefined;
+  let missing = 0;
+  let drop = () => {};
+  const messages = [
+    { id: "0", role: "user", origin: { kind: "automation" }, text: "Check the preview." },
+    { id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" },
+  ];
+  const Database = createRequire(resolve("packages/sqlite-storage/package.json"))("better-sqlite3");
+  const file = join(dir, "receipts.db");
+  let raw = new Database(file);
+  raw.exec(DURABLE_TURN_REQUEST_SCHEMA);
+  raw.exec(PWF3_COMMAND_RECEIPT_SCHEMA);
+  const owner = () => new DurableTurnRequestService({
+    ownerInstanceId: id,
+    storage: new SqliteDurableTurnRequestStore({ raw } as ConstructorParameters<typeof SqliteDurableTurnRequestStore>[0]),
+    authorize: async (scope, request) => {
+      assert.equal(scope, durableFederationCallerScope(id, "phone:device-" + approved));
+      assert.equal(request.threadId, "a");
+      assert.equal(request.backend, "codex");
+    },
+    dispatch: async request => {
+      sends++;
+      assert.deepEqual(request.input, [{ type: "text", text: "Check pairing first." }]);
+      messages.push({ id: "2", role: "user", text: "Check pairing first." },
+        { id: "3", role: "assistant", text: "Pairing verified. Both screens show the same code." });
+      return { backend: "codex", threadId: "a", turnId: "one" };
+    },
+  });
+  let ledger = owner();
+  let listed = false;
+  const rotationStarted = Promise.withResolvers<void>();
+  const resumeRotation = Promise.withResolvers<void>();
+  const service = new ConnectReads({
+    index: async () => {
+      listed = true;
+      return { threads: [{
+        id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
+        source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+        checkoutProject: { label: "Mobile", key: "mobile" }, summary: "The preview is ready. Which screen should we check first?",
+      }] };
+    },
+    read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
+    replies: {
+      ownerId: () => id,
+      submit: async (scope, submission, digest) => {
+        const { clientRequest, request } = submission;
+        assert.equal(scope, "phone:device-" + approved);
+        if (request.input[0].text === "Recover this draft.") {
+          assert.equal(refusedReply, undefined);
+          refusedReply = clientRequest.id;
+          throw new Error("Refused before creating a receipt");
+        }
+        assert.deepEqual(request, { backend: "codex", threadId: "a", input: [{ type: "text", text: "Check pairing first." }] });
+        requestId = clientRequest.id;
+        const receipt = await ledger.submit(durableFederationCallerScope(id, scope), submission, digest);
+        // Lose the reply after dispatch. Reconnect must query the receipt,
+        // without resubmitting the user's text.
+        drop();
+        raw.close();
+        raw = new Database(file);
+        ledger = owner();
+        return receipt;
+      },
+      get: async (scope, request) => {
+        assert.equal(scope, "phone:device-" + approved);
+        if (request.id === refusedReply) {
+          missing++;
+          return null;
+        }
+        assert.equal(request.id, requestId);
+        receipts++;
+        // Exercise the observable stages of a queued turn before replaying
+        // the real, persisted dispatch result.
+        const saved = await ledger.get(durableFederationCallerScope(id, scope), request);
+        if (receipts <= 2) return { ...saved, state: receipts === 1 ? "accepted" : "dispatching", result: undefined };
+        if (receipts === 3) return { ...saved, state: "accepted", result: { ...saved.result, queueStatus: "queued" } };
+        messages.push({ id: "4", role: "assistant", text: "Back online." });
+        service.invalidate(new Set([JSON.stringify(["codex", "a"])]));
+        return saved;
+      },
+    },
+  });
+  const route = createConnectRoute({
+    identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
+    local: {
+      pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
+      pairing: () => !!pair.current,
+      observe: pair.observe,
+      subscribe: callback => { refresh = callback; return () => {}; },
+    },
+  }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
+  // The read-only computer has the same backend and thread id.
+  const second = new ConnectReads({
+    index: async () => ({
+      threads: [
+        { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+          checkoutProject: { label: "Workspace", key: "workspace" },
+          prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
+            url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
+            changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
+            baseRefName: "main", headRefName: "checkout", state: "passing" }] },
+        { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
+          inbox: { inInbox: false }, updatedAt: Date.now(), summary: "The first 12 tests passed." },
+      ],
+      approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
+    }),
+    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread." }],
+      pagination: { hasPreviousPage: false } } }),
+  });
+  const office = createConnectRoute({
+    identity: secondIdentity, signal: lifetime.signal, origin: "null", handle: second.handle, closed: second.closed,
+    local: {
+      pins: () => secondApproved ? [{ id: "device-" + secondApproved, key: Buffer.from(secondApproved, "base64url"), scopes: 3n }] : [],
+      pairing: () => !!secondPair.current,
+      observe: secondPair.observe,
+      subscribe: () => () => {},
+    },
+  }, { hostname: "office.example.com", verify: async (_, token) => token === "edge-assertion" });
+  let origins = 0, refreshes = 0, signIns = 0, refused = 0;
+  const origin = createOrigin((_, response) => {
+    origins++;
+    response.writeHead(404).end();
+  });
+  origin.on("upgrade", (req, socket, head) => {
+    origins++;
+    assert.equal(req.headers["x-pwragent-device"], "1");
+    (req.headers.host === "office.example.com" ? office : route).upgrade(req, socket, head);
+  });
+  origin.listen(0, "127.0.0.1");
+  await once(origin, "listening");
+  const port = origin.address().port;
+  t.after(() => origin.close());
+  const cert = join(dir, "cert.pem"), key = join(dir, "key.pem");
+  tool("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", key, "-out", cert,
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-addext", "extendedKeyUsage=serverAuth");
+  sim("keychain", device, "add-root-cert", cert);
+  const result = Promise.withResolvers<void>();
+  const seen = new Set<string>();
+  let challenge = "", redirect = "";
+  const proxy = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+    const url = new URL(req.url!, edge);
+    const json = (data: object) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(chunk);
+    const raw = Buffer.concat(body).toString();
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return json({ authorization_endpoint: edge + "/authorize", registration_endpoint: edge + "/register",
+        token_endpoint: edge + "/token", code_challenge_methods_supported: ["S256"] });
+    }
+    if (url.pathname === "/register") {
+      const registration = JSON.parse(raw);
+      if (registration.resource === "https://office.example.com") resumeRotation.resolve();
+      assert.equal(registration.token_endpoint_auth_method, "none");
+      redirect = registration.redirect_uris[0];
+      assert.match(redirect, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+      return json({ client_id: "phone" });
+    }
+    if (url.pathname === "/authorize") {
+      const query = url.searchParams;
+      assert.equal(query.get("redirect_uri"), redirect);
+      assert.equal(query.get("resource"), approved ? "https://office.example.com" : "https://gateway.example.com");
+      assert.equal(query.get("code_challenge_method"), "S256");
+      challenge = query.get("code_challenge")!;
+      return res.writeHead(302, { Location: redirect + "?code=fixture&state=" + query.get("state") }).end();
+    }
+    if (url.pathname === "/token") {
+      const form = new URLSearchParams(raw);
+      const officeToken = form.get("resource") === "https://office.example.com";
+      if (!officeToken) assert.equal(form.get("resource"), "https://gateway.example.com");
+      assert.equal(form.get("client_id"), "phone");
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(form.get("code"), "fixture");
+        assert.equal(form.get("redirect_uri"), redirect);
+        assert.equal(createHash("sha256").update(form.get("code_verifier")!).digest("base64url"), challenge);
+        if (++signIns === 1) return json({ access_token: "denied", refresh_token: "unused", expires_in: 900 });
+        if (officeToken) return json({ access_token: "office", refresh_token: "unused", expires_in: 900 });
+        return json({ access_token: "first", refresh_token: "rotate+once", expires_in: 10 });
+      }
+      assert.equal(form.get("grant_type"), "refresh_token");
+      if (form.get("refresh_token") !== (refreshes ? "rotated-" + refreshes : "rotate+once")) {
+        result.reject(new Error("Reused a consumed refresh token after navigation"));
+        return res.writeHead(401).end();
+      }
+      refreshes++;
+      // Keep grants short until the first inventory is shown. Hold the next
+      // rotation across navigation, after consuming the old token.
+      if (listed) {
+        rotationStarted.resolve();
+        await resumeRotation.promise;
+      }
+      return json({ access_token: "next", refresh_token: "rotated-" + refreshes, expires_in: listed ? 900 : 10 });
+    }
+    res.writeHead(401).end();
+  });
+  proxy.on("upgrade", (request, socket, head) => {
+    if (request.url?.startsWith("/test/")) {
+      const event = request.url.slice(6);
+      if (event === "switch-owner") {
+        void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+      }
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      if (seen.has(event)) return;
+      if (!event.startsWith("code/") || pair.current?.candidate) seen.add(event);
+      if (event.startsWith("code/") && pair.current?.candidate) {
+        const { code, key } = pair.current.candidate;
+        if (event.slice(5) !== code) result.reject(new Error("Different approval code"));
+        else {
+          capture("approval");
+          approved = pair.consume(qr.nonce, key);
+        }
+      }
+      if (event.startsWith("code/") && secondPair.current?.candidate) {
+        const { code, key } = secondPair.current.candidate;
+        assert.equal(event.slice(5), code);
+        assert.notEqual(key, approved);
+        secondApproved = secondPair.consume(secondQr.nonce, key);
+      }
+      if (event === "dashboard") capture("dashboard");
+      if (event === "review") capture("review");
+      if (event === "sent") {
+        capture("sent");
+        approved = undefined;
+        refresh();
+      }
+      if (event === "revoked") result.resolve();
+      if (event.startsWith("error")) result.reject(new Error(event));
+      return;
+    }
+    assert.equal(request.url, federationSocketPath);
+    assert.equal(request.headers["x-pwragent-device"], "1");
+    const officeRequest = request.headers.authorization === "Bearer office";
+    if (!officeRequest && request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
+      if (request.headers.authorization === "Bearer denied") {
+        assert.equal(origins, 0);
+        refused++;
+      }
+      socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    delete request.headers.authorization;
+    request.headers.host = officeRequest ? "office.example.com" : "gateway.example.com";
+    request.headers["cf-access-jwt-assertion"] = "edge-assertion";
+    const upstream = connect(port, "127.0.0.1");
+    if (!officeRequest) drop = () => { socket.destroy(); upstream.destroy(); };
+    socket.on("error", () => upstream.destroy());
+    socket.on("close", () => upstream.destroy());
+    upstream.on("error", () => socket.destroy());
+    upstream.on("close", () => socket.destroy());
+    upstream.write("GET " + request.url + " HTTP/1.1\r\n" + Object.entries(request.headers)
+      .map(([k, v]) => k + ": " + v).join("\r\n") + "\r\n\r\n");
+    upstream.write(head);
+    socket.pipe(upstream).pipe(socket);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => { proxy.close(); proxy.closeAllConnections(); });
+  const endpoint = "wss://127.0.0.1:" + proxy.address().port;
+  const edge = endpoint.replace("wss:", "https:");
+  for (const upgrade of [true, false]) {
+    const denied = httpsRequest(edge + federationSocketPath, { ca: readFileSync(cert), agent: false, headers: upgrade
+      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3", "X-PwrAgent-Device": "1" } : {} });
+    denied.end();
+    const [response] = await once(denied, "response");
+    assert.equal(response.statusCode, 401);
+    response.resume();
+  }
+  assert.equal(origins, 0);
+  const app = join(dir, "ios");
+  mkdirSync(app);
+  for (const name of ["Web", "PwrAgent.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+    cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
+  }
+  cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
+  const page = join(app, "Web/index.html");
+  writeFileSync(page, readFileSync(page, "utf8").replace("connect-src 'none'", "connect-src " + endpoint));
+  // Use the real native client, PKCE, callback listener and Keychain. Only the
+  // disposable target maps Access to local TLS and replaces the browser click.
+  const swift = readFileSync("apps/ios/Access.swift", "utf8")
+    .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
+    .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
+    .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
+    .replace('"wss://" + host + "/v3/fed/ws"', '"' + endpoint + federationSocketPath + '"')
+    .replace(/let browser = ASWebAuthenticationSession[\s\S]*?if !browser.start\(\) \{ self.close\(\) \}/, `
+              let http = URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: .main)
+              let (_, response) = try await http.data(from: url)
+              guard let location = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location"),
+                let destination = URL(string: location), destination.host == "127.0.0.1"
+              else { throw AccessError.invalid }
+              let (_, result) = try await http.data(from: destination)
+              guard (result as? HTTPURLResponse)?.statusCode == 302, let code = self.code else { throw AccessError.invalid }
+              self.complete?(.success(code))
+              self.complete = nil
+    `);
+  assert.ok(swift.includes(endpoint + federationSocketPath));
+  assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
+  writeFileSync(join(app, "Access.swift"), swift);
+  buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
+    outfile: join(app, "Web/client.js"), banner: { js: `
+      const RealSocket = WebSocket;
+      window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
+      function notify(event) { new RealSocket("${endpoint}/test/" + event); }
+      window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
+    ` }, footer: { js: `
+      window.pairPhone("pwragent-mobile://pair?${params}");
+      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false;
+      setInterval(() => {
+        const q = s => document.querySelector(s);
+        const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
+        if (q("#main .primary")) q("#main .primary").click();
+        if (q("code")) notify("code/" + q("code").textContent);
+        if (q(".review")) {
+          if (q("#status").textContent !== "Reading review…") q(".review").click();
+          return;
+        }
+        if (q("#title").textContent === "Review" && !reviewed) {
+          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#main").textContent.includes("passing")) return notify("error/review");
+          reviewed = true; notify("review");
+          return;
+        }
+        if (q("#title").textContent === "Review") {
+          q("#back").click();
+          q("#tabs button").click();
+          return;
+        }
+        if (q(".thread")) {
+          if (!paired) {
+            paired = true;
+            const gate = new RealSocket("${endpoint}/test/switch-owner");
+            gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
+            q("#refresh").click();
+            return;
+          }
+          const rows = [...document.querySelectorAll(".thread")];
+          if (rows.length !== 3) return;
+          const office = rows.find(row => row.textContent.includes("Office"));
+          const studio = rows.find(row => row.textContent.includes("Studio"));
+          if (!studio || !office) return notify("error/owner-collision");
+          if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
+          if (!reviewed) { q("#tabs button:nth-child(3)").click(); return; }
+          (readOnly ? studio : office).click();
+        }
+        if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
+          if (!q("footer").hidden) return notify("error/office-grants");
+          readOnly = true;
+          q("#back").click();
+          return;
+        }
+        const editor = q("footer .row textarea");
+        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
+        if (q("footer").hidden) return;
+        if (step === 0 && q("article")) {
+          if (q("article small").textContent !== "Automation") return notify("error/message-origin");
+          step++;
+          editor.value = "Recover this draft.";
+          q("#send").click();
+        } else if (step === 1 && action("Check delivery")) {
+          step++;
+          action("Check delivery").click();
+        } else if (step === 2 && action("Resolve")) {
+          step++;
+          editor.value = "Newer draft";
+          editor.dispatchEvent(new Event("input"));
+          action("Resolve").click();
+          if (action("Restore draft") || q("#receipt textarea")?.value !== "Recover this draft."
+            || editor.value !== "Newer draft") return notify("error/draft-conflict");
+          action("Back").click();
+          editor.value = "";
+          editor.dispatchEvent(new Event("input"));
+          action("Resolve").click();
+          if (!action("Restore draft")) return notify("error/no-recovery");
+          action("Restore draft").click();
+        } else if (step === 3 && !q("#send").disabled) {
+          if (editor.value !== "Recover this draft.") return notify("error/lost-text");
+          step++;
+          editor.value = "Check pairing first.";
+          editor.dispatchEvent(new Event("input"));
+          q("#send").click(); q("#send").click();
+        } else if (step >= 4 && step <= 6 && action("Check delivery")) {
+          const queued = q("#receipt").textContent.includes("Queued on computer");
+          if (queued !== (step === 6)) return notify("error/wrong-queue-status-" + step);
+          step++;
+          action("Check delivery").click();
+        }
+        if (!sent && q("#main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
+          if (q("#title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
+          sent = true; notify("sent");
+        }
+      }, 500);
+    ` } });
+  const output = join(dir, "DerivedData");
+  tool("xcodebuild", "-quiet", "-project", join(app, "PwrAgent.xcodeproj"), "-scheme", "PwrAgent", "-configuration",
+    "Debug", "-destination", "id=" + device, "-derivedDataPath", output, "-jobs", "4", "build");
+  const product = join(output, "Build/Products/Debug-iphonesimulator/PwrAgent.app");
+  const info = (key: string) => tool("plutil", "-extract", key, "raw", join(product, "Info.plist"));
+  const bundleId = info("CFBundleIdentifier");
+  assert.equal(bundleId, "org.example.PwrAgent.Simulator");
+  const primaryIcon = "CFBundleIcons.CFBundlePrimaryIcon";
+  assert.equal(info(primaryIcon + ".CFBundleIconName"), "icon");
+  assert.ok(statSync(join(product, "Assets.car")).size > 0);
+  // iOS 18 also needs the flattened Home Screen icon generated by actool.
+  const fallback = info(primaryIcon + ".CFBundleIconFiles.0");
+  assert.ok(statSync(join(product, fallback + "@2x.png")).size > 0);
+  sim("install", device, product);
+  sim("launch", device, bundleId);
+  const timer = setTimeout(() => { capture("failure"); result.reject(new Error("Simulator did not finish")); }, 45000);
+  try { await result.promise; } finally {
+    clearTimeout(timer);
+    sim("terminate", device, bundleId);
+    raw.close();
+  }
+  assert.ok(origins >= 3);
+  assert.equal(refused, 1);
+  assert.equal(signIns, 3);
+  assert.ok(refreshes >= 2);
+  assert.equal(sends, 1);
+  assert.equal(missing, 1);
+  assert.equal(receipts, 4);
+});

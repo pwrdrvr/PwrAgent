@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PR Artifact Chips and Previews UX Review</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Geist+Mono:wght@400;500&amp;display=swap" rel="stylesheet" />
+<style>
+/* ---------- Tokens: copied from apps/desktop/src/renderer/src/styles/app.css ---------- */
+:root {
+  --font-sans: "Geist Sans", "Geist", "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --bg-app: #000000;
+  --bg-sidebar: #050505;
+  --bg-panel: #0a0a0a;
+  --bg-panel-elevated: #101010;
+  --bg-panel-hover: #14110d;
+  --bg-input: #080808;
+  --border-subtle: rgba(247, 243, 235, 0.1);
+  --border-strong: rgba(247, 243, 235, 0.2);
+  --text-primary: #f7f3eb;
+  --text-secondary: #b8b0a5;
+  --text-muted: #8c857a;
+  --accent: #ff8a1f;
+  --accent-bright: #ffb35c;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
+  --accent-underline: color-mix(in srgb, var(--accent) 55%, transparent);
+  --focus-ring: var(--accent);
+  --danger-soft: rgba(185, 66, 50, 0.24);
+  --danger-text: #ffb0a1;
+  --status-ok: #5fa969;
+  --status-warning: #d99a3d;
+  --status-warning-text: var(--status-warning);
+  --status-suspended: #6b6660;
+  --status-error: #c45a3a;
+  --brand-purple: #8a6dc4;
+  --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
+  --popover-bg: color-mix(in srgb, var(--bg-panel) 98%, transparent);
+  --shadow-tint-soft: rgba(0, 0, 0, 0.32);
+  --transcript-text-size: 14px;
+  --font-weight-medium: 500;
+  color-scheme: dark;
+}
+:root.th-light {
+  --bg-app: #ffffff;
+  --bg-sidebar: #f7f4ef;
+  --bg-panel: #fdfcfa;
+  --bg-panel-elevated: #ffffff;
+  --bg-panel-hover: #f2eee6;
+  --bg-input: #ffffff;
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.18);
+  --text-primary: #1a1612;
+  --text-secondary: #524a40;
+  --text-muted: #716a62;
+  --accent: #b54a00;
+  --accent-bright: #984b00;
+  --danger-soft: rgba(138, 31, 18, 0.12);
+  --danger-text: #8a1f12;
+  --status-ok: #2c7b3b;
+  --status-warning: #a66900;
+  --status-warning-text: #925a00;
+  --status-error: #a64528;
+  --brand-purple: #6a4ba8;
+  --shadow-tint-soft: rgba(0, 0, 0, 0.14);
+  color-scheme: light;
+}
+
+/* ---------- Review page chrome (not product UI) ---------- */
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg-app); color: var(--text-primary); font-family: var(--font-sans); }
+body { font-size: 14px; line-height: 1.5; }
+.page { max-width: 1180px; margin: 0 auto; padding: 32px 28px 96px; }
+.toolbar { position: sticky; top: 0; z-index: 50; display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 10px 28px; border-bottom: 1px solid var(--border-subtle); background: color-mix(in srgb, var(--bg-app) 92%, transparent); backdrop-filter: blur(8px); }
+.toolbar__title { font-weight: 600; font-size: 13px; margin-right: auto; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; }
+.seg button { appearance: none; border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; padding: 4px 10px; min-height: 26px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border-subtle); }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text-primary); }
+.seg button:focus-visible, .rv-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.seg-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.eyebrow { color: var(--text-muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; margin: 0 0 6px; }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.01em; }
+h2 { font-size: 18px; margin: 0; }
+h3 { font-size: 13px; margin: 18px 0 8px; color: var(--text-secondary); font-weight: 600; }
+.lede { color: var(--text-secondary); max-width: 860px; margin: 0; }
+.rule { border: 0; border-top: 1px solid var(--border-subtle); margin: 36px 0 20px; }
+.section-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.section-head .num { font-family: var(--font-mono); color: var(--accent); font-size: 13px; }
+.body { color: var(--text-secondary); max-width: 860px; margin: 8px 0 0; flex-basis: 100%; }
+code { font-family: var(--font-mono); font-size: 0.92em; color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 7%, transparent); padding: 0 4px; border-radius: 4px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 12px; }
+.tbl th, .tbl td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); }
+.tbl th { color: var(--text-muted); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+.tbl td:first-child { color: var(--text-secondary); width: 24%; }
+.frame { position: relative; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-app); overflow: hidden; }
+.frame__cap { display: flex; justify-content: space-between; gap: 12px; font-size: 11px; color: var(--text-muted); margin: 14px 0 6px; font-family: var(--font-mono); }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; align-items: start; }
+.cols--cards { grid-template-columns: repeat(auto-fill, minmax(288px, 1fr)); }
+.pad { padding: 16px 18px; }
+.pin { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: #160a00; font-size: 10px; font-weight: 700; font-family: var(--font-mono); vertical-align: middle; }
+.th-light .pin { color: #ffffff; }
+.notes { margin: 8px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; }
+.notes li { margin: 3px 0; }
+.flag { font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border-strong); color: var(--text-secondary); vertical-align: middle; }
+.flag--bug { border-color: var(--status-error); color: var(--danger-text); }
+.flag--new { border-color: var(--accent-border); color: var(--accent-bright); }
+.vp-scroll { overflow-x: auto; padding-bottom: 6px; }
+.rv-btn { appearance: none; border: 1px solid var(--border-strong); background: transparent; color: var(--text-secondary); border-radius: 6px; font: inherit; font-size: 12px; padding: 4px 10px; min-height: 26px; cursor: pointer; }
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 300; max-width: min(92vw, 640px); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg-panel-elevated); color: var(--text-secondary); font-size: 12px; font-family: var(--font-mono); box-shadow: 0 12px 28px var(--shadow-tint-soft); opacity: 0; pointer-events: none; transition: opacity 160ms ease; }
+.toast.is-on { opacity: 1; }
+
+/* ---------- Faux app window for the live frame ---------- */
+.win { display: grid; grid-template-columns: var(--sb-w, 240px) 1fr; min-height: 640px; background: var(--bg-app); }
+.win__sidebar { border-right: 1px solid var(--border-subtle); background: var(--bg-sidebar); padding: 14px 10px; }
+.win__sidebar .sb-row { height: 30px; border-radius: 6px; margin-bottom: 4px; background: color-mix(in srgb, var(--text-primary) 4%, transparent); }
+.win__sidebar .sb-row.is-active { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.win__main { min-width: 0; padding: 18px 20px 28px; }
+.transcript { display: flex; flex-direction: column; gap: 8px; max-width: 760px; margin: 0 auto; }
+
+/* ---------- Transcript primitives (from app.css) ---------- */
+.transcript-message { width: min(100%, 760px); max-width: 84%; align-self: flex-start; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel-elevated); }
+.transcript-message--user { width: fit-content; max-width: min(82%, 720px); align-self: flex-end; padding: 10px 14px; background: color-mix(in srgb, var(--text-primary) 5.5%, var(--bg-app)); }
+.transcript-message--assistant { width: 100%; max-width: 100%; padding: 4px 0; border-color: transparent; border-radius: 0; background: transparent; }
+.transcript-message__role { color: var(--text-muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+.transcript-message__text { margin: 4px 0 0; display: flex; flex-direction: column; gap: 10px; font-size: var(--transcript-text-size); line-height: 1.6; }
+.thread-markdown > * { margin: 0; }
+.thread-markdown ul { padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
+.transcript-message__link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--accent-underline); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.transcript-message__link:hover { color: var(--accent-bright); text-decoration-color: currentColor; }
+
+/* ---------- PR chip (as built) ---------- */
+.pr-chip { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; height: 22px; min-width: 0; max-width: 100%; vertical-align: -5px; cursor: pointer; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-panel-elevated); color: var(--text-primary); font-family: var(--font-mono); font-size: 11px; font-weight: var(--font-weight-medium); line-height: 1; user-select: none; transition: background 120ms ease, border-color 120ms ease; }
+.pr-chip:hover, .pr-chip:focus-visible, .pr-chip.is-linked { border-color: var(--accent-border); background: var(--bg-panel-hover); }
+.pr-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.pr-chip > * { flex-shrink: 0; }
+.pr-chip__dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--status-suspended); }
+.pr-chip--passing .pr-chip__dot { background: var(--status-ok); }
+.pr-chip__label { white-space: nowrap; line-height: normal; }
+
+/* ---------- NEW: PR Artifact chip ---------- */
+.pr-chip--artifact { gap: 5px; padding: 0 8px 0 7px; font-family: var(--font-sans); font-size: 12px; }
+.pr-chip--artifact .pr-chip__mark { display: inline-flex; width: 12px; height: 12px; color: var(--text-secondary); }
+.pr-chip--artifact .pr-chip__mark svg { width: 12px; height: 12px; }
+.pr-chip--artifact[data-state="loading"] .pr-chip__mark,
+.pr-chip--artifact[data-state="error"] .pr-chip__mark { color: var(--status-suspended); }
+.pr-artifact-chip__label { min-width: 0; flex-shrink: 1 !important; max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: normal; }
+.pr-artifact-chip__ctx { position: relative; padding-left: 6px; margin-left: 1px; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: normal; font-variant-numeric: tabular-nums; }
+.pr-artifact-chip__ctx::before { content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; border-left: 1px solid var(--border-strong); }
+.pr-artifact-chip__count { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: normal; margin-left: -1px; }
+
+/* ---------- Hover card (2 pages) ---------- */
+.pa-card { position: fixed; z-index: 140; width: 272px; max-width: calc(100vw - 32px); border: 1px solid var(--border-strong); border-radius: 8px; background: var(--popover-bg); box-shadow: 0 12px 28px var(--shadow-tint-soft); color: var(--text-primary); text-align: left; overflow: hidden; font-size: 12px; line-height: 1.4; }
+.pa-card[hidden] { display: none; }
+.pa-card.is-static { position: relative; z-index: auto; }
+.pa-card__viewport { overflow: hidden; touch-action: pan-y; transition: height 160ms ease; }
+.pa-card__track { display: flex; align-items: flex-start; width: 200%; transition: transform 200ms cubic-bezier(0.2, 0.7, 0.2, 1); }
+.pa-card__page { width: 50%; flex: 0 0 50%; padding: 12px 14px 0; }
+.pa-card.is-dragging .pa-card__track, .pa-card.is-dragging .pa-card__viewport { transition: none; }
+:root[data-motion="reduce"] .pa-card__track, :root[data-motion="reduce"] .pa-card__viewport { transition: none; }
+@media (prefers-reduced-motion: reduce) { .pa-card__track, .pa-card__viewport { transition: none; } }
+.pa-card__page[aria-hidden="true"] { visibility: hidden; }
+.pa-card.is-dragging .pa-card__page[aria-hidden="true"] { visibility: visible; }
+.pa-card__header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.pa-card__eyebrow { color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.pa-card__title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; margin-top: 6px; overflow: hidden; font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.pa-card__identity { margin-top: 3px; color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
+.pa-card__section { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border-subtle); }
+.pa-row { display: grid; grid-template-columns: 62px 1fr; gap: 8px; align-items: baseline; font-size: 12px; }
+.pa-row__k { color: var(--text-muted); font-size: 11px; }
+.pa-row__v { color: var(--text-secondary); min-width: 0; overflow-wrap: anywhere; }
+.pa-sha { font-family: var(--font-mono); font-size: 11px; color: var(--text-primary); }
+.fresh { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.fresh__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-suspended); flex: 0 0 auto; }
+.fresh--current .fresh__dot { background: var(--status-ok); }
+.fresh--stale .fresh__dot { background: var(--status-warning); }
+.fresh--stale { color: var(--status-warning-text); }
+.pa-caption { margin-top: 8px; color: var(--text-muted); font-size: 11px; line-height: 1.4; }
+.pa-notice { margin-top: 10px; padding: 7px 9px; border: 1px solid var(--warning-border); border-radius: 6px; background: var(--warning-surface); color: var(--text-secondary); font-size: 11.5px; }
+.pa-notice--error { border-color: color-mix(in srgb, var(--status-error) 42%, transparent); background: color-mix(in srgb, var(--status-error) 10%, transparent); }
+.fmt { display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border: 1px solid var(--border-strong); border-radius: 4px; color: var(--text-secondary); font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap; }
+.fmt svg { width: 11px; height: 11px; }
+.pa-actions { display: flex; justify-content: flex-end; gap: 4px; margin: 10px -6px 0; padding: 6px 0 0; border-top: 1px solid var(--border-subtle); }
+.pa-action { display: inline-flex; white-space: nowrap; align-items: center; gap: 5px; min-height: 24px; padding: 4px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; font-weight: var(--font-weight-medium); cursor: pointer; }
+.pa-action svg { width: 11px; height: 11px; }
+.pa-action:hover, .pa-action:focus-visible { background: var(--accent-soft); color: var(--text-primary); }
+.pa-action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.pa-action--primary { color: var(--text-primary); }
+.pa-action[disabled] { color: var(--text-muted); cursor: default; background: transparent; }
+.pa-skel { height: 10px; border-radius: 4px; background: color-mix(in srgb, var(--text-primary) 8%, transparent); margin-top: 8px; }
+.pa-list { list-style: none; margin: 8px -6px 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.pa-list button { display: grid; grid-template-columns: 14px 1fr auto; gap: 7px; align-items: center; width: 100%; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.pa-list button:hover, .pa-list button:focus-visible { background: var(--accent-soft); }
+.pa-list button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.pa-list svg { width: 12px; height: 12px; color: var(--text-secondary); }
+.pa-list__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-list__meta { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+.pa-pager { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 4px; padding: 4px 6px 6px; }
+.pa-pager__dots { display: inline-flex; gap: 0; }
+.pa-dot { position: relative; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
+.pa-dot::after { content: ""; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; border: 1px solid var(--text-muted); background: transparent; }
+.pa-dot[aria-selected="true"]::after { background: var(--text-primary); border-color: var(--text-primary); }
+.pa-dot:hover::after { border-color: var(--text-primary); }
+.pa-dot:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.pa-hint { justify-self: end; display: inline-flex; align-items: center; gap: 3px; min-height: 24px; padding: 2px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.pa-hint--prev { justify-self: start; }
+.pa-hint:hover, .pa-hint:focus-visible { color: var(--text-primary); background: var(--accent-soft); }
+.pa-hint:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.pa-hint[hidden] { visibility: hidden; display: inline-flex; }
+
+/* Page 2: the PR status card body (reuses PrStatusCard sections). */
+.prc-status { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text-secondary); font-size: 12px; }
+.prc-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--status-ok); }
+.prc-dot--merged { background: var(--brand-purple); }
+.prc-branch { margin-top: 6px; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prc-diff { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.prc-add { color: var(--status-ok); }
+.prc-del { color: var(--status-error); }
+.prc-meter { flex: 1; display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--border-subtle); }
+.prc-meter i { display: block; height: 100%; }
+.prc-merge { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px -6px 0; padding-top: 6px; border-top: 1px solid var(--border-subtle); }
+.prc-merge-btn { display: inline-flex; white-space: nowrap; align-items: center; min-height: 24px; padding: 3px 10px; border: 1px solid var(--accent-border); border-radius: 999px; background: var(--accent-soft); color: var(--text-primary); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.prc-merge-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* ---------- NEW: bottom-of-message artifact shelf ---------- */
+.artifact-shelf { margin-top: 12px; }
+.artifact-shelf__head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.artifact-shelf__head span + span { font-family: var(--font-mono); letter-spacing: 0; text-transform: none; font-weight: 500; font-size: 11px; }
+.artifact-shelf__grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(232px, 1fr)); max-width: 760px; }
+.artifact-shelf__grid[data-count="1"] { grid-template-columns: minmax(0, 420px); }
+.artifact-card { position: relative; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 10px; align-items: start; min-height: 78px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel-elevated); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
+.artifact-card:hover, .artifact-card:focus-visible, .artifact-card.is-linked { border-color: var(--accent-border); background: var(--bg-panel-hover); }
+.artifact-card:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.artifact-card__thumb { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; border: 1px solid var(--border-subtle); border-radius: 6px; background: color-mix(in srgb, var(--text-primary) 4%, var(--bg-panel)); color: var(--text-secondary); }
+.artifact-card__thumb svg { width: 18px; height: 18px; }
+.artifact-card[data-state="loading"] .artifact-card__thumb, .artifact-card[data-state="error"] .artifact-card__thumb { color: var(--status-suspended); }
+.artifact-card__body { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.artifact-card__top { display: flex; align-items: center; gap: 6px; min-width: 0; padding-right: 16px; }
+.artifact-card__ctx { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.artifact-card__name { font-size: 13px; font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-card__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; color: var(--text-muted); font-size: 11px; }
+.artifact-card__meta .pa-sha { color: var(--text-secondary); }
+.artifact-card__open { position: absolute; top: 10px; right: 10px; width: 12px; height: 12px; color: var(--text-muted); opacity: 0.7; }
+.artifact-card:hover .artifact-card__open, .artifact-card:focus-visible .artifact-card__open { color: var(--text-primary); opacity: 1; }
+.artifact-card--more { grid-template-columns: 1fr; align-items: center; justify-items: center; color: var(--text-secondary); font-size: 12px; border-style: dashed; }
+.artifact-card .pa-skel { margin-top: 4px; }
+.artifact-card__err { color: var(--text-secondary); font-size: 11px; }
+
+/* Context menu mock */
+.ctx-menu { width: 228px; padding: 4px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--popover-bg); box-shadow: 0 12px 28px var(--shadow-tint-soft); font-size: 12.5px; }
+.ctx-menu div { padding: 5px 9px; border-radius: 4px; color: var(--text-primary); }
+.ctx-menu div:first-child { background: var(--accent-soft); }
+.ctx-menu hr { border: 0; border-top: 1px solid var(--border-subtle); margin: 4px 2px; }
+</style>
+</head>
+<body>
+<div class="toolbar" role="region" aria-label="Review controls">
+  <span class="toolbar__title">PR Artifact chips &amp; previews · v1</span>
+  <span class="seg-label" id="lbl-theme">Theme</span>
+  <div class="seg" role="group" aria-labelledby="lbl-theme">
+    <button type="button" data-theme="dark" aria-pressed="true">Dark</button>
+    <button type="button" data-theme="light" aria-pressed="false">Light</button>
+  </div>
+  <span class="seg-label" id="lbl-motion">Motion</span>
+  <div class="seg" role="group" aria-labelledby="lbl-motion">
+    <button type="button" data-motion="normal" aria-pressed="true">Normal</button>
+    <button type="button" data-motion="calm" aria-pressed="false">Calm</button>
+    <button type="button" data-motion="reduce" aria-pressed="false">Reduce</button>
+  </div>
+</div>
+
+<div class="page">
+  <p class="eyebrow">PwrAgent · Transcript → GitHub PR Artifact links</p>
+  <h1>PR Artifact links: a chip that names the artifact, a card that pages to the PR, and a preview shelf</h1>
+  <p class="lede">
+    A message that links <code>…/pull/5517/artifacts/1</code> today renders a plain <code>● pwrdrvr/PwrAgent#5517</code> PR chip,
+    because <code>parsePullRequestUrl</code> matches <code>/pull/&lt;N&gt;</code> and ignores the rest of the path. The author's words
+    disappear and two different artifacts look the same. This review proposes a <b>PR Artifact chip</b> that keeps the author's text,
+    a <b>2-page hover card</b> (artifact first, its pull request one swipe away), and a <b>metadata-only preview shelf</b> under
+    assistant messages. Nothing here renders artifact bodies: every artifact opens in the system browser.
+    Frames use <code>app.css</code> tokens and measurements at true size with contrived data. Hover, swipe, click the dots and use the
+    keyboard in section 03.
+  </p>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">01</span><h2>Decisions</h2></div>
+  <table class="tbl"><thead><tr><th>Question</th><th>Decision</th></tr></thead><tbody>
+    <tr><td>Which links become artifact chips</td><td><code>https://&lt;github host&gt;/&lt;org&gt;/&lt;repo&gt;/pull/&lt;N&gt;/artifacts/&lt;K&gt;</code> (item) and <code>…/pull/&lt;N&gt;/artifacts</code> (tab). Matched <b>before</b> the PR rule, so a PR chip never claims them. Any other <code>/pull/N/…</code> sub-path keeps today's PR chip.</td></tr>
+    <tr><td>Chip label</td><td><b>The author's link text wins</b>, before and after hydration. Only a bare URL or autolink gets a generated label: the artifact's <code>name</code> once loaded, <code>Artifact #K</code> until then (<code>Artifacts</code> for the tab).</td></tr>
+    <tr><td>What says "which artifact"</td><td>A format mark in the dot's place (page with lines = Markdown <code>generic</code>, page with <code>&lt;/&gt;</code> = <code>embedded_html</code>, bare page = not loaded yet, stacked pages = tab), then the label, then a mono <code>#N</code> parent tag behind a hairline rule.</td></tr>
+    <tr><td>Click</td><td>Opens the artifact (or the tab) in the system browser through the validated HTTPS URL. Never inside PwrAgent.</td></tr>
+    <tr><td>Hover card</td><td>Two pages in one 272px card: <b>1 · Artifact</b> (default, always opens here) and <b>2 · Pull request</b> (the PR chip's card body, with its merge, watch and copy controls). Bottom pager: <code>● ○</code> dots plus a text hint.</td></tr>
+    <tr><td>Preview shelf</td><td>Under <b>completed assistant messages</b> that link at least one artifact. One card per distinct artifact, in order of first mention. Up to 3 cards, then a <code>+N more</code> tile. User messages and streaming text get chips only.</td></tr>
+    <tr><td>Data</td><td>The existing <code>listPullRequestArtifacts</code> IPC, one call per distinct PR, shared by chips, cards and the shelf. Triggered when a chip or shelf first scrolls into view. No polling, no new SQLite writes. The list response never carries <code>body</code>.</td></tr>
+  </tbody></table>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">02</span><h2>As built vs proposed <span class="flag flag--bug">bug</span></h2>
+    <p class="body">The message from PR #5517's thread, as the transcript draws it today and as proposed. Today all three links become the same PR chip and the sentences lose their nouns.</p></div>
+  <div class="cols">
+    <div><div class="frame__cap"><span>As built</span><span>3 identical PR chips</span></div>
+      <div class="frame pad"><div class="transcript-message transcript-message--assistant"><div class="transcript-message__text thread-markdown" id="asBuilt"></div></div></div></div>
+    <div><div class="frame__cap"><span>Proposed</span><span>author's words kept</span></div>
+      <div class="frame pad"><div class="transcript-message transcript-message--assistant"><div class="transcript-message__text thread-markdown" id="proposedMini"></div></div></div></div>
+  </div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">03</span><h2>Live transcript <span class="flag flag--new">interactive</span></h2>
+    <p class="body">Hover or focus a chip to open its card. Swipe sideways on a trackpad, drag the card, click a dot, or press <code>←</code>/<code>→</code> while focus is in the card. <code>Esc</code> closes it and returns focus to the chip. Hover a shelf card and its chips light up, and the other way round. Pick a window width to see the shelf reflow.</p></div>
+  <div class="frame__cap" style="justify-content:flex-start;gap:10px;align-items:center">
+    <span class="seg-label" id="lbl-vp">Window</span>
+    <div class="seg" role="group" aria-labelledby="lbl-vp">
+      <button type="button" data-vp="650" aria-pressed="false">650</button>
+      <button type="button" data-vp="900" aria-pressed="true">900</button>
+      <button type="button" data-vp="1180" aria-pressed="false">1180</button>
+      <button type="button" data-vp="1440" aria-pressed="false">1440</button>
+    </div>
+    <span id="vpNote"></span>
+  </div>
+  <div class="vp-scroll"><div class="frame" id="liveFrame" style="width:900px">
+    <div class="win" id="liveWin">
+      <div class="win__sidebar" aria-hidden="true"><div class="sb-row"></div><div class="sb-row is-active"></div><div class="sb-row"></div><div class="sb-row"></div><div class="sb-row"></div></div>
+      <div class="win__main"><div class="transcript" id="liveTranscript"></div></div>
+    </div>
+  </div></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">04</span><h2>Inline chip states</h2>
+    <p class="body">At true size in 14px transcript prose. The mark swaps in place on hydration (same 12px box), so an authored label never shifts the line. Only the generated <code>Artifact #K</code> label is replaced by the name.</p></div>
+  <table class="tbl" id="chipStates"><thead><tr><th>State</th><th>Chip</th><th>Accessible name (starts with the visible label, WCAG 2.5.3)</th></tr></thead><tbody></tbody></table>
+  <h3>Right-click menu (chip and shelf card)</h3>
+  <div class="ctx-menu" role="presentation"><div>Open Artifact in Browser</div><div>Copy Artifact URL</div><hr /><div>Open Pull Request #5517</div><div>Copy Pull Request URL</div><div>Open Artifacts Tab</div></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">05</span><h2>Hover card pages</h2>
+    <p class="body">Page 1 always opens first. Card height follows the page on screen. Actions sit above the pager so the pager is always the card's last row.</p></div>
+  <div class="cols cols--cards" id="cardGallery"></div>
+
+  <hr class="rule" />
+  <div class="section-head"><span class="num">06</span><h2>Preview shelf layouts</h2>
+    <p class="body">Shown at the transcript's 760px column. The grid is <code>repeat(auto-fit, minmax(232px, 1fr))</code>: 3 across at 760px, 2 across down to ~480px, 1 below; two cards share the row. A single card stops at 420px so it reads as an attachment, not a banner.</p></div>
+  <div id="shelfGallery"></div>
+</div>
+
+<div class="pa-card" id="liveCard" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+  var SVG = function (inner) { return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>"; };
+  var ICON = {
+    md: SVG('<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9h17"/><path d="M7.5 13h6"/><path d="M7.5 16.5h9"/>'),
+    html: SVG('<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9h17"/><path d="m10 12.5-2.25 2.25L10 17"/><path d="m14 12.5 2.25 2.25L14 17"/>'),
+    unknown: SVG('<rect x="3.5" y="3.5" width="17" height="17" rx="2" stroke-dasharray="3 2.4"/><path d="M3.5 9h17"/>'),
+    tab: SVG('<rect x="7" y="7" width="14" height="14" rx="2"/><path d="M7 11.5h14"/><path d="M3.5 16.5V5.5a2 2 0 0 1 2-2h11"/>'),
+    popout: SVG('<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
+    copy: SVG('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>'),
+    chevR: SVG('<path d="m9 6 6 6-6 6"/>'),
+    chevL: SVG('<path d="m15 6-6 6 6 6"/>'),
+    eye: SVG('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>')
+  };
+
+  var PRS = {
+    5517: { number: 5517, org: "pwrdrvr", repo: "PwrAgent", title: "Project memory: consolidate per-thread notes into one store", phase: "Open · 3h", status: "Checks passing", head: "9f8e7d6", branch: "feat/project-memory-consolidation", adds: 1284, dels: 412, files: 23, merged: false },
+    5490: { number: 5490, org: "pwrdrvr", repo: "PwrAgent", title: "Sidebar: fold Settled sections without layout jumps", phase: "Merged · 2d", status: "Merged into main", head: "77aa310", branch: "fix/settled-fold", adds: 220, dels: 96, files: 7, merged: true }
+  };
+  var ARTS = {
+    "5517/1": { pr: 5517, k: 1, name: "Project memory walkthrough", type: "generic", commit: "9f8e7d6", creator: "octo-dev", updated: "14m ago" },
+    "5517/2": { pr: 5517, k: 2, name: "Consolidation scaling report", type: "embedded_html", commit: "9f8e7d6", creator: "octo-dev", updated: "12m ago" },
+    "5517/3": { pr: 5517, k: 3, name: "Sidebar memory panel, before and after", type: "embedded_html", commit: "3c4d5e6", creator: "octo-dev", updated: "2d ago" },
+    "5517/4": { pr: 5517, k: 4, name: "PwrAgent Code Review", type: "generic", commit: "9f8e7d6", creator: "octo-dev", updated: "6m ago" },
+    "5517/5": { pr: 5517, k: 5, name: "Federation handshake trace across three owners with replayed lease renewals and clock skew", type: "embedded_html", commit: null, creator: "octo-dev", updated: "1h ago" },
+    "5490/1": { pr: 5490, k: 1, name: "Fold timings, before and after", type: "embedded_html", commit: "77aa310", creator: "octo-dev", updated: "2d ago" }
+  };
+  var HOST = "https://github.com";
+  function prUrl(pr) { return HOST + "/" + pr.org + "/" + pr.repo + "/pull/" + pr.number; }
+  function artUrl(a) { return prUrl(PRS[a.pr]) + "/artifacts/" + a.k; }
+  function tabUrl(prn) { return prUrl(PRS[prn]) + "/artifacts"; }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function fmtLabel(t) { return t === "embedded_html" ? "HTML" : t === "generic" ? "Markdown" : t; }
+  function fmtLong(t) { return t === "embedded_html" ? "Interactive HTML" : "Markdown"; }
+  function mark(t) { return t === "embedded_html" ? ICON.html : t === "generic" ? ICON.md : ICON.unknown; }
+  function freshness(a) {
+    var pr = PRS[a.pr];
+    if (!a.commit) return '<span class="fresh"><span class="fresh__dot"></span>Not tied to a commit</span>';
+    if (a.commit === pr.head) return '<span class="fresh fresh--current"><span class="fresh__dot"></span>Current head</span>';
+    return '<span class="fresh fresh--stale"><span class="fresh__dot"></span>Older commit</span>';
+  }
+
+  /* ---------- Chip ---------- */
+  // opts: {key|tab, label (authored or null), state}
+  function chip(opts) {
+    var state = opts.state || "ready";
+    var a = opts.key ? ARTS[opts.key] : null;
+    var prn = a ? a.pr : opts.tab;
+    var pr = PRS[prn];
+    var hydrated = state === "ready";
+    var label, m, name;
+    if (opts.tab) {
+      label = opts.label || "Artifacts";
+      m = ICON.tab;
+      var count = Object.keys(ARTS).filter(function (k) { return ARTS[k].pr === prn; }).length;
+      name = (label === "Artifacts" ? "Artifacts tab, " : label + (/artifacts/i.test(label) ? ", " : ", artifacts tab, ")) + (hydrated ? count + " artifacts, " : "") + "on " + pr.org + "/" + pr.repo + "#" + pr.number + ". Opens in browser";
+      return '<span class="pr-chip pr-chip--artifact" role="button" tabindex="0" aria-haspopup="menu" data-state="' + state + '" data-tab="' + prn + '" data-url="' + esc(tabUrl(prn)) + '" aria-label="' + esc(name) + '">'
+        + '<span class="pr-chip__mark">' + m + "</span>"
+        + '<span class="pr-artifact-chip__label">' + esc(label) + "</span>"
+        + (hydrated ? '<span class="pr-artifact-chip__count">' + count + "</span>" : "")
+        + '<span class="pr-artifact-chip__ctx">#' + pr.number + "</span></span>";
+    }
+    label = opts.label || (hydrated ? a.name : "Artifact #" + a.k);
+    m = hydrated ? mark(a.type) : ICON.unknown;
+    name = label + ", " + (hydrated ? fmtLong(a.type) + " " : "") + "artifact " + a.k + " on " + pr.org + "/" + pr.repo + "#" + pr.number + ". Opens in browser";
+    if (state === "error") name = name.replace(". Opens", ", details unavailable. Opens");
+    return '<span class="pr-chip pr-chip--artifact" role="button" tabindex="0" aria-haspopup="menu" data-state="' + state + '" data-art="' + opts.key + '" data-url="' + esc(artUrl(a)) + '" aria-label="' + esc(name) + '">'
+      + '<span class="pr-chip__mark">' + m + "</span>"
+      + '<span class="pr-artifact-chip__label">' + esc(label) + "</span>"
+      + '<span class="pr-artifact-chip__ctx">#' + pr.number + "</span></span>";
+  }
+  function oldChip() {
+    return '<span class="pr-chip pr-chip--passing"><span class="pr-chip__dot"></span><span class="pr-chip__label">pwrdrvr/PwrAgent#5517</span></span>';
+  }
+
+  /* ---------- Card pages ---------- */
+  function actions(primaryLabel, url, extra) {
+    return '<div class="pa-actions">' + (extra || "")
+      + '<button type="button" class="pa-action" data-copy="' + esc(url) + '">' + ICON.copy + "Copy URL</button>"
+      + '<button type="button" class="pa-action pa-action--primary" data-open="' + esc(url) + '">' + esc(primaryLabel) + " " + ICON.popout + "</button></div>";
+  }
+  function page1Item(a, state) {
+    var pr = PRS[a.pr];
+    var url = artUrl(a);
+    var ident = '<div class="pa-card__identity">' + pr.org + "/" + pr.repo + "#" + pr.number + " · artifact #" + a.k + "</div>";
+    if (state === "loading") {
+      return '<div class="pa-card__header"><span class="pa-card__eyebrow">PR Artifact</span></div>'
+        + '<div class="pa-card__title">Artifact #' + a.k + "</div>" + ident
+        + '<div class="pa-card__section" role="status" aria-label="Loading artifact details"><div class="pa-skel" style="width:70%"></div><div class="pa-skel" style="width:52%"></div></div>'
+        + actions("Open artifact", url);
+    }
+    if (state === "error" || state === "unauth") {
+      var msg = state === "unauth"
+        ? "Sign in to GitHub in Settings → Accounts to see this artifact's details."
+        : "GitHub didn't answer. Details will load when you open this card again.";
+      return '<div class="pa-card__header"><span class="pa-card__eyebrow">PR Artifact</span></div>'
+        + '<div class="pa-card__title">Artifact #' + a.k + "</div>" + ident
+        + '<div class="pa-notice pa-notice--error" role="alert">' + msg + "</div>"
+        + actions("Open artifact", url, state === "error" ? '<button type="button" class="pa-action" data-retry="1" style="margin-right:auto">Retry</button>' : "");
+    }
+    var stale = a.commit && a.commit !== pr.head;
+    return '<div class="pa-card__header"><span class="pa-card__eyebrow">PR Artifact</span><span class="fmt">' + mark(a.type) + fmtLabel(a.type) + "</span></div>"
+      + '<div class="pa-card__title">' + esc(a.name) + "</div>" + ident
+      + '<div class="pa-card__section">'
+      + '<div class="pa-row"><span class="pa-row__k">Commit</span><span class="pa-row__v">' + (a.commit ? '<span class="pa-sha">' + a.commit + "</span> · " : "") + freshness(a) + "</span></div>"
+      + '<div class="pa-row"><span class="pa-row__k">Created by</span><span class="pa-row__v">@' + esc(a.creator) + "</span></div>"
+      + '<div class="pa-row"><span class="pa-row__k">Updated</span><span class="pa-row__v" title="2026-12-16 09:41">' + a.updated + "</span></div>"
+      + "</div>"
+      + (stale ? '<div class="pa-notice">Built from <span class="pa-sha">' + a.commit + '</span>. The PR head is now <span class="pa-sha">' + pr.head + "</span>.</div>" : "")
+      + (a.type === "embedded_html" ? '<div class="pa-caption">Interactive page. Opens in your browser; PwrAgent never runs artifact HTML.</div>' : "")
+      + actions("Open artifact", url);
+  }
+  function page1Tab(prn, state) {
+    var pr = PRS[prn];
+    var list = Object.keys(ARTS).filter(function (k) { return ARTS[k].pr === prn; }).map(function (k) { return ARTS[k]; });
+    var head = '<div class="pa-card__header"><span class="pa-card__eyebrow">PR Artifacts</span></div>';
+    if (state === "loading") {
+      return head + '<div class="pa-card__title">Artifacts on #' + prn + '</div><div class="pa-card__identity">' + pr.org + "/" + pr.repo + "#" + prn + '</div><div class="pa-card__section" role="status" aria-label="Loading artifacts"><div class="pa-skel" style="width:80%"></div><div class="pa-skel" style="width:64%"></div><div class="pa-skel" style="width:72%"></div></div>' + actions("Open tab", tabUrl(prn));
+    }
+    var shown = list.slice(0, 4);
+    return head + '<div class="pa-card__title">' + list.length + " artifacts on #" + prn + '</div><div class="pa-card__identity">' + pr.org + "/" + pr.repo + "#" + prn + "</div>"
+      + '<ul class="pa-list" aria-label="Artifacts on #' + prn + '">' + shown.map(function (a) {
+        return '<li><button type="button" data-open="' + esc(artUrl(a)) + '" aria-label="' + esc(a.name + ", " + fmtLong(a.type) + ", artifact " + a.k + ". Opens in browser") + '">' + mark(a.type) + '<span class="pa-list__name">' + esc(a.name) + '</span><span class="pa-list__meta">#' + a.k + "</span></button></li>";
+      }).join("") + "</ul>"
+      + (list.length > shown.length ? '<div class="pa-caption">' + (list.length - shown.length) + " more on GitHub</div>" : "")
+      + actions("Open tab", tabUrl(prn));
+  }
+  function page2(prn) {
+    var pr = PRS[prn];
+    var total = pr.adds + pr.dels;
+    return '<div class="pa-card__header"><span class="pa-card__eyebrow">Pull Request</span><span class="pa-row__k">' + pr.phase + "</span></div>"
+      + '<div class="pa-card__title">' + esc(pr.title) + '</div><div class="pa-card__identity">' + pr.org + "/" + pr.repo + "#" + pr.number + "</div>"
+      + '<div class="prc-branch">⎇ ' + pr.branch + "</div>"
+      + '<div class="prc-status"><span class="prc-dot' + (pr.merged ? " prc-dot--merged" : "") + '"></span>' + pr.status + "</div>"
+      + '<div class="prc-diff"><span class="prc-add">+' + pr.adds + '</span><span class="prc-del">−' + pr.dels + '</span><span class="prc-meter"><i style="width:' + (pr.adds / total * 100) + '%;background:var(--status-ok)"></i><i style="width:' + (pr.dels / total * 100) + '%;background:var(--status-error)"></i></span><span>' + pr.files + " files</span></div>"
+      + (pr.merged
+        ? actions("Open PR", prUrl(pr))
+        : '<div class="prc-merge"><button type="button" class="prc-merge-btn" data-toast="Merge confirmation and method list open here (PrCardMergeControl)">Merge</button><span style="display:flex;gap:2px"><button type="button" class="pa-action" aria-pressed="false" data-toast="Watching CI for #' + pr.number + '">' + ICON.eye + 'Watch</button><button type="button" class="pa-action" data-copy="' + esc(prUrl(pr)) + '">' + ICON.copy + "Copy URL</button></span></div>");
+  }
+  function cardInner(p1, prn, p1Name) {
+    return '<div class="pa-card__viewport"><div class="pa-card__track">'
+      + '<section class="pa-card__page" role="tabpanel" id="__ID__-p0" aria-labelledby="__ID__-t0" aria-roledescription="page">' + p1 + "</section>"
+      + '<section class="pa-card__page" role="tabpanel" id="__ID__-p1" aria-labelledby="__ID__-t1" aria-roledescription="page" aria-hidden="true">' + page2(prn) + "</section>"
+      + "</div></div>"
+      + '<div class="pa-pager">'
+      + '<button type="button" class="pa-hint pa-hint--prev" data-go="0" hidden tabindex="-1">' + ICON.chevL.replace("<svg", '<svg width="11" height="11"') + p1Name + "</button>"
+      + '<span class="pa-pager__dots" role="tablist" aria-label="Card pages">'
+      + '<button type="button" class="pa-dot" role="tab" id="__ID__-t0" aria-controls="__ID__-p0" aria-selected="true" aria-label="' + p1Name + ' details" data-go="0"></button>'
+      + '<button type="button" class="pa-dot" role="tab" id="__ID__-t1" aria-controls="__ID__-p1" aria-selected="false" tabindex="-1" aria-label="Pull request #' + prn + '" data-go="1"></button>'
+      + "</span>"
+      + '<button type="button" class="pa-hint" data-go="1">PR #' + prn + ICON.chevR.replace("<svg", '<svg width="11" height="11"') + "</button>"
+      + "</div>";
+  }
+  var cardSeq = 0;
+  function buildCard(el, spec) {
+    var id = "pac" + (++cardSeq);
+    var p1, prn, p1Name;
+    if (spec.tab) { prn = spec.tab; p1 = page1Tab(prn, spec.state); p1Name = "Artifacts"; }
+    else { var a = ARTS[spec.key]; prn = a.pr; p1 = page1Item(a, spec.state); p1Name = "Artifact"; }
+    el.innerHTML = cardInner(p1, prn, p1Name).replace(/__ID__/g, id);
+    el.setAttribute("role", "group");
+    el.setAttribute("aria-roledescription", "hover card");
+    el.setAttribute("aria-label", spec.tab ? "Artifacts on #" + prn : (spec.state === "ready" ? ARTS[spec.key].name : "Artifact #" + ARTS[spec.key].k));
+    el._page = 0;
+    wirePager(el);
+    setPage(el, spec.page || 0, false);
+  }
+
+  /* ---------- Paging ---------- */
+  function motion() { return document.documentElement.dataset.motion || "normal"; }
+  function setPage(card, i, animate) {
+    i = Math.max(0, Math.min(1, i));
+    card._page = i;
+    var track = card.querySelector(".pa-card__track");
+    var vp = card.querySelector(".pa-card__viewport");
+    var pages = card.querySelectorAll(".pa-card__page");
+    pages.forEach(function (p, n) { p.setAttribute("aria-hidden", n === i ? "false" : "true"); });
+    if (animate === false) { track.style.transition = "none"; vp.style.transition = "none"; }
+    track.style.transform = "translateX(" + (-50 * i) + "%)";
+    vp.style.height = pages[i].offsetHeight + "px";
+    if (animate === false) { void track.offsetWidth; track.style.transition = ""; vp.style.transition = ""; }
+    card.querySelectorAll(".pa-dot").forEach(function (d, n) {
+      d.setAttribute("aria-selected", n === i ? "true" : "false");
+      d.tabIndex = n === i ? 0 : -1;
+    });
+    var prev = card.querySelector(".pa-hint--prev"), next = card.querySelector(".pa-hint:not(.pa-hint--prev)");
+    prev.hidden = i === 0; prev.tabIndex = i === 0 ? -1 : 0;
+    next.hidden = i === 1; next.tabIndex = i === 1 ? -1 : 0;
+    // A page that leaves the screen must not take focus with it: move focus to the selected dot.
+    var act = document.activeElement;
+    if (act && card.contains(act) && (act.closest('.pa-card__page[aria-hidden="true"]') || act.hidden)) {
+      card.querySelector('.pa-dot[aria-selected="true"]').focus();
+    }
+  }
+  function wirePager(card) {
+    if (card._wired) return; card._wired = true;
+    card.addEventListener("click", function (e) {
+      var go = e.target.closest("[data-go]");
+      if (go && card.contains(go)) {
+        setPage(card, Number(go.dataset.go));
+        if (go.classList.contains("pa-hint")) { var sel = card.querySelector('.pa-dot[aria-selected="true"]'); if (sel) sel.focus(); }
+        return;
+      }
+      handleAction(e);
+    });
+    card.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        setPage(card, card._page + (e.key === "ArrowRight" ? 1 : -1));
+        card.querySelector('.pa-dot[aria-selected="true"]').focus();
+      } else if (e.key === "Home" || e.key === "End") {
+        if (!e.target.classList.contains("pa-dot")) return;
+        e.preventDefault(); setPage(card, e.key === "Home" ? 0 : 1); card.querySelector('.pa-dot[aria-selected="true"]').focus();
+      }
+    });
+    // Trackpad: one page per horizontal gesture.
+    var acc = 0, lockUntil = 0, idle;
+    card.addEventListener("wheel", function (e) {
+      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      clearTimeout(idle); idle = setTimeout(function () { acc = 0; lockUntil = 0; }, 160);
+      if (lockUntil) return;
+      acc += e.deltaX;
+      if (Math.abs(acc) >= 40) { setPage(card, card._page + (acc > 0 ? 1 : -1)); lockUntil = 1; acc = 0; }
+    }, { passive: false });
+    // Pointer drag.
+    var vp = card.querySelector(".pa-card__viewport");
+    var track = card.querySelector(".pa-card__track");
+    var drag = null;
+    vp.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || e.target.closest("button")) return;
+      drag = { x: e.clientX, y: e.clientY, t: e.timeStamp, w: vp.offsetWidth, active: false };
+    });
+    vp.addEventListener("pointermove", function (e) {
+      if (!drag) return;
+      var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!drag.active) {
+        if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) return;
+        drag.active = true; vp.setPointerCapture(e.pointerId); card.classList.add("is-dragging");
+      }
+      var base = -card._page * drag.w;
+      var off = base + dx;
+      if (off > 0) off = off * 0.3;
+      if (off < -drag.w) off = -drag.w + (off + drag.w) * 0.3;
+      track.style.transform = "translateX(" + off + "px)";
+      drag.dx = dx; drag.lastT = e.timeStamp;
+    });
+    function end(e) {
+      if (!drag) return;
+      var d = drag; drag = null;
+      if (!d.active) return;
+      card.classList.remove("is-dragging");
+      var v = Math.abs(d.dx || 0) / Math.max(1, (d.lastT || e.timeStamp) - d.t);
+      var commit = Math.abs(d.dx || 0) > d.w * 0.25 || v > 0.35;
+      setPage(card, commit ? card._page + ((d.dx || 0) < 0 ? 1 : -1) : card._page);
+    }
+    vp.addEventListener("pointerup", end);
+    vp.addEventListener("pointercancel", end);
+  }
+
+  /* ---------- Actions / toast ---------- */
+  var toastEl = document.getElementById("toast"), toastT;
+  function toast(msg) { toastEl.textContent = msg; toastEl.classList.add("is-on"); clearTimeout(toastT); toastT = setTimeout(function () { toastEl.classList.remove("is-on"); }, 2200); }
+  function handleAction(e) {
+    var b = e.target.closest("[data-open],[data-copy],[data-toast],[data-retry]");
+    if (!b) return;
+    if (b.dataset.open) toast("System browser ← " + b.dataset.open);
+    else if (b.dataset.copy) toast("Copied " + b.dataset.copy);
+    else if (b.dataset.retry) toast("Retrying listPullRequestArtifacts…");
+    else toast(b.dataset.toast);
+  }
+
+  /* ---------- Live hover card ---------- */
+  var live = document.getElementById("liveCard");
+  var showT, hideT, owner = null;
+  function specFromChip(c) {
+    return c.dataset.tab ? { tab: Number(c.dataset.tab), state: c.dataset.state } : { key: c.dataset.art, state: c.dataset.state };
+  }
+  function place(c) {
+    var r = c.getBoundingClientRect();
+    var w = live.offsetWidth, h = live.offsetHeight;
+    var left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+    var top = r.bottom + 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    live.style.left = left + "px"; live.style.top = top + "px";
+  }
+  function show(c) {
+    clearTimeout(hideT);
+    if (owner === c && !live.hidden) return;
+    owner = c;
+    buildCard(live, specFromChip(c));
+    live.hidden = false;
+    setPage(live, 0, false);
+    place(c);
+    c.setAttribute("aria-describedby", live.id);
+    link(c.dataset.art || ("tab" + c.dataset.tab), true);
+  }
+  function hide(now) {
+    clearTimeout(showT); clearTimeout(hideT);
+    var go = function () { if (owner) { owner.removeAttribute("aria-describedby"); link(owner.dataset.art || ("tab" + owner.dataset.tab), false); } live.hidden = true; owner = null; };
+    if (now) go(); else hideT = setTimeout(go, 220);
+  }
+  function link(key, on) {
+    document.querySelectorAll('#liveTranscript [data-art="' + key + '"], #liveTranscript [data-link="' + key + '"]').forEach(function (n) { n.classList.toggle("is-linked", on); });
+  }
+  document.addEventListener("pointerover", function (e) {
+    var c = e.target.closest && e.target.closest("#liveTranscript .pr-chip--artifact");
+    if (c) { clearTimeout(hideT); clearTimeout(showT); showT = setTimeout(function () { show(c); }, 350); return; }
+    var sc = e.target.closest && e.target.closest("#liveTranscript .artifact-card[data-link]");
+    if (sc) link(sc.dataset.link, true);
+  });
+  document.addEventListener("pointerout", function (e) {
+    var c = e.target.closest && e.target.closest("#liveTranscript .pr-chip--artifact");
+    if (c && !c.contains(e.relatedTarget)) { clearTimeout(showT); if (!live.contains(e.relatedTarget)) hide(false); }
+    var sc = e.target.closest && e.target.closest("#liveTranscript .artifact-card[data-link]");
+    if (sc && !sc.contains(e.relatedTarget)) link(sc.dataset.link, false);
+  });
+  live.addEventListener("pointerenter", function () { clearTimeout(hideT); });
+  live.addEventListener("pointerleave", function (e) { if (!(owner && owner.contains(e.relatedTarget))) hide(false); });
+  var dismissed = null;
+  live.addEventListener("keydown", function (e) { if (e.key === "Escape") { var o = owner; hide(true); if (o) { dismissed = o; o.focus(); } } });
+  live.addEventListener("focusout", function (e) { if (!live.contains(e.relatedTarget) && e.relatedTarget !== owner) hide(true); });
+  document.addEventListener("focusin", function (e) {
+    var c = e.target.closest && e.target.closest("#liveTranscript .pr-chip--artifact");
+    if (c && c !== dismissed) show(c);
+    if (!c || c !== dismissed) dismissed = null;
+  });
+  document.addEventListener("keydown", function (e) {
+    var c = e.target.closest && e.target.closest(".pr-chip--artifact");
+    if (!c) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toast("System browser ← " + c.dataset.url); }
+    else if (e.key === "Escape") { hide(true); dismissed = c; }
+    else if (e.key === "Tab" && !e.shiftKey && owner === c && !live.hidden) {
+      // Tab from the chip enters its card (the card is a body portal).
+      var first = live.querySelector('.pa-card__page[aria-hidden="false"] button, .pa-dot[aria-selected="true"]');
+      if (first) { e.preventDefault(); first.focus(); }
+    }
+  });
+  document.addEventListener("click", function (e) {
+    var c = e.target.closest(".pr-chip--artifact");
+    if (c) { hide(true); toast("System browser ← " + c.dataset.url); return; }
+    var sc = e.target.closest(".artifact-card");
+    if (sc) { toast(sc.dataset.url ? "System browser ← " + sc.dataset.url : "Expands the shelf in place"); if (sc.classList.contains("artifact-card--more")) expandMore(sc); }
+  });
+  document.addEventListener("contextmenu", function (e) {
+    if (e.target.closest(".pr-chip--artifact, .artifact-card[data-url]")) { e.preventDefault(); toast("Context menu: Open Artifact · Copy Artifact URL · Open PR · Copy PR URL · Open Artifacts Tab"); }
+  });
+  window.addEventListener("scroll", function () { if (!live.hidden && owner) place(owner); }, { passive: true });
+
+  /* ---------- Shelf ---------- */
+  function shelfCard(spec) {
+    var state = spec.state || "ready";
+    if (spec.tab) {
+      var pr = PRS[spec.tab];
+      var n = Object.keys(ARTS).filter(function (k) { return ARTS[k].pr === spec.tab; }).length;
+      return '<button type="button" class="artifact-card" data-state="' + state + '" data-link="tab' + spec.tab + '" data-url="' + esc(tabUrl(spec.tab)) + '" aria-label="' + esc("Artifacts tab on " + pr.org + "/" + pr.repo + "#" + pr.number + ", " + n + " artifacts. Opens in browser") + '">'
+        + '<span class="artifact-card__thumb">' + ICON.tab + '</span><span class="artifact-card__body"><span class="artifact-card__top"><span class="fmt">Tab</span><span class="artifact-card__ctx">' + pr.org + "/" + pr.repo + "#" + pr.number + '</span></span><span class="artifact-card__name">' + n + ' artifacts</span><span class="artifact-card__meta">Latest updated 6m ago</span></span><span class="artifact-card__open">' + ICON.popout + "</span></button>";
+    }
+    var a = ARTS[spec.key], p = PRS[a.pr];
+    var ctx = '<span class="artifact-card__ctx">#' + p.number + "</span>";
+    var common = 'class="artifact-card" data-state="' + state + '" data-link="' + spec.key + '" data-url="' + esc(artUrl(a)) + '"';
+    if (state === "loading") {
+      return '<button type="button" ' + common + ' aria-busy="true" aria-label="' + esc((spec.label || "Artifact #" + a.k) + ", loading details. Opens in browser") + '"><span class="artifact-card__thumb">' + ICON.unknown + '</span><span class="artifact-card__body"><span class="artifact-card__top">' + ctx + '</span><span class="artifact-card__name">' + esc(spec.label || "Artifact #" + a.k) + '</span><span class="pa-skel" style="width:60%"></span></span><span class="artifact-card__open">' + ICON.popout + "</span></button>";
+    }
+    if (state === "error" || state === "unauth") {
+      var msg = state === "unauth" ? "Sign in to GitHub to load details" : "Details unavailable";
+      return '<button type="button" ' + common + ' aria-label="' + esc((spec.label || "Artifact #" + a.k) + ", " + msg + ". Opens in browser") + '"><span class="artifact-card__thumb">' + ICON.unknown + '</span><span class="artifact-card__body"><span class="artifact-card__top">' + ctx + '</span><span class="artifact-card__name">' + esc(spec.label || "Artifact #" + a.k) + '</span><span class="artifact-card__err">' + msg + ' · Open on GitHub</span></span><span class="artifact-card__open">' + ICON.popout + "</span></button>";
+    }
+    var fr = !a.commit ? "No commit" : a.commit === p.head ? "Current head" : "Older commit";
+    return '<button type="button" ' + common + ' aria-label="' + esc(a.name + ", " + fmtLong(a.type) + ", " + fr + ", by " + a.creator + ", updated " + a.updated + ". Opens in browser") + '">'
+      + '<span class="artifact-card__thumb">' + mark(a.type) + "</span>"
+      + '<span class="artifact-card__body"><span class="artifact-card__top"><span class="fmt">' + fmtLabel(a.type) + "</span>" + ctx + "</span>"
+      + '<span class="artifact-card__name" title="' + esc(a.name) + '">' + esc(a.name) + "</span>"
+      + '<span class="artifact-card__meta">' + (a.commit ? '<span class="pa-sha">' + a.commit + "</span>" : "") + freshness(a) + "<span>@" + esc(a.creator) + " · " + a.updated + "</span></span></span>"
+      + '<span class="artifact-card__open">' + ICON.popout + "</span></button>";
+  }
+  function shelf(specs, opts) {
+    opts = opts || {};
+    var max = 3;
+    var over = specs.length > max + 0 && !opts.expanded;
+    var shown = over ? specs.slice(0, max) : specs;
+    var prs = [];
+    specs.forEach(function (s) { var n = s.tab || ARTS[s.key].pr; if (prs.indexOf(n) < 0) prs.push(n); });
+    var prList = prs.map(function (n) { return "#" + n; }).join(", ");
+    var cells = shown.map(shelfCard).join("");
+    if (over) cells += '<button type="button" class="artifact-card artifact-card--more" aria-expanded="false" data-more="' + esc(JSON.stringify(specs)) + '">Show ' + (specs.length - max) + " more</button>";
+    return '<div class="artifact-shelf" role="group" aria-label="' + esc("Artifacts linked in this message") + '"><div class="artifact-shelf__head"><span>PR Artifacts</span><span>' + specs.length + " · " + prList + '</span></div><div class="artifact-shelf__grid" data-count="' + (over ? max + 1 : shown.length) + '">' + cells + "</div></div>";
+  }
+  function expandMore(btn) {
+    var specs = JSON.parse(btn.dataset.more);
+    var wrap = btn.closest(".artifact-shelf");
+    var tmp = document.createElement("div");
+    tmp.innerHTML = shelf(specs, { expanded: true });
+    wrap.replaceWith(tmp.firstChild);
+  }
+
+  /* ---------- Render: section 02 ---------- */
+  document.getElementById("asBuilt").innerHTML =
+    "<p>Published the walkthrough and the report. GitHub created " + oldChip() + ".</p>"
+    + "<ul><li>" + oldChip() + " — Markdown with eight light and dark macOS VM screenshots.</li><li>" + oldChip() + " — Interactive HTML with before-and-after performance charts.</li></ul>";
+  document.getElementById("proposedMini").innerHTML =
+    "<p>Published the walkthrough and the report. GitHub created " + chip({ key: "5517/1", label: "artifact #1" }) + ".</p>"
+    + "<ul><li>" + chip({ key: "5517/1", label: "Project memory walkthrough" }) + " — Markdown with eight light and dark macOS VM screenshots.</li><li>" + chip({ key: "5517/2", label: "Consolidation scaling report" }) + " — Interactive HTML with before-and-after performance charts.</li></ul>";
+
+  /* ---------- Render: section 03 live transcript ---------- */
+  document.getElementById("liveTranscript").innerHTML =
+    '<div class="transcript-message transcript-message--user"><div class="transcript-message__text">Publish the walkthrough and the scaling report as PR artifacts and link them here.</div></div>'
+    + '<div class="transcript-message transcript-message--assistant"><div class="transcript-message__role">Assistant</div><div class="transcript-message__text thread-markdown">'
+    + "<p>Both are published on " + '<a class="transcript-message__link" href="#">pwrdrvr/PwrAgent#5517</a>' + ". GitHub created " + chip({ key: "5517/1", label: "artifact #1" }) + " and " + chip({ key: "5517/2", label: "artifact #2" }) + ", and the " + chip({ tab: 5517, label: "Artifacts tab" }) + " now lists four.</p>"
+    + "<ul><li>" + chip({ key: "5517/1", label: "Project memory walkthrough" }) + " — Markdown with eight light and dark macOS VM screenshots.</li>"
+    + "<li>" + chip({ key: "5517/2", label: "Consolidation scaling report" }) + " — Interactive HTML with before-and-after performance charts.</li>"
+    + "<li>" + chip({ key: "5517/3", label: null }) + " — still from the previous push; I'll republish it after the next run.</li>"
+    + "<li>An older one from the fold fix: " + chip({ key: "5490/1", label: null }) + ".</li></ul>"
+    + "<p>Bare URL while GitHub is slow: " + chip({ key: "5517/5", label: null, state: "loading" }) + "</p>"
+    + "</div>"
+    + shelf([{ key: "5517/1" }, { key: "5517/2" }, { key: "5517/3" }, { key: "5490/1" }, { key: "5517/5", state: "loading" }])
+    + "</div>";
+
+  /* ---------- Render: section 04 chip states ---------- */
+  var rows = [
+    ["Authored text, Markdown", { key: "5517/1", label: "Project memory walkthrough" }],
+    ["Authored text, HTML", { key: "5517/2", label: "Consolidation scaling report" }],
+    ["Authored short text", { key: "5517/1", label: "artifact #1" }],
+    ["Bare URL, hydrated (name)", { key: "5517/4", label: null }],
+    ["Bare URL, loading", { key: "5517/4", label: null, state: "loading" }],
+    ["Authored text, loading", { key: "5517/2", label: "Consolidation scaling report", state: "loading" }],
+    ["Error / signed out (chip keeps label, gray mark)", { key: "5517/2", label: "Consolidation scaling report", state: "error" }],
+    ["Long name, truncated at 34ch", { key: "5517/5", label: null }],
+    ["Tab link, hydrated (count)", { tab: 5517, label: null }],
+    ["Tab link, authored, loading", { tab: 5517, label: "Artifacts tab", state: "loading" }]
+  ];
+  document.querySelector("#chipStates tbody").innerHTML = rows.map(function (r) {
+    var tmp = document.createElement("div"); tmp.innerHTML = chip(r[1]);
+    return "<tr><td>" + r[0] + '</td><td style="font-size:14px;line-height:1.6;max-width:320px">' + chip(r[1]) + '</td><td style="font-size:12px;color:var(--text-muted)">' + esc(tmp.firstChild.getAttribute("aria-label")) + "</td></tr>";
+  }).join("")
+    + '<tr><td>Not in the list (deleted, wrong number)</td><td style="font-size:14px"><a class="transcript-message__link" href="#">artifact #9</a></td><td style="font-size:12px;color:var(--text-muted)">Plain authored link, like a PR number that names nothing</td></tr>';
+
+  /* ---------- Render: section 05 card gallery ---------- */
+  var gallery = [
+    ["Item · page 1 · current head", { key: "5517/1", state: "ready" }],
+    ["Item · page 1 · HTML", { key: "5517/2", state: "ready" }],
+    ["Item · page 1 · stale commit", { key: "5517/3", state: "ready" }],
+    ["Item · page 2 · pull request", { key: "5517/1", state: "ready", page: 1 }],
+    ["Item · page 1 · loading", { key: "5517/4", state: "loading" }],
+    ["Item · page 1 · signed out", { key: "5517/4", state: "unauth" }],
+    ["Item · page 1 · GitHub error", { key: "5517/4", state: "error" }],
+    ["Tab · page 1 · list", { tab: 5517, state: "ready" }],
+    ["Item on a merged PR · page 2", { key: "5490/1", state: "ready", page: 1 }]
+  ];
+  var gal = document.getElementById("cardGallery");
+  gallery.forEach(function (g) {
+    var wrap = document.createElement("div");
+    wrap.innerHTML = '<div class="frame__cap"><span>' + g[0] + "</span></div>";
+    var c = document.createElement("div");
+    c.className = "pa-card is-static";
+    wrap.appendChild(c);
+    gal.appendChild(wrap);
+    buildCard(c, g[1]);
+  });
+
+  /* ---------- Render: section 06 shelves ---------- */
+  var shelves = [
+    ["1 artifact (stops at 420px)", [{ key: "5517/1" }]],
+    ["2 artifacts, Markdown + HTML", [{ key: "5517/1" }, { key: "5517/2" }]],
+    ["3 artifacts incl. stale commit", [{ key: "5517/1" }, { key: "5517/2" }, { key: "5517/3" }]],
+    ["5 artifacts → 3 + Show 2 more", [{ key: "5517/1" }, { key: "5517/2" }, { key: "5517/3" }, { key: "5517/4" }, { key: "5517/5" }]],
+    ["Tab link only (no item links for that PR)", [{ tab: 5517 }]],
+    ["Two PRs, items only (a tab link for a PR with items adds no card)", [{ key: "5517/2" }, { key: "5490/1" }]],
+    ["Loading / signed out / GitHub error", [{ key: "5517/1", state: "loading", label: "Project memory walkthrough" }, { key: "5517/2", state: "unauth", label: "Consolidation scaling report" }, { key: "5517/4", state: "error" }]]
+  ];
+  document.getElementById("shelfGallery").innerHTML = shelves.map(function (s) {
+    return '<div class="frame__cap"><span>' + s[0] + '</span></div><div class="frame pad" style="max-width:800px">' + shelf(s[1]) + "</div>";
+  }).join("");
+
+  /* ---------- Toolbar ---------- */
+  function pressed(group, btn) { group.querySelectorAll("button").forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); }); }
+  document.querySelectorAll("[data-theme]").forEach(function (b) {
+    b.addEventListener("click", function () { document.documentElement.classList.toggle("th-light", b.dataset.theme === "light"); pressed(b.parentNode, b); });
+  });
+  document.querySelectorAll("[data-motion]").forEach(function (b) {
+    b.addEventListener("click", function () { document.documentElement.dataset.motion = b.dataset.motion; pressed(b.parentNode, b); });
+  });
+  var vpNotes = { 650: "rail collapsed · shelf 2-up", 900: "shelf 2-up", 1180: "shelf 3-up", 1440: "shelf 3-up, column capped at 760px" };
+  function setVp(w) {
+    document.getElementById("liveFrame").style.width = w + "px";
+    document.getElementById("liveWin").style.setProperty("--sb-w", w <= 700 ? "52px" : "240px");
+    document.getElementById("vpNote").textContent = vpNotes[w];
+  }
+  document.querySelectorAll("[data-vp]").forEach(function (b) {
+    b.addEventListener("click", function () { setVp(Number(b.dataset.vp)); pressed(b.parentNode, b); });
+  });
+  setVp(900);
+  var params = new URLSearchParams(location.search);
+  if (params.get("theme") === "light") document.querySelector('[data-theme="light"]').click();
+  if (params.get("vp")) setVp(Number(params.get("vp")));
+})();
+</script>
+</body>
+</html>

@@ -10,7 +10,7 @@ import { AddProjectForm, useDirectoryProjectLabels } from "./ForgeProjectRules";
 import "./mcp-project-tool-approvals.css";
 
 /**
- * Settings → Plugins → a connection's Tool approval → Projects: the projects
+ * Settings → Plugins & MCPs → a connection's Tool approval → Projects: the projects
  * whose threads use their own Tool approval for this connection. An approval
  * card's "Allow all … tools in <project>" adds one here; so does Add project.
  */

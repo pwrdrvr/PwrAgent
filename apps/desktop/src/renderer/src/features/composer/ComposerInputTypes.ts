@@ -73,11 +73,18 @@ export type ComposerReferenceTrigger = {
 
 export type ComposerInputHandle = {
   appendPlainText: (text: string, options?: { focusEnd?: boolean }) => boolean;
+  /**
+   * Adds a Markdown quote (`> ` lines) after the draft with an empty line
+   * below it, and focuses that line. The existing draft is kept as written.
+   */
+  appendQuote: (quote: string) => boolean;
   deleteSelection: () => void;
   focus: (options?: { synchronous?: boolean }) => void;
   getEmojiTrigger: () => ComposerReferenceTrigger | undefined;
   getReferenceTriggers: () => Partial<Record<ComposerReferenceSigil, ComposerReferenceTrigger>>;
   insertMentionToken: (token: ComposerSkillToken) => boolean;
+  /** True when the caret is collapsed at the start of the document, regardless of Markdown block/mark prefixes. */
+  readonly isSelectionAtStart?: boolean;
   replaceEmojiTrigger: (emoji: string) => void;
   replaceReference: (sigil: ComposerReferenceSigil, tokens: ComposerSkillToken[]) => void;
   readonly selectionEnd: number;

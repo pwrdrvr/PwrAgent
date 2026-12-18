@@ -1,9 +1,8 @@
 # Boat remote compute
 
 Boat ([boat.dev](https://boat.dev)) runs per-second Ubuntu VMs. PwrAgent
-offers it as the built-in compute connection `builtin:boat`, beside
-[Sandboxer](sandboxer-remote-compute.md). The agent and thread stay on this
-computer; Boat supplies the machine.
+offers it as the built-in compute connection `builtin:boat`. The agent and
+thread stay on this computer; Boat supplies the machine.
 
 ## PwrAgent is the MCP server
 
@@ -207,8 +206,8 @@ Scalars under `[mcp_connections]`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `boat_enabled` | `false` | Offer Boat to threads |
-| `boat_select_for_new_threads` | `false` | New threads start with it selected |
+| `boat_enabled` | `false` | Boat's Enabled switch: threads may use it |
+| `boat_select_for_new_threads` | `false` | In new threads: new threads start with it on |
 | `boat_tool_approval` | `"approve"` | As for any connection |
 | `boat_cleanup_on_pr_close` | `true` | Delete a thread's sandboxes once all its PRs merge or close |
 | `boat_keep_credentials_out` | `true` | Send `noEnv` on create, resume, fork |
@@ -220,7 +219,7 @@ lowered to the cap.
 
 ## PR cleanup
 
-`SandboxerPrCleanupService` serves both compute connections. It asks
+`SandboxPrCleanupService` handles compute-connection PR cleanup. It asks
 `isSandboxCleanupOnPrCloseEnabled(connectionId)` per connection and calls
 `delete_sandbox` (or `stop_sandbox`) through a `pwragent-cleanup` session.
 Creating, forking, and deleting write one `thread_sandboxes` row each, through

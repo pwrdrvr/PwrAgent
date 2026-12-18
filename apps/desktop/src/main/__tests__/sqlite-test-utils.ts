@@ -43,7 +43,7 @@ let tempStateDbRoot: string | undefined;
  *
  * SQLite fsyncs a file database on journal switches, checkpoints and closes:
  * 16 to 20 times in one open-and-reopen test. On a disk, each fsync can also
- * wait for writeback of other processes' dirty pages. Measured on Sandboxer
+ * wait for writeback of other processes' dirty pages. Measured on remote Linux
  * (8 vCPUs) with 4 Vitest runs and a concurrent buffered writer, fsync took
  * 559 ms at the median and up to 2.8 s. Two reopen tests then took up to 18 s
  * and failed their 5 s timeout in 28 of 48 runs. Tmpfs keeps files, WAL,

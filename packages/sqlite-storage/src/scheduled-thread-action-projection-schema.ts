@@ -1,9 +1,17 @@
 import type Database from "better-sqlite3";
 
-const ACTIVE_STATUSES = "'held', 'scheduled', 'dispatching', 'queued'";
-export const ACTIVE_SCHEDULED_ACTION = "status IN (" + ACTIVE_STATUSES + ")";
-export const TERMINAL_SCHEDULED_ACTION = "status NOT IN (" + ACTIVE_STATUSES + ")";
-export const CLAIMED_SCHEDULED_ACTION = "status IN ('dispatching', 'queued')";
+export const NOTICE_SCHEDULED = "notice_scheduled";
+export const NOTICE_DISPATCHING = "notice_dispatching";
+const NOTICE_ACTIVE_STATUSES = "'" + NOTICE_SCHEDULED + "', '" + NOTICE_DISPATCHING + "'";
+const LEGACY_ACTIVE_STATUSES = "'held', 'scheduled', 'dispatching', 'queued'";
+export const PENDING_SCHEDULED_ACTION = "status IN ('held', 'scheduled', '" + NOTICE_SCHEDULED + "')";
+export const ACTIVE_SCHEDULED_ACTION = "status IN (" + LEGACY_ACTIVE_STATUSES + ", " + NOTICE_ACTIVE_STATUSES + ")";
+// Older builds force this partial index by name, so keep its original predicate.
+const LEGACY_TERMINAL_SCHEDULED_ACTION = "status NOT IN (" + LEGACY_ACTIVE_STATUSES + ")";
+export const TERMINAL_SCHEDULED_ACTION = LEGACY_TERMINAL_SCHEDULED_ACTION
+  + " AND status NOT IN (" + NOTICE_ACTIVE_STATUSES + ")";
+const CLAIMED_STATUSES = "'dispatching', 'queued', '" + NOTICE_DISPATCHING + "'";
+export const CLAIMED_SCHEDULED_ACTION = "status IN (" + CLAIMED_STATUSES + ")";
 
 export const SCHEDULED_PROJECTION_COLUMNS = [
   "action_id", "backend", "thread_id", "kind", "origin", "status", "scheduled_for",
@@ -38,6 +46,37 @@ const projectionChangedExceptUpdatedAt = SCHEDULED_PROJECTION_COLUMNS
   .map(column => "OLD." + column + " IS NOT NEW." + column)
   .join(" OR\n  ");
 
+const PROJECTION_UPDATE_TRIGGER = `
+CREATE TRIGGER IF NOT EXISTS scheduled_action_projection_update
+AFTER UPDATE OF ` + SCHEDULED_PROJECTION_COLUMNS.join(", ") + ` ON scheduled_thread_actions
+WHEN ` + projectionChangedExceptUpdatedAt + `
+  OR (OLD.updated_at IS NOT NEW.updated_at AND (
+    NEW.status NOT IN (` + CLAIMED_STATUSES + `)
+    OR typeof(OLD.updated_at) NOT IN ('integer', 'real')
+    OR typeof(NEW.updated_at) NOT IN ('integer', 'real')
+  ))
+BEGIN
+  UPDATE scheduled_action_projection_state
+  SET generation = randomblob(16),
+    admission_bytes = admission_bytes + (` + scheduledProjectionAdmissionBytes("NEW.") + `) - (` + scheduledProjectionAdmissionBytes("OLD.") + `),
+    json_bytes_upper_bound = json_bytes_upper_bound + (` + jsonBytesUpperBound("NEW.") + `) - (` + jsonBytesUpperBound("OLD.") + `)
+  WHERE singleton = 1;
+END;
+`;
+
+// Pre-notice builds regard unfamiliar statuses as terminal. Ignoring their
+// delete leaves changes = 0, so they leave the payload file alone too.
+export const PROTECT_ACTIVE_NOTICES_SCHEMA = `
+CREATE TRIGGER IF NOT EXISTS scheduled_action_protect_active_notices
+BEFORE DELETE ON scheduled_thread_actions
+WHEN OLD.status IN (` + NOTICE_ACTIVE_STATUSES + `)
+BEGIN
+  SELECT RAISE(IGNORE);
+END;
+
+DROP TRIGGER IF EXISTS scheduled_action_projection_update;
+` + PROJECTION_UPDATE_TRIGGER;
+
 // The singleton tracks owner-wide admission and content changes in the writer's
 // transaction. Renewed claims are read separately because their timestamp alone
 // would otherwise dirty another page every heartbeat.
@@ -46,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_thread_actions_projection_order
   ON scheduled_thread_actions(scheduled_for, created_at, action_id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_thread_actions_terminal_updated
   ON scheduled_thread_actions(updated_at)
-  WHERE ` + TERMINAL_SCHEDULED_ACTION + `;
+  WHERE ` + LEGACY_TERMINAL_SCHEDULED_ACTION + `;
 
 CREATE TABLE IF NOT EXISTS scheduled_action_projection_state (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -66,21 +105,7 @@ CREATE TRIGGER IF NOT EXISTS scheduled_action_projection_insert AFTER INSERT ON 
   WHERE singleton = 1;
 END;
 
-CREATE TRIGGER IF NOT EXISTS scheduled_action_projection_update
-AFTER UPDATE OF ` + SCHEDULED_PROJECTION_COLUMNS.join(", ") + ` ON scheduled_thread_actions
-WHEN ` + projectionChangedExceptUpdatedAt + `
-  OR (OLD.updated_at IS NOT NEW.updated_at AND (
-    NEW.status NOT IN ('dispatching', 'queued')
-    OR typeof(OLD.updated_at) NOT IN ('integer', 'real')
-    OR typeof(NEW.updated_at) NOT IN ('integer', 'real')
-  ))
-BEGIN
-  UPDATE scheduled_action_projection_state
-  SET generation = randomblob(16),
-    admission_bytes = admission_bytes + (` + scheduledProjectionAdmissionBytes("NEW.") + `) - (` + scheduledProjectionAdmissionBytes("OLD.") + `),
-    json_bytes_upper_bound = json_bytes_upper_bound + (` + jsonBytesUpperBound("NEW.") + `) - (` + jsonBytesUpperBound("OLD.") + `)
-  WHERE singleton = 1;
-END;
+` + PROJECTION_UPDATE_TRIGGER + `
 
 CREATE TRIGGER IF NOT EXISTS scheduled_action_projection_delete AFTER DELETE ON scheduled_thread_actions BEGIN
   UPDATE scheduled_action_projection_state
@@ -104,4 +129,10 @@ export function hasScheduledActionProjectionSchema(db: Database.Database): boole
     )`,
   ).get() as { objects: number };
   return objects === 6 && db.prepare("SELECT 1 FROM scheduled_action_projection_state WHERE singleton = 1").get() !== undefined;
+}
+
+export function hasActiveNoticeProtection(db: Database.Database): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'scheduled_action_protect_active_notices'",
+  ).get() !== undefined;
 }

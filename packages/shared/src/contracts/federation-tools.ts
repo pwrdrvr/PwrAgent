@@ -1,3 +1,4 @@
+import type { ThreadFileSource } from "./thread-orchestration-tools";
 import type { AdvertiseServiceArgs, ThreadService } from "./federation-services";
 import type { FederationAssignedRoleMismatch, FederationMemberContainment, FederationPeerRole, FederationReceiverPermissions } from "./federation";
 import type {
@@ -24,7 +25,7 @@ import type {
   CodexEnvironmentStartupFailure,
   CreatedThreadEnvironmentReport,
 } from "./agent";
-import type { BackendModelOption } from "./backend";
+import type { BackendModelOption, BackendSummary } from "./backend";
 import type { HandoffInstanceThreadToolArgs, HandoffInstanceThreadResult } from "./thread-instance-handoff";
 
 export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
@@ -42,6 +43,12 @@ export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
 
 export type PwrAgentFederationOperationName =
   (typeof PWRAGENT_FEDERATION_OPERATION_NAMES)[number];
+
+export const FEDERATION_THREAD_PLACEMENT_TOOLS: ReadonlySet<string> = new Set([
+  "list_federation_instances",
+  "list_instance_projects",
+  "create_instance_thread",
+] satisfies PwrAgentFederationOperationName[]);
 
 export const PWRAGENT_FEDERATION_ERROR_CODES = [
   "invalid_arguments",
@@ -159,6 +166,8 @@ export type PushInstanceFileResult = {
 
 export type ListInstanceProjectsToolArgs = {
   instanceId: FederationInstanceId;
+  /** Read one exact owner directory key instead of paging the inventory. */
+  projectKey?: string;
   cursor?: string;
   limit?: number;
 };
@@ -208,6 +217,8 @@ export type FederationInstanceBackendSummary = {
   modelOptions?: BackendModelOption[];
   /** The model a new thread gets when none is named. */
   defaultModel?: string;
+  /** Execution modes offered by this provider on the instance. Optional for older responses. */
+  executionModes?: BackendSummary["executionModes"];
 };
 
 export type ListInstanceProjectsResult = {
@@ -224,6 +235,9 @@ export type ListInstanceProjectsResult = {
 };
 
 export type CreateInstanceThreadToolArgs = {
+  attachments?: ThreadFileSource[];
+  modelOptions?: import("./backend").ModelOptionSelections;
+  serviceTier?: string;
   instanceId: FederationInstanceId;
   /** Directory key from list_instance_projects. */
   projectKey: string;

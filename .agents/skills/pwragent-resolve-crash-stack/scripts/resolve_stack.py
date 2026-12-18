@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-TARGETS = {"darwin-universal", "darwin-arm64", "win32-x64", "linux-x64", "linux-arm64"}
+TARGETS = {"darwin-universal", "darwin-arm64", "darwin-x64", "win32-x64", "linux-x64", "linux-arm64"}
 REPO = "pwrdrvr/PwrAgent"
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_FILE = 128 * 1024 * 1024
@@ -487,7 +487,7 @@ def main(argv=None):
         require(args.version, "Missing version; need exact desktop version/release tag (or local archive plus its build version)")
         args.version = args.version.removeprefix("v")
         require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", args.version), "Invalid version")
-        require(args.platform and args.arch, "Missing target; need package platform and architecture (darwin universal vs arm64 may be ambiguous)")
+        require(args.platform and args.arch, "Missing target; need package platform and architecture (macOS process arch may differ from the package target)")
         require(f"{args.platform}-{args.arch}" in TARGETS, "Unsupported/ambiguous release target")
         require(not args.commit or COMMIT.fullmatch(args.commit), "--commit needs an authoritative full 40-character commit")
         if args.stack:

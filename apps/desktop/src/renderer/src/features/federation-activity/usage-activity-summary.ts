@@ -27,6 +27,8 @@ export type UsageGroup = {
   coldReplays?: number;
   /** Largest observed request context as a share of the model's window. */
   peakContextShare?: number;
+  /** Most recent completedAt across contained rows in this group, for O(1) recent sorting. */
+  latestCompletedAt: number;
   fastMode: boolean;
 };
 
@@ -102,10 +104,12 @@ export function summarizeUsageActivity(rows: OwnedUsageRow[], from: number, to: 
     let group = groups.get(key);
     if (!group) {
       group = { key, title: row.title, rows: [], helperRows: [], helperThreads: 0, helperCost: 0, cost: 0, unpriced: 0,
-        uncached: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, fastMode: false, helperKeys: new Set() };
+        uncached: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, latestCompletedAt: -Infinity, fastMode: false, helperKeys: new Set() };
       groups.set(key, group);
     }
     group.rows.push(row);
+    const rowCompletedAt = line.completedAt ?? line.createdAt;
+    if (rowCompletedAt > group.latestCompletedAt) group.latestCompletedAt = rowCompletedAt;
     if (own === key) {
       group.titleRow ??= row;
       if (line.observedColdReplayCount !== undefined) group.coldReplays = (group.coldReplays ?? 0) + line.observedColdReplayCount;

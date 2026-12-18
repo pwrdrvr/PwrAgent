@@ -9,6 +9,92 @@ import {
 } from "../useBackendSummaries";
 
 describe("useBackendSummaries", () => {
+  it("sends explicit Antigravity usage intent only from a visible, focused viewer", async () => {
+    const listBackends = vi.fn().mockResolvedValue({ fetchedAt: 1, backends: [] });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const federationTarget = { scope: "remote", instanceId: "peer" } as const;
+    const { result, unmount } = renderHook(() =>
+      useBackendSummaries({ listBackends }, { federationTarget, pollRateLimits: true }));
+    try {
+      await act(async () => {});
+      listBackends.mockClear();
+      await act(async () => { result.current.requestAntigravityQuota(); });
+      visibility.mockReturnValue("visible");
+      focus.mockReturnValue(false);
+      await act(async () => { result.current.requestAntigravityQuota(); });
+      expect(listBackends).not.toHaveBeenCalled();
+
+      focus.mockReturnValue(true);
+      await act(async () => { result.current.requestAntigravityQuota(); });
+      expect(listBackends).toHaveBeenCalledExactlyOnceWith({
+        includeUnavailable: true, refreshAntigravityQuota: true, federationTarget,
+      });
+    } finally {
+      unmount();
+      visibility.mockRestore();
+      focus.mockRestore();
+    }
+  });
+
+  it("uses one on-demand response per remote owner and ignores a late response from a former owner", async () => {
+    const ownerA = { scope: "remote", instanceId: "owner-a" } as const;
+    const ownerB = { scope: "remote", instanceId: "owner-b" } as const;
+    type List = NonNullable<DesktopApi["listBackends"]>;
+    type Result = Awaited<ReturnType<List>>;
+    const waitingA = Promise.withResolvers<Result>();
+    const waitingB = Promise.withResolvers<Result>();
+    const usage = (usedPercent: number): Result["backends"] => [{
+      kind: "acp:antigravity",
+      label: "Antigravity",
+      available: true,
+      methods: [],
+      executionModes: [],
+      capabilities: {
+        listThreads: true, createThread: true, resumeThread: true, renameThread: true,
+        readThread: true, startTurn: true, interruptTurn: true, steerTurn: false,
+        transcriptPagination: false, toolUse: true, approvalRequests: true, multiDirectoryThreads: true,
+      },
+      rateLimits: [{ name: "Weekly Gemini", usedPercent }],
+    }];
+    const listBackends = vi.fn<List>(async (request) => {
+      if (!request?.refreshAntigravityQuota) return { fetchedAt: 1, backends: [] };
+      const target = request.federationTarget;
+      return await (target?.scope === "remote" && target.instanceId === ownerA.instanceId ? waitingA : waitingB).promise;
+    });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const { result, rerender, unmount } = renderHook(
+      ({ owner }) => useBackendSummaries({ listBackends }, { federationTarget: owner }),
+      { initialProps: { owner: ownerA as typeof ownerA | typeof ownerB } },
+    );
+    try {
+      const requestsFor = (instanceId: string) => listBackends.mock.calls.filter(([request]) => {
+        const target = request?.federationTarget;
+        return request?.refreshAntigravityQuota && target?.scope === "remote" && target.instanceId === instanceId;
+      });
+      await act(async () => {});
+      for (const burst of [4, 8, 16]) {
+        await act(async () => {
+          for (let i = 0; i < burst; i++) result.current.requestAntigravityQuota();
+        });
+        expect(requestsFor(ownerA.instanceId)).toHaveLength(1);
+      }
+      const backends = usage(31);
+      rerender({ owner: ownerB });
+      await act(async () => { result.current.requestAntigravityQuota(); });
+      expect(requestsFor(ownerB.instanceId)).toHaveLength(1);
+      await act(async () => { waitingB.resolve({ fetchedAt: 2, backends }); });
+      expect(result.current.backends).toEqual(backends);
+      await act(async () => { waitingA.resolve({ fetchedAt: 3, backends: usage(89) }); });
+      expect(result.current.backends).toEqual(backends);
+    } finally {
+      unmount();
+      focus.mockRestore();
+      visibility.mockRestore();
+    }
+  });
+
   it("requests fresh quotas and account metadata when the provider tab opens", async () => {
     const listBackends = vi.fn().mockResolvedValue({ fetchedAt: 1, backends: [] });
     const desktopApi = { listBackends };
@@ -797,5 +883,115 @@ describe("useBackendSummaries", () => {
       expect(result.current.backends[0]?.label).toBe("OpenAI reconnected");
     });
     expect(listBackends).toHaveBeenCalledTimes(3);
+  });
+
+  it("reruns once after an in-flight read when a provider update arrives, without double-polling on interval ticks", async () => {
+    vi.useFakeTimers();
+    let agentEventListener: ((event: AgentEvent) => void) | undefined;
+    let catalogRefreshListener: ((state: ProviderCatalogRefreshState) => void) | undefined;
+    type List = NonNullable<DesktopApi["listBackends"]>;
+    type Result = Awaited<ReturnType<List>>;
+    const initialRead = Promise.withResolvers<Result>();
+    const postEventRead = Promise.withResolvers<Result>();
+    const rateLimitPoll = Promise.withResolvers<Result>();
+    const makeBackend = (label: string): Result["backends"] => [{
+      kind: "codex",
+      label,
+      available: true,
+      methods: [],
+      executionModes: [],
+      capabilities: {
+        listThreads: true,
+        createThread: true,
+        resumeThread: true,
+        renameThread: true,
+        readThread: true,
+        startTurn: true,
+        interruptTurn: true,
+        steerTurn: true,
+        transcriptPagination: false,
+        toolUse: true,
+        approvalRequests: true,
+        multiDirectoryThreads: true,
+      },
+    }];
+    let plainCalls = 0;
+    let rateLimitCalls = 0;
+    const listBackends = vi.fn<List>(async (request) => {
+      if (request?.refreshRateLimits) {
+        rateLimitCalls += 1;
+        return await rateLimitPoll.promise;
+      }
+      plainCalls += 1;
+      return await (plainCalls === 1 ? initialRead.promise : postEventRead.promise);
+    });
+    const desktopApi: DesktopApi = {
+      listBackends,
+      onAgentEvent: (listener) => {
+        agentEventListener = listener;
+        return () => {
+          agentEventListener = undefined;
+        };
+      },
+      onProviderCatalogRefresh: (listener) => {
+        catalogRefreshListener = listener;
+        return () => {
+          catalogRefreshListener = undefined;
+        };
+      },
+    };
+    const { result, unmount } = renderHook(() =>
+      useBackendSummaries(desktopApi, { pollRateLimits: true }));
+    try {
+      await act(async () => {});
+      expect(plainCalls).toBe(1);
+      expect(rateLimitCalls).toBe(1);
+
+      // Post-event invalidations arrive while the initial read is still in flight.
+      act(() => {
+        agentEventListener?.({
+          backend: "codex",
+          notification: { method: "backend/providerStatus/updated", params: {} },
+        } as AgentEvent);
+        catalogRefreshListener?.({
+          runId: 1,
+          revision: 2,
+          status: "completed",
+          startedAt: 1,
+          providers: [],
+        });
+      });
+      // Still single-flight while the first read is pending.
+      expect(plainCalls).toBe(1);
+
+      // When the pre-event read settles, exactly one follow-up read runs to fetch post-event state.
+      await act(async () => {
+        initialRead.resolve({ fetchedAt: 1, backends: makeBackend("Stale") });
+        await Promise.resolve();
+      });
+      expect(plainCalls).toBe(2);
+
+      await act(async () => {
+        postEventRead.resolve({ fetchedAt: 2, backends: makeBackend("Fresh") });
+        await Promise.resolve();
+      });
+      expect(result.current.backends[0]?.label).toBe("Fresh");
+
+      // A periodic 30s rate-limit tick while the previous poll is still in flight joins without
+      // scheduling a back-to-back follow-up poll when the slow poll settles.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(rateLimitCalls).toBe(1);
+
+      await act(async () => {
+        rateLimitPoll.resolve({ fetchedAt: 3, backends: makeBackend("Fresh") });
+        await Promise.resolve();
+      });
+      expect(rateLimitCalls).toBe(1);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,13 +1,18 @@
 import { spawn, type SpawnOptions } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
+import type { AntigravityPlanStatus } from "../../shared/antigravity-plan.js";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { isSafeExternalOpenUrl } from "../external-url-policy.js";
+import { resolveHostSpawnEnv } from "../host-spawn-env.js";
 import { terminateOwnedProcessTree } from "../process-tree.js";
 import type { AcpLaunchDescriptor } from "./acp-launch-descriptor.js";
-import { AcpStdioJsonRpcTransport, type AcpStdioSpawn } from "./acp-stdio-transport.js";
+import type { AcpStdioSpawn } from "./acp-stdio-transport.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
+import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
+import { AntigravitySessionProbeError, personalAuthEnv, probeAntigravitySession } from "./antigravity-plan.js";
 import { holdAntigravityExecutable, MANAGED_ANTIGRAVITY_ENV } from "./antigravity-runtime-retention.js";
 
 export const ANTIGRAVITY_SIGN_IN_TIMEOUT_MS = 5 * 60_000;
@@ -16,19 +21,18 @@ const MAX_AUTH_URL_LENGTH = 16_384;
 const MAX_STARTUP_OUTPUT_BYTES = 128 * 1024;
 const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/auth";
 const ANTIGRAVITY_CALLBACK = "https://antigravity.google/oauth-callback";
-const ALTERNATE_CREDENTIAL_ENV = new Set([
-  "AGY_ADC_AUTH",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "GOOGLE_GENAI_USE_VERTEXAI",
-]);
 
 export type AntigravitySignInAttempt = {
   /** Resolves when the validated Google sign-in page has been opened. */
   ready: Promise<void>;
-  /** The executable that opened a fresh ACP session after sign-in. */
+  /**
+   * The executable that verified sign-in after Google OAuth. It opened a fresh
+   * ACP session, or Antigravity refused one only because the account still
+   * needs a plan (read that from {@link plan}).
+   */
   completed: Promise<string>;
+  /** The plan the verifying session reported, once `completed` resolves. */
+  plan(): AntigravityPlanStatus | undefined;
   submitCode(code: string): void;
   openPage(): Promise<void>;
   copyLink(writeText: (url: string) => void): void;
@@ -39,6 +43,17 @@ export type AntigravitySignInOptions = {
   openExternal: (url: string) => Promise<void>;
   spawn?: (command: string, args: string[], options: SpawnOptions) => ReturnType<AcpStdioSpawn>;
   scheduleTimeout?: (expire: () => void, delayMs: number) => () => void;
+  /**
+   * Invoked after Google OAuth sign-in and its fresh ACP session probe both
+   * succeed, before `completed` resolves. Used to invalidate cached billing
+   * probes and automatically re-enable the automated-invocation restriction.
+   */
+  onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
+  /**
+   * Antigravity's Settings environment rows, such as a proxy it needs to
+   * reach Google. Alternate credentials among them are still left out.
+   */
+  resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
 };
 
 type LoginInput = { writeCode?: (code: string) => void; url?: string };
@@ -62,11 +77,14 @@ export class AntigravitySignIn {
     const controller = new AbortController();
     const ready = Promise.withResolvers<void>();
     const input: LoginInput = {};
+    let plan: AntigravityPlanStatus | undefined;
     const stopTimeout = (this.options.scheduleTimeout ?? scheduleTimeout)(() => {
       controller.abort(new Error("Antigravity sign-in timed out."));
     }, ANTIGRAVITY_SIGN_IN_TIMEOUT_MS);
     this.active = true;
-    const completed = this.run(selected, controller.signal, input, ready.resolve)
+    const completed = this.run(selected, controller.signal, input, ready.resolve, (reported) => {
+      plan = reported;
+    })
       .catch((error: unknown) => {
         ready.reject(error);
         throw error;
@@ -81,6 +99,7 @@ export class AntigravitySignIn {
     return {
       ready: ready.promise,
       completed,
+      plan: () => plan,
       submitCode: (code) => {
         if (!input.writeCode || controller.signal.aborted) {
           throw new Error("Antigravity sign-in is not waiting for a code.");
@@ -120,14 +139,19 @@ export class AntigravitySignIn {
     signal: AbortSignal,
     input: LoginInput,
     onReady: () => void,
+    onPlan: (plan: AntigravityPlanStatus) => void,
   ): Promise<string> {
-    const cwd = await mkdtemp(path.join(tmpdir(), "pwragent-agy-sign-in-")).catch(() => {
+    signal.throwIfAborted();
+    const baseEnv = await resolveHostSpawnEnv();
+    const overlay = await this.options.resolveProviderEnvOverlay?.();
+    signal.throwIfAborted();
+    const cwd = await createAntigravityLaunchDirectory("pwragent-agy-sign-in-").catch(() => {
       throw new Error("Could not create an Antigravity sign-in workspace.");
     });
     try {
       signal.throwIfAborted();
       const hold = await holdAntigravityExecutable(
-        launch.command, { cwd, env: { ...process.env, ...launch.env } }, launch.managedAntigravityFallback,
+        launch.command, { cwd, env: { ...baseEnv, ...launch.env } }, launch.managedAntigravityFallback,
       );
       try {
         const exact = {
@@ -137,9 +161,14 @@ export class AntigravitySignIn {
           env: hold.managed ? { ...launch.env, ...MANAGED_ANTIGRAVITY_ENV } : launch.env,
           managedAntigravityFallback: false,
         };
-        await this.runLogin(exact, signal, input, onReady);
+        await this.runLogin(exact, baseEnv, overlay, signal, input, onReady);
+        // Once Google OAuth login exits 0, consumer OAuth credentials are
+        // active on this machine. Invalidate cached API-billing state and
+        // re-enable the automation restriction immediately (even if the
+        // follow-up ACP session probe fails or is cancelled).
+        await this.options.onSignInCompleted?.(hold.command);
         signal.throwIfAborted();
-        await this.probe(exact, signal);
+        onPlan(await this.probe(exact, overlay, signal));
         signal.throwIfAborted();
         return hold.command;
       } finally {
@@ -154,13 +183,15 @@ export class AntigravitySignIn {
 
   private async runLogin(
     launch: AcpLaunchDescriptor & { cwd: string },
+    baseEnv: NodeJS.ProcessEnv,
+    overlay: ResolvedProviderEnvOverlay | undefined,
     signal: AbortSignal,
     input: LoginInput,
     onReady: () => void,
   ): Promise<void> {
     const browserBin = process.platform === "darwin" ? await createMacBrowserShim(launch.cwd) : undefined;
     signal.throwIfAborted();
-    const child = this.spawnLogin(launch, browserBin);
+    const child = this.spawnLogin(launch, baseEnv, overlay, browserBin);
     const done = Promise.withResolvers<void>();
     const fail = (message: string) => done.reject(new Error(message));
     const abort = () => done.reject(signal.reason);
@@ -223,9 +254,15 @@ export class AntigravitySignIn {
     }
   }
 
-  private spawnLogin(launch: AcpLaunchDescriptor, browserBin?: string): ReturnType<AcpStdioSpawn> {
+  private spawnLogin(
+    launch: AcpLaunchDescriptor,
+    baseEnv: NodeJS.ProcessEnv,
+    overlay: ResolvedProviderEnvOverlay | undefined,
+    browserBin?: string,
+  ): ReturnType<AcpStdioSpawn> {
     try {
-      const env = personalAuthEnv(buildPwrAgentChildProcessEnv(process.env, launch.env));
+      const built = buildPwrAgentChildProcessEnv(baseEnv, launch.env);
+      const env = personalAuthEnv(overlay ? overlay.applyTo(built) : built);
       for (const key of Object.keys(env)) {
         if (["DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "ELECTRON_RUN_AS_NODE"].includes(key.toUpperCase())) {
           delete env[key];
@@ -258,52 +295,27 @@ export class AntigravitySignIn {
     }
   }
 
-  private async probe(launch: AcpLaunchDescriptor, signal: AbortSignal): Promise<void> {
-    const pipeFailure = Promise.withResolvers<never>();
-    const failPipe = () => pipeFailure.reject(new Error("Antigravity session probe pipe failed."));
-    const transport = new AcpStdioJsonRpcTransport({
-      launchDescriptor: { ...launch, args: [...launch.args, "--log-file", devNull] },
-      spawn: (command, args, options) => {
-        const child = (this.options.spawn ?? spawn)(command, args, {
-          ...options,
-          env: personalAuthEnv(options.env ?? {}),
-        });
-        // Stream errors are independent of the child process's own error and
-        // exit events. Reject the probe even if the process stays alive.
-        child.stdin?.on("error", failPipe);
-        child.stdin?.on("close", failPipe);
-        child.stdout?.on("error", failPipe);
-        child.stderr?.on("error", failPipe);
-        return child;
-      },
-    });
-    const abort = () => void transport.close().catch(() => undefined);
-    signal.addEventListener("abort", abort, { once: true });
+  /**
+   * Google sign-in finished. Opening a session proves the CLI can use it; a
+   * plan refusal also proves sign-in, since Antigravity only asks for a plan
+   * after it has the account, so it is reported rather than thrown.
+   */
+  private async probe(
+    launch: AcpLaunchDescriptor & { cwd: string },
+    overlay: ResolvedProviderEnvOverlay | undefined,
+    signal: AbortSignal,
+  ): Promise<AntigravityPlanStatus> {
     try {
+      return (await probeAntigravitySession(launch, signal, {
+        spawn: this.options.spawn,
+        ...(overlay ? { resolveProviderEnvOverlay: async () => overlay } : {}),
+      })).plan;
+    } catch (error) {
       signal.throwIfAborted();
-      const initialized = await Promise.race([
-        transport.request("initialize", { protocolVersion: 1 }),
-        pipeFailure.promise,
-      ]);
-      if ((initialized as { protocolVersion?: unknown } | null)?.protocolVersion !== 1) {
-        throw new Error();
+      if (error instanceof AntigravitySessionProbeError) {
+        throw new Error("Antigravity could not verify sign-in by opening an ACP session.", { cause: error });
       }
-      const session = await Promise.race([
-        transport.request("session/new", { cwd: launch.cwd, mcpServers: [] }),
-        pipeFailure.promise,
-      ]);
-      const sessionId = (session as { sessionId?: unknown } | null)?.sessionId;
-      if (typeof sessionId !== "string" || !sessionId.trim()) {
-        throw new Error();
-      }
-    } catch {
-      signal.throwIfAborted();
-      throw new Error("Antigravity could not verify sign-in by opening an ACP session.");
-    } finally {
-      signal.removeEventListener("abort", abort);
-      await transport.close().catch(() => {
-        throw new Error("Could not stop the Antigravity session probe.");
-      });
+      throw error;
     }
   }
 }
@@ -325,14 +337,6 @@ async function createMacBrowserShim(cwd: string): Promise<string> {
 function scheduleTimeout(expire: () => void, delayMs: number): () => void {
   const timer = setTimeout(expire, delayMs);
   return () => clearTimeout(timer);
-}
-
-function personalAuthEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  // Preserve the CLI's home and credential store. Alternate env credentials
-  // must not make a failed Google sign-in look like an authenticated session.
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !ALTERNATE_CREDENTIAL_ENV.has(key.toUpperCase())),
-  );
 }
 
 function isGoogleSignInUrl(value: string): boolean {

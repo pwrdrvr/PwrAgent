@@ -2,6 +2,12 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { graphql } from "@octokit/graphql";
 import {
+  canonicalForgeHost,
+  githubGraphqlBaseUrl,
+  isGithubCloudTenancyHost,
+} from "@pwragent/shared/forge-hosts";
+import { isGithubEnterpriseLogin } from "@pwragent/shared/github-enterprise-hosts";
+import {
   resolvePullRequestIdentity,
   type PrLifecycleState,
   type PrGithubStack,
@@ -12,6 +18,8 @@ import {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
 import { discoverGhCommands } from "../settings/gh-discovery";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { cleanGhAuthEnv, getForgeHostRegistry } from "./forge-host-registry";
 import {
   deriveChipStateFromRollup,
   deriveLifecycleState,
@@ -30,6 +38,7 @@ import {
 import type { GithubTerminalNode } from "./pr-terminal-details";
 import { githubMergeQueueStatus } from "./pr-merge-queue";
 import { isMergeQueueRepository, noteMergeQueueRepository } from "./merge-queue-repositories";
+import { getForgeNumberKinds } from "./forge-number-kinds";
 import { readsHandsOffLabels } from "./hands-off-label-repositories";
 import {
   hasForgeRepositoryName,
@@ -101,7 +110,7 @@ export async function readGithubAuthToken(
   host: string,
   run: GhAuthTokenRunner = async (executable, args) =>
     await execFileAsync(executable, args, {
-      env: buildPwrAgentChildProcessEnv(process.env),
+      env: cleanGhAuthEnv(process.env),
       timeout: 10_000,
       encoding: "utf8",
     }),
@@ -184,14 +193,19 @@ const PR_TERMINAL_DETAILS_QUERY = `query PullRequestTerminalDetails($owner: Stri
 }`;
 
 export type PrRef = {
+  host?: string;
   owner: string;
   repo: string;
   number: number;
 };
 
+function normalizeGithubHost(host?: string): string {
+  return canonicalForgeHost(host) ?? "github.com";
+}
+
 /**
- * Parse the base-repo ref out of a PR URL
- * (`https://github.com/<owner>/<repo>/pull/<number>`).
+ * Parse the base-repo ref out of a GitHub or GitHub Enterprise PR URL
+ * (`https://<host>/<owner>/<repo>/pull/<number>`).
  */
 export function parsePrRefFromUrl(url: string): PrRef | undefined {
   let parsed: URL;
@@ -200,7 +214,17 @@ export function parsePrRefFromUrl(url: string): PrRef | undefined {
   } catch {
     return undefined;
   }
-  if (parsed.hostname.toLowerCase() !== "github.com" || parsed.protocol !== "https:") {
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return undefined;
+  }
+  const host = canonicalForgeHost(parsed.host);
+  if (!host) {
+    return undefined;
+  }
+  const isGithubHost = host === "github.com"
+    || isGithubCloudTenancyHost(host)
+    || getForgeHostRegistry().resolveHostKind(host) === "github";
+  if (!isGithubHost) {
     return undefined;
   }
   const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/);
@@ -211,7 +235,9 @@ export function parsePrRefFromUrl(url: string): PrRef | undefined {
   if (!Number.isSafeInteger(number) || number <= 0) {
     return undefined;
   }
-  return { owner: match[1]!, repo: match[2]!, number };
+  return host === "github.com"
+    ? { owner: match[1]!, repo: match[2]!, number }
+    : { host, owner: match[1]!, repo: match[2]!, number };
 }
 
 /**
@@ -261,7 +287,7 @@ fragment PrStatus on PullRequest {
   headRepositoryOwner { login }
   isMergeQueueEnabled
   mergeQueueEntry { state position enqueuedAt }
-  baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed }
+  baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed viewerPermission }
   stack { number size }
   stackEntry { position }
   commits(last: 1) {
@@ -375,6 +401,7 @@ export type GraphqlPrNode = {
     squashMergeAllowed?: boolean | null;
     rebaseMergeAllowed?: boolean | null;
     mergeCommitAllowed?: boolean | null;
+    viewerPermission?: string | null;
   } | null;
   stack?: { number?: number | null; size?: number | null } | null;
   stackEntry?: { position?: number | null } | null;
@@ -400,7 +427,7 @@ export type GraphqlPrNode = {
 };
 
 /** A single aliased `repository { pullRequest }` selection in the response. */
-type BatchedPrResponse = Record<
+export type BatchedPrResponse = Record<
   string,
   { pullRequest?: GraphqlPrNode | null } | null
 >;
@@ -433,7 +460,7 @@ export function buildBatchedPrQuery(refs: PrRef[]): {
     const owner = `o${index}`;
     const name = `n${index}`;
     const number = `p${index}`;
-    const queued = isMergeQueueRepository("github.com", ref.owner, ref.repo);
+    const queued = isMergeQueueRepository(normalizeGithubHost(ref.host), ref.owner, ref.repo);
     queueEvents ||= queued;
     const labeled = readsHandsOffLabels(ref.owner, ref.repo);
     labels ||= labeled;
@@ -506,6 +533,7 @@ export function buildBatchedStatusContextQuery(refs: StatusContextPageRef[]): {
  * A branch to look up PRs for: "does this branch have a PR?"
  */
 export type BranchRef = {
+  host?: string;
   owner: string;
   repo: string;
   branch: string;
@@ -513,7 +541,9 @@ export type BranchRef = {
 
 /** Stable key for correlating a branch lookup back to its result. */
 export function branchRefKey(ref: BranchRef): string {
-  return `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.branch}`;
+  const host = normalizeGithubHost(ref.host);
+  const slug = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.branch}`;
+  return host === "github.com" ? slug : `${host}/${slug}`;
 }
 
 /**
@@ -572,6 +602,7 @@ ${PR_STATUS_FRAGMENT}${labels ? PR_LABELS_FRAGMENT : ""}`;
 
 /** A commit to look up PRs for: "which PR has this commit?" */
 export type CommitRef = {
+  host?: string;
   owner: string;
   repo: string;
   sha: string;
@@ -579,7 +610,9 @@ export type CommitRef = {
 
 /** Stable key for correlating a commit lookup back to its result. */
 export function commitRefKey(ref: CommitRef): string {
-  return `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}@${ref.sha.toLowerCase()}`;
+  const host = normalizeGithubHost(ref.host);
+  const slug = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}@${ref.sha.toLowerCase()}`;
+  return host === "github.com" ? slug : `${host}/${slug}`;
 }
 
 /**
@@ -659,13 +692,13 @@ ${selections.join("\n")}
 
 /** Remember the name GitHub answered for a repository it was asked about. */
 function recordAnsweredRepositoryName(
-  ref: Pick<BranchRef, "owner" | "repo">,
+  ref: Pick<BranchRef, "host" | "owner" | "repo">,
   repository: object,
 ): void {
   const { nameWithOwner } = repository as { nameWithOwner?: unknown };
   if (typeof nameWithOwner === "string") {
     recordForgeRepositoryName(
-      { host: "github.com", owner: ref.owner, repo: ref.repo },
+      { host: normalizeGithubHost(ref.host), owner: ref.owner, repo: ref.repo },
       nameWithOwner,
     );
   }
@@ -723,12 +756,13 @@ export function mapGraphqlPrNode(
   const lifecycleState = deriveLifecycleState(shaped);
   const mergeQueue = readGraphqlMergeQueue(node, lifecycleState);
   const allowedMergeMethods = readAllowedMergeMethods(node.baseRepository);
+  const viewerCanMerge = readGithubViewerCanMerge(node.baseRepository);
   const githubStack = readGithubStack(node);
   // The poll already carries the queue setting, so a merge in this
   // repository learns about its queue without a request of its own.
   if (node.isMergeQueueEnabled === true && node.url) {
     const ref = parsePrRefFromUrl(node.url);
-    if (ref) noteMergeQueueRepository("github.com", ref.owner, ref.repo);
+    if (ref) noteMergeQueueRepository(normalizeGithubHost(ref.host), ref.owner, ref.repo);
   }
 
   return {
@@ -754,6 +788,7 @@ export function mapGraphqlPrNode(
     mergeState: deriveMergeState(shaped),
     ...(mergeQueue ? { mergeQueue } : {}),
     ...(allowedMergeMethods ? { allowedMergeMethods } : {}),
+    ...(viewerCanMerge !== undefined ? { viewerCanMerge } : {}),
     ...(githubStack ? { githubStack } : {}),
     ...(headSha ? { headSha } : {}),
     ...(commitShas.length > 0 ? { commitShas } : {}),
@@ -800,6 +835,24 @@ function readAllowedMergeMethods(
     ...(merge ? ["merge" as const] : []),
   ];
   return allowed.length > 0 ? allowed : undefined;
+}
+
+/**
+ * Whether the authenticated viewer has write permission on the PR's base
+ * repository. Absent or null leaves permission unknown (never falsely locks
+ * out a merge when a token or older host omits it).
+ */
+function readGithubViewerCanMerge(
+  repository: GraphqlPrNode["baseRepository"],
+): boolean | undefined {
+  const permission = repository?.viewerPermission;
+  if (permission === "ADMIN" || permission === "MAINTAIN" || permission === "WRITE") {
+    return true;
+  }
+  if (permission === "READ" || permission === "TRIAGE") {
+    return false;
+  }
+  return undefined;
 }
 
 /** The PR's layer in a GitHub stack, only when GitHub answered all three numbers coherently. */
@@ -986,9 +1039,10 @@ export type GithubGraphqlPrClientOptions = {
   request?: (
     query: string,
     variables: Record<string, string | number>,
+    host?: string,
   ) => Promise<unknown>;
   /** Override token acquisition — tests inject a fixed token. */
-  getToken?: () => Promise<string | null>;
+  getToken?: (host?: string) => Promise<string | null>;
   /** Read the desktop's configured gh command without coupling this module to Electron. */
   getConfiguredGhCommand?: () => string | undefined;
   /** Override the retry sleep — tests make backoff instant. */
@@ -1001,6 +1055,7 @@ export type GithubGraphqlPrClientOptions = {
 };
 
 export type GithubRepositoryAccessEvent = {
+  host?: string;
   branch?: string;
   owner: string;
   repo: string;
@@ -1008,9 +1063,30 @@ export type GithubRepositoryAccessEvent = {
 };
 
 export type GithubAuthenticationFailureEvent = {
+  host?: string;
   detail?: string;
   reason: "token-command-failed" | "token-unavailable";
 };
+
+type HostClientState = {
+  tokenCache?: { token: string; fetchedAt: number; account?: string };
+  consecutiveRetryableFailures: number;
+  failureBackoffUntil: number;
+  reconnectBypassAvailable: boolean;
+  lastNetworkReconnectAt: number;
+  repositoryNameTokenRetryAt: number;
+};
+
+function groupByGithubHost<T extends { host?: string }>(refs: T[]): Map<string, T[]> {
+  const byHost = new Map<string, T[]>();
+  for (const ref of refs) {
+    const host = normalizeGithubHost(ref.host);
+    const list = byHost.get(host);
+    if (list) list.push(ref);
+    else byHost.set(host, [ref]);
+  }
+  return byHost;
+}
 
 export class GithubGraphqlPrClient {
   private readonly requestOverride: GithubGraphqlPrClientOptions["request"];
@@ -1027,13 +1103,8 @@ export class GithubGraphqlPrClient {
   private readonly onAuthenticationFailure:
     | NonNullable<GithubGraphqlPrClientOptions["onAuthenticationFailure"]>
     | undefined;
-  private tokenCache: { token: string; fetchedAt: number } | undefined;
-  private consecutiveRetryableFailures = 0;
-  private failureBackoffUntil = 0;
-  private reconnectBypassAvailable = false;
-  private lastNetworkReconnectAt = Number.NEGATIVE_INFINITY;
+  private readonly hostStates = new Map<string, HostClientState>();
   private readonly repositoryNameLookups = new Map<string, Promise<void>>();
-  private repositoryNameTokenRetryAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: GithubGraphqlPrClientOptions = {}) {
     this.requestOverride = options.request;
@@ -1048,9 +1119,32 @@ export class GithubGraphqlPrClient {
     this.onAuthenticationFailure = options.onAuthenticationFailure;
   }
 
+  private stateForHost(host: string): HostClientState {
+    const key = normalizeGithubHost(host);
+    let state = this.hostStates.get(key);
+    if (!state) {
+      state = {
+        consecutiveRetryableFailures: 0,
+        failureBackoffUntil: 0,
+        reconnectBypassAvailable: false,
+        lastNetworkReconnectAt: Number.NEGATIVE_INFINITY,
+        repositoryNameTokenRetryAt: Number.NEGATIVE_INFINITY,
+      };
+      this.hostStates.set(key, state);
+    }
+    return state;
+  }
+
   /** Force the next request to re-mint a token (e.g. after `gh auth login`). */
-  invalidateToken(): void {
-    this.tokenCache = undefined;
+  invalidateToken(host?: string): void {
+    if (host) {
+      const state = this.hostStates.get(normalizeGithubHost(host));
+      if (state) state.tokenCache = undefined;
+      return;
+    }
+    for (const state of this.hostStates.values()) {
+      state.tokenCache = undefined;
+    }
   }
 
   /**
@@ -1059,16 +1153,20 @@ export class GithubGraphqlPrClient {
    */
   noteNetworkReconnect(): boolean {
     const now = this.now();
-    if (now - this.lastNetworkReconnectAt < GITHUB_RECONNECT_DEDUP_MS) {
+    // Ensure github.com has a state entry even before its first request.
+    const defaultState = this.stateForHost("github.com");
+    if (now - defaultState.lastNetworkReconnectAt < GITHUB_RECONNECT_DEDUP_MS) {
       return false;
     }
-    this.lastNetworkReconnectAt = now;
-    this.reconnectBypassAvailable = true;
+    for (const state of this.hostStates.values()) {
+      state.lastNetworkReconnectAt = now;
+      state.reconnectBypassAvailable = true;
+    }
     return true;
   }
 
   /**
-   * Fetch the current status of every ref, batching across repos.
+   * Fetch the current status of every ref, batching across repos per host.
    *
    * Best-effort by design: a batch that fails after retries contributes nothing
    * rather than failing the sweep, and a single bad alias inside an otherwise
@@ -1096,26 +1194,29 @@ export class GithubGraphqlPrClient {
     if (refs.length === 0) {
       return [];
     }
-    const bypassFailureBackoff = this.consumeReconnectBypass();
-    if (requireReconnectBypass && !bypassFailureBackoff) {
-      return [];
-    }
-    if (!bypassFailureBackoff && this.deferForFailureBackoff("PR poll")) {
-      return [];
-    }
-    const token = await this.resolveToken();
-    if (!token) {
-      this.reconnectBypassAvailable ||= bypassFailureBackoff;
-      graphqlLog.debug("skipping PR poll: no GitHub token from gh");
-      return [];
-    }
-
     const results: PrSummary[] = [];
-    let bypassNextBatchBackoff = bypassFailureBackoff;
-    for (const batch of chunk(refs, this.batchSize)) {
-      const prs = await this.fetchBatch(batch, token, bypassNextBatchBackoff);
-      bypassNextBatchBackoff = false;
-      results.push(...prs);
+    for (const [host, hostRefs] of groupByGithubHost(refs)) {
+      const state = this.stateForHost(host);
+      const bypassFailureBackoff = this.consumeReconnectBypass(host);
+      if (requireReconnectBypass && !bypassFailureBackoff) {
+        continue;
+      }
+      if (!bypassFailureBackoff && this.deferForFailureBackoff(host, "PR poll")) {
+        continue;
+      }
+      const token = await this.resolveToken(host);
+      if (!token) {
+        state.reconnectBypassAvailable ||= bypassFailureBackoff;
+        graphqlLog.debug("skipping PR poll: no GitHub token from gh", { host });
+        continue;
+      }
+
+      let bypassNextBatchBackoff = bypassFailureBackoff;
+      for (const batch of chunk(hostRefs, this.batchSize)) {
+        const prs = await this.fetchBatch(batch, token, host, bypassNextBatchBackoff);
+        bypassNextBatchBackoff = false;
+        results.push(...prs);
+      }
     }
     return results;
   }
@@ -1128,7 +1229,8 @@ export class GithubGraphqlPrClient {
   async fetchPullRequestTerminalDetails(
     ref: PrRef,
   ): Promise<GithubTerminalNode | undefined> {
-    const token = await this.resolveToken();
+    const host = normalizeGithubHost(ref.host);
+    const token = await this.resolveToken(host);
     if (!token) return undefined;
     const data = await this.runBatchQuery(
       {
@@ -1136,6 +1238,7 @@ export class GithubGraphqlPrClient {
         variables: { owner: ref.owner, name: ref.repo, number: ref.number },
       },
       token,
+      host,
       1,
       [ref],
     );
@@ -1197,45 +1300,59 @@ export class GithubGraphqlPrClient {
    * is not retried for a minute: one refresh can repair several PR lists.
    */
   async resolveRepositoryNames(
-    refs: Array<Pick<BranchRef, "owner" | "repo">>,
+    refs: Array<Pick<BranchRef, "host" | "owner" | "repo">>,
   ): Promise<void> {
     const waits: Promise<void>[] = [];
-    const unknown = new Map<string, Pick<BranchRef, "owner" | "repo">>();
+    const unknownByHost = new Map<string, Map<string, Pick<BranchRef, "host" | "owner" | "repo">>>();
     for (const ref of refs) {
-      if (hasForgeRepositoryName({ host: "github.com", ...ref })) continue;
-      const key = `${ref.owner}/${ref.repo}`.toLowerCase();
+      const host = normalizeGithubHost(ref.host);
+      if (hasForgeRepositoryName({ host, ...ref })) continue;
+      const key = `${host}/${ref.owner}/${ref.repo}`.toLowerCase();
       const pending = this.repositoryNameLookups.get(key);
-      if (pending) waits.push(pending);
-      else unknown.set(key, ref);
-    }
-    if (unknown.size > 0 && this.now() >= this.repositoryNameTokenRetryAt) {
-      const lookup = this.lookUpRepositoryNames([...unknown.values()]);
-      for (const key of unknown.keys()) this.repositoryNameLookups.set(key, lookup);
-      waits.push(lookup.finally(() => {
-        for (const key of unknown.keys()) {
-          if (this.repositoryNameLookups.get(key) === lookup) this.repositoryNameLookups.delete(key);
+      if (pending) {
+        waits.push(pending);
+      } else {
+        let hostUnknown = unknownByHost.get(host);
+        if (!hostUnknown) {
+          hostUnknown = new Map();
+          unknownByHost.set(host, hostUnknown);
         }
-      }));
+        hostUnknown.set(key, { ...ref, host });
+      }
+    }
+    for (const [host, unknown] of unknownByHost) {
+      const state = this.stateForHost(host);
+      if (unknown.size > 0 && this.now() >= state.repositoryNameTokenRetryAt) {
+        const lookup = this.lookUpRepositoryNames(host, [...unknown.values()]);
+        for (const key of unknown.keys()) this.repositoryNameLookups.set(key, lookup);
+        waits.push(lookup.finally(() => {
+          for (const key of unknown.keys()) {
+            if (this.repositoryNameLookups.get(key) === lookup) this.repositoryNameLookups.delete(key);
+          }
+        }));
+      }
     }
     await Promise.all(waits);
   }
 
   private async lookUpRepositoryNames(
-    refs: Array<Pick<BranchRef, "owner" | "repo">>,
+    host: string,
+    refs: Array<Pick<BranchRef, "host" | "owner" | "repo">>,
   ): Promise<void> {
-    if (this.deferForFailureBackoff("repository name lookup")) {
+    if (this.deferForFailureBackoff(host, "repository name lookup")) {
       return;
     }
-    const token = await this.resolveToken();
+    const token = await this.resolveToken(host);
     if (!token) {
-      this.repositoryNameTokenRetryAt = this.now() + REPOSITORY_NAME_TOKEN_RETRY_MS;
-      graphqlLog.debug("skipping repository name lookup: no GitHub token from gh");
+      this.stateForHost(host).repositoryNameTokenRetryAt = this.now() + REPOSITORY_NAME_TOKEN_RETRY_MS;
+      graphqlLog.debug("skipping repository name lookup: no GitHub token from gh", { host });
       return;
     }
     for (const batch of chunk(refs, this.batchSize)) {
       const data = await this.runBatchQuery(
         buildRepositoryNameQuery(batch),
         token,
+        host,
         batch.length,
         batch,
       );
@@ -1248,13 +1365,13 @@ export class GithubGraphqlPrClient {
           // GitHub answered and knows no repository by this name (deleted, or
           // no access). It names no other repository either, so the remote's
           // own name is all there is to match.
-          recordForgeRepositoryName({ host: "github.com", ...ref }, `${ref.owner}/${ref.repo}`);
+          recordForgeRepositoryName({ host, ...ref }, `${ref.owner}/${ref.repo}`);
         }
       });
     }
   }
 
-  private async fetchAliasedPullRequestLists<R extends Pick<BranchRef, "owner" | "repo">>(params: {
+  private async fetchAliasedPullRequestLists<R extends Pick<BranchRef, "host" | "owner" | "repo">>(params: {
     refs: R[];
     label: string;
     buildQuery: (refs: R[]) => { query: string; variables: Record<string, string | number> };
@@ -1266,66 +1383,71 @@ export class GithubGraphqlPrClient {
     if (refs.length === 0) {
       return results;
     }
-    const bypassFailureBackoff = this.consumeReconnectBypass();
-    if (
-      !bypassFailureBackoff
-      && this.deferForFailureBackoff(params.label)
-    ) {
-      return results;
-    }
-    const token = await this.resolveToken();
-    if (!token) {
-      this.reconnectBypassAvailable ||= bypassFailureBackoff;
-      graphqlLog.debug(`skipping ${params.label}: no GitHub token from gh`);
-      return results;
-    }
-
-    let bypassNextBatchBackoff = bypassFailureBackoff;
-    for (const batch of chunk(refs, this.batchSize)) {
-      const data = await this.runBatchQuery(
-        params.buildQuery(batch),
-        token,
-        batch.length,
-        batch,
-        bypassNextBatchBackoff,
-      );
-      bypassNextBatchBackoff = false;
-      if (!data) {
+    for (const [host, hostRefs] of groupByGithubHost(refs)) {
+      const state = this.stateForHost(host);
+      const bypassFailureBackoff = this.consumeReconnectBypass(host);
+      if (
+        !bypassFailureBackoff
+        && this.deferForFailureBackoff(host, params.label)
+      ) {
         continue;
       }
-      const answers = batch.map((ref, index) => {
-        const repository = data[`r${index}`] as object | null | undefined;
-        return {
-          ref,
-          repository,
-          nodes: ((repository ? params.readNodes(repository) : undefined) ?? []).filter(
-            (node): node is GraphqlPrNode => Boolean(node),
-          ),
-        };
-      });
-      answers.forEach(({ ref, repository }) => {
-        if (repository) {
-          this.notifyRepositoryAccess(ref, "available");
-          recordAnsweredRepositoryName(ref, repository);
-        }
-      });
-      const checkResolutions = await this.resolveCheckContexts(
-        answers.flatMap((answer) => answer.nodes),
-        token,
-      );
-      answers.forEach(({ ref, repository, nodes }) => {
-        if (!repository || nodes.some((node) => !checkResolutions.has(node))) {
-          // An unresolved alias or context page is not an authoritative answer;
-          // leave the key absent so callers retain prior state.
-          return;
-        }
-        results.set(
-          params.keyFor(ref),
-          nodes.map((node) =>
-            mapGraphqlPrNode(node, checkResolutions.get(node)!, this.now())
-          ),
+      const token = await this.resolveToken(host);
+      if (!token) {
+        state.reconnectBypassAvailable ||= bypassFailureBackoff;
+        graphqlLog.debug(`skipping ${params.label}: no GitHub token from gh`, { host });
+        continue;
+      }
+
+      let bypassNextBatchBackoff = bypassFailureBackoff;
+      for (const batch of chunk(hostRefs, this.batchSize)) {
+        const data = await this.runBatchQuery(
+          params.buildQuery(batch),
+          token,
+          host,
+          batch.length,
+          batch,
+          bypassNextBatchBackoff,
         );
-      });
+        bypassNextBatchBackoff = false;
+        if (!data) {
+          continue;
+        }
+        const answers = batch.map((ref, index) => {
+          const repository = data[`r${index}`] as object | null | undefined;
+          return {
+            ref,
+            repository,
+            nodes: ((repository ? params.readNodes(repository) : undefined) ?? []).filter(
+              (node): node is GraphqlPrNode => Boolean(node),
+            ),
+          };
+        });
+        answers.forEach(({ ref, repository }) => {
+          if (repository) {
+            this.notifyRepositoryAccess(ref, "available");
+            recordAnsweredRepositoryName(ref, repository);
+          }
+        });
+        const checkResolutions = await this.resolveCheckContexts(
+          answers.flatMap((answer) => answer.nodes),
+          token,
+          host,
+        );
+        answers.forEach(({ ref, repository, nodes }) => {
+          if (!repository || nodes.some((node) => !checkResolutions.has(node))) {
+            // An unresolved alias or context page is not an authoritative answer;
+            // leave the key absent so callers retain prior state.
+            return;
+          }
+          results.set(
+            params.keyFor(ref),
+            nodes.map((node) =>
+              mapGraphqlPrNode(node, checkResolutions.get(node)!, this.now())
+            ),
+          );
+        });
+      }
     }
     return results;
   }
@@ -1338,6 +1460,7 @@ export class GithubGraphqlPrClient {
   private async resolveCheckContexts(
     nodes: GraphqlPrNode[],
     token: string,
+    host: string,
   ): Promise<Map<GraphqlPrNode, PrCheckResolution>> {
     const resolved = new Map<GraphqlPrNode, PrCheckResolution>();
     const pendingNodes = new Map<GraphqlPrNode, string>();
@@ -1409,6 +1532,7 @@ export class GithubGraphqlPrClient {
         const data = await this.runBatchQuery(
           buildBatchedStatusContextQuery(batch),
           token,
+          host,
           batch.length,
         );
         if (!data) {
@@ -1472,13 +1596,14 @@ export class GithubGraphqlPrClient {
   private async runBatchQuery(
     built: { query: string; variables: Record<string, string | number> },
     token: string,
+    host: string,
     refCount: number,
-    repositoryRefs?: Array<Pick<BranchRef, "owner" | "repo"> & { branch?: string }>,
+    repositoryRefs?: Array<Pick<BranchRef, "host" | "owner" | "repo"> & { branch?: string }>,
     bypassFailureBackoff = false,
   ): Promise<Record<string, unknown> | undefined> {
     if (
       !bypassFailureBackoff
-      && this.deferForFailureBackoff("PR batch")
+      && this.deferForFailureBackoff(host, "PR batch")
     ) {
       return undefined;
     }
@@ -1488,18 +1613,20 @@ export class GithubGraphqlPrClient {
           built.query,
           built.variables,
           token,
+          host,
         )) as Record<
           string,
           unknown
         >;
-        this.recordRequestSuccess();
+        this.recordRequestSuccess(host);
         return data;
       } catch (error) {
         const partial = (error as { data?: Record<string, unknown> } | null)?.data;
         this.notifySamlEnforcement(error, repositoryRefs, partial);
         if (partial) {
-          this.recordRequestSuccess();
+          this.recordRequestSuccess(host);
           graphqlLog.debug("PR batch returned partial data", {
+            host,
             refCount,
             error: error instanceof Error ? error.message : String(error),
           });
@@ -1508,8 +1635,9 @@ export class GithubGraphqlPrClient {
 
         const delay = retryDelayMs(error, attempt);
         if (delay === null || attempt === MAX_RETRIES) {
-          const failureBackoff = this.recordRequestCompletion(delay);
+          const failureBackoff = this.recordRequestCompletion(host, delay);
           graphqlLog.warn("PR batch failed", {
+            host,
             refCount,
             attempt,
             retryable: delay !== null,
@@ -1527,11 +1655,12 @@ export class GithubGraphqlPrClient {
   private async fetchBatch(
     refs: PrRef[],
     token: string,
+    host: string,
     bypassFailureBackoff = false,
   ): Promise<PrSummary[]> {
     if (
       !bypassFailureBackoff
-      && this.deferForFailureBackoff("PR poll batch")
+      && this.deferForFailureBackoff(host, "PR poll batch")
     ) {
       return [];
     }
@@ -1540,8 +1669,8 @@ export class GithubGraphqlPrClient {
     let data: BatchedPrResponse | undefined;
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
       try {
-        data = (await this.runRequest(query, variables, token)) as BatchedPrResponse;
-        this.recordRequestSuccess();
+        data = (await this.runRequest(query, variables, token, host)) as BatchedPrResponse;
+        this.recordRequestSuccess(host);
         break;
       } catch (error) {
         // A GraphQL-level error still carries whatever aliases DID resolve.
@@ -1549,19 +1678,22 @@ export class GithubGraphqlPrClient {
         const partial = (error as { data?: BatchedPrResponse } | null)?.data;
         this.notifySamlEnforcement(error, refs, partial);
         if (partial) {
-          this.recordRequestSuccess();
+          this.recordRequestSuccess(host);
           graphqlLog.debug("PR poll batch returned partial data", {
+            host,
             refCount: refs.length,
             error: error instanceof Error ? error.message : String(error),
           });
           data = partial;
+          recordNumbersThatAreNotPullRequests(refs, host, partial, error);
           break;
         }
 
         const delay = retryDelayMs(error, attempt);
         if (delay === null || attempt === MAX_RETRIES) {
-          const failureBackoff = this.recordRequestCompletion(delay);
+          const failureBackoff = this.recordRequestCompletion(host, delay);
           graphqlLog.warn("PR poll batch failed", {
+            host,
             refCount: refs.length,
             attempt,
             retryable: delay !== null,
@@ -1586,7 +1718,7 @@ export class GithubGraphqlPrClient {
         this.notifyRepositoryAccess(ref, "available");
       }
     });
-    const checkResolutions = await this.resolveCheckContexts(nodes, token);
+    const checkResolutions = await this.resolveCheckContexts(nodes, token, host);
     const prs: PrSummary[] = [];
     let dropped = 0;
     let incompleteContexts = 0;
@@ -1607,6 +1739,7 @@ export class GithubGraphqlPrClient {
       // Never silently clear a status: an unresolved alias or incomplete
       // context pagination is a coverage gap, so callers keep cached state.
       graphqlLog.debug("PR poll batch skipped incomplete status results", {
+        host,
         refCount: refs.length,
         dropped,
         incompleteContexts,
@@ -1615,67 +1748,74 @@ export class GithubGraphqlPrClient {
     return prs;
   }
 
-  private deferForFailureBackoff(operation: string): boolean {
-    const retryInMs = this.failureBackoffUntil - this.now();
+  private deferForFailureBackoff(host: string, operation: string): boolean {
+    const state = this.stateForHost(host);
+    const retryInMs = state.failureBackoffUntil - this.now();
     if (retryInMs <= 0) {
       return false;
     }
     graphqlLog.debug("GitHub request deferred during slow mode", {
+      host,
       operation,
       retryInMs,
-      consecutiveFailures: this.consecutiveRetryableFailures,
+      consecutiveFailures: state.consecutiveRetryableFailures,
     });
     return true;
   }
 
-  private consumeReconnectBypass(): boolean {
-    if (!this.reconnectBypassAvailable) {
+  private consumeReconnectBypass(host: string): boolean {
+    const state = this.stateForHost(host);
+    if (!state.reconnectBypassAvailable) {
       return false;
     }
-    this.reconnectBypassAvailable = false;
+    state.reconnectBypassAvailable = false;
     return true;
   }
 
   private recordRequestCompletion(
+    host: string,
     retryDelay: number | null,
   ): { backoffMs: number; consecutiveFailures: number } | undefined {
     if (retryDelay === null) {
       // Authentication, permission, and not-found responses prove the network
       // path is working even though retrying that particular request cannot.
-      this.recordRequestSuccess();
+      this.recordRequestSuccess(host);
       return undefined;
     }
 
-    this.consecutiveRetryableFailures += 1;
+    const state = this.stateForHost(host);
+    state.consecutiveRetryableFailures += 1;
     const exponentialDelay = Math.min(
       FAILURE_BACKOFF_BASE_MS
-        * 2 ** Math.min(this.consecutiveRetryableFailures - 1, 30),
+        * 2 ** Math.min(state.consecutiveRetryableFailures - 1, 30),
       MAX_FAILURE_BACKOFF_MS,
     );
     const backoffMs = Math.max(retryDelay, exponentialDelay);
-    this.failureBackoffUntil = this.now() + backoffMs;
+    state.failureBackoffUntil = this.now() + backoffMs;
     return {
       backoffMs,
-      consecutiveFailures: this.consecutiveRetryableFailures,
+      consecutiveFailures: state.consecutiveRetryableFailures,
     };
   }
 
-  private recordRequestSuccess(): void {
-    this.reconnectBypassAvailable = false;
-    if (this.consecutiveRetryableFailures === 0) {
+  private recordRequestSuccess(host: string): void {
+    const state = this.stateForHost(host);
+    state.reconnectBypassAvailable = false;
+    if (state.consecutiveRetryableFailures === 0) {
       return;
     }
     graphqlLog.info("GitHub requests leaving slow mode", {
-      failedCycles: this.consecutiveRetryableFailures,
+      host,
+      failedCycles: state.consecutiveRetryableFailures,
     });
-    this.consecutiveRetryableFailures = 0;
-    this.failureBackoffUntil = 0;
+    state.consecutiveRetryableFailures = 0;
+    state.failureBackoffUntil = 0;
   }
 
   private notifySamlEnforcement(
     error: unknown,
     refs:
-      | Array<Pick<BranchRef, "owner" | "repo"> & { branch?: string }>
+      | Array<Pick<BranchRef, "host" | "owner" | "repo"> & { branch?: string }>
       | undefined,
     partial?: Record<string, unknown>,
   ): void {
@@ -1695,11 +1835,12 @@ export class GithubGraphqlPrClient {
   }
 
   private notifyRepositoryAccess(
-    ref: Pick<BranchRef, "owner" | "repo"> & { branch?: string },
+    ref: Pick<BranchRef, "host" | "owner" | "repo"> & { branch?: string },
     status: GithubRepositoryAccessEvent["status"],
   ): void {
     try {
       this.onRepositoryAccess?.({
+        ...(ref.host ? { host: normalizeGithubHost(ref.host) } : {}),
         branch: ref.branch,
         owner: ref.owner,
         repo: ref.repo,
@@ -1718,31 +1859,63 @@ export class GithubGraphqlPrClient {
     query: string,
     variables: Record<string, string | number>,
     token: string,
+    host: string,
   ): Promise<unknown> {
     if (this.requestOverride) {
-      return await this.requestOverride(query, variables);
+      return await this.requestOverride(query, variables, host);
     }
+    const baseUrl = githubGraphqlBaseUrl(host);
     const client = graphql.defaults({
+      ...(baseUrl ? { baseUrl } : {}),
       headers: { authorization: `token ${token}` },
     });
     return await client(query, variables);
   }
 
-  private async resolveToken(): Promise<string | null> {
+  private async resolveToken(host: string): Promise<string | null> {
+    const canonicalHost = normalizeGithubHost(host);
     if (this.getTokenOverride) {
-      return await this.getTokenOverride();
+      return await this.getTokenOverride(canonicalHost);
     }
+    const pinnedLogin = canonicalHost !== "github.com"
+      ? (() => {
+          try {
+            return getDesktopSettingsService().resolveGithubEnterpriseAccount(canonicalHost);
+          } catch {
+            return undefined;
+          }
+        })()
+      : undefined;
+    const state = this.stateForHost(canonicalHost);
     if (
-      this.tokenCache
-      && this.now() - this.tokenCache.fetchedAt < TOKEN_TTL_MS
+      state.tokenCache
+      && state.tokenCache.account === pinnedLogin
+      && this.now() - state.tokenCache.fetchedAt < TOKEN_TTL_MS
     ) {
-      return this.tokenCache.token;
+      return state.tokenCache.token;
     }
 
-    const envToken = process.env.GITHUB_TOKEN?.trim();
-    if (envToken) {
-      this.tokenCache = { token: envToken, fetchedAt: this.now() };
-      return envToken;
+    // A pinned enterprise login suppresses all environment credentials and
+    // unpinned fallback (matching readEnterpriseGithubToken).
+    if (pinnedLogin === undefined) {
+      // Environment tokens are scoped strictly by host class so a github.com
+      // token is never sent to a private GHE host or vice versa.
+      const envHost = canonicalForgeHost(process.env.GH_HOST);
+      if (canonicalHost === "github.com" && (!envHost || envHost === "github.com")) {
+        const envToken = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
+        if (envToken) {
+          state.tokenCache = { token: envToken, fetchedAt: this.now(), account: undefined };
+          return envToken;
+        }
+      } else if (canonicalHost !== "github.com" && envHost === canonicalHost) {
+        const envToken = isGithubCloudTenancyHost(canonicalHost)
+          ? (process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim())
+          : (process.env.GH_ENTERPRISE_TOKEN?.trim() || process.env.GITHUB_ENTERPRISE_TOKEN?.trim());
+        if (envToken) {
+          state.tokenCache = { token: envToken, fetchedAt: this.now(), account: undefined };
+          return envToken;
+        }
+      }
     }
 
     try {
@@ -1752,28 +1925,83 @@ export class GithubGraphqlPrClient {
       });
       const command = discovery.selectedCommand;
       if (!command) {
-        this.onAuthenticationFailure?.({ reason: "token-unavailable" });
+        this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
         return null;
       }
-      const token = await readGithubDotComAuthToken(command);
+      const cleanEnv = cleanGhAuthEnv(process.env);
+      let token: string | null = null;
+      if (pinnedLogin !== undefined) {
+        if (!isGithubEnterpriseLogin(pinnedLogin)) {
+          this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
+          return null;
+        }
+        const output = await execFileAsync(
+          command,
+          ["auth", "token", "--hostname", canonicalHost, "--user", pinnedLogin],
+          { env: cleanEnv, timeout: 10_000, encoding: "utf8" },
+        ).catch(() => undefined);
+        token = output?.stdout.trim() || null;
+      } else {
+        token = await readGithubAuthToken(command, canonicalHost, async (executable, args) =>
+          await execFileAsync(executable, args, {
+            env: cleanEnv,
+            timeout: 10_000,
+            encoding: "utf8",
+          }),
+        );
+      }
       if (!token) {
-        this.onAuthenticationFailure?.({ reason: "token-unavailable" });
+        this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
         return null;
       }
-      this.tokenCache = { token, fetchedAt: this.now() };
+      state.tokenCache = { token, fetchedAt: this.now(), account: pinnedLogin };
       return token;
     } catch (error) {
       // gh missing, or not logged in. The poller simply idles.
       this.onAuthenticationFailure?.({
+        host: canonicalHost,
         detail: error instanceof Error ? error.message : String(error),
         reason: "token-command-failed",
       });
       graphqlLog.debug("gh auth token failed", {
+        host: canonicalHost,
         error: error instanceof Error ? error.message : String(error),
       });
       return null;
     }
   }
+}
+
+/**
+ * GitHub numbers issues, PRs and stacks from one sequence, so a PR link can
+ * name an issue or a stack. `pullRequest(number)` then answers NOT_FOUND under
+ * a repository that resolved. Only that exact pair is evidence: a missing
+ * repository, a SAML refusal or an incomplete batch says nothing about the
+ * number. The poll still treats the alias as a coverage gap; transcript PR
+ * subscriptions read the recorded kind and stop polling it.
+ */
+export function recordNumbersThatAreNotPullRequests(
+  refs: readonly PrRef[],
+  host: string,
+  data: BatchedPrResponse,
+  error: unknown,
+): void {
+  const errors = (error as { errors?: unknown } | null)?.errors;
+  if (!Array.isArray(errors)) return;
+  const notFound = new Set<string>();
+  for (const entry of errors as Array<{ type?: unknown; path?: unknown } | null>) {
+    const path = entry?.path;
+    if (entry?.type !== "NOT_FOUND" || !Array.isArray(path) || path.length !== 2 || path[1] !== "pullRequest") continue;
+    if (typeof path[0] === "string") notFound.add(path[0]);
+  }
+  if (!notFound.size) return;
+  const kinds = getForgeNumberKinds();
+  refs.forEach((ref, index) => {
+    const alias = `r${index}`;
+    const repository = data[alias];
+    if (!notFound.has(alias) || !repository || repository.pullRequest) return;
+    kinds.record({ forge: "github", host: normalizeGithubHost(ref.host ?? host), owner: ref.owner, repo: ref.repo, number: ref.number }, "not_pull_request");
+  });
 }
 
 function chunk<T>(items: T[], size: number): T[][] {

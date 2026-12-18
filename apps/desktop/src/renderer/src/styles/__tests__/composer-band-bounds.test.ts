@@ -145,6 +145,31 @@ describe("composer band bounds", () => {
     );
   });
 
+  it("draws the fades without giving the band anything to scroll", () => {
+    // Scrollable overflow counts every box's extent, whatever its margins
+    // net to. A 24px fade box reached past a band holding one 17px line (a
+    // dictation message such as "No speech was transcribed."), so the band
+    // scrolled 4px, its bottom fade came on, and the line was cut. The fade
+    // boxes take no height and paint the gradient as ink overflow, which is
+    // never scrollable. `renderer-layout/composer-band.spec.ts` checks the
+    // result in real layout.
+    const fades = [
+      ".composer__band::before",
+      ".composer__band::after",
+      ".star-map-chat-card__band::before",
+      ".star-map-chat-card__band::after",
+    ].join(",\n");
+    const fade = ruleBody(fades);
+    expect(fade).toMatch(/height:\s*0;/);
+    expect(fade).not.toMatch(/height:\s*[1-9]/);
+    const top = ruleBody(".composer__band::before,\n.star-map-chat-card__band::before");
+    expect(top).toMatch(/margin-bottom:\s*calc\(-1 \* var\(--rail-band-gap\)\);/);
+    expect(top).toMatch(/border-image-outset:\s*0 0 24px;/);
+    const bottom = ruleBody(".composer__band::after,\n.star-map-chat-card__band::after");
+    expect(bottom).toMatch(/margin-top:\s*calc\(-1 \* var\(--rail-band-gap\)\);/);
+    expect(bottom).toMatch(/border-image-outset:\s*24px 0 0;/);
+  });
+
   it("keeps an open row's header in view while its body scrolls", () => {
     // An open env action row (command, Output label, a 28vh box) is taller
     // than the 300px band, so scrolling to read the output took the action's

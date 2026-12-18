@@ -280,6 +280,29 @@ describe("turn engine observers", () => {
     expect(resolve).toHaveBeenCalledExactlyOnceWith({ action: "cancel", content: null, _meta: null });
     expect(seen.map(value => value.notification.method)).toContain("serverRequest/resolved");
   });
+  it("restores a parent's pending request when a managed child's turn withdraws its card", async () => {
+    const f = fixture();
+    const request = (id: string): AppServerPendingRequestNotification => ({
+      method: "mcpServer/elicitation/request", params: {
+        threadId: "parent", turnId: "outer", requestId: id, serverName: "files", mode: "form", message: "Choose",
+      },
+    });
+    const parent = request("parent-form");
+    const child = request("child-form");
+    for (const notification of [parent, child]) {
+      f.ports.pendingServerRequests.set(buildPendingRequestKey({ backend: "codex", ...notification.params }), {
+        backend: "codex", notification, resolve: vi.fn(), reject: vi.fn(),
+        ...(notification === child ? { owner: { backend: "claude", threadId: "thread", turnId: "turn" } } : {}),
+      });
+    }
+    const seen: AgentEvent[] = [];
+    f.registry.onEvent((event) => { seen.push(event); });
+    await f.invoke("terminal-requests", "onTurnTerminal", delivery(event("turn/completed", "claude")));
+    expect(seen.map(({ notification }) => notification)).toEqual([
+      { method: "serverRequest/resolved", params: { threadId: "parent", turnId: "outer", requestId: "child-form" } },
+      parent,
+    ]);
+  });
   it("terminal-resources releases PDF attachments and reconciles Codex status", async () => {
     const f = fixture(), releaseTurn = vi.fn();
     const host = f.registry as unknown as { pdfAttachmentStore: { releaseTurn: typeof releaseTurn } };
@@ -340,6 +363,51 @@ describe("turn engine observers", () => {
     await f.invoke("status-queue", "onStatusChanged", delivery({ backend: "claude", notification: { method: "thread/status/changed", params: { threadId: "thread", status: { type: "active" } } } }));
     expect(spy).not.toHaveBeenCalled();
   });
+  it("resolves a URL once when a server completion overtakes a submitted answer", async () => {
+    const f = fixture();
+    const params = { backend: "claude" as const, threadId: "thread", requestId: "request" };
+    const notification: AppServerPendingRequestNotification = { method: "mcpServer/elicitation/request", params: {
+      threadId: params.threadId, requestId: params.requestId, serverName: "files", mode: "url",
+      elicitationId: "link", message: "Sign in", url: "https://example.test/",
+    } };
+    const resolve = vi.fn();
+    f.ports.pendingServerRequests.set(buildPendingRequestKey(params), { backend: params.backend, notification, resolve, reject: vi.fn() });
+    const seen: string[] = [];
+    f.registry.onEvent(({ notification }) => { if (notification.method === "serverRequest/resolved") seen.push(notification.params.requestId); });
+    const submitted = f.registry.submitServerRequest({ ...params, response: { action: "decline" } });
+    const rejected = submitted.then(() => false, () => true);
+    await f.invoke("request-resolution", "onEvent", delivery({ backend: params.backend, notification: {
+      method: "mcpServer/elicitation/complete", params: { threadId: params.threadId, serverName: "files", elicitationId: "link" },
+    } }));
+    expect(await rejected).toBe(true);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ action: "accept" });
+    expect(seen).toEqual([params.requestId]);
+  });
+
+  it("ignores a completed URL without visiting other servers' pending cards", async () => {
+    const f = fixture();
+    let reads = 0;
+    const count = 8;
+    for (let i = 0; i < count; i++) {
+      const request: AppServerPendingRequestNotification = { method: "mcpServer/elicitation/request", params: {
+        threadId: "thread", requestId: String(i), mode: "url", serverName: String(i), elicitationId: "same",
+        message: "Sign in", url: "https://example.test/",
+      } };
+      f.ports.pendingServerRequests.set(String(i), {
+        backend: "claude", get notification() { reads++; return request; }, resolve: vi.fn(), reject: vi.fn(),
+      });
+    }
+    reads = 0;
+    for (let i = 0; i < count; i++) {
+      await f.registry.publishLocalEvent({ backend: "claude", notification: {
+        method: "mcpServer/elicitation/complete", params: { threadId: "thread", serverName: "already-finished", elicitationId: "same" },
+      } });
+    }
+    expect(reads).toBe(0);
+    expect(f.ports.pendingServerRequests.size).toBe(count);
+    f.ports.pendingServerRequests.clear();
+  });
+
   it("request-resolution consumes premature resolution while the request is owned", async () => {
     const f = fixture();
     const requestId = "fixture";

@@ -505,6 +505,10 @@ async function assertState(model: Model, real: Real): Promise<void> {
   }))).toEqual(model.waiting.map((entry) => ({
     id: entry.id, held: entry.holds.length > 0, paused: entry.paused,
   })));
+  const waitingIds = new Set(model.waiting.map(entry => entry.id));
+  for (const queueEntryId of model.arrivals) {
+    expect(real.queue.hasQueuedEntry({ ...THREAD, queueEntryId })).toBe(waitingIds.has(queueEntryId));
+  }
   expect(real.queue.canStartImmediately(THREAD)).toBe(
     model.active === undefined
     && model.holdOrder.length === 0
@@ -801,6 +805,27 @@ describe("ThreadTurnQueue model", () => {
       fc.commands(holdCommands, { maxCommands: 40, size: "+1" }),
       runModel,
     ), { numRuns: 100 });
+  });
+
+  it("suppresses onDispatchAvailable after close and while isThreadActive is true", async () => {
+    const wakes: string[] = [];
+    let threadActive = true;
+    const queue = new ThreadTurnQueue({
+      startTurn: async entry => ({ ...THREAD, turnId: `turn-${entry.id}` }),
+      isThreadActive: () => threadActive,
+      onDispatchAvailable: ({ threadId }) => { wakes.push(threadId); },
+    });
+    const resumeWhileActive = queue.suspendDispatch(THREAD);
+    resumeWhileActive();
+    await queue.releaseThread({ ...THREAD, status: "turn/completed" });
+    expect(wakes).toEqual([]);
+
+    threadActive = false;
+    const resumeAfterClose = queue.suspendDispatch(THREAD);
+    queue.close();
+    resumeAfterClose();
+    await queue.releaseThread({ ...THREAD, status: "turn/completed" });
+    expect(wakes).toEqual([]);
   });
 
   it("preserves admission order, hold causes, single occupancy and progress", async () => {

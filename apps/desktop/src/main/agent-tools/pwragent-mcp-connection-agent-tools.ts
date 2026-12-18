@@ -93,7 +93,7 @@ export function buildPwrAgentMcpConnectionToolDefinitions(
                   error: {
                     code: "internal_error",
                     message:
-                      `manage_mcp_connections list timed out after ${MCP_CONNECTION_INVENTORY_TIMEOUT_MS / 1_000} seconds. Check MCP connections in Settings → Plugins and retry.`,
+                      `manage_mcp_connections list timed out after ${MCP_CONNECTION_INVENTORY_TIMEOUT_MS / 1_000} seconds. Check MCP connections in Settings → Plugins & MCPs and retry.`,
                   },
                 }), MCP_CONNECTION_INVENTORY_TIMEOUT_MS);
                 timer.unref?.();

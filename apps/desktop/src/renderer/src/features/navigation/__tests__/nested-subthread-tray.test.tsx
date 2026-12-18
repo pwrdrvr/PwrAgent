@@ -60,6 +60,8 @@ function mount(params: {
   browseMode: "directories" | "inbox";
   middleCollapsed?: boolean;
   grandchildCollapsed?: boolean;
+  middleLoading?: boolean;
+  middleLoadingMore?: boolean;
   creations?: PendingLaunchpadCreation[];
   drafts?: SubthreadLaunchpadDraft[];
 }) {
@@ -89,10 +91,10 @@ function mount(params: {
   ]);
   // Kept even when folded: a page loaded before the fold stays retained, and
   // the fold must hide its rows rather than rely on the page going away.
-  resources.set(middleChildrenId, resource(middleChildrenId, { kind: "children", parent: middle.ref, directoryKey }, {
+  resources.set(middleChildrenId, { ...resource(middleChildrenId, { kind: "children", parent: middle.ref, directoryKey }, {
     complete: false, nextCursor: "more",
     entries: grandchildren.map((row, index) => ({ row, placement: { kind: "child" as const, parent: middle.ref }, orderKey: String(index) })),
-  }));
+  }), loading: params.middleLoading ?? false, loadingMore: params.middleLoadingMore });
   resources.set(grandchildChildrenId, resource(grandchildChildrenId,
     { kind: "children", parent: grandchildren[0]!.ref, directoryKey }, {
       entries: [{ row: greatGrandchild, placement: { kind: "child" as const, parent: grandchildren[0]!.ref }, orderKey: "0" }],
@@ -169,5 +171,23 @@ for (const browseMode of ["directories", "inbox"] as const) {
       .toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("Grandchild 0")).toBeInTheDocument();
     f.view.unmount();
+  });
+
+  it(`${browseMode}: Load more sub-threads stays steady on background refreshes and marks busy only during loadingMore`, () => {
+    const bg = mount({ browseMode, middleLoading: true, middleLoadingMore: false });
+    const bgButton = screen.getByRole("button", { name: "Load more sub-threads" });
+    expect(bgButton).not.toHaveAttribute("aria-disabled");
+    expect(bgButton).not.toHaveAttribute("aria-busy");
+    fireEvent.click(bgButton);
+    expect(bg.loadMore).toHaveBeenCalledWith(bg.middleChildrenId);
+    bg.view.unmount();
+
+    const paging = mount({ browseMode, middleLoading: true, middleLoadingMore: true });
+    const pagingButton = screen.getByRole("button", { name: "Load more sub-threads" });
+    expect(pagingButton).toHaveAttribute("aria-disabled", "true");
+    expect(pagingButton).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(pagingButton);
+    expect(paging.loadMore).not.toHaveBeenCalled();
+    paging.view.unmount();
   });
 }

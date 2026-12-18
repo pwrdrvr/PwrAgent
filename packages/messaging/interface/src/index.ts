@@ -33,6 +33,7 @@ export {
   splitTextForDelivery,
   type MessageTextMeasure,
 } from "./text-splitting";
+export { readAttachmentResponse } from "./attachment-download";
 export { evictStaleStreamAnchors } from "./stream-anchors";
 export {
   MessagingRateLimitGate,
@@ -1009,6 +1010,8 @@ export type MessagingBaseSurfaceIntent = {
     backend: AppServerBackendKind;
     method: string;
     requestId: string;
+    elicitationId?: string;
+    serverName?: string;
     threadId: ThreadIdentifier;
     turnId?: string;
   };
@@ -1146,7 +1149,75 @@ export type MessagingQuestionnaireIntent = MessagingBaseSurfaceIntent & {
     itemId: string;
     threadId: ThreadIdentifier;
   };
+  /**
+   * Set when the card reviews a plan the agent proposed. Like an async
+   * question, nothing waits on it: Approve and Request changes send ordinary
+   * replies to the thread, and any other reply leaves the plan answered.
+   */
+  planReview?: MessagingPlanReview;
 };
+
+/**
+ * A proposed plan awaiting the operator. `decide` offers Approve and Request
+ * changes; `notes` takes the operator's next reply as the changes they want.
+ * `outcome` says how the card ended: a decision sent from it, or `closed`
+ * when the plan was answered elsewhere or work moved past it.
+ */
+export type MessagingPlanReview = {
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  planId: string;
+  stage: "decide" | "notes";
+  outcome?: "approved" | "changes-requested" | "closed";
+};
+
+export const MESSAGING_PLAN_REVIEW_APPROVE_ACTION_ID = "plan-review:approve";
+export const MESSAGING_PLAN_REVIEW_REQUEST_CHANGES_ACTION_ID = "plan-review:request-changes";
+export const MESSAGING_PLAN_REVIEW_BACK_ACTION_ID = "plan-review:back";
+
+function messagingPlanReviewActions(review: MessagingPlanReview): MessagingSurfaceAction[] {
+  if (review.outcome) return [];
+  if (review.stage === "notes") {
+    return [{
+      id: MESSAGING_PLAN_REVIEW_BACK_ACTION_ID,
+      label: "Back",
+      style: "navigation",
+      fallbackText: "back",
+      priority: 1,
+    }];
+  }
+  return [
+    {
+      id: MESSAGING_PLAN_REVIEW_APPROVE_ACTION_ID,
+      label: "Approve",
+      style: "primary",
+      fallbackText: "approve",
+      priority: 1,
+    },
+    {
+      id: MESSAGING_PLAN_REVIEW_REQUEST_CHANGES_ACTION_ID,
+      label: "Request changes",
+      fallbackText: "request changes",
+      priority: 2,
+    },
+  ];
+}
+
+function formatMessagingPlanReviewText(review: MessagingPlanReview): string {
+  switch (review.outcome) {
+    case "approved":
+      return "Plan approved.";
+    case "changes-requested":
+      return "Changes requested. The agent will revise the plan.";
+    case "closed":
+      return "This plan is no longer waiting for review.";
+    default:
+      break;
+  }
+  return review.stage === "notes"
+    ? "Request changes\n\nReply with what should change in the plan."
+    : "Review the plan\n\nApprove it to start the work, or request changes.";
+}
 
 export type MessagingReviewPhase =
   | "run_mode"
@@ -1235,6 +1306,9 @@ export function messagingQuestionnaireActions(
   const normalized = normalizeMessagingQuestionnaireIntent(intent);
   if (normalized.phase === "submitted" || normalized.phase === "skipped") {
     return [];
+  }
+  if (normalized.planReview) {
+    return messagingPlanReviewActions(normalized.planReview);
   }
   const skipActions: MessagingSurfaceAction[] = normalized.asyncReply
     ? [
@@ -1337,6 +1411,9 @@ export function formatMessagingQuestionnaireText(
   intent: MessagingQuestionnaireIntent,
 ): string {
   const normalized = normalizeMessagingQuestionnaireIntent(intent);
+  if (normalized.planReview) {
+    return formatMessagingPlanReviewText(normalized.planReview);
+  }
   if (normalized.phase === "skipped") {
     return [
       "Skipped questions",
@@ -1433,6 +1510,11 @@ export type MessagingApprovalIntent = MessagingBaseSurfaceIntent & {
   kind: "approval";
   /** Text replies must exactly match an action's per-card fallback, never a synonym. */
   textResponseKey?: string;
+  /** Guardian denial override payload when approving a Codex auto-review denial. */
+  guardianOverride?: {
+    reviewId: string;
+    event: Record<string, unknown>;
+  };
   title: string;
   body: string;
   context?: PendingRequestApprovalContext;
@@ -1692,6 +1774,7 @@ export type MessagingAuthorizationRejection = MessagingInboundReceipt & {
 
 export type MessagingAdapterValidationRejectionReason =
   | "callback-signature"
+  | "callback-validity-window"
   | "callback-handle-unavailable"
   | "command-authentication"
   | "webhook-authentication";
@@ -2011,6 +2094,7 @@ export type MessagingBindingRecord = {
   monitor?: MessagingMonitorState;
   monitorSurface?: MessagingSurfaceRef;
   pinnedStatusSurface?: MessagingSurfaceRef;
+  pinnedTodoSurface?: MessagingSurfaceRef;
   pendingSkillSelection?: MessagingPendingSkillSelection;
   /**
    * Restart-safe, one-shot route created when an Agent asks for a private
@@ -2026,6 +2110,7 @@ export type MessagingBindingRecord = {
    */
   statusPresentation?: "automatic" | "on_demand";
   statusSurface?: MessagingSurfaceRef;
+  todoSurface?: MessagingSurfaceRef;
   threadDisplay?: MessagingThreadDisplaySummary;
 };
 
@@ -2157,6 +2242,8 @@ export type MessagingBrowseSessionRecord = {
 };
 
 export type MessagingCallbackHandleRecord = {
+  /** Present only while a single-use callback remains unclaimed. */
+  nonce?: string;
   id: string;
   actionId: string;
   allowedActorIds: string[];
@@ -2174,6 +2261,7 @@ export type MessagingCallbackHandleRecord = {
 };
 
 export type MessagingAttachmentDownloadRequest = {
+  signal?: AbortSignal;
   attachment: MessagingAttachmentDescriptor;
   maxBytes: number;
 };
@@ -2438,10 +2526,13 @@ export function truncateActionsByPriority<T extends MessagingSurfaceAction>(
 }
 
 export type MessagingCallbackHandleStore = {
+  /** Atomically remove a matching nonce, retaining the handle for controller lookups. */
+  consumeCallbackNonce?(id: string, nonce: string): Promise<boolean>;
   resolveCallbackHandle(params: {
     actorId: string;
     channel: MessagingChannelRef;
     handle: string;
+    nonce?: string;
     now?: number;
   }): Promise<MessagingCallbackHandleRecord | undefined>;
   upsertCallbackHandle(

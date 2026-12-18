@@ -43,6 +43,10 @@ it("keeps every Linux Desktop E2E and accessibility lane inside its step on a 1.
   const weights = e2e.match(/export PWTEST_SHARD_WEIGHTS="([\d:]+)"/)?.[1].split(":").map(Number);
   expect(weights, "Linux E2E weights").toBeDefined();
   expect(e2e).toContain(`--shard=\${{ matrix.lane }}/${weights.length}`);
+  const e2eSelected = jobSection("desktop-e2e-selected");
+  expect(e2eSelected, "planned Linux E2E job").toBeDefined();
+  expect(e2eSelected).toContain(`export PWTEST_SHARD_WEIGHTS="${weights.join(":")}"`);
+  expect(e2eSelected).toContain(`--shard=\${{ matrix.lane }}/${weights.length}`);
   const skipsA11y = e2e.includes("export PWRAGENT_E2E_SKIP_A11Y=1\n");
   const lanes = { "Linux Desktop E2E": laneSeconds(
     data.groups.filter((group) => !skipsA11y || group.spec !== a11ySpec), weights) };

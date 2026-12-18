@@ -20,6 +20,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { withRendererSequence } from "../live-transcript-activity";
+import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { TranscriptList } from "../TranscriptList";
 
 const compactMarkdownTable = `| Key | Value |
@@ -51,6 +53,12 @@ describe("TranscriptList", () => {
     });
     element.scrollTop = scrollTop;
     fireEvent.scroll(element);
+  }
+
+  function mockMessageBox(list: HTMLElement, id: string, top: () => number) {
+    const box = list.querySelector(`[data-entry-id="${id}"]`)!.firstElementChild!;
+    vi.spyOn(box, "getBoundingClientRect")
+      .mockImplementation(() => new DOMRect(0, top() - list.scrollTop, 160, 60));
   }
 
   beforeEach(() => {
@@ -169,16 +177,24 @@ describe("TranscriptList", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · 2 edits" }));
-    const patchToggles = screen.getAllByRole("button", { name: "Edited rules.md" });
+    const patchToggles = screen.getAllByRole("button", { name: "Edited /work/rules.md" });
     expect(patchToggles).toHaveLength(2);
     fireEvent.click(patchToggles[0]!);
     fireEvent.click(patchToggles[1]!);
-    expect(screen.getByText(/draft rule/)).toBeInTheDocument();
-    expect(screen.getByText(/final rule/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /draft rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /final rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not offer an edit expansion that only repeats its heading", () => {
-    render(
+    const { container } = render(
       <TranscriptList
         entries={[{
           type: "activity", id: "edit-without-patch", summary: "Edited rules.md",
@@ -194,8 +210,10 @@ describe("TranscriptList", () => {
         onLoadOlder={async () => undefined}
       />,
     );
-    expect(screen.getByText("Edited rules.md")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edited rules.md" })).not.toBeInTheDocument();
+    expect(container.querySelector(".transcript-activity__label")).toHaveTextContent(
+      "Edited /work/rules.md",
+    );
+    expect(screen.queryByRole("button", { name: "Edited /work/rules.md" })).not.toBeInTheDocument();
   });
 
   it.each([false, true])("copies the full error with history present: %s", async (hasHistory) => {
@@ -1138,6 +1156,87 @@ describe("TranscriptList", () => {
     expect(screen.getByText(/Do not poll this dependency/)).toBeInTheDocument();
   });
 
+  it("reports an unverified checkout without claiming that the grant was lost", () => {
+    const text = [
+      "PwrAgent resumed this thread because a prerequisite failed.",
+      '- "Resource checkout" is granted: The authority could not verify a current checkout grant.',
+      "Dependency abc (mode all, outcome failure); prerequisites: codex: (resource_checkout).",
+    ].join("\n");
+    render(<TranscriptList
+      entries={[{ type: "message", id: "unverified", role: "user", text, origin: { kind: "pwragent", dependencyId: "abc" } }]}
+      loading={false} loadingMore={false} onLoadOlder={async () => undefined}
+    />);
+    expect(screen.getByRole("button", { name: "Checkout verification failed" })).toBeVisible();
+  });
+
+  it("reuses the catalog for prepended checkouts and refreshes a live append even with an older timestamp", async () => {
+    const snapshot = buildPreviewSnapshot(100);
+    const resource = snapshot.resources[0]!;
+    const unrelated = snapshot.resources[1]!;
+    const visits = vi.fn(() => "unrelated-allocation");
+    unrelated.allocations = [{ ...resource.allocations[0]!, get allocationId() { return visits(); } }];
+    const read = vi.fn(async () => snapshot);
+    const api = { readResourceCheckouts: read } as unknown as DesktopApi;
+    const message = (id: string, createdAt: number) => ({
+      type: "message" as const, id, role: "user" as const, createdAt, origin: { kind: "pwragent" as const, dependencyId: id },
+      text: [
+        "PwrAgent resumed this thread because its prerequisites were met (all of 1).",
+        `- "Resource checkout" is granted: Allocation ${id}, generation 2, authority epoch 1.`,
+        `Before using the resource, verify the current grant with resource_checkout_status for resource "${resource.resourceId}" and request key "${id}".`,
+        `Dependency ${id} (mode all, outcome success); prerequisites: codex: (resource_checkout).`,
+      ].join("\n"),
+    });
+    const list = (entries: ReturnType<typeof message>[]) => <TranscriptList entries={entries} desktopApi={api}
+      loading={false} loadingMore={false} onLoadOlder={async () => undefined} />;
+    const current = message("current", 200);
+    const older = message("older", 200);
+    const view = render(list([current]));
+    await act(async () => {});
+    await act(async () => view.rerender(list([older, current])));
+    expect(screen.getAllByRole("button", { name: new RegExp(resource.displayName) })).toHaveLength(2);
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => view.rerender(list([older, current, message("late", 100)])));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(visits).not.toHaveBeenCalled();
+  });
+
+  it("opens the exact checkout from a replayed continuation without expanding the prompt or rereading the catalog for each click", async () => {
+    const snapshot = buildPreviewSnapshot(1);
+    const resource = snapshot.resources[1]!;
+    const prompt = [
+      "PwrAgent resumed this thread because its prerequisites were met (all of 1).",
+      '- "Resource checkout" is granted: Allocation a1, generation 2, authority epoch 1.',
+      "Do not poll this dependency or start a Job Monitor for it.",
+      `Before using the resource, verify the current grant with resource_checkout_status for resource ${JSON.stringify(resource.resourceId)} and request key "bench-2".`,
+      "Dependency abc (mode all, outcome success); prerequisites: codex: (resource_checkout).",
+    ].join("\n");
+    const api = {
+      readResourceCheckouts: vi.fn(async () => snapshot),
+      openResourceCheckoutsWindow: vi.fn(async () => undefined),
+    };
+    render(<TranscriptList
+      entries={[{ type: "message", id: "checkout", role: "user", text: prompt, origin: { kind: "pwragent", dependencyId: "abc" } }]}
+      desktopApi={api as unknown as DesktopApi} loading={false} loadingMore={false} onLoadOlder={async () => undefined}
+    />);
+    const chip = await screen.findByRole("button", { name: new RegExp(resource.displayName) });
+    expect(api.readResourceCheckouts).toHaveBeenCalledTimes(1);
+    fireEvent.click(chip);
+    const details = screen.getByRole("dialog");
+    expect(within(details).getByText("bench-2")).toBeVisible();
+    for (const [label, value] of [["allocation id", "a1"], ["request key", "bench-2"], ["resource id", resource.resourceId]]) {
+      expect(within(details).getByRole("button", { name: `Copy ${label}` })).toHaveAttribute("data-tooltip", value);
+    }
+    expect(screen.getByRole("button", { name: "Checkout granted" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(details, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(chip).toHaveFocus();
+    fireEvent.click(chip);
+    const open = await screen.findByRole("button", { name: "Open in Resources" });
+    await act(async () => { fireEvent.click(open); });
+    expect(api.openResourceCheckoutsWindow).toHaveBeenCalledExactlyOnceWith({ resourceId: resource.resourceId });
+    expect(api.readResourceCheckouts).toHaveBeenCalledTimes(1);
+  });
+
   it("renders PR automation prompts as compact expandable PwrAgent cards", () => {
     const rawPrompt = [
       "PwrAgent scheduled this bounded repair turn because an attached pull request needs attention.",
@@ -1559,6 +1658,29 @@ describe("TranscriptList", () => {
       fireEvent.scroll(list);
     });
     expect(loadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips underflow geometry while an older page is loading", () => {
+    const entries: AppServerThreadEntry[] = [
+      { type: "message", id: "current", role: "assistant", text: "Current page" },
+    ];
+    const props = {
+      entries,
+      loading: false,
+      pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" },
+      onLoadOlder: vi.fn(() => new Promise<void>(() => {})),
+    };
+    const view = render(<TranscriptList {...props} loadingMore={false} />);
+    const list = screen.getByRole("list");
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+
+    const readViewport = vi.spyOn(list, "clientHeight", "get");
+    const readContent = vi.spyOn(list, "scrollHeight", "get");
+    view.rerender(<TranscriptList {...props} loadingMore />);
+    expect(readViewport).not.toHaveBeenCalled();
+    expect(readContent).not.toHaveBeenCalled();
   });
 
   it("loads older history when the transcript is too short to scroll", async () => {
@@ -2016,10 +2138,13 @@ Implementation notes remain in a readable bubble.`;
     expect(tableArticle?.querySelector("table.thread-markdown__table")).toBeInTheDocument();
     expect(articles[2]).toHaveTextContent("Implementation notes remain");
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy table block" }));
+    // The split-off table has no header Copy of its own: its toolbar Copy
+    // copies the table, and the message's Copy copies everything.
+    expect(screen.queryByRole("button", { name: "Copy table block" })).toBeNull();
+    fireEvent.click(within(tableArticle!).getByRole("button", { name: "Copy table" }));
 
     await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith(tableBlock);
+      expect(copyText).toHaveBeenCalledWith(wideMarkdownTable);
     });
     expect(copyText).not.toHaveBeenCalledWith(messageText);
   });
@@ -2485,7 +2610,7 @@ Implementation notes remain in a readable bubble.`;
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path: "/repo/PwrAgent/AGENTS.md" });
     expect(openApplication).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: AGENTS.md" }));
+    fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -3052,6 +3177,24 @@ Implementation notes remain in a readable bubble.`;
       expect(within(card).queryByLabelText("Your answer")).not.toBeInTheDocument();
     });
 
+    it("answers on Enter, as the composer sends, and keeps Shift+Enter for a newline", async () => {
+      const onAnswerAsyncQuestions = vi.fn(async () => false);
+      renderList([freeTextQuestion], { onAnswerAsyncQuestions });
+      const card = screen.getByRole("group", { name: "Question from Codex" });
+      const field = within(card).getByLabelText("Your answer");
+
+      // Nothing typed yet, so Enter has nothing to send.
+      fireEvent.keyDown(field, { key: "Enter" });
+      fireEvent.change(field, { target: { value: "First line" } });
+      expect(fireEvent.keyDown(field, { key: "Enter", shiftKey: true })).toBe(true);
+      expect(onAnswerAsyncQuestions).not.toHaveBeenCalled();
+
+      expect(fireEvent.keyDown(field, { key: "Enter" })).toBe(false);
+      await waitFor(() => expect(onAnswerAsyncQuestions).toHaveBeenCalledExactlyOnceWith(
+        replyText("call-question", "Which endpoints does the failing profile list?", "First line"),
+      ));
+    });
+
     it("preselects the recommended option and lets typed text replace it", async () => {
       const onAnswerAsyncQuestions = vi.fn(async () => false);
       renderList([choiceQuestion], { onAnswerAsyncQuestions });
@@ -3530,6 +3673,343 @@ Implementation notes remain in a readable bubble.`;
     expect(screen.getByRole("list").scrollTop).toBe(72);
   });
 
+  it("keeps Previous work expanded when post-turn replay replaces live entry IDs", () => {
+    const turn = {
+      id: "acp-turn-1",
+      status: "completed" as const,
+      startedAt: 1_779_400_000_000,
+      completedAt: 1_779_400_002_500,
+    };
+    const liveEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "user:acp-turn-1",
+        role: "user",
+        text: "Inspect the project README.",
+        turn,
+      },
+      {
+        type: "activity",
+        id: "live-tools-acp-turn-1-1",
+        summary: "Read README.md",
+        status: "completed",
+        details: [
+          {
+            id: "read_file_1",
+            kind: "read",
+            label: "README.md",
+            status: "completed",
+          },
+        ],
+        turn,
+      },
+      {
+        type: "message",
+        id: "live-assistant-acp-turn-1",
+        role: "assistant",
+        phase: "final",
+        text: "Done inspecting README.md.",
+        turn,
+      },
+    ];
+    const replayedEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "user:acp-turn-1",
+        role: "user",
+        text: "Inspect the project README.",
+        turn,
+      },
+      {
+        type: "activity",
+        id: "read_file_1",
+        summary: "README.md",
+        status: "completed",
+        details: [
+          {
+            id: "read_file_1:detail",
+            kind: "read",
+            label: "Read lines 1-80 of 200 from README.md",
+            status: "completed",
+          },
+        ],
+        turn,
+      },
+      {
+        type: "message",
+        id: "assistant:acp-turn-1:1",
+        role: "assistant",
+        phase: "final",
+        text: "Done inspecting README.md.",
+        turn,
+      },
+    ];
+
+    let expandedGroupIds: string[] = [];
+    const onExpandedWorkPhaseGroupIdsChange = vi.fn((next: string[]) => {
+      expandedGroupIds = next;
+    });
+    const baseProps = {
+      loading: false,
+      loadingMore: false,
+      threadId: "acp:gemini:acp-live-tool-thread",
+      onExpandedWorkPhaseGroupIdsChange,
+      onLoadOlder: async () => undefined,
+    };
+
+    const view = render(
+      <TranscriptList
+        {...baseProps}
+        entries={liveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+
+    // Operator opens "Previous work" right after turn/completed while live entries are shown.
+    fireEvent.click(screen.getByRole("button", { name: "Previous work" }));
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={liveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Read README.md" })).toBeVisible();
+
+    // Post-turn replay replaces live-tools-acp-turn-1-1 with durable read_file_1.
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={replayedEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Read lines 1-80 of 200 from README.md")).toBeVisible();
+
+    // Clicking "Previous work" again still collapses cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Previous work" }));
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={replayedEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("anchors one active Working-for group at turn start, preserves manual collapse across streaming and revisit, and settles cleanly", () => {
+    vi.useFakeTimers();
+    const startedAt = 1_000_000;
+    const elapsedMs = (20 * 60 + 12) * 1_000;
+    vi.setSystemTime(startedAt + elapsedMs);
+    const activeTurn = {
+      id: "turn-long",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const userPrompt: AppServerThreadEntry = {
+      type: "message",
+      id: "user:turn-long",
+      role: "user",
+      text: "Refactor the transcript grouping.",
+      turn: activeTurn,
+    };
+    const makeLiveEntries = (extraTool = false): AppServerThreadEntry[] => [
+      userPrompt,
+      {
+        type: "message",
+        id: "commentary-1",
+        role: "assistant",
+        phase: "commentary",
+        text: "Inspecting active-turn grouping rules.",
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "live-tools-turn-long-1",
+        summary: "Edited 1 file, +8, -3",
+        status: "completed",
+        details: [
+          {
+            id: "edit-1",
+            kind: "write",
+            label: "Update transcript-render-items.ts",
+            path: "/repo/transcript-render-items.ts",
+            fileDiff: { kind: "update", additions: 8, removals: 3, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+          },
+        ],
+        turn: activeTurn,
+      },
+      ...(extraTool
+        ? [
+            {
+              type: "activity" as const,
+              id: "live-tools-turn-long-2",
+              summary: "Ran pnpm test",
+              status: "completed" as const,
+              details: [
+                {
+                  id: "cmd-2",
+                  kind: "command" as const,
+                  label: "pnpm test",
+                  status: "completed" as const,
+                },
+              ],
+              turn: activeTurn,
+            },
+          ]
+        : []),
+    ];
+    const replayedActiveEntries: AppServerThreadEntry[] = [
+      userPrompt,
+      {
+        type: "message",
+        id: "commentary-1",
+        role: "assistant",
+        phase: "commentary",
+        text: "Inspecting active-turn grouping rules.",
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "call_persisted_edit_1",
+        summary: "Edited 1 file, +8, -3",
+        status: "completed",
+        details: [
+          {
+            id: "edit-1",
+            kind: "write",
+            label: "Update transcript-render-items.ts",
+            path: "/repo/transcript-render-items.ts",
+            fileDiff: { kind: "update", additions: 8, removals: 3, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+          },
+        ],
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "call_persisted_cmd_2",
+        summary: "Ran pnpm test",
+        status: "completed",
+        details: [
+          {
+            id: "cmd-2",
+            kind: "command",
+            label: "pnpm test",
+            status: "completed",
+          },
+        ],
+        turn: activeTurn,
+      },
+    ];
+
+    let expandedGroupIds: string[] = [];
+    const onExpandedWorkPhaseGroupIdsChange = vi.fn((next: string[]) => {
+      expandedGroupIds = next;
+    });
+    const baseProps = {
+      loading: false,
+      loadingMore: false,
+      threadId: "thread-pwr-275",
+      onExpandedWorkPhaseGroupIdsChange,
+      onLoadOlder: async () => undefined,
+    };
+
+    const view = render(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={makeLiveEntries(false)}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+
+    // Single top-anchored Working-for group immediately beneath the user prompt,
+    // expanded by default, with only the lightweight bottom "Thinking" pulse.
+    const activeToggles = screen.getAllByRole("button", { name: /^Working for 20m 12s/ });
+    expect(activeToggles).toHaveLength(1);
+    expect(activeToggles[0]).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Inspecting active-turn grouping rules.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+    expect(
+      screen.getByText("Refactor the transcript grouping.").compareDocumentPosition(activeToggles[0]!)
+        & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Operator collapses the active group.
+    fireEvent.click(activeToggles[0]!);
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={makeLiveEntries(true)}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Working for 20m 12s · 2 tool updates" }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Inspecting active-turn grouping rules.")).not.toBeInTheDocument();
+
+    // Revisit replay replaces live-tools-* IDs with persisted IDs while still active:
+    // still ONE top-anchored group, and manual collapse state stays preserved.
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={replayedActiveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: /^Working for 20m 12s/ })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Working for 20m 12s · 2 tool updates" }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+
+    // Turn settles with final answer: transitions cleanly to folded "Worked for ..."
+    // with the final assistant reply visible below it.
+    const settledTurn = {
+      id: "turn-long",
+      status: "completed" as const,
+      startedAt,
+      completedAt: startedAt + elapsedMs,
+      durationMs: elapsedMs,
+    };
+    const settledEntries: AppServerThreadEntry[] = [
+      ...replayedActiveEntries.map((entry) => ({ ...entry, turn: settledTurn })),
+      {
+        type: "message",
+        id: "final-answer",
+        role: "assistant",
+        phase: "final",
+        text: "Transcript grouping is now unified.",
+        turn: settledTurn,
+      },
+    ];
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={settledEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    const settledToggle = screen.getByRole("button", { name: "Worked for 20m 12s · 2 tool updates" });
+    expect(settledToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Transcript grouping is now unified.")).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("keeps all active commentary messages visible", () => {
     render(
       <TranscriptList
@@ -3626,12 +4106,15 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(toggle);
 
-    expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/lib\/useThreadSessionState\.ts/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
     expect(screen.getAllByText("-2")[0]).toBeInTheDocument();
     expect(screen.getAllByText("+1")[0]).toBeInTheDocument();
     expect(screen.queryByText("function messageMatchesOptimisticEntry(")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
   });
@@ -3714,6 +4197,10 @@ Implementation notes remain in a readable bubble.`;
         onLoadOlder={async () => undefined}
       />
     );
+
+    expect(
+      screen.getByRole("button", { name: /Working/i }),
+    ).toHaveAttribute("aria-expanded", "true");
 
     const transcriptText = document.body.textContent ?? "";
     const firstActivityIndex = transcriptText.indexOf("Used 2 tools");
@@ -4437,8 +4924,11 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(screen.getByRole("button", { name: /Edited 1 file/i }));
 
-    expect(screen.getByText("Update TranscriptList.tsx")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Update TranscriptList.tsx/i }));
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/features\/thread-detail\/TranscriptList\.tsx/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("const b = 2;")).toBeInTheDocument();
     expect(screen.getByText("const c = 3;")).toBeInTheDocument();
@@ -4446,7 +4936,7 @@ Implementation notes remain in a readable bubble.`;
     expect(screen.queryByRole("button", { name: "Zoom in" })).not.toBeInTheDocument();
   });
 
-  it("preserves the reader position when older messages are prepended", () => {
+  it("preserves the reader position when a prepend coincides with growth below it", () => {
     const { rerender } = render(
       <TranscriptList
         entries={[
@@ -4471,10 +4961,16 @@ Implementation notes remain in a readable bubble.`;
     );
 
     const list = screen.getByRole("list");
+    let prependedHeight = 0;
+    mockMessageBox(list, "message-2", () => 100 + prependedHeight);
+    mockMessageBox(list, "message-3", () => 170 + prependedHeight);
     list.scrollTop = 80;
     fireEvent.scroll(list);
 
-    scrollHeight = 640;
+    // The inserted rows add 160px above the reader. An image adds another
+    // 60px below them in the same layout, which must not affect scrollTop.
+    prependedHeight = 160;
+    scrollHeight = 700;
 
     rerender(
       <TranscriptList
@@ -4506,6 +5002,142 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(list.scrollTop).toBe(240);
+  });
+
+  it("holds the reading position when an image load changes offsets without changing total height", () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    scrollHeight = 720;
+    render(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "earlier",
+            role: "user",
+            text: "Earlier screenshot",
+            parts: [{ type: "image", url: "https://example.invalid/load.png", alt: "Earlier screenshot" }],
+          },
+          { type: "message", id: "reading", role: "assistant", text: "Reading here" },
+          { type: "message", id: "later", role: "user", text: "Later screenshot" },
+        ]}
+        loading={false}
+        loadingMore={false}
+        threadId="image-wrap"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+    const list = screen.getByRole("list");
+    let shift = 0;
+    mockMessageBox(list, "earlier", () => 0);
+    mockMessageBox(list, "reading", () => 100 + shift);
+    mockMessageBox(list, "later", () => 170 + shift);
+    scrollAwayWithScrollbar(list, 80);
+
+    // Growing a photo line above can shrink a line below by the same amount.
+    // There is no content ResizeObserver delivery for that layout.
+    shift = 72;
+    const frames: FrameRequestCallback[] = [];
+    const animationFrame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      frames.push(callback));
+    try {
+      fireEvent.load(screen.getByAltText("Earlier screenshot"));
+      act(() => {
+        for (const frame of frames) frame(0);
+      });
+      expect(list.scrollTop).toBe(152);
+    } finally {
+      animationFrame.mockRestore();
+    }
+  });
+
+  it("updates the folded gallery index as previews fail or arrive", () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const turn = { id: "gallery", status: "completed" as const, startedAt: 100, completedAt: 900 };
+    const entries = (names: string[]): AppServerThreadEntry[] => [
+      { type: "message", id: "capture", role: "user", text: "Capture the dashboards.", turn },
+      {
+        type: "activity",
+        id: "screenshots",
+        summary: "Captured the dashboards",
+        status: "completed",
+        turn,
+        details: [{
+          id: "screenshot-result",
+          kind: "read",
+          label: "Screenshots",
+          images: names.map((name) => ({
+            type: "image",
+            url: `https://example.invalid/${name}.png`,
+            alt: name,
+          })),
+        }],
+      },
+      { type: "message", id: "done", role: "assistant", phase: "final", text: "Done.", turn },
+    ];
+    const props = {
+      loading: false,
+      loadingMore: false,
+      threadId: "failed-gallery-images",
+      onLoadOlder: async () => undefined,
+    };
+    const view = render(<TranscriptList {...props} entries={entries(["first", "second", "third"])} />);
+    const list = screen.getByRole("list");
+    const gallery = screen.getByRole("group", { name: "Images from previous work" });
+    const row = gallery.closest(".transcript-list__item")!;
+    const indexBuilds = vi.spyOn(row, "querySelectorAll");
+    let lastTileShift = 0;
+    const defaultRect = HTMLElement.prototype.getBoundingClientRect;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.parentElement === gallery) {
+          const index = Array.from(gallery.children).indexOf(this);
+          const top = 64 * index + (index >= 2 ? lastTileShift : 0);
+          return new DOMRect(0, top - list.scrollTop, 160, 60);
+        }
+        if (this.parentElement?.getAttribute("data-entry-id") === "done") {
+          return new DOMRect(0, 350 - list.scrollTop, 160, 60);
+        }
+        return defaultRect.call(this);
+      });
+    onTestFinished(() => {
+      rect.mockRestore();
+    });
+    scrollAwayWithScrollbar(list, 80);
+    expect(indexBuilds).toHaveBeenCalledTimes(1);
+
+    fireEvent.error(within(gallery).getByAltText("first"));
+    scrollAwayWithScrollbar(list, 90);
+    fireEvent.error(within(gallery).getByAltText("second"));
+    scrollAwayWithScrollbar(list, 100);
+
+    expect(within(gallery).getAllByText("Image failed to load")).toHaveLength(2);
+    // Replacing one tile must do work proportional to the change.
+    expect.soft(indexBuilds).toHaveBeenCalledTimes(1);
+
+    indexBuilds.mockClear();
+    fireEvent.error(within(gallery).getByAltText("third"));
+    // The replacement is still the tile on the reading line. A simultaneous
+    // reflow above it must be compensated even though its DOM node changed.
+    lastTileShift = 48;
+    view.rerender(<TranscriptList {...props} entries={entries(["first", "second", "third", "fourth"])} />);
+    fireEvent.scroll(list);
+    expect.soft(list.scrollTop).toBe(148);
+    expect(within(gallery).getByAltText("fourth")).toBeInTheDocument();
+    scrollAwayWithScrollbar(list, 172);
+    // An appended tile must leave the existing block index in place.
+    expect(indexBuilds).not.toHaveBeenCalled();
   });
 
   it("preserves the reader position when entries expand behind a pinned prompt", () => {
@@ -4542,9 +5174,14 @@ Implementation notes remain in a readable bubble.`;
     );
 
     const list = screen.getByRole("list");
+    let prependedHeight = 0;
+    mockMessageBox(list, prompt.id, () => 0);
+    mockMessageBox(list, "message-2", () => 100 + prependedHeight);
+    mockMessageBox(list, lastMessage.id, () => 170 + prependedHeight);
     list.scrollTop = 80;
     fireEvent.scroll(list);
 
+    prependedHeight = 160;
     scrollHeight = 640;
 
     rerender(
@@ -5585,6 +6222,95 @@ Implementation notes remain in a readable bubble.`;
     expect(onViewportChange).toHaveBeenLastCalledWith(expect.objectContaining({ isGluedToBottom: true }));
   });
 
+  it("cancels a pending bottom-follow animation frame when bottom-glue is disabled", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    try {
+      scrollHeight = 720;
+      render(
+        <TranscriptList
+          entries={[{ type: "message", id: "tail", role: "assistant", text: "Latest reply" }]}
+          loading={false}
+          loadingMore={false}
+          threadId="cancel-raf"
+          onLoadOlder={async () => undefined}
+        />,
+      );
+      const list = screen.getByRole("list");
+      expect(frames.size).toBeGreaterThan(0);
+
+      fireEvent.wheel(list, { deltaY: -10 });
+
+      expect(cafSpy).toHaveBeenCalled();
+      expect(frames.size).toBe(0);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("detaches bottom-glue before markdown fragment links scroll while content grows", () => {
+    scrollHeight = 720;
+    const onViewportChange = vi.fn();
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const view = render(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "doc",
+            role: "assistant",
+            text: "## Overview\n\nEarlier text.\n\n[Jump to overview](#overview)",
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        threadId="markdown-fragment-glue"
+        onLoadOlder={async () => undefined}
+        onViewportChange={onViewportChange}
+      />,
+    );
+    const list = screen.getByRole("list");
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        scrollHeight = 840;
+        list.scrollTop = 40;
+        fireEvent.scroll(list);
+      }),
+    });
+    try {
+      fireEvent.click(screen.getByRole("link", { name: "Jump to overview" }));
+
+      expect(list.scrollTop).toBe(40);
+      view.unmount();
+      expect(onViewportChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollTop: 40, isGluedToBottom: false }),
+      );
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+      }
+    }
+  });
+
   it("keeps the bottom pinned when the transcript viewport shrinks without user scroll", () => {
     const entries = Array.from({ length: 18 }, (_, index) => ({
       type: "message" as const,
@@ -5980,8 +6706,10 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
+    expect(screen.getByText("Run command")).toBeInTheDocument();
     expect(screen.getByText(/Network access is required/)).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
+    expect(screen.queryByText("item/commandExecution/requestApproval")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view dive"
     );
@@ -6009,14 +6737,14 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Kimi Code CLI wants to run Bash/)).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.getByText("Kimi Code CLI wants to run Bash")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "node --version && pnpm --version"
     );
   });
 
-  it("renders a durable command prefix as a secondary, structured action", () => {
+  it("renders a durable command prefix inside the overflow menu as a structured action", () => {
     render(
       <TranscriptList
         entries={[]}
@@ -6050,18 +6778,18 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    const action = screen.getByRole("button", {
+    expect(screen.getByRole("button", { name: "Decline" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+
+    const action = screen.getByRole("menuitem", {
       name: "Always allow prefix: python -m unittest package.tests.test_first package.tests.test_second",
     });
-    expect(action).toHaveClass("button--ghost", "transcript-request__action--detailed");
-    expect(action).not.toHaveClass("button--primary");
-    expect(action.querySelector(".transcript-request__action-label")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-label")).toHaveTextContent(
       "Always allow prefix"
     );
-    expect(action.querySelector(".transcript-request__action-detail")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).toHaveTextContent(
       "python -m unittest package.tests.test_first package.tests.test_second"
     );
-    expect(screen.getByRole("button", { name: "Decline" })).toBeInTheDocument();
   });
 
   it("keeps a Windows durable command prefix bounded and leads with the command", () => {
@@ -6097,22 +6825,22 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    const action = screen.getByRole("button", {
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const action = screen.getByRole("menuitem", {
       name: `Always allow prefix: ${powershell} -Command ${command}`,
     });
-    expect(action).toHaveClass("button--ghost", "transcript-request__action--detailed");
-    expect(action.querySelector(".transcript-request__action-label")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-label")).toHaveTextContent(
       "Always allow prefix"
     );
-    expect(action.querySelector(".transcript-request__action-detail")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).toHaveTextContent(
       command
     );
-    expect(action.querySelector(".transcript-request__action-detail")).not.toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).not.toHaveTextContent(
       powershell
     );
   });
 
-  it("derives Kimi approval commands from prompt text when command is a shell title", () => {
+  it("derives Kimi approval commands from prompt text when command is a shell title without duplicating it", () => {
     const { container } = render(
       <TranscriptList
         entries={[]}
@@ -6132,8 +6860,9 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Requesting approval to Running: npm view pnpm/)).toBeInTheDocument();
+    const card = screen.getByRole("group", { name: "Pending approval" });
+    expect(card).toBeInTheDocument();
+    expect(screen.queryByText(/Requesting approval to Running:/)).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view pnpm"
     );
@@ -6169,7 +6898,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view dive"
     );
@@ -6199,9 +6928,11 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
+    expect(screen.getByText("Edit file")).toBeInTheDocument();
     expect(screen.getByText(/Write access is required/)).toBeInTheDocument();
-    expect(screen.getByText(/File: \.github\/PULL_REQUEST_TEMPLATE\.md/)).toBeInTheDocument();
-    expect(screen.getByText(/Write root: \./)).toBeInTheDocument();
+    expect(screen.getByText(".github/PULL_REQUEST_TEMPLATE.md")).toBeInTheDocument();
+    expect(screen.getByText("Write root")).toBeInTheDocument();
+    expect(screen.getByText(".")).toBeInTheDocument();
   });
 
   it("shows file-change approval context carried by the request before activity exists", () => {
@@ -6235,9 +6966,14 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/File: \/Users\/fixture-user\/fixtureuser_rocks\.txt/)).toBeInTheDocument();
+    expect(screen.getByText("/Users/fixture-user/fixtureuser_rocks.txt")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
-    expect(screen.getByText(/new dumb sentence/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE" && /new dumb sentence/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not render an empty diff disclosure for a placeholder file add", () => {
@@ -6269,7 +7005,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(
-      screen.getByText(/File: breakfasts\\eggs\\sunny-side-up\.md/),
+      screen.getByText("breakfasts\\eggs\\sunny-side-up.md"),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /diff/ })).not.toBeInTheDocument();
   });
@@ -6305,7 +7041,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(
-      screen.getByText(/File: breakfasts\\eggs\\sunny-side-up\.md/),
+      screen.getByText("breakfasts\\eggs\\sunny-side-up.md"),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /Hide diff.*\+2.*-0/ }),
@@ -6357,8 +7093,9 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Action: add/)).toBeInTheDocument();
-    expect(screen.getByText(/File: pwragent-pr-refresh-body\.md/)).toBeInTheDocument();
+    expect(screen.getByText("Create file")).toBeInTheDocument();
+    expect(screen.getByText("add")).toBeInTheDocument();
+    expect(screen.getByText("pwragent-pr-refresh-body.md")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
     expect(screen.getByText(/Draft PR body/)).toBeInTheDocument();
   });
@@ -6623,5 +7360,209 @@ describe("TranscriptList agent commands line", () => {
     );
     expect(screen.getByRole("status")).toHaveTextContent("Thinking");
     expect(screen.queryByText("pnpm dev")).toBeNull();
+  });
+});
+
+describe("TranscriptList unified live thinking surface", () => {
+  it("suppresses empty in-progress reasoning entries so the transcript never shifts above the pending bar", () => {
+    const turn = { id: "turn-1", status: "in_progress" as const, startedAt: 1_000 };
+    const user: AppServerThreadEntry = {
+      type: "message",
+      id: "user-1",
+      role: "user",
+      text: "Check disk space",
+      turn,
+    };
+    const emptyReasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-empty-1",
+      status: "in_progress",
+      summary: [],
+      content: [],
+      turn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-1"
+        entries={[user, emptyReasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 1,000 uncached in"
+        threadId="thread-1"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByText("Thinking…")).toBeNull();
+    expect(document.querySelector(".transcript-reasoning")).toBeNull();
+    const listItemsBefore = document.querySelectorAll(".transcript-list__content > [role='listitem']").length;
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+
+    // Completing the empty reasoning entry removes it from optimisticEntries;
+    // the visible listitem count must stay identical (zero layout shift).
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-1"
+        entries={[user]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 1,000 uncached in"
+        threadId="thread-1"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(document.querySelectorAll(".transcript-list__content > [role='listitem']").length).toBe(listItemsBefore);
+  });
+
+  it("unifies streaming tail reasoning into the pending Thinking bar and preserves expansion when settled", () => {
+    const activeTurn = { id: "turn-live", status: "in_progress" as const, startedAt: 1_000 };
+    const user: AppServerThreadEntry = {
+      type: "message",
+      id: "user-live-1",
+      role: "user",
+      text: "Compare hull designs",
+      turn: activeTurn,
+    };
+    const streamingReasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-live-1",
+      status: "in_progress",
+      summary: ["Checking catamaran hulls and daggerboards."],
+      content: [],
+      turn: activeTurn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-live"
+        entries={[user, streamingReasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 2,500 uncached in"
+        threadId="thread-live"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    // Only one thinking surface: no separate "Thinking…" row above the pending bar.
+    expect(screen.queryByText("Thinking…")).toBeNull();
+    expect(document.querySelectorAll(".transcript-reasoning")).toHaveLength(1);
+    const status = screen.getByRole("status");
+    expect(status).toHaveClass("transcript-list__pending");
+    expect(status.querySelector(".thinking-scanner")).not.toBeNull();
+    expect(status).toHaveTextContent("Thinking");
+    expect(status).toHaveTextContent("Usage so far: 2,500 uncached in");
+    expect(screen.getByRole("region", { name: "Latest thinking" })).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+
+    // Expand the full thought via the pending bar's Thinking toggle.
+    const liveToggle = screen.getByRole("button", { name: /Thinking/i });
+    expect(liveToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(liveToggle);
+    expect(liveToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
+    expect(document.querySelector(".transcript-reasoning__body")).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+
+    // When the reasoning completes and a tool starts, it settles into the
+    // transcript as "Thought for 3s" while keeping its expanded state.
+    const settledReasoning: AppServerThreadEntry = {
+      ...streamingReasoning,
+      status: "completed",
+      durationMs: 3_000,
+    };
+    const followUpTool: AppServerThreadEntry = {
+      type: "activity",
+      id: "tool-after-1",
+      summary: "Read hull.md",
+      details: [{ id: "d-1", kind: "read", label: "Read hull.md" }],
+      turn: activeTurn,
+    };
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-live"
+        entries={[user, settledReasoning, followUpTool]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        runningTurnUsageText="Usage so far: 2,900 uncached in"
+        threadId="thread-live"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    const settledToggle = screen.getByRole("button", { name: /Thought for 3s/i });
+    expect(settledToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".transcript-reasoning__body")).toHaveTextContent(
+      "Checking catamaran hulls and daggerboards.",
+    );
+    // The pending bar returns to plain status without a toggle button.
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+  });
+
+  it("keeps non-empty reasoning in the transcript when pending status is not Thinking or a review is active", () => {
+    const activeTurn = { id: "turn-compact", status: "in_progress" as const, startedAt: 1_000 };
+    const reasoning: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "rs-compact-1",
+      status: "in_progress",
+      summary: ["Preparing compaction summary."],
+      content: [],
+      turn: activeTurn,
+    };
+
+    const { rerender } = render(
+      <TranscriptList
+        activeTurnId="turn-compact"
+        entries={[reasoning]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Compacting context"
+        threadId="thread-compact"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Compacting context");
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+    expect(screen.getByRole("button", { name: /Thinking…/i })).toBeInTheDocument();
+
+    // Active review turns fold their reasoning inside the collapsed Reviewing group.
+    const reviewTurn = { id: "turn-review", status: "in_progress" as const, startedAt: 1_000 };
+    rerender(
+      <TranscriptList
+        activeTurnId="turn-review"
+        entries={[
+          {
+            type: "review",
+            id: "review-start-1",
+            review: "Review PR #42",
+            displayText: "Review PR #42",
+            turn: reviewTurn,
+          },
+          {
+            ...reasoning,
+            id: "rs-review-1",
+            turn: reviewTurn,
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        threadId="thread-review"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+    expect(screen.getByRole("status").querySelector("button")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
   });
 });

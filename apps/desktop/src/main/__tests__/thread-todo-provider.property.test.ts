@@ -24,6 +24,7 @@ function fixture(source: typeof providers[number] = "codex", db = openInMemorySt
   let handler: PwrAgentThreadTodoHandler;
   const registry = {
     onEvent: () => () => {},
+    isPrivateDirectorWorker: () => false,
     setPwrAgentThreadTodoHandler: (value: PwrAgentThreadTodoHandler) => { handler = value; },
     resolveThreadWorkspaceCwd: async () => "/repo/source-worktree",
     resolveThreadPrimaryDirectory: async () => undefined,

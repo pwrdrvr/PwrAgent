@@ -1,5 +1,5 @@
-import { forgeKindForRemoteHost } from "@pwragent/shared/forge-product";
 import { type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeReadError, repositoryKey, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "./forge-tool-contract";
 import { parseForgePrRefFromUrl } from "./forge-pr-ref";
 import type { GitHubRepoRef } from "./git-remote";
@@ -37,8 +37,9 @@ function sameRepository(a: Omit<ForgeRepository, "provider"> & { provider?: Forg
  */
 export function resolveForgeRepositories(args: Pick<ForgeReadArgs, "repository" | "url">, scope: Pick<ForgeReadScope, "remotes" | "attached">): ForgeRepository[] {
   const candidates = new Map<string, ForgeRepository>();
+  const registry = getForgeHostRegistry();
   for (const remote of scope.remotes) {
-    const provider = forgeKindForRemoteHost(remote.host);
+    const provider = registry.resolveHostKind(remote.host);
     if (provider) candidates.set(repositoryKey({ ...remote, provider }), { ...remote, provider });
   }
   for (const pr of scope.attached) {
@@ -49,7 +50,7 @@ export function resolveForgeRepositories(args: Pick<ForgeReadArgs, "repository" 
   if (args.url && !repositoryFromPr(args.url)) throw new ForgeReadError("invalid_arguments", "Use a supported HTTPS PR/MR URL.");
   if (explicit) {
     const key = repositoryKey(explicit);
-    const inferred = forgeKindForRemoteHost(explicit.host);
+    const inferred = registry.resolveHostKind(explicit.host);
     if (inferred && inferred !== explicit.provider) throw new ForgeReadError("invalid_arguments", "Provider does not match the known forge host.");
     if (!candidates.has(key) && !scope.remotes.some((r) => sameRepository(r, explicit))) throw new ForgeReadError("forbidden", "Repository is outside the target thread's linked remotes and attached PR/MR repositories.");
     if (args.url && (explicit.provider !== repositoryFromPr(args.url)!.provider || !sameRepository(explicit, repositoryFromPr(args.url)!))) throw new ForgeReadError("invalid_arguments", "PR/MR URL does not match repository.");
@@ -84,20 +85,27 @@ export class ForgeReadService {
       const repository = repositoryFromPr(pr.url);
       return repository && selected.has(repositoryKey(repository)) && (!args.url || pr.url.replace(/\/$/, "") === args.url.replace(/\/$/, "")) && (!args.branch || pr.headRefName === args.branch);
     };
-    const cached = scope.observations.filter(({ pr }) => matches(pr));
-    for (const pr of scope.attached.filter(matches)) if (!cached.some((o) => o.pr.url === pr.url)) cached.push({ pr, fetchedAt: 0 });
     const now = Date.now();
-    let observations = cached;
+    let observations: ForgeObservation[];
     let source = "cache";
     if (args.refresh) {
+      const registry = getForgeHostRegistry();
       for (const r of repositories) {
         if (!this.options.enabled(r.provider)) throw new ForgeReadError("provider_disabled", `${r.provider} is disabled in Settings → Git; cached reads remain available.`);
-        if (r.provider === "github" && r.host !== "github.com") throw new ForgeReadError("unsupported_provider", "GitHub Enterprise PR status is unsupported by the existing provider. Enterprise CI reads are supported.");
+        if (!registry.isHostEnabled(r.provider, r.host)) throw new ForgeReadError("provider_disabled", `${r.host} is disabled in Settings → Git; cached reads remain available.`);
       }
       const refreshed = await this.options.refresh(args, repositories);
       signal?.throwIfAborted();
       observations = refreshed.filter(matches).map((pr) => ({ pr, fetchedAt: Date.now() }));
       source = "provider";
+    } else {
+      observations = scope.observations.filter(({ pr }) => matches(pr));
+      const urls = new Set(observations.map(({ pr }) => pr.url));
+      for (const pr of scope.attached) {
+        if (!matches(pr) || urls.has(pr.url)) continue;
+        urls.add(pr.url);
+        observations.push({ pr, fetchedAt: 0 });
+      }
     }
     return {
       repositories: repositories.map((r) => ({ ...r, enabled: this.options.enabled(r.provider) })), source, providerAvailability: args.refresh ? "queried" : "not_checked", lastRefreshError: "not_recorded_in_cache", requestedAt: now, refreshRequested: args.refresh === true,

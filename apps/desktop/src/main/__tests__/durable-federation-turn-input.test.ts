@@ -72,9 +72,10 @@ it("attests durable Federation starts from the authenticated scope before dispat
   const submitTurn = vi.fn(async (request: { backend: "codex"; threadId: string; queueEntryId: string }) => ({
     status: "started" as const, entry: { ...request, id: request.queueEntryId }, turnId: "turn",
   }));
+  const getTurnError = vi.fn<registryModule.DesktopBackendRegistry["getTurnError"]>();
   vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
     resolveThread: vi.fn(async () => ({ id: "thread" })), onEvent: vi.fn(),
-    assertProjectAcceptsThreadMessage: vi.fn(), submitTurn,
+    assertProjectAcceptsThreadMessage: vi.fn(), submitTurn, getTurnError,
   } as unknown as registryModule.DesktopBackendRegistry);
   const runtime = new DesktopFederationRuntime();
   Object.assign(runtime, { localInstanceId: "owner" });
@@ -101,6 +102,7 @@ it("attests durable Federation starts from the authenticated scope before dispat
       expect(result).toMatchObject({ status: "handled", response: { result: { state: "dispatched", payloadHash: remote.clientRequest.payloadHash } } });
     }
     expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input: remote.request.input }), "federation");
+    expect(getTurnError).toHaveBeenCalledExactlyOnceWith("codex", "thread", "turn");
     const unattributed = makeSubmission({ kind: "automation" });
     expect(await router.routeEnvelope({ sourcePeerId: "gateway", envelope: {
       ...envelope, id: randomUUID(), params: { ...unattributed, callerScope: "local-cli" },

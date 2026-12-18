@@ -1,6 +1,7 @@
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
@@ -25,6 +26,7 @@ import type {
   Notification,
   Progress,
   Root,
+  Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClientStreamableHttp, mcpTypes } from "./mcp-sdk";
 import { McpInitializationTransport } from "./mcp-initialization-transport";
@@ -32,7 +34,6 @@ import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContex
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
-import { SandboxerConnection } from "./sandboxer-connection";
 import { BoatConnection, type BoatSessionScope } from "./boat-connection";
 import type { BoatTunnelRuntime } from "./boat-port-forward";
 import type { BoatWorkspaceGit } from "./boat-workspace";
@@ -47,8 +48,27 @@ import {
   type StdioSpawn,
 } from "./mcp-stdio-launch";
 import { McpStdioSecretVault, type McpStdioSecretSettings } from "./mcp-stdio-secret-vault";
+import { McpRemoteSecretVault, type McpRemoteConnectionSecrets, type McpRemoteSecretSettings } from "./mcp-remote-secret-vault";
+import {
+  createRemoteHeadersFetch,
+  prepareRemoteHttpHeaders,
+  resolveRemoteHttpHeaders,
+} from "./mcp-http-headers";
+import {
+  parsePastedOAuthCallbackUrl,
+  prepareRemoteOAuthClient,
+} from "./mcp-oauth-client-policy";
+import {
+  extractServerInfoIconSrc,
+  McpServerIconCache,
+  stdioIconCacheKey,
+} from "./mcp-server-icons";
 import {
   ConnectionRpcClient,
+  type RpcResponse as BridgeResponse,
+  isStaleGatewayTool,
+  staleGatewayTool,
+  McpToolReauthorized,
   PROGRESS_WIRE_OPT_IN,
   bridgeProgress,
 } from "./mcp-connection-rpc-client";
@@ -71,10 +91,10 @@ import {
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
 import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
+import { findMcpAccessReportTool, mayReadMcpAccessUnasked, parseMcpAccessReport } from "./mcp-connection-access";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
   isBoatSignInMethod,
   isBoatSandboxPort,
@@ -88,14 +108,25 @@ import {
   type BoatSignInMethod,
   type OpenBoatLinkResponse,
   isBuiltInMcpConnectionId,
+  isActiveDiscoveryAuthFailure,
   isMcpConnectionToolApproval,
   type CreateMcpConnectionRequest,
+  type McpHttpHeaderInput,
+  type McpOAuthClientInput,
+  type ResolveMcpConnectionIconsRequest,
+  type ResolveMcpConnectionIconsResponse,
+  type SubmitMcpAuthorizationCallbackRequest,
   type ListMcpConnectionToolsRequest,
   type ListMcpConnectionToolsResponse,
   type ProbeMcpConnectionRequest,
   type ReadMcpIpcBearerTokenStateRequest,
   type ReadMcpIpcBearerTokenStateResponse,
   type ProbeMcpConnectionResponse,
+  type ScanAgentMcpConfigsRequest,
+  type ScanAgentMcpConfigsResponse,
+  type CopyAgentMcpConfigRequest,
+  type CopyAgentMcpConfigsRequest,
+  type CopyAgentMcpConfigsResponse,
   type UpdateMcpConnectionRequest,
   type McpConnectionRecord,
   type McpConnectionStatus,
@@ -109,28 +140,33 @@ import {
   type TestMcpStdioConnectionResponse,
   type ConnectPwrSnapResponse,
   type OpenPwrSnapResponse,
-  type OpenSandboxerLinkResponse,
   type PwrSnapConnectionStatus,
-  type SandboxerLinkTarget,
-  type SandboxerTransport,
-  isSandboxerTransport,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isAcpBackendId, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { GithubEnterpriseDiscovery } from "@pwragent/shared/contracts/settings";
 import {
-  GITHUB_MCP_HOSTED_URL,
   GITHUB_MCP_LOCAL_PROGRAM,
+  GITHUB_MCP_PUBLIC_HOST,
   GITHUB_MCP_TOKEN_ENV,
+  canonicalGithubMcpHost,
   describeGithubMcpAccount,
   githubMcpAccountUsable,
+  githubMcpDeployment,
+  githubMcpHost,
+  githubMcpHostHasPort,
+  githubMcpHostedUrl,
   githubMcpLocalArgs,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpAccountCheck,
+  type GithubMcpDiscoveredEnterpriseHost,
   type GithubMcpSettings,
   type GithubMcpSettingsInput,
+  type GithubMcpTestProblem,
   type InspectGithubMcpSetupRequest,
   type InspectGithubMcpSetupResponse,
   type TestGithubMcpConnectionRequest,
@@ -147,9 +183,9 @@ import {
 } from "../runtime-lease-manager";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getAppStateMode } from "../storage/desktop-runtime-storage";
-import { desktopMcpConnectionSelectionStorage, desktopThreadSandboxes, recordCreatedSandbox } from "../storage/desktop-mcp-connection-storage";
+import { desktopMcpConnectionSelectionStorage, desktopThreadSandboxes } from "../storage/desktop-mcp-connection-storage";
 import type { ThreadSandboxStorage } from "@pwragent/owner-core/mcp-connection-storage";
-import { readCreatedSandbox, type SandboxerCleanupTransport } from "./sandboxer-pr-cleanup";
+import type { SandboxCleanupTransport } from "./sandbox-pr-cleanup";
 import {
   McpConnectionRegistry,
 } from "./mcp-connection-registry";
@@ -160,7 +196,9 @@ import {
 import {
   McpCredentialVault,
 } from "./mcp-credential-vault";
-import { McpOAuthSessionCoordinator } from "./mcp-oauth-session-coordinator";
+import { McpBrowserSignIn } from "./mcp-browser-sign-in";
+import { isMcpAuthFailureMessage } from "./codex-auth-failed-mcp-tracker";
+import { McpOAuthSessionCoordinator, McpReauthorizationRequiredError } from "./mcp-oauth-session-coordinator";
 import {
   PWRSUITE_RELAY_MIN_VERSION,
   defaultPwrSuiteInstallPaths,
@@ -175,17 +213,26 @@ import {
   githubMcpHostedFetch,
   normalizeGithubMcpToken,
   readGithubMcpToken,
+  sameGithubMcpAccount,
   type GithubMcpTokenSources,
 } from "./github-mcp-account";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { pickProxyEnvironment } from "@pwragent/shared/network-proxy";
 import { discoverGhCommands } from "../settings/gh-discovery";
+import { discoverGithubEnterpriseAccounts, readEnterpriseGithubToken } from "../pr-status/github-enterprise-auth";
 import { readGithubDotComAuthToken } from "../pr-status/github-graphql-client";
 import { PwrSnapMediaLinks, readPwrSnapImageContents, type PwrSnapMediaRead } from "./pwrsnap-media-links";
 import { RelaySessionPool } from "./mcp-relay-session-pool";
 import { createMcpIpcTransport, normalizeMcpIpcBearerToken } from "./mcp-ipc-http";
-import { probeMcpConnectionUrl } from "./mcp-connection-probe";
+import { mcpServerInfoDisplayName, probeMcpConnectionUrl } from "./mcp-connection-probe";
+import {
+  resolveAgentMcpCopyRequest,
+  resolveAgentMcpCopyRequests,
+  scanAgentMcpConfigs as scanExternalAgentMcpConfigs,
+} from "./agent-mcp-import";
 import {
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+  MCP_CONNECTION_PROBE_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
   MCP_SKILLS_INDEX_MAX_PAGES,
   MCP_SKILLS_INDEX_TIMEOUT_MS,
@@ -252,9 +299,11 @@ const MAX_OPENED_URL_ELICITATIONS = 32;
 /** Sign-in links a `-32042` tool error may show the person, one at a time. */
 const MAX_REQUIRED_URL_ELICITATIONS = 3;
 const GATEWAY_OFF_ERROR =
-  "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins to use managed connections.";
+  "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins & MCPs to use managed connections.";
 
 type BridgeGrant = {
+  /** Only a registration issued by thread creation, until bound or revoked. */
+  pendingSelection?: true;
   connectionId: string;
   threadId?: string;
   /**
@@ -276,6 +325,7 @@ type UpstreamSessionHandlers = {
 };
 
 type UpstreamSession = {
+  activeOAuthRequests?: number;
   client: Client;
   transport: Transport;
 };
@@ -329,10 +379,6 @@ function cancelOnly(signal: AbortSignal | undefined): RequestOptions | undefined
   return signal ? { signal } : undefined;
 }
 
-type BridgeResponse =
-  | { ok: true; result: unknown }
-  | { ok: false; error: string; code?: number; data?: unknown };
-
 type ProfileOwnership =
   | { owned: true }
   | { owned: false; holder: RuntimeLeaseHolder };
@@ -368,7 +414,6 @@ type FetchLike = (
 ) => Promise<Response>;
 
 export type McpConnectionGatewayServiceOptions = {
-  sandboxer?: SandboxerConnection;
   /** Test seam: Boat's browser sign-in, which runs Boat's CLI. */
   boatSignIn?: BoatSignIn;
   boatTunnelRuntime?: BoatTunnelRuntime;
@@ -405,6 +450,10 @@ export type McpConnectionGatewayServiceOptions = {
   gatewayEnabled?: () => boolean;
   /** Secret environment values for local command connections. */
   stdioSecrets?: McpStdioSecretVault;
+  /** Secret HTTP headers and OAuth client secrets for remote HTTP connections. */
+  remoteSecrets?: McpRemoteSecretVault;
+  /** Server-side MCP icon cache (`serverInfo.icons` + safe favicon data URLs). */
+  serverIcons?: McpServerIconCache;
   /** Test seam: starts a local command's process. */
   stdioSpawn?: StdioSpawn;
   /**
@@ -416,21 +465,12 @@ export type McpConnectionGatewayServiceOptions = {
   stdioTestTimeoutMs?: number;
   /** Test seam: the `gh` executable, or undefined when none is installed. */
   findGh?: () => Promise<string | undefined>;
-  /** Test seam: `gh`'s github.com token. Null or a throw means signed out. */
-  readGhToken?: (command: string) => Promise<string | null>;
-  /**
-   * Records a sandbox a thread created through the built-in Sandboxer
-   * connection, so PwrAgent can release exactly that one when the thread's
-   * PRs close. Defaults to the profile state database.
-   */
-  recordCreatedSandbox?: (params: {
-    connectionId: string;
-    sandboxId: string;
-    name?: string;
-    backend?: string;
-    threadId: string;
-    now: number;
-  }) => void;
+  /** Test seam: `gh`'s token for `host` (default `github.com`). Null or a throw means signed out. */
+  readGhToken?: (command: string, host: string) => Promise<string | null>;
+  /** Test seam: how long a GitHub row's account answer is reused (default a minute). */
+  githubAccountTtlMs?: number;
+  /** Test seam: enterprise hosts discovered via `gh auth status --json hosts`. */
+  discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
 };
 
 /**
@@ -505,6 +545,7 @@ export function htmlResponse(
     connectionId?: string;
     displayName?: string;
     liveStatus?: boolean;
+    hasServerIcon?: boolean;
   } = {},
 ): string {
   const safeTitle = escapeHtml(title);
@@ -578,7 +619,9 @@ export function htmlResponse(
       <div class="line" aria-hidden="true"><span class="signal"></span></div>
       <div class="app">${brandedMark
         ? `<span class="app-icon"><img class="app-mark" src="/assets/${brandedMark}.png" alt=""></span>`
-        : `<span class="app-icon" aria-hidden="true">MCP</span>`}<span>${safeDisplayName}</span></div>
+        : options.hasServerIcon
+          ? `<span class="app-icon"><img class="app-mark" src="/assets/server-icon" alt=""></span>`
+          : `<span class="app-icon" aria-hidden="true">MCP</span>`}<span>${safeDisplayName}</span></div>
     </div>
     <div class="status"><span class="status-dot"></span><span id="status">${liveStatus ? "Finishing secure connection…" : "Connection stopped"}</span></div>
     <!-- Names the app that opened this window. The heading names PwrAgent
@@ -734,7 +777,9 @@ export class McpConnectionGatewayService {
    * restart has not handed anything over yet.
    */
   private readonly threadHandovers = new Map<string, number>();
+  private readonly browserSignIns = new WeakMap<McpOAuthSessionCoordinator, McpBrowserSignIn>();
   private readonly coordinators = new Map<string, McpOAuthSessionCoordinator>();
+  private readonly loadedOAuthClientSecrets = new Map<string, string>();
   /**
    * The authorization currently out in the browser, per connection.
    *
@@ -749,8 +794,18 @@ export class McpConnectionGatewayService {
    */
   private readonly pendingAuthorizations = new Map<string, {
     abandon: (reason: string) => void;
+    automatic: boolean;
+    startedAt: number;
+    authorizationUrl?: string;
+    redirectUrl?: string;
+    submitCallbackUrl?: (rawCallbackUrl: string) => void;
+    completion?: Promise<McpConnectionStatus>;
   }>();
+  private readonly observedToolNames = new Map<string, readonly string[]>();
   private readonly discoveryHealth = new Map<string, NonNullable<McpConnectionStatus["discovery"]>>();
+  // Removed from lookup immediately on automatic reauthorization. Calls
+  // already dispatched release the old transport when their replies arrive.
+  private readonly retiringSessions = new Map<string, Set<UpstreamSession>>();
   private readonly upstreamSessions = new Map<string, UpstreamSession>();
   /**
    * PwrSnap and PwrGit sessions, shared by every thread, per connection.
@@ -806,6 +861,10 @@ export class McpConnectionGatewayService {
   // Inventory eviction must discard stale Settings reads without changing
   // the schema/consent revisions of unrelated live thread sessions.
   private readonly toolInventoryCacheGenerations = new Map<string, number>();
+  // Settings' compare-for-change signal (`discovery.revision`). Moved only by
+  // a real change to what a connection reaches, never by a plain refresh, so
+  // a "Test connection" cannot make every window re-read in turn.
+  private readonly catalogRevisions = new Map<string, number>();
   private readonly sessionIdentities = new WeakMap<Client, string>();
   private readonly initializations = new WeakMap<Client, InitializeResult>();
   private readonly disconnectedStdioGrants = new Set<string>();
@@ -814,19 +873,38 @@ export class McpConnectionGatewayService {
   private brokerToken?: string;
   private nonOwnerHolder?: RuntimeLeaseHolder;
 
-  private readonly sandboxer: SandboxerConnection;
   private readonly boat: BoatConnection;
   private readonly boatSignIn: BoatSignIn;
   private readonly threadSandboxes: NonNullable<McpConnectionGatewayServiceOptions["threadSandboxes"]>;
   private readonly changeListeners = new Set<(event: McpConnectionsChangedEvent) => void>();
   private readonly stdioSecrets: McpStdioSecretVault;
+  private readonly remoteSecrets: McpRemoteSecretVault;
+  private readonly serverIcons: McpServerIconCache;
   private readonly stdioSpawn?: StdioSpawn;
   private readonly resolveStdioSearchEnv: () => Promise<NodeJS.ProcessEnv>;
   private readonly stdioTestTimeoutMs: number;
   private readonly findGh: () => Promise<string | undefined>;
-  private readonly readGhToken: (command: string) => Promise<string | null>;
+  private readonly readGhToken: (command: string, host: string) => Promise<string | null>;
+  private readonly discoverEnterpriseAccounts: () => Promise<GithubEnterpriseDiscovery>;
+  /** Short-lived in-flight-deduped cache for `gh auth status --json hosts`. */
+  private enterpriseDiscoveryCache: { result: GithubEnterpriseDiscovery; at: number } | undefined;
+  private enterpriseDiscoveryPending: Promise<GithubEnterpriseDiscovery> | undefined;
+  private enterpriseDiscoveryGen = 0;
   /** The account line each GitHub row shows. A connect never reads it. */
-  private readonly githubAccounts = new GithubMcpAccountStatusCache();
+  private readonly githubAccounts: GithubMcpAccountStatusCache;
+  /**
+   * Per GitHub row, for one account configuration (`key`): the account its
+   * tools and revision were last read under (`row`), and the one its thread
+   * sessions connect with (`sessions`). Closing the sessions clears
+   * `sessions`: the next ones connect with whatever account GitHub answers
+   * next. Only answers from GitHub land here: an unreachable one says
+   * nothing about the account.
+   */
+  private readonly githubSettledAccounts = new Map<string, {
+    key: string;
+    row: GithubMcpAccountCheck;
+    sessions?: GithubMcpAccountCheck;
+  }>();
   /** Live local command processes, per connection, on this machine. */
   private readonly stdioProcessCounts = new Map<string, number>();
   /** Settings tests in flight, so shutdown can stop them too. */
@@ -859,11 +937,8 @@ export class McpConnectionGatewayService {
   private threadRootsResolver?: (scope: ThreadRootsScope) => Promise<ThreadRootDirectory[]>;
   /** Links a native host opened, per session, so the server's completion can follow. */
   private readonly openedUrlElicitations = new WeakMap<Client, Map<string, string>>();
-  private readonly recordCreatedSandbox: NonNullable<McpConnectionGatewayServiceOptions["recordCreatedSandbox"]>;
 
   constructor(options: McpConnectionGatewayServiceOptions = {}) {
-    this.recordCreatedSandbox = options.recordCreatedSandbox
-      ?? recordCreatedSandbox;
     this.threadRootsResolver = options.resolveThreadRoots;
     this.readGatewaySelection = options.readGatewaySelection
       ?? (async (context) => desktopMcpConnectionSelectionStorage.readSelection(context));
@@ -871,9 +946,6 @@ export class McpConnectionGatewayService {
       options.bridgeEntryPath ?? resolveMainEntryPath("mcp-connection-bridge.js", __dirname);
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.openExternal = options.openExternal ?? ((url) => shell.openExternal(url));
-    this.sandboxer = options.sandboxer
-      ?? new SandboxerConnection(undefined, { openExternal: this.openExternal });
-    this.sandboxer.onStatusChanged(() => this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]));
     this.openPath = options.openPath ?? ((path) => shell.openPath(path));
     this.resolveInstallPaths =
       options.resolveInstallPaths ?? (() => defaultPwrSuiteInstallPaths("pwrsnap"));
@@ -907,6 +979,12 @@ export class McpConnectionGatewayService {
     this.stdioSecrets = options.stdioSecrets ?? new McpStdioSecretVault(
       hasStdioSecretStore(this.settings) ? { settings: this.settings } : {},
     );
+    this.remoteSecrets = options.remoteSecrets ?? new McpRemoteSecretVault(
+      hasRemoteSecretStore(this.settings) ? { settings: this.settings } : {},
+    );
+    this.serverIcons = options.serverIcons ?? new McpServerIconCache({
+      fetchFn: this.fetchFn,
+    });
     this.threadSandboxes = options.threadSandboxes ?? desktopThreadSandboxes;
     this.boat = new BoatConnection({
       secrets: this.stdioSecrets,
@@ -942,7 +1020,17 @@ export class McpConnectionGatewayService {
       });
       return discovery.selectedCommand ?? undefined;
     });
-    this.readGhToken = options.readGhToken ?? (async (command) => await readGithubDotComAuthToken(command));
+    this.readGhToken = options.readGhToken ?? (async (command, host) =>
+      host === GITHUB_MCP_PUBLIC_HOST
+        ? await readGithubDotComAuthToken(command)
+        : await readEnterpriseGithubToken(command, host, undefined));
+    this.githubAccounts = new GithubMcpAccountStatusCache(options.githubAccountTtlMs);
+    this.discoverEnterpriseAccounts = options.discoverEnterpriseAccounts
+      ?? (options.findGh
+        ? (async () => ({ state: (await this.findGh()) ? "ready" : "missing", servers: [] }))
+        : (async () => await discoverGithubEnterpriseAccounts(
+            getDesktopSettingsService().resolveGhCommandPreference(),
+          )));
   }
 
   async readStatus(): Promise<PwrSnapConnectionStatus> {
@@ -1017,8 +1105,8 @@ export class McpConnectionGatewayService {
 
   /**
    * Hear when a connection's status may have changed through this instance:
-   * a mutation it made (or forwarded to the owner broker), or a Sandboxer
-   * CLI answer that differs from the last. See `McpConnectionsChangedEvent`.
+   * a mutation it made (or forwarded to the owner broker). See
+   * `McpConnectionsChangedEvent`.
    */
   onConnectionsChanged(
     listener: (event: McpConnectionsChangedEvent) => void,
@@ -1045,8 +1133,26 @@ export class McpConnectionGatewayService {
     }
   }
 
+  /** Local discovery observations only. Inspection must not acquire the broker lease or probe a provider. */
+  peekConnectionDiscovery(
+    matches: (connection: McpConnectionRecord) => boolean,
+    supports: (toolNames: readonly string[]) => boolean,
+  ): "missing" | "untested" | "unsupported" | "ready" | "failed" {
+    const states = this.registry.list().filter(matches).map(({ id }) => {
+      const state = this.discoveryHealth.get(id)?.state ?? "untested";
+      if (state !== "ready") return state;
+      const inventory = this.observedToolNames.get(id);
+      if (!inventory) return "untested";
+      return supports(inventory) ? "ready" : "unsupported";
+    });
+    if (!states.length || !this.gatewayEnabled()) return "missing";
+    if (states.includes("ready")) return "ready";
+    if (states.includes("untested")) return "untested";
+    return states.includes("unsupported") ? "unsupported" : "failed";
+  }
+
   async listConnections(
-    options: { cachedLocalStatus?: boolean; sandboxerStatusMaxAgeMs?: number } = {},
+    options: { cachedLocalStatus?: boolean } = {},
   ): Promise<McpConnectionStatus[]> {
     const ownership = await this.ensureOwnerBroker();
     if (!ownership.owned) {
@@ -1061,7 +1167,6 @@ export class McpConnectionGatewayService {
         await this.connectionStatus(
           connection,
           options.cachedLocalStatus,
-          options.sandboxerStatusMaxAgeMs,
         ),
       ),
     );
@@ -1089,7 +1194,11 @@ export class McpConnectionGatewayService {
       if (github.account === "token" && !token) {
         throw new McpStdioLaunchError("invalid", "Paste a personal access token.");
       }
-      const connection = this.registry.createGithub({ displayName: request.displayName, github });
+      const connection = this.registry.createGithub({
+        displayName: request.displayName,
+        github,
+        ...newThreadDefault(request),
+      });
       if (token) {
         try {
           await this.stdioSecrets.write(connection.id, { [GITHUB_MCP_TOKEN_ENV]: token });
@@ -1107,7 +1216,11 @@ export class McpConnectionGatewayService {
         throw new Error("Add either a remote URL or a local command, not both.");
       }
       const { launch, secretValues } = await this.prepareStdioLaunch(request.stdio);
-      const connection = this.registry.createStdio({ displayName: request.displayName, launch });
+      const connection = this.registry.createStdio({
+        displayName: request.displayName,
+        launch,
+        ...newThreadDefault(request),
+      });
       try {
         await this.stdioSecrets.write(connection.id, secretValues);
       } catch (error) {
@@ -1122,12 +1235,54 @@ export class McpConnectionGatewayService {
     }
     const ipcBearerToken = request.ipcBearerToken === undefined ? undefined : normalizeMcpIpcBearerToken(request.ipcBearerToken);
     if (ipcBearerToken !== undefined && !isMcpIpcUrl(request.serverUrl)) throw new Error("Session bearer tokens require a local IPC URL.");
+    const ipc = isMcpIpcUrl(request.serverUrl);
+    if (ipc && (request.headers?.length || request.oauthClient)) {
+      throw new Error("Local IPC connections do not support HTTP headers or OAuth clients.");
+    }
+    const preparedHeaders = !ipc ? prepareRemoteHttpHeaders(request.headers) : undefined;
+    const preparedOAuth = !ipc && request.oauthClient
+      ? prepareRemoteOAuthClient(request.oauthClient)
+      : undefined;
+    const hasAuthHeader = Boolean(
+      preparedHeaders?.headers.some((entry) =>
+        entry.secret || /^(?:authorization|x-api-key|api-key|apikey|x-auth-token)$/i.test(entry.name)),
+    );
+    const authMode: "oauth" | "none" = ipc
+      ? "none"
+      : request.authMode !== undefined
+        ? request.authMode
+        : preparedOAuth
+          ? "oauth"
+          : hasAuthHeader
+            ? "none"
+            : "oauth";
+    if (authMode !== "oauth" && preparedOAuth) {
+      throw new Error("Custom OAuth client settings apply only to OAuth connections.");
+    }
     const connection = this.registry.create({
       displayName: request.displayName,
       serverUrl: request.serverUrl,
+      authMode,
+      ...newThreadDefault(request),
+      ...(preparedHeaders?.headers.length ? { headers: preparedHeaders.headers } : {}),
+      ...(preparedOAuth ? { oauthClient: preparedOAuth.config } : {}),
     });
     try {
-      if (ipcBearerToken) await this.credentialVault.write(connection.id, { resourceUrl: connection.serverUrl, ipcBearerToken });
+      if (ipcBearerToken) {
+        await this.credentialVault.write(connection.id, { resourceUrl: connection.serverUrl, ipcBearerToken });
+      }
+      const hasRemoteSecrets = Boolean(
+        preparedOAuth?.clientSecret
+        || (preparedHeaders && Object.keys(preparedHeaders.secretValues).length > 0),
+      );
+      if (hasRemoteSecrets) {
+        await this.remoteSecrets.write(connection.id, {
+          ...(preparedHeaders && Object.keys(preparedHeaders.secretValues).length > 0
+            ? { headers: preparedHeaders.secretValues }
+            : {}),
+          ...(preparedOAuth?.clientSecret ? { oauthClientSecret: preparedOAuth.clientSecret } : {}),
+        });
+      }
     } catch (error) {
       this.registry.remove(connection.id);
       throw error;
@@ -1240,12 +1395,32 @@ export class McpConnectionGatewayService {
         request,
       );
     }
-    const [{ check }, localCommand] = await Promise.all([
-      checkGithubMcpAccount("gh_cli", this.githubTokenSources(), this.fetchFn),
+    const host = githubMcpHost({ host: request.host });
+    const [accountResult, localCommand, enterpriseDiscovery] = await Promise.all([
+      request.discoverOnly
+        ? Promise.resolve(undefined)
+        : checkGithubMcpAccount("gh_cli", this.githubTokenSources(), this.fetchFn, { host }),
       this.resolveGithubLocalCommand(typeof request.command === "string" ? request.command : undefined)
         .catch(() => undefined),
+      this.readEnterpriseDiscovery(request.refreshDiscovery === true),
     ]);
-    return { cli: check, ...(localCommand ? { localCommand } : {}) };
+    const enterpriseHosts: GithubMcpDiscoveredEnterpriseHost[] = enterpriseDiscovery.servers
+      .filter((server) => server.host !== GITHUB_MCP_PUBLIC_HOST && (server.activeLogin || server.accounts.length > 0))
+      .map((server) => {
+        const deployment = githubMcpDeployment(server.host);
+        return {
+          host: server.host,
+          deployment: deployment === "tenant" ? "tenant" : "server",
+          ...(server.activeLogin ? { login: server.activeLogin } : {}),
+          accounts: [...server.accounts],
+        };
+      });
+    return {
+      ...(accountResult ? { cli: accountResult.check } : {}),
+      ...(localCommand ? { localCommand } : {}),
+      enterpriseHosts,
+      discovery: enterpriseDiscovery.state,
+    };
   }
 
   /**
@@ -1271,33 +1446,43 @@ export class McpConnectionGatewayService {
       return { ok: false, problem: "invalid", message: "That connection is not a GitHub connection." };
     }
     const startedAt = Date.now();
+    const effectiveInput = existing && request.github && request.github.host === undefined && existing.github?.host
+      ? { ...request.github, host: existing.github.host }
+      : request.github;
     let prepared: { github: GithubMcpSettings; token?: string };
     try {
-      prepared = await this.prepareGithubSettings(request.github);
+      prepared = await this.prepareGithubSettings(effectiveInput);
     } catch (error) {
       const problem = error instanceof McpStdioLaunchError
         && (error.problem === "not_found" || error.problem === "not_executable") ? "not_found" : "invalid";
-      return { ok: false, problem, message: error instanceof Error ? error.message : String(error) };
+      const requestedHost = githubMcpHost(effectiveInput);
+      const message = problem === "not_found" && githubMcpDeployment(requestedHost) === "server"
+        ? "github-mcp-server isn't installed. Enterprise Server needs it on this computer: install it from GitHub's releases, or point Program at your copy."
+        : error instanceof Error ? error.message : String(error);
+      return { ok: false, problem, message };
     }
     const { github } = prepared;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
     const { check, token } = await checkGithubMcpAccount(
       github.account,
       this.githubTokenSources(existing?.id),
       this.fetchFn,
-      prepared.token ? { pastedToken: prepared.token } : {},
+      { ...(prepared.token ? { pastedToken: prepared.token } : {}), host },
     );
     // Only a test of what is stored describes the row; a pasted token is
     // not saved until Save.
-    if (existing && github.account === existing.github?.account && !prepared.token) {
-      this.githubAccounts.remember(existing.id, github.account, check);
+    if (existing && github.account === existing.github?.account && host === githubMcpHost(existing.github) && !prepared.token) {
+      this.githubAccounts.remember(existing.id, cacheKey, check);
     }
     if (!token || !githubMcpAccountUsable(check.state)) {
-      return { ok: false, problem: "account", message: describeGithubMcpAccount(check), account: check };
+      return { ok: false, problem: "account", message: describeGithubMcpAccount(check, host), account: check };
     }
+    const hostedUrl = githubMcpHostedUrl(host);
     const connection: McpConnectionRecord = {
       id: existing?.id ?? "",
-      displayName: existing?.displayName ?? "GitHub",
-      serverUrl: GITHUB_MCP_HOSTED_URL,
+      displayName: existing?.displayName ?? (host === GITHUB_MCP_PUBLIC_HOST ? "GitHub" : `GitHub · ${host}`),
+      serverUrl: hostedUrl ?? `github:${existing?.id || host}`,
       authMode: "none",
       kind: "github",
       github,
@@ -1331,10 +1516,11 @@ export class McpConnectionGatewayService {
       };
     } catch (error) {
       const failure = error instanceof McpStdioLaunchError ? error : undefined;
+      const classified = classifyGithubSessionFailure(error, github);
       return {
         ok: false,
-        problem: failure?.problem === "not_found" || failure?.problem === "not_executable" ? "not_found" : "failed",
-        message: githubSessionFailureMessage(error, github),
+        problem: classified.problem,
+        message: classified.message,
         account: check,
         ...(failure?.output ? { output: failure.output } : {}),
       };
@@ -1397,6 +1583,48 @@ export class McpConnectionGatewayService {
   }
 
   /**
+   * Read `gh auth status --json hosts` with a short TTL and in-flight
+   * deduplication so switching between host cards in Settings does not spawn
+   * a subprocess per selection. Transient failures are never cached.
+   */
+  private async readEnterpriseDiscovery(refresh = false): Promise<GithubEnterpriseDiscovery> {
+    const ttlMs = 30_000;
+    const now = Date.now();
+    if (!refresh && this.enterpriseDiscoveryCache) {
+      const elapsed = now - this.enterpriseDiscoveryCache.at;
+      if (elapsed >= 0 && elapsed < ttlMs) {
+        return this.enterpriseDiscoveryCache.result;
+      }
+    }
+    if (refresh) {
+      this.enterpriseDiscoveryGen += 1;
+      this.enterpriseDiscoveryCache = undefined;
+      this.enterpriseDiscoveryPending = undefined;
+    } else if (this.enterpriseDiscoveryPending) {
+      return await this.enterpriseDiscoveryPending;
+    }
+    const gen = this.enterpriseDiscoveryGen;
+    const pending = this.discoverEnterpriseAccounts()
+      .catch((): GithubEnterpriseDiscovery => ({
+        state: "unavailable",
+        servers: [],
+      }))
+      .then((result) => {
+        if (this.enterpriseDiscoveryGen === gen && result.state !== "unavailable") {
+          this.enterpriseDiscoveryCache = { result, at: Date.now() };
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.enterpriseDiscoveryPending === pending) {
+          this.enterpriseDiscoveryPending = undefined;
+        }
+      });
+    this.enterpriseDiscoveryPending = pending;
+    return await pending;
+  }
+
+  /**
    * Validate a submitted GitHub connection. The local server's program is
    * resolved now and stored as an absolute path, as a local command's is.
    */
@@ -1408,6 +1636,30 @@ export class McpConnectionGatewayService {
     }
     if (!isGithubMcpAccountSource(input.account) || !isGithubMcpServerLocation(input.server)) {
       throw new McpStdioLaunchError("invalid", "Choose an account and a server for GitHub.");
+    }
+    let host: string | undefined;
+    if (input.host !== undefined) {
+      const trimmed = typeof input.host === "string" ? input.host.trim() : "";
+      if (trimmed) {
+        const canonical = canonicalGithubMcpHost(trimmed);
+        if (!canonical || isReservedGithubMcpHost(canonical)) {
+          throw new McpStdioLaunchError("invalid", "Enter a valid GitHub hostname such as github.acme.com or acme.ghe.com.");
+        }
+        if (canonical !== GITHUB_MCP_PUBLIC_HOST) host = canonical;
+      }
+    }
+    const effectiveHost = host ?? GITHUB_MCP_PUBLIC_HOST;
+    if (input.account === "gh_cli" && githubMcpHostHasPort(effectiveHost)) {
+      throw new McpStdioLaunchError(
+        "invalid",
+        `GitHub CLI sign-in does not support hosts with a port (${effectiveHost}). Use a personal access token instead.`,
+      );
+    }
+    if (input.server === "hosted" && !githubMcpHostedUrl(effectiveHost)) {
+      throw new McpStdioLaunchError(
+        "invalid",
+        `GitHub hosts no MCP server for ${effectiveHost}. Run github-mcp-server on this computer instead.`,
+      );
     }
     const toolsets = normalizeGithubMcpToolsets(input.toolsets);
     // GitHub reads an empty list as its own defaults, so none is not "none".
@@ -1423,12 +1675,15 @@ export class McpConnectionGatewayService {
       : undefined;
     return {
       github: {
+        ...(host ? { host } : {}),
         account: input.account,
         server: input.server,
         ...(command ? { command } : {}),
         toolsets,
         readOnly: input.readOnly === true,
         skills: input.skills !== false,
+        ...(input.pullRequestArtifacts === true ? { pullRequestArtifacts: true } : {}),
+        ...(input.issueArtifacts === true ? { issueArtifacts: true } : {}),
       },
       ...(token ? { token } : {}),
     };
@@ -1500,7 +1755,14 @@ export class McpConnectionGatewayService {
       connectionLog.warn("login-shell environment unavailable for a local MCP command", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return process.env;
+      // The cached host env still carries the Network & Proxy settings (and
+      // loopback in NO_PROXY); raw process.env would hand a local server
+      // whatever proxy PwrAgent itself was started with.
+      try {
+        return getDesktopSettingsService().readHostSpawnEnvSnapshot();
+      } catch {
+        return process.env;
+      }
     }
   }
 
@@ -1516,6 +1778,7 @@ export class McpConnectionGatewayService {
       secretValues,
       processEnv: process.env,
       ...(searchEnv.PATH ? { loginShellPath: searchEnv.PATH } : {}),
+      proxyEnvironment: pickProxyEnvironment(searchEnv),
     });
     return new OwnedStdioClientTransport(resolved, this.stdioSpawn, {
       onSpawn: () => {
@@ -1674,14 +1937,18 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Whether PR-close cleanup is on for one connection's sandboxes. Each
-   * compute connection has its own switch; both default to on.
+   * Whether PwrAgent supports PR-close cleanup for one connection's sandboxes.
+   */
+  isSandboxCleanupSupported(connectionId: string): boolean {
+    return connectionId === BOAT_MCP_CONNECTION_ID;
+  }
+
+  /**
+   * Whether PR-close cleanup is on for one connection's sandboxes.
    */
   isSandboxCleanupOnPrCloseEnabled(connectionId: string): boolean {
-    const connection = this.registry.get(connectionId);
-    return connectionId === BOAT_MCP_CONNECTION_ID
-      ? connection?.boatCleanupOnPrClose !== false
-      : this.isSandboxerCleanupOnPrCloseEnabled();
+    if (!this.isSandboxCleanupSupported(connectionId)) return false;
+    return this.registry.get(connectionId)?.boatCleanupOnPrClose !== false;
   }
 
   /**
@@ -1747,26 +2014,16 @@ export class McpConnectionGatewayService {
     };
   }
 
-  /**
-   * Opens a Sandboxer page from this machine. Local mode uses the CLI
-   * dashboard handoff; hosted mode leaves sign-in to the browser.
-   */
-  async openSandboxerLink(target: SandboxerLinkTarget): Promise<OpenSandboxerLinkResponse> {
-    const connection = this.requireConnection(SANDBOXER_MCP_CONNECTION_ID);
-    if (connection.authMode === "oauth" && target === "dashboard") {
-      await this.openExternal("https://sandboxer.com/dashboard");
-      return { opened: true };
-    }
-    return await this.sandboxer.openLink(target);
-  }
-
-  async authorizeConnection(connectionId: string): Promise<McpConnectionStatus> {
+  async authorizeConnection(
+    connectionId: string,
+    options: { openBrowser?: boolean } = {},
+  ): Promise<McpConnectionStatus> {
     const ownership = await this.ensureOwnerBroker();
     if (!ownership.owned) {
       return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
         ownership.holder,
         "broker/authorize",
-        { connectionId },
+        { connectionId, ...(options.openBrowser === false ? { openBrowser: false } : {}) },
       ));
     }
     const connection = this.requireConnection(connectionId);
@@ -1776,11 +2033,35 @@ export class McpConnectionGatewayService {
     if (connection.kind === "stdio") {
       throw new Error(`${connection.displayName} is a local command. It has nothing to sign in to.`);
     }
+    if (connection.kind === "remote" && connection.authMode === "none") {
+      return this.announced(await this.connectionStatus(connection));
+    }
     if (connection.kind === "github") {
       // The sign-in lives in gh or in the stored token. Re-reading it is
-      // the one thing "authorize" can mean here.
+      // the one thing "authorize" can mean here; the read itself moves the
+      // row's revision when the account or its grant changed. A thread's
+      // open session connected with the account it was last reset for, so
+      // it closes when that one differs, as it does when a connection's
+      // headers or secrets change. Sessions an edit already closed connect
+      // with the account this read finds. With no earlier answer to compare,
+      // the change cannot be ruled out. An unreachable GitHub says nothing
+      // about the account, so it changes nothing.
+      const key = githubAccountCacheKey(connection.github!);
+      const before = this.githubSettledAccounts.get(connection.id);
+      const compared = before?.key === key;
       this.githubAccounts.forget(connection.id);
-      return this.announced(await this.connectionStatus(connection));
+      const status = await this.connectionStatus(connection);
+      const current = status.githubAccount;
+      const settled = this.githubSettledAccounts.get(connection.id);
+      if (!current || current.state === "unreachable" || !settled || settled.key !== key) {
+        return this.announced(status);
+      }
+      if (compared && settled.sessions && sameGithubMcpAccount(settled.sessions, current)) {
+        return this.announced(status);
+      }
+      // Closing also drops the tools and moves the revision.
+      await this.closeConnectionSessions(connection.id, false, current);
+      return this.announced({ ...status, discovery: this.discoveryStatus(connection.id) });
     }
     if (isPwrSuiteRelayKind(connection.kind)) {
       // The app approves each session in its own window, so there is nothing
@@ -1797,37 +2078,126 @@ export class McpConnectionGatewayService {
       await this.boat.readStatus(true);
       return this.announced(await this.connectionStatus(connection));
     }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      // The CLI may have logged into a different account since this process
-      // started. Only then retire servers holding the previous login and its
-      // catalog: Settings refreshes on window focus during setup, and closing
-      // a live `sbx mcp` drops the sandbox a thread was implicitly using.
-      const { accountChanged } = await this.sandboxer.refreshStatus();
-      if (accountChanged) {
-        await this.closeConnectionSessions(connectionId);
-        this.invalidateConnectionTools(connectionId);
-      }
-      return this.announced(await this.connectionStatus(connection));
+    return await this.authorizeRemote(connection, undefined, undefined, undefined, options.openBrowser !== false);
+  }
+
+  /**
+   * Complete an in-flight OAuth sign-in by pasting the browser's final
+   * callback URL (for remote/headless hosts or browsers on another device).
+   */
+  async submitAuthorizationCallback(
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ): Promise<McpConnectionStatus> {
+    const ownership = await this.ensureOwnerBroker();
+    if (!ownership.owned) {
+      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
+        ownership.holder,
+        "broker/submit-authorize-callback",
+        request,
+      ));
     }
+    const connection = this.requireConnection(request.connectionId);
+    const pending = this.pendingAuthorizations.get(connection.id);
+    if (!pending?.submitCallbackUrl || !pending.completion) {
+      throw new Error(`No sign-in is waiting for ${connection.displayName}. Start Authorize again.`);
+    }
+    pending.submitCallbackUrl(request.callbackUrl);
+    return await pending.completion;
+  }
+
+  private async authorizeRemote(
+    connection: McpConnectionRecord,
+    assertAllowed?: () => void,
+    silentWindow?: AbortSignal,
+    requireWaiter?: () => Promise<void>,
+    openBrowser = true,
+  ): Promise<McpConnectionStatus> {
+    const connectionId = connection.id;
+    assertAllowed?.();
+    const coordinator = await this.ensureCoordinatorFor(connection);
     // Restore the first attempt's state before its callback rejection runs.
-    this.coordinatorFor(connection).abandonAuthorization();
+    coordinator.abandonAuthorization();
     this.abandonPendingAuthorization(
       connectionId,
       `A newer ${connection.displayName} authorization replaced this one.`,
     );
-    await this.closeConnectionSessions(connectionId);
-    const authorizationState = randomBytes(24).toString("base64url");
-    const callback = await this.createOAuthCallback(
-      authorizationState,
-      connection.displayName,
-      connection.id,
-    );
-    this.pendingAuthorizations.set(connectionId, { abandon: callback.abandon });
+    const controller = new AbortController();
+    let callback: Awaited<ReturnType<typeof this.createOAuthCallback>> | undefined;
+    let resolveCompletion: ((status: McpConnectionStatus) => void) | undefined;
+    let rejectCompletion: ((error: unknown) => void) | undefined;
+    const completion = new Promise<McpConnectionStatus>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    completion.catch(() => {});
+    const pending: {
+      abandon: (reason: string) => void;
+      automatic: boolean;
+      startedAt: number;
+      authorizationUrl?: string;
+      redirectUrl?: string;
+      submitCallbackUrl?: (rawCallbackUrl: string) => void;
+      completion: Promise<McpConnectionStatus>;
+    } = {
+      automatic: Boolean(assertAllowed),
+      startedAt: Date.now(),
+      completion,
+      abandon: (reason: string) => {
+        controller.abort(new Error(reason));
+        callback?.abandon(reason);
+      },
+    };
+    this.pendingAuthorizations.set(connectionId, pending);
+    // Discovery can hang before the callback begins its own five-minute wait.
+    // A turn that already asked for help must not open a new tab later.
+    const stopBeforeRedirect = () => pending.abandon("Sign-in needs operator assistance.");
+    silentWindow?.addEventListener("abort", stopBeforeRedirect, { once: true });
+    if (silentWindow?.aborted) stopBeforeRedirect();
+    const check = (): void => {
+      controller.signal.throwIfAborted();
+      assertAllowed?.();
+    };
     try {
-      await this.coordinatorFor(connection).authorize({
+      await this.closeConnectionSessions(connectionId, Boolean(assertAllowed));
+      check();
+      const authorizationState = randomBytes(24).toString("base64url");
+      callback = await this.createOAuthCallback(
+        authorizationState,
+        connection.displayName,
+        connectionId,
+        this.serverIcons.peek(connection.serverUrl),
+      );
+      pending.redirectUrl = callback.url.href;
+      pending.submitCallbackUrl = callback.submitCallbackUrl;
+      if (controller.signal.aborted) callback.abandon("Sign-in was cancelled.");
+      check();
+      await coordinator.authorize({
         redirectUrl: callback.url,
+        assertAllowed: check,
+        signal: controller.signal,
         state: authorizationState,
-        onRedirect: async (url) => await this.openAuthorizationUrl(url),
+        onRedirect: async (url) => {
+          await requireWaiter?.();
+          check();
+          silentWindow?.throwIfAborted();
+          silentWindow?.removeEventListener("abort", stopBeforeRedirect);
+          pending.authorizationUrl = url.href;
+          this.announceChanged([connectionId]);
+          if (openBrowser) {
+            try {
+              await this.openAuthorizationUrl(url);
+            } catch (openError) {
+              // On headless/remote hosts where no local browser can open, keep
+              // the pending authorization alive so the operator can copy the
+              // link and paste back the callback URL.
+              if (assertAllowed) throw openError;
+              connectionLog.warn("Could not open local browser for MCP OAuth; paste-back remains available", {
+                connectionId,
+                error: openError instanceof Error ? openError.message : String(openError),
+              });
+            }
+          }
+        },
         waitForCode: callback.waitForCode,
       });
       // A different account can see a different set of tools.
@@ -1836,9 +2206,11 @@ export class McpConnectionGatewayService {
         "connected",
         `PwrAgent can now offer ${connection.displayName} to the agents and threads you choose.`,
       );
-      return this.announced(await this.connectionStatus(connection));
+      const result = this.announced(await this.connectionStatus(connection));
+      resolveCompletion?.(result);
+      return result;
     } catch (cause) {
-      callback.complete(
+      callback?.complete(
         "failed",
         cause instanceof Error
           ? cause.message
@@ -1847,12 +2219,14 @@ export class McpConnectionGatewayService {
       // Its sessions are already closed and its state moved; other windows
       // must hear it as they would a success.
       this.announceChanged([connectionId]);
+      rejectCompletion?.(cause);
       throw cause;
     } finally {
-      if (this.pendingAuthorizations.get(connectionId)?.abandon === callback.abandon) {
+      silentWindow?.removeEventListener("abort", stopBeforeRedirect);
+      if (this.pendingAuthorizations.get(connectionId) === pending) {
         this.pendingAuthorizations.delete(connectionId);
       }
-      await callback.close();
+      await callback?.close();
     }
   }
 
@@ -1876,7 +2250,7 @@ export class McpConnectionGatewayService {
       ));
     }
     const connection = this.requireConnection(connectionId);
-    if (connection.authMode === "local_cli" || connection.authMode === "none" || connection.authMode === "api_key") return this.announced(await this.connectionStatus(connection));
+    if (connection.authMode === "none" || connection.authMode === "api_key") return this.announced(await this.connectionStatus(connection));
     // Retire the attempt in the coordinator *before* ending its wait, so the
     // rejection that follows lands on a stale attempt and cannot report a
     // called-off authorization as `reauthorization_required`. Doing it the
@@ -1889,6 +2263,12 @@ export class McpConnectionGatewayService {
       `${connection.displayName} authorization was cancelled.`,
     );
     return this.announced(await this.connectionStatus(connection));
+  }
+
+  private cancelAutomaticSignIn(connectionId: string): void {
+    if (!this.pendingAuthorizations.get(connectionId)?.automatic) return;
+    this.coordinators.get(connectionId)?.abandonAuthorization();
+    this.abandonPendingAuthorization(connectionId, "Automatic sign-in was cancelled.");
   }
 
   private abandonPendingAuthorization(connectionId: string, reason: string): void {
@@ -1961,16 +2341,147 @@ export class McpConnectionGatewayService {
     if (request.stdio !== undefined) {
       throw new Error("A remote server has no command. Remove it and add a local command instead.");
     }
-    const { connection, serverUrlChanged } = this.registry.update({
+    const targetUrl = request.serverUrl ?? existing.serverUrl;
+    const targetIpc = isMcpIpcUrl(targetUrl);
+    if (targetIpc && (request.headers?.length || request.oauthClient)) {
+      throw new Error("Local IPC connections do not support HTTP headers or OAuth clients.");
+    }
+    // Never carry stored remote secrets (API-key headers or OAuth client secret)
+    // across an origin change.
+    const originChanged = !targetIpc && !hasSameRemoteOrigin(existing.serverUrl, targetUrl);
+    // Only tolerate a vault read failure when old secrets are being discarded
+    // anyway (origin change or switch to IPC); otherwise failing closed prevents
+    // an unrelated edit from silently overwriting stored secrets with `{}`.
+    const previousRemoteSecrets: McpRemoteConnectionSecrets = hasStoredRemoteSecrets(existing)
+      ? (targetIpc || originChanged
+          ? await this.remoteSecrets.read(existing.id).catch((): McpRemoteConnectionSecrets => ({ headers: {} }))
+          : await this.remoteSecrets.read(existing.id))
+      : { headers: {} };
+    const reusableRemoteSecrets: McpRemoteConnectionSecrets = originChanged
+      ? { headers: {} }
+      : previousRemoteSecrets;
+
+    const preparedHeaders = request.headers !== undefined
+      ? prepareRemoteHttpHeaders(request.headers, reusableRemoteSecrets.headers)
+      : undefined;
+    const preparedOAuth = request.oauthClient === null
+      ? null
+      : request.oauthClient !== undefined
+        ? prepareRemoteOAuthClient(request.oauthClient, reusableRemoteSecrets.oauthClientSecret)
+        : undefined;
+
+    const nextAuthMode: "oauth" | "none" = targetIpc
+      ? "none"
+      : request.authMode !== undefined
+        ? request.authMode
+        : existing.authMode === "none" && !isMcpIpcUrl(existing.serverUrl)
+          ? "none"
+          : "oauth";
+    const effectiveOAuthClient = preparedOAuth === null
+      ? undefined
+      : preparedOAuth !== undefined
+        ? preparedOAuth.config
+        : existing.oauthClient;
+    if (nextAuthMode !== "oauth" && effectiveOAuthClient && request.oauthClient !== null) {
+      if (request.oauthClient !== undefined) {
+        throw new Error("Custom OAuth client settings apply only to OAuth connections.");
+      }
+    }
+    const clearOAuthClientForNone = nextAuthMode !== "oauth" && existing.oauthClient !== undefined;
+    const droppedSecretHeadersOnOriginChange = originChanged
+      && preparedHeaders === undefined
+      && Boolean(existing.headers?.some((entry) => entry.secret));
+    const clearedOAuthClientSecretOnOriginChange = originChanged
+      && preparedOAuth === undefined
+      && nextAuthMode === "oauth"
+      && existing.oauthClient?.hasClientSecret === true;
+
+    const nextRemoteSecrets = {
+      headers: targetIpc
+        ? {}
+        : preparedHeaders !== undefined
+          ? preparedHeaders.secretValues
+          : (reusableRemoteSecrets.headers ?? {}),
+      ...(!targetIpc && nextAuthMode === "oauth"
+        ? preparedOAuth === null
+          ? {}
+          : preparedOAuth !== undefined
+            ? (preparedOAuth.clientSecret ? { oauthClientSecret: preparedOAuth.clientSecret } : {})
+            : (reusableRemoteSecrets.oauthClientSecret
+              ? { oauthClientSecret: reusableRemoteSecrets.oauthClientSecret }
+              : {})
+        : {}),
+    };
+    const mustClearOldSecrets = hasStoredRemoteSecrets(existing) && (originChanged || targetIpc);
+    const remoteSecretsChanged = mustClearOldSecrets || !sameRemoteSecrets(previousRemoteSecrets, nextRemoteSecrets);
+
+    const {
+      connection,
+      serverUrlChanged,
+      authModeChanged,
+      headersChanged,
+      oauthClientChanged,
+    } = this.registry.update({
       connectionId: request.connectionId,
       displayName: request.displayName,
       serverUrl: request.serverUrl,
+      autoReauthorize: request.autoReauthorize,
+      ...(existing.kind === "remote" && !targetIpc && request.authMode !== undefined
+        ? { authMode: nextAuthMode }
+        : {}),
+      ...(preparedHeaders !== undefined
+        ? { headers: preparedHeaders.headers }
+        : targetIpc && existing.headers?.length
+          ? { headers: [] }
+          : droppedSecretHeadersOnOriginChange
+            ? { headers: (existing.headers ?? []).filter((entry) => !entry.secret) }
+            : {}),
+      ...(preparedOAuth === null || clearOAuthClientForNone || targetIpc
+        ? { oauthClient: null }
+        : preparedOAuth !== undefined
+          ? { oauthClient: preparedOAuth.config }
+          : clearedOAuthClientSecretOnOriginChange && existing.oauthClient
+            ? {
+                oauthClient: {
+                  clientId: existing.oauthClient.clientId,
+                  ...(existing.oauthClient.issuer ? { issuer: existing.oauthClient.issuer } : {}),
+                  ...(existing.oauthClient.tokenEndpoint
+                    ? { tokenEndpoint: existing.oauthClient.tokenEndpoint }
+                    : {}),
+                },
+              }
+            : {}),
     });
-    if (serverUrlChanged) {
+
+    if (remoteSecretsChanged) {
+      try {
+        await this.remoteSecrets.write(connection.id, nextRemoteSecrets);
+      } catch (error) {
+        this.registry.restore(existing);
+        throw error;
+      }
+    }
+
+    if (serverUrlChanged || authModeChanged || oauthClientChanged || !connection.autoReauthorize) {
+      this.cancelAutomaticSignIn(connection.id);
+    }
+    if (serverUrlChanged || authModeChanged || oauthClientChanged) {
       await this.closeConnectionSessions(request.connectionId);
-      if (existing.authMode === "oauth") await this.coordinatorFor(existing).disconnect();
-      else if (isMcpIpcUrl(existing.serverUrl)) await this.credentialVault.delete(existing.id);
+      if (existing.authMode === "oauth") {
+        await (await this.ensureCoordinatorFor(existing, { allowMissingClientSecret: true })).disconnect();
+      } else if (isMcpIpcUrl(existing.serverUrl)) {
+        await this.credentialVault.delete(existing.id);
+      }
       this.coordinators.delete(request.connectionId);
+      this.loadedOAuthClientSecrets.delete(request.connectionId);
+      this.invalidateConnectionTools(request.connectionId);
+      if (serverUrlChanged && !this.hasOtherConnectionAtUrl(existing.serverUrl, connection.id)) {
+        this.serverIcons.forget(existing.serverUrl);
+      }
+    } else if (headersChanged || remoteSecretsChanged) {
+      await this.closeConnectionSessions(request.connectionId);
+      this.coordinators.delete(request.connectionId);
+      this.loadedOAuthClientSecrets.delete(request.connectionId);
       this.invalidateConnectionTools(request.connectionId);
     }
     if (ipcBearerToken !== undefined) {
@@ -1996,7 +2507,24 @@ export class McpConnectionGatewayService {
     if (request.serverUrl !== undefined || request.stdio !== undefined) {
       throw new Error("A GitHub connection has no URL or command to edit. Change its account or server instead.");
     }
-    const prepared = request.github ? await this.prepareGithubSettings(request.github) : undefined;
+    const existingHost = githubMcpHost(existing.github);
+    let githubInput = request.github;
+    if (githubInput) {
+      if (githubInput.host !== undefined && githubInput.host.trim() !== "") {
+        const requestedHost = canonicalGithubMcpHost(githubInput.host);
+        if (!requestedHost || requestedHost !== existingHost) {
+          throw new McpStdioLaunchError(
+            "invalid",
+            "A connection keeps its host. To use another, add a new connection.",
+          );
+        }
+      }
+      githubInput = {
+        ...githubInput,
+        ...(existing.github?.host ? { host: existing.github.host } : {}),
+      };
+    }
+    const prepared = githubInput ? await this.prepareGithubSettings(githubInput) : undefined;
     const github = prepared?.github;
     if (github?.account === "token" && !prepared?.token) {
       // Switching to a token needs one; keeping a token account keeps its own.
@@ -2080,6 +2608,12 @@ export class McpConnectionGatewayService {
       await this.closeConnectionSessions(existing.id);
       this.discoveryHealth.delete(existing.id);
     }
+    if (launchChanged) {
+      const previousIconKey = mcpConnectionIconCacheKey(existing);
+      if (previousIconKey && !this.hasOtherConnectionAtIconKey(previousIconKey, connection.id)) {
+        this.serverIcons.forget(previousIconKey);
+      }
+    }
     return await this.connectionStatus(connection);
   }
 
@@ -2103,12 +2637,148 @@ export class McpConnectionGatewayService {
         request,
       );
     }
+    let probeHeaders: Record<string, string> | undefined;
+    if (request.headers && request.headers.length > 0) {
+      const existing = request.connectionId
+        ? this.registry.get(request.connectionId)
+        : undefined;
+      const canReuseExistingSecrets = existing?.kind === "remote"
+        && !isMcpIpcUrl(existing.serverUrl)
+        && hasStoredRemoteSecrets(existing)
+        && hasSameRemoteOrigin(existing.serverUrl, request.serverUrl);
+      const existingSecrets = canReuseExistingSecrets
+        ? (await this.remoteSecrets.read(existing.id).catch(() => ({ headers: {} }))).headers ?? {}
+        : {};
+      const prepared = prepareRemoteHttpHeaders(request.headers, existingSecrets);
+      probeHeaders = await resolveRemoteHttpHeaders(prepared.headers, prepared.secretValues);
+    }
     // Probe and authorization share transport rules, including support for
     // configured servers on private networks and custom loopback endpoints.
     return await probeMcpConnectionUrl(
       request.serverUrl,
       createMcpSafeFetch({ fetchFn: this.fetchFn }),
+      probeHeaders ? { headers: probeHeaders } : undefined,
     );
+  }
+
+  /**
+   * Resolve cached or freshly fetched icons for remote HTTP connections.
+   * Invoked on demand by Settings views so background status listing never
+   * makes unsolicited outbound network requests.
+   */
+  async resolveConnectionIcons(
+    request: ResolveMcpConnectionIconsRequest = {},
+  ): Promise<ResolveMcpConnectionIconsResponse> {
+    const ownership = await this.ensureOwnerBroker();
+    if (!ownership.owned) {
+      return await this.requestOwnerBroker<ResolveMcpConnectionIconsResponse>(
+        ownership.holder,
+        "broker/resolve-icons",
+        request,
+      );
+    }
+    const filter = request.connectionIds ? new Set(request.connectionIds) : undefined;
+    const targets = this.registry.list().filter((connection) =>
+      mcpConnectionIconCacheKey(connection) !== undefined
+      && (!filter || filter.has(connection.id)));
+
+    const icons: Record<string, string> = {};
+    const newlyResolvedIds: string[] = [];
+    const concurrency = 4;
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (cursor < targets.length) {
+        const connection = targets[cursor++]!;
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (!iconKey) continue;
+        const before = this.serverIcons.peek(iconKey);
+        const icon = connection.kind === "stdio"
+          ? await this.serverIcons.resolveLocalCommandIcon(
+              iconKey,
+              connection.stdio!.command,
+              connection.stdio!.args,
+            )
+          : isMcpIpcUrl(connection.serverUrl)
+            ? await this.serverIcons.resolveLocalIpcIcon(connection.serverUrl)
+            : await this.serverIcons.resolveFavicon(connection.serverUrl);
+        if (icon) {
+          icons[connection.id] = icon;
+          if (icon !== before) {
+            newlyResolvedIds.push(connection.id);
+          }
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()),
+    );
+    if (newlyResolvedIds.length > 0) {
+      this.announceChanged(newlyResolvedIds);
+    }
+    return { icons };
+  }
+
+  /**
+   * Read-only scan of standard external agent CLI MCP config files on this
+   * machine. Secret values are redacted before returning over IPC.
+   */
+  async scanAgentMcpConfigs(
+    request: ScanAgentMcpConfigsRequest = {},
+  ): Promise<ScanAgentMcpConfigsResponse> {
+    return await scanExternalAgentMcpConfigs({
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+  }
+
+  /**
+   * Copy a discovered external CLI MCP server into PwrAgent. Secret values are
+   * read strictly inside the main process and written directly into PwrAgent's
+   * encrypted vaults without modifying any external config file.
+   */
+  async copyAgentMcpConfig(
+    request: CopyAgentMcpConfigRequest,
+  ): Promise<McpConnectionStatus> {
+    const createRequest = await resolveAgentMcpCopyRequest(request.importId, {
+      displayName: request.displayName,
+      configPath: request.configPath,
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+    return await this.createConnection(createRequest);
+  }
+
+  /**
+   * Copy multiple discovered external CLI MCP servers in a single read-only
+   * config scan, preserving unique names and skipping duplicates across CLIs.
+   */
+  async copyAgentMcpConfigs(
+    request: CopyAgentMcpConfigsRequest,
+  ): Promise<CopyAgentMcpConfigsResponse> {
+    const resolved = await resolveAgentMcpCopyRequests(request.items, {
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+    const copied: CopyAgentMcpConfigsResponse["copied"] = [];
+    const failed: CopyAgentMcpConfigsResponse["failed"] = [];
+    for (const item of resolved) {
+      if (!item.ok) {
+        failed.push({ importId: item.importId, error: item.error });
+        continue;
+      }
+      try {
+        const connection = await this.createConnection(item.request);
+        copied.push({ importId: item.importId, connection });
+      } catch (error) {
+        failed.push({
+          importId: item.importId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { copied, failed };
   }
 
   /**
@@ -2143,14 +2813,14 @@ export class McpConnectionGatewayService {
         { connectionId },
       ));
     }
-    const connection = this.requireConnection(connectionId);
+    const existing = this.requireConnection(connectionId);
+    this.cancelAutomaticSignIn(connectionId);
+    const connection = existing.autoReauthorize
+      ? this.registry.update({ connectionId, autoReauthorize: false }).connection : existing;
     await this.closeConnectionSessions(connectionId);
     if (isMcpIpcUrl(connection.serverUrl)) {
       await this.credentialVault.delete(connection.id);
       this.invalidateConnectionTools(connectionId);
-      return this.announced(await this.connectionStatus(this.registry.setEnabled(connectionId, false)));
-    }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
       return this.announced(await this.connectionStatus(this.registry.setEnabled(connectionId, false)));
     }
     if (connection.kind === "boat") {
@@ -2166,7 +2836,12 @@ export class McpConnectionGatewayService {
     // copies is all a disconnect can mean. PwrSnap revokes the session its
     // relay held when the relay stops.
     if (runsLocalProcess(connection)) return this.announced(await this.connectionStatus(connection));
-    if (connection.authMode === "oauth") await this.coordinatorFor(connection).disconnect();
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+      if (connection.oauthClient?.hasClientSecret && !this.loadedOAuthClientSecrets.has(connection.id)) {
+        this.coordinators.delete(connection.id);
+      }
+    }
     this.invalidateConnectionTools(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
@@ -2192,7 +2867,9 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setEnabled(connectionId, enabled);
+    this.forgetAccessReport(connectionId);
     if (!enabled) {
+      this.cancelAutomaticSignIn(connectionId);
       await this.closeConnectionSessions(connectionId);
     }
     return this.announced(await this.connectionStatus(connection));
@@ -2227,28 +2904,6 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Choose whether PwrAgent cleans up the sandboxes a thread created once
-   * every PR attached to that thread has merged or closed.
-   *
-   * Nothing live changes. The flag is read when a thread's last open PR
-   * merges or closes, so the next such PR follows it.
-   */
-  async setSandboxerCleanupOnPrClose(
-    enabled: boolean,
-  ): Promise<McpConnectionStatus> {
-    const ownership = await this.ensureOwnerBroker();
-    if (!ownership.owned) {
-      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
-        ownership.holder,
-        "broker/set-sandboxer-cleanup-on-pr-close",
-        { enabled },
-      ));
-    }
-    const connection = this.registry.setSandboxerCleanupOnPrClose(enabled);
-    return this.announced(await this.connectionStatus(connection));
-  }
-
-  /**
    * Choose whether images in text pasted from Linear are fetched through a
    * Linear connection. Nothing live changes: the next paste reads it.
    */
@@ -2279,9 +2934,8 @@ export class McpConnectionGatewayService {
 
   /**
    * The Linear connections a paste may fetch images through, or `undefined`
-   * when the setting is off. Reads the local registry, like
-   * `isSandboxerCleanupOnPrCloseEnabled`: config.toml is profile-local.
-   * Signed-in state is checked when the session opens.
+   * when the setting is off. Reads the local registry: config.toml is
+   * profile-local. Signed-in state is checked when the session opens.
    */
   linearPasteConnectionIds(): string[] | undefined {
     // The setting also governs fetching a fresh signed link, which needs no
@@ -2290,41 +2944,6 @@ export class McpConnectionGatewayService {
     return this.registry.list()
       .filter((connection) => connection.linearPasteImages !== undefined && connection.enabled)
       .map((connection) => connection.id);
-  }
-
-  async setSandboxerTransport(transport: SandboxerTransport): Promise<McpConnectionStatus> {
-    if (!isSandboxerTransport(transport)) throw new Error("Choose a Sandboxer transport.");
-    const ownership = await this.ensureOwnerBroker();
-    if (!ownership.owned) {
-      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
-        ownership.holder, "broker/set-sandboxer-transport", { transport },
-      ));
-    }
-    const previous = this.requireConnection(SANDBOXER_MCP_CONNECTION_ID);
-    if ((previous.authMode === "oauth" ? "hosted" : "local_cli") === transport) {
-      return this.announced(await this.connectionStatus(previous));
-    }
-    this.coordinators.get(previous.id)?.abandonAuthorization();
-    this.abandonPendingAuthorization(previous.id, "Sandboxer connection method changed.");
-    await this.closeConnectionSessions(previous.id);
-    // Keep endpoint-bound credentials for a later explicit switch back.
-    this.coordinators.delete(previous.id);
-    this.invalidateConnectionTools(previous.id);
-    const connection = this.registry.setSandboxerTransport(transport);
-    return this.announced(await this.connectionStatus(connection));
-  }
-
-  /**
-   * Whether Sandboxer cleanup on PR close is on.
-   *
-   * Reads the local registry rather than asking the owner broker: config.toml
-   * is profile-local, so every instance on the profile reads the same value.
-   */
-  isSandboxerCleanupOnPrCloseEnabled(): boolean {
-    return (
-      this.registry.get(SANDBOXER_MCP_CONNECTION_ID)?.sandboxerCleanupOnPrClose
-      !== false
-    );
   }
 
   /**
@@ -2347,6 +2966,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setToolApproval(connectionId, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -2370,6 +2990,7 @@ export class McpConnectionGatewayService {
     }
     this.requireConnection(connectionId);
     const connection = this.registry.setProjectToolApproval(connectionId, repository, toolApproval);
+    this.forgetAccessReport(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
 
@@ -2402,13 +3023,14 @@ export class McpConnectionGatewayService {
     }
     if (!this.gatewayEnabled()) throw new Error(GATEWAY_OFF_ERROR);
     const connection = this.requireConnection(request.connectionId);
-    if (request.refresh) this.invalidateConnectionTools(connection.id);
+    const readAccess = request.readAccess === true;
+    if (request.refresh || readAccess) this.invalidateConnectionTools(connection.id, { revise: false });
     const cached = this.toolInventories.get(connection.id);
     if (cached) return cached;
     const pending = this.toolInventoryReads.get(connection.id);
     if (pending) return await pending;
     const generation = this.toolInventoryCacheGenerations.get(connection.id) ?? 0;
-    const read = this.readConnectionTools(connection, generation).finally(() => {
+    const read = this.readConnectionTools(connection, generation, readAccess).finally(() => {
       if (this.toolInventoryReads.get(connection.id) === read) {
         this.toolInventoryReads.delete(connection.id);
       }
@@ -2417,17 +3039,40 @@ export class McpConnectionGatewayService {
     return await read;
   }
 
-  private invalidateConnectionTools(connectionId: string): void {
+  private invalidateConnectionTools(connectionId: string, options: { revise?: boolean } = {}): void {
     this.evictConnectionToolInventory(connectionId);
     this.toolInventoryGenerations.set(
       connectionId,
       (this.toolInventoryGenerations.get(connectionId) ?? 0) + 1,
     );
+    if (options.revise !== false) {
+      this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
+    }
+  }
+
+  /**
+   * Whether Settings may read the access report unasked depends on the
+   * switch and on Tool approval, so a change to either drops a report read
+   * under the old settings. The tools and health stay: nothing about the
+   * server changed.
+   */
+  private forgetAccessReport(connectionId: string): void {
+    if (!this.toolInventories.get(connectionId)?.access && !this.toolInventoryReads.has(connectionId)) return;
+    this.toolInventories.delete(connectionId);
+    this.toolInventoryReads.delete(connectionId);
+    this.toolInventoryCacheGenerations.set(
+      connectionId,
+      (this.toolInventoryCacheGenerations.get(connectionId) ?? 0) + 1,
+    );
   }
 
   private evictConnectionToolInventory(connectionId: string): void {
     const health = this.discoveryHealth.get(connectionId);
-    if (health) this.discoveryHealth.set(connectionId, { ...health, state: "untested" });
+    if (health) {
+      const { authFailed: _authFailed, ...rest } = health;
+      this.discoveryHealth.set(connectionId, { ...rest, state: "untested" });
+    }
+    this.observedToolNames.delete(connectionId);
     this.toolInventories.delete(connectionId);
     this.toolInventoryReads.delete(connectionId);
     this.toolInventoryCacheGenerations.set(
@@ -2439,6 +3084,7 @@ export class McpConnectionGatewayService {
   private async readConnectionTools(
     connection: McpConnectionRecord,
     generation: number,
+    readAccess = false,
   ): Promise<ListMcpConnectionToolsResponse> {
     const discovery = new McpDiscovery(connection.id, Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS);
     let session: UpstreamSession | undefined;
@@ -2448,6 +3094,7 @@ export class McpConnectionGatewayService {
         discovery,
       }));
       const tools: string[] = [];
+      const definitions: Tool[] = [];
       const cursors = new Set<string>();
       let cursor: string | undefined;
       const listsTools = serverListsTools(session.client.getServerCapabilities?.());
@@ -2457,6 +3104,7 @@ export class McpConnectionGatewayService {
           { timeout: discovery.remaining(), signal: discovery.signal },
         ), page + 1);
         tools.push(...result.tools.map((tool) => tool.name));
+        definitions.push(...result.tools);
         cursor = result.nextCursor;
         if (!cursor) break;
         if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
@@ -2465,15 +3113,19 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
       const skillCount = await this.countMcpSkills(session.client, discovery);
+      const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
+      const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
       const inventory: ListMcpConnectionToolsResponse = {
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
         fetchedAt: Date.now(),
+        ...(serverName ? { serverName } : {}),
+        ...(access ? { access } : {}),
       };
       if ((this.toolInventoryCacheGenerations.get(connection.id) ?? 0) === generation) {
         this.toolInventories.set(connection.id, inventory);
-        this.recordDiscoverySuccess(connection.id);
+        this.recordDiscoverySuccess(connection.id, tools);
       }
       return inventory;
     } catch (error) {
@@ -2484,6 +3136,48 @@ export class McpConnectionGatewayService {
       if (session) await session.client.close().catch(async () => {
         await session!.transport.close().catch(() => undefined);
       });
+    }
+  }
+
+  /**
+   * What the signed-in account can reach, from the server's own read-only
+   * report, read in the same short-lived Settings session as its tools. A
+   * server without one has no `access`. A report that would ask first under
+   * any of this connection's Tool approval settings waits for the operator's
+   * "Check access" (`readAccess`); a failed read is reported, never replaced
+   * with an older answer.
+   */
+  private async readConnectionAccess(
+    connection: McpConnectionRecord,
+    client: Client,
+    tools: readonly Tool[],
+    listingDeadlineAt: number,
+    readAccess: boolean,
+  ): Promise<ListMcpConnectionToolsResponse["access"]> {
+    const tool = findMcpAccessReportTool(tools);
+    if (!tool) return undefined;
+    // The switch or Tool approval may have changed while the session opened
+    // and listed: judge the settings as they are now, at the call.
+    const current = this.registry.get(connection.id);
+    if (!readAccess && (!current || !mayReadMcpAccessUnasked(current, tool))) {
+      return { state: "needs_confirmation", source: tool.name };
+    }
+    try {
+      const result = await client.callTool(
+        { name: tool.name, arguments: {} },
+        undefined,
+        // Keep any unused listing time, but give the report at least one
+        // Settings probe window. The listing signal expires too early for that.
+        { timeout: Math.max(MCP_CONNECTION_PROBE_TIMEOUT_MS, listingDeadlineAt - Date.now()) },
+      );
+      return parseMcpAccessReport(tool.name, result);
+    } catch (error) {
+      connectionLog.warn("MCP access report failed", { connectionId: connection.id, error });
+      return {
+        state: "failed",
+        source: tool.name,
+        message: "The server did not answer the access check.",
+      };
     }
   }
 
@@ -2502,25 +3196,60 @@ export class McpConnectionGatewayService {
       throw new Error("Built-in MCP connections cannot be removed.");
     }
     const connection = this.requireConnection(connectionId);
+    this.cancelAutomaticSignIn(connectionId);
     await this.closeConnectionSessions(connectionId);
     if (connection.kind === "stdio" || connection.kind === "github") {
       this.invalidateConnectionTools(connectionId);
       this.discoveryHealth.delete(connectionId);
       this.githubAccounts.forget(connectionId);
+      this.githubSettledAccounts.delete(connectionId);
       // Secrets first: if storage refuses, the row stays and Remove can be
       // tried again, rather than leaving a token with no row to reach it.
       await this.stdioSecrets.delete(connectionId);
       const removed = this.registry.remove(connectionId);
+      const stdioIconKey = mcpConnectionIconCacheKey(connection);
+      if (stdioIconKey && !this.hasOtherConnectionAtIconKey(stdioIconKey, connectionId)) {
+        this.serverIcons.forget(stdioIconKey);
+      }
       this.announceChanged([connectionId]);
       return removed;
     }
-    if (isMcpIpcUrl(connection.serverUrl)) await this.credentialVault.delete(connection.id);
-    if (connection.authMode === "oauth") await this.coordinatorFor(connection).disconnect();
+    if (isMcpIpcUrl(connection.serverUrl)) {
+      await this.credentialVault.delete(connection.id);
+      if (!this.hasOtherConnectionAtIconKey(connection.serverUrl, connectionId)) {
+        this.serverIcons.forget(connection.serverUrl);
+      }
+    }
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+    }
+    if (connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
+      if (hasStoredRemoteSecrets(connection)) {
+        await this.remoteSecrets.delete(connectionId);
+      }
+      if (!this.hasOtherConnectionAtUrl(connection.serverUrl, connectionId)) {
+        this.serverIcons.forget(connection.serverUrl);
+      }
+    }
     this.coordinators.delete(connectionId);
+    this.loadedOAuthClientSecrets.delete(connectionId);
     this.invalidateConnectionTools(connectionId);
     const removed = this.registry.remove(connectionId);
     this.announceChanged([connectionId]);
     return removed;
+  }
+
+  private hasOtherConnectionAtUrl(serverUrl: string, excludeConnectionId: string): boolean {
+    return this.registry.list().some((entry) =>
+      entry.id !== excludeConnectionId
+      && entry.kind === "remote"
+      && entry.serverUrl === serverUrl);
+  }
+
+  private hasOtherConnectionAtIconKey(iconKey: string, excludeConnectionId: string): boolean {
+    return this.registry.list().some((entry) =>
+      entry.id !== excludeConnectionId
+      && mcpConnectionIconCacheKey(entry) === iconKey);
   }
 
   async registerBridge(
@@ -2529,8 +3258,9 @@ export class McpConnectionGatewayService {
     signal?: AbortSignal,
     /** The backend of a bare thread id, so its roots can be read. */
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration> {
-    const registration = await this.registerBridgeScope(connectionId, threadId, signal, backend);
+    const registration = await this.registerBridgeScope(connectionId, threadId, signal, backend, pendingSelection);
     this.noteRootThread(threadId, backend);
     return registration;
   }
@@ -2540,6 +3270,8 @@ export class McpConnectionGatewayService {
     threadId: string | undefined,
     signal: AbortSignal | undefined,
     backend: AppServerBackendKind | undefined,
+    pendingSelection?: true,
+    isolated?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     signal?.throwIfAborted();
     const ownership = await this.ensureOwnerBroker();
@@ -2551,6 +3283,8 @@ export class McpConnectionGatewayService {
         threadId,
         signal,
         backend,
+        pendingSelection,
+        isolated,
       );
     }
     // Availability is checked before credentials: a connection withheld by
@@ -2559,15 +3293,9 @@ export class McpConnectionGatewayService {
     // the wrong control.
     const connection = this.requireAvailableConnection(connectionId);
     const status = await this.connectionStatus(connection);
-    const configured = status.configured;
     signal?.throwIfAborted();
-    if (!configured) {
-      throw new Error(
-        connection.authMode === "local_cli" || connection.kind === "boat" || runsLocalProcess(connection) ? status.detail
-          : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
-      );
-    }
-    const registrationKey = threadId
+    assertConnectionReadyForBridge(connection, status);
+    const registrationKey = threadId && !isolated
       ? `${connectionId}:${threadId}`
       : undefined;
     const existing = registrationKey
@@ -2586,7 +3314,11 @@ export class McpConnectionGatewayService {
       return this.registrationHandle(started.token, started.server, registrationKey, backend);
     }
     const token = randomBytes(32).toString("base64url");
-    this.grants.set(token, { connectionId, threadId, ...(backend ? { backend } : {}) });
+    this.grants.set(token, {
+      connectionId, threadId,
+      ...(backend ? { backend } : {}),
+      ...(pendingSelection && !threadId && backend ? { pendingSelection } : {}),
+    });
     const socketPath = this.bridgeSocketPath;
     if (!socketPath) {
       this.grants.delete(token);
@@ -2619,14 +3351,18 @@ export class McpConnectionGatewayService {
     /** A list also reads the server's skills, and answers as a `McpGatewayCatalog`. */
     skills?: boolean;
     contextOnToolListError?: boolean;
+    /** A call's preapproval list shares its cancellation and interactive timeout. */
+    preparingCall?: true;
     signal: AbortSignal;
     deadlineAt?: number;
     /** Shows the upstream server's forms for a call to the thread's operator. */
     elicit?: ElicitationRoute;
+    /** Only owner-generated sign-in prompts can be routed during discovery. */
+    onSignInRequired?: ElicitationRoute;
     /** `elicit` can also show the upstream server's links. */
     elicitUrl?: boolean;
     /** Called for each progress report from the upstream server during a call. */
-    onProgress?: () => void;
+    onProgress?: (progress: Progress) => void;
   }): Promise<McpGatewayTool[] | McpGatewayCatalog | CallToolResult | Record<string, unknown>> {
     params.signal.throwIfAborted();
     const discovery = new McpDiscovery(params.connectionId, params.deadlineAt ?? Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS, params.signal);
@@ -2640,14 +3376,15 @@ export class McpConnectionGatewayService {
       // The owner still needs the discovery deadline for catalog validation.
       // A call's socket must also cover execution after that validation ends.
       const call = params.operation === "gateway/tools/call";
+      const preparingCall = params.operation === "gateway/tools/list" && params.preparingCall;
       return await rpc.request(
         params.operation,
         call ? params.invocation : params.contextRequest ?? (params.skills ? {
           skills: true, ...(params.contextOnToolListError ? { contextOnToolListError: true } : {}),
-        } : undefined),
+        } : preparingCall ? { preparingCall: true } : undefined),
         params.signal, discovery.deadlineAt, discovery.id,
-        call ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
-        call ? params.elicit : undefined,
+        call || preparingCall ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
+        call ? params.elicit : params.onSignInRequired,
         call ? params.onProgress : undefined,
         call && params.elicit && params.elicitUrl ? { urlElicitation: true } : undefined,
       ) as McpGatewayTool[] | McpGatewayCatalog | CallToolResult | Record<string, unknown>;
@@ -2668,6 +3405,7 @@ export class McpConnectionGatewayService {
       bindThread: (threadId) => {
         const grant = this.grants.get(token);
         if (!grant) return;
+        delete grant.pendingSelection;
         grant.threadId = threadId;
         currentRegistrationKey = `${grant.connectionId}:${threadId}`;
         this.threadRegistrations.set(
@@ -2695,6 +3433,7 @@ export class McpConnectionGatewayService {
   }
 
   private async closeOnce(): Promise<void> {
+    for (const id of this.pendingAuthorizations.keys()) this.abandonPendingAuthorization(id, "Gateway closed.");
     // The kernel listener may already exist while startup is awaiting chmod
     // or publish. Join startup before taking the listener for cleanup.
     await this.bridgeStart?.catch(() => undefined);
@@ -2712,7 +3451,7 @@ export class McpConnectionGatewayService {
       await transport.close().catch(() => undefined)));
     this.stdioTestTransports.clear();
     await Promise.all([
-      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys()])].map(async (token) =>
+      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys(), ...this.retiringSessions.keys()])].map(async (token) =>
         await this.closeUpstreamSession(token),
       ),
       ...[...this.relayPools.keys()].map(async (connectionId) => await this.closeRelayPool(connectionId)),
@@ -2926,6 +3665,8 @@ export class McpConnectionGatewayService {
     threadId?: string,
     signal?: AbortSignal,
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
+    isolated?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     let record: McpConnectionBrokerRecord;
     let result: { token: string };
@@ -2934,7 +3675,13 @@ export class McpConnectionGatewayService {
       result = await this.requestBrokerRecord<{ token: string }>(
         record,
         "broker/register",
-        { connectionId, threadId, ...(backend ? { backend } : {}) },
+        {
+          connectionId,
+          threadId,
+          ...(pendingSelection ? { pendingSelection } : {}),
+          ...(backend ? { backend } : {}),
+          ...(isolated ? { isolated } : {}),
+        },
         signal,
       );
     } catch (error) {
@@ -3004,9 +3751,11 @@ export class McpConnectionGatewayService {
     expectedState: string,
     displayName: string,
     connectionId: string,
+    iconDataUrl?: string,
   ): Promise<{
     url: URL;
     waitForCode: () => Promise<string>;
+    submitCallbackUrl: (rawCallbackUrl: string) => void;
     complete: (state: "connected" | "failed", detail: string) => void;
     abandon: (reason: string) => void;
     close: () => Promise<void>;
@@ -3017,6 +3766,8 @@ export class McpConnectionGatewayService {
       resolveRequest = resolve;
       rejectRequest = reject;
     });
+    const decodedServerIcon = iconDataUrl ? decodeDataUrlImage(iconDataUrl) : undefined;
+    const hasServerIcon = decodedServerIcon !== undefined;
     /*
      * `abandon` can reject this before `waitForCode` is ever awaited -- a
      * cancel during OAuth discovery, or a retry that replaces an attempt
@@ -3044,6 +3795,16 @@ export class McpConnectionGatewayService {
           "content-type": "application/json; charset=utf-8",
         });
         response.end(JSON.stringify(callbackState));
+        return;
+      }
+      if (requestUrl.pathname === "/assets/server-icon" && decodedServerIcon) {
+        response.writeHead(200, {
+          "cache-control": "no-store",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "content-type": decodedServerIcon.mime,
+          "x-content-type-options": "nosniff",
+        });
+        response.end(decodedServerIcon.bytes);
         return;
       }
       const markName = requestUrl.pathname.startsWith("/assets/")
@@ -3081,7 +3842,7 @@ export class McpConnectionGatewayService {
           htmlResponse(
             `${displayName} connection rejected`,
             "The authorization state did not match.",
-            { connectionId, displayName },
+            { connectionId, displayName, hasServerIcon },
           ),
         );
         rejectRequest?.(new Error(`${displayName} authorization state did not match.`));
@@ -3096,6 +3857,7 @@ export class McpConnectionGatewayService {
         response.end(htmlResponse(`${displayName} connection declined`, detail, {
           connectionId,
           displayName,
+          hasServerIcon,
         }));
         rejectRequest?.(new Error(detail));
         return;
@@ -3105,7 +3867,7 @@ export class McpConnectionGatewayService {
         htmlResponse(
           `Connecting PwrAgent to ${displayName}`,
           `${displayName} approved the request. PwrAgent is finishing the secure connection.`,
-          { connectionId, displayName, liveStatus: true },
+          { connectionId, displayName, liveStatus: true, hasServerIcon },
         ),
       );
       resolveRequest?.(requestUrl);
@@ -3122,8 +3884,9 @@ export class McpConnectionGatewayService {
       server.close();
       throw new Error(`Could not start the ${displayName} OAuth callback.`);
     }
+    const callbackUrl = new URL(`http://127.0.0.1:${address.port}/oauth/callback`);
     return {
-      url: new URL(`http://127.0.0.1:${address.port}/oauth/callback`),
+      url: callbackUrl,
       waitForCode: async () => {
         const timeout = setTimeout(() => {
           rejectRequest?.(new Error(`${displayName} authorization timed out.`));
@@ -3138,6 +3901,27 @@ export class McpConnectionGatewayService {
         } finally {
           clearTimeout(timeout);
         }
+      },
+      submitCallbackUrl: (rawCallbackUrl: string) => {
+        const parsed = parsePastedOAuthCallbackUrl(
+          rawCallbackUrl,
+          callbackUrl,
+          expectedState,
+          displayName,
+        );
+        if (!parsed.ok) {
+          // A declined provider response terminates this attempt; a copy-paste
+          // typo throws back to the caller while leaving the attempt alive.
+          if (parsed.declined) {
+            callbackState = { state: "failed", detail: parsed.message };
+            rejectRequest?.(new Error(parsed.message));
+          }
+          throw new Error(parsed.message);
+        }
+        const synthetic = new URL(callbackUrl.href);
+        synthetic.searchParams.set("code", parsed.code);
+        synthetic.searchParams.set("state", expectedState);
+        resolveRequest?.(synthetic);
       },
       complete: (state, detail) => {
         callbackState = { state, detail };
@@ -3225,7 +4009,7 @@ export class McpConnectionGatewayService {
     const connection = this.requireConnection(connectionId);
     if (!connection.enabled) {
       throw new Error(
-        `${connection.displayName} is not available to threads. Turn it on in Settings → Plugins.`,
+        `${connection.displayName} is not available to threads. Turn it on in Settings → Plugins & MCPs.`,
       );
     }
     return connection;
@@ -3251,22 +4035,76 @@ export class McpConnectionGatewayService {
     await this.openExternal(url.href);
   }
 
+  private async ensureCoordinatorFor(
+    connection: McpConnectionRecord,
+    options?: { allowMissingClientSecret?: boolean },
+  ): Promise<McpOAuthSessionCoordinator> {
+    if (connection.authMode !== "oauth") throw new Error("This connection does not use OAuth.");
+    if (
+      !this.coordinators.has(connection.id)
+      && connection.oauthClient?.hasClientSecret
+      && !this.loadedOAuthClientSecrets.has(connection.id)
+    ) {
+      if (options?.allowMissingClientSecret) {
+        const stored = await this.remoteSecrets.read(connection.id).catch(() => undefined);
+        if (stored?.oauthClientSecret) {
+          this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
+        }
+      } else {
+        const stored = await this.remoteSecrets.read(connection.id);
+        if (!stored.oauthClientSecret) {
+          throw new Error(
+            "Stored OAuth client secret is unavailable. Edit the connection and enter it again.",
+          );
+        }
+        this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
+      }
+    }
+    return this.coordinatorFor(connection);
+  }
+
   private coordinatorFor(
     connection: McpConnectionRecord,
   ): McpOAuthSessionCoordinator {
-    if (connection.authMode !== "oauth") throw new Error("This connection uses the local CLI login, not OAuth.");
+    if (connection.authMode !== "oauth") throw new Error("This connection does not use OAuth.");
     let coordinator = this.coordinators.get(connection.id);
     if (!coordinator) {
       const serverUrl = new URL(connection.serverUrl);
+      const oauthClientSecret = this.loadedOAuthClientSecrets.get(connection.id);
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom headers are
+      // never copied across cross-origin GET/HEAD redirects.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
+            const stored = hasStoredRemoteSecrets(connection)
+              ? await this.remoteSecrets.read(connection.id)
+              : { headers: {} };
+            return await resolveRemoteHttpHeaders(connection.headers, stored.headers ?? {}, {
+              skipAuthorization: true,
+            });
+          })
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
       coordinator = new McpOAuthSessionCoordinator({
         connectionId: connection.id,
         serverUrl,
-        ...(connection.kind === "sandboxer" ? { scope: "sandboxer" } : {}),
+        ...(connection.oauthClient
+          ? {
+              oauthClient: {
+                clientId: connection.oauthClient.clientId,
+                ...(oauthClientSecret ? { clientSecret: oauthClientSecret } : {}),
+                ...(connection.oauthClient.issuer ? { issuer: connection.oauthClient.issuer } : {}),
+                ...(connection.oauthClient.tokenEndpoint
+                  ? { tokenEndpoint: connection.oauthClient.tokenEndpoint }
+                  : {}),
+              },
+            }
+          : {}),
         vault: this.credentialVault,
-        fetchFn: createMcpSafeFetch({
-          fetchFn: this.fetchFn,
-          connectionId: connection.id,
-        }),
+        fetchFn,
         onStateChange: (state) => {
           connectionLog.info("MCP connection state changed", {
             connectionId: connection.id,
@@ -3279,55 +4117,50 @@ export class McpConnectionGatewayService {
     return coordinator;
   }
 
-  private recordDiscoverySuccess(connectionId: string): void {
+  private recordDiscoverySuccess(connectionId: string, names: readonly string[] | undefined): void {
+    if (names) this.observedToolNames.set(connectionId, names);
+    const previous = this.discoveryHealth.get(connectionId);
+    const { authFailed: _authFailed, ...rest } = previous ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "ready", lastSuccessAt: Date.now(),
+      ...rest, state: "ready", lastSuccessAt: Date.now(),
     });
   }
 
   private recordDiscoveryFailure(connectionId: string, error: unknown): void {
     if (!isMcpDiscoveryError(error)) return;
-    const data = error.data as { kind?: string };
+    const data = error.data as { kind?: string; status?: number };
     if (data.kind === "cancelled") return;
+    const authFailed = data.kind === "authorization"
+      || data.status === 401
+      || isMcpAuthFailureMessage(error.message);
+    const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connectionId) ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "failed",
+      ...rest,
+      state: "failed",
+      ...(authFailed ? { authFailed: true } : {}),
       lastFailure: { at: Date.now(), message: error.message },
     });
+  }
+
+  private discoveryStatus(connectionId: string): NonNullable<McpConnectionStatus["discovery"]> {
+    const health = this.discoveryHealth.get(connectionId) ?? { state: "untested" as const };
+    return { ...health, revision: this.catalogRevisions.get(connectionId) ?? 0 };
   }
 
   private async connectionStatus(
     connection: McpConnectionRecord,
     cachedLocalStatus = false,
-    sandboxerStatusMaxAgeMs?: number,
   ): Promise<McpConnectionStatus> {
     if (isMcpIpcUrl(connection.serverUrl)) {
+      const iconDataUrl = this.serverIcons.peek(connection.serverUrl);
       return {
         ...connection, configured: true, state: "ready",
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
-      };
-    }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      // New-thread defaults have a two-second total budget. Refresh enabled
-      // compute in the background without delaying unrelated defaults. A cold
-      // cache skips only Sandboxer until a probe has established its login.
-      if (cachedLocalStatus && connection.enabled) {
-        void this.sandboxer.readStatus();
-      }
-      const status = cachedLocalStatus
-        ? this.sandboxer.cachedStatus()
-        : await this.sandboxer.readStatus(
-          sandboxerStatusMaxAgeMs === undefined
-            ? false
-            : { maxAgeMs: sandboxerStatusMaxAgeMs },
-        );
-      return {
-        ...connection,
-        ...status,
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        ...(iconDataUrl ? { iconDataUrl } : {}),
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "boat") {
-      // As for Sandboxer: a defaults read never waits on Boat's API.
+      // A defaults read never waits on Boat's API.
       if (cachedLocalStatus && connection.enabled) void this.boat.readStatus().catch(() => undefined);
       const status = cachedLocalStatus ? this.boat.cachedStatus() : await this.boat.readStatus();
       const boatSignIn = this.boatSignIn.progress();
@@ -3342,7 +4175,7 @@ export class McpConnectionGatewayService {
         ...status,
         ...(boatCliAvailable === undefined ? {} : { boatCliAvailable }),
         ...(boatSignIn ? { boatSignIn } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
     if (connection.kind === "stdio") return await this.stdioConnectionStatus(connection);
@@ -3358,17 +4191,57 @@ export class McpConnectionGatewayService {
         state: "ready",
         ...(relay ? {} : { detail: pwrSuiteUpdateDetail(connection.kind) }),
         ...(running > 0 ? { localProcesses: running } : {}),
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+        discovery: this.discoveryStatus(connection.id),
       };
     }
-    const coordinator = this.coordinatorFor(connection);
+    const iconDataUrl = connection.kind === "remote"
+      ? this.serverIcons.peek(connection.serverUrl)
+      : undefined;
+    if (connection.kind === "remote" && connection.authMode === "none") {
+      const secretHeaders = (connection.headers ?? []).filter((entry) => entry.secret);
+      let detail: string | undefined;
+      if (secretHeaders.length > 0) {
+        try {
+          const stored = await this.remoteSecrets.read(connection.id);
+          const storedHeaders = stored.headers ?? {};
+          const missing = secretHeaders.find((entry) =>
+            !Object.entries(storedHeaders).some(
+              ([key, val]) => key.toLowerCase() === entry.name.toLowerCase() && val.length > 0,
+            ));
+          if (missing) {
+            detail = `PwrAgent could not read the stored value of ${missing.name}. Edit this connection and enter it again.`;
+          }
+        } catch {
+          detail = "PwrAgent could not read this server's stored secrets. Edit this connection and enter them again.";
+        }
+      }
+      return {
+        ...connection,
+        configured: detail === undefined,
+        state: "ready",
+        ...(detail ? { detail } : {}),
+        ...(iconDataUrl ? { iconDataUrl } : {}),
+        discovery: this.discoveryStatus(connection.id),
+      };
+    }
+    const coordinator = await this.ensureCoordinatorFor(connection);
     const configured = await coordinator.configured();
+    const pending = this.pendingAuthorizations.get(connection.id);
+    const pendingAuthorization = pending && !pending.automatic && pending.authorizationUrl && pending.redirectUrl
+      ? {
+          authorizationUrl: pending.authorizationUrl,
+          redirectUrl: pending.redirectUrl,
+          startedAt: pending.startedAt,
+        }
+      : undefined;
     return {
       ...connection,
       configured,
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
       state: configured ? coordinator.state : "disconnected",
       ...(coordinator.detail ? { detail: coordinator.detail } : {}),
+      ...(iconDataUrl ? { iconDataUrl } : {}),
+      ...(pendingAuthorization ? { pendingAuthorization } : {}),
     };
   }
 
@@ -3380,20 +4253,22 @@ export class McpConnectionGatewayService {
    *
    * New-thread defaults read with `cachedOnly` under a two-second budget. A
    * cold cache then reads in the background and reports the connection as
-   * usable meanwhile, as Sandboxer's cold cache does; the background read
-   * announces what it found.
+   * usable meanwhile; the background read announces what it found.
    */
   private async githubConnectionStatus(
     connection: McpConnectionRecord,
     cachedOnly = false,
   ): Promise<McpConnectionStatus> {
     const github = connection.github!;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
     const read = async (): Promise<GithubMcpAccountCheck> => (await checkGithubMcpAccount(
       github.account,
       this.githubTokenSources(connection.id),
       this.fetchFn,
+      { host },
     )).check;
-    let account = this.githubAccounts.cached(connection.id, github.account);
+    let account = this.githubAccounts.cached(connection.id, cacheKey);
     // A failure is what the operator is fixing, in gh or by pasting a token,
     // so a full read asks again rather than serving it for a minute: a cached
     // "signed out" would keep bridge registration refusing after the fix.
@@ -3401,23 +4276,71 @@ export class McpConnectionGatewayService {
       this.githubAccounts.forget(connection.id);
       account = undefined;
     }
+    // A read that a newer answer overtook, such as a Reauthorize's, shows
+    // its caller what it found but must not settle the row back to it.
+    const version = this.githubAccounts.version(connection.id);
     if (!account && cachedOnly) {
-      void this.githubAccounts.read(connection.id, github.account, read)
+      void this.githubAccounts.read(connection.id, cacheKey, read)
         .then(() => this.announceChanged([connection.id]), () => undefined);
     } else if (!account) {
-      account = await this.githubAccounts.read(connection.id, github.account, read);
+      account = await this.githubAccounts.read(connection.id, cacheKey, read);
     }
-    const configured = account ? githubMcpAccountUsable(account.state) : true;
+    if (account && this.githubAccounts.version(connection.id) === version) {
+      this.settleGithubAccount(connection.id, cacheKey, account);
+    }
+    let githubSetupProblem: "server_missing" | "needs_local_server" | undefined;
+    let setupDetail: string | undefined;
+    if (github.server === "hosted" && !githubMcpHostedUrl(host)) {
+      githubSetupProblem = "needs_local_server";
+      setupDetail = `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`;
+    } else if (github.server === "local") {
+      const command = github.command?.trim();
+      const commandReady = command
+        ? await resolveStdioExecutable(command, process.env).then(() => true, () => false)
+        : false;
+      if (!commandReady) {
+        githubSetupProblem = "server_missing";
+        setupDetail = githubMcpDeployment(host) === "server"
+          ? "github-mcp-server isn't installed on this computer. Enterprise Server needs it. Install it, or Edit to point at your copy."
+          : "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy.";
+      }
+    }
+    const accountConfigured = account ? githubMcpAccountUsable(account.state) : true;
+    const configured = !githubSetupProblem && accountConfigured;
+    const detail = setupDetail ?? (account && !accountConfigured ? describeGithubMcpAccount(account, host) : undefined);
     const running = this.stdioProcessCounts.get(connection.id) ?? 0;
     return {
       ...connection,
       configured,
       state: "ready",
       ...(account ? { githubAccount: account } : {}),
-      ...(account && !configured ? { detail: describeGithubMcpAccount(account) } : {}),
+      ...(githubSetupProblem ? { githubSetupProblem } : {}),
+      ...(detail ? { detail } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
+  }
+
+  /**
+   * Record the account a GitHub row shows. When it differs from the one the
+   * row's tools were read under, those tools are stale whichever read
+   * noticed: a Settings list, a test or a reauthorization. The new revision
+   * tells every window to read the row again. Thread sessions are left to
+   * Reauthorize, which closes them; a background read must not end a turn's
+   * session.
+   */
+  private settleGithubAccount(connectionId: string, key: string, account: GithubMcpAccountCheck): void {
+    if (account.state === "unreachable") return;
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (!settled || settled.key !== key) {
+      this.githubSettledAccounts.set(connectionId, { key, row: account, sessions: account });
+      return;
+    }
+    settled.sessions ??= account;
+    if (sameGithubMcpAccount(settled.row, account)) return;
+    settled.row = account;
+    this.evictConnectionToolInventory(connectionId);
+    this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
   }
 
   /**
@@ -3426,16 +4349,19 @@ export class McpConnectionGatewayService {
    * a thread sees instead of tools until it is fixed.
    */
   private async readGithubConnectToken(connection: McpConnectionRecord): Promise<string> {
-    const source = connection.github!.account;
-    const read = await readGithubMcpToken(source, this.githubTokenSources(connection.id));
+    const github = connection.github!;
+    const source = github.account;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
+    const read = await readGithubMcpToken(source, this.githubTokenSources(connection.id), undefined, host);
     if (read.ok) return read.token;
     const check: GithubMcpAccountCheck = { source, state: read.state };
-    if (this.githubAccounts.cached(connection.id, source)?.state !== read.state) {
-      this.githubAccounts.remember(connection.id, source, check);
+    if (this.githubAccounts.cached(connection.id, cacheKey)?.state !== read.state) {
+      this.githubAccounts.remember(connection.id, cacheKey, check);
       this.announceChanged([connection.id]);
     }
     // PwrAgent's own sentence, so discovery passes it to the thread intact.
-    throw new McpStdioLaunchError("secret_unavailable", `${connection.displayName}: ${describeGithubMcpAccount(check)}`);
+    throw new McpStdioLaunchError("secret_unavailable", `${connection.displayName}: ${describeGithubMcpAccount(check, host)}`);
   }
 
   /**
@@ -3458,13 +4384,16 @@ export class McpConnectionGatewayService {
       }
     }
     const running = this.stdioProcessCounts.get(connection.id) ?? 0;
+    const iconKey = mcpConnectionIconCacheKey(connection);
+    const iconDataUrl = iconKey ? this.serverIcons.peek(iconKey) : undefined;
     return {
       ...connection,
       configured: detail === undefined,
       state: "ready",
       ...(detail ? { detail } : {}),
+      ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
-      discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      discovery: this.discoveryStatus(connection.id),
     };
   }
 
@@ -3480,7 +4409,7 @@ export class McpConnectionGatewayService {
       return await this.acquireRelaySession(token, grant, connection, connection.kind, discovery, request);
     }
     const existing = this.upstreamSessions.get(token);
-    if (existing) return { client: existing.client };
+    if (existing) return this.holdUpstreamSession(token, connection, existing);
     if (this.disconnectedStdioGrants.has(token)) throw new Error(ENDED_LOCAL_SESSION_ERROR);
     let pending = this.upstreamStarts.get(token);
     if (!pending) {
@@ -3505,15 +4434,17 @@ export class McpConnectionGatewayService {
     }
     const start = pending;
     start.waiters += 1;
-    connectionLog.info("MCP initialization waiter joined", {
+    connectionLog.debug("MCP initialization waiter joined", {
       connectionId: grant.connectionId, discoveryId: discovery.id, startDiscoveryId: start.discoveryId,
     });
     try {
       const client = await discovery.phase("initialize", async () => await waitForMcp(start.promise, discovery.signal));
       // A live session is not an ended one. A session that closed already
       // has marked the grant again, and is no longer registered here.
-      if (this.upstreamSessions.get(token)?.client === client) this.disconnectedStdioGrants.delete(token);
-      return { client };
+      const session = this.upstreamSessions.get(token);
+      if (session?.client !== client) throw new Error("The MCP session changed during initialization.");
+      this.disconnectedStdioGrants.delete(token);
+      return this.holdUpstreamSession(token, connection, session);
     } finally {
       start.waiters -= 1;
       if (start.waiters === 0 && this.upstreamStarts.get(token) === start) {
@@ -3684,7 +4615,18 @@ export class McpConnectionGatewayService {
     }
   }
 
-  private installDiscoveryNotifications(client: Client, connection: McpConnectionRecord): void {
+  /**
+   * `threadSession` says whether a tools/list_changed notice moves the
+   * catalog revision every Settings window follows. A notice on a session
+   * Settings opened to list the tools only retires that read: the server may
+   * send one to whoever lists, and moving the revision for it would have
+   * each window read again after every test or failed read.
+   */
+  private installDiscoveryNotifications(
+    client: Client,
+    connection: McpConnectionRecord,
+    threadSession: boolean,
+  ): void {
     const forward = (notification: Notification): void => {
       const caps = client.getServerCapabilities();
       const method = notification.method;
@@ -3693,7 +4635,9 @@ export class McpConnectionGatewayService {
         : method === "notifications/resources/list_changed" ? caps?.resources?.listChanged
         : caps?.resources?.subscribe;
       if (!supported) return;
-      if (method === "notifications/tools/list_changed") this.invalidateConnectionTools(connection.id);
+      if (method === "notifications/tools/list_changed") {
+        this.invalidateConnectionTools(connection.id, { revise: threadSession });
+      }
       const pool = this.relayPools.get(connection.id)?.pool;
       if (pool?.has(client)) {
         // Every session announces the same app's changes, and requests that
@@ -3819,31 +4763,59 @@ export class McpConnectionGatewayService {
     }
     // Build the client before the transport, so a failed SDK load cannot
     // leave an opened transport behind.
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     if (isMcpIpcUrl(connection.serverUrl)) {
       const credential = await this.credentialVault.read(connection.id, connection.serverUrl);
       transport = await createMcpIpcTransport(connection.serverUrl, { bearerToken: credential?.ipcBearerToken });
-    } else if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      const status = await this.sandboxer.readStatus();
-      if (!status.configured) throw new Error(status.detail);
-      transport = await this.sandboxer.createTransport();
     } else if (connection.kind === "boat") {
       const status = await this.boat.readStatus();
       if (!status.configured) throw new Error(status.detail);
       transport = await this.boat.createTransport(options.boatScope ?? this.boatSessionScope(undefined));
     } else if (connection.kind === "github") {
+      const host = githubMcpHost(connection.github!);
+      const hostedUrl = githubMcpHostedUrl(host);
+      if (!hostedUrl) {
+        throw new McpStdioLaunchError(
+          "invalid",
+          `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        );
+      }
       const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
-      transport = new StreamableHTTPClientTransport(new URL(GITHUB_MCP_HOSTED_URL), {
+      transport = new StreamableHTTPClientTransport(new URL(hostedUrl), {
         fetch: githubMcpHostedFetch(
           createMcpSafeFetch({ fetchFn: this.fetchFn, ...(connection.id ? { connectionId: connection.id } : {}) }),
           githubToken!,
           connection.github!,
         ),
       });
+    } else if (connection.kind === "remote" && connection.authMode === "none") {
+      const serverUrl = new URL(connection.serverUrl);
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom secret
+      // headers are evaluated per hop and never sent after a cross-origin redirect.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
+            const stored = hasStoredRemoteSecrets(connection)
+              ? await this.remoteSecrets.read(connection.id)
+              : { headers: {} };
+            return await resolveRemoteHttpHeaders(connection.headers, stored.headers ?? {});
+          })
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
+      const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
+      transport = new StreamableHTTPClientTransport(serverUrl, { fetch: fetchFn });
     } else {
-      const coordinator = this.coordinatorFor(connection);
+      const coordinator = await this.ensureCoordinatorFor(connection);
       if (!(await coordinator.configured())) {
-        throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins.`);
+        throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`);
       }
       const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
       transport = new StreamableHTTPClientTransport(
@@ -3860,7 +4832,18 @@ export class McpConnectionGatewayService {
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
-      if (observed.initialization) this.initializations.set(client, observed.initialization);
+      if (observed.initialization) {
+        this.initializations.set(client, observed.initialization);
+        const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
+        if (advertisedIcon && connection.kind === "remote") {
+          const previousIcon = this.serverIcons.peek(connection.serverUrl);
+          void this.serverIcons.rememberAdvertisedIcon(connection.serverUrl, advertisedIcon).then((resolved) => {
+            if (resolved && resolved !== previousIcon) {
+              this.announceChanged([connection.id]);
+            }
+          }).catch(() => undefined);
+        }
+      }
       options.discovery.remaining();
     } catch (error) {
       await transport.close().catch(() => undefined);
@@ -3870,8 +4853,9 @@ export class McpConnectionGatewayService {
       if (connection.kind === "github" && connection.id && options.recordFailure !== false
         && isStreamableHttpError(error) && error.code === 401) {
         const source = connection.github!.account;
-        if (this.githubAccounts.cached(connection.id, source)?.state !== "rejected") {
-          this.githubAccounts.remember(connection.id, source, { source, state: "rejected" });
+        const cacheKey = githubAccountCacheKey(connection.github!);
+        if (this.githubAccounts.cached(connection.id, cacheKey)?.state !== "rejected") {
+          this.githubAccounts.remember(connection.id, cacheKey, { source, state: "rejected" });
           this.announceChanged([connection.id]);
         }
       }
@@ -3908,7 +4892,12 @@ export class McpConnectionGatewayService {
   ): Promise<UpstreamSession> {
     if (!launch) throw new Error(`${connection.displayName} has no command to run.`);
     let transport: OwnedStdioClientTransport | undefined;
-    const client = await this.createUpstreamClient(connection, options.clientName, options.handlers);
+    const client = await this.createUpstreamClient(
+      connection,
+      options.clientName,
+      options.handlers,
+      options.threadSession === true,
+    );
     const abort = (): void => { void transport?.close().catch(() => undefined); };
     options.discovery.signal.addEventListener("abort", abort, { once: true });
     try {
@@ -3920,7 +4909,7 @@ export class McpConnectionGatewayService {
         } catch {
           throw new McpStdioLaunchError(
             "secret_unavailable",
-            `PwrAgent could not read ${connection.displayName}'s stored secrets. Edit it in Settings → Plugins and enter them again.`,
+            `PwrAgent could not read ${connection.displayName}'s stored secrets. Edit it in Settings → Plugins & MCPs and enter them again.`,
           );
         }
       }
@@ -3938,7 +4927,19 @@ export class McpConnectionGatewayService {
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
-      if (observed.initialization) this.initializations.set(client, observed.initialization);
+      if (observed.initialization) {
+        this.initializations.set(client, observed.initialization);
+        const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (advertisedIcon && iconKey) {
+          const previousIcon = this.serverIcons.peek(iconKey);
+          void this.serverIcons.rememberAdvertisedIcon(iconKey, advertisedIcon).then((resolved) => {
+            if (resolved && resolved !== previousIcon) {
+              this.announceChanged([connection.id]);
+            }
+          }).catch(() => undefined);
+        }
+      }
       options.discovery.remaining();
       return { client, transport };
     } catch (error) {
@@ -3956,9 +4957,13 @@ export class McpConnectionGatewayService {
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
       if (options.recordFailure === false || !connection.id) throw failure;
+      const authFailed = isMcpAuthFailureMessage(failure.message)
+        || isMcpAuthFailureMessage(failure.output);
+      const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connection.id) ?? {};
       this.discoveryHealth.set(connection.id, {
-        ...this.discoveryHealth.get(connection.id),
+        ...rest,
         state: "failed",
+        ...(authFailed ? { authFailed: true } : {}),
         lastFailure: {
           at: Date.now(),
           message: failure.message,
@@ -3983,6 +4988,7 @@ export class McpConnectionGatewayService {
     connection: McpConnectionRecord,
     clientName: string,
     handlers: UpstreamSessionHandlers = {},
+    threadSession = false,
   ): Promise<Client> {
     const [{ Client }, { ElicitationCompleteNotificationSchema, ListRootsRequestSchema }, VerbatimElicitRequestSchema] = await Promise.all([
       mcpClient.load(), mcpTypes.load(), verbatimElicitRequestSchema.load(),
@@ -3992,7 +4998,7 @@ export class McpConnectionGatewayService {
       ...(handlers.onListRoots ? { roots: { listChanged: true } } : {}),
     };
     const client = new Client({ name: clientName, version: "1.0.0" }, { capabilities });
-    this.installDiscoveryNotifications(client, connection);
+    this.installDiscoveryNotifications(client, connection, threadSession);
     const { onElicit, onListRoots, onElicitationComplete } = handlers;
     if (onElicit) {
       client.setRequestHandler(VerbatimElicitRequestSchema, async (request, extra) =>
@@ -4427,6 +5433,7 @@ export class McpConnectionGatewayService {
     token: string,
     resetDisconnected = true,
     connectionId = this.grants.get(token)?.connectionId,
+    preserveBridge = false,
   ): Promise<void> {
     if (resetDisconnected) this.disconnectedStdioGrants.delete(token);
     if (connectionId !== undefined && this.relayPools.has(connectionId)) {
@@ -4441,8 +5448,35 @@ export class McpConnectionGatewayService {
     const session = this.upstreamSessions.get(token);
     this.upstreamSessions.delete(token);
     this.pwrSnapMediaLinks.forget(token);
+    if (!preserveBridge) {
+      const draining = this.retiringSessions.get(token);
+      this.retiringSessions.delete(token);
+      if (session || draining?.size) this.sendBridgeEvent(token, { method: "connection/closed" });
+      if (draining) await Promise.all([...draining].map((old) => this.closeSessionTransport(old)));
+    }
     if (!session) return;
-    this.sendBridgeEvent(token, { method: "connection/closed" });
+    if (preserveBridge && session.activeOAuthRequests) {
+      const draining = this.retiringSessions.get(token) ?? new Set<UpstreamSession>();
+      draining.add(session);
+      this.retiringSessions.set(token, draining);
+      return;
+    }
+    await this.closeSessionTransport(session);
+  }
+
+  private holdUpstreamSession(token: string, connection: McpConnectionRecord, session: UpstreamSession) {
+    if (connection.authMode !== "oauth") return { client: session.client };
+    session.activeOAuthRequests = (session.activeOAuthRequests ?? 0) + 1;
+    return { client: session.client, release: () => {
+      if (session.activeOAuthRequests) session.activeOAuthRequests -= 1;
+      const draining = this.retiringSessions.get(token);
+      if (session.activeOAuthRequests || !draining?.delete(session)) return;
+      if (!draining.size) this.retiringSessions.delete(token);
+      void this.closeSessionTransport(session);
+    } };
+  }
+
+  private async closeSessionTransport(session: UpstreamSession): Promise<void> {
     await session.client.close().catch(async () => {
       await session.transport.close().catch(() => undefined);
     });
@@ -4458,24 +5492,36 @@ export class McpConnectionGatewayService {
    * Turning the gateway off has to end those too, not only forbid new ones.
    */
   async closeAllUpstreamSessions(): Promise<void> {
+    for (const id of this.pendingAuthorizations.keys()) this.cancelAutomaticSignIn(id);
     for (const connectionId of new Set([...this.grants.values()].map((grant) => grant.connectionId))) {
       this.invalidateConnectionTools(connectionId);
     }
     await Promise.all([
-      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys()])].map(
+      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys(), ...this.retiringSessions.keys()])].map(
         async (token) => await this.closeUpstreamSession(token),
       ),
       ...[...this.relayPools.keys()].map(async (connectionId) => await this.closeRelayPool(connectionId)),
     ]);
   }
 
-  private async closeConnectionSessions(connectionId: string): Promise<void> {
+  /**
+   * `githubSessions` is the GitHub account the next sessions connect with,
+   * when the caller just read it; otherwise the next answer from GitHub
+   * records it.
+   */
+  private async closeConnectionSessions(
+    connectionId: string,
+    preserveBridge = false,
+    githubSessions?: GithubMcpAccountCheck,
+  ): Promise<void> {
     // Invalidate before awaiting close, including sessions still opening.
     this.invalidateConnectionTools(connectionId);
+    const settled = this.githubSettledAccounts.get(connectionId);
+    if (settled) settled.sessions = githubSessions;
     await Promise.all([
       ...[...this.grants.entries()]
         .filter(([, grant]) => grant.connectionId === connectionId)
-        .map(async ([token]) => await this.closeUpstreamSession(token)),
+        .map(async ([token]) => await this.closeUpstreamSession(token, true, connectionId, preserveBridge)),
       this.closeRelayPool(connectionId),
     ]);
   }
@@ -4699,6 +5745,8 @@ export class McpConnectionGatewayService {
       this.respond(socket, {
         ok: false,
         error: message,
+        ...(error instanceof McpToolReauthorized ? { reauthorizedRevision: error.revision } : {}),
+        ...(isStaleGatewayTool(error) ? { staleTool: true } : {}),
         ...(isMcpError(error) ? { code: error.code, data: error.data } : {}),
       });
     }
@@ -4752,10 +5800,6 @@ export class McpConnectionGatewayService {
     if (operation === "broker/list") {
       return await this.listConnections({
         cachedLocalStatus: values.cachedLocalStatus === true,
-        ...(typeof values.sandboxerStatusMaxAgeMs === "number"
-          && Number.isFinite(values.sandboxerStatusMaxAgeMs)
-          ? { sandboxerStatusMaxAgeMs: values.sandboxerStatusMaxAgeMs }
-          : {}),
       });
     }
     if (operation === "broker/pwrsnap-status") {
@@ -4774,11 +5818,19 @@ export class McpConnectionGatewayService {
       return await this.createConnection({
         displayName: values.displayName,
         ...(typeof values.serverUrl === "string" ? { serverUrl: values.serverUrl } : {}),
+        ...(values.authMode === "oauth" || values.authMode === "none" ? { authMode: values.authMode } : {}),
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(values.oauthClient && typeof values.oauthClient === "object"
+          ? { oauthClient: values.oauthClient as McpOAuthClientInput }
+          : {}),
         ...(values.ipcBearerToken !== undefined ? { ipcBearerToken: values.ipcBearerToken as string } : {}),
         // Validated field by field in prepareStdioLaunch.
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
         // Validated field by field in prepareGithubSettings.
         ...(values.github !== undefined ? { github: values.github as GithubMcpSettingsInput } : {}),
+        ...(typeof values.selectForNewThreads === "boolean"
+          ? { selectForNewThreads: values.selectForNewThreads }
+          : {}),
       });
     }
     if (operation === "broker/ipc-bearer-token-state") {
@@ -4788,7 +5840,12 @@ export class McpConnectionGatewayService {
       return await this.readIpcBearerTokenState({ connectionId: values.connectionId });
     }
     if (operation === "broker/github-inspect") {
-      return await this.inspectGithubSetup(typeof values.command === "string" ? { command: values.command } : {});
+      return await this.inspectGithubSetup({
+        ...(typeof values.host === "string" ? { host: values.host } : {}),
+        ...(typeof values.command === "string" ? { command: values.command } : {}),
+        ...(values.discoverOnly === true ? { discoverOnly: true } : {}),
+        ...(values.refreshDiscovery === true ? { refreshDiscovery: true } : {}),
+      });
     }
     if (operation === "broker/github-test") {
       return await this.testGithubConnection({
@@ -4856,6 +5913,14 @@ export class McpConnectionGatewayService {
         ...(typeof values.serverUrl === "string"
           ? { serverUrl: values.serverUrl }
           : {}),
+        ...(values.authMode === "oauth" || values.authMode === "none" ? { authMode: values.authMode } : {}),
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(values.oauthClient === null
+          ? { oauthClient: null }
+          : values.oauthClient && typeof values.oauthClient === "object"
+            ? { oauthClient: values.oauthClient as McpOAuthClientInput }
+            : {}),
+        ...(typeof values.autoReauthorize === "boolean" ? { autoReauthorize: values.autoReauthorize } : {}),
         ...(values.ipcBearerToken !== undefined ? { ipcBearerToken: values.ipcBearerToken as string } : {}),
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
         ...(values.github !== undefined ? { github: values.github as GithubMcpSettingsInput } : {}),
@@ -4865,7 +5930,18 @@ export class McpConnectionGatewayService {
       if (typeof values.serverUrl !== "string") {
         throw new Error("Invalid MCP connection probe request.");
       }
-      return await this.probeConnection({ serverUrl: values.serverUrl });
+      return await this.probeConnection({
+        serverUrl: values.serverUrl,
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(typeof values.connectionId === "string" ? { connectionId: values.connectionId } : {}),
+      });
+    }
+    if (operation === "broker/resolve-icons") {
+      return await this.resolveConnectionIcons(
+        Array.isArray(values.connectionIds)
+          ? { connectionIds: values.connectionIds.filter((id): id is string => typeof id === "string") }
+          : {},
+      );
     }
     if (operation === "broker/set-select-for-new-threads") {
       if (
@@ -4878,16 +5954,6 @@ export class McpConnectionGatewayService {
         values.connectionId,
         values.selectForNewThreads,
       );
-    }
-    if (operation === "broker/set-sandboxer-transport") {
-      if (!isSandboxerTransport(values.transport)) throw new Error("Choose a Sandboxer transport.");
-      return await this.setSandboxerTransport(values.transport);
-    }
-    if (operation === "broker/set-sandboxer-cleanup-on-pr-close") {
-      if (typeof values.enabled !== "boolean") {
-        throw new Error("Invalid Sandboxer cleanup on PR close request.");
-      }
-      return await this.setSandboxerCleanupOnPrClose(values.enabled);
     }
     if (operation === "broker/connect-boat") {
       if (typeof values.apiKey !== "string") throw new Error("Invalid Boat connect request.");
@@ -4969,6 +6035,7 @@ export class McpConnectionGatewayService {
       return await this.listConnectionTools({
         connectionId: values.connectionId,
         ...(values.refresh === true ? { refresh: true } : {}),
+        ...(values.readAccess === true ? { readAccess: true } : {}),
       });
     }
     if (operation === "broker/set-enabled") {
@@ -4993,7 +6060,10 @@ export class McpConnectionGatewayService {
         throw new Error("Invalid MCP connection request.");
       }
       if (operation === "broker/authorize") {
-        return await this.authorizeConnection(values.connectionId);
+        return await this.authorizeConnection(
+          values.connectionId,
+          values.openBrowser === false ? { openBrowser: false } : {},
+        );
       }
       // The attempt being abandoned lives in the owner broker's process, which
       // is where this already runs -- the same place the callback listener it
@@ -5006,23 +6076,27 @@ export class McpConnectionGatewayService {
       }
       return await this.removeConnection(values.connectionId);
     }
+    if (operation === "broker/submit-authorize-callback") {
+      if (typeof values.connectionId !== "string" || typeof values.callbackUrl !== "string") {
+        throw new Error("Invalid MCP authorization callback request.");
+      }
+      return await this.submitAuthorizationCallback({
+        connectionId: values.connectionId,
+        callbackUrl: values.callbackUrl,
+      });
+    }
     if (operation === "broker/register") {
       if (typeof values.connectionId !== "string") {
         throw new Error("Invalid MCP bridge registration request.");
       }
       const connection = this.requireAvailableConnection(values.connectionId);
       const status = await this.connectionStatus(connection);
-      if (!status.configured) {
-        throw new Error(
-          connection.authMode === "local_cli" || connection.kind === "stdio" || connection.kind === "github" || connection.kind === "boat"
-            ? status.detail
-            : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
-        );
-      }
+      assertConnectionReadyForBridge(connection, status);
       const threadId = typeof values.threadId === "string"
         ? values.threadId
         : undefined;
-      const registrationKey = threadId
+      const isolated = values.isolated === true;
+      const registrationKey = threadId && !isolated
         ? `${connection.id}:${threadId}`
         : undefined;
       const existing = registrationKey
@@ -5038,6 +6112,7 @@ export class McpConnectionGatewayService {
       const token = randomBytes(32).toString("base64url");
       this.grants.set(token, {
         connectionId: connection.id,
+        ...(values.pendingSelection === true && !threadId && backend ? { pendingSelection: true } : {}),
         ...(threadId ? { threadId } : {}),
         ...(backend ? { backend } : {}),
       });
@@ -5062,6 +6137,7 @@ export class McpConnectionGatewayService {
       }
       const grant = this.grants.get(values.token);
       if (!grant) throw new Error("The MCP bridge grant is no longer active.");
+      delete grant.pendingSelection;
       grant.threadId = values.threadId;
       this.announceGrantRoots(values.token, grant);
       for (const [key, registration] of this.threadRegistrations) {
@@ -5151,6 +6227,12 @@ export class McpConnectionGatewayService {
     const scope = this.gatewaySelectionScope(grant);
     const owner = scope.delegation?.selectionOwner ?? scope;
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
+    // Pin the configured target. Selection, approval and session changes
+    // are checked live and don't change which tool the author reviewed.
+    const scriptIdentity = createHash("sha256").update(JSON.stringify([
+      connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
+      connection.stdio, connection.github, connection.headers, connection.oauthClient,
+    ])).digest("hex");
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();
@@ -5177,6 +6259,7 @@ export class McpConnectionGatewayService {
             serverName: connection.displayName,
             toolName: definition.name,
             schemaRevision: gatewayToolRevision(JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]), generation, definition),
+            scriptSchemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, definition),
             consentRevision: gatewayToolRevision(JSON.stringify([this.consentEpoch, connection.id, consentEpoch]), generation, definition),
             definition,
           });
@@ -5189,7 +6272,8 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
     } catch (error) {
-      if (!skills?.contextOnToolListError || scope.backend !== "acp:antigravity" || scope.delegation || !contextMethods.length) {
+      if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length
+        || (connection.autoReauthorize && this.coordinators.get(connection.id)?.state === "reauthorization_required")) {
         throw error;
       }
       skills.signal?.throwIfAborted();
@@ -5221,18 +6305,18 @@ export class McpConnectionGatewayService {
       || !this.isCurrentUpstream(token, client)) {
       throw new Error("The MCP connection changed during discovery. Search again.");
     }
-    if (toolListError === undefined) this.recordDiscoverySuccess(connection.id);
+    if (toolListError === undefined) this.recordDiscoverySuccess(connection.id, [...names]);
     const serverIdentity = {
       serverInfo: client.getServerVersion?.(), metadata: this.initializations.get(client)?._meta,
     };
     // An owner that predates the envelope put identity here, and a caller
     // that asked for no skills still reads it from the first tool.
     if (tools[0]) tools[0] = { ...tools[0], serverIdentity };
-    // Sandboxer's say to stop each sandbox when done; dropping them left the
-    // agent nothing telling it a forgotten machine keeps billing. Only the
-    // built-in Sandboxer connection's: a third-party server's instructions would be
-    // untrusted text the agent is told to follow.
-    const instructions = connection.kind === "sandboxer" || connection.kind === "boat"
+    // Boat's instructions tell the agent to stop each sandbox when done;
+    // dropping them leaves nothing telling it a forgotten machine keeps
+    // billing. Only the built-in Boat connection's: a third-party server's
+    // instructions would be untrusted text the agent is told to follow.
+    const instructions = connection.kind === "boat"
       ? client.getInstructions?.()?.trim()
       : undefined;
     if (instructions && tools[0]) {
@@ -5316,6 +6400,48 @@ export class McpConnectionGatewayService {
     return { skills, ...(nextCursor ? { nextCursor } : {}) };
   }
 
+  private async recoverThreadSignIn(
+    connection: McpConnectionRecord,
+    stillSelected: () => Promise<boolean>,
+    signal?: AbortSignal,
+    elicit?: ElicitationRoute,
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    const coordinator = await this.ensureCoordinatorFor(connection);
+    const assertAllowed = (): void => {
+      const current = this.requireAvailableConnection(connection.id);
+      if (this.closePromise || !current.autoReauthorize || current.serverUrl !== connection.serverUrl
+        || this.coordinators.get(connection.id) !== coordinator) {
+        throw new Error("Automatic sign-in is no longer enabled for this endpoint.");
+      }
+    };
+    let signIn = this.browserSignIns.get(coordinator);
+    if (!signIn) {
+      signIn = new McpBrowserSignIn();
+      this.browserSignIns.set(coordinator, signIn);
+    }
+    try {
+      await signIn.recover(async (silentWindow, requireWaiter) => {
+        if (this.pendingAuthorizations.has(connection.id)) throw new Error("Sign-in already in progress.");
+        await this.authorizeRemote(connection, assertAllowed, silentWindow, requireWaiter);
+      }, signal, stillSelected);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!elicit || !await stillSelected()) throw error;
+      const response = await elicit({
+        mode: "form",
+        message: `Finish signing in to ${connection.displayName} in your browser or choose Authorize in Settings → Plugins & MCPs. Confirm when ready to retry.`,
+        requestedSchema: { type: "object", properties: {} },
+      }, signal ?? new AbortController().signal).catch(() => {
+        signal?.throwIfAborted();
+        throw error;
+      });
+      if ((response as { action?: unknown } | null)?.action !== "accept" || coordinator.state !== "ready") throw error;
+    }
+    assertAllowed();
+    if (!await stillSelected()) throw new Error("This connection is no longer selected for the calling thread.");
+  }
+
   private async dispatchBridgeOperation(
     token: string,
     grant: BridgeGrant,
@@ -5333,10 +6459,41 @@ export class McpConnectionGatewayService {
   ): Promise<unknown> {
     // Net callbacks can inherit the registration that created the server.
     // Only this RPC owns its fetch signal; discovery phases override it locally.
+    const values = params && typeof params === "object" ? params as Record<string, unknown> : {};
+    const withinCall = operation === "gateway/tools/call" || (operation === "gateway/tools/list" && values.preparingCall === true);
+    let attemptedSignIn = false;
+    let toolSent = false;
+    let previousSession: { identity: string; generation: number } | undefined;
+    // Recompute the old revision from the freshly listed definition. A tool
+    // that changed shape, annotations, grant or session cannot match.
+    const priorRevision = (tool: McpGatewayTool) => previousSession && attemptedSignIn
+      ? gatewayToolRevision(previousSession.identity, previousSession.generation, tool.definition) : undefined;
+    let eligibleConnection: McpConnectionRecord | undefined;
+    let recoveredGeneration: number | undefined;
+    const stillSelected = async (): Promise<boolean> => {
+      if (this.grants.get(token) !== grant) return false;
+      if (!grant.threadId) return grant.pendingSelection === true;
+      if (grant.threadId.startsWith("[\"gateway\"")) {
+        try { await this.requireGatewaySelection(grant); } catch { return false; }
+      } else if (!grant.backend || !(await this.readGatewaySelection({ backend: grant.backend, threadId: grant.threadId })).includes(grant.connectionId)) {
+        return false;
+      }
+      return this.grants.get(token) === grant;
+    };
+    const recover = async (connection: McpConnectionRecord): Promise<void> => {
+      attemptedSignIn = true;
+      await this.recoverThreadSignIn(connection, stillSelected, signal, elicit);
+      recoveredGeneration = this.toolInventoryGenerations.get(connection.id) ?? 0;
+      if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+      // Human sign-in uses the call's outer timeout. Its next catalog read
+      // still gets only the ordinary bounded discovery window.
+      if (withinCall) deadlineAt = Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
+    };
     const dispatch = async (): Promise<unknown> => await mcpRequestSignalContext.run(signal ?? new AbortController().signal, async () => {
-      const discovery = new McpDiscovery(grant.connectionId, Math.min(deadlineAt, Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS), signal, {
+      const newDiscovery = () => new McpDiscovery(grant.connectionId, Math.min(deadlineAt, Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS), signal, {
         threadId: grant.threadId, operation: typeof operation === "string" ? operation : undefined, parentDiscoveryId,
       });
+      let discovery = newDiscovery();
       let releaseRoute: (() => void) | undefined;
       let releaseSession: (() => void) | undefined;
       let readingContext = false;
@@ -5344,7 +6501,7 @@ export class McpConnectionGatewayService {
         const contextRequest = operation === "gateway/context/read" ? parseMcpContextRequest(params) : undefined;
         if (contextRequest) {
           const scope = this.gatewaySelectionScope(grant);
-          if (scope.backend !== "acp:antigravity" || scope.delegation) {
+          if (!usesManagedAcpConnectionGateway(scope.backend) || scope.delegation) {
             throw new Error("This thread cannot read managed MCP context through the gateway.");
           }
           await this.requireGatewaySelection(grant);
@@ -5363,6 +6520,32 @@ export class McpConnectionGatewayService {
           && typeof (wireParams as { uri?: unknown }).uri === "string"
           ? (wireParams as { uri: string }).uri
           : undefined;
+        const connection = this.requireAvailableConnection(grant.connectionId);
+        const maySignIn = !delegated && (grant.threadId || grant.pendingSelection) && connection.authMode === "oauth" && connection.autoReauthorize
+          && (operation === "tools/list" || operation === "tools/call" || operation === "describe"
+            || operation === "gateway/tools/list" || operation === "gateway/tools/call");
+        eligibleConnection = maySignIn ? connection : undefined;
+        if (maySignIn && !attemptedSignIn) {
+          const previousClient = this.upstreamSessions.get(token)?.client;
+          if (previousClient) previousSession = {
+            identity: JSON.stringify([token, this.sessionRevisionKey(token, connection.id, previousClient)]),
+            generation: this.toolInventoryGenerations.get(connection.id) ?? 0,
+          };
+          const coordinator = await this.ensureCoordinatorFor(connection);
+          if (!await coordinator.configured() || coordinator.state === "reauthorization_required" || coordinator.state === "connecting") {
+            await recover(connection);
+            if (withinCall) {
+              discovery.close();
+              discovery = newDiscovery();
+            }
+            discovery.remaining();
+            if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
+            if (grant.threadId?.startsWith("[\"gateway\"")) await this.requireGatewaySelection(grant);
+          }
+        }
+        if (attemptedSignIn && recoveredGeneration !== (this.toolInventoryGenerations.get(connection.id) ?? 0)) {
+          throw new Error("The connection changed after sign-in. Search again.");
+        }
         const upstream = await this.ensureUpstreamClient(token, grant, discovery, {
           operation: method,
           delegated: Boolean(delegated),
@@ -5389,9 +6572,6 @@ export class McpConnectionGatewayService {
               : {}),
           },
         );
-        const values = params && typeof params === "object"
-          ? params as Record<string, unknown>
-          : {};
         if (contextRequest) {
           readingContext = true;
           return await this.readGatewayContext(token, grant, client, contextRequest, discovery);
@@ -5404,16 +6584,22 @@ export class McpConnectionGatewayService {
               token, grant, client, discovery,
               values.skills === true ? { signal, contextOnToolListError: values.contextOnToolListError === true } : undefined,
             );
+            if (attemptedSignIn && previousSession && values.skills !== true) {
+              return catalog.tools.map((tool) => ({ ...tool, priorSchemaRevision: priorRevision(tool) }));
+            }
             return values.skills === true ? catalog : catalog.tools;
           }
           case "gateway/tools/call": {
             const { tools: catalog } = await this.readGatewayCatalog(token, grant, client, discovery);
             const tool = catalog.find((entry) => entry.toolName === values.toolName);
             if (!tool || values.connectionId !== grant.connectionId) {
-              throw new McpError(ErrorCode.InvalidParams, "The selected MCP tool is no longer available. Search again.");
+              throw staleGatewayTool(new McpError(ErrorCode.InvalidParams, "The selected MCP tool is no longer available. Search again."));
             }
             if (tool.schemaRevision !== values.schemaRevision) {
-              throw new McpError(ErrorCode.InvalidParams, "The MCP tool schema or authorization changed. Search again before calling.");
+              if (typeof values.schemaRevision === "string" && priorRevision(tool) === values.schemaRevision) {
+                throw new McpToolReauthorized(tool.schemaRevision);
+              }
+              throw staleGatewayTool(new McpError(ErrorCode.InvalidParams, "The MCP tool schema or authorization changed. Search again before calling."));
             }
             if (!values.arguments || typeof values.arguments !== "object" || Array.isArray(values.arguments)) {
               throw new McpError(ErrorCode.InvalidParams, "Tool arguments must be an object.");
@@ -5426,6 +6612,7 @@ export class McpConnectionGatewayService {
             discovery.close();
             let result: Awaited<ReturnType<Client["callTool"]>>;
             try {
+              toolSent = true;
               result = await client.callTool({ name: tool.toolName, arguments: values.arguments as Record<string, unknown> },
                 undefined, upstreamToolCallOptions(signal, onProgress));
             } catch (error) {
@@ -5434,7 +6621,6 @@ export class McpConnectionGatewayService {
               }
               throw error;
             }
-            this.observeToolResult(grant, tool.toolName, result as CallToolResult);
             this.pwrSnapMediaLinks.record(token, grant.connectionId, client, result);
             return result;
           }
@@ -5452,20 +6638,26 @@ export class McpConnectionGatewayService {
               serverInfo: client.getServerVersion?.(),
               // The index tells the agent to read each SKILL.md as a
               // resource, so it is built only when the bridge can serve one.
+              // Bound raw upstream instructions so verbose servers do not bloat
+              // Turn-1 mcp_instructions on every Claude/Codex session.
               instructions: skills && capabilities?.resources && !instructions?.trim()
                 ? skillsAwareInstructions({ instructions, listed: await this.listSkillsForIndex(grant, client, discovery, signal) })
-                : instructions,
+                : boundNativeBridgeInstructions(instructions),
               metadata: this.initializations.get(client)?._meta,
             };
           }
           case "tools/list": {
+            const generation = this.toolInventoryGenerations.get(grant.connectionId);
             const result = await discovery.phase("tools/list", async () => await client.listTools(values, { signal: discovery.signal, timeout: discovery.remaining() }), 1);
-            if (!result.nextCursor) this.recordDiscoverySuccess(grant.connectionId);
+            if (!result.nextCursor && generation === this.toolInventoryGenerations.get(grant.connectionId)) {
+              this.recordDiscoverySuccess(grant.connectionId, values.cursor ? undefined : result.tools.map((tool) => tool.name));
+            }
             return result;
           }
           case "tools/call": {
             let result: Awaited<ReturnType<Client["callTool"]>>;
             try {
+              toolSent = true;
               result = await client.callTool(
                 values as Parameters<Client["callTool"]>[0],
                 undefined,
@@ -5481,7 +6673,6 @@ export class McpConnectionGatewayService {
               }
               throw error;
             }
-            this.observeToolResult(grant, values.name, result as CallToolResult);
             this.pwrSnapMediaLinks.record(token, grant.connectionId, client, result);
             return result;
           }
@@ -5514,7 +6705,23 @@ export class McpConnectionGatewayService {
         discovery.close();
       }
     });
-    return await mcpDiscoveryContext.exit(async () => await mcpDiscoveryPhaseContext.exit(dispatch));
+    const run = () => mcpDiscoveryContext.exit(async () => await mcpDiscoveryPhaseContext.exit(dispatch));
+    try {
+      return await run();
+    } catch (error) {
+      // An ambiguous tool failure must never replay a side effect. Only the
+      // local transport can attest that a dispatched request was denied.
+      if (attemptedSignIn || !eligibleConnection || (!grant.threadId && !grant.pendingSelection) || this.grants.get(token) !== grant
+        || (toolSent && !(error instanceof McpReauthorizationRequiredError))) throw error;
+      if (this.coordinators.get(eligibleConnection.id)?.state !== "reauthorization_required") throw error;
+      if (grant.threadId?.startsWith("[\"gateway\"")) {
+        if (this.gatewaySelectionScope(grant).delegation) throw error;
+        await this.requireGatewaySelection(grant);
+      }
+      await recover(eligibleConnection);
+      if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
+      return await run();
+    }
   }
 
   private async readGatewayContext(
@@ -5572,36 +6779,6 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Every Sandboxer tool call reaches the upstream server here, on the
-   * profile's owner, whether it came through a thread's native MCP bridge or
-   * `call_mcp_tool`. A successful `create_sandbox` is recorded against the
-   * calling thread. Recording never affects the call's result.
-   */
-  private observeToolResult(
-    grant: BridgeGrant,
-    toolName: unknown,
-    result: CallToolResult,
-  ): void {
-    if (grant.connectionId !== SANDBOXER_MCP_CONNECTION_ID || toolName !== "create_sandbox") return;
-    const thread = readGrantThread(grant.threadId);
-    if (!thread) return;
-    try {
-      const sandbox = readCreatedSandbox(result);
-      if (!sandbox) return;
-      this.recordCreatedSandbox({
-        connectionId: grant.connectionId,
-        ...sandbox,
-        ...thread,
-        now: Date.now(),
-      });
-    } catch (error) {
-      connectionLog.warn("failed to record a created sandbox", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  /**
    * A tool session for PwrAgent's own calls, such as releasing a closed PR's
    * sandboxes. It uses the same owner-broker path as an agent's call, so it
    * works for a local process or a hosted endpoint alike, but it is not tied
@@ -5612,11 +6789,16 @@ export class McpConnectionGatewayService {
     connectionId: string;
     scopeKey: string;
     signal: AbortSignal;
-  }): Promise<SandboxerCleanupTransport> {
-    const registration = await this.registerBridge(
+  }): Promise<SandboxCleanupTransport> {
+    // Ephemeral internal sessions close themselves when done, so each one gets
+    // an isolated bridge grant instead of sharing a threadRegistrations entry.
+    const registration = await this.registerBridgeScope(
       params.connectionId,
       params.scopeKey,
       params.signal,
+      undefined,
+      undefined,
+      true,
     );
     const rpc = new ConnectionRpcClient(
       registration.server.env.PWRAGENT_MCP_CONNECTION_SOCKET,
@@ -5673,20 +6855,90 @@ function githubLocalLaunch(github: GithubMcpSettings): McpStdioLaunch {
   };
 }
 
-/** One sentence for a GitHub session that did not open. */
-function githubSessionFailureMessage(error: unknown, github: GithubMcpSettings): string {
+function githubAccountCacheKey(github: Pick<GithubMcpSettings, "account" | "host">): string {
+  return `${github.account}\u0000${githubMcpHost(github)}`;
+}
+
+const CERTIFICATE_ERROR_PATTERN =
+  /\b(?:UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_HAS_EXPIRED|ERR_TLS_CERT_ALTNAME_INVALID|CERT_UNTRUSTED)\b|x509:\s*certificate|unknown authority|certificate verify failed|self[- ]signed certificate/i;
+const UNREACHABLE_ERROR_PATTERN =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ECONNRESET)\b|no such host|dial tcp|i\/o timeout|network is unreachable|fetch failed/i;
+
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (current instanceof Error) {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string") parts.push(code);
+      if (current.message) parts.push(current.message);
+      if (current instanceof McpStdioLaunchError && current.output) parts.push(current.output);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(" ");
+}
+
+/** One sentence and problem code for a GitHub session that did not open. */
+function classifyGithubSessionFailure(
+  error: unknown,
+  github: GithubMcpSettings,
+): { problem: GithubMcpTestProblem; message: string } {
+  const host = githubMcpHost(github);
+  const isPublic = host === GITHUB_MCP_PUBLIC_HOST;
+  const serverName = isPublic ? "GitHub's MCP server" : host;
+  if (error instanceof McpStdioLaunchError
+    && (error.problem === "not_found" || error.problem === "not_executable")) {
+    return {
+      problem: "not_found",
+      message: githubMcpDeployment(host) === "server"
+        ? "github-mcp-server isn't installed. Enterprise Server needs it on this computer: install it from GitHub's releases, or point Program at your copy."
+        : error.message,
+    };
+  }
   if (isStreamableHttpError(error) && error.code === 401) {
-    return github.account === "gh_cli"
-      ? "GitHub's MCP server rejected the GitHub CLI sign-in (401). Run gh auth login again."
-      : "GitHub's MCP server rejected the token (401). It may have expired or been revoked. Paste a new one.";
+    return {
+      problem: "account",
+      message: github.account === "gh_cli"
+        ? isPublic
+          ? "GitHub's MCP server rejected the GitHub CLI sign-in (401). Run gh auth login again."
+          : `${host} rejected the GitHub CLI sign-in (401). Sign in again.`
+        : isPublic
+          ? "GitHub's MCP server rejected the token (401). It may have expired or been revoked. Paste a new one."
+          : `${host} rejected the token (401). It may have expired or been revoked. Paste a new one.`,
+    };
   }
   if (isStreamableHttpError(error) && error.code === 403) {
-    return "GitHub's MCP server refused this account (403). An organization may restrict this token, or Copilot may be off for the account.";
+    return {
+      problem: "failed",
+      message: `${serverName} refused this account (403). An organization may restrict this token, or Copilot may be off for the account.`,
+    };
   }
-  if (error instanceof McpStdioLaunchError) return error.message;
-  return github.server === "hosted"
-    ? `PwrAgent could not connect to GitHub's MCP server. ${error instanceof Error ? error.message : String(error)}`
-    : error instanceof Error ? error.message : String(error);
+  const combined = errorChainText(error);
+  if (CERTIFICATE_ERROR_PATTERN.test(combined)) {
+    return {
+      problem: "certificate",
+      message: `${host}'s certificate isn't trusted on this computer. If your company uses its own certificate authority, add it to Keychain Access, then test again.`,
+    };
+  }
+  if (UNREACHABLE_ERROR_PATTERN.test(combined)) {
+    return {
+      problem: "unreachable",
+      message: `PwrAgent couldn't reach ${host}. If it's on your company's network, connect to the VPN and test again.`,
+    };
+  }
+  if (error instanceof McpStdioLaunchError) {
+    return { problem: "failed", message: error.message };
+  }
+  return {
+    problem: "failed",
+    message: github.server === "hosted"
+      ? `PwrAgent could not connect to ${serverName}. ${error instanceof Error ? error.message : String(error)}`
+      : error instanceof Error ? error.message : String(error),
+  };
 }
 
 /**
@@ -5754,6 +7006,14 @@ function grantRootsKey(grant: BridgeGrant): string | undefined {
   return scope ? buildThreadIdentityKey(scope.backend, scope.threadId) : undefined;
 }
 
+function mcpConnectionIconCacheKey(connection: McpConnectionRecord): string | undefined {
+  if (connection.kind === "remote") return connection.serverUrl;
+  if (connection.kind === "stdio" && connection.stdio?.command) {
+    return stdioIconCacheKey(connection.stdio.command, connection.stdio.args);
+  }
+  return undefined;
+}
+
 function sameSecretValues(
   previous: Record<string, string> | undefined,
   next: Record<string, string>,
@@ -5771,6 +7031,63 @@ function hasStdioSecretStore(
   return typeof candidate.resolveMcpStdioConnectionSecrets === "function"
     && typeof candidate.saveMcpStdioConnectionSecrets === "function"
     && typeof candidate.clearMcpStdioConnectionSecrets === "function";
+}
+
+function parseRemoteHttpOrigin(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || isMcpIpcUrl(trimmed)) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasSameRemoteOrigin(left: string, right: string): boolean {
+  const leftOrigin = parseRemoteHttpOrigin(left);
+  const rightOrigin = parseRemoteHttpOrigin(right);
+  return leftOrigin !== undefined && leftOrigin === rightOrigin;
+}
+
+function hasStoredRemoteSecrets(connection: McpConnectionRecord): boolean {
+  if (connection.kind !== "remote" || isMcpIpcUrl(connection.serverUrl)) return false;
+  return Boolean(
+    connection.oauthClient?.hasClientSecret
+    || connection.headers?.some((entry) => entry.secret),
+  );
+}
+
+function hasRemoteSecretStore(
+  settings: GatewaySettings,
+): settings is GatewaySettings & McpRemoteSecretSettings {
+  const candidate = settings as Partial<Record<string, unknown>>;
+  return typeof candidate.resolveMcpRemoteConnectionSecrets === "function"
+    && typeof candidate.saveMcpRemoteConnectionSecrets === "function"
+    && typeof candidate.clearMcpRemoteConnectionSecrets === "function";
+}
+
+function sameRemoteSecrets(
+  previous: { headers?: Record<string, string>; oauthClientSecret?: string },
+  next: { headers?: Record<string, string>; oauthClientSecret?: string },
+): boolean {
+  const prevSecret = previous.oauthClientSecret ?? "";
+  const nextSecret = next.oauthClientSecret ?? "";
+  if (prevSecret !== nextSecret) return false;
+  return sameSecretValues(previous.headers ?? {}, next.headers ?? {});
+}
+
+function decodeDataUrlImage(dataUrl: string): { mime: string; bytes: Buffer } | undefined {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(dataUrl);
+  if (!match) return undefined;
+  const mime = match[1]!.toLowerCase();
+  const bytes = Buffer.from(match[2]!, "base64");
+  if (bytes.length === 0) return undefined;
+  return { mime, bytes };
 }
 
 function secureTokenEqual(candidate: string, expected: string | undefined): boolean {
@@ -5840,9 +7157,13 @@ export function initializeMcpConnectionGatewayService(): McpConnectionGatewaySer
   return mcpConnectionGatewayService;
 }
 
-export async function resetMcpConnectionGatewayServiceForTests(): Promise<void> {
+export async function disposeMcpConnectionGatewayService(): Promise<void> {
   await mcpConnectionGatewayService?.close();
   mcpConnectionGatewayService = undefined;
+}
+
+export async function resetMcpConnectionGatewayServiceForTests(): Promise<void> {
+  await disposeMcpConnectionGatewayService();
 }
 
 export function getMcpConnectionGatewayService(): McpConnectionGatewayService {
@@ -5852,6 +7173,15 @@ export function getMcpConnectionGatewayService(): McpConnectionGatewayService {
 
 export function getExistingMcpConnectionGatewayService(): McpConnectionGatewayService | undefined {
   return mcpConnectionGatewayService;
+}
+
+/** Only an explicit choice is handed on; the registry's default covers the rest. */
+function newThreadDefault(
+  request: Pick<CreateMcpConnectionRequest, "selectForNewThreads">,
+): { selectForNewThreads?: boolean } {
+  return request.selectForNewThreads === undefined
+    ? {}
+    : { selectForNewThreads: request.selectForNewThreads };
 }
 
 function boatToolText(result: { content?: unknown }): string {
@@ -5876,4 +7206,47 @@ function boatThreadSandbox(value: unknown): BoatThreadSandbox[] {
     ...(typeof sandbox.ttlSeconds === "number" ? { ttlSeconds: sandbox.ttlSeconds } : {}),
     ...(Number.isFinite(stopsAt) ? { stopsAt } : {}),
   }];
+}
+
+function assertConnectionReadyForBridge(
+  connection: Pick<McpConnectionRecord, "displayName" | "authMode" | "autoReauthorize">,
+  status: Pick<McpConnectionStatus, "configured" | "state" | "detail" | "discovery">,
+): void {
+  const needsAuth = !status.configured
+    || status.state === "reauthorization_required"
+    || status.state === "disconnected"
+    || isActiveDiscoveryAuthFailure(status.discovery);
+  if (!needsAuth || connection.autoReauthorize) return;
+  if (connection.authMode !== "oauth") {
+    throw new Error(
+      status.detail
+      ?? status.discovery?.lastFailure?.message
+      ?? `${connection.displayName} requires authentication.`,
+    );
+  }
+  throw new Error(
+    status.state === "reauthorization_required"
+      ? `${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`
+      : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
+  );
+}
+
+/**
+ * Bound upstream MCP server instructions relayed through native stdio bridges
+ * so verbose third-party servers do not bloat Turn-1 `mcp_instructions` across
+ * every Claude or Codex session.
+ */
+export function boundNativeBridgeInstructions(
+  instructions: string | undefined,
+  maxChars = MAX_SERVER_INSTRUCTIONS_CHARS,
+): string | undefined {
+  if (typeof instructions !== "string") return undefined;
+  const trimmed = instructions.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  const budget = Math.max(1, maxChars - 1);
+  const slice = trimmed.slice(0, budget);
+  const lastSpace = slice.search(/\s+\S*$/u);
+  const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
 }

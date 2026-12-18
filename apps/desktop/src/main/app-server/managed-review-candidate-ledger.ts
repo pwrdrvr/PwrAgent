@@ -1,9 +1,11 @@
 import path from "node:path";
 import type {
   AppServerBackendKind,
+  AppServerReviewCouldNotRun,
   AppServerReviewFinding,
   AppServerReviewOutput,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { REVIEW_COULD_NOT_RUN_REASONS } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   normalizeOverallCorrectness,
@@ -42,7 +44,7 @@ export type ManagedReviewCandidateTurnKey = {
 
 type ReviewChild = Pick<ManagedReviewCandidateTurnKey, "backend" | "threadId">;
 
-export type ManagedReviewWorkspace = { cwd?: string; worktreeRoot?: string };
+export type ManagedReviewWorkspace = { cwd?: string; worktreeRoot?: string; exactVerdict?: boolean };
 type ReviewWorkspace = ManagedReviewWorkspace;
 
 export type ManagedReviewCandidate = {
@@ -89,10 +91,14 @@ export type ManagedReviewCandidateDisposeInput = Partial<ManagedReviewCandidateR
 };
 
 export type ManagedReviewOutputSubmitInput = {
+  /** "could_not_run" reports a blocked review instead of a verdict. */
+  status?: unknown;
+  reason?: unknown;
+  explanation?: unknown;
   use_ledger?: unknown;
   findings?: unknown;
-  overall_correctness: unknown;
-  overall_explanation: unknown;
+  overall_correctness?: unknown;
+  overall_explanation?: unknown;
   overall_confidence_score?: unknown;
 };
 
@@ -107,6 +113,8 @@ type TurnLedgerState = {
   nextId: number;
   candidates: ManagedReviewCandidate[];
   submittedOutput?: AppServerReviewOutput;
+  /** A reviewer's report that it could not review; replaces any verdict. */
+  submittedCouldNotRun?: AppServerReviewCouldNotRun;
 };
 
 const VALID_CATEGORIES = new Set<string>(MANAGED_REVIEW_CANDIDATE_CATEGORIES);
@@ -604,6 +612,12 @@ export class ManagedReviewCandidateLedger {
     finding_count: number;
     ledger_summary: ManagedReviewCandidateCounts & { total: number };
   }> {
+    if (input.status !== undefined && input.status !== "completed" && input.status !== "could_not_run") {
+      return { ok: false, code: "invalid_arguments", message: 'status must be "completed" or "could_not_run".' };
+    }
+    if (input.status === "could_not_run") {
+      return this.submitCouldNotRun(turn, input);
+    }
     if (input.use_ledger !== undefined && typeof input.use_ledger !== "boolean") {
       return { ok: false, code: "invalid_arguments", message: "use_ledger must be a boolean." };
     }
@@ -673,6 +687,9 @@ export class ManagedReviewCandidateLedger {
     if (!correctness.ok) {
       return { ok: false, code: "invalid_arguments", message: correctness.message };
     }
+    if (workspace?.exactVerdict && correctness.value !== "patch is correct" && correctness.value !== "patch is incorrect") {
+      return { ok: false, code: "invalid_arguments", message: "A pinned review requires an explicit correctness verdict." };
+    }
     const verdict = normalizeOverallCorrectness(correctness.value, findings);
     const expectedVerdict = findings.length === 0 ? "patch is correct" : "patch is incorrect";
     if (verdict !== expectedVerdict) {
@@ -710,17 +727,9 @@ export class ManagedReviewCandidateLedger {
         : { overall_confidence_score: overallConfidence }),
     };
 
-    if (!state) {
-      state = {
-        backend: turn.backend,
-        threadId: turn.threadId,
-        turnId: turn.turnId,
-        nextId: 1,
-        candidates: [],
-      };
-      this.turns.set(key, state);
-    }
+    state ??= this.createTurnState(turn);
     state.submittedOutput = output;
+    delete state.submittedCouldNotRun;
 
     return {
       ok: true,
@@ -737,6 +746,59 @@ export class ManagedReviewCandidateLedger {
   submittedOutput(turn: ManagedReviewCandidateTurnKey): AppServerReviewOutput | undefined {
     const submitted = this.turns.get(buildTurnKey(turn))?.submittedOutput;
     return submitted ? cloneReviewOutput(submitted) : undefined;
+  }
+
+  submittedCouldNotRun(turn: ManagedReviewCandidateTurnKey): AppServerReviewCouldNotRun | undefined {
+    const submitted = this.turns.get(buildTurnKey(turn))?.submittedCouldNotRun;
+    return submitted ? { ...submitted } : undefined;
+  }
+
+  private submitCouldNotRun(
+    turn: ManagedReviewCandidateTurnKey,
+    input: ManagedReviewOutputSubmitInput,
+  ): ManagedReviewCandidateOperationResult<{
+    finding_count: number;
+    ledger_summary: ManagedReviewCandidateCounts & { total: number };
+  }> {
+    if (typeof input.reason !== "string" || !(REVIEW_COULD_NOT_RUN_REASONS as readonly string[]).includes(input.reason)) {
+      return {
+        ok: false,
+        code: "invalid_arguments",
+        message: `reason must be one of ${REVIEW_COULD_NOT_RUN_REASONS.join(", ")} when status is could_not_run.`,
+      };
+    }
+    const explanation = readNonEmptyString(input.explanation, "explanation");
+    if (!explanation.ok) {
+      return { ok: false, code: "invalid_arguments", message: explanation.message };
+    }
+    const state = this.turns.get(buildTurnKey(turn)) ?? this.createTurnState(turn);
+    state.submittedCouldNotRun = {
+      reason: input.reason as AppServerReviewCouldNotRun["reason"],
+      explanation: explanation.value,
+    };
+    delete state.submittedOutput;
+    return {
+      ok: true,
+      data: {
+        finding_count: 0,
+        ledger_summary: {
+          total: state.candidates.length,
+          ...countDispositions(state.candidates),
+        },
+      },
+    };
+  }
+
+  private createTurnState(turn: ManagedReviewCandidateTurnKey): TurnLedgerState {
+    const state: TurnLedgerState = {
+      backend: turn.backend,
+      threadId: turn.threadId,
+      turnId: turn.turnId,
+      nextId: 1,
+      candidates: [],
+    };
+    this.turns.set(buildTurnKey(turn), state);
+    return state;
   }
 
   snapshot(turn: ManagedReviewCandidateTurnKey): ManagedReviewCandidateCounts & { total: number } {

@@ -1,0 +1,114 @@
+import { useState, type FormEvent } from "react";
+import type { FactoryBranchSelection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { Select } from "../../components/Select";
+
+export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
+
+const TRACKING_OPTIONS = [
+  { value: "issue", label: "GitHub issue" },
+  { value: "pull_request", label: "GitHub pull request" },
+  { value: "jira", label: "Jira issue" },
+  { value: "linear", label: "Linear issue" },
+];
+
+/** Registers a folder through the composer's dialog, then names the project it became. */
+export type AddProjectState = { add: () => void; addPath: (path: string, projectKey?: string) => void; busy: boolean; error?: string };
+
+export function FactoryBranchForm(props: {
+  scope?: FactoryScope;
+  busy: boolean;
+  observedRepository?: { scope: FactoryScope; id: string };
+  onRead: (scope: FactoryScope, candidate: FactoryBranchSelection) => void;
+}) {
+  const [tracker, setTracker] = useState("issue");
+  const [trackingError, setTrackingError] = useState("");
+  const scope = props.scope;
+  const observed = props.observedRepository;
+  const observedId = scope && observed?.scope.projectKey === scope.projectKey
+    && observed.scope.repository.toLowerCase() === scope.repository.toLowerCase() ? observed.id : undefined;
+
+  function readBranch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!scope) return;
+    const form = new FormData(event.currentTarget);
+    const field = (name: string) => String(form.get(name) ?? "").trim();
+    const record = tracker === "linear" ? { provider: "linear", id: field("linearId") }
+      : tracker === "jira" ? { provider: "jira", siteId: field("siteId"), id: field("jiraId") }
+        : { provider: "github", kind: tracker, repositoryId: field("repositoryId"), number: Number(field("number")) };
+    try {
+      const workItem = parseFactoryWorkItem({ workItem: record });
+      setTrackingError("");
+      props.onRead(scope, {
+        workItem,
+        branch: field("branch"),
+        baseRef: field("base"),
+        worktree: field("worktree") || undefined,
+        reviewIds: field("reviews").split(",").map((id) => id.trim()).filter(Boolean),
+      });
+    } catch (error) {
+      setTrackingError(error instanceof Error ? error.message : "Check the tracking record.");
+    }
+  }
+
+  return (
+    <form className="factory-form" onSubmit={readBranch}>
+      <fieldset disabled={props.busy}>
+        <div className="factory-fields">
+          <div className="factory-field">
+            <label id="factory-tracker-label" htmlFor="factory-tracker">Tracking record</label>
+            <Select id="factory-tracker" className="settings-input" value={tracker}
+              aria-labelledby="factory-tracker-label" options={TRACKING_OPTIONS}
+              onChange={(value) => { setTracker(value); setTrackingError(""); }} />
+          </div>
+          <TrackingFields key={JSON.stringify([scope?.projectKey, scope?.repository.toLowerCase(), tracker])} tracker={tracker}
+            observedId={observedId} />
+          <Field name="branch" label="Branch" placeholder="fix/keyboard-focus" maxLength={255} required />
+          <Field name="base" label="Base ref" placeholder="refs/remotes/origin/main" maxLength={255} required />
+          <Field name="worktree" label="Worktree path (optional)" placeholder="Absolute path" maxLength={4096} />
+          <Field name="reviews" label="Review IDs (optional)" placeholder="Comma-separated IDs" maxLength={2048} />
+          <button className="button button--secondary" type="submit" disabled={!scope}>Read branch evidence</button>
+        </div>
+        {trackingError ? <p className="factory-warning" role="alert">{trackingError}</p> : null}
+      </fieldset>
+    </form>
+  );
+}
+
+function TrackingFields({ tracker, observedId }: { tracker: string; observedId?: string }) {
+  const [repositoryId, setRepositoryId] = useState<string>();
+  if (tracker === "linear") {
+    return <Field name="linearId" label="Linear issue ID" placeholder="Immutable issue UUID" maxLength={36} required />;
+  }
+  if (tracker === "jira") {
+    return (
+      <>
+        <Field name="siteId" label="Jira site ID" placeholder="Site or cloud ID" maxLength={128} required />
+        <Field name="jiraId" label="Jira issue ID" placeholder="Immutable issue ID" maxLength={32} numeric required />
+      </>
+    );
+  }
+  return (
+    <>
+      <label>
+        GitHub repository ID
+        <input className="settings-input" name="repositoryId" value={repositoryId ?? observedId ?? ""}
+          onChange={(event) => setRepositoryId(event.target.value)} placeholder="Immutable repository ID" spellCheck={false}
+          maxLength={256} autoComplete="off" required />
+      </label>
+      <Field name="number" label={tracker === "issue" ? "Issue number" : "Pull request number"}
+        placeholder="42" maxLength={16} numeric required />
+    </>
+  );
+}
+
+function Field(props: { name: string; label: string; placeholder: string; maxLength: number; required?: boolean; numeric?: boolean }) {
+  return (
+    <label>
+      {props.label}
+      <input className="settings-input" name={props.name} placeholder={props.placeholder} maxLength={props.maxLength}
+        spellCheck={false} autoComplete="off" required={props.required}
+        inputMode={props.numeric ? "numeric" : undefined} pattern={props.numeric ? "[1-9][0-9]*" : undefined} />
+    </label>
+  );
+}

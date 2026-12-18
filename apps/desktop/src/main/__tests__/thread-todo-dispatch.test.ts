@@ -177,6 +177,30 @@ describe("listThreadTodoDispatchEnvironments", () => {
       .toEqual({ projectFound: false, environments: [], defaultSource: "none" });
   });
 
+  it.each(["local", "peer"] as const)("checks the exact %s Director project before offering environments", async (scope) => {
+    const project = { key: "directory:/chosen/repo", label: "repo", path: "/chosen/repo" };
+    const todo = card({
+      targetProject: project,
+      action: {
+        type: "start_thread", prompt: "Go",
+        directorDestination: { instanceId: "target", instanceLabel: "Target", isLocal: scope === "local" },
+      },
+    });
+    const d = deps(todo);
+    const sameName = { key: "directory:/other/repo", label: "repo", path: "/other/repo", kind: "directory" as const };
+    const listProjects = vi.fn().mockResolvedValue([sameName]);
+    const request = scope === "local" ? { id: todo.id } : { projectKey: project.key };
+    expect(await listThreadTodoDispatchEnvironments(request, { ...d, listProjects }))
+      .toEqual({ projectFound: false, environments: [], defaultSource: "none" });
+    expect(d.listOptions).not.toHaveBeenCalled();
+    listProjects.mockResolvedValue([sameName, { ...project, kind: "directory" }]);
+    expect(await listThreadTodoDispatchEnvironments(request, { ...d, listProjects }))
+      .toMatchObject({ projectFound: true, defaultSource: "project" });
+    expect(d.listOptions).toHaveBeenCalledExactlyOnceWith(project.path);
+    expect(listProjects.mock.calls).toEqual([[project.key], [project.key]]);
+    expect(d.readThreadEnvironmentId).not.toHaveBeenCalled();
+  });
+
   it("falls back to none when neither default is in the list", async () => {
     const d = { ...deps(card()), readThreadEnvironmentId: vi.fn(async () => "gone"), readProjectPresetId: vi.fn(async () => undefined) };
     expect(await listThreadTodoDispatchEnvironments({ id: "todo-1" }, d)).toMatchObject({ defaultSource: "none" });

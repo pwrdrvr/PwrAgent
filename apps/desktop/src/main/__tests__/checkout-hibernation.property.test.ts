@@ -10,7 +10,7 @@ import {
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
-import { hibernationKeepReason } from "../app-server/checkout-hibernation";
+import { hibernationKeepReason, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS } from "../app-server/checkout-hibernation";
 import { archiveCandidateKeepReason, type ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
 
 /**
@@ -53,6 +53,12 @@ const scenario = fc.record({
   unreadable: rarely,
   threadStatus: usually<AppServerThreadSummary["threadStatus"] | undefined>("notLoaded", "idle", "active", undefined),
   idleFor: fc.integer({ min: 0, max: 90 * DAY }),
+  /** How long ago the operator settled the thread, if they did. */
+  settledFor: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(undefined) },
+    { weight: 1, arbitrary: fc.constantFrom(0, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1, SETTLED_CHECKOUT_HIBERNATION_GRACE_MS) },
+    { weight: 1, arbitrary: fc.integer({ min: 0, max: 10 * DAY }) },
+  ),
   viewedAgo: fc.integer({ min: 0, max: 10 * DAY }),
   snapshot: usually("none", "hibernated", "archivedPending", "archivedRestored", "restored"),
   keepAwake: rarely,
@@ -93,6 +99,7 @@ function build(input: Scenario): { candidate: ThreadArchiveCandidate; policy: De
   const overlay: ThreadOverlayState = {
     lastSeenAt: NOW - input.viewedAgo,
     worktreeSnapshots: snapshots,
+    ...(input.settledFor !== undefined ? { settledAt: NOW - input.settledFor } : {}),
     ...(input.pinned === "rank" ? { pinnedRank: 1 } : {}),
     ...(input.keepAwake ? { keepCheckoutAwake: true } : {}),
     ...(input.archived === "tombstone" ? { archiveTombstonedAt: 1 } : {}),
@@ -122,7 +129,10 @@ function eligible(input: Scenario): boolean {
     && input.root !== "none" && !input.external
     && input.snapshot !== "hibernated" && input.snapshot !== "archivedPending"
     && !(input.archived === "no" && input.source === "claude" && idleDays > 30)
-    && idleDays >= input.idleDays
+    // Settle files the thread away: once Undo's grace has passed, its
+    // checkout no longer waits out the idle window.
+    && (idleDays >= input.idleDays
+      || (input.settledFor !== undefined && input.settledFor >= SETTLED_CHECKOUT_HIBERNATION_GRACE_MS))
     && !input.busy && !input.sharedPath;
 }
 
@@ -133,7 +143,7 @@ describe("checkout hibernation keep rules", () => {
         const { candidate, policy } = build({ enabled: true, idleDays, source, root: "pwragent", external: false,
           archived, pinned: "no", agent: false, mergeHeld: false, pendingWork: false, prWatch: false, scheduled: false,
           remote: false, activeSubAgent: false, unreadable: false, threadStatus: "notLoaded", idleFor: (idleDays + 1) * DAY,
-          viewedAgo: 0, snapshot: "none", keepAwake: false, busy: false, sharedPath: false });
+          viewedAgo: 0, settledFor: undefined, snapshot: "none", keepAwake: false, busy: false, sharedPath: false });
         const context = { busy: false, sharedPath: false };
         expect(hibernationKeepReason(candidate, NOW, policy, context)).toBeUndefined();
         candidate.thread.updatedAt = NOW - (idleDays - 1) * DAY;
@@ -171,6 +181,23 @@ describe("checkout hibernation keep rules", () => {
       candidate.activePrWatch = false;
       expect(hibernationKeepReason(candidate, NOW, policy, context)).toBeUndefined();
     }));
+  });
+
+  it("hibernates a settled thread's checkout once Undo's grace has passed, however recent its last turn", () => {
+    // The shrunk counterexample from the model below, against pre-fix code.
+    const input: Scenario = { enabled: true, idleDays: 1, source: "codex", root: "pwragent", external: false, archived: "no",
+      pinned: "no", agent: false, mergeHeld: false, pendingWork: false, prWatch: false, scheduled: false, remote: false,
+      activeSubAgent: false, unreadable: false, threadStatus: "notLoaded", idleFor: 0,
+      settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS, viewedAgo: 0, snapshot: "none", keepAwake: false, busy: false, sharedPath: false };
+    const context = { busy: false, sharedPath: false };
+    const settled = build(input);
+    expect(hibernationKeepReason(settled.candidate, NOW, settled.policy, context)).toBeUndefined();
+    const justSettled = build({ ...input, settledFor: SETTLED_CHECKOUT_HIBERNATION_GRACE_MS - 1 });
+    expect(hibernationKeepReason(justSettled.candidate, NOW, justSettled.policy, context)).toBe("Recently active");
+    // Keep it awake and the other protections still win.
+    const kept = build({ ...input, keepAwake: true });
+    expect(hibernationKeepReason(kept.candidate, NOW, kept.policy, context)).toBe("Kept awake");
+    expect(hibernationKeepReason(settled.candidate, NOW, settled.policy, { busy: true, sharedPath: false })).toBe("Busy");
   });
 
   it("agree with the design for every candidate, pinned or not", () => {

@@ -32,8 +32,8 @@ polls.
 
 4. Summarize the results in the response. Prefer:
    - ZIP updater downloads separately from DMG downloads.
-   - `PwrAgent.dmg` stable alias separately from versioned DMG assets.
-   - Total DMG as `stable alias + versioned DMG` only when useful.
+   - Unversioned DMG aliases (`PwrAgent.dmg` and `PwrAgent-arm64.dmg`) separately from versioned DMG assets.
+   - Total DMG as `aliases + versioned DMGs` only when useful.
    - `PwrAgent.Setup.exe` and unversioned `PwrAgent-windows-*-setup.exe` aliases separately from versioned `PwrAgent-*-windows-*-setup.exe` assets.
    - Total Windows setup traffic as `stable alias + versioned setup` only when useful.
    - GiB totals for approximate transfer volume.
@@ -45,8 +45,11 @@ polls.
   auto-updater downloads.
 - State that update-check polls against `latest-mac.yml` or `latest.yml` are
   not represented by these installer-asset counts.
-- When both `PwrAgent.dmg` and a versioned `.dmg` are present, do not collapse
-  them unless the user asks for total DMG traffic.
+- Older reports included `PwrAgent-arm64.dmg` in the versioned bucket. Reclassify
+  both endpoints from saved asset details before comparing bucket deltas.
+  Aggregate-only reports cannot recover the corrected delta unless the alias
+  counts were also saved at both endpoints. All-DMG counts are comparable
+  when the release scope matches.
 - Apply the same separation to a stable `Setup.exe` alias and versioned setup
   executables.
 - Use UTC timestamps unless the user asks for a local timezone conversion.
@@ -59,11 +62,25 @@ Inspect the script's terminal report:
 python3 .agents/skills/release-download-stats/scripts/release_download_stats.py beta.22 beta.21 beta.20
 ```
 
-Emit JSON for further processing:
+Save a timestamped JSON snapshot of ZIP assets, DMG aliases and versioned DMGs,
+and Windows setup EXE aliases and versioned installers. For Linux package
+counts, inspect their individual Release asset metadata.
 
 ```bash
-python3 .agents/skills/release-download-stats/scripts/release_download_stats.py --json --latest 10
+mkdir -p .local/release-download-stats
+snapshot=".local/release-download-stats/$(date -u +%Y%m%dT%H%M%SZ).json"
+python3 .agents/skills/release-download-stats/scripts/release_download_stats.py --json > "$snapshot.tmp" &&
+  mv "$snapshot.tmp" "$snapshot"
 ```
+
+For recurring comparisons, keep the same repository and collection scope.
+Join observations by repository and `asset_id`, using names and sizes to
+interpret the reported counts and `fetched_at` as the UTC collection time.
+An asset re-uploaded under the same name can have a new ID. Report new and
+missing IDs separately, and flag any counter decrease on a matched ID.
+An asset already present at the start of an interval needs a baseline to
+calculate its delta. Snapshots measure counter changes and cannot identify
+who made the requests.
 
 ## Telegram Responses
 
@@ -77,7 +94,7 @@ Since September 29
 
 Asset groups
 • mac updater ZIP — 177 (+12)
-• stable DMG — 96 (+3)
+• DMG aliases — 96 (+3)
 • versioned DMG — 116 (+22)
 • stable Windows setup — 10 (+1)
 • versioned Windows setup — 72 (+5)

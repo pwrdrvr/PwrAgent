@@ -10,22 +10,35 @@ import {
 } from "../../../test/phase-probes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AgentMcpImportCandidate,
   AuthorizeMcpConnectionResponse,
+  BoatSignInProgress,
+  ListMcpConnectionToolsResponse,
+  McpConnectionAccess,
+  McpConnectionAccessWorkspace,
   McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { PluginsSettings as PluginsSettingsComponent } from "../PluginsSettings";
+import { McpServerIconBadge } from "../McpServerIconBadge";
+import { hasFlaggedRemoteHeaders, inspectRemoteHeaderRow } from "../RemoteConnectionFields";
+import {
+  resetCachedGithubEnterpriseHosts,
+  writeCachedGithubEnterpriseHosts,
+} from "../github-enterprise-discovery-cache";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 
 beforeEach(() => {
   vi.stubGlobal("__pwragentHomeDir", "/Users/operator");
+  resetCachedGithubEnterpriseHosts();
 });
 
 afterEach(() => {
   cleanup();
+  resetCachedGithubEnterpriseHosts();
   vi.unstubAllGlobals();
 });
 
@@ -134,15 +147,28 @@ function createDesktopApi(
   } as unknown as DesktopApi;
 }
 
-/** The PwrGit row in Settings → Plugins. It has no URL to find it by. */
+/**
+ * A working row keeps its sign-in, Disconnect, Edit and Remove in its drawer.
+ * Opens every closed row once the list has rendered.
+ */
+async function openRowDrawers(): Promise<void> {
+  await waitFor(() => {
+    expect(document.querySelector(".settings-mcp-row__toggle")).not.toBeNull();
+  });
+  for (const toggle of document.querySelectorAll<HTMLButtonElement>(
+    ".settings-mcp-row__toggle[aria-expanded='false']",
+  )) {
+    fireEvent.click(toggle);
+  }
+}
 
-/** Open Plugin store → Custom server, where the URL and local-command form lives. */
+/** The PwrGit row in Settings → Plugins & MCPs. It has no URL to find it by. */
+
+/** Open the Add server card from its front door at the top of the Installed list. */
 async function openCustomServerForm(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: "Plugin store" }))
-      .getByRole("button", { name: "Add server" }),
-  );
+  const composer = await screen.findByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+  fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+  await screen.findByRole("form", { name: "Add MCP server" });
 }
 
 async function findPwrGitRow(): Promise<HTMLElement> {
@@ -194,7 +220,7 @@ describe("PluginsSettings", () => {
     // put an `On` switch beside a `Not connected` state — both true, and
     // together a promise nothing could keep.
     const availabilitySwitch = row.queryByRole("switch", {
-      name: "Offer PwrGit to threads",
+      name: "Enable PwrGit",
     });
     if (configured) {
       expect(availabilitySwitch).toBeChecked();
@@ -236,7 +262,7 @@ describe("PluginsSettings", () => {
       screen.getByRole("heading", { name: "Suggested" }).compareDocumentPosition(article)
         & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(screen.getByText("No connections set up yet.", { exact: false })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Give your agents tools" })).toBeInTheDocument();
   });
 
   it.each([
@@ -734,7 +760,8 @@ describe("PluginsSettings", () => {
    * Codex times it out, and that timeout used to land on the retry: it ended
    * a live sign-in and blamed it for a failure it never had.
    */
-  it("does not blame a retry for the Codex sign-in the operator called off", async () => {
+  it.each([false, true])("does not blame a retry for the Codex sign-in the operator called off (attempt IDs=%s)", async (correlated) => {
+    let nextId = 0;
     type Emit = (event: {
       notification: { method: string; params: Record<string, unknown> };
     }) => void;
@@ -745,6 +772,7 @@ describe("PluginsSettings", () => {
       ...createDesktopApi([server({ name: "datadog", authStatus: "notLoggedIn" })]),
       reloadCodexMcpServers: reload,
       startCodexMcpServerLogin: vi.fn(async () => ({
+        ...(correlated ? { loginId: String(++nextId) } : {}),
         codexHome: CODEX_HOME,
         name: "datadog",
         authorizationUrl: "https://example.test/datadog-login",
@@ -767,12 +795,18 @@ describe("PluginsSettings", () => {
       expect(desktopApi.startCodexMcpServerLogin).toHaveBeenCalledTimes(2);
     });
 
+    act(() => {
+      emit?.({ notification: { method: "mcpServer/oauthLogin/completed", params: {
+        name: "datadog", threadId: "other-thread", loginId: "thread-login", success: true,
+      } } });
+    });
+    expect(reload).not.toHaveBeenCalled();
     // The called-off login times out first; the retry keeps waiting.
     act(() => {
       emit?.({
         notification: {
           method: "mcpServer/oauthLogin/completed",
-          params: { name: "datadog", success: false, error: "timed out" },
+          params: { name: "datadog", success: correlated, ...(correlated ? { loginId: "1" } : {}), error: "timed out" },
         },
       });
     });
@@ -785,7 +819,7 @@ describe("PluginsSettings", () => {
       emit?.({
         notification: {
           method: "mcpServer/oauthLogin/completed",
-          params: { name: "datadog", success: true },
+          params: { name: "datadog", success: true, ...(correlated ? { loginId: "2" } : {}) },
         },
       });
     });
@@ -876,10 +910,11 @@ describe("PluginsSettings", () => {
       .not.toBeInTheDocument();
 
     // Every other row, and the plugin store, stay usable.
+    await openRowDrawers();
     for (const name of ["Reauthorize", "Disconnect", "Edit", "Remove"]) {
       expect(datadogRow.getByRole("button", { name })).toBeEnabled();
     }
-    expect(screen.getByRole("button", { name: "Plugin store" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Browse catalog" })).toBeEnabled();
 
     // So a second sign-in can run beside the first.
     fireEvent.click(datadogRow.getByRole("button", { name: "Reauthorize" }));
@@ -1023,6 +1058,7 @@ describe("PluginsSettings", () => {
     }] });
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
+    await openRowDrawers();
     const disconnect = await screen.findByRole("button", { name: "Disconnect" });
     // The recoverable one has to say it is recoverable; that is the whole
     // distinction an operator is choosing between.
@@ -1080,220 +1116,12 @@ describe("PluginsSettings", () => {
       return article;
     }
 
-    it("connects hosted Sandboxer without CLI setup and offers cancellation", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "oauth",
-        serverUrl: "https://sandboxer.com/mcp", configured: false, state: "disconnected", enabled: false,
-      });
-      const api = managedApi([sandboxer]);
-      api.authorizeMcpConnection = vi.fn(() => new Promise<AuthorizeMcpConnectionResponse>(() => {}));
-      api.cancelMcpConnectionAuthorization = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      // Not signed in, it is a one-line suggestion that connects from there.
-      const suggestion = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(suggestion).getByText(/paid service/)).toBeInTheDocument();
-      expect(within(suggestion).queryByRole("switch")).toBeNull();
-      fireEvent.click(within(suggestion).getByRole("button", { name: "Connect Sandboxer" }));
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "hosted" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-      const waiting = (await screen.findByRole("button", { name: "Cancel sign-in to Sandboxer" })).closest("article")!;
-      expect(within(waiting).getByText("Finish signing in to Sandboxer in your browser.")).toBeInTheDocument();
-      fireEvent.click(within(waiting).getByRole("button", { name: "Cancel sign-in to Sandboxer" }));
-      await waitFor(() => expect(api.cancelMcpConnectionAuthorization).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-
-      // Its full setup opens in the plugin store, with the hosted path only.
-      fireEvent.click(within(screen.getByText("Sandboxer").closest("article")!)
-        .getByRole("button", { name: "Set up Sandboxer" }));
-      const row = within(within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article"));
-      expect(row.getByText(/separate from your PwrAgent/)).toBeInTheDocument();
-      expect(row.queryByRole("button", { name: "Get Sandboxer CLI" })).toBeNull();
-      expect(row.queryByRole("button", { name: "Copy setup command" })).toBeNull();
-      expect(row.queryByRole("button", { name: "Refresh status" })).toBeNull();
-      expect(row.getByRole("button", { name: "Connect Sandboxer" })).toBeInTheDocument();
-    });
-
-    it("offers explicit hosted/local selection and hosted reauthorization and disconnect", async () => {
-      const sandboxer = managed({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", serverUrl: "https://sandboxer.com/mcp" });
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
-      expect(row.getByRole("button", { name: "Reauthorize" })).toBeInTheDocument();
-      expect(row.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
-      chooseSelectOption(row.getByRole("combobox", { name: "Sandboxer connection method" }), "Local CLI · existing login or API key");
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "local_cli" }));
-    });
-
-    it("offers Sandboxer CLI status and compute controls without OAuth actions", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerRole: "compute", sandboxerCliState: "signed_in",
-        enabled: false, selectForNewThreads: false, toolApproval: "approve",
-        detail: "Signed in through the Sandboxer CLI.",
-        sandboxerAccount: { email: "operator@example.com", planDollars: 20, creditBalanceHours: 21.4 },
-      });
-      const api = managedApi([sandboxer], ["create_sandbox", "stop_sandbox"]);
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: sandboxer }));
-      api.openSandboxerLink = vi.fn(async () => ({ opened: true }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(row).queryByRole("button", { name: "Authorize" })).toBeNull();
-      expect(within(row).queryByRole("button", { name: "Disconnect" })).toBeNull();
-      expect(within(row).queryByRole("button", { name: "Remove" })).toBeNull();
-      expect(within(row).getByRole("button", { name: "Test connection" })).toBeInTheDocument();
-      expect(within(row).getByText(/allows its sandbox tools, including commands and file writes/)).toBeInTheDocument();
-      // The account that pays, and what it has left.
-      expect(within(row).getByText("operator@example.com")).toBeInTheDocument();
-      expect(within(row).getByText(/\$20\/month · 21\.4 h credit left/)).toBeInTheDocument();
-      expect(within(row).getByText(/^Turn on Offer to threads/)).toBeInTheDocument();
-      // Setup is done, so neither the ladder nor the explainer stays.
-      expect(within(row).queryByRole("list", { name: "Sandboxer setup" })).toBeNull();
-      expect(within(row).queryByText(/runs cloud Linux machines/)).toBeNull();
-      fireEvent.click(within(row).getByRole("button", { name: "Open dashboard" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenCalledWith("dashboard"));
-
-      // The launched command lives in the drawer, complete with --no-update.
-      expect(within(row).queryByText(/sbx mcp/)).toBeNull();
-      fireEvent.click(within(row).getByRole("button", { name: /^Sandboxer/ }));
-      expect(within(row).getByText("/usr/local/bin/sbx mcp --type small --ttl 1800 --no-update")).toBeInTheDocument();
-      fireEvent.click(within(row).getByRole("button", { name: "Machines & sizes" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("docs_machines"));
-
-      fireEvent.click(within(row).getByRole("button", { name: "Refresh status" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: "builtin:sandboxer" }));
-      await waitFor(() => expect(within(row).getByRole("button", { name: "Refresh status" })).toBeEnabled());
-    });
-
-    it("offers browser Connect to an unconfigured legacy profile without requiring CLI setup", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", configured: false, state: "disconnected", sandboxerCliState: "cli_missing",
-      });
-      const hosted = { ...sandboxer, authMode: "oauth" as const, serverUrl: "https://sandboxer.com/mcp", sandboxerCliState: undefined };
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => {
-        api.listMcpConnections = vi.fn(async () => ({ connections: [hosted] }));
-        return { connectionId: sandboxer.id, connection: hosted };
-      });
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: hosted }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
-      fireEvent.click(row.getByRole("button", { name: "Connect Sandboxer" }));
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "hosted" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-    });
-
-    it("folds Sandboxer to one line until its CLI is found, then explains it", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerCliState: "cli_missing", configured: false,
-        state: "temporarily_unavailable", enabled: false, toolApproval: "prompt",
-        detail: "Sandboxer CLI missing.",
-      });
-      const api = managedApi([sandboxer]);
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: sandboxer }));
-      api.openSandboxerLink = vi.fn(async () => ({ opened: true }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const compact = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(compact).getByText(/paid service/)).toBeInTheDocument();
-      expect(within(compact).queryByRole("button", { name: "Refresh status" })).toBeNull();
-      fireEvent.click(within(compact).getByRole("button", { name: "Learn more" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenCalledWith("home"));
-
-      fireEvent.click(within(compact).getByRole("button", { name: "Set up Sandboxer" }));
-      const row = within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article");
-      expect(within(row).getByText(/runs cloud Linux machines/)).toBeInTheDocument();
-      expect(within(row).queryByRole("button", { name: "Test connection" })).toBeNull();
-      const ladder = within(row).getByRole("list", { name: "Sandboxer setup" });
-      expect(within(ladder).getByText("Install CLI").closest("li")).toHaveAttribute("aria-current", "step");
-      fireEvent.click(within(row).getByRole("button", { name: "Get Sandboxer CLI" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("quickstart"));
-      fireEvent.click(within(row).getByRole("button", { name: "Pricing" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("pricing"));
-
-      // Setup happens in a terminal; coming back to the window checks again.
-      fireEvent.focus(window);
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: "builtin:sandboxer" }));
-    });
-
-    it("keeps a Local CLI setup's state in its suggestion and leaves Connect to the full setup", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerCliState: "not_signed_in", configured: false,
-        state: "disconnected", enabled: false, toolApproval: "prompt",
-      });
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const suggestion = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(suggestion).getByText("Local CLI \u00b7 Not signed in")).toBeInTheDocument();
-      // Connect would switch to the hosted service; the choice lives in Set up.
-      expect(within(suggestion).queryByRole("button", { name: "Connect Sandboxer" })).toBeNull();
-      expect(within(suggestion).getByRole("button", { name: "Set up Sandboxer" })).toBeInTheDocument();
-      expect(api.setSandboxerTransport).not.toHaveBeenCalled();
-    });
-
-    it("closes Sandboxer's store page onto its row once it is connected", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "oauth",
-        serverUrl: "https://sandboxer.com/mcp", configured: false, state: "disconnected", enabled: false,
-      });
-      const connected = { ...sandboxer, configured: true, state: "ready" as const, enabled: true };
-      const api = managedApi([sandboxer]);
-      api.listMcpConnections = vi.fn()
-        .mockResolvedValueOnce({ connections: [sandboxer] })
-        .mockResolvedValue({ connections: [connected] });
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: connected }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      fireEvent.click(within((await screen.findByText("Sandboxer")).closest("article")!)
-        .getByRole("button", { name: "Set up Sandboxer" }));
-      const page = screen.getByRole("dialog", { name: "Sandboxer" });
-      fireEvent.click(within(page).getByRole("button", { name: "Connect Sandboxer" }));
-
-      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-      const row = document.querySelector("[data-connection-id='builtin:sandboxer']")!;
-      await waitFor(() => expect(row).toHaveClass("settings-mcp-row--revealed"));
-      expect(screen.queryByRole("heading", { name: "Suggested" })).not.toBeInTheDocument();
-    });
-
-    it("copies sbx onboard for an operator who still needs an account or a plan", async () => {
-      for (const [sandboxerCliState, step, headline] of [
-        ["not_signed_in", "Sign in", "Not signed in"],
-        ["no_plan", "Finish account setup", "No plan"],
-      ] as const) {
-        const sandboxer = managed({
-          id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-          serverUrl: "sandboxer:compute", sandboxerCliState, configured: false,
-          state: "disconnected", enabled: false, toolApproval: "prompt",
-          detail: "Run /usr/local/bin/sbx onboard in a terminal.",
-          ...(sandboxerCliState === "no_plan" ? { sandboxerAccount: { email: "operator@example.com" } } : {}),
-        });
-        const api = managedApi([sandboxer]);
-        const copyText = vi.fn().mockResolvedValue(undefined);
-        api.copyText = copyText;
-        const view = render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-        // Until it works, its setup lives in the plugin store.
-        fireEvent.click(within((await screen.findByText("Sandboxer")).closest("article")!)
-          .getByRole("button", { name: "Set up Sandboxer" }));
-        const row = within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article");
-        expect(within(row).getByText(headline)).toBeInTheDocument();
-        const ladder = within(row).getByRole("list", { name: "Sandboxer setup" });
-        expect(within(ladder).getByText(step).closest("li")).toHaveAttribute("aria-current", "step");
-        // Signed in but unable to start a machine: the switch would promise
-        // threads something every create would refuse.
-        expect(within(row).queryByLabelText("Offer Sandboxer to threads")).toBeNull();
-        fireEvent.click(within(row).getByRole("button", { name: "Copy setup command" }));
-        await waitFor(() => expect(copyText).toHaveBeenCalledWith("/usr/local/bin/sbx onboard"));
-        expect(await within(row).findByRole("button", { name: "Copied" })).toBeInTheDocument();
-        if (sandboxerCliState === "no_plan") {
-          expect(within(row).getByText(/no plan yet/)).toBeInTheDocument();
-          expect(within(row).getAllByText("Signed in").length).toBeGreaterThan(0);
-        }
-        view.unmount();
-      }
-    });
+    /** A row's policy past Offer lives in its drawer, closed until opened. */
+    function openDrawer(article: HTMLElement): HTMLElement {
+      const toggle = article.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!;
+      if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+      return article;
+    }
 
     /**
      * The Codex list below has always shown every tool of every server; a
@@ -1368,6 +1196,7 @@ describe("PluginsSettings", () => {
         render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
       });
       const article = (await screen.findByText("Native app", { exact: true })).closest("article")!;
+      await openRowDrawers();
       fireEvent.click(within(article).getByRole("button", { name: "Edit" }));
       const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
       const token = dialog.getByLabelText("Session bearer token");
@@ -1417,6 +1246,7 @@ describe("PluginsSettings", () => {
         expect(row.getByRole("status")).toHaveTextContent("Testing Native app...");
       }
       const reads = vi.mocked(api.listMcpConnectionTools!).mock.calls.length;
+      await openRowDrawers();
       fireEvent.click(row.getByRole("button", { name: "Edit" }));
       const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
       if (token) fireEvent.change(dialog.getByLabelText("Session bearer token"), { target: { value: token } });
@@ -1438,6 +1268,27 @@ describe("PluginsSettings", () => {
       fireEvent.click(row.getByRole("button", { name: "Test connection" }));
       await waitFor(() => expect(row.getByRole("status")).toHaveTextContent(/Connection test passed/));
       expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(reads + 1);
+    });
+
+    it("keeps a later opt-out when saving an unrelated edit", async () => {
+      const connection = managed({ autoReauthorize: true });
+      const api = managedApi([connection]);
+      api.updateMcpConnection = vi.fn(async () => ({ connectionId: connection.id, connection }));
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await openRowDrawers();
+      fireEvent.click(within(await findRow("Datadog")).getByRole("button", { name: "Edit" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
+      fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Renamed" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(api.updateMcpConnection).toHaveBeenCalled());
+      expect(vi.mocked(api.updateMcpConnection).mock.calls[0][0]).not.toHaveProperty("autoReauthorize");
+    });
+
+    it("does not probe a parked server awaiting OAuth", async () => {
+      const api = managedApi([managed({ enabled: false, configured: false, state: "disconnected", autoReauthorize: true })]);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await findRow("Datadog");
+      expect(api.listMcpConnectionTools).not.toHaveBeenCalled();
     });
 
     it("does not ask a connection that cannot answer", async () => {
@@ -1493,6 +1344,48 @@ describe("PluginsSettings", () => {
       expect(row.queryByText("fixture_tool")).not.toBeInTheDocument();
     });
 
+    /**
+     * A working row keeps its sign-in, Disconnect, Edit and Remove in its
+     * drawer; a row that needs one of them keeps them on the row. A
+     * background token refresh is still a working row, and a failed tool
+     * listing is not.
+     */
+    it.each([
+      { name: "signed in and listing", overrides: {}, failListing: false, onRow: false },
+      { name: "refreshing its token", overrides: { state: "refreshing" as const }, failListing: false, onRow: false },
+      { name: "not offered (parked)", overrides: { enabled: false }, failListing: false, onRow: false },
+      { name: "signed in but its listing failed", overrides: {}, failListing: true, onRow: true },
+      { name: "a lapsed sign-in", overrides: { state: "reauthorization_required" as const }, failListing: false, onRow: true },
+      { name: "never signed in", overrides: { configured: false, state: "disconnected" as const }, failListing: false, onRow: true },
+    ])("puts Edit and Remove on the row only when it needs them: $name", async ({ overrides, failListing, onRow }) => {
+      const api = managedApi([managed(overrides)]);
+      if (failListing) {
+        api.listMcpConnectionTools = vi.fn(async () => {
+          throw new Error("upstream answered 502");
+        });
+      }
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const article = await findRow("Datadog");
+      if (failListing) {
+        await waitFor(() => expect(article).toHaveAttribute("data-health", "failed"));
+      } else {
+        // Rows without working credentials never list tools; let any
+        // listing that does start settle before reading the row.
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      const header = within(article.querySelector<HTMLElement>(".settings-mcp-row__main")!);
+      for (const action of ["Edit", "Remove"]) {
+        expect(header.queryByRole("button", { name: action }) !== null).toBe(onRow);
+      }
+      // Either way the actions are reachable once the row is open.
+      openDrawer(article);
+      expect(within(article).getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      expect(within(article).getAllByRole("button", { name: "Remove" })).toHaveLength(1);
+    });
+
     it("says when a listing failed, instead of claiming an empty server", async () => {
       const api = managedApi([managed()]);
       api.listMcpConnectionTools = vi.fn(async () => {
@@ -1517,19 +1410,26 @@ describe("PluginsSettings", () => {
      * thread may use the connection at all; the other decides whether a new
      * thread starts with it already chosen.
      */
-    it("keeps selecting for new threads apart from offering to threads", async () => {
+    it("shows Enabled and In new threads on the row, apart from each other", async () => {
       const api = managedApi([managed()]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
-      const offer = row.getByRole("switch", { name: "Offer Datadog to threads" });
+      // Both on the closed row: the switch that decides whether a new thread
+      // gets the server used to wait in the drawer.
+      const article = await findRow("Datadog");
+      expect(
+        article.querySelector(".settings-mcp-row__toggle")?.getAttribute("aria-expanded"),
+      ).toBe("false");
+      const row = within(article);
+      const enabled = row.getByRole("switch", { name: "Enable Datadog" });
       const newThreads = row.getByRole("switch", {
-        name: "Select Datadog for new threads",
+        name: "Turn Datadog on in new threads",
       });
-      expect(offer).toBeChecked();
+      expect(enabled).toBeChecked();
       expect(newThreads).not.toBeChecked();
-      expect(row.getByText("Offer to threads")).toBeInTheDocument();
-      expect(row.getByText("Select for new threads")).toBeInTheDocument();
+      expect(row.getByText("Enabled")).toBeInTheDocument();
+      expect(row.getByText("In new threads")).toBeInTheDocument();
+      expect(row.getByText(/^Off in new threads/)).toBeInTheDocument();
 
       fireEvent.click(newThreads);
       await waitFor(() => {
@@ -1542,7 +1442,7 @@ describe("PluginsSettings", () => {
       // running thread quietly gaining a server.
       expect(
         await screen.findByText(
-          "New threads start with Datadog selected. Existing threads are unchanged.",
+          "New threads start with Datadog on. Existing threads keep their own choice.",
         ),
       ).toBeInTheDocument();
       expect(api.setMcpConnectionEnabled).not.toHaveBeenCalled();
@@ -1552,7 +1452,7 @@ describe("PluginsSettings", () => {
       const api = managedApi([managed()]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const field = row.getByRole("combobox", { name: "Tool approval" });
       // Absent reads as Codex's own rule, and its line says what that means.
       expect(field).toHaveTextContent("Ask before changes");
@@ -1584,7 +1484,7 @@ describe("PluginsSettings", () => {
       })]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       const projects = within(row.getByRole("group", { name: "Projects" }));
       // Without the Directories lens a project shows as owner/repo.
       const field = projects.getByRole("combobox", { name: "Tool approval in pwrdrvr/pwrapps" });
@@ -1626,7 +1526,7 @@ describe("PluginsSettings", () => {
         projectToolApprovals: [{ repository: "github.com/pwrdrvr/pwrapps", toolApproval: "prompt" }],
       })]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const projects = within(within(await findRow("Datadog")).getByRole("group", { name: "Projects" }));
+      const projects = within(within(openDrawer(await findRow("Datadog"))).getByRole("group", { name: "Projects" }));
       fireEvent.click(projects.getByRole("button", { name: "Add project" }));
       fireEvent.change(projects.getByRole("textbox", { name: "Repository" }), {
         target: { value: "https://github.com/pwrdrvr/PwrApps" },
@@ -1669,7 +1569,7 @@ describe("PluginsSettings", () => {
         return () => undefined;
       });
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within(await findRow("Datadog"));
+      const row = within(openDrawer(await findRow("Datadog")));
       chooseSelectOption(row.getByRole("combobox", { name: "Tool approval" }), "Allow all tools");
       const notice = await screen.findByText("Datadog runs every tool without asking.");
 
@@ -1681,49 +1581,85 @@ describe("PluginsSettings", () => {
       expect(screen.queryByText("Broker restarting")).toBeNull();
     });
 
-    it("offers Sandboxer cleanup when PRs close, on by default, on Sandboxer only", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerRole: "compute", sandboxerCliState: "signed_in",
-        enabled: true, selectForNewThreads: false, toolApproval: "prompt",
+    /** Holds each list read until the test answers it, oldest first unless told otherwise. */
+    function heldListReads(api: DesktopApi) {
+      const held: Array<(connections: McpConnectionStatus[]) => void> = [];
+      vi.mocked(api.listMcpConnections!).mockImplementation(
+        () => new Promise((resolve) => {
+          held.push((connections) => resolve({ connections }));
+        }),
+      );
+      return held;
+    }
+
+    it("shares list reads across a burst of change events", async () => {
+      const api = managedApi([managed()]);
+      let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+      api.onMcpConnectionsChanged = vi.fn((listener) => {
+        announce = listener;
+        return () => undefined;
       });
-      const api = managedApi([managed(), sandboxer]);
-      api.setSandboxerCleanupOnPrClose = vi.fn(async () => ({
-        connectionId: "builtin:sandboxer",
-        connection: { ...sandboxer, sandboxerCleanupOnPrClose: false },
-      }));
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await findRow("Datadog");
+      const before = vi.mocked(api.listMcpConnections!).mock.calls.length;
+      const held = heldListReads(api);
 
-      const datadog = within(await findRow("Datadog"));
-      expect(datadog.queryByText("Clean up when PRs close")).toBeNull();
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
-      const cleanup = row.getByRole("switch", {
-        name: "Clean up Sandboxer sandboxes when PRs close",
+      // Before the fix each event started its own full list read.
+      await act(async () => {
+        for (let event = 0; event < 5; event++) announce?.({ connectionIds: ["datadog"] });
       });
-      // Absent reads as on.
-      expect(cleanup).toBeChecked();
-      expect(row.getByText("Clean up when PRs close")).toBeInTheDocument();
-      expect(row.getByText(/Without a delete tool, PwrAgent stops it/)).toBeInTheDocument();
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(1);
 
-      fireEvent.click(cleanup);
-      await waitFor(() => {
-        expect(api.setSandboxerCleanupOnPrClose).toHaveBeenCalledWith({
-          enabled: false,
-        });
-      });
-      expect(
-        await screen.findByText(
-          "PwrAgent leaves sandboxes running when a thread's PRs merge or close.",
-        ),
-      ).toBeInTheDocument();
-      expect(api.setMcpConnectionSelectForNewThreads).not.toHaveBeenCalled();
+      // The events that came in while it ran share one more read.
+      await act(async () => held[0]!([managed()]));
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(2);
+      await act(async () => held[1]!([managed()]));
+      expect(vi.mocked(api.listMcpConnections!).mock.calls.length - before).toBe(2);
     });
 
-    it("offers attaching pasted Linear images once, with no Linear connection", async () => {
+    it("keeps a newer list answer when an older read answers last", async () => {
       const api = managedApi([managed()]);
+      let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+      api.onMcpConnectionsChanged = vi.fn((listener) => {
+        announce = listener;
+        return () => undefined;
+      });
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      const row = within(openDrawer(await findRow("Datadog")));
+      const held = heldListReads(api);
+      const linear = managed({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" });
+
+      // A background read starts, then an action's read starts after it and answers first.
+      await act(async () => {
+        announce?.({ connectionIds: ["datadog"] });
+      });
+      chooseSelectOption(row.getByRole("combobox", { name: "Tool approval" }), "Allow all tools");
+      await waitFor(() => expect(held).toHaveLength(2));
+      await act(async () => held[1]!([managed(), linear]));
+      expect(await screen.findByText("Linear")).toBeInTheDocument();
+
+      // Before the fix the older answer replaced the newer one and Linear vanished.
+      await act(async () => held[0]!([managed()]));
+      expect(screen.getByText("Linear")).toBeInTheDocument();
+    });
+
+    const linearConnection = (overrides: Partial<McpConnectionStatus> = {}) =>
+      managed({
+        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
+        linearPasteImages: true,
+        ...overrides,
+      });
+
+    async function findLinearRow() {
+      const endpoint = await screen.findByText("https://mcp.linear.app/mcp");
+      return endpoint.closest("article")!;
+    }
+
+    it("offers attaching pasted Linear images on the Linear connection's row only", async () => {
       let enabled = true;
+      const api = managedApi([managed(), linearConnection()]);
       api.listMcpConnections = vi.fn(async () => ({
-        connections: [managed()],
+        connections: [managed(), linearConnection({ linearPasteImages: enabled })],
         linearPasteImages: enabled,
       }));
       api.setLinearPasteImages = vi.fn(async (request: { enabled: boolean }) => {
@@ -1731,12 +1667,15 @@ describe("PluginsSettings", () => {
       });
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const toggle = await screen.findByRole("switch", {
+      const row = openDrawer(await findLinearRow());
+      const toggle = within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
       });
       expect(toggle).toBeChecked();
-      expect(screen.getByText(/attached while their links are fresh/)).toBeInTheDocument();
-      // One control: the connection rows carry none of their own.
+      // One control, on Linear's row: not page-wide, not on another row.
+      expect(screen.getAllByRole("switch", {
+        name: "Attach images in text pasted from Linear",
+      })).toHaveLength(1);
       expect(within(await findRow("Datadog")).queryByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeNull();
@@ -1748,54 +1687,74 @@ describe("PluginsSettings", () => {
       expect(
         await screen.findByText("Text pasted from Linear is left as it is."),
       ).toBeInTheDocument();
-      expect(toggle).not.toBeChecked();
+      await waitFor(() => {
+        expect(within(row).getByRole("switch", {
+          name: "Attach images in text pasted from Linear",
+        })).not.toBeChecked();
+      });
     });
 
-    it("says older Linear links come through an offered Linear connection", async () => {
-      const linear = managed({
-        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
-        linearPasteImages: true,
-      });
-      const api = managedApi([linear]);
-      api.listMcpConnections = vi.fn(async () => ({
-        connections: [linear],
-        linearPasteImages: true,
-      }));
+    it("says older Linear links download through an offered Linear connection", async () => {
+      const api = managedApi([linearConnection()]);
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
       expect(
-        await screen.findByText(/downloaded through your Linear connection/),
+        within(openDrawer(await findLinearRow())).getByText(/download through this connection/),
       ).toBeInTheDocument();
-      expect(screen.getAllByRole("switch", {
+    });
+
+    it("does not promise older Linear links through a connection no thread is offered", async () => {
+      const api = managedApi([linearConnection({ enabled: false })]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const row = openDrawer(await findLinearRow());
+      expect(within(row).getByText(/Enable this connection to attach older ones/)).toBeInTheDocument();
+      expect(within(row).queryByText(/download through this connection/)).toBeNull();
+    });
+
+    it("keeps the Linear setting on a signed-out Linear row, which says to sign in", async () => {
+      // The row withholds Offer and the rest of its policy until it is
+      // signed in, but a fresh paste still attaches images, so the switch
+      // that turns that off stays.
+      const api = managedApi([
+        linearConnection({ configured: false, state: "disconnected", enabled: false }),
+      ]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const row = openDrawer(await findLinearRow());
+      expect(within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
-      })).toHaveLength(1);
+      })).toBeChecked();
+      expect(within(row).queryByRole("switch", { name: "Enable Linear" })).toBeNull();
+      expect(within(row).getByText(/Sign in to Linear to attach older ones/)).toBeInTheDocument();
     });
 
-    it("does not promise older Linear links through a signed-out connection", async () => {
-      const linear = managed({
-        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
-        linearPasteImages: true, configured: false, state: "disconnected",
-      });
-      const api = managedApi([linear]);
+    it("says to turn on the gateway, not to offer the connection, when the gateway is off", async () => {
+      const api = managedApi([linearConnection()]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      const snapshot = createSnapshot();
+      snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as never;
+      render(<PluginsSettings desktopApi={api} snapshot={snapshot} />);
+
+      const row = openDrawer(await findLinearRow());
+      expect(within(row).getByText(/Turn on the managed MCP gateway/)).toBeInTheDocument();
+      expect(within(row).queryByText(/Enable this connection to attach/)).toBeNull();
+    });
+
+    it("offers no Linear setting without a Linear connection that reports it", async () => {
+      // A peer's list, or an older owner's, leaves the field off the row.
+      const api = managedApi([managed(), linearConnection({ linearPasteImages: undefined })]);
       api.listMcpConnections = vi.fn(async () => ({
-        connections: [linear],
+        connections: [managed(), linearConnection({ linearPasteImages: undefined })],
         linearPasteImages: true,
       }));
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      expect(
-        await screen.findByText(/attached while their links are fresh/),
-      ).toBeInTheDocument();
-    });
-
-    it("does not offer the Linear setting when the list omits it, as a peer's does", async () => {
-      const api = managedApi([managed()]);
-      api.setLinearPasteImages = vi.fn(async () => undefined);
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-
-      await findRow("Datadog");
+      await findLinearRow();
       expect(screen.queryByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeNull();
@@ -1821,6 +1780,7 @@ describe("PluginsSettings", () => {
         connectionId: "datadog",
       });
 
+      await openRowDrawers();
       fireEvent.click(row.getByRole("button", { name: "Reauthorize" }));
 
       await waitFor(() => {
@@ -1831,7 +1791,7 @@ describe("PluginsSettings", () => {
       });
     });
 
-    it("says a connection waiting on a sign-in is skipped for now", async () => {
+    it("says a connection waiting on a sign-in needs it, not that new threads get it", async () => {
       const api = managedApi([
         managed({
           selectForNewThreads: true,
@@ -1842,35 +1802,250 @@ describe("PluginsSettings", () => {
 
       const row = within(await findRow("Datadog"));
       // The preference stands, but seeding skips a connection whose sign-in
-      // stopped working, so the hint must not promise the next thread it.
+      // stopped working, so the row must not promise the next thread it.
       expect(
-        row.getByRole("switch", { name: "Select Datadog for new threads" }),
+        row.getByRole("switch", { name: "Turn Datadog on in new threads" }),
       ).toBeChecked();
-      expect(
-        row.getByText("New threads skip it until it is signed in again."),
-      ).toBeInTheDocument();
-      expect(
-        row.queryByText(/New threads start with it selected/),
-      ).not.toBeInTheDocument();
+      expect(row.getByText(/Authorize this connection again/)).toBeInTheDocument();
+      expect(row.queryByText(/On in every new thread/)).not.toBeInTheDocument();
     });
 
-    it("never shows a parked connection as selected for new threads", async () => {
+    it("keeps a disabled connection's new-thread choice in view, dimmed, for when it comes back", async () => {
       const api = managedApi([
         managed({ enabled: false, selectForNewThreads: true }),
       ]);
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      // A signed-in parked row still loads its tool list after the row appears.
+      await act(async () => {
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      });
 
       const row = within(await findRow("Datadog"));
       const newThreads = row.getByRole("switch", {
-        name: "Select Datadog for new threads",
+        name: "Turn Datadog on in new threads",
       });
-      // The preference is kept for when the connection is offered again, but
-      // a parked connection is not seeded -- `On` here would be a promise the
-      // next thread breaks.
-      expect(newThreads).not.toBeChecked();
+      // Enabling the connection again brings this choice back, so it shows
+      // as stored, dimmed beside the Enabled switch that holds it. Shown off,
+      // it would turn itself on when the connection came back.
+      expect(newThreads).toBeChecked();
       expect(newThreads).toBeDisabled();
-      expect(row.getByText("Offer it to threads first.")).toBeInTheDocument();
-      expect(row.getByText("Parked")).toBeInTheDocument();
+      expect(row.getByRole("switch", { name: "Enable Datadog" })).not.toBeChecked();
+      expect(row.getByText("Disabled")).toBeInTheDocument();
+      expect(row.getByText(/until you enable it again/)).toBeInTheDocument();
+    });
+
+    describe("after a sign-in somewhere else", () => {
+      const reported = (workspaces: McpConnectionAccessWorkspace[]): McpConnectionAccess => ({
+        state: "reported",
+        source: "list_workspaces",
+        workspaces,
+      });
+      const allPermissions = ["apps:read", "apps:write", "versions:reserve", "versions:preview", "versions:promote", "versions:rollback"];
+      const threeWorkspaces: McpConnectionAccessWorkspace[] = [
+        { id: "personal", name: "Personal", role: "owner", permissions: allPermissions },
+        { id: "demos", name: "PwrApps demos", role: "owner", permissions: allPermissions },
+        { id: "pwrdrvr", name: "PwrDrvr", role: "owner", permissions: allPermissions },
+      ];
+      const platform: McpConnectionAccessWorkspace = {
+        id: "platform",
+        name: "PwrApps platform",
+        role: "operator",
+        platform: true,
+        permissions: allPermissions,
+      };
+
+      function announcingApi(
+        connection: McpConnectionStatus,
+        answers: Partial<ListMcpConnectionToolsResponse>[],
+      ) {
+        const api = managedApi([connection]);
+        let announce: ((event: { connectionIds: string[] }) => void) | undefined;
+        api.onMcpConnectionsChanged = vi.fn((listener) => {
+          announce = listener;
+          return () => undefined;
+        });
+        api.listMcpConnectionTools = vi.fn(async (request) => ({
+          connectionId: request.connectionId,
+          tools: ["list_apps", "list_workspaces"],
+          fetchedAt: 1,
+          ...(answers.length > 1 ? answers.shift() : answers[0]),
+        }));
+        return {
+          api,
+          announce: async (next: McpConnectionStatus) => {
+            vi.mocked(api.listMcpConnections!).mockResolvedValue({ connections: [next] });
+            await act(async () => {
+              announce?.({ connectionIds: [next.id] });
+            });
+          },
+        };
+      }
+
+      /**
+       * PwrAgent 1.6.27: reauthorizing in another window, or through an
+       * agent, added a workspace, but the row still showed the old account
+       * because the tool list and `configured` were unchanged.
+       */
+      it("re-reads a row whose catalog revision changed, though its tools did not", async () => {
+        const before = managed({ discovery: { state: "ready", revision: 1 } });
+        const { api, announce } = announcingApi(before, [
+          { access: reported(threeWorkspaces) },
+          { access: reported([...threeWorkspaces, platform]) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const article = await findRow("Datadog");
+        const row = within(openDrawer(article));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+
+        expect(await row.findByText("4 workspaces")).toBeInTheDocument();
+        expect(row.getByText("2 tools")).toBeInTheDocument();
+        const entry = row.getByText("PwrApps platform").closest("li")!;
+        expect(within(entry).getByText("Platform")).toBeInTheDocument();
+        expect(within(entry).getByText("operator")).toBeInTheDocument();
+        expect(within(entry).getByText(allPermissions.join(", "))).toBeInTheDocument();
+        expect(within(entry).queryByText("Production")).toBeNull();
+        // Server-granted rights are not PwrAgent's approval setting.
+        expect(row.getByText(/Granted by the server to the signed-in account/)).toBeInTheDocument();
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(2);
+      });
+
+      it("does not re-read for an announcement that changed nothing it shows", async () => {
+        const connection = managed({ discovery: { state: "ready", revision: 4 } });
+        const { api, announce } = announcingApi(connection, [{ access: reported(threeWorkspaces) }]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 4 } }));
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(1);
+      });
+
+      it("re-reads when Tool approval changes, which decides whether access is read unasked", async () => {
+        const connection = managed({ discovery: { state: "ready", revision: 3 }, toolApproval: "prompt" });
+        const { api, announce } = announcingApi(connection, [
+          { access: { state: "needs_confirmation", source: "list_workspaces" } },
+          { access: reported(threeWorkspaces) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText(/PwrAgent reads it when you check/)).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 3 }, toolApproval: "auto" }));
+        expect(await row.findByText("3 workspaces")).toBeInTheDocument();
+        expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(2);
+        expect(api.listMcpConnectionTools).toHaveBeenLastCalledWith({ connectionId: "datadog" });
+      });
+
+      it("drops an answer from before the revision changed", async () => {
+        const { api, announce } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), []);
+        let answerOld!: (value: ListMcpConnectionToolsResponse) => void;
+        vi.mocked(api.listMcpConnectionTools!)
+          .mockImplementationOnce(async () => await new Promise((resolve) => {
+            answerOld = resolve;
+          }))
+          .mockImplementationOnce(async (request) => ({
+            connectionId: request.connectionId,
+            tools: ["list_workspaces"],
+            fetchedAt: 2,
+            access: reported([...threeWorkspaces, platform]),
+          }));
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        await waitFor(() => expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(1));
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+        expect(await row.findByText("4 workspaces")).toBeInTheDocument();
+        await act(async () => {
+          answerOld({
+            connectionId: "datadog",
+            tools: ["list_workspaces"],
+            fetchedAt: 1,
+            access: reported(threeWorkspaces.slice(0, 1)),
+          });
+        });
+        expect(row.getByText("4 workspaces")).toBeInTheDocument();
+        expect(row.queryByText("1 workspace")).toBeNull();
+      });
+
+      it("checks access only when asked, wherever approval would ask first", async () => {
+        const { api } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [
+          { access: { state: "needs_confirmation", source: "list_workspaces" } },
+          { access: reported([{ id: "personal", name: "Personal", permissions: [] }]) },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText(/PwrAgent reads it when you check/)).toBeInTheDocument();
+
+        fireEvent.click(row.getByRole("button", { name: "Check access" }));
+        await waitFor(() => {
+          expect(api.listMcpConnectionTools).toHaveBeenLastCalledWith({
+            connectionId: "datadog",
+            refresh: true,
+            readAccess: true,
+          });
+        });
+        expect(await row.findByText("1 workspace")).toBeInTheDocument();
+        expect(row.getByText("No permissions")).toBeInTheDocument();
+        expect(row.getByRole("button", { name: "Check again" })).toBeInTheDocument();
+      });
+
+      it("marks production only where the server says so, and says when a check failed", async () => {
+        const { api, announce } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [
+          { access: reported([{ id: "live", name: "Live", production: true, permissions: ["apps:read"] }]) },
+          { access: { state: "failed", source: "list_workspaces", message: "The server did not answer the access check." } },
+        ]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        const entry = (await row.findByText("Live")).closest("li")!;
+        expect(within(entry).getByText("Production")).toBeInTheDocument();
+
+        await announce(managed({ discovery: { state: "ready", revision: 2 } }));
+        expect(await row.findByText("The server did not answer the access check.")).toBeInTheDocument();
+        expect(row.queryByText("Live")).toBeNull();
+      });
+
+      it("shows no Access line for a server that does not report it", async () => {
+        const api = managedApi([managed({ discovery: { state: "ready", revision: 1 } })], ["search"]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("1 tool")).toBeInTheDocument();
+        expect(row.queryByText("Access")).toBeNull();
+        expect(row.queryByRole("button", { name: /Check access/ })).toBeNull();
+      });
+
+      it("offers the server's own name for an address label, and renames without reconnecting", async () => {
+        const saved = managed({ displayName: "Example", discovery: { state: "ready", revision: 1 } });
+        const { api } = announcingApi(saved, [{ serverName: "Example Cloud" }]);
+        api.updateMcpConnection = vi.fn(async () => ({
+          connectionId: "datadog",
+          connection: { ...saved, displayName: "Example Cloud" },
+        }));
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const article = await screen.findByText("https://mcp.example.com/mcp").then((node) => node.closest("article")!);
+        const row = within(openDrawer(article));
+        expect(await row.findByText(/This server calls itself Example Cloud/)).toBeInTheDocument();
+
+        vi.mocked(api.listMcpConnections!).mockResolvedValue({
+          connections: [{ ...saved, displayName: "Example Cloud" }],
+        });
+        fireEvent.click(row.getByRole("button", { name: "Rename to Example Cloud" }));
+        await waitFor(() => {
+          expect(api.updateMcpConnection).toHaveBeenCalledWith({
+            connectionId: "datadog",
+            displayName: "Example Cloud",
+          });
+        });
+        expect(await screen.findByText("Example is now Example Cloud.")).toBeInTheDocument();
+      });
+
+      it("leaves a name the operator chose alone", async () => {
+        const { api } = announcingApi(managed({ discovery: { state: "ready", revision: 1 } }), [{ serverName: "Example Cloud" }]);
+        render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+        const row = within(openDrawer(await findRow("Datadog")));
+        expect(await row.findByText("2 tools")).toBeInTheDocument();
+        expect(row.queryByText(/This server calls itself/)).toBeNull();
+      });
     });
   });
 });
@@ -1891,6 +2066,7 @@ describe("PluginsSettings dialogs, keyboard", () => {
     }] });
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
+    await openRowDrawers();
     const edit = await screen.findByRole("button", { name: "Edit" });
     openFrom(edit);
     const editDialog = screen.getByRole("dialog", { name: "Edit connection" });
@@ -1903,6 +2079,9 @@ describe("PluginsSettings dialogs, keyboard", () => {
     const remove = screen.getByRole("button", { name: "Remove" });
     openFrom(remove);
     const removeDialog = screen.getByRole("dialog", { name: "Remove connection?" });
+    expect(
+      within(removeDialog).getByRole("button", { name: "Remove connection" }),
+    ).toHaveClass("button--danger");
     expect(removeDialog.contains(document.activeElement)).toBe(true);
     expect(tabEscapes(removeDialog)).toEqual({ forward: [], backward: [] });
     pressEscape();
@@ -2007,7 +2186,7 @@ describe("PluginsSettings GitHub connection", () => {
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
     const setUp = await screen.findByRole("button", { name: "Set up GitHub" });
-    expect(rowNames()).toEqual(["PwrGit", "Datadog", "PwrSnap", "GitHub"]);
+    expect(rowNames()).toEqual(["PwrGit", "Datadog", "PwrSnap", "GitHub", "GitHub Enterprise"]);
     const suggested = screen.getByRole("heading", { name: "Suggested" });
     expect(suggested.compareDocumentPosition(screen.getByText("PwrSnap")) & Node.DOCUMENT_POSITION_FOLLOWING)
       .toBeTruthy();
@@ -2036,15 +2215,14 @@ describe("PluginsSettings GitHub connection", () => {
         connections: [
           status({ id: "builtin:pwrsnap", displayName: "PwrSnap", kind: "pwrsnap", authMode: "none", configured: false }),
           status({ id: "builtin:pwrgit", displayName: "PwrGit", kind: "pwrgit", authMode: "none" }),
-          status({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", configured: false }),
         ],
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     expect(within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label")))
-      .toEqual(["PwrSnap", "PwrGit", "GitHub", "Sandboxer", "Custom server"]);
+      .toEqual(["PwrSnap", "PwrGit", "GitHub", "GitHub Enterprise", "Custom server"]);
     // Each known plugin wears its own published mark; Custom server is not
     // one product, so it has none.
     expect(within(store).getAllByRole("region").map((tile) =>
@@ -2054,16 +2232,19 @@ describe("PluginsSettings GitHub connection", () => {
       .toBeInTheDocument();
     expect(within(store).getByRole("button", { name: "Add GitHub" })).toBeInTheDocument();
 
+    // Custom server hands off to the Add server card on the page: there is
+    // no second form inside the store to get lost in.
     fireEvent.click(within(store).getByRole("button", { name: "Add server" }));
-    const custom = screen.getByRole("dialog", { name: "Custom server" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const custom = await screen.findByRole("form", { name: "Add MCP server" });
     const types = within(within(custom).getByRole("radiogroup", { name: "Server type" })).getAllByRole("radio");
     expect(types.map((radio) => radio.textContent)).toEqual([
       expect.stringMatching(/^Server URL/),
       expect.stringMatching(/^Local command/),
     ]);
 
-    // Back returns to the catalog; Show closes the store onto the row.
-    fireEvent.click(within(custom).getByRole("button", { name: /Plugin store/ }));
+    // Show closes the store onto the row.
+    fireEvent.click(screen.getByRole("button", { name: "Browse catalog" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "Plugin store" }))
       .getByRole("button", { name: "Show PwrGit" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -2083,8 +2264,8 @@ describe("PluginsSettings GitHub connection", () => {
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-    expect(rowNames()).toEqual(["PwrGit", "GitHub", "Datadog"]);
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
+    expect(rowNames()).toEqual(["PwrGit", "GitHub", "Datadog", "GitHub Enterprise"]);
     expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     const tile = within(store).getByRole("region", { name: "GitHub" });
@@ -2110,24 +2291,28 @@ describe("PluginsSettings GitHub connection", () => {
         connections: [
           status({ id: "builtin:pwrsnap", displayName: "PwrSnap", kind: "pwrsnap", authMode: "none" }),
           status({ id: "builtin:pwrgit", displayName: "PwrGit", kind: "pwrgit", authMode: "none" }),
-          status({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", configured: false }),
         ],
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     const search = within(store).getByRole("searchbox", { name: "Search plugins" });
     expect(search).toHaveFocus();
     const tiles = () => within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label"));
 
     fireEvent.change(search, { target: { value: "git" } });
-    expect(tiles()).toEqual(["PwrGit", "GitHub", "Custom server"]);
-    fireEvent.change(search, { target: { value: "linux machines" } });
-    expect(tiles()).toEqual(["Sandboxer", "Custom server"]);
+    expect(tiles()).toEqual(["PwrGit", "GitHub", "GitHub Enterprise", "Custom server"]);
+    fireEvent.change(search, { target: { value: "screenshots" } });
+    expect(tiles()).toEqual(["PwrSnap", "Custom server"]);
     fireEvent.change(search, { target: { value: "datadog" } });
     expect(tiles()).toEqual(["Custom server"]);
-    expect(within(store).getByRole("status")).toHaveTextContent("No plugin matches \u201cdatadog\u201d. Add it as a custom server.");
+    expect(within(store).getByRole("status")).toHaveTextContent("No plugin matches \u201cdatadog\u201d. Add it as a custom server");
+    // The query goes with it into the Add server card.
+    fireEvent.click(within(store).getByRole("button", { name: "Add it as a custom server" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const card = await screen.findByRole("form", { name: "Add MCP server" });
+    expect(within(card).getByLabelText("Server")).toHaveValue("datadog");
   });
 
   it("names who each GitHub connection acts as, and flags a CLI sign-in already in use", async () => {
@@ -2137,7 +2322,7 @@ describe("PluginsSettings GitHub connection", () => {
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     fireEvent.click(screen.getByRole("button", { name: "Add another GitHub connection" }));
     const setup = screen.getByRole("form", { name: "New GitHub connection" });
     expect(await within(setup).findByText("Signed in as @octo-dev")).toBeInTheDocument();
@@ -2233,7 +2418,7 @@ describe("PluginsSettings GitHub connection", () => {
 
     it("leaves the pane where it is when focus has left the row", async () => {
       const { row, finishCodexLoad } = await revealWhileCodexLoads();
-      screen.getByRole("button", { name: "Plugin store" }).focus();
+      screen.getByRole("button", { name: "Browse catalog" }).focus();
       await act(async () => finishCodexLoad());
       expect(screen.queryByText("Loading MCP servers...")).not.toBeInTheDocument();
       expect(scrollsOf(row)).toHaveLength(1);
@@ -2249,7 +2434,7 @@ describe("PluginsSettings GitHub connection", () => {
         }),
       });
       render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
       fireEvent.click(screen.getByRole("button", { name: "Show PwrGit" }));
       const row = document.querySelector("[data-connection-id='builtin:pwrgit']")!;
       await waitFor(() => expect(row).toHaveClass("settings-mcp-row--revealed"));
@@ -2262,26 +2447,205 @@ describe("PluginsSettings GitHub connection", () => {
     }
   });
 
+  describe("a Suggested row set up here", () => {
+    let scrolled: Element[];
+    let originalScrollIntoView: typeof Element.prototype.scrollIntoView;
+    beforeEach(() => {
+      scrolled = [];
+      originalScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function (this: Element) {
+        scrolled.push(this);
+      };
+    });
+    afterEach(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    });
+
+    /** Boat under Suggested until `connected`, then in Installed. */
+    function boatApi(overrides: Partial<Record<string, unknown>> = {}) {
+      const state: { cli: boolean; connected: boolean; signIn?: BoatSignInProgress } = {
+        cli: false,
+        connected: false,
+      };
+      const boat = () => status({
+        id: "builtin:boat",
+        displayName: "Boat",
+        kind: "boat",
+        authMode: "api_key",
+        serverUrl: "https://api.boat.example",
+        enabled: false,
+        configured: state.connected,
+        state: state.connected ? "ready" : "disconnected",
+        boatCliAvailable: state.cli,
+        ...(state.signIn ? { boatSignIn: state.signIn } : {}),
+      });
+      const desktopApi = githubApi({
+        listMcpConnections: vi.fn(async () => ({ connections: [status(), boat()] })),
+        connectBoat: vi.fn(async () => {
+          state.connected = true;
+          return { connectionId: "builtin:boat", connection: boat() };
+        }),
+        // Starting only issues the code; the sign-in ends on Boat's page.
+        startBoatSignIn: vi.fn(async () => {
+          state.signIn = { state: "waiting", method: "github", userCode: "ABCD-1234", expiresAt: Date.now() + 600_000 };
+        }),
+        setMcpConnectionEnabled: vi.fn(async () => undefined),
+        ...overrides,
+      });
+      return { desktopApi, state };
+    }
+
+    /** Reload the list for an unrelated reason, as another switch does. */
+    async function reloadFromElsewhere(): Promise<void> {
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await settleReveal();
+    }
+
+    /** A reveal lands an effect or two after the row does; let it. */
+    async function settleReveal(): Promise<void> {
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    }
+
+    function boatRow(): HTMLElement | null {
+      return document.querySelector<HTMLElement>("[data-connection-id='builtin:boat']");
+    }
+
+    // Set up, the row leaves Suggested for its place in Installed, far above.
+    // The key form vanished and the pane stayed put, so nothing on screen said
+    // where Boat went.
+    it("follows Boat up into Installed and lands on its Enabled switch", async () => {
+      const { desktopApi } = boatApi();
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.change(await screen.findByLabelText("Boat API key"), {
+        target: { value: "boat_fixturekey123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect with key" }));
+
+      const row = await waitFor(() => {
+        const element = boatRow();
+        expect(element).toHaveClass("settings-mcp-row--revealed");
+        return element!;
+      });
+      expect(scrolled).toContain(row);
+      expect(document.activeElement).toBe(
+        within(row).getByRole("switch", { name: "Enable Boat" }),
+      );
+      expect(
+        screen.getByText(/Turn on Enabled to let threads use it\./),
+      ).toBeInTheDocument();
+    });
+
+    it("leaves the pane alone when a row it was not asked about sets itself up", async () => {
+      const { desktopApi, state } = boatApi();
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+      await screen.findByLabelText("Boat API key");
+
+      // Set up somewhere else, then picked up by a reload this pane made for
+      // its own reasons.
+      state.connected = true;
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      });
+      await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    // A rejected key ends the setup started here. Boat set up some other way
+    // later must not pull the pane, and focus, away from what is open then.
+    it("lets go of a setup that failed", async () => {
+      const { desktopApi, state } = boatApi({
+        connectBoat: vi.fn(async () => {
+          throw new Error("Boat rejected that key.");
+        }),
+      });
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.change(await screen.findByLabelText("Boat API key"), {
+        target: { value: "boat_fixturekey123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect with key" }));
+      expect(await screen.findByText("Boat rejected that key.")).toBeInTheDocument();
+
+      state.connected = true;
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      });
+      await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    it("follows a browser sign-in that completes", async () => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      await waitFor(() => expect(boatRow()).toHaveClass("settings-mcp-row--revealed"));
+      expect(scrolled).toContain(boatRow());
+    });
+
+    // Starting a browser sign-in only fetches the code, so its promise
+    // resolves long before the sign-in can fail. Found by modeling the
+    // follow: a failed or cancelled sign-in kept Boat followed, and Boat set
+    // up later from another window pulled this pane to it.
+    it.each([
+      ["fails", { state: "failed", error: "Boat sign-in expired." } as const],
+      ["is cancelled", undefined],
+    ])("lets go of a browser sign-in that %s", async (_label, ended) => {
+      const { desktopApi, state } = boatApi();
+      state.cli = true;
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+      expect(await screen.findByText("ABCD-1234")).toBeInTheDocument();
+
+      state.signIn = ended;
+      await reloadFromElsewhere();
+      expect(screen.queryByText("ABCD-1234")).not.toBeInTheDocument();
+
+      state.signIn = undefined;
+      state.connected = true;
+      await reloadFromElsewhere();
+      expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+  });
+
   it("offers GitHub for its hosted URL, then tests and adds it with the defaults", async () => {
     const desktopApi = githubApi();
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
     await openCustomServerForm();
-    fireEvent.change(await screen.findByPlaceholderText("https://mcp.example.com/mcp"), {
-      target: { value: "https://api.githubcopilot.com/mcp/" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    expect(await screen.findByText(
-      "This is GitHub's MCP server. PwrAgent has it built in: set it up with your GitHub sign-in.",
+    const addForm = screen.getByRole("form", { name: "Add MCP server" });
+    const server = within(addForm).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "https://api.githubcopilot.com/mcp/" } });
+    fireEvent.blur(server);
+    expect(await within(addForm).findByText(
+      "GitHub\u2019s server is built in and uses your GitHub sign-in.",
     )).toBeInTheDocument();
-    const addForm = screen.getByRole("form", { name: "Custom server" });
+    // The forward action names the built-in setup instead of a dead end.
     fireEvent.click(within(addForm).getByRole("button", { name: "Set up GitHub" }));
 
-    // The store turns to GitHub's form, and the custom form is gone.
-    const setup = within(screen.getByRole("dialog", { name: "GitHub" }))
+    // The store opens on GitHub's form, and the Add server card folds away.
+    const setup = within(await screen.findByRole("dialog", { name: "GitHub" }))
       .getByRole("form", { name: "Set up GitHub" });
     expect(within(setup).getByPlaceholderText("GitHub")).toHaveFocus();
-    expect(screen.queryByPlaceholderText("https://mcp.example.com/mcp")).not.toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument();
     expect(await screen.findByText("Signed in as @octo-dev")).toBeInTheDocument();
     expect(desktopApi.inspectGithubMcpSetup).toHaveBeenCalledTimes(1);
     const account = screen.getByRole("radio", { name: /GitHub CLI sign-in/ });
@@ -2322,6 +2686,55 @@ describe("PluginsSettings GitHub connection", () => {
     }));
   });
 
+  it("toggles GitHub MCP artifact preview feature flags and hints when pull_requests toolset is off", async () => {
+    const desktopApi = githubApi();
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up GitHub" }));
+    await screen.findByText("Signed in as @octo-dev");
+
+    const prArtifactsSwitch = screen.getByRole("switch", { name: "Pull request artifacts" });
+    const issueArtifactsSwitch = screen.getByRole("switch", { name: "Issue artifacts" });
+    expect(prArtifactsSwitch).toHaveAttribute("aria-checked", "false");
+    expect(issueArtifactsSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText(/Requires the pull_requests toolset above/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /pull_requests/ }));
+    expect(screen.queryByText(/Requires the pull_requests toolset above/)).not.toBeInTheDocument();
+
+    fireEvent.click(prArtifactsSwitch);
+    fireEvent.click(issueArtifactsSwitch);
+    expect(prArtifactsSwitch).toHaveAttribute("aria-checked", "true");
+    expect(issueArtifactsSwitch).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByText(/Read 52 tools and 14 skills, then disconnected/)).toBeInTheDocument();
+    expect(desktopApi.testGithubMcpConnection).toHaveBeenCalledWith({
+      github: {
+        account: "gh_cli",
+        server: "hosted",
+        toolsets: ["context", "repos", "issues", "users", "pull_requests"],
+        readOnly: false,
+        skills: true,
+        pullRequestArtifacts: true,
+        issueArtifacts: true,
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(desktopApi.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "GitHub",
+      github: {
+        account: "gh_cli",
+        server: "hosted",
+        toolsets: ["context", "repos", "issues", "users", "pull_requests"],
+        readOnly: false,
+        skills: true,
+        pullRequestArtifacts: true,
+        issueArtifacts: true,
+      },
+    }));
+  });
+
   it("names the fix for a signed-out CLI and keeps a pasted token out of everything but the request", async () => {
     const desktopApi = githubApi({
       inspectGithubMcpSetup: vi.fn().mockResolvedValue({ cli: { source: "gh_cli", state: "signed_out" } }),
@@ -2356,5 +2769,851 @@ describe("PluginsSettings GitHub connection", () => {
       github: expect.objectContaining({ account: "token", token: "ghp_pasted" }),
     });
     expect(desktopApi.createMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it("shows GitHub Enterprise under Suggested with cached gh hosts and lets the user add a GHE.com tenant", async () => {
+    writeCachedGithubEnterpriseHosts(["acme.ghe.com", "github.acme.com"]);
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [githubConnection()],
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] },
+        enterpriseHosts: [
+          { host: "acme.ghe.com", deployment: "tenant", login: "slee_acme", accounts: ["slee_acme"] },
+          { host: "github.acme.com", deployment: "server", login: "slee", accounts: ["slee"] },
+        ],
+        discovery: "ready",
+      }),
+      testGithubMcpConnection: vi.fn().mockResolvedValue({
+        ok: true,
+        account: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] },
+        toolCount: 41,
+        skillCount: 6,
+        elapsedMs: 120,
+      }),
+      createMcpConnection: vi.fn().mockResolvedValue({
+        connection: {
+          ...githubConnection(),
+          id: "github-acme-ghe",
+          displayName: "GitHub · acme.ghe.com",
+          github: {
+            host: "acme.ghe.com",
+            account: "gh_cli",
+            server: "hosted",
+            toolsets: ["context", "repos", "issues", "users"],
+            readOnly: false,
+            skills: true,
+          },
+        },
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    const addGhe = await screen.findByRole("button", { name: "Add GitHub Enterprise" });
+    expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
+    // Only the Enterprise action row remains under Suggested, so "not set up yet" hides.
+    expect(screen.queryByText("not set up yet")).not.toBeInTheDocument();
+    expect(screen.getByText(/is signed in to/)).toHaveTextContent("gh is signed in to acme.ghe.com and github.acme.com");
+    expect(desktopApi.inspectGithubMcpSetup).not.toHaveBeenCalled();
+
+    fireEvent.click(addGhe);
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const form = within(dialog).getByRole("form", { name: "Set up GitHub Enterprise" });
+
+    // Default choice picks the first discovered unadded host (acme.ghe.com).
+    const tenantHost = await within(form).findByRole("radio", { name: /acme\.ghe\.com/ });
+    await waitFor(() => expect(tenantHost).toHaveAttribute("aria-checked", "true"));
+    expect(within(form).getByRole("radio", { name: /GitHub-hosted/ })).toHaveTextContent("copilot-api.acme.ghe.com");
+
+    fireEvent.click(within(form).getByRole("button", { name: "Test" }));
+    expect(await within(form).findByText(/Signed in to acme\.ghe\.com as @slee_acme\. Read 41 tools and 6 skills/)).toBeInTheDocument();
+    expect(desktopApi.testGithubMcpConnection).toHaveBeenCalledWith({
+      github: expect.objectContaining({ host: "acme.ghe.com", account: "gh_cli", server: "hosted" }),
+    });
+
+    fireEvent.click(within(form).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(desktopApi.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "GitHub · acme.ghe.com",
+      github: expect.objectContaining({ host: "acme.ghe.com", account: "gh_cli", server: "hosted" }),
+    }));
+  });
+
+  it("shows a fixed local server card for self-hosted Enterprise Server and handles missing github-mcp-server", async () => {
+    const inspectGithubMcpSetup = vi.fn().mockImplementation(async (request?: { host?: string; discoverOnly?: boolean }) => ({
+      ...(request?.discoverOnly
+        ? {}
+        : { cli: { source: "gh_cli" as const, state: "ready" as const, login: "slee", scopes: ["repo"] } }),
+      enterpriseHosts: [],
+      discovery: "ready" as const,
+    }));
+    const desktopApi = githubApi({ inspectGithubMcpSetup });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add GitHub Enterprise" }));
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const form = within(dialog).getByRole("form", { name: "Set up GitHub Enterprise" });
+
+    // Before a host is chosen, Enterprise setup uses discoverOnly and hides Account/Server/footer
+    // so github.com details never leak into the Enterprise form.
+    await waitFor(() => expect(inspectGithubMcpSetup).toHaveBeenCalledWith({ discoverOnly: true }));
+    expect(within(form).getByText("Choose a host to see the account and server options.")).toBeInTheDocument();
+    expect(within(form).queryByText("api.githubcopilot.com")).not.toBeInTheDocument();
+    expect(within(form).queryByText(/Signed in as/)).not.toBeInTheDocument();
+
+    // Empty host disables Test until a valid Enterprise host is chosen.
+    expect(within(form).getByRole("button", { name: "Test" })).toBeDisabled();
+
+    // Rapid partial keystrokes do NOT trigger inspect for partial hosts (`github.a`, `github.ac`).
+    const hostInput = within(form).getByRole("textbox", { name: "Host" });
+    inspectGithubMcpSetup.mockClear();
+    fireEvent.change(hostInput, { target: { value: "github.a" } });
+    fireEvent.change(hostInput, { target: { value: "github.ac" } });
+    fireEvent.change(hostInput, { target: { value: "github.acme.com" } });
+    expect(inspectGithubMcpSetup).not.toHaveBeenCalled();
+
+    // Pressing Enter during the debounce commits the typed host without submitting stale host state.
+    fireEvent.keyDown(hostInput, { key: "Enter" });
+    expect(desktopApi.testGithubMcpConnection).not.toHaveBeenCalled();
+    await waitFor(() => expect(inspectGithubMcpSetup).toHaveBeenCalledWith({ host: "github.acme.com" }));
+    expect(inspectGithubMcpSetup).toHaveBeenCalledTimes(1);
+    expect(within(form).getByRole("button", { name: "Test" })).toBeEnabled();
+    expect(within(form).queryByRole("radiogroup", { name: "Server" })).not.toBeInTheDocument();
+    expect(within(form).getByText(/GitHub hosts MCP servers for github\.com and GHE\.com tenants only/)).toBeInTheDocument();
+    expect(await within(form).findByText(/Enterprise Server needs/)).toBeInTheDocument();
+
+    // Expanding "Use a copy at another path" reveals the Program input.
+    fireEvent.click(within(form).getByRole("button", { name: "Use a copy at another path" }));
+    expect(within(form).getByLabelText("Program")).toBeInTheDocument();
+
+    // A host with an explicit port switches to Personal access token and disables GitHub CLI sign-in.
+    fireEvent.change(hostInput, { target: { value: "git.acme.internal:8443" } });
+    fireEvent.blur(hostInput);
+    const cliRadio = await within(form).findByRole("radio", { name: /GitHub CLI sign-in/ });
+    expect(cliRadio).toBeDisabled();
+    expect(within(form).getByRole("radio", { name: /Personal access token/ })).toHaveAttribute("aria-checked", "true");
+
+    // Typing github.com + blur flags public GitHub and offers switching to the public GitHub view.
+    fireEvent.change(hostInput, { target: { value: "github.com" } });
+    fireEvent.blur(hostInput);
+    fireEvent.click(await within(form).findByRole("button", { name: "Set up GitHub instead" }));
+    const publicDialog = screen.getByRole("dialog", { name: "GitHub" });
+    expect(await within(publicDialog).findByText("Signed in as @slee")).toBeInTheDocument();
+  });
+
+  it("clears CLI status to Checking… while switching Enterprise hosts and avoids double Copy prefixes or redundant row host meta", async () => {
+    let resolveSecondInspect!: (value: {
+      cli: { source: "gh_cli"; state: "signed_out" };
+      enterpriseHosts: Array<{ host: string; deployment: "tenant" | "server"; login: string; accounts: string[] }>;
+      discovery: "ready";
+    }) => void;
+    const discovered = [
+      { host: "acme.ghe.com", deployment: "tenant" as const, login: "slee_acme", accounts: ["slee_acme"] },
+      { host: "github.acme.com", deployment: "server" as const, login: "slee", accounts: ["slee"] },
+    ];
+    const inspectGithubMcpSetup = vi.fn().mockImplementation((request?: { host?: string; discoverOnly?: boolean }) => {
+      if (request?.discoverOnly) {
+        return Promise.resolve({ enterpriseHosts: discovered, discovery: "ready" as const });
+      }
+      if (request?.host === "github.acme.com") {
+        return new Promise((resolve) => {
+          resolveSecondInspect = resolve;
+        });
+      }
+      return Promise.resolve({
+        cli: { source: "gh_cli" as const, state: "ready" as const, login: "slee_acme", scopes: ["repo"] },
+        enterpriseHosts: discovered,
+        discovery: "ready" as const,
+      });
+    });
+
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [
+          {
+            ...githubConnection(),
+            id: "ghes-default-name",
+            displayName: "GitHub · github.acme.com",
+            configured: false,
+            github: {
+              host: "github.acme.com",
+              account: "gh_cli",
+              server: "local",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: false,
+            },
+            githubAccount: { source: "gh_cli", state: "signed_out" },
+          },
+          {
+            ...githubConnection(),
+            id: "tenant-custom-name",
+            displayName: "Acme GitHub",
+            github: {
+              host: "acme.ghe.com",
+              account: "gh_cli",
+              server: "hosted",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: true,
+            },
+            githubAccount: { source: "gh_cli", state: "ready", login: "slee_acme" },
+          },
+        ],
+      }),
+      inspectGithubMcpSetup,
+    });
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    // Default-named row omits redundant host in meta; custom-named row keeps host in meta.
+    const defaultRow = (await screen.findByText("GitHub · github.acme.com")).closest<HTMLElement>(".settings-mcp-row")!;
+    expect(defaultRow.querySelector(".settings-mcp-row__meta")).toHaveTextContent("on this computer");
+    expect(defaultRow.querySelector(".settings-mcp-row__meta code")).toBeNull();
+    // Copy button label does not double-prefix "Copy Copy ...".
+    expect(within(defaultRow).getByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+
+    const customRow = screen.getByText("Acme GitHub").closest<HTMLElement>(".settings-mcp-row")!;
+    expect(customRow.querySelector(".settings-mcp-row__meta code")).toHaveTextContent("acme.ghe.com");
+
+    // Open Enterprise modal and switch from acme.ghe.com to github.acme.com while inspect is pending.
+    fireEvent.click(screen.getByRole("button", { name: "Add GitHub Enterprise" }));
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const hostGroup = await within(dialog).findByRole("radiogroup", { name: /^Host/ });
+    // Both discovered hosts are already added, so Another host starts selected with aria-label "Another host".
+    await waitFor(() => expect(within(dialog).getByRole("textbox", { name: "Another host" })).toBeInTheDocument());
+
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
+    expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+
+    // Switching to Another host (empty) and then re-selecting acme.ghe.com must re-inspect
+    // and settle instead of hanging permanently on "Checking…".
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /Another host/ }));
+    expect(within(dialog).getByText("Choose a host to see the account and server options.")).toBeInTheDocument();
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
+    expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /github\.acme\.com/ }));
+    expect(within(dialog).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
+    expect(within(dialog).queryByText("Couldn't check")).not.toBeInTheDocument();
+
+    resolveSecondInspect({
+      cli: { source: "gh_cli", state: "signed_out" },
+      enterpriseHosts: discovered,
+      discovery: "ready",
+    });
+    expect(await within(dialog).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+
+    // Closing Enterprise modal and switching between two Edit dialogs clears stale githubInspect.cli.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await openRowDrawers();
+    fireEvent.click(within(customRow).getByRole("button", { name: "Edit" }));
+    const editTenant = screen.getByRole("dialog", { name: /Edit/ });
+    expect(await within(editTenant).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+    fireEvent.click(within(editTenant).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(within(defaultRow).getByRole("button", { name: "Edit" }));
+    const editGhes = screen.getByRole("dialog", { name: /Edit/ });
+    expect(within(editGhes).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
+    expect(within(editGhes).queryByText("Signed in as @slee_acme")).not.toBeInTheDocument();
+    resolveSecondInspect({
+      cli: { source: "gh_cli", state: "signed_out" },
+      enterpriseHosts: discovered,
+      discovery: "ready",
+    });
+    expect(await within(editGhes).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+  });
+
+  it("hands off a probed GHE.com tenant URL from Custom server into GitHub Enterprise setup", async () => {
+    const desktopApi = githubApi({
+      probeMcpConnection: vi.fn().mockResolvedValue({
+        ok: false,
+        problem: "github_server",
+        githubHost: "acme.ghe.com",
+        message: "That is GitHub's MCP server for acme.ghe.com. Set it up as GitHub Enterprise, which signs in with gh for acme.ghe.com or a token.",
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo"] },
+        enterpriseHosts: [],
+        discovery: "ready",
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    await openCustomServerForm();
+    const addForm = screen.getByRole("form", { name: "Add MCP server" });
+    const server = within(addForm).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "https://copilot-api.acme.ghe.com/mcp" } });
+    fireEvent.blur(server);
+
+    const handoff = await within(addForm).findByRole("button", { name: "Set up GitHub Enterprise" });
+    fireEvent.click(handoff);
+
+    const gheDialog = await screen.findByRole("dialog", { name: "GitHub Enterprise" });
+    expect(within(gheDialog).getByRole("textbox", { name: "Host" })).toHaveValue("acme.ghe.com");
+    expect(within(gheDialog).getByRole("radio", { name: /GitHub-hosted/ })).toHaveAttribute("aria-checked", "true");
+    expect(await within(gheDialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+  });
+
+  it("shows read-only host in Edit dialog and forces GHES edit to local server", async () => {
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [
+          {
+            ...githubConnection(),
+            id: "ghes-1",
+            displayName: "GitHub · github.acme.com",
+            configured: false,
+            githubSetupProblem: "needs_local_server",
+            github: {
+              host: "github.acme.com",
+              account: "gh_cli",
+              server: "hosted",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: true,
+            },
+          },
+        ],
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee", scopes: ["repo"] },
+        localCommand: "/opt/homebrew/bin/github-mcp-server",
+        enterpriseHosts: [],
+        discovery: "ready",
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    expect(await screen.findByText("Needs a local server")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const editDialog = screen.getByRole("dialog", { name: /Edit/ });
+    const fixedHost = editDialog.querySelector(".settings-github-fixedhost") as HTMLElement;
+    expect(fixedHost).not.toBeNull();
+    expect(within(fixedHost).getByText("github.acme.com")).toBeInTheDocument();
+    expect(within(fixedHost).getByText("Enterprise Server")).toBeInTheDocument();
+    expect(within(editDialog).getByText("A connection keeps its host. To use another, add a new connection.")).toBeInTheDocument();
+    expect(await within(editDialog).findByText("Signed in as @slee")).toBeInTheDocument();
+  });
+});
+
+describe("inspectRemoteHeaderRow", () => {
+  it("recognizes valid ${ENV_VAR} header references without flagging them as doc placeholders", () => {
+    const rows = [
+      { key: "h1", name: "X-Tenant", value: "${ACME_TENANT:-default}", secret: false, stored: false },
+      { key: "h2", name: "Authorization", value: "Bearer ${ACME_API_KEY}", secret: false, stored: false },
+      { key: "h3", name: "X-Org", value: "${env:ACME_ORG}", secret: false, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_TENANT",
+      defaultValue: "default",
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_API_KEY",
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_ORG",
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(false);
+  });
+
+  it("still flags doc placeholder tokens and placeholder env var names", () => {
+    const rows = [
+      { key: "p1", name: "Authorization", value: "Bearer ${YOUR_API_KEY}", secret: true, stored: false },
+      { key: "p2", name: "X-Tenant", value: "${ACME_TENANT:-<YOUR_TENANT>}", secret: false, stored: false },
+      { key: "p3", name: "X-Api-Key", value: "<YOUR_TOKEN>", secret: true, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: true,
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(true);
+  });
+
+  it("never reports env_ref expansion for secret HTTP headers containing ${...}", () => {
+    const rows = [
+      { key: "s1", name: "Authorization", value: "Bearer tok_${foo}_bar", secret: true, stored: false },
+      { key: "s2", name: "X-Api-Key", value: "${ACME_KEY}", secret: true, stored: false, secretPinned: true },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toBeUndefined();
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toBeUndefined();
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(false);
+  });
+});
+
+describe("Remote MCP gateway UI review regressions", () => {
+  it("asks for a key after a 401 without stealing focus, re-probes on its own, and will not save past an issuer pin", async () => {
+    const probeMcpConnection = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "none",
+        requiresHeaders: true,
+        httpStatus: 401,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "oauth",
+        issuer: "https://accounts.google.com",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "oauth",
+        issuer: "https://accounts.google.com",
+      });
+    const createMcpConnection = vi.fn();
+    const desktopApi = {
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [] }),
+      probeMcpConnection,
+      createMcpConnection,
+      onMcpConnectionsChanged: () => () => undefined,
+    } as unknown as DesktopApi;
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    await openCustomServerForm();
+    const form = screen.getByRole("form", { name: "Add MCP server" });
+    const nameInput = within(form).getByLabelText("Name");
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(nameInput, { target: { value: "Acme" } });
+    fireEvent.change(server, { target: { value: "https://mcp.acme.example/mcp" } });
+    fireEvent.blur(server);
+
+    // A 401 with no OAuth offer opens the headers with an Authorization row
+    // and focuses its value once; typing in Name afterwards keeps focus.
+    const authValueInput = await within(form).findByLabelText("Authorization value");
+    await waitFor(() => expect(authValueInput).toHaveFocus());
+    expect(within(form).getByText(/Answered 401 and offers no OAuth sign-in/)).toBeInTheDocument();
+    nameInput.focus();
+    fireEvent.change(nameInput, { target: { value: "Acme Renamed" } });
+    expect(nameInput).toHaveFocus();
+    // The empty `Bearer ` it put in is not a key: nothing re-probes with it.
+    expect(probeMcpConnection).toHaveBeenCalledTimes(1);
+
+    // Pasting the key checks the address again, without a Check button.
+    fireEvent.change(authValueInput, { target: { value: "Bearer key-1" } });
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(2));
+    expect(probeMcpConnection).toHaveBeenLastCalledWith({
+      serverUrl: "https://mcp.acme.example/mcp",
+      headers: [{ name: "Authorization", secret: true, value: "Bearer key-1" }],
+    });
+
+    // A client secret bound for a third-party sign-in site needs an explicit
+    // pin. The primary does not save past it; Pin re-probes.
+    fireEvent.click(within(form).getByRole("button", { name: /Custom OAuth client/i }));
+    fireEvent.change(within(form).getByLabelText("Client ID"), { target: { value: "cid-1" } });
+    fireEvent.change(within(form).getByLabelText(/Client secret/i), { target: { value: "csecret-1" } });
+    expect(await within(form).findByText("Signs in at accounts.google.com, a different site.")).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("button", { name: "Add & sign in" }));
+    await act(async () => undefined);
+    expect(createMcpConnection).not.toHaveBeenCalled();
+    fireEvent.click(within(form).getByRole("button", { name: "Pin accounts.google.com" }));
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(3));
+    expect(createMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it("hides Custom OAuth client fields in Edit modal for authMode none connections", async () => {
+    const headerConn: McpConnectionStatus = {
+      id: "acme-header",
+      displayName: "Acme Header",
+      kind: "remote",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      headers: [{ name: "X-API-Key", secret: true }],
+      autoReauthorize: false,
+      selectForNewThreads: false,
+      toolApproval: "prompt",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const oauthConn: McpConnectionStatus = {
+      id: "acme-oauth",
+      displayName: "Acme OAuth",
+      kind: "remote",
+      serverUrl: "https://oauth.acme.example/mcp",
+      authMode: "oauth",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      autoReauthorize: false,
+      selectForNewThreads: false,
+      toolApproval: "prompt",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const desktopApi = {
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [headerConn, oauthConn] }),
+      onMcpConnectionsChanged: () => () => undefined,
+    } as unknown as DesktopApi;
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    const headerRow = (await screen.findByText("Acme Header")).closest<HTMLElement>(".settings-mcp-row")!;
+    await openRowDrawers();
+    fireEvent.click(within(headerRow).getByRole("button", { name: "Edit" }));
+    const headerDialog = await screen.findByRole("dialog", { name: "Edit connection" });
+    expect(within(headerDialog).queryByRole("button", { name: /Custom OAuth client/i })).not.toBeInTheDocument();
+    fireEvent.click(within(headerDialog).getByRole("button", { name: "Cancel" }));
+
+    const oauthRow = (await screen.findByText("Acme OAuth")).closest<HTMLElement>(".settings-mcp-row")!;
+    fireEvent.click(within(oauthRow).getByRole("button", { name: "Edit" }));
+    const oauthDialog = await screen.findByRole("dialog", { name: "Edit connection" });
+    expect(within(oauthDialog).getByRole("button", { name: /Custom OAuth client/i })).toBeInTheDocument();
+  });
+
+  it("shares one MutationObserver across many McpServerIconBadge instances and creates none for monograms", () => {
+    const originalObserver = globalThis.MutationObserver;
+    let observerCount = 0;
+    class CountingMutationObserver {
+      observe = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+      constructor(_cb: MutationCallback) {
+        observerCount += 1;
+      }
+    }
+    vi.stubGlobal("MutationObserver", CountingMutationObserver);
+    try {
+      // 15 monogram badges without iconDataUrl create 0 theme observers.
+      const monogramView = render(
+        <>
+          {Array.from({ length: 15 }, (_, idx) => (
+            <McpServerIconBadge key={idx} displayName={`Server ${idx}`} />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(0);
+      monogramView.unmount();
+
+      // 20 image icon badges share a single document theme MutationObserver.
+      const iconView = render(
+        <>
+          {Array.from({ length: 20 }, (_, idx) => (
+            <McpServerIconBadge
+              key={idx}
+              displayName={`Icon Server ${idx}`}
+              iconDataUrl={`data:image/png;base64,iVBORw0KGgo=${idx}`}
+            />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(1);
+      iconView.unmount();
+    } finally {
+      vi.stubGlobal("MutationObserver", originalObserver);
+    }
+  });
+});
+
+describe("PluginsSettings with no connections set up", () => {
+  function candidate(
+    overrides: Partial<AgentMcpImportCandidate> & Pick<AgentMcpImportCandidate, "importId" | "sourceLabel">,
+  ): AgentMcpImportCandidate {
+    return {
+      sourceId: overrides.sourceLabel === "Codex" ? "codex" : "claude-code",
+      scope: "user",
+      configPath: "/Users/operator/.agent/config.json",
+      serverName: "linear",
+      suggestedName: "Linear",
+      kind: "remote",
+      serverUrl: "https://mcp.linear.example/mcp",
+      secretCount: 0,
+      hasPlaceholders: false,
+      canDirectImport: true,
+      conflict: "none",
+      warnings: [],
+      ...overrides,
+    } as AgentMcpImportCandidate;
+  }
+
+  function emptyApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
+    return {
+      ...createDesktopApi([]),
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [pwrGitRecord(false)] }),
+      readPwrGitConnectionStatus: vi.fn().mockResolvedValue({
+        connectionId: "pwrgit", displayName: "PwrGit", availability: "not_installed", configured: false,
+      }),
+      probeMcpConnection: vi.fn(),
+      createMcpConnection: vi.fn(),
+      ...overrides,
+    } as unknown as DesktopApi;
+  }
+
+  async function findWelcome(): Promise<HTMLElement> {
+    return await screen.findByRole("group", { name: "Give your agents tools" });
+  }
+
+  it("offers paste, import and the catalog above the suggestions, under the gateway strip", async () => {
+    const scanAgentMcpConfigs = vi.fn().mockResolvedValue({
+      candidates: [
+        // One server two CLIs both declare counts once, from both.
+        candidate({ importId: "claude:linear", sourceLabel: "Claude Code" }),
+        candidate({ importId: "codex:linear", sourceLabel: "Codex", configPath: "/Users/operator/.codex/config.toml" }),
+        candidate({
+          importId: "codex:files",
+          sourceLabel: "Codex",
+          kind: "stdio",
+          serverUrl: undefined,
+          command: "npx",
+          args: ["-y", "files-mcp"],
+        }),
+        // Already set up here: nothing to import.
+        candidate({
+          importId: "claude:sentry",
+          sourceLabel: "Claude Code",
+          serverUrl: "https://mcp.sentry.example/mcp",
+          conflict: "duplicate",
+          existingConnectionId: "sentry",
+        }),
+      ],
+      sources: [],
+      warnings: [],
+    });
+    render(<PluginsSettings desktopApi={emptyApi({ scanAgentMcpConfigs })} snapshot={createSnapshot()} />);
+
+    const welcome = await findWelcome();
+    const tiles = within(welcome);
+    expect(tiles.getByText(/PwrAgent holds each server.s sign-in/)).toBeInTheDocument();
+    expect(tiles.getByRole("heading", { name: "Paste a server" })).toBeInTheDocument();
+    expect(await tiles.findByRole("heading", { name: "Import from your agents" })).toBeInTheDocument();
+    expect(tiles.getByText("Found 2 servers in Claude Code and Codex.", { exact: false })).toBeInTheDocument();
+    expect(tiles.getByRole("heading", { name: "Browse the catalog" })).toBeInTheDocument();
+    expect(tiles.getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent))
+      .toEqual(["Paste a server", "Import from your agents", "Browse the catalog"]);
+    expect(scanAgentMcpConfigs).toHaveBeenCalledWith({});
+
+    // The empty inventory's header, its buttons and the old line are gone.
+    expect(screen.queryByRole("heading", { name: "Installed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Browse catalog" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Import from Agent CLIs" })).not.toBeInTheDocument();
+    expect(screen.queryByText("No connections set up yet.", { exact: false })).not.toBeInTheDocument();
+
+    // The gateway switch stays above it, so a search for it still lands, and
+    // the suggestions stay below it.
+    const gatewaySwitch = screen.getByRole("switch", { name: "Managed MCP gateway" });
+    expect(gatewaySwitch.compareDocumentPosition(welcome) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const suggested = screen.getByRole("heading", { name: "Suggested" });
+    expect(welcome.compareDocumentPosition(suggested) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(await findPwrGitRow()).getByRole("button", { name: "Get PwrGit" })).toBeInTheDocument();
+
+    // Review opens the import, and Open catalog the plugin store.
+    fireEvent.click(tiles.getByRole("button", { name: "Review 2 servers" }));
+    expect(screen.getByRole("dialog", { name: "Import from Agent CLIs" })).toBeInTheDocument();
+    pressEscape();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(tiles.getByRole("button", { name: "Open catalog" }));
+    expect(screen.getByRole("dialog", { name: "Plugin store" })).toBeInTheDocument();
+    // The store's PwrGit tile reads the app's status as it opens.
+    await act(async () => undefined);
+  });
+
+  it("puts the Add server composer in the paste tile", async () => {
+    render(<PluginsSettings desktopApi={emptyApi()} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    const composer = within(welcome).getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+    expect(screen.getAllByRole("textbox", { name: "Add an MCP server: URL, command, or config" })).toEqual([composer]);
+    fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+    const form = await screen.findByRole("form", { name: "Add MCP server" });
+    expect(welcome).toContainElement(form);
+  });
+
+  it.each([
+    ["finds nothing", [] as AgentMcpImportCandidate[]],
+    ["finds only servers already set up", [
+      candidate({ importId: "claude:linear", sourceLabel: "Claude Code", conflict: "duplicate", existingConnectionId: "linear" }),
+    ]],
+  ])("hides the import tile when the agent-CLI scan %s", async (_label, candidates) => {
+    const scanAgentMcpConfigs = vi.fn().mockResolvedValue({ candidates, sources: [], warnings: [] });
+    render(<PluginsSettings desktopApi={emptyApi({ scanAgentMcpConfigs })} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    await waitFor(() => expect(scanAgentMcpConfigs).toHaveBeenCalled());
+    await act(async () => undefined);
+    expect(within(welcome).queryByRole("heading", { name: "Import from your agents" })).not.toBeInTheDocument();
+    expect(within(welcome).queryByRole("button", { name: /^Review/ })).not.toBeInTheDocument();
+    expect(within(welcome).getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent))
+      .toEqual(["Paste a server", "Browse the catalog"]);
+  });
+
+  it("hides the import tile when this build cannot scan agent CLIs", async () => {
+    render(<PluginsSettings desktopApi={emptyApi()} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    expect(within(welcome).queryByRole("heading", { name: "Import from your agents" })).not.toBeInTheDocument();
+  });
+
+  // The composer keeps its place when the first connection arrives: a
+  // remount would drop the open form and replay the last add request.
+  it("keeps an open Add server form when the first connection appears", async () => {
+    let notifyChanged: (() => void) | undefined;
+    const listMcpConnections = vi.fn().mockResolvedValue({ connections: [] });
+    const api = emptyApi({
+      listMcpConnections,
+      onMcpConnectionsChanged: vi.fn((listener) => {
+        notifyChanged = () => listener({ connectionIds: ["linear"] });
+        return () => undefined;
+      }),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    const welcome = await findWelcome();
+    const composer = within(welcome).getByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+    fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+    const form = await screen.findByRole("form", { name: "Add MCP server" });
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Half typed" } });
+
+    listMcpConnections.mockResolvedValue({
+      connections: [{
+        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp", kind: "remote",
+        authMode: "oauth", enabled: true, configured: true, state: "ready", createdAt: 0, updatedAt: 0,
+      }],
+    });
+    await act(async () => {
+      notifyChanged?.();
+    });
+    expect(await screen.findByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Add MCP server" })).toBe(form);
+    expect(within(form).getByLabelText("Name")).toHaveValue("Half typed");
+  });
+
+  // A failed read is not an empty list: the welcome would tell someone with
+  // connections that none are set up, right under the read's error.
+  it("does not welcome when the connections could not be read", async () => {
+    const api = emptyApi({
+      listMcpConnections: vi.fn().mockRejectedValue(new Error("The profile database is busy. Try again.")),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The profile database is busy. Try again.");
+    expect(screen.getByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
+  });
+
+  it("lists the inventory instead once a connection is set up", async () => {
+    const api = emptyApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [{
+          id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.example/mcp", kind: "remote",
+          authMode: "oauth", enabled: true, configured: true, state: "ready", createdAt: 0, updatedAt: 0,
+        }],
+      }),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    expect(await screen.findByRole("heading", { name: "Installed" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Give your agents tools" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Atlassian v1 endpoint notice", () => {
+  function atlassian(overrides: Partial<McpConnectionStatus> = {}): McpConnectionStatus {
+    return {
+      id: "rovo",
+      displayName: "Atlassian Rovo",
+      serverUrl: "https://mcp.atlassian.com/v1/sse",
+      kind: "remote",
+      authMode: "oauth",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      createdAt: 0,
+      updatedAt: 0,
+      ...overrides,
+    };
+  }
+
+  async function renderRows(connections: McpConnectionStatus[]): Promise<void> {
+    const api = createDesktopApi([]);
+    api.listMcpConnections = vi.fn().mockResolvedValue({ connections });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+    // Wait for each row by its own id: a row that never rendered would
+    // otherwise pass every "no notice here" check below.
+    await waitFor(() => {
+      for (const connection of connections) {
+        expect(document.querySelector(`[data-connection-id="${connection.id}"]`), connection.id).not.toBeNull();
+      }
+    });
+  }
+
+  function noticeIn(connectionId: string): Element | null {
+    return document
+      .querySelector(`[data-connection-id="${connectionId}"]`)
+      ?.querySelector("[data-testid='atlassian-v1-endpoint-notice']") ?? null;
+  }
+
+  // The rule: the notice belongs to a configured, enabled Atlassian connection
+  // on a v1 endpoint, and to nothing else. One row per case, rendered together,
+  // so a notice drawn on the wrong row fails as surely as a missing one.
+  it("appears only beside a configured, enabled Atlassian connection on a v1 endpoint", async () => {
+    await renderRows([
+      atlassian({ id: "v1-sse" }),
+      atlassian({ id: "v1-mcp", serverUrl: "https://mcp.atlassian.com/v1/mcp" }),
+      atlassian({ id: "unversioned-sse", serverUrl: "https://mcp.atlassian.com/sse" }),
+      atlassian({
+        id: "v1-proxy",
+        displayName: "Work tracker",
+        kind: "stdio",
+        authMode: "none",
+        serverUrl: "",
+        stdio: { command: "/usr/local/bin/npx", args: ["-y", "mcp-remote", "https://mcp.atlassian.com/v1/sse"], env: [] },
+      }),
+      atlassian({ id: "v2", serverUrl: "https://mcp.atlassian.com/v2/mcp" }),
+      atlassian({ id: "v2-sse", serverUrl: "https://mcp.atlassian.com/v2/sse" }),
+      atlassian({ id: "v1-disabled", enabled: false }),
+      atlassian({ id: "v1-unconfigured", configured: false, state: "reauthorization_required" }),
+      atlassian({ id: "lookalike", displayName: "Jira", serverUrl: "https://mcp.atlassian.com.evil.example/v1/sse" }),
+      atlassian({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" }),
+    ]);
+
+    const shown = ["v1-sse", "v1-mcp", "unversioned-sse", "v1-proxy"];
+    const hidden = ["v2", "v2-sse", "v1-disabled", "v1-unconfigured", "lookalike", "linear"];
+    for (const id of shown) {
+      const notice = noticeIn(id);
+      expect(notice, id).not.toBeNull();
+      expect(notice).toHaveTextContent(
+        "This connection uses Atlassian’s retiring v1 endpoint. Update it to https://mcp.atlassian.com/v2/mcp and authorize it again.",
+      );
+    }
+    for (const id of hidden) {
+      expect(noticeIn(id), id).toBeNull();
+    }
+    expect(document.querySelectorAll("[data-testid='atlassian-v1-endpoint-notice']")).toHaveLength(shown.length);
+  });
+
+  it("shows nothing when there is no Atlassian connection", async () => {
+    await renderRows([
+      atlassian({ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp" }),
+    ]);
+    expect(screen.queryByText(/retiring v1 endpoint/)).not.toBeInTheDocument();
+  });
+
+  it("opens the connection's Edit form and copies the v2 address", async () => {
+    const api = createDesktopApi([]);
+    api.listMcpConnections = vi.fn().mockResolvedValue({ connections: [atlassian()] });
+    const copyText = vi.fn(async () => undefined);
+    api.copyText = copyText;
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+    const notice = await waitFor(() => {
+      const found = noticeIn("rovo");
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    fireEvent.click(within(notice).getByRole("button", { name: "Copy v2 address" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("https://mcp.atlassian.com/v2/mcp"));
+    expect(await within(notice).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    fireEvent.click(within(notice).getByRole("button", { name: "Edit connection" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 });

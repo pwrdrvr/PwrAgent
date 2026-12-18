@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { usageRollupLabel } from "./usage-activity-presentation";
 import { summarizeUsageActivity, type OwnedUsageRow } from "./usage-activity-summary";
 
 import { usageFixture } from "./usage-activity-fixture";
@@ -93,5 +94,29 @@ describe("usage activity aggregation", () => {
     expect(result.groups[0]).toMatchObject({ coldReplays: 7, peakContextShare: 0.94, fastMode: true });
     expect(result.groups[0].rows[0].line.threadId).toBe("parent");
     expect(result.groups[1].coldReplays).toBeUndefined();
+  });
+
+  it("formats Factory and Token Miser capture rollups cleanly", () => {
+    expect(usageRollupLabel({ kind: "factory-review-coverage", count: 1 })).toBe("Factory review coverage · 1 run");
+    expect(usageRollupLabel({ kind: "factory-review-triage", count: 3 })).toBe("Factory review triage · 3 runs");
+    expect(usageRollupLabel({ kind: "token-miser-capture", count: 1 })).toBe("Token Miser, capture · 1 run");
+    expect(usageRollupLabel({ kind: "token-miser-capture", count: 4 })).toBe("Token Miser, capture · 4 runs");
+  });
+
+  it("precomputes latestCompletedAt across each group's rows for O(1) recent sorting", () => {
+    const older = usageFixture({ threadId: "t1", usageLineId: "u1", turnId: "turn-1", startedAt: 110, completedAt: 150 });
+    const newerHelper = usageFixture({
+      threadId: "h1",
+      parentThreadId: "t1",
+      usageLineId: "u2",
+      turnId: "turn-2",
+      startedAt: 200,
+      completedAt: 280,
+    });
+    const other = usageFixture({ threadId: "t2", usageLineId: "u3", turnId: "turn-3", startedAt: 120, completedAt: 210 });
+    const result = summarizeUsageActivity([older, newerHelper, other], 100, 300);
+    const byKey = new Map(result.groups.map((g) => [g.rows[0].line.threadId, g.latestCompletedAt]));
+    expect(byKey.get("t1")).toBe(280);
+    expect(byKey.get("t2")).toBe(210);
   });
 });

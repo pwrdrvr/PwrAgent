@@ -1,5 +1,7 @@
 import { threadSeenWatermark } from "@pwragent/shared/inbox";
 import { type FederationCapability } from "@pwragent/shared/contracts/federation";
+import type { WorktreeLockedKept } from "@pwragent/shared/contracts/normalized-app-server";
+import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import {
   PwrAgentFederatedThreadInspectionError,
   type PwrAgentFederatedThreadMutationHandler,
@@ -39,7 +41,7 @@ function capabilitiesForMutation(
   ) {
     required.push("turn_control");
   }
-  if (request.pinned !== undefined || request.unread !== undefined) {
+  if (request.pinned !== undefined || request.unread !== undefined || request.settled !== undefined) {
     required.push("thread_navigation");
   }
   if (request.parentThreadId !== undefined || request.detachFromParent) {
@@ -119,6 +121,20 @@ export function createFederatedThreadMutationHandler(
         `${threadLabel} has no update time to mark unread against.`,
       );
     }
+    if (request.settled !== undefined) {
+      if (!match.backend.setThreadSettledV1) {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "invalid_arguments",
+          `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+        );
+      }
+      if (request.settled === true && match.thread.threadStatus === "active") {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "invalid_arguments",
+          `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (running).`,
+        );
+      }
+    }
     // A pin sent as `pinned` rather than a rank needs the owner to append it
     // after its own order, which only the current navigation protocol does.
     if (request.pinned !== undefined) {
@@ -146,11 +162,23 @@ export function createFederatedThreadMutationHandler(
         throw new PwrAgentFederatedThreadInspectionError(response.error.code, response.error.message);
       }
     }
+    let cleanupPending = false;
+    let keptWorktrees: WorktreeLockedKept[] = [];
     if (request.archive === true && !request.dryRun) {
-      await match.backend.archiveThread({
+      const archived = await match.backend.archiveThread({
         backend: request.backend,
         threadId: request.threadId,
+        acceptsRefusal: true,
+        ...(request.backgroundCleanup ? { backgroundCleanup: true } : {}),
       });
+      if (archived?.refusal) {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "forbidden",
+          `${threadLabel} was not archived: ${threadArchiveRefusalText(archived.refusal)}.`,
+        );
+      }
+      cleanupPending = archived?.cleanupPending === true;
+      keptWorktrees = (archived?.cleanup ?? []).flatMap((item) => item.kept ? [item.kept] : []);
     }
     if (request.archive === false && !request.dryRun) {
       try {
@@ -204,6 +232,27 @@ export function createFederatedThreadMutationHandler(
       }
     }
     if (!request.dryRun) {
+      if (request.settled !== undefined) {
+        try {
+          const settleResult = await match.backend.setThreadSettledV1!({
+            backend: request.backend,
+            threadId: request.threadId,
+            settled: request.settled,
+          });
+          if (settleResult.refusal) {
+            throw new PwrAgentFederatedThreadInspectionError(
+              "invalid_arguments",
+              `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (${settleResult.refusal}).`,
+            );
+          }
+        } catch (error) {
+          if (!hasFederationErrorCode(error, "method_not_found")) throw error;
+          throw new PwrAgentFederatedThreadInspectionError(
+            "invalid_arguments",
+            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+          );
+        }
+      }
       if (request.title !== undefined) {
         await match.backend.renameThread({
           backend: request.backend,
@@ -246,6 +295,8 @@ export function createFederatedThreadMutationHandler(
     return {
       instanceId: match.peer.target.instanceId,
       instanceLabel: match.peer.label,
+      ...(cleanupPending ? { cleanupPending: true } : {}),
+      ...(keptWorktrees.length ? { keptWorktrees } : {}),
     };
   };
 }

@@ -513,7 +513,7 @@ export class FederationTerminalBridge {
         );
       if (!peer) {
         throw new Error(
-          `Federation peer ${requested.instanceId} is not connected.`,
+          `${getDesktopFederationRuntime().peerErrorLabel(requested.instanceId)} is not connected.`,
         );
       }
       if (!peer.capabilities.includes("remote_pty")) {

@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -8,7 +8,7 @@ import { ipcErrorMessage } from "../../lib/open-path-failure";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useCloseOnOutsidePointer, useTodoFactMenuPlacement } from "../thread-todos/TodoFactMenu";
 import { useThreadDependencyList } from "../thread-dependencies/useThreadDependencyList";
-import type { AutoFixCoverageEntry } from "./auto-fix-coverage";
+import type { ThreadAutoFixToggle } from "./thread-auto-fix";
 import { useForgeAutomationOpener } from "../forge-automation/thread-hands-off";
 import {
   cancelMergeBuildWatches,
@@ -36,25 +36,28 @@ export function ComposerPrMenu(props: {
   className: string;
   tooltip: string;
   ariaDescription?: string;
-  autoFix: {
-    checked: boolean;
-    available: boolean;
-    /** Why Auto-fix cannot change, when it cannot. */
-    unavailableDetail?: string;
-    onToggle: (enabled: boolean) => void;
-    /**
-     * The PRs Auto-fix covers (`describeAutoFixCoverage`), listed while it is
-     * on and covers more than one. Absent where one PR's switch cannot reach
-     * the thread's owner.
-     */
-    coverage?: readonly AutoFixCoverageEntry[];
-    onTogglePr?: (prKey: string, enabled: boolean) => void;
-  };
+  /** Text in place of the PR icon, where a row already names the PR. */
+  triggerText?: string;
+  testId?: string;
+  /** The menu is portaled; a hover-revealed rail stays open while it is. */
+  onOpenChange?: (open: boolean) => void;
+  /**
+   * Where the menu opens from when `openRequest` asks: the row's ⋮ while this
+   * button is folded into it.
+   */
+  anchorRef?: RefObject<HTMLElement | null>;
+  /** Bumped to open the menu from `anchorRef`. */
+  openRequest?: number;
+  /** From `deriveThreadAutoFix`. */
+  autoFix: ThreadAutoFixToggle;
 }) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const [anchored, setAnchored] = useState(false);
+  const placementRef: RefObject<HTMLElement | null> =
+    anchored && props.anchorRef ? props.anchorRef : triggerRef;
   const menuRef = useRef<HTMLDivElement>(null);
   const openRef = useRef(false);
   const sessionRef = useRef(0);
@@ -71,9 +74,25 @@ export function ComposerPrMenu(props: {
     setError(undefined);
     setOpen(true);
   }, []);
-  useMenuNavigation({ open, menuRef, triggerRef, onClose: close });
-  useCloseOnOutsidePointer({ open, triggerRef, menuRef, onClose: close });
-  const position = useTodoFactMenuPlacement({ open, triggerRef, menuRef, width: 340 });
+  // Only a request made after mount opens the menu: a remount (a thread
+  // switch, a refold) keeps the last count and must not reopen it.
+  const handledOpenRequestRef = useRef(props.openRequest);
+  useEffect(() => {
+    if (props.openRequest === handledOpenRequestRef.current) return;
+    handledOpenRequestRef.current = props.openRequest;
+    if (!props.openRequest) return;
+    setAnchored(true);
+    openMenu();
+  }, [openMenu, props.openRequest]);
+  useMenuNavigation({ open, menuRef, triggerRef: placementRef, onClose: close });
+  const onOpenChange = props.onOpenChange;
+  useEffect(() => {
+    if (!open) return undefined;
+    onOpenChange?.(true);
+    return () => onOpenChange?.(false);
+  }, [onOpenChange, open]);
+  useCloseOnOutsidePointer({ open, triggerRef: placementRef, menuRef, onClose: close });
+  const position = useTodoFactMenuPlacement({ open, triggerRef: placementRef, menuRef, width: 340 });
   const owner: FederationTarget | undefined = props.thread.federation?.ref.target;
   const target = { backend: props.thread.source, threadId: props.thread.id };
   // Read only while the menu is open: the list refreshes on every
@@ -128,13 +147,14 @@ export function ComposerPrMenu(props: {
         aria-controls={open ? id : undefined}
         aria-description={props.ariaDescription}
         data-tooltip={open ? undefined : props.tooltip}
-        data-testid="composer-pr-menu"
+        data-testid={props.testId ?? "composer-pr-menu"}
         onClick={() => {
+          setAnchored(false);
           if (open) close();
           else openMenu();
         }}
       >
-        <PullRequestIcon size={15} aria-hidden="true" />
+        {props.triggerText ?? <PullRequestIcon size={15} aria-hidden="true" />}
       </button>
       {open ? createPortal(
         <div

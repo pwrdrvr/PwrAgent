@@ -115,10 +115,29 @@ describe("mergeThreadPullRequest (property)", () => {
     expect(unread.merge).not.toHaveBeenCalled();
   });
 
-  it("refuses GitLab, non-PR URLs, unknown methods and malformed threads without merging", async () => {
+  it("merges attached GitLab MRs with merge or squash, and refuses rebase or GitHub stack layers", async () => {
+    const gitlabUrl = "https://gitlab.com/group/sub/app/-/merge_requests/7";
+    for (const method of ["squash", "merge"] as const) {
+      const { deps, merge } = harness([gitlabUrl], new Set());
+      await expect(mergeThreadPullRequest(deps, { ...THREAD, url: gitlabUrl, method }))
+        .resolves.toEqual({ summary: "Squash-merged !7" });
+      expect(merge).toHaveBeenCalledWith(expect.objectContaining({ pullRequest: gitlabUrl, method }), THREAD);
+    }
+    const rebase = harness([gitlabUrl], new Set());
+    await expect(mergeThreadPullRequest(rebase.deps, { ...THREAD, url: gitlabUrl, method: "rebase" }))
+      .rejects.toThrow(/Use merge or squash/);
+    expect(rebase.merge).not.toHaveBeenCalled();
+
+    const stacked = harness([gitlabUrl], new Set());
+    await expect(mergeThreadPullRequest(stacked.deps, {
+      ...THREAD, url: gitlabUrl, method: "squash", mergeOpenLayersBelow: [6],
+    })).rejects.toThrow(/only supported on GitHub/);
+    expect(stacked.merge).not.toHaveBeenCalled();
+  });
+
+  it("refuses non-PR URLs, unknown methods and malformed threads without merging", async () => {
     const attached = ["https://gitlab.com/group/app/-/merge_requests/7", githubUrl({ repo: REPOS[0], number: 1 })];
     const cases: [unknown, RegExp][] = [
-      [{ ...THREAD, url: attached[0], method: "squash" }, /GitHub pull requests only/],
       [{ ...THREAD, url: "https://github.com/pwrdrvr/PwrAgent/issues/1", method: "squash" }, /not a pull request/],
       [{ ...THREAD, url: attached[1], method: "fast-forward" }, /squash, rebase or merge/],
       [{ backend: "nope", threadId: "thread-1", url: attached[1], method: "squash" }, /Choose a thread/],

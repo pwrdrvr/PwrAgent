@@ -7,26 +7,28 @@ import {
   BOAT_MCP_CONNECTION_ID,
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_URL,
-  isSandboxerTransport,
   normalizeBoatSandboxPolicy,
   type BoatSandboxPolicy,
-  type SandboxerTransport,
   isBuiltInMcpConnectionId,
   isMcpConnectionToolApproval,
+  isValidMcpHttpHeaderName,
   MCP_STDIO_ENV_NAME_PATTERN,
   type McpConnectionProjectToolApproval,
   type McpConnectionRecord,
   type McpConnectionToolApproval,
+  type McpHttpHeaderEntry,
+  type McpOAuthClientConfig,
   type McpStdioLaunch,
   upsertMcpConnectionProjectToolApproval,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
 import {
+  GITHUB_MCP_PUBLIC_HOST,
+  canonicalGithubMcpHost,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpSettings,
 } from "@pwragent/shared/github-mcp";
@@ -53,20 +55,17 @@ const PWRSNAP_ENABLED_PATH = ["mcp_connections", "pwrsnap_enabled"] as const;
 const BUILT_IN_SELECT_FOR_NEW_THREADS_KEYS = {
   [PWRSNAP_MCP_CONNECTION_ID]: "pwrsnap_select_for_new_threads",
   [PWRGIT_MCP_CONNECTION_ID]: "pwrgit_select_for_new_threads",
-  [SANDBOXER_MCP_CONNECTION_ID]: "sandboxer_select_for_new_threads",
   [BOAT_MCP_CONNECTION_ID]: "boat_select_for_new_threads",
 } as const;
 // And the tool approval mode, the third.
 const BUILT_IN_TOOL_APPROVAL_KEYS = {
   [PWRSNAP_MCP_CONNECTION_ID]: "pwrsnap_tool_approval",
   [PWRGIT_MCP_CONNECTION_ID]: "pwrgit_tool_approval",
-  [SANDBOXER_MCP_CONNECTION_ID]: "sandboxer_tool_approval",
   [BOAT_MCP_CONNECTION_ID]: "boat_tool_approval",
 } as const;
 // Selecting a paid compute connection in a thread is the consent, so its
 // stored-as-absence default is `approve` rather than `auto`.
 const APPROVE_BY_DEFAULT_IDS: ReadonlySet<string> = new Set([
-  SANDBOXER_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
 ]);
 const BOAT_POLICY_KEYS = {
@@ -116,7 +115,6 @@ export class McpConnectionRegistry {
     return [
       this.pwrSnapConnection(table),
       this.pwrGitConnection(table),
-      this.sandboxerConnection(table),
       this.boatConnection(table),
       ...this.readStoredConnections(table),
     ].map((connection) => {
@@ -137,10 +135,6 @@ export class McpConnectionRegistry {
    * and `remove`, which discards the connection outright.
    */
   setEnabled(connectionId: string, enabled: boolean): McpConnectionRecord {
-    if (connectionId === SANDBOXER_MCP_CONNECTION_ID) {
-      this.writeScalar(["mcp_connections", "sandboxer_enabled"], enabled);
-      return this.sandboxerConnection();
-    }
     if (connectionId === BOAT_MCP_CONNECTION_ID) {
       this.writeScalar(["mcp_connections", "boat_enabled"], enabled);
       return this.boatConnection();
@@ -212,21 +206,8 @@ export class McpConnectionRegistry {
 
   /**
    * Choose whether PwrAgent cleans up the sandboxes a thread created once
-   * every PR attached to that thread has merged or closed.
-   *
-   * Only Sandboxer has the setting. The default is on, so absence reads as
-   * `true`; the scalar is written either way so the operator's choice is
-   * visible in config.toml.
+   * every PR attached to that thread has merged or closed. The default is on.
    */
-  setSandboxerCleanupOnPrClose(enabled: boolean): McpConnectionRecord {
-    this.writeScalar(
-      ["mcp_connections", "sandboxer_cleanup_on_pr_close"],
-      enabled,
-    );
-    return this.sandboxerConnection();
-  }
-
-  /** Boat's own switch for the same cleanup. The default is on. */
   setBoatCleanupOnPrClose(enabled: boolean): McpConnectionRecord {
     this.writeScalar(["mcp_connections", "boat_cleanup_on_pr_close"], enabled);
     return this.boatConnection();
@@ -269,7 +250,7 @@ export class McpConnectionRegistry {
   /**
    * Choose when a gateway call to this connection asks first.
    *
-   * The default is stored as absence: `auto` except for Sandboxer's `approve`.
+   * The default is stored as absence: `auto` except for Boat's `approve`.
    * Older rows and a connection reset to its default therefore read the same.
    */
   setToolApproval(
@@ -282,7 +263,6 @@ export class McpConnectionRegistry {
         applyTomlEdits(source, [toolApproval === (APPROVE_BY_DEFAULT_IDS.has(connectionId) ? "approve" : "auto")
           ? { op: "delete", path }
           : { op: "set", path, value: toolApproval }]),
-        connectionId === SANDBOXER_MCP_CONNECTION_ID,
       );
       return this.get(connectionId)!;
     }
@@ -386,7 +366,7 @@ export class McpConnectionRegistry {
     return {
       ...builtInPwrSnapConnection(),
       enabled: table?.pwrsnap_enabled !== false,
-      selectForNewThreads: table?.pwrsnap_select_for_new_threads === true,
+      selectForNewThreads: table?.pwrsnap_select_for_new_threads !== false,
       toolApproval: readToolApproval(table?.pwrsnap_tool_approval),
     };
   }
@@ -403,28 +383,8 @@ export class McpConnectionRegistry {
       authMode: "none",
       kind: "pwrgit",
       enabled: table?.pwrgit_enabled !== false,
-      selectForNewThreads: table?.pwrgit_select_for_new_threads === true,
+      selectForNewThreads: table?.pwrgit_select_for_new_threads !== false,
       toolApproval: readToolApproval(table?.pwrgit_tool_approval),
-      createdAt: 0,
-      updatedAt: 0,
-    };
-  }
-
-  private sandboxerConnection(table = this.readConnectionsTable()): McpConnectionRecord {
-    const transport = readSandboxerTransport(table);
-    return {
-      id: SANDBOXER_MCP_CONNECTION_ID,
-      displayName: "Sandboxer",
-      // Keep the built-in identity across both transports.
-      serverUrl: transport === "hosted" ? SANDBOXER_MCP_URL : "sandboxer:compute",
-      authMode: transport === "hosted" ? "oauth" : "local_cli",
-      kind: "sandboxer",
-      sandboxerRole: "compute",
-      enabled: table?.sandboxer_enabled === true,
-      selectForNewThreads: table?.sandboxer_select_for_new_threads === true,
-      toolApproval: isMcpConnectionToolApproval(table?.sandboxer_tool_approval)
-        ? table.sandboxer_tool_approval : "approve",
-      sandboxerCleanupOnPrClose: table?.sandboxer_cleanup_on_pr_close !== false,
       createdAt: 0,
       updatedAt: 0,
     };
@@ -443,6 +403,8 @@ export class McpConnectionRegistry {
       authMode: "api_key",
       kind: "boat",
       enabled: table?.boat_enabled === true,
+      // Unlike PwrSnap and PwrGit, off in new threads until the operator
+      // turns it on: a selected Boat can start billed sandboxes.
       selectForNewThreads: table?.boat_select_for_new_threads === true,
       toolApproval: isMcpConnectionToolApproval(table?.boat_tool_approval)
         ? table.boat_tool_approval : "approve",
@@ -459,18 +421,9 @@ export class McpConnectionRegistry {
     };
   }
 
-  setSandboxerTransport(transport: SandboxerTransport): McpConnectionRecord {
-    if (!isSandboxerTransport(transport)) throw new Error("Choose a Sandboxer transport.");
-    this.writeConfig((source) => applyTomlEdits(source, [{
-      op: "set", path: ["mcp_connections", "sandboxer_transport"], value: transport,
-    }]));
-    return this.sandboxerConnection();
-  }
-
   private writeScalar(path: readonly string[], value: boolean): void {
     this.writeConfig((source) =>
       applyTomlEdits(source, [{ op: "set", path, value }]),
-      path[1]?.startsWith("sandboxer_") === true,
     );
   }
 
@@ -486,6 +439,7 @@ export class McpConnectionRegistry {
   createStdio(input: {
     displayName: string;
     launch: McpStdioLaunch;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const current = this.readStoredConnections();
@@ -499,7 +453,9 @@ export class McpConnectionRegistry {
       kind: "stdio",
       stdio: cloneLaunch(input.launch),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -518,6 +474,7 @@ export class McpConnectionRegistry {
   createGithub(input: {
     displayName: string;
     github: GithubMcpSettings;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const current = this.readStoredConnections();
@@ -531,7 +488,9 @@ export class McpConnectionRegistry {
       kind: "github",
       github: cloneGithubSettings(input.github),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -543,38 +502,42 @@ export class McpConnectionRegistry {
   create(input: {
     displayName: string;
     serverUrl: string;
+    authMode?: "oauth" | "none";
+    headers?: McpHttpHeaderEntry[];
+    oauthClient?: McpOAuthClientConfig;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const serverUrl = normalizeMcpServerUrl(input.serverUrl);
     const table = this.readConnectionsTable();
     const current = this.readStoredConnections(table);
-    // One address, one connection. `uniqueId` only keeps the slug distinct,
-    // so nothing stopped the same endpoint being registered twice -- each
-    // row needing its own consent and appearing separately in every thread's
-    // picker. The agent tool makes that reachable without a person: a model
-    // that retries a `create` whose response it never saw writes a second row.
-    const duplicate = [
-      this.pwrSnapConnection(table),
-      this.pwrGitConnection(table),
-      this.sandboxerConnection(table),
-      this.boatConnection(table),
-      ...current,
-    ].find((connection) => connection.serverUrl === serverUrl);
-    if (duplicate) {
-      throw new Error(
-        `${duplicate.displayName} is already registered for that address.`,
-      );
-    }
+    this.assertNotBuiltInAddress(table, serverUrl);
+    // One address may hold several connections -- a second account, or other
+    // credentials -- because sign-ins are stored per connection id. The name
+    // is what tells them apart in every thread's picker, so the same address
+    // under the same name is still refused. That also keeps an agent that
+    // retries a `create` whose response it never saw from writing a second row.
+    assertDistinctNameForAddress(current, displayName, serverUrl);
     const id = this.uniqueId(displayName, current);
     const now = this.now();
+    const ipc = isMcpIpcUrl(serverUrl);
+    const authMode = ipc ? "none" : (input.authMode ?? "oauth");
+    const headers = !ipc && input.headers?.length ? cloneHttpHeaders(input.headers) : undefined;
+    const oauthClient = !ipc && authMode === "oauth" && input.oauthClient
+      ? cloneOAuthClient(input.oauthClient)
+      : undefined;
     const connection: McpConnectionRecord = {
       id,
       displayName,
       serverUrl,
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      authMode,
       kind: "remote",
+      ...(headers ? { headers } : {}),
+      ...(oauthClient ? { oauthClient } : {}),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -592,16 +555,28 @@ export class McpConnectionRegistry {
    * — so the caller drops them; the returned record reports the new target.
    */
   update(input: {
+    autoReauthorize?: boolean;
     connectionId: string;
     displayName?: string;
     serverUrl?: string;
+    authMode?: "oauth" | "none";
+    headers?: McpHttpHeaderEntry[];
+    oauthClient?: McpOAuthClientConfig | null;
     launch?: McpStdioLaunch;
     github?: GithubMcpSettings;
-  }): { connection: McpConnectionRecord; serverUrlChanged: boolean; launchChanged: boolean } {
+  }): {
+    connection: McpConnectionRecord;
+    serverUrlChanged: boolean;
+    launchChanged: boolean;
+    headersChanged?: boolean;
+    oauthClientChanged?: boolean;
+    authModeChanged?: boolean;
+  } {
     if (isBuiltInMcpConnectionId(input.connectionId)) {
       throw new Error("Built-in MCP connections cannot be edited.");
     }
-    const current = this.readStoredConnections();
+    const table = this.readConnectionsTable();
+    const current = this.readStoredConnections(table);
     const target = current.find(
       (connection) => connection.id === input.connectionId,
     );
@@ -664,14 +639,71 @@ export class McpConnectionRegistry {
         ? target.serverUrl
         : normalizeMcpServerUrl(input.serverUrl);
     const serverUrlChanged = serverUrl !== target.serverUrl;
-    if (displayName === target.displayName && !serverUrlChanged) {
-      return { connection: target, serverUrlChanged: false, launchChanged: false };
+    const ipc = isMcpIpcUrl(serverUrl);
+    const nextAuthMode: "oauth" | "none" = ipc
+      ? "none"
+      : input.authMode !== undefined
+        ? input.authMode
+        : target.authMode === "none" && !isMcpIpcUrl(target.serverUrl)
+          ? "none"
+          : "oauth";
+    const authModeChanged = nextAuthMode !== target.authMode;
+    const nextHeaders = ipc
+      ? undefined
+      : input.headers !== undefined
+        ? (input.headers.length > 0 ? cloneHttpHeaders(input.headers) : undefined)
+        : target.headers;
+    const headersChanged = JSON.stringify(nextHeaders ?? []) !== JSON.stringify(target.headers ?? []);
+    const nextOAuthClient = ipc || nextAuthMode !== "oauth"
+      ? undefined
+      : input.oauthClient === null
+        ? undefined
+        : input.oauthClient !== undefined
+          ? cloneOAuthClient(input.oauthClient)
+          : target.oauthClient;
+    const oauthClientChanged = JSON.stringify(nextOAuthClient ?? null) !== JSON.stringify(target.oauthClient ?? null);
+    const autoReauthorize = !serverUrlChanged && !ipc && nextAuthMode === "oauth"
+      && (input.autoReauthorize ?? target.autoReauthorize) === true;
+    if (
+      displayName === target.displayName
+      && !serverUrlChanged
+      && !authModeChanged
+      && !headersChanged
+      && !oauthClientChanged
+      && autoReauthorize === Boolean(target.autoReauthorize)
+    ) {
+      return {
+        connection: target,
+        serverUrlChanged: false,
+        launchChanged: false,
+        headersChanged: false,
+        oauthClientChanged: false,
+        authModeChanged: false,
+      };
     }
+    if (serverUrlChanged) {
+      this.assertNotBuiltInAddress(table, serverUrl);
+    }
+    if (displayName !== target.displayName || serverUrlChanged) {
+      assertDistinctNameForAddress(
+        current.filter((connection) => connection.id !== target.id),
+        displayName,
+        serverUrl,
+      );
+    }
+    const {
+      headers: _oldHeaders,
+      oauthClient: _oldOAuthClient,
+      ...restTarget
+    } = target;
     const updated: McpConnectionRecord = {
-      ...target,
+      ...restTarget,
+      autoReauthorize,
       displayName,
       serverUrl,
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      authMode: nextAuthMode,
+      ...(nextHeaders ? { headers: nextHeaders } : {}),
+      ...(nextOAuthClient ? { oauthClient: nextOAuthClient } : {}),
       updatedAt: this.now(),
     };
     this.writeStoredConnections(
@@ -679,7 +711,25 @@ export class McpConnectionRegistry {
         connection.id === input.connectionId ? updated : connection,
       ),
     );
-    return { connection: updated, serverUrlChanged, launchChanged: false };
+    return {
+      connection: updated,
+      serverUrlChanged,
+      launchChanged: false,
+      headersChanged,
+      oauthClientChanged,
+      authModeChanged,
+    };
+  }
+
+  /** Restore a prior connection snapshot verbatim when a paired secret write fails. */
+  restore(snapshot: McpConnectionRecord): void {
+    const current = this.readStoredConnections();
+    if (!current.some((connection) => connection.id === snapshot.id)) return;
+    this.writeStoredConnections(
+      current.map((connection) =>
+        connection.id === snapshot.id ? structuredClone(snapshot) : connection,
+      ),
+    );
   }
 
   remove(connectionId: string): boolean {
@@ -765,6 +815,7 @@ export class McpConnectionRegistry {
       // toggle of some other connection does not stamp the key onto every
       // row. That means an off has to be removed explicitly, or the merge
       // would keep the `true` this row carried before.
+      if (!next.autoReauthorize) delete merged.auto_reauthorize_url;
       if (!next.selectForNewThreads) delete merged.select_for_new_threads;
       if (readToolApproval(next.toolApproval) === "auto") delete merged.tool_approval;
       // The same for a local command's optional launch keys: an edit that
@@ -775,8 +826,25 @@ export class McpConnectionRegistry {
         if (!next.stdio?.env.some((entry) => entry.secret)) delete merged.secret_env;
       }
       if (next.kind === "github") {
+        if (!next.github?.host) delete merged.host;
         if (!next.github?.command) delete merged.command;
         if (!next.github?.readOnly) delete merged.read_only;
+        if (!next.github?.pullRequestArtifacts) delete merged.pull_request_artifacts;
+        if (!next.github?.issueArtifacts) delete merged.issue_artifacts;
+      }
+      if (next.kind === "remote") {
+        if (!next.headers?.some((entry) => !entry.secret)) delete merged.headers;
+        if (!next.headers?.some((entry) => entry.secret)) delete merged.secret_headers;
+        if (!next.oauthClient) {
+          delete merged.oauth_client_id;
+          delete merged.oauth_client_secret;
+          delete merged.oauth_issuer;
+          delete merged.oauth_token_endpoint;
+        } else {
+          if (!next.oauthClient.hasClientSecret) delete merged.oauth_client_secret;
+          if (!next.oauthClient.issuer) delete merged.oauth_issuer;
+          if (!next.oauthClient.tokenEndpoint) delete merged.oauth_token_endpoint;
+        }
       }
       rows.push(merged);
     }
@@ -793,23 +861,33 @@ export class McpConnectionRegistry {
     );
   }
 
-  private writeConfig(edit: (source: string) => string, pinSandboxerTransport = false): void {
+  private writeConfig(edit: (source: string) => string): void {
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
     const source = fs.existsSync(this.configPath)
       ? fs.readFileSync(this.configPath, "utf8")
       : "";
-    const edited = edit(source);
-    const table = this.parseConnectionsTable(source);
-    const next = pinSandboxerTransport && edited !== source
-      ? applyTomlEdits(edited, [{
-          op: "set", path: ["mcp_connections", "sandboxer_transport"],
-          value: readSandboxerTransport(table),
-        }])
-      : edited;
+    const next = edit(source);
     if (next === source) return;
     const temporaryPath = `${this.configPath}.${process.pid}.mcp.tmp`;
     fs.writeFileSync(temporaryPath, next, "utf8");
     fs.renameSync(temporaryPath, this.configPath);
+  }
+
+  private assertNotBuiltInAddress(
+    table: Record<string, unknown> | undefined,
+    serverUrl: string,
+  ): void {
+    // A built-in owns its address: it has its own setup and one row.
+    const builtIn = [
+      this.pwrSnapConnection(table),
+      this.pwrGitConnection(table),
+      this.boatConnection(table),
+    ].find((connection) => connection.serverUrl === serverUrl);
+    if (builtIn) {
+      throw new Error(
+        `${builtIn.displayName} is already registered for that address.`,
+      );
+    }
   }
 
   private uniqueId(
@@ -868,7 +946,7 @@ function builtInPwrSnapConnection(): McpConnectionRecord {
     authMode: "none",
     kind: "pwrsnap",
     enabled: true,
-    selectForNewThreads: false,
+    selectForNewThreads: true,
     toolApproval: "auto",
     createdAt: 0,
     updatedAt: 0,
@@ -909,6 +987,31 @@ function readProjectToolApprovals(
 
 function readToolApproval(value: unknown): McpConnectionToolApproval {
   return isMcpConnectionToolApproval(value) ? value : "auto";
+}
+
+/**
+ * Refuse a connection whose address and name both match a stored one.
+ * Names compare without case or repeated spaces; addresses are normalized.
+ */
+function assertDistinctNameForAddress(
+  others: readonly McpConnectionRecord[],
+  displayName: string,
+  serverUrl: string,
+): void {
+  const key = normalizeDisplayNameKey(displayName);
+  const clash = others.find((connection) =>
+    connection.serverUrl === serverUrl
+    && normalizeDisplayNameKey(connection.displayName) === key,
+  );
+  if (clash) {
+    throw new Error(
+      `${clash.displayName} already uses this name for that address. Give the new connection a different name.`,
+    );
+  }
+}
+
+function normalizeDisplayNameKey(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function normalizeDisplayName(value: string): string {
@@ -1047,13 +1150,17 @@ function githubIdentity(id: string): string {
 }
 
 function cloneGithubSettings(github: GithubMcpSettings): GithubMcpSettings {
+  const host = canonicalGithubMcpHost(github.host);
   return {
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: github.account,
     server: github.server,
     ...(github.server === "local" && github.command ? { command: github.command } : {}),
     toolsets: normalizeGithubMcpToolsets(github.toolsets),
     readOnly: github.readOnly,
     skills: github.skills,
+    ...(github.pullRequestArtifacts === true ? { pullRequestArtifacts: true } : {}),
+    ...(github.issueArtifacts === true ? { issueArtifacts: true } : {}),
   };
 }
 
@@ -1065,6 +1172,7 @@ function cloneGithubSettings(github: GithubMcpSettings): GithubMcpSettings {
  * id = "github"
  * display_name = "GitHub"
  * transport = "github"
+ * host = "acme.ghe.com"       # omitted for github.com
  * account = "gh_cli"          # or "token", stored encrypted, never here
  * server = "hosted"           # or "local", with command = "/abs/github-mcp-server"
  * toolsets = ["context", "repos", "issues", "users"]
@@ -1080,16 +1188,20 @@ function githubConnectionToRow(
   connection: McpConnectionRecord,
 ): Record<string, TomlEditScalar | string[]> {
   const github = connection.github!;
+  const host = canonicalGithubMcpHost(github.host);
   return {
     id: connection.id,
     display_name: connection.displayName,
     transport: "github",
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: github.account,
     server: github.server,
     ...(github.server === "local" && github.command ? { command: github.command } : {}),
     toolsets: [...github.toolsets],
     ...(github.readOnly ? { read_only: true } : {}),
     skills: github.skills,
+    ...(github.pullRequestArtifacts === true ? { pull_request_artifacts: true } : {}),
+    ...(github.issueArtifacts === true ? { issue_artifacts: true } : {}),
     enabled: connection.enabled,
     ...(connection.selectForNewThreads ? { select_for_new_threads: true } : {}),
     ...(readToolApproval(connection.toolApproval) === "auto"
@@ -1107,11 +1219,21 @@ function githubConnectionToRow(
  */
 function githubSettingsFromRow(row: StoredConnectionRow): GithubMcpSettings | undefined {
   if (!isGithubMcpAccountSource(row.account) || !isGithubMcpServerLocation(row.server)) return undefined;
+  let host: string | undefined;
+  if (row.host !== undefined) {
+    if (typeof row.host !== "string") return undefined;
+    const trimmed = row.host.trim();
+    if (trimmed) {
+      host = canonicalGithubMcpHost(trimmed);
+      if (!host || isReservedGithubMcpHost(host)) return undefined;
+    }
+  }
   const toolsets = normalizeGithubMcpToolsets(row.toolsets);
   if (toolsets.length === 0) return undefined;
   const command = typeof row.command === "string" ? row.command.trim() : "";
   if (row.server === "local" && (!command || !isAbsolutePath(command))) return undefined;
   return {
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: row.account,
     server: row.server,
     ...(row.server === "local" ? { command } : {}),
@@ -1120,6 +1242,8 @@ function githubSettingsFromRow(row: StoredConnectionRow): GithubMcpSettings | un
     // On unless the row says otherwise: a hand-written row gets GitHub's
     // workflow skills, as the form's default does.
     skills: row.skills !== false,
+    ...(row.pull_request_artifacts === true ? { pullRequestArtifacts: true } : {}),
+    ...(row.issue_artifacts === true ? { issueArtifacts: true } : {}),
   };
 }
 
@@ -1128,11 +1252,21 @@ function connectionToRow(
 ): Record<string, TomlEditScalar | string[]> {
   if (connection.kind === "stdio") return stdioConnectionToRow(connection);
   if (connection.kind === "github") return githubConnectionToRow(connection);
+  const plainHeaders = (connection.headers ?? []).filter((entry) => !entry.secret);
+  const secretHeaders = (connection.headers ?? []).filter((entry) => entry.secret);
+  const oauth = connection.oauthClient;
   return {
     id: connection.id,
     display_name: connection.displayName,
     server_url: connection.serverUrl,
+    ...(connection.autoReauthorize ? { auto_reauthorize_url: connection.serverUrl } : {}),
     auth_mode: connection.authMode,
+    ...(plainHeaders.length ? { headers: plainHeaders.map((entry) => `${entry.name}=${entry.value ?? ""}`) } : {}),
+    ...(secretHeaders.length ? { secret_headers: secretHeaders.map((entry) => entry.name) } : {}),
+    ...(oauth ? { oauth_client_id: oauth.clientId } : {}),
+    ...(oauth?.hasClientSecret ? { oauth_client_secret: true } : {}),
+    ...(oauth?.issuer ? { oauth_issuer: oauth.issuer } : {}),
+    ...(oauth?.tokenEndpoint ? { oauth_token_endpoint: oauth.tokenEndpoint } : {}),
     enabled: connection.enabled,
     ...(connection.selectForNewThreads ? { select_for_new_threads: true } : {}),
     ...(readToolApproval(connection.toolApproval) === "auto"
@@ -1194,12 +1328,24 @@ function connectionFromRow(
     return undefined;
   }
   try {
+    const normalizedUrl = normalizeMcpServerUrl(serverUrl);
+    const ipc = isMcpIpcUrl(normalizedUrl);
+    const authMode: "oauth" | "none" = ipc
+      ? "none"
+      : row.auth_mode === "none"
+        ? "none"
+        : "oauth";
+    const headers = ipc ? undefined : remoteHeadersFromRow(row);
+    const oauthClient = ipc || authMode !== "oauth" ? undefined : remoteOAuthClientFromRow(row);
     return {
       id,
       displayName,
-      serverUrl: normalizeMcpServerUrl(serverUrl),
-      authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
+      serverUrl: normalizedUrl,
+      ...(row.auto_reauthorize_url === normalizedUrl && !ipc && authMode === "oauth" ? { autoReauthorize: true } : {}),
+      authMode,
       kind: "remote",
+      ...(headers?.length ? { headers } : {}),
+      ...(oauthClient ? { oauthClient } : {}),
       enabled: row.enabled !== false,
       // Opt-in: a row written before this key existed, or by hand without it,
       // must not start handing a server to every new thread.
@@ -1213,13 +1359,69 @@ function connectionFromRow(
   }
 }
 
-/** Additive mode key: absence preserves profiles with saved local preferences.
- * Reads never migrate the file. Existing preference scalars remain readable by
- * older clients; a fresh profile is pinned before its first preference save.
- */
-function readSandboxerTransport(table: Record<string, unknown> | undefined): SandboxerTransport {
-  if (isSandboxerTransport(table?.sandboxer_transport)) return table.sandboxer_transport;
-  return table && ["sandboxer_enabled", "sandboxer_select_for_new_threads", "sandboxer_tool_approval", "sandboxer_cleanup_on_pr_close"]
-    .some((key) => Object.hasOwn(table, key))
-    ? "local_cli" : "hosted";
+function cloneHttpHeaders(headers: readonly McpHttpHeaderEntry[]): McpHttpHeaderEntry[] {
+  return [
+    ...headers
+      .filter((entry) => !entry.secret)
+      .map((entry) => ({ name: entry.name, secret: false as const, value: entry.value ?? "" })),
+    ...headers
+      .filter((entry) => entry.secret)
+      .map((entry) => ({ name: entry.name, secret: true as const })),
+  ];
+}
+
+function cloneOAuthClient(oauth: McpOAuthClientConfig): McpOAuthClientConfig {
+  return {
+    clientId: oauth.clientId,
+    ...(oauth.hasClientSecret ? { hasClientSecret: true } : {}),
+    ...(oauth.issuer ? { issuer: oauth.issuer } : {}),
+    ...(oauth.tokenEndpoint ? { tokenEndpoint: oauth.tokenEndpoint } : {}),
+  };
+}
+
+function remoteHeadersFromRow(row: StoredConnectionRow): McpHttpHeaderEntry[] | undefined {
+  const entries: McpHttpHeaderEntry[] = [];
+  const seen = new Set<string>();
+  const plain = row.headers === undefined ? [] : row.headers;
+  if (Array.isArray(plain)) {
+    for (const raw of plain) {
+      if (typeof raw !== "string") continue;
+      const equals = raw.indexOf("=");
+      if (equals <= 0) continue;
+      const name = raw.slice(0, equals).trim();
+      const lower = name.toLowerCase();
+      if (!isValidMcpHttpHeaderName(name) || seen.has(lower)) continue;
+      seen.add(lower);
+      entries.push({ name, secret: false, value: raw.slice(equals + 1) });
+    }
+  }
+  const secret = row.secret_headers === undefined ? [] : row.secret_headers;
+  if (Array.isArray(secret)) {
+    for (const raw of secret) {
+      if (typeof raw !== "string") continue;
+      const name = raw.trim();
+      const lower = name.toLowerCase();
+      if (!isValidMcpHttpHeaderName(name) || seen.has(lower)) continue;
+      seen.add(lower);
+      entries.push({ name, secret: true });
+    }
+  }
+  return entries.length > 0 ? entries : undefined;
+}
+
+function remoteOAuthClientFromRow(row: StoredConnectionRow): McpOAuthClientConfig | undefined {
+  const clientId = typeof row.oauth_client_id === "string" ? row.oauth_client_id.trim() : "";
+  if (!clientId) return undefined;
+  const issuer = typeof row.oauth_issuer === "string" && row.oauth_issuer.trim()
+    ? row.oauth_issuer.trim()
+    : undefined;
+  const tokenEndpoint = typeof row.oauth_token_endpoint === "string" && row.oauth_token_endpoint.trim()
+    ? row.oauth_token_endpoint.trim()
+    : undefined;
+  return {
+    clientId,
+    ...(row.oauth_client_secret === true ? { hasClientSecret: true } : {}),
+    ...(issuer ? { issuer } : {}),
+    ...(tokenEndpoint ? { tokenEndpoint } : {}),
+  };
 }

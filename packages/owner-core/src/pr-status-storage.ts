@@ -12,6 +12,9 @@ import type {
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 
 export type PrAutoDispatchPendingRecord = {
+  /** Once set, only escalation delivery may be retried, never the rebase. */
+  conflictWorkspace?: string;
+  conflictFailure?: string;
   dispatchLease?: {
     expiresAt: number;
     ownerId: string;
@@ -44,6 +47,10 @@ export type PrAutoDispatchBudgetCompletionResult = {
   budget: PrAutoDispatchBudgetStatus;
   pausedNow: boolean;
 };
+
+export type PrAutoDispatchRefundResult =
+  | { status: "pending"; pending: ThreadPrAutoDispatchPending }
+  | { status: "deferred" | "cancelled" };
 
 export type PrStatusWatchClaim = {
   attemptCount: number;
@@ -84,6 +91,12 @@ export interface PrAutoDispatchStorage {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<ThreadOverlayState | undefined>;
+  /** Can the exact claim reject scheduling before the live stack check? */
+  hasPrAutoFixFingerprintBlockingSchedule(params: {
+    prKey: string;
+    fingerprint: string;
+    operatorInitiated?: boolean;
+  }): Promise<boolean>;
   scheduleThreadPrAutoDispatch(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -91,6 +104,7 @@ export interface PrAutoDispatchStorage {
     prompt: string;
     maxAttempts: number;
     allowCancelledRearm?: boolean;
+    freshConflict?: boolean;
   }): Promise<PrAutoDispatchScheduleResult>;
   resetThreadPrAutoDispatchForOperator(params: {
     backend: AppServerBackendKind;
@@ -123,15 +137,28 @@ export interface PrAutoDispatchStorage {
     ownerId: string;
     threadId: string;
   }): Promise<boolean>;
-  restoreThreadPrAutoDispatchAfterBusy(params: {
+  getThreadPrAutoDispatchLease(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    fingerprint: string;
+  }): Promise<PrAutoDispatchPendingRecord["dispatchLease"]>;
+  claimMergeConflictWorkflow(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    fingerprint: string;
+    ownerId: string;
+    workspace: string;
+  }): Promise<boolean>;
+  refundThreadPrAutoDispatch(params: {
+    conflictFailure?: string;
     backend: AppServerBackendKind;
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    scheduledAt: number;
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
     now: number;
-  }): Promise<ThreadPrAutoDispatchPending | undefined>;
+  }): Promise<PrAutoDispatchRefundResult | undefined>;
   renewThreadPrAutoDispatchLease(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -189,6 +216,7 @@ export interface PrAutoDispatchStorage {
 
 /** PR watch claims and leases. The host retains its existing transaction policy. */
 export interface PrStatusWatchStorage {
+  hasActiveChecksWatch(params: { prKey: string; headSha: string; outcome: "success" | "failure" }): Promise<boolean>;
   claimThreadPrStatusWatches(params: {
     prKey: string;
     headSha: string;

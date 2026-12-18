@@ -30,6 +30,7 @@ import {
 import type { IconProps } from "../../icons/icon-types";
 import { copyText } from "../../lib/copy-text";
 import { getDesktopApi, type DesktopApi } from "../../lib/desktop-api";
+import { PathWrappingText } from "../../lib/path-wrapping-text";
 import { tildifyPath } from "../../lib/tildify-path";
 
 const CARD_OPEN_DELAY_MS = 300;
@@ -437,17 +438,6 @@ export function useSkillOriginCard(options: {
   };
 }
 
-/**
- * A path with a break opportunity after every separator, so a long one wraps
- * between folders rather than inside a name: `fixture-` / `user` and
- * `SKIL` / `L.md` are what `overflow-wrap: anywhere` alone produces.
- */
-function breakAtSeparators(path: string): ReactNode[] {
-  return path.split(/(?<=[/\\])/).flatMap((segment, index) =>
-    index === 0 ? [segment] : [<wbr key={index} />, segment]
-  );
-}
-
 function keepComposerFocus(event: SyntheticEvent): void {
   event.preventDefault();
   event.stopPropagation();
@@ -504,9 +494,9 @@ function SkillOriginCard(props: {
         </span>
       </div>
       <div className="skill-origin-card__path">
-        {breakAtSeparators(
-          remoteInstanceLabel ? skill.path : tildifyPath(skill.path),
-        )}
+        <PathWrappingText
+          text={remoteInstanceLabel ? skill.path : tildifyPath(skill.path)}
+        />
       </div>
       {marketplace ? (
         <div className="skill-origin-card__note">

@@ -48,6 +48,7 @@ export interface MessagingCallbackHost {
   readonly retireApprovalIntent: (pendingIntent: MessagingPendingIntentRecord, event?: MessagingInboundCallbackEvent, responseLabel?: string) => Promise<void>;
   readonly resumeBindingForPendingIntent: (pendingIntent: MessagingPendingIntentRecord, reason: string) => Promise<MessagingBindingRecord | undefined>;
   readonly handleQuestionnaireAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
+  readonly handlePlanReviewAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
   readonly handleReviewAction: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundCallbackEvent, action: MessagingSurfaceAction) => Promise<void>;
   readonly turnAdmission: Pick<MessagingTurnAdmission, "isStarting">;
   readonly isDisposed: () => boolean;
@@ -109,6 +110,9 @@ export interface MessagingCallbackHost {
   readonly presentHandoffBranchPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, pageIndex?: number) => Promise<void>;
   readonly executeHandoff: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
   readonly presentModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
+  readonly presentUnavailableModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, unavailableModel: string, options?: { targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
+  readonly applyUnavailableModelSelection: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
+  readonly cancelUnavailableModelRecovery: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
   readonly presentReasoningPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly presentStatusAcpRuntimeModePicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly setBindingModel: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
@@ -138,6 +142,8 @@ export interface MessagingCallbackHost {
   readonly deliverNewThreadPromptFailure: (pending: PendingNewThreadPromptWindow, error: unknown) => Promise<void>;
   readonly applyNewThreadAcpRuntimeMode: (session: MessagingBrowseSessionRecord, event: MessagingInboundEvent, navigation: MessagingNewThreadNavigation, selection: AcpRuntimeRiskWarningContext & { kind: "new-thread"; }) => Promise<void>;
   readonly applyBindingAcpRuntimeMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent, selection: AcpRuntimeRiskWarningContext & { kind: "thread"; }) => Promise<void>;
+  readonly handleTodoCallback: (event: MessagingInboundCallbackEvent, actionId: string) => Promise<void>;
+  readonly presentTodos: (event: MessagingInboundEvent) => Promise<void>;
   readonly recordFullAccessPolicyViolation: (context: FullAccessEscalationContext, event: MessagingInboundEvent) => Promise<void>;
   readonly queueAuditKey: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => string;
   readonly pendingQueueAuditMessages: Map<string, PendingQueueAuditMessage>;

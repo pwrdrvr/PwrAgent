@@ -114,7 +114,7 @@ export function HibernatedCheckoutCard(props: HibernatedCheckoutCardProps) {
     <section
       aria-busy={restoring}
       aria-labelledby={headingId}
-      className={`missing-worktree-card missing-worktree-card--hibernated${restoring ? " missing-worktree-card--busy" : ""}`}
+      className={`missing-worktree-card${restoring ? " missing-worktree-card--busy" : ""}`}
     >
       <h2 id={headingId} className="missing-worktree-card__heading">
         <MoonIcon size={15} aria-hidden="true" />

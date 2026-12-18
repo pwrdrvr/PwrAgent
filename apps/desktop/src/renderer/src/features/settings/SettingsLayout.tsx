@@ -18,6 +18,29 @@ import {
 } from "../../lib/renderer-error-reporting";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import {
+  InSettingsFieldProvider,
+  SettingsRevealScopeProvider,
+  expandSettingsRevealScopes,
+  useSettingsFieldReveal,
+  useSettingsRevealScope,
+  useSettingsSectionReveal,
+  whenInteractive,
+  type SettingsRevealScope,
+} from "./settings-reveal";
+import type { SettingsSearchRequirement } from "./settings-search";
+
+/**
+ * What Settings search reads from a field's or card's own props. The index
+ * generator (`scripts/settings-search-index.mjs`) reads these literals from
+ * the source; nothing reads them at runtime.
+ */
+export type SettingsSearchProps = {
+  /** More words that find this setting: "dark mode" for Theme. */
+  searchKeywords?: readonly string[];
+  /** What has to exist before this setting shows. */
+  searchRequires?: SettingsSearchRequirement;
+};
 
 /**
  * Layout primitives for settings screens. Compose `SettingsPanelHead`,
@@ -29,7 +52,7 @@ import { PendingSpinner } from "../../components/PendingSpinner";
  * `docs/design/pwragent-v2/project/settings.jsx` and `styles.css`):
  * - 22-px pane head (eyebrow + title + helper paragraph)
  * - cards with eyebrow + title + optional chip in head
- * - field rows with 220-px label column, label + sub stack on left
+ * - field rows in one of three layouts (see `SettingsField`)
  * - composer-options as a vertical list with custom radio bullets
  */
 
@@ -48,7 +71,25 @@ import { PendingSpinner } from "../../components/PendingSpinner";
  */
 export type SettingsChipTone = "default" | "muted" | "ok" | "err" | "warn";
 
-function settingsChipClassName(kind?: SettingsChipTone): string {
+/**
+ * A source chip that says `default` says nothing the row does not: a value
+ * with no chip is the default. Rows and card headers draw a chip only for
+ * a value set somewhere (`config`, `env`, `auto`, `bundled`, …).
+ */
+export function isDefaultSource(source: ReactNode): boolean {
+  return source === "default";
+}
+
+/** A header drops an eyebrow that a label above it already says: the pane
+ *  head's, or the group's around a grouped card. */
+function cardEyebrow(
+  eyebrow: string | undefined,
+  eyebrowsAbove: readonly string[] | undefined,
+): string | undefined {
+  return eyebrow && !eyebrowsAbove?.includes(eyebrow.toLowerCase()) ? eyebrow : undefined;
+}
+
+export function settingsChipClassName(kind?: SettingsChipTone): string {
   return kind && kind !== "default" && kind !== "muted"
     ? `settings-card__chip settings-card__chip--${kind}`
     : "settings-card__chip";
@@ -73,7 +114,17 @@ type SettingsSectionPaneContextValue = {
   collapseAll: () => void;
   collapsedSections: Record<string, boolean>;
   expandAll: () => void;
+  /** Open one section without moving focus or the scroll. */
+  expandSection: (sectionId: string) => void;
+  focusSection: (slug: string) => boolean;
+  /** `focusSection` for a search result: not recorded as a nav request. */
+  revealSection: (slug: string) => boolean;
   paneId: string;
+  /** Lowercased eyebrows that already label this stack's cards: an
+   *  enclosing stack's, the group's that owns this stack, and this pane
+   *  head's. A card whose own eyebrow repeats one drops it. */
+  eyebrowsAbove: readonly string[];
+  setPaneEyebrow: (eyebrow: string | undefined) => void;
   registerSection: (section: SettingsSectionRegistration) => () => void;
   registeredSections: SettingsSectionRegistration[];
   rememberSectionVisit: (sectionId: string) => void;
@@ -82,6 +133,10 @@ type SettingsSectionPaneContextValue = {
 
 const SettingsSectionPaneContext =
   createContext<SettingsSectionPaneContextValue | null>(null);
+
+export function useFocusSettingsSection() {
+  return useContext(SettingsSectionPaneContext)?.focusSection;
+}
 
 const savedCollapsedSectionsByPane = new Map<string, Record<string, boolean>>();
 const savedVisitedSectionByPane = new Map<string, string>();
@@ -98,6 +153,9 @@ export function SettingsSectionStack(props: {
   "aria-label": string;
   children: ReactNode;
   paneId: string;
+  /** The eyebrow of the container that owns this stack (a group's), which
+   *  its cards should not repeat. */
+  eyebrow?: string;
   /** Section slug the nav wants brought into view (see `SettingsSection`'s
    *  `sectionId`). Scrolls, expands if collapsed, and focuses its header.
    *  Re-honored whenever the value changes, so clicking the same nav child
@@ -110,6 +168,14 @@ export function SettingsSectionStack(props: {
   const [collapsedSections, setCollapsedSections] = useState<
     Record<string, boolean>
   >(() => savedCollapsedSectionsByPane.get(props.paneId) ?? {});
+  const [paneEyebrow, setPaneEyebrow] = useState<string | undefined>();
+  const outerEyebrows = useContext(SettingsSectionPaneContext)?.eyebrowsAbove;
+  const eyebrowsAbove = useMemo(
+    () => [...(outerEyebrows ?? []), props.eyebrow, paneEyebrow]
+      .filter((label): label is string => Boolean(label))
+      .map((label) => label.toLowerCase()),
+    [outerEyebrows, paneEyebrow, props.eyebrow],
+  );
   const didRestoreFocusRef = useRef(false);
   const requestedFocusRef = useRef<string | undefined>(undefined);
   const stackRef = useRef<HTMLElement | null>(null);
@@ -213,6 +279,12 @@ export function SettingsSectionStack(props: {
     });
   }, [registeredSections, updateCollapsedSections]);
 
+  const expandSection = useCallback((sectionId: string) => {
+    updateCollapsedSections((current) =>
+      current[sectionId] === true ? { ...current, [sectionId]: false } : current,
+    );
+  }, [updateCollapsedSections]);
+
   const allCollapsed =
     registeredSections.length > 0 &&
     registeredSections.every((section) => collapsedSections[section.id] === true);
@@ -244,24 +316,18 @@ export function SettingsSectionStack(props: {
     }
   }, [props.paneId, registeredSections]);
 
-  // Runs after the restore effect above, which only fires once per pane.
-  // A nav-driven focus is an explicit request and must win over the
-  // remembered section, so it re-runs on every change of the request.
-  useEffect(() => {
-    const requested = props.focusSectionId;
-    // Leaving for the pane's own label ends the request, so asking for the
-    // same section again afterwards is a new request, not a repeat.
-    if (!requested) {
-      requestedFocusRef.current = undefined;
-      return;
-    }
-    if (registeredSections.length === 0) return;
-    if (requestedFocusRef.current === requested) return;
+  /**
+   * Bring a section into view: expand it, align it under the pane's top, and
+   * focus its header. `asNavRequest` records it as the nav's last request, so
+   * the same `focusSectionId` is not honored twice. A search reveal does not
+   * record one: the nav row for that card must still scroll to it later.
+   */
+  const showSection = useCallback((requested: string, asNavRequest: boolean) => {
     const target = registeredSections.find(
       (entry) => entry.id === `${props.paneId}-${requested}`,
     );
-    if (!target) return;
-    requestedFocusRef.current = requested;
+    if (!target) return false;
+    if (asNavRequest) requestedFocusRef.current = requested;
     didRestoreFocusRef.current = true;
     rememberSectionVisit(target.id);
     // Through the helper, not setCollapsedSections: the helper is what keeps
@@ -274,9 +340,65 @@ export function SettingsSectionStack(props: {
     // focusing the section is the part that has to happen. Throwing here
     // would abort both, which is what it did once the Messaging nav became
     // the first live caller of this path.
-    target.scrollTarget.scrollIntoView?.({ block: "start", behavior: "smooth" });
+    const alignCardClearOfStickyHeader = () => {
+      const card = target.scrollTarget;
+      let scroller: HTMLElement | null = card.parentElement;
+      while (scroller) {
+        const overflowY =
+          typeof window !== "undefined"
+            ? window.getComputedStyle?.(scroller)?.overflowY
+            : "";
+        if (
+          (overflowY === "auto" || overflowY === "scroll")
+          && scroller.scrollHeight > scroller.clientHeight
+        ) {
+          break;
+        }
+        scroller = scroller.parentElement;
+      }
+      if (scroller && typeof card.getBoundingClientRect === "function") {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const paddingTop =
+          Number.parseFloat(
+            window.getComputedStyle?.(scroller)?.paddingTop ?? "0",
+          ) || 0;
+        const delta = cardRect.top - scrollerRect.top - paddingTop;
+        const targetScrollTop = Math.max(0, scroller.scrollTop + delta);
+        if (typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ top: targetScrollTop, behavior: "auto" });
+        } else {
+          scroller.scrollTop = targetScrollTop;
+        }
+        return;
+      }
+      card.scrollIntoView?.({ block: "start", behavior: "auto" });
+    };
+    alignCardClearOfStickyHeader();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => alignCardClearOfStickyHeader());
+    }
     target.element.focus({ preventScroll: true });
-  }, [props.focusSectionId, props.paneId, registeredSections, rememberSectionVisit]);
+    return true;
+  }, [props.paneId, registeredSections, rememberSectionVisit, updateCollapsedSections]);
+  const focusSection = useCallback(
+    (requested: string) => showSection(requested, true),
+    [showSection],
+  );
+  const revealSection = useCallback(
+    (requested: string) => showSection(requested, false),
+    [showSection],
+  );
+
+  // An explicit nav request wins over the remembered section.
+  useEffect(() => {
+    const requested = props.focusSectionId;
+    if (!requested) {
+      requestedFocusRef.current = undefined;
+    } else if (requestedFocusRef.current !== requested) {
+      focusSection(requested);
+    }
+  }, [focusSection, props.focusSectionId]);
 
   const value = useMemo<SettingsSectionPaneContextValue>(
     () => ({
@@ -285,7 +407,12 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      expandSection,
+      focusSection,
       paneId: props.paneId,
+      eyebrowsAbove,
+      setPaneEyebrow,
+      revealSection,
       registerSection,
       registeredSections,
       rememberSectionVisit,
@@ -297,7 +424,11 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      expandSection,
+      focusSection,
+      eyebrowsAbove,
       props.paneId,
+      revealSection,
       registerSection,
       registeredSections,
       rememberSectionVisit,
@@ -327,6 +458,13 @@ export function SettingsPanelHead(props: {
   action?: ReactNode;
 }) {
   const pane = useContext(SettingsSectionPaneContext);
+  const setPaneEyebrow = pane?.setPaneEyebrow;
+  // Before paint, so a card never draws the eyebrow for a frame first.
+  useLayoutEffect(() => {
+    if (!setPaneEyebrow) return;
+    setPaneEyebrow(props.eyebrow);
+    return () => setPaneEyebrow(undefined);
+  }, [props.eyebrow, setPaneEyebrow]);
   const bulkControls = pane?.registeredSections.length ? (
     <SettingsSectionBulkControls />
   ) : null;
@@ -390,7 +528,7 @@ export function SettingsSection(props: {
   sectionId?: string;
   /** Extra class on the card, for a pane that restyles its section chrome. */
   className?: string;
-}) {
+} & SettingsSearchProps) {
   const generatedId = useId();
   const pane = useContext(SettingsSectionPaneContext);
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -403,6 +541,40 @@ export function SettingsSection(props: {
   const collapsed = pane?.collapsedSections[sectionId] === true;
 
   const chipClass = settingsChipClassName(props.chipKind);
+  // "Git" over a Git card on the Git pane repeats the pane head. The same
+  // card on another pane (Applications) keeps it: there it says where the
+  // card comes from.
+  const eyebrow = cardEyebrow(props.eyebrow, pane?.eyebrowsAbove);
+  const chip = isDefaultSource(props.chip) ? undefined : props.chip;
+
+  const parentScope = useSettingsRevealScope();
+  const expandSection = pane?.expandSection;
+  const revealScope = useMemo<SettingsRevealScope>(() => ({
+    slug: slug || undefined,
+    expand: () => expandSection?.(sectionId),
+    parent: parentScope,
+  }), [expandSection, parentScope, sectionId, slug]);
+  const revealSection = pane?.revealSection;
+  useSettingsSectionReveal(
+    { slug: slug || undefined, title: props.title, group: false },
+    sectionRef,
+    () => {
+      // `revealSection`, not `focusSection`: that one records the slug as the
+      // nav's last request, and the nav row for this card would then read as
+      // a repeat and stop scrolling to it.
+      expandSettingsRevealScopes(parentScope);
+      const card = sectionRef.current;
+      if (!card) return;
+      // A card inside a collapsed group is inert until the group opens.
+      whenInteractive(card, () => {
+        if (!revealSection?.(slug)) {
+          expandSection?.(sectionId);
+          card.scrollIntoView?.({ block: "start" });
+          headerRef.current?.focus({ preventScroll: true });
+        }
+      });
+    },
+  );
 
   useLayoutEffect(() => {
     const element = headerRef.current;
@@ -493,14 +665,14 @@ export function SettingsSection(props: {
       >
         <span className="settings-section__chevron" aria-hidden="true" />
         <div className="settings-section__header-main">
-          {props.eyebrow ? <p className="eyebrow">{props.eyebrow}</p> : null}
+          {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
           <h2 id={headingId}>{props.title}</h2>
           {props.description ? (
             <p className="settings-section__description">{props.description}</p>
           ) : null}
         </div>
         <span className="settings-section__header-actions">
-          {props.chip ? <span className={chipClass}>{props.chip}</span> : null}
+          {chip ? <span className={chipClass}>{chip}</span> : null}
         </span>
       </div>
       <div
@@ -509,7 +681,11 @@ export function SettingsSection(props: {
         className="settings-section__body-clip"
         inert={collapsed ? true : undefined}
       >
-        <div className="settings-section__body">{props.children}</div>
+        <div className="settings-section__body">
+          <SettingsRevealScopeProvider scope={revealScope}>
+            {props.children}
+          </SettingsRevealScopeProvider>
+        </div>
       </div>
     </section>
   );
@@ -545,10 +721,32 @@ export function SettingsSectionGroup(props: {
   /** Initial collapse state on first mount (before any user toggle). */
   defaultCollapsed?: boolean;
   "aria-label"?: string;
-}) {
+} & SettingsSearchProps) {
   const [collapsed, setCollapsed] = useState<boolean>(
     () => savedGroupCollapsed.get(props.groupId) ?? props.defaultCollapsed ?? false,
   );
+  const groupRef = useRef<HTMLElement | null>(null);
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const parentScope = useSettingsRevealScope();
+  const eyebrow = cardEyebrow(props.eyebrow, useContext(SettingsSectionPaneContext)?.eyebrowsAbove);
+  const chip = isDefaultSource(props.chip) ? undefined : props.chip;
+  const groupId = props.groupId;
+  const revealScope = useMemo<SettingsRevealScope>(() => ({
+    expand: () => {
+      savedGroupCollapsed.set(groupId, false);
+      setCollapsed(false);
+    },
+    parent: parentScope,
+  }), [groupId, parentScope]);
+  useSettingsSectionReveal({ title: props.title, group: true }, groupRef, () => {
+    expandSettingsRevealScopes(revealScope);
+    const group = groupRef.current;
+    if (!group) return;
+    whenInteractive(group, () => {
+      group.scrollIntoView?.({ block: "start" });
+      headerRef.current?.focus({ preventScroll: true });
+    });
+  });
   if (Children.toArray(props.children).length === 0) return null;
   const headingId = `settings-group-${props.groupId}-heading`;
   const bodyId = `settings-group-${props.groupId}-body`;
@@ -579,12 +777,14 @@ export function SettingsSectionGroup(props: {
     // `aria-label` prop instead names the nested stack below so we don't end up
     // with two identically-named region landmarks.
     <section
+      ref={groupRef}
       aria-labelledby={headingId}
       className={`settings-panel settings-panel--has-body settings-panel--collapsible settings-section-group${
         collapsed ? " settings-panel--is-collapsed" : ""
       }`}
     >
       <div
+        ref={headerRef}
         aria-controls={bodyId}
         aria-expanded={!collapsed}
         className="settings-panel__header settings-section__header-button"
@@ -595,14 +795,14 @@ export function SettingsSectionGroup(props: {
       >
         <span className="settings-section__chevron" aria-hidden="true" />
         <div className="settings-section__header-main">
-          {props.eyebrow ? <p className="eyebrow">{props.eyebrow}</p> : null}
+          {eyebrow ? <p className="eyebrow">{eyebrow}</p> : null}
           <h2 id={headingId}>{props.title}</h2>
           {props.description ? (
             <p className="settings-section__description">{props.description}</p>
           ) : null}
         </div>
         <span className="settings-section__header-actions">
-          {props.chip ? <span className={chipClass}>{props.chip}</span> : null}
+          {chip ? <span className={chipClass}>{chip}</span> : null}
         </span>
       </div>
       <div
@@ -612,34 +812,62 @@ export function SettingsSectionGroup(props: {
         inert={collapsed ? true : undefined}
       >
         <div className="settings-section__body settings-section-group__body">
-          <SettingsSectionStack
-            aria-label={props["aria-label"] ?? props.title}
-            paneId={`${props.groupId}-nested`}
-          >
-            {props.children}
-          </SettingsSectionStack>
+          <SettingsRevealScopeProvider scope={revealScope}>
+            <SettingsSectionStack
+              aria-label={props["aria-label"] ?? props.title}
+              eyebrow={props.eyebrow}
+              paneId={`${props.groupId}-nested`}
+            >
+              {props.children}
+            </SettingsSectionStack>
+          </SettingsRevealScopeProvider>
         </div>
       </div>
     </section>
   );
 }
 
+/** Uppercase labeled divider that groups related fields within a section. */
+export function SettingsGroupLabel(props: { children: ReactNode }) {
+  return <div className="settings-group-label">{props.children}</div>;
+}
+
 /**
- * 220-px label column field row. Replaces the legacy `SettingsRow` for
- * settings panes. Label + sub-line stack on left; control + help stack
- * on right.
+ * A settings row. Every row is one of three layouts, chosen by its control;
+ * none puts the control in a label column, where a select, a number or a
+ * value started 238px in and left the rest of the row empty.
+ *
+ * - `"trailing"`: label and description fill the row and a compact control
+ *   ends it: a switch, a segmented group, a select or text input (280px), a
+ *   number, a button or two. A control too wide to sit beside the label wraps
+ *   under it.
+ * - `"value"`: a read-only value ends the row, right-aligned in mono, the way
+ *   a property sheet reads.
+ * - `"stacked"`: a control wider than the end of a row (a path list, a slot
+ *   grid, a text area, an editor) goes under the text at the row's width.
+ *
+ * Help, actions and errors take a line under the row in every layout. A
+ * value that tunes the row above it sits in a `.settings-subfield`.
  */
 export function SettingsField(props: {
+  layout: "trailing" | "value" | "stacked";
   /** Visible label adjacent to the control. Narrowed to `string` so
    *  the accessibility contract is explicit — empty/null/array would
    *  render a malformed label. */
   label: string;
   labelId?: string;
+  /** Element id for the field, so another control can bring it into view
+   *  (a Setup step's Change). */
+  fieldId?: string;
   /** 12-px description below the label. Single sentence framing. */
   sub?: ReactNode;
+  /** Short facts under the description (a command's Path and Version), so
+   *  a status row's control stays one pill and one action. */
+  facts?: ReactNode;
   /** 11.5-px hint below the control. */
   help?: ReactNode;
-  /** Optional source / status chip (existing `.settings-source` pill). */
+  /** Where the value comes from (`.settings-source` chip), on the label's
+   *  line. `default` draws nothing: an unmarked value is the default. */
   source?: ReactNode;
   control: ReactNode;
   /** Optional inline error message rendered under the control. */
@@ -658,14 +886,16 @@ export function SettingsField(props: {
   /** Overrides the indicator's "Saving…" wording, for a wait that is not a
    *  config write — a probe or a count the row is holding open. */
   pendingLabel?: string;
-}) {
+} & SettingsSearchProps) {
+  const fieldRef = useRef<HTMLDivElement | null>(null);
+  useSettingsFieldReveal(props.label, fieldRef);
   const control = props.pending === undefined ? (
     props.control
   ) : (
     // A div, not a span: `SegmentedField`'s control is a `role="radiogroup"`
     // div, and flow content inside phrasing content is invalid markup that an
     // HTML parser reparents out of the flex row.
-    <div className="settings-control-row">
+    <div className="settings-control-row settings-control-row--pending">
       {props.control}
       <SettingsPendingIndicator
         label={props.pendingLabel}
@@ -673,30 +903,47 @@ export function SettingsField(props: {
       />
     </div>
   );
+  const source = isDefaultSource(props.source) ? undefined : props.source;
+  const hasDetails = Boolean(props.actions || props.help || props.error);
 
   return (
-    <div className="settings-field">
+    <div
+      ref={fieldRef}
+      className={`settings-field settings-field--${props.layout}`}
+      id={props.fieldId}
+    >
       <div className="settings-field__label">
-        <span id={props.labelId}>{props.label}</span>
+        <span className="settings-field__title">
+          <span id={props.labelId}>{props.label}</span>
+          {source ? (
+            <span className="settings-source">{source}</span>
+          ) : null}
+        </span>
         {props.sub ? (
           <span className="settings-field__sub">{props.sub}</span>
         ) : null}
-        {props.source ? (
-          <span className="settings-source">{props.source}</span>
+        {props.facts ? (
+          <span className="settings-field__facts">{props.facts}</span>
         ) : null}
       </div>
       <div className="settings-field__control">
-        {control}
-        {props.actions}
-        {props.help ? (
-          <span className="settings-field__help">{props.help}</span>
-        ) : null}
-        {props.error ? (
-          <p className="settings-row__error" role="alert">
-            {props.error}
-          </p>
-        ) : null}
+        <InSettingsFieldProvider value={true}>
+          {control}
+        </InSettingsFieldProvider>
       </div>
+      {hasDetails ? (
+        <div className="settings-field__details">
+          {props.actions}
+          {props.help ? (
+            <span className="settings-field__help">{props.help}</span>
+          ) : null}
+          {props.error ? (
+            <p className="settings-row__error" role="alert">
+              {props.error}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -811,13 +1058,14 @@ export function ToggleField(props: {
   /** A way to the thing holding the lock, beside the reason. */
   lockedAction?: ReactNode;
   onChange: (value: boolean) => Promise<unknown>;
-}) {
+} & SettingsSearchProps) {
   const { pending, track } = useSettingsFieldPending();
   const lockReasonId = useId();
   const locked = props.lockedReason !== undefined;
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}
@@ -1001,11 +1249,12 @@ export function SegmentedField<TValue extends string | number>(props: {
   /** Overrides the pending indicator's "Saving…" wording. */
   pendingLabel?: string;
   onChange: (value: TValue) => Promise<unknown>;
-}) {
+} & SettingsSearchProps) {
   const fieldPending = useSettingsFieldPending();
 
   return (
     <SettingsField
+      layout="trailing"
       label={props.label}
       sub={props.sub}
       help={props.help}

@@ -29,7 +29,7 @@ export type LinearPastedImagesOutcome = {
 };
 
 export const LINEAR_EXPIRED_LINKS_MESSAGE =
-  "Linear image links expire five minutes after copying. Connect Linear in Settings → Plugins to attach older ones.";
+  "Linear image links expire five minutes after copying. Connect Linear in Settings → Plugins & MCPs to attach older ones.";
 
 /** Whether a paste is worth a round trip: it names at least one Linear image. */
 export function hasLinearPastedImages(text: string): boolean {

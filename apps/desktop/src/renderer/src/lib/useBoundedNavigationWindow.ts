@@ -9,14 +9,22 @@ import type {
   NavigationQueryAnchor,
   NavigationQueryPage,
 } from "@pwragent/shared/contracts/navigation";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
+import { readRendererFederationLabel } from "./federation-window";
 import { federationTargetsEqual } from "./federated-thread-events";
-import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, visibleDisclosedNavigationParents } from "./navigation-window-demand";
-import { navigationIdentitiesEqual, navigationIdentityKey } from "./navigation-query-state";
+import {
+  addVisibleMountedOwnerDemand,
+  buildNavigationWindowDemand,
+  DIRECTORY_FILTER_INDEX_RESOURCE_ID,
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  visibleDisclosedNavigationParents,
+} from "./navigation-window-demand";
+import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity, navigationPagePredates } from "./navigation-query-state";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
 
-type Demand = Omit<Parameters<typeof buildNavigationWindowDemand>[0], "directories">;
+type Demand = Omit<Parameters<typeof buildNavigationWindowDemand>[0], "directories" | "filterDirectories">;
 const EMPTY: NavigationWindowQueriesState = { resources: new Map() };
 
 /** Window-owned demand/readiness. No row set represents the complete owner population. */
@@ -61,15 +69,19 @@ export function useBoundedNavigationWindow(params: Demand & {
     // Pages re-read in any order after one change: a selection read still
     // waiting would otherwise restore a pin the index has just removed.
     const descriptors = new Map<string, { directory: NavigationDirectoryRow; stale: boolean }>();
-    const offer = (directory: NavigationDirectoryRow, stale: boolean): void => {
+    const index = state.resources.get("directory-index")?.state.page;
+    const offer = (directory: NavigationDirectoryRow, stale: boolean, page: NavigationQueryPage, primary: boolean): void => {
       const current = descriptors.get(directory.key);
+      if (!primary && index?.coverage.state === "complete" && navigationPagePredates(page, index)
+        && (current || (index.complete && (index.rangeStart ?? 0) === 0))) return;
       if (current && stale && !current.stale) return;
       descriptors.set(directory.key, { directory, stale });
     };
     for (const id of ["directory-index", "selected-directories"]) {
       const resource = state.resources.get(id);
       if (!federationTargetsEqual(resource?.state.request.federationTarget, params.target)) continue;
-      for (const directory of resource?.state.page?.directories ?? []) offer(directory, Boolean(resource?.state.stale));
+      const page = resource?.state.page;
+      if (page) for (const directory of page.directories ?? []) offer(directory, Boolean(resource?.state.stale), page, id === "directory-index");
     }
     for (const id of ["selected-context", "selected-viewer-mount"]) {
       const resource = state.resources.get(id);
@@ -77,8 +89,8 @@ export function useBoundedNavigationWindow(params: Demand & {
       // counts. Importing their descriptor duplicates peer paths and turns
       // owner-local activity into viewer-local activity.
       if (!federationTargetsEqual(resource?.state.request.federationTarget, params.target)) continue;
-      const directory = resource?.state.page?.selectionDirectory;
-      if (directory) offer(directory, Boolean(resource?.state.stale));
+      const page = resource?.state.page;
+      if (page?.selectionDirectory) offer(page.selectionDirectory, Boolean(resource?.state.stale), page, false);
     }
     const next = [...descriptors.values()].map(({ directory }) => directory);
     return next.length === directoriesRef.current.length && next.every((directory, index) => directory === directoriesRef.current[index])
@@ -112,16 +124,25 @@ export function useBoundedNavigationWindow(params: Demand & {
       ? selectedRoot.row.linkedDirectories.map((directory) => classifyDirectory(directory).key) : params.selectedDirectoryKeys,
   [selectedHome?.key, remoteViewerSelection, selectedRoot?.row.linkedDirectories, params.selectedDirectoryKeys]);
   const indexedDirectories = state.resources.get("directory-index")?.state.page?.directories;
+  const filterIndex = state.resources.get(DIRECTORY_FILTER_INDEX_RESOURCE_ID);
+  const filterDirectories = federationTargetsEqual(filterIndex?.state.request.federationTarget, params.target)
+    ? filterIndex?.state.page?.directories : undefined;
   const selectedContextReady = Boolean(presentedSelection);
   const baseDemandParams = useMemo(() => ({
     browseMode: params.browseMode, target: params.target, attentionView: params.attentionView,
     expandedByKey: params.expandedByKey, unpinnedExpandedByKey: params.unpinnedExpandedByKey,
+    settledExpandedByKey: params.settledExpandedByKey,
+    snoozedExpandedByKey: params.snoozedExpandedByKey,
     selectedRef: params.selectedRef, removedDirectoryKeys: params.removedDirectoryKeys, draftRefs: params.draftRefs,
-    pinnedThreadsOnTop: params.pinnedThreadsOnTop, attentionScope: params.attentionScope, directories, selectedDirectoryKeys,
+    startingAttentionRefs: params.startingAttentionRefs,
+    pinnedThreadsOnTop: params.pinnedThreadsOnTop, attentionScope: params.attentionScope, reactionFilter: params.reactionFilter,
+    directoryFilter: params.directoryFilter, filterDirectories,
+    directories, selectedDirectoryKeys,
     selectedRootRef: selectedRoot?.row.ref, selectedContextReady,
     indexedDirectoryKeys: new Set((indexedDirectories ?? []).map((directory) => directory.key)),
   }), [params.browseMode, params.target, params.attentionView, params.expandedByKey, params.unpinnedExpandedByKey,
-    params.selectedRef, params.removedDirectoryKeys, params.draftRefs, params.pinnedThreadsOnTop, params.attentionScope,
+    params.settledExpandedByKey, params.snoozedExpandedByKey, params.selectedRef, params.removedDirectoryKeys, params.draftRefs, params.startingAttentionRefs, params.pinnedThreadsOnTop, params.attentionScope,
+    params.reactionFilter, params.directoryFilter, filterDirectories,
     directories, selectedDirectoryKeys, selectedRoot?.row.ref, selectedContextReady, indexedDirectories]);
   const baseCollections = useMemo(
     () => buildNavigationWindowDemand({ ...baseDemandParams, disclosedParents: [] }),
@@ -189,6 +210,9 @@ export function useBoundedNavigationWindow(params: Demand & {
   const presentationReady = useMemo(() => {
     if (!controllerRef.current?.matchesDemand(demand, state)) return false;
     for (const resource of state.resources.values()) {
+      // The Drafts card's counts, read off the Drafts lens, are no part of
+      // the list being presented.
+      if (resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
       if (!(resource.state.page || resource.state.error)) return false;
     }
     return true;
@@ -232,24 +256,30 @@ export function useBoundedNavigationWindow(params: Demand & {
       if (!state.resources.has(id)) selectedRangeCheckedRef.current.delete(id);
     }
     if (params.browseMode !== "directories" || !params.selectedRef || !selectedRoot) return;
-    // Exact selection supplies an off-page pin for presentation independently.
+    const now = Date.now();
+    const settled = selectedRoot.row.settledAt !== undefined;
+    const snoozed = !settled && isThreadSnoozed(selectedRoot.row, now);
+    // Exact selection supplies an off-page active pin for presentation independently.
     // Seeking its append rank would replace the visible pins with a tail page.
-    if (selectedRoot.row.pinnedRank) return;
+    // A snoozed pinned root lives in `directory-snoozed:<key>`, not pins.
+    if (selectedRoot.row.pinnedRank && !snoozed) return;
     const selection = navigationIdentityKey(params.selectedRef);
     const rootKey = navigationIdentityKey(selectedRoot.row.ref);
     for (const directoryKey of selectedDirectoryKeys ?? []) {
-      const id = `${selectedRoot.row.pinnedRank ? "directory-pins" : "directory"}:${directoryKey}`;
+      const id = `${settled ? "directory-settled" : snoozed ? "directory-snoozed" : "directory"}:${directoryKey}`;
       const resource = state.resources.get(id);
       const query = resource?.state.request.query;
       const page = resource?.state.page;
       if (!page || resource?.loading || resource?.state.error || page.coverage.state !== "complete"
-        || query?.kind !== "directory" || (query.roots === "pinned" && !selectedRoot.row.pinnedRank)) continue;
-      const checked = JSON.stringify([selection, rootKey, query.roots]);
+        || query?.kind !== "directory" || query.roots === "pinned"
+        || (query.settled === "only") !== settled
+        || (query.snoozed === "only") !== snoozed) continue;
+      const checked = JSON.stringify([selection, rootKey, query.roots, query.settled ?? null, query.snoozed ?? null]);
       if (selectedRangeCheckedRef.current.get(id) === checked) continue;
       selectedRangeCheckedRef.current.set(id, checked);
-      // Seek only within the selected section; the other section retains its page.
+      // Seek only within the selected section; the other sections retain their pages.
       // Seek only when an exact restored/selected ancestor is outside it.
-      if (!page.entries.some((entry) => navigationIdentityKey(entry.row.ref) === rootKey)) {
+      if (!navigationPageContainsIdentity(page, rootKey)) {
         void controller.rebaseline(id, { kind: "thread", ref: selectedRoot.row.ref });
       }
     }
@@ -286,7 +316,7 @@ export function useBoundedNavigationWindow(params: Demand & {
         const peer = event.notification.params as { instanceId: string; status: string; unavailableReason?: string };
         if (target?.scope !== "remote" || target.instanceId !== peer.instanceId) return;
         const next = { target: JSON.stringify(target), connected: peer.status === "connected",
-          error: peer.status === "connected" ? undefined : peer.unavailableReason ?? `Federation peer ${peer.instanceId} is ${peer.status}.` };
+          error: peer.status === "connected" ? undefined : peer.unavailableReason ?? `${readRendererFederationLabel() ?? "The remote peer"} is ${peer.status}.` };
         if (!next.connected) controllerRef.current?.invalidate();
         setConnection((previous) => previous?.target === next.target && previous.connected === next.connected && previous.error === next.error ? previous : next);
         return;
@@ -303,18 +333,25 @@ export function useBoundedNavigationWindow(params: Demand & {
 
   const invalidate = useCallback((owners?: readonly FederationTarget[], event?: AgentEvent) => controllerRef.current?.invalidate(undefined, owners, event), []);
   const refresh = useCallback((owners?: readonly FederationTarget[], invalidatedOnly = false, cause?: NavigationDiagnosticCause,
-    trigger?: string, includeDirectoryIndex = false) => controllerRef.current?.refresh(undefined, owners, invalidatedOnly, cause, trigger, includeDirectoryIndex) ?? Promise.resolve(), []);
+    trigger?: string, includeDirectoryIndex = false, requireNewObservation = false) => controllerRef.current?.refresh(
+      undefined, owners, invalidatedOnly, cause, trigger, includeDirectoryIndex, requireNewObservation,
+    ) ?? Promise.resolve(), []);
   const loadMore = useCallback((id: string) => controllerRef.current?.loadMore(id) ?? Promise.resolve(), []);
   const rebaseline = useCallback((id: string, anchor: NavigationQueryAnchor) => controllerRef.current?.rebaseline(id, anchor) ?? Promise.resolve(), []);
   const restart = useCallback((id: string) => controllerRef.current?.restart(id) ?? Promise.resolve(), []);
   const setVisibleAnchor = useCallback((id: string, anchor: NavigationQueryAnchor | undefined) => controllerRef.current?.setVisibleAnchor(id, anchor), []);
+  const snapshotReadSequences = useCallback(() => controllerRef.current?.snapshotReadSequences() ?? new Map(), []);
+  const readSequences: { snapshotReadSequences?: typeof snapshotReadSequences } = useMemo(
+    () => ({ snapshotReadSequences }),
+    [snapshotReadSequences],
+  );
   const selectionPresentation = useMemo<{ selectionAncestry?: NavigationQueryPage | null }>(
     () => ({ selectionAncestry: presentedSelection ?? null }), [presentedSelection]);
   const connectionError = !connected && connection?.target === targetKey ? connection.error : undefined;
   // The controller publishes immutable resource snapshots. Unrelated shell
   // state must not give every navigation consumer a new wrapper.
   return useMemo(() => ({ ...state, ...selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected,
-    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor }),
+    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, ...readSequences }),
   [state, selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected, connectionError,
-    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor]);
+    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, readSequences]);
 }

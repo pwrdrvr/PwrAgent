@@ -250,11 +250,16 @@ function formatWholeNumber(value: number): string {
   return Math.round(value).toLocaleString();
 }
 
-function isSparkRateLimit(limit: BackendRateLimitSummary): boolean {
+export function isSparkRateLimit(limit: BackendRateLimitSummary): boolean {
   return isSparkName(limit.limitId) || isSparkName(limit.name);
 }
 
-function isCreditsRateLimit(limit: BackendRateLimitSummary): boolean {
+/** A Codex business account's own cap, which has no window. */
+export function isIndividualRateLimit(limit: BackendRateLimitSummary): boolean {
+  return splitRateLimitName(limit.name).label === "Individual limit";
+}
+
+export function isCreditsRateLimit(limit: BackendRateLimitSummary): boolean {
   return limit.windowKey === "credits"
     || limit.limitId?.toLowerCase() === "credits"
     || limit.name === "Credits";
@@ -277,7 +282,7 @@ function formatCreditsLine(limit: BackendRateLimitSummary): string {
   return "Credits: 0";
 }
 
-function isReserveRateLimit(limit: BackendRateLimitSummary): boolean {
+export function isReserveRateLimit(limit: BackendRateLimitSummary): boolean {
   return limit.limitId?.toLowerCase() === "base_model_inference"
     || limit.limitName?.toLowerCase() === "gpt-reserve"
     || limit.name.toLowerCase().startsWith("gpt-reserve ");

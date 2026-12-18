@@ -19,7 +19,10 @@ export type RegistryUsageStore = Pick<BackendRegistryOverlayStoreLike,
   "upsertThreadUsageLines" | "completeThreadUsageTurn"
   | "completeThreadUsageTurns" | "readThreadUsageActivities" | "readThreadUsageActivityForTurn"
   | "readThreadTurnUsageLines"
-  | "listThreadCompactions" | "recordThreadCompaction" | "readLatestThreadUsageModel"
+  | "readThreadLatestCumulativeUsage"
+  | "readPricingHistoryRevision"
+  | "readThreadSpendMicros"
+  | "listThreadCompactions" | "readLatestThreadCompactionAt" | "readThreadContextWindow" | "recordThreadCompaction" | "readLatestThreadUsageModel"
   | "readThreadTokenMiserGateTotals" | "readThreadUsageSettings" | "readThreadUsageTurnTimeRepairCandidates"
   | "readTokenMiserGatePricingLines" | "repairThreadUsageTurnTimes" | "repairUnfinishedThreadUsageTurns"
 > & Partial<Pick<BackendRegistryOverlayStoreLike, "upsertThreadUsageLine" | "readThreadPricing">>;
@@ -59,9 +62,11 @@ export type RegistryArchiveStore = Pick<BackendRegistryOverlayStoreLike,
 export type RegistryMessagingStore = Pick<BackendRegistryOverlayStoreLike, "appendMessagingBindingTransition">;
 
 export type RegistryLaunchpadStore = Pick<BackendRegistryOverlayStoreLike,
-  "getDirectoryLaunchpad" | "getLaunchpadDefaults" | "upsertDirectoryLaunchpad" | "resetDirectoryLaunchpad"
+  "getDirectoryLaunchpad" | "getLaunchpadDefaults" | "mutateDirectoryLaunchpad" | "resetDirectoryLaunchpad"
   | "setLaunchpadDefaults"
-> & Partial<Pick<BackendRegistryOverlayStoreLike, "adoptLegacyRemoteDirectoryLaunchpad">>;
+> & Partial<Pick<BackendRegistryOverlayStoreLike,
+  "adoptLegacyRemoteDirectoryLaunchpad" | "rememberLaunchpadStickyState"
+>>;
 
 export type RegistryDirectoryStore = Pick<BackendRegistryOverlayStoreLike,
   "addLinkedDirectory" | "removeLinkedDirectory" | "replaceWorkspaceLinkedDirectory"
@@ -72,7 +77,7 @@ export type RegistryToolAccountingStore = Pick<BackendRegistryOverlayStoreLike,
   | "readTokenMiserLegacyReplayCounts"
   | "markThreadToolInvocationsNoisy" | "setThreadSpendAlertPending"
   | "claimMonitorJobSuggestion" | "markThreadToolInvocationNoisy" | "readRecentThreadToolInvocations"
-  | "upsertThreadToolInvocation" | "upsertThreadToolInvocationAlert"
+  | "upsertThreadToolInvocation" | "upsertThreadToolInvocations" | "upsertThreadToolInvocationAlert"
 >;
 
 /**

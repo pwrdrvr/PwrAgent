@@ -1,3 +1,4 @@
+import { readAcpClientInfo } from "./acp-client-info.js";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   BackendAcpRuntimeCapabilities,
@@ -7,6 +8,8 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import { AcpAgentClient, type AcpJsonRpcTransport } from "./acp-client.js";
 import { AcpStdioJsonRpcTransport } from "./acp-stdio-transport.js";
+import type { OpenCodeRuntimeConfig } from "./opencode-provider-config.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
 import type { AcpSessionMetadata, AcpSessionStorage } from "@pwragent/owner-core/acp-storage";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 
@@ -21,6 +24,11 @@ export async function discoverAcpRuntimeCapabilities(
   agent: AcpInstalledAgentRecord,
   options: {
     cwd: string;
+    baseEnv?: NodeJS.ProcessEnv;
+    resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    enforceOpenCodeRuntimeConfig?: boolean;
+    resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
     now?: () => number;
     requestTimeoutMs?: number;
     transportFactory?: (agent: AcpInstalledAgentRecord) => AcpJsonRpcTransport;
@@ -46,6 +54,17 @@ export async function discoverAcpRuntimeCapabilities(
     options.transportFactory?.(agent) ??
     new AcpStdioJsonRpcTransport({
       launchDescriptor: agent.launchDescriptor,
+      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      ...(options.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
+      ...(options.resolveOpenCodeRuntimeConfig
+        ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
+      ...(options.enforceOpenCodeRuntimeConfig
+        ? { enforceOpenCodeRuntimeConfig: true }
+        : {}),
+      ...(options.resolveProviderEnvOverlay
+        ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
+        : {}),
       requestTimeoutMs:
         options.requestTimeoutMs ?? ACP_DISCOVERY_REQUEST_TIMEOUT_MS,
     });
@@ -54,6 +73,12 @@ export async function discoverAcpRuntimeCapabilities(
     store,
     transport,
     now: options.now,
+    clientCapabilities: {
+      clientInfo: readAcpClientInfo(),
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+      elicitationUrl: false,
+    },
     onRuntimeCapabilities: (event) => {
       runtimeCapabilities = event.runtimeCapabilities;
       runtimeState = event.runtimeState;

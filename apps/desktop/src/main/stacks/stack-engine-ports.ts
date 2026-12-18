@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
@@ -43,17 +43,80 @@ async function exists(filename: string): Promise<boolean> {
   });
 }
 
+async function stackGitResult(run: () => ReturnType<typeof runGitCommand>) {
+  try {
+    return { ...(await run()), exitCode: 0 };
+  } catch (error) {
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    if (typeof failure.code !== "number") throw error;
+    return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: failure.code };
+  }
+}
+
 export const stackGitRunner: GitRunner = {
-  async run(cwd, args, opts) {
-    try {
-      return { ...(await runGitCommand(cwd, args, { input: opts?.stdin })), exitCode: 0 };
-    } catch (error) {
-      const failure = error as { code?: unknown; stdout?: string; stderr?: string };
-      if (typeof failure.code !== "number") throw error;
-      return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: failure.code };
-    }
-  },
+  run: (cwd, args, opts) => stackGitResult(() => runGitCommand(cwd, args, { input: opts?.stdin })),
 };
+
+async function readRecoveryWorktree(cwd: string) {
+  const root = await realpath(cwd);
+  const [directory, marker] = await Promise.all([
+    lstat(root, { bigint: true }),
+    lstat(join(root, ".git"), { bigint: true }),
+  ]);
+  // An ordinary edit can change a directory's timestamps. A Git pointer
+  // file's timestamp also witnesses edits that leave its inode in place.
+  const identity = [directory.dev, directory.ino, marker.dev, marker.ino, marker.isDirectory() ? "" : marker.ctimeNs].join(":");
+  return { root, identity };
+}
+
+/** Run recovery Git against the same repository as the journal and lock. */
+export function stackRecoveryGitRunner(commonDir: string): GitRunner & {
+  output: (cwd: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<string>;
+} {
+  const worktrees = new Map<string, ReturnType<typeof readRecoveryWorktree>>();
+
+  const run = async (cwd: string, args: string[], source = process.env, input?: string) => {
+    const env = { ...source };
+    for (const key of Object.keys(env)) {
+      if (/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|IMPLICIT_WORK_TREE)$/i.test(key)) delete env[key];
+    }
+    if (cwd === commonDir) {
+      // An absolute Git directory pins shared refs even if a wrapper changes
+      // -C. Leave checkout hooks free to discover other repositories.
+      return await runGitCommand(commonDir, [`--git-dir=${commonDir}`, ...args], { input, env });
+    }
+
+    let observed = worktrees.get(cwd);
+    if (!observed) {
+      observed = readRecoveryWorktree(cwd);
+      worktrees.set(cwd, observed);
+    }
+    const { root, identity } = await observed;
+    if (args[0] !== "read-tree" || args.includes("--dry-run")) {
+      return await runGitCommand(commonDir, ["-C", root, "--git-dir=.git", ...args], { input, env });
+    }
+
+    const requireSameWorktree = async () => {
+      const current = await readRecoveryWorktree(cwd).catch(() => undefined);
+      if (!current || relative(root, current.root) !== "" || current.identity !== identity) {
+        throw new StackCatalogError("stale_plan", `The recovery worktree at ${cwd} changed during replay.`);
+      }
+    };
+    // Anchor both of Git's relative paths to the directory the OS enters at
+    // launch. A wrapper can run after the guard and before Git interprets -C.
+    const result = await runGitCommand(root, ["--git-dir=.git", "--work-tree=.", ...args], {
+      input, env, useProcessCwd: true, beforeSpawn: requireSameWorktree,
+    });
+    // A move can leave the replay in the original checkout. Keep the journal
+    // until that checkout is available at the recorded path for verification.
+    await requireSameWorktree();
+    return result;
+  };
+  return {
+    run: (cwd, args, opts) => stackGitResult(() => run(cwd, args, undefined, opts?.stdin)),
+    output: async (cwd, args, env) => (await run(cwd, args, env)).stdout,
+  };
+}
 
 export class StackCatalogError extends Error {
   constructor(readonly code: "gh_stack_busy" | "stale_plan", message: string) {

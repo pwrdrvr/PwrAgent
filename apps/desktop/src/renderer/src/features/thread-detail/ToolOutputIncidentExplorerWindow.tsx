@@ -83,6 +83,7 @@ import {
   summarizeIncidents,
 } from "./tool-output-incident-insights";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 const HISTORY_PAGE_LIMIT = 100;
 const DEFAULT_MODEL_VISIBLE_TOOL_OUTPUT_CAP_CHARACTERS = 40_000;
@@ -286,7 +287,8 @@ export function ToolOutputIncidentExplorerWindow() {
       + (activeTokenMiser.estimatedCachedReplayTokensSaved ?? 0)
     : 0;
   const tokenMiserEnabled =
-    settings.snapshot?.experimental.tokenMiserEnabled.value ?? false;
+    (settings.snapshot?.experimental.tokenMiserEnabled.value ?? false)
+    || (settings.snapshot?.experimental.tokenMiserBoundedCommands?.value ?? false);
   const tokenMiserComparison = useMemo(
     () => buildTokenMiserContextComparison(allInvocations, activeTokenMiser),
     [activeTokenMiser, allInvocations],
@@ -437,7 +439,19 @@ export function ToolOutputIncidentExplorerWindow() {
   }, [desktopApi, latest, reportError, route, selected]);
 
   if (!route) {
-    return <p className="incident-explorer__error">Invalid incident explorer route.</p>;
+    return (
+      <div className="incident-explorer">
+        <header className="activity-titlebar">
+          <BrandLockup variant="activity-titlebar" />
+          <div className="activity-titlebar__breadcrumb">
+            <span className="activity-titlebar__current">Tool Output Incidents</span>
+          </div>
+          <div className="activity-titlebar__spacer" />
+          <WindowControls />
+        </header>
+        <p className="incident-explorer__error">Invalid incident explorer route.</p>
+      </div>
+    );
   }
 
   const activeTurnId = findActiveTurnId(latest);
@@ -595,6 +609,7 @@ export function ToolOutputIncidentExplorerWindow() {
             Refresh
           </button>
         </div>
+        <WindowControls />
       </header>
 
       {showSavingsLens ? (
@@ -733,7 +748,7 @@ export function ToolOutputIncidentExplorerWindow() {
           <span>
             {activeTokenMiser
               ? describeTokenMiserReach({
-                  gatedCount: activeTokenMiser.interceptionCount,
+                  gatedCount: activeTokenMiser.interceptionCount - (activeTokenMiser.boundedCaptureCount ?? 0),
                   passThroughCount: activeTokenMiser.passThroughCount ?? 0,
                   ...(activeTokenMiser.codeMode
                     ? {
@@ -1576,8 +1591,9 @@ function TokenMiserSavingsLens(props: {
       })
     : undefined;
   const split = savings ? buildTokenMiserSavingsSplit(savings) : undefined;
-  const summarizedCount = tokenMiser.interceptionCount
-    - (tokenMiser.passThroughCount ?? 0);
+  const captureCount = tokenMiser.boundedCaptureCount ?? 0;
+  const decisionCount = tokenMiser.interceptionCount - captureCount;
+  const summarizedCount = decisionCount - (tokenMiser.passThroughCount ?? 0);
   return (
     <div className="incident-explorer__savings">
       <div className="incident-explorer__savings-hero">
@@ -1773,7 +1789,8 @@ function TokenMiserSavingsLens(props: {
       <SavingsDetailStack height={layout.detailsHeight} onMeasure={measure}>
         <SavingsDetailSection
           facts={[
-            { label: "decisions", value: tokenMiser.interceptionCount.toLocaleString() },
+            { label: "decisions", value: decisionCount.toLocaleString() },
+            ...(captureCount ? [{ label: "captures", value: captureCount.toLocaleString() }] : []),
             { label: "summarized", value: summarizedCount.toLocaleString() },
             ...(tokenMiser.passThroughCount
               ? [{

@@ -35,9 +35,23 @@ function expectReaped(pid) {
   ));
 }
 
-function killIfRunning(pid) {
-  try { process.kill(pid, "SIGKILL"); }
-  catch (error) { if (error.code !== "ESRCH") throw error; }
+async function killIfRunning(pid) {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error.code === "ESRCH") return;
+    // On macOS, signaling a detached process group (-pgid) while its last
+    // exiting member is being reaped by PID 1 transiently returns EPERM before
+    // the group vanishes with ESRCH. Confirm the group is actually gone rather
+    // than masking a genuine permission failure against a live process.
+    if (error.code === "EPERM" && pid < 0) {
+      await expectReaped(pid).catch(() => {
+        throw error;
+      });
+      return;
+    }
+    throw error;
+  }
 }
 
 // Observe the real suite through Vitest with recording stand-ins on PATH.
@@ -105,7 +119,7 @@ it.skipIf(process.platform !== "darwin")("reaps a stuck actool when the required
     } finally {
       if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(100);
       await settled;
-      if (pid) killIfRunning(pid);
+      if (pid) await killIfRunning(pid);
     }
   } finally {
     vi.useRealTimers();
@@ -144,8 +158,8 @@ it.skipIf(process.platform !== "darwin")("reaps a stuck actool when Vitest recei
       await expectReaped(pid);
       pid = undefined;
     } finally {
-      if (runner.pid) killIfRunning(-runner.pid);
-      if (pid) killIfRunning(pid);
+      if (runner.pid) await killIfRunning(-runner.pid);
+      if (pid) await killIfRunning(pid);
     }
   } finally {
     await rm(fixture, { recursive: true, force: true });

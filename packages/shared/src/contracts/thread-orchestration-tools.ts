@@ -13,7 +13,10 @@ import type { ThreadWorktreeRegistration } from "./navigation";
 import type {
   CodexEnvironmentStartupFailure,
   CreatedThreadEnvironmentReport,
+  QueueReceipt,
+  ReviewAfterAction,
   ReviewRunMode,
+  StartReviewRequest,
   ThreadAutoPinFailure,
 } from "./agent";
 import type { MessagingChannelKind, MessagingConversationKind } from "./messaging";
@@ -54,6 +57,7 @@ export const PWRAGENT_THREAD_ORCHESTRATION_ERROR_CODES = [
   "requires_confirmation",
   "turn_start_failed",
   "project_paused",
+  "provider_automation_restricted",
   "internal_error",
 ] as const;
 
@@ -103,7 +107,12 @@ export const HANDOFF_TASK_MESSAGING_ATTACHMENT_MODES = [
   "new_child",
 ] as const;
 
+export type ThreadFileSource = { sourcePath: string };
+
 export type HandoffTaskToolArgs = {
+  selection?: import("../turn-routing").FactorySelection;
+  attachments?: ThreadFileSource[];
+  modelOptions?: import("./backend").ModelOptionSelections;
   task: string;
   title?: string;
   context?: string;
@@ -160,6 +169,7 @@ export type SendMessageToThreadToolArgs = {
   replaceQueueEntryId?: string;
   /** Default delivery prefers steering and shares a delivery with other waiting agent messages. */
   delivery?: "new_turn";
+  attachments?: ThreadFileSource[];
   prompt: string;
   model?: string;
   reasoningEffort?: string;
@@ -195,18 +205,86 @@ export type ThreadTurnControlToolTargetArgs = {
 export type StopThreadToolArgs = ThreadTurnControlToolTargetArgs;
 
 export type SteerThreadToolArgs = ThreadTurnControlToolTargetArgs & {
+  attachments?: ThreadFileSource[];
   prompt: string;
 };
 
-export type StartReviewToolArgs = {
-  runMode?: ReviewRunMode;
-  target: AppServerReviewTarget;
-  /**
-   * Optional linked workspace to review when the invoking thread has more than
-   * one directory. Omit it to use the thread's primary runtime workspace.
-   */
-  cwd?: string;
-};
+export const START_REVIEW_RUN_MODES = [
+  "codex-sub-agent",
+  "pwragent-sub-agent",
+  "claude-code-review",
+] as const satisfies readonly ReviewRunMode[];
+
+export const START_REVIEW_AFTER_ACTIONS = [
+  "auto-fix",
+  "wait",
+] as const satisfies readonly ReviewAfterAction[];
+
+export type StartReviewRequestAgentToolFieldPolicy =
+  | "tool_arg"
+  | "context_owned"
+  | "server_fixed";
+
+/**
+ * Exhaustive classification of every field on `StartReviewRequest` across the
+ * `start_review` agent-tool boundary. Adding a field to `StartReviewRequest`
+ * fails typecheck until it is explicitly exposed as a `tool_arg` or kept
+ * `context_owned` / `server_fixed`.
+ */
+export const START_REVIEW_REQUEST_AGENT_TOOL_POLICY = {
+  backend: "context_owned",
+  threadId: "context_owned",
+  federationTarget: "context_owned",
+  messagingSource: "context_owned",
+  delivery: "server_fixed",
+  target: "tool_arg",
+  runMode: "tool_arg",
+  afterReview: "tool_arg",
+  cwd: "tool_arg",
+  reviewBackend: "tool_arg",
+  model: "tool_arg",
+  reasoningEffort: "tool_arg",
+  serviceTier: "tool_arg",
+  fastMode: "tool_arg",
+} as const satisfies Record<keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy>;
+
+type ReviewRequestArgKey = {
+  [K in keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY]:
+    (typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY)[K] extends "tool_arg" ? K : never;
+}[keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY];
+
+// Continuation belongs to the calling thread, never to the reviewer.
+export type StartReviewToolArgKey = ReviewRequestArgKey | "continuation";
+
+export const START_REVIEW_TOOL_ARG_KEYS = (
+  Object.entries(START_REVIEW_REQUEST_AGENT_TOOL_POLICY) as Array<
+    [keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy]
+  >
+)
+  .filter(([, policy]) => policy === "tool_arg")
+  .map<StartReviewToolArgKey>(([key]) => key as ReviewRequestArgKey)
+  .concat("continuation") as readonly StartReviewToolArgKey[];
+
+/**
+ * Exhaustive classification of every `AppServerReviewTarget["type"]` variant
+ * supported by `start_review`.
+ */
+export const START_REVIEW_TARGET_AGENT_TOOL_POLICY = {
+  uncommittedChanges: "supported",
+  baseBranch: "supported",
+  pullRequest: "supported",
+  pullRequests: "supported",
+  commit: "supported",
+  custom: "supported",
+  branch: "supported",
+  path: "supported",
+} as const satisfies Record<AppServerReviewTarget["type"], "supported">;
+
+export const START_REVIEW_TARGET_TYPES = Object.keys(
+  START_REVIEW_TARGET_AGENT_TOOL_POLICY,
+) as readonly AppServerReviewTarget["type"][];
+
+export type StartReviewToolArgs = Pick<StartReviewRequest, ReviewRequestArgKey> & { continuation?: string };
 
 export type MoveThreadWorkspaceToolArgs = {
   /**
@@ -447,6 +525,9 @@ export type HandoffTaskContinueAfterResult =
     };
 
 export type HandoffTaskResult = {
+  route?: import("../turn-routing").TurnRouteDecision;
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   handoffId?: string;
   threadId: ThreadIdentifier;
@@ -479,16 +560,17 @@ export type HandoffTaskResult = {
   continueAfter?: HandoffTaskContinueAfterResult;
 };
 
-export type SendMessageToThreadResult = {
+export type SendMessageToThreadResult = QueueReceipt & {
+  /** Accepted, but failed before dispatch returned. */
+  turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** Owning remote instance when the target is federated. */
   instanceId?: FederationInstanceId;
   turnId: string;
-  /** Present when delivery was deferred behind an active target turn. */
+  /** A queued receipt uses the queue entry ID as the legacy turnId until dispatch. */
+  disposition?: "started" | "queued";
   queueStatus?: "queued";
-  queueEntryId?: string;
-  position?: number;
   /** Advice for consolidating subsequent updates while this message waits. */
   guidance?: string;
   promptPreview: string;
@@ -526,7 +608,7 @@ export type StopThreadResult = {
   idempotentReplay?: boolean;
 };
 
-export type SteerThreadResult = {
+export type SteerThreadResult = QueueReceipt & {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** Owning remote instance when the target is federated. */
@@ -542,11 +624,12 @@ export type SteerThreadResult = {
   disposition: "steered" | "started" | "queued";
   /** Why inline steering fell back to follow-up delivery. */
   fallbackReason?: "no_active_turn" | "stale_target";
-  /** Present when the preserved follow-up was queued. */
-  queueEntryId?: string;
-  position?: number;
+  /** The follow-up failed before its start acknowledgement arrived. */
+  turnError?: import("../turn-error").ThreadTurnError;
+  queueStatus?: "queued";
+  guidance?: string;
   promptPreview: string;
-  /** Canonical thread links are included for follow-up delivery results. */
+  /** Links to the receiving thread, including while queued. */
   threadUrl?: string;
   threadLink?: string;
   messageId?: string;
@@ -557,11 +640,19 @@ export type SteerThreadResult = {
 };
 
 export type StartReviewToolResult = {
+  continuation?: string;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   pendingReviewId: string;
   status: "scheduled";
   target: AppServerReviewTarget;
+  runMode?: ReviewRunMode;
+  afterReview?: ReviewAfterAction;
+  reviewBackend?: AppServerBackendKind;
+  model?: string;
+  reasoningEffort?: string;
+  serviceTier?: string;
+  fastMode?: boolean;
   cwd?: string;
   invokingTurnId: string;
   createdAt: number;
@@ -596,6 +687,56 @@ export type PwrAgentThreadOrchestrationRequest<
   };
 }[TOperation];
 
+export type ThreadOrchestrationTodoRedirect = {
+  id: string;
+  title: string;
+  actionType: "start_thread" | "send_message" | "start_review";
+};
+
+export type HandoffTaskRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
+export type SendMessageToThreadRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
+export type SteerThreadRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  requestId: string;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+  idempotentReplay?: boolean;
+};
+
+export type StartReviewRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  reviewBackend: AppServerBackendKind;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
 export type PwrAgentThreadOrchestrationResponse =
   | {
       ok: true;
@@ -603,12 +744,17 @@ export type PwrAgentThreadOrchestrationResponse =
         | AttachThreadDirectoryResult
         | DetachThreadDirectoryResult
         | HandoffTaskResult
+        | { assigned: true; backend: AppServerBackendKind; threadId: string; turnId: string; route?: import("../turn-routing").TurnRouteDecision }
+        | HandoffTaskRedirectedToTodoResult
         | MoveThreadWorkspaceResult
         | RegisterThreadWorktreeResult
         | SendMessageToThreadResult
+        | SendMessageToThreadRedirectedToTodoResult
         | SteerThreadResult
+        | SteerThreadRedirectedToTodoResult
         | StopThreadResult
-        | StartReviewToolResult;
+        | StartReviewToolResult
+        | StartReviewRedirectedToTodoResult;
     }
   | {
       ok: false;

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { subagentDisclosureKey, useTranscriptDisclosure } from "./transcript-disclosure-state";
 import type {
   AppServerThreadActivityDetail,
   AppServerThreadSubAgentCallDetail,
@@ -24,7 +24,7 @@ type TranscriptSubAgentCallProps = {
  * its transcript.
  */
 export function TranscriptSubAgentCall(props: TranscriptSubAgentCallProps) {
-  const [showOutput, setShowOutput] = useState(false);
+  const [showOutput, setShowOutput] = useTranscriptDisclosure(subagentDisclosureKey(props.detail.id));
   const desktopApi = useDesktopApi();
   const openSubAgentTranscriptWindow = desktopApi?.openSubAgentTranscriptWindow;
   const call = props.detail.command?.subAgent;

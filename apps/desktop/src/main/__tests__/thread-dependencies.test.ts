@@ -1,18 +1,19 @@
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  ManageThreadDependenciesRequest,
-  ThreadDependency,
-  ThreadDependencyCondition,
+import {
+  threadDependencyOperatorHeldIndexes,
+  type ManageThreadDependenciesRequest,
+  type ThreadDependency,
+  type ThreadDependencyCondition,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
-import { summarizeThreadDependencyPrompt } from "@pwragent/shared/contracts/thread-system-messages";
+import { buildDependencyPrerequisiteNotice, summarizeThreadDependencyPrompt } from "@pwragent/shared/contracts/thread-system-messages";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
 import {
-  ThreadDependencyCoordinator, buildDependencyPrompt, buildDependencyTodo,
+  ThreadDependencyCoordinator, buildDependencyPrompt, buildDependencyTodo, canTellPrerequisiteNow, DEPENDENCY_NOTICE_WARM_MS,
   type DependencyThreadSnapshot, type OperatorTodoDelivery,
 } from "../app-server/thread-dependency-coordinator";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
@@ -98,6 +99,32 @@ beforeEach(() => {
 afterEach(() => { db.close(); removeTempStateDbDir(tempDir); vi.unstubAllEnvs(); });
 
 describe("durable thread dependencies", () => {
+  it.each(["quiet", "reminder"] as const)("keeps a %s wait live when restore races delivery", async (path) => {
+    let archived = true;
+    vi.spyOn(store, "isConsumerArchived").mockImplementation((target) => target.threadId === "foundation" && archived);
+    const agent = coordinator(store, undefined, {
+      readPullRequest: async () => ({ pr: pr({ state: "passing", checkState: "passing" }), fetchedAt: 1 }),
+      stackHold: async () => {
+        if (path === "quiet") archived = false;
+        return undefined;
+      },
+      operatorTodos: operatorTodos(db, async () => {
+        archived = false;
+        return {};
+      }),
+    });
+    await create(agent, [{ ...condition("foundation"), prUrl: pr().url }],
+      path === "quiet" ? { wakeOn: "failure" } : { deliver: "operator", continuation: "Review." });
+    expect({ archived, active: store.active().length, cards: cards().length }).toEqual({ archived: false, active: 1, cards: 0 });
+    // A fresh live result can still complete the original wait exactly once.
+    snapshots.get("foundation")!.prs = [{ pr: pr({ state: "passing", checkState: "passing" }), fetchedAt: now }];
+    await agent.handlePrEvent(pr().url);
+    await agent.handlePrEvent(pr().url);
+    expect(store.active()).toEqual([]);
+    expect(cards()).toHaveLength(path === "quiet" ? 0 : 1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it("keeps a failure-only wait live through held green CI from another thread", async () => {
     let held = true;
     const agent = coordinator(store, undefined, {
@@ -231,6 +258,124 @@ describe("durable thread dependencies", () => {
     await create(agent, [{ ...condition("foundation"), title: "Old title" }]);
     await create(agent, [{ ...condition("foundation"), title: "Renamed" }]);
     expect(store.active()).toHaveLength(1);
+  });
+
+  it.each([
+    ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk."],
+    ["overloaded", "error", "Provider unavailable"],
+  ] as const)("names the exact %s failure in the pinned turn wake", async (errorCode, category, message) => {
+    const agent = coordinator();
+    const local = condition("foundation", "turn_completed");
+    await create(agent, [local]);
+    const error = { turnId: "foundation-turn", errorCode, category, message };
+    const turn = { id: error.turnId, status: "failed" as const, error };
+    await agent.handleThreadEvent(local, turn);
+    const item = store.list("codex", "dependencies")[0]!;
+    expect.soft(item.evidence[0]).toMatchObject({ state: "failed", turnError: error });
+    const prompt = buildDependencyPrompt(item);
+    for (const field of [errorCode, category, message]) expect.soft(prompt).toContain(field);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["completed", "failed", "cancelled", "interrupted"] as const)(
+    "matches local %s evidence once after reconnect, even with colliding local IDs", async (status) => {
+      const target = { scope: "remote" as const, instanceId: "worker" };
+      const local = condition("foundation", "turn_completed");
+      const peer = { ...local, target };
+      const remote: DependencyThreadSnapshot = { ...snapshots.get("foundation")! };
+      const agent = coordinator(store, undefined, {
+        readRemoteTurn: async () => remote,
+      });
+      await create(agent, [local], { threadId: "security" });
+      await create(agent, [peer]);
+      const pinned = store.list("codex", "dependencies")[0]!;
+      expect(pinned.conditions).toEqual([{ ...peer, turnId: "foundation-turn" }]);
+      const turn = { id: "foundation-turn", status };
+      await agent.handleThreadEvent(local, turn);
+      const expected = store.list("codex", "security")[0]!;
+      expect(expected.outcome).toBe(status === "completed" ? "success" : "failure");
+      expect(submit).toHaveBeenCalledTimes(1);
+      remote.turns = [turn, { id: "later", status: "completed" }];
+      remote.activeTurnId = undefined;
+      await agent.handleRemoteTurnEvent("other");
+      expect(submit).toHaveBeenCalledTimes(1);
+      await agent.handleRemoteTurnEvent("worker");
+      await agent.handleRemoteTurnEvent("worker", local);
+      expect(submit).toHaveBeenCalledTimes(2);
+      expect(store.get("codex", "dependencies", pinned.id)).toMatchObject({
+        status: "delivered", outcome: expected.outcome,
+        evidence: [{ ...expected.evidence[0], condition: pinned.conditions[0] }],
+      });
+    },
+  );
+
+  it("restores peer subscriptions before catch-up and shares one read across matching waits", async () => {
+    const target = { scope: "remote" as const, instanceId: "worker" };
+    const peer = { ...condition("foundation", "turn_completed"), turnId: "foundation-turn", target };
+    const subscribeRemoteTurns = vi.fn();
+    const readRemoteTurn = vi.fn(async () => snapshots.get("foundation")!);
+    const agent = coordinator(store, undefined, { readRemoteTurn });
+    await create(agent, [peer]);
+    await create(agent, [peer], { threadId: "security" });
+    const restarted = coordinator(store, undefined, { readRemoteTurn, subscribeRemoteTurns });
+    readRemoteTurn.mockClear();
+    await restarted.reconcile();
+    expect(subscribeRemoteTurns).toHaveBeenCalledBefore(readRemoteTurn);
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    const { writes } = await measureSqliteWrites(async () => {
+      await restarted.handleRemoteTurnEvent("worker", condition("another"));
+      await restarted.handlePrEvent();
+      expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+      snapshots.get("foundation")!.turns[0]!.status = "completed";
+      await restarted.handleRemoteTurnEvent("worker", peer);
+      await restarted.handleRemoteTurnEvent("worker");
+    });
+    expect(readRemoteTurn).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(subscribeRemoteTurns).toHaveBeenCalledTimes(2);
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([]);
+    expectSqliteWriteBudget({ scenario: "thread-dependency-remote-turn", writes,
+      note: "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes." });
+  });
+
+  it("keeps equal turn IDs on two peers independent and drops demand after cancellation", async () => {
+    const peer = (instanceId: string) => ({
+      ...condition("foundation", "turn_completed"), target: { scope: "remote" as const, instanceId },
+    });
+    const subscribeRemoteTurns = vi.fn();
+    const finished = new Set<string>();
+    const readRemoteTurn = vi.fn(async (request: ThreadDependencyCondition): Promise<DependencyThreadSnapshot> => ({
+      prs: [], turns: [{ id: "same", status: finished.has(request.target!.instanceId) ? "completed" : "in_progress" }],
+    }));
+    const agent = coordinator(store, undefined, { readRemoteTurn, subscribeRemoteTurns });
+    await create(agent, [peer("mini"), peer("max")]);
+    const item = store.active()[0]!;
+    readRemoteTurn.mockClear();
+    finished.add("mini");
+    await agent.handleRemoteTurnEvent("mini", peer("mini"));
+    expect(store.active()[0]?.evidence.map((entry) => entry.state)).toEqual(["satisfied", "waiting"]);
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([expect.objectContaining({ sourceInstanceId: "max" })]);
+    await agent.manage({ action: "cancel", backend: "codex", threadId: item.threadId, dependencyId: item.id });
+    expect(subscribeRemoteTurns).toHaveBeenLastCalledWith([]);
+    finished.add("max");
+    await agent.handleRemoteTurnEvent("max");
+    expect(readRemoteTurn).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unavailable peer or missing turn before registration and closes the subscribe race", async () => {
+    const peer = { ...condition("foundation", "turn_completed"), target: { scope: "remote" as const, instanceId: "worker" } };
+    const remote = snapshots.get("foundation")!;
+    const agent = coordinator(store, undefined, {
+      readRemoteTurn: vi.fn(async () => remote).mockRejectedValueOnce(new Error("disconnected")),
+      subscribeRemoteTurns: () => { remote.turns[0]!.status = "completed"; },
+    });
+    await expect(create(agent, [peer])).rejects.toThrow("disconnected");
+    await expect(create(agent, [{ ...peer, turnId: "unknown" }])).rejects.toThrow("not found");
+    expect(store.active()).toEqual([]);
+    await create(agent, [peer]);
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it("pins a specific turn, catches an already completed turn, and ignores later unrelated turns", async () => {
@@ -758,6 +903,204 @@ describe("operator delivery", () => {
   });
 });
 
+describe("supervising a local investigation", () => {
+  const parent = { backend: "codex", threadId: "dependencies" } as const;
+  const child = condition("foundation", "marked_done");
+  const terminal = condition("foundation", "pr_terminal");
+  const plan = "Read the child report and check which native measurements are still outstanding.";
+  const register = (agent: ThreadDependencyCoordinator) => create(agent, [child, terminal], { mode: "any", continuation: plan });
+  const report = (agent: ThreadDependencyCoordinator, dependencyId: string) =>
+    agent.manage({ ...parent, action: "mark_done", dependencyId, conditionIndex: 0, note: "Investigation complete" });
+  const observe = (...prs: PrSummary[]) => { snapshots.get(child.threadId)!.prs = prs.map((pr) => ({ pr, fetchedAt: now })); };
+
+  // The first observed completion or bound PR ending yields exactly one reassessment.
+  // Run both admission orders, with redelivery after reopening the coordinator.
+  it.each(["merged", "closed", "report"] as const)("wakes once when %s wins", async (winner) => {
+    const agent = coordinator();
+    const { dependencies: [wait] } = await register(agent);
+    expect(wait?.status).toBe("waiting");
+    if (winner === "report") await report(agent, wait!.id); // A report needs no PR.
+    const lifecycleState = winner === "closed" ? "closed" : "merged";
+    observe(pr({ lifecycleState, state: lifecycleState }));
+    const terminalEvent = agent.handleThreadEvent(child);
+    const lateReport = report(agent, wait!.id);
+    if (winner === "report") await lateReport;
+    else await expect(lateReport).rejects.toThrow("report was not recorded");
+    await terminalEvent;
+    const restarted = coordinator();
+    await restarted.handlePrEvent(pr().url);
+    await restarted.reconcile();
+    if (winner === "report") await report(restarted, wait!.id);
+    else await expect(report(restarted, wait!.id)).rejects.toThrow("report was not recorded");
+    expect(submit).toHaveBeenCalledTimes(1);
+    const item = store.get(parent.backend, parent.threadId, wait!.id)!;
+    const signal = item.evidence.filter((entry) => entry.state === "satisfied");
+    expect(signal).toHaveLength(1);
+    expect(signal[0]).toMatchObject(winner === "report"
+      ? { condition: child, reason: "Investigation complete" }
+      : { condition: terminal, prUrl: pr().url, headSha: "head-one",
+        reason: winner === "merged" ? "PR merged" : "PR closed without merging" });
+    const prompt = buildDependencyPrompt(item);
+    expect(prompt).toContain(signal[0]!.reason);
+    expect(prompt).toContain(plan);
+  });
+
+  it("waits through ambiguous attachments, binds once, and leaves a separate sign-off holding its merge", async () => {
+    const agent = coordinator();
+    const other = pr({ number: 2, url: "https://github.com/example/fixture/pull/2", state: "closed", lifecycleState: "closed" });
+    const { dependencies: [hold] } = await create(agent, [child], { holdMerge: true });
+    const { dependencies } = await register(agent);
+    const wait = dependencies.find((item) => item.mode === "any")!;
+    observe(pr(), other);
+    await agent.handleThreadEvent(child);
+    expect(store.get(parent.backend, parent.threadId, wait.id)?.evidence[1]?.reason).toContain("multiple PRs");
+    observe(pr());
+    await agent.handleThreadEvent(child);
+    const childSnapshot = snapshots.get(child.threadId)!;
+    snapshots.delete(child.threadId);
+    await agent.handlePrEvent(pr().url);
+    snapshots.set(child.threadId, childSnapshot);
+    observe(other);
+    await agent.handlePrEvent(other.url);
+    await agent.handleThreadEvent(child);
+    expect(submit).not.toHaveBeenCalled();
+    observe(other, pr({ state: "merged", lifecycleState: "merged" }));
+    await agent.handlePrEvent(pr().url);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, hold!.id)).toMatchObject({ status: "waiting", holdMerge: true });
+  });
+
+  it("uses an observed closure only for an attached PR, even when a wait names its URL", async () => {
+    observe(pr());
+    const other = pr({ number: 2, url: "https://github.com/example/fixture/pull/2", lifecycleState: "closed" });
+    const agent = coordinator();
+    const { dependencies: [wait] } = await create(agent, [child, { ...terminal, prUrl: other.url }], { mode: "any" });
+    await agent.handleTerminalPrObservations(new Map([[other.url, { pr: other, fetchedAt: now }]]));
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.status).toBe("waiting");
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("admits a single turn when another owner observes the merge during report publication", async () => {
+    const savedReport = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const reportingOwner = coordinator(store, async (item) => {
+      if (item.status === "waiting" && item.evidence[0]?.state === "satisfied") {
+        savedReport.resolve();
+        await resume.promise;
+      }
+    });
+    observe(pr());
+    const { dependencies: [wait] } = await register(reportingOwner);
+    const reporting = report(reportingOwner, wait!.id);
+    await savedReport.promise;
+    try {
+      observe(pr({ state: "merged", lifecycleState: "merged" }));
+      await coordinator().handlePrEvent(pr().url);
+    } finally {
+      resume.resolve();
+      await reporting;
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.status).toBe("delivered");
+  });
+
+  it("matches the first eligible signal across attachment changes, dispatch holds and restarts", async () => {
+    const commands = fc.array(fc.constantFrom("attach", "ambiguous", "detach", "merge", "close", "closeReopen", "report", "hold", "release", "restart"),
+      { minLength: 2, maxLength: 20, size: "max" });
+    let run = 0;
+    await fc.assert(fc.asyncProperty(commands, async (operations) => {
+      const threadId = `supervisor-${++run}`;
+      const wake = vi.fn<CoordinatorOptions["submit"]>().mockResolvedValue({ status: "started", turnId: "wake" });
+      let allowed = true;
+      const owner = () => coordinator(store, undefined, { submit: wake, canDispatch: () => allowed });
+      let agent = owner();
+      observe();
+      snapshots.set(threadId, { turns: [], prs: [] });
+      const { dependencies: [wait] } = await create(agent, [child, terminal], { mode: "any", threadId });
+      let bound = false;
+      let ready = false;
+      let delivered = false;
+      let reported = false;
+      const unrelated = pr({ url: "https://github.com/example/fixture/pull/2", number: 2, lifecycleState: "merged" });
+      for (const op of operations) {
+        if (op === "report") {
+          const result = agent.manage({ ...parent, threadId, action: "mark_done", dependencyId: wait!.id });
+          if (delivered && !reported) await expect(result).rejects.toThrow("report was not recorded");
+          else {
+            await result;
+            reported = true;
+            ready = true;
+          }
+        } else if (op === "restart") {
+          agent = owner();
+          await agent.reconcile();
+        } else {
+          if (op === "hold") allowed = false;
+          if (op === "release") allowed = true;
+          if (op === "detach") observe();
+          if (op === "attach") { bound = true; observe(pr()); }
+          if (op === "ambiguous") observe(pr(), unrelated);
+          if (op === "closeReopen") {
+            const closed = pr({ state: "closed", lifecycleState: "closed" });
+            const captured = agent.handleTerminalPrObservations(new Map([[closed.url, { pr: closed, fetchedAt: now }]]));
+            observe(pr(), unrelated);
+            ready ||= bound;
+            await captured;
+          }
+          if (op === "merge" || op === "close") {
+            const state = op === "merge" ? "merged" : "closed";
+            // Before binding, these two candidates are ambiguous. Once bound,
+            // only the original PR's lifecycle can release the wait.
+            observe(pr({ state, lifecycleState: state }), unrelated);
+            ready ||= bound;
+          }
+          await agent.handleThreadEvent(child);
+        }
+        delivered ||= ready && allowed;
+        expect(wake).toHaveBeenCalledTimes(delivered ? 1 : 0);
+      }
+      if (!delivered) store.cancel("codex", threadId, wait!.id, now);
+    }), { numRuns: 5 });
+  });
+
+  it("delivers a report note submitted after PR closure while admission is held", async () => {
+    let allowed = false;
+    const agent = coordinator(store, undefined, { canDispatch: () => allowed });
+    observe(pr());
+    const { dependencies: [wait] } = await register(agent);
+    observe(pr({ lifecycleState: "closed" }));
+    await agent.handlePrEvent(pr().url);
+    const { writes } = await measureSqliteWrites(async () => {
+      await report(agent, wait!.id);
+      await report(agent, wait!.id);
+    });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-held-report", writes,
+      note: "Save one report received before admission; replaying the same note writes nothing." });
+    allowed = true;
+    await agent.handleThreadEvent(child);
+    expect(submit).toHaveBeenCalledTimes(1);
+    const input = (submit.mock.calls[0]![0] as unknown as { input: { text: string }[] }).input[0]!.text;
+    expect(input).toContain("Investigation complete");
+    expect(input).toContain("PR closed without merging");
+    await expect(agent.manage({ ...parent, action: "mark_done", dependencyId: wait!.id, note: "A different note" })).rejects.toThrow();
+  });
+
+  it("remembers a close while delivery is held even if the PR reopens", async () => {
+    let allowed = false;
+    const agent = coordinator(store, undefined, { canDispatch: () => allowed });
+    observe(pr());
+    const { dependencies: [wait] } = await register(agent);
+    observe(pr({ state: "closed", lifecycleState: "closed" }));
+    await agent.handlePrEvent(pr().url);
+    expect(submit).not.toHaveBeenCalled();
+    observe(pr());
+    allowed = true;
+    await agent.handlePrEvent(pr().url);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.evidence[1]?.reason).toBe("PR closed without merging");
+  });
+});
+
 describe("marked-done prerequisites", () => {
   const peerThread = (threadId: string): ThreadDependencyCondition => ({
     backend: "codex", threadId, when: "marked_done", target: { scope: "remote", instanceId: "windows-lab" },
@@ -810,7 +1153,7 @@ describe("marked-done prerequisites", () => {
 
   it("refuses shapes the owner could not keep", async () => {
     const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
-    // A peer's thread has no turns or PRs here to watch.
+    // PR milestones still belong to the waiting thread's owner.
     await expect(create(agent, [{ ...peerThread("lab-run"), when: "pr_merged" }], hold())).rejects.toThrow();
     await expect(create(agent, [{ ...outside, when: "ci_passed" }], hold())).rejects.toThrow();
     await expect(create(agent, [outside], { continuation: "x", steps: ["Merge"] })).rejects.toThrow();
@@ -819,6 +1162,116 @@ describe("marked-done prerequisites", () => {
     await expect(agent.manage({ action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id, note: "x".repeat(2001) })).rejects.toThrow("at most");
     await agent.manage({ action: "cancel", backend: "codex", threadId: "dependencies", dependencyId: item!.id });
     await expect(agent.manage({ action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id })).rejects.toThrow("no longer active");
+  });
+
+  it("answers a brief mark_done with only the marked wait, without its plan", async () => {
+    const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
+    await create(agent, [outside], { ...hold(), continuation: "x".repeat(4000) });
+    const { dependencies: [item] } = await create(agent, [peerThread("lab-run")], hold());
+    const brief = await agent.manage({
+      action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id, note: "Validated", brief: true,
+    }, undefined, "agent:codex:lab-run");
+    expect(brief).toEqual({ dependencies: [expect.objectContaining({ id: item!.id, status: "delivered" })] });
+    expect(brief.dependencies[0]).not.toHaveProperty("continuation");
+    expect(brief.dependencies[0]!.evidence[0]).toMatchObject({ state: "satisfied", reason: "Validated" });
+    expect(JSON.stringify(brief).length).toBeLessThan(1_500);
+  });
+
+  it("records a peer's notice once, only from the machine its prerequisite names", async () => {
+    const agent = coordinator(store, undefined, { operatorTodos: operatorTodos() });
+    const { dependencies: [item] } = await create(agent, [peerThread("lab-run"), outside], hold());
+    const record = (actor: string, conditionIndex = 0) => agent.manage({
+      action: "record_notice", backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndex,
+    }, undefined, actor);
+    await expect(record("operator")).rejects.toThrow("Only the owner");
+    await expect(record("agent:codex:lab-run")).rejects.toThrow("Only the owner");
+    await expect(record("peer:another-lab")).rejects.toThrow("not a thread on the requesting machine");
+    await expect(record("peer:windows-lab", 1)).rejects.toThrow("not a thread on the requesting machine");
+    now += 1_000;
+    const { writes } = await measureSqliteWrites(async () => {
+      await record("peer:windows-lab");
+      // A notice the peer repeats, and evaluations after it, write nothing.
+      now += 1_000;
+      await record("peer:windows-lab");
+      for (let tick = 0; tick < 10; tick++) await agent.handlePrEvent();
+    });
+    expect(store.get("codex", "dependencies", item!.id)!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now - 1_000 });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-peer-notice-record", note: "A peer records that it told its prerequisite thread about a marked-done wait, then repeats it, then 10 PR events: one commit per wait and prerequisite, ever.", writes });
+  });
+
+  // A notice is a turn on the prerequisite thread: only an idle thread whose
+  // latest turn completed, and only while its prompt cache is warm.
+  it.each([
+    ["no activity read", undefined, false, false],
+    ["still working", { working: true, latestStatus: "completed", lastTurnEndedAt: 0 }, true, false],
+    ["latest turn interrupted", { working: false, latestStatus: "interrupted", lastTurnEndedAt: 0 }, true, false],
+    ["latest turn failed", { working: false, latestStatus: "failed" }, true, false],
+    ["right after a completed turn", { working: false, latestStatus: "completed" }, true, true],
+    ["warm: ended at the window's edge", { working: false, latestStatus: "completed", lastTurnEndedAt: -DEPENDENCY_NOTICE_WARM_MS }, false, true],
+    ["cold: ended just past the window", { working: false, latestStatus: "completed", lastTurnEndedAt: -DEPENDENCY_NOTICE_WARM_MS - 1 }, false, false],
+    ["no end time and no turn event", { working: false, latestStatus: "completed" }, false, false],
+  ] as const)("tells a prerequisite thread only when idle, completed and warm: %s", (_name, activity, justEnded, expected) => {
+    expect(canTellPrerequisiteNow(activity, justEnded, 0)).toBe(expected);
+  });
+
+  // Scaling audit counters: each fails on the first version of the notice.
+  it("adds no store scan to a thread event, and looks up peers only for threads a peer's wait may name", async () => {
+    let scans = 0;
+    const active = store.active.bind(store);
+    store.active = () => { scans += 1; return active(); };
+    const notifyPrerequisite = vi.fn(async () => "busy" as const);
+    let named = false;
+    const agent = coordinator(store, undefined, { notifyPrerequisite, peerMayNameThread: () => named });
+    await create(agent, [condition("security", "marked_done")], { continuation: "Merge it." });
+    scans = 0;
+    notifyPrerequisite.mockClear();
+    for (let event = 0; event < 20; event++) {
+      await agent.handleThreadEvent({ backend: "codex", threadId: `unrelated-${event}` }, { id: `turn-${event}`, status: "completed" }, true);
+    }
+    // Two listings per event, as before notices: the notice reuses the second.
+    expect(scans).toBe(40);
+    // A thread no wait names asks the port nothing, peers included.
+    expect(notifyPrerequisite).not.toHaveBeenCalled();
+    named = true;
+    await agent.handleThreadEvent({ backend: "codex", threadId: "unrelated-0" }, { id: "turn-20", status: "completed" }, true);
+    expect(notifyPrerequisite).toHaveBeenCalledWith({ backend: "codex", threadId: "unrelated-0" }, [], { justEnded: true, lookupPeers: true });
+  });
+
+  it("reads each prerequisite's activity once while a wave of workers marks done", async () => {
+    const readPrerequisiteActivity = vi.fn(async () => ({ working: false, lastTurnEndedAt: 1 }));
+    const agent = coordinator(store, undefined, { readPrerequisiteActivity });
+    const workers = Array.from({ length: 8 }, (_, index) => `worker-${index}`);
+    for (const worker of workers) snapshots.set(worker, { turns: [], prs: [] });
+    const { dependencies: [item] } = await create(agent, workers.map((worker) => condition(worker, "marked_done")), { continuation: "Merge them." });
+    const list = () => agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    await list();
+    for (const [index] of workers.entries()) {
+      await agent.manage({ action: "mark_done", backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndex: index }, undefined, "agent:codex:worker");
+      await list();
+    }
+    // One read per worker, not one per worker per refresh (36 for 8).
+    expect(readPrerequisiteActivity).toHaveBeenCalledTimes(8);
+    // An event for a worker drops its entry, so the next list reads it again.
+    const { dependencies: [again] } = await create(agent, [condition("worker-0", "marked_done")], { continuation: "Again." });
+    await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    await agent.handleThreadEvent({ backend: "codex", threadId: "worker-0" }, undefined, true);
+    await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    expect(again).toBeDefined();
+    expect(readPrerequisiteActivity).toHaveBeenCalledTimes(9);
+  });
+
+  it("keeps the notice short and names the exact call, with the peer owner when there is one", () => {
+    const text = buildDependencyPrerequisiteNotice([
+      { backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c0ffee", conditionIndexes: [2] },
+      { backend: "codex", threadId: "lab-wait", dependencyId: "beef", conditionIndexes: [0], instanceId: "windows-lab" },
+    ]);
+    expect(text).toContain('{"action":"mark_done","backend":"claude","threadId":"orchestrator","dependencyId":"c0ffee","conditionIndex":2,"brief":true,"note":"<what finished>"}');
+    expect(text).toContain('"federationTarget":{"scope":"remote","instanceId":"windows-lab"}');
+    // A thread that stops early says why, or the waiting thread sees only "not marked done".
+    expect(text).toContain('action "hold" and a note on what you wait for, plus blockedOn "operator"');
+    // About 250 tokens for one wait: every line is replayed on each request of the turn it starts.
+    expect(buildDependencyPrerequisiteNotice([{ backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c93a16ae-f2ce-4b9d-999e-c0a24a0f9037", conditionIndexes: [0] }]).length)
+      .toBeLessThan(800);
   });
 
   it("budgets one marked-done wait from registration through its reminder", async () => {
@@ -830,6 +1283,102 @@ describe("marked-done prerequisites", () => {
     });
     expect(cards()).toHaveLength(1);
     expectSqliteWriteBudget({ scenario: "thread-dependency-marked-done", note: "One marked-done wait: registration, mark done, and its reminder card; PR events in between write nothing. Operator-paced, so ~0 MB/day idle.", writes });
+  });
+
+  // Differential: the row mark's SQL against the shared rule the cards and chips use.
+  it("marks exactly the threads whose waiting prerequisite is held on the operator", async () => {
+    const agent = coordinator(store);
+    snapshots.set("worker", { turns: [], prs: [] });
+    const wait = async (threadId: string, mode: "all" | "any" = "all") => {
+      snapshots.set(threadId, { turns: [], prs: [] });
+      return (await create(agent, [condition("worker", "marked_done"), condition("foundation", "marked_done")],
+        { threadId, mode, continuation: `Continue ${threadId}.` })).dependencies[0]!;
+    };
+    const hold = (item: ThreadDependency, conditionIndex: number, blockedOn?: "operator") => agent.manage({
+      action: "hold", backend: "codex", threadId: item.threadId, dependencyId: item.id, conditionIndex,
+      note: "Waiting for review", ...blockedOn ? { blockedOn } : {},
+    }, undefined, "agent:codex:worker");
+    const markDone = (item: ThreadDependency, conditionIndex: number) => agent.manage({
+      action: "mark_done", backend: "codex", threadId: item.threadId, dependencyId: item.id, conditionIndex,
+    }, undefined, "agent:codex:worker");
+    await hold(await wait("blocked"), 0, "operator");
+    await hold(await wait("held-quietly"), 0);
+    const lifted = await wait("lifted");
+    await hold(lifted, 1, "operator");
+    await hold(lifted, 1);
+    const marked = await wait("marked");
+    await hold(marked, 0, "operator");
+    await markDone(marked, 0);
+    // Mode any: the other prerequisite fired it, so it no longer waits on anyone.
+    const fired = await wait("fired", "any");
+    await hold(fired, 0, "operator");
+    await markDone(fired, 1);
+    const cancelled = await wait("cancelled");
+    await hold(cancelled, 0, "operator");
+    await agent.manage({ action: "cancel", backend: "codex", threadId: "cancelled", dependencyId: cancelled.id });
+    await wait("plain");
+    const fromRule = [...new Set(store.active().filter((item) => threadDependencyOperatorHeldIndexes(item).length)
+      .map((item) => item.threadId))].sort();
+    expect(store.operatorBlockedConsumers().map((row) => row.threadId).sort()).toEqual(fromRule);
+    expect(fromRule).toEqual(["blocked"]);
+  });
+
+  it("budgets holding a marked-done prerequisite: one write per changed hold, none for repeats or later turns", async () => {
+    const agent = coordinator(store);
+    const { dependencies: [item] } = await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    const hold = (note: string, blockedOn?: "operator") => agent.manage({
+      action: "hold", backend: "codex", threadId: "dependencies", dependencyId: item!.id, note, ...blockedOn ? { blockedOn } : {},
+    }, undefined, "agent:codex:foundation");
+    const { writes } = await measureSqliteWrites(async () => {
+      await hold("Waiting for an operator-started review", "operator");
+      await hold("Waiting for an operator-started review", "operator");
+      for (let turn = 1; turn <= 5; turn++) {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: `foundation:${turn}`, status: "completed" }, true);
+      }
+      await hold("Review running; waiting for its findings");
+    });
+    expect(store.list("codex", "dependencies")[0]!.evidence[0]!.hold).toMatchObject({ note: "Review running; waiting for its findings" });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-hold", note: "Two distinct holds on one marked-done prerequisite, a repeated hold and five later turns of the held thread. A hold is an explicit agent or operator call, a handful per wait, so ~0 MB/day.", writes });
+  });
+
+  it("reads prerequisite activity only for a list that asks for it", async () => {
+    const readPrerequisiteActivity = vi.fn(async () => ({ working: false, lastTurnEndedAt: 90_000 }));
+    const agent = coordinator(store, undefined, { readPrerequisiteActivity });
+    await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    const plain = await agent.manage({ action: "list", backend: "codex", threadId: "dependencies" });
+    expect(readPrerequisiteActivity).not.toHaveBeenCalled();
+    expect(plain.dependencies[0]!.evidence[0]!.prerequisiteActivity).toBeUndefined();
+    const shown = await agent.manage({ action: "list", backend: "codex", threadId: "dependencies", includeActivity: true });
+    expect(readPrerequisiteActivity).toHaveBeenCalledWith({ backend: "codex", threadId: "foundation" });
+    expect(shown.dependencies[0]!.evidence[0]!.prerequisiteActivity).toEqual({ working: false, lastTurnEndedAt: 90_000 });
+    // Never stored.
+    expect(store.list("codex", "dependencies")[0]!.evidence[0]!.prerequisiteActivity).toBeUndefined();
+  });
+
+  it("budgets telling a marked-done prerequisite thread once, and nothing for later turns or busy answers", async () => {
+    let working = true;
+    const notifyPrerequisite = vi.fn(async () => working ? "busy" as const : "told" as const);
+    const agent = coordinator(store, undefined, { notifyPrerequisite });
+    const { dependencies: [item] } = await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    // Working at registration: asked, busy, nothing recorded.
+    expect(notifyPrerequisite).toHaveBeenCalledTimes(1);
+    const { writes } = await measureSqliteWrites(async () => {
+      // A busy answer at the turn end (a queued send started at once) writes nothing.
+      await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: "foundation-turn", status: "completed" }, true);
+      working = false;
+      await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, undefined, true);
+      // The notice's own turn and every later turn or idle event are quiet.
+      for (let turn = 0; turn < 20; turn++) {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: `later-${turn}`, status: "completed" }, true);
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, undefined, true);
+      }
+    });
+    expect(notifyPrerequisite).toHaveBeenCalledTimes(3);
+    expect(notifyPrerequisite).toHaveBeenLastCalledWith({ backend: "codex", threadId: "foundation" },
+      [{ backend: "codex", threadId: "dependencies", dependencyId: item!.id, conditionIndexes: [0] }], { justEnded: false, lookupPeers: false });
+    const [saved] = store.list("codex", "dependencies");
+    expect(saved!.evidence[0]).toMatchObject({ state: "waiting", notifiedAt: now });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-prerequisite-notice", note: "Telling one marked-done prerequisite thread about its wait, after a busy answer, then 20 later turn ends and 20 idle events: one commit per wait and prerequisite, ever. Worker-paced: at about 8 KB of WAL each, 300 told prerequisites a day is ~2.5 MB/day.", writes });
   });
 });
 
@@ -881,6 +1430,119 @@ describe("resource checkout continuations", () => {
       const item = store.list("codex", threadId)[0];
       if (item?.status === "waiting") store.cancel("codex", threadId, item.id, now);
     }), { numRuns: 25 });
+  });
+
+  /**
+   * A thread that cancels or releases its own request has nothing to wake
+   * for. Threads were woken with "Checkout verification failed" after their
+   * own cancel, spending a turn to learn what they just did. The model: at
+   * most one wake; a failure wake only for an ending the thread did not cause;
+   * no wake at all once the thread ended the request before PwrAgent saw it.
+   */
+  type CheckoutStep = "granted" | "ownEnd" | "expire" | "check" | "restart";
+  const ownCancelThenCheck: CheckoutStep[] = ["ownEnd", "check"];
+  async function replayOwnEnding(steps: CheckoutStep[]) {
+    const threadId = "own-end-" + crypto.randomUUID();
+    snapshots.set(threadId, { turns: [], prs: [] });
+    const wake = vi.fn<CoordinatorOptions["submit"]>().mockResolvedValue({ status: "started", turnId: "continued" });
+    let observation: "granted" | "ended" | undefined;
+    const makeOwner = () => coordinator(store, async () => {}, {
+      submit: wake,
+      observeResourceCheckout: async (item) => item.threadId !== threadId ? undefined
+        : observation === "granted" ? { state: "satisfied", reason: "Promoted" }
+          : observation === "ended" ? { state: "failed", reason: "Ended" } : undefined,
+    });
+    let owner = makeOwner();
+    await owner.manage({ ...registration, conditions: [checkout], threadId }, undefined, "owner:resource-checkout");
+    let settled: "success" | "failure" | "withdrawn" | undefined;
+    try {
+      for (const [index, step] of steps.entries()) {
+        if (step === "restart") {
+          owner = makeOwner();
+          await owner.reconcile();
+        } else if (step === "ownEnd") {
+          // Only a live request can be cancelled or released by its thread.
+          if (observation === "ended") continue;
+          observation = "ended";
+          await owner.withdrawEndedResourceCheckouts({ backend: "codex", threadId }, checkout.resourceCheckout!.resourceId);
+          settled ??= "withdrawn";
+        } else if (step === "check") {
+          await owner.checkResourceCheckouts();
+        } else {
+          if (observation === "ended") continue;
+          observation = step === "granted" ? "granted" : "ended";
+          await owner.checkResourceCheckouts();
+          settled ??= step === "granted" ? "success" : "failure";
+        }
+        const prompts = wake.mock.calls.map(([request]) => request.input[0]!.text);
+        expect({ index, step, prompts: prompts.map((text) => text.includes("prerequisite failed") ? "failure" : "success") })
+          .toEqual({ index, step, prompts: settled === "success" || settled === "failure" ? [settled] : [] });
+      }
+    } finally {
+      snapshots.delete(threadId);
+      const item = store.list("codex", threadId)[0];
+      if (item?.status === "waiting") store.cancel("codex", threadId, item.id, now);
+    }
+  }
+
+  it("never wakes a thread for a checkout it ended itself (pinned: cancel, then the poll)", async () => {
+    await replayOwnEnding(ownCancelThenCheck);
+  });
+
+  it("never wakes a thread for its own ending, across grants, expiry, polls, and restarts", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<CheckoutStep>("granted", "ownEnd", "expire", "check", "restart"), {
+      minLength: 1, maxLength: 8,
+    }), replayOwnEnding), { numRuns: 5 });
+  });
+
+  /**
+   * The grant can arrive mid-turn, so its wake waits behind that turn. If
+   * the thread then ends its own checkout in that same turn, the waiting wake
+   * must not start: nothing is left to do. An ending it did not cause (expiry)
+   * still reaches it, and a live grant still runs the plan.
+   */
+  it.each(["own ending", "expiry", "still granted"] as const)("settles a wake admitted behind a running turn after %s", async (ending) => {
+    let occupied = true;
+    let observation: "granted" | "ended" = "granted";
+    const provider = vi.fn(async (entry) => ({ backend: entry.backend, threadId: entry.threadId, turnId: "continued" }));
+    const queue = new ThreadTurnQueue({
+      isThreadActive: () => occupied,
+      canSteerThread: () => !occupied,
+      steerTurn: provider,
+      prepareInput: (entry) => entry.messageOrigin?.dependencyId
+        ? owner.resourceCheckoutDeliveryText(entry, entry.messageOrigin.dependencyId).then((text) => text ? [{ type: "text", text }] : entry.input)
+        : undefined,
+      startTurn: provider,
+    });
+    // As the registry does: a wake that names stillCurrent is guarded in the queue.
+    const owner = coordinator(store, async () => {}, {
+      submit: ({ stillCurrent, canAdmit: _canAdmit, ...entry }) => queue.submitSteer(entry,
+        stillCurrent ? { guard: { prepare: async () => true, current: stillCurrent } } : undefined),
+      observeResourceCheckout: async () => observation === "granted" ? { state: "satisfied", reason: "Promoted" }
+        : { state: "failed", reason: "Ended" },
+    });
+    await register(owner);
+    await owner.checkResourceCheckouts();
+    expect(queue.getQueuedEntries(registration)).toHaveLength(1);
+    const { resourceId, requestKey } = checkout.resourceCheckout!;
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(true);
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, "another-request")).toBe(false);
+
+    if (ending !== "still granted") observation = "ended";
+    if (ending === "own ending") await owner.withdrawEndedResourceCheckouts(registration, checkout.resourceCheckout!.resourceId);
+    occupied = false;
+    await queue.releaseThread(registration);
+
+    const prompts = provider.mock.calls.map(([{ input }]) => input[0].text as string);
+    const [item] = store.list("codex", "dependencies");
+    if (ending === "own ending") {
+      expect({ prompts, status: item?.status }).toEqual({ prompts: [], status: "cancelled" });
+      expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(false);
+    } else {
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain(ending === "expiry" ? "Do not bypass the dependency" : registration.continuation);
+    }
+    queue.close();
   });
 
   it.each((["start", "steer"] as const).flatMap((route) =>

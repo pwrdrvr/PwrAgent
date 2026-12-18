@@ -7,6 +7,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -18,10 +19,32 @@ import {
   subscribeNativeDragInteraction,
 } from "./native-drag-interaction";
 import { anchorRectsMatch, observeTooltipAnchor } from "./observe-tooltip-anchor";
-import { anchoredTooltipPosition, TOOLTIP_GAP, tooltipBridgeRect } from "./tooltip-placement";
+import { PathWrappingText } from "./path-wrapping-text";
+import {
+  anchoredTooltipPosition,
+  belowTooltipPosition,
+  besideTooltipPosition,
+  TOOLTIP_GAP,
+  tooltipBridgeRect,
+  tooltipBoundsWidth,
+  tooltipHorizontalRange,
+  TOOLTIP_VIEWPORT_PADDING,
+} from "./tooltip-placement";
 import { HOVER_TRANSITION_GRACE_MS } from "./useHoverTransitionGrace";
 
-const VIEWPORT_PADDING = 12;
+const VIEWPORT_PADDING = TOOLTIP_VIEWPORT_PADDING;
+/**
+ * The width `getHorizontalBounds` leaves a tooltip, as a custom property the
+ * tooltip's class folds into its own `max-width` (`.viewport-tooltip` in
+ * app.css). A class that sets its own `max-width` must read it too.
+ */
+export const TOOLTIP_BOUNDS_WIDTH_PROPERTY = "--viewport-tooltip-bounds-width";
+/**
+ * The vertical room between `portalViewportTop()` and the viewport's bottom
+ * padding, as a custom property a tall hover card's inner scroll container can
+ * cap its `max-height` to without clipping an outer `.tooltip-hover-bridge`.
+ */
+export const TOOLTIP_BOUNDS_HEIGHT_PROPERTY = "--viewport-tooltip-bounds-height";
 /** Where a pointer-anchored tooltip sits relative to the cursor's hotspot:
  *  right of the arrow and below its tail, as a native cursor tooltip does. */
 const POINTER_OFFSET_X = 12;
@@ -157,20 +180,20 @@ function installPointerTracking(): void {
 }
 
 /**
- * Whether the pointer still rests on `target` where it is laid out now: it was
- * last over the target, and the target's current box still contains that
- * point. A target that moved out from under a stationary pointer no longer
- * has it, whatever hover event the browser has yet to send.
+ * Read the target's current rectangle if the pointer was last over the
+ * target and the rectangle still contains that point. A target can move
+ * out from under a stationary pointer before the browser sends a hover event.
  */
-function pointerRestsOn(target: HTMLElement): boolean {
+function readPointerRestingRect(target: HTMLElement): DOMRect | undefined {
   if (!lastPointer || !(lastPointer.over instanceof Node) || !target.contains(lastPointer.over)) {
-    return false;
+    return undefined;
   }
   const { x, y } = lastPointer.point;
-  const box = target.getBoundingClientRect();
-  return box.width > 0 && box.height > 0
-    && x >= box.left && x < box.left + box.width
-    && y >= box.top && y < box.top + box.height;
+  const rect = target.getBoundingClientRect();
+  const containsPointer = rect.width > 0 && rect.height > 0
+    && x >= rect.left && x < rect.left + rect.width
+    && y >= rect.top && y < rect.top + rect.height;
+  return containsPointer ? rect : undefined;
 }
 
 /** An `overflow` value that clips descendants. jsdom reports "" for unset. */
@@ -198,12 +221,31 @@ function anchorOnScreen(target: HTMLElement, rect: DOMRect): boolean {
   return true;
 }
 
+/**
+ * For an enterable surface that places itself (the sidebar's `+N PRs` list):
+ * where its trigger sits now, when the operator is still reading from it
+ * (focus on it, or the pointer resting on it, as `loseAnchor` decides for
+ * the cards this hook draws) and it is still on screen. Undefined when the
+ * surface has nothing to follow. Call `trackPointerForEnterableSurfaces`
+ * once it mounts, so the pointer is known before it is needed.
+ */
+export function readHeldTriggerRect(target: HTMLElement): DOMRect | undefined {
+  const rect = target.contains(document.activeElement)
+    ? target.getBoundingClientRect()
+    : readPointerRestingRect(target);
+  return rect && anchorOnScreen(target, rect) ? rect : undefined;
+}
+
+/** Starts the document-level pointer record `readHeldTriggerRect` reads. */
+export const trackPointerForEnterableSurfaces = installPointerTracking;
+
 type TooltipState = {
   content: ReactNode;
   horizontalBounds?: {
     left: number;
     right: number;
   };
+  boundsHeight?: number;
   targetTop: number;
   targetBottom: number;
   targetLeft: number;
@@ -217,7 +259,15 @@ type TooltipState = {
   left?: number;
   /** Computed top after measure; undefined on the first paint. */
   top?: number;
+  /**
+   * An element inside a beside card that keeps its place on screen while
+   * the content around it changes, measured against this anchor position.
+   */
+  keep?: TooltipKeep & { targetTop: number };
 };
+
+/** An element inside the card and the viewport `top` it should keep. */
+export type TooltipKeep = { element: HTMLElement; top: number };
 
 type TooltipTargetRect = {
   bottom: number;
@@ -450,8 +500,12 @@ export function useViewportTooltip(options: {
   className: string;
   /** Release an owner that mounts this controller only for an active anchor. */
   onDismiss?: (target: HTMLElement) => void;
-  /** Beside the anchor, level with the target: right, left, below, above. */
-  placement?: "above-below" | "beside";
+  /**
+   * `beside`: beside the anchor, level with the target: right, left, below,
+   * above. `below`: under the target, lined up with its left edge, for a
+   * card opening under one of a row of tabs.
+   */
+  placement?: "above-below" | "beside" | "below";
   /**
    * Rectangle to keep clear in beside placement (for example, a row's list).
    * Defaults to the target. Re-read after content updates and anchor settling.
@@ -484,6 +538,13 @@ export function useViewportTooltip(options: {
      * claims the pointer on the way.
      */
     bridge?: boolean;
+    /**
+     * A card this one opened beside itself, such as a row's PR card: its own
+     * portal, outside this card's element. A press in it is a press in this card.
+     */
+    getNestedSurface?: () => HTMLElement | null;
+    /** Claim Escape from the visible card or its anchor. */
+    claimEscape?: boolean;
   };
 }): {
   /**
@@ -526,8 +587,14 @@ export function useViewportTooltip(options: {
    * Replace the content of an already-visible tooltip in place (no-op
    * while hidden). Keeps the current position until the re-measure pass
    * settles, so live data updates don't blink the tooltip.
+   *
+   * With `keep`, the card is placed so that element stays where it was on
+   * screen: a button the pointer is on stays under the pointer as the card
+   * grows or shrinks around it. A card above or below its target keeps its
+   * left edge and may cover the target rather than jump away. The card
+   * keeps that hold until it hides or its anchor moves.
    */
-  update: (content: ReactNode) => void;
+  update: (content: ReactNode, options?: { keep?: TooltipKeep }) => void;
   hide: () => void;
   /** The shown tooltip's element, if any. */
   getElement: () => HTMLElement | null;
@@ -710,26 +777,12 @@ export function useViewportTooltip(options: {
   );
 
   /**
-   * Whether an enterable card's trigger still holds the operator: keyboard
-   * focus is on it, or the pointer rests on it where it now sits. The card is
-   * still about that trigger, so it follows it rather than closing — a
-   * keyboard user reading a chip's card loses nothing to a reflow above it.
-   */
-  const triggerHoldsOperator = useCallback((target: HTMLElement): boolean => {
-    if (!interactiveRef.current || !target.isConnected) return false;
-    if (!target.contains(document.activeElement) && !pointerRestsOn(target)) return false;
-    // A trigger scrolled out of its lane has nothing left to follow.
-    return anchorOnScreen(target, target.getBoundingClientRect());
-  }, []);
-
-  /**
    * Re-anchor to where the trigger sits now. The new rectangle is the
    * baseline the observers compare against, and the placement pass reads the
    * state's copy; the old position stays until it re-measures, so the card
    * moves rather than blinking.
    */
-  const followAnchor = useCallback((target: HTMLElement): void => {
-    const rect = target.getBoundingClientRect();
+  const followAnchor = useCallback((target: HTMLElement, rect: DOMRect): void => {
     // A scroll that left the trigger in place needs no new placement, and a
     // state write would rebuild every anchor observer once per scroll frame.
     const remembered = targetRectRef.current;
@@ -762,12 +815,19 @@ export function useViewportTooltip(options: {
       return;
     }
     const target = targetRef.current;
-    if (target && triggerHoldsOperator(target)) {
-      followAnchor(target);
-      return;
+    if (interactiveRef.current && target?.isConnected) {
+      // A focused or hovered trigger keeps its card while the trigger is
+      // still visible. Use the same live box for that check and re-anchoring.
+      const rect = target.contains(document.activeElement)
+        ? target.getBoundingClientRect()
+        : readPointerRestingRect(target);
+      if (rect && anchorOnScreen(target, rect)) {
+        followAnchor(target, rect);
+        return;
+      }
     }
     hide();
-  }, [cardHoldsOperator, followAnchor, hide, triggerHoldsOperator]);
+  }, [cardHoldsOperator, followAnchor, hide]);
 
   const rememberTarget = useCallback((target: HTMLElement): DOMRect | undefined => {
     if (!target.isConnected) {
@@ -799,94 +859,89 @@ export function useViewportTooltip(options: {
       return;
     }
     const rect = tooltipElement.getBoundingClientRect();
+    const bridge = bridgeRef.current;
+    const target = {
+      top: state.targetTop,
+      bottom: state.targetBottom,
+      left: state.targetLeft,
+      right: state.targetRight,
+    };
+    const besideTarget = placement === "beside" ? targetRef.current : null;
+    const separateAnchor = besideTarget && (!state.followsPointer || bridge)
+      ? getAnchorRectRef.current?.(besideTarget)
+      : undefined;
+    let position: { left: number; top: number };
     if (state.followsPointer) {
       const point = pointerRef.current;
       if (!point) {
         return;
       }
-      const { left, top } = pointerTooltipPosition(rect, point, state.horizontalBounds);
-      if (state.left !== left || state.top !== top) {
-        recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-        setState({ ...state, left, top });
-      }
-      return;
-    }
-    const horizontalLeft = Math.max(
-      VIEWPORT_PADDING,
-      state.horizontalBounds?.left ?? VIEWPORT_PADDING,
-    );
-    const horizontalRight = Math.max(
-      horizontalLeft,
-      Math.min(
-        window.innerWidth - VIEWPORT_PADDING,
-        state.horizontalBounds?.right ?? window.innerWidth - VIEWPORT_PADDING,
-      ),
-    );
-    if (placement === "beside" && targetRef.current) {
-      const anchor = getAnchorRectRef.current?.(targetRef.current)
-        ?? targetRef.current.getBoundingClientRect();
-      const { left, top } = besideTooltipPosition({
-        anchor,
-        targetTop: state.targetTop,
-        width: rect.width,
-        height: rect.height,
-        minLeft: horizontalLeft,
-        maxRight: horizontalRight,
-      });
-      if (state.left !== left || state.top !== top) {
-        recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-        setState({ ...state, left, top });
-      }
-      return;
-    }
-    const { left, top } = anchoredTooltipPosition({
-      target: {
-        top: state.targetTop,
-        bottom: state.targetBottom,
-        left: state.targetLeft,
-        right: state.targetRight,
-      },
-      width: rect.width,
-      height: rect.height,
-      bounds: {
+      position = pointerTooltipPosition(rect, point, state.horizontalBounds);
+    } else {
+      const horizontalRange = tooltipHorizontalRange(state.horizontalBounds, window.innerWidth);
+      const bounds = {
+        ...horizontalRange,
         top: portalViewportTop(),
         bottom: window.innerHeight - VIEWPORT_PADDING,
-        left: horizontalLeft,
-        right: horizontalRight,
-      },
-    });
-    if (state.left !== left || state.top !== top) {
-      recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-      setState({ ...state, left, top });
+      };
+      const boundsHeight = Math.max(0, bounds.bottom - bounds.top);
+      if (state.boundsHeight !== boundsHeight) {
+        setState({ ...state, boundsHeight });
+        return;
+      }
+      const keep = state.keep;
+      // The card's top that puts the kept element back where it was; the
+      // viewport clamp still wins.
+      const keptTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
+        ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
+        : undefined;
+      if (besideTarget) {
+        position = besideTooltipPosition({
+          anchor: separateAnchor ?? besideTarget.getBoundingClientRect(),
+          targetTop: keptTop ?? state.targetTop,
+          width: rect.width,
+          height: rect.height,
+          bounds,
+        });
+      } else if (keptTop !== undefined && state.left !== undefined) {
+        // A card above or below its target stays in its column and slides
+        // around the kept element. Placing it afresh could flip it to the
+        // other side or beside the target, out from under the pointer, and
+        // the pointer leaving the card closes it.
+        position = {
+          left: Math.max(bounds.left, Math.min(state.left, bounds.right - rect.width)),
+          top: Math.max(bounds.top, Math.min(keptTop, bounds.bottom - rect.height)),
+        };
+      } else if (placement === "below") {
+        position = belowTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
+      } else {
+        position = anchoredTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
+      }
     }
-  }, [state, tooltipId, placement]);
+    if (state.left !== position.left || state.top !== position.top) {
+      recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
+      setState({ ...state, ...position });
+      // The bridge needs the card's rendered position. The layout effect
+      // after this commit measures that box before paint.
+      return;
+    }
 
-  // Sized from the boxes as laid out, after the card has its position. A
-  // direct style write rather than state: the strip changes nothing else on
-  // screen, and a second render per placement would be pure cost.
-  useLayoutEffect(() => {
-    const bridge = bridgeRef.current;
-    const card = tooltipRef.current;
-    if (!bridge || !card || state?.left === undefined || state.top === undefined) return;
-    const box = card.getBoundingClientRect();
-    const target = targetRef.current;
-    const anchor = placement === "beside" && target ? getAnchorRectRef.current?.(target) : undefined;
-    const rect = tooltipBridgeRect(
-      anchor ?? { top: state.targetTop, bottom: state.targetBottom, left: state.targetLeft, right: state.targetRight },
-      { top: box.top, bottom: box.bottom, left: box.left, right: box.right },
-    );
-    if (!rect) {
+    // Placement and the bridge need the same laid-out card and list boxes.
+    // Write the bridge directly since it changes nothing else on screen.
+    if (!bridge) return;
+    const gap = tooltipBridgeRect(separateAnchor ?? target, rect);
+    if (!gap) {
       bridge.style.display = "none";
       return;
     }
     // An absolute child is placed from the card's padding box, inside its
     // border; the rectangle is measured from the border box.
     bridge.style.display = "block";
-    bridge.style.left = `${rect.left - card.clientLeft}px`;
-    bridge.style.top = `${rect.top - card.clientTop}px`;
-    bridge.style.width = `${rect.width}px`;
-    bridge.style.height = `${rect.height}px`;
-  }, [state, placement]);
+    bridge.style.left = `${gap.left - tooltipElement.clientLeft}px`;
+    bridge.style.top = `${gap.top - tooltipElement.clientTop}px`;
+    bridge.style.width = `${gap.width}px`;
+    bridge.style.height = `${gap.height}px`;
+  }, [state, tooltipId, placement]);
 
   const show = useCallback((target: HTMLElement, content: ReactNode, reservedRequest?: number): void => {
     recordRendererUpdate(RendererUpdateEvent.tooltipShow, tooltipId);
@@ -920,11 +975,13 @@ export function useViewportTooltip(options: {
       cardLeaveGraceRef.current = null;
     }
     const horizontalBounds = getHorizontalBounds?.(target);
+    const boundsHeight = Math.max(0, window.innerHeight - VIEWPORT_PADDING - portalViewportTop());
     pointerRef.current = null;
     pointerBoundsRef.current = horizontalBounds;
     setState({
       content,
       horizontalBounds,
+      boundsHeight,
       targetTop: rect.top,
       targetBottom: rect.bottom,
       targetLeft: rect.left,
@@ -996,6 +1053,8 @@ export function useViewportTooltip(options: {
       if (targetRef.current === target) {
         return;
       }
+      // As `show` refuses one: a sidebar drag owns the pointer until it ends.
+      if (isNativeDragInteractionActive()) return;
       clearHoverDelay();
       if (!rememberTarget(target)) {
         setDelayPending(false);
@@ -1012,9 +1071,12 @@ export function useViewportTooltip(options: {
     [clearHoverDelay, rememberTarget, show],
   );
 
-  const update = useCallback((content: ReactNode): void => {
+  const update = useCallback((content: ReactNode, options?: { keep?: TooltipKeep }): void => {
     recordRendererUpdate(RendererUpdateEvent.tooltipUpdate, tooltipId);
-    setState((current) => (current ? { ...current, content } : current));
+    const keep = options?.keep;
+    setState((current) => (current
+      ? { ...current, content, ...(keep ? { keep: { ...keep, targetTop: current.targetTop } } : {}) }
+      : current));
   }, [tooltipId]);
 
   useEffect(() => clearHoverDelay, [clearHoverDelay]);
@@ -1032,6 +1094,12 @@ export function useViewportTooltip(options: {
     const unsubscribeNativeDrag = subscribeNativeDragInteraction((active) => {
       if (active) hide();
     });
+    // The subscription reports a drag already under way at once, and that
+    // hide clears the anchor this effect is about to observe.
+    if (!targetRectRef.current) {
+      unsubscribeNativeDrag();
+      return;
+    }
     const onScroll = (event: Event): void => {
       if (anchorLostWhileHeldRef.current) return;
       const scrollTarget = event.target;
@@ -1094,16 +1162,24 @@ export function useViewportTooltip(options: {
       },
     );
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        hide();
+      if (event.key !== "Escape") return;
+      const surface = tooltipRef.current;
+      const target = event.target;
+      if (interactiveRef.current?.claimEscape && surface && target instanceof Node
+        && (surface.contains(target) || targetRef.current?.contains(target))) {
+        if (event.defaultPrevented || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
       }
+      hide();
     };
     // A press inside an enterable card is on one of its controls.
-    const onPointerDown = (event: PointerEvent): void => {
+    const onPointerOrContextMenu = (event: Event): void => {
       if (
         interactiveRef.current
         && event.target instanceof Node
         && (tooltipRef.current?.contains(event.target)
+          || interactiveRef.current.getNestedSurface?.()?.contains(event.target)
           || (interactiveRef.current.dialogLabel && targetRef.current?.contains(event.target)))
       ) {
         return;
@@ -1114,7 +1190,8 @@ export function useViewportTooltip(options: {
     window.addEventListener("resize", hide);
     window.addEventListener("scroll", onScroll, { capture: true });
     document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown, { capture: true });
+    document.addEventListener("pointerdown", onPointerOrContextMenu, { capture: true });
+    document.addEventListener("contextmenu", onPointerOrContextMenu, { capture: true });
     return () => {
       unsubscribeNativeDrag();
       stopObserving();
@@ -1122,7 +1199,8 @@ export function useViewportTooltip(options: {
       window.removeEventListener("resize", hide);
       window.removeEventListener("scroll", onScroll, { capture: true });
       document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      document.removeEventListener("pointerdown", onPointerOrContextMenu, { capture: true });
+      document.removeEventListener("contextmenu", onPointerOrContextMenu, { capture: true });
     };
   }, [active, hide, loseAnchor, observedTarget, scheduleAnchorSettle, state?.targetTop, state?.targetBottom, state?.targetLeft, state?.targetRight]);
 
@@ -1179,21 +1257,31 @@ export function useViewportTooltip(options: {
             onClick={interactive ? stopReactPropagation : undefined}
             onDoubleClick={interactive ? stopReactPropagation : undefined}
             onContextMenu={interactive ? stopReactPropagation : undefined}
+            // The bounds narrow the class's own cap; they never replace it. An
+            // inline `max-width` here would override the stylesheet's, and a
+            // tooltip bounded by the whole composer row ran ~1800px wide.
             style={{
               position: "fixed",
               pointerEvents: interactive ? "auto" : undefined,
               left: state.left,
-              maxWidth: state.horizontalBounds
-                ? Math.max(
-                    0,
-                    state.horizontalBounds.right - state.horizontalBounds.left,
-                  )
-                : undefined,
+              ...(state.horizontalBounds
+                ? {
+                    [TOOLTIP_BOUNDS_WIDTH_PROPERTY]: `${tooltipBoundsWidth(
+                      state.horizontalBounds,
+                      window.innerWidth,
+                    )}px`,
+                  }
+                : {}),
+              ...(state.boundsHeight !== undefined
+                ? { [TOOLTIP_BOUNDS_HEIGHT_PROPERTY]: `${state.boundsHeight}px` }
+                : {}),
               top: state.top,
               visibility: state.left === undefined ? "hidden" : undefined,
-            }}
+            } as CSSProperties}
           >
-            {state.content}
+            {typeof state.content === "string"
+              ? <PathWrappingText text={state.content} />
+              : state.content}
             {interactive?.bridge ? (
               <div ref={bridgeRef} aria-hidden="true" className="tooltip-hover-bridge" style={{ display: "none" }} />
             ) : null}
@@ -1220,40 +1308,6 @@ export function useViewportTooltip(options: {
 
 function stopReactPropagation(event: { stopPropagation: () => void }): void {
   event.stopPropagation();
-}
-
-/** Keep the whole anchor clear before falling back to viewport clamping. */
-function besideTooltipPosition(params: {
-  anchor: TooltipTargetRect;
-  targetTop: number;
-  width: number;
-  height: number;
-  minLeft: number;
-  maxRight: number;
-}): { top: number; left: number } {
-  const { anchor, width, height, minLeft } = params;
-  const viewportTop = portalViewportTop();
-  const maxLeft = Math.max(minLeft, params.maxRight - width);
-  const maxTop = Math.max(viewportTop, window.innerHeight - VIEWPORT_PADDING - height);
-  const besideTop = Math.max(viewportTop, Math.min(params.targetTop, maxTop));
-  const right = anchor.right + TOOLTIP_GAP;
-  if (right <= maxLeft) {
-    return { top: besideTop, left: right };
-  }
-  const leftSide = anchor.left - TOOLTIP_GAP - width;
-  if (leftSide >= minLeft) {
-    return { top: besideTop, left: leftSide };
-  }
-  const alignedLeft = Math.max(minLeft, Math.min(anchor.left, maxLeft));
-  const below = anchor.bottom + TOOLTIP_GAP;
-  if (below <= maxTop) {
-    return { top: below, left: alignedLeft };
-  }
-  const above = anchor.top - TOOLTIP_GAP - height;
-  if (above >= viewportTop) {
-    return { top: above, left: alignedLeft };
-  }
-  return { top: besideTop, left: Math.min(maxLeft, Math.max(minLeft, leftSide)) };
 }
 
 /** Beside the cursor, flipped to its left near the right edge and above it

@@ -1,8 +1,15 @@
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
-import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { FolderIcon, SearchIcon } from "../../icons";
+import {
+  formatDirectoryDisplayLabel,
+  SCRATCH_THREAD_PICKER_LABEL,
+  SCRATCH_WORKSPACE_LABEL,
+} from "../../lib/scratch-workspace-labels";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useTodoFactMenuPlacement } from "../thread-todos/TodoFactMenu";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 
 /**
@@ -47,12 +54,28 @@ export type ProjectPickerProps = {
    * omitted, the "Chat without a directory" row is not rendered.
    */
   onSelectNoDirectory?: () => void;
+  /**
+   * Replaces the composer's project pill with the caller's own control, such
+   * as the context rail's "Attach folder" row. The popover is unchanged.
+   */
+  trigger?: { className: string; ariaLabel: string; content: ReactNode };
+  /**
+   * Draws the popover on `document.body`, placed against the trigger, for a
+   * host that clips or is narrower than the 440px panel (the context rail).
+   */
+  portal?: boolean;
+  /** The trigger's text with no project selected. */
+  emptyLabel?: string;
+  /** Opens on mount, for a surface whose first step is choosing a project. */
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
 };
 
 const RECENTS_LIMIT = 10;
+const POPOVER_WIDTH = 440;
 
 function formatLabel(directory: NavigationDirectorySummary): string {
-  return directory.label || (directory.path ? tildifyPath(directory.path) : directory.key);
+  return formatDirectoryDisplayLabel(directory) || (directory.path ? tildifyPath(directory.path) : directory.key);
 }
 
 function formatPath(directory: NavigationDirectorySummary): string {
@@ -66,13 +89,37 @@ function isPickable(directory: NavigationDirectorySummary): boolean {
   return directory.kind !== "unlinked";
 }
 
+/**
+ * The rows the picker lists: the ten most recent pickable directories, or,
+ * with a query, the ten most recent of every pickable directory that matches
+ * it by label or path. A search reaches past the recent ten: finding an
+ * older project is what the search field is for.
+ */
+export function projectPickerRows(
+  directories: readonly NavigationDirectorySummary[],
+  query: string,
+): NavigationDirectorySummary[] {
+  const ordered = directories.filter(isPickable).sort(
+    (left, right) => (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0),
+  );
+  const trimmed = query.trim().toLowerCase();
+  const matches = trimmed
+    ? ordered.filter((directory) => formatLabel(directory).toLowerCase().includes(trimmed)
+      || (directory.path ?? "").toLowerCase().includes(trimmed))
+    : ordered;
+  return matches.slice(0, RECENTS_LIMIT);
+}
+
 export function ProjectPicker(props: ProjectPickerProps): ReactElement {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(props.defaultOpen === true);
   const [query, setQuery] = useState("");
   const containerRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
   const errorId = useId();
+  const portal = props.portal === true;
+  const getPortaledSurface = useCallback(() => popRef.current, []);
   // A layer, not a document listener: inside a dialog, the dialog would
   // otherwise take the Escape meant for this popover and close with it.
   useDismissableLayer({
@@ -80,14 +127,30 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     onDismiss: () => setOpen(false),
     surfaceRef: containerRef,
     triggerRef,
+    ...(portal ? { getPortaledSurface } : {}),
   });
+  const placement = useTodoFactMenuPlacement({
+    open: open && portal,
+    triggerRef,
+    menuRef: popRef,
+    width: POPOVER_WIDTH,
+  });
+  const onOpenChange = props.onOpenChange;
+  // Balanced, like the rail's other portaled menus: true while open, false
+  // on close or unmount, and nothing for a picker that never opened.
+  useEffect(() => {
+    if (!open) return undefined;
+    onOpenChange?.(true);
+    return () => onOpenChange?.(false);
+  }, [onOpenChange, open]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
     const onPointerDown = (event: PointerEvent) => {
-      if (!containerRef.current?.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (!containerRef.current?.contains(target) && !popRef.current?.contains(target)) {
         setOpen(false);
       }
     };
@@ -97,24 +160,9 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     };
   }, [open]);
 
-  const sorted = useMemo(() => {
-    const pickable = props.directories.filter(isPickable);
-    const ordered = [...pickable].sort(
-      (left, right) => (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0),
-    );
-    const top = ordered.slice(0, RECENTS_LIMIT);
-    const trimmed = query.trim().toLowerCase();
-    if (!trimmed) {
-      return top;
-    }
-    return top.filter((directory) => {
-      const label = formatLabel(directory).toLowerCase();
-      const path = (directory.path ?? "").toLowerCase();
-      return label.includes(trimmed) || path.includes(trimmed);
-    });
-  }, [props.directories, query]);
+  const sorted = useMemo(() => projectPickerRows(props.directories, query), [props.directories, query]);
 
-  const buttonLabel = props.value ? formatLabel(props.value) : "No selected project";
+  const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? SCRATCH_WORKSPACE_LABEL;
   const isEmpty = !props.value;
 
   return (
@@ -136,20 +184,31 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
         // read fluently as a description.
         aria-describedby={props.pickError ? errorId : undefined}
         aria-label={
-          props.value ? `Project: ${buttonLabel}` : "Choose a project"
+          props.trigger?.ariaLabel
+            ?? (props.value ? `Project: ${buttonLabel}` : "Choose a project")
         }
-        className={`project-picker__trigger${
+        className={props.trigger?.className ?? `project-picker__trigger${
           isEmpty ? " is-empty" : " is-active"
         }`}
         disabled={props.disabled}
         onClick={() => setOpen((current) => !current)}
       >
-        <FolderIcon size={13} />
-        <span className="project-picker__label">{buttonLabel}</span>
+        {props.trigger ? props.trigger.content : (
+          <>
+            <FolderIcon size={13} />
+            <span className="project-picker__label">{buttonLabel}</span>
+          </>
+        )}
       </button>
 
-      {open ? (
-        <div className="project-picker__pop" role="dialog" aria-label="Project picker">
+      {open ? renderPopover(
+        <div
+          ref={popRef}
+          className={`project-picker__pop${portal ? " project-picker__pop--portal" : ""}`}
+          role="dialog"
+          aria-label="Project picker"
+          style={portal ? { left: placement.left, top: placement.top, maxHeight: placement.maxHeight } : undefined}
+        >
           <div className="project-picker__search">
             <span aria-hidden="true" className="project-picker__search-icon">
               <SearchIcon size={13} />
@@ -187,7 +246,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
                 <span className="project-picker__no-directory-slash" />
               </span>
               <span className="project-picker__no-directory-text">
-                Chat without a directory
+                {SCRATCH_THREAD_PICKER_LABEL}
               </span>
             </button>
           ) : null}
@@ -200,7 +259,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
             aria-label="Tracked directories"
           >
             {sorted.length === 0 ? (
-              <li className="project-picker__empty">
+              <li className="project-picker__empty" role="presentation">
                 {query ? "No matches." : "No tracked directories yet."}
               </li>
             ) : (
@@ -208,7 +267,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
                 const active =
                   props.value && props.value.key === directory.key;
                 return (
-                  <li key={directory.key}>
+                  <li key={directory.key} role="presentation">
                     <button
                       type="button"
                       role="option"
@@ -283,8 +342,12 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
               {props.pickError}
             </p>
           ) : null}
-        </div>
+        </div>,
       ) : null}
     </span>
   );
+
+  function renderPopover(popover: ReactElement): ReactNode {
+    return portal ? createPortal(popover, document.body) : popover;
+  }
 }

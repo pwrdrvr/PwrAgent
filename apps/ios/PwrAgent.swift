@@ -1,0 +1,202 @@
+import CryptoKit
+import Security
+import SwiftUI
+import WebKit
+
+@main
+struct PwrAgentPhone: App {
+  @StateObject private var bridge = PhoneBridge()
+  @Environment(\.scenePhase) private var phase
+
+  var body: some Scene {
+    WindowGroup {
+      ZStack {
+        Color.black.ignoresSafeArea()
+        Reader(bridge: bridge)
+        if phase != .active { Color.black.ignoresSafeArea() }
+      }
+      .preferredColorScheme(.dark)
+      .onOpenURL { bridge.open($0) }
+    }
+  }
+}
+
+private struct Reader: UIViewRepresentable {
+  let bridge: PhoneBridge
+  func makeUIView(context: Context) -> WKWebView { bridge.makeView() }
+  func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+enum Vault {
+  enum Failure: Error { case invalid }
+  static func query(_ name: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "com.pwrdrvr.pwragent.connect.v3",
+      kSecAttrAccount as String: name,
+    ]
+  }
+
+  static func read(_ name: String) throws -> Data? {
+    var q = query(name)
+    q[kSecReturnData as String] = true
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(q as CFDictionary, &item)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let bytes = item as? Data else { throw Failure.invalid }
+    return bytes
+  }
+
+  static func write(_ name: String, _ bytes: Data) throws {
+    guard bytes.count <= 131072 else { throw Failure.invalid }
+    let q = query(name)
+    let values: [String: Any] = [
+      kSecValueData as String: bytes,
+      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+    ]
+    let status = SecItemUpdate(q as CFDictionary, values as CFDictionary)
+    if status == errSecSuccess { return }
+    guard status == errSecItemNotFound,
+      SecItemAdd(q.merging(values) { _, new in new } as CFDictionary, nil) == errSecSuccess
+    else { throw Failure.invalid }
+  }
+
+  static func delete(_ name: String) throws {
+    let status = SecItemDelete(query(name) as CFDictionary)
+    if status != errSecSuccess && status != errSecItemNotFound { throw Failure.invalid }
+  }
+
+  static func handle(_ input: [String: String]) throws -> String {
+    guard let action = input["action"], let slot = input["slot"],
+      slot == "hosts" || UUID(uuidString: slot) != nil else { throw Failure.invalid }
+    let data = input["data"] ?? ""
+    let signingSlot = "sign." + slot
+    switch action {
+    case "read":
+      return String(decoding: try read(slot) ?? Data(), as: UTF8.self)
+    case "write":
+      try write(slot, Data(data.utf8))
+    case "readLocal", "writeLocal":
+      guard slot != "hosts" else { throw Failure.invalid }
+      let name = "local." + slot
+      if action == "readLocal" { return String(decoding: try read(name) ?? Data(), as: UTF8.self) }
+      try write(name, Data(data.utf8))
+    case "forget":
+      guard slot != "hosts" else { throw Failure.invalid }
+      try delete("local." + slot)
+      try delete("access." + slot)
+      try delete(signingSlot)
+      try delete(slot)
+    case "public", "sign":
+      guard slot != "hosts" else { throw Failure.invalid }
+      let key: Curve25519.Signing.PrivateKey
+      if let raw = try read(signingSlot) {
+        key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+      } else {
+        guard action == "public" else { throw Failure.invalid }
+        key = Curve25519.Signing.PrivateKey()
+        try write(signingSlot, key.rawRepresentation)
+      }
+      if action == "public" { return key.publicKey.rawRepresentation.base64EncodedString() }
+      guard data.utf8.count < 512, let message = Data(base64Encoded: data),
+        message.starts(with: Data("PWF3-handshake-client-v3\0".utf8)),
+        message.suffix(32) == key.publicKey.rawRepresentation else { throw Failure.invalid }
+      return try key.signature(for: message).base64EncodedString()
+    default: throw Failure.invalid
+    }
+    return ""
+  }
+}
+
+// Only the app's signed, bundled client can call the bridge. No remote pages,
+// iframes, injected invitation scripts, cloud-synced keys or plaintext logs.
+@MainActor
+private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
+  // Each paired owner has independent Access refresh and socket state.
+  private var connections: [String: Access] = [:]
+  private weak var view: WKWebView?
+  private var invitation: String?
+  private var ready = false
+  private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
+
+  func makeView() -> WKWebView {
+    let configuration = WKWebViewConfiguration()
+    configuration.websiteDataStore = .nonPersistent()
+    configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phone")
+    let reader = WKWebView(frame: .zero, configuration: configuration)
+    reader.navigationDelegate = self
+    reader.isOpaque = false
+    reader.scrollView.backgroundColor = .black
+    view = reader
+    reader.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+    return reader
+  }
+
+  func open(_ url: URL) {
+    guard url.scheme == "pwragent-mobile", url.host == "pair", url.absoluteString.utf8.count <= 2048 else { return }
+    invitation = url.absoluteString
+    deliver()
+  }
+
+  private func deliver() {
+    guard ready, let invitation, let view else { return }
+    self.invitation = nil
+    view.callAsyncJavaScript("await window.pairPhone(invite)", arguments: ["invite": invitation], in: nil, in: .page) { _ in }
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    ready = true
+    deliver()
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    connections.values.forEach { $0.dispose() }
+    connections.removeAll()
+    ready = false
+    webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+  }
+
+  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
+  }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+    replyHandler: @escaping (Any?, String?) -> Void) {
+    guard message.frameInfo.isMainFrame, message.webView === view, view?.url == page,
+      let input = message.body as? [String: String] else {
+      replyHandler(nil, "Invalid local client")
+      return
+    }
+    if input["action"] == "forget", let slot = input["slot"] {
+      connections.removeValue(forKey: slot)?.dispose()
+    }
+    if input["id"] != nil, let window = view?.window {
+      guard let slot = input["slot"], UUID(uuidString: slot) != nil else {
+        replyHandler(nil, "Invalid computer")
+        return
+      }
+      if input["action"] == "open", connections[slot] == nil, connections.count < 33 {
+        connections[slot] = Access()
+      }
+      guard let access = connections[slot] else {
+        replyHandler(nil, "Disconnected")
+        return
+      }
+      Task { @MainActor in
+        // A superseded open can finish by throwing after the close returned.
+        defer {
+          if access.idle, connections[slot] === access {
+            connections.removeValue(forKey: slot)
+            access.dispose()
+          }
+        }
+        do { replyHandler(try await access.handle(input, window: window), nil) }
+        catch { replyHandler(nil, "Cloudflare Access connection failed.") }
+      }
+      return
+    }
+    do { replyHandler(try Vault.handle(input), nil) }
+    catch { replyHandler(nil, "Unlock your iPhone and try again.") }
+  }
+}

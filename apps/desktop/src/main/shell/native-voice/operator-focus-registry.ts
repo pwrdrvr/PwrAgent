@@ -1,19 +1,65 @@
 import type { WebContents } from "electron";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { OPERATOR_FOCUS_VIEWS, type OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import { isOperatorFocusFactory } from "@pwragent/shared/contracts/factory-tools";
+import { OPERATOR_FOCUS_VIEWS, type OperatorFocusFactory, type OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+
+type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
+type WindowState = {
+  webContents: WebContents;
+  kind?: "main" | "factory";
+  newer?: WindowState;
+  older?: WindowState;
+  publication?: Entry;
+};
+
+const windows = new Map<number, WindowState>();
+const observers = new Set<(entry: Entry) => void>();
+type ActiveOperatorWindowResolver = () => { webContents: WebContents; kind: "main" | "factory" } | undefined;
+let activeWindowResolver: ActiveOperatorWindowResolver | undefined;
+// Native focus events move a window to the front. Destruction unlinks it in constant work.
+let newest: WindowState | undefined;
 
 /**
- * Latest published operator focus, per local main window.
- *
- * In memory only: focus changes on every thread click, and nothing about it
- * needs to survive a restart. Reads serve the most recent publish, and a
- * window republishes when it gains focus, so the answer tracks the window the
- * operator last used rather than the one that changed last in the background.
+ * Optional live OS focused-window lookup installed by the Electron shell.
+ * Catches missed BrowserWindow `focus` events (for example across macOS Spaces
+ * or full-screen transitions) without polling.
  */
-type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
+export function setActiveOperatorWindowResolver(resolver: ActiveOperatorWindowResolver | undefined): void {
+  activeWindowResolver = resolver;
+}
 
-const entries = new Map<number, Entry>();
-const observers = new Set<(entry: Entry) => void>();
+function unlink(window: WindowState): void {
+  if (window.newer) window.newer.older = window.older;
+  if (window.older) window.older.newer = window.newer;
+  if (newest === window) newest = window.older;
+  window.newer = undefined;
+  window.older = undefined;
+}
+
+function stateFor(webContents: WebContents): WindowState {
+  const existing = windows.get(webContents.id);
+  if (existing) return existing;
+  const id = webContents.id;
+  const state: WindowState = { webContents };
+  windows.set(id, state);
+  webContents.once("destroyed", () => {
+    unlink(state);
+    if (windows.get(id) === state) windows.delete(id);
+  });
+  return state;
+}
+
+/** Native window activation determines which renderer's publications to serve. */
+export function recordOperatorWindowFocus(webContents: WebContents, kind: "main" | "factory"): void {
+  if (webContents.isDestroyed()) return;
+  const state = stateFor(webContents);
+  state.kind = kind;
+  if (newest === state) return;
+  unlink(state);
+  state.older = newest;
+  if (newest) newest.newer = state;
+  newest = state;
+}
 
 /** Observe selection acknowledgements without polling or persisting UI state. */
 export function observeOperatorFocus(observer: (entry: Entry) => void): () => void {
@@ -25,35 +71,101 @@ export function publishOperatorFocus(params: {
   focus: OperatorFocusSnapshot;
   webContents: WebContents;
   now?: number;
+  /** True only when the publishing window currently holds OS focus. */
+  focused?: boolean;
+  kind?: "main" | "factory";
 }): void {
   if (params.webContents.isDestroyed()) return;
-  const id = params.webContents.id;
-  if (!entries.has(id)) params.webContents.once("destroyed", () => { entries.delete(id); });
-  const entry = { focus: copyOperatorFocus(params.focus), webContents: params.webContents, receivedAt: params.now ?? Date.now() };
-  entries.set(id, entry);
+  if (params.focused === true && params.kind) {
+    recordOperatorWindowFocus(params.webContents, params.kind);
+  }
+  const entry = {
+    focus: copyOperatorFocus(params.focus),
+    webContents: params.webContents,
+    receivedAt: params.now ?? Date.now(),
+  };
+  stateFor(params.webContents).publication = entry;
   for (const observer of observers) observer(entry);
 }
 
 export function readOperatorFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined {
-  const latest = latestOperatorFocusEntry();
+  const latest = lastFocusedWindow()?.publication;
   return latest ? { focus: latest.focus, receivedAt: latest.receivedAt } : undefined;
 }
 
 /** Use the same local window for a navigation command as for "this thread". */
 export function currentOperatorFocusWebContents(): WebContents | undefined {
-  return latestOperatorFocusEntry()?.webContents;
+  return lastFocusedWindow()?.webContents;
 }
 
-function latestOperatorFocusEntry(): Entry | undefined {
-  let latest: Entry | undefined;
-  for (const [id, entry] of entries) {
-    if (entry.webContents.isDestroyed()) {
-      entries.delete(id);
-      continue;
-    }
-    if (!latest || entry.receivedAt > latest.receivedAt) latest = entry;
+/** Latest main-window (non-Factory) focus target, so `open_thread` never targets the Factory window. */
+export function currentLocalMainOperatorFocusWebContents(): WebContents | undefined {
+  return lastFocusedWindow("main")?.webContents;
+}
+
+function syncActiveOperatorWindow(): void {
+  if (!activeWindowResolver) return;
+  let active: { webContents: WebContents; kind: "main" | "factory" } | undefined;
+  try {
+    active = activeWindowResolver();
+  } catch {
+    return;
   }
-  return latest;
+  if (!active || active.webContents.isDestroyed()) return;
+  recordOperatorWindowFocus(active.webContents, active.kind);
+}
+
+function lastFocusedWindow(kind?: "main"): WindowState | undefined {
+  syncActiveOperatorWindow();
+  let window = newest;
+  while (window) {
+    const older = window.older;
+    if (window.webContents.isDestroyed()) {
+      unlink(window);
+    } else if (!kind || window.kind === kind) {
+      return window;
+    }
+    window = older;
+  }
+  return undefined;
+}
+
+function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
+  return {
+    mode: factory.mode,
+    ...(factory.projectKey !== undefined ? { projectKey: factory.projectKey } : {}),
+    ...(factory.repository !== undefined ? { repository: factory.repository } : {}),
+    ...(factory.focusedTodoId !== undefined ? { focusedTodoId: factory.focusedTodoId } : {}),
+    ...(factory.queuePrNumbers !== undefined ? { queuePrNumbers: [...factory.queuePrNumbers] } : {}),
+    ...(factory.queueSummary
+      ? {
+          queueSummary: {
+            readyCount: factory.queueSummary.readyCount,
+            cantUndoCount: factory.queueSummary.cantUndoCount,
+            blockedCount: factory.queueSummary.blockedCount,
+            needsReviewCount: factory.queueSummary.needsReviewCount,
+            backgroundCount: factory.queueSummary.backgroundCount,
+            ...(factory.queueSummary.readyPrNumbers !== undefined
+              ? { readyPrNumbers: [...factory.queueSummary.readyPrNumbers] }
+              : {}),
+            ...(factory.queueSummary.needsYouPrNumbers !== undefined
+              ? { needsYouPrNumbers: [...factory.queueSummary.needsYouPrNumbers] }
+              : {}),
+          },
+        }
+      : {}),
+    ...(factory.focusedPr
+      ? {
+          focusedPr: {
+            number: factory.focusedPr.number,
+            ...(factory.focusedPr.url !== undefined ? { url: factory.focusedPr.url } : {}),
+            ...(factory.focusedPr.headSha !== undefined ? { headSha: factory.focusedPr.headSha } : {}),
+            ...(factory.focusedPr.baseSha !== undefined ? { baseSha: factory.focusedPr.baseSha } : {}),
+            ...(factory.focusedPr.title !== undefined ? { title: factory.focusedPr.title } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 /**
@@ -76,12 +188,15 @@ function copyOperatorFocus(focus: OperatorFocusSnapshot): OperatorFocusSnapshot 
           ]),
         }
       : {}),
+    ...(focus.factory ? { factory: copyFocusFactory(focus.factory) } : {}),
   };
 }
 
 /** Test seam: drop every published focus. */
 export function resetOperatorFocusRegistry(): void {
-  entries.clear();
+  windows.clear();
+  newest = undefined;
+  activeWindowResolver = undefined;
 }
 
 const MAX_TEXT = 500;
@@ -99,7 +214,13 @@ export function isOperatorFocusSnapshot(value: unknown): value is OperatorFocusS
   const focus = value as Record<string, unknown>;
   if (!OPERATOR_FOCUS_VIEWS.includes(focus.view as OperatorFocusSnapshot["view"])) return false;
   if (focus.lens !== undefined && !boundedString(focus.lens)) return false;
-  return (focus.thread === undefined || isFocusThread(focus.thread))
+  if (focus.view === "factory") {
+    return focus.thread === undefined
+      && focus.launchpad === undefined
+      && isOperatorFocusFactory(focus.factory);
+  }
+  return focus.factory === undefined
+    && (focus.thread === undefined || isFocusThread(focus.thread))
     && (focus.launchpad === undefined || isFocusLaunchpad(focus.launchpad));
 }
 

@@ -33,7 +33,11 @@ test("expanded edited changes stay in transcript order", async () => {
     const transcript = app.window.getByRole("region", { name: "Transcript" });
     const activityToggle = transcript.getByRole("button", { name: /Edited 1 file/i });
     await activityToggle.click();
-    await transcript.getByRole("button", { name: /Update TranscriptList.tsx/i }).click();
+    await transcript
+      .getByRole("button", {
+        name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/features\/thread-detail\/TranscriptList\.tsx/i
+      })
+      .click();
     await expect(app.window.getByText("const b = 2;")).toBeVisible();
     await expect(app.window.getByText("const c = 3;")).toBeVisible();
     await expect(app.window.getByText("2 unmodified lines skipped")).toHaveCount(0);

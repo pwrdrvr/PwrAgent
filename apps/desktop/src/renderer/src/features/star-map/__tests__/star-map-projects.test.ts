@@ -117,7 +117,7 @@ describe("groupThreadsByProject", () => {
     });
     const projects = groupThreadsByProject(new Map([["local", [w1, w2]]]));
     expect(projects).toHaveLength(1);
-    expect(projects[0].label).toBe("Workspaces");
+    expect(projects[0].label).toBe("Scratch");
     expect(projects[0].threads).toHaveLength(2);
   });
 

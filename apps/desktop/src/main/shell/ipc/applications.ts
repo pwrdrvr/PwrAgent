@@ -1,10 +1,14 @@
-import { access, readFile, realpath, stat } from "node:fs/promises";
-import { BrowserWindow, ipcMain, shell } from "electron";
+import { randomUUID } from "node:crypto";
+import { basename, dirname, join } from "node:path";
+import { access, open, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { openPath } from "../open-external";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   type OpenDesktopApplicationRequest,
   type OpenDesktopApplicationResponse,
+  type PeerApplicationWorkspaceRequest,
   type ReadDesktopApplicationsRequest,
   type ReadDesktopApplicationsResponse,
   type OpenMarkdownFileViewerRequest,
@@ -12,6 +16,7 @@ import {
   type OpenPathRequest,
   type OpenPathResponse,
   type ReadMarkdownFileRequest,
+  type SaveMarkdownCopyRequest,
   type ReadMarkdownFileResponse,
   type ReadHtmlPreviewAssetsRequest,
   type ReadHtmlPreviewAssetsResponse,
@@ -29,9 +34,13 @@ import {
   type OpenToolOutputIncidentExplorerWindowResponse,
 } from "@pwragent/shared/contracts/tool-output-incidents";
 import {
+  APPLICATION_WORKSPACE_EXISTS_CHANNEL,
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
+  MARKDOWN_COPY_REVEAL_CHANNEL,
+  MARKDOWN_COPY_SAVE_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
   MARKDOWN_FILE_VIEWER_OPEN_CHANNEL,
@@ -53,8 +62,20 @@ import { resolveFilePullThread } from "../../federation/federation-file-pull";
 import {
   isThreadWorkspaceFile,
   resolveTranscriptFiles,
+  transcriptRelativeLinkBase,
   transcriptThreadDirectories,
 } from "../../transcript-files";
+import { savePlanMarkdown } from "../../plan-workspace-save";
+import type {
+  SavePlanToWorkspaceRequest,
+  SavePlanToWorkspaceResponse,
+} from "../../../shared/plan-workspace-save";
+import {
+  checkHostFilePathSafety,
+  readSafeRegularFileBounded,
+  resolveCanonicalPwragentRoots,
+  SafeFileReadError,
+} from "../../host-path-safety";
 import {
   MAX_HTML_PREVIEW_FILE_BYTES,
   readHtmlPreviewAssets,
@@ -87,8 +108,7 @@ async function openPathWithOsDefault(
   } catch {
     return { opened: false, error: `Path does not exist: ${target}`, missing: true };
   }
-  // `shell.openPath` resolves to "" on success or an error message on failure.
-  const error = await shell.openPath(target);
+  const error = await openPath(target);
   return error ? { opened: false, error } : { opened: true };
 }
 
@@ -104,6 +124,10 @@ async function revealPathInFolder(
   if (!target) {
     return { opened: false, error: "No file path was provided." };
   }
+  return revealExactPath(target);
+}
+
+async function revealExactPath(target: string): Promise<OpenPathResponse> {
   try {
     await access(target);
   } catch {
@@ -111,6 +135,35 @@ async function revealPathInFolder(
   }
   shell.showItemInFolder(target);
   return { opened: true };
+}
+
+async function resolveApprovedThreadRootsForTarget(
+  target: string,
+  threadRef: ReadMarkdownFileRequest["thread"] | undefined,
+): Promise<{
+  approvedRoots: string[];
+  resolvedThread: Awaited<ReturnType<typeof resolveFilePullThread>>;
+  threadLookedUp: boolean;
+}> {
+  if (!threadRef || (!/^[\\/]{2}/.test(target) && !/^file:/i.test(target))) {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: false };
+  }
+  try {
+    // Search both live and archived threads so archived WSL/UNC thread previews
+    // remain consistent with `TRANSCRIPT_FILES_RESOLVE_CHANNEL`.
+    const resolvedThread = await resolveFilePullThread(
+      getDesktopBackendRegistry(),
+      threadRef.backend,
+      threadRef.threadId,
+    );
+    return {
+      approvedRoots: resolvedThread ? transcriptThreadDirectories(resolvedThread) : [],
+      resolvedThread,
+      threadLookedUp: true,
+    };
+  } catch {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: true };
+  }
 }
 
 // The existing file-viewer channel serves every preview kind, not only
@@ -137,34 +190,62 @@ async function readMarkdownFile(
     return { path: target, error: "This file type cannot be previewed." };
   }
 
+  const { approvedRoots, resolvedThread, threadLookedUp } = await resolveApprovedThreadRootsForTarget(
+    target,
+    request.thread,
+  );
+
+  const preCheck = checkHostFilePathSafety(target, { approvedRoots });
+  if (!preCheck.ok) {
+    return { path: target, error: "This file type cannot be previewed." };
+  }
+
   try {
     // Gate the file a symlink resolves to as well, so a previewable name
-    // cannot reach a `.env` file or a Codex session log.
+    // cannot reach a `.env` file, PwrAgent state, device, or Codex session log.
     const resolved = await realpath(target);
     if (!isFilePreviewPath(resolved)) {
       return { path: target, error: "This file type cannot be previewed." };
     }
-    const fileStat = await stat(resolved);
-    if (!fileStat.isFile()) {
-      return { path: target, error: `Path is not a file: ${target}` };
+    const canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
+    const canonicalApprovedRoots = (
+      await Promise.all(approvedRoots.map((root) => realpath(root).catch(() => undefined)))
+    ).filter((root): root is string => root !== undefined);
+    const postCheck = checkHostFilePathSafety(resolved, {
+      approvedRoots: [...approvedRoots, ...canonicalApprovedRoots],
+      canonicalPwragentRoots,
+    });
+    if (!postCheck.ok) {
+      return { path: target, error: "This file type cannot be previewed." };
     }
+
     const html = filePreviewKind(resolved) === "html";
     const maxBytes = html
       ? MAX_HTML_PREVIEW_FILE_BYTES
       : MAX_TEXT_FILE_PREVIEW_BYTES;
-    if (fileStat.size > maxBytes) {
-      return { path: target, error: "File is too large to preview." };
-    }
-
-    const content = await readFile(resolved, "utf8");
+    const { bytes } = await readSafeRegularFileBounded(resolved, { maxBytes });
+    const content = bytes.toString("utf8");
+    const isWorkspaceHtml = request.thread && html
+      ? threadLookedUp
+        ? (resolvedThread
+            ? await isThreadWorkspaceFile(resolved, resolvedThread, { canonicalPwragentRoots }).catch(() => false)
+            : false)
+        : await readsThreadWorkspaceFile(resolved, request.thread, canonicalPwragentRoots)
+      : false;
     return {
       path: target,
       content,
-      ...(request.thread && html && await readsThreadWorkspaceFile(resolved, request.thread)
-        ? { threadWorkspace: true }
-        : {}),
+      ...(isWorkspaceHtml ? { threadWorkspace: true } : {}),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof SafeFileReadError) {
+      if (error.code === "not-regular-file") {
+        return { path: target, error: `Path is not a file: ${target}` };
+      }
+      if (error.code === "too-large") {
+        return { path: target, error: "File is too large to preview." };
+      }
+    }
     return { path: target, error: `Path does not exist: ${target}` };
   }
 }
@@ -172,6 +253,7 @@ async function readMarkdownFile(
 async function readsThreadWorkspaceFile(
   resolved: string,
   request: NonNullable<ReadMarkdownFileRequest["thread"]>,
+  canonicalPwragentRoots?: readonly string[],
 ): Promise<boolean> {
   try {
     // Live threads only: an archived thread's lookup would force a listing on
@@ -180,11 +262,36 @@ async function readsThreadWorkspaceFile(
       backend: request.backend,
       threadId: request.threadId,
     });
-    return thread ? await isThreadWorkspaceFile(resolved, thread) : false;
+    return thread ? await isThreadWorkspaceFile(resolved, thread, { canonicalPwragentRoots }) : false;
   } catch {
     // An unknown thread only loses the default; the operator can still run scripts.
     return false;
   }
+}
+
+/** Saves a proposed plan into the working folder of a thread on this machine. */
+async function savePlanToWorkspace(
+  request: SavePlanToWorkspaceRequest,
+): Promise<SavePlanToWorkspaceResponse> {
+  if (
+    !request
+    || typeof request.backend !== "string"
+    || typeof request.threadId !== "string"
+    || typeof request.markdown !== "string"
+  ) {
+    return { ok: false, error: "The plan could not be saved." };
+  }
+  const thread = await getDesktopBackendRegistry()
+    .resolveThread({ backend: request.backend, threadId: request.threadId })
+    .catch(() => undefined);
+  if (!thread) {
+    return { ok: false, error: "Save the plan on the machine that runs this thread." };
+  }
+  const root = transcriptRelativeLinkBase(thread);
+  if (!root) {
+    return { ok: false, error: "This thread has no working folder." };
+  }
+  return await savePlanMarkdown(root, request.markdown);
 }
 
 async function openApplication(
@@ -212,6 +319,23 @@ async function readApplications(
   return { applications: await withApplicationIcons(await discoverDesktopApplications()) };
 }
 
+async function saveMarkdownAtomically(destination: string, content: string): Promise<void> {
+  const temporary = join(dirname(destination), `.pwragent-${randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      await writeFile(handle, content);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, destination);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
 export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(TRANSCRIPT_FILES_RESOLVE_CHANNEL);
   ipcMain.handle(
@@ -233,6 +357,13 @@ export function registerApplicationIpcHandlers(): void {
         return { files: [] };
       }
     },
+  );
+  ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
+  ipcMain.handle(
+    APPLICATION_WORKSPACE_EXISTS_CHANNEL,
+    async (_event, request: PeerApplicationWorkspaceRequest) => await getDesktopFederationRuntime()
+      .remoteBackend(request.federationTarget)
+      .applicationWorkspaceExists(request.targetPath),
   );
   ipcMain.removeHandler(APPLICATIONS_READ_CHANNEL);
   ipcMain.handle(
@@ -266,7 +397,47 @@ export function registerApplicationIpcHandlers(): void {
       revealPathInFolder(request),
   );
 
+  ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
+  ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
+  // Remote viewers cannot reveal arbitrary local paths. A receipt is good for
+  // one reveal from the same window, shortly after a successful local save.
+  const savedCopies = new WeakMap<Electron.WebContents, Map<string, string>>();
+  ipcMain.handle(MARKDOWN_COPY_REVEAL_CHANNEL, async (event, id: string) => {
+    const copies = savedCopies.get(event.sender);
+    const destination = copies?.get(id);
+    if (!copies || !destination) return false;
+    copies.delete(id);
+    return (await revealExactPath(destination)).opened;
+  });
+  ipcMain.handle(MARKDOWN_COPY_SAVE_CHANNEL, async (event, request: SaveMarkdownCopyRequest) => {
+    const viewer = BrowserWindow.fromWebContents(event.sender);
+    if (!viewer || typeof request?.content !== "string"
+      || Buffer.byteLength(request.content) > MAX_TEXT_FILE_PREVIEW_BYTES) {
+      throw new Error("Invalid Markdown preview.");
+    }
+    // The owner can suggest a leaf name only. The local picker owns the entire destination.
+    const leaf = typeof request.name === "string" ? request.name.split(/[\\/]/).pop() : undefined;
+    const defaultPath = leaf && Buffer.byteLength(leaf) <= 200
+      && /\.(md|markdown)$/i.test(leaf)
+      && !/^[. ]|[<>:"|?*\p{Cc}\p{Cf}]/u.test(leaf)
+      && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9]) *\./i.test(leaf)
+      ? leaf : "document.md";
+    const result = await dialog.showSaveDialog(viewer, {
+      title: "Save Markdown As",
+      properties: ["showOverwriteConfirmation"],
+      defaultPath,
+      filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await saveMarkdownAtomically(result.filePath, request.content);
+    const copies = savedCopies.get(event.sender) ?? new Map<string, string>();
+    savedCopies.set(event.sender, copies);
+    const id = randomUUID();
+    copies.set(id, result.filePath);
+    setTimeout(() => copies.delete(id), 60_000).unref();
+    return { id, name: basename(result.filePath) };
+  });
   ipcMain.handle(
     MARKDOWN_FILE_READ_CHANNEL,
     async (
@@ -275,13 +446,29 @@ export function registerApplicationIpcHandlers(): void {
     ): Promise<ReadMarkdownFileResponse> => readMarkdownFile(request),
   );
 
+  ipcMain.removeHandler(PLAN_SAVE_TO_WORKSPACE_CHANNEL);
+  ipcMain.handle(
+    PLAN_SAVE_TO_WORKSPACE_CHANNEL,
+    async (
+      _event,
+      request: SavePlanToWorkspaceRequest,
+    ): Promise<SavePlanToWorkspaceResponse> => savePlanToWorkspace(request),
+  );
+
   ipcMain.removeHandler(HTML_PREVIEW_ASSETS_READ_CHANNEL);
   ipcMain.handle(
     HTML_PREVIEW_ASSETS_READ_CHANNEL,
     async (
       _event,
       request: ReadHtmlPreviewAssetsRequest,
-    ): Promise<ReadHtmlPreviewAssetsResponse> => readHtmlPreviewAssets(request),
+    ): Promise<ReadHtmlPreviewAssetsResponse> => {
+      const target = request.path?.trim() ?? "";
+      const { approvedRoots } = await resolveApprovedThreadRootsForTarget(target, request.thread);
+      return await readHtmlPreviewAssets(
+        request,
+        approvedRoots.length > 0 ? { approvedRoots } : undefined,
+      );
+    },
   );
 
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);
@@ -344,10 +531,13 @@ export function registerApplicationIpcHandlers(): void {
 }
 
 export function disposeApplicationIpcHandlers(): void {
+  ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
   ipcMain.removeHandler(TRANSCRIPT_FILES_RESOLVE_CHANNEL);
   ipcMain.removeHandler(APPLICATION_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_OPEN_CHANNEL);
   ipcMain.removeHandler(PATH_REVEAL_CHANNEL);
+  ipcMain.removeHandler(MARKDOWN_COPY_REVEAL_CHANNEL);
+  ipcMain.removeHandler(MARKDOWN_COPY_SAVE_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_READ_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_SNAPSHOT_READ_CHANNEL);

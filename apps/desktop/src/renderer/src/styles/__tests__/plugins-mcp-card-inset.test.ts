@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { appCss, cssRuleBodies, cssRuleBody } from "./css-rule-body";
 
 /**
- * Locks the two things that made Settings → Plugins read as unfinished.
+ * Locks the two things that made Settings → Plugins & MCPs read as unfinished.
  *
  * `.settings-section__body` has no padding of its own. Every card in Settings
  * relies on its children to carry `14px 18px` — `.settings-field` declares it,

@@ -43,9 +43,15 @@ import type {
   MutateMcpConnectionResponse,
   SetMcpConnectionEnabledRequest,
 } from "@pwragent/shared/contracts/mcp-connections";
+import type { DecisionModelListing } from "@pwragent/shared/decision-models";
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
-import { GIT_LFS_UNAVAILABLE_REASON } from "@pwragent/shared/contracts/settings";
+import {
+  DEFAULT_MERGE_CONFLICT_WORKFLOW,
+  DESKTOP_APPEARANCE_FONTS_DEFAULT,
+  GIT_LFS_UNAVAILABLE_REASON,
+} from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import type { ManagedRuntimeProgress } from "../../../../../shared/managed-runtime-progress";
 import { ProviderSetupStep } from "../guided-setup/MessagingSetupSteps";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import {
@@ -72,6 +78,7 @@ import { AppNoticeToast, type AppNoticeToastNotice } from "../../notifications/A
 import { CodexLaunchNotice } from "../../notifications/CodexLaunchNotice";
 import type { ConfirmSettingsLeave } from "../UnsavedSettingsChanges";
 import type { DesktopSettingsState } from "../useDesktopSettings";
+import { createSettingsSnapshot } from "../../../test/settings-snapshot";
 
 const originalScrollTo = window.scrollTo;
 
@@ -133,496 +140,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function createSnapshot(
-  overrides: Partial<DesktopSettingsSnapshot> = {},
-): DesktopSettingsSnapshot {
-  return {
-    fetchedAt: 1,
-    configPath: "/tmp/pwragent/config.toml",
-    runtime: {
-      messaging: {
-        disabled: false,
-      },
-    },
-    secretStorage: {
-      available: true,
-      backend: "memory",
-      encrypted: false,
-    },
-    general: {
-      confirmQuitWithInProgressThreads: {
-        value: true,
-        source: "default",
-      },
-      attentionPromoteOnTurnEnd: {
-        value: true,
-        source: "default",
-      },
-      pinnedThreadsOnTop: {
-        value: true,
-        source: "default",
-      },
-      autoFixReviews: { value: true, source: "default" },
-      passSetupVariablesToAgents: {
-        value: true,
-        source: "default",
-      },
-      mcpGatewayEnabled: {
-        value: true,
-        source: "default",
-      },
-      developerMode: {
-        value: false,
-        source: "default",
-      },
-      pdfAnalysisEnabled: {
-        value: true,
-        source: "default",
-      },
-      hotCpuProfilingEnabled: {
-        value: false,
-        source: "default",
-      },
-      hotCpuProfilingStartDelayMs: {
-        value: 0,
-        source: "default",
-      },
-      hotCpuProfilingCaptureRules: {
-        value: migrateHotCpuCaptureRules(),
-        source: "default",
-        effective: {
-          intervalMs: 2_000,
-          rules: [{ id: "sustained", thresholdPercent: 50, durationMs: 4_000, sampleCount: 2 }],
-          overrides: {},
-        },
-      },
-      hotCpuProfilingTriggerMode: {
-        value: "sustained",
-        source: "default",
-      },
-      hotCpuProfilingSlowburnThresholdPercent: {
-        value: 15,
-        source: "default",
-      },
-      hotCpuProfilingCaptureChromiumTrace: { value: false, source: "default" },
-      hotCpuProfilingCaptureHeapSnapshot: {
-        value: false,
-        source: "default",
-      },
-      hotCpuProfilingHeapSnapshotLimit: {
-        value: 2,
-        source: "default",
-      },
-      notificationsEnabled: {
-        value: false,
-        source: "default",
-      },
-      toolOutputAlerts: {
-        outputCapHitsEnabled: { value: true, source: "config" },
-        repeatedLargeOutputsEnabled: { value: true, source: "config" },
-        repeatedLargeOutputMinimumCalls: { value: 5, source: "default" },
-        repeatedLargeOutputMinimumPercent: { value: 50, source: "default" },
-        repeatedQueuedChecksEnabled: { value: true, source: "config" },
-      },
-      spendAlerts: {
-        activeTurnSpendEnabled: { value: true, source: "config" },
-        activeTurnSpendThresholdUsd: { value: 5, source: "default" },
-        threadSpendEnabled: { value: true, source: "default" },
-        threadSpendThresholdUsd: { value: 25, source: "default" },
-      },
-      appearance: {
-        theme: { value: "system", source: "default" },
-        darkTheme: { value: "tangerine-dark", source: "default" },
-        lightTheme: { value: "tangerine-light", source: "default" },
-        themedDockIcon: { value: true, source: "default" },
-        terminalMinimumContrast: { value: false, source: "default" },
-        calmMotion: { value: false, source: "default" },
-        density: { value: "mission-control", source: "default" },
-        sidebarTextSize: { value: "md", source: "default" },
-        transcriptTextSize: { value: "md", source: "default" },
-      },
-      codexProfileModel: { value: "shared", source: "default" },
-      // On record, so Messaging tests reach the forms. The safety gate's own
-      // tests clear it.
-      messagingAcknowledgment: {
-        value: { acknowledgedAt: "2026-01-02T03:04:05.000Z", providers: [] },
-        source: "config",
-      },
-      interactiveSvgSkipNotice: { value: false, source: "default" },
-      interactiveSvgAutoOpen: { value: false, source: "default" },
-      htmlPreviewRunScripts: { value: false, source: "default" },
-    },
-    onboarding: {
-      completed: { value: true, source: "default" },
-      completedSource: { value: "migrated", source: "default" },
-    },
-    experimental: {
-      chatReplyComposer: {
-        value: "tiptap-wysiwyg-markdown-chips",
-        source: "default",
-      },
-      fullAccessRiskWarningDismissed: {
-        value: false,
-        source: "default",
-      },
-      threadPricingSummary: {
-        value: true,
-        source: "default",
-      },
-      threadPricingDisplayUsd: {
-        value: true,
-        source: "default",
-      },
-      threadPricingDisplayCodexCredits: {
-        value: false,
-        source: "default",
-      },
-      tokenMiserEnabled: {
-        value: false,
-        source: "default",
-      },
-      tokenMiserDefaultEnabled: {
-        value: true,
-        source: "default",
-      },
-      codexDefaultModeRequestUserInput: {
-        value: false,
-        source: "default",
-      },
-      codexSkillQuestionsWarningDismissed: {
-        value: false,
-        source: "default",
-      },
-    },
-    imageUploads: {
-      pastedImageMaxPatches: { value: 4096, source: "default" },
-    },
-    updates: {
-      channel: { value: "latest", source: "default" },
-      train: { value: "stable", source: "default" },
-      selectionSource: "inferred",
-    },
-    integratedTerminal: {
-      windowsShell: { value: "auto", source: "default" },
-    },
-    ui: {
-      sidebarHidden: { value: false, source: "default" },
-      contextRailPinned: { value: false, source: "default" },
-      projectIndexHidden: { value: false, source: "default" },
-      projectIndexWidth: { value: null, source: "default" },
-      activeContextTab: { value: "info", source: "default" },
-      editedFilesDock: { value: "above", source: "default" },
-      actionRunsDock: { value: "above", source: "default" },
-      launchpadConnectionsDock: { value: "launchpad", source: "default" },
-    },
-    federation: {
-      mode: { value: "disabled", source: "default" },
-      memberRole: { value: "full", source: "default" },
-      instanceLabel: { value: "", source: "default" },
-      instanceNotes: { value: "", source: "default" },
-      listenHost: { value: "127.0.0.1", source: "default" },
-      listenPort: { value: 47830, source: "default" },
-      compressionEnabled: { value: true, source: "default" },
-      allowRemoteShells: { value: true, source: "default" },
-      allowPortForwarding: { value: false, source: "default" },
-      allowFilePush: { value: false, source: "default" },
-      allowFilePull: { value: false, source: "default" },
-      allowFilePullOutsideThreadDirectories: { value: false, source: "default" },
-      filePushDirectory: { value: "", source: "default" },
-      publicUrl: { value: "", source: "default" },
-      gatewayUrl: { value: "", source: "default" },
-      gatewayEndpoints: { value: [], source: "default" },
-      advertisedEndpoints: { value: [], source: "default" },
-      cloudflareEndpoint: { value: "", source: "default" },
-      cloudflareMtlsEnabled: { value: false, source: "default" },
-      cloudflareAccessServiceAuthEnabled: {
-        value: false,
-        source: "default",
-      },
-      cloudflareAccessOAuthEnabled: {
-        value: false,
-        source: "default",
-      },
-      instancePrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      noiseStaticPrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareClientCertificate: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareClientPrivateKey: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareAccessClientId: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-      cloudflareAccessClientSecret: {
-        configured: false,
-        source: "unset",
-        writable: true,
-      },
-    },
-    messaging: {
-      enabled: { value: true, source: "default" },
-      allowFullAccessEscalation: { value: true, source: "default" },
-      allowFullAccessThreadResume: { value: true, source: "default" },
-      fullAccessWarning: { value: "dismissable", source: "default" },
-      inputDebounceMs: { value: 500, source: "default" },
-      toolUpdateMode: { value: "show_some", source: "default" },
-      managerToolUpdateMode: { value: "show_none", source: "default" },
-      showStreamingOption: { value: false, source: "default" },
-      telegram: {
-        enabled: { value: false, source: "default" },
-        responseMode: { value: "every_message", source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedSupergroups: { value: [], source: "default" },
-      },
-      discord: {
-        enabled: { value: false, source: "default" },
-        responseMode: { value: "every_message", source: "default" },
-        responseModeOverrides: { value: [], source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        applicationId: { value: "", source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedGuilds: { value: [], source: "default" },
-      },
-      mattermost: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        hmacSecret: { configured: false, source: "unset", writable: true },
-        serverUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedTeams: { value: [], source: "default" },
-        authorizedConversations: { value: [], source: "default" },
-      },
-      slack: {
-        enabled: { value: false, source: "default" },
-        liveWorkingCards: { value: false, source: "default" },
-        responseMode: { value: "mention_only", source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        botToken: { configured: false, source: "unset", writable: true },
-        appToken: { configured: false, source: "unset", writable: true },
-        signingSecret: { configured: false, source: "unset", writable: true },
-        appName: { value: "PwrAgent - fixture-user", source: "default" },
-        workspaceUrl: { value: "", source: "default" },
-        inboundMode: { value: "socket", source: "default" },
-        teamAuthorizationMode: { value: "approved_only", source: "default" },
-        channelAuthorizationMode: { value: "approved_only", source: "default" },
-        dmAccessMode: { value: "authorized_users", source: "default" },
-        groupDmAccessMode: { value: "none", source: "default" },
-        channelUserAccessMode: { value: "authorized_users", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedWorkspaces: { value: [], source: "default" },
-        authorizedChannels: { value: [], source: "default" },
-      },
-      feishu: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        appId: { configured: false, source: "unset", writable: true },
-        appSecret: { configured: false, source: "unset", writable: true },
-        encryptKey: { configured: false, source: "unset", writable: true },
-        verificationToken: { configured: false, source: "unset", writable: true },
-        inboundMode: { value: "persistent", source: "default" },
-        tenantRegion: { value: "feishu", source: "default" },
-        tenantUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        slashCommandPrefix: { value: "pwragent_", source: "default" },
-        registerSlashCommands: { value: false, source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedChats: { value: [], source: "default" },
-        authorizedTenants: { value: [], source: "default" },
-      },
-      line: {
-        enabled: { value: false, source: "default" },
-        streamingResponses: { value: false, source: "default" },
-        channelAccessToken: { configured: false, source: "unset", writable: true },
-        channelSecret: { configured: false, source: "unset", writable: true },
-        webhookUrl: { value: "", source: "default" },
-        callbackBaseUrl: { value: "", source: "default" },
-        botUserId: { value: "", source: "default" },
-        authorizedUserIds: { value: [], source: "default" },
-        authorizedGroups: { value: [], source: "default" },
-        authorizedRooms: { value: [], source: "default" },
-      },
-      attachments: {
-        imageProfile: { value: "medium", source: "default" },
-        pdfProfile: { value: "high", source: "default" },
-        maxAttachmentBytes: { value: 10485760, source: "default" },
-        maxAttachmentCount: { value: 4, source: "default" },
-      },
-    },
-    models: {
-      codex: {
-        path: { value: "", source: "default" },
-        profile: { value: "", source: "default" },
-        discovery: {
-          selectedCommand: "/usr/local/bin/codex",
-          selectedSource: "path",
-          candidates: [
-            {
-              command: "/usr/local/bin/codex",
-              executable: true,
-              selected: true,
-              source: "path",
-              version: "0.130.0",
-            },
-            {
-              command: "/Applications/Codex.app/Contents/Resources/codex",
-              executable: true,
-              selected: false,
-              source: "application",
-              version: "0.120.0",
-            },
-          ],
-        },
-        profiles: {
-          profileRoot: "/home/example/.codex/profiles",
-          effectiveCodexHome: "/home/example/.codex",
-          profiles: [
-            {
-              name: "",
-              displayName: "System default",
-              codexHome: "/home/example/.codex",
-              source: "default",
-              exists: true,
-              selected: true,
-              hasAuthFile: true,
-              hasConfigFile: true,
-            },
-            {
-              name: "work",
-              displayName: "work",
-              codexHome: "/home/example/.codex/profiles/work",
-              accountEmail: "work@example.com",
-              source: "directory",
-              exists: true,
-              selected: false,
-              hasAuthFile: true,
-              hasConfigFile: false,
-            },
-          ],
-        },
-      },
-    },
-    acpAgents: {
-      antigravity: { cliPath: { value: "", source: "default" }, enabled: true },
-      gemini: { cliPath: { value: "", source: "default" }, enabled: true },
-      grok: { cliPath: { value: "", source: "default" }, enabled: true },
-      kimi: { cliPath: { value: "", source: "default" }, enabled: true },
-      qwen: { cliPath: { value: "", source: "default" }, enabled: true },
-    },
-    git: {
-      backgroundPrPolling: { value: true, source: "default" },
-      prAutoDispatchAllowed: { value: true, source: "default" },
-      defaultPrAutoDispatchEnabled: { value: true, source: "default" },
-      prAutoDispatchBudgetCapacity: { value: 30, source: "default" },
-      prAutoDispatchBudgetRefillPerMinute: {
-        value: 1,
-        source: "default",
-      },
-      pausePrAutoDispatchWhenBudgetEmpty: {
-        value: true,
-        source: "default",
-      },
-      defaultMergeMethod: { value: "squash", source: "default" },
-      agentTools: {
-        enabled: { value: true, source: "default" },
-        access: {
-          read: { value: "allow", source: "default" },
-          pull_requests: { value: "auto", source: "default" },
-          comments: { value: "auto", source: "default" },
-          issues: { value: "auto", source: "default" },
-          ci: { value: "auto", source: "default" },
-          stacks: { value: "auto", source: "default" },
-          stack_publish: { value: "ask", source: "default" },
-          approve_merge: { value: "ask", source: "default" },
-        },
-      },
-    },
-    applications: {
-      editors: [
-        {
-          id: "vscode",
-          kind: "editor",
-          name: "VS Code",
-          source: "application",
-          appPath: "/Applications/Visual Studio Code.app",
-          iconDataUrl: "data:image/png;base64,editor",
-          canOpenWorkspace: true,
-        },
-      ],
-      terminals: [
-        {
-          id: "terminal",
-          kind: "terminal",
-          name: "Terminal",
-          source: "application",
-          appPath: "/System/Applications/Utilities/Terminal.app",
-          iconDataUrl: "data:image/png;base64,terminal",
-          canOpenWorkspace: true,
-        },
-        {
-          id: "ghostty",
-          kind: "terminal",
-          name: "Ghostty",
-          source: "application",
-          appPath: "/Applications/Ghostty.app",
-          iconDataUrl: "data:image/png;base64,terminal",
-          canOpenWorkspace: true,
-        },
-      ],
-      preferredEditorId: { value: "", source: "default" },
-      preferredTerminalId: { value: "", source: "default" },
-      gh: {
-        enabled: { value: false, source: "default" },
-        path: { value: "", source: "default" },
-        discovery: { candidates: [] },
-      },
-      git: {
-        path: { value: "", source: "default" },
-        discovery: {
-          selectedCommand: "/opt/homebrew/bin/git",
-          selectedSource: "homebrew",
-          candidates: [
-            {
-              command: "/opt/homebrew/bin/git",
-              source: "homebrew",
-              executable: true,
-              selected: true,
-              version: "2.39.1",
-            },
-          ],
-        },
-      },
-    },
-    worktrees: {
-      storage: { value: "user-home", source: "default" },
-      effectivePath: "/home/example/.pwragent/worktrees",
-    },
-    ...overrides,
-  };
-}
+const createSnapshot = createSettingsSnapshot;
 
 function createSettingsState(
   snapshot = createSnapshot(),
@@ -641,13 +159,11 @@ function createSettingsState(
 }
 
 
-/** Open Plugin store → Custom server, where the URL and local-command form lives. */
-async function openCustomServerForm(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: "Plugin store" }))
-      .getByRole("button", { name: "Add server" }),
-  );
+/** Open the Add server card from its front door at the top of the Installed list. */
+async function openCustomServerForm(): Promise<HTMLElement> {
+  const composer = await screen.findByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+  fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+  return screen.findByRole("form", { name: "Add MCP server" });
 }
 
 describe("SettingsScreen agent forge tools", () => {
@@ -780,6 +296,7 @@ describe("SettingsScreen color themes", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -789,6 +306,7 @@ describe("SettingsScreen color themes", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -838,6 +356,7 @@ describe("SettingsScreen color themes", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -847,6 +366,7 @@ describe("SettingsScreen color themes", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -1012,6 +532,15 @@ function messagingRoutesHeader(): Element | null {
   );
 }
 
+/**
+ * Expands Experimental → Soon to be removed. Its collapse state outlives a
+ * test, so only a collapsed group is toggled.
+ */
+function openSoonToBeRemoved() {
+  const header = screen.getByRole("button", { name: /Soon to be removed/ });
+  if (header.getAttribute("aria-expanded") === "false") fireEvent.click(header);
+}
+
 describe("SettingsScreen", () => {
   it("shows and copies a runnable Linux update fallback after a failed check", async () => {
     const manualUpdate = {
@@ -1073,6 +602,42 @@ describe("SettingsScreen", () => {
     });
     expect(screen.getByText("sudo apt install ./beta.deb")).toBeInTheDocument();
     expect(screen.getByText(/Update failed: download interrupted/)).toBeInTheDocument();
+  });
+
+  it("uses the current window catalog for model selector previews as backends arrive and leave", async () => {
+    const target = { backend: "codex" as const, model: "fixture-mini" };
+    const factoryRouting = vi.fn<NonNullable<DesktopApi["factoryRouting"]>>(async request => ({
+      rules: [],
+      decision: request.action === "preview" ? {
+        original: target, effective: target, matchedRuleIds: [], matchedRules: [],
+        changed: false, auditReason: "unchanged", diagnostics: [],
+      } : undefined,
+    }));
+    const settings = createSettingsState();
+    const view = (cachedBackends: BackendSummary[]) => (
+      <SettingsScreen initialSection="saved-prompts" settings={settings} cachedBackends={cachedBackends}
+        desktopApi={{ factoryRouting }} onClose={() => undefined} />
+    );
+    const { rerender } = render(view([]));
+    const preview = await screen.findByRole("button", { name: "Dry run" });
+    expect(preview).toBeDisabled();
+    const catalog = {
+      kind: target.backend, label: "Codex", available: true,
+      launchpadOptions: { models: [{ id: target.model, label: "Fixture Mini" }] },
+    } as BackendSummary;
+    rerender(view([catalog]));
+    const picker = screen.getByRole("combobox", { name: "Caller's model" });
+    expect(picker).toHaveTextContent("Codex · Fixture Mini");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Selection" }), "One model");
+    expect(preview).toBeEnabled();
+    await act(async () => { fireEvent.click(preview); });
+    expect(factoryRouting).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "preview",
+      selection: { worker: { kind: "unassigned" }, model: { kind: "concrete", target } },
+    }));
+    rerender(view([{ ...catalog, available: false }]));
+    expect(preview).toBeDisabled();
+    expect(picker).not.toHaveTextContent("Fixture Mini");
   });
 
   it.each([
@@ -1344,7 +909,7 @@ describe("SettingsScreen", () => {
     expect(screen.getByText("1 discovered model")).toBeInTheDocument();
     expect(modelSettingsOptionNames("Model", "OpenAI default model")).toContain("GPT-5.6-Sol");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    expect(screen.queryByText("No provider has reported a model catalog yet."))
+    expect(screen.queryByText(/^No provider has reported a model catalog yet\./))
       .not.toBeInTheDocument();
     await waitFor(() => {
       expect(listBackends).toHaveBeenCalledWith({
@@ -1395,6 +960,55 @@ describe("SettingsScreen", () => {
       expect(screen.getByRole("button", { name: "Refresh all providers" }))
         .toBeDisabled();
     });
+  });
+
+  it("opens AI providers with the Providers list, Refresh and Set up an agent at its top", async () => {
+    const listBackends = vi.fn(async () => ({ fetchedAt: 1000, backends: [] }));
+    render(
+      <SettingsScreen
+        desktopApi={{ listBackends, ...createCatalogRefreshApi().api }}
+        initialSection="models"
+        settings={createSettingsState()}
+        onClose={() => undefined}
+      />,
+    );
+
+    const providers = await screen.findByRole("region", { name: "Providers" });
+    const head = screen.getByRole("heading", { level: 1, name: "AI providers" })
+      .closest(".settings-head");
+    expect(head).not.toBeNull();
+    // Only the section controls every Settings pane shares.
+    expect(
+      within(head as HTMLElement).queryAllByRole("button").map((button) => button.textContent),
+    ).toEqual(["Collapse all", "Expand all"]);
+
+    // The first card under the heading, above every defaults section.
+    const cards = Array.from(
+      head!.parentElement!.querySelectorAll(":scope > .settings-panel"),
+    );
+    expect(cards[0]).toBe(providers);
+
+    // Refresh, then the primary Set up an agent, before the first provider row.
+    const index = within(providers).getByLabelText("Provider index");
+    const actions = within(providers).getAllByRole("button")
+      .filter((button) => !index.contains(button))
+      .filter((button) => !button.closest(".settings-panel__header"));
+    expect(actions.map((button) => button.textContent)).toEqual([
+      "Refresh all providers",
+      "Set up an agent",
+    ]);
+    expect(actions[1]).toHaveClass("button--primary");
+    for (const action of actions) {
+      expect(
+        action.compareDocumentPosition(index) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(within(index).queryByRole("button", { name: /Set up an agent/ }))
+      .not.toBeInTheDocument();
+
+    fireEvent.click(actions[1]!);
+    expect(await screen.findByRole("dialog", { name: "Set up an agent" }))
+      .toBeInTheDocument();
   });
 
   it("runs the Models hub refresh in main and shows each provider's progress", async () => {
@@ -1469,7 +1083,7 @@ describe("SettingsScreen", () => {
       screen.queryByRole("button", { name: "Refresh all providers" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel refresh" }));
     await waitFor(() => {
       expect(catalog.cancelProviderCatalogRefresh).toHaveBeenCalledWith({
         runId: 1,
@@ -1538,7 +1152,7 @@ describe("SettingsScreen", () => {
     expect(
       await screen.findByText("Reading models and account"),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel refresh" })).toBeInTheDocument();
 
     // A snapshot older than the one on screen must not replace it.
     act(() => {
@@ -1663,8 +1277,10 @@ describe("SettingsScreen", () => {
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(within(nav).getByRole("button", { name: "Codex" }));
-    const refresh = await screen.findByRole("button", {
-      name: "Refresh Codex",
+    // Setup's one recheck of the runtime and its models.
+    const setup = await screen.findByRole("list", { name: "Codex setup steps" });
+    const refresh = within(setup.closest("section") ?? setup).getByRole("button", {
+      name: "Check again",
     });
     await waitFor(() => expect(listBackends).toHaveBeenCalled());
     expect(refreshCodexDiscovery).not.toHaveBeenCalled();
@@ -1707,7 +1323,10 @@ describe("SettingsScreen", () => {
         onClose={() => undefined}
       />,
     );
-    const refresh = await screen.findByRole("button", { name: "Refresh Codex" });
+    const setup = await screen.findByRole("list", { name: "Codex setup steps" });
+    const refresh = within(setup.closest("section") ?? setup).getByRole("button", {
+      name: "Check again",
+    });
     await waitFor(() => expect(refresh).toBeEnabled());
     listBackends.mockClear();
     fireEvent.click(refresh);
@@ -1818,6 +1437,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1827,6 +1447,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     const settings = createSettingsState();
@@ -1861,6 +1482,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1870,6 +1492,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     const settings = createSettingsState();
@@ -1903,6 +1526,7 @@ describe("SettingsScreen", () => {
         sidebarTextSize: "md",
         transcriptTextSize: "md",
         calmMotion: false,
+        fonts: { ...DESKTOP_APPEARANCE_FONTS_DEFAULT },
         resolvedTheme: "dark",
       },
       setTheme: vi.fn(),
@@ -1912,6 +1536,7 @@ describe("SettingsScreen", () => {
       setSidebarTextSize: vi.fn(),
       setTranscriptTextSize: vi.fn(),
       setCalmMotion: vi.fn(),
+      setFonts: vi.fn(),
       setAppearance: vi.fn(),
     };
     render(
@@ -2123,9 +1748,9 @@ describe("SettingsScreen", () => {
       ),
     ]);
     expect(categories).toEqual([
-      ["App", ["General", "Keyboard", "Updates", "Applications", "Profiles"]],
-      ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
-      ["Projects", ["Git", "Worktrees", "Environments"]],
+      ["App", ["General", "Keyboard", "Saved Prompts", "Updates", "Applications", "Network & Proxy", "Profiles"]],
+      ["Agents", ["AI Providers", "Plugins & MCPs", "Agent Presets", "Usage & Pricing"]],
+      ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
       ["Remote Access", ["Messaging", "Access Control", "Federation"]],
       ["Support", ["Experimental", "Troubleshooting", "About"]],
@@ -2414,7 +2039,7 @@ describe("SettingsScreen", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(within(sections).getByRole("button", { name: "General" }));
-    expect(screen.getByRole("heading", { name: "Pasted images" })).toBeInTheDocument();
+    expect(screen.getByText("Pasted images", { selector: ".settings-group-label" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "4096 patches" })).toHaveAttribute(
       "aria-checked",
       "true",
@@ -2525,14 +2150,15 @@ describe("SettingsScreen", () => {
         },
       });
     });
-    fireEvent.click(
-      getLabeledSwitch("Total thread spend"),
-    );
+    const threadSpend = getLabeledSwitch("Total thread spend");
+    expect(threadSpend).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("spinbutton", { name: "Total thread spend threshold" })).toBeDisabled();
+    fireEvent.click(threadSpend);
     await waitFor(() => {
       expect(settings.writeConfig).toHaveBeenCalledWith({
         general: {
           spendAlerts: {
-            threadSpendEnabled: false,
+            threadSpendEnabled: true,
           },
         },
       });
@@ -2594,7 +2220,8 @@ describe("SettingsScreen", () => {
     ).not.toBeDisabled();
 
     fireEvent.click(within(sections).getByRole("button", { name: "Experimental" }));
-    const tokenMiserSwitch = getLabeledSwitch("Make Token Miser available");
+    openSoonToBeRemoved();
+    const tokenMiserSwitch = getLabeledSwitch("Reduce tool output in managed Codex — Token Miser (Legacy)");
     expect(tokenMiserSwitch).toHaveAttribute("aria-checked", "false");
     fireEvent.click(tokenMiserSwitch);
     await waitFor(() => {
@@ -3043,7 +2670,7 @@ describe("SettingsScreen", () => {
             buildIdentity: { kind: "packaged" as const },
             copyright: "Copyright © 2026 PwrDrvr LLC.",
             homepage: "https://pwragent.ai",
-            documentationUrl: "https://docs.pwragent.ai",
+            documentationUrl: "https://pwragent.ai/docs/",
             electronVersion: "41.2.1",
             chromeVersion: "142.0.0.0",
             nodeVersion: "24.0.0",
@@ -3412,7 +3039,7 @@ describe("SettingsScreen", () => {
       <SettingsScreen initialSection="general" settings={settings} />,
     );
 
-    const section = screen.getByRole("region", { name: "Markdown rendering" });
+    const section = screen.getByRole("region", { name: "Rendering" });
     const incrementalSwitch = within(section).getByRole("switch", {
       name: "Incremental rendering",
     });
@@ -3453,29 +3080,29 @@ describe("SettingsScreen", () => {
     await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
 
-  it("offers Federation resource checkout tools as a default-off experiment and writes only its feature flag", async () => {
+  it("offers default-on resource checkout tools under Federation and saves an explicit opt-out", async () => {
+    const settings = createSettingsState();
+    const { unmount } = render(<SettingsScreen initialSection="federation" initialSubsection="resource-checkouts" settings={settings} />);
+    const toggle = screen.getByRole("switch", { name: "Enable resource checkout tools" });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ federation: { resourceCheckoutsEnabled: false } }));
+
+    unmount();
+    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    expect(screen.queryByRole("switch", { name: "Enable resource checkout tools" })).not.toBeInTheDocument();
+  });
+
+  it("offers Research for all local backends without a discovery toggle", async () => {
     const settings = createSettingsState();
     render(<SettingsScreen initialSection="experimental" settings={settings} />);
-    const toggle = screen.getByRole("switch", { name: "Enable resource checkout tools" });
-    expect(toggle).not.toBeChecked();
+    expect(screen.queryByRole("switch", { name: "Load PwrAgent tools on demand" })).not.toBeInTheDocument();
+    expect(screen.getByText("Works in Codex, Claude and ACP threads.")).toBeInTheDocument();
+    const toggle = screen.getByRole("switch", { name: "Enable research runs" });
+    expect(toggle).toBeEnabled();
     fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { resourceCheckoutsEnabled: true } }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
-
-  it("lets research be turned on without Codex Tool Discovery, which only Codex threads need", async () => {
-    for (const discovery of [true, false]) {
-      const snapshot = createSnapshot();
-      const settings = createSettingsState({ ...snapshot, experimental: { ...snapshot.experimental, codexToolDiscovery: { value: discovery, source: "config" } } });
-      const { unmount } = render(<SettingsScreen initialSection="experimental" settings={settings} />);
-      const toggle = screen.getByRole("switch", { name: "Enable research runs" });
-      expect(toggle).toBeEnabled();
-      expect(screen.getByText(discovery ? "Works in Codex, Claude and ACP threads." : "Works in Claude and ACP threads. Codex threads also need Codex Tool Discovery.")).toBeInTheDocument();
-      fireEvent.click(toggle);
-      await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
-      unmount();
-    }
-  });
-
 
   it("refreshes Archived Threads after leaving and reopening the tab", async () => {
     const listThreads = vi.fn(async () => ({ backend: "all" as const, fetchedAt: Date.now(), threads: [] as AppServerThreadSummary[] }));
@@ -3963,7 +3590,7 @@ describe("SettingsScreen", () => {
     );
 
     const workspacesGroup = (await screen.findByRole("heading", {
-      name: "Workspaces",
+      name: "Scratch",
     })).closest("section")!;
     expect(within(workspacesGroup).getByText("2")).toBeInTheDocument();
     expect(within(workspacesGroup).getByText("lions roar")).toBeInTheDocument();
@@ -5001,21 +4628,32 @@ describe("SettingsScreen", () => {
     expect(readTokenMiserUsage).toHaveBeenCalledTimes(1);
   });
 
-  it("offers tool discovery as an on-by-default experimental toggle with an opt-out", async () => {
-    const snapshot = createSnapshot();
-    const settings = createSettingsState(snapshot);
-    render(
-      <SettingsScreen
-        desktopApi={{} as unknown as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
-        initialSection="experimental"
-        settings={settings}
-        onClose={() => undefined}
-      />,
-    );
-    const toggle = screen.getByRole("switch", { name: "Load PwrAgent tools on demand" });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
+  it("offers the default-off file outline tool and writes its own setting", async () => {
+    const settings = createSettingsState(createSnapshot());
+    render(<SettingsScreen
+      desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined}
+    />);
+    const toggle = screen.getByRole("switch", { name: "Enable file outlines" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { codexToolDiscovery: false } }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      experimental: { fileOutlineEnabled: true },
+    }));
+  });
+
+  it("offers the default-off Codex MCP tool transport and writes its own setting", async () => {
+    const settings = createSettingsState(createSnapshot());
+    render(<SettingsScreen
+      desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined}
+    />);
+    const toggle = screen.getByRole("switch", { name: "Use MCP for PwrAgent tools" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      experimental: { codexAgentToolsMcp: true },
+    }));
   });
 
   it("offers default-off focused summaries inside Token Miser and saves the independent toggle", async () => {
@@ -5024,7 +4662,7 @@ describe("SettingsScreen", () => {
     const settings = createSettingsState(snapshot);
     const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={settings} onClose={() => undefined} />);
-    const toggle = screen.getByRole("switch", { name: "Focused summaries — Token Miser" });
+    const toggle = screen.getByRole("switch", { name: "Focused summaries — Token Miser (Legacy)" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(toggle).not.toBeDisabled();
     fireEvent.click(toggle);
@@ -5056,7 +4694,7 @@ describe("SettingsScreen", () => {
       onClose={() => undefined}
     />);
     const toggle = screen.getByRole("switch", {
-      name: "Review hidden polling loops — Token Miser",
+      name: "Review hidden polling loops — Token Miser (Legacy)",
     });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
@@ -5089,7 +4727,7 @@ describe("SettingsScreen", () => {
       onClose={() => undefined}
     />);
     const toggle = screen.getByRole("switch", {
-      name: "Capture diagnostic samples — Token Miser",
+      name: "Capture diagnostic samples — Token Miser (Legacy)",
     });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
@@ -5128,7 +4766,7 @@ describe("SettingsScreen", () => {
 
     // Capture is off, but saved files outlive the switch, so the folder shows.
     expect(screen.getByRole("switch", {
-      name: "Capture diagnostic samples — Token Miser",
+      name: "Capture diagnostic samples — Token Miser (Legacy)",
     })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText(directory)).toBeInTheDocument();
 
@@ -5142,6 +4780,274 @@ describe("SettingsScreen", () => {
     fireEvent.click(open);
     await waitFor(() => expect(openPath).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(folderLine).getByRole("status")).toBeEmptyDOMElement());
+  });
+
+  it("disables foreground capture when the owner cannot run it", () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: false };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const toggle = screen.getByRole("switch", { name: "Capture command output — Token Miser (v2)" });
+    expect(toggle).toBeDisabled();
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText("Needs macOS or Linux. This machine cannot capture command output.")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "Token Miser (v2)" }))
+      .getByRole("button", { name: /Token Miser \(v2\).*Unavailable/ })).toBeInTheDocument();
+  });
+
+  it("saves the gate and summarizer separately with stock Codex while managed Token Miser is off", async () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    const settings = createSettingsState(snapshot);
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined} />);
+    const section = screen.getByRole("region", { name: "Token Miser (v2)" });
+    const switches = within(section).getAllByRole("switch");
+    expect(switches).toHaveLength(2);
+    expect(switches[0]).toHaveAccessibleName("Capture command output — Token Miser (v2)");
+    expect(switches[1]).toHaveAccessibleName("Use on threads by default — Token Miser");
+    expect(switches[0]).toBeChecked();
+    // Legacy lives in its own card under Soon to be removed.
+    expect(within(section).queryByText("Reduce tool output in managed Codex")).not.toBeInTheDocument();
+    const gate = within(section).getByRole("combobox", { name: "Check each result with a decision model" });
+    const summarizer = within(section).getByRole("combobox", { name: "Summarize with a helper model" });
+    expect(gate).toHaveTextContent("Don’t check");
+    expect(summarizer).toHaveTextContent("Off");
+    expect(within(section).getByText(/No check runs/)).toBeInTheDocument();
+    expect(within(section).getByText(/every capture of 8 KB or more/)).toBeInTheDocument();
+    expect(within(section).queryByText(/Earlier you chose/)).not.toBeInTheDocument();
+
+    fireEvent.click(gate);
+    fireEvent.click(screen.getByRole("option", { name: /^OpenAI Decisions/ }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { tokenMiserGate: "openai" } }));
+    fireEvent.click(summarizer);
+    expect(screen.getAllByRole("option")).toHaveLength(3);
+    fireEvent.click(screen.getByRole("option", { name: /^Helper model, with overrides/ }));
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { tokenMiserSummarizer: "configured" } }));
+    // Each control writes only its own key.
+    expect(settings.writeConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it("summarizes only what the gate flags once a decision model is chosen", () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserGate = { value: "local", source: "config" };
+    snapshot.experimental.tokenMiserSummarizer = { value: "off", source: "config" };
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(section.getByRole("combobox", { name: "Check each result with a decision model" }))
+      .toHaveTextContent("Local decision model");
+    expect(section.getByText(/summarizes only the captures the decision model scores/)).toBeInTheDocument();
+    expect(section.queryByText(/every capture of 8 KB or more/)).not.toBeInTheDocument();
+  });
+
+  it("summarizes every thread type with the Helper model and shows no thread-type rows", async () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.models.helperModels = {
+      helpers: { token_miser_capture_claude: { backend: "claude", model: "claude-haiku-5-5" } },
+    };
+    const backends = [
+      { kind: "codex", label: "Codex", available: true, launchpadOptions: {
+        models: [{ id: "gpt-6-luna", label: "GPT-6-Luna" }],
+      } },
+    ] as unknown as BackendSummary[];
+    const settings = createSettingsState(snapshot);
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      cachedBackends={backends} initialSection="experimental" settings={settings} onClose={() => undefined} />);
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    const summarizer = section.getByRole("combobox", { name: "Summarize with a helper model" });
+    fireEvent.click(summarizer);
+    const helperOption = screen.getByRole("option", { name: "Helper model" });
+    expect(helperOption).toHaveTextContent("GPT-6-Luna on Codex, from AI Providers → Helpers, for every thread type.");
+    fireEvent.click(helperOption);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { tokenMiserSummarizer: "helper" } }));
+
+    snapshot.experimental.tokenMiserSummarizer = { value: "helper", source: "config" };
+    cleanup();
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      cachedBackends={backends} initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const after = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    // The saved Claude override is ignored, and kept for "with overrides".
+    expect(after.getByText(/for Codex, Claude, Antigravity and OpenCode threads/)).toHaveTextContent(
+      "Runs GPT-6-Luna on Codex for Codex, Claude, Antigravity and OpenCode threads, your Helper model from AI Providers → Helpers, low effort.",
+    );
+    expect(after.queryByRole("button", { name: /Summarizer for Claude threads/ })).not.toBeInTheDocument();
+    expect(after.queryByRole("button", { name: /Summarizer for OpenCode threads/ })).not.toBeInTheDocument();
+  });
+
+  it("shows what each thread type's summarizer runs and saves one row without touching the others", async () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserSummarizer = { value: "configured", source: "config" };
+    const helperModels = {
+      defaultModel: "gpt-5.5",
+      helpers: {
+        thread_titles: { model: "gpt-5.5", reasoningEffort: "high" },
+        token_miser_capture_claude: { backend: "claude" },
+        token_miser_capture_antigravity: { backend: "acp:grok", model: "grok-fast" },
+        helper_from_a_newer_build: { model: "kept" },
+      },
+    };
+    snapshot.models.helperModels = helperModels;
+    const backends = [
+      { kind: "codex", label: "Codex", available: true, launchpadOptions: {
+        reasoningEfforts: ["low", "medium", "high"],
+        models: [{ id: "gpt-5.5", label: "GPT-5.5" }],
+      } },
+      { kind: "claude", label: "Claude", available: true, launchpadOptions: {
+        models: [{ id: "claude-haiku-5-5", label: "Haiku 5.5" }],
+      } },
+      { kind: "acp:grok", label: "Grok", available: true, launchpadOptions: {
+        models: [{ id: "grok-fast", label: "Grok Fast" }],
+      } },
+    ] as unknown as BackendSummary[];
+    const settings = createSettingsState(snapshot);
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      cachedBackends={backends} initialSection="experimental" settings={settings} onClose={() => undefined} />);
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(section.getByRole("combobox", { name: "Summarize with a helper model" }))
+      .toHaveTextContent("Helper model, with overrides");
+    // Codex and OpenCode name no model, so both run the Helper model; Claude
+    // names a backend but no model, so it runs nothing yet.
+    const helperDefaultLines = section.getAllByText(/your Helper model from AI Providers → Helpers/);
+    expect(helperDefaultLines).toHaveLength(2);
+    for (const line of helperDefaultLines) {
+      expect(line).toHaveTextContent("Runs GPT-5.5 on Codex");
+    }
+    expect(section.getByText("OpenCode threads")).toBeInTheDocument();
+    expect(section.getByText(/Choose a model on Claude/)).toHaveTextContent(
+      "Choose a model on Claude, or choose Codex to use the Helper model. Until then Claude threads get the digest only.",
+    );
+    expect(section.getByText(/on Grok, low effort/)).toHaveTextContent("Runs Grok Fast on Grok, low effort.");
+
+    chooseModelSettingsOption("Model", /Haiku 5\.5/, "Summarizer for Claude threads");
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      models: {
+        helperModels: {
+          ...helperModels,
+          helpers: { ...helperModels.helpers, token_miser_capture_claude: { backend: "claude", model: "claude-haiku-5-5" } },
+        },
+      },
+    }));
+
+    chooseModelSettingsOption("Provider", /^Grok$/, "Summarizer for OpenCode threads");
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      models: {
+        helperModels: {
+          ...helperModels,
+          helpers: { ...helperModels.helpers, token_miser_capture_opencode: { backend: "acp:grok" } },
+        },
+      },
+    }));
+  });
+
+  it.each([
+    ["configured", "a Helper model for each thread type"],
+    ["codex", "the Codex Token Miser helper"],
+    ["decision", "your default decision model"],
+    ["openai", "OpenAI Decisions"],
+    ["jev", "TypeSafe Jev"],
+    ["local", "the local decision model"],
+  ] as const)("reports an earlier %s excerpt choice without selecting a gate or summarizer", (saved, label) => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserBoundedHelper = { value: saved, source: "config" };
+    // Every provider ready, so nothing but the new keys could select one.
+    snapshot.models.decisionModels = { model: "jev", local: { enabled: true } };
+    snapshot.models.decisionSecrets = {
+      localApiKey: { configured: true, source: "keychain", writable: true },
+      jevApiKey: { configured: true, source: "keychain", writable: true },
+    };
+    snapshot.models.openaiDecisions = { apiKey: { configured: true, source: "keychain", writable: true } };
+    const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(section().getByRole("combobox", { name: "Check each result with a decision model" }))
+      .toHaveTextContent("Don’t check");
+    expect(section().getByRole("combobox", { name: "Summarize with a helper model" })).toHaveTextContent("Off");
+    expect(section().getByText(/That no longer runs/)).toHaveTextContent(
+      `Earlier you chose ${label} to pick an excerpt. That no longer runs.`,
+    );
+    expect(section().queryByText(/API key stored/)).not.toBeInTheDocument();
+
+    // An explicit choice of either new setting retires the note.
+    snapshot.experimental.tokenMiserSummarizer = { value: "off", source: "config" };
+    view.rerender(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState({ ...snapshot })} onClose={() => undefined} />);
+    expect(section().queryByText(/That no longer runs/)).not.toBeInTheDocument();
+  });
+
+  it("says nothing is summarized while the chosen decision model is not ready", () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserGate = { value: "openai", source: "config" };
+    snapshot.experimental.tokenMiserSummarizer = { value: "configured", source: "config" };
+    snapshot.models.openaiDecisions = { apiKey: { configured: false, source: "unset", writable: true } };
+    const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(section().getByText("Nothing is summarized until the decision model above is ready.")).toBeInTheDocument();
+
+    snapshot.models.openaiDecisions = { apiKey: { configured: true, source: "keychain", writable: true } };
+    view.rerender(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState({ ...snapshot })} onClose={() => undefined} />);
+    expect(section().queryByText(/Nothing is summarized until/)).not.toBeInTheDocument();
+  });
+
+  it("names the decision provider, its model, readiness and cost without falling back to another", () => {
+    const snapshot = createSnapshot();
+    snapshot.runtime.tokenMiser = { boundedCommandsSupported: true };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserGate = { value: "openai", source: "config" };
+    // A ready Jev must not stand in for an OpenAI choice that has no key.
+    snapshot.models.decisionModels = { model: "jev" };
+    snapshot.models.decisionSecrets = {
+      localApiKey: { configured: false, source: "unset", writable: true },
+      jevApiKey: { configured: true, source: "keychain", writable: true },
+    };
+    snapshot.models.openaiDecisions = { apiKey: { configured: false, source: "unset", writable: true } };
+    const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(section().getByText(/needs an API key in AI Providers → OpenAI Decisions/)).toHaveTextContent(
+      "gpt-6-luna needs an API key in AI Providers → OpenAI Decisions. Until then the agent gets the digest only.",
+    );
+    expect(section().getByText(/Paid per call to your OpenAI API project/)).toHaveTextContent("$0.10 per");
+    expect(section().queryByText(/TypeSafe Jev\. API key stored/)).not.toBeInTheDocument();
+
+    snapshot.experimental.tokenMiserGate = { value: "local", source: "config" };
+    snapshot.models.decisionModels = { model: "jev", local: { enabled: false } };
+    view.rerender(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState({ ...snapshot })} onClose={() => undefined} />);
+    expect(section().getByText(/The local decision model is off/)).toBeInTheDocument();
+  });
+
+  it("keeps command capture available while managed Codex is unavailable", () => {
+    const snapshot = createSnapshot();
+    snapshot.experimental.tokenMiserEnabled = { value: true, source: "config" };
+    snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
+    snapshot.runtime.tokenMiser = {
+      boundedCommandsSupported: true,
+      activation: { observedAt: 1_800_000_000_000, state: "unavailable" },
+    };
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    const v2 = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(v2.getByRole("button", { name: /Token Miser \(v2\).*On/ })).toBeInTheDocument();
+    expect(v2.getByRole("switch", { name: "Capture command output — Token Miser (v2)" })).toBeChecked();
+    openSoonToBeRemoved();
+    const legacy = within(screen.getByRole("region", { name: "Token Miser (Legacy)" }));
+    expect(legacy.getByRole("button", { name: /Token Miser \(Legacy\).*Not running/ })).toBeInTheDocument();
+    expect(legacy.getByText("Codex could not load the gate")).toBeInTheDocument();
   });
 
   it("lets an available Token Miser experiment default threads on or off", async () => {
@@ -5167,7 +5073,7 @@ describe("SettingsScreen", () => {
 
     expect(screen.getByText("Opt-in")).toBeInTheDocument();
     const defaultSwitch = screen.getByRole("switch", {
-      name: "Enable on threads by default — Token Miser",
+      name: "Use on threads by default — Token Miser",
     });
     expect(defaultSwitch).toHaveAttribute("aria-checked", "false");
     expect(defaultSwitch).not.toBeDisabled();
@@ -5200,7 +5106,7 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    expect(screen.getByText("Waiting for idle")).toBeInTheDocument();
+    expect(screen.getAllByRole("status").map((status) => status.textContent)).toContain("Waiting for idle");
     expect(screen.queryByText("Default on")).not.toBeInTheDocument();
   });
 
@@ -5558,6 +5464,119 @@ describe("SettingsScreen", () => {
     expect(readManagedCodexTrackTags).not.toHaveBeenCalled();
   });
 
+  it("shows a failed OpenAI Codex update and retries it as an install", async () => {
+    // The daily check reports on `openai-codex`; Settings followed only
+    // `codex`, so a checksum failure or an offline backoff never showed.
+    const snapshot = createSnapshot();
+    const settings = createSettingsState(snapshot);
+    const handlers = new Set<(event: ManagedRuntimeProgress) => void>();
+    const refreshCodexDiscovery = vi.fn(async () => ({ snapshot }));
+    const listBackends = vi.fn(async () => ({ fetchedAt: Date.now(), backends: [] }));
+    render(
+      <SettingsScreen
+        desktopApi={{
+          listBackends,
+          refreshCodexDiscovery,
+          readManagedRuntimeProgress: async () => [{
+            runtime: "openai-codex",
+            phase: "failed",
+            failedPhase: "verifying",
+            error: "SHA-256 mismatch for codex-package-aarch64-apple-darwin",
+            fallbackTag: "0.159.0",
+            updatedAt: Date.now(),
+          }],
+          onManagedRuntimeProgress: (handler: (event: ManagedRuntimeProgress) => void) => {
+            handlers.add(handler);
+            return () => { handlers.delete(handler); };
+          },
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={settings}
+        onClose={() => undefined}
+      />,
+    );
+
+    const strip = await screen.findByTestId("managed-progress-openai-codex");
+    expect(strip).toHaveTextContent("Could not check for updates");
+    expect(strip).toHaveTextContent("SHA-256 mismatch");
+    expect(screen.getByText("OpenAI Codex")).toBeInTheDocument();
+    expect(refreshCodexDiscovery).not.toHaveBeenCalled();
+
+    fireEvent.click(within(strip).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(refreshCodexDiscovery).toHaveBeenCalledExactlyOnceWith({
+      discoveryIntent: "settings-user-action",
+      installOpenAiCodex: true,
+    }));
+    await waitFor(() => expect(settings.refresh).toHaveBeenCalled());
+
+    // The retry's own progress replaces the failure, and PwrAgent's build
+    // reports elsewhere.
+    act(() => {
+      for (const handler of handlers) {
+        handler({ runtime: "codex", phase: "failed", error: "pwrdrvr/codex failed", updatedAt: Date.now() });
+        handler({
+          runtime: "openai-codex", phase: "downloading", tag: "0.160.0",
+          receivedBytes: 40, totalBytes: 100, updatedAt: Date.now(),
+        });
+      }
+    });
+    const live = screen.getByTestId("managed-progress-openai-codex");
+    expect(within(live).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "40");
+    expect(live).not.toHaveTextContent("pwrdrvr/codex failed");
+  });
+
+  it("names an OpenAI Codex failure once when its retry fails again", async () => {
+    const snapshot = createSnapshot();
+    const refreshCodexDiscovery = vi.fn(async () => {
+      throw new Error("Error invoking remote method 'settings:refreshCodexDiscovery': Error: PwrAgent couldn't install Codex.");
+    });
+    render(
+      <SettingsScreen
+        desktopApi={{
+          listBackends: vi.fn(async () => ({ fetchedAt: Date.now(), backends: [] })),
+          refreshCodexDiscovery,
+          readManagedRuntimeProgress: async () => [{
+            runtime: "openai-codex", phase: "failed", failedPhase: "checking",
+            error: "registry.npmjs.org is unreachable", updatedAt: Date.now(),
+          }],
+          onManagedRuntimeProgress: () => () => undefined,
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={createSettingsState(snapshot)}
+        onClose={() => undefined}
+      />,
+    );
+    const strip = await screen.findByTestId("managed-progress-openai-codex");
+    fireEvent.click(within(strip).getByRole("button", { name: "Try again" }));
+    // The retained strip still names the last failure; the request's own
+    // reason is not shown twice.
+    await waitFor(() => expect(refreshCodexDiscovery).toHaveBeenCalledOnce());
+    expect(screen.queryByText("PwrAgent couldn't install Codex.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("managed-progress-openai-codex")).toHaveTextContent("registry.npmjs.org is unreachable");
+  });
+
+  it("shows no OpenAI Codex row while nothing is installing", async () => {
+    const readManagedRuntimeProgress = vi.fn(async () => []);
+    render(
+      <SettingsScreen
+        desktopApi={{
+          readManagedRuntimeProgress,
+          onManagedRuntimeProgress: () => () => undefined,
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={createSettingsState()}
+        onClose={() => undefined}
+      />,
+    );
+    await waitFor(() => expect(readManagedRuntimeProgress).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByText("OpenAI Codex")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("managed-progress-openai-codex")).not.toBeInTheDocument();
+  });
+
   it("rediscovers Codex models after installing a newer managed build", async () => {
     const snapshot = createSnapshot();
     snapshot.models.codex.managedBuilds = { value: true, source: "config" };
@@ -5655,7 +5674,7 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    expect(screen.getByText("Waiting for idle")).toBeInTheDocument();
+    expect(screen.getAllByRole("status").map((status) => status.textContent)).toContain("Waiting for idle");
     expect(screen.queryByText("Codex could not load the gate")).not.toBeInTheDocument();
   });
 
@@ -5676,12 +5695,15 @@ describe("SettingsScreen", () => {
       />,
     );
 
+    openSoonToBeRemoved();
     const availabilitySwitch = screen.getByRole("switch", {
-      name: "Make Token Miser available",
+      name: "Reduce tool output in managed Codex — Token Miser (Legacy)",
     });
     fireEvent.click(availabilitySwitch);
 
-    expect(screen.getByText("Installing")).toBeInTheDocument();
+    // Announced through a status region, not only the card's chip.
+    expect(within(screen.getByRole("region", { name: "Token Miser (Legacy)" })).getAllByRole("status")
+      .map((status) => status.textContent)).toContain("Installing");
     expect(availabilitySwitch).toHaveAttribute("aria-checked", "true");
     expect(availabilitySwitch).toBeDisabled();
     finishWrite?.();
@@ -6376,7 +6398,7 @@ describe("SettingsScreen", () => {
     );
 
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
-    const warning = within(panel).queryByText(/Git LFS is not installed outside PwrAgent/);
+    const warning = within(panel).queryByText(/PwrAgent found no git-lfs on your own PATH/);
     if (installedLfs) {
       expect(warning).toBeNull();
       return;
@@ -6422,10 +6444,10 @@ describe("SettingsScreen", () => {
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
     expect(within(panel).getByText("Available")).toBeInTheDocument();
     expect(within(panel).getByText("bundled")).toBeInTheDocument();
-    // The LFS line is the same mono fact line as Path and Version, not a
-    // bare span in the body font.
+    // The LFS line is a fact beside Path and Version, not a bare span in the
+    // body font.
     const lfsLine = within(panel).getByText("Git LFS:");
-    expect(lfsLine).toHaveClass("settings-pathrow__path");
+    expect(lfsLine.parentElement).toHaveClass("settings-field__facts");
     expect(within(lfsLine).getByText("3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("2.53.0 · LFS 3.7.1")).toBeInTheDocument();
     expect(within(panel).getByText("In use")).toBeInTheDocument();
@@ -7170,6 +7192,7 @@ describe("SettingsScreen", () => {
 
     expect(screen.getAllByText(/Required before going online/)).toHaveLength(2);
     expect(screen.getByText(/go online in Lark Developer/)).toBeInTheDocument();
+    expect(screen.getByText(/Before selecting Webhook, set a Verification Token or Encryption Key/)).toBeInTheDocument();
     expect(screen.getByText(/Feishu is China only/)).toBeInTheDocument();
     expect(screen.getByLabelText("Tenant URL")).toHaveValue("");
     expect(screen.getByText(/Leave blank to use/)).toBeInTheDocument();
@@ -9458,7 +9481,9 @@ describe("SettingsScreen", () => {
     const createDialog = await screen.findByRole("dialog", {
       name: "Add PwrAgent profile",
     });
-    expect(createDialog).not.toHaveClass("settings-confirm-dialog--danger");
+    expect(
+      within(createDialog).getByRole("button", { name: "Add profile" }),
+    ).not.toHaveClass("button--danger");
     fireEvent.change(
       within(createDialog).getByRole("textbox", {
         name: "PwrAgent profile name",
@@ -9511,7 +9536,9 @@ describe("SettingsScreen", () => {
 
     fireEvent.click(within(scratchRow).getByRole("button", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog", { name: "Delete profile?" });
-    expect(dialog).toHaveClass("settings-confirm-dialog--danger");
+    expect(
+      within(dialog).getByRole("button", { name: "Move profile to Trash" }),
+    ).toHaveClass("button--danger");
     expect(dialog).toHaveTextContent("Move scratch to Trash.");
     expect(dialog).toHaveTextContent("Close any other PwrAgent windows using this profile first.");
     expect(dialog).toHaveTextContent("Codex auth homes are not deleted.");
@@ -9605,12 +9632,14 @@ describe("SettingsScreen", () => {
   describe("Profiles menu order and visibility", () => {
     const profile = (
       name: string,
-      options: { active?: boolean; showInMenu?: boolean } = {},
+      options: { active?: boolean; showInMenu?: boolean; lastUsed?: string } = {},
     ) => ({
       name,
       displayName: name,
       active: options.active ?? false,
       default: false,
+      lastUsed:
+        "lastUsed" in options ? options.lastUsed : new Date().toISOString(),
       profileDir: `/home/example/.pwragent/profiles/${name}`,
       showInMenu: options.showInMenu ?? true,
       canDelete: !options.active,
@@ -9690,6 +9719,33 @@ describe("SettingsScreen", () => {
       expect(
         screen.getByRole("switch", { name: "Show scratch in the Profiles menu" }),
       ).toHaveAttribute("aria-checked", "false");
+    });
+
+    it("omits menu shortcuts on stale profiles not opened within 14 days", () => {
+      const staleIso = new Date(
+        Date.now() - 21 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      renderProfiles({
+        profiles: [
+          profile("dev", { active: true, lastUsed: staleIso }),
+          profile("old", { lastUsed: staleIso }),
+          profile("work"),
+        ],
+      });
+
+      expect(
+        within(card("dev")).getByRole("img", {
+          name: "Profiles menu shortcut Ctrl+1",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(card("old")).queryByRole("img", { name: /shortcut/ }),
+      ).toBeNull();
+      expect(
+        within(card("work")).getByRole("img", {
+          name: "Profiles menu shortcut Ctrl+2",
+        }),
+      ).toBeInTheDocument();
     });
 
     it("switches a profile out of the Profiles menu", async () => {
@@ -9888,7 +9944,7 @@ describe("SettingsScreen", () => {
         applicationVersion: "1.0.0-alpha.8",
         copyright: "Copyright © 2026 PwrDrvr LLC.",
         homepage: "https://pwragent.ai",
-        documentationUrl: "https://docs.pwragent.ai",
+        documentationUrl: "https://pwragent.ai/docs/",
         electronVersion: "41.2.1",
         chromeVersion: "142.0.0.0",
         nodeVersion: "24.0.0",
@@ -9909,7 +9965,7 @@ describe("SettingsScreen", () => {
 
     expect(await screen.findByText("PwrAgent is licensed under MIT.")).toBeInTheDocument();
     expect(screen.getByText("https://pwragent.ai")).toBeInTheDocument();
-    expect(screen.getByText("https://docs.pwragent.ai")).toBeInTheDocument();
+    expect(screen.getByText("https://pwragent.ai/docs/")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Open changelog" }));
     expect(openChangelogWindow).toHaveBeenCalledOnce();
@@ -9940,7 +9996,7 @@ describe("SettingsScreen", () => {
         applicationVersion: "1.0.6",
         copyright: "Copyright © 2026 PwrDrvr LLC.",
         homepage: "https://pwragent.ai",
-        documentationUrl: "https://docs.pwragent.ai",
+        documentationUrl: "https://pwragent.ai/docs/",
         electronVersion: "41.2.1",
         chromeVersion: "142.0.0.0",
         nodeVersion: "24.0.0",
@@ -10281,16 +10337,19 @@ describe("SettingsScreen", () => {
       "← Exit Settings",
       "General",
       "Keyboard",
+      "Saved Prompts",
       "Updates",
       "Applications",
+      "Network & Proxy",
       "Profiles",
       "AI Providers",
-      "Plugins",
+      "Plugins & MCPs",
       "Agent Presets",
       "Usage & Pricing",
       "Git",
       "Worktrees",
       "Environments",
+      "Factory",
       "Thread Management",
       "Archived Threads",
       "Messaging",
@@ -10309,7 +10368,7 @@ describe("SettingsScreen", () => {
     ).map((button) => button.getAttribute("aria-label"));
     expect(caretLabels).toEqual([
       "Expand AI Providers",
-      "Expand Plugins",
+      "Expand Plugins & MCPs",
       "Expand Git",
       "Expand Messaging",
       "Expand Federation",
@@ -10320,7 +10379,7 @@ describe("SettingsScreen", () => {
       within(nav).queryByRole("button", { name: "MCP Gateway" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     expect(
       within(nav).getByRole("button", { name: "MCP Gateway" }),
@@ -10402,7 +10461,7 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     const sublist = document.getElementById("settings-nav-sublist-plugins")!;
     expect(
@@ -10442,9 +10501,9 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
-    fireEvent.click(within(nav).getByRole("button", { name: "Plugins" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Plugins & MCPs" }));
 
     // The pane opens at the gateway section, so that child holds the marker
     // -- the contract Plugins has always had, with two children now.
@@ -10452,7 +10511,7 @@ describe("SettingsScreen", () => {
       within(nav).getByRole("button", { name: "MCP Gateway" }),
     ).toHaveAttribute("aria-current", "page");
     expect(
-      within(nav).getByRole("button", { name: "Plugins" }),
+      within(nav).getByRole("button", { name: "Plugins & MCPs" }),
     ).not.toHaveAttribute("aria-current");
   });
 
@@ -10474,7 +10533,7 @@ describe("SettingsScreen", () => {
     render(<SettingsScreen settings={settings} onClose={() => undefined} />);
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
 
     expect(
@@ -10532,31 +10591,27 @@ describe("SettingsScreen", () => {
         (label) => label.textContent,
       ),
     ).toEqual([
+      "Pairing",
+      "PwrAgent Connect",
+      "Tailscale",
       "Configuration",
       "Capabilities",
+      "Resource checkouts",
       "Encryption",
-      "Invites",
       "Connection",
       "Instances",
+      "Outpost Proxies",
       "Activity",
-      "Tailscale",
-      "Cloudflare Access",
     ]);
 
-    fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
-    );
-    // Every child's `sub` must name a section the pane actually renders; a
-    // mismatch would route without moving, which reads as a dead link.
+    fireEvent.click(within(nav).getByRole("button", { name: "PwrAgent Connect" }));
     expect(document.activeElement).toBe(
-      document.querySelector(
-        '[aria-controls="settings-section-federation-cloudflare-body"]',
-      ),
+      document.querySelector('[aria-controls="settings-section-federation-connect-body"]'),
     );
     expect(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     ).toHaveAttribute("aria-current", "page");
-    for (const sub of ["configuration", "encryption", "invites", "connection", "instances", "activity", "tailscale"]) {
+    for (const sub of ["pairing", "configuration", "encryption", "connection", "instances", "activity", "tailscale"]) {
       expect(
         document.querySelector(`[aria-controls="settings-section-federation-${sub}-body"]`),
       ).not.toBeNull();
@@ -10590,7 +10645,7 @@ describe("SettingsScreen", () => {
     });
 
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
     expect(writes).toEqual([]);
 
@@ -10604,6 +10659,61 @@ describe("SettingsScreen", () => {
     expect(writes).toEqual([0, 0]);
   });
 
+  it.each([
+    ["disabled", "Enter a pairing code", "Connect to another computer"],
+    ["client", "Enter a pairing code", "Connect to another computer"],
+    ["gateway", "Show a pairing code", "Pair a computer"],
+  ] as const)("opens the guided pairing dialog from Tailscale in %s mode without changing settings", async (mode, actionName, dialogTitle) => {
+    const snapshot = createSnapshot();
+    snapshot.federation.mode = { value: mode, source: "config" };
+    snapshot.federation.listenHost = { value: "0.0.0.0", source: "config" };
+    const settings = createSettingsState(snapshot);
+    const importFederationInvite = vi.fn();
+    const generateFederationInvite = vi.fn();
+    render(
+      <SettingsScreen
+        initialSection="federation"
+        initialSubsection="tailscale"
+        settings={settings}
+        desktopApi={{
+          importFederationInvite,
+          generateFederationInvite,
+          readFederationPairing: async () => ({ session: null }),
+          listFederationPairCandidates: async () => ({
+            candidates: [],
+            offlineCount: 0,
+            unavailable: { deviceState: "not-installed" },
+          }),
+          readFederationTailscaleStatus: async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              deviceState: "running",
+              platform: "darwin",
+              tailnetIPv4: "100.64.0.9",
+              serveConfigured: false,
+              funnelConfigured: false,
+              serve: { state: "off", funnel: false },
+            },
+          }),
+        }}
+      />,
+    );
+    const tailscaleSection = document.querySelector<HTMLElement>(
+      ".tailscale-setup-panel",
+    )!;
+    const action = await within(tailscaleSection).findByRole("button", {
+      name: actionName,
+    });
+    fireEvent.click(action);
+    expect(
+      await screen.findByRole("dialog", { name: dialogTitle }),
+    ).toBeInTheDocument();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
+    expect(importFederationInvite).not.toHaveBeenCalled();
+    expect(generateFederationInvite).not.toHaveBeenCalled();
+  });
+
   it("jumps to a Federation section again after visiting the pane's label", () => {
     render(
       <SettingsScreen
@@ -10615,21 +10725,21 @@ describe("SettingsScreen", () => {
     fireEvent.click(
       within(nav).getByRole("button", { name: "Expand Federation" }),
     );
-    const cloudflareHeader = () =>
+    const connectHeader = () =>
       document.querySelector(
-        '[aria-controls="settings-section-federation-cloudflare-body"]',
+        '[aria-controls="settings-section-federation-connect-body"]',
       );
 
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
-    expect(document.activeElement).toBe(cloudflareHeader());
+    expect(document.activeElement).toBe(connectHeader());
     fireEvent.click(within(nav).getByRole("button", { name: "Federation" }));
     (document.activeElement as HTMLElement | null)?.blur();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Cloudflare Access" }),
+      within(nav).getByRole("button", { name: "PwrAgent Connect" }),
     );
-    expect(document.activeElement).toBe(cloudflareHeader());
+    expect(document.activeElement).toBe(connectHeader());
   });
 
   it("lands on the Routes section again after visiting a platform", () => {
@@ -10879,6 +10989,8 @@ describe("SettingsScreen", () => {
       "TypeSafe Jev",
       "OpenAI Decisions",
       "Audio transcription",
+      "Embeddings",
+      "API Keys",
     ]);
     const geminiButton = within(nav).getByRole("button", {
       name: /Gemini CLI/,
@@ -10889,6 +11001,37 @@ describe("SettingsScreen", () => {
     expect(
       geminiButton.querySelector(".settings-nav__subdot--off"),
     ).not.toBeNull();
+  });
+
+  it("asks the local decision server before showing its nav row green", async () => {
+    let answer: DecisionModelListing = { ok: false, detail: "Nothing answered.", unreachable: true };
+    const listDecisionModels = vi.fn(async () => answer);
+    const view = (settings: ReturnType<typeof createSettingsState>) => (
+      <SettingsScreen
+        initialSection="models"
+        desktopApi={{ listDecisionModels }}
+        settings={settings}
+        onClose={() => undefined}
+      />
+    );
+    const result = render(view(createSettingsState()));
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    const localRow = () => within(nav).getByRole("button", { name: /Local decision model/ });
+    await waitFor(() => {
+      expect(localRow().querySelector(".settings-nav__subchip")?.textContent).toBe("offline");
+    });
+    expect(localRow().querySelector(".settings-nav__subdot--ok")).toBeNull();
+    expect(listDecisionModels).toHaveBeenCalledWith({ provider: "local" });
+
+    // A server started at a new address answers, and the row turns green.
+    answer = { ok: true, models: [{ id: "clef-flash" }] };
+    const moved = createSnapshot();
+    moved.models.decisionModels = { local: { endpoint: "http://127.0.0.1:9000" } };
+    result.rerender(view(createSettingsState(moved)));
+    await waitFor(() => {
+      expect(localRow().querySelector(".settings-nav__subdot--ok")).not.toBeNull();
+    });
+    expect(localRow().querySelector(".settings-nav__subchip")).toBeNull();
   });
 
   it("lists every AI provider in the nav under the same kind headings as the AI Providers page", () => {
@@ -10943,6 +11086,7 @@ describe("SettingsScreen", () => {
       "Harnesses",
       "On this computer",
       "Direct API",
+      "Credentials",
     ]);
 
     // A provider that needs a key says so without colour.
@@ -10953,7 +11097,9 @@ describe("SettingsScreen", () => {
     const local = within(nav).getByRole("button", {
       name: /Local decision model/,
     });
-    expect(local.querySelector(".settings-nav__subdot--ok")).not.toBeNull();
+    // Valid settings alone do not make it green: no server has answered,
+    // and this build cannot ask, so the row claims nothing.
+    expect(local.querySelector(".settings-nav__subdot--ok")).toBeNull();
     expect(local.querySelector(".settings-nav__subchip")).toBeNull();
 
     // A kind row opens that provider's screen, as its Configure row does.
@@ -11018,6 +11164,24 @@ describe("SettingsScreen", () => {
     expect(local.querySelector(".settings-nav__subdot--bad")).not.toBeNull();
     expect(local.querySelector(".settings-nav__subchip")?.textContent)
       .toBe("invalid");
+  });
+
+  it("shows a failed PwrAgent Codex download in the nav, as Setup does", async () => {
+    // The nav read Codex without the download's progress, so it stayed a
+    // grey Not found while the Codex screen said Install failed.
+    const snapshot = createSnapshot();
+    snapshot.models.codex.discovery = { candidates: [] };
+    const readManagedRuntimeProgress = vi.fn(async () => [
+      { runtime: "codex", phase: "failed", error: "download failed" },
+    ]);
+    render(
+      <SettingsScreen initialSection="general" settings={createSettingsState(snapshot)}
+        desktopApi={{ readManagedRuntimeProgress } as unknown as DesktopApi} />,
+    );
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    fireEvent.click(within(nav).getByRole("button", { name: /Expand AI Providers/ }));
+    const codexButton = await within(nav).findByRole("button", { name: /^Codex.*install failed/ });
+    expect(codexButton.querySelector(".settings-nav__subdot--warn")).not.toBeNull();
   });
 
   it("updates Claude's nav status from cached installation and authentication without probing", () => {
@@ -11234,12 +11398,14 @@ describe("SettingsScreen", () => {
         listMcpConnections: vi.fn(async () => ({ connections })),
         listCodexMcpServers: vi.fn(async () => ({ codexHome: "/fixture", detail: "toolsAndAuthOnly" as const, servers: [] })),
       }} initialSection="plugins" settings={createSettingsState()} onClose={() => undefined} />);
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByPlaceholderText("https://mcp.example.com/mcp"), { target: { value: connection.serverUrl } });
-    fireEvent.change(screen.getByPlaceholderText("Datadog"), { target: { value: "Native app" } });
-    fireEvent.change(screen.getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add connection" }));
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: connection.serverUrl } });
+    fireEvent.blur(server);
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Native app" } });
+    fireEvent.change(within(form).getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
+    expect(await within(form).findByText(/Wants a session token/)).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => expect(createMcpConnection).toHaveBeenCalledWith({ displayName: "Native app", serverUrl: connection.serverUrl, ipcBearerToken: "approved-session-ticket" }));
     expect(probeMcpConnection).toHaveBeenCalledWith({ serverUrl: connection.serverUrl });
     expect(authorizeMcpConnection).not.toHaveBeenCalled();
@@ -11302,27 +11468,19 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("Name"), {
-      target: { value: "Datadog" },
-    });
-    fireEvent.change(screen.getByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    fireEvent.change(within(form).getByLabelText("Server"), {
       target: { value: "https://mcp.example.com/mcp" },
     });
-    // Nothing is written until the endpoint has been checked: the button is a
-    // check first and a commit second, so a typo or a stdio command line
-    // cannot leave a saved row behind.
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    // No Check step: the forward action is there at once, and pressed before
+    // the probe answers it waits for it. Nothing is written until the probe
+    // says the address is a server PwrAgent can add.
+    fireEvent.click(within(form).getByRole("button", { name: "Add & sign in" }));
     await waitFor(() => {
       expect(probeMcpConnection).toHaveBeenCalledWith({
         serverUrl: "https://mcp.example.com/mcp",
       });
     });
-    expect(createMcpConnection).not.toHaveBeenCalled();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Add and authorize" }),
-    );
 
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
@@ -11342,8 +11500,9 @@ describe("SettingsScreen", () => {
     await waitFor(() => {
       expect(within(row!).queryByRole("status")).not.toBeInTheDocument();
     });
-    // "Adding Datadog..." was the form's to say, and the form is done.
-    expect(screen.queryByText("Adding Datadog...")).not.toBeInTheDocument();
+    // One probe for one address, and the card folded back to its front door.
+    expect(probeMcpConnection).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument();
   });
 
   it("refuses to save a command as a URL, and turns it into a local command", async () => {
@@ -11351,7 +11510,7 @@ describe("SettingsScreen", () => {
       ok: false as const,
       problem: "looks_like_stdio" as const,
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     }));
     const createMcpConnection = vi.fn(async () => ({
       connection: localCommandConnection(),
@@ -11383,22 +11542,17 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, {
       target: { value: "npx -y @modelcontextprotocol/server-filesystem '/home/example/My Projects'" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    fireEvent.blur(server);
 
-    expect(
-      await screen.findByText(/That looks like a command, not a URL/),
-    ).toBeInTheDocument();
-    // The record was never written, so there is no dead row to remove.
+    // Read as a command where it was typed: no probe, no record written.
+    expect(await within(form).findByText("Read from your paste.")).toBeInTheDocument();
+    expect(probeMcpConnection).not.toHaveBeenCalled();
     expect(createMcpConnection).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole("button", { name: "Add and authorize" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Use as local command" }));
     // Split once, for the operator to check: quotes kept one argument whole.
     expect(screen.getByRole("radio", { name: /Local command/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByLabelText(/^Command line/)).toHaveValue(
@@ -11406,7 +11560,7 @@ describe("SettingsScreen", () => {
     );
     // The split is on screen, one chip per word, before anything runs.
     expect(screen.getByText("/home/example/My Projects", { selector: "code" })).toBeInTheDocument();
-    expect(screen.getByText(/this computer, as you/)).toBeInTheDocument();
+    expect(screen.getByText("Runs on this computer as you.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Test" }));
     expect(
@@ -11420,10 +11574,10 @@ describe("SettingsScreen", () => {
       },
     });
     expect(screen.getByText("/opt/fixture/bin/npx")).toBeInTheDocument();
-    // The server's own name filled the empty Name field.
-    expect(screen.getByPlaceholderText("Project files")).toHaveValue("Project files");
+    // The server's own name replaced the one guessed from the command.
+    expect(within(form).getByLabelText("Name")).toHaveValue("Project files");
 
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
         displayName: "Project files",
@@ -11589,9 +11743,12 @@ describe("SettingsScreen", () => {
       ),
     ).toBeInTheDocument();
     // Nothing to sign in to, and nothing to disconnect from.
+    // Edit waits in the drawer of a working row; open it so the absences
+    // below cover the drawer too.
+    fireEvent.click(row.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     expect(within(row).queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
-    expect(within(row).getByRole("switch", { name: "Offer Project files to threads" })).toBeInTheDocument();
+    expect(within(row).getByRole("switch", { name: "Enable Project files" })).toBeInTheDocument();
 
     fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const dialog = screen.getByRole("dialog", { name: "Edit connection" });
@@ -12118,6 +12275,25 @@ describe("SettingsScreen", () => {
     });
   });
 
+  it("keeps the workflow entry available while Auto-fix is off and explains legacy limits separately", () => {
+    const onOpenWorkflows = vi.fn();
+    const settings = createSettingsState(createSnapshot({
+      git: {
+        ...createSnapshot().git,
+        prAutoDispatchAllowed: { value: false, source: "config" },
+        mergeConflictWorkflow: { ...DEFAULT_MERGE_CONFLICT_WORKFLOW, enabled: true },
+      },
+    }));
+    render(<SettingsScreen initialSection="git" settings={settings} onClose={() => undefined}
+      onOpenWorkflows={onOpenWorkflows} />);
+    expect(screen.getByText(/No workflow or repair turn starts/)).toBeInTheDocument();
+    expect(screen.getByText(/Choose templates for merge conflicts/)).toBeInTheDocument();
+    expect(screen.getByText(/legacy Git setting no longer starts rebases/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open workflows" }));
+    expect(onOpenWorkflows).toHaveBeenCalledOnce();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+
   it("configures GitHub Auto-fix PR and gates it on background PR status", async () => {
     const settings = createSettingsState();
     render(
@@ -12480,7 +12656,7 @@ describe("SettingsScreen", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("switch", { name: "Offer Datadog to threads" }),
+      await screen.findByRole("switch", { name: "Enable Datadog" }),
     );
     await waitFor(() => {
       expect(setMcpConnectionEnabled).toHaveBeenCalledWith({
@@ -12545,6 +12721,44 @@ describe("SettingsScreen unsaved changes", () => {
     fireEvent.click(within(nav).getByRole("button", { name: "Federation" }));
     expect(await screen.findByLabelText("Instance name")).toHaveValue("");
     expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+
+  it("drops the question about leaving when a newer request stays on the page", async () => {
+    // The ⌘K palette opens over the prompt. A first result on another page
+    // asked about the Federation edits; a second, on Federation itself,
+    // leaves nothing behind. Answering the prompt afterwards must not carry
+    // the operator to the first result's page.
+    const settings = createSettingsState();
+    const view = (props: Partial<Parameters<typeof SettingsScreen>[0]>) => (
+      <SettingsScreen settings={settings} onClose={() => undefined} {...props} />
+    );
+    const { rerender } = render(view({}));
+    await openFederation();
+
+    rerender(view({
+      initialSection: "general",
+      openRequest: {
+        id: 1,
+        reveal: {
+          kind: "field",
+          label: "Confirm quit when threads or terminals are active",
+          sectionSlug: "quit-confirmation",
+        },
+      },
+    }));
+    await screen.findByRole("alertdialog", { name: "Save changes to Federation?" });
+
+    rerender(view({
+      initialSection: "federation",
+      openRequest: {
+        id: 2,
+        reveal: { kind: "field", label: "Instance name", sectionSlug: "configuration" },
+      },
+    }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    const field = screen.getByLabelText("Instance name");
+    expect(field).toHaveValue("Studio Mac");
+    await waitFor(() => expect(field).toHaveFocus());
   });
 
   it("saves on the way out, and stays put when the save fails", async () => {
@@ -12867,5 +13081,348 @@ describe("Settings → Messaging safety gate", () => {
       within(reopened).getByRole("button", { name: "Continue with messaging →" }),
     );
     expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe("SettingsScreen search", () => {
+  const QUIT = "Confirm quit when threads or terminals are active";
+
+  function searchField() {
+    return screen.getByRole("combobox", { name: "Search settings" });
+  }
+
+  function typeSearch(query: string) {
+    fireEvent.change(searchField(), { target: { value: query } });
+  }
+
+  function options() {
+    return within(screen.getByRole("listbox", { name: "Settings search results" })).getAllByRole("option");
+  }
+
+  it("lists matching settings with where each lives, in place of the section list", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    const sections = document.querySelector(".settings-nav__sections")!;
+    expect(sections).not.toHaveAttribute("hidden");
+    expect(searchField()).toHaveAttribute("aria-expanded", "false");
+
+    // "quit warning" is a keyword; neither word is in the label together.
+    typeSearch("quit warning");
+    expect(sections).toHaveAttribute("hidden");
+    expect(searchField()).toHaveAttribute("aria-expanded", "true");
+    const first = options()[0]!;
+    expect(first).toHaveTextContent(QUIT);
+    expect(first).toHaveTextContent("General › App");
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first.id);
+    expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
+  });
+
+  it("finds the Providers list's actions by their names and former catalog labels", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    for (const query of ["discovered models", "model catalog", "refresh all providers", "set up an agent"]) {
+      typeSearch(query);
+      expect(options()[0]).toHaveTextContent("Providers");
+      expect(options()[0]).toHaveTextContent("AI Providers");
+    }
+    fireEvent.click(options()[0]!);
+    const providers = screen.getByRole("region", { name: "Providers" });
+    expect(within(providers).getByRole("button", { name: "Refresh all providers" }))
+      .toBeInTheDocument();
+    expect(within(providers).getByRole("button", { name: /Set up an agent/ }))
+      .toBeInTheDocument();
+  });
+
+  it("says so when nothing matches", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("zzqx");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.getByText("No settings match “zzqx”.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("No settings match zzqx");
+  });
+
+  it("moves the active result with the arrows, wrapping at either end, and keeps focus in the field", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("codex");
+    searchField().focus();
+    const all = options();
+    const [first, second] = all;
+    const last = all.at(-1)!;
+    fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", second!.id);
+    expect(second).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", last.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    expect(searchField()).toHaveFocus();
+  });
+
+  it("leaves keys that compose text in an input method to the IME", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("codex");
+    searchField().focus();
+    const [first] = options();
+    // Enter commits a composed character; it must not open a result.
+    const enter = createEvent.keyDown(searchField(), { key: "Enter", isComposing: true });
+    fireEvent(searchField(), enter);
+    expect(enter.defaultPrevented).toBe(false);
+    fireEvent.keyDown(searchField(), { key: "Process", keyCode: 229 });
+    fireEvent.keyDown(searchField(), { key: "ArrowDown", isComposing: true });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toBeInTheDocument();
+    expect(options()[0]).not.toHaveClass("is-opened");
+  });
+
+  it("opens a result's page, opens its collapsed card, and puts focus on the setting", async () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    // Collapse the card first: a revealed field must not stay behind its header.
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const header = await screen.findByRole("button", { name: "App" });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+
+    typeSearch("confirm quit");
+    searchField().focus();
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+
+    const control = await screen.findByRole("switch", { name: QUIT });
+    await waitFor(() => expect(control).toHaveFocus());
+    expect(screen.getByRole("button", { name: "App" })).toHaveAttribute("aria-expanded", "true");
+    expect(control.closest(".settings-field")).toHaveAttribute("data-search-revealed");
+    // The results stay, so another one is a keystroke away.
+    expect(options()[0]).toHaveClass("is-opened");
+  });
+
+  it("clears the query on Escape and brings the section list back", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("theme");
+    searchField().focus();
+    const escape = createEvent.keyDown(searchField(), { key: "Escape" });
+    fireEvent(searchField(), escape);
+    expect(escape.defaultPrevented).toBe(true);
+    expect(searchField()).toHaveValue("");
+    expect(searchField()).toHaveFocus();
+    expect(document.querySelector(".settings-nav__sections")).not.toHaveAttribute("hidden");
+    // Empty, Escape is left for whatever is behind the field.
+    const second = createEvent.keyDown(searchField(), { key: "Escape" });
+    fireEvent(searchField(), second);
+    expect(second.defaultPrevented).toBe(false);
+  });
+
+  it("focuses the field on / outside a text field and on the app's Find chord", () => {
+    const { rerender } = render(
+      <SettingsScreen initialSection="general" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    const exit = screen.getByRole("button", { name: /Exit Settings/ });
+    exit.focus();
+    fireEvent.keyDown(exit, { key: "/" });
+    expect(searchField()).toHaveFocus();
+
+    // Typed into a text field, `/` is text.
+    const input = document.createElement("input");
+    document.body.append(input);
+    input.focus();
+    const slash = createEvent.keyDown(input, { key: "/" });
+    fireEvent(input, slash);
+    expect(slash.defaultPrevented).toBe(false);
+    expect(input).toHaveFocus();
+    input.remove();
+
+    // Pressed in a popover open over Settings, such as the surface picker's
+    // panel, `/` stays with it: moving focus out left the panel open over
+    // the sheet with focus behind it.
+    const popover = document.createElement("div");
+    popover.setAttribute("role", "dialog");
+    const action = document.createElement("button");
+    popover.append(action);
+    document.body.append(popover);
+    action.focus();
+    const inPopover = createEvent.keyDown(action, { key: "/" });
+    fireEvent(action, inPopover);
+    expect(inPopover.defaultPrevented).toBe(false);
+    expect(action).toHaveFocus();
+    popover.remove();
+
+    exit.focus();
+    rerender(
+      <SettingsScreen initialSection="general" searchFocusRequest={1} settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    expect(searchField()).toHaveFocus();
+  });
+
+  it("says to connect Linear before its paste switch exists, and reveals the switch once it does", async () => {
+    const linear: McpConnectionStatus = {
+      id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
+      authMode: "oauth", kind: "remote", enabled: true, createdAt: 1, updatedAt: 1, configured: true,
+      state: "ready", linearPasteImages: true,
+    };
+    let connections: McpConnectionStatus[] = [];
+    const desktopApi: DesktopApi = {
+      listMcpConnections: vi.fn(async () => ({ connections, linearPasteImages: true })),
+      listCodexMcpServers: vi.fn(async () => ({ codexHome: "/fixture", detail: "toolsAndAuthOnly" as const, servers: [] })),
+      setLinearPasteImages: vi.fn(async () => undefined),
+    };
+    const { unmount } = render(
+      <SettingsScreen desktopApi={desktopApi} initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    typeSearch("linear images");
+    await waitFor(() => expect(options()[0]).toHaveTextContent("Connect Linear first"));
+    unmount();
+
+    connections = [linear];
+    render(
+      <SettingsScreen desktopApi={desktopApi} initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    typeSearch("linear images");
+    await waitFor(() => expect(options()[0]).not.toHaveTextContent("Connect Linear first"));
+    expect(options()[0]).toHaveTextContent("Attach images in text pasted from Linear");
+    searchField().focus();
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+    const control = await screen.findByRole("switch", { name: "Attach images in text pasted from Linear" });
+    await waitFor(() => expect(control).toHaveFocus());
+    expect(control.parentElement).toHaveAttribute("data-search-revealed");
+  });
+});
+
+describe("SettingsScreen search: states and handoffs", () => {
+  function searchField() {
+    return screen.getByRole("combobox", { name: "Search settings" });
+  }
+
+  it("says to review the messaging safety notice before a messaging setting can open", () => {
+    const snapshot = createSnapshot();
+    snapshot.general.messagingAcknowledgment = { value: null, source: "default" } as typeof snapshot.general.messagingAcknowledgment;
+    render(<SettingsScreen initialSection="about" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    fireEvent.change(searchField(), { target: { value: "input debounce" } });
+    const first = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+    expect(first).toHaveTextContent("Input debounce");
+    expect(first).toHaveTextContent("Review the messaging safety notice first");
+  });
+
+  it("leaves focus in a dialog over Settings when the Find chord arrives", () => {
+    const { rerender } = render(
+      <SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    const dialog = document.createElement("div");
+    dialog.setAttribute("aria-modal", "true");
+    const inside = document.createElement("button");
+    dialog.append(inside);
+    document.body.append(dialog);
+    inside.focus();
+    rerender(
+      <SettingsScreen initialSection="about" searchFocusRequest={1} settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    expect(inside).toHaveFocus();
+    dialog.remove();
+  });
+
+  it("still scrolls to a card from its nav row after search revealed that card", async () => {
+    const scrolled: Element[] = [];
+    // The card itself, which is what both the nav and a reveal scroll to.
+    const isActivityCard = (element: Element) =>
+      element.matches("section.settings-panel")
+      && element.querySelector("h2")?.textContent === "Recent Federation Activity";
+    const scrollIntoView = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    try {
+      render(<SettingsScreen initialSection="federation" settings={createSettingsState()} onClose={() => undefined} />);
+      // The card's own result: its nav row is "Activity", which this query
+      // does not match, so the search reveals the card itself.
+      fireEvent.change(searchField(), { target: { value: "recent federation activity" } });
+      const card = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+      expect(card).toHaveTextContent(/^Recent Federation Activity/);
+      fireEvent.click(card);
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+      // Let the reveal's own follow-up alignment frame run before counting.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      scrolled.length = 0;
+      fireEvent.change(searchField(), { target: { value: "" } });
+      const nav = screen.getByRole("navigation", { name: "Settings sections" });
+      fireEvent.click(within(nav).getByRole("button", { name: "Activity" }));
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+});
+
+describe("SettingsScreen search: keyboard model", () => {
+  type Step =
+    | { kind: "type"; text: string }
+    | { kind: "key"; key: "ArrowDown" | "ArrowUp" | "Enter" | "Escape" }
+    | { kind: "clear" };
+  const stepArbitrary: fc.Arbitrary<Step> = fc.oneof(
+    fc.record({ kind: fc.constant("type" as const), text: fc.constantFrom("codex", "linear", "quit", "zzqx", "  ", "!!", "git token", "Théme") }),
+    fc.record({ kind: fc.constant("key" as const), key: fc.constantFrom("ArrowDown", "ArrowUp", "Enter", "Escape") }),
+    fc.constant({ kind: "clear" as const }),
+  );
+
+  // After every step the combobox describes what is on screen: expanded
+  // exactly when a listbox renders, its active descendant the one selected
+  // option, and the section list hidden exactly while a query is showing.
+  function checkCombobox(label: string) {
+    const field = screen.getByRole("combobox", { name: "Search settings" });
+    const query = (field as HTMLInputElement).value;
+    const listbox = screen.queryByRole("listbox", { name: "Settings search results" });
+    const selected = listbox ? within(listbox).getAllByRole("option").filter((option) => option.getAttribute("aria-selected") === "true") : [];
+    const active = field.getAttribute("aria-activedescendant");
+    expect({
+      label,
+      expanded: field.getAttribute("aria-expanded") === "true",
+      controls: field.getAttribute("aria-controls") ?? undefined,
+      activeIsSelected: active ? selected.length === 1 && selected[0]!.id === active : selected.length === 0,
+      sectionsHidden: document.querySelector(".settings-nav__sections")!.hasAttribute("hidden"),
+    }).toEqual({
+      label,
+      expanded: listbox !== null,
+      controls: listbox?.id,
+      activeIsSelected: true,
+      sectionsHidden: query.trim() !== "",
+    });
+  }
+
+  async function replaySteps(steps: readonly Step[]) {
+    const view = render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    try {
+      const field = screen.getByRole("combobox", { name: "Search settings" });
+      field.focus();
+      for (const [index, step] of steps.entries()) {
+        if (step.kind === "type") {
+          fireEvent.change(field, { target: { value: step.text } });
+        } else if (step.kind === "clear") {
+          const clear = screen.queryByRole("button", { name: "Clear search" });
+          if (clear) fireEvent.click(clear);
+        } else {
+          const active = field.getAttribute("aria-activedescendant");
+          fireEvent.keyDown(field, { key: step.key });
+          if (step.key === "Enter" && active) {
+            // Enter opens the active result, and only that one.
+            expect([...document.querySelectorAll(".settings-search-results__option.is-opened")].map((option) => option.id))
+              .toEqual([active]);
+          }
+        }
+        checkCombobox(`${index}: ${JSON.stringify(step)}`);
+      }
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // Shrunk from a mutant that kept `aria-expanded` on while a punctuation-only
+  // query matched nothing: the field then pointed at a listbox that was not
+  // rendered (axe aria-valid-attr-value).
+  it("does not claim a listbox for a query that matches nothing", async () => {
+    await replaySteps([{ kind: "type", text: "!!" }, { kind: "type", text: "codex" }]);
+  });
+
+  it("keeps the combobox truthful through any sequence of typing and keys", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(stepArbitrary, { minLength: 1, maxLength: 12 }), replaySteps), { numRuns: 5 });
   });
 });

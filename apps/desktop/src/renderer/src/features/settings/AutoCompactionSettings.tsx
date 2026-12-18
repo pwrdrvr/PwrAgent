@@ -43,7 +43,7 @@ type EditorTarget = { model: string; adding: boolean };
 
 /**
  * One provider page's Auto-compaction section: when PwrAgent compacts this
- * provider's threads. Built-in defaults apply to every provider; editing one
+ * provider's threads. Built-in defaults apply to their provider; editing one
  * here saves an override for this provider alone, and Reset removes it.
  */
 export function AutoCompactionSettings(props: {
@@ -62,7 +62,7 @@ export function AutoCompactionSettings(props: {
   const labelOf = (pattern: string): string =>
     models.find((model) => model.id === pattern)?.label ?? describeAutoCompactionModelPattern(pattern);
   const canSteer = STEERING_PROVIDERS.has(props.backendId);
-  const turnNote = canSteer
+  const turnNote = canSteer || (rules.length === 0 && !editing)
     ? undefined
     : `PwrAgent compacts ${props.providerLabel} threads between turns. A threshold passed mid-turn waits for the turn to end.`;
 
@@ -84,7 +84,9 @@ export function AutoCompactionSettings(props: {
       eyebrow="Defaults"
       title="Auto-compaction"
       sectionId="auto-compaction"
-      description={`PwrAgent compacts ${props.providerLabel} threads when their context passes a share of the model's budget.`}
+      description={rules.length === 0
+        ? `PwrAgent has no auto-compaction rules for ${props.providerLabel}.`
+        : `PwrAgent compacts ${props.providerLabel} threads when their context passes a share of the model's budget.`}
     >
       <div className="settings-fields">
         {rules.map((rule) => {
@@ -93,6 +95,7 @@ export function AutoCompactionSettings(props: {
           return (
             <div key={key}>
               <SettingsField
+                layout="trailing"
                 label={labelOf(rule.model)}
                 sub={describeRule(rule, props.backendId)}
                 control={
@@ -121,12 +124,12 @@ export function AutoCompactionSettings(props: {
                   rule={rule}
                   saving={props.saving}
                   onCancel={() => setEditing(undefined)}
-                  onRemove={rule.provider === props.backendId
+                  onRemove={rule.source === "settings" && rule.provider === props.backendId
                     ? async () => {
                         if (await save(withoutOwn(rule.model))) setEditing(undefined);
                       }
                     : undefined}
-                  removeLabel={hasGeneralRule(rule.model) ? "Reset to default" : "Remove rule"}
+                  removeLabel={rule.overridesBuiltin || hasGeneralRule(rule.model) ? "Reset to default" : "Remove rule"}
                   onSave={async (next) => {
                     const ok = await save([...withoutOwn(rule.model), next]);
                     if (ok) setEditing(undefined);
@@ -137,7 +140,7 @@ export function AutoCompactionSettings(props: {
             </div>
           );
         })}
-        {turnNote ? <p className="settings-field__sub">{turnNote}</p> : null}
+        {turnNote ? <p className="auto-compaction-rule__note">{turnNote}</p> : null}
         {editing?.adding ? (
           <AutoCompactionRuleEditor
             key="add"
@@ -205,7 +208,7 @@ function parseWhole(value: string): number | undefined {
 
 /** The problem with a draft, worded for the field it belongs to. */
 export function autoCompactionDraftProblem(draft: RuleDraft): string | undefined {
-  if (!draft.model.trim()) return "Name a model id, or a family ending in *, such as gemini-*.";
+  if (!draft.model.trim()) return "Name a model id, or a family ending in *, such as gpt-* or gemini-*.";
   // Off hides the budget and percent, so they cannot hold a save back.
   if (!draft.enabled) return undefined;
   if (draft.budget.trim()) {
@@ -256,6 +259,11 @@ function AutoCompactionRuleEditor(props: {
       ...(budget !== undefined && draft.values.budget.trim() ? { contextWindowTokens: budget } : {}),
       ...(percent !== undefined ? { compactAtPercent: percent } : {}),
       ...(props.canSteer && draft.values.duringTurn === "wait" ? { duringTurn: "wait" as const } : {}),
+      ...(props.rule.idleBeforeCacheExpiry !== undefined ? { idleBeforeCacheExpiry: props.rule.idleBeforeCacheExpiry } : {}),
+      ...(props.rule.idleCacheTtlMinutes !== undefined ? { idleCacheTtlMinutes: props.rule.idleCacheTtlMinutes } : {}),
+      ...(props.rule.idleLeadMinutes !== undefined ? { idleLeadMinutes: props.rule.idleLeadMinutes } : {}),
+      ...(props.rule.idleMinTokens !== undefined ? { idleMinTokens: props.rule.idleMinTokens } : {}),
+      ...(props.rule.preSleepMinTokens !== undefined ? { preSleepMinTokens: props.rule.preSleepMinTokens } : {}),
     });
     if (ok) draft.discard();
     return ok;
@@ -267,20 +275,22 @@ function AutoCompactionRuleEditor(props: {
   return (
     <div className="auto-compaction-editor">
       <SettingsField
+        layout="trailing"
         label="Model"
-        sub="An exact model id, or a family ending in *, such as gemini-*."
+        sub="An exact model id, or a family ending in *, such as gpt-* or gemini-*."
         control={
           <input
             aria-label="Model"
             className="settings-input"
             disabled={props.saving || !props.adding}
-            placeholder="gemini-*"
+            placeholder="model-id or family-*"
             value={draft.values.model}
             onChange={(event) => draft.set("model", event.currentTarget.value)}
           />
         }
       />
       <SettingsField
+        layout="trailing"
         label="Auto-compaction"
         sub="Off leaves compaction to the agent."
         control={
@@ -295,6 +305,7 @@ function AutoCompactionRuleEditor(props: {
       {draft.values.enabled ? (
         <>
           <SettingsField
+            layout="trailing"
             label="Context budget (tokens)"
             sub="The smaller of this and the model's reported window. Blank uses the model's window."
             control={
@@ -310,6 +321,7 @@ function AutoCompactionRuleEditor(props: {
             }
           />
           <SettingsField
+            layout="trailing"
             label="Compact at (%)"
             sub={trigger !== undefined
               ? `Compacts at ${trigger.toLocaleString("en-US")} tokens.`

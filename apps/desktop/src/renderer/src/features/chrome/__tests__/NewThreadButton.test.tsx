@@ -57,7 +57,7 @@ describe("NewThreadButton", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "New chat without a directory" }),
+      screen.getByRole("menuitem", { name: "New scratch thread" }),
     );
     expect(onCreateThreadWithoutDirectory).toHaveBeenCalledTimes(1);
     expect(onCreateThread).not.toHaveBeenCalled();
@@ -107,7 +107,7 @@ describe("NewThreadButton", () => {
 
     expect(
       await screen.findByRole("menuitem", {
-        name: "New chat without a directory",
+        name: "New scratch thread",
       }),
     ).toBeInTheDocument();
     fireEvent.click(
@@ -191,7 +191,7 @@ describe("NewThreadButton", () => {
         .map((item) => item.textContent),
     ).toEqual([
       "New chat in PwrAgnt",
-      "New chat without a directory",
+      "New scratch thread",
       "Add a Project Directory…",
       "Studio Mac / work",
       "Laptop",
@@ -309,7 +309,7 @@ describe("NewThreadButton", () => {
     const button = screen.getByRole("button", { name: "New thread" });
     fireEvent.mouseEnter(button.parentElement as HTMLElement);
     const item = await screen.findByRole("menuitem", {
-      name: "New chat without a directory",
+      name: "New scratch thread",
     });
 
     // Move keyboard focus into the menu, then dismiss with Escape. Refocusing

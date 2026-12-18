@@ -102,7 +102,7 @@ export function ThreadSearchPicker<T>(props: {
     ...(props.triggerRef ? { triggerRef: props.triggerRef } : {}),
   });
 
-  const pointAtRow = (event: ReactMouseEvent<HTMLButtonElement>, index: number): void => {
+  const pointAtRow = (event: ReactMouseEvent<HTMLElement>, index: number): void => {
     const previous = lastPointer.current;
     lastPointer.current = { x: event.clientX, y: event.clientY };
     if (!previous || (previous.x === event.clientX && previous.y === event.clientY)) return;
@@ -151,6 +151,7 @@ export function ThreadSearchPicker<T>(props: {
           role="combobox"
           aria-label={props.fieldLabel}
           aria-expanded={listVisible}
+          aria-haspopup="grid"
           aria-autocomplete="list"
           aria-controls={listVisible ? listId : undefined}
           aria-activedescendant={listVisible ? rowId(activeIndex) : undefined}
@@ -168,7 +169,7 @@ export function ThreadSearchPicker<T>(props: {
           ref={listRef}
           id={listId}
           className="thread-search-picker__results"
-          role="listbox"
+          role="grid"
           aria-label={props.listLabel}
           // Keep the caret in the field; click still picks the row.
           onMouseDown={(event) => event.preventDefault()}

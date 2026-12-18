@@ -1,3 +1,4 @@
+import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useMemo, useState } from "react";
 import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -11,6 +12,7 @@ import {
   resolveThreadTodoModelSettings,
   sameThreadTodoModelSettings,
 } from "@pwragent/shared/contracts/thread-todos";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
   ModelSettingsPicker,
@@ -25,7 +27,7 @@ import { customTodoDispatchSettings, formatTodoDispatchSettings, todoDispatchRec
 type PickerProps = {
   todo: ThreadTodo;
   selection: ReturnType<typeof resolveThreadTodoModelSettings>;
-  onPick: (settings: ThreadTodoModelSettings) => void;
+  onPick: (settings: ThreadTodoModelSettings, program?: CyberAccessProgram) => void;
   disabled?: boolean;
 };
 
@@ -36,6 +38,8 @@ type MachinePickerProps = PickerProps & {
    */
   backends?: BackendSummary[];
   machineLabel?: string;
+  program?: CyberAccessProgram;
+  canPickProgram?: boolean;
   /** Marks the chip when the settings differ from the card's own. */
   changed?: boolean;
   /** The card's Codex speed, chosen in the same panel. */
@@ -86,15 +90,39 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const providerEntries = useMemo(() => buildProviderPickerEntries(providers), [providers]);
   const backend = backends.find((entry) => entry.kind === selection.settings.backend);
   const models = backend?.launchpadOptions?.models ?? [];
-  const model = models.find((entry) => entry.id === selection.settings.model);
+  const model = findModelOption(models, selection.settings.model);
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend?.launchpadOptions?.reasoningEfforts ?? [];
   const { stops, hasModelDefault } = splitEffortChoices(efforts);
-  const recentRows = recents.filter((recent) => todoDispatchRecentResolves(recent, backends)).slice(0, 5);
+  const todoSettingsIdentity = (settings: ThreadTodoModelSettings): string => {
+    const summary = backends.find((entry) => entry.kind === settings.backend);
+    const resolvedModel = settings.model
+      ? findOfferedModelOption(summary?.launchpadOptions?.models ?? [], settings.model)
+      : undefined;
+    return JSON.stringify([
+      settings.backend,
+      resolvedModel?.id ?? settings.model ?? "",
+      (settings.reasoningEffort ?? "").toLowerCase(),
+    ]);
+  };
+  const selectedIdentity = todoSettingsIdentity(selection.settings);
+  const recentRows = (() => {
+    const seen = new Set<string>();
+    const rows: ModelSettingsRecent[] = [];
+    for (const recent of recents) {
+      if (rows.length >= 5) break;
+      if (!todoDispatchRecentResolves(recent, backends)) continue;
+      const key = todoSettingsIdentity(recent);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(recent);
+    }
+    return rows;
+  })();
   const providerChoices = providerPickerDropdownOptions(providerEntries, backends);
   const providerLabel = formatOwnerProviderLabel(selection.settings.backend, selection.settings.model, backends);
   const stopsFor = (settings: ThreadTodoModelSettings): string[] => {
     const summary = backends.find((entry) => entry.kind === settings.backend);
-    const entry = summary?.launchpadOptions?.models?.find((candidate) => candidate.id === settings.model);
+    const entry = findModelOption(summary?.launchpadOptions?.models ?? [], settings.model);
     return splitEffortChoices(entry?.supportsReasoning === false
       ? []
       : entry?.reasoningEfforts ?? summary?.launchpadOptions?.reasoningEfforts ?? []).stops;
@@ -106,14 +134,14 @@ export function TodoModelPicker(props: MachinePickerProps) {
     detail?: string,
   ): ModelSettingsQuickRow => {
     const summary = backends.find((entry) => entry.kind === settings.backend);
-    const entry = summary?.launchpadOptions?.models?.find((candidate) => candidate.id === settings.model);
+    const entry = findModelOption(summary?.launchpadOptions?.models ?? [], settings.model);
     return {
       key,
       provider: formatOwnerProviderLabel(settings.backend, settings.model, backends),
       model: entry?.label ?? settings.model ?? "Default model",
       ...(settings.reasoningEffort ? { effort: settings.reasoningEffort, effortStops: stopsFor(settings) } : {}),
       ...(detail ? { detail } : {}),
-      selected: sameThreadTodoModelSettings(selection.settings, settings),
+      selected: todoSettingsIdentity(settings) === selectedIdentity,
       onPick: () => {
         props.onPick(settings);
         close();
@@ -124,7 +152,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
   return (
     <ModelSettingsPicker
       ariaLabel="Model for the new thread"
-      changed={differs || Boolean(speed?.changed)}
+      changed={differs || Boolean(speed?.changed) || isDaybreak(props.program)}
       disabled={props.disabled}
       size="card"
       testId="todo-dispatch-model"
@@ -142,11 +170,11 @@ export function TodoModelPicker(props: MachinePickerProps) {
             const entry = providerEntries.find((candidate) => candidate.value === value);
             const next = providers.find((candidate) => candidate.kind === entry?.backend);
             if (!entry || !next) return;
-            // A Codex entry names its provider through the model id.
-            const codexModel = next.kind === "codex"
+            // A Codex or OpenCode entry names its provider through the model id.
+            const scopedModel = next.kind === "codex" || next.kind === "acp:opencode"
               ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
               : undefined;
-            props.onPick(customTodoDispatchSettings(next, codexModel));
+            props.onPick(customTodoDispatchSettings(next, scopedModel));
           },
         },
       }}
@@ -154,12 +182,23 @@ export function TodoModelPicker(props: MachinePickerProps) {
         value: selection.settings.model ?? "",
         label: model?.label ?? selection.settings.model ?? "Default model",
         kind: backend?.kind,
+        showCyberAvailability: backend?.kind === "codex",
         models,
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: models.length === 0,
-        ...(backend?.kind === "codex" ? { thread: { model: selection.settings.model } } : {}),
+        ...(backend?.kind === "codex" || backend?.kind === "acp:opencode"
+          ? { thread: { model: selection.settings.model } }
+          : {}),
+        ...(props.canPickProgram && backend?.kind === "codex" ? { cyber: {
+          program: props.program,
+          onSelect: (program: CyberAccessProgram, value = selection.settings.model) =>
+            props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort), program),
+          onReset: () => props.onPick(selection.settings),
+        } } : {}),
         onChange: (value) => {
-          if (backend) props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort));
+          const option = findOfferedModelOption(models, value);
+          const keep = isDaybreak(props.program) && modelCyberPrograms(option).includes(props.program);
+          if (backend) props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort), keep ? props.program : undefined);
         },
       }}
       {...(stops.length > 0 || hasModelDefault || selection.settings.reasoningEffort ? {
@@ -167,7 +206,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
           stops,
           value: selection.settings.reasoningEffort,
           ...(hasModelDefault ? { defaultOption: { value: MODEL_DEFAULT_EFFORT, label: "Default" } } : {}),
-          onChange: (reasoningEffort: string) => props.onPick({ ...selection.settings, reasoningEffort }),
+          onChange: (reasoningEffort: string) => props.onPick({ ...selection.settings, reasoningEffort }, props.program),
         },
       } : {})}
       {...(speed ? {

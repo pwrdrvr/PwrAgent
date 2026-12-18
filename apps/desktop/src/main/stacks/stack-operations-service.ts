@@ -12,7 +12,7 @@ import { stackLayerBinding, type StackSummary } from "@pwragent/shared/stacks/st
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { readForgeRepositoryRemotes } from "../pr-status/git-remote";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner, type RuntimeJournal, type StackProvisioning } from "./stack-engine-ports";
+import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner, stackRecoveryGitRunner, type RuntimeJournal, type StackProvisioning } from "./stack-engine-ports";
 import { PR_METADATA_PRIORITY } from "../pr-status/pr-metadata-process";
 import { readStackClones, StackReadObservation } from "./stack-reader";
 import { applyStackLayerEdits, captureStackLayerEdits } from "../app-server/git-workspace-handoff-service";
@@ -21,9 +21,9 @@ import { updateLocalSubthreadOrder } from "../app-server/subthread-order-actions
 import { pushStackLayers } from "@pwragent/owner-core/stacks/engine/publish";
 import type { StackLayer } from "@pwragent/shared/stacks/stack-status";
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
-import type { ForgeCiClient } from "../pr-status/forge-ci-client";
-import type { ForgeRepository } from "../pr-status/forge-tool-contract";
-import { completeStackPublication, readStackTrunk, readStackPublishTarget, stackPublishRemote } from "./github-stack-publish";
+import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
+import type { StackLinkEvidence } from "../pr-status/forge-pr-tool-contract";
+import { completeStackPublication, readStackRemoteBranch, stackPublishRemote, type ReadStackPublishTarget } from "./forge-stack-publish";
 
 type StackPublishRequest = {
   number: number;
@@ -33,9 +33,12 @@ type StackPublishRequest = {
   expectedHead: string;
   automated: boolean;
   signal?: AbortSignal;
-  readGate: () => Promise<{ layer: StackLayer; stack: StackSummary }>;
-  github: ForgeCiClient["requestGithub"];
+  readGate: () => Promise<{ layer: StackLayer; stack: StackSummary } | undefined>;
+  readTarget: ReadStackPublishTarget;
+  link?: StackLinkEvidence & { parentNumber: number };
 };
+
+type StackPublishCheckout = Pick<StackPublishRequest, "directories" | "repository" | "automated" | "signal">;
 
 export type StackToolArgs = StackApplyOptions & {
   operation?: StackOperation["kind"];
@@ -59,7 +62,7 @@ type StackScope = {
   infer(): Promise<StackSummary[]>;
   sync?: {
     repository: ForgeRepository;
-    github: ForgeCiClient["requestGithub"];
+    readTarget: ReadStackPublishTarget;
     signal?: AbortSignal;
   };
 };
@@ -92,9 +95,90 @@ async function readPublishProof(git: StackGit, ref: string, branch: string, tip:
   return { oid, boundaries };
 }
 
+async function stackPublishClone({ directories, repository, automated, signal }: StackPublishCheckout, branch: string) {
+  const repoKey = `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
+  const candidates = (await readStackClones(directories, {
+    signal,
+    priority: () => automated ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.selected,
+  }, "publish-action")).filter(({ catalog }) => catalog.status === "ok"
+    && catalog.catalog.repository.toLowerCase() === repoKey
+    && catalog.catalog.stacks.some(({ branches }) => branches.some((layer) => layer.branch === branch)));
+  if (candidates.length !== 1) throw new Error("Publishing requires one tracked checkout for this layer");
+  return { ...candidates[0]!, repoKey };
+}
+
+async function stackRepositoryClone({ directories, repository, signal }: StackPublishCheckout) {
+  const repoKey = `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
+  const clones = await readStackClones(directories, { signal }, "publish-action");
+  const matches = await Promise.all(clones.map(async (clone) => ({ clone, linked: (await readForgeRepositoryRemotes(clone.cwd))
+    .some(({ host, owner, repo }) => `${host}:${owner}/${repo}`.toLowerCase() === repoKey) })));
+  const linked = matches.filter(({ linked }) => linked);
+  if (linked.length !== 1) throw new ForgeReadError("ambiguous_repository", "Use a thread linked to one checkout of the selected repository.");
+  return { ...linked[0]!.clone, repoKey };
+}
+
+type StackLink = NonNullable<StackPublishRequest["link"]>;
+
+async function planStackLink(git: StackGit, catalog: GhStackCatalog, repoKey: string, link: StackLink,
+  number: number, tip: string, trunkTip: string): Promise<Extract<StackOperation, { kind: "adopt" }> | undefined> {
+  if (catalog.repository && catalog.repository.toLowerCase() !== repoKey) {
+    throw new ForgeReadError("ambiguous_repository", "The selected project differs from the stack catalog's repository.");
+  }
+  const parent = await git.tip(link.parentBranch);
+  if (parent !== link.parentHead) throw new ForgeReadError("stale_plan", "The lower merge request's head must match its local branch.");
+  const occupied = catalog.stacks.find((entry) => entry.branches.some(({ branch }) => branch === link.childBranch));
+  if (occupied) {
+    const index = occupied.branches.findIndex(({ branch }) => branch === link.childBranch);
+    const previous = occupied.branches[index - 1];
+    if (occupied.trunk.branch !== link.trunk || previous?.branch !== link.parentBranch
+      || (previous.pullRequest && previous.pullRequest.number !== link.parentNumber)
+      || occupied.branches[index]?.pullRequest?.number !== number) {
+      throw new ForgeReadError("ambiguous_layer", "The upper branch already belongs to a different tracked stack.");
+    }
+    return undefined;
+  }
+
+  const tracked = catalog.stacks.find((entry) => entry.branches.some(({ branch }) => branch === link.parentBranch));
+  if (tracked) {
+    const tail = tracked.branches.at(-1);
+    const tailBase = tracked.branches.at(-2)?.branch ?? link.trunk;
+    if (tracked.trunk.branch !== link.trunk || tail?.branch !== link.parentBranch
+      || (tail.pullRequest && tail.pullRequest.number !== link.parentNumber)
+      || (link.parentBase !== tailBase && !(link.parentBase === link.trunk && tracked.branches.slice(0, -1).every((layer) => layer.pullRequest?.merged)))) {
+      throw new ForgeReadError("ambiguous_layer", "Add the upper merge request above the last layer of the tracked stack.");
+    }
+  } else if (link.parentBase !== link.trunk) {
+    throw new ForgeReadError("ambiguous_layer", "Adopt the lower merge request's existing stack before extending it.");
+  }
+  // Lower may have advanced since upper forked. A trunk comparison would
+  // include inherited lower-layer commits in the replay range.
+  const common = await git.run(["merge-base", "--all", parent, tip]);
+  const base = common.stdout.trim();
+  if (common.exitCode !== 0 || !isOid(base)) {
+    throw new ForgeReadError("stale_plan", "Could not verify a single replay boundary for the two GitLab layers.");
+  }
+  const stack = tracked ? structuredClone(tracked) : {
+    trunk: { branch: link.trunk, head: trunkTip },
+    branches: [{ branch: link.parentBranch, head: parent, base: (await git.output(["merge-base", trunkTip, parent])).trim(),
+      pullRequest: { number: link.parentNumber } }],
+  };
+  stack.branches.push({ branch: link.childBranch, head: tip, base, pullRequest: { number } });
+  return { kind: "adopt", stack, repository: repoKey, from: link.childBranch, extend: tracked ? stackRoot(tracked) : undefined };
+}
+
+async function stackPublishBoundary(git: StackGit, repoKey: string, branch: string, tip: string, remoteHead: string): Promise<string> {
+  // A durable receipt proves that an earlier local replay included the remote
+  // head even when the current local tip no longer descends from it.
+  const proof = await readPublishProof(git, stackPublishProofRef(repoKey, branch), branch, tip);
+  for (const boundary of [tip, ...(proof?.boundaries ?? [])]) {
+    if (await git.ancestor(remoteHead, boundary)) return boundary;
+  }
+  throw new ForgeReadError("stale_plan", "Remote head contains work outside the local replay");
+}
+
 export async function prepareStackPublishReceipt(git: StackGit, receipt: StackReceipt, carried?: { branch: string; tip: string }) {
   const refs = await Promise.all(receipt.moves.map(async ({ branch, old }) => {
-    const ref = stackPublishProofRef(receipt.before.repository, branch);
+    const ref = stackPublishProofRef(receipt.after.repository || receipt.before.repository, branch);
     const previous = await readPublishProof(git, ref, branch, old);
     return { branch, ref, previous };
   }));
@@ -129,11 +213,10 @@ export class StackOperationsService {
   }
 
   async resumeInterrupted(directories: readonly string[], registry: DesktopBackendRegistry): Promise<string[]> {
-    const observation = new StackReadObservation({}, "recovery");
+    const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
     // Recovery keys on the journal because an interrupted adoption may not
     // have written its catalog yet. The locked recovery still verifies it.
-    const candidates = await observation.hints.markerCandidates(directories, STACK_OPERATION_JOURNAL);
-    const clones = await observation.checkoutsByClone(candidates);
+    const clones = await observation.recoveryCheckouts(directories, STACK_OPERATION_JOURNAL);
     const results = await Promise.allSettled(clones.map((clone) => this.recoverClone(clone, registry)));
     return results.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
   }
@@ -149,7 +232,7 @@ export class StackOperationsService {
     scope: StackScope,
     registry: DesktopBackendRegistry,
   ): Promise<unknown> {
-    const clones = await readStackClones(scope.directories);
+    const clones = await readStackClones(scope.directories, undefined, "selected-stack");
     const matches = await Promise.all(clones.map(async (clone) => ({ clone, linked: (await readForgeRepositoryRemotes(clone.cwd))
       .some(({ host, owner, repo }) => `${host}:${owner}/${repo}`.toLowerCase() === scope.repository) })));
     const linked = matches.filter((candidate) => candidate.linked);
@@ -214,38 +297,47 @@ export class StackOperationsService {
     return tool === "apply_stack_operation" ? session.apply(actor, forecast.planId) : forecast;
   }
 
-  async publish(request: StackPublishRequest, registry: DesktopBackendRegistry): Promise<{ head: string; pushed: boolean }> {
-    const { actor, automated, directories, github, number, repository, signal } = request;
-    const repoKey = `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
+  async verifyPublishHead(request: StackPublishCheckout, branch: string, expectedHead: string, link?: StackLinkEvidence): Promise<void> {
+    const { cwd, repoKey } = link ? await stackRepositoryClone(request) : await stackPublishClone(request, branch);
+    request.signal?.throwIfAborted();
+    const git = new StackGit(stackGitRunner, cwd);
+    if (link) {
+      await stackPublishRemote(git, request.repository);
+      if (await git.tip(link.parentBranch) !== link.parentHead || !await git.tip(link.trunk)) {
+        throw new ForgeReadError("stale_plan", "Check out the project's default branch and the lower MR's exact head locally before stacking.");
+      }
+    }
+    const tip = await git.tip(branch);
+    if (!tip) throw new Error("The layer's local branch is missing");
+    await stackPublishBoundary(git, repoKey, branch, tip, expectedHead);
+  }
+
+  async publish(request: StackPublishRequest, registry: DesktopBackendRegistry): Promise<{ head: string; pushed: boolean; base?: string }> {
+    const { actor, automated, link, number, readTarget, repository, signal } = request;
     const initial = await request.readGate();
-    const candidates = (await readStackClones(directories, {
-      signal,
-      priority: () => automated ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.selected,
-    })).filter(({ catalog }) => catalog.status === "ok"
-      && catalog.catalog.repository.toLowerCase() === repoKey
-      && catalog.catalog.stacks.some(({ branches }) => branches.some((layer) => layer.branch === initial.layer.branch)));
-    if (candidates.length !== 1) throw new Error("Publishing requires one tracked checkout for this layer");
-    const clone = candidates[0]!;
-    const { commonDir } = clone;
+    const branchName = link?.childBranch ?? initial?.layer.branch;
+    if (!branchName) throw new StackOperationError("ambiguous_layer", "Select one tracked stack layer.");
+    const clone = link ? await stackRepositoryClone(request) : await stackPublishClone(request, branchName);
+    const { cwd, commonDir, repoKey } = clone;
     const store = new GhStackCatalogStore();
-    const git = new StackGit(stackGitRunner, clone.cwd);
-    const engine = new StackEngine(stackGitRunner, store, clone.cwd, commonDir);
+    const git = new StackGit(stackGitRunner, cwd);
+    const engine = new StackEngine(stackGitRunner, store, cwd, commonDir);
     const opId = randomUUID();
 
     return await registry.withStackWorktreeMutation(commonDir, async () => {
       signal?.throwIfAborted();
       const current = await request.readGate();
-      const { layer } = current;
-      if (layer.branch !== initial.layer.branch || current.stack.key !== initial.stack.key) throw new Error("Stack moved before publishing");
+      if (!link && (current?.layer.branch !== branchName || current.stack.key !== initial?.stack.key)) throw new Error("Stack moved before publishing");
+      const layer = current?.layer;
       const { catalog } = await store.read(commonDir);
       requireWritableCatalog(catalog);
-      const stack = catalog.stacks.find(({ branches }) => branches.some(({ branch }) => branch === layer.branch));
-      if (!stack) throw new Error("Stack moved before publishing");
-      const index = stack.branches.findIndex(({ branch }) => branch === layer.branch);
-      const branch = stack.branches[index]!;
-      const tip = await git.tip(branch.branch);
+      const existing = catalog.stacks.find(({ branches }) => branches.some(({ branch }) => branch === branchName));
+      const tip = await git.tip(branchName);
       if (!tip) throw new Error("The layer's local branch is missing");
-      const owners = await this.participants(git, [{ branch: branch.branch, old: tip, next: tip }], catalog, registry);
+      const ownerCatalog = link && !existing ? { ...catalog, repository: repoKey, stacks: [...catalog.stacks, {
+        trunk: { branch: link.trunk }, branches: [{ branch: branchName, pullRequest: { number } }],
+      }] } : catalog;
+      const owners = await this.participants(git, [{ branch: branchName, old: tip, next: tip }], ownerCatalog, registry, Boolean(link));
       if (owners.length !== 1 || owners[0]!.backend !== actor.backend || owners[0]!.threadId !== actor.threadId
         || owners[0]!.locked || (automated && owners[0]!.active)) {
         throw new StackOperationError("ambiguous_layer", "Publishing needs the local layer owner's available worktree.");
@@ -254,32 +346,28 @@ export class StackOperationsService {
       const release = registry.holdStackThread(actor, opId);
       try {
         const remote = await stackPublishRemote(git, repository);
-        const observedParent = current.stack.layers[index - 1]?.pullRequest?.number;
-        const target = await readStackPublishTarget(repository, stack, index, number, github, signal, observedParent, request.expectedHead);
+        const adoption = link ? await planStackLink(git, catalog, repoKey, link, number, tip,
+          await readStackRemoteBranch(git, remote, link.trunk, true)) : undefined;
+        const stack = adoption?.stack ?? existing;
+        if (!stack) throw new Error("Stack moved before publishing");
+        const index = stack.branches.findIndex(({ branch }) => branch === branchName);
+        const branch = stack.branches[index]!;
+        const observedParent = link?.parentNumber ?? current?.stack.layers[index - 1]?.pullRequest?.number;
+        const target = await readTarget(stack, index, number, observedParent, request.expectedHead);
         const { remoteHead, merged } = target;
-        if (layer.health === "parent_merged" && !merged) throw new Error("The parent merge could not be verified");
+        if (layer?.health === "parent_merged" && !merged) throw new Error("The parent merge could not be verified");
         const parent = stack.branches[index - 1];
         if (!merged && parent && target.parentHead !== await git.tip(parent.branch)) {
           throw new Error("The parent PR no longer matches its local branch");
         }
 
-        // A retry after local commit uses the exact journalled rewrite. A
-        // remote update that was never contained in the pre-replay tip fails
-        // here even if the live PR currently names it.
-        const proofRef = stackPublishProofRef(repoKey, branch.branch);
-        const proof = await readPublishProof(git, proofRef, branch.branch, tip);
-        let verifiedBoundary: string | undefined;
-        for (const boundary of [tip, ...(proof?.boundaries ?? [])]) {
-          if (await git.ancestor(remoteHead, boundary)) { verifiedBoundary = boundary; break; }
-        }
-        if (!verifiedBoundary) throw new Error("Remote head contains work outside the local replay");
-        const previous = verifiedBoundary;
+        const previous = await stackPublishBoundary(git, repoKey, branch.branch, tip, remoteHead);
 
-        let operation: StackOperation | undefined;
+        let operation: StackOperation | undefined = adoption;
         const root = stackRoot(stack)!;
         if (merged && (!parent?.pullRequest?.merged || branch.base !== stack.trunk.head)) {
-          operation = { kind: "sync", root, branch: branch.branch, onto: await readStackTrunk(git, remote, stack.trunk.branch, true), merged };
-        } else if (!merged && layer.health === "needs_restack") {
+          operation = { kind: "sync", root, branch: branch.branch, onto: await readStackRemoteBranch(git, remote, stack.trunk.branch, true), merged };
+        } else if (!adoption && !merged && (layer?.health === "needs_restack" || (link && branch.base !== target.parentHead))) {
           operation = { kind: "restack", root, from: branch.branch, stopBefore: stack.branches[index + 1]?.branch };
         }
 
@@ -287,6 +375,9 @@ export class StackOperationsService {
         let head = tip;
         if (operation) {
           const plan = await engine.plan(operation);
+          if (plan.expectedTips[branchName] !== tip || (link && plan.expectedTips[link.parentBranch] !== link.parentHead)) {
+            throw new ForgeReadError("stale_plan", "A local layer changed while the replay was being planned.");
+          }
           const conflict = plan.steps.find((step) => step.conflict);
           if (conflict) throw new StackOperationError("forecast_conflict", `Replay of ${conflict.branch} conflicts in ${conflict.conflict!.files.join(", ")}.`);
           if (plan.blocked.length) throw new StackOperationError("dirty_overlap", "Local changes overlap the replay.");
@@ -294,27 +385,35 @@ export class StackOperationsService {
           const notification: StackNotification = { opId, actor, kind: operation.kind, operation,
             participants: owners, steps: plan.steps, moves: plan.moves };
           const carried = { branch: branch.branch, tip: previous };
-          const receipt = await this.runJournalled(clone, registry, store, engine, git, {
+          const receipt = await this.runJournalled(clone, registry, store, git, {
             beforeTransaction: async () => { await request.readGate(); signal?.throwIfAborted(); },
             prepareReceipt: (receipt) => prepareStackPublishReceipt(git, receipt, carried),
           }, notification, (journal) => engine.apply(plan, opId, Date.now(), journal));
-          await this.completeUnderWorktreeLock(clone, registry, store, git, notification);
+          await this.completeUnderWorktreeLock(clone, registry, store, notification);
           head = receipt.moves.find((move) => move.branch === branch.branch)?.next ?? tip;
         }
 
-        await store.withOperationLock(commonDir, async () => {
+        const base = await store.withOperationLock(commonDir, async () => {
           const freshRemote = await stackPublishRemote(git, repository);
           if (freshRemote !== remote) throw new Error("The stack's remote changed");
           await request.readGate();
           signal?.throwIfAborted();
           const move = { branch: branch.branch, expected: remoteHead, previous, next: head };
+          if (repository.provider === "gitlab" && (await readStackRemoteBranch(git, remote, branchName) !== remoteHead
+            || (!merged && parent && await readStackRemoteBranch(git, remote, parent.branch) !== target.parentHead))) {
+            throw new ForgeReadError("stale_plan", "A GitLab remote branch changed before retargeting.");
+          }
           await completeStackPublication(() => target.retarget(), async () => {
             await request.readGate();
             signal?.throwIfAborted();
+            if (await git.tip(branchName) !== head || (link && await git.tip(link.parentBranch) !== link.parentHead)) {
+              throw new ForgeReadError("stale_plan", "A local layer changed before publication.");
+            }
             await pushStackLayers(git, remote, [move]);
           });
+          return await target.verifyPublished?.(head);
         });
-        return { head, pushed: head !== remoteHead };
+        return { head, pushed: head !== remoteHead, ...(base ? { base } : {}) };
       } finally {
         release();
       }
@@ -359,11 +458,11 @@ export class StackOperationsService {
       const index = stack.branches.findIndex((entry) => entry.branch === branch);
       const number = stack.branches[index]?.pullRequest?.number;
       if (index < 1 || !number) throw new StackOperationError("ambiguous_layer", "Select the tracked child pull request.");
-      const { repository, github, signal } = scope.sync;
+      const { repository, readTarget } = scope.sync;
       const remote = await stackPublishRemote(git, repository);
-      const target = await readStackPublishTarget(repository, stack, index, number, github, signal);
+      const target = await readTarget(stack, index, number);
       if (!target.merged) throw new StackOperationError("invalid_arguments", "The child's parent PR has not merged.");
-      const onto = await readStackTrunk(git, remote, stack.trunk.branch);
+      const onto = await readStackRemoteBranch(git, remote, stack.trunk.branch);
       return { kind: "sync", root, branch, onto, merged: target.merged };
     }
     if (args.operation === "restack") return { kind: "restack", root, from: args.from, stopBefore: args.stopBefore };
@@ -387,11 +486,11 @@ export class StackOperationsService {
       exclusive: (fn) => registry.withStackWorktreeMutation(clone.commonDir, fn),
       requestWork: (actor, owner, prompt, key, signal) => registry.requestStackLayerWork(actor, owner, prompt, key, signal),
       interrupt: (thread, opId) => registry.interruptStackLayer(thread, opId),
-      complete: (_receipt, notification) => this.complete(clone, registry, store, git, notification),
-      abandon: (actor, opId) => this.abandonProvisioning(clone, registry, store, git, actor, opId),
-      apply: (plan, id, now, hooks, notification) => this.runJournalled(clone, registry, store, engine, git, hooks, notification,
+      complete: (_receipt, notification) => this.complete(clone, registry, store, notification),
+      abandon: (actor, opId) => this.abandonProvisioning(clone, registry, store, actor, opId),
+      apply: (plan, id, now, hooks, notification) => this.runJournalled(clone, registry, store, git, hooks, notification,
         (journal) => engine.apply(plan, id, now, journal)),
-      undo: (id, hooks, notification) => this.runJournalled(clone, registry, store, engine, git, hooks, notification,
+      undo: (id, hooks, notification) => this.runJournalled(clone, registry, store, git, hooks, notification,
         (journal) => engine.undo(id, journal)),
       receipt: async (id) => {
         if (!/^[a-z0-9-]{1,80}$/.test(id)) throw new StackOperationError("invalid_arguments", "Use the operation ID returned by apply_stack_operation.");
@@ -403,13 +502,13 @@ export class StackOperationsService {
   }
 
   private complete(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry, store: GhStackCatalogStore,
-    git: StackGit, notification: StackNotification): Promise<StackThreadRef | undefined> {
+    notification: StackNotification): Promise<StackThreadRef | undefined> {
     const abandoning = this.abandoning.get(clone.commonDir);
-    if (abandoning) return abandoning.then(() => this.complete(clone, registry, store, git, notification));
+    if (abandoning) return abandoning.then(() => this.complete(clone, registry, store, notification));
     const active = this.finishing.get(clone.commonDir);
     if (active) return active;
     const work = registry.withStackWorktreeMutation(clone.commonDir, () =>
-      this.completeUnderWorktreeLock(clone, registry, store, git, notification))
+      this.completeUnderWorktreeLock(clone, registry, store, notification))
       .finally(() => { this.finishing.delete(clone.commonDir); });
     this.finishing.set(clone.commonDir, work);
     return work;
@@ -418,10 +517,11 @@ export class StackOperationsService {
   // A publish keeps the worktree lock through its remote lease. The normal
   // coordinator acquires that lock for the completion phase separately.
   private async completeUnderWorktreeLock(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry,
-    store: GhStackCatalogStore, git: StackGit, notification: StackNotification): Promise<StackThreadRef | undefined> {
+    store: GhStackCatalogStore, notification: StackNotification): Promise<StackThreadRef | undefined> {
     let child: StackThreadRef | undefined;
     let found = false;
     await store.recover(clone.commonDir, async (entry) => {
+      const git = new StackGit(stackRecoveryGitRunner(clone.commonDir), clone.commonDir);
       if (!entry.committed || entry.notification.opId !== notification.opId) {
         throw new StackOperationError("gh_stack_busy", "Another stack operation owns this journal.");
       }
@@ -440,7 +540,7 @@ export class StackOperationsService {
   }
 
   private async abandonProvisioning(clone: { commonDir: string }, registry: DesktopBackendRegistry,
-    store: GhStackCatalogStore, git: StackGit, actor: StackThreadRef, opId: string): Promise<boolean> {
+    store: GhStackCatalogStore, actor: StackThreadRef, opId: string): Promise<boolean> {
     if (this.finishing.has(clone.commonDir) || this.abandoning.has(clone.commonDir)) {
       throw new StackOperationError("gh_stack_busy", "Stack completion is already running.");
     }
@@ -449,6 +549,7 @@ export class StackOperationsService {
       const { notification, receipt } = entry;
       if (!entry.committed || notification.kind !== "add_branch" || !notification.options?.newThread
         || notification.opId !== opId || notification.actor.backend !== actor.backend || notification.actor.threadId !== actor.threadId) return "retain";
+      const git = new StackGit(stackRecoveryGitRunner(clone.commonDir), clone.commonDir);
       if (!registry.hasStackNotice(actor, opId)) {
         notification.provisioningAbandoned = true;
         await store.markJournalCommitted(clone.commonDir, entry, notification);
@@ -477,6 +578,9 @@ export class StackOperationsService {
     const { receipt, notification } = entry;
     const operation = notification.operation;
     if (!operation || (operation.kind !== "adopt" && operation.kind !== "add_branch")) return undefined;
+    // Publishing a link preserves the existing lead and leaves a new stack
+    // with its inferred lead. Creating the link does not transfer ownership.
+    if (operation.kind === "adopt" && operation.from) return undefined;
     const root = operation.kind === "adopt" ? stackRoot(operation.stack) : operation.root;
     if (!root) return undefined;
     const key = stackLeadKey(clone.commonDir, root);
@@ -518,10 +622,11 @@ export class StackOperationsService {
       || state.worktree.branch !== move.branch || state.worktree.tip !== move.next)) {
       throw new StackOperationError("stale_plan", "The reserved worktree no longer matches the stack operation.");
     }
+    const { output: runGit } = stackRecoveryGitRunner(clone.commonDir);
     const inspectAccepted = async (accepted: Extract<StackProvisioning, { stage: "accepted" }>) => {
       const { child, worktree, codex } = accepted;
       if (child.backend !== backend || !child.threadId) return "unverified";
-      await registry.prepareStackWorktree(clone.cwd, worktree, { create: false, ownerThreadId: backend === "codex" ? child.threadId : undefined });
+      await registry.prepareStackWorktree(git.cwd, worktree, { create: false, ownerThreadId: backend === "codex" ? child.threadId : undefined, runGit });
       if (await assertOwner(child)) return "present";
       if (backend !== "codex") return "unverified";
       // A live owner may still have the child in an older App Server
@@ -536,7 +641,7 @@ export class StackOperationsService {
       if (observed === "missing" && !(await storage.getThreadMetadata(state.child))?.parent) {
         // A previously registered child (including a marker installed before
         // the parent write) cannot be replaced by this operation.
-        await registry.prepareStackWorktree(clone.cwd, state.worktree, { create: false });
+        await registry.prepareStackWorktree(git.cwd, state.worktree, { create: false, runGit });
         const reserved = { stage: "reserved" as const, worktree: state.worktree, lead: parent };
         await checkpoint(reserved);
         state = reserved;
@@ -556,12 +661,12 @@ export class StackOperationsService {
           stackWorktree: {
             prepare: async () => {
               if (!reservation) {
-                reservation = await registry.reserveStackWorktree({ ...clone, backend, branch: move.branch, tip });
+                reservation = await registry.reserveStackWorktree({ cwd: git.cwd, commonDir: clone.commonDir, backend, branch: move.branch, tip, runGit });
                 await checkpoint({ stage: "reserved", worktree: reservation, lead: parent });
               }
               const worktree = reservation;
-              const workspace = await registry.prepareStackWorktree(clone.cwd, worktree, {
-                create: true,
+              const workspace = await registry.prepareStackWorktree(git.cwd, worktree, {
+                create: true, runGit,
                 onAddFailed: () => checkpoint({ stage: "checkout_failed", worktree, lead: parent }),
               });
               await assertOwner();
@@ -570,7 +675,7 @@ export class StackOperationsService {
             },
             admit: async (submit) => {
               if (!reservation) throw new Error("The stack worktree was not prepared.");
-              await registry.prepareStackWorktree(clone.cwd, reservation, { create: false });
+              await registry.prepareStackWorktree(git.cwd, reservation, { create: false, runGit });
               await assertOwner();
               await checkpoint({ stage: "admitting", worktree: reservation, lead: parent });
               const worktree = reservation;
@@ -707,7 +812,6 @@ export class StackOperationsService {
     clone: { cwd: string; commonDir: string },
     registry: DesktopBackendRegistry,
     store: GhStackCatalogStore,
-    engine: StackEngine,
     git: StackGit,
     hooks: ApplyHooks,
     notification: StackNotification,
@@ -748,10 +852,13 @@ export class StackOperationsService {
         let recovered: StackReceipt | undefined;
         await store.recover(clone.commonDir, async (entry) => {
           if (entry.notification.opId !== notification.opId) throw error;
+          const runner = stackRecoveryGitRunner(clone.commonDir);
+          const recoveryGit = new StackGit(runner, clone.commonDir);
+          const engine = new StackEngine(runner, store, clone.commonDir, clone.commonDir);
           const finish = async (outcome: "committed" | "aborted", receipt: StackReceipt) => {
-            if (outcome === "aborted") return await this.releaseCarry(git, notification);
+            if (outcome === "aborted") return await this.releaseCarry(recoveryGit, notification);
             if (!entry.committed) await store.markJournalCommitted(clone.commonDir, entry, notification);
-            await this.notify(clone.commonDir, registry, git, receipt, notification);
+            await this.notify(clone.commonDir, registry, recoveryGit, receipt, notification);
             if (notification.kind === "undo") await registry.publishStackCompletion(notification.actor, notification.opId, notification.kind);
             recovered = receipt;
           };
@@ -765,11 +872,9 @@ export class StackOperationsService {
     }
   }
 
-  private async recoverClone(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry, actor?: StackThreadRef, opId?: string): Promise<void> {
+  private async recoverClone(clone: { root: string; commonDir: string }, registry: DesktopBackendRegistry, actor?: StackThreadRef, opId?: string): Promise<void> {
     const store = new GhStackCatalogStore();
     if (!await store.hasJournal(clone.commonDir)) return;
-    const git = new StackGit(stackGitRunner, clone.cwd);
-    const engine = new StackEngine(stackGitRunner, store, clone.cwd, clone.commonDir);
     let pending: StackNotification | undefined;
     await registry.withStackWorktreeMutation(clone.commonDir, () => store.recover(clone.commonDir, async (entry) => {
       const release: Array<() => void> = [];
@@ -777,6 +882,9 @@ export class StackOperationsService {
         const { receipt, direction, notification } = entry;
         if (opId && (notification.opId !== opId || notification.actor.backend !== actor?.backend
           || notification.actor.threadId !== actor.threadId)) return "retain";
+        const runner = stackRecoveryGitRunner(clone.commonDir);
+        const git = new StackGit(runner, clone.commonDir);
+        const engine = new StackEngine(runner, store, clone.commonDir, clone.commonDir);
         if (entry.committed) {
           await this.notify(clone.commonDir, registry, git, receipt, notification);
           if (notification.kind === "undo") {
@@ -808,7 +916,7 @@ export class StackOperationsService {
         for (const unlock of release.reverse()) unlock();
       }
     }));
-    if (pending) await this.complete(clone, registry, store, git, pending);
+    if (pending) await this.complete({ commonDir: clone.commonDir, cwd: clone.root }, registry, store, pending);
   }
 
   private async participants(git: StackGit, moves: readonly RefMove[], catalog: GhStackCatalog, registry: DesktopBackendRegistry,
